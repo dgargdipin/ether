@@ -27,7 +27,7 @@ type RowSelection struct {
 
 func (s RowSelection) Items(ctx context.Context, viewer *core.User, row core.Hub) []core.Title {
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	items := s.Visibility.TitlesAllowed(viewer, row.Items)
+	items := s.Visibility.TitlesAllowedContext(ctx, viewer, row.Items)
 	// Page placements can replace a collection's ID with home.<rowID> or
 	// movie.<rowID>. The context still identifies its source-ordered items.
 	if s.PrioritizeAvailable != nil && !strings.HasSuffix(row.Context, ".collection") && DiscoveryAvailabilityRow(row.ID) {

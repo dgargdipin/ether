@@ -1,0 +1,105 @@
+{
+  "device": {
+    "id": "firetv-vega",
+    "model": "Amazon Fire TV Stick 4K Select",
+    "os": "Vega OS 2.1 (TV Ship/534)"
+  },
+  "app": {
+    "name": "Vela",
+    "version": "0.3.3",
+    "build": "1"
+  },
+  "labBuild": "0.4.0-beta.1-lab.23",
+  "protocol": "vela",
+  "negotiation": {
+    "client": {
+      "audioCodecs": [
+        "aac"
+      ],
+      "containers": [
+        "mp4"
+      ],
+      "hdr": [],
+      "hls": false,
+      "maxHeight": 1080,
+      "maxWidth": 1920,
+      "mse": true,
+      "subtitleFormats": [],
+      "videoCodecs": [
+        "h264"
+      ]
+    },
+    "device": {
+      "appVersion": "0.3.3",
+      "platform": "vega"
+    },
+    "path": "/vela/v0/negotiate",
+    "titleId": null
+  },
+  "observations": [
+    {
+      "clip": "Subtitles - VobSub.mkv",
+      "observedAt": "2026-12-10T23:13:53.411-05:00",
+      "state": "remux_only",
+      "picture": "The player showed the source test pattern after Ether remuxed the file. Original MKV playback remains unverified.",
+      "audio": "Ether copied AAC into fMP4 HLS. Audio rendering remains unverified.",
+      "subtitles": "Rendering remains unverified. The app declared an empty subtitle format list.",
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8037",
+        "capabilities": "Identical to the captured negotiation"
+      },
+      "delivery": {
+        "decision": "copy",
+        "transport": "HLS",
+        "container": "fmp4",
+        "videoCopy": true,
+        "audioCopy": true
+      },
+      "evidence": [
+        "Ether logged that the client omitted MKV support. Thread storage: capability-evidence/firetv-vega-vela-vobsub-remux-a.png and capability-evidence/firetv-vega-vela-vobsub-remux-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 1080p in MP4.mp4",
+      "state": "blocked_before_stream",
+      "picture": "Vela displayed “Vega requires HTTPS for progressive playback”.",
+      "audio": "No original delivery was observed.",
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8019",
+        "capabilities": "Identical to the captured negotiation"
+      },
+      "delivery": {
+        "transport": "progressive HTTP",
+        "streamObserved": false
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/firetv-vega-vela-h264-http-player-error.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 1080p in MP4.mp4",
+      "observedAt": "2026-12-10T23:33:00.508-05:00",
+      "state": "plays",
+      "picture": "Advancing source test pattern on the HDMI capture. The same clip was blocked before streaming over HTTP.",
+      "audio": "Ether delivered original AAC. Audio rendering remains unverified.",
+      "subtitles": "No subtitles in the source.",
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8019",
+        "capabilities": "Captured for the preceding HTTP observation. The HTTPS request body was not captured."
+      },
+      "delivery": {
+        "decision": "directplay",
+        "transport": "progressive HTTPS",
+        "container": "mp4",
+        "videoCopy": true,
+        "audioCopy": true
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/firetv-vega-vela-h264-https-original-b.png and capability-evidence/firetv-vega-vela-h264-https-original-c.png. The player clock advances from 0:01 to 0:04."
+      ]
+    }
+  ]
+}

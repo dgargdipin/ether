@@ -20,6 +20,8 @@ func TestAnimeAbsoluteEpisodes(t *testing.T) {
 		{"[Group] Show - 24 END (1080p)", "Show", []int{24}, nil},
 		{"Show - 1100 1080p WEB", "Show", []int{1100}, nil},
 		{"[Group] Show - 7", "Show", []int{7}, nil},
+		{"[Anime Time] Naruto Shippuden - 090 - A Shinobi's Determination", "Naruto Shippuden", []int{90}, nil},
+		{"[Anime Time] Naruto Shippuden - 90 - A Shinobi's Determination", "Naruto Shippuden", []int{90}, nil},
 	} {
 		info := Parse(tc.name)
 		if info.Title != tc.title || !reflect.DeepEqual(info.AbsoluteEpisodes, tc.absolute) || !reflect.DeepEqual(info.Episodes, tc.episodes) {
@@ -163,5 +165,59 @@ func TestAnimeLaterSeasonBareEpisodeUsesAbsoluteNumber(t *testing.T) {
 	req.Anime = false
 	if !EpisodeMatchesRequest(core.ReleaseInfo{Episodes: []int{1}}, req) {
 		t.Fatal("non-anime later season lost ordinary season-less episode matching")
+	}
+}
+
+func TestAnimeSearchEpisodeTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  core.SearchRequest
+		want []string
+	}{
+		{
+			name: "shippuden known 500 total pads 91 to 091",
+			req:  core.SearchRequest{Type: core.TypeEpisode, Season: 5, Episode: 3, AbsoluteEpisode: 91, ShowEpisodeCount: 500, Anime: true},
+			want: []string{"091"},
+		},
+		{
+			name: "short 24-episode series keeps two digits",
+			req:  core.SearchRequest{Type: core.TypeEpisode, Season: 2, Episode: 3, AbsoluteEpisode: 15, ShowEpisodeCount: 24, Anime: true},
+			want: []string{"15"},
+		},
+		{
+			name: "1000+ series pads 90 to four digits",
+			req:  core.SearchRequest{Type: core.TypeEpisode, Season: 4, Episode: 10, AbsoluteEpisode: 90, ShowEpisodeCount: 1200, Anime: true},
+			want: []string{"0090"},
+		},
+		{
+			name: "unknown total multi-season queries 3-digit then 2-digit",
+			req:  core.SearchRequest{Type: core.TypeEpisode, Season: 5, Episode: 3, AbsoluteEpisode: 91, Anime: true},
+			want: []string{"091", "91"},
+		},
+		{
+			name: "unknown total season 1 beyond two cours queries 3-digit then 2-digit",
+			req:  core.SearchRequest{Type: core.TypeEpisode, Season: 1, Episode: 91, Anime: true},
+			want: []string{"091", "91"},
+		},
+		{
+			name: "unknown total season 1 single/two-cour keeps 2-digit only",
+			req:  core.SearchRequest{Type: core.TypeEpisode, Season: 1, Episode: 5, Anime: true},
+			want: []string{"05"},
+		},
+		{
+			name: "unknown total absolute >= 100 already 3+ digits",
+			req:  core.SearchRequest{Type: core.TypeEpisode, Season: 21, Episode: 180, AbsoluteEpisode: 1071, Anime: true},
+			want: []string{"1071"},
+		},
+	} {
+		got := AnimeSearchEpisodeTokens(tc.req)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+			}
+		}
 	}
 }

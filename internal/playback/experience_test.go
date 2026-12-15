@@ -87,9 +87,15 @@ func TestExperienceAccountsStartAndBufferingFromTimelines(t *testing.T) {
 		t.Fatalf("jellyfin buffering %+v", e)
 	}
 
-	// A start the server ended as stalled never reached a picture.
+	// Startup failure reports arriving after a confirmed picture preserve the start.
 	h.m.NoteFailedStart(plex.ID, "stalled")
-	if e := exp(plex.ID); e.Pictured || e.StartTime >= 0 || e.StartFailure != "stalled" {
+	if e := exp(plex.ID); !e.Pictured || e.StartTime != 3*time.Second || e.StartFailure != "" {
+		t.Fatalf("confirmed start %+v", e)
+	}
+
+	failed := h.prepare(owner, movieKey, "failed-start-client")
+	h.m.NoteFailedStart(failed.ID, "stalled")
+	if e := exp(failed.ID); e.Pictured || e.StartTime >= 0 || e.StartFailure != "stalled" {
 		t.Fatalf("failed start %+v", e)
 	}
 }

@@ -3,13 +3,14 @@ import { Button } from "@braedonsaunders/appkit-ui";
 import { Import, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { DomainPage } from "../../components/layout";
+import { DomainPage, SubtabNav } from "../../components/layout";
 import { ProwlarrImportDrawer } from "../../components/ProwlarrImport";
 import { IPTVProviders } from "./IPTV";
 import { DebridSources } from "./Debrid";
 import { HealthStrip } from "./form";
 import { AddonStreamsSection, IndexerList } from "./Indexers";
 import { NewReleaseBudgetSection } from "../libraries/browser/NewReleasesSettings";
+import { ReleaseHealthSection } from "./ReleaseHealthSettings";
 import { UsenetProviders } from "./Usenet";
 import { ProviderImportDrawer } from "./ProviderImport";
 import { SourceStatistics, StatisticsPeriod } from "./statistics/Statistics";
@@ -44,7 +45,8 @@ export default function Sources() {
   const navigate = useNavigate();
   const top = TABS.find((item) => item.key === raw)?.key ?? "debrid";
   const stats = top === "statistics" || top === "usage";
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
+  const releaseHealth = params.get("section") === "release-health";
   const period = stats ? params.get("days") : null;
   const [importing, setImporting] = useState(false);
   const [providerImport, setProviderImport] = useState(false);
@@ -93,7 +95,7 @@ export default function Sources() {
       actions={
         !stats ? (
           <>
-            {top === "debrid" || top === "usenet" ? (
+            {top === "debrid" || (top === "usenet" && !releaseHealth) ? (
               <Button size="sm" variant="outline" onClick={() => setProviderImport(true)}>
                 <Import size={14} /> {t("Import")}
               </Button>
@@ -105,17 +107,32 @@ export default function Sources() {
         ) : null
       }
     >
-      {!stats && top !== "iptv" && top !== "usenet" ? (
-        <p className="text-sm text-fg-muted">
-          {t("Drag a card to choose which account Ether tries first.")}
-        </p>
-      ) : null}
       {top === "debrid" ? (
         <DebridSources addKind={debridAdd} importVersion={providerVersion} />
       ) : null}
       {top === "iptv" ? <IPTVProviders /> : null}
       {top === "usenet" ? (
-        <UsenetProviders addNonce={usenetAdd} importVersion={providerVersion} />
+        <>
+          <SubtabNav
+            ariaLabel={t("Usenet")}
+            active={releaseHealth ? "release-health" : "providers"}
+            tabs={[
+              { key: "providers", label: t("Providers") },
+              { key: "release-health", label: t("Release health") },
+            ]}
+            onSelect={(key) => {
+              const next = new URLSearchParams(params);
+              if (key === "release-health") next.set("section", key);
+              else next.delete("section");
+              setParams(next);
+            }}
+          />
+          {releaseHealth ? (
+            <ReleaseHealthSection part="hub" />
+          ) : (
+            <UsenetProviders addNonce={usenetAdd} importVersion={providerVersion} />
+          )}
+        </>
       ) : null}
       {top === "indexers" ? (
         <>

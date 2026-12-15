@@ -105,11 +105,27 @@ const (
 type storedUpload struct {
 	plugin, path, name, mime string
 	stat                     Stat
+	file                     os.FileInfo
 }
 
 type durableUsage struct {
 	bytes int64
 	files int
+	sizes map[string]int64
+}
+
+// setSize reconciles one observed file without walking the saved namespace.
+func (u *durableUsage) setSize(hash string, size int64) {
+	if old, ok := u.sizes[hash]; ok {
+		u.bytes -= old
+		u.files--
+		delete(u.sizes, hash)
+	}
+	if size >= 0 {
+		u.sizes[hash] = size
+		u.bytes += size
+		u.files++
+	}
 }
 
 // DurableStore keeps request-scoped uploads and plugin-owned durable blobs
@@ -119,11 +135,12 @@ type DurableStore struct {
 	disk   segcache.DiskUsageFunc
 	policy DurablePolicy
 
-	mu       sync.Mutex
-	uploads  map[Ref]storedUpload
-	usage    map[string]durableUsage
-	reserved int64
-	active   int
+	mu        sync.Mutex
+	uploads   map[Ref]storedUpload
+	usage     map[string]durableUsage
+	reserved  int64
+	unwritten int64
+	active    int
 }
 
 // OpenDurableStore opens the store and discards staging files from the previous process.
@@ -147,8 +164,10 @@ func (s *DurableStore) pluginDir(plugin string) string {
 }
 
 // Upload holds the reservation and the files belonging to one adapter call.
-// Stage and Close are used sequentially by the request handler.
+// The upload mutex keeps Close from releasing bytes while Stage writes them.
 type Upload struct {
+	mu                  sync.Mutex
+	closed              bool
 	store               *DurableStore
 	plugin              string
 	remaining, reserved int64
@@ -163,16 +182,22 @@ func (s *DurableStore) BeginUpload(plugin string, size int64) (*Upload, error) {
 	}
 	if s.disk != nil {
 		if total, free, err := s.disk(); err == nil && total > 0 &&
-			size+s.reserved > free-segcache.MinFreeBytes(total) {
+			size+s.unwritten > free-segcache.MinFreeBytes(total) {
 			return nil, ErrQuotaFull
 		}
 	}
 	s.reserved += size
+	s.unwritten += size
 	s.active++
 	return &Upload{store: s, plugin: plugin, remaining: size, reserved: size}, nil
 }
 
 func (u *Upload) Stage(ctx context.Context, name, mime string, src io.Reader) (Ref, Stat, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return "", Stat{}, ErrClosed
+	}
 	dir := filepath.Join(u.store.root, "uploads")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", Stat{}, err
@@ -182,13 +207,21 @@ func (u *Upload) Stage(ctx context.Context, name, mime string, src io.Reader) (R
 		return "", Stat{}, err
 	}
 	keep := false
+	writer := uploadWriter{store: u.store, file: f}
 	defer func() {
 		if !keep {
 			_ = f.Close()
+			u.store.mu.Lock()
 			_ = os.Remove(f.Name())
+			u.store.unwritten += writer.written
+			u.store.mu.Unlock()
 		}
 	}()
-	stat, err := copyWithDigests(f, &boundedUploadReader{ctx: ctx, r: src, left: u.remaining})
+	stat, err := copyWithDigests(&writer, &boundedUploadReader{ctx: ctx, r: src, left: u.remaining})
+	if err != nil {
+		return "", Stat{}, err
+	}
+	info, err := f.Stat()
 	if err != nil {
 		return "", Stat{}, err
 	}
@@ -202,13 +235,30 @@ func (u *Upload) Stage(ctx context.Context, name, mime string, src io.Reader) (R
 	ref := Ref("blob:" + hex.EncodeToString(id[:]))
 	u.store.mu.Lock()
 	u.store.uploads[ref] = storedUpload{
-		plugin: u.plugin, path: f.Name(), name: name, mime: mime, stat: stat,
+		plugin: u.plugin, path: f.Name(), name: name, mime: mime, stat: stat, file: info,
 	}
+	u.remaining = unwrittenBytes(u.remaining, stat.Size)
 	u.store.mu.Unlock()
-	u.remaining -= stat.Size
 	u.refs = append(u.refs, ref)
 	keep = true
 	return ref, stat, nil
+}
+
+// Each write converts a promise into resident bytes before the next disk
+// measurement. A failed Stage removes its file and restores that promise.
+type uploadWriter struct {
+	store   *DurableStore
+	file    *os.File
+	written int64
+}
+
+func (w *uploadWriter) Write(p []byte) (int, error) {
+	w.store.mu.Lock()
+	defer w.store.mu.Unlock()
+	n, err := w.file.Write(p)
+	w.written += int64(n)
+	w.store.unwritten -= int64(n)
+	return n, err
 }
 
 type boundedUploadReader struct {
@@ -230,14 +280,21 @@ func (r *boundedUploadReader) Read(p []byte) (int, error) {
 }
 
 func (u *Upload) Close() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
 	s := u.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if u.closed {
+		return
+	}
+	u.closed = true
 	for _, ref := range u.refs {
 		_ = os.Remove(s.uploads[ref].path)
 		delete(s.uploads, ref)
 	}
 	s.reserved -= u.reserved
+	s.unwritten -= u.remaining
 	s.active--
 }
 
@@ -253,7 +310,7 @@ func (s *DurableStore) Open(plugin string, ref Ref) (ByteSource, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &stagedSource{fileSource: &fileSource{f: f, size: u.stat.Size, name: u.name, mime: u.mime}, stat: u.stat}, nil
+		return &stagedSource{fileSource: &fileSource{f: f, size: u.stat.Size, name: u.name, mime: u.mime}, stat: verifiedStat{u.stat, u.file}}, nil
 	}
 	hash, err := ParseDurableRef(ref)
 	if err != nil {
@@ -285,7 +342,7 @@ func (s *DurableStore) usageLocked(plugin string) (durableUsage, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return durableUsage{}, err
 	}
-	var usage durableUsage
+	usage := durableUsage{sizes: make(map[string]int64)}
 	for _, entry := range entries {
 		if _, err := ParseRef("blob:" + entry.Name()); err != nil || !entry.Type().IsRegular() {
 			continue
@@ -294,8 +351,7 @@ func (s *DurableStore) usageLocked(plugin string) (durableUsage, error) {
 		if err != nil {
 			return durableUsage{}, err
 		}
-		usage.bytes += info.Size()
-		usage.files++
+		usage.setSize(entry.Name(), info.Size())
 	}
 	s.usage[plugin] = usage
 	return usage, nil
@@ -334,18 +390,43 @@ func (s *DurableStore) Promote(plugin string, ref Ref) (Ref, error) {
 	out := Ref(DurableRefPrefix + u.stat.SHA256)
 	dir := s.pluginDir(plugin)
 	target := filepath.Join(dir, u.stat.SHA256)
-	if _, err := os.Stat(target); err == nil {
-		rememberStat(u.stat)
-		return out, nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", err
-	}
 	usage, err := s.usageLocked(plugin)
 	if err != nil {
 		return "", err
 	}
+	existing, err := os.Lstat(target)
+	replacing := err == nil
+	var previousSize int64
+	if replacing {
+		if !existing.Mode().IsRegular() {
+			return "", errStatMismatch
+		}
+		previousSize = existing.Size()
+		usage.setSize(u.stat.SHA256, previousSize)
+		s.usage[plugin] = usage
+		if previousSize == u.stat.Size {
+			source, err := s.Open(plugin, out)
+			if err != nil {
+				return "", err
+			}
+			_, err = StatOwned(context.Background(), out, source, u.stat.Size)
+			source.Close()
+			if err == nil {
+				return out, nil
+			}
+			if !errors.Is(err, errStatMismatch) {
+				return "", err
+			}
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	} else {
+		usage.setSize(u.stat.SHA256, -1)
+		s.usage[plugin] = usage
+	}
 	quota := s.Quota(plugin)
-	if u.stat.Size > quota.Bytes-usage.bytes || usage.files >= quota.Files {
+	if (u.stat.Size > previousSize && u.stat.Size-previousSize > quota.Bytes-usage.bytes) ||
+		(!replacing && usage.files >= quota.Files) {
 		return "", ErrQuotaFull
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -355,17 +436,33 @@ func (s *DurableStore) Promote(plugin string, ref Ref) (Ref, error) {
 	if err != nil {
 		return "", err
 	}
-	err = f.Sync()
-	_ = f.Close()
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
-	if err := os.Link(u.path, target); err != nil {
+	if !sameFileGeneration(u.file, info) {
+		return "", errStatMismatch
+	}
+	if err := f.Sync(); err != nil {
 		return "", err
 	}
-	rememberStat(u.stat)
-	usage.bytes += u.stat.Size
-	usage.files++
+	if replacing {
+		// An upload path is on the same volume. Rename a temporary link so
+		// the previous saved file survives any failed replacement.
+		replacement := u.path + ".replacement"
+		if err := os.Link(u.path, replacement); err != nil {
+			return "", err
+		}
+		defer os.Remove(replacement)
+		if err := os.Rename(replacement, target); err != nil {
+			return "", err
+		}
+	} else if err := os.Link(u.path, target); err != nil {
+		return "", err
+	}
+	rememberStat(u.stat, info)
+	usage.setSize(u.stat.SHA256, u.stat.Size)
 	s.usage[plugin] = usage
 	// The link is already committed. Keep accounting consistent even on
 	// platforms or filesystems that cannot sync directory entries.
@@ -386,7 +483,7 @@ func (s *DurableStore) Delete(plugin string, ref Ref) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	target := filepath.Join(s.pluginDir(plugin), hash)
-	info, err := os.Stat(target)
+	_, err = os.Stat(target)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
@@ -400,8 +497,7 @@ func (s *DurableStore) Delete(plugin string, ref Ref) (bool, error) {
 	if err := os.Remove(target); err != nil {
 		return false, err
 	}
-	usage.bytes -= info.Size()
-	usage.files--
+	usage.setSize(hash, -1)
 	s.usage[plugin] = usage
 	if err := atomicfile.SyncDir(filepath.Dir(target)); err != nil {
 		slog.Default().With("component", "blobcache").Warn("plugin storage: could not sync durable blob deletion", "err", err)

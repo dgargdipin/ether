@@ -20,7 +20,8 @@ func (s *Server) previewSource(ctx context.Context, ps *frontend.PlaySession, re
 }
 
 func (s *Server) canAdvertisePreview(ctx context.Context, pr *Request, info frontend.MediaInfo, ps *frontend.PlaySession) bool {
-	return pr != nil && pr.User != nil && info.Duration > 0 && info.Duration <= frontend.TrickplayMaxDuration &&
+	_, eligible := frontend.DescribeTrickplay(info.Duration, frontend.TrickplayCoarseInterval, frontend.TrickplayDefaultWidth)
+	return pr != nil && pr.User != nil && eligible &&
 		(len(info.Streams) == 0 || info.Video() != nil) && s.previewSource(ctx, ps, false, nil)
 }
 
@@ -217,7 +218,7 @@ func (s *Server) indexPartByID(r *http.Request, id int64) (frontend.RatingKey, *
 		return 0, nil, false
 	}
 	ps, ok := s.playback().SessionFor(pr.User.ID, pr.ClientID, key)
-	if s.sessionRuntime() != nil && (!ok || ps == nil || ps.Resolution == nil || (wantedReleaseID != "" && !ps.Resolution.MatchesVersion(wantedReleaseID))) {
+	if s.sessionRuntime() != nil && (!ok || ps == nil || ps.Resolution == nil || (wantedReleaseID != "" && !ps.Resolution.AcceptsVersion(wantedReleaseID))) {
 		part := s.partSource(pr.User.ID, pr.ClientID, key, wantedReleaseID)
 		if !part.Matches && pr.ClientID != "" {
 			part = s.partSource(pr.User.ID, "", key, wantedReleaseID)
@@ -234,7 +235,7 @@ func (s *Server) indexPartByID(r *http.Request, id int64) (frontend.RatingKey, *
 			if active == nil || active.Key != key || active.Resolution == nil || active.Resolution.Release.ID == "" {
 				continue
 			}
-			if wantedReleaseID != "" && !active.Resolution.MatchesVersion(wantedReleaseID) {
+			if wantedReleaseID != "" && !active.Resolution.AcceptsVersion(wantedReleaseID) {
 				continue
 			}
 			ps, ok = active, true
@@ -244,21 +245,16 @@ func (s *Server) indexPartByID(r *http.Request, id int64) (frontend.RatingKey, *
 	if !ok || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID == "" {
 		return 0, nil, false
 	}
-	if wantedReleaseID != "" && !ps.Resolution.MatchesVersion(wantedReleaseID) {
+	if wantedReleaseID != "" && !ps.Resolution.AcceptsVersion(wantedReleaseID) {
 		return 0, nil, false
 	}
 	cacheKey := frontend.TrickplayCacheKey(ps)
 	return key, ps, cacheKey != ""
 }
 
-func (s *Server) previewAvailable(pr *Request, key frontend.RatingKey, release string) bool {
-	if s.playback() == nil || pr.User == nil {
-		return false
+func (s *Server) canAdvertiseVariantPreview(ctx context.Context, pr *Request, info frontend.MediaInfo, ps *frontend.PlaySession) bool {
+	if ps != nil && s.trickplayAvailable(frontend.TrickplayCacheKey(ps)) {
+		return true
 	}
-	ps, ok := s.playback().SessionFor(pr.User.ID, pr.ClientID, key)
-	if !ok || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID != release {
-		return false
-	}
-	id := frontend.TrickplayCacheKey(ps)
-	return id != "" && (s.previewSource(context.Background(), ps, false, nil) || s.trickplayAvailable(id))
+	return s.canAdvertisePreview(ctx, pr, info, ps)
 }

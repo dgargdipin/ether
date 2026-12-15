@@ -84,14 +84,19 @@ function OutputRows({ output }: { output?: Record<string, unknown> }) {
 export function StepTrace({
   run,
   steps,
-  graph,
+  graph: candidateGraph,
+  graphVersion,
   catalogue,
 }: {
   run: Run;
   steps: RunStep[];
   graph?: Graph;
+  graphVersion?: number;
   catalogue?: Catalogue;
 }) {
+  const matchingGraph =
+    graphVersion === undefined ? run.dryRun : graphVersion > 0 && graphVersion === run.flowVersion;
+  const graph = matchingGraph ? candidateGraph : undefined;
   const labelOf = (step: RunStep) =>
     graph?.nodes.find((n) => n.id === step.nodeId)?.label || nodeKindLabel(step.nodeKind);
   const actionOf = (step: RunStep) =>
@@ -148,7 +153,9 @@ export function StepTrace({
                 <div className="min-w-0 flex-1 rounded-xl border border-border bg-surface px-3.5 py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <p className="text-sm font-medium text-fg">{labelOf(step)}</p>
-                    <span className="text-xs text-fg-subtle">{nodeKindLabel(step.nodeKind)}</span>
+                    {labelOf(step) !== nodeKindLabel(step.nodeKind) ? (
+                      <span className="text-xs text-fg-subtle">{nodeKindLabel(step.nodeKind)}</span>
+                    ) : null}
                     <span className="ml-auto flex items-center gap-2">
                       {step.branch ? (
                         <Badge variant="outline" className="gap-0.5">

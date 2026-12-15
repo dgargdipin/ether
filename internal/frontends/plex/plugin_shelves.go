@@ -192,7 +192,7 @@ func retainPluginShelfRows(rows []frontend.Row) []frontend.Row {
 		if budget < 0 {
 			return nil
 		}
-		retained = append(retained, frontend.Row{ID: row.ID, Title: row.Title, Items: slices.Clone(items)})
+		retained = append(retained, frontend.Row{ID: row.ID, Title: row.Title, TitleMessage: row.TitleMessage, Items: slices.Clone(items)})
 	}
 	return retained
 }

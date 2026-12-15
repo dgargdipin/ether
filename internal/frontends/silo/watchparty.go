@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -299,7 +300,14 @@ func (i *instance) watchPartySocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err := i.roomFrame(ctx, conn.Actor, body); err != nil {
-				return
+				failure := frontend.PartyEvent{Type: "error", ErrorCode: "transport_rejected", ErrorMessage: "Could not change playback."}
+				if errors.Is(err, frontend.ErrPartyRateUnsupported) {
+					failure.ErrorCode = "rate_unsupported"
+					failure.ErrorMessage = "This party includes a player that cannot change speed."
+				}
+				if write(i.siloEvent(ctx, failure)) != nil {
+					return
+				}
 			}
 		case ev, ok := <-conn.Events:
 			if !ok {
@@ -333,8 +341,17 @@ func (i *instance) roomFrame(ctx context.Context, actor frontend.PartyActor, bod
 		return nil
 	}
 	pos := time.Duration(0)
+	hasPosition := false
 	if msg.Position != nil {
-		pos = time.Duration(*msg.Position * float64(time.Second))
+		nanos := *msg.Position * float64(time.Second)
+		hasPosition = nanos >= 0 && nanos < float64(math.MaxInt64)
+		if hasPosition {
+			pos = time.Duration(nanos)
+		} else if msg.Type == "transport_request" && msg.Action == "seek" {
+			return frontend.ErrPartyForbidden
+		} else if msg.Type == "buffering" {
+			return nil
+		}
 	}
 	rate := 0.0
 	if msg.Rate != nil {
@@ -342,7 +359,7 @@ func (i *instance) roomFrame(ctx context.Context, actor frontend.PartyActor, bod
 	}
 	switch msg.Type {
 	case "transport_request":
-		_ = i.host.WatchParty.Transport(ctx, actor, "", "", frontend.PartyInput{Action: msg.Action, Position: pos, Rate: rate})
+		return i.host.WatchParty.Transport(ctx, actor, "", "", frontend.PartyInput{Action: msg.Action, Position: pos, Rate: rate})
 	case "ping":
 		_ = i.host.WatchParty.Report(ctx, actor, frontend.PartyReport{Kind: "ping", ClientSent: msg.ClientSent})
 	case "attach_session":
@@ -352,8 +369,7 @@ func (i *instance) roomFrame(ctx context.Context, actor frontend.PartyActor, bod
 	case "ready":
 		_ = i.host.WatchParty.Report(ctx, actor, frontend.PartyReport{Kind: "ready", SessionID: msg.SessionID, CommandID: msg.CommandID, Position: pos, Ready: msg.Ready})
 	case "state_report":
-		ready := msg.Ready
-		_ = i.host.WatchParty.Report(ctx, actor, frontend.PartyReport{Kind: "state", SessionID: msg.SessionID, CommandID: msg.CommandID, Position: pos, Ready: ready})
+		_ = i.host.WatchParty.Report(ctx, actor, frontend.PartyReport{Kind: "state", SessionID: msg.SessionID, CommandID: msg.CommandID, Position: pos, HasPosition: hasPosition, Ready: msg.Ready})
 	case "lobby_ready":
 		_ = i.host.WatchParty.Report(ctx, actor, frontend.PartyReport{Kind: "lobby", Lobby: msg.Lobby})
 	}
@@ -409,7 +425,7 @@ func (i *instance) writeParty(ctx context.Context, w http.ResponseWriter, status
 }
 
 func (i *instance) siloRoom(ctx context.Context, view frontend.PartyView) map[string]any {
-	anchor := view.AnchorAt
+	anchor := view.PositionAt
 	if anchor.IsZero() {
 		anchor = time.Unix(0, 0)
 	}

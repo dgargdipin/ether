@@ -225,10 +225,8 @@ func TestSearchFinishPlainFallbackKeepsBounds(t *testing.T) {
 	}
 }
 
-// Playback, detail, console and rescue searches ask; warm-up and
-// availability searches only with a quota-bearing background budget, not
-// with none, a nil one or a hook that approves everything; feed polls,
-// caps, tests and untagged searches never do.
+// Completed viewer searches can ask for hints. Cache-only checks leave
+// the hints alone even when they carry a background budget.
 func TestSearchFinishPurposes(t *testing.T) {
 	approve := func(context.Context, string, string, int64) error { return nil }
 	budgets := map[string]func(context.Context) context.Context{
@@ -249,10 +247,10 @@ func TestSearchFinishPurposes(t *testing.T) {
 		{core.IndexerPurposeWarmup, "none", false},
 		{core.IndexerPurposeWarmup, "approve", false},
 		{core.IndexerPurposeWarmup, "nil", false},
-		{core.IndexerPurposeWarmup, "quota", true},
+		{core.IndexerPurposeWarmup, "quota", false},
 		{core.IndexerPurposeAvailability, "none", false},
 		{core.IndexerPurposeAvailability, "approve", false},
-		{core.IndexerPurposeAvailability, "quota", true},
+		{core.IndexerPurposeAvailability, "quota", false},
 		{core.IndexerPurposeFeed, "quota", false},
 		{core.IndexerPurposeCaps, "none", false},
 		{core.IndexerPurposeTest, "none", false},
@@ -403,9 +401,9 @@ func TestSearchFinishJobKeepsPurposeAndBudget(t *testing.T) {
 		_ = core.SpendBackground(ctx, "debrid", "p", 1)
 	}
 	ctx, cancel := context.WithCancel(core.WithQuotaBudget(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeWarmup), budget))
-	if _, err := NewIndexer(&gatherInner{final: []core.Release{hintRelease("r1", 1)}}, h.svc).Search(ctx, finishReq); err != nil {
-		t.Fatal(err)
-	}
+	// Exercise the worker's contract directly. A cache-only warm-up search
+	// no longer admits this job.
+	h.svc.AskSearchCacheHints(ctx, []core.Release{hintRelease("r1", 1)}, searchHintKey(finishReq))
 	cancel()
 	h.svc.WaitSearchCacheHints()
 	if len(hinter.searchCalls()) != 1 || purpose != core.IndexerPurposeWarmup || !quota || cancelled != nil {

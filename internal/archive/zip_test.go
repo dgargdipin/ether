@@ -309,3 +309,15 @@ func TestReadZIPDirectoryAndResolveEntrySingleLFH(t *testing.T) {
 	}
 	_ = rcBad.Close()
 }
+
+func TestZIPDataReaderRejectsOversizedOutput(t *testing.T) {
+	rc, err := OpenZIPDataReader(bytes.NewBufferString("abcde"), "member", ZIPMethodStore, 3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if string(data) != "abc" || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("read %q with error %v, want abc and ErrCorrupt", data, err)
+	}
+}

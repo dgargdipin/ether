@@ -186,8 +186,9 @@ func (s *Server) applyDetailCredits(ctx context.Context, t *frontend.Title, md *
 		return
 	}
 	t = s.enrich(t)
+	display := t
 	if ov, ok := s.plexMetaOverlay(ctx, t.Key); ok {
-		t = applyPlexMetaTitle(t, ov.Overlay)
+		display = applyPlexMetaTitle(t, ov.Overlay)
 	}
 	if (t.Type == frontend.TypeMovie || t.Type == frontend.TypeShow) && md.Slug == "" && credits.Slug != "" {
 		md.Slug = credits.Slug
@@ -196,11 +197,38 @@ func (s *Server) applyDetailCredits(ctx context.Context, t *frontend.Title, md *
 		md.ContentRatingAge = credits.ContentRatingAge
 	}
 	var mapped []frontend.LibraryPersonMapping
-	md.Director = s.personTags(t.Key, t.Directors, "director", math.MaxInt, true, false, &credits, &mapped)
-	md.Writer = s.personTags(t.Key, t.Writers, "writer", math.MaxInt, true, false, &credits, &mapped)
-	md.Role = s.personTags(t.Key, t.Cast, "actor", math.MaxInt, true, true, &credits, &mapped)
+	md.Director = s.personTags(t.Key, t.Directors, display.Directors, "director", math.MaxInt, true, false, &credits, &mapped)
+	md.Writer = s.personTags(t.Key, t.Writers, display.Writers, "writer", math.MaxInt, true, false, &credits, &mapped)
+	md.Role = s.personTags(t.Key, t.Cast, display.Cast, "actor", math.MaxInt, true, true, &credits, &mapped)
 	if t.Type != frontend.TypeSeason {
-		md.Producer = s.personTags(t.Key, detailProducers(t, &credits), "producer", math.MaxInt, true, false, &credits, &mapped)
+		md.Producer = s.personTags(t.Key, detailProducers(t, &credits), nil, "producer", math.MaxInt, true, false, &credits, &mapped)
 	}
+	clearConflictingPersonTags(md)
 	s.recordLibraryPersonMappings(ctx, mapped)
+}
+
+// A provider tag key identifies one person across all departments. When
+// fuzzy matches assign it to different people, omit the disputed links.
+func clearConflictingPersonTags(md *model.Metadata) {
+	lists := [][]model.Tag{md.Role, md.Director, md.Writer, md.Producer}
+	ids := make(map[string]int64)
+	for _, list := range lists {
+		for _, tag := range list {
+			if tag.TagKey == "" || tag.Filter == "" {
+				continue
+			}
+			if id, exists := ids[tag.TagKey]; !exists {
+				ids[tag.TagKey] = tag.ID
+			} else if id != tag.ID {
+				ids[tag.TagKey] = 0
+			}
+		}
+	}
+	for _, list := range lists {
+		for i := range list {
+			if id, exists := ids[list[i].TagKey]; exists && id == 0 {
+				list[i].TagKey = ""
+			}
+		}
+	}
 }

@@ -18,6 +18,11 @@ The schema and generated reference are authoritative. Do not invent APIs from
 method names. Open `/ether/plugins/reference/getting-started` in your server,
 then search for the exact symbol. [Reference maintenance](../docs/plugin-developer-reference.md).
 
+For a service declared in `ether.contributes.integrations`, choose
+`catalog` for a catalogue, `enrichment` for metadata, or `source` for
+playable media. Playback source cards appear under Integrations → Library
+sources. Use the plugin's normal playback handlers to provide the media.
+
 ## Files
 
 ```text
@@ -114,6 +119,27 @@ store it with `ether.secret.set(name, value, ttlSec?)` (or `SecretWriteHost` /
 playable source headers and `http.hash`. Owner-configured settings secrets can never
 be overwritten or deleted by a plugin.
 
+For a signed-in HTTPS share, return a `range` source with
+`httpBasicAuth: {addressSetting, usernameSetting, passwordSecret}`. These are
+setting names. Declare the password as a secret and request the share's network
+permission. Ether opens files and follows redirects within the configured
+HTTPS origin and folder. Pair a setting named `<prefix>Address` with an integer setting
+named `<prefix>Connections` (1–6, default 2) so metadata, probes and playback
+share one allowance from the first request. For other setting names, put
+`shareConnectionsSetting` on the address field with the connection setting's
+key. See [playable sources](../docs/plugin-kinds.md).
+
+## Conditional settings
+
+Add `"visibleWhen": {"key": "useProxy", "equals": true}` to a field to show it
+when the `useProxy` setting is on. Use `"in": ["http", "https"]` in place of
+`"equals"` to match any listed value. Match the JSON value and its type.
+Top-level sections can refer to each other's fields. Within a nested group or
+repeated row, use a sibling key. A field cannot refer to itself.
+The settings drawer and guided setup update as the owner edits the form.
+Hidden fields keep their values and follow the same validation rules, so leave
+them optional if your plugin only requires them in some modes.
+
 ## Capability → routes → host services
 
 | Capability | Plugin surface | Host services commonly needed |
@@ -125,7 +151,7 @@ be overwritten or deleted by a plugin.
 | stream_source / debrid_provider | Stremio stream; lazy open (`GET /ether/open/{id}`) / debrid routes; opt-in category search (`source.search` → `GET /ether/search`, `GET /ether/files/{id}`) | HTTPFetch, SecretGet |
 | debrid_cache_hints | `POST /ether/debrid/hints` on a viewer's Play: which listed torrents a debrid service holds ([plugin-debrid.md](../docs/plugin-debrid.md)) | HTTPFetch, SecretGet, KV |
 | debrid_cache_hints_search | the same route when a title's search results are gathered (up to 100 public torrents, deadline in `X-Ether-Deadline`); valid on its own, never asked at Play, also beside debrid_cache_hints | HTTPFetch, SecretGet, KV |
-| metadata | `/meta/{type}/{id}.json`, contributes.metadata | HTTPFetch, CatalogGet |
+| metadata | `contributes.metadata`: `POST /ether/metadata/resolve` (or Stremio `/meta/{type}/{id}.json`); opt-in full library "Details from" source (`source: true`) answering `POST /ether/metadata/{lookup,find,search,seasons,episodes,episode-orders,images,person,lists}` | HTTPFetch, SecretGet, KV, CatalogGet |
 | notify / events | notify send/test; event subscribe (`POST /ether/event`) + custom `events.publish` | HTTPFetch, SecretGet, KV, PublishEvent (`ether.events.publish`) |
 | flow_actions | `contributes.flowActions` + `POST /ether/v1/flow-actions/{key}` (with `X-Ether-Idempotency-Key`) | KV (idempotency deduplication), HTTPFetch, PublishEvent |
 | ui / tools | ViewSpec page/action or declared tool | Settings, KV; grant only data the action needs |
@@ -313,6 +339,20 @@ With `kind_resolver` and `permissions.sources: "search"` (or `"acquire"`, plus
   indexers in `indexers: [{indexerId, indexer, kind, medianMs?, lastMs?, lastError?}]`
   (`kind`: `newznab`, `torznab`, `builtin`, `stremio`, `zilean`, `addon`), with
   sanitized error codes and no API keys, URLs, or cookies.
+- **Usenet file listings and wait limits:** use
+  `{kind: "release_files", candidate, detach: true}` to start or join a listing
+  without waiting. Up to three new detached listings can be active per plugin.
+  Use `timeoutMs: 2000` on Usenet `release_files` or `usenet_check` to limit the
+  wait. If either call returns `{candidates: [], started: true}`, repeat the same
+  query later to collect the result. Use `ResolveSourcesWithResult` in Go
+  to read `Started`. These fields require hosted API revision 2.
+- **Source search purpose:** on Ether-started hosted `stream` and `sourceSearch`
+  calls, read `ctx.searchPurpose` (`ctx.SearchPurpose` in Go). Possible values
+  are `playback`, `detail`, `warmup`, `availability`, and `unknown`. Use a
+  conservative search when the value is missing or unknown. Ether supplies
+  this metadata separately from client query parameters. Check
+  `ctx.hostApiVersion >= 2` (`ctx.HostAPIVersion` in Go) for revision 2 support.
+
 - **Usenet article availability (`kind: "usenet_check"`):** pass `candidate` or
   `nzbUrl` for a bounded (32-article) background-priority NNTP check sharing
   Ether's per-NZB verdict cache (good 15 min, bad 30 min; reused at Play and
@@ -324,6 +364,40 @@ With `kind_resolver` and `permissions.sources: "search"` (or `"acquire"`, plus
   allowance (default 20/UTC day, editable under Sources › Indexers › Daily
   budgets); once spent, Ether returns `rate_limited` (HTTP 429) with
   `retryAfterSec`, `retryAt`, and `Retry-After`.
+
+## Metadata sources (`Details from`)
+
+A `metadata` plugin without `source: true` resolves individual foreign items for list/collection hydration via `POST /ether/metadata/resolve` (`{id, type, ids?, title?, year?}` → `{title}`).
+
+To let owners pick your plugin in a catalogue or collection library's **Details from** selector alongside TMDB and TheTVDB, opt in on `ether.contributes.metadata` (native plugins only, not `ether.stremio` add-ons):
+
+```json
+{
+  "metadata": {
+    "types": ["movie", "show"],
+    "source": true,
+    "episodeOrders": ["aired", "dvd", "absolute", "group:*"],
+    "people": true,
+    "images": true,
+    "search": true,
+    "lists": true
+  }
+}
+```
+
+Ether registers enabled source plugins in `core.MetadataSources` as `plugin:<pluginId>` and lists them in `GET /api/metadata/sources` using the plugin's display name and declared `types`. Every route is a `POST` under `/ether/metadata/*` (10 s / 100,000-unit viewer-path budget; `ai.complete` and `media.probe` stay refused on viewer metadata paths):
+
+- `POST /ether/metadata/lookup` (`metadataLookup` / `Routes.MetadataLookup`): `{id, type, source, refresh?}` → `{title}` (`MetadataTitle`, supporting ISO `"YYYY-MM-DD"` dates and `runtimeMinutes`) or HTTP `404`.
+- `POST /ether/metadata/find` (`metadataFind` / `Routes.MetadataFind`): `{ids: {tmdb?, imdb?, tvdb?}, type}` → `{refs: [{id, type, source?}]}` mapping external IDs into your provider IDs.
+- `POST /ether/metadata/search` (`search: true`): `{title, year?, type, language?}` → `{hits: [{ref, ids?, title, year?, released?, summary?, posterPath?}]}`.
+- `POST /ether/metadata/seasons` (`"show"` in `types`): `{ref, order: {source, kind}, refresh?}` → `{seasons: [{ref, season, title?, summary?, posterPath?, airDate?, episodeCount}]}`.
+- `POST /ether/metadata/episodes` (`"show"` in `types`): `{ref, order: {source, kind}, season, refresh?}` → `{episodes: [{ref, ids?, aired?, season, episode, absolute?, airDate?, title?, summary?, stillPath?, runtimeMinutes?}]}`.
+- `POST /ether/metadata/episode-orders` (optional when `"group:*"` is in `episodeOrders`): `{ref}` → `{orders: [{kind: "group:<id>", label}]}`.
+- `POST /ether/metadata/images` (`images: true`): `{id, type?, source}` → `{artwork: {posters?, backdrops?, logos?, stills?}}`.
+- `POST /ether/metadata/person` (`people: true`): `{id, type?, source}` → `{person}` or HTTP `404`.
+- `POST /ether/metadata/lists` (`lists: true`): `{kind: "trending" | "popular" | "new", type, page}` → `{hits}`.
+
+When a plugin metadata source is disabled, rate-limited, or fails, Ether falls back gracefully to cached title details or the next configured compatible metadata source.
 
 ## Poster badges
 
@@ -376,8 +450,8 @@ than billed as guest wall time):
 
 | Route group | Effective deadline | Effective unit budget |
 |---|---|---|
-| `/stream/*`, `/ether/open*` | 3 s (20 s for Stremio add-ons) | 30,000 units (200,000 for Stremio) |
-| `/ether/search`, `/ether/files/*` (source category search) | 10 s | 100,000 units |
+| `/stream/*`, `/ether/open*` | 3 s (60 s for Stremio add-on `/stream/*`) | 30,000 units (600,000 for Stremio `/stream/*`) |
+| `/ether/search`, `/ether/files/*`, `/ether/nzb/*` (source category search and release lookup) | 10 s | 100,000 units |
 | `/subtitles/*`, `/ether/subtitles/*` | 5 s (10 s for Stremio add-ons) | 50,000 units (100,000 for Stremio) |
 | `/ether/v1/kinds/*/resolve` | 12 s | 120,000 units |
 | `/ether/v1/kinds/*/live/resolve`, `/ether/v1/kinds/*/match` | 5 s | 50,000 units |
@@ -467,6 +541,15 @@ Fill `/stream/{type}/{id}.json` with `{streams:[{url:"https://YOUR_HOST/video.mp
 using an owner-configured source, not hard-coded credentials. Declare YOUR_HOST
 in network permissions if the plugin fetches it. Return lazy stream descriptors
 for work that should happen only on a viewer pick. See `sdk/examples/easydebrid`.
+If your upstream answered only part of what it holds (a provider timed out,
+a page limit was hit), add a top-level `"incomplete": true` beside `streams`.
+Ether marks the search incomplete: the rows are shown, the answer is not kept
+as final, and your source is asked again next time. It does not count as a
+failure. A kind's own resolve that searched it does not keep "not available
+yet" after an empty result and does not reuse candidates from a partial one.
+A source it opens, or one still preparing after it was opened, is still kept.
+For a kind served by a remote host the mark does not reach its resolve yet,
+as for a failed lookup today. Older Ether ignores the field.
 
 To serve Music or Books searches too, declare
 `contributes.source.search: {categories: [3000, 7000]}` and add the
@@ -475,6 +558,13 @@ To serve Music or Books searches too, declare
 `{files: [{path, size}]}`) and `openStream` with `file` / `fileIndex`. Declare
 the host the opened URL lives on in `permissions.network`. See
 "Source plugins that answer category searches" in docs/plugin-kinds.md.
+
+For Usenet releases, a category search can supply `ether.nzbXml` (inline XML),
+`ether.nzb` (an ID served by `sourceNZB` / `SourceNZB` / `source_nzb`), or
+`ether.nzbRef` (a permanent reference from `nzb_request`). Give the result an
+`ether.releaseName` and, if needed, an `ether.password` for its archive. Ether
+stores the NZB and uses the owner's Usenet provider for checks and playback.
+See [the NZB example](../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
 
 If the file is already on disk in a folder the owner granted you, skip the
 lazy round trip: with `folders:read`, answer the same searches with
@@ -548,6 +638,36 @@ Edit `settings.schema.json`, `contributes.setup.steps`, and `/ether/v1/setup/…
 together. Required setup gates library sync until passed or owner-skipped. Use
 field-keyed validation errors, never secrets in test responses. The generated
 integration template also demonstrates `$ref` settings with translated labels.
+
+Use `contributes.setup.intro` above the steps and `contributes.setup.closing`
+after every step passes or is skipped. Both support Markdown paragraphs and links
+and accept up to 300 characters for inline copy. Use `title` and one short
+`body` paragraph for each step. `fieldHelp` adds help for named fields. `testLabel`, `continueLabel`, `skipLabel`, `actionLabel`, and `linkLabel`
+can replace the console defaults. Use `$t:key` for translated copy. Older
+`label` and `hint` still work. Set `optional: true` for a step that must not gate
+the plugin.
+
+- `grant: "folders"` shows the folder picker; declare `permissions.folders: "read"`.
+- `action: "/ether/action/<key>"` runs on a button press. Return `detail` or `toast`
+  for feedback, or `job` to start work and show its progress. A step with only an
+  action completes when the action succeeds, including when a job starts.
+- `appToken: "<adapter key>"` creates credentials for the chosen viewer using the
+  plugin's declared frontend adapter. Ether shows the credentials and address in
+  the step; it never writes the credentials into plugin settings.
+- `pairing: {start, poll}` shows a device code, a QR code and live status. Declare
+  two POST routes below `/ether/v1/setup/<step>/`. Start returns `code`,
+  `verificationUrl`, `expiresAt` and a private `handle`. Poll receives the handle
+  and returns `pending`, `paired`, `expired`, or `failed` in `status`. Return
+  `paired` after saving the connection. Ether saves the step's settings before
+  start, keeps the handle sealed, and completes the step when pairing succeeds.
+  Keep polls safe to repeat and let unused handles expire. Use a separate step
+  for an action, folder grant, app credentials, link, or test.
+  See the [SDK example](typescript/README.md#device-pairing-in-guided-setup).
+- `waitFor: true` needs a `test`. While the step is open and its inputs are saved,
+  Ether calls the test every few seconds and offers **Check again**. Keep tests
+  cheap and safe to repeat. A test's `detail` is shown on success and failure.
+- `link: "/sources"` (or another console route) needs a `test`. The wizard returns
+  to the same step on browser Back and checks whether the owner completed it.
 
 ### 8. Folder reader
 
@@ -762,8 +882,12 @@ In the SDKs, call `streamUrl(ctx, itemRef, partIndexOrOpts?)` (TypeScript),
 `ctx.StreamURLWithOptions(itemRef, StreamURLOptions{PartIndex, Source, Fallback, Absolute, Wait})` or
 `ctx.StreamPartURL(itemRef, partIndex)` (Go), or
 `ctx.stream_url(item_ref, part_index=..., source=..., fallback=True, absolute=...)` (Python); an unpinned
-item ticket also accepts `/ether/v1/kind-media/{ticket}?part=N`. Default stream
-URLs remain root-relative; `{ absolute: true }` prepends the request's
+item ticket also accepts `/<mount>/.ether-media/{ticket}?part=N`. Use the URL
+returned by the host. Adapter stream URLs use the reserved `/.ether-media/`
+path under the adapter's mount and work through a proxy that forwards the full
+mount. The ticket is its own credential. The original
+`/ether/v1/kind-media/{ticket}` endpoint remains available. Default stream
+URLs are root-relative. `{ absolute: true }` prepends the request's
 `X-Ether-Origin` (falling back to the adapter's first published address in
 `frontends["plugin:<id>:<adapter>"].publishedAddresses`, preserving any path
 prefix, when the request has none). Multi-file
@@ -866,6 +990,18 @@ viewer identity always comes from Ether's authenticated request context (and the
 host-minted, request-scoped `X-Ether-Viewer-Token` header on remote plugin
 callbacks) — never from guest-supplied parameters.
 
+**Pairing sign-in:** On an `ether_token` or `basic` adapter, declare exact
+POST subpaths in `frontendAdapters[].pairingPaths`. Without Authorization,
+Ether forwards only those paths, as `/.pairing/<original path>` inside that
+adapter's handler. There is no viewer, and the only permitted Ether host
+action is one of `frontend.quickConnect.initiate(device)`,
+`frontend.quickConnect.poll(secret)`, or `frontend.exchangeCode(code)` per
+request. Use the existing Quick Connect form to approve the code shown by
+the client, or create a one-time code in Connect apps for the client to
+exchange. Both issue the same adapter-scoped credential as Connect apps.
+See [the example](examples/frontend-pairing/README.md) and
+[pairing sign-in](../docs/plugin-kinds.md#pairing-sign-in).
+
 Hosted QuickJS (`plugin.js`):
 
 ```js
@@ -924,6 +1060,13 @@ class Adapter:
 ```
 
 
+## Keep plugin views small
+
+A ViewSpec page body can contain up to 40 blocks, including controls and
+pagination buttons. A block container can hold up to 40 child blocks. The
+entire view response (spec and data together) must fit within 1 MiB. Page
+through larger lists and send only the data used by the current page.
+
 ## Report route failures to the owner
 
 Return a non-2xx status and a JSON body in this shape:
@@ -946,3 +1089,9 @@ unimplemented optional catalogue changes feed.
 In TypeScript, throw `new PluginHttpError(429, "rate_limited", message, 300)`.
 In Python, raise `PluginHttpError(429, "rate_limited", message, retry_after_seconds=300)`.
 In Go, return `&etherplugin.RouteError{Status: 429, Code: "rate_limited", Message: message, RetryAfterSeconds: 300}`.
+
+For a password-based sign-in integration, declare the remote `sign_in`
+capability and implement both verification and lookup. Return immutable account
+IDs and effective groups. Keep request credentials out of settings, storage,
+logs, errors and response bodies. See the sign-in provider protocol in
+[Plugin kinds](../docs/plugin-kinds.md#sign-in-providers).

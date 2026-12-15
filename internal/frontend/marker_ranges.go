@@ -22,3 +22,11 @@ type MarkerRanges interface {
 type CachedMarkerRanges interface {
 	CachedMarkers(context.Context, RatingKey, MediaInfo) ([]MarkerRange, error)
 }
+
+// RemoteMarkerWarmer starts enabled lookups for a probed source without
+// waiting for them. Each returned channel closes when one lookup finishes.
+type RemoteMarkerWarmer interface {
+	CachedMarkerRanges
+	CanWarmMarkers(Title) bool
+	WarmMarkers(Title, MediaInfo) []<-chan struct{}
+}

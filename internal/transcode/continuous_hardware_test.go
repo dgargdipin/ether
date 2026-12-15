@@ -21,7 +21,9 @@ func TestContinuousHardwareRecovery(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			runner := &continuousHardwareRunner{fakeRunner: newFakeRunner()}
 			m := newTestManager(t, runner.fakeRunner, config.Transcode{}, WithoutHWDetection(), WithRunner(runner))
-			m.hw = core.HWAccel{Name: mode, Device: "/dev/dri/renderD129", Encoders: []string{"h264_" + mode}}
+			m.editTestState(func(st *hardwareState) {
+				st.hw = core.HWAccel{Name: mode, Device: "/dev/dri/renderD129", Encoders: []string{"h264_" + mode}}
+			})
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			e := &continuousEncoder{m: m, continuousProcess: &continuousProcess{ctx: ctx, cancel: cancel}, dir: t.TempDir(), stream: newContinuousFanout(), req: EncoderRequest{Source: RawFormat{Width: 320, Height: 180, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}, Decision: core.Decision{VideoCodec: "h264", AudioCodec: "aac", BitrateKbps: 1500}, SegmentDuration: 2 * time.Second, LiveSource: true}}
@@ -73,7 +75,9 @@ func TestContinuousHardwareRecovery(t *testing.T) {
 		var logs bytes.Buffer
 		m := newTestManager(t, runner.fakeRunner, config.Transcode{}, WithoutHWDetection(), WithRunner(runner))
 		m.log = slog.New(slog.NewJSONHandler(&logs, nil))
-		m.hw = core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}
+		m.editTestState(func(st *hardwareState) {
+			st.hw = core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}
+		})
 		enc, err := m.StartEncoder(t.Context(), EncoderRequest{Source: RawFormat{Width: 320, Height: 180, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}})
 		if err != nil {
 			t.Fatal(err)
@@ -97,7 +101,9 @@ func TestContinuousVAAPIArgsAndLowLatencySegment(t *testing.T) {
 		t.Run("device="+wantDev, func(t *testing.T) {
 			runner := &continuousHardwareRunner{fakeRunner: newFakeRunner()}
 			m := newTestManager(t, runner.fakeRunner, config.Transcode{}, WithoutHWDetection(), WithRunner(runner))
-			m.hw = core.HWAccel{Name: AccelVAAPI, Device: dev, Encoders: []string{"h264_vaapi"}}
+			m.editTestState(func(st *hardwareState) {
+				st.hw = core.HWAccel{Name: AccelVAAPI, Device: dev, Encoders: []string{"h264_vaapi"}}
+			})
 			enc, err := m.StartEncoder(t.Context(), EncoderRequest{
 				Source:          RawFormat{Width: 1280, Height: 720, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"},
 				Decision:        core.Decision{VideoCodec: "h264", AudioCodec: "aac", BitrateKbps: 5000},

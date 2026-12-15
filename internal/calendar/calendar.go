@@ -97,10 +97,14 @@ const (
 type Service struct {
 	o Options
 
-	mu    sync.Mutex
-	cache map[string]cached
-	// lastPass is when the last background pass finished (zero: never).
-	lastPass time.Time
+	mu              sync.Mutex
+	cache           map[string]cached
+	cacheGeneration uint64
+	mirror          catalog.CalendarRefreshStatus
+
+	refreshMu    sync.Mutex
+	lastAttempts map[core.RatingKey]time.Time
+	failedShows  map[core.RatingKey]bool
 }
 
 type cached struct {
@@ -119,7 +123,11 @@ func New(o Options) *Service {
 	if o.Image == nil {
 		o.Image = func(path string, _ int) string { return path }
 	}
-	return &Service{o: o, cache: map[string]cached{}}
+	return &Service{
+		o: o, cache: map[string]cached{},
+		lastAttempts: make(map[core.RatingKey]time.Time),
+		failedShows:  make(map[core.RatingKey]bool),
+	}
 }
 
 // Query selects a calendar.
@@ -151,7 +159,8 @@ type Response struct {
 	GeneratedAt time.Time `json:"generatedAt"`
 	// Warming is set until the first background pass has mirrored followed
 	// shows' seasons, so the owner knows more episodes are on the way.
-	Warming bool `json:"warming,omitempty"`
+	Warming bool                           `json:"warming,omitempty"`
+	Mirror  *catalog.CalendarRefreshStatus `json:"mirror,omitempty"`
 }
 
 // Viewer is a household member as the calendar shows them.
@@ -233,20 +242,49 @@ const (
 
 // Calendar returns the calendar for q, reusing a recent assembly.
 func (s *Service) Calendar(ctx context.Context, q Query) (*Response, error) {
-	q = normalize(q, s.o.Now())
-	key := q.cacheKey()
 	now := s.o.Now()
+	q = normalize(q, now)
+	key := q.cacheKey()
+	today := now.In(q.Location).Format(time.DateOnly)
 	s.mu.Lock()
-	if c, ok := s.cache[key]; ok && now.Sub(c.at) < cacheTTL {
+	if c, ok := s.cache[key]; ok && now.Sub(c.at) >= 0 && now.Sub(c.at) < cacheTTL && c.resp.Today == today {
 		s.mu.Unlock()
 		return c.resp, nil
 	}
+	generation, mirror := s.cacheGeneration, s.mirror
 	s.mu.Unlock()
+
+	if store, ok := s.o.Catalog.(refreshStatusStore); ok {
+		shared, err := store.CalendarRefreshStatus(ctx)
+		if err != nil {
+			s.o.Logger.Debug("calendar: read mirror status", "err", err)
+		} else {
+			s.mu.Lock()
+			// Refresh or another reader may have published a newer status
+			// while this read was in flight.
+			if generation == s.cacheGeneration && shared.Generation != "" && shared.Generation != s.mirror.Generation {
+				s.mirror = shared
+				s.invalidateLocked()
+			}
+			generation, mirror = s.cacheGeneration, s.mirror
+			s.mu.Unlock()
+		}
+	}
+
 	resp, err := s.build(ctx, q, now)
 	if err != nil {
 		return nil, err
 	}
+	resp.Warming = mirror.LastSuccess.IsZero()
+	if mirror.Generation != "" {
+		resp.Mirror = &mirror
+	}
+
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if generation != s.cacheGeneration {
+		return resp, nil
+	}
 	if len(s.cache) >= cacheSize {
 		for k, c := range s.cache {
 			if now.Sub(c.at) >= cacheTTL || len(s.cache) >= cacheSize {
@@ -255,15 +293,19 @@ func (s *Service) Calendar(ctx context.Context, q Query) (*Response, error) {
 		}
 	}
 	s.cache[key] = cached{at: now, resp: resp}
-	s.mu.Unlock()
 	return resp, nil
 }
 
 // Invalidate drops cached calendars.
 func (s *Service) Invalidate() {
 	s.mu.Lock()
-	s.cache = map[string]cached{}
+	s.invalidateLocked()
 	s.mu.Unlock()
+}
+
+func (s *Service) invalidateLocked() {
+	clear(s.cache)
+	s.cacheGeneration++
 }
 
 func normalize(q Query, now time.Time) Query {
@@ -306,8 +348,9 @@ func dateOf(t time.Time) time.Time {
 }
 
 type interest struct {
-	reasons map[string]bool
-	viewers map[int64]bool
+	reasons   map[string]bool
+	viewers   map[int64]bool
+	household bool
 	// collections is the Look Ahead collections listing a movie.
 	collections []string
 }
@@ -318,7 +361,9 @@ func (in *interest) add(viewer int64, reason string) {
 		in.viewers = map[int64]bool{}
 	}
 	in.reasons[reason] = true
-	if viewer != 0 {
+	if viewer == 0 {
+		in.household = true
+	} else {
 		in.viewers[viewer] = true
 	}
 }
@@ -332,9 +377,6 @@ func (s *Service) build(ctx context.Context, q Query, now time.Time) (*Response,
 		From: q.From.Format(time.DateOnly), To: q.To.Format(time.DateOnly),
 		Today: dateOf(now.In(q.Location)).Format(time.DateOnly), Viewers: []Viewer{}, Entries: []Entry{}, GeneratedAt: now.UTC(),
 	}
-	s.mu.Lock()
-	resp.Warming = s.lastPass.IsZero()
-	s.mu.Unlock()
 	scope := map[int64]*core.User{}
 	for i := range users {
 		u := users[i]
@@ -525,7 +567,8 @@ type pick struct {
 // must share a genre with what the household follows and must not already
 // be on the calendar; "popular" takes the most popular regardless.
 func (s *Service) discoverMovies(ctx context.Context, q Query, from, until time.Time, shows, movies map[core.RatingKey]*interest) ([]pick, error) {
-	weeks := int(until.Sub(from).Hours()/(24*7)) + 1
+	const week = 7 * 24 * time.Hour
+	weeks := int((until.Sub(from) + week - 1) / week)
 	limit := weeks * 6
 	if q.Movies == "foryou" {
 		limit = weeks * 3
@@ -645,9 +688,16 @@ func (s *Service) taste(ctx context.Context, shows, movies map[core.RatingKey]*i
 	return out, nil
 }
 
+// episodeHasAirTime also accepts schedule sources that predate the precision
+// flag and provide a timestamp with a time of day.
+func episodeHasAirTime(e catalog.ScheduleEntry) bool {
+	air := e.Title.Released.UTC()
+	return e.PreciseAirTime || !air.Equal(air.Truncate(24*time.Hour))
+}
+
 // entry turns a mirrored title into a calendar entry for the viewers in
-// scope it is for and allowed to see. Interest without viewers (Look Ahead,
-// taste, popular) is for everyone in scope.
+// scope it is for and allowed to see. Household interest includes everyone
+// in scope who is allowed to see the title.
 func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *interest, scope map[int64]*core.User, q Query, now time.Time) (Entry, bool) {
 	if in == nil {
 		return Entry{}, false
@@ -655,7 +705,7 @@ func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *intere
 	t := e.Title
 	var viewers []int64
 	for id, u := range scope {
-		if len(in.viewers) > 0 && !in.viewers[id] {
+		if !in.household && !in.viewers[id] {
 			continue
 		}
 		if s.o.Allowed(ctx, u, &t) {
@@ -679,8 +729,7 @@ func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *intere
 	switch t.Type {
 	case core.TypeEpisode:
 		en.Kind = KindEpisode
-		// The mirror stores date-only episode metadata at UTC midnight.
-		if air.Hour() != 0 || air.Minute() != 0 || air.Second() != 0 {
+		if episodeHasAirTime(e) {
 			en.AirAt = &air
 		}
 		en.Open = t.ShowKey.String()

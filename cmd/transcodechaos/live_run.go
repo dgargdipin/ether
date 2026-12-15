@@ -118,6 +118,17 @@ func runLive(o liveOptions) error {
 	if len(rows) == 0 {
 		return fmt.Errorf("no live rows selected")
 	}
+	var err error
+	fixtureUsesFF := o.FixtureFF == "" || o.FixtureFF == o.FF
+	o.FF, o.FP, err = resolveChaosTools(o.FF, o.FP)
+	if err != nil {
+		return err
+	}
+	if fixtureUsesFF {
+		o.FixtureFF = o.FF
+	} else if o.FixtureFF, err = resolveExecutable(o.FixtureFF); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Minute)
 	defer cancel()
 	started := time.Now()
@@ -620,17 +631,23 @@ func summarise(p protocolReport, av *avResult, tune float64) viewerSummary {
 		if av.ItemError != nil {
 			v.ClientErrors = append(v.ClientErrors, fmt.Sprintf("item %s %d", av.ItemError.Domain, av.ItemError.Code))
 		}
-		seen := map[int]bool{}
+		type eventKey struct {
+			domain  string
+			code    int
+			warning bool
+		}
+		seen := map[eventKey]bool{}
 		for _, e := range av.ErrorLog {
-			warning := strings.HasPrefix(e.Comment, "Warning:")
-			if !seen[e.Code] {
-				if warning {
-					v.Warnings = append(v.Warnings, fmt.Sprintf("%d @%.0fs %s", e.Code, e.At, e.Comment))
-				} else {
-					v.ClientErrors = append(v.ClientErrors, fmt.Sprintf("errorlog %d @%.0fs", e.Code, e.At))
-				}
+			key := eventKey{e.Domain, e.Code, strings.HasPrefix(e.Comment, "Warning:")}
+			if seen[key] {
+				continue
 			}
-			seen[e.Code] = true
+			seen[key] = true
+			if key.warning {
+				v.Warnings = append(v.Warnings, fmt.Sprintf("%d @%.0fs %s", e.Code, e.At, e.Comment))
+			} else {
+				v.ClientErrors = append(v.ClientErrors, fmt.Sprintf("errorlog %d @%.0fs", e.Code, e.At))
+			}
 		}
 		n := len(av.ContentFrames)
 		recent := 0
@@ -660,7 +677,7 @@ func summarise(p protocolReport, av *avResult, tune float64) viewerSummary {
 		}
 		// Content in the newest segment, published within two target durations of the end.
 		last := len(p.SegmentLog) - 1
-		v.Recovered = last >= 0 && p.SegmentLog[last].ContentS > 0 && p.ModelFatal == "" && p.RunEndS-p.SegmentLog[last].SeenAt <= 2*math.Max(p.TargetDuration, 1)
+		v.Recovered = last >= 0 && p.SegmentLog[last].ContentS > 0 && p.SegmentLog[last].FetchedAt <= p.RunEndS && p.ModelFatal == "" && p.RunEndS-p.SegmentLog[last].SeenAt <= 2*math.Max(p.TargetDuration, 1)
 	}
 	if td, first := p.TargetDuration, p.FirstPlaylistResponseS; td > 0 && first >= td/2 && first < td {
 		v.Warnings = append(v.Warnings, fmt.Sprintf("first playlist took %.1fs, over half TD %.0fs (AVFoundation hangs at 1x TD)", first, td))

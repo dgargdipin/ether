@@ -9,8 +9,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/debuggate"
-	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 // searchCatMode records how default movie/TV category filtering behaves on
@@ -74,14 +72,14 @@ func (c *Client) saveSearchCatState(ctx context.Context, st searchCatState) {
 	if st.verified {
 		v = 1
 	}
-	if _, err := c.db.ExecContext(ctx,
-		`INSERT INTO newznab_search_modes(indexer_id, identity, mode, verified, checked_at) VALUES(?,?,?,?,?)
-		 ON CONFLICT(indexer_id) DO UPDATE SET identity=excluded.identity, mode=excluded.mode, verified=excluded.verified, checked_at=excluded.checked_at`,
-		c.indexerID(), st.identity, int(st.mode), v, st.checked.Unix()); err != nil {
-		if debuggate.Enabled(context.Background(), c.log) {
-			c.log.Debug("newznab search mode save failed", "outcome", logredact.ErrorKind(err))
-		}
-	}
+	id := c.indexerID()
+	c.saveOptional(ctx, func(ctx context.Context) error {
+		_, err := c.db.ExecContext(ctx,
+			`INSERT INTO newznab_search_modes(indexer_id, identity, mode, verified, checked_at) VALUES(?,?,?,?,?)
+			 ON CONFLICT(indexer_id) DO UPDATE SET identity=excluded.identity, mode=excluded.mode, verified=excluded.verified, checked_at=excluded.checked_at
+			 WHERE newznab_search_modes.checked_at <= excluded.checked_at`, id, st.identity, int(st.mode), v, st.checked.Unix())
+		return err
+	})
 }
 
 func (c *Client) recordSearchCatProbeMiss(identity string) {

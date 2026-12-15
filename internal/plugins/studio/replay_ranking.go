@@ -376,7 +376,7 @@ func (r *Runner) loadHistoryTraces(ctx context.Context, limit int) ([]historyRow
 		if rawTrace == "" {
 			continue
 		}
-		if err := json.Unmarshal([]byte(rawTrace), &row.trace); err != nil {
+		if err := resolver.DecodeHistoryTrace(rawTrace, &row.trace); err != nil {
 			continue
 		}
 		out = append(out, row)

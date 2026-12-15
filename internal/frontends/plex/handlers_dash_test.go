@@ -220,7 +220,7 @@ func TestStartDASH(t *testing.T) {
 		t.Fatal("no DASH session started")
 	}
 	if d.req.Protocol != core.ProtocolDASH || d.req.StartOffset != 62500*time.Millisecond ||
-		!strings.Contains(d.req.InputURL, "ps-1-client-1") || d.req.Decision.Kind != core.DecisionRemux {
+		!strings.Contains(d.req.InputURL, "ps-1-client-1") || d.req.Decision.Kind != core.DecisionRemux || !d.req.DASHOriginalQuality {
 		t.Fatalf("request %+v", d.req)
 	}
 	for path, want := range map[string]string{
@@ -260,6 +260,11 @@ func TestStartDASH(t *testing.T) {
 	f.get(t, "/video/:/transcode/universal/stop?session=web-1")
 	if dt.session("web-1") != nil {
 		t.Fatal("not stopped")
+	}
+	f.get(t, decisionPath(startPath)+"&autoAdjustQuality=1", headers...)
+	f.get(t, startPath, headers...)
+	if d := dt.session("web-1"); d == nil || d.req.DASHOriginalQuality {
+		t.Fatal("automatic quality from the decision must carry through to start")
 	}
 }
 

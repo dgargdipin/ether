@@ -25,24 +25,27 @@ const (
 // ChannelSummary is the console lineup identity: everything the list, search
 // and guide rows need, without stream URLs, items or programming.
 type ChannelSummary struct {
-	ID            string   `json:"id"`
-	Number        string   `json:"number"`
-	Name          string   `json:"name"`
-	Kind          string   `json:"kind"`
-	Private       bool     `json:"private,omitempty"`
-	Enabled       bool     `json:"enabled"`
-	HiddenApps    []string `json:"hiddenApps,omitempty"`
-	ShownApps     []string `json:"shownApps,omitempty"`
-	Favorite      bool     `json:"favorite"`
-	Rating        string   `json:"rating,omitempty"`
-	Logo          string   `json:"logo,omitempty"`
-	SourceID      string   `json:"sourceId,omitempty"`
-	GuideID       string   `json:"guideId,omitempty"`
-	GuideSourceID string   `json:"guideSourceId,omitempty"`
-	Group         string   `json:"group,omitempty"`
-	MergedInto    string   `json:"mergedInto,omitempty"`
-	ArchiveDays   int      `json:"archiveDays,omitempty"`
-	Health        string   `json:"health,omitempty"`
+	PINLocked       bool     `json:"pinLocked,omitempty"`
+	PINLockedTitles []string `json:"pinLockedTitles,omitempty"`
+	ID              string   `json:"id"`
+	Number          string   `json:"number"`
+	Name            string   `json:"name"`
+	Kind            string   `json:"kind"`
+	Private         bool     `json:"private,omitempty"`
+	Enabled         bool     `json:"enabled"`
+	HiddenApps      []string `json:"hiddenApps,omitempty"`
+	ShownApps       []string `json:"shownApps,omitempty"`
+	Favorite        bool     `json:"favorite"`
+	Rating          string   `json:"rating,omitempty"`
+	Logo            string   `json:"logo,omitempty"`
+	SourceID        string   `json:"sourceId,omitempty"`
+	GuideID         string   `json:"guideId,omitempty"`
+	GuideSourceID   string   `json:"guideSourceId,omitempty"`
+	Group           string   `json:"group,omitempty"`
+	MergedInto      string   `json:"mergedInto,omitempty"`
+	ArchiveDays     int      `json:"archiveDays,omitempty"`
+	Health          string   `json:"health,omitempty"`
+	OwnerGroupIDs   []string `json:"ownerGroupIds,omitempty"`
 
 	rawHiddenApps []string
 	numberKey     numberKey
@@ -187,6 +190,11 @@ func (s *Service) channelSummaries(ctx context.Context) ([]ChannelSummary, error
 	}
 	for i := range out {
 		out[i].HiddenApps = groupIdx.effectiveHiddenAppsFor(out[i].SourceID, out[i].Group, out[i].ID, out[i].rawHiddenApps, out[i].ShownApps)
+		if out[i].MergedInto == "" {
+			for _, group := range groupIdx.groupMemberships(out[i].SourceID, out[i].Group, out[i].ID, true) {
+				out[i].OwnerGroupIDs = append(out[i].OwnerGroupIDs, group.ID)
+			}
+		}
 	}
 
 	// Natural channel number order, matching AllowedChannels across every

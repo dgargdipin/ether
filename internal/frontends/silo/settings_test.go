@@ -2,6 +2,7 @@ package silo
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -79,6 +80,20 @@ func (p *versionedTestPreferences) PutVersioned(ctx context.Context, v *frontend
 	}
 	p.revisions[c+"/"+k]++
 	return p.revisions[c+"/"+k], time.Unix(100, 0), nil
+}
+
+func (p *versionedTestPreferences) TransactPreferences(_ context.Context, _ *frontend.Viewer, write func(*sql.Tx, frontend.PreferenceRecords) error) error {
+	return write(nil, p)
+}
+
+func (s *settingsTracks) PrepareTrackEdit(ctx context.Context, v *frontend.Viewer, scope, id string, edit frontend.TrackPreferenceEdit) (func(*sql.Tx) (func(), error), error) {
+	return func(*sql.Tx) (func(), error) {
+		patch := edit.Patch
+		if edit.PreserveQuality && patch.MaxHeight != nil && *patch.MaxHeight == s.height {
+			patch.MaxHeight, patch.PreferredQuality = nil, nil
+		}
+		return nil, s.SetScoped(ctx, v, scope, id, patch)
+	}, nil
 }
 
 func (s *settingsTracks) Get(context.Context, *frontend.Viewer) (frontend.TrackPreferences, error) {

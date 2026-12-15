@@ -3,9 +3,11 @@ package archive
 import (
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"sort"
+	"sync"
 )
 
 // span is one piece of a logical byte stream backed by a ReaderAt.
@@ -51,10 +53,7 @@ func (s *spanReader) readAt(p []byte, off int64) (int, error) {
 		if chunk > 0 {
 			m, err := sp.r.ReadAt(p[n:n+chunk], sp.off+rel)
 			n += m
-			if m < chunk {
-				if err == nil || errors.Is(err, io.EOF) {
-					err = io.ErrUnexpectedEOF
-				}
+			if err := classifyReadAt(m, chunk, err); err != nil {
 				return n, err
 			}
 		}
@@ -64,6 +63,18 @@ func (s *spanReader) readAt(p []byte, off int64) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+// classifyReadAt handles the EOF exception permitted by io.ReaderAt while
+// preserving any other failure, even when all requested bytes arrived.
+func classifyReadAt(n, want int, err error) error {
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if n < want {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 // MultiReader is an io.ReaderAt over the concatenation of volumes, e.g. a
@@ -158,6 +169,7 @@ func SplitExtents(vols []Volume, exts []Extent) ([]Extent, error) {
 type MemberReader struct {
 	sr        spanReader
 	encrypted io.ReaderAt
+	zipCheck  *memberZIPCheck
 }
 
 // NewMemberReader returns a reader over the bytes of a stored member. It
@@ -207,6 +219,9 @@ func NewMemberReader(m Member, vols []Volume) (*MemberReader, error) {
 		return nil, fmt.Errorf("archive: member %q extents cover %d bytes, want %d: %w", m.Name, pos, m.Size, ErrCorrupt)
 	}
 	mr.sr.size = pos
+	if m.zipCRC != nil {
+		mr.zipCheck = &memberZIPCheck{name: m.Name, want: *m.zipCRC}
+	}
 	return mr, nil
 }
 
@@ -216,7 +231,42 @@ func (r *MemberReader) ReadAt(p []byte, off int64) (int, error) {
 	if r.encrypted != nil {
 		return r.encrypted.ReadAt(p, off)
 	}
-	return r.sr.readAt(p, off)
+	n, err := r.sr.readAt(p, off)
+	if r.zipCheck != nil && (err == nil || err == io.EOF) {
+		if checkErr := r.zipCheck.check(p[:n], off, r.sr.size); checkErr != nil {
+			return n, checkErr
+		}
+	}
+	return n, err
+}
+
+// memberZIPCheck keeps a checksum of contiguous reads starting at offset
+// zero. A seek can read any range without fetching skipped bytes. The lock
+// guards the checksum only, so upstream range reads can still run in parallel.
+type memberZIPCheck struct {
+	mu   sync.Mutex
+	next int64
+	crc  uint32
+	want uint32
+	name string
+}
+
+func (c *memberZIPCheck) check(p []byte, off, size int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if off == 0 {
+		c.next, c.crc = 0, 0
+	}
+	if off != c.next {
+		return nil
+	}
+	crc := crc32.Update(c.crc, crc32.IEEETable, p)
+	next := off + int64(len(p))
+	if next == size && crc != c.want {
+		return fmt.Errorf("archive: zip member %q checksum mismatch: %w", c.name, ErrCorrupt)
+	}
+	c.next, c.crc = next, crc
+	return nil
 }
 
 // Size returns the member size.

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -22,7 +23,7 @@ func TestSuggestionsViewerFiltersAndPaging(t *testing.T) {
 					t.Fatalf("scope %+v", req)
 				}
 				return []frontend.Row{
-					{ID: "continue", Purpose: frontend.RowContinue, Items: []frontend.Title{{Key: 99, Type: "movie"}}},
+					{ID: "continue", Purpose: frontend.RowContinue, Layout: frontend.RowLayout{Present: core.RowPresentation{RowID: "continue-watching"}}, Items: []frontend.Title{{Key: 99, Type: "movie"}}},
 					{ID: "picks", Purpose: frontend.RowRecommendation, Items: []frontend.Title{{Key: 1, Type: "movie", Title: "First"}, {Key: 2, Type: "show", Title: "Series"}, {Key: 3, Type: "movie", Title: "Third"}}},
 					{ID: "duplicate", Purpose: frontend.RowRecommendation, Items: []frontend.Title{{Key: 1, Type: "movie"}}},
 				}, nil

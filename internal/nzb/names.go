@@ -35,6 +35,12 @@ func (k Kind) String() string {
 	return "kind(" + strconv.Itoa(int(k)) + ")"
 }
 
+// IsPayload reports whether this kind can be downloaded as a posted
+// file. Repair volumes are metadata; unknown kinds may be obfuscated data.
+func (k Kind) IsPayload() bool {
+	return k != KindPar2
+}
+
 // IsArchive reports whether the kind is a volume of a multi-file set.
 func (k Kind) IsArchive() bool {
 	return k == KindRAR || k == KindSevenZip || k == KindZIP || k == KindSplit

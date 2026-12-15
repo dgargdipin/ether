@@ -73,13 +73,19 @@ func RevokeAllOwnerAPI(ctx context.Context, db *sql.DB) (int64, error) {
 }
 
 // Owner API tokens are named grants on SurfaceOwnerAPI that a script uses
-// for the owner API. Each carries exactly one scope, read or full, and ends
-// only when revoked: it has no idle expiry. Sign-out everywhere and the
+// for the owner API. Each carries exactly one scope, read or full, and has
+// no idle expiry. Sign-out everywhere and the
 // device list never touch one; console sign-ins never depend on one.
 const (
 	ownerAPIProduct = "Ether Owner API"
 	ownerAPINameMax = 64
+	ownerAPIPrefix  = grantPrefix + "owner."
 )
+
+// IsOwnerAPICredential identifies token attempts independently of sign-ins.
+func IsOwnerAPICredential(credential string) bool {
+	return strings.HasPrefix(credential, ownerAPIPrefix)
+}
 
 // ownerAPINoExpiry (9999-12-31T23:59:59.999Z) is stored as the expiry
 // of an owner API token created without one, so the sliding TTL and
@@ -120,10 +126,10 @@ func validOwnerAPIName(name string) bool {
 // the future. The secret is returned once; only its hash is stored.
 func (g *Grants) IssueOwnerAPI(ctx context.Context, ownerID int64, name, scope string, expires time.Time) (string, OwnerAPIGrant, error) {
 	if !validOwnerAPIScope(scope) {
-		return "", OwnerAPIGrant{}, errors.New("identity: owner API scope must be read or full")
+		return "", OwnerAPIGrant{}, ErrOwnerAPIScope
 	}
 	if !validOwnerAPIName(name) {
-		return "", OwnerAPIGrant{}, errors.New("identity: invalid owner API token name")
+		return "", OwnerAPIGrant{}, ErrOwnerAPIName
 	}
 	created := g.now().UnixMilli()
 	until, listed := ownerAPINoExpiry, int64(0)
@@ -152,7 +158,11 @@ func (g *Grants) IssueOwnerAPI(ctx context.Context, ownerID int64, name, scope s
 }
 
 // ErrOwnerAPIExpiry rejects an owner API expiry that is not in the future.
-var ErrOwnerAPIExpiry = errors.New("identity: owner API token expiry must be in the future")
+var (
+	ErrOwnerAPIExpiry = errors.New("identity: owner API token expiry must be in the future")
+	ErrOwnerAPIScope  = errors.New("identity: owner API scope must be read or full")
+	ErrOwnerAPIName   = errors.New("identity: invalid owner API token name")
+)
 
 // insertOwnerAPI stores a new owner API grant. Unlike IssueScoped it locks
 // the owner row first, so the insert serializes with a concurrent disable,
@@ -169,7 +179,7 @@ func (g *Grants) insertOwnerAPI(ctx context.Context, ownerID int64, device core.
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
 	}
-	token := grantPrefix + base64.RawURLEncoding.EncodeToString(raw[:])
+	token := ownerAPIPrefix + base64.RawURLEncoding.EncodeToString(raw[:])
 	hash, _ := grantHash(token)
 	tx, err := g.db.BeginTx(ctx, nil)
 	if err != nil {

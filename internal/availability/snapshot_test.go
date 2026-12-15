@@ -118,9 +118,11 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 	title := x.cat.titles[core.MovieKey(1)]
 	title.HomeReleased = x.now.Add(-time.Hour)
 	x.cat.titles[title.Key] = title
-	if err := x.s.retainFeed(t.Context(), x.f.sources[0], []core.Release{{ID: "good", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"}}); err != nil {
+	x.s.Observe(t.Context(), &title, core.Release{ID: "good", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"})
+	if _, err := x.s.db.ExecContext(t.Context(), `DELETE FROM availability_gate`); err != nil {
 		t.Fatal(err)
 	}
+	x.s.clearVisibility()
 	v := &blockingCandidate{fakeValidator: x.v, entered: make(chan struct{}), resume: make(chan struct{})}
 	x.s.d.Validator = v
 	copies.Store(0)
@@ -179,7 +181,7 @@ func TestDiscoverySnapshotOwnsInputs(t *testing.T) {
 	x.c.Usenet.Providers[0].Enabled = false
 	x.f.sources[0].Generation = "changed"
 	x.f.sources[0].Categories[0] = 5000
-	if input.availability.IndexerIDs[0] != "f" || input.feeds[0].Generation != "one" || input.feeds[0].Categories[0] != 2000 || !input.usable("") || input.policy != policy {
+	if input.availability.IndexerIDs[0] != "f" || input.sources.all[0].Generation != "one" || input.sources.all[0].Categories[0] != 2000 || !input.usable("") || input.policy != policy {
 		t.Fatal("snapshot aliases mutable dependency")
 	}
 	if next := x.s.discoverySnapshot(); next.policy == policy || next.usable("") {
@@ -222,17 +224,18 @@ func TestDiscoverySnapshotRecentOperations(t *testing.T) {
 	title := x.cat.titles[core.MovieKey(1)]
 	title.HomeReleased = x.now.Add(-time.Hour)
 	x.cat.titles[title.Key] = title
-	if err := x.s.retainFeed(t.Context(), x.f.sources[0], []core.Release{{ID: "retained", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"}}); err != nil {
+	x.s.Observe(t.Context(), &title, x.release("retained"))
+	if _, err := x.s.db.ExecContext(t.Context(), `DELETE FROM availability_gate`); err != nil {
 		t.Fatal(err)
 	}
+	x.s.clearVisibility()
 	copies = 0
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 1 {
-		t.Fatal("retained evidence did not unlock recent title")
+		t.Fatal("retained verified evidence did not unlock recent title")
 	}
 	if copies != 1 {
 		t.Fatalf("retained path copies=%d", copies)
 	}
-	x.s.Observe(t.Context(), &title, x.release("retained"))
 	copies = 0
 	if got := x.s.Prioritize(t.Context(), []core.Title{title}); len(got) != 1 {
 		t.Fatal("recent verified title missing")

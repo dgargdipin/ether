@@ -9,9 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/http"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -66,37 +66,43 @@ type Service struct {
 	key      [32]byte
 	mu       sync.Mutex
 	sessions map[string]*session
+	final    map[string]finalSession
 	wg       sync.WaitGroup
 }
 
 type session struct {
-	stateMu     sync.Mutex
-	position    func() *float64
-	mediaAccess func(context.Context) error
-	stream      http.Handler
-	owner       Owner
-	id          string
-	log         *slog.Logger
-	ctx         context.Context
-	cancel      context.CancelFunc
-	done        chan struct{}
-	notify      chan struct{}
-	touch       chan struct{}
-	mu          sync.Mutex
-	engine      Engine
-	cleanup     func()
-	binding     Binding
-	mounted     Disc
-	value       DiscSession
-	changed     chan struct{}
-	assetsMu    sync.Mutex
-	assets      map[string]Asset
-	assetBytes  int
-	bind        Bind
-	request     DiscSessionRequest
-	operation   context.Context
-	admitted    bool
-	resources   sync.Once
+	stateMu      sync.Mutex
+	position     func() *float64
+	mediaAccess  func(context.Context) error
+	stream       http.Handler
+	owner        Owner
+	id           string
+	log          *slog.Logger
+	ctx          context.Context
+	cancel       context.CancelFunc
+	done         chan struct{}
+	notify       chan struct{}
+	touch        chan struct{}
+	mu           sync.Mutex
+	engine       Engine
+	cleanup      func()
+	binding      Binding
+	mounted      Disc
+	value        DiscSession
+	changed      chan struct{}
+	assetsMu     sync.Mutex
+	assets       map[string]Asset
+	assetBytes   int
+	bind         Bind
+	request      DiscSessionRequest
+	operation    context.Context
+	discardFinal bool // guarded by Service.mu
+}
+
+type finalSession struct {
+	owner   Owner
+	value   DiscSession
+	expires time.Time
 }
 
 type Asset struct {
@@ -128,6 +134,8 @@ type Binding struct {
 
 type Bind func(operation, lifetime context.Context) (Binding, error)
 
+const idleTimeoutReason = "idle_timeout"
+
 func NewService(ctx context.Context, opts ServiceOptions) *Service {
 	if opts.MaxPerViewer <= 0 {
 		opts.MaxPerViewer = 2
@@ -149,7 +157,7 @@ func NewService(ctx context.Context, opts ServiceOptions) *Service {
 	}
 	opts.Factories = factories
 	ctx, cancel := context.WithCancel(ctx)
-	s := &Service{ctx: ctx, cancel: cancel, opts: opts, sessions: make(map[string]*session)}
+	s := &Service{ctx: ctx, cancel: cancel, opts: opts, sessions: make(map[string]*session), final: make(map[string]finalSession)}
 	_, _ = rand.Read(s.key[:])
 	return s
 }
@@ -191,6 +199,7 @@ func (s *Service) Close() {
 		ss.setState(shutdownState())
 	}
 	s.cancel()
+	clear(s.final)
 	s.mu.Unlock()
 	s.wg.Wait()
 }
@@ -225,9 +234,6 @@ func (s *Service) Create(ctx context.Context, owner Owner, req DiscSessionReques
 	// Keep request values (locale, device and authorization memoization) but do
 	// not let the POST lifetime cancel preparation after its response is sent.
 	ss.operation = context.WithoutCancel(ctx)
-	ss.stateMu.Lock()
-	ss.value = DiscSession{ID: ss.id, TitleID: req.TitleID, Format: req.FormatHint}
-	ss.stateMu.Unlock()
 	still, err := preparingStill(req.Viewport)
 	if err != nil {
 		s.abandon(ss)
@@ -241,7 +247,6 @@ func (s *Service) Create(ctx context.Context, owner Owner, req DiscSessionReques
 	ss.setState(preparingState(req.Viewport, url))
 	signal(ss.touch)
 	value, _ := ss.snapshot()
-	s.wg.Add(1)
 	go s.run(ss)
 	return value, nil
 }
@@ -261,7 +266,6 @@ func (s *Service) reserve(ctx context.Context, owner Owner, req DiscSessionReque
 		}
 		var previous []*session
 		count := 0
-		active := 0
 		for _, ss := range s.sessions {
 			if ss.owner == owner {
 				if req.IdempotencyKey != "" && ss.request.IdempotencyKey == req.IdempotencyKey && ss.ctx.Err() == nil {
@@ -270,10 +274,6 @@ func (s *Service) reserve(ctx context.Context, owner Owner, req DiscSessionReque
 				}
 				previous = append(previous, ss)
 			}
-			if !ss.admitted {
-				continue
-			}
-			active++
 			if ss.owner.Viewer == owner.Viewer {
 				count++
 			}
@@ -283,15 +283,17 @@ func (s *Service) reserve(ctx context.Context, owner Owner, req DiscSessionReque
 				s.mu.Unlock()
 				return nil, nil, ErrViewerCapacity
 			}
-			if active >= s.opts.MaxSessions {
+			if len(s.sessions) >= s.opts.MaxSessions {
 				s.mu.Unlock()
 				return nil, nil, ErrCapacity
 			}
 			sctx, cancel := context.WithCancel(s.ctx)
-			ss := &session{owner: owner, id: rand.Text(), ctx: sctx, cancel: cancel, done: make(chan struct{}), notify: make(chan struct{}, 1), touch: make(chan struct{}, 1), changed: make(chan struct{}), assets: make(map[string]Asset), request: req, admitted: true}
+			ss := &session{owner: owner, id: rand.Text(), ctx: sctx, cancel: cancel, done: make(chan struct{}), notify: make(chan struct{}, 1), touch: make(chan struct{}, 1), changed: make(chan struct{}), assets: make(map[string]Asset), request: req}
+			ss.value = DiscSession{ID: ss.id, TitleID: req.TitleID, Format: req.FormatHint}
 			if s.opts.Logger != nil {
 				ss.log = s.opts.Logger.With("disc_session", ss.id, "title_id", req.TitleID)
 			}
+			s.wg.Add(1)
 			s.sessions[ss.id] = ss
 			s.mu.Unlock()
 			return ss, nil, nil
@@ -301,7 +303,6 @@ func (s *Service) reserve(ctx context.Context, owner Owner, req DiscSessionReque
 			if ss.ctx.Err() == nil {
 				ss.setState(DiscState{Mode: Ended, Reason: "superseded", Message: "this disc was opened again on the same device"})
 			}
-			ss.cancel()
 		}
 		// Wait like DELETE does, so the engine, binding and playback workers
 		// are released before the replacement counts against the caps.
@@ -321,6 +322,7 @@ func (s *Service) abandon(ss *session) {
 	delete(s.sessions, ss.id)
 	s.mu.Unlock()
 	close(ss.done)
+	s.wg.Done()
 }
 
 func operation(ctx, lifetime context.Context) (context.Context, context.CancelFunc) {
@@ -340,20 +342,32 @@ func (s *Service) run(ss *session) {
 			ss.setState(shutdownState())
 		}
 		ss.cancel()
-		s.releaseResources(ss)
+		ss.mu.Lock()
+		ss.closeEngine()
+		ss.mu.Unlock()
+		if ss.cleanup != nil {
+			ss.cleanup()
+		}
+		value, _ := ss.snapshot()
 		s.mu.Lock()
 		delete(s.sessions, ss.id)
+		if !ss.discardFinal && s.ctx.Err() == nil {
+			switch value.State.Reason {
+			case "closed", "superseded", idleTimeoutReason:
+			default:
+				if value.State.Mode == Ended {
+					s.keepFinal(ss.owner, value)
+				}
+			}
+		}
 		s.mu.Unlock()
 	}()
 	if err := s.prepareInBackground(ss); err != nil {
 		if ss.ctx.Err() != nil {
 			return
 		}
-		ss.setState(DiscState{Mode: Ended, Reason: "error", Message: err.Error(), PreparationError: err})
-		s.releaseResources(ss)
-		s.mu.Lock()
-		ss.admitted = false
-		s.mu.Unlock()
+		ss.setPreparationResult(DiscState{Mode: Ended, Reason: "error", Message: err.Error(), PreparationError: err})
+		return
 	}
 	timer := time.NewTimer(s.opts.Idle)
 	defer timer.Stop()
@@ -366,7 +380,7 @@ func (s *Service) run(ss *session) {
 			case <-ss.touch:
 				timer.Reset(s.opts.Idle)
 			default:
-				ss.setState(DiscState{Mode: Ended, Reason: "idle_timeout", Message: "The disc menu session timed out. Reopen the disc menu to continue."})
+				ss.setState(DiscState{Mode: Ended, Reason: idleTimeoutReason, Message: "The disc menu session timed out. Reopen the disc menu to continue."})
 				return
 			}
 		case <-ss.touch:
@@ -376,13 +390,16 @@ func (s *Service) run(ss *session) {
 			value, _ := ss.snapshot()
 			if e, ok := ss.engine.(Advancer); ok && ss.ctx.Err() == nil && value.State.Mode != Ended {
 				ctx, cancel := context.WithTimeout(ss.ctx, 90*time.Second)
-				state, err := e.Advance(ctx)
+				state, err := runDiscEngine(func() (DiscState, error) { return e.Advance(ctx) })
 				if err != nil {
 					state, err = s.handleBDJTransfer(ctx, ss, err)
 				}
 				cancel()
 				if err != nil {
-					state = DiscState{Mode: Ended, Reason: "error", Message: err.Error()}
+					if ss.log != nil {
+						ss.log.Warn("disc navigation failed", "error", err)
+					}
+					state = DiscState{Mode: Ended, Reason: "error"}
 				}
 				ss.setState(state)
 			}
@@ -414,7 +431,17 @@ func (s *Service) prepareInBackground(ss *session) error {
 	}
 }
 
-func (s *Service) prepare(ss *session) error {
+func (s *Service) prepare(ss *session) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			log := ss.log
+			if log == nil {
+				log = slog.Default()
+			}
+			log.Error("disc preparation panic", "panic", value, "stack", string(debug.Stack()))
+			err = errors.New("The disc menu session ended. Reopen the disc menu to continue.")
+		}
+	}()
 	op, cancel := operation(ss.operation, ss.ctx)
 	defer cancel()
 	op = withPreparationProgress(op, func(hint string, progress *float64) {
@@ -451,11 +478,21 @@ func (s *Service) prepare(ss *session) error {
 	if state.Mode == "" {
 		return ErrInvalid
 	}
-	ss.stateMu.Lock()
-	ss.value.Format = ss.mounted.Format
-	ss.stateMu.Unlock()
-	ss.setState(state)
+	ss.setPreparationResult(state)
 	return nil
+}
+
+func (ss *session) setPreparationResult(state DiscState) {
+	format := ss.mounted.Format
+	if errors.Is(state.PreparationError, ErrNeedsBDJ) {
+		format = BDJ
+	}
+	if format != "" {
+		ss.stateMu.Lock()
+		ss.value.Format = format
+		ss.stateMu.Unlock()
+	}
+	ss.setState(state)
 }
 
 func (s *Service) installBinding(ss *session, b Binding) {
@@ -473,20 +510,24 @@ func (s *Service) startMounted(ctx context.Context, ss *session) (DiscState, err
 			return DiscState{}, err
 		}
 	}
+	unavailable := ErrUnsupported
+	if ss.mounted.Format == BDJ {
+		unavailable = ErrNeedsBDJ
+	}
 	factory := s.opts.Factories[ss.mounted.Format]
 	if factory == nil {
-		return DiscState{}, ErrUnsupported
+		return DiscState{}, unavailable
 	}
 	engine := factory()
 	if engine == nil {
-		return DiscState{}, ErrUnsupported
+		return DiscState{}, unavailable
 	}
 	if available, ok := engine.(FeatureAvailability); ok && !available.DiscMenuAvailable() {
 		_ = engine.Close()
-		return DiscState{}, ErrUnsupported
+		return DiscState{}, unavailable
 	}
 	ss.engine = engine
-	return engine.Start(ctx, ss.mounted)
+	return runDiscEngine(func() (DiscState, error) { return engine.Start(ctx, ss.mounted) })
 }
 
 func (s *Service) handleBDJTransfer(ctx context.Context, ss *session, cause error) (DiscState, error) {
@@ -509,14 +550,12 @@ func (s *Service) handleBDJTransfer(ctx context.Context, ss *session, cause erro
 		if engine != nil {
 			if available, ok := engine.(FeatureAvailability); !ok || available.DiscMenuAvailable() {
 				bdjAvailable = true
-				if ss.engine != nil {
-					_ = ss.engine.Close()
-				}
+				ss.closeEngine()
 				ss.engine = engine
 				title := transfer.Title
 				ss.mounted.Format = BDJ
 				ss.mounted.Request.StartTitle = &title
-				state, err := engine.Start(ctx, ss.mounted)
+				state, err := runDiscEngine(func() (DiscState, error) { return engine.Start(ctx, ss.mounted) })
 				if err == nil {
 					ss.stateMu.Lock()
 					ss.value.Format = BDJ
@@ -531,14 +570,15 @@ func (s *Service) handleBDJTransfer(ctx context.Context, ss *session, cause erro
 			}
 		}
 	}
-	if state, err := s.retryMounted(ctx, ss, cause); err == nil {
+	state, err := s.retryMounted(ctx, ss, cause)
+	if err == nil {
 		return state, nil
 	}
 	if policyErr != nil {
 		return DiscState{Mode: Ended, Reason: "error", Message: policyErr.Error(), PreparationError: policyErr}, nil
 	}
 	if bdjAvailable {
-		return DiscState{}, cause
+		return DiscState{}, err
 	}
 	return DiscState{
 		Mode: Ended, Reason: "error", Message: "this disc needs Blu-ray Java menus",
@@ -556,10 +596,7 @@ func (s *Service) retryMounted(ctx context.Context, ss *session, cause error) (D
 		if err != nil {
 			return DiscState{}, errors.Join(cause, err)
 		}
-		if ss.engine != nil {
-			_ = ss.engine.Close()
-			ss.engine = nil
-		}
+		ss.closeEngine()
 		if ss.cleanup != nil {
 			ss.cleanup()
 		}
@@ -571,7 +608,7 @@ func (s *Service) retryMounted(ctx context.Context, ss *session, cause error) (D
 		ss.mounted.MenuStill = b.MenuStill
 		state, startErr := s.startMounted(ctx, ss)
 		if startErr != nil {
-			cause = startErr
+			cause = errors.Join(cause, startErr)
 			continue
 		}
 		ss.stateMu.Lock()
@@ -593,18 +630,16 @@ func (ss *session) updatePreparation(hint string, progress *float64) {
 	ss.setState(state)
 }
 
-func (s *Service) releaseResources(ss *session) {
-	ss.resources.Do(func() {
-		ss.mu.Lock()
-		if ss.engine != nil {
-			_ = ss.engine.Close()
-			ss.engine = nil
-		}
-		ss.mu.Unlock()
-		if ss.cleanup != nil {
-			ss.cleanup()
-		}
-	})
+func (ss *session) closeEngine() {
+	if ss.engine != nil {
+		_ = ss.engine.Close()
+		ss.engine = nil
+	}
+	// The stream belongs to the engine. A new candidate must be able to
+	// mount its own handler even if the previous engine failed after mounting.
+	ss.assetsMu.Lock()
+	ss.stream = nil
+	ss.assetsMu.Unlock()
 }
 
 func (ss *session) setState(state DiscState) {
@@ -623,6 +658,10 @@ func (ss *session) setState(state DiscState) {
 		if state.Message == "" {
 			state.Message = "The disc menu session ended. Reopen the disc menu to continue."
 		}
+		// Terminal replies carry no media backed by the session lifetime.
+		state = DiscState{Mode: Ended, Reason: state.Reason, Message: state.Message,
+			Error: state.Error, PreparationError: state.PreparationError}
+		ss.cancel()
 	}
 	if scene := state.Scene; scene != nil && (scene.Layers == nil || scene.Buttons == nil) {
 		copy := *scene
@@ -653,6 +692,25 @@ func (ss *session) snapshot() (DiscSession, <-chan struct{}) {
 	return ss.value, ss.changed
 }
 
+// keepFinal runs under Service.mu. Polling never extends the fixed lifetime,
+// and the cache uses at most one snapshot per configured capacity slot.
+func (s *Service) keepFinal(owner Owner, value DiscSession) {
+	now := time.Now()
+	var oldestID string
+	var oldest time.Time
+	for id, final := range s.final {
+		if !now.Before(final.expires) {
+			delete(s.final, id)
+		} else if oldestID == "" || final.expires.Before(oldest) {
+			oldestID, oldest = id, final.expires
+		}
+	}
+	if len(s.final) >= s.opts.MaxSessions {
+		delete(s.final, oldestID)
+	}
+	s.final[value.ID] = finalSession{owner: owner, value: value, expires: now.Add(s.opts.Idle)}
+}
+
 func (s *Service) lookup(owner Owner, id string) (*session, error) {
 	s.mu.Lock()
 	ss := s.sessions[id]
@@ -663,36 +721,74 @@ func (s *Service) lookup(owner Owner, id string) (*session, error) {
 	return ss, nil
 }
 
-func (s *Service) Title(owner Owner, id string) (string, error) {
-	ss, err := s.lookup(owner, id)
-	if err != nil {
-		return "", err
+func (s *Service) lookupPoll(owner Owner, id string) (*session, DiscSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ss := s.sessions[id]; ss != nil && ss.owner == owner {
+		return ss, DiscSession{}
 	}
-	if ss.ctx.Err() != nil {
+	if final, ok := s.final[id]; ok {
+		if !time.Now().Before(final.expires) {
+			delete(s.final, id)
+		} else if final.owner == owner {
+			return nil, final.value
+		}
+	}
+	return nil, DiscSession{}
+}
+
+func (s *Service) Title(owner Owner, id string) (string, error) {
+	ss, value := s.lookupPoll(owner, id)
+	if ss != nil {
+		value, _ = ss.snapshot()
+	}
+	if value.ID == "" || value.State.Reason == idleTimeoutReason {
 		return "", ErrNotFound
 	}
-	value, _ := ss.snapshot()
 	return value.TitleID, nil
 }
 
 func (s *Service) Poll(ctx context.Context, owner Owner, id string, after *uint64) (DiscSession, error) {
-	ss, err := s.lookup(owner, id)
-	if err != nil {
-		return DiscSession{}, err
+	ss, final := s.lookupPoll(owner, id)
+	if ss == nil {
+		if final.ID == "" {
+			return DiscSession{}, ErrNotFound
+		}
+		return final, nil
 	}
 	signal(ss.touch)
-	timer := time.NewTimer(s.opts.Poll)
+	wait := s.opts.Poll
+	if value, _ := ss.snapshot(); value.State.Preparing {
+		// Return the current scene while a provider is still opening the disc.
+		// A new revision still wakes this request immediately.
+		wait = min(wait, 3*time.Second)
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	timedOut := false
 	for {
 		if s.ctx.Err() != nil {
 			ss.setState(shutdownState())
 		}
 		canceled := ss.ctx.Err() != nil
 		value, changed := ss.snapshot()
-		if canceled && (value.State.Mode != Ended || (after != nil && value.Revision <= *after)) {
+		if value.State.Mode == Ended {
+			// Idle expiry is visible as soon as the worker publishes it.
+			// The session still holds its capacity slot during cleanup.
+			if value.State.Reason == idleTimeoutReason {
+				return DiscSession{}, ErrNotFound
+			}
+			select {
+			case <-ss.done:
+				return value, nil
+			case <-ctx.Done():
+				return DiscSession{}, ctx.Err()
+			}
+		}
+		if canceled {
 			return DiscSession{}, ErrNotFound
 		}
-		if after == nil || value.Revision > *after {
+		if timedOut || after == nil || value.Revision > *after {
 			return value, nil
 		}
 		select {
@@ -701,8 +797,7 @@ func (s *Service) Poll(ctx context.Context, owner Owner, id string, after *uint6
 			return DiscSession{}, ctx.Err()
 		case <-ss.ctx.Done():
 		case <-timer.C:
-			value, _ = ss.snapshot()
-			return value, nil
+			timedOut = true
 		}
 	}
 }
@@ -712,6 +807,18 @@ func (s *Service) Input(ctx context.Context, owner Owner, id string, input DiscI
 	if err != nil {
 		return DiscSession{}, err
 	}
+	value, err := s.input(ctx, ss, input)
+	if value.State.Mode == Ended {
+		select {
+		case <-ss.done:
+		case <-ctx.Done():
+			return DiscSession{}, ctx.Err()
+		}
+	}
+	return value, err
+}
+
+func (s *Service) input(ctx context.Context, ss *session, input DiscInput) (DiscSession, error) {
 	if ss.log != nil {
 		ss.log.DebugContext(ctx, "disc input received", "revision", input.Revision)
 	}
@@ -754,7 +861,7 @@ func (s *Service) Input(ctx context.Context, owner Owner, id string, input DiscI
 	if err := op.Err(); err != nil {
 		return DiscSession{}, err
 	}
-	state, err := ss.engine.Input(op, input)
+	state, err := runDiscEngine(func() (DiscState, error) { return ss.engine.Input(op, input) })
 	if err != nil {
 		state, err = s.handleBDJTransfer(op, ss, err)
 		if err != nil {
@@ -770,13 +877,17 @@ func (s *Service) Input(ctx context.Context, owner Owner, id string, input DiscI
 // A canceled caller stops waiting; the worker still completes teardown.
 func (s *Service) Delete(ctx context.Context, owner Owner, id string) {
 	s.mu.Lock()
+	if final, ok := s.final[id]; ok && final.owner == owner {
+		delete(s.final, id)
+	}
 	ss := s.sessions[id]
-	s.mu.Unlock()
 	if ss == nil || ss.owner != owner {
+		s.mu.Unlock()
 		return
 	}
+	ss.discardFinal = true
+	s.mu.Unlock()
 	ss.setState(DiscState{Mode: Ended, Reason: "closed", Message: "The disc menu session was closed."})
-	ss.cancel()
 	select {
 	case <-ss.done:
 	case <-ctx.Done():
@@ -796,7 +907,8 @@ func (in DiscInput) valid() bool {
 	case "pointer":
 		return (in.Kind == "move" || in.Kind == "press") && in.X != nil && in.Y != nil && *in.X >= 0 && *in.X <= 1 && *in.Y >= 0 && *in.Y <= 1
 	case "playback":
-		return (in.Event == "ended" || in.Event == "stopped") && in.PositionSeconds != nil && *in.PositionSeconds >= 0 && !math.IsInf(*in.PositionSeconds, 0)
+		_, hasPosition := in.PlaybackPosition()
+		return (in.Event == "ended" || in.Event == "stopped") && hasPosition
 	}
 	return false
 }
@@ -877,4 +989,14 @@ func (s *Service) Stream(ctx context.Context, id, sig string) (http.Handler, str
 		return nil, "", ErrNotFound
 	}
 	return h, ss.request.ClientID, nil
+}
+
+// runDiscEngine contains parser panics at the session boundary.
+func runDiscEngine(run func() (DiscState, error)) (state DiscState, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("The disc menu session ended. Reopen the disc menu to continue.")
+		}
+	}()
+	return run()
 }

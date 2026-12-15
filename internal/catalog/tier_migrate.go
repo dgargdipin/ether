@@ -546,6 +546,7 @@ var tierDependents = []struct{ table, column string }{
 	{"catalog_release_evidence", "rating_key"},
 	{"catalog_release_audio_langs", "rating_key"},
 	{"catalog_show_episodes", "show_key"},
+	{"catalog_season_episode_counts", "show_key"},
 	{"catalog_show_episode_ratings", "show_key"},
 	{"availability_title_checks", "rating_key"},
 	{"collections_air_dates", "show_key"},

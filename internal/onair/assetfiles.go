@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -221,14 +220,10 @@ func (s *Service) fetchAsset(ctx context.Context, d string, size int64) (string,
 		s.fetchMu.Unlock()
 		close(wait)
 	}()
-	if s.blobs.Has(d, -1) && !s.blobs.Has(d, size) {
-		// A file of the wrong size was damaged outside Ether.
-		_ = s.blobs.Remove(d)
-	}
 	deadline := time.Now().Add(assetFetchWait)
 	asked := false
 	for {
-		ok, e := s.materialize(ctx, d)
+		ok, _, e := s.materialize(ctx, d)
 		if e != nil {
 			return "", e
 		}
@@ -260,30 +255,26 @@ func (s *Service) fetchAsset(ctx context.Context, d string, size int64) (string,
 }
 
 // materialize copies a 'db' row's bytes into the blob store and records the
-// replica. It reports whether the file is present afterwards; a 'file' row
-// whose file this node lacks reports false.
-func (s *Service) materialize(ctx context.Context, d string) (bool, error) {
-	if s.blobs.Has(d, -1) {
-		return true, nil
+// replica. It reports whether a verified file is present and whether it was
+// copied during this call. A 'file' row without a valid local copy reports false.
+func (s *Service) materialize(ctx context.Context, d string) (present, copied bool, err error) {
+	if _, ok := s.blobs.verifiedSize(d); ok {
+		return true, false, nil
 	}
 	var stored string
 	var b []byte
 	e := s.db.QueryRowContext(ctx, "SELECT stored,content FROM onair_assets WHERE digest=?", d).Scan(&stored, &b)
 	if errors.Is(e, sql.ErrNoRows) {
-		return false, ErrNotFound
+		return false, false, ErrNotFound
 	}
 	if e != nil {
-		return false, e
+		return false, false, e
 	}
 	if stored != "db" {
-		return false, nil
-	}
-	sum := sha256.Sum256(b)
-	if hex.EncodeToString(sum[:]) != d {
-		return false, fmt.Errorf("onair: stored bytes of asset %s do not match its digest", d)
+		return false, false, nil
 	}
 	if _, _, e = s.blobs.Put(d, bytes.NewReader(b)); e != nil {
-		return false, e
+		return false, false, e
 	}
 	b = nil
 	// A delete may have committed while the bytes were copied; it removed
@@ -292,13 +283,13 @@ func (s *Service) materialize(ctx context.Context, d string) (bool, error) {
 	defer s.assetMu.Unlock()
 	var n int
 	if e = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM onair_assets WHERE digest=?", d).Scan(&n); e != nil {
-		return false, e
+		return false, false, e
 	}
 	if n == 0 {
 		_ = s.blobs.Remove(d)
-		return false, ErrNotFound
+		return false, false, ErrNotFound
 	}
-	return true, s.recordReplica(ctx, s.db, d)
+	return true, true, s.recordReplica(ctx, s.db, d)
 }
 
 // removeUnreferenced deletes the local files of digests whose rows are gone;
@@ -428,8 +419,7 @@ func (s *Service) moveAssetsPass(ctx context.Context) (AssetPassStats, bool, err
 		if ctx.Err() != nil {
 			return st, false, ctx.Err()
 		}
-		had := s.blobs.Has(d.digest, d.size)
-		ok, e := s.materialize(ctx, d.digest)
+		ok, copied, e := s.materialize(ctx, d.digest)
 		if errors.Is(e, ErrNotFound) {
 			continue
 		}
@@ -441,7 +431,7 @@ func (s *Service) moveAssetsPass(ctx context.Context) (AssetPassStats, bool, err
 		if !ok {
 			continue
 		}
-		if !had {
+		if copied {
 			st.Copied++
 			st.CopiedBytes += d.size
 		}
@@ -462,7 +452,7 @@ func (s *Service) moveAssetsPass(ctx context.Context) (AssetPassStats, bool, err
 			remainingDB++
 			continue
 		}
-		if had {
+		if !copied {
 			s.warmRow(ctx, d.digest)
 		}
 		start := time.Now()
@@ -664,7 +654,9 @@ func (s *Service) sweepAssets(ctx context.Context) error {
 		case !ok && time.Since(mod) > assetOrphanAge:
 			orphans = append(orphans, d)
 		case ok && !mine[d] && s.blobs.Has(d, size):
-			_ = s.recordReplica(ctx, s.db, d)
+			if _, verified := s.blobs.verifiedSize(d); verified {
+				_ = s.recordReplica(ctx, s.db, d)
+			}
 		}
 	})
 	if e != nil {

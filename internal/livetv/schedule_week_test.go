@@ -253,3 +253,23 @@ func titles(ps []Programme) []string {
 	}
 	return out
 }
+
+func TestHalfHourScheduleCoversRepeatedHour(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 1)
+	c := Channel{Kind: "virtual", Timezone: loc.String(), Align: "half", Items: []Item{{Key: 12, DurationMS: (45 * time.Minute).Milliseconds()}}}
+	cursor := start
+	for _, row := range Schedule(c, start, end) {
+		if !row.Start.Equal(cursor) || !row.End.After(row.Start) {
+			t.Fatalf("expected a programme starting at %s, got %s to %s", cursor, row.Start, row.End)
+		}
+		cursor = row.End
+	}
+	if !cursor.Equal(end) {
+		t.Fatalf("schedule ends at %s, want %s", cursor, end)
+	}
+}

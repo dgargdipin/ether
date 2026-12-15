@@ -4,33 +4,90 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
+	_ "github.com/braedonsaunders/ether/internal/favorites" // Register the favorites tables read by PageUserData.
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	_ "github.com/braedonsaunders/ether/internal/notinterested" // Register the tables read by PageUserData.
+	"github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/tmdb"
+	_ "github.com/braedonsaunders/ether/internal/watchlist" // Register the watchlist tables read by PageUserData.
 )
 
+type longSeasonProvider struct {
+	catalog.TMDB
+	episodes []tmdb.Episode
+}
+
+func (p longSeasonProvider) SeasonDetails(_ context.Context, _ int64, season int) (*tmdb.SeasonDetails, error) {
+	if season != 3 {
+		return nil, errors.New("unexpected season refresh")
+	}
+	return &tmdb.SeasonDetails{SeasonNumber: season, Name: "Season 3", AirDate: "2020-01-01", Episodes: p.episodes}, nil
+}
+
 func TestSeasonEpisodesPageInsteadOfRefusing(t *testing.T) {
-	viewer := &frontend.Viewer{ID: 7}
-	show := frontend.RatingKey(core.ShowKey(91759))
-	var gotLimit, gotOffset int
-	exp := frontendtest.Experience{ChildrenFunc: func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, key frontend.RatingKey, q frontend.ItemQuery) (core.Page, error) {
-		if key != show || q.Season == nil || *q.Season != 1 || !q.Recursive {
-			t.Fatalf("query %+v %s", q, key)
-		}
-		gotLimit, gotOffset = q.Limit, q.Offset
-		start := q.Offset + 1
-		return core.Page{Items: []core.Title{{Key: core.EpisodeKey(91759, 1, start), Type: core.TypeEpisode, Season: 1, Episode: start, Title: "Lo and Behold"}}, Total: 2868}, nil
+	ctx := context.Background()
+	viewer := &frontend.Viewer{ID: 7, IsOwner: true}
+	show := core.ShowKey(91759)
+	db := store.OpenTest(t)
+	now := time.Now()
+	provider := longSeasonProvider{episodes: make([]tmdb.Episode, 1100)}
+	for i := range provider.episodes {
+		provider.episodes[i] = tmdb.Episode{SeasonNumber: 3, EpisodeNumber: i + 1, Name: "Lo and Behold", AirDate: "2020-01-01"}
+	}
+	c, err := catalog.New(db, provider, config.Catalog{}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.WaitRefreshes()
+	parent := core.Title{Key: show, IDs: core.IDs{TMDB: 91759}, Type: core.TypeShow, Title: "Long-running show"}
+	if err := c.UpsertDetailedTitle(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	service := experience.NewDirectService(experience.ServiceDeps{
+		NoProviderWait: func(ctx context.Context) context.Context { return catalog.WithReadWaitBudget(ctx, 0) },
+		State:          state.New(db, state.Options{}),
+		Active:         func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		Get:            func(context.Context, *core.User, core.RatingKey) (*core.Title, error) { return &parent, nil },
+		SeasonEpisodes: func(ctx context.Context, _ *core.User, key core.RatingKey, season, offset, limit int) (core.Page, bool, error) {
+			page, err := c.SeasonEpisodePage(ctx, key, season, offset, limit)
+			return page, true, err
+		},
+		Visibility: experience.Visibility{
+			SectionFor: func(core.MediaType) (int, bool) { return 1, true },
+			GetTitle:   func(context.Context, core.RatingKey) (*core.Title, error) { return &parent, nil },
+		},
+	})
+	var artworkBatches []int
+	grants := pageImageSigner{sign: func(_ context.Context, req frontend.ImagePageRequest) ([]frontend.ImageBatchItem, error) {
+		artworkBatches = append(artworkBatches, len(req.Titles))
+		return nil, nil
 	}}
-	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{
-		Identity:   testDeviceIdentity(frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}, viewer),
-		Experience: exp,
+	exp := frontendtest.Experience{ChildrenFunc: service.Children, UserDataFunc: func(ctx context.Context, v *frontend.Viewer, keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {
+		data, err := service.UserData(ctx, v, keys)
+		if err != nil {
+			t.Errorf("watch data: %v", err)
+		}
+		return data, err
+	}}
+	inst, err := (Frontend{MachineID: "test"}).Mount(ctx, frontend.Host{
+		Identity:    testDeviceIdentity(frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}, viewer),
+		Experience:  exp,
+		ImageGrants: grants,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -43,44 +100,78 @@ func TestSeasonEpisodesPageInsteadOfRefusing(t *testing.T) {
 		inst.Handler().ServeHTTP(w, r)
 		return w
 	}
-	id := ids.RatingKeyGUID(show)
-	first := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes?limit=50")
-	var body map[string]any
-	if first.Code != 200 || json.Unmarshal(first.Body.Bytes(), &body) != nil || gotLimit != 50 || gotOffset != 0 {
-		t.Fatalf("first %d limit %d offset %d %s", first.Code, gotLimit, gotOffset, first.Body.String())
-	}
-	page, _ := body["page"].(map[string]any)
-	if page["has_more"] != true || page["next_cursor"] != "eyJvZmZzZXQiOjUwfQ" || !strings.Contains(first.Body.String(), `"title":"Lo and Behold"`) {
-		t.Fatalf("page %#v %s", page, first.Body.String())
-	}
-	next := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes?cursor=" + page["next_cursor"].(string) + "&limit=50")
-	if next.Code != 200 || gotOffset != 50 || gotLimit != 50 || !strings.Contains(next.Body.String(), `"has_more":true`) {
-		t.Fatalf("next %d offset %d %s", next.Code, gotOffset, next.Body.String())
-	}
-	decimal := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes?cursor=100&limit=50")
-	if decimal.Code != 200 || gotOffset != 100 {
-		t.Fatalf("decimal %d offset %d", decimal.Code, gotOffset)
-	}
-	if w := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes?limit=1000"); w.Code != 400 {
-		t.Fatalf("limit %d", w.Code)
-	}
-	if w := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes?cursor=nope"); w.Code != 400 {
-		t.Fatalf("cursor %d", w.Code)
-	}
-	complete := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes?still_width=720")
-	var full struct {
+	type collection struct {
 		Items []struct {
-			EpisodeNumber int `json:"episode_number"`
-		}
-		Page struct {
-			HasMore    bool   `json:"has_more"`
-			NextCursor string `json:"next_cursor"`
-		}
+			Season  int `json:"season_number"`
+			Episode int `json:"episode_number"`
+		} `json:"items"`
+		Page *struct {
+			More   bool   `json:"has_more"`
+			Cursor string `json:"next_cursor"`
+		} `json:"page"`
 	}
-	if complete.Code != 200 || json.Unmarshal(complete.Body.Bytes(), &full) != nil ||
-		gotLimit != 1000 || gotOffset != 2000 || len(full.Items) != 3 ||
-		full.Items[2].EpisodeNumber != 2001 || full.Page.HasMore || full.Page.NextCursor != "" {
-		t.Fatalf("complete season: status %d, last query limit %d offset %d: %s", complete.Code, gotLimit, gotOffset, complete.Body.String())
+	read := func(t *testing.T, path string) collection {
+		t.Helper()
+		w := call(path)
+		var body collection
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("season response %d: %s", w.Code, w.Body.String())
+		}
+		return body
+	}
+	for i, count := range []int{60, 150, 1100} {
+		season := i + 1
+		// Leave the longest season cold to exercise the synchronous mirror fill.
+		if season < 3 {
+			if err := c.UpsertDetailedTitle(ctx, core.Title{
+				Key: core.SeasonKey(91759, season), ShowKey: show, Type: core.TypeSeason,
+				Season: season, ChildCount: count, Title: fmt.Sprintf("Season %d", season),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for episode := 1; episode <= count; episode++ {
+				_, err := db.Exec(`INSERT INTO catalog_titles(key,type,show_key,show_tmdb,season,episode,title,released_ts,adult,detail,detail_at) VALUES(?,'episode',?,?,?,?,?,?,0,1,?)`,
+					core.EpisodeKey(91759, season, episode), show, 91759, season, episode, "Lo and Behold", now.Add(-time.Hour).Unix(), now.Unix())
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			path := fmt.Sprintf("/api/v2/catalog/series/%s/seasons/%d/episodes", ids.RatingKeyGUID(show), season)
+			artworkBatches = nil
+			first := read(t, path)
+			if len(artworkBatches) != 1 || artworkBatches[0] != count {
+				t.Errorf("default response signed artwork in batches %v, want [%d]", artworkBatches, count)
+			}
+			if len(first.Items) != count || first.Page != nil {
+				t.Errorf("default response contains %d/%d episodes, page %+v", len(first.Items), count, first.Page)
+			}
+			for i, item := range first.Items {
+				if item.Season != season || item.Episode != i+1 {
+					t.Fatalf("unexpected item %+v at %d", item, i)
+				}
+			}
+			paged := read(t, path+"?limit=50")
+			if len(paged.Items) != 50 || paged.Page == nil || !paged.Page.More || paged.Page.Cursor == "" {
+				t.Fatalf("explicit page contains %d items, page %+v", len(paged.Items), paged.Page)
+			}
+			next := read(t, path+"?cursor="+paged.Page.Cursor)
+			if len(next.Items) != min(count-50, 50) || next.Items[0].Episode != 51 {
+				t.Fatalf("incorrect cursor continuation: %+v", next)
+			}
+			if count == 1100 {
+				last := read(t, path+"?cursor=1000&limit=100")
+				if len(last.Items) != 100 || last.Items[99].Episode != 1100 || last.Page == nil || last.Page.More {
+					t.Fatalf("incorrect last page: %+v", last)
+				}
+			}
+			for _, query := range []string{"?limit=1000", "?cursor=nope"} {
+				if w := call(path + query); w.Code != 400 {
+					t.Errorf("%s returned %d", query, w.Code)
+				}
+			}
+		})
 	}
 }
 
@@ -118,7 +209,7 @@ func TestSeasonPageNeverSubstitutesAnotherSeason(t *testing.T) {
 		return core.Page{}, errors.New("season unavailable")
 	}})
 	down := call(failed, "/api/v2/catalog/series/"+id+"/seasons/1/episodes")
-	if down.Code != 200 || !strings.Contains(down.Body.String(), `"items":[]`) {
+	if down.Code != http.StatusServiceUnavailable {
 		t.Fatalf("failed season %d %s", down.Code, down.Body.String())
 	}
 

@@ -59,7 +59,7 @@ export function withProvider(cfg: LLMConfig, saved: LLMConfig | undefined, id: s
 export function providerOptions(providers: LLMProvider[] | null): SelectOption[] {
   return (providers ?? []).map((p) => ({
     value: p.id,
-    label: p.label,
+    label: p.id === "aimlapi" ? t("AI/ML API") : p.label,
     group: p.local ? t("Self-hosted") : t("Hosted"),
   }));
 }

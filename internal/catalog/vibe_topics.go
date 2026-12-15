@@ -66,7 +66,10 @@ func (c *Catalog) topicMatch(topic string) (string, []any) {
 
 // SQLite otherwise sometimes walks the entire type/popularity index to avoid
 // sorting a bounded set. NOT INDEXED still permits the integer primary key.
-func (c *Catalog) topicIndexHint(f core.Filter) string {
+func (c *Catalog) browseIndexHint(f core.Filter) string {
+	if hint := c.arrIndexHint(f); hint != "" {
+		return hint
+	}
 	if store.DialectOf(c.db) != store.Postgres {
 		for _, leaf := range mandatoryConsoleFilters(f) {
 			if leaf.Topic != "" {

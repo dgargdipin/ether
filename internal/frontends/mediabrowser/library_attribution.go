@@ -3,6 +3,7 @@ package mediabrowser
 import (
 	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -74,6 +75,9 @@ func (i *instance) titleLibraries(r *http.Request, viewer *frontend.Viewer) (lib
 // membership read per candidate library), so each row's attachTitleLibrary
 // reads the request memo.
 func (i *instance) primeTitleLibraries(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) {
+	if !slices.ContainsFunc(titles, hasCatalogueLibraryParent) {
+		return
+	}
 	if res, ok := i.titleLibraries(r, viewer); ok {
 		res.Resolve(r.Context(), titles)
 	}
@@ -82,7 +86,7 @@ func (i *instance) primeTitleLibraries(r *http.Request, viewer *frontend.Viewer,
 // attachTitleLibrary sets a movie's or show's ParentId to the library that
 // lists it. A title no candidate lists keeps what the item already carries.
 func (i *instance) attachTitleLibrary(r *http.Request, viewer *frontend.Viewer, item map[string]any, title frontend.Title) {
-	if item == nil || (title.Type != frontend.TypeMovie && title.Type != frontend.TypeShow) || title.Key.IsPluginKey() || mbDeclaredNonVideo(title) {
+	if item == nil || !hasCatalogueLibraryParent(title) {
 		return
 	}
 	res, ok := i.titleLibraries(r, viewer)
@@ -96,4 +100,9 @@ func (i *instance) attachTitleLibrary(r *http.Request, viewer *frontend.Viewer, 
 	if id, err := ids.GUID(ids.View, int64(lib)); err == nil {
 		item["ParentId"] = id
 	}
+}
+
+func hasCatalogueLibraryParent(title frontend.Title) bool {
+	return (title.Type == frontend.TypeMovie || title.Type == frontend.TypeShow) &&
+		!title.Key.IsPluginKey() && !title.Key.IsLocalPersonalKey() && !mbDeclaredNonVideo(title)
 }

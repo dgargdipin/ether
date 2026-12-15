@@ -15,16 +15,18 @@ import (
 
 // mediaPlaylist is a parsed provider media playlist.
 type mediaPlaylist struct {
-	target   time.Duration
-	sequence int64 // EXT-X-MEDIA-SEQUENCE
-	segments []playlistSegment
-	ended    bool
+	target      time.Duration
+	sequence    int64 // EXT-X-MEDIA-SEQUENCE
+	hasSequence bool
+	segments    []playlistSegment
+	ended       bool
 }
 
 type playlistSegment struct {
 	msn      int64 // media sequence number in the provider's numbering
 	uri      string
 	dur      time.Duration
+	pdt      time.Time
 	disc     bool // EXT-X-DISCONTINUITY before it
 	gap      bool
 	rangeLen int64 // EXT-X-BYTERANGE length; 0 = whole resource
@@ -138,7 +140,8 @@ func parseByteRange(v string, implicitOffset int64) (n, off int64, ok bool) {
 // base keeps URIs verbatim (local relay origins).
 func parseMediaPlaylist(body []byte, base *url.URL) (mediaPlaylist, bool) {
 	var m mediaPlaylist
-	if !bytes.HasPrefix(bytes.TrimSpace(body), []byte("#EXTM3U")) {
+	body = trimManifestHead(body)
+	if !bytes.HasPrefix(body, []byte("#EXTM3U")) {
 		return m, false
 	}
 	var cur playlistSegment
@@ -148,6 +151,8 @@ func parseMediaPlaylist(body []byte, base *url.URL) (mediaPlaylist, bool) {
 	var nextOff int64
 	pendingDisc, pendingGap := false, false
 	var dur time.Duration
+	var pdt time.Time
+	var explicitPDT bool
 	haveInf := false
 	sc := bufio.NewScanner(bytes.NewReader(body))
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
@@ -160,9 +165,16 @@ func parseMediaPlaylist(body []byte, base *url.URL) (mediaPlaylist, bool) {
 				m.target = time.Duration(v * float64(time.Second))
 			}
 		case strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"):
-			m.sequence, _ = strconv.ParseInt(strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"), 10, 64)
+			var err error
+			m.sequence, err = strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:")), 10, 64)
+			m.hasSequence = err == nil && m.sequence >= 0
 		case line == "#EXT-X-DISCONTINUITY":
 			pendingDisc = true
+			if !explicitPDT {
+				pdt = time.Time{}
+			}
+		case strings.HasPrefix(line, "#EXT-X-PROGRAM-DATE-TIME:"):
+			pdt, explicitPDT = parseHLSPDT(strings.TrimPrefix(line, "#EXT-X-PROGRAM-DATE-TIME:"))
 		case line == "#EXT-X-GAP":
 			pendingGap = true
 		case line == "#EXT-X-ENDLIST":
@@ -214,6 +226,10 @@ func parseMediaPlaylist(body []byte, base *url.URL) (mediaPlaylist, bool) {
 				return m, false
 			}
 			cur.uri, cur.dur, cur.disc, cur.gap = u, dur, pendingDisc, pendingGap
+			cur.pdt = pdt
+			if !pdt.IsZero() {
+				pdt = pdt.Add(dur)
+			}
 			cur.key, cur.mapURI, cur.mapLen, cur.mapOff = key, mapURI, mapLen, mapOff
 			cur.msn = m.sequence + int64(len(m.segments))
 			if cur.rangeLen == 0 {
@@ -221,7 +237,14 @@ func parseMediaPlaylist(body []byte, base *url.URL) (mediaPlaylist, bool) {
 			}
 			m.segments = append(m.segments, cur)
 			cur = playlistSegment{}
+			explicitPDT = false
 			pendingDisc, pendingGap, haveInf, dur = false, false, false, 0
+		}
+	}
+	for i := len(m.segments) - 2; i >= 0; i-- {
+		seg, next := &m.segments[i], m.segments[i+1]
+		if seg.pdt.IsZero() && !next.pdt.IsZero() && !next.disc && seg.dur > 0 {
+			seg.pdt = next.pdt.Add(-seg.dur)
 		}
 	}
 	if m.target <= 0 {
@@ -314,8 +337,12 @@ func (m masterPlaylist) audioGroupURIs(group, videoURI string) []string {
 func variantClass(caps core.ClientCaps) string {
 	h := caps.MaxHeight
 	kbps := caps.MaxBitrateKbps
-	hevc := caps.SupportsVideo("hevc") || len(caps.VideoCodecs) == 0
-	return strconv.Itoa(h) + "/" + strconv.Itoa(kbps) + "/" + strconv.FormatBool(hevc)
+	return strconv.Itoa(h) + "/" + strconv.Itoa(kbps) + "/" +
+		strconv.FormatBool(supportsVariantCodec(caps, "hevc")) + "/" + strconv.FormatBool(supportsVariantCodec(caps, "av1"))
+}
+
+func supportsVariantCodec(caps core.ClientCaps, codec string) bool {
+	return len(caps.VideoCodecs) == 0 || caps.SupportsVideo(codec)
 }
 
 // pickVariant ranks audio-bearing variants first, then quality within the
@@ -327,11 +354,11 @@ func pickVariant(m masterPlaylist, caps core.ClientCaps) (hlsVariant, bool) {
 				c = strings.TrimSpace(c)
 				switch {
 				case strings.HasPrefix(c, "hvc1"), strings.HasPrefix(c, "hev1"):
-					if !caps.SupportsVideo("hevc") {
+					if !supportsVariantCodec(caps, "hevc") {
 						return false
 					}
 				case strings.HasPrefix(c, "av01"):
-					if !caps.SupportsVideo("av1") {
+					if !supportsVariantCodec(caps, "av1") {
 						return false
 					}
 				}

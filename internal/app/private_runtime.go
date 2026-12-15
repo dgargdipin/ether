@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterconfig"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/placement"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -190,8 +191,13 @@ func (a *App) startPrivate(ctx context.Context) (func(), error) {
 		return nil, errors.New("deployment: cannot bind private listener")
 	}
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := p.guard.Request(r); err != nil {
+		peer, err := p.guard.Request(r)
+		if err != nil {
 			http.Error(w, "denied", 403)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/vela/v0/download/pd-") {
+			a.receiveVelaDownload(w, r, peer)
 			return
 		}
 		if p.vaultHandler != nil && strings.HasPrefix(r.URL.Path, "/private/vault/") {
@@ -390,6 +396,7 @@ func (a *App) runSpecialist(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.bindRestart(ctx, cancel)
+	defer a.cluster.Close()
 	var background backgroundGroup
 	defer background.Wait()
 	defer cancel()
@@ -399,7 +406,7 @@ func (a *App) runSpecialist(ctx context.Context) error {
 	if err := a.startCluster(ctx); err != nil {
 		return err
 	}
-	defer a.cluster.Close()
+	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { a.runNodeControl(ctx) })
 	if a.fetcher != nil {
 		background.start(func() { a.runBudgets(ctx) })
@@ -453,12 +460,19 @@ func (a *App) privateServicesReadyObserved(observation *privateReadinessSnapshot
 	return ready
 }
 func (a *App) markPublicReady() {
+	a.serving.Store(true)
 	if p := a.deployment; p != nil {
 		p.publicReady.Store(true)
 		if a.privateServicesReady() {
 			var observation privateReadinessSnapshot
 			a.setPrivateReady(true, &observation)
 			a.recordPrivateReadiness(observation)
+		}
+		return
+	}
+	if a.clustered() {
+		if beat, ok := a.cluster.(interface{ Beat() }); ok {
+			beat.Beat()
 		}
 	}
 }

@@ -1,5 +1,5 @@
 import { crispStatic } from "./crisp-static";
-import { getToken, SESSION_HEADER } from "../../../lib/api";
+import { consoleImage, getToken, SESSION_HEADER } from "../../../lib/api";
 import type { Bindings, Look } from "./model";
 
 let resourceToken = "";
@@ -87,6 +87,7 @@ export type SceneBindings = {
   tokens: Record<string, unknown>;
   slots: Record<string, string>;
   assets?: Record<string, CanvasImageSource>;
+  silhouettes?: Record<string, ImageBitmap>;
 };
 type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 export const normalizeFont = (s: string) => s.toLowerCase().replace(/[ _-]/g, "");
@@ -99,22 +100,19 @@ export function random(seed: number, i: number) {
   return (x >>> 0) / 4294967296;
 }
 function lookup(tokens: Record<string, unknown>, key: string): unknown {
-  if (key in tokens) return tokens[key];
+  if (Object.hasOwn(tokens, key)) return tokens[key];
   const at = key.indexOf(".");
-  return at >= 0 && typeof tokens[key.slice(0, at)] === "object" && tokens[key.slice(0, at)]
-    ? lookup(tokens[key.slice(0, at)] as Record<string, unknown>, key.slice(at + 1))
+  if (at < 0) return undefined;
+  const head = key.slice(0, at);
+  const child = Object.hasOwn(tokens, head) ? tokens[head] : undefined;
+  return child && typeof child === "object" && !Array.isArray(child)
+    ? lookup(child as Record<string, unknown>, key.slice(at + 1))
     : undefined;
 }
 export function resolve(s: string, b: SceneBindings): string {
-  for (let i = 0; i < 16; i++) {
-    const match = /\{([^}]+)\}/.exec(s);
-    if (!match) break;
-    s =
-      s.slice(0, match.index) +
-      String(b.slots[match[1]!] ?? lookup(b.tokens, match[1]!) ?? "") +
-      s.slice(match.index + match[0].length);
-  }
-  return s;
+  return s.replace(/\{([^}]*)\}/g, (_, key: string) =>
+    String(Object.hasOwn(b.slots, key) ? b.slots[key] : (lookup(b.tokens, key) ?? "")),
+  );
 }
 export function ease(name: string, u: number, energy = 1): number {
   u = clamp(u);
@@ -151,7 +149,7 @@ function color(s: string): string {
 }
 export function evaluate(v: Value | undefined, b: SceneBindings, t: number): unknown {
   if (typeof v === "string") return resolve(v, b);
-  if (v && typeof v === "object" && "keys" in v) {
+  if (hasKeyframes(v) && v.keys.length) {
     let prev = v.keys[0]!;
     for (const next of v.keys.slice(1)) {
       if (t < next[0]) {
@@ -206,6 +204,23 @@ const blend = (s?: string): GlobalCompositeOperation =>
 // Static scene plates (including text) are reused; deterministic post effects
 // still run at the requested time. No asset copies or animation approximations.
 const staticFrames = new Map<string, ReturnType<typeof surface>>();
+function hasKeyframes(value: unknown): value is Extract<Value, { keys: unknown }> {
+  return !!value && typeof value === "object" && "keys" in value && Array.isArray(value.keys);
+}
+
+function canReusePlate(layers: Layer[]): boolean {
+  return layers.every(
+    (layer) =>
+      !layer.start &&
+      !layer.end &&
+      !layer.reveal &&
+      !layer.behave?.length &&
+      layer.src === undefined &&
+      !["noise", "blob", "particles", "grid"].includes(layer.type) &&
+      !Object.values(layer).some(hasKeyframes) &&
+      (!layer.layers || canReusePlate(layer.layers)),
+  );
+}
 /** Shared text layout used by drawing and editor geometry. Measurements use loaded fonts. */
 export function measureText(c: Context, l: Layer, bindings: SceneBindings, t: number) {
   const n = (v: Value | undefined, fallback = 0) => number(evaluate(v, bindings, t), fallback);
@@ -494,7 +509,13 @@ export function renderScene(ctx: Context, doc: Scene, bindings: SceneBindings, t
         if (l.type === "group") layers(draw, l.layers ?? []);
         else if (l.type === "text") text(draw, l);
         else if (["art", "logo", "image"].includes(l.type)) {
-          const image = bindings.assets?.[s(l.src)];
+          const src = s(l.src);
+          const { assets, silhouettes } = bindings;
+          const mask =
+            l.tintBlend === "silhouette" && silhouettes && Object.hasOwn(silhouettes, src)
+              ? silhouettes[src]
+              : undefined;
+          const image = mask ?? (assets && Object.hasOwn(assets, src) ? assets[src] : undefined);
           if (image) {
             const im = image as { width: number; height: number };
             const scale = (l.fit === "contain" ? Math.min : Math.max)(w / im.width, h / im.height);
@@ -607,12 +628,8 @@ export function renderScene(ctx: Context, doc: Scene, bindings: SceneBindings, t
   ctx.globalCompositeOperation = "source-over";
   ctx.filter = "none";
   ctx.scale(width / 1920, height / 1080);
-  const layerJSON = JSON.stringify(doc.layers);
-  const stationary =
-    !/"(?:keys|behave|src)":/.test(layerJSON) &&
-    !/"type":"(?:noise|particles|blob|grid)"/.test(layerJSON);
-  if (stationary) {
-    const key = JSON.stringify([width, height, layerJSON, bindings.tokens, bindings.slots]);
+  if (canReusePlate(doc.layers)) {
+    const key = JSON.stringify([width, height, doc.layers, bindings.tokens, bindings.slots]);
     let cached = staticFrames.get(key);
     if (!cached) {
       cached = surface(width, height);
@@ -997,81 +1014,96 @@ if (import.meta.hot)
     consumers.clear();
   });
 
-const silhouettes = new Map<string, Promise<ImageBitmap>>();
-const artwork = new Map<string, Promise<ImageBitmap | undefined>>();
+const assetDigest = /^[a-f0-9]{64}$/;
+const artworkRetryDelayMs = 5000;
+const artwork = new Map<string, Promise<ImageBitmap | undefined> | number>();
+const silhouetteCache = new WeakMap<CanvasImageSource, Promise<ImageBitmap | undefined>>();
+
+async function loadArtwork(src: string): Promise<ImageBitmap | undefined> {
+  const cached = artwork.get(src);
+  if (typeof cached === "number") {
+    if (performance.now() < cached) return;
+  } else if (cached) return cached;
+
+  const url = assetDigest.test(src) ? `/ether/api/onair/assets/${src}` : src;
+  const pending = consoleImage(url, undefined, resourceToken || getToken())
+    .then(async (response) => createImageBitmap(await response.blob()))
+    .catch(() => {
+      // Retry the first miss on demand. Repeated misses replace the failed
+      // promise with a cooldown so an animated preview cannot fetch each frame.
+      if (artwork.get(src) === pending)
+        artwork.set(src, cached === undefined ? 0 : performance.now() + artworkRetryDelayMs);
+      return undefined;
+    });
+  artwork.set(src, pending);
+  return pending;
+}
+
+async function makeSilhouette(image: CanvasImageSource): Promise<ImageBitmap> {
+  const { width, height } = image as { width: number; height: number };
+  const canvas = surface(width, height);
+  const ctx = canvas.getContext("2d", { willReadFrequently: true }) as Context;
+  ctx.drawImage(image, 0, 0);
+  const pixels = ctx.getImageData(0, 0, width, height);
+  const p = pixels.data;
+  let transparent = false;
+  for (let i = 3; i < p.length; i += 4) {
+    if (p[i]! < 250) {
+      transparent = true;
+      break;
+    }
+  }
+  const invert = p[0]! + p[1]! + p[2]! > 384;
+  for (let i = 0; i < p.length; i += 4) {
+    if (!transparent) {
+      const luma = Math.floor((2126 * p[i]! + 7152 * p[i + 1]! + 722 * p[i + 2]!) / 10000);
+      p[i + 3] = invert ? 255 - luma : luma;
+    }
+    p[i] = p[i + 1] = p[i + 2] = 255;
+  }
+  ctx.putImageData(pixels, 0, 0);
+  return createImageBitmap(canvas);
+}
+
 // Resource preparation is outside the pure frame evaluator, just as in Go.
 export async function loadSceneAssets(doc: Scene, bindings: SceneBindings): Promise<SceneBindings> {
   const assets = { ...bindings.assets };
-  const sources = new Set<string>();
-  const masks = new Set<string>();
+  const silhouettes = { ...bindings.silhouettes };
+  const sources = new Map<string, boolean>();
+  const collect = (value: Value | undefined, silhouette: boolean) => {
+    if (hasKeyframes(value)) {
+      for (const [, key] of value.keys) collect(key, silhouette);
+    } else if (typeof value === "string") {
+      const src = resolve(value, bindings);
+      if (src) sources.set(src, silhouette || sources.get(src) === true);
+    }
+  };
   const visit = (ls: Layer[]) => {
     for (const l of ls) {
-      if (l.src) {
-        const src = String(evaluate(l.src, bindings, 0) ?? "");
-        if (l.tintBlend === "silhouette") masks.add(src);
-        if (
-          src &&
-          !assets[src] &&
-          (/^(\/|https?:|data:|blob:)/.test(src) || /^[a-f0-9]{64}$/.test(src))
-        )
-          sources.add(src);
-      }
+      collect(l.src, l.tintBlend === "silhouette");
       if (l.layers) visit(l.layers);
     }
   };
   visit(doc.layers);
   await Promise.all(
-    [...sources].map(async (src) => {
-      let pending = artwork.get(src);
-      if (!pending) {
-        pending = (async () => {
-          try {
-            const url = /^[a-f0-9]{64}$/.test(src) ? `/ether/api/onair/assets/${src}` : src;
-            const response = await fetch(url, { headers: resourceHeaders(url) });
-            if (!response.ok) return;
-            return await createImageBitmap(await response.blob());
-          } catch {
-            return;
-          }
-        })();
-        artwork.set(src, pending);
+    [...sources].map(async ([src, silhouette]) => {
+      let image = Object.hasOwn(assets, src) ? assets[src] : undefined;
+      if (!image && (/^(\/|https?:|data:|blob:)/.test(src) || assetDigest.test(src))) {
+        image = await loadArtwork(src);
+        if (image) assets[src] = image;
       }
-      const image = await pending;
-      if (image) {
-        if (masks.has(src)) {
-          let mask = silhouettes.get(src);
-          if (!mask) {
-            mask = (async () => {
-              const c = new OffscreenCanvas(image.width, image.height),
-                x = c.getContext("2d")!;
-              x.drawImage(image, 0, 0);
-              const pixels = x.getImageData(0, 0, c.width, c.height),
-                p = pixels.data;
-              let transparent = false;
-              for (let i = 3; i < p.length; i += 4)
-                if (p[i]! < 250) {
-                  transparent = true;
-                  break;
-                }
-              const invert = (p[0]! + p[1]! + p[2]!) / 3 > 128;
-              for (let i = 0; i < p.length; i += 4) {
-                if (!transparent) {
-                  const l = 0.2126 * p[i]! + 0.7152 * p[i + 1]! + 0.0722 * p[i + 2]!;
-                  p[i + 3] = invert ? 255 - l : l;
-                }
-                p[i] = p[i + 1] = p[i + 2] = 255;
-              }
-              x.putImageData(pixels, 0, 0);
-              return createImageBitmap(c);
-            })();
-            silhouettes.set(src, mask);
-          }
-          assets[src] = await mask;
-        } else assets[src] = image;
+      if (image && silhouette && !Object.hasOwn(silhouettes, src)) {
+        let pending = silhouetteCache.get(image);
+        if (!pending) {
+          pending = makeSilhouette(image).catch(() => undefined);
+          silhouetteCache.set(image, pending);
+        }
+        const mask = await pending;
+        if (mask) silhouettes[src] = mask;
       }
     }),
   );
-  return { ...bindings, assets };
+  return { ...bindings, assets, silhouettes };
 }
 
 export function renderDocument(ctx: Context, doc: Scene, bindings: SceneBindings, time: number) {

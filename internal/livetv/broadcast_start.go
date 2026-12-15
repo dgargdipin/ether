@@ -49,6 +49,7 @@ func (r *decoderFrameReader) ReadFrame(video []byte) ([]byte, error) {
 		return nil, err
 	}
 	copy(video, f.Video)
+	f.ReleaseVideo()
 	return f.PCM, nil
 }
 
@@ -57,14 +58,15 @@ func (r *decoderFrameReader) Close() error {
 }
 
 type momentStreamDecoder struct {
-	s          *Service
-	channelID  string
-	moment     string
-	mode       string
-	coldPlate  bool
-	stream     *onair.MomentStream
-	baseReader *decoderFrameReader
-	format     transcode.RawFormat
+	s             *Service
+	channelID     string
+	moment        string
+	mode          string
+	coldPlate     bool
+	stream        *onair.MomentStream
+	baseReader    *decoderFrameReader
+	format        transcode.RawFormat
+	chromaScratch []byte
 }
 
 func (d *momentStreamDecoder) startupBurstReady() bool {
@@ -85,6 +87,9 @@ func (d *momentStreamDecoder) Next(ctx context.Context) (transcode.RawFrame, err
 			d.s.noteMomentPlayout(d.channelID, d.moment, "fallback", d.stream.SpeedX(), err.Error())
 		}
 		return transcode.RawFrame{}, err
+	}
+	if d.format.PixelFormat == "nv12" {
+		i420ToNV12InPlace(video, d.format.Width, d.format.Height, &d.chromaScratch)
 	}
 	transition := false
 	if mode := d.stream.Mode(); mode != d.mode {
@@ -168,7 +173,20 @@ func (s *Service) preferSteadyAtTune(c Channel, key broadcastKey) bool {
 	if s.broadcasts.running(key) != nil {
 		return true
 	}
-	for _, src := range s.orderedSourceCandidates(c) {
+	if candidates := s.orderedSourceCandidates(c); len(candidates) > 0 {
+		// Only the leading candidate decides the initial delivery mode.
+		src := candidates[0]
+		if history, ok := s.sourceHistory(c.ID, src); ok {
+			if facts := history.TuneFacts; facts != nil && s.o.Now().Sub(facts.At) < tuneFactsLifetime {
+				code, _ := steadyRefusal(&facts.Info)
+				if code == steadyRefusedUHD || code == steadyRefusedHDR {
+					// The Direct tune verifies the current stream. Avoid a
+					// separate Steady admission probe for a feed that Steady
+					// could not serve when last measured.
+					return false
+				}
+			}
+		}
 		return s.steadyClass(c, src) == steadyClassFlaky
 	}
 	return false
@@ -236,11 +254,13 @@ func (s *Service) openGraphicsDecoder(ctx context.Context, runner transcode.Cont
 		}
 	}
 	if lm, ok := s.o.Graphics.(liveMomentSource); ok {
+		clipFormat := format
+		clipFormat.PixelFormat = "yuv420p"
 		stream, mode, err := lm.OpenMoment(ctx, request, format.Width, format.Height, format.FPSNum, format.FPSDen, loop, func(cctx context.Context, path string, clipLoop bool) (onair.FrameReader, error) {
 			dec, dErr := runner.StartDecoder(cctx, transcode.DecoderRequest{
 				SessionID: "graphics-" + filepath.Base(path),
 				InputURL:  path,
-				Format:    format,
+				Format:    clipFormat,
 				Loop:      clipLoop,
 			})
 			if dErr != nil {
@@ -347,6 +367,12 @@ func (p *scheduleBroadcastPlanner) momentRequestAt(now time.Time) (core.ClipRequ
 			continue
 		}
 		selected = programme
+		if len(p.shortAirings) > 0 {
+			if tail, ok := p.shortAirings[broadcastProgrammeID(programme)]; ok && !now.Before(tail.start) {
+				selected = tail.programme()
+				break
+			}
+		}
 		if programme.Item.Key != 0 {
 			// Joining mid-programme needs a title for that programme, rather than
 			// a station ident or the title of an unrelated future airing.
@@ -392,21 +418,29 @@ func (s *Service) screenPlan(c Channel, runner transcode.ContinuousRunner, forma
 	return s.signalPlan(c, "reconnecting", "", format)
 }
 func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
+	return s.startBroadcastWithRelaySeed(ctx, ss, nil)
+}
+
+func (s *Service) startBroadcastWithRelaySeed(ctx context.Context, ss *session, relaySeed **steadyLink) error {
 	if err := ss.live(ctx); err != nil {
 		return err
 	}
-	failed, err := s.startBroadcastAttempt(ctx, ss, nil)
+	failed, err := s.startBroadcastAttempt(ctx, ss, nil, relaySeed)
 	if failed != nil && ss.live(ctx) == nil {
 		s.sessionLog(ss).Info("live broadcast retrying cold", "reason", err)
-		_, err = s.startBroadcastAttempt(ctx, ss, failed)
+		_, err = s.startBroadcastAttempt(ctx, ss, failed, relaySeed)
 	}
 	return err
 }
 
-func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed *broadcast) (*broadcast, error) {
+func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed *broadcast, relaySeed **steadyLink) (*broadcast, error) {
 	ss.mu.Lock()
 	c, user, caps, refused := ss.info.Channel, ss.user, ss.caps, ss.steadyRefused
+	initialTune, copyFirst := !ss.ready, ss.copyFirst
 	ss.mu.Unlock()
+	if copyFirst {
+		return nil, fmt.Errorf("%w: copy-first playback", errSteadyRefused)
+	}
 	if !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) {
 		if c.Kind == "iptv" {
 			return nil, fmt.Errorf("%w: %w", errSteadyRefused, core.ErrVideoTranscodingDisabled)
@@ -456,7 +490,7 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 			direct := ss.direct
 			inputURL := ss.inputURL
 			ss.mu.Unlock()
-			admitted, code, detail, admissionErr = s.admitSteadySeed(ctx, c, direct, ss.cachedMasterFor(inputURL))
+			admitted, code, detail, admissionErr = s.admitSteadySeed(ctx, c, direct, ss.cachedMasterFor(inputURL), relaySeed)
 			if admissionErr != nil {
 				return nil, admissionErr
 			}
@@ -475,7 +509,7 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 		if s.steadyHardware() {
 			height = 1080
 		}
-		format = transcode.RawFormat{Width: height * 16 / 9, Height: height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+		format = transcode.RawFormat{Width: height * 16 / 9, Height: height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: s.broadcastPixelFormat()}
 		outputHeight = height
 		if caps.MaxHeight > 0 && caps.MaxHeight < height {
 			outputHeight = 480
@@ -529,11 +563,14 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 			s.broadcasts.discardCold(lease.broadcast)
 		}
 	}()
-	if err := s.awaitBroadcastStart(startCtx, ss, lease, c, caps); err != nil {
-		if lease.joined && !errors.Is(err, context.Canceled) {
-			return lease.broadcast, err
+	deferOpening := c.Kind == "virtual" && initialTune && caps.DeferLivePlaylist && !core.LiveHandover(ctx) && !lease.joined && !browserRelayStartup(caps)
+	if !deferOpening {
+		if err := s.awaitBroadcastStart(startCtx, ss, lease, c, caps); err != nil {
+			if lease.joined && !errors.Is(err, context.Canceled) {
+				return lease.broadcast, err
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
@@ -547,19 +584,41 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 		return nil, err
 	}
 	ss.broadcast = lease
+	ss.broadcastOpeningUntil = time.Time{}
+	if deferOpening {
+		ss.broadcastOpeningUntil = time.Now().Add(max(12*time.Second, 4*broadcastSegment(lease)))
+	}
 	ss.info.MediaInfo = &info
 	attached = true
 	return nil, nil
 }
 
-func (s *Service) awaitBroadcastStart(ctx context.Context, ss *session, lease *broadcastLease, c Channel, caps core.ClientCaps) error {
+func (s *Service) awaitBroadcastStart(ctx context.Context, ss *session, lease *broadcastLease, c Channel, caps core.ClientCaps) (resultErr error) {
+	defer func() {
+		if resultErr == nil || errors.Is(resultErr, context.Canceled) {
+			return
+		}
+		lease.mu.Lock()
+		rendition := lease.attached
+		lease.mu.Unlock()
+		if rendition == nil {
+			return
+		}
+		if encoder, ok := rendition.encoder.(interface{ OpeningDiagnostic() string }); ok {
+			if detail := encoder.OpeningDiagnostic(); detail != "" {
+				failure := Diagnose("broadcast_start", resultErr)
+				attrs := append(failure.LogAttrs(), "message", failure.Error(), "encoder", detail)
+				s.sessionLog(ss).Info("live broadcast opening failed", attrs...)
+			}
+		}
+	}()
 	if provider, ok := lease.broadcast.planner.(*providerBroadcastPlanner); ok && !s.coldFallbackAllowed(c) {
 		if err := provider.awaitFirstPicture(ctx); err != nil {
 			return err
 		}
 	}
 	minSegments := 1
-	if c.Kind == "iptv" && browserRelayStartup(caps) {
+	if browserRelayStartup(caps) {
 		minSegments = browserOpeningSegments
 	}
 	cushionCtx := ctx
@@ -570,7 +629,7 @@ func (s *Service) awaitBroadcastStart(ctx context.Context, ss *session, lease *b
 		cushionCtx, cancel = context.WithTimeout(ctx, broadcastSegment(lease)+time.Second)
 		defer cancel()
 	}
-	if err := awaitBroadcastCushion(cushionCtx, lease, c.Kind == "iptv", minSegments); err != nil {
+	if err := awaitBroadcastCushion(cushionCtx, lease, c.Kind == "iptv" || core.LiveApp(ctx) != "", minSegments); err != nil {
 		return err
 	}
 	index, err := lease.renditionOutput(false)
@@ -674,9 +733,14 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 				cm = admitted.link.ss.cachedMasterFor(adURL)
 			}
 			provider := &providerBroadcastPlanner{s: s, channel: c, format: format, runner: runner, ladder: newSteadyLadder(), direct: direct, manifest: cm}
-			if admitted != nil && admitted.link != nil {
-				provider.primed = admitted.link
-				provider.ladder.next = admitted.link.src.ID
+			if admitted != nil {
+				provider.startupOutage = admitted.outage
+				if admitted.link != nil {
+					provider.primed = admitted.link
+					provider.ladder.next = admitted.link.src.ID
+					provider.handoffSource = admitted.link.src.ID
+					provider.handoffPosition = admitted.link.handoffPosition
+				}
 			}
 			planner = provider
 		}
@@ -725,6 +789,10 @@ func steadyRendition(f transcode.RawFormat, full int, caps core.ClientCaps) (int
 			bitrate = full * h * h / (height * height)
 			height = h
 		}
+	}
+	if caps.MaxHeight > 0 && caps.MaxHeight < height {
+		height = max(2, caps.MaxHeight&^1)
+		bitrate = full * height * height / (f.Height * f.Height)
 	}
 	if caps.MaxBitrateKbps > 0 && caps.MaxBitrateKbps < bitrate {
 		bitrate = caps.MaxBitrateKbps

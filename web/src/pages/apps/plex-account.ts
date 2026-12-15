@@ -36,7 +36,6 @@ function isValidCustomServerUrl(raw: string): boolean {
   }
   if (u.protocol !== "http:" && u.protocol !== "https:") return false;
   if (u.username || u.password || u.search || u.hash) return false;
-  if (u.pathname !== "" && u.pathname !== "/") return false;
   if (u.host.endsWith(":")) return false;
   const host = u.hostname;
   if (!host) return false;
@@ -88,7 +87,10 @@ export function validateCustomUrls(value: unknown): string | undefined {
 
 /** Translates known server field validation messages on the Plex settings page. */
 export function translatePlexFieldError(field: { field: string; message: string }): string {
-  if (field.field === "plex.customUrls") {
+  if (
+    field.field === "plex.customUrls" &&
+    field.message === "Enter full http:// or https:// server URLs, separated by commas."
+  ) {
     return t("Enter full http:// or https:// server URLs, separated by commas.");
   }
   return field.message;

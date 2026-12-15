@@ -52,10 +52,10 @@ func (c *Catalog) RecentPage(ctx context.Context, q core.BrowseQuery, kinds []co
 		var a []any
 		if kind == core.TypeEpisode {
 			where, a, err = c.storedEpisodesProbeWhere(f)
-			branches = append(branches, `SELECT key,stamp FROM (SELECT e.key AS key,e.released_ts AS stamp FROM catalog_titles e WHERE `+where+` ORDER BY e.released_ts DESC,e.key ASC LIMIT ?) recent_ep`)
+			branches = append(branches, `SELECT key,stamp FROM (SELECT e.key AS key,e.released_ts AS stamp FROM catalog_titles e`+c.arrIndexHint(f)+` WHERE `+where+` ORDER BY e.released_ts DESC,e.key ASC LIMIT ?) recent_ep`)
 		} else {
 			where, a, err = c.browseWhere(f)
-			branches = append(branches, `SELECT key,stamp FROM (SELECT t.key AS key,t.released_ts AS stamp FROM catalog_titles t WHERE `+where+` ORDER BY t.released_ts DESC,t.key ASC LIMIT ?) recent_title`)
+			branches = append(branches, `SELECT key,stamp FROM (SELECT t.key AS key,t.released_ts AS stamp FROM catalog_titles t`+c.arrIndexHint(f)+` WHERE `+where+` ORDER BY t.released_ts DESC,t.key ASC LIMIT ?) recent_title`)
 		}
 		if err != nil {
 			return core.Page{}, err
@@ -165,7 +165,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 ), chosen AS MATERIALIZED (
  SELECT CASE WHEN entity<2000000000000000 OR resumable THEN rating_key ELSE (
  SELECT e.key FROM catalog_titles e CROSS JOIN catalog_titles t WHERE t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0 AND e.key>ranked.rating_key
- AND (e.released_ts=0 OR e.released_ts<=?)
+ AND (e.release_known=0 OR e.released_ts<=?)
  AND NOT EXISTS(SELECT 1 FROM state_watch watched WHERE watched.user_id=? AND watched.rating_key=e.key AND ` + continueFinishedSQL("watched") + `)
  AND /*nextVisible*/ ORDER BY e.key LIMIT 1) END AS key,last_viewed_at AS stamp,updated_at AS updated,entity,latest
  FROM ranked WHERE n=1 AND (entity>=2000000000000000 OR resumable)

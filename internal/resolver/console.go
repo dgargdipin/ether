@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,9 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -78,7 +82,6 @@ const (
 var (
 	ErrUnknownRelease = errors.New("release is not among recent search results; search again")
 	ErrUnknownProfile = errors.New("no such quality profile")
-	ErrPinBlocked     = errors.New("release is blocklisted; unblock it before pinning")
 	ErrNotPinnable    = errors.New("only movies and episodes can be pinned")
 )
 
@@ -102,14 +105,16 @@ type rememberedRelease struct {
 // from the database; remembered releases fill blocklist metadata and let
 // the owner act on a search result by id.
 type consoleState struct {
-	mu   sync.Mutex
-	pins map[core.RatingKey]Pin
+	pinActions sync.Mutex // serializes conflicting owner pin and block actions
+	mu         sync.Mutex
+	pins       map[core.RatingKey]Pin
 	// pinsByRelease lists the titles pinned to each release. It changes
 	// with pins, under mu, through setPinLocked and deletePinLocked.
 	pinsByRelease map[string][]core.RatingKey
 	viewerChoices map[viewerChoiceKey]ViewerChoice
 	recent        map[string]rememberedRelease
 	order         []string
+	discOffers    *lru.Cache[core.RatingKey, []core.Release]
 	checks        map[string]HealthResult
 	blocks        map[string]BlockEntry // memory-only mode (no database)
 	history       []HistoryRecord       // memory-only mode (no database)
@@ -282,28 +287,6 @@ type SearchOptions struct {
 	Fresh bool
 }
 
-// browserRelease is rel as the owner's browser may see it. NZB links carry
-// the indexer's API key, magnet links can carry tracker passkeys, and an
-// addon's stream URL and headers can carry the addon's (or its debrid
-// account's) credentials; the console never needs any of them (pins and
-// health checks look releases up by ID in the server's own results), so
-// all are dropped. StreamOrigin is the owner's own addon origin and stays.
-func browserRelease(rel core.Release) core.Release {
-	rel.NZBURL, rel.MagnetURL = "", ""
-	rel.StreamURL, rel.StreamHeaders = "", nil
-	rel.AddonSubtitles = nil
-	if rel.Protocol == core.ProtocolUnstated {
-		rel.Protocol = ""
-	}
-	return rel
-}
-
-// browserPin is p with its release made safe for the browser.
-func browserPin(p Pin) Pin {
-	p.Release = browserRelease(p.Release)
-	return p
-}
-
 // ConsoleRelease is one search result as Resolve would judge it.
 type ConsoleRelease struct {
 	Preferences        *releasepolicy.Result `json:"preferences,omitempty"`
@@ -318,39 +301,61 @@ type ConsoleRelease struct {
 	Reason   string `json:"reason,omitempty"`
 	// Rank is the 1-based position among accepted releases in the order
 	// Resolve tries them (the pin first); 0 when rejected.
-	Rank        int           `json:"rank,omitempty"`
-	Winner      bool          `json:"winner,omitempty"`
-	Blocked     bool          `json:"blocked,omitempty"`
-	BlockReason string        `json:"blockReason,omitempty"`
-	Pinned      bool          `json:"pinned,omitempty"`
-	Health      *HealthResult `json:"health,omitempty"`
+	Rank         int           `json:"rank,omitempty"`
+	Winner       bool          `json:"winner,omitempty"`
+	Blocked      bool          `json:"blocked,omitempty"`
+	TitleBlocked bool          `json:"titleBlocked,omitempty"`
+	BlockReason  string        `json:"blockReason,omitempty"`
+	Pinned       bool          `json:"pinned,omitempty"`
+	Health       *HealthResult `json:"health,omitempty"`
 	// Route explains a move by source routing (routing.go).
 	Route string `json:"route,omitempty"`
 }
 
 // ConsoleSearch is an interactive search answer.
 type ConsoleSearch struct {
-	TitleKey   core.RatingKey   `json:"titleKey,string"`
-	TitleName  string           `json:"titleName"`
-	Profile    string           `json:"profile"`
-	Cached     bool             `json:"cached"`
-	SearchedAt time.Time        `json:"searchedAt"`
-	Duration   time.Duration    `json:"duration"`
-	Winner     string           `json:"winner,omitempty"`  // release Resolve would try first
-	Routing    string           `json:"routing,omitempty"` // source-routing decision, if any
-	Pin        *Pin             `json:"pin,omitempty"`
-	PinNote    string           `json:"pinNote,omitempty"`
-	Releases   []ConsoleRelease `json:"releases"`
+	Outcome       core.AttemptOutcome `json:"outcome,omitzero"`
+	TitleKey      core.RatingKey      `json:"titleKey,string"`
+	TitleName     string              `json:"titleName"`
+	Profile       string              `json:"profile"`
+	Cached        bool                `json:"cached"`
+	IndexerStatus string              `json:"indexerStatus,omitempty"` // failed or partial when some answers are missing
+	SearchedAt    time.Time           `json:"searchedAt"`
+	Duration      time.Duration       `json:"duration"`
+	Winner        string              `json:"winner,omitempty"`  // release Resolve would try first
+	Routing       string              `json:"routing,omitempty"` // source-routing decision, if any
+	Pin           *Pin                `json:"pin,omitempty"`
+	PinNote       string              `json:"pinNote,omitempty"`
+	Releases      []ConsoleRelease    `json:"releases"`
 }
 
 // SearchReleases runs the indexer search for a title (reusing candidates
 // unless opts.Fresh or the previous search missed) and returns every result with the score,
 // custom formats and rejection reason Resolve would give it, plus its
 // blocklist, pin and last known health. It never health-checks.
-func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts SearchOptions) (*ConsoleSearch, error) {
+func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts SearchOptions) (answer *ConsoleSearch, searchErr error) {
 	if t == nil {
 		return nil, fmt.Errorf("resolver: nil title")
 	}
+	started := time.Now()
+	ctx, queries := core.WithSearchLog(ctx)
+	trace := Trace{At: s.now(), TitleKey: t.Key, TitleName: consoleTitleName(t), Profile: opts.Profile}
+	defer func() {
+		trace.TotalDuration = time.Since(started)
+		trace.Queries, trace.QueriesDropped = queries.Queries()
+		if answer != nil {
+			trace.Winner = answer.Winner
+		}
+		if searchErr != nil {
+			trace.Err = logredact.Source(searchErr.Error())
+		}
+		trace.Outcome = resolveAttemptOutcome("search", t, trace, searchErr)
+		recordCandidateOutcomes(&trace)
+		if answer != nil {
+			answer.Outcome = trace.Outcome
+		}
+		s.queueHistory(trace, nil)
+	}()
 	if s.indexer == nil && s.vault == nil {
 		return nil, fmt.Errorf("resolver: no indexer configured")
 	}
@@ -360,47 +365,48 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	}
 	sreq := s.searchRequest(ctx, t)
 	req := core.ResolveRequest{Title: t, Client: caps}
-	library, _, _, _ := s.libraryCandidates(ctx, req, sreq, profile, "", nil, true)
+	trace.Profile = profile.Name
 	start := time.Now()
-	var results []core.Release
-	var cached bool
-	if s.indexer != nil {
-		fresh := opts.Fresh || s.searchNeedsRefresh(ctx, t, sreq)
-		results, cached, err = s.searchWithNumbering(withSeasonSplit(ctx, wantedAudio(profile, nil, s.catalogLanguage()), t), &sreq, fresh)
-		if err != nil && len(library) == 0 {
-			return nil, err
-		}
+	results, online, err := s.consoleCandidates(ctx, req, &sreq, profile, opts, nil)
+	trace.SearchDuration = time.Since(start)
+	if err != nil {
+		return nil, err
 	}
 	out := &ConsoleSearch{TitleKey: t.Key, TitleName: consoleTitleName(t), Profile: profile.Name,
-		Cached: cached, SearchedAt: s.now(), Duration: time.Since(start), Releases: []ConsoleRelease{}}
-	if err == nil && s.searchObserved != nil && len(results) > 0 {
-		s.searchObserved(ctx, t, results)
-	}
-	for _, r := range library {
-		results = withRelease(results, r)
+		Cached: online.cached, IndexerStatus: online.status(), SearchedAt: s.now(), Duration: time.Since(start), Releases: []ConsoleRelease{}}
+	if online.err == nil && len(online.results) > 0 {
+		s.observeSearchResults(ctx, t, online.results)
 	}
 	s.rememberReleases(t, results)
-	pinID := ""
+	var pinned *core.Release
 	if p, ok := s.PinFor(t.Key); ok {
 		out.Pin = &p
 	}
 	pin, note := s.pinForResolve(req)
 	out.PinNote = note
 	if pin != nil {
-		if !pin.Fallback || s.preferenceEligible(t.Key, pin.Release) {
-			pinID = pin.Release.ID
+		pinned = &pin.Release
+		if !slices.ContainsFunc(results, func(rel core.Release) bool { return sameConsoleSource(rel, *pinned) }) {
+			results = append(results, withRelease(nil, *pinned)...)
 		}
-		results = withRelease(results, pin.Release)
 	}
-	var trace Trace
-	cands, _, err := s.rankCandidates(ctx, req, sreq, profile, results, &trace, pinID)
+	cands, _, err := s.rankCandidatesWith(ctx, req, sreq, profile, results, &trace, "", rankEnv{
+		consolePin: pinned, allowReleaseTitleSync: releaseTitleLastResortAllowed(ctx, req),
+		allowReleaseTitleWarm: releaseTitleWarmAllowed(ctx, req),
+	})
 	if err != nil {
 		return nil, err
 	}
-	cands = pinFirst(cands, pinID)
-	rank := map[string]int{}
+	// Candidates retain the exact trace row that admitted them, even when
+	// multiple indexers return the same ID or ranking retargets a pack.
+	if i := slices.IndexFunc(cands, func(c candidate) bool { return trace.Candidates[c.trace].Pinned }); i > 0 {
+		pinnedCandidate := cands[i]
+		copy(cands[1:i+1], cands[:i])
+		cands[0] = pinnedCandidate
+	}
+	rank := make([]int, len(trace.Candidates))
 	for i, c := range cands {
-		rank[c.rel.ID] = i + 1
+		rank[c.trace] = i + 1
 	}
 	if len(cands) > 0 {
 		out.Winner = cands[0].rel.ID
@@ -417,9 +423,9 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	// rankCandidates writes one trace row per result, in result order.
 	for i, ct := range trace.Candidates {
 		rel := results[i]
-		cr := ConsoleRelease{Preferences: ct.Preferences, Release: browserRelease(rel), Score: ct.Score, CustomFormats: ct.CustomFormats,
+		cr := ConsoleRelease{Preferences: ct.Preferences, Release: rel, Score: ct.Score, CustomFormats: ct.CustomFormats,
 			Compatibility: ct.CompatibilityReason, Rejected: ct.Rejected, Reason: ct.Reason,
-			MinimumFormatScore: ct.MinimumFormatScore, Rank: rank[rel.ID], Winner: rel.ID == out.Winner && !ct.Rejected, Pinned: ct.Pinned, Route: ct.Route}
+			MinimumFormatScore: ct.MinimumFormatScore, Rank: rank[i], Winner: rank[i] == 1, Pinned: ct.Pinned, Route: ct.Route}
 		// Rejected releases are scored too, so the owner can compare.
 		pol := releasepolicy.Result{}
 		if ct.Preferences != nil {
@@ -432,13 +438,10 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 			}
 		}
 		cr.Release.Score = cr.Score
-		reason, bad := s.badReasonRelease(rel)
-		cr.Blocked, cr.BlockReason = bad, reason
-		if h, ok := s.lastHealthRelease(ctx, rel); ok {
-			cr.Health = &h
-		}
+		s.annotateReleaseHealth(ctx, &cr)
 		out.Releases = append(out.Releases, cr)
 	}
+	out.Releases = s.addTitleBlocks(t.Key, out.Releases)
 	sort.SliceStable(out.Releases, func(i, j int) bool {
 		a, b := out.Releases[i], out.Releases[j]
 		if (a.Rank > 0) != (b.Rank > 0) {
@@ -452,7 +455,92 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	return out, nil
 }
 
-const seasonSearchParallel = 4
+type consoleOnline struct {
+	results []core.Release
+	packs   []core.Release
+	err     error
+	cached  bool
+	partial bool
+}
+
+// consoleCandidates merges the candidates for one title. A season can supply
+// its prefetched online answer and shared packs to avoid a second lookup.
+func (s *Service) consoleCandidates(ctx context.Context, req core.ResolveRequest, search *core.SearchRequest, profile core.QualityProfile, opts SearchOptions, batch *consoleOnline) ([]core.Release, consoleOnline, error) {
+	localSearch := *search
+	var online consoleOnline
+	if batch != nil {
+		online = *batch
+	} else if s.indexer != nil {
+		fresh := opts.Fresh || s.searchNeedsRefresh(ctx, req.Title, *search)
+		searchCtx := withSeasonSplit(ctx, wantedAudio(profile, nil, s.catalogLanguage()), req.Title)
+		searchCtx, coverage := core.WithSearchCoverage(searchCtx)
+		online.results, online.cached, online.err = s.searchConsoleTitle(searchCtx, req, search, profile, fresh, opts.Fresh)
+		online.partial = opts.Fresh && coverage.Incomplete()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, online, err
+	}
+	results := slices.Clone(online.results)
+	kept, _, _, _ := s.libraryCandidates(ctx, req, localSearch, profile, "", nil, true)
+	for _, rel := range kept {
+		results = withRelease(results, rel)
+	}
+	for _, rel := range s.localFilesFor(ctx, localSearch) {
+		results = withRelease(results, rel)
+	}
+	for _, raw := range online.packs {
+		results = withRelease(results, retargetPack(raw, *search))
+	}
+	if len(results) == 0 {
+		return results, online, online.err
+	}
+	return results, online, nil
+}
+
+func (online consoleOnline) status() string {
+	if online.err != nil {
+		return "failed"
+	}
+	if online.partial {
+		return "partial"
+	}
+	return ""
+}
+
+func sameConsoleSource(a, b core.Release) bool {
+	return a.ID == b.ID && cmp.Or(a.IndexerID, a.Indexer) == cmp.Or(b.IndexerID, b.Indexer)
+}
+
+func (s *Service) searchConsoleTitle(ctx context.Context, req core.ResolveRequest, sreq *core.SearchRequest, profile core.QualityProfile, fresh, exhaustive bool) ([]core.Release, bool, error) {
+	if exhaustive || usesPluginRanking(profile) {
+		return s.searchWithNumbering(ctx, sreq, fresh)
+	}
+	initialReq := *sreq
+	usable := func(rows []core.Release) bool {
+		rows = s.normalizeSearchResults(initialReq, s.stripNativeLocalFiles(rows))
+		ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, initialReq, profile, rows, nil, "", false)
+		return err == nil && slices.ContainsFunc(ranked, func(c candidate) bool {
+			return !s.isBadRelease(c.rel)
+		})
+	}
+	short, stop, found := newznab.UntilConsoleMatch(ctx, usable)
+	results, cached, err := s.searchWithNumbering(short, sreq, fresh)
+	matched := found()
+	stop()
+	// Transport and debrid policy can remove a candidate after the source
+	// returns it. Give the alternates their turn in that case.
+	if matched && ctx.Err() == nil && !usable(results) {
+		*sreq = initialReq
+		return s.searchWithNumbering(ctx, sreq, fresh)
+	}
+	return results, cached, err
+}
+
+const (
+	seasonSearchParallel   = 4
+	seasonDiscoveryBudget  = 45 * time.Second
+	minSeasonEpisodeBudget = 12 * time.Second
+)
 
 // ConsoleSeasonPack is a season pack whose targeted episode files can be pinned
 // across a season in one action.
@@ -488,6 +576,7 @@ type ConsoleSeasonSearch struct {
 	Profile    string                 `json:"profile"`
 	SearchedAt time.Time              `json:"searchedAt"`
 	Duration   time.Duration          `json:"duration"`
+	Partial    bool                   `json:"partial,omitempty"`
 	Packs      []ConsoleSeasonPack    `json:"packs"`
 	Episodes   []ConsoleSeasonEpisode `json:"episodes"`
 }
@@ -530,7 +619,7 @@ func consoleSeasonTitleName(season *core.Title, episodes []core.Title) string {
 // every candidate so the owner can pin the season in one action.
 func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episodes []core.Title, opts SearchOptions) (*ConsoleSeasonSearch, error) {
 	ctx = withAlternateTVDBLookupBudget(ctx)
-	if s.indexer == nil {
+	if s.indexer == nil && s.vault == nil {
 		return nil, fmt.Errorf("resolver: no indexer configured")
 	}
 	profile, caps, err := s.consoleProfile(ctx, opts.Profile, season)
@@ -553,7 +642,7 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 		if ep.Key.Kind() != core.KindEpisode {
 			continue
 		}
-		if !ep.Released.IsZero() && ep.Released.After(cutoff) {
+		if !ep.Released.IsZero() && !ep.Released.Before(cutoff) {
 			continue
 		}
 		eps = append(eps, ep)
@@ -591,49 +680,65 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 		return out, nil
 	}
 
+	// Leave time for ranking and encoding before the drawer's HTTP deadline.
+	discovery, stopDiscovery := context.WithTimeout(ctx, seasonDiscoveryBudget)
+	defer stopDiscovery()
 	sreqs := make([]core.SearchRequest, len(eps))
 	for i := range eps {
-		sreqs[i] = s.searchRequest(ctx, &eps[i])
+		sreqs[i] = s.searchRequest(discovery, &eps[i])
 	}
 
-	type epFetch struct {
-		results []core.Release
-		err     error
-	}
-	fetched := make([]epFetch, len(eps))
+	fetched := make([]consoleOnline, len(eps))
 	var rescuePacks []core.Release
+	packCtx, packCoverage := core.WithSearchCoverage(discovery)
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, seasonSearchParallel)
 
 	// The pack search gets its own copy: episode searches rewrite their
 	// request in place (searchWithNumbering) while this one runs.
 	packReq := sreqs[0]
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		rescuePacks = s.searchSeasonPacks(ctx, packReq, opts.Fresh)
-	}()
+	wg.Go(func() {
+		if s.indexer != nil {
+			rescuePacks = s.searchSeasonPacks(packCtx, packReq, opts.Fresh)
+		}
+	})
 
+	// Queue episodes in order and limit how long each can occupy a worker.
+	// A slow first wave otherwise holds all four slots for up to 60 seconds.
+	jobs := make(chan int, len(eps))
 	for i := range eps {
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				fetched[i].err = ctx.Err()
-				return
+		jobs <- i
+	}
+	close(jobs)
+	waves := (len(eps) + seasonSearchParallel - 1) / seasonSearchParallel
+	episodeBudget := max(minSeasonEpisodeBudget, seasonDiscoveryBudget/time.Duration(waves))
+	for range min(seasonSearchParallel, len(eps)) {
+		wg.Go(func() {
+			for i := range jobs {
+				episodeCtx, stopEpisode := context.WithTimeout(discovery, episodeBudget)
+				episodeCtx, coverage := core.WithSearchCoverage(episodeCtx)
+				resolve := core.ResolveRequest{Title: &eps[i], Client: caps}
+				var results []core.Release
+				var err error
+				if s.indexer != nil {
+					results, _, err = s.searchConsoleTitle(episodeCtx, resolve, &sreqs[i], profile, opts.Fresh, opts.Fresh)
+				}
+				if episodeCtx.Err() != nil && len(results) == 0 {
+					err = episodeCtx.Err()
+				}
+				fetched[i] = consoleOnline{results: results, err: err, partial: episodeCtx.Err() != nil || coverage.Incomplete()}
+				stopEpisode()
 			}
-			defer func() { <-sem }()
-			fetched[i].results, _, fetched[i].err = s.searchWithNumbering(ctx, &sreqs[i], opts.Fresh)
-		}()
+		})
 	}
 	wg.Wait()
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	out.Partial = packCoverage.Incomplete() || discovery.Err() != nil || slices.ContainsFunc(fetched, func(f consoleOnline) bool {
+		return f.partial || f.err != nil
+	})
+	stopDiscovery()
 
 	var rawPacks []core.Release
 	seenPack := map[string]bool{}
@@ -657,15 +762,25 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 		}
 	}
 
-	// A failed episode lookup can still be covered by a pack or coexist
-	// with results for other episodes. Report an error only if no lookup
-	// supplied anything the drawer can show.
-	if len(rawPacks) == 0 && !slices.ContainsFunc(fetched, func(f epFetch) bool { return len(f.results) > 0 }) {
-		for _, f := range fetched {
-			if f.err != nil {
-				return nil, f.err
-			}
+	merged := make([][]core.Release, len(eps))
+	var lookupErr error
+	haveCandidates := false
+	for i := range eps {
+		req := core.ResolveRequest{Title: &eps[i], Client: caps}
+		fetched[i].packs = rawPacks
+		results, _, err := s.consoleCandidates(ctx, req, &sreqs[i], profile, opts, &fetched[i])
+		merged[i] = results
+		haveCandidates = haveCandidates || len(results) > 0
+		// Prefer a failure that names a cause when every episode is empty.
+		if err != nil && (lookupErr == nil || errors.Is(lookupErr, context.DeadlineExceeded)) {
+			lookupErr = err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !haveCandidates && lookupErr != nil {
+		return nil, lookupErr
 	}
 
 	packMap := map[string]*ConsoleSeasonPack{}
@@ -673,16 +788,14 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 
 	for i := range eps {
 		ep := &eps[i]
-		results := append([]core.Release(nil), fetched[i].results...)
-		for _, raw := range rawPacks {
-			results = withRelease(results, retargetPack(raw, sreqs[i]))
-		}
+		results := merged[i]
 		s.rememberReleases(ep, results)
-		if s.searchObserved != nil {
-			// A release placed from a season answer is not what this
-			// episode's own lookup returned, so it is not recorded for Play.
+		if s.searchObserved != nil || s.persistSearch != nil {
+			// Derived season entries and kept copies are not episode search observations.
 			lookup := core.SeasonLookupFrom(ctx)
-			s.searchObserved(ctx, ep, slices.DeleteFunc(slices.Clone(results), func(r core.Release) bool { return lookup.Derived(r.GUID) }))
+			s.observeSearchResults(ctx, ep, slices.DeleteFunc(slices.Clone(results), func(r core.Release) bool {
+				return r.IndexerID == "vault" || lookup.Derived(r.GUID)
+			}))
 		}
 		req := core.ResolveRequest{Title: ep, Client: caps}
 		epOut := ConsoleSeasonEpisode{
@@ -696,14 +809,11 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 			epOut.Aired = ep.Released.Format("2006-01-02")
 		}
 		if p, ok := s.PinFor(ep.Key); ok {
-			bp := browserPin(p)
-			epOut.Pin = &bp
+			epOut.Pin = &p
 		}
 		pinID := ""
 		if pin, _ := s.pinForResolve(req); pin != nil {
-			if !pin.Fallback || s.preferenceEligible(ep.Key, pin.Release) {
-				pinID = pin.Release.ID
-			}
+			pinID = pin.Release.ID
 			results = withRelease(results, pin.Release)
 		}
 		var trace Trace
@@ -729,7 +839,7 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 			}
 			cr := ConsoleRelease{
 				Preferences:        ct.Preferences,
-				Release:            browserRelease(rel),
+				Release:            rel,
 				Score:              ct.Score,
 				CustomFormats:      ct.CustomFormats,
 				Compatibility:      ct.CompatibilityReason,
@@ -752,11 +862,7 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 				}
 			}
 			cr.Release.Score = cr.Score
-			reason, bad := s.badReasonRelease(rel)
-			cr.Blocked, cr.BlockReason = bad, reason
-			if h, ok := s.lastHealthRelease(ctx, rel); ok {
-				cr.Health = &h
-			}
+			s.annotateReleaseHealth(ctx, &cr)
 			epOut.Releases = append(epOut.Releases, cr)
 			if !ct.Rejected && rel.Info.FullSeason {
 				pk := packIdentity(rel)
@@ -826,36 +932,28 @@ type HealthResult struct {
 	Blocked bool `json:"blocked,omitempty"`
 }
 
-// lastHealthRelease reports what is known about a release's health without
-// checking it.
-func (s *Service) lastHealthRelease(ctx context.Context, rel core.Release) (HealthResult, bool) {
-	id := rel.ID
-	s.con.mu.Lock()
-	h, ok := s.con.checks[id]
-	s.con.mu.Unlock()
-	if ok {
-		return h, true
-	}
-	reason, bad := s.badReasonRelease(rel)
-	if bad {
-		return HealthResult{ReleaseID: id, Reason: reason, Source: "blocked"}, true
-	}
-	if at, ok := s.verifiedAtRelease(ctx, rel); ok {
-		return HealthResult{ReleaseID: id, CheckedAt: at, Healthy: true, Source: "verified"}, true
-	}
-	return HealthResult{}, false
+func (s *Service) annotateReleaseHealth(ctx context.Context, row *ConsoleRelease) {
+	row.BlockReason, row.Blocked = s.badReasonRelease(row.Release)
+	row.Health = s.consoleHealth(ctx, row.Release, row.BlockReason, row.Blocked)
 }
 
-// verifiedAt is the time of a release's last passed health check while it
-// is still trusted (healthTTL).
-func (s *Service) verifiedAt(ctx context.Context, id string) (time.Time, bool) {
-	if !s.recentlyVerified(ctx, id) {
-		return time.Time{}, false
+// consoleHealth reports the latest owner check first, then the current block,
+// then automatic verification. Eligibility is reported separately from health.
+func (s *Service) consoleHealth(ctx context.Context, rel core.Release, blockReason string, blocked bool) *HealthResult {
+	id := rel.ID
+	s.con.mu.Lock()
+	check, checked := s.con.checks[id]
+	s.con.mu.Unlock()
+	if checked {
+		return &check
 	}
-	s.mu.RLock()
-	at, ok := s.verified[id]
-	s.mu.RUnlock()
-	return at, ok
+	if blocked {
+		return &HealthResult{ReleaseID: id, Reason: blockReason, Source: "blocked"}
+	}
+	if at, ok := s.verifiedAtRelease(ctx, rel); ok {
+		return &HealthResult{ReleaseID: id, CheckedAt: at, Healthy: true, Source: "verified"}
+	}
+	return nil
 }
 
 // CheckRelease health-checks one release on demand (a fresh check, never
@@ -869,17 +967,44 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 	// A release ID can be shared by pins targeting different files.
 	// Without a title, only a single matching pin is unambiguous.
 	s.con.mu.Lock()
-	if keys := s.con.pinsByRelease[releaseID]; titleKey == 0 && len(keys) == 1 {
+	keys := s.con.pinsByRelease[releaseID]
+	releasePinned := len(keys) > 0
+	if titleKey == 0 && len(keys) == 1 {
 		titleKey = keys[0]
 	}
 	pin, hasPin := s.con.pins[titleKey]
 	s.con.mu.Unlock()
 	rel, ok := s.LookupRelease(releaseID)
-	if hasPin && pin.Release.ID == releaseID {
+	hasPinnedRelease := hasPin && pin.Release.ID == releaseID
+	if hasPinnedRelease {
 		rel, ok = pin.Release, true
 	}
 	if !ok {
 		return HealthResult{}, ErrUnknownRelease
+	}
+	if rel.Protocol == core.ProtocolHTTP {
+		if err := ctx.Err(); err != nil {
+			return HealthResult{}, err
+		}
+		if reason, bad := s.badReasonRelease(rel); bad {
+			return HealthResult{ReleaseID: releaseID, Reason: reason, Source: "blocked"}, nil
+		}
+		// This checks the descriptor only. Playback opens the link and records
+		// actual failures. A manual check cannot block a stream it hasn't opened.
+		result := HealthResult{ReleaseID: releaseID, Source: "check", CheckedAt: s.now()}
+		switch {
+		case rel.StreamURL == "":
+			result.Reason = core.ErrSourceUnavailable.Error()
+		case len(rel.DebridUncached) > 0 && !core.OnDemandCached(rel):
+			result.Reason = core.ErrNotCached.Error()
+		default:
+			result.Healthy = true
+		}
+		s.rememberHealthResult(result)
+		return result, nil
+	}
+	if rel.Protocol == core.ProtocolTorrent {
+		ctx = core.WithReleaseHealthCheck(ctx)
 	}
 	vkey := vault.KeyOf(rel)
 	if s.indexer == nil && (vkey == "" || s.vault == nil || rel.Protocol == core.ProtocolTorrent) {
@@ -960,13 +1085,28 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 			_ = s.vault.MarkHealth(ctx, vkey, vault.HealthDead)
 		}
 	}
-	if definitive {
+	if definitive && !releasePinned {
 		s.rememberTitleFor(rel, titleKey)
 		if err := s.MarkBad(ctx, releaseID, "owner health check: "+res.Reason); err != nil {
 			return HealthResult{}, err
 		}
 		res.Blocked = true
 	}
+	s.rememberHealthResult(res)
+	status, reason := PinHealthy, ""
+	switch {
+	case definitive:
+		status, reason = PinUnhealthy, res.Reason
+	case !res.Healthy:
+		status, reason = PinUnavailable, res.Reason
+	}
+	if hasPinnedRelease {
+		s.notePin(ctx, titleKey, releaseID, status, reason)
+	}
+	return res, nil
+}
+
+func (s *Service) rememberHealthResult(res HealthResult) {
 	s.con.mu.Lock()
 	if len(s.con.checks) >= maxHealthResults {
 		oldest := ""
@@ -978,25 +1118,8 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		}
 		delete(s.con.checks, oldest)
 	}
-	s.con.checks[releaseID] = res
-	pinned := []core.RatingKey{}
-	for k, p := range s.con.pins {
-		if p.Release.ID == releaseID {
-			pinned = append(pinned, k)
-		}
-	}
+	s.con.checks[res.ReleaseID] = res
 	s.con.mu.Unlock()
-	status, reason := PinHealthy, ""
-	switch {
-	case definitive:
-		status, reason = PinUnhealthy, res.Reason
-	case !res.Healthy:
-		status, reason = PinUnavailable, res.Reason
-	}
-	for _, k := range pinned {
-		s.notePin(ctx, k, releaseID, status, reason)
-	}
-	return res, nil
 }
 
 // rememberTitleFor attaches a title to a remembered release that has none.
@@ -1022,21 +1145,18 @@ func (s *Service) Forget(ctx context.Context, t *core.Title) error {
 	if t == nil {
 		return fmt.Errorf("resolver: nil title")
 	}
-	key := searchCacheKey(searchRequestFor(t))
+	req := searchRequestFor(t)
+	s.bgMu.Lock()
 	s.mu.Lock()
+	s.forgetSearchLocked(req)
 	for k := range s.recentWarmPicks {
 		if k.title == t.Key {
 			delete(s.recentWarmPicks, k)
 		}
 	}
-	if s.vault != nil {
-		boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !s.now().Before(e.expires) })
-		s.searchCache[key] = searchCacheEntry{forgotten: true}
-	} else {
-		delete(s.searchCache, key)
-	}
 	delete(s.avail, int64(t.Key))
 	s.mu.Unlock()
+	s.bgMu.Unlock()
 	s.InvalidateDetailVariants()
 	return s.forgetAvailability(ctx, t.Key)
 }

@@ -1,6 +1,7 @@
 package newznab
 
 import (
+	"context"
 	"net/url"
 	"slices"
 	"strings"
@@ -52,15 +53,30 @@ func animeOnly(cfg config.Indexer, caps *Caps) bool {
 	if len(cats) == 0 {
 		return false
 	}
-	for _, cat := range caps.Categories {
-		if slices.Contains(cats, cat) {
+	if len(cfg.TVCategories) > 0 && len(cfg.MovieCategories) > 0 &&
+		onlyAnimeCategories(cfg.TVCategories, cats) && onlyAnimeCategories(cfg.MovieCategories, cats) {
+		return true
+	}
+	return onlyAnimeCategories(caps.Categories, cats)
+}
+
+func onlyAnimeCategories(categories, anime []int) bool {
+	for _, cat := range categories {
+		if slices.Contains(anime, cat) {
 			continue
 		}
-		if cat%1000 != 0 || !slices.ContainsFunc(cats, func(c int) bool { return c/1000 == cat/1000 }) {
+		if cat%1000 != 0 || !slices.ContainsFunc(anime, func(c int) bool { return c/1000 == cat/1000 }) {
 			return false
 		}
 	}
 	return true
+}
+
+// AnimeOnly reports the current routing using cached caps. Reading the
+// console must not spend an indexer request to discover capabilities.
+func (c *Client) AnimeOnly(ctx context.Context) bool {
+	cfg := c.Config()
+	return !cfg.UsesBackend() && animeOnly(cfg, c.cachedCaps(ctx))
 }
 
 // supportedCategories intersects category families with advertised capabilities.

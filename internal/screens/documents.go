@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -16,7 +18,7 @@ import (
 )
 
 // Document screens and surfaces (docs/plugin-screens.md): a plugin ships
-// documents, Ether compiles them once per plugin version and serves them to
+// documents, Ether compiles them when the registry is synced and serves them to
 // the viewers and apps allowed to see them. DocRegistry is the in-memory
 // index; it touches no database on reads.
 
@@ -44,18 +46,20 @@ type DocRegistryOptions struct {
 }
 
 type docPlugin struct {
-	pluginID    string
-	version     string
-	enabled     bool
-	shadow      bool
-	screensOff  bool
-	liveOff     bool
-	installedAt int64
-	feeds       []string
-	contrib     plugins.Contributes
-	docs        plugins.ScreenDocuments
-	text        TextFunc
-	fingerprint string
+	pluginID     string
+	version      string
+	enabled      bool
+	shadow       bool
+	screensOff   bool
+	liveOff      bool
+	installedAt  int64
+	feeds        []string
+	contrib      plugins.Contributes
+	docs         plugins.ScreenDocuments
+	text         TextFunc
+	fingerprint  string
+	identities   map[*screendoc.Compiled]string
+	assetDigests map[string]string
 	// draft marks a Studio preview: never cached.
 	draft bool
 }
@@ -136,15 +140,14 @@ func (r *DocRegistry) Sync(rec plugins.Record, files map[string][]byte, text Tex
 	for _, f := range e.contrib.LiveFeeds {
 		e.feeds = append(e.feeds, f.ID)
 	}
-	e.fingerprint = docFingerprint(e)
+	e.identifyDocuments(rec.Manifest, files)
 	r.mu.Lock()
 	prev := r.byID[rec.ID]
 	r.byID[rec.ID] = e
-	r.mu.Unlock()
 	if prev == nil || prev.fingerprint != e.fingerprint {
-		r.forgetServed(rec.ID)
 		r.gen.Add(1)
 	}
+	r.mu.Unlock()
 	return nil
 }
 
@@ -163,40 +166,95 @@ func (r *DocRegistry) Remove(pluginID string) {
 	}
 }
 
-func docFingerprint(e *docPlugin) string {
-	h := sha256.New()
-	write := func(s string) { h.Write([]byte(s)); h.Write([]byte{0}) }
-	write(e.version)
-	for _, b := range []bool{e.enabled, e.shadow, e.screensOff, e.liveOff} {
-		if b {
-			write("1")
-		} else {
-			write("0")
+// digest encodes the inputs with boundaries and deterministic map ordering.
+func digest(value any) string {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		panic(err) // These inputs come from validated JSON or concrete wire values.
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
+}
+
+func (e *docPlugin) identifyDocuments(man plugins.Manifest, files map[string][]byte) {
+	e.contrib.Screens = slices.Clone(e.contrib.Screens)
+	e.contrib.Surfaces = slices.Clone(e.contrib.Surfaces)
+	e.identities = make(map[*screendoc.Compiled]string)
+	e.assetDigests = make(map[string]string)
+	text := e.text
+	locales := []string{"en"}
+	for locale := range man.Ether.Strings {
+		locales = append(locales, locale)
+	}
+	translations := map[string]map[string]string{}
+	capture := func(key string) map[string]string {
+		if _, ok := translations[key]; !ok && text != nil {
+			values := map[string]string{}
+			for _, locale := range locales {
+				if v, ok := text(locale, key); ok {
+					values[locale] = v
+				}
+			}
+			translations[key] = values
+		}
+		return translations[key]
+	}
+	pageDigests := map[string][]string{}
+	identify := func(id, title, presentation string, actions map[string]plugins.ScreenAction, variants []*screendoc.Compiled) {
+		for _, doc := range variants {
+			stringsByKey := map[string]map[string]string{}
+			for key := range doc.Strings {
+				stringsByKey[key] = capture(key)
+			}
+			captureRef := func(value string) {
+				if key, ok := strings.CutPrefix(value, "$t:"); ok {
+					stringsByKey[key] = capture(key)
+				}
+			}
+			captureRef(title)
+			for _, action := range actions {
+				captureRef(action.Confirm)
+			}
+			assets := map[string]string{}
+			for _, path := range doc.Assets {
+				if _, ok := e.assetDigests[path]; !ok {
+					sum := sha256.Sum256(files[path])
+					e.assetDigests[path] = hex.EncodeToString(sum[:16])
+				}
+				assets[path] = e.assetDigests[path]
+			}
+			tag := digest([]any{e.pluginID, e.version, id, doc.Renderer, doc.Hash, title, presentation, actions, stringsByKey, assets})
+			e.identities[doc] = tag
+			pageDigests[id] = append(pageDigests[id], tag)
 		}
 	}
-	ids := make([]string, 0)
-	for _, screen := range e.contrib.Screens {
-		if screen.LibraryKind != "" {
-			ids = append(ids, "library:"+screen.ID+"/"+screen.LibraryKind)
+	for _, sc := range e.contrib.Screens {
+		for page, variants := range e.docs.Screens[sc.ID] {
+			identify("screen/"+sc.ID+"/"+page, sc.Title, pagePresentation(page), sc.Actions, variants)
 		}
 	}
-	for id, pages := range e.docs.Screens {
-		for page, vs := range pages {
-			for _, d := range vs {
-				ids = append(ids, "s:"+id+"/"+page+"/"+d.Hash)
+	for _, sf := range e.contrib.Surfaces {
+		identify("surface/"+sf.ID, sf.Title, sf.Presentation, nil, e.docs.Surfaces[sf.ID])
+		if sf.Setting != nil {
+			if key, ok := strings.CutPrefix(sf.Setting.Label, "$t:"); ok {
+				capture(key)
 			}
 		}
 	}
-	for id, vs := range e.docs.Surfaces {
-		for _, d := range vs {
-			ids = append(ids, "f:"+id+"/"+d.Hash)
+	if text != nil {
+		e.text = func(locale, key string) (string, bool) {
+			values := translations[key]
+			lang, _, _ := strings.Cut(locale, "-")
+			for _, loc := range []string{locale, lang, "en"} {
+				if v, ok := values[loc]; ok {
+					return v, true
+				}
+			}
+			return "", false
 		}
 	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		write(id)
-	}
-	return hex.EncodeToString(h.Sum(nil)[:12])
+	e.fingerprint = digest([]any{e.version, e.enabled, e.shadow, e.screensOff, e.liveOff, e.installedAt,
+		e.contrib.Screens, e.contrib.Surfaces, e.contrib.LiveFeeds, translations, pageDigests})
 }
 
 func (e *docPlugin) active() bool {

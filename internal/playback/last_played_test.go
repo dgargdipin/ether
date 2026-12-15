@@ -203,7 +203,18 @@ func TestDetailWarmUsesLastPlayedOnlyWhenResolveFails(t *testing.T) {
 			if missed != (tc.want == "") {
 				t.Fatalf("warm miss recorded=%v, want %v", missed, tc.want == "")
 			}
-			h.m.Close() // waits for the warm-up's prefetch to end
+			// Probe publication can precede the optional fill. Shutting down
+			// here would cancel that fill and race with the assertion.
+			h.m.mu.Lock()
+			warm := h.m.warm[id]
+			h.m.mu.Unlock()
+			if warm != nil {
+				select {
+				case <-warm.finished:
+				case <-time.After(5 * time.Second):
+					t.Fatal("warm-up worker did not finish")
+				}
+			}
 			h.engine.mu.Lock()
 			prefetch := ""
 			for _, c := range h.engine.prefetch {

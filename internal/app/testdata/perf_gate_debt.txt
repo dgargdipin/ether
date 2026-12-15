@@ -6,47 +6,6 @@
 # First measured by the long-tail detail fixture and the per-viewer cold and
 # first passes (PR #382, 2026-11-08, clean CI runner). Pre-existing: main's
 # code scales on these paths; the new tier exposed them. "owner: cause".
-plex-appletv | /hubs/search star  # K/J (search): candidate hydration N+1 (visibility Get per series), rows over the window bound
-plex-appletv | movies filter unwatched  # C: unwatched page walks titles in sort order past the viewer's watched ones
-plex-appletv | movies unwatched  # C: /unwatched total counted directly (not the tally-less-watched shape)
-plex-appletv | movies all addedAt 15k  # C: offset 15k page by date added walks the index (keyset wanted)
-plex-web | /hubs/promoted bare  # C/E: Home rows' per-series continue and visibility reads on a cold build
-plex-web | /hubs/sections/movies  # C: section hubs' per-title reads on a cold build
-plex-web | playlist items  # C: per-item Get of a 3000-item playlist (fixed by 7d270726b, PreloadStored)
-plex-appletv playback | playQueue show continuous  # C: a show queue reads every episode's series and state
-plex-appletv playback | playQueue playlist shuffle  # C: a play queue without window= renders all 3000 items with detail (PMS window semantics: owner question)
-plex-appletv playback | /hubs/continueWatching after scrobble  # E/C: continue rebuild per-series reads (reduced by e57577f95)
-infuse-jellyfin | personal library p1  # D
-infuse-jellyfin | search items star  # K/J (search): candidate hydration over the window bound
-emby-sdk | series p1  # D
-emby-sdk | search  # K/J (search)
-silo-appletv | user/libraries  # C: library cards issue receipts and admit entries per card on a cold build
-silo-appletv | library movies sections  # C: row admission per card (reduced by 664d4e643) and continue walk
-silo-appletv | library series sections  # C: as library movies sections
-silo-appletv | catalog movies title  # C: catalogue page hydration on a viewer's first pass
-silo-appletv | catalog series title  # C: as catalog movies title
-silo-appletv | catalog movies title cursor 15k  # C: cursor is an offset (keyset wanted)
-silo-appletv | catalog search star  # K/J (search): candidate hydration over the window bound
-stremio | catalog movies skip=1000  # D
-stremio | catalog movies genre  # D
-stremio | catalog recommendations  # D
-plex-appletv restricted | shows allLeaves p1  # C: restricted viewer's episode listing reads per-series ratings
 # PR #382 run 2 (clean CI runner): further rows that scale, in statements or
 # rows, or in warm database time with flat rows (a scan that returns few rows).
-plex-appletv | collection  # C: one franchise reads its members' detail (rows grow with franchise size)
-plex-appletv | /hubs/continueWatching/items  # E/C: Continue Watching per-series reads (reduced by e57577f95)
-plex-appletv | playlist items deep  # C: warm DB time grows with flat rows
-plex-appletv playback | shows all titleSort p1  # C: warm DB time grows with flat rows
-plex-appletv playback | shows allLeaves p1  # C: warm DB time grows with flat rows
-emby-sdk | /Shows/NextUp  # D/E
-silo-appletv | home/sections  # C: Silo home first pass (continue walk, row admission)
-silo-appletv | home/sections after watched  # C: as home/sections; marking a title watched rebuilds the Home, so this step is that same first pass (identical 424 statements); measured since the Silo replay found its titles again (a3c4e6d41)
-stremio | catalog movies  # D
-stremio | catalog continue  # D/E
 # Quick pair run 3x on one build (598cf482f): rows that failed in all three runs.
-plex-appletv | collection children  # C: a smart collection's children hydrate its members' detail; the first-listed collection grows with the library
-plex-web | collection children  # C: as plex-appletv collection children
-plex-appletv | playlist items  # C: 3000-item playlist page sums every item's duration from its stored title (PreloadStored, 7d270726b, reads them in batches)
-silo-appletv | search people  # K/J (search): per-candidate credits and title reads, more candidates match on the larger library
-stremio | catalog recent  # D: first-pass statements grow
-infuse-jellyfin | /Search/Hints star  # K (search): steady 1,451 rows, but one replay pass intermittently reads ~2,000 against the 1,500 bound (flaky on CI since 0.3.17)

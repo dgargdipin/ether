@@ -31,6 +31,7 @@ var (
 	retiredMu      sync.Mutex
 	retiredTables  = map[string]bool{}
 	localTables    = map[string]bool{}
+	backupOnlyOmit = map[string]bool{}
 	retiredColumns = map[string]map[string]bool{}
 	localColumns   = map[string]map[string]bool{}
 )
@@ -53,10 +54,19 @@ func RegisterLocalTable(table string) {
 	localTables[strings.ToLower(table)] = true
 }
 
-func isLocalTable(table string) bool {
+// RegisterBackupExcludedTable omits a machine-specific table from logical
+// backups while carrying its state when switching the live database.
+func RegisterBackupExcludedTable(table string) {
 	retiredMu.Lock()
 	defer retiredMu.Unlock()
-	return localTables[strings.ToLower(table)]
+	backupOnlyOmit[strings.ToLower(table)] = true
+}
+
+func omitLogicalTable(table string, liveCopy bool) bool {
+	retiredMu.Lock()
+	defer retiredMu.Unlock()
+	table = strings.ToLower(table)
+	return localTables[table] || (!liveCopy && backupOnlyOmit[table])
 }
 
 // RegisterRetiredColumn records a column a migration drops in a way the
@@ -120,6 +130,9 @@ func migrationHistory() schemaHistory {
 		h.tables[t] = true
 	}
 	for t := range localTables {
+		h.tables[t] = true
+	}
+	for t := range backupOnlyOmit {
 		h.tables[t] = true
 	}
 	for t, cs := range retiredColumns {

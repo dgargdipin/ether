@@ -207,13 +207,60 @@ it("offers saved drafts from Code home and reopens the chosen URL", async () => 
     return { project: path.endsWith("/priya") ? other : project };
   });
   mount("/plugins/studio?view=code");
-  expect(await screen.findByRole("region", { name: "Saved drafts" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Viktor" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Drafts" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Viktor/ }));
   await waitFor(() =>
     expect(screen.getByTestId("location")).toHaveTextContent("view=code&project=viktor"),
   );
   expect(await screen.findByText("Code editor")).toBeInTheDocument();
   expect(apiFetch).not.toHaveBeenCalledWith("/plugins/studio/projects/priya");
+});
+
+it("discards the current draft only after confirmation and returns to the starter editor", async () => {
+  let projects = [project];
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path.endsWith("/templates")) return { templates: [] };
+    if (path === "/plugins/studio/projects") return { projects };
+    if (init?.method === "DELETE") {
+      projects = [];
+      return { deleted: true };
+    }
+    return { project };
+  });
+  mount("/plugins/studio?view=code&project=viktor");
+  fireEvent.click(await screen.findByRole("button", { name: "Drafts" }));
+  const remove = await screen.findByRole("button", { name: "Discard Viktor?" });
+  expect(screen.getByRole("button", { name: /^Viktor/ })).toHaveAttribute("aria-current", "true");
+  expect(screen.queryByRole("button", { name: "Discard all drafts" })).toBeNull();
+
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(apiFetch).not.toHaveBeenCalledWith("/plugins/studio/projects/viktor", {
+    method: "DELETE",
+  });
+
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent(/view=code$/));
+  expect(screen.queryByRole("button", { name: "Drafts" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Save and run" })).toBeInTheDocument();
+});
+
+it("keeps failed discards available to retry after a bulk discard", async () => {
+  const other = { ...project, id: "priya", name: "Priya" };
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path.endsWith("/templates")) return { templates: [] };
+    if (path === "/plugins/studio/projects") return { projects: [other, project] };
+    if (init?.method === "DELETE" && path.endsWith("/priya")) throw new Error("Discard failed");
+    return { deleted: true };
+  });
+  mount("/plugins/studio?view=code");
+  fireEvent.click(await screen.findByRole("button", { name: "Drafts" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Discard all drafts" }));
+  fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: /^Viktor/ })).toBeNull());
+  expect(screen.getByRole("button", { name: "Discard Priya?" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Discard all drafts" })).toBeNull();
 });
 
 it("opens the draft created by this conversation even when another draft is newer", async () => {

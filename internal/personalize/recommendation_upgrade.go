@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	recommendationHistoryUpgrade = "recommendation-history-v1"
-	recommendationHistoryBatch   = 128
+	recommendationHistoryUpgrade  = "recommendation-history-v1"
+	recommendationHistoryBatch    = 128
+	recommendationEvidenceUpgrade = "recommendation-evidence-v1"
 )
 
 func init() {
@@ -60,7 +61,7 @@ func (o Options) UpgradeRecommendationHistory(ctx context.Context) error {
 	var value string
 	err = s.db.QueryRowContext(ctx, `SELECT name FROM personalize_recommendation_upgrades WHERE name=?`, recommendationHistoryUpgrade).Scan(&value)
 	if err == nil {
-		return nil
+		return s.restoreRecentRecommendationEvidence(ctx, o.Now())
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -75,7 +76,7 @@ func (o Options) UpgradeRecommendationHistory(ctx context.Context) error {
 		}
 	case errors.Is(err, sql.ErrNoRows):
 		now := o.Now().In(s.loc)
-		cursor.From = max(dayOf(now.AddDate(0, 0, -89), s.loc), dayOf(now.Add(-o.Retention), s.loc))
+		cursor.From = max(shiftCalendarDay(dayOf(now, s.loc), -89), dayOf(now.Add(-o.Retention), s.loc))
 		cursor.Until, cursor.End = dayOf(now, s.loc), ms(now)
 		// An already recording installation has authoritative counters from
 		// its earliest recorded day onward, including on an imported image.
@@ -87,8 +88,8 @@ func (o Options) UpgradeRecommendationHistory(ctx context.Context) error {
 			return err
 		}
 		if first.Valid && int(first.Int64) <= cursor.Until {
-			before := dayTime(int(first.Int64), s.loc)
-			cursor.Until, cursor.End = dayOf(before.AddDate(0, 0, -1), s.loc), ms(before)-1
+			firstDay := int(first.Int64)
+			cursor.Until, cursor.End = shiftCalendarDay(firstDay, -1), ms(calendarDayStart(firstDay, s.loc))-1
 		}
 	default:
 		return err
@@ -125,9 +126,58 @@ func (o Options) UpgradeRecommendationHistory(ctx context.Context) error {
 			store.WorkProgress(ctx, "personalize/8", cursor.Stage, len(stages))
 		}
 	}
+	if err := s.restoreRecentRecommendationEvidence(ctx, o.Now()); err != nil {
+		return err
+	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO personalize_recommendation_upgrades(name) VALUES (?)
-		ON CONFLICT(name) DO NOTHING`, recommendationHistoryUpgrade)
+  ON CONFLICT(name) DO NOTHING`, recommendationHistoryUpgrade)
 	return err
+}
+
+// Pre-upgrade rows retained only their first and last item observation;
+// those are the only timestamps we can restore. Historical devices with
+// no identifiable app stay in the report's unknown bucket.
+func (s *sqlStore) restoreRecentRecommendationEvidence(ctx context.Context, now time.Time) error {
+	return recommendationHistoryTransaction(ctx, s.db, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `INSERT INTO personalize_recommendation_upgrades(name) VALUES (?)
+			ON CONFLICT(name) DO NOTHING`, recommendationEvidenceUpgrade)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		cutoff := now.Add(-attributionWindow)
+		for _, timestamp := range []string{"i.first_at", "i.last_at"} {
+			_, err := tx.ExecContext(ctx, `INSERT INTO personalize_recommendation_observations
+				(user_id,item_key,observed_at,day,hub_id,app,session_id,kind,rank)
+				SELECT i.user_id,i.item_key,`+timestamp+`,i.day,i.hub_id,d.app,'',i.kind,i.best_rank
+				FROM personalize_item_impressions i
+				JOIN personalize_row_impressions r USING (day,user_id,hub_id)
+				JOIN personalize_recommendation_days d ON d.day=i.day AND d.user_id=i.user_id AND d.hub_id=i.hub_id
+				 AND d.app=LOWER(TRIM(r.device)) AND d.kind=r.kind
+				WHERE i.day BETWEEN ? AND ? AND `+timestamp+` BETWEEN ? AND ? AND d.first_at=0
+				 AND d.app IN ('plex','jellyfin','emby','vela','silo','stremio','xtream')
+				 AND NOT EXISTS (SELECT 1 FROM personalize_recommendation_entries e
+				  WHERE e.user_id=i.user_id AND e.item_key=i.item_key AND e.day=i.day AND e.hub_id=i.hub_id)
+				ON CONFLICT(user_id,item_key,observed_at,hub_id,app,session_id) DO NOTHING`,
+				dayOf(cutoff, s.loc), dayOf(now, s.loc), ms(cutoff), ms(now))
+			if err != nil {
+				return err
+			}
+		}
+		// Keep live title deduplication consistent with the impressions
+		// already counted by the history upgrade.
+		_, err = tx.ExecContext(ctx, `INSERT INTO personalize_recommendation_entries
+   (user_id,item_key,day,hub_id,app,last_at,rank)
+   SELECT o.user_id,o.item_key,o.day,o.hub_id,o.app,MAX(o.observed_at),MIN(o.rank)
+   FROM personalize_recommendation_observations o
+   JOIN personalize_recommendation_days d USING (day,user_id,hub_id,app)
+   WHERE o.observed_at BETWEEN ? AND ? AND d.first_at=0
+   GROUP BY o.user_id,o.item_key,o.day,o.hub_id,o.app
+   ON CONFLICT(user_id,item_key,day,hub_id,app) DO NOTHING`, ms(cutoff), ms(now))
+		return err
+	})
 }
 
 func recommendationHistoryTransaction(ctx context.Context, db *sql.DB, apply func(*sql.Tx) error) error {
@@ -244,7 +294,7 @@ func backfillRecommendationTitles(ctx context.Context, tx *sql.Tx, c *recommenda
 
 func (s *sqlStore) backfillRecommendationPlays(ctx context.Context, tx *sql.Tx, c *recommendationHistoryCursor) (int, error) {
 	at, id := c.At, c.ID
-	if from := ms(dayTime(c.From, s.loc)); at < from {
+	if from := ms(calendarDayStart(c.From, s.loc)); at < from {
 		at, id = from-1, math.MaxInt64
 	}
 	page, err := recommendationHistoryPage(ctx, tx, `SELECT id,user_id,item_key,hub_id,kind,started_at,duration_ms,start_fraction,max_fraction,completed
@@ -275,43 +325,39 @@ func (s *sqlStore) backfillRecommendationPlays(ctx context.Context, tx *sql.Tx, 
 	return len(page), nil
 }
 
+// Pre-upgrade impressions have no per-app item log. The reconstructed
+// cohort carries the historical device classification, including "unknown".
+const historicalRecommendationEvidence = `SELECT i.day, i.hub_id, d.app, i.item_key, d.kind,
+ CASE WHEN i.last_at <= ? THEN i.last_at ELSE i.first_at END AS observed_at,
+ i.best_rank AS rank, '' AS session_id
+ FROM personalize_item_impressions i
+ JOIN personalize_recommendation_days d USING (day,user_id,hub_id)
+ WHERE i.user_id=? AND i.item_key IN (%s) AND i.hub_id=? AND d.kind=?
+ AND i.day BETWEEN ? AND ? AND i.last_at>=? AND i.first_at<=?
+ AND (i.last_at<=? OR i.first_at>=?)`
+
 func (s *sqlStore) convertHistoricalRecommendation(ctx context.Context, tx *sql.Tx, fromDay int, p playRecord) (bool, error) {
 	if p.hubID == "" || !recommendationKind(p.kind) {
 		return false, nil
 	}
-	var day int
-	var device string
-	since := p.started.Add(-attributionWindow)
-	err := tx.QueryRowContext(ctx, `SELECT day,device FROM personalize_row_impressions
-		WHERE user_id=? AND day BETWEEN ? AND ? AND hub_id=? AND kind=? AND first_at<=? AND last_at>=?
-		ORDER BY day DESC LIMIT 1`, p.userID, max(fromDay, dayOf(since, s.loc)), dayOf(p.started, s.loc),
-		p.hubID, p.kind, ms(p.started), ms(since)).Scan(&day, &device)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+	match, err := s.matchRecommendation(ctx, tx, p, attributionKeys(p.key), "", fromDay, true)
+	if err != nil || match.hub == "" {
+		return false, err
 	}
+	// The title page has already been rebuilt. Credit only an existing
+	// counter so missing or unsupported evidence cannot invent a title.
+	result, err := tx.ExecContext(ctx, `UPDATE personalize_recommendation_titles SET plays=plays+1
+  WHERE kind=? AND day=? AND user_id=? AND item_key=? AND impressions>0`, match.cohortKind, match.day, match.user, match.item)
 	if err != nil {
+		return false, err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
 		return false, err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE personalize_recommendation_days SET play_id=?, completed=?, watched_ms=?
-		WHERE day=? AND user_id=? AND hub_id=? AND app=? AND kind=? AND play_id=0`,
-		p.id, store.BoolInt(p.completed), p.watched().Milliseconds(), day, p.userID, p.hubID, historicalRecommendationApp(device), p.kind)
-	if err != nil {
-		return false, err
-	}
-	// Prefer the title actually shown, for example the series containing a played episode.
-	keys := attributionKeys(p.key)
-	args := []any{p.userID, day, p.hubID, p.kind}
-	for _, key := range keys {
-		args = append(args, int64(key))
-	}
-	key := int64(p.key)
-	err = tx.QueryRowContext(ctx, `SELECT item_key FROM personalize_item_impressions
-		WHERE user_id=? AND day=? AND hub_id=? AND kind=? AND item_key IN (`+placeholders(len(keys))+`)
-		ORDER BY last_at DESC,best_rank,item_key LIMIT 1`, args...).Scan(&key)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	return true, addHistoricalTitles(ctx, tx, p.kind, day, p.userID, key, 0, 1)
+  WHERE day=? AND user_id=? AND hub_id=? AND app=? AND play_id=0`,
+		p.id, store.BoolInt(p.completed), p.watched().Milliseconds(), match.day, match.user, match.hub, match.app)
+	return err == nil, err
 }
 
 func addHistoricalTitles(ctx context.Context, tx *sql.Tx, args ...any) error {

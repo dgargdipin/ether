@@ -132,7 +132,7 @@ func (s *Service) FacetPage(ctx context.Context, viewer *core.Viewer, device cor
 		if id, err := strconv.Atoi(viewID); err == nil {
 			// Catalogue libraries, including the migrated defaults, retain
 			// indexed paging; other sources use their own facet providers.
-			if lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id)); err == nil && lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog {
+			if lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id)); err == nil && lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog && lib.Source != core.LibraryLocalFolders {
 				facets, err := s.Facets(ctx, viewer, device, viewID, name)
 				if err != nil {
 					return nil, 0, err
@@ -274,7 +274,7 @@ func (s *Service) FilterFacets(ctx context.Context, viewer *core.Viewer, device 
 					}
 					return values, err
 				}
-				if lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection {
+				if lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection || lib.Source == core.LibraryLocalFolders {
 					values, _, err := s.filterLibraryFacets(ctx, viewer, lib, queryName)
 					if len(values) > 256 {
 						values = values[:256]

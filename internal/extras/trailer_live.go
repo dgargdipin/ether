@@ -13,18 +13,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/httprange"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
 )
 
 // liveTrailer stores an append-only fragmented MP4 on disk. Every reader has
 // its own offset, so backpressure and late joins never stall the mux.
 type liveTrailer struct {
-	mu      sync.Mutex
-	changed chan struct{}
-	first   chan struct{}
-	file    *os.File
-	size    int64
-	limit   int64
+	mu       sync.Mutex
+	changed  chan struct{}
+	first    chan struct{}
+	file     *os.File
+	size     int64
+	uncached bool // set before closing the fill's done channel
+	tempPath string
 }
 
 func (l *liveTrailer) close() {
@@ -34,14 +36,15 @@ func (l *liveTrailer) close() {
 		_ = l.file.Close()
 		l.file = nil
 	}
+	if l.tempPath != "" {
+		_ = os.Remove(l.tempPath)
+		l.tempPath = ""
+	}
 }
 
 func (l *liveTrailer) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if int64(len(p)) > l.limit-l.size {
-		return 0, errors.New("live extra exceeds cache entry limit")
-	}
 	n, err := l.file.Write(p)
 	if l.size == 0 && n > 0 {
 		close(l.first)
@@ -91,7 +94,7 @@ func (r *liveTrailerReader) Read(p []byte) (int, error) {
 		select {
 		case <-r.fill.done:
 			l.mu.Unlock()
-			if r.fill.err != nil {
+			if r.fill.err != nil && !l.uncached {
 				return 0, r.fill.err
 			}
 			return 0, io.EOF
@@ -127,13 +130,7 @@ func (s *Service) OpenExtraStream(ctx context.Context, e Extra, progressive bool
 	if progressive && f.live != nil {
 		select {
 		case <-f.done:
-			progressive = false
-		default:
-		}
-	}
-	if progressive && f.live != nil {
-		select {
-		case <-f.done:
+			// Prefer the finished file when it was published to the cache.
 		case <-ctx.Done():
 			release()
 			return nil, nil, ctx.Err()
@@ -142,8 +139,11 @@ func (s *Service) OpenExtraStream(ctx context.Context, e Extra, progressive bool
 			return nil, &liveTrailerReader{ctx: readCtx, cancel: cancel, fill: f, release: release}, nil
 		}
 	}
-	defer release()
 	cached, err := f.wait(ctx)
+	if f.live != nil && errors.Is(err, ErrCacheTooLarge) && f.live.uncached {
+		return nil, &trailerSpool{SectionReader: io.NewSectionReader(f.live.file, 0, f.live.size), release: release}, nil
+	}
+	defer release()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -151,7 +151,65 @@ func (s *Service) OpenExtraStream(ctx context.Context, e Extra, progressive bool
 	return file, nil, err
 }
 
-func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTrailer, stage, target string, limit int64) error {
+type trailerSpool struct {
+	*io.SectionReader
+	release func()
+	close   sync.Once
+}
+
+func (s *trailerSpool) Close() error {
+	s.close.Do(s.release)
+	return nil
+}
+
+func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTrailer, target string, limit int64) error {
+	f, err := os.CreateTemp(s.cacheDir, "live-*.part")
+	if err != nil {
+		return err
+	}
+	live.mu.Lock()
+	live.file, live.tempPath = f, f.Name()
+	live.mu.Unlock()
+	published := false
+	defer func() {
+		if !published {
+			live.close()
+		}
+	}()
+	if err := s.runTrailerMux(ctx, r, live); err != nil {
+		return err
+	}
+	if err := validateStagedMP4(f.Name(), live.size); err != nil {
+		return err
+	}
+	if live.size > limit {
+		// Explicit playback readers can finish from the temporary spool.
+		// Cache waiters still receive a size rejection and no MP4 is published.
+		live.uncached = true
+		published = true
+		return ErrCacheTooLarge
+	}
+	// Close before renaming for Windows. Readers are serialized across the
+	// rename and continue from the same offsets on the immutable file.
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	live.mu.Lock()
+	defer live.mu.Unlock()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	live.file = nil
+	if err := publishTrailerLocked(f.Name(), target, live.size); err != nil {
+		return err
+	}
+	live.tempPath = ""
+	live.file, err = os.Open(target)
+	published = err == nil
+	return err
+}
+
+// runTrailerMux remuxes the split source into a fragmented MP4.
+func (s *Service) runTrailerMux(ctx context.Context, r Resolved, output io.Writer) error {
 	ff := "ffmpeg"
 	if s.themeFFmpeg != nil {
 		ff = s.themeFFmpeg()
@@ -186,26 +244,13 @@ func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTraile
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(stage, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	live.mu.Lock()
-	live.file, live.limit = f, limit
-	live.mu.Unlock()
-	published := false
-	defer func() {
-		if !published {
-			live.close()
-		}
-	}()
 	args := append([]string{"-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output+empty_output_stream", "-threads", "1"}, inputs...)
 	args = append(args, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
 		"-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000",
 		"-flush_packets", "1", "-f", "mp4", "pipe:1")
 	proc := mediaproc.CommandContext(ctx, trailerTransferTimeout, ff, args...)
 	proc.Env = subprocessEnv(nil, nil, videoManaged || audioManaged, nil, false)
-	proc.Stdout = live
+	proc.Stdout = output
 	proc.Stderr = &cappedBuffer{max: maxResolverStderr}
 	if err := proc.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -213,26 +258,59 @@ func (s *Service) muxLiveExtra(ctx context.Context, r Resolved, live *liveTraile
 		}
 		return scrubProxyErr(fmt.Errorf("live extra mux failed: %w", err), videoProxy, audioProxy)
 	}
-	if err := ctx.Err(); err != nil {
+	return ctx.Err()
+}
+
+func (s *Service) serveDirectSplit(w http.ResponseWriter, r *http.Request, source Resolved) error {
+	if httprange.Classify(r.Header).CanStream(r.Method) {
+		rc := http.NewResponseController(w)
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+		output := &directTrailerOutput{w: w, rc: rc}
+		err := s.runTrailerMux(r.Context(), source, output)
+		if err != nil && output.started {
+			panic(http.ErrAbortHandler)
+		}
 		return err
 	}
-	if err := validateStagedMP4(stage, limit); err != nil {
+	// A seek or HEAD needs a complete representation. Keep its spool local
+	// to this request so fallback never rejoins the failed cache fill.
+	f, err := os.CreateTemp("", "ether-trailer-*.mp4")
+	if err != nil {
 		return err
 	}
-	// Close before renaming for Windows. Readers are serialized across the
-	// rename and continue from the same offsets on the immutable file.
-	live.mu.Lock()
-	defer live.mu.Unlock()
-	if err := f.Close(); err != nil {
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err := s.runTrailerMux(r.Context(), source, f); err != nil {
 		return err
 	}
-	live.file = nil
-	if err := os.Rename(stage, target); err != nil {
-		return err
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Cache-Control", "private, no-store, no-transform")
+	http.ServeContent(w, r, "extra.mp4", time.Time{}, f)
+	return nil
+}
+
+type directTrailerOutput struct {
+	w       http.ResponseWriter
+	rc      *http.ResponseController
+	started bool
+}
+
+func (o *directTrailerOutput) Write(p []byte) (int, error) {
+	if !o.started {
+		o.started = true
+		o.w.Header().Set("Content-Type", "video/mp4")
+		o.w.Header().Set("Accept-Ranges", "none")
+		o.w.Header().Set("Cache-Control", "private, no-store, no-transform")
 	}
-	live.file, err = os.Open(target)
-	published = err == nil
-	return err
+	_ = o.rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	n, err := o.w.Write(p)
+	if err == nil {
+		err = o.rc.Flush()
+		if errors.Is(err, http.ErrNotSupported) {
+			err = nil
+		}
+	}
+	return n, err
 }
 
 func needsLiveRelay(proxy *url.URL) bool {

@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const ownerToken = "owner-secret-token"
@@ -829,15 +830,16 @@ func TestValidateConfigDirect(t *testing.T) {
 	}
 }
 
+// The owner's same-quality version count is 0 (none) to 5.
 func TestValidateSameQualityAlternatives(t *testing.T) {
 	cfg := config.Defaults(t.TempDir())
-	for n := 0; n <= config.MaxSameQualityAlternatives; n++ {
+	for _, n := range []int{0, 1, 2, 3, 4, 5} {
 		cfg.Resolver.SameQualityAlternatives = n
 		if errs := admin.ValidateConfig(cfg); len(errs) != 0 {
 			t.Errorf("%d rejected: %v", n, errs)
 		}
 	}
-	for _, n := range []int{-1, config.MaxSameQualityAlternatives + 1} {
+	for _, n := range []int{-1, 6} {
 		cfg.Resolver.SameQualityAlternatives = n
 		errs := admin.ValidateConfig(cfg)
 		if len(errs) != 1 || errs[0].Field != "resolver.sameQualityAlternatives" {
@@ -1321,5 +1323,27 @@ func TestLiveTVOfferToAppsConfig(t *testing.T) {
 	rec = serve(h, req(http.MethodPut, section, `{"offerToApps":"true"}`))
 	if rec.Code != http.StatusBadRequest || store.Get().LiveTV.AppsOffered() {
 		t.Fatalf("invalid value changed config: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestStorageHealthSkipsBootstrapChecks(t *testing.T) {
+	checkOwner := func(context.Context) bool {
+		t.Fatal("health consulted the owner database")
+		return false
+	}
+	h := admin.NewHandler(admin.Deps{
+		Config:               newStore(t, nil),
+		OwnerConfigured:      checkOwner,
+		LocalOwnerConfigured: checkOwner,
+		ProxyAuth:            &admin.ProxyAuth{},
+		SQLiteHealth: func() *store.SQLiteHealth {
+			return &store.SQLiteHealth{State: "degraded", Writer: "catalogue", WriterHeldSeconds: 42, Probe: "ok"}
+		},
+	})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req(http.MethodGet, "/ether/api/health", ""))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"ok":false`) ||
+		!strings.Contains(w.Body.String(), `"writerHeldSeconds":42`) {
+		t.Fatalf("health status %d body %s", w.Code, w.Body.String())
 	}
 }

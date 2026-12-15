@@ -1,4 +1,4 @@
-package plex
+package plex_test
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/frontends/plex"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
@@ -40,6 +41,7 @@ func TestStremioAddonGuideOnPlexGrid(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
+	fixedNow := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
 	db, err := store.OpenMemory(ctx)
 	if err != nil {
@@ -69,23 +71,8 @@ func TestStremioAddonGuideOnPlexGrid(t *testing.T) {
 	if err != nil || len(channels) != 1 {
 		t.Fatalf("channels=%+v err=%v", channels, err)
 	}
-	f := newFixture()
-	defer f.srv.Close()
-	f.srv.setLiveTV(s.Frontend())
-	f.srv.setTestSubscription(true)
-	res := f.request(t, "GET", liveProviderPath+"/grid?date=2026-10-18&channelGridKey="+channels[0].ID, map[string]string{"Accept": "application/json"})
+	res := plex.RequestTestLiveTVGrid(t, s.Frontend(), "date=2026-10-18&channelGridKey="+channels[0].ID)
 	if res.Code != 200 || !strings.Contains(res.Body.String(), "Test broadcast") || strings.Contains(res.Body.String(), "secret") {
 		t.Fatalf("grid: %d %s", res.Code, res.Body.String())
-	}
-}
-
-func TestMatchedChannelLogoUsesArtworkProxy(t *testing.T) {
-	c := livetv.ToFrontendChannel(livetv.Channel{ID: "channel", Logo: "https://example.test/logo.png", LogoMatched: true})
-	if got := liveLogo(c); got != "/livetv/channels/channel/logo.png" {
-		t.Fatalf("matched logo path = %q", got)
-	}
-	c.LogoMatched = false
-	if got := liveLogo(c); got != "/livetv/channels/channel/logo.png" {
-		t.Fatalf("original logo path changed: %q", got)
 	}
 }

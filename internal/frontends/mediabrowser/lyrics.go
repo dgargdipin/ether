@@ -5,15 +5,15 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
-// ticksPerMillisecond converts milliseconds to .NET ticks (100 ns), the unit
-// Jellyfin's lyric timings use.
-const ticksPerMillisecond = 10_000
+// MediaBrowser lyric timings use .NET ticks.
+const lyricTick = 100 * time.Nanosecond
 
 // audioLyrics serves Jellyfin's GET /Audio/{itemId}/Lyrics (10.9+) from the
 // title's lyrics source, as a LyricDto: Metadata plus Lyrics lines. A synced
@@ -52,18 +52,15 @@ func jellyfinLyricDTO(l frontend.Lyrics) map[string]any {
 	lines := make([]map[string]any, 0, len(l.Lines))
 	synced := len(l.Lines) > 0
 	for _, line := range l.Lines {
-		wire := map[string]any{"Text": line.Text, "Start": line.Start.Milliseconds() * ticksPerMillisecond}
+		wire := map[string]any{"Text": line.Text, "Start": int64(line.Start / lyricTick)}
 		if cues := jellyfinLyricCues(line); len(cues) > 0 {
 			wire["Cues"] = cues
 		}
 		lines = append(lines, wire)
 	}
-	if !synced {
-		for _, text := range strings.Split(strings.ReplaceAll(l.Plain, "\r\n", "\n"), "\n") {
+	if !synced && l.Plain != "" {
+		for _, text := range strings.Split(l.Plain, "\n") {
 			lines = append(lines, map[string]any{"Text": text})
-		}
-		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]["Text"].(string)) == "" {
-			lines = lines[:len(lines)-1]
 		}
 	}
 	if len(lines) == 0 && l.Instrumental {
@@ -81,19 +78,16 @@ func jellyfinLyricCues(line frontend.LyricLine) []map[string]any {
 	cues := make([]map[string]any, 0, len(line.Words))
 	byteOffset, utf16Offset := 0, 0
 	for _, word := range line.Words {
-		text := word.Text
-		at := strings.Index(line.Text[byteOffset:], text)
-		if text == "" || at < 0 {
-			return nil
+		if word.TextEnd == 0 {
+			continue
 		}
 		// Jellyfin and its web client index strings in UTF-16 code units.
-		start := utf16Offset + utf16Length(line.Text[byteOffset:byteOffset+at])
-		end := start + utf16Length(text)
-		byteOffset += at + len(text)
-		utf16Offset = end
-		cue := map[string]any{"Position": start, "EndPosition": end, "Start": word.Start.Milliseconds() * ticksPerMillisecond}
+		start := utf16Offset + utf16Length(line.Text[byteOffset:word.TextStart])
+		end := start + utf16Length(line.Text[word.TextStart:word.TextEnd])
+		byteOffset, utf16Offset = word.TextEnd, end
+		cue := map[string]any{"Position": start, "EndPosition": end, "Start": int64(word.Start / lyricTick)}
 		if word.End > word.Start {
-			cue["End"] = word.End.Milliseconds() * ticksPerMillisecond
+			cue["End"] = int64(word.End / lyricTick)
 		}
 		cues = append(cues, cue)
 	}
@@ -262,23 +256,16 @@ func (i *instance) embyLyricItemKey(r *http.Request, viewer *frontend.Viewer, id
 }
 
 // embyLyricTrackEvents renders lyrics as Emby subtitle events. Synced lines
-// carry StartPositionTicks (Emby Web highlights by it) and end where the next
-// line starts; plain lines carry text only.
+// carry start and end positions; plain lines carry text only.
 func embyLyricTrackEvents(l frontend.Lyrics) []map[string]any {
 	events := make([]map[string]any, 0, len(l.Lines))
 	for n, line := range l.Lines {
-		start := line.Start.Milliseconds() * ticksPerMillisecond
-		end := start
-		if n+1 < len(l.Lines) {
-			end = l.Lines[n+1].Start.Milliseconds() * ticksPerMillisecond
-		}
+		start := int64(line.Start / lyricTick)
+		end := int64(line.End / lyricTick)
 		events = append(events, map[string]any{"Id": strconv.Itoa(n + 1), "Text": line.Text, "StartPositionTicks": start, "EndPositionTicks": end})
 	}
-	if len(events) == 0 {
-		for _, text := range strings.Split(strings.TrimRight(strings.ReplaceAll(l.Plain, "\r\n", "\n"), "\n \t"), "\n") {
-			if text == "" && len(events) == 0 {
-				continue
-			}
+	if len(events) == 0 && l.Plain != "" {
+		for _, text := range strings.Split(l.Plain, "\n") {
 			events = append(events, map[string]any{"Id": strconv.Itoa(len(events) + 1), "Text": text})
 		}
 	}

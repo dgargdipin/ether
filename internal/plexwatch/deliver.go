@@ -492,8 +492,8 @@ func (s *Service) sendDone(ctx context.Context, row state.SyncRow, attempt strin
 		}
 		err = recordPosition(ctx, tx, row.UserID, row.Key, w.offsetMS, viewState, plexWatched, now)
 	default:
-		_, err = tx.ExecContext(ctx, `INSERT INTO plexwatch_remote(user_id, rating_key, rating, observed_at, ours) VALUES(?,?,?,?,1)
-			ON CONFLICT(user_id, rating_key) DO UPDATE SET rating=excluded.rating, observed_at=excluded.observed_at, ours=1`,
+		_, err = tx.ExecContext(ctx, `INSERT INTO plexwatch_remote(user_id, rating_key, rating, rating_observed_at) VALUES(?,?,?,?)
+			ON CONFLICT(user_id, rating_key) DO UPDATE SET rating=excluded.rating, rating_observed_at=excluded.rating_observed_at`,
 			row.UserID, int64(row.Key), w.rating, now.UnixNano())
 	}
 	if err != nil {

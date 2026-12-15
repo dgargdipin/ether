@@ -160,11 +160,9 @@ export async function testPluginSource(
 export function PluginSourceCards({
   classes,
   sectionTitle,
-  sectionDescription,
 }: {
   classes: SourceClass[];
   sectionTitle?: string;
-  sectionDescription?: string;
 }) {
   const { descriptors } = useRegistry<SourceKindMeta>("sourceKind");
   const pluginsQuery = useAsync(
@@ -236,16 +234,7 @@ export function PluginSourceCards({
 
   return (
     <>
-      <Section
-        title={sectionTitle ?? t("Plugin sources")}
-        description={
-          sectionDescription ??
-          t(
-            "Stream sources contributed by installed plugins. Results rank by your quality preferences alongside built-in sources.",
-          )
-        }
-        bodyClassName="space-y-3 p-4"
-      >
+      <Section title={sectionTitle ?? t("Plugin sources")} bodyClassName="space-y-3 p-4">
         <SortableList
           items={ordered}
           getId={(d) => d.id}
@@ -354,15 +343,18 @@ export function PluginSourceCards({
           <>
             <SettingsSection title={t("Plugin source")}>
               <SettingsRow
+                setting="plugin-source-plugin-id"
                 title={t("Plugin ID")}
                 control={<span className="font-mono text-xs text-fg-muted">{active.owner}</span>}
               />
               <SettingsRow
+                setting="plugin-source-status"
                 title={t("Status")}
                 control={<PluginStateBadge plugin={activePlugin} />}
               />
               {activeAbilities.length > 0 ? (
                 <SettingsRow
+                  setting="plugin-source-abilities"
                   title={t("Abilities")}
                   control={
                     <div className="flex flex-wrap justify-end gap-1.5">
@@ -377,6 +369,7 @@ export function PluginSourceCards({
               ) : null}
               {activeLimits.length > 0 ? (
                 <SettingsRow
+                  setting="plugin-source-limits"
                   title={t("Declared limits")}
                   control={
                     <span className="text-xs text-fg-muted">{activeLimits.join(" · ")}</span>

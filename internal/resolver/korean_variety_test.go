@@ -39,7 +39,7 @@ func TestKoreanVarietyILiveAloneResolverDecision(t *testing.T) {
 	cfg := config.Defaults("")
 
 	// Namesake "Home Alone" (2017, English documentary) is present in the catalogue.
-	namesakeIdentity := func(_ context.Context, show core.RatingKey, season, episode int, names []string) (core.EpisodeIdentity, error) {
+	namesakeIdentity := func(_ context.Context, show core.RatingKey, _ core.EpisodeOrder, season, episode int, names []string) (core.EpisodeIdentity, error) {
 		if show == ep.ShowKey && slices.Contains(names, "Home Alone") {
 			return core.EpisodeIdentity{
 				OtherShows: map[string][]core.EpisodeNamesake{
@@ -266,7 +266,7 @@ func TestCandidateCheckWaitPreservesFetchedNZBOnTimeout(t *testing.T) {
 	if string(got.nzb) != string(nzbBytes) || !got.healthChecked {
 		t.Fatalf("wait discarded fetched NZB/healthChecked: len(nzb)=%d healthChecked=%v", len(got.nzb), got.healthChecked)
 	}
-	if !inconclusiveCheck(got) {
+	if !inconclusiveCheck(context.Background(), got) {
 		t.Fatal("preserved timeout validation must satisfy inconclusiveCheck for unverified last-resort playback")
 	}
 

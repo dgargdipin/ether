@@ -55,7 +55,7 @@ func TestSpanishReleaseIdentityFromMateriaOscuraTrace(t *testing.T) {
 		{"Materia Oscura [Cap.305]", "season/episode mismatch"},
 		{"Materia oscura 2026 S02E05 1080p WEBRip x265 DUAL DD 5.1 SUBS.mkv Spanish", "series year mismatch"},
 		{"Materia oscura S02 2160p DV HDR APTV+ WEB-DL ESP-ENG DD+ Atmos 5.1 H.265", "season pack (skipped in v1)"},
-		{"Materia Oscura S02E05 Otro episodio APTV WEB-DL 1080p SPANISH", "episode title mismatch"},
+		{"Materia Oscura S02E05 Otro episodio APTV WEB-DL 1080p SPANISH", ""},
 		{"Otra Serie S02E05 APTV WEB-DL 1080p SPANISH", `title mismatch (parsed "Otra Serie"; expected "Materia oscura" or "Dark Matter")`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -11,9 +11,14 @@ import (
 // service deployments keep credentials out of config.json.
 const DatabaseURLEnv = "ETHER_DATABASE_URL"
 
+// DatabaseModeEnv overrides the PostgreSQL topology for this process.
+const DatabaseModeEnv = "ETHER_DATABASE_MODE"
+
 const (
-	DatabaseSQLite   = "sqlite"
-	DatabasePostgres = "postgres"
+	DatabaseSQLite         = "sqlite"
+	DatabasePostgres       = "postgres"
+	DatabaseModeStandalone = "standalone"
+	DatabaseModeCluster    = "cluster"
 )
 
 // Database is this node's storage backend. It is node-local: a standalone
@@ -24,6 +29,8 @@ const (
 type Database struct {
 	// Driver is "sqlite" (default) or "postgres".
 	Driver string `json:"driver,omitempty"`
+	// Mode distinguishes a single PostgreSQL server from a cluster. Empty preserves legacy behavior.
+	Mode string `json:"mode,omitempty"`
 	// URL is the PostgreSQL connection URL, e.g.
 	// postgres://ether:secret@db.lan:5432/ether?sslmode=verify-full
 	URL string `json:"url,omitempty"`
@@ -39,6 +46,10 @@ type Database struct {
 // and normalises the driver name.
 func (d Database) Effective(getenv func(string) string) Database {
 	if getenv != nil {
+		switch mode := strings.ToLower(strings.TrimSpace(getenv(DatabaseModeEnv))); mode {
+		case DatabaseModeStandalone, DatabaseModeCluster:
+			d.Mode = mode
+		}
 		if v := strings.TrimSpace(getenv(DatabaseURLEnv)); v != "" && dburl.IsPostgres(v) {
 			d.Driver, d.URL = DatabasePostgres, v
 		}
@@ -60,6 +71,9 @@ func (d Database) Effective(getenv func(string) string) Database {
 
 // IsPostgres reports whether these (effective) settings select PostgreSQL.
 func (d Database) IsPostgres() bool { return d.Effective(nil).Driver == DatabasePostgres }
+
+// Clustered reports whether PostgreSQL is configured for cluster membership.
+func (d Database) Clustered() bool { return d.IsPostgres() && d.Mode != DatabaseModeStandalone }
 
 // Redacted returns a copy safe to log or display: the URL's password is
 // masked.

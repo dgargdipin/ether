@@ -15,7 +15,7 @@ func TestValidateEnvironmentLocksPublicURL(t *testing.T) {
 	prev.Plex.PublicPort = 32400
 
 	next := prev
-	next.Plex.CustomURLs = []string{"https://other.example.com"}
+	next.Plex.CustomURLs = []string{"http://192.168.7.129:3400/"}
 	next.Plex.RemoteAccess = true
 	next.Plex.UseUPnP = true
 	next.Plex.PublicHost = "elsewhere.example.com"
@@ -29,16 +29,16 @@ func TestValidateEnvironmentLocksPublicURL(t *testing.T) {
 	t.Setenv(config.PublicURLEnv, "https://alice.example.com:443")
 	errs := h.validateEnvironmentLocks(next, prev)
 	want := map[string]bool{
-		"plex.customUrls":   false,
 		"plex.remoteAccess": false,
 		"plex.useUpnp":      false,
 		"plex.publicHost":   false,
 		"plex.publicPort":   false,
 	}
 	for _, e := range errs {
-		if _, ok := want[e.Field]; ok {
-			want[e.Field] = true
+		if _, ok := want[e.Field]; !ok {
+			t.Errorf("unexpected lock error: %+v", e)
 		}
+		want[e.Field] = true
 	}
 	for field, seen := range want {
 		if !seen {

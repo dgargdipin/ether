@@ -431,7 +431,7 @@ func jbopsRecipeEntries() []templateEntry {
 						"url":         webhookURL,
 						"method":      "POST",
 						"contentType": "application/json",
-						"body":        `{"scene":"` + scene + `","event":"{{ event.type }}","title":"{{ payload.titleName }}","client":"{{ payload.client.name }}"}`,
+						"body":        `{"scene":"` + scene + `","event":{{ event.type | json }},"title":{{ payload.titleName | json }},"client":{{ payload.client.name | json }}}`,
 					}
 					if bearer != "" {
 						p["bearerToken"] = bearer
@@ -524,7 +524,7 @@ func jbopsRecipeEntries() []templateEntry {
 							"url":         webhookURL,
 							"method":      "POST",
 							"contentType": "application/json",
-							"body":        `{"scene":"{{#if payload.markerKind == "credits"}}cinema_credits{{#else}}cinema_intro{{/if}}","marker":"{{ payload.markerKind }}","title":"{{ payload.titleName }}"}`,
+							"body":        `{"scene":"{{#if payload.markerKind == "credits"}}cinema_credits{{#else}}cinema_intro{{/if}}","marker":{{ payload.markerKind | json }},"title":{{ payload.titleName | json }}}`,
 						},
 					}),
 					makeNode("scene_bright", flows.NodeAction, "Restore room lights", switchX+300, 450, flows.ActionNodeConfig{
@@ -602,7 +602,7 @@ func jbopsRecipeEntries() []templateEntry {
 					Params: map[string]any{
 						"brokerId": brokerID,
 						"topic":    topic,
-						"payload":  `{"event":"{{ event.type }}","marker":"{{ payload.markerKind }}","title":"{{ payload.titleName }}","mediaType":"{{ payload.mediaType }}","client":"{{ payload.client.name }}"}`,
+						"payload":  `{"event":{{ event.type | json }},"marker":{{ payload.markerKind | json }},"title":{{ payload.titleName | json }},"mediaType":{{ payload.mediaType | json }},"client":{{ payload.client.name | json }}}`,
 						"qos":      1,
 						"retain":   true,
 					},

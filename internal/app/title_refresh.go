@@ -61,7 +61,7 @@ func (t *titleRefresher) RefreshTitleMetadata(_ context.Context, viewer *core.Vi
 	if !t.reserve(target, true) {
 		return nil
 	}
-	if !t.background.start(func(parent context.Context) {
+	if !t.background.Start(func(parent context.Context) {
 		ctx, cancel := context.WithTimeout(parent, titleRefreshTimeout)
 		defer cancel()
 		t.finish(target, t.refresh(ctx, target))

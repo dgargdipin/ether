@@ -88,23 +88,18 @@ func siloControlCommand(command *frontend.Command) (string, map[string]any) {
 	if command == nil {
 		return "", nil
 	}
-	payload := map[string]any{}
-	switch command.Kind {
-	case frontend.CommandPause:
-		return "pause", payload
-	case frontend.CommandUnpause:
-		return "unpause", payload
-	case frontend.CommandStop:
-		return "stop", payload
-	case frontend.CommandSeek:
-		payload["position_seconds"] = command.Position.Seconds()
-		return "seek", payload
-	case frontend.CommandMessage:
-		payload["message"] = command.Message
-		return "display_message", payload
-	default:
+	name := frontend.SiloControlCommandName(command.Kind)
+	if name == "" {
 		return "", nil
 	}
+	payload := map[string]any{}
+	switch command.Kind {
+	case frontend.CommandSeek:
+		payload["position_seconds"] = command.Position.Seconds()
+	case frontend.CommandMessage:
+		payload["message"] = command.Message
+	}
+	return name, payload
 }
 
 func (i *instance) controlSocket(w http.ResponseWriter, r *http.Request) {
@@ -142,7 +137,7 @@ func (i *instance) controlSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
-	events, err := i.host.Events.Subscribe(ctx, frontend.EventScope{Viewer: ticket.Viewer, Protocol: "silo", SessionID: id, Device: ticket.Device})
+	events, err := i.host.Events.Subscribe(ctx, frontend.EventScope{Viewer: ticket.Viewer, Protocol: "silo", SessionID: id, Device: ticket.Device, CommandsOnly: true})
 	if err != nil {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return

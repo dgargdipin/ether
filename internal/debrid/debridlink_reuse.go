@@ -9,18 +9,24 @@ import (
 	"strings"
 )
 
-// Positive hints are validated by the normal per-id readiness request.
-// Separate from the short-lived account snapshot; normal per-id reads validate hints.
-// Mirrors torbox_reuse.go so a cold foreground Play can go straight to
-// the atomic cached-only add (src=hash is only added when cached)
-// instead of listing the whole account first.
+// The normal per-ID readiness request validates both local hints and fresh inventory.
 func (p *debridLink) findKnown(hash string) string {
+	if hash == "" {
+		return ""
+	}
 	p.knownMu.Lock()
-	defer p.knownMu.Unlock()
-	return p.known[strings.ToLower(hash)]
+	id := p.known[strings.ToLower(hash)]
+	p.knownMu.Unlock()
+	if id != "" {
+		return id
+	}
+	return p.list.known(p.opts.Now(), hash)
 }
 
 func (p *debridLink) rememberKnown(hash, id string) {
+	if hash == "" || id == "" {
+		return
+	}
 	p.knownMu.Lock()
 	defer p.knownMu.Unlock()
 	if p.known == nil {

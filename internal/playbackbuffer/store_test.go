@@ -7,6 +7,8 @@ import (
 	"os"
 	"sync"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/mpegts"
 )
 
 func newStore(t *testing.T, n int64) *Store {
@@ -222,7 +224,7 @@ func shiftPTS(b []byte, delta int64) {
 			if i == 14 && pes[7]>>6 != 3 {
 				continue
 			}
-			v, ok := timestamp(pes[i:], pes[i]>>4)
+			v, ok := mpegts.Timestamp(pes[i:], pes[i]>>4)
 			if !ok {
 				continue
 			}

@@ -14,13 +14,13 @@ type plexBindingSnapshot struct {
 	Source    frontend.PlaySession
 }
 
-func (s *Server) saveDistributedBinding(ctx context.Context, id string) error {
+func (s *Server) saveDistributedBinding(ctx context.Context, entry *transcodeEntry) error {
+	id := entry.id
 	storage, ok := s.currentPlexEncoder().(frontend.EncoderBindingStore)
 	if !ok || !storage.PlexHLSDistributed(id) {
 		return nil
 	}
-	entry, ok := s.transcodes.get(id)
-	if !ok || s.playback() == nil {
+	if s.playback() == nil {
 		return frontend.ErrNotAvailable
 	}
 	ps, ok := s.playback().Session(entry.playID)
@@ -63,7 +63,7 @@ func (s *Server) loadDistributedBinding(id string) (*transcodeEntry, bool) {
 		if old := s.readCaps.bySession[id]; old != "" {
 			delete(s.readCaps.byToken, old)
 		}
-		s.readCaps.byToken[snapshot.ReadToken] = readCapability{sessionID: id, clientID: b.ClientID, userID: b.UserID}
+		s.readCaps.byToken[snapshot.ReadToken] = readCapability{sessionID: id, clientID: b.ClientID, userID: b.UserID, key: b.Key}
 		s.readCaps.bySession[id] = snapshot.ReadToken
 		s.readCaps.mu.Unlock()
 	}

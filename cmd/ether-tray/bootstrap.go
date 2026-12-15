@@ -19,6 +19,15 @@ func (a *app) ensureMacServer(ctx context.Context) error {
 	if goos != "darwin" || a.svc == nil {
 		return nil
 	}
+	if a.status != nil && (a.overrideStatus == nil || a.resolveLocal != nil) {
+		if st, err := a.pollLocalStatus(ctx); err == nil && st.Running {
+			return nil
+		}
+	}
+	st, err := a.svc.Status()
+	if err == nil && st == service.StatusRunning {
+		return nil
+	}
 	// App Translocation runs a quarantined app from a temporary mount that
 	// disappears when the process exits. Pointing launchd at that path, or
 	// moving either copy, is what makes the app look deleted. Start the
@@ -32,15 +41,6 @@ func (a *app) ensureMacServer(ctx context.Context) error {
 			return err
 		}
 		a.clearStartNotice()
-		return nil
-	}
-	if a.status != nil {
-		if st, err := a.pollStatus(ctx); err == nil && st.Running {
-			return nil
-		}
-	}
-	st, err := a.svc.Status()
-	if err == nil && st == service.StatusRunning {
 		return nil
 	}
 	if err != nil || st == service.StatusUnknown {
@@ -87,23 +87,22 @@ func serverIsStale(trayVersion string, st Status) bool {
 	return err == nil && cmp > 0
 }
 
-// restartStaleServer restarts the server service when it still runs an
-// older release than this tray (see serverIsStale). The decision is made
-// once per tray start, on the first poll that names the server's Ether
-// release, so a restart that does not bring the version in line cannot
-// loop. A server the service manager is not running (a development server
-// started by hand) is left alone.
+// restartStaleServer makes at most one restart request per tray start.
+// Inconclusive service lookups are retried on the next scheduled poll.
 func (a *app) restartStaleServer(st Status) (restarted bool, err error) {
-	if a.svc == nil || !st.Running || st.VersionIsPMS || st.Version == "" {
-		return false, nil // not conclusive yet; decide on a later poll
-	}
-	if !a.staleChecked.CompareAndSwap(false, true) {
+	if a.svc == nil || a.staleChecked.Load() || !st.Running || st.VersionIsPMS {
 		return false, nil
 	}
 	if !serverIsStale(a.trayVersion(), st) {
+		if _, err := updater.CompareVersions(a.trayVersion(), st.Version); err == nil {
+			a.staleChecked.Store(true)
+		}
 		return false, nil
 	}
 	if svcSt, err := a.svc.Status(); err != nil || svcSt != service.StatusRunning {
+		return false, nil
+	}
+	if !a.staleChecked.CompareAndSwap(false, true) {
 		return false, nil
 	}
 	if a.log != nil {

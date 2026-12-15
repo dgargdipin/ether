@@ -4,7 +4,7 @@
 // to Cinema Trailers; Jellyfin and Emby list it as an intro.
 //
 // Selection never scans the library: per-play work is one cached list of
-// pre-rolls, one bounded query of the viewer's recent pre-roll plays and
+// pre-rolls, indexed frequency lookups for eligible pre-rolls and
 // checks of the single feature title.
 package prerolls
 
@@ -25,9 +25,11 @@ const (
 	StateReady      = "ready"
 	StateFailed     = "failed"
 
-	ProblemUnreadable    = "unreadable"
-	ProblemTooLong       = "too_long"
-	ProblemConvertFailed = "convert_failed"
+	ProblemUnreadable           = "unreadable"
+	ProblemTooLong              = "too_long"
+	ProblemConvertFailed        = "convert_failed"
+	ProblemStorageFull          = "storage_full"
+	ProblemConverterUnavailable = "converter_unavailable"
 
 	SourceUpload = "upload"
 	SourcePath   = "path"
@@ -78,6 +80,9 @@ type Preroll struct {
 
 	seq        int64
 	sourcePath string
+	owner      string
+	generation string
+	thumbReady bool
 	sizeBytes  int64
 	bitrate    int
 }
@@ -153,6 +158,9 @@ var ErrTooLarge = errors.New("prerolls: file too large")
 // ErrStorageFull is returned when the pre-roll folder is at its total cap.
 var ErrStorageFull = errors.New("prerolls: storage full")
 
+// ErrConverterUnavailable is returned when the server cannot convert video.
+var ErrConverterUnavailable = errors.New("prerolls: video converter unavailable")
+
 var monthDay = regexp.MustCompile(`^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$`)
 
 // normalize validates in and fills defaults.
@@ -190,7 +198,10 @@ func normalize(in *Input) error {
 		return invalid("rules.dateFrom", "set both dates or neither")
 	}
 	for field, v := range map[string]string{"rules.dateFrom": r.DateFrom, "rules.dateTo": r.DateTo} {
-		if v != "" && !monthDay.MatchString(v) {
+		if v == "" {
+			continue
+		}
+		if _, err := time.Parse("2006-01-02", "2000-"+v); !monthDay.MatchString(v) || err != nil {
 			return invalid(field, "use MM-DD")
 		}
 	}

@@ -116,6 +116,12 @@ func exeSuffixFor(goos string) string {
 	return ""
 }
 
+// FindMediaTools resolves the configured or bundled FFmpeg tools without
+// creating a transcode manager or probing hardware.
+func FindMediaTools(ffmpeg, ffprobe string) (string, string, error) {
+	return defaultFinder().discover(ffmpeg, ffprobe)
+}
+
 // discover finds ffmpeg and ffprobe. ffprobe is looked for next to ffmpeg
 // first so a bundled pair is never mixed with a system one.
 func (f finder) discover(ffmpegCfg, ffprobeCfg string) (ffmpeg, ffprobe string, err error) {

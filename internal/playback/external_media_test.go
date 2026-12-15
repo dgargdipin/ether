@@ -64,8 +64,8 @@ func TestWithCachedVariantInfoUsesExternalFactsOnlyForUnprobedVersions(t *testin
 	if got[0].Info.Estimated || got[0].Info.Streams[0].Codec != "av1" {
 		t.Fatalf("Ether's own probe was replaced: %+v", got[0].Info)
 	}
-	if !got[1].Info.Estimated || len(got[1].Info.Streams) != 2 || got[1].Info.Streams[1].Language != "ita" {
-		t.Fatalf("unprobed version did not get the external facts: %+v", got[1].Info)
+	if !got[1].Info.Estimated || len(got[1].Info.Streams) != 0 || got[1].Info.Size != 900<<20 {
+		t.Fatalf("unprobed version accepted facts with a conflicting size: %+v", got[1].Info)
 	}
 	if got[1].Info.FileSize != 900<<20 {
 		t.Fatalf("debrid file size lost: %d", got[1].Info.FileSize)

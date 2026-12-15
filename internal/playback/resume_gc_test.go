@@ -49,7 +49,7 @@ func TestGCKeepsNZBOfRecordBeingWritten(t *testing.T) {
 	if err := rs.save(ctx, rec(1, "other"), []byte("<nzb>other</nzb>")); err != nil {
 		t.Fatal(err)
 	}
-	if err := rs.writeBundle(ctx, rec(2, "shared"), lease, nil, core.MediaInfo{}, nzb); err != nil {
+	if _, err := rs.writeBundle(ctx, rec(2, "shared"), lease, nil, core.MediaInfo{}, nzb); err != nil {
 		t.Fatal(err)
 	}
 	rs.releaseNZB(lease)
@@ -96,7 +96,7 @@ func TestOrphanSweepKeepsNamedAndLiveRows(t *testing.T) {
 	pts := []core.KeyframePoint{{Offset: 10, Time: time.Second}}
 	orphan := func(user int64, key core.RatingKey, rel string) {
 		t.Helper()
-		if err := rs.saveIndex(ctx, user, key, rel, pts); err != nil {
+		if err := rs.saveIndex(ctx, user, key, rel, pts, ""); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := rs.db.ExecContext(ctx, `INSERT INTO playback_probe(user_id,rating_key,release_id,info_json,updated_at) VALUES(?,?,?,'{}',0)`, user, int64(key), rel); err != nil {

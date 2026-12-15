@@ -335,8 +335,12 @@ func TestStartCorrectionEmbeddedDriftCachesOnceAndServesEveryClient(t *testing.T
 
 	// Pre-rendered cache files exist on disk for both the release key and default.
 	for _, srcKey := range []string{SourceKey("rel-23976"), defaultSource} {
-		for _, ext := range []string{"json", "srt", "vtt"} {
-			if _, err := os.Stat(svc.correctionFilePath(id, srcKey, ext)); err != nil {
+		corr, ok := svc.loadCorrection(id, srcKey)
+		if !ok {
+			t.Fatalf("missing correction for %s", srcKey)
+		}
+		for _, ext := range []string{"srt", "vtt"} {
+			if _, err := os.Stat(svc.derivedCorrectionPath(id, srcKey, ext, corr)); err != nil {
 				t.Fatalf("missing cached %s/%s: %v", srcKey, ext, err)
 			}
 		}
@@ -449,7 +453,7 @@ func TestStartCorrectionAlignsAgainstKnownReferenceSubtitle(t *testing.T) {
 	if absDuration(got[len(got)-1].Start-ref[len(ref)-1].Start) > timingFrameSlack {
 		t.Fatalf("last cue = %s, want %s", got[len(got)-1].Start, ref[len(ref)-1].Start)
 	}
-	corr, ok := svc.loadCorrection(id, "rel-no-embedded")
+	corr, ok := svc.loadCorrection(id, SourceKey("rel-no-embedded"))
 	if !ok || corr.Method != "reference_subtitle" || !corr.Applied {
 		t.Fatalf("unexpected correction: %+v ok=%v", corr, ok)
 	}

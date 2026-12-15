@@ -37,6 +37,10 @@ func TestSharedCacheCrossNode(t *testing.T) {
 	if !b.Has("film", 0) || b.ReleaseBytes("film") != 10 {
 		t.Fatal("peer index not shared")
 	}
+	states := b.ReleaseCacheStates(t.Context(), []string{"film", "missing"})
+	if states["film"].Bytes != 10 || states["missing"].Bytes != 0 {
+		t.Fatalf("shared cache state = %+v", states)
+	}
 	if err = a.Pin("film", "owner"); err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +92,23 @@ func TestSharedCachePinsAreNodeOwned(t *testing.T) {
 		t.Fatal("crashed node pin never expired")
 	}
 }
+func TestSharedCacheUnpinDropsInactiveRelease(t *testing.T) {
+	c, err := OpenShared(t.TempDir(), 1024, store.OpenTest(t), "node", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Pin("film", "playback:live"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Unpin("film", "playback:live"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.shared.active["film"]; ok {
+		t.Fatal("release still in heartbeat map after last pin was removed")
+	}
+}
+
 func TestSharedCacheConcurrentWritesAndMissingMount(t *testing.T) {
 	db, err := store.OpenMemory(context.Background())
 	if err != nil {

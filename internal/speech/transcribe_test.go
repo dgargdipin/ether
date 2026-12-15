@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/subtext"
 )
 
 func TestEndpointJoinsV1(t *testing.T) {
@@ -67,7 +69,7 @@ func TestTranscribePostsWhisperRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pcm := make([]byte, 320) // 10 ms
+	pcm := make([]byte, 64000) // 2 seconds
 	if err := writePCM(f, pcm, 16000); err != nil {
 		t.Fatal(err)
 	}
@@ -117,11 +119,11 @@ func TestSplitKeepsShortWavWhole(t *testing.T) {
 }
 
 func TestCueOffsetStitchesChunks(t *testing.T) {
-	start, end, ok := cueTimes("00:00:01.000 --> 00:00:02.000")
-	if !ok || start != time.Second || end != 2*time.Second {
-		t.Fatal(start, end, ok)
+	cues, err := subtext.ParseCues("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nLater")
+	if err != nil || len(cues) != 1 || cues[0].Start != time.Second || cues[0].End != 2*time.Second {
+		t.Fatal(cues, err)
 	}
-	text := renderVTT([]cue{{start: start + time.Minute, end: end + time.Minute, text: "Later"}})
+	text := subtext.RenderVTT(cuesOnPlaybackClock(cues, wavChunk{offset: time.Minute, duration: 2 * time.Second}))
 	if !strings.Contains(text, "00:01:01.000") {
 		t.Fatal(text)
 	}

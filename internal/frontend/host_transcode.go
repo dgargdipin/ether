@@ -31,7 +31,17 @@ func ParseBIF(data []byte) (*BIF, error) { return transcode.ParseBIF(data) }
 
 func MarshalBIF(frames []BIFFrame) ([]byte, error) { return transcode.MarshalBIF(frames) }
 
+func PaddedBIFIndex(count int, step time.Duration, recordBytes int) ([]byte, int64, error) {
+	return transcode.PaddedBIFIndex(count, step, recordBytes)
+}
+
 func ParseSegmentName(name string) (int, bool) { return transcode.ParseSegmentName(name) }
+
+func ImageSubtitleWindowFormat(codec string) string { return core.ImageSubtitleWindowFormat(codec) }
+
+func SupportsEmbeddedImageSubtitle(track StreamInfo, formats []string) bool {
+	return core.SupportsEmbeddedImageSubtitle(track, formats)
+}
 
 func IsImageSubtitle(codec string) bool { return transcode.IsImageSubtitle(codec) }
 
@@ -77,6 +87,20 @@ func HasHDR10Base(v *StreamInfo, caps ClientCaps) bool {
 	return transcode.HasHDR10Base(v, caps)
 }
 
+type SubtitleTarget = transcode.SubtitleTarget
+type SubtitleDelivery = transcode.SubtitleDelivery
+
+const (
+	SubtitleEmbedded  = transcode.SubtitleEmbedded
+	SubtitleExternal  = transcode.SubtitleExternal
+	SubtitleRendition = transcode.SubtitleRendition
+	SubtitleBurn      = transcode.SubtitleBurn
+)
+
+func ResolveSubtitleDelivery(track StreamInfo, caps ClientCaps, target SubtitleTarget) SubtitleDelivery {
+	return transcode.ResolveSubtitleDelivery(track, caps, target)
+}
+
 func BurnsSubtitle(sub StreamInfo, caps ClientCaps, opts DecideOptions) bool {
 	return transcode.BurnsSubtitle(sub, caps, opts)
 }
@@ -116,5 +140,7 @@ func TranscodeOutputSize(v *StreamInfo, d Decision) (int, int) {
 }
 
 type SourceDecision = core.SourceDecision
+
+var WithClientConversionDisabled = core.WithClientConversionDisabled
 
 var WithSourceDecision = core.WithSourceDecision

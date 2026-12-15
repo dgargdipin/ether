@@ -9,6 +9,10 @@ import (
 
 const maxAliasLookups = 4
 
+func streamDatabases() []string {
+	return append([]string{"tt", "tmdb", "tvdb"}, animeDatabases...)
+}
+
 // Lookup is how to ask an add-on's stream route about one search: its
 // content type ("movie" or "series") and id, whether only whole-season
 // packs are wanted, and, for an anime database id, the episode's number
@@ -61,42 +65,47 @@ func absoluteAliasNumber(req core.SearchRequest) (core.EpisodeNumber, bool, bool
 func LookupStreamList(ctx context.Context, m Manifest, req core.SearchRequest, anime AnimeIDs, specials SpecialEpisodes) []Lookup {
 	var out []Lookup
 	seen := map[string]bool{}
+	key := func(l Lookup) string { return l.Type + "\x00" + l.ID }
 	add := func(l Lookup) {
-		key := l.Type + "\x00" + l.ID
-		if seen[key] {
-			return
-		}
-		seen[key] = true
+		seen[key(l)] = true
 		out = append(out, l)
 	}
-	aliasCount := 0
-	addAlias := func(n core.EpisodeNumber) {
-		if aliasCount >= maxAliasLookups {
-			return
-		}
-		aliasCount++
-		if look, ok := LookupStreams(ctx, m, core.AliasSearchRequest(req, n), anime, specials); ok {
-			add(look)
-		}
-	}
 	absAlias, straight, hasAbs := absoluteAliasNumber(req)
-	if hasAbs && straight {
-		addAlias(absAlias)
+	var absolute Lookup
+	var hasAbsoluteRoute bool
+	if hasAbs {
+		absolute, hasAbsoluteRoute = LookupStreams(ctx, m, core.AliasSearchRequest(req, absAlias), anime, specials)
+	}
+	aliasSlots := maxAliasLookups
+	if hasAbsoluteRoute && straight {
+		add(absolute)
+		aliasSlots--
 	}
 	if req.Type != core.TypeEpisode || !req.ReleaseAliasesOnly {
-		if look, ok := LookupStreams(ctx, m, req, anime, specials); ok {
+		if look, ok := LookupStreams(ctx, m, req, anime, specials); ok && !seen[key(look)] {
 			add(look)
 		}
+	}
+	reserveAbsolute := hasAbsoluteRoute && !seen[key(absolute)]
+	if reserveAbsolute {
+		aliasSlots--
 	}
 	if req.Type == core.TypeEpisode {
 		for _, n := range core.EpisodeAliases(req) {
+			if aliasSlots == 0 {
+				break
+			}
 			if hasAbs && n == absAlias {
 				continue // asked explicitly, in its ordered position
 			}
-			addAlias(n)
+			look, ok := LookupStreams(ctx, m, core.AliasSearchRequest(req, n), anime, specials)
+			if ok && !seen[key(look)] && !(reserveAbsolute && key(look) == key(absolute)) {
+				add(look)
+				aliasSlots--
+			}
 		}
-		if hasAbs && !straight {
-			addAlias(absAlias)
+		if reserveAbsolute {
+			add(absolute)
 		}
 	}
 	return out
@@ -136,27 +145,26 @@ func LookupStreams(ctx context.Context, m Manifest, req core.SearchRequest, anim
 		}
 		return Lookup{Type: typ, ID: fmt.Sprintf("%s:%d:%d", base, req.Season, ep), Season: req.Season, Episode: ep, Packs: packs}
 	}
-	if imdb := IMDbID(req.IDs.IMDB); imdb != "" && m.takesPrefix(ResourceStream, "tt") {
-		if req.Season == 0 && !movie {
-			if specials == nil {
-				return Lookup{}, false
-			}
-			mapped, ok := specials.LookupSpecial(ctx, req)
-			if !ok || mapped <= 0 {
-				return Lookup{}, false
-			}
-			look := Lookup{Type: typ, ID: fmt.Sprintf("%s:0:%d", imdb, mapped), Episode: mapped, SpecialEpisode: mapped}
-			return look, true
+	if imdb := IMDbID(req.IDs.IMDB); imdb != "" && m.takesStreamPrefix(typ, "tt") {
+		if movie || req.Season > 0 {
+			return ask(imdb), true
 		}
-		return ask(imdb), true
+		if specials != nil {
+			if mapped, ok := specials.LookupSpecial(ctx, req); ok && mapped > 0 {
+				ep = mapped
+				look := ask(imdb)
+				look.SpecialEpisode = mapped
+				return look, true
+			}
+		}
 	}
-	if req.IDs.TMDB > 0 && m.takesPrefix(ResourceStream, "tmdb") {
+	if req.IDs.TMDB > 0 && m.takesStreamPrefix(typ, "tmdb") {
 		return ask(fmt.Sprintf("tmdb:%d", req.IDs.TMDB)), true
 	}
 	if !movie && req.Season == 0 {
 		return Lookup{}, false
 	}
-	if req.IDs.TVDB > 0 && m.takesPrefix(ResourceStream, "tvdb") {
+	if req.IDs.TVDB > 0 && m.takesStreamPrefix(typ, "tvdb") {
 		return ask(fmt.Sprintf("tvdb:%d", req.IDs.TVDB)), true
 	}
 	// Anime databases number each season or cour separately; whole-season
@@ -165,7 +173,7 @@ func LookupStreams(ctx context.Context, m Manifest, req core.SearchRequest, anim
 		return Lookup{}, false
 	}
 	for _, db := range animeDatabases {
-		if !m.takesPrefix(ResourceStream, db) {
+		if !m.takesStreamPrefix(typ, db) {
 			continue
 		}
 		id, episode, ok, err := anime.Lookup(ctx, req, db)

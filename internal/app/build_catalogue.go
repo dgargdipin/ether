@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
 )
@@ -59,10 +61,29 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	a.closers = append(a.closers, a.tmdb.Close)
 	opts := append(a.catalogOptions(),
 		catalog.WithStartupContext(ctx),
+		catalog.WithLocalMediaNode(a.clusterNodeID()),
 		catalog.WithLibraryPolicies(a.loadLibraryPolicies(ctx)),
 		catalog.WithTMDBDemand(a.tmdbLibraryDemand),
 	)
 	opts = append(opts, parityCatalogueOptions()...)
+	if a.sqliteMonitor != nil {
+		path := filepath.Join(a.opts.DataDir, "ether.db")
+		reader, err := store.OpenSQLiteReader(path, 8)
+		if err != nil {
+			return fmt.Errorf("open catalogue readers: %w", err)
+		}
+		a.closers = append(a.closers, func() { _ = reader.Close() })
+		const sqliteBrowseCapacity = 4
+		browseReader, err := store.OpenSQLiteReader(path, sqliteBrowseCapacity)
+		if err != nil {
+			return fmt.Errorf("open interactive catalogue readers: %w", err)
+		}
+		a.closers = append(a.closers, func() { _ = browseReader.Close() })
+		opts = append(opts, catalog.WithMetadataReader(reader), catalog.WithCatalogueReader(browseReader))
+		if a.perf != nil {
+			a.perf.catalogueReadDB = browseReader
+		}
+	}
 	if len(parityTMDBOptions()) == 0 {
 		// The daily ID exports are the title list; fixture builds point
 		// TMDB at a fake and walk its /discover instead.
@@ -73,6 +94,10 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	}
 	if a.catalog, err = catalog.New(a.db, a.tmdb, cfg.Catalog, log.With("component", "catalog"), opts...); err != nil {
 		return fmt.Errorf("catalog: %w", err)
+	}
+
+	if err := a.catalog.RefreshLibraryMembership(ctx, ""); err != nil {
+		return fmt.Errorf("load library membership: %w", err)
 	}
 
 	var stopJobs context.CancelFunc
@@ -89,7 +114,9 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	a.catalog.SetEpisodeOrderDefault(a.libraryEpisodeOrder)
 	a.catalog.SetEpisodeOrderBatchDefault(a.libraryEpisodeOrders)
 	a.catalog.SetMetadataSourceDefault(a.libraryMetadataSource)
-	a.catalog.SetSourceIdentityRekey(a.rekeyTitleBindings)
+	a.catalog.SetSourceIdentityRekey(func(ctx context.Context, tx *sql.Tx, old, next *core.Title, ranges []core.TitleKeyRange) (func(), error) {
+		return a.rekeyTitleBindings(ctx, tx, old, next, ranges, false)
+	})
 
 	return nil
 }

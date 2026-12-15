@@ -137,13 +137,23 @@ func Fetch(ctx context.Context, client *http.Client, baseURL, clientID, id strin
 		return nil, fmt.Errorf("remuxdb: HTTP %d", resp.StatusCode)
 	}
 	lr := &io.LimitedReader{R: resp.Body, N: maxBody + 1}
+	decoder := json.NewDecoder(lr)
 	var out []Version
-	err = json.NewDecoder(lr).Decode(&out)
+	err = decoder.Decode(&out)
+	if err == nil && out != nil {
+		var extra json.RawMessage
+		if trailing := decoder.Decode(&extra); trailing != io.EOF {
+			err = fmt.Errorf("unexpected data after versions array")
+		}
+	}
 	if lr.N <= 0 {
 		return nil, fmt.Errorf("remuxdb: response exceeds %d bytes", maxBody)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("remuxdb: decode: %w", err)
+	}
+	if out == nil {
+		return nil, fmt.Errorf("remuxdb: expected a versions array")
 	}
 	return out, nil
 }

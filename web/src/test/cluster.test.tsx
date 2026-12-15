@@ -7,7 +7,7 @@ import type { Descriptor } from "../lib/extend";
 
 const destinations = () =>
   destinationsFrom(consoleDescriptors.filter((d) => d.kind === "page") as Descriptor<PageMeta>[]);
-import type { ClusterStatus } from "../lib/types";
+import type { ClusterControl, ClusterStatus } from "../lib/types";
 import {
   CLUSTER_POLL_MS,
   clusterWarnings,
@@ -18,7 +18,10 @@ import {
   runtimeFresh,
   controlFresh,
   clusterNodeHealth,
+  nodeHealthItem,
+  nodeHref,
 } from "../pages/settings/Cluster";
+import { streamNodeName } from "../pages/activity/cluster";
 import { calls, renderApp } from "./harness";
 
 const WAIT = { timeout: 4000 };
@@ -86,11 +89,15 @@ describe("Server › Cluster", () => {
     renderApp("/cluster");
     fireEvent.click(await screen.findByRole("button", { name: "Create cluster" }, WAIT));
     const drawer = await screen.findByRole("dialog", { name: "Create cluster" });
-    const tls = within(drawer).getByLabelText("Database encryption");
-    expect(tls).toHaveValue("verify-full");
-    fireEvent.change(tls, { target: { value: "require" } });
+    const tls = within(drawer).getByRole("button", { name: "Database encryption" });
+    expect(tls).toHaveTextContent("Verify TLS certificate and hostname");
+    fireEvent.click(tls);
+    fireEvent.click(
+      await screen.findByRole("option", { name: "TLS without certificate verification" }),
+    );
     expect(within(drawer).getByRole("alert")).toHaveTextContent("does not verify");
-    fireEvent.change(tls, { target: { value: "disable" } });
+    fireEvent.click(tls);
+    fireEvent.click(await screen.findByRole("option", { name: /No TLS/ }));
     expect(within(drawer).getByRole("alert")).toHaveTextContent("without encryption");
   });
 
@@ -121,21 +128,45 @@ describe("Server › Cluster", () => {
   });
 
   it("submits remote weight with boot/version and never calls pending applied", async () => {
-    const { fake } = renderApp("/cluster", { cluster: true });
-    fireEvent.click(await screen.findByRole("tab", { name: "Nodes" }, WAIT));
-    fireEvent.click(await screen.findByRole("button", { name: "Manage this node" }, WAIT));
-    const drawer = await screen.findByRole("dialog", { name: "Manage" });
-    await waitFor(() => expect(within(drawer).getByLabelText("Node weight")).toBeEnabled());
-    fireEvent.change(within(drawer).getByLabelText("Node weight"), { target: { value: "3" } });
-    fireEvent.click(within(drawer).getByRole("button", { name: "Save weight" }));
-    await within(drawer).findByText("Pending");
-    expect(calls(fake, "POST", "/cluster/nodes/n-den/control")[0]!.body).toMatchObject({
-      boot: "boot-n-den",
-      expectedVersion: 0,
-      patch: { weight: 3 },
+    const controlPath = "/cluster/nodes/n-attic/control";
+    const { fake } = renderApp("/cluster", { cluster: true }, (fake) => {
+      const fetch = fake.fetch;
+      let pending: ClusterControl | undefined;
+      fake.fetch = async (input, init) => {
+        if (new URL(String(input), "http://localhost").pathname.endsWith(controlPath)) {
+          if (init?.method === "POST") {
+            const response = await fetch(input, init);
+            if (response.ok) pending = (await response.clone().json()) as ClusterControl;
+            return response;
+          }
+          // Keep the remote node's reply pending until the assertions complete.
+          if (pending) return Response.json({ ...pending, updatedAt: new Date().toISOString() });
+        }
+        return fetch(input, init);
+      };
     });
-    expect(within(drawer).getByRole("button", { name: "Save weight" })).toBeDisabled();
-    expect(within(drawer).getByRole("button", { name: "Pause new streams" })).toBeDisabled();
+    fireEvent.click(await screen.findByRole("tab", { name: "Nodes" }, WAIT));
+    const attic = await screen.findByRole("row", { name: /attic/ }, WAIT);
+    fireEvent.click(within(attic).getByRole("link", { name: "attic" }));
+    const drawer = within(await screen.findByRole("dialog", { name: "Manage" }, WAIT));
+    const weight = await drawer.findByLabelText("Node weight", {}, WAIT);
+    await waitFor(() => expect(weight).toBeEnabled(), WAIT);
+    fireEvent.change(weight, { target: { value: "3" } });
+    const save = await drawer.findByRole("button", { name: "Save" }, WAIT);
+    await waitFor(() => expect(save).toBeEnabled(), WAIT);
+    fireEvent.click(save);
+    expect(await drawer.findByRole("button", { name: "Done" }, WAIT)).toBeEnabled();
+    expect(await drawer.findByText("Pending", {}, WAIT)).toBeVisible();
+    expect(calls(fake, "POST", controlPath)).toMatchObject([
+      {
+        body: {
+          boot: "boot-n-attic",
+          expectedVersion: 0,
+          patch: { weight: 3 },
+        },
+      },
+    ]);
+    expect(drawer.getByRole("button", { name: "Resume new streams" })).toBeDisabled();
   });
 
   it("lists every node with its role, health, load and capabilities", async () => {
@@ -154,7 +185,7 @@ describe("Server › Cluster", () => {
     expect(within(attic).getByLabelText("attic streams")).toHaveTextContent("2");
     expect(within(attic).getByLabelText("attic weight")).toHaveTextContent("2");
     expect(within(attic).getByText("198.51.100.20")).toBeInTheDocument();
-    expect(within(attic).getByRole("button", { name: "Manage" })).toBeEnabled();
+    expect(within(attic).getByRole("link", { name: "attic" })).toBeInTheDocument();
 
     const garage = rowOf(nodes, "garage");
     expect(within(garage).getByText("Offline")).toBeInTheDocument();
@@ -213,6 +244,34 @@ describe("Server › Cluster", () => {
     expect(within(drawer).getByText("Accepting new work").nextElementSibling).toHaveTextContent(
       "No",
     );
+  });
+
+  it("lists every node's status in the overview's health panel and links problems to the node", async () => {
+    renderApp("/cluster", { cluster: true });
+    const attention = await screen.findByRole("region", { name: "Needs attention" }, WAIT);
+    // The offline node is a problem, linked to its status in its Manage drawer.
+    const garage = within(attention).getByRole("link", { name: "garage" });
+    expect(garage.getAttribute("href")).toMatch(/\/cluster\?tab=nodes&node=[^&]+&area=status$/);
+    expect(within(attention).getByText(/^Offline/)).toBeInTheDocument();
+    // A paused node links to the control that resumes it.
+    expect(within(attention).getByRole("link", { name: "attic" })).toHaveAttribute(
+      "href",
+      "/cluster?tab=nodes&node=n-attic&area=settings",
+    );
+    // Every other node is listed too, under the database and event bus.
+    const rest = [...document.querySelectorAll("li")]
+      .filter((li) => !attention.contains(li))
+      .map((li) => li.querySelector("a")?.textContent)
+      .filter(Boolean);
+    expect(rest.slice(0, 2)).toEqual(["Database", "Event bus"]);
+    expect(rest).toEqual(expect.arrayContaining(["den", "edge-01", "source-02"]));
+
+    fireEvent.click(garage);
+    const drawer = await screen.findByRole("dialog", { name: "Manage" }, WAIT);
+    expect(within(drawer).getByText("garage")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Nodes", selected: true })).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
   it("lists join tokens with their state", async () => {
@@ -306,6 +365,26 @@ describe("cluster helpers", () => {
     epoch: 1,
     nodes: [],
   };
+
+  it("names a stream's node only in a cluster, defaulting to this node", () => {
+    const status: ClusterStatus = {
+      ...base,
+      nodes: [base.self, { ...base.self, id: "b", name: "attic", leader: false }],
+    };
+    expect(streamNodeName({ node: "b" }, status)).toBe("attic");
+    expect(streamNodeName({}, status)).toBe("a");
+    expect(streamNodeName({ node: "gone" }, status)).toBe("Previous node");
+    expect(streamNodeName({}, { ...base, nodes: [], error: "db down" })).toBe("a");
+    expect(streamNodeName({ node: "b" }, { ...base, nodes: [], error: "db down" })).toBeUndefined();
+    expect(
+      streamNodeName(
+        { node: "u" },
+        { ...status, nodes: [...status.nodes!, { ...base.self, id: "u", name: "" }] },
+      ),
+    ).toBe("Unnamed node");
+    expect(streamNodeName({ node: "b" }, { ...status, mode: "solo" })).toBeUndefined();
+    expect(streamNodeName({ node: "b" }, null)).toBeUndefined();
+  });
 
   it("binds runtime only to the captured local boot and ages it independently of heartbeat", () => {
     const self = { ...base.self, incarnation: "boot-a" };
@@ -457,17 +536,101 @@ describe("cluster helpers", () => {
       }),
     ).toBe("Off");
   });
+
+  it("points each node's health row at the area that needs fixing", () => {
+    const at = now.getTime();
+    const live = { ...base.self, id: "n1", name: "n1", lastSeen: now.toISOString() };
+    const diag = (readinessReason?: string) => ({
+      ...live,
+      caps: {
+        ...live.caps,
+        diagnostics: {
+          sampledAt: now.toISOString(),
+          readyExisting: true,
+          acceptingNew: !readinessReason,
+          draining: false,
+          readinessReason,
+        },
+      },
+    });
+    const item = (n: typeof live, level: Parameters<typeof nodeHealthItem>[2], cached = false) =>
+      nodeHealthItem(n, cached, level, at);
+
+    expect(nodeHref(live)).toBe("/cluster?tab=nodes&node=n1&area=status");
+    expect(item(live, "ok")).toMatchObject({
+      key: "node:n1",
+      label: "n1",
+      level: "ok",
+      href: nodeHref(live, "status"),
+    });
+    expect(item({ ...live, lastSeen: "2026-10-19T11:00:00Z" }, "unknown")).toMatchObject({
+      level: "error",
+      statusLabel: "Offline",
+      href: nodeHref(live, "status"),
+    });
+    expect(item({ ...live, live: false }, "unknown").level).toBe("error");
+    expect(item({ ...live, draining: true }, "ok")).toMatchObject({
+      level: "warn",
+      href: nodeHref(live, "settings"),
+    });
+    expect(item({ ...live, draining: true }, "error")).toMatchObject({
+      level: "error",
+      summary: "Runtime unavailable",
+      href: nodeHref(live, "status"),
+    });
+    expect(item(diag("boot_mismatch"), "warn")).toMatchObject({
+      level: "warn",
+      summary: "Node identity or roles need attention",
+      href: nodeHref(live, "roles"),
+    });
+    expect(item(diag("clock_skew"), "warn")).toMatchObject({
+      summary: "Clock skew",
+      href: nodeHref(live, "status"),
+    });
+    expect(item(live, "ok", true)).toMatchObject({ level: "unknown", summary: "Stale status" });
+  });
 });
 
 describe("Cluster details elsewhere", () => {
-  it("edits node weight on General only on a cluster node", async () => {
-    const { fake } = renderApp("/server", { cluster: true });
-    fireEvent.click(
-      await screen.findByRole("button", { name: "More options: This computer" }, WAIT),
+  it("names this node on an Overview stream it serves, beside the stream's other badges", async () => {
+    renderApp("/", { cluster: true });
+    const sam = (await screen.findByText(/Sam Rivera · Living Room/, {}, WAIT)).closest("li")!;
+    const node = await within(sam).findByTitle("Node", {}, WAIT);
+    expect(node).toHaveTextContent("den");
+    // In the same badge row as the playback decision and source.
+    expect(node.parentElement).toContainElement(
+      within(sam).getByText(/^(Transcoding|Direct stream|Direct play)$/),
     );
-    const weight = await screen.findByLabelText("Node weight", {}, WAIT);
+  });
+
+  it("names the peer node on an Overview stream another node serves", async () => {
+    renderApp("/", { cluster: true }, (fake) => {
+      const fetch = fake.fetch;
+      fake.fetch = async (...args) => {
+        const response = await fetch(...args);
+        if (!String(args[0]).endsWith("/status/sessions")) return response;
+        const body = (await response.json()) as { value: Record<string, unknown>[] };
+        for (const s of body.value) s.node = "n-attic";
+        return new Response(JSON.stringify(body));
+      };
+    });
+    const sam = (await screen.findByText(/Sam Rivera · Living Room/, {}, WAIT)).closest("li")!;
+    expect(await within(sam).findByTitle("Node", {}, WAIT)).toHaveTextContent("attic");
+  });
+
+  it("shows no node badge on Overview for a standalone server", async () => {
+    renderApp("/");
+    const sam = (await screen.findByText(/Sam Rivera · Living Room/, {}, WAIT)).closest("li")!;
+    expect(within(sam).queryByTitle("Node")).toBeNull();
+  });
+
+  it("edits the local weight from the cluster node drawer", async () => {
+    const { fake } = renderApp("/cluster?tab=nodes", { cluster: true });
+    fireEvent.click(await screen.findByRole("button", { name: "Manage this node" }, WAIT));
+    const drawer = await screen.findByRole("dialog", { name: "Manage" });
+    const weight = await within(drawer).findByLabelText("Node weight", {}, WAIT);
     fireEvent.change(weight, { target: { value: "3" } });
-    fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/server")).toHaveLength(1), WAIT);
     expect(calls(fake, "PUT", "/config/server")[0]!.body).toMatchObject({ clusterWeight: 3 });
   });

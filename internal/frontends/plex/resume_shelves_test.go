@@ -116,12 +116,15 @@ func TestContinueRemovalWithoutPersonalServicePreservesResume(t *testing.T) {
 	if err := st.Progress(ctx, ownerUser.ID, bbE1.Key, 600000*time.Millisecond, time.Hour, "playing"); err != nil {
 		t.Fatal(err)
 	}
-	path := "/actions/removeFromContinueWatching?ratingKey=" + bbE1.Key.String()
-	// Use the advertised action rather than a state mutation shortcut.
-	rec := f.request(t, "PUT", path, nil)
-	if rec.Code == 404 {
-		rec = f.request(t, "PUT", "/library/metadata/"+bbE1.Key.String()+"/removeFromContinueWatching?ratingKey="+bbE1.Key.String(), nil)
+	// Replay the moved shelf's refresh, then the action captured from Fire TV.
+	headers := []string{"Accept", "application/json", "X-Plex-Product", "Plex for Amazon FireTV"}
+	before := decodeJSON(t, f.get(t, movedContinueItemURL, headers...))
+	item := before["Metadata"].([]any)[0].(map[string]any)
+	if item["ratingKey"] != bbE1.Key.String() {
+		t.Fatalf("moved shelf item: %v", item)
 	}
+	path := "/actions/removeFromContinueWatching?ratingKey=" + bbE1.Key.String()
+	rec := f.request(t, "PUT", path, map[string]string{"X-Plex-Product": "Plex for Amazon FireTV"})
 	if rec.Code != 200 {
 		t.Fatalf("remove action: %d %s", rec.Code, rec.Body)
 	}
@@ -133,11 +136,12 @@ func TestContinueRemovalWithoutPersonalServicePreservesResume(t *testing.T) {
 	if err != nil || !hidden[core.ShowKey(bbE1.Key.TMDB())] {
 		t.Fatal(hidden, err)
 	}
-	mc := decodeJSON(t, f.get(t, "/hubs/continueWatching/items", jsonAccept...))
-	if mc["size"] != float64(0) {
-		t.Fatal("hidden home row", mc)
+	for _, path := range []string{movedContinueItemURL, "/hubs/continueWatching/items"} {
+		if mc := decodeJSON(t, f.get(t, path, headers...)); mc["size"] != float64(0) {
+			t.Fatalf("%s retained the dismissed item: %v", path, mc)
+		}
 	}
-	mc = decodeJSON(t, f.get(t, "/hubs/sections/2/continueWatching/items", jsonAccept...))
+	mc := decodeJSON(t, f.get(t, "/hubs/sections/2/continueWatching/items", jsonAccept...))
 	if mc["size"] != float64(1) {
 		t.Fatal("TV section must retain hidden row", mc)
 	}

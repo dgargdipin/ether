@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -191,16 +193,23 @@ func gamesExpandLocaleFiles() map[string][]byte {
 }
 
 func TestKindCatalogFacetAndPersonExpansion(t *testing.T) {
+	synctest.Test(t, testKindCatalogFacetAndPersonExpansion)
+}
+
+func testKindCatalogFacetAndPersonExpansion(t *testing.T) {
 	h := newKindTestHarness(t, 0, nil)
-	ctx := context.Background()
+	ctx := t.Context()
 	const pluginID = "community.example.expandgames"
 
 	enterExpand := make(chan core.KindExpandRequest, 8)
 	releaseExpand := make(chan struct{})
+	releaseFacet := sync.OnceFunc(func() { close(releaseExpand) })
+	defer releaseFacet()
 	// The facet fill below is held open by the test, so the first open must
 	// give up waiting and show the stored items; the person fill later runs
 	// freely and the first open waits for it.
-	defer adapters.SetFirstOpenWait(0)()
+	restoreWait := adapters.SetFirstOpenWait(0)
+	defer restoreWait()
 	var expandCalls atomic.Int32
 
 	h.rt.mu.Lock()
@@ -336,13 +345,14 @@ func TestKindCatalogFacetAndPersonExpansion(t *testing.T) {
 		t.Fatalf("initial open = %+v, want Expanding=true and 1 stored item immediately", page1)
 	}
 
+	synctest.Wait()
 	select {
 	case req := <-enterExpand:
 		if req.Facet != "developers" || req.Value != "Nintendo" || req.ValueID != 0 {
 			t.Fatalf("unexpected expand req: %+v", req)
 		}
-	case <-t.Context().Done():
-		t.Fatal("timed out waiting for background /expand call")
+	default:
+		t.Fatal("background /expand call did not start")
 	}
 
 	// Concurrent open while running still reports Expanding=true and does NOT start a second job.
@@ -358,17 +368,12 @@ func TestKindCatalogFacetAndPersonExpansion(t *testing.T) {
 	}
 
 	// Release the blocked job and wait for durable completion.
-	close(releaseExpand)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		rec, ok, _ := h.items.GetFacetExpansion(ctx, pluginID, "games", "developers", "Nintendo")
-		if ok && rec.State == pluginitems.ExpansionStateDone && !h.mgr.IsExpandJobRunning(pluginID, "games\x00developers\x00Nintendo") {
-			if rec.ItemsAdded != 2 {
-				t.Fatalf("ItemsAdded = %d, want 2", rec.ItemsAdded)
-			}
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	releaseFacet()
+	synctest.Wait()
+	rec, ok, err := h.items.GetFacetExpansion(ctx, pluginID, "games", "developers", "Nintendo")
+	if err != nil || !ok || rec.State != pluginitems.ExpansionStateDone || rec.ItemsAdded != 2 ||
+		h.mgr.IsExpandJobRunning(pluginID, "games\x00developers\x00Nintendo") {
+		t.Fatalf("facet expansion = %+v, found=%v, err=%v; want completed with 2 items", rec, ok, err)
 	}
 	if h.items.Generation() <= genBefore {
 		t.Fatalf("expected sync generation bump after expansion: before=%d after=%d", genBefore, h.items.Generation())
@@ -399,7 +404,7 @@ func TestKindCatalogFacetAndPersonExpansion(t *testing.T) {
 		t.Fatalf("FacetPeople = %+v, err=%v", fp, err)
 	}
 	personID := fp.Items[0].PersonID
-	defer adapters.SetFirstOpenWait(time.Minute)()
+	restoreWait()
 	personPage, err := exp.LibraryItems(ctx, viewer, core.Device{}, viewID, frontend.ItemQuery{
 		Filter: core.Filter{Person: personID},
 		Limit:  20,
@@ -415,15 +420,15 @@ func TestKindCatalogFacetAndPersonExpansion(t *testing.T) {
 		if req.Facet != "voiceCast" || req.Value != "Charles Martinet" || req.ValueID != personID {
 			t.Fatalf("unexpected person expand req: %+v (want valueId=%d)", req, personID)
 		}
-	case <-t.Context().Done():
-		t.Fatal("timed out waiting for person /expand call")
+	default:
+		t.Fatal("person /expand call did not start")
 	}
-	for time.Now().Before(time.Now().Add(5 * time.Second)) {
-		rec, ok, _ := h.items.GetFacetExpansion(ctx, pluginID, "games", "voiceCast", strconv.FormatInt(personID, 10))
-		if ok && rec.State == pluginitems.ExpansionStateDone && !h.mgr.IsExpandJobRunning(pluginID, "games\x00voiceCast\x00"+strconv.FormatInt(personID, 10)) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	synctest.Wait()
+	personKey := strconv.FormatInt(personID, 10)
+	rec, ok, err = h.items.GetFacetExpansion(ctx, pluginID, "games", "voiceCast", personKey)
+	if err != nil || !ok || rec.State != pluginitems.ExpansionStateDone ||
+		h.mgr.IsExpandJobRunning(pluginID, "games\x00voiceCast\x00"+personKey) {
+		t.Fatalf("person expansion = %+v, found=%v, err=%v; want completed", rec, ok, err)
 	}
 	personAfter, err := exp.LibraryItems(ctx, viewer, core.Device{}, viewID, frontend.ItemQuery{
 		Filter: core.Filter{Person: personID},

@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 func init() {
@@ -28,22 +30,37 @@ func init() {
 	PRIMARY KEY (user_id, rating_key, release_id)
 );`)
 	store.Register("playback_probe", 2, `ALTER TABLE playback_probe ADD COLUMN file_identity TEXT NOT NULL DEFAULT '';`)
+	store.Register("playback_probe", 3, `ALTER TABLE playback_probe ADD COLUMN file_scope TEXT NOT NULL DEFAULT '';`)
 }
 
 // probeFactsRecord is the on-disk shape of playback_probe.info_json.
 // Rows written before facts were versioned do not carry FactsVersion and
 // are treated as misses so the next open probes again.
 type probeFactsRecord struct {
-	FactsVersion int            `json:"factsVersion"`
-	Info         core.MediaInfo `json:"info"`
+	FactsVersion int                   `json:"factsVersion"`
+	Info         core.MediaInfo        `json:"info"`
+	Selection    *viewerProbeSelection `json:"selection,omitempty"`
 }
 
 func decodePersistedProbe(raw string) (core.MediaInfo, bool) {
 	var rec probeFactsRecord
-	if json.Unmarshal([]byte(raw), &rec) != nil || rec.FactsVersion != core.ProbeFactsVersion {
+	if !rec.decode(raw) {
 		return core.MediaInfo{}, false
 	}
 	return rec.Info, true
+}
+
+func (rec *probeFactsRecord) decode(raw string) bool {
+	return len(raw) <= maxPersistedProbeBytes && json.Unmarshal([]byte(raw), rec) == nil &&
+		rec.FactsVersion == core.ProbeFactsVersion
+}
+
+func probeFactsDigest(facts core.MediaInfo) string {
+	raw, err := json.Marshal(probeFactsRecord{FactsVersion: core.ProbeFactsVersion, Info: facts})
+	if err != nil || len(raw) > maxPersistedProbeBytes {
+		return ""
+	}
+	return nzbHash(raw)
 }
 
 // Bounds on a persisted probe. Stream/chapter counts of real containers
@@ -61,14 +78,20 @@ const (
 // credential-bearing URL that must never reach disk. Keyframes travel in
 // playback_index, not here (MediaInfo.Keyframes is `json:"-"` regardless).
 func persistedProbeFacts(info core.MediaInfo) (core.MediaInfo, bool) {
-	if info.Estimated || info.Size <= 0 || info.Duration <= 0 || len(info.Streams) == 0 {
+	if info.Estimated || info.StreamListIncomplete || info.Size <= 0 || info.Duration <= 0 || len(info.Streams) == 0 {
 		return core.MediaInfo{}, false
 	}
 	if len(info.Streams) > maxPersistedProbeStreams || len(info.Chapters) > maxPersistedProbeChapters {
 		return core.MediaInfo{}, false
 	}
 	out := info
+	out.PreferredAudioLanguage = ""
 	out.Keyframes = nil
+	out.KeyframesSource = ""
+	if info.FormatStartTime != nil {
+		v := *info.FormatStartTime
+		out.FormatStartTime = &v
+	}
 	out.Streams = make([]core.StreamInfo, 0, len(info.Streams))
 	for _, s := range info.Streams {
 		if s.External {
@@ -117,27 +140,56 @@ func cloneProbeCache(src *probeCache) *probeCache {
 		releaseID:    src.releaseID,
 		info:         core.CloneMediaInfo(src.info),
 		points:       append([]IndexPoint(nil), src.points...),
+		pointsSource: src.pointsSource,
 		needsAugment: src.needsAugment,
 		nzbHash:      src.nzbHash,
+		fileScope:    src.fileScope,
 	}
 }
 
-func saveProbeWith(ctx context.Context, exec resumeExecer, userID int64, key core.RatingKey, releaseID string, nzb []byte, info core.MediaInfo, at time.Time) error {
+func saveProbeWith(ctx context.Context, exec resumeExecer, userID int64, key core.RatingKey, releaseID string, nzb []byte, info core.MediaInfo, at time.Time, release ...core.Release) error {
 	reqmemo.ForgetPrefix(ctx, resumeMemoKey(userID, key)+":probe:")
 	facts, ok := persistedProbeFacts(info)
 	if !ok || releaseID == "" || len(nzb) == 0 {
 		return nil
 	}
-	b, err := json.Marshal(probeFactsRecord{FactsVersion: core.ProbeFactsVersion, Info: facts})
+	record := probeFactsRecord{FactsVersion: core.ProbeFactsVersion, Info: facts}
+	hash := nzbHash(nzb)
+	selector := ""
+	if len(release) > 0 {
+		selection := openedViewerProbe(release[0], nzb, facts.Size)
+		record.Selection = &selection
+		selector = encodeFileScope(release[0].SelectedFileScope())
+	}
+	if tx, ok := exec.(*sql.Tx); ok && selector != "" {
+		// Reconciliation has already verified the binding of any surviving row.
+		var raw string
+		err := tx.QueryRowContext(ctx, `SELECT info_json FROM playback_probe WHERE user_id=? AND rating_key=? AND release_id=? AND nzb_hash=? AND file_scope=?`,
+			userID, int64(key), releaseID, hash, selector).Scan(&raw)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var previous probeFactsRecord
+		if previous.decode(raw) {
+			if facts, ok := persistedProbeFacts(previous.Info); ok {
+				mergeKnownTrailerFacts(&record.Info, facts)
+				if previous.Selection != nil && *previous.Selection == *record.Selection &&
+					probeFactsDigest(facts) == probeFactsDigest(record.Info) {
+					return nil
+				}
+			}
+		}
+	}
+	b, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
 	if len(b) > maxPersistedProbeBytes {
 		return nil
 	}
-	_, err = exec.ExecContext(ctx, `INSERT INTO playback_probe(user_id,rating_key,release_id,nzb_hash,size,info_json,updated_at,file_identity) VALUES(?,?,?,?,?,?,?,?)
-ON CONFLICT(user_id,rating_key,release_id) DO UPDATE SET nzb_hash=excluded.nzb_hash, size=excluded.size, info_json=excluded.info_json, updated_at=excluded.updated_at, file_identity=excluded.file_identity`,
-		userID, int64(key), releaseID, nzbHash(nzb), facts.Size, string(b), at.UnixMilli(), torrentProbeIdentity(nzb))
+	_, err = exec.ExecContext(ctx, `INSERT INTO playback_probe(user_id,rating_key,release_id,nzb_hash,size,info_json,updated_at,file_identity,file_scope) VALUES(?,?,?,?,?,?,?,?,?)
+ON CONFLICT(user_id,rating_key,release_id) DO UPDATE SET nzb_hash=excluded.nzb_hash, size=excluded.size, info_json=excluded.info_json, updated_at=excluded.updated_at, file_identity=excluded.file_identity, file_scope=excluded.file_scope`,
+		userID, int64(key), releaseID, hash, facts.Size, string(b), at.UnixMilli(), torrentProbeIdentity(nzb), selector)
 	if err != nil {
 		return err
 	}
@@ -158,18 +210,22 @@ func (s *resumeStore) loadProbeInfoHash(ctx context.Context, userID int64, key c
 	}
 	cached, err := reqmemo.Do(ctx, probeInfoMemoKey(userID, key, releaseID, hash), func() (*probeCache, error) {
 		var (
-			raw  string
-			size int64
+			raw, selector string
+			size          int64
 		)
-		err := s.db.QueryRowContext(ctx, `SELECT size, info_json FROM playback_probe WHERE user_id=? AND rating_key=? AND release_id=? AND nzb_hash=?`,
-			userID, int64(key), releaseID, hash).Scan(&size, &raw)
+		err := s.db.QueryRowContext(ctx, `SELECT size, info_json, file_scope FROM playback_probe WHERE user_id=? AND rating_key=? AND release_id=? AND nzb_hash=?`,
+			userID, int64(key), releaseID, hash).Scan(&size, &raw, &selector)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		return decodeStoredProbeRow(releaseID, hash, size, raw), nil
+		facts := decodeStoredProbeRow(releaseID, hash, size, raw)
+		if facts != nil {
+			facts.fileScope = selector
+		}
+		return facts, nil
 	})
 	if err != nil || cached == nil {
 		return nil, err
@@ -183,12 +239,58 @@ func (s *resumeStore) loadProbeHash(ctx context.Context, userID int64, key core.
 	if err != nil || facts == nil {
 		return nil, err
 	}
-	points, err := s.loadIndex(ctx, userID, key, releaseID)
+	var scope core.SelectedFileScope
+	if facts.fileScope != "" && json.Unmarshal([]byte(facts.fileScope), &scope) != nil {
+		return facts, nil
+	}
+	points, source, err := s.loadIndexWithSource(ctx, userID, key, releaseID, indexBinding(hash, scope))
 	if err != nil {
 		return nil, err
 	}
 	facts.points = indexPointsOf(points)
+	if len(facts.points) > 0 {
+		facts.pointsSource = source
+	}
 	return facts, nil
+}
+
+func (m *Manager) externalProbeCache(title *core.Title, rel core.Release, expectedSize int64, hash string) *probeCache {
+	if m == nil || m.deps.ExternalMediaInfo == nil {
+		return nil
+	}
+	ext, ok := m.deps.ExternalMediaInfo(title, rel, "")
+	if !ok {
+		return nil
+	}
+	if expectedSize > 0 && ext.Size <= 0 {
+		ext.Size = expectedSize
+	}
+	clean, valid := persistedProbeFacts(ext)
+	if !valid {
+		return nil
+	}
+	return &probeCache{
+		releaseID:    rel.ID,
+		info:         clean,
+		points:       indexPointsOf(ext.Keyframes),
+		pointsSource: ext.KeyframesSource,
+		needsAugment: true,
+		nzbHash:      hash,
+	}
+}
+
+func localPayloadProbeRef(payload []byte) string {
+	const prefix = "ETHER-LOCAL/1\n"
+	if !bytes.HasPrefix(payload, []byte(prefix)) {
+		return ""
+	}
+	var p struct {
+		LocalRef string `json:"localRef"`
+	}
+	if json.Unmarshal(payload[len(prefix):], &p) != nil {
+		return ""
+	}
+	return strings.TrimSpace(p.LocalRef)
 }
 
 // persistedProbe is loadProbe as a cache lookup: any failure is a miss.
@@ -202,6 +304,15 @@ func (m *Manager) persistedProbe(ctx context.Context, userID int64, key core.Rat
 	hash := nzbHash(nzb)
 	if facts := m.persistedProbeHash(ctx, userID, key, releaseID, hash); facts != nil {
 		return facts
+	}
+	if localRef := localPayloadProbeRef(nzb); localRef != "" {
+		if facts := m.externalProbeCache(nil, core.Release{
+			ID:       releaseID,
+			GUID:     localRef,
+			Protocol: "direct",
+		}, 0, hash); facts != nil {
+			return facts
+		}
 	}
 	// A renewed signed link changes the descriptor hash, not the torrent's
 	// immutable file. Keep payload/revision hashes byte-exact everywhere else.
@@ -279,28 +390,147 @@ func (m *Manager) CachedVariantInfo(ctx context.Context, userID int64, key core.
 	return persistedProbeFacts(info)
 }
 
+// viewerProbeSelection uses the same selected-file and episode scope as
+// release probes. A binding supplied by the offer must also be known to match.
+type viewerProbeSelection struct {
+	ScopedID  string                 `json:"scope"`
+	Content   string                 `json:"content,omitempty"`
+	PathHash  string                 `json:"pathHash,omitempty"`
+	Size      int64                  `json:"size,omitempty"`
+	FileScope core.SelectedFileScope `json:"fileScope,omitzero"`
+	hash      string
+	identity  string
+}
+
+func selectedViewerProbe(rel core.Release) viewerProbeSelection {
+	rel.InfoHash = rel.TorrentInfoHash()
+	sel := viewerProbeSelection{ScopedID: rel.ScopedContentID(rel.ID), FileScope: rel.SelectedFileScope()}
+	// Viewer scope can acquire an exact path after opening a file index.
+	sel.FileScope.InfoHash = ""
+	sel.FileScope.Path = ""
+	if rel.InfoHash != "" {
+		sel.Content = "bt:" + rel.InfoHash
+	} else if key := vault.KeyOf(rel); key != "" {
+		sel.Content = string(key)
+	} else {
+		sel.Content = rel.ContentID
+	}
+	// A metainfo file entry carries an exact selected size. Release.Size
+	// can describe the entire pack or be an indexer's estimate.
+	if rel.Target != nil && rel.Target.FileIndex != nil {
+		i := *rel.Target.FileIndex
+		if i >= 0 && i < len(rel.TorrentFiles) {
+			file := rel.TorrentFiles[i]
+			if file.Index == i && !file.SizeApproximate {
+				sel.Size = file.Size
+				sel.PathHash = probePathHash(file.Path)
+			}
+		}
+	}
+	return sel
+}
+
+func openedViewerProbe(rel core.Release, payload []byte, size int64) viewerProbeSelection {
+	sel := selectedViewerProbe(rel)
+	if p, err := debrid.DecodePayload(payload); err == nil && !p.IsDirect() {
+		// The descriptor identifies what actually opened. It can provide the
+		// torrent hash and scope even when the release record was incomplete.
+		rel.InfoHash = p.InfoHash
+		if p.Target != nil && (core.Release{Target: p.Target}).HasFileOrEpisodeScope() {
+			rel.Target = p.Target
+		}
+		sel = selectedViewerProbe(rel)
+		sel.PathHash = probePathHash(p.Path)
+	}
+	sel.Size = size
+	return sel
+}
+
+func probePathHash(path string) string {
+	path = strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(path), "\\", "/"), "/")
+	if path == "" {
+		return ""
+	}
+	return nzbHash([]byte(path))
+}
+
+func (want viewerProbeSelection) matches(stored viewerProbeSelection) bool {
+	if !compatibleFileSize(want.Size, stored.Size) {
+		return false
+	}
+	if want.hash != "" {
+		return want.FileScope == stored.FileScope && (want.hash == stored.hash ||
+			(want.identity != "" && want.identity == stored.identity))
+	}
+	return want.ScopedID == stored.ScopedID && want.FileScope == stored.FileScope &&
+		(want.Content == "" || want.Content == stored.Content) &&
+		(want.PathHash == "" || stored.PathHash == "" || want.PathHash == stored.PathHash)
+}
+
+type viewerProbe struct {
+	info      core.MediaInfo
+	selection viewerProbeSelection
+}
+
+func (s *resumeStore) liveVariantProbe(userID int64, key core.RatingKey, rel core.Release) (core.MediaInfo, bool) {
+	s.freshMu.Lock()
+	defer s.freshMu.Unlock()
+	live := s.live[resumeKey{userID, key}]
+	if live.probe != nil && live.releaseID == rel.ID &&
+		selectedViewerProbe(rel).matches(live.probeSelection) {
+		return core.CloneMediaInfo(live.probe.info), true
+	}
+	return core.MediaInfo{}, false
+}
+
+func (m *Manager) cachedSelectedVariantInfo(ctx context.Context, userID int64, key core.RatingKey, rel core.Release) (core.MediaInfo, bool) {
+	if m.resume == nil || userID <= 0 || rel.ID == "" {
+		return core.MediaInfo{}, false
+	}
+	if info, ok := m.resume.liveVariantProbe(userID, key, rel); ok {
+		return info, true
+	}
+	return cachedViewerProbe(m.cachedVariantProbes(ctx, userID, key), rel)
+}
+
+func cachedViewerProbe(probes map[string]viewerProbe, rel core.Release) (core.MediaInfo, bool) {
+	want := selectedViewerProbe(rel)
+	if probe, ok := probes[want.ScopedID]; ok && want.matches(probe.selection) {
+		return core.CloneMediaInfo(probe.info), true
+	}
+	return core.MediaInfo{}, false
+}
+
 // cachedVariantProbes loads the bounded per-viewer playback_probe set (up to 4
 // releases per title) in a single request-memoized query.
-func (m *Manager) cachedVariantProbes(ctx context.Context, userID int64, key core.RatingKey) map[string]core.MediaInfo {
+func (m *Manager) cachedVariantProbes(ctx context.Context, userID int64, key core.RatingKey) map[string]viewerProbe {
 	if m.resume == nil || userID <= 0 || key == 0 {
 		return nil
 	}
-	got, err := reqmemo.Do(ctx, resumeMemoKey(userID, key)+":probe:all", func() (map[string]core.MediaInfo, error) {
+	got, err := reqmemo.Do(ctx, resumeMemoKey(userID, key)+":probe:all", func() (map[string]viewerProbe, error) {
 		rows, err := m.resume.db.QueryContext(ctx, `SELECT release_id, info_json FROM playback_probe WHERE user_id=? AND rating_key=?`, userID, int64(key))
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
-		out := map[string]core.MediaInfo{}
+		out := map[string]viewerProbe{}
 		for rows.Next() {
 			var relID, raw string
 			if err := rows.Scan(&relID, &raw); err != nil || relID == "" || len(raw) > maxPersistedProbeBytes {
 				continue
 			}
-			if info, ok := decodePersistedProbe(raw); ok {
-				if facts, ok := persistedProbeFacts(info); ok {
-					out[relID] = facts
+			var record probeFactsRecord
+			if !record.decode(raw) {
+				continue
+			}
+			if facts, ok := persistedProbeFacts(record.Info); ok {
+				// Older rows can still serve bare offers. They carry no proof
+				// of a selected file, episode, or known content binding.
+				selection := viewerProbeSelection{ScopedID: relID, Size: facts.Size}
+				if record.Selection != nil {
+					selection = *record.Selection
 				}
+				out[selection.ScopedID] = viewerProbe{info: facts, selection: selection}
 			}
 		}
 		return out, rows.Err()
@@ -315,7 +545,7 @@ func probeReleaseForTitle(rel core.Release, title *core.Title) core.Release {
 	if title == nil || title.Type != core.TypeEpisode || title.Episode <= 0 {
 		return rel
 	}
-	if rel.Protocol != core.ProtocolTorrent && strings.TrimSpace(rel.InfoHash) == "" {
+	if rel.Protocol != core.ProtocolTorrent && rel.TorrentInfoHash() == "" {
 		return rel
 	}
 	if rel.HasFileOrEpisodeScope() {
@@ -339,7 +569,7 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 		return variants
 	}
 	out := append([]core.ReleaseVariant(nil), variants...)
-	var viewerProbes map[string]core.MediaInfo
+	var viewerProbes map[string]viewerProbe
 	viewerProbesLoaded := false
 	for i := range out {
 		// Menu identity may be a logical slot; probes belong to its concrete source.
@@ -350,6 +580,7 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 		placeholder := release == "" || strings.HasPrefix(release, core.VersionSelectorPrefix)
 		if !placeholder {
 			probeRel := probeReleaseForTitle(out[i].Release, title)
+			probeRel.ID = release
 			// Content-ID probe cache and vault tracks work across viewers and
 			// indexers in O(1) memory without touching the database.
 			if info, ok := m.CachedReleaseProbe(probeRel); ok {
@@ -357,8 +588,8 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 			} else if user != nil && user.ID > 0 {
 				var found bool
 				if m.resume != nil {
-					if live := m.resume.liveProbeHash(user.ID, title.Key, release, ""); live != nil {
-						out[i].Info = core.CloneMediaInfo(live.info)
+					if info, ok := m.resume.liveVariantProbe(user.ID, title.Key, probeRel); ok {
+						out[i].Info = info
 						found = true
 					}
 				}
@@ -367,32 +598,14 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 						viewerProbes = m.cachedVariantProbes(ctx, user.ID, title.Key)
 						viewerProbesLoaded = true
 					}
-					if info, ok := viewerProbes[release]; ok {
-						out[i].Info = core.CloneMediaInfo(info)
+					if info, ok := cachedViewerProbe(viewerProbes, probeRel); ok {
+						out[i].Info = info
 						found = true
 					}
 				}
-				if !found && m.deps.DebridFileMeta != nil {
-					if filePath, size, ok := m.deps.DebridFileMeta(probeRel); ok {
-						enrichEstimatedFromDebridMeta(&out[i], title, filePath, size)
-					}
-				}
-			} else if m.deps.DebridFileMeta != nil {
-				if filePath, size, ok := m.deps.DebridFileMeta(probeRel); ok {
-					enrichEstimatedFromDebridMeta(&out[i], title, filePath, size)
-				}
 			}
-			if out[i].Info.Estimated && m.deps.ExternalMediaInfo != nil {
-				var filePath string
-				if m.deps.DebridFileMeta != nil {
-					filePath, _, _ = m.deps.DebridFileMeta(probeRel)
-				}
-				if info, ok := m.deps.ExternalMediaInfo(title, probeRel, filePath); ok {
-					if info.FileSize <= 0 {
-						info.FileSize = out[i].Info.FileSize
-					}
-					out[i].Info = info
-				}
+			if out[i].Info.Estimated {
+				m.enrichVariantEstimate(&out[i], title, probeRel)
 			}
 			if !out[i].Info.Estimated && out[i].Info.Size > 0 && out[i].Release.Size <= 0 {
 				out[i].Release.Size = out[i].Info.Size
@@ -420,6 +633,62 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 	return out
 }
 
+// enrichVariantEstimate uses one selected-file snapshot for debrid facts and
+// for checking whether external facts belong to that same file.
+func (m *Manager) enrichVariantEstimate(v *core.ReleaseVariant, title *core.Title, rel core.Release) {
+	var filePath string
+	size := v.Info.FileSize
+	if m.deps.DebridFileMeta != nil {
+		if path, bytes, ok := m.deps.DebridFileMeta(rel); ok {
+			filePath = path
+			if bytes > 0 {
+				size = bytes
+			}
+		}
+	}
+	file, consistent := rel.ResolveSelectedFile(filePath, size)
+	if !consistent {
+		return
+	}
+	enrichEstimatedFromDebridMeta(v, title, filePath, size)
+	if m.deps.ExternalMediaInfo == nil {
+		return
+	}
+	info, ok := m.deps.ExternalMediaInfo(title, rel, filePath)
+	if !ok || !file.MatchesSize(info.Size) || !file.MatchesSize(info.FileSize) {
+		return
+	}
+	if info.FileSize <= 0 {
+		info.FileSize = v.Info.FileSize
+	}
+	if !info.Estimated {
+		v.Info = info
+		return
+	}
+
+	// External estimates may only describe part of the file or its streams.
+	if info.Container != "" {
+		v.Info.Container = info.Container
+	}
+	if info.Duration > 0 {
+		v.Info.Duration = info.Duration
+		v.Info.DurationEstimated = info.DurationEstimated
+	}
+	if info.Size > 0 {
+		v.Info.Size = info.Size
+	}
+	if info.FileSize > 0 {
+		v.Info.FileSize = info.FileSize
+	}
+	if info.BitrateKbps > 0 {
+		v.Info.BitrateKbps = info.BitrateKbps
+	}
+	if len(info.Streams) > 0 {
+		v.Info.Streams = info.Streams
+		v.Info.StreamListIncomplete = info.StreamListIncomplete
+	}
+}
+
 // torrentProbeIdentity deliberately excludes transport URLs, expiry and account
 // torrent IDs. Direct HTTP/addon links have no immutable content identity and
 // continue to require the complete descriptor hash. File paths and sizes remain
@@ -429,11 +698,12 @@ func torrentProbeIdentity(payload []byte) string {
 		return ""
 	}
 	var p struct {
-		InfoHash string `json:"infoHash"`
-		Path     string `json:"path"`
-		Size     int64  `json:"size"`
-		Kind     string `json:"kind"`
-		Provider string `json:"provider"`
+		InfoHash string              `json:"infoHash"`
+		Path     string              `json:"path"`
+		Size     int64               `json:"size"`
+		Kind     string              `json:"kind"`
+		Provider string              `json:"provider"`
+		Target   *core.ReleaseTarget `json:"target,omitempty"`
 	}
 	if json.Unmarshal(payload[len(debridPayloadPrefix):], &p) != nil || p.Kind == "http" || p.Kind == "" || len(p.InfoHash) != 40 || p.Path == "" || p.Size <= 0 {
 		return ""
@@ -444,6 +714,22 @@ func torrentProbeIdentity(payload []byte) string {
 			return ""
 		}
 	}
+	var scope *core.SelectedFileScope
+	if p.Target != nil {
+		selected := (core.Release{Target: p.Target}).SelectedFileScope()
+		if selected != (core.SelectedFileScope{}) {
+			scope = &selected
+		}
+	}
+	// Preserve the existing identity for descriptors without a selector.
+	p.Target = nil
 	encoded, _ := json.Marshal(p)
+	if scope != nil {
+		encoded = append(encoded, encodeFileScope(*scope)...)
+	}
 	return nzbHash(encoded)
+}
+
+func boundProbeSelection(scope core.SelectedFileScope, size int64, hash, identity string) viewerProbeSelection {
+	return viewerProbeSelection{FileScope: scope, Size: size, hash: hash, identity: identity}
 }

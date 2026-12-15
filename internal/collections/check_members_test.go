@@ -1,6 +1,7 @@
 package collections_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -82,5 +83,34 @@ func TestCheckMembersBatchParity(t *testing.T) {
 	}
 	if okLimit {
 		t.Fatal("scanLimit=1 unexpectedly matched 2 distinct members")
+	}
+}
+
+func TestCheckMembersBatchHeaderOnlySkipsEtherRowEvaluation(t *testing.T) {
+	e := newEnv(t)
+	owner := &core.User{ID: 1, IsOwner: true}
+	calls := 0
+	if err := e.svc.RegisterEtherRow(core.RowSourceInfo{Kind: "watchlist", Title: "Watchlist"}, func(_ context.Context, _ *core.User, _ core.RowSource, _ string, _ core.CollectionSpec) ([][]core.Title, error) {
+		calls++
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sp := spec("Watchlist TV", "show", []core.CollectionSource{{Kind: "ether-row:watchlist"}})
+	sp.Refresh = "live"
+	created, err := e.svc.CreateSpec(e.ctx, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := core.SmartKey(mustInt(t, created.ID))
+	cols, _, err := e.svc.CheckMembersBatch(e.ctx, owner, []core.RatingKey{key}, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cols[key] == nil || cols[key].Type != core.TypeShow {
+		t.Fatalf("expected show header for ether-row collection, got %+v", cols[key])
+	}
+	if calls != 0 {
+		t.Fatalf("header-only CheckMembersBatch unexpectedly evaluated ether-row loader %d times", calls)
 	}
 }

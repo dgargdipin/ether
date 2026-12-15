@@ -41,6 +41,11 @@ func BuiltinHTTPClient() *http.Client {
 
 // NewHTTPWebhook constructs the built-in http.webhook action handler.
 func NewHTTPWebhook(deps Deps) flows.ActionHandler {
+	client := deps.HTTPClient
+	if client == nil {
+		client = BuiltinHTTPClient()
+	}
+
 	spec := flows.ActionSpec{
 		Type:        "http.webhook",
 		Owner:       events.OwnerBuiltin,
@@ -143,7 +148,7 @@ func NewHTTPWebhook(deps Deps) flows.ActionHandler {
 					"body":       "",
 					"durationMs": int64(0),
 					"method":     method,
-					"url":        rawURL,
+					"url":        events.RedactedValue,
 					"bodyBytes":  len(bodyBytes),
 				},
 			}, nil
@@ -186,11 +191,6 @@ func NewHTTPWebhook(deps Deps) flows.ActionHandler {
 			mac := hmac.New(sha256.New, []byte(secret))
 			mac.Write(bodyBytes)
 			req.Header.Set("X-Ether-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-		}
-
-		client := deps.HTTPClient
-		if client == nil {
-			client = BuiltinHTTPClient()
 		}
 
 		start := deps.now()

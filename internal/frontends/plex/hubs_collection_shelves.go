@@ -49,7 +49,7 @@ func (s *Server) defaultPinnedDirectories(u *frontend.User) string {
 // rows such a client cannot open (Live TV guide rows) are dropped. renamed
 // maps each shelf identifier to the row it stands for.
 func collectionShelves(rows []model.Hub, section int) (out []model.Hub, renamed map[string]shelfRef) {
-	var builtIn, shelves, tail []model.Hub
+	var builtIn, shelves []model.Hub
 	renamed = map[string]shelfRef{}
 	for _, row := range rows {
 		id := row.HubIdentifier
@@ -57,8 +57,8 @@ func collectionShelves(rows []model.Hub, section int) (out []model.Hub, renamed 
 		case pmsBuiltInHub(id):
 			builtIn = append(builtIn, row)
 		case id == "home.playlists":
-			tail = append(tail, row)
-		case id == liveHomeHubID || len(row.Metadata) == 0:
+			shelves = append(shelves, row)
+		case !collectionShelfEligible(row):
 		default:
 			n := collectionShelfNumber(row)
 			row.HubIdentifier = "custom.collection." + strconv.Itoa(section) + "." + n + "." + n
@@ -67,7 +67,12 @@ func collectionShelves(rows []model.Hub, section int) (out []model.Hub, renamed 
 			shelves = append(shelves, row)
 		}
 	}
-	return append(append(builtIn, shelves...), tail...), renamed
+	return append(builtIn, shelves...), renamed
+}
+
+// collectionShelfEligible reports whether Infuse can draw the row.
+func collectionShelfEligible(row model.Hub) bool {
+	return row.HubIdentifier != liveHomeHubID && len(row.Metadata) > 0
 }
 
 // pmsBuiltInHub reports PMS's own per-library rows, which such clients

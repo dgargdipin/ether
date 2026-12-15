@@ -64,16 +64,20 @@ func (i *instance) imageBase(r *http.Request) *url.URL {
 
 func (i *instance) artwork(r *http.Request, credential string, viewer *frontend.Viewer, device frontend.Device, titles []frontend.Title) map[frontend.RatingKey]string {
 	result := make(map[frontend.RatingKey]string)
-	batch, ok := i.host.ImageGrants.(frontend.ImageGrantBatch)
-	base := i.imageBase(r)
-	if !ok || base == nil {
-		// No address a Stremio client can load Ether images from (no secure
-		// portal, not on this machine): every title still gets a poster.
-		for _, title := range titles {
+	if len(titles) == 0 {
+		return result
+	}
+	fallback := func(window []frontend.Title) {
+		for _, title := range window {
 			if poster := i.directPoster(r, viewer, device, title); poster != "" {
 				result[title.Key] = poster
 			}
 		}
+	}
+	batch, ok := i.host.ImageGrants.(frontend.ImageGrantBatch)
+	base := i.imageBase(r)
+	if !ok || base == nil {
+		fallback(titles)
 		return result
 	}
 	for start := 0; start < len(titles); start += 50 {
@@ -87,6 +91,7 @@ func (i *instance) artwork(r *http.Request, credential string, viewer *frontend.
 		}
 		items, err := batch.IssueBatch(frontend.WithoutArtworkMetadata(r.Context()), frontend.ImageBatchRequest{Credential: credential, Device: device, Items: keys, Kinds: []string{frontend.ImagePoster}})
 		if err != nil {
+			fallback(titles[start:end])
 			continue
 		}
 		for _, item := range items {

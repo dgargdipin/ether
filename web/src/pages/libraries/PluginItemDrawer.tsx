@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../components/ConsoleImage";
 import { Button, toast } from "@braedonsaunders/appkit-ui";
 import { useState } from "react";
 import { Drawer } from "../../components/Drawer";
@@ -12,6 +13,8 @@ import {
   type KindItem,
   type Library,
   type MatchRecord,
+  type PluginDetailTarget,
+  type PluginItemDetail,
 } from "./api";
 
 import { pluginFieldLabel, pluginKindLabel } from "./browser/pluginRuleValue";
@@ -43,18 +46,23 @@ function fieldText(v: unknown): string {
  */
 export function PluginItemDrawer({
   library,
-  itemRef,
+  target,
   onClose,
   onOpenItem,
 }: {
   library: Library;
-  itemRef: string;
+  target: PluginDetailTarget;
   onClose: () => void;
   onOpenItem: (ref: string) => void;
 }) {
-  const detail = useAsync(
-    (signal) => librariesApi.item(library.id, itemRef, signal),
-    [library.id, itemRef],
+  const itemRef = "ref" in target ? target.ref : undefined;
+  const partKey = "partKey" in target ? target.partKey : undefined;
+  const detail = useAsync<PluginItemDetail>(
+    (signal) =>
+      "partKey" in target
+        ? librariesApi.chapter(library.id, target.partKey, signal)
+        : librariesApi.item(library.id, target.ref, signal),
+    [library.id, itemRef, partKey],
   );
   const [busy, setBusy] = useState(false);
   const data = detail.data;
@@ -80,7 +88,7 @@ export function PluginItemDrawer({
     <Drawer
       open
       onClose={onClose}
-      title={item?.title ?? t("Item")}
+      title={item?.title ?? (partKey ? t("Chapter") : t("Item"))}
       size="lg"
       bodyClassName="min-w-0 overflow-x-hidden overflow-y-auto px-4 py-5 sm:px-6"
     >
@@ -92,11 +100,16 @@ export function PluginItemDrawer({
         <div className="flex min-w-0 flex-col gap-5">
           <div className="plugin-item-head">
             {artUrl(item) ? (
-              <img className="plugin-item-art" src={artUrl(item)} alt="" loading="lazy" />
+              <ConsoleImage className="plugin-item-art" src={artUrl(item)} alt="" loading="lazy" />
             ) : null}
             <div>
               <p className="text-sm text-fg-muted">
-                {pluginKindLabel(item.level, kind?.levels.find((l) => l.key === item.level)?.label)}
+                {partKey && kind?.media === "book"
+                  ? t("Chapter")
+                  : pluginKindLabel(
+                      item.level,
+                      kind?.levels.find((l) => l.key === item.level)?.label,
+                    )}
                 {formatItemDate(item, kind?.library.dateDisplay)
                   ? ` · ${formatItemDate(item, kind?.library.dateDisplay)}`
                   : ""}
@@ -141,7 +154,7 @@ export function PluginItemDrawer({
             </section>
           ) : null}
 
-          {data && data.children.length ? (
+          {data?.children?.length ? (
             <section aria-label={t("Inside")}>
               <h3>{t("Inside")}</h3>
               <ul className="plugin-item-children">
@@ -172,83 +185,85 @@ export function PluginItemDrawer({
             </section>
           ) : null}
 
-          <section aria-label={t("Matching")}>
-            <h3>{t("Matching")}</h3>
-            <p className="text-sm text-fg-muted">
-              {manual
-                ? t("You picked which file this item opens. Ether uses it every time.")
-                : t(
-                    "Ether picks the best-matching file automatically. Pick one yourself to keep it.",
-                  )}
-            </p>
-            {matches.length ? (
-              <ul className="plugin-match-list">
-                {matches.map((m) => (
-                  <li key={m.candidateRef} className={m.chosen ? "is-chosen" : ""}>
-                    <div className="min-w-0 flex-1">
-                      <p className="plugin-match-ref">{m.candidateRef}</p>
-                      <p className="text-xs text-fg-muted">
-                        {t("{score}% match", { score: Math.round(m.score * 100) })}
-                        {m.source === "manual" ? ` · ${t("Chosen by you")}` : ""}
-                        {m.reasons?.length ? ` · ${m.reasons.join("; ")}` : ""}
-                      </p>
-                    </div>
-                    {m.chosen && m.source === "manual" ? (
-                      <span className="text-xs">{t("In use")}</span>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy}
-                        onClick={() =>
-                          void matchAction(
-                            () => librariesApi.pinMatch(library.id, itemRef, m.candidateRef),
-                            t("Match saved"),
-                          )
-                        }
-                      >
-                        {t("Use this")}
-                      </Button>
+          {itemRef ? (
+            <section aria-label={t("Matching")}>
+              <h3>{t("Matching")}</h3>
+              <p className="text-sm text-fg-muted">
+                {manual
+                  ? t("You picked which file this item opens. Ether uses it every time.")
+                  : t(
+                      "Ether picks the best-matching file automatically. Pick one yourself to keep it.",
                     )}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="text-sm text-fg-muted">{t("No matches yet.")}</p>
-            )}
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() =>
-                  void matchAction(
-                    () => librariesApi.rematch(library.id, itemRef),
-                    t("Matches refreshed"),
-                  )
-                }
-              >
-                {t("Match again")}
-              </Button>
-              {manual ? (
+              </p>
+              {matches.length ? (
+                <ul className="plugin-match-list">
+                  {matches.map((m) => (
+                    <li key={m.candidateRef} className={m.chosen ? "is-chosen" : ""}>
+                      <div className="min-w-0 flex-1">
+                        <p className="plugin-match-ref">{m.candidateRef}</p>
+                        <p className="text-xs text-fg-muted">
+                          {t("{score}% match", { score: Math.round(m.score * 100) })}
+                          {m.source === "manual" ? ` · ${t("Chosen by you")}` : ""}
+                          {m.reasons?.length ? ` · ${m.reasons.join("; ")}` : ""}
+                        </p>
+                      </div>
+                      {m.chosen && m.source === "manual" ? (
+                        <span className="text-xs">{t("In use")}</span>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busy}
+                          onClick={() =>
+                            void matchAction(
+                              () => librariesApi.pinMatch(library.id, itemRef, m.candidateRef),
+                              t("Match saved"),
+                            )
+                          }
+                        >
+                          {t("Use this")}
+                        </Button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-sm text-fg-muted">{t("No matches yet.")}</p>
+              )}
+              <div className="mt-3 flex flex-wrap gap-2">
                 <Button
                   size="sm"
-                  variant="ghost"
+                  variant="outline"
                   disabled={busy}
                   onClick={() =>
                     void matchAction(
-                      () => librariesApi.clearMatch(library.id, itemRef),
-                      t("Your pick was cleared"),
+                      () => librariesApi.rematch(library.id, itemRef),
+                      t("Matches refreshed"),
                     )
                   }
                 >
-                  {t("Clear my pick")}
+                  {t("Match again")}
                 </Button>
-              ) : null}
-            </div>
-          </section>
+                {manual ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() =>
+                      void matchAction(
+                        () => librariesApi.clearMatch(library.id, itemRef),
+                        t("Your pick was cleared"),
+                      )
+                    }
+                  >
+                    {t("Clear my pick")}
+                  </Button>
+                ) : null}
+              </div>
+            </section>
+          ) : null}
 
-          {data?.resolution ? (
+          {itemRef && data?.resolution ? (
             <section aria-label={t("Last played from")}>
               <h3>{t("Last played from")}</h3>
               <p className="plugin-match-ref">

@@ -43,6 +43,7 @@ type AdapterOptions struct {
 	Assign        func(context.Context, core.HLSRequest) (Assignment, error)
 	Decide        func(core.MediaInfo, core.ClientCaps, core.DecideOptions) core.Decision
 	Hardware      core.HWAccel
+	HardwareFunc  func() core.HWAccel
 	Capacity      int
 }
 type Adapter struct {
@@ -89,7 +90,12 @@ func (a *Adapter) Probe(context.Context, string) (*core.MediaInfo, error) { retu
 func (a *Adapter) Decide(i core.MediaInfo, c core.ClientCaps, o core.DecideOptions) core.Decision {
 	return a.opts.Decide(i, c, o)
 }
-func (a *Adapter) HWAccel() core.HWAccel { return a.opts.Hardware }
+func (a *Adapter) HWAccel() core.HWAccel {
+	if a.opts.HardwareFunc != nil {
+		return a.opts.HardwareFunc()
+	}
+	return a.opts.Hardware
+}
 func (a *Adapter) StartHLS(ctx context.Context, r core.HLSRequest) (core.HLSSession, error) {
 	s, _, e := a.StartHLSOwned(ctx, r)
 	return s, e
@@ -111,7 +117,7 @@ func (a *Adapter) StartHLSOwned(ctx context.Context, r core.HLSRequest) (core.HL
 	if !validIdentity(assignment.Identity) || assignment.Identity.Session != r.SessionID || len(assignment.Grant) == 0 || len(assignment.Grant) > 4096 || !assignment.Expires.After(time.Now()) {
 		return nil, nil, errors.New("remotetranscode: invalid assignment")
 	}
-	start := Start{MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: append([]core.KeyframePoint(nil), r.Info.Keyframes...), SoftSubtitleStream: r.SoftSubtitleStream, Protocol: r.Protocol, ReleaseID: r.ReleaseID, Identity: assignment.Identity, Grant: assignment.Grant, Expires: assignment.Expires, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, PMSDASH: r.PMSDASH, IndependentProof: r.RequireIndependentProof}
+	start := Start{MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: append([]core.KeyframePoint(nil), r.Info.Keyframes...), SoftSubtitleStream: r.SoftSubtitleStream, Protocol: r.Protocol, ReleaseID: r.ReleaseID, Identity: assignment.Identity, Grant: assignment.Grant, Expires: assignment.Expires, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, QualityPinned: r.QualityPinned, PMSDASH: r.PMSDASH, IndependentProof: r.RequireIndependentProof}
 	b, err := json.Marshal(start)
 	if err != nil || len(b) > MaxMessage-1024 {
 		return nil, nil, ErrUnsupported
@@ -370,6 +376,13 @@ func (s *Session) observe(r *http.Response) error {
 	if !validRungs(st.Rungs) {
 		return ErrUncertain
 	}
+	// Verified retirement frees the adapter slot before publishing done.
+	// Take the adapter lock first, as Adapter.Session does.
+	retired := st.State == "retired" && s.adapter != nil
+	if retired {
+		s.adapter.mu.Lock()
+		defer s.adapter.mu.Unlock()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.independent = st.IndependentSegments
@@ -402,6 +415,9 @@ func (s *Session) observe(r *http.Response) error {
 	if st.State == "retired" || st.State == "unverified" {
 		if st.State == "unverified" {
 			s.terminal = core.ErrEncoderInputUnverified
+		}
+		if retired && s.adapter.sessions[s.id] == s {
+			delete(s.adapter.sessions, s.id)
 		}
 		close(s.done)
 	}
@@ -461,8 +477,8 @@ func (s *Session) serveRepresentation(w http.ResponseWriter, r *http.Request, m 
 	// Track client output at this controller too; worker input reads and
 	// playlists/init records are not proof that remote media was delivered.
 	media := m.Op == "http" || m.Op == "media" || ((m.Op == "segment" || m.Op == "rung-segment") && m.Segment >= 0)
-	if media && response.StatusCode >= 200 && response.StatusCode < 300 && r.Method == http.MethodGet {
-		w = deliveryWriter{ResponseWriter: w, session: s}
+	if media && r.Method == http.MethodGet {
+		w = deliveryWriter{ResponseWriter: w, session: s, method: r.Method, status: response.StatusCode}
 	}
 	// io.Copy applies downstream backpressure; request context cancels upstream.
 	if r.Method != http.MethodHead {
@@ -474,6 +490,10 @@ func (s *Session) serveRepresentation(w http.ResponseWriter, r *http.Request, m 
 			_, err := io.Copy(completionWriter{target: target, facts: &facts}, completionReader{source: response.Body, facts: &facts})
 			if err != nil && !facts.WriteError {
 				facts.ReadError = true
+				if m.Op == "http" && response.StatusCode >= 200 && response.StatusCode < 300 && r.Context().Err() == nil {
+					// Propagate a worker's aborted stream to the viewer.
+					panic(http.ErrAbortHandler)
+				}
 			}
 		}
 	}
@@ -535,15 +555,18 @@ func (s *Session) PlaybackDelivered() bool { return s.delivered.Load() }
 type deliveryWriter struct {
 	http.ResponseWriter
 	session *Session
+	method  string
+	status  int
 }
 
 func (w deliveryWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
-	if n > 0 {
+	if core.PlaybackMediaDelivered(w.method, true, w.status, int64(n)) {
 		w.session.delivered.Store(true)
 	}
 	return n, err
 }
+
 func (w deliveryWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()

@@ -4,59 +4,118 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/store"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// A checkpoint has two boundaries: the newest observed release, and a pending
-// historical gap. Updating the head must never discard that unfinished gap.
-// Offsets are only hints: a resumed page must contain the saved tail at its
-// overlapping page, otherwise we walk again from the head (deletions/reordering).
-type feedCheckpoint struct {
-	head, target, tail string
-	offset             int
-	oldest, started    int64
-	synced             int64 // last complete sync (read only)
+// With a tail, offset is the last covered row relative to the walk's head.
+// Without a tail, offset is the next row to request.
+type feedCursor struct {
+	tail   string
+	offset int
 }
 
-const bootstrapTarget = "__ether_recent_history__"
+func (c feedCursor) resume(size int) int {
+	if c.tail == "" {
+		return c.offset
+	}
+	// Leave room for an unseen row after the saved boundary when possible.
+	return max(0, c.offset-min(50, size/2, max(0, size-2)))
+}
+
+// During a burst, front walks toward bridge while the older cursor stays
+// relative to bridge. On reaching it, rebase the older cursor and rejoin it.
+type feedCheckpoint struct {
+	head, target, bridge string
+	feedCursor
+	front           feedCursor
+	oldest, started int64
+	synced          int64
+	stored          bool
+}
+
+func (c *feedCheckpoint) cursor() *feedCursor {
+	if c.bridge != "" {
+		return &c.front
+	}
+	return &c.feedCursor
+}
+
+const (
+	bootstrapTarget = "__ether_recent_history__"
+	feedCatchingUp  = "Catching up on recent releases; progress is saved and fresh arrivals are polled first"
+)
 
 func (s *Service) checkpoint(ctx context.Context, f core.ReleaseFeed) (feedCheckpoint, error) {
 	var c feedCheckpoint
 	var gap int
-	err := s.db.QueryRowContext(ctx, `SELECT anchor,catchup_target,catchup_tail,catchup_offset,gap,catchup_oldest,catchup_started,synced_at FROM availability_feeds WHERE source_id=? AND generation=?`, f.ID, f.Generation).Scan(&c.head, &c.target, &c.tail, &c.offset, &gap, &c.oldest, &c.started, &c.synced)
+	err := s.db.QueryRowContext(ctx, `SELECT anchor,catchup_target,catchup_tail,catchup_offset,gap,catchup_oldest,catchup_started,synced_at,catchup_bridge,catchup_front_tail,catchup_front_offset FROM availability_feeds WHERE source_id=? AND generation=?`, f.ID, f.Generation).Scan(&c.head, &c.target, &c.tail, &c.offset, &gap, &c.oldest, &c.started, &c.synced, &c.bridge, &c.front.tail, &c.front.offset)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, nil
 	}
+	c.stored = err == nil
 	// Old versions advanced past gaps. With catch-up on, recover the recent
 	// feed history instead of presenting the lost boundary as proof of
 	// complete coverage.
 	if gap != 0 && c.target == "" && s.cfg().Availability.CatchUp {
 		c.target = bootstrapTarget
 	}
-	// History walks are catch-up's alone: without it a feed reads only
-	// what was posted since its previous sync.
+	// Turning off history catch-up still leaves any newer gap to finish.
 	if c.target == bootstrapTarget && !s.cfg().Availability.CatchUp {
-		c.target, c.tail, c.offset = "", "", 0
+		c.target, c.feedCursor = c.bridge, c.front
+		c.bridge, c.front = "", feedCursor{}
 	}
 	return c, err
 }
-func (s *Service) saveCheckpoint(ctx context.Context, f core.ReleaseFeed, c feedCheckpoint, message string, count int, complete bool) error {
+
+type feedMatch struct {
+	release string
+	title   core.RatingKey
+}
+
+func (s *Service) saveCheckpoint(ctx context.Context, f core.ReleaseFeed, c feedCheckpoint, message string, matches []feedMatch, complete bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if !c.stored {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM availability_feed_matches WHERE source_id=? AND generation<>?`, f.ID, f.Generation); err != nil {
+			return err
+		}
+	}
+	var count int64
+	for _, match := range matches {
+		result, err := tx.ExecContext(ctx, `INSERT INTO availability_feed_matches(source_id,generation,release_id,rating_key) VALUES(?,?,?,?)
+ ON CONFLICT(source_id,generation,release_id,rating_key) DO NOTHING`, f.ID, f.Generation, match.release, match.title)
+		if err != nil {
+			return err
+		}
+		inserted, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		count += inserted
+	}
 	synced := int64(0)
 	if complete {
 		synced = s.now().Unix()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO availability_feeds(source_id,generation,anchor,checked_at,synced_at,gap,message,discovered,catchup_target,catchup_tail,catchup_offset,catchup_oldest,catchup_started,last_new_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = tx.ExecContext(ctx, `INSERT INTO availability_feeds(source_id,generation,anchor,checked_at,synced_at,gap,message,discovered,catchup_target,catchup_tail,catchup_offset,catchup_oldest,catchup_started,last_new_at,catchup_bridge,catchup_front_tail,catchup_front_offset) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,anchor=excluded.anchor,checked_at=excluded.checked_at,
  synced_at=CASE WHEN excluded.synced_at>0 THEN excluded.synced_at WHEN availability_feeds.generation<>excluded.generation THEN 0 ELSE availability_feeds.synced_at END,
- gap=excluded.gap,message=excluded.message,discovered=availability_feeds.discovered+excluded.discovered,
- last_new_at=CASE WHEN excluded.anchor<>'' AND (availability_feeds.anchor<>excluded.anchor OR availability_feeds.generation<>excluded.generation) THEN excluded.checked_at ELSE availability_feeds.last_new_at END,
+ gap=excluded.gap,message=excluded.message,discovered=CASE WHEN availability_feeds.generation=excluded.generation THEN availability_feeds.discovered ELSE 0 END+excluded.discovered,
+ last_new_at=CASE WHEN excluded.anchor<>'' AND (availability_feeds.anchor<>excluded.anchor OR availability_feeds.generation<>excluded.generation) THEN excluded.checked_at WHEN availability_feeds.generation<>excluded.generation THEN 0 ELSE availability_feeds.last_new_at END,
  catchup_target=excluded.catchup_target,catchup_tail=excluded.catchup_tail,catchup_offset=excluded.catchup_offset,
- catchup_oldest=excluded.catchup_oldest,catchup_started=excluded.catchup_started`, f.ID, f.Generation, c.head, s.now().Unix(), synced, store.BoolInt(c.target != ""), message, count, c.target, c.tail, c.offset, c.oldest, c.started, observedNewAt(c.head, s.now()))
-	return err
+ catchup_oldest=excluded.catchup_oldest,catchup_started=excluded.catchup_started,
+ catchup_bridge=excluded.catchup_bridge,catchup_front_tail=excluded.catchup_front_tail,catchup_front_offset=excluded.catchup_front_offset`, f.ID, f.Generation, c.head, s.now().Unix(), synced, store.BoolInt(c.target != ""), message, count, c.target, c.tail, c.offset, c.oldest, c.started, observedNewAt(c.head, s.now()), c.bridge, c.front.tail, c.front.offset)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func observedNewAt(head string, now time.Time) int64 {
@@ -73,66 +132,67 @@ func pageSize(f core.ReleaseFeed) int {
 	return 100
 }
 
-// syncFeed reads a feed from its head back to the previous sync's head:
-// one page when fewer releases than a page arrived in between (the usual
-// case), otherwise only the pages the gap needs, at most MaxPages per sync.
-// An unfinished gap resumes on the next cycle within the allowance left
-// after today's scheduled head polls. Catch-up additionally walks the
-// recent history once.
+// syncFeed spends at most MaxPages on a scheduled head poll and catch-up.
+// A one-page budget leaves continuation to the cycles between head polls.
 func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled bool) error {
-	old, err := s.checkpoint(parent, f)
+	c, err := s.checkpoint(parent, f)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 	defer cancel()
-	c := old
-	if c.head == "" && c.target == "" && s.cfg().Availability.CatchUp {
-		c.target = bootstrapTarget
-	}
 	limit := min(20, max(1, s.budgets().MaxPages))
 	if f.SinglePage {
 		limit = 1
 	}
 	size := pageSize(f)
-	head := ""
-	offset := 0
-	count := 0
-	foundHead := old.head == ""
-	target := c.target
-	expectedTail := ""
-	resumed := false
-	// If an existing gap is pending we cannot move its offset until we locate
-	// the previous head: new releases may have shifted every subsequent page.
-	canCheckpoint := old.target == ""
-	policy := s.policy()
-	finish := func() error {
-		return s.saveCheckpoint(parent, f, feedCheckpoint{head: head}, "Feed is current within the recent-release window", count, true)
+	var matches []feedMatch
+	save := func(message string, complete bool) error {
+		return s.saveCheckpoint(parent, f, c, message, matches, complete)
 	}
+	finish := func() error {
+		c = feedCheckpoint{head: c.head, stored: c.stored}
+		return save("Feed is current within the recent-release window", true)
+	}
+	initial := c.head == "" && c.target == ""
+	if initial && s.cfg().Availability.CatchUp {
+		c.target = bootstrapTarget
+	}
+	saved := c
+	// A stable feed either advances its active cursor, completes, or records
+	// the reason it cannot continue. A failed boundary check replaces the
+	// stale cursor with a rescan starting from a page we actually covered.
+	headPollDue := scheduled || limit > 1 || c.target == ""
+	offset, expected := 0, ""
+	var headPage feedCursor
+	resume := func(after int) {
+		cursor := c.cursor()
+		offset = max(after, cursor.resume(size))
+		expected = ""
+		if cursor.tail != "" && cursor.offset >= after {
+			expected = cursor.tail
+		}
+	}
+	if !headPollDue {
+		resume(0)
+	}
+	policy := s.policy()
 	for page := 0; page < limit; page++ {
-		// Only a scheduled poll's first page spends the head-poll reserve.
+		atHead := offset == 0 && expected == ""
 		requestCtx := s.budgetContext(ctx, feedPage)
 		if page == 0 && scheduled {
 			requestCtx = s.budgetContext(ctx, headPoll)
 		}
+		requestCtx, coverage := core.WithSearchCoverage(requestCtx)
 		releases, e := s.d.Feeds.Recent(requestCtx, f.ID, offset, size)
 		if e != nil {
-			// Successful pages remain useful. Preserve an exact resumable boundary;
-			// never discard a prior gap merely because the next request was denied.
-			if head != "" && canCheckpoint {
-				c.head = head
-			}
-			if head != "" && c.target == "" {
-				c.target = old.head
-			}
 			if parent.Err() == nil {
-				_ = s.saveCheckpoint(parent, f, c, safeReason(e), count, false)
+				_ = save(safeReason(e), false)
 			}
 			return e
 		}
-		if page == 0 && len(releases) < size && !f.SinglePage {
-			// Recent may have loaded caps after FeedSources produced the
-			// descriptor, for example on the first poll after a restart.
+		if atHead && len(releases) < size && !f.SinglePage {
+			// Recent may have loaded page limits after the descriptor was read.
 			for _, source := range s.d.Feeds.FeedSources() {
 				if source.ID == f.ID {
 					size = min(size, pageSize(source))
@@ -140,61 +200,48 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 				}
 			}
 		}
-		if len(releases) == 0 {
-			// A resumed offset may have moved beyond the end after deletions. Verify
-			// from the head before accepting the end of the feed as coverage.
-			if expectedTail != "" {
-				offset = size
-				expectedTail = ""
-				resumed = true
-				continue
+		incomplete := coverage.Incomplete()
+		if !incomplete && expected != "" && feedIndex(releases, expected) < 0 {
+			*c.cursor() = headPage
+			if e = save(feedCatchingUp, false); e != nil {
+				return e
 			}
-			if head == "" {
-				head = old.head
+			c.stored = true
+			saved = c
+			matches = nil
+			expected = ""
+			offset = 0
+			if headPage.tail != "" {
+				offset = headPage.offset + 1
 			}
+			continue
+		}
+		if !incomplete && expected != "" && size == 1 {
+			// A one-row page verifies the cursor by itself. Persist the next
+			// offset even if this request used the last available page.
+			offset++
+			*c.cursor() = feedCursor{offset: offset}
+			expected = ""
+			continue
+		}
+		if !incomplete && len(releases) == 0 {
 			return finish()
 		}
-		if head == "" {
-			head = releases[0].ID
-		}
-		if expectedTail != "" {
-			found := false
-			for _, r := range releases {
-				if r.ID == expectedTail {
-					found = true
-					break
-				}
-			}
-			if !found {
-				offset = size
-				expectedTail = ""
-				resumed = true
-				// Lost boundary: rescan instead of silently skipping history.
-				continue
-			}
-		}
-		expectedTail = ""
-		headIndex := -1
-		reachedTarget := false
+
 		oldPage := true
-		// A gap is closed once a page holds only releases from a day before
-		// the previous sync, even if its head release was since deleted.
-		pastGap := target != bootstrapTarget && old.synced > 0
+		// A page entirely older than the previous sync can close a gap
+		// whose target was deleted. Finish a pending historical walk first.
+		pastGap := c.target != bootstrapTarget && c.synced > 0
 		for i := range releases {
-			releases[i].Info = releaseparse.Parse(releases[i].Name)
-			if releases[i].ID == old.head {
-				headIndex = i
+			r := &releases[i]
+			r.Info = releaseparse.Parse(r.Name)
+			if !r.PubDate.IsZero() && (c.oldest == 0 || r.PubDate.Unix() < c.oldest) {
+				c.oldest = r.PubDate.Unix()
 			}
-			if target != "" && releases[i].ID == target {
-				reachedTarget = true
-			}
-			if !releases[i].PubDate.IsZero() && (c.oldest == 0 || releases[i].PubDate.Unix() < c.oldest) {
-				c.oldest = releases[i].PubDate.Unix()
-			}
-			if releases[i].PubDate.IsZero() || releases[i].PubDate.After(s.now().Add(-time.Duration(max(60, s.cfg().Availability.EffectiveMovieEvidenceDays())+1)*24*time.Hour)) {
+			if r.PubDate.IsZero() || r.PubDate.After(s.now().Add(-time.Duration(max(60, s.cfg().Availability.EffectiveMovieEvidenceDays())+1)*24*time.Hour)) {
 				oldPage = false
 			}
-			if releases[i].PubDate.IsZero() || releases[i].PubDate.After(time.Unix(old.synced, 0).Add(-24*time.Hour)) {
+			if r.PubDate.IsZero() || r.PubDate.After(time.Unix(c.synced, 0).Add(-24*time.Hour)) {
 				pastGap = false
 			}
 		}
@@ -202,68 +249,82 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 		if e = s.retainFeed(ctx, f, eligible); e != nil {
 			return e
 		}
-		var matched map[string][]core.Title
 		if len(eligible) > 0 {
-			matched, e = s.d.Catalog.ReleaseMatches(ctx, eligible)
+			matched, e := s.d.Catalog.ReleaseMatches(ctx, eligible)
 			if e != nil {
 				return e
 			}
-		}
-		for _, r := range eligible {
-			for _, t := range matched[r.ID] {
-				if e = s.remember(ctx, f, t, r, policy); e != nil {
-					return e
+			for i, r := range eligible {
+				for _, t := range matched[i] {
+					if e = s.remember(ctx, f, t, r, policy); e != nil {
+						return e
+					}
+					matches = append(matches, feedMatch{release: r.ID, title: t.Key})
 				}
-				count++
 			}
 		}
-		// A first sync without catch-up starts at the head: history is not
-		// needed, a title is searched once when it enters the window. A
-		// single-page feed cannot page back.
-		if reachedTarget || len(releases) < size || oldPage || (page > 0 && pastGap) || (old.head == "" && target == "") || f.SinglePage {
+		if incomplete {
+			// Retain useful rows and matches while keeping the last saved
+			// boundaries. A partial response cannot verify or reset a cursor.
+			return s.saveCheckpoint(parent, f, saved, safeReason(core.ErrSourceUnavailable), matches, false)
+		}
+
+		end := offset + len(releases)
+		tail := feedCursor{tail: releases[len(releases)-1].ID, offset: end - 1}
+		if atHead {
+			headPage = tail
+			previous := c.head
+			c.head = releases[0].ID
+			if previous != "" {
+				switch i := feedIndex(releases, previous); {
+				case i >= 0:
+					if c.target == "" {
+						return finish()
+					}
+					c.cursor().offset += i
+				case c.target == "":
+					c.target = previous
+				case c.bridge == "" && c.feedCursor != (feedCursor{}):
+					c.bridge = previous
+				default:
+					// Another burst arrived during the front walk. Read
+					// through to the original bridge from this new head.
+					*c.cursor() = feedCursor{}
+				}
+			}
+		}
+		if feedIndex(releases, c.target) >= 0 || len(releases) < size || oldPage ||
+			(offset > 0 && pastGap) || (initial && c.target == "") || f.SinglePage {
 			return finish()
 		}
-		if headIndex >= 0 {
-			foundHead = true
-			canCheckpoint = true
-			if target == "" {
-				return finish()
-			}
-			if !resumed && old.tail != "" {
-				shifted := old.offset + offset + headIndex
-				// The entire current page is already observed. Resume only beyond it.
-				if shifted >= offset+len(releases) {
-					keptOldest, keptStarted := c.oldest, c.started
-					c = feedCheckpoint{head: head, target: target, offset: shifted, tail: old.tail, oldest: keptOldest, started: keptStarted}
-					// New posts can shift offsets between the head and this
-					// request. Re-read a bounded overlap and find the exact
-					// saved ID anywhere in it, rather than requiring index 0.
-					offset = max(offset+len(releases)-1, shifted-50)
-					expectedTail = old.tail
-					resumed = true
-					continue
-				}
-			}
+		rejoined := false
+		if i := feedIndex(releases, c.bridge); i >= 0 {
+			c.offset += offset + i
+			c.bridge, c.front = "", feedCursor{}
+			rejoined = true
 		}
-		if foundHead || old.target == "" {
-			canCheckpoint = true
-			c.head = head
-			c.target = target
-			if c.target == "" {
-				c.target = old.head
-			}
-			c.offset = offset + len(releases) - 1
-			c.tail = releases[len(releases)-1].ID
+		if (atHead || rejoined) && c.cursor().offset >= end {
+			resume(end - 1)
+			continue
 		}
-		offset += len(releases)
-	}
-	if c.target == "" {
-		c.target = bootstrapTarget
+		*c.cursor() = tail
+		offset, expected = end, ""
 	}
 	if c.started == 0 {
 		c.started = s.now().Unix()
 	}
-	return s.saveCheckpoint(parent, f, c, "Catching up on recent releases; progress is saved and fresh arrivals are polled first", count, false)
+	return save(feedCatchingUp, false)
+}
+
+func feedIndex(releases []core.Release, id string) int {
+	if id != "" {
+		for i, r := range releases {
+			if r.ID == id {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // Pagination always counts the raw page, including excluded categories. A page

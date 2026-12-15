@@ -33,6 +33,9 @@ func (g *Grants) IssueOriginWebCode(ctx context.Context, viewerID int64, surface
 	return g.issueWebCode(ctx, viewerID, surface, origin)
 }
 func (g *Grants) issueWebCode(ctx context.Context, viewerID int64, surface, origin string) (string, error) {
+	if err := g.RecheckSignIn(ctx, viewerID); err != nil {
+		return "", err
+	}
 	if _, err := g.viewers.ActiveUser(ctx, viewerID); err != nil {
 		return "", err
 	}

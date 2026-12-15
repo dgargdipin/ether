@@ -119,7 +119,10 @@ func TestLocalTrailersAndFeaturesFollowAuthorizedExtras(t *testing.T) {
 		name  string
 		front frontend.Frontend
 	}{{"jellyfin", Jellyfin{MachineID: "test"}}, {"emby", Emby{MachineID: "test"}}} {
-		inst, err := tc.front.Mount(context.Background(), frontend.Host{Identity: identity, Experience: experience, ExtraStreams: streams, Cinema: cinemaCatalog{clips: []frontend.Extra{{Key: core.ExtraKey(4), ParentKey: movie, Title: "Preview", Kind: "trailer"}}}})
+		inst, err := tc.front.Mount(context.Background(), frontend.Host{Identity: identity, Experience: experience, ExtraStreams: streams, Cinema: cinemaCatalog{clips: []frontend.Extra{
+			{Key: core.ExtraKey(4), ParentKey: movie, Title: "Preview", Kind: "trailer"},
+			{Key: core.ExtraKey(6), ParentKey: core.MovieKey(10), Title: "Another film", Kind: "trailer"},
+		}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -137,7 +140,7 @@ func TestLocalTrailersAndFeaturesFollowAuthorizedExtras(t *testing.T) {
 			t.Fatalf("%s features %d %s", tc.name, features.Code, features.Body.String())
 		}
 		intros := callExtras(inst, prefix+"/Intros")
-		if intros.Code != 200 || !strings.Contains(intros.Body.String(), "Preview") || !strings.Contains(intros.Body.String(), `"TotalRecordCount":1`) {
+		if intros.Code != 200 || strings.Contains(intros.Body.String(), "Preview") || !strings.Contains(intros.Body.String(), "Another film") || !strings.Contains(intros.Body.String(), `"TotalRecordCount":1`) {
 			t.Fatalf("%s intros %d %s", tc.name, intros.Code, intros.Body.String())
 		}
 		hidden := callExtras(inst, strings.Replace(prefix, ids.RatingKeyGUID(movie), ids.RatingKeyGUID(core.MovieKey(3)), 1)+"/LocalTrailers")
@@ -279,7 +282,7 @@ func TestExtraStreamRefusesPrivateTargetsAndHiddenParents(t *testing.T) {
 	r.Header.Set("X-Emby-Token", "valid")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusServiceUnavailable || streams.opens != 1 || strings.Contains(w.Body.String(), "127.0.0.1") || strings.Contains(w.Body.String(), "secret") {
+	if w.Code != http.StatusNotFound || streams.opens != 1 || strings.Contains(w.Body.String(), "127.0.0.1") || strings.Contains(w.Body.String(), "secret") {
 		t.Fatalf("private trailer %d opens %d %s", w.Code, streams.opens, w.Body.String())
 	}
 	streams.opens = 0

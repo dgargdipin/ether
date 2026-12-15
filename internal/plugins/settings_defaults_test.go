@@ -6,8 +6,12 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestSettingsDefaultsPreserveExplicitValuesAndExcludeSecrets(t *testing.T) {
@@ -186,4 +190,61 @@ type failingSettingsSealer struct{ config.FieldSealer }
 
 func (failingSettingsSealer) SealField(string, ...string) (string, error) {
 	return "", errTestSettingsSeal
+}
+
+func TestRuntimeSettingsCacheAcrossNodes(t *testing.T) {
+	ctx := context.Background()
+	reads, stats := store.WithQueryStats(ctx)
+	hub := clusterbus.NewHub()
+	db := store.OpenTest(t)
+	first, err := New(Deps{DB: db, Bus: hub.Node("first")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	second, err := New(Deps{DB: db, Bus: hub.Node("second"), Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsubscribe := second.SubscribeInvalidations()
+	defer unsubscribe()
+
+	write := func(value string) {
+		t.Helper()
+		row := settingsRow{Settings: map[string]any{"nested": map[string]any{"value": value}}}
+		if err := first.store.putSettings(ctx, "test", row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(want string) {
+		t.Helper()
+		row, err := second.store.requestSettings(reads, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested, _ := row.Settings["nested"].(map[string]any)
+		if nested["value"] != want {
+			t.Fatalf("settings = %v, want %s", row.Settings, want)
+		}
+		nested["value"] = "caller mutation"
+	}
+
+	write("initial")
+	for range 20 {
+		read("initial")
+	}
+	if stats.Queries() > 2 {
+		t.Fatalf("settings reads exceeded query ceiling: %d", stats.Queries())
+	}
+	write("saved on another node")
+	read("saved on another node")
+	hub.Kill("second")
+	write("saved during disconnect")
+	hub.Node("second")
+	hub.Resync("second")
+	read("saved during disconnect")
+	hub.Kill("second")
+	write("saved without notification")
+	now = now.Add(second.store.settingsCacheTTL)
+	read("saved without notification")
 }

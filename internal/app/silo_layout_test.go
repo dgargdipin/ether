@@ -182,6 +182,7 @@ func TestSiloRowVisibilityRoundTrip(t *testing.T) {
 	// the same page. A previously cached Silo section read must update.
 	request("GET", "/api/v2/home/sections", "", 200)
 	page, _ := a.personalize.Page(ctx, core.PageHome)
+	page.ListOrder = true
 	page.Rows = []core.Row{{ID: "rrecent01", Name: "New in {library}", Source: core.RowSource{Kind: "recently-added"},
 		Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}}}}
 	page.Variants = []core.PageVariant{{Viewer: viewer.ID, Rows: []core.RowOverride{{Row: "rrecent01",

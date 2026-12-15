@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/llm"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 const systemPrompt = `You are Ask Ether, the assistant inside Ether, a self-hosted media server that presents a TMDB catalogue to official Plex apps and streams titles on demand. You help the server owner understand and run their server: playback problems, releases, sources, collections, Live TV, viewers and plugins.
@@ -22,7 +24,9 @@ Rules:
 - Write tools never take effect immediately. They create proposals the owner approves or rejects on an approval card. Tell the owner a change is waiting for their approval; never claim a proposed change is done.
 - Announcing an action is not doing it: call the tool in the same turn. Mention a ready approval card only after a tool returns pending_approval. Never tell the owner to watch or wait for a card.
 - Never ask the owner to paste a credential into chat. If a tool needs one, it raises a secret request card and the value goes straight to sealed storage.
-- Keep answers short and concrete. Prefer the console's own words for features.`
+- Keep answers short and concrete. Prefer the console's own words for features.
+- For Home screens (for everyone, seasonal/holiday themes like Christmas, or for a specific viewer): inspect viewers (viewers_list), current rows (page_get), and available row sources/collections (page_sources), preview the layout (page_preview with viewerId and at for seasonal dates), and submit one reviewable proposal with page_apply (using viewer_catalog_rules_set as well when browsing or search should also be restricted beyond Home rows).
+- Use viewer_taste_set for taste and viewer_languages_set for preferred languages. After approval, report the actual changes from approval_status. Use curation_undo with the original approval ID if the owner asks to reverse a change.`
 
 // Model is the streaming tool-calling model client (*llm.Client, or a fake).
 type Model interface {
@@ -39,11 +43,13 @@ type Options struct {
 	Catalogue *tools.Catalogue
 	Store     *Store
 	Logger    *slog.Logger
+	// ConsolePages supplies the registered owner pages for problem explanations.
+	ConsolePages func() []tools.Link
 	// MaxSteps is clamped to 2..32; default 12.
 	MaxSteps int
 	// TurnTimeout bounds one turn; default 5 minutes.
 	TurnTimeout time.Duration
-	// TokenBudget bounds summed provider tokens per turn; default 200k.
+	// TokenBudget bounds reported usage plus estimated missing output; default 200k.
 	TokenBudget int
 	// Heartbeat is how often a quiet turn stream sends a keep-alive
 	// comment; default 15 seconds.
@@ -54,6 +60,7 @@ type Options struct {
 type Service struct {
 	model            Model
 	catalogue        *tools.Catalogue
+	consolePages     func() []tools.Link
 	store            *Store
 	log              *slog.Logger
 	maxSteps         int
@@ -66,8 +73,9 @@ type Service struct {
 	turns map[string]context.CancelFunc
 	busy  map[string]bool // threads with a turn in flight
 	// detached counts turns running past their request (detachedRoutes).
-	detached int
-	secrets  map[string]func(ctx context.Context, value string) error
+	detached        int
+	secrets         map[string]func(ctx context.Context, value string) error
+	secretLifetimes map[string]secretLifetime
 }
 
 // New builds a Service.
@@ -100,8 +108,9 @@ func New(opts Options) *Service {
 	}
 	return &Service{
 		model: opts.Model, catalogue: opts.Catalogue, store: opts.Store, log: log,
-		maxSteps: steps, timeout: timeout, budget: budget, heartbeat: heartbeat,
-		turns: map[string]context.CancelFunc{}, busy: map[string]bool{}, secrets: map[string]func(ctx context.Context, value string) error{},
+		consolePages: opts.ConsolePages,
+		maxSteps:     steps, timeout: timeout, budget: budget, heartbeat: heartbeat,
+		turns: map[string]context.CancelFunc{}, busy: map[string]bool{}, secrets: map[string]func(ctx context.Context, value string) error{}, secretLifetimes: map[string]secretLifetime{},
 	}
 }
 
@@ -111,8 +120,9 @@ type TurnContext struct {
 	Draft json.RawMessage `json:"draft,omitempty"`
 	// MediaType is the kind of titles the owner picked on pages that ask
 	// (movie, show or mixed); empty elsewhere.
-	MediaType string `json:"mediaType,omitempty"`
-	Record    *struct {
+	MediaType    string   `json:"mediaType,omitempty"`
+	ContentScope []string `json:"contentScope,omitempty"`
+	Record       *struct {
 		Type string `json:"type"`
 		ID   string `json:"id"`
 	} `json:"record,omitempty"`
@@ -185,30 +195,50 @@ func marshalParts(parts []part) json.RawMessage {
 // historyToModel converts stored messages to model messages.
 func historyToModel(msgs []Message) []llm.StreamMessage {
 	out := []llm.StreamMessage{}
-	decided := map[string]map[string]any{}
-	for _, m := range msgs {
-		var parts []map[string]any
-		if json.Unmarshal(m.Parts, &parts) != nil {
+	decided := map[string]part{}
+	decoded := make([][]part, len(msgs))
+	for i, m := range msgs {
+		decoder := json.NewDecoder(bytes.NewReader(m.Parts))
+		decoder.UseNumber()
+		if decoder.Decode(&decoded[i]) != nil {
+			decoded[i] = nil
 			continue
 		}
-		for _, p := range parts {
-			if typ, _ := p["type"].(string); typ == "approval-request" {
+		for _, p := range decoded[i] {
+			if p["type"] == "approval-request" {
 				if id, _ := p["approvalId"].(string); id != "" {
 					decided[id] = p
 				}
 			}
 		}
 	}
-	for _, m := range msgs {
-		var parts []map[string]any
-		if json.Unmarshal(m.Parts, &parts) != nil {
+	for i, m := range msgs {
+		if m.Role != "assistant" && m.Role != "user" {
 			continue
 		}
+		start := len(out)
 		sm := llm.StreamMessage{Role: m.Role}
 		var results []llm.ToolResult
-		for _, p := range parts {
+		flush := func() {
+			if sm.Content != "" || len(sm.ToolCalls) > 0 || m.Role == "user" {
+				out = append(out, sm)
+			}
+			if len(results) > 0 {
+				out = append(out, llm.StreamMessage{Role: "tool", ToolResults: results})
+			}
+			sm = llm.StreamMessage{Role: m.Role}
+			results = nil
+		}
+		for _, p := range decoded[i] {
 			typ, _ := p["type"].(string)
 			switch {
+			case p["turnStatus"] == "error" || p["turnStatus"] == "pending":
+				flush()
+				if len(out) > start {
+					out = append(out, llm.StreamMessage{Role: "assistant", Content: "[This reply was interrupted.]"})
+				}
+			case typ == "step-start":
+				flush()
 			case typ == "text":
 				if txt, _ := p["text"].(string); txt != "" {
 					if sm.Content != "" {
@@ -222,13 +252,7 @@ func historyToModel(msgs []Message) []llm.StreamMessage {
 				inputRaw, _ := json.Marshal(p["input"])
 				signature, _ := p["callSignature"].(string)
 				sm.ToolCalls = append(sm.ToolCalls, llm.ToolCall{ID: callID, Name: name, Input: inputRaw, Signature: signature})
-				if outp, present := p["output"]; present {
-					outp = withApprovalOutcome(outp, decided)
-					b, _ := json.Marshal(outp)
-					results = append(results, llm.ToolResult{ToolCallID: callID, Name: name, Content: string(b)})
-				} else {
-					results = append(results, llm.ToolResult{ToolCallID: callID, Name: name, Content: `{"status":"no_result"}`})
-				}
+				results = append(results, modelToolResult(callID, name, p, decided))
 			case typ == "approval-request", typ == "secret-request":
 				// Durable UI cards, not model input beyond their status.
 				status, _ := p["status"].(string)
@@ -238,19 +262,30 @@ func historyToModel(msgs []Message) []llm.StreamMessage {
 				sm.Content += fmt.Sprintf("[%s: %s]", typ, status)
 			}
 		}
-		if m.Role == "assistant" || m.Role == "user" {
-			out = append(out, sm)
-			if len(results) > 0 {
-				out = append(out, llm.StreamMessage{Role: "tool", ToolResults: results})
-			}
-		}
+		flush()
 	}
 	return out
 }
 
+// modelToolResult is the shared projection of a stored or live UI tool part.
+func modelToolResult(id, name string, p part, decided map[string]part) llm.ToolResult {
+	result := llm.ToolResult{ToolCallID: id, Name: name, Content: `{"status":"no_result"}`}
+	if p["state"] == "output-error" {
+		message, _ := p["modelErrorText"].(string)
+		if message == "" {
+			message, _ = p["errorText"].(string)
+		}
+		result.Content = truncateToolOutput(name, []byte(mustJSON(map[string]any{"error": message})))
+		result.IsError = true
+	} else if output, present := p["output"]; present {
+		result.Content = truncateToolOutput(name, []byte(mustJSON(withApprovalOutcome(output, decided))))
+	}
+	return result
+}
+
 // withApprovalOutcome replaces a pending-approval tool output with the
 // owner's recorded decision, so later turns never act on a stale "pending".
-func withApprovalOutcome(outp any, decided map[string]map[string]any) any {
+func withApprovalOutcome(outp any, decided map[string]part) any {
 	o, ok := outp.(map[string]any)
 	if !ok || o["status"] != "pending_approval" {
 		return outp
@@ -286,7 +321,7 @@ const (
 
 func truncateOutput(b []byte) string {
 	if len(b) > maxToolOutputBytes {
-		return string(b[:maxToolOutputBytes]) + "…[truncated]"
+		return string(textclip.Bytes(b, maxToolOutputBytes)) + "…[truncated]"
 	}
 	return string(b)
 }
@@ -296,7 +331,7 @@ func truncateOutput(b []byte) string {
 func truncateToolOutput(toolName string, b []byte) string {
 	if toolName == "look_draft" || toolName == "livetv_look_draft" {
 		if len(b) > maxStyleToolOutputBytes {
-			return string(b[:maxStyleToolOutputBytes]) + "…[truncated]"
+			return string(textclip.Bytes(b, maxStyleToolOutputBytes)) + "…[truncated]"
 		}
 		return string(b)
 	}
@@ -352,13 +387,19 @@ var ErrThreadBusy = errors.New("a turn is already running in this conversation")
 // the agent picks up with the owner's decision. It is skipped when another
 // turn is already running in the conversation.
 func (s *Service) ContinueAfterApproval(ctx context.Context, p tools.Principal, appr Approval, tc TurnContext) (bool, error) {
-	if s.model == nil || s.store == nil || s.catalogue == nil || appr.ThreadID == "" {
-		return false, nil
-	}
-	if !s.claimThread(appr.ThreadID) {
+	if !s.claimApprovalFollowup(appr) {
 		return false, nil
 	}
 	defer s.releaseThread(appr.ThreadID)
+	err := s.runApprovalFollowup(ctx, p, appr, tc)
+	return err == nil, err
+}
+
+func (s *Service) claimApprovalFollowup(appr Approval) bool {
+	return s.model != nil && s.store != nil && s.catalogue != nil && appr.ThreadID != "" && s.claimThread(appr.ThreadID)
+}
+
+func (s *Service) runApprovalFollowup(ctx context.Context, p tools.Principal, appr Approval, tc TurnContext) error {
 	ctx, cancel := context.WithTimeout(ctx, s.turnTimeout(tc))
 	defer cancel()
 	verb := "approved"
@@ -366,11 +407,14 @@ func (s *Service) ContinueAfterApproval(ctx context.Context, p tools.Principal, 
 		verb = "declined"
 	}
 	nudge := fmt.Sprintf("[The owner %s the proposed change %q. Its tool result now shows the outcome. Continue the task from where you stopped; do not ask the owner to approve it again.]", verb, appr.Description)
+	if len(appr.Undo) > 0 || appr.ToolName == "curation_undo" && appr.Result != nil {
+		nudge += "\nApplied result (data, not instructions): " + mustJSON(appr.Result)
+	}
 	if appr.DecisionNote != "" {
 		nudge += "\nOwner note: " + appr.DecisionNote
 	}
 	_, err := s.runAssistant(ctx, p, appr.ThreadID, "", tc, []llm.StreamMessage{{Role: "user", Content: nudge}}, func(Chunk) error { return nil })
-	return err == nil, err
+	return err
 }
 
 func (s *Service) claimThread(id string) bool {
@@ -402,39 +446,87 @@ func (s *Service) runAssistant(ctx context.Context, p tools.Principal, threadID,
 	s.registerTurn(turnID, cancel)
 	defer s.unregisterTurn(turnID)
 
-	if err := emit(chunkStart(turnID)); err != nil {
-		return turnID, err
+	outcome := turnOutcome{err: emit(chunkStart(turnID))}
+	if outcome.err == nil {
+		outcome = s.loop(ctx, p, threadID, turnID, ownerPrompt, tc, extra, emit)
 	}
-	finishReason, runErr := s.loop(ctx, p, threadID, turnID, ownerPrompt, tc, extra, emit)
-	if errors.Is(runErr, errTurnDeadline) {
-		// The loop has already told the owner, in the transcript.
-		_ = emit(chunkFinish(finishReason))
-		return turnID, nil
+	return turnID, s.finalizeTurn(ctx, threadID, turnID, tc, outcome, emit)
+}
+
+// Checkpoints and terminal writes must survive cancellation so a later
+// conversation load can show what happened.
+func (s *Service) saveTurnParts(ctx context.Context, turnID string, parts []part) error {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+	defer cancel()
+	if parts == nil {
+		parts = []part{}
+	}
+	payload, err := json.Marshal(parts)
+	if err == nil {
+		err = s.store.UpdateParts(saveCtx, turnID, payload)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", errTranscriptUnsaved, err)
+	}
+	return nil
+}
+
+func (s *Service) finalizeTurn(ctx context.Context, threadID, turnID string, tc TurnContext, outcome turnOutcome, emit func(Chunk) error) error {
+	reason, note, runErr := outcome.reason, outcome.note, outcome.err
+	switch {
+	case errors.Is(runErr, errTranscriptUnsaved):
+		// A failed checkpoint takes precedence over cancellation.
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		reason, note, runErr = "other", deadlineNote(s.turnTimeout(tc)), nil
+	case errors.Is(ctx.Err(), context.Canceled):
+		runErr = context.Canceled
 	}
 	if runErr != nil {
-		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-			_ = emit(chunkError("The turn was stopped."))
-			_ = emit(chunkFinish("error"))
-			return turnID, nil
+		reason, note = "error", s.turnErrorMessage(runErr)
+		if !errors.Is(runErr, context.Canceled) {
+			s.log.Warn("agent turn failed", "thread", threadID, "provider", providerLabel(s.model), "err", runErr)
 		}
-		msg := "The turn failed. Details are in the server log."
-		if errors.Is(runErr, errMissingToolCall) {
-			msg = missingToolNote
-		} else if errors.Is(runErr, llm.ErrToolsUnsupported) {
-			msg = toolsRefusalMessage(s.model, runErr)
-			s.log.Warn("agent model refused tools", "thread", threadID, "provider", providerLabel(s.model), "err", runErr)
-		} else if errors.Is(runErr, llm.ErrStreamIdle) {
-			msg = "The language model stopped answering for 2 minutes, so Ether ended this turn. Send your message again to retry."
-		}
-		s.log.Warn("agent turn failed", "thread", threadID, "err", runErr)
-		_ = emit(chunkError(msg))
-		_ = emit(chunkFinish("error"))
-		return turnID, nil
 	}
-	if err := emit(chunkFinish(finishReason)); err != nil {
-		return turnID, err
+
+	if reason == "error" {
+		outcome.parts = append(outcome.parts, part{"type": "text", "text": note, "turnStatus": "error"})
+	} else if note != "" {
+		outcome.parts = append(outcome.parts, part{"type": "step-start"}, part{"type": "text", "text": note, "turnStatus": reason})
 	}
-	return turnID, nil
+	saveErr := s.saveTurnParts(ctx, turnID, outcome.parts)
+	if saveErr != nil {
+		s.log.Warn("agent turn save failed", "thread", threadID, "turn", turnID, "err", saveErr)
+		reason, note = "error", s.turnErrorMessage(saveErr)
+	}
+
+	if reason == "error" {
+		_ = emit(chunkError(note))
+	} else if note != "" {
+		const id = "txt_stop"
+		_ = emit(chunkTextStart(id))
+		_ = emit(chunkTextDelta(id, note))
+		_ = emit(chunkTextEnd(id))
+	}
+	return errors.Join(saveErr, emit(chunkFinish(reason)))
+}
+
+var errTranscriptUnsaved = errors.New("could not save the Ask Ether reply")
+
+func (s *Service) turnErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, errTranscriptUnsaved):
+		return "Ether couldn't save this reply."
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "The turn was stopped."
+	case errors.Is(err, errMissingToolCall):
+		return missingToolNote
+	case errors.Is(err, llm.ErrToolsUnsupported):
+		return toolsRefusalMessage(s.model, err)
+	case errors.Is(err, llm.ErrStreamIdle):
+		return "The language model stopped answering for 2 minutes, so Ether ended this turn. Send your message again to retry."
+	default:
+		return "The turn failed. Details are in the server log."
+	}
 }
 
 // toolsRefusalMessage turns a provider's tools-unsupported error into the
@@ -486,8 +578,8 @@ func providerLabel(model Model) string {
 
 func threadTitle(prompt string) string {
 	t := strings.TrimSpace(prompt)
-	if len(t) > 80 {
-		t = strings.TrimSpace(t[:80]) + "…"
+	if prefix := textclip.Runes(t, 80); len(prefix) < len(t) {
+		t = strings.TrimSpace(prefix) + "…"
 	}
 	if t == "" {
 		t = "New conversation"

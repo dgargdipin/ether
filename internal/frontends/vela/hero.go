@@ -2,11 +2,11 @@ package vela
 
 import (
 	"maps"
-	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
+
+type heroBackdropsKey struct{}
 
 // heroSource is an internal sidecar, never a client-supplied or wire row name.
 type heroSource struct {
@@ -16,6 +16,7 @@ type heroSource struct {
 	hero           bool
 	previewDefault bool
 	previewPolicy  *bool
+	backdrops      map[string]object
 }
 
 type heroCandidate struct {
@@ -23,52 +24,6 @@ type heroCandidate struct {
 	personal, pinned, playable, ownerHero bool
 }
 
-// filterHeroRows applies an edited banner collection to the titles from the
-// visit. The original rows and their row and entry receipts stay intact.
-func filterHeroRows(rows []object, filter func([]frontend.RatingKey) []frontend.RatingKey) []object {
-	if filter == nil {
-		return rows
-	}
-	key := func(entry object) frontend.RatingKey {
-		title, _ := entry["title"].(object)
-		id, _ := title["id"].(string)
-		k, _ := ids.ParseRatingKeyGUID(id)
-		return k
-	}
-	var keys []frontend.RatingKey
-	seen := map[frontend.RatingKey]bool{}
-	for _, row := range rows {
-		entries, _ := row["items"].([]object)
-		for _, entry := range entries {
-			if k := key(entry); k != 0 && !seen[k] {
-				seen[k] = true
-				keys = append(keys, k)
-			}
-		}
-	}
-	allowed := map[frontend.RatingKey]bool{}
-	for _, k := range filter(keys) {
-		allowed[k] = true
-	}
-	out := make([]object, 0, len(rows))
-	for _, row := range rows {
-		filtered := maps.Clone(row)
-		var kept []object
-		entries, _ := row["items"].([]object)
-		for _, entry := range entries {
-			if allowed[key(entry)] {
-				kept = append(kept, entry)
-			}
-		}
-		filtered["items"] = kept
-		out = append(out, filtered)
-	}
-	return out
-}
-
-// heroesFromRows consumes the already-ranked, policy-checked visit. It does
-// no catalogue hydration, trailer discovery, or new ranking work. Source order
-// is the ranker's order, including the owner's Home Designer placements.
 func heroesFromRows(rows []object, provenance ...map[string]heroSource) []object {
 	candidates := []heroCandidate{}
 	for _, row := range rows {
@@ -140,6 +95,11 @@ func pickHeroes(candidates []heroCandidate) []object {
 	return heroes
 }
 
+func heroBackdropImage(image frontend.Image) bool {
+	return image.Kind == frontend.ImageBackdrop && image.Path != "" &&
+		(image.Width <= 0 || image.Height <= 0 || image.Width > image.Height)
+}
+
 // The backdrop kind is a host assertion about real source art, independent of
 // lazy pixel metadata. Reject a known non-landscape image; unknown dimensions
 // stay unknown and never trigger an image download on bootstrap.
@@ -186,6 +146,20 @@ func heroFromEntry(row, entry object, source heroSource) (heroCandidate, bool) {
 	receipt, _ := entry["receiptToken"].(string)
 	if !ok || entry["kind"] != "title" || receipt == "" {
 		return heroCandidate{}, false
+	}
+	id, _ := title["id"].(string)
+	if backdrop := source.backdrops[id]; backdrop != nil {
+		// The carousel gets the selected backdrop without changing shelf art.
+		images, _ := title["artwork"].([]object)
+		heroImages := make([]object, 0, len(images)+1)
+		heroImages = append(heroImages, backdrop)
+		for _, image := range images {
+			if image["kind"] != backdrop["kind"] || image["id"] != backdrop["id"] {
+				heroImages = append(heroImages, image)
+			}
+		}
+		title = maps.Clone(title)
+		title["artwork"] = heroImages
 	}
 	return heroFromTitle(row, title, receipt, source)
 }
@@ -260,57 +234,6 @@ func heroFromTitle(row, title object, receipt string, source heroSource) (heroCa
 	return heroCandidate{hero: hero, personal: personal, pinned: source.pinned, playable: playable, ownerHero: source.hero}, true
 }
 
-// heroFallback requests just the open slots through Experience, so selection,
-// owner layout, current viewer policy and receipts remain host-owned.
-func (i *instance) heroFallback(r *http.Request, viewer *frontend.Viewer, token string, heroes []object, sources map[string]heroSource) ([]object, error) {
-	excluded := make([]frontend.RatingKey, 0, len(heroes))
-	for _, hero := range heroes {
-		key, err := ids.ParseRatingKeyGUID(heroFamily(hero["title"].(object)))
-		if err != nil {
-			return nil, err
-		}
-		excluded = append(excluded, key)
-	}
-	rows, err := i.host.Experience.Rows(r.Context(), frontend.RowRequest{Viewer: viewer, Device: requestDevice(r), Placement: frontend.PlacementHome, Limit: 6 - len(heroes), HomeFallbackOnly: true, ExcludeItems: excluded})
-	if err != nil {
-		return nil, err
-	}
-	out := []object{}
-	for _, row := range rows {
-		titles := []frontend.Title{}
-		for _, entry := range row.Entries {
-			if entry.Kind == frontend.RowEntryTitle && entry.Title != nil {
-				titles = append(titles, *entry.Title)
-			}
-		}
-		converted, err := i.titles(r, viewer, token, titles)
-		if err != nil {
-			if retryBootstrap(err) || r.Context().Err() != nil {
-				return nil, err
-			}
-			logDroppedHomeRow(r, row.ID, "hero render", err)
-			continue
-		}
-		byID := map[string]object{}
-		for _, title := range converted {
-			byID[title["id"].(string)] = title
-		}
-		entries := []object{}
-		for _, entry := range row.Entries {
-			if entry.Kind != frontend.RowEntryTitle || entry.Title == nil {
-				continue
-			}
-			title := byID[ids.RatingKeyGUID(entry.Title.Key)]
-			if title != nil && !rowTitleExcluded(title) {
-				entries = append(entries, object{"kind": "title", "title": title, "receiptToken": entry.Handle})
-			}
-		}
-		sources[row.ID] = heroSource{kind: row.Kind, pinned: row.Layout.Always, hero: row.Layout.Present.Layout == "hero", previewDefault: i.previewAvailable(), previewPolicy: row.Layout.PreviewOnFocusPolicy}
-		out = append(out, object{"id": row.ID, "purpose": row.Purpose, "previewOnFocus": row.PreviewOnFocus, "items": entries, "continuation": "exhausted"})
-	}
-	return out, nil
-}
-
 // PreviewHero carries the title and the row that supplied it for the console.
 type PreviewHero struct {
 	Title    frontend.Title
@@ -345,7 +268,7 @@ func PreviewHeroTitles(rows []frontend.Row, states map[frontend.RatingKey]fronte
 				continue
 			}
 			for _, art := range images[t.Key] {
-				if art.Kind != frontend.ImageBackdrop || art.Path == "" || art.Width > 0 && art.Height > 0 && art.Width <= art.Height {
+				if !heroBackdropImage(art) {
 					continue
 				}
 				wire := titleWire(t)

@@ -180,8 +180,17 @@ func TestNetworkLabRangeRecovery(t *testing.T) {
 // account/CDN pause, verify repeated reads make no new request, then advance the
 // policy clock and prove the same source downloads the whole file correctly.
 func TestNetworkLabRateLimitRecovery(t *testing.T) {
+	t.Run("429", func(t *testing.T) {
+		testNetworkLabRateLimitRecovery(t, config.DebridRealDebrid, http.StatusTooManyRequests)
+	})
+	t.Run("alldebrid-204", func(t *testing.T) {
+		testNetworkLabRateLimitRecovery(t, config.DebridAllDebrid, http.StatusNoContent)
+	})
+}
+
+func testNetworkLabRateLimitRecovery(t *testing.T, provider string, status int) {
 	const size = 16<<20 + 731
-	r := newEngineRig(t, size, -1)
+	r := newEngineRigWithProvider(t, size, -1, provider)
 	cfg := r.svc.Config()
 	cfg.ReadAheadChunks = -1
 	r.svc.UpdateConfig(cfg)
@@ -191,7 +200,7 @@ func TestNetworkLabRateLimitRecovery(t *testing.T) {
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if calls.Add(1) == 1 {
 			w.Header().Set("Retry-After", "60")
-			w.WriteHeader(http.StatusTooManyRequests)
+			w.WriteHeader(status)
 			return
 		}
 		r.media.serve(w, req)
@@ -201,7 +210,7 @@ func TestNetworkLabRateLimitRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.URL = cdn.URL + "/m/realdebrid-1"
+	p.URL = cdn.URL + "/m/" + p.Provider
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, p.Encode())
@@ -240,7 +249,7 @@ func TestNetworkLabRateLimitRecovery(t *testing.T) {
 	}
 	src.Close()
 	waitNoInflight(t, r.media)
-	networkLabLog(t, networkLabMetric{Scenario: "http_429_policy_clock_advanced_61s", Protocol: "debrid_http_range", Bytes: size, FirstByteMS: float64(first) / float64(time.Millisecond), CompleteMS: float64(time.Since(started)) / float64(time.Millisecond), SHA256: got, Requests: calls.Load()})
+	networkLabLog(t, networkLabMetric{Scenario: fmt.Sprintf("http_%d_policy_clock_advanced_61s", status), Protocol: "debrid_http_range", Bytes: size, FirstByteMS: float64(first) / float64(time.Millisecond), CompleteMS: float64(time.Since(started)) / float64(time.Millisecond), SHA256: got, Requests: calls.Load()})
 }
 
 // networkLabPacer shares one serialized receive budget across HTTP and NNTP

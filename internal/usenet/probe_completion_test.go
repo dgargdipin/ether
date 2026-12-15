@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -182,14 +183,14 @@ func TestFailedWarmDialPublishesCooldownAndReleaseTogether(t *testing.T) {
 			openConnectBackoff(p)
 			expireConnectBackoff(p)
 
-			sawProbe, gap := false, false
+			var sawProbe, gap atomic.Bool
 			p.brk.mu.Lock()
 			p.brk.now = func() time.Time {
 				now := time.Now()
 				if p.brk.networkProbe != 0 {
-					sawProbe = true
-				} else if sawProbe && !p.brk.blockedUntil().After(now) && !p.brk.authUntil.After(now) {
-					gap = true
+					sawProbe.Store(true)
+				} else if sawProbe.Load() && !p.brk.blockedUntil().After(now) && !p.brk.authUntil.After(now) {
+					gap.Store(true)
 				}
 				return now
 			}
@@ -217,7 +218,7 @@ func TestFailedWarmDialPublishesCooldownAndReleaseTogether(t *testing.T) {
 			p.maintainFloor()
 			waitWarmIdle(t, p)
 			p.brk.mu.Lock()
-			sawGap := gap
+			sawGap := gap.Load()
 			p.brk.mu.Unlock()
 			if sawGap {
 				t.Fatal("warm dial released the probe before recording its cooldown")
@@ -241,12 +242,12 @@ func TestFailedWarmDialPublishesCooldownAndReleaseTogether(t *testing.T) {
 }
 
 func TestStatManyProvesRecoveryWithOneCommand(t *testing.T) {
-	for _, limit := range []int32{defaultStatPipelineLimit, 1} {
+	for _, limit := range []int{defaultStatPipelineLimit, 1} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			s := nntptest.Start(t, nntptest.Options{})
 			addSeg(t, s, "present@x", []byte("present"))
 			p := newRecoveryTestPool(t, s)
-			p.statPipeLimit.Store(limit)
+			p.statLimiter.learned = limit
 			openConnectBackoff(p)
 			expireConnectBackoff(p)
 			s.SetFault(func(cmd, arg string) nntptest.Fault {

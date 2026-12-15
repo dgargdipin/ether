@@ -115,16 +115,18 @@ func TestDASHCopySessionLadderUnderCopyEnabled(t *testing.T) {
 // of configured ABR and whether the primary is copied or encoded.
 func TestDASHCodecFamilyAndPMSShape(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		hevc, encode, pms bool
-		wantLadder        bool
+		name                        string
+		hevc, encode, pms, original bool
+		wantLadder                  bool
 	}{
-		{"web-avc-copy", false, false, false, true},
-		{"web-avc-encode", false, true, false, true},
-		{"web-hevc-copy", true, false, false, false},
-		{"tv-avc-copy", false, false, true, false},
-		{"tv-avc-encode", false, true, true, false},
-		{"tv-hevc-copy", true, false, true, false},
+		{"web-avc-copy", false, false, false, false, true},
+		{"web-avc-encode", false, true, false, false, true},
+		{"web-hevc-copy", true, false, false, false, false},
+		{"web-original-copy", false, false, false, true, false},
+		{"web-original-encode", false, true, false, true, true},
+		{"tv-avc-copy", false, false, true, false, false},
+		{"tv-avc-encode", false, true, true, false, false},
+		{"tv-hevc-copy", true, false, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newTestManager(t, newFakeRunner(), config.Transcode{ABRLadder: true, ABRLadderUnderCopy: true})
@@ -136,6 +138,7 @@ func TestDASHCodecFamilyAndPMSShape(t *testing.T) {
 				req.Info.Streams[0].Codec = "hevc"
 			}
 			req.PMSDASH = tc.pms
+			req.DASHOriginalQuality = tc.original
 			s := startDASHSession(t, m, req)
 			if (len(s.rungs) > 1) != tc.wantLadder {
 				t.Fatalf("ladder=%+v, want ladder=%t", s.rungs, tc.wantLadder)

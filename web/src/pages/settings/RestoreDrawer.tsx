@@ -42,11 +42,13 @@ import {
   type StagedBackup,
 } from "../../lib/ops";
 
+import { BackupMediaWarning } from "./RestoreReport";
+
 /** What the owner chose to restore. */
 export type RestoreSource =
   | { kind: "snapshot"; name: string }
   | { kind: "upload"; file: File; password?: string }
-  | { kind: "undo"; report: RestoreReport };
+  | { kind: "undo"; restoredAt: string };
 
 type Stage =
   | { name: "password" }
@@ -107,11 +109,13 @@ function BackupCard({
 export function RestoreDrawer({
   source: requested,
   oneClick,
+  standalonePostgres = false,
   onClose,
 }: {
   source: RestoreSource | null;
   /** False on a cluster node: the drawer explains the guided procedure. */
   oneClick: boolean;
+  standalonePostgres?: boolean;
   onClose: () => void;
 }) {
   const open = requested !== null;
@@ -229,7 +233,7 @@ export function RestoreDrawer({
   const title = undo ? t("Undo the restore") : t("Restore a backup");
   const created =
     stage.name === "confirm" || stage.name === "guided"
-      ? (stage.staged?.created ?? (undo ? source.report.restoredAt : undefined))
+      ? (stage.staged?.created ?? (undo ? source.restoredAt : undefined))
       : undefined;
 
   let body: ReactNode;
@@ -321,7 +325,7 @@ export function RestoreDrawer({
       );
       break;
     case "guided":
-      body = <GuidedRestore staged={stage.staged} />;
+      body = <GuidedRestore staged={stage.staged} standalonePostgres={standalonePostgres} />;
       footer = (
         <div className="flex w-full justify-end">
           <Button onClick={close}>{t("Done")}</Button>
@@ -338,7 +342,7 @@ export function RestoreDrawer({
           {undo ? (
             <BackupCard
               title={t("Your data from before the restore")}
-              created={source.report.restoredAt}
+              created={source.restoredAt}
               icon={<RotateCcw size={18} />}
             />
           ) : (
@@ -349,6 +353,7 @@ export function RestoreDrawer({
               logical={stage.staged?.logical}
             />
           )}
+          {stage.staged ? <BackupMediaWarning {...stage.staged} /> : null}
           <section aria-labelledby="restore-what" className="space-y-3">
             <h3 id="restore-what" className="text-sm font-medium text-fg">
               {t("What happens")}
@@ -507,6 +512,7 @@ function ReportSummary({ report }: { report: RestoreReport }) {
               })
             : t("Your server now runs on the restored backup.")}
       </DoneHero>
+      <BackupMediaWarning {...report} />
       {integrity && !integrity.ok ? (
         <Alert variant="warning" role="alert">
           <AlertDescription>
@@ -527,8 +533,13 @@ function ReportSummary({ report }: { report: RestoreReport }) {
   );
 }
 
-/** A cluster node's restore: a shared database is replaced deliberately, cluster-wide. */
-function GuidedRestore({ staged }: { staged: StagedBackup }) {
+function GuidedRestore({
+  staged,
+  standalonePostgres,
+}: {
+  staged: StagedBackup;
+  standalonePostgres: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="space-y-5">
@@ -538,25 +549,52 @@ function GuidedRestore({ staged }: { staged: StagedBackup }) {
         size={staged.size}
         logical={staged.logical}
       />
-      <Alert variant="info">
-        <AlertTitle>{t("This server is part of a cluster")}</AlertTitle>
-        <AlertDescription>
-          {t(
-            "Every node shares one PostgreSQL database, so a restore replaces it for the whole cluster. To keep the cluster safe, Ether doesn't do this from one node. The backup is checked and ready; follow these steps.",
-          )}
-        </AlertDescription>
-      </Alert>
-      <ol className="list-decimal space-y-3 pl-5 text-sm text-fg-muted marker:text-fg-subtle">
-        <li>{t("Stop Ether on every node in the cluster.")}</li>
-        <li>{t("Create a new, empty PostgreSQL database.")}</li>
-        <li>
-          {tx(
-            "Start this node with ETHER_DATABASE_URL pointing to the empty database and ETHER_DATA_DIR set to {folder}. Ether imports the backup on its first start.",
-            { folder: <code className="break-all text-fg">{staged.path}</code> },
-          )}
-        </li>
-        <li>{t("Point the other nodes at the new database and start them.")}</li>
-      </ol>
+      <BackupMediaWarning {...staged} />
+      {standalonePostgres ? (
+        <div className="space-y-4 text-sm text-fg-muted">
+          <Alert variant="info">
+            <AlertTitle>{t("Choose where to restore")}</AlertTitle>
+            <AlertDescription>
+              {t("Keep this database while you check the restored copy.")}
+            </AlertDescription>
+          </Alert>
+          <p>
+            {t(
+              "For SQLite, restore the backup from Maintenance on a separate Ether installation that uses SQLite.",
+            )}
+          </p>
+          <p>
+            {tx(
+              "For PostgreSQL, start a separate Ether installation with ETHER_DATABASE_MODE set to standalone, ETHER_DATABASE_URL pointing to a new empty database, and ETHER_DATA_DIR set to a copy of {folder}.",
+              {
+                folder: <code className="break-all text-fg">{staged.path}</code>,
+              },
+            )}
+          </p>
+        </div>
+      ) : (
+        <>
+          <Alert variant="info">
+            <AlertTitle>{t("This server is part of a cluster")}</AlertTitle>
+            <AlertDescription>
+              {t(
+                "Every node shares one PostgreSQL database, so a restore replaces it for the whole cluster. To keep the cluster safe, Ether doesn't do this from one node. The backup is checked and ready; follow these steps.",
+              )}
+            </AlertDescription>
+          </Alert>
+          <ol className="list-decimal space-y-3 pl-5 text-sm text-fg-muted marker:text-fg-subtle">
+            <li>{t("Stop Ether on every node in the cluster.")}</li>
+            <li>{t("Create a new, empty PostgreSQL database.")}</li>
+            <li>
+              {tx(
+                "Start this node with ETHER_DATABASE_URL pointing to the empty database and ETHER_DATA_DIR set to {folder}. Ether imports the backup on its first start.",
+                { folder: <code className="break-all text-fg">{staged.path}</code> },
+              )}
+            </li>
+            <li>{t("Point the other nodes at the new database and start them.")}</li>
+          </ol>
+        </>
+      )}
       <Button
         variant="outline"
         size="sm"

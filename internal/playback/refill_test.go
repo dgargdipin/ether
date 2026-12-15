@@ -65,7 +65,8 @@ func TestRememberedDetailRefillTriggerAdmission(t *testing.T) {
 				h.m.SetConfig(cfg)
 				wantAdmitted = false
 			case "active":
-				h.prepare(friend, movieKey, "playing")
+				// The viewer's own playback holds a detail warm back.
+				h.prepare(owner, movieKey, "playing")
 				wantAdmitted = false
 			case "rate-limit":
 				h.m.mu.Lock()

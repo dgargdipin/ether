@@ -1,7 +1,6 @@
 package conform
 
 import (
-	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -24,10 +23,7 @@ func RedactSecrets(r Response, secrets ...string) Response {
 		}
 		r.Headers[k] = values
 	}
-	dec := json.NewDecoder(bytes.NewReader(r.Body))
-	dec.UseNumber()
-	var v any
-	if dec.Decode(&v) == nil {
+	if v, err := DecodeJSON(r.Body); err == nil {
 		var walk func(any) any
 		walk = func(v any) any {
 			switch x := v.(type) {

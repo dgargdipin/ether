@@ -44,6 +44,15 @@ func TestPagedEpisodeStickyGateSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	page, err = c.Browse(ctx, core.BrowseQuery{Filter: f, Limit: 10})
+	if err != nil || page.Total != 0 {
+		t.Fatalf("unverified episode visible: %+v %v", page, err)
+	}
+	x.s.Observe(ctx, &ep, x.release("ep1"))
+	f, err = x.s.PagingFilter(ctx, core.Filter{Type: core.TypeEpisode})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err = c.Browse(ctx, core.BrowseQuery{Filter: f, Limit: 10})
 	if err != nil || page.Total != 1 || page.Items[0].Key != ep.Key {
 		t.Fatalf("opened episode missing: %+v %v", page, err)
 	}

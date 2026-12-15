@@ -7,11 +7,42 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+const ArrPendingSource = "import:arr-pending"
+const arrRetryLifetime = 24 * time.Hour
+
+func init() {
+	store.RegisterAfter("vault_arr_retention", "vault")
+	store.Register("vault_arr_retention", 1, `
+CREATE INDEX vault_arr_pending_expiry ON vault_releases(last_used,key)
+ WHERE source='import:arr-pending' AND dead=0 AND owner_match=0;
+`)
+}
+
+// RetainArrStream promotes the payload in the transaction that publishes its
+// immutable stream descriptor. Retention survives removal of the history row.
+func RetainArrStream(ctx context.Context, tx *sql.Tx, k Key) error {
+	res, err := tx.ExecContext(ctx, `UPDATE vault_releases
+ SET source=CASE WHEN source='import:arr-pending' THEN 'import:arr' ELSE source END
+ WHERE key=? AND dead=0`, k)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return ErrNotFound
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO vault_aliases(indexer_id,release_id,key)
+ VALUES('import:arr',?,?) ON CONFLICT(indexer_id,release_id) DO UPDATE SET key=excluded.key`, string(k), k)
+	return err
+}
 
 func recordKey(r *Record) Key {
 	if r.Torrent != nil {
@@ -146,6 +177,10 @@ func first(a []int) int {
 	return 0
 }
 func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
+	return v.put(ctx, p, true)
+}
+
+func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, error) {
 	r := Record{Name: p.Release.Name, Kind: KindUsenet}
 	var size int64
 	segments := 0
@@ -166,8 +201,8 @@ func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
 			return "", e
 		}
 		r.NZB = d
+		size = d.TotalBytes()
 		for _, f := range d.Files {
-			size += f.Bytes()
 			segments += len(f.Segments)
 		}
 		if r.Name == "" {
@@ -205,18 +240,24 @@ func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
 	}
 	var written bool
 	var writtenLoc location
+	var checkedCap *quotaCap
 	var quotaUsed int64
 	var quotaCount int
 	titleKey := releaseparse.NormalizeTitle(info.Title)
 	year := info.Year
 	season, episode := first(info.Seasons), first(info.Episodes)
+	binding := p.Binding
+	if !p.OwnerMatch || binding == (TitleBinding{}) {
+		binding.IDs = p.Release.TitleIDs
+	}
+	binding.IDs.IMDB = strings.ToLower(strings.TrimSpace(binding.IDs.IMDB))
 	if p.OwnerMatch {
 		if norm := releaseparse.NormalizeTitle(p.TitleKey); norm != "" {
 			titleKey = norm
 		} else if trimmed := strings.ToLower(strings.TrimSpace(p.TitleKey)); trimmed != "" {
 			titleKey = trimmed
 		}
-		if p.Year > 0 {
+		if p.Year > 0 || p.Binding != (TitleBinding{}) {
 			year = p.Year
 		}
 		season, episode = p.Season, p.Episode
@@ -273,28 +314,49 @@ func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
 			written = true
 			writtenLoc = l
 			now := v.Now().Unix()
-			_, e = tx.ExecContext(ctx, `INSERT INTO vault_releases(key,name,kind,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info,owner_match) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET pack=excluded.pack,off=excluded.off,len=excluded.len,crc=excluded.crc,holders=excluded.holders,dead=0,owner_match=CASE WHEN excluded.owner_match=1 THEN 1 ELSE vault_releases.owner_match END`, k, r.Name, r.Kind, titleKey, p.Release.TitleIDs.TMDB, year, season, episode, size, segments, l.pack, l.off, l.length, l.crc, v.node(), source, now, now, flag(p.Private || p.Release.Private), p.ProfileFP, string(metadata), flag(p.OwnerMatch))
+			_, e = tx.ExecContext(ctx, `INSERT INTO vault_releases(key,name,kind,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info,tvdb,imdb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+				ON CONFLICT(key) DO UPDATE SET pack=excluded.pack,off=excluded.off,len=excluded.len,crc=excluded.crc,holders=excluded.holders,
+					size=CASE WHEN excluded.size>0 THEN excluded.size ELSE vault_releases.size END,
+					last_used=CASE WHEN vault_releases.dead<>0 THEN excluded.last_used ELSE vault_releases.last_used END`, k, r.Name, r.Kind, titleKey, binding.IDs.TMDB, year, season, episode, size, segments, l.pack, l.off, l.length, l.crc, v.node(), source, now, now, flag(p.Private || p.Release.Private), p.ProfileFP, string(metadata), binding.IDs.TVDB, binding.IDs.IMDB)
 			if e != nil {
 				return e
 			}
-			if r.Torrent != nil && len(r.Torrent.Files) > 0 && r.Layout == nil {
+			if r.Torrent != nil && r.Layout == nil {
 				var m []Member
 				for _, f := range r.Torrent.Files {
-					m = append(m, Member{Size: f.Size, Season: f.Season, Episode: f.Episode})
+					m = append(m, Member{Name: f.Path, Size: f.Size, Season: f.Season, Episode: f.Episode})
 				}
 				if e = members(ctx, tx, k, m); e != nil {
 					return e
 				}
 			}
 		}
-		_, e = tx.ExecContext(ctx, `UPDATE vault_releases SET private=CASE WHEN ?=1 THEN 1 ELSE private END,profile_fp=CASE WHEN ?<>'' THEN ? ELSE profile_fp END,tmdb=CASE WHEN tmdb=0 THEN ? ELSE tmdb END WHERE key=?`, flag(p.Private || p.Release.Private), p.ProfileFP, p.ProfileFP, p.Release.TitleIDs.TMDB, k)
+		_, e = tx.ExecContext(ctx, `UPDATE vault_releases
+			SET private=CASE WHEN ?=1 THEN 1 ELSE private END,
+				profile_fp=CASE WHEN ?<>'' THEN ? ELSE profile_fp END,
+				health=CASE WHEN dead<>0 OR health=? THEN 0 ELSE health END,
+				health_at=CASE WHEN dead<>0 OR health=? THEN 0 ELSE health_at END,
+				dead=0
+			WHERE key=?`, flag(p.Private || p.Release.Private), p.ProfileFP, p.ProfileFP, HealthDead, HealthDead, k)
 		if e != nil {
 			return e
 		}
 		if p.OwnerMatch {
 			now := v.Now().Unix()
-			_, e = tx.ExecContext(ctx, `UPDATE vault_releases SET owner_match=1,tmdb=?,title_key=?,year=?,season=?,episode=?,name=CASE WHEN ?<>'' THEN ? ELSE name END,info=?,last_used=?,dead=0,health=CASE WHEN health=2 THEN 0 ELSE health END WHERE key=?`,
-				p.Release.TitleIDs.TMDB, titleKey, year, season, episode, p.Release.Name, p.Release.Name, string(metadata), now, k)
+			_, e = tx.ExecContext(ctx, `UPDATE vault_releases SET owner_match=1,catalog_key=?,title_type=?,tmdb=?,tvdb=?,imdb=?,title_key=?,year=?,season=?,episode=?,name=CASE WHEN ?<>'' THEN ? ELSE name END,info=?,last_used=? WHERE key=?`,
+				binding.Key, binding.Type, binding.IDs.TMDB, binding.IDs.TVDB, binding.IDs.IMDB, titleKey, year, season, episode, p.Release.Name, p.Release.Name, string(metadata), now, k)
+			if e != nil {
+				return e
+			}
+		} else if binding.IDs != (core.IDs{}) {
+			// The write predicate protects intentional blanks, including when a
+			// correction commits concurrently with a descriptor reimport.
+			ids := binding.IDs
+			_, e = tx.ExecContext(ctx, `UPDATE vault_releases
+				SET tmdb=COALESCE(NULLIF(tmdb,0),?),tvdb=COALESCE(NULLIF(tvdb,0),?),imdb=COALESCE(NULLIF(imdb,''),?)
+				WHERE key=? AND owner_match=0 AND (tmdb=0 OR ?=0 OR tmdb=?)
+					AND (tvdb=0 OR ?=0 OR tvdb=?) AND (imdb='' OR ?='' OR imdb=?)`,
+				ids.TMDB, ids.TVDB, ids.IMDB, k, ids.TMDB, ids.TMDB, ids.TVDB, ids.TVDB, ids.IMDB, ids.IMDB)
 			if e != nil {
 				return e
 			}
@@ -312,23 +374,34 @@ func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
 					return e
 				}
 			}
-			if r.Kind == KindUsenet && p.Release.IndexerID != LegacyAliasIndexer && p.Release.IndexerID != IndexerID {
+			if r.Kind == KindUsenet && p.Release.IndexerID != LegacyAliasIndexer && p.Release.IndexerID != IndexerID && p.Release.IndexerID != "import:arr" && p.Release.IndexerID != ArrPendingSource {
 				_, e = tx.ExecContext(ctx, `UPDATE vault_releases SET cache_id=? WHERE key=? AND cache_id=''`, cacheID, k)
 				if e != nil {
 					return e
 				}
 			}
 		}
-		if write {
-			if v.Events != nil && v.capBytes.Load() > 0 {
-				_ = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(len),0), count(*) FROM vault_releases WHERE dead=0 AND kind<>'usenet'`).Scan(&quotaUsed, &quotaCount)
-			}
-			if err := v.evict(ctx, tx); err != nil {
+		if p.Source == ArrPendingSource {
+			if _, err := tx.ExecContext(ctx, `UPDATE vault_releases SET last_used=?
+ WHERE key=? AND source='import:arr-pending'`, v.Now().Unix(), k); err != nil {
 				return err
 			}
 		}
+		cap := v.cap.Load()
+		if enforceCap && cap != nil && (write || !cap.checked.Load()) {
+			if err := v.evictAtCap(ctx, tx, cap.bytes, k); err != nil {
+				return err
+			}
+			checkedCap = cap
+		}
+		if (write || checkedCap != nil) && v.Events != nil && cap != nil {
+			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(len),0), count(*) FROM vault_releases WHERE dead=0`).Scan(&quotaUsed, &quotaCount)
+		}
 		return nil
 	})
+	if e == nil && checkedCap != nil {
+		checkedCap.checked.Store(true)
+	}
 	if e == nil && written && v.Events != nil {
 		v.publishEvent(events.EventVaultRecordStored, events.VaultRecordStoredPayload{
 			VaultKey:        string(k),
@@ -339,9 +412,9 @@ func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
 			CompressedBytes: int64(writtenLoc.length),
 			PackID:          writtenLoc.pack,
 		}, events.WithCorrelation(events.Correlation{TitleID: titleKey}))
-		if capBytes := v.capBytes.Load(); capBytes > 0 {
-			v.checkQuotaWarning(quotaUsed, capBytes, quotaCount)
-		}
+	}
+	if e == nil && (written || checkedCap != nil) && v.Events != nil {
+		v.checkQuotaWarning(quotaUsed, v.capBytes(), quotaCount)
 	}
 	return k, e
 }
@@ -361,30 +434,152 @@ func (v *library) emitPayloadMissing(ctx context.Context, k Key, packID string) 
 		TitleKey: titleKey,
 	}, events.WithCorrelation(events.Correlation{TitleID: titleKey}))
 }
-func (v *library) evict(ctx context.Context, tx *sql.Tx) error {
-	var total int64
-	if e := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(len),0) FROM vault_releases WHERE dead=0 AND kind<>'usenet'`).Scan(&total); e != nil {
-		return e
-	}
-	limit := v.capBytes.Load()
-	if limit <= 0 || total <= limit {
+
+// quotaEvicted distinguishes deliberate eviction from historical NZB
+// tombstones, which still suppress repeat grabs.
+const quotaEvicted = 2
+
+func (v *library) evict(ctx context.Context, tx *sql.Tx, keep ...Key) error {
+	return v.evictAtCap(ctx, tx, v.capBytes(), keep...)
+}
+
+func (v *library) evictAtCap(ctx context.Context, tx *sql.Tx, limit int64, keep ...Key) error {
+	if limit <= 0 {
 		return nil
 	}
-	_, e := tx.ExecContext(ctx, `UPDATE vault_releases SET dead=1 WHERE key IN (SELECT key FROM (SELECT key,sum(len) OVER(ORDER BY CASE WHEN uses<=1 THEN 0 ELSE 1 END,last_used,key) - len AS prior FROM vault_releases WHERE dead=0 AND kind<>'usenet') v WHERE prior<?)`, total-limit)
+	var total int64
+	if e := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(len),0) FROM vault_releases WHERE dead=0`).Scan(&total); e != nil {
+		return e
+	}
+	if total <= limit {
+		return nil
+	}
+
+	pinned, err := v.retainedIDs(ctx, tx, keep...)
+	if err != nil {
+		return err
+	}
+	pinRows := v.retainedIDRows()
+	_, e := tx.ExecContext(ctx, `
+		WITH pin_ids(id) AS (`+pinRows+`),
+		protected(key) AS (
+			SELECT a.key FROM pin_ids p JOIN vault_aliases a ON a.release_id=p.id
+		),
+		candidates AS (
+			SELECT r.key, sum(r.len) OVER (
+				ORDER BY CASE WHEN r.uses<=1 THEN 0 ELSE 1 END,r.last_used,r.key
+			) - r.len AS prior
+			FROM vault_releases r
+			WHERE r.dead=0 AND r.owner_match=0 AND r.source<>'import:arr'
+			  AND NOT EXISTS (SELECT 1 FROM vault_aliases a WHERE a.key=r.key AND a.indexer_id='import:arr')
+			  AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.key=r.key)
+			  AND NOT EXISTS (SELECT 1 FROM pin_ids p
+			                  WHERE p.id IN (r.key,'vault-'||r.key,'vault-record:'||r.key,NULLIF(r.cache_id,'')))
+		)
+		UPDATE vault_releases SET dead=? WHERE key IN (SELECT key FROM candidates WHERE prior<?)`,
+		string(pinned), quotaEvicted, total-limit)
 	return e
 }
+
+// Retire expired retry payloads during scheduled vault compaction. Active
+// validation, pins and other indexed identities can still need these records.
+func (v *library) expireArrRetries(ctx context.Context, tx *sql.Tx) error {
+	cutoff := v.Now().Add(-arrRetryLifetime).Unix()
+	const candidates = `SELECT key FROM vault_releases
+ WHERE source='import:arr-pending' AND dead=0 AND owner_match=0 AND last_used<=?
+ `
+	var expired bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (`+candidates+`)`, cutoff).Scan(&expired); err != nil || !expired {
+		return err
+	}
+	ids, err := v.retainedIDs(ctx, tx)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+ WITH expired(key) AS (`+candidates+`), pin_ids(id) AS (`+v.retainedIDRows()+`)
+ UPDATE vault_releases AS r SET dead=? WHERE r.key IN (SELECT key FROM expired)
+ AND NOT EXISTS (SELECT 1 FROM pin_ids p
+                 WHERE p.id IN (r.key,'vault-'||r.key,'vault-record:'||r.key,NULLIF(r.cache_id,'')))
+ AND NOT EXISTS (SELECT 1 FROM vault_aliases a WHERE a.key=r.key
+                 AND (a.indexer_id<>'import:arr-pending' OR a.release_id IN (SELECT id FROM pin_ids)))`,
+		cutoff, string(ids), quotaEvicted)
+	return err
+}
+
+func (v *library) retainedIDs(ctx context.Context, tx *sql.Tx, keep ...Key) ([]byte, error) {
+	ids := []string{}
+	for _, k := range keep {
+		if k != "" {
+			ids = append(ids, string(k))
+		}
+	}
+	v.holdsMu.Lock()
+	for id := range v.holds {
+		ids = append(ids, id)
+	}
+	v.holdsMu.Unlock()
+	if v.PinnedReleases != nil {
+		pins, err := v.PinnedReleases(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		for _, pin := range pins {
+			ids = append(ids, releaseHoldIDs(pin)...)
+		}
+	}
+	return json.Marshal(ids)
+}
+
+func (v *library) retainedIDRows() string {
+	pinRows := `SELECT value FROM json_each(?)`
+	if store.DialectOf(v.DB) == store.Postgres {
+		pinRows = `SELECT jsonb_array_elements_text(CAST(? AS jsonb))`
+	}
+	return pinRows
+}
+
 func members(ctx context.Context, tx *sql.Tx, k Key, m []Member) error {
 	if _, e := tx.ExecContext(ctx, "DELETE FROM vault_members WHERE key=?", k); e != nil {
 		return e
 	}
+	if _, e := tx.ExecContext(ctx, "DELETE FROM vault_member_episodes WHERE key=?", k); e != nil {
+		return e
+	}
 	for i, f := range m {
-		_, e := tx.ExecContext(ctx, "INSERT INTO vault_members(key,member,season,episode,size) VALUES(?,?,?,?,?)", k, i, f.Season, f.Episode, f.Size)
+		primary := core.EpisodeNumber{Season: f.Season, Episode: f.Episode}
+		info, episodes := releaseparse.ParseEpisodeMember(f.Name)
+		if len(info.Seasons) == 0 {
+			for j := range episodes {
+				episodes[j].Season = f.Season
+			}
+		}
+		if primary.Episode == 0 && len(episodes) > 0 {
+			primary = episodes[0]
+		}
+		_, e := tx.ExecContext(ctx, "INSERT INTO vault_members(key,member,season,episode,size) VALUES(?,?,?,?,?)", k, i, primary.Season, primary.Episode, f.Size)
 		if e != nil {
 			return e
+		}
+		// Explicit coordinates may use a different numbering scheme. Only
+		// add filename coordinates when they agree with the primary episode.
+		if len(episodes) < 2 || !slices.Contains(episodes, primary) {
+			continue
+		}
+		for _, episode := range episodes {
+			if episode == primary {
+				continue
+			}
+			_, e := tx.ExecContext(ctx, `INSERT INTO vault_member_episodes(key,member,season,episode) VALUES(?,?,?,?)
+				ON CONFLICT(key,season,episode,member) DO NOTHING`, k, i, episode.Season, episode.Episode)
+			if e != nil {
+				return e
+			}
 		}
 	}
 	return nil
 }
+
 func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 	first := map[int][]byte{}
 	remaining := 2 << 20
@@ -430,7 +625,7 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		if e = members(ctx, tx, k, l.Members); e != nil {
 			return e
 		}
-		return v.evict(ctx, tx)
+		return v.evict(ctx, tx, k)
 	})
 }
 

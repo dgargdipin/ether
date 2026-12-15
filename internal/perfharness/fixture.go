@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/namematch"
 	"github.com/braedonsaunders/ether/internal/personalize"
 )
 
@@ -137,7 +138,7 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live bool
 		return fmt.Errorf("viewers: %w", err)
 	}
 	if s.PluginItems > 0 {
-		if err := seedPluginLibrary(ctx, db, s.PluginItems); err != nil {
+		if err := seedPluginLibrary(ctx, db, s.PluginItems, live); err != nil {
 			return fmt.Errorf("plugin library: %w", err)
 		}
 	}
@@ -171,6 +172,7 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time) error {
 		// Credited people and their search index.
 		`DELETE FROM catalog_person_names`,
 		`INSERT INTO catalog_person_names(person_tmdb,name,credits) SELECT person_tmdb, MAX(name), COUNT(*) FROM catalog_credits WHERE person_tmdb>0 GROUP BY person_tmdb`,
+		`UPDATE catalog_person_names SET search_terms=` + namematch.SQLiteIndexExpression("name"),
 		`INSERT INTO catalog_person_names_fts(catalog_person_names_fts) VALUES('rebuild')`,
 		`INSERT INTO catalog_alt_titles_fts(catalog_alt_titles_fts) VALUES('rebuild')`,
 		// The studio vocabulary and its search index.
@@ -196,6 +198,14 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time) error {
 		if _, err := db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 			return err
 		}
+	}
+	// Episodes' copy of their series' sort title.
+	if err := catalog.RebuildEpisodeShowSort(ctx, db); err != nil {
+		return fmt.Errorf("rebuild episode show sort: %w", err)
+	}
+	// Seasons' indexed latest-aired and premiere dates.
+	if err := catalog.RebuildSeasonSort(ctx, db, now.Unix()); err != nil {
+		return fmt.Errorf("rebuild season dates: %w", err)
 	}
 	// The library totals, the dashboard tally and the per-series ratings.
 	return catalog.RebuildLibraryCounts(ctx, db)
@@ -244,12 +254,17 @@ func setAsideIndexes(ctx context.Context, db *sql.DB, tables ...string) (func() 
 // suspendTriggers drops the triggers on tables and returns a function that
 // recreates them.
 func suspendTriggers(ctx context.Context, db *sql.DB, tables ...string) (func() error, error) {
-	in := strings.TrimSuffix(strings.Repeat("?,", len(tables)), ",")
-	args := make([]any, len(tables))
-	for i, t := range tables {
-		args[i] = t
+	return suspendMatchingTriggers(ctx, db, "tbl_name", tables)
+}
+
+// Selector is a column of sqlite_master chosen by the fixture writer.
+func suspendMatchingTriggers(ctx context.Context, db *sql.DB, selector string, values []string) (func() error, error) {
+	in := strings.TrimSuffix(strings.Repeat("?,", len(values)), ",")
+	args := make([]any, len(values))
+	for i, value := range values {
+		args[i] = value
 	}
-	rows, err := db.QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (`+in+`)`, args...)
+	rows, err := db.QueryContext(ctx, "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND "+selector+" IN ("+in+")", args...)
 	if err != nil {
 		return nil, err
 	}

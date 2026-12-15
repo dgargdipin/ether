@@ -10,7 +10,7 @@ import { useAsync } from "../../lib/hooks";
 
 type Heartbeat = { enabled: boolean; endpoint: string };
 
-/** Crash watcher and uptime heartbeat (Maintenance › Health). */
+/** Crash watcher and uptime heartbeat (Problems › Server checks). */
 export function ServerProtection() {
   const id = useId();
   const notices = useAsync(() => apiFetch<{ crashWatcher?: boolean }>("/notifications/"), []);
@@ -38,10 +38,7 @@ export function ServerProtection() {
   };
   return (
     <>
-      <Section
-        title={t("Crash watcher")}
-        description={t("Send an alert after the server process dies.")}
-      >
+      <Section title={t("Crash watcher")}>
         <div className="space-y-3 text-sm text-fg-muted">
           <Badge variant={active ? "success" : "secondary"}>
             {active ? t("Watcher running on this node") : t("Watcher unavailable on this node")}
@@ -52,10 +49,7 @@ export function ServerProtection() {
           </Link>
         </div>
       </Section>
-      <Section
-        title={t("Whole-server outage detection")}
-        description={t("Let an independent service alert you when Ether cannot send anything.")}
-      >
+      <Section title={t("Whole-server outage detection")}>
         <div className="space-y-4">
           <p className="text-sm text-fg-muted">
             {t("Ether pings this URL once a minute while it is up.")}

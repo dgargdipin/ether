@@ -14,6 +14,8 @@ type Policy = {
   userId: number;
   disabled: boolean;
   transcode?: boolean;
+  /** May schedule Live TV recordings from their apps. */
+  record?: boolean;
   /** Only `channels` (none when empty); otherwise every channel, new ones too. */
   restricted: boolean;
   channels?: string[];
@@ -66,10 +68,11 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
         )}
       >
         <SettingsRow
+          setting="viewer-livetv-disabled"
           title={
             <label htmlFor={`livetv-off-${viewerId}`}>{t("Disable Live TV for this viewer")}</label>
           }
-          description={t("Hides Live TV and the guide in their apps.")}
+
           control={
             <Switch
               id={`livetv-off-${viewerId}`}
@@ -80,6 +83,7 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
           }
         />
         <SettingsRow
+          setting="viewer-livetv-transcode"
           title={t("Transcode for compatibility")}
           description={t("Transcode IPTV codecs for client compatibility")}
           control={
@@ -92,6 +96,22 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
           }
         />
         <SettingsRow
+          setting="viewer-livetv-can-record"
+          title={t("Can record")}
+          description={t(
+            "Schedule recordings from the guide in their apps. Recordings use this viewer's channels and stream limit.",
+          )}
+          control={
+            <Switch
+              aria-label={t("Can record")}
+              disabled={draft.disabled}
+              checked={draft.record ?? false}
+              onChange={(e) => setDraft({ ...draft, record: e.currentTarget.checked })}
+            />
+          }
+        />
+        <SettingsRow
+          setting="viewer-livetv-personal-channel"
           title={t("Personal channel")}
           control={
             <Switch
@@ -112,6 +132,7 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
           hasError={Boolean(draft.maxRating)}
         >
           <SettingsRow
+            setting="viewer-livetv-channel-name"
             title={t("Name")}
             control={
               <Input
@@ -131,12 +152,13 @@ export function ViewerLiveTVAccess({ viewerId }: { viewerId: number }) {
             }
           />
           <SettingsRow
+            setting="viewer-livetv-max-rating"
             title={
               <label htmlFor={`livetv-rating-${viewerId}`}>
                 {t("Different limit for Live TV")}
               </label>
             }
-            description={t("A stricter rating limit for Live TV only.")}
+
             control={
               <Select
                 id={`livetv-rating-${viewerId}`}

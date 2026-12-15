@@ -355,6 +355,7 @@ export function DebridSources({
     setError(null);
     try {
       await commit(list, index < providers.length ? t("Provider saved") : t("Provider added"));
+      if (savedProvider?.apiKey !== draft.apiKey) speedTest.forget();
       setEditing(null);
     } catch (e) {
       setError(e);
@@ -405,7 +406,18 @@ export function DebridSources({
   }
 
   const savedProvider = editing ? providers.find((p) => p.id === editing.draft.id) : undefined;
-  const speedTest = useProviderSpeed("debrid", savedProvider?.id);
+  const speedTest = useProviderSpeed(
+    "debrid",
+    savedProvider?.id,
+    JSON.stringify([
+      savedProvider?.id,
+      savedProvider?.kind,
+      savedProvider?.baseUrl,
+      savedProvider?.enabled,
+      debrid?.maxConnections,
+      debrid?.chunkBytes,
+    ]),
+  );
 
   if (config.error) return <ErrorPanel error={config.error} onRetry={() => void config.reload()} />;
   if (!cfg || !debrid) return <LoadingRows rows={3} />;
@@ -445,9 +457,7 @@ export function DebridSources({
       <Section
         id="sources-debrid"
         title={t("Debrid providers")}
-        description={t(
-          "Ether asks these accounts in order when a torrent needs a debrid service. The first one that can stream it is used.",
-        )}
+
         actions={
           newKind && (
             <Button
@@ -466,13 +476,7 @@ export function DebridSources({
         bodyClassName="space-y-3 p-4"
       >
         {providers.length === 0 ? (
-          <EmptyState
-            icon={<Cloud />}
-            title={t("No debrid services yet")}
-            description={t(
-              "Add Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link or Offcloud to stream torrent releases.",
-            )}
-          />
+          <EmptyState icon={<Cloud />} title={t("No debrid services yet")} />
         ) : (
           <SortableList
             items={providers}
@@ -565,13 +569,7 @@ export function DebridSources({
         ) : null}
       </Section>
 
-      <PluginSourceCards
-        classes={["debrid"]}
-        sectionTitle={t("Debrid plugins")}
-        sectionDescription={t(
-          "Debrid stream sources contributed by enabled plugins. Results rank alongside built-in debrid accounts.",
-        )}
-      />
+      <PluginSourceCards classes={["debrid"]} sectionTitle={t("Debrid plugins")} />
 
       <DebridSettings debrid={debrid} onSaved={reloadAll} />
 
@@ -688,6 +686,7 @@ export function DebridSources({
         {draft ? (
           <SettingsSection title={t("Account")}>
             <TextRow
+              setting="debrid-source-id"
               label={t("Source ID")}
               value={draft.id}
               readOnly={!isNew}
@@ -695,12 +694,14 @@ export function DebridSources({
               error={errors.id}
             />
             <NumRow
+              setting="debrid-priority"
               label={t("Priority")}
               value={draft.priority}
               onChange={(priority) => set({ priority })}
               help={t("Lower numbers are tried first.")}
             />
             <NumRow
+              setting="debrid-capacity"
               label={t("Account capacity")}
               unit="Mbps"
               min={0}
@@ -709,6 +710,7 @@ export function DebridSources({
               help={t("0 measures account capacity automatically.")}
             />
             <TextRow
+              setting="debrid-name"
               label={t("Name")}
               value={draft.name}
               placeholder={debridKindLabel(kinds, draft.kind)}
@@ -827,6 +829,7 @@ function DebridSettings({
       maxConnections: 0,
       realDebridAddSpacingSeconds: 0,
       ...rest,
+      realDebridSkipAddNames: rest.realDebridSkipAddNames ?? [],
     };
   }, [debrid]);
   const { draft, setDraft, dirty, reset } = useDraft<Obj>(saved);
@@ -865,6 +868,7 @@ function DebridSettings({
     "readAheadChunks",
     "maxConnections",
     "realDebridAddSpacingSeconds",
+    "realDebridSkipAddNames",
   ]);
   const collapsed = new Map<string, FieldDef>();
   for (const group of DEBRID) {

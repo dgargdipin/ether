@@ -2,12 +2,12 @@ package state
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // completedBetweenQuery is one row per key the viewer completed in the
@@ -16,19 +16,15 @@ import (
 // covering, so started-only rows and later rows never take a share of a
 // fixed page (#799) and nothing in it grows with the library.
 const completedBetweenQuery = `SELECT rating_key, MAX(viewed_at) AS latest FROM state_history
- WHERE user_id=? AND completed=1 AND viewed_at>=? AND viewed_at<?%s
- GROUP BY rating_key ORDER BY latest DESC, rating_key LIMIT ? OFFSET ?`
+ WHERE user_id=? AND completed=1 AND viewed_at>=? AND viewed_at<?`
 
 // completedCountsQuery counts the distinct films and shows (an episode or
 // season counts as its show) userID completed in the window, on the same
 // covering index, answering one row.
-const completedCountsQuery = `SELECT
+var completedCountsQuery = `SELECT
  COUNT(DISTINCT CASE WHEN rating_key/1000000000000000=1 THEN rating_key END),
- COUNT(DISTINCT CASE rating_key/1000000000000000
-  WHEN 2 THEN rating_key%1000000000000000
-  WHEN 3 THEN rating_key%1000000000000000/10000
-  WHEN 4 THEN rating_key%1000000000000000/10000000 END)
- FROM state_history WHERE user_id=? AND completed=1 AND viewed_at>=? AND viewed_at<?`
+ COUNT(DISTINCT ` + store.CatalogShowKeySQL("rating_key", "a.show_key") + `)
+ FROM state_history LEFT JOIN catalog_allocated_child a ON a.key=rating_key WHERE user_id=? AND completed=1 AND viewed_at>=? AND viewed_at<?`
 
 // CompletedBetween lists the distinct keys of kinds (every kind when empty)
 // userID completed in [from, to), most recently completed first, limit
@@ -38,18 +34,17 @@ func (s *State) CompletedBetween(ctx context.Context, userID int64, from, to tim
 	if userID <= 0 || !to.After(from) {
 		return nil, nil
 	}
-	if limit <= 0 {
-		limit = -1
-	}
-	filter := ""
+	q := completedBetweenQuery
+	args := []any{userID, from.UnixNano(), to.UnixNano()}
 	if len(kinds) > 0 {
 		list := make([]string, len(kinds))
 		for i, k := range kinds {
 			list[i] = strconv.Itoa(int(k))
 		}
-		filter = " AND rating_key/1000000000000000 IN (" + strings.Join(list, ",") + ")"
+		q += " AND " + store.RatingKeyKindSQL("rating_key") + " IN (" + strings.Join(list, ",") + ")"
 	}
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(completedBetweenQuery, filter), userID, from.UnixNano(), to.UnixNano(), limit, max(offset, 0))
+	q += " GROUP BY rating_key ORDER BY latest DESC, rating_key"
+	rows, err := s.queryWindow(ctx, q, args, offset, limit)
 	if err != nil {
 		return nil, err
 	}

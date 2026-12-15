@@ -321,3 +321,20 @@ func TestRevealSeason(t *testing.T) {
 		t.Fatalf("expected search after 6h cooldown expiry, got %d searches", afterExpiry)
 	}
 }
+
+func TestEnsureEpisodeTargetUsenetRangePack(t *testing.T) {
+	raw := core.Release{
+		ID:       "nzb-pack",
+		Name:     "Hunter.x.Hunter.2011.S01E59-E70.1080p.BluRay.x264-GRP",
+		Protocol: core.ProtocolUsenet,
+		Info:     core.ReleaseInfo{Episodes: []int{59, 60, 61, 62}},
+	}
+	ep := core.Title{Season: 1, Episode: 60, Title: "Episode 60"}
+	got := ensureEpisodeTarget(raw, raw, ep)
+	if got.Target == nil || got.Target.Season != 1 || got.Target.Episode != 60 || got.Target.PackID != "nzb-pack" {
+		t.Fatalf("target = %+v", got.Target)
+	}
+	if got.ID == "nzb-pack" || got.ID == "" {
+		t.Fatalf("ID = %q, want per-episode target release ID", got.ID)
+	}
+}

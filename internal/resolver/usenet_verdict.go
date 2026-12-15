@@ -27,8 +27,8 @@ const (
 type usenetVerdictEntry struct {
 	result      core.UsenetCheckResult
 	releaseKeys []string
-	nzbHash     string
-	contentID   string
+	hashes      []string
+	contentIDs  []string
 	storedAt    time.Time
 	expiresAt   time.Time
 }
@@ -79,26 +79,17 @@ func (c *UsenetVerdictCache) deleteEntryLocked(e *usenetVerdictEntry) {
 			delete(c.byRelease, k)
 		}
 	}
-	if e.nzbHash != "" && c.byHash[e.nzbHash] == e {
-		delete(c.byHash, e.nzbHash)
+	for _, hash := range e.hashes {
+		delete(c.byHash, hash)
 	}
-	if e.contentID != "" && c.byContent[e.contentID] == e {
-		delete(c.byContent, e.contentID)
+	for _, id := range e.contentIDs {
+		delete(c.byContent, id)
 	}
 	delete(c.entries, e)
 }
 
 func (c *UsenetVerdictCache) isReferencedLocked(e *usenetVerdictEntry) bool {
-	if len(e.releaseKeys) > 0 {
-		return true
-	}
-	if e.nzbHash != "" && c.byHash[e.nzbHash] == e {
-		return true
-	}
-	if e.contentID != "" && c.byContent[e.contentID] == e {
-		return true
-	}
-	return false
+	return len(e.releaseKeys)+len(e.hashes)+len(e.contentIDs) > 0
 }
 
 func (c *UsenetVerdictCache) detachReleaseKeyLocked(e *usenetVerdictEntry, releaseKey string) {
@@ -124,49 +115,15 @@ func (c *UsenetVerdictCache) attachReleaseKeyLocked(e *usenetVerdictEntry, relea
 	}
 }
 
-func (c *UsenetVerdictCache) attachHashLocked(e *usenetVerdictEntry, nzbHash string) {
-	if e == nil || nzbHash == "" {
-		return
-	}
-	if old := c.byHash[nzbHash]; old != nil && old != e {
-		old.nzbHash = ""
-		if !c.isReferencedLocked(old) {
-			delete(c.entries, old)
-		}
-	}
-	if e.nzbHash != "" && e.nzbHash != nzbHash && c.byHash[e.nzbHash] == e {
-		delete(c.byHash, e.nzbHash)
-	}
-	c.byHash[nzbHash] = e
-	e.nzbHash = nzbHash
-}
-
-func (c *UsenetVerdictCache) attachContentIDLocked(e *usenetVerdictEntry, contentID string) {
-	if e == nil || contentID == "" {
-		return
-	}
-	if old := c.byContent[contentID]; old != nil && old != e {
-		old.contentID = ""
-		if !c.isReferencedLocked(old) {
-			delete(c.entries, old)
-		}
-	}
-	if e.contentID != "" && e.contentID != contentID && c.byContent[e.contentID] == e {
-		delete(c.byContent, e.contentID)
-	}
-	c.byContent[contentID] = e
-	e.contentID = contentID
-}
-
 func (c *UsenetVerdictCache) attachAllLocked(e *usenetVerdictEntry, releaseKey, nzbHash, contentID string) {
-	if releaseKey != "" {
-		c.attachReleaseKeyLocked(e, releaseKey)
+	c.attachReleaseKeyLocked(e, releaseKey)
+	if nzbHash != "" && c.byHash[nzbHash] == nil {
+		c.byHash[nzbHash] = e
+		e.hashes = append(e.hashes, nzbHash)
 	}
-	if nzbHash != "" && e.nzbHash == "" {
-		c.attachHashLocked(e, nzbHash)
-	}
-	if contentID != "" && e.contentID == "" {
-		c.attachContentIDLocked(e, contentID)
+	if contentID != "" && c.byContent[contentID] == nil {
+		c.byContent[contentID] = e
+		e.contentIDs = append(e.contentIDs, contentID)
 	}
 }
 
@@ -205,18 +162,15 @@ func (c *UsenetVerdictCache) mergeIntoLocked(dst, src *usenetVerdictEntry) {
 	if dst == nil || src == nil || dst == src {
 		return
 	}
-	extraKeys := slices.Clone(src.releaseKeys)
-	srcHash := src.nzbHash
-	srcCID := src.contentID
 	c.deleteEntryLocked(src)
-	for _, k := range extraKeys {
-		c.attachReleaseKeyLocked(dst, k)
+	for _, key := range src.releaseKeys {
+		c.attachReleaseKeyLocked(dst, key)
 	}
-	if dst.nzbHash == "" && srcHash != "" {
-		c.attachHashLocked(dst, srcHash)
+	for _, hash := range src.hashes {
+		c.attachAllLocked(dst, "", hash, "")
 	}
-	if dst.contentID == "" && srcCID != "" {
-		c.attachContentIDLocked(dst, srcCID)
+	for _, id := range src.contentIDs {
+		c.attachAllLocked(dst, "", "", id)
 	}
 }
 
@@ -238,34 +192,24 @@ func (c *UsenetVerdictCache) Lookup(now time.Time, releaseKey, nzbHash, contentI
 	defer c.mu.Unlock()
 	c.initLocked()
 
-	if releaseKey != "" {
-		if e := c.liveEntryLocked(now, c.byRelease[releaseKey]); e != nil {
-			c.attachAllLocked(e, releaseKey, nzbHash, contentID)
-			res := e.result
-			res.MissingFiles = slices.Clone(res.MissingFiles)
-			res.Cached = true
-			return res, true
-		}
+	entries := c.matchEntriesLocked(now, releaseKey, nzbHash, contentID)
+	if len(entries) == 0 {
+		return core.UsenetCheckResult{}, false
 	}
-	if nzbHash != "" {
-		if e := c.liveEntryLocked(now, c.byHash[nzbHash]); e != nil {
-			c.attachAllLocked(e, releaseKey, nzbHash, contentID)
-			res := e.result
-			res.MissingFiles = slices.Clone(res.MissingFiles)
-			res.Cached = true
-			return res, true
-		}
+	e := entries[0]
+	// A release URL may later serve a different descriptor. Only fill in
+	// identity that the cached check did not already know.
+	if len(e.hashes) != 0 {
+		nzbHash = ""
 	}
-	if contentID != "" {
-		if e := c.liveEntryLocked(now, c.byContent[contentID]); e != nil {
-			c.attachAllLocked(e, releaseKey, nzbHash, contentID)
-			res := e.result
-			res.MissingFiles = slices.Clone(res.MissingFiles)
-			res.Cached = true
-			return res, true
-		}
+	if len(e.contentIDs) != 0 {
+		contentID = ""
 	}
-	return core.UsenetCheckResult{}, false
+	c.attachAllLocked(e, releaseKey, nzbHash, contentID)
+	res := e.result
+	res.MissingFiles = slices.Clone(res.MissingFiles)
+	res.Cached = true
+	return res, true
 }
 
 // Store records a sampled verdict (good 15 min, bad 30 min). A live recorded
@@ -285,21 +229,36 @@ func (c *UsenetVerdictCache) Store(now time.Time, releaseKey, nzbHash, contentID
 	defer c.mu.Unlock()
 	c.initLocked()
 
-	// Do not let a concurrent sampled check overwrite a recorded playback failure.
-	for _, existing := range []*usenetVerdictEntry{c.byRelease[releaseKey], c.byHash[nzbHash], c.byContent[contentID]} {
-		existing = c.liveEntryLocked(now, existing)
-		if existing == nil {
-			continue
+	entries := c.matchEntriesLocked(now, releaseKey, nzbHash, contentID)
+	// A reused URL can point to new content. Move that URL to the new
+	// verdict while keeping the previous descriptor's other aliases intact.
+	if byURL := c.byRelease[releaseKey]; byURL != nil && !byURL.result.PlaybackFailed {
+		sameIdentity := slices.Contains(byURL.hashes, nzbHash) || slices.Contains(byURL.contentIDs, contentID)
+		changedIdentity := nzbHash != "" && len(byURL.hashes) > 0 || contentID != "" && len(byURL.contentIDs) > 0
+		if changedIdentity && !sameIdentity {
+			entries = slices.DeleteFunc(entries, func(e *usenetVerdictEntry) bool { return e == byURL })
 		}
-		if existing.result.PlaybackFailed && !res.PlaybackFailed {
-			c.attachReleaseKeyLocked(existing, releaseKey)
-			c.attachHashLocked(existing, nzbHash)
-			c.attachContentIDLocked(existing, contentID)
-			out := existing.result
-			out.MissingFiles = slices.Clone(out.MissingFiles)
-			out.Cached = true
-			return out
+	}
+	var current *usenetVerdictEntry
+	for _, entry := range entries {
+		if current == nil || (!current.result.PlaybackFailed && entry.result.PlaybackFailed) {
+			current = entry
 		}
+	}
+	if current == nil {
+		c.pruneLocked(now)
+		current = &usenetVerdictEntry{}
+		c.entries[current] = struct{}{}
+	}
+	for _, entry := range entries {
+		c.mergeIntoLocked(current, entry)
+	}
+	c.attachAllLocked(current, releaseKey, nzbHash, contentID)
+	if current.result.PlaybackFailed && !res.PlaybackFailed {
+		out := current.result
+		out.MissingFiles = slices.Clone(out.MissingFiles)
+		out.Cached = true
+		return out
 	}
 
 	ttl := UsenetVerdictPositiveTTL
@@ -311,18 +270,23 @@ func (c *UsenetVerdictCache) Store(now time.Time, releaseKey, nzbHash, contentID
 		res.CheckedAt = now.Unix()
 	}
 
-	c.pruneLocked(now)
-	e := &usenetVerdictEntry{
-		result:    res,
-		storedAt:  now,
-		expiresAt: now.Add(ttl),
-	}
-	e.result.MissingFiles = slices.Clone(res.MissingFiles)
-	c.entries[e] = struct{}{}
-	c.attachReleaseKeyLocked(e, releaseKey)
-	c.attachHashLocked(e, nzbHash)
-	c.attachContentIDLocked(e, contentID)
+	current.result = res
+	current.result.MissingFiles = slices.Clone(res.MissingFiles)
+	current.storedAt = now
+	current.expiresAt = now.Add(ttl)
 	return res
+}
+
+func (c *UsenetVerdictCache) matchEntriesLocked(now time.Time, releaseKey, nzbHash, contentID string) []*usenetVerdictEntry {
+	var matched []*usenetVerdictEntry
+	for _, cand := range []*usenetVerdictEntry{c.byRelease[releaseKey], c.byHash[nzbHash], c.byContent[contentID]} {
+		cand = c.liveEntryLocked(now, cand)
+		if cand != nil && !slices.Contains(matched, cand) {
+			matched = append(matched, cand)
+		}
+	}
+
+	return matched
 }
 
 // RecordPlaybackFailure records a permanent playback failure (bad 30 min) across
@@ -342,13 +306,7 @@ func (c *UsenetVerdictCache) RecordPlaybackFailure(now time.Time, releaseKey, nz
 	defer c.mu.Unlock()
 	c.initLocked()
 
-	var matched []*usenetVerdictEntry
-	for _, cand := range []*usenetVerdictEntry{c.byRelease[releaseKey], c.byHash[nzbHash], c.byContent[contentID]} {
-		cand = c.liveEntryLocked(now, cand)
-		if cand != nil && !slices.Contains(matched, cand) {
-			matched = append(matched, cand)
-		}
-	}
+	matched := c.matchEntriesLocked(now, releaseKey, nzbHash, contentID)
 
 	var e *usenetVerdictEntry
 	var prevChecked, prevMissing int
@@ -380,9 +338,7 @@ func (c *UsenetVerdictCache) RecordPlaybackFailure(now time.Time, releaseKey, nz
 		e.result = res
 		e.storedAt = now
 		e.expiresAt = now.Add(UsenetVerdictNegativeTTL)
-		c.attachReleaseKeyLocked(e, releaseKey)
-		c.attachHashLocked(e, nzbHash)
-		c.attachContentIDLocked(e, contentID)
+		c.attachAllLocked(e, releaseKey, nzbHash, contentID)
 		return
 	}
 
@@ -393,9 +349,7 @@ func (c *UsenetVerdictCache) RecordPlaybackFailure(now time.Time, releaseKey, nz
 		expiresAt: now.Add(UsenetVerdictNegativeTTL),
 	}
 	c.entries[e] = struct{}{}
-	c.attachReleaseKeyLocked(e, releaseKey)
-	c.attachHashLocked(e, nzbHash)
-	c.attachContentIDLocked(e, contentID)
+	c.attachAllLocked(e, releaseKey, nzbHash, contentID)
 }
 
 // PlaybackFailed reports whether any key maps to a live playback-failure verdict.

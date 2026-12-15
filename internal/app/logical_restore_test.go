@@ -73,7 +73,7 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			for table, rows := range want {
 				// The source's new people wait in the facet identifier
 				// queue for the fold loop; a restore names them at once.
-				if table == "plugin_catalogue_revision" {
+				if table == "plugin_catalogue_revision" || table == "plugin_catalogue_schema_revision" {
 					continue
 				}
 				if table == "catalog_facet_ids" || table == "catalog_facet_id_queue" {

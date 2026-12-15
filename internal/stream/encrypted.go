@@ -345,14 +345,21 @@ func (p *plan) encryptedReader(ctx context.Context, e *Engine, rel *release, pri
 // or another archive volume. Piece bufOff values here are ciphertext-relative;
 // these pieces are for cache warming, never copied directly to a media response.
 func (p *plan) fetchPieces(off, n int64) []piece {
+	pieces, _ := p.fetchPiecesAt(off, n)
+	return pieces
+}
+
+// fetchPiecesAt also gives the media-relative coordinate of the first fetched
+// byte. With CBC it can precede the requested media range.
+func (p *plan) fetchPiecesAt(off, n int64) ([]piece, int64) {
 	if p.encrypted == nil {
-		return p.layout().pieces(off, n)
+		return p.layout().pieces(off, n), off
 	}
 	if off < 0 {
 		off = 0
 	}
 	if off >= p.size || n <= 0 {
-		return nil
+		return nil, off
 	}
 	n = min(n, p.size-off)
 	start := p.encrypted.Encryption.Offset + off
@@ -364,7 +371,7 @@ func (p *plan) fetchPieces(off, n int64) []piece {
 	if rem := end % 16; rem != 0 {
 		end += 16 - rem
 	}
-	return p.cipherLayout.pieces(start, end-start)
+	return p.cipherLayout.pieces(start, end-start), start - p.encrypted.Encryption.Offset
 }
 
 // readEncryptedPlan preserves demand-read parallelism across articles. The CBC

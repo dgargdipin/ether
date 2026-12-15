@@ -47,6 +47,7 @@ export function FavoriteEpisodeAlerts({ load, save }: Props) {
   return (
     <SettingsSection title={t("Alerts")}>
       <SettingsRow
+        setting="me-favourite-episode-alerts"
         title={
           <span className="inline-flex items-center gap-2">
             {t("New episodes from favourite shows")}

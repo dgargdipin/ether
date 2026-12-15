@@ -21,7 +21,25 @@ const (
 	deliveryNamespace     = "sessions.delivery"
 	deviceRetention       = 90 * 24 * time.Hour
 	sourceOfferPruneLimit = 2000
+	// deliveryGrantLifetime is how long a delivery grant stays live after it
+	// is published or renewed.
+	deliveryGrantLifetime = 2 * time.Hour
+	// webdavGrantLifetime is the WebDAV grant lifetime. Nothing reads a WebDAV
+	// grant back: WebDAV plans carry no client session, so
+	// rememberedDeliveryRelease never matches one, and playback is authorized
+	// by the lazy-stream capability (one minute, renewed per GET). Two hours
+	// per file would let a scan of hundreds of distinct files hold a viewer's
+	// 256-grant quota long after rclone stopped reading them.
+	webdavGrantLifetime = 2 * time.Minute
 )
+
+// deliveryLifetime returns how long a grant on surface stays live.
+func deliveryLifetime(surface string) time.Duration {
+	if surface == "webdav" {
+		return webdavGrantLifetime
+	}
+	return deliveryGrantLifetime
+}
 
 type deliveryAuthority struct {
 	ViewerID   int64
@@ -60,7 +78,7 @@ const deliveryTokenKeep = 100_000
 
 // Prune deletes delivery tokens older than the newest deliveryTokenKeep,
 // expired transient session handles/connections/flows, and stale device
-// capability rows, reporting the rows removed.
+// capability and declared play caps rows, reporting the rows removed.
 func (b *Broker) Prune(ctx context.Context) (int64, error) {
 	if b == nil || b.deps.DB == nil {
 		return 0, nil
@@ -87,6 +105,7 @@ func (b *Broker) Prune(ctx context.Context) (int64, error) {
 		{`DELETE FROM plex_decision_arms WHERE (user_id,client_id,session_id,title_key) IN (SELECT user_id,client_id,session_id,title_key FROM plex_decision_arms WHERE expires<=? ORDER BY expires LIMIT ?)`, []any{nowMS}},
 		{`DELETE FROM plex_version_flows WHERE (user_id,client_id,title_key) IN (SELECT user_id,client_id,title_key FROM plex_version_flows WHERE expires<=? ORDER BY expires LIMIT ?)`, []any{nowMS}},
 		{`DELETE FROM sessions_devices WHERE (viewer_id,protocol,device_id) IN (SELECT viewer_id,protocol,device_id FROM sessions_devices WHERE updated_at<? ORDER BY updated_at LIMIT ?)`, []any{deviceCutoff}},
+		{`DELETE FROM sessions_play_caps WHERE (viewer_id,protocol,device_id) IN (SELECT viewer_id,protocol,device_id FROM sessions_play_caps WHERE updated_at<? ORDER BY updated_at LIMIT ?)`, []any{now.Add(-playCapsTTL).UnixMilli()}},
 	}
 	for _, st := range steps {
 		n, err := store.PruneBatched(ctx, db, st.del, st.args...)
@@ -205,13 +224,94 @@ func (b *Broker) bindDeliveryAuthority(ctx context.Context, s *brokerSession, ps
 	return err
 }
 
+// A local media URL uses the broker grant and rechecks current viewer policy.
+// This record remembers the delivered release across plans and restarts.
+func (b *Broker) queueDeliveryAuthority(s *brokerSession, ps *core.PlaySession) {
+	release := s.playID
+	if ps != nil && ps.Resolution != nil && ps.Resolution.Release.ID != "" {
+		release = ps.Resolution.Release.ID
+	}
+	revision := sourceRevision(ps)
+	if revision == "" {
+		revision = release
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	live := b.sessions[s.public.ID]
+	if b.closed || live == nil || live.playID != s.playID {
+		return
+	}
+	b.deliveryOrder++
+	live.deliveryOrder = b.deliveryOrder
+	live.deliveryRelease = release
+	live.deliveryGeneration++
+	row := deliveryAuthority{
+		ViewerID: s.public.ViewerID, ItemID: int64(s.public.Item), Surface: string(s.public.Protocol),
+		DeviceID: s.public.Device.ID, SessionID: live.deliverySession, Generation: live.deliveryGeneration,
+		ReleaseID: release, Revision: revision,
+	}
+	b.deliveryWrites.Enqueue("bind/"+s.public.ID+"/"+s.playID, func(ctx context.Context) error {
+		b.mu.Lock()
+		next := row
+		next.Token = live.deliveryToken
+		b.mu.Unlock()
+		if next.Token == 0 {
+			token, err := reserveDeliveryToken(ctx, b.deps.DB)
+			if err != nil {
+				return err
+			}
+			b.mu.Lock()
+			live.deliveryToken = token
+			b.mu.Unlock()
+			next.Token = token
+		}
+		_, err := publishDeliveryAuthority(ctx, b.deps.DB, next, b.deps.Now())
+		return err
+	})
+}
+
+func (b *Broker) localDeliveryRelease(viewer int64, surface, device string, item core.RatingKey, sessionID string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var release string
+	var order uint64
+	for _, s := range b.sessions {
+		if s.deliveryOrder <= order || s.deliverySession != sessionID || s.public.ViewerID != viewer ||
+			string(s.public.Protocol) != surface || s.public.Device.ID != device || s.public.Item != item {
+			continue
+		}
+		order, release = s.deliveryOrder, s.deliveryRelease
+	}
+	return release
+}
+
 func (b *Broker) rememberedDeliveryRelease(ctx context.Context, viewer int64, surface, device string, item core.RatingKey, sessionID string) (string, error) {
 	if b == nil || b.deps.DB == nil || sessionID == "" {
 		return "", nil
 	}
+	if b.deliveryWrites != nil {
+		if release := b.localDeliveryRelease(viewer, surface, device, item, sessionID); release != "" {
+			return release, nil
+		}
+	}
 	row, ok, err := lookupDeliveryAuthority(ctx, b.deps.DB, viewer, int64(item), surface, device)
 	if err != nil || !ok || row.SessionID != sessionID || row.ReleaseID == "" {
 		return "", err
+	}
+	if b.deliveryWrites != nil {
+		var active bool
+		err = b.deps.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capability_headers WHERE namespace=? AND digest=? AND viewer_id=? AND surface=? AND device_id=? AND expires>?)`, deliveryNamespace, row.Digest, row.ViewerID, row.Surface, row.DeviceID, b.deps.Now().UnixMilli()).Scan(&active)
+		if err != nil || !active {
+			return "", err
+		}
+		b.deliveryWrites.Enqueue("renew/"+row.Digest, func(ctx context.Context) error {
+			err := renewDeliveryAuthority(ctx, b.deps.DB, row, b.deps.Now())
+			if errors.Is(err, core.ErrNotAvailable) {
+				return nil // A newer delivery replaced this grant while it was queued.
+			}
+			return err
+		})
+		return row.ReleaseID, nil
 	}
 	if err = renewDeliveryAuthority(ctx, b.deps.DB, row, b.deps.Now()); err != nil {
 		// The header is the grant. Once it has expired or been removed, this
@@ -256,7 +356,7 @@ func publishDeliveryAuthority(ctx context.Context, db *sql.DB, next deliveryAuth
 		return false, nil
 	}
 	digest := lazyHash(fmt.Sprintf("%d\x00%s\x00%d\x00%s\x00%s", next.Token, next.SessionID, next.Generation, next.ReleaseID, next.Revision))
-	header := capability.Header{HeaderScope: scope, Digest: digest, ExpiresMillis: now.Add(2 * time.Hour).UnixMilli()}
+	header := capability.Header{HeaderScope: scope, Digest: digest, ExpiresMillis: now.Add(deliveryLifetime(next.Surface)).UnixMilli()}
 	if current.Digest != "" {
 		if _, err = tx.ExecContext(ctx, `DELETE FROM capability_claims WHERE namespace=? AND digest=? AND purpose=?`, deliveryNamespace, current.Digest, capability.RetirementOwnerClaim); err != nil {
 			return false, err
@@ -265,8 +365,15 @@ func publishDeliveryAuthority(ctx context.Context, db *sql.DB, next deliveryAuth
 			return false, err
 		}
 	}
-	if err = capability.AdmitHeadersInTx(ctx, db, tx, []capability.Header{header}, capability.Limits{PerScope: 256, PerShard: 4096}); err != nil {
-		return false, err
+	// publishDeliveryAuthority is the only AdmitHeadersInTx writer for
+	// sessions.delivery, and every header it writes expires at now+its surface
+	// lifetime on this same clock. An expired grant authorizes nothing (renewal needs a live
+	// header), and retireExpiredDeliveryInTx drains expired rows in this
+	// transaction. Charging only live headers stops a viewer's expired backlog
+	// from refusing its own new grant.
+	limits := capability.Limits{PerScope: 256, PerShard: 4096, LiveAfterMillis: now.UnixMilli()}
+	if err = capability.AdmitHeadersInTx(ctx, db, tx, []capability.Header{header}, limits); err != nil {
+		return false, tagCapacityDomain(err, "delivery")
 	}
 	claimed, err := capability.ClaimHeaderInTx(ctx, db, tx, header, capability.RetirementOwnerClaim, now.UnixMilli())
 	if err != nil {
@@ -321,11 +428,15 @@ func retireExpiredDeliveryInTx(ctx context.Context, tx *sql.Tx, viewer int64, no
 		}
 		stale = append(stale, e)
 	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
 	if err = rows.Close(); err != nil {
 		return err
 	}
 	for _, e := range stale {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM sessions_delivery_authority WHERE viewer_id=? AND surface=? AND device_id=? AND header_digest=?`, e.scope.ViewerID, e.scope.Surface, e.scope.DeviceID, e.digest); err != nil {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM sessions_delivery_authority WHERE header_digest=? AND viewer_id=? AND surface=? AND device_id=?`, e.digest, e.scope.ViewerID, e.scope.Surface, e.scope.DeviceID); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM capability_claims WHERE namespace=? AND digest=?`, deliveryNamespace, e.digest); err != nil {
@@ -359,7 +470,7 @@ func renewDeliveryAuthority(ctx context.Context, db *sql.DB, row deliveryAuthori
 		return err
 	}
 	defer tx.Rollback()
-	header := capability.Header{HeaderScope: capability.HeaderScope{Namespace: deliveryNamespace, ViewerID: row.ViewerID, Surface: row.Surface, DeviceID: row.DeviceID}, Digest: row.Digest, ExpiresMillis: now.Add(2 * time.Hour).UnixMilli()}
+	header := capability.Header{HeaderScope: capability.HeaderScope{Namespace: deliveryNamespace, ViewerID: row.ViewerID, Surface: row.Surface, DeviceID: row.DeviceID}, Digest: row.Digest, ExpiresMillis: now.Add(deliveryLifetime(row.Surface)).UnixMilli()}
 	ok, err := capability.RenewHeaderInTx(ctx, db, tx, header, now.UnixMilli())
 	if err != nil || !ok {
 		if err == nil {

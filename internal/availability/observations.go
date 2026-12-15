@@ -1,45 +1,145 @@
 package availability
 
 import (
+	"cmp"
 	"context"
+	"slices"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
-// RecordSearch retains descriptors from an actual requested search. It does not
-// initiate searches, grab media or claim health. Post-date accepted matches
-// open availability_gate immediately; pre-date matches queue verification.
-func (s *Service) RecordSearch(ctx context.Context, t *core.Title, rs []core.Release) {
-	if t == nil || !evidenceWindow(*t, s.now(), s.cfg().Availability) || !t.IsReleased(s.now()) {
-		return
+// RecordSearch retains descriptors for local reuse. An explicit search or a
+// cached answer to it can open the gate for a released title if a source
+// passes the owner's quality policy. Search evidence does not verify health.
+func (s *Service) RecordSearch(ctx context.Context, t *core.Title, rs []core.Release) error {
+	purpose := core.IndexerPurpose(ctx)
+	interactive := !core.UnattendedIndexerSearch(ctx) && (core.ExplicitPlay(ctx) ||
+		purpose == core.IndexerPurposePlayback || purpose == core.IndexerPurposeConsole || purpose == core.IndexerPurposeDetail)
+	return s.recordSearch(ctx, t, rs, interactive)
+}
+
+func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Release, interactive bool) error {
+	if t == nil || len(rs) == 0 {
+		return nil
 	}
-	feeds := map[string]core.ReleaseFeed{}
-	for _, f := range s.d.Feeds.FeedSources() {
-		feeds[f.Name] = f
-		if f.ID != "" {
-			feeds[f.ID] = f
-		}
+	input := s.discoverySnapshot()
+	if !input.evidenceEligible(*t) || !t.IsReleased(input.now) {
+		return nil
 	}
-	policy := s.policy()
+	kind := hiddenShows
+	if t.Type == core.TypeMovie {
+		kind = hiddenMovies
+	}
+	// Keep the premiere window on the same stronger evidence as the show
+	// gate. A search listing alone should not launch a brand-new series.
+	premiereWaiting := t.Type == core.TypeEpisode && t.Season == 1 && t.Episode == 1 && input.now.Sub(t.Released) < showEvidence
+	canOpen := interactive && s.hasGateTable && !t.Adult &&
+		(t.Key.Kind() == core.KindMovie || t.Key.Kind() == core.KindEpisode) && input.needsEvidence(*t) &&
+		input.availability.ModeFor(kind) == config.ModePlayable &&
+		!s.isGateOpen(ctx, input.gatePolicy, t.Key)
+	cacheOnlyDetail := interactive && core.IndexerPurpose(ctx) == core.IndexerPurposeDetail && core.CachedIndexerSearch(ctx)
+	if cacheOnlyDetail && !canOpen {
+		return nil
+	}
+	type observation struct {
+		release core.Release
+		source  core.ReleaseFeed
+	}
+	var observations []observation
+	var candidates []core.Release
+	var candidateRows []int
 	for _, r := range rs {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		if r.ID == "" {
 			continue
 		}
-		f, ok := feeds[r.Indexer]
-		if !ok {
-			if r.Indexer == "" {
+		f := input.sources.origin(r)
+		if f.ID == "" {
+			if r.Indexer == "" || !input.sources.canUseProbeOrigin(r) {
 				continue
 			}
 			f = core.ReleaseFeed{ID: "probe", Name: r.Indexer, Generation: "probe", Protocol: r.Protocol, Supported: true}
 		}
-		if err := s.remember(ctx, f, *t, r, policy); err != nil {
-			return
+		observations = append(observations, observation{r, f})
+		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
+		if canOpen && s.searchReleaseReachable(input, r, premiereWaiting) {
+			if r.Info.Title == "" && r.Name != "" {
+				r.Info = releaseparse.Parse(r.Name)
+			}
+			candidates = append(candidates, r)
+			candidateRows = append(candidateRows, len(observations)-1)
 		}
 	}
+	recorded := false
+	defer func() {
+		if recorded {
+			select {
+			case s.wake <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	if len(candidates) > 0 {
+		if i := s.firstSearchEvidence(core.WithLocalResponse(ctx), t, candidates); i >= 0 && s.currentGatePolicy() == input.gatePolicy {
+			row := candidateRows[i]
+			match := observations[row]
+			// Save the winning descriptor first so a timeout retaining
+			// alternatives cannot discard the positive evidence.
+			if err := s.remember(ctx, match.source, *t, match.release, input.policy); err == nil {
+				recorded = true
+				observations = slices.Delete(observations, row, row+1)
+				if err := s.openGate(ctx, input.gatePolicy, t.Key, searchEvidenceSource, input.now.Unix()); err != nil {
+					s.log.Debug("availability search evidence could not be saved", "error", err)
+				}
+			}
+		}
+	}
+	// Opening a detail page can reuse a positive cache hit without
+	// rewriting every candidate or queuing work on a cache miss.
+	if !cacheOnlyDetail {
+		for _, o := range observations {
+			if err := s.remember(ctx, o.source, *t, o.release, input.policy); err != nil {
+				return err
+			}
+			recorded = true
+		}
+	}
+	return nil
+}
+
+func (s *Service) searchReleaseReachable(input discoverySnapshot, r core.Release, premiereWaiting bool) bool {
+	if !input.usable(r.Protocol) {
+		return false
+	}
+	switch r.Protocol {
+	case core.ProtocolTorrent:
+		return s.d.CachedRelease != nil && s.d.CachedRelease(r)
+	case "", "usenet":
+		return !premiereWaiting && (r.NZBURL != "" || r.NZBRef != "")
+	default:
+		return !premiereWaiting && r.StreamURL != "" && !r.StreamOnDemand && len(r.DebridUncached) == 0
+	}
+}
+
+func (s *Service) firstSearchEvidence(ctx context.Context, t *core.Title, releases []core.Release) int {
+	if v, ok := s.d.Validator.(interface {
+		SearchEvidenceCandidate(context.Context, *core.Title, []core.Release) int
+	}); ok {
+		return v.SearchEvidenceCandidate(ctx, t, releases)
+	}
+	for i, r := range releases {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, reason, err := s.d.Validator.FeedCandidate(ctx, t, r); err == nil && reason == "" {
+			return i
+		}
+	}
+	return -1
 }
 
 func (s *Service) seedCached(ctx context.Context) error {
@@ -59,19 +159,16 @@ func (s *Service) seedCached(ctx context.Context) error {
 	for i := range rs {
 		rs[i].Info = releaseparse.Parse(rs[i].Name)
 	}
-	feeds := map[string]core.ReleaseFeed{}
-	for _, f := range s.d.Feeds.FeedSources() {
-		feeds[f.Name] = f
-	}
+	feeds := snapshotSources(s.d.Feeds.FeedSources())
 	bySource := map[string][]core.Release{}
 	for _, r := range rs {
-		bySource[r.Indexer] = append(bySource[r.Indexer], r)
+		if f := feeds.origin(r); f.ID != "" {
+			bySource[f.ID] = append(bySource[f.ID], r)
+		}
 	}
-	for name, batch := range bySource {
-		if f, ok := feeds[name]; ok {
-			if err := s.retainFeed(ctx, f, batch); err != nil {
-				return err
-			}
+	for id, batch := range bySource {
+		if err := s.retainFeed(ctx, feeds.byID[id], batch); err != nil {
+			return err
 		}
 	}
 	matches, err := s.d.Catalog.ReleaseMatches(ctx, rs)
@@ -79,9 +176,11 @@ func (s *Service) seedCached(ctx context.Context) error {
 		return err
 	}
 	// One local catalogue match pass, no search for the old library or missing items.
-	for _, r := range rs {
-		for _, t := range matches[r.ID] {
-			s.RecordSearch(ctx, &t, []core.Release{r})
+	for i, r := range rs {
+		for _, t := range matches[i] {
+			if err := s.recordSearch(ctx, &t, []core.Release{r}, false); err != nil {
+				return err
+			}
 		}
 	}
 	return ctx.Err()
@@ -96,7 +195,10 @@ func (s *Service) retainFeed(ctx context.Context, f core.ReleaseFeed, rs []core.
 		if r.ID == "" {
 			continue
 		}
-		name := releaseparse.NormalizeTitle(releaseparse.Parse(r.Name).Title)
+		if r.Info.Title == "" && r.Name != "" {
+			r.Info = releaseparse.Parse(r.Name)
+		}
+		name := releaseparse.NormalizeTitle(r.Info.Title)
 		if name == "" {
 			continue
 		}

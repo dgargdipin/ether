@@ -55,7 +55,7 @@ func TestItemDetailPassesVerifiedPeer(t *testing.T) {
 
 func TestItemDoesNotAdvertiseUnsupportedDeleteOrDownload(t *testing.T) {
 	i := &instance{protocol: "jellyfin"}
-	item := i.itemDTO(frontend.Title{Key: 5, Type: "movie"}, frontend.WatchStatus{})
+	item := i.itemDTO(nil, frontend.Title{Key: 5, Type: "movie"}, frontend.WatchStatus{})
 	if item["CanDelete"] != false || item["CanDownload"] != false {
 		t.Fatal(item)
 	}
@@ -238,6 +238,30 @@ func TestLibraryQueriesUseNeutralFilters(t *testing.T) {
 	}
 	if e := doc.Validate("GET", path, w.Code, w.Header().Get("Content-Type"), w.Body.Bytes()); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestItemsZeroLimitReturnsOnlyTheCount(t *testing.T) {
+	exp := frontendtest.Experience{LibraryItemsFunc: func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, _ string, q frontend.ItemQuery) (frontend.Page, error) {
+		if q.Limit <= 0 || q.Limit > maxPageSize || !q.IndexedOnly {
+			t.Fatalf("unbounded count query: %+v", q)
+		}
+		return frontend.Page{Items: []frontend.Title{{Key: 5, Type: "movie", Title: "Found"}}, Total: 50000}, nil
+	}}
+	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+		return &frontend.Viewer{ID: 2}, nil
+	}}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Experience: exp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/Items?Limit=0&StartIndex=20", nil)
+	r.Header.Set("X-Emby-Token", "grant")
+	inst.Handler().ServeHTTP(w, r)
+	body := w.Body.String()
+	if w.Code != 200 || !strings.Contains(body, `"Items":[]`) || !strings.Contains(body, `"TotalRecordCount":50000`) || !strings.Contains(body, `"StartIndex":20`) {
+		t.Fatal(w.Code, body)
 	}
 }
 

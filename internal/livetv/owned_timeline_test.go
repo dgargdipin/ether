@@ -65,6 +65,45 @@ func parseOwned(t *testing.T, body []byte) (target int, segs []renderedSeg) {
 	return target, segs
 }
 
+func TestOwnedTimelineKeepsPublishingWhileReplacementWarms(t *testing.T) {
+	clock := time.Unix(1_000_000, 0)
+	tl := newOwnedTimeline("handoff", slog.New(slog.DiscardHandler), func() time.Time { return clock }, 0,
+		func(slateProfile) *slateClip { return &slateClip{ext: "ts", dur: 2 * time.Second, data: slateTS(0)} })
+	tl.inputHealth = func() (UpstreamHealth, bool) { return UpstreamHealth{Connected: true, Kind: "hls"}, true }
+	tl.expectStart(1, 4*time.Second)
+	tl.ingest(&ownedSegment{ext: "ts", dur: 4 * time.Second})
+	tl.producerChanging()
+	clock = clock.Add(5 * time.Second)
+	tl.tickLocked(clock)
+	tl.ingest(&ownedSegment{ext: "ts", dur: 4 * time.Second, disc: true})
+
+	target, segments := parseOwned(t, tl.render(func(seq int64, _ string) string { return strconv.FormatInt(seq, 10) },
+		func(name string) string { return name }))
+	if target != 4 || len(segments) != 3 || tl.slateSegments != 1 {
+		t.Fatalf("handoff playlist target = %d, segments = %+v, slate segments = %d", target, segments, tl.slateSegments)
+	}
+	for i, seg := range segments {
+		if seg.seq != int64(i) || seg.discSeq != int64(i) {
+			t.Fatalf("segment = %+v, want media and discontinuity sequence %d", seg, i)
+		}
+	}
+	for range 12 {
+		tl.ingest(&ownedSegment{ext: "ts", dur: time.Second})
+	}
+	target, segments = parseOwned(t, tl.render(func(seq int64, _ string) string { return strconv.FormatInt(seq, 10) },
+		func(name string) string { return name }))
+	var duration float64
+	for _, seg := range segments {
+		duration += seg.dur
+		if seg.discSeq != 2 {
+			t.Fatalf("aged playlist lost discontinuity sequence for segment %+v", seg)
+		}
+	}
+	if duration < 3*float64(target) {
+		t.Fatalf("aged playlist holds %vs with a target of %ds", duration, target)
+	}
+}
+
 // The owned timeline's numbering is what lets Ether splice recoveries into
 // one stream. Across a long session with slate runs, codec splices and a
 // sliding window: media sequence numbers only grow, every segment keeps its
@@ -119,9 +158,8 @@ func TestOwnedTimelineSplicesKeepNumberingConsistent(t *testing.T) {
 	if segs := check(); len(segs) != 3 {
 		t.Fatalf("first playlist has %d segments", len(segs))
 	}
-	// The source stalls: nothing until the deadline (target plus half a
-	// second), then slate keeps the playlist moving at real time.
-	advance(4*time.Second + 400*time.Millisecond)
+	// The source stalls: wait for two target durations without new media.
+	advance(8*time.Second - 100*time.Millisecond)
 	if tl.slateSegments != 0 {
 		t.Fatal("slate before the deadline")
 	}
@@ -198,8 +236,8 @@ func TestOwnedTimelineReserveAbsorbsAStall(t *testing.T) {
 }
 
 // A long segment (a copy cut late across a timestamp jump) must not hold
-// the playlist still for its whole length: the next publication, media or
-// slate, comes within a target.
+// the playlist still for its whole length when the next cut is ready. A
+// missing cut only becomes slate after two target durations without media.
 func TestOwnedTimelineAdvancesWithinTargetAfterLongSegment(t *testing.T) {
 	for _, next := range []bool{true, false} {
 		clock := time.Unix(1_000_000, 0)
@@ -221,8 +259,59 @@ func TestOwnedTimelineAdvancesWithinTargetAfterLongSegment(t *testing.T) {
 			tl.tickLocked(clock)
 			tl.mu.Unlock()
 		}
-		if gap := clock.Sub(start); gap > 2900*time.Millisecond {
+		deadline := 4 * time.Second
+		if next {
+			deadline = 2 * time.Second
+		}
+		if gap := clock.Sub(start); tl.nextSeq == published || gap > deadline {
 			t.Fatalf("next segment waiting=%v: playlist unchanged for %v after a 4.1 s segment", next, gap)
 		}
+	}
+}
+
+func TestOwnedCopyOutputDeadlineWithHealthyInput(t *testing.T) {
+	clock := time.Unix(1_000_000, 0)
+	tl := newOwnedTimeline("copy-deadline", slog.New(slog.DiscardHandler), func() time.Time { return clock }, 0,
+		func(slateProfile) *slateClip { return &slateClip{ext: "ts", dur: 2 * time.Second, data: slateTS(0)} })
+	tl.inputHealth = func() (UpstreamHealth, bool) { return UpstreamHealth{Connected: true, Kind: "hls"}, true }
+	tl.setCopyOutputDeadline(true, false)
+	tl.expectStart(1, 6*time.Second)
+	tl.ingest(&ownedSegment{ext: "ts", dur: 5 * time.Second})
+	clock = clock.Add(6 * time.Second)
+	tl.tickLocked(clock)
+	if len(tl.window) != 1 {
+		t.Fatal("replaced the source before the deadline")
+	}
+	clock = clock.Add(250 * time.Millisecond)
+	tl.tickLocked(clock)
+	if len(tl.window) != 2 || !tl.window[1].slate || tl.window[1].seq != 1 || !tl.window[1].disc {
+		t.Fatal("healthy transport kept the copy output deadline from publishing slate")
+	}
+}
+
+func TestOwnedCopyHandoffPacesHolds(t *testing.T) {
+	clock := time.Unix(1_000_000, 0)
+	tl := newOwnedTimeline("copy-handoff", slog.New(slog.DiscardHandler), func() time.Time { return clock }, 0,
+		func(slateProfile) *slateClip { return &slateClip{ext: "ts", dur: 2 * time.Second, data: slateTS(0)} })
+	tl.inputHealth = func() (UpstreamHealth, bool) { return UpstreamHealth{Connected: true, Kind: "hls"}, true }
+	tl.setCopyOutputDeadline(true, true)
+	tl.expectStart(1, 6*time.Second)
+	tl.ingest(&ownedSegment{ext: "ts", dur: 5 * time.Second})
+
+	clock = clock.Add(6*time.Second + 250*time.Millisecond)
+	tl.tickLocked(clock)
+	if len(tl.window) != 2 || !tl.window[1].slate {
+		t.Fatal("copy did not publish a hold at the deadline")
+	}
+	tl.setCopyOutputDeadline(false, true)
+	tl.producerChanging()
+	clock = clock.Add(4 * time.Second)
+	tl.tickLocked(clock)
+	if len(tl.window) != 2 {
+		t.Fatal("handoff published another hold before the playlist deadline")
+	}
+	tl.ingest(&ownedSegment{ext: "ts", dur: 2 * time.Second})
+	if len(tl.window) != 3 || tl.window[2].slate || !tl.window[2].disc {
+		t.Fatal("handoff did not publish the replacement's first media after the hold")
 	}
 }

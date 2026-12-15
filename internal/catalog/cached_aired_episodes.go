@@ -24,20 +24,22 @@ func (c *Catalog) CachedAiredEpisodes(ctx context.Context, show core.RatingKey, 
 	asOf := c.now()
 	where := `t.type='episode' AND t.adult=0 AND t.release_known=1 AND t.released_ts<=?`
 	args := []any{asOf.Unix()}
+	from := "catalog_titles t"
 	if show != 0 {
+		from += c.indexedBy("catalog_titles_episode_aired")
 		where += ` AND t.show_key=?`
 		args = append(args, int64(show))
 	}
 	var total int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles t WHERE `+where, args...).Scan(&total); err != nil {
+	if err := c.metadataReader(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM `+from+` WHERE `+where, args...).Scan(&total); err != nil {
 		return core.Page{}, err
 	}
-	query := `SELECT ` + prefixedCols("t") + ` FROM catalog_titles t WHERE ` + where + ` ORDER BY t.released_ts DESC,t.key ASC LIMIT ? OFFSET ?`
+	query := `SELECT ` + prefixedCols("t") + ` FROM ` + from + ` WHERE ` + where + ` ORDER BY t.released_ts DESC,t.key ASC LIMIT ? OFFSET ?`
 	items, err := c.queryTitles(ctx, query, append(append([]any{}, args...), limit, offset)...)
 	if err != nil {
 		return core.Page{}, err
 	}
-	if err := applyAirAddedTimes(ctx, c.db, items, asOf); err != nil {
+	if err := c.applyAirAddedTimes(ctx, items, asOf); err != nil {
 		return core.Page{}, err
 	}
 	return core.Page{Items: items, Total: total}, nil
@@ -71,12 +73,13 @@ func (c *Catalog) CachedAiredEpisodesMany(ctx context.Context, shows []core.Rati
 	}
 	asOf := c.now()
 	const where = `t.type='episode' AND t.adult=0 AND t.release_known=1 AND t.released_ts<=?`
+	from := "catalog_titles t" + c.indexedBy("catalog_titles_episode_aired")
 	for part := range store.Chunks(keys, airedManyBatch) {
 		args := []any{asOf.Unix()}
 		for _, show := range part {
 			args = append(args, int64(show))
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT t.show_key, COUNT(*) FROM catalog_titles t WHERE `+where+` AND t.show_key IN (`+placeholders(len(part))+`) GROUP BY t.show_key`, args...)
+		rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT t.show_key, COUNT(*) FROM `+from+` WHERE `+where+` AND t.show_key IN (`+placeholders(len(part))+`) GROUP BY t.show_key`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -110,7 +113,7 @@ func (c *Catalog) CachedAiredEpisodesMany(ctx context.Context, shows []core.Rati
 			if out[show].Total == 0 {
 				continue
 			}
-			parts = append(parts, `SELECT * FROM (SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+where+` AND t.show_key=? ORDER BY t.released_ts DESC,t.key ASC LIMIT ?) AS p`)
+			parts = append(parts, `SELECT * FROM (SELECT `+prefixedCols("t")+` FROM `+from+` WHERE `+where+` AND t.show_key=? ORDER BY t.released_ts DESC,t.key ASC LIMIT ?) AS p`)
 			args = append(args, asOf.Unix(), int64(show), limit)
 		}
 		// The outer order is the single-show read's order within each show.
@@ -118,7 +121,7 @@ func (c *Catalog) CachedAiredEpisodesMany(ctx context.Context, shows []core.Rati
 		if err != nil {
 			return nil, err
 		}
-		if err := applyAirAddedTimes(ctx, c.db, items, asOf); err != nil {
+		if err := c.applyAirAddedTimes(ctx, items, asOf); err != nil {
 			return nil, err
 		}
 		for _, item := range items {

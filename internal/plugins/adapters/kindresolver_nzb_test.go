@@ -257,6 +257,10 @@ func TestPluginNZBConformance(t *testing.T) {
 	}
 
 	t.Run("stored links stay private through targeted playback", func(t *testing.T) {
+		// Saved NZBs count toward the release-library limit, so retaining
+		// multiple idle NZBs simultaneously after closing playback requires
+		// removing the 1-byte cap used above to verify non-self-eviction.
+		library.(vault.Capper).SetCapBytes(0)
 		cfg := config.Indexer{ID: "test-indexer", Name: "Test", URL: server.URL, APIKey: testAPIKey, Enabled: true}
 		mgr.Reload([]config.Indexer{cfg})
 		albumLink := server.URL + "/getnzb/album.nzb&i=1&r=~ether.apikey~"

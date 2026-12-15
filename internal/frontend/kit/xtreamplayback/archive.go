@@ -82,6 +82,9 @@ func ServeArchive(w http.ResponseWriter, r *http.Request, host frontend.Host, ar
 	}
 	info, err := archive.StartCatchUp(ctx, admission.Viewer, req, admission.Caps, admission.Device.ID)
 	if err != nil {
+		if frontend.WritePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
+			return
+		}
 		var archive *frontend.CatchUpError
 		status := http.StatusServiceUnavailable
 		switch {

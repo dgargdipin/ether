@@ -346,7 +346,13 @@ func readTools(d Deps) []tools.Tool {
 				core.PublishDescribeProgress(ctx, nil, found)
 				out := make([]any, 0, len(found))
 				for _, t := range found {
-					out = append(out, titleSummary(t))
+					summary := titleSummary(t)
+					selection := map[string]any{"key": t.Key}
+					if title := strings.TrimSpace(t.Title); title == summary["title"] {
+						selection["title"] = title
+					}
+					summary["selection"] = selection
+					out = append(out, summary)
 				}
 				return tools.Result{Data: map[string]any{"results": out}}, nil
 			},
@@ -575,7 +581,7 @@ func readTools(d Deps) []tools.Tool {
 		}),
 		tool(tools.Tool{
 			Name: "sources_list", Title: "Sources", ReadOnly: true,
-			Description: "Configured release sources (indexers, add-ons, providers, debrid) with health or usage. Addresses are shown as host names only; keys never appear.",
+			Description: "Configured release sources (indexers, add-ons, providers, debrid accounts such as Torrin) with the health shown in Sources usage. Health \"ok\" means Healthy in the console. Status reflects runtime availability; use actual usage to assess success rates. Addresses are host names only; keys never appear.",
 			InputSchema: schema(map[string]any{}),
 			Execute: func(ctx context.Context, _ tools.Principal, _ map[string]any) (tools.Result, error) {
 				srcs, err := d.Sources.Sources(ctx)
@@ -649,7 +655,7 @@ func readTools(d Deps) []tools.Tool {
 		}),
 		tool(tools.Tool{
 			Name: "approval_status", Title: "Approval status", ReadOnly: true,
-			Description: "Whether a proposed change is still waiting, was approved or was rejected. Give the approvalId a write tool returned.",
+			Description: "Check the decision and what changed after approval. Give the approvalId a write tool returned.",
 			InputSchema: schema(map[string]any{
 				"approvalId": pString("An approval id from a write tool result", 64),
 			}, "approvalId"),
@@ -680,6 +686,9 @@ func readTools(d Deps) []tools.Tool {
 				}
 				if a.Note != "" {
 					data["note"] = truncate(a.Note, 200)
+				}
+				if a.Outcome.Result != nil {
+					data["result"] = a.Outcome.Result
 				}
 				return tools.Result{Data: data}, nil
 			},

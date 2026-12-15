@@ -21,8 +21,8 @@ func TestParseLRC(t *testing.T) {
 			t.Fatalf("line %d: got %+v want %+v", i, got[i], want[i])
 		}
 	}
-	// Each line ends where the next begins; the last end is unknown.
-	if got[0].End != 15*time.Second || got[3].End != 0 {
+	// Each line ends where the next begins; the last line uses the fallback duration.
+	if got[0].End != 15*time.Second || got[3].End != 69*time.Second+250*time.Millisecond {
 		t.Fatalf("line ends: %v %v", got[0].End, got[3].End)
 	}
 }

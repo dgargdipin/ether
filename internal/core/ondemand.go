@@ -45,6 +45,19 @@ func onDemandStreamsForAvailability(ctx context.Context) bool {
 	return v
 }
 
+// MarkedWithoutOnDemand reports the WithoutOnDemandStreams mark, for the
+// lane shadow.
+func MarkedWithoutOnDemand(ctx context.Context) bool {
+	v, _ := ctx.Value(noOnDemandKey{}).(bool)
+	return v
+}
+
+// MarkedOnDemandForAvailability reports the WithOnDemandStreamsForAvailability
+// mark, for the lane shadow.
+func MarkedOnDemandForAvailability(ctx context.Context) bool {
+	return onDemandStreamsForAvailability(ctx)
+}
+
 // OnDemandStreamsAllowed reports whether ctx may open an on-demand stream
 // link: Play, failover and the owner's own checks may, and a
 // WithOnDemandStreamsForAvailability file-availability check may when the

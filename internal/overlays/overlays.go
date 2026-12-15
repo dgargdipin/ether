@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/artwork/selection"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
@@ -393,53 +394,49 @@ func (s *Service) SaveArtwork(ctx context.Context, key core.RatingKey, v Artwork
 	_, e = s.db.ExecContext(ctx, `INSERT INTO overlays_artwork(item_key,value) VALUES(?,?) ON CONFLICT(item_key) DO UPDATE SET value=excluded.value`, key, string(raw))
 	return e
 }
-func choose(variants []Variant, pinned, fallback, lang string, taste []string) string {
-	if pinned != "" {
-		return pinned
-	}
-	best := fallback
-	score := -1
-	for _, v := range variants {
-		n := 0
-		if v.Language == strings.Split(lang, "-")[0] {
-			n += 100
-		} else if v.Language != "" {
-			continue
-		}
+func choose(variants []Variant, pinned, fallback string, pref selection.Preference, taste []string) string {
+	path, _ := selection.Pick(pref, variants, pinned, fallback, func(v Variant) (string, string, int) {
+		score := 0
 		for _, tag := range v.Tags {
 			for _, want := range taste {
 				if strings.EqualFold(tag, want) {
-					n += 10
+					score++
 				}
 			}
 		}
-		if n > score {
-			best = v.Path
-			score = n
-		}
-	}
-	return best
+		return v.Path, v.Language, score
+	})
+	return path
 }
 
 // Paths returns owner-approved variants, selected by language and actual tags.
 func (s *Service) Paths(ctx context.Context, u *core.User, t *core.Title, lang string) (string, string) {
+	poster, backdrop, _ := s.PathsWithBackdropPin(ctx, u, t, lang)
+	return poster, backdrop
+}
+
+// PathsWithBackdropPin also tells landscape selectors whether the owner
+// explicitly picked the backdrop.
+func (s *Service) PathsWithBackdropPin(ctx context.Context, u *core.User, t *core.Title, lang string) (string, string, bool) {
 	poster, backdrop := t.PosterPath, t.BackdropPath
 	cfg, e := s.Settings(ctx)
 	if e != nil || !cfg.Enabled {
-		return poster, backdrop
+		return poster, backdrop, false
 	}
 	v, e := s.Artwork(ctx, t.Key)
 	if e != nil {
-		return poster, backdrop
+		return poster, backdrop, false
 	}
 	var taste []string
 	if cfg.Personalize && s.o.Taste != nil {
 		taste = s.o.Taste(ctx, u)
 	}
-	if !cfg.Localize {
-		lang = ""
+	var pref selection.Preference
+	if cfg.Localize {
+		pref = selection.New(lang, t.Language)
 	}
-	return choose(v.Posters, v.PinnedPoster, poster, lang, taste), choose(v.Backdrops, v.PinnedBackdrop, backdrop, "", taste)
+	return choose(v.Posters, v.PinnedPoster, poster, pref, taste),
+		choose(v.Backdrops, v.PinnedBackdrop, backdrop, pref, taste), v.PinnedBackdrop != ""
 }
 func (s *Service) Labels(ctx context.Context, u *core.User, t *core.Title) []string {
 	report, err := s.Inspect(ctx, u, t)
@@ -450,16 +447,17 @@ func (s *Service) Labels(ctx context.Context, u *core.User, t *core.Title) []str
 }
 func (s *Service) Version(ctx context.Context, u *core.User, t *core.Title, lang string) string {
 	cfg, _ := s.Settings(ctx)
-	if t.Type == core.TypeEpisode && !cfg.BadgesOnEpisodes() {
-		hash := sha256.Sum256([]byte(t.StillPath))
-		return hex.EncodeToString(hash[:8])
-	}
 	ctx = context.WithValue(ctx, previewSettingsKey{}, cfg)
 	p, b := s.Paths(ctx, u, t, lang)
+	if t.Type == core.TypeEpisode && !cfg.BadgesOnEpisodes() {
+		raw, _ := json.Marshal([]string{t.StillPath, b, t.LogoPath})
+		hash := sha256.Sum256(raw)
+		return hex.EncodeToString(hash[:8])
+	}
 	if t.Type == core.TypeEpisode {
 		p = t.StillPath
 	}
-	labels := visibleLabels(s.presentation(ctx, u, t, cfg).Labels)
+	labels := s.presentation(ctx, u, t, cfg).Labels
 	// Viewer identity and unrelated catalogue updates do not change pixels.
 	parts := []any{s.posterVersion(), p, b, t.LogoPath, labels, pixelStyle(cfg, len(labels) > 0), "compositor-v5"}
 	if gen := s.PosterGeneration(); gen > 0 {
@@ -496,7 +494,7 @@ func (s *Service) PosterSized(ctx context.Context, u *core.User, t *core.Title, 
 	if err != nil {
 		return nil, "", err
 	}
-	if t.Type == core.TypeEpisode && !cfg.BadgesOnEpisodes() {
+	if episodeBadgesOff(t, cfg) {
 		return s.metadataImage(ctx, t.StillPath, width)
 	}
 	ctx = context.WithValue(ctx, previewSettingsKey{}, cfg)
@@ -533,7 +531,6 @@ func (s *Service) compositeSized(ctx context.Context, data []byte, labels []stri
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	labels = visibleLabels(labels)
 	if kitimages.NoStore(ctx) {
 		result, err := s.renderPoster(ctx, data, labels, settings, width)
 		return result, "image/jpeg", err
@@ -556,18 +553,6 @@ func pixelStyle(v Settings, hasLabels bool) [5]string {
 		return [5]string{}
 	}
 	return [5]string{v.Style, v.Position, v.Accent, v.Size, fmt.Sprint(v.HideDot)}
-}
-func visibleLabels(labels []string) []string {
-	out := make([]string, min(len(labels), 6))
-	for i := range out {
-		out[i] = strings.Map(func(r rune) rune {
-			if r < 32 {
-				return -1
-			}
-			return r
-		}, labels[i])
-	}
-	return out
 }
 
 func (s *Service) renderPoster(ctx context.Context, data []byte, labels []string, settings Settings, width int) ([]byte, error) {

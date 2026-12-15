@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -11,7 +12,7 @@ const liveProbeJSON = `{"format":{"format_name":"hls"},"streams":[{"index":0,"co
 func TestLiveProbeDoesNotRetryForUnknownDuration(t *testing.T) {
 	fr := newFakeRunner()
 	fr.probeJSON = []string{liveProbeJSON}
-	m := &Manager{runner: fr, ffprobe: "ffprobe"}
+	m := (&Manager{runner: fr}).setTestState(hardwareState{ffprobe: "ffprobe"})
 	info, err := m.ProbeLive(context.Background(), "https://fixture.invalid/live")
 	if err != nil || info.Duration != 0 || info.Video() == nil || len(fr.probeCalls) != 1 {
 		t.Fatalf("complete live stream retried: info=%+v err=%v calls=%d", info, err, len(fr.probeCalls))
@@ -48,9 +49,9 @@ func TestLiveProbeErrorsNeverCarryCredentials(t *testing.T) {
 			}
 			msg := strings.Repeat("x", 1000) + " " + input + " " + h + " " + strings.Repeat("y", 320) + ": Server returned 403 Forbidden"
 			_, _ = cmd.Stderr.Write([]byte(msg))
-			return context.DeadlineExceeded
+			return errors.New("probe failed")
 		}
-		m := &Manager{runner: fr, ffprobe: "ffprobe"}
+		m := (&Manager{runner: fr}).setTestState(hardwareState{ffprobe: "ffprobe"})
 		var err error
 		if headers == nil {
 			_, err = m.ProbeLive(context.Background(), input)
@@ -65,5 +66,14 @@ func TestLiveProbeErrorsNeverCarryCredentials(t *testing.T) {
 				t.Errorf("headers %v: error carries %q: %v", headers, secret, err)
 			}
 		}
+	}
+}
+
+func TestLiveProbeKeepsTimeoutClassification(t *testing.T) {
+	fr := newFakeRunner()
+	fr.runFunc = func(context.Context, Command) error { return context.DeadlineExceeded }
+	m := (&Manager{runner: fr}).setTestState(hardwareState{ffprobe: "ffprobe"})
+	if _, err := m.ProbeLive(t.Context(), "https://fixture.invalid/live"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("live probe error lost its timeout classification: %v", err)
 	}
 }

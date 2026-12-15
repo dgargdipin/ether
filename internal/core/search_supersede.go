@@ -33,7 +33,8 @@ type searchTurnKey struct {
 type searchTurn struct {
 	query      string
 	generation int64
-	superseded chan struct{}
+	lifetime   context.Context
+	supersede  context.CancelFunc
 	running    map[uint64]context.CancelCauseFunc
 	last       time.Time
 }
@@ -85,7 +86,16 @@ func SearchSuperseded(ctx context.Context) <-chan struct{} {
 	if turn == nil {
 		return nil
 	}
-	return turn.superseded
+	return turn.lifetime.Done()
+}
+
+// SearchTurnLifetime outlives individual requests for a search and ends
+// when a newer search supersedes it.
+func SearchTurnLifetime(ctx context.Context) context.Context {
+	if turn, _ := ctx.Value(searchTurnCtxKey{}).(*searchTurn); turn != nil {
+		return turn.lifetime
+	}
+	return nil
 }
 
 // SearchWasSuperseded reports whether ctx was cancelled because a newer
@@ -124,22 +134,24 @@ func (t *searchTurnTable) enter(ctx context.Context, key searchTurnKey, query st
 	if turn != nil && turn.query != query && generation > 0 && generation < turn.generation && now.Sub(turn.last) < searchGenerationWindow {
 		// A keystroke the client already typed past, arriving late.
 		t.mu.Unlock()
-		stale := &searchTurn{query: query, generation: generation, superseded: make(chan struct{})}
-		close(stale.superseded)
+		lifetime, supersede := context.WithCancel(context.Background())
+		stale := &searchTurn{query: query, generation: generation, lifetime: lifetime}
+		supersede()
 		staleCtx, cancel := context.WithCancelCause(context.WithValue(ctx, searchTurnCtxKey{}, stale))
 		cancel(ErrSearchSuperseded)
 		return staleCtx, func() {}
 	}
 	if turn == nil || turn.query != query {
 		if turn != nil {
-			close(turn.superseded)
+			turn.supersede()
 			for _, cancel := range turn.running {
 				cancels = append(cancels, cancel)
 			}
 		} else if len(t.turns) >= searchTurnsMax {
 			t.evictLocked(now)
 		}
-		turn = &searchTurn{query: query, generation: generation, superseded: make(chan struct{}), running: map[uint64]context.CancelCauseFunc{}}
+		lifetime, supersede := context.WithCancel(context.Background())
+		turn = &searchTurn{query: query, generation: generation, lifetime: lifetime, supersede: supersede, running: map[uint64]context.CancelCauseFunc{}}
 		t.turns[key] = turn
 	}
 	turn.generation = max(turn.generation, generation)
@@ -166,7 +178,7 @@ func (t *searchTurnTable) enter(ctx context.Context, key searchTurnKey, query st
 func (t *searchTurnTable) evictLocked(now time.Time) {
 	for k, turn := range t.turns {
 		if len(turn.running) == 0 && now.Sub(turn.last) >= searchTurnIdle {
-			close(turn.superseded)
+			turn.supersede()
 			delete(t.turns, k)
 		}
 	}
@@ -175,7 +187,7 @@ func (t *searchTurnTable) evictLocked(now time.Time) {
 	}
 	for k, turn := range t.turns {
 		if len(turn.running) == 0 {
-			close(turn.superseded)
+			turn.supersede()
 			delete(t.turns, k)
 		}
 	}

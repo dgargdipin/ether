@@ -365,7 +365,7 @@ func TestMediaBrowserBookDetailAndDownloadFile(t *testing.T) {
 	jf.Handler().ServeHTTP(headRec, headReq)
 	etag := headRec.Header().Get("ETag")
 	if headRec.Code != http.StatusOK || headRec.Header().Get("Content-Type") != "application/epub+zip" || headRec.Body.Len() != 0 ||
-		etag == "" || strings.HasPrefix(etag, "W/") || etag != dlRec.Header().Get("ETag") {
+		etag != "" || dlRec.Header().Get("ETag") != "" {
 		t.Fatalf("HEAD /Download = (%d, %q, etag=%q vs %q, len=%d)", headRec.Code, headRec.Header().Get("Content-Type"), etag, dlRec.Header().Get("ETag"), headRec.Body.Len())
 	}
 	resumeReq := httptest.NewRequest(http.MethodGet, "/Items/"+bookID+"/Download?api_key=grant", nil)

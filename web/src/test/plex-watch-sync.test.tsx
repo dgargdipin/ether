@@ -169,15 +169,7 @@ describe("Plex watch sync", () => {
     const view = renderPlexSync(7, 77);
     expect(await screen.findByRole("heading", { name: "Plex account sync" })).toBeInTheDocument();
     expect(
-      screen.getByText(
-        "Keeps this viewer's watched and in-progress status in step with their Plex account.",
-      ),
-    ).toBeInTheDocument();
-    expect(
       await screen.findByRole("heading", { name: "Plex Media Server Sync" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Keeps watch state in step with your own Plex Media Servers, per viewer."),
     ).toBeInTheDocument();
     expect(screen.getByText("Living room PMS")).toBeInTheDocument();
     expect(screen.getByText("alex · Both · every 10 minutes")).toBeInTheDocument();

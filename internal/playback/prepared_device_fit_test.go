@@ -153,3 +153,34 @@ func TestVelaReplayRechecksRememberedSourceAndRecordsSelection(t *testing.T) {
 	}
 	t.Fatal("replay timeline did not include the Dolby Vision selection reason")
 }
+
+func TestLocalFirstKeepsPausedAutoSource(t *testing.T) {
+	for _, protocol := range []core.Protocol{"plex", "jellyfin"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			h := newHarness(t, []*fakeRelease{mkv("fetched", 2<<30, 136*time.Minute)}, []string{"fetched"}, func(h *harness, _ *Options) {
+				h.resolver.candidates[0].Protocol = core.ProtocolUsenet
+			})
+			caps := defaultCaps("paused-client")
+			caps.Protocol = protocol
+			ctx := t.Context()
+			prepare := func() (*core.PlaySession, error) {
+				if protocol == "plex" {
+					return h.m.PrepareWithin(ctx, 0, owner, movieKey, caps, "", false)
+				}
+				return h.m.PrepareSurface(core.WithPlaybackDelivery(ctx), owner, movieKey, caps, "", false)
+			}
+			before, err := prepare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.m.PlaybackProgress(owner.ID, caps.ClientID, movieKey, 5*time.Minute, "paused")
+			after, err := prepare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.ID != before.ID {
+				t.Fatalf("paused prepare replaced session %s with %s", before.ID, after.ID)
+			}
+		})
+	}
+}

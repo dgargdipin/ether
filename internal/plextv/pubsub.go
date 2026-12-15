@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/egress"
 	"strconv"
@@ -190,8 +191,11 @@ func (p *Presence) Run(ctx context.Context) {
 				backoff = min(backoff*2, p.o.MaxBackoff)
 				continue
 			}
-			if failures >= 3 && len(hosts) > 0 && len(h) > 1 && h[0] == hosts[0] {
-				h = append(h[1:], h[0]) // rotate away from the failing host
+			if failures >= 3 && len(hosts) > 0 {
+				if i := slices.Index(h, hosts[0]); i >= 0 {
+					next := (i + 1) % len(h)
+					h = append(slices.Clone(h[next:]), h[:next]...)
+				}
 			}
 			hosts, failures = h, 0
 		}
@@ -234,7 +238,7 @@ func (p *Presence) stream(ctx context.Context, host string, owner int64, machine
 	defer watchdog.Stop()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.o.StreamURL(host, owner, machine, token), nil)
 	if err != nil {
-		return err
+		return redactToken(err, token)
 	}
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("User-Agent", "PlexMediaServer-EventSourceClient/"+p.o.Client.id.Version)
@@ -251,7 +255,8 @@ func (p *Presence) stream(ctx context.Context, host string, owner int64, machine
 	})
 	p.o.Client.log.Info("plex.tv presence connected", "host", host)
 	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	const eventLimit = 1 << 20
+	sc.Buffer(make([]byte, 64<<10), eventLimit)
 	var data strings.Builder
 	for sc.Scan() {
 		watchdog.Reset(p.o.IdleTimeout)
@@ -263,10 +268,14 @@ func (p *Presence) stream(ctx context.Context, host string, owner int64, machine
 				data.Reset()
 			}
 		case strings.HasPrefix(line, "data:"):
+			payload := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
+			if data.Len()+len(payload)+1 > eventLimit {
+				return fmt.Errorf("pubsub %s: event too large", host)
+			}
 			if data.Len() > 0 {
 				data.WriteByte('\n')
 			}
-			data.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+			data.WriteString(payload)
 		}
 	}
 	if data.Len() > 0 {
@@ -298,7 +307,7 @@ func redactToken(err error, token string) error {
 	if token == "" {
 		return err
 	}
-	return errors.New(strings.ReplaceAll(err.Error(), token, "REDACTED"))
+	return errors.New(strings.NewReplacer(url.QueryEscape(token), "REDACTED", token, "REDACTED").Replace(err.Error()))
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

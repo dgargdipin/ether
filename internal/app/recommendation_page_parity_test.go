@@ -66,7 +66,11 @@ func checkLibraryPreviewMatchesVela(t *testing.T, media core.MediaType, useDefau
 			upNext = append(upNext, frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &title})
 		}
 		source.library = []frontend.Row{
-			{ID: "tv.trending@2", Kind: "trending", Title: "Trending", Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &core.Title{Key: core.ShowKey(33), Type: core.TypeShow, Title: "Trending show"}}}},
+			{ID: "tv.trending@2", Kind: "trending", Title: "Trending", Entries: []frontend.RowEntry{
+				{Kind: frontend.RowEntryTitle, Title: &core.Title{Key: core.ShowKey(33), Type: core.TypeShow, Title: "Trending first"}},
+				{Kind: frontend.RowEntryTitle, Title: &core.Title{Key: core.ShowKey(35), Type: core.TypeShow, Title: "Trending second"}},
+				{Kind: frontend.RowEntryTitle, Title: &core.Title{Key: core.ShowKey(34), Type: core.TypeShow, Title: "Trending third"}},
+			}},
 			{ID: "tv.inprogress.2", Kind: "continue-watching", Title: "Continue Watching", Purpose: frontend.RowContinue, Entries: episodes},
 			{ID: "tv.ondeck@2", Kind: "up-next", Title: "Up Next", Purpose: frontend.RowNextUp, Entries: upNext},
 		}
@@ -103,18 +107,20 @@ func checkLibraryPreviewMatchesVela(t *testing.T, media core.MediaType, useDefau
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.frontends.velaExperience = &surfaceExperience{Service: service, active: a.users.ActiveUser, protocol: "vela"}
+	a.frontends.designerExperience.rowCandidates = rowService
+	a.frontends.velaExperience = &surfaceExperience{Service: service, active: a.users.ActiveUser, protocol: "vela", rowCandidates: rowService}
 	key := core.LibraryPage(core.LibraryID(id), "recommended")
-	page := core.RowPage{Key: key, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
+	page := core.RowPage{Key: key, Rows: []core.Row{
 		{ID: "raaaaaaaa", Source: core.RowSource{Kind: "recently-added"},
 			Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1}},
 		{ID: "rbbbbbbbb", Source: core.RowSource{Kind: "continue-watching"},
 			Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2}},
 	}}
 	if media == core.TypeShow {
+		page.ListOrder = true
 		page.Rows[0].Source.Kind = "continue-watching"
 		page.Rows[1].Source.Kind = "up-next"
-		page.Rows = append(page.Rows, core.Row{ID: "rcccccccc", Source: core.RowSource{Kind: "trending"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}})
+		page.Rows = append(page.Rows, core.Row{ID: "rcccccccc", Source: core.RowSource{Kind: "picked-by-ether"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}})
 	}
 	var defaultRows []core.Row
 	if useDefault {
@@ -135,26 +141,27 @@ func checkLibraryPreviewMatchesVela(t *testing.T, media core.MediaType, useDefau
 	if err != nil {
 		t.Fatal(err)
 	}
-	preview, err := a.personalize.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{Device: core.DeviceWeb, At: at, Count: 50})
+	preview, err := a.personalize.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{At: at, Count: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if media == core.TypeShow && !useDefault {
-		ghost := slices.IndexFunc(preview.Rows, func(r core.HomeRow) bool { return r.RowID == page.Rows[0].ID })
-		if ghost == -1 || !preview.Rows[ghost].Ghost || preview.Rows[ghost].EmptyReason != "home-overlap" || preview.Rows[ghost].EmptyCount != 5 {
-			t.Fatalf("expected Home overlap for all five Continue Watching titles: %+v", preview.Rows)
+		resume := slices.IndexFunc(preview.Rows, func(r core.HomeRow) bool { return r.RowID == page.Rows[0].ID })
+		if resume == -1 || preview.Rows[resume].Ghost || len(preview.Rows[resume].Items) != 5 {
+			t.Fatalf("expected all five Continue Watching titles in the library preview: %+v", preview.Rows)
 		}
-		if len(rows) == 0 || rows[0].Layout.Present.RowID != page.Rows[1].ID || len(rows[0].Entries) != 3 {
-			t.Fatalf("expected fixed Up Next with three episodes before Trending: %+v", rows)
+		if len(rows) < 2 || rows[0].Layout.Present.RowID != page.Rows[0].ID || len(rows[0].Entries) != 5 ||
+			rows[1].Layout.Present.RowID != page.Rows[1].ID || len(rows[1].Entries) != 3 {
+			t.Fatalf("expected Continue Watching and Up Next with all their titles: %+v", rows)
 		}
 		drawer, err := a.personalize.PreviewPageRow(ctx, viewer, key, core.RowPreviewRequest{
-			Page: &page, Row: page.Rows[0], Device: core.DeviceWeb, At: at,
+			Page: &page, Row: page.Rows[0], At: at,
 		})
-		if err != nil || len(drawer.Rows) != 1 || drawer.Rows[0].EmptyReason != "home-overlap" {
+		if err != nil || len(drawer.Rows) != 1 || len(drawer.Rows[0].Items) != 5 {
 			t.Fatalf("Content preview = %+v, %v", drawer, err)
 		}
 	}
-	shown := slices.DeleteFunc(preview.Rows, func(row core.HomeRow) bool { return row.Ghost || row.PageFull })
+	shown := slices.DeleteFunc(preview.Rows, func(row core.HomeRow) bool { return row.Ghost })
 	if useDefault {
 		if len(rows) < 2 || rows[0].Purpose != frontend.RowContinue || len(rows[0].Entries) != 5 {
 			t.Fatalf("expected Continue Watching with five titles and additional rows on the default TV page: %+v", rows)
@@ -164,8 +171,8 @@ func checkLibraryPreviewMatchesVela(t *testing.T, media core.MediaType, useDefau
 				t.Errorf("visible row %s (%s) is missing from the default TV editor", row.HubID, row.RowID)
 			}
 		}
-	} else if len(rows) != 2 {
-		t.Fatalf("Vela rows = %d, expected both fixture rows", len(rows))
+	} else if len(rows) != len(page.Rows) {
+		t.Fatalf("Vela rows = %d, expected every fixture row (%d)", len(rows), len(page.Rows))
 	}
 	if len(shown) != len(rows) {
 		for _, row := range shown {
@@ -205,7 +212,7 @@ func (rows parityRowCandidates) Rows(_ context.Context, req frontend.RowRequest)
 	return cloneHomeRows(rows.library), nil
 }
 
-func TestVelaFirstLibraryVisitMatchesPreviewAcrossModelPublication(t *testing.T) {
+func TestFirstLibraryVisitMatchesPreviewAcrossModelPublication(t *testing.T) {
 	ctx := t.Context()
 	at := time.Date(2026, time.December, 5, 20, 0, 10, 0, time.Local)
 	a := setupTestAppConfigured(t, true, Options{fixtureNow: func() time.Time { return at }}, func(cfg *config.Config) {
@@ -221,17 +228,23 @@ func TestVelaFirstLibraryVisitMatchesPreviewAcrossModelPublication(t *testing.T)
 	a.catalog.FreezeCacheMinute()
 	seed := func(start int64, votes int) {
 		t.Helper()
-		for n := start; n < start+24; n++ {
+		genres := []string{"Comedy", "Animation", "Action", "Drama", "Horror", "Fantasy"}
+		for n := start; n < start+96; n++ {
 			runtime := 90 * time.Minute
 			if (n-start)%2 == 1 {
 				runtime = 120 * time.Minute
 			}
 			title := core.Title{Key: core.MovieKey(n), Type: core.TypeMovie, IDs: core.IDs{TMDB: n},
 				Title: fmt.Sprintf("Test movie %d", n), Year: 2000, Released: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC),
-				Runtime: runtime, Genres: []string{"Comedy"}, Rating: 9.5, VoteCount: votes, Popularity: float64(votes), PosterPath: "/poster.jpg"}
+				Runtime: runtime, Genres: []string{genres[(n-start)%int64(len(genres))]}, Rating: 9.5, VoteCount: votes, Popularity: float64(votes), PosterPath: "/poster.jpg"}
 			if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
 				t.Fatal(err)
 			}
+		}
+		// Publish the seeded rank windows before building the preview model.
+		// Startup may have built its first rank from a partially seeded catalogue.
+		if _, err := a.catalog.RebuildRank(ctx); err != nil {
+			t.Fatal(err)
 		}
 	}
 	seed(1, 5000)
@@ -239,24 +252,42 @@ func TestVelaFirstLibraryVisitMatchesPreviewAcrossModelPublication(t *testing.T)
 		t.Fatal(err)
 	}
 	key := core.LibraryPage(core.LibraryMovies, "recommended")
-	if _, err := a.personalize.SavePage(ctx, core.RowPage{Key: key, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
-		{ID: "raaaaaaaa", Name: "Top rated movies", Source: core.RowSource{Kind: "top-rated"}, Look: core.RowLook{KeepWhole: true}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
-		{ID: "rbbbbbbbb", Name: "Quick movies", Source: core.RowSource{Kind: "short-on-time"}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1}},
-	}}); err != nil {
+	skipHome := false
+	library := core.RowPage{Key: key, ListOrder: true, SkipHome: &skipHome, Rows: []core.Row{
+		{ID: "rbbbbbbbb", Name: "Quick movies", Source: core.RowSource{Kind: "short-on-time"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
+		{ID: "raaaaaaaa", Name: "Top rated movies", Source: core.RowSource{Kind: "top-rated"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
+	}}
+	for range 15 {
+		library.Rows = append(library.Rows, core.Row{Source: core.RowSource{Kind: "picked-by-ether"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}})
+	}
+	if _, err := a.personalize.SavePage(ctx, library); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := a.personalize.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{Device: core.DeviceWeb, At: at, Count: 12})
+	// Home and the library have independent Designer pages. Put the same
+	// automatic slots on both and verify their own order across clients.
+	home := core.RowPage{Key: core.PageHome, ListOrder: true}
+	for range 17 {
+		home.Rows = append(home.Rows, core.Row{Source: core.RowSource{Kind: "picked-by-ether"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}})
+	}
+	if _, err := a.personalize.SavePage(ctx, home); err != nil {
+		t.Fatal(err)
+	}
+	homePreview, err := a.personalize.PreviewPage(ctx, viewer, core.PageHome, core.PagePreviewRequest{At: at, Count: 12})
 	if err != nil {
 		t.Fatal(err)
 	}
-	shown := slices.DeleteFunc(preview.Rows, func(row core.HomeRow) bool { return row.Hidden || row.Ghost || row.PageFull })
-	if len(shown) != 2 || len(shown[0].Items) == 0 || len(shown[1].Items) == 0 || preview.PersonalPicksPendingFor != "" {
+	preview, err := a.personalize.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{At: at, Count: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := slices.DeleteFunc(preview.Rows, func(row core.HomeRow) bool { return row.Hidden || row.Ghost })
+	if len(shown) < 3 || len(shown[0].Items) == 0 || len(shown[1].Items) == 0 || preview.PersonalPicksPendingFor != "" {
 		for _, row := range preview.Rows {
 			t.Logf("%s (%s): %d items, %s", row.Title, row.RowID, len(row.Items), row.HiddenReason)
 		}
 		t.Fatalf("warm preview: %d populated rows, pending for %q", len(shown), preview.PersonalPicksPendingFor)
 	}
-	previewRevision := a.personalize.VelaListingRevision(viewer.ID, at)
+	previewRevision := a.personalize.PageListingRevision(viewer.ID, at)
 	seed(101, 50000)
 	if err := a.personalize.Rebuild(ctx, viewer); err != nil {
 		t.Fatal(err)
@@ -309,7 +340,138 @@ func TestVelaFirstLibraryVisitMatchesPreviewAcrossModelPublication(t *testing.T)
 			t.Errorf("row %d: first visit %s %q %v, preview %s %q %v", n, got.Key, got.Name, titles, want.RowID, want.Title, wantTitles)
 		}
 	}
-	if got := a.personalize.VelaListingRevision(viewer.ID, at); got != previewRevision {
+	for _, page := range []struct {
+		path, view string
+		placement  frontend.Placement
+		preview    []core.HomeRow
+	}{
+		{"/hubs/sections/1?count=20", "1", frontend.PlacementLibrary, shown},
+		{"/hubs?count=20", "", frontend.PlacementHome, homePreview.Rows},
+	} {
+		var want []string
+		for _, row := range page.preview {
+			if !row.Hidden && !row.Ghost {
+				want = append(want, row.HubID)
+			}
+		}
+		if len(want) == 0 {
+			t.Fatalf("%s: fixture produced no preview rows", page.path)
+		}
+		plexReq := httptest.NewRequest(http.MethodGet, page.path, nil).WithContext(ctx)
+		plexReq.Header.Set("X-Plex-Token", "test-owner")
+		plexReq.Header.Set("X-Plex-Product", "Plex Web")
+		plexReq.Header.Set("Accept", "application/json")
+		plexRec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(plexRec, plexReq)
+		var plexBody struct {
+			MediaContainer struct {
+				Hub []struct{ HubIdentifier string }
+			}
+		}
+		if plexRec.Code != http.StatusOK || json.Unmarshal(plexRec.Body.Bytes(), &plexBody) != nil {
+			t.Fatalf("%s: %d %s", page.path, plexRec.Code, plexRec.Body)
+		}
+		var plexIDs []string
+		for _, row := range plexBody.MediaContainer.Hub {
+			plexIDs = append(plexIDs, row.HubIdentifier)
+		}
+		if !slices.Equal(plexIDs, want) {
+			t.Errorf("%s IDs = %v, preview = %v", page.path, plexIDs, want)
+		}
+		for _, protocol := range []core.Protocol{"jellyfin", "emby", "vela"} {
+			exp, err := a.newSurfaceExperience(protocol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := exp.Rows(ctx, frontend.RowRequest{Viewer: viewer, Device: core.Device{ID: "parity", Platform: "Web"}, Placement: page.placement, ViewID: page.view, Limit: 50})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []string
+			for _, row := range rows {
+				ids = append(ids, row.ID)
+			}
+			if !slices.Equal(ids, want) {
+				t.Errorf("%s %s IDs = %v, preview = %v", protocol, page.path, ids, want)
+			}
+		}
+	}
+	if got := a.personalize.PageListingRevision(viewer.ID, at); got != previewRevision {
 		t.Errorf("first visit model revision = %s, preview = %s", got, previewRevision)
+	}
+}
+
+func TestHomePreviewUsesVelaActivityAndLiveRows(t *testing.T) {
+	a := setupTestApp(t, true)
+	ctx := t.Context()
+	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "owner-token"); err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := a.users.Owner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	episode := func(show int64, number int) frontend.RowEntry {
+		title := core.Title{Key: core.EpisodeKey(show, 1, number), Type: core.TypeEpisode}
+		return frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &title}
+	}
+	cw := []frontend.RowEntry{episode(1, 1), episode(2, 1), episode(3, 1), episode(4, 1), episode(5, 1)}
+	next := []frontend.RowEntry{cw[0], episode(2, 2), cw[4], episode(6, 1), episode(7, 1)}
+	live := &frontend.RowLiveChannel{ID: "news", Name: "News"}
+	source := parityRowCandidates{home: []frontend.Row{
+		{ID: "home.continue", Kind: "continue-watching", Title: "Continue Watching", Purpose: frontend.RowContinue, Entries: cw},
+		{ID: "home.ondeck", Kind: "up-next", Title: "Up Next", Purpose: frontend.RowNextUp, Entries: next},
+		{ID: "live", Kind: "live", Title: "On Now", Purpose: frontend.RowLive,
+			Entries: []frontend.RowEntry{{Kind: frontend.RowEntryLiveChannel, LiveChannel: live}}},
+	}}
+	exp := a.frontends.velaExperience
+	rowService, err := experience.NewRowsService(experience.RowServiceDeps{
+		Source: source, Receipts: exp.receipts, RankedSource: true,
+		Visibility: experienceVisibility(a.safety, a.catalog.CachedGet, nil, nil, a.configuredLibraries()),
+		Active:     func(context.Context, *core.User) bool { return true },
+		AllowRow:   func(context.Context, *core.User, frontend.Row) bool { return true },
+		AllowEntry: func(context.Context, *core.User, frontend.RowEntry) bool { return true },
+		Situation: func(ctx context.Context, _ frontend.RowRequest) (core.HomeSituation, error) {
+			return ctx.Value(experienceSituationKey{}).(core.HomeSituation), nil
+		},
+		Layout: func(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+			sit := ctx.Value(experienceSituationKey{}).(core.HomeSituation)
+			sit.Protocol = "vela"
+			return experience.LayoutRows(ctx, a.personalize, nil, req, sit, rows)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.frontends.designerExperience.rowCandidates = rowService
+	page := core.RowPage{Key: core.PageHome, ListOrder: true, Rows: []core.Row{
+		{ID: "raaaaaaaa", Source: core.RowSource{Kind: "continue-watching"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
+		{ID: "rbbbbbbbb", Source: core.RowSource{Kind: "up-next"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
+		{ID: "rcccccccc", Source: core.RowSource{Kind: "live"}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
+	}}
+	if _, err := a.personalize.SavePage(ctx, page); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, time.November, 21, 20, 0, 0, 0, time.Local)
+	req := frontend.RowRequest{Viewer: viewer, Placement: frontend.PlacementHome, Device: frontend.Device{ID: "client", Product: "Vela", Platform: "tvOS"}, Limit: 50}
+	client, err := snapshotRowCandidates(ctx, rowService, req, situationAt(req, at), "vela")
+	if err != nil || len(client) != 3 || len(client[1].Entries) != len(next) {
+		t.Fatalf("Vela snapshot = %+v, %v", client, err)
+	}
+	preview, err := a.personalize.PreviewPage(ctx, viewer, core.PageHome, core.PagePreviewRequest{At: at, Count: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := slices.DeleteFunc(preview.Rows, func(r core.HomeRow) bool { return r.Hidden })
+	if len(shown) != 3 || len(shown[0].Items) != 4 || len(shown[1].Items) != 4 || len(shown[2].Items) != 1 {
+		t.Fatalf("expected three populated preview rows: %+v", shown)
+	}
+	for i, title := range shown[1].Items {
+		if want := client[1].Entries[i].Title.Key; title.Key != want {
+			t.Errorf("Up Next item %d = %s, want %s", i, title.Key, want)
+		}
+	}
+	if got := shown[2].Items[0].Title; got != client[2].Entries[0].LiveChannel.Name {
+		t.Errorf("live preview title = %q", got)
 	}
 }

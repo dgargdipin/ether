@@ -39,6 +39,9 @@ func plexAccountID(u frontend.User) int64 {
 // plexAccountName returns the non-empty account name to emit for u. Managed
 // Plex Home users have no plex.tv username, so Title supplies the display name.
 func plexAccountName(u frontend.User) string {
+	if u.ProfileName != "" {
+		return u.ProfileName
+	}
 	if u.Username != "" {
 		return u.Username
 	}

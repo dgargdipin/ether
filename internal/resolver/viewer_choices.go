@@ -218,7 +218,7 @@ func (s *Service) RecordViewerChoice(ctx context.Context, userID int64, title *c
 	// Only store non-auto logical slot selectors; concrete release ids live in
 	// rel.ID so slots can be reused across episodes.
 	storedSelector := ""
-	if slot, ok := parseVersionSlot(selector); ok && slot.Kind != "auto" {
+	if slot, ok := parseVersionSlot(selector); ok && slot.Kind != "auto" && slot.Kind != "copy" {
 		storedSelector = selector
 	}
 	now := s.now()
@@ -233,7 +233,7 @@ func (s *Service) RecordViewerChoice(ctx context.Context, userID int64, title *c
 		ChosenAt: now,
 	}
 	choices := []ViewerChoice{titleChoice}
-	if title.Key.Kind() == core.KindEpisode || (title.Key.IsPluginKey() && title.Type == core.TypeEpisode) {
+	if !core.ViewerChoiceTitleOnly(ctx) && (title.Key.Kind() == core.KindEpisode || (title.Key.IsPluginKey() && title.Type == core.TypeEpisode)) {
 		if showKey := showKeyForTitle(title); showKey.Valid() && showKey != title.Key && (profile.Height > 0 || profile.DynamicRange != "" || profile.SourceClass != "" || storedSelector != "") {
 			choices = append(choices, ViewerChoice{
 				UserID:   userID,
@@ -481,6 +481,10 @@ func (s *Service) ActiveViewerChoiceRelease(req core.ResolveRequest) string {
 		return ""
 	}
 	if vc := s.viewerTitleChoiceForResolve(req, nil); vc != nil {
+		profile := s.ProfileForTitle(context.Background(), req.Client, req.User, req.Title)
+		if releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client) != core.ThreeDOff {
+			return ""
+		}
 		return vc.Release.ID
 	}
 	return ""
@@ -617,11 +621,30 @@ func (s *Service) SetLocalCacheLookup(fn func(releaseID string) bool) {
 
 // VersionSourceUnavailable checks only recorded failures and rejections.
 func (s *Service) VersionSourceUnavailable(titleKey core.RatingKey, rel core.Release) bool {
+	if s.titleReleaseBlocked(titleKey, rel.ID) {
+		return true
+	}
+	if pin, ok := s.PinFor(titleKey); ok && pin.Release.ID == rel.ID {
+		return false
+	}
 	if rel.ID == "" {
 		return false
 	}
 	if s.isBadRelease(rel) || s.recentlyFailedRelease(rel) {
 		return true
+	}
+	if rel.Protocol == core.ProtocolTorrent && !rel.OpensOnDemand() && (s.cachedOnly() || rel.Private && !rel.HasTorrentDownloadSource()) {
+		s.cfgMu.RLock()
+		hasLocal := s.localCacheHas
+		s.cfgMu.RUnlock()
+		if hasLocal == nil || !hasLocal(rel.ID) {
+			s.route.mu.Lock()
+			signals, ok := s.route.signals.(interface{ KnownUncached(string) bool })
+			s.route.mu.Unlock()
+			if ok && signals.KnownUncached(rel.InfoHash) {
+				return true
+			}
+		}
 	}
 	key := versionSourceKey(titleKey, rel.ID)
 	return titleKey.Valid() && (s.rejectedFor(titleKey, rel) || s.recentlyFailedHealth(key) || s.recentlyFailedGrabKey(key))
@@ -640,6 +663,9 @@ func (s *Service) classifyVariantAvailability(ctx context.Context, titleKey core
 	}
 	if s.VersionSourceUnavailable(titleKey, rel) {
 		return core.VersionUnavailable, "Release is unavailable"
+	}
+	if rel.GrantedLocalFile() {
+		return core.VersionInstant, ""
 	}
 	confirmFile := releaseparse.TorrentNeedsFileCacheConfirmation(rel)
 	if confirmFile {

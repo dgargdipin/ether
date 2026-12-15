@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -26,6 +27,33 @@ func (s Service) FlushOne(ctx context.Context, user int64) error {
 		defer done()
 		_ = s.Tokens.ReleaseLease(c, user, lease)
 	}()
+	var key, at, next, globalNext int64
+	now := time.Now().UnixMilli()
+	err = s.Tokens.DB.QueryRowContext(ctx, `SELECT o.rating_key,o.watched_at,t.next_post,p.next_post
+		FROM simkl_outbox o JOIN simkl_tokens t ON t.user_id=o.user_id
+		CROSS JOIN simkl_post_pacing p
+		WHERE o.user_id=? AND t.lease_id=? AND o.retry_at<=? AND p.id=1
+		ORDER BY o.watched_at,o.rating_key LIMIT 1`, user, lease, now).Scan(&key, &at, &next, &globalNext)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if now < max(next, globalNext) {
+		return ErrBusy
+	}
+	res, err := s.Tokens.DB.ExecContext(ctx, `UPDATE simkl_outbox SET delivery_claim=?
+		WHERE user_id=? AND rating_key=? AND watched_at=? AND retry_at<=?
+		AND EXISTS(SELECT 1 FROM simkl_tokens WHERE user_id=? AND lease_id=? AND lease_until>?)`,
+		lease, user, key, at, now, user, lease, now)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
 	grant, err := s.Tokens.Load(ctx, user)
 	if err != nil {
 		return err
@@ -39,23 +67,15 @@ func (s Service) FlushOne(ctx context.Context, user int64) error {
 			return s.syncFailure(ctx, user, lease, err)
 		}
 	}
-	var key, at, next int64
-	err = s.Tokens.DB.QueryRowContext(ctx, `SELECT o.rating_key,o.watched_at,t.next_post FROM simkl_outbox o JOIN simkl_tokens t ON t.user_id=o.user_id WHERE o.user_id=? AND t.lease_id=? ORDER BY o.watched_at LIMIT 1`, user, lease).Scan(&key, &at, &next)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if time.Now().UnixMilli() < next {
-		return ErrBusy
-	}
 	rating := core.RatingKey(key)
+	if _, err := HistoryPayload(rating, time.Unix(at, 0)); err != nil {
+		return s.classificationFailure(ctx, user, lease, key, at, err)
+	}
 	verified := true
 	if rating.Kind() == core.KindEpisode {
-		verified, err = s.Auth.IsOrdinaryTV(ctx, rating.TMDB())
+		verified, err = s.Auth.cachedOrdinaryTV(ctx, rating.TMDB())
 		if err != nil {
-			return s.syncFailure(ctx, user, lease, err)
+			return s.classificationFailure(ctx, user, lease, key, at, err)
 		}
 	}
 	if !verified {
@@ -67,32 +87,29 @@ func (s Service) FlushOne(ctx context.Context, user int64) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now().UnixMilli()
-	res, err := tx.ExecContext(ctx, `UPDATE simkl_post_pacing SET next_post=? WHERE id=1 AND next_post<=?`, now+1000, now)
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil || n != 1 {
-		tx.Rollback()
+	defer tx.Rollback()
+	now = time.Now().UnixMilli()
+	for _, reservation := range []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE simkl_post_pacing SET next_post=? WHERE id=1 AND next_post<=?`, []any{now + 1000, now}},
+		{`UPDATE simkl_tokens SET next_post=? WHERE user_id=? AND lease_id=? AND lease_until>? AND next_post<=?`,
+			[]any{now + 1000, user, lease, now, now}},
+		{`UPDATE simkl_outbox SET delivery_claim=? WHERE user_id=? AND rating_key=? AND watched_at=? AND delivery_claim=?`,
+			[]any{lease, user, key, at, lease}},
+	} {
+		res, err := tx.ExecContext(ctx, reservation.query, reservation.args...)
 		if err != nil {
 			return err
 		}
-		return ErrBusy
-	}
-	res, err = tx.ExecContext(ctx, `UPDATE simkl_tokens SET next_post=? WHERE user_id=? AND lease_id=? AND lease_until>?`, now+1000, user, lease, now)
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-	n, err = res.RowsAffected()
-	if err != nil || n != 1 {
-		tx.Rollback()
+		n, err := res.RowsAffected()
 		if err != nil {
 			return err
 		}
-		return ErrBusy
+		if n != 1 {
+			return ErrBusy
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return err
@@ -104,9 +121,27 @@ func (s Service) FlushOne(ctx context.Context, user int64) error {
 	if err != nil {
 		return s.syncFailure(ctx, user, lease, err)
 	}
-	_, err = s.Tokens.DB.ExecContext(ctx, `DELETE FROM simkl_outbox WHERE user_id=? AND rating_key=? AND watched_at=? AND EXISTS(SELECT 1 FROM simkl_tokens WHERE user_id=? AND lease_id=? AND lease_until>?)`, user, key, at, user, lease, time.Now().UnixMilli())
+	_, err = s.Tokens.DB.ExecContext(ctx, `DELETE FROM simkl_outbox WHERE user_id=? AND rating_key=? AND watched_at=? AND delivery_claim=? AND EXISTS(SELECT 1 FROM simkl_tokens WHERE user_id=? AND lease_id=? AND lease_until>?)`, user, key, at, lease, user, lease, time.Now().UnixMilli())
 	return err
 }
+
+// A missing or ambiguous series mapping is specific to this completion.
+func (s Service) classificationFailure(ctx context.Context, user int64, lease string, key, at int64, failure error) error {
+	var httpErr *HTTPError
+	if errors.As(failure, &httpErr) && (httpErr.Status == http.StatusTooManyRequests || httpErr.Status >= 500) {
+		return s.syncFailure(ctx, user, lease, failure)
+	}
+	now := time.Now()
+	_, err := s.Tokens.DB.ExecContext(ctx, `UPDATE simkl_outbox SET retry_at=?
+		WHERE user_id=? AND rating_key=? AND watched_at=? AND delivery_claim=?
+		AND EXISTS(SELECT 1 FROM simkl_tokens WHERE user_id=? AND lease_id=? AND lease_until>?)`,
+		now.Add(time.Minute).UnixMilli(), user, key, at, lease, user, lease, now.UnixMilli())
+	if err != nil {
+		return err
+	}
+	return failure
+}
+
 func (s Service) dropUnsupported(ctx context.Context, user int64, lease string, key, at int64, warning string) error {
 	tx, err := s.Tokens.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -124,7 +159,12 @@ func (s Service) dropUnsupported(ctx context.Context, user int64, lease string, 
 	if n != 1 {
 		return ErrBusy
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM simkl_outbox WHERE user_id=? AND rating_key=? AND watched_at=?`, user, key, at); err != nil {
+	res, err = tx.ExecContext(ctx, `DELETE FROM simkl_outbox WHERE user_id=? AND rating_key=? AND watched_at=? AND delivery_claim=?`, user, key, at, lease)
+	if err != nil {
+		return err
+	}
+	n, err = res.RowsAffected()
+	if err != nil || n == 0 {
 		return err
 	}
 	return tx.Commit()
@@ -153,7 +193,7 @@ func runDelivery(ctx context.Context, service func() Service, enabled func() boo
 			continue
 		}
 		s := service()
-		rows, err := s.Tokens.DB.QueryContext(ctx, `SELECT user_id FROM (SELECT DISTINCT o.user_id FROM simkl_outbox o JOIN simkl_tokens t ON t.user_id=o.user_id WHERE t.backoff_until<=? AND t.last_warning<>'auth_revoked') queued ORDER BY CASE WHEN user_id > ? THEN 0 ELSE 1 END, user_id LIMIT 100`, time.Now().UnixMilli(), cursor)
+		rows, err := s.Tokens.DB.QueryContext(ctx, `SELECT user_id FROM (SELECT DISTINCT o.user_id FROM simkl_outbox o JOIN simkl_tokens t ON t.user_id=o.user_id WHERE o.retry_at<=? AND t.backoff_until<=? AND t.last_warning<>'auth_revoked') queued ORDER BY CASE WHEN user_id > ? THEN 0 ELSE 1 END, user_id LIMIT 100`, time.Now().UnixMilli(), time.Now().UnixMilli(), cursor)
 		if err != nil {
 			if ctx.Err() == nil {
 				log.Warn("simkl: queue scan failed", "err", err)

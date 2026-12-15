@@ -42,6 +42,9 @@ func (a PreviewRows) Rows(ctx context.Context, u *core.User, hc core.HubContext,
 			rows, _ := a.Personal(ctx, u, limit)
 			hubs = append(hubs, rows...)
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return hubs, nil
 	})
 	out := make([]core.Hub, len(base))

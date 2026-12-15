@@ -171,7 +171,7 @@ func (s *Service) updateAppAvailability(key appAudience, entry *appAvailabilityE
 	ctx, policy, err := s.withPolicy(ctx, u)
 	var homeIDs []string
 	var homeReady bool
-	if err == nil && key.app == "vela" && !policy.Disabled {
+	if err == nil && !policy.Disabled {
 		now := s.o.Now()
 		home, _, homeErr := s.OnNowN(ctx, u, now, now.Add(24*time.Hour), homeChannelLimit)
 		homeReady = homeErr == nil

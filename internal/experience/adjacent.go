@@ -1,46 +1,50 @@
 package experience
 
 import (
+	"slices"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// adjacentTitles runs after authorization, filters, and ordering; a hidden or
-// filtered anchor is indistinguishable from a missing one.
 func adjacentTitles(items []core.Title, q frontend.ItemQuery) (core.Page, error) {
-	index := -1
-	for i := range items {
-		if items[i].Key == q.AdjacentTo {
-			index = i
-			break
-		}
-	}
-	if index < 0 {
-		return core.Page{}, core.ErrNotFound
-	}
-	window := items[max(index-1, 0):min(index+2, len(items))]
-	total := len(window)
-	start := min(max(q.Offset, 0), total)
-	end := total
-	if q.Limit > 0 && q.Limit < total-start {
-		end = start + q.Limit
-	}
-	return core.Page{Items: window[start:end], Total: total}, nil
+	return titlePage(items, q)
 }
 
-// startingTitles pages the authorized, ordered suffix beginning at the anchor.
 func startingTitles(items []core.Title, q frontend.ItemQuery) (core.Page, error) {
-	for i := range items {
-		if items[i].Key == q.StartAt {
-			suffix := items[i:]
-			total := len(suffix)
-			start := min(max(q.Offset, 0), total)
-			end := total
-			if q.Limit > 0 && q.Limit < total-start {
-				end = start + q.Limit
-			}
-			return core.Page{Items: suffix[start:end], Total: total}, nil
+	return titlePage(items, q)
+}
+
+// titlePage applies authorization-independent paging after filtering and order.
+func titlePage(items []core.Title, q frontend.ItemQuery) (core.Page, error) {
+	start, end, total, err := titlePageBounds(items, q)
+	if err != nil {
+		return core.Page{}, err
+	}
+	return core.Page{Items: items[start:end], Total: total}, nil
+}
+
+func titlePageBounds(items []core.Title, q frontend.ItemQuery) (start, end, total int, err error) {
+	lo, hi := 0, len(items)
+	if q.AdjacentTo != 0 || q.StartAt != 0 {
+		anchor := q.StartAt
+		if q.AdjacentTo != 0 {
+			anchor = q.AdjacentTo
+		}
+		index := slices.IndexFunc(items, func(title core.Title) bool { return title.Key == anchor })
+		if index < 0 {
+			return 0, 0, 0, core.ErrNotFound
+		}
+		lo = index
+		if q.AdjacentTo != 0 {
+			lo, hi = max(index-1, 0), min(index+2, len(items))
 		}
 	}
-	return core.Page{}, core.ErrNotFound
+	total = hi - lo
+	start = lo + min(max(q.Offset, 0), total)
+	end = hi
+	if q.Limit > 0 {
+		end = start + min(q.Limit, hi-start)
+	}
+	return start, end, total, nil
 }

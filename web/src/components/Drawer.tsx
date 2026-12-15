@@ -47,6 +47,7 @@ export function Drawer({
   documentTitle,
   stacked,
   bodyClassName,
+  panelClassName,
   onExitComplete,
   children,
   ...props
@@ -82,6 +83,10 @@ export function Drawer({
         bodyClassName={cn(
           "[&_fieldset]:min-w-0",
           bodyClassName ?? "overflow-y-auto px-4 py-5 sm:px-6",
+        )}
+        panelClassName={cn(
+          "[&>footer:empty]:hidden [&>footer:has(>div:only-child:empty)]:hidden",
+          panelClassName,
         )}
         title={<RecordTitle>{title ?? t("Editor")}</RecordTitle>}
       >

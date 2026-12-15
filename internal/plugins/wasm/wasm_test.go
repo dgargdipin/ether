@@ -596,8 +596,11 @@ func TestLimitsClamp(t *testing.T) {
 	}
 	stremioLim := lim
 	stremioLim.Stremio = true
-	if got := limitsForRequest(stremioLim, "/stream/movie/tt0133093.json"); got.Deadline != 20*time.Second || got.UnitBudget != 200000 {
+	if got := limitsForRequest(stremioLim, "/stream/movie/tt0133093.json"); got.Deadline != 60*time.Second || got.UnitBudget != 600000 {
 		t.Fatalf("stremio stream budgets: %+v", got)
+	}
+	if got := limitsForRequest(stremioLim, "/catalog/movie/top.json"); got.Deadline != 20*time.Second || got.UnitBudget != 200000 {
+		t.Fatalf("stremio catalog budgets changed: %+v", got)
 	}
 	if got := limitsForRequest(Limits{Deadline: 2 * time.Second, UnitBudget: 1 << 40}, "/ether/v1/kinds/games/resolve"); got.Deadline != 2*time.Second || got.UnitBudget != 20000 {
 		t.Fatalf("tighter owner ceiling not preserved: %+v", got)

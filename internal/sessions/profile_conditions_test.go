@@ -65,14 +65,18 @@ func TestProfileConditionPropertiesAndOperators(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			match, unknown := evaluateProfileConditions([]core.ClientProfileCondition{tc.cond}, tc.media, tc.stream)
+			video, audio := tc.stream, (*core.StreamInfo)(nil)
+			if tc.stream != nil && tc.stream.Type == "audio" {
+				video, audio = nil, tc.stream
+			}
+			match, unknown := evaluateProfileConditions([]core.ClientProfileCondition{tc.cond}, tc.media, video, audio)
 			if match != tc.match || unknown != tc.unknown {
 				t.Fatalf("match=%v unknown=%v", match, unknown)
 			}
 		})
 	}
 	hdr10Plus := core.StreamInfo{Type: "video", HDR10Plus: &yes, DolbyVisionConfigurationPresent: &no}
-	match, unknown := evaluateProfileConditions([]core.ClientProfileCondition{{Property: "VideoRangeType", Operator: "Equals", Value: "HDR10", Required: true}}, core.MediaInfo{}, &hdr10Plus)
+	match, unknown := evaluateProfileConditions([]core.ClientProfileCondition{{Property: "VideoRangeType", Operator: "Equals", Value: "HDR10", Required: true}}, core.MediaInfo{}, &hdr10Plus, nil)
 	if !match || unknown {
 		t.Fatalf("HDR10Plus should satisfy HDR10, match=%v unknown=%v value=%s", match, unknown, profileVideoRangeValue(&hdr10Plus, core.ClientProfileCondition{Operator: "Equals", Value: "HDR10"}))
 	}
@@ -83,7 +87,7 @@ func videoWithoutRefs() *core.StreamInfo {
 }
 
 func TestProfileConditionNumericZeroStaysUnknown(t *testing.T) {
-	match, unknown := evaluateProfileConditions([]core.ClientProfileCondition{{Property: "VideoLevel", Operator: "Equals", Value: strconv.Itoa(0), Required: true}}, core.MediaInfo{}, &core.StreamInfo{Type: "video", Level: 0, Width: 1920})
+	match, unknown := evaluateProfileConditions([]core.ClientProfileCondition{{Property: "VideoLevel", Operator: "Equals", Value: strconv.Itoa(0), Required: true}}, core.MediaInfo{}, &core.StreamInfo{Type: "video", Level: 0, Width: 1920}, nil)
 	if match || !unknown {
 		t.Fatalf("unreported level match=%v unknown=%v", match, unknown)
 	}

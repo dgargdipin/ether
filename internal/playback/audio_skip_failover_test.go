@@ -353,7 +353,6 @@ func TestAudioLanguageSkipLogsFailureAndFallsBackToKeptCandidate(t *testing.T) {
 		logs := &logRecorder{}
 
 		h := newHarness(t, []*fakeRelease{lia, w4f}, []string{liaID, w4fID}, func(h *harness, o *Options) {
-			o.PrepareTimeout = 120 * time.Millisecond
 			h.nativeProbe = func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
 				return &core.MediaInfo{
 					Container: "mkv",
@@ -367,10 +366,11 @@ func TestAudioLanguageSkipLogsFailureAndFallsBackToKeptCandidate(t *testing.T) {
 			}
 		})
 		h.m.log = slog.New(logs)
-		h.m.deps.FetchNZB = func(ctx context.Context, r core.Release) ([]byte, error) {
+		h.m.deps.FetchNZB = func(_ context.Context, r core.Release) ([]byte, error) {
 			if r.ID == w4fID {
-				<-ctx.Done()
-				return nil, ctx.Err()
+				// Model a deadline from the fetch itself independently of
+				// how long the database takes to prepare the first candidate.
+				return nil, context.DeadlineExceeded
 			}
 			return []byte("nzb-" + r.ID), nil
 		}
@@ -390,7 +390,9 @@ func TestAudioLanguageSkipLogsFailureAndFallsBackToKeptCandidate(t *testing.T) {
 		if ps.Resolution == nil || ps.Resolution.Release.ID != liaID {
 			t.Fatalf("Prepare selected %+v, want fallback %s", ps.Resolution, liaID)
 		}
-		if !logs.has(slog.LevelWarn, "alternate nzb fetch failed", map[string]string{"release": w4fName}) {
+		if !logs.has(slog.LevelWarn, "alternate nzb fetch failed", map[string]string{"release": w4fName, "err": context.DeadlineExceeded.Error()}) {
+			logs.mu.Lock()
+			defer logs.mu.Unlock()
 			t.Fatalf("missing warn log for timed-out FetchNZB in %+v", logs.records)
 		}
 	})

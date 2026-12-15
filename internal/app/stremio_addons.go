@@ -25,6 +25,14 @@ func (a *App) pluginManager() *plugins.Manager {
 	return a.pluginsRT.mgr
 }
 
+func (a *App) deliveryProtectedAddonData(ctx context.Context) ([]string, []string, error) {
+	mgr := a.pluginManager()
+	if mgr == nil {
+		return nil, nil, nil
+	}
+	return mgr.DeliveryProtectedData(ctx)
+}
+
 // installAddon installs (or reuses) an add-on; see plugins.InstallAddon.
 func (a *App) installAddon(ctx context.Context, in plugins.AddonInstall) (plugins.Record, error) {
 	mgr := a.pluginManager()

@@ -118,6 +118,7 @@ export function RecipeTab({
       </div>
       <div className="divide-y divide-border">
         <SettingsRow
+          setting="livetv-recipe-pause-when-away"
           title={
             <span className="flex items-center gap-2">
               {t("Pause when they leave")}
@@ -137,6 +138,7 @@ export function RecipeTab({
           }
         />
         <SettingsRow
+          setting="livetv-recipe-channel-name"
           title={t("Channel name")}
           description={t("How this channel appears in each viewer's guide, using their name.")}
           control={

@@ -51,7 +51,9 @@ it("stops a late tune before tuning the next channel and viewer", async () => {
     }),
   );
   const view = render(<LivePreview channel={channel("a")} onClose={() => {}} />);
-  await waitFor(() => expect(mocks.play).toHaveBeenCalledWith("a", undefined));
+  await waitFor(() =>
+    expect(mocks.play).toHaveBeenCalledWith("a", undefined, false, false, undefined),
+  );
   view.rerender(<LivePreview channel={channel("b")} viewer="2" onClose={() => {}} />);
   await act(async () => {
     finish(session("a"));
@@ -61,7 +63,7 @@ it("stops a late tune before tuning the next channel and viewer", async () => {
   await act(async () => {
     stopped();
   });
-  await waitFor(() => expect(mocks.play).toHaveBeenCalledWith("b", "2"));
+  await waitFor(() => expect(mocks.play).toHaveBeenCalledWith("b", "2", false, false, undefined));
   await waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalled());
   view.unmount();
   await waitFor(() => expect(mocks.stop).toHaveBeenCalledWith("b"));
@@ -90,7 +92,9 @@ it("advertises HEVC only after the browser confirms MSE decoding", async () => {
   mocks.play.mockResolvedValueOnce(session("hevc"));
   const view = render(<LivePreview channel={channel("hevc")} onClose={() => {}} />);
   try {
-    await waitFor(() => expect(mocks.play).toHaveBeenCalledWith("hevc", undefined, true, true));
+    await waitFor(() =>
+      expect(mocks.play).toHaveBeenCalledWith("hevc", undefined, true, true, undefined),
+    );
   } finally {
     view.unmount();
     vi.unstubAllGlobals();

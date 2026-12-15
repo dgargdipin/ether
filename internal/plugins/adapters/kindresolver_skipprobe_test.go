@@ -2,6 +2,8 @@ package adapters
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
 // probeEngine lists like the stream engine: exact sizes after a probe,
@@ -294,5 +297,61 @@ func TestReleaseFilesSkipPreservesFullCacheAtCapacity(t *testing.T) {
 	kr.storeUsenetReleaseFiles("full", []core.ReleaseFile{{Path: "Album.flac", Size: 9, SizeApproximate: true}}, true)
 	if got, _, ok := kr.lookupUsenetReleaseFiles("full", false); !ok || got[0].Size != 10 {
 		t.Fatalf("full listing at capacity = %+v, found %v; want original exact size", got, ok)
+	}
+}
+
+func TestDetachedUsenetListingSharesFlightAndCache(t *testing.T) {
+	eng := &gateEngine{started: make(chan struct{}), release: make(chan struct{})}
+	kr := newSkipProbeResolver(t, eng)
+	unblock := sync.OnceFunc(func() { close(eng.release) })
+	t.Cleanup(unblock)
+	q := skipProbeQuery(true)
+	q.Detach = true
+	start := func(id string, q core.SourceQuery) {
+		t.Helper()
+		res, err := kr.ResolveSourcesWithResult(t.Context(), id, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := json.Marshal(res)
+		if err != nil || string(wire) != `{"candidates":[],"started":true}` {
+			t.Fatalf("reply = %s, %v", wire, err)
+		}
+	}
+	start("p", q)
+	<-eng.started
+	// Fill p's other slots with blocked work. The original listing is still
+	// joinable, and another plugin can start its own work.
+	for i := 1; i < maxDetachedListingsPerPlugin; i++ {
+		_, _, err := kr.runSourceFlight(t.Context(), strconv.Itoa(i), time.Minute, sourceFlightWait{detach: true, pluginID: "p"}, func(ctx context.Context) (any, error) {
+			select {
+			case <-eng.release:
+			case <-ctx.Done():
+			}
+			return nil, nil
+		}, nil)
+		if !errors.Is(err, errSourceWorkStarted) {
+			t.Fatal(err)
+		}
+	}
+	start("p", q)
+	start("other", q)
+	_, _, err := kr.runSourceFlight(t.Context(), "overflow", time.Minute, sourceFlightWait{detach: true, pluginID: "p"}, nil, nil)
+	if !errors.Is(err, plugins.ErrRateLimited) {
+		t.Fatalf("fourth start = %v", err)
+	}
+
+	q.Detach, q.TimeoutMS = false, 1
+	start("p", q)
+	unblock()
+	q.TimeoutMS = 0
+	res, err := kr.ResolveSourcesWithResult(t.Context(), "p", q)
+	if err != nil || res.Started || !res.ProbeSkipped || len(res.Candidates) != 1 || len(res.Candidates[0].Files) != 1 {
+		t.Fatalf("collect = %+v, %v", res, err)
+	}
+	q.Detach = true
+	res, err = kr.ResolveSourcesWithResult(t.Context(), "p", q)
+	if err != nil || res.Started || !res.ProbeSkipped || len(res.Candidates) != 1 {
+		t.Fatalf("cached detach = %+v, %v", res, err)
 	}
 }

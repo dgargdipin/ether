@@ -9,6 +9,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { RefreshCw } from "lucide-react";
 import type { ReactNode } from "react";
+import { useAppOptional } from "../app-context";
 import { t } from "../i18n";
 import { ApiError, errorMessage } from "../lib/api";
 
@@ -53,25 +54,44 @@ export function ErrorPanel({
   error,
   onRetry,
   className,
+  messageAsTitle = false,
 }: {
   error: unknown;
+  messageAsTitle?: boolean;
   onRetry?: () => void;
   className?: string;
 }) {
+  const proxyAuthEnabled = useAppOptional()?.boot.proxyAuthEnabled;
   if (!error) return null;
+  const canReload =
+    error instanceof ApiError &&
+    error.status === 401 &&
+    (proxyAuthEnabled || error.code === "proxy_redirect");
+  const message = errorMessage(error);
   return (
     <Alert variant="destructive" className={className} role="alert">
       <AlertTitle>
-        {error instanceof ApiError && error.status === 0
-          ? t("Can't reach Ether")
-          : t("Something went wrong")}
+        {messageAsTitle
+          ? message
+          : error instanceof ApiError && error.status === 0
+            ? t("Can't reach Ether")
+            : t("Something went wrong")}
       </AlertTitle>
       <AlertDescription>
-        <span className="block">{errorMessage(error)}</span>
-        {onRetry ? (
-          <Button variant="outline" size="sm" className="mt-3" onClick={onRetry}>
-            <RefreshCw size={14} /> {t("Try again")}
-          </Button>
+        {!messageAsTitle && <span className="block">{message}</span>}
+        {canReload || onRetry ? (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {canReload ? (
+              <Button variant="outline" size="sm" onClick={() => window.location.reload()}>
+                {t("Reload")}
+              </Button>
+            ) : null}
+            {onRetry ? (
+              <Button variant="outline" size="sm" onClick={onRetry}>
+                <RefreshCw size={14} /> {t("Try again")}
+              </Button>
+            ) : null}
+          </div>
         ) : null}
       </AlertDescription>
     </Alert>
@@ -107,8 +127,8 @@ export function SectionHeading({
   id?: string;
 }) {
   return (
-    <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
-      <div className="min-w-0">
+    <div className="mb-3 flex items-end justify-between gap-3">
+      <div className="min-w-0 flex-1">
         <h2 id={id} className="text-sm font-semibold text-fg">
           {title}
         </h2>

@@ -68,8 +68,9 @@ type PMSPoller struct {
 	opts PMSPollerOptions
 
 	mu         sync.Mutex
-	readings   map[string]*cachedServerReading
+	readings   map[string]cachedServerReading
 	lastPollAt time.Time
+	polling    bool
 	generation uint64
 }
 
@@ -85,8 +86,7 @@ func NewPMSPoller(opts PMSPollerOptions) *PMSPoller {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	opts.HTTP = &client
 	return &PMSPoller{
-		opts:     opts,
-		readings: map[string]*cachedServerReading{},
+		opts: opts,
 	}
 }
 
@@ -95,21 +95,8 @@ func (p *PMSPoller) invalidate() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.generation++
-	clear(p.readings)
+	p.readings = nil
 	p.lastPollAt = time.Time{}
-}
-
-// ClearIdle resets live external usage when Ether has no active remote streams.
-func (p *PMSPoller) ClearIdle() {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, r := range p.readings {
-		r.status.RemoteStreams = 0
-		r.status.BandwidthKbps = 0
-	}
 }
 
 // Snapshot returns the current cached external PMS usage without network I/O.
@@ -135,77 +122,62 @@ func (p *PMSPoller) Snapshot() ExternalUsage {
 	return out
 }
 
-// PollIfDue queries linked PMS servers if at least pmsPollInterval has elapsed
-// (or force is true). Callers must only invoke this when Ether itself has at
-// least one active remote stream.
+// PollIfDue refreshes the snapshot if the last pass finished at least
+// pmsPollInterval ago (or force is true). Callers must only invoke this
+// while Ether has an active remote stream.
 func (p *PMSPoller) PollIfDue(ctx context.Context, force bool) ExternalUsage {
-	if p == nil || p.opts.LinkedPMS == nil {
-		return ExternalUsage{}
-	}
-	now := p.opts.Now()
-	p.mu.Lock()
-	if !force && !p.lastPollAt.IsZero() && now.Sub(p.lastPollAt) < pmsPollInterval {
-		p.mu.Unlock()
-		return p.Snapshot()
-	}
-	p.lastPollAt = now
-	generation := p.generation
-	p.mu.Unlock()
-
-	targets, err := p.opts.LinkedPMS(ctx)
-	if err != nil {
-		// On uncertain topology, fail open rather than spend cached load.
-		p.mu.Lock()
-		if generation == p.generation {
-			clear(p.readings)
-		}
-		p.mu.Unlock()
-		return p.Snapshot()
-	}
-
-	active := make(map[string]struct{}, len(targets))
-	for _, target := range targets {
-		if !target.SharesUplink || target.MachineID == "" || target.Token == "" || target.BaseURL == "" {
-			continue
-		}
-		active[target.MachineID] = struct{}{}
-	}
-	p.mu.Lock()
-	if generation != p.generation {
-		p.mu.Unlock()
-		return p.Snapshot()
-	}
-	for k := range p.readings {
-		if _, ok := active[k]; !ok {
-			delete(p.readings, k)
-		}
-	}
-	p.mu.Unlock()
-
-	for _, target := range targets {
-		if _, ok := active[target.MachineID]; !ok || !target.SharesUplink {
-			continue
-		}
-		p.pollOne(ctx, target, now, generation)
-	}
+	p.pollIfDue(ctx, force)
 	return p.Snapshot()
 }
 
-func (p *PMSPoller) pollOne(ctx context.Context, target ServerTarget, now time.Time, generation uint64) {
-	ctx, cancel := context.WithTimeout(ctx, pmsRequestTimeout)
-	defer cancel()
-	remoteStreams, bandwidthKbps, err := p.fetchSessions(ctx, target.BaseURL, target.Token)
+// pollIfDue reports whether it published a new snapshot.
+func (p *PMSPoller) pollIfDue(ctx context.Context, force bool) bool {
+	if p == nil || p.opts.LinkedPMS == nil || ctx.Err() != nil {
+		return false
+	}
+	p.mu.Lock()
+	if p.polling || (!force && !p.lastPollAt.IsZero() && p.opts.Now().Sub(p.lastPollAt) < pmsPollInterval) {
+		p.mu.Unlock()
+		return false
+	}
+	p.polling = true
+	generation := p.generation
+	previous := p.readings
+	p.mu.Unlock()
+
+	targets, err := p.opts.LinkedPMS(ctx)
+	var next map[string]cachedServerReading
+	if err == nil {
+		next = make(map[string]cachedServerReading, len(targets))
+		for _, target := range targets {
+			if ctx.Err() != nil {
+				break
+			}
+			if !target.SharesUplink || target.MachineID == "" || target.Token == "" || target.BaseURL == "" {
+				continue
+			}
+			next[target.MachineID] = p.pollOne(ctx, target, previous[target.MachineID])
+		}
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if generation != p.generation {
-		return
+	p.polling = false
+	if generation != p.generation || ctx.Err() != nil {
+		return false
 	}
-	rec := p.readings[target.MachineID]
-	if rec == nil {
-		rec = &cachedServerReading{}
-		p.readings[target.MachineID] = rec
-	}
+	// A failed lookup leaves the shared uplink topology unknown.
+	p.readings = next
+	p.lastPollAt = p.opts.Now()
+	return true
+}
+
+func (p *PMSPoller) pollOne(ctx context.Context, target ServerTarget, rec cachedServerReading) cachedServerReading {
+	ctx, cancel := context.WithTimeout(ctx, pmsRequestTimeout)
+	defer cancel()
+	remoteStreams, bandwidthKbps, err := p.fetchSessions(ctx, target.BaseURL, target.Token)
+	now := p.opts.Now()
+
 	rec.status.MachineID = target.MachineID
 	rec.status.Name = target.Name
 	rec.status.Source = "linked_pms"
@@ -216,6 +188,7 @@ func (p *PMSPoller) pollOne(ctx context.Context, target ServerTarget, now time.T
 		rec.status.BandwidthKbps = bandwidthKbps
 		rec.lastOKAt = now
 	}
+	return rec
 }
 
 func (p *PMSPoller) fetchSessions(ctx context.Context, baseURL, token string) (remoteStreams, bandwidthKbps int, err error) {
@@ -263,11 +236,24 @@ func (f *pmsFlexInt) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-type pmsFlexBool bool
+type pmsFlexBool uint8
+
+const (
+	pmsBoolUnknown pmsFlexBool = iota
+	pmsBoolFalse
+	pmsBoolTrue
+)
 
 func (b *pmsFlexBool) UnmarshalJSON(raw []byte) error {
 	s := strings.ToLower(strings.Trim(strings.TrimSpace(string(raw)), `"`))
-	*b = s == "true" || s == "1"
+	switch s {
+	case "true", "1":
+		*b = pmsBoolTrue
+	case "false", "0":
+		*b = pmsBoolFalse
+	default:
+		*b = pmsBoolUnknown
+	}
 	return nil
 }
 
@@ -307,12 +293,14 @@ func decodeFirstObject[T any](raw json.RawMessage) (T, bool) {
 // from a real Plex Media Server /status/sessions JSON payload.
 func parsePMSSessionsJSON(body []byte) (remoteStreams, bandwidthKbps int, err error) {
 	var env struct {
-		MediaContainer struct {
-			Metadata []struct {
+		MediaContainer *struct {
+			Size     json.RawMessage `json:"size"`
+			Metadata []*struct {
 				Session json.RawMessage `json:"Session"`
 				Player  json.RawMessage `json:"Player"`
 				Media   []struct {
-					Bitrate pmsFlexInt `json:"bitrate"`
+					Bitrate  pmsFlexInt  `json:"bitrate"`
+					Selected pmsFlexBool `json:"selected"`
 				} `json:"Media"`
 			} `json:"Metadata"`
 		} `json:"MediaContainer"`
@@ -320,10 +308,26 @@ func parsePMSSessionsJSON(body []byte) (remoteStreams, bandwidthKbps int, err er
 	if err := json.Unmarshal(body, &env); err != nil {
 		return 0, 0, err
 	}
-	for _, md := range env.MediaContainer.Metadata {
+	container := env.MediaContainer
+	if container == nil {
+		return 0, 0, fmt.Errorf("pms status/sessions: missing session container")
+	}
+	if len(container.Size) > 0 {
+		size, err := strconv.Atoi(strings.Trim(string(container.Size), `"`))
+		if err != nil || size != len(container.Metadata) {
+			return 0, 0, fmt.Errorf("pms status/sessions: invalid session count")
+		}
+	} else if container.Metadata == nil {
+		return 0, 0, fmt.Errorf("pms status/sessions: missing session list")
+	}
+	for _, md := range container.Metadata {
+		if md == nil {
+			return 0, 0, fmt.Errorf("pms status/sessions: missing session entry")
+		}
 		sess, hasSess := decodeFirstObject[pmsSessionObj](md.Session)
 		player, hasPlayer := decodeFirstObject[pmsPlayerObj](md.Player)
-		if hasPlayer && strings.EqualFold(strings.TrimSpace(player.State), "stopped") {
+		switch strings.ToLower(strings.TrimSpace(player.State)) {
+		case "stopped", "paused":
 			continue
 		}
 		loc := strings.ToLower(strings.TrimSpace(sess.Location))
@@ -335,7 +339,7 @@ func parsePMSSessionsJSON(body []byte) (remoteStreams, bandwidthKbps int, err er
 			isRemote = false
 		default:
 			if hasPlayer {
-				isRemote = !bool(player.Local)
+				isRemote = player.Local == pmsBoolFalse
 			}
 		}
 		if !isRemote {
@@ -345,8 +349,15 @@ func parsePMSSessionsJSON(body []byte) (remoteStreams, bandwidthKbps int, err er
 		if hasSess && int(sess.Bandwidth) > 0 {
 			bw = int(sess.Bandwidth)
 		}
-		if bw == 0 && len(md.Media) > 0 && int(md.Media[0].Bitrate) > 0 {
-			bw = int(md.Media[0].Bitrate)
+		if bw == 0 && len(md.Media) > 0 {
+			// Keep the first version as a fallback when PMS omits selection.
+			bw = max(0, int(md.Media[0].Bitrate))
+			for _, media := range md.Media {
+				if media.Selected == pmsBoolTrue {
+					bw = max(0, int(media.Bitrate))
+					break
+				}
+			}
 		}
 		remoteStreams++
 		bandwidthKbps += bw

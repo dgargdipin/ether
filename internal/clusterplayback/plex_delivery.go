@@ -2,7 +2,6 @@ package clusterplayback
 
 import (
 	"github.com/braedonsaunders/ether/internal/nodewire/outbound"
-	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -111,7 +110,7 @@ func (r *Runtime) ForwardEncodedMedia(w http.ResponseWriter, q *http.Request, pu
 		http.Error(w, "delivery unavailable", 502)
 		return true
 	}
-	if r.copyDeliveryHeaders(request.Header, q.Header) != nil {
+	if copyDeliveryHeaders(request.Header, q.Header, r.o.Delivery.Headers) != nil {
 		http.Error(w, "request headers too large", 431)
 		return true
 	}
@@ -130,38 +129,13 @@ func (r *Runtime) ForwardEncodedMedia(w http.ResponseWriter, q *http.Request, pu
 		return true
 	}
 	defer response.Body.Close()
-	if response.StatusCode >= 300 && response.StatusCode < 400 && response.StatusCode != 304 {
-		http.Error(w, "delivery unavailable", 502)
+	if !copyRelayHeaders(w, response, "delivery unavailable") {
 		return true
-	}
-	for _, h := range deliveryHeaders {
-		if values := response.Header.Values(h); len(values) > 0 {
-			w.Header()[h] = values
-		}
 	}
 	guarded := r.fencedPublicDelivery(w, q, route)
 	defer guarded.Close()
-	w = guarded
-	w.WriteHeader(response.StatusCode)
-	if q.Method != "HEAD" {
-		_, _ = io.Copy(w, response.Body)
+	if guarded.AdmitHeader(response.StatusCode) {
+		copyRelayBody(guarded, q, response)
 	}
 	return true
-}
-func (r *Runtime) copyDeliveryHeaders(dst, src http.Header) error {
-	total := 0
-	for _, h := range r.o.Delivery.Headers {
-		values := src.Values(h)
-		if len(values) > 16 {
-			return ErrDenied
-		}
-		for _, v := range values {
-			total += len(h) + len(v)
-			if len(v) > 4096 || total > 16384 {
-				return ErrDenied
-			}
-		}
-		dst[h] = append([]string(nil), values...)
-	}
-	return nil
 }

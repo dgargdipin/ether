@@ -23,7 +23,7 @@ func (a *App) diagnosticsHandler() http.Handler {
 	pms := installedPMS()
 	m := &route.Mux{}
 	m.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		st := a.registrar.Status()
+		st := a.remoteStatus(r.Context())
 		cfg := a.cfg.Read()
 		steps := []diagnostic{}
 		add := func(name string, good bool, detail, action string) {
@@ -34,7 +34,11 @@ func (a *App) diagnosticsHandler() http.Handler {
 			steps = append(steps, diagnostic{name, state, detail, action})
 		}
 		add("Plex account", st.Claimed, "The server must be claimed by the owner account.", "Sign in and claim this server in Plex & remote access.")
-		add("Server discovery", st.Listed && st.LastPublishError == "", "Plex must list Ether and its connection addresses.", "Check the published address and refresh registration.")
+		if st.ClusterStatus == "waiting" || (st.ClusterStatus == "ready" && st.LastPublish.IsZero()) {
+			steps = append(steps, diagnostic{"Server discovery", "unknown", "", ""})
+		} else {
+			add("Server discovery", st.Listed && st.LastPublishError == "", "Plex must list Ether and its connection addresses.", "Check the published address and refresh registration.")
+		}
 		if st.Claimed {
 			switch {
 			case st.FriendSyncError != "":

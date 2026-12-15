@@ -117,6 +117,7 @@ func (e *fakeEngine) Prefetch(ctx context.Context, id string, nzb []byte, off, n
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls = append(e.calls, call{id, string(nzb), off, n})
+	core.AddPrefetchBytes(ctx, int(n))
 	return nil
 }
 
@@ -505,7 +506,7 @@ func TestConcurrencyLimitAndNonBlocking(t *testing.T) {
 
 func TestStatsNamesCurrentWarm(t *testing.T) {
 	f := newFixture(t, Options{}, nil)
-	f.p.setCurrent("Show · S01E02 · Two", core.CacheCauseNextEpisode)
+	f.p.setCurrent(context.WithValue(t.Context(), jobOutcomeKey{}, &jobOutcome{}), ep2, "Show · S01E02 · Two", core.CacheCauseNextEpisode)
 	s := f.p.Stats()
 	if s.Current == nil || s.Current.Title != "Show · S01E02 · Two" || s.Current.Cause != core.CacheCauseNextEpisode {
 		t.Fatalf("current = %+v", s.Current)

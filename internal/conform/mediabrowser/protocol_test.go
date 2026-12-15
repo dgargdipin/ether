@@ -21,7 +21,7 @@ import (
 
 func TestExtraETagIsInformationalOnlyForDirectRangeStreams(t *testing.T) {
 	p := &Protocol{Dialect: "jellyfin"}
-	ref := conform.Response{Status: 206, Kind: "binary-range", RangeKind: "start", BodyLength: 4, Headers: http.Header{"Content-Range": {"bytes 0-3/100"}, "Content-Length": {"4"}}}
+	ref := conform.Response{Status: 206, Kind: "binary-range", RangeKind: "start", BodyLength: 4, Headers: http.Header{"Content-Range": {"bytes 0-3/4"}, "Content-Length": {"4"}}}
 	target := ref
 	target.Headers = ref.Headers.Clone()
 	target.Headers.Set("ETag", `"representation"`)

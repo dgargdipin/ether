@@ -26,27 +26,75 @@ const blank = (): Reel => ({
   clips: [],
   channelIds: [],
 });
-const runtime = (ms: number) =>
-  `${Math.floor(ms / 60000)}:${String(Math.round(ms / 1000) % 60).padStart(2, "0")}`;
-function mergePolledClips(existing: ReelClip[], incoming: ReelClip[]): ReelClip[] {
-  const byId = new Map(incoming.map((v) => [v.id, v]));
-  const seen = new Set<string>();
-  const out: ReelClip[] = [];
-  for (const c of existing) {
-    const fresh = byId.get(c.id);
+const runtime = (ms: number) => {
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+};
+
+function inClipOrder(order: ReelClip[], clips: ReelClip[]): ReelClip[] {
+  const remaining = new Map(clips.map((clip) => [clip.id, clip]));
+  const replacements = new Map(
+    clips.filter((clip) => clip.replaces).map((clip) => [clip.replaces, clip.id]),
+  );
+  const ordered: ReelClip[] = [];
+  const orderedIds = new Set(order.map((clip) => clip.id));
+  for (const clip of order) {
+    if (
+      clip.replacing &&
+      replacements.get(clip.replacing) === clip.id &&
+      orderedIds.has(clip.replacing)
+    )
+      continue;
+    const id = replacements.get(clip.id) ?? clip.id;
+    const fresh = remaining.get(id);
     if (fresh) {
-      seen.add(c.id);
-      out.push({ ...c, ...fresh, name: c.name !== fresh.name ? c.name : fresh.name });
-    } else if (c.status !== "queued" && c.status !== "downloading") {
-      seen.add(c.id);
-      out.push(c);
+      ordered.push(fresh);
+      remaining.delete(id);
     }
   }
-  for (const c of incoming) {
-    if (!seen.has(c.id)) out.push(c);
-  }
-  return out;
+  return [...ordered, ...remaining.values()];
 }
+
+function clipRenames(saved: Reel, draft: Reel): Map<string, string> {
+  const names = new Map(saved.clips.map((clip) => [clip.id, clip.name]));
+  return new Map(
+    draft.clips
+      .filter((clip) => names.has(clip.id) && names.get(clip.id) !== clip.name)
+      .map((clip) => [clip.id, clip.name]),
+  );
+}
+
+function rebaseDraft(saved: Reel, draft: Reel, fresh: Reel): Reel {
+  const keep = <K extends keyof Reel>(key: K): Reel[K] =>
+    draft[key] !== saved[key] ? draft[key] : fresh[key];
+  const renamed = clipRenames(saved, draft);
+  const orderChanged =
+    saved.clips.length !== draft.clips.length ||
+    draft.clips.some((clip, index) => clip.id !== saved.clips[index]?.id);
+  const clips = orderChanged ? inClipOrder(draft.clips, fresh.clips) : fresh.clips;
+  return {
+    ...fresh,
+    name: keep("name"),
+    order: keep("order"),
+    repeatHours: keep("repeatHours"),
+    loudnessMatch: keep("loudnessMatch"),
+    trimSilence: keep("trimSilence"),
+    clips: clips.map((clip) => ({
+      ...clip,
+      name: renamed.get(clip.id) ?? renamed.get(clip.replaces ?? "") ?? clip.name,
+    })),
+  };
+}
+
+type Editor = { draft: Reel; saved: Reel };
+type DrawerSession = {
+  write: number;
+  requested: number;
+  received: number;
+  busy: boolean;
+  creating?: Promise<Reel>;
+};
+
 export function ReelDrawer({
   open,
   reelId = "new",
@@ -58,8 +106,12 @@ export function ReelDrawer({
   onClose: () => void;
   onSaved?: (reel: Reel) => void;
 }) {
-  const [draft, setDraft] = useState<Reel>(blank),
-    [saved, setSaved] = useState<Reel>(blank);
+  const [{ draft, saved }, renderEditor] = useState<Editor>(() => ({
+    draft: blank(),
+    saved: blank(),
+  }));
+  const editor = useRef<Editor>({ draft, saved });
+  const session = useRef<DrawerSession | null>(null);
   const [menu, setMenu] = useState<string | null>(null);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
@@ -70,150 +122,279 @@ export function ReelDrawer({
   const upload = useRef<HTMLInputElement>(null),
     replace = useRef<string | null>(null);
   const pendingPreview = useRef<string | null>(null);
-  const current = useRef(draft);
-  current.current = draft;
   const localPreviews = useRef(new Map<string, string>());
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   useUnsavedGuard(open && dirty);
+
+  function setEditor(next: Editor) {
+    editor.current = next;
+    renderEditor(next);
+  }
+
+  function setDraft(update: (draft: Reel) => Reel) {
+    setEditor({ ...editor.current, draft: update(editor.current.draft) });
+  }
+
+  function acceptClips(clips: ReelClip[]) {
+    const { saved, draft } = editor.current;
+    const fresh = { ...saved, clips };
+    setEditor({ saved: fresh, draft: rebaseDraft(saved, draft, fresh) });
+    const ids = new Set(clips.map((clip) => clip.id));
+    for (const [id, url] of localPreviews.current) {
+      if (!ids.has(id)) {
+        URL.revokeObjectURL(url);
+        localPreviews.current.delete(id);
+      }
+    }
+    setPreview((id) => (id && ids.has(id) ? id : null));
+    const pending = clips.find((clip) => clip.id === pendingPreview.current);
+    if (pending?.status === "ready" && pending.cached) {
+      setPreview(pending.id);
+      pendingPreview.current = null;
+    } else if (!pending || pending.status === "error") {
+      pendingPreview.current = null;
+    }
+  }
+
+  async function refreshClips(active: DrawerSession, id: string, imported = false) {
+    if (session.current !== active || !id) return;
+    if (imported) active.write++;
+    const write = active.write;
+    const request = ++active.requested;
+    try {
+      const result = await onair.reel(id);
+      if (session.current !== active || request <= active.received) return;
+      if (write !== active.write) {
+        if (imported) await refreshClips(active, id, true);
+        return;
+      }
+      active.received = request;
+      acceptClips(result.clips);
+    } catch (e) {
+      if (session.current === active && write === active.write && request > active.received) {
+        if (imported) throw e;
+        setError(errorMessage(e));
+      }
+    }
+  }
+
   useEffect(() => {
     if (!open) return;
-    let active = true;
+    const active: DrawerSession = { write: 0, requested: 0, received: 0, busy: false };
+    session.current = active;
     setError("");
+    setBusy(false);
     setPreview(null);
     setRename(null);
+    setMenu(null);
+    replace.current = null;
     pendingPreview.current = null;
-    setDraft(blank());
-    setSaved(blank());
-    if (reelId !== "new")
+    const initial = blank();
+    setEditor({ draft: initial, saved: initial });
+    if (reelId !== "new") {
       void onair
         .reel(reelId)
         .then((r) => {
-          if (active) {
-            setDraft(r);
-            setSaved(r);
+          if (session.current === active) {
+            const { saved, draft } = editor.current;
+            setEditor({ saved: r, draft: rebaseDraft(saved, draft, r) });
           }
         })
-        .catch((e) => setError(errorMessage(e)));
+        .catch((e) => {
+          if (session.current === active) setError(errorMessage(e));
+        });
+    }
     void tv
       .channelSummaries()
-      .then(setChannels)
+      .then((channels) => {
+        if (session.current === active) setChannels(channels);
+      })
       .catch(() => {});
     return () => {
-      active = false;
+      session.current = null;
+      for (const url of localPreviews.current.values()) URL.revokeObjectURL(url);
+      localPreviews.current.clear();
     };
   }, [open, reelId]);
-  useEffect(
-    () => () => {
-      for (const url of localPreviews.current.values()) URL.revokeObjectURL(url);
-    },
-    [],
-  );
+
   const converting = draft.clips.some(
     (c) => c.status === "converting" || c.status === "queued" || c.status === "downloading",
   );
+  const id = draft.id;
   useEffect(() => {
-    if (!converting || !draft.id) return;
-    let active = true;
-    const timer = setInterval(() => {
-      void onair
-        .reel(draft.id)
-        .then((r) => {
-          if (!active) return;
-          setDraft((d) => ({ ...d, clips: mergePolledClips(d.clips, r.clips) }));
-          setSaved((s) => ({ ...s, clips: mergePolledClips(s.clips, r.clips) }));
-          if (pendingPreview.current) {
-            const target = r.clips.find((v) => v.id === pendingPreview.current);
-            if (target?.status === "ready" && target.cached) {
-              setPreview(target.id);
-              pendingPreview.current = null;
-            } else if (target?.status === "error") {
-              pendingPreview.current = null;
-            }
-          }
-        })
-        .catch((e) => setError(errorMessage(e)));
-    }, 500);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [converting, draft.id]);
+    const active = session.current;
+    if (!open || !converting || !id || !active) return;
+    const timer = setInterval(() => void refreshClips(active, id), 500);
+    return () => clearInterval(timer);
+  }, [open, converting, id]);
+
+  async function persistReel(active: DrawerSession, submitted: Reel, draftAtSubmit = submitted) {
+    const before = editor.current.saved;
+    const names = clipRenames(before, submitted);
+    const write = active.write;
+    const read = active.received;
+    const result = await onair.saveReel(submitted, names);
+    if (session.current !== active) return result;
+    const latest = editor.current;
+    const submittedDraft = rebaseDraft(before, submitted, latest.saved);
+    // Keep the actual submitted values as the comparison for changes made during save.
+    const acknowledged = { ...draftAtSubmit, clips: submittedDraft.clips };
+    let fresh = result;
+    if (write !== active.write || read !== active.received) {
+      const confirmed = new Map(result.clips.map((clip) => [clip.id, clip]));
+      const clips = latest.saved.clips.map((clip) => ({
+        ...clip,
+        name: names.has(clip.id) ? (confirmed.get(clip.id)?.name ?? clip.name) : clip.name,
+      }));
+      fresh = { ...result, clips: inClipOrder(result.clips, clips) };
+    }
+    active.write++;
+    setEditor({ saved: fresh, draft: rebaseDraft(acknowledged, latest.draft, fresh) });
+    return fresh;
+  }
+
+  async function ensureReel(active: DrawerSession) {
+    const draft = editor.current.draft;
+    if (draft.id) return draft.id;
+    if (reelId !== "new") throw new Error(t("Loading…"));
+    active.creating ??= persistReel(
+      active,
+      { ...draft, name: draft.name.trim() || t("New reel") },
+      draft,
+    );
+    try {
+      return (await active.creating).id;
+    } finally {
+      active.creating = undefined;
+    }
+  }
+
+  async function save() {
+    const active = session.current;
+    if (!active || active.busy) return;
+    active.busy = true;
+    setBusy(true);
+    setError("");
+    try {
+      if (active.creating) await active.creating;
+      if (session.current !== active) return;
+      const result = await persistReel(active, editor.current.draft);
+      if (session.current !== active) return;
+      onSaved?.(result);
+      if (!onSaved && JSON.stringify(editor.current.draft) === JSON.stringify(editor.current.saved))
+        onClose();
+    } catch (e) {
+      if (session.current === active) setError(errorMessage(e));
+    } finally {
+      active.busy = false;
+      if (session.current === active) setBusy(false);
+    }
+  }
+
   async function add(files: File[]) {
-    if (!files.length) return;
+    const replacing = replace.current;
+    replace.current = null;
+    const active = session.current;
+    if (!active || active.busy || !files.length) return;
     setError("");
     setBusy(true);
+    active.busy = true;
     try {
       if (files.some((f) => !/\.(mp4|mov|mkv|webm)$/i.test(f.name)))
         throw new Error(t("Choose MP4, MOV, MKV or WebM videos."));
       if (files.some((f) => f.size > 500 * 1024 * 1024))
         throw new Error(t("Each video must be 500 MB or smaller."));
-      let reel = current.current;
-      if (!reel.id) {
-        reel = await onair.saveReel({ ...reel, name: reel.name.trim() || t("New reel") });
-        setDraft(reel);
-      }
-      for (const file of files) {
-        const clip = await onair.uploadClip(reel.id, file);
-        localPreviews.current.set(clip.id, URL.createObjectURL(file));
-        if (replace.current) {
-          const id = replace.current;
-          await onair.deleteClip(reel.id, id);
-          replace.current = null;
-          setDraft((d) => ({ ...d, clips: d.clips.map((c) => (c.id === id ? clip : c)) }));
-        } else setDraft((d) => ({ ...d, clips: [...d.clips, clip] }));
+      const id = await ensureReel(active);
+      for (const [index, file] of files.entries()) {
+        if (session.current !== active) return;
+        const clip = await onair.uploadClip(id, file, index === 0 ? replacing : null);
+        if (session.current !== active) return;
+        if (clip.status !== "error") localPreviews.current.set(clip.id, URL.createObjectURL(file));
+        active.write++;
+        const clips = editor.current.saved.clips;
+        if (!clips.some((c) => c.id === clip.id)) acceptClips([...clips, clip]);
       }
     } catch (e) {
-      setError(errorMessage(e));
+      if (session.current === active) {
+        setError(errorMessage(e));
+        if (replacing && editor.current.draft.id)
+          void refreshClips(active, editor.current.draft.id);
+      }
     } finally {
-      setBusy(false);
-      if (upload.current) upload.current.value = "";
+      active.busy = false;
+      if (session.current === active) {
+        setBusy(false);
+        if (upload.current) upload.current.value = "";
+      }
     }
   }
-  const removeClip = async (clipId: string) => {
+
+  async function removeClip(clipId: string) {
+    const active = session.current;
+    const id = editor.current.draft.id;
+    if (!active || !id) return;
     setError("");
-    const reelIdToUse = current.current.id;
-    setDraft((d) => ({ ...d, clips: d.clips.filter((v) => v.id !== clipId) }));
-    setSaved((s) => ({ ...s, clips: s.clips.filter((v) => v.id !== clipId) }));
-    if (preview === clipId) setPreview(null);
-    if (pendingPreview.current === clipId) pendingPreview.current = null;
-    if (!reelIdToUse) return;
     try {
-      await onair.deleteClip(reelIdToUse, clipId);
+      await onair.deleteClip(id, clipId);
+      if (session.current !== active) return;
+      active.write++;
+      acceptClips(editor.current.saved.clips.filter((clip) => clip.id !== clipId));
     } catch (e) {
-      setError(errorMessage(e));
+      if (session.current === active) setError(errorMessage(e));
     }
-  };
-  const togglePreview = async (c: ReelClip) => {
+  }
+
+  async function togglePreview(c: ReelClip) {
     if (preview === c.id) {
       setPreview(null);
       pendingPreview.current = null;
       return;
     }
-    if (!localPreviews.current.has(c.id)) {
-      if (!draft.id) return;
-      setError("");
-      try {
-        const next = await onair.resolveClip(draft.id, c.id);
-        setDraft((d) => ({ ...d, clips: d.clips.map((v) => (v.id === c.id ? next : v)) }));
-        setSaved((s) => ({ ...s, clips: s.clips.map((v) => (v.id === c.id ? next : v)) }));
-        if (next.cached) {
-          setPreview(c.id);
-        } else {
-          pendingPreview.current = c.id;
-        }
-      } catch (e) {
-        setError(errorMessage(e));
-      }
+    if (localPreviews.current.has(c.id)) {
+      pendingPreview.current = null;
+      setPreview(c.id);
       return;
     }
-    setPreview(c.id);
-  };
+    const active = session.current;
+    if (!active || !draft.id) return;
+    pendingPreview.current = c.id;
+    const previous = editor.current.saved.clips.find((clip) => clip.id === c.id);
+    setError("");
+    try {
+      const next = await onair.resolveClip(draft.id, c.id);
+      if (session.current !== active) return;
+      const clips = editor.current.saved.clips;
+      const latest = clips.find((clip) => clip.id === c.id);
+      if (!latest || (latest.status === "ready" && latest.cached && !previous?.cached)) return;
+      active.write++;
+      acceptClips(
+        clips.map((clip) =>
+          clip.id === c.id
+            ? {
+                ...clip,
+                status: next.status,
+                cached: next.cached,
+                progress: next.progress,
+                durationMs: next.durationMs,
+                error: next.error,
+                attribution: next.attribution ?? clip.attribution,
+                preview: next.preview ?? clip.preview,
+                thumbnail: next.thumbnail ?? clip.thumbnail,
+              }
+            : clip,
+        ),
+      );
+    } catch (e) {
+      if (session.current === active && pendingPreview.current === c.id) {
+        pendingPreview.current = null;
+        setError(errorMessage(e));
+      }
+    }
+  }
   const clip = draft.clips.find((c) => c.id === preview);
   const canRenderPreview = Boolean(
     clip && (!clip.link || clip.cached || localPreviews.current.has(clip.id)),
   );
-  const changeClip = (clip: ReelClip) =>
-    setDraft((d) => ({ ...d, clips: d.clips.map((c) => (c.id === clip.id ? clip : c)) }));
   return (
     <Drawer
       open={open}
@@ -229,22 +410,12 @@ export function ReelDrawer({
               {t("Cancel")}
             </Button>
             <Button
-              disabled={busy || !draft.name.trim()}
-              onClick={async () => {
-                setBusy(true);
-                setError("");
-                try {
-                  const result = await onair.saveReel(draft);
-                  setSaved(result);
-                  setDraft(result);
-                  onSaved?.(result);
-                  if (!onSaved) onClose();
-                } catch (e) {
-                  setError(errorMessage(e));
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              disabled={
+                busy ||
+                !draft.name.trim() ||
+                [...clipRenames(saved, draft).values()].some((name) => !name.trim())
+              }
+              onClick={() => void save()}
             >
               {t("Save reel")}
             </Button>
@@ -257,7 +428,7 @@ export function ReelDrawer({
           aria-label={t("Reel name")}
           placeholder={t("Name this reel")}
           value={draft.name}
-          onChange={(e) => setDraft({ ...draft, name: e.currentTarget.value })}
+          onChange={(e) => setDraft((draft) => ({ ...draft, name: e.currentTarget.value }))}
         />
         {videoEncode && (
           <>
@@ -299,20 +470,13 @@ export function ReelDrawer({
             <LinkImport
               reelId={draft.id || undefined}
               ensureReel={async () => {
-                if (current.current.id) return current.current.id;
-                const reel = await onair.saveReel({
-                  ...current.current,
-                  name: current.current.name.trim() || t("New reel"),
-                });
-                current.current = reel;
-                setDraft(reel);
-                setSaved(reel);
-                return reel.id;
+                const active = session.current;
+                if (active) return ensureReel(active);
+                throw new Error(t("Loading…"));
               }}
               onImported={async () => {
-                const r = await onair.reel(current.current.id);
-                setDraft((d) => ({ ...d, clips: r.clips }));
-                setSaved((s) => ({ ...s, clips: r.clips }));
+                const active = session.current;
+                if (active) await refreshClips(active, editor.current.draft.id, true);
               }}
             />
           </>
@@ -349,7 +513,7 @@ export function ReelDrawer({
             <SortableList
               items={draft.clips}
               getId={(c) => c.id}
-              onReorder={(clips) => setDraft({ ...draft, clips })}
+              onReorder={(clips) => setDraft((draft) => ({ ...draft, clips }))}
               className="divide-y divide-border rounded-xl border border-border bg-surface"
               renderItem={(c, handle) => (
                 <div className="flex items-center gap-2 p-3">
@@ -376,7 +540,16 @@ export function ReelDrawer({
                         aria-label={t("Clip name")}
                         autoFocus
                         value={c.name}
-                        onChange={(e) => changeClip({ ...c, name: e.currentTarget.value })}
+                        maxLength={255}
+                        onChange={(e) => {
+                          const name = e.currentTarget.value;
+                          setDraft((draft) => ({
+                            ...draft,
+                            clips: draft.clips.map((clip) =>
+                              clip.id === c.id ? { ...clip, name } : clip,
+                            ),
+                          }));
+                        }}
                         onBlur={() => setRename(null)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") setRename(null);
@@ -385,6 +558,7 @@ export function ReelDrawer({
                     ) : (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <p className="truncate text-sm font-medium text-fg">{c.name}</p>
+                        {c.replacing ? <Badge variant="outline">{t("Replacement")}</Badge> : null}
                         {c.link ? <Badge variant="outline">{t("Link")}</Badge> : null}
                         {c.link && c.cached ? <Badge variant="success">{t("Cached")}</Badge> : null}
                       </div>
@@ -472,6 +646,12 @@ export function ReelDrawer({
                       {videoEncode && (
                         <Button
                           variant="ghost"
+                          disabled={
+                            busy ||
+                            draft.clips.some(
+                              (clip) => clip.replacing === c.id && clip.status === "converting",
+                            )
+                          }
                           onClick={() => {
                             replace.current = c.id;
                             setMenu(null);
@@ -507,12 +687,13 @@ export function ReelDrawer({
           </>
         )}
         <SettingsRow
+          setting="livetv-reel-order"
           title={t("Order")}
           control={
             <Segmented
               ariaLabel={t("Order")}
               value={draft.order}
-              onChange={(order) => setDraft({ ...draft, order })}
+              onChange={(order) => setDraft((draft) => ({ ...draft, order }))}
               options={[
                 { value: "shuffle", label: t("Shuffle") },
                 { value: "sequence", label: t("In order") },
@@ -521,12 +702,15 @@ export function ReelDrawer({
           }
         />
         <SettingsRow
+          setting="livetv-reel-repeat-window"
           title={t("Don't repeat a clip within")}
           control={
             <Select
               aria-label={t("Repeat window")}
               value={String(draft.repeatHours)}
-              onChange={(e) => setDraft({ ...draft, repeatHours: Number(e.currentTarget.value) })}
+              onChange={(e) =>
+                setDraft((draft) => ({ ...draft, repeatHours: Number(e.currentTarget.value) }))
+              }
             >
               {[1, 2, 6, 12, 24].map((h) => (
                 <option key={h} value={h}>
@@ -539,22 +723,28 @@ export function ReelDrawer({
         <MoreOptions label={t("More options")}>
           <div className="px-4">
             <SettingsRow
+              setting="livetv-reel-loudness-match"
               title={t("Loudness match")}
               control={
                 <Switch
                   aria-label={t("Loudness match")}
                   checked={draft.loudnessMatch}
-                  onChange={(e) => setDraft({ ...draft, loudnessMatch: e.currentTarget.checked })}
+                  onChange={(e) =>
+                    setDraft((draft) => ({ ...draft, loudnessMatch: e.currentTarget.checked }))
+                  }
                 />
               }
             />
             <SettingsRow
+              setting="livetv-reel-trim-silence"
               title={t("Trim silence")}
               control={
                 <Switch
                   aria-label={t("Trim silence")}
                   checked={draft.trimSilence}
-                  onChange={(e) => setDraft({ ...draft, trimSilence: e.currentTarget.checked })}
+                  onChange={(e) =>
+                    setDraft((draft) => ({ ...draft, trimSilence: e.currentTarget.checked }))
+                  }
                 />
               }
             />

@@ -1,6 +1,8 @@
 package stats
 
 import (
+	"hash/maphash"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -21,6 +23,7 @@ type Dashboard struct {
 	loc *time.Location
 
 	devMu              sync.Mutex
+	deviceWrites       [64]sync.Mutex
 	registry           *deviceRegistry
 	nextDev            int64
 	byClient           map[string]*Device
@@ -86,6 +89,10 @@ type mediaBucket struct {
 	rows map[mediaSeriesKey]mediaVal
 }
 
+func bwSecond(b bwBucket) int64 { return b.at }
+
+func mediaSecond(b mediaBucket) int64 { return b.at }
+
 type bwTier struct {
 	span    int
 	buckets []bwBucket
@@ -142,18 +149,50 @@ func NewDashboard(opts DashboardOptions) *Dashboard {
 	return d
 }
 
+var deviceHashSeed = maphash.MakeSeed()
+
 // SeeDevice records or updates a client. An empty client identifier is device 1.
 func (d *Dashboard) SeeDevice(clientID, name, platform string) Device {
-	d.devMu.Lock()
-	dev, created := d.seeLocked(clientID, name, platform)
-	d.devMu.Unlock()
+	// Shared databases allocate IDs durably. The client stripe keeps
+	// two observations of the same client ordered without holding devMu.
+	slot := maphash.String(deviceHashSeed, clientID) % uint64(len(d.deviceWrites))
+	write := &d.deviceWrites[slot]
+	write.Lock()
+	dev, created := d.seeDevice(clientID, name, platform)
+	write.Unlock()
 	if created {
 		d.notifyDeviceRegistered(dev)
 	}
 	return dev
 }
 
-func (d *Dashboard) seeLocked(clientID, name, platform string) (Device, bool) {
+// ObserveDevice records activity without waiting for a durable device ID.
+// Playback and history callers that need that ID still use SeeDevice.
+func (d *Dashboard) ObserveDevice(clientID, name, platform string) {
+	if d.registry == nil || d.registry.localWrites != nil {
+		d.SeeDevice(clientID, name, platform)
+		return
+	}
+	if d.devMu.TryLock() {
+		dev := d.byClient[clientID]
+		unchanged := dev != nil && (name == "" || name == dev.Name) && (platform == "" || platform == dev.Platform)
+		d.devMu.Unlock()
+		if unchanged {
+			return
+		}
+	}
+	d.registry.start()
+	select {
+	case <-d.registry.stop:
+	case d.registry.observed <- func() { d.SeeDevice(clientID, name, platform) }:
+	default: // Device activity is retried by the next request from this client.
+	}
+}
+
+const maxDevices = 512
+
+func (d *Dashboard) seeDevice(clientID, name, platform string) (Device, bool) {
+	d.devMu.Lock()
 	if dev, ok := d.byClient[clientID]; ok {
 		changed := name != "" && name != dev.Name || platform != "" && platform != dev.Platform
 		if name != "" {
@@ -162,27 +201,41 @@ func (d *Dashboard) seeLocked(clientID, name, platform string) (Device, bool) {
 		if platform != "" {
 			dev.Platform = platform
 		}
+		snapshot := *dev
+		d.devMu.Unlock()
 		if changed && d.registry != nil {
-			d.registry.update(*dev)
+			d.registry.update(snapshot)
 		}
-		return *dev, false
+		return snapshot, false
 	}
-	if d.registry != nil {
+	if len(d.byID) >= maxDevices {
+		anon := *d.byID[1]
+		d.devMu.Unlock()
+		return anon, false
+	}
+	if d.registry != nil && d.registry.localWrites == nil {
+		d.devMu.Unlock()
 		dev, err := d.registry.allocate(Device{ClientIdentifier: clientID, Name: name, Platform: platform, CreatedAt: d.now().Unix()})
 		if err != nil {
 			return Device{ClientIdentifier: clientID, Name: name, Platform: platform}, false
+		}
+		d.devMu.Lock()
+		defer d.devMu.Unlock()
+		if dev.ID == 1 || len(d.byID) >= maxDevices {
+			return *d.byID[1], false
 		}
 		d.byClient[clientID] = &dev
 		d.byID[dev.ID] = &dev
 		return dev, true
 	}
-	if len(d.byID) >= 512 {
-		return *d.byID[1], false
-	}
+	defer d.devMu.Unlock()
 	dev := &Device{ID: d.nextDev, ClientIdentifier: clientID, Name: name, Platform: platform, CreatedAt: d.now().Unix()}
 	d.nextDev++
 	d.byClient[clientID] = dev
 	d.byID[dev.ID] = dev
+	if d.registry != nil {
+		d.registry.update(*dev)
+	}
 	return *dev, true
 }
 
@@ -218,11 +271,8 @@ func (d *Dashboard) RecordBytes(accountID int64, accountName, clientID, deviceNa
 	if accountName != "" {
 		d.accounts[accountID] = accountName
 	}
-	dev, created := d.seeLocked(clientID, deviceName, platform)
 	d.devMu.Unlock()
-	if created {
-		d.notifyDeviceRegistered(dev)
-	}
+	dev := d.SeeDevice(clientID, deviceName, platform)
 	lanN := 0
 	if lan {
 		lanN = 1
@@ -249,11 +299,8 @@ func (d *Dashboard) RecordPlay(accountID int64, accountName, clientID string, me
 	if accountName != "" {
 		d.accounts[accountID] = accountName
 	}
-	dev, created := d.seeLocked(clientID, "", "")
 	d.devMu.Unlock()
-	if created {
-		d.notifyDeviceRegistered(dev)
-	}
+	dev := d.SeeDevice(clientID, "", "")
 	now := d.now()
 	key := mediaSeriesKey{account: accountID, device: dev.ID, metadataType: metadataType}
 	d.mu.Lock()
@@ -269,15 +316,13 @@ func (d *Dashboard) addBWLocked(span int, now time.Time, key bwSeriesKey, n int6
 	if tier == nil {
 		return
 	}
-	at := hoststat.BucketStart(now.In(d.loc), span, d.loc).Unix()
-	i := sort.Search(len(tier.buckets), func(i int) bool { return tier.buckets[i].at >= at })
-	if i < len(tier.buckets) && tier.buckets[i].at == at {
+	at := hoststat.BucketStart(now, span, d.loc).Unix()
+	i, found := hoststat.BucketIndex(tier.buckets, at, bwSecond)
+	if found {
 		tier.buckets[i].rows[key] += n
 	} else {
 		b := bwBucket{at: at, rows: map[bwSeriesKey]int64{key: n}}
-		tier.buckets = append(tier.buckets, bwBucket{})
-		copy(tier.buckets[i+1:], tier.buckets[i:])
-		tier.buckets[i] = b
+		tier.buckets = slices.Insert(tier.buckets, i, b)
 	}
 	d.dropOldBWLocked(span)
 }
@@ -285,10 +330,7 @@ func (d *Dashboard) addBWLocked(span int, now time.Time, key bwSeriesKey, n int6
 func (d *Dashboard) dropOldBWLocked(span int) {
 	tier := d.bandwidth[span]
 	if span == hoststat.SpanSec {
-		cutoff := d.now().Add(-time.Hour).Unix()
-		for len(tier.buckets) > 0 && tier.buckets[0].at < cutoff {
-			tier.buckets = tier.buckets[1:]
-		}
+		tier.buckets = hoststat.RetainSecondBuckets(tier.buckets, d.now(), bwSecond)
 		return
 	}
 	capN := dashCaps[span]
@@ -302,18 +344,16 @@ func (d *Dashboard) addMediaLocked(span int, now time.Time, key mediaSeriesKey, 
 	if tier == nil {
 		return
 	}
-	at := hoststat.BucketStart(now.In(d.loc), span, d.loc).Unix()
-	i := sort.Search(len(tier.buckets), func(i int) bool { return tier.buckets[i].at >= at })
-	if i < len(tier.buckets) && tier.buckets[i].at == at {
+	at := hoststat.BucketStart(now, span, d.loc).Unix()
+	i, found := hoststat.BucketIndex(tier.buckets, at, mediaSecond)
+	if found {
 		v := tier.buckets[i].rows[key]
 		v.count++
 		v.duration += durationSec
 		tier.buckets[i].rows[key] = v
 	} else {
 		b := mediaBucket{at: at, rows: map[mediaSeriesKey]mediaVal{key: {count: 1, duration: durationSec}}}
-		tier.buckets = append(tier.buckets, mediaBucket{})
-		copy(tier.buckets[i+1:], tier.buckets[i:])
-		tier.buckets[i] = b
+		tier.buckets = slices.Insert(tier.buckets, i, b)
 	}
 	d.dropOldMediaLocked(span)
 }
@@ -334,6 +374,9 @@ func (d *Dashboard) Bandwidth(q Query) Page {
 		tier := d.bandwidth[span]
 		if tier == nil {
 			continue
+		}
+		if span == hoststat.SpanSec {
+			tier.buckets = hoststat.RetainSecondBuckets(tier.buckets, d.now(), bwSecond)
 		}
 		lo, hi := bwBucketRange(tier.buckets, q)
 		for _, b := range tier.buckets[lo:hi] {
@@ -544,7 +587,10 @@ func sortBandwidth(rows []BandwidthRow, key string, desc bool) {
 			cmp = cmpI64(a.At, b.At)
 		}
 		if cmp == 0 {
-			cmp = cmpI64(a.At, b.At)
+			cmp = compareBucketIdentity(
+				[5]int64{a.At, a.AccountID, a.DeviceID, int64(a.Timespan), int64(a.Lan)},
+				[5]int64{b.At, b.AccountID, b.DeviceID, int64(b.Timespan), int64(b.Lan)},
+			)
 		}
 		if desc {
 			return cmp > 0
@@ -573,7 +619,10 @@ func sortMedia(rows []MediaRow, key string, desc bool) {
 			cmp = cmpI64(a.At, b.At)
 		}
 		if cmp == 0 {
-			cmp = cmpI64(a.At, b.At)
+			cmp = compareBucketIdentity(
+				[5]int64{a.At, a.AccountID, a.DeviceID, int64(a.Timespan), int64(a.MetadataType)},
+				[5]int64{b.At, b.AccountID, b.DeviceID, int64(b.Timespan), int64(b.MetadataType)},
+			)
 		}
 		if desc {
 			return cmp > 0
@@ -581,6 +630,10 @@ func sortMedia(rows []MediaRow, key string, desc bool) {
 		return cmp < 0
 	}
 	sort.SliceStable(rows, less)
+}
+
+func compareBucketIdentity(a, b [5]int64) int {
+	return slices.Compare(a[:], b[:])
 }
 
 func cmpI64(a, b int64) int {

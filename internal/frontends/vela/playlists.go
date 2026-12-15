@@ -198,42 +198,24 @@ func (i *instance) listPlaylists(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	all, err := vp.Playlists(r.Context(), v, frontend.PageQuery{Offset: 0, Limit: 500})
+	page, err := vp.Playlists(r.Context(), v, frontend.PageQuery{Offset: c.Offset, Limit: pageLimit, StoredPlaylistsOnly: true})
 	if err != nil {
 		fail(w, err, r)
 		return
 	}
-	type playlistStamp struct {
-		Key       frontend.RatingKey
-		Title     string
-		Smart     bool
-		ItemCount int
-		UpdatedAt int64
-	}
-	stamps := make([]playlistStamp, len(all.Items))
-	for idx, pl := range all.Items {
-		stamps[idx] = playlistStamp{
-			Key:       pl.Key,
-			Title:     pl.Title,
-			Smart:     pl.Smart,
-			ItemCount: len(pl.Items),
-			UpdatedAt: pl.UpdatedAt.UnixNano(),
-		}
-	}
-	snapshot := hashJSON(stamps)
+	snapshot := page.Revision
 	if c.Snapshot != "" && c.Snapshot != snapshot {
 		fail(w, frontend.ErrLiveGuideStale, r)
 		return
 	}
-	start := min(c.Offset, len(all.Items))
-	end := min(start+pageLimit, len(all.Items))
-	cards, err := i.playlistCardsWire(r, v, token, all.Items[start:end])
+	end := c.Offset + len(page.Items)
+	cards, err := i.playlistCardsWire(r, v, token, page.Items)
 	if err != nil {
 		fail(w, err, r)
 		return
 	}
 	out := object{"items": cards, "continuation": "exhausted"}
-	if end < len(all.Items) {
+	if len(page.Items) > 0 && end < page.Total {
 		next, err := i.nextLiveCursor(c, end, snapshot)
 		if err != nil {
 			fail(w, err, r)
@@ -313,9 +295,13 @@ func (i *instance) playlistDetail(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	entryStamps := make([]string, len(contents.Entries))
+	type entryStamp struct {
+		ID  string
+		Key frontend.RatingKey
+	}
+	entryStamps := make([]entryStamp, len(contents.Entries))
 	for idx, entry := range contents.Entries {
-		entryStamps[idx] = entry.EntryID
+		entryStamps[idx] = entryStamp{ID: entry.EntryID, Key: entry.Title.Key}
 	}
 	snapshot := hashJSON([]any{
 		contents.Playlist.Key,

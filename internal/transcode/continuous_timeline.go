@@ -71,11 +71,16 @@ func continuousKeyframeExprAt(f RawFormat, segment time.Duration, live bool, seq
 	return fmt.Sprintf("expr:if(lt(n,%d),%s,gte(n,(n_forced+%d-%d)*%d-%d))", steady-offset, opening, seq, int64(len(startup))-steady/g, g, offset)
 }
 
-func continuousFrameTime(f RawFormat, frames int64) time.Duration {
-	return time.Duration(frames*int64(f.FPSDen)) * time.Second / time.Duration(f.FPSNum)
+// FrameTime converts a frame count to elapsed media time. Divide first so
+// the intermediate nanosecond product does not overflow on long broadcasts.
+func (f RawFormat) FrameTime(frames int64) time.Duration {
+	num := int64(f.FPSNum)
+	unit := time.Duration(f.FPSDen) * time.Second
+	return time.Duration(frames/num)*unit + time.Duration(frames%num)*unit/time.Duration(num)
 }
+
 func (s *continuousSegmentIndex) segment(seq int64) Segment {
 	baseStart, _ := continuousSegmentFrames(s.enc.req.Source, s.enc.req.SegmentDuration, s.enc.req.LiveSource, s.startSeq)
 	start, frames := continuousSegmentFrames(s.enc.req.Source, s.enc.req.SegmentDuration, s.enc.req.LiveSource, seq)
-	return Segment{Seq: seq, Start: s.start.Add(continuousFrameTime(s.enc.req.Source, start-baseStart)), Duration: continuousFrameTime(s.enc.req.Source, frames)}
+	return Segment{Seq: seq, Start: s.start.Add(s.enc.req.Source.FrameTime(start - baseStart)), Duration: s.enc.req.Source.FrameTime(frames)}
 }

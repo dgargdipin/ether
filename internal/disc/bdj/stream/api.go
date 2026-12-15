@@ -101,7 +101,9 @@ const (
 )
 
 // MediaEvent carries playlist, timing, and menu-availability updates from the
-// BD-J sidecar (DM6) into DM7.
+// BD-J sidecar (DM6) into DM7. Time and PlayItem events with Playlist -1
+// apply to the active playlist, if there is one. A nonnegative Playlist must
+// match the active playlist.
 type MediaEvent struct {
 	Kind            MediaEventKind
 	Playlist        int     // MPLS playlist number (e.g. 800 for 00800.mpls), -1 if none
@@ -111,7 +113,7 @@ type MediaEvent struct {
 	Chapters        int     // chapter count when known
 	TitleName       string  // optional display name
 	DurationSeconds float64 // playlist duration in seconds when known
-	PositionSeconds float64 // current playback position in seconds
+	PositionSeconds float64 // current playback position in seconds, or -1 if unspecified
 	PTS             int64   // 90 kHz PTS, or -1 if unspecified
 	StillSeconds    int     // -1 infinite still, 0 still off, >0 seconds
 	MenuActive      bool    // true while in an interactive menu

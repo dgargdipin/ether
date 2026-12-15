@@ -109,11 +109,13 @@ func TestProxyInjectsViewerHeadersAndHidesCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/opds/catalog?q=hi", nil)
+	req := httptest.NewRequest(http.MethodGet, "/opds/catalog?q=hi&id=one&id=two&ApiKey=private&API_KEY=private&API_KEY=other&token=private", nil)
 	req.Header.Set("Authorization", "Bearer tok1")
 	req.Header.Set("X-Ether-Viewer", "999")
 	req.Header.Set("X-Ether-Origin", "https://spoof.invalid")
 	req.Header.Set("Cookie", "session=secret")
+	req.Header.Set("X-Plex-Token", "private")
+	req.Header.Set("X-Emby-Authorization", "private")
 	rec := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(rec, req)
 
@@ -129,6 +131,12 @@ func TestProxyInjectsViewerHeadersAndHidesCredential(t *testing.T) {
 	}
 	if got.Query["q"] != "hi" {
 		t.Errorf("query = %v", got.Query)
+	}
+	if len(got.Query) != 2 || len(got.RepeatedQuery) != 1 || len(got.RepeatedQuery["id"]) != 2 {
+		t.Fatalf("unexpected query metadata: %v / %v", got.Query, got.RepeatedQuery)
+	}
+	if got.Headers["X-Plex-Token"] != "" || got.Headers["X-Emby-Authorization"] != "" {
+		t.Fatalf("unexpected credential headers: %v", got.Headers)
 	}
 	if got.Headers[HeaderViewer] != "7" {
 		t.Errorf("viewer header = %q, want 7", got.Headers[HeaderViewer])

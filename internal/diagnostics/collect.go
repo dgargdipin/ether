@@ -125,7 +125,7 @@ func (r *Recorder) collect(snap finishSnap, uses []secretUse) ([]archived, []Gap
 	}
 	gaps = append(gaps, Gap{Collector: "logs", Status: "unavailable", Detail: "Rotated logs were not read."})
 	q := logQuery(snap)
-	if (q.DeviceKey == "" && len(q.SessionKeys) == 0 && len(q.AttemptKeys) == 0) || r.deps.LogExtract == nil {
+	if r.deps.LogExtract == nil {
 		gaps = append(gaps, Gap{Collector: "logs", Status: "unavailable", Detail: "No correlated log extract was available."})
 		return files, gaps
 	}

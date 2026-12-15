@@ -2,11 +2,17 @@ package core
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
+	"time"
 )
 
+// ErrDetailPending means a cold catalogue page has no usable snapshot yet.
+var ErrDetailPending = errors.New("catalogue detail pending")
+
 type localResponseKey struct{}
+type detailEnrichmentKey struct{}
 
 // WithLocalResponse requests an immediate answer from local snapshots and
 // caches. Optional enrichment may refresh behind the response.
@@ -24,6 +30,19 @@ func WithoutLocalResponse(ctx context.Context) context.Context {
 func LocalResponse(ctx context.Context) bool {
 	v, _ := ctx.Value(localResponseKey{}).(bool)
 	return v
+}
+
+// WithDetailEnrichment limits optional shelves and clips to a short local read.
+// A detail's cold provider allowance belongs to the title itself.
+func WithDetailEnrichment(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(WithColdDetail(WithLocalResponse(ctx), 0), detailEnrichmentKey{}, true)
+	return context.WithTimeout(ctx, 40*time.Millisecond)
+}
+
+// DetailEnrichment reports a best-effort read of optional detail blocks.
+func DetailEnrichment(ctx context.Context) bool {
+	optional, _ := ctx.Value(detailEnrichmentKey{}).(bool)
+	return optional
 }
 
 // WithColdDetail permits one bounded provider payload for this exact page's

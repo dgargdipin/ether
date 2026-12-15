@@ -26,6 +26,7 @@ func TestAutomaticImport(t *testing.T) {
 		ctx := context.Background()
 		localAt := time.Now().Add(650 * time.Millisecond)
 		st := state.New(db, state.Options{Now: func() time.Time { return localAt }})
+		defer func() { _ = st.Close(ctx) }()
 		st.Subscribe(func(ev state.Event) {
 			if err := Enqueue(ctx, db, ev); err != nil {
 				t.Error(err)
@@ -64,6 +65,9 @@ func TestAutomaticImport(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := st.Scrobble(ctx, 1, core.MovieKey(12)); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Flush(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.FlushOne(ctx, 1); err != nil {

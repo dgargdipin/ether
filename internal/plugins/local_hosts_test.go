@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -154,4 +155,47 @@ func TestLocalHostGrantsFetchRedirectAndDiscovery(t *testing.T) {
 	if slices.Contains(env.m.BlockedLocalHosts(rec.ID), ungrantedHost) {
 		t.Fatalf("expected granted host %q to be cleared from blocked list: %v", ungrantedHost, env.m.BlockedLocalHosts(rec.ID))
 	}
+}
+
+func TestPlaybackDestinationGrants(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := t.Context()
+	man := baseManifest()
+	man.Ether.Permissions.Network = []string{"cdn.example.com", "localhost:8080", "[::1]", "192.168.1.20", "169.254.10.20", "203.0.113.4"}
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := env.m.PreviewInstall(ctx, Source{
+		Kind: "studio", Manifest: raw, Files: map[string][]byte{"dist/plugin.js": []byte("// fixture")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLocal := []string{"localhost:8080", "::1", "192.168.1.20", "169.254.10.20", "203.0.113.4"}
+	if !slices.Equal(preview.LocalHosts, wantLocal) {
+		t.Fatalf("local consent entries = %v, want %v", preview.LocalHosts, wantLocal)
+	}
+	rec, err := env.m.Install(ctx, preview, InstallOptions{Grants: Grants{LocalHosts: []string{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(target string, allow bool) {
+		t.Helper()
+		u, err := url.Parse(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := env.m.AuthorizeLiveStreamURL(ctx, rec.ID, u); (err == nil) != allow {
+			t.Fatalf("authorize %s: got %v, want allowed=%v", target, err, allow)
+		}
+	}
+	check("https://cdn.example.com", true)
+	check("http://localhost:8080", false)
+	check("http://203.0.113.4", false)
+	if err := env.m.SetGrants(ctx, rec.ID, Grants{LocalHosts: []string{"localhost:8080"}}); err != nil {
+		t.Fatal(err)
+	}
+	check("http://localhost:8080", true)
+	check("http://localhost:8081", false)
 }

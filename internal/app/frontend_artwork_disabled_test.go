@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/artwork"
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -18,10 +20,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/state"
 )
 
-type disabledArtworkTransport struct{}
+type disabledArtworkTransport struct{ png []byte }
 
-func (disabledArtworkTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"image/jpeg"}}, Body: io.NopCloser(strings.NewReader("local-owner-artwork"))}, nil
+func (transport disabledArtworkTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"image/png"}}, Body: io.NopCloser(bytes.NewReader(transport.png))}, nil
 }
 
 func TestPlexDisabledLocalOwnerArtworkAndStateWithoutServer(t *testing.T) {
@@ -70,15 +72,20 @@ func TestPlexDisabledLocalOwnerArtworkAndStateWithoutServer(t *testing.T) {
 	source.Variants = nil
 	source.Metadata = nil
 	source.Palettes = nil
-	source.Images = artworkservice.NewRemoteCache(1024, &http.Client{Transport: disabledArtworkTransport{}})
+	poster := makeTestPNG(t, 24, 36)
+	source.Images = artworkservice.NewBackedRemoteCache(artwork.NewImages(artwork.ImagesOptions{
+		MemoryBytes: 1024,
+		HTTPClient:  &http.Client{Transport: disabledArtworkTransport{png: poster}},
+		ImageURL:    source.ImageURL,
+	}))
 	req := frontend.ArtworkRequest{Viewer: viewer, Item: title.Key}
 	images, complete, err := source.List(ctx, req)
 	if err != nil || !complete || len(images) == 0 {
 		t.Fatalf("local owner artwork: %+v %v %v", images, complete, err)
 	}
 	data, _, err := source.Read(ctx, req, images[0], frontend.ArtworkTransform{})
-	if err != nil || string(data) != "local-owner-artwork" {
-		t.Fatalf("read: %q %v", data, err)
+	if err != nil || !bytes.Equal(data, poster) {
+		t.Fatalf("read: %d bytes, %v", len(data), err)
 	}
 	eventCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

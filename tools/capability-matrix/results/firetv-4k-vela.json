@@ -1,0 +1,861 @@
+{
+  "device": {
+    "id": "firetv-4k",
+    "model": "Amazon AFTMA08C15",
+    "os": "Fire OS 8.1.8.6 (Android 11)"
+  },
+  "app": {
+    "name": "Vela",
+    "version": "0.3.3",
+    "build": "1003003"
+  },
+  "protocol": "vela",
+  "playbackDeclaration": {
+    "client": {
+      "audioCodecs": [
+        "aac",
+        "ac3",
+        "eac3",
+        "mp3",
+        "alac",
+        "flac",
+        "opus",
+        "vorbis",
+        "pcm"
+      ],
+      "audioOutput": {
+        "immersive": [],
+        "lossless": false,
+        "maxChannels": 2,
+        "maxSampleRate": 48000,
+        "passthrough": []
+      },
+      "containers": [
+        "mp4",
+        "mp3",
+        "aac",
+        "m4a",
+        "m4b",
+        "flac",
+        "ogg",
+        "webm",
+        "wav"
+      ],
+      "dolbyVisionProfiles": [],
+      "hdr": [],
+      "hls": true,
+      "maxHeight": 2160,
+      "maxWidth": 3840,
+      "mse": false,
+      "originalPlayback": {
+        "audioDecoders": [
+          "aac",
+          "ac3",
+          "eac3",
+          "dts",
+          "truehd",
+          "mlp",
+          "flac",
+          "alac",
+          "opus",
+          "vorbis",
+          "mp3",
+          "mp2",
+          "pcm_s16le",
+          "pcm_s24le",
+          "pcm_s32le",
+          "pcm_bluray",
+          "pcm_dvd"
+        ],
+        "demuxContainers": [
+          "mkv",
+          "webm",
+          "mp4",
+          "mov",
+          "mpegts",
+          "avi",
+          "ogg",
+          "flv",
+          "mpegps"
+        ],
+        "range": true,
+        "version": 1,
+        "videoDecoders": [
+          "h264",
+          "hevc",
+          "av1",
+          "vp9",
+          "vp8",
+          "mpeg2video",
+          "mpeg4",
+          "h263"
+        ],
+        "webgpu": false
+      },
+      "subtitleFormats": [
+        "webvtt",
+        "srt",
+        "ass",
+        "ssa",
+        "pgs",
+        "tx3g"
+      ],
+      "videoCodecs": [
+        "h264",
+        "hevc",
+        "av1",
+        "vp9",
+        "vp8",
+        "mpeg2video",
+        "mpeg4",
+        "h263"
+      ]
+    },
+    "device": {
+      "appVersion": "0.3.3",
+      "platform": "androidtv"
+    },
+    "path": "/vela/v0/playback"
+  },
+  "connectedDisplay": {
+    "reportedHdrTypes": [],
+    "evidence": "Android dumpsys display reported no supported HDR types during the pass. The Vela request declared no HDR or Dolby Vision modes.",
+    "audioRoute": "Fire OS reports a fixed HDMI stream. The physical HDMI line terminates at the lab USB capture stick. Speaker volume was set to zero."
+  },
+  "observations": [
+    {
+      "clip": "Audio - AAC.mkv",
+      "observedAt": "2026-12-10T21:58:56.005-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-aac-a.png, capability-evidence/firetv-4k-vela-audio-aac-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800e",
+        "capabilities": "Identical to the captured playback declaration above"
+      }
+    },
+    {
+      "clip": "Dolby Vision Profile 5 in MP4.mp4",
+      "observedAt": "2026-12-10T21:59:08.882-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/firetv-4k-vela-dolby-vision-profile-5-in-mp4-a.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8015",
+        "capabilities": "Identical to the captured playback declaration above"
+      }
+    },
+    {
+      "clip": "Audio - TrueHD Atmos.mkv",
+      "observedAt": "2026-12-10T21:59:19.705-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original TrueHD Atmos track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-truehd-atmos-a.png, capability-evidence/firetv-4k-vela-audio-truehd-atmos-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa803a",
+        "capabilities": "Identical to the captured playback declaration above"
+      }
+    },
+    {
+      "clip": "Audio - AC3.mkv",
+      "observedAt": "2026-12-10T22:00:49.139-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AC3 track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-ac3-a.png, capability-evidence/firetv-4k-vela-audio-ac3-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - DTS.mkv",
+      "observedAt": "2026-12-10T22:01:02.572-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original DTS track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-dts-a.png, capability-evidence/firetv-4k-vela-audio-dts-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - DTS-HD MA.mkv",
+      "observedAt": "2026-12-10T22:01:15.417-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original DTS-HD MA track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-dts-hd-ma-a.png, capability-evidence/firetv-4k-vela-audio-dts-hd-ma-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - EAC3.mkv",
+      "observedAt": "2026-12-10T22:01:27.513-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original EAC3 track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-eac3-a.png, capability-evidence/firetv-4k-vela-audio-eac3-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - EAC3 Atmos.mkv",
+      "observedAt": "2026-12-10T22:01:38.816-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original EAC3 Atmos track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-eac3-atmos-a.png, capability-evidence/firetv-4k-vela-audio-eac3-atmos-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - FLAC.mkv",
+      "observedAt": "2026-12-10T22:01:50.626-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original FLAC track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-flac-a.png, capability-evidence/firetv-4k-vela-audio-flac-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - Opus.mkv",
+      "observedAt": "2026-12-10T22:02:02.611-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original Opus track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-opus-a.png, capability-evidence/firetv-4k-vela-audio-opus-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - TrueHD.mkv",
+      "observedAt": "2026-12-10T22:02:15.406-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original TrueHD track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-audio-truehd-a.png, capability-evidence/firetv-4k-vela-audio-truehd-b.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 7 FEL in MKV.mkv",
+      "observedAt": "2026-12-10T22:02:27.988-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/firetv-4k-vela-dolby-vision-profile-7-fel-in-mkv-a.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 7 MEL in MKV.mkv",
+      "observedAt": "2026-12-10T22:02:38.876-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/firetv-4k-vela-dolby-vision-profile-7-mel-in-mkv-a.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 8.1 in MP4.mp4",
+      "observedAt": "2026-12-10T22:02:49.454-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/firetv-4k-vela-dolby-vision-profile-8-1-in-mp4-a.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 8.4 in MP4.mp4",
+      "observedAt": "2026-12-10T22:03:00.119-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/firetv-4k-vela-dolby-vision-profile-8-4-in-mp4-a.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 1080p in MKV.mkv",
+      "observedAt": "2026-12-10T22:03:10.844-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-h-264-high-1080p-in-mkv-a.png, capability-evidence/firetv-4k-vela-h-264-high-1080p-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "AV1 8-bit in MKV.mkv",
+      "observedAt": "2026-12-10T22:08:37.909-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-av1-8-bit-in-mkv-a.png, capability-evidence/firetv-4k-vela-hdmi-av1-8-bit-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800a",
+        "capabilities": "Identical to the captured playback declaration above"
+      }
+    },
+    {
+      "clip": "AV1 8-bit in MP4.mp4",
+      "observedAt": "2026-12-10T22:08:49.612-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-av1-8-bit-in-mp4-a.png, capability-evidence/firetv-4k-vela-hdmi-av1-8-bit-in-mp4-b.png.",
+        "The Playback info overlay reports AV1 8-bit 1920\u00d71080 at 24 fps, hardware playback, AAC Stereo 48 kHz and Original direct. The speaker icon shows muted. Thread storage: capability-evidence/firetv-4k-vela-av1-8bit-playback-info.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800b",
+        "capabilities": "Identical to the captured playback declaration above"
+      }
+    },
+    {
+      "clip": "AV1 10-bit in MKV.mkv",
+      "observedAt": "2026-12-10T22:09:01.094-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-av1-10-bit-in-mkv-a.png, capability-evidence/firetv-4k-vela-hdmi-av1-10-bit-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8008",
+        "capabilities": "Identical to the captured playback declaration above"
+      }
+    },
+    {
+      "clip": "AV1 10-bit in MP4.mp4",
+      "observedAt": "2026-12-10T22:09:12.668-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-av1-10-bit-in-mp4-a.png, capability-evidence/firetv-4k-vela-hdmi-av1-10-bit-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8009",
+        "capabilities": "Identical to the captured playback declaration above"
+      }
+    },
+    {
+      "clip": "AV1 HDR10 in MKV.mkv",
+      "observedAt": "2026-12-10T22:09:24.150-05:00",
+      "state": "plays",
+      "picture": "Advancing HDMI picture from the HDR10 original. Output transfer mode unverified.",
+      "audio": "Original AAC track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-av1-hdr10-in-mkv-a.png, capability-evidence/firetv-4k-vela-hdmi-av1-hdr10-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800c",
+        "capabilities": "Identical to the captured playback declaration above"
+      }
+    },
+    {
+      "clip": "AV1 HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T22:09:37.266-05:00",
+      "state": "plays",
+      "picture": "Advancing HDMI picture from the HDR10 original. Output transfer mode unverified.",
+      "audio": "Original AAC track delivered; HDMI capture sink only, audio rendering unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-av1-hdr10-in-mp4-a.png, capability-evidence/firetv-4k-vela-hdmi-av1-hdr10-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800d",
+        "capabilities": "Identical to the captured playback declaration above"
+      }
+    },
+    {
+      "clip": "H.264 High 1080p in MP4.mp4",
+      "observedAt": "2026-12-10T22:11:13.268-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-h-264-high-1080p-in-mp4-a.png, capability-evidence/firetv-4k-vela-hdmi-h-264-high-1080p-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 1080p in TS.ts",
+      "observedAt": "2026-12-10T22:11:25.410-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-h-264-high-1080p-in-ts-a.png, capability-evidence/firetv-4k-vela-hdmi-h-264-high-1080p-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 4K in MKV.mkv",
+      "observedAt": "2026-12-10T22:11:40.671-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-h-264-high-4k-in-mkv-a.png, capability-evidence/firetv-4k-vela-hdmi-h-264-high-4k-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 4K in MP4.mp4",
+      "observedAt": "2026-12-10T22:11:58.948-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-h-264-high-4k-in-mp4-a.png, capability-evidence/firetv-4k-vela-hdmi-h-264-high-4k-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 4K in TS.ts",
+      "observedAt": "2026-12-10T22:12:14.395-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-h-264-high-4k-in-ts-a.png, capability-evidence/firetv-4k-vela-hdmi-h-264-high-4k-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HDR10 in MKV.mkv",
+      "observedAt": "2026-12-10T22:12:29.925-05:00",
+      "state": "plays",
+      "picture": "Advancing HDMI picture from the original source. HDR output mode unverified.",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-hdr10-in-mkv-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-hdr10-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T22:12:44.693-05:00",
+      "state": "plays",
+      "picture": "Advancing HDMI picture from the original source. HDR output mode unverified.",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-hdr10-in-mp4-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-hdr10-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HDR10 in TS.ts",
+      "observedAt": "2026-12-10T22:12:58.792-05:00",
+      "state": "plays",
+      "picture": "Advancing HDMI picture from the original source. HDR output mode unverified.",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-hdr10-in-ts-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-hdr10-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HLG in MKV.mkv",
+      "observedAt": "2026-12-10T22:13:12.830-05:00",
+      "state": "plays",
+      "picture": "Advancing HDMI picture from the original source. HDR output mode unverified.",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-hlg-in-mkv-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-hlg-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HLG in MP4.mp4",
+      "observedAt": "2026-12-10T22:13:27.406-05:00",
+      "state": "plays",
+      "picture": "Advancing HDMI picture from the original source. HDR output mode unverified.",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-hlg-in-mp4-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-hlg-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HLG in TS.ts",
+      "observedAt": "2026-12-10T22:13:41.508-05:00",
+      "state": "plays",
+      "picture": "Advancing HDMI picture from the original source. HDR output mode unverified.",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-hlg-in-ts-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-hlg-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 1080p in MKV.mkv",
+      "observedAt": "2026-12-10T22:13:55.778-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-main-1080p-in-mkv-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-main-1080p-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 1080p in MP4.mp4",
+      "observedAt": "2026-12-10T22:14:11.318-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-main-1080p-in-mp4-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-main-1080p-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 1080p in TS.ts",
+      "observedAt": "2026-12-10T22:14:26.164-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-main-1080p-in-ts-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-main-1080p-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 4K in MKV.mkv",
+      "observedAt": "2026-12-10T22:14:41.566-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-main-4k-in-mkv-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-main-4k-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 4K in MP4.mp4",
+      "observedAt": "2026-12-10T22:14:59.217-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-main-4k-in-mp4-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-main-4k-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 4K in TS.ts",
+      "observedAt": "2026-12-10T22:15:15.082-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Vela muted, audio rendering unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two HDMI captures.",
+        "Thread storage: capability-evidence/firetv-4k-vela-hdmi-hevc-main-4k-in-ts-a.png, capability-evidence/firetv-4k-vela-hdmi-hevc-main-4k-in-ts-b.png."
+      ]
+    }
+  ],
+  "interruption": "The lab swap from lab.22 to lab.23 returned HTTP 503 before delivery on the first HEVC Main10 attempts. Those attempts provide no decoder result. The device was released for the Android TV gate."
+}

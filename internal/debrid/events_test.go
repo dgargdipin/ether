@@ -112,7 +112,8 @@ func TestDebridEmitsProviderEvents(t *testing.T) {
 		t.Fatalf("unexpected debrid cached payload: %+v", cached)
 	}
 
-	// 3. Active download limit hit -> provider.quota.exhausted & provider.debrid.failed.
+	// 3. Active download limit hit -> provider.quota.exhausted only; the account limit is
+	// the cause, so it is not reported a second time as a failed release.
 	wrapped.acqErr = fmt.Errorf("slots full: %w", ErrDownloadLimit)
 	relLimit := core.Release{
 		ID:       "rel-2",
@@ -127,10 +128,6 @@ func TestDebridEmitsProviderEvents(t *testing.T) {
 	evExhausted := rec.WaitFor(t, events.EventProviderQuotaExhausted, time.Second)
 	if err := reg.ValidatePayload(evExhausted.Type, evExhausted.Payload); err != nil {
 		t.Fatalf("quota exhausted payload invalid: %v", err)
-	}
-	evFailed := rec.WaitFor(t, events.EventProviderDebridFailed, time.Second)
-	if err := reg.ValidatePayload(evFailed.Type, evFailed.Payload); err != nil {
-		t.Fatalf("debrid failed payload invalid: %v", err)
 	}
 
 	// 4. Outage + recovery + auth rejected via observe().

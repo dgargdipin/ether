@@ -3,17 +3,23 @@ package adapters
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
+	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 )
 
 // Plugin releases (#792): an indexer_search candidate a source plugin
@@ -61,12 +67,31 @@ func (r *KindResolver) pluginReleaseSource(ctx context.Context, ref core.PluginR
 // pluginReleaseStatusError maps a non-2xx answer of a source plugin's open or
 // files route. 404 and 410 mean the plugin no longer has the release: the
 // error also matches kindstream.ErrPluginAnswer so the release is refused and
-// the kind plugin is asked for another. Every other status is transient.
+// the kind plugin is asked for another. Open route contract errors use
+// pluginReleaseBadRequest instead.
 func pluginReleaseStatusError(route, plugin, id string, status int) error {
 	if status == http.StatusNotFound || status == http.StatusGone {
 		return fmt.Errorf("plugin %s %s %s status %d: %w: %w", plugin, route, id, status, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
 	}
 	return fmt.Errorf("plugin %s %s %s status %d: %w", plugin, route, id, status, core.ErrSourceUnavailable)
+}
+
+func pluginReleaseBadRequest(failure *plugins.RouteFailure) error {
+	reason := core.ErrReleaseRejected.Error()
+	if failure != nil && failure.Message != "" {
+		reason = failure.Message
+	}
+	return &kindDecisionError{
+		cause:  pluginReleaseContractError{},
+		reason: reason,
+	}
+}
+
+type pluginReleaseContractError struct{}
+
+func (pluginReleaseContractError) Error() string { return core.ErrReleaseRejected.Error() }
+func (pluginReleaseContractError) Unwrap() []error {
+	return []error{core.ErrReleaseRejected, kindstream.ErrPluginAnswer}
 }
 
 // fileSources is the StreamSources that checks and opens owner-folder
@@ -178,15 +203,14 @@ func (r *KindResolver) pluginReleaseFiles(ctx context.Context, cand core.SourceC
 		}
 		out := cand
 		out.Files = make([]core.ReleaseFile, 0, min(len(answer.Files), maxPluginReleaseFiles))
-		for _, f := range answer.Files {
+		for index, f := range answer.Files {
 			if len(out.Files) == maxPluginReleaseFiles {
 				break
 			}
-			p := strings.TrimSpace(f.Path)
-			if p == "" {
+			if strings.TrimSpace(f.Path) == "" {
 				continue
 			}
-			out.Files = append(out.Files, core.ReleaseFile{Index: len(out.Files), Path: p, Size: max(f.Size, 0)})
+			out.Files = append(out.Files, core.ReleaseFile{Index: index, Path: f.Path, Size: max(f.Size, 0)})
 		}
 		out.FileCount = len(out.Files)
 		return []core.SourceCandidate{out}, nil
@@ -200,6 +224,80 @@ func (r *KindResolver) pluginReleaseFiles(ctx context.Context, cand core.SourceC
 	}
 	cands, _ := raw.([]core.SourceCandidate)
 	return cloneSourceCandidates(cands), nil
+}
+
+// pluginAudiobookFiles orders chapters while retaining the plugin's indices.
+func pluginAudiobookFiles(files []core.ReleaseFile, mime string) []core.ReleaseFile {
+	if len(files) == 1 {
+		// Keep single-file releases playable even when the file is an archive
+		// or its path has no extension.
+		return files
+	}
+	var ordered []core.ReleaseFile
+	bestRank := 0
+	for _, file := range files {
+		if nzb.FileFamily(file.Path) != "audio" {
+			continue
+		}
+		rank := max(1, nzb.NonVideoMatchRank(file.Path, mime))
+		if strings.EqualFold(filepath.Ext(file.Path), ".m4b") {
+			rank = 3
+		}
+		if rank > bestRank {
+			ordered = ordered[:0]
+			bestRank = rank
+		}
+		if rank == bestRank {
+			ordered = append(ordered, file)
+		}
+	}
+	chapterOrder := collate.New(language.Und, collate.Numeric)
+	slices.SortStableFunc(ordered, func(a, b core.ReleaseFile) int {
+		return chapterOrder.CompareString(a.Path, b.Path)
+	})
+	return ordered
+}
+
+type pluginAudiobookSource struct {
+	core.MediaSource
+	name  string
+	files []core.ReleaseFile
+}
+
+func (s *pluginAudiobookSource) Name() string { return s.name }
+
+func (s *pluginAudiobookSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if reader, ok := s.MediaSource.(core.ContextReaderAt); ok {
+		return reader.ReadAtContext(ctx, p, off)
+	}
+	return s.ReadAt(p, off)
+}
+
+// Only the winning listing becomes a set of addressable parts. Store logical
+// part order without file indices: a different release has its own indices.
+func (r *KindResolver) savePluginAudiobookParts(ctx context.Context, item core.KindItem, partIdx *int, bs kindstream.ByteSource) {
+	source, ok := unwrapKindMediaSource(bs).(*pluginAudiobookSource)
+	if !ok || partIdx != nil || r.items == nil || len(core.ExtractKindItemPartsFromItem(item)) != 0 {
+		return
+	}
+	const origin = "plugin-release"
+	stored, err := r.items.ListParts(ctx, item.Ref)
+	if err != nil || (len(stored) > 0 && stored[0].Source != origin) || (len(stored) == 0 && len(source.files) < 2) {
+		return
+	}
+	var parts []core.KindItemPart
+	if len(source.files) > 1 {
+		parts = make([]core.KindItemPart, len(source.files))
+		for i, file := range source.files {
+			parts[i] = core.KindItemPart{Name: cleanPartTitle(file.Path, i+1), Size: file.Size}
+		}
+	}
+	if slices.EqualFunc(parts, stored, func(part core.KindItemPart, row pluginitems.StoredPart) bool {
+		return part.Name == row.Name && part.Size == row.Size
+	}) {
+		return
+	}
+	_, _ = r.items.SaveParts(ctx, item.Ref, parts, origin)
 }
 
 // openPluginRelease opens a plugin release's chosen file through the
@@ -255,6 +353,9 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 	if err != nil {
 		return nil, fmt.Errorf("plugin %s open %s: %w", rec.ID, ref.ID, core.ErrSourceUnavailable)
 	}
+	if resp.Status == http.StatusBadRequest {
+		return nil, pluginReleaseBadRequest(resp.Failure)
+	}
 	if resp.Status < 200 || resp.Status > 299 {
 		return nil, pluginReleaseStatusError("open", rec.ID, ref.ID, resp.Status)
 	}
@@ -283,8 +384,9 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 		Headers: opened.Headers,
 		MIME:    mime,
 	}, kindstream.Deps{
-		HTTP:    r.http,
-		Backoff: r.backoff,
+		HTTP:         r.http,
+		Backoff:      r.backoff,
+		AuthorizeURL: r.sourceURLAuthorizer(rec.ID),
 		Secret: func(sctx context.Context, name string) (string, error) {
 			return host.SecretGet(sctx, name)
 		},
@@ -295,7 +397,45 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 		},
 	})
 	if err != nil {
+		// The plugin's own stream URL answers 404 or 410: the plugin no
+		// longer has the release, as its open route answering so would say.
+		var probe *kindstream.ProbeStatusError
+		if errors.As(err, &probe) && (probe.Status == http.StatusNotFound || probe.Status == http.StatusGone) {
+			return nil, fmt.Errorf("plugin %s stream %s: %w: %w: %w", rec.ID, ref.ID, err, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
+		}
 		return nil, err
 	}
+	if pluginAudioStream(bs, rel, mime) {
+		// Playback reads this source in 64 KiB to 1 MiB pieces and the plugin's
+		// host answers each Range after a full round trip (Easynews: 1.4 s), so
+		// small reads cap delivery below an audio bitrate. Serve them from
+		// 1 to 4 MiB windows. Video plugin streams are left as they were.
+		bs = kindstream.NewWindowedReadAhead(bs, kindstream.WindowedReadAheadMin, kindstream.WindowedReadAheadMax)
+	}
 	return kindstream.MediaSource(bs, rel.ID), nil
+}
+
+// pluginAudioStream reports whether an opened plugin stream is a bounded
+// audio file: by declared audio MIME, Audio category (3000s, excluding video
+// MIME such as 3020 music videos), or an audio file extension, and small
+// enough that two windows are noise.
+func pluginAudioStream(bs kindstream.ByteSource, rel core.Release, mime string) bool {
+	if bs == nil || bs.Size() <= 0 || bs.Size() > 2<<30 {
+		return false
+	}
+	resolvedMIME := strings.ToLower(strings.TrimSpace(firstNonEmpty(mime, bs.MIME())))
+	if strings.HasPrefix(resolvedMIME, "video/") {
+		return false
+	}
+	if strings.HasPrefix(resolvedMIME, "audio/") {
+		return true
+	}
+	if rel.Category >= 3000 && rel.Category < 4000 {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(bs.Name())) {
+	case ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac", ".wma", ".ape", ".aiff", ".aif":
+		return true
+	}
+	return false
 }

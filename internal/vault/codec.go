@@ -263,5 +263,8 @@ func decodeRaw(raw []byte) (*Record, error) {
 	if d.err != nil || d.Len() != 0 || len(ids) != 0 {
 		return nil, invalid
 	}
+	if r.NZB != nil {
+		r.NZB.NormalizeSubjectCounts()
+	}
 	return r, nil
 }

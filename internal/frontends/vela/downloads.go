@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	downloadTicketTTL    = time.Hour
-	downloadGrantTimeout = 12 * time.Second
-	maxDownloadSources   = 64
+	downloadTicketTTL           = time.Hour
+	downloadGrantTimeout        = 12 * time.Second
+	maxDownloadSources          = 64
+	maxDownloadSourcesPerViewer = 16
 )
 
 type downloadCapabilityKey struct{}
@@ -54,24 +55,28 @@ type downloadGrant struct {
 }
 
 type downloadCapability struct {
-	Enabled        bool `json:"enabled"`
-	MaxPerDay      *int `json:"maxPerDay,omitempty"`
-	RemainingToday *int `json:"remainingToday,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	MaxPerDay      *int   `json:"maxPerDay,omitempty"`
+	RemainingToday *int   `json:"remainingToday,omitempty"`
+	Transcoded     object `json:"transcoded,omitempty"`
 }
 
 // The registry charge includes pending opens and expired tickets with active
 // requests. A ticket never evicts another ticket to admit a new open.
 type downloadTickets struct {
-	mu      sync.Mutex
-	entries map[string]*downloadTicket
-	inUse   int
-	closed  bool
+	mu       sync.Mutex
+	entries  map[string]*downloadTicket
+	inUse    int
+	byViewer map[int64]int
+	closed   bool
 }
 
 type downloadTicket struct {
-	source    *frontend.OfflineDownloadSource
-	filename  string
-	sidecars  map[string]string
+	access   ticketAccess
+	source   *frontend.OfflineDownloadSource
+	filename string
+	sidecars map[string]string
+
 	expiresAt time.Time
 	timer     *time.Timer
 	readers   int
@@ -91,6 +96,9 @@ func (i *instance) downloadsFeature(ctx context.Context, v *frontend.Viewer) dow
 	quota, enabled := i.downloadPolicy(v)
 	out := downloadCapability{Enabled: enabled}
 	if enabled {
+		if i.preparedAvailable(v) {
+			out.Transcoded = object{"available": true}
+		}
 		if limit, remaining, ok := quota.RemainingDailyDownloads(ctx, v); ok {
 			out.MaxPerDay, out.RemainingToday = &limit, &remaining
 		}
@@ -118,7 +126,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		logRefusal(stage)
 		fail(w, err, r)
 	}
-	v, _, err := i.viewer(r)
+	v, credential, err := i.viewer(r)
 	if err != nil {
 		failed("authentication_failed", err)
 		return
@@ -144,12 +152,18 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusNotFound, "not-found", "not_found", 0)
 		return
 	}
-	if k.Kind() != frontend.KindMovie && k.Kind() != frontend.KindEpisode && !k.IsPluginKey() {
+	if k.Kind() != frontend.KindMovie && k.Kind() != frontend.KindEpisode && !k.IsPluginKey() && !k.IsLocalFileKey() {
 		conflict("not_downloadable_kind")
 		return
 	}
 	ctx = frontend.WithLiveApp(ctx, "vela")
 	dev := requestDevice(r)
+	grant, err := i.grantScope(ctx, credential, dev)
+	if err != nil {
+		failed("grant_scope_failed", err)
+		return
+	}
+	access := ticketAccess{viewerID: v.ID, scope: grant, device: dev, key: k}
 	declared := req.Client
 	if !declared.OriginalPlayback.Valid() {
 		declared = i.negotiatedClientFor(r, dev)
@@ -172,13 +186,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusForbidden, "policy", "cannot_play_now", 0)
 		return
 	}
-	item := i.host.Experience.Item
-	if stored, ok := i.host.Experience.(interface {
-		StoredItem(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error)
-	}); ok {
-		item = stored.StoredItem
-	}
-	detail, err := item(ctx, frontend.ItemRequest{Viewer: v, Device: dev, Key: k})
+	detail, err := i.downloadItem(ctx, access.itemRequest(v))
 	if ctx.Err() != nil {
 		failed("title_lookup_failed", ctx.Err())
 		return
@@ -238,7 +246,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 	// Auto receipt's release has since been blocklisted and the grant
 	// resolves a replacement file.
 	autoHandle := ""
-	if !k.IsPluginKey() {
+	if !k.IsPluginKey() && !k.IsLocalPersonalKey() {
 		autoHandle = listed(frontend.KindAutoVersionID)
 	}
 	viaAuto := autoHandle != "" && sameVersionHandle(req.VersionID, autoHandle)
@@ -262,7 +270,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 			conflict("version_changed")
 			return
 		}
-		if !k.IsPluginKey() {
+		if !k.IsPluginKey() && !k.IsLocalPersonalKey() {
 			blocked, err := i.host.OfflineDownloads.ReleaseBlocked(ctx, binding.Release)
 			if err != nil {
 				failed("blocklist_lookup_failed", err)
@@ -295,7 +303,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		if autoHandle == "" || !frontend.IsAutoVersionSelector(target.Release) {
 			binding.VersionID = req.VersionID
 		}
-		if !k.IsPluginKey() && release != "" && !strings.HasPrefix(release, frontend.VersionSelectorPrefix) {
+		if !k.IsPluginKey() && !k.IsLocalPersonalKey() && release != "" && !strings.HasPrefix(release, frontend.VersionSelectorPrefix) {
 			blocked, err := i.host.OfflineDownloads.ReleaseBlocked(ctx, release)
 			if err != nil {
 				failed("blocklist_lookup_failed", err)
@@ -323,7 +331,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !i.downloads.reserve() {
+	if !i.downloads.reserve(access.viewerID) {
 		refuse(http.StatusServiceUnavailable, "capacity", "resource_capacity", 5)
 		return
 	}
@@ -331,7 +339,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 	issued := false
 	defer func() {
 		if !issued {
-			i.downloads.closeSource(source)
+			i.downloads.closeSource(access.viewerID, source)
 		}
 	}()
 
@@ -460,10 +468,10 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 	url := "/vela/v0/download/" + token
 	audio, subs := offlineDownloadTracks(source.Media, declared.SubtitleFormats)
 	external, sidecars := i.downloadSidecars(ctx, v, &detail.Title, source, url)
-	markers := i.skipMarkers(ctx, k, source.Media)
+	markers := i.skipMarkers(ctx, k, source.Media, req.Client.Features.RecapPreviewMarkers || declared.Features.RecapPreviewMarkers)
 	expires := i.serverNow().Truncate(time.Second).Add(downloadTicketTTL)
 	filename := downloadFilename(source.Name, detail.Title.Title)
-	issued = i.downloads.issue(token, &downloadTicket{source: source, expiresAt: expires, filename: filename, sidecars: sidecars}, expires.Sub(i.serverNow()))
+	issued = i.downloads.issue(token, &downloadTicket{access: access, source: source, expiresAt: expires, filename: filename, sidecars: sidecars}, expires.Sub(i.serverNow()))
 	if !issued {
 		refuse(http.StatusForbidden, "policy", "feature_unavailable", 0)
 		return
@@ -538,13 +546,51 @@ func downloadProblem(w http.ResponseWriter, status int, class, code, message str
 	send(w, status, object{"error": object{"class": class, "code": code, "message": message, "retry": retry}})
 }
 
-func (i *instance) downloadFile(w http.ResponseWriter, r *http.Request) {
+func (i *instance) downloadItem(ctx context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+	if stored, ok := i.host.Experience.(interface {
+		StoredItem(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error)
+	}); ok && !req.Key.IsLocalPersonalKey() {
+		return stored.StoredItem(ctx, req)
+	}
+	return i.host.Experience.Item(ctx, req)
+}
+
+// acquireDownload checks the same binding and policy for the file and its sidecars.
+func (i *instance) acquireDownload(w http.ResponseWriter, r *http.Request) *downloadTicket {
 	if i.host.HostConfig != nil && !i.host.HostConfig().OperatorPolicy().AdmitHTTP(w, frontend.OperatorDownloads) {
-		return
+		return nil
 	}
 	ticket := i.downloads.acquire(r.PathValue("ticket"), i.serverNow())
+	if ticket != nil {
+		if i.downloadAccessible(r.Context(), ticket.access) {
+			return ticket
+		}
+		i.downloads.release(ticket)
+	}
+	http.NotFound(w, r)
+	return nil
+}
+
+func (i *instance) downloadAccessible(ctx context.Context, access ticketAccess) bool {
+	viewer, err := access.currentViewer(ctx, i.host.Identity)
+	if err != nil {
+		return false
+	}
+	if _, allowed := i.downloadPolicy(viewer); !allowed {
+		return false
+	}
+	detail, err := i.downloadItem(ctx, access.itemRequest(viewer))
+	return err == nil && detail.Title.Key == access.key && detail.Unavailable == nil &&
+		!detail.Title.IsFutureRelease(i.serverNow()) && (detail.CanPlay == nil || *detail.CanPlay)
+}
+
+func (i *instance) downloadFile(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.PathValue("ticket"), preparedTicketPrefix) {
+		i.servePrepared(w, r)
+		return
+	}
+	ticket := i.acquireDownload(w, r)
 	if ticket == nil {
-		http.NotFound(w, r)
 		return
 	}
 	defer i.downloads.release(ticket)
@@ -553,17 +599,23 @@ func (i *instance) downloadFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", source.ETag)
 	w.Header().Set("Content-Type", source.MIME)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": ticket.filename}))
-	r = r.WithContext(frontend.WithDownloadRange(r.Context()))
+	ctx, cancel := i.watchProfileScope(r.Context(), ticket.access.scope, ticket.access.device)
+	defer cancel()
+	r = r.WithContext(frontend.WithDownloadRange(ctx))
 	rangefile.ServeChecked(w, r, ticket.filename, "", source.Size, time.Time{}, source.ReaderAt, source.ReadFailed)
 }
 
-func (d *downloadTickets) reserve() bool {
+func (d *downloadTickets) reserve(viewerID int64) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed || d.inUse >= maxDownloadSources {
+	if d.closed || d.inUse >= maxDownloadSources || d.byViewer[viewerID] >= maxDownloadSourcesPerViewer {
 		return false
 	}
+	if d.byViewer == nil {
+		d.byViewer = make(map[int64]int)
+	}
 	d.inUse++
+	d.byViewer[viewerID]++
 	return true
 }
 
@@ -598,7 +650,7 @@ func (d *downloadTickets) release(entry *downloadTicket) {
 	closeNow := entry.expired && entry.readers == 0
 	d.mu.Unlock()
 	if closeNow {
-		d.closeSource(entry.source)
+		d.closeSource(entry.access.viewerID, entry.source)
 	}
 }
 
@@ -614,7 +666,7 @@ func (d *downloadTickets) expire(token string) {
 	}
 	d.mu.Unlock()
 	if closeNow {
-		d.closeSource(entry.source)
+		d.closeSource(entry.access.viewerID, entry.source)
 	}
 }
 
@@ -631,11 +683,15 @@ func (d *downloadTickets) close() {
 	}
 }
 
-func (d *downloadTickets) closeSource(source *frontend.OfflineDownloadSource) {
+func (d *downloadTickets) closeSource(viewerID int64, source *frontend.OfflineDownloadSource) {
 	if source != nil && source.Closer != nil {
 		_ = source.Close()
 	}
 	d.mu.Lock()
 	d.inUse--
+	d.byViewer[viewerID]--
+	if d.byViewer[viewerID] == 0 {
+		delete(d.byViewer, viewerID)
+	}
 	d.mu.Unlock()
 }

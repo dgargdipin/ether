@@ -62,18 +62,11 @@ func tailRelevance(t *core.Title, score float64) float64 {
 // written since its build) holds key: the tail lists every export id,
 // library titles too, and a library title is the library's to rank.
 func (c *Catalog) inLibrary(key core.RatingKey) bool {
-	if ix := c.searchIx.ix.Load(); ix != nil && ix.holds(int64(key)) {
-		return true
-	}
 	st := &c.searchIx
-	st.freshMu.Lock()
-	defer st.freshMu.Unlock()
-	for i := range st.fresh {
-		if st.fresh[i].key == int64(key) {
-			return true
-		}
-	}
-	return false
+	st.freshMu.RLock()
+	defer st.freshMu.RUnlock()
+	ix := st.ix.Load()
+	return st.latest[int64(key)] != 0 || (ix != nil && ix.holds(int64(key)))
 }
 
 // mergeTailHits adds the tail hits to the library's, each tail hit scored

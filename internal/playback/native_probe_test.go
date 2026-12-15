@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,6 +62,48 @@ func TestIncompleteNativeProbeFallsBackToFFprobe(t *testing.T) {
 	}
 }
 
+type trackReadProbeFixture struct {
+	core.Transcoder
+	src           core.MediaSource
+	headerStarted <-chan struct{}
+}
+
+func (p trackReadProbeFixture) Probe(ctx context.Context, _ string) (*core.MediaInfo, error) {
+	select {
+	case <-p.headerStarted:
+		return nativeInfo(p.src), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestPlaybackMatroskaTrackTimeoutKeepsProbeUncacheable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	src := &fakeSource{rel: mkv("rel", 10000, time.Minute)}
+	headerStarted := make(chan struct{})
+	m := &Manager{deps: Deps{
+		Transcoder: trackReadProbeFixture{src: src, headerStarted: headerStarted},
+		ReadMatroskaTracks: func(ctx context.Context, _ io.ReaderAt, _ int64) []core.StreamInfo {
+			close(headerStarted)
+			<-ctx.Done()
+			return nil
+		},
+	}}
+	g := &generation{sess: &session{id: "play"}}
+	info, prober, err := m.probeMedia(ctx, g, src, false)
+	m.wg.Wait()
+	if err != nil || prober != "ffprobe" || ctx.Err() != nil || info == nil || info.Video() == nil {
+		t.Fatalf("fallback probe did not finish before the header read's deadline: prober=%s info=%+v err=%v", prober, info, err)
+	}
+	if !info.StreamListIncomplete {
+		t.Fatal("timed-out header must leave track inventory incomplete")
+	}
+	if _, ok := persistedProbeFacts(*info); ok {
+		t.Fatal("timed-out header must not persist a subtitle-less probe")
+	}
+}
+
 func TestNativeProbeMissingArticleTriesNextRelease(t *testing.T) {
 	h := newHarness(t, []*fakeRelease{mkv("broken", 10000, time.Minute), mkv("good", 10000, time.Minute)}, []string{"broken", "good"}, withNativeProbe(
 		func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
@@ -78,6 +121,20 @@ func TestNativeProbeMissingArticleTriesNextRelease(t *testing.T) {
 	}
 	if h.tr.probes != 0 {
 		t.Fatalf("ffprobe re-read a source the native probe found broken (%d runs)", h.tr.probes)
+	}
+}
+
+func TestNativeProbeUnavailableTriesNextRelease(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("offline", 10000, time.Minute), mkv("good", 10000, time.Minute)}, []string{"offline", "good"}, withNativeProbe(
+		func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+			if src.ReleaseID() == "offline" {
+				return nil, fmt.Errorf("read header: %w", core.ErrSourceUnavailable)
+			}
+			return nativeInfo(src), nil
+		}, nil))
+	ps := h.prepare(owner, movieKey, "offline")
+	if ps.Resolution.Release.ID != "good" || h.tr.probes != 0 || h.resolver.bad["offline"] != "" {
+		t.Fatalf("played %s, fallback probes %d, bans %v", ps.Resolution.Release.ID, h.tr.probes, h.resolver.bad)
 	}
 }
 
@@ -130,5 +187,42 @@ func TestProbedDurationSizesSourceReadAhead(t *testing.T) {
 	}
 	if got := time.Duration(h.engine.sources[0].playDuration.Load()); got != time.Minute {
 		t.Fatalf("source read-ahead duration = %v, want the probed minute", got)
+	}
+}
+
+func TestNativeTrailerPersistsBitratesWithoutChapters(t *testing.T) {
+	filled := make(chan struct{})
+	h := newHarness(t, []*fakeRelease{mkv("rel", 10000, time.Minute)}, []string{"rel"}, withNativeProbe(
+		func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+			info := nativeInfo(src)
+			info.ChaptersProbed = true // already known to have no chapters
+			return info, nil
+		},
+		func(_ context.Context, _ core.MediaSource, info *core.MediaInfo) bool {
+			defer close(filled)
+			info.Streams[0].BitrateKbps = 18500
+			info.Streams[1].BitrateKbps = 640
+			return true
+		}))
+	ps := h.prepare(owner, movieKey, "trailer-bitrates")
+	select {
+	case <-filled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("trailer fill never ran")
+	}
+	keys := releaseProbeContentKeys(ps.Resolution.Release, ps.Resolution.NZB, h.m.deps.ContentIDOf)
+	if len(keys) == 0 {
+		t.Fatal("expected release probe content key")
+	}
+	var cached core.MediaInfo
+	var ok bool
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		cached, ok = h.m.CachedProbeByKeys(keys)
+		if ok && len(cached.Streams) >= 2 && cached.Streams[0].BitrateKbps == 18500 {
+			break
+		}
+	}
+	if !ok || len(cached.Streams) < 2 || cached.Streams[0].BitrateKbps != 18500 || cached.Streams[1].BitrateKbps != 640 {
+		t.Fatalf("persisted probe = %+v (ok=%v), want filled stream bitrates", cached, ok)
 	}
 }

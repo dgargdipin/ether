@@ -156,7 +156,7 @@ func (s *Service) pinViews(ctx context.Context) ([]pinView, bool) {
 	}
 	out := make([]pinView, len(pins))
 	for i, p := range pins {
-		out[i].Pin = browserPin(p)
+		out[i].Pin = p
 		out[i].Upkeep = on && UpkeepHash(p) != ""
 		if row, ok := held[UpkeepHash(p)]; ok {
 			out[i].UpkeepStatus, out[i].UpkeepCheckedAt = row.status, row.checkedAt

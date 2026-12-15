@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/lru"
 )
 
@@ -307,6 +308,27 @@ func (c *posterCache) pruneDisk(root *os.Root, incoming int64) {
 	}
 }
 
+// PruneCache expires disk variants and updates their LRU accounting.
+func (s *Service) PruneCache(ctx context.Context, cutoff time.Time) (int64, error) {
+	c := s.generated
+	if c.dir == "" {
+		return 0, nil
+	}
+	return artwork.SweepImageCache(ctx, c.dir, func(root *os.Root, name string) (bool, error) {
+		if !validCacheName(name) {
+			return false, nil
+		}
+		c.diskMu.Lock()
+		defer c.diskMu.Unlock()
+		removed, err := artwork.RemoveInactiveImage(root, name, cutoff)
+		if removed {
+			c.forgetDisk(strings.TrimSuffix(name, ".jpg"))
+			c.diskEvictions.Add(1)
+		}
+		return removed, err
+	})
+}
+
 func (c *posterCache) readDisk(key string) []byte {
 	if c.dir == "" || !validCacheName(key+".jpg") {
 		return nil
@@ -360,7 +382,8 @@ func (c *posterCache) readDisk(key string) []byte {
 		return nil
 	}
 	c.diskLRU.MoveToFront(entry)
-	// Runtime LRU is exact; restart ordering falls back to file write times.
+	now := time.Now()
+	_ = root.Chtimes(name, now, now)
 	c.diskHits.Add(1)
 	return data
 }

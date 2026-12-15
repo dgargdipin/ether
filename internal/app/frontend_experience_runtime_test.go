@@ -38,7 +38,7 @@ func TestAppHomeDesignerLayoutUsesRealEngineAndStableSidecars(t *testing.T) {
 	user := &core.User{ID: 1}
 	situation := core.HomeSituation{Now: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	indices, err := experience.ArrangeNeutralHome(ctx, a.personalize, user, situation, "home", rows)
-	if err != nil || !reflect.DeepEqual(indices, []int{1, 2, 2}) {
+	if err != nil || !reflect.DeepEqual(indices, []int{1, 2}) {
 		t.Fatalf("configured layout indices %v: %v", indices, err)
 	}
 	legacy, err := a.personalize.FinalizeHome(ctx, user, core.HubContext{Now: situation.Now}, "home", []core.Hub{{ID: "movie.trending", ItemCount: 1}, {ID: "home.continue", ItemCount: 1}, {ID: "movie.trending", ItemCount: 1}})

@@ -5,27 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
-
-func probeFixture(t *testing.T, digital time.Duration) (*fixture, *int, *error) {
-	t.Helper()
-	x := setup(t)
-	x.c.Availability.Verify = false
-	x.c.Availability.CatchUp = false
-	title := x.cat.titles[core.MovieKey(1)]
-	title.Released = x.now.Add(-20 * 24 * time.Hour)
-	title.IDs.IMDB = "tt0000001"
-	x.cat.titles[title.Key] = title
-	x.s.d.Catalog = probeCatalog{fakeCatalog: x.cat, homes: map[core.RatingKey]time.Time{title.Key: x.now.Add(digital)}}
-	searches := new(int)
-	fail := new(error)
-	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
-		*searches++
-		return nil, *fail
-	}
-	return x, searches, fail
-}
 
 func (x *fixture) cycleFor(t *testing.T, d time.Duration) {
 	t.Helper()
@@ -36,44 +18,55 @@ func (x *fixture) cycleFor(t *testing.T, d time.Duration) {
 	}
 }
 
-func TestProbeCompletesOnceThenUsesFeed(t *testing.T) {
-	x, searches, _ := probeFixture(t, 0)
-	x.cycleFor(t, time.Minute)
-	if *searches == 0 {
-		t.Fatal("due title did not get a first look")
+func TestPlayableDiscoveryIgnoresPreviouslyScheduledTitleSearches(t *testing.T) {
+	x := setup(t)
+	ctx := t.Context()
+	x.c.Availability.Mode = config.ModePlayable
+	movie := x.cat.titles[core.MovieKey(1)]
+	episode := core.Title{
+		Key: core.EpisodeKey(2, 1, 1), Type: core.TypeEpisode,
+		Title: "Episode", ShowTitle: "Series", Season: 1, Episode: 1, Released: movie.Released,
 	}
-	before := *searches
-	x.now = x.now.Add(8 * time.Hour)
-	x.cycleFor(t, time.Minute)
-	if *searches != before {
-		t.Fatal("completed first look was repeated")
+	x.cat.titles[episode.Key] = episode
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
+		t.Fatal("playable discovery searched for a title")
+		return nil, nil
 	}
+	gp := x.s.currentGatePolicy()
+	for _, title := range []core.Title{movie, episode} {
+		_, err := x.s.db.ExecContext(ctx, `INSERT INTO availability_title_checks(rating_key,kind,next_check,anchor_ts,gate_policy) VALUES(?,?,?,?,?)`,
+			int64(title.Key), string(title.Type), x.now.Unix(), title.Released.Unix(), gp)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := x.s.PagingFilter(ctx, core.Filter{Type: core.TypeMovie}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := x.s.WatchlistEvidence(ctx, &movie); err != nil {
+		t.Fatal(err)
+	}
+	x.cycleFor(t, 3*time.Hour)
 }
 
-// A search that timed out backs off for probeRetry; a spent budget stays due.
-func TestProbeRetriesIncompleteFirstLookOnce(t *testing.T) {
-	for _, failure := range []error{context.DeadlineExceeded, core.ErrBudgetExhausted} {
-		t.Run(failure.Error(), func(t *testing.T) {
-			x, searches, answer := probeFixture(t, 0)
-			*answer = failure
-			x.cycleFor(t, time.Minute)
-			first := *searches
-			row, err := x.s.titleCheck(t.Context(), core.MovieKey(1))
-			if err != nil || row.next.IsZero() || first == 0 {
-				t.Fatalf("first look did not queue its retry: %+v %v", row, err)
-			}
-			x.now = row.next
-			x.cycleFor(t, time.Minute)
-			second := *searches
-			row, err = x.s.titleCheck(t.Context(), core.MovieKey(1))
-			if err != nil || !row.next.IsZero() || second <= first {
-				t.Fatalf("first look was not settled after retry: %+v %v", row, err)
-			}
-			x.now = x.now.Add(3 * time.Hour)
-			x.cycleFor(t, time.Minute)
-			if *searches != second {
-				t.Fatal("asked again after the one retry")
-			}
-		})
+func TestWatchlistCarriesGateAfterFeedGenerationChange(t *testing.T) {
+	x := setup(t)
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
+		t.Fatal("the carried gate triggered a fresh search")
+		return nil, nil
+	}
+	x.c.Availability.MovieMode = config.ModePlayable
+	ctx := t.Context()
+	title := x.cat.titles[core.MovieKey(1)]
+	if err := x.s.openGate(ctx, x.s.currentGatePolicy(), title.Key, x.f.sources[0].ID, x.now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	x.f.sources[0].Generation = "replacement"
+	ready, handled, err := x.s.WatchlistEvidence(ctx, &title)
+	if err != nil || !ready || !handled {
+		t.Fatalf("watchlist result ready=%v handled=%v err=%v", ready, handled, err)
+	}
+	if err := x.s.Cycle(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

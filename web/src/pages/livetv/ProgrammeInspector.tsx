@@ -1,5 +1,8 @@
-import { Badge, Button, cn } from "@braedonsaunders/appkit-ui";
-import { Copy, Play, Settings, Sparkles, Star } from "lucide-react";
+import { Badge, Button, cn, toast } from "@braedonsaunders/appkit-ui";
+import { Circle, Copy, Play, Settings, Sparkles, Star } from "lucide-react";
+import { useState } from "react";
+import { errorMessage } from "../../lib/api";
+import { dvr, recordingLabel, seriesRule, type DVRStatus, type Job } from "./dvr";
 import { Artwork } from "../../components/Artwork";
 import { copyText } from "../../components/CopyButton";
 import { Drawer } from "../../components/Drawer";
@@ -29,6 +32,9 @@ export function ProgrammeInspector({
   onPlay,
   onOpenChannel,
   onToggleFavorite,
+  dvrStatus,
+  recordingJob,
+  onRecordingChange,
 }: {
   open: boolean;
   /** Kept after closing so the drawer slides out with its content. */
@@ -39,13 +45,68 @@ export function ProgrammeInspector({
   onPlay?: (channel: Channel) => void;
   onOpenChannel?: (channel: Channel) => void;
   onToggleFavorite?: (channel: Channel) => void;
+  dvrStatus?: DVRStatus;
+  recordingJob?: Job;
+  onRecordingChange?: () => void;
 }) {
   const channel = inspected?.channel;
   const p = inspected?.programme;
+  const [saving, setSaving] = useState(false);
+  const [requested, setRequested] = useState<{ id: string; series: boolean }>();
+  const canRecord = Boolean(
+    p &&
+    channel?.enabled &&
+    !p.slate &&
+    !p.item.slate &&
+    Date.parse(p.end) > now &&
+    p.item.title.trim(),
+  );
+  const isSeries =
+    p?.item.mediaType !== "movie" &&
+    Boolean(
+      p?.item.mediaType === "episode" || p?.item.showTitle || p?.item.showGuid || p?.item.episode,
+    );
+
+  async function record(series: boolean) {
+    if (!p || !dvrStatus?.available || saving) return;
+    setSaving(true);
+    try {
+      if (series) {
+        const existing = await dvr.rules();
+        const rule = seriesRule(dvrStatus, p);
+        const duplicate = existing?.some(
+          (r) =>
+            r.kind === "series" &&
+            r.enabled &&
+            !r.channelId &&
+            !r.weekdays &&
+            r.slotMinute < 0 &&
+            !r.newOnly &&
+            (rule.showGuid && r.showGuid
+              ? rule.showGuid === r.showGuid
+              : rule.title.trim().toLowerCase() === r.title.trim().toLowerCase()),
+        );
+        if (!duplicate) await dvr.saveRule(rule);
+      } else {
+        await dvr.schedule(p.id);
+      }
+      setRequested({ id: p.id, series });
+      onRecordingChange?.();
+      toast.success(series ? t("Series recording scheduled") : t("Recording scheduled"));
+    } catch (e) {
+      toast.error(t("Couldn't schedule recording"), { description: errorMessage(e) });
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <Drawer
       open={open && inspected !== null}
-      onClose={onClose}
+      onClose={() => {
+        setRequested(undefined);
+        onClose();
+      }}
       onExitComplete={onExitComplete}
       size="md"
       title={p ? programmeHeading(p) : t("Programme")}
@@ -90,7 +151,31 @@ export function ProgrammeInspector({
         ) : undefined
       }
     >
-      {channel && p ? <ProgrammeDetails programme={p} now={now} /> : null}
+      {channel && p ? (
+        <ProgrammeDetails programme={p} now={now} recordingJob={recordingJob} />
+      ) : null}
+      {canRecord && dvrStatus?.available && (!recordingJob || isSeries) && (
+        <div className="mt-5 flex flex-wrap gap-2">
+          {!recordingJob && (
+            <Button
+              variant="outline"
+              disabled={saving || (requested?.id === p?.id && !requested?.series)}
+              onClick={() => void record(false)}
+            >
+              <Circle size={14} aria-hidden /> {t("Record")}
+            </Button>
+          )}
+          {isSeries && (
+            <Button
+              variant="outline"
+              disabled={saving || (requested?.id === p?.id && requested?.series)}
+              onClick={() => void record(true)}
+            >
+              {t("Record series")}
+            </Button>
+          )}
+        </div>
+      )}
     </Drawer>
   );
 }
@@ -101,7 +186,15 @@ function programmeHeading(p: Programme): string {
   return (showTitle && showTitle !== title ? showTitle : title) || t("Untitled");
 }
 
-function ProgrammeDetails({ programme: p, now }: { programme: Programme; now: number }) {
+function ProgrammeDetails({
+  programme: p,
+  now,
+  recordingJob,
+}: {
+  programme: Programme;
+  now: number;
+  recordingJob?: Job;
+}) {
   const item = p.item;
   const startMs = Date.parse(p.start);
   const endMs = Date.parse(p.end);
@@ -135,6 +228,11 @@ function ProgrammeDetails({ programme: p, now }: { programme: Programme; now: nu
               {t("S{season} E{episode}", { season: item.season, episode: item.episode })}
             </Badge>
           ) : null}
+          {recordingJob && (
+            <Badge variant={recordingJob.status === "recording" ? "destructive" : "secondary"}>
+              {recordingLabel(recordingJob.status)}
+            </Badge>
+          )}
           {item.rating ? <Badge variant="outline">{item.rating}</Badge> : null}
           {item.premiere ? (
             <Badge variant="info" className="gap-1">

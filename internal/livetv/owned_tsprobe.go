@@ -810,20 +810,24 @@ func shiftPESTime(t []byte, delta int64) {
 
 // mp4Boxes visits the boxes of one level.
 func mp4Boxes(b []byte, fn func(typ string, body []byte, whole []byte)) {
-	for i := 0; i+8 <= len(b); {
-		size := int(binary.BigEndian.Uint32(b[i:]))
+	for i := 0; len(b)-i >= 8; {
+		size := uint64(binary.BigEndian.Uint32(b[i:]))
 		hdr := 8
-		if size == 1 && i+16 <= len(b) {
-			size = int(binary.BigEndian.Uint64(b[i+8:]))
+		if size == 1 {
+			if len(b)-i < 16 {
+				return
+			}
+			size = binary.BigEndian.Uint64(b[i+8:])
 			hdr = 16
 		} else if size == 0 {
-			size = len(b) - i
+			size = uint64(len(b) - i)
 		}
-		if size < hdr || i+size > len(b) {
+		if size < uint64(hdr) || size > uint64(len(b)-i) {
 			return
 		}
-		fn(string(b[i+4:i+8]), b[i+hdr:i+size], b[i:i+size])
-		i += size
+		end := i + int(size)
+		fn(string(b[i+4:i+8]), b[i+hdr:end], b[i:end])
+		i = end
 	}
 }
 

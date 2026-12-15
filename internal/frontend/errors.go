@@ -7,11 +7,16 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // ErrNotFound identifies an absent or inaccessible frontend resource.
 // It shares identity with the domain error for errors.Is checks.
 var ErrNotFound = core.ErrNotFound
+
+// ErrDetailPending marks a cold catalogue page awaiting hydration.
+var ErrDetailPending = core.ErrDetailPending
 
 // ErrUnauthorized identifies a viewer who cannot see or change the resource.
 // It shares identity with the domain error for errors.Is checks.
@@ -20,6 +25,22 @@ var ErrUnauthorized = core.ErrUnauthorized
 // ErrNotAvailable means the host has no service for this browse feature.
 // It shares identity with the domain error for errors.Is checks.
 var ErrNotAvailable = core.ErrNotAvailable
+
+var ErrUnsupported = core.ErrUnsupported
+
+// ErrWatchlistTraktPending means the watchlist changed in Ether and Trakt
+// will be retried. Adapters can acknowledge the local change.
+var ErrWatchlistTraktPending = errors.New("Trakt watchlist update pending")
+
+// ErrSeekPreviewFailed lets the client handler use artwork for a failed sheet.
+var ErrSeekPreviewFailed = errors.New("Seek preview unavailable")
+
+// Viewer report errors let frontends map expected report failures to their wire protocol.
+var (
+	ErrInvalidViewerReport   = errors.New("Choose a recent play and a reason.")
+	ErrDuplicateViewerReport = errors.New("You already reported this copy.")
+	ErrViewerReportLimit     = errors.New("You've sent ten reports today. Try again tomorrow.")
+)
 
 // ErrPlexNotShared identifies a valid plex.tv account without access to this server.
 var ErrPlexNotShared = auth.ErrPlexNotShared
@@ -118,6 +139,46 @@ func VideoTranscodingOffMessage(policy any, viewer *core.User) string {
 	return MsgVideoTranscodingOff
 }
 
+type requestConversionError struct{ error }
+
+func (e *requestConversionError) Unwrap() error { return e.error }
+func (e *requestConversionError) Is(target error) bool {
+	return target == core.ErrClientConversionRefused
+}
+
+// WithoutPlaybackConversion keeps the planning error for diagnostics while
+// marking it for the viewer message specific to a copy-only request.
+func WithoutPlaybackConversion(err error) error {
+	if errors.Is(err, core.ErrClientConversionRefused) {
+		return err
+	}
+	var incompatible *NoCompatiblePathError
+	var requiredAudio *RequiredAudioLanguageError
+	if errors.Is(err, ErrVideoTranscodingDisabled) ||
+		(errors.As(err, &incompatible) && !errors.As(err, &requiredAudio)) {
+		return &requestConversionError{err}
+	}
+	return err
+}
+
+// ReportClientConversionRefusal preserves the server-off reason when server
+// policy also forbids the required encode.
+func ReportClientConversionRefusal(err error, serverVideoOff bool) error {
+	if serverVideoOff && errors.Is(err, ErrVideoTranscodingDisabled) {
+		return err
+	}
+	return WithoutPlaybackConversion(err)
+}
+
+func PlaybackWithoutConversionMessage(err error, languages ...string) string {
+	var refused *requestConversionError
+	if !errors.As(err, &refused) {
+		return ""
+	}
+	message := extend.T("No version can play on this device without being converted.").Source
+	return rowtext.Template(message).Render(rowtext.Locale(languages...), message)
+}
+
 // ErrInteractionReceipt is an invalid, stale or out-of-scope interaction handle.
 var ErrInteractionReceipt = errors.New("experience: invalid interaction receipt")
 
@@ -174,3 +235,6 @@ type DirectDeliveryUnavailableError struct{ Reason string }
 func (e *DirectDeliveryUnavailableError) Error() string {
 	return "direct delivery unavailable: " + e.Reason
 }
+
+var ErrContentRating = core.ErrContentRating
+var ErrPlaybackContentPolicy = core.ErrPlaybackContentPolicy

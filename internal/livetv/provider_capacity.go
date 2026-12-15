@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"context"
 	"net/http"
 	"sync"
 )
@@ -33,13 +34,21 @@ func (r *tapRegistry) inUse(source string) int {
 // between HLS requests. Probes, relays and passthrough of the same input
 // share it. Finite archive inputs use a distinct key for every range.
 func (s *Service) holdProviderInput(source, key string, limit int) (func(), error) {
+	return s.acquireProviderInput(context.Background(), source, key, limit)
+}
+
+type providerInputRef struct{ source, key string }
+
+func (s *Service) acquireProviderInput(ctx context.Context, source, key string, limit int) (func(), error) {
 	if source == "" {
 		return nil, nil
 	}
 	r := &s.inputRelay.taps
 	r.mu.Lock()
 	keys := r.inputs[source]
-	if keys[key] == 0 && limit > 0 && r.inUseLocked(source) >= limit {
+	input := providerInputRef{source, key}
+	if r.retiringInputs[input] || keys[key] == 0 && (limit > 0 && r.inUseLocked(source) >= limit ||
+		ctx.Value(dvrTuneKey{}) != nil && r.waitingViewers[source] > 0) {
 		r.mu.Unlock()
 		return nil, ErrProviderBusy
 	}
@@ -59,6 +68,7 @@ func (s *Service) holdProviderInput(source, key string, limit int) (func(), erro
 			keys[key]--
 			if keys[key] == 0 {
 				delete(keys, key)
+				delete(r.retiringInputs, input)
 			}
 			if len(keys) == 0 {
 				delete(r.inputs, source)
@@ -66,4 +76,43 @@ func (s *Service) holdProviderInput(source, key string, limit int) (func(), erro
 			r.mu.Unlock()
 		})
 	}, nil
+}
+
+// A viewer gets preference only while actively retrying admission to this
+// account. Recorders sharing an already-open input can still join it.
+func (r *tapRegistry) preferViewer(source string) func() {
+	r.mu.Lock()
+	if r.waitingViewers == nil {
+		r.waitingViewers = make(map[string]int)
+	}
+	r.waitingViewers[source]++
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		r.waitingViewers[source]--
+		if r.waitingViewers[source] == 0 {
+			delete(r.waitingViewers, source)
+		}
+		r.mu.Unlock()
+	}
+}
+
+func (r *tapRegistry) retireInput(input providerInputRef, limit int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.retiringInputs[input] || r.inputs[input.source][input.key] != 1 ||
+		limit > 0 && r.inUseLocked(input.source) > limit {
+		return false
+	}
+	if r.retiringInputs == nil {
+		r.retiringInputs = make(map[providerInputRef]bool)
+	}
+	r.retiringInputs[input] = true
+	return true
+}
+
+func (r *tapRegistry) inputReleased(input providerInputRef) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inputs[input.source][input.key] == 0
 }

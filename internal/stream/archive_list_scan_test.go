@@ -83,7 +83,7 @@ func scanRAROpts(t *testing.T, a *reuseAlbum, parallel bool, budget int64, opts 
 	}
 	a.f.resetCounts()
 	a.f.maxInflight.Store(0)
-	ms := b.listRARSetMembers(ctx, rel.files, wrap)
+	ms, _ := b.listRARSetMembers(ctx, rel.files, wrap)
 	run := scanRun{fellBack: b.rarFellBack, read: b.rarParallelBytes + serialBytes, left: remaining.Load(), members: ms, fetches: a.f.totalCalls()}
 	_, _, run.kept = e.lookupArchiveScan(archiveScanKey(rel.files, rel.doc.Password()), len(rel.files))
 	return run

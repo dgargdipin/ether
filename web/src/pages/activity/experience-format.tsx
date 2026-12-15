@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { getLocale, t, tn, tx } from "../../i18n";
+import type { AttemptOutcome } from "./types";
 import { formatBitrate, fixed, formatPercent } from "../../lib/format";
+import { decisionErrorSummary } from "../../lib/quality-fallback";
 import type { ExperienceCause, ExperienceMetrics, ReasonKind } from "./types";
 
 /** Targets the owner approved: start ≤5 s good, ≤10 s fair; buffering <1/h good. */
@@ -157,9 +159,75 @@ export function decisionLabel(decision: string): string {
   }
 }
 
-/** The failed-start reason as recorded, or plain words when the viewer left. */
-export function failedReason(reason: string): string {
-  return reason || t("Left before the picture appeared");
+/**
+ * The failed-start reason in plain words (raw Go error chains are summarised),
+ * or "left before the picture appeared" when nothing was recorded.
+ */
+export function failedReason(reason: string, outcome?: AttemptOutcome): string {
+  if (
+    outcome?.code === "client_conversion_refused" ||
+    reason === "The app asked to play without converting, and no version can play that way."
+  ) {
+    return t("The app asked to play without converting, and no version can play that way.");
+  }
+  switch (outcome?.code) {
+    case "canceled":
+      return t("The app stopped waiting");
+    case "left_before_picture":
+      return t("Left before the picture appeared");
+    case "no_release":
+    case "no_matching_version":
+      if (outcome.candidates != null) {
+        return `${t("No playable version found")}. ${t("Search results ({count})", { count: outcome.candidates })}`;
+      }
+      reason ||= outcome.detail || t("No playable version found");
+      break;
+    case "source_missing":
+      return t("Part of the release is missing");
+    case "timeout":
+      return t("Timed out waiting for sources");
+    case "source_cooldown":
+    case "unreleased":
+    case "required_audio_missing":
+      reason = outcome.detail || reason;
+      break;
+  }
+  if (!reason.trim()) return t("Left before the picture appeared");
+  if (reason.includes("The graphics processor cannot keep this video playing right now.")) {
+    return t("The graphics processor cannot keep this video playing right now.");
+  }
+  const noVersion = /^No playable version found(?:\. Search results \((\d+)\))?(?=\.|$)/.exec(
+    reason,
+  );
+  if (noVersion) {
+    const summary = t("No playable version found");
+    const count = noVersion[1];
+    const detail = reason.slice(noVersion[0].length);
+    return count
+      ? `${summary}. ${t("Search results ({count})", { count })}${detail}`
+      : summary + detail;
+  }
+  return decisionErrorSummary(reason) || reason;
+}
+
+/**
+ * Failed-start reasons merged by their plain-language summary, so per-title
+ * errors such as `"Title": not available yet` count as one line. Most common first.
+ */
+export function groupFailedReasons(
+  reasons: { reason: string; count: number }[],
+): { text: string; count: number; raw: string }[] {
+  const byText = new Map<string, { text: string; count: number; raw: string[] }>();
+  for (const r of reasons) {
+    const text = failedReason(r.reason);
+    const cur = byText.get(text) ?? { text, count: 0, raw: [] };
+    cur.count += r.count;
+    if (r.reason.trim()) cur.raw.push(r.reason);
+    byText.set(text, cur);
+  }
+  return [...byText.values()]
+    .sort((a, b) => b.count - a.count)
+    .map((g) => ({ text: g.text, count: g.count, raw: g.raw.join("\n") }));
 }
 
 /** Viewing time in hours. */
@@ -185,7 +253,7 @@ export function causeSentence(cause: ExperienceCause, viewerId: number): ReactNo
             cause.count,
             "{count} play never reached a picture. The most common reason: {reason}",
             "{count} plays never reached a picture. The most common reason: {reason}",
-            { reason: cause.reason },
+            { reason: failedReason(cause.reason) },
           )
         : tn(
             cause.count,
@@ -193,6 +261,9 @@ export function causeSentence(cause: ExperienceCause, viewerId: number): ReactNo
             "{count} plays never reached a picture; the viewer left while they were starting.",
           );
     case "away_bitrate":
+      if (cause.count) {
+        return t("Ether lowered quality when the viewer's connection couldn't keep up.");
+      }
       return tx(
         "Most viewing is away from home ({share}) at a high bitrate ({rate}). Set an {away} or a Mbps cap in their {limits}.",
         {

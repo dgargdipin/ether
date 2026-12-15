@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/dlclark/regexp2"
 )
 
@@ -111,7 +112,7 @@ func compile(tpl string) (*template.Template, error) {
 
 func abbreviate(s string) string {
 	if len(s) > 80 {
-		return s[:77] + "..."
+		return textclip.Bytes(s, 77) + "..."
 	}
 	return s
 }
@@ -174,12 +175,15 @@ func translate(tpl string) string {
 		if i := strings.IndexAny(word, " \t\n("); i >= 0 {
 			word = word[:i]
 		}
-		if trimmed != "" && !controlWords[word] && !strings.HasPrefix(trimmed, "/*") && !strings.Contains(trimmed, ":=") && !strings.Contains(trimmed, " = ") {
+		if trimmed != "" && !controlWords[word] && !strings.HasPrefix(trimmed, "/*") && !templateAssignment.MatchString(trimmed) {
 			body = " _mod (" + trimmed + ") "
 		}
 		b.WriteString("{{" + ltrim + body + rtrim + "}}")
 	}
 }
+
+// A declaration or assignment starts with a template variable.
+var templateAssignment = regexp.MustCompile(`^\$[\pL\pN_]+(?:\s*,\s*\$[\pL\pN_]+)*\s*:?=`)
 
 // rawLiterals converts "..." literals in an action into Go raw `...`
 // literals (or a quoted literal when the text contains a backtick).
@@ -320,7 +324,7 @@ func compileRegex(pattern string) (*regexp2.Regexp, error) {
 // oddField matches .Config/.Result/.Query fields; names that are not Go
 // identifiers (".Config.cat-id", ".Config.2facode") cannot be written as
 // template field access.
-var oddField = regexp.MustCompile(`\.(Config|Result|Query)\.([A-Za-z0-9_][A-Za-z0-9_-]*)`)
+var oddField = regexp.MustCompile(`(\$[\pL\pN_]*)?\.(Config|Result|Query)\.([A-Za-z0-9_][A-Za-z0-9_-]*)`)
 
 // indexOddFields rewrites such fields to (index .Config "cat-id"), leaving
 // literals (raw `...` or quoted "...") untouched.
@@ -361,10 +365,10 @@ func indexOddFields(action string) string {
 func rewriteOddFields(code string) string {
 	return oddField.ReplaceAllStringFunc(code, func(m string) string {
 		sub := oddField.FindStringSubmatch(m)
-		if isIdent(sub[2]) {
+		if isIdent(sub[3]) {
 			return m
 		}
-		return "(index ." + sub[1] + " " + strconv.Quote(sub[2]) + ")"
+		return "(index " + sub[1] + "." + sub[2] + " " + strconv.Quote(sub[3]) + ")"
 	})
 }
 

@@ -77,7 +77,7 @@ func readManifest(tr *tar.Reader) (Manifest, error) {
 }
 
 func decodeManifest(h *tar.Header, r io.Reader, m *Manifest) error {
-	if h.Name != "manifest.json" || h.Typeflag != tar.TypeReg || h.Size > 16<<20 {
+	if h.Name != "manifest.json" || h.Typeflag != tar.TypeReg || h.Size > maxBundleMetadata {
 		return errors.New("invalid snapshot manifest")
 	}
 	dec := json.NewDecoder(r)
@@ -229,10 +229,41 @@ func priorPacks(path string, visit func(packRef) error) error {
 	return walkPackIndex(tr, m.VaultPackCount, visit)
 }
 
+// Each backup has one path per pack, even when that path shares an inode with
+// another backup. The row counts referenced file bytes. It does not estimate
+// the space that deleting the backup would free.
+func (s *Snapshot) includeCompanionSize(dir string) error {
+	root := filepath.Join(dir, s.Name+".packs")
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() || !packName.MatchString(filepath.ToSlash(rel)) {
+			return nil
+		}
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		s.Size += info.Size()
+		return nil
+	})
+}
+
 // Each snapshot owns links to its packs. Pruning an older snapshot therefore
 // cannot strand a newer one. Live writer packs are append-only.
 func snapshotPacks(ctx context.Context, src, stage, dir string, shared bool, index io.Writer, space *stageSpace) (int, error) {
-	snaps, err := listDir(dir)
+	snaps, err := listArchives(dir)
 	if err != nil {
 		return 0, err
 	}
@@ -305,6 +336,15 @@ func snapshotPacks(ctx context.Context, src, stage, dir string, shared bool, ind
 			st, err := os.Lstat(from)
 			reused = err == nil && st.Mode().IsRegular() &&
 				st.Size() == size+packOverhead && os.Link(from, dst) == nil
+			if reused {
+				// Verify the exact inode this snapshot would publish.
+				if _, err := unsealPack(dst, ref); err != nil {
+					if err := os.Remove(dst); err != nil {
+						return err
+					}
+					reused = false
+				}
+			}
 		}
 		if !reused {
 			f, err := os.Open(path)
@@ -426,74 +466,168 @@ func restoreLocalPacks(ctx context.Context, tr io.Reader, bundle, stage string, 
 	})
 }
 
-func installVault(staged, dataDir string) error {
-	src := filepath.Join(staged, packPrefix)
-	if _, e := os.Stat(src); errors.Is(e, fs.ErrNotExist) {
+const vaultOriginals = "vault-originals"
+
+func (j *journal) installVault() error {
+	src := filepath.Join(j.staged(), packPrefix)
+	if _, err := os.Stat(src); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	conf, err := os.ReadFile(filepath.Join(j.dataDir, "config.json"))
+	if err != nil {
+		return err
+	}
+	root, err := packRoot(conf, j.dataDir)
+	if err != nil {
+		return err
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	return walkVaultPacks(src, func(path, rel string, size int64) error {
+		dst := filepath.Join(root, rel)
+		old, err := os.Lstat(dst)
+		if errors.Is(err, fs.ErrNotExist) {
+			return installPackFile(path, dst)
+		}
+		if err != nil {
+			return err
+		}
+		if !old.Mode().IsRegular() {
+			return errors.New("the vault pack path is not a regular file")
+		}
+		if old.Size() >= size {
+			same, err := samePackPrefix(path, dst, size)
+			if err != nil || same {
+				return err
+			}
+		}
+		if j.p.VaultRoot == "" {
+			j.p.VaultRoot = root
+			if err := j.save(); err != nil {
+				return err
+			}
+		}
+		// Publish the old pack in the rollback folder before replacing it.
+		// This also works when the vault is on a separate filesystem.
+		saved := filepath.Join(j.rollback(), vaultOriginals, rel)
+		if err := installPackFile(dst, saved); err != nil {
+			return err
+		}
+		syncDir(filepath.Join(j.rollback(), vaultOriginals))
+		syncDir(j.rollback())
+		return installPackFile(path, dst)
+	})
+}
+
+func (j *journal) undoVault() error {
+	if j.p.VaultRoot == "" {
 		return nil
 	}
-	conf, e := os.ReadFile(filepath.Join(dataDir, "config.json"))
-	if e != nil {
-		return e
+	saved := filepath.Join(j.rollback(), vaultOriginals)
+	if _, err := os.Stat(saved); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
 	}
-	root, e := packRoot(conf, dataDir)
-	if e != nil {
-		return e
+	// Keep the journal until every original is back so an interrupted
+	// rollback can safely replay the same replacements.
+	if err := walkVaultPacks(saved, func(path, rel string, _ int64) error {
+		return installPackFile(path, filepath.Join(j.p.VaultRoot, rel))
+	}); err != nil {
+		return err
 	}
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
+	if err := os.RemoveAll(saved); err != nil {
+		return err
+	}
+	syncDir(j.rollback())
+	return nil
+}
+
+func walkVaultPacks(root string, visit func(path, rel string, size int64) error) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
-		rel, e := filepath.Rel(src, path)
-		if e != nil {
-			return e
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
 		}
 		if !d.Type().IsRegular() || !packName.MatchString(filepath.ToSlash(rel)) {
 			return nil
 		}
-		dst := filepath.Join(root, rel)
-		st, e := d.Info()
-		if e != nil {
-			return e
+		st, err := d.Info()
+		if err != nil {
+			return err
 		}
-		if old, e := os.Stat(dst); e == nil && old.Size() >= st.Size() {
-			return nil
-		}
-		if e = os.MkdirAll(filepath.Dir(dst), 0700); e != nil {
-			return e
-		}
-		// Staging is normally on the same filesystem as the vault.
-		// Linking avoids reserving a second full copy during restore.
-		if os.Link(path, dst) == nil {
-			syncDir(filepath.Dir(dst))
-			return nil
-		}
-		f, e := os.Open(path)
-		if e != nil {
-			return e
+		return visit(path, rel, st.Size())
+	})
+}
+
+func samePackPrefix(staged, live string, size int64) (bool, error) {
+	digest := func(path string) ([]byte, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
 		}
 		defer f.Close()
-		tmp, e := os.CreateTemp(filepath.Dir(dst), ".restore-*")
-		if e != nil {
-			return e
-		}
-		defer os.Remove(tmp.Name())
-		_, e = io.Copy(tmp, f)
-		if e == nil {
-			e = tmp.Sync()
-		}
-		ce := tmp.Close()
-		if e != nil {
-			return e
-		}
-		if ce != nil {
-			return ce
-		}
-		if e = os.Rename(tmp.Name(), dst); e != nil {
-			return e
-		}
-		syncDir(filepath.Dir(dst))
+		h := sha256.New()
+		_, err = io.CopyN(h, f, size)
+		return h.Sum(nil), err
+	}
+	want, err := digest(staged)
+	if err != nil {
+		return false, err
+	}
+	got, err := digest(live)
+	return bytes.Equal(want, got), err
+}
+
+func installPackFile(src, dst string) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	// A new pack can be linked directly when both paths share a filesystem.
+	if os.Link(src, dst) == nil {
+		syncDir(dir)
 		return nil
-	})
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// An interrupted install may have left the original inode in place.
+	if dstInfo, err := os.Lstat(dst); err == nil {
+		if srcInfo, err := f.Stat(); err == nil && os.SameFile(srcInfo, dstInfo) {
+			return nil
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".restore-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = io.Copy(tmp, f)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(tmp.Name(), dst); err != nil {
+		return err
+	}
+	syncDir(dir)
+	return nil
 }
 
 func extractPack(tr *tar.Reader, h *tar.Header, stage string, space *stageSpace) error {

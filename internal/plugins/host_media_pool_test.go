@@ -38,14 +38,18 @@ func TestDiscDownloadPoolAdmission(t *testing.T) {
 	env.m.deps.ReadRuntimeConfig = func() config.Plugins {
 		return config.Plugins{RuntimeLimits: config.PluginRuntimeLimits{FetchBytes: grant}}
 	}
+	reserve := func(_, _, additional int64, _ segcache.FileCandidates) error {
+		reserved = max(reserved, additional)
+		return nil
+	}
 	blobs, err := blobcache.Open(t.TempDir(), blobcache.Options{
 		Unified:      true,
 		SweepPeriod:  -1,
 		PoolCapacity: func() int64 { return capacity },
-		MakeFileRoom: func(_, _, additional int64, _ segcache.FileCandidates) error {
-			reserved = max(reserved, additional)
-			return nil
-		},
+		MakeFileRoom: reserve,
+		// Fresh puts reserve temporary disk headroom. Resumable partials
+		// reserve against the media pool before they read.
+		MakeStagingRoom: reserve,
 	})
 	if err != nil {
 		t.Fatal(err)

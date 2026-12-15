@@ -35,10 +35,23 @@ func (m *Manager) ResumedTracks(ctx context.Context, user *core.User, key core.R
 // selector ("" for Auto, non-empty for an explicit non-Auto version slot) of
 // the viewer's stored resume row for key.
 func (m *Manager) ResumedVersion(ctx context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps) (core.MediaInfo, core.Release, string, bool) {
+	return m.resumedVersion(ctx, user, key, nil, caps)
+}
+
+// ResumedVersionForTitle is ResumedVersion when the caller already holds the
+// projected title, avoiding per-item catalogue lookups on list and tile renders.
+func (m *Manager) ResumedVersionForTitle(ctx context.Context, user *core.User, title *core.Title, caps core.ClientCaps) (core.MediaInfo, core.Release, string, bool) {
+	if title == nil {
+		return core.MediaInfo{}, core.Release{}, "", false
+	}
+	return m.resumedVersion(ctx, user, title.Key, title, caps)
+}
+
+func (m *Manager) resumedVersion(ctx context.Context, user *core.User, key core.RatingKey, known *core.Title, caps core.ClientCaps) (core.MediaInfo, core.Release, string, bool) {
 	if user == nil || user.ID <= 0 {
 		return core.MediaInfo{}, core.Release{}, "", false
 	}
-	rp, err := m.resumeFor(ctx, user, key, caps, false)
+	rp, err := m.resumeForTitle(ctx, user, key, known, caps, false)
 	if rp == nil && err == nil && !caps.Remote && m.deps.SelectProfile != nil {
 		// A client behind a Docker bridge or LAN subnet may send location=wan
 		// on /decision while /library/metadata carries no location query param.
@@ -49,7 +62,7 @@ func (m *Manager) ResumedVersion(ctx context.Context, user *core.User, key core.
 			rcaps.MaxBitrateKbps = limit
 		}
 		if profileKey(m.selectProfile(rcaps, user, key)) != profileKey(m.selectProfile(caps, user, key)) {
-			rp, err = m.resumeFor(ctx, user, key, rcaps, false)
+			rp, err = m.resumeForTitle(ctx, user, key, known, rcaps, false)
 		}
 	}
 	if err != nil || rp == nil || rp.Release.ID == "" || rp.payloadHash() == "" {
@@ -67,6 +80,7 @@ func (m *Manager) ResumedVersion(ctx context.Context, user *core.User, key core.
 				if sanitized, ok := persistedProbeFacts(g.infoSnapshot()); ok && rememberedInfoCodecCurrent(sanitized, caps) {
 					m.mu.Unlock()
 					sanitized.Keyframes = nil
+					sanitized.KeyframesSource = ""
 					return sanitized, rp.Release, rp.VersionSelector, true
 				}
 			}
@@ -79,6 +93,7 @@ func (m *Manager) ResumedVersion(ctx context.Context, user *core.User, key core.
 	}
 	info := facts.info
 	info.Keyframes = nil
+	info.KeyframesSource = ""
 	return info, rp.Release, rp.VersionSelector, true
 }
 

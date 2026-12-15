@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 )
 
 const maxArrSTRMBytes = 8 << 10
@@ -53,42 +52,7 @@ func resolveArrSTRM(ctx context.Context, resolver any, id string, link *url.URL)
 	return release, true, err
 }
 
-func (a *App) prepareArrFile(ctx context.Context, release core.Release) ([]byte, error) {
-	row, raw, err := a.arrFileByGUID(ctx, release.GUID)
-	if err != nil {
-		return nil, err
-	}
-	f, err := a.checkArrFile(row, raw)
-	if err != nil {
-		return nil, core.ErrSourceUnavailable
-	}
-	defer f.Close()
-	if !arrStreamLink(raw) && !arrStreamLink(f.Name()) {
-		return (adapters.LocalPayload{ArrRef: release.GUID, ReleaseID: release.ID}).Encode(), nil
-	}
-	if core.IsBackgroundCheck(ctx) || core.SpeculativeIndexerWork(ctx) {
-		return nil, core.ErrForegroundOnly
-	}
-	data, err := a.prepareArrSTRM(ctx, row.ID, f, release)
-	failure := unreachableArrFile{}
-	if err != nil {
-		failure.path = f.Name()
-		if a.log != nil {
-			a.log.Debug("Arr STRM could not open a playable source", "connection", row.ID, "path", f.Name())
-		}
-	}
-	a.arrFileChecks.record(row, raw, failure)
-	if err != nil {
-		return nil, core.ErrSourceUnavailable
-	}
-	return data, nil
-}
-
-func (a *App) prepareArrSTRM(ctx context.Context, connection string, r io.Reader, candidate core.Release) ([]byte, error) {
-	link, err := readArrSTRM(r)
-	if err != nil {
-		return nil, err
-	}
+func (a *App) prepareArrSTRM(ctx context.Context, connection string, link *url.URL, candidate core.Release) ([]byte, error) {
 	resolved, owned, err := resolveArrSTRM(ctx, a, connection, link)
 	if err != nil {
 		return nil, err
@@ -108,4 +72,19 @@ func (a *App) prepareArrSTRM(ctx context.Context, connection string, r io.Reader
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return a.debrid.MediaLinkPayload(ctx, candidate)
+}
+
+// strmConnectionID returns the Arr connection a link Ether wrote as a
+// download client names ("…/arr-download/<connection>/stream/…"), or ""
+// for any other link. ResolveSTRM still checks host, path and token.
+func strmConnectionID(link *url.URL) string {
+	if link == nil {
+		return ""
+	}
+	_, rest, ok := strings.Cut(path.Clean(link.Path), "/arr-download/")
+	if !ok {
+		return ""
+	}
+	id, _, _ := strings.Cut(rest, "/")
+	return id
 }

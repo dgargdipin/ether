@@ -124,7 +124,7 @@ func TestLowReserveRefillsWhileForegroundRangeIsActive(t *testing.T) {
 	if _, started := f.startRun(epoch, 0, 1, fetchUrgent, false); !started {
 		t.Fatal("foreground range did not start")
 	}
-	s.readAhead(t.Context(), 0)
+	s.readAhead(t.Context(), s.raCtx, 0)
 	f.bmu.Lock()
 	defer f.bmu.Unlock()
 	if f.runCount != 2 || f.flights[1] == nil || f.flights[1].mode != fetchReadAhead {

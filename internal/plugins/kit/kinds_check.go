@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
@@ -103,83 +104,124 @@ var knownURLPlaceholders = map[string]bool{
 	"{itemIndex}": true, "{pageNumber}": true, "{byteStart}": true, "{byteEnd}": true, "{byteRange}": true,
 }
 
-// CheckKindProvider runs a declared kind's provider through the
-// scripted conformance calls (§9.4): browse must paginate and finish,
-// pages must fit the limit, detail must round-trip, a declared live
-// search must answer, /changes may decline (404/501 = re-walk), and a
-// resolver's sources must use known patterns and URL placeholders.
-// It never touches the network itself; call is the caller's transport.
+// CheckKindProvider samples a provider's browse, detail, search, changes and
+// resolve routes (§9.4). It never touches the network itself.
 func CheckKindProvider(ctx context.Context, decl plugins.MediaKindMeta, hasResolver bool, call KindCaller) []Issue {
+	const limit = 3
+	const rootPageBudget = 32
+	const childPageBudget = 32
+
 	var out []Issue
+	kindPath := "/ether/v1/kinds/" + decl.Key
 	add := func(field, msg string) { out = append(out, Issue{Rule: "kinds", Field: field, Message: msg}) }
-	post := func(path string, body any, v any) (int, bool) {
+	post := func(route, subject string, body, dst any) bool {
+		path := kindPath + "/" + route
 		raw, err := json.Marshal(body)
 		if err != nil {
-			add(path, err.Error())
-			return 0, false
+			add(path, subject+" could not be sent")
+			return false
 		}
 		resp, err := call(ctx, plugins.Request{Method: http.MethodPost, Path: path, Body: raw})
+		if err == nil && route == "changes" && plugins.KindChangesDeclined(resp) {
+			return false
+		}
+		if resp.Status != 0 && (resp.Status < 200 || resp.Status >= 300) {
+			add(path, fmt.Sprintf("%s returned HTTP %d", subject, resp.Status))
+			return false
+		}
 		if err != nil {
-			add(path, "call failed: "+err.Error())
-			return 0, false
+			add(path, subject+" failed: "+err.Error())
+			return false
 		}
-		if resp.Status >= 200 && resp.Status < 300 && v != nil && len(resp.Body) > 0 {
-			if err := json.Unmarshal(resp.Body, v); err != nil {
-				add(path, "response is not the expected JSON: "+err.Error())
-				return resp.Status, false
-			}
+		if resp.Status == 0 {
+			add(path, subject+" returned no HTTP status")
+			return false
 		}
-		return resp.Status, true
+		// HTTP 202 can signal that playback is being prepared without a body.
+		if route == "resolve" && resp.Status == http.StatusAccepted && len(resp.Body) == 0 {
+			return true
+		}
+		if plugins.DecodeKindResponse(resp.Body, dst) != nil {
+			add(path, fmt.Sprintf("%s returned HTTP %d without the expected JSON object", subject, resp.Status))
+			return false
+		}
+		return true
 	}
-	kindPath := "/ether/v1/kinds/" + decl.Key
 
-	// Browse the root level with a small limit until the cursors run out.
-	const limit = 3
-	seenCursors := map[string]bool{}
-	var roots []core.KindItem
-	cursor := ""
-	for pages := 0; pages < 20; pages++ {
-		var page core.KindPage
-		status, ok := post(kindPath+"/browse", core.KindBrowseRequest{Level: levelKey(decl, 0), Cursor: cursor, Limit: limit}, &page)
-		if !ok {
-			return out
+	browsePath := kindPath + "/browse"
+	walk := func(req core.KindBrowseRequest, remaining *int) ([]core.KindItem, bool) {
+		subject := fmt.Sprintf("Browse for level %q", req.Level)
+		if req.ParentID != "" {
+			subject += fmt.Sprintf(" under item %q", req.ParentID)
 		}
-		if status < 200 || status >= 300 {
-			add(kindPath+"/browse", fmt.Sprintf("browse answered status %d", status))
-			return out
+		seenCursors := map[string]bool{}
+		firstPage := map[string]int{}
+		repeatedItem := false
+		var items []core.KindItem
+		for pageNum := 1; *remaining > 0; pageNum++ {
+			*remaining = *remaining - 1
+			pageSubject := fmt.Sprintf("%s, page %d", subject, pageNum)
+			var page core.KindPage
+			if !post("browse", pageSubject, req, &page) {
+				return items, false
+			}
+			for i := range page.Items {
+				it := &page.Items[i]
+				plugins.NormalizeKindBrowseItem(req, it)
+				if it.Level != req.Level {
+					add(browsePath, fmt.Sprintf("%s returned item %q with level %q", pageSubject, it.ID, it.Level))
+				}
+				if it.ParentID != req.ParentID {
+					add(browsePath, fmt.Sprintf("%s returned item %q with parent %q", pageSubject, it.ID, it.ParentID))
+				}
+				if first := firstPage[it.ID]; first == 0 {
+					firstPage[it.ID] = pageNum
+				} else if it.ID != "" && first != pageNum && !repeatedItem {
+					add(browsePath, fmt.Sprintf("%s repeated item %q from page %d", pageSubject, it.ID, first))
+					repeatedItem = true
+				}
+			}
+			for _, issue := range ValidateKindPage(decl, page, req.Limit) {
+				issue.Field = browsePath + " " + issue.Field
+				issue.Message = pageSubject + ": " + issue.Message
+				out = append(out, issue)
+			}
+			items = append(items, page.Items[:min(req.Limit, len(page.Items))]...)
+			next := page.NextCursor
+			if next == "" {
+				return items, true
+			}
+			if seenCursors[next] {
+				add(browsePath, pageSubject+" returned a cursor already used in this browse")
+				return items, false
+			}
+			seenCursors[next] = true
+			req.Cursor = next
 		}
-		out = append(out, ValidateKindPage(decl, page, limit)...)
-		roots = append(roots, page.Items...)
-		if page.NextCursor == "" {
-			break
-		}
-		if seenCursors[page.NextCursor] {
-			add(kindPath+"/browse", "browse cursor repeats, so the walk never finishes")
-			return out
-		}
-		seenCursors[page.NextCursor] = true
-		cursor = page.NextCursor
-		if pages == 19 {
-			add(kindPath+"/browse", "browse still paginating after 20 pages at the root level")
-		}
+		out = append(out, Issue{Rule: "kinds-coverage", Field: browsePath, Message: subject + " has more pages than fit in this check"})
+		return items, false
 	}
+
+	rootPages := rootPageBudget
+	roots, complete := walk(core.KindBrowseRequest{Level: levelKey(decl, 0), Limit: limit}, &rootPages)
 	if len(roots) == 0 {
-		add(kindPath+"/browse", "provider returned no root items; the conformance run needs at least one")
+		if complete {
+			add(browsePath, "The provider returned no root items. Add at least one item to run this check.")
+		}
 		return out
 	}
 	first := roots[0]
 
-	// Detail of the first root.
 	var detail core.KindItem
-	if status, ok := post(kindPath+"/items/"+first.ID, map[string]any{}, &detail); ok {
-		if status < 200 || status >= 300 {
-			add(kindPath+"/items", fmt.Sprintf("detail answered status %d", status))
-		} else if detail.ID != first.ID {
-			add(kindPath+"/items", "detail returned a different item id than requested")
+	detailRoute := "items/" + first.ID
+	if post(detailRoute, fmt.Sprintf("Details for item %q", first.ID), struct{}{}, &detail) {
+		if detail.ID != first.ID {
+			add(kindPath+"/"+detailRoute, fmt.Sprintf("Details for item %q returned a different item ID %q", first.ID, detail.ID))
+		} else if msg := plugins.CheckKindItem(decl, detail); msg != "" {
+			add(kindPath+"/"+detailRoute, fmt.Sprintf("Details for item %q: %s", first.ID, msg))
 		}
 	}
 
-	// Declared live search must answer (§15.4); undeclared search may 501.
 	if decl.Browse.LiveSearch {
 		word := strings.Fields(first.Title)
 		query := ""
@@ -187,43 +229,58 @@ func CheckKindProvider(ctx context.Context, decl plugins.MediaKindMeta, hasResol
 			query = word[0]
 		}
 		var page core.KindPage
-		if status, ok := post(kindPath+"/search", core.KindBrowseRequest{Query: query, Limit: limit}, &page); ok && (status < 200 || status >= 300) {
-			add(kindPath+"/search", fmt.Sprintf("browse.liveSearch is set but search answered status %d", status))
-		} else if ok {
+		if post("search", "Live search", core.KindBrowseRequest{Query: query, Limit: limit}, &page) {
 			out = append(out, ValidateKindPage(decl, page, limit)...)
 		}
 	}
 
-	// Changes may decline; if it answers, its upserts must validate.
 	var changes core.KindChangePage
-	if status, ok := post(kindPath+"/changes", map[string]any{"cursor": "", "limit": 500}, &changes); ok && status >= 200 && status < 300 {
+	if post("changes", "Changes feed", map[string]any{"cursor": "", "limit": 500}, &changes) {
 		out = append(out, ValidateKindPage(decl, core.KindPage{Items: changes.Upserts}, 0)...)
 	}
 
-	// Resolve the first playable item seen, walking down the declared
-	// levels through the first item of each level until one is playable.
-	playable := findPlayable(roots)
-	parent := first
-	for depth := 1; playable == nil && depth < len(decl.Levels); depth++ {
-		var page core.KindPage
-		status, ok := post(kindPath+"/browse", core.KindBrowseRequest{ParentID: parent.ID, Level: levelKey(decl, depth), Limit: limit}, &page)
-		if !ok || status < 200 || status >= 300 || len(page.Items) == 0 {
-			break
+	// Follow the declared parent relationships and try siblings when the
+	// first branch is empty. All child walks share a separate page budget.
+	childLevels := make(map[string][]string)
+	for _, level := range decl.Levels {
+		if parent := decl.LevelParent(level.Key); parent != "" {
+			childLevels[parent] = append(childLevels[parent], level.Key)
 		}
-		out = append(out, ValidateKindPage(decl, page, limit)...)
-		playable = findPlayable(page.Items)
-		parent = page.Items[0]
+	}
+	childPages := childPageBudget
+	childCoverageIncomplete := false
+	var samplePlayable func([]core.KindItem, string) *core.KindItem
+	samplePlayable = func(items []core.KindItem, level string) *core.KindItem {
+		if playable := findPlayable(items); playable != nil {
+			return playable
+		}
+		for _, parent := range items {
+			if !plugins.ValidExternalID(parent.ID) {
+				continue
+			}
+			for _, childLevel := range childLevels[level] {
+				if childPages == 0 {
+					childCoverageIncomplete = true
+					return nil
+				}
+				children, _ := walk(core.KindBrowseRequest{ParentID: parent.ID, Level: childLevel, Limit: limit}, &childPages)
+				if playable := samplePlayable(children, childLevel); playable != nil {
+					return playable
+				}
+			}
+		}
+		return nil
+	}
+	playable := samplePlayable(roots, levelKey(decl, 0))
+	if childCoverageIncomplete {
+		out = append(out, Issue{Rule: "kinds-coverage", Field: browsePath, Message: "Some items' children did not fit in this check"})
 	}
 	if hasResolver {
 		if playable == nil {
-			add(kindPath+"/resolve", "no playable item found in the browsed sample to resolve")
+			out = append(out, Issue{Rule: "kinds-sample", Field: browsePath, Message: "The browse sample had no playable item, so playback could not be checked"})
 		} else {
 			var res core.KindResolveResponse
-			body := core.KindResolveRequest{Item: *playable}
-			if status, ok := post(kindPath+"/resolve", body, &res); ok {
-				if status < 200 || status >= 300 {
-					add(kindPath+"/resolve", fmt.Sprintf("resolve answered status %d", status))
-				}
+			if post("resolve", fmt.Sprintf("Playback for item %q", playable.ID), core.KindResolveRequest{Item: *playable}, &res) {
 				for i, src := range res.Sources {
 					out = append(out, checkPlayableSource(kindPath, i, src)...)
 				}
@@ -252,18 +309,22 @@ func findPlayable(items []core.KindItem) *core.KindItem {
 func checkPlayableSource(kindPath string, i int, src core.PlayableSource) []Issue {
 	var out []Issue
 	field := fmt.Sprintf("%s/resolve sources[%d]", kindPath, i)
-	switch src.Pattern {
-	case "range", "download", "direct":
+	switch strings.ToLower(strings.TrimSpace(src.Pattern)) {
+	case kindstream.PatternRange, kindstream.PatternDownload, kindstream.PatternDirect:
 		if src.URL == "" && src.BlobRef == "" {
 			out = append(out, Issue{Rule: "kinds", Field: field, Message: "pattern " + src.Pattern + " needs a url or blobRef"})
 		}
-	case "container":
+	case kindstream.PatternFile:
+		if strings.TrimSpace(src.Path) == "" {
+			out = append(out, Issue{Rule: "kinds", Field: field, Message: "file playback needs a file path"})
+		}
+	case kindstream.PatternContainer:
 		if src.Container == nil || len(src.Container.Volumes) == 0 {
 			out = append(out, Issue{Rule: "kinds", Field: field, Message: "container pattern needs container volumes"})
 		} else if src.Container.Member == "" && src.Container.MemberIndex == nil {
 			out = append(out, Issue{Rule: "kinds", Field: field, Message: "container pattern needs a member name or memberIndex"})
 		}
-	case "release":
+	case kindstream.PatternRelease:
 		if src.Release == nil {
 			out = append(out, Issue{Rule: "kinds", Field: field, Message: "release pattern needs a release hint"})
 		}

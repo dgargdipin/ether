@@ -22,6 +22,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 )
 
 const (
@@ -272,11 +273,7 @@ func (a Source) decodePoster(ctx context.Context, path string) (image.Image, err
 	if err != nil {
 		return nil, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	return img, nil
+	return kitimages.DecodeRaster(data)
 }
 
 func drawLibraryCollage(posters []image.Image) *image.NRGBA {

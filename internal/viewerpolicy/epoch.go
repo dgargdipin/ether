@@ -19,7 +19,7 @@ var tables = []string{
 	"auth_users", "auth_membership_epoch", "identity_links", "clusterconfig_shared",
 	"personalize_home_layout", "personalize_overrides", "personalize_discovery_hidden",
 	"favorites_items", "favorites_mirror", "notinterested_titles", "notinterested_revisions",
-	"collections_specs", "collections_members", "collections_names", "collections_external", "collections_defaults",
+	"collections_specs", "collections_members", "collections_names", "collections_external",
 	"state_playlists", "state_playlist_items", "state_playlist_markers",
 	"catalog_titles", "catalog_genres", "catalog_studios", "catalog_countries", "catalog_keywords", "catalog_credits", "catalog_collections", "catalog_home_release", "catalog_home_release_dates",
 	"livetv_policies", "livetv_channels", "livetv_sources", "livetv_programmes", "livetv_guide_channels", "safety_policies", "episodeorder_preferences", "episodeorder_groups",

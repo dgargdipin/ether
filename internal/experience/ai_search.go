@@ -23,14 +23,14 @@ func (s *Service) DescriptiveSearchAvailable() bool { return s.AISearchAvailable
 // AISearch is for an explicit protocol job, whose lifetime permits waiting.
 // Ordinary title search never calls this waiting path.
 func (s *Service) AISearch(ctx context.Context, v *core.Viewer, d core.Device, query string, q frontend.ItemQuery) (frontend.SearchPage, error) {
-	return s.describeSearch(ctx, v, d, query, q, true)
+	return s.describeSearch(ctx, v, d, query, q, true, false)
 }
 
 // AISearchProgress observes candidates from the existing shared job. Reuse the
 // normal projection so partial pages obey the same current viewer policy.
 func (s *Service) AISearchProgress(ctx context.Context, v *core.Viewer, d core.Device, query string, q frontend.ItemQuery, publish func(frontend.SearchPage)) (frontend.SearchPage, error) {
 	observer := core.WithDescribeProgress(ctx, func(_ *core.CollectionSpec, _ []core.Title) {
-		page, err := s.describeSearch(ctx, v, d, query, q, false)
+		page, err := s.describeSearch(ctx, v, d, query, q, false, false)
 		if err == nil && page.Descriptive != nil && page.Descriptive.State == frontend.DescriptivePartial {
 			publish(page)
 		}
@@ -46,10 +46,18 @@ func (s *Service) AISearchVisible(ctx context.Context, v *core.Viewer, keys []co
 
 // DescriptiveSearch reads/schedules the shared job and returns immediately.
 func (s *Service) DescriptiveSearch(ctx context.Context, v *core.Viewer, d core.Device, query string, q frontend.ItemQuery) (frontend.SearchPage, error) {
-	return s.describeSearch(ctx, v, d, query, q, false)
+	if core.SearchClientFrom(ctx) == "" {
+		ctx = core.WithSearchClient(ctx, d.ID)
+	}
+	if v != nil {
+		var leave func()
+		ctx, leave = core.EnterSearch(ctx, v.ID, core.SearchClientFrom(ctx), query)
+		defer leave()
+	}
+	return s.describeSearch(ctx, v, d, query, q, false, true)
 }
 
-func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, d core.Device, query string, q frontend.ItemQuery, wait bool) (frontend.SearchPage, error) {
+func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, d core.Device, query string, q frontend.ItemQuery, wait, subscribe bool) (frontend.SearchPage, error) {
 	source := s.descriptiveSource()
 	if source == nil || !source.DescriptiveSearchAvailable() {
 		return frontend.SearchPage{}, frontend.ErrNotAvailable
@@ -58,7 +66,18 @@ func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, d core.Dev
 	if err != nil {
 		return frontend.SearchPage{}, err
 	}
-	result, err := source.DescribeSearch(core.WithCatalogViewer(ctx, viewer), viewer, query, wait)
+	readCtx := core.WithCatalogViewer(ctx, viewer)
+	release := func(string) {}
+	if subscribe {
+		ctrl, _ := source.(core.DescriptiveSearchController)
+		var slot context.Context
+		readCtx, slot, release = s.ensureSearchGate().enter(readCtx, viewer, query, ctrl)
+		if slot == nil {
+			return frontend.SearchPage{}, ctx.Err()
+		}
+	}
+	result, err := source.DescribeSearch(readCtx, viewer, query, wait)
+	release(result.State)
 	if result.State == "unavailable" {
 		return frontend.SearchPage{}, frontend.ErrNotAvailable
 	}
@@ -66,7 +85,11 @@ func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, d core.Dev
 		return frontend.SearchPage{}, err
 	}
 	status := &frontend.DescriptiveSearchStatus{State: frontend.DescriptiveSearchState(result.State), RetryAfterSeconds: result.RetryAfterSeconds}
-	allowed, err := s.allowTitles(ctx, viewer, result.Items)
+	allowCtx := ctx
+	if q.SearchView != "" {
+		allowCtx = s.withArrLibraryScope(ctx, viewer, q.SearchView)
+	}
+	allowed, err := s.allowTitles(allowCtx, viewer, result.Items)
 	if err != nil {
 		return frontend.SearchPage{}, err
 	}
@@ -87,6 +110,9 @@ func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, d core.Dev
 		if match {
 			items = append(items, title)
 		}
+	}
+	if err := s.sortTitles(ctx, items, q); err != nil {
+		return frontend.SearchPage{}, err
 	}
 	offset := max(q.Offset, 0)
 	limit := q.Limit

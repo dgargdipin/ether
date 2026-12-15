@@ -2,7 +2,6 @@ package clusterplayback
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -119,11 +118,10 @@ func (p *RemotePlayback) serveRange(w http.ResponseWriter, q *http.Request, id s
 		return
 	}
 	request.Header.Set(preparedOperationHeader, operation)
-	download := core.DownloadRange(q.Context())
-	if download {
+	if core.DownloadRange(q.Context()) {
 		request.Header.Set(preparedDownloadHeader, "1")
 	}
-	for _, h := range []string{"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
+	for _, h := range representationHeaders {
 		request.Header[h] = append([]string(nil), q.Header.Values(h)...)
 	}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -133,19 +131,8 @@ func (p *RemotePlayback) serveRange(w http.ResponseWriter, q *http.Request, id s
 		return
 	}
 	defer response.Body.Close()
-	if response.StatusCode >= 300 && response.StatusCode < 400 && response.StatusCode != 304 {
-		http.Error(w, "source unavailable", 502)
-		return
-	}
-	for _, h := range deliveryHeaders {
-		if values := response.Header.Values(h); len(values) > 0 {
-			w.Header()[h] = values
-		}
-	}
-	w.WriteHeader(response.StatusCode)
-	if q.Method != "HEAD" {
-		if _, err := io.Copy(w, response.Body); err != nil && download && q.Context().Err() == nil {
-			panic(http.ErrAbortHandler)
-		}
+	if copyRelayHeaders(w, response, "source unavailable") {
+		w.WriteHeader(response.StatusCode)
+		copyRelayBody(w, q, response)
 	}
 }

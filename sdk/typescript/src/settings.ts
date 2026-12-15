@@ -20,6 +20,9 @@ const ALLOWED_KINDS = new Set([
   "hidden",
   "multiSelect",
   "orderedList",
+  "textarea",
+  "color",
+  "rows",
   "language",
   "viewer",
   "collection",
@@ -33,48 +36,69 @@ export interface DecodedSettings<S> {
   errors: Record<string, string>;
 }
 
+function fieldKey(obj: Record<string, unknown>): string {
+  for (const key of ["key", "name", "id", "field"]) {
+    const value = obj[key];
+    if (typeof value === "string" && value) return value;
+  }
+  return "";
+}
+
+function settingField(key: string, obj: Record<string, unknown>): SettingField {
+  return {
+    key,
+    kind: obj.kind as SettingField["kind"],
+    label: typeof obj.label === "string" ? obj.label : undefined,
+    hint: typeof obj.hint === "string" ? obj.hint : undefined,
+    required: obj.required === true,
+    default: obj.default,
+    min: typeof obj.min === "number" ? obj.min : undefined,
+    max: typeof obj.max === "number" ? obj.max : undefined,
+  };
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function visitFields(
+  schema: unknown,
+  visit: (field: SettingField, definition: Record<string, unknown>) => void,
+): void {
+  if (!record(schema)) return;
+  const leaf = (key: string, obj: Record<string, unknown>) => {
+    if (
+      key &&
+      typeof obj.kind === "string" &&
+      obj.kind &&
+      obj.kind !== "group"
+    ) {
+      visit(settingField(key, obj), obj);
+    }
+  };
+  for (const container of ["fields", "groups"]) {
+    const entries = schema[container];
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (!record(entry)) continue;
+      if (container === "fields") leaf(fieldKey(entry), entry);
+      visitFields(entry, visit);
+    }
+  }
+  if (record(schema.properties)) {
+    for (const [key, field] of Object.entries(schema.properties)) {
+      if (record(field)) leaf(key, field);
+    }
+  }
+}
+
 /** Collects all leaf setting fields from a SettingsSchema. */
 export function collectSettingFields(
   schema: SettingsSchema | Record<string, unknown> | undefined,
 ): SettingField[] {
-  if (!schema || typeof schema !== "object") return [];
-  const out: SettingField[] = [];
-  const walk = (node: unknown): void => {
-    if (!node || typeof node !== "object") return;
-    if (Array.isArray(node)) {
-      for (const item of node) walk(item);
-      return;
-    }
-    const obj = node as Record<string, unknown>;
-    const key =
-      typeof obj.key === "string"
-        ? obj.key
-        : typeof obj.name === "string"
-          ? obj.name
-          : typeof obj.id === "string"
-            ? obj.id
-            : typeof obj.field === "string"
-              ? obj.field
-              : "";
-    const kind = typeof obj.kind === "string" ? obj.kind : "";
-    if (key && kind && kind !== "group") {
-      out.push({
-        key,
-        kind: kind as SettingField["kind"],
-        label: typeof obj.label === "string" ? obj.label : undefined,
-        hint: typeof obj.hint === "string" ? obj.hint : undefined,
-        required: obj.required === true,
-        default: obj.default,
-        min: typeof obj.min === "number" ? obj.min : undefined,
-        max: typeof obj.max === "number" ? obj.max : undefined,
-      });
-    }
-    for (const v of Object.values(obj)) {
-      if (v && typeof v === "object") walk(v);
-    }
-  };
-  walk(schema);
-  return out;
+  const fields: SettingField[] = [];
+  visitFields(schema, (field) => fields.push(field));
+  return fields;
 }
 
 /** Lints a settings schema for forbidden kinds and copy-rule violations (SPEC §5.5). */
@@ -112,10 +136,14 @@ export function lintSettingsSchema(
       if (msg) problems.push({ field: `${path}.hint`, message: msg });
       const trimmed = obj.hint.replace(/\.+$/, "");
       if (trimmed.includes(".")) {
-        problems.push({ field: `${path}.hint`, message: "must be one sentence" });
+        problems.push({
+          field: `${path}.hint`,
+          message: "must be one sentence",
+        });
       }
     }
     for (const [k, v] of Object.entries(obj)) {
+      if (k === "visibleWhen" && !path.endsWith(".properties")) continue;
       walk(v, `${path}.${k}`);
     }
   };
@@ -132,77 +160,136 @@ export function decodeSettings<S = Record<string, unknown>>(
   incoming: Record<string, unknown> | undefined,
   defaults?: Partial<S>,
 ): DecodedSettings<S> {
-  const fields = collectSettingFields(schema);
-  const result: Record<string, unknown> = { ...(defaults as Record<string, unknown> | undefined) };
+  const result: Record<string, unknown> = {
+    ...(defaults as Record<string, unknown> | undefined),
+  };
   const errors: Record<string, string> = {};
 
-  for (const field of fields) {
+  visitFields(schema, (field) => {
     if (field.default !== undefined && result[field.key] === undefined) {
       result[field.key] = field.default;
     }
-  }
+  });
+  const settings = { ...result, ...incoming };
+  visitFields(schema, (field, definition) => {
+    normalizeSetting(settings, field, definition, `/${field.key}`, errors);
+  });
+  return { settings: settings as S, errors };
+}
 
-  if (incoming && typeof incoming === "object") {
-    for (const [k, v] of Object.entries(incoming)) {
-      result[k] = v;
-    }
+function exceedsTextLimit(text: string): boolean {
+  // Count UTF-8 bytes without relying on TextEncoder, which is absent in QuickJS.
+  let bytes = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0)!;
+    bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+    if (bytes > 64 * 1024) return true;
   }
+  return false;
+}
 
-  for (const field of fields) {
-    const val = result[field.key];
-    const ptr = `/${field.key}`;
-    if (field.required && (val === undefined || val === null || val === "")) {
-      errors[ptr] = "is required";
-      continue;
+function normalizeSetting(
+  values: Record<string, unknown>,
+  field: SettingField,
+  definition: Record<string, unknown>,
+  ptr: string,
+  errors: Record<string, string>,
+): void {
+  const val = values[field.key];
+  if (val === undefined || val === null || val === "") {
+    if (field.required) errors[ptr] = "is required";
+    return;
+  }
+  switch (field.kind) {
+    case "number":
+    case "bytes":
+    case "viewer": {
+      let num = NaN;
+      try {
+        if (!record(val)) num = Number(val);
+      } catch {
+        // An object inside an array can prevent JavaScript from coercing it.
+      }
+      if (!Number.isFinite(num)) {
+        errors[ptr] = "must be a number";
+      } else {
+        values[field.key] = num;
+        if (field.min !== undefined && num < field.min) {
+          errors[ptr] = `must be at least ${field.min}`;
+        } else if (field.max !== undefined && num > field.max) {
+          errors[ptr] = `must be at most ${field.max}`;
+        }
+      }
+      break;
     }
-    if (val === undefined || val === null || val === "") {
-      continue;
-    }
-    switch (field.kind) {
-      case "number":
-      case "bytes":
-      case "viewer": {
-        const num = typeof val === "number" ? val : Number(val);
-        if (!Number.isFinite(num)) {
-          errors[ptr] = "must be a number";
-        } else {
-          if (field.min !== undefined && num < field.min) {
-            errors[ptr] = `must be at least ${field.min}`;
+    case "bool":
+      if (typeof val !== "boolean") errors[ptr] = "must be true or false";
+      break;
+    case "list":
+    case "multiSelect":
+    case "orderedList":
+      if (!Array.isArray(val)) errors[ptr] = "must be a list";
+      break;
+    case "url":
+      if (
+        typeof val !== "string" ||
+        (!val.startsWith("http://") && !val.startsWith("https://"))
+      ) {
+        errors[ptr] = "must be an http or https URL";
+      }
+      break;
+    case "text":
+    case "language":
+    case "textarea":
+      if (typeof val !== "string") errors[ptr] = "must be text";
+      else if (exceedsTextLimit(val)) errors[ptr] = "is longer than 64 KB";
+      break;
+    case "secret":
+      if (typeof val !== "string") errors[ptr] = "must be text";
+      break;
+    case "color":
+      if (
+        typeof val !== "string" ||
+        val.length !== 7 ||
+        !/^#[0-9a-fA-F]{6}$/.test(val)
+      ) {
+        errors[ptr] = "must be a colour like #e3424f";
+      }
+      break;
+    case "rows": {
+      if (!Array.isArray(val)) {
+        errors[ptr] = "must be a list of rows";
+      } else if (val.length > 200) {
+        errors[ptr] = "has too many rows";
+      } else if (!val.every(record)) {
+        errors[ptr] = "must be a list of rows";
+      } else {
+        const columns = Array.isArray(definition.columns)
+          ? definition.columns
+          : [];
+        values[field.key] = val.map((value, i) => {
+          const row = { ...value };
+          for (const col of columns) {
+            if (
+              !record(col) ||
+              typeof col.kind !== "string" ||
+              col.kind === "group"
+            )
+              continue;
+            const name = fieldKey(col);
+            if (name)
+              normalizeSetting(
+                row,
+                settingField(name, col),
+                col,
+                `${ptr}/${i}/${name}`,
+                errors,
+              );
           }
-          if (field.max !== undefined && num > field.max) {
-            errors[ptr] = `must be at most ${field.max}`;
-          }
-          result[field.key] = num;
-        }
-        break;
+          return row;
+        });
       }
-      case "bool": {
-        if (typeof val !== "boolean") {
-          errors[ptr] = "must be true or false";
-        }
-        break;
-      }
-      case "list":
-      case "multiSelect":
-      case "orderedList": {
-        if (!Array.isArray(val)) {
-          errors[ptr] = "must be a list";
-        }
-        break;
-      }
-      case "url": {
-        if (typeof val !== "string" || (!val.startsWith("http://") && !val.startsWith("https://"))) {
-          errors[ptr] = "must be an http or https URL";
-        }
-        break;
-      }
-      default:
-        break;
+      break;
     }
   }
-
-  return {
-    settings: result as S,
-    errors,
-  };
 }

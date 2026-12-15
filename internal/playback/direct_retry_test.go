@@ -60,6 +60,8 @@ func TestRetryableDirectPlayKeepsSourceDuringSlowDeliveryButHLSCanAdapt(t *testi
 	h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionRemux})
 	hls := h.tr.addHLS(ps.ID)
 	h.m.checkSpeeds()
+	h.clock.Advance(time.Second)
+	feedFetches(s, 1, 64<<10, 200*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
 	select {
 	case <-hls.swapC:

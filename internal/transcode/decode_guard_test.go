@@ -20,6 +20,7 @@ func TestHardwareDecodeCorruption(t *testing.T) {
 		guard := newDecodeCorruption()
 		guard.observe("[dca @ 0x1] Error submitting packet")
 		guard.observe("[hevc_vaapi @ 0x1] Failed to allocate encode surface")
+		guard.observe("[hevc @ 0x1] Skipping invalid undecodable NALU: 39")
 		if got := guard.trigger(); got != "" {
 			t.Fatalf("unrelated stderr triggered fallback: %q", got)
 		}
@@ -64,6 +65,15 @@ func TestUnindexedRestartKeepsVAAPIEncode(t *testing.T) {
 	s.Start, s.SoftwareDecode = 0, false
 	m.guardDecode(&s, "release")
 	mustContain(t, buildArgs(s), "-hwaccel vaapi")
+	s.LiveInput, s.Info.Video().MalformedHEVC = true, true
+	m.guardDecode(&s, "")
+	mustNotContain(t, buildArgs(s), "-hwaccel ")
+	mustContain(t, buildArgs(s), "-c:v hevc_vaapi")
+	s.LiveKeyframeOpening, s.SoftwareDecode = true, false
+	m.guardDecode(&s, "")
+	mustContain(t, buildArgs(s), "-hwaccel vaapi", "-c:v hevc_vaapi")
+
+	s.LiveInput, s.Info.Video().MalformedHEVC, s.SoftwareDecode = false, false, false
 	m.softwareDecodeReleases.Store("release", struct{}{})
 	m.guardDecode(&s, "release")
 	mustNotContain(t, buildArgs(s), "-hwaccel ")

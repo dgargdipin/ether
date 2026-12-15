@@ -27,6 +27,12 @@ type Dashboard interface {
 	RecordPlay(accountID int64, accountName, clientID string, metadataType int, durationSec int64)
 }
 
+// DeviceObserver is an optional Dashboard capability: it records device
+// activity without waiting for a durable device ID.
+type DeviceObserver interface {
+	ObserveDevice(clientID, name, platform string)
+}
+
 type ResourceStatistics interface {
 	Query(span int, atMin, atMax, exactAt int64, hasExact, hasMin, hasMax bool) []ResourceSample
 }

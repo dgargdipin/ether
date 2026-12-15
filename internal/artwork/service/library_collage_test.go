@@ -23,7 +23,7 @@ func TestLibraryCollageUsesChildPostersAndChangesWithThem(t *testing.T) {
 	green := posterPNG(t, color.NRGBA{G: 180, A: 255})
 	images := map[string][]byte{"/w500/red.jpg": red, "/w500/blue.jpg": blue, "/w500/green.jpg": green}
 	var fetches int
-	cache := NewRemoteCache(1<<20, &http.Client{Transport: imageTransport(func(r *http.Request) (*http.Response, error) {
+	cache := newFixtureRemoteCache(1<<20, &http.Client{Transport: imageTransport(func(r *http.Request) (*http.Response, error) {
 		fetches++
 		body, ok := images[r.URL.Path]
 		if !ok {

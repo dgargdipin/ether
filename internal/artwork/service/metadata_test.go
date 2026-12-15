@@ -238,8 +238,8 @@ func TestArtworkMetadataUpgradesExistingBlurHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	metadata, err := q.load(ctx, key)
-	if err != nil || metadata.blurhash != "existing-blur" || metadata.thumbhash != "1fsrB38I9wiIh4hwj3CI+AiIgIAICIgA" {
-		t.Fatalf("upgrade lost old metadata or produced incorrect ThumbHash: %+v %v", metadata, err)
+	if err != nil || len(metadata.blurhash) != 28 || metadata.thumbhash != "1fsrB38I9wiIh4hwj3CI+AiIgIAICIgA" {
+		t.Fatalf("upgrade did not refresh both hashes: %+v %v", metadata, err)
 	}
 }
 
@@ -249,32 +249,28 @@ func TestArtworkMetadataKeepsExistingBlurHashWhenUpgradeFails(t *testing.T) {
 	db := store.OpenTest(t)
 	req := frontend.ArtworkRequest{Viewer: &core.User{ID: 1}, Item: core.MovieKey(1)}
 	ref := frontend.Image{Kind: "poster", Path: "opaque", Tag: "v1"}
-	if _, err := db.ExecContext(ctx, `INSERT INTO artwork_image_metadata(image_key,width,height,blurhash) VALUES(?,?,?,?)`, artworkMetadataKey(req, ref), 8, 6, "existing-blur"); err != nil {
+	key := artworkMetadataKey(req, ref)
+	if _, err := db.ExecContext(ctx, `INSERT INTO artwork_image_metadata(image_key,width,height,blurhash) VALUES(?,?,?,?)`, key, 8, 6, "existing-blur"); err != nil {
 		t.Fatal(err)
 	}
-	var calls atomic.Int32
+	calls := 0
 	q := NewMetadataQueue(ctx, db, func(_ context.Context, id int64) (*core.User, error) { return &core.User{ID: id}, nil }, func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error) {
-		calls.Add(1)
+		calls++
 		return nil, "", core.ErrNotAvailable
 	})
-	got := q.Get(ctx, req, ref)
-	if got.BlurHash != "existing-blur" || got.Width != 8 || got.Height != 6 || got.ThumbHash != "" {
-		t.Fatalf("stored BlurHash was not joined: %+v", got)
+	// Run the upgrade to completion with the test context before reading the row.
+	if err := q.compute(ctx, artworkMetadataJob{key: key, request: req, image: ref}); err != core.ErrNotAvailable {
+		t.Fatalf("upgrade error = %v, want %v", err, core.ErrNotAvailable)
 	}
-	deadline := time.After(2 * time.Second)
-	for calls.Load() == 0 {
-		select {
-		case <-deadline:
-			t.Fatal("thumbhash upgrade was not attempted")
-		case <-time.After(5 * time.Millisecond):
-		}
+	if calls != 1 {
+		t.Fatalf("upgrade fetched %d times, want 1", calls)
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("upgrade fetched more than once: %d", calls.Load())
+	got, err := q.load(ctx, key)
+	if err != nil {
+		t.Fatalf("load after failed upgrade: %v", err)
 	}
-	again := q.Get(ctx, req, ref)
-	if again.BlurHash != "existing-blur" || calls.Load() != 1 {
-		t.Fatalf("failed upgrade changed the stored row: %+v calls=%d", again, calls.Load())
+	if got.blurhash != "existing-blur" || got.width != 8 || got.height != 6 || got.thumbhash != "" {
+		t.Fatalf("failed upgrade changed the stored row: %+v", got)
 	}
 }
 

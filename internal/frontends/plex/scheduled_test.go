@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"html"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,69 @@ import (
 type scheduledCatalog struct {
 	*fakeCatalog
 	future core.Title
+}
+
+type gatedScheduleCatalog struct {
+	*scheduledCatalog
+	waiting core.RatingKey
+}
+
+func (c *gatedScheduleCatalog) GatedEpisodes(_ context.Context, items []core.Title) []core.Title {
+	for _, item := range items {
+		if item.Key == c.waiting {
+			return []core.Title{item}
+		}
+	}
+	return nil
+}
+
+func TestAiredEpisodePlaceholderPrecedesUnairedSibling(t *testing.T) {
+	f := newFixture(func(d *testServerDeps) {
+		old := depsConfig(d)
+		setDepsConfig(d, func() config.Config {
+			c := old()
+			c.Catalog.ShowUpcomingEpisodes = true
+			return c
+		})
+	})
+	defer f.srv.Close()
+	waiting := bbE2
+	waiting.Released = fixedNow.Add(-48 * time.Hour)
+	f.catalog.titles[waiting.Key] = waiting
+	future := bbE2
+	future.Key = core.EpisodeKey(bbE2.Key.TMDB(), 1, 3)
+	future.Episode = 3
+	future.Title = "Future episode"
+	future.Released = fixedNow.Add(48 * time.Hour)
+	f.srv.setCatalog(&gatedScheduleCatalog{&scheduledCatalog{f.catalog, future}, waiting.Key})
+	f.srv.setFilterAvailable(func(_ context.Context, items []core.Title) []core.Title {
+		return slices.DeleteFunc(slices.Clone(items), func(item core.Title) bool { return item.Key == waiting.Key })
+	})
+
+	for _, path := range []string{
+		"/library/metadata/" + bbS1.Key.String() + "/children?X-Plex-Container-Start=1&X-Plex-Container-Size=2",
+		"/library/metadata/" + waiting.Key.String(),
+	} {
+		r := f.get(t, path)
+		var mc struct {
+			Items []struct {
+				Title   string     `xml:"title,attr"`
+				Summary string     `xml:"summary,attr"`
+				Media   []struct{} `xml:"Media"`
+			} `xml:"Video"`
+		}
+		if err := xml.Unmarshal(r.Body.Bytes(), &mc); err != nil {
+			t.Fatal(err)
+		}
+		if r.Code != http.StatusOK || len(mc.Items) == 0 || mc.Items[0].Title != waiting.Title ||
+			len(mc.Items[0].Media) != 0 || !strings.Contains(mc.Items[0].Summary, "No playable release confirmed yet") {
+			t.Fatalf("waiting episode missing or playable at %s: %d %s", path, r.Code, r.Body.String())
+		}
+		if strings.Contains(path, "/children") && (len(mc.Items) != 2 || !strings.Contains(mc.Items[1].Title, future.Title) ||
+			!strings.Contains(mc.Items[1].Summary, "not playable yet")) {
+			t.Fatalf("unaired sibling missing after waiting episode: %s", r.Body.String())
+		}
+	}
 }
 
 func (c *scheduledCatalog) ScheduledEpisodes(_ context.Context, k core.RatingKey) ([]core.Title, error) {
@@ -66,7 +131,7 @@ func TestScheduledEpisodeHTTPIsMetadataOnlyAndRevocable(t *testing.T) {
 		if err := xml.Unmarshal(r.Body.Bytes(), &mc); err != nil {
 			t.Fatal(err)
 		}
-		if r.Code != 200 || len(mc.Metadata) != 1 || len(mc.Metadata[0].Media) != 0 || !strings.Contains(mc.Metadata[0].Title, "Unaired") || !strings.Contains(mc.Metadata[0].Summary, future.Released.Format("2006-01-02")) {
+		if r.Code != 200 || len(mc.Metadata) != 1 || len(mc.Metadata[0].Media) != 0 || !strings.Contains(mc.Metadata[0].Title, "Unaired") || !strings.Contains(mc.Metadata[0].Summary, future.Released.Format("2 Jan 2006")) {
 			t.Fatalf("placeholder %s: %d %s", path, r.Code, r.Body.String())
 		}
 	}
@@ -92,7 +157,7 @@ func TestScheduledEpisodeHTTPIsMetadataOnlyAndRevocable(t *testing.T) {
 		}
 	}
 	decision := "/video/:/transcode/universal/decision?path=" + url.QueryEscape(base)
-	if r := f.get(t, decision); r.Code != 404 && !strings.Contains(r.Body.String(), "has not been released") && !strings.Contains(r.Body.String(), "not found") {
+	if r := f.get(t, decision); r.Code != http.StatusOK || !strings.Contains(html.UnescapeString(r.Body.String()), "Future episode isn't out until "+future.Released.Format("2 Jan 2006")) {
 		t.Fatalf("future playback: %d %s", r.Code, r.Body.String())
 	}
 	if r := f.get(t, "/library/metadata/"+breakingBad.Key.String()+"/allLeaves"); strings.Contains(r.Body.String(), "Future episode") {

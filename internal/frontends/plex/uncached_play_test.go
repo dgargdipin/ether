@@ -188,7 +188,7 @@ func (d *uncachedDebrid) handler() http.Handler {
 		defer d.mu.Unlock()
 		item := func(id, h string) map[string]any {
 			return map[string]any{"id": json.Number(id), "hash": h, "download_present": d.cached[h], "download_finished": d.cached[h],
-				"files": []map[string]any{{"id": 0, "name": "Fjord.Harbor.1999/Fjord.Harbor.1999.1080p.mkv", "size": 4000000000}}}
+				"files": []map[string]any{{"id": 0, "name": "Fjord.Harbor.1999/Fjord.Harbor.1999.1080p.mkv", "size": int64(4000000000)}}}
 		}
 		if id := r.URL.Query().Get("id"); id != "" {
 			h, found := d.torrents[id]
@@ -371,10 +371,10 @@ func TestEveryCandidateUncachedMatrix(t *testing.T) {
 				// Exercise every endpoint through a completed download without
 				// spending a real account spacing interval between requests.
 				e := newUncachedEnv(t, kind, cachedOnly, false, time.Nanosecond)
-				want := msgNotCachedOnly
+				want := core.CopyNotReadyMessage
 				webStatus, decisionStatus, startStatus, retryAfter := float64(codeGeneralError), http.StatusOK, http.StatusNotFound, ""
 				if !cachedOnly {
-					want = "Waiting for the download service…"
+					want = "Getting playback ready…"
 					webStatus, decisionStatus, startStatus, retryAfter = http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusServiceUnavailable, "5"
 				}
 				if code, text := e.decide(t, "web"); code != webStatus || text != want {
@@ -382,7 +382,11 @@ func TestEveryCandidateUncachedMatrix(t *testing.T) {
 				}
 				android := map[string]string{"X-Plex-Product": "Plex for Android (TV)", "X-Plex-Client-Identifier": "atv", "X-Plex-Session-Identifier": "atv-play"}
 				rec := e.f.request(t, http.MethodGet, uncachedDecision("atv", false), android)
-				if rec.Code != decisionStatus || rec.Header().Get("Retry-After") != retryAfter || !strings.Contains(rec.Body.String(), want) {
+				messageOK := strings.Contains(rec.Body.String(), want)
+				if cachedOnly {
+					messageOK = containerAttrs(t, rec.Body.Bytes())["generalDecisionText"] == want
+				}
+				if rec.Code != decisionStatus || rec.Header().Get("Retry-After") != retryAfter || !messageOK {
 					t.Fatalf("Android TV decision: %d %s", rec.Code, rec.Body.String())
 				}
 				if rec := e.f.request(t, http.MethodGet, uncachedStart("atv", "m3u8"), android); rec.Code != startStatus || rec.Header().Get("Retry-After") != retryAfter {
@@ -415,7 +419,7 @@ func TestEveryCandidateUncachedMatrix(t *testing.T) {
 					}
 					// Turned off in the console: the next Play downloads.
 					e.setCachedOnly(false)
-					if _, text := e.decide(t, "toggled"); text != "Waiting for the download service…" {
+					if _, text := e.decide(t, "toggled"); text != "Getting playback ready…" {
 						t.Fatalf("after turning cached-only off: %q", text)
 					}
 				}
@@ -433,23 +437,17 @@ func TestEveryCandidateUncachedMatrix(t *testing.T) {
 	}
 }
 
-func TestRealDebridPacingPreservesUncachedPlaybackReason(t *testing.T) {
-	for _, cachedOnly := range []bool{true, false} {
-		t.Run(fmt.Sprintf("cachedOnly=%v", cachedOnly), func(t *testing.T) {
-			e := newUncachedEnv(t, config.DebridRealDebrid, cachedOnly, false, 0)
-			wantCode, wantText := float64(codeGeneralError), msgNotCachedOnly
-			if !cachedOnly {
-				wantCode, wantText = http.StatusServiceUnavailable, "Waiting for the download service…"
-			}
-			for _, session := range []string{"first", "retry"} {
-				if code, message := e.decide(t, session); code != wantCode || message != wantText {
-					t.Fatalf("%s: got %v %q, want %v %q", session, code, message, wantCode, wantText)
-				}
-			}
-			if adds, remaining := len(e.remote.added()), e.onAccount(); adds != 1 || remaining != 0 {
-				t.Fatalf("expected one cache probe and no queued download, got %d adds and %d on account", adds, remaining)
-			}
-		})
+func TestRealDebridForegroundPlayTriesNextCachedCopy(t *testing.T) {
+	e := newUncachedEnv(t, config.DebridRealDebrid, true, false, 0)
+	// The 1080p copy ranks first but the service only has the 720p copy.
+	e.ix.torrents = e.ix.torrents[2:]
+	e.remote.finish(e.hashes[3])
+	if code, message := e.decide(t, "cached-fallback"); code != codeDirectPlayOK && code != codeConversionOK {
+		t.Fatalf("expected the cached copy to play, got %v %q", code, message)
+	}
+	adds := e.remote.added()
+	if len(adds) != 2 || adds[0] != e.hashes[2] || adds[1] != e.hashes[3] {
+		t.Fatalf("expected the uncached copy followed by the cached copy, got adds %v", adds)
 	}
 }
 
@@ -458,7 +456,7 @@ func TestRealDebridListOverBudgetDefersPlayback(t *testing.T) {
 	e.remote.mu.Lock()
 	e.remote.listTotal = 16_001
 	e.remote.mu.Unlock()
-	if code, message := e.decide(t, "list-over-budget"); code != http.StatusServiceUnavailable || message != "Waiting for the download service…" {
+	if code, message := e.decide(t, "list-over-budget"); code != http.StatusServiceUnavailable || message != "Getting playback ready…" {
 		t.Fatalf("got %v %q, want the download-service retry", code, message)
 	}
 	if adds := e.remote.added(); len(adds) != 0 {
@@ -471,24 +469,24 @@ func TestRealDebridListOverBudgetDefersPlayback(t *testing.T) {
 func TestUncachedReasonsAreNamed(t *testing.T) {
 	e := newUncachedEnv(t, config.DebridRealDebrid, false, false, 0)
 	e.remote.refuse = "slots"
-	if _, text := e.decide(t, "slots"); text != msgDownloadLimit {
+	if _, text := e.decide(t, "slots"); text != msgPlayFailed {
 		t.Fatalf("download limit: %q", text)
 	}
 	e = newUncachedEnv(t, config.DebridRealDebrid, false, false, 0)
 	e.remote.refuse = "infringing"
 	// Every blocked release is independent; none pauses the account.
 	e.ix.torrents = e.ix.torrents[1:2]
-	if _, text := e.decide(t, "refused"); text != msgDownloadRefused {
+	if _, text := e.decide(t, "refused"); text != msgPlayFailed {
 		t.Fatalf("refused: %q", text)
 	}
 	e = newUncachedEnv(t, config.DebridTorBox, true, true, 0)
-	if _, text := e.decide(t, "usenet"); text != msgNotCachedOnlyNoNZB {
+	if _, text := e.decide(t, "usenet"); text != core.CopyNotReadyMessage {
 		t.Fatalf("Usenet found nothing: %q", text)
 	}
 	e = newUncachedEnv(t, config.DebridTorBox, true, true, 0)
 	e.ix.usenet = []core.Release{{ID: "u1", GUID: "u1", Indexer: "offline", Name: "Fjord.Harbor.1999.1080p.WEB-DL.H264-NZB", Size: 6 << 30, PubDate: time.Now().Add(-24 * time.Hour), NZBURL: "x"}}
 	e.ix.nzbErr = fmt.Errorf("nzb: %w", core.ErrArticleMissing)
-	if _, text := e.decide(t, "usenet2"); text != msgNotCachedOnlyBadNZB {
+	if _, text := e.decide(t, "usenet2"); text != core.CopyNotReadyMessage {
 		t.Fatalf("Usenet releases broken: %q", text)
 	}
 }

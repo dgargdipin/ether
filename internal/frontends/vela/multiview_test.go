@@ -421,10 +421,10 @@ func TestVelaMultiviewCapabilitiesEndpointsPlaybackReplanAndCapError(t *testing.
 		t.Fatalf("provider cap status = %d, want 409; body=%s", wCap.Code, wCap.Body.String())
 	}
 	errObj := capDoc["error"].(map[string]any)
-	details := errObj["details"].(map[string]any)
+	details := errObj["details"]
 	retry := errObj["retry"].(map[string]any)
-	if errObj["class"] != "capacity" || errObj["code"] != "provider_connection_cap" || errObj["message"] != "Acme IPTV allows 2 connections" ||
-		details["provider"] != "Acme IPTV" || details["max"] != float64(2) || details["inUse"] != float64(2) ||
+	if errObj["class"] != "capacity" || errObj["code"] != "playback_capacity" || errObj["message"] != frontend.PlaybackUnavailableMessage() ||
+		details != nil ||
 		retry["allowed"] != false {
 		t.Fatalf("unexpected provider cap error shape: %#v", capDoc)
 	}

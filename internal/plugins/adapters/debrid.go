@@ -57,7 +57,7 @@ func (p *debridProvider) call(ctx context.Context, route string, in, out any) er
 		case 409:
 			return core.ErrNotCached
 		case 429:
-			return debrid.ErrRateLimited
+			return debrid.RateLimitResponse(header(resp.Headers, "Retry-After"))
 		case 501:
 			return debrid.ErrUnsupported
 		}

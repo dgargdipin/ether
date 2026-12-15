@@ -293,6 +293,30 @@ func (c *reviewCollections) IncludesFranchises(typ core.MediaType) bool {
 	return ok && base.IncludesFranchises(typ)
 }
 
+func (c *reviewCollections) CollectionTabOrder(ctx context.Context) (core.CollectionTabOrder, error) {
+	if base, ok := c.base.(core.CollectionTabOrderSource); ok {
+		return base.CollectionTabOrder(ctx)
+	}
+	return core.CollectionOrderExisting, nil
+}
+
+func (c *reviewCollections) CollectionTabState(ctx context.Context) (core.CollectionTabOrder, string, error) {
+	if base, ok := c.base.(core.CollectionTabStateSource); ok {
+		return base.CollectionTabState(ctx)
+	}
+	mode, err := c.CollectionTabOrder(ctx)
+	return mode, "", err
+}
+
+func (c *reviewCollections) OrderCollectionHeaders(ctx context.Context, cols []core.Collection) error {
+	if base, ok := c.base.(interface {
+		OrderCollectionHeaders(context.Context, []core.Collection) error
+	}); ok {
+		return base.OrderCollectionHeaders(ctx, cols)
+	}
+	return nil
+}
+
 // VisitOwned forwards bounded owner batches, followed by the viewer's review.
 func (c *reviewCollections) VisitOwned(ctx context.Context, u *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, visit func([]core.Collection) (bool, error)) (bool, error) {
 	base, ok := c.base.(interface {
@@ -455,6 +479,30 @@ func (c *reviewCollections) AnswersVisible(key core.RatingKey) bool {
 	_, _, ok := reviewCollectionParts(key)
 	return ok
 }
+func (c *reviewCollections) CollectionSelectionRows(ctx context.Context, u *core.User, key core.RatingKey) ([]core.Title, bool, error) {
+	if _, _, review := reviewCollectionParts(key); review {
+		return nil, false, nil
+	}
+	if source, ok := c.base.(interface {
+		CollectionSelectionRows(context.Context, *core.User, core.RatingKey) ([]core.Title, bool, error)
+	}); ok {
+		return source.CollectionSelectionRows(ctx, u, key)
+	}
+	return nil, false, nil
+}
+
+func (c *reviewCollections) CollectionSelectionDetails(ctx context.Context, key core.RatingKey, items []core.Title) ([]core.Title, error) {
+	if _, _, review := reviewCollectionParts(key); review {
+		return items, nil
+	}
+	if source, ok := c.base.(interface {
+		CollectionSelectionDetails(context.Context, core.RatingKey, []core.Title) ([]core.Title, error)
+	}); ok {
+		return source.CollectionSelectionDetails(ctx, key, items)
+	}
+	return items, nil
+}
+
 func (c *reviewCollections) Items(ctx context.Context, u *core.User, key core.RatingKey, offset, limit int) (core.Page, error) {
 	if year, typ, ok := reviewCollectionParts(key); ok {
 		_, items, e := c.review(ctx, u, year, typ)

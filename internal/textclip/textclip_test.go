@@ -21,3 +21,13 @@ func TestBytesKeepsUTF8AndBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestRunesCountsCharacters(t *testing.T) {
+	const text = "a日🙂"
+	if got := Runes(text, 2); got != "a日" {
+		t.Fatalf("Runes(%q, 2) = %q", text, got)
+	}
+	if got := Runes(text, 3); got != text {
+		t.Fatalf("Runes(%q, 3) = %q", text, got)
+	}
+}

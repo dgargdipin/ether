@@ -22,19 +22,32 @@ func TestRepeatDiscoveryDoesNotWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	ep := core.Title{Key: core.EpisodeKey(7, 1, 2), Type: core.TypeEpisode, Title: "Second", ShowTitle: "Series", Season: 1, Episode: 2, Released: x.now.Add(-time.Hour)}
+	x.cat.titles[ep.Key] = ep
 
 	ctx, first := store.WithQueryStats(t.Context())
-	if got := x.s.FilterDiscoveryCurrent(ctx, []core.Title{ep}); len(got) != 1 {
-		t.Fatalf("first browse: %+v", got)
+	if got := x.s.FilterDiscoveryCurrent(ctx, []core.Title{ep}); len(got) != 0 {
+		t.Fatalf("unverified retained browse opened gate: %+v", got)
 	}
 	if first.Writes() == 0 {
 		t.Fatal("first browse recorded no observation")
 	}
 	ctx, again := store.WithQueryStats(t.Context())
-	if got := x.s.FilterDiscoveryCurrent(ctx, []core.Title{ep}); len(got) != 1 {
-		t.Fatalf("repeat browse: %+v", got)
+	if got := x.s.FilterDiscoveryCurrent(ctx, []core.Title{ep}); len(got) != 0 {
+		t.Fatalf("repeat unverified browse: %+v", got)
 	}
 	if n := again.Writes(); n != 0 {
-		t.Fatalf("repeat browse wrote %d times", n)
+		t.Fatalf("repeat unverified browse wrote %d times", n)
+	}
+
+	x.c.Availability.Monitor = false
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, afterVerify := store.WithQueryStats(t.Context())
+	if got := x.s.FilterDiscoveryCurrent(ctx, []core.Title{ep}); len(got) != 1 {
+		t.Fatalf("verified browse: %+v", got)
+	}
+	if n := afterVerify.Writes(); n != 0 {
+		t.Fatalf("repeat verified browse wrote %d times", n)
 	}
 }

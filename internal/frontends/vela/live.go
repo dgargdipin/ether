@@ -129,6 +129,9 @@ func (i *instance) channels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		channel := object{"id": c.ID, "number": c.Number, "name": c.Name, "kind": c.Kind, "artwork": art, "favorite": c.Favorite, "rating": c.Rating}
+		if c.PINRequired {
+			channel["pinRequired"] = true
+		}
 		if c.ArchiveDays > 0 {
 			channel["archiveDays"] = c.ArchiveDays
 		}
@@ -176,11 +179,15 @@ func (i *instance) guide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	channels := []string{}
-	if s := q.Get("channelIds"); s != "" {
-		channels = strings.Split(s, ",")
+	if q.Has("channelIds") {
+		channels = strings.Split(q.Get("channelIds"), ",")
 	}
 	if len(channels) > 100 {
 		problem(w, 400, "request", "too_many_channels")
+		return
+	}
+	if !validLiveGuideChannels(channels) {
+		problem(w, 400, "request", "invalid_request")
 		return
 	}
 	scope, e := i.livePageScope(r, v, token)
@@ -426,17 +433,9 @@ func (i *instance) guideWindow(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "request", "too_many_channels")
 		return
 	}
-	seen := make(map[string]struct{}, len(req.ChannelIDs))
-	for _, id := range req.ChannelIDs {
-		if id == "" {
-			problem(w, 400, "request", "invalid_request")
-			return
-		}
-		if _, dup := seen[id]; dup {
-			problem(w, 400, "request", "invalid_request")
-			return
-		}
-		seen[id] = struct{}{}
+	if !validLiveGuideChannels(req.ChannelIDs) {
+		problem(w, 400, "request", "invalid_request")
+		return
 	}
 
 	ctx := r.Context()
@@ -583,4 +582,15 @@ func (i *instance) liveArtworkCached(r *http.Request, token string, item fronten
 		out = append(out, art)
 	}
 	return out, nil
+}
+
+func validLiveGuideChannels(channels []string) bool {
+	seen := make(map[string]bool, len(channels))
+	for _, id := range channels {
+		if id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
 }

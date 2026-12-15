@@ -110,6 +110,7 @@ func TestParseGolden(t *testing.T) {
 		{"The.Office.S03E04E05.720p.WEB-DL.AAC2.0.H.264-PLAYWEB", expect{title: "The Office", height: 720, source: core.SourceWEBDL, seasons: []int{3}, episodes: []int{4, 5}, group: "PLAYWEB"}},
 		{"Show.Name.S01E02-E04.1080p.WEB-DL.x265-GRP", expect{title: "Show Name", seasons: []int{1}, episodes: []int{2, 3, 4}, height: 1080, codec: "hevc"}},
 		{"Old Show 1x02 Episode Title HDTV XviD-LOL", expect{title: "Old Show", seasons: []int{1}, episodes: []int{2}, source: core.SourceHDTV, codec: "xvid"}},
+		{"Old Show 1x02-2x03 HDTV XviD-LOL", expect{title: "Old Show", seasons: []int{1}, episodes: []int{2}, source: core.SourceHDTV, codec: "xvid"}},
 		{"Some.Show.S02.COMPLETE.720p.BluRay.x264-DEMAND", expect{title: "Some Show", seasons: []int{2}, full: true, height: 720, source: core.SourceBluRay}},
 		{"Some Show Season 3 Complete 1080p WEB-DL DD5.1 H 264-EVO", expect{title: "Some Show", seasons: []int{3}, full: true, height: 1080, source: core.SourceWEBDL, audio: "ac3", channels: "5.1"}},
 		{"Movie.Name.2020.CAM.x264-GRP", expect{title: "Movie Name", year: 2020, source: core.SourceCam}},

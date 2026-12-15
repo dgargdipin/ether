@@ -192,31 +192,30 @@ func BuildPluginEventSchemas(pluginID string, man Manifest, resolve func(raw, fa
 	if len(decls) == 0 {
 		return nil
 	}
-	if resolve == nil {
-		resolve = func(raw, fallback string) string {
-			if strings.TrimSpace(raw) == "" {
-				return fallback
-			}
-			return raw
-		}
-	}
 	out := make([]events.EventSchema, 0, len(decls))
-	for _, pe := range decls {
-		ver := pe.Version
-		if ver <= 0 {
-			ver = 1
-		}
-		out = append(out, events.EventSchema{
-			Type:        events.PluginEventType(pluginID, pe.Key),
-			Version:     ver,
-			Domain:      events.PluginPrefix + pluginID,
-			Label:       resolve(pe.Label, pe.Key),
-			Description: resolve(pe.Description, ""),
-			Owner:       pluginID,
-			Fields:      convertEventFields(pe.Fields, resolve),
-		})
+	for _, decl := range decls {
+		out = append(out, pluginEventSchema(pluginID, decl, resolve))
 	}
 	return out
+}
+
+func pluginEventSchema(pluginID string, decl PublishedEventMeta, resolve func(raw, fallback string) string) events.EventSchema {
+	if resolve == nil {
+		resolve = defaultCopyResolver
+	}
+	version := decl.Version
+	if version <= 0 {
+		version = 1
+	}
+	return events.EventSchema{
+		Type:        events.PluginEventType(pluginID, decl.Key),
+		Version:     version,
+		Domain:      events.PluginPrefix + pluginID,
+		Label:       resolve(decl.Label, decl.Key),
+		Description: resolve(decl.Description, ""),
+		Owner:       pluginID,
+		Fields:      convertEventFields(decl.Fields, resolve),
+	}
 }
 
 // BuildPluginActionSpec builds the flows.ActionSpec for one manifest-declared
@@ -309,22 +308,7 @@ func ValidatePublishEventCall(man Manifest, key string, payload json.RawMessage)
 	if !idRe.MatchString(pid) {
 		pid = "dev.example.plugin"
 	}
-	ver := decl.Version
-	if ver <= 0 {
-		ver = 1
-	}
-	schema := events.EventSchema{
-		Type:        events.PluginEventType(pid, decl.Key),
-		Version:     ver,
-		Domain:      events.PluginPrefix + pid,
-		Label:       decl.Label,
-		Description: decl.Description,
-		Owner:       pid,
-		Fields:      convertEventFields(decl.Fields, nil),
-	}
-	if strings.TrimSpace(schema.Label) == "" {
-		schema.Label = decl.Key
-	}
+	schema := pluginEventSchema(pid, *decl, nil)
 	reg := events.NewRegistry()
 	if err := reg.Register(schema); err != nil {
 		return PublishedEventMeta{}, events.EventSchema{}, &ValidationError{Fields: []FieldError{{

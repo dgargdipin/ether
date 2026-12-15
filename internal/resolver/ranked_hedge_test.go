@@ -110,3 +110,20 @@ func TestRankedValidationJoinsStalledEquivalentLoser(t *testing.T) {
 		t.Fatal("cancelled speculative work was treated as a bad release")
 	}
 }
+
+func TestImmediateCachedHedgePreservesMinimumScore(t *testing.T) {
+	s := New(nil, nil, nil, testCfg(), Options{})
+	t.Cleanup(func() { _ = s.Close() })
+	lead := candidate{rel: core.Release{ID: "lead", Protocol: core.ProtocolTorrent}}
+	backup := lead
+	backup.rel.ID = "backup"
+	backup.rel.InfoHash = hashA
+	s.SetSourceSignals(cachedSet{hashA: true})
+	if !s.immediateCachedHedge(lead, backup, 25) {
+		t.Fatal("equivalent cached backup could not overtake")
+	}
+	backup.belowScore = true
+	if s.immediateCachedHedge(lead, backup, 25) {
+		t.Fatal("below-minimum backup overtook lead")
+	}
+}

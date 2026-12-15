@@ -134,7 +134,8 @@ func (g *Gateway) Close() error {
 }
 
 // Admit opens one exact Reader itself: callers cannot substitute a Reader/source.
-// A nonnil Input is responsibility even on error; SealInput and Reconcile it.
+// A nil Input on denial means nothing was acquired. A nonnil Input is
+// responsibility even on error; SealInput and Reconcile it.
 // Authority expiry must cover Start on the composing host's conservative clock
 // policy. This local comparison does not establish cross-host clock agreement.
 func (g *Gateway) Admit(ctx context.Context, s remotetranscode.Start, grant nodesource.Grant, size int64) (*Input, error) {
@@ -454,7 +455,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// length; failed ranges are retried atomically at the same byte offset.
 	buf := make([]byte, min(length, int64(sourceRangeBytes)))
 	for length > 0 {
-		if ctx.Err() != nil {
+		if guarded.Validate() != nil {
 			return
 		}
 		want := min(int64(len(buf)), length)

@@ -164,7 +164,10 @@ func (s *ssdp) refreshAdvertisements(ctx context.Context) {
 		if list == nil {
 			list = net.InterfaceAddrs
 		}
-		addresses, _ := list()
+		addresses, err := list()
+		if err != nil {
+			return
+		}
 		for _, address := range addresses {
 			ip, _, err := net.ParseCIDR(address.String())
 			if err != nil {
@@ -235,7 +238,7 @@ func (s *ssdp) sendAdvertisement(item advertisement, alive bool) {
 
 // notificationPackets emits one UPnP advertisement per device/service target.
 func notificationPackets(uuid, location string, alive bool) []string {
-	targets := []string{"upnp:rootdevice", "uuid:" + uuid, "urn:schemas-upnp-org:device:MediaServer:1", "urn:schemas-upnp-org:service:ContentDirectory:1", "urn:schemas-upnp-org:service:ConnectionManager:1"}
+	targets := discoveryTypes(uuid)
 	out := make([]string, 0, len(targets))
 	for _, target := range targets {
 		usn := "uuid:" + uuid
@@ -278,7 +281,7 @@ func searchTargets(packet, uuid string) []string {
 	if !strings.EqualFold(man, "ssdp:discover") {
 		return nil
 	}
-	allowed := []string{"upnp:rootdevice", "uuid:" + uuid, "urn:schemas-upnp-org:device:MediaServer:1", "urn:schemas-upnp-org:service:ContentDirectory:1", "urn:schemas-upnp-org:service:ConnectionManager:1"}
+	allowed := discoveryTypes(uuid)
 	if strings.EqualFold(target, "ssdp:all") {
 		return allowed
 	}

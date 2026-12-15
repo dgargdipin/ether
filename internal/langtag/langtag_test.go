@@ -48,6 +48,7 @@ func TestNormalizeCorpus(t *testing.T) {
 		"eng": "en", "EN-us": "en", "en-GB": "en", "pt_BR": "pt-br",
 		"pob": "pt-br", "por": "pt", "por-PT": "pt-pt", "pt-PT": "pt-pt",
 		"zh-TW": "zh-tw", "chi": "zh", "zho-tw": "zh-tw", "fre": "fr",
+		"som":        "so",
 		"zh-Hant-TW": "zh-tw", "zh-Hans": "zh-cn", "zh-Hant": "zh-tw",
 		"zh-Hans-CN": "zh-cn", "zh-Hant-CN": "zh-cn", "zh-Hans-HK": "zh-hk",
 		"pt-Latn-BR": "pt-br", "es-419": "es", "spa": "es", "und": "",
@@ -183,5 +184,18 @@ func TestTrackRoleAndMultiAudioInference(t *testing.T) {
 	inferred := InferMultiAudioLanguages(streams, []string{"en", "fr"})
 	if !slices.Equal(inferred, []string{"", "fr", ""}) {
 		t.Errorf("InferMultiAudioLanguages = %v, want [\"\", \"fr\", \"\"]", inferred)
+	}
+}
+
+func TestForcedSubtitleTitleDistinguishesSignsFromDialogue(t *testing.T) {
+	for title, want := range map[string]bool{
+		"Femme (Signs Songs) (Modified)": true,
+		"Official Signs Songs":           true,
+		"Official Full":                  false,
+		"Full Dialogue, Signs & Songs":   false,
+	} {
+		if got := ForcedSubtitleTitle(title); got != want {
+			t.Errorf("ForcedSubtitleTitle(%q) = %t, want %t", title, got, want)
+		}
 	}
 }

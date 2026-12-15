@@ -29,16 +29,23 @@ type ArrIntegration struct {
 
 // ArrSyncSettings are the live sync, local playback and add defaults for a connection.
 type ArrSyncSettings struct {
-	WebhookBaseURL   string `json:"webhookBaseUrl,omitempty"`
-	ArrPath          string `json:"arrPath,omitempty"`
-	EtherPath        string `json:"etherPath,omitempty"`
-	ArrMountPath     string `json:"arrMountPath,omitempty"`
-	EtherMountPath   string `json:"etherMountPath,omitempty"`
-	RootFolder       string `json:"rootFolder,omitempty"`
-	QualityProfileID int    `json:"qualityProfileId,omitempty"`
-	TagIDs           []int  `json:"tagIds,omitempty"`
-	Monitor          string `json:"monitor,omitempty"`
-	SeasonFolder     bool   `json:"seasonFolder,omitempty"`
+	WebhookBaseURL   string         `json:"webhookBaseUrl,omitempty"`
+	ArrPath          string         `json:"arrPath,omitempty"`
+	EtherPath        string         `json:"etherPath,omitempty"`
+	ArrMountPath     string         `json:"arrMountPath,omitempty"`
+	EtherMountPath   string         `json:"etherMountPath,omitempty"`
+	MountPairs       []ArrMountPair `json:"mountPairs,omitempty"`
+	RootFolder       string         `json:"rootFolder,omitempty"`
+	QualityProfileID int            `json:"qualityProfileId,omitempty"`
+	TagIDs           []int          `json:"tagIds,omitempty"`
+	Monitor          string         `json:"monitor,omitempty"`
+	SeasonFolder     bool           `json:"seasonFolder,omitempty"`
+}
+
+// ArrMountPair maps an Arr link target to a folder on the Ether host.
+type ArrMountPair struct {
+	ArrPath   string `json:"arrPath"`
+	EtherPath string `json:"etherPath"`
 }
 
 func (a *ArrSyncSettings) normalizeTagIDs() {
@@ -60,10 +67,21 @@ func (a *ArrSyncSettings) normalize() error {
 	if (a.ArrPath == "") != (a.EtherPath == "") || (a.EtherPath != "" && !filepath.IsAbs(a.EtherPath)) {
 		return errors.New("Enter both path mapping folders and use an absolute Ether path")
 	}
-	if (a.ArrMountPath == "") != (a.EtherMountPath == "") ||
-		(a.EtherMountPath != "" && (a.EtherPath == "" || !filepath.IsAbs(a.EtherMountPath))) {
-		return errors.New("Enter both mount mapping folders, with an absolute Ether mount path")
+	var mounts []ArrMountPair
+	// Read the legacy pair first. After normalization, only persist the list.
+	for _, pair := range append([]ArrMountPair{{ArrPath: a.ArrMountPath, EtherPath: a.EtherMountPath}}, a.MountPairs...) {
+		pair.ArrPath = strings.TrimSpace(pair.ArrPath)
+		pair.EtherPath = strings.TrimSpace(pair.EtherPath)
+		if pair.ArrPath == "" && pair.EtherPath == "" {
+			continue
+		}
+		if pair.ArrPath == "" || !filepath.IsAbs(pair.EtherPath) {
+			return errors.New("Enter both mount mapping folders, with an absolute Ether mount path")
+		}
+		mounts = append(mounts, pair)
 	}
+	a.MountPairs = mounts
+	a.ArrMountPath, a.EtherMountPath = "", ""
 	if a.Monitor != "" && !slices.Contains([]string{"all", "future", "missing", "existing", "firstSeason", "latestSeason", "none"}, a.Monitor) {
 		return errors.New("Choose a supported Sonarr monitoring option")
 	}

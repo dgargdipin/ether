@@ -126,14 +126,16 @@ func decisionRank(winner string, c CandidateTrace) int {
 		return 1
 	case c.HealthChecked:
 		return 2
-	default:
+	case c.localFile:
 		return 3
+	default:
+		return 4
 	}
 }
 
 func ceilingRejection(reason string) bool {
 	switch reason {
-	case ReasonAboveProfileMaxResolution, ReasonAboveClientMaxResolution, ReasonNeedsVideoTranscode, "dolby vision not allowed for client", "size too large for runtime":
+	case ReasonAboveProfileMaxResolution, ReasonAboveClientMaxResolution, ReasonNeedsVideoTranscode, reasonDolbyVision, reasonHDR, "size too large for runtime":
 		return true
 	default:
 		return false
@@ -181,6 +183,9 @@ func (s *Service) logPlayDecision(ctx context.Context, tr *Trace) {
 			why = reason
 			if c.Route != "" {
 				why = "routing_preference"
+			}
+			if why == "" && strings.Contains(c.CompatibilityReason, localFilePreferred) {
+				why = localFilePreferred
 			}
 			if why == "" && c.AudioUnverified {
 				why = audioUnverifiedReadiness
@@ -285,6 +290,7 @@ func rejectionBucket(c CandidateTrace) string {
 		strings.Contains(r, "mb/min"),
 		strings.Contains(r, "bytes"),
 		strings.Contains(r, "too small"),
+		r == "implausibly small",
 		strings.Contains(r, "too large"):
 		return "size"
 	case strings.Contains(r, "resolution"),
@@ -372,7 +378,8 @@ func (s *Service) logResolveEnd(ctx context.Context, tr *Trace, resolved *core.R
 		attrs = append(attrs, "chosen_ref", logredact.Fingerprint(resolved.Release.ID))
 		for _, c := range tr.Candidates {
 			if c.ReleaseID == resolved.Release.ID {
-				attrs = append(attrs, "chosen_score", c.Score)
+				attrs = append(attrs, "chosen_score", c.Score, "chosen_fetch_ms", c.FetchDuration.Milliseconds(),
+					"chosen_health_ms", c.HealthDuration.Milliseconds(), "chosen_health_checked", c.HealthChecked)
 				break
 			}
 		}
@@ -386,4 +393,24 @@ func (s *Service) logResolveEnd(ctx context.Context, tr *Trace, resolved *core.R
 		attrs = append(attrs, "outcome", "failed")
 	}
 	log.Debug("resolver: resolve end", attrs...)
+}
+
+// rankedFallbackReason uses the order actually offered to validation. Scores
+// displayed in the console do not include every profile or device preference.
+func rankedFallbackReason(higher []candidate, tr *Trace) string {
+	var untried bool
+	for _, c := range higher {
+		ct := tr.Candidates[c.trace]
+		if ct.Rejected {
+			continue
+		}
+		if ct.Attempted {
+			return "Higher-ranked releases did not become ready in time."
+		}
+		untried = true
+	}
+	if untried {
+		return ""
+	}
+	return "Higher-ranked releases did not pass their playback checks."
 }

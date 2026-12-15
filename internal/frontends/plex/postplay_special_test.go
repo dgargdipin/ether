@@ -28,7 +28,24 @@ func TestShowQueueAndUnverifiedNextTimeline(t *testing.T) {
 	}
 	special := core.EpisodeKey(81723, 0, 1)
 	uri := "server://0123456789abcdef0123456789abcdef01234567/com.plexapp.plugins.library/library/metadata/" + show.String()
-	rec := f.request(t, http.MethodPost, "/playQueues?type=video&uri="+urlEsc(uri)+"&key="+episode.String(), map[string]string{"Accept": "application/json"})
+	rec := f.request(t, http.MethodPost, "/playQueues?type=video&uri="+urlEsc(uri), map[string]string{"Accept": "application/json"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("show play: %d %s", rec.Code, rec.Body.String())
+	}
+	want := core.EpisodeKey(81723, 1, 1).String()
+	queueItems, _ := decodeJSON(t, rec)["Metadata"].([]any)
+	if len(queueItems) != 4 || queueItems[0].(map[string]any)["ratingKey"] != want {
+		t.Fatalf("show play should start at S01E01: %v", queueItems)
+	}
+	rec = f.get(t, "/library/metadata/"+show.String()+"/allLeaves?unwatched=1", "Accept", "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unwatched episodes: %d %s", rec.Code, rec.Body.String())
+	}
+	unwatched, _ := decodeJSON(t, rec)["Metadata"].([]any)
+	if len(unwatched) != 4 || unwatched[0].(map[string]any)["ratingKey"] != want {
+		t.Fatalf("show unwatched should begin at S01E01 and omit Specials: %v", unwatched)
+	}
+	rec = f.request(t, http.MethodPost, "/playQueues?type=video&uri="+urlEsc(uri)+"&key="+episode.String(), map[string]string{"Accept": "application/json"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("queue: %d %s", rec.Code, rec.Body.String())
 	}

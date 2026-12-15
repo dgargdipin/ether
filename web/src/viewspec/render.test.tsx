@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
+import conformance from "../../../internal/viewspec/testdata/conformance/plugin.json";
+import { validatePluginSpec } from "./validate";
 import { PluginViewContext, type PluginViewContextValue } from "./context";
 import { ViewSpecPage } from "./Render";
 import { FixtureGallery } from "./fixtures/Gallery";
@@ -107,6 +109,20 @@ describe("ViewSpec renderer", () => {
         values: expect.objectContaining({ region: "us" }),
       }),
     );
+  });
+
+  it("posts the resolved payload from the shared action fixture", () => {
+    const fixture = conformance.deep;
+    const result = validatePluginSpec(fixture.spec);
+    if (!result.ok) throw new Error(result.errors.join("; "));
+    const postAction = vi.fn(async () => null);
+    render(
+      <PluginViewContext.Provider value={fakeContext({ postAction })}>
+        <ViewSpecPage spec={result.spec} data={fixture.action.data} />
+      </PluginViewContext.Provider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Go" }));
+    expect(postAction).toHaveBeenCalledWith(fixture.action.name, fixture.action.payload);
   });
 
   it("opens the drawer frame in the console Drawer", () => {

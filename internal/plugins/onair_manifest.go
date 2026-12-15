@@ -95,11 +95,15 @@ func validateOnAir(m Manifest, add func(string, string)) {
 	}
 }
 func validateSegmentFiles(m Manifest, files map[string][]byte) error {
+	return validateSegmentFilesFrom(m, packageFiles(files))
+}
+
+func validateSegmentFilesFrom(m Manifest, read packageFileReader) error {
 	if m.Ether == nil {
 		return nil
 	}
 	for _, s := range m.Ether.Contributes.OnAirSegments {
-		raw, ok := files[s.File]
+		raw, ok := read(s.File)
 		if !ok {
 			return fmt.Errorf("segment %s: missing scene %s", s.ID, s.File)
 		}

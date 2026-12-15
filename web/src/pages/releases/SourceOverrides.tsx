@@ -12,7 +12,7 @@ import {
   type SourceOverrideInput,
   type SourceOverridePreview,
 } from "../../lib/releases";
-import { TitlePicker } from "./Search";
+import { TitlePicker } from "./TitlePicker";
 
 async function torrentBytes(file: File): Promise<string> {
   if (file.size > 4 * 1024 * 1024) throw new Error(t("The torrent file exceeds 4 MiB."));

@@ -95,10 +95,15 @@ func adminDispatchRequests(collide, draft string) []adminDispatchRequest {
 		r("GET", "/arr-integrations"), r("HEAD", "/arr-integrations/"),
 		r("POST", "/arr-integrations/test", `{}`), r("GET", "/arr-integrations/test"),
 		r("DELETE", "/arr-integrations/missing"),
+		// Local folders: mount roots, read and write routes, and method dispatch.
+		r("GET", "/local-folders"), r("GET", "/local-folders/"),
+		r("GET", "/local-folders/roots"), r("HEAD", "/local-folders/roots"),
+		r("POST", "/local-folders/roots", `{`), r("PATCH", "/local-folders/roots"),
+		r("POST", "/local-folders/roots/nope/edit", `{}`), r("GET", "/local-folders/nope"),
 		// Collection pages are previewed from the originating Home row draft.
 		r("GET", "/pages/collection"), r("GET", "/pages/collection/sources"),
 		r("POST", "/pages/collection/preview", `{}`),
-		r("POST", "/pages/home/rows/preview", `{"device":"tv","collectionPage":true,"row":{"source":{"kind":"collection-cards","params":{"match":"No matching collection"}},"collectionPage":{"rows":[{"source":{"kind":"collection-recent"}}]}}}`),
+		r("POST", "/pages/home/rows/preview", `{"collectionPage":true,"row":{"source":{"kind":"collection-cards","params":{"match":"No matching collection"}},"collectionPage":{"rows":[{"source":{"kind":"collection-recent"}}]}}}`),
 
 		// Flows: reserved first segments, per-path 405 with Allow, flow IDs.
 		r("GET", "/flows"), r("GET", "/flows/"), r("HEAD", "/flows"), r("DELETE", "/flows"),
@@ -257,9 +262,8 @@ func adminDispatchRecord(req adminDispatchRequest, w *httptest.ResponseRecorder)
 }
 
 // TestAdminDispatchGolden pins how the assembled console handler answers the
-// fixtures above. testdata/admin_dispatch.golden was written by this test
-// with ETHER_UPDATE_ADMIN_DISPATCH=1 on the tree before the hand-written
-// dispatchers moved to route.Switch; the conversion must leave it unchanged.
+// fixtures above. Run with ETHER_UPDATE_ADMIN_DISPATCH=1 to regenerate the
+// fixture and review the diff for deliberate dispatch changes.
 func TestAdminDispatchGolden(t *testing.T) {
 	a := setupTestAppOwnerWith(t, Options{fixtureDisablePluginScheduler: true})
 	collide, draft := adminDispatchSetup(t, a)

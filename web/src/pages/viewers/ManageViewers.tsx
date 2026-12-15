@@ -1,6 +1,6 @@
 import { copyText } from "../../components/CopyButton";
 import { t, tx } from "../../i18n";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Button, Input, Label, toast } from "@braedonsaunders/appkit-ui";
 import { Copy, KeyRound, Link2, MessageSquareText, MonitorSmartphone } from "lucide-react";
 import { useAppOptional } from "../../app-context";
@@ -84,6 +84,7 @@ export function AddViewerDrawer({
   onOpenPlexImport?: () => void;
 }) {
   const plexConnected = useAppOptional()?.boot.plexEnabled !== false;
+  const formId = useId();
   const [step, setStep] = useState(1);
   const [name, setName] = useState("");
   const [method, setMethod] = useState<Method>("local");
@@ -91,6 +92,7 @@ export function AddViewerDrawer({
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [link, setLink] = useState("");
+  const inviteKeys = useRef(new Map<string, string>());
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [frontends, setFrontends] = useState<FrontendInfo[]>([]);
@@ -126,6 +128,7 @@ export function AddViewerDrawer({
     setPassword("");
     setConfirmPassword("");
     setLink("");
+    inviteKeys.current.clear();
     setError("");
     onClose();
   }
@@ -157,8 +160,16 @@ export function AddViewerDrawer({
         });
         toast.success(t("Viewer added"));
       } else {
+        let key = inviteKeys.current.get(name);
+        if (key === undefined) {
+          key = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+            byte.toString(16).padStart(2, "0"),
+          ).join("");
+          inviteKeys.current.set(name, key);
+        }
         const result = await apiFetch<{ url: string }>("/users/invite", {
           method: "POST",
+          headers: { "Idempotency-Key": key },
           body: JSON.stringify({ display: name }),
         });
         setLink(new URL(result.url, window.location.origin).href);
@@ -251,8 +262,48 @@ export function AddViewerDrawer({
   const passwordMismatch = confirmPassword !== "" && password !== confirmPassword;
 
   return (
-    <Drawer open={open} onClose={close} title={t("Add viewer")} size="lg">
-      <form className="space-y-5" onSubmit={create}>
+    <Drawer
+      open={open}
+      onClose={close}
+      title={t("Add viewer")}
+      size="lg"
+      footer={
+        step === 3 ? (
+          <Button type="button" onClick={close}>
+            {t("Done")}
+          </Button>
+        ) : (
+          <>
+            {step === 2 && (
+              <Button type="button" variant="ghost" onClick={() => setStep(1)}>
+                {t("Back")}
+              </Button>
+            )}
+            <Button type="button" variant="ghost" onClick={close}>
+              {t("Cancel")}
+            </Button>
+            <Button
+              type="submit"
+              form={formId}
+              disabled={
+                busy ||
+                (step === 2 &&
+                  method === "local" &&
+                  (passwordTooShort || !password || password !== confirmPassword)) ||
+                (step === 1 && !name.trim())
+              }
+            >
+              {step === 1 || method === "plex"
+                ? t("Continue")
+                : method === "local"
+                  ? t("Create viewer")
+                  : t("Create invite")}
+            </Button>
+          </>
+        )
+      }
+    >
+      <form id={formId} className="space-y-5" onSubmit={create}>
         <p className="text-xs font-medium text-fg-muted">{t("Step {step} of 3", { step })}</p>
         {step === 1 ? (
           <div>
@@ -454,34 +505,6 @@ export function AddViewerDrawer({
             {error}
           </p>
         ) : null}
-        <div className="flex justify-end gap-2">
-          {step === 2 ? (
-            <Button type="button" variant="ghost" onClick={() => setStep(1)}>
-              {t("Back")}
-            </Button>
-          ) : null}
-          <Button type="button" variant="ghost" onClick={close}>
-            {step === 3 ? t("Done") : t("Cancel")}
-          </Button>
-          {step < 3 ? (
-            <Button
-              type="submit"
-              disabled={
-                busy ||
-                (step === 2 &&
-                  method === "local" &&
-                  (passwordTooShort || !password || password !== confirmPassword)) ||
-                (step === 1 && !name.trim())
-              }
-            >
-              {step === 1 || method === "plex"
-                ? t("Continue")
-                : method === "local"
-                  ? t("Create viewer")
-                  : t("Create invite")}
-            </Button>
-          ) : null}
-        </div>
       </form>
     </Drawer>
   );

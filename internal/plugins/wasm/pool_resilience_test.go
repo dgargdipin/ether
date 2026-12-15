@@ -236,6 +236,50 @@ func TestBackgroundJobWaitingOnBusyDoesNotHoldPoolInstance(t *testing.T) {
 	}
 }
 
+func TestCancelledChangesCallDoesNotReportPoolExhaustion(t *testing.T) {
+	t.Parallel()
+	var logs lockedBuffer
+	p := &Plugin{
+		id:   "music-plugin",
+		eng:  &Engine{logger: slog.New(slog.NewTextHandler(&logs, nil))},
+		lim:  Limits{PoolSize: 4, Deadline: time.Second},
+		caps: caps{Handle: true},
+	}
+	p.lim.normalize()
+	p.initPools(func(context.Context) (instance, error) {
+		t.Fatal("the pool should reuse its idle instance")
+		return nil, nil
+	}, nil)
+	defer p.Close()
+
+	in := &fakeInstance{handleFn: func(context.Context, *callState, []byte) ([]byte, *Error) {
+		return []byte(`{"status":200}`), nil
+	}}
+	p.svc.live = 1
+	p.svc.idle = append(p.svc.idle, in)
+	for range cap(p.jobSlots) {
+		p.jobSlots <- struct{}{}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := Request{Method: "POST", Path: "/ether/v1/kinds/music/changes"}
+	if _, err := p.Call(ctx, req); !errors.Is(err, ErrPoolBusy) {
+		t.Fatalf("cancelled changes call got %v, want ErrPoolBusy", err)
+	}
+	if snap := p.PoolStats(); snap.Idle != 1 || snap.InUse != 0 || snap.Exhaustions != 0 {
+		t.Fatalf("pool after cancelled changes call: %+v", snap)
+	}
+	if strings.Contains(logs.String(), "plugin instance pool exhausted") {
+		t.Fatalf("cancelled changes call logged pool exhaustion: %s", logs.String())
+	}
+
+	<-p.jobSlots
+	if resp, err := p.Call(t.Context(), req); err != nil || resp.Status != 200 {
+		t.Fatalf("changes call with lane available: resp=%+v err=%v", resp, err)
+	}
+}
+
 func TestPoolExhaustionLogsHoldingRoutesAndUpdatesStats(t *testing.T) {
 	t.Parallel()
 	var logs lockedBuffer
@@ -297,7 +341,8 @@ func TestPoolExhaustionLogsHoldingRoutesAndUpdatesStats(t *testing.T) {
 	logOut := logs.String()
 	if !strings.Contains(logOut, "plugin instance pool exhausted") ||
 		!strings.Contains(logOut, "/ether/v1/kinds/music/resolve") ||
-		!strings.Contains(logOut, "/ether/v1/kinds/music/expand") {
+		!strings.Contains(logOut, "/ether/v1/kinds/music/expand") ||
+		!strings.Contains(logOut, "in_use=1 idle=0") {
 		t.Fatalf("exhaustion log missing expected route details:\n%s", logOut)
 	}
 

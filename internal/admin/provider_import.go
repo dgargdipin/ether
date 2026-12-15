@@ -163,6 +163,31 @@ func providerImportAccounts(c config.Config) map[importedAccount]bool {
 	return accounts
 }
 
+// Usenet imports arrive in source priority order. Allocate one local
+// priority per source tier so accounts at the same level stay together.
+type usenetImportTiers struct {
+	next     int
+	assigned map[int]int
+}
+
+func newUsenetImportTiers(saved []config.UsenetProvider) usenetImportTiers {
+	tiers := usenetImportTiers{assigned: make(map[int]int)}
+	for _, p := range saved {
+		tiers.next = max(tiers.next, p.Priority+1)
+	}
+	return tiers
+}
+
+func (t *usenetImportTiers) priority(source int) int {
+	if priority, ok := t.assigned[source]; ok {
+		return priority
+	}
+	priority := t.next
+	t.assigned[source] = priority
+	t.next++
+	return priority
+}
+
 func (p importProvider) preview(index int, duplicate, present bool) providerImportRow {
 	out := providerImportRow{
 		Index: index, Priority: p.priority(), Duplicate: duplicate, Present: present, Problem: p.problem,
@@ -245,12 +270,18 @@ func (h *Handler) handleProviderImportPreview(w http.ResponseWriter, r *http.Req
 			}
 			return cmp.Compare(a.priority(), b.priority())
 		})
-		saved := providerImportAccounts(h.deps.Config.Read())
+		snapshot := h.deps.Config.Read()
+		saved := providerImportAccounts(snapshot)
+		tiers := newUsenetImportTiers(snapshot.Usenet.Providers)
 		seen := make(map[importedAccount]bool, len(rows))
 		preview := make([]providerImportRow, 0, len(rows))
 		for i, row := range rows {
 			key := row.account()
-			preview = append(preview, row.preview(i, seen[key] || saved[key], saved[key]))
+			item := row.preview(i, seen[key] || saved[key], saved[key])
+			if row.usenet != nil && row.problem == "" && !item.Duplicate {
+				item.Priority = tiers.priority(row.priority())
+			}
+			preview = append(preview, item)
 			if row.problem == "" {
 				seen[key] = true
 			}
@@ -459,12 +490,10 @@ func (h *Handler) saveImportedProviders(rows []importProvider, results []provide
 	err := h.persistConfig(func(c *config.Config) error {
 		copy(outcomes, results)
 		seen := providerImportAccounts(*c)
-		nextDebrid, nextUsenet := 0, 0
+		nextDebrid := 0
+		usenetTiers := newUsenetImportTiers(c.Usenet.Providers)
 		for _, p := range c.Debrid.Providers {
 			nextDebrid = max(nextDebrid, p.Priority+1)
-		}
-		for _, p := range c.Usenet.Providers {
-			nextUsenet = max(nextUsenet, p.Priority+1)
 		}
 		changed := false
 		for i := range outcomes {
@@ -485,9 +514,8 @@ func (h *Handler) saveImportedProviders(rows []importProvider, results []provide
 				nextDebrid++
 			} else {
 				u := *row.usenet
-				u.ID, u.Priority = result.ID, nextUsenet
+				u.ID, u.Priority = result.ID, usenetTiers.priority(u.Priority)
 				c.Usenet.Providers = append(c.Usenet.Providers, u)
-				nextUsenet++
 			}
 			seen[key], changed, result.Status = true, true, "added"
 		}

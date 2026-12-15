@@ -60,20 +60,16 @@ export function ViewerCatalogRules({ id, region }: { id: number; region: string 
     }
   };
   return (
-    <SettingsSection
-      title={t("Catalogue rules")}
-      description={t(
-        "Choose which catalogue rules this viewer uses. Parental controls always apply.",
-      )}
-    >
+    <SettingsSection>
       {data.policy.broken ? (
-        <p role="alert" className="text-sm text-danger">
+        <p role="alert" className="px-5 pt-4 text-sm text-danger">
           {t(
             "Some saved rules could not be read. Titles stay hidden until you edit or remove the rules and save.",
           )}
         </p>
       ) : null}
       <SettingsRow
+        setting="viewer-catalogue-rules"
         title={t("Catalogue rules")}
         control={
           <Button variant="outline" onClick={() => setOpen(true)}>
@@ -108,10 +104,8 @@ export function ViewerCatalogRules({ id, region }: { id: number; region: string 
           </div>
         }
       >
-        <p className="mb-4 text-sm text-fg-muted">
-          {t("Choose which catalogue rules this viewer uses. Parental controls always apply.")}
-        </p>
         <SettingsRow
+          setting="viewer-catalogue-rules-mode"
           title={t("Catalogue rules")}
           control={
             <Select

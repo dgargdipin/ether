@@ -259,7 +259,7 @@ func TestVelaWordmarkUploadAndPublicServing(t *testing.T) {
 		t.Fatalf("branded manifest: %#v", manDoc1)
 	}
 	installer := httptest.NewRecorder()
-	handler.ServeHTTP(installer, httptest.NewRequest(http.MethodGet, "/vela/install", nil))
+	handler.ServeHTTP(installer, httptest.NewRequest(http.MethodGet, "/vela/install/", nil))
 	if !strings.Contains(installer.Body.String(), "<title>Install Vela</title>") {
 		t.Fatalf("nested installer should not be rewritten: %s", installer.Body.String())
 	}

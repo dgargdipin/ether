@@ -1,3 +1,4 @@
+import { Drawer } from "../../../components/Drawer";
 import {
   Badge,
   Button,
@@ -7,7 +8,7 @@ import {
   Switch,
   toast,
 } from "@braedonsaunders/appkit-ui";
-import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
+import { AlertTriangle, ChevronRight, RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ErrorPanel } from "../../../components/feedback";
@@ -165,7 +166,7 @@ function PlexFriendsStatusRow({
   onSyncFriends: () => void;
   syncingFriends: boolean;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [showFriends, setShowFriends] = useState(false);
   const [filter, setFilter] = useState<"all" | "issues" | "synced">("all");
   const [query, setQuery] = useState("");
 
@@ -236,20 +237,23 @@ function PlexFriendsStatusRow({
                 type="button"
                 variant="outline"
                 size="sm"
-                aria-expanded={expanded}
-                onClick={() => setExpanded((v) => !v)}
+                aria-haspopup="dialog"
+                onClick={() => setShowFriends(true)}
               >
-                {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                {expanded
-                  ? t("Hide friends")
-                  : t("Show friends ({count})", { count: friends.length })}
+                <ChevronRight size={14} />
+                {t("Show friends ({count})", { count: friends.length })}
               </Button>
             ) : null}
           </div>
         }
       />
-      {expanded && friends.length > 0 ? (
-        <div className="border-t border-border bg-surface/40 px-5 py-3 space-y-2.5">
+      <Drawer
+        open={showFriends && friends.length > 0}
+        onClose={() => setShowFriends(false)}
+        title={t("Plex friends' watchlists")}
+        size="lg"
+      >
+        <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Input
               aria-label={t("Filter Plex friends")}
@@ -297,7 +301,7 @@ function PlexFriendsStatusRow({
             )}
           </div>
         </div>
-      ) : null}
+      </Drawer>
     </div>
   );
 }
@@ -360,14 +364,6 @@ export function WatchlistAlerts() {
   );
   return (
     <>
-      <SettingsSection
-        title={t("On Home")}
-        description={t(
-          "A streamable watchlist title shows on their Home. A release date alone is not enough.",
-        )}
-      >
-        {null}
-      </SettingsSection>
       <SettingsSection title={t("Sources")}>
         <SettingsRow
           title={
@@ -375,7 +371,7 @@ export function WatchlistAlerts() {
               {t("Watchlist monitoring")}
             </label>
           }
-          description={t("Check viewers' watchlists for titles that have become available.")}
+
           control={
             <Switch
               id="watchlist-enabled"
@@ -473,7 +469,7 @@ export function WatchlistAlerts() {
               {t("Check every")}
             </label>
           }
-          description={t("Minimum time between checks of the same watchlist.")}
+
           control={
             <span className="flex items-center gap-2">
               <NumberInput

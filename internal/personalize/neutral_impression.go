@@ -23,7 +23,7 @@ func (e *Engine) RecordNeutralImpression(user *core.User, imp core.NeutralImpres
 	for i, key := range imp.Items {
 		hub.Items[i].Key = key
 	}
-	e.rankerRecordServeNeutral(user, entry.hc, []core.Hub{hub}, entry.at, map[string]string{imp.RowID: imp.Kind}, imp.Rank)
+	e.rankerRecordServeNeutral(user, entry.hc, []core.Hub{hub}, entry.observationTime(), entry.app, map[string]string{imp.RowID: imp.Kind}, imp.Rank)
 }
 
 // RecordDeliveredRows records one native response that has already passed

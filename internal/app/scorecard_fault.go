@@ -80,45 +80,58 @@ func scorecardTelemetry(a *App) hoststat.Telemetry {
 	return hoststat.Collect("/proc", "/dev", os.Getpid(), sessions, transcodes)
 }
 
-func scorecardSignal(mode string) (int, error) {
+func scorecardSignal(mode string) (int, time.Time, error) {
 	tree, err := hoststat.ProcessTree("/proc", os.Getpid())
 	if err != nil {
-		return 0, err
+		return 0, time.Time{}, err
 	}
 	pids := tree.FFmpegPIDs
 	if mode == "guardian" {
 		pids = tree.GuardianPIDs
 	}
 	signaled := 0
+	at := time.Now()
 	for _, pid := range pids {
 		if pid <= 1 || pid == os.Getpid() {
 			continue
 		}
-		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			return signaled, err
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				continue
+			}
+			return signaled, at, err
 		}
 		signaled++
 	}
-	return signaled, nil
+	return signaled, at, nil
 }
 
-func scorecardStallDB(db *sql.DB, d time.Duration) error {
+type scorecardFaultResult struct {
+	OK       bool      `json:"ok"`
+	Signaled int       `json:"signaled"`
+	At       time.Time `json:"at"`
+	End      time.Time `json:"end,omitzero"`
+}
+
+func scorecardStallDB(db *sql.DB, d time.Duration) (scorecardFaultResult, error) {
+	var result scorecardFaultResult
 	if db == nil {
-		return errors.New("no database")
+		return result, errors.New("no database")
 	}
 	if d <= 0 || d > 15*time.Second {
-		return errors.New("db stall duration out of range")
+		return result, errors.New("db stall duration out of range")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), d+20*time.Second)
 	defer cancel()
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return result, err
 	}
 	defer conn.Close()
 	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return err
+		return result, err
 	}
+	result.At = time.Now()
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
@@ -126,7 +139,8 @@ func scorecardStallDB(db *sql.DB, d time.Duration) error {
 	case <-timer.C:
 	}
 	_, err = conn.ExecContext(context.Background(), "ROLLBACK")
-	return err
+	result.End = time.Now()
+	return result, err
 }
 
 // scorecardControl serves loopback soak telemetry and fault injection.
@@ -161,28 +175,31 @@ func scorecardControl(a *App, w http.ResponseWriter, r *http.Request) bool {
 			http.Error(w, "bad fault", http.StatusBadRequest)
 			return true
 		}
-		signaled, err := applyScorecardFault(a, body.Action, body.DelayMS, body.DurationMS)
+		result, err := applyScorecardFault(a, body.Action, body.DelayMS, body.DurationMS)
 		if err != nil {
 			http.Error(w, "fault rejected", http.StatusConflict)
 			return true
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "signaled": signaled})
+		result.OK = true
+		_ = json.NewEncoder(w).Encode(result)
 		return true
 	default:
 		return false
 	}
 }
 
-func applyScorecardFault(a *App, action string, delayMS, durationMS int) (int, error) {
+func applyScorecardFault(a *App, action string, delayMS, durationMS int) (scorecardFaultResult, error) {
+	var result scorecardFaultResult
 	if delayMS < 0 || delayMS > 2000 || durationMS < 0 || durationMS > 120000 {
-		return 0, errors.New("fault timing out of range")
+		return result, errors.New("fault timing out of range")
 	}
 	hold := time.Duration(durationMS) * time.Millisecond
 	switch action {
 	case "clear":
 		scorecardFaultClear()
-		return 0, nil
+		result.At = time.Now()
+		return result, nil
 	case "source_outage", "slow_upstream":
 		if hold <= 0 {
 			hold = 30 * time.Second
@@ -195,19 +212,25 @@ func applyScorecardFault(a *App, action string, delayMS, durationMS int) (int, e
 			scorecardFaults.mode = "slow"
 			scorecardFaults.delay = time.Duration(delayMS) * time.Millisecond
 		}
-		scorecardFaults.until = time.Now().Add(hold)
+		result.At = time.Now()
+		result.End = result.At.Add(hold)
+		scorecardFaults.until = result.End
 		scorecardFaults.mu.Unlock()
-		return 0, nil
-	case "encoder_crash":
-		return scorecardSignal("ffmpeg")
-	case "encoder_kill":
-		return scorecardSignal("guardian")
+		return result, nil
+	case "encoder_crash", "encoder_kill":
+		mode := "ffmpeg"
+		if action == "encoder_kill" {
+			mode = "guardian"
+		}
+		var err error
+		result.Signaled, result.At, err = scorecardSignal(mode)
+		return result, err
 	case "db_stall":
 		if a == nil {
-			return 0, errors.New("no database")
+			return result, errors.New("no database")
 		}
-		return 0, scorecardStallDB(a.db, hold)
+		return scorecardStallDB(a.db, hold)
 	default:
-		return 0, errors.New("unknown fault")
+		return result, errors.New("unknown fault")
 	}
 }

@@ -6,143 +6,215 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
-func rankedMetadata(items []model.Metadata) { rankedMetadataOffset(items, 0) }
-func rankedMetadataOffset(items []model.Metadata, offset int) {
-	for n := range items {
-		m := &items[n]
-		if m.Type != "movie" && m.Type != "show" {
-			continue
-		}
-		q := url.Values{"ranked": {strconv.Itoa(offset + n + 1)}, "rv": {m.Thumb}}
-		portrait := "/library/metadata/" + m.RatingKey + "/thumb?" + q.Encode()
-		q.Set("rankshape", "wide")
-		wide := "/library/metadata/" + m.RatingKey + "/thumb?" + q.Encode()
-		m.Thumb = portrait
-		images := make([]model.Image, 0, len(m.Image)+2)
-		for _, img := range m.Image {
-			if img.Type != "coverPoster" && img.Type != "coverArt" {
-				images = append(images, img)
-			}
-		}
-		images = append(images, model.Image{Type: "coverPoster", URL: portrait}, model.Image{Type: "coverArt", URL: wide})
-		m.Image = images
+// Carry the row's rank presentation when Plex refreshes a hub by its item links.
+const rankedShelfParam = "etherRanked"
+
+func shelfRanked(query url.Values, sourceRanked bool) bool {
+	switch query.Get(rankedShelfParam) {
+	case "0":
+		return false
+	case "1":
+		return true
+	default:
+		return sourceRanked
 	}
 }
 
-func (s *Server) serveRankedArtwork(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, width int) {
-	if width < 0 || width > 4000 {
-		writeHTTPError(w, 404)
-		return
+func markRankedShelf(h *model.Hub, wide bool) {
+	h.Key = shelfPresentationURL(h.Key, rankedShelfParam)
+	h.HubKey = shelfPresentationURL(h.HubKey, rankedShelfParam)
+	if wide {
+		markWideShelf(h)
 	}
-	if width == 0 {
-		width = photoCanvasWidth(r, false)
-		if width == 0 {
-			width = unsizedImageWidth(r, "poster", 500)
+}
+
+// Apple TV can use a typed coverArt image for an explicitly wide hub.
+func rankedCoverArt(pr *Request) bool {
+	if pr == nil || !supportsCoverArtDisplayImage(pr) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(pr.Product)) {
+	case "plex for apple tv":
+		return true
+	case "", "plex":
+		return strings.EqualFold(strings.TrimSpace(pr.Platform), "tvOS")
+	}
+	return false
+}
+
+// Plex Web's hero cards read art. Its shelves use thumb and its metadata
+// normalization drops typed coverArt images.
+func rankedHeroArt(pr *Request) bool {
+	return pr != nil && (strings.EqualFold(strings.TrimSpace(pr.Product), "Plex Web") || rankedCoverArt(pr))
+}
+
+func rankedMetadataOffset(pr *Request, items []model.Metadata, offset int, wide bool) bool {
+	if offset < 0 || offset >= frontend.RankedRowSize || len(items) == 0 || len(items) > frontend.RankedRowSize-offset {
+		return false
+	}
+	for _, m := range items {
+		if (m.Type != "movie" && m.Type != "show") || m.RatingKey == "" {
+			return false
 		}
 	}
+
+	wide = wide && rankedHeroArt(pr)
+	coverArt := wide && rankedCoverArt(pr)
+	for n := range items {
+		m := &items[n]
+		q := url.Values{"ranked": {strconv.Itoa(offset + n + 1)}, "rv": {heroPosterURL(*m)}}
+		portrait := "/library/metadata/" + m.RatingKey + "/thumb?" + q.Encode()
+		m.Thumb = portrait
+		images := make([]model.Image, 0, len(m.Image)+2)
+		for _, img := range m.Image {
+			if img.Type != "coverPoster" && (!coverArt || img.Type != "coverArt") {
+				images = append(images, img)
+			}
+		}
+		m.Image = append(images, model.Image{Type: "coverPoster", URL: portrait})
+		if wide {
+			q.Set("rankshape", "wide")
+			landscape := "/library/metadata/" + m.RatingKey + "/art?" + q.Encode()
+			m.Art = landscape
+			m.Image = setCardImage(m.Image, model.Image{Type: "background", URL: landscape, Alt: m.Title})
+			if coverArt {
+				m.Image = append(m.Image, model.Image{Type: "coverArt", URL: landscape})
+			}
+		}
+	}
+	return true
+}
+
+func plainRankedArtwork(pr *Request) bool {
+	return pr != nil && frontend.InfuseJellyfin(pr.Product)
+}
+
+// A valid ranked request can fall back to ordinary authorized artwork.
+func (s *Server) serveRankedArtwork(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, requestedWidth int, wide bool) bool {
 	rank, err := strconv.Atoi(r.URL.Query().Get("ranked"))
 	shape := r.URL.Query().Get("rankshape")
-	if err != nil || rank < 1 || rank > 10 || (shape != "" && shape != "wide") || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindShow) {
+	if err != nil || rank < 1 || rank > frontend.RankedRowSize || (shape != "" && shape != "wide") || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindShow) {
 		writeHTTPError(w, 404)
-		return
+		return true
+	}
+	if requestedWidth > 4000 {
+		writeHTTPError(w, 404)
+		return true
+	}
+	width := min(4000, photoCanvasWidth(r, wide))
+	if width == 0 && !wide {
+		width = unsizedImageWidth(r, "poster", 500)
 	}
 	art := s.getHost().Artwork
-	if art == nil {
-		writeHTTPError(w, 404)
-		return
+	discovery := s.discovery()
+	if art == nil || discovery == nil || discovery.Overlays == nil {
+		return false
 	}
-	r = r.WithContext(kitimages.TrackCachePolicy(r.Context()))
+	overlays := discovery.Overlays
 	pr := FromContext(r.Context())
 	req := frontend.ArtworkRequest{Viewer: pr.User, Item: key, Device: frontend.Device{Language: pr.Language, Product: pr.Product, Platform: pr.Platform}}
 	images, complete, err := art.List(r.Context(), req)
 	if err != nil || !complete {
 		// Upcoming titles use collection authorization instead of the
 		// released-title artwork list, including canonical Home image URLs.
-		if s.serveRankedPlaceholder(w, r, key, rank, shape == "wide", width) {
-			return
-		}
-		writeHTTPError(w, 404)
-		return
+		return s.serveRankedPlaceholder(w, r, key, overlays, rank, wide, width)
 	}
 	// Wide cards use the authorized backdrop, never a stretched poster. A
-	// missing or unavailable backdrop falls back to the portrait rank variant.
-	if shape == "wide" {
-		if discovery := s.discovery(); discovery != nil && discovery.Overlays != nil {
-			for _, img := range images {
-				if img.Kind != frontend.ImageBackdrop {
-					continue
-				}
-				data, _, err := art.Read(r.Context(), req, img, frontend.ArtworkTransform{Width: max(960, photoCanvasWidth(r, true))})
-				if err != nil || !rankedBackdrop(data) {
-					continue
-				}
-				data, ct, err := discovery.Overlays.Ranked(r.Context(), data, rank, true, photoCanvasWidth(r, true))
-				if err == nil && s.writeRankedImage(w, r, data, ct) {
-					return
-				}
+	// missing or unavailable backdrop uses the shared poster-based wide composite.
+	if wide {
+		for _, img := range images {
+			if img.Kind != frontend.ImageBackdrop {
+				continue
+			}
+			data, _, err := art.Read(r.Context(), req, img, frontend.ArtworkTransform{Width: kitimages.PosterWidthBucket(max(960, width))})
+			if err != nil || !rankedBackdrop(data) {
+				continue
+			}
+			data, ct, err := overlays.Ranked(r.Context(), data, rank, true, width)
+			if err == nil && s.writeRankedImage(w, r, data, ct) {
+				return true
 			}
 		}
+	}
+	source := frontend.ArtworkTransform{}
+	if width > 500 {
+		source = frontend.ArtworkTransform{Width: kitimages.PosterWidthBucket(width), Fit: true}
 	}
 	for _, img := range images {
 		if img.Kind != frontend.ImagePoster {
 			continue
 		}
-		data, ct, err := art.Read(r.Context(), req, frontend.RankedArtwork(img, rank, false), frontend.ArtworkTransform{Width: width})
+		data, _, err := art.Read(r.Context(), req, img, source)
+		if err != nil {
+			continue
+		}
+		data, ct, err := rankPlexPoster(r, overlays, data, rank, wide, width)
 		if err == nil && len(data) > 0 && s.writeRankedImage(w, r, data, ct) {
-			return
+			return true
 		}
 	}
 
-	writeHTTPError(w, 404)
+	return false
+}
+
+func rankPlexPoster(r *http.Request, overlays frontend.DiscoveryOverlays, poster []byte, rank int, wide bool, width int) ([]byte, string, error) {
+	if wide {
+		return overlays.Ranked(r.Context(), poster, rank, true, width)
+	}
+	return overlays.RankedPoster(r.Context(), poster, rank, width)
 }
 
 const rankedNoCoverArtDisplayImageQuirk = "plex-no-coverart-display-image"
 
-// rankedDisplayImageMeta returns Meta.DisplayImage requesting wide "coverArt"
-// cards for clients that read server-supplied Image[type="coverArt"] entries
-// (such as Plex for iOS and Apple TV). Plex Web and desktop/HTML clients built
-// on Plex's web-client bundle overwrite server Image arrays during metadata
-// normalization and leave only coverPoster, so requesting coverArt causes them
-// to draw blank 16:9 cards; omitting Meta.DisplayImage lets them draw portrait
-// cards using thumb (the ranked portrait composite).
-func rankedDisplayImageMeta(pr *Request, mediaType string) *model.Meta {
-	if pr != nil && frontend.HasQuirk(pr.Product, pr.Platform, pr.Device, pr.Model, pr.Version, rankedNoCoverArtDisplayImageQuirk) {
-		return nil
-	}
-	return &model.Meta{DisplayImage: []model.DisplayImage{{Type: mediaType, ImageType: "coverArt"}}}
+func supportsCoverArtDisplayImage(pr *Request) bool {
+	return pr == nil || !frontend.HasQuirk(pr.Product, pr.Platform, pr.Device, pr.Model, pr.Version, rankedNoCoverArtDisplayImageQuirk)
 }
 
-func paintRankedCollection(pr *Request, mc *model.MediaContainer, offset int) {
-	if offset >= 10 {
+// Only request coverArt when the row includes a supported landscape variant.
+func rankedDisplayImageMeta(pr *Request, items []model.Metadata, wide bool) *model.Meta {
+	if !wide || !rankedCoverArt(pr) {
+		return nil
+	}
+	meta := &model.Meta{}
+	seen := map[string]bool{}
+	for _, item := range items {
+		if !seen[item.Type] {
+			seen[item.Type] = true
+			meta.DisplayImage = append(meta.DisplayImage, model.DisplayImage{Type: item.Type, ImageType: "coverArt"})
+		}
+	}
+	return meta
+}
+
+func paintRankedCollection(pr *Request, mc *model.MediaContainer, offset int, wide bool) {
+	if offset >= frontend.RankedRowSize {
 		mc.Metadata = nil
 	} else {
-		mc.Metadata = mc.Metadata[:min(len(mc.Metadata), 10-offset)]
+		mc.Metadata = mc.Metadata[:min(len(mc.Metadata), frontend.RankedRowSize-offset)]
 	}
-	rankedMetadataOffset(mc.Metadata, offset)
-	total := 10
+	if !plainRankedArtwork(pr) && rankedMetadataOffset(pr, mc.Metadata, offset, wide) {
+		mc.Meta = rankedDisplayImageMeta(pr, mc.Metadata, wide)
+	}
+	total := frontend.RankedRowSize
 	if mc.TotalSize != nil {
 		total = min(total, *mc.TotalSize)
 	}
 	mc.Size = len(mc.Metadata)
 	mc.SetPage(min(offset, total), total)
-	typ := "movie"
-	if len(mc.Metadata) > 0 {
-		typ = mc.Metadata[0].Type
-	}
-	mc.Meta = rankedDisplayImageMeta(pr, typ)
 }
 
 // serveRankedPlaceholder preserves the existing upcoming-collection artwork
 // flow. rv contributes only an optional collection proof, never a fetch URL.
 // Home uses canonical URLs: resolve those through the same bounded, viewer-
 // authorized membership lookup as ordinary artwork.
-func (s *Server) serveRankedPlaceholder(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, rank int, wide bool, width int) bool {
+func (s *Server) serveRankedPlaceholder(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, overlays frontend.DiscoveryOverlays, rank int, wide bool, width int) bool {
 	original, err := url.Parse(r.URL.Query().Get("rv"))
 	if err != nil {
 		return false
@@ -152,14 +224,10 @@ func (s *Server) serveRankedPlaceholder(w http.ResponseWriter, r *http.Request, 
 	if err != nil || title == nil {
 		return false
 	}
-	discovery := s.discovery()
-	if discovery == nil || discovery.Overlays == nil {
-		return false
-	}
 	if wide && title.BackdropPath != "" && s.svc().images != nil {
-		img, err := s.svc().images.Get(r.Context(), s.svc().imageURL(title.BackdropPath, tmdbSize(max(1280, photoCanvasWidth(r, true)))), s.now())
+		img, err := s.svc().images.Get(r.Context(), s.svc().imageURL(title.BackdropPath, tmdbSize(max(1280, width))), s.now())
 		if err == nil && rankedBackdrop(img.Data) {
-			data, ct, err := discovery.Overlays.Ranked(r.Context(), img.Data, rank, true, photoCanvasWidth(r, true))
+			data, ct, err := overlays.Ranked(r.Context(), img.Data, rank, true, width)
 			if err == nil && s.writeRankedImage(w, r, data, ct) {
 				return true
 			}
@@ -179,7 +247,7 @@ func (s *Server) serveRankedPlaceholder(w http.ResponseWriter, r *http.Request, 
 		}
 		data = generated
 	}
-	data, ct, err := discovery.Overlays.Ranked(r.Context(), data, rank, false, width)
+	data, ct, err := rankPlexPoster(r, overlays, data, rank, wide, width)
 	if err != nil {
 		return false
 	}
@@ -197,7 +265,6 @@ func (s *Server) writeRankedImage(w http.ResponseWriter, r *http.Request, data [
 		return false
 	}
 	w.Header().Add("Vary", "X-Plex-Token")
-	w.Header().Add("Vary", "X-Plex-Product")
 	writeArtworkBytes(w, r, data, ct, kitimages.Revalidate)
 	return true
 }

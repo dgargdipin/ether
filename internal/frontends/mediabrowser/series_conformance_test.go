@@ -26,6 +26,8 @@ func TestJellyfinSeriesDetailConformance(t *testing.T) {
 	}
 	episode := frontend.Title{Key: core.EpisodeKey(496, 0, 1), Type: "episode", Title: "Special", ShowKey: showKey, ParentKey: specials}
 	first := frontend.Title{Key: core.EpisodeKey(496, 1, 1), Type: "episode", Title: "First episode", ShowKey: showKey, Season: 1, Episode: 1}
+	ordered := first
+	ordered.ParentKey, ordered.Season, ordered.Episode = core.SeasonKey(496, 2), 2, 3
 	upcoming := frontend.Title{
 		Key: core.EpisodeKey(496, 1, 2), Type: "episode", Title: "Upcoming", ShowKey: showKey, Season: 1, Episode: 2,
 		Released: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC),
@@ -56,15 +58,15 @@ func TestJellyfinSeriesDetailConformance(t *testing.T) {
 				case key == specials:
 					return core.Page{Items: []frontend.Title{episode}, Total: 1}, nil
 				case len(q.Filter.ReleasedFilters) > 0:
-					return core.Page{Items: []frontend.Title{upcoming}, Total: 1}, nil
+					return core.Page{Items: []frontend.Title{upcoming}, Total: 2}, nil
 				case q.Recursive:
-					return core.Page{Items: []frontend.Title{first}, Total: 1}, nil
+					return core.Page{Items: []frontend.Title{ordered}, Total: 1}, nil
 				default:
 					return core.Page{Items: []frontend.Title{{Key: specials, ShowKey: showKey, Type: "season", Title: "Specials"}}, Total: 1}, nil
 				}
 			},
 			SimilarFunc: func(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey, frontend.ItemQuery) (frontend.SearchPage, error) {
-				return frontend.SearchPage{Page: core.Page{Items: []frontend.Title{{Key: core.PluginKey(497), Type: "show", MBItemType: "Series", Title: "Another series"}}, Total: 1}}, nil
+				return frontend.SearchPage{Page: core.Page{Items: []frontend.Title{{Key: core.PluginKey(497), Type: "show", MBItemType: "Series", Title: "Another series"}}, Total: 21}}, nil
 			},
 			PersonFacetIDsFunc: func(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey, []int64) (map[int64]string, error) {
 				return map[int64]string{42: personID}, nil
@@ -94,7 +96,7 @@ func TestJellyfinSeriesDetailConformance(t *testing.T) {
 		detail, "/Users/" + userID + detail,
 		"/Shows/" + id + "/Seasons?Fields=" + fields,
 		"/Shows/" + id + "/Episodes?Fields=" + fields + "&SeasonId=" + ids.RatingKeyGUID(specials),
-		// Android TV 0.19.10 makes this unadorned follow-up to a single Next Up episode.
+		// Both clients make this unadorned follow-up to a single Next Up episode.
 		"/Items?ParentId=" + ids.RatingKeyGUID(specials) + "&StartIndex=1",
 		"/Shows/NextUp?Fields=" + fields + "&SeriesId=" + id,
 		"/Shows/Upcoming?Fields=" + fields + "&ParentId=" + id,
@@ -105,7 +107,7 @@ func TestJellyfinSeriesDetailConformance(t *testing.T) {
 	} {
 		t.Run(path, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, path, nil)
-			r.Header.Set("Authorization", `MediaBrowser Client="Jellyfin Android TV", Device="Shield", DeviceId="shield", Version="0.19.10", Token="grant"`)
+			r.Header.Set("Authorization", `MediaBrowser Client="Jellyfin Android TV", Device="Shield", DeviceId="shield", Version="0.20.1", Token="grant"`)
 			w := httptest.NewRecorder()
 			inst.Handler().ServeHTTP(w, r)
 			if w.Code != http.StatusOK {
@@ -122,6 +124,25 @@ func TestJellyfinSeriesDetailConformance(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkSeriesKotlinDTO(t, "$", body)
+			if strings.Contains(path, "/Similar?") || strings.HasPrefix(path, "/Shows/Upcoming?") || strings.HasPrefix(path, "/Shows/NextUp?") {
+				var result struct {
+					Items []struct {
+						ID          string
+						SeasonID    string
+						IndexNumber int
+					}
+					TotalRecordCount int
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Items) != 1 || result.TotalRecordCount != 1 {
+					t.Fatalf("want one item and a matching total: %s", w.Body.String())
+				}
+				if strings.HasPrefix(path, "/Shows/NextUp?") {
+					item := result.Items[0]
+					if item.ID != ids.RatingKeyGUID(first.Key) || item.SeasonID != ids.RatingKeyGUID(ordered.ParentKey) || item.IndexNumber != ordered.Episode {
+						t.Fatalf("Next Up lost projected order: %+v", item)
+					}
+				}
+			}
 		})
 	}
 }

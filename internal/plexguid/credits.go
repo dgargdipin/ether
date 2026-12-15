@@ -6,31 +6,38 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plexprovider"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
 	maxBoundedCreditFlights = 8
 	creditFailCooldown      = 5 * time.Minute
 	maxCreditFails          = 2048
-	maxRecordedPersons      = 8192
 )
 
-type creditFlight struct {
-	done chan struct{}
-	out  TitleCredits
-	ok   bool
+type creditRevision struct {
+	key   core.RatingKey
+	guid  string
+	stamp int64
 }
 
-type recordedPerson struct {
-	tmdb  int64
-	name  string
-	thumb string
+type creditFlight struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	ok     bool
+}
+
+type creditFailure struct {
+	revision creditRevision
+	until    time.Time
 }
 
 // Credit is one person record returned by metadata.provider.plex.tv for a
@@ -206,15 +213,9 @@ func (tc TitleCredits) HasThumb(raw string) bool {
 	return false
 }
 
-// Match maps an Ether person of kind ("actor", "director", "writer",
-// "producer") onto a verified Plex provider Credit in tc.
-//
-// Priority:
-//  1. Normalized name + character/role match within the same kind (actors).
-//  2. Provider TMDB person id match when the provider supplies it.
-//  3. Unique normalized name match within the same kind (all matches agree on
-//     one 24-hex tagKey; ambiguous namesakes are never guessed).
-//  4. Unique normalized name match across all credit kinds on the same title.
+// Match maps an Ether person onto a verified Plex credit. An explicit TMDB
+// ID takes precedence over role and name. Ambiguity at a stronger match
+// prevents falling back to weaker evidence.
 func (tc TitleCredits) Match(kind string, p core.Person) (Credit, bool) {
 	var primary []Credit
 	switch kind {
@@ -227,93 +228,91 @@ func (tc TitleCredits) Match(kind string, p core.Person) (Credit, bool) {
 	case "producer":
 		primary = tc.Producer
 	}
-	all := [][]Credit{tc.Role, tc.Director, tc.Writer, tc.Producer}
+	all := [][]Credit{primary, tc.Role, tc.Director, tc.Writer, tc.Producer}
 	wantName := normCreditName(p.Name)
-
-	// 1. Name + character match for cast roles.
-	if kind == "actor" && wantName != "" && p.Role != "" {
-		if c, ok := uniqueCreditMatch(primary, func(c Credit) bool {
-			return normCreditName(c.Name) == wantName && creditRolesMatch(c.Role, p.Role)
-		}); ok {
-			return c, true
-		}
+	sameName := func(c Credit) bool {
+		return wantName != "" && normCreditName(c.Name) == wantName
 	}
-
-	// 2. Explicit TMDB id match when the provider supplies it.
-	if p.TMDB > 0 {
-		for _, c := range primary {
-			if c.TMDB == p.TMDB && IsPersonTagKey(c.TagKey) {
-				return c, true
-			}
+	sameRole := func(c Credit) bool {
+		return kind == "actor" && creditRolesMatch(c.Role, p.Role)
+	}
+	compatible := func(c Credit) bool {
+		return p.TMDB <= 0 || c.TMDB <= 0 || c.TMDB == p.TMDB
+	}
+	// A tag can appear in several departments. Reject a selected tag if
+	// any of those rows explicitly identifies it as a different person.
+	validate := func(c Credit, unique bool) (Credit, bool) {
+		if !unique {
+			return Credit{}, false
 		}
+		id := p.TMDB
 		for _, list := range all {
-			for _, c := range list {
-				if c.TMDB == p.TMDB && IsPersonTagKey(c.TagKey) {
-					return c, true
+			for _, other := range list {
+				if other.TagKey != c.TagKey || other.TMDB <= 0 {
+					continue
 				}
+				if id > 0 && id != other.TMDB {
+					return Credit{}, false
+				}
+				id = other.TMDB
 			}
 		}
-	}
-
-	if wantName == "" {
-		return Credit{}, false
-	}
-
-	// 3. Unique normalized name match within the same kind.
-	if c, ok := uniqueCreditMatch(primary, func(c Credit) bool {
-		return normCreditName(c.Name) == wantName
-	}); ok {
 		return c, true
 	}
 
-	// 4. Unique normalized name match across all kinds on the same title.
-	var (
-		best   Credit
-		found  bool
-		tagKey string
-	)
-	for _, list := range all {
-		for _, c := range list {
-			if !IsPersonTagKey(c.TagKey) || normCreditName(c.Name) != wantName {
-				continue
+	if p.TMDB > 0 {
+		exact := func(c Credit) bool { return c.TMDB == p.TMDB }
+		if c, found, unique := uniqueCreditMatch(all, exact); found {
+			if unique {
+				if role, _, ok := uniqueCreditMatch(all[:1], func(c Credit) bool { return exact(c) && sameRole(c) }); ok {
+					if role.Thumb == "" {
+						role.Thumb = c.Thumb
+					}
+					c = role
+				}
 			}
-			if !found {
-				best, found, tagKey = c, true, c.TagKey
-				continue
-			}
-			if c.TagKey != tagKey {
+			return validate(c, unique)
+		}
+	}
+	if kind == "actor" && wantName != "" && p.Role != "" {
+		if c, found, unique := uniqueCreditMatch(all[:1], func(c Credit) bool {
+			return compatible(c) && sameName(c) && sameRole(c)
+		}); found {
+			return validate(c, unique)
+		}
+		for _, c := range primary {
+			if !compatible(c) && sameName(c) && sameRole(c) {
 				return Credit{}, false
 			}
-			if best.Thumb == "" && c.Thumb != "" {
+		}
+	}
+
+	nameMatch := func(c Credit) bool { return compatible(c) && sameName(c) }
+	if c, found, unique := uniqueCreditMatch(all[:1], nameMatch); found {
+		return validate(c, unique)
+	}
+	c, _, unique := uniqueCreditMatch(all, nameMatch)
+	return validate(c, unique)
+}
+
+// uniqueCreditMatch distinguishes absence from multiple different person keys.
+func uniqueCreditMatch(lists [][]Credit, pred func(Credit) bool) (Credit, bool, bool) {
+	var best Credit
+	for _, list := range lists {
+		for _, c := range list {
+			if !IsPersonTagKey(c.TagKey) || !pred(c) {
+				continue
+			}
+			if best.TagKey == "" {
 				best = c
+			} else if c.TagKey != best.TagKey {
+				return Credit{}, true, false
+			} else if best.Thumb == "" {
+				best.Thumb = c.Thumb
 			}
 		}
 	}
-	return best, found
-}
-
-func uniqueCreditMatch(list []Credit, pred func(Credit) bool) (Credit, bool) {
-	var (
-		best   Credit
-		found  bool
-		tagKey string
-	)
-	for _, c := range list {
-		if !IsPersonTagKey(c.TagKey) || !pred(c) {
-			continue
-		}
-		if !found {
-			best, found, tagKey = c, true, c.TagKey
-			continue
-		}
-		if c.TagKey != tagKey {
-			return Credit{}, false
-		}
-		if best.Thumb == "" && c.Thumb != "" {
-			best = c
-		}
-	}
-	return best, found
+	return best, best.TagKey != "", best.TagKey != ""
 }
 
 func normCreditName(s string) string {
@@ -394,13 +393,21 @@ func splitRoleParts(s string) []string {
 	return out
 }
 
-// catalogStamp returns max(detail_at, fetched_at) from catalog_titles for k.
-// Any catalogue refresh that updates detail_at or fetched_at advances this
-// stamp, automatically invalidating plexguid_title_credits for k.
-func (s *Service) catalogStamp(ctx context.Context, k core.RatingKey) int64 {
-	var stamp int64
-	_ = s.db.QueryRowContext(ctx, `SELECT CASE WHEN COALESCE(detail_at,0) > COALESCE(fetched_at,0) THEN COALESCE(detail_at,0) ELSE COALESCE(fetched_at,0) END FROM catalog_titles WHERE key=?`, int64(k)).Scan(&stamp)
-	return stamp
+// A catalogue refresh that advances either timestamp invalidates credits.
+const creditStamp = `CASE WHEN COALESCE(t.detail_at,0) > COALESCE(t.fetched_at,0) THEN COALESCE(t.detail_at,0) ELSE COALESCE(t.fetched_at,0) END`
+
+type creditRevisionReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func currentCreditRevision(ctx context.Context, db creditRevisionReader, k core.RatingKey, guid string) (creditRevision, error) {
+	revision := creditRevision{key: k, guid: guid}
+	err := db.QueryRowContext(ctx, `SELECT `+creditStamp+`
+		FROM (SELECT CAST(? AS BIGINT) AS rating_key) k
+		LEFT JOIN catalog_titles t ON t.key=k.rating_key
+		LEFT JOIN plexguid_mappings m ON m.rating_key=k.rating_key
+		WHERE m.guid IS NULL OR m.guid=?`, int64(k), guid).Scan(&revision.stamp)
+	return revision, err
 }
 
 // StoreCredits durably caches tc for (k, guid) stamped against the title's
@@ -412,15 +419,47 @@ func (s *Service) StoreCredits(ctx context.Context, k core.RatingKey, guid strin
 	if _, _, ok := validCreditsGUID(guid); !ok {
 		return nil
 	}
-	raw, err := json.Marshal(tc)
+	revision, err := currentCreditRevision(ctx, s.db, k, guid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	stamp := s.catalogStamp(ctx, k)
-	_, err = s.db.ExecContext(ctx, `INSERT INTO plexguid_title_credits(rating_key,guid,catalog_stamp,fetched_at,payload) VALUES(?,?,?,?,?)
-		ON CONFLICT(rating_key) DO UPDATE SET guid=excluded.guid, catalog_stamp=excluded.catalog_stamp, fetched_at=excluded.fetched_at, payload=excluded.payload`,
-		int64(k), guid, stamp, time.Now().Unix(), string(raw))
+	_, err = s.storeCreditsAtRevision(ctx, revision, tc)
 	return err
+}
+
+func (s *Service) storeCreditsAtRevision(ctx context.Context, revision creditRevision, tc TitleCredits) (bool, error) {
+	raw, err := json.Marshal(tc)
+	if err != nil {
+		return false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// Use the same lock as mapping updates, so a rematch and its cache
+	// invalidation cannot race with publication of the former GUID.
+	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, "plexguid:"+revision.key.String()); err != nil {
+		return false, err
+	}
+	current, err := currentCreditRevision(ctx, tx, revision.key, revision.guid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || current != revision {
+		return false, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO plexguid_title_credits(rating_key,guid,catalog_stamp,fetched_at,payload) VALUES(?,?,?,?,?)
+		ON CONFLICT(rating_key) DO UPDATE SET guid=excluded.guid, catalog_stamp=excluded.catalog_stamp, fetched_at=excluded.fetched_at, payload=excluded.payload`,
+		int64(revision.key), revision.guid, revision.stamp, time.Now().Unix(), string(raw))
+	if err != nil {
+		return false, err
+	}
+	err = tx.Commit()
+	return err == nil, err
 }
 
 // CachedCredits returns the durably cached provider credits for (k, guid) if
@@ -440,7 +479,7 @@ func (s *Service) CachedCredits(ctx context.Context, k core.RatingKey, guid stri
 		payload    string
 	)
 	err := s.db.QueryRowContext(ctx, `SELECT c.guid, c.catalog_stamp,
-		CASE WHEN COALESCE(t.detail_at,0) > COALESCE(t.fetched_at,0) THEN COALESCE(t.detail_at,0) ELSE COALESCE(t.fetched_at,0) END,
+		`+creditStamp+`,
 		c.payload
 		FROM plexguid_title_credits c
 		LEFT JOIN catalog_titles t ON t.key = c.rating_key
@@ -497,7 +536,7 @@ func (s *Service) CachedCreditsMany(ctx context.Context, keys []core.RatingKey, 
 		}
 		in := strings.Join(ph, ",")
 		rows, err := s.db.QueryContext(ctx, `SELECT c.rating_key, c.guid, c.catalog_stamp,
-			CASE WHEN COALESCE(t.detail_at,0) > COALESCE(t.fetched_at,0) THEN COALESCE(t.detail_at,0) ELSE COALESCE(t.fetched_at,0) END,
+			`+creditStamp+`,
 			c.payload
 			FROM plexguid_title_credits c
 			LEFT JOIN catalog_titles t ON t.key = c.rating_key
@@ -551,6 +590,10 @@ func (s *Service) ResolveCreditsBounded(ctx context.Context, k core.RatingKey, g
 	if tc, hit := s.CachedCredits(ctx, k, guid); hit {
 		return tc, true
 	}
+	revision, err := currentCreditRevision(ctx, s.db, k, guid)
+	if err != nil {
+		return TitleCredits{}, false
+	}
 	if s.o.Token == nil || s.o.Token() == "" {
 		return TitleCredits{}, false
 	}
@@ -559,148 +602,161 @@ func (s *Service) ResolveCreditsBounded(ctx context.Context, k core.RatingKey, g
 		s.mu.Unlock()
 		return TitleCredits{}, false
 	}
-	if until, failed := s.creditFails[k]; failed && time.Now().Before(until) {
-		s.mu.Unlock()
-		return TitleCredits{}, false
+	if failure, failed := s.creditFails[k]; failed {
+		if failure.revision == revision && time.Now().Before(failure.until) {
+			s.mu.Unlock()
+			return TitleCredits{}, false
+		}
+		delete(s.creditFails, k)
 	}
-	f := s.creditFlights[k]
+	f := s.creditFlights[revision]
 	if f == nil && len(s.creditFlights) < maxBoundedCreditFlights {
 		if s.creditFlights == nil {
-			s.creditFlights = map[core.RatingKey]*creditFlight{}
+			s.creditFlights = map[creditRevision]*creditFlight{}
 		}
-		f = &creditFlight{done: make(chan struct{})}
-		s.creditFlights[k] = f
+		// When there's no mapping yet, a different GUID can still be requested.
+		// Stop the former lookup before it can replace the new result.
+		for prior, flight := range s.creditFlights {
+			if prior.key == k && prior.guid != guid {
+				flight.cancel()
+			}
+		}
+		bg, cancel := context.WithTimeout(s.ctx, bgLookupTimeout)
+		f = &creditFlight{done: make(chan struct{}), cancel: cancel}
+		s.creditFlights[revision] = f
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			bg, cancel := context.WithTimeout(s.ctx, bgLookupTimeout)
 			defer cancel()
-			tc, fetched := s.fetchAndStoreCredits(bg, k, kind, hex, guid)
-			f.out = tc
-			f.ok = fetched
-			s.mu.Lock()
-			delete(s.creditFlights, k)
-			if !fetched {
-				if s.creditFails == nil {
-					s.creditFails = map[core.RatingKey]time.Time{}
-				}
-				if len(s.creditFails) >= maxCreditFails {
-					s.creditFails = map[core.RatingKey]time.Time{}
-				}
-				s.creditFails[k] = time.Now().Add(creditFailCooldown)
-			} else {
-				delete(s.creditFails, k)
+			tc, fetched := s.fetchTitleCredits(bg, kind, hex, guid)
+			if fetched {
+				f.ok, _ = s.storeCreditsAtRevision(bg, revision, tc)
 			}
-			s.mu.Unlock()
+			shouldCoolDown := false
+			if !fetched && !errors.Is(bg.Err(), context.Canceled) {
+				// An upstream timeout also earns a cooldown. Check the
+				// revision with a live context after the lookup expires.
+				checkCtx, stop := context.WithTimeout(s.ctx, bgLookupTimeout)
+				latest, err := currentCreditRevision(checkCtx, s.db, k, guid)
+				stop()
+				shouldCoolDown = err == nil && latest == revision
+			}
+			s.mu.Lock()
+			delete(s.creditFlights, revision)
+			if shouldCoolDown && !errors.Is(bg.Err(), context.Canceled) {
+				if s.creditFails == nil || len(s.creditFails) >= maxCreditFails {
+					s.creditFails = map[core.RatingKey]creditFailure{}
+				}
+				s.creditFails[k] = creditFailure{revision: revision, until: time.Now().Add(creditFailCooldown)}
+			}
 			close(f.done)
+			s.mu.Unlock()
 		}()
 	}
 	s.mu.Unlock()
 	if f == nil || wait <= 0 {
 		return TitleCredits{}, false
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
 	select {
 	case <-f.done:
-		return f.out, f.ok
-	case <-timer.C:
+		if !f.ok {
+			return TitleCredits{}, false
+		}
+		if latest, err := currentCreditRevision(waitCtx, s.db, k, guid); err == nil && latest == revision {
+			return s.CachedCredits(waitCtx, k, guid)
+		}
 		return TitleCredits{}, false
-	case <-ctx.Done():
+	case <-waitCtx.Done():
 		return TitleCredits{}, false
 	}
 }
 
-func (s *Service) fetchAndStoreCredits(ctx context.Context, k core.RatingKey, kind, hex, guid string) (TitleCredits, bool) {
-	items, err := s.getItems(ctx, "/library/metadata/"+hex, url.Values{"includeGuids": {"1"}})
+func (s *Service) fetchTitleCredits(ctx context.Context, kind, hex, guid string) (TitleCredits, bool) {
+	items, total, err := s.getPage(ctx, "/library/metadata/"+hex, url.Values{"includeGuids": {"1"}})
 	if err != nil {
 		return TitleCredits{}, false
 	}
-	for _, it := range items {
-		if it.GUID != "" && it.GUID != guid {
-			continue
-		}
-		if it.Type != "" && it.Type != kind {
-			continue
-		}
-		tc := creditsFromProviderItem(it)
-		_ = s.StoreCredits(ctx, k, guid, tc)
-		return tc, true
+	item, selection := plexprovider.SelectTitle(items, total, guid, kind)
+	if selection != plexprovider.TitleExact && selection != plexprovider.TitleFallback {
+		return TitleCredits{}, false
 	}
-	return TitleCredits{}, false
+	return creditsFromProviderItem(item), true
 }
 
-// RecordPersonMappings persists newly observed real 24-hex Plex person tagKey
-// to TMDB id mappings. Hot opens hit the bounded in-memory dedup table and
-// perform zero database writes.
+func (it providerItem) ProviderIdentity() (string, string) {
+	return it.GUID, it.Type
+}
+
+// RecordPersonMappings merges the observations for each provider tag before
+// writing the batch. A tag claimed by multiple TMDB people is left untouched.
 func (s *Service) RecordPersonMappings(ctx context.Context, mappings []PersonMapping) {
 	if s == nil || s.db == nil || len(mappings) == 0 {
 		return
 	}
-	var toWrite []PersonMapping
-	seen := make(map[string]bool, len(mappings))
-	s.mu.Lock()
-	if s.recordedPersons == nil {
-		s.recordedPersons = map[string]recordedPerson{}
-	}
+	byTag := make(map[string]PersonMapping, len(mappings))
 	for _, m := range mappings {
-		tagKey := strings.ToLower(strings.TrimSpace(m.TagKey))
-		if !IsPersonTagKey(tagKey) || m.PersonTMDB <= 0 || seen[tagKey] {
+		key := strings.ToLower(strings.TrimSpace(m.TagKey))
+		if !IsPersonTagKey(key) || m.PersonTMDB <= 0 {
 			continue
 		}
-		seen[tagKey] = true
-		thumb := sanitizePlexThumb(m.Thumb)
-		name := strings.TrimSpace(m.Name)
-		prev, ok := s.recordedPersons[tagKey]
-		if ok && prev.tmdb == m.PersonTMDB && (thumb == "" || prev.thumb == thumb) && (name == "" || prev.name == name) {
+		merged, exists := byTag[key]
+		if exists && merged.PersonTMDB != m.PersonTMDB {
+			byTag[key] = PersonMapping{} // Keep the conflict for the rest of this batch.
 			continue
 		}
-		toWrite = append(toWrite, PersonMapping{
-			TagKey:     tagKey,
-			PersonTMDB: m.PersonTMDB,
-			Name:       name,
-			Thumb:      thumb,
-		})
+		merged.TagKey = key
+		merged.PersonTMDB = m.PersonTMDB
+		if name := strings.TrimSpace(m.Name); name != "" {
+			merged.Name = name
+		}
+		if thumb := sanitizePlexThumb(m.Thumb); thumb != "" {
+			merged.Thumb = thumb
+		}
+		byTag[key] = merged
 	}
-	s.mu.Unlock()
+	toWrite := make([]PersonMapping, 0, len(byTag))
+	for _, m := range byTag {
+		if m.PersonTMDB > 0 {
+			toWrite = append(toWrite, m)
+		}
+	}
 	if len(toWrite) == 0 {
 		return
 	}
+	// Shared writers lock tag rows in the same order.
+	sort.Slice(toWrite, func(i, j int) bool { return toWrite[i].TagKey < toWrite[j].TagKey })
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return
 	}
 	defer tx.Rollback()
 	now := time.Now().Unix()
-	for _, m := range toWrite {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO plexguid_person_map(tag_key,person_tmdb,name,thumb,updated_at) VALUES(?,?,?,?,?)
+	// Evaluate no-ops against the durable row. A local memo cannot see another
+	// writer's correction. Only keep omitted fields when the person is the same.
+	const chunk = 100
+	for start := 0; start < len(toWrite); start += chunk {
+		batch := toWrite[start:min(start+chunk, len(toWrite))]
+		values := make([]string, 0, len(batch))
+		args := make([]any, 0, 5*len(batch))
+		for _, m := range batch {
+			values = append(values, "(?,?,?,?,?)")
+			args = append(args, m.TagKey, m.PersonTMDB, m.Name, m.Thumb, now)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO plexguid_person_map(tag_key,person_tmdb,name,thumb,updated_at) VALUES`+strings.Join(values, ",")+`
 			ON CONFLICT(tag_key) DO UPDATE SET
 				person_tmdb=excluded.person_tmdb,
-				name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE plexguid_person_map.name END,
-				thumb=CASE WHEN excluded.thumb<>'' THEN excluded.thumb ELSE plexguid_person_map.thumb END,
-				updated_at=excluded.updated_at`,
-			m.TagKey, m.PersonTMDB, m.Name, m.Thumb, now); err != nil {
+				name=CASE WHEN excluded.person_tmdb<>plexguid_person_map.person_tmdb OR excluded.name<>'' THEN excluded.name ELSE plexguid_person_map.name END,
+				thumb=CASE WHEN excluded.person_tmdb<>plexguid_person_map.person_tmdb OR excluded.thumb<>'' THEN excluded.thumb ELSE plexguid_person_map.thumb END,
+				updated_at=excluded.updated_at
+			WHERE excluded.person_tmdb<>plexguid_person_map.person_tmdb
+				OR (excluded.name<>'' AND excluded.name<>plexguid_person_map.name)
+				OR (excluded.thumb<>'' AND excluded.thumb<>plexguid_person_map.thumb)`, args...); err != nil {
 			return
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return
-	}
-	s.mu.Lock()
-	if len(s.recordedPersons)+len(toWrite) > maxRecordedPersons {
-		s.recordedPersons = map[string]recordedPerson{}
-	}
-	for _, m := range toWrite {
-		prev := s.recordedPersons[m.TagKey]
-		if m.Name == "" {
-			m.Name = prev.name
-		}
-		if m.Thumb == "" {
-			m.Thumb = prev.thumb
-		}
-		s.recordedPersons[m.TagKey] = recordedPerson{tmdb: m.PersonTMDB, name: m.Name, thumb: m.Thumb}
-	}
-	s.mu.Unlock()
+	_ = tx.Commit()
 }
 
 // PersonByTagKey resolves a real 24-hex Plex person tagKey to its mapped TMDB

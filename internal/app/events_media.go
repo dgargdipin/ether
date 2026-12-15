@@ -10,7 +10,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/state"
-	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // enrichPlaybackEventContext fills app-level playback context fields using
@@ -38,22 +37,11 @@ func (a *App) enrichPlaybackEventContext(ps *core.PlaySession, title *core.Title
 			}
 		}
 	}
-	if ps != nil && ps.ID != "" {
+	if ps != nil && ps.ID != "" && ps.Encoder == nil {
 		if tc := a.activeTranscoder(); tc != nil {
-			if hs, ok := tc.Session(ps.ID); ok && hs != nil {
-				if ts, ok := hs.(*transcode.Session); ok {
-					if ts.HWAccelerated() {
-						base.Stream.HWEncode = true
-						base.Stream.HWDecode = true
-					}
-					if st := ts.EncoderStatus(); st != nil {
-						if st.Speed > 0 {
-							base.Stream.TranscodeSpeed = st.Speed
-						}
-						if strings.EqualFold(st.Phase, "throttled") {
-							base.Stream.Throttled = true
-						}
-					}
+			if hs, ok := tc.Session(ps.ID); ok {
+				if source, ok := hs.(interface{ EncoderStatus() *core.EncoderStatus }); ok {
+					base.Stream = playback.SessionOutput(ps, source.EncoderStatus())
 				}
 			}
 		}
@@ -69,8 +57,8 @@ func (a *App) cachedPlaybackMarkers(key core.RatingKey, info core.MediaInfo) []p
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	list, err := a.markers.CachedMarkers(ctx, key, info)
-	if err != nil || len(list) == 0 {
+	list, _ := a.markers.CachedMarkers(ctx, key, info)
+	if len(list) == 0 {
 		return nil
 	}
 	out := make([]playback.MarkerSpan, 0, len(list))

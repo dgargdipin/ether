@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/dburl"
 	"io"
 	"log/slog"
 	"os"
@@ -15,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/dburl"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -96,7 +96,15 @@ func OpenTestPostgres(ctx context.Context, rawURL string) (*sql.DB, error) {
 		return nil, err
 	}
 	schema := testSchemaPrefix + strconv.FormatInt(time.Now().Unix(), 10) + "_" + hex.EncodeToString(rnd[:])
-	if err := adminExec(ctx, cfg, `CREATE SCHEMA `+schema); err != nil {
+	// pg_trgm is shared by all test schemas. Its owning schema must outlive
+	// each fixture, including fixtures running in other package processes.
+	trigram := `DO $$ BEGIN` + fmt.Sprintf(postgresTrigramInstall, `
+  CREATE SCHEMA IF NOT EXISTS ether_test_extensions;
+  CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA ether_test_extensions;`) + `
+EXCEPTION WHEN insufficient_privilege OR undefined_file OR feature_not_supported THEN
+ NULL; -- Like production, the test database can run without pg_trgm.
+END $$;`
+	if err := adminExec(ctx, cfg, trigram+`CREATE SCHEMA `+schema); err != nil {
 		return nil, fmt.Errorf("store: create test schema: %w", err)
 	}
 	conf := cfg.Copy()

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -41,7 +42,8 @@ const (
 // re-verified on every CheckRelease and Open call so revoking a folder grant
 // takes effect immediately.
 type LocalPayload struct {
-	ArrRef    string `json:"arrRef,omitempty"`
+	// LocalRef is a native local-file GUID ("local-file:<id>").
+	LocalRef  string `json:"localRef,omitempty"`
 	PluginID  string `json:"pluginId"`
 	ReleaseID string `json:"releaseId"`
 	FilePath  string `json:"filePath"`
@@ -71,7 +73,7 @@ func DecodeLocalPayload(b []byte) (LocalPayload, error) {
 	if err := json.Unmarshal(b[len(localPayloadMagic):], &p); err != nil {
 		return LocalPayload{}, fmt.Errorf("plugins: corrupt local payload: %w", err)
 	}
-	if p.ArrRef == "" && (p.PluginID == "" || p.FilePath == "") {
+	if p.LocalRef == "" && (p.PluginID == "" || p.FilePath == "") {
 		return LocalPayload{}, errors.New("plugins: incomplete local payload")
 	}
 	return p, nil
@@ -118,21 +120,26 @@ type StreamSources struct {
 	inner       core.Indexer
 	usenetReady func() bool
 
-	mu           sync.RWMutex
-	mgr          *plugins.Manager
-	debrid       *debrid.Service
-	order        []string
-	usage        map[string]*pluginUsage
-	now          func() time.Time
-	backends     map[string]*addonBackend
-	anime        stremio.AnimeIDs
-	specials     stremio.SpecialEpisodes
-	nzb          *http.Client
-	identity     func() config.ClientIdentity
-	arrFiles     func(context.Context, core.SearchRequest) []core.Release
-	arrOpen      func(context.Context, string) (*os.File, error)
-	arrPrepare   func(context.Context, core.Release) ([]byte, error)
-	manualSource func(context.Context, core.RatingKey) (core.ManualTitleSource, error)
+	mu       sync.RWMutex
+	mgr      *plugins.Manager
+	debrid   *debrid.Service
+	order    []string
+	usage    map[string]*pluginUsage
+	now      func() time.Time
+	backends map[string]*addonBackend
+	anime    stremio.AnimeIDs
+	specials stremio.SpecialEpisodes
+	nzb      *http.Client
+	identity func() config.ClientIdentity
+	// Native local files (0.4).
+	localFiles   func(context.Context, core.SearchRequest) []core.Release
+	localHasFile func(context.Context, core.SearchRequest) bool
+	localOpen    func(context.Context, string) (*os.File, error)
+	localPrepare func(context.Context, core.Release) ([]byte, error)
+	// localSourceOpen opens a native local file as a full media
+	// source (stacked parts, disc folders); see SetLocalSourceOpen.
+	localSourceOpen func(context.Context, string, string) (core.MediaSource, error)
+	manualSource    func(context.Context, core.RatingKey) (core.ManualTitleSource, error)
 }
 
 var (
@@ -140,6 +147,8 @@ var (
 	_ core.StreamingIndexer       = (*StreamSources)(nil)
 	_ core.RescueIndexer          = (*StreamSources)(nil)
 	_ core.StreamingRescueIndexer = (*StreamSources)(nil)
+	_ core.LocalFileIndexer       = (*StreamSources)(nil)
+	_ core.LocalFilePresence      = (*StreamSources)(nil)
 )
 
 // NewStreamSources constructs a StreamSources adapter wrapping inner.
@@ -275,6 +284,106 @@ func (s *StreamSources) Search(ctx context.Context, req core.SearchRequest) ([]c
 	return s.SearchWith(ctx, req, nil)
 }
 
+func (s *StreamSources) folderPluginIDs(ctx context.Context) ([]string, bool) {
+	mgr := s.manager()
+	if mgr == nil {
+		return nil, true
+	}
+	records, err := mgr.List(ctx)
+	if err != nil {
+		return nil, false
+	}
+	complete := true
+	var ids []string
+	for _, rec := range records {
+		if !rec.Enabled || !rec.Manifest.HasCapability(plugins.CapStreamSource) ||
+			rec.Manifest.Ether == nil || !strings.EqualFold(rec.Manifest.Ether.Permissions.Folders, "read") {
+			continue
+		}
+		grants, err := mgr.GrantsOf(ctx, rec.ID)
+		if err != nil {
+			complete = false
+			continue
+		}
+		if len(grants.Folders) > 0 && !slices.Contains(grants.Revoked, "folders") {
+			ids = append(ids, config.PluginIndexerID(rec.ID))
+		}
+	}
+	return ids, complete
+}
+
+// MayHaveLocalFile implements core.LocalFilePresence without invoking plugins
+// or touching the filesystem.
+func (s *StreamSources) MayHaveLocalFile(ctx context.Context, req core.SearchRequest) bool {
+	if req.AttachedKey != 0 {
+		return true
+	}
+	if s.localHasFile != nil {
+		if s.localHasFile(ctx, req) {
+			return true
+		}
+	} else if s.localFiles != nil {
+		return true
+	}
+	if req.AttachedOnly {
+		return false
+	}
+	ids, complete := s.folderPluginIDs(ctx)
+	return len(ids) > 0 || !complete
+}
+
+func isReservedLocalGUID(guid string) bool {
+	// "arr-file:" is retired (0.4): no code mints it, and an
+	// untrusted source must never smuggle one in.
+	return strings.HasPrefix(guid, "local-file:") || strings.HasPrefix(guid, "arr-file:")
+}
+
+func dropReservedLocalGUIDs(rels []core.Release) []core.Release {
+	if len(rels) == 0 {
+		return rels
+	}
+	out := make([]core.Release, 0, len(rels))
+	for _, r := range rels {
+		if isReservedLocalGUID(r.GUID) {
+			continue
+		}
+		if len(r.Fallbacks) > 0 {
+			r.Fallbacks = dropReservedLocalGUIDs(r.Fallbacks)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// LocalFileReleases checks attached manual files and granted folder sources
+// independently of the wider indexer search, using the local file probe budget.
+// Native local files are checked separately via NativeLocalFileReleases.
+func (s *StreamSources) LocalFileReleases(ctx context.Context, req core.SearchRequest) ([]core.Release, bool) {
+	manual, manualErr := s.manualReleases(ctx, req)
+	notLocal := func(r core.Release) bool { return !r.GrantedLocalFile() }
+	files := slices.DeleteFunc(manual, notLocal)
+	if req.AttachedOnly {
+		return files, manualErr == nil && ctx.Err() == nil
+	}
+	ids, complete := s.folderPluginIDs(ctx)
+	complete = complete && manualErr == nil
+	if len(ids) == 0 {
+		return files, complete && ctx.Err() == nil
+	}
+	indexer, ok := s.inner.(core.ControlledSearchIndexer)
+	if !ok {
+		return files, false
+	}
+	timeout := core.LocalFileProbeTimeout(ctx)
+	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	found, _ := indexer.SearchWithOptions(lookupCtx, req, core.IndexerSearchOptions{
+		OnlyIndexers: ids,
+		WaitTimeout:  timeout,
+	})
+	return append(files, slices.DeleteFunc(dropReservedLocalGUIDs(found.Releases), notLocal)...), true
+}
+
 // SearchWith implements core.StreamingIndexer. Add-on streams are
 // searched as indexer rows inside inner (see Backend).
 func (s *StreamSources) SearchWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
@@ -298,9 +407,16 @@ func (s *StreamSources) searchWith(ctx context.Context, req core.SearchRequest, 
 		return nil, core.ErrNoSources
 	}
 	if st, ok := s.inner.(core.StreamingIndexer); ok && arrived != nil {
-		return st.SearchWith(ctx, req, arrived)
+		rels, err := st.SearchWith(ctx, req, func(batch []core.Release) {
+			batch = dropReservedLocalGUIDs(batch)
+			if len(batch) > 0 {
+				arrived(batch)
+			}
+		})
+		return dropReservedLocalGUIDs(rels), err
 	}
 	rels, err := s.inner.Search(ctx, req)
+	rels = dropReservedLocalGUIDs(rels)
 	if arrived != nil && len(rels) > 0 {
 		arrived(rels)
 	}
@@ -327,10 +443,13 @@ func (s *StreamSources) searchWithOptions(ctx context.Context, req core.SearchRe
 		return core.IndexerSearchResult{}, core.ErrNoSources
 	}
 	if csi, ok := s.inner.(core.ControlledSearchIndexer); ok {
-		return csi.SearchWithOptions(ctx, req, opts)
+		res, err := csi.SearchWithOptions(ctx, req, opts)
+		res.Releases = dropReservedLocalGUIDs(res.Releases)
+		return res, err
 	}
 	started := time.Now()
 	rels, err := s.inner.Search(ctx, req)
+	rels = dropReservedLocalGUIDs(rels)
 	name := s.Name()
 	ms := max(int64(0), time.Since(started).Milliseconds())
 	if err != nil {
@@ -378,10 +497,17 @@ func (s *StreamSources) SearchRescueWith(ctx context.Context, req core.SearchReq
 		return nil, nil
 	}
 	if sr, ok := s.inner.(core.StreamingRescueIndexer); ok && arrived != nil {
-		return sr.SearchRescueWith(ctx, req, arrived)
+		rels, err := sr.SearchRescueWith(ctx, req, func(batch []core.Release) {
+			batch = dropReservedLocalGUIDs(batch)
+			if len(batch) > 0 {
+				arrived(batch)
+			}
+		})
+		return dropReservedLocalGUIDs(rels), err
 	}
 	if r, ok := s.inner.(core.RescueIndexer); ok {
 		rels, err := r.SearchRescue(ctx, req)
+		rels = dropReservedLocalGUIDs(rels)
 		if arrived != nil && len(rels) > 0 {
 			arrived(rels)
 		}
@@ -394,8 +520,14 @@ func (s *StreamSources) SearchRescueWith(ctx context.Context, req core.SearchReq
 // streams are opened here at play time (their GUID names the plugin and
 // the stream); everything else is the inner indexer's.
 func (s *StreamSources) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
-	if strings.HasPrefix(r.GUID, "arr-file:") && s.arrPrepare != nil {
-		return s.arrPrepare(ctx, r)
+	if strings.HasPrefix(r.GUID, "arr-file:") {
+		return nil, fmt.Errorf("release %q: %w", r.Name, core.ErrNotAvailable)
+	}
+	if strings.HasPrefix(r.GUID, "local-file:") {
+		if !r.GrantedLocalFile() || s.localPrepare == nil {
+			return nil, fmt.Errorf("release %q: %w", r.Name, core.ErrNotAvailable)
+		}
+		return s.localPrepare(ctx, r)
 	}
 	plugin, kind, ref, direct := directStream(r.GUID)
 	if !direct {
@@ -470,13 +602,13 @@ func (s *StreamSources) openLazyStream(ctx context.Context, r core.Release, plug
 		return s.prepareLocalFile(ctx, r, pluginID, pluginName, opened.File)
 	}
 	if opened.URL != "" {
-		return s.prepareDirectURL(ctx, r, opened.URL, opened.Headers, origin)
+		return s.prepareDirectURL(ctx, r, opened.URL, opened.Headers, origin, pluginName)
 	}
 	s.noteFailure(pluginID)
 	return nil, fmt.Errorf("plugin %s open %s returned no url or file: %w", pluginID, streamID, core.ErrSourceUnavailable)
 }
 
-func (s *StreamSources) prepareDirectURL(ctx context.Context, r core.Release, rawURL string, headers map[string]string, origin string) ([]byte, error) {
+func (s *StreamSources) prepareDirectURL(ctx context.Context, r core.Release, rawURL string, headers map[string]string, origin, pluginName string) ([]byte, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("plugin stream %q invalid url: %w", r.Name, core.ErrSourceUnavailable)
@@ -496,6 +628,7 @@ func (s *StreamSources) prepareDirectURL(ctx context.Context, r core.Release, ra
 	httpRel.StreamURL = u.String()
 	httpRel.StreamHeaders = headers
 	httpRel.StreamOrigin = origin
+	httpRel.PlaybackPluginName = pluginName
 	if deb != nil {
 		return deb.DirectPayload(ctx, httpRel)
 	}
@@ -504,18 +637,19 @@ func (s *StreamSources) prepareDirectURL(ctx context.Context, r core.Release, ra
 		size = 100 << 20
 	}
 	p := debrid.Payload{
-		Key:          r.ID,
-		ReleaseID:    r.ID,
-		Provider:     "direct",
-		PluginStream: true,
-		Kind:         debrid.KindHTTP,
-		Path:         r.Name,
-		Size:         size,
-		Link:         u.String(),
-		URL:          u.String(),
-		Headers:      headers,
-		Origin:       origin,
-		Release:      r.Name,
+		Key:           r.ID,
+		ReleaseID:     r.ID,
+		Provider:      "direct",
+		PluginStream:  true,
+		Kind:          debrid.KindHTTP,
+		Path:          r.Name,
+		Size:          size,
+		Link:          u.String(),
+		URL:           u.String(),
+		Headers:       headers,
+		Origin:        origin,
+		DisplayOrigin: pluginName,
+		Release:       r.Name,
 	}
 	return p.Encode(), nil
 }
@@ -637,7 +771,7 @@ func parseRemoteRange(h string) (start, end, total int64, err error) {
 	return
 }
 func (s *StreamSources) remoteFileSize(ctx context.Context, id, file string) (int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, openDeadline)
 	defer cancel()
 	resp, body, err := s.remoteRange(ctx, id, file, 0, 0)
 	if err != nil {
@@ -703,58 +837,100 @@ func (s *StreamSources) validateLocalFile(ctx context.Context, pluginID, rawPath
 		return "", nil, fmt.Errorf("%w: no folders granted to plugin", plugins.ErrPermissionDenied)
 	}
 
-	for _, root := range grants.Folders {
-		root = strings.TrimSpace(root)
-		if root == "" {
-			continue
-		}
-		evalRoot, err := filepath.EvalSymlinks(filepath.Clean(root))
-		if err != nil {
-			continue
-		}
-		var candidate string
-		if filepath.IsAbs(rawPath) {
-			candidate = filepath.Clean(rawPath)
-		} else {
-			candidate = filepath.Join(evalRoot, rawPath)
-		}
-		evalTarget, err := filepath.EvalSymlinks(candidate)
-		if err != nil {
-			continue
-		}
-		prefix := evalRoot
-		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
-			prefix += string(filepath.Separator)
-		}
-		if !strings.HasPrefix(evalTarget, prefix) {
-			continue
-		}
-		rootFS, err := os.OpenRoot(root)
-		if err != nil {
-			continue
-		}
-		rel, err := filepath.Rel(filepath.Clean(root), evalTarget)
-		if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			// An owner-picked root may itself be a symlink.
-			rel, err = filepath.Rel(evalRoot, evalTarget)
-		}
-		if err != nil {
-			_ = rootFS.Close()
-			continue
-		}
-		f, err := rootFS.Open(rel)
-		_ = rootFS.Close()
-		if err != nil {
-			continue
-		}
-		fi, err := f.Stat()
-		_ = f.Close()
-		if err != nil || !fi.Mode().IsRegular() {
-			continue
-		}
-		return evalTarget, fi, nil
+	type validated struct {
+		path string
+		info os.FileInfo
 	}
-	return "", nil, fmt.Errorf("%w: file is outside the folders granted to %s", plugins.ErrPermissionDenied, pluginID)
+	res, err := runFSWithContext(ctx, nil, func() (validated, error) {
+		for _, root := range grants.Folders {
+			root = strings.TrimSpace(root)
+			if root == "" {
+				continue
+			}
+			evalRoot, err := filepath.EvalSymlinks(filepath.Clean(root))
+			if err != nil {
+				continue
+			}
+			var candidate string
+			if filepath.IsAbs(rawPath) {
+				candidate = filepath.Clean(rawPath)
+			} else {
+				candidate = filepath.Join(evalRoot, rawPath)
+			}
+			evalTarget, err := filepath.EvalSymlinks(candidate)
+			if err != nil {
+				continue
+			}
+			prefix := evalRoot
+			if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+				prefix += string(filepath.Separator)
+			}
+			if !strings.HasPrefix(evalTarget, prefix) {
+				continue
+			}
+			rootFS, err := os.OpenRoot(root)
+			if err != nil {
+				continue
+			}
+			rel, err := filepath.Rel(filepath.Clean(root), evalTarget)
+			if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				// An owner-picked root may itself be a symlink.
+				rel, err = filepath.Rel(evalRoot, evalTarget)
+			}
+			if err != nil {
+				_ = rootFS.Close()
+				continue
+			}
+			f, err := rootFS.Open(rel)
+			_ = rootFS.Close()
+			if err != nil {
+				continue
+			}
+			fi, err := f.Stat()
+			_ = f.Close()
+			if err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			return validated{path: evalTarget, info: fi}, nil
+		}
+		return validated{}, fmt.Errorf("%w: file is outside the folders granted to %s", plugins.ErrPermissionDenied, pluginID)
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return res.path, res.info, nil
+}
+
+func runFSWithContext[T any](ctx context.Context, cleanup func(T), fn func() (T, error)) (T, error) {
+	var zero T
+	if ctx == nil || ctx.Done() == nil {
+		return fn()
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	type result struct {
+		val T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := fn()
+		ch <- result{val: v, err: err}
+	}()
+	select {
+	case res := <-ch:
+		return res.val, res.err
+	case <-ctx.Done():
+		if cleanup != nil {
+			go func() {
+				if res := <-ch; res.err == nil {
+					cleanup(res.val)
+				}
+			}()
+		}
+		return zero, ctx.Err()
+	}
 }
 
 // openGrantedLocalFile opens through the granted directory descriptor rather
@@ -782,26 +958,32 @@ func (s *StreamSources) openGrantedLocalFile(ctx context.Context, pluginID, reso
 			return nil, plugins.ErrPermissionDenied
 		}
 	}
-	for _, root := range grants.Folders {
-		realRoot, err := filepath.EvalSymlinks(filepath.Clean(root))
-		if err != nil {
-			continue
+	return runFSWithContext(ctx, func(f *os.File) {
+		if f != nil {
+			_ = f.Close()
 		}
-		rel, err := filepath.Rel(realRoot, resolved)
-		if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
+	}, func() (*os.File, error) {
+		for _, root := range grants.Folders {
+			realRoot, err := filepath.EvalSymlinks(filepath.Clean(root))
+			if err != nil {
+				continue
+			}
+			rel, err := filepath.Rel(realRoot, resolved)
+			if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			fs, err := os.OpenRoot(root)
+			if err != nil {
+				continue
+			}
+			f, err := fs.Open(rel)
+			_ = fs.Close()
+			if err == nil {
+				return f, nil
+			}
 		}
-		fs, err := os.OpenRoot(root)
-		if err != nil {
-			continue
-		}
-		f, err := fs.Open(rel)
-		_ = fs.Close()
-		if err == nil {
-			return f, nil
-		}
-	}
-	return nil, plugins.ErrPermissionDenied
+		return nil, plugins.ErrPermissionDenied
+	})
 }
 
 func (s *StreamSources) enabledPlugins(ctx context.Context) []plugins.Record {
@@ -963,26 +1145,6 @@ func pluginOrigin(rawURL string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-func mergeLanguages(existing, extra []string) []string {
-	seen := make(map[string]bool, len(existing)+len(extra))
-	var out []string
-	for _, list := range [][]string{existing, extra} {
-		for _, l := range list {
-			l = strings.TrimSpace(l)
-			if l == "" {
-				continue
-			}
-			key := strings.ToLower(l)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, l)
-		}
-	}
-	return out
-}
-
 // ---------------------------------------------------------------------------
 // Engine & HealthChecker wrapper for local file streams (core.LocalFileSource)
 
@@ -1025,8 +1187,15 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, payload []b
 		if e.sources == nil {
 			return false, plugins.ErrUnavailable
 		}
-		if lp.ArrRef != "" {
-			f, err := e.sources.openArrFile(ctx, lp.ArrRef)
+		if lp.LocalRef != "" {
+			if src, ok, err := e.sources.openLocalSource(ctx, lp.LocalRef, releaseID); ok {
+				if err != nil {
+					return false, err
+				}
+				_ = src.Close()
+				return true, nil
+			}
+			f, err := e.sources.openLocalFile(ctx, lp.LocalRef)
 			if err != nil {
 				return false, err
 			}
@@ -1059,8 +1228,13 @@ func (e *Engine) Open(ctx context.Context, releaseID string, payload []byte) (co
 		if e.sources == nil {
 			return nil, plugins.ErrUnavailable
 		}
-		if lp.ArrRef != "" {
-			f, err := e.sources.openArrFile(ctx, lp.ArrRef)
+		if lp.LocalRef != "" {
+			if src, ok, err := e.sources.openLocalSource(ctx, lp.LocalRef, releaseID); ok {
+				return src, err
+			}
+		}
+		if lp.LocalRef != "" {
+			f, err := e.sources.openLocalFile(ctx, lp.LocalRef)
 			if err != nil {
 				return nil, err
 			}

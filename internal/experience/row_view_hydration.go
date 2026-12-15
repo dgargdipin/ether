@@ -180,6 +180,7 @@ func RowViewHydrateEntries(ctx context.Context, viewer *core.User, refs []core.N
 		}
 		var otherRefs []core.NeutralEntryRef
 		var otherIndexes []int
+		var discoveryTitles []core.Title
 		for i, ref := range part {
 			if ref.Kind != string(frontend.RowEntryTitle) {
 				otherRefs = append(otherRefs, ref)
@@ -205,11 +206,17 @@ func RowViewHydrateEntries(ctx context.Context, viewer *core.User, refs []core.N
 				}
 				t = *resolved
 			}
-			if !vis.RowTitle(ctx, viewer, &t, ref.Watchlist) {
+			if !vis.Playable(ctx, viewer, &t) {
 				return nil, core.ErrNotFound
+			}
+			if !ref.Watchlist {
+				discoveryTitles = append(discoveryTitles, t)
 			}
 			copy := t
 			out[i] = frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &copy}
+		}
+		if len(discoveryTitles) > 0 && len(vis.Available(ctx, viewer, discoveryTitles)) != len(discoveryTitles) {
+			return nil, core.ErrNotFound
 		}
 		if len(otherRefs) > 0 {
 			entries, e := RowViewHydrateLegacy(ctx, viewer, otherRefs, one, cached)

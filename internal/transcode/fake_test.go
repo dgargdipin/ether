@@ -45,6 +45,7 @@ type fakeRunner struct {
 	starts        [][]string
 	procs         []*fakeProc
 	runFunc       func(ctx context.Context, cmd Command) error
+	segGate       chan struct{} // when set, an HLS run writes each segment only after a receive
 	startError    error
 	noPause       bool // processes cannot be suspended (Windows)
 
@@ -241,6 +242,8 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 		resumed: make(chan struct{}),
 		args:    cmd.Args,
 		noPause: f.noPause,
+		gate:    f.segGate,
+		last:    -1, // nothing written yet
 	}
 	close(p.resumed)
 	stderr := ""
@@ -266,14 +269,21 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 		f.emptyOnceDone = true
 		emptyAt = startNum
 	}
-	if argValue(cmd.Args, "-f") == "matroska" {
+	switch {
+	case strings.HasPrefix(cmd.Args[len(cmd.Args)-1], "tcp://"):
+		// Decoder command tests inspect the launch without reading raw
+		// media. Keep the fake process alive until the decoder closes.
+		return &blockedProc{done: make(chan struct{})}, nil
+	case argValue(cmd.Args, "-f") == "matroska":
 		go p.simulateHTTP(cmd, f.httpPayload)
-	} else if argValue(cmd.Args, "-f") == "dash" {
+	case argValue(cmd.Args, "-f") == "dash":
 		go p.simulateDASH(cmd, f.segDelay, f.dashEnd, f.dashHold, f.failAfter, fail, stderr)
-	} else if fakeChunked(cmd.Args) {
+	case fakeChunked(cmd.Args):
 		go p.simulateChunks(cmd, f.segDelay, f.chunkGOP, f.chunkEnd, f.chunkAudioEnd, f.lastSeg, f.failAfter, f.eofAfter, emptyAt, fail, stderr)
-	} else {
+	case argValue(cmd.Args, "-segment_format") == "matroska" || argValue(cmd.Args, "-hls_segment_filename") != "":
 		go p.simulate(cmd, f.segDelay, f.lastSeg, f.failAfter, f.eofAfter, emptyAt, fail, stderr)
+	default:
+		return nil, fmt.Errorf("fakeRunner: unsupported output args %q", cmd.Args)
 	}
 	f.procs = append(f.procs, p)
 	return p, nil
@@ -320,6 +330,7 @@ type fakeProc struct {
 	pauses  int
 	killed  bool
 	noPause bool
+	gate    <-chan struct{}
 }
 
 func (p *fakeProc) Done() <-chan struct{} { return p.done }
@@ -417,6 +428,10 @@ func (p *fakeProc) wasKilled() bool {
 // refuse replacement while the polling reader holds the previous playlist;
 // never silently discard that update and pretend all segments were published.
 func (p *fakeProc) publish(path string, data []byte) bool {
+	if !filepath.IsAbs(path) {
+		p.err = fmt.Errorf("fake muxer output path must be absolute: %q", path)
+		return false
+	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		p.err = fmt.Errorf("fake muxer write: %w", err)
@@ -503,6 +518,14 @@ func (p *fakeProc) simulate(cmd Command, delay time.Duration, lastSeg, failAfter
 		if !p.awaitResume() {
 			p.err = errors.New("signal: killed")
 			return
+		}
+		if p.gate != nil {
+			select {
+			case <-p.kill:
+				p.err = errors.New("signal: killed")
+				return
+			case <-p.gate:
+			}
 		}
 		select {
 		case <-p.kill:
@@ -803,6 +826,18 @@ func (p *fakeProc) simulateDASH(cmd Command, delay, end time.Duration, hold bool
 	}
 }
 
+func (m *Manager) setTestState(st hardwareState) *Manager {
+	cp := st
+	m.state.Store(&cp)
+	return m
+}
+
+func (m *Manager) editTestState(fn func(*hardwareState)) {
+	cp := *m.hardware()
+	fn(&cp)
+	m.state.Store(&cp)
+}
+
 // newTestManager builds a Manager on the fake runner with dummy tool files.
 func newTestManager(t *testing.T, fr *fakeRunner, cfg config.Transcode, opts ...Option) *Manager {
 	t.Helper()
@@ -814,13 +849,12 @@ func newTestManager(t *testing.T, fr *fakeRunner, cfg config.Transcode, opts ...
 			t.Fatal(err)
 		}
 	}
-	cfg.FFmpegPath, cfg.FFprobePath = ff, fp
 	if cfg.TempDir == "" {
 		cfg.TempDir = filepath.Join(dir, "tmp")
 	}
 	all := append([]Option{
 		WithRunner(fr),
-		withFinder(finder{goos: "darwin", isExec: isExecutable}),
+		withFinder(finder{goos: "darwin", exeDir: dir, isExec: isExecutable}),
 		WithBuffering(24*time.Second, 0, 0),
 		withPollInterval(5 * time.Millisecond),
 		// Generous: a race-instrumented run on a busy CI runner can take
@@ -834,14 +868,13 @@ func newTestManager(t *testing.T, fr *fakeRunner, cfg config.Transcode, opts ...
 	}
 	// The fake runner's ffprobe replies belong to source probes. Synthetic
 	// capability probes must not consume those replies or race call assertions.
-	if cache, ok := m.feat.decode.(*decodeProbeCache); ok {
+	if cache, ok := m.hardware().feat.decode.(*decodeProbeCache); ok {
 		cache.close()
 	}
-	m.feat.decode = testFeatures().decode
-	if cache, ok := m.feat.qsvToneMap.(*qsvToneMapCache); ok {
-		cache.close()
-	}
-	m.feat.qsvToneMap = nil
+	m.editTestState(func(st *hardwareState) {
+		st.feat.decode = testFeatures().decode
+		st.feat.qsvToneMap = nil
+	})
 	t.Cleanup(func() { _ = m.Close() })
 	return m
 }

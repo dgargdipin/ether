@@ -48,7 +48,7 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 			for k := range md.Media[j].Part {
 				part := &md.Media[j].Part[k]
 				key, release, found := s.partTitle(part.ID)
-				if !found || key.IsPluginKey() {
+				if !found || s.isExpKindKey(key) || release == frontend.MoreVersionsSelector {
 					continue
 				}
 				t := target{key, release}
@@ -65,7 +65,7 @@ func (s *Server) projectFileAvailability(r *http.Request, mc *model.MediaContain
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg().Plex.FileCheckTimeoutOrDefault())
 	defer cancel()
 	pr := FromContext(ctx)
-	if len(mc.Metadata) > 1 || libraryToolClient(pr) {
+	if len(mc.Metadata) > 1 || libraryToolClient(pr) || (pr != nil && pr.versionDiscoveryOnPlay) {
 		// Plex apps ask checkFiles for the one detail page a viewer opened.
 		// A batched lookup (/library/metadata/1,2,…?checkFiles=1), or any
 		// lookup from a monitoring or library tool, reconciles a catalogue

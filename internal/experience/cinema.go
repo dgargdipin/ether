@@ -1,6 +1,8 @@
 package experience
 
 import (
+	"context"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -17,30 +19,13 @@ type CinemaCandidate struct {
 // the feature itself, non-movies, and watched titles are skipped, and each
 // movie contributes its first playable trailer or teaser.
 func SelectCinemaTrailers(feature core.RatingKey, candidates []CinemaCandidate, limit int) []frontend.Extra {
-	if limit <= 0 {
-		return nil
+	titles := make([]core.Title, len(candidates))
+	for i, candidate := range candidates {
+		titles[i] = candidate.Title
 	}
-	if limit > frontend.MaxExtras {
-		limit = frontend.MaxExtras
-	}
-	var out []frontend.Extra
-	checked := 0
-	for _, candidate := range candidates {
-		if len(out) >= limit || checked >= 12 {
-			break
-		}
-		title := candidate.Title
-		if title.Key == feature || title.Type != core.TypeMovie || candidate.Watched {
-			continue
-		}
-		checked++
-		for _, clip := range candidate.Extras {
-			if clip.Key == 0 || (clip.Kind != "trailer" && clip.Kind != "teaser") {
-				continue
-			}
-			out = append(out, clip)
-			break
-		}
-	}
-	return out
+	return frontend.SelectCinemaTrailers(context.Background(), core.Title{Key: feature}, titles, limit,
+		func(i int, _ core.Title) bool { return candidates[i].Watched },
+		func(i int, _ core.Title) []frontend.Extra { return candidates[i].Extras },
+		func(core.RatingKey) bool { return true },
+	)
 }

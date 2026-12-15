@@ -140,9 +140,10 @@ func TestRulesMigrationKeepsEveryChoice(t *testing.T) {
 	// Seed titles matching our libraries for playback verification.
 	plainMovie := core.Title{Key: core.MovieKey(701), Type: core.TypeMovie, Title: "Plain Movie", Year: 2022, Released: time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC)}
 	favMovie := core.Title{Key: core.MovieKey(702), Type: core.TypeMovie, Title: "Fav Movie", Year: 2022, Released: time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC)}
-	plainShow := core.Title{Key: core.ShowKey(801), Type: core.TypeShow, Title: "Plain Show", Year: 2022, Released: time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC)}
-	favShow := core.Title{Key: core.ShowKey(802), Type: core.TypeShow, Title: "Fav Show", Year: 2022, Released: time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC)}
-	animeShow := core.Title{Key: core.ShowKey(803), Type: core.TypeShow, Title: "Anime Show", Year: 2022, Released: time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC), Genres: []string{"Animation"}}
+	showReleased := time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC)
+	plainShow := core.Title{Key: core.ShowKey(801), Type: core.TypeShow, Title: "Plain Show", Year: 2022, Released: showReleased, LastAirDate: showReleased.AddDate(0, 0, 63), LeafCount: 10}
+	favShow := core.Title{Key: core.ShowKey(802), Type: core.TypeShow, Title: "Fav Show", Year: 2022, Released: showReleased, LastAirDate: showReleased.AddDate(0, 0, 35), LeafCount: 6}
+	animeShow := core.Title{Key: core.ShowKey(803), Type: core.TypeShow, Title: "Anime Show", Year: 2022, Released: showReleased, LastAirDate: showReleased.AddDate(0, 0, 77), LeafCount: 12, Genres: []string{"Animation"}}
 	for _, title := range []core.Title{plainMovie, favMovie, plainShow, favShow, animeShow} {
 		if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
 			t.Fatal(err)

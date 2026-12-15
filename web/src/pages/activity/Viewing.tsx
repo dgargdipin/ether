@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../components/ConsoleImage";
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
 import { CheckCircle2, Clock, PlayCircle, Users2 } from "lucide-react";
 import {
@@ -46,7 +47,7 @@ function TitleThumb({
 
 function ViewerAvatar({ user, label }: { user?: EtherUser; label: string }) {
   return user?.thumb ? (
-    <img src={user.thumb} alt="" className="size-8 shrink-0 rounded-full object-cover" />
+    <ConsoleImage src={user.thumb} alt="" className="size-8 shrink-0 rounded-full object-cover" />
   ) : (
     <span className="grid size-8 shrink-0 place-items-center rounded-full bg-viz-5/20 text-xs font-semibold uppercase text-fg">
       {label.slice(0, 1)}
@@ -59,7 +60,7 @@ const rank = (items: Bucket[] | undefined, leading?: (b: Bucket) => React.ReactN
     .filter((b) => b.label)
     .slice(0, 10)
     .map((b, i) => ({
-      key: `${b.label}-${i}`,
+      key: b.channelId ? `channel:${b.channelId}` : (b.key ?? `${b.label}-${i}`),
       label: b.label,
       value: hoursOf(b.watchedMs),
       detail: tn(b.plays, "{count} play", "{count} plays"),
@@ -128,7 +129,7 @@ export function Viewing({
         <Kpi
           label={t("Plays")}
           value={formatNumber(s.plays, 0)}
-          detail={tn(s.users.length, "{count} viewer", "{count} viewers")}
+          detail={tn(s.uniqueViewers ?? s.users.length, "{count} viewer", "{count} viewers")}
           icon={<PlayCircle size={18} />}
           tone="info"
         />
@@ -189,7 +190,7 @@ export function Viewing({
             height={180}
             valueFormat={(v) => fixed(v, v < 10 ? 1 : 0)}
             data={s.daily.map((b, i) => ({
-              key: `${b.label}-${i}`,
+              key: b.channelId ? `channel:${b.channelId}` : (b.key ?? `${b.label}-${i}`),
               label: b.label,
               value: hoursOf(b.watchedMs),
               detail: tn(b.plays, "{count} play", "{count} plays"),

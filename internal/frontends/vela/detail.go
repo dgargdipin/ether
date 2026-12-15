@@ -151,7 +151,7 @@ func (i *instance) detailChildren(r *http.Request, v *frontend.Viewer, token str
 		return err
 	}
 	items := page.Items
-	if isShow && d.Title.PrimaryChildLevel == "" {
+	if isShow && !key.IsLocalFolderKey() && d.Title.PrimaryChildLevel == "" {
 		items = filterPrimaryBranchItems(d.Title, items)
 	}
 	converted, err := i.titles(r, v, token, items)
@@ -165,6 +165,9 @@ func (i *instance) detailChildren(r *http.Request, v *frontend.Viewer, token str
 	out["seasons"] = converted
 	for _, season := range items {
 		if season.Key.Kind() != frontend.KindSeason && season.Type != frontend.TypeSeason {
+			continue
+		}
+		if season.Season == 0 && season.Key.Kind() == frontend.KindSeason {
 			continue
 		}
 		episodes, err := i.host.Experience.Children(r.Context(), v, requestDevice(r), season.Key, frontend.ItemQuery{Limit: 50, NoTotal: true})

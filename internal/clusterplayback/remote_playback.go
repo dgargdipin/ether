@@ -45,6 +45,7 @@ type remotePreparation struct {
 	snapshot                     *core.PlaySession
 	done                         chan struct{}
 	preparing, retiring, retired bool
+	retirementProven             bool
 	pins                         int
 	uses                         int
 	activityVersion              uint64
@@ -116,12 +117,43 @@ func (p *RemotePlayback) PrepareSurfaceSource(c context.Context, v *core.User, k
 	if v == nil || v.ID <= 0 || caps.ClientID == "" {
 		return nil, nil, core.ErrUnauthorized
 	}
-	if prior, ok := p.SessionForSurface(string(caps.Protocol), v.ID, caps.ClientID, k, release, exact); ok {
-		if _, err := p.CurrentSource(c, prior.ID); err != nil {
-			return nil, p.lifetime(prior.ID), err
+	selection := remoteReuseSelection(string(caps.Protocol), v.ID, caps.ClientID, k, release, exact)
+	for c.Err() == nil {
+		p.mu.Lock()
+		entry, joining := p.selectPreparationLocked(selection)
+		prior := p.entrySnapshotLocked(entry, p.o.Now())
+		p.mu.Unlock()
+		if entry == nil && joining == nil {
+			break
 		}
-		p.Touch(prior.ID)
-		return prior, p.lifetime(prior.ID), nil
+		if entry != nil {
+			life := remoteLifetime{p: p, e: entry}
+			if _, err := p.CurrentSource(c, prior.ID); err == nil {
+				p.Touch(prior.ID)
+				return prior, life, nil
+			} else {
+				// A failed status call alone leaves ownership uncertain.
+				if p.r.retiredSourceBoot(c, entry.owner) == nil {
+					p.finishRetirement(entry)
+				}
+				p.mu.Lock()
+				proven := entry.retirementProven
+				p.mu.Unlock()
+				if !proven {
+					return nil, life, err
+				}
+			}
+			joining = entry
+		}
+		life := remoteLifetime{p: p, e: joining}
+		select {
+		case <-life.Done():
+		case <-c.Done():
+			return nil, life, c.Err()
+		}
+	}
+	if err := c.Err(); err != nil {
+		return nil, nil, err
 	}
 	owner, err := p.o.SelectSource(c)
 	if err != nil {
@@ -154,14 +186,14 @@ func (p *RemotePlayback) PrepareSurfaceSource(c context.Context, v *core.User, k
 		entry.activity = p.o.Now()
 		entry.mode++
 		entry.prepared = prepared
-		entry.snapshot = &core.PlaySession{ID: id, UserID: v.ID, ClientID: caps.ClientID, Key: k, Client: caps, Info: prepared.Info, StartedAt: entry.activity, PreparedOnly: true, RequiresRemux: prepared.RequiresRemux, Resolution: &core.Resolution{Title: k, HealthVerified: prepared.HealthVerified, Release: core.Release{ID: prepared.ReleaseID, Protocol: prepared.ReleaseProtocol}}, Source: remoteSource{revision: prepared.Revision, release: prepared.ReleaseID, size: prepared.Info.Size}}
+		entry.snapshot = &core.PlaySession{ID: id, UserID: v.ID, ClientID: caps.ClientID, Key: k, Client: caps, Info: prepared.Info, PlaybackSource: prepared.PlaybackSource, StartedAt: entry.activity, PreparedOnly: true, RequiresRemux: prepared.RequiresRemux, Resolution: &core.Resolution{Title: k, HealthVerified: prepared.HealthVerified, Release: core.Release{ID: prepared.ReleaseID, Protocol: prepared.ReleaseProtocol}}, Source: remoteSource{revision: prepared.Revision, release: prepared.ReleaseID, size: prepared.Info.Size}}
 	} else {
 		entry.retiring = true
 		if err == nil {
 			err = ErrDenied
 		}
 	}
-	snapshot := copyPlaySession(entry.snapshot)
+	snapshot := p.entrySnapshotLocked(entry, p.o.Now())
 	p.mu.Unlock()
 	return snapshot, life, err
 }
@@ -193,13 +225,13 @@ func (p *RemotePlayback) Session(id string) (*core.PlaySession, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.entries[id]
-	if e == nil || e.retired || e.retiring || e.snapshot == nil {
-		if o := p.observed[id]; o != nil {
-			return copyPlaySession(o.snapshot), true
-		}
-		return nil, false
+	if snapshot := p.entrySnapshotLocked(e, p.o.Now()); snapshot != nil {
+		return snapshot, true
 	}
-	return copyPlaySession(e.snapshot), true
+	if o := p.observed[id]; o != nil {
+		return copyPlaySession(o.snapshot), true
+	}
+	return nil, false
 }
 
 // WebDAVFileMetadata reads the source owner's pinned preparation metadata
@@ -221,16 +253,42 @@ func (p *RemotePlayback) SessionFor(viewer int64, client string, k core.RatingKe
 func (p *RemotePlayback) SessionForSurface(surface string, viewer int64, client string, k core.RatingKey, release string, exact bool) (*core.PlaySession, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, e := range p.entries {
-		if e.retiring || e.retired || e.snapshot == nil {
+	entry, _ := p.selectPreparationLocked(remoteReuseSelection(surface, viewer, client, k, release, exact))
+	snapshot := p.entrySnapshotLocked(entry, p.o.Now())
+	return snapshot, snapshot != nil
+}
+
+func remoteReuseSelection(surface string, viewer int64, client string, title core.RatingKey, release string, exact bool) core.SessionSelection {
+	return core.SessionSelection{
+		Purpose: core.ReuseSession, Release: release, Exact: exact,
+		Scope: &core.SessionScope{Surface: surface, AnySurface: surface == "", Viewer: viewer, ClientID: client, Title: title},
+	}
+}
+
+func (e *remotePreparation) candidate() core.SessionCandidate {
+	s := e.snapshot
+	return core.SessionCandidate{
+		ID: s.ID, Surface: string(s.Client.Protocol), Viewer: s.UserID, ClientID: s.ClientID,
+		Title: s.Key, Release: e.prepared.ReleaseID, Opened: !s.PreparedOnly, StartedAt: s.StartedAt,
+	}
+}
+
+func (p *RemotePlayback) selectPreparationLocked(selection core.SessionSelection) (live, joining *remotePreparation) {
+	var best, bestJoining *core.SessionCandidate
+	for _, entry := range p.entries {
+		if entry.retired || entry.snapshot == nil {
 			continue
 		}
-		s := e.snapshot
-		if s.UserID == viewer && s.ClientID == client && s.Key == k && (surface == "" || string(s.Client.Protocol) == surface) && (!exact || e.prepared.ReleaseID == release) {
-			return copyPlaySession(s), true
+		candidate := entry.candidate()
+		if entry.retiring {
+			if entry.retirementProven && selection.Prefers(candidate, bestJoining) {
+				joining, bestJoining = entry, &candidate
+			}
+		} else if selection.Prefers(candidate, best) {
+			live, best = entry, &candidate
 		}
 	}
-	return nil, false
+	return live, joining
 }
 
 // SetPauseRetention updates how long an explicitly paused session is kept
@@ -271,18 +329,26 @@ func (p *RemotePlayback) entryLivenessLocked(e *remotePreparation, now time.Time
 	return core.EvaluateSessionLiveness(in, now)
 }
 
+// entrySnapshotLocked projects the preparation's current activity onto its session.
+func (p *RemotePlayback) entrySnapshotLocked(e *remotePreparation, now time.Time) *core.PlaySession {
+	if e == nil || e.retiring || e.retired || e.snapshot == nil {
+		return nil
+	}
+	snapshot := copyPlaySession(e.snapshot)
+	snapshot.ViewerState = e.state
+	snapshot.LastActive = e.activity
+	snapshot.Liveness = p.entryLivenessLocked(e, now).State
+	return snapshot
+}
+
 func (p *RemotePlayback) Sessions() []*core.PlaySession {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.o.Now()
 	var list []*core.PlaySession
 	for _, e := range p.entries {
-		if !e.retiring && !e.retired && e.snapshot != nil {
-			cp := copyPlaySession(e.snapshot)
-			cp.ViewerState = e.state
-			cp.LastActive = e.activity
-			cp.Liveness = p.entryLivenessLocked(e, now).State
-			list = append(list, cp)
+		if snapshot := p.entrySnapshotLocked(e, now); snapshot != nil {
+			list = append(list, snapshot)
 		}
 	}
 	return list
@@ -396,39 +462,39 @@ func (p *RemotePlayback) UnpinSourceRevision(id string) {
 }
 func (p *RemotePlayback) tick(c context.Context) error {
 	p.mu.Lock()
-	list := make([]*remotePreparation, 0, len(p.entries))
-	var observe []*remotePreparation
+	type observation struct {
+		entry  *remotePreparation
+		retire bool
+	}
+	var list []observation
 	now := p.o.Now()
 	for _, e := range p.entries {
 		p.expireLocked(e, now)
-		if !e.retired && !e.retiring && !e.preparing {
-			observe = append(observe, e)
-		}
-		if e.retiring && !e.retired && !e.preparing && e.uses == 0 {
-			list = append(list, e)
+		if !e.retired && !e.retirementProven && !e.preparing {
+			list = append(list, observation{entry: e, retire: e.retiring && e.uses == 0})
 		}
 	}
 	p.mu.Unlock()
 	var result error
-	for _, e := range observe {
-		retired, err := p.r.PreparedSourceRetired(c, e.owner, e.operation)
-		if err != nil {
-			result = ErrPending
+	replaced := make(map[nodewire.Identity]bool)
+	for _, item := range list {
+		e := item.entry
+		gone, checked := replaced[e.owner]
+		if !checked {
+			gone = p.r.retiredSourceBoot(c, e.owner) == nil
+			replaced[e.owner] = gone
+		}
+		if gone {
+			p.finishRetirement(e)
 			continue
 		}
-		if retired {
-			p.finishRetirement(e)
-		}
-	}
-	if err := p.tickActivity(c); err != nil {
-		result = err
-	}
-	for _, e := range list {
-		// Stop/idle has already sealed this preparation and joined its local
-		// uses. An authenticated replacement proves the old source process
-		// and its callbacks are gone even when no RPC receipt can be fetched.
-		if p.r.retiredSourceBoot(c, e.owner) == nil {
-			p.finishRetirement(e)
+		if !item.retire {
+			retired, err := p.r.PreparedSourceRetired(c, e.owner, e.operation)
+			if err != nil {
+				result = ErrPending
+			} else if retired {
+				p.finishRetirement(e)
+			}
 			continue
 		}
 		retired, err := p.r.RetirePreparedSource(c, e.owner, e.operation)
@@ -437,6 +503,9 @@ func (p *RemotePlayback) tick(c context.Context) error {
 			continue
 		}
 		p.finishRetirement(e)
+	}
+	if err := p.tickActivity(c); err != nil {
+		result = err
 	}
 	return result
 }
@@ -518,13 +587,20 @@ func (p *RemotePlayback) expireLocked(e *remotePreparation, now time.Time) {
 func (p *RemotePlayback) endUse(e *remotePreparation) {
 	p.mu.Lock()
 	e.uses--
+	p.settleRetirementLocked(e)
 	p.mu.Unlock()
 }
 
 func (p *RemotePlayback) finishRetirement(e *remotePreparation) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !e.retired {
+	e.retiring = true
+	e.retirementProven = true
+	p.settleRetirementLocked(e)
+}
+
+func (p *RemotePlayback) settleRetirementLocked(e *remotePreparation) {
+	if e.retirementProven && !e.retired && e.uses == 0 && !e.preparing {
 		e.retired = true
 		close(e.done)
 	}

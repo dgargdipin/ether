@@ -17,7 +17,8 @@ type ScopedCollection struct {
 	Unrestricted func(*core.User) bool
 	// TitleAllowed overrides Visibility.TitleAllowed when the host adds
 	// protocol-specific rating checks (e.g. Plex overlay ratings).
-	TitleAllowed func(*core.User, *core.Title) bool
+	TitleAllowed   func(context.Context, *core.User, *core.Title) bool
+	PreloadRatings func(context.Context, *core.User, []core.Title) context.Context
 	// Openable overrides released-member admission with the host's batched
 	// openable-title check so ChildCount and Page share identical filtering.
 	Openable func(context.Context, *core.User, []core.Title) []core.Title
@@ -30,11 +31,11 @@ func (s ScopedCollection) now() time.Time {
 	return time.Now()
 }
 
-func (s ScopedCollection) titleAllowed(viewer *core.User, title *core.Title) bool {
+func (s ScopedCollection) titleAllowed(ctx context.Context, viewer *core.User, title *core.Title) bool {
 	if s.TitleAllowed != nil {
-		return s.TitleAllowed(viewer, title) && s.Visibility.TitleAllowed(viewer, title)
+		return s.TitleAllowed(ctx, viewer, title) && s.Visibility.TitleAllowedContext(ctx, viewer, title)
 	}
-	return s.Visibility.TitleAllowed(viewer, title)
+	return s.Visibility.TitleAllowedContext(ctx, viewer, title)
 }
 
 func (s ScopedCollection) Items(ctx context.Context, viewer *core.User, key core.RatingKey, deviceClass string) ([]core.Title, error) {
@@ -51,13 +52,16 @@ func (s ScopedCollection) Items(ctx context.Context, viewer *core.User, key core
 	if s.Openable == nil && !unrestricted {
 		return s.Visibility.UpcomingItems(ctx, viewer, page.Items, s.Now), nil
 	}
+	if s.PreloadRatings != nil {
+		ctx = s.PreloadRatings(ctx, viewer, page.Items)
+	}
 	nowVal := s.now()
 	allowed := make([]bool, len(page.Items))
 	future := make([]bool, len(page.Items))
 	var released []core.Title
 	for i := range page.Items {
 		title := &page.Items[i]
-		if title.Released.IsZero() || !s.titleAllowed(viewer, title) {
+		if title.Released.IsZero() || !s.titleAllowed(ctx, viewer, title) {
 			continue
 		}
 		if !unrestricted && !s.Visibility.Playable(ctx, viewer, title) {
@@ -167,7 +171,7 @@ func (s ScopedCollection) Placeholder(ctx context.Context, viewer *core.User, ke
 	} else {
 		title, collection, err = source.FindPlaceholder(ctx, viewer, key, device)
 	}
-	if err != nil || title == nil || !s.titleAllowed(viewer, title) {
+	if err != nil || title == nil || !s.titleAllowed(ctx, viewer, title) {
 		return nil, 0, core.ErrNotFound
 	}
 	if _, err = s.Get(ctx, viewer, collection, "", false); err != nil {

@@ -327,3 +327,68 @@ func TestPickedSlotStaleMemoryKeyedPerReleaseAndStepDownPreservesAuto(t *testing
 		t.Fatalf("ResumedVersion after step-down = (%s, %q, %v); want Auto UHD preserved", resumedRel.ID, resumedSel, ok)
 	}
 }
+
+// Jellyfin, Emby and Vela open a picked version as the exact release their
+// menu listed under its slot. The play records that slot, as a slot opened by
+// its selector does: replaying the pick continues the same release without
+// resolving again, and Auto keeps its own choice instead of the picked file.
+func TestPickedSlotReleaseRecordsItsSlot(t *testing.T) {
+	ctx := context.Background()
+	withDB := func() harnessOpt {
+		dir := t.TempDir()
+		db, err := store.Open(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return func(h *harness, o *Options) {
+			h.db = db
+			h.dataDir = dir
+			o.DataDir = dir
+		}
+	}
+	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute), mkv("B", 20000, time.Minute)}, []string{"A", "B"}, withDB())
+	slot := core.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUifQ"
+	caps := defaultCaps("picked-slot")
+	picked := core.WithPickedVersionSlot(ctx, "B", slot)
+
+	first, err := h.m.PrepareExactVariant(picked, owner, movieKey, caps, "B")
+	if err != nil || first.Resolution.Release.ID != "B" {
+		t.Fatalf("picked play: %+v %v", first, err)
+	}
+	h.m.Stop(first.ID)
+	if _, rel, sel, ok := h.m.ResumedVersion(ctx, owner, movieKey, caps); !ok || rel.ID != "B" || sel != slot {
+		t.Fatalf("recorded (%s, %q, %v), want B under its slot", rel.ID, sel, ok)
+	}
+
+	calls := h.resolver.callCount()
+	again, err := h.m.PrepareExactVariant(picked, owner, movieKey, caps, "B")
+	if err != nil || again.Resolution.Release.ID != "B" {
+		t.Fatalf("second picked play: %+v %v", again, err)
+	}
+	if h.resolver.callCount() != calls {
+		t.Fatalf("second picked play resolved again (%d -> %d)", calls, h.resolver.callCount())
+	}
+	h.m.Stop(again.ID)
+	if _, rel, sel, ok := h.m.ResumedVersion(ctx, owner, movieKey, caps); !ok || rel.ID != "B" || sel != slot {
+		t.Fatalf("second play recorded (%s, %q, %v), want B under its slot", rel.ID, sel, ok)
+	}
+
+	auto, err := h.m.Prepare(ctx, owner, movieKey, caps)
+	if err != nil || auto.Resolution.Release.ID != "A" {
+		t.Fatalf("Auto after a picked play = %+v, %v; want A", auto, err)
+	}
+	h.m.Stop(auto.ID)
+
+	// Without the slot (a release picked as itself), the record names the
+	// release, as before.
+	plain := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute), mkv("B", 20000, time.Minute)}, []string{"A", "B"}, withDB())
+	ps, err := plain.m.PrepareExactVariant(ctx, owner, movieKey, caps, "B")
+	if err != nil || ps.Resolution.Release.ID != "B" {
+		t.Fatalf("plain pick: %+v %v", ps, err)
+	}
+	plain.m.Stop(ps.ID)
+	if _, rel, sel, ok := plain.m.ResumedVersion(ctx, owner, movieKey, caps); !ok || rel.ID != "B" || sel != "B" {
+		t.Fatalf("plain pick recorded (%s, %q, %v), want B", rel.ID, sel, ok)
+	}
+}

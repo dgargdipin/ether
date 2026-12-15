@@ -40,7 +40,7 @@ func (i *instance) playlist(w http.ResponseWriter, r *http.Request) {
 	guide.RawPath = ""
 	guide.RawQuery = ""
 	guide.Fragment = ""
-	channels, err := i.host.LiveTV.Channels(r.Context(), viewer)
+	channels, err := i.host.LiveTV.Channels(frontend.WithLiveApp(r.Context(), "m3u"), viewer)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
@@ -93,7 +93,7 @@ func (i *instance) playlist(w http.ResponseWriter, r *http.Request) {
 		channelURL.Path = strings.TrimRight(u.Path, "/") + path + base64.RawURLEncoding.EncodeToString([]byte(channel.ID)) + "/live/index.m3u8"
 		channelURL.RawPath = ""
 		channelURL.RawQuery = ""
-		group := channel.Group
+		group := strings.TrimSpace(channel.Group)
 		if len(channel.Groups) > 0 {
 			group = channel.Groups[0].Name
 		}

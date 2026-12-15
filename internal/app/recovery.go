@@ -55,6 +55,8 @@ import (
 // Mounted at startup.RecoveryPrefix (LAN-only, like the console):
 //
 //	GET  access                 which sign-ins are available; granted
+//	GET  details                why the start failed (the public status
+//	                            carries only the failure's code)
 //	POST local                  {username, password} → {token}
 //	POST code                   {code} → {token}
 //	POST pin, POST pin/{handle}  Plex sign-in → {token}
@@ -288,6 +290,7 @@ func (rc *recovery) handler() http.Handler {
 	mux.HandleFunc("POST "+prefix+"/code", rc.mutating(rc.codeSignIn))
 	mux.HandleFunc("POST "+prefix+"/pin", rc.mutating(rc.startPIN))
 	mux.HandleFunc("POST "+prefix+"/pin/{handle}", rc.mutating(rc.pollPIN))
+	mux.HandleFunc("GET "+prefix+"/details", rc.details)
 	mux.HandleFunc("GET "+prefix+"/backups", rc.authed(rc.backups))
 	mux.HandleFunc("POST "+prefix+"/restore/snapshot/{name}", rc.mutating(rc.authed(rc.restoreSnapshot)))
 	mux.HandleFunc("POST "+prefix+"/restore/undo", rc.mutating(rc.authed(rc.restoreUndo)))
@@ -337,18 +340,26 @@ func (rc *recovery) open(r *http.Request, f nodeFacts) bool {
 // authed admits a valid recovery token, or an open setup.
 func (rc *recovery) authed(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		f := rc.facts()
-		if !f.Standalone() {
-			recoveryError(w, http.StatusConflict, "guided_restore", "this server's database cannot be restored from here")
-			return
-		}
-		if rc.validToken(r.Header.Get(recoveryTokenHeader)) || rc.open(r, f) {
+		if rc.signedIn(w, r) {
 			rc.touch()
 			next(w, r)
-			return
 		}
-		recoveryError(w, http.StatusUnauthorized, "unauthorized", "sign in as the owner to restore")
 	}
+}
+
+// signedIn reports whether r carries a valid recovery token or comes from
+// an open setup, and answers it when not.
+func (rc *recovery) signedIn(w http.ResponseWriter, r *http.Request) bool {
+	f := rc.facts()
+	if !f.Standalone() {
+		recoveryError(w, http.StatusConflict, "guided_restore", "this server's database cannot be restored from here")
+		return false
+	}
+	if rc.validToken(r.Header.Get(recoveryTokenHeader)) || rc.open(r, f) {
+		return true
+	}
+	recoveryError(w, http.StatusUnauthorized, "unauthorized", "sign in as the owner to restore")
+	return false
 }
 
 func (rc *recovery) validToken(token string) bool {
@@ -682,6 +693,19 @@ func (rc *recovery) pollPIN(w http.ResponseWriter, r *http.Request) {
 	}
 	rc.log.Info("recovery: owner signed in on the startup page", "method", "plex", "account", strconv.FormatInt(acct.ID, 10))
 	recoveryJSON(w, http.StatusOK, map[string]any{"done": true, "token": rc.issueToken()})
+}
+
+// details is the failed start's error for the signed-in owner. Reading it
+// does not hold the retry, as using the page does.
+func (rc *recovery) details(w http.ResponseWriter, r *http.Request) {
+	if !rc.signedIn(w, r) {
+		return
+	}
+	detail := ""
+	if f := rc.front.tracker.Snapshot().Failure; f != nil {
+		detail = f.Detail
+	}
+	recoveryJSON(w, http.StatusOK, map[string]string{"detail": detail})
 }
 
 // ---- Restores -------------------------------------------------------------------

@@ -4,7 +4,7 @@
  * array where the spec leaves the envelope open.
  */
 import type { AgentMessage, AgentPanelLabels } from "@braedonsaunders/appkit-ai/react";
-import { t } from "../../i18n";
+import { getLocale, msg, t } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 import { textOf, type Descriptor } from "../../lib/extend";
 
@@ -60,12 +60,19 @@ export async function fetchAgentStatus(): Promise<AgentStatus> {
   return parseAgentStatus(await apiFetch<unknown>("/agent/status"));
 }
 
+function threadDate(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value !== "number") return undefined;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
+}
+
 export function parseThreads(value: unknown): AgentThreadSummary[] {
   return listOf<Record_>(value, "threads").map((thread) => ({
     id: String(thread.id ?? ""),
     title: typeof thread.title === "string" && thread.title ? thread.title : t("Conversation"),
-    createdAt: typeof thread.createdAt === "string" ? thread.createdAt : undefined,
-    updatedAt: typeof thread.updatedAt === "string" ? thread.updatedAt : undefined,
+    createdAt: threadDate(thread.createdAt),
+    updatedAt: threadDate(thread.updatedAt),
   }));
 }
 
@@ -80,10 +87,59 @@ export interface AgentMessagesPage {
   running: boolean;
 }
 
+const curationApprovalCategories = new Set([
+  "Update Home screen",
+  "Reset Home screen",
+  "Change catalogue visibility",
+  "Adjust viewer recommendations",
+  "Change preferred languages",
+  "Undo a change",
+]);
+
+const curationDetailLabels = new Set<string>([
+  msg("Page"),
+  msg("Viewer"),
+  msg("Summary"),
+  msg("New collections"),
+  msg("Added rows"),
+  msg("Updated rows"),
+  msg("Removed rows"),
+  msg("Preview"),
+  msg("Effect"),
+  msg("Mode"),
+  msg("Default visibility"),
+  msg("Rules"),
+  msg("Preferences"),
+  msg("Languages"),
+]);
+
+function translateApprovalPart(raw: AgentMessage["parts"][number]): AgentMessage["parts"][number] {
+  const approval = record(raw);
+  if (approval.type !== "approval-request") return raw;
+  if (approval.failureReason === "Review this plugin again before installing it.") {
+    return { ...approval, failureReason: t("Review this plugin again before installing it.") };
+  }
+  const category = approval.categoryLabel;
+  if (typeof category !== "string" || !curationApprovalCategories.has(category)) return raw;
+  const details = listOf<Record_>(approval.details, "details").map((detail) => ({
+    ...detail,
+    label:
+      typeof detail.label === "string" && curationDetailLabels.has(detail.label)
+        ? t(detail.label)
+        : detail.label,
+  }));
+  return { ...approval, categoryLabel: t(category), details };
+}
+
 export function parseMessages(value: unknown): AgentMessagesPage {
   const body = record(value);
   return {
-    messages: listOf<AgentMessage>(value, "messages"),
+    messages: listOf<AgentMessage>(value, "messages").map((message) => ({
+      ...message,
+      parts: Array.isArray(message.parts)
+        ? message.parts.map(translateApprovalPart)
+        : message.parts,
+    })),
     hasOlder: body.hasMore === true || body.hasOlder === true || body.hasOlderMessages === true,
     running: body.running === true,
   };
@@ -115,12 +171,13 @@ export async function decideAgentApproval(
   context?: { route: string; record?: { type: string; id: string } },
 ): Promise<{
   status: string;
+  continued?: boolean;
   failureReason?: string;
   result?: { channel?: import("../../pages/livetv/model").Channel };
 }> {
-  // The server runs the agent's follow-up turn before it replies.
   return apiFetch(`/agent/approvals/${encodeURIComponent(approvalId)}`, {
     method: "POST",
+    headers: { "Accept-Language": getLocale() },
     body: JSON.stringify({ decision, note, context }),
   });
 }

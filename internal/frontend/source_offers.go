@@ -10,6 +10,8 @@ import (
 type SourceOfferTarget struct {
 	Item          RatingKey
 	VersionHandle string
+	// ListedRelease binds a version slot to the release shown when issued.
+	ListedRelease string
 	DetailSource  string
 	ETag          string
 }

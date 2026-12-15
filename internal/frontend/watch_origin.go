@@ -10,7 +10,10 @@ import (
 type WatchOrigin struct {
 	// SuppressMetadataRefresh marks explicit writes that already update client state.
 	SuppressMetadataRefresh bool
+	// TimelinePositionOmitted means the client sent a state without a playhead.
+	TimelinePositionOmitted bool
 	HistoryTitle            *Title
+	AudioSource             AudioSource
 	Surface                 Protocol
 	SessionID, ClientID     string
 	DeviceID                int64
@@ -126,14 +129,24 @@ type WatchMutation struct {
 	Kind             string
 	Offset, Duration time.Duration
 	ReportedState    string
+	// Rejected optionally reports that a pending action took precedence.
+	Rejected *bool
 }
 type WatchMutationWriter interface {
 	ApplyWatchMutation(context.Context, int64, RatingKey, WatchMutation) error
 }
 
+// PlaybackObserver receives live reports that did not change saved watch state.
+type PlaybackObserver interface {
+	ObservePlayback(context.Context, int64, RatingKey, time.Duration, time.Duration, string)
+}
+
 // OfflineProgress is a sessionless playback observation. The caller supplies
 // the request receive time so the device's clock cannot advance server state.
 type OfflineProgress struct {
+	// ExplicitCompletion keeps a partial chapter position out of the
+	// video completion heuristic. Only Played can finish the book.
+	ExplicitCompletion     bool
 	Position, Duration     time.Duration
 	ObservedAt, ReceivedAt time.Time
 	Played                 bool

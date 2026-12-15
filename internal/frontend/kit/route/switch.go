@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/go-chi/chi/v5"
 )
 
 // Switch is an ordered dispatcher for routes that a ServeMux pattern cannot
@@ -23,9 +25,10 @@ import (
 // A request that no branch accepts goes to next with no identity; a nil next
 // is allowed for callers that never fall through.
 type Switch struct {
-	split    func(*http.Request) []string
-	branches []branch
-	next     http.Handler
+	split     func(*http.Request) []string
+	branches  []branch
+	next      http.Handler
+	chiRouter chi.Routes
 }
 
 type branch struct {
@@ -152,11 +155,47 @@ func (s *Switch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// The identity goes on the request the guard returned.
 		rt := Route{Method: b.route.Method, Pattern: joinPattern(cur.prefix, b.route.Pattern)}
-		b.handler.ServeHTTP(w, withSelection(selected, cur.then(selection{prefix: cur.prefix, route: rt, ok: true, pinned: b.pinned})))
+		selected = withSelection(selected, cur.then(selection{prefix: cur.prefix, route: rt, ok: true, pinned: b.pinned}))
+		if s.chiRouter != nil {
+			serveGatedChi(s.chiRouter, b.handler, w, selected)
+		} else {
+			gated(b.handler).ServeHTTP(w, selected)
+		}
 		return
 	}
 	// A fallback never answers under an identity a parent selected.
-	s.next.ServeHTTP(w, withSelection(r, cur.then(selection{prefix: cur.prefix})))
+	r = withSelection(r, cur.then(selection{prefix: cur.prefix}))
+	if mux, ok := s.next.(*http.ServeMux); ok {
+		GuardMux(mux).ServeHTTP(w, r)
+		return
+	}
+	if _, ok := Selects(s.next); ok {
+		s.next.ServeHTTP(w, r)
+		return
+	}
+	if s.next != nil {
+		gated(s.next).ServeHTTP(w, r)
+	}
+}
+
+type gateKey struct{}
+type routeGate func(http.ResponseWriter, *http.Request, Route) bool
+
+// WithGate checks the route that will serve a request before its handler runs.
+func WithGate(r *http.Request, gate func(http.ResponseWriter, *http.Request, Route) bool) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), gateKey{}, routeGate(gate)))
+}
+
+func gated(h http.Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if gate, ok := r.Context().Value(gateKey{}).(routeGate); ok {
+			rt, _ := Selected(r)
+			if !gate(w, r, rt) {
+				return
+			}
+		}
+		h.ServeHTTP(w, r)
+	}
 }
 
 // Clone is the public way to isolate the standard library's path values.

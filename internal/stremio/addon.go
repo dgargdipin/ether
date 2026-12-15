@@ -11,6 +11,7 @@
 package stremio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -78,7 +79,9 @@ func (a Addon) get(ctx context.Context, route string, limit int64, out any) erro
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(body, out); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(out); err != nil || !json.Valid(body) {
 		return errors.New("stremio: the add-on answered with invalid JSON")
 	}
 	return nil
@@ -162,7 +165,7 @@ type MetaPreview struct {
 	ReleaseInfo string   `json:"releaseInfo,omitempty"`
 	Released    string   `json:"released,omitempty"`
 	Runtime     string   `json:"runtime,omitempty"`
-	IMDBRating  string   `json:"imdbRating,omitempty"`
+	IMDBRating  any      `json:"imdbRating,omitempty"`
 	IMDbID      string   `json:"imdb_id,omitempty"`
 	IMDbIDAlt   string   `json:"imdbId,omitempty"`
 	TMDBID      any      `json:"tmdb_id,omitempty"`
@@ -191,53 +194,6 @@ func (a Addon) CatalogPage(ctx context.Context, typ, id string, extra map[string
 		return nil, nil, err
 	}
 	return ans.Metas, ans.HasMore, nil
-}
-
-// Catalog reads a whole catalog, paging with skip when the catalog
-// declares it, until an empty page, a page of only duplicates (an add-on
-// ignoring skip), hasMore false, a 404 after the first page, or maxItems
-// (clamped to MaxCatalogItems). Duplicate ids keep their first place.
-func (a Addon) Catalog(ctx context.Context, c Catalog, extra map[string]string, maxItems int) ([]MetaPreview, error) {
-	if maxItems <= 0 || maxItems > MaxCatalogItems {
-		maxItems = MaxCatalogItems
-	}
-	var out []MetaPreview
-	seen := map[string]bool{}
-	skip := 0
-	for pages := 0; len(out) < maxItems && pages < MaxCatalogPages; pages++ {
-		ex := make(map[string]string, len(extra)+1)
-		for k, v := range extra {
-			ex[k] = v
-		}
-		if skip > 0 {
-			ex["skip"] = strconv.Itoa(skip)
-		}
-		page, more, err := a.CatalogPage(ctx, c.Type, c.ID, ex)
-		if err != nil {
-			var he *HTTPError
-			if skip > 0 && errors.As(err, &he) && he.Status == http.StatusNotFound {
-				break
-			}
-			return out, err
-		}
-		added := 0
-		for _, m := range page {
-			if m.ID == "" || seen[m.ID] {
-				continue
-			}
-			seen[m.ID] = true
-			out = append(out, m)
-			added++
-			if len(out) >= maxItems {
-				break
-			}
-		}
-		skip += len(page)
-		if added == 0 || !c.SupportsSkip() || (more != nil && !*more) {
-			break
-		}
-	}
-	return out, nil
 }
 
 // Video is one entry of a meta's videos list. `tv` add-ons publish their
@@ -342,113 +298,4 @@ func (a Addon) Subtitles(ctx context.Context, typ, id string, extra map[string]s
 		return nil, err
 	}
 	return ans.Subtitles, nil
-}
-
-// ParseCatalogRef reads an external identity from a catalog id: "tt…" or
-// "imdb:tt…" → IMDb; "tmdb:550", "tmdb:movie:550" → TMDB; "tvdb:N" → TVDB.
-// Series ids may carry ":season:episode"; the show id leads.
-func ParseCatalogRef(id string) (imdb string, tmdb, tvdb int64) {
-	id = strings.TrimSpace(id)
-	if v := IMDbID(strings.SplitN(id, ":", 2)[0]); v != "" {
-		return v, 0, 0
-	}
-	lower := strings.ToLower(id)
-	if rest, ok := strings.CutPrefix(lower, "imdb:"); ok {
-		return IMDbID(strings.SplitN(rest, ":", 2)[0]), 0, 0
-	}
-	num := func(rest string) int64 {
-		for _, p := range strings.Split(rest, ":") {
-			if n, err := strconv.ParseInt(p, 10, 64); err == nil && n > 0 {
-				return n
-			}
-			if p != "movie" && p != "series" && p != "tv" && p != "show" {
-				return 0
-			}
-		}
-		return 0
-	}
-	if rest, ok := strings.CutPrefix(lower, "tmdb:"); ok {
-		return "", num(rest), 0
-	}
-	if rest, ok := strings.CutPrefix(lower, "tmdb-"); ok {
-		return "", num(rest), 0
-	}
-	if rest, ok := strings.CutPrefix(lower, "tvdb:"); ok {
-		return "", 0, num(rest)
-	}
-	if rest, ok := strings.CutPrefix(lower, "tvdb-"); ok {
-		return "", 0, num(rest)
-	}
-	return "", 0, 0
-}
-
-func parseMetaNumericID(v any, prefix string) int64 {
-	switch val := v.(type) {
-	case float64:
-		if val > 0 {
-			return int64(val)
-		}
-	case int64:
-		if val > 0 {
-			return val
-		}
-	case int:
-		if val > 0 {
-			return int64(val)
-		}
-	case json.Number:
-		if n, err := val.Int64(); err == nil && n > 0 {
-			return n
-		}
-	case string:
-		s := strings.TrimSpace(val)
-		if prefix != "" {
-			lower := strings.ToLower(s)
-			if rest, ok := strings.CutPrefix(lower, prefix+":"); ok {
-				s = rest
-			} else if rest, ok := strings.CutPrefix(lower, prefix+"-"); ok {
-				s = rest
-			}
-		}
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
-			return n
-		}
-	}
-	return 0
-}
-
-// Ref reads a catalog entry's identity from its id and explicit provider ID fields.
-func (m MetaPreview) Ref() (imdb string, tmdb, tvdb int64) {
-	imdb, tmdb, tvdb = ParseCatalogRef(m.ID)
-	if imdb == "" {
-		imdb = IMDbID(m.IMDbID)
-		if imdb == "" {
-			imdb = IMDbID(m.IMDbIDAlt)
-		}
-		if imdb == "" {
-			imdb = IMDbID(m.AIOIMDbID)
-		}
-	}
-	if tmdb == 0 {
-		tmdb = parseMetaNumericID(m.TMDBID, "tmdb")
-		if tmdb == 0 {
-			tmdb = parseMetaNumericID(m.TMDBIDAlt, "tmdb")
-		}
-		if tmdb == 0 {
-			tmdb = parseMetaNumericID(m.MovieDBID, "tmdb")
-		}
-		if tmdb == 0 {
-			tmdb = parseMetaNumericID(m.AIOTMDBID, "tmdb")
-		}
-	}
-	if tvdb == 0 {
-		tvdb = parseMetaNumericID(m.TVDBID, "tvdb")
-		if tvdb == 0 {
-			tvdb = parseMetaNumericID(m.TVDBIDAlt, "tvdb")
-		}
-		if tvdb == 0 {
-			tvdb = parseMetaNumericID(m.AIOTVDBID, "tvdb")
-		}
-	}
-	return imdb, tmdb, tvdb
 }

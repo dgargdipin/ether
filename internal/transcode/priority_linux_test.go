@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 // On-demand encoders run below live outputs; live ones keep normal priority.
@@ -29,7 +31,7 @@ func TestBackgroundEncoderRunsBelowLiveOutputs(t *testing.T) {
 		nice, _ := strconv.Atoi(fields[16])
 		want := 0
 		if background {
-			want = encoderBackgroundNice
+			want = encguard.BackgroundNice
 		}
 		if nice != want {
 			t.Fatalf("background=%v encoder nice %d, want %d", background, nice, want)

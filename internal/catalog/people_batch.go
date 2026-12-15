@@ -177,7 +177,7 @@ func (c *Catalog) cachedPeopleVisibility(ctx context.Context, keys []core.Rating
 			}
 		}
 		if len(seasons) > 0 {
-			if err := applyAiredCounts(ctx, c.db, now, seasons, c.WriteGeneration()); err != nil {
+			if err := applyAiredCounts(ctx, c.db, now, seasons, c, c.WriteGeneration()); err != nil {
 				return nil, err
 			}
 		}
@@ -218,7 +218,7 @@ func (c *Catalog) cachedVisibilityRows(ctx context.Context, keys []core.RatingKe
 	gen, minute := c.writeGen.Load(), c.minuteBucket()
 	var missing []core.RatingKey
 	for _, key := range keys {
-		if title, ok := c.cachedStored(key, gen, minute); ok {
+		if title, ok := c.snapshotTitle(ctx, key, gen, minute); ok {
 			if children && c.canProjectAlternateOrders() && (title.Type == core.TypeEpisode || title.Type == core.TypeSeason) {
 				missing = append(missing, key)
 				continue
@@ -286,7 +286,7 @@ func (c *Catalog) CachedPolicyRows(ctx context.Context, keys []core.RatingKey) (
 			continue
 		}
 		seen[key] = true
-		if title, ok := c.cachedStored(key, gen, minute); ok {
+		if title, ok := c.snapshotTitle(ctx, key, gen, minute); ok {
 			if c.visibleTitle(&title) {
 				out[key] = title
 			}

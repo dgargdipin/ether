@@ -6,18 +6,18 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/plex"
 )
 
-// frontendHostPolicy is protocol wiring; behavior is declared by the frontend.
+// frontendHostPolicies wires the policies that differ from the generic host.
+var frontendHostPolicies = map[core.Protocol]core.FrontendHostPolicy{
+	"plex":     plex.HostPolicy(),
+	"jellyfin": mediabrowser.HostPolicy(),
+	"emby":     mediabrowser.HostPolicy(),
+	"vela":     {PublicURL: true, PlaybackTelemetry: true, NativePlaybackCapabilities: true},
+	"silo":     {PublicURL: true, InferBuffering: true, PlaybackTelemetry: true, BestEffortLiveStart: true},
+}
+
 func frontendHostPolicy(id core.Protocol) core.FrontendHostPolicy {
-	switch id {
-	case "plex": // Wire the account-managed frontend's host options.
-		return plex.HostPolicy()
-	case "jellyfin", "emby": // Wire the two native API frontends' host options.
-		return mediabrowser.HostPolicy()
-	case "vela":
-		return core.FrontendHostPolicy{PublicURL: true, PlaybackTelemetry: true, NativePlaybackCapabilities: true}
-	case "silo":
-		return core.FrontendHostPolicy{PublicURL: true, InferBuffering: true, PlaybackTelemetry: true, BestEffortLiveStart: true}
-	default:
-		return core.FrontendHostPolicy{PublicURL: true}
+	if policy, ok := frontendHostPolicies[id]; ok {
+		return policy
 	}
+	return core.FrontendHostPolicy{PublicURL: true}
 }

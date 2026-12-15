@@ -98,8 +98,8 @@ type queuedTorrentStatus struct {
 	// QueuedID is the current queue id when StillQueued is true.
 	QueuedID string
 	// ActiveDownloads is the number of active downloads currently holding
-	// slots ahead of the queued item, when the lookup obtained it cheaply.
-	ActiveDownloads int
+	// slots ahead of the queued item. Nil means the count was unavailable.
+	ActiveDownloads *int
 }
 
 // queuedTorrentFollower is a provider that can queue an add behind active

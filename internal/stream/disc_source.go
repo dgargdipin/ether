@@ -2,6 +2,7 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -176,7 +177,9 @@ func (d *discImage) OpenImage(ctx context.Context) (discapi.File, error) {
 	if d.d.p == nil {
 		return nil, fs.ErrNotExist
 	}
-	return newDiscFile(d.reader(d.ctx, d.d.p), d.d.p.name, d.d.p.size), nil
+	// The sidecar owns this handle and can cancel in-flight sector reads
+	// independently of the retained disc, including during startup failure.
+	return newDiscFile(d.reader(ctx, d.d.p), d.d.p.name, d.d.p.size), nil
 }
 
 func (d *discImage) Open(ctx context.Context, name string) (discapi.File, error) {
@@ -300,15 +303,16 @@ func (discFileInfo) Sys() any           { return nil }
 func (d *discImage) Select(ctx context.Context, target discapi.PlaybackTarget) (core.MediaSource, error) {
 	var files []discSelectionFile
 	var name string
+	var ticks int64
 	var err error
 	switch {
 	case target.DVD != nil && target.Playlist == nil && d.d.an.Menus.Format == "dvd":
 		name, files, err = d.dvdFiles(ctx, target.DVD)
 	case target.Playlist != nil && target.DVD == nil && d.d.an.Menus.Format == "bluray":
 		if len(target.BluRayPlayItems) > 0 {
-			name, files, err = d.playItemFiles(ctx, *target.Playlist, target.BluRayPlayItems)
+			name, files, ticks, err = d.playItemFiles(ctx, *target.Playlist, target.BluRayPlayItems)
 		} else {
-			name, files, err = d.playlistFiles(ctx, *target.Playlist)
+			name, files, ticks, err = d.playlistFiles(ctx, *target.Playlist)
 		}
 	default:
 		return nil, discapi.ErrInvalid
@@ -323,12 +327,14 @@ func (d *discImage) Select(ctx context.Context, target discapi.PlaybackTarget) (
 		if err != nil {
 			return nil, err
 		}
+		feature.authoredDuration = iso.BluRayDuration(ticks)
 		return feature, nil
 	}
 	p, err := b.isoPlan(group, name, mapped)
 	if err != nil {
 		return nil, err
 	}
+	p.authoredDuration = iso.BluRayDuration(ticks)
 	d.e.mu.Lock()
 	defer d.e.mu.Unlock()
 	if d.e.closed || d.ctx.Err() != nil || ctx.Err() != nil {
@@ -417,47 +423,95 @@ func (d *discImage) dvdFiles(ctx context.Context, t *discapi.DVDTarget) (string,
 	return fmt.Sprintf("dvd-vts%02d-%t-%d-%d.vob", t.VTS, t.Menu, t.FirstSector, t.LastSector), files, nil
 }
 
-func (d *discImage) playlistFiles(ctx context.Context, n int) (string, []discSelectionFile, error) {
+func (d *discImage) playlistFiles(ctx context.Context, n int) (string, []discSelectionFile, int64, error) {
 	if n < 0 || n > 99999 {
-		return "", nil, discapi.ErrInvalid
+		return "", nil, 0, discapi.ErrInvalid
 	}
-	base := fmt.Sprintf("%05d", n)
-	f, p, err := d.member(ctx, "BDMV/PLAYLIST/"+base+".MPLS")
+	base := fmt.Sprintf("%05d.MPLS", n)
+	name := "BDMV/PLAYLIST/" + base
+	f, p, err := d.member(ctx, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		name = "BDMV/BACKUP/PLAYLIST/" + base
+		f, p, err = d.member(ctx, name)
+	}
 	if err != nil {
-		return "", nil, err
+		return "", nil, 0, err
 	}
 	if f.Size <= 0 || f.Size > 4<<20 {
-		return "", nil, fs.ErrNotExist
+		return "", nil, 0, fs.ErrNotExist
 	}
 	data := make([]byte, f.Size)
 	if _, err := f.ReadAt(d.reader(ctx, p), data, 0); err != nil {
-		return "", nil, err
+		return "", nil, 0, err
 	}
 	pl, err := iso.ParseMPLS(data)
 	if err != nil {
-		return "", nil, err
+		return "", nil, 0, discapi.ErrInvalid
 	}
-	items := make([]discapi.BluRayPlayItem, 0, len(pl.PlayItems))
-	for _, item := range pl.PlayItems {
-		items = append(items, discapi.BluRayPlayItem{Clip: item.ClipName, InTime: item.InTime, OutTime: item.OutTime})
-	}
-	return d.playItemFiles(ctx, n, items)
+	resolved, members, err := d.resolveBluRay(ctx, name, pl.PlayItems, nil)
+	return bluRayFeatureName(base), d.bluRaySelection(ctx, resolved, members), resolved.Ticks, err
 }
 
-func (d *discImage) playItemFiles(ctx context.Context, n int, items []discapi.BluRayPlayItem) (string, []discSelectionFile, error) {
-	if n < 0 || n > 99999 || len(items) == 0 {
-		return "", nil, discapi.ErrInvalid
+func (d *discImage) playItemFiles(ctx context.Context, n int, items []discapi.BluRayPlayItem) (string, []discSelectionFile, int64, error) {
+	if n < 0 || n > 99999 {
+		return "", nil, 0, discapi.ErrInvalid
 	}
-	files := make([]discSelectionFile, 0, len(items))
+	intervals := make([]iso.MPLSPlayItem, 0, len(items))
 	for _, item := range items {
-		if path.Base(item.Clip) != item.Clip || item.OutTime <= item.InTime {
-			return "", nil, discapi.ErrInvalid
-		}
-		f, clip, err := d.member(ctx, "BDMV/STREAM/"+strings.ToUpper(item.Clip)+".M2TS")
-		if err != nil {
-			return "", nil, err
-		}
-		files = append(files, discSelectionFile{plan: clip, isoFile: isoFile{File: f, inTicks: int64(item.InTime), durationTicks: int64(item.OutTime - item.InTime), timed: true}})
+		intervals = append(intervals, iso.MPLSPlayItem{ClipName: item.Clip, STCID: item.STCID, InTime: item.InTime, OutTime: item.OutTime})
 	}
-	return fmt.Sprintf("playlist-%05d.m2ts", n), files, nil
+	resolved, members, err := d.resolveBluRay(ctx, "", intervals, nil)
+	return bluRayFeatureName(fmt.Sprintf("%05d", n)), d.bluRaySelection(ctx, resolved, members), resolved.Ticks, err
+}
+
+func (d *discImage) resolveBluRay(ctx context.Context, name string, items []iso.MPLSPlayItem, members map[string]discSelectionFile) (iso.BluRayPlaylist, map[string]discSelectionFile, error) {
+	if members == nil {
+		members = make(map[string]discSelectionFile)
+	}
+	resolved, ok := iso.ResolveBluRayPlaylist(ctx, name, items, func(name string) (uint64, int) {
+		m, cached := members[name]
+		if !cached {
+			f, p, err := d.member(ctx, name)
+			if err == nil {
+				m = discSelectionFile{plan: p, isoFile: isoFile{File: f}}
+			}
+			members[name] = m
+		}
+		return uint64(max(0, m.Size)), len(m.Extents)
+	})
+	if !ok {
+		if err := ctx.Err(); err != nil {
+			return resolved, members, err
+		}
+		return resolved, members, discapi.ErrInvalid
+	}
+	return resolved, members, nil
+}
+
+func (d *discImage) bluRaySelection(ctx context.Context, playlist iso.BluRayPlaylist, members map[string]discSelectionFile) []discSelectionFile {
+	files := make([]discSelectionFile, 0, len(playlist.Items))
+	bounds := iso.BluRayByteRanges(func(name string) []byte {
+		f, p, err := d.member(ctx, name)
+		if err != nil || f.Size <= 0 || f.Size > iso.MaxCLPIBytes {
+			return nil
+		}
+		data := make([]byte, f.Size)
+		if _, err := f.ReadAt(d.reader(ctx, p), data, 0); err != nil {
+			return nil
+		}
+		return data
+	})
+	for _, item := range iso.CoalesceBluRayIntervals(playlist.Items) {
+		f := members[item.Path]
+		off, size := bounds(item, f.Size)
+		f.File = iso.SliceBluRayFile(f.File, off, size)
+		f.inTicks, f.durationTicks, f.timed = int64(item.InTime), int64(item.OutTime-item.InTime), true
+		files = append(files, f)
+	}
+	return files
+}
+
+func bluRayFeatureName(playlist string) string {
+	base := path.Base(playlist)
+	return "playlist-" + strings.TrimSuffix(base, path.Ext(base)) + ".m2ts"
 }

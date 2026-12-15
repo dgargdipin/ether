@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -55,7 +56,7 @@ func (i *instance) writePlaylists(w http.ResponseWriter, r *http.Request, viewer
 		jsonReply(w, i.queryResult([]any{}, 0, q.Offset))
 		return
 	}
-	page, err := library.Playlists(r.Context(), viewer, frontend.PageQuery{Offset: q.Offset, Limit: q.Limit})
+	page, err := library.Playlists(r.Context(), viewer, frontend.PageQuery{Offset: q.Offset, Limit: q.Limit, Query: q.Filter.Query, Sort: frontend.SortSpec{Sort: q.Sort, Desc: q.Desc}})
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
@@ -73,10 +74,14 @@ func (i *instance) playlistDTO(playlist frontend.Playlist) map[string]any {
 	if playlist.Audio {
 		mediaType = "Audio"
 	}
+	sortName := playlist.TitleSort
+	if sortName == "" {
+		sortName = playlist.Title
+	}
 	item := map[string]any{
 		"Id": id, "Name": playlist.Title, "Type": "Playlist", "IsFolder": true,
-		"ChildCount": len(playlist.Items), "MediaType": mediaType, "Overview": "",
-		"ServerId": i.info.ID, "SortName": playlist.Title, "CanDelete": !playlist.Smart,
+		"ChildCount": len(playlist.Items), "MediaType": mediaType, "Overview": playlist.Summary,
+		"ServerId": i.info.ID, "SortName": sortName, "CanDelete": !playlist.Smart,
 		"CanDownload": false, "ProviderIds": map[string]string{},
 	}
 	if i.protocol == "jellyfin" {
@@ -88,7 +93,7 @@ func (i *instance) playlistDTO(playlist frontend.Playlist) map[string]any {
 		delete(item, "CollectionType")
 	}
 	if i.protocol == "emby" {
-		i.embyItemDTO(item, frontend.Title{Key: playlist.Key, Title: playlist.Title}, frontend.WatchStatus{})
+		i.embyItemDTO(item, frontend.Title{Key: playlist.Key, Title: playlist.Title, SortTitle: playlist.TitleSort}, frontend.WatchStatus{})
 		item["Type"] = "Playlist"
 		item["IsFolder"] = true
 		item["ChildCount"] = len(playlist.Items)
@@ -108,12 +113,16 @@ func (i *instance) playlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, err := ids.ParseRatingKeyGUID(r.PathValue("playlistId"))
-	if err != nil {
+	if err != nil || key.Kind() != frontend.KindPlaylist {
 		http.NotFound(w, r)
 		return
 	}
 	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key})
-	if err != nil || detail.Playlist == nil {
+	if err != nil {
+		writePlaylistError(w, err)
+		return
+	}
+	if detail.Playlist == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -121,6 +130,7 @@ func (i *instance) playlist(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) playlistItems(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(frontend.WithoutSynchronousArtworkMetadata(r.Context()))
 	viewer, library, ok := i.playlistLibrary(r)
 	if !ok {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -131,12 +141,7 @@ func (i *instance) playlistItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, err := ids.ParseRatingKeyGUID(r.PathValue("playlistId"))
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key})
-	if err != nil || detail.Playlist == nil {
+	if err != nil || key.Kind() != frontend.KindPlaylist {
 		http.NotFound(w, r)
 		return
 	}
@@ -158,22 +163,16 @@ func (i *instance) playlistItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	idsFor := playlistItemIDs(detail.Playlist.Items)
-	cursor := 0
 	items := make([]any, 0, len(page.Items))
 	i.primeTitleLibraries(r, viewer, page.Items)
-	for _, title := range page.Items {
-		item := i.itemDTO(title, states[title.Key])
+	for idx, title := range page.Items {
+		item := i.itemDTO(r, title, states[title.Key])
 		i.setVideoCanDownload(viewer, item, title)
 		i.attachTitleLibrary(r, viewer, item, title)
-		for cursor < len(detail.Playlist.Items) && detail.Playlist.Items[cursor] != title.Key {
-			cursor++
+		if idx < len(page.PlaylistItemIDs) && page.PlaylistItemIDs[idx] > 0 {
+			item["PlaylistItemId"] = playlistItemID(page.PlaylistItemIDs[idx])
 		}
-		if cursor < len(idsFor) && cursor < len(detail.Playlist.Items) && detail.Playlist.Items[cursor] == title.Key {
-			item["PlaylistItemId"] = idsFor[cursor]
-			cursor++
-		}
-		i.markUnreleased(item, title)
+		i.stripPlaceholderMedia(item, title)
 		items = append(items, item)
 	}
 	jsonReply(w, i.queryResult(items, page.Total, q.Offset))
@@ -220,18 +219,22 @@ func (i *instance) addPlaylistItems(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
-	raw := firstQuery(r, "Ids")
-	if raw == "" {
+	raw, err := playlistQueryIDs(r, "Ids")
+	if err != nil {
+		writePlaylistError(w, err)
+		return
+	}
+	if len(raw) == 0 {
 		var body struct {
 			Ids idList `json:"Ids"`
 		}
 		if r.Body != nil && decode(r, &body) != nil {
-			http.Error(w, "Bad Request", http.StatusBadRequest)
+			writePlaylistError(w, frontend.ErrBadPlaylist)
 			return
 		}
-		raw = strings.Join(body.Ids, ",")
+		raw = body.Ids
 	}
-	keys, err := parseTitleIDs(splitCSV(raw))
+	keys, err := parseTitleIDs(raw)
 	if err != nil || len(keys) == 0 {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
@@ -244,64 +247,78 @@ func (i *instance) addPlaylistItems(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) removePlaylistItems(w http.ResponseWriter, r *http.Request) {
-	viewer, library, key, ok := i.playlistKey(w, r)
+	viewer, _, key, ok := i.playlistKey(w, r)
 	if !ok {
 		return
 	}
-	entries := splitCSV(firstQuery(r, "EntryIds"))
-	if len(entries) == 0 {
-		http.Error(w, "Bad Request", http.StatusBadRequest)
+	wireIDs, err := playlistQueryIDs(r, "EntryIds")
+	if err != nil || len(wireIDs) == 0 {
+		writePlaylistError(w, frontend.ErrBadPlaylist)
 		return
 	}
-	visible, err := i.visiblePlaylistKeys(r, viewer, key)
-	if err != nil {
-		writePlaylistError(w, err)
-		return
-	}
-	indexes := make([]int, 0, len(entries))
-	for _, entry := range entries {
-		index, found := visiblePlaylistIndex(visible, entry)
-		if !found {
-			http.NotFound(w, r)
-			return
+	i.editPlaylistEntries(w, r, viewer, key, func(entries []frontend.PlaylistEntry) (frontend.PlaylistMutation, error) {
+		present := make(map[int64]bool, len(entries))
+		for _, entry := range entries {
+			present[entry.StorageID] = true
 		}
-		indexes = append(indexes, index)
-	}
-	for i := 1; i < len(indexes); i++ {
-		for j := i; j > 0 && indexes[j] > indexes[j-1]; j-- {
-			indexes[j], indexes[j-1] = indexes[j-1], indexes[j]
+		edit := frontend.PlaylistMutation{Operation: "remove"}
+		for _, wireID := range wireIDs {
+			id, err := parsePlaylistItemID(wireID)
+			if err != nil || !present[id] {
+				return frontend.PlaylistMutation{}, frontend.ErrNotFound
+			}
+			edit.ItemIDs = append(edit.ItemIDs, id)
 		}
-	}
-	for _, index := range indexes {
-		if err = library.RemovePlaylistItem(r.Context(), viewer, key, index); err != nil {
-			writePlaylistError(w, err)
-			return
-		}
-	}
-	w.WriteHeader(http.StatusNoContent)
+		return edit, nil
+	})
 }
 
 func (i *instance) movePlaylistItem(w http.ResponseWriter, r *http.Request) {
-	viewer, library, key, ok := i.playlistKey(w, r)
+	viewer, _, key, ok := i.playlistKey(w, r)
 	if !ok {
 		return
 	}
 	to, err := strconv.Atoi(r.PathValue("newIndex"))
 	if err != nil || to < 0 {
-		http.Error(w, "Bad Request", http.StatusBadRequest)
+		writePlaylistError(w, frontend.ErrBadPlaylist)
 		return
 	}
-	visible, err := i.visiblePlaylistKeys(r, viewer, key)
+	id, err := parsePlaylistItemID(r.PathValue("itemId"))
 	if err != nil {
-		writePlaylistError(w, err)
+		writePlaylistError(w, frontend.ErrNotFound)
 		return
 	}
-	from, found := visiblePlaylistIndex(visible, r.PathValue("itemId"))
-	if !found {
-		http.NotFound(w, r)
+	i.editPlaylistEntries(w, r, viewer, key, func(entries []frontend.PlaylistEntry) (frontend.PlaylistMutation, error) {
+		for from, entry := range entries {
+			if entry.StorageID != id {
+				continue
+			}
+			if to >= len(entries) {
+				return frontend.PlaylistMutation{}, frontend.ErrBadPlaylist
+			}
+			anchor := entries[to].StorageID
+			if anchor == 0 {
+				return frontend.PlaylistMutation{}, frontend.ErrNotFound
+			}
+			edit := frontend.PlaylistMutation{Operation: "move", ItemID: entry.StorageID}
+			if from > to {
+				edit.BeforeID = anchor
+			} else {
+				edit.AfterID = anchor
+			}
+			return edit, nil
+		}
+		return frontend.PlaylistMutation{}, frontend.ErrNotFound
+	})
+}
+
+func (i *instance) editPlaylistEntries(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey, resolve func([]frontend.PlaylistEntry) (frontend.PlaylistMutation, error)) {
+	editor, ok := i.host.Experience.(frontend.PlaylistEntryEditor)
+	if !ok {
+		writePlaylistError(w, frontend.ErrNotAvailable)
 		return
 	}
-	if err = library.MovePlaylistItem(r.Context(), viewer, key, from, to); err != nil {
+	if err := editor.EditPlaylistEntries(r.Context(), viewer, key, resolve); err != nil {
 		writePlaylistError(w, err)
 		return
 	}
@@ -331,22 +348,11 @@ func (i *instance) playlistKey(w http.ResponseWriter, r *http.Request) (*fronten
 		return nil, nil, 0, false
 	}
 	key, err := ids.ParseRatingKeyGUID(r.PathValue("playlistId"))
-	if err != nil {
+	if err != nil || key.Kind() != frontend.KindPlaylist {
 		http.NotFound(w, r)
 		return nil, nil, 0, false
 	}
 	return viewer, library, key, true
-}
-
-func (i *instance) visiblePlaylistKeys(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey) ([]frontend.RatingKey, error) {
-	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key})
-	if err != nil {
-		return nil, err
-	}
-	if detail.Playlist == nil {
-		return nil, frontend.ErrNotFound
-	}
-	return detail.Playlist.Items, nil
 }
 
 func writePlaylistError(w http.ResponseWriter, err error) {
@@ -355,7 +361,7 @@ func writePlaylistError(w http.ResponseWriter, err error) {
 		http.Error(w, "Not Found", http.StatusNotFound)
 	case errors.Is(err, frontend.ErrUnauthorized):
 		http.Error(w, "Forbidden", http.StatusForbidden)
-	case errors.Is(err, frontend.ErrBadPlaylist):
+	case errors.Is(err, frontend.ErrBadPlaylist), errors.Is(err, frontend.ErrPlaylistTooLarge):
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 	default:
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -373,7 +379,7 @@ func (l *idList) UnmarshalJSON(body []byte) error {
 		if err := json.Unmarshal(body, &text); err != nil {
 			return err
 		}
-		*l = splitCSV(text)
+		*l = []string{text}
 		return nil
 	}
 	var values []string
@@ -386,7 +392,13 @@ func (l *idList) UnmarshalJSON(body []byte) error {
 
 func playlistCreateFields(r *http.Request) (string, []string, string, error) {
 	name := firstQuery(r, "Name")
-	ids := splitCSV(firstQuery(r, "Ids"))
+	ids, err := playlistQueryIDs(r, "Ids")
+	if err != nil {
+		return "", nil, "", err
+	}
+	if _, err := parseTitleIDs(ids); err != nil {
+		return "", nil, "", err
+	}
 	userID := firstQuery(r, "UserId")
 	if r.Body != nil && r.ContentLength != 0 {
 		var body struct {
@@ -413,58 +425,48 @@ func playlistCreateFields(r *http.Request) (string, []string, string, error) {
 func parseTitleIDs(values []string) ([]frontend.RatingKey, error) {
 	out := make([]frontend.RatingKey, 0, len(values))
 	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
+		for _, part := range strings.Split(value, ",") {
+			key, err := ids.ParseRatingKeyGUID(strings.TrimSpace(part))
+			if err != nil || !key.Valid() {
+				return nil, frontend.ErrBadPlaylist
+			}
+			out = append(out, key)
 		}
-		key, err := ids.ParseRatingKeyGUID(value)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, key)
 	}
 	return out, nil
 }
 
-func playlistItemIDs(keys []frontend.RatingKey) []string {
-	seen := map[frontend.RatingKey]int{}
-	out := make([]string, len(keys))
-	for i, key := range keys {
-		id := ids.RatingKeyGUID(key)
-		if n := seen[key]; n > 0 {
-			id += "#" + strconv.Itoa(n)
-		}
-		seen[key]++
-		out[i] = id
-	}
-	return out
-}
-
-func visiblePlaylistIndex(keys []frontend.RatingKey, entry string) (int, bool) {
-	nth := 0
-	if cut := strings.LastIndex(entry, "#"); cut > 0 {
-		n, err := strconv.Atoi(entry[cut+1:])
-		if err != nil || n < 0 {
-			return 0, false
-		}
-		nth = n
-		entry = entry[:cut]
-	}
-	key, err := ids.ParseRatingKeyGUID(entry)
-	if err != nil {
-		return 0, false
-	}
-	n := 0
-	for i, candidate := range keys {
-		if candidate != key {
+func playlistQueryIDs(r *http.Request, name string) ([]string, error) {
+	// Walk the raw query to preserve the order of case-insensitive list keys.
+	var values []string
+	for _, pair := range strings.Split(r.URL.RawQuery, "&") {
+		key, value, _ := strings.Cut(pair, "=")
+		decodedKey, err := url.QueryUnescape(key)
+		if err != nil || !strings.EqualFold(decodedKey, name) {
 			continue
 		}
-		if n == nth {
-			return i, true
+		decodedValue, err := url.QueryUnescape(value)
+		if err != nil {
+			return nil, frontend.ErrBadPlaylist
 		}
-		n++
+		values = append(values, strings.Split(decodedValue, ",")...)
 	}
-	return 0, false
+	return values, nil
+}
+
+func playlistItemID(storageID int64) string {
+	id, _ := ids.GUID(ids.PlaylistEntry, storageID)
+	return id
+}
+
+func parsePlaylistItemID(value string) (int64, error) {
+	// Old title/occurrence IDs can refer to another entry after an edit.
+	// Clients must reload the playlist to get IDs safe for mutation.
+	id, err := ids.ParseGUID(ids.PlaylistEntry, strings.TrimSpace(value))
+	if err != nil || id <= 0 {
+		return 0, frontend.ErrNotFound
+	}
+	return id, nil
 }
 
 func firstQuery(r *http.Request, name string) string {

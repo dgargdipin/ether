@@ -114,7 +114,13 @@ func (c *KindCatalog) Related(ctx context.Context, key core.RatingKey, purpose s
 		}
 		memo = &relatedMemo{done: make(chan struct{})}
 		kindRelated.m[mk] = memo
-		go c.fetchRelated(rec.PluginID, rec.KindKey, item, purpose, limit, memo)
+		if !c.background.Start(func(ctx context.Context) {
+			c.fetchRelated(ctx, rec.PluginID, rec.KindKey, item, purpose, limit, memo)
+		}) {
+			delete(kindRelated.m, mk)
+			kindRelated.mu.Unlock()
+			return "", nil, context.Canceled
+		}
 	}
 	kindRelated.mu.Unlock()
 	timer := time.NewTimer(wait)
@@ -138,12 +144,12 @@ func (c *KindCatalog) Related(ctx context.Context, key core.RatingKey, purpose s
 	return memo.label, c.projectItems(ctx, rec, lib, stored), nil
 }
 
-func (c *KindCatalog) fetchRelated(pluginID, kindKey string, item core.KindItem, purpose string, limit int, memo *relatedMemo) {
+func (c *KindCatalog) fetchRelated(parent context.Context, pluginID, kindKey string, item core.KindItem, purpose string, limit int, memo *relatedMemo) {
 	defer func() {
 		memo.at = time.Now()
 		close(memo.done)
 	}()
-	ctx, cancel := context.WithTimeout(c.syncCtx, relatedCallDeadline)
+	ctx, cancel := context.WithTimeout(parent, relatedCallDeadline)
 	defer cancel()
 	body, err := json.Marshal(map[string]any{"item": item, "purpose": purpose, "limit": limit})
 	if err != nil {

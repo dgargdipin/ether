@@ -58,9 +58,9 @@ func (b *Broker) progressiveSubtitle(s *brokerSession, info core.MediaInfo, stre
 	if stream.External || !transcode.IsTextSubtitle(stream.Codec) {
 		return false
 	}
-	if stream.Codec != "subrip" && stream.Codec != "srt" && stream.Codec != "webvtt" {
-		// Preserve the ordinary progressive renderer's delivery contract;
-		// additional converted text codecs require bounded VTT windows.
+	if !mediaBrowserEmbeddedSubtitle(s, stream) && stream.Codec != "subrip" && stream.Codec != "srt" && stream.Codec != "webvtt" {
+		// On other surfaces, converted codecs use the bounded VTT window
+		// declared by clients that can poll for cues.
 		window := false
 		if s.caps.Profiles != nil {
 			for _, p := range s.caps.Profiles.Subtitles {
@@ -109,6 +109,7 @@ func (b *Broker) serveProgressiveSubtitle(w http.ResponseWriter, r *http.Request
 	}
 	started := time.Now()
 	from := time.Duration(fromMS) * time.Millisecond
+	timeline := subtitles.Timeline{Offset: subtitleOffset(r), Rate: 1}
 	seen := make(map[subtitles.Cue]bool)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -116,7 +117,7 @@ func (b *Broker) serveProgressiveSubtitle(w http.ResponseWriter, r *http.Request
 	defer keepalive.Stop()
 	for {
 		position := from + time.Since(started)
-		cues, err := source.TextSubtitleCues(stream.Index, max(0, position-30*time.Second), position+120*time.Second)
+		cues, err := presentationSubtitleCues(source, stream.Index, timeline, max(0, position-30*time.Second), position+120*time.Second)
 		if err != nil {
 			_, _ = io.WriteString(w, `{"Error":"subtitle unavailable"}`+"\n")
 			if flusher != nil {
@@ -182,7 +183,7 @@ func (b *Broker) serveSubtitleWindow(w http.ResponseWriter, r *http.Request, s *
 		return
 	}
 	from := time.Duration(fromMS) * time.Millisecond
-	cues, err := source.TextSubtitleCues(stream.Index, from, from+2*time.Minute)
+	cues, err := presentationSubtitleCues(source, stream.Index, subtitles.Timeline{Offset: subtitleOffset(r), Rate: 1}, from, from+2*time.Minute)
 	if err != nil {
 		http.Error(w, "subtitle unavailable", 503)
 		return
@@ -192,4 +193,18 @@ func (b *Broker) serveSubtitleWindow(w http.ResponseWriter, r *http.Request, s *
 	if r.Method != http.MethodHead {
 		_, _ = io.WriteString(w, subtitles.RenderVTT(cues))
 	}
+}
+
+// presentationSubtitleCues reads only the corresponding source range, then
+// translates and clips cues on the same clock as complete-track delivery.
+func presentationSubtitleCues(source playbackTextSubtitles, index int, timeline subtitles.Timeline, from, to time.Duration) ([]subtitles.Cue, error) {
+	start, end, ok := timeline.SourceRange(from, to)
+	if !ok {
+		return nil, nil
+	}
+	cues, err := source.TextSubtitleCues(index, start, end)
+	if err != nil {
+		return nil, err
+	}
+	return timeline.Cues(cues), nil
 }

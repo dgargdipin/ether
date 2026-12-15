@@ -241,3 +241,21 @@ func noteTestRDAddDecline(t *testing.T, p *accountPacer, at time.Time, hash stri
 	}
 	return held, until
 }
+
+func TestFailoverSkipsAccountAfterProviderThrottle(t *testing.T) {
+	pacer := &accountPacer{kind: config.DebridRealDebrid}
+	ctx := core.WithDebridFailover(t.Context())
+	calls := 0
+	request := func(context.Context, apiRequest) (struct{}, error) {
+		calls++
+		return struct{}{}, ErrRateLimited
+	}
+	for range 2 {
+		if _, err := pacedCall(ctx, pacer, apiRequest{}, false, request); !errors.Is(err, core.ErrDebridThrottled) {
+			t.Fatalf("failover request = %v; want throttled", err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("provider calls = %d; want only the original request", calls)
+	}
+}

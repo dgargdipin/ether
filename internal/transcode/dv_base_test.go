@@ -14,7 +14,7 @@ func TestNativePlexAppleTVUsesCopyOnlyHDR10Base(t *testing.T) {
 			caps := appleTV
 			caps.HLSContainers = []string{container}
 			d := Decide(info, caps, allow(), Policy{})
-			if d.Kind != core.DecisionRemux || !d.VideoCopy || !d.AudioCopy || !d.StripDolbyVision || d.ToneMap || d.MaxHeight != info.Video().Height || d.BitrateKbps != info.BitrateKbps {
+			if d.Kind != core.DecisionRemux || !d.VideoCopy || !d.AudioCopy || !d.StripDolbyVision || d.ToneMap || d.MaxHeight != info.Video().Height || d.BitrateKbps != info.Video().BitrateKbps+info.Streams[1].BitrateKbps {
 				t.Fatalf("base-layer decision: %+v", d)
 			}
 			args := buildArgs(baseSpec(info, d))

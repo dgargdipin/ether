@@ -20,6 +20,14 @@ func TestVersionFactsKeepBasenamesOutOfNamesAndExposeSingleVersionPartCount(t *t
 	if dto["PartCount"] != 2 {
 		t.Fatal(dto)
 	}
+	singlePart := 1
+	standalone := v
+	standalone.PartCount = &singlePart
+	dto = map[string]any{}
+	i.versionItemFacts(dto, []frontend.Version{standalone})
+	if _, ok := dto["PartCount"]; ok {
+		t.Fatalf("standalone file advertised additional parts: %v", dto)
+	}
 	dto = map[string]any{}
 	i.versionItemFacts(dto, []frontend.Version{v, v})
 	if _, ok := dto["PartCount"]; ok {

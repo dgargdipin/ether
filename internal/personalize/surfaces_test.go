@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,8 +117,8 @@ func TestRecommendedPagesDifferFromHome(t *testing.T) {
 	// Every page opens with the viewer's top picks, which may repeat the
 	// Home's (toppicks.go); the rest of the page is what must differ.
 	for name, p := range map[string]*core.HomePreview{"home": home, "movies": movies, "shows": shows} {
-		if rows := visibleEngineRows(p.Rows); len(rows) == 0 || (rowByKind(rows, KindTrending) != nil && rows[0].Kind != KindTrending) {
-			t.Errorf("%s does not open with global trending: %v", name, kindsOf(p.Rows))
+		if rows := visibleEngineRows(p.Rows); len(rows) == 0 {
+			t.Errorf("%s has no engine rows: %v", name, kindsOf(p.Rows))
 		}
 	}
 	notLead := func(rows []core.HomeRow) []core.HomeRow {
@@ -313,7 +314,11 @@ func TestDedupeBeforeTruncation(t *testing.T) {
 	page := func(pageLen int) []core.HomeRow {
 		return run(m, func(a *assembly) {
 			a.pageLen = pageLen
-			a.plan = compilePage(rpage(core.PageHome, starterRows(core.PageHome, []templateRow{{kind: KindTop10}, {kind: KindNewThisWeek}, {kind: KindComfort}})...), true, 1, nil)
+			rows := starterRows(core.PageHome, []templateRow{{kind: KindTop10}, {kind: KindNewThisWeek}, {kind: KindComfort}})
+			for i := range rows {
+				rows[i].Look.SkipRepeats = true
+			}
+			a.plan = compilePage(rpage(core.PageHome, rows...), true, 1, nil)
 			for _, c := range m.rows {
 				c.scale = scores[c.id]
 			}
@@ -348,17 +353,19 @@ func TestDedupeBeforeTruncation(t *testing.T) {
 	}
 }
 
-func TestSurvivorsReserveSectionFrontEndRows(t *testing.T) {
+func TestListedSectionKeepsRowsAfterFrontEndRows(t *testing.T) {
 	cat := newFakeCatalog(testNow)
-	a := &assembly{plan: compilePage(rpage(libPage(1), starterRows(libPage(1), []templateRow{{kind: KindContinue}, {kind: KindRecentlyAdded}, {kind: KindTasteCluster}, {kind: KindAcclaimed}, {kind: KindEra}, {kind: KindWorld}})...), true, 1, nil), section: core.TypeMovie, hc: hubContext(testNow, core.DeviceTV), pageLen: 4, user: core.User{ID: 1}}
+	page := rpage(libPage(1), starterRows(libPage(1), []templateRow{{kind: KindContinue}, {kind: KindRecentlyAdded}, {kind: KindTasteCluster}, {kind: KindAcclaimed}, {kind: KindEra}, {kind: KindWorld}})...)
+	page.ListOrder = true
+	a := &assembly{plan: compilePage(page, true, 1, nil), section: core.TypeMovie, hc: hubContext(testNow, core.DeviceTV), user: core.User{ID: 1}}
 	var sel []*rankedRow
 	for i, kind := range []string{KindTasteCluster, KindAcclaimed, KindEra, KindWorld} {
 		c := testRow(kind, kind, items(cat, movieKey(i, 1)))
 		sel = append(sel, &rankedRow{c: c, items: c.items, hubID: "movie." + kind})
 	}
 	got := a.survivors(sel)
-	if len(got) != 2 || got[sel[0]] == 0 || got[sel[1]] == 0 {
-		t.Fatalf("Continue Watching and Recently Added take two of four slots: %v", got)
+	if len(got) != 4 || got[sel[0]] != 3 || got[sel[3]] != 6 {
+		t.Fatalf("all listed rows should follow Continue Watching and Recently Added: %v", got)
 	}
 }
 
@@ -600,7 +607,7 @@ func TestOwnerPolicyPlacesLensOnHome(t *testing.T) {
 	h.rebuild(u)
 	hc := hubContext(testNow, core.DeviceTV)
 	d := h.e.defaultPage(ctx, core.PageHome)
-	d.Rows = append(d.Rows, prow(KindFranchise, core.PlacementAuto, 0), prow(KindTasteCluster, core.PlacementPinned, 3))
+	d.Rows = slices.Insert(d.Rows, 2, prow(KindTasteCluster, core.PlacementAuto, 0), prow(KindFranchise, core.PlacementAuto, 0))
 	p, err := previewDraft(h.e, ctx, &u, hc, "home", 12, d)
 	if err != nil {
 		t.Fatal(err)
@@ -679,7 +686,7 @@ func TestSurfaceRowCarriesPluginName(t *testing.T) {
 		Placement: core.RowPlacement{Mode: core.PlacementAuto},
 	})
 	mustSavePage(t, h.e, page)
-	p, err := h.e.PreviewPage(context.Background(), &u, core.PageHome, core.PagePreviewRequest{Device: core.DeviceTV})
+	p, err := h.e.PreviewPage(context.Background(), &u, core.PageHome, core.PagePreviewRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

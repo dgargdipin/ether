@@ -58,25 +58,29 @@ func buildSQLiteFTSMatch(tokens []string) string {
 	return strings.Join(parts, " AND ")
 }
 
-// buildPostgresTSQuery formats tokenized query terms into a PostgreSQL
-// to_tsquery('simple', ...) expression matching searchPostgres's exact rules.
-func buildPostgresTSQuery(tokens []string) string {
-	return postgresSearchTerms(tokens, "")
+// postgresTSQueryExpr keeps the native parser for ASCII. Unicode tokens
+// already folded by Go go directly to tsquery before PostgreSQL can split or
+// discard them under the C locale.
+func postgresTSQueryExpr(unicodeQuery bool) string {
+	if unicodeQuery {
+		return "CAST(? AS tsquery)"
+	}
+	return "to_tsquery('simple', ?)"
 }
 
-func buildPostgresTitleTSQuery(tokens []string) string {
-	return postgresSearchTerms(tokens, "A")
-}
-
-func postgresSearchTerms(tokens []string, weight string) string {
+func postgresSearchTerms(tokens []string, weight string, unicodeQuery bool) string {
 	parts := make([]string, 0, len(tokens))
 	for i, tok := range tokens {
-		if searchTokenPrefix(tok, i, len(tokens)) {
-			tok += ":*" + weight
-		} else if weight != "" {
-			tok += ":" + weight
+		term := tok
+		if unicodeQuery {
+			term = "'" + tok + "'" // tokenizeSearchQuery admits only letters and digits.
 		}
-		parts = append(parts, tok)
+		if searchTokenPrefix(tok, i, len(tokens)) {
+			term += ":*" + weight
+		} else if weight != "" {
+			term += ":" + weight
+		}
+		parts = append(parts, term)
 	}
 	return strings.Join(parts, " & ")
 }
@@ -248,6 +252,25 @@ func (s *Service) appendBrowseEmptyPlan(ctx context.Context, lib core.LibraryID,
 	return nil
 }
 
+// appendWatchedFilter uses the same viewer and item keys for browse and search.
+func appendWatchedFilter(where *strings.Builder, args *[]any, watched *bool, viewerID int64, collection bool) {
+	if watched == nil {
+		return
+	}
+	if viewerID <= 0 {
+		if *watched {
+			where.WriteString(` AND 0=1`)
+		}
+		return
+	}
+	where.WriteString(` AND `)
+	if !*watched {
+		where.WriteString(`NOT `)
+	}
+	where.WriteString(`EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id = ? AND w.rating_key = ` + memberKeySQL(collection) + ` AND w.view_count > 0)`)
+	*args = append(*args, viewerID)
+}
+
 // appendBrowseExcludeQuery drops items whose indexed text matches excludeQuery
 // using the same tokenization and prefix matching as Search (#807). On
 // PostgreSQL it evaluates directly against i.search_tsv; on SQLite it probes
@@ -258,8 +281,9 @@ func appendBrowseExcludeQuery(where *strings.Builder, args *[]any, excludeQuery 
 		return
 	}
 	if isPG {
-		where.WriteString(` AND NOT (i.search_tsv @@ to_tsquery('simple', ?))`)
-		*args = append(*args, buildPostgresTSQuery(tokens))
+		unicodeQuery := !store.IsASCII(excludeQuery)
+		where.WriteString(` AND NOT (i.search_tsv @@ ` + postgresTSQueryExpr(unicodeQuery) + `)`)
+		*args = append(*args, postgresSearchTerms(tokens, "", unicodeQuery))
 		return
 	}
 	where.WriteString(` AND NOT EXISTS (SELECT 1 FROM plugin_item_fts ef WHERE ef.rowid = i.seq AND ef.plugin_item_fts MATCH ?)`)

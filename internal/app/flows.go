@@ -206,7 +206,7 @@ func (a *App) flowsAdminDeps() *admin.FlowsDeps {
 		// Share the personalization client so applyConfig updates reach Flows.
 		d.LLM = a.llm.Client()
 	} else if a.cfg != nil {
-		chat := llm.NewClient(llm.ClientOptions{Config: a.cfg.Read().LLM, Logger: logger})
+		chat := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: a.cfg.Read().LLM, Logger: logger})
 		a.cfg.Subscribe(func(c config.Config) { chat.UpdateConfig(c.LLM) })
 		d.LLM = chat
 	}

@@ -225,8 +225,14 @@ func TestStatisticsCountersOnPartAndSegment(t *testing.T) {
 		t.Fatalf("part bytes: %+v", got)
 	}
 
+	play, ok := f.playback.SessionFor(ownerUser.ID, "client-1", fightClub.Key)
+	if !ok {
+		t.Fatal("part request did not create a playback session")
+	}
 	f.trans.sessions["dash-sess"] = &fakeHLS{id: "dash-sess"}
-	f.srv.transcodes.put(&transcodeEntry{id: "dash-sess", userID: ownerUser.ID, clientID: "client-1", key: fightClub.Key, started: true})
+	f.srv.transcodes.put(&transcodeEntry{
+		id: "dash-sess", playID: play.ID, userID: play.UserID, clientID: play.ClientID, key: play.Key, started: true,
+	})
 	rec = f.get(t, "/video/:/transcode/universal/session/dash-sess/00000.ts")
 	if rec.Code != http.StatusOK || rec.Body.String() != "segment-0" {
 		t.Fatalf("segment: %d %s", rec.Code, rec.Body.String())

@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, configure } from "@testing-library/react";
-import { afterEach, vi } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
+import { resetSettingsView, setShowAll } from "./lib/settings-view";
 
 // Page tests render lazy routes against the mock backend. On a loaded
 // machine (parallel builds, CI runners) that can take longer than Testing
@@ -61,6 +62,13 @@ if (!("IntersectionObserver" in window))
 if (!Element.prototype.scrollIntoView) Element.prototype.scrollIntoView = () => {};
 if (!Element.prototype.scrollBy) Element.prototype.scrollBy = () => {};
 if (!window.scrollTo) window.scrollTo = () => {};
+
+// Page tests drive rows of every tier, so they start with "show every setting" on.
+// src/test/setting-tiers.test.tsx turns it off to test the essentials view.
+beforeEach(() => {
+  resetSettingsView();
+  setShowAll(true);
+});
 
 afterEach(() => {
   cleanup();

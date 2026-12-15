@@ -1,14 +1,15 @@
 package transcodebench
 
 import (
-	"bytes"
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -33,43 +34,22 @@ type Launch struct {
 	LogTail      string    `json:"logTail,omitempty"`
 }
 
-const maxLaunchLog = 64 << 10
+const maxLaunchLog = 4000
 
 type tailBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	textclip.ByteTail
 }
 
 func (t *tailBuf) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.buf.Len() < maxLaunchLog {
-		room := maxLaunchLog - t.buf.Len()
-		if len(p) > room {
-			t.buf.Write(p[:room])
-		} else {
-			t.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-func (t *tailBuf) tail() string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	s := t.buf.String()
-	if len(s) > 4000 {
-		s = s[len(s)-4000:]
-	}
-	return s
+	return t.ByteTail.Write(p, maxLaunchLog)
 }
 
 type launchRec struct {
-	launch Launch
-	proc   transcode.Process
-	buf    *tailBuf
-	start  time.Time
-	done   bool
+	mu      sync.Mutex
+	launch  Launch
+	buf     tailBuf
+	process *recProcess
+	done    bool
 }
 
 // Recorder wraps a transcode.Runner (ExecRunner by default) and records
@@ -99,8 +79,6 @@ func (r *Recorder) add(kind, path string, args []string) *launchRec {
 	rec := &launchRec{
 		launch: Launch{ID: r.next, Kind: kind, Path: path, Args: RedactArgs(args),
 			StartedAt: time.Now(), Encoder: VideoEncoderFromArgs(args)},
-		buf:   &tailBuf{},
-		start: time.Now(),
 	}
 	if rec.launch.Encoder != "" {
 		rec.launch.HWEncoder = IsHWEncoder(rec.launch.Encoder)
@@ -119,103 +97,129 @@ func tee(w io.Writer, buf *tailBuf) io.Writer {
 // Start implements transcode.Runner.
 func (r *Recorder) Start(cmd transcode.Command) (transcode.Process, error) {
 	rec := r.add("start", cmd.Path, cmd.Args)
-	cmd.Stdout = tee(cmd.Stdout, rec.buf)
-	cmd.Stderr = tee(cmd.Stderr, rec.buf)
+	cmd.Stdout = tee(cmd.Stdout, &rec.buf)
+	cmd.Stderr = tee(cmd.Stderr, &rec.buf)
 	proc, err := r.inner.Start(cmd)
 	if err != nil {
-		rec.launch.ExitError = err.Error()
-		rec.launch.DurationMs = time.Since(rec.start).Milliseconds()
-		rec.done = true
+		rec.finish(time.Now(), nil, err)
 		return nil, err
 	}
-	rec.proc = proc
-	if p, ok := proc.(core.ProcessIdentity); ok {
-		if pid := p.PID(); pid > 0 {
-			rec.launch.PID = pid
-		}
+
+	p := &recProcess{Process: proc, exited: proc.Done(), recorded: make(chan struct{})}
+	rec.mu.Lock()
+	rec.process = p
+	if identity, ok := proc.(core.ProcessIdentity); ok {
+		rec.launch.PID = max(0, identity.PID())
 	}
-	return &recProcess{Process: proc, rec: rec}, nil
+	rec.mu.Unlock()
+
+	recordExit := func() {
+		finished := time.Now()
+		rec.finish(finished, proc, proc.Err())
+		close(p.recorded)
+	}
+	select {
+	case <-p.exited:
+		recordExit()
+	default:
+		go func() {
+			<-p.exited
+			recordExit()
+		}()
+	}
+	return p, nil
 }
 
 // Run implements transcode.Runner.
 func (r *Recorder) Run(ctx context.Context, cmd transcode.Command) error {
 	rec := r.add("run", cmd.Path, cmd.Args)
-	cmd.Stdout = tee(cmd.Stdout, rec.buf)
-	cmd.Stderr = tee(cmd.Stderr, rec.buf)
+	cmd.Stdout = tee(cmd.Stdout, &rec.buf)
+	cmd.Stderr = tee(cmd.Stderr, &rec.buf)
 	err := r.inner.Run(ctx, cmd)
-	rec.launch.DurationMs = time.Since(rec.start).Milliseconds()
-	if err != nil {
-		rec.launch.ExitError = err.Error()
-	}
-	rec.launch.LogTail = rec.buf.tail()
-	rec.done = true
+	rec.finish(time.Now(), nil, err)
 	return err
 }
 
 type recProcess struct {
 	transcode.Process
-	rec *launchRec
+	exited   <-chan struct{}
+	recorded chan struct{}
 }
+
+func (p *recProcess) Done() <-chan struct{} { return p.recorded }
 
 func (p *recProcess) Stop() {
 	p.Process.Stop()
-	p.rec.finalize()
+	<-p.recorded
 }
 
-func (rec *launchRec) finalize() {
-	if rec.done {
-		return
-	}
-	// Only mark done once the process has actually exited.
-	select {
-	case <-rec.proc.Done():
-	default:
-		return
-	}
-	rec.done = true
-	rec.launch.DurationMs = time.Since(rec.start).Milliseconds()
-	if err := rec.proc.Err(); err != nil {
+func (rec *launchRec) finish(finished time.Time, proc transcode.Process, err error) {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	rec.launch.DurationMs = finished.Sub(rec.launch.StartedAt).Milliseconds()
+	if err != nil {
 		rec.launch.ExitError = err.Error()
 	}
 	if rec.launch.PID == 0 {
-		if p, ok := rec.proc.(core.ProcessIdentity); ok && p.PID() > 0 {
-			rec.launch.PID = p.PID()
+		if p, ok := proc.(core.ProcessIdentity); ok {
+			rec.launch.PID = max(0, p.PID())
 		}
 	}
-	if p, ok := rec.proc.(core.ProcessCPUTime); ok {
+	if p, ok := proc.(core.ProcessCPUTime); ok {
 		user, sys := p.CPUTime()
 		u, s := user.Milliseconds(), sys.Milliseconds()
 		rec.launch.CPUUserMs = &u
 		rec.launch.CPUSystemMs = &s
 	}
-	if p, ok := rec.proc.(core.ProcessPeakMemory); ok {
+	if p, ok := proc.(core.ProcessPeakMemory); ok {
 		if peak, available := p.PeakRSSBytes(); available {
 			rec.launch.PeakRSSBytes = &peak
 		}
 	}
-	rec.launch.LogTail = rec.buf.tail()
+	rec.launch.LogTail = rec.buf.String()
+	rec.done = true
 }
 
-// Snapshot returns a copy of all launches, finalizing any exited processes.
+// Snapshot returns a copy of all launches. Completed launches keep their exit
+// measurements, while running launches show their elapsed time and current log.
 func (r *Recorder) Snapshot() []Launch {
 	r.mu.Lock()
 	recs := append([]*launchRec(nil), r.recs...)
 	r.mu.Unlock()
 	out := make([]Launch, 0, len(recs))
 	for _, rec := range recs {
-		if rec.proc != nil {
-			rec.finalize()
-		}
-		l := rec.launch
-		if l.LogTail == "" {
-			l.LogTail = rec.buf.tail()
-		}
-		if !rec.done && rec.proc != nil {
-			l.DurationMs = time.Since(rec.start).Milliseconds()
-		}
-		out = append(out, l)
+		out = append(out, rec.snapshot())
 	}
 	return out
+}
+
+func (rec *launchRec) snapshot() Launch {
+	rec.mu.Lock()
+	if p := rec.process; p != nil && !rec.done {
+		select {
+		case <-p.exited:
+			rec.mu.Unlock()
+			<-p.recorded
+			rec.mu.Lock()
+		default:
+		}
+	}
+	defer rec.mu.Unlock()
+	l := rec.launch
+	l.Args = slices.Clone(l.Args)
+	if l.CPUUserMs != nil {
+		user, system := *l.CPUUserMs, *l.CPUSystemMs
+		l.CPUUserMs, l.CPUSystemMs = &user, &system
+	}
+	if l.PeakRSSBytes != nil {
+		peak := *l.PeakRSSBytes
+		l.PeakRSSBytes = &peak
+	}
+	if !rec.done {
+		l.LogTail = rec.buf.String()
+		l.DurationMs = time.Since(l.StartedAt).Milliseconds()
+	}
+	return l
 }
 
 // RedactArgs returns args with credentials removed: values following

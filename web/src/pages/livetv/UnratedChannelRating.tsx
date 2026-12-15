@@ -16,6 +16,7 @@ export function UnratedChannelRating({
 }) {
   return (
     <SettingsRow
+      setting="livetv-unrated-channel-rating"
       className={className}
       title={t("Rating for channels without one")}
       description={t(

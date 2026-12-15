@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -14,15 +13,17 @@ import (
 
 func init() {
 	store.Register("cachefill", 1, `CREATE TABLE cachefill_shared(id INTEGER PRIMARY KEY CHECK(id=1), doc TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT '{}', paused INTEGER NOT NULL DEFAULT 0, epoch INTEGER NOT NULL DEFAULT 0, owner TEXT NOT NULL DEFAULT '', expires INTEGER NOT NULL DEFAULT 0, next_run INTEGER NOT NULL DEFAULT 0);`)
+	store.Register("cachefill", 2, `ALTER TABLE cachefill_shared ADD COLUMN wake_revision INTEGER NOT NULL DEFAULT 0;`)
 }
 
 // SharedStore keeps the shelf in the server database and fences every manifest/pin
 // mutation with a renewable epoch. A former worker cannot unpin a new worker's
 // shelf after losing its lease. The NAS holds media bytes only.
 type SharedStore struct {
-	db    *sql.DB
-	node  string
-	epoch atomic.Int64
+	db           *sql.DB
+	node         string
+	epoch        atomic.Int64
+	wakeRevision atomic.Int64 // revision seen by the active pass at acquisition
 }
 
 func NewSharedStore(db *sql.DB, node string) *SharedStore { return &SharedStore{db: db, node: node} }
@@ -57,14 +58,14 @@ func (s *SharedStore) tx(ctx context.Context, fn func(*sql.Tx, int64) error) err
 	return tx.Commit()
 }
 func (s *SharedStore) acquire(ctx context.Context) error {
-	var epoch int64
+	var epoch, revision int64
 	err := s.tx(ctx, func(tx *sql.Tx, now int64) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO cachefill_shared(id) VALUES(1) ON CONFLICT(id) DO NOTHING`); err != nil {
 			return err
 		}
 		var expires, next int64
 		var owner string
-		if err := tx.QueryRowContext(ctx, `SELECT epoch,owner,expires,next_run FROM cachefill_shared WHERE id=1`).Scan(&epoch, &owner, &expires, &next); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT epoch,owner,expires,next_run,wake_revision FROM cachefill_shared WHERE id=1`).Scan(&epoch, &owner, &expires, &next, &revision); err != nil {
 			return err
 		}
 		if (owner != "" && expires > now) || (owner == "" && next > now) {
@@ -75,6 +76,7 @@ func (s *SharedStore) acquire(ctx context.Context) error {
 		return err
 	})
 	if err == nil {
+		s.wakeRevision.Store(revision)
 		s.epoch.Store(epoch)
 	}
 	return err
@@ -117,6 +119,9 @@ func (s *SharedStore) load(ctx context.Context) ([]byte, Status, error) {
 	var st Status
 	if err = json.Unmarshal([]byte(status), &st); err != nil {
 		return nil, st, err
+	}
+	if st.State == "" {
+		st.State = "idle"
 	}
 	st.Paused = paused != 0
 	return []byte(doc), st, nil
@@ -167,25 +172,31 @@ func (s *SharedStore) pin(ctx context.Context, c Cache, id string, add bool) err
 		return p.SharedPinTx(ctx, tx, id, pinReason, add)
 	})
 }
-func (m *Manager) runPass(ctx context.Context) error {
+func (m *Manager) runPass(ctx context.Context) (err error) {
 	shared := m.deps.Shared
+	if shared != nil {
+		if err := shared.acquire(ctx); err != nil {
+			return err
+		}
+		defer shared.release()
+	}
+	// Only an admitted pass can publish its outcome. The shared write must
+	// still hold the lease, even if the pass context has already expired.
+	defer func() {
+		if reportPassError(ctx, err) && !errors.Is(err, errWatchlistCompletion) {
+			m.state("waiting", err.Error())
+		}
+	}()
 	if shared == nil {
 		return m.pass(ctx)
 	}
-	if err := shared.acquire(ctx); err != nil {
-		return err
-	}
-	defer shared.release()
 	b, st, err := shared.load(ctx)
 	if err != nil {
 		return err
 	}
-	if err = m.loadDocument(b); err != nil {
+	if err = m.initialize(b, st); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	m.status = st
-	m.mu.Unlock()
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan struct{})
@@ -214,10 +225,7 @@ func (m *Manager) runPass(ctx context.Context) error {
 	}
 	cancel()
 	<-done
-	if err != nil {
-		return fmt.Errorf("shared preload: %w", err)
-	}
-	return nil
+	return err
 }
 func (m *Manager) pin(id string, add bool) error {
 	if m.deps.Shared != nil {
@@ -234,7 +242,8 @@ func (m *Manager) pin(id string, add bool) error {
 func (s *SharedStore) wake() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, _ = s.db.ExecContext(ctx, `UPDATE cachefill_shared SET next_run=0 WHERE id=1`)
+	_, _ = s.db.ExecContext(ctx, `INSERT INTO cachefill_shared(id,wake_revision) VALUES(1,1)
+		ON CONFLICT(id) DO UPDATE SET next_run=0, wake_revision=cachefill_shared.wake_revision+1`)
 }
 func (s *SharedStore) delayNext() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -243,7 +252,7 @@ func (s *SharedStore) delayNext() {
 		if err := s.guard(ctx, tx, now); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE cachefill_shared SET next_run=? WHERE id=1`, now+900)
+		_, err := tx.ExecContext(ctx, `UPDATE cachefill_shared SET next_run=? WHERE id=1 AND wake_revision=?`, now+900, s.wakeRevision.Load())
 		return err
 	})
 }

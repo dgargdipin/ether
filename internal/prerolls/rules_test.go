@@ -16,18 +16,14 @@ type fakeActivity struct {
 	stopped  time.Time
 }
 
-func (f fakeActivity) History(_ context.Context, _ int64, since time.Time, _ int) ([]core.HistoryEntry, error) {
-	if f.finished.IsZero() || f.finished.Before(since) {
-		return nil, nil
+func (f fakeActivity) LatestActivity(_ context.Context, _ int64, since, at time.Time) (time.Time, error) {
+	var latest time.Time
+	for _, when := range []time.Time{f.finished, f.stopped} {
+		if !when.Before(since) && !when.After(at) && when.After(latest) {
+			latest = when
+		}
 	}
-	return []core.HistoryEntry{{ViewedAt: f.finished, Completed: true}}, nil
-}
-
-func (f fakeActivity) InProgress(context.Context, int64, int) ([]core.WatchStatus, error) {
-	if f.stopped.IsZero() {
-		return nil, nil
-	}
-	return []core.WatchStatus{{Key: core.MovieKey(9), LastViewedAt: f.stopped, ViewOffset: time.Minute}}, nil
+	return latest, nil
 }
 
 type ruleEnv struct {
@@ -192,7 +188,7 @@ func TestRulesEngineSelectsOneInFixedOrder(t *testing.T) {
 		t.Fatalf("selection recorded %d plays", n)
 	}
 	for range 3 {
-		env.s.Started(bg, core.PrerollPlay{Viewer: viewer12, Key: clip.Key, Client: "Jellyfin Web"})
+		env.s.Started(bg, core.PrerollPlay{Viewer: viewer12, Key: clip.PlaybackKey(), Client: "Jellyfin Web"})
 	}
 	if n := countPlays(t, env.s); n != 1 {
 		t.Fatalf("started recorded %d plays, want 1", n)

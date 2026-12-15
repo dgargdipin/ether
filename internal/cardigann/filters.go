@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"html"
 	"log/slog"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -48,7 +50,12 @@ func applyFilters(value string, filters []Filter, env filterEnv) (string, error)
 func applyFilter(v string, f Filter, env filterEnv) (string, error) {
 	switch f.Name {
 	case "querystring":
-		u, err := url.Parse(strings.TrimSpace(v))
+		value := strings.TrimSpace(v)
+		if key, _, found := strings.Cut(value, "="); found && key != "" && !strings.ContainsAny(key, "/?:#") {
+			q, _ := url.ParseQuery(value)
+			return q.Get(arg(f, 0)), nil
+		}
+		u, err := url.Parse(value)
 		if err != nil {
 			// Not a URL: treat the whole value as a query string.
 			q, _ := url.ParseQuery(strings.TrimPrefix(v, "?"))
@@ -134,7 +141,7 @@ func applyFilter(v string, f Filter, env filterEnv) (string, error) {
 		if err != nil {
 			return v, fmt.Errorf("%q does not match layout %q", v, layout)
 		}
-		return formatDate(t), nil
+		return t.UTC().Format(time.RFC3339Nano), nil
 	case "timeago", "reltime":
 		t, ok := timeAgo(v, env.now)
 		if !ok {
@@ -228,12 +235,14 @@ func normalizeSpace(s string) string {
 	return strings.Join(strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || r == ' ' }), " ")
 }
 
+var episodeTokenRE = regexp.MustCompile(`^s([0-9]+)e([0-9]+)$`)
+
 // andMatch reports whether every keyword of query appears in title
 // (case-insensitively). limit > 0 only considers that many characters of
 // the query.
 func andMatch(title, query string, limit int) bool {
-	if limit > 0 && len(query) > limit {
-		query = query[:limit]
+	if limit > 0 {
+		query = textclip.Runes(query, limit)
 	}
 	split := func(s string) []string {
 		s = strings.ToLower(s)
@@ -278,13 +287,13 @@ func andMatch(title, query string, limit int) bool {
 			}
 		}
 		// S02E03 in query also matches S02.E03 ("s02" + "e03") or 2x03 ("2x03" / "02x03").
-		if len(w) == 6 && w[0] == 's' && w[3] == 'e' {
-			sPart, ePart := w[:3], w[3:]
+		if parts := episodeTokenRE.FindStringSubmatch(w); parts != nil {
+			sPart, ePart := "s"+parts[1], "e"+parts[2]
 			if words[sPart] && words[ePart] {
 				continue
 			}
-			sNum, sErr := strconv.Atoi(w[1:3])
-			eNum, eErr := strconv.Atoi(w[4:6])
+			sNum, sErr := strconv.Atoi(parts[1])
+			eNum, eErr := strconv.Atoi(parts[2])
 			if sErr == nil && eErr == nil {
 				if words[fmt.Sprintf("%dx%02d", sNum, eNum)] || words[fmt.Sprintf("%02dx%02d", sNum, eNum)] {
 					continue

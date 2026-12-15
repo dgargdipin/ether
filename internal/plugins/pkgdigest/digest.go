@@ -8,6 +8,11 @@ import (
 	"strings"
 )
 
+// Matches verifies a digest entry, allowing surrounding whitespace.
+func Matches(files map[string][]byte) bool {
+	return strings.TrimSpace(string(files["digest"])) == Sum(files)
+}
+
 // Sum hashes sorted file-name/content-digest pairs, excluding the digest entry.
 func Sum(files map[string][]byte) string {
 	names := []string{}

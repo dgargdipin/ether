@@ -44,7 +44,7 @@ func (a *App) arrConnection(source string) (config.ArrIntegration, bool) {
 type arrIntegrationDTO struct {
 	config.ArrIntegration
 	arrLiveStatus
-	RealFiles              *arrFileStatus     `json:"realFiles,omitempty"`
+	FolderError            string             `json:"folderError,omitempty"`
 	ReadOnly               bool               `json:"readOnly,omitempty"`
 	DownloadStatus         arrdownload.Status `json:"downloadStatus"`
 	ManagedBy              string             `json:"managedBy,omitempty"`
@@ -67,7 +67,7 @@ func maskedArr(cfg config.Config, row config.ArrIntegration) arrIntegrationDTO {
 func (a *App) arrDTO(ctx context.Context, cfg config.Config, row config.ArrIntegration) arrIntegrationDTO {
 	dto := maskedArr(cfg, row)
 	dto.arrLiveStatus = a.arrLiveStatus(ctx, row)
-	dto.RealFiles = a.arrFileChecks.status(row)
+	dto.FolderError = a.arrFolderError(ctx, row)
 	if a.arrDownloads != nil {
 		dto.DownloadStatus = a.arrDownloads.Status(ctx, row.ID)
 		dto.DefaultCompletedFolder = a.defaultArrCompletedFolder()
@@ -131,7 +131,14 @@ func (c *librariesConsole) testArrIntegration(w http.ResponseWriter, r *http.Req
 		libError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	libJSON(w, http.StatusOK, map[string]int{"count": count})
+	// Testing also checks which of the Arr's folders Ether can see.
+	// Nothing is stored or created for a connection that may never
+	// be saved; unseen folders are reported in plain words.
+	out := map[string]any{"count": count}
+	if disc, derr := c.app.computeArrDiscovery(r.Context(), row); derr == nil && len(disc.Unseen) > 0 {
+		out["folderError"] = "Ether can't see " + row.Brand() + "'s folder " + strings.Join(disc.Unseen, ", ")
+	}
+	libJSON(w, http.StatusOK, out)
 }
 
 type arrEditError struct{ message string }
@@ -158,26 +165,24 @@ func (c *librariesConsole) saveArrIntegration(w http.ResponseWriter, r *http.Req
 			continue
 		}
 		remove := r.Method == http.MethodDelete && old.Mode == "full"
+		var next config.ArrIntegration
 		if r.Method != http.MethodDelete {
-			next, err := arrDraft(cfg, id, draft)
+			var err error
+			next, err = arrDraft(cfg, id, draft)
 			if err != nil {
 				libError(w, http.StatusBadRequest, err.Error())
 				return
-			}
-			if a.arrDownloads != nil && old.URL != next.URL {
-				var target string
-				_ = a.db.QueryRowContext(r.Context(), `SELECT target FROM arr_download_connections WHERE connection_id=?`, id).Scan(&target)
-				if target != "" {
-					libError(w, http.StatusBadRequest, "Turn off Ether downloads and wait for the download clients to be removed before changing this URL")
-					return
-				}
 			}
 			remove = old.Mode == "full" && (next.Mode != "full" || old.URL != next.URL || (arrCallback(old) != "" && arrCallback(next) == ""))
 		}
 		if remove {
 			if err := a.removeArrWebhook(r.Context(), old); err != nil {
-				libError(w, http.StatusBadGateway, err.Error())
-				return
+				// A moved Arr may only respond at its new address or with its
+				// new key. Look for Ether's notification there by its name.
+				if next.URL == "" || old.URL == next.URL || a.removeArrWebhookAt(r.Context(), old, next) != nil {
+					libError(w, http.StatusBadGateway, err.Error())
+					return
+				}
 			}
 			unregistered = old
 		}
@@ -230,13 +235,21 @@ func (c *librariesConsole) saveArrIntegration(w http.ResponseWriter, r *http.Req
 	case err != nil:
 		libError(w, http.StatusInternalServerError, "Could not save the connection")
 	case r.Method == http.MethodDelete:
-		a.arrFileChecks.clear(id)
+		if _, derr := a.db.ExecContext(r.Context(), `DELETE FROM arr_node_roots WHERE connection_id=?`, id); derr != nil && a.log != nil {
+			a.log.Warn("could not clear Arr folder mappings", "connection", id, "err", derr)
+		}
 		a.wakeCatalogueSync()
 		w.WriteHeader(http.StatusNoContent)
 	default:
-		if a.arrDownloads != nil && saved.HandlesDownloads() && !saved.Disabled {
-			if _, err := a.db.ExecContext(r.Context(), `UPDATE arr_download_connections SET registration_at=0 WHERE connection_id=?`, id); err != nil {
+		if a.arrDownloads != nil {
+			setupCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 100*time.Second)
+			defer cancel()
+			if _, err := a.db.ExecContext(setupCtx, `UPDATE arr_download_connections SET registration_at=0 WHERE connection_id=?`, id); err != nil {
 				a.log.Warn("could not schedule Arr download setup", "err", err)
+			} else if effective, ok := a.downloadConnection(id); ok {
+				if err := a.syncArrDownloadClient(setupCtx, effective, arrUsesUsenet(a.cfg.Read()), false); err != nil {
+					a.log.Warn("could not set up Arr download clients", "connection", id, "err", err)
+				}
 			}
 		}
 		a.wakeCatalogueSync()

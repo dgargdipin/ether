@@ -1,0 +1,88 @@
+{
+  "roleDurations": [
+    { "seconds": 4, "valid": true },
+    { "seconds": 28, "valid": true },
+    { "seconds": 0, "valid": false },
+    { "seconds": 7.5, "valid": false },
+    { "seconds": 30, "valid": false },
+    { "seconds": 32, "valid": false }
+  ],
+  "posters": [
+    { "seconds": 0, "valid": true },
+    { "seconds": 7.999, "valid": true },
+    { "seconds": -0.001, "valid": false },
+    { "seconds": 8, "valid": false }
+  ],
+  "layers": [
+    { "start": 8, "end": 0, "valid": true },
+    { "start": 0, "end": 8, "valid": true },
+    { "start": 8, "end": 8, "valid": false },
+    { "start": 8.5, "end": 0, "valid": false },
+    { "start": 3, "end": 9, "valid": false },
+    { "start": -1, "end": 0, "valid": false },
+    { "start": 0, "end": -1, "valid": false }
+  ],
+  "curves": [
+    {
+      "keys": [
+        [0, 0],
+        [3, 10]
+      ],
+      "valid": true
+    },
+    {
+      "keys": [
+        [0, null],
+        [2, "{control.x}", "spring"],
+        [30, 10, "linear"]
+      ],
+      "valid": true
+    },
+    {
+      "keys": [
+        [2, 10],
+        [2, 12, "out"]
+      ],
+      "valid": true
+    },
+    {
+      "keys": [
+        [0, 0],
+        [3, 10, null]
+      ],
+      "valid": false
+    },
+    {
+      "keys": [
+        [0, 0],
+        [3, 10, "fast"]
+      ],
+      "valid": false
+    },
+    {
+      "keys": [
+        [3, 0],
+        [2, 10]
+      ],
+      "valid": false
+    },
+    { "keys": [[31, 0]], "valid": false },
+    { "keys": [[0, { "keys": [[2, 3]] }]], "valid": false },
+    { "keys": [], "valid": false }
+  ],
+  "sounds": [
+    { "patch": {}, "valid": true },
+    { "patch": { "at": 7.999, "volume": 0, "start": 12 }, "valid": true },
+    { "patch": { "end": 1, "fadeIn": 4, "fadeOut": 4 }, "valid": true },
+    { "patch": { "end": null }, "valid": true },
+    { "patch": { "id": "" }, "valid": false },
+    { "patch": { "assetDigest": "" }, "valid": false },
+    { "patch": { "at": 8 }, "valid": false },
+    { "patch": { "at": -0.001 }, "valid": false },
+    { "patch": { "volume": 1.5 }, "valid": false },
+    { "patch": { "start": -1 }, "valid": false },
+    { "patch": { "start": 2, "end": 2 }, "valid": false },
+    { "patch": { "fadeIn": -1 }, "valid": false },
+    { "patch": { "fadeOut": -1 }, "valid": false }
+  ]
+}

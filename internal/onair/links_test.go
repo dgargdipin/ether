@@ -306,6 +306,7 @@ func TestLinkClipMissingResolverAndThrottledFailureLog(t *testing.T) {
 	ctx := context.Background()
 	var logBuf bytes.Buffer
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	started := make(chan struct{}, 1)
 	dl := extras.NewDownloader(extras.DownloaderOptions{
 		Config:   func() config.Extras { return config.Extras{ResolverCommand: "missing-yt-dlp"} },
 		LookPath: func(string) (string, error) { return "", errors.New("executable not found") },
@@ -314,6 +315,10 @@ func TestLinkClipMissingResolverAndThrottledFailureLog(t *testing.T) {
 		Downloader: dl,
 		Now:        func() time.Time { return now },
 		Logger:     slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+		ValidateURL: func(context.Context, string) error {
+			started <- struct{}{}
+			return nil
+		},
 	})
 	reel, err := s.SaveReel(ctx, Reel{Name: "Broken Links", Order: "sequence"})
 	if err != nil {
@@ -345,19 +350,19 @@ func TestLinkClipMissingResolverAndThrottledFailureLog(t *testing.T) {
 			}
 			return r.Clips[0].Status
 		}
-		// Generous bounds: only a hang should hit them, not a slow CI runner.
-		if attempt > 0 {
-			// The clip still shows the first attempt's error until the retry
-			// picks it up; wait for the retry to start before waiting for it
-			// to fail, or the loop below accepts the stale error.
-			deadline := time.Now().Add(30 * time.Second)
-			for time.Now().Before(deadline) && status() == "error" {
-				time.Sleep(time.Millisecond)
-			}
+		// Wait for this attempt so the previous attempt's error cannot satisfy
+		// the retry check before the worker takes the job.
+		select {
+		case <-started:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("link attempt %d did not start", attempt+1)
 		}
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) && status() != "error" {
 			time.Sleep(10 * time.Millisecond)
+		}
+		if status() != "error" {
+			t.Fatalf("link attempt %d did not publish its error", attempt+1)
 		}
 	}
 

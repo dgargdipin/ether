@@ -24,7 +24,7 @@ func TestForeignAndUncertifiedAdultCollectionEnforcement(t *testing.T) {
 	entries := map[core.RatingKey]*entry{}
 	var keys []core.RatingKey
 	for _, it := range titles {
-		entries[it.Key] = entryFromTitle(it, in)
+		entries[it.Key] = entryFromTitle(it, in, time.Time{})
 		keys = append(keys, it.Key)
 	}
 	snap := &snapshot{entries: entries}

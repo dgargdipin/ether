@@ -4,7 +4,7 @@
 import { Badge, cn } from "@braedonsaunders/appkit-ui";
 import { Pin, Puzzle, Sparkles } from "lucide-react";
 import { Artwork } from "../../components/Artwork";
-import { PosterCard, PosterGrid } from "../../components/Poster";
+import { PosterCard, PosterGrid, titleSubtitle } from "../../components/Poster";
 import { t, tn } from "../../i18n";
 import type { TitleCard } from "../../lib/contract";
 import type { PlacementMode, PreviewRow, RowCard, RowStyle } from "../../lib/pages";
@@ -39,6 +39,10 @@ export function episodeCaption(item: TitleCard): string | undefined {
   return [item.showTitle, episode].filter(Boolean).join(" · ");
 }
 
+function previewSubtitle(item: TitleCard) {
+  return item.type === "episode" ? episodeCaption(item) : titleSubtitle(item);
+}
+
 export function PlacementChip({ mode, position }: { mode: PlacementMode; position?: number }) {
   if (mode === "hide") return null;
   return mode === "pinned" ? (
@@ -57,7 +61,7 @@ export function PlacementChip({ mode, position }: { mode: PlacementMode; positio
 export function KindChip({ collection }: { collection: boolean }) {
   return (
     <Badge variant="outline" className="font-normal">
-      {collection ? t("Your collection") : t("Built in")}
+      {collection ? t("Collection") : t("Built in")}
     </Badge>
   );
 }
@@ -133,7 +137,8 @@ function WideCard({
     <div className={cn("shrink-0", hero ? "w-80 sm:w-[26rem]" : "w-56 sm:w-64")}>
       <div className="relative aspect-video overflow-hidden rounded-lg shadow-sm ring-1 ring-border-subtle">
         <Artwork
-          src={item.backdrop ?? item.poster}
+          src={item.backdrop}
+          fallbackSrc={item.poster}
           alt={item.title}
           title={item.title}
           className="size-full"
@@ -172,6 +177,7 @@ function RatedPoster({
       ) : null}
       <PosterCard
         item={item}
+        subtitle={previewSubtitle(item)}
         badge={showRating ? <RatingBadge rating={item.contentRating} /> : undefined}
       />
     </div>
@@ -187,7 +193,7 @@ export function RowBody({
   numbered,
   pluginName,
 }: {
-  row: Pick<PreviewRow, "items" | "present" | "ghost">;
+  row: Pick<PreviewRow, "items" | "present" | "ghost"> & { kind?: string };
   showRating: boolean;
   style?: RowStyle;
   card?: RowCard;
@@ -203,10 +209,9 @@ export function RowBody({
       <div className="flex items-center gap-3 rounded-xl border border-dashed border-border bg-bg-subtle/60 px-4 py-5 text-sm text-fg-muted">
         <Puzzle size={18} />
         <span>
-          {t(
-            "Drawn by {plugin} in Vela. Vela hides it when there's nothing to show, and it doesn't count toward the page length.",
-            { plugin: pluginName || row.present.surface.pluginName || row.present.surface.plugin },
-          )}
+          {t("Drawn by {plugin} in Vela", {
+            plugin: pluginName || row.present.surface.pluginName || row.present.surface.plugin,
+          })}
         </span>
       </div>
     );
@@ -304,7 +309,7 @@ export function RowGrid({
   pluginName,
   showRating = false,
 }: {
-  row: Pick<PreviewRow, "items" | "present" | "ghost">;
+  row: Pick<PreviewRow, "items" | "present" | "ghost"> & { kind?: string };
   /** Every card shows its age rating ("Unrated" when it has none). */
   showRating?: boolean;
   style?: RowStyle;
@@ -341,7 +346,7 @@ export function RowGrid({
     layout === "hero" ||
     layout === "wide" ||
     shape === "landscape" ||
-    (!shape && items.every((item) => item.type === "episode"))
+    (!shape && (row.kind === "continue" || row.kind === "up-next"))
   ) {
     return (
       <ul className="grid grid-cols-2 gap-x-2 gap-y-4 sm:grid-cols-[repeat(auto-fill,minmax(11rem,1fr))] sm:gap-x-3">
@@ -349,7 +354,8 @@ export function RowGrid({
           <li key={`${it.key}-${i}`} className="min-w-0">
             <div className="relative aspect-video overflow-hidden rounded-lg shadow-sm ring-1 ring-border-subtle">
               <Artwork
-                src={it.backdrop ?? it.poster}
+                src={it.backdrop}
+                fallbackSrc={it.poster}
                 alt={it.title}
                 title={it.title}
                 className="size-full"
@@ -409,6 +415,7 @@ export function RowGrid({
     <PosterGrid
       className="grid-cols-3 gap-x-2 sm:grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] sm:gap-x-3"
       items={items}
+      subtitle={previewSubtitle}
       badge={
         ranked || showRating
           ? (it, i) => (
@@ -427,6 +434,8 @@ export function previewHiddenReason(row: PreviewRow): string | undefined {
   switch (row.hiddenCode) {
     case "only_fixed":
       return t("This page only shows rows you chose");
+    case "not_enough_acclaimed":
+      return t("There are no unwatched titles with high enough ratings for this row.");
     case "watched":
       return t("Already watched");
     case "restricted":
@@ -441,5 +450,5 @@ export function previewHiddenReason(row: PreviewRow): string | undefined {
         return t("These shows already appear in Continue Watching");
       }
   }
-  return row.hiddenReason;
+  return row.hiddenReason ? t(row.hiddenReason) : undefined;
 }

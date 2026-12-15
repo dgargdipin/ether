@@ -65,7 +65,7 @@ func TestLibraryRulesUpgradeInvariant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<5000) INSERT INTO catalog_titles(key,type,tmdb_id,title,sort_title,year,released_ts,popularity,rating,vote_count,runtime_sec,language,browsable,adult) SELECT ?+i,'show',i,'Show','Show',2000+i%20,946684800,i,7,100,3600,'ja',1,0 FROM seq`, int64(core.ShowKey(0)))
+	_, err = db.Exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<5000) INSERT INTO catalog_titles(key,type,tmdb_id,title,sort_title,year,released_ts,popularity,rating,vote_count,runtime_sec,language,browsable,adult) SELECT CAST(? AS BIGINT)+i,'show',i,'Show','Show',2000+i%20,946684800,i,7,100,3600,'ja',1,0 FROM seq`, int64(core.ShowKey(0)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,6 +23,18 @@ type PublicInfo struct {
 	// LoginHint, when set, returns the text the login screen shows under the
 	// form (Branding LoginDisclaimer), such as where to approve Quick Connect.
 	LoginHint func(*http.Request) string
+	// BrandingCSS, when set, returns the custom CSS Jellyfin Web loads for
+	// every viewer (Branding CustomCss): the owner's theme and own rules.
+	BrandingCSS func() string
+}
+
+const webPath = "/web"
+
+func (p PublicInfo) brandingCSS() string {
+	if p.BrandingCSS == nil {
+		return ""
+	}
+	return p.BrandingCSS()
 }
 
 type originResolver func(*http.Request) (clientnet.RequestOrigin, bool)
@@ -74,7 +86,14 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 		}},
 		{"GET", "/Branding/Configuration", func(w http.ResponseWriter, r *http.Request) {
 			out := map[string]any{}
-			if hint := getInfo().LoginHint; hint != nil {
+			info := getInfo()
+			if info.BrandingCSS != nil {
+				w.Header().Set("Cache-Control", "no-cache")
+				if css := info.brandingCSS(); css != "" {
+					out["CustomCss"] = css
+				}
+			}
+			if hint := info.LoginHint; hint != nil {
 				w.Header().Add("Vary", "Accept-Language")
 				if text := hint(r); text != "" {
 					out["LoginDisclaimer"] = text
@@ -83,15 +102,13 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 			jsonReply(w, out)
 		}},
 		{"GET", "/Branding/Css", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/css; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
+			writeBrandingCSS(w, getInfo().brandingCSS())
 		}},
 		{"GET", "/Branding/Css.css", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/css; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
+			writeBrandingCSS(w, getInfo().brandingCSS())
 		}},
 		{"POST", "/System/Ping", func(w http.ResponseWriter, _ *http.Request) { jsonReply(w, getInfo().ProductName) }},
-		{"GET", "/web/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		{"GET", webPath + "/{path...}", func(w http.ResponseWriter, r *http.Request) {
 			if r.PathValue("path") == "ether-signin" && getInfo().ProductName != "Emby Server" {
 				webSigninPage(w, r)
 				return
@@ -115,7 +132,7 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 		}{"GET", "/", func(w http.ResponseWriter, r *http.Request) {
 			if webClient != nil {
 				if st, _ := webClient.State(); st == webclient.StatusReady {
-					target := clientnet.RedirectPath(requestRedirectPrefix(r, originFn), "", "/web/")
+					target := clientnet.RedirectPath(requestRedirectPrefix(r, originFn), "", webPath+"/")
 					http.Redirect(w, r, target, http.StatusFound)
 					return
 				}

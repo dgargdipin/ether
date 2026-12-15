@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -133,6 +134,28 @@ func (e *streamTestEnv) addonBackend(rec plugins.Record, instance string) newzna
 		e.t.Fatal(err)
 	}
 	return b
+}
+
+func TestHostedSourceSearchPurpose(t *testing.T) {
+	env := newStreamTestEnv(t)
+	var received []string
+	rec := env.installSourcePlugin("community.example.purpose", "Purpose Source", "indexer", "", nil,
+		func(_ context.Context, req plugins.Request) (plugins.Response, error) {
+			if strings.HasPrefix(req.Path, "/stream/") {
+				received = append(received, req.SearchPurpose)
+			}
+			return plugins.Response{Status: 200, Body: json.RawMessage(`{"streams":[]}`)}, nil
+		})
+	backend := env.addonBackend(rec, "purpose")
+	for _, purpose := range []string{core.IndexerPurposePlayback, core.IndexerPurposeDetail, core.IndexerPurposeWarmup, core.IndexerPurposeAvailability, "", core.IndexerPurposeConsole} {
+		if _, err := backend.Search(core.WithIndexerPurpose(t.Context(), purpose), movieRequest(), abNoReserve); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"playback", "detail", "warmup", "availability", "", "unknown"}
+	if !slices.Equal(received, want) {
+		t.Fatalf("search purposes = %q, want %q", received, want)
+	}
 }
 
 func abNoReserve(context.Context, string) error { return nil }

@@ -19,9 +19,26 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestFencedInputDoesNotReadSource(t *testing.T) {
+	f := setup(t)
+	if err := f.in.ClaimInput(func(error) {}); err != nil {
+		t.Fatal(err)
+	}
+	var read atomic.Bool
+	f.src.read = func(_ context.Context, b []byte, offset int64) (int, error) {
+		read.Store(true)
+		return f.src.ReadAt(b, offset)
+	}
+	f.g.o.ValidateScope = func(context.Context, nodesource.Scope) error { return ErrDenied }
+	if code, _, _ := fetch(t, f.in, "GET", "bytes=0-3"); code != http.StatusConflict || read.Load() {
+		t.Fatalf("fenced input status = %d, source read = %t", code, read.Load())
+	}
+}
 
 func certs(t *testing.T) (tls.Certificate, tls.Certificate, *x509.CertPool) {
 	t.Helper()

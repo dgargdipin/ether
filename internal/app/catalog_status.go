@@ -36,14 +36,7 @@ func (a *App) refreshCatalogStatus(ctx context.Context) bool {
 // grow with the pending deltas and future releases, so dashboard requests
 // only read the published snapshot.
 func (a *App) startCatalogStatus() {
-	ctx, stop := context.WithCancel(a.catalogJobs)
-	done := make(chan struct{})
-	a.closers = append(a.closers, func() {
-		stop()
-		<-done
-	})
-	go func() {
-		defer close(done)
+	a.background.Start(func(ctx context.Context) {
 		timer := time.NewTimer(0)
 		defer timer.Stop()
 		for {
@@ -60,5 +53,5 @@ func (a *App) startCatalogStatus() {
 			}
 			timer.Reset(catalogStatusInterval)
 		}
-	}()
+	})
 }

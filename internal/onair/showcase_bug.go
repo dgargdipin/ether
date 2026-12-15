@@ -1,14 +1,13 @@
 package onair
 
 import (
-	"bytes"
 	"embed"
 	"image"
-	"image/png"
 	"net/http"
 	"strings"
 	"sync"
 
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/onair/raster"
 )
 
@@ -43,7 +42,7 @@ var showcaseBugs = sync.OnceValue(func() decodedShowcaseBugs {
 		if err != nil {
 			continue
 		}
-		img, err := png.Decode(bytes.NewReader(data))
+		img, err := kitimages.DecodeRaster(data)
 		if err != nil {
 			continue
 		}

@@ -88,20 +88,36 @@ func (s *Service) observeClientDelivery(viewerID int64, caps core.ClientCaps, bp
 }
 
 func (s *Service) ClientDeliveryBudgetKbps(viewerID int64, caps core.ClientCaps) int {
+	rate, stalled := s.recentClientDelivery(viewerID, caps)
+	if rate == 0 || !stalled {
+		return 0
+	}
+	// Keep source ranking advisory and bucketed for stable cache keys.
+	floorKbps := 3500
+	if caps.MaxHeight >= 2160 || caps.MaxHeight == 0 {
+		floorKbps = 8000
+	}
+	return max(floorKbps, int(rate*.75/500_000)*500)
+}
+
+// ClientOpeningBudgetKbps is a temporary output budget. Unlike release
+// ranking it can use recent goodput without a mid-play stall, because the
+// selected release and its original output remain available.
+func (s *Service) ClientOpeningBudgetKbps(viewerID int64, caps core.ClientCaps) int {
+	rate, _ := s.recentClientDelivery(viewerID, caps)
+	return int(rate * .75 / 1000)
+}
+
+func (s *Service) recentClientDelivery(viewerID int64, caps core.ClientCaps) (float64, bool) {
 	key, ok := clientDeliveryIdentity(viewerID, caps)
 	if !ok {
-		return 0
+		return 0, false
 	}
 	state := &s.clientDelivery
 	state.mu.Lock()
 	recent := state.samples[key]
 	state.mu.Unlock()
 	now := s.now()
-	// Cache fill can be paced by the player or encoder. A low rate only
-	// becomes actionable alongside a recent mid-play stall on this device.
-	if recent.stallAt.IsZero() || now.Sub(recent.stallAt) >= clientSampleLifetime {
-		return 0
-	}
 	var rates [clientSampleCount]float64
 	n := 0
 	for _, sample := range recent.rates {
@@ -111,16 +127,10 @@ func (s *Service) ClientDeliveryBudgetKbps(viewerID int64, caps core.ClientCaps)
 		}
 	}
 	if n < 3 {
-		return 0
+		return 0, false
 	}
 	slices.Sort(rates[:n])
-	// Use the lower median for an even window, reserve 25% for bitrate
-	// bursts, and bucket the budget for stable resolver/detail cache keys.
-	floorKbps := 3500
-	if caps.MaxHeight >= 2160 || caps.MaxHeight == 0 {
-		floorKbps = 8000
-	}
-	return max(floorKbps, int(rates[(n-1)/2]*.75/500_000)*500)
+	return rates[(n-1)/2], !recent.stallAt.IsZero() && now.Sub(recent.stallAt) < clientSampleLifetime
 }
 
 func (s *Service) withClientDeliveryBudget(req core.ResolveRequest) core.ResolveRequest {

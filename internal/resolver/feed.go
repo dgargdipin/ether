@@ -29,6 +29,28 @@ func (s *Service) FeedCandidate(ctx context.Context, t *core.Title, r core.Relea
 	return e.judge(ctx, t, r)
 }
 
+// SearchEvidenceCandidate applies the feed's owner profile to a title search.
+// Reuse the cached numbering and anime aliases from discovery so a release
+// that uses an alternate episode number can still prove the intended episode.
+func (s *Service) SearchEvidenceCandidate(ctx context.Context, t *core.Title, releases []core.Release) int {
+	e, err := s.feedEvaluationForProfile(ctx, titleMedia(t), s.ProfileForTitle(ctx, feedClient, nil, t))
+	if err != nil {
+		return -1
+	}
+	defer e.Close()
+	req, _, env := e.request(t)
+	search := s.withAnimeNames(s.numberedRequest(ctx, s.cachedSearchRequest(t), true), t)
+	for i, release := range releases {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, reason, err := e.judgeWith(ctx, req, search, env, release); err == nil && reason == "" {
+			return i
+		}
+	}
+	return -1
+}
+
 // FeedEvaluation prepares one evidence pass: the profile, compiled release
 // rules, resolver settings and catalogue language are read once and shared
 // by every release the pass judges.
@@ -248,8 +270,7 @@ func packEvidenceReason(r core.Release, sreq core.SearchRequest) string {
 	if sreq.Type != core.TypeEpisode || !r.Info.FullSeason || r.Protocol != core.ProtocolUsenet {
 		return ""
 	}
-	_, episode := releaseNumbers(r.Info, sreq)
-	if !slices.Contains(r.Info.Episodes, episode) {
+	if !packCoversSeasonCour(r.Info, sreq) || len(r.Info.Episodes) == 0 {
 		return "season pack does not list the episode"
 	}
 	return ""
@@ -264,6 +285,20 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 	}
 	if reason != "" {
 		return fmt.Errorf("%w: %s", core.ErrReleaseRejected, reason)
+	}
+	if r.Protocol == core.ProtocolHTTP {
+		// On-demand HTTP streams (e.g. Stremio/AIOStreams) have no NZB to fetch
+		// and must not be opened speculatively during background checks.
+		if r.StreamURL == "" {
+			return core.ErrSourceUnavailable
+		}
+		if len(r.DebridUncached) > 0 && !core.OnDemandCached(r) {
+			return core.ErrNotCached
+		}
+		if r.StreamOnDemand {
+			return core.ErrSourceUnavailable
+		}
+		return nil
 	}
 	if s.health == nil {
 		return core.ErrSourceUnavailable

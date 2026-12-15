@@ -1,11 +1,13 @@
 package encode
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -67,5 +69,27 @@ func TestLongPluginMasterKeepsDeclaredDuration(t *testing.T) {
 	duration, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
 	if err != nil || duration < 120 || duration > 120.1 {
 		t.Fatalf("plugin duration %s: %v", b, err)
+	}
+}
+
+func TestMasterMixWithGain(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	dir := t.TempDir()
+	sound := filepath.Join(dir, "cue.wav")
+	if out, err := exec.CommandContext(t.Context(), ffmpeg, "-loglevel", "error", "-f", "lavfi", "-i", "sine=duration=1", sound).CombinedOutput(); err != nil {
+		t.Fatalf("sound fixture: %v: %s", err, out)
+	}
+	gain := 0.75
+	args, err := masterFFmpegArgs(32, 32, 1, 30, "", filepath.Join(dir, "output.mp4"), Options{AudioVolume: &gain, Sounds: []SoundInput{{Path: sound, Volume: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), ffmpeg, args...)
+	cmd.Stdin = bytes.NewReader(make([]byte, 32*32*4))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("master mix with gain: %v: %s", err, out)
 	}
 }

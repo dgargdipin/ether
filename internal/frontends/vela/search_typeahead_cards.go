@@ -2,10 +2,10 @@ package vela
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
 func typeAheadImageKinds(title frontend.Title) []string {
@@ -21,17 +21,17 @@ func typeAheadImageKinds(title frontend.Title) []string {
 	return []string{frontend.ImagePoster}
 }
 
-func (i *instance) typeAheadArtwork(r *http.Request, v *frontend.Viewer, token string, titles []frontend.Title) (map[frontend.RatingKey][]object, error) {
+func (i *instance) typeAheadArtwork(r *http.Request, v *frontend.Viewer, token string, titles []frontend.Title, showKeys map[frontend.RatingKey]frontend.RatingKey) (map[frontend.RatingKey][]object, error) {
 	signer, ok := i.host.ImageGrants.(frontend.ImagePageSigner)
 	if !ok {
-		return i.titleArtworkBatch(r, v, token, titles)
+		return i.titleArtworkForShows(r, v, token, titles, showKeys)
 	}
 	kinds := []string{frontend.ImagePoster, frontend.ImageStill, frontend.ImageThumb}
 	// The experience just authorized these rows for this viewer. The page
 	// signer can reuse their policy facts and still checks artwork policy.
 	ctx := frontend.WithArtworkRows(frontend.WithoutArtworkMetadata(r.Context()))
 	for _, title := range titles {
-		if !title.Key.IsPluginKey() {
+		if !title.Key.IsPluginKey() && !title.Key.IsLocalPersonalKey() {
 			frontend.ArtworkRowsFrom(ctx).Put(title)
 		}
 	}
@@ -85,20 +85,26 @@ func (i *instance) typeAheadCards(r *http.Request, v *frontend.Viewer, token str
 	if err != nil {
 		return nil, err
 	}
+	showKeys := pageShowKeys(titles)
 	doneArtwork := frontend.MeasureSearch(ctx, "artwork")
-	art, err := i.typeAheadArtwork(r, v, token, titles)
+	art, err := i.typeAheadArtwork(r, v, token, titles, showKeys)
 	doneArtwork()
 	if err != nil {
 		return nil, err
 	}
-	names := i.resolveShowNames(r, v, titles)
+	names := i.resolveShowNames(r, v, titles, showKeys)
 	regions := i.preferredRatingRegions(r)
 	for _, title := range titles {
-		if name := names[videoShowKey(title)]; name != "" && videoShowName(title) == "" {
+		showKey := showKeys[title.Key]
+		if name := names[showKey]; name != "" && videoShowName(title) == "" {
 			title.ShowTitle = name
 		}
-		card := titleWireForRegions(title, regions)
-		delete(card, "summary")
+		card := i.titleWithRelease(r, title, regions, showKey)
+		if summary := card["summary"].(string); summary != title.Summary {
+			card["summary"], _, _ = strings.Cut(summary, "\n\n")
+		} else {
+			delete(card, "summary")
+		}
 		delete(card, "genres")
 		if media, ok := card["media"].(object); ok {
 			small := object{"class": media["class"], "role": media["role"]}
@@ -106,9 +112,6 @@ func (i *instance) typeAheadCards(r *http.Request, v *frontend.Viewer, token str
 				small["parents"] = parents
 			}
 			card["media"] = small
-		}
-		if title.Type == frontend.TypeEpisode && title.ParentKey != 0 && title.ParentKey.Kind() == frontend.KindSeason {
-			card["seasonId"] = ids.RatingKeyGUID(title.ParentKey)
 		}
 		card["watch"] = watchWire(watch[title.Key])
 		card["artwork"] = typeAheadPrimaryArtwork(title, art[title.Key])

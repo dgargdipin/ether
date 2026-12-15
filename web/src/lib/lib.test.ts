@@ -95,6 +95,13 @@ describe("rules", () => {
     expect(
       describeRule({ field: "person", op: "in", value: [1, 2, 3, 4], label: "A, B, C, D" }),
     ).toBe("Person is any of A, B and 2 more");
+    expect(
+      describeRule({
+        field: "person",
+        op: "in",
+        value: [{ id: 123, name: "Denis Villeneuve", role: "director" }],
+      }),
+    ).toBe("Directed by Denis Villeneuve");
     expect(describeRule({ field: "runtime", op: "lte", value: 90 })).toBe(
       "Runtime is at most 90 min",
     );
@@ -680,6 +687,21 @@ describe("health", () => {
       { ...base, viewOffset: NaN },
     ]);
     expect(sessions.map((s) => s.progress)).toEqual([null, 55 / 60, 1 / 6, 0, 0, 1, null, null]);
+  });
+  it("uses the playing episode and its provider when supplied", () => {
+    const legacy = {
+      Resolution: { release: { name: "Season pack" } },
+      origin: "Indexer name",
+    };
+    const [active, hidden] = normalizeSessions([
+      {
+        ...legacy,
+        playbackSource: { releaseName: "Show.S01E03.mkv", sourceOrigin: "Usenet" },
+      },
+      { ...legacy, playbackSource: {} },
+    ]);
+    expect(active).toMatchObject({ release: "Show.S01E03.mkv", origin: "Usenet" });
+    expect(hidden).toMatchObject({ release: "", origin: "" });
   });
   it("normalizes now-playing sessions from Go field names", () => {
     const [s] = normalizeSessions([

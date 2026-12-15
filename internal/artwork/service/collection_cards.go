@@ -23,9 +23,13 @@ func (a Source) collectionCardEntries(ctx context.Context, req frontend.ArtworkR
 	if c == nil || !a.Visibility.CollectionAllowed(req.Viewer, c) {
 		return nil, false, core.ErrNotFound
 	}
+	thumb := c.PosterPath
+	if a.LandscapeThumb {
+		thumb = c.BackdropPath
+	}
 	var entries []frontendArtworkEntry
 	for _, image := range []struct{ kind, path string }{
-		{frontend.ImagePoster, c.PosterPath}, {frontend.ImageThumb, c.PosterPath}, {frontend.ImageBackdrop, c.BackdropPath},
+		{frontend.ImagePoster, c.PosterPath}, {frontend.ImageThumb, thumb}, {frontend.ImageBackdrop, c.BackdropPath},
 	} {
 		if image.path == "" {
 			continue

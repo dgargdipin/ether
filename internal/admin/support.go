@@ -10,6 +10,32 @@ import (
 
 var supportID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
+type supportObservation struct {
+	diagnostics.Observation
+	TextKey string `json:"textKey"`
+}
+
+type supportCaptureResponse struct {
+	diagnostics.CaptureView
+	// Include catalogue keys in the console response alongside the recorded facts.
+	Observations []supportObservation `json:"observations"`
+	ProblemID    string               `json:"problemId,omitempty"`
+}
+
+func supportCapturePayload(view diagnostics.CaptureView) supportCaptureResponse {
+	out := supportCaptureResponse{
+		CaptureView:  view,
+		Observations: make([]supportObservation, 0, len(view.Observations)),
+	}
+	for _, o := range view.Observations {
+		out.Observations = append(out.Observations, supportObservation{
+			Observation: o,
+			TextKey:     diagnostics.ObservationText(o),
+		})
+	}
+	return out
+}
+
 func (h *Handler) support() *diagnostics.Recorder {
 	return h.deps.Support
 }
@@ -39,7 +65,7 @@ func (h *Handler) handleSupportCreate(w http.ResponseWriter, r *http.Request) {
 		writeSupportErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, view)
+	writeJSON(w, http.StatusCreated, supportCapturePayload(view))
 }
 
 func (h *Handler) handleSupportGet(w http.ResponseWriter, r *http.Request) {
@@ -52,7 +78,7 @@ func (h *Handler) handleSupportGet(w http.ResponseWriter, r *http.Request) {
 		writeSupportErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, view)
+	writeJSON(w, http.StatusOK, supportCapturePayload(view))
 }
 
 func (h *Handler) handleSupportDevice(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +98,24 @@ func (h *Handler) handleSupportDevice(w http.ResponseWriter, r *http.Request) {
 		writeSupportErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, view)
+	writeJSON(w, http.StatusOK, supportCapturePayload(view))
+}
+
+func (h *Handler) handleSupportFlags(w http.ResponseWriter, r *http.Request) {
+	rec, id, ok := h.supportCapture(w, r)
+	if !ok {
+		return
+	}
+	var in diagnostics.FinishIn
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_json", "the request body must be a JSON object")
+		return
+	}
+	if err := rec.SetFlags(tokenFromRequest(r), id, in); err != nil {
+		writeSupportErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) handleSupportFinish(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +134,13 @@ func (h *Handler) handleSupportFinish(w http.ResponseWriter, r *http.Request) {
 		writeSupportErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, view)
+	out := supportCapturePayload(view)
+	if view.State == "finished" && h.deps.RecordedProblem != nil {
+		if out.ProblemID, err = h.deps.RecordedProblem(r.Context(), view); err != nil {
+			h.log.WarnContext(r.Context(), "support: recording not saved as a problem", "err", err)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *Handler) handleSupportDiscard(w http.ResponseWriter, r *http.Request) {
@@ -130,7 +179,7 @@ func (h *Handler) supportCapture(w http.ResponseWriter, r *http.Request) (*diagn
 	}
 	id := r.PathValue("id")
 	if !supportID.MatchString(id) {
-		writeError(w, http.StatusNotFound, "not_found", "not found")
+		writeSupportErr(w, diagnostics.ErrNotFound)
 		return nil, "", false
 	}
 	return rec, id, true
@@ -144,7 +193,9 @@ func writeSupportErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusTooManyRequests, "too_many", "too many support captures are already open")
 	case errors.Is(err, diagnostics.ErrNotRecording):
 		writeError(w, http.StatusConflict, "not_recording", "that capture is not recording")
+	case errors.Is(err, diagnostics.ErrNotFound):
+		writeError(w, http.StatusNotFound, "recording_unavailable", "This recording is no longer available. Start a new one.")
 	default:
-		writeError(w, http.StatusNotFound, "not_found", "not found")
+		writeError(w, http.StatusInternalServerError, "support_failed", "Ether could not complete the recording request. Try again.")
 	}
 }

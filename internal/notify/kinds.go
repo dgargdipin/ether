@@ -143,7 +143,7 @@ func BuiltinChannelKinds() []ChannelKind {
 			SendTest:   true,
 			Selectable: false,
 			Formats:    []string{"text"},
-			MaxLength:  450,
+			MaxLength:  pushMessageLimit,
 			Validate: func(c Channel) error {
 				sub, err := c.Subscription()
 				if err != nil {
@@ -170,7 +170,7 @@ func BuiltinChannelKinds() []ChannelKind {
 			SendTest:   true,
 			Selectable: true,
 			Formats:    []string{"text", "embed"},
-			MaxLength:  1900,
+			MaxLength:  discordTextLimit,
 			Validate:   validateEndpoint,
 			Deliver:    deliverDiscord,
 		},
@@ -181,7 +181,7 @@ func BuiltinChannelKinds() []ChannelKind {
 			SendTest:   true,
 			Selectable: true,
 			Formats:    []string{"text", "embed"},
-			MaxLength:  3900,
+			MaxLength:  slackTextLimit,
 			Validate:   validateEndpoint,
 			Deliver:    deliverSlack,
 		},
@@ -195,7 +195,7 @@ func BuiltinChannelKinds() []ChannelKind {
 			SendTest:   true,
 			Selectable: true,
 			Formats:    []string{"text"},
-			MaxLength:  4000,
+			MaxLength:  telegramTextLimit,
 			Validate: func(c Channel) error {
 				if c.Secret("token") == "" || c.Setting("target") == "" || strings.ContainsAny(c.Secret("token"), "/?#\r\n") {
 					return errors.New("Telegram bot token and chat ID required")
@@ -258,7 +258,7 @@ func BuiltinChannelKinds() []ChannelKind {
 			SendTest:   true,
 			Selectable: true,
 			Formats:    []string{"text"},
-			MaxLength:  1024,
+			MaxLength:  pushoverMessageLimit,
 			Validate:   validatePushover,
 			Deliver:    deliverPushover,
 		},

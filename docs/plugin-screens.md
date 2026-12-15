@@ -76,6 +76,14 @@ An authenticated `scope: "viewer"` source may also use
 For example, set `parentId` and pass the returned `nextCursor` to paginate
 children through the same indexed, viewer-authorized library projection.
 
+For a plugin route that lists Usenet release files or checks article
+availability, use a short `timeoutMs` to keep the screen responsive. A Usenet
+`release_files` route call to `sources.resolve` can also use `detach: true` to
+start the listing without waiting. If the host returns `started: true`, show a
+loading state and repeat the same host query on a subsequent refresh. These
+options belong to the plugin handler's host call. The screen document still
+uses the same source declaration. See [Source queries](plugin-kinds.md).
+
 ## Paged plugin sources
 
 From renderer 28, a `from: "plugin"` source can be paged. Declare which page

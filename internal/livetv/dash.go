@@ -252,29 +252,26 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 		ss.mu.Unlock()
 		return ds, nil
 	}
-	if ss.info.Channel.Kind != "iptv" || s.transcoder() == nil {
+	runner := s.transcoder()
+	if ss.info.Channel.Kind != "iptv" || runner == nil {
 		ss.mu.Unlock()
 		return nil, core.ErrNotAvailable
 	}
+	info, caps, channel, generation := ss.info.MediaInfo, ss.caps, ss.info.Channel, ss.generation
 	ss.mu.Unlock()
 	created, err := s.prepareLiveOutputInput(ctx, ss)
 	if err != nil {
 		return nil, err
 	}
-	var replacedOwned *ownedLease
 	started := false
-	ss.mu.Lock()
 	defer func() {
-		ss.mu.Unlock()
 		if created && !started {
 			s.revokeInput(ss)
 		}
-		replacedOwned.close()
 	}()
 	if err := ss.live(ctx); err != nil {
 		return nil, err
 	}
-	info := ss.info.MediaInfo
 	if info == nil {
 		var err error
 		if info, err = s.probeSessionInput(ctx, ss); err != nil {
@@ -287,8 +284,7 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 	copy := *info
 	info = &copy
 	info.Duration = 0
-	ss.info.MediaInfo = info
-	dec := s.transcoder().Decide(*info, ss.caps, core.DecideOptions{DirectStream: !ss.info.Channel.Transcode || !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode), AudioStream: -1, SubtitleStream: -1})
+	dec := runner.Decide(*info, caps, core.DecideOptions{DirectStream: !channel.Transcode || !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode), AudioStream: -1, SubtitleStream: -1})
 	if dec.Kind == core.DecisionDirectPlay {
 		dec.Kind = core.DecisionRemux
 		dec.VideoCopy = true
@@ -298,7 +294,10 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 	if err != nil {
 		return nil, err
 	}
-	hs, err := s.transcoder().StartHLS(s.serviceContext(), core.HLSRequest{SessionID: "livetv-dash-" + id, InputURL: input, LiveInput: true, Info: *info, Decision: dec, Protocol: core.ProtocolDASH, SegmentDuration: s.latencyPolicy().SegmentDuration()})
+	if err := ss.live(ctx); err != nil {
+		return nil, err
+	}
+	hs, err := runner.StartHLS(s.serviceContext(), core.HLSRequest{SessionID: "livetv-dash-" + id, InputURL: input, LiveInput: true, Info: *info, Decision: dec, Protocol: core.ProtocolDASH, SegmentDuration: s.latencyPolicy().SegmentDuration()})
 	if err != nil {
 		return nil, err
 	}
@@ -307,6 +306,19 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 		hs.Close()
 		return nil, core.ErrNotAvailable
 	}
+	ss.mu.Lock()
+	if err := ss.live(ctx); err != nil {
+		ss.mu.Unlock()
+		ds.Close()
+		return nil, err
+	}
+	if ss.closed || ss.generation != generation {
+		ss.mu.Unlock()
+		ds.Close()
+		return nil, core.ErrNotFound
+	}
+	ss.info.MediaInfo = info
+	var replacedOwned *ownedLease
 	s.recordOutputProviderLocked(ss)
 	// Replace any superseded HLS relay/passthrough so two ffmpeg processes do
 	// not compete on the same session.
@@ -315,7 +327,10 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 		ss.publishOwnedLocked(nil)
 	}
 	ss.dash = ds
+	applyPlayoutDecision(&ss.view, dec)
 	started = true
+	ss.mu.Unlock()
+	replacedOwned.close()
 	return ds, nil
 }
 

@@ -181,7 +181,7 @@ func (i *instance) syncSeek(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		PositionTicks int64
 	}
-	if decode(r, &body) != nil || body.PositionTicks < 0 {
+	if decode(r, &body) != nil || !validPositionTicks(body.PositionTicks) {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -231,7 +231,7 @@ func (i *instance) syncReport(w http.ResponseWriter, r *http.Request, kind strin
 		PlaylistItemId string
 		When           time.Time
 	}
-	if r.ContentLength != 0 && decode(r, &body) != nil {
+	if (r.ContentLength != 0 && decode(r, &body) != nil) || !validPositionTicks(body.PositionTicks) {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -283,7 +283,7 @@ func (i *instance) syncQueue(w http.ResponseWriter, r *http.Request) {
 		PlayingItemPosition int
 		StartPositionTicks  int64
 	}
-	if decode(r, &body) != nil || len(body.PlayingQueue) == 0 {
+	if decode(r, &body) != nil || body.PlayingItemPosition < 0 || body.PlayingItemPosition >= len(body.PlayingQueue) || !validPositionTicks(body.StartPositionTicks) {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -322,26 +322,16 @@ func (i *instance) syncRemove(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
+	op := frontend.PartyQueue{Kind: "remove", PlaylistItemIDs: body.PlaylistItemIds}
 	if body.ClearPlaylist {
-		view, err := i.syncRoom(r, actor)
-		if err != nil {
-			i.syncError(w, err)
-			return
-		}
-		for _, item := range view.Queue {
-			if err := i.host.WatchParty.Queue(r.Context(), actor, frontend.PartyQueue{Kind: "remove", PlaylistItemID: item.PlaylistItemID}); err != nil {
-				i.syncError(w, err)
-				return
-			}
-		}
+		op = frontend.PartyQueue{Kind: "clear"}
+	} else if len(body.PlaylistItemIds) == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	for _, id := range body.PlaylistItemIds {
-		if err := i.host.WatchParty.Queue(r.Context(), actor, frontend.PartyQueue{Kind: "remove", PlaylistItemID: id}); err != nil {
-			i.syncError(w, err)
-			return
-		}
+	if err := i.host.WatchParty.Queue(r.Context(), actor, op); err != nil {
+		i.syncError(w, err)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -550,7 +540,7 @@ func syncGroupData(ev frontend.PartyEvent) any {
 		for _, q := range v.Queue {
 			items = append(items, map[string]any{"ItemId": q.ContentID, "PlaylistItemId": q.PlaylistItemID})
 		}
-		return map[string]any{"Reason": ev.Reason, "LastUpdate": v.UpdatedAt.UTC().Format(time.RFC3339Nano), "Playlist": items, "PlayingItemIndex": v.QueueIndex, "StartPositionTicks": v.AnchorPosition.Nanoseconds() / 100, "IsPlaying": v.Playback == "playing", "ShuffleMode": v.Shuffle, "RepeatMode": v.Repeat}
+		return map[string]any{"Reason": ev.Reason, "LastUpdate": v.UpdatedAt.UTC().Format(time.RFC3339Nano), "Playlist": items, "PlayingItemIndex": v.QueueIndex, "StartPositionTicks": v.Position.Nanoseconds() / 100, "IsPlaying": v.Playback == "playing", "ShuffleMode": v.Shuffle, "RepeatMode": v.Repeat}
 	case "StateUpdate":
 		reason := ev.Reason
 		switch reason {

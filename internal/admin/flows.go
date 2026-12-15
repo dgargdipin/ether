@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -153,6 +154,7 @@ func (a *FlowsAPI) validateOpts() flows.ValidateOptions {
 		Events:   a.deps.Events,
 		Actions:  a.deps.Actions,
 		Triggers: a.deps.Triggers,
+		Now:      a.now(),
 	}
 }
 
@@ -227,6 +229,8 @@ func (a *FlowsAPI) Handler() http.Handler {
 	s.Handle("*", "/", flowsMethodNotAllowed("GET, POST"))
 	s.HandleFunc(http.MethodPost, "/validate", a.handleValidate)
 	s.Handle("*", "/validate", flowsMethodNotAllowed("POST"))
+	s.HandleFunc(http.MethodPost, "/template-preview", a.handleTemplatePreview)
+	s.Handle("*", "/template-preview", flowsMethodNotAllowed("POST"))
 	s.HandleFunc(http.MethodPost, "/test", a.handleTestDraft)
 	s.Handle("*", "/test", flowsMethodNotAllowed("POST"))
 	s.HandleFunc(http.MethodPost, "/describe", a.handleDescribeFlow)
@@ -282,9 +286,9 @@ func flowsMethodNotAllowed(allow string) http.Handler {
 // flowsRoutes mounts the Flows API on the admin mux when Deps.Flows is
 // set: owner-authenticated under /api/flows, plus the public incoming
 // webhook ingress at /api/flows/hooks/{token} outside console auth.
-func (h *Handler) flowsRoutes(mux *route.Mux) {
+func (h *Handler) flowsRoutes(mux *route.Mux, ownerRoutes []route.Route) []route.Route {
 	if h.deps.Flows == nil {
-		return
+		return ownerRoutes
 	}
 	deps := *h.deps.Flows
 	if deps.Logger == nil {
@@ -295,11 +299,13 @@ func (h *Handler) flowsRoutes(mux *route.Mux) {
 	if _, viaExtension := h.deps.Extensions["flows"]; viaExtension {
 		// The app mounted the owner API itself; only the public
 		// ingress above is ours to add (mounting both would panic).
-		return
+		return ownerRoutes
 	}
-	owner := h.requireAuth(route.StripPrefix("/api/flows", api.Handler()).ServeHTTP)
-	mux.Handle("/api/flows", owner)
-	mux.Handle("/api/flows/", owner)
+	handler := api.Handler()
+	owner := h.requireAuth(route.StripPrefix("/api/flows", handler).ServeHTTP)
+	mux.Handle("/api/flows", route.Mount(owner))
+	mux.Handle("/api/flows/", route.Mount(owner))
+	return appendMountedRoutes(ownerRoutes, "/api/flows", handler)
 }
 
 func (a *FlowsAPI) requireStore(w http.ResponseWriter) bool {
@@ -320,7 +326,10 @@ func (a *FlowsAPI) requireRuntime(w http.ResponseWriter) bool {
 
 // writeStoreError maps Store/Runtime sentinel errors to HTTP responses.
 func (a *FlowsAPI) writeStoreError(w http.ResponseWriter, err error, what string) {
+	var validation flows.ValidationResult
 	switch {
+	case errors.As(err, &validation):
+		writeFlowValidation(w, validation)
 	case errors.Is(err, flows.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", what+" not found")
 	case errors.Is(err, flows.ErrFlowDisabled):
@@ -680,7 +689,9 @@ func (a *FlowsAPI) handleValidate(w http.ResponseWriter, r *http.Request) {
 	if g.SchemaVersion == 0 {
 		g.SchemaVersion = flows.SchemaVersion
 	}
-	res := flows.ValidateFlow(flows.Flow{Name: body.Name, Graph: g, Limits: body.Limits}, a.validateOpts())
+	opts := a.validateOpts()
+	opts.PreviewSchedules = true
+	res := flows.ValidateFlow(flows.Flow{Name: body.Name, Graph: g, Limits: body.Limits}, opts)
 	// A draft without a name yet is still editor-validatable: drop the
 	// name requirement when the caller did not supply one.
 	if strings.TrimSpace(body.Name) == "" {
@@ -688,6 +699,28 @@ func (a *FlowsAPI) handleValidate(w http.ResponseWriter, r *http.Request) {
 		res.Valid = len(res.Errors) == 0
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (a *FlowsAPI) handleTemplatePreview(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Template  string         `json:"template"`
+		Sample    map[string]any `json:"sample"`
+		EventType string         `json:"eventType"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	dec.UseNumber()
+	if err := dec.Decode(&body); err != nil || dec.Decode(new(any)) != io.EOF {
+		writeError(w, http.StatusBadRequest, "bad_preview", "Could not read the template preview.")
+		return
+	}
+	var ctx *flows.EvalContext
+	if body.Sample != nil {
+		event := events.Envelope{Type: body.EventType, Node: "node-1", OccurredAt: a.now()}
+		meta := event.MetaMap()
+		meta["payload"] = body.Sample
+		ctx = &flows.EvalContext{Payload: body.Sample, Event: meta}
+	}
+	writeJSON(w, http.StatusOK, flows.PreviewTemplate(body.Template, ctx))
 }
 
 func removeValidationCode(issues []flows.ValidationIssue, code string) []flows.ValidationIssue {
@@ -703,11 +736,13 @@ func removeValidationCode(issues []flows.ValidationIssue, code string) []flows.V
 // testRunBody keeps dryRun tri-state: omitted means dry (the design
 // default), so a plain {} can never fire real side effects.
 type testRunBody struct {
-	Graph   *flows.Graph    `json:"graph,omitempty"`
-	DryRun  *bool           `json:"dryRun,omitempty"`
-	Event   events.Envelope `json:"event,omitempty"`
-	Inputs  map[string]any  `json:"inputs,omitempty"`
-	Trigger flows.NodeKind  `json:"trigger,omitempty"`
+	Graph         *flows.Graph      `json:"graph,omitempty"`
+	Limits        *flows.FlowLimits `json:"limits,omitempty"`
+	DryRun        *bool             `json:"dryRun,omitempty"`
+	Event         events.Envelope   `json:"event,omitempty"`
+	Inputs        map[string]any    `json:"inputs,omitempty"`
+	Trigger       flows.NodeKind    `json:"trigger,omitempty"`
+	TriggerNodeID string            `json:"triggerNodeId,omitempty"`
 }
 
 func (a *FlowsAPI) handleTestDraft(w http.ResponseWriter, r *http.Request) {
@@ -735,30 +770,38 @@ func (a *FlowsAPI) runTest(w http.ResponseWriter, r *http.Request, flowID string
 	if body.DryRun != nil {
 		dry = *body.DryRun
 	}
+	var validation flows.ValidationResult
 	if body.Graph != nil {
 		g := *body.Graph
 		if g.SchemaVersion == 0 {
 			g.SchemaVersion = flows.SchemaVersion
 		}
-		if res := flows.ValidateGraph(g, a.validateOpts()); !res.Valid {
-			writeFlowValidation(w, res)
-			return
-		}
+		validation = flows.ValidateGraph(g, a.validateOpts())
 		body.Graph = &g
 	}
+	if body.Limits != nil {
+		validation.Errors = append(validation.Errors, flows.ValidateFlowLimits(*body.Limits)...)
+	}
+	if len(validation.Errors) > 0 {
+		validation.Valid = false
+		writeFlowValidation(w, validation)
+		return
+	}
 	result, err := a.deps.Runtime.TestRun(r.Context(), flows.TestRunRequest{
-		FlowID:  flowID,
-		Graph:   body.Graph,
-		DryRun:  dry,
-		Event:   body.Event,
-		Inputs:  body.Inputs,
-		Trigger: body.Trigger,
+		FlowID:        flowID,
+		Graph:         body.Graph,
+		Limits:        body.Limits,
+		DryRun:        dry,
+		Event:         body.Event,
+		Inputs:        body.Inputs,
+		Trigger:       body.Trigger,
+		TriggerNodeID: body.TriggerNodeID,
 	})
 	if err != nil {
 		a.writeStoreError(w, err, "test run")
 		return
 	}
-	if result != nil && result.Run.FlowID != "" {
+	if result != nil && result.Run.FlowID != "" && !result.NoMatch {
 		a.publishRun(r.Context(), &result.Run)
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -882,15 +925,46 @@ func runStatsWindow(rng, tz string, now time.Time) (string, flows.RunStatsQuery)
 	}
 	local := now.In(loc)
 	switch rng {
-	case "7d":
-		slot := time.Date(local.Year(), local.Month(), local.Day(), local.Hour()/6*6, 0, 0, 0, loc)
-		return rng, flows.RunStatsQuery{Since: slot.Add(-27 * 6 * time.Hour), Bucket: 6 * time.Hour, Buckets: 28}
-	case "30d":
-		day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
-		return rng, flows.RunStatsQuery{Since: day.AddDate(0, 0, -29), Bucket: 24 * time.Hour, Buckets: 30}
+	case "7d", "30d":
+		width, slots := 6*time.Hour, 28
+		if rng == "30d" {
+			width, slots = 24*time.Hour, 30
+		}
+		wall := time.Date(local.Year(), local.Month(), local.Day(), local.Hour(), 0, 0, 0, time.UTC).Truncate(width)
+		first := wall.Add(-time.Duration(slots-1) * width)
+		edges := make([]time.Time, 0, slots+1)
+		for i := range slots + 1 {
+			edge := statsCivilEdge(first.Add(time.Duration(i)*width), loc)
+			if len(edges) == 0 || edge.After(edges[len(edges)-1]) {
+				edges = append(edges, edge)
+			}
+		}
+		return rng, flows.RunStatsQuery{Since: edges[0], Bucket: width, Buckets: len(edges) - 1, Edges: edges}
 	default:
-		hour := time.Date(local.Year(), local.Month(), local.Day(), local.Hour(), 0, 0, 0, loc)
+		// Floor in the current offset so the repeated hour has its own slot.
+		hour := local.Add(-time.Duration(local.Minute())*time.Minute -
+			time.Duration(local.Second())*time.Second - time.Duration(local.Nanosecond()))
 		return "24h", flows.RunStatsQuery{Since: hour.Add(-23 * time.Hour), Bucket: time.Hour, Buckets: 24}
+	}
+}
+
+// statsCivilEdge resolves a wall clock boundary encoded in UTC. Pick the
+// first instant at a repeated boundary and the transition at a skipped one.
+func statsCivilEdge(wall time.Time, loc *time.Location) time.Time {
+	for at := wall.Add(-26 * time.Hour).In(loc); ; {
+		_, offset := at.Zone()
+		candidate := wall.Add(-time.Duration(offset) * time.Second)
+		if candidate.Before(at) {
+			return at
+		}
+		_, end := at.ZoneBounds()
+		if !end.IsZero() && !end.After(at) {
+			end = at.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+		}
+		if end.IsZero() || candidate.Before(end) {
+			return candidate.In(loc)
+		}
+		at = end.In(loc)
 	}
 }
 

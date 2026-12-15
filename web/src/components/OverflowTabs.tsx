@@ -22,31 +22,37 @@ export function OverflowTabs({
   const [open, setOpen] = useState(false);
   useLayoutEffect(() => {
     const update = () => {
-      if (!container.current || !measure.current) return;
-      const widths = Array.from(measure.current.querySelectorAll('[role="tab"]')).map(
+      const row = container.current;
+      const allTabs = measure.current;
+      const moreButton = more.current;
+      if (!row || !allTabs || !moreButton) return;
+
+      // The measuring strip always contains every tab, so showing More cannot change its width.
+      const available = row.getBoundingClientRect().width;
+      const total = allTabs.getBoundingClientRect().width;
+      if (!available || total <= available) {
+        setVisible(tabs.map((tab) => tab.key));
+        return;
+      }
+      const widths = Array.from(allTabs.querySelectorAll('[role="tab"]')).map(
         (el) => el.getBoundingClientRect().width,
       );
-      const available = container.current.clientWidth;
-      if (!available) {
-        setVisible(tabs.map((tab) => tab.key));
-        return;
-      }
-      const total = widths.reduce((a, b) => a + b + 4, -4);
-      if (total <= available) {
-        setVisible(tabs.map((tab) => tab.key));
-        return;
-      }
-      let remaining = available - (more.current?.getBoundingClientRect().width ?? 80) - 8;
+      const tabGap =
+        widths.length > 1
+          ? (total - widths.reduce((sum, width) => sum + width, 0)) / (widths.length - 1)
+          : 0;
+      const moreGap = parseFloat(getComputedStyle(row).columnGap) * (row.currentCSSZoom ?? 1);
+      let remaining = available - moreButton.getBoundingClientRect().width - moreGap + tabGap;
       const selected = tabs.findIndex((tab) => tab.key === active);
       const keys = new Set<string>();
       if (selected >= 0) {
         keys.add(active);
-        remaining -= widths[selected]! + 4;
+        remaining -= widths[selected]! + tabGap;
       }
       tabs.forEach((tab, i) => {
-        if (i !== selected && widths[i]! + 4 <= remaining) {
+        if (i !== selected && widths[i]! + tabGap <= remaining) {
           keys.add(tab.key);
-          remaining -= widths[i]! + 4;
+          remaining -= widths[i]! + tabGap;
         }
       });
       setVisible(tabs.filter((tab) => keys.has(tab.key)).map((tab) => tab.key));
@@ -55,6 +61,7 @@ export function OverflowTabs({
     const observer = new ResizeObserver(update);
     if (container.current) observer.observe(container.current);
     if (measure.current) observer.observe(measure.current);
+    if (more.current) observer.observe(more.current);
     return () => observer.disconnect();
   }, [tabs, active]);
   const hidden = tabs.filter((tab) => !visible.includes(tab.key));
@@ -79,7 +86,9 @@ export function OverflowTabs({
       </div>
       <div
         ref={more}
-        className={hidden.length ? "shrink-0" : "invisible absolute right-0 pointer-events-none"}
+        className={
+          hidden.length ? "w-max shrink-0" : "invisible absolute right-0 w-max pointer-events-none"
+        }
         aria-hidden={!hidden.length || undefined}
         inert={!hidden.length}
       >

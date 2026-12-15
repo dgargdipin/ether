@@ -29,7 +29,7 @@ func TestSelectedBackdropResolution(t *testing.T) {
 	}
 	title := &core.Title{Key: key, Type: core.TypeMovie, BackdropPath: "/default.jpg", Released: time.Unix(1, 0)}
 	var fetched string
-	images := NewRemoteCache(1024, &http.Client{Transport: imageTransport(func(r *http.Request) (*http.Response, error) {
+	images := newFixtureRemoteCache(1024, &http.Client{Transport: imageTransport(func(r *http.Request) (*http.Response, error) {
 		fetched = r.URL.Path
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"image/jpeg"}}, Body: io.NopCloser(strings.NewReader("art"))}, nil
 	})})

@@ -260,6 +260,9 @@ func TestIFOAndVM(t *testing.T) {
 	if err := vm.Key("right"); err != nil {
 		t.Fatal(err)
 	}
+	if err := vm.run(transition{op: jumpTitle, a: 99}); err == nil {
+		t.Fatal("accepted a jump to a missing title")
+	}
 	if s := require(TitleDomain, 1, 2); s.Title != 1 || s.Chapter != 2 || s.TitlePosition != time.Second {
 		t.Fatalf("unexpected title position: %+v", s)
 	}

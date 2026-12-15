@@ -319,12 +319,26 @@ func TestDirectPlayRange(t *testing.T) {
 }
 
 func TestDecisionStreamLimit(t *testing.T) {
-	f := newFixture()
-	defer f.srv.Close()
-	f.playback.failures[fightClub.Key] = core.ErrStreamLimit
-	mc := decodeJSON(t, f.get(t, "/video/:/transcode/universal/decision?path=/library/metadata/1000000000000550", jsonAccept...))
-	if mc["generalDecisionCode"].(float64) != 2000 || !strings.Contains(mc["generalDecisionText"].(string), "Stream limit") {
-		t.Fatalf("decision: %v", mc)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"generic", core.ErrStreamLimit},
+		{"viewer", &core.ViewerStreamLimitError{Viewer: "owner", Limit: 1, InUse: 1}},
+		{"server", &core.ServerStreamLimitError{Limit: 1}},
+		{"automatic server limit", &core.ServerStreamLimitError{Limit: 1, UsenetConnectionsPerStream: 20}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture()
+			defer f.srv.Close()
+			f.playback.failures[fightClub.Key] = tc.err
+			mc := decodeJSON(t, f.get(t, "/video/:/transcode/universal/decision?path=/library/metadata/1000000000000550", jsonAccept...))
+			message, _ := mc["generalDecisionText"].(string)
+			if mc["generalDecisionCode"].(float64) != 2000 || !strings.Contains(message, "streams") ||
+				!strings.Contains(message, "Stop one") || strings.Contains(message, "Usenet") {
+				t.Fatalf("decision: %v", mc)
+			}
+		})
 	}
 }
 
@@ -356,9 +370,9 @@ func TestStartHLS(t *testing.T) {
 		t.Fatalf("start: %d %s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	// A copy advertises its peak segment rate, not the 7600 kbit/s
-	// container average (no keyframe index here: 1.5x + 64).
-	if !strings.HasPrefix(body, "#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=11464000,RESOLUTION=1920x1080") || !strings.Contains(body, "session/abc-123/base/index.m3u8?X-Ether-Stream-Token=") {
+	// The measured tracks put the source at 7768 kbit/s. The copy
+	// peak without a keyframe index is 1.5x that estimate plus 64.
+	if !strings.HasPrefix(body, "#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=11716000,RESOLUTION=1920x1080") || !strings.Contains(body, "session/abc-123/base/index.m3u8?X-Ether-Stream-Token=") {
 		t.Fatalf("master: %q", body)
 	}
 	if rec.Header().Get("Content-Type") != "application/vnd.apple.mpegurl" {
@@ -562,7 +576,7 @@ func TestPhotoTranscode(t *testing.T) {
 		t.Fatalf("still: %q", rec.Body.String())
 	}
 	rec = f.get(t, "/library/metadata/"+bbE2.Key.String()+"/art/1")
-	if rec.Body.String() != "IMG:/t/p/w1280/bbart.jpg" { // no width: TV-sized art, not the multi-MB original
+	if rec.Body.String() != "IMG:/t/p/original/bbart.jpg" { // direct art uses the original as the 1080p rendition source
 		t.Fatalf("episode art falls back to show: %q", rec.Body.String())
 	}
 	rec = f.get(t, "/library/collections/5000000000008091/thumb/1")

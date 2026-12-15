@@ -254,20 +254,17 @@ func (r *Runner) getPayload(ctx context.Context, u *url.URL, method string, hdr 
 // downloading its .torrent (one grab) when the result had only a link.
 func (r *Runner) ResolveTorrent(ctx context.Context, rel core.Release, reserve Reserver) (core.Release, error) {
 	rel.Private = rel.Private || r.def.IsPrivate()
-	if h := newznab.NormalizeInfoHash(rel.InfoHash); h != "" {
-		rel.InfoHash = h
-		if rel.Private {
-			rel.MagnetURL = newznab.BareMagnet(h)
-		} else if rel.MagnetURL == "" {
-			rel.MagnetURL = newznab.MagnetFor(h, rel.Name, nil)
-		}
-		return rel, nil
+	h := newznab.NormalizeInfoHash(rel.InfoHash)
+	if h == "" {
+		h = newznab.InfoHashFromMagnet(rel.TorrentMagnet())
 	}
-	if h := newznab.InfoHashFromMagnet(rel.MagnetURL); h != "" {
+	if h != "" {
 		rel.InfoHash = h
-		if rel.Private {
-			rel.MagnetURL = newznab.BareMagnet(h)
+		magnet := rel.TorrentMagnet()
+		if magnet == "" {
+			magnet = newznab.MagnetFor(h, rel.Name, nil)
 		}
+		rel.SetTorrentSource(magnet, rel.TorrentData())
 		return rel, nil
 	}
 	if rel.NZBURL == "" {
@@ -283,11 +280,7 @@ func (r *Runner) ResolveTorrent(ctx context.Context, rel core.Release, reserve R
 			return rel, fmt.Errorf("%s: magnet for %q has no info hash: %w", r.def.Name, rel.Name, core.ErrReleaseRejected)
 		}
 		rel.InfoHash = h
-		if rel.Private {
-			rel.MagnetURL = newznab.BareMagnet(h)
-		} else {
-			rel.MagnetURL = p.magnet
-		}
+		rel.SetTorrentSource(p.magnet, nil)
 		return rel, nil
 	}
 	meta, err := newznab.ParseTorrent(p.body)
@@ -297,15 +290,11 @@ func (r *Runner) ResolveTorrent(ctx context.Context, rel core.Release, reserve R
 	rel.InfoHash = meta.InfoHash
 	rel.Private = rel.Private || meta.Private
 	rel.TorrentFiles = meta.Files
-	if rel.Private {
-		rel.MagnetURL = newznab.BareMagnet(meta.InfoHash)
-		return rel, nil
-	}
 	name := meta.Name
 	if name == "" {
 		name = rel.Name
 	}
-	rel.MagnetURL = newznab.MagnetFor(meta.InfoHash, name, meta.Trackers)
+	rel.SetTorrentSource(newznab.MagnetFor(meta.InfoHash, name, meta.Trackers), p.body)
 	return rel, nil
 }
 
@@ -340,7 +329,7 @@ func (r *Runner) Test(ctx context.Context) (TestResult, error) {
 			return TestResult{Error: err.Error()}, err
 		}
 	}
-	rels, err := r.search(ctx, query{mode: "search", test: true}, noReserve)
+	rels, err := r.search(ctx, query{mode: "search", test: true}, noReserve).Finish(ctx)
 	if err != nil {
 		return TestResult{Error: err.Error()}, err
 	}

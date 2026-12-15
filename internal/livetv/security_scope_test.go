@@ -70,6 +70,10 @@ func TestPlaylistForeignResourceDoesNotReceiveSourceHeaders(t *testing.T) {
 	ss := &session{ready: true, info: SessionInfo{ID: "scope", UserID: 1, Channel: c}, inputURL: c.StreamURL, inputSource: StreamSource{ID: "primary", URL: c.StreamURL, Enabled: true}, inputHeaders: http.Header{"Authorization": {"Bearer secret"}, "X-Provider-Secret": {"secret"}}, ctx: t.Context()}
 	ss.owned = s.acquirePassthrough(ss)
 	t.Cleanup(ss.owned.close)
+	// This fixture bypasses Tune, which primes the playlist before publishing the session.
+	if err := s.awaitOwnedStart(t.Context(), ss); err != nil {
+		t.Fatal(err)
+	}
 	s.mu.Lock()
 	s.sessions["scope"] = ss
 	s.mu.Unlock()

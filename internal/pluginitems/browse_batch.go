@@ -62,7 +62,7 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 			continue
 		}
 		col, kind, desc, defaultDesc := parseBrowseSort(q)
-		if !q.NoTotal || q.CheapTotal || strings.TrimSpace(q.Cursor) != "" || q.Hidden || (kind == "last_viewed" || kind == "field") {
+		if col == "seq" || col == "rating_key" || (col == "released" && q.CollectionID > 0) || !q.NoTotal || q.CheapTotal || strings.TrimSpace(q.Cursor) != "" || q.Hidden || (kind == "last_viewed" || kind == "field") {
 			fallbacks = append(fallbacks, i)
 			continue
 		}
@@ -141,35 +141,54 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 					if e.desc {
 						dir = "DESC"
 					}
+					tie := "ASC"
+					if e.col == "track_order" {
+						tie = dir
+					}
+					if e.col == "released" {
+						var segments []string
+						armArgs = append(armArgs, ei)
+						for _, span := range releaseBrowseRanges(e.plan, browseCursor{}, e.desc) {
+							query, args := e.plan.pageSQLAndArgs(isPG, "i.item_ref,i.released", span.where, span.args, browseOrderBy(e.col, e.desc), e.limit+1)
+							segments = append(segments, "SELECT * FROM ("+query+") release_segment")
+							armArgs = append(armArgs, args...)
+						}
+						// Only the three bounded index pages reach the window.
+						arms[armIdx] = "SELECT * FROM (SELECT CAST(? AS INTEGER) AS shelf_idx, sub.item_ref, ROW_NUMBER() OVER (ORDER BY " +
+							core.ReleaseDateOrderSQL("sub.released", e.desc) + ", sub.item_ref ASC) AS pos FROM (" +
+							strings.Join(segments, " UNION ALL ") + ") sub ORDER BY pos LIMIT ?) release_arm"
+						armArgs = append(armArgs, e.limit+1)
+						continue
+					}
 					var subSQL string
 					if e.plan.matchSort != "" {
 						subSQL = e.plan.matchFirstPageSQL("WITH ", "i.item_ref, i."+e.col+" AS sort_col", e.plan.baseWhere,
-							"i."+e.col+" "+dir+", i.item_ref ASC")
+							browseOrderBy(e.col, e.desc))
 					} else if e.plan.driver == nil {
 						subSQL = fmt.Sprintf(
-							`SELECT i.item_ref, i.%s AS sort_col FROM plugin_items i WHERE %s ORDER BY i.%s %s, i.item_ref ASC LIMIT ?`,
-							e.col, e.plan.baseWhere, e.col, dir,
+							`SELECT i.item_ref, i.%s AS sort_col FROM plugin_items i WHERE %s ORDER BY i.%s %s, i.item_ref %s LIMIT ?`,
+							e.col, e.plan.baseWhere, e.col, dir, tie,
 						)
 					} else {
 						drvName := fmt.Sprintf("_drv_%d", armIdx)
 						if isPG {
 							cteDefs = append(cteDefs, fmt.Sprintf("%s AS MATERIALIZED (\n\t%s\n)", drvName, e.plan.driver.cteSQL))
 							subSQL = fmt.Sprintf(
-								`SELECT i.item_ref, i.%s AS sort_col FROM %s _d CROSS JOIN LATERAL (SELECT i.item_ref, i.%s FROM plugin_items i WHERE i.item_ref = _d.item_ref AND %s LIMIT 1) i ORDER BY i.%s %s, i.item_ref ASC LIMIT ?`,
-								e.col, drvName, e.col, e.plan.baseWhere, e.col, dir,
+								`SELECT i.item_ref, i.%s AS sort_col FROM %s _d CROSS JOIN LATERAL (SELECT i.item_ref, i.%s FROM plugin_items i WHERE i.item_ref = _d.item_ref AND %s LIMIT 1) i ORDER BY i.%s %s, i.item_ref %s LIMIT ?`,
+								e.col, drvName, e.col, e.plan.baseWhere, e.col, dir, tie,
 							)
 						} else {
 							cteDefs = append(cteDefs, fmt.Sprintf("%s(item_ref) AS (\n\t%s\n)", drvName, e.plan.driver.cteSQL))
 							subSQL = fmt.Sprintf(
-								`SELECT i.item_ref, i.%s AS sort_col FROM %s _d CROSS JOIN plugin_items i WHERE i.item_ref = _d.item_ref AND %s ORDER BY i.%s %s, i.item_ref ASC LIMIT ?`,
-								e.col, drvName, e.plan.baseWhere, e.col, dir,
+								`SELECT i.item_ref, i.%s AS sort_col FROM %s _d CROSS JOIN plugin_items i WHERE i.item_ref = _d.item_ref AND %s ORDER BY i.%s %s, i.item_ref %s LIMIT ?`,
+								e.col, drvName, e.plan.baseWhere, e.col, dir, tie,
 							)
 						}
 						cteArgs = append(cteArgs, e.plan.driver.cteArgs...)
 					}
 					arms[armIdx] = fmt.Sprintf(
-						`SELECT * FROM (SELECT CAST(? AS INTEGER) AS shelf_idx, sub.item_ref, ROW_NUMBER() OVER (ORDER BY sub.sort_col %s, sub.item_ref ASC) AS pos FROM (%s) sub) arm%d`,
-						dir, subSQL, armIdx,
+						`SELECT * FROM (SELECT CAST(? AS INTEGER) AS shelf_idx, sub.item_ref, ROW_NUMBER() OVER (ORDER BY sub.sort_col %s, sub.item_ref %s) AS pos FROM (%s) sub) arm%d`,
+						dir, tie, subSQL, armIdx,
 					)
 					armArgs = append(armArgs, ei)
 					armArgs = append(armArgs, e.plan.baseArgs...)
@@ -184,7 +203,7 @@ ORDER BY shelf_idx ASC, pos ASC`
 				args = append(args, cteArgs...)
 				args = append(args, armArgs...)
 
-				rows, err := s.db.QueryContext(ctx, querySQL, args...)
+				rows, err := store.CatalogueReader(ctx, s.db).QueryContext(ctx, querySQL, args...)
 				if err != nil {
 					return nil, err
 				}
@@ -234,8 +253,8 @@ ORDER BY shelf_idx ASC, pos ASC`
 							ItemRef: string(last.Ref),
 						}
 						switch e.col {
-						case "sort_title":
-							cur.StrVal = last.SortTitle
+						case "sort_title", "track_order":
+							cur.StrVal = browseStringSortValue(e.col, last)
 						case "added_at":
 							cur.IntVal = last.AddedAt
 						case "released":

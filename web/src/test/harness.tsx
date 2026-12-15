@@ -10,7 +10,9 @@ export function renderApp(
   opts: FakeOptions = {},
   setup?: (fake: ReturnType<typeof createFakeServer>) => void,
 ) {
-  const fake = createFakeServer(opts);
+  // Tests about other pages start with no open problems, so the header pill
+  // shows the health verdict they assert on.
+  const fake = createFakeServer({ problemsEmpty: true, ...opts });
   setup?.(fake);
   vi.stubGlobal("fetch", vi.fn(fake.fetch));
   const utils = render(

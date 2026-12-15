@@ -56,11 +56,13 @@ type ownedShared struct {
 
 // ownedLease is a session's hold on a timeline.
 type ownedLease struct {
-	tl       *ownedTimeline
-	relay    *relayProducer // set for relay sessions
-	provider func() *providerChange
-	once     sync.Once
-	release  func()
+	tl          *ownedTimeline
+	passthrough *ownedShared
+	sharedRelay *sharedRelay
+	relay       *relayProducer // set for relay sessions
+	provider    func() *providerChange
+	once        sync.Once
+	release     func()
 }
 
 func (l *ownedLease) close() {
@@ -100,6 +102,7 @@ func (s *Service) acquirePassthrough(ss *session) *ownedLease {
 		ctx, cancel := context.WithCancel(s.serviceContext())
 		log := s.logger().With("channel", c.ID, "owned", "passthrough")
 		tl := newOwnedTimeline(c.ID, log, nil, reserve, slates)
+		tl.passthroughOutputDeadline = true
 		s.enableOwnedTimeshift(tl, c)
 		policy := s.latencyPolicy()
 		tl.windowSpan, tl.startBehind = policy.PlaylistWindow(), policy.TargetLatency()
@@ -163,7 +166,7 @@ func (s *Service) acquirePassthrough(ss *session) *ownedLease {
 	}
 	sh.sessions[ss] = struct{}{}
 	st.mu.Unlock()
-	return &ownedLease{tl: sh.tl, provider: sh.p.servingProvider, release: func() {
+	return &ownedLease{tl: sh.tl, passthrough: sh, provider: sh.p.servingProvider, release: func() {
 		st.mu.Lock()
 		delete(sh.sessions, ss)
 		sh.refs--
@@ -262,10 +265,12 @@ type passthroughProducer struct {
 	suggest      chan sourceChoice
 	provider     providerTracker
 	providerFeed atomic.Pointer[steadyFeed]
+	relay        atomic.Pointer[relayProducer]
 	login        *loginLease // held by the producer, independently of its viewers
 	releaseSlot  func()
 	inputKey     string
 	inputAccount string
+	heldInput    atomic.Pointer[recordingInput]
 
 	rounds int // failover rounds since the last progress
 
@@ -390,6 +395,7 @@ func (p *passthroughProducer) open(ctx context.Context, src StreamSource, raw st
 	p.releaseInput()
 	p.login, p.releaseSlot = lease, release
 	p.inputKey, p.inputAccount = key, source
+	p.heldInput.Store(&recordingInput{ref: providerInputRef{source, key}, login: lease})
 	accepted = true
 	if lease != nil {
 		// The next resolution starts with the original stream coordinates.
@@ -472,13 +478,16 @@ func (p *passthroughProducer) openAttempt(ctx context.Context, src StreamSource,
 	switch {
 	case p.ingest == nil:
 		p.ingest = newHLSIngest(p.tl, o, p.log, reserve, 3)
+	case keep && src.streamOpenURL != "":
+		p.ingest.renew(o)
 	case keep:
 		p.ingest.origin = o
 	default:
 		p.ingest.reserve = reserve
 		p.ingest.rebase(o)
-		p.tl.splice(false)
 	}
+	p.ingest.passthrough = true
+	p.ingest.pluginInput = src.streamOpenURL != ""
 	p.ingest.seed, p.ingest.seedBase = seed, seedBase
 	p.src, p.raw, p.headers = src, raw, headers
 	return nil
@@ -493,10 +502,14 @@ func (p *passthroughProducer) noteLoginFailure(lease *loginLease, err error) {
 }
 
 func (p *passthroughProducer) servingProvider() *providerChange {
+	if relay := p.relay.Load(); relay != nil {
+		return relay.servingProvider()
+	}
 	return steadyProvider(p.providerFeed.Load(), p.provider.current.Load())
 }
 
 func (p *passthroughProducer) releaseInput() {
+	p.heldInput.Store(nil)
 	p.s.releaseLogin(p.login)
 	p.login = nil
 	if p.releaseSlot != nil {
@@ -523,8 +536,13 @@ func (p *passthroughProducer) run(ctx context.Context) {
 	backoff := 250 * time.Millisecond
 	defer p.reportHistory()
 	defer p.closeSteady()
+	var renewAfter, overlongAttempt time.Time
 	for ctx.Err() == nil {
 		if p.takeSteady() {
+			continue
+		}
+		if p.waitingForSteady() {
+			sleepCtx(ctx, 100*time.Millisecond)
 			continue
 		}
 		if p.onSteady() {
@@ -536,6 +554,15 @@ func (p *passthroughProducer) run(ctx context.Context) {
 		}
 		if time.Since(p.reportedAt) >= 30*time.Second {
 			p.reportHistory()
+		}
+		if now := p.s.clockNow(); p.src.streamRenewalDue(now) && !now.Before(renewAfter) {
+			err := p.reresolve(ctx)
+			renewAfter = p.s.clockNow().Add(streamRenewRetry)
+			if err == nil {
+				p.errs, p.reresolved = 0, false
+			} else {
+				p.log.Warn("owned passthrough stream renewal failed", Diagnose("source_resolve", err).LogAttrs()...)
+			}
 		}
 		if p.ingest == nil || p.inputKey == "" {
 			if !sleepCtx(ctx, 2*time.Second) || !p.failover(ctx) {
@@ -553,7 +580,20 @@ func (p *passthroughProducer) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		var oversize *passthroughOversize
+		if errors.As(err, &oversize) {
+			if p.handoffOverlong(ctx) {
+				return
+			}
+			// Keep the playlist valid when encoding is unavailable. The next
+			// legal input segment can still play after the gap.
+			p.ingest.skipOversize(oversize.segment)
+			continue
+		}
 		p.watchChurn(ctx)
+		if p.waitingForSteady() {
+			continue
+		}
 		now := time.Now()
 		if progress {
 			p.errs, p.reresolved, p.rounds, p.directFailoverTried, backoff = 0, false, 0, false, 250*time.Millisecond
@@ -578,15 +618,41 @@ func (p *passthroughProducer) run(ctx context.Context) {
 			td = max(p.ingest.target, 2*time.Second)
 		}
 		stale := p.ingest.stale(now)
+		if err == nil && !progress && !p.ingest.renewing && p.ingest.position.valid &&
+			!p.ingest.lastNew.Equal(overlongAttempt) && now.Sub(p.ingest.lastNew) >= td+passthroughCutGrace {
+			// With a healthy playlist and no closed cut, the next one is
+			// already late. Prepare the encoder while the timeline holds;
+			// ordinary HLS cannot supply its bytes until the cut closes.
+			overlongAttempt = p.ingest.lastNew
+			if p.handoffOverlong(ctx) {
+				return
+			}
+		}
 		var segErr *segmentError
 		isSegErr := errors.As(err, &segErr)
+		var providerErr *TuneError
+		pluginDenied := p.src.streamOpenURL != "" && errors.As(err, &providerErr) && streamAccessExpired(providerErr.UpstreamStatus)
+		if pluginDenied && !p.reresolved {
+			p.reresolved = true
+			p.log.Info("owned passthrough renewing denied stream", "status", providerErr.UpstreamStatus)
+			if rerr := p.reresolve(ctx); rerr == nil {
+				p.errs, backoff = 0, 250*time.Millisecond
+				continue
+			} else {
+				p.log.Warn("owned passthrough stream renewal failed", Diagnose("source_resolve", rerr).LogAttrs()...)
+			}
+		}
 		if status, ok := expiredProviderStatus(err); ok && (!isSegErr || status == http.StatusForbidden) {
 			p.invalidateDirect(status)
 		}
 		if !isSegErr {
 			p.noteLoginFailure(p.login, err)
 		}
-		hard := !isSegErr && isHardProviderError(err) || errors.Is(err, errOriginEnded) || errors.Is(err, errMasterSource)
+		terminal := !isSegErr && isHardProviderError(err) || errors.Is(err, errOriginEnded)
+		if terminal {
+			p.tl.noteInputFailure()
+		}
+		hard := terminal || errors.Is(err, errMasterSource) || pluginDenied
 		if err != nil || stale >= td/2 {
 			select {
 			case choice := <-p.suggest:
@@ -615,19 +681,24 @@ func (p *passthroughProducer) run(ctx context.Context) {
 			// redirects and plugin/Xtream resolution).
 			p.reresolved = true
 			p.stalls++
-			p.churn(ctx, "stall")
 			p.log.Warn("owned passthrough re-resolving source", "stale", stale, "errors", p.errs, "err", errString(err))
 			if rerr := p.reresolve(ctx); rerr != nil {
 				p.log.Warn("owned passthrough re-resolution failed", Diagnose("source_resolve", rerr).LogAttrs()...)
 			}
+			p.churn(ctx, "stall")
 			continue
 		case p.reresolved && (hard || p.errs >= 6 || stale >= 2*td):
 			// Third rung: the next source in the channel's health order.
 			// Every source failing fast must not become a request storm:
 			// rounds without progress back off up to ten seconds while
 			// slate holds the playlist.
+			if pluginDenied {
+				p.stalls++
+			}
 			p.s.recordSourceHealth(p.c.ID, p.src, firstErr(err, errOriginStalled), false)
-			p.failover(ctx)
+			if p.failover(ctx) && pluginDenied {
+				p.churn(ctx, "stall")
+			}
 			sleepCtx(ctx, p.roundDelay())
 			p.reresolved, p.errs = false, 0
 			continue
@@ -640,6 +711,9 @@ func (p *passthroughProducer) run(ctx context.Context) {
 			// The next segment is due one segment duration after this one
 			// was listed; poll just before then.
 			wait = max(p.ingest.lastDur*8/10, 250*time.Millisecond)
+		} else if p.ingest.position.valid && !p.ingest.lastNew.Equal(overlongAttempt) {
+			untilDeadline := p.ingest.lastNew.Add(td + passthroughCutGrace).Sub(now)
+			wait = min(wait, max(untilDeadline, 250*time.Millisecond))
 		}
 		sleepCtx(ctx, wait)
 	}
@@ -702,6 +776,11 @@ func (p *passthroughProducer) reresolve(ctx context.Context) error {
 	raw, headers, err := p.s.resolveStreamSource(rctx, p.c, &src)
 	if err != nil {
 		return err
+	}
+	if src.streamOpenURL != "" {
+		// Some openers rotate credentials in headers while keeping the root
+		// URL. Re-read its variant URLs as well as the media window.
+		p.cachedManifest = nil
 	}
 	return p.open(rctx, src, raw, headers, true)
 }

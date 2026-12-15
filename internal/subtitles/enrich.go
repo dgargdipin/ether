@@ -11,18 +11,21 @@ import (
 // during playback preparation. The preparing generation owns the source
 // during local hashing, so it cannot be disposed during failover.
 func (s *Service) Enrich(ctx context.Context, title *core.Title, user *core.User, res *core.Resolution, src core.MediaSource, info *core.MediaInfo, prefs ...Preferences) {
-	if s == nil || info == nil || res == nil {
+	s.EnrichWithLocal(ctx, title, user, res, src, info, nil, firstPrefs(prefs))
+}
+
+// EnrichWithLocal merges sidecars beside the source with declared add-on
+// tracks and cached selections valid for the opened release.
+func (s *Service) EnrichWithLocal(ctx context.Context, title *core.Title, user *core.User, res *core.Resolution, src core.MediaSource, info *core.MediaInfo, local []core.StreamInfo, pref Preferences) {
+	if info == nil || res == nil {
 		return
 	}
-	if s.addonSubtitleSealer != nil && len(res.Release.AddonSubtitles) > 0 {
-		appendAddonSubtitles(info, res.Release.AddonSubtitles)
-	}
-	if !s.Enabled() {
-		return
+	if s != nil && s.addonSubtitleSealer != nil {
+		local = append(local, addonSidecarCandidates(res.Release.AddonSubtitles)...)
 	}
 	release := res.Release.Name
 	hash := ""
-	if src != nil && strings.HasPrefix(res.Release.ID, "local:") {
+	if s != nil && s.Enabled() && src != nil && strings.HasPrefix(res.Release.ID, "local:") {
 		var err error
 		hash, err = MovieHash(src, src.Size())
 		if err != nil {
@@ -34,7 +37,7 @@ func (s *Service) Enrich(ctx context.Context, title *core.Title, user *core.User
 			}
 		}
 	}
-	sidecars, err := s.SidecarsWithHash(ctx, title, user, info.Streams, release, hash, prefs...)
+	sidecars, err := s.MergeReleaseSidecars(ctx, title, user, info.Streams, local, release, hash, pref)
 	if err != nil {
 		s.log.Debug("subtitle enrichment unavailable", "error", err)
 	}

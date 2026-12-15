@@ -140,7 +140,7 @@ func TestMediaFileExplorerProtectsReadsAndClearsFile(t *testing.T) {
 		t.Fatalf("unexpected snapshot %+v", snap)
 	}
 	body := `{"libraryKey":"test-games","ref":"` + string(ref) + `"}`
-	if w := call("POST", "/clear-file", body); w.Code != 409 {
+	if w := call("POST", "/clear-file", body); w.Code != 409 || !strings.Contains(w.Body.String(), `"code":"cache_file_in_use"`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	r.Close()

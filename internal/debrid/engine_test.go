@@ -30,10 +30,15 @@ type engineRig struct {
 }
 
 func newEngineRig(t testing.TB, size int, hedge time.Duration) *engineRig {
-	h := newHarness(t, size, "realdebrid")
+	return newEngineRigWithProvider(t, size, hedge, "realdebrid")
+}
+
+func newEngineRigWithProvider(t testing.TB, size int, hedge time.Duration, provider string) *engineRig {
+	t.Helper()
+	h := newHarness(t, size, provider)
 	h.cacheEverywhere(testHash)
 	r := &engineRig{harness: h, cache: newMemCache(), inner: &fakeInner{}, rel: torrentRelease("rel-e")}
-	r.eng = NewEngine(h.svc, EngineOptions{Inner: r.inner, Cache: r.cache, HedgeDelay: hedge, BlockSize: testBlock, Logger: h.svc.log})
+	r.eng = newFixtureEngine(h.svc, EngineOptions{Inner: r.inner, Cache: r.cache, HedgeDelay: hedge, BlockSize: testBlock, Logger: h.svc.log})
 	t.Cleanup(func() { r.eng.Close() })
 	var err error
 	if r.pl, err = h.svc.Acquire(context.Background(), r.rel); err != nil {
@@ -204,6 +209,42 @@ func TestEngineRefreshesRevokedLinks(t *testing.T) {
 	}
 }
 
+func TestEngineRelinksAfterMediaStartsReturningBadRequest(t *testing.T) {
+	r := newEngineRig(t, 512<<10, -1)
+	ctx := context.Background()
+	src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	prov := r.provs["realdebrid-0"]
+	links := prov.callCount("link")
+	read := func(off int64) {
+		t.Helper()
+		buf := make([]byte, 4096)
+		if n, err := src.(*httpSource).ReadMetadataAtContext(ctx, buf, off); err != nil || n != len(buf) ||
+			!bytes.Equal(buf, r.media.data[off:off+int64(len(buf))]) {
+			t.Fatalf("read at %d: returned %d bytes, err %v", off, n, err)
+		}
+	}
+	read(0)
+	r.media.mu.Lock()
+	r.media.status["realdebrid-1"] = http.StatusBadRequest
+	first := len(r.media.ranges)
+	r.media.mu.Unlock()
+	const off = 4 * testBlock
+	read(off)
+	if got := prov.callCount("link") - links; got != 1 {
+		t.Fatalf("provider link calls = %d, want 1", got)
+	}
+	r.media.mu.Lock()
+	defer r.media.mu.Unlock()
+	want := fmt.Sprintf("bytes=%d-%d", off, off+testBlock-1)
+	if got := r.media.ranges[first:]; len(got) != 2 || got[0] != want || got[1] != want {
+		t.Fatalf("media ranges = %v, want two requests for %s", got, want)
+	}
+}
+
 func TestEngineErrorClassification(t *testing.T) {
 	t.Run("reissued links with media HTTP 404 are transient", func(t *testing.T) {
 		r := newEngineRig(t, 256<<10, -1)
@@ -298,7 +339,7 @@ func TestEngineHedgesSlowFirstByte(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}
-		e := NewEngine(nil, EngineOptions{HTTPClient: primary, HedgeClient: hedge, HedgeDelay: time.Second})
+		e := newFixtureEngine(nil, EngineOptions{HTTPClient: primary, HedgeClient: hedge, HedgeDelay: time.Second})
 		defer e.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()

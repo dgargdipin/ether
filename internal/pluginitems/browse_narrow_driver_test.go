@@ -42,7 +42,7 @@ func narrowDriverTestDecl() plugins.MediaKindMeta {
 
 func TestBrowseNarrowDriverEquivalence(t *testing.T) {
 	ctx := context.Background()
-	s, db := openTestService(t, Options{})
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 	defer s.Close()
 
 	const (
@@ -378,6 +378,11 @@ func TestBrowseNarrowDriverEquivalence(t *testing.T) {
 			},
 		},
 	}
+	wantDriverArgs := []any{"available", "yes"}
+	if store.DialectOf(db) == store.Postgres {
+		// PostgreSQL uses the hash to seek and rechecks the full value.
+		wantDriverArgs = []any{"available", "yes", "yes"}
+	}
 	for _, tc := range newFilterCases {
 		tally, err := s.browseTallyProbe(ctx, tc.q, "", tc.q.Level)
 		if err != nil {
@@ -388,7 +393,7 @@ func TestBrowseNarrowDriverEquivalence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tally.totalExact || plan.driver == nil || !slices.Equal(plan.driver.cteArgs, []any{"available", "yes"}) {
+		if tally.totalExact || plan.driver == nil || !slices.Equal(plan.driver.cteArgs, wantDriverArgs) {
 			t.Fatalf("%s: expected a narrow available driver and no tally total, got driver=%v tally=%+v", tc.name, plan.driver, tally)
 		}
 	}
@@ -910,7 +915,7 @@ func TestBrowseNarrowDriverPlanRegression(t *testing.T) {
 				if strings.Contains(n.Subplan, "hashed") {
 					t.Errorf("%s: unexpected hashed subplan %s", label, n.Subplan)
 				}
-				if n.IndexName == "plugin_item_fields_lookup" {
+				if n.IndexName == "plugin_item_fields_exact" {
 					sawLookup = true
 					if n.ActualRows*n.Loops > 100 {
 						t.Errorf("%s: driver lookup read %.0f rows, want <= 100 (bounded to narrow facet)", label, n.ActualRows*n.Loops)
@@ -931,7 +936,7 @@ func TestBrowseNarrowDriverPlanRegression(t *testing.T) {
 			}
 			walk(roots[0].Plan)
 			if !sawLookup {
-				t.Errorf("%s: expected plugin_item_fields_lookup for narrow driver", label)
+				t.Errorf("%s: expected plugin_item_fields_exact for narrow driver", label)
 			}
 			if !sawPkeyProbe {
 				t.Errorf("%s: expected plugin_item_fields_pkey_idx for correlated probes", label)

@@ -44,7 +44,7 @@ func (a *App) supportDeps() diagnostics.Deps {
 		Connectivity: func() (diagnostics.ConnectivityFact, error) {
 			fact := supportConnectivity(a.cfg.Read())
 			if a.registrar != nil {
-				st := a.registrar.Status()
+				st := a.remoteStatus(context.Background())
 				if d := st.TokenDiagnostics; d != nil {
 					fact.PlexRegistration = map[string]any{
 						"serverTokenRequired": st.ServerTokenRequired, "tokenPresent": d.TokenPresent,

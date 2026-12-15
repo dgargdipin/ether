@@ -1,6 +1,8 @@
+import { ConsoleImage } from "../../components/ConsoleImage";
 import { CopyButton } from "../../components/CopyButton";
+import { Drawer } from "../../components/Drawer";
 import { useEffect, useId, useState } from "react";
-import { Button, Dialog, Input, Label, buttonVariants } from "@braedonsaunders/appkit-ui";
+import { Button, Input, Label, buttonVariants } from "@braedonsaunders/appkit-ui";
 import {
   PlexMark,
   JellyfinMark,
@@ -17,7 +19,11 @@ type AdapterMeta = {
   logo?: string;
   auth?: string;
   protocolHint?: string;
+  pairing?: boolean;
+  pending?: { code: string; deviceName: string; client: string; expiresAt: string }[];
 };
+
+type PairingCode = { code: string; expiresAt: string };
 
 type Connection = {
   surface: string;
@@ -42,42 +48,86 @@ function isSafeLogo(logo?: string): logo is string {
   return typeof logo === "string" && /^(https?:|data:image\/|\/)/.test(logo);
 }
 
-export function ConnectApps(props: { base: string; token: string }) {
+export function ConnectApps(props: { base: string; token: string; manageLogins?: boolean }) {
   // A secret belongs to one viewer, even if a mint finishes after navigation.
   return <ConnectAppsSession key={`${props.base}\u0000${props.token}`} {...props} />;
 }
 
-function ConnectAppsSession({ base, token }: { base: string; token: string }) {
-  const titleId = useId();
+function ConnectAppsSession({
+  base,
+  token,
+  manageLogins = false,
+}: {
+  base: string;
+  token: string;
+  manageLogins?: boolean;
+}) {
   const [apps, setApps] = useState<string[]>([]);
   const [adapters, setAdapters] = useState<Record<string, AdapterMeta>>({});
   const [connection, setConnection] = useState<Connection>();
 
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
   useEffect(() => {
     let active = true;
-    void fetch(`/ether/api${base}/apps`, { headers: { Authorization: `Bearer ${token}` } })
-      .then((response) =>
-        response.ok
-          ? (response.json() as Promise<{
-              apps: string[];
-              adapters?: Record<string, AdapterMeta>;
-            }>)
-          : Promise.reject(),
-      )
-      .then((result) => {
-        if (!active) return;
-        setApps(Array.isArray(result.apps) ? result.apps : []);
-        setAdapters(result.adapters && typeof result.adapters === "object" ? result.adapters : {});
-      })
-      .catch(() => {
-        if (active) setError(t("The request could not be completed. Try again."));
-      });
+    let refresh: number | undefined;
+    function load(background = false) {
+      void fetch(`/ether/api${base}/apps`, { headers: { Authorization: `Bearer ${token}` } })
+        .then((response) =>
+          response.ok
+            ? (response.json() as Promise<{
+                apps: string[];
+                adapters?: Record<string, AdapterMeta>;
+              }>)
+            : Promise.reject(),
+        )
+        .then((result) => {
+          if (!active) return;
+          setApps(Array.isArray(result.apps) ? result.apps : []);
+          const next =
+            result.adapters && typeof result.adapters === "object" ? result.adapters : {};
+          setAdapters(next);
+          if (Object.values(next).some((adapter) => adapter.pairing)) {
+            refresh = window.setTimeout(() => load(true), 10000);
+          }
+        })
+        .catch(() => {
+          if (!active) return;
+          if (background) refresh = window.setTimeout(() => load(true), 10000);
+          else setError(t("The request could not be completed. Try again."));
+        });
+    }
+    load();
     return () => {
       active = false;
+      window.clearTimeout(refresh);
     };
-  }, [base, token]);
+  }, [base, token, refreshKey]);
+  async function decide(surface: string, code: string, action: "approve" | "deny") {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch(
+        `/ether/api${base}/apps/${encodeURIComponent(surface)}?pairing=${action}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            "X-Ether-Request": "1",
+          },
+          body: JSON.stringify({ code }),
+        },
+      );
+      if (!response.ok) throw new Error();
+    } catch {
+      setError(t("The request could not be completed. Try again."));
+    } finally {
+      setRefreshKey((current) => current + 1);
+      setBusy(false);
+    }
+  }
   function appName(id: string): string {
     if (id === "xtream") return t("IPTV apps (Xtream)");
     if (names[id]) return names[id];
@@ -124,8 +174,10 @@ function ConnectAppsSession({ base, token }: { base: string; token: string }) {
       setBusy(false);
     }
   }
-  const visibleApps = apps.filter((id) =>
-    Boolean(names[id] || adapters[id] || id.startsWith("plugin:")),
+  const visibleApps = apps.filter(
+    (id) =>
+      Boolean(names[id] || adapters[id] || id.startsWith("plugin:")) &&
+      !(manageLogins && (id === "xtream" || adapters[id]?.auth === "query_credentials")),
   );
   if (!visibleApps.length && !error) return null;
   return (
@@ -133,11 +185,11 @@ function ConnectAppsSession({ base, token }: { base: string; token: string }) {
       <div className="space-y-1">
         <h2 className="text-lg font-semibold">{t("Connect apps")}</h2>
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+      <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
         {visibleApps.map((id) => (
-          <div
+          <li
             key={id}
-            className="flex min-w-0 flex-col items-start gap-4 rounded-xl border border-border bg-surface p-4"
+            className="flex min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3"
           >
             <div className="flex min-w-0 items-center gap-3 font-semibold">
               {id === "plex" ? (
@@ -151,7 +203,7 @@ function ConnectAppsSession({ base, token }: { base: string; token: string }) {
               ) : id === "stremio" ? (
                 <StremioMark />
               ) : isSafeLogo(adapters[id]?.logo) ? (
-                <img
+                <ConsoleImage
                   src={adapters[id]?.logo}
                   alt=""
                   aria-hidden
@@ -160,7 +212,9 @@ function ConnectAppsSession({ base, token }: { base: string; token: string }) {
               ) : (
                 (protocolMark(adapters[id]?.protocolHint) ?? householdIcon(id))
               )}
-              <span className="truncate">{appName(id)}</span>
+              <div className="min-w-0">
+                <div className="truncate">{appName(id)}</div>
+              </div>
             </div>
             {id === "plex" ? (
               <a
@@ -181,29 +235,55 @@ function ConnectAppsSession({ base, token }: { base: string; token: string }) {
                 {t("Create connection")}
               </Button>
             )}
-          </div>
+            {adapters[id]?.pending?.map(({ code, deviceName, client }) => (
+              <div
+                key={code}
+                className="flex w-full flex-wrap items-center justify-between gap-3 border-t border-border pt-3"
+              >
+                <div className="min-w-0 break-words text-sm text-fg-muted">
+                  <div>
+                    {t("Waiting for approval")}
+                    {": "}
+                    {deviceName || client || t("Unknown device")}
+                  </div>
+                  <div>
+                    {t("Code")}
+                    {": "}
+                    <span className="font-mono text-fg">{code}</span>
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => void decide(id, code, "deny")}
+                  >
+                    {t("Deny")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void decide(id, code, "approve")}
+                  >
+                    {t("Approve")}
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </li>
         ))}
-      </div>
-      <Dialog
+      </ul>
+      <Drawer
         open={!!connection}
         onClose={() => setConnection(undefined)}
-        title={
-          <span
-            id={titleId}
-            ref={(node) => {
-              node?.closest('[role="dialog"]')?.setAttribute("aria-labelledby", titleId);
-            }}
-          >
-            {t("Connection created")}
-          </span>
-        }
+        title={t("Connection created")}
         description={connection ? appName(connection.surface) : undefined}
-        closeLabel={t("Close")}
         size="lg"
         footer={<Button onClick={() => setConnection(undefined)}>{t("Done")}</Button>}
       >
         {connection && (
-          <div className="min-w-0 max-h-[calc(100dvh-14rem)] space-y-5 overflow-y-auto">
+          <div className="min-w-0 space-y-5">
             <p className="text-sm text-fg-muted">{t("This secret is shown only once.")}</p>
             <ConnectionField label={t("Server URL")} value={connection.url} />
             {connection.username && (
@@ -213,17 +293,15 @@ function ConnectAppsSession({ base, token }: { base: string; token: string }) {
               <ConnectionField label={t("Password")} value={connection.password} />
             )}
             {connection.token && <ConnectionField label={t("Token")} value={connection.token} />}
-            {connection.qr && (
-              <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-white p-4">
-                <img
-                  src={connection.qr}
-                  alt={t("QR code for the server address")}
-                  width={192}
-                  height={192}
-                  className="max-w-full"
-                />
-              </div>
+            {adapters[connection.surface]?.pairing && (
+              <PairingCodeField
+                key={connection.surface}
+                base={base}
+                surface={connection.surface}
+                token={token}
+              />
             )}
+            {connection.qr && <ConnectionQR key={connection.qr} src={connection.qr} />}
             {connection.surface === "stremio" && (
               <a
                 className={buttonVariants({ variant: "outline" })}
@@ -234,9 +312,76 @@ function ConnectAppsSession({ base, token }: { base: string; token: string }) {
             )}
           </div>
         )}
-      </Dialog>
+      </Drawer>
       {error && <p role="alert">{error}</p>}
     </section>
+  );
+}
+
+function ConnectionQR({ src }: { src: string }) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div hidden={!visible} className="rounded-xl border border-border bg-white p-4">
+      <img
+        src={src}
+        alt={t("QR code for the server address")}
+        width={192}
+        height={192}
+        className="mx-auto block max-w-full"
+        onLoad={(event) => setVisible(event.currentTarget.naturalWidth > 1)}
+        onError={() => setVisible(false)}
+      />
+    </div>
+  );
+}
+
+function PairingCodeField({
+  base,
+  surface,
+  token,
+}: {
+  base: string;
+  surface: string;
+  token: string;
+}) {
+  const [pairingCode, setPairingCode] = useState<PairingCode>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!pairingCode) return;
+    const timer = window.setTimeout(
+      () => setPairingCode(undefined),
+      Math.max(0, Date.parse(pairingCode.expiresAt) - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [pairingCode]);
+  async function create() {
+    setError("");
+    setBusy(true);
+    try {
+      const response = await fetch(
+        `/ether/api${base}/apps/${encodeURIComponent(surface)}?pairing=code`,
+        { method: "POST", headers: { Authorization: `Bearer ${token}`, "X-Ether-Request": "1" } },
+      );
+      if (!response.ok) throw new Error();
+      setPairingCode((await response.json()) as PairingCode);
+    } catch {
+      setError(t("The request could not be completed. Try again."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="space-y-2">
+      {pairingCode ? (
+        <ConnectionField label={t("One-time code")} value={pairingCode.code} />
+      ) : (
+        <Button variant="outline" disabled={busy} onClick={() => void create()}>
+          {t("Create one-time code")}
+        </Button>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </div>
   );
 }
 

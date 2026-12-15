@@ -30,6 +30,7 @@ export function BreakPatternEditor({
   return (
     <div className="space-y-3">
       <SettingsRow
+        setting="livetv-break-pattern"
         title={t("Break pattern")}
         control={
           <Select
@@ -83,6 +84,7 @@ export function BreakPatternEditor({
             ))}
           </div>
           <SettingsRow
+            setting="livetv-break-pattern-station-id"
             title={t("Station ID")}
             control={
               <Switch

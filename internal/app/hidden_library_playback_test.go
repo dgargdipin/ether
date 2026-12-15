@@ -65,12 +65,13 @@ func TestHiddenAppLibraryUnreachableAcrossPlaybackEndpoints(t *testing.T) {
 	}
 
 	a, err := New(ctx, Options{
-		DataDir:           dir,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-		FixtureTranscoder: trans,
-		plextvHTTP:        &http.Client{Transport: fakePlexTVTransport{}},
-		urlImages:         remoteImages,
-		diskUsage:         func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
+		fixtureDisablePluginWriteChunkBudget: true,
+		DataDir:                              dir,
+		Logger:                               slog.New(slog.NewTextHandler(io.Discard, nil)),
+		FixtureTranscoder:                    trans,
+		plextvHTTP:                           &http.Client{Transport: fakePlexTVTransport{}},
+		urlImages:                            remoteImages,
+		diskUsage:                            func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
 	})
 	if err != nil {
 		t.Fatal(err)

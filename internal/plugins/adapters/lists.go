@@ -305,6 +305,7 @@ func (k *listSourceKind) catalogs(kinds []string) []stremio.Catalog {
 // match are counted with the unmatched ones, never guessed by title.
 func (k *listSourceKind) Gather(g *collections.Gather) {
 	if k.mgr == nil {
+		g.Incomplete()
 		if g.Strict {
 			g.Fail(fmt.Errorf("%s can't be read because plugins are not running on this server", k.label()))
 			return
@@ -314,6 +315,7 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 	}
 	rec, err := k.mgr.Get(g.Ctx, k.pluginID)
 	if err != nil {
+		g.Incomplete()
 		if g.Strict {
 			g.Fail(err)
 			return
@@ -328,7 +330,8 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 			return
 		}
 	}
-	limit, granted := k.maxItems(g.Src)
+	buildLimit, granted := k.maxItems(g.Src)
+	limit := buildLimit
 	if preview && limit > collections.PreviewItems {
 		limit = collections.PreviewItems
 	}
@@ -340,18 +343,31 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 	read, total, unidentified := false, 0, 0
 	for _, cat := range k.catalogs(g.Kinds) {
 		if total >= limit {
+			if preview && limit < buildLimit {
+				g.Incomplete()
+			}
 			break
 		}
 		fetcher := &healthFetcher{inner: k.mgr.Fetcher(rec.ID)}
 		addon := k.mgr.Addon(rec)
 		addon.Fetcher = fetcher
-		var metas []stremio.MetaPreview
-		if preview {
-			metas, _, err = addon.CatalogPage(g.Ctx, cat.Type, cat.ID, extra)
-		} else {
-			metas, err = addon.Catalog(g.Ctx, cat, extra, limit-total)
+		result, readErr := addon.ReadCatalog(g.Ctx, cat, extra, limit-total, preview)
+		metas := result.Rows
+		err = readErr
+		switch result.Stop {
+		case stremio.CatalogPageLimit, stremio.CatalogStalled:
+			if preview {
+				g.Incomplete()
+			} else {
+				g.PartialList(extend.T("Ether could only read part of the add-on list.").Source)
+			}
+		case stremio.CatalogItemLimit:
+			if preview && limit < buildLimit {
+				g.Incomplete()
+			}
 		}
 		if err != nil {
+			g.Incomplete()
 			var he *stremio.HTTPError
 			rateLimited := errors.As(err, &he) && he.RateLimited()
 			if rateLimited && k.bridge != nil {
@@ -384,11 +400,7 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 			total++
 			canMeta := metadata
 			if canMeta && foreignStremio && m.ID != "" {
-				metaType := strings.ToLower(m.Type)
-				if metaType != stremio.TypeMovie && metaType != stremio.TypeSeries {
-					metaType = cat.Type
-				}
-				canMeta = stremioManifest.TakesID(stremio.ResourceMeta, metaType, m.ID)
+				canMeta = stremioManifest.TakesID(stremio.ResourceMeta, catalogMetaType(stremio.MetadataType(m.Type), cat.Type), m.ID)
 			}
 			if ref, ok := catalogRef(m, cat.Type, canMeta, rec.ID); ok {
 				refs = append(refs, ref)
@@ -407,27 +419,33 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 		}
 	}
 	if total == 0 {
-		g.Warn("%s is empty", k.label())
+		if err == nil {
+			g.Warn("%s", extend.T("The add-on returned no titles.").Source)
+		}
 		return
 	}
 	g.ResolveExternal(k.label(), refs, unidentified)
 }
 
+func catalogMetaType(typ, fallback string) string {
+	if typ == "" {
+		return stremio.MetadataType(fallback)
+	}
+	return typ
+}
+
 // catalogRef is a catalog item's identity: its IMDb, TMDB or TVDB id, or,
 // when the add-on also provides title details, the add-on's own id.
 func catalogRef(m stremio.MetaPreview, catType string, metadata bool, pluginID string) (collections.ExternalRef, bool) {
-	typ := strings.ToLower(m.Type)
-	if typ != stremio.TypeMovie && typ != stremio.TypeSeries {
-		typ = catType
-	}
+	id := m.Identity()
 	ref := collections.ExternalRef{Type: "movie"}
-	if typ == stremio.TypeSeries {
+	if catalogMetaType(id.Type, catType) == stremio.TypeSeries {
 		ref.Type = "show"
 	}
-	ref.IMDB, ref.TMDB, ref.TVDB = m.Ref()
-	if metadata && m.ID != "" {
+	ref.IMDB, ref.TMDB, ref.TVDB = id.IMDb, id.TMDB, id.TVDB
+	if metadata && id.ID != "" {
 		ref.MetadataProvider = extend.PluginID(pluginID, "metadata")
-		ref.ProviderID = m.ID
+		ref.ProviderID = id.ID
 	}
 	return ref, ref.MetadataProvider != "" || ref.IMDB != "" || ref.TMDB > 0 || ref.TVDB > 0
 }

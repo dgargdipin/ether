@@ -48,7 +48,11 @@ func TestMaterializeSelectedReleaseCacheAdmission(t *testing.T) {
 	var source *materializeFixture
 	open := func(context.Context) (kindstream.ByteSource, error) {
 		openCount++
-		source = &materializeFixture{Reader: bytes.NewReader([]byte("bytes"))}
+		payload := "bytes"
+		if openCount > 2 {
+			payload = "other"
+		}
+		source = &materializeFixture{Reader: bytes.NewReader([]byte(payload))}
 		return source, nil
 	}
 	ref, err := cacheSelectedLaunchRelease(ctx, ns, "release", 6, nil, open)
@@ -63,6 +67,10 @@ func TestMaterializeSelectedReleaseCacheAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer playing.Close()
+	// A second alias for the same verified bytes fits even with a live reader.
+	if _, err = cacheSelectedLaunchRelease(ctx, ns, "alias", 6, nil, open); err != nil {
+		t.Fatalf("deduplicated materialization: %v", err)
+	}
 	if _, err = cacheSelectedLaunchRelease(ctx, ns, "another", 6, nil, open); !errors.Is(err, blobcache.ErrTooLarge) {
 		t.Fatalf("inadequate cache: %v", err)
 	}
@@ -71,7 +79,7 @@ func TestMaterializeSelectedReleaseCacheAdmission(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err = cacheSelectedLaunchRelease(cancelled, ns, "cancelled", 6, nil, open); !errors.Is(err, context.Canceled) || openCount != 2 {
+	if _, err = cacheSelectedLaunchRelease(cancelled, ns, "cancelled", 6, nil, open); !errors.Is(err, context.Canceled) || openCount != 3 {
 		t.Fatalf("cancelled materialization opened upstream: %d, %v", openCount, err)
 	}
 }

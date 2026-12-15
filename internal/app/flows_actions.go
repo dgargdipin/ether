@@ -615,7 +615,7 @@ func (d appFlowDigests) ActivitySummary(ctx context.Context, since, until time.T
 	if d.app == nil || d.app.stats == nil {
 		return actions.DigestActivitySummary{}, nil
 	}
-	sum, err := d.app.stats.Summary(ctx, since, until, 0)
+	sum, err := d.app.stats.Report(ctx, since, until, 0)
 	if err != nil {
 		return actions.DigestActivitySummary{}, err
 	}
@@ -628,7 +628,7 @@ func (d appFlowDigests) ActivitySummary(ctx context.Context, since, until time.T
 	}
 	return actions.DigestActivitySummary{
 		TotalPlays:    int(sum.Plays),
-		UniqueViewers: len(sum.Users),
+		UniqueViewers: sum.UniqueViewers,
 		HoursWatched:  float64(sum.WatchedMS) / float64(time.Hour/time.Millisecond),
 		TopTitles:     tops,
 	}, nil

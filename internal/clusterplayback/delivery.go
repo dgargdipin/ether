@@ -8,7 +8,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/generationfence"
 	"github.com/braedonsaunders/ether/internal/nodewire/outbound"
-	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -18,6 +17,8 @@ const DeliveryPath = "/cluster/playback/delivery"
 const deliveryHop = core.DeliveryHopHeader
 const deliveryURI = "X-Ether-Delivery-URI"
 const deliveryProtocol = "X-Ether-Delivery-Protocol"
+
+var mediaBrowserDeliveryHeaders = []string{"Accept", "User-Agent", "Authorization", "X-Emby-Authorization", "X-Emby-Token", "X-MediaBrowser-Token", "X-Emby-Device-Id", "X-Emby-Device-Name", "X-Emby-Client", "X-Emby-Client-Version", "Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"}
 
 var deliveryHeaders = []string{"Allow", "Vary", "Content-Security-Policy", "X-Content-Type-Options", "Access-Control-Allow-Origin", "Access-Control-Allow-Methods", "Access-Control-Allow-Headers", "Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control", "ETag", "Last-Modified", "Content-Disposition", "Retry-After"}
 
@@ -138,7 +139,7 @@ func (r *Runtime) ForwardMedia(w http.ResponseWriter, q *http.Request, id, proto
 		http.Error(w, "delivery unavailable", 502)
 		return true
 	}
-	if err := copyDeliveryHeaders(request.Header, q.Header); err != nil {
+	if err := copyDeliveryHeaders(request.Header, q.Header, mediaBrowserDeliveryHeaders); err != nil {
 		http.Error(w, "request headers too large", 431)
 		return true
 	}
@@ -159,22 +160,13 @@ func (r *Runtime) ForwardMedia(w http.ResponseWriter, q *http.Request, id, proto
 		return true
 	}
 	defer response.Body.Close()
-	for _, h := range deliveryHeaders {
-		if values := response.Header.Values(h); len(values) > 0 {
-			w.Header()[h] = values
-		}
-	}
-	// Redirects cannot reveal private host addresses, even if a callback is wrong.
-	if response.StatusCode >= 300 && response.StatusCode < 400 && response.StatusCode != 304 {
-		http.Error(w, "delivery unavailable", 502)
+	if !copyRelayHeaders(w, response, "delivery unavailable") {
 		return true
 	}
 	guarded := r.fencedPublicDelivery(w, q, rt)
 	defer guarded.Close()
-	w = guarded
-	w.WriteHeader(response.StatusCode)
-	if q.Method != "HEAD" {
-		_, _ = io.Copy(w, response.Body)
+	if guarded.AdmitHeader(response.StatusCode) {
+		copyRelayBody(guarded, q, response)
 	}
 	return true
 }
@@ -305,25 +297,4 @@ func (r *Runtime) fencedPublicDelivery(w http.ResponseWriter, q *http.Request, e
 		}
 		return current, nil
 	})
-}
-
-// Copy only protocol credential/device and representation headers. Keep the
-// original multiplicity and values so frontend precedence remains unchanged.
-func copyDeliveryHeaders(dst, src http.Header) error {
-	names := []string{"Range", "If-Range", "If-None-Match", "If-Modified-Since", "Accept", "User-Agent", "Authorization", "X-Emby-Authorization", "X-Emby-Token", "X-MediaBrowser-Token", "X-Emby-Device-Id", "X-Emby-Device-Name", "X-Emby-Client", "X-Emby-Client-Version", "Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"}
-	total := 0
-	for _, name := range names {
-		values := src.Values(name)
-		if len(values) > 16 {
-			return ErrDenied
-		}
-		for _, value := range values {
-			total += len(name) + len(value)
-			if len(value) > 4096 || total > 16384 {
-				return ErrDenied
-			}
-		}
-		dst[name] = append([]string(nil), values...)
-	}
-	return nil
 }

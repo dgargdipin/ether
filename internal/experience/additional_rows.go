@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // DiscoveryRowSource returns context-free row candidates for one viewer.
@@ -40,7 +41,7 @@ func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]fr
 			return nil, err
 		}
 		if len(entries) > 0 {
-			rows = append(rows, frontend.Row{ID: "playlists", Title: "Recent Playlists", Purpose: core.RowPurpose("playlist"), Entries: entries, More: more})
+			rows = append(rows, frontend.Row{ID: "playlists", Title: "Recent Playlists", TitleMessage: rowtext.Label("Recent Playlists"), Purpose: core.RowPurpose("playlist"), Entries: entries, More: more})
 		}
 	}
 	restricted := !req.Viewer.IsOwner && (req.Viewer.MaxContentRating != "" || len(req.Viewer.AllowedLibraries) > 0 || a.Restricted == nil || a.Restricted(req.Viewer))
@@ -81,7 +82,7 @@ func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]fr
 			entries = entries[:capN]
 		}
 		if len(entries) > 0 {
-			rows = append(rows, frontend.Row{ID: "live", Title: "On Now", Purpose: frontend.RowLive, Entries: entries, More: more})
+			rows = append(rows, frontend.Row{ID: "live", Title: "On Now", TitleMessage: rowtext.Label("On Now"), Purpose: frontend.RowLive, Entries: entries, More: more})
 		}
 	}
 	return rows, nil

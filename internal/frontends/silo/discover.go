@@ -3,20 +3,14 @@ package silo
 import (
 	"context"
 	"net/http"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 const (
 	nowAvailableLibraryID = "1073741824"
 )
-
-// rowSnapshotter reads the same authorized rows as Experience.Rows without
-// issuing interaction receipts that Silo does not transmit.
-type rowSnapshotter interface {
-	SnapshotRows(context.Context, frontend.RowRequest) ([]frontend.Row, error)
-}
 
 func nowAvailableExperienceRow(row frontend.Row) bool {
 	return frontend.WatchlistHubAvailable(row.ID)
@@ -37,27 +31,59 @@ func (i *instance) snapshotHome(r *http.Request, v *frontend.Viewer, limit int) 
 }
 
 func (i *instance) snapshotRows(r *http.Request, req frontend.RowRequest) ([]frontend.Row, error) {
-	if snap, ok := i.host.Experience.(rowSnapshotter); ok {
-		return snap.SnapshotRows(r.Context(), req)
-	}
-	return i.host.Experience.Rows(r.Context(), req)
+	return frontend.ReadRowSnapshot(r.Context(), i.host.Experience, req)
 }
 
-func (i *instance) nowAvailableTitles(r *http.Request, v *frontend.Viewer) ([]frontend.Title, string) {
-	if i.host.Experience == nil {
-		return nil, ""
-	}
-	rows, err := i.snapshotHome(r, v, 50)
+// nowAvailableRows shares the authorized watchlist shelves with the virtual
+// library's discovery, sections and catalogue.
+func (i *instance) nowAvailableRows(r *http.Request, v *frontend.Viewer, limit int) ([]frontend.Row, error) {
+	rows, err := i.snapshotRows(r, frontend.RowRequest{
+		Viewer: v, Device: device(r), Placement: frontend.PlacementHome, Purpose: frontend.RowWatchlist, Limit: limit,
+	})
+	return onlyNowAvailable(rows), err
+}
+
+func (i *instance) nowAvailableName(r *http.Request, v *frontend.Viewer) (string, error) {
+	rows, err := i.nowAvailableRows(r, v, 1)
 	if err != nil {
-		return nil, ""
+		return "", err
 	}
-	for _, row := range onlyNowAvailable(rows) {
-		titles := rowTitles(row)
-		if len(titles) > 0 {
-			return titles, row.Title
+	for _, row := range rows {
+		if len(rowTitles(row)) != 0 {
+			return row.TitleMessage.Render(rowtext.Locale(device(r).Language), row.Title), nil
 		}
 	}
-	return nil, ""
+	return "", nil
+}
+
+// readyShelfTitles interleaves configured shelves in layout order and emits
+// each title once. An expanded prefix of a shelf does not jump ahead of
+// titles already read from another shelf at the same depth.
+func readyShelfTitles(rows []frontend.Row) ([]frontend.Title, bool) {
+	shelves := make([][]frontend.Title, 0, len(rows))
+	depth := 0
+	exact := true
+	for _, row := range rows {
+		titles := rowTitles(row)
+		if row.RankedTop10 {
+			titles = titles[:min(10, len(titles))]
+		}
+		shelves = append(shelves, titles)
+		depth = max(depth, len(titles))
+		exact = exact && catalogRowExact(row, len(titles))
+	}
+	seen := make(map[frontend.RatingKey]bool)
+	var titles []frontend.Title
+	for n := 0; n < depth; n++ {
+		for _, shelf := range shelves {
+			if n < len(shelf) && !seen[shelf[n].Key] {
+				title := shelf[n]
+				seen[title.Key] = true
+				titles = append(titles, title)
+			}
+		}
+	}
+	return titles, exact
 }
 
 func rowTitles(row frontend.Row) []frontend.Title {
@@ -147,7 +173,7 @@ type sectionPrep struct {
 	batched  bool
 }
 
-func (i *instance) sectionCards(r *http.Request, v *frontend.Viewer, credential string, row frontend.Row) ([]any, error) {
+func (i *instance) sectionCards(r *http.Request, v *frontend.Viewer, credential string, row frontend.Row, home bool) ([]any, error) {
 	titles := rowTitles(row)
 	// A Numbered row is a top ten.
 	if row.RankedTop10 && len(titles) > 10 {
@@ -178,10 +204,9 @@ func (i *instance) sectionCards(r *http.Request, v *frontend.Viewer, credential 
 			badges[entry.Title.Key] = entry.Badge
 		}
 	}
-	home := !strings.Contains(r.URL.Path, "/library/")
 	items := make([]any, 0, len(titles))
 	for _, t := range titles {
-		item := titleDTO(t, states[t.Key])
+		item := i.titleDTO(r, t, states[t.Key])
 		if badge := badges[t.Key]; badge != "" {
 			item["badge"] = badge
 		}
@@ -262,11 +287,12 @@ func (i *instance) discover(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]any, 0, len(rows))
 	var impressions []frontend.NeutralImpression
+	locale := rowtext.Locale(device(r).Language)
 	for _, row := range rows {
 		if !discoverRow(row) {
 			continue
 		}
-		cards, e := i.sectionCards(r, v, credential, row)
+		cards, e := i.sectionCards(r, v, credential, row, true)
 		if e != nil {
 			http.Error(w, "Unavailable", 503)
 			return
@@ -275,7 +301,7 @@ func (i *instance) discover(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		impressions = append(impressions, deliveredSection(row, "", len(items), len(cards)))
-		items = append(items, map[string]any{"type": discoverType(row), "title": row.Title, "items": cards})
+		items = append(items, map[string]any{"type": discoverType(row), "title": row.TitleMessage.Render(locale, row.Title), "items": cards})
 	}
 	reply(w, 200, map[string]any{"items": items})
 	i.recordDeliveredRows(v, impressions)

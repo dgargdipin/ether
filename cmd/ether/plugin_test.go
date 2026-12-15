@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -186,9 +187,31 @@ func TestPluginCLICheckFailsOnInvalidPlugin(t *testing.T) {
 	if code := runPlugin([]string{"new", "--kind", "source", plugDir}, &out, &errBuf); code != 0 {
 		t.Fatalf("plugin new: %v", errBuf.String())
 	}
-	// Inject forbidden copy ("simply" + "!") into i18n/en.json.
-	enPath := filepath.Join(plugDir, "i18n", "en.json")
-	if err := os.WriteFile(enPath, []byte(`{"summary": "Simply great source!"}`), 0o644); err != nil {
+	// Start from a valid package and change only the summary. The source
+	// settings still need the other English strings from the scaffold.
+	pkg, err := kit.LoadDir(plugDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := kit.Pack(pkg)
+	if err != nil {
+		t.Fatalf("pack valid plugin: %v", err)
+	}
+	pkg, err = kit.LoadPkgBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const enFile = "i18n/en.json"
+	var english map[string]string
+	if err := json.Unmarshal(pkg.Files[enFile], &english); err != nil {
+		t.Fatal(err)
+	}
+	english["summary"] = "Simply finds playable streams"
+	invalid, err := json.Marshal(english)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, enFile), invalid, 0o644); err != nil {
 		t.Fatalf("write en.json: %v", err)
 	}
 
@@ -201,17 +224,31 @@ func TestPluginCLICheckFailsOnInvalidPlugin(t *testing.T) {
 	if !strings.Contains(out.String(), "FAIL:") {
 		t.Fatalf("expected FAIL in output, got:\n%s", out.String())
 	}
+	const want = "strings.en.summary (ether.summary): must not use the words simply, just or easily"
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("expected the summary copy error, got:\n%s", out.String())
+	}
 
-	pkg, err := kit.LoadDir(plugDir)
-	if err != nil {
+	// The packer also validates copy. Rebuild the archive with a valid
+	// digest to exercise the separate check in install preview.
+	pkg.Files[enFile] = invalid
+	pkg.Files["digest"] = []byte(plugins.PkgDigest(pkg.Files))
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	for name, data := range pkg.Files {
+		entry, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := kit.Pack(pkg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newTestPluginManager(t).PreviewInstall(context.Background(), plugins.Source{Kind: "pkg", Pkg: raw}); err == nil {
-		t.Fatal("install preview accepted copy rejected by the kit")
+	if _, err := newTestPluginManager(t).PreviewInstall(context.Background(), plugins.Source{Kind: "pkg", Pkg: archive.Bytes()}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected install preview to reject the summary copy, got %v", err)
 	}
 }
 

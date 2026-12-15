@@ -154,7 +154,8 @@ func (c *Catalog) CreateManualTitle(ctx context.Context, in ManualTitleInput, pr
 	for i := range t.Cast {
 		t.Cast[i].TMDB = -int64(t.Key)*128 - int64(i+1)
 	}
-	if err := upsertOne(ctx, tx, t, upsertOpts{detail: true, browsable: true, ownerWrite: true, region: c.config().Region}, now); err != nil {
+	postgres := store.DialectOf(c.db) == store.Postgres
+	if err := upsertOne(ctx, tx, t, upsertOpts{detail: true, browsable: true, ownerWrite: true, region: c.config().Region, postgres: postgres}, now); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET manual_type=?,manual_search=?,manual_library=? WHERE key=?`, t.ManualType, t.ManualSearch, in.LibraryID, t.Key); err != nil {
@@ -168,7 +169,7 @@ func (c *Catalog) CreateManualTitle(ctx context.Context, in ManualTitleInput, pr
 		}
 	}
 	if t.Type == core.TypeShow {
-		if err := writeManualShow(ctx, tx, &t, in.Seasons, now); err != nil {
+		if err := writeManualShow(ctx, tx, &t, in.Seasons, now, postgres); err != nil {
 			return nil, err
 		}
 	}
@@ -188,7 +189,7 @@ func (c *Catalog) CreateManualTitle(ctx context.Context, in ManualTitleInput, pr
 	if t.Type == core.TypeShow {
 		c.hasEpisodeLayouts.Store(true)
 	}
-	c.noteSearchWrites([]core.Title{t})
+	c.noteSearchWrites(ctx, []core.Title{t})
 	return &t, nil
 }
 

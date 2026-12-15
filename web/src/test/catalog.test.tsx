@@ -173,7 +173,9 @@ describe("Catalog workspace", () => {
     const selectLoaded = await screen.findByRole("button", { name: "Select loaded titles" });
     const toolbar = selectLoaded.parentElement!;
     fireEvent.click(selectLoaded);
-    fireEvent.click(within(toolbar).getByRole("button", { name: "Add to Watchlist" }));
+    fireEvent.click(within(toolbar).getByRole("button", { name: "1 selected" }));
+    const selection = await screen.findByRole("menu", { name: "1 selected" });
+    fireEvent.click(within(selection).getByRole("menuitem", { name: "Add to Watchlist" }));
     await screen.findByRole("button", { name: "Remove from Watchlist" });
     expect(calls(fake, "PUT", `/discovery/users/1/catalog/${title.key}`)).toHaveLength(1);
   });
@@ -194,9 +196,7 @@ describe("Catalog workspace", () => {
     expect(last().get("secondaryDesc")).toBe("1");
     fireEvent.click(screen.getByRole("button", { name: "Reverse sort direction" }));
     await waitFor(() => expect(last().get("desc")).toBe("1"));
-    fireEvent.click(
-      screen.getByRole("button", { name: "Secondary sort · Reverse sort direction" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Reverse secondary sort" }));
     await waitFor(() => expect(last().get("secondaryDesc")).toBe("0"));
     fireEvent.click(screen.getByRole("button", { name: "Sort titles" }));
     expect(await screen.findByRole("menuitemradio", { name: "Year" })).toBeInTheDocument();

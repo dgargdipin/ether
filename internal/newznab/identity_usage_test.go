@@ -157,7 +157,7 @@ func TestIdentityUsageAndRouteDiagnostics(t *testing.T) {
 	}
 	defer m.Close()
 
-	play := core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
+	play := core.WithPlaybackDelivery(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback))
 	rels, err := m.Search(play, core.SearchRequest{Type: core.TypeMovie, Title: "Movie", Year: 1999, IDs: core.IDs{IMDB: "tt0133093"}})
 	if err != nil || len(rels) == 0 {
 		t.Fatalf("Search: %v %v", rels, err)

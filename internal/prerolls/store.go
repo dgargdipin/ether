@@ -89,26 +89,70 @@ CREATE INDEX prerolls_plays_preroll ON prerolls_plays(preroll_seq, at);
 CREATE INDEX prerolls_plays_at ON prerolls_plays(at);
 CREATE TABLE prerolls_settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `)
+	store.RegisterAfter("prerolls_storage", "prerolls")
+	store.Register("prerolls_storage", 1, `
+CREATE TABLE prerolls_cleanup (
+  id TEXT PRIMARY KEY,
+  seq BIGINT NOT NULL
+);
+`)
+	store.Register("prerolls_storage", 2, `
+ALTER TABLE prerolls ADD COLUMN video_generation TEXT NOT NULL DEFAULT '';
+ALTER TABLE prerolls ADD COLUMN thumb_ready INTEGER NOT NULL DEFAULT 1;
+`)
+	store.RegisterAfter("prerolls_conversion", "prerolls_storage")
+	store.Register("prerolls_conversion", 1, `
+ALTER TABLE prerolls ADD COLUMN video_owner TEXT NOT NULL DEFAULT '';
+CREATE INDEX prerolls_conversion ON prerolls(video_state, video_owner, seq);
+`)
 	// A purged viewer's pre-roll plays go with them; a merged viewer keeps
 	// the frequency history of both.
 	store.RegisterViewerTable("prerolls", "prerolls_plays", "viewer_id", store.ViewerMergeUnion)
+	// Keep this migration separate from pre-roll delivery and storage changes.
+	store.RegisterAfter("prerolls_frequency", "prerolls")
+	store.Register("prerolls_frequency", 1, `
+CREATE INDEX prerolls_plays_frequency ON prerolls_plays(viewer_id, preroll_seq, at);
+CREATE INDEX prerolls_plays_title ON prerolls_plays(viewer_id, preroll_seq, rating_key, at);
+CREATE TABLE prerolls_seen_titles (
+  viewer_id BIGINT NOT NULL,
+  preroll_seq BIGINT NOT NULL REFERENCES prerolls(seq) ON DELETE CASCADE,
+  rating_key BIGINT NOT NULL,
+  first_at BIGINT NOT NULL,
+  PRIMARY KEY (viewer_id, preroll_seq, rating_key)
+);
+CREATE INDEX prerolls_seen_titles_clip ON prerolls_seen_titles(preroll_seq);
+CREATE INDEX prerolls_seen_titles_title ON prerolls_seen_titles(rating_key);
+`)
+	store.RegisterViewerPurge("prerolls_frequency", []string{"prerolls_seen_titles"}, func(ctx context.Context, tx *sql.Tx, viewerID int64) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM prerolls_seen_titles WHERE viewer_id=?`, viewerID)
+		return err
+	})
+	store.RegisterViewerMerge("prerolls_frequency", []string{"prerolls_seen_titles"}, func(ctx context.Context, tx *sql.Tx, fromID, intoID int64) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO prerolls_seen_titles(viewer_id, preroll_seq, rating_key, first_at)
+			SELECT ?, preroll_seq, rating_key, first_at FROM prerolls_seen_titles WHERE viewer_id=?`+keepEarliestSeen, intoID, fromID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM prerolls_seen_titles WHERE viewer_id=?`, fromID)
+		return err
+	})
 }
 
-const prerollCols = `seq,id,name,enabled,rules_json,frequency_json,priority,play_order,video_state,video_problem,video_source,source_path,duration_ms,width,height,bitrate_kbps,size_bytes,created_at,updated_at`
+const prerollCols = `seq,id,name,enabled,rules_json,frequency_json,priority,play_order,video_state,video_problem,video_source,source_path,duration_ms,width,height,bitrate_kbps,size_bytes,created_at,updated_at,video_generation,thumb_ready,video_owner`
 
 type scanner interface{ Scan(...any) error }
 
 func scanPreroll(row scanner) (Preroll, error) {
 	var p Preroll
-	var enabled int
+	var enabled, thumbReady int
 	var rules, freq string
 	var created, updated int64
 	if err := row.Scan(&p.seq, &p.ID, &p.Name, &enabled, &rules, &freq, &p.Priority, &p.Order,
 		&p.Video.State, &p.Video.Problem, &p.Video.Source, &p.sourcePath, &p.Video.DurationMs,
-		&p.Video.Width, &p.Video.Height, &p.bitrate, &p.sizeBytes, &created, &updated); err != nil {
+		&p.Video.Width, &p.Video.Height, &p.bitrate, &p.sizeBytes, &created, &updated, &p.generation, &thumbReady, &p.owner); err != nil {
 		return Preroll{}, err
 	}
 	p.Enabled = enabled != 0
+	p.thumbReady = thumbReady != 0
 	_ = json.Unmarshal([]byte(rules), &p.Rules)
 	_ = json.Unmarshal([]byte(freq), &p.Frequency)
 	in := Input{Name: p.Name, Rules: p.Rules, Frequency: p.Frequency, Priority: p.Priority, Order: p.Order}
@@ -120,6 +164,9 @@ func scanPreroll(row scanner) (Preroll, error) {
 	// Browser paths, like collection artwork; the stamp changes with
 	// every new video.
 	stamp := "?v=" + strconv.FormatInt(updated, 36)
+	if p.generation != "" {
+		stamp += "-" + p.generation
+	}
 	p.Video.ThumbURL = "/ether/api/admin/prerolls/" + p.ID + "/thumb" + stamp
 	p.Video.PreviewURL = "/ether/api/admin/prerolls/" + p.ID + "/preview" + stamp
 	return p, nil
@@ -177,6 +224,36 @@ func (s *Service) putSetting(ctx context.Context, k, v string) error {
 	return err
 }
 
+// deleteDefinition commits the definition, its play history and the cleanup
+// record together. On retry the cleanup record supplies the former clip ID.
+func (s *Service) deleteDefinition(ctx context.Context, id string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var seq int64
+	err = tx.QueryRowContext(ctx, `DELETE FROM prerolls WHERE id=? RETURNING seq`, id).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = tx.QueryRowContext(ctx, `SELECT seq FROM prerolls_cleanup WHERE id=?`, id).Scan(&seq)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = ErrNotFound
+		}
+		return seq, err
+	}
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM prerolls_plays WHERE preroll_seq=?`, seq); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO prerolls_cleanup(id,seq) VALUES(?,?)`, id, seq); err != nil {
+		return 0, err
+	}
+	return seq, tx.Commit()
+}
+
 type videoUpdate struct {
 	state, problem, source, sourcePath string
 	durationMs                         int64
@@ -211,49 +288,48 @@ func (s *Service) plays30d(ctx context.Context) (map[int64]int, error) {
 	return out, rows.Err()
 }
 
-// viewerPlay is one row of a viewer's recent pre-roll plays.
-type viewerPlay struct {
-	seq int64
-	key int64
-	at  time.Time
+const keepEarliestSeen = `
+	ON CONFLICT(viewer_id, preroll_seq, rating_key) DO UPDATE SET first_at=excluded.first_at
+	WHERE excluded.first_at<prerolls_seen_titles.first_at`
+
+// prunePlays keeps the first recorded play for each clip, viewer and title
+// before removing expired statistics. Both changes become visible together.
+func (s *Service) prunePlays(ctx context.Context, cutoff time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO prerolls_seen_titles(viewer_id, preroll_seq, rating_key, first_at)
+		SELECT p.viewer_id, p.preroll_seq, p.rating_key, MIN(p.at)
+		FROM prerolls_plays p JOIN prerolls c ON c.seq=p.preroll_seq
+		WHERE p.at<? AND p.rating_key<>0 GROUP BY p.viewer_id, p.preroll_seq, p.rating_key`+keepEarliestSeen, cutoff.UnixNano()); err != nil {
+		return err
+	}
+	// Keep any late-arriving historical row that the archive statement missed.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM prerolls_plays WHERE at<? AND (
+		rating_key=0 OR NOT EXISTS (SELECT 1 FROM prerolls WHERE seq=prerolls_plays.preroll_seq)
+		OR EXISTS (SELECT 1 FROM prerolls_seen_titles a WHERE a.viewer_id=prerolls_plays.viewer_id
+		  AND a.preroll_seq=prerolls_plays.preroll_seq AND a.rating_key=prerolls_plays.rating_key AND a.first_at<=prerolls_plays.at))`,
+		cutoff.UnixNano()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// recentPlays returns a viewer's plays since since, newest first, bounded.
-func (s *Service) recentPlays(ctx context.Context, viewerID int64, since time.Time) ([]viewerPlay, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT preroll_seq, rating_key, at FROM prerolls_plays
-		WHERE viewer_id=? AND at>=? ORDER BY at DESC LIMIT 5000`, viewerID, since.UnixNano())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []viewerPlay
-	for rows.Next() {
-		var p viewerPlay
-		var at int64
-		if err := rows.Scan(&p.seq, &p.key, &at); err != nil {
-			return nil, err
-		}
-		p.at = time.Unix(0, at)
-		out = append(out, p)
-	}
-	return out, rows.Err()
+func (s *Service) playedSince(ctx context.Context, viewerID, seq int64, since, at time.Time) (bool, error) {
+	var seen bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM prerolls_plays
+		WHERE viewer_id=? AND preroll_seq=? AND at>=? AND at<=?)`,
+		viewerID, seq, since.UnixNano(), at.UnixNano()).Scan(&seen)
+	return seen, err
 }
 
-// titlePlays returns the pre-rolls a viewer already saw before key.
-func (s *Service) titlePlays(ctx context.Context, viewerID, key int64) (map[int64]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT preroll_seq FROM prerolls_plays
-		WHERE viewer_id=? AND rating_key=? AND at>=?`, viewerID, key, s.now().Add(-MaxRetention).UnixNano())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]bool{}
-	for rows.Next() {
-		var seq int64
-		if err := rows.Scan(&seq); err != nil {
-			return nil, err
-		}
-		out[seq] = true
-	}
-	return out, rows.Err()
+func (s *Service) seenTitle(ctx context.Context, viewerID, seq, key int64, at time.Time) (bool, error) {
+	var seen bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM prerolls_seen_titles
+		WHERE viewer_id=? AND preroll_seq=? AND rating_key=? AND first_at<=?)
+		OR EXISTS (SELECT 1 FROM prerolls_plays WHERE viewer_id=? AND preroll_seq=? AND rating_key=? AND at<=?)`,
+		viewerID, seq, key, at.UnixNano(), viewerID, seq, key, at.UnixNano()).Scan(&seen)
+	return seen, err
 }

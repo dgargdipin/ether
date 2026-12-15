@@ -1,6 +1,10 @@
 package clientreg
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
 
 // Quality rules group devices by kind, so every app must land in the kind
 // an owner expects when they pick "Phones & tablets" or "TVs".
@@ -19,6 +23,16 @@ func TestClassPlacesEveryKnownApp(t *testing.T) {
 		{Identity{Product: "Jellyfin iOS", Device: "iPhone"}, ClassMobile, "iOS"},
 		{Identity{Product: "Jellyfin Android TV", Device: "SHIELD Android TV"}, ClassTV, "NVIDIA Shield"},
 		{Identity{Product: "Plex for Android (TV)", Platform: "Android", Device: "Google TV"}, ClassTV, "Google TV"},
+		{Identity{Product: "Plex for Android (TV)", Platform: "Android", Device: "AFTR"}, ClassTV, "Fire TV"},
+		{Identity{Product: "Plezy", Platform: "Android", Device: "AFTR"}, ClassTV, "Fire TV"},
+		{Identity{Product: "Plezy", Platform: "Android", Device: "AFTGAZL"}, ClassTV, "Fire TV"},
+		{Identity{Product: "Plezy", Platform: "Android", Device: "AFTKM"}, ClassTV, "Fire TV"},
+		{Identity{Product: "Plezy", Platform: "Android", Device: "AFTMA08C15"}, ClassTV, "Fire TV"},
+		{Identity{Product: "Plezy", Platform: "Android", Device: "Pixel 8"}, ClassMobile, "Android"},
+		{Identity{Product: "Plezy", Platform: "Android", Device: "SHIELD Android TV"}, ClassTV, "NVIDIA Shield"},
+		{Identity{Product: "Plex for Android", Platform: "Android", Device: "Living Room", Model: "AFTKRT"}, ClassTV, "Fire TV"},
+		{Identity{Product: "Plex for Android", Platform: "Android", Device: "Living Room", Model: "AFTR"}, ClassTV, "Fire TV"},
+		{Identity{Product: "Plex Web", Platform: "Chrome", Device: "AFTR"}, ClassComputer, "Fire TV"},
 		{Identity{Product: "Plex for PlayStation", Platform: "PlayStation"}, ClassTV, "PlayStation"},
 		{Identity{Product: "Plex for Mac", Platform: "macOS"}, ClassComputer, "Mac"},
 		{Identity{Product: "PM4K", Device: "Kodi"}, ClassComputer, ""},
@@ -30,6 +44,12 @@ func TestClassPlacesEveryKnownApp(t *testing.T) {
 		if got := DeviceType(tc.id); got != tc.typ {
 			t.Errorf("DeviceType(%+v) = %q, want %q", tc.id, got, tc.typ)
 		}
+	}
+	if Mobile(core.ClientCaps{Product: "Plezy", Platform: "Android", Device: "AFTR"}) {
+		t.Error("Plezy on Fire TV Cube (AFTR) must not be classified as mobile")
+	}
+	if !Mobile(core.ClientCaps{Product: "Plezy", Platform: "Android", Device: "Pixel 8"}) {
+		t.Error("Plezy on Pixel 8 must remain mobile")
 	}
 	for _, a := range Apps() {
 		if a.Protocol == "dlna" || a.Name == "Emby SDK" || a.Name == "Files and media players" {

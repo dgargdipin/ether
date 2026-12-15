@@ -8,63 +8,83 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// viewing is one title watched on one local day.
+// viewing represents a tracked play or a local-day estimate from history.
 type viewing struct {
 	key       core.RatingKey
 	tk        core.RatingKey
-	at        time.Time // local
+	at        time.Time // local start
 	completed bool
 	minutes   float64
 }
 
-// viewingsFrom folds the history log (which records a "started" and a
-// "finished" entry per viewing) into one viewing per title per local day,
-// with minutes watched taken from observed plays when available and
-// estimated from the runtime otherwise.
+// viewingsFrom resolves tracked plays before grouping unmeasured history.
+// A completion row belongs to the play that ended at that instant, even
+// when its start and finish fall on different calendar days.
 func viewingsFrom(in tasteInput) []viewing {
 	type dk struct {
 		key core.RatingKey
 		day int
 	}
-	playMinutes := map[dk]float64{}
-	for _, p := range in.plays {
-		playMinutes[dk{p.key, dayOf(p.started, in.loc)}] += p.watched().Minutes()
+	type instant struct {
+		key core.RatingKey
+		ms  int64
 	}
-	byDay := map[dk]*viewing{}
-	var order []dk
+	finishes := map[instant]bool{}
+	byTitle := map[core.RatingKey][]playRecord{}
+	out := make([]viewing, 0, len(in.plays))
+	for _, p := range in.plays {
+		if !p.key.Valid() || p.started.IsZero() {
+			continue
+		}
+		out = append(out, viewing{p.key, tasteKey(p.key), p.started.In(in.loc), p.completed, p.watched().Minutes()})
+		byTitle[p.key] = append(byTitle[p.key], p)
+		if p.completed && !p.updated.IsZero() {
+			finishes[instant{p.key, ms(p.updated)}] = true
+		}
+	}
+	unmeasured := map[dk]int{}
 	for _, h := range in.history {
 		at := h.ViewedAt.In(in.loc)
 		k := dk{h.Key, dayOf(at, in.loc)}
-		v := byDay[k]
-		if v == nil {
-			v = &viewing{key: h.Key, tk: tasteKey(h.Key), at: at}
-			byDay[k] = v
-			order = append(order, k)
+		if h.Completed && finishes[instant{h.Key, ms(at)}] {
+			continue
 		}
-		if at.Before(v.at) {
-			v.at = at
-		}
-		v.completed = v.completed || h.Completed
-	}
-	out := make([]viewing, 0, len(order))
-	for _, k := range order {
-		v := byDay[k]
-		if m, ok := playMinutes[k]; ok && m > 0 {
-			v.minutes = m
-		} else {
-			rt := 0.0
-			if ws, ok := in.statuses[v.key]; ok && ws.Duration > 0 {
-				rt = ws.Duration.Minutes()
-			} else if t, ok := in.titles[v.tk]; ok && t.Runtime > 0 {
-				rt = t.Runtime.Minutes()
-			}
-			if v.completed {
-				v.minutes = rt
+		matched := false
+		for _, p := range byTitle[h.Key] {
+			if h.Completed {
+				// A completed record can lack a finish timestamp.
+				matched = p.completed && p.updated.IsZero() && dayOf(p.started, in.loc) == k.day
 			} else {
-				v.minutes = rt * 0.4
+				matched = ms(at) == ms(p.started) || at.After(p.started) && ms(at) <= ms(p.updated)
+			}
+			if matched {
+				break
 			}
 		}
-		out = append(out, *v)
+		if matched {
+			continue
+		}
+		if i, ok := unmeasured[k]; ok {
+			v := &out[i]
+			if at.Before(v.at) {
+				v.at = at
+			}
+			v.completed = v.completed || h.Completed
+		} else {
+			unmeasured[k] = len(out)
+			out = append(out, viewing{key: h.Key, tk: tasteKey(h.Key), at: at, completed: h.Completed})
+		}
+	}
+	for _, i := range unmeasured {
+		v := &out[i]
+		if ws := in.statuses[v.key]; ws.Duration > 0 {
+			v.minutes = ws.Duration.Minutes()
+		} else if t := in.titles[v.tk]; t.Runtime > 0 {
+			v.minutes = t.Runtime.Minutes()
+		}
+		if !v.completed {
+			v.minutes *= 0.4
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].at.Before(out[j].at) })
 	return out
@@ -256,60 +276,16 @@ func (ts *Taste) learnContext(views []viewing, titles map[core.RatingKey]core.Ti
 	}
 }
 
-// learnDeviceContext learns device-specific genre affinities (e.g. TV vs mobile).
-func (ts *Taste) learnDeviceContext(plays []playRecord, titles map[core.RatingKey]core.Title) {
-	n := 0.0
-	genreAll := map[string]float64{}
-	devN := map[string]float64{}
-	devGenre := map[string]map[string]float64{}
-	for _, p := range plays {
-		if p.abandoned || p.device == "" {
-			continue
-		}
-		t, ok := titles[p.tasteKey]
-		if !ok {
-			continue
-		}
-		n++
-		devN[p.device]++
-		if devGenre[p.device] == nil {
-			devGenre[p.device] = map[string]float64{}
-		}
-		for _, g := range normGenres(t.Genres) {
-			genreAll[g]++
-			devGenre[p.device][g]++
-		}
-	}
-	if n < 4 {
-		return
-	}
-	for dev, nd := range devN {
-		if nd < 3 {
-			continue
-		}
-		lifts := map[string]float64{}
-		for g, c := range devGenre[dev] {
-			share := (c + 0.5) / (nd + 1)
-			base := (genreAll[g] + 0.5) / (n + 1)
-			if v := clamp(math.Log(share/base)*0.5, -0.5, 0.5); math.Abs(v) >= 0.02 {
-				lifts[g] = round3(v)
-			}
-		}
-		ts.DeviceGenre[dev] = lifts
-	}
-}
-
 // ContextGenreLift returns the viewer's contextual persona lift (-0.5..0.5)
 // for a title's normalized genres in hc, blending the specific
-// (weekend × daypart) mode, daypart lift, and device mode.
+// (weekend × daypart) mode and daypart lift.
 func (ts *Taste) ContextGenreLift(hc core.HubContext, gs []string) float64 {
 	if ts == nil || len(gs) == 0 {
 		return 0
 	}
 	dpLifts := ts.DaypartGenre[hc.Daypart]
 	ctxLifts := ts.ContextGenre[ctxBucket(hc.Weekend, hc.Daypart)]
-	devLifts := ts.DeviceGenre[hc.Device]
-	if len(dpLifts) == 0 && len(ctxLifts) == 0 && len(devLifts) == 0 {
+	if len(dpLifts) == 0 && len(ctxLifts) == 0 {
 		return 0
 	}
 	sum := 0.0
@@ -317,9 +293,6 @@ func (ts *Taste) ContextGenreLift(hc core.HubContext, gs []string) float64 {
 		v := dpLifts[g]
 		if cv, ok := ctxLifts[g]; ok {
 			v = 0.45*v + 0.55*cv
-		}
-		if dv, ok := devLifts[g]; ok {
-			v = 0.7*v + 0.3*dv
 		}
 		sum += v
 	}
@@ -339,13 +312,11 @@ func (ts *Taste) movieShareFor(hc core.HubContext) float64 {
 }
 
 // targetMinutes is how long a title should be to fit the viewer's
-// available time in this context: phones and weeknights favour short
-// titles; weekend evenings on the TV allow a full film.
+// available time in this context: weeknights favour short titles, while
+// weekend evenings allow a full film.
 func (ts *Taste) targetMinutes(hc core.HubContext) float64 {
 	t := 0.0
 	switch {
-	case hc.Device == core.DeviceMobile:
-		t = 40
 	case !hc.Weekend && hc.Daypart == core.DaypartLate:
 		t = 45
 	case !hc.Weekend && hc.Daypart == core.DaypartMorning:

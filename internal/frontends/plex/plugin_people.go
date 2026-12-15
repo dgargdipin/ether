@@ -10,22 +10,24 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/namematch"
 )
 
-// canSeePluginTitle reports whether u may see a projected plugin item in Plex.
-// A plugin item belongs to its own plugin library rather than a built-in TMDB
-// section, so section access is checked against t.LibraryID when present.
-func (s *Server) canSeePluginTitle(u *frontend.User, t *frontend.Title) bool {
-	if t == nil || !t.Key.IsPluginKey() {
+// canSeePluginTitle reports whether u may see a projected plugin or personal
+// item in Plex. Such items belong to their own library rather than a built-in
+// TMDB section, so section access is checked against t.LibraryID when present.
+func (s *Server) canSeePluginTitle(ctx context.Context, u *frontend.User, t *frontend.Title) bool {
+	if t == nil || !s.isExpKindKey(t.Key) {
 		return false
 	}
 	if t.LibraryID != 0 {
-		sec, ok := s.sectionForLibrary(t.LibraryID)
-		if !ok || !s.canSeeSection(u, sec.ID) {
+		sec, ok := s.sectionForLibraryCtx(ctx, t.LibraryID)
+		if !ok || !s.canSeeSectionCtx(ctx, u, sec.ID) {
 			return false
 		}
 	}
-	return s.titleAllowed(u, t)
+	return s.titleAllowed(ctx, u, t)
 }
 
 func (s *Server) pluginKindSections(u *frontend.User, sectionID int) []Section {
@@ -79,11 +81,11 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 			continue
 		}
 		for _, t := range page.Items {
-			if !t.Key.IsPluginKey() || !s.canSeePluginTitle(pr.User, &t) {
+			if !t.Key.IsPluginKey() || !s.canSeePluginTitle(ctx, pr.User, &t) {
 				continue
 			}
 			if t.SearchScore <= 0 {
-				t.SearchScore = fallbackPluginSearchScore(t.Title, query)
+				t.SearchScore = fallbackTitleSearchScore(t.Title, query)
 			}
 			if idx, dup := seen[t.Key]; dup {
 				if t.SearchScore > out[idx].SearchScore {
@@ -104,7 +106,7 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 	return out
 }
 
-func fallbackPluginSearchScore(title, query string) float64 {
+func fallbackTitleSearchScore(title, query string) float64 {
 	qFold := searchFoldName(query)
 	tFold := searchFoldName(title)
 	switch {
@@ -211,17 +213,22 @@ func (s *Server) searchPluginPeople(ctx context.Context, pr *Request, query stri
 	if err != nil || len(people) == 0 {
 		return out
 	}
-	var pluginCands []frontend.PersonDetail
+	nameQuery := namematch.Parse(query)
+	type scoredPerson struct {
+		frontend.PersonDetail
+		score float64
+	}
+	var pluginCands []scoredPerson
 	for _, p := range people {
 		if frontend.IsPluginPersonID(p.TMDB) && p.Name != "" {
-			pluginCands = append(pluginCands, p)
+			pluginCands = append(pluginCands, scoredPerson{PersonDetail: p, score: personSearchScore(nameQuery, namematch.Parse(p.Name))})
 		}
 	}
 	if len(pluginCands) == 0 {
 		return out
 	}
 	sort.SliceStable(pluginCands, func(i, j int) bool {
-		return personSearchScore(query, pluginCands[i].Name) > personSearchScore(query, pluginCands[j].Name)
+		return pluginCands[i].score > pluginCands[j].score
 	})
 
 	creditLimit := max(limit*3, 30)
@@ -255,12 +262,12 @@ func (s *Server) searchPluginPeople(ctx context.Context, pr *Request, query stri
 			}
 			for i := range page.Items {
 				t := page.Items[i]
-				if !t.Key.IsPluginKey() || !s.canSeePluginTitle(pr.User, &t) || seenTitles[t.Key] {
+				if !t.Key.IsPluginKey() || !s.canSeePluginTitle(ctx, pr.User, &t) || seenTitles[t.Key] {
 					continue
 				}
 				targetSec := sec
 				if t.LibraryID != 0 {
-					if ownerSec, ok := s.sectionForLibrary(t.LibraryID); ok {
+					if ownerSec, ok := s.sectionForLibraryCtx(ctx, t.LibraryID); ok {
 						targetSec = ownerSec
 					}
 				}
@@ -323,7 +330,7 @@ func (s *Server) searchPluginPeople(ctx context.Context, pr *Request, query stri
 				if len(out.actors) < limit {
 					person := frontend.Person{TMDB: cand.TMDB, Name: cand.Name, ThumbPath: h.thumbPath}
 					out.actors = append(out.actors, personSearchDirectory(h.sec, person, "actor", h.count, h.thumbKey, inHub, ""))
-					out.actorScores = append(out.actorScores, personSearchScore(query, cand.Name))
+					out.actorScores = append(out.actorScores, cand.score)
 				} else {
 					out.actorsMore = true
 				}
@@ -332,7 +339,7 @@ func (s *Server) searchPluginPeople(ctx context.Context, pr *Request, query stri
 				if len(out.directors) < limit {
 					person := frontend.Person{TMDB: cand.TMDB, Name: cand.Name, ThumbPath: h.thumbPath}
 					out.directors = append(out.directors, personSearchDirectory(h.sec, person, "director", h.count, h.thumbKey, inHub, ""))
-					out.directorScores = append(out.directorScores, personSearchScore(query, cand.Name))
+					out.directorScores = append(out.directorScores, cand.score)
 				} else {
 					out.directorsMore = true
 				}
@@ -342,7 +349,7 @@ func (s *Server) searchPluginPeople(ctx context.Context, pr *Request, query stri
 
 	seenByType := map[frontend.MediaType]map[frontend.RatingKey]bool{}
 	addReasoned := func(rt reasonedTitle) {
-		typ := frontend.MediaType(s.plexTypeFor(&rt.title))
+		typ := frontend.MediaType(s.plexTypeFor(ctx, &rt.title))
 		if typ == "" {
 			typ = rt.title.Type
 		}
@@ -373,28 +380,10 @@ func mergePeopleSearchResults(base, extra peopleSearchResult, limit int) peopleS
 	if base.titles == nil {
 		base.titles = map[frontend.MediaType][]reasonedTitle{}
 	}
-	for _, i := range RangeSlice(len(extra.actors)) {
-		if limit <= 0 || len(base.actors) < limit {
-			base.actors = append(base.actors, extra.actors[i])
-			base.actorScores = append(base.actorScores, extra.actorScores[i])
-		} else {
-			base.actorsMore = true
-		}
-	}
-	if extra.actorsMore {
-		base.actorsMore = true
-	}
-	for _, i := range RangeSlice(len(extra.directors)) {
-		if limit <= 0 || len(base.directors) < limit {
-			base.directors = append(base.directors, extra.directors[i])
-			base.directorScores = append(base.directorScores, extra.directorScores[i])
-		} else {
-			base.directorsMore = true
-		}
-	}
-	if extra.directorsMore {
-		base.directorsMore = true
-	}
+	base.actors, base.actorScores, base.actorsMore = mergePersonDirectories(
+		base.actors, extra.actors, base.actorScores, extra.actorScores, limit, base.actorsMore || extra.actorsMore)
+	base.directors, base.directorScores, base.directorsMore = mergePersonDirectories(
+		base.directors, extra.directors, base.directorScores, extra.directorScores, limit, base.directorsMore || extra.directorsMore)
 	for typ, rts := range extra.titles {
 		seen := make(map[frontend.RatingKey]bool, len(base.titles[typ]))
 		for _, rt := range base.titles[typ] {
@@ -410,12 +399,13 @@ func mergePeopleSearchResults(base, extra peopleSearchResult, limit int) peopleS
 	return base
 }
 
-func RangeSlice(n int) []int {
-	out := make([]int, n)
-	for i := range out {
-		out[i] = i
+func mergePersonDirectories(base, extra []model.Directory, baseScores, extraScores []float64, limit int, more bool) ([]model.Directory, []float64, bool) {
+	dirs := append(base, extra...)
+	scores := rankDirectories(dirs, append(baseScores, extraScores...))
+	if limit > 0 && len(dirs) > limit {
+		return dirs[:limit], scores[:limit], true
 	}
-	return out
+	return dirs, scores, more
 }
 
 // resolvePluginPerson resolves /library/people/{id} when {id} is a deterministic
@@ -515,7 +505,7 @@ func (s *Server) pluginPersonTitles(ctx context.Context, pr *Request, id int64, 
 			continue
 		}
 		for _, t := range page.Items {
-			if t.Key.IsPluginKey() && s.canSeePluginTitle(pr.User, &t) && !seen[t.Key] {
+			if t.Key.IsPluginKey() && s.canSeePluginTitle(ctx, pr.User, &t) && !seen[t.Key] {
 				seen[t.Key] = true
 				out = append(out, t)
 			}
@@ -524,8 +514,20 @@ func (s *Server) pluginPersonTitles(ctx context.Context, pr *Request, id int64, 
 	return out
 }
 
+func (s *Server) isMusicCover(ctx context.Context, t *frontend.Title, element string) bool {
+	if !t.Key.IsPluginKey() || (element != "thumb" && element != "poster" && element != "composite" && element != "squareArt") {
+		return false
+	}
+	switch s.plexTypeFor(ctx, t) {
+	case plexBaseArtist, plexBaseAlbum, plexBaseTrack, "playlist":
+		return true
+	default:
+		return t.MediaClass == frontend.MediaClassMusic
+	}
+}
+
 // servePluginItemImage serves item artwork (/library/metadata/{key}/{element})
-// for a plugin item, routing absolute URLs through Artwork or channelLogos and
+// for a plugin or personal item, routing through Artwork or channelLogos and
 // resizing when dimensions are requested.
 func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t *frontend.Title, element string, width int) {
 	pr := FromContext(r.Context())

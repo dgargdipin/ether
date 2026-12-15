@@ -431,11 +431,20 @@ func (p *Postgres) Start(ctx context.Context) error {
 func (p *Postgres) abandonStart() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := p.db.ExecContext(ctx, `DELETE FROM cluster_nodes WHERE id=? AND incarnation=?`, p.local.Identity.NodeID, p.inc); err == nil {
-		p.mu.Lock()
-		p.joined = false
-		p.mu.Unlock()
-	}
+	_ = p.leave(ctx)
+}
+
+// leave retires local readiness even if the delete fails. A later Start
+// can reclaim a row left by this same incarnation.
+func (p *Postgres) leave(ctx context.Context) error {
+	p.mu.Lock()
+	p.joined = false
+	p.beatReceipt = time.Time{}
+	p.beatProtocol = 0
+	p.self.Live = false
+	p.mu.Unlock()
+	_, err := p.db.ExecContext(ctx, `DELETE FROM cluster_nodes WHERE id=? AND incarnation=?`, p.local.Identity.NodeID, p.inc)
+	return err
 }
 
 // Close leaves the cluster.
@@ -454,7 +463,7 @@ func (p *Postgres) Close() error {
 	p.halt()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := p.db.ExecContext(ctx, `DELETE FROM cluster_nodes WHERE id=? AND incarnation=?`, p.local.Identity.NodeID, p.inc)
+	err := p.leave(ctx)
 	if err == nil {
 		_ = p.Publish(ctx, TopicMembers, []byte(p.local.Identity.NodeID))
 	}
@@ -576,7 +585,7 @@ func (p *Postgres) beatClaim(ctx context.Context, claim *nodeClaim) error {
 		return fatal
 	}
 	var seenMS int64
-	clockSQL := p.membershipClockSQL()
+	clockSQL := store.ClockMillisSQL(store.DialectOf(p.db))
 	if joined {
 		// Once joined, only this process may write the row: an update that
 		// finds another incarnation's row means a second live process
@@ -633,8 +642,9 @@ WHERE cluster_nodes.incarnation=? AND cluster_nodes.last_seen=?`
 	p.mu.Lock()
 	p.self.Addrs, p.self.Caps, p.self.Load, p.self.LastSeen = addrs, caps, load, time.UnixMilli(seenMS)
 	p.self.Draining, p.self.Migrations = draining, p.local.Migrations
-	announce := !p.joined || !slices.Equal(addrs, p.beatAddrs) || draining != p.beatDraining
+	announce := !joined || !slices.Equal(addrs, p.beatAddrs) || draining != p.beatDraining
 	p.joined, p.beatAddrs, p.lastBeatOK, p.beatDraining = true, addrs, now, draining
+	p.self.Live = true
 	p.beatReceipt = time.Now()
 	p.beatProtocol = protocol
 	p.self.seenAge, p.self.seenSample = 0, p.beatReceipt
@@ -673,7 +683,7 @@ func (p *Postgres) checkDuplicate(ctx context.Context) (nodeClaim, error) {
 	id := p.local.Identity.NodeID
 	var ageMS int64
 	read := func() (inc string, seen int64, ok bool, err error) {
-		err = p.db.QueryRowContext(ctx, `SELECT incarnation, last_seen, (`+p.membershipClockSQL()+` - last_seen) FROM cluster_nodes WHERE id=?`, id).Scan(&inc, &seen, &ageMS)
+		err = p.db.QueryRowContext(ctx, `SELECT incarnation, last_seen, (`+store.ClockMillisSQL(store.DialectOf(p.db))+` - last_seen) FROM cluster_nodes WHERE id=?`, id).Scan(&inc, &seen, &ageMS)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", 0, false, nil
 		}
@@ -760,12 +770,9 @@ func (p *Postgres) Nodes(ctx context.Context) ([]Node, error) {
 
 // AllNodes lists every recorded member with its liveness.
 func (p *Postgres) AllNodes(ctx context.Context) ([]Node, error) {
-	var leaderID string
-	if err := p.db.QueryRowContext(ctx, `SELECT node_id FROM cluster_leader WHERE id=1`).Scan(&leaderID); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
 	sampled := time.Now()
-	rows, err := p.db.QueryContext(ctx, `SELECT id,name,version,addrs,caps,active_sessions,started_at,last_seen,draining,migrations,internal_address,protocol_version,incarnation, (`+p.membershipClockSQL()+` - last_seen) FROM cluster_nodes ORDER BY name, id`)
+	rows, err := p.db.QueryContext(ctx, `SELECT id,name,version,addrs,caps,active_sessions,started_at,last_seen,draining,migrations,internal_address,protocol_version,incarnation, (`+store.ClockMillisSQL(store.DialectOf(p.db))+` - last_seen),
+COALESCE((SELECT node_id FROM cluster_leader WHERE id=1), '') FROM cluster_nodes ORDER BY name, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -775,12 +782,12 @@ func (p *Postgres) AllNodes(ctx context.Context) ([]Node, error) {
 	var out []Node
 	for rows.Next() {
 		var (
-			n                        Node
-			addrs, caps, migs        string
-			startedMS, seenMS, ageMS int64
-			draining                 int
+			n                           Node
+			addrs, caps, migs, leaderID string
+			startedMS, seenMS, ageMS    int64
+			draining                    int
 		)
-		if err := rows.Scan(&n.ID, &n.Name, &n.Version, &addrs, &caps, &n.Load, &startedMS, &seenMS, &draining, &migs, &n.InternalAddress, &n.ProtocolVersion, &n.Incarnation, &ageMS); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.Version, &addrs, &caps, &n.Load, &startedMS, &seenMS, &draining, &migs, &n.InternalAddress, &n.ProtocolVersion, &n.Incarnation, &ageMS, &leaderID); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(addrs), &n.Addrs)
@@ -830,12 +837,7 @@ func (p *Postgres) checkClock(ctx context.Context) {
 func (p *Postgres) electionLoop(ctx context.Context) {
 	defer p.wg.Done()
 	var conn *pgx.Conn
-	defer func() {
-		if conn != nil {
-			conn.Close(context.Background()) // ends the session: releases the lock
-		}
-		p.lead.set(false, 0)
-	}()
+	defer func() { p.stepDown(conn, "stopping the election", nil) }()
 	t := time.NewTimer(0)
 	defer t.Stop()
 	for {
@@ -857,12 +859,23 @@ func (p *Postgres) electionLoop(ctx context.Context) {
 }
 
 func (p *Postgres) stepDown(conn *pgx.Conn, reason string, err error) {
-	if conn != nil {
-		cctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		conn.Close(cctx)
+	epoch := p.lead.currentEpoch()
+	if epoch != 0 {
+		// Clear only this term. The epoch stays available for fencing and
+		// the next winner increments it even if there was no current holder.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		if _, releaseErr := p.db.ExecContext(ctx, `UPDATE cluster_leader SET node_id='' WHERE id=1 AND epoch=? AND node_id=?`,
+			epoch, p.local.Identity.NodeID); releaseErr != nil {
+			p.log.Warn("cluster: could not clear leader membership", "err", releaseErr)
+		}
 		cancel()
 	}
-	if p.lead.isLeader() {
+	if conn != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		conn.Close(ctx)
+		cancel()
+	}
+	if epoch != 0 {
 		p.log.Warn("cluster: leadership lost", "reason", reason, "err", err)
 		p.mu.Lock()
 		p.holdUntil = p.o.Now().Add(p.o.StepDownHold)
@@ -954,7 +967,7 @@ RETURNING epoch`, p.local.Identity.NodeID, p.o.Now().UnixMilli()).Scan(&epoch)
 func (p *Postgres) othersCanLead(ctx context.Context) bool {
 	qctx, cancel := context.WithTimeout(ctx, p.o.ProbeTimeout)
 	defer cancel()
-	rows, err := p.db.QueryContext(qctx, `SELECT caps FROM cluster_nodes WHERE id<>? AND draining=0 AND last_seen > (`+p.membershipClockSQL()+` - ?) AND last_seen < (`+p.membershipClockSQL()+` + ?)`,
+	rows, err := p.db.QueryContext(qctx, `SELECT caps FROM cluster_nodes WHERE id<>? AND draining=0 AND last_seen > (`+store.ClockMillisSQL(store.DialectOf(p.db))+` - ?) AND last_seen < (`+store.ClockMillisSQL(store.DialectOf(p.db))+` + ?)`,
 		p.local.Identity.NodeID, p.o.LiveAfter.Milliseconds(), p.o.LiveAfter.Milliseconds())
 	if err != nil {
 		return false
@@ -1180,14 +1193,6 @@ func channelFor(schema string) string {
 	h := fnv.New32a()
 	h.Write([]byte(schema))
 	return fmt.Sprintf("%s_%08x", DefaultChannel, h.Sum32())
-}
-
-// SQLite supports the same ownership SQL in offline tests; production uses PG.
-func (p *Postgres) membershipClockSQL() string {
-	if store.DialectOf(p.db) == store.Postgres {
-		return `CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000) AS BIGINT)`
-	}
-	return `CAST(unixepoch('subsec') * 1000 AS INTEGER)`
 }
 
 // Writers cannot supply this timestamp. A bounded negative database age means

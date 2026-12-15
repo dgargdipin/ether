@@ -37,8 +37,8 @@ func (d *Features) SelectArtwork(ctx context.Context, viewer *core.User, t *core
 		out.PosterVersion = overlayVersion()
 	}
 	if cfg.Enabled {
-		_, backdrop := d.Overlays.Paths(ctx, viewer, out.Title, lang)
-		if backdrop != "" && backdrop != t.BackdropPath {
+		_, out.BackdropPath, out.BackdropPinned = d.Overlays.PathsWithBackdropPin(ctx, viewer, out.Title, lang)
+		if out.BackdropPath != "" && out.BackdropPath != t.BackdropPath {
 			out.BackdropVersion = overlayVersion()
 		}
 		if out.Title.LogoPath != "" {

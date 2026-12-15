@@ -92,12 +92,12 @@ func TestVelaProtocolInvariants(t *testing.T) {
 			class, code string
 		}{
 			{&frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "hls", Reasons: []string{"transcode not allowed"}}}}, 422, "playback", "no_compatible_path"},
-			{frontend.ErrArchiveUnstreamable, 422, "source", "archive_unstreamable"},
+			{frontend.ErrArchiveUnstreamable, 422, "source", "playback_unavailable"},
 			{frontend.ErrNotAvailable, 409, "source", "not_available"},
 			{frontend.ErrNotFound, 404, "not-found", "not_found"},
 			{frontend.ErrPolicyUnconfirmed, 403, "policy", "policy_unconfirmed"},
 			{frontend.ErrSourceChanged, 409, "conflict", "source_changed"},
-			{frontend.ErrSourceUnavailable, 502, "source", "source_unavailable"},
+			{frontend.ErrSourceUnavailable, 502, "source", "playback_unavailable"},
 		} {
 			w := httptest.NewRecorder()
 			fail(w, tc.err)
@@ -117,7 +117,7 @@ func TestVelaProtocolInvariants(t *testing.T) {
 			if tc.code == "no_compatible_path" && (len(wire.Error.RejectedPaths) != 1 || wire.Error.RejectedPaths[0].Reasons[0] != "transcode not allowed") {
 				t.Fatal("rejected paths lost", w.Body)
 			}
-			if tc.code == "archive_unstreamable" && wire.Error.Message != "this archive format or compression method cannot be streamed" {
+			if tc.code == "playback_unavailable" && wire.Error.Message != frontend.PlaybackUnavailableMessage() {
 				t.Fatalf("archive_unstreamable message = %q", wire.Error.Message)
 			}
 		}
@@ -210,7 +210,7 @@ func TestVelaProtocolInvariants(t *testing.T) {
 			t.Fatal("media reads bypassed the scoped broker")
 		}
 	})
-	for version, want := range map[string]bool{"0.1.0": true, "0.1.9": true, "0.1.0+build.7": true, "0.1.1-beta.2": true, "0.2.0-rc.1": true, "0.2.0": true, "0.2.7": true, "0.3.0-rc.1": true, "0.0.9": false, "0.1.0-alpha": false, "0.3.0": false, "1.0.0": false, "0.1": false, "0.01.0": false, "0.1.1-01": false, "": false} {
+	for version, want := range map[string]bool{"0.1.0": true, "0.1.9": true, "0.1.0+build.7": true, "0.1.1-beta.2": true, "0.2.0-rc.1": true, "0.2.0": true, "0.2.7": true, "0.3.0-rc.1": true, "0.3.0": true, "0.3.4": true, "0.4.0-rc.1": true, "0.0.9": false, "0.1.0-alpha": false, "0.4.0": false, "1.0.0": false, "0.1": false, "0.01.0": false, "0.1.1-01": false, "": false} {
 		if got := compatibleBuild(version); got != want {
 			t.Fatalf("build %q: got %v, want %v", version, got, want)
 		}

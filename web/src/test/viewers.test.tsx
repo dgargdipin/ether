@@ -102,9 +102,9 @@ describe("Viewers", () => {
     expect(await screen.findByText("Pick 2", {}, WAIT)).toBeInTheDocument();
   });
 
-  it("saves recommendation languages separately from taste corrections", async () => {
-    const { fake } = renderApp("/viewers/2/taste");
-    fireEvent.click(await screen.findByRole("button", { name: "Languages I'd like more of" }));
+  it("saves preferred original languages from Audio & subtitles", async () => {
+    const { fake } = renderApp("/viewers/2/playback");
+    fireEvent.click(await screen.findByRole("button", { name: "Preferred original languages" }));
     fireEvent.click(await screen.findByRole("option", { name: "Korean" }));
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => {
@@ -304,6 +304,8 @@ describe("Viewers", () => {
         expect(screen.getByLabelText("Blocked keywords")).toHaveValue("pornography, erotic movie"),
       WAIT,
     );
+    expect(screen.getByRole("button", { name: "Teens" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/Preset changes not saved yet:/)).toHaveTextContent("Blocked keywords");
     fireEvent.change(screen.getByLabelText("Blocked genres"), {
       target: { value: "Horror, Thriller" },
     });
@@ -415,10 +417,10 @@ it("filters imported history without changing Plex access", async () => {
   expect(screen.getByText("Sam Rivera")).toBeInTheDocument();
   expect(screen.getByText("Imported history", { selector: "span" })).toBeInTheDocument();
   expect(screen.getByText("The Kids")).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "Plex.tv" })).toHaveAttribute(
-    "href",
-    "https://app.plex.tv/desktop/#!/settings/manage-library-access",
-  );
+  expect(screen.queryByText(/Plex sharing is managed on/)).toBeNull();
+  fireEvent.change(screen.getByPlaceholderText("Search viewers…"), { target: { value: "Sam" } });
+  expect(screen.getByText("Sam Rivera")).toBeInTheDocument();
+  expect(screen.queryByText("The Kids")).toBeNull();
   expect(
     fake.state.calls.filter((c) => ["POST", "PUT", "PATCH", "DELETE"].includes(c.method)),
   ).toHaveLength(0);
@@ -576,14 +578,14 @@ it("adds a local viewer through the guided flow and shows how to connect", async
   fireEvent.change(within(drawer).getByLabelText("Password"), {
     target: { value: "a-very-long-password" },
   });
-  const create = within(drawer).getByRole("button", { name: "Create viewer" });
+  const create = within(drawer).getByRole("button", { name: "Create viewer" }) as HTMLButtonElement;
   const confirmation = within(drawer).getByLabelText("Confirm password");
   expect(create).toBeDisabled();
   fireEvent.change(confirmation, { target: { value: "a-different-password" } });
   expect(confirmation).toHaveAttribute("aria-invalid", "true");
   expect(confirmation).toHaveAccessibleDescription("Passwords do not match.");
   expect(create).toBeDisabled();
-  fireEvent.submit(create.closest("form")!);
+  fireEvent.submit(create.form!);
   expect(calls(fake, "POST", "/users/local")).toHaveLength(0);
   fireEvent.change(confirmation, { target: { value: "a-very-long-password" } });
   expect(confirmation).not.toHaveAttribute("aria-invalid");
@@ -654,6 +656,7 @@ it("shows an unbounded responsive dashboard and ordered viewer sections", async 
     "Home",
     "Taste",
     "Recent activity",
+    "Import & export",
     "Audio & subtitles",
     "Limits",
     "Sign-in & devices",
@@ -1063,6 +1066,27 @@ it("explains Live TV and Always convert video conflicts for per-viewer No video 
   expect(calls(fake, "PUT", "/safety/policies/2")[0]!.body).toMatchObject({
     videoTranscodingDisabled: true,
   });
+});
+
+it("saves and clears the Plex release choice override", async () => {
+  const { fake } = renderApp("/viewers/2/limits");
+  const choice = await screen.findByRole("radiogroup", { name: "Can choose a release" }, WAIT);
+  expect(within(choice).getByRole("radio", { name: "Default" })).toBeChecked();
+
+  fireEvent.click(within(choice).getByRole("radio", { name: "Block" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Save changes/ }));
+  await waitFor(() => expect(calls(fake, "PUT", "/safety/policies/2")).toHaveLength(1), WAIT);
+  expect(calls(fake, "PUT", "/safety/policies/2")[0]!.body).toHaveProperty(
+    "allowReleaseChoice",
+    false,
+  );
+
+  fireEvent.click(within(choice).getByRole("radio", { name: "Default" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Save changes/ }));
+  await waitFor(() => expect(calls(fake, "PUT", "/safety/policies/2")).toHaveLength(2), WAIT);
+  expect(calls(fake, "PUT", "/safety/policies/2")[1]!.body).not.toHaveProperty(
+    "allowReleaseChoice",
+  );
 });
 
 it("controls per-viewer downloads with effective status, moot server-off state, and hides it on the owner", async () => {

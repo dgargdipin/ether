@@ -1,21 +1,15 @@
 import { Button, SettingsSection, Switch } from "@braedonsaunders/appkit-ui";
 import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
 import { useApp } from "../../app-context";
-import { secretConfigured } from "../../components/IntegrationAccount";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
-import { t, tx } from "../../i18n";
+import { t } from "../../i18n";
 import { api } from "../../lib/api";
 import { textOf, useRegistry } from "../../lib/extend";
-import { SchemaField } from "../settings/SchemaForm";
 import { useAsync } from "../../lib/hooks";
 
 type Draft = {
-  theIntroDb: boolean;
-  skipDb: boolean;
-  skipDbApiKey: string;
   skipIntro: boolean;
   skipCredits: boolean;
   sourceOrder: string[];
@@ -31,9 +25,6 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
     if (!cfg) return null;
     const markers = cfg.markers;
     return {
-      theIntroDb: Boolean(markers?.theIntroDb),
-      skipDb: Boolean(markers?.skipDb),
-      skipDbApiKey: markers?.skipDbApiKey ?? "",
       skipIntro: markers?.skipIntro !== false,
       skipCredits: markers?.skipCredits !== false,
       sourceOrder: markers?.sourceOrder ?? ["chapter", "theintrodb"],
@@ -42,7 +33,7 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
   const { draft, setDraft, dirty, reset } = useDraft(saved);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const apiKey = cfg?.markers?.apiKey;
+  const skipDb = cfg?.markers?.skipDb;
 
   async function submit() {
     if (!draft) return;
@@ -77,14 +68,11 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
 
   return (
     <>
-      <SettingsSection
-        title={t("Skip buttons")}
-        description={t("Each switch turns that button on or off. The app still has to show it.")}
-      >
+      <SettingsSection title={t("Skip buttons")}>
         <SettingsRow
           setting="skip-intro"
           title={t("Skip intro")}
-          description={t("Shows a button to skip the opening and a recap.")}
+
           control={
             <Switch
               checked={draft.skipIntro}
@@ -96,7 +84,7 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
         <SettingsRow
           setting="skip-credits"
           title={t("Skip credits")}
-          description={t("Shows a button to skip the credits.")}
+
           control={
             <Switch
               checked={draft.skipCredits}
@@ -107,54 +95,6 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
         />
       </SettingsSection>
       <SettingsSection title={t("Where the times come from")}>
-        <SettingsRow
-          title={t("Intro and credit times from IntroDB.")}
-          description={
-            <>
-              {t("Ether asks IntroDB once per episode and remembers the answer.")}{" "}
-              {secretConfigured(apiKey)
-                ? null
-                : tx("Add an IntroDB key in {link}.", {
-                    link: (
-                      <Link to="/services/introdb" className="text-primary underline">
-                        {t("Integrations")}
-                      </Link>
-                    ),
-                  })}
-            </>
-          }
-          control={
-            <Switch
-              checked={draft.theIntroDb}
-              aria-label={t("Look up IntroDB")}
-              onChange={(e) => setDraft({ ...draft, theIntroDb: e.currentTarget.checked })}
-            />
-          }
-        />
-        <SettingsRow
-          title={t("Intro and credit times from SkipDB.")}
-          description={t(
-            "Ether asks the open SkipDB lookup once per episode and remembers the answer.",
-          )}
-          control={
-            <Switch
-              checked={draft.skipDb}
-              aria-label={t("Look up SkipDB")}
-              onChange={(e) => setDraft({ ...draft, skipDb: e.currentTarget.checked })}
-            />
-          }
-        />
-        <SchemaField
-          def={{
-            key: "skipDbApiKey",
-            label: t("Optional SkipDB key"),
-            kind: "secret",
-            help: t("Reading SkipDB is open; a key only raises its rate limit."),
-          }}
-          path="markers.skipDbApiKey"
-          value={draft.skipDbApiKey}
-          onChange={(value) => setDraft({ ...draft, skipDbApiKey: String(value) })}
-        />
         <SettingsRow
           title={t("Chapter titles")}
           description={t(
@@ -168,14 +108,11 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
           )}
         />
       </SettingsSection>
-      {registry.descriptors.some((d) => d.owner !== "builtin") || draft.skipDb ? (
-        <SettingsSection
-          title={t("Source order")}
-          description={t("The first source with a matching range supplies the skip button.")}
-        >
+      {registry.descriptors.some((d) => d.owner !== "builtin") || skipDb ? (
+        <SettingsSection title={t("Source order")}>
           {[
             ...draft.sourceOrder,
-            ...(draft.skipDb && !draft.sourceOrder.includes("skipdb") ? ["skipdb"] : []),
+            ...(skipDb && !draft.sourceOrder.includes("skipdb") ? ["skipdb"] : []),
             ...registry.descriptors
               .filter((d) => d.owner !== "builtin" && !draft.sourceOrder.includes(d.id))
               .map((d) => d.id),

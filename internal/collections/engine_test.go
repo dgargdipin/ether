@@ -2,6 +2,7 @@ package collections_test
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -492,5 +493,35 @@ func TestOfflineUnionRulesExclusionPreviewAndPublishedPaging(t *testing.T) {
 	}
 	if a.Total != 2 || b.Total != 2 || len(a.Items) != 1 || len(b.Items) != 1 || a.Items[0].Key != preview.Items[0].Key || b.Items[0].Key != preview.Items[1].Key {
 		t.Fatalf("published pages do not match preview: %+v %+v", a, b)
+	}
+}
+
+func TestDirectorPersonRulePreviewAndPublishedMembership(t *testing.T) {
+	e := newEnv(t)
+	sp := spec("Director rule", "movie", []core.CollectionSource{{Kind: "catalog"}},
+		rl("person", "is", map[string]any{"id": 31, "role": "director"}))
+	preview, err := e.svc.Preview(e.ctx, sp, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := e.svc.CreateSpec(e.ctx, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := e.svc.Items(e.ctx, owner, core.SmartKey(mustInt(t, created.ID)), 0, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := func(titles []core.Title) []core.RatingKey {
+		out := make([]core.RatingKey, 0, len(titles))
+		for _, title := range titles {
+			out = append(out, title.Key)
+		}
+		slices.Sort(out)
+		return out
+	}
+	want := []core.RatingKey{core.MovieKey(106), core.MovieKey(107), core.MovieKey(114)}
+	if !slices.Equal(keys(preview.Items), want) || !slices.Equal(keys(published.Items), want) {
+		t.Fatalf("director rule produced preview %v and published %v, want %v", keys(preview.Items), keys(published.Items), want)
 	}
 }

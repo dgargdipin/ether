@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"slices"
 	"strconv"
 
@@ -97,6 +98,10 @@ func (a *App) EditTitle(ctx context.Context, key core.RatingKey, edit catalog.Ti
 		a.resolver.InvalidateDetailVariants()
 	}
 	return nil
+}
+
+func (a *App) EditOwnerTitle(ctx context.Context, key core.RatingKey, fields map[string]json.RawMessage, lock, unlock []string) error {
+	return a.EditTitle(ctx, key, catalog.TitleEdit{Fields: fields, Lock: lock, Unlock: unlock})
 }
 
 func (a *App) TitleLocks(ctx context.Context, key core.RatingKey) ([]string, error) {

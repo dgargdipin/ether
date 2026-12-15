@@ -7,6 +7,12 @@ import (
 	"strings"
 )
 
+// SetSandboxHeaders limits what artwork can do when opened as a document.
+func SetSandboxHeaders(h http.Header) {
+	h.Set("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox")
+	h.Set("X-Content-Type-Options", "nosniff")
+}
+
 const (
 	Immutable  = "private, max-age=31536000, immutable"
 	Revalidate = "private, no-cache"

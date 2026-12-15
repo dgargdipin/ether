@@ -93,7 +93,7 @@ func (s *Service) fetchTap(ctx context.Context, cancel context.CancelFunc, g *in
 			g.log.Debug("live upstream connection reuse", "connections", connections.Load(), "reused", reused.Load(), "redirect_cache_hit", hit)
 		}
 	}()
-	if redirectCache == nil || g.direct != nil || g.finite || g.policy.pluginID != "" || s.o.HTTPClient.Jar != nil {
+	if redirectCache == nil || g.copyInput != nil && g.copyInput.hasManifest() || g.direct != nil || g.finite || g.policy.pluginID != "" || s.o.HTTPClient.Jar != nil {
 		return s.relayFetch(ctx, cancel, g, raw, in)
 	}
 	_, headers, media := g.requestScope()
@@ -102,6 +102,13 @@ func (s *Service) fetchTap(ctx context.Context, cancel context.CancelFunc, g *in
 	cached, ok := redirectCache.Get(key)
 	s.tapRedirectMu.Unlock()
 	if ok && cached.until.After(s.o.Now()) {
+		// Leave the cached endpoint its full connect budget after any cooldown.
+		account, limit := s.tapSource(g)
+		if account != "" {
+			if err := s.inputRelay.taps.waitForProviderRelease(ctx, account, limit); err != nil {
+				return nil, err
+			}
+		}
 		hit = true
 		child, stop := context.WithCancel(ctx)
 		// Leave part of the upstream stage available for the panel if
@@ -121,7 +128,9 @@ func (s *Service) fetchTap(ctx context.Context, cancel context.CancelFunc, g *in
 			redirectCache.Remove(key)
 		}
 		s.tapRedirectMu.Unlock()
-		if tapRedirectConnectionRefused(res, err) {
+		var tune *TuneError
+		slotRefused := account != "" && errors.As(err, &tune) && tune.UpstreamStatus == 509
+		if tapRedirectConnectionRefused(res, err) && !slotRefused {
 			if res != nil {
 				res.Body = cancelTapBody{ReadCloser: res.Body, cancel: stop}
 			} else {

@@ -1,3 +1,4 @@
+import { ApiError } from "../../lib/api";
 import { formatNumber } from "../../lib/format";
 import type { CollectionPreview, CollectionSpec, Rule, TitleCard } from "../../lib/contract";
 import { t } from "../../i18n";
@@ -18,6 +19,12 @@ export function previewCount({ total, matchedTotal, items }: CollectionPreview):
       ? ""
       : t("{count} in collection", { count: formatNumber(total) });
   return [shown, kept, match].filter(Boolean).join(" · ");
+}
+
+export function previewCountHelp(): string {
+  return t(
+    "Shown is the number of titles in this preview. In collection is the number kept after applying the limit. Match is the number that fit the rules before the limit.",
+  );
 }
 
 export function previewScores(item: TitleCard, spec: CollectionSpec): string {
@@ -49,4 +56,16 @@ export function previewScores(item: TitleCard, spec: CollectionSpec): string {
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+// Collection validation returns source link errors as field messages.
+export function collectionPreviewError(error: unknown): unknown {
+  if (error instanceof ApiError && error.code === "validation") {
+    const invalidLink = error.fields?.find(
+      (field) =>
+        field.message === "Couldn't read this MDBList link. Paste a list link from MDBList.",
+    );
+    if (invalidLink) return new Error(t(invalidLink.message));
+  }
+  return error;
 }

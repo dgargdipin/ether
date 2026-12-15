@@ -2,8 +2,11 @@ package livetv
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 )
+
+var playlistHeaderNames = [...]string{"User-Agent", "Referer"}
 
 // Only explicit playback identity and referrer directives follow media to a
 // provider-selected edge. Authentication, cookies and synthesized referring
@@ -48,4 +51,48 @@ func playlistMediaHeader(h *map[string]string, key, value string) {
 		*h = map[string]string{}
 	}
 	(*h)[name] = value
+}
+
+// Remember edits to the imported input, including an owner removing a header.
+// Compare against the stored input so reordering it or editing a backup does
+// not turn the provider's headers into overrides.
+func rememberPlaylistHeaderEdits(inputs, previous []StreamSource, playlistID string) {
+	prior := slices.IndexFunc(previous, func(src StreamSource) bool { return src.ID == playlistID })
+	current := slices.IndexFunc(inputs, func(src StreamSource) bool { return src.ID == playlistID })
+	if prior < 0 || current < 0 {
+		return
+	}
+	old, next := previous[prior], &inputs[current]
+	before, after := CleanInputHeaders(old.Headers), CleanInputHeaders(next.Headers)
+	next.PlaylistHeaderOverrides = nil
+	for _, name := range playlistHeaderNames {
+		oldValue, hadHeader := before[name]
+		newValue, hasHeader := after[name]
+		if slices.Contains(old.PlaylistHeaderOverrides, name) || hadHeader != hasHeader || oldValue != newValue {
+			next.PlaylistHeaderOverrides = append(next.PlaylistHeaderOverrides, name)
+		}
+	}
+}
+
+func refreshPlaylistHeaders(previous StreamSource, fresh map[string]string) map[string]string {
+	headers := CleanInputHeaders(previous.Headers)
+	for _, name := range playlistHeaderNames {
+		if !slices.Contains(previous.PlaylistHeaderOverrides, name) {
+			delete(headers, name)
+		}
+	}
+	for _, name := range playlistHeaderNames {
+		value, ok := fresh[name]
+		if !ok || !validInputHeader(name, value) || slices.Contains(previous.PlaylistHeaderOverrides, name) || len(headers) == maxInputHeaders {
+			continue
+		}
+		if headers == nil {
+			headers = make(map[string]string)
+		}
+		headers[name] = value
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
 }

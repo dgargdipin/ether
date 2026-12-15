@@ -2,9 +2,12 @@ package plex
 
 import (
 	"context"
+	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -15,7 +18,209 @@ func homeLayoutFacts(row model.Hub) (frontend.Hub, frontend.NeutralHomeRow) {
 	count := max(row.Size, len(row.Metadata)+len(row.Directory))
 	hub := frontend.Hub{ID: row.HubIdentifier, Title: row.Title, Type: frontend.MediaType(row.Type), Context: row.Context, ItemCount: count, PreviewOnFocus: row.PreviewOnFocus, RankedTop10: row.RankedTop10}
 	neutral := frontend.NeutralHomeRow{ID: row.HubIdentifier, Title: row.Title, Type: frontend.MediaType(row.Type), Purpose: frontend.HomePurpose(frontend.Hub{ID: row.HubIdentifier, Type: frontend.MediaType(row.Type)}), ItemCount: count, PreviewOnFocus: row.PreviewOnFocus, RankedTop10: row.RankedTop10}
+	if len(row.Metadata) > 0 {
+		unwatched := len(row.Directory)
+		for _, item := range row.Metadata {
+			if !plexWatched(item) {
+				unwatched++
+			}
+		}
+		neutral.UnwatchedItemCount = &unwatched
+	}
 	return hub, neutral
+}
+
+// paintedLayoutFacts includes playable titles for the Designer’s overlap and
+// utility-row rules.
+func paintedLayoutFacts(row model.Hub, titles []frontend.Title) (frontend.Hub, frontend.NeutralHomeRow) {
+	hub, neutral := homeLayoutFacts(row)
+	if len(row.Metadata) == 0 || len(titles) == 0 {
+		return hub, neutral
+	}
+	byKey := make(map[string]frontend.Title, len(titles))
+	for _, title := range titles {
+		byKey[title.Key.String()] = title
+	}
+	for _, item := range row.Metadata {
+		if title, ok := byKey[item.RatingKey]; ok {
+			neutral.Items = append(neutral.Items, title)
+		}
+	}
+	hub.Items = neutral.Items
+	return hub, neutral
+}
+
+func (s *Server) designerPageActive() bool {
+	layout, ok := s.recommender().(frontend.HomeLayoutStampSource)
+	return ok && layout.ViewerHomeLayoutStamp() != ""
+}
+
+func (s *Server) pageUsesSuggestionSlots(ctx context.Context, pr *Request, section string) bool {
+	designer, ok := s.recommender().(frontend.SuggestionSlotPageSource)
+	return ok && designer.PageUsesSuggestionSlots(ctx, pr.User, section)
+}
+
+func capHubCards(row model.Hub, count int) model.Hub {
+	total := len(row.Metadata) + len(row.Directory)
+	if total <= count {
+		return row
+	}
+	if row.TotalSize == nil && !row.More {
+		row.TotalSize = model.Ptr(total)
+	}
+	if len(row.Metadata) > count {
+		detailKey := row.HubKey
+		last := 0
+		row, _ = keepHubMetadata(row, func(model.Metadata) bool {
+			last++
+			return last <= count
+		})
+		if !strings.HasPrefix(detailKey, "/library/metadata/") {
+			row.HubKey = detailKey
+		} else if row.HubKey != "" && !strings.Contains(row.HubKey, "?") {
+			row.HubKey = pageableHubKey(row.HubKey, row.Key)
+		}
+	}
+	directories := count - len(row.Metadata)
+	if len(row.Directory) > directories && row.Type == "collection" && row.Key == "" {
+		row.Key = collectionCardPageKey(rowHubID(row.HubIdentifier))
+		row.HubKey = row.Key
+	}
+	row.Directory = row.Directory[:directories]
+	row.Size = count
+	row.More = true
+	return row
+}
+
+type homeHubSelection struct {
+	identifiers   map[string]bool
+	onlyTransient bool
+}
+
+func selectHomeHubs(q url.Values) homeHubSelection {
+	selection := homeHubSelection{onlyTransient: q.Get("onlyTransient") == "1"}
+	if ids := q["identifier"]; len(ids) > 0 {
+		selection.identifiers = make(map[string]bool)
+		for _, value := range ids {
+			for _, id := range strings.Split(value, ",") {
+				selection.identifiers[id] = true
+			}
+		}
+	}
+	return selection
+}
+
+func (s homeHubSelection) keep(id string, aliases ...string) bool {
+	if s.onlyTransient && !transientHomeHub(id) && !slices.ContainsFunc(aliases, transientHomeHub) {
+		return false
+	}
+	if s.identifiers == nil || homeHubSelected(s.identifiers, id) {
+		return true
+	}
+	return slices.ContainsFunc(aliases, func(alias string) bool {
+		return alias != "" && s.identifiers[alias]
+	})
+}
+
+// Transient Plex rows track additions to the library or playback state.
+// Match producer identities so scoped and client-specific projections agree.
+func transientHomeHub(id string) bool {
+	id = rowHubID(id)
+	switch id {
+	case "home.continue", "home.ondeck", movedContinueHubID, "continueWatching", "tv.upnext", "catchup.recentlyaired":
+		return true
+	}
+	kind, _, _ := strings.Cut(producerStem(id), ".")
+	return kind == "recentlyadded" || kind == "inprogress" || kind == "recentlyviewed"
+}
+
+func finalizeHomeHubs(pr *Request, mc *model.MediaContainer, count int, keep func(model.Hub) bool) {
+	if keep != nil {
+		mc.Hub = slices.DeleteFunc(mc.Hub, func(row model.Hub) bool { return !keep(row) })
+	}
+	for i, row := range mc.Hub {
+		mc.Hub[i] = capHubCards(row, count)
+	}
+	if pr.HasPage {
+		total := len(mc.Hub)
+		lo, hi := pr.window(total)
+		mc.TotalSize = model.Ptr(total)
+		mc.Offset = model.Ptr(lo)
+		mc.Hub = mc.Hub[lo:hi]
+	}
+	mc.Size = len(mc.Hub)
+}
+
+// plexSplitContinueTV identifies the official TV apps observed assembling
+// Home from the dedicated Continue Watching deck and the promoted directories.
+func plexSplitContinueTV(pr *Request) bool {
+	switch strings.ToLower(strings.TrimSpace(pr.Product)) {
+	case "plex for android (tv)", "plex for amazon firetv", "plex for fire tv":
+		return true
+	default:
+		return false
+	}
+}
+
+// splitContinueHomeScope recognizes a TV Home directory request. Library
+// requests can name a directory too, but omit the Home projection and pins.
+func splitContinueHomeScope(pr *Request, q url.Values) bool {
+	if !plexSplitContinueTV(pr) {
+		return false
+	}
+	if q.Has("pinnedContentDirectoryID") {
+		return true
+	}
+	if !q.Has("contentDirectoryID") {
+		return false
+	}
+	fields := strings.Split(q.Get("excludeFields"), ",")
+	return metadataOptionOn(q.Get("excludeContinueWatching")) ||
+		q.Get("excludeElements") != "" && slices.Contains(fields, "file") && slices.Contains(fields, "tagline")
+}
+
+func (s *Server) movedHomeContinue(ctx context.Context, pr *Request) bool {
+	if !plexSplitContinueTV(pr) {
+		return false
+	}
+	layout, ok := s.recommender().(frontend.HomeRowPositionReader)
+	return ok && layout.HomeRowPinnedPosition(ctx, pr.User, s.hubContext(pr, 0), "home.continue") > 1
+}
+
+const (
+	movedContinueHubID   = "home.ether.started"
+	movedContinueItemURL = "/hubs/items/" + movedContinueHubID
+)
+
+// Project the reordered row as an ordinary shelf so the TV app can use
+// its position in the Home response. Keep the painted items and watch state.
+func projectMovedContinue(row model.Hub) model.Hub {
+	row.HubIdentifier = movedContinueHubID
+	row.Context = "hub." + movedContinueHubID
+	row.Key = movedContinueItemURL
+	row.Type = "mixed"
+	row.Style = "shelf"
+	return row
+}
+
+// projectMovedHomeRows changes the wire identity after the Designer has
+// placed the original row and before identifier filters run.
+func projectMovedHomeRows(rows []model.Hub, served map[string]frontend.Hub) {
+	for i, row := range rows {
+		if row.HubIdentifier == "home.continue" {
+			rows[i] = projectMovedContinue(row)
+			if hub, ok := served[row.HubIdentifier]; ok {
+				delete(served, row.HubIdentifier)
+				served[movedContinueHubID] = hub
+			}
+			return
+		}
+	}
+}
+
+// A TV can refresh by the previous identifier after the owner moves the row.
+func homeHubSelected(selected map[string]bool, id string) bool {
+	return selected[id] || id == movedContinueHubID && selected["home.continue"]
 }
 
 // homeProgressSpecs selects the two progress rows before the screen batches
@@ -36,6 +241,7 @@ func (s *Server) homeProgressSpecs(ctx context.Context, pr *Request, selected ma
 		}
 	}
 	spec.Items = episodes
+	spec.TitleMessage = rowtext.Label("On Deck")
 	spec.ID, spec.Context, spec.Title, spec.Style, spec.key = "home.ondeck", "hub.home.ondeck", "On Deck", "shelf", "/hubs/home/onDeck"
 	spec.included, spec.noPromoted, spec.plain = false, false, false
 	return []hubSpec{cw, spec}
@@ -126,7 +332,24 @@ func (s *Server) arrangeHomeRows(ctx context.Context, pr *Request, hc frontend.H
 				continue
 			}
 			if index, ok := byID[row.ID]; ok {
-				out = append(out, presentHub(rows[index], row))
+				painted := rows[index]
+				if len(hubs[index].Items) > 0 && len(hubs[index].Items) != len(row.Items) {
+					keys := make(map[string]bool, len(row.Items))
+					for _, title := range row.Items {
+						keys[title.Key.String()] = true
+					}
+					kept, ok := keepHubMetadata(painted, func(item model.Metadata) bool { return keys[item.RatingKey] })
+					if !ok {
+						continue
+					}
+					if painted.TotalSize != nil {
+						kept.TotalSize = model.Ptr(max(kept.Size, *painted.TotalSize-len(painted.Metadata)+kept.Size))
+					}
+					painted = kept
+				}
+				presented := presentHub(painted, row)
+				s.recordPresentedHub(ctx, pr, hc.SectionID, presented)
+				out = append(out, presented)
 			}
 		}
 		return out
@@ -152,8 +375,8 @@ func (s *Server) arrangeHomeRows(ctx context.Context, pr *Request, hc frontend.H
 }
 
 // presentHub draws a painted hub the way its page row asks (Present).
-// Plex hub styles are shelf and hero: Hero is a hero hub, Wide a shelf of
-// landscape art, Standard, Tiles and Track list a shelf. Numbered paints
+// Plex draws Hero as a hero hub, Wide as a shelf with a landscape image
+// hint, and Standard, Tiles and Track list as shelves. Numbered paints
 // Top 10 rank art and Trailer on focus landscape art. The card follows the
 // library. Plex rebuilds items itself, so it applies Hide watched from the
 // viewer's state already painted on each item: no lookup.
@@ -165,11 +388,30 @@ func presentHub(h model.Hub, row frontend.NeutralHomeRow) model.Hub {
 	if p.HideWatched {
 		h = hideWatched(h)
 	}
+	if p.HideEpisodeCount {
+		h.HideEpisodeCount = true
+		h.Metadata = withoutRowEpisodeCounts(h.Metadata)
+		listing := h.Key
+		h.Key = shelfPresentationURL(h.Key, episodeCountShelfParam)
+		if h.HubKey == listing || strings.Contains(h.HubKey, "etherHub=") {
+			h.HubKey = shelfPresentationURL(h.HubKey, episodeCountShelfParam)
+		}
+	}
 	h.PreviewOnFocus = p.Trailer
+	if h.RankedTop10 && !p.Numbered {
+		h.Key = shelfPresentationValue(h.Key, rankedShelfParam, "0")
+		h.HubKey = shelfPresentationValue(h.HubKey, rankedShelfParam, "0")
+	}
 	h.RankedTop10 = p.Numbered
 	h.Library = int64(p.Library)
 	h.Layout = p.Layout
-	if h.Type == "collection" && p.Card == "landscape" {
+	// An inherited landscape card can also appear on a native hero row.
+	// Keep the hero when the owner hasn't picked a different row layout.
+	if p.Card == "landscape" && (h.Layout == frontend.RowStyleStandard || h.Layout == "" && h.Style != "hero") {
+		h.Layout = frontend.RowStyleWide
+	}
+	if h.Type == "collection" && h.Layout == frontend.RowStyleWide {
+		h.Directory = slices.Clone(h.Directory)
 		for n := range h.Directory {
 			if h.Directory[n].Art != "" {
 				h.Directory[n].Thumb = h.Directory[n].Art
@@ -225,54 +467,99 @@ func stableHomeHubs(pr *Request, rows []model.Hub) []model.Hub {
 			}
 			seen[h.HubIdentifier] = true
 		}
-		if h.PreviewOnFocus || h.Layout == frontend.RowStyleWide {
+		if h.Layout == frontend.RowStyleHero && !h.RankedTop10 {
+			if painted, ok := paintHeroItems(h); ok {
+				h = painted
+			} else if len(h.Directory) == 0 || slices.ContainsFunc(h.Directory, func(card model.Directory) bool {
+				return card.Art == "" || card.Thumb == ""
+			}) {
+				h.Style = "shelf"
+			}
+		}
+		if !h.RankedTop10 && (h.PreviewOnFocus || h.Layout == frontend.RowStyleWide) {
 			h.Metadata = append([]model.Metadata(nil), h.Metadata...)
-			landscapeMetadata(h.Metadata)
+			landscapeMetadata(h.Metadata, h.Layout == frontend.RowStyleWide)
 		}
 		if h.RankedTop10 {
-			h.Metadata = append([]model.Metadata(nil), h.Metadata...)
-			h.Metadata = h.Metadata[:min(10, len(h.Metadata))]
-			rankedMetadata(h.Metadata)
+			h = capHubCards(h, frontend.RankedRowSize)
+			h.Metadata = slices.Clone(h.Metadata)
+			wide := h.Layout == frontend.RowStyleHero && strings.EqualFold(h.Style, "hero") && rankedHeroArt(pr) ||
+				h.Layout == frontend.RowStyleWide && rankedCoverArt(pr)
+			if plainRankedArtwork(pr) {
+				h.Style = "shelf"
+			} else if rankedMetadataOffset(pr, h.Metadata, 0, wide) {
+				h.Meta = rankedDisplayImageMeta(pr, h.Metadata, wide)
+				markRankedShelf(&h, wide)
+			}
 			h.Size = len(h.Metadata)
-			h.TotalSize = model.Ptr(h.Size)
-			h.More = false
-			h.Meta = rankedDisplayImageMeta(pr, h.Type)
+			if !h.More {
+				h.TotalSize = model.Ptr(h.Size)
+			}
+		} else if h.Layout == frontend.RowStyleWide {
+			h.Meta = wideDisplayImageMeta(pr, h)
+			if len(h.Metadata) > 0 {
+				markWideShelf(&h)
+			}
 		}
 		out = append(out, h)
 	}
 	return out
 }
 
-// heroReadyItem reports whether a painted title has the artwork iOS needs
-// to draw a Home hero tile: a backdrop and a poster.
-func heroReadyItem(m model.Metadata) bool {
-	art, thumb := strings.TrimSpace(m.Art), strings.TrimSpace(m.Thumb)
+// imageURL selects a usable URL of the requested Plex image type.
+func imageURL(m model.Metadata, kind string) string {
 	for _, img := range m.Image {
-		switch img.Type {
-		case "background":
-			if art == "" {
-				art = strings.TrimSpace(img.URL)
+		if img.Type == kind && strings.TrimSpace(img.URL) != "" {
+			return strings.TrimSpace(img.URL)
+		}
+	}
+	return ""
+}
+
+func backdropURL(m model.Metadata) string {
+	return firstImageURL(m.Art, imageURL(m, "background"), imageURL(m, "coverArt"), m.GrandparentArt)
+}
+
+func heroPosterURL(m model.Metadata) string {
+	if m.Type == "episode" {
+		// An episode thumb is a still. Plex supplies the show's poster separately.
+		return firstImageURL(imageURL(m, "coverPoster"), m.GrandparentThumb, m.ParentThumb)
+	}
+	return firstImageURL(m.Thumb, imageURL(m, "coverPoster"), m.GrandparentThumb, m.ParentThumb)
+}
+
+func firstImageURL(urls ...string) string {
+	for _, url := range urls {
+		if url = strings.TrimSpace(url); url != "" {
+			return url
+		}
+	}
+	return ""
+}
+
+func heroReadyItem(m model.Metadata) bool {
+	return backdropURL(m) != "" && heroPosterURL(m) != ""
+}
+
+// paintHeroItems retains the titles that have a backdrop and a poster and
+// fills legacy art fields when artwork is available only through Image.
+func paintHeroItems(h model.Hub) (model.Hub, bool) {
+	painted, ok := keepHubMetadata(h, heroReadyItem)
+	if ok {
+		for i := range painted.Metadata {
+			m := &painted.Metadata[i]
+			poster := heroPosterURL(*m)
+			m.Art = backdropURL(*m)
+			m.Thumb = firstImageURL(m.Thumb, poster)
+			if imageURL(*m, "background") == "" {
+				m.Image = setCardImage(m.Image, model.Image{Type: "background", URL: m.Art, Alt: m.Title})
 			}
-		case "coverPoster":
-			if thumb == "" {
-				thumb = strings.TrimSpace(img.URL)
+			if imageURL(*m, "coverPoster") == "" {
+				m.Image = setCardImage(m.Image, model.Image{Type: "coverPoster", URL: poster, Alt: m.Title})
 			}
 		}
 	}
-	if art == "" {
-		art = strings.TrimSpace(m.GrandparentArt)
-	}
-	if thumb == "" {
-		thumb = strings.TrimSpace(m.GrandparentThumb)
-	}
-	return art != "" && thumb != ""
-}
-
-// paintHeroItems keeps titles that can fill a hero tile and rewrites Size
-// and HubKey to match. A hub with no such titles is omitted so the client
-// never reserves the slot.
-func paintHeroItems(h model.Hub) (model.Hub, bool) {
-	return keepHubMetadata(h, heroReadyItem)
+	return painted, ok
 }
 
 // keepHubMetadata keeps the titles keep accepts and rewrites Size and HubKey
@@ -294,7 +581,11 @@ func keepHubMetadata(h model.Hub, keep func(model.Metadata) bool) (model.Hub, bo
 	}
 	if len(kept) != len(h.Metadata) {
 		if len(keys) > 0 {
+			_, query, hasQuery := strings.Cut(h.HubKey, "?")
 			h.HubKey = "/library/metadata/" + strings.Join(keys, ",")
+			if hasQuery {
+				h.HubKey += "?" + query
+			}
 		} else {
 			h.HubKey = ""
 		}
@@ -304,14 +595,29 @@ func keepHubMetadata(h model.Hub, keep func(model.Metadata) bool) (model.Hub, bo
 	return h, true
 }
 
-// heroReadyHomeHubs keeps Designer order and membership. If a shelf
-// cannot be drawn as a spotlight with all its cards, use the shelf style.
+// scopedHomeStyle keeps the page's explicit look and the native resume row.
+func scopedHomeStyle(row model.Hub) model.Hub {
+	if row.Layout != "" || !strings.EqualFold(row.Style, "hero") {
+		return row
+	}
+	if row.HubIdentifier != "home.continue" || len(row.Metadata) == 0 || slices.ContainsFunc(row.Metadata, func(item model.Metadata) bool {
+		return !heroReadyItem(item)
+	}) {
+		row.Style = "shelf"
+	}
+	return row
+}
+
+// heroReadyHomeHubs applies Home's default spotlight to rows without an
+// owner-selected layout. Explicit looks have already been painted.
 func heroReadyHomeHubs(rows []model.Hub) []model.Hub {
 	out := make([]model.Hub, 0, len(rows))
 	lead := true
 	for _, h := range rows {
-		if h.Type == "collection" && len(h.Directory) > 0 {
+		if h.Type == "collection" && len(h.Directory) > 0 && h.Layout != frontend.RowStyleHero {
 			h.Style = "shelf"
+		} else if h.Layout != "" || h.RankedTop10 {
+			lead = false
 		} else if lead || strings.EqualFold(h.Style, "hero") {
 			lead = false
 			ready := len(h.Metadata) > 0
@@ -320,7 +626,7 @@ func heroReadyHomeHubs(rows []model.Hub) []model.Hub {
 			}
 			if !ready {
 				h.Style = "shelf"
-			} else if h.Layout == "" || h.Layout == frontend.RowStyleHero {
+			} else {
 				h.Style = "hero"
 			}
 		}
@@ -329,38 +635,94 @@ func heroReadyHomeHubs(rows []model.Hub) []model.Hub {
 	return out
 }
 
-// ownerHeroHubs is the library page pass: an owner Hero row keeps only titles
-// with hero art, and falls back to a shelf when none has it yet.
-func ownerHeroHubs(rows []model.Hub) []model.Hub {
-	for i, h := range rows {
-		if h.Layout != frontend.RowStyleHero {
-			continue
-		}
-		if painted, ok := paintHeroItems(h); ok {
-			rows[i] = painted
-		} else {
-			rows[i].Style = "shelf"
-		}
-	}
-	return rows
-}
-
-// landscapeMetadata paints only response copies, retaining movie/show identities.
-func landscapeMetadata(items []model.Metadata) {
+// landscapeMetadata paints response copies, retaining native item identities.
+func landscapeMetadata(items []model.Metadata, wide bool) {
 	for i := range items {
 		m := &items[i]
-		art := m.Art
-		if art == "" {
-			art = m.GrandparentArt
+		art := backdropURL(*m)
+		if wide && art == "" {
+			art = imageURL(*m, "snapshot")
 		}
 		if art != "" {
 			m.Thumb = art
-			m.Image = append([]model.Image(nil), m.Image...)
-			for n := range m.Image {
-				if m.Image[n].Type == "coverPoster" {
-					m.Image[n].URL = art
-				}
+			if wide {
+				m.Art = art
+			}
+			m.Image = setCardImage(m.Image, model.Image{Type: "coverPoster", URL: art, Alt: m.Title})
+		}
+		if wide && imageURL(*m, "coverArt") == "" {
+			if url := firstImageURL(art, m.Thumb, imageURL(*m, "coverPoster")); url != "" {
+				m.Image = setCardImage(m.Image, model.Image{Type: "coverArt", URL: url, Alt: m.Title})
 			}
 		}
 	}
+}
+
+// setCardImage updates a row-local image without mutating shared artwork.
+func setCardImage(images []model.Image, image model.Image) []model.Image {
+	for i, current := range images {
+		if current.Type == image.Type {
+			out := slices.Clone(images)
+			out[i] = image
+			return out
+		}
+	}
+	return append(slices.Clip(images), image)
+}
+
+// wideDisplayImageMeta tells clients that can read coverArt to allocate a
+// landscape card. The Web/desktop normalization quirk drops coverArt, so
+// those clients keep the artwork fallback in thumb.
+func wideDisplayImageMeta(pr *Request, h model.Hub) *model.Meta {
+	if len(h.Metadata) == 0 || !supportsCoverArtDisplayImage(pr) {
+		return h.Meta
+	}
+	meta := model.Meta{}
+	if h.Meta != nil {
+		meta = *h.Meta
+	}
+	images := []model.DisplayImage{{Type: h.Type, ImageType: "coverArt"}}
+	for _, item := range h.Metadata {
+		image := model.DisplayImage{Type: item.Type, Subtype: item.Subtype, ImageType: "coverArt"}
+		if item.Type != "" && !slices.Contains(images, image) {
+			images = append(images, image)
+		}
+	}
+	for _, image := range meta.DisplayImage {
+		if !slices.ContainsFunc(images, func(wide model.DisplayImage) bool {
+			return wide.Type == image.Type && wide.Subtype == image.Subtype
+		}) {
+			images = append(images, image)
+		}
+	}
+	meta.DisplayImage = images
+	return &meta
+}
+
+// wideShelfParam carries the row's presentation into requests for its
+// items, whose metadata container has no Hub or Layout field.
+const wideShelfParam = "etherWide"
+
+func markWideShelf(h *model.Hub) {
+	h.Key = wideShelfURL(h.Key)
+	h.HubKey = wideShelfURL(h.HubKey)
+}
+
+func wideShelfURL(raw string) string {
+	return shelfPresentationURL(raw, wideShelfParam)
+}
+
+func shelfPresentationURL(raw, param string) string {
+	return shelfPresentationValue(raw, param, "1")
+}
+
+func shelfPresentationValue(raw, param, value string) string {
+	u, err := url.Parse(raw)
+	if err != nil || raw == "" {
+		return raw
+	}
+	q := u.Query()
+	q.Set(param, value)
+	u.RawQuery = q.Encode()
+	return u.String()
 }

@@ -17,7 +17,7 @@ import (
 func TestDeliveredMainMigrationBoundary(t *testing.T) {
 	known := store.KnownMigrations()
 	want := map[string]int{
-		"auth":                   10,
+		"auth":                   13,
 		"auth_sessions":          1,
 		"experience_receipts":    5,
 		"experience_row_views":   3,
@@ -31,9 +31,9 @@ func TestDeliveredMainMigrationBoundary(t *testing.T) {
 		"handle_reservations":    2,
 		"viewer_alerts":          2,
 		"viewer_push":            3,
-		"watchlist_episodes":     1,
+		"watchlist_episodes":     3,
 		"notify_once":            1,
-		"plexwatch":              7,
+		"plexwatch":              8,
 		"state_plexwatch":        6,
 		"watchsend":              2,
 	}

@@ -30,6 +30,9 @@ func TestRouteAuthenticationCoverage(t *testing.T) {
 					continue
 				}
 				path := param.ReplaceAllStringFunc(rt.Pattern, func(m string) string {
+					if m == "{name}" && rt.Pattern == hlsRenditionAlias {
+						return "index.m3u8"
+					}
 					if m == "{name}" {
 						return "stream"
 					}

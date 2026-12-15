@@ -266,6 +266,10 @@ func (c *Client) RegisterServer(ctx context.Context, serverToken string, reg Ser
 // sends PUT /api/servers/{machineIdentifier}/connectivity with its server
 // token and a fresh asyncIdentifier immediately after servers.xml registration.
 func (c *Client) ReportConnectivity(ctx context.Context, serverToken string) (string, error) {
+	return c.reportConnectivity(ctx, serverToken, nil)
+}
+
+func (c *Client) reportConnectivity(ctx context.Context, serverToken string, beforeSend func(string)) (string, error) {
 	if c.id.ClientIdentifier == "" {
 		return "", errors.New("plextv: machine identifier required")
 	}
@@ -276,6 +280,9 @@ func (c *Client) ReportConnectivity(ctx context.Context, serverToken string) (st
 	raw[6] = (raw[6] & 0x0f) | 0x40
 	raw[8] = (raw[8] & 0x3f) | 0x80
 	identifier := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
+	if beforeSend != nil {
+		beforeSend(identifier)
+	}
 	_, err := c.do(ctx, request{method: http.MethodPut, host: c.serversHost(), path: "/api/servers/" + url.PathEscape(c.id.ClientIdentifier) + "/connectivity", query: url.Values{"asyncIdentifier": {identifier}}, token: serverToken, tokenQuery: "X-Plex-Token", accept: "application/json, application/xml;q=0.9"})
 	if err != nil {
 		return "", err
@@ -435,7 +442,7 @@ func (c *Client) FindServer(ctx context.Context, token, machineID string) (*Reso
 		return nil, err
 	}
 	for i := range rs {
-		if strings.EqualFold(rs[i].ClientIdentifier, machineID) {
+		if machineID != "" && strings.EqualFold(rs[i].ClientIdentifier, machineID) && rs[i].ProvidesServer() {
 			return &rs[i], nil
 		}
 	}

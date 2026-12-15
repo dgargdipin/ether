@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -12,6 +13,36 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestDemandReadSurvivesAllDebridReadAheadPause(t *testing.T) {
+	r := newEngineRigWithProvider(t, testBlock, -1, "alldebrid")
+	src, err := r.eng.Open(t.Context(), r.rel.ID, r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	f := src.(*httpSource).f
+	p, _ := f.payload()
+	token := strings.SplitN(strings.TrimPrefix(p.URL, r.media.URL+"/m/"), "?", 2)[0]
+	r.media.mu.Lock()
+	r.media.status[token] = http.StatusNoContent
+	r.media.mu.Unlock()
+	flight, _ := f.startRun(t.Context(), 0, 1, fetchReadAhead, false)
+	<-flight.done
+	if !errors.Is(flight.err, ErrRateLimited) {
+		t.Fatalf("read-ahead error = %v, want rate limit", flight.err)
+	}
+	r.media.mu.Lock()
+	delete(r.media.status, token)
+	r.media.mu.Unlock()
+
+	got := make([]byte, 256)
+	n, err := src.ReadAt(got, 0)
+	if err != nil || n != len(got) || !bytes.Equal(got, r.media.data[:len(got)]) {
+		t.Fatalf("demand read after read-ahead pause: n=%d err=%v", n, err)
+	}
+}
 
 func TestCDNRateLimitFailsFastAndSharesRetryAfterAcrossFiles(t *testing.T) {
 	r := newEngineRig(t, 1<<20, -1)
@@ -125,7 +156,7 @@ func TestCDNRateLimitSkipsProviderForReplacement(t *testing.T) {
 			h := newHarness(t, 1<<20, "torbox", "realdebrid")
 			h.cacheEverywhere(testHash)
 			clock := &testClock{t: time.Now().UTC().Truncate(time.Second)}
-			e := NewEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: -1, BlockSize: testBlock})
+			e := newFixtureEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: -1, BlockSize: testBlock})
 			defer e.Close()
 			e.now = clock.now
 			var calls atomic.Int64
@@ -181,5 +212,15 @@ func TestCDNRateLimitSkipsProviderForReplacement(t *testing.T) {
 			clock.add(time.Second)
 			acquire("after-cooldown", "torbox-0")
 		})
+	}
+}
+
+func TestMediaPauseCapsRetryAfter(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	e := &Engine{now: func() time.Time { return now }}
+	err := e.pauseMedia("fixture", "", http.StatusTooManyRequests, 36*time.Hour)
+	var paused *mediaPauseError
+	if !errors.As(err, &paused) || !paused.until.Equal(now.Add(mediaPauseLimit)) {
+		t.Fatalf("unexpected media pause: %v", err)
 	}
 }

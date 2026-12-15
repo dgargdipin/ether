@@ -30,7 +30,7 @@ func TestKnownEdgesSurviveRestartWithoutSuccessfulPlayback(t *testing.T) {
 	h.svc.savePayload(context.Background(), witness)
 	restarted := NewService(h.svc.Config(), h.svc.opts)
 	restarted.entryByID(pl.Provider).p = fixtureTorBox("http://api.invalid")
-	e := NewEngine(restarted, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(restarted, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	src, err := e.Open(context.Background(), "known-edge", raw)
 	if err != nil {
@@ -94,7 +94,7 @@ func TestReplayStalledCandidateDoesNotStarveNext(t *testing.T) {
 	live := newMediaServer(t, 4<<20)
 	live.issue(pl.URL[strings.LastIndex(pl.URL, "/")+1:])
 	h.svc.entryByID(pl.Provider).p = fixtureTorBox("http://api.invalid")
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	e.recent.record(pl.Provider, urlHost(stalled.URL), e.now())
 	e.recent.record(pl.Provider, urlHost(live.URL), e.now().Add(-time.Minute))

@@ -1,3 +1,4 @@
+import { pollPlexLink } from "./plex-link";
 import { t } from "../../i18n";
 import { formatDateTime } from "../../lib/format";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type FormEvent } from "react";
@@ -72,6 +73,8 @@ export default function SignInMethods({
   const [devices, setDevices] = useState<Device[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [username, setUsername] = useState("");
+  const [hasPassword, setHasPassword] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
   const [password, setPassword] = useState("");
   const [invite, setInvite] = useState("");
   const [error, setError] = useState("");
@@ -104,10 +107,11 @@ export default function SignInMethods({
   );
   const load = useCallback(async () => {
     const [a, b] = await Promise.all([
-      call<{ identities: Method[] }>("/identities"),
+      call<{ identities: Method[]; hasPassword?: boolean }>("/identities"),
       call<{ devices: Device[] }>("/devices"),
     ]);
     setMethods(a.identities ?? []);
+    setHasPassword(a.hasPassword ?? false);
     setDevices(b.devices ?? []);
   }, [call]);
   useEffect(() => {
@@ -134,7 +138,12 @@ export default function SignInMethods({
     setError("");
     setMessage("");
     try {
-      await call("/password", { username: localName || username.trim(), password });
+      await call("/password", {
+        username: localName || username.trim(),
+        password,
+        ...(hasPassword ? { currentPassword } : {}),
+      });
+      setCurrentPassword("");
       setPassword("");
       setMessage(t("Password saved."));
       await load();
@@ -173,9 +182,7 @@ export default function SignInMethods({
       while (!cancelled.current && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 2000));
         if (cancelled.current) return;
-        const result = await call<{ done: boolean }>(
-          `/link/plex/${encodeURIComponent(pin.handle)}`,
-        );
+        const result = await pollPlexLink(call, pin.handle);
         if (result.done) {
           await load();
           setMessage(t("Plex account linked."));
@@ -274,11 +281,7 @@ export default function SignInMethods({
           )
         ) : (
           <div className="px-5 py-6">
-            <EmptyState
-              icon={<KeyRound />}
-              title={t("No sign-in method yet")}
-              description={t("Add a username and password, or link Plex.")}
-            />
+            <EmptyState icon={<KeyRound />} title={t("No sign-in method yet")} />
           </div>
         )}
       </SettingsSection>
@@ -297,12 +300,15 @@ export default function SignInMethods({
                   )
             }
             footer={
-              <Button type="submit" disabled={busy || passwordTooShort}>
-                {t("Set or reset password")}
+              <Button
+                type="submit"
+                disabled={!loaded || busy || passwordTooShort || (hasPassword && !currentPassword)}
+              >
+                {hasPassword ? t("Change password") : t("Set password")}
               </Button>
             }
           >
-            <SettingsRow stacked title={t("Username")}>
+            <SettingsRow setting="me-account-username" stacked title={t("Username")}>
               <Input
                 id={`${base}-username`}
                 aria-label={t("Username")}
@@ -313,7 +319,24 @@ export default function SignInMethods({
                 required
               />
             </SettingsRow>
+            {hasPassword ? (
+              <SettingsRow
+                setting="me-account-current-password"
+                stacked
+                title={t("Current password")}
+              >
+                <PasswordInput
+                  id={`${base}-current-password`}
+                  aria-label={t("Current password")}
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.currentTarget.value)}
+                  autoComplete="current-password"
+                  required
+                />
+              </SettingsRow>
+            ) : null}
             <SettingsRow
+              setting="me-account-new-password"
               stacked
               title={t("New password")}
               description={t("Use at least 12 characters.")}
@@ -340,7 +363,7 @@ export default function SignInMethods({
       {showInvite ? (
         <SettingsSection
           title={t("Invite")}
-          description={t("Send a link so someone can create their own viewer account.")}
+
           footer={
             <Button
               variant="outline"
@@ -362,10 +385,7 @@ export default function SignInMethods({
         </SettingsSection>
       ) : null}
       {beforeDevices}
-      <SettingsSection
-        title={t("Devices")}
-        description={t("Phones, TVs and browsers that stay signed in.")}
-      >
+      <SettingsSection title={t("Devices")}>
         {!loaded ? (
           <div className="px-5 py-4">
             <LoadingRows rows={2} />

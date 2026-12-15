@@ -25,7 +25,8 @@ export function createMaintenance(hostedHealth = false) {
     id: i + 1,
     channel: "ch-discord",
     created: Math.floor((now - i * 3.7 * 3_600_000) / 1000),
-    status: i === 3 ? "failed: timeout" : "sent",
+    status: i === 3 ? "failed: timeout" : i === 4 ? "failed" : "sent",
+    ...(i === 4 ? { error: "Invalid notification data" } : {}),
   }));
   let newsletter = {
     enabled: true,

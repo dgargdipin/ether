@@ -4,7 +4,6 @@ import {
   Bot,
   FileCode2,
   FileJson,
-  FolderOpen,
   LayoutTemplate,
   ListOrdered,
   PanelLeftClose,
@@ -13,10 +12,13 @@ import {
   Play,
   type LucideIcon,
 } from "lucide-react";
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
+import { Workspace } from "../../components/workspace";
 import { t } from "../../i18n";
 import { apiFetch, errorMessage } from "../../lib/api";
 import { Reference } from "./CodeStudio";
+import { DraftsMenu } from "./DraftsMenu";
+import { StudioClose, StudioNotice } from "./StudioDismiss";
 import { PaneResizer, useStudioPanes } from "./code/panes";
 import type { StudioProject, StudioProjectSummary } from "./studio-types";
 
@@ -35,12 +37,6 @@ const STARTERS: { id: string; icon: LucideIcon; title: () => string; about: () =
     icon: LayoutTemplate,
     title: () => t("Home rows"),
     about: () => t("A list of titles for Collections and Home rows."),
-  },
-  {
-    id: "local_files",
-    icon: FolderOpen,
-    title: () => t("Local files"),
-    about: () => t("Files from folders you pick, attached to catalogue titles."),
   },
   {
     id: "notification",
@@ -74,23 +70,28 @@ const ENTRY = "src/plugin.ts";
  * Code view with no draft open: the editor straight away. Pick a starter,
  * read and change its code, and the first save turns it into a draft.
  */
-export function CodeHome({ onOpenProject }: { onOpenProject: (id: string) => void }) {
+export function CodeHome({
+  leading,
+  modeSwitch,
+  onOpenProject,
+}: {
+  leading: ReactNode;
+  modeSwitch: ReactNode;
+  onOpenProject: (id: string) => void;
+}) {
   const [drafts, setDrafts] = useState<StudioProjectSummary[]>([]);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [starter, setStarter] = useState(STARTERS[0]!.id);
   const [file, setFile] = useState(ENTRY);
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
   const panes = useStudioPanes();
   const [error, setError] = useState("");
 
   useEffect(() => {
     apiFetch<{ projects: StudioProjectSummary[] }>("/plugins/studio/projects")
-      .then((r) =>
-        setDrafts(
-          [...r.projects].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)),
-        ),
-      )
+      .then((r) => setDrafts(r.projects))
       .catch((e) => setError(errorMessage(e)));
     apiFetch<{ templates: Template[] }>("/plugins/studio/templates")
       .then((r) => setTemplates(r.templates))
@@ -103,11 +104,12 @@ export function CodeHome({ onOpenProject }: { onOpenProject: (id: string) => voi
   );
   const current = edits[file] ?? tpl?.files[file] ?? "";
   const meta = STARTERS.find((s) => s.id === starter)!;
+  const canLeaveStarter = () =>
+    !Object.keys(edits).length || window.confirm(t("Discard your changes to this starter?"));
 
   const pick = (id: string) => {
     if (id === starter) return;
-    if (Object.keys(edits).length && !window.confirm(t("Discard your changes to this starter?")))
-      return;
+    if (!canLeaveStarter()) return;
     setStarter(id);
     setEdits({});
     setFile(ENTRY);
@@ -115,7 +117,7 @@ export function CodeHome({ onOpenProject }: { onOpenProject: (id: string) => voi
 
   // The first save makes the draft: the starter, plus whatever was typed.
   const save = async () => {
-    if (!tpl || busy) return;
+    if (!tpl || busy || discarding) return;
     setBusy(true);
     setError("");
     try {
@@ -147,34 +149,28 @@ export function CodeHome({ onOpenProject }: { onOpenProject: (id: string) => voi
   });
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {drafts.length > 0 ? (
-        <section
-          aria-label={t("Saved drafts")}
-          className="shrink-0 border-b border-border px-4 py-3"
-        >
-          <h2 className="mb-2 text-sm font-semibold">{t("Saved drafts")}</h2>
-          <div className="flex max-h-28 flex-wrap gap-2 overflow-y-auto">
-            {drafts.map((draft) => (
-              <Button
-                key={draft.id}
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  if (
-                    Object.keys(edits).length &&
-                    !window.confirm(t("Discard your changes to this starter?"))
-                  )
-                    return;
-                  onOpenProject(draft.id);
-                }}
-              >
-                {draft.name}
-              </Button>
-            ))}
-          </div>
-        </section>
-      ) : null}
+    <Workspace
+      leading={leading}
+      title={t("Studio")}
+      actions={
+        <div className="flex items-center gap-2">
+          <DraftsMenu
+            drafts={drafts}
+            disabled={busy}
+            onOpen={(id) => {
+              if (!canLeaveStarter()) return false;
+              onOpenProject(id);
+              return true;
+            }}
+            onDiscarded={(ids) =>
+              setDrafts((list) => list.filter((draft) => !ids.includes(draft.id)))
+            }
+            onDiscarding={setDiscarding}
+          />
+          {modeSwitch}
+        </div>
+      }
+    >
       <div ref={panes.grid} className={panes.className} style={panes.style}>
         <aside
           aria-label={t("Start from")}
@@ -302,7 +298,12 @@ export function CodeHome({ onOpenProject }: { onOpenProject: (id: string) => voi
             <span className="ml-auto text-xs text-fg-muted">
               {t("Starter code. Saving makes it your draft.")}
             </span>
-            <Button size="sm" disabled={busy || !tpl} onClick={() => void save()}>
+            {panes.toolsHidden ? (
+              <Button size="sm" variant="outline" onClick={() => panes.setToolsHidden(false)}>
+                {t("Tools")}
+              </Button>
+            ) : null}
+            <Button size="sm" disabled={busy || discarding || !tpl} onClick={() => void save()}>
               <Play size={13} /> {busy ? t("Creating…") : t("Save and run")}
             </Button>
           </div>
@@ -327,15 +328,21 @@ export function CodeHome({ onOpenProject }: { onOpenProject: (id: string) => voi
             <span>⌘S {t("saves, compiles and refreshes the preview")}</span>
           </div>
           {error ? (
-            <p role="alert" className="border-t border-border px-3 py-2 text-xs text-danger">
+            <StudioNotice
+              className="border-t border-border px-3 py-1.5"
+              onDismiss={() => setError("")}
+            >
               {error}
-            </p>
+            </StudioNotice>
           ) : null}
         </section>
 
         <section
           aria-label={t("Tools")}
-          className="relative flex min-h-0 flex-col border-t border-border lg:border-l lg:border-t-0"
+          className={cn(
+            "relative flex min-h-0 flex-col border-t border-border lg:border-l lg:border-t-0",
+            panes.toolsHidden && "hidden",
+          )}
         >
           <PaneResizer
             side="left"
@@ -350,15 +357,16 @@ export function CodeHome({ onOpenProject }: { onOpenProject: (id: string) => voi
               <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
                 <meta.icon size={18} aria-hidden />
               </span>
-              <div>
+              <div className="min-w-0 flex-1">
                 <h2 className="text-sm font-semibold text-fg">{meta.title()}</h2>
                 <p className="text-sm text-fg-muted">{meta.about()}</p>
               </div>
+              <StudioClose onClick={() => panes.setToolsHidden(true)} />
             </div>
             <Reference template={starter} />
           </div>
         </section>
       </div>
-    </div>
+    </Workspace>
   );
 }

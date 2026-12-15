@@ -2,11 +2,14 @@ package vault
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -15,6 +18,195 @@ import (
 )
 
 const fixture = `<nzb><file subject="Movie.2020.mkv" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">aa@a</segment><segment bytes="510" number="2">bb@b</segment><segment bytes="510" number="2">fill@c</segment></segments></file></nzb>`
+
+func TestQuotaEvictsNeverReplayedNZBBeforeReplayedTorrent(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	lib, err := Open(ctx, Options{
+		Dir: t.TempDir(), DB: db,
+		PinnedReleases: func(context.Context, *sql.Tx) ([]core.Release, error) {
+			return []core.Release{{ID: "pinned"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(req PutRequest) Key {
+		t.Helper()
+		k, err := lib.Put(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	torrent := put(PutRequest{Torrent: &Torrent{InfoHash: "0123456789abcdef0123456789abcdef01234567"}})
+	if err := lib.Touch(ctx, torrent, true); err != nil {
+		t.Fatal(err)
+	}
+	pinned := put(PutRequest{
+		NZB:     []byte(strings.Replace(fixture, "aa@a", "pinned@a", 1)),
+		Release: core.Release{ID: "pinned", IndexerID: "indexer"},
+	})
+	unplayed := put(PutRequest{
+		NZB: []byte(fixture), Release: core.Release{ID: "unplayed", IndexerID: "indexer"},
+	})
+	var limit int64
+	if err := db.QueryRowContext(ctx, `SELECT sum(len) FROM vault_releases WHERE key IN (?,?)`, torrent, pinned).Scan(&limit); err != nil {
+		t.Fatal(err)
+	}
+	implementation := lib.(*library)
+	implementation.SetCapBytes(limit)
+	if err := implementation.write(ctx, func(tx *sql.Tx) error { return implementation.evict(ctx, tx) }); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := lib.Get(ctx, unplayed); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unplayed NZB: got %v, want ErrNotFound", err)
+	}
+	if key, found, err := lib.ByAlias(ctx, "indexer", "unplayed"); err != nil || found || key != "" {
+		t.Fatalf("evicted alias still resolves: key=%q found=%v err=%v", key, found, err)
+	}
+	for _, k := range []Key{torrent, pinned} {
+		if _, err := lib.Get(ctx, k); err != nil {
+			t.Fatalf("retained release %s: %v", k, err)
+		}
+	}
+	if stats, err := lib.Stats(ctx); err != nil || stats.Bytes != limit || stats.Releases != 2 {
+		t.Fatalf("stats after eviction: %+v, %v", stats, err)
+	}
+}
+
+func TestQuotaDoesNotEvictJustStoredOrLayoutUpdatedRecord(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	lib, err := Open(ctx, Options{Dir: t.TempDir(), DB: db, CapBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, err := lib.Put(ctx, PutRequest{
+		NZB:     []byte(fixture),
+		Release: core.Release{ID: "first", IndexerID: "indexer"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.Entry(ctx, k1); err != nil {
+		t.Fatalf("Put self-evicted just-stored record: %v", err)
+	}
+	if _, err := lib.Get(ctx, k1); err != nil {
+		t.Fatalf("Get just-stored record: %v", err)
+	}
+	if err := lib.SetLayout(ctx, k1, Layout{
+		Members:       []Member{{Name: "Movie.2020.mkv", Size: 1022}},
+		FirstArticles: map[int][]byte{0: []byte("header-bytes")},
+	}); err != nil {
+		t.Fatalf("SetLayout: %v", err)
+	}
+	rec, err := lib.Get(ctx, k1)
+	if err != nil {
+		t.Fatalf("SetLayout self-evicted record: %v", err)
+	}
+	if rec.Layout == nil || len(rec.Layout.Members) != 1 {
+		t.Fatalf("layout lost after SetLayout: %+v", rec.Layout)
+	}
+
+	k2, err := lib.Put(ctx, PutRequest{
+		NZB:     []byte(strings.Replace(fixture, "aa@a", "second@a", 1)),
+		Release: core.Release{ID: "second", IndexerID: "indexer"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.Get(ctx, k1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("older idle record should be evicted by second Put: got %v, want ErrNotFound", err)
+	}
+	if _, err := lib.Get(ctx, k2); err != nil {
+		t.Fatalf("second Put self-evicted its own record: %v", err)
+	}
+}
+
+func TestQuotaRespectsInFlightHold(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	lib, err := Open(ctx, Options{Dir: t.TempDir(), DB: db, CapBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, err := lib.Put(ctx, PutRequest{
+		NZB:     []byte(fixture),
+		Release: core.Release{ID: "in-flight-rel", IndexerID: "indexer"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := Hold(lib, "in-flight-rel")
+	k2, err := lib.Put(ctx, PutRequest{
+		NZB:     []byte(strings.Replace(fixture, "aa@a", "other@a", 1)),
+		Release: core.Release{ID: "other-rel", IndexerID: "indexer"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.Get(ctx, k1); err != nil {
+		t.Fatalf("held in-flight NZB was evicted: %v", err)
+	}
+	if _, err := lib.Get(ctx, k2); err != nil {
+		t.Fatalf("newly stored NZB was evicted: %v", err)
+	}
+	release()
+	release() // idempotent
+
+	k3, err := lib.Put(ctx, PutRequest{
+		NZB:     []byte(strings.Replace(fixture, "aa@a", "third@a", 1)),
+		Release: core.Release{ID: "third-rel", IndexerID: "indexer"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.Get(ctx, k1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("released NZB should now be evicted: got %v, want ErrNotFound", err)
+	}
+	if _, err := lib.Get(ctx, k3); err != nil {
+		t.Fatalf("third Put self-evicted: %v", err)
+	}
+}
+
+func TestQuotaResurrectedRecordRefreshesLastUsed(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	now := time.Unix(1_700_000_000, 0)
+	lib, err := Open(ctx, Options{
+		Dir: t.TempDir(), DB: db, CapBytes: 1,
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, err := lib.Put(ctx, PutRequest{NZB: []byte(fixture), Release: core.Release{ID: "r1", IndexerID: "idx"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour)
+	if _, err := lib.Put(ctx, PutRequest{
+		NZB:     []byte(strings.Replace(fixture, "aa@a", "r2@a", 1)),
+		Release: core.Release{ID: "r2", IndexerID: "idx"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// k1 was evicted; re-putting it later must refresh last_used so it is not
+	// treated as older than records added after its original timestamp.
+	now = now.Add(2 * time.Hour)
+	if _, err := lib.Put(ctx, PutRequest{NZB: []byte(fixture), Release: core.Release{ID: "r1", IndexerID: "idx"}}); err != nil {
+		t.Fatal(err)
+	}
+	var lastUsed int64
+	if err := db.QueryRowContext(ctx, `SELECT last_used FROM vault_releases WHERE key=?`, k1).Scan(&lastUsed); err != nil {
+		t.Fatal(err)
+	}
+	if lastUsed != now.Unix() {
+		t.Fatalf("resurrected record last_used=%d, want %d", lastUsed, now.Unix())
+	}
+}
 
 func TestPackRecovery(t *testing.T) {
 	ctx := context.Background()

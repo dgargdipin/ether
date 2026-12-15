@@ -89,15 +89,11 @@ func (s *Service) Handler() http.Handler {
 		var q struct {
 			Settings
 			SharedDir *string `json:"sharedDir"` // absent: unchanged
+			SkipVault *bool   `json:"skipVault"` // absent: unchanged
 		}
 		e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&q)
 		if e == nil {
-			if q.SharedDir != nil {
-				q.Settings.SharedDir = *q.SharedDir
-			} else if cur, ce := s.Settings(r.Context()); ce == nil {
-				q.Settings.SharedDir = cur.SharedDir
-			}
-			e = s.Configure(r.Context(), q.Settings)
+			e = s.configure(r.Context(), q.Settings, q.SharedDir, q.SkipVault)
 		}
 		reply(w, map[string]bool{"ok": e == nil}, e)
 	})
@@ -179,14 +175,26 @@ func (s *Service) Handler() http.Handler {
 		if _, ok := restoreAccess(w, r); !ok {
 			return
 		}
-		report, e := ReadReport(dataDir)
+		record, e := readReportRecord(dataDir)
 		if e != nil {
-			fail(w, http.StatusInternalServerError, "report", e.Error())
+			fail(w, http.StatusInternalServerError, "report", "Ether couldn't read the restore report")
 			return
 		}
-		out := map[string]any{"oneClick": s.OneClick(), "report": report}
-		if p, _ := ReadPending(dataDir); p != nil {
+		out := map[string]any{"oneClick": s.OneClick(), "report": nil, "undoable": false}
+		if record != nil {
+			out["report"] = &record.Report
+		}
+		p, err := ReadPending(dataDir)
+		if err != nil {
+			out["pendingUnreadable"] = true
+		} else if p != nil {
 			out["pending"] = p
+		}
+		if err == nil && (p == nil || p.Rollback == "") {
+			if undo, err := record.undoRequest(dataDir); err == nil {
+				out["undoable"] = true
+				out["undoRestoredAt"] = undo.BackupCreated
+			}
 		}
 		reply(w, out, nil)
 	})

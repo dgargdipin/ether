@@ -75,7 +75,7 @@ func compileSmartViewTab(t *testing.T, ctx context.Context, s *Service, libID co
 }
 
 func TestSmartViewViewerFiltersHistoryPaginationAndIsolation(t *testing.T) {
-	s, db := openTestService(t, Options{})
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 	setupViewerStateTables(t, db)
 	ctx := context.Background()
 

@@ -62,14 +62,14 @@ func (r *Runtime) CurrentCoordinator(ctx context.Context, id string) (Coordinato
 
 const coordinationLease = 2 * time.Second
 
-func (r *Runtime) initializeCoordinator(ctx context.Context, route Route) error {
+func (r *Runtime) initializeCoordinator(ctx context.Context, tx *sql.Tx, route Route) error {
 	if !r.clockReady() {
 		return ErrDenied
 	}
 	if route.Fence.Generation <= 0 {
 		return nil
 	}
-	_, err := r.o.DB.ExecContext(ctx, `INSERT INTO clusterplayback_coordinators(session,generation,node,boot,epoch,deadline) VALUES(?,?,?,?,1,?) ON CONFLICT(session) DO UPDATE SET generation=excluded.generation,node=excluded.node,boot=excluded.boot,epoch=clusterplayback_coordinators.epoch+1,deadline=excluded.deadline WHERE clusterplayback_coordinators.generation<excluded.generation`, route.Fence.Session, route.Fence.Generation, route.Fence.Controller.ID, route.Fence.Controller.Boot, time.Now().Add(coordinationLease+2*r.o.ClockSkew).UnixMilli())
+	_, err := tx.ExecContext(ctx, `INSERT INTO clusterplayback_coordinators(session,generation,node,boot,epoch,deadline) VALUES(?,?,?,?,1,?) ON CONFLICT(session) DO UPDATE SET generation=excluded.generation,node=excluded.node,boot=excluded.boot,epoch=clusterplayback_coordinators.epoch+1,deadline=excluded.deadline WHERE clusterplayback_coordinators.generation<excluded.generation`, route.Fence.Session, route.Fence.Generation, route.Fence.Controller.ID, route.Fence.Controller.Boot, time.Now().Add(coordinationLease+2*r.o.ClockSkew).UnixMilli())
 	return err
 }
 
@@ -78,95 +78,65 @@ func (r *Runtime) ownsCoordination(ctx context.Context, id string) bool {
 	return err == nil && c.Identity == r.o.Self && c.Deadline.After(time.Now().Add(r.o.ClockSkew))
 }
 
-// MaintainCoordination uses a SQL compare-and-swap. A paused old owner cannot
-// renew after takeover. Expiry transfers only coordination, never execution.
-// It performs only membership and SQL work. Call it independently of Tick:
-// source RPCs, encoder probes and adoption must never delay lease renewal.
+// MaintainCoordination performs only membership and SQL work. Source RPCs
+// and adoption run on Tick and cannot hold the renewal lock.
 func (r *Runtime) MaintainCoordination(ctx context.Context) error {
-	if !r.clockReady() || !r.o.Roles.Has(config.RoleServer) || r.o.Eligible(ctx, r.o.Self, config.RoleServer) != nil {
+	return r.maintainCoordination(ctx, 0)
+}
+
+func (r *Runtime) maintainCoordination(ctx context.Context, maxPages int) error {
+	if !r.clockReady() || !r.o.Roles.Has(config.RoleServer) || r.o.Eligible(ctx, r.o.Self, config.RoleServer) != nil || !r.coordinationSweep.TryLock() {
 		return nil
 	}
-	rows, err := r.o.DB.QueryContext(ctx, `SELECT c.session FROM clusterplayback_coordinators c JOIN placement_sessions p ON p.session=c.session AND p.generation=c.generation WHERE p.retired=0 OR EXISTS (SELECT 1 FROM placement_displaced d WHERE d.session=c.session) ORDER BY c.session LIMIT 4096`)
-	if err != nil {
-		return err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
+	defer r.coordinationSweep.Unlock()
+	return r.sweepPlacements(ctx, maintainLease, &r.leaseCursor, maxPages, func(page []maintenanceCandidate, now time.Time) error {
 		if !r.clockReady() {
 			return ErrDenied
 		}
-		c, e := r.CurrentCoordinator(ctx, id)
-		if e != nil {
-			continue
+		var renewals, takeovers []maintenanceCandidate
+		for _, candidate := range page {
+			switch {
+			case !candidate.coordinatorPresent:
+				if err := r.repairCoordinator(ctx, candidate, now); err != nil {
+					return err
+				}
+			case candidate.deadline > now.Add(r.o.ClockSkew).UnixMilli():
+				renewals = append(renewals, candidate)
+			default:
+				takeovers = append(takeovers, candidate)
+			}
 		}
-		now := time.Now()
-		if c.Identity == r.o.Self && c.Deadline.After(now.Add(r.o.ClockSkew)) {
-			// Once a lease has expired even its former owner must win a new epoch.
-			_, e = r.o.DB.ExecContext(ctx, `UPDATE clusterplayback_coordinators SET deadline=? WHERE session=? AND node=? AND boot=? AND epoch=? AND deadline>?`, now.Add(coordinationLease+2*r.o.ClockSkew).UnixMilli(), id, r.o.Self.NodeID, r.o.Self.Boot, c.Epoch, now.Add(r.o.ClockSkew).UnixMilli())
-		} else if c.Deadline.Before(now.Add(-r.o.ClockSkew)) {
-			_, e = r.o.DB.ExecContext(ctx, `UPDATE clusterplayback_coordinators SET node=?,boot=?,epoch=epoch+1,deadline=? WHERE session=? AND epoch=? AND deadline<?`, r.o.Self.NodeID, r.o.Self.Boot, now.Add(coordinationLease+2*r.o.ClockSkew).UnixMilli(), id, c.Epoch, now.Add(-r.o.ClockSkew).UnixMilli())
+		if err := r.updateCoordination(ctx, renewLease, renewals, now); err != nil {
+			return err
 		}
-		if e != nil {
-			return e
-		}
-	}
-	return nil
+		return r.updateCoordination(ctx, takeOverLease, takeovers, now)
+	})
 }
 
 func (r *Runtime) maintainCoordinators(ctx context.Context) error {
 	if !r.clockReady() || !r.o.Roles.Has(config.RoleServer) || r.o.Eligible(ctx, r.o.Self, config.RoleServer) != nil {
 		return nil
 	}
-	if err := r.MaintainCoordination(ctx); err != nil {
+	if err := r.maintainCoordination(ctx, 1); err != nil {
 		return err
 	}
-	rows, err := r.o.DB.QueryContext(ctx, `SELECT session FROM clusterplayback_coordinators WHERE node=? AND boot=? ORDER BY session LIMIT 4096`, r.o.Self.NodeID, r.o.Self.Boot)
-	if err != nil {
-		return err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		c, e := r.CurrentCoordinator(ctx, id)
-		if e != nil || c.Identity != r.o.Self || !r.ownsCoordination(ctx, id) {
-			continue
-		}
-		r.mu.Lock()
-		x := r.executions[id]
-		needs := x == nil || x.epoch != c.Epoch
-		r.mu.Unlock()
-		if needs {
-			if e = r.attachExecution(ctx, id); e != nil {
-				continue
+	return r.sweepPlacements(ctx, attachOwner, &r.attachmentCursor, 1, func(page []maintenanceCandidate, _ time.Time) error {
+		for _, candidate := range page {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
+			id := candidate.fence.Session
+			r.mu.Lock()
+			x := r.executions[id]
+			needs := x == nil || x.epoch != candidate.epoch
+			r.mu.Unlock()
+			if needs {
+				_ = r.attachExecution(ctx, candidate)
+			}
+			r.attachmentCursor = candidate.key()
 		}
-	}
-	return nil
+		return ctx.Err()
+	})
 }
 
 const coordinatorEpochHeader = "X-Ether-Coordinator-Epoch"

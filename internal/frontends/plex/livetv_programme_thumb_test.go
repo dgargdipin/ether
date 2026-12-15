@@ -45,7 +45,7 @@ func TestLiveProgrammeMetadataGrandparentUsesShowKey(t *testing.T) {
 			Art:     "/show-backdrop.jpg",
 		},
 	}
-	md := s.liveProgrammeMetadata(frontend.LiveTVChannel{}, p, false)
+	md := s.liveProgrammeMetadata(frontend.LiveTVChannel{}, p, false, "")
 	if !strings.HasPrefix(md.GrandparentThumb, "/library/metadata/"+showKey.String()+"/thumb/") {
 		t.Fatalf("GrandparentThumb did not use the show's key: %q", md.GrandparentThumb)
 	}
@@ -72,7 +72,7 @@ func TestLiveProgrammeMetadataGrandparentFallsBackToEpisodeKey(t *testing.T) {
 			Thumb: "/episode-still.jpg",
 		},
 	}
-	md := s.liveProgrammeMetadata(frontend.LiveTVChannel{}, p, false)
+	md := s.liveProgrammeMetadata(frontend.LiveTVChannel{}, p, false, "")
 	if !strings.HasPrefix(md.GrandparentThumb, "/library/metadata/"+episodeKey.String()+"/thumb/") {
 		t.Fatalf("GrandparentThumb did not fall back to the episode key: %q", md.GrandparentThumb)
 	}

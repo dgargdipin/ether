@@ -139,3 +139,50 @@ func TestPlaylistHeaderAttributesRefresh(t *testing.T) {
 		t.Fatal("header injection accepted")
 	}
 }
+
+func TestPlaylistHeaderRefreshPreservesOwnerEdits(t *testing.T) {
+	ctx := context.Background()
+	s := testService(t, Options{})
+	src := Source{ID: "headers", Name: "Playlist"}
+	refresh := func(attributes string) {
+		t.Helper()
+		src.Playlist = "#EXTM3U\n#EXTINF:-1 tvg-id=\"one\" " + attributes + ",One\nhttps://example.invalid/media\n"
+		if _, err := s.ImportSource(ctx, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh(`user-agent="First/1" referrer="https://example.invalid/first"`)
+	channels, err := s.Channels(ctx)
+	if err != nil || len(channels) != 1 {
+		t.Fatalf("channels=%d err=%v", len(channels), err)
+	}
+	channel, err := s.Channel(ctx, channels[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel.StreamSources[0].Headers["User-Agent"] = "Owner/1"
+	if _, err := s.SaveChannel(ctx, channel); err != nil {
+		t.Fatal(err)
+	}
+	refresh(`user-agent="Second/1" referrer="https://example.invalid/second"`)
+	saved, err := s.Channel(ctx, channel.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := saved.StreamSources[0].Headers
+	if header["User-Agent"] != "Owner/1" || header["Referer"] != "https://example.invalid/second" {
+		t.Fatalf("refreshed headers=%v", header)
+	}
+	delete(header, "User-Agent")
+	if _, err := s.SaveChannel(ctx, saved); err != nil {
+		t.Fatal(err)
+	}
+	refresh(`user-agent="Third/1"`)
+	saved, err = s.Channel(ctx, channel.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header = saved.StreamSources[0].Headers; len(header) != 0 {
+		t.Fatalf("removed headers were restored: %v", header)
+	}
+}

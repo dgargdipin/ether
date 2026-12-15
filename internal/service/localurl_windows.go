@@ -5,9 +5,7 @@ package service
 import (
 	"crypto/sha256"
 	"fmt"
-	"net/url"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -25,13 +23,43 @@ func localURLKey(dataDir string) (string, error) {
 	return fmt.Sprintf(`SOFTWARE\Ether\LocalEndpoints\%x`, digest), nil
 }
 
-// PublishLocalURL records the actual bound address after the listener opens.
-func PublishLocalURL(dataDir, baseURL string) error {
+// PublishLocalEndpoints records both bound listeners in one registry value.
+func PublishLocalEndpoints(dataDir string, endpoints LocalEndpoints) error {
 	key, err := localURLKey(dataDir)
 	if err != nil {
 		return err
 	}
-	return writeLocalURL(registry.LOCAL_MACHINE, key, baseURL)
+	raw, err := marshalLocalEndpoints(endpoints)
+	if err != nil {
+		return err
+	}
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, key, registry.SET_VALUE|registry.WOW64_64KEY)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if err := k.SetStringValue("Endpoints", string(raw)); err != nil {
+		return err
+	}
+	// Keep older trays working during an upgrade.
+	return k.SetStringValue("URL", endpoints.ConsoleURL)
+}
+
+func ReadLocalEndpoints(dataDir string) (LocalEndpoints, error) {
+	key, err := localURLKey(dataDir)
+	if err != nil {
+		return LocalEndpoints{}, err
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, key, registry.QUERY_VALUE|registry.WOW64_64KEY)
+	if err != nil {
+		return LocalEndpoints{}, err
+	}
+	defer k.Close()
+	raw, _, err := k.GetStringValue("Endpoints")
+	if err != nil {
+		return LocalEndpoints{}, err
+	}
+	return parseLocalEndpoints([]byte(raw))
 }
 
 // ReadLocalURL does not require access to the private service data directory.
@@ -41,16 +69,6 @@ func ReadLocalURL(dataDir string) (string, error) {
 		return "", err
 	}
 	return readLocalURL(registry.LOCAL_MACHINE, key)
-}
-
-func validLocalURL(base string) bool {
-	u, err := url.Parse(base)
-	if err != nil {
-		return false
-	}
-	port, err := strconv.Atoi(u.Port())
-	return err == nil && port > 0 && port <= 65535 && u.Scheme == "http" && u.Hostname() != "" &&
-		u.User == nil && u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
 }
 
 func writeLocalURL(root registry.Key, path, base string) error {

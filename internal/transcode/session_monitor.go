@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -73,11 +74,12 @@ func (s *Session) retryBackoffLocked(attempt int) time.Duration {
 }
 
 func (s *Session) clientGoneLocked(now time.Time) bool {
-	if s.closed || s.stoppedAt.Load() != 0 {
+	activity := s.activitySnapshot(now)
+	if s.closed || activity.stopped {
 		return true
 	}
 	if s.m != nil && s.m.opts.idleTimeout > 0 {
-		if now.Sub(s.LastAccess()) >= s.m.opts.idleTimeout && now.UnixNano() >= s.pauseDeadline() {
+		if activity.idle >= s.m.opts.idleTimeout && activity.canExpire(now) {
 			return true
 		}
 	}
@@ -129,7 +131,21 @@ func (s *Session) watch(r *run) {
 		r.watchWork.finish()
 	}()
 	defer s.watchers.Done()
-	t := time.NewTicker(s.m.opts.pollInterval)
+	// A new run's first segment is what its player waits for (session start
+	// and seeks that start a new run): poll fast until it is published, until
+	// the run is openingPollWindow old, while the run is the session's
+	// current one and is not suspended. Everything else polls at the regular
+	// interval.
+	slow := s.m.opts.pollInterval
+	fast := min(slow, openingPollInterval)
+	// Anchor the window to watch start rather than r.started: pre-start work
+	// (archive range open, remote keyframe probe, process start) happens before
+	// ffmpeg runs and must not consume the watcher's opening poll budget.
+	boostEnd := time.Now().Add(openingPollWindow)
+	s.mu.Lock()
+	interval := s.openingPollLocked(r, boostEnd, fast, slow)
+	s.mu.Unlock()
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	playlist := filepath.Join(r.spec.Dir, r.spec.Playlist)
 	// Failure wrappers replace proc under the session lock, but retain the
@@ -155,9 +171,9 @@ func (s *Session) watch(r *run) {
 		if r.previewTap != nil && r.previewTap.collect(exited) {
 			r.previewTap = nil
 		}
-		s.collectTextSubtitles(r)
 		switch {
 		case r.dash != nil:
+			s.collectTextSubtitles(r)
 			s.collectDASH(r, exited)
 		case r.chunks != nil:
 			s.collectChunks(r, exited)
@@ -183,6 +199,16 @@ func (s *Session) watch(r *run) {
 				r.previewTap.finish(nil)
 				s.removals.remove(r.previewTap.path)
 			}
+			// Only the watch goroutine reads parser state. Publish EOF
+			// readiness after the final tee collection.
+			s.mu.Lock()
+			if len(r.textSubtitles) > 0 {
+				r.textSubtitleEOF = make(map[int]bool, len(r.textSubtitles))
+				for index, state := range r.textSubtitles {
+					r.textSubtitleEOF[index] = state.drained
+				}
+			}
+			s.mu.Unlock()
 			s.finish(r)
 			s.mu.Lock()
 			obsolete := s.cur != r
@@ -208,10 +234,16 @@ func (s *Session) watch(r *run) {
 			collect(false)
 			s.mu.Lock()
 			s.advanceHandoffLocked(r)
+			s.observeEncodeSpeedLocked(r)
 			if s.cur == r && !s.retireIdleAdaptiveRunLocked(s.m.now()) {
 				s.throttleLocked()
 			}
+			next := s.openingPollLocked(r, boostEnd, fast, slow)
 			s.mu.Unlock()
+			if next != interval {
+				interval = next
+				t.Reset(interval)
+			}
 			watchdog.check(s, r)
 			if s.traceOn() {
 				s.mu.Lock()
@@ -221,6 +253,25 @@ func (s *Session) watch(r *run) {
 			s.removals.retry()
 		}
 	}
+}
+
+// openingPollInterval is how often a new run's output is checked until its
+// first segment is published. At the regular interval a finished segment
+// waits half of it, on average, before its player hears of it.
+const openingPollInterval = 20 * time.Millisecond
+
+// openingPollWindow bounds the fast polling of a run whose first segment does
+// not come (a slow encode or a stalled input).
+const openingPollWindow = 2 * time.Second
+
+// openingPollLocked returns the watcher's next poll interval: fast while the
+// session's current, running run has not published a segment and the window
+// has not ended, else slow.
+func (s *Session) openingPollLocked(r *run, end time.Time, fast, slow time.Duration) time.Duration {
+	if r.produced == 0 && !r.paused && s.cur == r && time.Now().Before(end) {
+		return fast
+	}
+	return slow
 }
 
 func (r *run) removeMuxOutput() {
@@ -245,38 +296,64 @@ func (s *Session) retireIdleAdaptiveRunLocked(now time.Time) bool {
 }
 
 func (s *Session) poll(r *run, playlist string, exited bool) {
-	p, err := readFFmpegPlaylist(playlist, exited)
+	p, err := r.readPlaylist(playlist, exited)
+	// Read cues after the video playlist snapshot and before publishing
+	// its segments to requests waiting on the same window.
+	s.collectTextSubtitles(r)
 	if err != nil {
 		return
 	}
-	var openingErr error
-	if s.measuredArchive && !r.archivePrepared && len(p.entries) > 0 {
-		openingErr = trimArchiveAudio(filepath.Join(r.spec.Dir, p.entries[0].name))
-		r.archivePrepared = true
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if !s.canPollLocked(r) {
 		return
 	}
-	if r.stopped && s.cur != r {
-		return // superseded; its segments may already be discarded
-	}
-	if r.edits != nil && r.edits.failed {
-		return
-	}
-	if openingErr != nil {
-		s.failRunOutputLocked(r, fmt.Errorf("transcode: prepare archive opening: %w", openingErr))
-		return
+	if s.measuredArchive && !r.archivePrepared && len(p.entries) > 0 {
+		var openingErr error
+		if !s.withPollDiskLocked(r, func() {
+			openingErr = trimArchiveAudio(filepath.Join(r.spec.Dir, p.entries[0].name))
+		}) {
+			return
+		}
+		r.archivePrepared = true
+		if openingErr != nil {
+			s.failRunOutputLocked(r, fmt.Errorf("transcode: prepare archive opening: %w", openingErr))
+			return
+		}
 	}
 	changed := false
 	t := r.track
 	if t < 0 || t >= len(s.done) {
 		t = 0
 	}
-	for i, n := range p.segments {
-		if n < r.startSeg || (n <= r.maxDone && r.produced > 0) {
-			continue
+	// ffmpeg writes increasing segment numbers, including in rolling playlists.
+	next := max(r.pollNext, r.startSeg)
+	if r.produced > 0 {
+		next = max(next, r.maxDone+1)
+	}
+	for i := sort.SearchInts(p.segments, next); i < len(p.segments); i++ {
+		n := p.segments[i]
+		if r.spec.RelayCopyChunks {
+			// The segment muxer lists its cut before closing the file.
+			// The following cut or process exit fences its final write.
+			if !exited && i == len(p.segments)-1 {
+				if _, err := os.Stat(s.trackSegPath(t, n+1)); err != nil {
+					break
+				}
+			}
+			if !r.relayCopyInitReady {
+				var err error
+				if !s.withPollDiskLocked(r, func() {
+					err = extractRelayCopyInit(s.trackSegPath(t, n), filepath.Join(r.spec.Dir, r.spec.InitName))
+				}) {
+					return
+				}
+				if err != nil {
+					s.failRunOutputLocked(r, err)
+					break
+				}
+				r.relayCopyInitReady = true
+			}
 		}
 		if r.spec.LiveKeyframeOpening && n != r.next() {
 			// A large connect burst can advance the private rolling
@@ -291,23 +368,54 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 		} else if !ready {
 			break // its segments wait with it
 		}
-		if s.total > 0 && n >= s.total+2 {
+		if s.total > 0 && n >= s.total+hlsTailOverflow {
+			r.pollNext = n + 1
 			continue // past any plausible trailing sliver
 		}
+		path := s.trackSegPath(t, n)
 		if r.planEnd > 0 && n >= r.planEnd {
 			// Produced past this run's mode boundary before we could stop
 			// it: drop the segment, the next run redoes it in its mode.
-			_ = os.Remove(s.trackSegPath(t, n))
+			if !s.withPollDiskLocked(r, func() { _ = os.Remove(path) }) {
+				return
+			}
+			r.pollNext = n + 1
 			continue
 		}
 		// ffmpeg can advertise a zero-byte HLS segment after seeking beyond
 		// a truncated input, yet exit successfully. Never publish it as media:
 		// treat the run as failed so playback can retry or select another source.
-		path := s.trackSegPath(t, n)
-		if st, err := os.Stat(path); err == nil && st.Size() == 0 {
-			_ = os.Remove(path)
+		var size int64 = -1
+		if !s.withPollDiskLocked(r, func() {
+			if st, err := os.Stat(path); err == nil {
+				size = st.Size()
+				if size == 0 {
+					_ = os.Remove(path)
+				}
+			}
+		}) {
+			return
+		}
+		if size == 0 {
 			s.failRunOutputLocked(r, fmt.Errorf("transcode: segment %d is empty", n))
 			break
+		}
+		if r.spec.Decision.VideoCopy && r.spec.Decision.ConvertDolbyVision {
+			var convertErr error
+			if !s.withPollDiskLocked(r, func() {
+				convertErr = s.convertDVSegment(r, path)
+				if convertErr == nil {
+					if st, err := os.Stat(path); err == nil {
+						size = st.Size()
+					}
+				}
+			}) {
+				return
+			}
+			if convertErr != nil {
+				s.failRunOutputLocked(r, convertErr)
+				break
+			}
 		}
 		if s.liveInput && s.total == 0 && !s.isDASH() {
 			d := time.Duration(0)
@@ -315,7 +423,9 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 				d = p.entries[i].dur
 			}
 			if err := s.validateLiveDurationLocked(n, d); err != nil {
-				_ = os.Remove(path)
+				if !s.withPollDiskLocked(r, func() { _ = os.Remove(path) }) {
+					return
+				}
 				s.failRunOutputLocked(r, err)
 				break
 			}
@@ -340,19 +450,29 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 				s.failRunOutputLocked(r, fmt.Errorf("transcode: archive segment %d duration %s outside target %s", n, archiveDuration, s.liveTarget))
 				break
 			}
-			if err := restoreArchiveSEI(path); err != nil {
-				s.failRunOutputLocked(r, fmt.Errorf("transcode: restore archive segment %d SEI: %w", n, err))
+			var restoreErr error
+			if !s.withPollDiskLocked(r, func() {
+				restoreErr = restoreArchiveSEI(path)
+				if st, err := os.Stat(path); err == nil {
+					size = st.Size()
+				}
+			}) {
+				return
+			}
+			if restoreErr != nil {
+				s.failRunOutputLocked(r, fmt.Errorf("transcode: restore archive segment %d SEI: %w", n, restoreErr))
 				break
 			}
 		}
 		if s.heldToClock(r) {
-			path := s.trackSegPath(t, n)
 			err := s.moveOntoRetainedLocked(r, t, path)
 			if err == nil {
 				err = s.noteInitLocked(r, t)
 			}
 			if err != nil {
-				_ = os.Remove(path)
+				if !s.withPollDiskLocked(r, func() { _ = os.Remove(path) }) {
+					return
+				}
 				s.failRunOutputLocked(r, fmt.Errorf("transcode: segment %d on the retained clock: %w", n, err))
 				break
 			}
@@ -360,11 +480,13 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 			_ = s.noteInitLocked(r, t)
 		}
 		if r.produced == 0 {
+			s.noteFirstFragmentLocked(r, t, n, path)
 			s.log.Info("first segment ready", "run", r.seq, "segment", n, "after", time.Since(r.started))
 		}
 		s.preparationLocked("first-segment", t)
 		r.produced++
 		r.maxDone = n
+		r.pollNext = n + 1
 		s.done[t][n] = true
 		if s.measuredArchive {
 			if n > 0 {
@@ -375,8 +497,12 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 		if s.liveInput && i < len(p.entries) {
 			s.noteLiveDurationLocked(t, n, p.entries[i].dur)
 		}
-		if t == 0 {
-			s.noteSegSizeLocked(n, s.trackSegPath(t, n))
+		// Retained-clock edits replace bytes without changing segment size.
+		if t == 0 && size >= 0 {
+			if s.segSizes == nil {
+				s.segSizes = map[int]int64{}
+			}
+			s.segSizes[n] = size
 		}
 		changed = true
 	}
@@ -385,10 +511,26 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 	}
 }
 
+func (s *Session) canPollLocked(r *run) bool {
+	return !s.closed && (!r.stopped || s.cur == r) && (r.edits == nil || !r.edits.failed)
+}
+
+// A stopped run may share output paths with its replacement. Reaping waits
+// for this disk operation before the next encoder can reuse those paths.
+func (s *Session) withPollDiskLocked(r *run, work func()) bool {
+	done := make(chan struct{})
+	r.pollDisk = done
+	s.mu.Unlock()
+	work()
+	close(done)
+	s.mu.Lock()
+	r.pollDisk = nil
+	return s.canPollLocked(r)
+}
+
 // noteInitLocked publishes run r's init segment (fMP4 init or Matroska
 // header) as track t's once ffmpeg has written it.
-// An fMP4 init off the track's retained clock is an error: neither it nor
-// the run's media may be published.
+// For fMP4, publish only after the run has a compatible or a new clock.
 func (s *Session) noteInitLocked(r *run, t int) error {
 	if !hasInitSegment(s.container) {
 		return nil
@@ -400,7 +542,7 @@ func (s *Session) noteInitLocked(r *run, t int) error {
 	if err != nil {
 		return nil
 	}
-	if err := s.holdInitEditsLocked(r, t); err != nil {
+	if err := s.holdInitEditsLocked(r, t, rel); err != nil {
 		return err
 	}
 	if r.edits != nil && (len(r.edits.absent) > 0 || r.edits.keepInit) {
@@ -414,9 +556,6 @@ func (s *Session) noteInitLocked(r *run, t int) error {
 	s.initFiles[t] = rel
 	if t == 0 {
 		s.initFile = rel
-		if s.clockInput == "" {
-			s.clockInput = r.spec.Input
-		}
 	}
 	if t == 0 && s.container == ContainerFMP4 && !s.fmp4TrackKnown {
 		if b, err := os.ReadFile(filepath.Join(s.dir, rel)); err == nil {
@@ -570,13 +709,16 @@ func (s *Session) publishBoundaryAliasLocked(n int) bool {
 	if s.done[t][n] {
 		return true
 	}
+	if s.fmp4Inits[clockScope{t, n}].reset {
+		return false
+	}
 	dst := s.trackSegPath(t, n)
 	if s.container == ContainerMatroska {
-		if os.WriteFile(dst, s.emptyFragmentLocked(n), 0o644) != nil {
+		if os.WriteFile(dst, s.emptyFragmentLocked(t, n), 0o644) != nil {
 			return false
 		}
 	} else if s.container == ContainerFMP4 && !s.isDASH() {
-		if os.WriteFile(dst, s.emptyFragmentLocked(n), 0o644) != nil {
+		if os.WriteFile(dst, s.emptyFragmentLocked(t, n), 0o644) != nil {
 			return false
 		}
 	} else if linkOrCopy(s.trackSegPath(t, n-1), dst) != nil {
@@ -597,11 +739,11 @@ func (s *Session) clientNearLocked(seg int) bool {
 	if s.m == nil || s.m.opts.maxAhead <= 0 || s.segDur <= 0 {
 		return true
 	}
-	return seg-s.lastReq <= s.leadLimitLocked(s.wantTrack)
+	return seg-s.encoderPlayheadLocked() <= s.leadLimitLocked(s.wantTrack)
 }
 
 // finish records a run's exit and reacts to failures: a hardware encoder
-// that fails is retried on CPU at the first unpublished segment, any other
+// that fails is retried at the first unpublished segment, any other
 // start failure is retried once with a larger probe, and other mid-stream
 // failures are reported to the failure handler.
 func (s *Session) finish(r *run) {
@@ -615,12 +757,50 @@ func (s *Session) finish(r *run) {
 	r.finished = true
 	r.err = err
 	r.paused = false
+	var argumentError string
+	if s.ownedRelay {
+		argumentError = s.recordRelayExitLocked(r, err)
+	}
 	defer s.broadcastLocked()
 	if s.closed || r.stopped || s.cur != r {
 		return
 	}
+	if err != nil && outputWriteFailure(r.stderr.String()) {
+		s.failErr = errors.New("The server could not write the stream.")
+		s.inputFailed = true
+		s.log.Warn("could not write stream output", "err", err, "stderr", tail(r.stderr.String(), 1500))
+		return
+	}
+	if r.spec.RelayCopyStream && r.produced > 0 {
+		// Reopening a sequential handoff would replay the same video under
+		// later segment numbers. Let the owned relay handle recovery.
+		s.endSeg = r.maxDone
+		return
+	}
+	// A device failure belongs to the host. Retry the same input before
+	// incrementing release failure counters or scheduling source recovery.
+	if err != nil && !s.softwareToneMapOnly && (r.hardwareFailure != "" || !r.stalled && r.hardwareInit.failed(r.stderr.String())) {
+		r.spec.Features.rejectOpenCLIfNoPlatforms(r.stderr.String())
+		if s.measuredArchive && r.produced > 0 {
+			// A measured archive cannot reopen at a nominal segment boundary.
+			s.failErr = fmt.Errorf("%w: %w", errHardwareDevice, err)
+			return
+		}
+		if r.spec.usesHardwarePipeline() {
+			s.gpuFailover.reject(r.spec.Accel, "hardware device failed")
+			s.gpuFailover.softwareToneOnly = true
+		} else {
+			s.softwareToneMapOnly = true
+			s.forceCPU = true
+			s.emitTranscodeFallback(r.spec.Accel.Name, "libx264", "hardware device failed")
+		}
+		if retryErr := s.startRunForLocked(r.next(), r.spec.BigProbe, "hardware device fallback"); retryErr != nil {
+			s.reportGraphLocked(retryErr)
+		}
+		return
+	}
 	if r.decodeFallback != "" {
-		if retryErr := s.startRunForLocked(r.next(), r.spec.BigProbe, r.decodeFallback); retryErr != nil {
+		if retryErr := s.retryRunHardwareLocked(r.next(), r.spec.BigProbe, r.decodeFallback); retryErr != nil {
 			s.failErr = retryErr
 		}
 		return
@@ -688,13 +868,20 @@ func (s *Session) finish(r *run) {
 		}
 	}
 	if err != nil && !r.stalled && !s.softwareDecode && (s.liveInput || (s.totalFailures < maxSessionFailures && s.segFailures[r.next()] < maxSegmentFailures)) && decodeInitFailure(r.stderr.String(), r.spec) {
+		s.releaseContinuationLocked()
+		if s.m.tryAlternateDecode(s.hardware(), &s.gpuFailover, r.spec, s.id) {
+			if retryErr := s.startRunForLocked(r.next(), r.spec.BigProbe, "hardware decode fallback"); retryErr != nil {
+				s.failErr = retryErr
+			}
+			return
+		}
 		s.softwareDecode = true
 		if caps := r.spec.Features.decode; caps != nil {
 			caps.reject(r.spec.Accel, r.spec.Info.Video())
 		}
 		s.log.Warn("hardware decode failed; retrying with software decode and hardware encode", "hwaccel", r.spec.Accel.Name)
 		s.emitTranscodeFallback(r.spec.Accel.Name, "software_decode", "hardware decode init failed; retrying with software decode")
-		if retryErr := s.startRunForLocked(r.next(), r.spec.BigProbe, "software decode fallback"); retryErr != nil {
+		if retryErr := s.retryRunHardwareLocked(r.next(), r.spec.BigProbe, "software decode fallback"); retryErr != nil {
 			s.failErr = retryErr
 		}
 		return
@@ -710,11 +897,31 @@ func (s *Session) finish(r *run) {
 		if err != nil && s.retryMissingLiveAudioLocked(r) {
 			return
 		}
+		if r.spec.RelayCopyChunks && r.produced == 0 {
+			// An input the growing MP4 muxer cannot open can still use the
+			// ordinary HLS copy path and its completed-cut handoff.
+			s.relayCopyChunks = false
+			if retryErr := s.startRunForLocked(r.next(), r.spec.BigProbe, "relay copy muxer fallback"); retryErr != nil {
+				s.failErr = retryErr
+			}
+			return
+		}
 		if err != nil && r.hw && !s.forceCPU && (looksLikeEncoderFailure(r.stderr.String(), r.spec) || r.produced == 0) {
 			enc, _ := videoEncoder(r.spec.Decision.VideoCodec, r.spec.Accel, r.spec.Features)
-			s.forceCPU = true
-			log.Warn("live hardware encoder failed; falling back to CPU", "hwaccel", r.spec.Accel.Name, "encoder", enc, "segment", r.next(), "produced", r.produced, "err", err)
-			s.emitTranscodeFallback(r.spec.Accel.Name, "libx264", "live hardware encoder failed")
+			s.gpuFailover.reject(r.spec.Accel, "live hardware encoder failed")
+			log.Warn("live hardware encoder failed; retrying", "hwaccel", r.spec.Accel.Name, "encoder", enc, "segment", r.next(), "produced", r.produced, "err", err, "stderr", tail(r.stderr.String(), 1500))
+		} else if argumentError != "" && r.produced == 0 {
+			// Re-plan without a missing filter before giving up on the
+			// command. The existing graph fallback keeps the output codec.
+			if name := missingFilter(r.stderr.String()); name != "" && s.tryNextGraphLocked(r, name) {
+				s.relayArgumentFailure = s.failErr != nil
+				return
+			}
+			s.relayArgumentFailure = true
+			s.inputFailed = true
+			s.endSeg = r.next() - 1
+			s.failErr = fmt.Errorf("ffmpeg arguments rejected: %s", argumentError)
+			return
 		}
 		s.recoverLiveLocked(r, err)
 		return
@@ -847,13 +1054,11 @@ func (s *Session) finish(r *run) {
 		s.decision.Enhancement.Reason = "native VSR input/process failed"
 	}
 	// A DASH hardware graph can fail before writing its first fragment with
-	// driver-specific text, or a missing hardware filter. Try software once
-	// before filter classification can terminate the session. Preserve the
-	// segment number; forceCPU also keeps seeks and later runs on software.
+	// driver-specific text or a missing hardware filter. Retry the same
+	// segment with another device before classifying it as a graph error.
 	if s.isDASH() && r.hw && r.produced == 0 && !s.forceCPU && !r.stalled && !s.inputFailed {
-		s.forceCPU = true
-		log.Warn("hardware encoder failed; falling back to CPU", "hwaccel", r.spec.Accel.Name, "segment", r.startSeg)
-		s.emitTranscodeFallback(r.spec.Accel.Name, "libx264", "hardware DASH startup failed")
+		s.gpuFailover.reject(r.spec.Accel, "hardware DASH startup failed")
+		log.Warn("hardware encoder failed; retrying", "hwaccel", r.spec.Accel.Name, "segment", r.startSeg)
 		if retryErr := s.startRunForLocked(r.startSeg, r.spec.BigProbe, "hardware startup fallback"); retryErr != nil {
 			s.failErr = retryErr
 		}
@@ -873,10 +1078,9 @@ func (s *Session) finish(r *run) {
 		}
 	}
 	if !r.stalled && r.hw && !s.forceCPU && looksLikeEncoderFailure(stderr, r.spec) {
-		s.forceCPU = true
+		s.gpuFailover.reject(r.spec.Accel, "hardware encoder failed")
 		next := r.next()
-		log.Warn("hardware encoder failed; falling back to CPU", "hwaccel", r.spec.Accel.Name, "segment", next)
-		s.emitTranscodeFallback(r.spec.Accel.Name, "libx264", "hardware encoder failed")
+		log.Warn("hardware encoder failed; retrying", "hwaccel", r.spec.Accel.Name, "segment", next)
 		if err := s.startRunForLocked(next, r.spec.BigProbe, "hardware fallback"); err != nil {
 			s.failErr = err
 		}
@@ -1078,7 +1282,7 @@ func (s *Session) retryNegativeFMP4DecodeTimeLocked(r *run, err error) bool {
 	if !errors.Is(err, errNegativeFMP4DecodeTime) || r.produced != 0 || r.spec.NormalizeNegativeDTS {
 		return false
 	}
-	if _, retained := s.clockLocked(r, runTrack(s, r)); retained != nil {
+	if _, retained := s.clockLocked(r.startSeg, runTrack(s, r)); retained != nil {
 		return false
 	}
 	s.normalizeNegativeDTS = true
@@ -1165,9 +1369,30 @@ func (s *Session) recoverLiveLocked(r *run, err error) {
 	}
 }
 
+// Match definitive output failures, since generic trailer and mux errors
+// can also be secondary to an encoder failing to produce any packets.
+func outputWriteFailure(stderr string) bool {
+	l := strings.ToLower(stderr)
+	for _, reason := range []string{"no space left on device", "disk quota exceeded", "read-only file system", "file too large"} {
+		if strings.Contains(l, reason) {
+			return true
+		}
+	}
+	for _, line := range strings.Split(l, "\n") {
+		if strings.Contains(line, "av_interleaved_write_frame") || strings.Contains(line, "error muxing a packet") ||
+			strings.Contains(line, "error writing output") || strings.Contains(line, "failed to open segment") {
+			return true
+		}
+	}
+	return false
+}
+
 // looksLikeEncoderFailure tells a hardware encoder/filter failure apart
 // from an input failure, so only the former switches the session to CPU.
 func looksLikeEncoderFailure(stderr string, spec runSpec) bool {
+	if outputWriteFailure(stderr) {
+		return false
+	}
 	if strings.TrimSpace(stderr) == "" || (spec.Accel.Name == AccelVAAPI && vaapiVulkanDeviceLost(stderr)) {
 		return true
 	}
@@ -1233,6 +1458,17 @@ func (s *Session) tryNextGraphLocked(r *run, name string) bool {
 func (s *Session) reportGraphLocked(err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, errNoContinuation) {
+		s.failErr = err
+		return err
+	}
+	if s.softwareToneMapOnly || errors.Is(err, errHardwareDevice) {
+		if !errors.Is(err, errHardwareDevice) {
+			err = fmt.Errorf("%w: %w", errHardwareDevice, err)
+		}
+		s.failErr = err
+		return err
 	}
 	s.failErr = err
 	s.inputFailed = true
@@ -1324,7 +1560,7 @@ func (s *Session) recoverHeaderLocked(r *run) bool {
 	}
 	d := s.decision
 	d.Kind, d.VideoCopy, d.VideoCodec = core.DecisionTranscode, false, v.Codec
-	d.StripDolbyVision = false
+	d.StripDolbyVision, d.ConvertDolbyVision = false, false
 	if d.BitrateKbps <= 0 {
 		d.BitrateKbps = bitrateCeiling(v.Height, v.Codec)
 	}

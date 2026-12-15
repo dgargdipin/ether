@@ -20,6 +20,8 @@ type rawSocket struct {
 	closed bool
 }
 
+const rawSocketBufferBytes = 4 << 20
+
 func newRawSocket() (*rawSocket, error) {
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
@@ -33,6 +35,11 @@ func (s *rawSocket) accept() (net.Conn, error) {
 	if e != nil {
 		s.ln.Close()
 		return nil, e
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(rawSocketBufferBytes)
+		_ = tc.SetWriteBuffer(rawSocketBufferBytes)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -71,6 +78,10 @@ type continuousProcess struct {
 }
 
 func (m *Manager) startContinuous(ctx context.Context, args []string, dir string, drain bool, sockets []*rawSocket, stdout io.Writer, release func(), observers ...func(string)) (*continuousProcess, error) {
+	return m.startContinuousCommand(ctx, Command{Args: args, Dir: dir, Stdout: stdout}, drain, sockets, release, observers...)
+}
+
+func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain bool, sockets []*rawSocket, release func(), observers ...func(string)) (*continuousProcess, error) {
 	ctx, cancel := context.WithTimeout(ctx, maxProcessLifetime)
 	m.mu.Lock()
 	if m.closed {
@@ -83,18 +94,24 @@ func (m *Manager) startContinuous(ctx context.Context, args []string, dir string
 	m.mu.Unlock()
 	stderr := newTailBuffer(24)
 	input := ""
-	for i, arg := range args {
-		if arg == "-i" && i+1 < len(args) {
-			input = args[i+1]
+	for i, arg := range cmd.Args {
+		if arg == "-i" && i+1 < len(cmd.Args) {
+			input = cmd.Args[i+1]
 			break
 		}
 	}
-	p, e := m.runner.Start(Command{Path: m.ffmpeg, Args: args, Dir: dir, Stdout: stdout, Stderr: &lineWriter{fn: func(line string) {
+	if cmd.Path == "" {
+		cmd.Path = m.hardware().ffmpeg
+	}
+	cmd.Stderr = &lineWriter{fn: func(line string) {
 		for _, observe := range observers {
 			observe(line)
 		}
-		stderr.add((redactingRunner{input: input}).redact(line))
-	}}})
+		if !strings.Contains(line, "Parsed_showinfo") && !strings.Contains(line, "Parsed_ashowinfo") {
+			stderr.add((redactingRunner{input: input}).redact(line))
+		}
+	}}
+	p, e := startHardwareCommand(ctx, m.runner, cmd)
 	if e != nil {
 		cancel()
 		m.continuousWG.Done()
@@ -105,6 +122,9 @@ func (m *Manager) startContinuous(ctx context.Context, args []string, dir string
 		defer m.continuousWG.Done()
 		select {
 		case <-ctx.Done():
+			if ctx.Err() == context.DeadlineExceeded {
+				coolDownHardwareProcess(p)
+			}
 		case <-m.stop:
 		case <-p.Done():
 			if drain {
@@ -153,7 +173,7 @@ func (p *continuousProcess) result() error {
 	return io.EOF
 }
 func validateRaw(f RawFormat) error {
-	if f.Width < 2 || f.Height < 2 || f.Width > 7680 || f.Height > 4320 || f.Width%2 != 0 || f.Height%2 != 0 || f.SampleRate != 48000 || f.Channels != 2 || f.PixelFormat != "yuv420p" {
+	if f.Width < 2 || f.Height < 2 || f.Width > 7680 || f.Height > 4320 || f.Width%2 != 0 || f.Height%2 != 0 || f.SampleRate != 48000 || f.Channels != 2 || (f.PixelFormat != "yuv420p" && f.PixelFormat != "nv12") {
 		return errors.New("transcode: invalid continuous raw format")
 	}
 	if !ContinuousFrameRate(f.FPSNum, f.FPSDen) {

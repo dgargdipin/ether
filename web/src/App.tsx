@@ -1,4 +1,6 @@
+import { ConsoleImage } from "./components/ConsoleImage";
 import { ConfigSaveFeedback } from "./components/ConfigProblems";
+import { SeasonLayer } from "./components/SeasonLayer";
 import { McpAuthorize } from "./components/agent/McpAuthorize";
 import {
   AppShell,
@@ -26,6 +28,7 @@ import {
   Server,
   Bell,
   CalendarDays,
+  CircleAlert,
   Gauge,
   LayoutTemplate,
   Layers,
@@ -38,6 +41,7 @@ import {
   Tv,
   Users,
   Workflow,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   forwardRef,
@@ -65,10 +69,12 @@ import {
 } from "react-router-dom";
 import { AppProvider, useApp } from "./app-context";
 import { useMediaQuery } from "./lib/hooks";
-import { t } from "./i18n";
+import { t, tn } from "./i18n";
 import { I18nProvider, LanguagePicker } from "./i18n/react";
 import { Brand, BrandSplash, EtherMark } from "./components/brand";
 import { CommandSearch } from "./components/CommandSearch";
+import { HeaderServerName } from "./components/HeaderServerName";
+import { ExplainProvider } from "./components/Explain";
 import { WatchButton } from "./components/WatchButton";
 import { AskEther } from "./components/agent/AskEther";
 import { Drawer } from "./components/Drawer";
@@ -77,7 +83,9 @@ import { SaveBarHost } from "./components/SaveBar";
 import { SettingFocus } from "./components/SettingFocus";
 import { AutomaticWhatsNew } from "./components/UpdateNotesDrawer";
 import { UpdateReady } from "./components/UpdateReady";
-import { HealthPill, useServerVerdict } from "./components/HealthPill";
+import { useServerVerdict } from "./components/HealthPill";
+import { LevelBadge } from "./components/status";
+import { canReadProblems, useProblemCounts } from "./lib/problems";
 import { UpdatePill, useServerUpdate } from "./components/UpdatePill";
 import { useOwnerViewerPath } from "./components/pickers";
 import { api, getToken, setToken } from "./lib/api";
@@ -96,6 +104,7 @@ import {
   useRouteDocumentTitle,
   type RouteDocumentTitle,
 } from "./lib/document-title";
+import { ADMIN_ROUTES, adminsCanOpen } from "./lib/admins";
 import type { Bootstrap } from "./lib/types";
 import { theme } from "./theme";
 import Home from "./pages/Home";
@@ -134,6 +143,7 @@ const DeveloperReference = lazy(() => import("./pages/plugins/DeveloperReference
 const Plugins = lazy(() => import("./pages/plugins/Plugins"));
 const Studio = lazy(() => import("./pages/plugins/Studio"));
 const PluginPage = lazy(() => import("./viewspec/PluginPage"));
+const Problems = lazy(() => import("./pages/problems/Problems"));
 
 /** react-router links for every AppKit navigation primitive. */
 const RouterAnchor = forwardRef<
@@ -179,14 +189,16 @@ const NAV_ICONS = {
   Puzzle,
   Bell,
   Boxes,
+  CircleAlert,
   LifeBuoy,
   Workflow,
+  SlidersHorizontal,
 } as const;
 
 function navIcon(icon: string | undefined): ReactNode {
   const size = 18;
   if (icon && /^(https?:)?\/\//.test(icon)) {
-    return <img src={icon} alt="" width={size} height={size} className="rounded-sm" />;
+    return <ConsoleImage src={icon} alt="" width={size} height={size} className="rounded-sm" />;
   }
   const Icon = (icon && NAV_ICONS[icon as keyof typeof NAV_ICONS]) || Puzzle;
   return <Icon size={size} />;
@@ -210,7 +222,10 @@ const NAV_GROUPS: { key: string; label: () => string }[] = [
  * viewers see in their apps; how titles reach the screen; what Ether talks
  * to; what it does on its own; how the server runs.
  */
-export function buildNavigation(descriptors: Descriptor[]): SidebarNavGroup[] {
+export function buildNavigation(
+  descriptors: Descriptor[],
+  canOpen: (href: string) => boolean = () => true,
+): SidebarNavGroup[] {
   type Item = {
     group: string;
     order: number;
@@ -242,6 +257,7 @@ export function buildNavigation(descriptors: Descriptor[]): SidebarNavGroup[] {
         : ((page ? pluginNavGroup(page) : undefined) ?? SYSTEM_NAV_GROUP);
     const href =
       d.owner !== BUILTIN && meta.pageKey ? pluginPageRoute(d.owner, meta.pageKey) : meta.route;
+    if (!canOpen(href)) continue;
     items.push({
       group,
       order: d.order ?? page?.order ?? 0,
@@ -273,11 +289,18 @@ function closeMobileDrawer(el: HTMLElement | null) {
   el?.closest('[role="dialog"]')?.querySelector<HTMLButtonElement>("header button")?.click();
 }
 
-/** The server's health pill: the same one the Overview shows, on every page. */
+/**
+ * The server's health pill on every page. It opens Problems; with problems
+ * open it turns amber and counts them, otherwise it shows the same health
+ * verdict as the Overview.
+ */
 function HealthIndicator({ mobile = false }: { mobile?: boolean } = {}) {
-  const { health } = useApp();
+  const { boot } = useApp();
   const verdict = useServerVerdict();
+  const counts = useProblemCounts(canReadProblems(boot.admins));
   const ref = useRef<HTMLSpanElement>(null);
+  const open = counts?.open ?? 0;
+  const label = open ? tn(open, "{count} problem", "{count} problems") : verdict.label;
   return (
     <span
       ref={ref}
@@ -285,12 +308,34 @@ function HealthIndicator({ mobile = false }: { mobile?: boolean } = {}) {
         mobile ? "inline-flex h-9 items-center px-2" : "inline-flex h-9 items-center px-1.5"
       }
     >
-      <HealthPill
-        items={health}
-        verdict={verdict}
-        label={(status) => t("Server health: {status}", { status })}
-        onNavigate={mobile ? () => closeMobileDrawer(ref.current) : undefined}
-      />
+      <Link
+        to="/problems"
+        aria-label={t("Server health: {status}", { status: label })}
+        data-problems-open={open || undefined}
+        onClick={mobile ? () => closeMobileDrawer(ref.current) : undefined}
+        className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full transition hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      >
+        <LevelBadge level={open ? "warn" : verdict.level} label={label} />
+      </Link>
+    </span>
+  );
+}
+
+/** The open-problem count beside Problems in the sidebar. */
+function ProblemsNavBadge({ count, collapsed }: { count: number; collapsed: boolean }) {
+  if (!count) return null;
+  const label = tn(count, "{count} open problem", "{count} open problems");
+  return collapsed ? (
+    <span
+      aria-label={label}
+      className="absolute right-1 top-1 size-2 rounded-full bg-warning ring-2 ring-surface"
+    />
+  ) : (
+    <span
+      aria-label={label}
+      className="ml-auto inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-warning-subtle px-1.5 text-[11px] font-semibold tabular-nums text-warning"
+    >
+      {count > 99 ? "99+" : count}
     </span>
   );
 }
@@ -378,9 +423,13 @@ function CollectionsLayout() {
       const savedId = (location.state as { savedCollection?: string } | null)?.savedCollection;
       const params = new URLSearchParams(browseSearch.current);
       if (savedId) params.set("collection", savedId);
-      navigate(templates ? "/collections/templates" : `/collections?${params}`, {
-        state: templates ? location.state?.templateStart : undefined,
-      });
+      const query = params.toString();
+      navigate(
+        templates ? "/collections/templates" : query ? `/collections?${query}` : "/collections",
+        {
+          state: templates ? location.state?.templateStart : undefined,
+        },
+      );
     },
   });
   return (
@@ -443,12 +492,20 @@ const BUILTIN_PAGES: Record<
   }
 > = {
   overview: { element: <Home /> },
-  activity: { element: <Activity />, suffix: "/:tab?" },
+  activity: {
+    element: <Activity />,
+    suffix: "/:tab?",
+    extra: [{ suffix: "/audit-log", element: <AuditLogRedirect /> }],
+  },
   viewers: {
     element: <ViewersList />,
     extra: [
+      { suffix: "/groups", element: <ViewersList tab="groups" /> },
+      { suffix: "/access", element: <ViewersList tab="access" /> },
       { suffix: "/watchlists", element: <ViewersList tab="watchlists" /> },
+      { suffix: "/personal-touches", element: <Navigate to="/playback/extras" replace /> },
       { suffix: "/security", element: <ViewersList tab="security" /> },
+      { suffix: "/admins/:tab?", element: <ViewersList tab="admins" /> },
       { suffix: "/:id/:tab?", element: <ViewerById /> },
     ],
   },
@@ -477,7 +534,12 @@ const BUILTIN_PAGES: Record<
   apps: { element: <Apps />, suffix: "/:tab?/:section?" },
   integrations: { element: <ServicesPage />, suffix: "/:tab?" },
   cluster: { element: <ClusterPage /> },
-  maintenance: { element: <MaintenancePage />, suffix: "/:tab?/:backupTab?" },
+  maintenance: {
+    element: <MaintenancePage />,
+    suffix: "/:tab?/:backupTab?",
+    extra: [{ suffix: "/audit-log", element: <AuditLogRedirect /> }],
+  },
+  problems: { element: <Problems />, suffix: "/:tab?" },
 };
 
 const BUILTIN_PAGE_IDS = new Set(Object.keys(BUILTIN_PAGES));
@@ -496,6 +558,7 @@ function Shell() {
   const location = useLocation();
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const wideSearch = useMediaQuery("(min-width: 640px)");
+  const wideDesktopSearch = useMediaQuery("(min-width: 1200px)");
   const firstRunSetupRef = useRef(false);
   const shellRef = useRef<HTMLDivElement>(null);
   useSidebarToggleName(shellRef);
@@ -511,6 +574,7 @@ function Shell() {
     error: registryError,
     reload: reloadRegistry,
   } = useRegistry<PageMeta>("page", "navItem", "command");
+  const problemCounts = useProblemCounts(canReadProblems(boot.admins));
   const remoteSession = boot.authRequired && Boolean(getToken());
   const version = versionLabel(boot.version);
   const serverName = boot.serverName?.trim() || "Ether";
@@ -552,10 +616,30 @@ function Shell() {
       className={hideSetupNav ? "ether-shell ether-setup contents" : "ether-shell contents"}
     >
       <AppShell
-        groups={hideSetupNav ? [] : buildNavigation(navDescriptors)}
+        groups={
+          hideSetupNav
+            ? []
+            : buildNavigation(navDescriptors, (href) =>
+                adminsCanOpen(boot.admins, ADMIN_ROUTES, href),
+              )
+        }
         pathname={location.pathname}
         navigationMode="sidebar"
         linkRender={(props) => {
+          if (props.href === "/problems") {
+            return linkRender({
+              ...props,
+              children: (
+                <>
+                  {props.children}
+                  <ProblemsNavBadge
+                    count={problemCounts?.open ?? 0}
+                    collapsed={Boolean(props.title)}
+                  />
+                </>
+              ),
+            });
+          }
           if (props.href !== "/collections") return linkRender(props);
           const context = new URLSearchParams();
           if (location.pathname === "/recommendations") {
@@ -580,7 +664,9 @@ function Shell() {
         }
         headerMiddle={
           wideSearch ? (
-            <CommandSearch />
+            boot.admins ? null : (
+              <CommandSearch compact={isDesktop && !wideDesktopSearch} />
+            )
           ) : hideSetupNav ? (
             <span
               className="inline-flex min-w-0 max-w-full items-center gap-2 py-1 text-sm font-medium text-fg"
@@ -602,33 +688,29 @@ function Shell() {
         }
         header={
           isDesktop ? (
-            <>
-              <span
-                className="inline-flex h-9 min-w-0 max-w-[9rem] items-center gap-1.5 rounded-md px-2.5 text-sm text-fg-muted sm:max-w-[14rem]"
-                title={serverName}
-              >
-                <Server size={15} className="shrink-0" aria-hidden />
-                <span className="hidden truncate sm:inline">{serverName}</span>
-              </span>
+            <div className="ether-desktop-header flex min-w-0 items-center gap-1">
+              <HeaderServerName name={serverName} />
               <HealthIndicator />
-              <UpdateIndicator />
-              <WatchButton showSetupLink />
-              <AskEther />
+              {!boot.admins && <UpdateIndicator />}
+              {!boot.admins && <WatchButton showSetupLink />}
+              {!boot.admins && <AskEther />}
               <ThemeToggle collapsed labels={themeLabels} />
-              <Link
-                to={ownerPath}
-                aria-label={t("Your account")}
-                className="inline-flex h-9 items-center gap-2 rounded-md px-2.5 text-sm text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-              >
-                <UserRound size={15} />
-                <span className="hidden sm:inline">{t("Your account")}</span>
-              </Link>
-              {remoteSession ? (
+              {!boot.admins && (
+                <Link
+                  to={ownerPath}
+                  aria-label={t("Your account")}
+                  className="inline-flex h-9 items-center gap-2 rounded-md px-2.5 text-sm text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                >
+                  <UserRound size={15} />
+                  <span className="hidden sm:inline">{t("Your account")}</span>
+                </Link>
+              )}
+              {remoteSession || boot.admins ? (
                 <Button variant="ghost" size="sm" onClick={signOut}>
                   <LogOut size={15} /> <span className="hidden sm:inline">{t("Sign out")}</span>
                 </Button>
               ) : null}
-            </>
+            </div>
           ) : (
             <>
               {wideSearch ? (
@@ -640,15 +722,15 @@ function Shell() {
                     <Server size={15} className="shrink-0" aria-hidden />
                     <span className="truncate">{serverName}</span>
                   </span>
-                  <UpdateIndicator />
+                  {!boot.admins && <UpdateIndicator />}
                 </>
               ) : (
                 <>
-                  <CommandSearch compact />
-                  <UpdateIndicator compact />
+                  {!boot.admins && <CommandSearch compact />}
+                  {!boot.admins && <UpdateIndicator compact />}
                 </>
               )}
-              <AskEther />
+              {!boot.admins && <AskEther />}
             </>
           )
         }
@@ -658,21 +740,23 @@ function Shell() {
               <div className="-mx-2 flex flex-wrap items-center justify-between gap-1">
                 <div className="flex flex-wrap items-center gap-1">
                   <HealthIndicator mobile />
-                  <UpdateIndicator mobile />
+                  {!boot.admins && <UpdateIndicator mobile />}
                 </div>
-                <WatchButton popoverSide="top" showSetupLink />
+                {!boot.admins && <WatchButton popoverSide="top" showSetupLink />}
               </div>
               <div className="-mx-2 flex flex-wrap items-center justify-between gap-1 border-t border-border-subtle pt-2">
-                <Link
-                  to={ownerPath}
-                  aria-label={t("Your account")}
-                  onClick={(e) => closeMobileDrawer(e.currentTarget)}
-                  className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-sm text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                >
-                  <UserRound size={15} />
-                  <span>{t("Your account")}</span>
-                </Link>
-                {remoteSession ? (
+                {!boot.admins && (
+                  <Link
+                    to={ownerPath}
+                    aria-label={t("Your account")}
+                    onClick={(e) => closeMobileDrawer(e.currentTarget)}
+                    className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-sm text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  >
+                    <UserRound size={15} />
+                    <span>{t("Your account")}</span>
+                  </Link>
+                )}
+                {remoteSession || boot.admins ? (
                   <Button variant="ghost" size="sm" onClick={signOut}>
                     <LogOut size={15} /> <span>{t("Sign out")}</span>
                   </Button>
@@ -772,6 +856,7 @@ function Shell() {
                     )),
                   ];
                 })}
+              <Route path="/settings" element={<Navigate to="/" replace />} />
               <Route path="/catalog" element={<CatalogRedirect />} />
               <Route
                 path="*"
@@ -791,6 +876,11 @@ function Shell() {
       </AppShell>
     </div>
   );
+}
+
+function AuditLogRedirect() {
+  const { search } = useLocation();
+  return <Navigate to={{ pathname: "/problems/audit-log", search }} replace />;
 }
 
 /** Viewer profiles are numeric ids. Anything else is the people list. */
@@ -892,6 +982,7 @@ function Gate({ onReady }: { onReady: (animation?: boolean, version?: string) =>
   return (
     <AppProvider boot={boot} reloadBoot={loadBoot}>
       <Shell />
+      {(boot.authenticated || !boot.authRequired) && boot.hasSeasons ? <SeasonLayer /> : null}
       {boot.setupComplete && boot.authenticated && boot.version && boot.version !== "dev" ? (
         <AutomaticWhatsNew key={boot.version} version={boot.version} />
       ) : null}
@@ -971,9 +1062,11 @@ export default function App() {
         <DocumentTitleProvider>
           <ThemeProvider {...theme}>
             <UiLinkProvider link={RouterAnchor}>
-              <Chrome>
-                {location.pathname === "/me" ? <MeScreen /> : <Gate onReady={onReady} />}
-              </Chrome>
+              <ExplainProvider>
+                <Chrome>
+                  {location.pathname === "/me" ? <MeScreen /> : <Gate onReady={onReady} />}
+                </Chrome>
+              </ExplainProvider>
               {location.pathname !== "/me" && animation ? <BrandSplash ready={ready} /> : null}
               <UpdateReady bootVersion={bootVersion} />
               <Toaster richColors closeButton position="bottom-right" />

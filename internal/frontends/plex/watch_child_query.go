@@ -71,7 +71,7 @@ func (s *Server) childQuery(ctx context.Context, pr *Request, items []frontend.T
 	browseQ.Del("sort")
 	br := s.parseBrowse(ctx, sec, typ, pr.User, browseQ, browseQ.Encode())
 	br.applySortParam(q.Get("sort"), typ, true)
-	if br.invalidSort {
+	if br.invalidSort || br.invalidFilter {
 		// Browse also validates predicate values and supported sort columns.
 		// Inspect each parameter only on failure to identify names safely.
 		var names []string
@@ -81,7 +81,7 @@ func (s *Server) childQuery(ctx context.Context, pr *Request, items []frontend.T
 				one = browseRequest{}
 				one.applySortParam(q.Get("sort"), typ, true)
 			}
-			if one.invalidSort {
+			if one.invalidSort || one.invalidFilter {
 				names = append(names, key)
 			}
 		}

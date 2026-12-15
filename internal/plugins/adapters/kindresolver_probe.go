@@ -82,7 +82,7 @@ func sourceProbeIdentity(pluginID string, src core.PlayableSource, defaultMIME s
 		}
 		keys = append(keys, k)
 	}
-	if h := strings.ToLower(strings.TrimSpace(src.SHA256)); len(h) == 64 {
+	if h := strings.ToLower(strings.TrimSpace(src.SHA256)); len(h) == 64 && len(src.SHA256s) == 0 {
 		add("sha256:" + h)
 	}
 
@@ -396,6 +396,7 @@ func (r *KindResolver) ProbeMedia(ctx context.Context, pluginID string, src core
 
 	probeDeps := kindstream.Deps{
 		LimitRangeTransport: r.mgr.LimitRangeTransport,
+		RangeBasicAuth:      r.rangeBasicAuth(pluginID, false),
 		HTTP:                r.http,
 		OpenRelease: func(octx context.Context, hint core.ReleaseHint) (core.MediaSource, error) {
 			hint.CachedOnly = true
@@ -411,6 +412,7 @@ func (r *KindResolver) ProbeMedia(ctx context.Context, pluginID string, src core
 		},
 		Secret:           secretFn,
 		AllowHost:        allowHost,
+		AuthorizeURL:     r.sourceURLAuthorizer(pluginID),
 		MaxDownloadBytes: maxDownload,
 		Backoff:          r.backoff,
 	}

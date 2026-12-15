@@ -117,11 +117,17 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 	phone := []string{"X-Plex-Product", "Plex for Android (Mobile)", "X-Plex-Platform", "Android", "X-Plex-Device", "Pixel 9 Pro", "X-Plex-Model", "komodo"}
 	shield := []string{"X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "SHIELD Android TV", "X-Plex-Model", "mdarcy"}
 	chromecast := []string{"X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "Chromecast", "X-Plex-Model", "sabrina"}
+	onn := []string{"X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "onn. 4K Plus"}
+	appended := "add-transcode-target(type=videoProfile&context=all&protocol=hls&container=mkv&videoCodec=h264&audioCodec=aac,ac3)"
+	appended += "+append-transcode-target-audio-codec(type=videoProfile&context=streaming&protocol=hls&container=mkv&audioCodec=eac3-joc)"
 	usenet := &core.Resolution{Release: core.Release{ID: "nzb-123", Protocol: "usenet"}}
 	for _, tc := range []struct {
 		name       string
 		client     []string
 		audio      string
+		extra      string
+		channels   int
+		layout     string
 		source     *core.Resolution
 		convert    bool // owner rule "Convert Dolby and DTS to AAC"
 		stalled    bool // this client's last stream stalled on copied surround
@@ -134,6 +140,8 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 		{name: "Shield with owner rule converts", client: shield, audio: "eac3", source: usenet, convert: true, wantAudio: "aac"},
 		{name: "Shield after a surround stall converts", client: shield, audio: "eac3", source: usenet, stalled: true, wantAudio: "aac"},
 		{name: "Chromecast stream keeps E-AC-3", client: chromecast, audio: "eac3", source: usenet, wantAudio: "copy"},
+		{name: "Chromecast keeps appended Dolby 5.1", client: chromecast, audio: "eac3", extra: appended, channels: 6, layout: "5.1(side)", source: usenet, wantAudio: "copy"},
+		{name: "onn keeps appended Dolby 7.1", client: onn, audio: "eac3", extra: appended, channels: 8, layout: "7.1", source: usenet, wantAudio: "copy"},
 		{name: "Chromecast stream converts DTS to E-AC-3", client: chromecast, audio: "dts", source: usenet, wantAudio: "eac3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,12 +163,20 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 			if tc.stalled {
 				f.srv.starts.Remember(surroundHintKey(&Request{User: &ownerUser, ClientID: "android-client"}), f.srv.now())
 			}
+			channels := tc.channels
+			if channels == 0 {
+				channels = 6
+			}
 			f.playback.info = core.MediaInfo{Container: "mkv", BitrateKbps: 5000, Streams: []core.StreamInfo{
 				{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
-				{Index: 1, Type: "audio", Codec: tc.audio, Channels: 6, Default: true},
+				{Index: 1, Type: "audio", Codec: tc.audio, Channels: channels, ChannelLayout: tc.layout, Default: true},
 			}}
+			profileExtra := tc.extra
+			if profileExtra == "" {
+				profileExtra = extra
+			}
 			hdr := append(append([]string{}, jsonAccept...), tc.client...)
-			hdr = append(hdr, "X-Plex-Client-Identifier", "android-client", "X-Plex-Client-Profile-Name", "Generic", "X-Plex-Client-Profile-Extra", extra)
+			hdr = append(hdr, "X-Plex-Client-Identifier", "android-client", "X-Plex-Client-Profile-Name", "Generic", "X-Plex-Client-Profile-Extra", profileExtra)
 			rec := f.get(t, "/video/:/transcode/universal/decision?path=/library/metadata/"+fightClub.Key.String()+"&hasMDE=1&directPlay=1&directStream=1&directStreamAudio=1&protocol=hls&mediaIndex=0&partIndex=0", hdr...)
 			if rec.Code != 200 {
 				t.Fatalf("%d %s", rec.Code, rec.Body.String())

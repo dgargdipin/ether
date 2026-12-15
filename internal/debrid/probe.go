@@ -226,7 +226,7 @@ func (s *Service) ProbePayload(ctx context.Context, rel core.Release) ([]byte, b
 		if !isCached {
 			continue
 		}
-		p, err := s.acquireOn(bgCtx, e, base, choose, false)
+		p, err := s.acquireOn(bgCtx, e, base, choose, false, false)
 		if err == nil {
 			s.savePayload(bgCtx, p)
 			return p.Encode(), true

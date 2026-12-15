@@ -36,7 +36,7 @@ func rerouteWaveFixtureOn(t *testing.T, h *harness, title string) (*Engine, *rem
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	t.Cleanup(func() { e.Close() })
 	h.svc.entryByID("torbox-0").p = fixtureTorBox("http://api.invalid") // the API is never asked here
 	source, err := e.Open(context.Background(), title, raw)

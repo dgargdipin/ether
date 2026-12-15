@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
+	"sort"
 	"strconv"
 	"time"
 
@@ -32,32 +34,14 @@ func (m *Manager) IndexedInput(ctx context.Context, input string, at time.Durati
 	if len(tm.Points) == 0 {
 		return "", 0, false
 	}
-	point := tm.Points[0]
-	for _, p := range tm.Points {
-		if p.Time > at {
-			break
-		}
-		point = p
-	}
-	if point.Time > at || point.Offset <= 0 || point.Offset >= tm.Size {
+	point, ok := indexedClusterAt(tm, at)
+	if !ok {
 		return "", 0, false
 	}
 	m.WarmInput(input, at, at+8*time.Second)
-	g.indexedMu.Lock()
-	defer g.indexedMu.Unlock()
-	if len(g.indexedHeader) == 0 {
-		first := tm.Points[0].Offset
-		if first <= 0 || first > indexedHeaderLimit {
-			return "", 0, false
-		}
-		header := make([]byte, int(first))
-		if n, e := readMetadata(ctx, g, header, 0); e != nil || n != len(header) {
-			return "", 0, false
-		}
-		if !indexedMatroskaHeader(header) {
-			return "", 0, false
-		}
-		g.indexedHeader = header
+	header := g.matroskaProjectionHeader(ctx, tm.Points[0].Offset)
+	if len(header) == 0 {
+		return "", 0, false
 	}
 	u, e := url.Parse(input)
 	if e != nil {
@@ -66,8 +50,34 @@ func (m *Manager) IndexedInput(ctx context.Context, input string, at time.Durati
 	q := u.Query()
 	q.Set("cluster", strconv.FormatInt(point.Offset, 10))
 	u.RawQuery = q.Encode()
-	m.log.Debug("indexed decoder input", "session", g.sess.id, "target", at, "cluster", point.Offset, "keyframe", point.Time, "forwardTrim", at-point.Time, "headerBytes", len(g.indexedHeader))
+	m.log.Debug("indexed decoder input", "session", g.sess.id, "target", at, "cluster", point.Offset, "keyframe", point.Time, "forwardTrim", at-point.Time, "headerBytes", len(header))
 	return u.String(), at - point.Time, true
+}
+
+func indexedClusterAt(tm TimeMap, at time.Duration) (IndexPoint, bool) {
+	i := sort.Search(len(tm.Points), func(i int) bool { return tm.Points[i].Time > at })
+	if i == 0 {
+		return IndexPoint{}, false
+	}
+	point := tm.Points[i-1]
+	return point, point.Offset > 0 && point.Offset < tm.Size
+}
+
+func (g *generation) matroskaProjectionHeader(ctx context.Context, first int64) []byte {
+	g.indexedMu.Lock()
+	defer g.indexedMu.Unlock()
+	if len(g.indexedHeader) != 0 {
+		return g.indexedHeader
+	}
+	if first <= 0 || first > indexedHeaderLimit {
+		return nil
+	}
+	header := make([]byte, int(first))
+	if n, err := readMetadata(ctx, g, header, 0); err != nil || n != len(header) || !indexedMatroskaHeader(header) {
+		return nil
+	}
+	g.indexedHeader = header
+	return header
 }
 
 // Preserve header byte coordinates while disabling original-file seeks. A
@@ -132,15 +142,7 @@ func fillIndexedVoid(b []byte) bool {
 }
 func (m *Manager) serveIndexedLoopback(w http.ResponseWriter, r *http.Request, g *generation, raw string) {
 	cluster, e := strconv.ParseInt(raw, 10, 64)
-	valid := false
-	if e == nil {
-		for _, point := range g.timeMapSnapshot().Points {
-			if point.Offset == cluster {
-				valid = true
-				break
-			}
-		}
-	}
+	valid := e == nil && slices.ContainsFunc(g.timeMapSnapshot().Points, func(point IndexPoint) bool { return point.Offset == cluster })
 	g.indexedMu.Lock()
 	header := g.indexedHeader
 	g.indexedMu.Unlock()
@@ -164,7 +166,7 @@ func (m *Manager) serveIndexedLoopback(w http.ResponseWriter, r *http.Request, g
 			return nil
 		}
 		offset := cluster + start - int64(len(header))
-		n, readErr, writeErr := m.copyFrom(context.WithValue(r.Context(), encoderRangeKey{}, true), w, g, offset, length, func(n int) { g.sess.bytes.Add(int64(n)) }, false)
+		n, readErr, writeErr := m.copyFrom(context.WithValue(withViewPolicy(r.Context(), r), encoderRangeKey{}, true), w, g, offset, length, func(n int) { g.sess.bytes.Add(int64(n)) }, false)
 		if writeErr != nil {
 			return writeErr
 		}

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
+
 	"sync"
 	"testing"
 	"time"
@@ -210,5 +213,45 @@ func TestPlexPartAdmissionClampsPolicy(t *testing.T) {
 				t.Fatalf("changed policy accepted: %v", err)
 			}
 		})
+	}
+}
+
+type androidHTTPTranscoder struct {
+	realDecideTranscoder
+	request core.HLSRequest
+}
+
+func (t *androidHTTPTranscoder) StartHLS(_ context.Context, req core.HLSRequest) (core.HLSSession, error) {
+	t.request = req
+	return &androidHTTPSession{fakeMediaSession{id: req.SessionID, protocol: req.Protocol}}, nil
+}
+
+type androidHTTPSession struct{ fakeMediaSession }
+
+func (*androidHTTPSession) ServeHTTP(http.ResponseWriter, *http.Request) {}
+
+func TestAndroidStaticStreamConvertsIncompatibleVideo(t *testing.T) {
+	broker, p := newDecisionBroker(t)
+	t.Cleanup(func() { broker.Close(context.Background()) })
+	tc := &androidHTTPTranscoder{}
+	broker.deps.Transcoder = tc
+	viewer := &core.Viewer{ID: 2}
+	device := core.Device{ID: "phone", Client: "Findroid", Platform: "Android"}
+	client := core.ClientCaps{Protocol: "jellyfin", Product: device.Client, Platform: device.Platform, ClientID: clientKey("jellyfin", device), MaxHeight: 1080}
+	item := core.MovieKey(1)
+	p.sessions["source"] = &core.PlaySession{ID: "source", UserID: viewer.ID, ClientID: client.ClientID, Key: item, Client: client, Info: core.MediaInfo{
+		Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10}},
+	}}
+	plan, err := broker.Plan(t.Context(), frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "jellyfin", Item: item, Caps: client, Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, DirectStream: true, SubtitleStream: -1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := broker.Open(t.Context(), frontend.OpenRequest{Viewer: viewer, Device: device, Protocol: "jellyfin", PlanID: plan.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := broker.StartStream(t.Context(), frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "jellyfin"}, session.ID, frontend.StreamRequest{Format: frontend.StreamDirect})
+	if err != nil || !strings.HasSuffix(path, "/stream.mkv") || tc.request.Protocol != core.ProtocolHTTP || tc.request.Decision.VideoCopy || tc.request.Decision.MaxHeight != 1080 {
+		t.Fatalf("static output %q: %v, request %+v", path, err, tc.request)
 	}
 }

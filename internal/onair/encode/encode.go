@@ -248,10 +248,24 @@ func masterFFmpegArgs(width, height, n, fps int, audio, path string, opts Option
 	}
 	videoMap := "0:v:0"
 	audioMap := "1:a:0"
+	var audioFilter string
 	filters := []string{}
 	if len(opts.Sounds) > 0 {
 		filters = append(filters, MixFilter("1:a:0", opts.Sounds, 2, float64(n)/float64(fps)))
 		audioMap = "[mixed]"
+	}
+	if opts.AudioVolume != nil {
+		v := *opts.AudioVolume
+		if v < 0 || v > 1 {
+			return nil, fmt.Errorf("invalid audio volume")
+		}
+		volume := fmt.Sprintf("volume=%f", v)
+		if len(opts.Sounds) > 0 {
+			filters = append(filters, "[mixed]"+volume+"[masteraudio]")
+			audioMap = "[masteraudio]"
+		} else {
+			audioFilter = volume
+		}
 	}
 	if bg := opts.Background; bg != nil {
 		idx := 2 + len(opts.Sounds)
@@ -265,6 +279,9 @@ func masterFFmpegArgs(width, height, n, fps int, audio, path string, opts Option
 	}
 	if len(filters) > 0 {
 		args = append(args, "-filter_complex", strings.Join(filters, ";"))
+	}
+	if audioFilter != "" {
+		args = append(args, "-af", audioFilter)
 	}
 	args = append(args, "-map", videoMap, "-map", audioMap, "-t", strconv.FormatFloat(float64(n)/float64(fps), 'f', 6, 64), "-c:v", "libx264", "-preset", "superfast", "-crf", "20", "-threads", "1", "-profile:v", "high", "-level:v", "4.0", "-pix_fmt", "yuv420p", "-g", "120", "-keyint_min", "120", "-sc_threshold", "0", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", "-movflags", "+faststart", path)
 	if len(opts.VideoArgs) > 0 {
@@ -309,13 +326,6 @@ func masterFFmpegArgs(width, height, n, fps int, audio, path string, opts Option
 			return nil, fmt.Errorf("bitrate ceiling too low")
 		}
 		args = append(args[:len(args)-1], "-maxrate", strconv.Itoa(video), "-bufsize", strconv.Itoa(buffer), path)
-	}
-	if opts.AudioVolume != nil {
-		v := *opts.AudioVolume
-		if v < 0 || v > 1 {
-			return nil, fmt.Errorf("invalid audio volume")
-		}
-		args = append(args[:len(args)-1], "-af", fmt.Sprintf("volume=%f", v), path)
 	}
 	return args, nil
 }

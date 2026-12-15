@@ -12,10 +12,8 @@ import (
 func TestUpdateLeaseAcquireRenewExpireHandoff(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := context.Background()
-	now := time.Date(2026, 5, 1, 3, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
-	a := &UpdateLease{DB: db, NodeID: "a", TTL: 20 * time.Minute, Now: clock}
-	b := &UpdateLease{DB: db, NodeID: "b", TTL: 20 * time.Minute, Now: clock}
+	a := &UpdateLease{DB: db, NodeID: "a", TTL: 20 * time.Minute}
+	b := &UpdateLease{DB: db, NodeID: "b", TTL: 20 * time.Minute}
 
 	if h, err := a.Holder(ctx); err != nil || h != nil {
 		t.Fatalf("fresh lease holder %+v %v", h, err)
@@ -30,22 +28,26 @@ func TestUpdateLeaseAcquireRenewExpireHandoff(t *testing.T) {
 	mustAcquire(a, true)
 	mustAcquire(b, false) // one node at a time
 	h, _ := b.Holder(ctx)
-	if h == nil || h.NodeID != "a" || h.Version != "1.2.0" || !h.AcquiredAt.Equal(now) || !h.ExpiresAt.Equal(now.Add(20*time.Minute)) {
+	if h == nil || h.NodeID != "a" || h.Version != "1.2.0" || h.ExpiresAt.Sub(h.AcquiredAt) != a.TTL {
 		t.Fatalf("holder %+v", h)
 	}
 
 	// Renewal extends the lease but keeps the acquisition time.
-	now = now.Add(15 * time.Minute)
-	mustAcquire(a, true)
-	h, _ = a.Holder(ctx)
-	if !h.AcquiredAt.Equal(now.Add(-15*time.Minute)) || !h.ExpiresAt.Equal(now.Add(20*time.Minute)) {
-		t.Fatalf("renewed holder %+v", h)
+	acquired := h.AcquiredAt
+	if _, err := db.ExecContext(ctx, `UPDATE cluster_update_lease SET expires_at=expires_at-?`, (15 * time.Minute).Milliseconds()); err != nil {
+		t.Fatal(err)
 	}
-	now = now.Add(19 * time.Minute)
-	mustAcquire(b, false) // still within the renewed lease
+	mustAcquire(a, true)
+	h, err := a.Holder(ctx)
+	if err != nil || h == nil || !h.AcquiredAt.Equal(acquired) || h.ExpiresAt.Sub(acquired) < a.TTL {
+		t.Fatalf("renewed holder %+v, %v", h, err)
+	}
+	mustAcquire(b, false)
 
-	// A holder that stops renewing (died mid-update) loses the lease.
-	now = now.Add(2 * time.Minute)
+	// Expire the row without waiting or depending on a process clock.
+	if _, err := db.ExecContext(ctx, `UPDATE cluster_update_lease SET expires_at=0`); err != nil {
+		t.Fatal(err)
+	}
 	if h, _ := b.Holder(ctx); h != nil {
 		t.Fatalf("expired lease still reported: %+v", h)
 	}

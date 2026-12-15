@@ -157,6 +157,32 @@ func TestMediaBrowserAPIKeysAndUserAdminEndToEnd(t *testing.T) {
 		t.Fatalf("delete alice: %d %s", w.Code, w.Body.String())
 	}
 
+	otherLogin := callJF("POST", "/Users/AuthenticateByName", `{"Username":"owner","Pw":"owner-password-123"}`, "", "other-device")
+	var other struct{ AccessToken string }
+	if otherLogin.Code != http.StatusOK || json.Unmarshal(otherLogin.Body.Bytes(), &other) != nil || other.AccessToken == "" {
+		t.Fatalf("second owner login: %d", otherLogin.Code)
+	}
+	previousConsole, _, err := a.users.IssueOwnerSession(ctx, "owner-plex-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := callJF("POST", "/Users/Password", `{"CurrentPassword":"owner-password-123","NewPw":"owner-new-password-456"}`, signed.AccessToken, "jf-web")
+	if change.Code != http.StatusNoContent {
+		t.Fatalf("owner password change: %d %s", change.Code, change.Body.String())
+	}
+	if _, _, err := local.Authenticate(ctx, "owner", "owner-new-password-456"); err != nil {
+		t.Fatalf("authenticate with updated password: %v", err)
+	}
+	if w := callJF("GET", "/Users/Me", "", signed.AccessToken, "jf-web"); w.Code != http.StatusOK {
+		t.Fatalf("requesting session returned %d", w.Code)
+	}
+	if w := callJF("GET", "/Users/Me", "", other.AccessToken, "other-device"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("other device session returned %d", w.Code)
+	}
+	if _, err := a.users.OwnerSession(ctx, previousConsole); err == nil {
+		t.Fatal("previous console session is still active")
+	}
+
 	// Console API lists the key (without secret or handle) and revokes it immediately.
 	adminH := a.buildAdmin()
 	ownerSess, _, err := a.users.IssueOwnerSession(ctx, "owner-plex-token")

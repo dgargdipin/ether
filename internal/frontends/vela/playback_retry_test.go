@@ -37,7 +37,7 @@ func TestVelaPlaybackRetryAfterIsNotReplayed(t *testing.T) {
 		code       string
 	}{
 		{"preparing", &frontend.PreparingError{RetryAfter: 5 * time.Second}, 503, "5", `"preparing"`},
-		{"prepare slow", frontend.ErrPrepareSlow, 503, "2", `"preparation_pending"`},
+		{"prepare slow", frontend.ErrPrepareSlow, 503, "1", `"code":"preparation_pending"`},
 		{"session busy", &frontend.SessionBusyError{RetryAfter: 3 * time.Second}, 503, "3", `"playback_capacity"`},
 		{"track source unavailable", frontend.ErrTrackSourceUnavailable, 502, "2", `"track_source_unavailable"`},
 	}
@@ -65,6 +65,10 @@ func TestVelaPlaybackRetryAfterIsNotReplayed(t *testing.T) {
 			w := post()
 			if w.Code != tc.status || w.Header().Get("Retry-After") != tc.retryAfter || !strings.Contains(w.Body.String(), tc.code) || !strings.Contains(w.Body.String(), `"allowed":true`) {
 				t.Fatalf("first attempt = %d Retry-After=%q body=%s", w.Code, w.Header().Get("Retry-After"), w.Body.String())
+			}
+
+			if tc.err == frontend.ErrPrepareSlow && !strings.Contains(w.Body.String(), "Getting playback ready…") {
+				t.Fatalf("pending preparation message = %s", w.Body.String())
 			}
 
 			// The same key once the source is ready reaches Plan again and plays.

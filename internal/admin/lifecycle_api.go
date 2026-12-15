@@ -17,8 +17,8 @@ type ViewerLifecycle interface {
 	PauseViewer(ctx context.Context, viewerID int64) error
 	ResumeViewer(ctx context.Context, viewerID int64) error
 	RevokeViewerSessions(ctx context.Context, viewerID int64) (int, error)
-	RemoveViewer(ctx context.Context, viewerID int64) error
-	MergeViewers(ctx context.Context, fromID, intoID int64) error
+	RemoveViewerWithRules(ctx context.Context, viewerID int64, cfg *config.Store) error
+	MergeViewersWithRules(ctx context.Context, fromID, intoID int64, cfg *config.Store) error
 }
 
 // viewerLifecycle is the lifecycle object every user and viewer row
@@ -41,6 +41,10 @@ func lifecycleOf(u ViewerRecord) viewerLifecycle {
 	case u.IsOwner:
 		lc.Source = "owner"
 		lc.Paused = false
+	case u.Origin == "sign_in":
+		lc.Source = "signInProvider"
+		lc.CanPause, lc.CanRemove = true, true
+		return lc
 	case u.Origin == "dlna_guest":
 		lc.Source = "dlnaGuest"
 	case hasPlex && u.Home:
@@ -108,6 +112,10 @@ func refuseLifecycle(w http.ResponseWriter, u *ViewerRecord, allowed func(viewer
 		return true
 	}
 	if !allowed(lifecycleOf(*u)) {
+		if u.Origin == "sign_in" {
+			writeLifecycleError(w, auth.ErrMergeProviderViewer)
+			return true
+		}
 		writeError(w, http.StatusConflict, "plex_managed", "This viewer is managed on plex.tv. Change their access there.")
 		return true
 	}
@@ -121,6 +129,8 @@ func writeLifecycleError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "owner", "You can't change your own account this way.")
 	case errors.Is(err, auth.ErrViewerPlexManaged):
 		writeError(w, http.StatusConflict, "plex_managed", "This viewer is managed on plex.tv. Change their access there.")
+	case errors.Is(err, auth.ErrMergeProviderViewer):
+		writeError(w, http.StatusConflict, "provider_viewer", err.Error())
 	case errors.Is(err, auth.ErrMergeSameViewer):
 		writeError(w, http.StatusBadRequest, "invalid", "Choose a different viewer to merge into.")
 	case errors.Is(err, core.ErrNotFound):
@@ -246,15 +256,9 @@ func (h *Handler) handleRemoveViewer(w http.ResponseWriter, r *http.Request) {
 	if !ok || refuseLifecycle(w, u, func(lc viewerLifecycle) bool { return lc.CanRemove }) {
 		return
 	}
-	if err := h.deps.Lifecycle.RemoveViewer(r.Context(), id); err != nil {
+	if err := h.deps.Lifecycle.RemoveViewerWithRules(r.Context(), id, h.deps.Config); err != nil {
 		writeLifecycleError(w, err)
 		return
-	}
-	if h.deps.Config != nil {
-		_ = h.deps.Config.Update(func(c *config.Config) error {
-			config.RemoveViewerFromRules(&c.Quality, id)
-			return nil
-		})
 	}
 	if h.deps.ViewerCatalogRules != nil {
 		if err := h.deps.ViewerCatalogRules.RefreshViewerRules(r.Context()); err != nil {
@@ -292,15 +296,9 @@ func (h *Handler) handleMergeViewer(w http.ResponseWriter, r *http.Request) {
 	if !ok || refuseLifecycle(w, target, func(lc viewerLifecycle) bool { return lc.CanMerge }) {
 		return
 	}
-	if err := h.deps.Lifecycle.MergeViewers(r.Context(), id, body.Into); err != nil {
+	if err := h.deps.Lifecycle.MergeViewersWithRules(r.Context(), id, body.Into, h.deps.Config); err != nil {
 		writeLifecycleError(w, err)
 		return
-	}
-	if h.deps.Config != nil {
-		_ = h.deps.Config.Update(func(c *config.Config) error {
-			config.ReplaceViewerInRules(&c.Quality, id, body.Into)
-			return nil
-		})
 	}
 	if h.deps.ViewerCatalogRules != nil {
 		if err := h.deps.ViewerCatalogRules.RefreshViewerRules(r.Context()); err != nil {

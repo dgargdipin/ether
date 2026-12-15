@@ -70,6 +70,7 @@ type Plan struct {
 	CacheOnly      bool                `json:"cacheOnly,omitempty"`
 	NoReleaseQueue bool                `json:"-"`
 	Resume         *ResumeSpec         `json:"resume,omitempty"`
+	routes         launchRoutes
 }
 
 type launchResponse struct {
@@ -178,25 +179,8 @@ func (s *Service) Issue(viewer int64, item, titleID string, plan Plan, base, ori
 	if err := plan.validateClientOptions(); err != nil {
 		return nil, err
 	}
-	if len(plan.Modules) > 16 {
-		return nil, errors.New("too many launch modules")
-	}
-	for route, filename := range plan.Modules {
-		if !validName(route) || strings.Contains(route, "/") || route == "script" || !validName(filename) ||
-			!strings.HasSuffix(route, ".mjs") || !strings.HasSuffix(filename, ".mjs") {
-			return nil, errors.New("invalid launch module")
-		}
-	}
 	if plan.Resume != nil && !plan.Resume.valid() {
 		return nil, errors.New("invalid launch resume declaration")
-	}
-	names := make(map[string]bool)
-	for _, spec := range plan.Storage {
-		if !validName(spec.Path) || strings.Contains(spec.Path, "/") || spec.Path == "player" || spec.Path == "companion" || spec.Path == resumePath && plan.Resume != nil ||
-			names[spec.Path] || spec.Slots < 0 || spec.Slots > 10 || spec.MaxBytes < 1 || spec.MaxBytes > 32<<20 {
-			return nil, errors.New("invalid launch storage")
-		}
-		names[spec.Path] = true
 	}
 	for name, resource := range plan.Resources {
 		if (resource.Release != nil || resource.PlayRequired) &&
@@ -217,7 +201,16 @@ func (s *Service) Issue(viewer int64, item, titleID string, plan Plan, base, ori
 	if err != nil {
 		return nil, err
 	}
-	encodedPlan, err := json.Marshal(plan)
+	plan = plan.snapshot()
+	plan.routes, err = compileRoutes(plan)
+	if err != nil {
+		return nil, err
+	}
+	// Execution identity includes options deliberately omitted from the wire plan.
+	encodedPlan, err := json.Marshal(struct {
+		Plan           Plan
+		NoReleaseQueue bool
+	}{plan, plan.NoReleaseQueue})
 	if err != nil {
 		return nil, err
 	}
@@ -342,7 +335,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if companion {
+	route := grant.plan.routes.lookup(resource)
+	if route.kind == companionRoute {
 		s.serveCompanion(w, r, grant, access, name)
 		return
 	}
@@ -352,26 +346,23 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if resource == "controllers/socket" {
+	switch route.kind {
+	case controllerRoute:
 		s.controllerHost(w, r, token, grant)
 		return
-	}
-	if grant.plan.Resume != nil && (resource == resumePath || strings.HasPrefix(resource, resumePath+"/")) {
+	case resumeRoute:
 		s.serveResume(w, r, grant, access, resource)
 		return
-	}
-	for _, spec := range grant.plan.Storage {
-		if resource == spec.Path || spec.Slots > 0 && strings.HasPrefix(resource, spec.Path+"/") {
-			s.serveStorage(w, r, grant, spec, resource)
-			return
-		}
+	case storageRoute:
+		s.serveStorage(w, r, grant, route.storage, resource)
+		return
 	}
 	if !slices.Contains([]string{"GET", "HEAD"}, r.Method) {
 		h.Set("Allow", "GET, HEAD")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if resource == "player/" {
+	if route.kind == playerRoute {
 		nonce := hex.EncodeToString(randomBytes())
 		ancestor := grant.parent
 		if ancestor == "" {

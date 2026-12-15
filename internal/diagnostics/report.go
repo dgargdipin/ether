@@ -17,8 +17,47 @@ type Finding struct {
 	Truncated bool   `json:"truncated,omitempty"`
 }
 type reportRow struct {
-	line  int
-	event exportEvent
+	line      int
+	event     exportEvent
+	home      bool
+	directory string
+	hubs      []reportHub
+}
+
+type reportHub struct {
+	identifier       string
+	continueWatching bool
+	otherHero        bool
+	itemCount        *int
+}
+
+func newReportRow(line int, e exportEvent) reportRow {
+	row := reportRow{line: line, event: e}
+	if e.Kind != KindRequest {
+		return row
+	}
+	switch strings.ToLower(e.Route) {
+	case "/hubs", "/hubs/promoted":
+		row.home = true
+	}
+	if e.Response == nil {
+		return row
+	}
+	q, _ := url.ParseQuery(e.Query)
+	row.directory = q.Get("contentDirectoryID")
+	for _, h := range e.Response.Hubs {
+		continueWatching := strings.Contains(strings.ToLower(h.Identifier), "continue")
+		fact := reportHub{
+			identifier:       h.Identifier,
+			continueWatching: continueWatching,
+			otherHero:        !continueWatching && strings.EqualFold(h.Style, "hero"),
+		}
+		if !e.Response.incompleteBody() {
+			fact.itemCount = h.ItemCount
+		}
+		row.hubs = append(row.hubs, fact)
+	}
+	return row
 }
 
 // analyzeJournal consumes the same already-redacted JSONL that is written to
@@ -32,7 +71,7 @@ func analyzeJournal(body string) ([]reportRow, []Finding) {
 		}
 		var e exportEvent
 		if json.Unmarshal([]byte(line), &e) == nil {
-			rows = append(rows, reportRow{i + 1, e})
+			rows = append(rows, newReportRow(i+1, e))
 		}
 	}
 	var findings []Finding
@@ -57,13 +96,14 @@ func analyzeJournal(body string) ([]reportRow, []Finding) {
 		if e.Kind == KindClientCapabilities && e.Client != nil && e.Client.Registry == "generic" && !e.Client.ExplicitMaxHeight && e.Client.MaxHeight == e.Client.RegistryMaxHeight {
 			genericAdmissions = append(genericAdmissions, row.line)
 		}
-		if e.Kind == KindRequest && e.Status >= 400 && (strings.Contains(strings.ToLower(e.Route), "/decision") || strings.Contains(strings.ToLower(e.Route), "playback")) {
+		httpError := e.Status >= 400 && !(e.Status == 499 && e.Cancelled)
+		if e.Kind == KindRequest && httpError && (strings.Contains(strings.ToLower(e.Route), "/decision") || strings.Contains(strings.ToLower(e.Route), "playback")) {
 			addFailure(row.line)
 		}
 		if e.Kind != KindRequest {
 			continue
 		}
-		if e.Status >= 400 {
+		if httpError {
 			errors = append(errors, row.line)
 		}
 		if e.DurationMS > 2000 || e.DBTimeMS > 500 || e.DBQueries > 300 {
@@ -75,26 +115,44 @@ func analyzeJournal(body string) ([]reportRow, []Finding) {
 		if e.Response.ErrorCode != "" {
 			addFailure(row.line)
 		}
-		q, _ := url.ParseQuery(e.Query)
-		for _, h := range e.Response.Hubs {
-			id := strings.ToLower(h.Identifier)
-			if strings.Contains(id, "continue") && h.ItemCount == 0 && !e.Response.Truncated {
-				empty = append(empty, row.line)
+		for _, h := range row.hubs {
+			if h.continueWatching && h.itemCount != nil && *h.itemCount == 0 {
+				if len(empty) == 0 || empty[len(empty)-1] != row.line {
+					empty = append(empty, row.line)
+				}
 			}
-			if strings.EqualFold(h.Style, "hero") && !strings.Contains(id, "continue") {
+			if h.otherHero && (len(hero) == 0 || hero[len(hero)-1] != row.line) {
 				hero = append(hero, row.line)
 			}
-			directory := q.Get("contentDirectoryID")
-			if e.Route == "/hubs/promoted" && directory != "" && directory != "[redacted]" && !strings.Contains(directory, ",") && h.Identifier != "" {
-				seen[h.Identifier] = append(seen[h.Identifier], occurrence{directory, row.line})
+			directory := row.directory
+			if e.Route == "/hubs/promoted" && directory != "" && directory != "[redacted]" && !strings.Contains(directory, ",") && h.identifier != "" {
+				seen[h.identifier] = append(seen[h.identifier], occurrence{directory, row.line})
 			}
 		}
+	}
+
+	add := func(code, text string, lines []int) {
+		if len(lines) > 0 {
+			findings = append(findings, Finding{Code: code, Text: text, Lines: lines})
+		}
+	}
+	add("empty_continue_watching", "A Continue Watching hub contained no items.", empty)
+	add("other_hero", "A hero row other than Continue Watching was returned.", hero)
+	add("slow_request", "A request exceeded a wall-time or database budget.", slow)
+	add("http_error", "A request returned an HTTP error.", errors)
+	add("unattributed_playback", "Ether saw playback requests it could not link to a device.", unattributedPlayback)
+	add("generic_client_admission", "Playback admission used the generic client profile resolution ceiling. See the recorded identity and capability stages; this does not prove the device cannot play higher resolutions.", genericAdmissions)
+	if len(playbackFailures) >= 2 {
+		add("repeated_playback_failures", "Multiple playback decision requests failed.", playbackFailures)
 	}
 	ids := make([]string, 0, len(seen))
 	for id := range seen {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	const findingLimit = 128
+	var duplicates []Finding
+	omitted := false
 	for _, id := range ids {
 		occ := seen[id]
 		dirs := map[string]bool{}
@@ -106,29 +164,20 @@ func analyzeJournal(body string) ([]reportRow, []Finding) {
 		if len(dirs) < 2 {
 			continue
 		}
+		if len(findings)+len(duplicates) == findingLimit {
+			omitted = true
+			break
+		}
 		nums := make([]int, 0, len(lines))
 		for n := range lines {
 			nums = append(nums, n)
 		}
 		sort.Ints(nums)
-		findings = append(findings, Finding{Code: "duplicate_hub_across_directories", Text: fmt.Sprintf("Hub %q appeared in promoted responses for multiple content directories.", id), Lines: nums})
+		duplicates = append(duplicates, Finding{Code: "duplicate_hub_across_directories", Text: fmt.Sprintf("Hub %q appeared in promoted responses for multiple content directories.", id), Lines: nums})
 	}
-	add := func(code, text string, lines []int) {
-		if len(lines) > 0 {
-			findings = append(findings, Finding{Code: code, Text: text, Lines: lines})
-		}
-	}
-	add("empty_continue_watching", "A Continue Watching hub contained no items.", empty)
-	add("other_hero", "A hero row other than Continue Watching was returned.", hero)
-	add("slow_request", "A request exceeded a wall-time or database budget.", slow)
-	add("http_error", "A request returned an HTTP error.", errors)
-	add("unattributed_playback", "Authenticated playback requests omitted a device identity. They belong to the selected viewer, but cannot be attributed to a specific device.", unattributedPlayback)
-	add("generic_client_admission", "Playback admission used the generic client profile resolution ceiling. See the recorded identity and capability stages; this does not prove the device cannot play higher resolutions.", genericAdmissions)
-	if len(playbackFailures) >= 2 {
-		add("repeated_playback_failures", "Multiple playback decision requests failed.", playbackFailures)
-	}
-	if len(findings) > 128 {
-		findings = append(findings[:128], Finding{Code: "findings_truncated", Text: "Additional findings were omitted to keep the report bounded.", Truncated: true})
+	findings = append(duplicates, findings...)
+	if omitted {
+		findings = append(findings, Finding{Code: "findings_truncated", Text: "Additional findings were omitted to keep the report bounded.", Truncated: true})
 	}
 	for i := range findings {
 		if len(findings[i].Lines) > 64 {
@@ -174,7 +223,7 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 	count := 0
 	for _, row := range rows {
 		e := row.event
-		if e.Kind != KindRequest {
+		if e.Kind != KindRequest && e.Kind != KindRequestStarted {
 			continue
 		}
 		if count >= 200 || b.Len() > 200<<10 {
@@ -185,8 +234,36 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 		if q := reportKeyParams(e.Query); q != "" {
 			request += "?" + q
 		}
-		fmt.Fprintf(&b, "| #%d %s | %s | %s | %d | %s | %s |\n", row.line, e.At.UTC().Format("15:04:05.000"), reportCell(reportClient(e)), reportCell(request), e.Status, reportDuration(e.DurationMS), reportCell(reportResponse(e)))
+		status, duration, response := strconv.Itoa(e.Status), reportDuration(e.DurationMS), reportResponse(e)
+		if e.Kind == KindRequestStarted {
+			status, duration, response = "", "", "Request received"
+		}
+		if e.BeforeRecording {
+			response += " (before recording started)"
+		}
+		fmt.Fprintf(&b, "| #%d %s | %s | %s | %s | %s | %s |\n", row.line, e.At.UTC().Format("15:04:05.000"), reportCell(reportClient(e)), reportCell(request), status, duration, reportCell(response))
 		count++
+	}
+	wroteSignals := false
+	for _, row := range rows {
+		e := row.event
+		if e.Kind != KindServerSignal || !e.BeforeRecording {
+			continue
+		}
+		if !wroteSignals {
+			b.WriteString("\n## Server signals before recording started\n\n")
+			wroteSignals = true
+		}
+		fmt.Fprintf(&b, "- %s %s", e.At.UTC().Format("15:04:05.000"), reportCell(e.Signal))
+		for _, detail := range []string{e.Phase, e.Outcome} {
+			if detail != "" {
+				fmt.Fprintf(&b, " · %s", reportCell(detail))
+			}
+		}
+		if e.DurationMS > 0 {
+			fmt.Fprintf(&b, " · %s", reportDuration(e.DurationMS))
+		}
+		b.WriteByte('\n')
 	}
 	b.WriteString("\n## Playback request receipts and capabilities\n\nStarts are recorded before streaming. A start does not prove response completion. Admission rows show the capabilities actually passed to playback; request rows show declarations only.\n\n| Event | Stage | Attribution | Registry | Registry / owner override / declaration / effective max resolution | Video codecs |\n| --- | --- | --- | --- | --- | --- |\n")
 	capCount := 0
@@ -272,22 +349,19 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 		if e.Response.Error != "" {
 			fmt.Fprintf(&b, "  - Error: %s.\n", strconv.Quote(e.Response.Error))
 		}
-		fmt.Fprintf(&b, "  - Container size %d", e.Response.Size)
-		if e.Response.ItemCount > 0 || len(e.Response.Hubs) == 0 {
-			fmt.Fprintf(&b, ", %d direct items", e.Response.ItemCount)
+		details := append(reportResponseCounts(e.Response), reportSampleLimits(e.Response)...)
+		if len(details) > 0 {
+			fmt.Fprintf(&b, "  - %s.\n", strings.Join(details, ", "))
 		}
-		if e.Response.TotalSize != nil {
-			fmt.Fprintf(&b, ", total %d", *e.Response.TotalSize)
-		}
-		if e.Response.More != nil {
-			fmt.Fprintf(&b, ", more %t", *e.Response.More)
-		}
-		if e.Response.Truncated {
-			b.WriteString(" (summary truncated)")
-		}
-		b.WriteString(".\n")
 		for _, h := range e.Response.Hubs {
-			fmt.Fprintf(&b, "  - Hub %s: style %s, type %s, size %d, %d items, more %t.\n", strconv.Quote(h.Identifier), strconv.Quote(h.Style), strconv.Quote(h.Type), h.Size, h.ItemCount, h.More)
+			fields := []string{fmt.Sprintf("style %q", h.Style), fmt.Sprintf("type %q", h.Type)}
+			fields = appendReportCount(fields, h.Size, "size %d")
+			fields = appendReportCount(fields, h.ItemCount, "%d items")
+			fields = append(fields, fmt.Sprintf("more %t", h.More))
+			if h.TitlesTruncated {
+				fields = append(fields, "some item titles were omitted")
+			}
+			fmt.Fprintf(&b, "  - Hub %q: %s.\n", h.Identifier, strings.Join(fields, ", "))
 			for _, title := range h.Items {
 				fmt.Fprintf(&b, "  - item: %s\n", strconv.Quote(title))
 			}
@@ -333,11 +407,12 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 			printed := 0
 			for i, line := range bytes.Split(file.body, []byte("\n")) {
 				var entry exportLog
-				if json.Unmarshal(line, &entry) != nil || (!strings.EqualFold(entry.Level, "WARN") && !strings.EqualFold(entry.Level, "ERROR")) {
+				if json.Unmarshal(line, &entry) != nil || (!serverLogSignal(entry.Msg) &&
+					!strings.EqualFold(entry.Level, "WARN") && !strings.EqualFold(entry.Level, "ERROR")) {
 					continue
 				}
 				if printed == 0 {
-					b.WriteString("\n## Server warnings and errors\n\n")
+					b.WriteString("\n## Server log highlights\n\n")
 				}
 				if printed == 64 {
 					b.WriteString("Additional log records are in logs/capture.log.\n")
@@ -346,6 +421,12 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 				fmt.Fprintf(&b, "- %s: %s", entry.At.UTC().Format("15:04:05.000"), strconv.Quote(entry.Msg))
 				if entry.Route != "" {
 					fmt.Fprintf(&b, " on %s", strconv.Quote(entry.Route))
+				}
+				if entry.Phase != "" {
+					fmt.Fprintf(&b, " — %s", entry.Phase)
+				}
+				if entry.Outcome != "" {
+					fmt.Fprintf(&b, ": %s", entry.Outcome)
 				}
 				if entry.Dur != "" {
 					fmt.Fprintf(&b, " (%s)", strconv.Quote(entry.Dur))

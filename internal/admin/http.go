@@ -118,6 +118,18 @@ func isMutating(r *http.Request) bool {
 	return true
 }
 
+func pluginPackageUpload(path string) bool {
+	if path == "/api/plugins/install" {
+		return true
+	}
+	rest, ok := strings.CutPrefix(path, "/api/plugins/")
+	if !ok {
+		return false
+	}
+	id, action, ok := strings.Cut(rest, "/")
+	return ok && id != "" && action == "update"
+}
+
 // binaryUploads are the endpoints that take a raw file body
 // (application/octet-stream) instead of JSON.
 var binaryUploads = map[string]bool{
@@ -149,7 +161,7 @@ func csrfOK(r *http.Request) bool {
 	if r.Header.Get("X-Ether-Request") != "1" {
 		return false
 	}
-	if r.ContentLength > 0 {
+	if r.ContentLength != 0 {
 		ct := r.Header.Get("Content-Type")
 		if i := strings.IndexByte(ct, ';'); i >= 0 {
 			ct = ct[:i]
@@ -165,8 +177,8 @@ func csrfOK(r *http.Request) bool {
 			if csvUploads[r.URL.Path] && (strings.EqualFold(ct, "text/csv") || strings.EqualFold(ct, "application/octet-stream")) {
 				return true
 			}
-			// Plugin install and owner media, Vela skin, wordmark, and app icon uploads post files as multipart from the console.
-			if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/plugins/install" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
+			// Console file uploads can post multipart from a same-origin page.
+			if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/cache/vault/import" || pluginPackageUpload(r.URL.Path) || r.URL.Path == "/api/releases/nzb" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
 				return true
 			}
 		}

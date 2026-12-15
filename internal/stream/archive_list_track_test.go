@@ -345,8 +345,9 @@ func TestArchiveMemberScanDuringFileIdentification(t *testing.T) {
 	}()
 	defer func() { close(stop); <-done }()
 	for range 25 {
-		members, err := e.scanArchiveMembers(context.Background(), doc)
-		if err != nil || len(members[0]) != 1 || members[0][0].Path != "track.flac" {
+		sets, err := e.scanArchiveSets(context.Background(), doc)
+		members := sets[0].Members
+		if err != nil || sets[0].Err != nil || len(members) != 1 || members[0].Path != "track.flac" {
 			t.Fatalf("members = %+v, error = %v", members, err)
 		}
 	}

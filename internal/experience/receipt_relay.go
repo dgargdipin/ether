@@ -3,6 +3,7 @@ package experience
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"math"
 
 	"github.com/braedonsaunders/ether/internal/handles/capability"
@@ -45,7 +46,7 @@ func (s *Receipts) bindHeaders(ctx context.Context, tx *sql.Tx, headers []capabi
 	}
 	// An expired receipt authorizes nothing and maintenance drains it, so only
 	// live receipts are charged; the admission trigger counts the same way.
-	return capability.AdmitPageHeadersInTx(ctx, s.opts.DB, tx, headers, capability.Limits{PerScope: receiptPerScope, PerShard: receiptPerShard, LiveAfterMillis: s.opts.Now().Unix() * 1000})
+	return tagReceiptCapacity(capability.AdmitPageHeadersInTx(ctx, s.opts.DB, tx, headers, capability.Limits{PerScope: receiptPerScope, PerShard: receiptPerShard, LiveAfterMillis: s.opts.Now().Unix() * 1000}))
 }
 
 func (s *Receipts) dropHeaders(ctx context.Context, tx *sql.Tx, scope capability.HeaderScope, digests []string) error {
@@ -107,4 +108,16 @@ func (s *Receipts) sweepExpired(ctx context.Context, tx *sql.Tx, viewer int64, d
 		}
 	}
 	return nil
+}
+
+// tagReceiptCapacity names the receipt-relay quota that refused an admission.
+// Other errors, and nil, pass through unchanged.
+func tagReceiptCapacity(err error) error {
+	var capacity *capability.CapacityError
+	if errors.As(err, &capacity) && capacity.Domain == "" {
+		tagged := *capacity
+		tagged.Domain = "receipt-relay"
+		return &tagged
+	}
+	return err
 }

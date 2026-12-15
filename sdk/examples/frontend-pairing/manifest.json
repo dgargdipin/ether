@@ -1,0 +1,25 @@
+{
+  "id": "org.ether.examples.pocket-reader",
+  "name": "Pocket Reader",
+  "version": "1.0.0",
+  "description": "Example device sign-in for a frontend adapter.",
+  "ether": {
+    "protocol": 1,
+    "kind": "extension",
+    "summary": "Let a reader app sign in with a code.",
+    "capabilities": ["frontend_adapter"],
+    "runtime": { "kind": "hosted", "entry": "plugin.js" },
+    "contributes": {
+      "frontendAdapters": [
+        {
+          "key": "reader",
+          "label": "Pocket Reader",
+          "protocolHint": "custom",
+          "pathPrefix": "/pocket-reader",
+          "auth": "ether_token",
+          "pairingPaths": ["/auth/device", "/auth/token", "/auth/exchange"]
+        }
+      ]
+    }
+  }
+}

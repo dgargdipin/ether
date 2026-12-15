@@ -45,6 +45,26 @@ test("maps recorded channels, guide, and streams without network", async () => {
   assert.ok(s.streams[0].url.includes("fixture-token"));
 });
 
+test("publishes the earlier expiry from the boot JWT", async () => {
+  const exp = 1_700_000_000;
+  const payload = Buffer.from(JSON.stringify({ exp })).toString("base64url");
+  const sessionToken = `header.${payload}.signature`;
+  const host = createMockHostClient({
+    httpHandler: (r) => ({
+      status: 200,
+      headers: {},
+      body: r.url.includes("boot.pluto.tv")
+        ? JSON.stringify({ ...JSON.parse(boot), sessionToken })
+        : channels,
+    }),
+  });
+  const id = JSON.parse(channels)[0]._id;
+  const res = await createPlugin(host).dispatch({ path: `/stream/tv/${id}.json` });
+  const { streams } = res.body as { streams: { url: string; expiresAt: string }[] };
+  assert.equal(streams[0].expiresAt, new Date(exp * 1000).toISOString());
+  assert.equal(new URL(streams[0].url).searchParams.get("jwt"), sessionToken);
+});
+
 test("fetches small channel list first, slices 26h guide window, and skips Testing channels", async () => {
   const base = JSON.parse(channels);
   const lineupOnly = [

@@ -3,6 +3,7 @@ package notinterested
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -69,11 +70,18 @@ func (s *Service) Snapshot(ctx context.Context, v *core.User) ([]Entry, uint64, 
 		return nil, 0, err
 	}
 	entries := make([]Entry, 0, len(candidates))
+	keys := make([]core.RatingKey, 0, len(candidates))
 	for _, c := range candidates {
-		key, e := core.ParseRatingKey(c.key)
-		if e == nil && valid(key) && s.o.Allowed(ctx, viewer, key) {
+		key, err := core.ParseRatingKey(c.key)
+		if err == nil && valid(key) {
+			keys = append(keys, key)
 			entries = append(entries, Entry{Key: key, AddedAt: time.Unix(0, c.at).UTC()})
 		}
 	}
+	allowed, err := s.allowedKeys(ctx, viewer, keys)
+	if err != nil {
+		return nil, 0, err
+	}
+	entries = slices.DeleteFunc(entries, func(entry Entry) bool { return !allowed[entry.Key] })
 	return entries, uint64(revision), nil
 }

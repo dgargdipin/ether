@@ -1,9 +1,7 @@
 package silo
 
 import (
-	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -40,7 +38,11 @@ func (i *instance) notInterestedItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entry, err := i.host.Experience.NotInterestedItem(r.Context(), v, device(r), key)
-	if err != nil || entry.Key != key {
+	if err != nil {
+		personalItemError(w, err)
+		return
+	}
+	if entry.Key != key {
 		http.NotFound(w, r)
 		return
 	}
@@ -52,75 +54,7 @@ func (i *instance) notInterestedItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) notInterestedList(w http.ResponseWriter, r *http.Request) {
-	v, credential, err := i.viewer(r)
-	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-	if i.host.Experience == nil {
-		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	limit, offset := 50, 0
-	if raw := r.URL.Query().Get("limit"); raw != "" {
-		limit, err = paging.ParseLimit(raw, limit, 200)
-		if err != nil {
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-			return
-		}
-	}
-	if raw := r.URL.Query().Get("cursor"); raw != "" {
-		offset, err = paging.ParseOffset(raw, limit)
-		if err != nil || offset < 0 {
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-			return
-		}
-	}
-	page, err := i.host.Experience.NotInterested(r.Context(), v, device(r), frontend.PageQuery{Offset: offset, Limit: limit})
-	if err != nil {
-		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	items := make([]any, 0, len(page.Items))
-	if batch, ok := i.host.Experience.(frontend.TitleBatchReader); ok && len(page.Items) > 0 {
-		keys := make([]frontend.RatingKey, 0, len(page.Items))
-		for _, entry := range page.Items {
-			keys = append(keys, entry.Key)
-		}
-		titles, berr := batch.BatchTitles(r.Context(), v, keys)
-		if berr == nil {
-			allowedKeys := make([]frontend.RatingKey, 0, len(titles))
-			for _, t := range titles {
-				allowedKeys = append(allowedKeys, t.Key)
-			}
-			states, _ := i.host.Experience.UserData(r.Context(), v, allowedKeys)
-			for _, t := range titles {
-				state := states[t.Key]
-				state.IsNotInterested = true
-				item := titleDTO(t, state)
-				i.artwork(r, v, credential, t.Key, item)
-				items = append(items, item)
-			}
-		}
-	} else {
-		for _, entry := range page.Items {
-			detail, e := i.host.Experience.Item(frontend.WithNoContainerExpand(r.Context()), frontend.ItemRequest{Viewer: v, Device: device(r), Key: entry.Key})
-			if e != nil || detail.Title.Key != entry.Key {
-				continue
-			}
-			state := detail.UserData
-			state.IsNotInterested = true
-			item := titleDTO(detail.Title, state)
-			i.artwork(r, v, credential, entry.Key, item)
-			items = append(items, item)
-		}
-	}
-	pageInfo := map[string]any{"has_more": false}
-	if offset < page.Total && len(page.Items) > 0 && len(page.Items) < page.Total-offset {
-		pageInfo["has_more"] = true
-		pageInfo["next_cursor"] = strconv.Itoa(offset + len(page.Items))
-	}
-	reply(w, http.StatusOK, map[string]any{"items": items, "page": pageInfo})
+	i.personalList(w, r, frontend.NotInterestedList)
 }
 
 func (i *instance) notInterestedRoutes() error {

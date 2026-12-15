@@ -39,6 +39,9 @@ func (s *Service) probeSessionInput(ctx context.Context, ss *session) (*core.Med
 		return nil, err
 	}
 	key := probeCacheKey(ss)
+	if g := s.sessionGrant(ss); g != nil && g.copyInput != nil {
+		key = stableID("copy-first", g.copyInput.key.upstream, variantClass(g.variantCaps))
+	}
 	started := time.Now()
 	s.probeMu.Lock()
 	entry, found := s.probeCache[key]

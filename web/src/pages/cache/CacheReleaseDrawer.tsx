@@ -19,7 +19,7 @@ import {
 import { useAsync } from "../../lib/hooks";
 import { qualityLabel, rangeLabel, type ReleaseInfo } from "../../lib/releases";
 import { useTitle } from "../../lib/titles";
-import { searchLink } from "../releases/Pinned";
+import { releaseTitleHref } from "../libraries/browser/releaseTitleHref";
 import type { CacheSnapshot, ReleaseDetail } from "./Cache";
 import { isOpaqueId } from "./CacheExplorer";
 import {
@@ -170,7 +170,7 @@ function warmingRuleLabel(
         policy?.mode === "adaptive"
           ? t("Adaptive repeat-watch retention")
           : policy?.mode === "off"
-            ? t("Pass-through stream")
+            ? t("No disk cache")
             : t("On-demand stream retention");
       break;
   }
@@ -473,7 +473,7 @@ export function CacheReleaseDrawer({
               ) : null}
               {ratingKey ? (
                 <Link
-                  to={searchLink(String(ratingKey), title)}
+                  to={releaseTitleHref(String(ratingKey))}
                   className="inline-block text-xs font-medium text-primary hover:underline"
                 >
                   {t("Manage title releases")}

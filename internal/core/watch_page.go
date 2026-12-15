@@ -6,3 +6,7 @@ type WatchPage struct {
 	Page
 	Anchors map[RatingKey]WatchStatus
 }
+
+// ReadingCompletedThreshold is the reading fraction at which a book counts as
+// read. State and catalogue filters share it.
+const ReadingCompletedThreshold = 0.98

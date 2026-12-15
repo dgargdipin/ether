@@ -5,24 +5,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/config"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 )
 
-func (r *Runtime) attachExecution(ctx context.Context, id string) error {
+func (r *Runtime) attachExecution(ctx context.Context, candidate maintenanceCandidate) error {
+	id := candidate.fence.Session
 	route, err := r.route(ctx, id)
 	if err != nil {
 		return err
 	}
 	record, err := r.o.Placement.Lookup(ctx, id)
-	if err != nil || record.Fence != route.Fence || !record.Authority || record.Retired || !r.ownsCoordination(ctx, id) {
+	if err != nil || record.Fence != route.Fence || route.Fence != candidate.fence || !record.Authority || record.Retired || !r.stillCoordinates(ctx, candidate) {
 		return ErrDenied
 	}
 	admission, err := r.readExecutionAdmission(ctx, route)
@@ -34,11 +35,7 @@ func (r *Runtime) attachExecution(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	coordinator, err := r.CurrentCoordinator(ctx, id)
-	if err != nil {
-		return err
-	}
-	adapter, err := remotetranscode.NewAdapter(remotetranscode.AdapterOptions{RequestHeaders: r.coordinatorHeaders(id, coordinator.Epoch), Capabilities: r.o.RemoteCapabilities, Endpoint: ep, Client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}}, RecheckServer: check, Capacity: 1, Decide: r.o.Decide, Assign: func(context.Context, core.HLSRequest) (remotetranscode.Assignment, error) {
+	adapter, err := remotetranscode.NewAdapter(remotetranscode.AdapterOptions{RequestHeaders: r.coordinatorHeaders(id, candidate.epoch), Capabilities: r.o.RemoteCapabilities, Endpoint: ep, Client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}}, RecheckServer: check, Capacity: 1, Decide: r.o.Decide, Assign: func(context.Context, core.HLSRequest) (remotetranscode.Assignment, error) {
 		return remotetranscode.Assignment{}, ErrDenied
 	}})
 	if err != nil {
@@ -51,11 +48,15 @@ func (r *Runtime) attachExecution(ctx context.Context, id string) error {
 	}
 	// Coordination adoption transfers the registry once. Media readers never do
 	// this, and a repeated Stop must remain valid after the registry is removed.
-	if _, err := r.o.DB.ExecContext(ctx, `UPDATE plex_sessions SET node_id=?,updated_at=? WHERE id=? AND active=1 AND broker_managed=1 AND EXISTS (SELECT 1 FROM clusterplayback_coordinators c WHERE c.session=? AND c.node=? AND c.boot=? AND c.epoch=? AND c.deadline>?)`, r.o.Self.NodeID, time.Now().UnixMilli(), id, id, r.o.Self.NodeID, r.o.Self.Boot, coordinator.Epoch, time.Now().Add(r.o.ClockSkew).UnixMilli()); err != nil {
+	if !r.stillCoordinates(ctx, candidate) {
+		adapter.Close()
+		return ErrDenied
+	}
+	if _, err := r.o.DB.ExecContext(ctx, `UPDATE plex_sessions SET node_id=?,updated_at=? WHERE id=? AND active=1 AND broker_managed=1 AND EXISTS (SELECT 1 FROM clusterplayback_coordinators c JOIN placement_sessions p ON p.session=c.session AND p.generation=c.generation WHERE p.retired=0 AND c.session=? AND c.generation=? AND c.node=? AND c.boot=? AND c.epoch=? AND c.deadline>?)`, r.o.Self.NodeID, time.Now().UnixMilli(), id, id, candidate.fence.Generation, r.o.Self.NodeID, r.o.Self.Boot, candidate.epoch, time.Now().Add(r.o.ClockSkew).UnixMilli()); err != nil {
 		adapter.Close()
 		return err
 	}
-	x := &execution{epoch: coordinator.Epoch, adopted: true, route: route, reserved: true, adapter: adapter, session: session, retirement: session, done: make(chan struct{}), initial: &initialAdmission{route: route, request: cloneAdmissionRequest(admission.Request), commitmentIdentity: admission.Identity, commitment: admission.StartHash, hasCommitment: true}}
+	x := &execution{epoch: candidate.epoch, adopted: true, route: route, reserved: true, adapter: adapter, session: session, retirement: session, done: make(chan struct{}), initial: &initialAdmission{route: route, request: cloneAdmissionRequest(admission.Request), commitmentIdentity: admission.Identity, commitment: admission.StartHash, hasCommitment: true}}
 	if err := r.installAttachedExecution(id, x); err != nil {
 		adapter.Close()
 		return err

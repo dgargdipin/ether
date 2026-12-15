@@ -1,5 +1,7 @@
 import { evaluate, type Layer, type Value, type SceneBindings } from "../scene-renderer";
-export type Ease = "linear" | "in" | "out" | "inOut" | "back" | "elastic" | "spring";
+import { keyframeEasings, validKeyframes } from "./studio-validation";
+export type Ease = (typeof keyframeEasings)[number];
+type Keyframe = [number, Value, string?];
 export const isAnimated = (v: unknown): v is { keys: [number, Value, string?][] } =>
   !!v && typeof v === "object" && "keys" in v && Array.isArray(v.keys);
 export function valueAt(
@@ -20,7 +22,7 @@ export function setKeyframe(layer: Layer, prop: keyof Layer, time: number, value
   const existing = keys.find((k) => Math.abs(k[0] - at) < 0.00001);
   if (existing) existing[1] = value;
   else keys.push([at, value]);
-  return { ...layer, [prop]: { keys: keys.sort((a, b) => a[0] - b[0]) } };
+  return replaceKeyframes(layer, prop, keys);
 }
 export function moveKeyframe(layer: Layer, prop: keyof Layer, from: number, to: number): Layer {
   const v = layer[prop];
@@ -28,14 +30,17 @@ export function moveKeyframe(layer: Layer, prop: keyof Layer, from: number, to: 
   const key = v.keys.find((k) => k[0] === from);
   if (!key) return layer;
   const at = Math.max(0, Math.min(30, to));
-  return {
-    ...layer,
-    [prop]: {
-      keys: [...v.keys.filter((k) => k[0] !== from && k[0] !== at), [at, key[1], key[2]]].sort(
-        (a, b) => Number(a[0]) - Number(b[0]),
-      ),
-    },
-  };
+  if (at === from) return layer;
+  const moved = [...key] as typeof key;
+  moved[0] = at;
+  return replaceKeyframes(layer, prop, [
+    ...v.keys.filter((k) => k[0] !== from && k[0] !== at),
+    moved,
+  ]);
+}
+export function replaceKeyframes(layer: Layer, prop: keyof Layer, keys: Keyframe[]): Layer {
+  const curve = { keys: [...keys].sort((a, b) => a[0] - b[0]) };
+  return validKeyframes(curve, 30) ? { ...layer, [prop]: curve } : layer;
 }
 export function removeKeyframe(layer: Layer, prop: keyof Layer, time: number): Layer {
   const v = layer[prop];

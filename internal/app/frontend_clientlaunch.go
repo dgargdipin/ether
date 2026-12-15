@@ -214,26 +214,13 @@ func launchBytes(body []byte, name, mime string) clientlaunch.Resource {
 }
 
 func (a *App) openLaunchResource(ctx context.Context, access clientlaunch.Access, plan clientlaunch.Plan, name string) (clientlaunch.Resource, error) {
-	if asset, ok := strings.CutPrefix(name, "companion/"); ok && plan.Companion != nil {
-		body, found := a.pluginsRT.mgr.PackageFile(ctx, access.PluginID, plan.Companion.Dir+"/"+asset)
+	if packageName, ok := plan.PackageFile(name); ok {
+		body, found := a.pluginsRT.mgr.PackageFile(ctx, access.PluginID, packageName)
 		if !found {
 			return clientlaunch.Resource{}, core.ErrNotFound
 		}
-		return launchBytes(body, asset, ""), nil
-	}
-	module, moduleAllowed := plan.Modules[strings.TrimPrefix(name, "player/")]
-	moduleAllowed = moduleAllowed && strings.HasPrefix(name, "player/")
-	if name == "player/script" || moduleAllowed || (plan.PadDir != "" && strings.HasPrefix(name, "pad/")) {
-		packageName := plan.Script
-		if moduleAllowed {
-			packageName = module
-		}
-		if !moduleAllowed && name != "player/script" {
-			packageName = plan.PadDir + "/" + path.Base(name)
-		}
-		body, ok := a.pluginsRT.mgr.PackageFile(ctx, access.PluginID, packageName)
-		if !ok {
-			return clientlaunch.Resource{}, core.ErrNotFound
+		if asset, companion := strings.CutPrefix(name, "companion/"); companion {
+			return launchBytes(body, asset, ""), nil
 		}
 		return launchBytes(body, "player.js", "text/javascript; charset=utf-8"), nil
 	}

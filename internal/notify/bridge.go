@@ -36,7 +36,10 @@ var canonicalToLegacy = map[string]string{
 	"system.update.installed":    "update.installed",
 	"system.update.rolled_back":  "update.rolledback",
 	"system.backup.failed":       "backup.failed",
+	"system.problem.opened":      "problem.opened",
+	"system.problem.resolved":    "problem.resolved",
 	"viewer.account.joined":      "user.joined",
+	"viewer.release.reported":    "viewer.reported",
 	"library.title.available":    "title.available",
 	"flows.digest.scheduled":     "newsletter.weekly",
 }
@@ -74,6 +77,8 @@ func BridgeEventTypes() []string {
 
 // BridgeOptions configures an events.Bus -> notify.Service bridge.
 type BridgeOptions struct {
+	// EventTypes limits the bridge to these canonical events when provided.
+	EventTypes []string
 	// Name overrides the subscription name (defaults to "notify-bridge").
 	Name string
 	// BufferSize overrides the subscriber queue depth (defaults to bus default).
@@ -119,6 +124,7 @@ func (b *BusBridge) Stats() BridgeStats {
 func (b *BusBridge) Close() {
 	if b != nil && b.sub != nil {
 		b.sub.Unsubscribe()
+		b.sub.Wait()
 	}
 }
 
@@ -155,10 +161,14 @@ func StartBusBridge(ctx context.Context, svc *Service, bus *events.Bus, opts Bri
 		}
 	}
 
+	patterns := opts.EventTypes
+	if len(patterns) == 0 {
+		patterns = BridgeEventTypes()
+	}
 	b := &BusBridge{}
 	b.sub = bus.SubscribeFunc(ctx, events.SubscriptionOptions{
 		Name:          name,
-		Patterns:      BridgeEventTypes(),
+		Patterns:      patterns,
 		Buffer:        opts.BufferSize,
 		IncludeDryRun: false,
 	}, func(hctx context.Context, env events.Envelope) {
@@ -220,6 +230,19 @@ func MapEnvelopeToLegacyEvent(env events.Envelope) (Event, bool) {
 	}
 	ev.Title = clip(title, 500)
 	ev.Message = clip(msg, 8000)
+	if env.Type == events.EventPlaybackSessionFailed {
+		var failure events.PlaybackSessionFailedPayload
+		if json.Unmarshal(env.Payload, &failure) == nil {
+			addPlaybackFailure(&ev, failure)
+			if explicitTitle != "" {
+				ev.Title = clip(explicitTitle, 500)
+			}
+			if explicitMessage != "" {
+				ev.Message = clip(explicitMessage, 8000)
+			}
+		}
+	}
+
 	return ev, true
 }
 
@@ -338,6 +361,15 @@ func formatLegacyEvent(eventType string, p map[string]any) (string, string) {
 		kind := firstNonEmpty(payloadStr(p, "kind"), "scheduled")
 		errMsg := firstNonEmpty(payloadStr(p, "error"), "Backup failed.")
 		return "Backup failed (" + kind + ")", errMsg
+
+	case "system.problem.opened":
+		return "Problem: " + firstNonEmpty(payloadStr(p, "headline"), "Ether found a problem"), "Open Problems in the console for details."
+
+	case "system.problem.resolved":
+		return "Fixed: " + firstNonEmpty(payloadStr(p, "headline"), "a problem cleared up"), "This problem cleared up."
+
+	case "viewer.release.reported":
+		return "Viewer reported a problem", fmt.Sprintf("%s reported a bad copy of %s.", payloadStr(p, "username"), payloadStr(p, "titleName"))
 
 	case "viewer.account.joined":
 		user := firstNonEmpty(payloadStr(p, "username"), payloadStr(p, "viewerId"), "A viewer")

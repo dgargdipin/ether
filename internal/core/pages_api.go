@@ -37,10 +37,15 @@ type RowPresentation struct {
 	Trailer    bool   `json:"trailer,omitempty"`
 	// HideWatched is applied by the server; apps that rebuild a row's items
 	// themselves apply it too.
-	HideWatched bool `json:"hideWatched,omitempty"`
+	HideWatched      bool `json:"hideWatched,omitempty"`
+	HideEpisodeCount bool `json:"hideEpisodeCount,omitempty"`
 	// Surface marks a plugin surface row: a stub the app draws from the
 	// plugin's document (Vela only). Ether never sees its titles.
 	Surface *RowSurface `json:"surface,omitempty"`
+}
+
+func (p RowPresentation) HidesEpisodeCount(kind MediaType) bool {
+	return p.HideEpisodeCount && (kind == TypeShow || kind == TypeSeason)
 }
 
 // RowSurface identifies a plugin surface row (plugin screens §3b).
@@ -81,6 +86,8 @@ type PageLibrary struct {
 type PageTab struct {
 	Key   string `json:"key"`
 	Label string `json:"label"`
+	// Card is the default for rows on this tab when the row leaves it unset.
+	Card string `json:"-"`
 }
 
 // PageSummary is one entry of the designer's page picker (GET /pages).
@@ -109,8 +116,6 @@ type PageDocument struct {
 	Libraries []PageLibrary `json:"libraries,omitempty"`
 	// ViewersWithChanges lists viewers with a variant, most changes first.
 	ViewersWithChanges []ViewerChanges `json:"viewersWithChanges"`
-	// Defaults are the engine's page lengths when Length is 0.
-	DefaultLength int `json:"defaultLength"`
 }
 
 // ViewerChanges is a viewer with "changes just for them" on a page.
@@ -125,15 +130,17 @@ type PageSources struct {
 	Sources   []PageSource  `json:"sources"`
 	Libraries []PageLibrary `json:"libraries"`
 	// Collections are the owner's collections for the collection source.
-	Collections []CollectionRef `json:"collections,omitempty"`
+	Collections     []CollectionRef  `json:"collections,omitempty"`
+	SeasonalOptions []SeasonalOption `json:"seasonalOptions,omitempty"`
 }
 
 // CollectionRef names a collection for the source picker.
 type CollectionRef struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Count     int    `json:"count"`
-	MediaType string `json:"mediaType,omitempty"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Count        int      `json:"count"`
+	MediaType    string   `json:"mediaType,omitempty"`
+	ContentScope []string `json:"contentScope,omitempty"`
 }
 
 // PageSource is one entry of GET /pages/{key}/sources: a source and
@@ -164,8 +171,6 @@ type PagePreviewRequest struct {
 	Page *RowPage `json:"page,omitempty"`
 	// Viewer previews as a viewer; 0 is the typical viewer.
 	Viewer int64 `json:"viewer,omitempty"`
-	// Device is tv, mobile, web or desktop.
-	Device string `json:"device"`
 	// At is the moment to preview (date and time, server local).
 	At    time.Time `json:"at"`
 	Count int       `json:"count,omitempty"`
@@ -183,14 +188,13 @@ type PagePreview struct {
 }
 
 // PreviewCounts feeds the preview's summary line: the rows that count
-// toward the length, the length, and how they were placed.
+// on the page and how they were placed.
 type PreviewCounts struct {
 	Rows   int `json:"rows"`
-	Length int `json:"length"`
 	Pinned int `json:"pinned"`
 	Auto   int `json:"auto"`
 	// AppOnly counts rows only some apps draw (plugin rows Vela draws);
-	// they are not in Rows and don't count toward the length.
+	// they are reported separately from Rows.
 	AppOnly int `json:"appOnly"`
 }
 
@@ -237,7 +241,6 @@ type RowPreviewRequest struct {
 	Page           *RowPage  `json:"page,omitempty"`
 	Row            Row       `json:"row"`
 	Viewer         int64     `json:"viewer,omitempty"`
-	Device         string    `json:"device"`
 	At             time.Time `json:"at"`
 	Count          int       `json:"count,omitempty"`
 }
@@ -245,13 +248,14 @@ type RowPreviewRequest struct {
 // PageUsage is one place a collection is used (GET /collections/{id}/usage
 // returns {"uses": []PageUsage}).
 type PageUsage struct {
-	Page        PageKey `json:"page"`
-	PageName    string  `json:"pageName"`
-	RowID       string  `json:"rowId"`
-	ParentRowID string  `json:"parentRowId,omitempty"`
-	RowName     string  `json:"rowName"`
-	Placement   string  `json:"placement"` // pinned | show | auto | hide
-	Position    int     `json:"position,omitempty"`
+	PickedByEther bool    `json:"-"`
+	Page          PageKey `json:"page"`
+	PageName      string  `json:"pageName"`
+	RowID         string  `json:"rowId"`
+	ParentRowID   string  `json:"parentRowId,omitempty"`
+	RowName       string  `json:"rowName"`
+	Placement     string  `json:"placement"` // pinned | show | auto | hide
+	Position      int     `json:"position,omitempty"`
 	// Schedule is a plain-words summary ("Fri–Sat evenings"); "" any time.
 	Schedule string `json:"schedule,omitempty"`
 }

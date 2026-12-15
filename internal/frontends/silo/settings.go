@@ -1,7 +1,9 @@
 package silo
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -93,6 +95,29 @@ func (d settingDefinition) acceptsScope(scope string) bool {
 	return false
 }
 
+// settingInteger accepts all JSON number spellings of a whole number.
+func settingInteger(raw json.RawMessage) (int64, error) {
+	var number *float64
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return 0, err
+	}
+	if number == nil || math.Trunc(*number) != *number || *number < math.MinInt64 || *number >= -float64(math.MinInt64) {
+		return 0, errors.New("expected an integer")
+	}
+	return int64(*number), nil
+}
+
+func (d settingDefinition) normalizeInteger(raw json.RawMessage) (json.RawMessage, error) {
+	if (d.kind != "integer" && !d.numeric) || string(raw) == "null" {
+		return raw, nil
+	}
+	value, err := settingInteger(raw)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(strconv.FormatInt(value, 10)), nil
+}
+
 func (d settingDefinition) valid(raw json.RawMessage) bool {
 	if string(raw) == "null" {
 		return d.nullable
@@ -105,9 +130,12 @@ func (d settingDefinition) valid(raw json.RawMessage) bool {
 	case "boolean":
 		_, ok := value.(bool)
 		return ok
-	case "integer", "number":
+	case "integer":
+		n, err := settingInteger(raw)
+		return err == nil && (!d.hasMinimum || float64(n) >= d.minimum) && (!d.hasMaximum || float64(n) <= d.maximum)
+	case "number":
 		v, ok := value.(float64)
-		return ok && !math.IsInf(v, 0) && (d.kind != "integer" || math.Trunc(v) == v) && (!d.hasMinimum || v >= d.minimum) && (!d.hasMaximum || v <= d.maximum)
+		return ok && !math.IsInf(v, 0) && (!d.hasMinimum || v >= d.minimum) && (!d.hasMaximum || v <= d.maximum)
 	case "string":
 		_, ok := value.(string)
 		return ok
@@ -119,11 +147,11 @@ func (d settingDefinition) valid(raw json.RawMessage) bool {
 		return language.Valid(v)
 	case "enum":
 		if d.numeric {
-			v, ok := value.(float64)
-			if !ok || math.Trunc(v) != v {
+			v, err := settingInteger(raw)
+			if err != nil {
 				return false
 			}
-			text := strconv.FormatInt(int64(v), 10)
+			text := strconv.FormatInt(v, 10)
 			for _, choice := range d.choices {
 				if choice == text {
 					return true
@@ -297,118 +325,200 @@ func settingTrackScope(r *http.Request, i *instance, v *frontend.Viewer) fronten
 	return scope
 }
 
-func trackField(key string) bool {
-	switch key {
-	case "playback.audio_language", "playback.subtitle_language", "playback.subtitle_mode", "playback.subtitle_appearance", "playback.preferred_quality", "playback.max_bitrate_kbps":
-		return true
-	}
-	return false
+var trackFields = map[string]string{
+	"playback.audio_language":      "audio",
+	"playback.subtitle_language":   "subtitle",
+	"playback.subtitle_mode":       "subtitle_mode",
+	"playback.subtitle_appearance": "appearance",
+	"playback.max_bitrate_kbps":    "bitrate",
+	"playback.preferred_quality":   "height",
 }
 
-func (i *instance) setTrackValue(r *http.Request, v *frontend.Viewer, key, scope, id string, raw json.RawMessage) error {
-	svc, ok := i.host.TrackPreferences.(frontend.ScopedTrackPreferenceService)
-	if !ok {
-		return errors.New("shared track preferences unavailable")
+func profileTrackSetting(key string) bool {
+	switch trackFields[key] {
+	case "audio", "subtitle", "subtitle_mode", "height":
+		return true
+	default:
+		return false
 	}
-	var patch frontend.TrackPreferencePatch
-	field := ""
-	switch key {
-	case "playback.audio_language", "playback.subtitle_language":
-		var value *string
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return err
-		}
-		langs := []string{}
-		if value != nil && *value != "" {
-			langs = []string{*value}
-		}
-		if key == "playback.audio_language" {
-			patch.AudioLanguages = &langs
-			field = "audio"
-		} else {
-			patch.SubtitleLanguages = &langs
-			field = "subtitle"
-		}
-	case "playback.subtitle_mode":
+}
+
+func trackField(key string) bool { return trackFields[key] != "" }
+
+func firstLanguage(languages []string) string {
+	if len(languages) != 0 {
+		return languages[0]
+	}
+	return ""
+}
+
+func languageList(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return []string{value}
+}
+
+func qualityHeight(quality string) (int, error) {
+	if quality == "auto" || quality == "original" || quality == "" {
+		return 0, nil
+	}
+	if !settingDefinitions["playback.preferred_quality"].valid(json.RawMessage(strconv.Quote(quality))) {
+		return 0, frontend.ErrInvalidPreferences
+	}
+	return strconv.Atoi(strings.TrimSuffix(quality, "p"))
+}
+
+func trackTarget(scope, id string) (string, string, error) {
+	switch scope {
+	case "profile":
+		return "profile", "", nil
+	case "profile_device":
+		return "device", id, nil
+	case "profile_library":
+		return "library", id, nil
+	case "profile_series":
+		key, err := ids.ParseRatingKeyGUID(id)
+		return "series", strconv.FormatInt(int64(key), 10), err
+	default:
+		return "", "", frontend.ErrInvalidPreferences
+	}
+}
+
+func settingTrackEdit(key string, raw json.RawMessage, reset bool) (frontend.TrackPreferenceEdit, error) {
+	edit := frontend.TrackPreferenceEdit{PreserveLanguages: !reset, PreserveMode: !reset}
+	patch := &edit.Patch
+	switch trackFields[key] {
+	case "audio", "subtitle":
 		var value string
 		if err := json.Unmarshal(raw, &value); err != nil {
-			return err
+			return edit, err
+		}
+		languages := languageList(value)
+		if trackFields[key] == "audio" {
+			patch.AudioLanguages = &languages
+		} else {
+			patch.SubtitleLanguages = &languages
+		}
+	case "subtitle_mode":
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return edit, err
 		}
 		mode, ok := siloSubtitleMode(value)
 		if !ok {
-			return errors.New("unsupported subtitle mode")
+			return edit, frontend.ErrInvalidPreferences
 		}
 		patch.SubtitleMode = &mode
-		field = "subtitle_mode"
-	case "playback.subtitle_appearance":
-		if !validSubtitleAppearance(raw) {
-			return errors.New("unsupported subtitle appearance")
+	case "appearance":
+		if reset {
+			raw = nil
 		}
-		appearance := append(json.RawMessage(nil), raw...)
-		patch.SubtitleAppearance = &appearance
-		field = "appearance"
-	case "playback.max_bitrate_kbps":
-		var value *int
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return err
+		patch.SubtitleAppearance = &raw
+	case "bitrate":
+		bitrate := 0
+		if string(raw) != "null" {
+			value, err := settingInteger(raw)
+			if err != nil {
+				return edit, err
+			}
+			bitrate = int(value)
 		}
-		n := 0
-		if value != nil {
-			n = *value
-		}
-		patch.MaxBitrateKbps = &n
-		field = "bitrate"
-	case "playback.preferred_quality":
+		patch.MaxBitrateKbps = &bitrate
+	case "height":
 		var value string
 		if err := json.Unmarshal(raw, &value); err != nil {
-			return err
+			return edit, err
 		}
-		n := 0
-		if value != "auto" && value != "original" {
-			var err error
-			n, err = strconv.Atoi(strings.TrimSuffix(value, "p"))
-			if err != nil {
-				return err
-			}
-		}
-		patch.MaxHeight = &n
-		patch.PreferredQuality = &value
-		field = "height"
-	}
-	if scope == "profile" && key == "playback.subtitle_language" && patch.SubtitleLanguages != nil && len(*patch.SubtitleLanguages) == 1 {
-		if current, err := i.host.TrackPreferences.Get(r.Context(), v); err == nil && len(current.SubtitleLanguages) > 1 && current.SubtitleLanguages[0] == (*patch.SubtitleLanguages)[0] {
-			kept := append([]string(nil), current.SubtitleLanguages...)
-			patch.SubtitleLanguages = &kept
-		}
-	}
-	if scope == "profile" {
-		switch field {
-		case "audio":
-			return svc.SetAudio(r.Context(), v, *patch.AudioLanguages)
-		case "bitrate":
-			return svc.SetBitrate(r.Context(), v, *patch.MaxBitrateKbps)
-		case "height":
-			return svc.SetHeight(r.Context(), v, *patch.MaxHeight, *patch.PreferredQuality)
-		case "subtitle":
-			return svc.SetSubtitleLanguage(r.Context(), v, *patch.SubtitleLanguages)
-		case "subtitle_mode":
-			return svc.SetSubtitleMode(r.Context(), v, *patch.SubtitleMode)
-		case "appearance":
-			return svc.SetAppearance(r.Context(), v, *patch.SubtitleAppearance)
-		}
-	}
-	target := map[string]string{"profile_device": "device", "profile_library": "library", "profile_series": "series"}[scope]
-	if target == "" {
-		return errors.New("unsupported scope")
-	}
-	if target == "series" {
-		key, err := ids.ParseRatingKeyGUID(id)
+		height, err := qualityHeight(value)
 		if err != nil {
+			return edit, err
+		}
+		patch.MaxHeight, patch.PreferredQuality = &height, &value
+	default:
+		return edit, frontend.ErrInvalidPreferences
+	}
+	return edit, nil
+}
+
+func (i *instance) prepareTrackEdit(r *http.Request, v *frontend.Viewer, scope, id string, edit frontend.TrackPreferenceEdit) (func(*sql.Tx) (func(), error), error) {
+	svc, ok := i.host.TrackPreferences.(frontend.TransactionalTrackPreferences)
+	if !ok {
+		return nil, errors.New("transactional track preferences unavailable")
+	}
+	return svc.PrepareTrackEdit(r.Context(), v, scope, id, edit)
+}
+
+func (i *instance) writePreferences(r *http.Request, v *frontend.Viewer, write func(*sql.Tx, frontend.PreferenceRecords) error) error {
+	service, ok := i.host.Preferences.(frontend.PreferenceTransactions)
+	if !ok {
+		return errors.New("preference transactions unavailable")
+	}
+	for attempt := 0; attempt < 16; attempt++ {
+		err := service.TransactPreferences(r.Context(), v, write)
+		if !errors.Is(err, frontend.ErrPreferenceWriteConflict) {
 			return err
 		}
-		id = strconv.FormatInt(int64(key), 10)
 	}
-	return svc.SetScoped(r.Context(), v, target, id, patch)
+	return frontend.ErrPreferenceWriteConflict
+}
+
+func profileSettingField(key string) string {
+	for field, setting := range profileSettings {
+		if setting == key {
+			return field
+		}
+	}
+	return ""
+}
+
+func profileBlob(raw json.RawMessage, err error) (map[string]json.RawMessage, error) {
+	fields := map[string]json.RawMessage{}
+	if errors.Is(err, frontend.ErrPreferencesNotFound) {
+		return fields, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, frontend.ErrInvalidPreferences
+	}
+	return fields, nil
+}
+
+func updateProfileBlob(ctx context.Context, records frontend.PreferenceRecords, v *frontend.Viewer, update func(map[string]json.RawMessage)) error {
+	raw, _, _, err := records.GetVersioned(ctx, v, "profile", profileKey)
+	fields, err := profileBlob(raw, err)
+	if err != nil {
+		return err
+	}
+	update(fields)
+	fields["_updated_at"], _ = json.Marshal(time.Now().UTC().Format(time.RFC3339Nano))
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	_, _, err = records.PutVersioned(ctx, v, "profile", profileKey, encoded)
+	return err
+}
+
+func (i *instance) legacyProfileSetting(r *http.Request, v *frontend.Viewer, key string) (json.RawMessage, error) {
+	field := profileSettingField(key)
+	if field == "" {
+		return nil, nil
+	}
+	fields, err := profileBlob(i.host.Preferences.Get(r.Context(), v, "profile", profileKey))
+	if err != nil {
+		return nil, err
+	}
+	value := fields[field]
+	if field == "preferred_metadata_language" && string(value) == `""` {
+		value = json.RawMessage("null")
+	}
+	return value, nil
 }
 
 func (i *instance) getSetting(r *http.Request, viewer *frontend.Viewer, key, scope, id string) (storedSetting, bool, error) {
@@ -429,6 +539,49 @@ func (i *instance) getSetting(r *http.Request, viewer *frontend.Viewer, key, sco
 	}
 	value = storedSetting{Value: raw, Revision: revision, UpdatedAt: updated.Format(time.RFC3339Nano)}
 	return value, true, nil
+}
+
+type resolvedSetting struct {
+	value   json.RawMessage
+	source  string
+	scopeID string
+}
+
+func (i *instance) effectiveSetting(r *http.Request, viewer *frontend.Viewer, key string) (resolvedSetting, error) {
+	d := settingDefinitions[key]
+	fallback := resolvedSetting{value: json.RawMessage(d.defaultJSON), source: "default"}
+	if viewer == nil || i.host.Preferences == nil {
+		return fallback, nil
+	}
+	for _, scope := range []string{"profile_device", "profile_series", "profile_library", "profile_client", "profile", "account"} {
+		if !d.acceptsScope(scope) {
+			continue
+		}
+		id, ok := i.settingScope(r, viewer, scope)
+		if !ok {
+			continue
+		}
+		stored, found, err := i.getSetting(r, viewer, key, scope, id)
+		if err != nil {
+			return resolvedSetting{}, err
+		}
+		if found {
+			value, err := d.normalizeInteger(stored.Value)
+			return resolvedSetting{value: value, source: scope, scopeID: id}, err
+		}
+	}
+	// Older profile writes predate the revisioned settings store.
+	if d.acceptsScope("profile") && !trackField(key) {
+		value, err := i.legacyProfileSetting(r, viewer, key)
+		if err != nil {
+			return resolvedSetting{}, err
+		}
+		if value != nil {
+			value, err = d.normalizeInteger(value)
+			return resolvedSetting{value: value, source: "profile"}, err
+		}
+	}
+	return fallback, nil
 }
 
 func (i *instance) settingValues(w http.ResponseWriter, r *http.Request) {
@@ -455,6 +608,14 @@ func (i *instance) settingValues(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := make([]any, 0, len(keys))
+	var (
+		tracks       frontend.TrackPreferences
+		bitrate      int
+		height       int
+		quality      string
+		trackSources map[string]string
+		tracksLoaded bool
+	)
 	seen := map[string]bool{}
 	for _, key := range keys {
 		d, ok := settingDefinitions[key]
@@ -464,134 +625,93 @@ func (i *instance) settingValues(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[key] = true
 		row := map[string]any{"key": key, "value": json.RawMessage(d.defaultJSON), "source": "default", "definition_revision": d.contractRevision()}
-		for _, scope := range []string{"profile_device", "profile_series", "profile_library", "profile_client", "profile", "account"} {
-			if !d.acceptsScope(scope) {
-				continue
-			}
-			id, ok := i.settingScope(r, v, scope)
-			if !ok {
-				continue
-			}
-			stored, found, err := i.getSetting(r, v, key, scope, id)
+		if !trackField(key) {
+			setting, err := i.effectiveSetting(r, v, key)
 			if err != nil {
 				http.Error(w, "Unavailable", 503)
 				return
 			}
-			if !found {
-				continue
+			row["value"], row["source"] = setting.value, setting.source
+			if setting.source != "default" {
+				row["scope"] = setting.source
+				if setting.source != "account" {
+					row["profile_id"] = i.viewerWireID(r.Context(), v.ID)
+				}
 			}
-			row["value"] = stored.Value
-			row["source"] = scope
-			row["scope"] = scope
-			if scope != "account" {
-				row["profile_id"] = i.viewerWireID(r.Context(), v.ID)
-			}
-			switch scope {
+			switch setting.source {
 			case "profile_device":
-				row["device_id"] = id
+				row["device_id"] = setting.scopeID
 			case "profile_client":
-				row["client_family"] = id
+				row["client_family"] = setting.scopeID
 			case "profile_library":
-				row["library_id"], _ = i.wireID(r.Context(), "library", id)
+				row["library_id"], _ = i.wireID(r.Context(), "library", setting.scopeID)
 			case "profile_series":
-				row["series_id"] = id
+				row["series_id"] = setting.scopeID
 			}
-			break
+			items = append(items, row)
+			continue
 		}
-		// Older profile writes predate the revisioned settings store. Read
-		// their saved value until the corresponding setting is explicitly set.
-		if row["source"] == "default" && d.acceptsScope("profile") && !trackField(key) {
-			for field, settingKey := range profileSettings {
-				if settingKey != key {
-					continue
-				}
-				raw, err := i.host.Preferences.Get(r.Context(), v, "profile", profileKey)
-				if err != nil && !errors.Is(err, frontend.ErrPreferencesNotFound) {
-					http.Error(w, "Unavailable", 503)
-					return
-				}
-				if err == nil {
-					var saved map[string]any
-					if json.Unmarshal(raw, &saved) != nil {
-						http.Error(w, "Unavailable", 503)
-						return
-					}
-					if value, ok := saved[field]; ok {
-						if field == "preferred_metadata_language" && value == "" {
-							value = nil
-						}
-						row["value"], row["source"], row["scope"], row["profile_id"] = value, "profile", "profile", i.viewerWireID(r.Context(), v.ID)
-					}
-				}
-				break
-			}
-		}
-		if trackField(key) {
-			delete(row, "scope")
-			delete(row, "profile_id")
-			delete(row, "device_id")
-			delete(row, "client_family")
-			delete(row, "library_id")
-			delete(row, "series_id")
-			row["source"] = "default"
+		// Every playback field must come from the same resolved rules and sources.
+		if !tracksLoaded {
 			svc, ok := i.host.TrackPreferences.(frontend.ScopedTrackPreferenceService)
 			if !ok {
 				http.Error(w, "Unavailable", 503)
 				return
 			}
-			tracks, bitrate, height, quality, sources, e := svc.GetScoped(r.Context(), v, settingTrackScope(r, i, v))
-			if e != nil {
+			tracks, bitrate, height, quality, trackSources, err = svc.GetScoped(r.Context(), v, settingTrackScope(r, i, v))
+			if err != nil {
 				http.Error(w, "Unavailable", 503)
 				return
 			}
-			switch key {
-			case "playback.audio_language":
-				if len(tracks.AudioLanguages) > 0 {
-					row["value"] = tracks.AudioLanguages[0]
-				} else {
-					row["value"] = nil
-				}
-			case "playback.subtitle_language":
-				if len(tracks.SubtitleLanguages) > 0 {
-					row["value"] = tracks.SubtitleLanguages[0]
-				} else {
-					row["value"] = nil
-				}
-			case "playback.subtitle_mode":
-				row["value"] = map[string]string{"off": "off", "always": "always", "foreign-only": "auto", "forced-only": "auto"}[tracks.SubtitleMode]
-			case "playback.subtitle_appearance":
-				if len(tracks.SubtitleAppearance) > 0 && validSubtitleAppearance(tracks.SubtitleAppearance) {
-					row["value"] = json.RawMessage(tracks.SubtitleAppearance)
-				}
-			case "playback.max_bitrate_kbps":
-				if bitrate > 0 {
-					row["value"] = bitrate
-				} else {
-					row["value"] = nil
-				}
-			case "playback.preferred_quality":
-				if quality != "" {
-					row["value"] = quality
-				} else if height > 0 {
-					row["value"] = strconv.Itoa(height) + "p"
-				} else {
-					row["value"] = "auto"
-				}
+			tracksLoaded = true
+		}
+		switch key {
+		case "playback.audio_language":
+			if len(tracks.AudioLanguages) > 0 {
+				row["value"] = tracks.AudioLanguages[0]
+			} else {
+				row["value"] = nil
 			}
-			field := map[string]string{"playback.audio_language": "audio", "playback.subtitle_language": "subtitle", "playback.subtitle_mode": "subtitle_mode", "playback.subtitle_appearance": "appearance", "playback.max_bitrate_kbps": "bitrate", "playback.preferred_quality": "height"}[key]
-			scope := map[string]string{"device": "profile_device", "series": "profile_series", "library": "profile_library", "profile": "profile"}[sources[field]]
-			if scope != "" {
-				row["source"], row["scope"], row["profile_id"] = scope, scope, i.viewerWireID(r.Context(), v.ID)
+		case "playback.subtitle_language":
+			if len(tracks.SubtitleLanguages) > 0 {
+				row["value"] = tracks.SubtitleLanguages[0]
+			} else {
+				row["value"] = nil
 			}
-			if id, ok := i.settingScope(r, v, scope); ok {
-				switch scope {
-				case "profile_device":
-					row["device_id"] = id
-				case "profile_library":
-					row["library_id"], _ = i.wireID(r.Context(), "library", id)
-				case "profile_series":
-					row["series_id"] = id
-				}
+		case "playback.subtitle_mode":
+			row["value"] = map[string]string{"off": "off", "always": "always", "foreign-only": "auto", "forced-only": "auto"}[tracks.SubtitleMode]
+		case "playback.subtitle_appearance":
+			if len(tracks.SubtitleAppearance) > 0 && validSubtitleAppearance(tracks.SubtitleAppearance) {
+				row["value"] = json.RawMessage(tracks.SubtitleAppearance)
+			}
+		case "playback.max_bitrate_kbps":
+			if bitrate > 0 {
+				row["value"] = bitrate
+			} else {
+				row["value"] = nil
+			}
+		case "playback.preferred_quality":
+			if quality != "" {
+				row["value"] = quality
+			} else if height > 0 {
+				row["value"] = strconv.Itoa(height) + "p"
+			} else {
+				row["value"] = "auto"
+			}
+		}
+		field := trackFields[key]
+		scope := map[string]string{"device": "profile_device", "series": "profile_series", "library": "profile_library", "profile": "profile"}[trackSources[field]]
+		if scope != "" {
+			row["source"], row["scope"], row["profile_id"] = scope, scope, i.viewerWireID(r.Context(), v.ID)
+		}
+		if id, ok := i.settingScope(r, v, scope); ok {
+			switch scope {
+			case "profile_device":
+				row["device_id"] = id
+			case "profile_library":
+				row["library_id"], _ = i.wireID(r.Context(), "library", id)
+			case "profile_series":
+				row["series_id"] = id
 			}
 		}
 		items = append(items, row)
@@ -617,100 +737,93 @@ func (i *instance) settingWrite(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unsupported", 422)
 		return
 	}
-	if r.Method == "DELETE" {
-		if trackField(key) {
-			originalID := id
-			svc, ok := i.host.TrackPreferences.(frontend.ScopedTrackPreferenceService)
-			if !ok {
-				http.Error(w, "Unavailable", 503)
-				return
-			}
-			if scope == "profile" {
-				if err := i.setTrackValue(r, v, key, scope, id, json.RawMessage(d.defaultJSON)); err != nil {
-					http.Error(w, "Unavailable", 503)
-					return
-				}
-			} else {
-				target := map[string]string{"profile_device": "device", "profile_library": "library", "profile_series": "series"}[scope]
-				field := map[string]string{"playback.audio_language": "audio", "playback.subtitle_language": "subtitle", "playback.subtitle_mode": "subtitle_mode", "playback.subtitle_appearance": "appearance", "playback.max_bitrate_kbps": "bitrate", "playback.preferred_quality": "height"}[key]
-				if target == "series" {
-					k, e := ids.ParseRatingKeyGUID(id)
-					if e != nil {
-						http.Error(w, "Bad Request", 400)
-						return
-					}
-					id = strconv.FormatInt(int64(k), 10)
-				}
-				if target == "" || svc.DeleteScoped(r.Context(), v, target, id, field) != nil {
-					http.Error(w, "Unavailable", 503)
-					return
-				}
-			}
-			if err := i.host.Preferences.Delete(r.Context(), v, settingsClient(scope, originalID), key); err != nil {
-				http.Error(w, "Unavailable", 503)
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
+	reset := r.Method == "DELETE"
+	value := json.RawMessage(d.defaultJSON)
+	if !reset {
+		var body struct {
+			Value json.RawMessage `json:"value"`
+		}
+		if decode(r, &body) != nil || !d.valid(body.Value) || (key == "playback.subtitle_appearance" && !validSubtitleAppearance(body.Value)) {
+			http.Error(w, "Bad Request", 400)
 			return
 		}
-		if err := i.host.Preferences.Delete(r.Context(), v, settingsClient(scope, id), key); err != nil {
+		value, err = d.normalizeInteger(body.Value)
+		if err != nil {
+			http.Error(w, "Bad Request", 400)
+			return
+		}
+	}
+	client := settingsClient(scope, id)
+	stored := storedSetting{Value: value}
+	var prepare func(*sql.Tx) (func(), error)
+	if trackField(key) {
+		target, targetID, err := trackTarget(scope, id)
+		if err != nil {
+			http.Error(w, "Bad Request", 400)
+			return
+		}
+		edit, err := settingTrackEdit(key, value, reset)
+		if err != nil {
+			http.Error(w, "Bad Request", 400)
+			return
+		}
+		if reset && scope != "profile" {
+			edit.ClearField = trackFields[key]
+		}
+		prepare, err = i.prepareTrackEdit(r, v, target, targetID, edit)
+		if err != nil {
 			http.Error(w, "Unavailable", 503)
 			return
 		}
-		if scope == "profile" {
-			for field, settingKey := range profileSettings {
-				if settingKey != key {
-					continue
-				}
-				raw, err := i.host.Preferences.Get(r.Context(), v, "profile", profileKey)
-				if err != nil && !errors.Is(err, frontend.ErrPreferencesNotFound) {
-					http.Error(w, "Unavailable", 503)
-					return
-				}
-				if err == nil {
-					var legacy map[string]any
-					if json.Unmarshal(raw, &legacy) != nil {
-						http.Error(w, "Unavailable", 503)
-						return
-					}
-					delete(legacy, field)
-					encoded, err := json.Marshal(legacy)
-					if err != nil || i.host.Preferences.Put(r.Context(), v, "profile", profileKey, encoded) != nil {
-						http.Error(w, "Unavailable", 503)
-						return
-					}
-				}
-				break
+	}
+	ctx := r.Context()
+	var afterCommit func()
+	write := func(tx *sql.Tx, records frontend.PreferenceRecords) error {
+		if reset {
+			if err := records.Delete(ctx, v, client, key); err != nil {
+				return err
 			}
+			if scope == "profile" {
+				field := profileSettingField(key)
+				if field != "" || profileTrackSetting(key) {
+					if err := updateProfileBlob(ctx, records, v, func(fields map[string]json.RawMessage) {
+						if field != "" {
+							delete(fields, field)
+						}
+					}); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			rev, updated, err := records.PutVersioned(ctx, v, client, key, value)
+			if err != nil {
+				return err
+			}
+			stored.Revision, stored.UpdatedAt = rev, updated.Format(time.RFC3339Nano)
 		}
+		if prepare != nil {
+			var err error
+			afterCommit, err = prepare(tx)
+			return err
+		}
+		return nil
+	}
+	if err := i.writePreferences(r, v, write); err != nil {
+		if errors.Is(err, frontend.ErrInvalidPreferences) {
+			http.Error(w, "Bad Request", 400)
+		} else {
+			http.Error(w, "Unavailable", 503)
+		}
+		return
+	}
+	if afterCommit != nil {
+		afterCommit()
+	}
+	if reset {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	var body struct {
-		Value json.RawMessage `json:"value"`
-	}
-	if decode(r, &body) != nil || !d.valid(body.Value) || (key == "playback.subtitle_appearance" && !validSubtitleAppearance(body.Value)) {
-		http.Error(w, "Bad Request", 400)
-		return
-	}
-	stored := storedSetting{Value: body.Value}
-	service, ok := i.host.Preferences.(frontend.VersionedPreferences)
-	if !ok {
-		http.Error(w, "Unavailable", 503)
-		return
-	}
-	revision, updated, err := service.PutVersioned(r.Context(), v, settingsClient(scope, id), key, body.Value)
-	if err != nil {
-		http.Error(w, "Unavailable", 503)
-		return
-	}
-	if trackField(key) {
-		if err := i.setTrackValue(r, v, key, scope, id, body.Value); err != nil {
-			http.Error(w, "Unavailable", 503)
-			return
-		}
-	}
-	stored.Revision, stored.UpdatedAt = revision, updated.Format(time.RFC3339Nano)
 	row := map[string]any{"key": key, "scope": scope, "value": stored.Value, "revision": stored.Revision, "updated_at": stored.UpdatedAt}
 	if scope != "account" {
 		row["profile_id"] = i.viewerWireID(r.Context(), v.ID)

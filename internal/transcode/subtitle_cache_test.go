@@ -29,7 +29,7 @@ func (r *countingSubtitleRunner) Run(ctx context.Context, c Command) error {
 // concurrent requests for it, from any session of that source, share it.
 func TestSubtitleExtractedOncePerSource(t *testing.T) {
 	r := &countingSubtitleRunner{release: make(chan struct{})}
-	m := &Manager{runner: r, ffmpeg: "ffmpeg"}
+	m := (&Manager{runner: r}).setTestState(hardwareState{ffmpeg: "ffmpeg"})
 	ctx := WithSubtitleSource(context.Background(), "release-1")
 	var wg sync.WaitGroup
 	outs := make([]strings.Builder, 4)

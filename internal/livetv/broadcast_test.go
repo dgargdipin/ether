@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -540,6 +541,137 @@ func TestPCMFadeContinuesEmittedEndpoint(t *testing.T) {
 		if got != want {
 			t.Fatalf("splice channel %d: first sample %d, endpoint %d", ch, got, want)
 		}
+	}
+}
+
+func TestSteadyBroadcastBridgesLateProgrammeOnTheOutputClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		format := smallBroadcastFormat()
+		format.FPSNum, format.FPSDen = 25, 1
+		plan := broadcastPlan{id: "programme", programme: true}
+		b, err := newBroadcast(t.Context(), &broadcastFakeRunner{}, broadcastFakePlanner{plan: plan}, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.close()
+		b.burstNoWait = true
+		input := &broadcastInput{plan: plan, started: b.origin, frames: make(chan transcode.RawFrame, 8)}
+		b.current = input
+		queue := newBroadcastFrameQueue(format.FPSNum)
+		defer queue.close()
+		b.renditions["test"] = &broadcastRendition{queue: queue}
+		makeFrame := func(picture, sound byte) transcode.RawFrame {
+			frame := blackFrame(format, tickSamples(format, b.tick))
+			frame.Video[0] = picture
+			frame.PCM = bytes.Repeat([]byte{sound}, len(frame.PCM))
+			return frame
+		}
+		checkOutput := func(now time.Time, picture, sound byte) {
+			t.Helper()
+			if !b.step(now) || queue.pending() != 1 {
+				t.Fatalf("tick %d did not produce exactly one frame", b.tick)
+			}
+			got, ok := queue.pop(t.Context())
+			defer got.ReleaseVideo()
+			if !ok || b.mode != plan.id || !got.OutputTime.Equal(now) ||
+				got.Video[0] != picture || got.PCM[len(got.PCM)-1] != sound {
+				t.Fatalf("tick %d changed the programme picture, audio, or timestamp", b.tick)
+			}
+			b.tick++
+		}
+		first := makeFrame(40, 12)
+		input.frames <- first
+		checkOutput(b.origin, 40, 12)
+
+		for range 2 {
+			time.Sleep(format.FrameTime(1))
+			checkOutput(time.Now(), 40, 12)
+		}
+		time.Sleep(format.FrameTime(1))
+		input.frames <- makeFrame(41, 20)
+		checkOutput(time.Now(), 41, 20)
+		if b.lead != 0 || input.stalledNoted {
+			t.Fatal("an isolated gap changed the output schedule or marked the decoder stalled")
+		}
+	})
+}
+
+type steadyHoldTestPlanner struct{ broadcastFakePlanner }
+
+func (steadyHoldTestPlanner) holdStalled() time.Duration { return steadyHoldPicture }
+
+func TestSteadyBroadcastHoldsAfterSustainedStarvation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		format := smallBroadcastFormat()
+		plan := broadcastPlan{id: "programme", programme: true}
+		planner := steadyHoldTestPlanner{broadcastFakePlanner{plan: plan}}
+		b, err := newBroadcast(t.Context(), &broadcastFakeRunner{}, planner, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.close()
+		b.burstNoWait = true
+		input := &broadcastInput{plan: plan, started: b.origin, frames: make(chan transcode.RawFrame, 8)}
+		b.current = input
+		input.frames <- blackFrame(format, tickSamples(format, 0))
+		if !b.step(b.origin) {
+			t.Fatal("first programme tick did not air")
+		}
+		b.tick++
+		for gap := format.FrameTime(b.tick); gap < steadyHoldPicture; gap = format.FrameTime(b.tick) {
+			time.Sleep(time.Until(b.origin.Add(gap)))
+			want := "hold"
+			if gap <= liveAudioBridge {
+				want = plan.id
+			}
+			if !b.step(time.Now()) || b.mode != want {
+				t.Fatalf("at %v, mode = %q, want an output tick in %q", gap, b.mode, want)
+			}
+			b.tick++
+		}
+		input.frames <- blackFrame(format, tickSamples(format, b.tick))
+		time.Sleep(time.Until(b.origin.Add(format.FrameTime(b.tick))))
+		if !b.step(time.Now()) || b.mode != plan.id || len(input.frames) != 0 {
+			t.Fatal("the first returning frame did not air immediately")
+		}
+	})
+}
+
+func TestSteadySlowVideoRequiresSustainedDecodeDeficit(t *testing.T) {
+	start := time.Unix(1000, 0)
+	for _, tc := range []struct {
+		name     string
+		decode   int
+		upstream int
+		reserve  time.Duration
+		refill   bool
+		slow     bool
+	}{
+		{name: "ordinary reserve pacing", decode: 96, upstream: 100, reserve: time.Second},
+		{name: "provider is slow", decode: 90, upstream: 90},
+		{name: "decoder queue refills", decode: 90, upstream: 100, refill: true},
+		{name: "decoder falls behind live edge", decode: 90, upstream: 100, slow: true},
+		{name: "decoder falls behind with reserve", decode: 90, upstream: 90, reserve: time.Second, slow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := UpstreamHealth{Kind: "ts", LiveSocket: true, ReserveDepth: tc.reserve, PaceAhead: 2 * time.Second}
+			d := &providerBroadcastDecoder{frame: time.Second / 100, inputHealth: func() UpstreamHealth { return h }}
+			for elapsed := time.Duration(0); elapsed <= slowDecodeWindow; elapsed += time.Second {
+				d.decodedPairs.Store(int64(elapsed/time.Second) * int64(tc.decode))
+				h.EdgePTS = int64(elapsed/time.Second) * int64(tc.upstream) * tsClockHz / 100
+				var decodedAhead time.Duration
+				if tc.refill && elapsed == slowDecodeWindow/2 {
+					decodedAhead = 250 * time.Millisecond
+				}
+				d.observeDecodeRate(start.Add(elapsed), decodedAhead)
+				if elapsed < slowDecodeWindow && d.slowVideo.Load() {
+					t.Fatal("requested CPU recovery before the measurement window elapsed")
+				}
+			}
+			if got := d.slowVideo.Load(); got != tc.slow {
+				t.Fatalf("slow decoder signal = %v, want %v", got, tc.slow)
+			}
+		})
 	}
 }
 

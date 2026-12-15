@@ -329,7 +329,7 @@ func TestRTXUnsupportedSeekFallsBackAndMarksDiscontinuity(t *testing.T) {
 func TestRTXDetectionRejectsUnsupportedPlatform(t *testing.T) {
 	m := rtxManager()
 	m.rtx = rtxBackendState{}
-	m.detectRTX(context.Background(), "linux")
+	m.detectRTX(context.Background(), "linux", m.cfg.RTXVideo.ExecutablePath)
 	if s := m.EnhancementStatus(); s.Available || !strings.Contains(s.Reason, "Windows") {
 		t.Fatalf("%+v", s)
 	}

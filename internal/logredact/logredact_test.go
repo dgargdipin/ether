@@ -130,7 +130,7 @@ func TestHandlerKeepsLevelsAndBenignAttrs(t *testing.T) {
 }
 
 func TestEtherCredentialNames(t *testing.T) {
-	for _, name := range []string{"X-Ether-Stream-Token", "X-Ether-Read-Token", "stream_token", "read_token", "X-Plex-Token", "api_key", "X-Ether-Admin-Token", "X-Ether-Recovery-Token", "plugin_token", "share_token", "download_token"} {
+	for _, name := range []string{"X-Ether-Stream-Token", "X-Ether-Read-Token", "X-Ether-Resolve-Token", "X-Ether-Viewer-Token", "stream_token", "read_token", "resolve_token", "viewer_token", "X-Plex-Token", "api_key", "X-Ether-Admin-Token", "X-Ether-Recovery-Token", "plugin_token", "share_token", "download_token"} {
 		for _, input := range []string{"/path?" + name + "=credential123", name + "=credential123", `{"` + name + `":"credential123"}`} {
 			if got := String(input); strings.Contains(got, "credential123") {
 				t.Errorf("%q leaked: %q", input, got)
@@ -146,7 +146,9 @@ func TestCapabilityShapesAreRedacted(t *testing.T) {
 		"/stremio/image/" + secret, "/m3u/image/" + secret, "/silo/api/v2/images/" + secret,
 		"/ether/api/addon-relay/" + secret + "/configure", "/src/session/" + secret,
 		"/sessions/lazy/" + secret + "/file", "/sessions/media/session/" + secret + "/file",
-		"X-Ether-Plugin-Credential: " + secret, "X-Ether-Backup-Password: " + secret, "X-Ether-Pick: " + secret,
+		"X-Ether-Plugin-Credential: " + secret, "X-Ether-Resolve-Token: " + secret, "map[X-Ether-Resolve-Token:[" + secret + "]]",
+		"X-Ether-Viewer-Token: " + secret, "map[X-Ether-Viewer-Token:[" + secret + "]]",
+		"X-Ether-Backup-Password: " + secret, "X-Ether-Pick: " + secret,
 		"X-Emby-Token: " + secret, "X-MediaBrowser-Token: " + secret, "X-Room-Token: " + secret,
 		"Authorization: MediaBrowser Client=TV, Token=\"" + secret + "\"",
 		"Sec-WebSocket-Protocol: ether-credential." + secret,

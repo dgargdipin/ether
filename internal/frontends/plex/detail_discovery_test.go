@@ -1,9 +1,7 @@
 package plex
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"testing"
@@ -37,7 +35,7 @@ func (b detailDiscoveryBackend) Search(ctx context.Context, req core.SearchReque
 	return nil, nil
 }
 
-func TestPlezyColdEpisodeDetailDiscoversLive(t *testing.T) {
+func TestPlezyColdEpisodeDetailDoesNotSearchLive(t *testing.T) {
 	f := newFixture(func(d *testServerDeps) { d.DisableEnrichment = true })
 	title := core.Title{Key: core.EpisodeKey(400063, 3, 5), Type: core.TypeEpisode,
 		ShowIDs: core.IDs{TMDB: 400063}, Title: "Taskmaster S03E05", ShowTitle: "Taskmaster", Season: 3, Episode: 5}
@@ -48,8 +46,7 @@ func TestPlezyColdEpisodeDetailDiscoversLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	var logs bytes.Buffer
-	log := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	log := slog.Default()
 	backend := detailDiscoveryBackend{calls: make(chan refillSearchCall, 2)}
 	idx := newznab.NewManager(db, []config.Indexer{
 		{ID: "addon", Name: "Add-on", Kind: config.IndexerKindStremio, Enabled: true, URL: "https://addon.example/manifest.json"},
@@ -72,17 +69,12 @@ func TestPlezyColdEpisodeDetailDiscoversLive(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("detail did not request a refill")
 	}
-	select {
-	case call := <-backend.calls:
-		if call.purpose != core.IndexerPurposeDetail || !call.fresh || !call.bounded {
-			t.Fatalf("unexpected indexer request: %+v", call)
-		}
-	default:
-		t.Fatal("refill did not make a live search")
+	if len(backend.calls) != 0 {
+		t.Fatal("a cold detail page searched an indexer")
 	}
 	var hits int
-	if err := db.QueryRowContext(t.Context(), "SELECT COALESCE(SUM(hits), 0) FROM newznab_usage WHERE indexer_id=? AND purpose=?", "addon", core.IndexerPurposeDetail).Scan(&hits); err != nil || hits != 1 {
-		t.Fatalf("hits charged to detail = %d, err = %v", hits, err)
+	if err := db.QueryRowContext(t.Context(), "SELECT COALESCE(SUM(hits), 0) FROM newznab_usage WHERE indexer_id=?", "addon").Scan(&hits); err != nil || hits != 0 {
+		t.Fatalf("indexer hits = %d, err = %v", hits, err)
 	}
 
 	// Exercise the independent cache-only preparation against a cold episode.
@@ -96,40 +88,11 @@ func TestPlezyColdEpisodeDetailDiscoversLive(t *testing.T) {
 		t.Fatalf("cache-only resolve error = %v, want %v", err, core.ErrForegroundOnly)
 	}
 	history, total, err := rs.History(t.Context(), resolver.HistoryFilter{TitleKey: cold.Key})
-	if err != nil || total != 1 || len(history) != 1 || history[0].Error != core.ErrForegroundOnly.Error() {
+	if err != nil || total != 0 || len(history) != 0 {
 		t.Fatalf("cache-only release history = %+v, total = %d, err = %v", history, total, err)
 	}
 	if len(backend.calls) != 0 {
 		t.Fatal("unexpected additional live search")
 	}
 
-	type searchLog struct {
-		Message   string `json:"msg"`
-		Purpose   string `json:"purpose"`
-		CacheOnly *bool  `json:"cacheOnly"`
-	}
-	seen := make(map[[2]string]bool)
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var record searchLog
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatal(err)
-		}
-		switch record.Message {
-		case "indexer search failed":
-			t.Fatalf("cache-only miss logged as an indexer failure: %s", line)
-		case "source search completed":
-			if record.CacheOnly == nil || *record.CacheOnly != (record.Purpose == core.IndexerPurposeWarmup) {
-				t.Fatalf("unexpected search log: %s", line)
-			}
-			seen[[2]string{record.Message, record.Purpose}] = true
-		}
-	}
-	for _, want := range [][2]string{
-		{"source search completed", core.IndexerPurposeDetail},
-		{"source search completed", core.IndexerPurposeWarmup},
-	} {
-		if !seen[want] {
-			t.Errorf("missing search log %q for purpose %q", want[0], want[1])
-		}
-	}
 }

@@ -226,7 +226,7 @@ func TestStoredRateLimitPauseIsBounded(t *testing.T) {
 	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
 	cfg := testConfig("http://127.0.0.1:1")
 	c := New(cfg, db, Options{Now: func() time.Time { return now }})
-	if _, err := db.ExecContext(ctx, `INSERT INTO newznab_rate_limit(indexer_id, retry_at) VALUES (?,?)`, c.indexerID(), now.AddDate(10, 0, 0).Unix()); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO newznab_account_cooldowns(indexer_id, endpoint, retry_at_ns) VALUES (?,?,?)`, c.indexerID(), c.capsEndpoint(), now.AddDate(10, 0, 0).UnixNano()); err != nil {
 		t.Fatal(err)
 	}
 	until, err := c.rateLimitUntil(ctx)
@@ -236,8 +236,9 @@ func TestStoredRateLimitPauseIsBounded(t *testing.T) {
 	if want := now.Add(maxRateLimitPause); !until.Equal(want) {
 		t.Fatalf("pause until %v, want %v", until, want)
 	}
+	waitIndexerUsage(t, c)
 	var at int64
-	if err := db.QueryRowContext(ctx, `SELECT retry_at FROM newznab_rate_limit WHERE indexer_id=?`, c.indexerID()).Scan(&at); err != nil || at != now.Add(maxRateLimitPause).Unix() {
+	if err := db.QueryRowContext(ctx, `SELECT retry_at_ns FROM newznab_account_cooldowns WHERE indexer_id=? AND endpoint=?`, c.indexerID(), c.capsEndpoint()).Scan(&at); err != nil || at != now.Add(maxRateLimitPause).UnixNano() {
 		t.Fatalf("stored retry_at %d (%v), want bounded", at, err)
 	}
 }

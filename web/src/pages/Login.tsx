@@ -2,6 +2,7 @@ import { Alert, AlertDescription, Button, Card, Input, Label } from "@braedonsau
 import { ChevronRight, KeyRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { EtherLogo } from "../components/brand";
+import { ContactOwnerHint, ServerOwnerCard, useOwnerContact } from "../components/ContactLinks";
 import { PasswordInput } from "../components/fields";
 import { t, tx } from "../i18n";
 import { LanguagePicker } from "../i18n/react";
@@ -21,6 +22,7 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
   const methods = boot.signInMethods ?? [];
   const localEnabled = methods.includes("local");
   const plexEnabled = methods.includes("plex");
+  const ownerContact = useOwnerContact();
   const [error, setError] = useState<unknown>(null);
   const [pending, setPending] = useState<{ code: string; authUrl: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -209,9 +211,16 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
               </>
             ) : null}
             {!localEnabled && !plexEnabled ? (
-              <p className="mt-5 text-sm text-fg-muted">
-                {t("No sign-in method is available. Contact the server owner.")}
-              </p>
+              <div className="mt-5">
+                <ContactOwnerHint
+                  text={t("No sign-in method is available. Contact the server owner.")}
+                  contact={ownerContact}
+                />
+              </div>
+            ) : ownerContact ? (
+              <div className="mt-5">
+                <ServerOwnerCard contact={ownerContact} />
+              </div>
             ) : null}
             <p className="mt-6 text-center text-xs text-fg-subtle">
               {t("Only the owner can access this console.")}

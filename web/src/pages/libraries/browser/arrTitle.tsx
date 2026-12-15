@@ -1,3 +1,4 @@
+import { ArrReleasePolicy } from "../ArrReleasePolicy";
 import { Button, toast } from "@braedonsaunders/appkit-ui";
 import { t } from "../../../i18n";
 import { apiFetch, errorMessage } from "../../../lib/api";
@@ -15,6 +16,8 @@ interface ArrFact {
   writable: boolean;
   monitored: boolean;
   downloaded: boolean;
+  libraries?: string[];
+  fileIssue?: "mapping" | "unknown" | "unreachable";
   profile?: string;
   tags?: string[];
   seasons?: { seasonNumber: number; monitored: boolean }[];
@@ -64,7 +67,7 @@ export type ArrTitle = ReturnType<typeof useArrTitle>;
 
 export function ArrTitleFacts({ arr }: { arr: ArrTitle }) {
   return arr.facts
-    .filter((fact) => fact.member)
+    .filter((fact) => fact.member || fact.libraries?.length)
     .map((fact) => (
       <section
         key={fact.connection}
@@ -75,14 +78,40 @@ export function ArrTitleFacts({ arr }: { arr: ArrTitle }) {
         </h3>
         <p className="text-sm text-fg-muted">
           {[
-            fact.monitored ? t("Monitored") : t("Unmonitored"),
-            fact.downloaded ? t("Downloaded") : t("Missing"),
+            fact.member && (fact.monitored ? t("Monitored") : t("Unmonitored")),
+            fact.member && (fact.downloaded ? t("Downloaded") : t("Missing")),
             fact.profile,
             ...(fact.tags ?? []),
           ]
             .filter(Boolean)
             .join(" · ")}
         </p>
+        {fact.libraries?.length ? (
+          <>
+            <p className="text-sm font-medium">{fact.libraries.join(" · ")}</p>
+            <ArrReleasePolicy kind={fact.kind} />
+            <p className="text-sm">
+              {fact.downloaded
+                ? fact.kind === "radarr"
+                  ? t("Shown: Radarr has a file")
+                  : t("Shown: Sonarr has a file")
+                : fact.kind === "radarr"
+                  ? t("Not in this library: Radarr has no file yet")
+                  : t("Not in this library: Sonarr has no file yet")}
+            </p>
+          </>
+        ) : null}
+        {fact.fileIssue ? (
+          <p className="text-sm text-fg-muted">
+            {fact.fileIssue === "mapping"
+              ? t("Connect the folder that contains the downloaded files so Ether can play them.")
+              : fact.fileIssue === "unknown"
+                ? t("Ether is waiting for the file details from the next sync.")
+                : t(
+                    "Ether could not open the file or its playback link. Check the folder settings.",
+                  )}
+          </p>
+        ) : null}
       </section>
     ));
 }

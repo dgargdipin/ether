@@ -6,10 +6,12 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // RankedCandidate carries protocol-neutral selection and presentation data.
 type RankedCandidate struct {
+	TitleMessage   *rowtext.Message `json:"-"`
 	RankedTop10    bool
 	ID             string
 	Purpose        core.RowPurpose
@@ -19,6 +21,7 @@ type RankedCandidate struct {
 	Style          string
 	Promoted       bool
 	Items          []core.Title
+	Backfill       []core.Title
 	Collections    []core.Collection
 	More           bool
 	Key            core.RatingKey
@@ -69,7 +72,7 @@ func (c CandidateComposer) Rows(ctx context.Context, req frontend.RowRequest, si
 			if err != nil {
 				return nil, err
 			}
-			return []RankedCandidate{{ID: "home.continue", Purpose: frontend.RowContinue, Title: "Continue Watching", Style: "hero", Promoted: true, Items: resume}}, nil
+			return []RankedCandidate{{ID: "home.continue", Purpose: frontend.RowContinue, Title: "Continue Watching", TitleMessage: rowtext.Label("Continue Watching"), Style: "hero", Promoted: true, Items: resume}}, nil
 		}
 		hubs, err := c.Ranker.Home(ctx, req.Viewer, sit, req.Limit, allow)
 		if err != nil {
@@ -98,7 +101,7 @@ func (c CandidateComposer) Rows(ctx context.Context, req frontend.RowRequest, si
 			}
 		}
 		if !inserted {
-			hubs = append([]RankedCandidate{{ID: "home.continue", Purpose: core.RowPurpose("continue"), Title: "Continue Watching", Style: "hero", Promoted: true, Items: resume}}, hubs...)
+			hubs = append([]RankedCandidate{{ID: "home.continue", Purpose: core.RowPurpose("continue"), Title: "Continue Watching", TitleMessage: rowtext.Label("Continue Watching"), Style: "hero", Promoted: true, Items: resume}}, hubs...)
 		}
 		return hubs, nil
 	case frontend.PlacementLibrary:
@@ -107,16 +110,19 @@ func (c CandidateComposer) Rows(ctx context.Context, req frontend.RowRequest, si
 			return nil, core.ErrNotFound
 		}
 		var kind core.MediaType
+		found := false
 		for _, library := range c.Libraries {
 			if library.ID == id {
 				kind = library.Type
+				found = true
 				break
 			}
 		}
-		if kind == "" || !SectionAllowed(req.Viewer, id) {
+		if !found || !SectionAllowed(req.Viewer, id) {
 			return nil, core.ErrNotFound
 		}
 		sit.LibraryID = id
+		sit.Tab = req.Tab
 		return c.Ranker.Library(ctx, req.Viewer, kind, sit, req.Limit, allow)
 	default:
 		return nil, core.ErrNotFound

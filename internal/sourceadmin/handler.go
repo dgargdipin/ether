@@ -3,6 +3,7 @@ package sourceadmin
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -231,6 +232,16 @@ func validResponse(r Request, v Response) bool {
 		for _, p := range d.Providers {
 			if !stateValid(p.State) {
 				return false
+			}
+		}
+		for _, ix := range d.Indexers {
+			if ix.Indexer != "" || (ix.ID == "") == (ix.LegacyNameKey == "") {
+				return false
+			}
+			if ix.LegacyNameKey != "" {
+				if key, err := hex.DecodeString(ix.LegacyNameKey); err != nil || len(key) != 32 {
+					return false
+				}
 			}
 		}
 		for _, s := range d.Sources {

@@ -8,8 +8,9 @@ type mappingRow struct {
 	Scene2 *number `json:"scene_2"`
 }
 type mapping struct {
-	schemes [2]map[int]core.EpisodeNumber // scene, TVDB, indexed by absolute
-	owners  map[core.EpisodeNumber]int    // zero means different absolute episodes
+	schemes  [2]map[int]core.EpisodeNumber // scene, TVDB, indexed by absolute
+	owners   map[core.EpisodeNumber]int    // zero means different absolute episodes
+	packVeto map[int]map[int]bool          // disputed seasons by absolute episode
 }
 
 func valid(n number) bool {
@@ -19,20 +20,35 @@ func pair(n number) core.EpisodeNumber {
 	return core.EpisodeNumber{Season: n.Season, Episode: n.Episode}
 }
 func parseMapping(rows []mappingRow) *mapping {
-	m := &mapping{schemes: [2]map[int]core.EpisodeNumber{{}, {}}, owners: map[core.EpisodeNumber]int{}}
+	m := &mapping{
+		schemes:  [2]map[int]core.EpisodeNumber{{}, {}},
+		owners:   map[core.EpisodeNumber]int{},
+		packVeto: map[int]map[int]bool{},
+	}
 	bad := [2]map[int]bool{{}, {}}
-	add := func(scheme, absolute int, n number) {
-		if !valid(n) {
-			return
-		}
-		p := pair(n)
+	claim := func(absolute int, p core.EpisodeNumber) {
 		if owner, ok := m.owners[p]; ok && owner != absolute {
 			m.owners[p] = 0
 		} else if !ok {
 			m.owners[p] = absolute
 		}
+	}
+	dispute := func(scheme, absolute int, a, b core.EpisodeNumber) {
+		bad[scheme][absolute] = true
+		if m.packVeto[absolute] == nil {
+			m.packVeto[absolute] = map[int]bool{}
+		}
+		m.packVeto[absolute][a.Season] = true
+		m.packVeto[absolute][b.Season] = true
+	}
+	add := func(scheme, absolute int, n number) {
+		if !valid(n) {
+			return
+		}
+		p := pair(n)
+		claim(absolute, p)
 		if old, ok := m.schemes[scheme][absolute]; ok && old != p {
-			bad[scheme][absolute] = true
+			dispute(scheme, absolute, old, p)
 		}
 		m.schemes[scheme][absolute] = p
 	}
@@ -45,19 +61,13 @@ func parseMapping(rows []mappingRow) *mapping {
 		if row.Scene != nil {
 			add(0, abs, *row.Scene)
 		}
-		if row.Scene2 != nil {
-			if row.Scene != nil && pair(*row.Scene2) != pair(*row.Scene) {
-				bad[0][abs] = true
-			}
-			// A secondary scene identity also participates in collision detection.
+		if row.Scene2 != nil && valid(*row.Scene2) {
+			// Secondary coordinates can disprove the primary and still own a file.
 			p := pair(*row.Scene2)
-			if valid(*row.Scene2) {
-				if owner, ok := m.owners[p]; ok && owner != abs {
-					m.owners[p] = 0
-				} else if !ok {
-					m.owners[p] = abs
-				}
+			if row.Scene != nil && valid(*row.Scene) && pair(*row.Scene) != p {
+				dispute(0, abs, pair(*row.Scene), p)
 			}
+			claim(abs, p)
 		}
 	}
 	for scheme := range bad {
@@ -81,14 +91,14 @@ func canonicalOwner(n core.EpisodeNumber, req core.SearchRequest, layout core.Ep
 	if absolute, ok := layout.Numbers[n]; ok {
 		return absolute, true
 	}
+	if layout.Complete[n.Season] || (layout.Seasons != nil && n.Season != req.Season && !layout.Seasons[n.Season]) {
+		return 0, true
+	}
 	if n.Season == 1 {
 		return n.Episode, true
 	}
-	if n.Season == req.Season {
-		return absoluteNumber(req) - req.Episode + n.Episode, true
-	}
-	if layout.Seasons != nil && (!layout.Seasons[n.Season] || layout.Complete[n.Season]) {
-		return 0, true
+	if abs := absoluteNumber(req); n.Season == req.Season && abs > 0 {
+		return abs - req.Episode + n.Episode, true
 	}
 	return 0, false
 }
@@ -112,7 +122,7 @@ func sameSeason(a, b map[int]core.EpisodeNumber, season int) bool {
 func (m *mapping) lookup(req core.SearchRequest, layout core.EpisodeLayout) core.ReleaseNumbering {
 	absolute := absoluteNumber(req)
 	canonical := core.EpisodeNumber{Season: req.Season, Episode: req.Episode}
-	out := core.ReleaseNumbering{}
+	out := core.ReleaseNumbering{PackTargetsKnown: len(m.packVeto[absolute]) > 0}
 	for _, scheme := range m.schemes {
 		n, ok := scheme[absolute]
 		if !ok || n == canonical || m.owners[n] != absolute {
@@ -139,6 +149,9 @@ func (m *mapping) lookup(req core.SearchRequest, layout core.EpisodeLayout) core
 	schemes := []map[int]core.EpisodeNumber{canon, m.schemes[0], m.schemes[1]}
 	candidates := append([]core.EpisodeNumber{canonical}, out.Aliases...)
 	for _, n := range candidates {
+		if m.packVeto[absolute][n.Season] {
+			continue
+		}
 		var fitting map[int]core.EpisodeNumber
 		ambiguous := false
 		for i, scheme := range schemes {

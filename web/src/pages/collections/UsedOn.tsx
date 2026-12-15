@@ -15,7 +15,7 @@ import { ErrorPanel } from "../../components/feedback";
 import { t } from "../../i18n";
 import { api, errorMessage } from "../../lib/api";
 import type { CollectionSpec, CollectionUse, RowPlacementMode } from "../../lib/contract";
-import { useAsync, type AsyncState } from "../../lib/hooks";
+import { useAsync } from "../../lib/hooks";
 import type { PageSummary } from "../../lib/pages";
 import {
   designerAddCollectionHref,
@@ -39,7 +39,21 @@ export function describeUse(u: CollectionUse): string {
 }
 
 export function useCollectionUsage(id: string | undefined) {
-  return useAsync((signal) => (id ? api.collectionUsage(id, signal) : Promise.resolve([])), [id]);
+  const state = useAsync(
+    (signal) => (id ? api.collectionUsageDetails(id, signal) : Promise.resolve(null)),
+    [id],
+  );
+  return {
+    ...state,
+    data: state.data === undefined ? undefined : (state.data?.uses ?? []),
+    pickedOn: state.data?.pickedOn,
+  };
+}
+
+export function automaticUseLabel(pages: string[] | undefined) {
+  return pages?.length
+    ? t("Picked by Ether can show this on {pages}", { pages: [...new Set(pages)].join(", ") })
+    : undefined;
 }
 
 /**
@@ -183,11 +197,13 @@ export function UsedOn({
   collectionName,
   spec,
   usage,
+  originUse,
 }: {
   collectionId?: string;
+  originUse?: OriginUse;
   collectionName: string;
   spec?: Partial<Pick<CollectionSpec, "id" | "name" | "mediaType" | "rowPluginId" | "sources">>;
-  usage: AsyncState<CollectionUse[]>;
+  usage: ReturnType<typeof useCollectionUsage>;
 }) {
   const [removing, setRemoving] = useState(false);
   const remove = async (use: CollectionUse) => {
@@ -246,7 +262,7 @@ export function UsedOn({
     );
   return (
     <div className="space-y-2">
-      {usage.data.length ? (
+      {usage.data.length || originUse ? (
         <ul className="divide-y divide-border-subtle rounded-lg border border-border bg-surface">
           {usage.data.map((u) => (
             <li key={`${u.page}/${u.rowId}`} className="flex items-center gap-1 pe-2">
@@ -280,12 +296,25 @@ export function UsedOn({
               </Button>
             </li>
           ))}
+          {originUse ? (
+            <li>
+              <Link
+                className="block px-3 py-2.5 text-sm text-primary underline"
+                to={originUse.href}
+              >
+                {originUseLabel(originUse)}
+              </Link>
+            </li>
+          ) : null}
         </ul>
-      ) : (
+      ) : !usage.pickedOn?.length ? (
         <p className="text-sm text-fg-muted">
           {t("Not on any page yet. Add it as a row on Home or a library's Recommendations.")}
         </p>
-      )}
+      ) : null}
+      {usage.pickedOn?.length ? (
+        <p className="text-sm text-fg-muted">{automaticUseLabel(usage.pickedOn)}</p>
+      ) : null}
       <AddToPageButton
         spec={spec ?? { id: collectionId, name: collectionName }}
         usedPages={new Set(usage.data.map((u) => u.page))}
@@ -295,9 +324,23 @@ export function UsedOn({
   );
 }
 
+export type OriginUse = { name: string; href: string; draft: boolean };
+
+export function originUseLabel(use: OriginUse): string {
+  return use.draft ? t("On {page} (not saved yet)", { page: use.name }) : use.name;
+}
+
 /** One line for read-only summaries: "Home · Movies › Recommendations". */
-export function usedOnSummary(uses: CollectionUse[] | undefined): string {
-  if (!uses) return "…";
-  if (!uses.length) return t("Not on any page");
-  return [...new Set(uses.map((u) => u.pageName))].join(" · ");
+export function usedOnSummary(
+  uses: CollectionUse[] | undefined,
+  origin?: OriginUse,
+  pickedOn?: string[],
+): string {
+  const pages = [
+    ...(uses ?? []).map((u) => u.pageName),
+    ...(origin ? [originUseLabel(origin)] : []),
+    ...(pickedOn ?? []),
+  ];
+  if (!pages.length) return uses ? t("Not on any page") : "…";
+  return [...new Set(pages)].join(" · ");
 }

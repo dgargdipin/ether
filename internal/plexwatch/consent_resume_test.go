@@ -265,3 +265,25 @@ func TestDiscoverIgnoresOverflowingResumeAndContinuesImport(t *testing.T) {
 		}
 	}
 }
+
+func TestRatingAcknowledgmentKeepsRemoteResumeImportable(t *testing.T) {
+	const viewer, account = 21, 42
+	const hex = "111111111111111111111111"
+	h := newHarness(t, account)
+	key := core.MovieKey(215)
+	h.guid.add(key, hex)
+	h.connect(t, viewer, account, 3)
+	h.plex.play(hex, "movie", 180000, h.clock.Now())
+	h.importNow(t, viewer, account)
+	h.clock.Add(time.Minute)
+	if err := h.st.Rate(t.Context(), viewer, key, 8); err != nil {
+		t.Fatal(err)
+	}
+	h.deliverAll(t)
+	h.clock.Add(10 * time.Second)
+	h.plex.play(hex, "movie", 360000, h.clock.Now())
+	h.importNow(t, viewer, account)
+	if got := h.local(t, viewer, key).ViewOffset; got != 6*time.Minute {
+		t.Fatalf("imported resume = %s, want 6m", got)
+	}
+}

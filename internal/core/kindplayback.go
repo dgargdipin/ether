@@ -2,15 +2,18 @@ package core
 
 import "context"
 
-// KindInput is a non-catalogue playback input: a plugin kind leaf whose bytes
-// arrive as a random-access MediaSource rather than through the release
-// pipeline. It exists so plugin video/audio items run through the same
-// transcode, decision, HLS/DASH and stream-limit machinery as catalogue
-// titles (spec §15.1).
+// KindInput is a non-catalogue playback input: a plugin kind leaf or native
+// local personal video whose bytes arrive as a random-access MediaSource rather
+// than through the release pipeline. It exists so non-catalogue video/audio
+// items run through the same transcode, decision, HLS/DASH and stream-limit
+// machinery as catalogue titles (spec §15.1).
 type KindInput struct {
-	// Title is the projected kind item. Its Key must be a plugin key
-	// (RatingKey.IsPluginKey); its Type selects the profile media scope.
+	// Title is the projected kind item. Its Key is a plugin key or a native
+	// local personal key; its Type selects the profile media scope.
 	Title *Title
+	// StoredMedia, when non-nil, carries verified ingest probe facts (plus any
+	// sidecar streams) so decision/estimate requests never run ffprobe.
+	StoredMedia *MediaInfo
 	// Open returns the item's byte stream. It is called once per open, inside
 	// the prepare flight, so stream-limit accounting and cancellation apply.
 	Open func(ctx context.Context) (MediaSource, error)
@@ -38,9 +41,9 @@ type KindInput struct {
 	DeferSupersession bool
 }
 
-// KindPlayback opens a non-catalogue (plugin kind) item through the session
-// and decision pipeline. It mirrors Playback.Prepare but takes a KindInput
-// instead of resolving a catalogue title.
+// KindPlayback opens a non-catalogue (plugin kind or personal local) item
+// through the session and decision pipeline. It mirrors Playback.Prepare but
+// takes a KindInput instead of resolving a catalogue title.
 type KindPlayback interface {
 	PrepareKind(ctx context.Context, user *User, in KindInput, caps ClientCaps) (*PlaySession, error)
 	// SessionForKind finds the live kind session for a viewer, client and item.

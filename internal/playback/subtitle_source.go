@@ -139,16 +139,10 @@ func (l *SubtitleSource) attachLocked(ctx context.Context, stream core.StreamInf
 	if g.retired || g.closed {
 		return core.StreamInfo{}, core.ErrSourceChanged
 	}
-	next := 0
-	for _, st := range g.info.Streams {
-		if st.Type == "subtitle" && st.External && st.ExternalURL == stream.ExternalURL {
-			return st, nil
-		}
-		next = max(next, st.Index+1)
-	}
-	stream.Index = next
-	g.info.Streams = append(g.info.Streams, stream)
-	return stream, nil
+	merge := core.NewSidecarMerge(g.info.Streams)
+	attached := merge.Add(stream)
+	g.info.Streams = append(g.info.Streams, merge.Added...)
+	return attached, nil
 }
 
 // SubtitleSourceEpoch is a cheap local enqueue key, not authorization or a

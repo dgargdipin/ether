@@ -366,3 +366,47 @@ func TestServiceCheckCachedByAndKnownCachedBy(t *testing.T) {
 		t.Fatalf("ServiceRef fallback = %+v %v", ref, ok)
 	}
 }
+
+func TestServicePrefersHoldingAccountAfterPayloadExpires(t *testing.T) {
+	h := newHarness(t, 1<<20, "realdebrid", "alldebrid", "torbox")
+	h.cacheEverywhere(testHash)
+	now := time.Unix(1_800_000_000, 0)
+	h.svc.now = func() time.Time { return now }
+	rel := torrentRelease("pinned")
+	rel.DebridCached = []string{"realdebrid"}
+
+	acquire := func(want string) {
+		t.Helper()
+		raw, err := h.svc.Acquire(t.Context(), rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := DecodePayload(raw)
+		if err != nil || p.Provider != want {
+			t.Fatalf("provider %q, want %q: %v", p.Provider, want, err)
+		}
+	}
+
+	last := h.provs["torbox-2"]
+	last.torrents[testHash] = "existing-last"
+	acquire("torbox-2")
+
+	second := h.provs["alldebrid-1"]
+	second.torrents[testHash] = "existing-second"
+	acquire("torbox-2") // still uses the saved payload
+	now = now.Add(defaultPayloadTTL + time.Second)
+	acquire("alldebrid-1") // both hold it, so priority breaks the tie
+
+	// Checking a different file of the same hash must not trial-add it elsewhere
+	// when the copies on the holding accounts are still downloading.
+	last.cached[testHash], second.cached[testHash] = false, false
+	healthCtx := core.WithReleaseHealthCheck(t.Context())
+	if _, err := h.svc.Acquire(healthCtx, torrentRelease("pin-health")); !errors.Is(err, core.ErrNotCached) {
+		t.Fatalf("health check with pending copies: %v", err)
+	}
+
+	first := h.provs["realdebrid-0"]
+	if first.callCount("acquire") != 0 || second.adds != 0 || last.adds != 0 {
+		t.Fatal("selection tried to add a torrent already held on an account")
+	}
+}

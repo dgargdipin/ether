@@ -445,6 +445,35 @@ func TestRelatedHubsOmitSectionAndPromoted(t *testing.T) {
 	}
 }
 
+type failingRelatedSlots struct {
+	*fakeVariantResolver
+	calls atomic.Int32
+}
+
+func (s *failingRelatedSlots) VersionSlots(ctx context.Context, req core.ResolveRequest, _ int, _ bool) ([]core.ReleaseVariant, error) {
+	if req.Title.Key == alien.Key {
+		s.calls.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return nil, nil
+}
+
+func TestRelatedVersionTimeoutKeepsTitleDetail(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.srv.recommender().(*fakeRecommender).related = []core.Hub{{
+		ID: "movie.similar", Title: "More Like This", Type: core.TypeMovie, Items: []core.Title{alien},
+	}}
+	slots := &failingRelatedSlots{fakeVariantResolver: &fakeVariantResolver{}}
+	f.srv.setVariants(slots)
+
+	rec := f.get(t, "/library/metadata/"+fightClub.Key.String()+"?includeRelated=1")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fightClub.Title) || slots.calls.Load() != 1 {
+		t.Fatalf("title detail status=%d related slot calls=%d body=%s", rec.Code, slots.calls.Load(), rec.Body.String())
+	}
+}
+
 func TestMDEDecision(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
@@ -493,16 +522,18 @@ func TestStartHLSRedecidesForMDEStream(t *testing.T) {
 	}
 }
 
-// Usenet decisions prefer a remux; compatible HTTP and local files retain
-// direct play. A debrid file needing conversion must not be reported as copy.
-func TestMDEOnDemandPrefersCopyRemux(t *testing.T) {
+// MDE describes the client decision engine. Source health and failover
+// still determine whether a compatible file needs Direct Stream.
+func TestMDEOnDemandPlayback(t *testing.T) {
 	for _, tc := range []struct {
 		name, id, protocol string
+		verified           bool
 		requireRemux       bool
 		convert            bool
 		want               core.DecisionKind
 	}{
-		{name: "usenet", id: "usenet-release", want: core.DecisionRemux},
+		{name: "unverified Usenet", id: "usenet-release", want: core.DecisionRemux},
+		{name: "verified Usenet", id: "usenet-release", verified: true, want: core.DecisionDirectPlay},
 		{name: "local", id: "local:550", want: core.DecisionDirectPlay},
 		{name: "debrid", id: "debrid-release", protocol: core.ProtocolTorrent, want: core.DecisionDirectPlay},
 		{name: "debrid failover", id: "debrid-release", protocol: core.ProtocolTorrent, requireRemux: true, want: core.DecisionRemux},
@@ -517,7 +548,7 @@ func TestMDEOnDemandPrefersCopyRemux(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ps.Resolution = &core.Resolution{Release: core.Release{ID: tc.id, Protocol: tc.protocol}}
+			ps.Resolution = &core.Resolution{HealthVerified: tc.verified, Release: core.Release{ID: tc.id, Protocol: tc.protocol}}
 			ps.RequiresRemux = tc.requireRemux
 			if tc.convert {
 				f.trans.decision = core.Decision{Kind: core.DecisionTranscode, Container: "mpegts", VideoCodec: "h264", AudioCodec: "aac"}
@@ -553,7 +584,7 @@ func TestHEVCDecisionReportsMP4ForFragmentedHLS(t *testing.T) {
 		}
 	}
 	ps := &core.PlaySession{Info: info}
-	m := f.srv.decisionMedia(&fightClub, ps, core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, Container: "fmp4"}, playRequest{protocol: "hls"}, &ownerUser)
+	m := f.srv.decisionMedia(&fightClub, ps, core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, Container: "fmp4"}, playRequest{protocol: "hls"}, &ownerUser, "")
 	if m.Container != "mp4" || len(m.Part) != 1 || m.Part[0].Container != "mp4" {
 		t.Fatalf("HEVC HLS advertised as MPEG-TS: %+v", m)
 	}

@@ -49,7 +49,9 @@ func (v *admissionValidator) Account(ctx context.Context, _ string) (*plextv.Acc
 	}
 	return nil, core.ErrUnauthorized
 }
-func (*admissionValidator) HasServer(context.Context, string) (bool, error) { return false, nil }
+func (*admissionValidator) HasServer(context.Context, string, int64, int64) (bool, error) {
+	return false, nil
+}
 
 func TestValidationAdmissionIsAtomic(t *testing.T) {
 	s, _, _ := setup(t)

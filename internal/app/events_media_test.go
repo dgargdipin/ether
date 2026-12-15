@@ -34,7 +34,7 @@ func TestAppMediaEventsRegistryCompletedAndTerminated(t *testing.T) {
 		}
 	})
 
-	// 1. Registry contains all 62 built-in media & delivery schemas.
+	// 1. Registry contains the built-in media & delivery schemas.
 	reg := a.EventRegistry()
 	if reg == nil {
 		t.Fatal("EventRegistry() is nil")
@@ -48,22 +48,32 @@ func TestAppMediaEventsRegistryCompletedAndTerminated(t *testing.T) {
 		"vault":    0,
 		"cache":    0,
 	}
+	providerTimeoutSchemas := 0
 	for _, s := range reg.List() {
 		if _, ok := mediaDomains[s.Domain]; ok {
 			mediaDomains[s.Domain]++
 		}
+		if s.Type == events.EventProviderPlaybackTimeout && s.Domain == "provider" {
+			providerTimeoutSchemas++
+		}
+	}
+	if providerTimeoutSchemas != 1 {
+		t.Errorf("%s schemas in the provider domain = %d, want 1", events.EventProviderPlaybackTimeout, providerTimeoutSchemas)
 	}
 	if _, ok := reg.Get(events.EventReleasePlayOutcome); !ok {
 		t.Error("release outcome schema is missing")
+	}
+	if s, ok := reg.Get(events.EventCachePrefetchScheduled); !ok || s.Domain != "cache" {
+		t.Error("prefetch scheduling schema is missing from the cache domain")
 	}
 	wantCounts := map[string]int{
 		"playback": 18,
 		"livetv":   12,
 		"resolver": 8,
 		"indexer":  6,
-		"provider": 8,
+		"provider": 9,
 		"vault":    5,
-		"cache":    5,
+		"cache":    6,
 	}
 	for dom, want := range wantCounts {
 		if got := mediaDomains[dom]; got != want {

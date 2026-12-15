@@ -40,9 +40,15 @@ func TestLocalDetailSeasonDiscoveryBudget(t *testing.T) {
 	}
 	defer func() { close(p.release); c.WaitRefreshes() }()
 	// Unrelated episodes dominate the mirror, as in the reported Windows log.
-	_, err = db.Exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<67000)
+	// Spread them across shows so the fixture does not update one histogram
+	// row 67,000 times in a PostgreSQL transaction.
+	episodeBase := core.EpisodeKey(999, 1, 0)
+	showStride := core.EpisodeKey(1000, 1, 0) - episodeBase
+	_, err = db.Exec(`WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n<66999)
  INSERT INTO catalog_titles(key,type,show_key,season,episode,title,released_ts)
- SELECT ?+n,'episode',?,1,n,'Unrelated',? FROM seq`, int64(core.EpisodeKey(999, 1, 1)), int64(core.ShowKey(999)), now.Add(-24*time.Hour).Unix())
+ SELECT CAST(? AS BIGINT)+(n/100)*CAST(? AS BIGINT)+n%100+1,
+  'episode',CAST(? AS BIGINT)+n/100,1,n%100+1,'Unrelated',? FROM seq`,
+		int64(episodeBase), int64(showStride), int64(core.ShowKey(999)), now.Add(-24*time.Hour).Unix())
 	if err != nil {
 		t.Fatal(err)
 	}

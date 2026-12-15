@@ -8,9 +8,9 @@ import {
   confirmDialog,
   toast,
 } from "@braedonsaunders/appkit-ui";
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ConfigSection, MoreOptions } from "../../components/ConfigSection";
 import { RemoteDiagnostics } from "../../components/RemoteDiagnostics";
@@ -19,6 +19,7 @@ import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
 import { t, tx } from "../../i18n";
 import { ApiError, api, apiFetch, errorMessage } from "../../lib/api";
+import { formatDateTime, parseTime } from "../../lib/format";
 import { useAsync, useInterval } from "../../lib/hooks";
 import type { EtherConfig } from "../../lib/types";
 import { environmentLockNote, SchemaField, type FieldDef } from "../settings/SchemaForm";
@@ -376,9 +377,12 @@ export function PlexApp({
     const cfg = config.data;
     if (!cfg) return null;
     return {
-      plex: Object.fromEntries(
-        PLEX_TAB_KEYS.map((key) => [key, cfg.plex[key as keyof typeof cfg.plex]]),
-      ),
+      plex: {
+        ...Object.fromEntries(
+          PLEX_TAB_KEYS.map((key) => [key, cfg.plex[key as keyof typeof cfg.plex]]),
+        ),
+        showUnwatchedEpisodeCounts: cfg.plex.showUnwatchedEpisodeCounts !== false,
+      },
     };
   }, [config.data]);
   const { draft, setDraft, dirty, reset } = useDraft(saved);
@@ -388,7 +392,37 @@ export function PlexApp({
   const allowDownloads = useAppOptional()?.boot.capabilities?.downloads !== false;
   const active = section === "downloads" && !allowDownloads ? "account" : plexSection(section);
   const activeErrors = errors;
-  const status = info?.status;
+  const [checkingRemote, setCheckingRemote] = useState(false);
+  const [checkedRemote, setCheckedRemote] =
+    useState<Awaited<ReturnType<typeof api.checkPlexRemote>>>();
+  const reportedStatus = info?.status;
+  const previousCheck = parseTime(reportedStatus?.wanCheckedAt)?.getTime() ?? 0;
+  const latestCheck = parseTime(checkedRemote?.checkedAt)?.getTime() ?? 0;
+  const status =
+    checkedRemote && latestCheck > previousCheck
+      ? {
+          ...reportedStatus,
+          wan: checkedRemote.state,
+          wanReason: checkedRemote.reason,
+          wanAddress: checkedRemote.address,
+          wanCheckedAt: checkedRemote.checkedAt,
+        }
+      : reportedStatus;
+
+  async function checkRemote() {
+    setCheckingRemote(true);
+    try {
+      const result = await api.checkPlexRemote();
+      setCheckedRemote(result);
+      if (!result.complete) toast.warning(t("Not confirmed"));
+      void onReloadFrontends?.();
+      void refreshDashboard();
+    } catch {
+      toast.error(t("Not confirmed"));
+    } finally {
+      setCheckingRemote(false);
+    }
+  }
 
   async function save() {
     if (!draft) return;
@@ -523,7 +557,25 @@ export function PlexApp({
           title={away.title}
           detail={away.detail}
           address={away.address}
-          label={away.label}
+          label={checkingRemote ? t("Checking…") : away.label}
+          checked={
+            active === "remote" && !checkingRemote && parseTime(status?.wanCheckedAt)
+              ? t("Last checked {when}", { when: formatDateTime(status?.wanCheckedAt) })
+              : undefined
+          }
+          action={
+            active === "remote" && info?.enabled ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={checkingRemote}
+                onClick={() => void checkRemote()}
+              >
+                <RefreshCw size={14} aria-hidden />
+                {t("Check now")}
+              </Button>
+            ) : undefined
+          }
         />
         <PlexAccount
           config={config.data}
@@ -541,6 +593,12 @@ export function PlexApp({
       />
       {active === "account" ? (
         <>
+          <OptionGroup
+            group={plexGroup("posters")}
+            value={draft.plex}
+            errors={activeErrors}
+            onChange={setPlex}
+          />
           <PlexLANSignIn lock={boot?.environmentLocks?.["plex.lanViewerId"]} />
           <PlexMetadata claimed={plexAccountClaimed(plex)} />
           <PlexWebhooks plex={plex} onSaved={config.reload} />
@@ -555,16 +613,6 @@ export function PlexApp({
       {active === "remote" ? (
         <>
           <PlexStatus remote={dashboard?.sections?.remote} />
-          <SettingsSection title={t("Network")}>
-            <SettingsRow
-              title={t("Addresses for every app")}
-              description={
-                <Link className="underline" to="/apps/overview">
-                  {t("Away from home")}
-                </Link>
-              }
-            />
-          </SettingsSection>
           {publicUrlEnv.data ? (
             <SettingsSection title={remote.title} description={remote.description}>
               <PublicUrlEnvironmentNote env={publicUrlEnv.data} />

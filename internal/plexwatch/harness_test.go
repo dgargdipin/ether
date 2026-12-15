@@ -69,12 +69,22 @@ func (m *memGUID) ExactKey(_ context.Context, guid string) (core.RatingKey, erro
 	return k, nil
 }
 
-func (m *memGUID) VerifiedRange(_ context.Context, after, below core.RatingKey, limit int) ([]plexguid.Verified, error) {
+func (m *memGUID) VerifiedRange(_ context.Context, after, below core.RatingKey, limit int) ([]plexguid.Verified, core.RatingKey, error) {
+	return m.verifiedPage(after, limit, func(k core.RatingKey) bool { return k < below })
+}
+
+func (m *memGUID) VerifiedEpisodes(_ context.Context, show, after core.RatingKey, limit int) ([]plexguid.Verified, core.RatingKey, error) {
+	return m.verifiedPage(after, limit, func(k core.RatingKey) bool {
+		return k.Kind() == core.KindEpisode && !k.Allocated() && core.ShowKey(k.TMDB()) == show
+	})
+}
+
+func (m *memGUID) verifiedPage(after core.RatingKey, limit int, matches func(core.RatingKey) bool) ([]plexguid.Verified, core.RatingKey, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var keys []core.RatingKey
 	for k := range m.forward {
-		if k > after && k < below {
+		if k > after && matches(k) {
 			keys = append(keys, k)
 		}
 	}
@@ -86,7 +96,10 @@ func (m *memGUID) VerifiedRange(_ context.Context, after, below core.RatingKey, 
 	for _, k := range keys {
 		out = append(out, plexguid.Verified{Key: k, GUID: m.forward[k]})
 	}
-	return out, nil
+	if len(keys) == 0 {
+		return out, 0, nil
+	}
+	return out, keys[len(keys)-1], nil
 }
 
 func (m *memGUID) add(key core.RatingKey, hex string) {

@@ -3,7 +3,10 @@ package transcode
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // sysfsDRM is where Linux lists DRM devices; tests point it elsewhere.
@@ -14,17 +17,7 @@ var sysfsDRM = "/sys/class/drm"
 // is unknown or not on Linux. VA-API runs on Intel and AMD alike, so the
 // backend name alone does not say whose hardware it is (#261).
 func GPUVendor(device string) string {
-	if device == "" {
-		return ""
-	}
-	if resolved, err := filepath.EvalSymlinks(device); err == nil {
-		device = resolved
-	}
-	b, err := os.ReadFile(filepath.Join(sysfsDRM, filepath.Base(device), "device", "vendor"))
-	if err != nil {
-		return ""
-	}
-	switch strings.ToLower(strings.TrimSpace(string(b))) {
+	switch strings.ToLower(drmDeviceAttribute(device, "vendor")) {
 	case "0x8086":
 		return "intel"
 	case "0x1002", "0x1022":
@@ -33,4 +26,39 @@ func GPUVendor(device string) string {
 		return "nvidia"
 	}
 	return ""
+}
+
+func drmDeviceAttribute(device, attribute string) string {
+	if device == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(device); err == nil {
+		device = resolved
+	}
+	b, err := os.ReadFile(filepath.Join(sysfsDRM, filepath.Base(device), "device", attribute))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// AMDGPU publishes VCN under hardware IP ID 12 (also named UVD).
+// Keep Main10 on the CPU on VCN 3 and when AMD sysfs lacks the version.
+// A brief encode probe can pass even on a host that wedges during playback.
+func amdVAAPIMain10Unsafe(device string) bool {
+	if GPUVendor(device) != "amd" {
+		return false
+	}
+	major, err := strconv.Atoi(drmDeviceAttribute(device, "ip_discovery/die/0/12/0/major"))
+	return err != nil || major <= 0 || major == 3
+}
+
+// amdVAAPIUHDHEVC describes the source load on the Radeon VCN decoder.
+// Use source dimensions even if the encoder only produces a small rendition.
+func amdVAAPIUHDHEVC(hw core.HWAccel, v *core.StreamInfo) bool {
+	return hw.Name == AccelVAAPI && v != nil && NormalizeCodec(v.Codec) == "hevc" &&
+		(v.Width >= 3840 || v.Height >= 2160) &&
+		(v.BitDepth > 8 || strings.EqualFold(v.Profile, "main 10") ||
+			strings.EqualFold(v.PixelFormat, "yuv420p10le") || strings.EqualFold(v.PixelFormat, "p010le")) &&
+		GPUVendor(vaapiDevice(hw)) == "amd"
 }

@@ -124,7 +124,7 @@ func testStoreLRUWithEqualModTimes(t *testing.T, refresh bool) {
 		}
 	}
 	s.maxBytes = 12
-	s.pruneLocked()
+	s.prune()
 	if _, err := os.Stat(oldest); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("oldest entry survived a cache budget overrun: %v", err)
 	}

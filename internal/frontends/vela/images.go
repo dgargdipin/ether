@@ -9,9 +9,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// Image sizes describe cached source pixels. The URL explicitly asks for the
-// same aspect-preserving bounds, so a backdrop is never a default thumbnail.
-// Zero source dimensions remain unknown; those URLs preserve the source.
+// Metadata can describe a previously cached thumbnail. Give catalogue
+// artwork a display-sized URL even when those cached dimensions are small.
 func imageSize(img frontend.Image, secret string) object {
 	width, height := img.Width, img.Height
 	if width <= 0 || height <= 0 {
@@ -25,11 +24,15 @@ func imageSize(img frontend.Image, secret string) object {
 		width = max(1, width*4000/height)
 		height = 4000
 	}
-	query := url.Values{"w": []string{strconv.Itoa(width)}}
-	if width > 0 {
-		query.Set("w", strconv.Itoa(width))
+	var displayWidth int
+	switch img.Kind {
+	case frontend.ImageBackdrop:
+		displayWidth = 1920
+	case frontend.ImagePoster, frontend.ImageThumb:
+		displayWidth = 780
 	}
-	if height > 0 {
+	query := url.Values{"w": []string{strconv.Itoa(max(width, displayWidth))}}
+	if height > 0 && width >= displayWidth {
 		query.Set("h", strconv.Itoa(height))
 	}
 	path := "/vela/v0/images/" + secret

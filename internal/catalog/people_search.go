@@ -10,12 +10,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode"
 	"unicode/utf8"
 
-	"golang.org/x/text/unicode/norm"
-
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/namematch"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -48,16 +47,9 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
  )
 $$;
 CREATE INDEX IF NOT EXISTS catalog_person_names_folded_exact
- ON catalog_person_names ((catalog_fold_person_name(name) COLLATE "C"), credits DESC, person_tmdb);
-DO $$
-BEGIN
- CREATE EXTENSION IF NOT EXISTS pg_trgm;
- CREATE INDEX IF NOT EXISTS catalog_person_names_folded_trgm
-  ON catalog_person_names USING gin (catalog_fold_person_name(name) gin_trgm_ops);
-EXCEPTION WHEN OTHERS THEN
- RAISE NOTICE 'catalog: pg_trgm unavailable for folded person search: %', SQLERRM;
-END
-$$;`)
+ ON catalog_person_names ((catalog_fold_person_name(name) COLLATE "C"), credits DESC, person_tmdb);`+
+		store.PostgresTrigramDDL(`CREATE INDEX IF NOT EXISTS catalog_person_names_folded_trgm
+  ON catalog_person_names USING gin (catalog_fold_person_name(name) %1$s)`))
 }
 
 const (
@@ -93,144 +85,62 @@ func (m scoredPersonMatch) exactOrNear() bool {
 	return m.tier >= personTierNearExact
 }
 
-// foldPersonQueryTerm lowercases s and strips Latin diacritics in the same way
-// as catalog_fold_person_name and FTS5 unicode61 remove_diacritics 2.
-func foldPersonQueryTerm(s string) string {
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range norm.NFD.String(strings.ToLower(s)) {
-		if unicode.Is(unicode.Mn, r) {
-			continue
-		}
-		switch r {
-		case 'ł':
-			b.WriteByte('l')
-		case 'ø':
-			b.WriteByte('o')
-		case 'đ':
-			b.WriteByte('d')
-		case 'ß':
-			b.WriteString("ss")
-		case 'æ':
-			b.WriteString("ae")
-		case 'œ':
-			b.WriteString("oe")
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
+func foldPersonQueryTerm(s string) string { return namematch.Fold(s) }
 
-func personQueryTokens(terms []string) []string {
-	var out []string
-	for _, term := range terms {
-		folded := foldPersonQueryTerm(term)
-		for _, word := range strings.FieldsFunc(folded, func(r rune) bool {
-			return !unicode.IsLetter(r) && !unicode.IsNumber(r) && !unicode.Is(unicode.Co, r)
-		}) {
-			if word != "" {
-				out = append(out, word)
-			}
-		}
-	}
-	return out
-}
-
-// matchPeople executes bounded indexed person-name probes (exact + prefix) and
-// orders the candidate set in Go by (credits DESC, person_tmdb ASC) so SQLite
-// never builds a temp B-tree and PostgreSQL never sorts all trigram hits.
-func (c *Catalog) matchPeople(ctx context.Context, terms []string, limit int) ([]PersonMatch, error) {
-	tokens := personQueryTokens(terms)
-	if len(tokens) == 0 {
+// matchPeople ranks both probes before applying the caller's limit.
+func (c *Catalog) matchPeople(ctx context.Context, terms namematch.Terms, limit int) ([]scoredPersonMatch, error) {
+	if len(terms.Split) == 0 {
 		return nil, nil
 	}
-	fetchLimit := min(max(limit*4, 64), peopleSearchCandidateCap)
-	// Consumers using the same probe width share the ranked candidates,
-	// even when the title and person paths run concurrently.
+	fetchLimit := min(max(max(limit, core.SearchPeopleLimit(ctx))*4, 64), peopleSearchCandidateCap)
 	memo := core.SearchMemoFrom(ctx)
-	window := core.SearchPeopleLimit(ctx)
-	if memo != nil && window >= limit {
-		key := "people:shared:" + strconv.Itoa(fetchLimit) + "\x00" + strings.Join(tokens, "\x00")
-		load := memo.LoadOrStore(key, sync.OnceValues(func() ([]PersonMatch, error) {
-			return c.readPeopleMatches(ctx, tokens, fetchLimit, window)
-		})).(func() ([]PersonMatch, error))
-		out, err := load()
-		if err != nil {
-			return nil, err
-		}
-		return slices.Clone(out[:min(limit, len(out))]), nil
+	key := "people:ranked:" + strconv.Itoa(fetchLimit) + "\x00" + terms.IndexText()
+	load := sync.OnceValues(func() ([]scoredPersonMatch, error) {
+		return c.readPeopleMatches(ctx, terms, fetchLimit)
+	})
+	if memo != nil {
+		load = memo.LoadOrStore(key, load).(func() ([]scoredPersonMatch, error))
 	}
-	// One search request reads the same names for its title results and
-	// its person results; a wider read already made answers a narrower one.
-	key := "people\x00" + strings.Join(tokens, "\x00")
-	if v, ok := memo.Load(key); ok {
-		if hit := v.(personMatchesMemo); hit.fetch >= fetchLimit && hit.limit >= limit {
-			return slices.Clone(hit.sorted[:min(limit, len(hit.sorted))]), nil
-		}
+	out, err := load()
+	return slices.Clone(out[:min(limit, len(out))]), err
+}
+
+func (c *Catalog) readPeopleMatches(ctx context.Context, terms namematch.Terms, fetchLimit int) ([]scoredPersonMatch, error) {
+	joined := sqlitePersonJoined
+	if store.DialectOf(c.db) == store.Postgres {
+		joined = postgresPersonJoined
 	}
-	out, err := c.readPeopleMatches(ctx, tokens, fetchLimit, limit)
+	exact := `SELECT person_tmdb,name,credits FROM catalog_person_names WHERE ` + joined + `=? AND credits>0
+		ORDER BY credits DESC, person_tmdb LIMIT ?`
+	prefix, args := c.personPrefixSQL(terms, fetchLimit)
+	reader, cleanup, err := store.CustomPlanReader(ctx, c.db)
 	if err != nil {
 		return nil, err
 	}
-	memo.Store(key, personMatchesMemo{fetch: fetchLimit, limit: limit, sorted: out})
-	return slices.Clone(out[:min(limit, len(out))]), nil
-}
-
-// personMatchesMemo is one request's candidate read for a name, sorted by
-// credits, and how wide the read was.
-type personMatchesMemo struct {
-	fetch, limit int
-	sorted       []PersonMatch
-}
-
-// readPeopleMatches ranks the union of bounded index probes. Only the
-// requested number of distinct people crosses the driver boundary.
-func (c *Catalog) readPeopleMatches(ctx context.Context, tokens []string, fetchLimit, limit int) ([]PersonMatch, error) {
-	var probes []string
-	var args []any
-	add := func(q string, bound ...any) {
-		probes = append(probes, fmt.Sprintf("SELECT person_tmdb,name,credits,%d AS probe FROM (%s) AS matches", len(probes), q))
-		args = append(args, bound...)
-	}
-	joinedName := strings.Join(tokens, " ")
-	prefix := ""
-	if store.DialectOf(c.db) == store.Postgres {
-		add(`SELECT person_tmdb,name,credits FROM catalog_person_names
-			WHERE (catalog_fold_person_name(name) COLLATE "C") = (catalog_fold_person_name(?) COLLATE "C") AND credits>0
-			ORDER BY credits DESC,person_tmdb LIMIT ?`, joinedName, min(fetchLimit, 64))
-	} else {
-		prefix = store.SQLiteOnly
-		add(`SELECT person_tmdb,name,credits FROM catalog_person_names WHERE LOWER(name)=? AND credits>0 LIMIT ?`, joinedName, 16)
-		exactParts := make([]string, len(tokens))
-		for i, token := range tokens {
-			exactParts[i] = `"` + token + `"`
-		}
-		add(`SELECT p.person_tmdb,p.name,p.credits FROM catalog_person_names_fts f JOIN catalog_person_names p ON p.person_tmdb=f.rowid
-			WHERE catalog_person_names_fts MATCH ? AND p.credits>0 LIMIT ?`,
-			strings.Join(exactParts, " "), min(fetchLimit, 64))
-	}
-	query, bound := c.matchPeopleSQL(tokens, fetchLimit)
-	add(query, bound...)
-	args = append(args, limit)
-	rows, err := c.db.QueryContext(ctx, prefix+`WITH probes AS (`+strings.Join(probes, " UNION ALL ")+`),
-		ranked AS (SELECT person_tmdb,name,credits,ROW_NUMBER() OVER (PARTITION BY person_tmdb ORDER BY credits DESC,probe) AS position FROM probes)
-		SELECT person_tmdb,name,credits FROM ranked WHERE position=1 ORDER BY credits DESC,person_tmdb LIMIT ?`, args...)
+	defer cleanup()
+	rows, err := reader.QueryContext(ctx, `SELECT * FROM (`+exact+`) AS exact_names
+		UNION ALL SELECT * FROM (`+prefix+`) AS prefix_names`, append([]any{terms.Joined, fetchLimit}, args...)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]PersonMatch, 0, limit)
+	out := make([]scoredPersonMatch, 0, fetchLimit)
+	seen := make(map[int64]bool, fetchLimit)
+	var scratch []int
 	for rows.Next() {
 		var person PersonMatch
 		if err := rows.Scan(&person.TMDB, &person.Name, &person.Credits); err != nil {
 			return nil, err
 		}
-		out = append(out, person)
+		if seen[person.TMDB] {
+			continue
+		}
+		seen[person.TMDB] = true
+		if tier := scorePersonName(terms, namematch.Parse(person.Name), &scratch); tier != personTierNone {
+			out = append(out, scoredPersonMatch{PersonMatch: person, tier: tier})
+		}
 	}
+	sortPersonMatches(out)
 	return out, rows.Err()
 }
 
@@ -253,57 +163,46 @@ func (c *Catalog) hasExactPersonMatch(ctx context.Context, sq searchQuery) bool 
 }
 
 func (c *Catalog) peopleSearchMatches(ctx context.Context, sq searchQuery, exactOnly bool) ([]scoredPersonMatch, error) {
-	if len(sq.words) == 0 {
+	terms := namematch.Parse(sq.personText)
+	if utf8.RuneCountInString(terms.Joined) < 3 {
 		return nil, nil
 	}
-	// Require at least 3 letters across the query before expanding person
-	// credits into title search results.
-	if len(sq.runes) < 3 {
-		return nil, nil
-	}
-	cands, err := c.matchPeople(ctx, sq.words, 64)
+	scored, err := c.matchPeople(ctx, terms, 64)
 	if err != nil {
 		return nil, err
 	}
-	scored := scorePersonCandidates(sq, cands, exactOnly)
-	hasStrong := slices.ContainsFunc(scored, scoredPersonMatch.exactOrNear)
-	// When a 2+ word full-name query had a 1-letter typo (e.g. "quentin
-	// tarentino" or "brad pittt"), probe 3-character prefixes of the first and
-	// last words so edit-distance-1 full names still resolve via the prefix
-	// index with a single bounded query.
-	if !hasStrong && len(sq.words) >= 2 {
-		first, last := []rune(sq.words[0]), []rune(sq.words[len(sq.words)-1])
+	// A bounded retry admits one-letter typos that the exact prefixes missed.
+	if len(terms.Split) >= 2 && !slices.ContainsFunc(scored, scoredPersonMatch.exactOrNear) {
+		first, last := []rune(terms.Split[0]), []rune(terms.Split[len(terms.Split)-1])
 		if len(first) >= 3 && len(last) >= 3 {
-			shortTerms := []string{string(first[:3]), string(last[:3])}
-			more, merr := c.matchPeople(ctx, shortTerms, 64)
-			if merr == nil && len(more) > 0 {
-				seen := make(map[int64]bool, len(cands)+len(more))
-				for _, m := range cands {
+			short := namematch.Parse(string(first[:3]) + " " + string(last[:3]))
+			more, err := c.matchPeople(ctx, short, 64)
+			if err == nil {
+				seen := make(map[int64]bool, len(scored))
+				for _, m := range scored {
 					seen[m.TMDB] = true
 				}
+				var scratch []int
 				for _, m := range more {
 					if !seen[m.TMDB] {
-						cands = append(cands, m)
+						if tier := scorePersonName(terms, namematch.Parse(m.Name), &scratch); tier != personTierNone {
+							m.tier = tier
+							scored = append(scored, m)
+						}
 					}
 				}
-				scored = scorePersonCandidates(sq, cands, exactOnly)
+				sortPersonMatches(scored)
 			}
 		}
+	}
+	if exactOnly {
+		scored = slices.DeleteFunc(scored, func(m scoredPersonMatch) bool { return !m.exactOrNear() })
 	}
 	return scored, nil
 }
 
-func scorePersonCandidates(sq searchQuery, cands []PersonMatch, exactOnly bool) []scoredPersonMatch {
-	var scratch []int
-	out := make([]scoredPersonMatch, 0, len(cands))
-	for _, m := range cands {
-		tier := scorePersonName(sq, m.Name, &scratch)
-		if tier == personTierNone || (exactOnly && tier < personTierNearExact) {
-			continue
-		}
-		out = append(out, scoredPersonMatch{PersonMatch: m, tier: tier})
-	}
-	slices.SortFunc(out, func(a, b scoredPersonMatch) int {
+func sortPersonMatches(matches []scoredPersonMatch) {
+	slices.SortFunc(matches, func(a, b scoredPersonMatch) int {
 		if c := cmp.Compare(b.tier, a.tier); c != 0 {
 			return c
 		}
@@ -312,7 +211,6 @@ func scorePersonCandidates(sq searchQuery, cands []PersonMatch, exactOnly bool) 
 		}
 		return cmp.Compare(a.TMDB, b.TMDB)
 	})
-	return out
 }
 
 func isPersonSuffix(w string) bool {
@@ -345,92 +243,64 @@ func stripPersonAffixes(words []string) []string {
 }
 
 // scorePersonName classifies how closely sq matches a credited person's name.
-func scorePersonName(sq searchQuery, name string, scratch *[]int) personMatchTier {
-	if len(sq.words) == 0 || name == "" {
-		return personTierNone
-	}
-	variants := [][]string{searchWords(name)}
-	if split := personQueryTokens([]string{name}); len(split) > 0 && !slices.Equal(split, variants[0]) {
-		variants = append(variants, split)
+func scorePersonName(query, name namematch.Terms, scratch *[]int) personMatchTier {
+	if query.Exact(name) {
+		return personTierExact
 	}
 	best := personTierNone
-	for _, pWords := range variants {
-		if len(pWords) == 0 {
+	if len(query.Split) > 1 && strings.HasPrefix(name.Joined, query.Joined) {
+		best = personTierPrefix
+	}
+	for _, qWords := range [][]string{query.Split, query.Compact} {
+		if len(qWords) == 0 {
 			continue
 		}
-		pJoin := strings.Join(pWords, "")
-		// 1. Exact full name ("brad pitt", "stellan skarsgard", "zendaya", "jk simmons").
-		if slices.Equal(pWords, sq.words) || (pJoin == sq.join && len(sq.runes) >= 4) {
-			return personTierExact
-		}
-		// 2. Near-exact full name:
-		//    - Dropped suffix or middle initial ("robert downey" -> "Robert Downey Jr.",
-		//      "samuel jackson" -> "Samuel L. Jackson")
-		//    - Multi-word full name with last word nearly complete ("brad pit" -> "Brad Pitt")
-		//    - 1-edit typo on a multi-word full name ("brad pittt", "quentin tarentino")
-		if len(sq.words) >= 2 {
-			stripped := stripPersonAffixes(pWords)
-			if len(stripped) >= 2 && slices.Equal(stripped, sq.words) {
-				best = max(best, personTierNearExact)
-				continue
-			}
-			if len(sq.words) == len(pWords) {
-				allLead := true
-				for i := 0; i < len(sq.words)-1; i++ {
-					if sq.words[i] != pWords[i] {
-						allLead = false
-						break
-					}
-				}
-				lastQ, lastP := sq.words[len(sq.words)-1], pWords[len(pWords)-1]
-				if allLead && strings.HasPrefix(lastP, lastQ) && len(lastQ) >= max(3, len(lastP)-2) {
-					best = max(best, personTierNearExact)
-					continue
-				}
-			}
-			if len(sq.runes) >= 6 {
-				pr := []rune(pJoin)
-				if e := editDistance(sq.runes, pr, 1, scratch); e == 1 {
-					best = max(best, personTierNearExact)
-					continue
-				}
+		for _, pWords := range [][]string{name.Split, name.Compact} {
+			if len(pWords) > 0 {
+				best = max(best, scorePersonWords(qWords, pWords))
 			}
 		}
-		// 3. Partial whole-word match ("tarantino" -> "Quentin Tarantino").
-		if allWordsMatch(sq.words, pWords, false) {
-			best = max(best, personTierWord)
-			continue
-		}
-		// 4. Partial word-prefix match ("tarant" -> "Quentin Tarantino").
-		if allWordsMatch(sq.words, pWords, true) {
-			best = max(best, personTierPrefix)
+	}
+	if best < personTierNearExact && len(query.Split) >= 2 && len(query.Joined) >= 6 {
+		if qr := []rune(query.Joined); len(qr) >= 6 && editDistance(qr, []rune(name.Joined), 1, scratch) == 1 {
+			return personTierNearExact
 		}
 	}
 	return best
 }
 
-func allWordsMatch(qWords, pWords []string, allowPrefix bool) bool {
-	if len(qWords) == 0 || len(qWords) > len(pWords) || len(pWords) > 32 {
-		return false
-	}
-	var used uint32
-	for _, qw := range qWords {
-		found := false
-		for j, pw := range pWords {
-			if used&(1<<j) != 0 {
-				continue
+func scorePersonWords(qWords, pWords []string) personMatchTier {
+	// 2. Near-exact full name:
+	//    - Dropped suffix or middle initial ("robert downey" -> "Robert Downey Jr.",
+	//      "samuel jackson" -> "Samuel L. Jackson")
+	//    - Multi-word full name with last word nearly complete ("brad pit" -> "Brad Pitt")
+	//    - 1-edit typo on a multi-word full name ("brad pittt", "quentin tarentino")
+	if len(qWords) >= 2 {
+		stripped := stripPersonAffixes(pWords)
+		if len(stripped) >= 2 && slices.Equal(stripped, qWords) {
+			return personTierNearExact
+		}
+		if len(qWords) == len(pWords) {
+			allLead := true
+			for i := 0; i < len(qWords)-1; i++ {
+				if qWords[i] != pWords[i] {
+					allLead = false
+					break
+				}
 			}
-			if pw == qw || (allowPrefix && strings.HasPrefix(pw, qw)) {
-				used |= 1 << j
-				found = true
-				break
+			lastQ, lastP := qWords[len(qWords)-1], pWords[len(pWords)-1]
+			if allLead && strings.HasPrefix(lastP, lastQ) && len(lastQ) >= max(3, len(lastP)-2) {
+				return personTierNearExact
 			}
 		}
-		if !found {
-			return false
-		}
 	}
-	return true
+	if namematch.MatchWords(qWords, pWords, false) {
+		return personTierWord
+	}
+	if namematch.MatchWords(qWords, pWords, true) {
+		return personTierPrefix
+	}
+	return personTierNone
 }
 
 // creditRoleWeight weights a credit by billing importance so starring roles
@@ -550,6 +420,10 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 	}
 	inTypes := strings.Join(typePlaceholders, ",")
 	cols := qualifiedTitleCols("t")
+	memoRatings := reqmemo.Active(ctx)
+	if memoRatings {
+		cols += ", " + storedEnforcementSQL("t")
+	}
 	gateWhere := ""
 	var gateArgs []any
 	if gc, ga := c.searchGateConds(ctx, "t"); gc != "" {
@@ -580,6 +454,7 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 		args = append(args, capRows)
 	}
 
+	gen := c.writeGen.Load()
 	rows, err := c.db.QueryContext(ctx, strings.Join(parts, "\nUNION ALL\n"), args...)
 	if err != nil {
 		return nil, err
@@ -591,11 +466,19 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 		leadRank   float64
 	}
 	byKey := make(map[core.RatingKey]*candidateEntry, 64)
+	var ratings map[core.RatingKey]storedRatingFacts
+	if memoRatings {
+		ratings = make(map[core.RatingKey]storedRatingFacts)
+	}
 	now := c.now()
 	for rows.Next() {
 		var personID, ord int64
 		var kind, role string
 		dest := []any{&personID, &kind, &ord, &role}
+		var enforcement string
+		if memoRatings {
+			dest = append([]any{&enforcement}, dest...)
+		}
 		st, err := scanTitle(extraScan{rows, dest})
 		if err != nil {
 			_ = rows.Close()
@@ -604,6 +487,11 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 		t := st.t
 		if t.Adult || (!t.IsReleased(now) && !c.upcomingMovie(&t)) || t.Key == 0 {
 			continue
+		}
+		if memoRatings {
+			ratings[t.Key] = storedRatingFacts{
+				found: true, content: t.ContentRating, enforcement: enforcement, certifications: t.ContentRatings,
+			}
 		}
 		pm, ok := personMatchByID[personID]
 		if !ok {
@@ -637,6 +525,7 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 		return nil, err
 	}
 	_ = rows.Close()
+	c.rememberStoredRatings(ctx, gen, ratings)
 	if len(byKey) == 0 {
 		return nil, nil
 	}
@@ -760,7 +649,7 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 	}
 
 	if cand != nil {
-		if err := c.finishCandidates(ctx, cand, items, partial, windowFacts); err != nil {
+		if err := c.finishCandidates(ctx, cand, items, partial, windowFacts, false); err != nil {
 			return nil, err
 		}
 	} else {

@@ -19,7 +19,8 @@ const releaseMatchCols = `SELECT t.key,t.type,t.tmdb_id,t.imdb,t.tvdb,t.title,t.
 // never spends a metadata API call per feed item. Ambiguous names are ignored;
 // explicit identifier conflicts always defeat a textual match. Season packs are
 // expanded only to locally known episodes, never to invented episode identities.
-func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (map[string][]core.Title, error) {
+// Each result uses the position of its release in the input.
+func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) ([][]core.Title, error) {
 	byName := map[string][]int{}
 	byID := map[string][]int{}
 	for i, r := range releases {
@@ -122,7 +123,7 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 		layout EpisodeLayout
 	}
 	shows := map[core.RatingKey]showLayout{}
-	out := map[string][]core.Title{}
+	out := make([][]core.Title, len(releases))
 	for i, keys := range matches {
 		if overflow[i] || len(keys) != 1 {
 			continue
@@ -131,7 +132,7 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 		key := keys[0]
 		if key.Kind() == core.KindMovie {
 			if t, e := c.CachedTitle(ctx, key); e == nil && t.IsReleased(c.now()) {
-				out[r.ID] = []core.Title{*t}
+				out[i] = []core.Title{*t}
 			}
 			continue
 		}
@@ -159,11 +160,11 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 			// not insert an episode or infer a provider-only identity.
 			show := entry.title
 			if show.IDs.TMDB < 100_000_000 {
-				out[r.ID] = []core.Title{{
+				out[i] = []core.Title{{
 					Key: core.EpisodeKey(show.IDs.TMDB, 1, 1), Type: core.TypeEpisode, EpisodeOrder: entry.layout.Order,
 					ShowKey: show.Key, ShowIDs: show.IDs, ShowTitle: show.Title,
 					ShowOriginalTitle: show.OriginalTitle, ShowEnglishTitle: show.EnglishTitle, ShowYear: show.Year,
-					Season: 1, Episode: 1, Released: show.Released, Language: show.Language,
+					ShowEpisodeCount: show.LeafCount, Season: 1, Episode: 1, Released: show.Released, Language: show.Language,
 				}}
 			}
 			continue
@@ -182,10 +183,13 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 				t.ShowTitle = show.Title
 			}
 			t.ShowOriginalTitle, t.ShowEnglishTitle, t.ShowYear = show.OriginalTitle, show.EnglishTitle, show.Year
+			if t.ShowEpisodeCount == 0 && show.LeafCount > 0 {
+				t.ShowEpisodeCount = show.LeafCount
+			}
 			if t.Language == "" {
 				t.Language = show.Language
 			}
-			out[r.ID] = append(out[r.ID], t)
+			out[i] = append(out[i], t)
 		}
 	}
 	return out, nil

@@ -274,8 +274,12 @@ func TestSourceOverrideBypassesProfileHardVeto(t *testing.T) {
 	input := core.ResolveRequest{Title: title, Client: webCaps()}
 	search := searchRequestFor(title)
 	manual, _ := override.releaseFor(title, search)
+	vetoTitle := *title
+	vetoTitle.Title, vetoTitle.Year = "Boundary Bay Complete", 0
+	vetoReq := core.ResolveRequest{Title: &vetoTitle, Client: webCaps()}
+	vetoSearch := searchRequestFor(&vetoTitle)
 	var trace Trace
-	if ranked, _, err := s.rankCandidatesLocal(t.Context(), input, search, cfg.Quality.Profiles[0], []core.Release{manual}, &trace, manual.ID, false); err != nil || len(ranked) != 0 || candidateReason(&trace, manual.ID) != "blocked custom format: Blocked" {
+	if ranked, _, err := s.rankCandidatesLocal(t.Context(), vetoReq, vetoSearch, cfg.Quality.Profiles[0], []core.Release{manual}, &trace, "", false); err != nil || len(ranked) != 0 || candidateReason(&trace, manual.ID) != "blocked custom format: Blocked" {
 		t.Fatalf("fixture did not hit the profile veto: %+v %v", trace.Candidates, err)
 	}
 	if res, err := s.Resolve(t.Context(), input); err != nil || res == nil || res.Release.ID != manual.ID {

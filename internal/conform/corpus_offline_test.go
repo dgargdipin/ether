@@ -39,6 +39,12 @@ func TestRecordedMediaBrowserCorpora(t *testing.T) {
 			}
 			for client := range p.Clients() {
 				requests := p.Corpus(client)
+				if p.RequestOnly(client) {
+					if _, recorded := m.FixtureCounts[client]; recorded || len(requests) == 0 {
+						t.Errorf("%s: invalid request-only profile", client)
+					}
+					continue
+				}
 				if m.FixtureCounts[client] != len(requests) {
 					t.Errorf("%s: manifest count %d, corpus %d", client, m.FixtureCounts[client], len(requests))
 				}

@@ -31,10 +31,9 @@ const (
 // step is one request a client makes. Path and Body are templates: {name}
 // is replaced from the session's variables; a step whose variables were not
 // discovered is reported as skipped rather than guessed.
-// searchRowsBound bounds a search step's rows: these searches read at most
-// 100 to 200 candidates (experience's searchWindowMin for a first page,
-// Plex's hub limits), each hydrated with its genres, keywords and credits,
-// however many titles match.
+// searchRowsBound caps the combined candidate and page hydration reads for
+// these search requests. A query can fill its bounded candidate window as
+// more titles match, so compare against a ceiling independent of library size.
 const searchRowsBound = 1500
 
 type Step struct {
@@ -519,7 +518,7 @@ func embySDK() Client {
 		{Name: "movie detail", Class: classDetail, Path: "/Users/{userId}/Items/{movieId}"},
 		{Name: "series Seasons", Class: classDetail, Path: "/Shows/{seriesId}/Seasons?UserId={userId}", Discover: discoverMBItem("seasonId", "Season")},
 		{Name: "season Episodes", Class: classDetail, Path: "/Shows/{seriesId}/Episodes?SeasonId={seasonId}&UserId={userId}"},
-		{Name: "search", Class: classSearch, Path: "/Users/{userId}/Items?SearchTerm=star&Recursive=true&IncludeItemTypes=Movie%2CSeries&Limit=24"},
+		{Name: "search", Class: classSearch, RowsBound: searchRowsBound, Path: "/Users/{userId}/Items?SearchTerm=star&Recursive=true&IncludeItemTypes=Movie%2CSeries&Limit=24"},
 	}, embyLibrarySteps()...)}
 }
 
@@ -774,6 +773,7 @@ func vela() Client {
 		Steps: []Step{
 			{Name: "bootstrap", Class: classHome, Path: "/bootstrap"},
 			{Name: "libraries", Class: classHome, Path: "/libraries", Discover: discoverVelaLibraries},
+			{Name: "library shows rows", Class: classBrowse, Path: "/libraries/{seriesLibrary}/rows?limit=100"},
 			{Name: "library movies collections", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor},
 			{Name: "library movies collections p2", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100&cursor={collectionsCursor}"},
 			{Name: "library shows collections", Class: classBrowse, Path: "/libraries/{seriesLibrary}/collections?limit=100"},

@@ -17,6 +17,7 @@ export const FALLBACK_DEBRID_KINDS: DebridKindInfo[] = [
     allowed: true,
   },
   { kind: "torbox", label: "TorBox", tokenUrl: "https://torbox.app/settings", allowed: true },
+  { kind: "torrin", label: "Torrin", tokenUrl: "https://torrin.app/app/settings", allowed: true },
   {
     kind: "alldebrid",
     label: "AllDebrid",
@@ -93,6 +94,8 @@ export function debridBlurb(info: DebridKindInfo): string {
       return t("Stream torrents Real-Debrid already has.");
     case "torbox":
       return t("Stream torrents TorBox already has.");
+    case "torrin":
+      return t("Stream torrents Torrin already has.");
     case "alldebrid":
       return t("Stream torrents AllDebrid already has.");
     case "premiumize":

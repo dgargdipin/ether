@@ -12,10 +12,12 @@ import (
 // ErrUsernameExists indicates another viewer already uses the local username.
 var ErrUsernameExists = errors.New("identity: username already exists")
 
+var ErrInvalidUsername = errors.New("identity: invalid username")
+
 // CreateViewer atomically creates an owner-managed local viewer with a password.
 func (l *Local) CreateViewer(ctx context.Context, username, password string) (int64, error) {
 	if !validUsername(username) {
-		return 0, errors.New("identity: invalid username")
+		return 0, ErrInvalidUsername
 	}
 	hash, err := hashPassword(password)
 	if err != nil {
@@ -29,7 +31,7 @@ func (l *Local) CreateViewer(ctx context.Context, username, password string) (in
 // /Users/{id}/Password). The viewer cannot sign in until a password is set.
 func (l *Local) CreateViewerPasswordless(ctx context.Context, username string) (int64, error) {
 	if !validUsername(username) {
-		return 0, errors.New("identity: invalid username")
+		return 0, ErrInvalidUsername
 	}
 	return l.insertLocalViewer(ctx, username, "")
 }

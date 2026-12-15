@@ -3,12 +3,14 @@ package livetv
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -153,4 +155,221 @@ func TestOwnedRelayFirstSegmentMediaStartsAtWindowStart(t *testing.T) {
 			t.Fatalf("segment %d starts its media at %.3fs, its playlist position is %.3fs", seg.seq, start, want)
 		}
 	}
+}
+
+// fileRelayOrigin feeds real FFmpeg cuts to the owned relay one update at a time.
+type fileRelayOrigin struct {
+	dir      string
+	playlist []byte
+}
+
+func (o *fileRelayOrigin) media(context.Context) ([]byte, *url.URL, error) {
+	return o.playlist, nil, nil
+}
+
+func (o *fileRelayOrigin) get(_ context.Context, uri string, _, _ int64) ([]byte, error) {
+	return os.ReadFile(filepath.Join(o.dir, filepath.Base(uri)))
+}
+
+func (*fileRelayOrigin) label() string { return "FFmpeg copy fixture" }
+
+// fixtureCopySession supplies completed copy cuts through the same interface
+// the live replacement encoder uses for its retained muxer.
+type fixtureCopySession struct {
+	core.HLSSession
+	origin *fileRelayOrigin
+}
+
+func (*fixtureCopySession) Close() error { return nil }
+
+func (f *fixtureCopySession) ServePlaylist(w http.ResponseWriter, _ *http.Request) {
+	_, _ = w.Write(f.origin.playlist)
+}
+
+func (f *fixtureCopySession) ServeSegment(w http.ResponseWriter, r *http.Request, _ int) {
+	data, err := f.origin.get(r.Context(), r.URL.Path, 0, 0)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	_, _ = w.Write(data)
+}
+
+func TestOwnedRelayLongGOPCopyTarget(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		if out, err := exec.CommandContext(t.Context(), ffmpeg, append([]string{"-hide_banner", "-loglevel", "error"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg: %v\n%s", err, out)
+		}
+	}
+	source := filepath.Join(dir, "source.ts")
+	run("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=14",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "100", "-sc_threshold", "0",
+		"-force_key_frames", "0,2,4,6,10", "-f", "mpegts", source)
+	manifest := filepath.Join(dir, "copy.m3u8")
+	run("-i", source, "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_flags", "omit_endlist", "-hls_segment_filename", filepath.Join(dir, "%05d.ts"), manifest)
+	full, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opening, _, ok := strings.Cut(string(full), "#EXTINF:4.")
+	if !ok {
+		t.Fatalf("fixture has no long copy cut:\n%s", full)
+	}
+	// The producer first sees three 2 s cuts, followed by indivisible 4 s
+	// cuts. Feed the actual upstream TS bytes to the same scanner used by
+	// the relay's input tap so the opening can use the buffered cadence.
+	data, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := newTSSplicer()
+	ts.feed(data, nil, 0)
+
+	for _, tc := range []struct {
+		name         string
+		cadence      time.Duration
+		wantTarget   int
+		wantLongCuts int
+	}{
+		{"measured cadence", ts.cadence(), 4, 2},
+		{"unexpected cadence change", 0, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			s := &Service{o: Options{Logger: log, Now: time.Now}}
+			ss := &session{ctx: t.Context(), info: SessionInfo{ID: "long-gop"}}
+			g := &inputGrant{ctx: t.Context()}
+			g.snap.Store(&healthSnap{h: UpstreamHealth{Kind: "ts", copyCadence: tc.cadence}})
+			s.inputRelay.health.Store(ss, g)
+			info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}
+			dec := core.Decision{Container: transcode.ContainerMPEGTS, VideoCopy: true}
+			p := s.newRelayProducer(ss, info, core.ClientCaps{}, dec, 2*time.Second)
+			clock := time.Unix(1_000_000, 0)
+			p.tl.now = func() time.Time { return clock }
+			p.tl.slates = nil
+			origin := &fileRelayOrigin{dir: dir, playlist: []byte(opening)}
+			p.ingest.origin = origin
+			if progress, err := p.ingest.step(t.Context()); err != nil || !progress {
+				t.Fatalf("opening ingest made progress=%v, error=%v", progress, err)
+			}
+			target, segs := parseOwned(t, []byte(renderOwnedPlaylist(p.tl)))
+			if target != tc.wantTarget || len(segs) != browserOpeningSegments {
+				t.Fatalf("opening playlist target=%d cuts=%d, want target=%d cuts=%d", target, len(segs), tc.wantTarget, browserOpeningSegments)
+			}
+			origin.playlist = full
+			progress, err := p.ingest.step(t.Context())
+			var overlong *overlongRelayCut
+			if tc.wantLongCuts == 0 {
+				if progress || !errors.As(err, &overlong) || overlong.segment.msn != 3 {
+					t.Fatalf("expected whole cut 3 to trigger the fallback, progress=%v error=%v", progress, err)
+				}
+				if p.ingest.gapNext || p.ingest.lastMSN != 2 {
+					t.Fatal("copy ingest skipped over the cut reserved for the fallback")
+				}
+				input := &relayCopyInput{opening: overlong}
+				w := httptest.NewRecorder()
+				input.serve(w, httptest.NewRequest(http.MethodGet, "/index.m3u8", nil), "index.m3u8")
+				_, queued := parseOwned(t, w.Body.Bytes())
+				if len(queued) != 2 || queued[0].seq != 3 || queued[0].dur != 4 || queued[1].dur != 4 {
+					t.Fatalf("fallback should start at the complete rejected cut and keep the following cut:\n%s", w.Body.String())
+				}
+				w = httptest.NewRecorder()
+				input.serve(w, httptest.NewRequest(http.MethodGet, "/"+overlong.segment.uri, nil), overlong.segment.uri)
+				if w.Code != http.StatusOK || len(w.Body.Bytes()) == 0 || !bytes.Equal(w.Body.Bytes(), overlong.data) {
+					t.Fatal("fallback lost the rejected cut's media bytes")
+				}
+				verifyRelayCopyFallback(t, ffmpeg, s, p, ss, g, origin, overlong)
+
+			} else if err != nil || !progress {
+				t.Fatalf("measured cadence must stay in copy mode, progress=%v error=%v", progress, err)
+			}
+			for until := clock.Add(10 * time.Second); clock.Before(until); {
+				clock = clock.Add(ownedTick)
+				p.tl.mu.Lock()
+				p.tl.tickLocked(clock)
+				p.tl.mu.Unlock()
+			}
+
+			nextTarget, segs := parseOwned(t, []byte(renderOwnedPlaylist(p.tl)))
+			if nextTarget != target {
+				t.Fatalf("target changed from %d to %d", target, nextTarget)
+			}
+			longCuts := 0
+			for _, seg := range segs {
+				if math.Round(seg.dur) > float64(target) {
+					t.Errorf("published EXTINF %.3f exceeds target %d", seg.dur, target)
+				}
+				if seg.dur == 4 {
+					longCuts++
+				}
+			}
+			if longCuts != tc.wantLongCuts {
+				t.Errorf("published %d long copy cuts, want %d", longCuts, tc.wantLongCuts)
+			}
+		})
+	}
+}
+
+func verifyRelayCopyFallback(t *testing.T, ffmpeg string, s *Service, p *relayProducer, ss *session, g *inputGrant, origin *fileRelayOrigin, cut *overlongRelayCut) {
+	t.Helper()
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not available")
+	}
+	tm, err := transcode.New(config.Transcode{FFmpegPath: ffmpeg, FFprobePath: ffprobe, TempDir: t.TempDir()}, p.log, transcode.WithoutHWDetection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tm.Close()
+	s.setTranscoder(tm)
+	srv := httptest.NewServer(http.HandlerFunc(s.serveInputRelay))
+	defer srv.Close()
+	g.token, g.resources = "cut-fixture", map[string]*relayResource{"0": {name: "input.ts"}}
+	s.inputRelay.host = strings.TrimPrefix(srv.URL, "http://")
+	s.inputRelay.bySess = map[*session]*inputGrant{ss: g}
+	s.inputRelay.grants = map[[32]byte]*inputGrant{tokenKey(g.token): g}
+	p.caps = core.ClientCaps{VideoCodecs: []string{"h264"}, HLSContainers: []string{"mpegts"}}
+	origin.playlist = append(append([]byte(nil), origin.playlist...), "#EXT-X-ENDLIST\n"...)
+	// The finite fixture lets the new encoder complete all cuts.
+	cut.playlist.ended = true
+	p.hls, p.cancel = &fixtureCopySession{origin: origin}, func() {}
+	p.ingest.origin = &localRelayOrigin{hls: p.hls, name: "copy-fixture"}
+	defer p.close()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if !p.reencodeFromCut(ctx, cut) {
+		t.Fatal("could not start the replacement encoder")
+	}
+	const wantCut = time.Second
+	if !p.escalated || p.dec.VideoCopy || p.cut != wantCut {
+		t.Fatalf("expected a re-encode with a fixed %v GOP, got escalated=%v videoCopy=%v cut=%v", wantCut, p.escalated, p.dec.VideoCopy, p.cut)
+	}
+	for sleepCtx(ctx, 50*time.Millisecond) {
+		body, _, err := p.ingest.origin.media(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, ok := parseMediaPlaylist(body, nil)
+		if !ok || !m.ended {
+			continue
+		}
+		var duration time.Duration
+		for _, seg := range m.segments {
+			if seg.dur != wantCut {
+				t.Fatalf("fallback cut %d lasts %v, want %v", seg.msn, seg.dur, wantCut)
+			}
+			duration += seg.dur
+		}
+		if len(m.segments) != 8 || duration != 8*time.Second {
+			t.Fatalf("fallback produced %d cuts totaling %v, want eight cuts totaling eight seconds", len(m.segments), duration)
+		}
+		return
+	}
+	t.Fatal("replacement encoder did not finish the fixture")
 }

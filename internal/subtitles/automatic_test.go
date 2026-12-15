@@ -314,3 +314,112 @@ func TestAutomaticRetriesUnspentLanguageAfterProviderPause(t *testing.T) {
 		t.Fatal("pause retained after deadline", f.downloads.Load(), err)
 	}
 }
+
+// A debrid or Usenet release rarely has a subtitle filed under its exact
+// name. Automatic playback then takes the best-ranked subtitle of the same
+// edition, which the caller aligns to the source, instead of none.
+func TestAutomaticTakesNearestReleaseOfTheSameEdition(t *testing.T) {
+	ctx := context.Background()
+	f := newOSFake(t)
+	svc := newSvc(t, f, config.OpenSubtitles{}, t.TempDir())
+	svc.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
+	budget := NewAutomaticBudget(store.OpenTest(t))
+	p := automaticFixture()
+	p.Release = "Show.S01E02.2160p.WEBRip.x265-Group"
+	var attached core.StreamInfo
+	missed := ""
+	target := AutomaticTarget{
+		Current: func(context.Context) (AutomaticPlayback, error) { return p, nil },
+		Attach:  func(_ context.Context, _ AutomaticPlayback, st core.StreamInfo) error { attached = st; return nil },
+		NoMatch: func(lang string) { missed = lang },
+	}
+	if err := svc.RunAutomatic(ctx, budget, target); err != nil {
+		t.Fatal(err)
+	}
+	if attached.Language != "de" || f.searches.Load() != 1 || f.downloads.Load() != 1 || missed != "" {
+		t.Fatalf("nearest release: track=%+v searches=%d downloads=%d missed=%q", attached, f.searches.Load(), f.downloads.Load(), missed)
+	}
+}
+
+// A subtitle for the theatrical cut is never taken for an extended one, whose
+// running time differs: the lookup still ends in no_match.
+func TestAutomaticNearestReleaseKeepsTheEdition(t *testing.T) {
+	ctx := context.Background()
+	f := newOSFake(t)
+	svc := newSvc(t, f, config.OpenSubtitles{}, t.TempDir())
+	svc.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
+	budget := NewAutomaticBudget(store.OpenTest(t))
+	p := automaticFixture()
+	p.Release = "Show.S01E02.Extended.1080p.WEB-Group"
+	attached := false
+	missed := ""
+	target := AutomaticTarget{
+		Current: func(context.Context) (AutomaticPlayback, error) { return p, nil },
+		Attach:  func(context.Context, AutomaticPlayback, core.StreamInfo) error { attached = true; return nil },
+		NoMatch: func(lang string) { missed = lang },
+	}
+	if err := svc.RunAutomatic(ctx, budget, target); err != nil {
+		t.Fatal(err)
+	}
+	if attached || f.downloads.Load() != 0 || missed != "de" {
+		t.Fatalf("theatrical subtitle taken for an extended cut: attached=%v downloads=%d missed=%q", attached, f.downloads.Load(), missed)
+	}
+}
+
+func TestSameEdition(t *testing.T) {
+	const unmarked = "Movie.2010.720p.WEB"
+	for _, label := range []string{"Extended", "Unrated", "Uncut", "Directors.Cut", "Ultimate", "Redux", "IMAX", "Theatrical", "Final.Cut", "Special.Edition", "Remastered"} {
+		t.Run(label, func(t *testing.T) {
+			marked := "Movie.2010." + label + ".1080p.BluRay"
+			if sameEdition(marked, Candidate{Release: unmarked}) || sameEdition(unmarked, Candidate{Release: marked}) {
+				t.Fatal("explicit edition matched an unmarked release")
+			}
+			if !sameEdition(marked, Candidate{FileName: "Movie 2010 " + label + " DVDRip.srt"}) {
+				t.Fatal("matching editions rejected")
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		release, candidate string
+		want               bool
+	}{
+		{"Movie.2010.1080p.WEB-DL", "Movie.2010.720p.BluRay.x264", true},
+		{"Movie.2010.Extended.1080p.BluRay", "Movie 2010 EXTENDED BRRip", true},
+		{"Movie.2010.Extended.1080p.BluRay", "Movie.2010.1080p.BluRay", false},
+		{"Movie.2010.1080p.BluRay", "Movie.2010.Directors.Cut.1080p", false},
+		{"Movie 2010 Director's Cut 1080p", "Movie.2010.Directors.Cut.720p", true},
+		{"Movie 2010 Director’s Cut 1080p", "Movie.2010.Directors.Cut.720p", true},
+		{"The.Final.Cut.2010.1080p", "The.Final.Cut.2010.Extended.720p", false},
+		{"Movie.2010.Special.Feature.1080p", "Movie.2010.720p", true},
+		{"Movie.2010.Unrated.1080p", "Movie.2010.Extended.1080p", false},
+	} {
+		if got := sameEdition(tc.release, Candidate{Release: tc.candidate}); got != tc.want {
+			t.Errorf("sameEdition(%q, %q) = %v, want %v", tc.release, tc.candidate, got, tc.want)
+		}
+	}
+}
+
+func TestAutomaticCandidatePrefersExactRelease(t *testing.T) {
+	const release = "Movie.2010.1080p.WEB"
+	candidates := []Candidate{
+		{FileID: 1, Language: "en", AITranslated: true, HashMatch: true},
+		{FileID: 2, Language: "en", AITranslated: true, Release: "Movie.2010.720p"},
+		{FileID: 3, Language: "en", Release: "Movie.2010.IMAX.720p"},
+		{FileID: 4, Language: "en", Release: "Movie.2010.720p"},
+		{FileID: 5, Language: "en", Releases: []string{"Movie.2010.WEB.1080p.srt"}},
+	}
+	for _, exact := range []Candidate{
+		candidates[4],
+		{FileID: 5, Language: "en", FileName: release + ".srt"},
+		{FileID: 5, Language: "en", HashMatch: true},
+	} {
+		candidates[4] = exact
+		if got, fallback := automaticCandidate(release, "en", Preferences{}, candidates); got != &candidates[4] || fallback {
+			t.Fatalf("exact match %+v lost to %+v", exact, got)
+		}
+	}
+	if got, fallback := automaticCandidate(release, "en", Preferences{}, candidates[:4]); got != &candidates[3] || !fallback {
+		t.Fatalf("wrong fallback: %+v", got)
+	}
+}

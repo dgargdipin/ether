@@ -1,8 +1,6 @@
 package transcode
 
 import (
-	"bytes"
-	"log/slog"
 	"math"
 	"path/filepath"
 	"runtime"
@@ -107,43 +105,18 @@ func inputIndex(args []string) int {
 	return -1
 }
 
-// HEVC without libx265 and without a hardware HEVC encoder silently fell
-// back to libx264; the fallback decision must now emit a structured Warn,
-// and only for that decision.
-func TestVideoEncoderHEVCWithoutLibx265WarnsFallback(t *testing.T) {
-	noX265 := features{encoders: map[string]bool{"libx264": true}}
-	if enc, hw := videoEncoder("hevc", core.HWAccel{Name: AccelNone}, noX265); enc != "libx264" || hw {
-		t.Fatalf("videoEncoder(hevc, no libx265) = %q, hw=%v; want libx264, false", enc, hw)
+func TestVideoEncoderHEVCRequiresCompatibleEncoder(t *testing.T) {
+	spec := runSpec{
+		Info:     core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "hevc"}}},
+		Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "hevc"},
+		Features: features{encoders: map[string]bool{"libx264": true}},
 	}
-	var buf bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&buf, nil))
-	if !warnVideoEncoderFallback(log, "hevc", core.HWAccel{Name: AccelNone}, noX265) {
-		t.Fatal("warnVideoEncoderFallback = false, want true when it warns")
+	if err := graphFailure(spec); err == nil {
+		t.Fatal("HEVC graph accepted without an HEVC encoder")
 	}
-	out := buf.String()
-	for _, want := range []string{"level=WARN", "falling back to libx264", "requestedCodec=hevc", "encoder=libx264"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("fallback log %q missing %q", out, want)
-		}
-	}
-	// No warning when HEVC is actually encodable, or H.264 was requested.
-	for _, tc := range []struct {
-		name  string
-		codec string
-		accel core.HWAccel
-		feat  features
-	}{
-		{"libx265 present", "hevc", core.HWAccel{Name: AccelNone}, features{encoders: map[string]bool{"libx265": true}}},
-		{"hw hevc present", "hevc", core.HWAccel{Name: AccelNVENC, Encoders: []string{"hevc_nvenc"}}, noX265},
-		{"h264 requested", "h264", core.HWAccel{Name: AccelNone}, noX265},
-	} {
-		buf.Reset()
-		if warnVideoEncoderFallback(log, tc.codec, tc.accel, tc.feat) {
-			t.Errorf("%s: warned = true, want false", tc.name)
-		}
-		if buf.Len() != 0 {
-			t.Errorf("%s: unexpected log %q", tc.name, buf.String())
-		}
+	spec.Features.encoders["libx265"] = true
+	if err := graphFailure(spec); err != nil {
+		t.Fatalf("HEVC graph rejected with libx265: %v", err)
 	}
 }
 
@@ -187,6 +160,37 @@ func TestBuildArgsRemuxHEVCfMP4(t *testing.T) {
 	}(),
 		filepath.Join("/tmp/sess", "%05d.m4s"), "-start_number 0")
 	mustNotContain(t, args, "-ss ")
+}
+
+func TestLiveTSCopyInputProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		width, height, kbps int
+		opening, bigProbe   bool
+		bytes, duration     string
+	}{
+		{"1080p opening", 1920, 1080, 8000, true, false, "524288", "500000"},
+		{"1080p high bitrate", 1920, 1080, 25000, true, false, "6250000", "2000000"},
+		{"UHD unknown bitrate", 3840, 2160, 0, true, false, "10000000", "2000000"},
+		{"UHD ordinary relay", 3840, 2160, 60000, false, false, "15000000", "2000000"},
+		{"UHD large bitrate", 3840, 2160, 300000, true, false, "50000000", "2000000"},
+		{"UHD retry", 3840, 2160, 0, false, true, "50000000", "10000000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := core.MediaInfo{Container: "mpegts", BitrateKbps: tc.kbps, Streams: []core.StreamInfo{
+				{Type: "video", Codec: "hevc", Width: tc.width, Height: tc.height},
+				{Type: "audio", Index: 1, Codec: "aac", Channels: 2, SampleRate: 48000},
+			}}
+			s := baseSpec(info, core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, AudioStream: 1, Container: ContainerFMP4})
+			s.Start, s.StartSeg = 0, 0
+			s.LiveInput, s.LiveKeyframeOpening, s.BigProbe = true, tc.opening, tc.bigProbe
+			args := buildArgs(s)
+			inputArgs := args[:inputIndex(args)]
+			if size, duration := argValue(inputArgs, "-probesize"), argValue(inputArgs, "-analyzeduration"); size != tc.bytes || duration != tc.duration {
+				t.Errorf("probe = %s bytes, %s µs, want %s bytes, %s µs", size, duration, tc.bytes, tc.duration)
+			}
+		})
+	}
 }
 
 func TestBuildArgsRemuxDolbyVisionKeepsConfig(t *testing.T) {
@@ -239,6 +243,8 @@ func TestBuildArgsToneMapWithoutZscale(t *testing.T) {
 	}
 	delete(s.Features.filters, "libplacebo")
 	s.Features.filters["tonemap_opencl"] = true
+	s.Features.hwaccels["opencl"] = true
+	s.Features.openCL = &openCLProbe{check: func() bool { return true }}
 	graph = argValue(buildArgs(s), "-filter_complex")
 	if strings.Contains(graph, "zscale") || !strings.Contains(graph, "tonemap_opencl=tonemap=hable") {
 		t.Fatalf("opencl graph %q", graph)
@@ -277,6 +283,13 @@ func TestBuildArgsVAAPI(t *testing.T) {
 	args := buildArgs(s)
 	mustContain(t, args, "-init_hw_device vaapi=va:/dev/dri/renderD129 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi",
 		"scale_vaapi=w=1920:h=1080:format=p010le,tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709", "-c:v h264_vaapi", "-rc_mode VBR")
+	s.Features.filters["tonemapx"] = true
+	s.vaapiToneDecision = &VAAPIToneDecision{Route: "cpu", cpuScale: true}
+	args = buildArgs(s)
+	mustContain(t, args, "-hwaccel_output_format vaapi",
+		"scale_vaapi=w=1920:h=1080:format=p010le,hwdownload,format=p010le,format=yuv420p10le,tonemapx=",
+		"format=nv12,hwupload", "-c:v h264_vaapi")
+	mustNotContain(t, args, "scale=1920:1080", "tonemap_vaapi=")
 	// Bitmap burn scales on the GPU, overlays in software and uploads again.
 	pgs := mustParse(t, "mkv_pgs.json")
 	o := allow()
@@ -779,6 +792,29 @@ func TestFMP4CopyDelayedMoovAudioSeekArgs(t *testing.T) {
 	}
 }
 
+func TestAdaptiveFMP4CopyFiltersPrerollBeforeMuxing(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Duration: 16 * time.Second, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080, FrameRate: 24},
+		{Index: 1, Type: "audio", Codec: "truehd", Channels: 6, SampleRate: 48000},
+	}}
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCopy: true,
+		AudioStream: 1, AudioChannels: 2, AudioSampleRate: 48000, SubtitleStream: -1}
+	for _, codec := range []string{"eac3", "ac3", "aac"} {
+		t.Run(codec, func(t *testing.T) {
+			spec := baseSpec(info, d)
+			spec.Decision.AudioCodec = codec
+			spec.Protocol = core.ProtocolHLS
+			spec.Start, spec.StartSeg = 14*time.Second, 4
+			spec.CopyOrigin, spec.AdaptiveHLS, spec.AdaptiveCopyAligned = true, true, true
+			args := buildArgs(spec)
+			mustContain(t, args, "-ss 14.001", "-c:v copy", "-c:a "+codec+" -ac 2 -ar 48000",
+				"-bsf:v noise=amount=0:drop='lt(pts*tb,13.999000000)'", "-af atrim=start=14.000000000")
+			spec.AdaptiveCopyAligned = false
+			mustNotContain(t, buildArgs(spec), "-bsf:v noise=")
+		})
+	}
+}
+
 // An MPEG-TS seek lands after the keyframe opening the target's GOP, so an
 // encoded run seeks a GOP early and trims both streams at Start. Copies and
 // runs that already seek early keep their own seeks.
@@ -876,11 +912,27 @@ func TestChunkedMPEGTSToneMapSeeksBeforeTheKeyframe(t *testing.T) {
 	if g := filterGraph(args); !strings.HasPrefix(g, "[0:0]trim=start=3225.958333333,scale_vaapi=") || !strings.Contains(g, "libplacebo=") {
 		t.Errorf("graph does not trim at Start ahead of the tone map: %s", g)
 	}
-	mustContain(t, args, "atrim=start=3225.958333333", "-force_key_frames 3226.458,3226.958,3227.958,3231.958 ", "-hls_time 0.500")
+	mustContain(t, args, "atrim=start=3225.958333333", "-force_key_frames 3226.458,3226.958,3227.958,3231.958 ", "-hls_time 0.250")
 
 	// A run that restarts inside a GOP (a rung switch at segment 4) too.
 	s.Start, s.StartSeg, s.KeyTimes = 3231958333333*time.Nanosecond, 4, []time.Duration{3235958333333 * time.Nanosecond}
 	args = buildArgs(s)
 	mustContain(t, args[:inputIndex(args)+1], "-noaccurate_seek -ss 3229.958 -i")
 	mustContain(t, args, "[0:0]trim=start=3231.958333333,", "atrim=start=3231.958333333", "-force_key_frames 3235.958 ")
+}
+
+func TestColdSourceLowResolutionX265KeepsHDRWithNoLookahead(t *testing.T) {
+	info := mustParse(t, "mkv_truehd_atmos.json")
+	info.Streams[0].ColorTransfer = "smpte2084"
+	info.Streams[0].BitDepth = 10
+	d := Decide(info, appleTV, allow(), Policy{})
+	d.Kind, d.VideoCodec, d.VideoCopy, d.MaxHeight, d.ToneMap = core.DecisionTranscode, "hevc", false, 360, false
+	s := baseSpec(info, d)
+	s.AdaptiveHLS, s.LowLatencyHEVC = true, true
+	args := buildArgs(s)
+	mustContain(t, args, "-c:v libx265", "-preset ultrafast", "-tune zerolatency",
+		"open-gop=0:high-tier=0:bframes=0:rc-lookahead=0", "hdr10-opt=1")
+	mustNotContain(t, args, "bframes=4")
+	s.LowLatencyHEVC = false
+	mustContain(t, buildArgs(s), "-preset veryfast", "bframes=4:b-pyramid=1")
 }

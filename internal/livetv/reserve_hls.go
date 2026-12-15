@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,8 @@ type hlsSegment struct {
 	mapURI    string // active EXT-X-MAP URI, resolved against playlist base
 	encrypted bool   // active EXT-X-KEY with METHOD != NONE
 	disc      bool   // EXT-X-DISCONTINUITY immediately before this segment
+	rangeLen  int64
+	rangeOff  int64
 }
 
 // hlsMedia is a parsed live media playlist, kept as blocks of lines so a
@@ -85,13 +88,14 @@ func parseHLSPDT(raw string) (time.Time, bool) {
 
 func parseHLSMedia(b []byte, base *url.URL) *hlsMedia {
 	m := &hlsMedia{base: base}
-	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+	lines := strings.Split(strings.ReplaceAll(string(trimManifestHead(b)), "\r\n", "\n"), "\n")
 	var cur []string
 	inSegs := false
 	var dur time.Duration
 	var pendingPDT time.Time
 	var hasPendingPDT, pendingDisc, encrypted bool
 	var activeMap string
+	var rangeLen, rangeOff, nextRangeOff int64
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
 		switch {
@@ -129,6 +133,10 @@ func parseHLSMedia(b []byte, base *url.URL) *hlsMedia {
 			a := hlsAttrs(strings.TrimPrefix(line, "#EXT-X-KEY:"))
 			method := strings.ToUpper(a["METHOD"])
 			encrypted = method != "" && method != "NONE"
+		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
+			if n, off, ok := parseByteRange(strings.TrimPrefix(line, "#EXT-X-BYTERANGE:"), nextRangeOff); ok {
+				rangeLen, rangeOff = n, off
+			}
 		case strings.HasPrefix(line, "#EXTINF:"):
 			v := strings.SplitN(strings.TrimPrefix(line, "#EXTINF:"), ",", 2)[0]
 			if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && f > 0 && f < 600 {
@@ -151,10 +159,13 @@ func parseHLSMedia(b []byte, base *url.URL) *hlsMedia {
 				mapURI:    activeMap,
 				encrypted: encrypted,
 				disc:      pendingDisc,
+				rangeLen:  rangeLen,
+				rangeOff:  rangeOff,
 			})
 			m.blocks = append(m.blocks, cur)
 			cur, dur = nil, 0
 			pendingPDT, hasPendingPDT, pendingDisc = time.Time{}, false, false
+			nextRangeOff, rangeLen, rangeOff = rangeLen+rangeOff, 0, 0
 			inSegs = true
 			continue
 		}
@@ -214,6 +225,20 @@ func (m *hlsMedia) startFor(d time.Duration) int {
 // and the latest key and map tags they carried stay in force.
 func (m *hlsMedia) window(floor int64) []byte {
 	return m.windowLimit(floor, 0)
+}
+
+func (m *hlsMedia) readerWindow(body []byte, floor int64, maxSegs int, renewed bool) []byte {
+	if out := m.windowLimit(floor, maxSegs); out != nil {
+		return out
+	}
+	if !renewed || len(m.segs) == 0 || floor <= m.segs[len(m.segs)-1].seq {
+		return body
+	}
+	// A lagging CDN response can be older than the window checked before
+	// launch. Return an empty live window instead of exposing the backlog.
+	target := max(1, m.target.Round(time.Second)/time.Second)
+	return []byte("#EXTM3U\n#EXT-X-TARGETDURATION:" + strconv.FormatInt(int64(target), 10) +
+		"\n#EXT-X-MEDIA-SEQUENCE:" + strconv.FormatInt(floor, 10) + "\n")
 }
 
 // windowLimit is window with an optional cap on the number of segments
@@ -286,7 +311,19 @@ func (m *hlsMedia) windowLimit(floor int64, maxSegs int) []byte {
 	if mapTag != "" {
 		out = append(out, mapTag)
 	}
-	for _, block := range m.blocks[drop:end] {
+	for i, block := range m.blocks[drop:end] {
+		if i == 0 && drop > 0 && m.segs[drop].rangeLen > 0 {
+			// Clipping the window removes the preceding range. Make its
+			// implicit offset explicit so readers fetch the same bytes.
+			for j, line := range block {
+				if v, ok := strings.CutPrefix(strings.TrimSpace(line), "#EXT-X-BYTERANGE:"); ok && !strings.Contains(v, "@") {
+					block = slices.Clone(block)
+					seg := m.segs[drop]
+					block[j] = "#EXT-X-BYTERANGE:" + strconv.FormatInt(seg.rangeLen, 10) + "@" + strconv.FormatInt(seg.rangeOff, 10)
+					break
+				}
+			}
+		}
 		out = append(out, block...)
 	}
 	if !truncatedTail {
@@ -350,6 +387,9 @@ type hlsInput struct {
 	queue             []*hlsFetch // waiting, in playlist order
 	fetching, helping bool        // the own fetcher and the extra-slot helper are running
 	held              int
+	renewalClosing    bool
+	renewalReaders    int
+	renewalIdle       chan struct{}
 	// Media served but not yet reported to the source history.
 	pendMedia time.Duration
 }
@@ -383,7 +423,14 @@ type hlsList struct {
 	// independently (Pluto TV lists video 12 and audio 11 for the same
 	// moment). The relay then lost 5 s of audio, dropped its opening cut and
 	// waited a whole segment longer to start.
-	seqShift int64
+	seqShift        int64
+	renewalWindow   mediaPlaylist
+	renewalListed   hlsAlignedSnap
+	renewalRead     hlsAlignedSnap
+	renewalPosition sourcePosition
+	renewalEnd      hlsAlignedSnap
+	renewalReload   context.Context
+	stopReload      context.CancelFunc
 }
 
 func (g *inputGrant) hlsIfAny() *hlsInput {
@@ -527,13 +574,19 @@ func (h *hlsInput) media(raw string, body []byte, base *url.URL) ([]byte, []Upst
 // rendering no reader sees.
 func (h *hlsInput) mediaFor(raw string, body []byte, base *url.URL, reader bool) ([]byte, []UpstreamEvent) {
 	m := parseHLSMedia(body, base)
-	if !m.live() {
+	renewed := h.g.renewalBacklog.Load()
+	if m.master || len(m.segs) == 0 || m.ended && !renewed {
 		return body, nil
 	}
 	now := time.Now()
 	h.mu.Lock()
 	l := h.ensureListLocked(raw)
+	if end := l.renewalEnd.body; end != nil {
+		h.mu.Unlock()
+		return end, nil
+	}
 	h.recordListLocked(l, m, now)
+	h.rememberRenewalWindow(l, body, m)
 	reserve := h.g.reserve
 	if !l.initialized {
 		if h.demux.hasAnchor && h.isDemuxedAudioLocked(raw) {
@@ -575,9 +628,7 @@ func (h *hlsInput) mediaFor(raw string, body []byte, base *url.URL, reader bool)
 		return ended, events
 	}
 	if floor >= 0 {
-		if out := m.window(floor); out != nil {
-			return shiftMediaSequence(out, shift), events
-		}
+		body = m.readerWindow(body, floor, 0, renewed)
 	}
 	return shiftMediaSequence(body, shift), events
 }
@@ -591,7 +642,7 @@ func shiftMediaSequence(body []byte, shift int64) []byte {
 	if shift == 0 || len(body) == 0 {
 		return body
 	}
-	lines := strings.Split(string(body), "\n")
+	lines := strings.Split(string(trimManifestHead(body)), "\n")
 	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "#EXTM3U" {
 		return body
 	}
@@ -657,8 +708,13 @@ func (l *hlsList) endAtProgramCut(m *hlsMedia) []byte {
 func (h *hlsInput) endedManifest(raw string) (hlsAlignedSnap, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if l := h.lists[raw]; l != nil && l.cut >= 0 {
-		return l.cutManifest, true
+	if l := h.lists[raw]; l != nil {
+		if l.renewalEnd.body != nil {
+			return l.renewalEnd, true
+		}
+		if h.g.splitPrograms.Load() && l.cut >= 0 {
+			return l.cutManifest, true
+		}
 	}
 	return hlsAlignedSnap{}, false
 }
@@ -1035,10 +1091,17 @@ func (h *hlsInput) applyDemuxedPair(
 	h.mu.Lock()
 	vl := h.ensureListLocked(vRaw)
 	al := h.ensureListLocked(aRaw)
+	if vEnd, aEnd := vl.renewalEnd.body, al.renewalEnd.body; vEnd != nil && aEnd != nil {
+		h.mu.Unlock()
+		return vEnd, aEnd, nil
+	}
 	h.recordListLocked(vl, vm, now)
 	h.recordListLocked(al, am, now)
+	h.rememberRenewalWindow(vl, vBody, vm)
+	h.rememberRenewalWindow(al, aBody, am)
 
 	reserve := h.g.reserve
+	minVideo, minAudio := vl.floor, al.floor
 	priorStream := func(l *hlsList) bool {
 		if !l.initialized || l.served < 0 || l.firstServed < 0 {
 			return false
@@ -1156,6 +1219,10 @@ func (h *hlsInput) applyDemuxedPair(
 		}
 	}
 	al.seqShift = 0
+	renewed := h.g.renewalBacklog.Load()
+	if renewed {
+		vl.floor, al.floor = max(vl.floor, minVideo), max(al.floor, minAudio)
+	}
 	if aligned && vl.floor >= 0 && al.floor >= 0 {
 		al.seqShift = vl.floor - al.floor
 	}
@@ -1195,14 +1262,10 @@ func (h *hlsInput) applyDemuxedPair(
 	}
 	vOut, aOut = vBody, aBody
 	if vFloor >= 0 {
-		if out := vm.windowLimit(vFloor, vMaxSegs); out != nil {
-			vOut = out
-		}
+		vOut = vm.readerWindow(vBody, vFloor, vMaxSegs, renewed)
 	}
 	if aFloor >= 0 {
-		if out := am.windowLimit(aFloor, aMaxSegs); out != nil {
-			aOut = out
-		}
+		aOut = am.readerWindow(aBody, aFloor, aMaxSegs, renewed)
 	}
 	if vEnded != nil {
 		vOut = vEnded
@@ -1331,10 +1394,22 @@ func (h *hlsInput) healthLocked(now time.Time) (UpstreamHealth, time.Time) {
 		}
 		late := l.lateness(now)
 		var depth time.Duration
+		var durs []time.Duration
+		if len(l.last) > 0 {
+			durs = make([]time.Duration, 0, len(l.last))
+		}
 		for _, sg := range l.last {
+			if sg.dur > 0 {
+				out.copyCadence = max(out.copyCadence, sg.dur)
+				durs = append(durs, sg.dur)
+			}
 			if sg.seq > l.served {
 				depth += sg.dur
 			}
+		}
+		if len(durs) > 0 {
+			slices.Sort(durs)
+			out.copyTypicalCadence = max(out.copyTypicalCadence, durs[(len(durs)-1)/2])
 		}
 		if first || late > out.DataAge {
 			out.DataAge = late
@@ -1373,6 +1448,10 @@ func (h *hlsInput) poll(raw string) {
 		l := h.lists[raw]
 		wait := 6 * time.Second
 		if l != nil {
+			if l.renewalEnd.body != nil {
+				h.mu.Unlock()
+				return
+			}
 			wait = max(time.Second, l.target/2)
 			if since := time.Since(l.fetchedAt); since < wait {
 				wait -= since
@@ -1392,6 +1471,16 @@ func (h *hlsInput) poll(raw string) {
 		}
 		ctx, cancel := context.WithTimeout(h.g.ctx, max(2*time.Second, l.target))
 		res, err := s.relayFetch(ctx, cancel, h.g, raw, &http.Request{Header: http.Header{}})
+		h.mu.Lock()
+		sealed := l.renewalEnd.body != nil
+		h.mu.Unlock()
+		if sealed {
+			if res != nil {
+				res.Body.Close()
+			}
+			cancel()
+			return
+		}
 		var events []UpstreamEvent
 		if err == nil && res.StatusCode == http.StatusOK {
 			b, rerr := io.ReadAll(io.LimitReader(res.Body, relayManifestLimit+1))

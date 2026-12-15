@@ -1,7 +1,14 @@
 package mediabrowser
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,8 +24,10 @@ import (
 // base is a field, not an embedding: embedding frontendtest.Sessions would
 // hide its Sessions method behind a field of the same name.
 type tileSessions struct {
-	base  frontendtest.Sessions
-	offer bool
+	base        frontendtest.Sessions
+	offer       bool
+	coldRuntime time.Duration
+	failed      bool
 }
 
 func (s tileSessions) Markers(ctx context.Context, a frontend.SessionAccess, id string) (frontend.SessionMarkers, error) {
@@ -79,10 +88,18 @@ func (t tileSessions) TrickplayOffer(context.Context, frontend.SessionAccess, co
 	if !t.offer {
 		return frontend.TrickplayOffer{}, false
 	}
+	if t.coldRuntime > 0 {
+		offer, ok := frontend.DescribeTrickplay(t.coldRuntime, 10*time.Second, 320)
+		offer.Failed = t.failed
+		return offer, ok && !t.failed
+	}
 	return frontend.TrickplayOffer{Width: 320, Height: 180, Columns: 10, Rows: 10, Count: 4, Interval: 10e9, Bandwidth: 8000}, true
 }
 
-func (tileSessions) TrickplaySheet(context.Context, frontend.SessionAccess, core.RatingKey, int) ([]byte, error) {
+func (t tileSessions) TrickplaySheet(context.Context, frontend.SessionAccess, core.RatingKey, int) ([]byte, error) {
+	if t.coldRuntime > 0 {
+		return nil, frontend.ErrNotAvailable
+	}
 	return []byte{0xff, 0xd8, 0xff, 0xd9}, nil
 }
 
@@ -140,5 +157,103 @@ func TestJellyfinTrickplayRouteUsesBorrowedTiles(t *testing.T) {
 	inst.Handler().ServeHTTP(ww, wrong)
 	if ww.Code != 404 {
 		t.Fatal(ww.Code)
+	}
+}
+
+type trickplayArtwork struct {
+	frontendtest.Artwork
+	jpeg []byte
+}
+
+func (a trickplayArtwork) List(context.Context, frontend.ArtworkRequest) ([]frontend.Image, bool, error) {
+	return []frontend.Image{{Kind: frontend.ImageBackdrop}}, true, nil
+}
+
+func (a trickplayArtwork) Read(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error) {
+	return a.jpeg, "image/jpeg", nil
+}
+
+type findroidTiles struct{ *tileSessions }
+
+func (s findroidTiles) TrickplayOffer(ctx context.Context, access frontend.SessionAccess, key core.RatingKey) (frontend.TrickplayOffer, bool) {
+	offer, ok := s.tileSessions.TrickplayOffer(ctx, access, key)
+	return frontend.FindroidSheetOffer(offer), ok
+}
+
+func (findroidTiles) SourceTrickplay(context.Context, *core.PlaySession, bool, *time.Duration) bool {
+	return true
+}
+
+func TestFindroidColdTrickplayPrefetch(t *testing.T) {
+	const key = core.RatingKey(5)
+	still := image.NewRGBA(image.Rect(0, 0, 320, 180))
+	draw.Draw(still, still.Bounds(), image.NewUniform(color.RGBA{R: 192, A: 255}), image.Point{}, draw.Src)
+	var jpegStill bytes.Buffer
+	if err := jpeg.Encode(&jpegStill, still, nil); err != nil {
+		t.Fatal(err)
+	}
+	sessions := &tileSessions{}
+	host := frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return &frontend.Viewer{ID: 1}, nil }},
+		Experience: frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
+			return frontend.ItemDetail{Title: frontend.Title{Key: key, Type: "movie", Title: "Sicario", Runtime: 122 * time.Minute}}, nil
+		}},
+		Sessions: findroidTiles{sessions},
+		Artwork:  trickplayArtwork{jpeg: jpegStill.Bytes()},
+	}
+	inst, err := mount(t.Context(), host, "test", "jellyfin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/jellyfin"+path, nil)
+		r.Header.Set("Authorization", `MediaBrowser Client="Findroid", Device="TX1", DeviceId="tx1", Version="1.2.0", Token="grant"`)
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		return w
+	}
+	id := ids.RatingKeyGUID(key)
+	detail := request("/Items/" + id)
+	var dto struct {
+		Trickplay map[string]map[string]struct{ ThumbnailCount, Width, Height, TileWidth, TileHeight, Interval int }
+	}
+	if err := json.Unmarshal(detail.Body.Bytes(), &dto); detail.Code != http.StatusOK || err != nil {
+		t.Fatalf("detail status = %d, decode error = %v", detail.Code, err)
+	}
+	offer := dto.Trickplay[id]["320"]
+	if offer.ThumbnailCount != 732 || offer.Width != 320 || offer.Height != 180 || offer.TileWidth != 10 || offer.TileHeight != 10 || offer.Interval != 10000 {
+		t.Fatalf("catalog offer = %+v", offer)
+	}
+	// The selected lab release is shorter than the pre-play catalog offer.
+	sessions.offer = true
+	sessions.coldRuntime = 7280342 * time.Millisecond
+	per := offer.TileWidth * offer.TileHeight
+	extra := (offer.ThumbnailCount + per - 1) / per
+	pending := request(fmt.Sprintf("/Videos/%s/Trickplay/320/5.jpg", id))
+	if pending.Code != http.StatusServiceUnavailable || pending.Header().Get("Retry-After") != "1" ||
+		pending.Header().Get("Cache-Control") != "no-store" || pending.Header().Get("Content-Type") == "image/jpeg" {
+		t.Fatalf("pending sheet status = %d, headers = %v", pending.Code, pending.Header())
+	}
+	sessions.failed = true
+	for _, index := range []int{3849 / (10 * per), 5081 / (10 * per), extra - 2, extra - 1, extra, extra + 1} {
+		w := request(fmt.Sprintf("/Videos/%s/Trickplay/320/%d.jpg", id, index))
+		if index > extra {
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("out-of-range sheet status = %d", w.Code)
+			}
+			break
+		}
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Type") != "image/jpeg" {
+			t.Fatalf("sheet %d status = %d, headers = %v", index, w.Code, w.Header())
+		}
+		// Decode the complete grid Findroid crops after prefetch.
+		img, err := jpeg.Decode(w.Body)
+		if err != nil || img.Bounds().Size() != image.Pt(offer.Width*offer.TileWidth, offer.Height*offer.TileHeight) {
+			t.Fatalf("far sheet geometry: %v, %v", img, err)
+		}
+		red, green, blue, _ := img.At(img.Bounds().Dx()-160, img.Bounds().Dy()-90).RGBA()
+		if red <= green || red <= blue {
+			t.Fatal("far thumbnail is missing the artwork fallback")
+		}
 	}
 }

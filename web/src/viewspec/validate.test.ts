@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import conformance from "../../../internal/viewspec/testdata/conformance/plugin.json";
 import { gallerySpec } from "./fixtures/galleryDoc";
 import { validatePluginSpec } from "./validate";
 
@@ -10,6 +11,11 @@ describe("validatePluginSpec", () => {
   it("accepts the full gallery document", () => {
     const result = validatePluginSpec(gallerySpec);
     expect(result.ok, result.ok ? "" : result.errors.join("; ")).toBe(true);
+  });
+
+  it.each(Object.entries(conformance))("validates the shared %s fixture", (_name, fixture) => {
+    const result = validatePluginSpec(fixture.spec);
+    expect(result.ok, result.errors.join("; ")).toBe(fixture.ok);
   });
 
   it("accepts every Ether widget and frame name", () => {

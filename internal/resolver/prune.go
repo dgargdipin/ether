@@ -73,6 +73,8 @@ func (s *Service) unavailableRetention() time.Duration {
 // called periodically (the app runs it daily).
 func (s *Service) Prune(ctx context.Context) (int64, error) {
 	now := s.now()
+	// Read before s.mu: the retention reads the config lock.
+	verifiedKeep := s.verifiedRetention()
 	s.mu.Lock()
 	for k, e := range s.searchCache {
 		if !now.Before(e.expires) {
@@ -89,8 +91,9 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 			delete(s.avail, k)
 		}
 	}
-	for k, at := range s.verified {
-		if s.healthTTL <= 0 || now.Sub(at) >= s.healthTTL {
+	for k, entry := range s.verified {
+		if classifyVerification(now, entry.at, verifiedKeep) != verificationFresh &&
+			classifyVerification(now, entry.miss, verifiedMissTTL) != verificationFresh {
 			delete(s.verified, k)
 		}
 	}
@@ -130,8 +133,8 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 	verifiedCutoff := now.Unix() + 1 // health cache disabled: nothing is trusted
-	if s.healthTTL > 0 {
-		verifiedCutoff = now.Add(-s.healthTTL).Unix()
+	if verifiedKeep > 0 {
+		verifiedCutoff = now.Add(-verifiedKeep).Unix()
 	}
 	seaDexCutoff := now.Add(-seaDexRetention).Unix()
 	var total int64

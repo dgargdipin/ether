@@ -3,6 +3,7 @@ package plex
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -44,6 +45,10 @@ func (s *Server) clearOwnDecisionArms()             { s.decisionArms.ClearOwn() 
 // It returns nil once it has answered the request.
 func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Request {
 	ctx := r.Context()
+	if r.Method == http.MethodGet {
+		ctx = frontend.WithExplicitPlay(ctx)
+		r = r.WithContext(ctx)
+	}
 	pr := FromContext(ctx)
 	if pr == nil || pr.User == nil {
 		return r // lockPlaybackRequest answers 401
@@ -52,8 +57,20 @@ func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Reques
 	if err != nil {
 		return r // the start's own parse answers 400
 	}
+	if selector := s.resolveVariantSelection(ctx, pr, &p); isReleaseChoice(selector) {
+		if !s.canChooseRelease(pr.User) {
+			writePlaybackStatus(w, http.StatusForbidden)
+			return nil
+		}
+		if strings.HasPrefix(selector, releaseHandlePrefix) {
+			if _, err := s.releaseChoices.handle(selector, pr.User.ID, p.key, s.now(), false); err != nil {
+				s.writeStartErr(w, r, pr, err)
+				return nil
+			}
+		}
+	}
 	if s.decisionArmed(pr, p.key) {
-		if !p.key.IsPluginKey() {
+		if !s.isExpKindKey(p.key) {
 			return r
 		}
 		if e, ok := s.transcodes.get(p.sessionID); ok && e.playID != "" {

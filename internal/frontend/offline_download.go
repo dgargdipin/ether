@@ -15,6 +15,7 @@ type OfflineDownloadSource struct {
 	Size                      int64
 	Media                     MediaInfo // Probe facts from the original bytes served by ReaderAt.
 	ReleaseName               string    // Internal subtitle cache lookup, never sent to the client.
+	ReleaseGUID               string    // Internal identity for release-local subtitles.
 	ReadFailed                func(offset int64, cause error)
 }
 

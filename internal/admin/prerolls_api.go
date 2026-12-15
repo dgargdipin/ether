@@ -74,6 +74,8 @@ func (h *Handler) prerollError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large", "the video is larger than the pre-roll size limit")
 	case errors.Is(err, prerolls.ErrStorageFull):
 		writeError(w, http.StatusInsufficientStorage, "storage_full", "the pre-roll folder is full; delete a pre-roll first")
+	case errors.Is(err, prerolls.ErrConverterUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "converter_unavailable", "this server cannot prepare pre-roll videos right now")
 	case errors.Is(err, prerolls.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "no such pre-roll")
 	default:
@@ -227,12 +229,9 @@ func (h *Handler) handlePrerollImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := h.deps.Prerolls.ImportPMS(r.Context(), body.Paths)
-	if err != nil && len(created) == 0 {
+	if err != nil {
 		h.prerollError(w, err)
 		return
-	}
-	if err != nil {
-		h.log.Warn("pre-roll import stopped early", "created", len(created), "err", err)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"created": created})
 }

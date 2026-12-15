@@ -183,13 +183,14 @@ func (l *layout) row(x *rankExample, mean, std []float64, cont []float64, r *spa
 
 // rankModel is a trained model with its evaluation; persisted as JSON.
 type rankModel struct {
-	TrainedAt   time.Time `json:"trainedAt"`
-	Examples    int       `json:"examples"`
-	Positives   int       `json:"positives"`
-	Labels      int       `json:"labels"` // labelled serve items when trained
-	AUC         float64   `json:"auc"`
-	BaselineAUC float64   `json:"baselineAuc"`
-	Active      bool      `json:"active"`
+	TrainedAt       time.Time `json:"trainedAt"`
+	Examples        int       `json:"examples"`
+	Positives       int       `json:"positives"`
+	Labels          int       `json:"labels"` // labelled serve items when trained
+	OutcomeRevision *int64    `json:"outcomeRevision,omitempty"`
+	AUC             float64   `json:"auc"`
+	BaselineAUC     float64   `json:"baselineAuc"`
+	Active          bool      `json:"active"`
 	// Names/Mean/Std/Weights describe the standardised linear model;
 	// Bias is calibrated (class-weight prior correction applied).
 	Names   []string  `json:"names"`
@@ -616,10 +617,15 @@ func loadExamples(ctx context.Context, db *sql.DB, limit int) ([]rankExample, in
 	return out, total, nil
 }
 
-func countLabels(ctx context.Context, db *sql.DB) (int, error) {
-	var n int
-	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM personalize_serve_items WHERE label IN (0, 1)`).Scan(&n)
-	return n, err
+type rankOutcomes struct {
+	revision int64
+	labels   int
+}
+
+func readRankOutcomes(ctx context.Context, db *sql.DB) (rankOutcomes, error) {
+	var o rankOutcomes
+	err := db.QueryRowContext(ctx, `SELECT revision, labels FROM personalize_ranker_outcomes WHERE id = 1`).Scan(&o.revision, &o.labels)
+	return o, err
 }
 
 func saveRankModel(ctx context.Context, db *sql.DB, m *rankModel) error {
@@ -648,43 +654,80 @@ func loadRankModel(ctx context.Context, db *sql.DB) (*rankModel, error) {
 	return &m, nil
 }
 
-// TrainRanker labels closed serves, retrains the learned ranker on the
-// serve log now and installs the result (active only when it passed the
-// gate). It returns the new insight.
+// TrainScheduled uses the same training path as a manual retrain. The
+// caller supplies the maintenance window and playback policy.
+func (e *Engine) TrainScheduled(ctx context.Context) error {
+	return e.trainRanker(ctx, false)
+}
+
+// TrainRanker retrains now and reports the retained model and current evidence.
 func (e *Engine) TrainRanker(ctx context.Context) (core.RankerInsight, error) {
+	if err := e.trainRanker(ctx, true); err != nil {
+		return core.RankerInsight{}, err
+	}
+	return e.RankerInsight(ctx)
+}
+
+func (e *Engine) trainRanker(ctx context.Context, manual bool) error {
 	rs := e.rk
 	if rs == nil {
-		return core.RankerInsight{Features: []core.RankerFeature{}}, nil
+		return nil
 	}
 	rs.trainMu.Lock()
 	defer rs.trainMu.Unlock()
-	rs.writer.flush(ctx)
 	now := e.now()
+	if !manual {
+		outcomes, err := readRankOutcomes(ctx, rs.db)
+		if err != nil || !rs.shouldTrain(outcomes, now) {
+			return err
+		}
+	}
+	rs.writer.flush(ctx)
 	if _, err := finalizeNegatives(ctx, rs.db, now); err != nil {
-		return core.RankerInsight{}, err
+		return err
 	}
-	labels, err := countLabels(ctx, rs.db)
+	outcomes, err := readRankOutcomes(ctx, rs.db)
 	if err != nil {
-		return core.RankerInsight{}, err
+		return err
 	}
+	// Read the revision first. Changes committed during the read or fit
+	// will remain eligible for the next run even if some are fitted here.
 	xs, _, err := loadExamples(ctx, rs.db, rankMaxExamples)
 	if err != nil {
-		return core.RankerInsight{}, err
+		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return core.RankerInsight{}, err
+		return err
 	}
 	m := fitRanker(xs, rs.opts, now)
-	rs.lastLabels = labels
 	if m == nil {
-		return e.RankerInsight(ctx)
+		rs.unfitRevision = &outcomes.revision
+		return nil
 	}
-	m.Labels = labels
+	m.Labels = outcomes.labels
+	m.OutcomeRevision = &outcomes.revision
 	if err := saveRankModel(ctx, rs.db, m); err != nil {
-		return core.RankerInsight{}, err
+		return err
 	}
 	rs.model.Store(m)
+	rs.unfitRevision = nil
 	e.log.Info("personalize: ranker trained", "examples", m.Examples, "positives", m.Positives,
 		"auc", round3(m.AUC), "baselineAuc", round3(m.BaselineAUC), "active", m.Active, "blend", round3(m.Blend))
-	return e.RankerInsight(ctx)
+	return nil
+}
+
+func (rs *rankerState) shouldTrain(outcomes rankOutcomes, now time.Time) bool {
+	if outcomes.labels < rankMinTrain || rs.unfitRevision != nil && *rs.unfitRevision == outcomes.revision {
+		return false
+	}
+	m := rs.model.Load()
+	if m == nil {
+		return true
+	}
+	if m.OutcomeRevision == nil {
+		// The model predates revision tracking. Refit at the next eligible run.
+		return true
+	}
+	changes := outcomes.revision - *m.OutcomeRevision
+	return changes != 0 && (now.Sub(m.TrainedAt) >= rs.opts.TrainEvery || changes >= int64(rs.opts.RetrainLabels))
 }

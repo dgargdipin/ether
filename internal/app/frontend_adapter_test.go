@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,7 +87,7 @@ func TestAdapterStreamURLRefusesForeignAndUnknown(t *testing.T) {
 }
 
 func TestAdapterStreamURLOptionsSourceAndBoundedPartIndex(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
 	ctx := context.Background()
 	if a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 		t.Skip("no libraries or plugin runtime in this build")
@@ -404,7 +405,14 @@ func TestAdapterHostedBlobAuthorization(t *testing.T) {
 // viewer library grant, and viewer safety policy as Ether's console and
 // protocol projectors, and that non-adapter calls or oversized batches fail.
 func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
-	a := setupTestApp(t, true)
+	var hour atomic.Int64
+	hour.Store(12)
+	a := setupTestAppWith(t, true, Options{
+		fixtureDisablePluginWriteChunkBudget: true,
+		fixtureNow: func() time.Time {
+			return time.Date(2026, time.December, 8, int(hour.Load()), 0, 0, 0, time.UTC)
+		},
+	})
 	ctx := context.Background()
 	if a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 		t.Skip("no libraries or plugin runtime in this build")
@@ -446,7 +454,7 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 	      "mediaKinds": [{
 	        "key": "comic",
 	        "label": "Comics",
-	        "library": { "name": "Comics" },
+	        "library": { "name": "Comics", "when": { "fromHour": 12, "toHour": 13 } },
 	        "levels": [{ "key": "series", "label": "Series", "playable": true }],
 	        "fields": [
 	          { "key": "tags", "type": "strings", "label": "Tags", "indexed": true },
@@ -663,6 +671,17 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	hour.Store(13)
+	code, _ = callIDs(ownerID, "/opds/browse")
+	if code != http.StatusNotFound {
+		t.Fatalf("closed library adapter response: code=%d, want 404", code)
+	}
+	closedPage, err := browseFn(ctx, pluginID, ownerID, "comic", core.KindBrowseRequest{Limit: 10})
+	if err != nil || len(closedPage.Items) != 0 {
+		t.Fatalf("closed library browse: page=%+v err=%v, want empty", closedPage, err)
+	}
+	hour.Store(12)
+
 	// 6) Batch > 500 IDs fails.
 	code, _ = callIDs(ownerID, "/opds/overlimit")
 	if code == http.StatusOK {
@@ -730,7 +749,7 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 // prepends that origin or falls back to the adapter's first path-prefixed
 // published address while keeping the default root-relative.
 func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
 	ctx := context.Background()
 	if a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 		t.Skip("no libraries or plugin runtime in this build")
@@ -892,10 +911,11 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	if got.Origin != "https://media.example.com/sub" {
 		t.Fatalf("trusted origin = %q, want https://media.example.com/sub", got.Origin)
 	}
-	if !strings.HasPrefix(got.Rel, frontendadapter.KindMediaPath) {
-		t.Fatalf("default streamURL = %q, want root-relative %s...", got.Rel, frontendadapter.KindMediaPath)
+	mediaPrefix := "/kodi" + frontendadapter.AdapterMediaPath
+	if !strings.HasPrefix(got.Rel, mediaPrefix) {
+		t.Fatalf("default streamURL = %q, want root-relative %s...", got.Rel, mediaPrefix)
 	}
-	wantTrustedPrefix := "https://media.example.com/sub" + frontendadapter.KindMediaPath
+	wantTrustedPrefix := "https://media.example.com/sub" + mediaPrefix
 	if !strings.HasPrefix(got.Abs, wantTrustedPrefix) {
 		t.Fatalf("trusted absolute streamURL = %q, want prefix %q", got.Abs, wantTrustedPrefix)
 	}
@@ -914,7 +934,7 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	if got.Origin != "http://192.168.1.20:32450" {
 		t.Fatalf("untrusted origin = %q, want http://192.168.1.20:32450", got.Origin)
 	}
-	if wantPrefix := "http://192.168.1.20:32450" + frontendadapter.KindMediaPath; !strings.HasPrefix(got.Abs, wantPrefix) {
+	if wantPrefix := "http://192.168.1.20:32450" + mediaPrefix; !strings.HasPrefix(got.Abs, wantPrefix) {
 		t.Fatalf("untrusted absolute streamURL = %q, want prefix %q", got.Abs, wantPrefix)
 	}
 
@@ -927,7 +947,7 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	if got.Origin != "" {
 		t.Fatalf("container bridge origin = %q, want empty", got.Origin)
 	}
-	if wantPrefix := "https://pub.example.com/ether" + frontendadapter.KindMediaPath; !strings.HasPrefix(got.Abs, wantPrefix) {
+	if wantPrefix := "https://pub.example.com/ether" + mediaPrefix; !strings.HasPrefix(got.Abs, wantPrefix) {
 		t.Fatalf("published fallback streamURL = %q, want prefix %q", got.Abs, wantPrefix)
 	}
 }

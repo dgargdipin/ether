@@ -178,88 +178,57 @@ func (s *Store) attachShared(ctx context.Context, b SharedBackend, o SharedOptio
 	}
 	before := s.storedConfig()
 	lctx, cancel := context.WithTimeout(ctx, o.Timeout)
-	doc, found, err := b.LoadShared(lctx)
-	if err == nil && !found {
-		if o.NoSeed {
-			err = ErrSharedMissing
-		} else {
-			var sealed string
-			if sealed, err = s.sealShared(SharedJSON(before)); err == nil {
-				var v int64
-				v, err = b.SaveShared(lctx, SharedDoc{Doc: sealed, KeyFingerprint: s.KeyFingerprint()}, 0)
-				if err == nil {
-					doc, found = SharedDoc{Doc: sealed, Version: v, KeyFingerprint: s.KeyFingerprint()}, true
-					o.Logger.Info("config: seeded the cluster's shared settings from this node", "version", v)
-				} else if errors.Is(err, ErrSharedConflict) {
-					// Another node seeded first; adopt its settings.
-					doc, found, err = b.LoadShared(lctx)
-					if err == nil && !found {
-						err = ErrSharedMissing
-					}
-				}
-			}
-		}
-	}
 	var next Config
 	var settled []string
-	for attempt := 1; err == nil && found; attempt++ {
-		// Validate the document before rewriting it, including its key.
-		next, _, err = s.mergeDoc(before, doc)
-		if err != nil {
-			break
+	var seeding bool
+	ver, _, err := s.transformShared(lctx, b, func(plain []byte) ([]byte, error) {
+		seeding = plain == nil
+		if seeding {
+			if o.NoSeed {
+				return nil, ErrSharedMissing
+			}
+			plain = SharedJSON(before)
 		}
-		var plain []byte
-		plain, _, err = openDocument([]byte(doc.Doc), s.credentialKey)
+		var err error
+		next, _, err = mergeShared(before, plain)
 		if err != nil {
-			break
+			return nil, err
 		}
-		var stored map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(plain))
-		decoder.UseNumber()
-		if err = decoder.Decode(&stored); err != nil {
-			break
+		stored, err := decodeSharedObject(plain)
+		if err != nil {
+			return nil, err
 		}
 		dropped := stripRetiredLiveTV(stored)
-		// Reset profiles stored before the Radarr/Sonarr-standard model,
-		// then settle the stored document itself (keeping fields this
-		// version does not know), so every node reads the same profiles.
-		if upgradeClientIdentity(stored) {
-			dropped = true
-		}
-		if upgradeFrontendPublishedAddresses(stored) {
-			dropped = true
-		}
-		if migrateExtrasDefaultOn(stored) {
-			dropped = true
-		}
-		reset := resetPreStandardQuality(stored)
-		settled = normalizeSharedDocument(stored)
-		if !dropped && !reset && len(settled) == 0 {
-			break
-		}
-		plain, err = json.Marshal(stored)
-		if err == nil {
-			doc.Doc, err = s.sealShared(plain)
-		}
-		if err == nil {
-			doc.Version, err = b.SaveShared(lctx, doc, doc.Version)
-		}
-		if errors.Is(err, ErrSharedConflict) && attempt < maxSharedAttempts {
-			doc, found, err = b.LoadShared(lctx)
-			if err == nil && !found {
-				err = ErrSharedMissing
+		// Settle the stored document itself, preserving newer fields.
+		for _, upgrade := range []func(map[string]any) bool{
+			upgradeClientIdentity, upgradeFrontendPublishedAddresses,
+			migrateExtrasDefaultOn, migrateMediaDelivery, resetPreStandardQuality,
+		} {
+			if upgrade(stored) {
+				dropped = true
 			}
-			continue
 		}
-		if err == nil {
-			next, _, err = s.mergeDoc(before, doc)
+		settled = normalizeSharedDocument(stored)
+		if !dropped && len(settled) == 0 {
+			if seeding {
+				return plain, nil
+			}
+			return nil, nil
 		}
-		break
-	}
+		updated, err := json.Marshal(stored)
+		if err != nil {
+			return nil, err
+		}
+		next, _, err = mergeShared(before, updated)
+		return updated, err
+	})
 	cancel()
 	if err != nil {
 		s.writeMu.Unlock()
 		return err
+	}
+	if seeding {
+		o.Logger.Info("config: seeded the cluster's shared settings from this node", "version", ver)
 	}
 	if len(settled) > 0 {
 		o.Logger.Info("config: settled the cluster's quality profiles", "changes", settled)
@@ -267,10 +236,10 @@ func (s *Store) attachShared(ctx context.Context, b SharedBackend, o SharedOptio
 	s.mu.Lock()
 	s.setConfigs(next)
 	effective := s.Read()
-	s.sharedVer = doc.Version
+	s.sharedVer = ver
 	s.generation++
 	s.shared, s.sharedOpts = b, o
-	saveErr := s.save()
+	saveErr := s.saveSharedMirror()
 	subs := append([]func(Config){}, s.subs...)
 	s.mu.Unlock()
 	s.writeMu.Unlock()
@@ -390,6 +359,9 @@ func (s *Store) refreshShared(ctx context.Context) error {
 	}
 	v, err := b.SharedVersion(ctx)
 	if err != nil || v == have {
+		if err == nil && s.mirrorDirty {
+			err = s.saveSharedMirror()
+		}
 		s.writeMu.Unlock()
 		return err
 	}
@@ -419,8 +391,8 @@ func (s *Store) refreshShared(ctx context.Context) error {
 	s.generation++
 	changed := !sameConfig(before, next)
 	var saveErr error
-	if changed {
-		saveErr = s.save()
+	if changed || s.mirrorDirty {
+		saveErr = s.saveSharedMirror()
 	}
 	subs := append([]func(Config){}, s.subs...)
 	s.mu.Unlock()
@@ -430,8 +402,16 @@ func (s *Store) refreshShared(ctx context.Context) error {
 			f(clone(effective))
 		}
 	}
-	if saveErr != nil {
-		return fmt.Errorf("config: write local mirror: %w", saveErr)
+	return saveErr
+}
+
+// saveSharedMirror is called with writeMu held. The live version may advance
+// even when persisting the local copy fails.
+func (s *Store) saveSharedMirror() error {
+	err := s.save()
+	s.mirrorDirty = err != nil
+	if err != nil {
+		return fmt.Errorf("config: write local mirror: %w", err)
 	}
 	return nil
 }
@@ -439,59 +419,36 @@ func (s *Store) refreshShared(ctx context.Context) error {
 func (s *Store) updateClustered(fn func(*Config) error) error {
 	s.writeMu.Lock()
 	s.mu.RLock()
-	b, ver, o := s.shared, s.sharedVer, s.sharedOpts
+	b, o := s.shared, s.sharedOpts
 	s.mu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), o.Timeout)
 	defer cancel()
 	start := s.storedConfig()
-	base := start
 	var next Config
-	published := false
-	for attempt := 1; ; attempt++ {
-		var err error
+	ver, published, err := s.transformShared(ctx, b, func(plain []byte) ([]byte, error) {
+		if plain == nil {
+			return nil, ErrSharedMissing
+		}
+		base, _, err := mergeShared(start, plain)
+		if err != nil {
+			return nil, err
+		}
 		next, err = s.prepareUpdate(base, fn)
 		if err != nil {
-			s.writeMu.Unlock()
-			return err
+			return nil, err
 		}
-		newShared := SharedJSON(next)
-		if bytes.Equal(newShared, SharedJSON(base)) {
-			break
-		}
-		sealed, err := s.sealShared(newShared)
-		if err != nil {
-			s.writeMu.Unlock()
-			return err
-		}
-		v, err := b.SaveShared(ctx, SharedDoc{Doc: sealed, KeyFingerprint: s.KeyFingerprint()}, ver)
-		if err == nil {
-			ver, published = v, true
-			break
-		}
-		if !errors.Is(err, ErrSharedConflict) || attempt >= maxSharedAttempts {
-			s.writeMu.Unlock()
-			return fmt.Errorf("config: save shared settings: %w", err)
-		}
-		// Another node wrote first: rebase on its settings and re-apply fn.
-		doc, found, lerr := b.LoadShared(ctx)
-		if lerr == nil && !found {
-			lerr = ErrSharedMissing
-		}
-		if lerr == nil {
-			base, _, lerr = s.mergeDoc(base, doc)
-		}
-		if lerr != nil {
-			s.writeMu.Unlock()
-			return fmt.Errorf("config: reload shared settings: %w", lerr)
-		}
-		ver = doc.Version
+		return patchShared(plain, SharedJSON(base), SharedJSON(next))
+	})
+	if err != nil {
+		s.writeMu.Unlock()
+		return err
 	}
 	s.mu.Lock()
 	s.setConfigs(next)
 	effective := s.Read()
 	s.sharedVer = ver
 	s.generation++
-	saveErr := s.save()
+	saveErr := s.saveSharedMirror()
 	subs := append([]func(Config){}, s.subs...)
 	n := s.notifier
 	s.mu.Unlock()
@@ -511,6 +468,50 @@ func (s *Store) updateClustered(fn func(*Config) error) error {
 	return saveErr
 }
 
+// transformShared retries a raw document edit against the latest version.
+// A nil input means the document is absent. A nil result means no write.
+func (s *Store) transformShared(ctx context.Context, b SharedBackend, edit func([]byte) ([]byte, error)) (int64, bool, error) {
+	for range maxSharedAttempts {
+		doc, found, err := b.LoadShared(ctx)
+		if err != nil {
+			return 0, false, fmt.Errorf("config: load shared settings: %w", err)
+		}
+		var plain []byte
+		if found {
+			plain, err = s.openShared(doc)
+			if err != nil {
+				return 0, false, err
+			}
+		}
+		updated, err := edit(plain)
+		if err != nil {
+			return 0, false, err
+		}
+		if updated == nil {
+			current, err := b.SharedVersion(ctx)
+			if err != nil {
+				return 0, false, fmt.Errorf("config: check shared settings: %w", err)
+			}
+			if current == doc.Version {
+				return current, false, nil
+			}
+			continue
+		}
+		sealed, err := s.sealShared(updated)
+		if err != nil {
+			return 0, false, err
+		}
+		version, err := b.SaveShared(ctx, SharedDoc{Doc: sealed, KeyFingerprint: s.KeyFingerprint()}, doc.Version)
+		if err == nil {
+			return version, true, nil
+		}
+		if !errors.Is(err, ErrSharedConflict) {
+			return 0, false, fmt.Errorf("config: save shared settings: %w", err)
+		}
+	}
+	return 0, false, fmt.Errorf("config: save shared settings: %w", ErrSharedConflict)
+}
+
 func (s *Store) sealShared(plain []byte) (string, error) {
 	b, err := sealDocument(plain, s.credentialKey)
 	return string(b), err
@@ -519,14 +520,22 @@ func (s *Store) sealShared(plain []byte) (string, error) {
 // mergeDoc overlays a stored shared document on base's node-local part,
 // reporting what settling its quality profiles changed.
 func (s *Store) mergeDoc(base Config, doc SharedDoc) (Config, []string, error) {
+	plain, err := s.openShared(doc)
+	if err != nil {
+		return Config{}, nil, err
+	}
+	return mergeShared(base, plain)
+}
+
+func (s *Store) openShared(doc SharedDoc) ([]byte, error) {
 	if fp := s.KeyFingerprint(); doc.KeyFingerprint != fp {
-		return Config{}, nil, fmt.Errorf("%w (cluster %.12s, this node %.12s); add this node with `ether cluster join <token>`", ErrKeyMismatch, doc.KeyFingerprint, fp)
+		return nil, fmt.Errorf("%w (cluster %.12s, this node %.12s); add this node with `ether cluster join <token>`", ErrKeyMismatch, doc.KeyFingerprint, fp)
 	}
 	plain, _, err := openDocument([]byte(doc.Doc), s.credentialKey)
 	if err != nil {
-		return Config{}, nil, fmt.Errorf("config: open shared settings: %w", err)
+		return nil, fmt.Errorf("config: open shared settings: %w", err)
 	}
-	return mergeShared(base, plain)
+	return plain, nil
 }
 
 func sameConfig(a, b Config) bool {

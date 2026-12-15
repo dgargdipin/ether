@@ -76,17 +76,21 @@ func (r *VariantIDs) Start(ctx context.Context, wg *sync.WaitGroup) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		t := time.NewTicker(variantTouchFlush)
+		interval := variantTouchFlush
+		if r.deferAdmission {
+			interval = 500 * time.Millisecond
+		}
+		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = r.Flush(fctx)
+				_ = store.RetryWrite(fctx, time.Second, r.Flush)
 				cancel()
 				return
 			case <-t.C:
-				fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				fctx, cancel := context.WithTimeout(ctx, time.Second)
 				_ = r.Flush(fctx)
 				cancel()
 			}
@@ -103,27 +107,31 @@ type variantRow struct {
 // this node still serves it is restored, so the table never loses an id a
 // registry hands out. Failed writes are queued again.
 func (r *VariantIDs) Flush(ctx context.Context) error {
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
 	r.mu.Lock()
 	rows := make([]variantRow, 0, len(r.pending))
 	for id, ref := range r.pending {
 		rows = append(rows, variantRow{id: id, ref: ref})
 	}
-	clear(r.pending)
 	r.mu.Unlock()
-	now := r.now().Unix()
+	now := time.Now().Unix()
+	if !r.deferAdmission {
+		now = r.now().Unix()
+	}
 	for i := 0; i < len(rows); i += variantTouchChunk {
 		chunk := rows[i:min(i+variantTouchChunk, len(rows))]
 		if err := r.writeSeen(ctx, chunk, now); err != nil {
-			r.mu.Lock()
-			for _, row := range rows[i:] {
-				if len(r.pending) >= maxVariantTouches {
-					break
-				}
-				r.pending[row.id] = row.ref
-			}
-			r.mu.Unlock()
 			return err
 		}
+		r.mu.Lock()
+		for _, row := range chunk {
+			if r.pending[row.id] == row.ref {
+				delete(r.pending, row.id)
+				delete(r.pendingFresh, row.ref)
+			}
+		}
+		r.mu.Unlock()
 	}
 	return nil
 }

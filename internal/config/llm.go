@@ -41,6 +41,8 @@ type LLMProvider struct {
 	SupportsTools bool `json:"supportsTools"`
 	// SupportsStreaming reports whether the family streams responses.
 	SupportsStreaming bool `json:"supportsStreaming"`
+	// ModelType restricts model discovery to entries tagged with this API type.
+	ModelType string `json:"-"`
 }
 
 // LLMProviders lists the supported services, hosted first.
@@ -50,6 +52,7 @@ var LLMProviders = []LLMProvider{
 	{ID: "google", Label: "Google — Gemini", API: LLMAPIGoogle, BaseURL: "https://generativelanguage.googleapis.com/v1beta", NeedsKey: true, KeyHint: "AIza…", SupportsTools: true, SupportsStreaming: true},
 	{ID: "openrouter", Label: "OpenRouter — any model, one key", API: LLMAPIOpenAI, BaseURL: "https://openrouter.ai/api/v1", NeedsKey: true, KeyHint: "sk-or-…", SupportsTools: true, SupportsStreaming: true,
 		ModelHint: "Models are vendor/model slugs, e.g. openai/gpt-4o."},
+	{ID: "aimlapi", Label: "AI/ML API", API: LLMAPIOpenAI, BaseURL: "https://api.aimlapi.com/v1", NeedsKey: true, SupportsTools: true, SupportsStreaming: true, ModelType: "openai/chat-completions"},
 	{ID: "groq", Label: "Groq — fast inference", API: LLMAPIOpenAI, BaseURL: "https://api.groq.com/openai/v1", NeedsKey: true, KeyHint: "gsk_…", SupportsTools: true, SupportsStreaming: true},
 	{ID: "xai", Label: "xAI — Grok", API: LLMAPIOpenAI, BaseURL: "https://api.x.ai/v1", NeedsKey: true, KeyHint: "xai-…", SupportsTools: true, SupportsStreaming: true},
 	{ID: "deepseek", Label: "DeepSeek", API: LLMAPIOpenAI, BaseURL: "https://api.deepseek.com", NeedsKey: true, KeyHint: "sk-…", SupportsTools: true, SupportsStreaming: true},

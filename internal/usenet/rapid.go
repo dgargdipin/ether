@@ -150,6 +150,9 @@ func (g *guardedBody) Read(dst []byte) (int, error) {
 		}
 		if g.body.done {
 			g.terminated = true
+			if !g.ended {
+				g.parseBulkTrailer()
+			}
 			g.queueLine(line)
 			continue
 		}
@@ -189,7 +192,7 @@ func (g *guardedBody) Read(dst []byte) (int, error) {
 			}
 			// A nonmultipart header can trigger upstream allocation even if the
 			// next line is the terminator. Reject its hint before forwarding it.
-			if !bytes.Contains(content, []byte(" part=")) && g.part.Header.PartSize() > g.maxSize {
+			if g.part.Header.Part == 0 && g.part.Header.PartSize() > g.maxSize && !nextLineIsYencPart(g.body.c) {
 				g.err = yenc.ErrTooLarge
 				continue
 			}
@@ -267,6 +270,9 @@ func wireIntMatches(line []byte, key string, want int64, optional bool) bool {
 	if end := bytes.IndexAny(value, "\x00 \r\n"); end >= 0 {
 		value = value[:end]
 	}
+	if len(value) == 0 {
+		return optional && want == 0
+	}
 	got, err := strconv.ParseInt(string(value), 10, 64)
 	return err == nil && got == want
 }
@@ -293,35 +299,13 @@ func (g *guardedBody) readBulk(dst []byte) int {
 	if end == 0 {
 		return 0
 	}
-	chunk := buf[:end]
-	prev := g.last
-	for off := 0; ; {
-		i := bytes.IndexByte(chunk[off:], '.')
-		if i < 0 {
-			break
-		}
-		p := off + i
-		if p > 0 {
-			prev = chunk[p-1]
-		}
-		off = p + 1
-		if prev != '\n' {
-			continue
-		}
-		if len(chunk)-p >= 3 && chunk[p+1] == '\r' && chunk[p+2] == '\n' {
-			chunk = chunk[:p+3]
-			g.terminated = true
-			break
-		}
-		if chunk[p+1] == '\n' { // LF-only terminator: not the CRLF framing upstream needs
-			if p == 0 {
-				g.err = yenc.ErrMalformed
-				return 0
-			}
-			chunk = chunk[:p]
-			break
-		}
+	n, terminated, malformed := bulkFrame(buf[:end], g.last)
+	if malformed {
+		g.err = yenc.ErrMalformed
+		return 0
 	}
+	chunk := buf[:n]
+	g.terminated = terminated
 	if int64(len(chunk)) > g.budget || g.wireData+int64(len(chunk)) > 2*g.part.Header.PartSize()+64+yenc.MaxPreambleSize {
 		g.err = yenc.ErrSizeMismatch
 		return 0
@@ -341,18 +325,22 @@ func (g *guardedBody) readBulk(dst []byte) int {
 	r.Discard(len(chunk))
 	if g.terminated {
 		g.body.finish(nil)
-		i := bytes.Index(g.tail, []byte("\n=yend"))
-		if i < 0 {
-			return len(chunk) // no trailer: reported as truncated
-		}
-		line := g.tail[i+1:]
-		if j := bytes.IndexByte(line, '\r'); j >= 0 {
-			line = line[:j]
-		}
-		g.part.Trailer, g.err = yenc.ParseEnd(line)
-		g.ended = g.err == nil
+		g.parseBulkTrailer()
 	}
 	return len(chunk)
+}
+
+func (g *guardedBody) parseBulkTrailer() {
+	i := bytes.Index(g.tail, []byte("\n=yend"))
+	if i < 0 {
+		return // no trailer: reported as truncated
+	}
+	line := g.tail[i+1:]
+	if j := bytes.IndexByte(line, '\r'); j >= 0 {
+		line = line[:j]
+	}
+	g.part.Trailer, g.err = yenc.ParseEnd(line)
+	g.ended = g.err == nil
 }
 
 // nextGuarded keeps a parser panic on hostile input from taking down the

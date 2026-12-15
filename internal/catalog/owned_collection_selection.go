@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // OwnedCollectionSelection proves ordinary persisted collections by indexed
@@ -18,7 +19,9 @@ type OwnedCollectionSelection struct {
 	args          []any
 }
 
-const ownedCollectionOrder = ` ORDER BY builtin DESC,browse_anchor,browse_rank,id`
+func (s *OwnedCollectionSelection) order(ctx context.Context) string {
+	return store.CollectionOrderSQL(store.DialectOf(s.db), core.RequestedCollectionOrder(ctx))
+}
 
 // OwnedCollectionSelection builds the membership proof for Plex's unscoped
 // collection listing.
@@ -57,7 +60,7 @@ func newOwnedCollectionSelection(db *sql.DB, now time.Time, owner int64, typ cor
 func (s *OwnedCollectionSelection) ExceptionIDs(ctx context.Context) ([]int64, error) {
 	return s.ids(ctx, s.base+` AND NOT `+s.witness+`
 		AND (browse_mode<>1 OR last_built_at=0 OR build_hash='' OR
-		     EXISTS(SELECT 1 FROM collections_members cm WHERE cm.spec_id=s.id LIMIT 1 OFFSET 0))`+ownedCollectionOrder, s.args)
+		     EXISTS(SELECT 1 FROM collections_members cm WHERE cm.spec_id=s.id LIMIT 1 OFFSET 0))`+s.order(ctx), s.args)
 }
 
 func (s *OwnedCollectionSelection) Page(ctx context.Context, visibleExceptions []int64, offset, limit int) ([]int64, int, error) {
@@ -79,7 +82,7 @@ func (s *OwnedCollectionSelection) Page(ctx context.Context, visibleExceptions [
 	if limit <= 0 || offset >= total {
 		return nil, total, nil
 	}
-	ids, err := s.ids(ctx, where+ownedCollectionOrder+` LIMIT ? OFFSET ?`, append(s.args, limit, offset))
+	ids, err := s.ids(ctx, where+s.order(ctx)+` LIMIT ? OFFSET ?`, append(s.args, limit, offset))
 	return ids, total, err
 }
 

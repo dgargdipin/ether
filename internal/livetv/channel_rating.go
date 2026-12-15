@@ -41,7 +41,7 @@ func (x *groupRatingIndex) rating(c Channel) string {
 		return ""
 	}
 	r := x.all
-	for _, candidate := range []groupRatingRule{x.channels[c.ID], x.groups[OwnerGroupSource{c.SourceID, c.Group}]} {
+	for _, candidate := range []groupRatingRule{x.channels[c.ID], x.groups[providerGroupKey(c.SourceID, c.Group)]} {
 		if candidate.rating != "" && (r.rating == "" || candidate.order < r.order) {
 			r = candidate
 		}

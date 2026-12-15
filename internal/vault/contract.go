@@ -1,5 +1,4 @@
-// Package vault keeps every release this server ever resolved, so an
-// indexer is asked for a given release at most once in the server's life.
+// Package vault keeps resolved releases for reuse without another indexer grab.
 //
 // Payload: zstd-compressed binary records in append-only pack files under
 // <cacheDir>/vault (on the NAS when the cache is shared). Index: small rows
@@ -49,7 +48,7 @@ const (
 var (
 	// ErrNotFound: no index row.
 	ErrNotFound    = errors.New("vault: not found")
-	ErrNZBRetained = errors.New("vault: NZBs are permanently retained")
+	ErrNZBRetained = errors.New("vault: saved NZBs cannot be manually purged")
 	// ErrPayloadMissing: the index row exists but this node cannot read the
 	// payload (pack lost, restored without packs, or held only by an
 	// unreachable peer). Callers re-grab as if the vault had nothing.
@@ -145,7 +144,7 @@ type Entry struct {
 	Name       string
 	TitleKey   string // normalized title tokens
 	OwnerMatch bool   // title binding explicitly corrected by the owner
-	TMDB       int
+	Binding    TitleBinding
 	Year       int
 	Season     int
 	Episode    int
@@ -176,6 +175,7 @@ type PutRequest struct {
 	// OwnerMatch binds this record explicitly to a title or episode chosen by
 	// the owner (manual NZB upload), even when the NZB filename is obfuscated.
 	OwnerMatch bool
+	Binding    TitleBinding
 	TitleKey   string
 	Year       int
 	Season     int
@@ -275,6 +275,8 @@ type Options struct {
 	Logger   *slog.Logger
 	Now      func() time.Time
 	Events   *events.Bus
+	// PinnedReleases reads the owner and playback pins for quota eviction.
+	PinnedReleases func(context.Context, *sql.Tx) ([]core.Release, error)
 }
 
 // Capper changes the payload cap at run time (0 = no limit).
@@ -321,10 +323,10 @@ type Chooser interface {
 }
 
 // Membership answers, in one batched query, which releases the vault holds,
-// keyed by core.Release.ID. A vault release matches by key, others by the
+// in input order. A vault release matches by key, others by the
 // (IndexerID, ID) alias, and rows without an indexer id by the legacy alias.
 type Membership interface {
-	Kept(ctx context.Context, releases []core.Release) (map[string]bool, error)
+	Kept(ctx context.Context, releases []core.Release) ([]bool, error)
 }
 
 // SearchCounter counts indexer searches the library made unnecessary (the
@@ -343,4 +345,46 @@ type TrackStore interface {
 // query without grabbing NZBs or touching pack files.
 type AliasResolver interface {
 	KeysFor(ctx context.Context, releases []core.Release) (map[string]Key, error)
+}
+
+// Holder temporarily protects in-flight releases or vault keys from quota
+// eviction while a request is resolving, inspecting, or opening them. The
+// returned function releases the hold and is safe to call more than once.
+type Holder interface {
+	Hold(ids ...string) func()
+}
+
+// Hold protects ids from quota eviction until the returned function is called.
+// It returns a no-op when s is nil or does not implement Holder.
+func Hold(s Store, ids ...string) func() {
+	if h, ok := s.(Holder); ok {
+		return h.Hold(ids...)
+	}
+	return func() {}
+}
+
+// HoldRelease protects r's vault key and release aliases from quota eviction
+// until the returned function is called.
+func HoldRelease(s Store, r core.Release) func() {
+	return Hold(s, releaseHoldIDs(r)...)
+}
+
+func releaseHoldIDs(r core.Release) []string {
+	ids := make([]string, 0, 5)
+	if r.ID != "" {
+		ids = append(ids, r.ID)
+	}
+	if r.Target != nil && r.Target.PackID != "" {
+		ids = append(ids, r.Target.PackID)
+	}
+	if key := KeyOf(r); key != "" {
+		ids = append(ids, string(key))
+	}
+	if r.ContentID != "" {
+		ids = append(ids, r.ContentID)
+	}
+	if r.InfoHash != "" {
+		ids = append(ids, string(TorrentKey(strings.ToLower(r.InfoHash))))
+	}
+	return ids
 }

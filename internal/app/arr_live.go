@@ -10,32 +10,15 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const arrWebhookRoute = "/ether/arr/webhook/"
-
-func init() {
-	const migration = `
-CREATE TABLE arr_webhooks (
- connection_id TEXT PRIMARY KEY, secret TEXT NOT NULL, arr_url TEXT NOT NULL,
- notification_id BIGINT NOT NULL DEFAULT 0, callback TEXT NOT NULL DEFAULT '', last_event BIGINT NOT NULL DEFAULT 0,
- active BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE arr_titles (
- source_id TEXT NOT NULL, arr_id BIGINT NOT NULL, key BIGINT NOT NULL, arr_url TEXT NOT NULL, data TEXT NOT NULL,
- PRIMARY KEY(source_id,arr_id)
-);
-CREATE INDEX arr_titles_key ON arr_titles(key);
-`
-	store.Register("arr_sync", 1, migration)
-	store.RegisterDialect("arr_sync", 1, store.Postgres, migration)
-}
 
 type arrLiveStatus struct {
 	Live      bool   `json:"live"`
@@ -105,6 +88,10 @@ func (a *App) registerArrWebhook(ctx context.Context, row config.ArrIntegration)
 }
 
 func (a *App) removeArrWebhook(ctx context.Context, row config.ArrIntegration) error {
+	return a.removeArrWebhookAt(ctx, row, row)
+}
+
+func (a *App) removeArrWebhookAt(ctx context.Context, row, destination config.ArrIntegration) error {
 	if a.db == nil {
 		return nil
 	}
@@ -120,7 +107,10 @@ func (a *App) removeArrWebhook(ctx context.Context, row config.ArrIntegration) e
 	if arrURL != row.URL {
 		return errors.New("Restore the previous Arr address to remove its live update notification")
 	}
-	if err := collections.RemoveArrWebhook(ctx, row, callback, secret, id); err != nil {
+	if destination.URL != row.URL {
+		id = 0
+	}
+	if err := collections.RemoveArrWebhook(ctx, destination, callback, secret, id); err != nil {
 		return err
 	}
 	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -132,11 +122,65 @@ func (a *App) removeArrWebhook(ctx context.Context, row config.ArrIntegration) e
 type arrEvent struct {
 	Type  string `json:"eventType"`
 	Movie struct {
-		ID int `json:"id"`
+		ID         int    `json:"id"`
+		FolderPath string `json:"folderPath"`
 	} `json:"movie"`
 	Series struct {
-		ID int `json:"id"`
+		ID   int    `json:"id"`
+		Path string `json:"path"`
 	} `json:"series"`
+	MovieFile     arrEventFile   `json:"movieFile"`
+	EpisodeFile   arrEventFile   `json:"episodeFile"`
+	Renamed       []arrEventFile `json:"renamedEpisodeFiles"`
+	RenamedMovies []arrEventFile `json:"renamedMovieFiles"`
+}
+
+type arrEventFile struct {
+	Path                 string `json:"path"`
+	PreviousPath         string `json:"previousPath"`
+	RelativePath         string `json:"relativePath"`
+	PreviousRelativePath string `json:"previousRelativePath"`
+}
+
+// filePaths lists the Arr paths an event touched, so the local
+// scanner can rescan just those folders. Import and upgrade both
+// arrive as "Download"; rename and the delete events name the same
+// files. A delete only starts the scanner's missing/two-strike
+// path: the webhook alone never removes anything.
+func (e arrEvent) filePaths() []string {
+	var out []string
+	add := func(p string) {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	join := func(folder, rel string) string {
+		if folder == "" || rel == "" {
+			return ""
+		}
+		return strings.TrimRight(slashArrPath(folder), "/") + "/" + slashArrPath(rel)
+	}
+	add(e.MovieFile.Path)
+	add(join(e.Movie.FolderPath, e.MovieFile.RelativePath))
+	add(e.EpisodeFile.Path)
+	add(join(e.Series.Path, e.EpisodeFile.RelativePath))
+	for _, f := range e.Renamed {
+		add(f.Path)
+		add(f.PreviousPath)
+		add(join(e.Series.Path, f.RelativePath))
+		add(join(e.Series.Path, f.PreviousRelativePath))
+	}
+	for _, f := range e.RenamedMovies {
+		add(f.Path)
+		add(f.PreviousPath)
+		add(join(e.Movie.FolderPath, f.RelativePath))
+		add(join(e.Movie.FolderPath, f.PreviousRelativePath))
+	}
+	if len(out) == 0 {
+		add(e.Movie.FolderPath)
+		add(e.Series.Path)
+	}
+	return out
 }
 
 func (a *App) receiveArrEvent(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +224,7 @@ func (a *App) receiveArrEvent(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	pending := queuedArrEvent{connection: row, itemID: itemID, event: event.Type}
+	pending := queuedArrEvent{connection: row, itemID: itemID, event: event.Type, paths: event.filePaths()}
 	if !a.arrMu.TryLock() {
 		// An Arr can deliver a webhook while serving our Add request. Acknowledge
 		// it without waiting on the lock held by that same request.
@@ -201,6 +245,7 @@ type queuedArrEvent struct {
 	connection config.ArrIntegration
 	itemID     int
 	event      string
+	paths      []string
 }
 
 func (a *App) drainArrEvents(ctx context.Context) {
@@ -247,6 +292,7 @@ func (a *App) applyArrEvent(parent context.Context, pending queuedArrEvent) int 
 		return http.StatusBadGateway
 	}
 	_, _ = a.db.ExecContext(ctx, `UPDATE arr_webhooks SET last_event=?,last_error='' WHERE connection_id=?`, time.Now().Unix(), row.ID)
+	a.rescanArrEventFolders(parent, row, pending.paths)
 	return http.StatusNoContent
 }
 
@@ -266,7 +312,7 @@ func (a *App) refreshArrItem(ctx context.Context, row config.ArrIntegration, id 
 	var data []byte
 	if title != nil {
 		filesCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		_ = collections.ReadArrFiles(filesCtx, row, &item)
+		item.EpisodeReadFailed = collections.ReadArrFiles(filesCtx, row, &item) != nil
 		cancel()
 		if err := a.catalog.UpsertCollectionTitles(ctx, []core.Title{*title}); err != nil {
 			return err
@@ -291,12 +337,12 @@ func (a *App) refreshArrItem(ctx context.Context, row config.ArrIntegration, id 
 	if item.ID > 0 && title == nil {
 		return errors.New("Could not match the Arr title to the catalogue")
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM arr_titles WHERE source_id=? AND arr_id=?`, key, id); err != nil {
-		return err
-	}
 	var delta int64
+	var titleKey core.RatingKey
 	if title != nil {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO arr_titles(source_id,arr_id,key,arr_url,data) VALUES(?,?,?,?,?)`, key, id, int64(title.Key), row.URL, string(data)); err != nil {
+		titleKey = title.Key
+		if _, err := tx.ExecContext(ctx, `INSERT INTO arr_titles(source_id,arr_id,key,arr_url,data) VALUES(?,?,?,?,?)`+
+			arrMappingConflict(a.db, item.EpisodeReadFailed), key, id, int64(titleKey), row.URL, string(data)); err != nil {
 			return err
 		}
 		res, err := tx.ExecContext(ctx, `INSERT INTO libraries_catalogue_members(source_id,key) VALUES(?,?) ON CONFLICT DO NOTHING`, key, int64(title.Key))
@@ -307,6 +353,8 @@ func (a *App) refreshArrItem(ctx context.Context, row config.ArrIntegration, id 
 		if err != nil {
 			return err
 		}
+	} else if _, err := tx.ExecContext(ctx, `DELETE FROM arr_titles WHERE source_id=? AND arr_id=?`, key, id); err != nil {
+		return err
 	}
 	if previous != 0 && (title == nil || previous != int64(title.Key)) {
 		res, err := tx.ExecContext(ctx, `DELETE FROM libraries_catalogue_members WHERE source_id=? AND key=? AND NOT EXISTS (SELECT 1 FROM arr_titles WHERE source_id=? AND key=?)`, key, previous, key, previous)
@@ -320,58 +368,19 @@ func (a *App) refreshArrItem(ctx context.Context, row config.ArrIntegration, id 
 		delta -= deleted
 	}
 	if delta != 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE libraries_catalogue_state SET item_count=item_count+? WHERE source_id=?`, delta, key); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE libraries_catalogue_state SET item_count=item_count+? WHERE source_id=? AND refreshed<>?`, delta, key, arrCatalogueSyncing); err != nil {
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if a.arrRevision == nil {
-		a.arrRevision = make(map[string]uint64)
+	if pass := a.arrSweeps[row.ID]; pass != nil && reflect.DeepEqual(pass.connection, row) {
+		pass.liveItems[id] = titleKey
 	}
-	a.arrRevision[row.ID]++
-	a.catalog.CatalogueSourcesChanged()
+	a.catalog.QueueLibraryMembershipRefresh(key)
 	if a.resolver != nil {
 		a.resolver.InvalidateDetailVariants()
-	}
-	return nil
-}
-
-func replaceArrTitles(ctx context.Context, tx *sql.Tx, source, arrURL string, titles []core.Title, items []collections.ArrItem) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM arr_titles WHERE source_id=?`, source); err != nil {
-		return err
-	}
-	tmdb, tvdb, imdb := map[int64]core.RatingKey{}, map[int64]core.RatingKey{}, map[string]core.RatingKey{}
-	for _, t := range titles {
-		if t.IDs.TMDB > 0 {
-			tmdb[t.IDs.TMDB] = t.Key
-		}
-		if t.IDs.TVDB > 0 {
-			tvdb[t.IDs.TVDB] = t.Key
-		}
-		if t.IDs.IMDB != "" {
-			imdb[t.IDs.IMDB] = t.Key
-		}
-	}
-	for _, item := range items {
-		key := tmdb[item.TMDB]
-		if key == 0 {
-			key = tvdb[item.TVDB]
-		}
-		if key == 0 {
-			key = imdb[item.IMDB]
-		}
-		if key == 0 || item.ID <= 0 {
-			continue
-		}
-		data, err := json.Marshal(item)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO arr_titles(source_id,arr_id,key,arr_url,data) VALUES(?,?,?,?,?) ON CONFLICT(source_id,arr_id) DO UPDATE SET key=excluded.key,arr_url=excluded.arr_url,data=excluded.data`, source, item.ID, int64(key), arrURL, string(data)); err != nil {
-			return err
-		}
 	}
 	return nil
 }

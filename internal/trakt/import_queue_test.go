@@ -28,6 +28,7 @@ func TestBulkImportSurvivesQueueLimitFailureAndWorkerRestart(t *testing.T) {
 	connect(t, c, 1)
 	c.qsize = 2
 	st := state.New(c.db, state.Options{})
+	defer func() { _ = st.Close(ctx) }()
 	unsub := c.SubscribeTo(st)
 	defer unsub()
 	const count = 1205 // larger than the default live event queue
@@ -39,6 +40,9 @@ func TestBulkImportSurvivesQueueLimitFailureAndWorkerRestart(t *testing.T) {
 		}
 		return b, nil
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if n := importQueueCount(t, c); n != count || len(c.queue) != 0 {

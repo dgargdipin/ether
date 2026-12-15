@@ -76,6 +76,23 @@ func RekeyTitle(ctx context.Context, tx *sql.Tx, from, to core.RatingKey, ranges
 			})
 			dirty = true
 		}
+		if slices.Contains(spec.ExcludeKeys, from.String()) {
+			for j, key := range spec.ExcludeKeys {
+				if key == from.String() {
+					spec.ExcludeKeys[j] = to.String()
+				}
+			}
+			var seen bool
+			spec.ExcludeKeys = slices.DeleteFunc(spec.ExcludeKeys, func(key string) bool {
+				if key != to.String() {
+					return false
+				}
+				duplicate := seen
+				seen = true
+				return duplicate
+			})
+			dirty = true
+		}
 		if dirty {
 			encoded, err := json.Marshal(spec)
 			if err != nil {

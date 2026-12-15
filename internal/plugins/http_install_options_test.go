@@ -41,7 +41,11 @@ func TestPackageInstallOptionsAndAutoUpdate(t *testing.T) {
 	if _, err := part.Write(pkg.Bytes()); err != nil {
 		t.Fatal(err)
 	}
-	if err := form.WriteField("options", `{"grants":{"viewers":[42],"folders":["/media"]},"shadow":true}`); err != nil {
+	preview, err := env.m.PreviewInstall(t.Context(), Source{Kind: "pkg", Pkg: pkg.Bytes()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := form.WriteField("options", fmt.Sprintf(`{"grants":{"viewers":[42],"folders":["/media"]},"shadow":true,"reviewFingerprint":%q}`, preview.ReviewFingerprint)); err != nil {
 		t.Fatal(err)
 	}
 	if err := form.Close(); err != nil {

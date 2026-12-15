@@ -520,3 +520,31 @@ func TestProviderAccountInactiveLeavesSourceHealthAlone(t *testing.T) {
 		assertUntouched(t, s, ch, input)
 	})
 }
+
+func TestProviderLoginCountsUnmanagedUse(t *testing.T) {
+	s := testService(t, Options{})
+	src := Source{ID: "pool", LoginPool: true,
+		Auth:    &SourceAuth{Type: "xtream", Server: "https://panel.example", Username: "first", Password: "secret"},
+		Account: &ProviderAccount{Status: "Active", MaxConnections: 2},
+		Logins:  []ProviderLogin{{ID: "second", Username: "second", Password: "another", Account: &ProviderAccount{Status: "Active", MaxConnections: 1}}}}
+	s.setSourceEntry(src.ID, authEntry{pool: &src, limit: 3, at: time.Now()})
+	ctx := context.Background()
+	l1, err := s.leaseLogin(ctx, src.ID, "https://panel.example/live/first/secret/1.ts", http.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.releaseLogin(l1)
+	rel, err := s.inputRelay.taps.reserve(src.ID, 3, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	l2, err := s.leaseLogin(ctx, src.ID, "https://panel.example/live/first/secret/2.ts", http.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.releaseLogin(l2)
+	if l2.accountID == "primary" {
+		t.Fatal("primary leased a third connection against its limit of two")
+	}
+}

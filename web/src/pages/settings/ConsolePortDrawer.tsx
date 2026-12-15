@@ -96,7 +96,7 @@ export function ConsolePortDrawer({
         if (!saving) onClose();
       }}
       title={t("Owner console port")}
-      description={t("Dedicated listener")}
+
       size="md"
       footer={
         <div className="flex w-full justify-end gap-2">

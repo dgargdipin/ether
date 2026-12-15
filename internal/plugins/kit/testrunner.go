@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,14 +26,23 @@ import (
 
 // FixtureCase is one recorded test fixture in tests/fixtures.json.
 type FixtureCase struct {
-	Name       string            `json:"name"`
-	Method     string            `json:"method"`
-	Path       string            `json:"path"`
-	Query      map[string]string `json:"query,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	Body       json.RawMessage   `json:"body,omitempty"`
-	WantStatus int               `json:"wantStatus"`
-	WantFields map[string]any    `json:"wantFields,omitempty"`
+	Name            string            `json:"name"`
+	Method          string            `json:"method"`
+	Path            string            `json:"path"`
+	Query           map[string]string `json:"query,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	Body            json.RawMessage   `json:"body,omitempty"`
+	FollowRedirects bool              `json:"followRedirects,omitempty"` // Remote HTTP fixtures only.
+	WantStatus      int               `json:"wantStatus"`
+	WantFields      map[string]any    `json:"wantFields,omitempty"`
+}
+
+// UnmarshalJSON preserves the precision of numbers in recorded expectations.
+func (tc *FixtureCase) UnmarshalJSON(raw []byte) error {
+	type fixtureCase FixtureCase
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	return decoder.Decode((*fixtureCase)(tc))
 }
 
 // FixtureSuite is the schema of tests/fixtures.json.
@@ -177,10 +190,6 @@ func runFixtureCase(ctx context.Context, plug *wasm.Plugin, tc FixtureCase) Case
 	if method == "" {
 		method = "GET"
 	}
-	wantStatus := tc.WantStatus
-	if wantStatus == 0 {
-		wantStatus = 200
-	}
 	q := map[string][]string{}
 	for k, v := range tc.Query {
 		q[k] = []string{v}
@@ -194,35 +203,13 @@ func runFixtureCase(ctx context.Context, plug *wasm.Plugin, tc FixtureCase) Case
 		Body:    tc.Body,
 	})
 	dur := float64(time.Since(t0).Microseconds()) / 1000.0
-	res := CaseResult{Name: tc.Name, Status: resp.Status, DurationMS: dur, OK: true}
+	res := CaseResult{Name: tc.Name, Status: resp.Status, DurationMS: dur}
 	if err != nil {
-		res.OK = false
 		res.Error = err.Error()
 		return res
 	}
-	if resp.Status != wantStatus {
-		res.OK = false
-		res.Error = fmt.Sprintf("status = %d, want %d", resp.Status, wantStatus)
-		return res
-	}
-	if len(tc.WantFields) > 0 {
-		var doc map[string]any
-		if err := decodeResponseBody(resp.Body, &doc); err != nil {
-			res.OK = false
-			res.Error = "decode body: " + err.Error()
-			return res
-		}
-		for k, want := range tc.WantFields {
-			got := doc[k]
-			wJSON, _ := json.Marshal(want)
-			gJSON, _ := json.Marshal(got)
-			if !bytes.Equal(wJSON, gJSON) {
-				res.OK = false
-				res.Error = fmt.Sprintf("field %q = %s, want %s", k, gJSON, wJSON)
-				return res
-			}
-		}
-	}
+	res.Error = checkFixtureResponse(tc, resp.Status, bytes.NewReader(resp.Body), true)
+	res.OK = res.Error == ""
 	return res
 }
 
@@ -236,57 +223,150 @@ func runRemoteFixtureCase(ctx context.Context, base string, tc FixtureCase) (res
 	if method == "" {
 		method = http.MethodGet
 	}
-	q := url.Values{}
-	for k, v := range tc.Query {
-		q.Set(k, v)
-	}
-	target := base + tc.Path
-	if len(q) > 0 {
-		target += "?" + q.Encode()
-	}
-	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(tc.Body))
+	req, err := http.NewRequestWithContext(ctx, method, base+tc.Path, bytes.NewReader(tc.Body))
 	if err != nil {
 		result.Error = err.Error()
 		return result
 	}
+	if len(tc.Query) > 0 {
+		q, err := url.ParseQuery(req.URL.RawQuery)
+		if err != nil {
+			result.Error = "invalid query in fixture path: " + err.Error()
+			return result
+		}
+		for k, v := range tc.Query {
+			q.Add(k, v)
+		}
+		req.URL.RawQuery = q.Encode()
+	}
 	for k, v := range tc.Headers {
 		req.Header.Set(k, v)
 	}
-	if len(tc.Body) > 0 {
+	if _, recorded := req.Header["Content-Type"]; !recorded && len(tc.Body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	client := &http.Client{Timeout: 30 * time.Second}
+	if !tc.FollowRedirects {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		result.Error = err.Error()
 		return result
 	}
 	defer resp.Body.Close()
 	result.Status = resp.StatusCode
+	result.Error = checkFixtureResponse(tc, result.Status, resp.Body, false)
+	result.OK = result.Error == ""
+	return result
+}
+
+func checkFixtureResponse(tc FixtureCase, status int, body io.Reader, hosted bool) string {
 	want := tc.WantStatus
 	if want == 0 {
 		want = http.StatusOK
 	}
-	if result.Status != want {
-		result.Error = fmt.Sprintf("status = %d, want %d", result.Status, want)
-		return result
+	if status != want {
+		return fmt.Sprintf("status = %d, want %d", status, want)
 	}
-	if len(tc.WantFields) != 0 {
-		var doc map[string]any
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&doc); err != nil {
-			result.Error = "decode body: " + err.Error()
-			return result
+	if len(tc.WantFields) == 0 {
+		return ""
+	}
+	maxBodySize := int64(4 << 20)
+	if hosted {
+		maxBodySize = wasm.MaxResponseBytes
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxBodySize+1))
+	if err != nil {
+		return "could not read response body: " + err.Error()
+	}
+	if int64(len(raw)) > maxBodySize {
+		return fmt.Sprintf("response body exceeds %d MiB", maxBodySize>>20)
+	}
+	// Hosted plugins may return the document as a JSON-encoded string.
+	if hosted && bytes.HasPrefix(bytes.TrimSpace(raw), []byte{'"'}) {
+		raw, _ = unwrapResponseBytes(raw) // raw is nonempty
+	}
+	if !json.Valid(raw) {
+		return "response body must contain one complete JSON value"
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var doc map[string]any
+	if err := decoder.Decode(&doc); err != nil || doc == nil {
+		return "response body must be a JSON object to check fields"
+	}
+	for _, k := range slices.Sorted(maps.Keys(tc.WantFields)) {
+		got, present := doc[k]
+		if !present {
+			return fmt.Sprintf("response is missing field %q", k)
 		}
-		for k, want := range tc.WantFields {
-			w, _ := json.Marshal(want)
-			got, _ := json.Marshal(doc[k])
-			if !bytes.Equal(w, got) {
-				result.Error = fmt.Sprintf("field %q = %s, want %s", k, got, w)
-				return result
-			}
+		// Round-trip programmatically constructed expectations to the same JSON
+		// types as file-based expectations, including numbers inside containers.
+		wantJSON, err := json.Marshal(tc.WantFields[k])
+		if err != nil {
+			return fmt.Sprintf("expected value for field %q is not valid JSON: %v", k, err)
+		}
+		var wantValue any
+		wantDecoder := json.NewDecoder(bytes.NewReader(wantJSON))
+		wantDecoder.UseNumber()
+		if err := wantDecoder.Decode(&wantValue); err != nil {
+			return fmt.Sprintf("could not read expected value for field %q: %v", k, err)
+		}
+		if !equalFixtureValue(got, wantValue) {
+			gotJSON, _ := json.Marshal(got)
+			return fmt.Sprintf("field %q = %s, want %s", k, gotJSON, wantJSON)
 		}
 	}
-	result.OK = true
-	return result
+	return ""
+}
+
+func equalFixtureValue(got, want any) bool {
+	switch got := got.(type) {
+	case json.Number:
+		want, ok := want.(json.Number)
+		return ok && (got == want || equalFixtureNumber(got, want))
+	case map[string]any:
+		want, ok := want.(map[string]any)
+		return ok && maps.EqualFunc(got, want, equalFixtureValue)
+	case []any:
+		want, ok := want.([]any)
+		return ok && slices.EqualFunc(got, want, equalFixtureValue)
+	default:
+		return reflect.DeepEqual(got, want)
+	}
+}
+
+func equalFixtureNumber(got, want json.Number) bool {
+	gotDigits, gotExponent := fixtureDecimal(got)
+	wantDigits, wantExponent := fixtureDecimal(want)
+	return gotDigits == wantDigits && gotExponent.Cmp(wantExponent) == 0
+}
+
+// fixtureDecimal normalizes a valid JSON number into signed significant
+// digits and a power of ten, without expanding that power into a large number.
+func fixtureDecimal(number json.Number) (string, *big.Int) {
+	mantissa := number.String()
+	exponent := new(big.Int)
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		exponent.SetString(mantissa[i+1:], 10)
+		mantissa = mantissa[:i]
+	}
+	negative := strings.HasPrefix(mantissa, "-")
+	mantissa = strings.TrimPrefix(mantissa, "-")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return "0", exponent.SetInt64(0)
+	}
+	significant := strings.TrimRight(digits, "0")
+	exponent.Add(exponent, big.NewInt(int64(len(digits)-len(significant)-len(fraction))))
+	if negative {
+		significant = "-" + significant
+	}
+	return significant, exponent
 }
 
 func runHeadlessEtherIntegration(ctx context.Context, pkg *Package, etherBin string) (res CaseResult) {

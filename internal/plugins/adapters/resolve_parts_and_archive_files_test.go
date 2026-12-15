@@ -196,7 +196,7 @@ func TestWrappedEngineListsArchiveMembersAndPreservesOptionalInterfaces(t *testi
 func TestPullKindResolveTimePartsExposeChildrenAndItemProjection(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
-	items, err := pluginitems.New(ctx, db, pluginitems.Options{})
+	items, err := pluginitems.New(ctx, db, pluginitems.Options{DisableWriteChunkBudget: true})
 	if err != nil {
 		t.Fatal(err)
 	}

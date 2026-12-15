@@ -29,7 +29,11 @@ func (s *Server) sharedDiscovery(ctx context.Context, pr *Request, hc frontend.H
 	load := func() ([]frontend.Hub, error) {
 		ctx := homefilter.With(ctx, filter)
 		var discovery []frontend.Hub
-		for _, spec := range s.discoveryHubs(ctx, pr, discoveryCount) {
+		// The caller attributes candidates to each authorized library block.
+		// Filtering here by the default section would lose custom-library titles.
+		vis := s.visibilityCtx(ctx)
+		vis.SectionFor = nil
+		for _, spec := range s.discoveryHubsFor(ctx, pr, discoveryCount, false, vis) {
 			discovery = append(discovery, spec.Hub)
 		}
 		return discovery, nil

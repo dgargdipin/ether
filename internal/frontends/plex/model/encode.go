@@ -593,10 +593,29 @@ func encodeJSONObject(w *bufio.Writer, v reflect.Value, fields, elements map[str
 }
 
 func writeJSONString(w *bufio.Writer, s string) {
+	// Most keys and many values need only the quotes. Plain ASCII up to the
+	// first escape, non-ASCII or malformed byte is written as is; the
+	// standard encoder takes the rest, so a long string is scanned once.
+	w.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < ' ' || c >= utf8.RuneSelf || c == '"' || c == '\\' {
+			w.WriteString(s[:i])
+			writeEscapedJSONTail(w, s[i:])
+			return
+		}
+	}
+	w.WriteString(s)
+	w.WriteByte('"')
+}
+
+// writeEscapedJSONTail writes s encoded by the standard encoder, without
+// the opening quote.
+func writeEscapedJSONTail(w *bufio.Writer, s string) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(s) // strings never fail
 	b := buf.Bytes()
-	w.Write(b[:len(b)-1]) // trim newline
+	w.Write(b[1 : len(b)-1]) // trim the opening quote and the newline
 }

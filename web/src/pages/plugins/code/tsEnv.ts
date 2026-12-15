@@ -13,6 +13,7 @@ import es2015Iterable from "typescript-api/lib/lib.es2015.iterable.d.ts?raw";
 import es2015Promise from "typescript-api/lib/lib.es2015.promise.d.ts?raw";
 import es2015Symbol from "typescript-api/lib/lib.es2015.symbol.d.ts?raw";
 import es2015Wellknown from "typescript-api/lib/lib.es2015.symbol.wellknown.d.ts?raw";
+import es2016ArrayIncludes from "typescript-api/lib/lib.es2016.array.include.d.ts?raw";
 import { HOST_DTS, SDK_DTS } from "./sdk";
 
 export const PLUGIN_PATH = "/plugin.ts";
@@ -29,6 +30,7 @@ export function pluginEnv(source: string) {
     "/lib.es2015.promise.d.ts": es2015Promise,
     "/lib.es2015.symbol.d.ts": es2015Symbol,
     "/lib.es2015.symbol.wellknown.d.ts": es2015Wellknown,
+    "/lib.es2016.array.include.d.ts": es2016ArrayIncludes,
     "/ether.d.ts": SDK_DTS,
     "/ether-host.d.ts": HOST_DTS,
     [PLUGIN_PATH]: source,

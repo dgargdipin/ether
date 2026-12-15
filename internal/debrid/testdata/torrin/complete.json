@@ -1,0 +1,16 @@
+{
+  "id": "9a83bb13-227a-415c-b768-8d3fed033578",
+  "info_hash": "0123456789abcdef0123456789abcdef01234567",
+  "name": "Fixture Show Season 01",
+  "source": "torrent",
+  "status": "complete",
+  "created_at": "2030-01-01T00:00:00Z",
+  "files": [
+    {"index": 0, "name": "Fixture Show/Fixture.Show.S01E01.mkv", "size": 1342177280},
+    {"index": 1, "name": "Fixture Show/Fixture.Show.S01E02.mkv", "size": 1442177280}
+  ],
+  "stream_urls": [
+    {"file_name": "Fixture Show/Fixture.Show.S01E01.mkv", "size": 1342177280, "signed_url": "https://stream.example/episode-1?expires=1893542400&sig=fixture"},
+    {"file_name": "Fixture Show/Fixture.Show.S01E02.mkv", "size": 1442177280, "signed_url": "https://stream.example/episode-2?expires=1893542400&sig=fixture"}
+  ]
+}

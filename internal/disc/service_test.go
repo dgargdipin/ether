@@ -84,7 +84,7 @@ func TestDiscFeatureAndAdmissionAgreeOnFormatAvailability(t *testing.T) {
 		BDJ: func() Engine { return &featureTestEngine{available: javaAvailable} },
 	}})
 	t.Cleanup(s.Close)
-	req := DiscSessionRequest{TitleID: "movie", Start: "firstPlay", Viewport: Viewport{Width: 1920, Height: 1080}}
+	req := DiscSessionRequest{TitleID: "movie", Start: "firstPlay", FormatHint: DVD, Viewport: Viewport{Width: 1920, Height: 1080}}
 	bind := func(context.Context, context.Context) (Binding, error) { return Binding{Format: BDJ}, nil }
 	if feature := s.Feature(); !slices.Equal(feature.Formats, []DiscFormat{DVD}) {
 		t.Fatalf("feature = %+v", feature)
@@ -95,8 +95,8 @@ func TestDiscFeatureAndAdmissionAgreeOnFormatAvailability(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed, err := s.Poll(t.Context(), owner, first.ID, &first.Revision)
-	if err != nil || !errors.Is(failed.State.PreparationError, ErrUnsupported) {
-		t.Fatalf("unadvertised BD-J admission = %+v, %v", failed.State, err)
+	if err != nil || failed.Format != BDJ || !errors.Is(failed.State.PreparationError, ErrNeedsBDJ) {
+		t.Fatalf("unadvertised BD-J admission = %+v, %v", failed, err)
 	}
 	javaAvailable = true
 	if feature := s.Feature(); !slices.Equal(feature.Formats, []DiscFormat{BDJ, DVD}) {
@@ -345,71 +345,85 @@ func TestDiscDeleteWaitsForCapacityRelease(t *testing.T) {
 }
 
 func TestDiscServiceIdleCapacityAndAsyncRevision(t *testing.T) {
-	s := NewService(t.Context(), ServiceOptions{
-		MaxPerViewer: 1, MaxSessions: 2, Poll: 20 * time.Millisecond, Idle: 200 * time.Millisecond,
-		Factories: map[DiscFormat]Factory{DVD: func() Engine {
-			return &sessionTestEngine{started: make(chan Disc, 1), closed: make(chan struct{})}
-		}},
-	})
-	t.Cleanup(s.Close)
-	req := DiscSessionRequest{TitleID: "dvd", Start: "topMenu", Viewport: Viewport{Width: 720, Height: 480}}
-	bind := func(context.Context, context.Context) (Binding, error) { return Binding{Format: DVD}, nil }
-	owner := Owner{Viewer: 1, Grant: "a"}
-	initial, err := s.Create(t.Context(), owner, req, bind)
-	if err != nil || initial.Revision != 1 || !initial.State.Preparing {
-		t.Fatalf("create: %v, %v", initial, err)
-	}
-	if _, err := s.Create(t.Context(), Owner{Viewer: 1, Grant: "b"}, req, bind); !errors.Is(err, ErrCapacity) {
-		t.Fatalf("second login evaded viewer limit: %v", err)
-	}
-	if _, err := s.Create(t.Context(), Owner{Viewer: 2, Grant: "c"}, req, bind); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Create(t.Context(), Owner{Viewer: 3, Grant: "d"}, req, bind); !errors.Is(err, ErrCapacity) {
-		t.Fatalf("server limit: %v", err)
-	}
-	ready, err := s.Poll(t.Context(), owner, initial.ID, &initial.Revision)
-	if err != nil || ready.Revision != 2 || ready.State.Preparing || ready.State.Scene.ID != "initial" {
-		t.Fatalf("ready: %v, %v", ready, err)
-	}
-	unchanged, err := s.Input(t.Context(), owner, initial.ID, DiscInput{Revision: ready.Revision, Action: "key", Key: "right"})
-	if err != nil || unchanged.Revision != ready.Revision {
-		t.Fatalf("no-op input: %v, %v", unchanged, err)
-	}
-	ss, err := s.lookup(owner, initial.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ss.mu.Lock()
-	initialEngine := ss.engine.(*sessionTestEngine)
-	ss.mu.Unlock()
-	(<-initialEngine.started).Notify()
-	deadline := time.NewTimer(time.Second)
-	defer deadline.Stop()
-	var last DiscSession
-	for {
-		got, err := s.Poll(t.Context(), owner, initial.ID, &ready.Revision)
+	synctest.Test(t, func(t *testing.T) {
+		s := NewService(t.Context(), ServiceOptions{
+			MaxPerViewer: 1, MaxSessions: 2, Idle: time.Second,
+			Factories: map[DiscFormat]Factory{DVD: func() Engine {
+				return &sessionTestEngine{started: make(chan Disc, 1), closed: make(chan struct{})}
+			}},
+		})
+		t.Cleanup(s.Close)
+		req := DiscSessionRequest{TitleID: "dvd", Start: "topMenu", Viewport: Viewport{Width: 720, Height: 480}}
+		releaseBinding := make(chan struct{})
+		bind := func(context.Context, context.Context) (Binding, error) {
+			return Binding{Format: DVD, Close: func() {
+				select {
+				case <-releaseBinding:
+				case <-t.Context().Done():
+				}
+			}}, nil
+		}
+		owner := Owner{Viewer: 1, Grant: "a"}
+		initial, err := s.Create(t.Context(), owner, req, bind)
+		if err != nil || initial.Revision != 1 || !initial.State.Preparing {
+			t.Fatalf("create: %v, %v", initial, err)
+		}
+		if _, err := s.Create(t.Context(), Owner{Viewer: 1, Grant: "b"}, req, bind); !errors.Is(err, ErrCapacity) {
+			t.Fatalf("second login evaded viewer limit: %v", err)
+		}
+		if _, err := s.Create(t.Context(), Owner{Viewer: 2, Grant: "c"}, req, bind); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Create(t.Context(), Owner{Viewer: 3, Grant: "d"}, req, bind); !errors.Is(err, ErrCapacity) {
+			t.Fatalf("server limit: %v", err)
+		}
+		ready, err := s.Poll(t.Context(), owner, initial.ID, &initial.Revision)
+		if err != nil || ready.Revision != 2 || ready.State.Preparing || ready.State.Scene.ID != "initial" {
+			t.Fatalf("ready: %v, %v", ready, err)
+		}
+		unchanged, err := s.Input(t.Context(), owner, initial.ID, DiscInput{Revision: ready.Revision, Action: "key", Key: "right"})
+		if err != nil || unchanged.Revision != ready.Revision {
+			t.Fatalf("no-op input: %v, %v", unchanged, err)
+		}
+		ss, err := s.lookup(owner, initial.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		last = got
-		if got.Revision == 3 && got.State.Scene.ID == "advanced" {
-			break
+		ss.mu.Lock()
+		initialEngine := ss.engine.(*sessionTestEngine)
+		ss.mu.Unlock()
+		(<-initialEngine.started).Notify()
+		advanced, err := s.Poll(t.Context(), owner, initial.ID, &ready.Revision)
+		if err != nil || advanced.Revision != 3 || advanced.State.Scene == nil || advanced.State.Scene.ID != "advanced" {
+			t.Fatalf("advance: %+v, %v", advanced, err)
 		}
+
+		// Hold teardown after engine close so the expired session still occupies its slot.
+		<-initialEngine.closed
+		polled := make(chan error, 1)
+		go func() {
+			_, err := s.Poll(t.Context(), owner, initial.ID, nil)
+			polled <- err
+		}()
+		synctest.Wait()
 		select {
-		case <-deadline.C:
-			t.Fatalf("advance not published; last=%+v", last)
+		case err := <-polled:
+			if !errors.Is(err, ErrNotFound) {
+				t.Errorf("poll expired session during cleanup: %v", err)
+			}
 		default:
+			t.Error("poll expired session waited for cleanup")
 		}
-	}
-	select {
-	case <-initialEngine.closed:
-	case <-time.After(time.Second):
-		t.Fatal("idle session did not close")
-	}
-	if _, err := s.Poll(t.Context(), owner, initial.ID, nil); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("poll expired session: %v", err)
-	}
+		if _, err := s.Title(owner, initial.ID); !errors.Is(err, ErrNotFound) {
+			t.Errorf("title of expired session during cleanup: %v", err)
+		}
+
+		close(releaseBinding)
+		<-ss.done
+		if _, err := s.Poll(t.Context(), owner, initial.ID, nil); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("poll expired session after cleanup: %v", err)
+		}
+	})
 }
 
 func TestDiscPollTimeoutDuringEngineInput(t *testing.T) {

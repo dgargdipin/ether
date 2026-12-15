@@ -69,7 +69,7 @@ func TestMovieSingleTorrentOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewEngine(h.svc, EngineOptions{Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{Logger: h.svc.log})
 	defer e.Close()
 	src, err := e.Open(context.Background(), rel.ID, payload)
 	if err != nil {
@@ -89,7 +89,7 @@ func TestMovieSingleAddonStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewEngine(r.svc, EngineOptions{})
+	e := newFixtureEngine(r.svc, EngineOptions{})
 	defer e.Close()
 	src, err := e.Open(context.Background(), rel.ID, raw)
 	if err != nil {

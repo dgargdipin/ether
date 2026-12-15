@@ -106,13 +106,13 @@ func (s *Session) claimAbandoned(now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	defer s.mu.Unlock()
-	idle, pauseExpired := s.idleFor(now)
-	if s.closed || s.mediaReads.Load() != 0 || idle < core.PlayingEvidenceWindowHLS ||
-		!pauseExpired || !s.encoder.holdsVideoSlot() || !s.encoder.seal() {
+	activity := s.activitySnapshot(now)
+	if s.closed || activity.idle < core.PlayingEvidenceWindowHLS || !activity.canExpire(now) ||
+		!s.encoder.holdsVideoSlot() || !s.encoder.seal() {
 		return 0, false
 	}
 	s.closed = true
-	return idle, true
+	return activity.idle, true
 }
 
 func (s *httpSession) claimAbandoned(now time.Time) (time.Duration, bool) {

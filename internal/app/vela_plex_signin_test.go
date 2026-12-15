@@ -77,6 +77,7 @@ func (f *velaPlexTVRoundTripper) RoundTrip(r *http.Request) (*http.Response, err
 				"provides":         "server",
 				"clientIdentifier": machineID,
 				"owned":            acct.ID == 42,
+				"ownerId":          42,
 			}})
 			return reply(http.StatusOK, "application/json", string(payload)), nil
 		}

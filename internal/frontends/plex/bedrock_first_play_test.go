@@ -467,6 +467,30 @@ func (p *queueDeadlinePlayback) ProbePlayMetadata(ctx context.Context, _ *core.U
 	return core.ErrPrepareSlow
 }
 
+func TestGoogleTVQueueLeavesColdSourceToDecision(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	pb := &queueDeadlinePlayback{fakePlayback: f.playback}
+	f.srv.setPlayback(pb)
+
+	headers := map[string]string{
+		"X-Plex-Product":           "Plex for Android (TV)",
+		"X-Plex-Model":             "kirkwood",
+		"X-Plex-Client-Identifier": "google-tv-queue",
+	}
+	path := "/library/metadata/" + fightClub.Key.String()
+	uri := url.QueryEscape("server://" + f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library" + path)
+	if rec := f.request(t, http.MethodPost, "/playQueues?type=video&uri="+uri, headers); rec.Code != http.StatusOK {
+		t.Fatalf("POST play queue: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := f.request(t, http.MethodGet, path, headers); rec.Code != http.StatusOK {
+		t.Fatalf("GET pre-play metadata: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(pb.deadlines) != 0 {
+		t.Fatalf("queue and metadata started %d foreground probes before decision", len(pb.deadlines))
+	}
+}
+
 func TestQueuePlayIntentSharesProbeDeadline(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()

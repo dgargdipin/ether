@@ -625,6 +625,9 @@ func applyMigration15SQLite(ctx context.Context, tx *sql.Tx) error {
 }
 
 func applyMigration15Postgres(ctx context.Context, tx *sql.Tx) error {
+	if err := analyzePostgresBackfill(ctx, tx, "plugin_items", "plugin_kinds"); err != nil {
+		return err
+	}
 	_, err := tx.ExecContext(ctx, migration15PostgresDDL)
 	return err
 }
@@ -637,6 +640,9 @@ func applyMigration16SQLite(ctx context.Context, tx *sql.Tx) error {
 }
 
 func applyMigration16Postgres(ctx context.Context, tx *sql.Tx) error {
+	if err := analyzePostgresBackfill(ctx, tx, "plugin_items", "plugin_kinds"); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, migration16PostgresDDL); err != nil {
 		return err
 	}
@@ -692,7 +698,7 @@ const parentTallyRepairBatch = 256
 // rebuild deletes and re-aggregates the whole library in one transaction
 // (3.5-5 s on the lab's 57k-item music library). The caller holds the
 // kind lock, so the kind's own writers cannot interleave.
-func (s *Service) repairKindParentTallyLocked(ctx context.Context, pluginID, kindKey string, fallbackLibID core.LibraryID, decl plugins.MediaKindMeta) error {
+func (s *Service) repairKindParentTallyLocked(ctx context.Context, pluginID, kindKey string, fallbackLibID core.LibraryID, decl plugins.MediaKindMeta, versions ...kindReindexVersion) error {
 	type itemRow struct {
 		ref, parent, level string
 	}
@@ -846,6 +852,12 @@ func (s *Service) repairKindParentTallyLocked(ctx context.Context, pluginID, kin
 			tx, err := s.db.BeginTx(ctx, nil)
 			if err != nil {
 				return err
+			}
+			if len(versions) > 0 {
+				if err := versions[0].check(ctx, tx, store.DialectOf(s.db) == store.Postgres, pluginID, kindKey, fallbackLibID); err != nil {
+					_ = tx.Rollback()
+					return err
+				}
 			}
 			for _, o := range ops[start:end] {
 				if o.delete {

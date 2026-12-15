@@ -2,6 +2,7 @@ package cardigann
 
 import (
 	"errors"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -43,10 +44,25 @@ done:
 
 var errDate = errors.New("unrecognised date")
 
-// goLayoutHint reports whether a layout is written in Go reference-time
-// notation (which always contains digits) rather than .NET notation.
+// Go reference-time tokens contain digits. Ignore digits in .NET literals.
 func goLayoutHint(layout string) bool {
-	return strings.ContainsAny(layout, "0123456789")
+	var quote byte
+	for i := 0; i < len(layout); i++ {
+		c := layout[i]
+		switch {
+		case c == '\\':
+			i++
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c >= '0' && c <= '9':
+			return true
+		}
+	}
+	return false
 }
 
 // dotnetLayout translates a .NET custom date format ("yyyy-MM-dd HH:mm")
@@ -124,8 +140,10 @@ func dotnetLayout(f string) string {
 			} else {
 				b.WriteString("5")
 			}
-		case 'f', 'F':
+		case 'f':
 			b.WriteString(strings.Repeat("0", n))
+		case 'F':
+			b.WriteString(strings.Repeat("9", n))
 		case 't':
 			b.WriteString("PM")
 		case 'z':
@@ -194,12 +212,29 @@ func timeAgo(s string, now time.Time) (time.Time, bool) {
 		case "a", "an", "one":
 			n = 1
 		default:
-			n, _ = strconv.ParseFloat(strings.ReplaceAll(m[1], ",", "."), 64)
+			var err error
+			n, err = strconv.ParseFloat(strings.ReplaceAll(m[1], ",", "."), 64)
+			if err != nil {
+				return time.Time{}, false
+			}
 		}
 		u := m[2]
 		switch {
-		case strings.HasPrefix(u, "mo"):
-			t = t.AddDate(0, -int(n), 0)
+		case strings.HasPrefix(u, "mo"), strings.HasPrefix(u, "y"):
+			if strings.HasPrefix(u, "y") {
+				n *= 12
+			}
+			// Dates emitted by the filters have four-digit years.
+			if n > 12*10_000 {
+				return time.Time{}, false
+			}
+			months, fraction := math.Modf(n)
+			anchor := monthsBefore(t, int(months))
+			if fraction != 0 {
+				previous := monthsBefore(t, int(months)+1)
+				anchor = anchor.Add(-time.Duration(fraction * float64(anchor.Sub(previous))))
+			}
+			t = anchor
 		case strings.HasPrefix(u, "s"):
 			t = t.Add(-time.Duration(n * float64(time.Second)))
 		case strings.HasPrefix(u, "m"):
@@ -210,11 +245,20 @@ func timeAgo(s string, now time.Time) (time.Time, bool) {
 			t = t.Add(-time.Duration(n * 24 * float64(time.Hour)))
 		case strings.HasPrefix(u, "w"):
 			t = t.Add(-time.Duration(n * 7 * 24 * float64(time.Hour)))
-		case strings.HasPrefix(u, "y"):
-			t = t.AddDate(-int(n), 0, 0)
 		}
 	}
 	return t, true
+}
+
+// monthsBefore keeps the clock time and clamps the day to the target month.
+func monthsBefore(t time.Time, months int) time.Time {
+	if months == 0 {
+		return t
+	}
+	year, month, day := t.Date()
+	target := month - time.Month(months)
+	lastDay := time.Date(year, target+1, 0, 12, 0, 0, 0, time.UTC).Day()
+	return time.Date(year, target, min(day, lastDay), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
 }
 
 var commonLayouts = []string{

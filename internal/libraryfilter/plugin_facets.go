@@ -104,6 +104,11 @@ func ParseDateYearBucket(id string) (int64, int64, bool) {
 	return start, end, true
 }
 
+// DateBucketSQL matches an inclusive UTC date bucket and excludes missing dates.
+func DateBucketSQL(column string, lo, hi int64) (string, []any) {
+	return "(" + column + " <> 0 AND " + column + " BETWEEN ? AND ?)", []any{lo, hi}
+}
+
 // IntRange describes a one- or two-sided integer range with inclusive or
 // exclusive bounds.
 type IntRange struct {
@@ -417,8 +422,9 @@ func AppendPluginFacetClauses(where *strings.Builder, args *[]any, facets map[st
 			var dargs []any
 			for _, value := range cleanVals {
 				if lo, hi, ok := ParseDateDecadeBucket(value); ok {
-					disjuncts = append(disjuncts, `f.v_int BETWEEN ? AND ?`)
-					dargs = append(dargs, lo, hi)
+					q, bounds := DateBucketSQL("f.v_int", lo, hi)
+					disjuncts = append(disjuncts, q)
+					dargs = append(dargs, bounds...)
 				}
 			}
 			if len(disjuncts) == 0 {
@@ -444,8 +450,9 @@ func AppendPluginFacetClauses(where *strings.Builder, args *[]any, facets map[st
 			for _, value := range cleanVals {
 				if key == "released" {
 					if lo, hi, ok := ParseDateYearBucket(value); ok {
-						disjuncts = append(disjuncts, `i.released BETWEEN ? AND ?`)
-						dargs = append(dargs, lo, hi)
+						q, bounds := DateBucketSQL("i.released", lo, hi)
+						disjuncts = append(disjuncts, q)
+						dargs = append(dargs, bounds...)
 						continue
 					}
 				}
@@ -561,8 +568,9 @@ func appendIntFieldClause(where *strings.Builder, args *[]any, key, ftype string
 		}
 		if ftype == "date" {
 			if lo, hi, ok := ParseDateYearBucket(v); ok {
-				disjuncts = append(disjuncts, `f.v_int BETWEEN ? AND ?`)
-				dargs = append(dargs, lo, hi)
+				q, bounds := DateBucketSQL("f.v_int", lo, hi)
+				disjuncts = append(disjuncts, q)
+				dargs = append(dargs, bounds...)
 				continue
 			}
 		}

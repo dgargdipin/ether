@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"log/slog"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/sharefilter"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
@@ -191,6 +193,10 @@ CREATE INDEX catalog_credits_person_kind ON catalog_credits(person_tmdb, kind, k
 	// to bare certificates (for example {"GB":"12A","US":"PG-13"}) so
 	// viewer-localized surfaces can pick the viewer's preferred region.
 	store.Register("catalog", 65, `ALTER TABLE catalog_titles ADD COLUMN certifications TEXT NOT NULL DEFAULT '';`)
+	store.Register("catalog", 94, `
+ALTER TABLE catalog_titles ADD COLUMN summary_language TEXT NOT NULL DEFAULT '';
+ALTER TABLE catalog_titles ADD COLUMN tagline_language TEXT NOT NULL DEFAULT '';
+`)
 }
 
 // dropUnkeyableEpisodes removes mirrored seasons and episodes whose numbers
@@ -237,6 +243,12 @@ type tmdbRef struct{ client TMDB }
 
 // Catalog implements core.Catalog.
 type Catalog struct {
+	localMediaNodeID      string
+	ownerCollectionLabels bool
+	libraryMembership     libraryMembershipCache
+	playbackPins          atomic.Pointer[func(core.RatingKey) bool]
+	pinVisibility         atomic.Pointer[pinVisibility]
+	pinGen                atomic.Uint64
 	catalogueSourceLoader func(context.Context, []string) error
 	consoleEvidencePolicy atomic.Pointer[func() string]
 	consoleGatePolicies   atomic.Pointer[func() (string, string)]
@@ -251,6 +263,8 @@ type Catalog struct {
 	listSummaries  map[core.RatingKey]listSummary
 	remoteSearches remoteSearchCache // search_remote_cache.go
 	posters        posterResolver    // posters.go
+
+	episodeGroupMappingLoader atomic.Pointer[metadataGroupMappingLoader]
 
 	startupContext           context.Context
 	metadataSources          *core.MetadataSources
@@ -268,7 +282,10 @@ type Catalog struct {
 	ownerIncludes            ownerIncludeCache
 	visibility               *libraryfilter.Filter // every rule: browsing and discovery
 	searchVis                *libraryfilter.Filter // rules scoped everywhere: explicit search
+	pgSearchReady            atomic.Bool
 	db                       *sql.DB
+	metadataReadDB           *sql.DB
+	catalogueReadDB          *sql.DB
 	remote                   atomic.Pointer[tmdbRef]
 	configUpdateMu           sync.Mutex // serializes transitions without blocking config readers
 	cfgMu                    sync.RWMutex
@@ -303,6 +320,7 @@ type Catalog struct {
 	trendFlights flight.Group[string, trendSnapshot]
 	listMu       sync.Mutex
 	listCache    map[string]listEntry
+	similarCache map[core.RatingKey]listEntry
 
 	syncing      atomic.Bool
 	backgroundMu sync.Mutex
@@ -343,7 +361,9 @@ type Catalog struct {
 	posterPrefetch func(context.Context, []core.Title)
 
 	// High-speed in-memory read caches, invalidated atomically on writes.
-	writeGen atomic.Uint64
+	writeGen         atomic.Uint64
+	plannerStatsWake chan struct{}
+	plannerStatsRows atomic.Uint64
 	// frozenMinute drops the wall-clock minute from cache keys
 	// (FreezeCacheMinute).
 	frozenMinute atomic.Bool
@@ -354,15 +374,17 @@ type Catalog struct {
 	// that read them (queryListRows), so the page's image signer, which
 	// reads the same titles right after, does not read them again; and the
 	// rows an image grant read (ArtworkRows), for the image reads after it.
-	exportCache  map[exportCacheKey]cachedStoredTitle
-	countCache   map[string]cachedCount
-	countReads   flight.Group[browseCountRead, int]
-	facetReads   flight.Group[browseCountRead, []core.FacetValue]
-	browseCache  map[string]cachedBrowse
-	episodeWalks *lru.Cache[episodeWalkKey, episodeWalkCursor] // guarded by cacheMu
-	grandCache   map[core.RatingKey]cachedBrowse
-	facetCache   map[string]cachedFacet
-	statsCache   cachedStats
+	exportCache    map[exportCacheKey]cachedStoredTitle
+	countCache     map[string]cachedCount
+	countReads     flight.Group[browseCountRead, int]
+	facetReads     flight.Group[browseCountRead, []core.FacetValue]
+	browseCache    *lru.Cache[string, cachedBrowse]
+	airedCache     *lru.Cache[airedCacheKey, airedShowSnapshot]
+	browseShuffles map[string]browseShuffle
+	episodeWalks   *lru.Cache[episodeWalkKey, episodeWalkCursor] // guarded by cacheMu
+	grandCache     map[core.RatingKey]cachedBrowse
+	facetCache     map[string]cachedFacet
+	statsCache     cachedStats
 
 	personMu       sync.Mutex
 	personHydrated map[int64]time.Time
@@ -386,15 +408,17 @@ type Catalog struct {
 	rankReady atomic.Bool
 	// titleIndexesSwapped is set once popularity left the title indexes
 	// (titleidx.go).
-	titleIndexesSwapped atomic.Bool
-	onStatusChange      func(progressOnly bool)
-	onSyncEvent         func(SyncEvent)
-	onTitlesAdded       func([]core.Title)
-	onMetadataError     func(MetadataErrorEvent)
+	titleIndexesSwapped     atomic.Bool
+	unicodeFoldIndexesReady atomic.Bool
+	onStatusChange          func(progressOnly bool)
+	onSyncEvent             func(SyncEvent)
+	onTitlesAdded           func([]core.Title)
+	onMetadataError         func(MetadataErrorEvent)
 }
 
 // SyncEvent describes a catalogue sync lifecycle transition.
 type SyncEvent struct {
+	AttemptID  string
 	Phase      string // "started", "completed", "failed"
 	Trigger    string // "scheduled", "manual", "startup"
 	Added      int
@@ -431,7 +455,7 @@ func WithOnMetadataError(fn func(MetadataErrorEvent)) Option {
 
 // SaferRatingSQL is the optional Plex overlay predicate for viewer limits.
 type SaferRatingSQL interface {
-	HideExceeding(keyColumn string) string
+	HideExceeding(keyColumn string, maxRank int) (string, []any)
 }
 
 func WithSaferRatingSQL(f SaferRatingSQL) Option {
@@ -485,6 +509,27 @@ type listEntry struct {
 // Option customises a Catalog.
 type Option func(*Catalog)
 
+// WithMetadataReader gives stored metadata reads their own connection pool.
+func WithMetadataReader(db *sql.DB) Option {
+	return func(c *Catalog) { c.metadataReadDB = db }
+}
+
+// WithCatalogueReader reserves connections for live browse while background
+// model and catalogue workers read through the ordinary pools.
+func WithCatalogueReader(db *sql.DB) Option {
+	return func(c *Catalog) { c.catalogueReadDB = db }
+}
+
+func (c *Catalog) metadataReader(ctx context.Context) *sql.DB {
+	if c.catalogueReadDB != nil && store.CatalogueRead(ctx) {
+		return c.catalogueReadDB
+	}
+	if _, bounded := ctx.Deadline(); c.metadataReadDB != nil && bounded && noReadWait(ctx) {
+		return c.metadataReadDB
+	}
+	return store.CatalogueReader(ctx, c.db)
+}
+
 // LibraryPolicies holds the canonical Movies (id=1) and TV Shows (id=2)
 // visibility rules and defaults.
 type LibraryPolicies struct {
@@ -531,6 +576,7 @@ func (c *Catalog) SetLibraryPolicies(p LibraryPolicies) error {
 	}
 	c.listMu.Lock()
 	c.listCache = map[string]listEntry{}
+	c.similarCache = nil
 	c.listMu.Unlock()
 	return nil
 }
@@ -538,6 +584,11 @@ func (c *Catalog) SetLibraryPolicies(p LibraryPolicies) error {
 // WithStartupContext carries cancellation and upgrade progress into constructor backfills.
 func WithStartupContext(ctx context.Context) Option {
 	return func(c *Catalog) { c.startupContext = ctx }
+}
+
+// WithLocalMediaNode scopes playable local resolutions to this cluster node.
+func WithLocalMediaNode(nodeID string) Option {
+	return func(c *Catalog) { c.localMediaNodeID = nodeID }
 }
 
 func WithNow(fn func() time.Time) Option {
@@ -601,11 +652,11 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	if stale <= 0 {
 		stale = 24 * time.Hour
 	}
-	c := &Catalog{db: db, cfg: cfg, cfgVersion: &configVersion{}, log: log, hydrateSlots: make(chan struct{}, hydrateLimit),
+	c := &Catalog{db: db, cfg: cfg, cfgVersion: &configVersion{}, log: log, hydrateSlots: make(chan struct{}, hydrateLimit), plannerStatsWake: make(chan struct{}, 1),
 		staleAfter: stale, listTTL: 15 * time.Minute, yearGap: 100 * time.Millisecond, yearAhead: make(chan core.RatingKey, 256),
 		genres: map[string]map[int]string{}, listCache: map[string]listEntry{},
 		titleCache: map[core.RatingKey]cachedStoredTitle{}, countCache: map[string]cachedCount{},
-		browseCache: map[string]cachedBrowse{}, grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
+		browseCache: newBrowseCache(), airedCache: newAiredCache(), grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
 		episodeWalks:   lru.New(lru.Options[episodeWalkKey, episodeWalkCursor]{MaxEntries: 512}),
 		personHydrated: map[int64]time.Time{}, listMirrored: map[string]time.Time{}}
 	c.setNow(time.Now)
@@ -634,10 +685,23 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ownerCollectionLabels, err := sharefilter.OwnerCollectionsAvailable(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	c.ownerCollectionLabels = ownerCollectionLabels
 	c.loadRankReady(ctx)
 	c.loadTitleIndexState(ctx)
 	c.ftsFold = ftsFoldAvailable(ctx, db)
 	c.personFold = personFoldAvailable(ctx, db)
+	if store.DialectOf(db) == store.Postgres {
+		ready := true
+		for _, index := range postgresSearchIndexes {
+			valid, err := store.PostgresIndexValid(ctx, db, index.name)
+			ready = ready && err == nil && valid
+		}
+		c.pgSearchReady.Store(ready)
+	}
 	c.startupContext = nil
 	return c, nil
 }
@@ -654,12 +718,19 @@ func (c *Catalog) UpdateConfig(cfg config.Catalog) {
 	c.configUpdateMu.Lock()
 	defer c.configUpdateMu.Unlock()
 	c.cfgMu.Lock()
+	unchanged := reflect.DeepEqual(c.cfg, cfg)
 	c.cfg = cfg
-	c.cfgVersion = &configVersion{}
-	c.writeGen.Add(1)
+	if !unchanged {
+		c.cfgVersion = &configVersion{}
+		c.writeGen.Add(1)
+	}
 	c.cfgMu.Unlock()
+	if unchanged {
+		return
+	}
 	c.listMu.Lock()
 	c.listCache = map[string]listEntry{}
+	c.similarCache = nil
 	c.listMu.Unlock()
 }
 

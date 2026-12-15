@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -43,6 +44,11 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 		libraryReq := req
 		libraryReq.Exclude = nil
 		library, _, _, _ = s.libraryCandidates(ctx, libraryReq, search, profile, "", nil, true)
+		viewerCtx := ctx
+		if req.User != nil {
+			viewerCtx = core.WithCatalogViewer(ctx, req.User)
+		}
+		library = append(library, s.localFilesFor(viewerCtx, search)...)
 	}
 
 	results := [][]core.Release{primary.Alternates, library, cached}
@@ -58,7 +64,7 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 					return
 				}
 				if r.ID == "" || seen[r.ID] || slices.Contains(req.Exclude, r.ID) ||
-					(betterOnly && r.Info.Edition != primary.Release.Info.Edition) ||
+					!core.SameReleaseCut(r.Info, primary.Release.Info) ||
 					(include != nil && !include(r)) {
 					continue
 				}
@@ -87,7 +93,9 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 		add(hd)
 	}
 	add(nil)
-	mode := s.resolverCfg().PreferDirectVersions
+	cfg := s.resolverCfg()
+	mode := cfg.PreferDirectVersions
+	usenetFirst := strings.EqualFold(strings.TrimSpace(cfg.SourcePreference), PreferUsenet)
 	rankCtx := core.WithLocalResponse(ctx)
 	if betterOnly && mode == "only" {
 		// Keep the encode-only cached winner as a comparison baseline.
@@ -104,7 +112,7 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 	baseline := candidate{langOK: true}
 	var found bool
 	for _, c := range ranked {
-		if releaseparse.IsStereo(c.rel.Info.Stereo3D) {
+		if releaseparse.IsStereo(c.rel.Info.Stereo3D) && !preferredStereo(c, profile, req.Client) {
 			continue
 		}
 		if c.rel.ID == primary.Release.ID {
@@ -117,7 +125,11 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 	}
 	var alternates []candidate
 	for _, c := range ranked {
-		if releaseparse.IsStereo(c.rel.Info.Stereo3D) {
+		if releaseparse.IsStereo(c.rel.Info.Stereo3D) && !preferredStereo(c, profile, req.Client) {
+			continue
+		}
+		if usenetFirst && c.rel.Protocol != core.ProtocolUsenet &&
+			(cfg.SourceAlwaysFirst || primary.Release.Protocol == core.ProtocolUsenet) {
 			continue
 		}
 		if c.rel.ID == primary.Release.ID {
@@ -126,7 +138,7 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 			}
 			continue
 		}
-		if betterOnly && c.trackPreference <= baseline.trackPreference && c.bandwidth <= baseline.bandwidth {
+		if betterOnly && !(c.preferredStereo && !baseline.preferredStereo) && c.trackPreference <= baseline.trackPreference && c.bandwidth <= baseline.bandwidth {
 			caps := req.Client
 			hd := c.rel.Info.Height >= 720 && c.rel.Info.Height <= 1080 && baseline.rel.Info.Height > 1080
 			compact := hd && caps.MaxBitrateKbps > 0 && caps.MaxBitrateKbps <= 12000 && !caps.DefaultRemoteBitrate

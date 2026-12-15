@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 )
 
 func (i *instance) posterFor(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey) frontend.Image {
@@ -51,19 +52,17 @@ func (i *instance) serveImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	etag := dlnaETag(image)
+	kitimages.SetSandboxHeaders(w.Header())
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
 	if r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	data, contentType, err := i.host.Artwork.Read(ctx, frontend.ArtworkRequest{Viewer: viewer, Device: device, Item: item}, image, frontend.ArtworkTransform{})
-	if err != nil || len(data) == 0 {
+	data, contentType, err := i.host.Artwork.Read(ctx, frontend.ArtworkRequest{Viewer: viewer, Device: device, Item: item}, image, frontend.ArtworkTransform{Format: "jpeg"})
+	if err != nil || len(data) == 0 || contentType != "image/jpeg" {
 		http.NotFound(w, r)
 		return
-	}
-	if contentType == "" {
-		contentType = "image/jpeg"
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
@@ -77,6 +76,6 @@ func dlnaETag(image frontend.Image) string {
 	if identity == "" {
 		identity = image.Path
 	}
-	sum := sha256.Sum256([]byte(identity))
+	sum := sha256.Sum256([]byte("jpeg-v1:" + identity))
 	return `"` + hex.EncodeToString(sum[:16]) + `"`
 }

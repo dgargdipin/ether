@@ -40,6 +40,25 @@ func TestAiredShowEpisodes(t *testing.T) {
 		t.Fatalf("unexpected episodes for missing show: %v", gotEarly[core.ShowKey(999999)])
 	}
 
+	// Bad Monkey case: one server has every aired regular episode before
+	// S02E02 airs. Another server holding S02E02 cannot complete that copy.
+	copies := make(map[core.RatingKey]map[int64]core.StepAsideShowCopy)
+	for _, ep := range wantEarly[1:] {
+		core.AddStepAsideEpisode(copies, 1, showKey, ep)
+	}
+	newEpisode := core.EpisodeKey(700, 2, 2)
+	core.AddStepAsideEpisode(copies, 2, showKey, newEpisode)
+	held := core.StepAsideHeld{Rev: 1, Shows: []core.RatingKey{showKey}, ShowCopies: copies}
+	var index core.StepAsideTVIndex
+	checkHidden := func(want bool) {
+		t.Helper()
+		hidden, err := index.Refresh(ctx, cat, held, clock.now().Unix())
+		if _, got := hidden[showKey]; err != nil || got != want {
+			t.Fatalf("hidden = %v, want %v (error %v)", got, want, err)
+		}
+	}
+	checkHidden(true)
+
 	// Advancing past S02E02's 2026-03-10 air date includes S02E02 without network
 	// calls, while undated S02E03 remains excluded.
 	clock.set(time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC))
@@ -58,4 +77,13 @@ func TestAiredShowEpisodes(t *testing.T) {
 	if !reflect.DeepEqual(gotLate[showKey], wantLate) {
 		t.Fatalf("2026-03-15 AiredShowEpisodes(%v) = %v, want %v", showKey, gotLate[showKey], wantLate)
 	}
+	checkHidden(false)
+	copies = make(map[core.RatingKey]map[int64]core.StepAsideShowCopy)
+	for _, ep := range wantLate[1:] {
+		core.AddStepAsideEpisode(copies, 1, showKey, ep)
+	}
+	held.Rev++
+	held.ShowCopies = copies
+	checkHidden(true)
+
 }

@@ -27,6 +27,7 @@ const (
 	Playlist
 	Channel
 	Programme
+	PlaylistEntry
 )
 
 // PersonalViewBit marks a view id that belongs to one viewer's home row
@@ -39,7 +40,7 @@ func PersonalView(id int64) bool { return id > 0 && id&PersonalViewBit != 0 }
 
 var ErrInvalid = errors.New("invalid identifier")
 
-func validKind(k Kind) bool { return k >= Item && k <= Programme }
+func validKind(k Kind) bool { return k >= Item && k <= PlaylistEntry }
 
 // GUID encodes a signed identifier in a kind-specific 128-bit namespace.
 func GUID(kind Kind, id int64) (string, error) {

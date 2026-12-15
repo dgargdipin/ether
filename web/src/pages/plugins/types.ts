@@ -7,7 +7,7 @@ import type { Viewer } from "../../lib/contract";
 import { textOf, type Descriptor } from "../../lib/extend";
 import type { HealthLevel } from "../../lib/health";
 import { humanizeKey, isPlainObject } from "../../lib/format";
-import type { FieldDef, FieldGroup } from "../settings/SchemaForm";
+import type { FieldDef, FieldGroup, FieldVisibility } from "../settings/SchemaForm";
 
 export interface PluginSummary {
   id: string;
@@ -223,7 +223,9 @@ export interface PluginManifest {
       mediaKinds?: { key: string; label: string; library: { name: string } }[];
       liveFeeds?: LiveFeedContribution[];
       screens?: ScreenContribution[];
-      setup?: { steps: { key: string; label: string; required: boolean }[] };
+      setup?: import("../libraries/api").SetupCopy & {
+        steps: import("../libraries/api").SetupStepSpec[];
+      };
       events?: { subscribe?: string[] };
       pages?: { key: string; label: string; route: string }[];
       slots?: { slot: string; key: string; label: string; route: string }[];
@@ -300,6 +302,7 @@ export interface PluginDetail extends PluginSummary {
 }
 
 export interface InstallPreview {
+  reviewFingerprint?: string;
   durableQuota?: DurableQuota;
   runtimeLimits?: RuntimeLimits;
   listItems?: ListItemsGrant;
@@ -784,7 +787,7 @@ export function buildPlacements(
         href = "/collections/new";
         break;
       case "rowSource":
-        area = t("Home screens");
+        area = t("Home Screens");
         href = "/recommendations";
         break;
       case "liveTVSource":
@@ -901,7 +904,7 @@ interface RawFieldOption {
   description?: string;
 }
 
-interface RawField {
+export interface RawField {
   key?: string;
   name?: string;
   id?: string;
@@ -913,6 +916,7 @@ interface RawField {
   description?: string;
   kind?: string;
   type?: string;
+  secret?: boolean;
   placeholder?: string;
   wide?: boolean;
   min?: number;
@@ -926,6 +930,14 @@ interface RawField {
   enum?: string[];
   fields?: RawField[];
   search?: boolean;
+  lines?: number;
+  code?: boolean;
+  columns?: RawField[];
+  addLabel?: string;
+  /** A bool the person can see but not change; it shows its default. */
+  disabled?: boolean;
+  default?: unknown;
+  visibleWhen?: FieldVisibility;
 }
 
 /**
@@ -958,7 +970,7 @@ export function selectFieldsNeedingOptions(schema: Record<string, unknown>): str
   return [...new Set(out)];
 }
 
-function toFieldDef(
+export function toFieldDef(
   raw: RawField,
   dynamicOptions: Record<string, RawFieldOption[]>,
   viewers: Viewer[] | null,
@@ -969,21 +981,20 @@ function toFieldDef(
   const label = raw.label ?? raw.title ?? humanizeKey(key);
   const help = raw.hint ?? raw.help ?? raw.description;
   const kind =
-    (raw.type === "secret" ? "secret" : raw.kind) ??
-    (raw.type === "boolean"
+    (raw.secret || raw.type === "secret" || raw.type === "password" ? "secret" : raw.kind) ??
+    (raw.type === "boolean" || raw.type === "switch"
       ? "bool"
       : raw.type === "number" || raw.type === "integer"
         ? "number"
-        : raw.enum
+        : raw.enum || raw.options?.length
           ? "select"
           : "text");
 
+  const common = { key, label, help, visibleWhen: raw.visibleWhen };
   switch (kind) {
     case "group":
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "group",
         fields: (raw.fields ?? [])
           .map((sub) =>
@@ -997,12 +1008,12 @@ function toFieldDef(
           .filter((x): x is FieldDef => x !== null),
       };
     case "bool":
-      return { key, label, help, kind: "bool" };
+      return raw.disabled === true
+        ? { ...common, kind: "bool", disabled: true, disabledValue: raw.default !== false }
+        : { ...common, kind: "bool" };
     case "number":
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "number",
         min: raw.min,
         max: raw.max,
@@ -1011,37 +1022,29 @@ function toFieldDef(
       };
     case "bytes":
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "bytes",
         unit: raw.unit === "GiB" ? "GiB" : "MiB",
       };
     case "secret":
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "secret",
         placeholder: raw.placeholder,
       };
     case "duration":
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "duration",
         placeholder: raw.placeholder,
       };
     case "readonly":
-      return { key, label, help, kind: "readonly" };
+      return { ...common, kind: "readonly" };
     case "hidden":
-      return { key, label, help, kind: "hidden" };
+      return { ...common, kind: "hidden" };
     case "list":
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "list",
         placeholder: raw.placeholder,
         numeric: raw.numeric,
@@ -1065,18 +1068,14 @@ function toFieldDef(
       if (kind === "orderedList" && baseOpts.length === 0 && !raw.optionsFrom) {
         // An ordered list with no choices to order is a free list of entries.
         return {
-          key,
-          label,
-          help,
+          ...common,
           kind: "list",
           placeholder: raw.placeholder,
           numeric: raw.numeric,
         };
       }
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: kind === "orderedList" ? "orderedList" : "multiSelect",
         options: baseOpts,
         optionsFrom: raw.optionsFrom,
@@ -1095,9 +1094,7 @@ function toFieldDef(
         opts.push({ value: currentValue, label: currentValue });
       }
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "select",
         options: opts,
       };
@@ -1108,9 +1105,7 @@ function toFieldDef(
         label: v.title || v.username,
       }));
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "select",
         options: opts,
         numeric: true,
@@ -1132,9 +1127,7 @@ function toFieldDef(
         opts.push({ value: currentValue, label: currentValue });
       }
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "select",
         search: raw.search,
         placeholder: raw.placeholder,
@@ -1142,20 +1135,35 @@ function toFieldDef(
         numeric: raw.numeric,
       };
     }
+    case "textarea":
+      return {
+        ...common,
+        kind: "textarea",
+        placeholder: raw.placeholder,
+        lines: raw.lines,
+        code: raw.code,
+      };
+    case "color":
+      return { ...common, kind: "color" };
+    case "rows":
+      return {
+        ...common,
+        kind: "rows",
+        addLabel: raw.addLabel,
+        columns: (raw.columns ?? [])
+          .map((col) => toFieldDef(col, dynamicOptions, viewers, undefined))
+          .filter((x): x is FieldDef => x !== null),
+      };
     case "url":
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "text",
         placeholder: raw.placeholder ?? "https://",
         wide: raw.wide ?? true,
       };
     default:
       return {
-        key,
-        label,
-        help,
+        ...common,
         kind: "text",
         placeholder: raw.placeholder,
         wide: raw.wide,

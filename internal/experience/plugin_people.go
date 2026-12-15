@@ -114,7 +114,6 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 	}
 	byID := make(map[int64]*aggPerson)
 	var titles []core.Title
-	seenTitle := make(map[core.RatingKey]bool)
 
 	for _, lib := range libs {
 		matches, err := ppl.SearchPeople(ctx, lib, query, subQ, personCap, titleCap)
@@ -147,8 +146,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 						ap.vis = merged
 					}
 				})
-				if matched && !seenTitle[t.Key] {
-					seenTitle[t.Key] = true
+				if matched {
 					// A full-name match ranks the person's titles like a
 					// catalogue person match: right after exact titles.
 					floor := pluginPeopleTitleSearchScore
@@ -164,6 +162,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 		}
 	}
 
+	titles = mergeRankedSearchTitles(titles)
 	if len(byID) == 0 {
 		return nil, titles, nil
 	}

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -44,9 +45,10 @@ func formatLanguages(rel core.Release, t *core.Title) []string {
 		}
 	}
 	if len(langs) == 1 && langs[0] == "german" {
-		if ok, _ := germanDualRe.MatchString(rel.Name); ok {
+		name := strings.ReplaceAll(rel.Name, "_", ".")
+		if ok, _ := germanDualRe.MatchString(name); ok {
 			langs = append(langs, originalToken)
-		} else if ok, _ := germanMultiRe.MatchString(rel.Name); ok {
+		} else if ok, _ := germanMultiRe.MatchString(name); ok {
 			langs = append(langs, originalToken, "english")
 		}
 	}

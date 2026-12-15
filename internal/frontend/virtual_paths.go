@@ -19,7 +19,7 @@ type VirtualPaths interface {
 
 // CachedVirtualPaths resolves only from an existing authorized index. It must
 // not walk the library or schedule index work on a list request. A cold index
-// returns no paths, allowing the protocol's bounded file-label fallback.
+// returns no paths, allowing the protocol to offer its item-specific stream.
 type CachedVirtualPaths interface {
 	CachedPaths(context.Context, *Viewer, Device, []RatingKey) (map[RatingKey]string, error)
 }

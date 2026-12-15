@@ -103,9 +103,11 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 		return authEntry{at: now, disabled: true}
 	}
 	e := authEntry{
+		playbackMode:  src.PlaybackMode,
 		name:          src.Name,
 		playlistHost:  providerHost(src.PlaylistURL),
 		origin:        sourceOrigin(src),
+		guideOrigin:   urlOrigin(src.GuideURL),
 		auth:          src.Auth,
 		at:            now,
 		perHour:       max(src.TunesPerHour, 0),
@@ -594,10 +596,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 			}
 			perChannel := make(map[int][]Programme, len(iptvChannels))
 			fromMS := from.UnixMilli()
-			untilMS := until.UnixMilli()
-			if until.UnixNano()%int64(time.Millisecond) != 0 && until.UnixNano() > 0 {
-				untilMS++
-			}
+			untilMS := ceilMillis(until)
 			rawDelivered := 0
 			for start := 0; start < len(readyKeys); start += guideBatch {
 				end := min(start+guideBatch, len(readyKeys))

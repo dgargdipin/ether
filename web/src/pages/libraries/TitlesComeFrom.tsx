@@ -1,3 +1,4 @@
+import { ArrReleasePolicy } from "./ArrReleasePolicy";
 import { LibraryListSourceFields, libraryListSourceID } from "./LibraryListSource";
 import { isSourceComplete } from "../../lib/rules";
 import type { Source } from "../../lib/contract";
@@ -16,6 +17,7 @@ import { Drawer } from "../../components/Drawer";
 import { SettingsRow } from "../../components/SettingsRow";
 import { ErrorPanel } from "../../components/feedback";
 import { t } from "../../i18n";
+import { formatNumber } from "../../lib/format";
 import { errorMessage } from "../../lib/api";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { librariesApi, type Library } from "./api";
@@ -52,10 +54,9 @@ export function TitlesComeFrom({
   const arr = ids.some((id) => id.startsWith("arr:"));
   const arrSource = arr ? attached[0] : undefined;
   const refreshable = arrSource || attached.some((source) => source.parameters);
-  const arrPending = attached.some(
-    (source) => (source.group === "arr" || source.parameters) && source.health === "unknown",
-  );
-  useInterval(() => void registry.reload(), arrPending ? 3000 : null);
+  const arrRunning = arrSource?.health === "loading";
+  const listPending = attached.some((source) => source.parameters && source.health === "unknown");
+  useInterval(() => void registry.reload(), arrRunning || listPending ? 3000 : arr ? 15000 : null);
   const sync = async () => {
     setSyncing(true);
     try {
@@ -93,19 +94,41 @@ export function TitlesComeFrom({
     <>
       <SettingsSection title={t("Titles come from")}>
         <SettingsRow
+          setting="library-catalogue-sources"
           title={t("Catalogue sources")}
           description={
-            library.source === "builtin"
-              ? attached[0]
-                ? t("Always {source}.", { source: sourceLabel(attached[0]) })
-                : undefined
-              : library.source === "plugin" && !pluginCatalogue
-                ? t("Comes from the {plugin} plugin.", {
-                    plugin: attached[0]?.owner ?? library.pluginName ?? t("Plugin"),
-                  })
-                : arr
-                  ? undefined
-                  : t("Choose sources for this library.")
+            library.source === "builtin" ? (
+              attached[0] ? (
+                t("Always {source}.", { source: sourceLabel(attached[0]) })
+              ) : undefined
+            ) : library.source === "plugin" && !pluginCatalogue ? (
+              t("Comes from the {plugin} plugin.", {
+                plugin: attached[0]?.owner ?? library.pluginName ?? t("Plugin"),
+              })
+            ) : arr ? (
+              <ArrReleasePolicy
+                kind={mediaType === "show" ? "sonarr" : "radarr"}
+                status={
+                  arrRunning
+                    ? arrSource?.listed
+                      ? t("Syncing… Added {count} of {total}", {
+                          count: formatNumber(arrSource.itemCount ?? 0, 0),
+                          total: formatNumber(arrSource.listed, 0),
+                        })
+                      : t("Syncing…")
+                    : arrSource?.health === "ok"
+                      ? arrSource.listed
+                        ? t("Sync complete. Added {count} of {total}", {
+                            count: formatNumber(arrSource.itemCount ?? 0, 0),
+                            total: formatNumber(arrSource.listed, 0),
+                          })
+                        : t("Sync complete")
+                      : undefined
+                }
+              />
+            ) : (
+              t("Choose sources for this library.")
+            )
           }
           control={
             <div className="flex flex-wrap items-center justify-end gap-2">
@@ -118,8 +141,13 @@ export function TitlesComeFrom({
                 );
               })}
               {refreshable ? (
-                <Button size="sm" variant="outline" disabled={syncing} onClick={() => void sync()}>
-                  {syncing ? t("Syncing…") : t("Sync now")}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={syncing || arrRunning}
+                  onClick={() => void sync()}
+                >
+                  {syncing || arrRunning ? t("Syncing…") : t("Sync now")}
                 </Button>
               ) : null}
               {!arr &&
@@ -147,7 +175,11 @@ export function TitlesComeFrom({
             {failedAttached.map((source) => (
               <p key={source.id}>
                 {sourceLabel(source)}:{" "}
-                {source.id === "tvdb" ? tvdbSourceError(source.lastError) : source.lastError}
+                {source.id === "tvdb"
+                  ? tvdbSourceError(source.lastError)
+                  : source.group === "arr"
+                    ? `${t("Sync failed")} — ${source.lastError === "Could not save changes" ? t("Could not save changes") : source.lastError}`
+                    : source.lastError}
               </p>
             ))}
           </div>

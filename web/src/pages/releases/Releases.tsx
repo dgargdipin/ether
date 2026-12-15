@@ -1,12 +1,13 @@
+import { useSearchParams } from "react-router-dom";
 import { WhoGetsWhat } from "./WhoGetsWhat";
 import { localized, t } from "../../i18n";
 import { ConfigSection } from "../../components/ConfigSection";
-import { DomainPage, useRouteTab } from "../../components/layout";
+import { DomainPage, SubtabNav, useRouteTab } from "../../components/layout";
 import { RELEASE_SEARCH } from "../settings/schema";
 import { StartSpeed } from "../playback/StartSpeed";
-import { BlocklistTab } from "./Blocklist";
+import { BlocklistSettings, BlocklistTab } from "./Blocklist";
 import { HistoryTab } from "./History";
-import { PinnedTab } from "./Pinned";
+import { PinnedSettings, PinnedTab } from "./Pinned";
 import { QualityTab } from "./Quality";
 import { RulesTab } from "./Rules";
 import { SourceOverrides } from "./SourceOverrides";
@@ -28,6 +29,8 @@ const TABS = localized(
 /** Which release Ether picks for each play, and why. */
 export default function Releases() {
   const tab = useRouteTab(TABS);
+  const [params, setParams] = useSearchParams();
+  const settings = params.get("section") === "settings";
   return (
     <DomainPage title={t("Releases")} base="/releases" tabs={TABS} active={tab}>
       {tab === "check" ? <WhoGetsWhat /> : null}
@@ -44,8 +47,29 @@ export default function Releases() {
           />
         </>
       ) : null}
-      {tab === "blocklist" ? <BlocklistTab /> : null}
-      {tab === "pinned" ? <PinnedTab /> : null}
+      {tab === "blocklist" || tab === "pinned" ? (
+        <SubtabNav
+          ariaLabel={tab === "blocklist" ? t("Blocklist") : t("Pinned")}
+          active={settings ? "settings" : "list"}
+          onSelect={(key) => {
+            const next = new URLSearchParams(params);
+            if (key === "settings") next.set("section", "settings");
+            else next.delete("section");
+            setParams(next);
+          }}
+          tabs={[
+            { key: "settings", label: t("Settings") },
+            {
+              key: "list",
+              label: tab === "blocklist" ? t("Blocked releases") : t("Pinned releases"),
+            },
+          ]}
+        />
+      ) : null}
+      {tab === "blocklist" ? <BlocklistSettings hidden={!settings} /> : null}
+      {tab === "blocklist" && !settings ? <BlocklistTab /> : null}
+      {tab === "pinned" ? <PinnedSettings hidden={!settings} /> : null}
+      {tab === "pinned" && !settings ? <PinnedTab /> : null}
       {tab === "source-overrides" ? <SourceOverrides /> : null}
       {tab === "history" ? <HistoryTab /> : null}
     </DomainPage>

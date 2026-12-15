@@ -15,7 +15,7 @@ type settingsSnapshot struct {
 type pageSnapshotKey struct{ service *Service }
 type pageSnapshot struct {
 	provider string
-	checked  map[core.RatingKey]bool
+	checked  map[core.RatingKey]sourceFingerprint
 	badges   map[core.RatingKey][]Badge
 }
 
@@ -46,15 +46,28 @@ func (s *Service) WithPage(ctx context.Context, titles []core.Title) context.Con
 		hasPrev = false
 	}
 	var missing []core.Title
-	seen := make(map[core.RatingKey]bool, len(titles))
+	positions := make(map[core.RatingKey]int, len(titles))
 	for i := range titles {
-		k := titles[i].Key
-		if k == 0 || seen[k] || (hasPrev && prev.checked[k]) {
+		title := &titles[i]
+		k := title.Key
+		if k == 0 {
 			continue
 		}
-		seen[k] = true
-		missing = append(missing, titles[i])
+		if pos, seen := positions[k]; seen {
+			missing[pos] = *title
+			continue
+		}
+		positions[k] = len(missing)
+		missing = append(missing, *title)
 	}
+	toRead := missing[:0]
+	for _, title := range missing {
+		source, checked := prev.checked[title.Key]
+		if !hasPrev || !checked || source != sourceOf(&title) {
+			toRead = append(toRead, title)
+		}
+	}
+	missing = toRead
 	if len(missing) == 0 {
 		return ctx
 	}
@@ -68,7 +81,7 @@ func (s *Service) WithPage(ctx context.Context, titles []core.Title) context.Con
 		checkedCap += len(prev.checked)
 		badgesCap += len(prev.badges)
 	}
-	checked := make(map[core.RatingKey]bool, checkedCap)
+	checked := make(map[core.RatingKey]sourceFingerprint, checkedCap)
 	badges := make(map[core.RatingKey][]Badge, badgesCap)
 	if hasPrev {
 		for k, v := range prev.checked {
@@ -79,7 +92,8 @@ func (s *Service) WithPage(ctx context.Context, titles []core.Title) context.Con
 		}
 	}
 	for i := range missing {
-		checked[missing[i].Key] = true
+		checked[missing[i].Key] = sourceOf(&missing[i])
+		delete(badges, missing[i].Key)
 	}
 	for k, v := range batch {
 		badges[k] = v

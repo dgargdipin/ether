@@ -25,13 +25,15 @@ type EventBus struct {
 }
 
 type eventSubscriber struct {
-	viewer   int64
-	owner    bool
-	protocol frontend.Protocol
-	session  string
-	device   string
-	pending  chan frontend.Event
-	done     chan struct{}
+	commandsOnly bool
+	echoDeviceID string
+	viewer       int64
+	owner        bool
+	protocol     frontend.Protocol
+	session      string
+	device       string
+	pending      chan frontend.Event
+	done         chan struct{}
 }
 
 // NewEventBus subscribes to cluster events when bus is non-nil. Call Close
@@ -58,7 +60,7 @@ func (b *EventBus) Subscribe(ctx context.Context, scope frontend.EventScope) (<-
 	if scope.Viewer == nil || !b.authorized(ctx, scope.Viewer.ID, scope.Owner) {
 		return nil, core.ErrUnauthorized
 	}
-	s := &eventSubscriber{viewer: scope.Viewer.ID, owner: scope.Owner, protocol: scope.Protocol, session: scope.SessionID, device: scope.Device.ID, pending: make(chan frontend.Event, 64), done: make(chan struct{})}
+	s := &eventSubscriber{viewer: scope.Viewer.ID, owner: scope.Owner, protocol: scope.Protocol, session: scope.SessionID, device: scope.Device.ID, commandsOnly: scope.CommandsOnly, echoDeviceID: scope.EchoDeviceID, pending: make(chan frontend.Event, 64), done: make(chan struct{})}
 	out := make(chan frontend.Event)
 	b.mu.Lock()
 	if b.closed {
@@ -103,10 +105,24 @@ func (b *EventBus) remove(s *eventSubscriber) {
 	b.mu.Unlock()
 }
 
+func (s *eventSubscriber) suppressesEcho(event frontend.Event) bool {
+	if s.protocol == "" || s.protocol != event.OriginProtocol ||
+		(event.Type != "UserDataChanged" && event.Type != "WatchStateChanged") {
+		return false
+	}
+	if s.protocol == "silo" && s.echoDeviceID != "" && event.OriginClientID != "" {
+		return s.viewer == event.ViewerID && s.echoDeviceID == event.OriginClientID
+	}
+	return true
+}
+
 func (b *EventBus) deliver(event frontend.Event) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for s := range b.subs {
+		if s.commandsOnly && (event.Type != "SessionCommand" || event.Command == nil) {
+			continue
+		}
 		if event.Command != nil {
 			if s.device == "" || s.device != event.TargetDeviceID || (s.session != "" && s.session != event.SessionID) || s.protocol != event.TargetProtocol || s.viewer != event.ViewerID {
 				continue
@@ -115,28 +131,11 @@ func (b *EventBus) deliver(event frontend.Event) {
 		if !s.owner && s.viewer != event.ViewerID {
 			continue
 		}
-		if s.protocol != "" && s.protocol == event.OriginProtocol && (event.Type == "UserDataChanged" || event.Type == "WatchStateChanged") {
+		if s.suppressesEcho(event) {
 			continue
 		}
-		copy := event
-		if event.Command != nil {
-			command := *event.Command
-			copy.Command = &command
-		}
-		if event.Session != nil {
-			session := *event.Session
-			if session.Capabilities != nil {
-				c := copyCapabilities(*session.Capabilities)
-				session.Capabilities = &c
-			}
-			copy.Session = &session
-		}
-		if event.Timeline != nil {
-			timeline := *event.Timeline
-			copy.Timeline = &timeline
-		}
 		select {
-		case s.pending <- copy:
+		case s.pending <- snapshotEvent(event):
 		default:
 			delete(b.subs, s)
 			close(s.done)

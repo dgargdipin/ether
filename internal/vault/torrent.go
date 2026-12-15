@@ -30,11 +30,11 @@ func TorrentRecord(r core.Release, files []TorrentFile, info []byte) PutRequest 
 			continue
 		}
 		if f.Episode == 0 {
-			p := releaseparse.Parse(f.Path)
-			if len(p.Episodes) == 1 {
-				f.Episode = p.Episodes[0]
-				if len(p.Seasons) == 1 {
-					f.Season = p.Seasons[0]
+			info, episodes := releaseparse.ParseEpisodeMember(f.Path)
+			if len(episodes) > 0 {
+				f.Episode = episodes[0].Episode
+				if len(info.Seasons) == 1 {
+					f.Season = episodes[0].Season
 				}
 			}
 		}

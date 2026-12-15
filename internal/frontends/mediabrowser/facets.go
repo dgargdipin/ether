@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 func (i *instance) facets(kind string) http.HandlerFunc {
@@ -155,29 +154,8 @@ func (i *instance) searchFacetValues(r *http.Request, v *frontend.Viewer, viewID
 // the people whose names match, visible to the viewer through at least one
 // credited title, at most 100.
 func (i *instance) searchPersons(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, term string) {
-	reader, ok := i.host.Experience.(frontend.PeopleReader)
-	if !ok || utf8.RuneCountInString(term) > 200 {
-		jsonReply(w, i.queryResult([]any{}, 0, queryInt(r, "StartIndex", 0)))
-		return
-	}
-	offset, limit := max(queryInt(r, "StartIndex", 0), 0), queryInt(r, "Limit", 50)
-	if limit <= 0 {
-		limit = 50
-	}
-	people, err := reader.People(r.Context(), v, device(r), i.peopleQuery(r, v, term, min(offset+limit, 100)))
-	if err != nil {
-		// A browse list answers empty, never an error the app shows (#421).
-		i.logFacetFailure("person", err)
-		jsonReply(w, i.queryResult([]any{}, 0, offset))
-		return
-	}
-	page := paging.Slice(people, offset, limit)
-	grants, imgs := i.issuePersonGrants(r, page)
-	items := make([]any, 0, len(page))
-	for n, person := range page {
-		items = append(items, i.personItemDTO(person, grants[n], imgs[n], false))
-	}
-	jsonReply(w, i.queryResult(items, len(people), offset))
+	q := frontend.ItemQuery{Offset: queryInt(r, "StartIndex", 0), Limit: queryInt(r, "Limit", 50)}
+	i.writeSearchSequence(w, r, v, "", term, q, false, true)
 }
 
 // logFacetFailure records a genre/studio/person list that could not be
@@ -189,35 +167,39 @@ func (i *instance) logFacetFailure(kind string, err error) {
 }
 
 func (i *instance) resolveFilters(r *http.Request, v *frontend.Viewer, q *frontend.ItemQuery) error {
+	return i.resolveBrowseFilters(r, v, q, true)
+}
+
+func (i *instance) resolveBrowseFilters(r *http.Request, v *frontend.Viewer, q *frontend.ItemQuery, artistIDs bool) error {
 	view := facetView(r)
-	return i.resolveItemFacetFilters(r, q, func(kind, id string) (frontend.FacetValue, error) {
+	return i.resolveItemFacetFilters(r, q, artistIDs, func(kind, id string) (frontend.FacetValue, error) {
 		return i.resolveFacetFilter(r, v, view, kind, id)
 	})
 }
 
-func (i *instance) resolveItemFacetFilters(r *http.Request, q *frontend.ItemQuery, resolve func(string, string) (frontend.FacetValue, error)) error {
+func (i *instance) resolveItemFacetFilters(r *http.Request, q *frontend.ItemQuery, artistIDs bool, resolve func(string, string) (frontend.FacetValue, error)) error {
 	for _, field := range []struct {
 		name, kind string
-		allowKey   bool
 	}{
-		{"GenreIds", "genre", false},
-		{"StudioIds", "studio", false},
-		{"PersonIds", "person", false},
-		{"ArtistIds", "person", true},
-		{"AlbumArtistIds", "person", true},
-		{"ContributingArtistIds", "person", true},
+		{"GenreIds", "genre"},
+		{"StudioIds", "studio"},
+		{"PersonIds", "person"},
+		{"ArtistIds", "person"},
+		{"AlbumArtistIds", "person"},
+		{"ContributingArtistIds", "person"},
 	} {
+		artist := strings.HasSuffix(field.name, "ArtistIds")
+		if artist && !artistIDs {
+			continue
+		}
 		for _, value := range route.Query(r.URL.Query(), field.name) {
 			for _, id := range strings.Split(value, ",") {
 				id = strings.TrimSpace(id)
 				if id == "" {
 					continue
 				}
-				if field.allowKey {
-					// Hierarchical MusicArtist items carry a RatingKey GUID
-					// handled by artistParentKey in items(); skip person-facet
-					// resolution for those.
-					if _, e := ids.ParseRatingKeyGUID(id); e == nil {
+				if artist {
+					if _, err := ids.ParseRatingKeyGUID(id); err == nil {
 						continue
 					}
 				}

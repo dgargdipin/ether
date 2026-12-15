@@ -167,3 +167,36 @@ func TestDeepPageDoesNotCacheCursorAcrossCatalogueWrite(t *testing.T) {
 		t.Fatal("the requested page was not rebuilt under the new committed revision")
 	}
 }
+
+type pluginCollectionCursorFixture struct {
+	fakePluginLibraries
+	revision string
+}
+
+func (f *pluginCollectionCursorFixture) CollectionBrowseRevision(context.Context, core.Library) (string, error) {
+	return f.revision, nil
+}
+
+func TestPluginCollectionRebuildInvalidatesOffsetCheckpoint(t *testing.T) {
+	f := &pluginCollectionCursorFixture{revision: "before"}
+	s := &Service{d: ServiceDeps{PluginLibraries: f}, pluginCursors: newPluginCursorCache()}
+	lib := core.Library{ID: 8, Source: core.LibraryCollection, CollectionID: 23}
+	q := frontend.ItemQuery{Limit: 1}
+	_, err := s.readCommittedPluginPage(t.Context(), "collection", &lib, q, func(_ string, checkpoint func(int, string)) (core.Page, error) {
+		checkpoint(15, "old cursor")
+		return core.Page{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.revision = "after"
+	_, err = s.readCommittedPluginPage(t.Context(), "collection", &lib, q, func(prefix string, _ func(int, string)) (core.Page, error) {
+		if cursor, _, ok := s.pluginCursors.floor(prefix, 15); ok {
+			t.Fatalf("used stale checkpoint %q", cursor)
+		}
+		return core.Page{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

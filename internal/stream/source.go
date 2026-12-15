@@ -75,6 +75,11 @@ type source struct {
 	raPumping bool // protected by mu; one source-local scheduling pump
 	raPending bool // coalesced foreground/completion wakeup
 
+	// retentionBase is each plan volume's retention-routing totals when the
+	// source opened (core.ProviderMissHint.RetentionRouting), so Close can
+	// log what this stream's requests saved.
+	retentionBase [][2]int64
+
 	playRate    atomic.Int64  // playback bytes per second; 0 = unknown
 	lastRead    atomic.Int64  // UnixNano of the last demand read
 	playWake    chan struct{} // coalesced wakeups of the playback read-ahead loop
@@ -98,6 +103,12 @@ func (s *probeSource) ReadAtContext(ctx context.Context, p []byte, off int64) (i
 	return s.ReadAtPrefetchContext(ctx, p, off)
 }
 
+// ReadViewsAtContext keeps a probe on its own lane: it copies, never lends.
+func (s *probeSource) ReadViewsAtContext(ctx context.Context, p []byte, off int64) (int, [][]byte, error) {
+	n, err := s.ReadAtContext(ctx, p, off)
+	return n, nil, err
+}
+
 func newSource(e *Engine, rel *release, p *plan, releaseID string) *source {
 
 	ctx, cancel := context.WithCancel(e.ctx)
@@ -113,6 +124,14 @@ func newSource(e *Engine, rel *release, p *plan, releaseID string) *source {
 		playWake: make(chan struct{}, 1),
 	}
 	s.fo.repairProgress = s.reportRepair
+	if p != nil {
+		s.retentionBase = make([][2]int64, len(p.vols))
+		for i, pf := range p.vols {
+			if pf != nil {
+				s.retentionBase[i][0], s.retentionBase[i][1] = pf.misses.RetentionRouting()
+			}
+		}
+	}
 	s.meter.owner = s
 	s.fo.meter = &s.meter
 	s.bulk.fo = s.fo
@@ -120,8 +139,10 @@ func newSource(e *Engine, rel *release, p *plan, releaseID string) *source {
 	return s
 }
 
-func (s *source) Size() int64                     { return s.plan.size }
-func (s *source) Name() string                    { return s.plan.name }
+func (s *source) Size() int64                { return s.plan.size }
+func (s *source) Name() string               { return s.plan.name }
+func (*source) UsesUsenetReadCallback() bool { return true }
+
 func (s *source) Origin() string                  { return "Usenet" }
 func (s *source) ReleaseID() string               { return s.releaseID }
 func (s *source) AuthoredDuration() time.Duration { return s.plan.authoredDuration }
@@ -146,6 +167,8 @@ func (a *archiveVolumesSource) Size() int64 {
 	}
 	return a.vols[0].Size()
 }
+
+func (*archiveVolumesSource) UsesUsenetReadCallback() bool { return true }
 
 func (a *archiveVolumesSource) Origin() string    { return "Usenet" }
 func (a *archiveVolumesSource) Name() string      { return a.name }
@@ -207,6 +230,7 @@ func (s *source) Close() error {
 			"coalesced", s.e.coalesced.Load(),
 		)
 	}
+	s.logRetentionRouting()
 	s.e.sources.Delete(s)
 	s.e.active.Add(-1)
 	s.e.release(s.rel)
@@ -222,6 +246,9 @@ func (s *source) ReadAt(p []byte, off int64) (int, error) {
 
 // ReadAtContext lets HTTP readers cancel an in-flight segment read.
 func (s *source) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if core.IsWarmExtras(ctx) {
+		return s.ReadAtPrefetchContext(ctx, p, off)
+	}
 	return s.readAt(ctx, p, off, true)
 }
 
@@ -246,13 +273,21 @@ func (s *source) BufferedAhead() int64 {
 }
 
 // ReadAtPrefetchContext reads without speculative read-ahead and yields to
-// live playback by assigning every missing article background priority.
+// live playback by assigning missing articles interruptible background priority.
 func (s *source) ReadAtPrefetchContext(ctx context.Context, p []byte, off int64) (int, error) {
-	return s.readAtPriority(ctx, p, off, core.PriorityPrefetch)
+	if core.IsSubtitleWindowRead(ctx) {
+		// These bytes are needed by a waiting viewer. Allow the exact range
+		// to use idle connections while retaining the live lane's reserve.
+		return s.readAtPriority(ctx, p, off, core.PriorityReadahead)
+	}
+	return s.readAtPriority(core.WithInterruptiblePrefetch(ctx), p, off, core.PriorityPrefetch)
 }
 
 // ReadMetadataAtContext avoids speculative read-ahead for bounded index reads.
 func (s *source) ReadMetadataAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if core.IsWarmExtras(ctx) {
+		return s.ReadAtPrefetchContext(ctx, p, off)
+	}
 	return s.readAt(ctx, p, off, false)
 }
 
@@ -267,14 +302,23 @@ func (s *source) readAtPriority(parent context.Context, p []byte, off int64, pri
 // With ahead, read-ahead follows the read, starting no earlier than
 // aheadPast (0: right after it).
 func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64, ahead bool, aheadPast int64, prio core.Priority, failure *prefixFailure) (int, error) {
+	return s.readAtOpts(parent, p, off, ahead, aheadPast, prio, failure, nil)
+}
+
+// readAtOpts is readAtWithPriority; with views, the read lends segment bytes
+// there instead of copying them into p (see ReadViewsAtContext).
+func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead bool, aheadPast int64, prio core.Priority, failure *prefixFailure, views *viewSink) (int, error) {
+	if s.ctx.Err() != nil {
+		return 0, ErrClosed
+	}
+	if err := parent.Err(); err != nil {
+		return 0, err
+	}
 	if s.fo.noRepair {
 		parent = context.WithValue(parent, healthWorkKey{}, true)
 	}
 	if off < 0 {
 		return 0, fmt.Errorf("stream: negative offset %d", off)
-	}
-	if s.ctx.Err() != nil {
-		return 0, ErrClosed
 	}
 	size := s.plan.size
 	if off >= size {
@@ -284,7 +328,7 @@ func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64,
 	if rem := size - off; int64(len(want)) > rem {
 		want = want[:rem]
 	}
-	ahead = ahead && !core.IsPlaybackProbe(parent)
+	ahead = ahead && !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent)
 	var cur *cursor
 	var afterJump bool
 	if ahead {
@@ -302,6 +346,7 @@ func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64,
 	fo := s.fo
 	fo.prefixFailure = failure
 	fo.afterJump = afterJump
+	fo.views = views
 	n, err := s.read(ctx, want, off, prio, fo)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && s.ctx.Err() != nil {
@@ -347,6 +392,10 @@ func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64,
 
 // read fills p (within the video) at off.
 func (s *source) read(ctx context.Context, p []byte, off int64, prio core.Priority, fo fetchOpts) (int, error) {
+	if fo.views != nil && len(s.plan.spans) > 0 {
+		fo.views.spoil() // remux rewrites the bytes in p
+		fo.views = nil
+	}
 	read := s.readWithDamageRecovery
 	if core.DownloadRange(ctx) {
 		// Shared sources can have playback damage concealment installed.
@@ -367,6 +416,10 @@ func (s *source) read(ctx context.Context, p []byte, off int64, prio core.Priori
 // readPlan reads video bytes through the plan's layout, verifying volumes
 // before serving from them.
 func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte, off int64, prio core.Priority, fo fetchOpts) (int, error) {
+	if fo.views != nil && (len(p.sub) > 0 || p.encrypted != nil) {
+		fo.views.spoil() // these assemble the bytes in buf
+		fo.views = nil
+	}
 	if len(p.sub) > 0 {
 		return readSub(ctx, e, rel, p, buf, off, prio, fo)
 	}
@@ -374,6 +427,7 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 		return readEncryptedPlan(ctx, e, rel, p, buf, off, prio, fo)
 	}
 	v := verifier{e: e, prio: prio, fo: fo}
+	v.fo.views = nil // volume checks read headers into their own buffers
 	for attempt := 0; ; attempt++ {
 		lay := p.layout()
 		pcs := lay.pieces(off, int64(len(buf)))
@@ -425,6 +479,7 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 func speculate(ctx context.Context, e *Engine, rel *release, p *plan, pcs []piece, prio core.Priority, fo fetchOpts) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	fo.noRepair = true
+	fo.views = nil
 	var wg sync.WaitGroup
 	for _, pc := range pcs {
 		pf := p.vols[pc.vol]
@@ -433,6 +488,14 @@ func speculate(ctx context.Context, e *Engine, rel *release, p *plan, pcs []piec
 		}
 	}
 	return func() { cancel(); wg.Wait() }
+}
+
+// Keep enough decoded bytes ahead to cover ordinary article retries. The
+// hot buffer and configured read-ahead limit still cap the window in bytes.
+const nearPlaybackSeconds = 5
+
+func (s *source) playbackWindow(rate, partSize int64, slots int) int64 {
+	return max(min(rate, s.e.opts.ReadAheadMax/nearPlaybackSeconds)*nearPlaybackSeconds, 2*int64(slots)*partSize)
 }
 
 func (s *source) windowBudget(n int64) (partSize, windowCap int64) {
@@ -483,7 +546,7 @@ func (s *source) readAheadPast(off, n, past int64) (*cursor, bool) {
 			initial = max(initial, 32<<20)
 		}
 		if rate > 0 {
-			initial = max(initial, min(opts.ReadAheadMax, max(2*rate, 2*int64(targetLimit)*partSize)))
+			initial = max(initial, s.playbackWindow(rate, partSize, targetLimit))
 		}
 		c = &cursor{next: end, window: min(initial, windowCap), frontier: end, consumed: n}
 		if len(s.cursors) < maxCursors {
@@ -510,7 +573,7 @@ func (s *source) readAheadPast(off, n, past int64) (*cursor, bool) {
 			if rate > 0 || c.consumed >= playMinConsumed {
 				// A playing reader's window must hold every fetch the
 				// adaptive concurrency allows, twice over.
-				c.window = max(c.window, min(windowCap, 2*int64(targetLimit)*partSize))
+				c.window = max(c.window, min(windowCap, s.playbackWindow(rate, partSize, targetLimit)))
 			}
 		}
 		c.next = max(c.next, end)
@@ -596,7 +659,7 @@ func (s *source) clearBackoffBlocked(off, n int64) {
 // foreground ReadAt.
 func (s *source) growPlayingWindow(off, n int64) {
 	partSize, windowCap := s.windowBudget(n)
-	wantWindow := min(windowCap, 2*int64(s.raQueueLimit())*partSize)
+	wantWindow := min(windowCap, s.playbackWindow(s.playRate.Load(), partSize, s.raQueueLimit()))
 	end := off + n
 	grew := false
 	s.mu.Lock()
@@ -789,6 +852,9 @@ func (s *source) scheduleCursor(from, to int64, c *cursor) int64 {
 				fo.repairValid = func() bool {
 					return s.repairNeeded(c, inner, innerEnd)
 				}
+				fo.onMissing = func() bool {
+					return s.reportReadAheadGap(s.ctx, c, inner, innerEnd)
+				}
 				_, err := s.e.segment(s.ctx, s.rel, pf, i, core.PriorityReadahead, fo)
 				if err != nil {
 					if c != nil && s.e.isProviderBackoff(err) {
@@ -867,10 +933,12 @@ type rangeOpts struct {
 	// articles finish (a stalled one could hold it indefinitely). The caller
 	// retries the range after backing off.
 	failFast bool
+	missing  func(begin, end int64) bool // affected media range in playback read-ahead
 }
 
 // prefetchRangeN is prefetchRange as o says.
 func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, releaseID string, offset, length int64, o rangeOpts) error {
+	ctx = core.WithInterruptiblePrefetch(ctx)
 	if offset < 0 {
 		offset = 0
 	}
@@ -887,10 +955,15 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 	type job struct {
 		pf *postedFile
 		i  int
+		pc piece
 	}
 	var jobs []job
 	hc, _ := e.cache.(hasCache)
-	for _, pc := range p.fetchPieces(offset, length) {
+	pieces, base := p.fetchPiecesAt(offset, length)
+	for _, pc := range pieces {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		pf := p.vols[pc.vol]
 		for _, i := range pf.slotsFor(pc.off, pc.n) {
 			if fo.noHot && hc != nil && hc.Has(releaseID, pf.cacheSlot(i)) {
@@ -899,7 +972,7 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			if e.hot.has(segKey{rel.digest, pf.cacheSlot(i)}) && !fo.noHot {
 				continue
 			}
-			jobs = append(jobs, job{pf, i})
+			jobs = append(jobs, job{pf, i, pc})
 		}
 	}
 	rctx, stop := ctx, context.CancelFunc(func() {})
@@ -923,6 +996,24 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 		go func(j job) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			fo := fo
+			if o.missing != nil {
+				fo.onMissing = func() bool {
+					begin, end, _ := j.pf.rangeOf(j.i)
+					begin, end = max(begin, j.pc.off), min(end, j.pc.off+j.pc.n)
+					if begin >= end {
+						return false
+					}
+					begin, end = base+j.pc.bufOff+begin-j.pc.off, base+j.pc.bufOff+end-j.pc.off
+					if p.encrypted != nil {
+						// Missing ciphertext affects its block and the next block.
+						encOff := p.encrypted.Encryption.Offset
+						begin -= (begin + encOff) % 16
+						end += (16-(end+encOff)%16)%16 + 16
+					}
+					return o.missing(max(offset, begin), min(offset+length, end))
+				}
+			}
 			seg, err := e.segment(rctx, rel, j.pf, j.i, core.PriorityPrefetch, fo)
 			if err != nil {
 				mu.Lock()
@@ -943,13 +1034,14 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			// reader started may not be on disk yet; prefetch exists to put
 			// it there, so finish that before reporting success.
 			global := j.pf.cacheSlot(j.i)
-			if fo.noHot && hc != nil && !hc.Has(releaseID, global) {
-				if perr := e.cache.Put(releaseID, global, encodeSegment(seg)); perr != nil {
+			if rctx.Err() == nil && fo.noHot && hc != nil && !hc.Has(releaseID, global) {
+				if perr := e.putSegment(releaseID, global, seg); perr != nil {
 					if debuggate.Enabled(rctx, e.log) {
 						e.log.Debug("prefetch cache put failed", "release_ref", logredact.Fingerprint(releaseID), "segment", global, "outcome", logredact.ErrorKind(perr))
 					}
 				}
 			}
+			core.AddPrefetchBytes(rctx, len(seg.data))
 		}(j)
 	}
 	wg.Wait()
@@ -972,4 +1064,30 @@ func volsOf(pcs []piece) []int {
 		}
 	}
 	return out
+}
+
+// logRetentionRouting writes one line when this stream's article requests
+// were routed by post age (usenet retention.go): how many requests asked a
+// provider past its learned retention last, and how many 430 round trips
+// that saved. Volumes shared with another open source of the same release
+// count that source's requests too.
+func (s *source) logRetentionRouting() {
+	if s.plan == nil {
+		return
+	}
+	var routed, avoided int64
+	for i, pf := range s.plan.vols {
+		if pf == nil || i >= len(s.retentionBase) {
+			continue
+		}
+		r, a := pf.misses.RetentionRouting()
+		routed += r - s.retentionBase[i][0]
+		avoided += a - s.retentionBase[i][1]
+	}
+	if routed <= 0 {
+		return
+	}
+	s.e.log.Info("stream: retention routing applied",
+		"release_ref", logredact.Fingerprint(s.fo.cacheID),
+		"routed_requests", routed, "avoided_430s", avoided)
 }

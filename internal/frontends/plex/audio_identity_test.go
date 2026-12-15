@@ -46,19 +46,21 @@ func audioIDFromResponse(t *testing.T, body, language string) int64 {
 	return 0
 }
 
-func TestPreplayAudioIdentitySurvivesProbe(t *testing.T) {
+func TestPreplayAudioIdentitySurvivesTrackReordering(t *testing.T) {
 	for _, viaQuery := range []bool{false, true} {
 		for _, renderBeforeSelect := range []bool{false, true} {
 			t.Run(fmt.Sprintf("query=%v/probed-render-first=%v", viaQuery, renderBeforeSelect), func(t *testing.T) {
 				f := newFixture()
 				defer f.srv.Close()
 				key := fightClub.Key
-				estimate := sampleInfo
-				estimate.Streams = []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264"}, {Index: 1, Type: "audio", Language: "eng", Codec: "ac3", Channels: 6, Default: true}}
-				f.playback.info = estimate
+				before := sampleInfo
+				before.Estimated = false
+				before.Streams = []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264"}, {Index: 1, Type: "audio", Language: "eng", Codec: "ac3", Channels: 6, Default: true}}
+				f.srv.setPlayback(&warmProbePlayback{Playback: f.playback, info: before, ok: true})
 				englishID := audioIDFromResponse(t, f.get(t, "/library/metadata/"+key.String()).Body.String(), "eng")
-				actual := estimate
-				actual.Streams = []core.StreamInfo{estimate.Streams[0], {Index: 1, Type: "audio", Language: "fre", Codec: "ac3", Channels: 6, Default: true}, {Index: 2, Type: "audio", Language: "eng", Codec: "ac3", Channels: 6}}
+				f.srv.setPlayback(f.playback)
+				actual := before
+				actual.Streams = []core.StreamInfo{before.Streams[0], {Index: 1, Type: "audio", Language: "fre", Codec: "ac3", Channels: 6, Default: true}, {Index: 2, Type: "audio", Language: "eng", Codec: "ac3", Channels: 6}}
 				f.playback.info = actual
 				if renderBeforeSelect {
 					f.srv.buildStreams(key, actual, selection{}, &ownerUser)
@@ -105,8 +107,11 @@ func TestMissingSelectedAudioUsesViewerPreferences(t *testing.T) {
 	}
 	f.srv.setTrackPreferences(prefs)
 	key := fightClub.Key
+	f.playback.info.Estimated = false
 	f.playback.info.Streams = []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264"}, {Index: 1, Type: "audio", Language: "eng", Codec: "ac3", Channels: 6}}
+	f.srv.setPlayback(&warmProbePlayback{Playback: f.playback, info: f.playback.info, ok: true})
 	english := audioIDFromResponse(t, f.get(t, "/library/metadata/"+key.String()).Body.String(), "eng")
+	f.srv.setPlayback(f.playback)
 	f.request(t, http.MethodPut, fmt.Sprintf("/library/parts/%s?audioStreamID=%d", key, english), nil)
 	f.playback.info.Streams = []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264"}, {Index: 1, Type: "audio", Language: "fre", Codec: "ac3", Default: true}, {Index: 7, Type: "audio", Language: "deu", Codec: "aac"}}
 	f.get(t, fmt.Sprintf("/video/:/transcode/universal/decision?path=/library/metadata/%s&session=missing", key))

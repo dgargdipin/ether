@@ -51,18 +51,17 @@ type offer struct {
 
 func sidecarStream(index int, lang string, sel selection) core.StreamInfo {
 	title := sidecarTitle(lang, sel.Release, sel.ProviderTitle)
-	if sel.SDH && !tokens(title)["sdh"] {
-		// trackprefs detects SDH from the track title; without this marker
-		// an SDH sidecar could never match an sdh style/memory choice.
-		// The marker is delimited (" (SDH)"), and is not appended when
-		// the release name already carries an SDH token (case-insensitive)
-		// — that token already does the job, a second marker would be
-		// a duplicate.
-		title += " (SDH)"
+	var hearingImpaired *bool
+	if sel.SDH {
+		hearingImpaired = &sel.SDH
+		if !tokens(title)["sdh"] {
+			title += " (SDH)"
+		}
 	}
 	return core.StreamInfo{
 		Index: index, Type: "subtitle", Codec: "srt", Language: lang, Forced: sel.Forced,
 		Title: title, External: true, ExternalURL: URLPrefix + sel.ID, ProviderTitle: sel.ProviderTitle,
+		HearingImpaired: hearingImpaired,
 	}
 }
 
@@ -245,6 +244,13 @@ func (s *Service) noteIndexRemove(name string) {
 // are still cached: one per language and release signature, plus viewer
 // picks (sig manualSig).
 func (s *Service) titleSelections(key core.RatingKey) []indexedSelection {
+	return s.readTitleSelections(key, false)
+}
+
+func (s *Service) readTitleSelections(key core.RatingKey, explicitOnly bool) []indexedSelection {
+	if s.dir == "" {
+		return nil
+	}
 	names := s.indexNamesFor(key)
 	if len(names) == 0 {
 		return nil
@@ -257,6 +263,9 @@ func (s *Service) titleSelections(key core.RatingKey) []indexedSelection {
 		if len(parts) != 3 || parts[2] != "json" || parts[0] == "" {
 			continue
 		}
+		if explicitOnly && parts[1] != manualSig && parts[1] != uploadSig {
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil || len(b) > 64<<10 {
 			continue
@@ -265,6 +274,12 @@ func (s *Service) titleSelections(key core.RatingKey) []indexedSelection {
 		if json.Unmarshal(b, &sel) != nil || sel.ID == "" || !s.cached(sel.ID, "srt") || !s.cached(sel.ID, "vtt") {
 			continue
 		}
+		if sel.Release == TranslatedSubtitleLabel && !s.generatedSourceCurrent(sel.ID) {
+			continue
+		}
+		if parts[1] != manualSig && parts[1] != uploadSig {
+			sel = s.restoreProviderLanguage(sel, parts[0])
+		}
 		out = append(out, indexedSelection{lang: parts[0], sig: parts[1], sel: sel})
 	}
 	return out
@@ -272,13 +287,8 @@ func (s *Service) titleSelections(key core.RatingKey) []indexedSelection {
 
 // manualSelections returns a title's viewer-picked tracks by language.
 func (s *Service) manualSelections(key core.RatingKey) map[string]selection {
-	out := map[string]selection{}
-	for _, e := range s.titleSelections(key) {
-		if e.sig == manualSig {
-			out[e.lang] = e.sel
-		}
-	}
-	return out
+	manual, _ := explicitSelections(s.readTitleSelections(key, true))
+	return manual
 }
 
 func (s *Service) manualPath(key core.RatingKey, lang string) string {
@@ -296,67 +306,10 @@ func (s *Service) uploadPath(key core.RatingKey, lang string) string {
 // is already in embedded are skipped, so it can top up a session's
 // enriched MediaInfo too. Nil when the service is disabled.
 func (s *Service) CachedSidecars(title *core.Title, user *core.User, embedded []core.StreamInfo, prefs ...Preferences) []core.StreamInfo {
-	if title == nil || !s.Enabled() {
+	if s == nil || title == nil || !s.Enabled() {
 		return nil
 	}
-	pref := firstPrefs(prefs)
-	all := s.titleSelections(title.Key)
-	if len(all) == 0 {
-		return nil
-	}
-	manual := map[string]selection{}
-	uploads := map[string]selection{}
-	newest := map[string]selection{}
-	for _, e := range all {
-		if e.sig == manualSig {
-			manual[e.lang] = e.sel
-			continue
-		}
-		if e.sig == uploadSig {
-			uploads[e.lang] = e.sel
-			continue
-		}
-		if e.sel.Preference != prefSig(pref) && !((e.sel.Preference == "" || e.sel.Preference == prefSig(Preferences{})) && selectionSatisfies(e.sel, pref)) {
-			continue
-		}
-		if cur, ok := newest[e.lang]; !ok || e.sel.At.After(cur.At) {
-			newest[e.lang] = e.sel
-		}
-	}
-	present := map[string]bool{}
-	nextIndex := 0
-	for _, st := range embedded {
-		if st.External && st.ExternalURL != "" {
-			present[st.ExternalURL] = true
-		}
-		if st.Index >= nextIndex {
-			nextIndex = st.Index + 1
-		}
-	}
-	var out []core.StreamInfo
-	add := func(lang string, sel selection) {
-		if present[URLPrefix+sel.ID] {
-			return
-		}
-		present[URLPrefix+sel.ID] = true
-		out = append(out, sidecarStream(nextIndex, lang, sel))
-		nextIndex++
-	}
-	for _, lang := range missingForPreferences(user, embedded, pref) {
-		if sel, ok := manual[lang]; ok {
-			add(lang, sel)
-			delete(manual, lang)
-		} else if sel, ok := newest[lang]; ok {
-			add(lang, sel)
-		}
-	}
-	for _, lang := range sortedLanguages(manual) {
-		add(lang, manual[lang])
-	}
-	for _, lang := range sortedLanguages(uploads) {
-		add(lang, uploads[lang])
-	}
-	return out
+	return s.MergeCachedSidecars(context.Background(), title, user, embedded, nil, firstPrefs(prefs))
 }
 
 // SearchOnDemand is the viewer-driven search behind Plex's subtitle
@@ -414,7 +367,7 @@ func (s *Service) SearchOnDemandWithHash(ctx context.Context, title *core.Title,
 		s.offers = kept
 	}
 	for _, c := range cands {
-		s.offers[offerKey{title.Key, c.FileID}] = offer{cand: c, lang: searchLanguage(c.Language), at: now}
+		s.offers[offerKey{title.Key, c.FileID}] = offer{cand: c, lang: c.languageMatch.actual, at: now}
 	}
 	s.offersMu.Unlock()
 	return cands, nil

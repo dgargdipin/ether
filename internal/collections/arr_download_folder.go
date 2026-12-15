@@ -31,7 +31,8 @@ func FindArrCompletedFolder(ctx context.Context, row config.ArrIntegration, loca
 			Files []struct{ Name, Path string }
 		}
 		query := url.Values{"path": {folder}, "includeFiles": {"true"}, "allowFoldersWithoutTrailingSlashes": {"true"}}
-		if !readArrDownloadResource(ctx, row, "filesystem?"+query.Encode(), &listing) {
+		data, err := arrRequest(ctx, row, http.MethodGet, row.URL+"/api/v3/filesystem?"+query.Encode(), nil, arrDownloadResponseLimit)
+		if err != nil || json.Unmarshal(data, &listing) != nil {
 			return false
 		}
 		for _, file := range listing.Files {
@@ -61,12 +62,9 @@ func FindArrCompletedFolder(ctx context.Context, row config.ArrIntegration, loca
 	}
 
 	parentName := filepath.Base(filepath.Dir(local))
-	var roots []struct{ Path string }
-	var mappings []struct{ LocalPath string }
-	var clients []ArrDownloadClient
-	readArrDownloadResource(ctx, row, "rootfolder", &roots)
-	readArrDownloadResource(ctx, row, "downloadclient", &clients)
-	readArrDownloadResource(ctx, row, "remotepathmapping", &mappings)
+	roots, _ := readArrList[ArrRootFolder](ctx, row, "rootfolder", arrDownloadResponseLimit)
+	clients, _ := readArrList[ArrDownloadClient](ctx, row, "downloadclient", arrDownloadResponseLimit)
+	mappings, _ := readArrList[struct{ LocalPath string }](ctx, row, "remotepathmapping", arrDownloadResponseLimit)
 	var hints []string
 	for _, mapping := range mappings {
 		hints = append(hints, mapping.LocalPath)
@@ -118,11 +116,6 @@ func FindArrCompletedFolder(ctx context.Context, row config.ArrIntegration, loca
 		}
 	}
 	return ""
-}
-
-func readArrDownloadResource(ctx context.Context, row config.ArrIntegration, resource string, out any) bool {
-	data, err := arrRequest(ctx, row, http.MethodGet, row.URL+"/api/v3/"+resource, nil, arrDownloadResponseLimit)
-	return err == nil && json.Unmarshal(data, out) == nil
 }
 
 func arrAbsolutePath(p string) bool {

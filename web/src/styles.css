@@ -4,6 +4,45 @@
 @import "@braedonsaunders/appkit-ui/styles.css";
 @import "@braedonsaunders/appkit-dashboard/primitives.css";
 
+/* Console redesign mockup A "Sharper": same look, readable. Dark theme only.
+ * Text levels fg / fg-muted / fg-subtle all reach 4.5:1 on bg, surface and
+ * elevated; form-control boundaries and the switch OFF track reach 3:1. */
+.dark {
+  --ch-fg-muted: 170 182 199;
+  --ch-fg-subtle: 130 145 166;
+  /* Teal text on primary-subtle chips was 3.81:1; this step is 5.09:1. */
+  --ch-primary: 45 212 191;
+  --ch-primary-hover: 94 234 212;
+  --ch-primary-active: 153 246 228;
+  /* Boundary for form controls (3.75:1 on surface), switch OFF track. */
+  --ch-control-border: 100 116 139;
+  /* Selected segment fill (3.07:1 on the track). */
+  --ch-segment-selected: 88 102 125;
+}
+.dark
+  :is(input, textarea, select):not([type="checkbox"], [type="radio"], [role="switch"]):not(
+    :focus
+  ):not(:focus-visible),
+.dark button[aria-haspopup="listbox"].border-border:not(:focus-visible),
+.dark button.border-border.bg-surface.text-left:not(:focus-visible) {
+  border-color: rgb(var(--ch-control-border));
+}
+.dark input[role="switch"]:not(:checked) + span {
+  background-color: rgb(var(--ch-control-border));
+}
+/* Segmented control: the selected segment is a visible fill. */
+.dark [role="radiogroup"] > [role="radio"][aria-checked="true"] {
+  background-color: rgb(var(--ch-segment-selected));
+  color: rgb(var(--ch-fg));
+  font-weight: 600;
+}
+.dark aside nav a[aria-current="page"]::before {
+  /* The library's bar class ships without `content`, so no bar was drawn at all. */
+  content: "";
+  width: 3px;
+  background-color: rgb(var(--ch-primary));
+}
+
 @source "./";
 /* AppKit's agent panel (Ask Ether, Studio, Describe a collection) styles with
  * Tailwind classes the console must generate; without them its composer's
@@ -101,10 +140,9 @@ input[type="checkbox"]:disabled {
   }
 }
 
-/* Prevent horizontal overflow of the document, app shell, and slide-in drawer
- * portals so focusing an input while a drawer slides in on phone cannot shift
- * or clip the console sideways. */
-html,
+/* Keep root overflow visible so the body's overflow applies to the viewport.
+ * The body's horizontal clip and the drawer's scroll lock then use the same
+ * viewport without changing its vertical scroll position. */
 body {
   overflow-x: clip;
   max-width: 100%;
@@ -122,6 +160,45 @@ body {
  * against the document and stretch it past the shell into blank scroll. */
 .app-scroll {
   position: relative;
+}
+
+/* Short windows need to scroll the band as well so wrapped controls can't
+ * leave the content with no usable viewport. */
+@media (max-height: 32rem) {
+  .domain-page {
+    overflow-y: auto;
+  }
+
+  .domain-page-scroll {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+}
+
+/* Limits controls and the viewer header share a scroller so the header
+ * leaves the screen as the owner moves down the form. */
+div:has(> .app-scroll > .viewer-limits-content) {
+  overflow-y: auto;
+  scroll-padding-block: 1.5rem;
+}
+
+.app-scroll:has(> .viewer-limits-content) {
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
+/* Leave room for AppKit's active underline, including fractional zoom. */
+nav[role="tablist"] {
+  padding-bottom: calc(var(--spacing) * 0.5);
+}
+
+/* A horizontal thumb shows when more tabs can be reached by scrolling. */
+nav[role="tablist"]::-webkit-scrollbar:horizontal {
+  height: 6px;
+}
+nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
+  border-radius: 999px;
+  background: var(--color-fg-muted);
 }
 
 @layer utilities {
@@ -488,6 +565,28 @@ body {
 .ether-shell > div > div > header:has(~ nav) > button:first-child {
   display: none;
 }
+
+.ether-shell header > div:has(> .ether-desktop-header) {
+  min-inline-size: 0;
+  flex-shrink: 1;
+}
+
+.ether-desktop-header > :not(.ether-header-server) {
+  flex-shrink: 0;
+}
+
+.ether-shell header > div:has(.ether-command-search-trigger) {
+  display: flex;
+  min-inline-size: 2.25rem;
+  align-items: center;
+}
+
+@media (min-width: 1200px) {
+  .ether-shell header > div:has(> .ether-inline-command-search) {
+    min-inline-size: 10rem;
+  }
+}
+
 .ether-settle {
   animation: ether-settle-in 0.55s ease both;
 }
@@ -563,6 +662,20 @@ body {
   padding-bottom: 0.28rem;
 }
 
+.before\:left-0.before\:bg-primary::before {
+  content: none;
+}
+
+/* A settings card whose rows are all held back by their tier would show an
+ * empty title. Its body (`divide-y`) then holds only `data-setting-hidden`
+ * markers, so hide the card. Any other child (a row, a banner, a "More
+ * options" disclosure) keeps it. */
+section:has(> .divide-y > [data-setting-hidden]):not(
+    :has(> .divide-y > :not([data-setting-hidden]))
+  ) {
+  display: none;
+}
+
 /* A ⌘K jump points at one setting row for a moment. */
 .setting-focus {
   border-radius: 0.5rem;
@@ -613,4 +726,21 @@ body {
   --color-viz-3: var(--viz-3);
   --color-viz-4: var(--viz-4);
   --color-viz-5: var(--viz-5);
+}
+
+/* A route change replaces the tab content immediately. Its indicator must
+ * land on the matching tab at the same time. */
+.page-tabs [role="tab"][aria-selected="true"]::after {
+  position: absolute;
+  right: 0.5rem;
+  bottom: 0;
+  left: 0.5rem;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--color-primary);
+  content: "";
+}
+
+.page-tabs [role="tab"] > [aria-hidden="true"] {
+  display: none;
 }

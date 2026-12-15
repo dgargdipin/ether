@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
@@ -244,6 +245,10 @@ func FetchNZBWithIdentity(ctx context.Context, client *http.Client, origin, inde
 		return nil, fmt.Errorf("stremio: NZB from %s: %w: %v", link.Host, core.ErrSourceUnavailable, err)
 	}
 	defer resp.Body.Close()
+	upstream := &HTTPError{Status: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After")}
+	if upstream.RateLimited() {
+		return nil, &newznab.RateLimitError{RetryAfter: upstream.RetryAfter, Err: upstream}
+	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil, fmt.Errorf("stremio: NZB from %s: HTTP %d: %w", link.Host, resp.StatusCode, core.ErrSourceUnavailable)

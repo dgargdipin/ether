@@ -81,16 +81,8 @@ func rewritePacket(pkt []byte, packetSize int, delta90k int64) bool {
 		afLen := int(ts[4])
 		// adaptation_field_length counts bytes after itself.
 		payloadStart = 5 + afLen
-		if afLen >= 1 && 5+afLen <= tsPacketLen {
-			afFlags := ts[5]
-			if afFlags&0x10 != 0 { // PCR_flag
-				// PCR occupies the 6 bytes at ts[6..12).
-				if 6+6 <= tsPacketLen {
-					if rewritePCR(ts[6:12], delta90k) {
-						changed = true
-					}
-				}
-			}
+		if afLen >= 7 && payloadStart <= tsPacketLen && ts[5]&0x10 != 0 {
+			changed = rewritePCR(ts[6:12], delta90k)
 		}
 	}
 
@@ -106,14 +98,14 @@ func rewritePacket(pkt []byte, packetSize int, delta90k int64) bool {
 				ptsDtsFlags := (p[7] & 0xC0) >> 6
 				// 0b10 = PTS only; 0b11 = PTS + DTS.
 				if ptsDtsFlags == 0x02 || ptsDtsFlags == 0x03 {
-					if payloadStart+9+5 <= tsPacketLen {
+					if p[8] >= 5 && len(p) >= 14 {
 						if rewriteTS(p[9:14], delta90k) {
 							changed = true
 						}
 					}
 				}
 				if ptsDtsFlags == 0x03 {
-					if payloadStart+14+5 <= tsPacketLen {
+					if p[8] >= 10 && len(p) >= 19 {
 						if rewriteTS(p[14:19], delta90k) {
 							changed = true
 						}

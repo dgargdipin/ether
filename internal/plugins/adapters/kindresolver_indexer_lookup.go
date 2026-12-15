@@ -80,7 +80,7 @@ func (r *KindResolver) continueIndexerSearch(ctx context.Context, st *resolveSea
 		opts.ContinueSearch = func(snapshot func(context.Context) core.IndexerSearchResult) { lookup.snapshot = snapshot }
 		sr, err = indexer.SearchWithOptions(ctx, req, opts)
 		if errors.Is(err, core.ErrBudgetExhausted) {
-			noteResolveBudgetSkip(ctx)
+			noteResolveBudgetSkip(ctx, err)
 		}
 		if ctx.Err() != nil || (err != nil && len(sr.Indexers) == 0 && len(sr.Pending) == 0) {
 			// Keep a continuation installed even if the guest ran out of

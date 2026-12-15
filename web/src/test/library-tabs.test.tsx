@@ -21,22 +21,18 @@ describe("Library tabs page", () => {
         .getAllByRole("tab")
         .map((el) => el.textContent),
     ).toEqual(["Browse", "Rules", "Tabs", "Settings"]);
-    expect(screen.queryByRole("switch", { name: "Display Recommendations tab" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit Recommendations tab" })).toBeNull();
 
     fireEvent.click(within(nav).getByRole("tab", { name: "Tabs" }));
     expect(
-      await screen.findByRole("switch", { name: "Display Recommendations tab" }, WAIT),
-    ).toBeChecked();
-    expect(
-      screen.getByText(
-        "Vela shows these as tabs. Plex, Jellyfin, Emby and Silo show the first rows tab as the library's Recommended page.",
-      ),
+      await screen.findByRole("button", { name: "Edit Recommendations tab" }, WAIT),
     ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "More information" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reset to default" })).toBeDisabled();
-    expect(screen.getByRole("switch", { name: "Display Library tab" })).toBeChecked();
+    expect(screen.getByRole("button", { name: "Edit Library tab" })).toBeInTheDocument();
 
     // The rows tab's rows live in the Recommendations designer.
-    expect(screen.getByText("Rows arranged in Home screens")).toBeInTheDocument();
+    expect(screen.getByText("Rows arranged in Home Screens")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Edit rows on Recommendations" })).toHaveAttribute(
       "href",
       "/recommendations?page=library%3A2%2Frecommended",
@@ -47,8 +43,7 @@ describe("Library tabs page", () => {
   it("opens the Recommendations designer from the rows tab instead of editing rows in the drawer", async () => {
     const { fake } = renderApp("/libraries/1/tabs");
 
-    await screen.findByRole("switch", { name: "Display Recommendations tab" }, WAIT);
-    fireEvent.click(screen.getByRole("button", { name: "Edit Recommendations tab" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Recommendations tab" }, WAIT));
     const dialog = await screen.findByRole("dialog", { name: "Edit Recommendations" }, WAIT);
 
     const rowsSection = within(dialog).getByRole("region", { name: "Rows on this tab" });
@@ -67,10 +62,12 @@ describe("Library tabs page", () => {
   it("deletes and resets a plugin library's own tabs", async () => {
     const { fake } = renderApp("/libraries/3/tabs");
 
-    expect(await screen.findByRole("switch", { name: "Display Subjects tab" }, WAIT)).toBeChecked();
+    expect(
+      await screen.findByRole("button", { name: "Edit Subjects tab" }, WAIT),
+    ).toBeInTheDocument();
     expect(screen.getByText("Plugin default")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reset to plugin tabs" })).toBeDisabled();
-    expect(screen.getByRole("switch", { name: "Display Authors tab" })).toBeChecked();
+    expect(screen.getByRole("button", { name: "Edit Authors tab" })).toBeInTheDocument();
 
     expect(screen.getByRole("link", { name: "Edit rows on Recommendations" })).toHaveAttribute(
       "href",
@@ -88,25 +85,25 @@ describe("Library tabs page", () => {
     expect(await screen.findByText("Customized")).toBeInTheDocument();
 
     const resetBtn = screen.getByRole("button", { name: "Reset to plugin tabs" });
-    expect(resetBtn).not.toBeDisabled();
+    await waitFor(() => expect(resetBtn).toBeEnabled(), WAIT);
     fireEvent.click(resetBtn);
     await settleUi(() => {
       expect(calls(fake, "DELETE", "/libraries/3/tabs")).toHaveLength(1);
     });
-    expect(await screen.findByRole("switch", { name: "Display Authors tab" })).toBeChecked();
+    expect(await screen.findByRole("button", { name: "Edit Authors tab" })).toBeInTheDocument();
     expect(screen.getByText("Plugin default")).toBeInTheDocument();
   });
 
   it("prevents hiding or deleting the last visible tab and restores standard tabs on reset", async () => {
     const { fake } = renderApp("/libraries/4/tabs");
 
-    const lastSwitch = await screen.findByRole(
-      "switch",
-      { name: "Display Weekend Picks tab" },
-      WAIT,
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Weekend Picks tab" }, WAIT));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Weekend Picks" }, WAIT);
+    const lastSwitch = within(dialog).getByRole("switch", { name: "Visible in Vela" });
     expect(lastSwitch).toBeChecked();
     expect(lastSwitch).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save tab" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), WAIT);
     expect(screen.getByRole("button", { name: "Delete Weekend Picks tab" })).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
@@ -114,14 +111,14 @@ describe("Library tabs page", () => {
       expect(calls(fake, "DELETE", "/libraries/4/tabs")).toHaveLength(1);
     });
     expect(
-      await screen.findByRole("switch", { name: "Display Recommendations tab" }),
-    ).toBeChecked();
-    expect(screen.getByRole("switch", { name: "Display Library tab" })).toBeChecked();
+      await screen.findByRole("button", { name: "Edit Recommendations tab" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit Library tab" })).toBeInTheDocument();
   });
 
   it("adds Collections (including Your collections), People, and Saved view tabs via /tabs/preview, toggles visibility, and saves", async () => {
     const { fake } = renderApp("/libraries/1/tabs");
-    await screen.findByRole("switch", { name: "Display Library tab" }, WAIT);
+    await screen.findByRole("button", { name: "Edit Library tab" }, WAIT);
 
     // 1. Add a "Collections by…" tab grouped by Decades, ordered Name A–Z
     fireEvent.click(screen.getByRole("button", { name: "Add tab" }));
@@ -249,8 +246,11 @@ describe("Library tabs page", () => {
       );
     });
 
-    // 4. Hide the Decades tab via its inline switch
-    fireEvent.click(screen.getByRole("switch", { name: "Display Decades tab" }));
+    // 4. Hide the Decades tab from its edit drawer.
+    fireEvent.click(screen.getByRole("button", { name: "Edit Decades tab" }));
+    const editDialog = await screen.findByRole("dialog", { name: "Edit Decades" }, WAIT);
+    fireEvent.click(within(editDialog).getByRole("switch", { name: "Visible in Vela" }));
+    fireEvent.click(within(editDialog).getByRole("button", { name: "Save tab" }));
     await settleUi(() => {
       expect(lastPutTabs(fake, 1)).toContainEqual(
         expect.objectContaining({

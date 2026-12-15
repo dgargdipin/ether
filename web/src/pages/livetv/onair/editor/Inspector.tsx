@@ -1,3 +1,4 @@
+import { changeSceneTiming, roleDuration } from "./scene-timing";
 import { sceneDisplayName } from "./scene-names";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Input, Select, Textarea, Popover } from "@braedonsaunders/appkit-ui";
@@ -85,14 +86,7 @@ export function Inspector(p: {
     time = p.time ?? 0;
   const changeScene = (next: StyleScene) =>
     p.onChange({ ...p.style, scenes: p.style.scenes.map((s) => (s.id === next.id ? next : s)) });
-  const duration = (value: number) =>
-    p.onChange({
-      ...p.style,
-      roles: { ...p.style.roles, [p.scene.role]: { duration: value } },
-      scenes: p.style.scenes.map((s) =>
-        s.role === p.scene.role ? { ...s, document: { ...s.document, duration: value } } : s,
-      ),
-    });
+  const duration = (value: number) => changeSceneTiming(p.style, p.scene.role, value, p.onChange);
   if (!layer)
     return (
       <section>
@@ -120,15 +114,7 @@ export function Inspector(p: {
               aria-label={t("Scene role")}
               onChange={(e) => {
                 const role = e.target.value as StyleScene["role"];
-                changeScene({
-                  ...p.scene,
-                  role,
-                  document: {
-                    ...p.scene.document,
-                    moment: role,
-                    duration: p.style.roles[role]?.duration ?? 8,
-                  },
-                });
+                changeSceneTiming(p.style, role, roleDuration(p.style, role), p.onChange, p.scene);
               }}
             >
               {ROLES.map((role) => (

@@ -79,9 +79,7 @@ func (s *fixtureSource) Close() error      { return nil }
 // 1080p WEB-DL, 720p WEB-DL) for every movie and episode in the local fixture
 // so normal Plex & Vela HTTP playback paths exercise real profile ranking.
 type fixtureMedia struct {
-	body       []byte
-	mu         sync.Mutex
-	lastOpened string
+	body []byte
 }
 
 func seasonsFor(q core.SearchRequest) []int {
@@ -191,16 +189,8 @@ func (m *fixtureMedia) CheckRelease(context.Context, string, []byte) (bool, erro
 	return true, nil
 }
 func (m *fixtureMedia) Open(_ context.Context, releaseID string, _ []byte) (core.MediaSource, error) {
-	m.mu.Lock()
-	m.lastOpened = releaseID
-	m.mu.Unlock()
 	payload := append([]byte("RELEASE:"+releaseID+"\n"), m.body...)
 	return &fixtureSource{id: releaseID, body: payload}, nil
-}
-func (m *fixtureMedia) lastRelease() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.lastOpened
 }
 func (m *fixtureMedia) Prefetch(context.Context, string, []byte, int64, int64) error { return nil }
 
@@ -233,7 +223,6 @@ type decideRecord struct {
 // fixtureTranscoder delegates to real transcode.Decide without invoking ffmpeg
 // and records every Decide call (including primary & lifted original evaluations).
 type fixtureTranscoder struct {
-	media   *fixtureMedia
 	mu      sync.Mutex
 	live    map[string]core.HLSSession
 	max     int
@@ -252,31 +241,27 @@ func (t *fixtureTranscoder) getRecords() []decideRecord {
 	return append([]decideRecord(nil), t.records...)
 }
 
-func (t *fixtureTranscoder) releaseHint(ctx context.Context, input string) string {
-	if strings.Contains(input, "2160p") || strings.Contains(input, "1080p") || strings.Contains(input, "720p") {
-		return input
-	}
-	if strings.HasPrefix(input, "http://") || strings.HasPrefix(input, "https://") {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, input, nil)
-		if err == nil {
-			req.Header.Set("Range", "bytes=0-127")
-			if resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req); err == nil {
-				buf, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
-				resp.Body.Close()
-				if s := string(buf); strings.HasPrefix(s, "RELEASE:") {
-					return s
-				}
-			}
-		}
-	}
-	if t.media != nil {
-		return t.media.lastRelease()
-	}
-	return input
-}
-
 func (t *fixtureTranscoder) Probe(ctx context.Context, input string) (*core.MediaInfo, error) {
-	hint := t.releaseHint(ctx, input)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, input, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Range", "bytes=0-127")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+	if err != nil {
+		return nil, err
+	}
+	// Multiple playback and warm-up requests can open different copies.
+	// Get the release ID from this probe's source instead of the latest open.
+	hint, _, _ := strings.Cut(string(buf), "\n")
+	if !strings.HasPrefix(hint, "RELEASE:") {
+		return nil, fmt.Errorf("fixture probe did not read a release ID (HTTP %d)", resp.StatusCode)
+	}
 	height, kbps, codec, audio, ch, container := 1080, 9000, "h264", "ac3", 6, "mkv"
 	switch {
 	case strings.Contains(hint, "2160p"):
@@ -557,6 +542,7 @@ func seedV0320Fixture(t *testing.T, dir string) fixtureIDs {
 		"availability": map[string]any{
 			"monitor": false,
 		},
+		"markers": map[string]any{"theIntroDb": false},
 		"frontends": map[string]any{
 			"plex":     map[string]any{"enabled": true},
 			"vela":     map[string]any{"enabled": true},
@@ -809,7 +795,7 @@ func runTwoStartupUpgradeVerification(t *testing.T, dir string, idsOut fixtureID
 	media := &fixtureMedia{body: []byte("fixture-media-payload")}
 
 	// Startup 1: runs config normalization + one-time App.migrateQualityRules + normal Run.
-	tc1 := &fixtureTranscoder{media: media, max: 64}
+	tc1 := &fixtureTranscoder{max: 64}
 	a1, stop1 := startEtherApp(t, dir, media, tc1, idsOut)
 	verifyAllEndpoints(t, "startup1", a1, tc1, idsOut)
 	stop1()
@@ -823,7 +809,7 @@ func runTwoStartupUpgradeVerification(t *testing.T, dir string, idsOut fixtureID
 	}
 
 	// Startup 2: reopen the exact same DataDir; migration must not repeat or duplicate rules.
-	tc2 := &fixtureTranscoder{media: media, max: 64}
+	tc2 := &fixtureTranscoder{max: 64}
 	a2, stop2 := startEtherApp(t, dir, media, tc2, idsOut)
 	verifyAllEndpoints(t, "startup2", a2, tc2, idsOut)
 	stop2()
@@ -996,7 +982,16 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 				"directPlay":   {"1"},
 				"directStream": {"1"},
 			}
+			if pc.client == appleTV {
+				// A current Apple TV 4K runs its own media decision engine.
+				// Without hasMDE this request exercises the legacy H.264-only
+				// tvOS conversion profile, whose output ceiling is 1080p.
+				q.Set("hasMDE", "1")
+			}
 			req := httptest.NewRequest(http.MethodGet, "http://localhost/video/:/transcode/universal/decision?"+q.Encode(), nil)
+			if pc.client == appleTV {
+				req.Header.Set("X-Plex-Model", "AppleTV14,1")
+			}
 			req.RemoteAddr = pc.remoteAddr
 			req.Header.Set("X-Plex-Token", pc.token)
 			req.Header.Set("X-Plex-Client-Identifier", "cid-"+pc.name)

@@ -16,8 +16,7 @@ import (
 const (
 	// DescriptiveSearchWaitBound caps how long a live search request waits for
 	// AI descriptive results before returning partial AI or keyword results.
-	// Production models answer a new query in about 12-15 s; 10 s missed them.
-	DescriptiveSearchWaitBound = 20 * time.Second
+	DescriptiveSearchWaitBound = 10 * time.Second
 	// DescriptiveSearchSettleDelay holds an uncached descriptive query briefly
 	// so search-as-you-type prefixes are superseded before starting an AI job.
 	DescriptiveSearchSettleDelay = 200 * time.Millisecond
@@ -43,6 +42,8 @@ type Search struct {
 	Details func(context.Context, []core.Title) ([]core.Title, error)
 	// PrefetchParents batches the inherited-policy reads for eligible child hits.
 	PrefetchParents func(context.Context, []core.RatingKey)
+	// CandidateParents reads local parent rows with the viewer's policy facts.
+	CandidateParents func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 
 	// WaitBound overrides DescriptiveSearchWaitBound when > 0.
 	WaitBound time.Duration
@@ -58,10 +59,16 @@ type descriptiveFlightKey struct {
 }
 
 type descriptiveFlight struct {
-	query  string
-	ctx    context.Context
-	cancel context.CancelFunc
-	refs   int
+	query      string
+	ctx        context.Context
+	cancel     context.CancelFunc
+	turn       context.Context
+	stopTurn   func() bool
+	viewer     *core.User
+	controller core.DescriptiveSearchController
+	refs       int
+	pending    bool
+	complete   bool
 }
 
 type descriptiveGate struct {
@@ -87,74 +94,93 @@ func searchViewerID(viewer *core.User) int64 {
 	return viewer.ID
 }
 
-// supersede cancels any active descriptive wait for (viewer, client) whose
-// normalized query differs from query. Idle fast path is a single atomic load.
-func (g *descriptiveGate) supersede(viewer *core.User, client, query string) (string, bool) {
-	if g == nil || g.active.Load() == 0 {
-		return "", false
+func (g *descriptiveGate) supersede(ctx context.Context, viewer *core.User, query string) {
+	if g.active.Load() == 0 || ctx.Err() != nil {
+		return
 	}
+	key := descriptiveFlightKey{viewer: searchViewerID(viewer), client: core.SearchClientFrom(ctx)}
 	norm := normalizeSearchQuery(query)
-	key := descriptiveFlightKey{viewer: searchViewerID(viewer), client: client}
 	g.mu.Lock()
-	cur := g.byClient[key]
-	if cur == nil || cur.query == norm {
-		g.mu.Unlock()
-		return "", false
+	defer g.mu.Unlock()
+	turn := core.SearchTurnLifetime(ctx)
+	if cur := g.byClient[key]; ctx.Err() == nil && (turn == nil || turn.Err() == nil) && cur != nil && cur.query != norm {
+		g.drop(key, cur, true)
 	}
-	prev := cur.query
+}
+
+func (g *descriptiveGate) enter(ctx context.Context, viewer *core.User, query string, ctrl core.DescriptiveSearchController) (context.Context, context.Context, func(string)) {
+	key := descriptiveFlightKey{viewer: searchViewerID(viewer), client: core.SearchClientFrom(ctx)}
+	norm := normalizeSearchQuery(query)
+	turn := core.SearchTurnLifetime(ctx)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if ctx.Err() != nil || (turn != nil && turn.Err() != nil) {
+		return ctx, nil, func(string) {}
+	}
+	entry := g.byClient[key]
+	if entry == nil || entry.query != norm || entry.turn != turn {
+		if entry != nil {
+			g.drop(key, entry, true)
+		}
+		slotCtx, cancel := context.WithCancel(context.Background())
+		entry = &descriptiveFlight{query: norm, ctx: slotCtx, cancel: cancel, turn: turn, viewer: viewer, controller: ctrl}
+		g.byClient[key] = entry
+		g.active.Add(1)
+		if turn != nil {
+			entry.stopTurn = context.AfterFunc(turn, func() {
+				g.mu.Lock()
+				defer g.mu.Unlock()
+				g.drop(key, entry, true)
+			})
+		}
+	}
+	entry.refs++
+	readCtx := core.WithDescribeSubscription(ctx, entry.ctx, func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		entry.complete = true
+		if entry.refs == 0 {
+			g.drop(key, entry, false)
+		}
+	})
+	return readCtx, entry.ctx, func(state string) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		entry.refs--
+		if state != "" {
+			entry.pending = describePending(state)
+		}
+		if entry.refs == 0 && (entry.complete || !entry.pending) {
+			g.drop(key, entry, false)
+		}
+	}
+}
+
+// drop removes only this generation. The controller may cancel a shared job
+// only after the last client has left it. Callers hold g.mu.
+func (g *descriptiveGate) drop(key descriptiveFlightKey, entry *descriptiveFlight, superseded bool) {
+	if g.byClient[key] != entry {
+		return
+	}
 	delete(g.byClient, key)
-	g.active.Add(-1)
-	cancel := cur.cancel
-	g.mu.Unlock()
-	cancel()
-	return prev, true
+	defer g.active.Add(-1)
+	if entry.stopTurn != nil {
+		entry.stopTurn()
+	}
+	entry.cancel()
+	if !superseded || entry.complete || entry.controller == nil {
+		return
+	}
+	for key2, other := range g.byClient {
+		if key2.viewer == key.viewer && other.query == entry.query {
+			return
+		}
+	}
+	entry.controller.CancelDescribeSearch(entry.viewer, entry.query)
 }
 
-func (g *descriptiveGate) enter(viewer *core.User, client, query string) (context.Context, string, bool, func()) {
-	norm := normalizeSearchQuery(query)
-	key := descriptiveFlightKey{viewer: searchViewerID(viewer), client: client}
-	g.mu.Lock()
-	var prevQuery string
-	var superseded bool
-	var prevCancel context.CancelFunc
-	cur := g.byClient[key]
-	if cur != nil && cur.query == norm && cur.ctx.Err() == nil {
-		cur.refs++
-		entry := cur
-		g.mu.Unlock()
-		return entry.ctx, "", false, func() { g.leave(key, entry) }
-	}
-	if cur != nil {
-		prevQuery = cur.query
-		superseded = cur.query != norm
-		prevCancel = cur.cancel
-		delete(g.byClient, key)
-		g.active.Add(-1)
-	}
-	slotCtx, cancel := context.WithCancel(context.Background())
-	entry := &descriptiveFlight{query: norm, ctx: slotCtx, cancel: cancel, refs: 1}
-	g.byClient[key] = entry
-	g.active.Add(1)
-	g.mu.Unlock()
-	if prevCancel != nil {
-		prevCancel()
-	}
-	return slotCtx, prevQuery, superseded, func() { g.leave(key, entry) }
-}
-
-func (g *descriptiveGate) leave(key descriptiveFlightKey, entry *descriptiveFlight) {
-	g.mu.Lock()
-	entry.refs--
-	var cancel context.CancelFunc
-	if entry.refs <= 0 && g.byClient[key] == entry {
-		delete(g.byClient, key)
-		g.active.Add(-1)
-		cancel = entry.cancel
-	}
-	g.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+func describePending(state string) bool {
+	return state == "partial" || state == "pending"
 }
 
 func (s Search) flightGate() *descriptiveGate {
@@ -191,42 +217,35 @@ func (s Search) withViewer(ctx context.Context, viewer *core.User) context.Conte
 	})
 }
 
-func mergeRankedSearchTitles(titles, people []core.Title) []core.Title {
-	if len(people) == 0 {
-		return titles
-	}
-	if len(titles) == 0 {
-		return people
-	}
-	out := make([]core.Title, 0, len(titles)+len(people))
-	at := make(map[core.RatingKey]int, len(titles)+len(people))
-	for _, t := range titles {
-		if idx, ok := at[t.Key]; ok {
-			if t.SearchScore > out[idx].SearchScore {
-				out[idx] = t
+// mergeRankedSearchTitles keeps the entire winning row for each scoped key.
+// Source order breaks ties between otherwise equally ranked rows for one key.
+func mergeRankedSearchTitles(groups ...[]core.Title) []core.Title {
+	var out []core.Title
+	at := make(map[core.RatingKey]int)
+	for _, group := range groups {
+		for _, title := range group {
+			if idx, ok := at[title.Key]; ok {
+				if compareRankedSearchTitles(title, out[idx]) < 0 {
+					out[idx] = title
+				}
+				continue
 			}
-			continue
+			at[title.Key] = len(out)
+			out = append(out, title)
 		}
-		at[t.Key] = len(out)
-		out = append(out, t)
 	}
-	for _, t := range people {
-		if idx, ok := at[t.Key]; ok {
-			if t.SearchScore > out[idx].SearchScore {
-				out[idx] = t
-			}
-			continue
-		}
-		at[t.Key] = len(out)
-		out = append(out, t)
-	}
-	slices.SortStableFunc(out, func(a, b core.Title) int {
-		if c := cmp.Compare(b.SearchScore, a.SearchScore); c != 0 {
-			return c
-		}
-		return cmp.Compare(b.Popularity, a.Popularity)
-	})
+	slices.SortFunc(out, compareRankedSearchTitles)
 	return out
+}
+
+func compareRankedSearchTitles(a, b core.Title) int {
+	if c := cmp.Compare(b.SearchScore, a.SearchScore); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(b.Popularity, a.Popularity); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Key, b.Key)
 }
 
 func titleWindowCoversWeakPeople(items []core.Title, want int) bool {
@@ -257,24 +276,42 @@ func (s Search) visibleCandidates(ctx context.Context, viewer *core.User, raw []
 	var eligible []core.Title
 	for i := range raw {
 		title := &raw[i]
-		if (len(types) == 0 || types[title.Type]) && s.Visibility.TitleAllowed(viewer, title) {
+		if (len(types) == 0 || types[title.Type]) && s.Visibility.TitleAllowedContext(ctx, viewer, title) {
 			eligible = append(eligible, *title)
 		}
 	}
 	available := s.Visibility.Available(ctx, viewer, eligible)
-	if s.PrefetchParents != nil {
-		parents := make([]core.RatingKey, 0, len(available))
-		for _, title := range available {
-			if title.ShowKey != 0 {
-				parents = append(parents, title.ShowKey)
-			}
+	vis := s.Visibility
+	var parents []core.RatingKey
+	for _, title := range available {
+		if title.ShowKey != 0 {
+			parents = append(parents, title.ShowKey)
 		}
-		if len(parents) > 0 {
+	}
+	if len(parents) > 0 {
+		var rows map[core.RatingKey]core.Title
+		if core.SearchCandidatesFrom(ctx) != nil && s.CandidateParents != nil {
+			rows, _ = s.CandidateParents(ctx, viewer, parents)
+		}
+		if rows != nil {
+			get := vis.GetTitle
+			vis.GetTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+				if parent, ok := rows[key]; ok {
+					return &parent, nil
+				}
+				// Missing, pinned and provider-only parents retain their
+				// existing lookup and policy.
+				if get == nil {
+					return nil, core.ErrNotFound
+				}
+				return get(ctx, key)
+			}
+		} else if s.PrefetchParents != nil {
 			s.PrefetchParents(ctx, parents)
 		}
 	}
 	return slices.DeleteFunc(available, func(title core.Title) bool {
-		return title.ShowKey != 0 && !s.Visibility.Playable(ctx, viewer, &title)
+		return title.ShowKey != 0 && !vis.Playable(ctx, viewer, &title)
 	})
 }
 
@@ -395,7 +432,7 @@ func HasPersonOrTitleMatch(keyword []core.Title) bool {
 // results: any query of two or more words without a strong title or full-name
 // person match is descriptive when AI descriptive search is configured.
 func IsDescriptiveQuery(query string, keyword []core.Title, aiAvailable bool) bool {
-	if !aiAvailable || core.IsShortSearch(query) || HasPersonOrTitleMatch(keyword) {
+	if !aiAvailable || core.IsShortSearch(query) || HasPersonOrTitleMatch(keyword) || namesTitle(query, keyword) {
 		return false
 	}
 	return len(strings.Fields(query)) >= 2
@@ -412,14 +449,10 @@ func (s Search) Resolve(ctx context.Context, viewer *core.User, query string, ty
 			return SearchResults{}, err
 		}
 		if !IsDescriptiveQuery(query, keyword, ds.DescriptiveSearchAvailable()) {
-			if prev, superseded := s.flightGate().supersede(viewer, core.SearchClientFrom(ctx), query); superseded {
-				if ctrl, ok := s.Vibe.Source.(core.DescriptiveSearchController); ok {
-					ctrl.CancelDescribeSearch(viewer, prev)
-				}
-			}
+			s.flightGate().supersede(ctx, viewer, query)
 			return SearchResults{Items: keyword}, nil
 		}
-		collection, aiItems, handled, err := s.resolveDescriptive(ctx, viewer, query, types, collections)
+		collection, aiItems, handled, err := s.resolveDescriptive(ctx, viewer, query, types, collections, true)
 		if err != nil {
 			return SearchResults{}, err
 		}
@@ -502,14 +535,10 @@ func (s Search) Keyword(ctx context.Context, viewer *core.User, query string, ty
 		return keyword, nil
 	}
 	if !IsDescriptiveQuery(query, keyword, ds.DescriptiveSearchAvailable()) {
-		if prev, superseded := s.flightGate().supersede(viewer, core.SearchClientFrom(ctx), query); superseded {
-			if ctrl, ok := s.Vibe.Source.(core.DescriptiveSearchController); ok {
-				ctrl.CancelDescribeSearch(viewer, prev)
-			}
-		}
+		s.flightGate().supersede(ctx, viewer, query)
 		return keyword, nil
 	}
-	_, aiItems, handled, err := s.resolveDescriptive(ctx, viewer, query, types, false)
+	_, aiItems, handled, err := s.resolveDescriptive(ctx, viewer, query, types, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -523,21 +552,23 @@ func (s Search) Keyword(ctx context.Context, viewer *core.User, query string, ty
 	return merged, nil
 }
 
-func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query string, types []core.MediaType, wantCollection bool) (*core.Collection, []core.Title, bool, error) {
+func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query string, types []core.MediaType, wantCollection, wait bool) (*core.Collection, []core.Title, bool, error) {
 	ds, ok := s.Vibe.Source.(core.DescriptiveSearcher)
 	if !ok || !ds.DescriptiveSearchAvailable() {
 		return nil, nil, false, nil
 	}
-	ctrl, _ := s.Vibe.Source.(core.DescriptiveSearchController)
-	client := core.SearchClientFrom(ctx)
-	slotCtx, prevQuery, superseded, release := s.flightGate().enter(viewer, client, query)
-	defer release()
-	if superseded && ctrl != nil {
-		ctrl.CancelDescribeSearch(viewer, prevQuery)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, false, err
 	}
+	ctrl, _ := s.Vibe.Source.(core.DescriptiveSearchController)
+	readCtx, slotCtx, release := s.flightGate().enter(ctx, viewer, query, ctrl)
+	if slotCtx == nil {
+		return nil, nil, false, ctx.Err()
+	}
+	var result core.DescriptiveResult
+	defer func() { release(result.State) }()
 
-	localResponse := core.LocalResponse(ctx)
-	if !localResponse && (ctrl == nil || !ctrl.DescribeCached(viewer, query)) {
+	if ctrl == nil || !ctrl.DescribeCached(viewer, query) {
 		settle := s.SettleDelay
 		if settle == 0 {
 			settle = DescriptiveSearchSettleDelay
@@ -562,10 +593,12 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 		return nil, nil, false, err
 	}
 
-	baseCtx := core.WithCatalogViewer(fullSearch(ctx), viewer)
-	var result core.DescriptiveResult
-	if localResponse {
+	baseCtx := core.WithCatalogViewer(fullSearch(readCtx), viewer)
+	if !wait {
 		result, _ = ds.DescribeSearch(baseCtx, viewer, query, false)
+		if result.State == "pending" || result.State == "partial" || result.State == "busy" {
+			core.SearchPendingFrom(ctx).Mark()
+		}
 	} else {
 		bound := s.WaitBound
 		if bound <= 0 {
@@ -583,9 +616,6 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 		}
 	}
 	if slotCtx.Err() != nil {
-		if ctrl != nil {
-			ctrl.CancelDescribeSearch(viewer, query)
-		}
 		return nil, nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {

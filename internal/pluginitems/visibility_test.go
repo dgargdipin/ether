@@ -13,7 +13,7 @@ import (
 // Ordered policy, indexed facet and preview must all describe the same set.
 func TestPluginVisibilityAndEnvelopeFacets(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	decl := sampleBookDecl()
 	decl.Fields = append(decl.Fields, plugins.KindField{Key: "studio", Type: "string", Label: "Studio", Indexed: true})
 	if _, err := s.UpsertKind(ctx, "community.books", 10, decl, false); err != nil {
@@ -21,7 +21,7 @@ func TestPluginVisibilityAndEnvelopeFacets(t *testing.T) {
 	}
 	items := []core.KindItem{
 		{ID: "a", Level: "series", Title: "Alpha", Year: 1990, Rating: 8.5, Released: 100, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["fantasy"]`), "studio": json.RawMessage(`"Acme"`)}},
-		{ID: "b", Level: "series", Title: "Beta", Year: 2020, Rating: 9.5, Released: 200, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["scifi"]`)}},
+		{ID: "b", Level: "series", Title: "Beta", Year: 2020, Rating: 9, Released: 200, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["scifi"]`)}},
 	}
 	if _, err := s.UpsertItems(ctx, "community.books", "book", items); err != nil {
 		t.Fatal(err)
@@ -59,6 +59,13 @@ func TestPluginVisibilityAndEnvelopeFacets(t *testing.T) {
 			t.Fatalf("%s filter: %+v %v", field, filtered, err)
 		}
 	}
+	for _, level := range []string{"series", ""} {
+		page, err := s.Facets(ctx, 10, level, "rating", 10)
+		if err != nil || len(page.Values) != 2 || page.Values[0].Value != "8.5" || page.Values[1].Value != "9" {
+			t.Fatalf("rating facets at level %q = %+v, %v", level, page.Values, err)
+		}
+	}
+
 	preview, err := s.PreviewVisibility(ctx, core.Library{ID: 10}, specs, "hide")
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +99,7 @@ func TestPluginVisibilityAndEnvelopeFacets(t *testing.T) {
 // negation, previews and direct item visibility; unknown keys fail closed.
 func TestDeclaredFacetRules(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	decl := sampleBookDecl()
 	if _, err := s.UpsertKind(ctx, "community.books", 10, decl, false); err != nil {
 		t.Fatal(err)
@@ -138,7 +145,7 @@ func TestDeclaredFacetRules(t *testing.T) {
 
 func TestFilterVisibleIDs(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	decl := sampleBookDecl()
 	if _, err := s.UpsertKind(ctx, "community.books", 10, decl, false); err != nil {
 		t.Fatal(err)
@@ -211,7 +218,7 @@ func TestFilterVisibleIDs(t *testing.T) {
 
 func TestPluginCatalogueSelectionUsesRulesAndPreservesMatchingContainers(t *testing.T) {
 	ctx := t.Context()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	const plugin = "community.books"
 	decl := sampleBookDecl()
 	decl.Library.CatalogueField = "catalogue"

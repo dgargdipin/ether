@@ -180,10 +180,17 @@ func TestConsoleHTTPBlocklistHealthForgetHistory(t *testing.T) {
 	if got := f.takeInvalidated(); len(got) != 1 || got[0] != matrixTitle().Key {
 		t.Fatalf("block invalidated %v", got)
 	}
-	var e apiError
-	if code := f.do(t, "POST", "/pins", `{"key":"`+key+`","releaseId":"hd"}`, &e); code != 409 || e.Error.Code != "blocked" {
-		t.Fatalf("pin blocked status %d %+v", code, e)
+	var pin Pin
+	if code := f.do(t, "POST", "/pins", `{"key":"`+key+`","releaseId":"hd"}`, &pin); code != 200 || !pin.BlocklistRemoved {
+		t.Fatalf("pin should remove the owner block: status %d, pin %+v", code, pin)
 	}
+	if code := f.do(t, "POST", "/blocklist", `{"releaseId":"hd","key":"`+key+`","reason":"bad subs"}`, &entry); code != 200 {
+		t.Fatalf("blocking after pinning: status %d", code)
+	}
+	if _, ok := f.svc.PinFor(matrixTitle().Key); ok {
+		t.Fatal("later block should remove the pin")
+	}
+	f.takeInvalidated()
 
 	var health HealthResult
 	if code := f.do(t, "POST", "/health", `{"key":"`+key+`","releaseId":"sd720"}`, &health); code != 200 {
@@ -239,12 +246,21 @@ func TestConsoleHTTPBlocklistHealthForgetHistory(t *testing.T) {
 		Items []HistoryRecord
 		Total int
 	}
-	if f.do(t, "GET", "/history?key="+key, "", &hist); hist.Total != 1 || hist.Items[0].ReleaseID != "hd" {
-		t.Fatalf("history %+v", hist)
+	// Forget clears cached search results. Both the earlier manual search
+	// and the later resolve remain in history, newest first.
+	wantStages := []string{"resolve", "search"}
+	if code := f.do(t, "GET", "/history?key="+key, "", &hist); code != http.StatusOK || hist.Total != len(wantStages) || len(hist.Items) != len(wantStages) {
+		t.Fatalf("history status %d, want two entries: %+v", code, hist)
 	}
-	var full HistoryRecord
-	if code := f.do(t, "GET", "/history/"+itoa(hist.Items[0].ID), "", &full); code != 200 || full.Trace == nil || len(full.Trace.Candidates) == 0 {
-		t.Fatalf("history entry %d %+v", code, full)
+	for i, stage := range wantStages {
+		item := hist.Items[i]
+		if item.ReleaseID != "hd" || item.Outcome.Stage != stage || item.Outcome.State != core.AttemptSucceeded {
+			t.Fatalf("want successful %s for hd, got %+v", stage, item)
+		}
+		var full HistoryRecord
+		if code := f.do(t, "GET", "/history/"+itoa(item.ID), "", &full); code != http.StatusOK || full.Trace == nil || len(full.Trace.Candidates) == 0 || full.Trace.Outcome.Stage != stage {
+			t.Fatalf("want %s trace with candidates, got status %d: %+v", stage, code, full)
+		}
 	}
 	if code := f.do(t, "GET", "/history/0", "", nil); code != 400 {
 		t.Fatalf("bad id status %d", code)

@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/personalize"
+	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
 func TestHomeDesignerWire(t *testing.T) {
@@ -115,7 +116,7 @@ func TestHomeDesignerWire(t *testing.T) {
 				pageRows[i].Placement.Position = i + 1
 			}
 		}
-		saved, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Revision: revision, Length: core.PageLength{Rows: 4}, Rows: pageRows})
+		saved, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Revision: revision, Rows: pageRows})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -211,7 +212,9 @@ func TestHomeDesignerWire(t *testing.T) {
 					}
 				}
 				t.Logf("%s UserViews = %v", protocol, folders)
-				check(string(protocol)+" Latest shelves", served, want)
+				// Continue Watching is the native Resume section, not a folder.
+				shelves := slices.DeleteFunc(slices.Clone(want), func(name string) bool { return name == "Continue Watching" })
+				check(string(protocol)+" Latest shelves", served, shelves)
 				if protocol == "emby" {
 					var sections struct {
 						Items []struct{ SectionType, CollectionID string }
@@ -219,7 +222,11 @@ func TestHomeDesignerWire(t *testing.T) {
 					read(t, "/Users/"+userID+"/HomeSections", &sections)
 					var got []string
 					for _, section := range sections.Items {
-						if section.SectionType != "SmallLibraryTiles" {
+						switch section.SectionType {
+						case "SmallLibraryTiles":
+						case "Resume":
+							got = append(got, "Continue Watching")
+						default:
 							got = append(got, namesByID[section.CollectionID])
 						}
 					}
@@ -241,4 +248,67 @@ func TestHomeDesignerWire(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("watchlist per library", func(t *testing.T) {
+		released := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+		show := core.Title{Key: core.ShowKey(800), IDs: core.IDs{TMDB: 800}, Type: core.TypeShow, Title: "Saved show", Year: 2000,
+			Released: released, LastAirDate: released.AddDate(0, 0, 63), LeafCount: 10, PosterPath: "/poster.jpg"}
+		if err := a.catalog.UpsertTitle(ctx, show, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.watchlist.SaveSettings(ctx, watchlist.Settings{Enabled: true, CheckHours: 6}); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []core.RatingKey{core.MovieKey(1), show.Key} {
+			if err := a.watchlist.Remind(core.WithLocalResponse(ctx), owner, key); err != nil {
+				t.Fatalf("save %s on watchlist: %v", key, err)
+			}
+		}
+		row := core.Row{Name: "Saved {library}", Source: core.RowSource{Kind: personalize.KindWatchlist},
+			Scope:     core.RowScope{PerLibrary: true, Libraries: []core.LibraryID{core.LibraryShows, core.LibraryMovies}},
+			Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: audience}}
+		if _, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Revision: revision, Rows: []core.Row{row}, ListOrder: true}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"Saved TV Shows", "Saved Movies"}
+		var plex struct {
+			MediaContainer struct{ Hub []struct{ Title string } }
+		}
+		clients["plex"](t, "/hubs", &plex)
+		var vela struct{ Rows []struct{ Name string } }
+		clients["vela"](t, "/vela/v0/bootstrap", &vela)
+		var plexNames, velaNames []string
+		for _, hub := range plex.MediaContainer.Hub {
+			plexNames = append(plexNames, hub.Title)
+		}
+		for _, row := range vela.Rows {
+			velaNames = append(velaNames, row.Name)
+		}
+		for protocol, titles := range map[string][]string{"plex": plexNames, "vela": velaNames} {
+			if !slices.Equal(titles, want) {
+				t.Errorf("%s watchlist shelves = %v, want %v", protocol, titles, want)
+			}
+		}
+		userID, err := ids.GUID(ids.User, owner.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for protocol, path := range map[core.Protocol]string{
+			"jellyfin": "/UserViews?includeExternalContent=false&userId=" + userID,
+			"emby":     "/Users/" + userID + "/Views",
+		} {
+			var views struct{ Items []struct{ Name string } }
+			clients[protocol](t, path, &views)
+			var saved []string
+			for _, view := range views.Items {
+				if strings.HasPrefix(view.Name, "Saved ") {
+					saved = append(saved, view.Name)
+				}
+			}
+			if !slices.Equal(saved, want) {
+				t.Errorf("%s watchlist views = %v, want %v", protocol, saved, want)
+			}
+		}
+	})
+
 }

@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/store"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func init() {
@@ -46,18 +47,29 @@ func (s *Service) SaveNewsletter(ctx context.Context, v NewsletterSettings) erro
 	_, err := s.db.ExecContext(ctx, `UPDATE stats_newsletter_settings SET enabled=?,weekday=?,hour=?,user_id=?,next_due=? WHERE id=1`, store.BoolInt(v.Enabled), v.Weekday, v.Hour, v.UserID, due.Unix())
 	return err
 }
+
+// NewsletterReport carries the same window and counters used to render HTML.
+type NewsletterReport struct {
+	ViewingReport
+	HTML string
+}
+
 func (s *Service) RenderNewsletter(ctx context.Context, userID int64) (string, error) {
-	until := s.opts.Now().UTC()
-	v, err := s.Summary(ctx, until.AddDate(0, 0, -7), until, userID)
+	report, err := s.renderNewsletter(ctx, s.opts.Now().UTC(), userID)
+	return report.HTML, err
+}
+
+func (s *Service) renderNewsletter(ctx context.Context, until time.Time, userID int64) (NewsletterReport, error) {
+	v, err := s.Report(ctx, until.AddDate(0, 0, -7), until, userID)
 	if err != nil {
-		return "", err
+		return NewsletterReport{}, err
 	}
 	var b bytes.Buffer
 	err = newsletterTemplate.Execute(&b, struct {
-		Summary
+		ViewingReport
 		Hours string
 	}{v, fmt.Sprintf("%.1f", float64(v.WatchedMS)/3600000)})
-	return b.String(), err
+	return NewsletterReport{ViewingReport: v, HTML: b.String()}, err
 }
 
 // MaybeNewsletter claims each weekly slot in a durable ledger before enqueueing.
@@ -82,11 +94,11 @@ func (s *Service) MaybeNewsletter(ctx context.Context) error {
 	}
 	if n > 0 {
 		status := "queued"
-		html, renderErr := s.RenderNewsletter(ctx, v.UserID)
+		report, renderErr := s.renderNewsletter(ctx, now, v.UserID)
 		if renderErr != nil {
 			err = renderErr
 		} else {
-			err = s.opts.Newsletter(ctx, html)
+			err = s.opts.Newsletter(ctx, report)
 		}
 		if err != nil {
 			status = "failed"

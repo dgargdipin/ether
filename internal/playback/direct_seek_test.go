@@ -53,7 +53,9 @@ func TestDirectSeekCuesReplay(t *testing.T) {
 	}))
 	defer cdn.Close()
 	svc := debrid.NewService(config.Debrid{ReadAheadChunks: -1}, debrid.Options{})
-	eng := debrid.NewEngine(svc, debrid.EngineOptions{})
+	eng := debrid.NewEngine(svc, debrid.EngineOptions{WrapMediaTransport: func(next http.RoundTripper) http.RoundTripper {
+		return providerFixtureTransport{origin: cdn.URL, next: next}
+	}})
 	defer eng.Close()
 	payload := debrid.Payload{ReleaseID: "A", Provider: "torbox-0", Kind: "torbox", InfoHash: "0123456789012345678901234567890123456789", Path: "movie.mkv", Size: size, URL: cdn.URL, Expires: time.Now().Add(time.Hour)}
 	src, err := eng.Open(t.Context(), "A", payload.Encode())

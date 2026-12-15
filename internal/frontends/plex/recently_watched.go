@@ -2,9 +2,11 @@ package plex
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/frontend"
 	"net/url"
 	"strconv"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // recentlyWatchedHub shares the listing parser and indexed query with See All,
@@ -17,10 +19,14 @@ func (s *Server) recentlyWatchedHub(ctx context.Context, pr *Request, sec Sectio
 		prefix, title = "tv", "Recently Watched Episodes"
 	}
 	q := url.Values{"sort": {"lastViewedAt:desc"}, "unwatched": {"0"}, "viewOffset": {"0"}}
-	if kind == frontend.TypeEpisode {
-		q.Set("type", "4")
+	_, local := localLibraryScope(ctx)
+	if kind == frontend.TypeEpisode || local && sec.Mixed {
+		q.Set("type", strconv.Itoa(typeNumber(kind)))
 	}
 	br := s.parseBrowse(ctx, sec, kind, pr.User, q, q.Encode())
+	if local {
+		br.q.Filter, _ = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
+	}
 	page := *pr
 	page.HasPage = true
 	page.Start = 0
@@ -34,5 +40,6 @@ func (s *Server) recentlyWatchedHub(ctx context.Context, pr *Request, sec Sectio
 		items = items[:max(count, 0)]
 	}
 	id := strconv.Itoa(sec.ID)
-	return hubSpec{Hub: frontend.Hub{ID: prefix + ".recentlyviewed." + id, Context: "hub." + prefix + ".recentlyviewed", Title: title, Type: kind, Style: "shelf", Items: items, More: more || total > len(items)}, key: "/library/sections/" + id + "/all?" + q.Encode(), noPromoted: true}, nil
+	secCopy := sec
+	return hubSpec{Hub: frontend.Hub{ID: prefix + ".recentlyviewed." + id, Context: "hub." + prefix + ".recentlyviewed", Title: title, TitleMessage: rowtext.Label(title), Type: kind, Style: "shelf", Items: items, More: more || total > len(items)}, key: "/library/sections/" + id + "/all?" + q.Encode(), noPromoted: true, renderSec: &secCopy}, nil
 }

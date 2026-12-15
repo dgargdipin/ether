@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -121,8 +122,7 @@ func TestPreferredOpenFailureNotesPin(t *testing.T) {
 	}
 }
 
-// Content that is not this title (a pack without the requested episode)
-// and a runtime that does not match the title are rejections.
+// A missing pack file can fail, while a runtime mismatch is only a heuristic.
 func TestPreferredOpenRejectionNotesPin(t *testing.T) {
 	t.Run("wrong content", func(t *testing.T) {
 		h, pins := openFailureHarness(t, fmt.Errorf("open A: %w", core.ErrWrongContent))
@@ -132,12 +132,12 @@ func TestPreferredOpenRejectionNotesPin(t *testing.T) {
 	t.Run("runtime", func(t *testing.T) {
 		h := newHarness(t, []*fakeRelease{mkv("B", 6<<20, time.Minute), mkv("A", 4<<20, 40*time.Minute)}, []string{"A", "B"})
 		pins := selectPreference(h)
-		playsB(t, h, "reject")
-		if note := onlyNote(t, pins, true); !strings.Contains(note.reason, "runtime") {
-			t.Fatalf("reason %q", note.reason)
+		ps, err := h.m.Prepare(t.Context(), owner, movieKey, defaultCaps("runtime"))
+		if err != nil || ps == nil || ps.Resolution.Release.ID != "A" {
+			t.Fatalf("runtime mismatch displaced the pin: %v", err)
 		}
-		if h.resolver.isBad("A") {
-			t.Fatal("a title rejection blocklisted the preference")
+		if h.resolver.isBad("A") || len(pins.noted()) != 0 {
+			t.Fatal("runtime mismatch recorded a failure on the pin")
 		}
 	})
 }
@@ -168,16 +168,14 @@ func consensusHarness(t *testing.T, alternates ...string) (*harness, *openFailur
 	return h, selectPreference(h)
 }
 
-// A runtime mismatch of the preference held back while other candidates
-// were probed is reported as rejected, once, when the rejection becomes
-// final: the next release matches the title (the pending commit), or the
-// alternates outvote the catalogue runtime (two votes: the held fallback
-// adopted after the last candidate; three: consensus reached while probing).
-func TestPreferredDeferredRejectionNotesPin(t *testing.T) {
+// A pinned release bypasses runtime voting and deferred identity rejections.
+func TestPreferredReleaseBypassesRuntimeVoting(t *testing.T) {
 	t.Run("pending commit", func(t *testing.T) {
 		h, pins := deferredHarness(t, mkv("B", 100_000, 98*time.Minute))
-		playsB(t, h, "deferred")
-		onlyNote(t, pins, true)
+		ps, err := h.m.Prepare(t.Context(), owner, movieKey, defaultCaps("deferred"))
+		if err != nil || ps == nil || ps.Resolution.Release.ID != "A" || len(pins.noted()) != 0 {
+			t.Fatalf("runtime mismatch displaced the pin: %v", err)
+		}
 	})
 	for _, tc := range []struct {
 		name       string
@@ -192,24 +190,11 @@ func TestPreferredDeferredRejectionNotesPin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if id := h.m.lookup(ps.ID).current().releaseID(); id == "A" {
-				t.Fatalf("session played the disagreeing preference")
+			if id := h.m.lookup(ps.ID).current().releaseID(); id != "A" || len(pins.noted()) != 0 {
+				t.Fatalf("runtime consensus displaced the pin: %s", id)
 			}
-			onlyNote(t, pins, true)
 		})
 	}
-}
-
-// cancellingRejects cancels the open while the runtime rejection is stored,
-// as a viewer leaving at that moment does.
-type cancellingRejects struct {
-	*openFailurePins
-	cancel context.CancelFunc
-}
-
-func (r cancellingRejects) RejectRelease(context.Context, core.RatingKey, core.Release) error {
-	r.cancel()
-	return nil
 }
 
 func openSession(t *testing.T, h *harness, client string) (*session, core.QualityProfile) {
@@ -223,61 +208,20 @@ func openSession(t *testing.T, h *harness, client string) (*session, core.Qualit
 	return s, profile
 }
 
-// Control: a held-back rejection of the preference is reported only while
-// its open is live: not when the open was cancelled while the rejection was
-// stored (the pending commit and both consensus paths), and not once the
-// prepare deadline passed.
-func TestPreferredRejectionNeedsLiveOpen(t *testing.T) {
-	cancelled := func(t *testing.T, h *harness, pins *openFailurePins) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		h.m.deps.Resolver = cancellingRejects{openFailurePins: pins, cancel: cancel}
-		s, profile := openSession(t, h, "cancel")
-		if g, err := h.m.openInitial(ctx, s, profile); err == nil && g != nil {
-			h.m.dropGeneration(g)
-		}
-		if ctx.Err() == nil {
-			t.Fatal("fixture: the open was not cancelled")
-		}
-		if notes := pins.noted(); len(notes) != 0 {
-			t.Fatalf("reported after the open was cancelled: %+v", notes)
-		}
+func TestCancelledPinnedOpenLeavesPinStatusAlone(t *testing.T) {
+	h, pins := openFailureHarness(t, transientOpenError)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s, profile := openSession(t, h, "cancel")
+	if g, err := h.m.openInitial(ctx, s, profile); g != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled open: generation=%v err=%v", g, err)
 	}
-	t.Run("cancelled during the pending commit", func(t *testing.T) {
-		h, pins := deferredHarness(t, mkv("B", 100_000, 98*time.Minute))
-		cancelled(t, h, pins)
-	})
-	t.Run("cancelled during two-vote consensus", func(t *testing.T) {
-		h, pins := consensusHarness(t, "B", "C")
-		cancelled(t, h, pins)
-	})
-	t.Run("cancelled during three-vote consensus", func(t *testing.T) {
-		h, pins := consensusHarness(t, "B", "C", "D")
-		cancelled(t, h, pins)
-	})
-	t.Run("prepare deadline passed", func(t *testing.T) {
-		b := mkv("B", 100_000, 98*time.Minute)
-		b.ReadDelay = time.Second
-		h, pins := deferredHarness(t, b)
-		s, profile := openSession(t, h, "deadline")
-		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-		defer cancel()
-		if g, err := h.m.openInitial(ctx, s, profile); err == nil && g != nil {
-			h.m.dropGeneration(g)
-		}
-		if ctx.Err() == nil {
-			t.Fatal("fixture: the open finished before its deadline")
-		}
-		if notes := pins.noted(); len(notes) != 0 {
-			t.Fatalf("reported after the prepare deadline: %+v", notes)
-		}
-	})
+	if notes := pins.noted(); len(notes) != 0 {
+		t.Fatalf("cancelled open reported a pin failure: %+v", notes)
+	}
 }
 
-// Control: a warm-up (here the play-intent metadata probe, which walks the
-// candidates) that reaches the three-vote consensus rejecting the
-// preference reports nothing; only a Play does.
-func TestPrewarmReportsNoPreferredRejection(t *testing.T) {
+func TestPrewarmDoesNotRejectPinnedRuntime(t *testing.T) {
 	h, pins := consensusHarness(t, "B", "C", "D")
 	caps := defaultCaps("warm")
 	if err := h.m.ProbePlayMetadata(t.Context(), owner, movieKey, caps); err != nil {
@@ -285,11 +229,11 @@ func TestPrewarmReportsNoPreferredRejection(t *testing.T) {
 	}
 	waitWarm(t, h, owner.ID, caps.ClientID, movieKey)
 	updated := h.m.deps.Catalog.(*namesakeCatalog).updated[movieKey]
-	if got := pins.rejected(); len(got) != 1 || got[0] != "A" || updated == 0 {
-		t.Fatalf("fixture: the warm-up did not reject the preference by consensus: %v (runtime %v)", got, updated)
+	if got := pins.rejected(); len(got) != 0 || updated != 0 {
+		t.Fatalf("warm-up rejected the pin or changed the runtime: %v (runtime %v)", got, updated)
 	}
 	if notes := pins.noted(); len(notes) != 0 {
-		t.Fatalf("warm-up reported: %+v", notes)
+		t.Fatalf("warm-up reported a pin failure: %+v", notes)
 	}
 }
 
@@ -418,8 +362,8 @@ func TestPreferredOpenFailureControls(t *testing.T) {
 		if notes := pins.noted(); len(notes) != 0 {
 			t.Fatalf("permanent failure reported: %+v", notes)
 		}
-		if !h.resolver.isBad("A") {
-			t.Fatal("permanent open failure no longer marks the release bad")
+		if h.resolver.isBad("A") {
+			t.Fatal("permanent open failure blocklisted the pin")
 		}
 	})
 	t.Run("offline original", func(t *testing.T) {
@@ -449,7 +393,6 @@ func TestPreferredOpenFailureClassification(t *testing.T) {
 		{"wrapped cancellation", fmt.Errorf("read segment: %w", context.Canceled)},
 		{"runtime check deferred", fmt.Errorf("probe A: %w", errRuntimeMismatchDeferred)},
 		{"probe without verified tracks", fmt.Errorf("probe A: %w", frontend.ErrTrackSourceUnavailable)},
-		{"rejected and marked bad", core.ErrReleaseRejected},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, pins := openFailureHarness(t, tc.err)
@@ -499,8 +442,8 @@ func TestPreferredOpenFailureNotPlay(t *testing.T) {
 			if _, err := h.m.Prepare(tc.ctx(t.Context()), owner, movieKey, defaultCaps("probe")); err != nil {
 				t.Fatal(err)
 			}
-			if rejects := pins.rejected(); len(rejects) != 1 || rejects[0] != "A" {
-				t.Fatalf("runtime rejection not stored: %v", rejects)
+			if rejects := pins.rejected(); len(rejects) != 0 {
+				t.Fatalf("runtime rejection stored for a pin: %v", rejects)
 			}
 			if notes := pins.noted(); len(notes) != 0 {
 				t.Fatalf("reported %+v", notes)

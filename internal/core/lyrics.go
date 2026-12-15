@@ -1,10 +1,13 @@
 package core
 
 import (
+	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Lyrics are a playable item's words: timed lines when the source has them,
@@ -34,6 +37,10 @@ type LyricWord struct {
 	Start time.Duration
 	End   time.Duration
 	Text  string
+	// TextStart and TextEnd are byte offsets in the normalized line. A
+	// zero TextEnd means this word could not be located in the line text.
+	TextStart int
+	TextEnd   int
 }
 
 // lrcWord is an enhanced-LRC word stamp ("<mm:ss.xx>").
@@ -42,87 +49,185 @@ var lrcWord = regexp.MustCompile(`<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>`)
 var lrcLine = regexp.MustCompile(`^((?:\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\])+)(.*)$`)
 var lrcStamp = regexp.MustCompile(`\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]`)
 
-// ParseLRC reads LRC timed lyrics ("[mm:ss.xx] words"), one line per stamp,
-// in time order. Metadata tags and untimed lines are dropped. Enhanced LRC
-// word stamps ("<mm:ss.xx>word") become the line's words. Each line ends
-// where the next begins; each word where the next word begins.
+// ParseLRC reads LRC timed lyrics, one line per stamp, in time order.
+// Metadata and untimed lines are dropped. Enhanced LRC markers become
+// word timings while the text between them is preserved.
 func ParseLRC(lrc string) []LyricLine {
-	var out []LyricLine
+	var lines []LyricLine
 	for _, raw := range strings.Split(lrc, "\n") {
 		m := lrcLine.FindStringSubmatch(strings.TrimSpace(raw))
 		if m == nil {
 			continue
 		}
-		text := strings.TrimSpace(m[2])
-		for _, stamp := range lrcStamp.FindAllStringSubmatch(m[1], -1) {
-			minutes, _ := strconv.Atoi(stamp[1])
-			seconds, _ := strconv.Atoi(stamp[2])
-			fraction := time.Duration(0)
-			if stamp[3] != "" {
-				digits, _ := strconv.Atoi(stamp[3])
-				fraction = time.Duration(digits) * time.Second / time.Duration(pow10(len(stamp[3])))
-			}
-			line := LyricLine{Start: time.Duration(minutes)*time.Minute + time.Duration(seconds)*time.Second + fraction, Text: text}
-			if lrcWord.MatchString(text) {
-				line.Words = parseLRCWords(text)
-				parts := make([]string, 0, len(line.Words))
-				for _, w := range line.Words {
-					parts = append(parts, w.Text)
+		text, words := parseLRCWords(m[2])
+		stamps := lrcStamp.FindAllStringSubmatch(m[1], -1)
+		first := lrcTime(stamps[0][1], stamps[0][2], stamps[0][3])
+		for _, stamp := range stamps {
+			start := lrcTime(stamp[1], stamp[2], stamp[3])
+			shift := start - first
+			line := LyricLine{Start: start, Text: text, Words: append([]LyricWord(nil), words...)}
+			for i := range line.Words {
+				word := &line.Words[i]
+				word.Start += shift
+				if word.End != 0 {
+					word.End += shift
 				}
-				line.Text = strings.Join(parts, " ")
 			}
-			out = append(out, line)
+			lines = append(lines, line)
 		}
 	}
-	for i := 1; i < len(out); i++ { // stable insertion sort: lines repeat stamps out of order
-		for j := i; j > 0 && out[j].Start < out[j-1].Start; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
-		}
-	}
-	for i := range out {
-		if i+1 < len(out) {
-			out[i].End = out[i+1].Start
-		}
-		if n := len(out[i].Words); n > 0 && out[i].Words[n-1].End == 0 {
-			out[i].Words[n-1].End = out[i].End
-		}
-	}
-	return out
+	return NormalizeLyricLines(lines)
 }
 
-// parseLRCWords splits an enhanced-LRC line into its stamped words.
-func parseLRCWords(text string) []LyricWord {
-	locs := lrcWord.FindAllStringSubmatchIndex(text, -1)
+func parseLRCWords(text string) (string, []LyricWord) {
+	stamps := lrcWord.FindAllStringSubmatchIndex(text, -1)
+	if len(stamps) == 0 {
+		return text, nil
+	}
+
+	var visible strings.Builder
+	visible.WriteString(text[:stamps[0][0]])
 	var words []LyricWord
-	for n, loc := range locs {
+	for i, stamp := range stamps {
 		end := len(text)
-		if n+1 < len(locs) {
-			end = locs[n+1][0]
+		var endTime time.Duration
+		if i+1 < len(stamps) {
+			end = stamps[i+1][0]
+			endTime = lrcIndexedTime(text, stamps[i+1])
 		}
-		word := strings.TrimSpace(text[loc[1]:end])
-		if word == "" {
+		part := text[stamp[1]:end]
+		if word := strings.TrimSpace(part); word != "" {
+			offset := visible.Len() + strings.Index(part, word)
+			words = append(words, LyricWord{
+				Start: lrcIndexedTime(text, stamp), End: endTime, Text: word,
+				TextStart: offset, TextEnd: offset + len(word),
+			})
+		}
+		visible.WriteString(part)
+	}
+	return visible.String(), words
+}
+
+func lrcIndexedTime(text string, stamp []int) time.Duration {
+	fraction := ""
+	if stamp[6] >= 0 {
+		fraction = text[stamp[6]:stamp[7]]
+	}
+	return lrcTime(text[stamp[2]:stamp[3]], text[stamp[4]:stamp[5]], fraction)
+}
+
+func lrcTime(minutes, seconds, fraction string) time.Duration {
+	m, _ := strconv.Atoi(minutes)
+	s, _ := strconv.Atoi(seconds)
+	ms, _ := strconv.Atoi(fraction)
+	for n := len(fraction); n < 3; n++ {
+		ms *= 10
+	}
+	return time.Duration(m)*time.Minute + time.Duration(s)*time.Second + time.Duration(ms)*time.Millisecond
+}
+
+// NormalizePlainLyrics preserves line breaks and interior spacing.
+func NormalizePlainLyrics(text string) string {
+	return strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
+}
+
+// NormalizeLyricLines sorts lines and resolves their timing and text spans
+// in place. Explicit ends take precedence over inferred ends.
+func NormalizeLyricLines(lines []LyricLine) []LyricLine {
+	sort.SliceStable(lines, func(i, j int) bool { return lines[i].Start < lines[j].Start })
+	var nextStart time.Duration
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := &lines[i]
+		if i+1 < len(lines) && lines[i+1].Start > line.Start {
+			nextStart = lines[i+1].Start
+		}
+		normalizeLyricWords(line)
+		if line.End <= line.Start {
+			line.End = nextStart
+			if line.End <= line.Start {
+				line.End = lyricTailEnd(line.Start, line.Words)
+			}
+		}
+		endLyricWords(line)
+	}
+	return lines
+}
+
+// Give a final line with no end marker four seconds to display. If the
+// source times its final word, use that word's end or allow time to sing it.
+func lyricTailEnd(start time.Duration, words []LyricWord) time.Duration {
+	if len(words) != 0 {
+		last := words[len(words)-1]
+		if last.End > last.Start {
+			return last.End
+		}
+		start = last.Start
+	}
+	const tail = 4 * time.Second
+	return min(start, math.MaxInt64-tail) + tail
+}
+
+func normalizeLyricWords(line *LyricLine) {
+	left := strings.TrimLeftFunc(line.Text, unicode.IsSpace)
+	leading := len(line.Text) - len(left)
+	line.Text = strings.TrimRightFunc(left, unicode.IsSpace)
+
+	if line.Text == "" {
+		var text strings.Builder
+		for _, word := range line.Words {
+			if part := strings.TrimSpace(word.Text); part != "" {
+				if text.Len() > 0 {
+					text.WriteByte(' ')
+				}
+				text.WriteString(part)
+			}
+		}
+		line.Text = text.String()
+	}
+
+	offset := 0
+	words := line.Words[:0]
+	for _, word := range line.Words {
+		word.Text = strings.TrimSpace(word.Text)
+		if word.Text == "" {
 			continue
 		}
-		minutes, _ := strconv.Atoi(text[loc[2]:loc[3]])
-		seconds, _ := strconv.Atoi(text[loc[4]:loc[5]])
-		fraction := time.Duration(0)
-		if loc[6] >= 0 {
-			digits, _ := strconv.Atoi(text[loc[6]:loc[7]])
-			fraction = time.Duration(digits) * time.Second / time.Duration(pow10(loc[7]-loc[6]))
+		if word.TextEnd > 0 {
+			word.TextStart -= leading
+			word.TextEnd -= leading
+		} else if at := strings.Index(line.Text[offset:], word.Text); at >= 0 {
+			word.TextStart = offset + at
+			word.TextEnd = word.TextStart + len(word.Text)
 		}
-		start := time.Duration(minutes)*time.Minute + time.Duration(seconds)*time.Second + fraction
-		if k := len(words); k > 0 && words[k-1].End == 0 {
-			words[k-1].End = start
+		if word.TextEnd > 0 {
+			offset = word.TextEnd
 		}
-		words = append(words, LyricWord{Start: start, Text: word})
+		if word.Start < line.Start || (len(words) > 0 && word.Start < words[len(words)-1].Start) {
+			continue
+		}
+		words = append(words, word)
 	}
-	return words
+	line.Words = words
 }
 
-func pow10(n int) int {
-	p := 1
-	for range n {
-		p *= 10
+func endLyricWords(line *LyricLine) {
+	words := line.Words
+	nextStart := line.End
+	for i := len(words) - 1; i >= 0; i-- {
+		word := &words[i]
+		if i+1 < len(words) && words[i+1].Start > word.Start {
+			nextStart = min(line.End, words[i+1].Start)
+		}
+		if word.End <= word.Start {
+			word.End = nextStart
+		}
+		word.End = min(word.End, line.End)
 	}
-	return p
+	// A word starting at or after the line end has no display interval.
+	for i, word := range words {
+		if word.Start >= line.End {
+			line.Words = words[:i]
+			break
+		}
+	}
 }

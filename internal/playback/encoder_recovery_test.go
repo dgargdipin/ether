@@ -3,6 +3,7 @@ package playback
 import (
 	"bytes"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,8 +14,9 @@ import (
 
 type observedEncoderHLS struct {
 	*repairHLS
-	statusMu sync.Mutex
-	status   core.EncoderStatus
+	statusMu   sync.Mutex
+	status     core.EncoderStatus
+	disallowCP bool
 }
 
 func (h *observedEncoderHLS) EncoderStatus() *core.EncoderStatus {
@@ -23,7 +25,13 @@ func (h *observedEncoderHLS) EncoderStatus() *core.EncoderStatus {
 	e := h.status
 	return &e
 }
+func (h *observedEncoderHLS) CanSwapToVideoCopy() bool {
+	return !h.disallowCP
+}
 func (h *observedEncoderHLS) SwapWouldCopyVideo(info core.MediaInfo) bool {
+	if h.disallowCP {
+		return false
+	}
 	v := info.Video()
 	return v != nil && v.ColorTransfer != "smpte2084"
 }
@@ -55,6 +63,8 @@ func TestSlowEncoderRecoversToCopyWithoutBlamingProvider(t *testing.T) {
 	b := mkv("B", 100_000, time.Minute)
 	b.HDR = true
 	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute), b, mkv("C", 100_000, time.Minute)}, []string{"A", "B", "C"})
+	var logBuf syncBuf
+	h.m.log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	ps := h.prepare(owner, movieKey, "encoder-recovery")
 	s := h.m.lookup(ps.ID)
 	g := s.current()
@@ -90,6 +100,9 @@ func TestSlowEncoderRecoversToCopyWithoutBlamingProvider(t *testing.T) {
 	}
 	if h.resolver.isBad("A") || h.resolver.isBad("B") {
 		t.Fatal("slow encoder blamed provider or release")
+	}
+	if logs := logBuf.String(); strings.Contains(logs, "alternate candidate failed") || strings.Contains(logs, "failover candidate failed") {
+		t.Fatalf("non-copy candidate logged failure warning during encoder recovery:\n%s", logs)
 	}
 }
 
@@ -148,6 +161,15 @@ func TestEncoderRecoveryKeepsCurrentWhenOnlyConversionExists(t *testing.T) {
 	b := mkv("B", 100_000, time.Minute)
 	b.HDR = true
 	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute), b}, []string{"A", "B"})
+	var logBuf syncBuf
+	h.m.log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	var timelineMu sync.Mutex
+	var timeline []TimelineEvent
+	h.m.deps.Timeline = func(ev TimelineEvent) {
+		timelineMu.Lock()
+		timeline = append(timeline, ev)
+		timelineMu.Unlock()
+	}
 	ps := h.prepare(owner, movieKey, "encoder-no-copy")
 	s := h.m.lookup(ps.ID)
 	g := s.current()
@@ -160,12 +182,145 @@ func TestEncoderRecoveryKeepsCurrentWhenOnlyConversionExists(t *testing.T) {
 	if s.current() != g || h.resolver.isBad("A") || h.resolver.isBad("B") {
 		t.Fatal("encoder recovery blamed provider or replaced current source")
 	}
+	if logs := logBuf.String(); strings.Contains(logs, "alternate candidate failed") || strings.Contains(logs, "failover candidate failed") || strings.Contains(logs, "failing over") {
+		t.Fatalf("speculative encoder recovery logged warning on healthy non-copy source:\n%s", logs)
+	}
+	timelineMu.Lock()
+	for _, ev := range timeline {
+		if ev.Kind == "failover" {
+			timelineMu.Unlock()
+			t.Fatalf("unsuccessful speculative encoder search recorded failover timeline event: %+v", ev)
+		}
+	}
+	timelineMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, id := range s.tried {
 		if id == "A" || id == "B" {
 			t.Fatalf("healthy source excluded: %v", s.tried)
 		}
+	}
+}
+
+func TestSlowEncoderFixedTranscodeSkipsPointlessFailover(t *testing.T) {
+	b := mkv("B", 100_000, time.Minute)
+	c := mkv("C", 100_000, time.Minute)
+	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute), b, c}, []string{"A", "B", "C"})
+	var logBuf syncBuf
+	h.m.log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	ps := h.prepare(owner, movieKey, "encoder-fixed-rung")
+	s := h.m.lookup(ps.ID)
+	g := s.current()
+	now := time.Now()
+	f := &observedEncoderHLS{
+		repairHLS: &repairHLS{
+			fakeHLS: h.tr.addHLS(ps.ID),
+			buffer:  core.RecoveryBuffer{Position: 10 * time.Second, ReadyUntil: 12 * time.Second},
+		},
+		status: core.EncoderStatus{
+			Decision:  core.Decision{Kind: core.DecisionTranscode, VideoCopy: false},
+			Phase:     "running",
+			StartedAt: now.Add(-20 * time.Second),
+			UpdatedAt: now.Add(-time.Second),
+			Speed:     0.72,
+		},
+		disallowCP: true,
+	}
+	h.m.deps.HLSLookup = func(string) (core.HLSSession, bool) { return f, true }
+
+	_, probesBefore := counts(h)
+	s.mu.Lock()
+	s.viewerAt = now
+	s.viewerPosition = 10 * time.Second
+	s.viewerState = "playing"
+	s.mu.Unlock()
+
+	if !h.m.checkEncoderSpeed(s, g, f, now) {
+		t.Fatal("slow encoder not detected")
+	}
+	f.update(now, 0.72)
+	if !h.m.checkEncoderSpeed(s, g, f, now) {
+		t.Fatal("second slow encoder sample not detected")
+	}
+	if g.backgroundFailover.Load() {
+		t.Fatal("launched background encoder failover when HLS session cannot switch to video copy")
+	}
+	s.mu.Lock()
+	reason := s.encoderRecoveryReason
+	s.mu.Unlock()
+	if reason != "encoder output below real time" {
+		t.Fatalf("encoderRecoveryReason = %q, want %q", reason, "encoder output below real time")
+	}
+	_, probesAfter := counts(h)
+	if probesAfter != probesBefore {
+		t.Fatalf("opened/probed alternates despite non-copyable HLS session: %d -> %d", probesBefore, probesAfter)
+	}
+	if logs := logBuf.String(); strings.Contains(logs, "alternate candidate failed") || strings.Contains(logs, "failover candidate failed") || strings.Contains(logs, "failing over") {
+		t.Fatalf("unexpected logs for non-copyable slow encoder:\n%s", logs)
+	}
+}
+
+func TestEncoderRecoverySkipsCachedNonCopyProbesAndPreservesDrainedTried(t *testing.T) {
+	rels := []*fakeRelease{
+		mkv("A", 100_000, time.Minute),
+		mkv("B", 100_000, time.Minute),
+		mkv("C", 100_000, time.Minute),
+		mkv("D", 100_000, time.Minute),
+		mkv("E", 100_000, time.Minute),
+	}
+	for _, r := range rels[1:4] {
+		r.HDR = true
+	}
+	h := newHarness(t, rels, []string{"A", "B", "C", "D", "E"})
+	h.m.deps.ContentIDOf = func(id string) string { return "nzb:" + id }
+	ps := h.prepare(owner, movieKey, "encoder-cached-probes")
+	s := h.m.lookup(ps.ID)
+	g := s.current()
+	f := &observedEncoderHLS{repairHLS: &repairHLS{fakeHLS: h.tr.addHLS(ps.ID)}}
+	h.m.deps.HLSLookup = func(string) (core.HLSSession, bool) { return f, true }
+
+	// Seed cached HDR probes on B and C so the 3-wide speculative batch skips
+	// them and reaches copyable E despite D also needing encoding in the race.
+	hdrInfo := core.MediaInfo{
+		Container: "mkv",
+		Size:      100_000,
+		Duration:  time.Minute,
+		Streams: []core.StreamInfo{
+			{Type: "video", Codec: "hevc", Width: 3840, Height: 2160, ColorTransfer: "smpte2084"},
+		},
+	}
+	s.mu.Lock()
+	alts := slices.Clone(s.alternates)
+	s.mu.Unlock()
+	for _, alt := range alts {
+		if alt.ID == "B" || alt.ID == "C" {
+			h.m.RecordReleaseProbe(t.Context(), alt, nil, hdrInfo)
+		}
+	}
+
+	next, err := h.m.failoverWith(t.Context(), s, g, 10*time.Second, failoverOpts{encoder: true, quietFailure: true})
+	if err != nil || next == nil || next.releaseID() != "E" {
+		t.Fatalf("failoverWith = (%v, %v), want copyable release E", next, err)
+	}
+
+	// Also verify drainRace records genuine failures while leaving
+	// errReplacementNeedsEncoding untried.
+	results := make(chan raceResult, 2)
+	results <- raceResult{alt: core.Release{ID: "D", Name: "D"}, err: errReplacementNeedsEncoding}
+	results <- raceResult{alt: core.Release{ID: "Z", Name: "Z"}, err: core.ErrArticleMissing}
+	h.m.drainRace(s, results, 2)
+	if err := h.m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slices.Contains(s.tried, "D") {
+		t.Fatalf("drainRace recorded non-copy candidate D in s.tried: %v", s.tried)
+	}
+	if !slices.Contains(s.tried, "Z") {
+		t.Fatalf("drainRace did not record broken candidate Z in s.tried: %v", s.tried)
 	}
 }
 
@@ -268,6 +423,9 @@ func TestSlowEncoderRecoveryBacksOffAndStops(t *testing.T) {
 	logs := logBuf.String()
 	if strings.Contains(logs, "failover found no working release") {
 		t.Fatalf("quiet encoder failover logged noisy error: %s", logs)
+	}
+	if strings.Contains(logs, "alternate candidate failed") || strings.Contains(logs, "failover candidate failed") {
+		t.Fatalf("quiet encoder failover logged candidate failure warning: %s", logs)
 	}
 	if got := strings.Count(logs, "stopping slow-encoder failover recovery after bounded attempts"); got != 1 {
 		t.Fatalf("stop log count = %d, want 1; logs:\n%s", got, logs)

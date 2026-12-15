@@ -31,7 +31,7 @@ func TestSurfaceSearchSummaryProjection(t *testing.T) {
 						if core.SearchSummaryFacts(ctx) != (protocol == "stremio") {
 							t.Fatal("incorrect protocol projection")
 						}
-						if query != "star" || limit != 200 || len(types) != 1 || types[0] != core.TypeMovie {
+						if query != "star" || limit != 1000 || len(types) != 1 || types[0] != core.TypeMovie {
 							t.Fatalf("candidate request changed: %q %v %d", query, types, limit)
 						}
 						return []core.Title{

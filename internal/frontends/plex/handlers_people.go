@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -252,7 +253,7 @@ func (s *Server) handleLibraryPersonMedia(w http.ResponseWriter, r *http.Request
 	all = deduped
 	// The same visibility renderTitles applies, done before paging so
 	// size and totalSize count only rows this viewer may see.
-	all = s.visibleTitles(pr.User, all)
+	all = s.visibleTitles(ctx, pr.User, all)
 	all = s.availableForViewer(ctx, pr.User, all)
 	slices.SortStableFunc(all, func(a, b frontend.Title) int {
 		if c := strings.Compare(titleSortKey(a), titleSortKey(b)); c != 0 {
@@ -293,16 +294,8 @@ func (s *Server) handleLibraryPersonMedia(w http.ResponseWriter, r *http.Request
 	s.write(w, r, mc)
 }
 
-func excludedElements(q map[string][]string) map[string]bool {
-	out := map[string]bool{}
-	for _, v := range q["excludeElements"] {
-		for _, name := range strings.Split(v, ",") {
-			if name = strings.TrimSpace(name); name != "" {
-				out[name] = true
-			}
-		}
-	}
-	return out
+func excludedElements(q url.Values) map[string]bool {
+	return queryNames(q, "excludeElements")
 }
 
 // applyExcludedElements strips child elements a client asked to leave
@@ -312,44 +305,41 @@ func applyExcludedElements(rows []model.Metadata, excluded map[string]bool) {
 		return
 	}
 	for i := range rows {
-		m := &rows[i]
-		if excluded["Media"] {
-			count := len(m.Media)
-			if count == 0 && isPlayable(frontend.MediaType(m.Type)) {
-				count = 1 // not rendered, but Ether exposes exactly one version
-			}
-			if count > 0 {
-				m.MediaCount = model.Ptr(count)
-				m.MediaCountOptimized = model.Ptr(0)
-			}
-			m.Media = nil
-		}
-		if excluded["Genre"] {
-			m.Genre = nil
-		}
-		if excluded["Country"] {
-			m.Country = nil
-		}
-		if excluded["Collection"] {
-			m.Collection = nil
-		}
-		if excluded["Director"] {
-			m.Director = nil
-		}
-		if excluded["Writer"] {
-			m.Writer = nil
-		}
-		if excluded["Role"] {
-			m.Role = nil
-		}
-		if excluded["Producer"] {
-			m.Producer = nil
-		}
-		if excluded["Guid"] {
-			m.Guid = nil
-		}
-		if excluded["Image"] {
-			m.Image = nil
-		}
+		row := &rows[i]
+		fillExcludedCounts(row, excluded["Media"], false)
+		applyRowExcludedElements(row, excluded)
+	}
+}
+
+func applyRowExcludedElements(m *model.Metadata, excluded map[string]bool) {
+	if excluded["Media"] {
+		m.Media = nil
+	}
+	if excluded["Genre"] {
+		m.Genre = nil
+	}
+	if excluded["Country"] {
+		m.Country = nil
+	}
+	if excluded["Collection"] {
+		m.Collection = nil
+	}
+	if excluded["Director"] {
+		m.Director = nil
+	}
+	if excluded["Writer"] {
+		m.Writer = nil
+	}
+	if excluded["Role"] {
+		m.Role = nil
+	}
+	if excluded["Producer"] {
+		m.Producer = nil
+	}
+	if excluded["Guid"] {
+		m.Guid = nil
+	}
+	if excluded["Image"] {
+		m.Image = nil
 	}
 }

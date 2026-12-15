@@ -24,6 +24,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/service"
+	"github.com/braedonsaunders/ether/internal/updater"
 )
 
 // Tray icons (regenerate: go run scripts/generate-tray-icons.go cmd/ether-tray/assets).
@@ -54,8 +55,9 @@ type ServiceController interface {
 }
 
 type app struct {
+	overrideStatus *StatusClient
 	baseURL        string
-	resolveBaseURL func() string // re-read the service endpoint for each action; never mutate shared clients
+	resolveLocal   func(context.Context) service.LocalEndpoints
 	status         *StatusClient
 	svc            ServiceController // nil when the service manager is unavailable
 	updates        UpdateChecker     // nil when no release key is compiled in (dev builds)
@@ -85,10 +87,12 @@ type app struct {
 }
 
 func newApp(log *slog.Logger) *app {
-	override := os.Getenv("ETHER_URL")
+	override := strings.TrimRight(os.Getenv("ETHER_URL"), "/")
 	dataDir := config.DefaultDataDir()
-	resolveURL := func() string { return localBaseURL(dataDir, override, service.ReadLocalURL) }
-	base := resolveURL()
+	localHTTP := &http.Client{
+		Timeout:       3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	cfg := config.Updates{Channel: "stable"}
 	if c, err := openServerConfig(dataDir); err == nil {
 		cfg = c.Updates
@@ -99,13 +103,20 @@ func newApp(log *slog.Logger) *app {
 		log.Debug("tray: server config not readable; using default update settings", "dir", dataDir, "err", err)
 	}
 	a := &app{
-		baseURL:        base,
-		resolveBaseURL: resolveURL,
-		status:         NewStatusClient(base, &http.Client{Timeout: 3 * time.Second}),
-		cfg:            cfg,
-		dataDir:        dataDir,
-		autostart:      DefaultAutostart(),
-		log:            log,
+		resolveLocal: func(ctx context.Context) service.LocalEndpoints {
+			if endpoints, err := service.ReadLocalEndpoints(dataDir); err == nil {
+				return endpoints
+			}
+			return discoverLocalEndpoints(ctx, dataDir, localHTTP, service.ReadLocalURL)
+		},
+		status:    NewStatusClient("", localHTTP),
+		cfg:       cfg,
+		dataDir:   dataDir,
+		autostart: DefaultAutostart(),
+		log:       log,
+	}
+	if override != "" {
+		a.overrideStatus = NewStatusClient(override, &http.Client{Timeout: localHTTP.Timeout})
 	}
 	a.openURL = func(u string) error { return OpenBrowser(u) }
 
@@ -130,34 +141,70 @@ func newApp(log *slog.Logger) *app {
 	return a
 }
 
-// A Windows service publishes only its listening URL, so a normal-user tray
-// never needs access to the credential-bearing configuration. The explicit
-// ETHER_URL override remains authoritative. Other installs read the config.
-func localBaseURL(dataDir, override string, published func(string) (string, error)) string {
-	if override != "" {
-		return strings.TrimRight(override, "/")
+// Discover older installations through their published console URL or config.
+func discoverLocalEndpoints(ctx context.Context, dataDir string, hc *http.Client, published func(string) (string, error)) service.LocalEndpoints {
+	cfg, err := openServerConfig(dataDir)
+	if err != nil {
+		if base, err := published(dataDir); err == nil && base != "" {
+			return service.LocalEndpoints{MainURL: base, ConsoleURL: base}
+		}
+		return service.LocalEndpoints{MainURL: defaultBaseURL, ConsoleURL: defaultBaseURL}
 	}
+	main := serverBaseURL(cfg.Server)
 	if base, err := published(dataDir); err == nil && base != "" {
-		return base
+		return service.LocalEndpoints{MainURL: main, ConsoleURL: base}
 	}
-	if c, err := openServerConfig(dataDir); err == nil {
-		return serverBaseURL(c.Server)
+	local := service.LocalEndpoints{MainURL: main, ConsoleURL: main}
+	if cfg.Server.ConsolePort > 0 {
+		dedicated := cfg.Server
+		dedicated.Port = dedicated.ConsolePort
+		base := serverBaseURL(dedicated)
+		if base != main {
+			// If the main console was disabled in config but answers anyway,
+			// the older server fell back after failing to bind the dedicated port.
+			if cfg.Server.DisableConsoleOnMainPort && consoleReachable(ctx, main, hc) {
+				return local
+			}
+			if consoleReachable(ctx, base, hc) {
+				local.ConsoleURL = base
+			}
+		}
 	}
-	return defaultBaseURL
+	return local
+}
+
+func consoleReachable(ctx context.Context, base string, hc *http.Client) bool {
+	ctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	_, err := NewStatusClient(base, hc).bootstrap(ctx)
+	return err == nil
 }
 
 func (a *app) currentBaseURL() string {
-	if a.resolveBaseURL != nil {
-		return a.resolveBaseURL()
+	if a.overrideStatus != nil {
+		return a.overrideStatus.baseURL
+	}
+	if a.resolveLocal != nil {
+		return a.resolveLocal(context.Background()).ConsoleURL
 	}
 	return a.baseURL
 }
 
 func (a *app) pollStatus(ctx context.Context) (Status, error) {
-	if a.resolveBaseURL == nil {
+	if a.overrideStatus != nil {
+		return a.overrideStatus.Poll(ctx)
+	}
+	return a.pollLocalStatus(ctx)
+}
+
+func (a *app) pollLocalStatus(ctx context.Context) (Status, error) {
+	if a.resolveLocal == nil {
 		return a.status.Poll(ctx)
 	}
-	return NewStatusClient(a.currentBaseURL(), a.status.http).Poll(ctx)
+	endpoints := a.resolveLocal(ctx)
+	client := NewStatusClient(endpoints.ConsoleURL, a.status.http)
+	client.mainURL = endpoints.MainURL
+	return client.Poll(ctx)
 }
 
 // serverBaseURL is where the local server listens: its configured port on
@@ -247,10 +294,20 @@ func (a *app) openPlex() {
 // the server must be restarted onto the binary this install ships.
 func (a *app) pollOnce(ctx context.Context) Status {
 	st, _ := a.pollStatus(ctx)
-	if restarted, err := a.restartStaleServer(st); err != nil && a.log != nil {
+	localStatus := st
+	if a.overrideStatus != nil {
+		if a.resolveLocal == nil || a.svc == nil || a.staleChecked.Load() {
+			return st
+		}
+		if _, err := updater.ParseVersion(a.trayVersion()); err != nil {
+			return st
+		}
+		localStatus, _ = a.pollLocalStatus(ctx)
+	}
+	if restarted, err := a.restartStaleServer(localStatus); err != nil && a.log != nil {
 		a.log.Warn("tray: restart server after upgrade", "err", err)
-	} else if restarted {
-		st, _ = a.pollStatus(ctx)
+	} else if restarted && a.overrideStatus == nil {
+		st, _ = a.pollLocalStatus(ctx)
 	}
 	return st
 }
@@ -305,7 +362,7 @@ func statusLine(st Status) string {
 // periodically check for updates. It keeps behaviour observable in CI and
 // over SSH, and it's what `go run ./cmd/ether-tray` does without CGO.
 func (a *app) runHeadless(ctx context.Context) error {
-	a.log.Info("ether-tray running headless (no GUI in this build)", "server", a.baseURL)
+	a.log.Info("ether-tray running headless (no GUI in this build)", "server", a.currentBaseURL())
 	st := a.pollOnce(ctx)
 	a.log.Info(statusLine(st))
 	if a.updates != nil {

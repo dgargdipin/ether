@@ -136,7 +136,7 @@ func (c Channel) podItemsAround(at time.Time, budget time.Duration, betweenProgr
 	if p.Inside {
 		minimumSpacing = 3 * time.Minute
 	}
-	if !h.lastBreak.IsZero() && at.Sub(h.lastBreak) < minimumSpacing {
+	if !h.breakAllowed(at, minimumSpacing) {
 		return nil
 	}
 
@@ -256,7 +256,8 @@ func (c Channel) podItemsAround(at time.Time, budget time.Duration, betweenProgr
 		if clip.Duration <= 0 || played+clip.Duration > limit {
 			continue
 		}
-		if last, ok := h.last[clip.ID]; ok && start.Sub(last) < repeat {
+		last, playedBefore := h.last[clip.ID]
+		if !h.limits.allows(clip.ID, start) || (playedBefore && start.Sub(last) < repeat) {
 			continue
 		}
 		spots = append(spots, Item{Slate: "reel", Title: clip.Name, DurationMS: clip.Duration.Milliseconds(), ReelID: c.reel.ID, ReelClipID: clip.ID})
@@ -272,8 +273,9 @@ func (c Channel) podItemsAround(at time.Time, budget time.Duration, betweenProgr
 	out = append(out, afterItems...)
 	for k, v := range chosen {
 		h.last[k] = v
+		h.limits.record(k, v, repeat)
 	}
-	h.lastBreak = at
+	h.recordBreak(at, minimumSpacing)
 	return out
 }
 

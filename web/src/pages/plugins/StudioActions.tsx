@@ -30,11 +30,15 @@ interface InstalledState {
 export function StudioActions({
   project,
   dirty,
+  disabled,
+  onBusyChange,
   onInstall,
   onGone,
 }: {
   project: StudioProject;
   dirty: boolean;
+  disabled?: boolean;
+  onBusyChange: (busy: boolean) => void;
   /** Opens the install dialog (permissions, update in place or copy). */
   onInstall: () => void;
   /** The draft no longer exists (deleted, or its plugin was uninstalled). */
@@ -43,7 +47,6 @@ export function StudioActions({
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [installed, setInstalled] = useState<InstalledState | null>(null);
-  const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -59,13 +62,13 @@ export function StudioActions({
 
   const run = async (fn: () => Promise<void>) => {
     setOpen(false);
-    setBusy(true);
+    onBusyChange(true);
     try {
       await fn();
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
-      setBusy(false);
+      onBusyChange(false);
     }
   };
 
@@ -85,7 +88,7 @@ export function StudioActions({
       trigger={
         <Button
           size="sm"
-          disabled={busy}
+          disabled={disabled}
           aria-haspopup="menu"
           aria-expanded={open}
           onClick={() => setOpen((o) => !o)}

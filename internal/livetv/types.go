@@ -142,7 +142,10 @@ type ChannelArchive struct {
 }
 
 type Channel struct {
+	PINLocked            bool         `json:"pinLocked,omitempty"`
+	PINLockedTitles      []string     `json:"pinLockedTitles,omitempty"`
 	Pins                 []PinnedSlot `json:"pins,omitempty"`
+	stripPlan            *stripPlan
 	programmingFill      bool
 	programmingNotBefore time.Time
 	programmingReels     map[string]*ReelSnapshot
@@ -164,11 +167,12 @@ type Channel struct {
 
 	sweepKey      string
 	numberMissing bool
-	numberKept    bool   // lineup-unique import: provider number was free and is kept
-	Health        string `json:"health,omitempty"`
-	Transcode     bool   `json:"transcode"`           // IPTV: normalize codecs through the transcoder
-	Stability     string `json:"stability,omitempty"` // fastest, balanced, rocksolid; "" inherits the server preset
-	ID            string `json:"id"`
+	playlistFresh bool
+	Health        string       `json:"health,omitempty"`
+	Transcode     bool         `json:"transcode"`              // IPTV: normalize codecs through the transcoder
+	PlaybackMode  PlaybackMode `json:"playbackMode,omitempty"` // empty inherits the source setting
+	Stability     string       `json:"stability,omitempty"`    // fastest, balanced, rocksolid; "" inherits the server preset
+	ID            string       `json:"id"`
 	// Private channels are hidden from every viewer whose policy does not
 	// grant them: a restricted viewer needs it in Channels, an unrestricted
 	// one in Granted. Owners always see them.
@@ -229,7 +233,9 @@ type Channel struct {
 	// import (Xtream num, M3U tvg-chno, or the position in the owner's group
 	// order). While Number still equals it the channel follows the
 	// provider's renumbering; an owner edit makes Number differ and sticks.
-	ProviderNumber string `json:"providerNumber,omitempty"`
+	ProviderNumber string       `json:"providerNumber,omitempty"`
+	NumberOrigin   numberOrigin `json:"numberOrigin,omitempty"`
+	OwnerNumber    bool         `json:"ownerNumber,omitempty"`
 
 	// ProviderGuideID is the guide id the source gave this channel at the last
 	// import (Xtream epg_channel_id, M3U tvg-id, or a plugin's guideId). While
@@ -237,6 +243,8 @@ type Channel struct {
 	// the provider's guide id changes; an owner mapping (or explicit clear)
 	// makes them differ and sticks.
 	ProviderGuideID string `json:"providerGuideId,omitempty"`
+
+	PlaylistIdentity *playlistIdentity `json:"playlistIdentity,omitempty"`
 
 	// ProviderLogo is the logo the source (or logo index / guide fallback) gave
 	// this channel at the last import. While CustomLogo is false the channel
@@ -250,7 +258,8 @@ type Channel struct {
 	adult bool
 }
 type Source struct {
-	ArchiveTimezone string `json:"archiveTimezone,omitempty"`
+	PlaybackMode    PlaybackMode `json:"playbackMode,omitempty"` // empty uses Automatic
+	ArchiveTimezone string       `json:"archiveTimezone,omitempty"`
 
 	UnratedRating string          `json:"unratedRating,omitempty"`
 	LoginPool     bool            `json:"loginPool,omitempty"`
@@ -272,6 +281,10 @@ type Source struct {
 	Kind        string     `json:"kind,omitempty"` // a source kind id, e.g. plugin:<id>/channels
 	PlaylistURL string     `json:"playlistUrl,omitempty"`
 	GuideURL    string     `json:"guideUrl,omitempty"`
+
+	PlexDisabledCursor int      `json:"plexDisabledCursor,omitempty"`
+	PlexGridRetries    []string `json:"plexGridRetries,omitempty"`
+
 	// PlaylistGuide reports that the last import used a guide URL found in
 	// the playlist's #EXTM3U header (x-tvg-url / url-tvg) because the owner
 	// set no guide of their own.
@@ -380,7 +393,13 @@ type EventStreamRef struct {
 }
 
 type Programme struct {
-	xmltvFacts       *xmlProgrammeFacts
+	stripPosition      *int   // used while rendering a day; cleared before returning it
+	guideArtworkSource string // set from the stored guide row, never from feed data
+
+	xmltvFacts        *xmlProgrammeFacts
+	guideInferredStop bool
+	// GuideRepeat distinguishes an explicit repeat from unspecified premiere status.
+	GuideRepeat      bool   `json:"guideRepeat,omitempty"`
 	BlockID          string `json:"blockId,omitempty"`
 	SourceID         string `json:"sourceId,omitempty"`
 	Pinned           bool   `json:"pinned,omitempty"`
@@ -421,6 +440,10 @@ type Policy struct {
 	// Transcode forces IPTV compatibility conversion for this viewer on new tunes.
 	// It does not change channel settings or another viewer's playback.
 	Transcode bool `json:"transcode"`
+	// Record lets this viewer schedule recordings from their apps. The
+	// recordings use the viewer's own channel access and stream limit. The
+	// owner can always record.
+	Record bool `json:"record,omitempty"`
 	// Restricted limits the viewer to Channels (none when empty), private
 	// ones included. Unrestricted viewers see every public channel, including
 	// ones added later, plus the private channels in Granted; Channels is
@@ -434,6 +457,7 @@ type Policy struct {
 	channelSet map[string]struct{} // Channels as a set for long lists; see indexChannels
 }
 type Options struct {
+	CheckProfilePIN func(context.Context, int64, core.LivePIN) error
 	OperatorPolicy  operatorpolicy.Policy
 	ActivityChanged func(bool) // worker lifetime transition after channels appear or disappear
 	NewTimer        func(time.Duration) *time.Timer
@@ -506,6 +530,8 @@ type Options struct {
 	Kinds *KindRegistry
 	// Showcase adds and refreshes the shipped decade channels.
 	Showcase bool
+	// DVR supplies the recording settings. Nil turns scheduled recording off.
+	DVR func() DVRSettings
 }
 type SessionInfo struct {
 	ActiveSourceID   string                     `json:"activeSourceId,omitempty"`

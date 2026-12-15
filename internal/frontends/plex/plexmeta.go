@@ -11,8 +11,26 @@ import (
 type plexMetaCtxKey struct{}
 
 type plexMetaBatch struct {
+	keys  map[frontend.RatingKey]struct{}
 	rows  map[frontend.RatingKey]frontend.CachedMetadataOverlay
 	guids map[frontend.RatingKey]string
+}
+
+func plexMetaKeySet(keys []frontend.RatingKey) map[frontend.RatingKey]struct{} {
+	set := make(map[frontend.RatingKey]struct{}, len(keys))
+	for _, key := range keys {
+		set[key] = struct{}{}
+	}
+	return set
+}
+
+func (b plexMetaBatch) covers(keys []frontend.RatingKey) bool {
+	for _, key := range keys {
+		if _, ok := b.keys[key]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) plexMetaOn() bool {
@@ -31,13 +49,14 @@ func (s *Server) withPlexMeta(ctx context.Context, keys []frontend.RatingKey, gu
 		return ctx
 	}
 	metaSrc := s.libraryMetadata()
-	batch, _ := ctx.Value(hubTitlePageKey{}).(hubTitlePage)
-	cached := batch.plexMeta
-	if !batch.hasPlexMeta || searchIdentity {
-		cached = metaSrc.CachedMany(ctx, keys)
+	page, _ := ctx.Value(hubTitlePageKey{}).(hubTitlePage)
+	batch := page.plexMeta
+	if searchIdentity || !batch.covers(keys) {
+		batch = plexMetaBatch{keys: plexMetaKeySet(keys), rows: metaSrc.CachedMany(ctx, keys)}
 	}
+	batch.guids = guids
 	if !schedule {
-		return context.WithValue(ctx, plexMetaCtxKey{}, plexMetaBatch{rows: cached, guids: guids})
+		return context.WithValue(ctx, plexMetaCtxKey{}, batch)
 	}
 	now := s.now()
 	refresh := make([]frontend.RatingKey, 0, len(keys))
@@ -51,13 +70,13 @@ func (s *Server) withPlexMeta(ctx context.Context, keys []frontend.RatingKey, gu
 		if guid == "" {
 			continue
 		}
-		row, ok := cached[k]
+		row, ok := batch.rows[k]
 		if !ok || row.Stale(now) || row.GUID != guid {
 			refresh = append(refresh, k)
 		}
 	}
 	metaSrc.Schedule(refresh...)
-	return context.WithValue(ctx, plexMetaCtxKey{}, plexMetaBatch{rows: cached, guids: guids})
+	return context.WithValue(ctx, plexMetaCtxKey{}, batch)
 }
 
 // withCachedPlexMeta batches the overlays and their identity proofs for
@@ -66,7 +85,7 @@ func (s *Server) withCachedPlexMeta(ctx context.Context, titles []frontend.Title
 	if !s.plexMetaOn() || len(titles) == 0 {
 		return ctx
 	}
-	keys := titleKeys(titles)
+	keys := renderTitleKeys(titles)
 	var guids map[frontend.RatingKey]string
 	if source := s.libraryGUIDs(); source != nil {
 		guids = source.CachedMany(ctx, keys)
@@ -102,11 +121,11 @@ func (s *Server) plexMetaOverlay(ctx context.Context, k frontend.RatingKey) (fro
 	return s.plexMetaCached(ctx, k)
 }
 
-func (s *Server) plexMetaRatingAllowed(u *frontend.Viewer, t *frontend.Title) bool {
+func (s *Server) plexMetaRatingAllowed(ctx context.Context, u *frontend.Viewer, t *frontend.Title) bool {
 	if !s.needPlexRatingFilter(u) || t == nil {
 		return true
 	}
-	row, ok := s.plexMetaCached(context.Background(), t.Key)
+	row, ok := s.plexMetaCached(ctx, t.Key)
 	return s.plexMetaRatingOK(u, t, row, ok)
 }
 
@@ -121,16 +140,15 @@ func (s *Server) plexMetaRatingOK(u *frontend.Viewer, t *frontend.Title, row fro
 	return frontend.MetadataOverlayTitleAllowed(u, t, row.ContentRating)
 }
 
-func (s *Server) plexMetaRatingAllowedCached(u *frontend.Viewer, t *frontend.Title, rows map[frontend.RatingKey]frontend.CachedMetadataOverlay, guids map[frontend.RatingKey]string) bool {
-	if !s.needPlexRatingFilter(u) || t == nil {
-		return true
+// withRatingBatch admits a title list using the same cached overlays as rendering.
+func (s *Server) withRatingBatch(ctx context.Context, u *frontend.User, titles []frontend.Title) context.Context {
+	if !s.needPlexRatingFilter(u) {
+		return ctx
 	}
-	guid := guids[t.Key]
-	row, ok := rows[t.Key]
-	if !ok || row.Empty() || guid == "" || row.GUID != guid {
-		return true
+	if batch, ok := ctx.Value(plexMetaCtxKey{}).(plexMetaBatch); ok && batch.covers(renderTitleKeys(titles)) {
+		return ctx
 	}
-	return s.plexMetaRatingOK(u, t, row, true)
+	return s.withCachedPlexMeta(ctx, titles)
 }
 
 func (s *Server) plexMetaRemoteImage(ctx context.Context, key frontend.RatingKey, element string) string {

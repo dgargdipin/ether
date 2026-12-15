@@ -5,20 +5,22 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/bits"
 	"os"
 	"path/filepath"
-	"strings"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/subtitles"
 )
 
-// One minute windows are addressed by exact release, source size, duration,
-// track and codec. They survive HLS session retirement and process restart.
+// Cue windows are addressed by exact release, source size, duration, track
+// and codec. They survive HLS session retirement and process restart.
 // Only cues observed by the active playback FFmpeg are written here.
 // Persistence runs asynchronously on a bounded, coalescing writer without
 // fsync (this directory is a rebuildable cache), while reads serve in-memory
@@ -43,14 +45,16 @@ type textCueWindow struct {
 // them to disk asynchronously on a single on-demand background goroutine.
 // Its zero value is ready to use.
 type textCueStore struct {
-	mu      sync.Mutex
-	windows map[textCueKey]*textCueWindow
-	queue   []textCueKey
-	running bool
-	closed  bool
-	done    chan struct{}
-	maxWin  int
-	writeFn func(dir string, minute int64, cues []subtitles.Cue) error
+	mu                 sync.Mutex
+	windows            map[textCueKey]*textCueWindow
+	queue              []textCueKey
+	running            bool
+	closed             bool
+	done               chan struct{}
+	maxWin             int
+	incomplete         map[textCueKey]bool
+	incompleteOverflow bool
+	writeFn            func(dir string, minute int64, cues []subtitles.Cue) error
 }
 
 func (st *textCueStore) enqueue(dir string, minute int64, cues []subtitles.Cue, log *slog.Logger) {
@@ -69,30 +73,27 @@ func (st *textCueStore) enqueue(dir string, minute int64, cues []subtitles.Cue, 
 		if limit <= 0 {
 			limit = defaultTextCueMaxWindows
 		}
-		for len(st.windows) >= limit {
-			evicted := false
-			for i, qk := range st.queue {
-				if ew := st.windows[qk]; ew != nil && !ew.inFlight {
-					copy(st.queue[i:], st.queue[i+1:])
-					st.queue[len(st.queue)-1] = textCueKey{}
-					st.queue = st.queue[:len(st.queue)-1]
-					delete(st.windows, qk)
-					evicted = true
+		if len(st.windows) >= limit && len(st.queue) > 0 {
+			oldest := st.queue[0]
+			pending := st.windows[oldest]
+			// The background writer owns only its in-flight key.
+			st.spillLocked(oldest, pending.cues, log)
+			delete(st.windows, oldest)
+			st.queue[0] = textCueKey{}
+			st.queue = st.queue[1:]
+		}
+		if len(st.windows) >= limit {
+			for oldKey, pending := range st.windows {
+				if !pending.inFlight {
+					st.spillLocked(oldKey, pending.cues, log)
+					delete(st.windows, oldKey)
 					break
 				}
 			}
-			if !evicted {
-				for wk, ew := range st.windows {
-					if !ew.inFlight {
-						delete(st.windows, wk)
-						evicted = true
-						break
-					}
-				}
-			}
-			if !evicted {
-				break
-			}
+		}
+		if len(st.windows) >= limit {
+			st.spillLocked(key, cues, log)
+			return
 		}
 		w = &textCueWindow{seen: make(map[subtitles.Cue]bool, len(cues))}
 		st.windows[key] = w
@@ -121,6 +122,28 @@ func (st *textCueStore) enqueue(dir string, minute int64, cues []subtitles.Cue, 
 		st.done = make(chan struct{})
 		go st.run(log)
 	}
+}
+
+// spillLocked keeps the memory bound even when local persistence fails.
+// Incomplete windows must not be delivered as complete from this cache.
+func (st *textCueStore) spillLocked(key textCueKey, cues []subtitles.Cue, log *slog.Logger) {
+	if err := persistTextCuesFile(key.dir, key.minute, cues); err != nil {
+		st.markIncompleteLocked(key)
+		if log != nil {
+			log.Warn("spill playback subtitle cues", "error", err)
+		}
+	}
+}
+
+func (st *textCueStore) markIncompleteLocked(key textCueKey) {
+	if len(st.incomplete) >= defaultTextCueMaxWindows {
+		st.incompleteOverflow = true
+		return
+	}
+	if st.incomplete == nil {
+		st.incomplete = make(map[textCueKey]bool)
+	}
+	st.incomplete[key] = true
 }
 
 func (st *textCueStore) run(log *slog.Logger) {
@@ -227,7 +250,8 @@ func (st *textCueStore) close() <-chan struct{} {
 type textSubtitleRead struct {
 	offset  int64
 	pending []byte
-	format  string
+	decoder subtitles.ASSDecoder
+	drained bool
 }
 
 func (s *Session) textSubtitleDir(index int) string {
@@ -235,12 +259,15 @@ func (s *Session) textSubtitleDir(index int) string {
 	if s.textSubtitleSource == "" || track == nil || s.m == nil {
 		return ""
 	}
-	// ASS windows stored before drawings were dropped hold vector path
-	// commands as cue text; ASS and SSA tracks read from v2 so they are
-	// collected again. Other codecs keep their windows.
+	// Recollect ASS tracks with styled, identified events and full intervals.
+	// Other codecs keep their existing windows.
 	version := "v1"
 	if assCodec(track.Codec) {
-		version = "v2"
+		version = "v4-event-styles"
+	}
+	if s.container == ContainerMatroska {
+		// Older runs could store seek-relative times for this container.
+		version += "-mkv-title-clock"
 	}
 	key := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%s", version, s.textSubtitleSource, s.info.Size, s.info.Duration, index, track.Codec)))
 	return filepath.Join(s.m.tempDir, "subtitle-cues", hex.EncodeToString(key[:]))
@@ -254,13 +281,25 @@ func (s *Session) collectTextSubtitles(r *run) {
 		r.textSubtitles = make(map[int]*textSubtitleRead)
 	}
 	for index, path := range r.spec.TextSubtitlePaths {
+		s.mu.Lock()
+		track := findStream(s.info, index, "subtitle")
+		dir := s.textSubtitleDir(index)
+		s.mu.Unlock()
+		if dir == "" {
+			continue
+		}
 		state := r.textSubtitles[index]
 		if state == nil {
-			state = &textSubtitleRead{}
+			state = &textSubtitleRead{decoder: subtitles.ASSDecoder{Styled: assCodec(track.Codec)}}
 			r.textSubtitles[index] = state
 		}
+		state.drained = false
 		st, err := os.Stat(path)
-		if err != nil || st.Size() <= state.offset {
+		if err != nil {
+			continue
+		}
+		if st.Size() <= state.offset {
+			state.drained = state.decoder.HasFormat() && len(state.pending) == 0
 			continue
 		}
 		file, err := os.Open(path)
@@ -280,51 +319,53 @@ func (s *Session) collectTextSubtitles(r *run) {
 			if i < 0 {
 				break
 			}
-			line := strings.TrimSpace(string(state.pending[:i]))
+			cue, ok := state.decoder.Line(string(state.pending[:i]))
 			state.pending = state.pending[i+1:]
-			if strings.HasPrefix(line, "Format:") {
-				state.format = line
-			}
-			if strings.HasPrefix(line, "Dialogue:") && state.format != "" {
-				got, e := subtitles.ParseASS("[Events]\n" + state.format + "\n" + line + "\n")
-				if e == nil {
-					cues = append(cues, got...)
-				}
+			if ok {
+				cues = append(cues, cue)
 			}
 		}
 		if len(state.pending) > 1<<20 {
 			state.pending = nil
 		}
+		state.drained = state.offset == st.Size() && state.decoder.HasFormat() && len(state.pending) == 0
 		if len(cues) == 0 {
 			continue
 		}
-		s.mu.Lock()
-		dir := s.textSubtitleDir(index)
-		s.mu.Unlock()
-		if dir == "" {
-			continue
-		}
 		windows := make(map[int64][]subtitles.Cue)
+		through := time.Duration(0)
 		for _, cue := range cues {
-			for minute := int64(cue.Start / time.Minute); minute <= int64(cue.End/time.Minute) && minute <= int64(cue.Start/time.Minute)+10; minute++ {
-				windows[minute] = append(windows[minute], cue)
+			if !r.spec.titleClock() && !r.spec.LiveInput {
+				// The shared cue store uses title time.
+				offset := r.spec.Start
+				if r.spec.HasSeekFrom {
+					offset = r.spec.SeekFrom
+				}
+				cue.Start += offset
+				cue.End += offset
 			}
+			through = max(through, cue.Start)
+			addTextCue(windows, cue)
 		}
 		for minute, cues := range windows {
 			s.m.enqueueTextCues(dir, minute, cues)
 		}
+		s.mu.Lock()
+		if s.cur == r && s.textSubtitleDir(index) == dir {
+			if r.textSubtitleThrough == nil {
+				r.textSubtitleThrough = make(map[int]time.Duration)
+			}
+			r.textSubtitleThrough[index] = max(r.textSubtitleThrough[index], through)
+			if s.changed != nil {
+				s.broadcastLocked()
+			}
+		}
+		s.mu.Unlock()
 	}
 }
 
 func (m *Manager) enqueueTextCues(dir string, minute int64, cues []subtitles.Cue) {
 	m.textCues.enqueue(dir, minute, cues, m.log)
-}
-
-func (m *Manager) readTextCueWindow(dir string, minute int64) []subtitles.Cue {
-	if m == nil {
-		return readTextCues(filepath.Join(dir, fmt.Sprintf("%08d.json", minute)))
-	}
-	return m.textCues.readWindow(dir, minute)
 }
 
 func persistTextCuesFile(dir string, minute int64, cues []subtitles.Cue) error {
@@ -384,6 +425,33 @@ func readTextCues(path string) []subtitles.Cue {
 	return cues
 }
 
+// Long intervals occupy aligned power-of-two blocks of minutes. Store each
+// block once and look up only the blocks that could contain a requested minute.
+const maxTextCueLevel = 27 // time.Duration spans fewer than 2^28 minutes.
+
+func textCueBlockKey(minute int64, level int) int64 {
+	if level == 0 {
+		return minute
+	}
+	return -1 - (minute<<5 | int64(level))
+}
+
+func addTextCue(windows map[int64][]subtitles.Cue, cue subtitles.Cue) {
+	first, last := int64(cue.Start/time.Minute), int64(cue.End/time.Minute)
+	if last-first <= 10 {
+		for minute := first; minute <= last; minute++ {
+			windows[minute] = append(windows[minute], cue)
+		}
+		return
+	}
+	for first <= last {
+		level := min(bits.TrailingZeros64(uint64(first)), bits.Len64(uint64(last-first+1))-1, maxTextCueLevel)
+		key := textCueBlockKey(first, level)
+		windows[key] = append(windows[key], cue)
+		first += 1 << level
+	}
+}
+
 // TextSubtitleCues reads a bounded window from memory and local disk, never the source.
 func (s *Session) TextSubtitleCues(index int, from, to time.Duration) ([]subtitles.Cue, error) {
 	s.mu.Lock()
@@ -398,15 +466,41 @@ func (s *Session) TextSubtitleCues(index int, from, to time.Duration) ([]subtitl
 	if !enabled || dir == "" || from < 0 || to < from || to-from > 3*time.Minute {
 		return nil, fmt.Errorf("subtitle track unavailable")
 	}
+	return s.m.textCues.readRange(dir, from, to)
+}
+
+var errIncompleteTextCues = errors.New("subtitle window incomplete")
+
+func (st *textCueStore) readRange(dir string, from, to time.Duration) ([]subtitles.Cue, error) {
 	seen := make(map[subtitles.Cue]bool)
+	keys := make(map[int64]bool)
 	var cues []subtitles.Cue
 	for minute := int64(from / time.Minute); minute <= int64(to/time.Minute); minute++ {
-		for _, cue := range s.m.readTextCueWindow(dir, minute) {
-			if cue.End >= from && cue.Start <= to && !seen[cue] {
-				cues = append(cues, cue)
-				seen[cue] = true
+		for level := 0; level <= maxTextCueLevel; level++ {
+			key := textCueBlockKey(minute>>level<<level, level)
+			if keys[key] {
+				continue
+			}
+			keys[key] = true
+			for _, cue := range st.readWindow(dir, key) {
+				if cue.End >= from && cue.Start <= to && !seen[cue] {
+					cues = append(cues, cue)
+					seen[cue] = true
+				}
 			}
 		}
 	}
-	return cues, nil
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for key := range keys {
+		if st.incompleteOverflow || st.incomplete[textCueKey{dir: dir, minute: key}] {
+			return nil, errIncompleteTextCues
+		}
+	}
+	return orderedTextCues(cues), nil
+}
+
+func orderedTextCues(cues []subtitles.Cue) []subtitles.Cue {
+	sort.SliceStable(cues, func(i, j int) bool { return cues[i].Start < cues[j].Start })
+	return cues
 }

@@ -31,6 +31,7 @@ func (s *Service) programmePolicy(ctx context.Context, p Programme) *broadcastPo
 }
 
 type broadcastViewerPolicy struct {
+	read      uint64
 	epoch     int64
 	revision  uint64
 	raw       string
@@ -40,15 +41,21 @@ type broadcastViewerPolicy struct {
 	decisions map[*broadcastPolicyTag]bool
 }
 type broadcastPolicyContextKey struct{}
+type broadcastPolicyRequest struct {
+	session *session
+	policy  broadcastViewerPolicy
+}
 
 // One indexed statement observes policy writes from every node and channel
 // edits. Parsing and decisions are reused for the life of the viewer session.
 func (s *Service) broadcastPolicyContext(ctx context.Context, ss *session, u *core.User) (context.Context, error) {
-	if cached, ok := ctx.Value(broadcastPolicyContextKey{}).(*session); ok && cached == ss {
+	if cached, ok := ctx.Value(broadcastPolicyContextKey{}).(broadcastPolicyRequest); ok && cached.session == ss {
 		return ctx, nil
 	}
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	ss.broadcastPolicyRead++
+	read := ss.broadcastPolicyRead
+	ss.mu.Unlock()
 	prevGroupRev, prevGroupIdx := s.getOwnerGroupCacheState()
 	var epoch int64
 	var raw, rawGroups string
@@ -72,7 +79,9 @@ func (s *Service) broadcastPolicyContext(ctx context.Context, ss *session, u *co
 	s.virtualGuide.mu.RLock()
 	revision := s.virtualGuide.revision
 	s.virtualGuide.mu.RUnlock()
-	cache := &ss.broadcastPolicy
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	cache := ss.broadcastPolicy
 	if cache.decisions == nil || cache.epoch != epoch || cache.revision != revision || cache.raw != raw || !reflect.DeepEqual(cache.user, *u) {
 		c := ss.info.Channel
 
@@ -98,30 +107,34 @@ func (s *Service) broadcastPolicyContext(ctx context.Context, ss *session, u *co
 			return ctx, err
 		}
 		pol.indexChannels()
-		*cache = broadcastViewerPolicy{epoch: epoch, revision: revision, raw: raw, user: *u, channel: c, policy: pol, decisions: map[*broadcastPolicyTag]bool{}}
+		cache = broadcastViewerPolicy{epoch: epoch, revision: revision, raw: raw, user: *u, channel: c, policy: pol, decisions: map[*broadcastPolicyTag]bool{}}
 	}
-	ss.user = *u
+	// An earlier lookup that finishes late can serve its own snapshot but
+	// must not replace the policy or user already published by a later read.
+	if read >= ss.broadcastPolicy.read {
+		cache.read = read
+		ss.broadcastPolicy = cache
+		ss.user = *u
+	}
 	ctx = contextWithOwnerGroupIndex(ctx, groupIdx)
 	ctx = context.WithValue(ctx, loadedPolicyKey{}, loadedPolicy{id: u.ID, user: u, pol: cache.policy})
-	return context.WithValue(ctx, broadcastPolicyContextKey{}, ss), nil
+	return context.WithValue(ctx, broadcastPolicyContextKey{}, broadcastPolicyRequest{session: ss, policy: cache}), nil
 }
 func (s *Service) broadcastTagsAllowed(ctx context.Context, ss *session, tags []any) bool {
 	ss.mu.Lock()
 	user := ss.user
-	sourceID := ss.info.Channel.SourceID
 	ss.mu.Unlock()
 	ctx, err := s.broadcastPolicyContext(ctx, ss, &user)
 	if err != nil {
 		return false
 	}
-	// Resolve paused-source state before ss.mu: a cold source cache reads the database.
-	if s.sourcePaused(ctx, Channel{SourceID: sourceID}) {
+	cache := ctx.Value(broadcastPolicyContextKey{}).(broadcastPolicyRequest).policy
+	user = cache.user
+	c := cache.channel
+	ctx = context.WithValue(ctx, channelPINKey{}, ss.channelPIN)
+	if !channelPINAllows(ctx, c, nil) || s.sourcePaused(ctx, c) {
 		return false
 	}
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	cache := &ss.broadcastPolicy
-	c := cache.channel
 	if !c.Enabled || c.MergedInto != "" || (!user.IsOwner && !cache.policy.Permits(c.ID, c.Private)) || (c.Personal != nil && (s.o.Picker == nil || (cache.policy.Personal != nil && cache.policy.Personal.Enabled != nil && !*cache.policy.Personal.Enabled))) {
 		return false
 	}
@@ -136,17 +149,21 @@ func (s *Service) broadcastTagsAllowed(ctx context.Context, ss *session, tags []
 			}
 			continue
 		} // channel-only screen
+		ss.mu.Lock()
 		allowed, found := cache.decisions[tag]
+		ss.mu.Unlock()
 		if !found {
 			var lookup func(context.Context, core.RatingKey) (*core.Title, error)
 			if tag.catalog {
 				lookup = func(context.Context, core.RatingKey) (*core.Title, error) { return tag.title, nil }
 			}
 			allowed = s.allowedWithLookup(ctx, &user, cache.channel, &tag.programme, lookup, false)
+			ss.mu.Lock()
 			if len(cache.decisions) >= 2048 {
 				clear(cache.decisions)
 			}
 			cache.decisions[tag] = allowed
+			ss.mu.Unlock()
 		}
 		if !allowed {
 			return false
@@ -165,7 +182,7 @@ func (s *Service) broadcastSegmentAllowed(ctx context.Context, ss *session, seg 
 // Audience admission is independent of the programme's rating. Checking a
 // channel's empty rating first would incorrectly hide a permitted programme.
 func (s *Service) audienceAllowed(ctx context.Context, u *core.User, c Channel) bool {
-	if u == nil || !c.Enabled || c.MergedInto != "" || !s.publishedTo(ctx, c) || s.sourcePaused(ctx, c) {
+	if u == nil || !c.Enabled || c.MergedInto != "" || !channelPINAllows(ctx, c, nil) || !s.publishedTo(ctx, c) || s.sourcePaused(ctx, c) {
 		return false
 	}
 	_, pol, err := s.withPolicy(ctx, u)

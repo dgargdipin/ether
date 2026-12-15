@@ -276,7 +276,7 @@ func TestSessionCheckSwap(t *testing.T) {
 	estimated.Estimated = true
 	c, _ := contractOf(hdr, copyMKV())
 	s := &Session{
-		m: &Manager{feat: testFeatures()},
+		m: (&Manager{}).setTestState(hardwareState{feat: testFeatures()}),
 		sessionInput: sessionInput{
 			contract: c,
 		},

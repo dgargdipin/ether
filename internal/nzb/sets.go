@@ -8,7 +8,10 @@ import (
 
 // Set is the ordered volumes of one archive (RAR, 7z, ZIP or plain split).
 type Set struct {
-	Kind Kind
+	Kind   Kind
+	Family ArchiveFamily
+	// Fallback marks another layout of the same naming family and set name.
+	Fallback bool
 	// Name is the lower-cased set name shared by the volumes
 	// ("movie.2024" for movie.2024.part01.rar, "movie.mkv" for movie.mkv.001).
 	Name string
@@ -21,15 +24,16 @@ type Set struct {
 	Volumes []*File
 	// Missing lists absent 0-based volume numbers below the highest present.
 	Missing []int
-	// Duplicates are reposted volumes that lost to a larger copy.
-	Duplicates []*File
+	// Duplicates are additional postings for the same volume slots.
+	Duplicates     []*File
+	hasAllArticles bool
 }
 
 // Bytes sums the listed sizes of the set's volumes.
 func (s *Set) Bytes() int64 {
 	var n int64
 	for _, f := range s.Volumes {
-		n += f.Bytes()
+		n = addListedBytes(n, f.Bytes())
 	}
 	return n
 }
@@ -37,59 +41,140 @@ func (s *Set) Bytes() int64 {
 // Complete reports whether no volume is missing (as far as names tell).
 func (s *Set) Complete() bool { return len(s.Missing) == 0 }
 
+// ArchiveFamily describes how a file name identifies archive volume positions.
+type ArchiveFamily uint8
+
+const (
+	archiveLegacyRAR ArchiveFamily = iota
+	archivePartRAR
+	archiveStandalone
+	archiveNumbered
+	archiveWinZip
+)
+
+// setKey identifies the legacy naming groups used for segment-count repair.
 type setKey struct {
 	kind     Kind
 	name     string
 	newStyle bool
 }
 
-// ArchiveSets groups archive volumes by set and orders them. Sets are
-// returned largest first.
+type archiveSetKey struct {
+	kind   Kind
+	name   string
+	family ArchiveFamily
+}
+
+func archiveFamily(f *File, winZip bool) ArchiveFamily {
+	switch f.Info.Kind {
+	case KindRAR:
+		if f.Info.NewStyle {
+			return archivePartRAR
+		}
+		return archiveLegacyRAR
+	case KindZIP:
+		if f.Info.NewStyle || (winZip && hasArchiveSuffix(f.Name, ".zip")) {
+			return archiveWinZip
+		}
+		if hasArchiveSuffix(f.Name, ".zip") {
+			return archiveStandalone
+		}
+	case KindSevenZip:
+		if hasArchiveSuffix(f.Name, ".7z") {
+			return archiveStandalone
+		}
+	}
+	return archiveNumbered
+}
+
+func hasArchiveSuffix(name, ext string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(name)), ext)
+}
+
+// ArchiveSets groups archive volumes by naming family and orders them.
 func (n *NZB) ArchiveSets() []*Set {
 	return GroupSets(n.Files)
 }
 
-// GroupSets groups the archive volumes among files (classified by their
-// Info) into ordered sets, largest first.
+// GroupSets groups archive volumes into ordered sets. Preferred layouts are
+// listed largest first, followed by alternate layouts.
 func GroupSets(files []*File) []*Set {
-	// A WinZip-style split set uses .z01, .z02, ..., .zip where .zip is the
-	// closing volume. Pair a plain .zip with a matching .zNN group when present.
-	zSplitSets := map[string]bool{}
+	winZip := map[string]bool{}
 	for _, f := range files {
 		if f.Info.Kind == KindZIP && f.Info.NewStyle {
-			zSplitSets[f.Info.SetName] = true
+			winZip[f.Info.SetName] = true
 		}
 	}
-	groups := map[setKey][]*File{}
-	var order []setKey
+	groups := map[archiveSetKey][]*File{}
+	var order []archiveSetKey
 	for _, f := range files {
 		if !f.Info.Kind.IsArchive() || f.Info.Volume < -1 {
 			continue
 		}
-		newStyle := f.Info.NewStyle
-		if f.Info.Kind == KindZIP && zSplitSets[f.Info.SetName] {
-			newStyle = true
-		}
-		k := setKey{f.Info.Kind, f.Info.SetName, newStyle}
+		k := archiveSetKey{f.Info.Kind, f.Info.SetName, archiveFamily(f, winZip[f.Info.SetName])}
 		if _, ok := groups[k]; !ok {
 			order = append(order, k)
 		}
 		groups[k] = append(groups[k], f)
 	}
-	sets := make([]*Set, 0, len(order))
+	var sets []*Set
 	for _, k := range order {
-		sets = append(sets, buildSet(k, groups[k]))
+		layouts := buildLayouts(k, groups[k])
+		for i, s := range layouts {
+			s.Fallback = i > 0
+			sets = append(sets, s)
+		}
 	}
-	sort.SliceStable(sets, func(i, j int) bool { return sets[i].Bytes() > sets[j].Bytes() })
+	sort.SliceStable(sets, func(i, j int) bool {
+		if sets[i].Fallback != sets[j].Fallback {
+			return !sets[i].Fallback
+		}
+		return sets[i].Bytes() > sets[j].Bytes()
+	})
 	return sets
 }
 
-func buildSet(k setKey, files []*File) *Set {
-	s := &Set{Kind: k.kind, Name: k.name, NewStyle: k.newStyle}
+// A repeated leading volume with a different article layout starts another
+// candidate. Keep subsequent volumes with that posting. Equivalent leading
+// reposts can remain together and supply article alternates.
+func buildLayouts(k archiveSetKey, files []*File) []*Set {
+	firstVol := 0
+	for _, f := range files {
+		firstVol = min(firstVol, f.Info.Volume)
+	}
+	var layouts []*Set
+	var first *File
+	start := 0
+	for i, f := range files {
+		if f.Info.Volume != firstVol || (k.family == archiveWinZip && !f.Info.NewStyle) {
+			continue
+		}
+		if first != nil && !sameLayout(first, f) {
+			layouts = append(layouts, buildSet(k, files[start:i]))
+			start = i
+		}
+		first = f
+	}
+	layouts = append(layouts, buildSet(k, files[start:]))
+	sort.SliceStable(layouts, func(i, j int) bool {
+		a, b := layouts[i], layouts[j]
+		if a.Complete() != b.Complete() {
+			return a.Complete()
+		}
+		if a.hasAllArticles != b.hasAllArticles {
+			return a.hasAllArticles
+		}
+		return a.Bytes() > b.Bytes()
+	})
+	return layouts
+}
+
+func buildSet(k archiveSetKey, files []*File) *Set {
+	s := &Set{Kind: k.kind, Name: k.name, Family: k.family, NewStyle: k.family == archivePartRAR || k.family == archiveWinZip, hasAllArticles: true}
 	// In a .z01/.z02/.../.zip set, the plain .zip file (Info.NewStyle == false)
 	// is the final volume after the highest .zNN volume.
 	zSplitTailVol := -1
-	if k.kind == KindZIP && k.newStyle {
+	if k.family == archiveWinZip {
 		maxZ := -1
 		for _, f := range files {
 			if f.Info.NewStyle && f.Info.Volume > maxZ {
@@ -116,13 +201,8 @@ func buildSet(k setKey, files []*File) *Set {
 	byVol := map[int]*File{}
 	for _, f := range files {
 		v := volOf(f) - minVol
-		if cur, ok := byVol[v]; ok {
-			if f.Bytes() > cur.Bytes() {
-				s.Duplicates = append(s.Duplicates, cur)
-				byVol[v] = f
-			} else {
-				s.Duplicates = append(s.Duplicates, f)
-			}
+		if _, ok := byVol[v]; ok {
+			s.Duplicates = append(s.Duplicates, f)
 			continue
 		}
 		byVol[v] = f
@@ -147,6 +227,7 @@ func buildSet(k setKey, files []*File) *Set {
 			continue
 		}
 		s.Volumes = append(s.Volumes, f)
+		s.hasAllArticles = s.hasAllArticles && len(f.Segments) > 0 && f.SegmentCount() == len(f.Segments)
 	}
 	return s
 }

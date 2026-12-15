@@ -334,6 +334,7 @@ export interface ValidationIssue {
 
 export interface ValidationResult {
   valid: boolean;
+  scheduleNext?: Record<string, string>;
   errors?: ValidationIssue[];
   warnings?: ValidationIssue[];
 }
@@ -398,6 +399,7 @@ export interface RunStep {
 export interface TestRunRequest {
   flowId?: string;
   graph?: Graph;
+  limits?: FlowLimits;
   dryRun: boolean;
   event?: {
     type: string;
@@ -406,11 +408,13 @@ export interface TestRunRequest {
   };
   inputs?: Record<string, unknown>;
   trigger?: NodeKind;
+  triggerNodeId?: string;
 }
 
 export interface TestRunResult {
   run: Run;
   steps: RunStep[];
+  noMatch?: boolean;
 }
 
 export interface FlowTemplate {
@@ -519,6 +523,25 @@ export function outputHandlesForNode(node: FlowNode): OutputHandleSpec[] {
         { id: "error", label: t("On error"), tone: "danger" },
       ];
   }
+}
+
+/** Update a node and remove only the wires whose output was deleted. */
+export function replaceGraphNode(graph: Graph, next: FlowNode): Graph {
+  const previous = graph.nodes.find((node) => node.id === next.id);
+  if (!previous) return graph;
+  const handles = new Set(outputHandlesForNode(next).map((handle) => handle.id));
+  const removed = new Set(
+    outputHandlesForNode(previous)
+      .map((handle) => handle.id)
+      .filter((id) => !handles.has(id)),
+  );
+  return {
+    ...graph,
+    nodes: graph.nodes.map((node) => (node.id === next.id ? next : node)),
+    edges: graph.edges.filter(
+      (edge) => edge.source !== next.id || !removed.has(edge.sourceHandle ?? "next"),
+    ),
+  };
 }
 
 export function defaultHandleForNode(node: FlowNode): string {
@@ -1253,146 +1276,7 @@ export const LEGACY_NOTIFY_TO_CANONICAL: Record<string, string> = {
   "update.rolledback": "system.update.rolled_back",
   "backup.failed": "system.backup.failed",
   "user.joined": "viewer.account.joined",
+  "viewer.reported": "viewer.release.reported",
   "title.available": "library.title.available",
   "newsletter.weekly": "flows.digest.scheduled",
 };
-
-/** Resolve a dotted path inside a plain JS object (for client-side live template previews). */
-export function resolvePreviewPath(path: string, sample: Record<string, unknown>): unknown {
-  const clean = path.trim();
-  if (!clean) return undefined;
-  const normalized = clean.startsWith("payload.")
-    ? clean.slice("payload.".length)
-    : clean.startsWith("event.payload.")
-      ? clean.slice("event.payload.".length)
-      : clean;
-  if (normalized === "event.type") return sample.__eventType ?? "playback.session.started";
-  if (normalized === "event.node") return "node-1";
-  if (normalized === "event.occurredAt") return new Date().toISOString();
-  const parts = normalized.split(".");
-  let cur: unknown = sample;
-  for (const part of parts) {
-    if (!cur || typeof cur !== "object") return undefined;
-    cur = (cur as Record<string, unknown>)[part];
-  }
-  return cur;
-}
-
-/** Lightweight client-side preview renderer for `{{ expr }}` templates in the inspector. */
-export function previewTemplate(tmpl: string, sample: Record<string, unknown>): string {
-  if (!tmpl.includes("{{")) return tmpl;
-  // Strip simple {{#if ...}}...{{#else}}...{{/if}} blocks gracefully for live preview.
-  let out = tmpl.replace(
-    /\{\{#if\s+([^}]+)\}\}([\s\S]*?)(?:\{\{#else\}\}([\s\S]*?))?\{\{\/if\}\}/g,
-    (_m, cond: string, thenPart: string, elsePart = "") => {
-      const eq = /^([^\s]+)\s*(==|!=)\s*["']([^"']+)["']$/.exec(cond.trim());
-      if (eq) {
-        const val = String(resolvePreviewPath(eq[1]!, sample) ?? "");
-        const hit =
-          eq[2] === "=="
-            ? val.toLowerCase() === eq[3]!.toLowerCase()
-            : val.toLowerCase() !== eq[3]!.toLowerCase();
-        return hit ? thenPart : elsePart;
-      }
-      const val = resolvePreviewPath(cond.trim(), sample);
-      return val ? thenPart : elsePart;
-    },
-  );
-  out = out.replace(/\{\{\s*([^#\/][^}]*?)\s*\}\}/g, (_m, expr: string) => {
-    const [rawPath, ...filters] = expr.split("|").map((s) => s.trim());
-    let val = resolvePreviewPath(rawPath ?? "", sample);
-    for (const f of filters) {
-      if (f === "upper") val = String(val ?? "").toUpperCase();
-      else if (f === "lower") val = String(val ?? "").toLowerCase();
-      else if (f === "trim") val = String(val ?? "").trim();
-      else if (f.startsWith("default ")) {
-        if (val === undefined || val === null || val === "") {
-          val = f.slice(8).replace(/^["']|["']$/g, "");
-        }
-      } else if (f.startsWith("join")) {
-        const sep =
-          f
-            .slice(4)
-            .trim()
-            .replace(/^["']|["']$/g, "") || ", ";
-        if (Array.isArray(val)) val = val.join(sep);
-      } else if (f === "duration" && typeof val === "number") {
-        const sec = Math.round(val / 1000);
-        val = sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;
-      } else if (f === "bytes" && typeof val === "number") {
-        val = val >= 1e9 ? `${(val / 1e9).toFixed(1)} GB` : `${Math.round(val / 1e6)} MB`;
-      } else if (f.startsWith("percent") && typeof val === "number") {
-        val = `${Math.round(val * 100)}%`;
-      }
-    }
-    if (val === undefined || val === null) return "";
-    if (Array.isArray(val)) return val.join(", ");
-    if (typeof val === "object") return JSON.stringify(val);
-    return String(val);
-  });
-  return out;
-}
-
-/** Quick client-side template syntax validation matching internal/flows/template.go rules. */
-export function validateTemplateSyntax(tmpl: string): string | null {
-  if (!tmpl.includes("{{") && !tmpl.includes("}}")) return null;
-  let rest = tmpl;
-  const stack: string[] = [];
-  const allowedFilters = new Set([
-    "upper",
-    "lower",
-    "title",
-    "trim",
-    "bytes",
-    "duration",
-    "json",
-    "first",
-    "last",
-    "count",
-    "default",
-    "join",
-    "truncate",
-    "slice",
-    "percent",
-  ]);
-  while (rest.length > 0) {
-    const open = rest.indexOf("{{");
-    const close = rest.indexOf("}}");
-    if (close >= 0 && (open < 0 || close < open)) {
-      return t("Unmatched closing braces }}");
-    }
-    if (open < 0) break;
-    const after = rest.slice(open + 2);
-    const end = after.indexOf("}}");
-    if (end < 0) return t("Unclosed template expression {{");
-    const tag = after.slice(0, end).trim();
-    if (!tag) return t("Empty template expression");
-    if (tag === "#else") {
-      if (stack.length === 0) return t("Unexpected {{#else}} outside conditional");
-    } else if (tag === "/if") {
-      if (stack.pop() !== "if") return t("Unexpected {{/if}}");
-    } else if (tag === "/unless") {
-      if (stack.pop() !== "unless") return t("Unexpected {{/unless}}");
-    } else if (tag.startsWith("#if ")) {
-      stack.push("if");
-    } else if (tag.startsWith("#unless ")) {
-      stack.push("unless");
-    } else if (tag.startsWith("#") || tag.startsWith("/")) {
-      return t("Unknown template block “{tag}”", { tag });
-    } else {
-      const parts = tag.split("|").map((s) => s.trim());
-      if (!parts[0]) return t("Missing field path in expression");
-      for (const f of parts.slice(1)) {
-        const name = f.split(/\s+/)[0] ?? "";
-        if (!allowedFilters.has(name)) {
-          return t("Unknown template filter “{name}”", { name });
-        }
-      }
-    }
-    rest = after.slice(end + 2);
-  }
-  if (stack.length > 0) {
-    return t("Unclosed conditional block");
-  }
-  return null;
-}

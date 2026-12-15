@@ -522,6 +522,7 @@ function sameValues(a: string[], b: string[]) {
  * again stores no override.
  */
 function ChoiceRow({
+  setting,
   label,
   value,
   onChange,
@@ -530,6 +531,7 @@ function ChoiceRow({
   help,
   builtin = [],
 }: {
+  setting?: string;
   label: string;
   value: string[];
   onChange: (value: string[]) => void;
@@ -543,6 +545,7 @@ function ChoiceRow({
     onChange(builtin.length > 0 && sameValues(next, builtin) ? [] : next);
   return (
     <SettingsRow
+      setting={setting}
       title={label}
       description={help}
       control={
@@ -1672,6 +1675,7 @@ export function DeviceCapabilities() {
             />
           ) : null}
           <ChoiceRow
+            setting="override-dolby-vision-profiles"
             label={t("Dolby Vision profiles")}
             value={draft.profiles}
             options={profileOptions}
@@ -1680,6 +1684,7 @@ export function DeviceCapabilities() {
             onChange={(profiles) => setDraft({ ...draft, profiles })}
           />
           <ChoiceRow
+            setting="override-subtitles"
             label={t("Subtitles")}
             value={draft.subtitles}
             options={subtitleOptions}
@@ -1688,6 +1693,7 @@ export function DeviceCapabilities() {
             onChange={(subtitles) => setDraft({ ...draft, subtitles })}
           />
           <ChoiceRow
+            setting="override-video-codecs"
             help={codecHelp}
             label={t("Video codecs")}
             value={draft.video}
@@ -1697,6 +1703,7 @@ export function DeviceCapabilities() {
             onChange={(video) => setDraft({ ...draft, video })}
           />
           <ChoiceRow
+            setting="override-audio-codecs"
             label={t("Audio codecs")}
             help={codecHelp}
             value={draft.audio}
@@ -1706,6 +1713,7 @@ export function DeviceCapabilities() {
             onChange={(audio) => setDraft({ ...draft, audio })}
           />
           <ChoiceRow
+            setting="override-containers"
             label={t("Containers")}
             help={t("Replaces the built-in list, so include every container the app supports.")}
             value={draft.containers}
@@ -1715,6 +1723,7 @@ export function DeviceCapabilities() {
             onChange={(containers) => setDraft({ ...draft, containers })}
           />
           <SettingsRow
+            setting="override-highest-resolution"
             title={t("Highest resolution it can show")}
             control={
               <div className="w-full sm:w-80">

@@ -6,6 +6,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/cachefill"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
 // The queue is written on membership/availability edges. We never enumerate
@@ -26,28 +27,28 @@ func (a *App) cacheWatchlistIntents(ctx context.Context) ([]cachefill.WarmIntent
 	for _, u := range users {
 		byID[u.ID] = u
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT user_id,item_key,added FROM watchlist_warm_intents q WHERE EXISTS(SELECT 1 FROM watchlist_items w WHERE w.user_id=q.user_id AND w.item_key=q.item_key) ORDER BY added DESC LIMIT 200`)
+	due, err := a.watchlist.DueWarmIntents(ctx, time.Now())
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []cachefill.WarmIntent
-	for rows.Next() {
-		var uid, added int64
-		var key core.RatingKey
-		if err := rows.Scan(&uid, &key, &added); err != nil {
-			return nil, err
-		}
-		// Unknown RSS authors have no viewer activity evidence. Do not attribute
-		// their viewing or client preferences to the server owner.
-		u := byID[uid]
-		out = append(out, cachefill.WarmIntent{User: u, Key: key, Added: time.Unix(added, 0), UserID: uid})
+	out := make([]cachefill.WarmIntent, 0, len(due))
+	for _, item := range due {
+		// Unknown RSS authors have no viewer activity evidence.
+		out = append(out, cachefill.WarmIntent{User: byID[item.UserID], Key: item.Key, Added: item.Added, UserID: item.UserID, Revision: item.Revision})
 	}
-	return out, rows.Err()
+	return out, nil
 }
+
 func (a *App) cacheWatchlistDone(ctx context.Context, intent cachefill.WarmIntent) error {
-	_, err := a.db.ExecContext(ctx, `DELETE FROM watchlist_warm_intents WHERE user_id=? AND item_key=? AND added=?`, intent.UserID, intent.Key, intent.Added.Unix())
-	return err
+	return a.watchlist.AcknowledgeWarmIntent(ctx, intent.UserID, intent.Key, intent.Revision)
+}
+
+func (a *App) cacheWatchlistDefer(ctx context.Context, intents []cachefill.WarmIntent) error {
+	batch := make([]watchlist.WarmIntent, 0, len(intents))
+	for _, item := range intents {
+		batch = append(batch, watchlist.WarmIntent{UserID: item.UserID, Key: item.Key, Revision: item.Revision})
+	}
+	return a.watchlist.DeferWarmIntents(ctx, batch, time.Now().Add(30*time.Minute))
 }
 
 func (a *App) cacheWatchlistPosition(ctx context.Context, uid int64, show core.RatingKey) (core.WatchStatus, error) {

@@ -68,7 +68,9 @@ func TestQualityDevicesSummaryAndExplainAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	show := core.Title{Key: core.ShowKey(910), Type: core.TypeShow, Title: "Anime Test", Released: time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC), Genres: []string{"Animation"}}
+	showReleased := time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
+	show := core.Title{Key: core.ShowKey(910), Type: core.TypeShow, Title: "Anime Test", Released: showReleased,
+		LastAirDate: showReleased.AddDate(0, 0, 77), LeafCount: 12, Genres: []string{"Animation"}}
 	ep := core.Title{Key: core.EpisodeKey(910, 1, 1), Type: core.TypeEpisode, Title: "Ep 1", ShowKey: show.Key, Season: 1, Episode: 1}
 	if err := a.catalog.UpsertTitle(ctx, show, true); err != nil {
 		t.Fatal(err)

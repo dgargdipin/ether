@@ -112,7 +112,12 @@ func (b *builder) nestedSetPlanNonVideo(ctx context.Context, vols []*postedFile,
 		if err := m.Streamable(); err != nil {
 			return fmt.Errorf("stream: nested rar %s: %w", m.Name, err)
 		}
-		r, err := archive.NewMemberReader(m, outerVols)
+		resolved, err := resolveNestedZIPMember(m, outerVols)
+		if err != nil {
+			return fmt.Errorf("stream: nested rar %s: %w", m.Name, err)
+		}
+		set[k] = resolved
+		r, err := archive.NewMemberReader(resolved, outerVols)
 		if err != nil {
 			return fmt.Errorf("stream: nested rar %s: %w", m.Name, err)
 		}
@@ -251,7 +256,11 @@ func sniffRARMembers(ctx context.Context, b *builder, outerVols []archive.Volume
 		if ms[i].Streamable() != nil && ms[i].Encryption == nil {
 			return nil
 		}
-		r, err := archive.NewMemberReader(ms[i], outerVols)
+		m, err := resolveNestedZIPMember(ms[i], outerVols)
+		if err != nil {
+			return ctx.Err()
+		}
+		r, err := archive.NewMemberReader(m, outerVols)
 		if err != nil {
 			return nil
 		}
@@ -264,6 +273,7 @@ func sniffRARMembers(ctx context.Context, b *builder, outerVols []archive.Volume
 		}
 		f := archive.Detect(head)
 		is[i] = f == archive.FormatRAR4 || f == archive.FormatRAR5
+		ms[i] = m
 		return nil
 	})
 	if err != nil {
@@ -276,6 +286,24 @@ func sniffRARMembers(ctx context.Context, b *builder, outerVols []archive.Volume
 		}
 	}
 	return out, nil
+}
+
+// A deferred ZIP member is resolved just before reading it and mapped to the
+// individual posted volumes for the nested reader and final remapping.
+func resolveNestedZIPMember(m archive.Member, vols []archive.Volume) (archive.Member, error) {
+	resolved, wasZIP, err := m.ResolveStoredZIP(vols)
+	if err != nil || !wasZIP {
+		return resolved, err
+	}
+	sizes := make([]int64, len(vols))
+	for i, v := range vols {
+		sizes[i] = v.Size
+	}
+	mapped, err := resolveConcatSizes([]archive.Member{resolved}, sizes)
+	if err != nil {
+		return archive.Member{}, err
+	}
+	return mapped[0], nil
 }
 
 // resolveConcat rewrites the extents of 7z and ZIP members, which address the
@@ -369,7 +397,12 @@ func (b *builder) nestedSetPlan(ctx context.Context, vols []*postedFile, outerVo
 		if err := m.Streamable(); err != nil {
 			return fmt.Errorf("stream: nested rar %s: %w", m.Name, err)
 		}
-		r, err := archive.NewMemberReader(m, outerVols)
+		resolved, err := resolveNestedZIPMember(m, outerVols)
+		if err != nil {
+			return fmt.Errorf("stream: nested rar %s: %w", m.Name, err)
+		}
+		set[k] = resolved
+		r, err := archive.NewMemberReader(resolved, outerVols)
 		if err != nil {
 			return fmt.Errorf("stream: nested rar %s: %w", m.Name, err)
 		}

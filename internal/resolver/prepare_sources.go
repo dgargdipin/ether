@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // sourcePreparer is optional: regular Usenet-only indexers need no extra
@@ -39,14 +40,17 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		default:
 		}
 	}
-	if cands[0].verified && (s.resolverCfg().SourcePreference != PreferDebrid || protocolOf(cands[0].rel) == core.ProtocolTorrent) && !(s.usenetBackingOff() && protocolOf(cands[0].rel) == core.ProtocolUsenet) {
+	mode := strings.ToLower(strings.TrimSpace(s.resolverCfg().SourcePreference))
+	if cands[0].verified && (mode != PreferDebrid || protocolOf(cands[0].rel) == core.ProtocolTorrent) && !(s.usenetBackingOff() && protocolOf(cands[0].rel) == core.ProtocolUsenet) {
 		return cands
 	}
 	if s.knownCached(cands[0].rel) || s.readyPeer(cands) >= 0 {
-		// Ranking already chose a cached torrent in the accepted quality
-		// tier. Validate it now instead of delaying Play to discover the
-		// availability of a dozen lower-ranked descriptors. Validation can
-		// still reject a stale cache answer and try the normal alternates.
+		// Go straight to validation without waiting for more torrent
+		// descriptors. For UHD, a stale cache answer can otherwise put a
+		// large backup NZB entirely behind provider trials.
+		if len(scopes) > 0 && scopes[0] != nil {
+			s.prepareCachedUHDBackup(ctx, cands, scopes[0])
+		}
 		return cands
 	}
 	margin := s.resolverCfg().SourceScoreMargin
@@ -83,6 +87,26 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		defer scope.close()
 	}
 	discoveryStart := time.Now()
+	// On a viewer's Auto Play (equivalentGraceKey) a healthy backup that is
+	// equivalent and no worse in audio or HDR (earlyEquivalent) waits less:
+	// the grace counts from when this Play's source discovery began, and
+	// once the backup is healthy at most the lead's hedge delay remains.
+	origin, shortGrace := equivalentGraceFrom(ctx)
+	graceFrom := discoveryStart
+	if shortGrace && !origin.IsZero() && origin.Before(graceFrom) {
+		graceFrom = origin
+	}
+	holdOutcome, holdCapped, adopted := "cancelled", false, false
+	defer func() {
+		s.logger().Info("resolver: source preparation hold",
+			"hold_ms", time.Since(discoveryStart).Milliseconds(),
+			"outcome", holdOutcome,
+			"torrents", len(releases),
+			"short_grace", shortGrace,
+			"grace_from_discovery_ms", discoveryStart.Sub(graceFrom).Milliseconds(),
+			"capped", holdCapped,
+			"adopted_check", adopted)
+	}()
 	// This is the same independent Usenet hedge that ranked validation
 	// would run next. Start its grab/health check while torrent hashes
 	// and cache status are discovered, and reuse its exact result later.
@@ -91,9 +115,16 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 	var hedge *candidateCheck
 	hedgeIdx := -1
 	background := core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx)
+	// A verified play probe can supply the exact NZB without another grab.
+	// Still run candidate validation: it checks the release identity and
+	// rejects a newer negative verdict for that payload.
+	preparedAuto := preparedAutoSource(ctx)
+	canProbePreparedLead := shortGrace && mode != PreferDebrid && preparedAuto != nil &&
+		preparedAuto.HealthVerified && protocolOf(lead.rel) == core.ProtocolUsenet &&
+		preparedMatchesRelease(preparedAuto, lead.rel)
 	startHedge := func(from int) {
 		hedge, hedgeIdx = nil, -1
-		if core.PlaybackAudioSearch(ctx) != nil || !scoped || (background && !core.SpeculativeGrabsAllowed(ctx)) || s.resolverCfg().OptimisticStart || s.usenetBackingOff() {
+		if core.PlaybackAudioSearch(ctx) != nil || !scoped || (background && !core.SpeculativeGrabsAllowed(ctx)) || (s.resolverCfg().OptimisticStart && !(from == 0 && canProbePreparedLead)) || s.usenetBackingOff() {
 			return
 		}
 		// Speculative checks share ranked validation's attempt budget.
@@ -108,12 +139,35 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 			}
 		}
 	}
-	startHedge(0)
+	// An early check from discovery that already passed is a healthy backup
+	// in hand: on an Auto Play it is used as is, with no new check or grab.
+	if shortGrace && core.PlaybackAudioSearch(ctx) == nil && !s.usenetBackingOff() {
+		for i := 1; i < len(cands) && i < maxHealthAttempts-2; i++ {
+			c := cands[i]
+			if c.rel.Protocol != core.ProtocolUsenet || c.prepared == nil || !eligible(c) {
+				continue
+			}
+			select {
+			case <-c.prepared.done:
+				if c.prepared.result.healthy && c.prepared.result.err == nil {
+					hedge, hedgeIdx, adopted = c.prepared, i, true
+				}
+			default:
+			}
+			if adopted {
+				break
+			}
+		}
+	}
+	if !adopted {
+		startHedge(0)
+	}
 	pctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	prep := &pendingPrep{cancel: cancel, done: make(chan []core.Release, 1)}
 	scope.preps = append(scope.preps, prep)
 	go func() { prep.done <- p.PrepareSources(pctx, releases) }()
 	apply := func(prepared []core.Release) []candidate {
+		holdOutcome = "prepared"
 		prep.consumed = true
 		cancel()
 		byID := make(map[string]core.Release, len(prepared))
@@ -124,6 +178,8 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 			if r, ok := byID[cands[i].rel.ID]; ok {
 				cands[i].rel.InfoHash, cands[i].rel.MagnetURL = r.InfoHash, r.MagnetURL
 				cands[i].rel.Private = cands[i].rel.Private || r.Private
+				cands[i].rel.TorrentFiles = r.TorrentFiles
+				cands[i].rel.UseTorrentSource(r.TorrentSource())
 			}
 		}
 		s.cachePreparedSources(title, byID)
@@ -147,6 +203,19 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		}
 		return true
 	}
+	// earlyFor: the ready backup is no worse in audio or HDR than the lead
+	// and every torrent preparation could still promote.
+	earlyFor := func(ready int) bool {
+		if !earlyEquivalent(cands[0], cands[ready]) {
+			return false
+		}
+		for _, ti := range torrents {
+			if ti != ready && !earlyEquivalent(cands[ti], cands[ready]) {
+				return false
+			}
+		}
+		return true
+	}
 	// abandon stops waiting for preparation: ranked validation proceeds
 	// with the ready source, its grace counted from discovery start.
 	// The scope still cancels and joins the preparation goroutine.
@@ -157,6 +226,7 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		default:
 		}
 		cancel()
+		holdOutcome = "healthy backup"
 		cands[0].graceStart = discoveryStart
 		return cands
 	}
@@ -176,7 +246,7 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		case prepared := <-prep.done:
 			return apply(prepared)
 		case <-hedgeDone:
-			v, ready := hedge.result, hedgeIdx
+			v, ready, hedgeCheck := hedge.result, hedgeIdx, hedge
 			hedge = nil
 			if ctx.Err() != nil {
 				cancel()
@@ -187,14 +257,30 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 				// that could displace the routed Usenet lead: routing after
 				// discovery still puts the first eligible Usenet release
 				// first. A lead already proven healthy proceeds at once.
-				if ready == 0 && !cands[0].verified && strings.EqualFold(strings.TrimSpace(s.resolverCfg().SourcePreference), PreferUsenet) {
+				// Auto also keeps a verified Usenet lead. Discovery of
+				// another torrent cannot displace it under Auto routing,
+				// and ranked validation will adopt this exact check.
+				if ready == 0 && (mode == PreferUsenet ||
+					(shortGrace && !background && mode != PreferDebrid && v.healthChecked)) {
 					return abandon()
 				}
 				// A healthy backup is in hand; spend no more speculative
 				// checks. It may proceed once preparation has had the
 				// same grace ranked validation gives a preferred source.
 				if canProceed(ready) {
-					if wait := time.Until(discoveryStart.Add(rankedSourceGrace)); wait <= 0 {
+					wait := time.Until(discoveryStart.Add(rankedSourceGrace))
+					if shortGrace && earlyFor(ready) {
+						wait = time.Until(graceFrom.Add(rankedSourceGrace))
+						// Count the cap from when the backup was healthy.
+						healthyAt := time.Now()
+						if !hedgeCheck.finished.IsZero() {
+							healthyAt = hedgeCheck.finished
+						}
+						if left := time.Until(healthyAt.Add(s.healthHedgeDelay(cands[0].rel))); left < wait {
+							wait, holdCapped = left, true
+						}
+					}
+					if wait <= 0 {
 						return abandon()
 					} else if timer == nil {
 						timer = time.NewTimer(wait)
@@ -224,14 +310,20 @@ func (s *Service) cachePreparedSources(title *core.Title, byID map[string]core.R
 	// A prepared .torrent can show that a release is private: it counts
 	// for this process and is kept with the title's cached results.
 	var private []string
-	for _, p := range byID {
+	for id, p := range byID {
+		// The bounded indexer descriptor cache keeps the original file.
+		// Search and console caches only need the magnet.
+		if len(p.TorrentData()) > 0 {
+			p.SetTorrentSource(p.TorrentMagnet(), nil)
+			byID[id] = p
+		}
 		if p.Private && p.InfoHash != "" {
 			private = append(private, strings.ToLower(p.InfoHash))
 		}
 	}
 	core.NotePrivateHashes(context.Background(), private)
 	if title != nil {
-		key := searchCacheKey(searchRequestFor(title))
+		key := searchCacheKey(s.titleSearchRequest(title))
 		s.mu.Lock()
 		cacheChanged := false
 		if e, ok := s.searchCache[key]; ok {
@@ -239,6 +331,11 @@ func (s *Service) cachePreparedSources(title *core.Title, byID map[string]core.R
 			copy(updated, e.results)
 			for i := range updated {
 				if p, ok := byID[updated[i].ID]; ok {
+					if src := p.TorrentSource(); src != nil && src != updated[i].TorrentSource() {
+						updated[i].UseTorrentSource(src)
+						updated[i].TorrentFiles = p.TorrentFiles
+						cacheChanged = true
+					}
 					if updated[i].InfoHash == "" && p.InfoHash != "" {
 						updated[i].InfoHash = p.InfoHash
 						cacheChanged = true
@@ -272,6 +369,10 @@ func (s *Service) cachePreparedSources(title *core.Title, byID map[string]core.R
 	c.mu.Lock()
 	for id, p := range byID {
 		if r, ok := c.recent[id]; ok {
+			if src := p.TorrentSource(); src != nil {
+				r.rel.UseTorrentSource(src)
+				r.rel.TorrentFiles = p.TorrentFiles
+			}
 			if r.rel.InfoHash == "" && p.InfoHash != "" {
 				r.rel.InfoHash = p.InfoHash
 			}
@@ -286,4 +387,29 @@ func (s *Service) cachePreparedSources(title *core.Title, byID map[string]core.R
 		}
 	}
 	c.mu.Unlock()
+}
+
+// prepareCachedUHDBackup checks one comparable NZB while a cached torrent
+// is being tried. Normal validation still determines source order. The
+// delay allows a healthy torrent to finish without another indexer grab.
+func (s *Service) prepareCachedUHDBackup(ctx context.Context, cands []candidate, scope *candidateChecks) {
+	lead := cands[0]
+	if lead.rel.Protocol != core.ProtocolTorrent || lead.rel.Info.ResolutionTier() < 2160 ||
+		lead.verified || lead.rel.OpensOnDemand() || lead.keys.addonOrder > 0 ||
+		!playbackSearch(ctx) || core.IsSpeculative(ctx) || core.SpeculativeIndexerWork(ctx) ||
+		core.IsBackgroundCheck(ctx) || core.PlaybackAudioSearch(ctx) != nil ||
+		s.resolverCfg().OptimisticStart || s.usenetBackingOff() {
+		return
+	}
+	for i := 1; i < len(cands) && i < maxHealthAttempts-2; i++ {
+		c := &cands[i]
+		if c.rel.Protocol == core.ProtocolUsenet && c.prepared == nil && !c.rel.OpensOnDemand() &&
+			c.keys.addonOrder == 0 && !c.fallback && c.rel.Info.ResolutionTier() == lead.rel.Info.ResolutionTier() &&
+			c.bandwidth >= lead.bandwidth && c.rel.Info.Edition == lead.rel.Info.Edition &&
+			samePreferenceTier(lead, *c) && releasepolicy.Equivalent(lead.policy, c.policy) && pluginKeysEqual(lead, *c) &&
+			c.langRank == lead.langRank && c.langOK == lead.langOK && sourceClass(c.rel.Info.Source) == sourceClass(lead.rel.Info.Source) {
+			c.prepared = scope.startAfter(ctx, s, c.rel, s.healthHedgeDelay(lead.rel))
+			return
+		}
+	}
 }

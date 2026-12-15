@@ -28,6 +28,29 @@ const (
 	typeNumPhoto  = 13
 )
 
+type localPersonalKeyChecker interface {
+	IsLocalPersonalKey(frontend.RatingKey) bool
+}
+
+// isExpKindKey reports whether k is resolved through Experience (plugin items,
+// local personal folders, and local personal videos when LocalPersonal is
+// active on Experience) rather than the built-in TMDB catalogue.
+func (s *Server) isExpKindKey(k frontend.RatingKey) bool {
+	if _, _, ok := k.PluginArtist(); ok {
+		return true
+	}
+	if k.IsPluginKey() {
+		return true
+	}
+	if !k.IsLocalPersonalKey() {
+		return false
+	}
+	if checker, ok := s.exp().(localPersonalKeyChecker); ok {
+		return checker.IsLocalPersonalKey(k)
+	}
+	return k.IsLocalFolderKey()
+}
+
 // publishedKindSections returns one Section per Plex-published plugin or
 // catalogue library, including the preseeded catalogues. A non-nil empty list
 // is authoritative; nil is reserved for legacy hosts without stored libraries.
@@ -78,8 +101,11 @@ func (s *Server) publishedKindSections(ctx context.Context) []Section {
 			Type:               frontend.MediaType(base),
 			Title:              v.Name,
 			LibraryID:          frontend.LibraryID(id),
+			Mixed:              v.Type == "" && v.PluginID == "",
 			GeneratedCatalogue: v.GeneratedCatalogue,
 			PluginID:           v.PluginID,
+			SpokenAudio:        base == plexBaseArtist && spokenAudioClass(v.Media),
+			AuthorFacet:        spokenAuthorFacet(v),
 			KindKey:            v.KindKey,
 			Subset:             v.Subset,
 			PluginSorts:        pluginSorts,

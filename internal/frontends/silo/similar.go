@@ -87,7 +87,7 @@ func (i *instance) similar(w http.ResponseWriter, r *http.Request) {
 	editions, batched := i.pageEditions(r, v, keys)
 	items := make([]any, 0, len(page.Page.Items))
 	for _, title := range page.Page.Items {
-		item := titleDTO(title, state[title.Key])
+		item := i.titleDTO(r, title, state[title.Key])
 		if granted, ok := cards[title.Key]; ok {
 			i.paintCatalogArtwork(r, granted, item)
 			// The card keeps the backdrop list a detail-read card carried.

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -46,7 +47,7 @@ type splitMetadata struct {
 
 // cachedSplitMetadata queues cold TMDB and catalogue reads on the resolver
 // lifetime. A Play never waits for these reads, even on the first miss.
-func (s *Service) cachedSplitMetadata(ctx context.Context, req core.SearchRequest) core.SeasonSplit {
+func (s *Service) cachedSplitMetadata(ctx context.Context, req core.SearchRequest, missing bool) core.SeasonSplit {
 	show := req.IDs.TMDB
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
@@ -59,13 +60,17 @@ func (s *Service) cachedSplitMetadata(ctx context.Context, req core.SearchReques
 		}
 		return core.SeasonSplit{}
 	} else if entry.pending {
-		core.NoteSearchIncomplete(ctx)
+		if missing {
+			core.NoteSearchIncomplete(ctx)
+		}
 		return core.SeasonSplit{}
 	}
 	if s.bgClosed {
 		return core.SeasonSplit{}
 	}
-	core.NoteSearchIncomplete(ctx)
+	if missing {
+		core.NoteSearchIncomplete(ctx)
+	}
 	if s.splitLoads >= 2 {
 		return core.SeasonSplit{}
 	}
@@ -206,6 +211,9 @@ func provesSplitEpisode(rel core.Release, req core.SearchRequest, split core.Sea
 	if rel.Info.AirDate != "" && !req.Released.IsZero() && !releaseparse.EpisodeMatchesAirDate(rel.Info, req.Released) {
 		return false
 	}
+	if split.RequireTitle {
+		return titledEpisode(rel.Name, req, split) == req.Episode
+	}
 	style, subtitle, styled := releaseparse.EpisodeNameParts(rel.Name)
 	if !styled || subtitle != "" {
 		switch titledEpisode(rel.Name, req, split) {
@@ -234,11 +242,12 @@ func provesSplitEpisode(rel core.Release, req core.SearchRequest, split core.Sea
 }
 
 // seasonSplitTarget reports a release already proven to be the requested
-// episode under a later season's number.
+// episode under a later season's number in the same episode order.
 func seasonSplitTarget(rel core.Release, req core.SearchRequest) bool {
 	t := rel.Target
 	if t == nil || !t.SeasonSplit || req.Type != core.TypeEpisode || req.Season != 1 || req.Episode <= 1 ||
-		req.EpisodeSource == core.MetadataTVDB || req.DisableSeasonSplits ||
+		req.DisableSeasonSplits ||
+		t.EpisodeOrder.Normalized() != req.EffectiveEpisodeOrder() ||
 		t.CanonicalSeason != req.Season || t.CanonicalEpisode != req.Episode ||
 		t.Season <= req.Season || t.Episode <= 0 {
 		return false
@@ -252,7 +261,7 @@ func seasonSplitTarget(rel core.Release, req core.SearchRequest) bool {
 }
 
 // targetSeasonSplit aims a proven release at its own number, keeping the
-// catalogue identity for playback's file checks.
+// catalogue identity and episode order for playback's file checks.
 func targetSeasonSplit(rel core.Release, req core.SearchRequest) core.Release {
 	aliased := req
 	aliased.AltSeason, aliased.AltEpisode = 0, 0
@@ -261,6 +270,7 @@ func targetSeasonSplit(rel core.Release, req core.SearchRequest) core.Release {
 	aliased.Cour, aliased.CourEpisode, aliased.CourTVDBSeason, aliased.CourTVDBEpisode = 0, 0, 0, 0
 	rel = withTarget(rel, aliased)
 	rel.Target.SeasonSplit = true
+	rel.Target.EpisodeOrder = req.EffectiveEpisodeOrder()
 	return rel
 }
 
@@ -327,28 +337,46 @@ func (p splitPreference) matches(rel core.Release) bool {
 	})
 }
 
-// addSeasonSplit widens an episode search to the later-season numbers releases
-// may use for it, when the results lack the episode or the viewer's audio
-// language. When only the language is missing, it adds only releases in that
-// language: the others would change which release in another language plays
-// (a higher resolution can outrank the one the search already found) without
-// giving the viewer theirs.
+// addSeasonSplit lets a later-season release compete at the same rank as
+// the displayed episode. Keep the broader discovery for missing episodes or
+// audio, where sibling releases can resolve ambiguous numbering.
 func (s *Service) addSeasonSplit(ctx context.Context, req core.SearchRequest, results []core.Release) []core.Release {
 	audio, wanted := ctx.Value(seasonSplitKey{}).(splitPreference)
-	if !wanted || s.seasonSplits == nil || req.Type != core.TypeEpisode || req.Season != 1 || req.Episode <= 1 ||
-		req.EpisodeSource == core.MetadataTVDB || req.DisableSeasonSplits || req.IDs.TMDB <= 0 || req.AttachedKey != 0 || req.ManualQuery != "" ||
+	if !wanted || req.Type != core.TypeEpisode || req.Season != 1 || req.Episode <= 1 ||
+		req.DisableSeasonSplits || !numberedShow(req) || req.AttachedKey != 0 || req.ManualQuery != "" ||
 		core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) ||
-		core.LocalResponse(ctx) || core.CachedIndexerSearch(ctx) || core.SearchCoverageFrom(ctx).Incomplete() {
+		core.LocalResponse(ctx) || core.CachedIndexerSearch(ctx) || ctx.Err() != nil {
+		return results
+	}
+	write := s.beginSearchWrite(req)
+	defer s.endSearchWrite(write)
+	order := req.EffectiveEpisodeOrder()
+	var split core.SeasonSplit
+	var alreadyServes bool
+	if order.Source == core.MetadataTVDB {
+		if s.localSeasonSplit != nil {
+			split, _ = s.localSeasonSplit(ctx, req)
+		}
+	} else if order == (core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}) && s.seasonSplits != nil {
+		// A previous season-wide search already looked for both readings.
+		if slices.ContainsFunc(results, func(rel core.Release) bool {
+			return seasonSplitTarget(rel, req) && s.servesViewer([]core.Release{rel}, req, audio)
+		}) {
+			return results
+		}
+		alreadyServes = s.servesViewer(results, req, audio)
+		split = s.cachedSplitMetadata(ctx, req, !alreadyServes)
+	}
+	if split.Season <= 1 {
+		return results
+	}
+	if order.Source == core.MetadataTVDB || alreadyServes {
+		return s.searchSplitLabels(ctx, req, split, results, write)
+	}
+	if core.SearchCoverageFrom(ctx).Incomplete() {
 		return results
 	}
 	if gather := core.SearchGatherFrom(ctx); gather != nil && gather.Incomplete() {
-		return results
-	}
-	if s.servesViewer(results, req, audio) {
-		return results
-	}
-	split := s.cachedSplitMetadata(ctx, req)
-	if split.Season <= 1 {
 		return results
 	}
 	var only splitPreference
@@ -387,17 +415,48 @@ func (s *Service) addSeasonSplit(ctx context.Context, req core.SearchRequest, re
 		evidence = append(evidence, novelReleases(evidence, search(searchCtx))...)
 		out = addProvenSplit(req, split, results, evidence, only)
 	}
-	s.keepSeasonSplit(req, out)
+	s.keepSeasonSplit(req, out, write)
+	return out
+}
+
+// searchSplitLabels spends one numbered search on each possible reading.
+func (s *Service) searchSplitLabels(ctx context.Context, req core.SearchRequest, split core.SeasonSplit, results []core.Release, write *searchWrite) []core.Release {
+	restarted := req.Episode - split.Offset
+	if restarted <= 0 || restarted > split.Length {
+		return results
+	}
+	extra := context.WithValue(ctx, searchPreparationKey{}, (*searchPreparation)(nil))
+	extra = context.WithValue(extra, liveSearchContextKey{}, (*liveSearch)(nil))
+	extra, cancel := context.WithTimeout(extra, 2*time.Second)
+	defer cancel()
+	evidence := slices.Clone(results)
+	for _, episode := range [...]int{restarted, req.Episode} {
+		if extra.Err() != nil {
+			break
+		}
+		query := core.AliasSearchRequest(req, core.EpisodeNumber{Season: split.Season, Episode: episode})
+		query.AbsoluteEpisode = 0
+		query.ManualQuery = fmt.Sprintf("%s S%02dE%02d", req.Title, split.Season, episode)
+		searchCtx, _ := core.WithSearchCoverage(extra)
+		found, _, err := s.searchCached(searchCtx, query, false)
+		if err == nil {
+			evidence = append(evidence, novelReleases(evidence, found)...)
+		} else {
+			core.NoteSearchIncomplete(ctx)
+		}
+	}
+	out := addProvenSplit(req, split, results, evidence, splitPreference{})
+	s.keepSeasonSplit(req, out, write)
 	return out
 }
 
 // keepSeasonSplit stores proven releases with the episode's cached search, so
 // the version picker and later plays see them without asking again.
-func (s *Service) keepSeasonSplit(req core.SearchRequest, results []core.Release) {
+func (s *Service) keepSeasonSplit(req core.SearchRequest, results []core.Release, write *searchWrite) {
 	key := searchCacheKey(req)
 	changed := false
 	s.mu.Lock()
-	if e, ok := s.searchCache[key]; ok {
+	if e, ok := s.searchCache[key]; ok && !e.forgotten && !write.forgotten {
 		merged := slices.Clone(e.results)
 		for _, rel := range results {
 			if !seasonSplitTarget(rel, req) {

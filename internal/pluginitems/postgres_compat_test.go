@@ -106,20 +106,13 @@ func TestPostgresCompatQueries(t *testing.T) {
 		t.Fatalf("libraryHasAtMostItems = (%v, %v), want (true, nil)", small, err)
 	}
 
-	// Exercise all 6 WITH RECURSIVE large-library helpers (smallLib=false).
+	// Exercise scoped numeric aggregation and the large-library text and people helpers.
 	itemWhere := `i.library_id = ? AND i.level = ?`
 	itemArgs := []any{int64(libID), "movie"}
-	if yrs, err := s.scanEnvelopeYearCounts(ctx, libID, itemWhere, itemArgs, false); err != nil || len(yrs) != 2 {
-		t.Fatalf("scanEnvelopeYearCounts(large) = (%d, %v), want 2", len(yrs), err)
-	}
-	if rats, err := s.scanEnvelopeRatingCounts(ctx, libID, itemWhere, itemArgs, false); err != nil || len(rats) != 2 {
-		t.Fatalf("scanEnvelopeRatingCounts(large) = (%d, %v), want 2", len(rats), err)
-	}
-	if ints, err := s.scanFieldIntCounts(ctx, "runtime", itemWhere, itemWhere, itemArgs, false); err != nil || len(ints) != 2 {
-		t.Fatalf("scanFieldIntCounts(large) = (%d, %v), want 2", len(ints), err)
-	}
-	if flts, err := s.scanFieldFloatCounts(ctx, "score", itemWhere, itemWhere, itemArgs, false); err != nil || len(flts) != 2 {
-		t.Fatalf("scanFieldFloatCounts(large) = (%d, %v), want 2", len(flts), err)
+	for _, key := range []string{"year", "rating", "runtime", "score"} {
+		if buckets, err := s.FacetBuckets(ctx, libID, "movie", nil, key); err != nil || len(buckets) != 2 {
+			t.Fatalf("FacetBuckets(%s) = (%d, %v), want 2", key, len(buckets), err)
+		}
 	}
 	if txts, err := s.scanFieldTextCountsLarge(ctx, "genre", itemWhere, itemArgs, 2001); err != nil || len(txts) != 2 {
 		t.Fatalf("scanFieldTextCountsLarge = (%d, %v), want 2", len(txts), err)
@@ -139,8 +132,7 @@ func TestPostgresCompatQueries(t *testing.T) {
 		t.Fatalf("FacetCollections(year) = (%d items, %v), want 2", len(fc.Items), err)
 	}
 
-	// Exercise multi-arm UNION ALL span helpers (scanEnvelopeReleasedBuckets,
-	// scanFieldIntSpanBuckets with includeZero=true).
+	// Exercise release-year grouping and duration spans with includeZero=true.
 	t.Run("value_picker_tallies_and_reps", func(t *testing.T) {
 		const tallyLibID = core.LibraryID(92)
 		const tallyPlugin = "test.pgcompat.tally"
@@ -316,19 +308,13 @@ func TestPostgresCompatQueries(t *testing.T) {
 		if _, err := s.UpsertItems(ctx, tallyPlugin, tallyKind, tallyItems[1:]); err != nil {
 			t.Fatalf("UpsertItems(re-seed): %v", err)
 		}
-		tWhere := `i.library_id = ? AND i.level = ?`
-		tArgs := []any{int64(tallyLibID), "film"}
-		relBuckets, err := s.scanEnvelopeReleasedBuckets(ctx, tallyLibID, tWhere, tArgs, false)
+		relBuckets, err := s.FacetBuckets(ctx, tallyLibID, "film", nil, "released")
 		if err != nil || len(relBuckets) != 3 {
-			t.Fatalf("scanEnvelopeReleasedBuckets(large) = (%+v, %v), want 3 year buckets", relBuckets, err)
+			t.Fatalf("FacetBuckets(released) = (%+v, %v), want 3 year buckets", relBuckets, err)
 		}
-		spanDefs := []intSpanDef{
-			{id: "0..100", label: "Short", lo: 0, hi: 100},
-			{id: "101..200", label: "Long", lo: 101, hi: 200},
-		}
-		spanBuckets, err := s.scanFieldIntSpanBuckets(ctx, "runtime", tWhere, tArgs, spanDefs, true)
-		if err != nil || len(spanBuckets) != 2 || spanBuckets[0].Count != 2 || spanBuckets[1].Count != 1 {
-			t.Fatalf("scanFieldIntSpanBuckets(includeZero) = (%+v, %v), want [2, 1]", spanBuckets, err)
+		runtime, err := s.FacetCollections(ctx, FacetCollectionsQuery{LibraryID: tallyLibID, Level: "film", FieldKey: "runtime", Order: "name"})
+		if err != nil || len(runtime.Items) != 3 || runtime.Items[0].ID != "0" || runtime.Items[0].Count != 1 {
+			t.Fatalf("FacetCollections(runtime) = (%+v, %v), want three values including zero", runtime, err)
 		}
 		batchPages, err := s.BrowseBatch(ctx, []BrowseQuery{
 			{LibraryID: tallyLibID, Level: "film", Sort: "released:desc", NoTotal: true, Limit: 5},
@@ -344,7 +330,8 @@ func TestPostgresCompatQueries(t *testing.T) {
 		const musicLibID = core.LibraryID(93)
 		const musicPlugin = "test.pgcompat.music"
 		const musicKind = "music"
-		if _, err := s.UpsertKind(ctx, musicPlugin, musicLibID, branchingMusicDecl(), false); err != nil {
+		musicRec, err := s.UpsertKind(ctx, musicPlugin, musicLibID, branchingMusicDecl(), false)
+		if err != nil {
 			t.Fatalf("UpsertKind(music): %v", err)
 		}
 		artistRef := core.NewItemRef(musicPlugin, musicKind, "ar1")
@@ -429,14 +416,15 @@ func TestPostgresCompatQueries(t *testing.T) {
 		if err != nil || cnt != 2 || maxFresh.IsZero() {
 			t.Fatalf("ChildrenCountAndFreshness(populated) = (%d, %v, %v), want 2 + non-zero time", cnt, maxFresh, err)
 		}
-		if err := s.MarkFacetExpansionRunning(ctx, musicPlugin, musicKind, musicLibID, "parent", string(artistRef)); err != nil {
+		attempt, err := s.MarkFacetExpansionRunning(ctx, musicRec, "parent", string(artistRef))
+		if err != nil {
 			t.Fatalf("MarkFacetExpansionRunning: %v", err)
 		}
 		exp, ok, err := s.GetFacetExpansion(ctx, musicPlugin, musicKind, "parent", string(artistRef))
 		if err != nil || !ok || exp.State != ExpansionStateRunning {
 			t.Fatalf("GetFacetExpansion(running) = (%+v, %v, %v)", exp, ok, err)
 		}
-		if err := s.FinishFacetExpansion(ctx, musicPlugin, musicKind, musicLibID, "parent", string(artistRef), ExpansionStateDone, 2, ""); err != nil {
+		if err := s.FinishFacetExpansion(ctx, attempt, ExpansionStateDone, 2, "", "", ExpansionChildCoverage{}); err != nil {
 			t.Fatalf("FinishFacetExpansion: %v", err)
 		}
 		exp, ok, err = s.GetFacetExpansion(ctx, musicPlugin, musicKind, "parent", string(artistRef))
@@ -636,8 +624,14 @@ func TestLongFieldValuesAndPrefixDisambiguation(t *testing.T) {
 // #768: A database error during a batch upsert names the offending item (and
 // field, when applicable) instead of failing the whole batch anonymously.
 func TestUpsertBatchNamesOffendingItemOnDBError(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s, db := openTestService(t, Options{})
+	isPG := store.DialectOf(db) == store.Postgres
+	if isPG {
+		// This fixture needs exclusive DDL locks to inject write errors.
+		<-s.playlistIndexDone
+		<-s.searchUpgradeDone
+	}
 
 	const libID = core.LibraryID(98)
 	const pluginID = "test.batcherr"
@@ -655,7 +649,6 @@ func TestUpsertBatchNamesOffendingItemOnDBError(t *testing.T) {
 		t.Fatalf("UpsertKind: %v", err)
 	}
 
-	isPG := store.DialectOf(db) == store.Postgres
 	if isPG {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE plugin_item_fields ADD CONSTRAINT test_no_boom_field CHECK (v_text <> 'boom')`); err != nil {
 			t.Fatal(err)

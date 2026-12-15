@@ -1,8 +1,9 @@
 package catalog
 
 import (
-	"github.com/braedonsaunders/ether/internal/core"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Added follows release/air time. The series projection is maintained as air
@@ -18,10 +19,7 @@ func consoleAddedDateConditions(f core.Filter, now int64) ([]string, []any) {
 	var choices []string
 	var args []any
 	for _, typ := range types {
-		column := "t.released_ts"
-		if typ == core.TypeShow {
-			column = "t.show_added_ts"
-		}
+		column := browseSortColumn("t", typ, core.SortAdded)
 		clause := "(t.type=? AND " + column + "<>0 AND " + column + "<=?"
 		args = append(args, string(typ), now)
 		if f.DateAddedFrom != 0 {

@@ -168,7 +168,7 @@ func (r *Runtime) preparationForgettableLocked(p *preparation) bool {
 }
 
 func inputForgettable(v *workerInput) bool {
-	return v.input == nil || channelDone(v.input.InputDone())
+	return v.input != nil && channelDone(v.input.InputDone())
 }
 
 // eligible advances one entry's grace clock and reports whether it is due.
@@ -230,11 +230,7 @@ func (r *Runtime) forgetTerminal(ctx context.Context) {
 				}
 				delete(r.inputs, id)
 				return true
-			}, after: func() {
-				v.cancel()
-				_ = v.gateway.Close()
-				go func() { <-v.done; v.client.Close() }()
-			}})
+			}, after: func() { go v.close() }})
 		}
 	}
 	for id, m := range r.mediaSessions {

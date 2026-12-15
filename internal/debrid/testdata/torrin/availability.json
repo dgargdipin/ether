@@ -1,0 +1,16 @@
+{
+  "0123456789abcdef0123456789abcdef01234567": {
+    "available": true,
+    "files": [
+      {
+        "file_name": "Fixture Show/Fixture.Show.S01E01.mkv",
+        "size": 1342177280,
+        "url": "https://stream.example/episode-1?expires=1893542400&sig=availability"
+      }
+    ]
+  },
+  "89abcdef0123456789abcdef0123456789abcdef": {
+    "available": false,
+    "files": null
+  }
+}

@@ -20,6 +20,9 @@ import (
 	nethtml "golang.org/x/net/html"
 
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/mdblist"
+	"github.com/braedonsaunders/ether/internal/ratings"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
@@ -30,6 +33,7 @@ type ExternalBases struct {
 	TraktAPI        string // https://api.trakt.tv
 	Letterboxd      string // https://letterboxd.com
 	MDBList         string // https://mdblist.com
+	MDBListAPI      string // https://api.mdblist.com
 	MDBListPageSize int    // optional page size override for tests; defaults to 1000
 	MDBListMaxItems int    // optional item cap override for tests; defaults to maxMembers (5000)
 	AniListAPI      string // https://graphql.anilist.co
@@ -38,7 +42,7 @@ type ExternalBases struct {
 }
 
 func defaultBases() ExternalBases {
-	return ExternalBases{TraktAPI: "https://api.trakt.tv", Letterboxd: "https://letterboxd.com", MDBList: "https://mdblist.com",
+	return ExternalBases{TraktAPI: "https://api.trakt.tv", Letterboxd: "https://letterboxd.com", MDBList: "https://mdblist.com", MDBListAPI: mdblist.EffectiveBaseURL(),
 		AniListAPI: "https://graphql.anilist.co",
 		AnimeIDs:   "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json",
 		StevenLu:   "https://popular-movies-data.stevenlu.com"}
@@ -51,7 +55,7 @@ func (b ExternalBases) withDefaults() ExternalBases {
 		v *string
 		d string
 	}{
-		{&b.TraktAPI, d.TraktAPI}, {&b.Letterboxd, d.Letterboxd}, {&b.MDBList, d.MDBList},
+		{&b.TraktAPI, d.TraktAPI}, {&b.Letterboxd, d.Letterboxd}, {&b.MDBList, d.MDBList}, {&b.MDBListAPI, d.MDBListAPI},
 		{&b.AniListAPI, d.AniListAPI}, {&b.AnimeIDs, d.AnimeIDs}, {&b.StevenLu, d.StevenLu},
 	} {
 		if *f.v == "" {
@@ -101,7 +105,7 @@ func newWebClient(c *http.Client, ua string, now func() time.Time) *webClient {
 		c = egress.Client(egress.CapMetadata, 30*time.Second)
 	}
 	return &webClient{http: c, ua: ua, now: now, ttl: 6 * time.Hour,
-		gaps: map[string]time.Duration{"letterboxd.com": 1500 * time.Millisecond, "mdblist.com": time.Second, "api.trakt.tv": 500 * time.Millisecond,
+		gaps: map[string]time.Duration{"letterboxd.com": 1500 * time.Millisecond, "mdblist.com": time.Second, "api.mdblist.com": time.Second, "api.trakt.tv": 500 * time.Millisecond,
 			"graphql.anilist.co": 2 * time.Second, "popular-movies-data.stevenlu.com": time.Second, "raw.githubusercontent.com": time.Second},
 		last: map[string]time.Time{}, cache: map[string]webEntry{}, hostL: map[string]*sync.Mutex{}}
 }
@@ -117,6 +121,13 @@ func sameOriginRedirect(req *http.Request, via []*http.Request) error {
 type freshListContextKey struct{}
 
 func freshLists(ctx context.Context) bool { return ctx.Value(freshListContextKey{}) == true }
+
+type listHTTPError struct {
+	status  int
+	message string
+}
+
+func (e *listHTTPError) Error() string { return e.message }
 
 var errHTTPNotFound = errors.New("not found")
 
@@ -190,7 +201,7 @@ func (w *webClient) do(ctx context.Context, method, rawURL string, reqBody []byt
 		req.Header.Set("Cache-Control", "no-cache")
 	}
 	client := *w.http
-	if host == "graphql.anilist.co" || host == "popular-movies-data.stevenlu.com" {
+	if host == "graphql.anilist.co" || host == "popular-movies-data.stevenlu.com" || u.Query().Has("apikey") {
 		client.CheckRedirect = sameOriginRedirect
 	}
 	resp, err := client.Do(req)
@@ -216,15 +227,15 @@ func (w *webClient) do(ctx context.Context, method, rawURL string, reqBody []byt
 		w.mu.Lock()
 		w.last[host] = now.Add(delay - gap)
 		w.mu.Unlock()
-		return nil, nil, fmt.Errorf("%s: rate limited (%s)", u.Host, resp.Status)
+		return nil, nil, &listHTTPError{resp.StatusCode, fmt.Sprintf("%s: rate limited (%s)", u.Host, resp.Status)}
 	}
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
-		return nil, nil, fmt.Errorf("%s: %w", rawURL, errHTTPNotFound)
+		return nil, nil, fmt.Errorf("%s: %w", u.Host, errHTTPNotFound)
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return nil, nil, fmt.Errorf("%s: access denied (%s); is the list public?", u.Host, resp.Status)
+		return nil, nil, &listHTTPError{resp.StatusCode, fmt.Sprintf("%s: access denied (%s); is the list public?", u.Host, resp.Status)}
 	case resp.StatusCode != http.StatusOK:
-		return nil, nil, fmt.Errorf("%s: %s", u.Host, resp.Status)
+		return nil, nil, &listHTTPError{resp.StatusCode, fmt.Sprintf("%s: %s", u.Host, resp.Status)}
 	}
 	if check != nil {
 		if err := check(body); err != nil {
@@ -278,6 +289,8 @@ var (
 	traktUserList = regexp.MustCompile(`^/users/([^/]+)/lists/([^/]+)/?$`)
 	traktList     = regexp.MustCompile(`^/lists/([^/]+)/?$`)
 	lbList        = regexp.MustCompile(`^/([^/]+)/list/([^/]+)/?`)
+	mdbShare      = regexp.MustCompile(`^/(?:lists/)?share/([A-Za-z0-9_-]+)(?:/(?:items|json))?/?$`)
+	mdbToken      = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	mdbList       = regexp.MustCompile(`^/lists/([^/]+)/([^/]+)/?`)
 )
 
@@ -311,21 +324,35 @@ func parseLetterboxdURL(raw string) (string, error) {
 
 // parseMDBListURL returns the list path and its explicit ordering options.
 func parseMDBListURL(raw string) (string, url.Values, error) {
-	u, err := parseListURL(raw, "mdblist.com")
+	u, err := parseListURL(raw, "mdblist.com", "api.mdblist.com")
+	invalid := errors.New(extend.T("Couldn't read this MDBList link. Paste a list link from MDBList.").Source)
 	if err != nil {
-		return "", nil, err
-	}
-	m := mdbList.FindStringSubmatch(u.Path)
-	if m == nil || m[2] == "json" {
-		return "", nil, fmt.Errorf("use a list URL like https://mdblist.com/lists/<user>/<list>")
+		return "", nil, invalid
 	}
 	query := u.Query()
 	order := url.Values{}
-	for _, key := range []string{"sort", "sortorder"} {
+	for _, key := range []string{"sort", "sortorder", "order"} {
 		if query.Has(key) {
 			order.Set(key, query.Get(key))
 		}
 	}
+	if m := mdbShare.FindStringSubmatch(u.Path); m != nil {
+		return "/lists/share/" + m[1], order, nil
+	}
+	m := mdbList.FindStringSubmatch(u.Path)
+	if m == nil || m[2] == "json" || m[1] == "share" || strings.EqualFold(u.Hostname(), "api.mdblist.com") {
+		return "", nil, invalid
+	}
+	for _, key := range []string{"share", "token", "share_token"} {
+		if query.Has(key) {
+			token := query.Get(key)
+			if !mdbToken.MatchString(token) {
+				return "", nil, invalid
+			}
+			return "/lists/share/" + token, order, nil
+		}
+	}
+	order.Del("order")
 	return "/lists/" + url.PathEscape(m[1]) + "/" + url.PathEscape(m[2]), order, nil
 }
 
@@ -540,9 +567,12 @@ func parseRateLimitReset(raw string, now time.Time, maxDelay time.Duration) (tim
 }
 
 type mdbListItem struct {
-	ID          json.Number `json:"id"`
-	TMDBID      json.Number `json:"tmdb_id"`
-	TMDBIDAlt   json.Number `json:"tmdbid"`
+	ID        json.Number `json:"id"`
+	TMDBID    json.Number `json:"tmdb_id"`
+	TMDBIDAlt json.Number `json:"tmdbid"`
+	IDs       struct {
+		TMDB json.Number `json:"tmdb"`
+	} `json:"ids"`
 	IMDB        string      `json:"imdb_id"`
 	IMDBAlt     string      `json:"imdb"`
 	TVDB        json.Number `json:"tvdb_id"`
@@ -564,7 +594,7 @@ func parseMDBInt64(nums ...json.Number) int64 {
 
 func decodeMDBListPage(body []byte) ([]mdbListItem, error) {
 	var items []mdbListItem
-	if err := json.Unmarshal(body, &items); err == nil {
+	if err := json.Unmarshal(body, &items); err == nil && items != nil {
 		return items, nil
 	}
 	var obj struct {
@@ -572,8 +602,8 @@ func decodeMDBListPage(body []byte) ([]mdbListItem, error) {
 		Shows  []mdbListItem `json:"shows"`
 		Items  []mdbListItem `json:"items"`
 	}
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return nil, fmt.Errorf("mdblist: unexpected response (is the list public?)")
+	if err := json.Unmarshal(body, &obj); err != nil || (obj.Items == nil && obj.Movies == nil && obj.Shows == nil) {
+		return nil, errors.New(extend.T("Couldn't read this MDBList link. MDBList sent no list data.").Source)
 	}
 	for i := range obj.Movies {
 		obj.Movies[i].MediaType = firstNonEmpty(obj.Movies[i].MediaType, "movie")
@@ -591,7 +621,7 @@ func mdbListExtRef(it mdbListItem) extRef {
 		TVDB:  parseMDBInt64(it.TVDB, it.TVDBAlt),
 		Year:  int(parseMDBInt64(it.ReleaseYear, it.YearAlt)),
 	}
-	if tmdb := parseMDBInt64(it.TMDBID, it.TMDBIDAlt); tmdb > 0 {
+	if tmdb := parseMDBInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB); tmdb > 0 {
 		r.TMDB = tmdb
 	} else if legacyID := parseMDBInt64(it.ID); legacyID > 0 {
 		if r.IMDB == "" && r.TVDB == 0 {
@@ -652,11 +682,103 @@ func mdbListSavedOrder(body []byte) (sortBy, direction string) {
 	}
 }
 
+func (s *Service) mdbListOwnerKey(ctx context.Context) string {
+	if key := strings.TrimSpace(ratings.MDBListAPIKey(ctx, s.db, s.sealer)); key != "" {
+		return key
+	}
+	if auth := s.authDep(); auth != nil {
+		if owner, err := auth.Owner(ctx); err == nil && owner != nil {
+			tokens := mdblist.TokenStore{DB: s.db, Sealer: s.sealer}
+			grant, err := tokens.Load(ctx, owner.ID)
+			if err == nil {
+				return strings.TrimSpace(grant.APIKey)
+			}
+		}
+	}
+	return ""
+}
+
+func mdbListRequestError(err error) error {
+	if errors.Is(err, errHTTPNotFound) {
+		return errors.New(extend.T("Couldn't read this MDBList link. The list is private or the link no longer works.").Source)
+	}
+	var upstream *listHTTPError
+	if errors.As(err, &upstream) {
+		switch upstream.status {
+		case http.StatusUnauthorized:
+			return errors.New(extend.T("Couldn't read this MDBList link. Reconnect your MDBList account and try again.").Source)
+		case http.StatusForbidden:
+			return errors.New(extend.T("Couldn't read this MDBList link. The list is private or the link no longer works.").Source)
+		case http.StatusTooManyRequests:
+			return errors.New(extend.T("Couldn't read this MDBList link. MDBList has received too many requests. Try again later.").Source)
+		}
+	}
+	return errors.New(extend.T("Couldn't read this MDBList link. MDBList did not respond as expected. Try again.").Source)
+}
+
 func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, error) {
 	path, query, err := parseMDBListURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
+	// MDBList's CDN can serve stale pages even with Cache-Control: no-cache.
+	// Use one fresh token across the web requests for this read.
+	token := rand.Text()
+	shared := strings.HasPrefix(path, "/lists/share/")
+	webQuery := url.Values{}
+	for key, values := range query {
+		webQuery[key] = values
+	}
+	if direction := webQuery.Get("order"); direction != "" && !webQuery.Has("sortorder") {
+		webQuery.Set("sortorder", direction)
+	}
+	webQuery.Del("order")
+	if shared || len(webQuery) == 0 {
+		pageQuery := url.Values{"ether_refresh": {token}}
+		for key, values := range webQuery {
+			pageQuery[key] = values
+		}
+		body, _, err := s.web.do(ctx, http.MethodGet, s.bases.MDBList+path+"?"+pageQuery.Encode(), nil, nil, nil, false)
+		if err == nil {
+			sortBy, direction := mdbListSavedOrder(body)
+			if !webQuery.Has("sort") && sortBy != "" {
+				webQuery.Set("sort", sortBy)
+			}
+			if !webQuery.Has("sortorder") && (direction == "desc" || (direction == "asc" && sortBy != "")) {
+				webQuery.Set("sortorder", direction)
+			}
+			if shared {
+				if refs, ok := s.mdbListShareCards(ctx, path, body, webQuery, token); ok {
+					return refs, nil
+				}
+			}
+		}
+	}
+	webQuery.Set("ether_refresh", token)
+	refs, err := s.fetchMDBListJSON(ctx, s.bases.MDBList, path+"/json", webQuery, false)
+	if err == nil || !shared {
+		return refs, err
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	key := s.mdbListOwnerKey(ctx)
+	if key == "" {
+		return nil, errors.New(extend.T("Couldn't read this MDBList link. Private lists need an MDBList API key.").Source)
+	}
+	if query.Get("sort") == "srank" {
+		query.Set("sort", "rank")
+	}
+	if direction := query.Get("sortorder"); direction != "" && !query.Has("order") {
+		query.Set("order", direction)
+	}
+	query.Del("sortorder")
+	query.Set("unified", "true")
+	query.Set("apikey", key)
+	return s.fetchMDBListJSON(ctx, s.bases.MDBListAPI, path+"/items", query, true)
+}
+
+func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query url.Values, api bool) ([]extRef, error) {
 	pageSize := s.bases.MDBListPageSize
 	if pageSize <= 0 {
 		pageSize = mdbListDefaultPageSize
@@ -673,34 +795,16 @@ func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, er
 	var out []extRef
 	seen := make(map[string]struct{})
 	offset := 0
-	// MDBList's CDN can serve a cached export even with Cache-Control: no-cache.
-	// Use a new URL for each export, with one token shared by all its pages.
-	token := rand.Text()
-	if len(query) == 0 {
-		rawPage := s.bases.MDBList + path + "?ether_refresh=" + token
-		// If the page isn't available, the public JSON export can still work.
-		body, _, err := s.web.do(ctx, http.MethodGet, rawPage, nil, nil, nil, false)
-		if err == nil {
-			sortBy, direction := mdbListSavedOrder(body)
-			if sortBy != "" {
-				query.Set("sort", sortBy)
-			}
-			if direction == "desc" || (direction == "asc" && sortBy != "") {
-				query.Set("sortorder", direction)
-			}
-		}
-	}
 	query.Set("limit", strconv.Itoa(pageSize))
-	query.Set("ether_refresh", token)
 	for page := 1; ; page++ {
 		query.Set("offset", strconv.Itoa(offset))
-		pageURL := s.bases.MDBList + path + "/json?" + query.Encode()
-		body, _, err := s.web.do(ctx, http.MethodGet, pageURL, nil, hdr, nil, false)
+		pageURL := strings.TrimRight(base, "/") + path + "?" + query.Encode()
+		body, headers, err := s.web.do(ctx, http.MethodGet, pageURL, nil, hdr, nil, false)
 		if err != nil {
 			if page == 1 || ctx.Err() != nil {
-				return nil, fmt.Errorf("mdblist: %w", err)
+				return nil, mdbListRequestError(err)
 			}
-			return out, &partialListError{msg: fmt.Sprintf("MDBList list is incomplete: page %d failed: %v", page, err)}
+			return out, &partialListError{msg: fmt.Sprintf("MDBList list is incomplete: page %d failed: %v", page, mdbListRequestError(err))}
 		}
 		items, err := decodeMDBListPage(body)
 		if err != nil {
@@ -726,7 +830,7 @@ func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, er
 			out = append(out, r)
 			addedOnPage++
 		}
-		if len(items) < pageSize {
+		if api && headers.Get("X-Has-More") == "false" || (headers.Get("X-Has-More") != "true" && len(items) < pageSize) {
 			break
 		}
 		if page > 1 && addedOnPage == 0 {

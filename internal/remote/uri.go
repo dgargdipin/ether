@@ -178,8 +178,20 @@ func ParsePublishedURL(raw string) (string, error) {
 	return clientnet.ParsePublishedURL(raw)
 }
 
-// ParseCustomURL validates an owner-supplied connection URL.
+// ValidateSavedCustomURL checks an address without applying Plex's publication
+// restrictions. Owners can keep a URL with a path for manual use or enter it
+// under the corresponding app's published addresses.
+func ValidateSavedCustomURL(raw string) error {
+	_, err := parseCustomURL(raw, true)
+	return err
+}
+
+// ParseCustomURL validates an owner-supplied Plex connection URL.
 func ParseCustomURL(raw string) (Connection, error) {
+	return parseCustomURL(raw, false)
+}
+
+func parseCustomURL(raw string, allowPath bool) (Connection, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return Connection{}, fmt.Errorf("custom url %q: empty", raw)
@@ -197,7 +209,7 @@ func ParseCustomURL(raw string) (Connection, error) {
 	if u.Opaque != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return Connection{}, fmt.Errorf("custom url %q: must not include credentials, query or fragment", raw)
 	}
-	if u.Path != "" && u.Path != "/" {
+	if !allowPath && u.Path != "" && u.Path != "/" {
 		return Connection{}, fmt.Errorf("custom url %q: must not include a path", raw)
 	}
 	host := u.Hostname()

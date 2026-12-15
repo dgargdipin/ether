@@ -61,6 +61,24 @@ func normalizeQualityDocument(quality map[string]any) []string {
 	if len(profiles) == 0 {
 		return notes
 	}
+	if _, applied := quality["formatDefaults"]; !applied {
+		for _, item := range profiles {
+			profile, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			scores, _ := profile["customFormatScores"].(map[string]any)
+			if scores == nil {
+				scores = make(map[string]any)
+				profile["customFormatScores"] = scores
+			}
+			if _, exists := scores[core.FormatChapters]; !exists {
+				scores[core.FormatChapters] = core.ChaptersScore
+			}
+		}
+		quality["formatDefaults"] = 1
+		notes = append(notes, "recorded the default chapter tiebreak score")
+	}
 	exists := func(name string) bool {
 		for _, item := range profiles {
 			if p, ok := item.(map[string]any); ok && docString(p, "name") == name {

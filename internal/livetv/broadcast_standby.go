@@ -28,6 +28,8 @@ type steadyStandby struct {
 	done     chan struct{}
 	cancel   context.CancelFunc // stops run, which may be parked on a full frames channel
 	once     sync.Once
+
+	releaseLookahead func()
 }
 
 // startSteadyStandby starts buffering the decoder's first frames.
@@ -56,6 +58,7 @@ func (sb *steadyStandby) run(ctx context.Context) {
 		select {
 		case sb.frames <- frame:
 		case <-ctx.Done():
+			frame.ReleaseVideo()
 			sb.err = ctx.Err()
 			return
 		}
@@ -72,11 +75,21 @@ func (sb *steadyStandby) close(s *Service) {
 		return
 	}
 	sb.once.Do(func() {
-		sb.cancel()
-		sb.decoder.Close()
-		<-sb.done
+		sb.stop()
 		sb.link.close(s)
 	})
+}
+
+func (sb *steadyStandby) stop() {
+	sb.cancel()
+	sb.decoder.Close()
+	<-sb.done
+	for frame := range sb.frames {
+		frame.ReleaseVideo()
+	}
+	if sb.releaseLookahead != nil {
+		sb.releaseLookahead()
+	}
 }
 
 type standbyDecoder struct{ sb *steadyStandby }
@@ -95,11 +108,7 @@ func (d *standbyDecoder) Next(ctx context.Context) (transcode.RawFrame, error) {
 
 // Close stops the decoder; the adopted link now belongs to the planner.
 func (d *standbyDecoder) Close() error {
-	d.sb.once.Do(func() {
-		d.sb.cancel()
-		d.sb.decoder.Close()
-		<-d.sb.done
-	})
+	d.sb.once.Do(d.sb.stop)
 	return nil
 }
 
@@ -108,6 +117,11 @@ func (d *standbyDecoder) StarvingErrors() (time.Duration, bool) {
 		return source.StarvingErrors()
 	}
 	return 0, false
+}
+
+func (d *standbyDecoder) RetrySlowLiveVideo() bool {
+	source, ok := d.sb.decoder.(slowLiveVideoRetrier)
+	return ok && source.RetrySlowLiveVideo()
 }
 
 func (d *standbyDecoder) Diagnostics() string {
@@ -132,10 +146,11 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 		case <-tick.C:
 		}
 		now := time.Now()
+		renewAt := p.s.o.Now()
 		p.mu.Lock()
 		a, sb := p.attempt, p.standby
 		p.mu.Unlock()
-		if sb != nil && sb.failed.Load() {
+		if sb != nil && (sb.failed.Load() || p.s.healthGrant(sb.link.ss).needsStreamRenewal(renewAt)) {
 			p.mu.Lock()
 			if p.standby == sb {
 				p.standby = nil
@@ -163,23 +178,30 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 			}
 			continue
 		}
-		stressed := a.decoder.stressed(now)
+		if p.s.healthGrant(a.link.ss).needsStreamRenewal(renewAt) {
+			p.mu.Lock()
+			retry := p.retry
+			if p.attempt == a && p.stalledAttempt == nil && retry != nil {
+				p.attempt = nil
+				p.ladder.next, p.ladder.liveEdge = a.src.ID, false
+			} else {
+				retry = nil
+			}
+			p.mu.Unlock()
+			if retry != nil {
+				p.logger().Info("live input renewing plugin stream", "input", a.src.ID)
+				retry()
+				continue
+			}
+		}
 		h, healthy := p.s.inputHealth(a.link.ss)
-		stressAge := steadyStress
-		if healthy && h.StallAfter > tapStallAfter {
-			stressAge = h.StallAfter
-		}
-		if healthy && (!h.Connected || h.Stalled || h.Failed || (h.DataAge > stressAge && h.ReserveDepth < 2*time.Second)) {
-			stressed = true
-		}
-		if healthy && h.LiveSocket && !h.Failed && h.StallAfter > tapStallAfter && h.DataAge < h.StallAfter && a.decoder.sinceDecoded(now) < h.StallAfter {
-			stressed = false
-		}
+		sinceDecoded := a.decoder.sinceDecoded(now)
+		stressed, threshold := standbyStress(h, healthy, sinceDecoded)
 		// Switch on failure: once the primary stops delivering pictures past
 		// its adapted threshold (or its tap gave up) a ready standby takes over
 		// at once, before the clock's picture hold would expire.
 		starved := a.decoder.starved(now)
-		if starved && healthy && h.LiveSocket && !h.Failed && a.decoder.sinceDecoded(now) < h.StallAfter {
+		if starved && healthy && h.LiveSocket && !h.Failed && sinceDecoded < h.pictureThreshold() {
 			starved = false
 		}
 		if sb.ready() && (starved || healthy && h.Failed) {
@@ -206,7 +228,7 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 			p.mu.Unlock()
 			if sb == nil && !racing {
 				serial++
-				p.openStandby(ctx, a.src, serial)
+				p.openStandby(ctx, a.src, serial, h, threshold)
 			}
 			continue
 		}
@@ -225,7 +247,40 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 	}
 }
 
-func (p *providerBroadcastPlanner) openStandby(ctx context.Context, primary StreamSource, serial int) {
+const standbyReserveFloor = 2 * time.Second
+
+func standbyStress(h UpstreamHealth, hasHealth bool, sinceDecoded time.Duration) (bool, time.Duration) {
+	threshold := steadyStress
+	if !hasHealth {
+		return sinceDecoded > threshold, threshold
+	}
+	if h.StallAfter > tapStallAfter {
+		threshold = h.StallAfter
+	}
+	// A stall also clears Connected. Use LiveSocket to distinguish a
+	// quiet TS connection from a disconnected one.
+	if h.Failed {
+		return true, threshold
+	}
+	if h.bufferedEOFReconnect {
+		return sinceDecoded > steadyStress, threshold
+	}
+	if !h.Connected && (!h.Stalled || h.Kind == "ts" && !h.LiveSocket) {
+		return true, threshold
+	}
+	lowReserve := h.ReserveDepth < standbyReserveFloor
+	if h.Stalled {
+		// Reserve covers a quiet input, not a decoder that stopped producing.
+		return lowReserve || sinceDecoded > steadyStress, threshold
+	}
+	pictureThreshold := h.pictureThreshold()
+	if h.LiveSocket && pictureThreshold > tapStallAfter && h.DataAge < pictureThreshold && sinceDecoded < pictureThreshold {
+		return false, threshold
+	}
+	return sinceDecoded > steadyStress || lowReserve && h.DataAge > threshold, threshold
+}
+
+func (p *providerBroadcastPlanner) openStandby(ctx context.Context, primary StreamSource, serial int, h UpstreamHealth, threshold time.Duration) {
 	c := p.channel
 	for _, src := range p.s.orderedSourceCandidates(c, primary.ID) {
 		p.mu.Lock()
@@ -243,13 +298,15 @@ func (p *providerBroadcastPlanner) openStandby(ctx context.Context, primary Stre
 		input, err := p.s.relayInputLive(link.ss)
 		var decoder transcode.Decoder
 		if err == nil {
-			decoder, err = p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: p.format, Live: true, InputFormat: link.format})
+			decoder, err = p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: p.format, Live: true, PoolVideo: true, InputFormat: link.format, InputVideo: p.s.steadyDecodeVideo(link), LiveDecode: &link.decode})
 		}
 		if err != nil {
 			link.close(p.s)
 			continue
 		}
-		sb := startSteadyStandby(ctx, src, link, decoder, max(1, p.format.FPSNum/p.format.FPSDen/2))
+		depth, releaseLookahead := transcode.ReserveRawLookahead(p.format, 1, max(1, p.format.FPSNum/p.format.FPSDen/2))
+		sb := startSteadyStandby(ctx, src, link, decoder, depth)
+		sb.releaseLookahead = releaseLookahead
 		p.mu.Lock()
 		if p.standby != nil || ctx.Err() != nil {
 			p.mu.Unlock()
@@ -258,7 +315,8 @@ func (p *providerBroadcastPlanner) openStandby(ctx context.Context, primary Stre
 		}
 		p.standby = sb
 		p.mu.Unlock()
-		p.logger().Info("live standby opened", append([]any{"input", src.ID, "primary", primary.ID}, p.s.duplicateFailoverLogAttrs(c, primary, src)...)...)
+		p.logger().Info("live standby opened", append([]any{"input", src.ID, "primary", primary.ID,
+			"silence", h.DataAge, "threshold", threshold, "reserve", h.ReserveDepth}, p.s.duplicateFailoverLogAttrs(c, primary, src)...)...)
 		return
 	}
 }

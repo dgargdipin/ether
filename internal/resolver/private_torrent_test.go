@@ -37,6 +37,7 @@ func TestPrivateTorrentUncachedRecordsHonestReasonInTraceAndHistoryAndNeverQueue
 	ctx := context.Background()
 	priv := torrent(rel("priv-1", "The.Signal.1999.1080p.BluRay.x264-PRIV", 9000))
 	priv.Private = true
+	priv.NZBURL = "" // No tracker magnet or torrent file is available.
 
 	idx := &queuingTorrentIndexer{
 		fakeIndexer: &fakeIndexer{releases: []core.Release{priv}},

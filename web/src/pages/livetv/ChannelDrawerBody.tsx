@@ -23,7 +23,7 @@ export function ChannelDrawerBody({ children }: { children: ReactNode }) {
     return () => observer.disconnect();
   }, []);
   return (
-    <div ref={root} className="min-h-full" aria-busy={!ready}>
+    <div ref={root} className="min-h-full bg-surface" aria-busy={!ready}>
       {ready ? (
         children
       ) : (

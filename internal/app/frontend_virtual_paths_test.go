@@ -41,7 +41,7 @@ func TestVirtualPathsRespectViewerPolicyAndDisambiguate(t *testing.T) {
 			if v.ID != 7 {
 				return core.Page{}, core.ErrUnauthorized
 			}
-			return core.Page{Items: []core.Title{first, second}}, nil
+			return core.Page{Items: []core.Title{first, second}, Total: 2}, nil
 		},
 	}
 	s := surfaceVirtualPaths{experience: experience}
@@ -95,7 +95,7 @@ func TestVirtualPathsBatchSharesLibraryScanAndOmitsHidden(t *testing.T) {
 		},
 		LibraryItemsFunc: func(context.Context, *core.Viewer, core.Device, string, frontend.ItemQuery) (core.Page, error) {
 			scans++
-			return core.Page{Items: []core.Title{first, second}}, nil
+			return core.Page{Items: []core.Title{first, second}, Total: 2}, nil
 		},
 	}
 	s := surfaceVirtualPaths{experience: experience}
@@ -211,7 +211,7 @@ func TestVirtualPathsPageDoesNotWaitForTheFullIndex(t *testing.T) {
 	}()
 	select {
 	case got := <-done:
-		if got.err != nil || got.paths[movie.Key] == "" {
+		if got.err != nil || len(got.paths) != 0 {
 			t.Fatalf("page waited for the show walk: %v %v", got.paths, got.err)
 		}
 	case <-time.After(time.Second):
@@ -244,13 +244,13 @@ func TestVirtualEpisodePathUsesPresentedSeason(t *testing.T) {
 			return []frontend.View{{ID: "tv", Type: core.TypeShow}}, nil
 		},
 		LibraryItemsFunc: func(context.Context, *core.Viewer, core.Device, string, frontend.ItemQuery) (core.Page, error) {
-			return core.Page{Items: []core.Title{show}}, nil
+			return core.Page{Items: []core.Title{show}, Total: 1}, nil
 		},
 		ChildrenFunc: func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey, _ frontend.ItemQuery) (core.Page, error) {
 			if key == show.Key {
-				return core.Page{Items: []core.Title{season}}, nil
+				return core.Page{Items: []core.Title{season}, Total: 1}, nil
 			}
-			return core.Page{Items: []core.Title{episode}}, nil
+			return core.Page{Items: []core.Title{episode}, Total: 1}, nil
 		},
 	}
 	got, err := (surfaceVirtualPaths{experience: experience}).Path(context.Background(), &core.Viewer{ID: 7}, core.Device{}, episode.Key)

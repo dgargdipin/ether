@@ -77,7 +77,7 @@ func TestSourcesFileUsesUnifiedOrderAlongsideProwlarr(t *testing.T) {
 		t.Fatalf("unified order = %v, want %v", got, want)
 	}
 	if err := store.Update(func(c *config.Config) error {
-		if stopped := applyProwlarrSync(c, prowlarr, nil, false); stopped != 1 {
+		if _, stopped := applyProwlarrSync(c, prowlarr, nil, false); stopped != 1 {
 			t.Fatalf("sync stopped %d indexers, want 1", stopped)
 		}
 		return nil

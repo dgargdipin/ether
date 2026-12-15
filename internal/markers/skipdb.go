@@ -72,6 +72,9 @@ func FetchSkipDB(ctx context.Context, baseURL, apiKey, imdb string, season, epis
 		} `json:"segments"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		if err == io.EOF {
+			return nil, nil
+		}
 		return nil, err
 	}
 	return skipDBMarkers(body.Segments, duration), nil

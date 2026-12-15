@@ -123,8 +123,8 @@ func TestViewerChoicePrecedenceSafetyAndClear(t *testing.T) {
 		t.Fatalf("record viewer choice: %v", err)
 	}
 	res1, err := svc.Resolve(ctx, req1)
-	if err != nil || res1.Release.ID != "rel-1080p-remux" {
-		t.Fatalf("viewer 1 resolve = %+v, err=%v; want rel-1080p-remux", res1, err)
+	if err != nil || res1.Release.ID != "rel-1080p-webdl" {
+		t.Fatalf("viewer 1 resolve = %+v, err=%v; want rel-1080p-webdl", res1, err)
 	}
 	// Viewer 2 still sees the owner pin.
 	req2 := core.ResolveRequest{Title: title, User: viewer2, Client: appleTVCaps()}
@@ -133,15 +133,15 @@ func TestViewerChoicePrecedenceSafetyAndClear(t *testing.T) {
 		t.Fatalf("viewer 2 resolve = %+v, err=%v; want rel-1080p-webdl", res2, err)
 	}
 
-	// VersionSlots projects Remembered on Auto and Pinned on the owner pin's slot,
+	// VersionSlots shows the owner pin in Auto,
 	// plus Availability classification (local cache -> instant).
-	svc.SetLocalCacheLookup(func(id string) bool { return id == "rel-1080p-remux" })
+	svc.SetLocalCacheLookup(func(id string) bool { return id == "rel-1080p-webdl" })
 	slots, err := svc.VersionSlots(ctx, req1, core.MaxVariants, true)
 	if err != nil || len(slots) == 0 {
 		t.Fatalf("VersionSlots: %v (len=%d)", err, len(slots))
 	}
-	if !slots[0].Auto || !slots[0].Remembered || slots[0].Release.ID != "rel-1080p-remux" {
-		t.Fatalf("Auto slot = %+v; want Remembered=true, Release=rel-1080p-remux", slots[0])
+	if !slots[0].Auto || slots[0].Remembered || slots[0].Release.ID != "rel-1080p-webdl" {
+		t.Fatalf("Auto slot = %+v; want Remembered=false, Release=rel-1080p-webdl", slots[0])
 	}
 	if slots[0].Availability != core.VersionInstant {
 		t.Fatalf("Auto slot availability = %q, want instant", slots[0].Availability)
@@ -262,5 +262,78 @@ func TestViewerChoiceEpisodeShowProfileAndSilentFallback(t *testing.T) {
 	}
 	if s, err := svc.ViewerChoiceSummary(ctx, viewer, ep2); err != nil || s != nil {
 		t.Fatalf("expected cleared show choice on ep2, got %+v, err=%v", s, err)
+	}
+}
+
+// A capped session's pick keeps its title row but never seeds the show row, so
+// a later episode of the show is not narrowed to the capped quality.
+func TestRecordViewerChoiceTitleOnlySkipsShowRow(t *testing.T) {
+	svc := New(&fakeIndexer{}, fakeHealth{}, openTestDB(t), testCfg(), Options{})
+	defer svc.Close()
+	ep1, ep2 := testEpisodeTitle(46298, 1, 10), testEpisodeTitle(46298, 1, 11)
+	rel := core.Release{ID: "ep10-720p", Name: "Show.S01E10.720p.BluRay.x264-GRP",
+		Info: core.ReleaseInfo{Title: "Show", Seasons: []int{1}, Episodes: []int{10}, Height: 720, Source: core.SourceBluRay}}
+
+	if err := svc.RecordViewerChoice(core.WithViewerChoiceTitleOnly(t.Context()), 7, ep1, "slot:alt1", rel, nil); err != nil {
+		t.Fatal(err)
+	}
+	if vc, ok := svc.ViewerChoiceFor(7, ep1.Key); !ok || vc.Scope != "title" || vc.Release.ID != rel.ID {
+		t.Fatalf("title row = %+v ok=%v", vc, ok)
+	}
+	req := core.ResolveRequest{Title: ep2, User: &core.User{ID: 7}, Client: appleTVCaps()}
+	if vc := svc.viewerShowChoiceForResolve(req); vc != nil {
+		t.Fatalf("title-only record seeded a show choice: %+v", vc)
+	}
+
+	// Without the flag the same pick still writes title + show (unchanged).
+	if err := svc.RecordViewerChoice(t.Context(), 7, ep1, "slot:alt1", rel, nil); err != nil {
+		t.Fatal(err)
+	}
+	if vc := svc.viewerShowChoiceForResolve(req); vc == nil || vc.Profile.Height != 720 {
+		t.Fatalf("plain record show choice = %+v", vc)
+	}
+}
+
+// A show row recorded by an uncapped play must not override a height cap the
+// client now declares: the capped request prefers a copy at that height when
+// one exists, else keeps the saved series version.
+func TestShowChoiceYieldsToDeclaredHeightCap(t *testing.T) {
+	ctx := context.Background()
+	svc := New(&episodeChoiceIndexer{byEpisode: map[int][]core.Release{
+		2: {
+			{ID: "ep2-1080p", Indexer: "idx", Protocol: core.ProtocolUsenet, Size: 6 << 30, Name: "Severance.S01E02.1080p.BluRay.x264-GRP",
+				Info: core.ReleaseInfo{Title: "Severance", Seasons: []int{1}, Episodes: []int{2}, Height: 1080, Source: core.SourceBluRay, VideoCodec: "h264", AudioCodec: "aac"}},
+			{ID: "ep2-720p", Indexer: "idx", Protocol: core.ProtocolUsenet, Size: 2 << 30, Name: "Severance.S01E02.720p.BluRay.x264-GRP",
+				Info: core.ReleaseInfo{Title: "Severance", Seasons: []int{1}, Episodes: []int{2}, Height: 720, Source: core.SourceBluRay, VideoCodec: "h264", AudioCodec: "aac"}},
+		},
+		3: {
+			{ID: "ep3-1080p", Indexer: "idx", Protocol: core.ProtocolUsenet, Size: 6 << 30, Name: "Severance.S01E03.1080p.BluRay.x264-GRP",
+				Info: core.ReleaseInfo{Title: "Severance", Seasons: []int{1}, Episodes: []int{3}, Height: 1080, Source: core.SourceBluRay, VideoCodec: "h264", AudioCodec: "aac"}},
+		},
+	}}, fakeHealth{}, openTestDB(t), testCfg(), Options{})
+	defer svc.Close()
+	viewer := &core.User{ID: 7}
+	picked := core.Release{ID: "ep1-1080p", Name: "Severance.S01E01.1080p.BluRay.x264-GRP",
+		Info: core.ReleaseInfo{Title: "Severance", Seasons: []int{1}, Episodes: []int{1}, Height: 1080, Source: core.SourceBluRay}}
+	if err := svc.RecordViewerChoice(ctx, viewer.ID, testEpisodeTitle(95396, 1, 1), "slot:alt1", picked, nil); err != nil {
+		t.Fatal(err)
+	}
+	capped := func(ep int, preferred int) string {
+		caps := appleTVCaps()
+		caps.PreferredSourceHeight = preferred
+		res, err := svc.Resolve(ctx, core.ResolveRequest{Title: testEpisodeTitle(95396, 1, ep), User: viewer, Client: caps})
+		if err != nil {
+			t.Fatalf("ep%d preferred %d: %v", ep, preferred, err)
+		}
+		return res.Release.ID
+	}
+	if got := capped(2, 0); got != "ep2-1080p" {
+		t.Fatalf("no cap = %s, want the saved series version ep2-1080p", got)
+	}
+	if got := capped(2, 720); got != "ep2-720p" {
+		t.Fatalf("720 cap = %s, want ep2-720p", got)
+	}
+	if got := capped(3, 720); got != "ep3-1080p" {
+		t.Fatalf("720 cap without a 720p copy = %s, want ep3-1080p", got)
 	}
 }

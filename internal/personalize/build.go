@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,20 +21,36 @@ import (
 
 // ---- model cache and background builds ------------------------------------------
 
-// request asks for a viewer's model to be (re)built in the background and
-// returns a handle that completes when it is.
+const modelRetryDelay = time.Minute
+
+var completedModelFlight = func() *flight {
+	done := make(chan struct{})
+	close(done)
+	return &flight{done: done}
+}()
+
+// request invalidates a viewer's model after its inputs change.
 func (e *Engine) request(userID int64) *flight {
 	return e.requestModel(userID, false)
 }
 
 func (e *Engine) requestModel(userID int64, fresh bool) *flight {
+	return e.queueModel(userID, fresh, true)
+}
+
+// ensureModel joins an existing build without asking it to run again.
+func (e *Engine) ensureModel(userID int64) *flight {
+	return e.queueModel(userID, false, false)
+}
+
+func (e *Engine) queueModel(userID int64, fresh, dirty bool) *flight {
 	e.mu.Lock()
 	if fresh && (e.flights[userID] == nil || !e.flights[userID].fresh) {
-		delete(e.velaModels, userID)
+		delete(e.pageModels, userID)
 	}
 	if f, ok := e.flights[userID]; ok {
 		f.fresh = f.fresh || fresh
-		if f.started {
+		if dirty && f.started {
 			// The running build may predate what triggered this request
 			// (a watch-state change): build again when it finishes.
 			f.again = true
@@ -40,14 +58,13 @@ func (e *Engine) requestModel(userID int64, fresh bool) *flight {
 		e.mu.Unlock()
 		return f
 	}
+	if e.closed || (!fresh && time.Now().Before(e.modelRetries[userID])) {
+		e.mu.Unlock()
+		return completedModelFlight
+	}
 	f := &flight{done: make(chan struct{}), fresh: fresh}
 	e.flights[userID] = f
-	closed := e.closed
 	e.mu.Unlock()
-	if closed {
-		e.finish(userID)
-		return f
-	}
 	select {
 	case e.queue <- userID:
 	default:
@@ -101,14 +118,22 @@ func (e *Engine) worker(ctx context.Context) {
 					f.started, f.again = true, false
 				}
 				e.mu.Unlock()
-				e.buildAndStore(ctx, id)
+				m, err := e.buildAndStore(ctx, id)
 				// Decide and retire the flight under one lock: a request
 				// that lands between the check and the retirement would
 				// otherwise set again on a flight about to close, and its
 				// rebuild would be lost.
 				e.mu.Lock()
 				f := e.flights[id]
-				again := f != nil && f.again && ctx.Err() == nil
+				again := f != nil && f.again && ctx.Err() == nil && err == nil
+				if err != nil || m.degraded {
+					if e.modelRetries == nil {
+						e.modelRetries = make(map[int64]time.Time)
+					}
+					e.modelRetries[id] = time.Now().Add(modelRetryDelay)
+				} else {
+					delete(e.modelRetries, id)
+				}
 				if !again {
 					delete(e.flights, id)
 				}
@@ -127,6 +152,7 @@ func (e *Engine) worker(ctx context.Context) {
 // buildAndStore builds a model and installs it unless a newer one landed
 // meanwhile.
 func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, error) {
+	start := time.Now()
 	bctx, cancel := context.WithTimeout(ctx, e.opts.BuildTimeout)
 	defer cancel()
 	e.mu.Lock()
@@ -141,7 +167,8 @@ func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, e
 	m, err := e.buildModel(bctx, u, userID == genericID)
 	if err != nil {
 		if ctx.Err() == nil {
-			e.log.Warn("personalize: model build failed", "user", userID, "err", err)
+			e.log.Warn("personalize: model build failed", "user", userID, "err", err,
+				"elapsed", time.Since(start), "budget", e.opts.BuildTimeout, "build_deadline", errors.Is(bctx.Err(), context.DeadlineExceeded))
 		}
 		return nil, err
 	}
@@ -161,6 +188,11 @@ func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, e
 	}
 	e.mu.Lock()
 	if old := e.models[userID]; old == nil || !old.builtAt.After(m.builtAt) {
+		if old != nil && m.degraded &&
+			old.catalogRulesRevision == m.catalogRulesRevision &&
+			old.preferenceSignature == m.preferenceSignature {
+			m.rows = mergeDegradedModelRows(m.rows, old.rows)
+		}
 		e.version++
 		m.version = e.version
 		e.models[userID] = m
@@ -178,48 +210,104 @@ func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, e
 	return m, nil
 }
 
+func (e *Engine) modelStale(m *userModel, now time.Time) bool {
+	ttl := e.opts.ModelTTL
+	if m.degraded {
+		ttl = min(ttl, modelRetryDelay)
+	}
+	return now.Sub(m.builtAt) > ttl
+}
+
 // RecommendationRevision identifies the installed candidate model without
 // requesting a build or consulting the catalog. A cold viewer follows the
 // generic model until their own model is published.
 func (e *Engine) RecommendationRevision(viewerID int64) uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	var version uint64
 	if m := e.models[viewerID]; m != nil && viewerID > 0 {
-		return m.version
+		version = m.version
 	}
 	if m := e.models[genericID]; m != nil {
-		return m.version
+		version = max(version, m.version)
 	}
-	return 0
+	return version
 }
 
-type velaPageModel struct {
+type pageModel struct {
 	minute     int64
 	rules      int64
 	exclusions string
 	model      *userModel
+	shared     *userModel
 }
 
-func (e *Engine) clearVelaPageModel(viewer int64) {
+func (e *Engine) clearPageModel(viewer int64) {
 	e.mu.Lock()
-	delete(e.velaModels, viewer)
+	delete(e.pageModels, viewer)
 	e.mu.Unlock()
 }
 
-type velaFallbackObserverKey struct{}
+type pageFallbackObserverKey struct{}
 
-func (e *Engine) velaModelForPage(ctx context.Context, user *core.User, hc core.HubContext, exclusions string) *userModel {
-	model := e.velaModelFor(user, hc.Now, exclusions)
-	if pending, ok := ctx.Value(velaFallbackObserverKey{}).(*atomic.Bool); ok && pending != nil && (model == nil || model.generic) {
+func (e *Engine) modelForPage(ctx context.Context, user *core.User, hc core.HubContext, exclusions string) (*userModel, *userModel) {
+	if user.ID <= 0 {
+		generic := e.readyGenericModel()
+		return generic, generic
+	}
+	model, shared := e.pageModelFor(user, hc.Now, exclusions)
+	if pending, ok := ctx.Value(pageFallbackObserverKey{}).(*atomic.Bool); ok && pending != nil && (model == nil || model.generic) {
 		pending.Store(true)
 	}
-	return model
+	return model, shared
 }
 
-// Keep the first model selected for this viewer and minute, including a
-// warm model. A background publication is visible in the next minute.
-// Changes to access or explicit preferences can supersede the selection.
-func (e *Engine) velaModelFor(user *core.User, at time.Time, exclusions string) *userModel {
+// readyViewerModel selects an installed model and triggers a single refresh
+// for cold or stale viewers. A pending correction makes the old model unusable.
+func (e *Engine) readyViewerModel(user *core.User) *userModel {
+	if user == nil || user.ID <= 0 {
+		return nil
+	}
+	var rules int64
+	if e.opts.CatalogRulesRevision != nil {
+		rules = e.opts.CatalogRulesRevision(user)
+	}
+	e.mu.Lock()
+	e.users[user.ID] = *user
+	m, pending := e.models[user.ID], e.flights[user.ID]
+	correction := pending != nil && pending.fresh
+	e.mu.Unlock()
+	if m != nil && (m.catalogRulesRevision != rules || correction) {
+		m = nil
+	}
+	if pending == nil && (m == nil || e.modelStale(m, e.now())) {
+		e.ensureModel(user.ID)
+	}
+	return m
+}
+
+func (e *Engine) readyGenericModel() *userModel {
+	e.mu.Lock()
+	m := e.models[genericID]
+	e.mu.Unlock()
+	if m == nil || e.modelStale(m, e.now()) {
+		e.ensureModel(genericID)
+	}
+	return m
+}
+
+func (e *Engine) pageTasteModel(ctx context.Context, user *core.User, hc core.HubContext) (*userModel, *userModel) {
+	_, exclusions, err := e.exclusions(ctx, user)
+	if err != nil {
+		return nil, nil
+	}
+	return e.modelForPage(ctx, user, hc, exclusions)
+}
+
+// Share the selected model and chart across clients for the minute. A new viewer can
+// use their first personal model as soon as it is ready. During a policy
+// rebuild, keep the generic selection until the next minute.
+func (e *Engine) pageModelFor(user *core.User, at time.Time, exclusions string) (*userModel, *userModel) {
 	var rules int64
 	if e.opts.CatalogRulesRevision != nil {
 		rules = e.opts.CatalogRulesRevision(user)
@@ -228,70 +316,75 @@ func (e *Engine) velaModelFor(user *core.User, at time.Time, exclusions string) 
 	now := e.now()
 	e.mu.Lock()
 	e.users[user.ID] = *user
-	if selected, ok := e.velaModels[user.ID]; ok &&
+	if selected, ok := e.pageModels[user.ID]; ok &&
 		selected.minute == minute && selected.rules == rules && selected.exclusions == exclusions {
 		e.mu.Unlock()
-		return selected.model
+		return selected.model, selected.shared
 	}
 	pending := e.flights[user.ID]
 	m := e.models[user.ID]
+	shared := e.models[genericID]
 	if pending != nil && pending.fresh || m == nil || m.catalogRulesRevision != rules ||
 		(e.opts.NotInterestedSnapshot != nil && m.preferenceSignature != exclusions) {
-		m = e.models[genericID]
+		m = shared
 	}
-	if minute == now.Unix()/60 {
-		if e.velaModels == nil {
-			e.velaModels = make(map[int64]velaPageModel)
+	if m != nil && (!m.generic || pending != nil && pending.fresh) && minute == now.Unix()/60 {
+		if e.pageModels == nil {
+			e.pageModels = make(map[int64]pageModel)
 		}
-		e.velaModels[user.ID] = velaPageModel{minute, rules, exclusions, m}
+		e.pageModels[user.ID] = pageModel{minute: minute, rules: rules, exclusions: exclusions, model: m, shared: shared}
 	}
 	e.mu.Unlock()
-	if pending == nil && (m == nil || m.generic || now.Sub(m.builtAt) > e.opts.ModelTTL) {
-		e.request(user.ID)
+	if pending == nil && (m == nil || m.generic || e.modelStale(m, now)) {
+		e.ensureModel(user.ID)
 	}
-	if m == nil {
-		e.request(genericID)
+	if shared == nil || e.modelStale(shared, now) {
+		e.ensureModel(genericID)
 	}
-	return m
+	return m, shared
 }
 
-// PrepareVelaListing selects the model before a cached listing can bypass
+// PreparePageListing selects the model before a cached listing can bypass
 // row assembly. The manifest is keyed by the model this visit will use.
-func (e *Engine) PrepareVelaListing(ctx context.Context, viewer *core.User, at time.Time) (string, error) {
+func (e *Engine) PreparePageListing(ctx context.Context, viewer *core.User, at time.Time) (string, error) {
 	_, exclusions, err := e.exclusions(core.WithCatalogViewer(ctx, viewer), viewer)
 	if err != nil {
 		return "", err
 	}
-	model := e.velaModelFor(viewer, at, exclusions)
-	return e.velaListingRevision(at, model), nil
+	model, shared := e.pageModelFor(viewer, at, exclusions)
+	_, intent := e.intentFor(viewer.ID, at)
+	revision := e.pageListingRevision(at, model, shared)
+	return revision + "." + strconv.FormatUint(intent, 36), nil
 }
 
-// VelaListingRevision identifies the selected model and the hourly ranking
+// PageListingRevision identifies the selected model and the hourly ranking
 // window for new visits. Existing row cursors keep their original snapshots.
-func (e *Engine) VelaListingRevision(viewer int64, at time.Time) string {
+func (e *Engine) PageListingRevision(viewer int64, at time.Time) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	m := e.models[viewer]
-	if selected, ok := e.velaModels[viewer]; ok && selected.minute == at.Unix()/60 {
-		m = selected.model
+	shared := e.models[genericID]
+	if selected, ok := e.pageModels[viewer]; ok && selected.minute == at.Unix()/60 {
+		m, shared = selected.model, selected.shared
 	} else if pending := e.flights[viewer]; m == nil || pending != nil && pending.fresh {
-		m = e.models[genericID]
+		m = shared
 	}
-	return e.velaListingRevision(at, m)
+	return e.pageListingRevision(at, m, shared)
 }
 
-func (e *Engine) velaListingRevision(at time.Time, m *userModel) string {
+func (e *Engine) pageListingRevision(at time.Time, m, shared *userModel) string {
 	var version uint64
 	if m != nil {
 		version = m.version
 	}
-	return at.In(e.loc).Format("2006010215-0700") + "." + strconv.FormatUint(version, 36)
+	var chart uint64
+	if shared != nil {
+		chart = shared.version
+	}
+	return at.In(e.loc).Format("2006010215-0700") + "." + strconv.FormatUint(version, 36) + "." + strconv.FormatUint(chart, 36)
 }
 
-// ModelReady reports whether a request can rank without waiting for a build.
-// A fresh viewer model or the generic model is enough. Plex still waits in
-// modelFor when neither exists; Jellyfin and Emby Next Up use this so a cold
-// start serves the un-personalized order instead.
+// ModelReady reports whether a request has a fresh viewer or generic model.
 func (e *Engine) ModelReady(userID int64) bool {
 	if e == nil {
 		return false
@@ -317,12 +410,12 @@ func (e *Engine) modelFor(ctx context.Context, user *core.User, wait bool) *user
 		// pre-warmed generic model instead of queuing a separate user 0 build.
 		e.mu.Lock()
 		g := e.models[genericID]
-		stale := g != nil && e.now().Sub(g.builtAt) > e.opts.ModelTTL
+		stale := g != nil && e.modelStale(g, e.now())
 		e.mu.Unlock()
 		if g != nil && !stale {
 			return g
 		}
-		gf := e.request(genericID)
+		gf := e.ensureModel(genericID)
 		if g != nil {
 			return g
 		}
@@ -395,12 +488,12 @@ func (e *Engine) modelFor(ctx context.Context, user *core.User, wait bool) *user
 	if !revisionOK || (m != nil && e.opts.NotInterestedSnapshot != nil && m.preferenceSignature != signature) {
 		m = nil
 	}
-	stale := m != nil && e.now().Sub(m.builtAt) > e.opts.ModelTTL
+	stale := m != nil && e.modelStale(m, e.now())
 	e.mu.Unlock()
 	if m != nil && !stale {
 		return m
 	}
-	f := e.request(user.ID)
+	f := e.ensureModel(user.ID)
 	if m != nil {
 		return m
 	}
@@ -426,7 +519,7 @@ func (e *Engine) modelFor(ctx context.Context, user *core.User, wait bool) *user
 	// the generic model; a later call returns whatever is already stored
 	// so a slow build cannot hold Home for a multiple of ColdWait. A fast
 	// build still unblocks that first caller through gf.done.
-	gf := e.request(genericID)
+	gf := e.ensureModel(genericID)
 	e.mu.Lock()
 	first := e.coldDeadline.IsZero()
 	if first {
@@ -508,6 +601,7 @@ func (e *Engine) refreshActive(ctx context.Context) {
 	seen, err := e.store.lastSeen(ctx)
 	if err != nil {
 		e.log.Debug("personalize: last seen failed", "err", err)
+		return
 	}
 	var users []core.User
 	if e.opts.Users != nil {
@@ -526,26 +620,22 @@ func (e *Engine) refreshActive(ctx context.Context) {
 	var due []cand
 	for id := range e.users {
 		last := seen[id]
-		if m := e.models[id]; m != nil && now.Sub(m.builtAt) < e.opts.ModelTTL {
+		if m := e.models[id]; m != nil && !e.modelStale(m, now) {
 			continue
 		}
-		if last.IsZero() && e.models[id] == nil && len(seen) > 0 {
-			// Never seen on Home: build on first visit instead.
-			continue
-		}
-		if !last.IsZero() && now.Sub(last) > 30*24*time.Hour {
+		if last.IsZero() || now.Sub(last) > 30*24*time.Hour {
 			continue
 		}
 		due = append(due, cand{id, last})
 	}
 	g := e.models[genericID]
 	e.mu.Unlock()
-	if g == nil || now.Sub(g.builtAt) > e.opts.ModelTTL {
-		e.request(genericID)
+	if g == nil || e.modelStale(g, now) {
+		e.ensureModel(genericID)
 	}
 	sort.Slice(due, func(i, j int) bool { return due[i].seen.After(due[j].seen) })
 	for _, c := range due {
-		e.request(c.id)
+		e.ensureModel(c.id)
 	}
 }
 
@@ -591,7 +681,10 @@ func (e *Engine) buildModel(ctx context.Context, user core.User, generic bool) (
 		rows = append(rows, e.runGenerator(g, b)...)
 	}
 	m := &userModel{catalogRulesRevision: ruleRevision, user: user, generic: generic, taste: b.taste, rows: rows, fatigue: fatigue, builtAt: start, preferenceRevision: preferenceRevision, preferenceSignature: preferenceSignature,
-		crowd: b.crowd().features(), buzz: b.buzz().scores()}
+		degraded: b.sourceFailed, crowd: b.crowd().features(), buzz: b.buzz().scores()}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.took = e.now().Sub(start)
 	return m, nil
 }
@@ -949,14 +1042,78 @@ func (e *Engine) computeStats(ctx context.Context) (*statsSnapshot, error) {
 // ---- owner collection rows ---------------------------------------------------------
 
 type ownerEntry struct {
-	rows    []core.CollectionRow
-	at      time.Time
-	loading bool
-	done    chan struct{}
+	rows      []core.CollectionRow
+	at        time.Time
+	nextRetry time.Time
+	partial   bool
+	loading   bool
+	done      chan struct{}
+}
+
+type ownerGoodEntry struct {
+	row         core.CollectionRow // last complete data
+	at          time.Time
+	partial     *core.CollectionRow // served only before a complete result exists
+	outcome     core.RowRefreshOutcome
+	lastAttempt time.Time
+	nextRetry   time.Time
+	attempt     uint64
+	day         string
+	gone        bool
+}
+
+func candRowEmpty(r *candRow) bool {
+	if r == nil {
+		return true
+	}
+	if r.hub != nil && len(r.hub.Items) > 0 {
+		return false
+	}
+	if len(r.items) > 0 {
+		return false
+	}
+	for _, list := range r.typed {
+		if len(list) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeDegradedModelRows(dst, prev []*candRow) []*candRow {
+	if len(prev) == 0 {
+		return dst
+	}
+	type rowKey struct{ kind, id string }
+	idx := make(map[rowKey]int, len(dst))
+	out := slices.Clone(dst)
+	for i, r := range out {
+		idx[rowKey{r.kind, r.id}] = i
+	}
+	for _, old := range prev {
+		if candRowEmpty(old) {
+			continue
+		}
+		switch old.kind {
+		case KindContinue, KindUpNext, KindFavorites:
+			continue
+		}
+		k := rowKey{old.kind, old.id}
+		if i, ok := idx[k]; ok {
+			if candRowEmpty(out[i]) {
+				out[i] = old
+			}
+		} else {
+			idx[k] = len(out)
+			out = append(out, old)
+		}
+	}
+	return out
 }
 
 // ownerRowsTTL is how long owner collection rows are reused per context.
 const ownerRowsTTL = 5 * time.Minute
+const ownerRowsRetryTTL = 15 * time.Second
 
 // InvalidateOwnerRows drops cached owner collection rows and assembled-page
 // memos so collection creates, edits, deletes and rebuilds take effect on the
@@ -972,56 +1129,150 @@ func (e *Engine) clearOwnerRows() {
 		ent.rows, ent.at = nil, time.Time{}
 	}
 	clear(e.owner)
+	for key, source := range e.ownerGood {
+		source.nextRetry = time.Time{}
+		e.ownerGood[key] = source
+	}
 	e.layoutVer++
+	e.ownerVer++
 	e.mu.Unlock()
 	e.memoMu.Lock()
 	e.memo = map[memoKey]*memoEntry{}
 	e.memoMu.Unlock()
 }
 
-func (e *Engine) ownerScopeKey(user *core.User, pl *pagePlan) (prefix, scope string) {
-	hash := fnv.New64a()
-	for _, id := range pl.placedCollections(user.ID, nil) {
-		_, _ = hash.Write([]byte(id + "\x00"))
+// InvalidateViewerOwnerRows refreshes placed rows affected by a viewer's watchlist.
+func (e *Engine) InvalidateViewerOwnerRows(viewerID int64) {
+	if viewerID <= 0 {
+		return
 	}
+	e.clearViewerOwnerRows(viewerID)
+	e.notify("owner_rows:" + strconv.FormatInt(viewerID, 10))
+}
+
+func (e *Engine) clearViewerOwnerRows(viewerID int64) {
+	prefix := strconv.FormatInt(viewerID, 10) + "|"
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for key, ent := range e.owner {
+		if strings.HasPrefix(key, prefix) {
+			ent.rows, ent.at = nil, time.Time{}
+			delete(e.owner, key)
+		}
+	}
+	for key := range e.ownerGood {
+		if strings.HasPrefix(key, prefix) {
+			delete(e.ownerGood, key)
+		}
+	}
+	e.layoutVer++
+	e.ownerVer++
+}
+
+func (e *Engine) ownerViewerScope(user *core.User, pl *pagePlan) (prefix, viewerScope string) {
 	var ruleRevision int64
 	if e.opts.CatalogRulesRevision != nil {
 		ruleRevision = e.opts.CatalogRulesRevision(user)
 	}
-	scope = fmt.Sprint("|rules:", ruleRevision) + "|" + string(pl.key) + "|" + fmt.Sprint(hash.Sum64(), user.MaxContentRating, user.AllowedLibraries, user.IsOwner)
+	viewerScope = fmt.Sprint("|rules:", ruleRevision) + "|" + string(pl.key) + "|" + fmt.Sprint(user.MaxContentRating, user.AllowedLibraries, user.IsOwner) + "|"
 	prefix = strconv.FormatInt(user.ID, 10) + "|"
-	return prefix, scope
+	return prefix, viewerScope
+}
+
+func (e *Engine) ownerScopeKey(user *core.User, pl *pagePlan) (prefix, scope string) {
+	placed := slices.Clone(pl.placedCollections(user.ID, nil))
+	slices.Sort(placed)
+	hash := fnv.New64a()
+	for _, id := range placed {
+		_, _ = hash.Write([]byte(id + "\x00"))
+	}
+	prefix, viewerScope := e.ownerViewerScope(user, pl)
+	return prefix, viewerScope + strconv.FormatUint(hash.Sum64(), 10)
+}
+
+// standInOwnerRowsLocked reuses already-fetched collection and plugin rows for
+// the same viewer, page and policy scope while a new placed set is loading.
+func (e *Engine) standInOwnerRowsLocked(prefix, day, prevDay, viewerScope string, placed []string, scopes ...map[string]core.CollectionRowScopes) ([]core.CollectionRow, time.Time) {
+	byID := make(map[string]core.CollectionRow, len(placed))
+	atByID := make(map[string]time.Time, len(placed))
+	missing := make(map[string]bool, len(placed))
+	for _, id := range placed {
+		baseKey := prefix + viewerScope + id
+		key := baseKey
+		if len(scopes) > 0 {
+			key = ownerRowSourceKey(baseKey, scopes[0][id].CacheKey)
+		}
+		g, ok := e.ownerGood[key]
+		if !ok && key != baseKey {
+			g, ok = e.ownerGood[baseKey]
+		}
+		if row, at, found := g.served(); found {
+			byID[id], atByID[id] = row, at
+		} else if !ok {
+			missing[id] = true
+		}
+	}
+	collect := func(keyPrefix string) {
+		for k, ent := range e.owner {
+			if ent == nil || ent.at.IsZero() || !strings.HasPrefix(k, keyPrefix) {
+				continue
+			}
+			for _, cr := range ent.rows {
+				if !missing[cr.CollectionID] {
+					continue
+				}
+				if prevAt := atByID[cr.CollectionID]; prevAt.IsZero() || ent.at.After(prevAt) {
+					byID[cr.CollectionID] = cr
+					atByID[cr.CollectionID] = ent.at
+				}
+			}
+		}
+		for id := range byID {
+			delete(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		collect(prefix + day + viewerScope)
+	}
+	if len(missing) > 0 {
+		collect(prefix + prevDay + viewerScope)
+	}
+	if len(byID) == 0 {
+		return nil, time.Time{}
+	}
+	out := make([]core.CollectionRow, 0, len(placed))
+	var latest time.Time
+	for _, id := range placed {
+		if cr, ok := byID[id]; ok {
+			out = append(out, cr)
+			if crAt := atByID[id]; crAt.After(latest) {
+				latest = crAt
+			}
+		}
+	}
+	return out, latest
 }
 
 func (e *Engine) cachedOwnerCollection(user *core.User, hc core.HubContext, pl *pagePlan, collID string) (core.CollectionRow, bool) {
 	if user == nil || collID == "" || e.opts.Collections == nil {
 		return core.CollectionRow{}, false
 	}
-	prefix, scope := e.ownerScopeKey(user, pl)
-	key := prefix + hc.Now.Format("2006-01-02") + scope
+	prefix, viewerScope := e.ownerViewerScope(user, pl)
+	requests, _ := e.ownerRowScopes(pl, user)
+	day := hc.Now.Format("2006-01-02")
+	prevDay := hc.Now.AddDate(0, 0, -1).Format("2006-01-02")
 	e.mu.Lock()
-	ent := e.owner[key]
-	if ent == nil || ent.at.IsZero() {
-		if prev := e.owner[prefix+hc.Now.AddDate(0, 0, -1).Format("2006-01-02")+scope]; prev != nil && !prev.at.IsZero() {
-			ent = prev
-		}
-	}
-	var rows []core.CollectionRow
-	if ent != nil {
-		rows = ent.rows
-	}
+	rows, _ := e.standInOwnerRowsLocked(prefix, day, prevDay, viewerScope, []string{collID}, requests)
 	e.mu.Unlock()
-	for _, cr := range rows {
-		if cr.CollectionID == collID {
-			return cr, true
-		}
+	if len(rows) > 0 {
+		return rows[0], true
 	}
 	return core.CollectionRow{}, false
 }
 
 // ownerRows returns the collection and plugin list rows the page places,
 // for the viewer, from a cache. The fetched rows do not depend on the hour,
-// daypart, weekend or device (row schedules apply per request), so the
+// daypart or weekend (row schedules apply per request), so the
 // cache is keyed by viewer, page, the placed set and local day only: a new
 // hour or daypart reuses the stored rows. A new day serves the previous
 // day's rows while it refreshes in the background, and a page that has
@@ -1030,31 +1281,71 @@ func (e *Engine) cachedOwnerCollection(user *core.User, hc core.HubContext, pl *
 func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubContext, section core.MediaType, pl *pagePlan, wait bool, model *userModel) ([]*candRow, int64) {
 	ctx = core.WithCatalogViewer(ctx, user)
 	placed := pl.placedCollections(user.ID, nil)
+	for _, r := range pl.derived {
+		if r.Source == core.RowSourceSeasonal && (!pl.onlyFixed() || r.Status == "always") {
+			r.seasonalCollection = r.seasonalCollectionAt(user.ID, hc)
+			if id := r.seasonalCollection; id != "" && !slices.Contains(placed, id) {
+				pl.seasonalOnly = id
+				placed = append(placed, id)
+			}
+		}
+	}
 	if e.opts.Collections == nil || len(placed) == 0 {
 		return nil, 0
 	}
 	prefix, scope := e.ownerScopeKey(user, pl)
-	key := prefix + hc.Now.Format("2006-01-02") + scope
+	_, viewerScope := e.ownerViewerScope(user, pl)
+	requests, scopeKey := e.ownerRowScopes(pl, user)
+	scope += scopeKey
+	day := hc.Now.Format("2006-01-02")
+	prevDay := hc.Now.AddDate(0, 0, -1).Format("2006-01-02")
+	leadRead, _ := ctx.Value(homeLeadReadKey{}).(bool)
+	cachedOnly := false
 	e.mu.Lock()
+	if pl.seasonalOnly != "" {
+		seasonalScope := scope + "|seasonal:" + pl.seasonalOnly
+		ent := e.owner[prefix+day+seasonalScope]
+		switch {
+		case !leadRead:
+			scope = seasonalScope
+		case ent != nil && !ent.at.IsZero():
+			scope, cachedOnly = seasonalScope, true
+		default:
+			// A library's dedupe pass can reuse a Home result, but cannot
+			// start fetching a holiday collection on Home's behalf.
+			placed = placed[:len(placed)-1]
+			if len(placed) == 0 {
+				e.mu.Unlock()
+				return nil, 0
+			}
+		}
+	}
+	key := prefix + day + scope
 	ent := e.owner[key]
 	now := e.now()
 	if ent == nil {
 		ent = &ownerEntry{}
 		e.owner[key] = ent
 	}
-	fresh := !ent.at.IsZero() && now.Sub(ent.at) < ownerRowsTTL
-	if !e.closed && !fresh && !ent.loading {
+	fresh := !ent.at.IsZero() && now.Before(ent.nextRetry)
+	goodPrefix := prefix + viewerScope
+	if !e.closed && !cachedOnly && !fresh && !ent.loading {
 		ent.loading = true
 		ent.done = make(chan struct{})
 		u, loading := *user, ent
-		e.wg.Go(func() { e.fetchOwnerRows(key, &u, hc, loading, placed) })
+		e.wg.Go(func() { e.fetchOwnerRows(key, goodPrefix, &u, hc, loading, placed, requests) })
 	}
 	done, have := ent.done, !ent.at.IsZero()
 	if !have {
 		// The previous day's rows stand in while today's first fetch runs.
-		if prev := e.owner[prefix+hc.Now.AddDate(0, 0, -1).Format("2006-01-02")+scope]; prev != nil && !prev.at.IsZero() {
-			ent, have = prev, true
+		if prev := e.owner[prefix+prevDay+scope]; prev != nil && !prev.at.IsZero() {
+			have = true
 		}
+	}
+	hasStandIn := false
+	if !have {
+		standIn, _ := e.standInOwnerRowsLocked(prefix, day, prevDay, viewerScope, placed, requests)
+		hasStandIn = len(standIn) > 0
 	}
 	e.mu.Unlock()
 	if !have && done != nil {
@@ -1064,6 +1355,8 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		}
 		if _, preview := previewKey(ctx); preview {
 			delay = min(delay, 100*time.Millisecond)
+		} else if hasStandIn && !wait {
+			delay = min(delay, 50*time.Millisecond)
 		}
 		t := time.NewTimer(delay)
 		select {
@@ -1074,63 +1367,200 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		t.Stop()
 	}
 	e.mu.Lock()
-	rows, at := ent.rows, ent.at
-	if !strings.EqualFold(hc.Product, "Vela") {
-		model = e.models[user.ID]
-	}
+	rows, _ := e.standInOwnerRowsLocked(prefix, day, prevDay, viewerScope, placed, requests)
+	version := int64(e.ownerVer)
 	e.mu.Unlock()
 	var taste *Taste
 	if model != nil {
 		taste = model.taste
 	}
-	var out []*candRow
+	out := make([]*candRow, 0, len(rows))
 	for _, cr := range rows {
 		if c := e.ownerCandidate(cr, section, taste); c != nil {
 			out = append(out, c)
 		}
 	}
-	return out, at.UnixNano()
+	return out, version
 }
 
-func (e *Engine) fetchOwnerRows(key string, user *core.User, hc core.HubContext, ent *ownerEntry, placed []string) {
+func (g ownerGoodEntry) served() (core.CollectionRow, time.Time, bool) {
+	if g.gone {
+		return core.CollectionRow{}, time.Time{}, false
+	}
+	if !g.at.IsZero() {
+		return g.row, g.at, true
+	}
+	if g.partial != nil {
+		return *g.partial, g.lastAttempt, true
+	}
+	return core.CollectionRow{}, time.Time{}, false
+}
+
+type fetchedOwnerRow struct {
+	id    string
+	scope string
+	row   *core.CollectionRow
+	err   error
+}
+
+func (e *Engine) readOwnerRow(user *core.User, hc core.HubContext, id string, scopes core.CollectionRowScopes) (res fetchedOwnerRow) {
+	res.id, res.scope = id, scopes.CacheKey
 	defer func() {
 		if v := recover(); v != nil {
-			e.log.Error("personalize: owner rows panicked", "panic", v)
+			res.err = fmt.Errorf("owner row panicked: %v", v)
 		}
-		e.mu.Lock()
-		if e.owner[key] == ent && ent.at.IsZero() {
-			ent.at = e.now()
-		}
-		ent.loading = false
-		close(ent.done)
-		e.mu.Unlock()
 	}()
 	ctx, cancel := context.WithTimeout(core.WithCatalogViewer(e.ctx, user), e.opts.SourceTimeout)
 	defer cancel()
-	var rows []core.CollectionRow
-	failed := false
+	if err := ctx.Err(); err != nil {
+		res.err = err
+		return res
+	}
+	if scopes.Select != nil {
+		ctx = core.WithCollectionRowScopes(ctx, scopes)
+	}
+	res.row, res.err = e.layoutCollectionRow(ctx, user, hc, id)
+	if res.row == nil && res.err == nil {
+		res.err = ctx.Err()
+	}
+	return res
+}
+
+func (e *Engine) fetchOwnerRows(key, goodPrefix string, user *core.User, hc core.HubContext, ent *ownerEntry, placed []string, requests ...map[string]core.CollectionRowScopes) {
+	e.mu.Lock()
+	e.ownerVer++
+	attempt := e.ownerVer
+	day := hc.Now.Format("2006-01-02")
+	now := e.now()
+	jobs := make(chan string, len(placed))
+	var scopes map[string]core.CollectionRowScopes
+	if len(requests) > 0 {
+		scopes = requests[0]
+	}
 	for _, id := range placed {
-		row, err := e.opts.Collections.LayoutRow(ctx, user, hc, id)
-		if err != nil {
-			if !errors.Is(err, core.ErrNotFound) {
-				failed = true
-				e.log.Debug("personalize: placed collection unavailable", "id", id, "err", err)
-			}
-			continue
-		}
-		if row != nil {
-			rows = append(rows, *row)
+		src := e.ownerGood[ownerRowSourceKey(goodPrefix+id, scopes[id].CacheKey)]
+		if !now.Before(src.nextRetry) || src.day != day {
+			jobs <- id
 		}
 	}
-	e.mu.Lock()
-	if e.owner[key] != ent {
+	close(jobs)
+	e.mu.Unlock()
+
+	// Give each source its own deadline, and publish completed reads even
+	// while another worker is still waiting on a slow source.
+	pending := len(jobs)
+	results := make(chan fetchedOwnerRow, pending)
+	var workers sync.WaitGroup
+	for range min(4, pending) {
+		workers.Go(func() {
+			for id := range jobs {
+				results <- e.readOwnerRow(user, hc, id, scopes[id])
+			}
+		})
+	}
+	for range pending {
+		res := <-results
+		if res.err != nil && !errors.Is(res.err, core.ErrNotFound) {
+			e.log.Debug("personalize: placed collection unavailable", "id", res.id, "err", res.err)
+		}
+		e.mu.Lock()
+		e.publishOwnerRowLocked(key, goodPrefix, day, attempt, ent, res)
 		e.mu.Unlock()
+	}
+	workers.Wait()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ent.loading = false
+	close(ent.done)
+	if e.owner[key] != ent {
 		return
 	}
-	if !failed || len(rows) > 0 || ent.rows == nil {
-		ent.rows = rows
+	ent.rows, ent.at, ent.partial = nil, e.now(), false
+	ent.nextRetry = ent.at.Add(ownerRowsTTL)
+	for _, id := range placed {
+		src := e.ownerGood[ownerRowSourceKey(goodPrefix+id, scopes[id].CacheKey)]
+		if row, _, ok := src.served(); ok {
+			ent.rows = append(ent.rows, row)
+		}
+		ent.partial = ent.partial || src.outcome == core.RowRefreshPartial || src.outcome == core.RowRefreshError
+		if src.day != day {
+			if retry := ent.at.Add(ownerRowsRetryTTL); retry.Before(ent.nextRetry) {
+				ent.nextRetry = retry
+			}
+		} else if src.nextRetry.Before(ent.nextRetry) {
+			ent.nextRetry = src.nextRetry
+		}
 	}
-	ent.at = e.now()
+	e.trimOwnerRowsLocked(key, goodPrefix, placed, scopes)
+}
+
+func (e *Engine) publishOwnerRowLocked(key, goodPrefix, day string, attempt uint64, ent *ownerEntry, res fetchedOwnerRow) {
+	if e.owner[key] != ent {
+		return
+	}
+	baseKey := goodPrefix + res.id
+	gk := ownerRowSourceKey(baseKey, res.scope)
+	src := e.ownerGood[gk]
+	base := e.ownerGood[baseKey]
+	if src.attempt > attempt || base.gone && base.attempt > attempt {
+		return
+	}
+	now := e.now()
+	src.attempt, src.lastAttempt, src.day = attempt, now, day
+	src.nextRetry = now.Add(ownerRowsRetryTTL)
+	src.partial = nil
+	switch {
+	case errors.Is(res.err, core.ErrNotFound):
+		src.row, src.at, src.gone = core.CollectionRow{}, time.Time{}, true
+		src.outcome = core.RowRefreshEmpty
+		src.nextRetry = now.Add(ownerRowsTTL)
+		if base.attempt <= attempt {
+			e.ownerGood[baseKey] = src
+		}
+		for key, other := range e.ownerGood {
+			if strings.HasPrefix(key, baseKey+"\x00") && other.attempt <= attempt {
+				delete(e.ownerGood, key)
+			}
+		}
+	case res.err != nil:
+		src.outcome = core.RowRefreshError
+	case res.row == nil || len(res.row.Hub.Items) == 0 && (res.row.Scoped == nil || len(res.row.Scoped.Titles) == 0):
+		src.outcome = core.RowRefreshEmpty
+		if strings.HasPrefix(res.id, "plugin:") {
+			src.outcome = core.RowRefreshPartial
+		}
+	default:
+		row := *res.row
+		row.CollectionID = res.id
+		src.gone = false
+		switch row.Refresh {
+		case core.RowRefreshPartial:
+			src.partial = &row
+			src.outcome = core.RowRefreshPartial
+		case core.RowRefreshError, core.RowRefreshEmpty:
+			src.outcome = row.Refresh
+		default:
+			src.row, src.at = row, now
+			src.outcome = core.RowRefreshComplete
+			src.nextRetry = now.Add(ownerRowsTTL)
+		}
+	}
+	if !src.gone && src.outcome == core.RowRefreshComplete && base.gone && base.attempt <= attempt {
+		delete(e.ownerGood, baseKey)
+	}
+	e.ownerGood[gk] = src
+	e.ownerVer++
+}
+
+func ownerRowSourceKey(base, scope string) string {
+	if scope == "" {
+		return base
+	}
+	return base + "\x00" + scope
+}
+
+func (e *Engine) trimOwnerRowsLocked(key, goodPrefix string, placed []string, scopes map[string]core.CollectionRowScopes) {
 	if len(e.owner) > 5000 {
 		for k, v := range e.owner {
 			if k != key && !v.loading {
@@ -1138,13 +1568,23 @@ func (e *Engine) fetchOwnerRows(key string, user *core.User, hc core.HubContext,
 			}
 		}
 	}
-	e.mu.Unlock()
+	if len(e.ownerGood) > 5000 {
+		kept := make(map[string]ownerGoodEntry, len(placed))
+		for _, id := range placed {
+			gk := ownerRowSourceKey(goodPrefix+id, scopes[id].CacheKey)
+			if src, ok := e.ownerGood[gk]; ok {
+				kept[gk] = src
+			}
+		}
+		e.ownerGood = kept
+	}
 }
 
 const collectionMinItems = 3
 
 func (e *Engine) ownerCandidate(cr core.CollectionRow, section core.MediaType, taste *Taste) *candRow {
-	if len(cr.Hub.Items) == 0 {
+	hasScopedItems := cr.Scoped != nil && len(cr.Scoped.Titles) > 0
+	if len(cr.Hub.Items) == 0 && !hasScopedItems {
 		return nil
 	}
 	hub := cr.Hub
@@ -1158,7 +1598,7 @@ func (e *Engine) ownerCandidate(cr core.CollectionRow, section core.MediaType, t
 				hub.Items = append(hub.Items, item)
 			}
 		}
-		if len(hub.Items) == 0 {
+		if len(hub.Items) == 0 && !hasScopedItems {
 			return nil
 		}
 	}
@@ -1182,6 +1622,6 @@ func (e *Engine) ownerCandidate(cr core.CollectionRow, section core.MediaType, t
 	desc := hub.Title
 	c := &candRow{kind: kind, id: hub.ID, title: hub.Title,
 		reason: "Owner collection “" + desc + "”, targeted at this viewer.", context: "collection",
-		source: core.RowSourceOwner, items: items, minItems: collectionMinItems, keepOrder: true, scale: 1, hub: &hub}
+		source: core.RowSourceOwner, items: items, minItems: collectionMinItems, keepOrder: true, scale: 1, hub: &hub, scoped: cr.Scoped}
 	return c
 }

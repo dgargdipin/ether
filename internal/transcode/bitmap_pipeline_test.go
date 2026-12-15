@@ -44,6 +44,7 @@ func TestBitmapHDRHardwareRoutes(t *testing.T) {
 			}
 			if tc.accel == AccelQSV {
 				s.Features.hwaccels["opencl"] = true
+				s.Features.openCL = &openCLProbe{check: func() bool { return true }}
 			}
 			if strings.Contains(tc.name, "-overlay") {
 				s.Features.filters[strings.Split(tc.overlay, "=")[0]] = true
@@ -70,7 +71,9 @@ func TestBitmapHDRHardwareRoutes(t *testing.T) {
 					t.Fatalf("download before resize: %s", graph)
 				}
 			} else {
-				mustContain(t, args, "-init_hw_device opencl=ocl -filter_hw_device ocl", "-hwaccel qsv")
+				mustContain(t, args,
+					"-init_hw_device opencl=ocl -filter_hw_device ocl -hwaccel qsv -hwaccel_output_format qsv",
+					"[0:0]hwdownload,format=p010le,hwupload,tonemap_opencl=")
 			}
 			// Seeked Matroska runs keep the existing symmetric timestamp reset;
 			// the subtitle reset must occur before its hardware upload.
@@ -79,7 +82,13 @@ func TestBitmapHDRHardwareRoutes(t *testing.T) {
 			s.Decision.Container = ContainerFMP4
 			delete(s.Features.filters, tc.mapper)
 			mustContain(t, buildArgs(s), "tonemapx=tonemap=hable")
-			mustNotContain(t, buildArgs(s), tc.mapper+"=", "-hwaccel_output_format")
+			mustNotContain(t, buildArgs(s), tc.mapper+"=")
+			if tc.accel == AccelQSV {
+				// Software filters receive downloaded QSV frames.
+				mustContain(t, buildArgs(s), "-hwaccel qsv -hwaccel_output_format qsv", "[0:0]hwdownload,format=p010le,")
+			} else {
+				mustNotContain(t, buildArgs(s), "-hwaccel_output_format")
+			}
 			// RPU reshaping stays on the validated CPU path, even if all hardware
 			// filters exist.
 			s.Features.filters[tc.mapper] = true
@@ -89,6 +98,78 @@ func TestBitmapHDRHardwareRoutes(t *testing.T) {
 			mustNotContain(t, buildArgs(s), tc.mapper+"=")
 		})
 	}
+}
+
+func TestQSVBitmapHDRDownloadRoutes(t *testing.T) {
+	info := mustParse(t, "mkv_hevc_hdr10.json")
+	for i := range info.Streams {
+		if info.Streams[i].Index == 4 {
+			info.Streams[i].Codec = "hdmv_pgs_subtitle"
+		}
+	}
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCodec: "h264", MaxHeight: 720, AudioStream: 1, AudioCopy: true, SubtitleStream: 4, BurnSubtitles: true, ToneMap: true}
+
+	t.Run("opencl-fallback-linux-device", func(t *testing.T) {
+		s := baseSpec(info, d)
+		s.Accel = core.HWAccel{Name: AccelQSV, Device: "/dev/dri/renderD129", Encoders: []string{"h264_qsv"}}
+		s.Features.hwaccels = map[string]bool{"qsv": true, "opencl": true}
+		s.Features.openCL = &openCLProbe{check: func() bool { return true }}
+		s.Features.filters = map[string]bool{"scale": true, "format": true, "overlay": true, "hwdownload": true, "hwupload": true, "tonemap_opencl": true}
+		args := buildArgs(s)
+		mustContain(t, args,
+			"-qsv_device /dev/dri/renderD129 -init_hw_device opencl=ocl -filter_hw_device ocl -hwaccel qsv -hwaccel_output_format qsv",
+			"[0:0]hwdownload,format=p010le,hwupload,tonemap_opencl=")
+	})
+
+	t.Run("opencl-fallback-windows-d3d11va", func(t *testing.T) {
+		s := baseSpec(info, d)
+		s.Accel = core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}
+		s.Features.hwaccels = map[string]bool{"qsv": true, "opencl": true}
+		s.Features.openCL = &openCLProbe{check: func() bool { return true }}
+		s.Features.filters = map[string]bool{"scale": true, "format": true, "overlay": true, "hwdownload": true, "hwupload": true, "tonemap_opencl": true}
+		cache := &decodeProbeCache{
+			results: map[decodeKey]bool{sourceDecodeKey(s.Accel, info.Video()): true},
+			reasons: map[decodeKey]string{sourceDecodeKey(s.Accel, info.Video()): "hardware decode/download probe passed: d3d11va"},
+		}
+		s.Features.decode = cache
+		args := buildArgs(s)
+		mustContain(t, args,
+			"-init_hw_device opencl=ocl -filter_hw_device ocl -init_hw_device "+intelD3D11Device+" -hwaccel d3d11va -hwaccel_device dx",
+			"[0:0]format=p010le,hwupload,tonemap_opencl=")
+		mustNotContain(t, args, "-hwaccel qsv", "-hwaccel_output_format", "[0:0]hwdownload")
+	})
+
+	t.Run("opencl-fallback-software-decode", func(t *testing.T) {
+		s := baseSpec(info, d)
+		s.SoftwareDecode = true
+		s.Accel = core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}
+		s.Features.hwaccels = map[string]bool{"qsv": true, "opencl": true}
+		s.Features.openCL = &openCLProbe{check: func() bool { return true }}
+		s.Features.filters = map[string]bool{"scale": true, "format": true, "overlay": true, "hwdownload": true, "hwupload": true, "tonemap_opencl": true}
+		args := buildArgs(s)
+		mustContain(t, args,
+			"-init_hw_device opencl=ocl -filter_hw_device ocl",
+			"[0:0]format=p010le,hwupload,tonemap_opencl=")
+		mustNotContain(t, args, "-hwaccel", "-hwaccel_output_format", "[0:0]hwdownload")
+	})
+
+	t.Run("windows-d3d11-tonemap-no-double-download", func(t *testing.T) {
+		s := baseSpec(info, d)
+		s.Accel = core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}, BitmapOverlay: "overlay_qsv"}
+		s.Features = qsvHDRTestFeatures(staticQSVToneMapper{m: qsvToneMapD3D11})
+		s.Features.filters["overlay"] = true
+		s.Features.filters["hwdownload"] = true
+		args := buildArgs(s)
+		mustContain(t, args,
+			"-hwaccel d3d11va -hwaccel_device dx -hwaccel_output_format d3d11",
+			"tonemap_d3d11=",
+			"hwdownload,format=nv12[base]",
+			"[base][sub]overlay=eof_action=pass,format=nv12[vout]")
+		mustNotContain(t, args, "overlay_qsv")
+		if n := strings.Count(joined(args), "hwdownload"); n != 1 {
+			t.Fatalf("hwdownload appears %d times: %s", n, joined(args))
+		}
+	})
 }
 
 func TestBitmapBurnCroppedCanvas(t *testing.T) {

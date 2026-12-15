@@ -5,6 +5,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // childVisibilityConds matches the policy applied to a hydrated episode.
@@ -29,7 +30,9 @@ func (c *Catalog) histogramVisible(p *core.Filter) bool {
 	if p.SaferPlexRating && c.saferRating != nil && p.MaxContentRating != "" {
 		return false
 	}
-	return len(p.ExcludeGenres) == 0 && len(p.ExcludeKeywords) == 0
+	return len(p.ExcludeGenres) == 0 && len(p.ExcludeKeywords) == 0 &&
+		len(p.RequireViewerTags) == 0 && len(p.ExcludeTags) == 0 &&
+		len(p.IncludeCollectionNames) == 0 && len(p.ExcludeCollectionNames) == 0
 }
 
 func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string, []any) {
@@ -50,8 +53,9 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 			conds = append(conds, rank+">0 AND "+rank+"<=?")
 			args = append(args, int(level))
 			if p.SaferPlexRating && c.saferRating != nil {
-				conds = append(conds, c.saferRating.HideExceeding(e.key))
-				args = append(args, int(level))
+				overlaySQL, overlayArgs := c.saferRating.HideExceeding(e.key, int(level))
+				conds = append(conds, overlaySQL)
+				args = append(args, overlayArgs...)
 			}
 		}
 	}
@@ -80,22 +84,21 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 		conds = append(conds, "NOT "+sql)
 		args = append(args, vals...)
 	}
-	for _, part := range []struct {
-		values []string
-		negate bool
-	}{{p.IncludeCollectionNames, false}, {p.ExcludeCollectionNames, true}} {
-		if len(part.values) == 0 {
-			continue
-		}
-		op := " IN "
-		if part.negate {
-			op = " NOT IN "
-		}
-		conds = append(conds, "(TRIM("+e.collection+")='' OR LOWER(TRIM("+e.collection+"))"+op+"("+placeholders(len(part.values))+"))")
-		for _, v := range part.values {
-			args = append(args, strings.ToLower(strings.TrimSpace(v)))
-		}
+	d := store.DialectOf(c.db)
+	keySQL := ""
+	if c.ownerCollectionLabels {
+		keySQL = "t.key"
 	}
+	tagConds, tagArgs := safetyTagConds(*p, "t.key", e.key)
+	conds = append(conds, tagConds...)
+	args = append(args, tagArgs...)
+	tagKeys := []string{"t.key"}
+	if e.key != "" {
+		tagKeys = append(tagKeys, e.key)
+	}
+	labelConds, labelArgs := c.collectionLabelConds(*p, e.collection, keySQL, tagKeys...)
+	conds = append(conds, labelConds...)
+	args = append(args, labelArgs...)
 	for _, part := range []struct {
 		table, column string
 		values        []string
@@ -103,10 +106,13 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 		if len(part.values) == 0 {
 			continue
 		}
-		conds = append(conds, "NOT EXISTS (SELECT 1 FROM "+part.table+" cv WHERE cv.key="+e.key+" AND LOWER(TRIM(cv."+part.column+")) IN ("+placeholders(len(part.values))+"))")
-		for _, v := range part.values {
-			args = append(args, strings.ToLower(strings.TrimSpace(v)))
+		folded := make([]string, len(part.values))
+		for i, v := range part.values {
+			folded[i] = strings.ToLower(strings.TrimSpace(v))
 		}
+		pred, fArgs := store.FoldInSQL(d, "TRIM(cv."+part.column+")", folded)
+		conds = append(conds, "NOT EXISTS (SELECT 1 FROM "+part.table+" cv WHERE cv.key="+e.key+" AND "+pred+")")
+		args = append(args, fArgs...)
 	}
 	return conds, args
 }

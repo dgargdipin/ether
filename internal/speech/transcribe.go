@@ -14,6 +14,9 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/subtext"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // Client talks to /audio/transcriptions.
@@ -93,7 +96,8 @@ func (c Client) Transcribe(ctx context.Context, audio io.Reader, filename, langu
 		return "", err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	const maxResponseBytes = 8 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return "", err
 	}
@@ -108,12 +112,15 @@ func (c Client) Transcribe(ctx context.Context, audio io.Reader, filename, langu
 		}
 		msg := strings.TrimSpace(string(raw))
 		if len(msg) > 300 {
-			msg = msg[:300]
+			msg = textclip.Bytes(msg, 300)
 		}
 		if msg == "" {
 			msg = resp.Status
 		}
 		return "", fmt.Errorf("speech-to-text: %s", msg)
+	}
+	if len(raw) > maxResponseBytes {
+		return "", fmt.Errorf("speech-to-text response is too large")
 	}
 	return strings.TrimSpace(string(raw)), nil
 }
@@ -126,15 +133,7 @@ func (c Client) TranscribeFile(ctx context.Context, wavPath, language string) (s
 		return "", err
 	}
 	defer cleanup()
-	if len(chunks) == 1 {
-		f, err := os.Open(chunks[0].path)
-		if err != nil {
-			return "", err
-		}
-		defer f.Close()
-		return c.Transcribe(ctx, f, "audio.wav", language)
-	}
-	var cues []cue
+	var cues []subtext.Cue
 	for _, ch := range chunks {
 		f, err := os.Open(ch.path)
 		if err != nil {
@@ -145,15 +144,14 @@ func (c Client) TranscribeFile(ctx context.Context, wavPath, language string) (s
 		if err != nil {
 			return "", err
 		}
-		part, err := parseCues(text)
+		part, err := subtext.ParseCueDocument(text)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("speech-to-text returned invalid subtitles: %w", err)
 		}
-		for i := range part {
-			part[i].start += ch.offset
-			part[i].end += ch.offset
-		}
-		cues = append(cues, part...)
+		cues = append(cues, cuesOnPlaybackClock(part, ch)...)
 	}
-	return renderVTT(cues), nil
+	if len(cues) == 0 {
+		return "", fmt.Errorf("speech-to-text returned no timed cues")
+	}
+	return subtext.RenderVTT(cues), nil
 }

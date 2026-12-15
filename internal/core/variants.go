@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // VersionAvailability classifies how quickly a version can start playback
@@ -49,11 +50,15 @@ type ReleaseVariant struct {
 	// Label is the viewer-facing name, e.g. "4K Dolby Vision Remux" or
 	// "1080p WEB-DL (High Compatibility)".
 	Label string `json:"label"`
+	// FixedLabel keeps a configured menu name when release facts are refreshed.
+	FixedLabel bool `json:"fixedLabel,omitempty"`
 	// Edition is the cut, e.g. "Director's Cut", "Extended", "IMAX"; empty
 	// for the theatrical/unspecified cut.
 	Edition string `json:"edition,omitempty"`
 	// Auto marks the resolver's own pick for this client ("Best for Device").
 	Auto bool `json:"auto,omitempty"`
+	// AboveProfileLimit marks a higher version offered for manual selection.
+	AboveProfileLimit bool `json:"aboveProfileLimit,omitempty"`
 	// Remembered marks a variant backed by the viewer's remembered choice.
 	Remembered bool `json:"remembered,omitempty"`
 	// Pinned marks a variant backed by the owner's pin for this title.
@@ -71,6 +76,8 @@ type ReleaseVariant struct {
 	// variant, set from the representative release's parsed name tokens.
 	// They distinguish picker rows; they are never compatibility evidence.
 	DisplayFacts *VersionDisplayFacts `json:"-"`
+	// PreferredAudioStream is the viewer's selected stream index for these facts.
+	PreferredAudioStream *int `json:"-"`
 }
 
 // VersionDisplayFacts are the parsed-from-name facts a picker may show for
@@ -94,10 +101,40 @@ type VersionDisplayFacts struct {
 	DynamicRange string
 }
 
+// DisplayBitrateKbps uses the known rate first, then estimates it from the
+// bytes and runtime of a single version. Zero means the rate is unknown.
+func (v ReleaseVariant) DisplayBitrateKbps(runtime time.Duration) int {
+	if v.Info.BitrateKbps > 0 {
+		return v.Info.BitrateKbps
+	}
+	duration := v.Info.Duration
+	if duration <= 0 || v.Info.DurationEstimated {
+		duration = runtime
+	}
+	if duration <= 0 {
+		return 0
+	}
+	size := v.Info.FileSize
+	if size <= 0 && !v.Info.Estimated {
+		size = v.Info.Size
+	}
+	if size <= 0 && !v.Release.Info.FullSeason && len(v.Release.Info.Episodes) <= 1 &&
+		v.Release.KnownFileCount() <= 1 && (v.Release.Target == nil || v.Release.Target.PackID == "") {
+		size = v.Release.Size
+	}
+	if size <= 0 {
+		return 0
+	}
+	return max(1, int(float64(size)*8/duration.Seconds()/1000))
+}
+
 // MaxVariants caps both version-menu modes, including Auto. The resolver
 // and Plex front end share this bound for tier/cut selection and balanced
 // alternatives across resolutions.
 const MaxVariants = 9
+
+// MaxSameQualityAlternatives is the maximum value of the owner’s alternatives setting.
+const MaxSameQualityAlternatives = 5
 
 // VariantResolver lists distinct candidate releases of a title for a client,
 // best first, without health-checking every one of them. Implemented by
@@ -118,6 +155,12 @@ type VariantPlayback interface {
 // during later failover. The requested release may instead become unavailable.
 type ExactVariantPlayback interface {
 	PrepareExactVariant(ctx context.Context, user *User, key RatingKey, caps ClientCaps, releaseID string) (*PlaySession, error)
+}
+
+// CachedVariantPlayback fills offered versions with facts from an earlier
+// probe of the same source, without probing.
+type CachedVariantPlayback interface {
+	WithCachedVariantInfo(ctx context.Context, user *User, title *Title, variants []ReleaseVariant) []ReleaseVariant
 }
 
 // DecisionTrace is the privacy-safe shape of the latest resolution for a

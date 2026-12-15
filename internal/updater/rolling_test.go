@@ -63,6 +63,7 @@ type fakeCoord struct {
 	mu       sync.Mutex
 	draining bool
 	drains   []bool
+	onDrain  func()
 }
 
 func (c *fakeCoord) AcquireUpdate(_ context.Context, version string) (bool, string, error) {
@@ -81,6 +82,9 @@ func (c *fakeCoord) SetDraining(d bool) {
 	c.draining = d
 	c.drains = append(c.drains, d)
 	c.mu.Unlock()
+	if d && c.onDrain != nil {
+		c.onDrain()
+	}
 }
 func (c *fakeCoord) isDraining() bool {
 	c.mu.Lock()
@@ -147,6 +151,43 @@ func TestCoordinatedUpdateInstallsAfterMaxDrain(t *testing.T) {
 	h.run(3 * DefaultTick)
 	if len(h.applied) != 1 {
 		t.Fatalf("not installed after max drain (state %s)", h.state())
+	}
+}
+
+func TestCoordinatedBetaUpdateWaitsForQuietAndLease(t *testing.T) {
+	lease := &fakeLease{ttl: 20 * time.Minute}
+	h, c := coordHarness(t, lease, "a", nil)
+	lease.now = h.clock.Now
+	h.cfg.Channel = ChannelBeta
+	h.cfg.MaintenanceStart, h.cfg.MaintenanceEnd = "03:00", "06:00"
+	h.active = 1
+	h.run(DefaultMaxDrain + DefaultQuietPeriod)
+	if h.state() != StateWaitingIdle || c.isDraining() || lease.current() != "" || len(h.applied) != 0 {
+		t.Fatalf("active beta node: state %s, lease %q, applied %v", h.state(), lease.current(), h.applied)
+	}
+
+	h.active = 0
+	h.run(DefaultQuietPeriod - DefaultTick)
+	if h.state() != StateWaitingIdle || len(h.applied) != 0 {
+		t.Fatalf("before quiet period: state %s, applied %v", h.state(), h.applied)
+	}
+	_, _, _ = lease.acquire("b", "2.0.0")
+	h.run(2 * DefaultTick)
+	if h.state() != StateWaitingTurn || len(h.applied) != 0 {
+		t.Fatalf("while lease is held: state %s, applied %v", h.state(), h.applied)
+	}
+	lease.release("b")
+	c.onDrain = func() { h.active = 1 }
+	h.run(DefaultTick)
+	if h.state() != StateWaitingIdle || c.isDraining() || lease.current() != "" || len(h.applied) != 0 {
+		t.Fatalf("playback resumed during lease acquisition: state %s, lease %q, applied %v", h.state(), lease.current(), h.applied)
+	}
+
+	c.onDrain = nil
+	h.active = 0
+	h.run(DefaultQuietPeriod + 2*DefaultTick) // allow the feed freshness recheck
+	if len(h.applied) != 1 || lease.current() != "a" {
+		t.Fatalf("quiet beta node: state %s, lease %q, applied %v", h.state(), lease.current(), h.applied)
 	}
 }
 

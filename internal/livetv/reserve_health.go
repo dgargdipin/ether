@@ -59,6 +59,34 @@ type UpstreamHealth struct {
 	// Behind the media between the newest of them and the oldest.
 	Readers int
 	Spread  time.Duration
+
+	// TS picture recovery uses the ring-only threshold because pace-ahead
+	// measures media handed off, even if the decoder cannot turn it into pictures.
+	pictureStallAfter time.Duration
+	// copyCadence is the steady recent video keyframe gap (TS sliding window)
+	// or longest segment in the current provider window (HLS).
+	copyCadence time.Duration
+	// copyTypicalCadence is the median segment duration in the current HLS
+	// provider window, used to distinguish single-GOP segments from multi-GOP
+	// provider segments that copy-relay subdivides at inner keyframes.
+	copyTypicalCadence time.Duration
+	// The first reopen after a clean EOF is pending and all readers have
+	// enough verified runway to defer opening a standby.
+	bufferedEOFReconnect bool
+}
+
+func (h UpstreamHealth) pictureThreshold() time.Duration {
+	if h.pictureStallAfter > 0 {
+		return h.pictureStallAfter
+	}
+	return h.StallAfter
+}
+
+// liveInputOutage requires transport failure or silence beyond both the
+// playlist's normal cadence and the source's observed burst cadence.
+func liveInputOutage(h UpstreamHealth, target time.Duration) bool {
+	return h.Failed || (h.Kind == "ts" && h.Stalled && !h.LiveSocket && !h.bufferedEOFReconnect) ||
+		h.DataAge >= max(2*target, h.pictureThreshold())
 }
 
 // UpstreamEventKind names a change in an input's health.

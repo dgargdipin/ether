@@ -7,10 +7,62 @@ import intel from "../../assets/brands/intel.svg?no-inline";
 import nvidia from "../../assets/brands/nvidia.svg?no-inline";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Section } from "../../components/layout";
-import { t, tn } from "../../i18n";
+import { StatusDot } from "../../components/status";
+import { msg, t, tn } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 import { useAsync, useInterval, type AsyncState } from "../../lib/hooks";
 import { codecLabel, encodeCodecs } from "./hardwareCodecs";
+import { Disclosure } from "./PrerollParts";
+
+const hardwareReasons = [
+  msg("Hardware acceleration is turned off in settings."),
+  msg(
+    "Quick Sync is not supported on this Intel graphics generation in this build. Switch Hardware acceleration to VA-API.",
+  ),
+  msg(
+    "Quick Sync is not supported on this Intel graphics generation in this build, and VA-API could not start, so video conversion uses the CPU.",
+  ),
+  msg("No graphics device was found under /dev/dri, so video conversion uses the CPU."),
+  msg("No Intel graphics device was found for Quick Sync, so video conversion uses the CPU."),
+  msg("No compatible graphics hardware was detected, so video conversion uses the CPU."),
+];
+
+const hardwareReasonPatterns = [
+  [
+    /^Unknown hardware acceleration setting (.+); video conversion uses the CPU\.$/,
+    msg("Unknown hardware acceleration setting {detail}. Video conversion uses the CPU."),
+  ],
+  [
+    /^(.+) is not included in this FFmpeg build, so video conversion uses the CPU\.$/,
+    msg("This version of FFmpeg does not include {detail}. Video conversion uses the CPU."),
+  ],
+  [
+    /^Graphics device (.+) was not found, so video conversion uses the CPU\.$/,
+    msg("Graphics device {detail} was not found. Video conversion uses the CPU."),
+  ],
+  [
+    /^(.+) could not start on this machine, so video conversion uses the CPU\.$/,
+    msg("{detail} could not start on this machine. Video conversion uses the CPU."),
+  ],
+  [
+    /^(.+) is unavailable on this machine, so video conversion uses the CPU\.$/,
+    msg("{detail} is unavailable on this machine. Video conversion uses the CPU."),
+  ],
+  [
+    /^Configured FFmpeg path could not be used: (.+)$/s,
+    msg("Ether could not use the selected FFmpeg path. {detail}"),
+  ],
+] as const;
+
+function hardwareReasonText(reason: string): string {
+  const exact = hardwareReasons.find((message) => message === reason);
+  if (exact) return t(exact);
+  for (const [pattern, message] of hardwareReasonPatterns) {
+    const detail = reason.match(pattern)?.[1];
+    if (detail) return t(message, { detail });
+  }
+  return reason;
+}
 
 export type Hardware = {
   os?: string;
@@ -19,6 +71,8 @@ export type Hardware = {
   /** GPU vendor of the VA-API render node: "intel", "amd", "nvidia". */
   vendor?: string;
   ffmpeg?: unknown;
+  reason?: string;
+  testing?: boolean;
   error?: string;
   notice?: string;
   noticeInformational?: boolean;
@@ -103,11 +157,14 @@ export function useHardwareStatus(enabled = true): AsyncState<Hardware | null> {
     },
     [enabled],
   );
+  const fastPoll =
+    !hw.error &&
+    (Boolean(hw.data?.testing) || Boolean(hw.data?.hardwareVerdicts?.some((v) => v.testing)));
   useInterval(
     () => {
       if (!hw.loading) void hw.reload();
     },
-    enabled ? 5000 : null,
+    enabled ? (fastPoll ? 500 : 5000) : null,
   );
   return hw;
 }
@@ -116,7 +173,7 @@ function BrandMark({ src, color }: { src: string; color: string }) {
   return (
     <span
       aria-hidden
-      className="block size-8 bg-current"
+      className="block size-5 bg-current"
       style={{
         color,
         maskImage: `url("${src}")`,
@@ -135,7 +192,7 @@ function BrandMark({ src, color }: { src: string; color: string }) {
 // VA-API runs on Intel and AMD alike; the server reads the GPU's PCI vendor.
 function vendorMark(name: string | undefined, vendor?: string): ReactNode {
   if (name === "vaapi" && vendor === "intel") return <BrandMark src={intel} color="#0071C5" />;
-  if (name === "vaapi" && vendor !== "amd") return <Cpu size={22} aria-hidden />;
+  if (name === "vaapi" && vendor !== "amd") return <Cpu size={18} aria-hidden />;
   switch (name) {
     case "nvenc":
       return <BrandMark src={nvidia} color="#76B900" />;
@@ -146,39 +203,24 @@ function vendorMark(name: string | undefined, vendor?: string): ReactNode {
     case "videotoolbox":
       return <BrandMark src={apple} color="currentColor" />;
     default:
-      return <Cpu size={22} aria-hidden />;
+      return <Cpu size={18} aria-hidden />;
   }
 }
 
-function vendorCopy(name: string | undefined, vendor?: string): { title: string; detail: string } {
-  if (name === "vaapi" && vendor !== "amd")
-    return {
-      title: vendor === "intel" ? t("Intel VA-API") : t("VA-API"),
-      detail: t("This computer converts video through VA-API."),
-    };
+function vendorLabel(name: string | undefined, vendor?: string): string {
   switch (name) {
     case "videotoolbox":
-      return {
-        title: t("Apple VideoToolbox"),
-        detail: t("This Mac converts video in hardware."),
-      };
+      return t("Apple VideoToolbox");
     case "nvenc":
-      return {
-        title: t("NVIDIA NVENC"),
-        detail: t("This computer's NVIDIA card converts video."),
-      };
+      return t("NVIDIA NVENC");
     case "qsv":
-      return {
-        title: t("Intel Quick Sync"),
-        detail: t("This computer's Intel graphics convert video."),
-      };
+      return t("Intel Quick Sync");
     case "vaapi":
-      return {
-        title: t("AMD VA-API"),
-        detail: t("This computer converts video through VA-API."),
-      };
+      if (vendor === "amd") return t("AMD VA-API");
+      if (vendor === "intel") return t("Intel VA-API");
+      return t("VA-API");
     default:
-      return { title: t("Software only"), detail: t("Transcoding uses the CPU.") };
+      return t("Software only");
   }
 }
 
@@ -202,6 +244,151 @@ function toneMapName(path: string): string {
     default:
       return path;
   }
+}
+
+function HardwareField({
+  label,
+  icon,
+  children,
+}: {
+  label: string;
+  icon?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className={icon ? "relative min-w-0 ps-[2.625rem]" : "min-w-0"}>
+      <dt className="text-xs text-fg-muted">
+        {icon ? (
+          <span className="absolute inset-s-0 top-1/2 grid size-8 -translate-y-1/2 place-items-center rounded-lg bg-bg-subtle text-fg">
+            {icon}
+          </span>
+        ) : null}
+        {label}
+      </dt>
+      <dd className="mt-0.5 break-words text-sm font-medium text-fg">{children}</dd>
+    </div>
+  );
+}
+
+function HardwareRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-t border-border-subtle py-2.5">
+      <dt className="w-28 shrink-0 text-sm font-medium text-fg">{label}</dt>
+      <dd className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm text-fg-muted">
+        {children}
+      </dd>
+    </div>
+  );
+}
+
+function ToneMapping({ data }: { data: Hardware }) {
+  const paths = [...new Set((data.toneMap ?? []).map(toneMapName))];
+  const decision = data.toneMapDecision;
+  const speedFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+  const methods = [
+    { route: "cpu", label: t("Software"), speed: decision?.cpu, otherSpeed: decision?.gpu },
+    {
+      route: "gpu",
+      label: t("Hardware tone mapping"),
+      speed: decision?.gpu,
+      otherSpeed: decision?.cpu,
+    },
+  ];
+
+  return (
+    <HardwareRow label={t("HDR → SDR")}>
+      {decision ? (
+        <>
+          {decision.cpu || decision.gpu ? (
+            <span className="tabular-nums">{t("{height}p", { height: decision.output })}</span>
+          ) : null}
+          {methods.map(({ route, label, speed, otherSpeed }) => {
+            const selected = decision.route === route;
+            if (!speed && !selected && !(route === "gpu" && data.hardwareToneMap)) return null;
+            const faster =
+              speed && otherSpeed && Math.round(speed * 100) > Math.round(otherSpeed * 100);
+            return (
+              <Badge
+                key={route}
+                variant={selected ? "success" : "secondary"}
+                className="whitespace-normal"
+              >
+                {label}
+                {speed ? <span className="tabular-nums">{speedFormat.format(speed)}×</span> : null}
+                {selected ? <span>· {t("In use")}</span> : null}
+                {faster ? <span>· {t("Measured faster")}</span> : null}
+              </Badge>
+            );
+          })}
+          {decision.route === "unavailable" ? <span>{t("Unavailable")}</span> : null}
+        </>
+      ) : paths.length ? (
+        <>
+          <span>{paths.join(" · ")}</span>
+          {data.hardwareToneMap ? (
+            <Badge variant="secondary">{t("Hardware tone mapping")}</Badge>
+          ) : null}
+        </>
+      ) : (
+        <span>{t("No HDR conversion on this computer.")}</span>
+      )}
+      {data.hardwareToneMap === false && data.hwaccel?.name && data.hwaccel.name !== "none" ? (
+        <span>{t("Hardware HDR tone mapping is unavailable on this device.")}</span>
+      ) : null}
+    </HardwareRow>
+  );
+}
+
+function CapabilityTests({ verdicts }: { verdicts: NonNullable<Hardware["hardwareVerdicts"]> }) {
+  return (
+    <div className="border-t border-border-subtle pt-2.5">
+      <Disclosure label={t("Capability tests")} flush>
+        <table className="w-full table-fixed text-start text-xs">
+          <thead className="text-fg-muted">
+            <tr>
+              <th scope="col" className="w-1/3 pb-2 pe-2 text-start font-medium">
+                {t("Test")}
+              </th>
+              <th scope="col" className="pb-2 pe-2 text-start font-medium">
+                {t("Format")}
+              </th>
+              <th scope="col" className="w-1/4 pb-2 text-start font-medium">
+                {t("Result")}
+              </th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border-subtle border-t border-border-subtle">
+            {verdicts.map((verdict, i) => (
+              <tr key={i} className="align-top">
+                <td className="py-2 pe-2">
+                  {verdict.operation === "decode"
+                    ? t("Hardware decoding")
+                    : t("Hardware tone mapping")}
+                </td>
+                <td className="wrap-anywhere py-2 pe-2">
+                  {[verdict.codec, verdict.profile, verdict.pixelFormat].filter(Boolean).join(" ")}
+                  {verdict.reason ? <p className="mt-0.5 text-fg-muted">{verdict.reason}</p> : null}
+                </td>
+                <td className="py-2">
+                  <span className="inline-flex items-baseline gap-1.5 wrap-anywhere">
+                    <StatusDot
+                      level={verdict.testing ? "warn" : verdict.supported ? "ok" : "off"}
+                      className="size-2"
+                    />
+                    {verdict.testing
+                      ? t("Checking…")
+                      : verdict.supported
+                        ? t("Available")
+                        : t("Unavailable")}
+                  </span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Disclosure>
+    </div>
+  );
 }
 
 /** Detected transcoding hardware: the graphics vendor, codecs, and HDR paths. */
@@ -228,28 +415,22 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
   const none = !accel?.name || accel.name === "none";
   const ffmpeg = typeof data?.ffmpeg === "string" ? data.ffmpeg : "";
   const codecs = encodeCodecs(encoders);
-  const toneMap = data?.toneMap ?? [];
-  const toneMapLabels = Array.from(new Set(toneMap.map(toneMapName)));
-  const toneDecision = data?.toneMapDecision;
-  const toneRoute =
-    toneDecision?.route === "cpu"
-      ? t("Software")
-      : toneDecision?.route === "gpu"
-        ? t("Hardware tone mapping")
-        : t("Unavailable");
-  const formatSpeed = (speed: number) =>
-    `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(speed)}×`;
-
-  const colour = data?.colour ?? [];
   const vendor = typeof data?.vendor === "string" ? data.vendor : undefined;
-  const copy = vendorCopy(none ? "none" : accel?.name, vendor);
+  const busy = Boolean(
+    retesting || data?.testing || data?.hardwareVerdicts?.some((verdict) => verdict.testing),
+  );
 
   return (
     <Section
       title={t("Transcoding hardware")}
-      description={t(
-        "What this machine can use to convert video for devices that can't play it directly.",
-      )}
+
+      actions={
+        data && !data.error ? (
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => void retest()}>
+            {busy ? t("Checking…") : t("Re-test")}
+          </Button>
+        ) : undefined
+      }
     >
       {hw.error && !data ? (
         <ErrorPanel error={hw.error} onRetry={() => void hw.reload()} />
@@ -260,162 +441,64 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
           {data.error}
         </p>
       ) : (
-        <div className="space-y-4">
-          <div className="flex items-center gap-4">
-            <span className="grid size-14 shrink-0 place-items-center rounded-2xl bg-bg-subtle text-fg">
-              {vendorMark(none ? undefined : accel?.name, vendor)}
-            </span>
-            <div className="min-w-0">
-              <p className="text-base font-semibold text-fg">{copy.title}</p>
-              <p className="text-sm text-fg-muted">{copy.detail}</p>
-              <p className="mt-1 text-xs text-fg-muted">
-                {[
-                  accel?.device ? t("Device {device}", { device: accel.device }) : "",
-                  ffmpeg ? t("FFmpeg {version}", { version: ffmpeg }) : "",
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </p>
-            </div>
-          </div>
-          {typeof data.videoEncoderLimit === "number" ? (
-            <p className="text-sm text-fg-muted">
-              {data.videoEncoderLimit > 0
-                ? t("This server can convert up to {count} video streams at once.", {
-                    count: data.videoEncoderLimit,
-                  })
-                : t("This server has no set limit on simultaneous video conversions.")}
+        <div>
+          {retestFailed ? (
+            <p role="alert" className="mb-2 text-sm text-danger">
+              {t("Hardware test could not start.")}
             </p>
           ) : null}
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="rounded-lg border border-border bg-bg-subtle p-3">
-              <p className="text-xs font-medium text-fg-muted">{t("Encodes")}</p>
-              <div className="mt-2 flex flex-wrap gap-1.5" aria-label={t("Hardware encoders")}>
-                {codecs.length ? (
-                  codecs.map((codec) => (
-                    <Badge key={codec} variant="secondary">
-                      {codecLabel(codec)}
-                    </Badge>
-                  ))
-                ) : (
-                  <span className="text-sm text-fg-muted">
-                    {t("No hardware encoders detected")}
-                  </span>
-                )}
-              </div>
-            </div>
-            <div className="rounded-lg border border-border bg-bg-subtle p-3">
-              <p className="text-xs font-medium text-fg-muted">{t("HDR")}</p>
-              <div className="mt-2 flex flex-wrap gap-1.5" aria-label={t("HDR")}>
-                {toneMap.length ? (
-                  <>
-                    <Badge variant="secondary">{t("HDR10")}</Badge>
-                    {data.hardwareToneMap === true ? (
-                      <Badge variant="secondary">{t("Hardware tone mapping")}</Badge>
-                    ) : null}
-                  </>
-                ) : (
-                  <span className="text-sm text-fg-muted">
-                    {t("No HDR conversion on this computer.")}
-                  </span>
-                )}
-              </div>
-              {toneDecision || toneMapLabels.length ? (
-                <p className="mt-2 text-xs text-fg-muted">
-                  {t("HDR to SDR uses {paths}.", {
-                    paths: toneDecision ? toneRoute : toneMapLabels.join(", "),
-                  })}
-                </p>
-              ) : null}
-              {toneDecision && (toneDecision.cpu || toneDecision.gpu) ? (
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  <Badge variant="secondary">
-                    {t("{height}p", { height: toneDecision.output })}
+          <dl className="flex flex-wrap items-center gap-x-8 gap-y-2 pb-3">
+            <HardwareField label={t("Video conversion")} icon={vendorMark(accel?.name, vendor)}>
+              {vendorLabel(accel?.name, vendor)}
+            </HardwareField>
+            {accel?.device ? (
+              <HardwareField label={t("Device")}>{accel.device}</HardwareField>
+            ) : null}
+            {ffmpeg ? <HardwareField label={t("FFmpeg")}>{ffmpeg}</HardwareField> : null}
+            {typeof data.videoEncoderLimit === "number" ? (
+              <HardwareField label={t("Streams at once")}>
+                {data.videoEncoderLimit > 0
+                  ? new Intl.NumberFormat().format(data.videoEncoderLimit)
+                  : t("No limit")}
+              </HardwareField>
+            ) : null}
+          </dl>
+          {none && data.reason ? (
+            <p className="pb-2 text-sm text-fg-muted">{hardwareReasonText(data.reason)}</p>
+          ) : null}
+          <dl>
+            <HardwareRow label={t("Encodes")}>
+              {codecs.length ? (
+                codecs.map((codec) => (
+                  <Badge key={codec} variant="secondary">
+                    {codecLabel(codec)}
                   </Badge>
-                  {toneDecision.cpu ? (
-                    <Badge variant="secondary">
-                      {t("Software")} {formatSpeed(toneDecision.cpu)}
-                    </Badge>
-                  ) : null}
-                  {toneDecision.gpu ? (
-                    <Badge variant="secondary">
-                      {t("Hardware tone mapping")} {formatSpeed(toneDecision.gpu)}
-                    </Badge>
-                  ) : null}
-                </div>
-              ) : null}
-              {data.hardwareToneMap === false && !none ? (
-                <p className="mt-1 text-xs text-fg-muted">
-                  {t("Hardware HDR tone mapping is unavailable on this device.")}
-                </p>
-              ) : null}
-              {colour.length ? (
-                <p className="mt-1 text-xs text-fg-muted">{t("Colour conversion is available.")}</p>
-              ) : null}
-            </div>
-          </div>
+                ))
+              ) : (
+                <span>{t("No hardware encoders detected")}</span>
+              )}
+              {data.toneMap?.length ? <Badge variant="secondary">{t("HDR10")}</Badge> : null}
+            </HardwareRow>
+            <ToneMapping data={data} />
+          </dl>
           {data.hardwareVerdicts?.length ? (
-            <div className="space-y-2 rounded-lg border border-border bg-bg-subtle p-3">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-sm font-medium">{t("Hardware capability tests")}</p>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={retesting || data.hardwareVerdicts.some((verdict) => verdict.testing)}
-                  onClick={() => void retest()}
-                >
-                  {t("Re-test")}
-                </Button>
-              </div>
-              {retestFailed ? (
-                <p role="alert" className="text-sm text-danger">
-                  {t("Hardware test could not start.")}
-                </p>
-              ) : null}
-              <ul className="space-y-2 text-xs">
-                {data.hardwareVerdicts.map((verdict, i) => (
-                  <li key={i}>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span>
-                        {verdict.operation === "decode"
-                          ? t("Hardware decoding")
-                          : t("Hardware tone mapping")}
-                        {" · "}
-                        {[verdict.codec, verdict.profile, verdict.pixelFormat]
-                          .filter(Boolean)
-                          .join(" ")}
-                      </span>
-                      <Badge variant="secondary">
-                        {verdict.testing
-                          ? t("Checking…")
-                          : verdict.supported
-                            ? t("Available")
-                            : t("Unavailable")}
-                      </Badge>
-                    </div>
-                    {verdict.reason ? (
-                      <p className="mt-1 break-words text-fg-muted">{verdict.reason}</p>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </div>
+            <CapabilityTests verdicts={data.hardwareVerdicts} />
           ) : null}
           {data.filtersProbed === false && !data.notice && !data.playbackError ? (
-            <p className="text-sm text-fg-muted">{t("Optional filters were not read.")}</p>
+            <p className="mt-2 text-sm text-fg-muted">{t("Optional filters were not read.")}</p>
           ) : null}
           {data.playbackError || data.notice ? (
             data.noticeInformational && !data.playbackError ? (
-              <p className="text-sm text-fg-muted">{data.notice}</p>
+              <p className="mt-2 text-sm text-fg-muted">{data.notice}</p>
             ) : (
-              <p role="alert" className="text-sm text-danger">
+              <p role="alert" className="mt-2 text-sm text-danger">
                 {data.playbackError || data.notice}
               </p>
             )
           ) : null}
           {data.enhancement && canUseRtxVideo(data) ? (
             <div
-              className="rounded-lg border border-border p-3"
+              className="mt-2 border-t border-border-subtle pt-2.5"
               aria-label={t("Server enhancement status")}
             >
               <p className="text-sm font-medium text-fg">

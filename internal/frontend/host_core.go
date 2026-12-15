@@ -13,6 +13,7 @@ import (
 // Host service ports.
 type Auth = core.Auth
 type ExactVariantPlayback = core.ExactVariantPlayback
+type CachedVariantPlayback = core.CachedVariantPlayback
 type Catalog = core.Catalog
 type Collections = core.Collections
 type OwnedCollectionLister = core.OwnedCollectionLister
@@ -22,6 +23,12 @@ type HomeCollectionSource = core.HomeCollectionSource
 type HubItemSource = core.HubItemSource
 type ImpressionSink = core.ImpressionSink
 type NeutralHomeLayoutSource = core.NeutralHomeLayoutSource
+
+// PlaybackFailureReporter records a terminal refusal before there is a session.
+type PlaybackFailureReporter interface {
+	ReportPlaybackFailure(context.Context, *User, RatingKey, *Title, ClientCaps, error)
+}
+
 type PlaybackAttemptRecorder = core.PlaybackAttemptRecorder
 type Playback = core.Playback
 type PlaybackPrepareWithin = core.PlaybackPrepareWithin
@@ -93,28 +100,30 @@ const (
 
 // Domain errors, shared by identity for errors.Is checks.
 var (
-	ErrArchiveUnstreamable = core.ErrArchiveUnstreamable
-	ErrArticleCorrupt      = core.ErrArticleCorrupt
-	ErrArticleMissing      = core.ErrArticleMissing
-	ErrBudgetExhausted     = core.ErrBudgetExhausted
-	ErrDebridAuth          = core.ErrDebridAuth
-	ErrDownloadLimit       = core.ErrDownloadLimit
-	ErrDownloadPaused      = core.ErrDownloadPaused
-	ErrDownloadQueued      = core.ErrDownloadQueued
-	ErrDownloadRefused     = core.ErrDownloadRefused
-	ErrNoSources           = core.ErrNoSources
-	ErrNoTorrentSources    = core.ErrNoTorrentSources
-	ErrNotCached           = core.ErrNotCached
-	ErrPolicyUnconfirmed   = core.ErrPolicyUnconfirmed
-	ErrPrepareSlow         = core.ErrPrepareSlow
-	ErrPreparing           = core.ErrPreparing
-	ErrVersionUnavailable  = core.ErrVersionUnavailable
-	ErrJobsBusy            = core.ErrJobsBusy
-	ErrReleaseRejected     = core.ErrReleaseRejected
-	ErrSourceUnavailable   = core.ErrSourceUnavailable
-	ErrSourceChanged       = core.ErrSourceChanged
-	ErrSeekUnavailable     = core.ErrSeekUnavailable
-	ErrUnreleased          = core.ErrUnreleased
+	ErrArchiveUnstreamable    = core.ErrArchiveUnstreamable
+	ErrArticleCorrupt         = core.ErrArticleCorrupt
+	ErrArticleMissing         = core.ErrArticleMissing
+	ErrBudgetExhausted        = core.ErrBudgetExhausted
+	ErrDebridAuth             = core.ErrDebridAuth
+	ErrDownloadLimit          = core.ErrDownloadLimit
+	ErrDownloadPaused         = core.ErrDownloadPaused
+	ErrDownloadQueued         = core.ErrDownloadQueued
+	ErrDownloadRefused        = core.ErrDownloadRefused
+	ErrNoSources              = core.ErrNoSources
+	ErrNoTorrentSources       = core.ErrNoTorrentSources
+	ErrNotCached              = core.ErrNotCached
+	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
+	ErrPrepareSlow            = core.ErrPrepareSlow
+	ErrPreparing              = core.ErrPreparing
+	ErrVersionUnavailable     = core.ErrVersionUnavailable
+	ErrJobsBusy               = core.ErrJobsBusy
+	ErrReleaseIdentity        = core.ErrReleaseIdentity
+	ErrKindCandidatesRejected = core.ErrKindCandidatesRejected
+	ErrReleaseRejected        = core.ErrReleaseRejected
+	ErrSourceUnavailable      = core.ErrSourceUnavailable
+	ErrSourceChanged          = core.ErrSourceChanged
+	ErrSeekUnavailable        = core.ErrSeekUnavailable
+	ErrUnreleased             = core.ErrUnreleased
 )
 
 // DownloadQueuedError wraps ErrDownloadQueued with optional provider queue context.
@@ -147,6 +156,10 @@ func FilterOutSurroundAudio(codecs []string) []string {
 	return core.FilterOutSurroundAudio(codecs)
 }
 
+func IsEAC3(codec string) bool {
+	return core.IsEAC3(codec)
+}
+
 // NewHubContext derives the request context for a hubs call.
 func NewHubContext(now time.Time, product, platform, device string) HubContext {
 	return core.NewHubContext(now, product, platform, device)
@@ -154,6 +167,26 @@ func NewHubContext(now time.Time, product, platform, device string) HubContext {
 
 // SectionView restricts a Home hub to one library section's media type.
 func SectionView(h Hub, t MediaType) (Hub, bool) { return core.SectionView(h, t) }
+
+// WithLibraryVisibilityScope carries a section filter through visibility checks.
+func WithLibraryVisibilityScope(ctx context.Context, f Filter) context.Context {
+	return core.WithLibraryVisibilityScope(ctx, f)
+}
+
+// LibraryVisibilityScope returns the section filter carried by ctx.
+func LibraryVisibilityScope(ctx context.Context) (Filter, bool) {
+	return core.LibraryVisibilityScope(ctx)
+}
+
+// IsArrCatalogueSource reports whether id names a synced Arr library source.
+func IsArrCatalogueSource(id string) bool {
+	return core.IsArrCatalogueSource(id)
+}
+
+// IsLocalCatalogueSource reports whether id names a Local folders library source.
+func IsLocalCatalogueSource(id string) bool {
+	return core.IsLocalCatalogueSource(id)
+}
 
 // WithBrowseScope identifies a tokenless client's browse scope.
 func WithBrowseScope(ctx context.Context, scope string) context.Context {
@@ -245,6 +278,10 @@ func MeasureWait(ctx context.Context, phase string) func() {
 	return core.MeasureWait(ctx, phase)
 }
 
+func WithDetailEnrichment(ctx context.Context) (context.Context, context.CancelFunc) {
+	return core.WithDetailEnrichment(ctx)
+}
+
 // WithoutLocalResponse clears LocalResponse on ctx while preserving deadlines,
 // cancellation and other request values.
 func WithoutLocalResponse(ctx context.Context) context.Context {
@@ -257,6 +294,9 @@ func IsAutoVersionSelector(selector string) bool {
 	return core.IsAutoVersionSelector(selector)
 }
 
+// MoreVersionsSelector identifies the on-demand streaming choice.
+const MoreVersionsSelector = core.MoreVersionsSelector
+
 // VersionSlotLanguage returns the audio language a per-language
 // version slot was offered for, or "" for any other version.
 func VersionSlotLanguage(selector string) string {
@@ -264,6 +304,8 @@ func VersionSlotLanguage(selector string) string {
 }
 
 var WithVersionOffer = core.WithVersionOffer
+var RetryVersionCopy = core.RetryVersionCopy
+var WithExactReleaseChoice = core.WithExactReleaseChoice
 var WithVersionVariantOffer = core.WithVersionVariantOffer
 var ExactVersionRelease = core.ExactVersionRelease
 
@@ -289,12 +331,27 @@ func WithPlaybackProbe(ctx context.Context) context.Context { return core.WithPl
 
 func IsPlaybackProbe(ctx context.Context) bool { return core.IsPlaybackProbe(ctx) }
 
+// WithPlaybackRequestTrace attaches a credential-free request description.
+func WithPlaybackRequestTrace(ctx context.Context, trace string) context.Context {
+	return core.WithPlaybackRequestTrace(ctx, trace)
+}
+
+func PlaybackRequestTrace(ctx context.Context) string { return core.PlaybackRequestTrace(ctx) }
+
 // WithPlaybackDelivery marks a media fetch for attempt accounting.
 func WithPlaybackDelivery(ctx context.Context) context.Context { return core.WithPlaybackDelivery(ctx) }
 
 // WithExplicitPlay marks ctx as a viewer pressing Play (core.ExplicitPlay).
 func WithExplicitPlay(ctx context.Context) context.Context {
 	return core.WithExplicitPlay(ctx)
+}
+
+// ClientQualityCap is the quality ceiling a client declared (core.ClientQualityCap).
+type ClientQualityCap = core.ClientQualityCap
+
+// WithClientQualityCap records the client's declared quality ceiling on ctx.
+func WithClientQualityCap(ctx context.Context, c ClientQualityCap) context.Context {
+	return core.WithClientQualityCap(ctx, c)
 }
 
 // ExplicitPlay reports whether ctx is a viewer's explicit Play.
@@ -343,4 +400,20 @@ func WithCompleteEpisodeList(ctx context.Context, show RatingKey) context.Contex
 
 func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
 	return core.CompleteEpisodeList(ctx, show)
+}
+
+// IsFireTV reports whether a product or device identifies Amazon Fire TV.
+func IsFireTV(product, device string) bool { return core.IsFireTV(product, device) }
+
+type DownloadBooking = core.DownloadBooking
+
+type DownloadSizeMode = core.DownloadSizeMode
+
+const (
+	DownloadSourceSize = core.DownloadSourceSize
+	DownloadOutputSize = core.DownloadOutputSize
+)
+
+func EstimateDownloadBytes(info MediaInfo, mode DownloadSizeMode, outputKbps int) int64 {
+	return core.EstimateDownloadBytes(info, mode, outputKbps)
 }

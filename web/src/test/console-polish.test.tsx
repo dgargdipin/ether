@@ -87,13 +87,38 @@ describe("Console labels, search, surface display and stream coalescing", () => 
         showRating={false}
       />,
     );
-    expect(screen.getByText(/Drawn by Sports in Vela\./)).toBeInTheDocument();
+    expect(screen.getByText(/Drawn by Sports in Vela/)).toBeInTheDocument();
     expect(screen.queryByText(/org\.ether\.sports/)).toBeNull();
+  });
+
+  it("mounts a fresh AppKit reveal shell across Libraries → Collections → Home Screens", async () => {
+    renderApp("/libraries");
+    const librariesHeading = await screen.findByRole("heading", { level: 1, name: "Libraries" });
+    const librariesReveal = librariesHeading.closest(".reveal");
+    expect(librariesReveal).not.toBeNull();
+
+    fireEvent.click(screen.getAllByRole("link", { name: "Collections" })[0]!);
+    const collectionsHeading = await screen.findByRole("heading", {
+      level: 1,
+      name: "Collections",
+    });
+    const collectionsReveal = collectionsHeading.closest(".reveal");
+    expect(collectionsReveal).not.toBeNull();
+    expect(collectionsReveal).not.toBe(librariesReveal);
+
+    fireEvent.click(screen.getByRole("link", { name: "Home Screens" }));
+    const homeScreensHeading = await screen.findByRole("heading", {
+      level: 1,
+      name: "Home Screens",
+    });
+    const homeScreensReveal = homeScreensHeading.closest(".reveal");
+    expect(homeScreensReveal).not.toBeNull();
+    expect(homeScreensReveal).not.toBe(collectionsReveal);
   });
 
   it("coalesces bursts of sessions.changed stream events into one sessions reload (m10)", async () => {
     const { fake } = renderApp("/");
-    await screen.findByRole("button", { name: "Server health: All healthy" });
+    await screen.findByRole("link", { name: "Server health: All healthy" });
     await settleUi(() => {
       expect(calls(fake, "GET", "/status/sessions").length).toBeGreaterThanOrEqual(1);
     });

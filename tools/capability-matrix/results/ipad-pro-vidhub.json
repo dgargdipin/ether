@@ -1,0 +1,15 @@
+{
+  "device": {
+    "id": "ipad-pro",
+    "model": "iPad13,8",
+    "os": "iPadOS 27.2.1"
+  },
+  "app": {
+    "name": "VidHub"
+  },
+  "state": "installation_blocked",
+  "observations": [],
+  "evidence": [
+    "The App Store offered VidHub as a free download. Selecting Install opened a password prompt for the existing Apple account. No installation or purchase occurred."
+  ]
+}

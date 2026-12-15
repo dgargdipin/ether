@@ -8,6 +8,20 @@ import (
 	"strings"
 )
 
+// SkippedRequest describes a request that was selected and left offline.
+type SkippedRequest struct {
+	Client   string `json:"client"`
+	Format   string `json:"format"`
+	Endpoint string `json:"endpoint"`
+	Reason   string `json:"reason"`
+}
+
+func writeSkipped(w io.Writer, skipped []SkippedRequest) {
+	for _, request := range skipped {
+		fmt.Fprintf(w, "Skipped %s %s %s (%s)\n", request.Client, request.Format, request.Endpoint, request.Reason)
+	}
+}
+
 // PathSummary is one schema difference aggregated across the clients that
 // showed it.
 type PathSummary struct {
@@ -36,10 +50,12 @@ type EndpointSummary struct {
 
 // Blocking counts the endpoint's blocking path differences.
 func (e EndpointSummary) Blocking() int {
-	n := len(e.Missing) + len(e.Extra) + len(e.Type) + len(e.Other)
-	for _, p := range e.Value {
-		if p.Blocking {
-			n++
+	n := 0
+	for _, group := range [][]PathSummary{e.Missing, e.Extra, e.Type, e.Value, e.Other} {
+		for _, p := range group {
+			if p.Blocking {
+				n++
+			}
 		}
 	}
 	return n
@@ -128,6 +144,7 @@ func str(v any) string {
 // elements and the type mismatches (and, with values, the informational
 // value differences), followed by a count table.
 func WriteSummary(w io.Writer, r Report, values bool) {
+	writeSkipped(w, r.Skipped)
 	sums := Summarize(r)
 	for _, d := range r.ReferenceDefects {
 		fmt.Fprintf(w, "REFERENCE DEFECT: %s (%s): %s\n", d.ID, d.Observed, d.Detail)
@@ -220,6 +237,7 @@ func clientList(cs []string) string {
 // WriteText prints every difference grouped by request (client, format,
 // endpoint).
 func WriteText(w io.Writer, r Report, values bool) {
+	writeSkipped(w, r.Skipped)
 	for _, d := range r.ReferenceDefects {
 		fmt.Fprintf(w, "REFERENCE DEFECT: %s (%s): %s\n", d.ID, d.Observed, d.Detail)
 	}
@@ -240,6 +258,9 @@ func WriteText(w io.Writer, r Report, values bool) {
 		groups[k] = append(groups[k], d)
 	}
 	if len(keys) == 0 {
+		if len(r.Skipped) > 0 && len(r.Endpoints) == 0 {
+			return
+		}
 		fmt.Fprintln(w, "No errors or structural differences.")
 		return
 	}

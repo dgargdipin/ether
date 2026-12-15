@@ -517,7 +517,9 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 	mc := &model.MediaContainer{Identifier: "com.plexapp.system.accounts"}
 	for _, u := range users {
-		mc.Account = append(mc.Account, s.modelAccount(r.Context(), u))
+		account := s.modelAccount(r.Context(), u)
+		account.Thumb = s.accountAvatarURL(r, &u)
+		mc.Account = append(mc.Account, account)
 	}
 	mc.Size = len(mc.Account)
 	s.write(w, r, mc)
@@ -535,10 +537,14 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
+	account := s.modelAccount(r.Context(), entry.user)
+	if _, active := dir.byLocal[entry.user.ID]; active {
+		account.Thumb = s.accountAvatarURL(r, &entry.user)
+	}
 	s.write(w, r, &model.MediaContainer{
 		Size:       1,
 		Identifier: "com.plexapp.system.accounts",
-		Account:    []model.Account{s.modelAccount(r.Context(), entry.user)},
+		Account:    []model.Account{account},
 	})
 }
 

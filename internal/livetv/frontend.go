@@ -193,6 +193,11 @@ func (h liveTVHost) Channels(ctx context.Context, v *core.Viewer) ([]frontend.Li
 			Groups:      idx.memberships(c.SourceID, c.Group, c.ID),
 		}
 	}
+	if app := core.LiveApp(ctx); app == "m3u" || app == "xtream" {
+		if err := h.s.OrderIPTVChannels(contextWithOwnerGroupIndex(ctx, idx), out, cs); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
 }
 

@@ -68,7 +68,7 @@ func TestOptimisticPlayUsesArrivedSourcesWithoutWaitingForTheFleet(t *testing.T)
 	s := New(nil, nil, nil, cfg, Options{})
 	t.Cleanup(func() { _ = s.Close() })
 	title := matrixTitle()
-	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title}, searchRequestFor(title), core.QualityProfile{}, "")
+	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title}, searchRequestFor(title), core.QualityProfile{}, "", false)
 	t.Cleanup(prep.close)
 	source := rel("fast", "The.Signal.1999.1080p.BluRay.x264-GROUP", 6000)
 	prep.arrived([]core.Release{source})
@@ -87,7 +87,7 @@ func TestEarlyPlayWaitsForRequestedRelease(t *testing.T) {
 	s := New(nil, nil, nil, cfg, Options{})
 	t.Cleanup(func() { _ = s.Close() })
 	title := matrixTitle()
-	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title, Prefer: "picked"}, searchRequestFor(title), core.QualityProfile{}, "")
+	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title, Prefer: "picked"}, searchRequestFor(title), core.QualityProfile{}, "", false)
 	t.Cleanup(prep.close)
 	prep.arrived([]core.Release{rel("other", "The.Signal.1999.1080p.BluRay.x264-ONE", 6000)})
 	prep.first = time.Now().Add(-playStartDeadline)
@@ -119,8 +119,8 @@ func TestPlayableCandidateDoesNotWaitForSlowIndexer(t *testing.T) {
 	if err != nil || result.Release.ID != "fast" {
 		t.Fatalf("live selection: %v %v", result, err)
 	}
-	if len(s.searchCache) != 0 {
-		t.Fatal("partial fleet answer cached as complete")
+	if entry, ok := s.searchEntryFor(searchRequestFor(matrixTitle())); !ok || !entry.incomplete {
+		t.Fatal("partial fleet answer was not cached as incomplete")
 	}
 	if idx.joined.Load() {
 		t.Fatal("early start cancelled the remaining indexer search")
@@ -140,7 +140,9 @@ func TestPlayableCandidateDoesNotWaitForSlowIndexer(t *testing.T) {
 func TestHealthyPlaybackPreferenceDoesNotWaitForSlowIndexer(t *testing.T) {
 	preferred := rel("preferred", "The.Signal.1999.1080p.BluRay.x264-GROUP", 6000)
 	other := rel("other", "The.Signal.1999.720p.BluRay.x264-OTHER", 4000)
-	for _, scenario := range []string{"release", "shown version"} {
+	// "picked" is a version the viewer chose (PreferredOnly): Play must not
+	// wait for every indexer once the picked release has arrived healthy.
+	for _, scenario := range []string{"release", "shown version", "picked"} {
 		t.Run(scenario, func(t *testing.T) {
 			cfg := testCfg()
 			cfg.Resolver.AlternativesPerResolution = true
@@ -149,10 +151,13 @@ func TestHealthyPlaybackPreferenceDoesNotWaitForSlowIndexer(t *testing.T) {
 			t.Cleanup(func() { _ = s.Close() })
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), Prefer: preferred.ID}
+			req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), Prefer: preferred.ID, PreferredOnly: scenario == "picked"}
 			if scenario == "shown version" {
 				req.Prefer = (versionSlot{Kind: "tier", Height: 1080}).id()
 				ctx = core.WithPlaybackVersionOffer(ctx, req.Prefer, core.VersionOffer{Release: preferred})
+			}
+			if scenario == "picked" {
+				ctx = core.WithExplicitPlay(ctx)
 			}
 			result, err := s.Resolve(ctx, req)
 			if err != nil || !result.MatchesVersion(req.Prefer) || result.Release.ID != preferred.ID {
@@ -179,7 +184,7 @@ func TestColdSameQualityVersionStartsBeforeSlowIndexer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 2*time.Second)
 	defer cancel()
 	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps(), Prefer: (versionSlot{Kind: "alternative"}).id()}
-	prep := newSearchPreparation(ctx, s, req, searchRequestFor(req.Title), SelectProfile(cfg.Quality, req.Client, nil), "")
+	prep := newSearchPreparation(ctx, s, req, searchRequestFor(req.Title), SelectProfile(cfg.Quality, req.Client, nil), "", false)
 	lower := []core.Release{
 		rel(auto.ID, "The.Signal.1999.1080p.BluRay.x264-FIRST", 6500),
 		rel(alternative.ID, "The.Signal.1999.1080p.BluRay.x264-SECOND", 6000),
@@ -197,6 +202,56 @@ func TestColdSameQualityVersionStartsBeforeSlowIndexer(t *testing.T) {
 	if idx.joined.Load() {
 		t.Fatal("early start canceled the remaining indexer search")
 	}
+}
+
+// A freshly found same-quality version is not known to be cached. Its health
+// check runs while the slow indexer is still searching, and Play starts once
+// it passes instead of waiting for the whole search.
+func TestFreshSameQualityVersionStartsBeforeSlowIndexer(t *testing.T) {
+	auto := rel("auto", "The.Signal.1999.2160p.BluRay.x265-FIRST", 20000)
+	alternative := rel("alternative", "The.Signal.1999.2160p.BluRay.x265-SECOND", 19000)
+	cfg := testCfg()
+	cfg.Quality.Default = "4K"
+	cfg.Resolver.SameQualityAlternatives = 1
+	idx := &slowTailIndexer{fakeIndexer: fakeIndexer{releases: []core.Release{auto, alternative}}}
+	s := New(idx, fakeHealth{}, nil, cfg, Options{})
+	t.Cleanup(func() { _ = s.Close() })
+
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 2*time.Second)
+	defer cancel()
+	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps(), Prefer: (versionSlot{Kind: "alternative"}).id(), PreferredOnly: true}
+	ctx = core.WithExplicitPlay(ctx)
+	result, err := s.Resolve(ctx, req)
+	if err != nil || !result.MatchesVersion(req.Prefer) || result.Release.Info.Height != 2160 {
+		t.Fatalf("fresh same-quality version selection: %+v %v", result, err)
+	}
+	if trace := s.Traces()[0]; len(trace.Discovery) != 1 || trace.Discovery[0].Path != "live-early" {
+		t.Fatalf("picked version waited for the slow indexer: %+v", trace.Discovery)
+	}
+	if idx.joined.Load() {
+		t.Fatal("early start canceled the remaining indexer search")
+	}
+}
+
+// An unhealthy fresh offer keeps the complete search.
+func TestUnhealthyFreshSlotOfferWaitsForSearch(t *testing.T) {
+	cfg := testCfg()
+	s := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{})
+	t.Cleanup(func() { _ = s.Close() })
+	p := &searchPreparation{ctx: t.Context(), svc: s, byID: map[string]*candidateCheck{}, byIdentity: map[string]*candidateCheck{}, identities: map[string]bool{}, releases: map[string]core.Release{}}
+	p.slotCheck = &candidateCheck{done: closedDone, result: validation{healthy: false}}
+	p.slotResults = []core.Release{rel("x", "The.Signal.1999.2160p.BluRay.x265-X", 1)}
+	if got := p.slotCheckedLocked(); got != nil || !p.slotGaveUp {
+		t.Fatalf("failed slot check handed off %v (gave up %v)", got, p.slotGaveUp)
+	}
+	// With its rechecks spent (TestSlotRecheckAfterFailedOffer covers a
+	// new offer before that), a slot that gave up is not checked again.
+	p.slotRechecks = maxSlotRechecks
+	p.slotOffer = func([]core.Release) (core.Release, bool) {
+		t.Fatal("checked again after giving up")
+		return core.Release{}, false
+	}
+	p.startSlotCheckLocked(p.all)
 }
 
 func (p *pipelinedIndexer) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
@@ -604,13 +659,13 @@ func TestBackgroundSearchCachesCompleteFleet(t *testing.T) {
 		if err != nil || got.Release.ID != "fast" {
 			t.Fatalf("early start: %+v %v", got, err)
 		}
-		if _, ok := s.peekSearchCache(searchCacheKey(searchRequestFor(matrixTitle()))); ok {
-			t.Fatal("partial fleet answer cached as complete")
+		if entry, ok := s.searchEntryFor(searchRequestFor(matrixTitle())); !ok || !entry.incomplete || len(entry.results) != 1 {
+			t.Fatalf("early cache: hit=%t incomplete=%t candidates=%d", ok, entry.incomplete, len(entry.results))
 		}
 		time.Sleep(2 * time.Second)
-		cached, ok := s.peekSearchCache(searchCacheKey(searchRequestFor(matrixTitle())))
-		if !ok || len(cached) != 2 {
-			t.Fatalf("background search did not cache the complete fleet: ok=%v n=%d", ok, len(cached))
+		entry, ok := s.searchEntryFor(searchRequestFor(matrixTitle()))
+		if !ok || entry.incomplete || len(entry.results) != 2 {
+			t.Fatalf("final cache: hit=%t incomplete=%t candidates=%d", ok, entry.incomplete, len(entry.results))
 		}
 	})
 }
@@ -752,5 +807,120 @@ func TestDebridAccountEstimateIsSoftAndPreservesStallEvidence(t *testing.T) {
 	bw, soft, reason = s.deliveryFitReason(r, core.ClientCaps{}, title)
 	if bw != -1 || soft != -1 || !strings.Contains(reason, "recent reads from this source") {
 		t.Fatalf("stall evidence: bandwidth=%d delivery=%d reason=%q", bw, soft, reason)
+	}
+}
+
+type fallbackTailIndexer struct {
+	fakeIndexer
+	later core.Release
+	grabs atomic.Int64
+}
+
+func (f *fallbackTailIndexer) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	f.searches.Add(1)
+	arrived(f.releases)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(playStartDeadline + 250*time.Millisecond):
+		// This tier is still in flight when foreground validation starts.
+	}
+	arrived([]core.Release{f.later})
+	return append(append([]core.Release(nil), f.releases...), f.later), nil
+}
+
+func (f *fallbackTailIndexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
+	f.grabs.Add(1)
+	return f.fakeIndexer.FetchNZB(ctx, r)
+}
+
+func TestAutoContinuesAfterFourEarlyCandidatesAreRuledOut(t *testing.T) {
+	for _, tc := range []struct {
+		name, selector string
+	}{
+		{name: "implicit Auto"},
+		{name: "Auto slot", selector: core.KindAutoVersionID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testCfg()
+				for i := range cfg.Quality.Profiles {
+					cfg.Quality.Profiles[i].Language = "English"
+					cfg.Quality.Profiles[i].AudioLanguageMode = core.AudioLanguageModeRequired
+				}
+				idx := &fallbackTailIndexer{
+					fakeIndexer: fakeIndexer{releases: []core.Release{
+						rel("french", "The.Signal.1999.French.1080p.WEB-DL.x264-ONE", 6000),
+						rel("german", "The.Signal.1999.German.1080p.WEB-DL.x264-TWO", 6000),
+						rel("namesake", "Other.Signal.1999.English.1080p.WEB-DL.x264-THREE", 6000),
+						rel("broken", "The.Signal.1999.English.1080p.WEB-DL.x264-FOUR", 6000),
+					}},
+					later: rel("healthy", "The.Signal.1999.English.1080p.WEB-DL.x264-FIVE", 6200),
+				}
+				var checks atomic.Int64
+				s := New(idx, fakeHealth{unhealthy: map[string]bool{"broken": true}, checks: &checks}, nil, cfg, Options{})
+				defer s.Close()
+				ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 10*time.Second)
+				defer cancel()
+				got, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), Prefer: tc.selector})
+				if err != nil || got.Release.ID != idx.later.ID {
+					t.Fatalf("Auto got %v, %v, want %s", got, err, idx.later.ID)
+				}
+				if searches, grabs, health := idx.searches.Load(), idx.grabs.Load(), checks.Load(); searches != 1 || grabs != 2 || health != 2 {
+					t.Fatalf("searches, grabs, health checks = %d, %d, %d, want 1, 2, 2", searches, grabs, health)
+				}
+				trace := s.Traces()[0]
+				if len(trace.Discovery) == 0 || trace.Discovery[0].Path != "live-early" || trace.Discovery[0].Count != 4 {
+					t.Fatalf("expected four early results: %+v", trace.Discovery)
+				}
+			})
+		})
+	}
+}
+
+type foregroundAdmissionIndexer struct {
+	fakeIndexer
+	tailAnswered   bool
+	foldersChecked bool
+}
+
+func (i *foregroundAdmissionIndexer) LocalFileReleases(context.Context, core.SearchRequest) ([]core.Release, bool) {
+	i.foldersChecked = true
+	return nil, true
+}
+
+func (i *foregroundAdmissionIndexer) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	arrived(i.releases)
+	select {
+	case <-time.After(rankedSourceGrace):
+		i.tailAnswered = true
+		return i.releases, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestForegroundAudioAdmissionKeepsDiscoveryRunning(t *testing.T) {
+	for _, protocol := range []core.Protocol{"jellyfin", "plex", "vela"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := rel("fast", "The.Signal.1999.1080p.BluRay.ENG.x264-GROUP", 6000)
+				idx := &foregroundAdmissionIndexer{fakeIndexer: fakeIndexer{releases: []core.Release{r}}}
+				cfg := testCfg()
+				svc := New(idx, fakeHealth{}, nil, cfg, Options{})
+				defer svc.Close()
+				ctx, _ := core.WithAudioSearch(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), nil)
+				caps := webCaps()
+				caps.Protocol = protocol
+				got, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: caps, User: &core.User{AudioLanguages: []string{"en"}}})
+				if err != nil || got.Release.ID != r.ID {
+					t.Fatalf("cold resolve = %+v, %v", got, err)
+				}
+				synctest.Wait()
+				if !idx.foldersChecked || idx.tailAnswered {
+					t.Fatalf("folder check=%t, unrelated source answered=%t", idx.foldersChecked, idx.tailAnswered)
+				}
+			})
+		})
 	}
 }

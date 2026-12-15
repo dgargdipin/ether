@@ -49,7 +49,11 @@ func (a *App) favoriteChanged(ctx context.Context, id int64, subject favorites.S
 		a.liveAlertScheduler.NotifyFavoritesChanged()
 	}
 	if a.sessionEvents != nil {
-		event := frontend.Event{Type: "UserDataChanged", ViewerID: id, SubjectKind: string(subject.Kind), SubjectID: subject.ID}
+		event := frontend.Event{Type: "UserDataChanged", Cause: frontend.EventCauseFavorite, ViewerID: id, SubjectKind: string(subject.Kind), SubjectID: subject.ID}
+		if origin := frontend.WatchOriginFrom(ctx); origin.Surface == "silo" {
+			event.OriginProtocol = origin.Surface
+			event.OriginClientID = origin.ClientID
+		}
 		if subject.Kind == favorites.KindTitle {
 			event.Item, _ = core.ParseRatingKey(subject.ID)
 		}

@@ -16,6 +16,7 @@ package libattr
 
 import (
 	"context"
+	"strconv"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -58,6 +59,9 @@ func Target(t *frontend.Title) frontend.RatingKey {
 // Resolver attributes titles to libraries.
 type Resolver struct {
 	Members Members
+	// VerifyMembership requires evidence even for a single candidate. Pass
+	// the original item key so the reader can apply episode-specific sources.
+	VerifyMembership bool
 	// Candidates lists, per base type (movie, show), the libraries a title of
 	// that type may be attributed to, in preference order: the library being
 	// browsed first, then a deterministic order. Plugin libraries own their
@@ -76,8 +80,15 @@ type memo struct {
 	m map[frontend.RatingKey]frontend.LibraryID
 }
 
+func (r Resolver) target(t *frontend.Title) frontend.RatingKey {
+	if r.VerifyMembership {
+		return t.Key
+	}
+	return Target(t)
+}
+
 func (r Resolver) memo(ctx context.Context) *memo {
-	m, _ := reqmemo.Do(ctx, "libattr:"+r.Memo, func() (*memo, error) {
+	m, _ := reqmemo.Do(ctx, "libattr:"+r.Memo+":"+strconv.FormatBool(r.VerifyMembership), func() (*memo, error) {
 		return &memo{m: map[frontend.RatingKey]frontend.LibraryID{}}, nil
 	})
 	return m
@@ -102,15 +113,15 @@ func (r Resolver) Resolve(ctx context.Context, titles []frontend.Title) map[fron
 			continue
 		}
 		cands := r.Candidates[Base(t.Type)]
-		switch len(cands) {
-		case 0:
+		if len(cands) == 0 {
 			continue
-		case 1:
+		}
+		if !r.VerifyMembership && len(cands) == 1 {
 			// One library of the type: nothing to tell apart, nothing to read.
 			out[t.Key] = cands[0]
 			continue
 		}
-		target := Target(t)
+		target := r.target(t)
 		if _, done := m.m[target]; done || queued[target] {
 			continue
 		}
@@ -156,7 +167,7 @@ func (r Resolver) Resolve(ctx context.Context, titles []frontend.Title) map[fron
 		if _, ok := out[t.Key]; ok || t.Key.IsPluginKey() {
 			continue
 		}
-		if lib := m.m[Target(t)]; lib != 0 {
+		if lib := m.m[r.target(t)]; lib != 0 {
 			out[t.Key] = lib
 		}
 	}

@@ -376,6 +376,7 @@ func newSearchGate(t testing.TB) *searchGate {
 		}
 	}
 	c.searchIx.fresh = nil
+	c.searchIx.latest = nil
 	ix, err := c.loadTitleIndex(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -434,6 +435,7 @@ func (g *searchGate) reset(t testing.TB) {
 	c.listMu.Unlock()
 	c.searchIx.freshMu.Lock()
 	c.searchIx.fresh = nil
+	c.searchIx.latest = nil
 	c.searchIx.freshMu.Unlock()
 }
 

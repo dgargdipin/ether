@@ -4,10 +4,6 @@ import { XtreamLogins } from "../pages/apps/XtreamLogins";
 import { copyText } from "../components/CopyButton";
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("../lib/api", () => ({ apiFetch: request, errorMessage: () => "Request failed" }));
-vi.mock("../components/pickers", () => ({
-  loadViewers: async () => [{ id: 1, title: "Alex", username: "alex" }],
-  viewerName: (v: { title: string }) => v.title,
-}));
 beforeEach(() => {
   request.mockReset();
 });
@@ -20,9 +16,8 @@ it("creates and revokes a viewer-scoped login inline", async () => {
       return { devices: options ? [] : [{ hash: "hash", surface: "xtream" }] };
     throw Error(path);
   });
-  render(<XtreamLogins />);
-  await screen.findByRole("option", { name: "Alex" });
-  fireEvent.change(screen.getByRole("combobox", { name: "Viewer" }), { target: { value: "1" } });
+  render(<XtreamLogins viewer={1} />);
+  await screen.findByRole("button", { name: "Revoke" });
   fireEvent.click(screen.getByRole("button", { name: "Create connection" }));
   // The new password is masked until the owner chooses to show it.
   const [show] = await screen.findAllByRole("button", { name: "Show password" });

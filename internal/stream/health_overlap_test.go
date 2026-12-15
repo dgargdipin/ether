@@ -106,3 +106,21 @@ func TestObfuscatedHealthSamplesFinalCandidateAfterFallthrough(t *testing.T) {
 		t.Fatalf("trace retained discarded candidate: %+v", trace)
 	}
 }
+
+func TestHealthRejectsListedRARGapBeforeNetworkWork(t *testing.T) {
+	f := newFakeFetcher()
+	first, last := "release.part01.rar", "release.part03.rar"
+	doc := post(t, f, 10_000,
+		postFile{name: first, data: randBytes(91, 20_000)},
+		postFile{name: last, data: randBytes(92, 20_000)})
+	e := newTestEngine(t, f, nil, Options{})
+	healthy, err := e.Check(t.Context(), doc)
+	if healthy || !errors.Is(err, ErrIncomplete) || !errors.Is(err, core.ErrReleaseRejected) {
+		t.Fatalf("Check = %v, %v; want a structural rejection", healthy, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.bodyCalls) != 0 || f.statCalls != 0 {
+		t.Fatalf("known gap made provider requests: BODY=%v STAT=%d", f.bodyCalls, f.statCalls)
+	}
+}

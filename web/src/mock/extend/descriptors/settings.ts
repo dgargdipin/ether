@@ -180,7 +180,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up.",
+                    "0 = automatic, based on your Usenet connections. Ether allows one Usenet stream per eight connections from enabled primary providers, rounded up.",
                 },
                 kind: "number",
                 min: 0,
@@ -335,42 +335,6 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
             ],
           },
           {
-            id: "delivery",
-            title: {
-              source: "Media delivery",
-            },
-            description: {
-              source: "How a direct play reaches the player.",
-            },
-            fields: [
-              {
-                key: "delivery",
-                label: {
-                  source: "Delivery",
-                },
-                help: {
-                  source:
-                    "Relay is the default. Redirect gives eligible Plex players a temporary TorBox file URL that they can use until it expires. Ether cannot measure bytes delivered directly by TorBox.",
-                },
-                kind: "select",
-                options: [
-                  {
-                    value: "relay",
-                    label: {
-                      source: "Relay through Ether",
-                    },
-                  },
-                  {
-                    value: "redirect",
-                    label: {
-                      source: "Redirect to the provider",
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-          {
             id: "compatibility",
             title: {
               source: "Compatibility",
@@ -415,12 +379,67 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
   },
   {
     kind: "settingsSchema",
+    id: "mediaDelivery",
+    owner: "builtin",
+    label: {
+      source: "Media delivery",
+    },
+    order: 2,
+    meta: {
+      configKey: "server",
+      schema: {
+        groups: [
+          {
+            fields: [
+              {
+                help: {
+                  source:
+                    "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats.",
+                },
+                key: "mediaDelivery",
+                kind: "select",
+                label: {
+                  source: "Delivery",
+                },
+                options: [
+                  {
+                    value: "relay",
+                    label: {
+                      source: "Relay through Ether",
+                    },
+                  },
+                  {
+                    value: "auto",
+                    label: {
+                      source: "Auto",
+                    },
+                  },
+                  {
+                    value: "redirect",
+                    label: {
+                      source: "Redirect to the source",
+                    },
+                  },
+                ],
+              },
+            ],
+            id: "delivery",
+            title: {
+              source: "Media delivery",
+            },
+          },
+        ],
+      },
+    },
+  },
+  {
+    kind: "settingsSchema",
     id: "cache",
     owner: "builtin",
     label: {
       source: "Disk cache",
     },
-    order: 2,
+    order: 3,
     meta: {
       configKey: "cache",
       schema: {
@@ -546,7 +565,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Names and dates",
     },
-    order: 3,
+    order: 4,
     meta: {
       configKey: "catalog",
       schema: {
@@ -645,7 +664,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Versions in the app",
     },
-    order: 4,
+    order: 5,
     meta: {
       configKey: "resolver",
       schema: {
@@ -659,6 +678,15 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
             },
             fields: [
               {
+                key: "oneVersionPerResolution",
+                label: { source: "One version per resolution" },
+                help: {
+                  source:
+                    "Show Auto and one copy at each available resolution. This takes the place of extra copies in the version menu.",
+                },
+                kind: "bool",
+              },
+              {
                 key: "sameQualityAlternatives",
                 label: {
                   source: "Same-quality versions to offer",
@@ -668,7 +696,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 kind: "number",
                 min: 0,
-                max: 3,
+                max: 5,
                 step: 1,
               },
               {
@@ -724,7 +752,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "How Ether searches",
     },
-    order: 5,
+    order: 6,
     meta: {
       configKey: "resolver",
       schema: {
@@ -789,7 +817,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Words and groups",
     },
-    order: 6,
+    order: 7,
     meta: {
       configKey: "resolver",
       schema: {
@@ -846,7 +874,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Converting for the app",
     },
-    order: 7,
+    order: 8,
     meta: {
       configKey: "transcode",
       schema: {
@@ -893,7 +921,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "Automatic uses this computer's graphics chip when an app can't play the file as-is. Choose Off only if converted video looks wrong.",
+                    "Automatic picks a graphics chip for video conversion. Choose a chip to try it first. If it is busy or stops working, Ether tries another chip before using software.",
                 },
                 kind: "select",
                 options: [
@@ -1260,7 +1288,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Trakt",
     },
-    order: 8,
+    order: 9,
     meta: {
       configKey: "trakt",
       schema: {
@@ -1308,7 +1336,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "OpenSubtitles",
     },
-    order: 9,
+    order: 10,
     meta: {
       configKey: "openSubtitles",
       schema: {
@@ -1373,7 +1401,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Release channel",
     },
-    order: 10,
+    order: 11,
     meta: {
       configKey: "updates",
       schema: {
@@ -1459,17 +1487,6 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 kind: "text",
                 wide: true,
               },
-              {
-                key: "maxDrain",
-                label: {
-                  source: "Wait for playback to finish",
-                },
-                help: {
-                  source:
-                    "How long a clustered node waits for current playback to end before installing. Leave empty to wait 30 minutes. A server on its own waits until nobody is watching.",
-                },
-                kind: "duration",
-              },
             ],
           },
         ],
@@ -1483,7 +1500,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Test playback with a local file",
     },
-    order: 11,
+    order: 12,
     meta: {
       configKey: "spike",
       schema: {
@@ -1527,7 +1544,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Chapters and skip markers",
     },
-    order: 12,
+    order: 13,
     meta: {
       configKey: "markers",
       schema: {
@@ -1588,7 +1605,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Torrent handling",
     },
-    order: 13,
+    order: 14,
     meta: {
       configKey: "debrid",
       schema: {
@@ -1637,7 +1654,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "Requests start at 512 KiB for a fast first byte and grow up to this size. 0 = 8 MiB; at most 64 MiB.",
+                    "Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, requests are up to 8 MiB, except that on a host that is slow to start, read-ahead and a seek may ask for up to 64 MiB in one request.",
                 },
                 kind: "bytes",
                 unit: {
@@ -1691,6 +1708,17 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "seconds",
                 },
               },
+              {
+                key: "realDebridSkipAddNames",
+                label: {
+                  source: "Skip Real-Debrid adds for names containing",
+                },
+                help: {
+                  source:
+                    "A release whose name contains one of these is not added to a Real-Debrid account; Ether tries your next debrid service instead. If an entry contains an uppercase letter, its text must match exactly. Otherwise, Ether lowercases both strings before matching. Torrents already on the account still play. Empty checks nothing.",
+                },
+                kind: "list",
+              },
             ],
           },
         ],
@@ -1704,7 +1732,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Downloads",
     },
-    order: 14,
+    order: 15,
     meta: {
       configKey: "downloads",
       schema: {
@@ -1815,7 +1843,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Personalization",
     },
-    order: 15,
+    order: 16,
     meta: {
       configKey: "personalize",
       schema: {
@@ -1911,7 +1939,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "Trailers & extras",
     },
-    order: 16,
+    order: 17,
     meta: {
       configKey: "extras",
       schema: {
@@ -1993,7 +2021,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
     label: {
       source: "What viewers see",
     },
-    order: 17,
+    order: 18,
     meta: {
       configKey: "server",
       schema: {
@@ -2072,7 +2100,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up.",
+                    "0 = automatic, based on your Usenet connections. Ether allows one Usenet stream per eight connections from enabled primary providers, rounded up.",
                 },
                 kind: "number",
                 min: 0,
@@ -2193,6 +2221,34 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 min: 0,
                 max: 100,
                 step: 1,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  },
+  {
+    kind: "settingsSchema",
+    id: "clusterUpdates",
+    owner: "builtin",
+    label: { source: "Cluster updates" },
+    order: 19,
+    meta: {
+      configKey: "updates",
+      schema: {
+        groups: [
+          {
+            title: { source: "Cluster updates" },
+            fields: [
+              {
+                key: "maxDrain",
+                label: { source: "Wait for playback to finish" },
+                help: {
+                  source:
+                    "Leave this blank to let each node wait up to 30 minutes for playback to finish before updating.",
+                },
+                kind: "duration",
               },
             ],
           },

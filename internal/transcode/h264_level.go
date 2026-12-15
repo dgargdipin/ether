@@ -57,9 +57,5 @@ func H264HighLevelLimits(level int) (int, int, bool) {
 // OutputGeometry uses the same geometry as the encoder's scale plan:
 // the square-pixel display size at the height cap.
 func OutputGeometry(v *core.StreamInfo, maxHeight int) (int, int) {
-	w, h := displaySize(v)
-	if w <= 0 || h <= 0 {
-		return 0, 0
-	}
-	return outputSize(w, h, maxHeight)
+	return core.VideoOutputGeometry(v, maxHeight)
 }

@@ -1,7 +1,6 @@
 package events
 
 import (
-	"slices"
 	"sync"
 	"time"
 )
@@ -59,7 +58,7 @@ func NewRecorder(bus *Bus, patterns ...string) *Recorder {
 	})
 	r := &Recorder{
 		sub:    sub,
-		notify: make(chan struct{}, 1),
+		notify: make(chan struct{}),
 		done:   make(chan struct{}),
 	}
 	go func() {
@@ -67,11 +66,9 @@ func NewRecorder(bus *Bus, patterns ...string) *Recorder {
 		for ev := range sub.C() {
 			r.mu.Lock()
 			r.events = append(r.events, ev)
+			close(r.notify)
+			r.notify = make(chan struct{})
 			r.mu.Unlock()
-			select {
-			case r.notify <- struct{}{}:
-			default:
-			}
 		}
 	}()
 	return r
@@ -97,7 +94,14 @@ func (r *Recorder) Reset() {
 func (r *Recorder) Events() []Envelope {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.events)
+	if r.events == nil {
+		return nil
+	}
+	out := make([]Envelope, len(r.events))
+	for i, ev := range r.events {
+		out[i] = ev.clone()
+	}
+	return out
 }
 
 // OfType returns all recorded envelopes matching pattern (exact or prefix).
@@ -107,7 +111,7 @@ func (r *Recorder) OfType(pattern string) []Envelope {
 	var out []Envelope
 	for _, ev := range r.events {
 		if MatchPattern(pattern, ev.Type) {
-			out = append(out, ev)
+			out = append(out, ev.clone())
 		}
 	}
 	return out
@@ -124,42 +128,48 @@ func (r *Recorder) WaitFor(t TestTB, pattern string, timeout time.Duration) Enve
 // WaitForFunc blocks until pred returns true for a recorded event or timeout expires.
 func (r *Recorder) WaitForFunc(t TestTB, desc string, pred func(Envelope) bool, timeout time.Duration) Envelope {
 	t.Helper()
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		r.mu.Lock()
-		for _, ev := range r.events {
-			if pred(ev) {
-				r.mu.Unlock()
-				return ev
-			}
-		}
-		r.mu.Unlock()
-		select {
-		case <-r.notify:
-		case <-deadline.C:
-			t.Fatalf("events: timed out after %s waiting for %s (recorded %d events)", timeout, desc, len(r.Events()))
-			return Envelope{}
-		}
+	ev, found, count := r.waitFor(pred, timeout)
+	if !found {
+		t.Fatalf("events: timed out after %s waiting for %s (recorded %d events)", timeout, desc, count)
 	}
+	return ev
 }
 
 // AssertNone fails t if any event matching pattern is recorded within wait.
 func (r *Recorder) AssertNone(t TestTB, pattern string, wait time.Duration) {
 	t.Helper()
-	if evs := r.OfType(pattern); len(evs) > 0 {
-		t.Fatalf("events: expected no %q events, already recorded %d", pattern, len(evs))
+	ev, found, _ := r.waitFor(func(ev Envelope) bool {
+		return MatchPattern(pattern, ev.Type)
+	}, wait)
+	if found {
+		t.Fatalf("events: expected no %q events, got %+v", pattern, ev)
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+}
+
+func (r *Recorder) waitFor(pred func(Envelope) bool, timeout time.Duration) (event Envelope, found bool, count int) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	timedOut := false
 	for {
-		select {
-		case <-r.notify:
-			if evs := r.OfType(pattern); len(evs) > 0 {
-				t.Fatalf("events: expected no %q events, got %+v", pattern, evs[0])
+		r.mu.Lock()
+		// Existing entries are immutable. Appending or resetting the recorder
+		// leaves this snapshot safe to scan without holding the lock.
+		events, notify := r.events, r.notify
+		r.mu.Unlock()
+		for _, ev := range events {
+			if pred(ev.clone()) {
+				return ev.clone(), true, len(events)
 			}
-		case <-timer.C:
-			return
+		}
+		if timedOut {
+			return Envelope{}, false, len(events)
+		}
+		select {
+		case <-notify:
+		case <-deadline.C:
+			// A recording and the timer can both be ready. Scan again before
+			// reporting a timeout.
+			timedOut = true
 		}
 	}
 }

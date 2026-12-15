@@ -59,6 +59,11 @@ func TestViewerMergeAndPurgeAcrossComponents(t *testing.T) {
 	exec(`INSERT INTO identity_grants(hash,viewer_id,surface,device_id,client,product,version,created,last_used,expires) VALUES('g1',?,'jellyfin','d','c','p','1',1,1,9999999999999)`, src)
 	exec(`INSERT INTO plex_sessions(id,node_id,user_id,session_key,data,updated_at) VALUES('s1','n',?,1,'{}',1)`, src)
 
+	exec(`INSERT INTO livetv_dvr_recordings(id,user_id,job_id,match_key,path,status,size_bytes,data,created_ms,updated_ms)
+VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',1,1),
+      ('target-recording',?,'target-job','target-match','','recording',200,'{}',1,1)`, src, dst)
+	exec(`INSERT INTO notify_playback_failure(viewer_id,title_key,reason_key,expires_at) VALUES(?,'10','failed',1),(?,'11','failed',1)`, src, dst)
+
 	if err := users.MergeViewers(ctx, src, dst); err != nil {
 		t.Fatal(err)
 	}
@@ -103,11 +108,21 @@ func TestViewerMergeAndPurgeAcrossComponents(t *testing.T) {
 	if n := count(`SELECT COUNT(*) FROM plex_sessions WHERE user_id IN (?,?)`, src, dst); n != 0 {
 		t.Fatalf("live sessions survived merge: %d (must drop)", n)
 	}
+	if n := count(`SELECT COUNT(*) FROM livetv_dvr_totals WHERE user_id IN (0,?) AND count=2 AND bytes=300`, dst); n != 2 {
+		t.Fatalf("viewer and server DVR totals should include both recordings after merge, got %d matching totals", n)
+	}
+	if n := count(`SELECT COUNT(*) FROM livetv_dvr_recordings WHERE user_id=? AND `+store.JSONInt(store.DialectOf(db), "data", "userId")+`=?`, dst, dst); n != 1 {
+		t.Fatalf("recordings with updated owner in both the index and payload=%d, want 1", n)
+	}
+	if n := count(`SELECT COUNT(*) FROM notify_playback_failure WHERE viewer_id=?`, dst); n != 1 {
+		t.Fatalf("target playback failure claims after merge=%d, want 1", n)
+	}
 	// Nothing anywhere still belongs to the source.
 	left := map[string]string{
 		"state_watch": "user_id", "state_history": "user_id", "state_playlists": "user_id",
 		"stats_plays": "user_id", "personalize_plays": "user_id", "playback_resume": "user_id",
 		"watchlist_items": "user_id", "favorites_items": "viewer_id", "trackprefs_rules": "user_id",
+		"livetv_dvr_totals": "user_id", "notify_playback_failure": "viewer_id",
 		"identity_links": "viewer_id", "identity_grants": "viewer_id", "collections_specs": "owner_user_id",
 	}
 	for table, col := range left {

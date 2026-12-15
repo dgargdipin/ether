@@ -80,7 +80,9 @@ func httpProbe(url string, timeout time.Duration) func(context.Context) error {
 
 // probeURL is the local /identity URL for a listener address: loopback
 // when bound to all interfaces, otherwise the bound IP itself.
-func probeURL(addr net.Addr) string {
+func probeURL(addr net.Addr) string { return listenerBaseURL(addr) + "/identity" }
+
+func listenerBaseURL(addr net.Addr) string {
 	host, port := "127.0.0.1", ""
 	if tcp, ok := addr.(*net.TCPAddr); ok {
 		port = strconv.Itoa(tcp.Port)
@@ -93,7 +95,7 @@ func probeURL(addr net.Addr) string {
 			host = h
 		}
 	}
-	return "http://" + net.JoinHostPort(host, port) + "/identity"
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 // run probes until ctx is done (returning nil) or threshold consecutive

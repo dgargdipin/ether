@@ -1,4 +1,4 @@
-import { Badge, Button, Checkbox, Input, Switch, cn } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Checkbox, Input, Select, Switch, cn } from "@braedonsaunders/appkit-ui";
 import { ArrowDown, ArrowUp, ArrowUpToLine, Search, ShieldCheck } from "lucide-react";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { DragHandle, SortableList } from "../../components/Sortable";
@@ -255,9 +255,7 @@ export function ChannelGroups({
             {t("Select none")}
           </Button>
         </div>
-        <p className="text-xs text-fg-muted">
-          {t("Select all and Select none apply to matching groups. Shift-click to select a range.")}
-        </p>
+
         <ul
           aria-label={t("Channel groups")}
           className="app-scroll max-h-[22rem] divide-y divide-border/60 overflow-y-auto rounded-xl border border-border bg-surface"
@@ -290,7 +288,7 @@ export function ChannelGroups({
         />
         <SwitchRow
           label={t("Hide adult channels")}
-          hint={t("Leaves out every group your provider marks as adult, now and later.")}
+
           checked={hideAdult}
           onChange={(on) => update(() => ({ hideAdult: on }))}
         />
@@ -421,7 +419,7 @@ function SwitchRow({
   onChange,
 }: {
   label: string;
-  hint: string;
+  hint?: string;
   checked: boolean;
   onChange: (on: boolean) => void;
 }) {
@@ -429,7 +427,7 @@ function SwitchRow({
     <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-border bg-surface p-3">
       <span className="min-w-0 flex-1">
         <span className="block text-sm font-medium text-fg">{label}</span>
-        <span className="block text-xs text-fg-muted">{hint}</span>
+        {hint && <span className="block text-xs text-fg-muted">{hint}</span>}
       </span>
       <Switch
         aria-label={label}
@@ -512,7 +510,7 @@ export function GuideTabsDrawer({
       open
       size="lg"
       title={t("Add as guide tabs")}
-      description={t("Each selected provider group becomes a tab in the Plex guide.")}
+
       onClose={onClose}
       footer={
         <div className="ml-auto flex items-center gap-2">
@@ -532,17 +530,18 @@ export function GuideTabsDrawer({
       <div className="space-y-4">
         <label className="block space-y-1 text-sm font-medium">
           <span>{t("Playlist source")}</span>
-          <select
+          <Select
+            sheetTitle={t("Playlist source")}
+            aria-label={t("Playlist source")}
             value={source.id}
             onChange={(e) => onSource(e.currentTarget.value)}
-            className="block h-9 w-full rounded-lg border border-border bg-surface px-2 text-fg"
           >
             {sources.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
         <div className="flex flex-wrap items-center gap-2">
           <Input

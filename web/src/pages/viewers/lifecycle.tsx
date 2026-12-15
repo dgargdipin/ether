@@ -42,6 +42,7 @@ const SOURCE_LABELS: Record<ViewerSource, string> = localized(() => ({
   plex: t("Plex"),
   plexHome: t("Plex Home"),
   dlnaGuest: t("Living-room guest"),
+  signInProvider: t("Sign-in provider"),
 }));
 
 function sourceLabel(source: ViewerSource): string {
@@ -61,6 +62,10 @@ export function isActiveViewer(viewer: Viewer): boolean {
  * owner's pause ("Paused by owner") from plex.tv share status
  * ("Not shared on plex.tv" / "Managed on plex.tv").
  */
+export function KidBadge() {
+  return <Badge variant="info">{t("Kid")}</Badge>;
+}
+
 export function LifecycleBadges({
   viewer,
   plexConnected,

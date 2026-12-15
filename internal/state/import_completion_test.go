@@ -90,8 +90,8 @@ func TestImportKeepsNewestStateRegardlessOfRecordOrder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(history) != 2 {
-				t.Fatalf("history count = %d, want 2", len(history))
+			if len(history) != 0 {
+				t.Fatalf("history count = %d, want 0", len(history))
 			}
 		})
 	}

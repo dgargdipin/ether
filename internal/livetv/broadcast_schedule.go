@@ -13,6 +13,14 @@ type reelClipCache interface {
 	CachedReelClip(reelID, clipID string) (string, bool)
 }
 
+// A local graphics service can authoritatively report a missing or updated
+// master even while the schedule still carries an older path.
+type reelMediaCache interface {
+	reelClipCache
+	ReelClipPath(context.Context, string, string) (string, bool)
+	HasReelClip(string, string) bool
+}
+
 type reelSubEntry struct {
 	end   time.Time
 	items []Programme
@@ -24,6 +32,10 @@ func (s *Service) peekReelClipPath(c Channel, reelID, clipID string) string {
 	}
 	if reelID == "" && c.Look != nil {
 		reelID = c.Look.ReelID
+	}
+	if cache, ok := s.o.Graphics.(reelMediaCache); ok && reelID != "" && cache.HasReelClip(reelID, clipID) {
+		path, _ := cache.ReelClipPath(context.Background(), reelID, clipID)
+		return path
 	}
 	if cache, ok := s.o.Graphics.(reelClipCache); ok && reelID != "" {
 		if path, _, ok := cache.PeekCachedReelClip(reelID, clipID); ok && path != "" {
@@ -46,6 +58,10 @@ func (s *Service) openReelClipPath(c Channel, reelID, clipID string) string {
 	}
 	if reelID == "" && c.Look != nil {
 		reelID = c.Look.ReelID
+	}
+	if cache, ok := s.o.Graphics.(reelMediaCache); ok && reelID != "" && cache.HasReelClip(reelID, clipID) {
+		path, _ := cache.CachedReelClip(reelID, clipID)
+		return path
 	}
 	if cache, ok := s.o.Graphics.(reelClipCache); ok && reelID != "" {
 		if path, ok := cache.CachedReelClip(reelID, clipID); ok && path != "" {

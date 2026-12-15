@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
@@ -217,10 +219,12 @@ func TestDevicePlaybackPreferenceSeparatesDeviceLimitsFromQualityRules(t *testin
 
 func TestAutoDevicePlaybackPrefersCompatibleAudio(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode, want                string
-		probed, noVideoEncoder, badCopy bool
+		name, mode, want                                        string
+		probed, noVideoEncoder, badCopy, mobilePlay, equalVideo bool
 	}{
 		{name: "default", want: "copy"},
+		{name: "mobile foreground ties on video quality", mode: "prefer", want: "copy", mobilePlay: true, equalVideo: true},
+		{name: "mobile foreground keeps higher quality", mode: "prefer", want: "convert", mobilePlay: true},
 		{name: "off", mode: "off", want: "convert"},
 		{name: "strong uses probed tracks", mode: "strong", want: "copy", probed: true},
 		{name: "only", mode: "only", want: "copy"},
@@ -238,6 +242,10 @@ func TestAutoDevicePlaybackPrefersCompatibleAudio(t *testing.T) {
 			releases := []core.Release{
 				rel("convert", "The.Signal.1999.1080p.BluRay.H264.DTS.5.1-GRP", 8000),
 				rel("copy", "The.Signal.1999.1080p.WEB-DL.H264.AAC.5.1-GRP", 4000),
+			}
+			if tc.equalVideo {
+				releases[1].Name = "The.Signal.1999.1080p.BluRay.H264.AAC.5.1-GRP"
+				releases[1].Size = releases[0].Size - 200<<20
 			}
 			health := fakeHealth{}
 			if tc.badCopy {
@@ -261,7 +269,12 @@ func TestAutoDevicePlaybackPrefersCompatibleAudio(t *testing.T) {
 			}
 			caps := core.ClientCaps{MaxHeight: 1080, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}
 			req := core.ResolveRequest{Title: matrixTitle(), Client: caps, User: &core.User{AudioLanguages: []string{"en"}}}
-			res, err := s.Resolve(t.Context(), req)
+			ctx := t.Context()
+			if tc.mobilePlay {
+				req.Client.Protocol, req.Client.Product, req.Client.Platform = "jellyfin", "Findroid", "Android"
+				ctx = core.WithExplicitPlay(ctx)
+			}
+			res, err := s.Resolve(ctx, req)
 			if err != nil || res.Release.ID != tc.want {
 				t.Fatalf("Resolve = %+v, %v; want %s", res, err, tc.want)
 			}
@@ -420,4 +433,72 @@ func TestOnlyWhenPossibleKeepsExplicitVersionOrderUnderOutputCap(t *testing.T) {
 	if got[1].ID != uhd.ID || got[2].ID != hd.ID {
 		t.Fatalf("explicit version order = [%s %s], want [uhd hd]", got[1].ID, got[2].ID)
 	}
+}
+
+func TestFireTVCubeAvoidsAV1ReleaseSelection(t *testing.T) {
+	capsFor := func(product, device string) core.ClientCaps {
+		pb := clientreg.Playback(clientreg.Identity{Product: product, Platform: "Android", Device: device}, nil)
+		return core.ClientCaps{
+			Protocol:    "plex",
+			Product:     product,
+			Platform:    "Android",
+			Device:      device,
+			MaxHeight:   pb.MaxHeight,
+			HDR10:       pb.HDR10,
+			DolbyVision: pb.DolbyVision,
+			VideoCodecs: slices.Clone(pb.Video),
+			AudioCodecs: slices.Clone(pb.Audio),
+			Containers:  slices.Clone(pb.Containers),
+		}
+	}
+
+	t.Run("same-tier 4K HEVC beats 4K AV1 on AFTR", func(t *testing.T) {
+		for _, product := range []string{"Plezy", "Plex for Android (TV)"} {
+			cfg := testCfg()
+			cfg.Quality = config.DefaultQuality()
+			av1 := rel("uhd-av1", "The.Signal.1999.2160p.WEB-DL.HDR10.AV1.DDP5.1-GRP", 18000)
+			hevc := rel("uhd-hevc", "The.Signal.1999.2160p.WEB-DL.HDR10.x265.DDP5.1-GRP", 18000)
+			svc := New(&fakeIndexer{releases: []core.Release{av1, hevc}}, fakeHealth{}, nil, cfg, Options{})
+			t.Cleanup(func() { _ = svc.Close() })
+
+			res, err := svc.Resolve(t.Context(), core.ResolveRequest{Title: matrixTitle(), Client: capsFor(product, "AFTR")})
+			if err != nil || res.Release.ID != "uhd-hevc" {
+				t.Fatalf("%s on AFTR: Resolve = %+v, %v; want uhd-hevc", product, res, err)
+			}
+		}
+	})
+
+	t.Run("higher-tier 4K AV1 demoted on AFTR during warmup and rejected when video transcoding off", func(t *testing.T) {
+		av1Bluray := rel("uhd-bluray-av1", "The.Signal.1999.2160p.UHD.BluRay.HDR10.AV1.DDP5.1-GRP", 22000)
+		hevcWeb := rel("uhd-web-hevc", "The.Signal.1999.2160p.WEB-DL.HDR10.x265.DDP5.1-GRP", 18000)
+
+		cfg := testCfg()
+		cfg.Quality = config.DefaultQuality()
+		svc := New(&fakeIndexer{releases: []core.Release{av1Bluray, hevcWeb}}, fakeHealth{}, nil, cfg, Options{})
+		t.Cleanup(func() { _ = svc.Close() })
+		res, err := svc.Resolve(t.Context(), core.ResolveRequest{Title: matrixTitle(), Client: capsFor("Plezy", "AFTR")})
+		if err != nil || res.Release.ID != "uhd-web-hevc" {
+			t.Fatalf("Plezy on AFTR (default prefer direct): Resolve = %+v, %v; want uhd-web-hevc", res, err)
+		}
+
+		// A hardware-AV1 Fire TV (AFTGAZL / AFTKM) still picks the higher-tier 4K BluRay AV1.
+		for _, model := range []string{"AFTGAZL", "AFTKM", "AFTMA08C15"} {
+			resAV1, err := svc.Resolve(t.Context(), core.ResolveRequest{Title: matrixTitle(), Client: capsFor("Plezy", model)})
+			if err != nil || resAV1.Release.ID != "uhd-bluray-av1" {
+				t.Fatalf("Plezy on %s: Resolve = %+v, %v; want uhd-bluray-av1", model, resAV1, err)
+			}
+		}
+
+		// With video transcoding off, AFTR hard-rejects AV1 even on foreground playback.
+		cfgOff := testCfg()
+		cfgOff.Quality = config.DefaultQuality()
+		cfgOff.Transcode.VideoTranscoding = "off"
+		svcOff := New(&fakeIndexer{releases: []core.Release{av1Bluray}}, fakeHealth{}, nil, cfgOff, Options{})
+		t.Cleanup(func() { _ = svcOff.Close() })
+		pbCtx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+		_, err = svcOff.Resolve(pbCtx, core.ResolveRequest{Title: matrixTitle(), Client: capsFor("Plezy", "AFTR")})
+		if !errors.Is(err, core.ErrVideoTranscodingDisabled) {
+			t.Fatalf("Plezy on AFTR with video transcoding off: err = %v, want ErrVideoTranscodingDisabled", err)
+		}
+	})
 }

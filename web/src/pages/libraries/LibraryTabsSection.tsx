@@ -1,16 +1,9 @@
-import {
-  Badge,
-  Button,
-  EmptyState,
-  SettingsSection,
-  Spinner,
-  Switch,
-  cn,
-  toast,
-} from "@braedonsaunders/appkit-ui";
+import { Badge, Button, EmptyState, Spinner, cn, toast } from "@braedonsaunders/appkit-ui";
 import { LayoutList, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { StatusHelp } from "../../components/AppStatusList";
+import { Section } from "../../components/layout";
 import { ErrorPanel } from "../../components/feedback";
 import { DragHandle, SortableList } from "../../components/Sortable";
 import { t, tn } from "../../i18n";
@@ -67,7 +60,7 @@ function canonicalTab(tab: LibraryTab): LibraryTab {
 }
 
 function summarizeTab(tab: LibraryTab, availableFacets: LibraryAvailableFacets): string {
-  if (tab.kind === "recommended") return t("Rows arranged in Home screens");
+  if (tab.kind === "recommended") return t("Rows arranged in Home Screens");
   const parts: string[] = [];
   if (tab.kind === "live") {
     parts.push(t("Live streams"));
@@ -286,17 +279,17 @@ export function LibraryTabsSection({
   );
 
   return (
-    <SettingsSection title={t("Tabs")}>
-      <div className="space-y-4 p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 flex-1 space-y-1">
-            <p className="text-sm text-fg-muted">
-              {t(
+    <>
+      <Section
+        title={t("Tabs")}
+        className="[&>div:first-child]:items-center [&>div:first-child>div:last-child]:max-w-full"
+        actions={
+          <>
+            <StatusHelp
+              text={t(
                 "Vela shows these as tabs. Plex, Jellyfin, Emby and Silo show the first rows tab as the library's Recommended page.",
               )}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
+            />
             <Badge variant={customized ? "info" : "secondary"}>
               {customized
                 ? t("Customized")
@@ -332,9 +325,9 @@ export function LibraryTabsSection({
               <Plus size={14} />
               {t("Add tab")}
             </Button>
-          </div>
-        </div>
-
+          </>
+        }
+      >
         {state.error ? (
           <ErrorPanel error={state.error} onRetry={() => void state.reload()} />
         ) : state.loading && !state.data ? (
@@ -346,9 +339,6 @@ export function LibraryTabsSection({
           <EmptyState
             icon={<LayoutList />}
             title={t("No tabs configured")}
-            description={t(
-              "Add tabs to choose how viewers browse this library in Vela, or reset to restore the standard tabs.",
-            )}
             action={
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <Button
@@ -431,25 +421,6 @@ export function LibraryTabsSection({
                           </Link>
                         </Button>
                       ) : null}
-                      <Switch
-                        aria-label={t("Display {label} tab", { label: tab.label })}
-                        checked={!tab.hidden}
-                        disabled={saving || isOnlyVisible}
-                        onChange={(e) => {
-                          const visible = e.target.checked;
-                          const next = tabs.map((item) =>
-                            item.key === tab.key
-                              ? { ...item, hidden: visible ? undefined : true }
-                              : item,
-                          );
-                          void persistTabs(
-                            next,
-                            visible
-                              ? t("{label} tab shown", { label: tab.label })
-                              : t("{label} tab hidden", { label: tab.label }),
-                          );
-                        }}
-                      />
                       <Button
                         type="button"
                         variant="ghost"
@@ -484,7 +455,7 @@ export function LibraryTabsSection({
             />
           </div>
         )}
-      </div>
+      </Section>
 
       <AddTabPickerDrawer
         open={activeDrawer.type === "pick"}
@@ -539,6 +510,6 @@ export function LibraryTabsSection({
           void handleSaveDrawer(savedTab);
         }}
       />
-    </SettingsSection>
+    </>
   );
 }

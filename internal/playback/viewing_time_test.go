@@ -6,8 +6,7 @@ import (
 )
 
 // History's viewing time and completion come from the viewer's own reports
-// for the session: the playhead's advance while playing, never a pause, and
-// a seek counts the wall-clock time between its reports.
+// for the session: the playhead's advance while playing, excluding pauses and seeks.
 func TestPlaybackProgressMeasuresViewingTime(t *testing.T) {
 	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Minute)}, []string{"A"})
 	ps := h.prepare(owner, movieKey, "tv")
@@ -20,14 +19,14 @@ func TestPlaybackProgressMeasuresViewingTime(t *testing.T) {
 	report(10*time.Second, 20*time.Second, "paused")
 	report(5*time.Minute, 20*time.Second, "playing") // the pause is not viewing
 	report(10*time.Second, 30*time.Second, "playing")
-	report(10*time.Second, 85*time.Minute, "playing") // a seek: its 10 s count
+	report(10*time.Second, 85*time.Minute, "playing") // seek
 	report(10*time.Second, 85*time.Minute+10*time.Second, "stopped")
 
 	got, ok := h.m.Session(ps.ID)
 	if !ok {
 		t.Fatal("session ended")
 	}
-	if want := 50 * time.Second; got.Watched != want {
+	if want := 40 * time.Second; got.Watched != want {
 		t.Fatalf("watched %v, want %v", got.Watched, want)
 	}
 	if want := 85 * time.Minute; got.PlayedTo != want {

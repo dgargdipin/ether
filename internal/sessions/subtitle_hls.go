@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"slices"
@@ -145,6 +146,30 @@ func hlsTextCodec(codec string) bool {
 	return false
 }
 
+// hlsStreamTextTracks selects renditions after HLS is chosen. A MediaBrowser
+// profile that prefers an External file can still receive WebVTT in the HLS
+// master; the profile's preferences for original-file playback stay intact.
+func hlsStreamTextTracks(protocol string, caps core.ClientCaps, info core.MediaInfo) []int {
+	if protocol != "jellyfin" && protocol != "emby" {
+		return hlsTextTracks(protocol, caps, info)
+	}
+	if caps.Profiles != nil {
+		for _, profile := range caps.Profiles.Subtitles {
+			if profile.Format == progressiveSubtitleFormat && strings.EqualFold(profile.Method, "external") {
+				// Ether's bundled Web player uses its own bounded cue reader.
+				return hlsTextTracks(protocol, caps, info)
+			}
+		}
+	}
+	var tracks []int
+	for _, track := range info.Streams {
+		if track.Type == "subtitle" && !track.External && core.IsTextSubtitle(track.Codec) {
+			tracks = append(tracks, track.Index)
+		}
+	}
+	return tracks
+}
+
 // textSubtitleStreams are the tracks an HLS session tees from its input:
 // the progressive web player's and the native HLS client's.
 func textSubtitleStreams(protocol string, caps core.ClientCaps, info core.MediaInfo) []int {
@@ -160,7 +185,7 @@ func textSubtitleStreams(protocol string, caps core.ClientCaps, info core.MediaI
 // hlsTextRenditionURL is the rendition playlist of a track the session's HLS
 // stream carries; ok is false when the track is not delivered that way.
 func (b *Broker) hlsTextRenditionURL(s *brokerSession, info core.MediaInfo, index int) (string, bool) {
-	if s.format != frontend.StreamHLS || !slices.Contains(hlsTextTracks(string(s.public.Protocol), s.caps, info), index) {
+	if s.format != frontend.StreamHLS || !slices.Contains(hlsStreamTextTracks(string(s.public.Protocol), s.caps, info), index) {
 		return "", false
 	}
 	if hs, ok := b.transcodeSession(s.public.ID); ok && hs != nil {
@@ -179,11 +204,18 @@ func textRenditionTags(s *brokerSession, hs core.HLSSession, info core.MediaInfo
 	if !ok || s.format != frontend.StreamHLS {
 		return "", ""
 	}
-	tracks := hlsTextTracks(string(s.public.Protocol), s.caps, info)
+	tracks := hlsStreamTextTracks(string(s.public.Protocol), s.caps, info)
 	// All values in quoted HLS attributes must fit one line.
 	clean := strings.NewReplacer("\"", "'", "\r", " ", "\n", " ").Replace
 	var tags strings.Builder
-	for _, track := range info.Streams {
+	streams := info.Streams
+	if s.caps.HLSSelectTextAsEmbedded {
+		// The app uses the source index as a list offset and then counts
+		// embedded tracks in list order to find the Media3 group.
+		streams = slices.Clone(streams)
+		slices.SortStableFunc(streams, func(a, b core.StreamInfo) int { return cmp.Compare(a.Index, b.Index) })
+	}
+	for _, track := range streams {
 		if track.Type != "subtitle" || !slices.Contains(tracks, track.Index) || !source.HasTextSubtitle(track.Index) {
 			continue
 		}

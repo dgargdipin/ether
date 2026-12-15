@@ -14,13 +14,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-const passkeyMagnetSuffix = "&dn=Secret.Release&tr=https%3A%2F%2Fprivate.example%2Fannounce%3Fpasskey%3DDO_NOT_LEAK_999"
-
 func privateReq() AcquireRequest {
 	req := acquireReq(false) // intentionally CachedOnly=false & RemoveUncached=false to prove private overrides both
 	req.RemoveUncached = false
 	req.Private = true
-	req.Magnet = "magnet:?xt=urn:btih:" + testHash + passkeyMagnetSuffix
+	req.Magnet = "magnet:?xt=urn:btih:" + testHash
 	return req
 }
 
@@ -125,7 +123,7 @@ func TestPrivateReleaseNeverAddedWhenUncachedAcrossProviders(t *testing.T) {
 
 	rel := torrentRelease("priv-uncached")
 	rel.Private = true
-	rel.MagnetURL = "magnet:?xt=urn:btih:" + testHash + passkeyMagnetSuffix
+	rel.MagnetURL = "magnet:?xt=urn:btih:" + testHash
 
 	if _, err := h.svc.Acquire(ctx, rel); !errors.Is(err, core.ErrPrivateUncached) || err.Error() != core.PrivateTorrentReason {
 		t.Fatalf("Service.Acquire uncached private = %v, want %q", err, core.PrivateTorrentReason)
@@ -156,7 +154,7 @@ func TestPrivateReleasePlaysWhenCachedByBareHashWithoutTrackers(t *testing.T) {
 		Name:      "Movie.2024.1080p",
 		Protocol:  core.ProtocolTorrent,
 		InfoHash:  strings.ToUpper(testHash),
-		MagnetURL: "magnet:?xt=urn:btih:" + testHash + passkeyMagnetSuffix,
+		MagnetURL: "magnet:?xt=urn:btih:" + testHash,
 		Private:   true,
 	}
 	raw, err := svc.Acquire(ctx, rel)

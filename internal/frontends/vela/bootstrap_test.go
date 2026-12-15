@@ -63,12 +63,14 @@ func (f *idleBootstrapExperience) HomeRevision(ctx context.Context, _ *frontend.
 	}
 	return frontend.HomeRevision{Viewer: viewer, Listing: listing, Policy: epoch}, true, err
 }
-func (f *idleBootstrapExperience) ResolveRowView(ctx context.Context, q frontend.RowViewPageRequest) (frontend.RowViewPage, error) {
-	if q.Offset > 0 && f.staleBackfill {
-		f.staleBackfill = false
-		return frontend.RowViewPage{}, frontend.ErrRowViewStale
+func (f *idleBootstrapExperience) ResolveRowViews(ctx context.Context, reqs []frontend.RowViewPageRequest) ([]frontend.RowViewPage, error) {
+	for _, req := range reqs {
+		if req.Offset > 0 && f.staleBackfill {
+			f.staleBackfill = false
+			return nil, frontend.ErrRowViewStale
+		}
 	}
-	return f.RowViewService.ResolveRowView(ctx, q)
+	return f.RowViewService.ResolveRowViews(ctx, reqs)
 }
 
 type idleBootstrapImages struct{ frontend.ImageGrants }
@@ -86,6 +88,80 @@ type watchBootstrapExperience struct{ idleBootstrapExperience }
 func (f *watchBootstrapExperience) HomeRevision(ctx context.Context, v *frontend.Viewer) (frontend.HomeRevision, bool, error) {
 	watch, err := experience.ReadWatchRevision(ctx, f.db, v.ID, 0)
 	return frontend.HomeRevision{Viewer: fmt.Sprint(watch.Persisted)}, true, err
+}
+
+func TestVelaVisibleCardNeedsOnlyItsIssuedEntryReceipt(t *testing.T) {
+	ctx := t.Context()
+	viewer := &core.User{ID: 1}
+	device := frontend.Device{ID: "device"}
+	card := core.NeutralEntryRef{Kind: "title", ID: core.MovieKey(1).String()}
+	snapshot := &core.NeutralImpression{
+		RowID: "source", Kind: "trending", Placement: string(frontend.PlacementHome),
+		Entries: []core.NeutralEntryRef{card},
+	}
+	entryImpressions := 0
+	policy := experience.RowInteractionPolicy{
+		AllowEntry: func(_ context.Context, _ *core.User, kind, id string) bool {
+			return kind == card.Kind && id == card.ID
+		},
+		Impression: func(*core.User, core.NeutralImpression) {
+			t.Error("entry receipt recorded a row impression")
+		},
+		EntryImpression: func(_ *core.User, imp core.NeutralImpression, entry core.NeutralEntryRef) {
+			entryImpressions++
+			if entry != card || imp.RowID != snapshot.RowID || imp.Surface != "vela" {
+				t.Errorf("wrong entry impression: %+v from %+v", entry, imp)
+			}
+		},
+	}
+	receipts, err := experience.NewReceipts(experience.ReceiptOptions{
+		DB: store.OpenTest(t), TTL: time.Minute, MaxPerDevice: 10,
+		Active: func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		Allowed: func(ctx context.Context, u *core.User, _ core.Device, _ core.Protocol, subject experience.ReceiptSubject) bool {
+			return policy.Allowed(ctx, u, subject)
+		},
+		AllowedAction: func(_ context.Context, _ *core.User, _ core.Device, _ core.Protocol, subject experience.ReceiptSubject, kind frontend.RowInteractionKind) bool {
+			return policy.AllowedAction(subject, kind)
+		},
+		Record: func(ctx context.Context, u *core.User, _ core.Device, _ core.Protocol, subject experience.ReceiptSubject, kind frontend.RowInteractionKind) error {
+			return policy.Record(ctx, u, subject, kind)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := receipts.Issue(ctx, viewer, device, "vela", experience.ReceiptSubject{
+		Kind: card.Kind, ID: snapshot.RowID + "/" + card.Kind + "/" + card.ID, Impression: snapshot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := &instance{host: frontend.Host{Identity: identityFake{}, Experience: frontendtest.Experience{
+		ReportRowInteractionFunc: receipts.ReportRowInteraction,
+	}}}
+	post := func(deviceID, token string, status int, code string) {
+		t.Helper()
+		raw := json.RawMessage(fmt.Sprintf(`{"interactions":[{"receiptToken":%q,"kind":"visible","visibleMilliseconds":600}]}`, token))
+		r := httptest.NewRequest(http.MethodPost, "/vela/v0/interactions", nil)
+		r = r.WithContext(context.WithValue(r.Context(), bodyKey{}, raw))
+		r.Header.Set("Authorization", "Bearer token")
+		r.Header.Set("X-Vela-Device-Id", deviceID)
+		w := httptest.NewRecorder()
+		i.interactions(w, r)
+		var response struct {
+			Error struct{ Code string }
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != status || response.Error.Code != code {
+			t.Fatalf("visible report returned %d %s, want %d %q", w.Code, w.Body, status, code)
+		}
+	}
+	post(device.ID, "", http.StatusBadRequest, "receipt_required")
+	post("other-device", token, http.StatusBadRequest, "invalid_receipt")
+	post(device.ID, token, http.StatusOK, "")
+	post(device.ID, token, http.StatusOK, "")
+	if entryImpressions != 1 {
+		t.Fatalf("recorded %d entry impressions, want 1", entryImpressions)
+	}
 }
 
 func TestVelaBootstrapRevalidatesCachedRowIDs(t *testing.T) {
@@ -600,7 +676,7 @@ func TestBootstrapCollectionCardsThroughArtworkPolicy(t *testing.T) {
 	}
 
 	preview, err := engine.PreviewPageRow(t.Context(), nil, core.PageHome, core.RowPreviewRequest{
-		Row: row, At: now, Device: "tv", CollectionPage: true,
+		Row: row, At: now, CollectionPage: true,
 	})
 	if err != nil {
 		t.Fatal(err)

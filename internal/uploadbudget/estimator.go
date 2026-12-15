@@ -52,6 +52,8 @@ const (
 	minStarvedSpan        = 5 * time.Second
 	maxEstimatorSamples   = 64
 	estimatorSampleMaxAge = 24 * time.Hour
+	observedBucketWidth   = time.Minute
+	observedBucketCount   = int(estimatorSampleMaxAge/observedBucketWidth) + 1
 
 	// Conservative scaling and safety floor for learned upload capacity.
 	conservativeFactorPct = 95
@@ -84,6 +86,11 @@ type sample struct {
 	concurrentStreams int
 }
 
+type throughputBucket struct {
+	start time.Time
+	kbps  int
+}
+
 type smoothSession struct {
 	firstAt     time.Time
 	lastAt      time.Time
@@ -105,8 +112,7 @@ type Estimator struct {
 	smoothFloorKbps    int
 	smoothFloorAt      time.Time
 	smoothFloorSession string
-	observedKbps       int
-	observedAt         time.Time
+	observed           [observedBucketCount]throughputBucket
 }
 
 // NewEstimator creates a passive upload capacity estimator.
@@ -149,8 +155,15 @@ func (e *Estimator) Observe(obs Observation) bool {
 	// Delivered data proves that the link has carried at least this much.
 	// This observation is diagnostic and never used as a configured ceiling.
 	e.mu.Lock()
-	if !at.Before(e.observedAt) && (agg >= e.observedKbps || at.Sub(e.observedAt) > estimatorSampleMaxAge) {
-		e.observedKbps, e.observedAt = agg, at
+	start := at.Truncate(observedBucketWidth)
+	minute := start.Unix() / int64(observedBucketWidth/time.Second)
+	slot := (minute%int64(observedBucketCount) + int64(observedBucketCount)) % int64(observedBucketCount)
+	bucket := &e.observed[slot]
+	switch {
+	case bucket.start.Equal(start):
+		bucket.kbps = max(bucket.kbps, agg)
+	case bucket.kbps == 0 || bucket.start.Before(start):
+		*bucket = throughputBucket{start: start, kbps: agg}
 	}
 	e.mu.Unlock()
 
@@ -569,8 +582,12 @@ func (e *Estimator) activeSmoothKbpsLocked(now time.Time) int {
 func (e *Estimator) ObservedKbps() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.now().Sub(e.observedAt) > estimatorSampleMaxAge {
-		return 0
+	oldest := e.now().Add(-estimatorSampleMaxAge).Truncate(observedBucketWidth)
+	var peak int
+	for _, bucket := range e.observed {
+		if !bucket.start.Before(oldest) {
+			peak = max(peak, bucket.kbps)
+		}
 	}
-	return e.observedKbps
+	return peak
 }

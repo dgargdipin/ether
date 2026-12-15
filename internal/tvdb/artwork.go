@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/artwork/selection"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -29,12 +30,12 @@ func (c *Client) Images(ctx context.Context, ref core.ProviderRef) (core.Artwork
 
 func (c *Client) images(ctx context.Context, typ core.MediaType, r record, lang string) (core.Artwork, error) {
 	var out core.Artwork
+	var previews []core.ArtworkImageFile
+	var dictionaryErr error
 	items := slices.Concat(r.Artworks, r.Artwork)
 	if len(items) > 0 {
 		types, _, err := get[[]artworkType](ctx, c, "/artwork/types", cachePolicy{fresh: 7 * 24 * time.Hour})
-		if err != nil {
-			return out, err
-		}
+		dictionaryErr = err
 		kinds := make(map[int64]string, len(types))
 		for _, t := range types {
 			kind := artworkKind(t.Slug)
@@ -43,21 +44,19 @@ func (c *Client) images(ctx context.Context, typ core.MediaType, r record, lang 
 			}
 			kinds[t.ID] = kind
 		}
+		pref := selection.New(artworkLanguage(lang), artworkLanguage(r.OriginalLanguage))
 		rank := func(item artworkRecord) int {
-			switch item.Language {
-			case lang:
-				return 0
-			case "":
-				return 1
-			case "eng":
-				return 2
-			default:
-				return 3
-			}
+			return pref.Rank(artworkLanguage(item.Language))
 		}
 		slices.SortStableFunc(items, func(a, b artworkRecord) int {
-			if diff := rank(a) - rank(b); diff != 0 {
+			if diff := rank(b) - rank(a); diff != 0 {
 				return diff
+			}
+			if rank(a) == -2 && (a.Language == "eng") != (b.Language == "eng") {
+				if a.Language == "eng" {
+					return -1
+				}
+				return 1
 			}
 			return compareScore(a.Score, b.Score)
 		})
@@ -66,14 +65,14 @@ func (c *Client) images(ctx context.Context, typ core.MediaType, r record, lang 
 			if path == "" {
 				continue
 			}
-			im := core.ArtworkImageFile{FilePath: path, Width: item.Width, Height: item.Height, ISO639: iso2(item.Language), VoteAvg: item.Score}
+			im := core.ArtworkImageFile{FilePath: path, Width: item.Width, Height: item.Height, ISO639: artworkLanguage(item.Language), VoteAvg: item.Score}
 			switch kinds[item.Type] {
 			case "poster":
 				out.Posters = append(out.Posters, im)
 			case "backdrop":
 				out.Backdrops = append(out.Backdrops, im)
 				if thumb := imageURL(item.Thumbnail); thumb != "" {
-					out.Still = append(out.Still, core.ArtworkImageFile{FilePath: thumb, ISO639: im.ISO639, VoteAvg: im.VoteAvg})
+					previews = append(previews, core.ArtworkImageFile{FilePath: thumb, ISO639: im.ISO639, VoteAvg: im.VoteAvg})
 				}
 			case "logo":
 				out.Logos = append(out.Logos, im)
@@ -91,7 +90,18 @@ func (c *Client) images(ctx context.Context, typ core.MediaType, r record, lang 
 			*group = append(*group, core.ArtworkImageFile{FilePath: path})
 		}
 	}
-	return out, nil
+	out.Still = append(out.Still, previews...)
+	return out, dictionaryErr
+}
+
+func artworkLanguage(value string) string {
+	if strings.EqualFold(value, "zhtw") {
+		return "zh-Hant-TW"
+	}
+	if value == "pt" {
+		return "pt-PT"
+	}
+	return selection.Locale(value)
 }
 
 func artworkKind(value string) string {

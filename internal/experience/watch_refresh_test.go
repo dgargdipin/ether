@@ -20,6 +20,7 @@ func TestWatchRefreshAfterCompletionAndAutoplayStop(t *testing.T) {
 	db := store.OpenTest(t)
 	watch := state.New(db, state.Options{})
 	ctx := context.Background()
+	defer func() { _ = watch.Close(ctx) }()
 	first, next := core.EpisodeKey(40290, 16, 3), core.EpisodeKey(40290, 16, 4)
 	const user = int64(7)
 	var notifications []core.WatchStatus
@@ -37,6 +38,9 @@ func TestWatchRefreshAfterCompletionAndAutoplayStop(t *testing.T) {
 	progress := func(k core.RatingKey, sec int, mode string) {
 		t.Helper()
 		if err := watch.Progress(ctx, user, k, time.Duration(sec)*time.Second, 40*time.Minute, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := watch.Flush(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -121,6 +125,7 @@ func TestAccountImportRefreshesWithoutHistoryChurn(t *testing.T) {
 	db := store.OpenTest(t)
 	watch := state.New(db, state.Options{})
 	ctx := context.Background()
+	defer func() { _ = watch.Close(ctx) }()
 	const user = int64(7)
 	var keys []core.RatingKey
 	unsubscribe := subscribeWatchRefresh(watch, func(_ int64, k core.RatingKey) {
@@ -134,11 +139,17 @@ func TestAccountImportRefreshesWithoutHistoryChurn(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := watch.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if len(keys) != 0 {
 		t.Fatalf("history import refreshed the library: %+v", keys)
 	}
 	watched := true
 	if err := watch.ApplyRemote(ctx, user, core.MovieKey(2), &watched, time.Unix(20, 0), nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := watch.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if len(keys) != 1 || keys[0] != core.MovieKey(2) {

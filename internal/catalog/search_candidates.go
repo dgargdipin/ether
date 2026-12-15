@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -35,7 +34,7 @@ func (c *Catalog) viewerPolicyFacts(ctx context.Context) core.TitleFacts {
 // gain the rest of what the caller's policy and filters read, a title the
 // caller judges on its full facts is read in full, and the others are
 // recorded partial for the caller's page.
-func (c *Catalog) finishCandidates(ctx context.Context, cand *core.SearchCandidates, items []core.Title, partial map[core.RatingKey]bool, have core.TitleFacts) error {
+func (c *Catalog) finishCandidates(ctx context.Context, cand *core.SearchCandidates, items []core.Title, partial map[core.RatingKey]bool, have core.TitleFacts, episodeAirDeferred bool) error {
 	var rows []core.Title
 	var at []int
 	for i := range items {
@@ -48,7 +47,15 @@ func (c *Catalog) finishCandidates(ctx context.Context, cand *core.SearchCandida
 		return nil
 	}
 	need := (cand.Facts | c.policyFacts(c.visibilityFor(ctx)) | c.viewerPolicyFacts(ctx)) &^ have
-	if err := c.hydrateFacts(ctx, rows, need); err != nil {
+	var err error
+	if episodeAirDeferred {
+		// Availability and alternate episode orders read the air date of
+		// ranked candidates. Read it here even if no policy facts are missing.
+		err = c.hydrateRows(ctx, rows, factSet(need), false)
+	} else {
+		err = c.hydrateFacts(ctx, rows, need)
+	}
+	if err != nil {
 		return err
 	}
 	var full []int
@@ -97,6 +104,23 @@ func (c *Catalog) SearchDetails(ctx context.Context, items []core.Title) ([]core
 	if err := c.readSearchFull(ctx, out, at); err != nil {
 		return nil, err
 	}
+	// A full read restores the stored coordinates. Reapply the effective
+	// episode order after hydration so alternate-order results keep their
+	// display title, air date and parent, as well as their rank.
+	var episodes []core.Title
+	var episodeAt []int
+	for _, i := range at {
+		if out[i].Type == core.TypeEpisode {
+			episodes = append(episodes, out[i])
+			episodeAt = append(episodeAt, i)
+		}
+	}
+	if err := c.ProjectEpisodeTitles(ctx, episodes); err != nil {
+		return nil, err
+	}
+	for j, i := range episodeAt {
+		out[i] = episodes[j]
+	}
 	return out, nil
 }
 
@@ -107,11 +131,16 @@ func (c *Catalog) SearchDetails(ctx context.Context, items []core.Title) ([]core
 func (c *Catalog) SearchListDetails(ctx context.Context, items []core.Title) ([]core.Title, error) {
 	cand := core.SearchCandidatesFrom(ctx)
 	out := slices.Clone(items)
-	var rows []core.Title
-	var at []int
+	var rows, episodes []core.Title
+	var at, episodeAt []int
 	for i := range out {
 		if cand.Partial(out[i].Key) {
 			t := out[i]
+			if t.Type == core.TypeEpisode {
+				episodes = append(episodes, t)
+				episodeAt = append(episodeAt, i)
+				continue
+			}
 			// The facts the window read are read again with the list's.
 			t.Genres, t.Studios, t.Countries, t.Keywords, t.AlternativeTitles = nil, nil, nil, nil, nil
 			t.Cast, t.Directors, t.Writers, t.Crew = nil, nil, nil, nil
@@ -119,14 +148,22 @@ func (c *Catalog) SearchListDetails(ctx context.Context, items []core.Title) ([]
 			at = append(at, i)
 		}
 	}
-	if len(rows) == 0 {
-		return out, nil
-	}
 	if err := c.hydrateListSlice(ctx, rows); err != nil {
 		return nil, err
 	}
 	for j, i := range at {
 		out[i] = rows[j]
+	}
+	if len(episodes) > 0 {
+		// Read canonical coordinates before applying the selected order again.
+		// List hydration uses those coordinates for absolute episode numbers.
+		full, err := c.SearchDetails(ctx, episodes)
+		if err != nil {
+			return nil, err
+		}
+		for j, i := range episodeAt {
+			out[i] = full[j]
+		}
 	}
 	return out, nil
 }
@@ -142,17 +179,18 @@ func (c *Catalog) readSearchFull(ctx context.Context, items []core.Title, at []i
 	for j, i := range at {
 		keys[j] = items[i].Key
 	}
-	c.PreloadStored(ctx, keys)
+	batch, err := c.readStoredBatch(ctx, keys)
+	if err != nil {
+		return err
+	}
 	for _, i := range at {
-		st, err := c.loadByKey(ctx, items[i].Key)
-		if errors.Is(err, core.ErrNotFound) {
+		st, ok := batch[items[i].Key]
+		if !ok {
 			continue
-		}
-		if err != nil {
-			return err
 		}
 		full := st.t
 		full.SearchScore = items[i].SearchScore
+		full.SearchExactName = items[i].SearchExactName
 		// Search and browse project the selected show order onto the page.
 		// Keep that projection when replacing a partial title with its facts.
 		full.EpisodeOrder = items[i].EpisodeOrder

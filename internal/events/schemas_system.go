@@ -12,7 +12,21 @@ const (
 	EventSystemBackupCompleted     = "system.backup.completed"
 	EventSystemBackupFailed        = "system.backup.failed"
 	EventSystemDiskLow             = "system.disk.low"
+	EventSystemProblemOpened       = "system.problem.opened"
+	EventSystemProblemResolved     = "system.problem.resolved"
 )
+
+// SystemProblemPayload describes a problem in the console's Problems page.
+type SystemProblemPayload struct {
+	ProblemID   string `json:"problemId" event:"label=Problem ID;example=prb_1f2e3d4c5b6a7980"`
+	Kind        string `json:"kind" event:"label=Kind;desc=What sort of problem it is;example=indexer.outage"`
+	Severity    string `json:"severity" event:"label=Severity;enum=critical|warning|info;example=warning"`
+	Headline    string `json:"headline" event:"label=Headline;desc=Plain-language summary;example=Movie Indexer isn't answering"`
+	SubjectKind string `json:"subjectKind" event:"label=Subject kind;example=indexer"`
+	SubjectID   string `json:"subjectId" event:"label=Subject ID;example=idx-movies"`
+	SubjectName string `json:"subjectName" event:"label=Subject name;example=Movie Indexer"`
+	Occurrences int    `json:"occurrences" event:"label=Occurrences;example=3"`
+}
 
 type SystemServerStartedPayload struct {
 	Version   string `json:"version" event:"label=Version;desc=Ether server version;example=0.3.17"`
@@ -227,6 +241,26 @@ func RegisterSystemSchemas(r *Registry) {
 			Error:               "no space left on device",
 			ConsecutiveFailures: 2,
 		},
+	})
+
+	problemSample := SystemProblemPayload{
+		ProblemID: "prb_1f2e3d4c5b6a7980", Kind: "indexer.outage", Severity: "warning",
+		Headline: "Movie Indexer isn't answering", SubjectKind: "indexer", SubjectID: "idx-movies",
+		SubjectName: "Movie Indexer", Occurrences: 3,
+	}
+	mustRegisterBuiltin[SystemProblemPayload](r, EventSchema{
+		Type:        EventSystemProblemOpened,
+		Label:       "Problem Found",
+		Description: "Ether noticed something going wrong and opened a problem on the Problems page.",
+		LegacyNames: []string{"problem.opened"},
+		Sample:      problemSample,
+	})
+	mustRegisterBuiltin[SystemProblemPayload](r, EventSchema{
+		Type:        EventSystemProblemResolved,
+		Label:       "Problem Fixed",
+		Description: "A problem cleared up by itself or was marked fixed.",
+		LegacyNames: []string{"problem.resolved"},
+		Sample:      problemSample,
 	})
 
 	mustRegisterBuiltin[SystemDiskLowPayload](r, EventSchema{

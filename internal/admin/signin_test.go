@@ -163,8 +163,8 @@ func TestSignInWithPlex(t *testing.T) {
 
 	// A failure to issue the session keeps the approved sign-in retryable.
 	sessions.fail = errors.New("database is locked")
-	if code, body := poll(handle); code != http.StatusServiceUnavailable || body["token"] != nil {
-		t.Fatalf("failed session: %d %v", code, body)
+	if code, body := poll(handle); code != http.StatusServiceUnavailable || body["token"] != nil || strings.Contains(fmt.Sprint(body), "database is locked") {
+		t.Fatalf("failed session (the error stays in the log): %d %v", code, body)
 	}
 	sessions.fail = nil
 

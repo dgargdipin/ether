@@ -64,3 +64,17 @@ it("omits the channel list and preserves channel policy when disabling TV", asyn
   expect(screen.queryByText("Allowed channels")).not.toBeInTheDocument();
   expect(paths.some((path) => path.endsWith("/livetv/channels"))).toBe(false);
 });
+it("lets the owner allow a viewer to record Live TV", async () => {
+  const policy = { userId: 2, disabled: false, restricted: false, favorites: [], maxRating: "" };
+  let saved: unknown;
+  requests((_path, init) => {
+    if (init?.method === "PUT") saved = JSON.parse(String(init.body));
+    return policy;
+  });
+  render(<ViewerLiveTVAccess viewerId={2} />);
+  const record = await screen.findByRole("switch", { name: "Can record" });
+  expect(record).not.toBeChecked();
+  await userEvent.click(record);
+  await userEvent.click(screen.getByRole("button", { name: /Save/ }));
+  await waitFor(() => expect(saved).toEqual({ ...policy, record: true }));
+});

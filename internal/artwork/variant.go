@@ -2,7 +2,6 @@ package artwork
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
@@ -14,6 +13,8 @@ func (im *Images) Variant(ctx context.Context, data []byte, contentType, transfo
 	if kitimages.NoStore(ctx) {
 		return render(ctx)
 	}
-	key := fmt.Sprintf("image-variant-v1/%x/%s/%s", sha256.Sum256(data), contentType, transform)
-	return im.get(ctx, key, render)
+	// A cache entry noted for this request has its digest already.
+	sum := kitimages.SumFor(ctx, data)
+	key := fmt.Sprintf("image-variant-v1/%x/%s/%s", sum, contentType, transform)
+	return im.get(im.variantContext(ctx, sum), key, render)
 }

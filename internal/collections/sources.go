@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -24,11 +25,13 @@ const maxRemoteLookupsPerRun = 100
 // order (full titles when they came from TMDB, so they can be joined to the
 // catalogue), plus problems worth showing the owner.
 type sourceResult struct {
-	err      error
-	titles   []core.Title
-	keys     []core.RatingKey // keys known to be in the catalogue already
-	all      bool             // the whole catalogue
-	warnings []string
+	err         error
+	titles      []core.Title
+	keys        []core.RatingKey // keys known to be in the catalogue already
+	all         bool             // the whole catalogue
+	warnings    []string
+	incomplete  bool
+	partialList string
 	// assured lists, per title, the rules TMDB guaranteed when the rules
 	// were pushed into this source's discover query.
 	assured map[core.RatingKey][]*rule
@@ -40,6 +43,9 @@ type sourceResult struct {
 
 // kindsFor maps a media type to TMDB endpoint kinds.
 func kindsFor(mediaType string) []string {
+	if isPluginMediaType(mediaType) {
+		return nil
+	}
 	switch mediaType {
 	case MediaMovie:
 		return []string{"movie"}
@@ -98,7 +104,7 @@ func (s *Service) region(src string) string {
 // "all", the spec's rules are added to the query where TMDB can express
 // them, so the source returns the titles that match (not just the most
 // popular ones) and exact rules are guaranteed for what comes back.
-func (s *Service) discoverInto(ctx context.Context, sp *core.CollectionSpec, kind string, q url.Values, rules []*rule, want int, res *sourceResult, what string) {
+func (s *Service) discoverInto(ctx context.Context, sp *core.CollectionSpec, kind string, q url.Values, rules []*rule, want int, res *sourceResult, what string, now time.Time) {
 	var covered []*rule
 	if sp.Match == MatchAll {
 		for _, r := range rules {
@@ -106,7 +112,7 @@ func (s *Service) discoverInto(ctx context.Context, sp *core.CollectionSpec, kin
 				continue
 			}
 			extra := url.Values{}
-			if ok, exact := s.translateDiscover(ctx, r, kind, extra); ok && mergeParams(q, extra) && exact {
+			if ok, exact := s.translateDiscover(ctx, r, kind, extra, now); ok && mergeParams(q, extra) && exact {
 				covered = append(covered, r)
 			}
 		}
@@ -116,6 +122,7 @@ func (s *Service) discoverInto(ctx context.Context, sp *core.CollectionSpec, kin
 	}
 	items, total, err := s.api.discover(ctx, kind, q, want, pagesFor(want))
 	if err != nil {
+		res.incomplete = true
 		res.warnings = append(res.warnings, fmt.Sprintf("TMDB %s: %v", what, err))
 		var partial *partialListError
 		if !errors.As(err, &partial) {
@@ -198,12 +205,12 @@ func stricter(k, a, b string) string {
 
 // gather runs one source through its registered kind. Unknown kinds are
 // skipped silently here; Validate rejects them before a spec is saved.
-func (s *Service) gather(ctx context.Context, sp *core.CollectionSpec, src core.CollectionSource, rules []*rule) sourceResult {
+func (s *Service) gather(ctx context.Context, sp *core.CollectionSpec, src core.CollectionSource, rules []*rule, now time.Time) sourceResult {
 	kinds := kindsFor(sp.MediaType)
 	if src.MediaType == MediaMovie || src.MediaType == MediaShow {
 		kinds = kindsFor(src.MediaType)
 	}
-	g := &Gather{Ctx: ctx, Svc: s, Spec: sp, Src: src, Rules: rules, Want: wantFor(sp), Kinds: kinds}
+	g := &Gather{Ctx: ctx, Svc: s, Spec: sp, Src: src, Rules: rules, Want: wantFor(sp), Kinds: kinds, now: now}
 	if k, ok := s.kindRegistry().Lookup(src.Kind); ok {
 		k.Gather(g)
 	} else if strings.HasPrefix(src.Kind, "plugin:") {
@@ -545,6 +552,15 @@ func (s *Service) lookupExternal(ctx context.Context, source, id, wantType strin
 // lookup; deferred reports that one was needed but the budget was spent.
 func (s *Service) resolveRef(ctx context.Context, source string, r extRef, allowPage func() bool, allowRemote func() bool, report func(error)) (core.RatingKey, bool) {
 	if r.MetadataProvider != "" && r.ProviderID != "" {
+		typ := core.MediaType(r.Type)
+		ids := core.IDs{TMDB: r.TMDB, IMDB: r.IMDB, TVDB: r.TVDB}
+		if cat, ok := s.cat.(interface {
+			CachedMetadataMatch(context.Context, core.MediaType, core.IDs) core.RatingKey
+		}); ok {
+			if key := cat.CachedMetadataMatch(ctx, typ, ids); key != 0 {
+				return key, false
+			}
+		}
 		if cat, ok := s.cat.(interface {
 			MaterializeMetadata(context.Context, string, core.MetadataRequest) (*core.Title, error)
 		}); ok {
@@ -552,12 +568,12 @@ func (s *Service) resolveRef(ctx context.Context, source string, r extRef, allow
 			if refCat, ok := s.cat.(interface {
 				HasMetadataRef(context.Context, string, core.MediaType, string) bool
 			}); ok {
-				hasCached = refCat.HasMetadataRef(ctx, r.MetadataProvider, core.MediaType(r.Type), r.ProviderID)
+				hasCached = refCat.HasMetadataRef(ctx, r.MetadataProvider, typ, r.ProviderID)
 			}
 			if !hasCached && allowRemote != nil && !allowRemote() {
 				return 0, true
 			}
-			title, err := cat.MaterializeMetadata(ctx, r.MetadataProvider, core.MetadataRequest{ID: r.ProviderID, Type: core.MediaType(r.Type), IDs: core.IDs{TMDB: r.TMDB, IMDB: r.IMDB, TVDB: r.TVDB}})
+			title, err := cat.MaterializeMetadata(ctx, r.MetadataProvider, core.MetadataRequest{ID: r.ProviderID, Type: typ, IDs: ids})
 			if err == nil && title != nil {
 				return title.Key, false
 			}
@@ -732,20 +748,36 @@ func (s *Service) titlesForBounded(ctx context.Context, keys []core.RatingKey, a
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	loaded, err := loadTitles(ctx, s.db, keys)
-	if err != nil {
-		s.log.Debug("collections: load titles", "err", err)
+	catKeys, plugKeys := splitPluginKeys(keys)
+	var loaded []core.Title
+	if len(catKeys) > 0 {
+		var err error
+		loaded, err = loadTitles(ctx, s.db, catKeys)
+		if err != nil {
+			s.log.Debug("collections: load titles", "err", err)
+		}
 	}
-	have := make(map[core.RatingKey]core.Title, len(loaded))
+	have := make(map[core.RatingKey]core.Title, len(loaded)+len(plugKeys))
 	for _, t := range loaded {
 		have[t.Key] = t
+	}
+	if len(plugKeys) > 0 {
+		if pc := s.pluginCatalog(); pc != nil {
+			plugTitles, err := pc.Titles(ctx, plugKeys)
+			if err != nil {
+				s.log.Debug("collections: load plugin titles", "err", err)
+			}
+			for _, t := range plugTitles {
+				have[t.Key] = t
+			}
+		}
 	}
 	digitalGate := s.catCfg != nil && s.catCfg().ReleaseMode == config.ModeDigital
 	now := s.now()
 	deferred := map[core.RatingKey]bool{}
 	var toFetch []core.RatingKey
 	var reloadDBKeys []core.RatingKey
-	for _, k := range keys {
+	for _, k := range catKeys {
 		t, ok := have[k]
 		if !ok {
 			if allowRemote != nil && !allowRemote() {
@@ -801,7 +833,7 @@ func (s *Service) titlesForBounded(ctx context.Context, keys []core.RatingKey, a
 	out := make([]core.Title, 0, len(keys))
 	seen := map[core.RatingKey]bool{}
 	for _, k := range keys {
-		if t, ok := have[k]; ok && !seen[k] && (t.Type == core.TypeMovie || t.Type == core.TypeShow) {
+		if t, ok := have[k]; ok && !seen[k] && (k.IsPluginKey() || t.Type == core.TypeMovie || t.Type == core.TypeShow) {
 			seen[k] = true
 			out = append(out, t)
 		}

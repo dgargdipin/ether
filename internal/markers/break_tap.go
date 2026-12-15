@@ -35,14 +35,14 @@ func PlaybackBreakInput(ps *core.PlaySession) BreakInput {
 }
 
 // BreakTap samples already decoded limited-range Y and signed little-endian PCM.
-// It performs no I/O, allocation per frame, buffering of media or extra decode.
+// It performs no I/O, buffering of media or extra decode.
 // Every frame samples <=2304 luma values plus its cheap audio RMS envelope.
 // Only verified positive points survive a partial viewing; no empty full-scan
 // cache entry is created from a tune, seek or interrupted programme.
 type BreakTap struct {
 	signals                  breakSignals
-	blackStart, silenceStart float64
-	last                     float64
+	blackStart, silenceStart time.Duration
+	last                     time.Duration
 	started                  bool
 	duration                 time.Duration
 }
@@ -54,8 +54,8 @@ func (t *BreakTap) Frame(at, span time.Duration, y, pcm []byte, width, height in
 	if width < 1 || height < 1 || len(y) < width*height || span <= 0 {
 		return
 	}
-	start, end := at.Seconds(), (at + span).Seconds()
-	if t.started && (start < t.last-.001 || start-t.last > .15) {
+	start, end := at, at+span
+	if t.started && (start < t.last-time.Millisecond || start-t.last > 150*time.Millisecond) {
 		t.blackStart = -1
 		t.silenceStart = -1
 	}
@@ -74,9 +74,7 @@ func (t *BreakTap) Frame(at, span time.Duration, y, pcm []byte, width, height in
 		t.blackStart = start
 	}
 	if !black && t.blackStart >= 0 {
-		if len(t.signals.black) < 4096 {
-			t.signals.black = append(t.signals.black, breakRun{t.blackStart, start})
-		}
+		t.signals.black = append(t.signals.black, breakRun{t.blackStart.Seconds(), start.Seconds()})
 		t.blackStart = -1
 	}
 	var sum int64
@@ -91,9 +89,7 @@ func (t *BreakTap) Frame(at, span time.Duration, y, pcm []byte, width, height in
 		t.silenceStart = start
 	}
 	if !silent && t.silenceStart >= 0 {
-		if len(t.signals.silent) < 4096 {
-			t.signals.silent = append(t.signals.silent, breakRun{t.silenceStart, start})
-		}
+		t.signals.silent = append(t.signals.silent, breakRun{t.silenceStart.Seconds(), start.Seconds()})
 		t.silenceStart = -1
 	}
 	t.last = end
@@ -102,7 +98,7 @@ func (t *BreakTap) Points() []BreakPoint {
 	signals := t.signals
 
 	if t.silenceStart >= 0 {
-		signals.silent = append(append([]breakRun(nil), signals.silent...), breakRun{t.silenceStart, t.last})
+		signals.silent = append(append([]breakRun(nil), signals.silent...), breakRun{t.silenceStart.Seconds(), t.last.Seconds()})
 	}
 	return combineBreakSignals(signals, t.duration)
 }
@@ -130,7 +126,7 @@ func (a *BreakAnalyzer) ObservePoints(ctx context.Context, in BreakInput, points
 	if err = json.Unmarshal([]byte(raw), &prior); err != nil {
 		return err
 	}
-	merged := SelectBreaks(append(prior, points...), in.Info.Duration.Milliseconds(), 256, 60000)
+	merged := normalizeBreakPoints(append(prior, points...), in.Info.Duration.Milliseconds())
 	b, err := json.Marshal(merged)
 	if err != nil {
 		return err
@@ -178,5 +174,8 @@ func (a *BreakAnalyzer) cachedBreakFacts(ctx context.Context, in BreakInput) ([]
 	if err = rows.Err(); err != nil {
 		return nil, false, false, err
 	}
-	return SelectBreaks(points, in.Info.Duration.Milliseconds(), 256, 60000), found, full, nil
+	if found && !full {
+		points = append(points, ChapterBreaks(in.Info)...)
+	}
+	return normalizeBreakPoints(points, in.Info.Duration.Milliseconds()), found, full, nil
 }

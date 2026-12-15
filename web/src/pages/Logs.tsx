@@ -3,118 +3,237 @@ import {
   Button,
   EmptyState,
   Input,
+  Popover,
+  SearchSelect,
   Switch,
   confirmDialog,
   toast,
   cn,
 } from "@braedonsaunders/appkit-ui";
-import { CircleDot, Download, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
 import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+  ChevronDown,
+  Download,
+  RefreshCw,
+  ScrollText,
+  Search,
+  Settings,
+  Trash2,
+} from "lucide-react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { ActionMenu } from "../components/ActionMenu";
+import { ConfigSection } from "../components/ConfigSection";
+import { Drawer } from "../components/Drawer";
+import { SaveBarHost } from "../components/SaveBar";
 import { ErrorPanel, LoadingRows } from "../components/feedback";
-import { Segmented } from "../components/fields";
-import { getLocale, localized, t, tn } from "../i18n";
-import { api, apiBlob, API_BASE, errorMessage, getToken, SESSION_HEADER } from "../lib/api";
+import { getLocale, localized, t } from "../i18n";
+import {
+  api,
+  apiBlob,
+  API_BASE,
+  API_CALL_HEADERS,
+  errorMessage,
+  getToken,
+  SESSION_HEADER,
+} from "../lib/api";
 import { useDebouncedValue } from "../lib/hooks";
-import type { LogEntry } from "../lib/types";
+import type { LogEntry, LogFacets, LogSnapshot, LogSummary } from "../lib/types";
 import { createStreamParser } from "../lib/stream";
-import { RecordProblem } from "./RecordProblem";
+import { LOG_LEVEL, TELEMETRY } from "./settings/schema";
 
 const LEVELS = localized(() => [
-  { value: "", label: t("All") },
+  { value: "all", label: t("All") },
   { value: "debug", label: t("Debug+") },
   { value: "info", label: t("Info+") },
   { value: "warn", label: t("Warnings+") },
   { value: "error", label: t("Errors") },
 ]);
 
-function levelVariant(l: string): "destructive" | "warning" | "info" | "secondary" {
-  const v = l.toLowerCase();
-  return v.startsWith("err")
+const CATEGORIES = localized(() => [
+  { value: "server", label: t("Server") },
+  { value: "playback", label: t("Playback") },
+  { value: "sources", label: t("Sources") },
+  { value: "apps", label: t("Apps") },
+  { value: "library", label: t("Library") },
+  { value: "livetv", label: t("Live TV") },
+  { value: "plugins", label: t("Plugins") },
+  { value: "accounts", label: t("Accounts") },
+  { value: "notifications", label: t("Notifications") },
+  { value: "other", label: t("Other") },
+]);
+
+function levelVariant(entry: LogEntry): "destructive" | "warning" | "info" | "secondary" {
+  const legacy: Record<string, number> = { DEBUG: -4, INFO: 0, WARN: 4, ERROR: 8 };
+  const [name = "", offset = "0"] = entry.level.toUpperCase().split("+");
+  const severity = entry.severity ?? (legacy[name] ?? 0) + Number(offset);
+  return severity >= 8
     ? "destructive"
-    : v.startsWith("warn")
+    : severity >= 4
       ? "warning"
-      : v === "info"
+      : severity >= 0
         ? "info"
         : "secondary";
 }
 
+const LOG_LIMIT = 1000;
+
+type LogUpdate =
+  | { type: "snapshot"; snapshot: LogSnapshot }
+  | { type: "facets"; summary: LogSummary }
+  | { type: "entry"; entry: LogEntry }
+  | { type: "clear"; oldestId?: number };
+
+interface LogList {
+  entries: LogEntry[] | null;
+  components: string[];
+  facets: LogFacets;
+  oldestId: number;
+  newestId: number;
+}
+
+const EMPTY_LOG_LIST: LogList = {
+  entries: null,
+  components: [],
+  facets: {},
+  oldestId: 0,
+  newestId: 0,
+};
+
+function compareLogEntries(a: LogEntry, b: LogEntry): number {
+  return Date.parse(b.time) - Date.parse(a.time) || b.id - a.id;
+}
+
+function updateLogList(list: LogList, update: LogUpdate): LogList {
+  if (update.type === "entry") {
+    const { entry } = update;
+    if (entry.id <= list.newestId || entry.id < list.oldestId) return list;
+    let entries = [...(list.entries ?? []), entry];
+    if (entries.length > LOG_LIMIT) {
+      // The server's limit selects the most recently captured rows by ID.
+      const oldest = entries.reduce((first, row) => Math.min(first, row.id), entry.id);
+      entries = entries.filter((row) => row.id !== oldest);
+    }
+    return { ...list, newestId: entry.id, entries: entries.sort(compareLogEntries) };
+  }
+  if (update.type === "clear") {
+    const oldestId = Math.max(list.oldestId, update.oldestId ?? list.newestId + 1);
+    return { ...list, oldestId, entries: list.entries?.filter((row) => row.id >= oldestId) ?? [] };
+  }
+  const summary = update.type === "snapshot" ? update.snapshot : update.summary;
+  const { components, categoryCounts, componentCounts } = summary;
+  const facets = { categoryCounts, componentCounts };
+  if (update.type === "snapshot") {
+    const entries = [...(update.snapshot.entries ?? [])].sort(compareLogEntries);
+    const newestId = summary.newestId ?? entries.reduce((last, row) => Math.max(last, row.id), 0);
+    return {
+      entries,
+      newestId,
+      oldestId: summary.oldestId ?? 0,
+      components: components ?? [],
+      facets,
+    };
+  }
+  const oldestId = Math.max(list.oldestId, summary.oldestId ?? 0);
+  const entries =
+    oldestId === list.oldestId
+      ? list.entries
+      : (list.entries?.filter((row) => row.id >= oldestId) ?? null);
+  return { ...list, entries, oldestId, components: components ?? list.components, facets };
+}
+
 export default function Logs() {
-  const [entries, setEntries] = useState<LogEntry[] | null>(null);
-  const [total, setTotal] = useState(0);
-  const [level, setLevel] = useState("");
+  const [list, setList] = useState(EMPTY_LOG_LIST);
+  const { entries, components, facets } = list;
+  const [params, setParams] = useSearchParams();
+  const level = params.get("level") ?? "";
+  const categories = CATEGORIES.filter(({ value }) =>
+    (params.get("category") ?? "").split(",").includes(value),
+  ).map(({ value }) => value);
+  const category = categories.join(",");
+  const component = params.get("component") ?? "";
+  const setFilter = (key: string, value: string) => {
+    const next = new URLSearchParams(params);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    setParams(next, { replace: true });
+  };
+  const [categoriesOpen, setCategoriesOpen] = useState(false);
+  const [selectedEntry, setSelectedEntry] = useState<LogEntry | null>(null);
+  const requestID = useRef(0);
   const [q, setQ] = useState("");
   const query = useDebouncedValue(q, 250);
   const [follow, setFollow] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const [params] = useSearchParams();
-  const [record, setRecord] = useState(params.get("record") === "1");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsFooter, setSettingsFooter] = useState<HTMLDivElement | null>(null);
+  const closeSettings = () => setSettingsOpen(false);
+
+  const applyUpdate = useCallback((update: LogUpdate) => {
+    requestID.current++;
+    setList((current) => updateLogList(current, update));
+    setError(null);
+  }, []);
 
   const load = useCallback(async () => {
+    const id = ++requestID.current;
     try {
-      const r = await api.logs({ limit: 1000, level, q: query });
-      setEntries(
-        [...(r.entries ?? [])].reverse().sort((a, b) => Date.parse(b.time) - Date.parse(a.time)),
-      );
-      setTotal(r.total);
-      setError(null);
+      const snapshot = await api.logs({ limit: LOG_LIMIT, level, q: query, category, component });
+      if (requestID.current === id) applyUpdate({ type: "snapshot", snapshot });
     } catch (e) {
-      setError(e);
+      if (requestID.current === id) setError(e);
     }
-  }, [level, query]);
+  }, [applyUpdate, level, query, category, component]);
 
-  useEffect(() => {
+  const currentLoad = useRef(load);
+  useLayoutEffect(() => {
+    currentLoad.current = load;
+    setList(EMPTY_LOG_LIST);
+    setSelectedEntry(null);
+    setError(null);
     void load();
+    return () => {
+      requestID.current++;
+    };
   }, [load]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!follow) return;
     const ctl = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const connect = async () => {
       try {
         const response = await fetch(
-          API_BASE + "/logs/stream?" + new URLSearchParams({ level, q: query }),
+          API_BASE +
+            "/logs/stream?" +
+            new URLSearchParams({ level, q: query, category, component }),
           {
-            headers: { Accept: "text/event-stream", [SESSION_HEADER]: getToken() ?? "" },
+            headers: {
+              ...API_CALL_HEADERS,
+              Accept: "text/event-stream, application/json",
+              [SESSION_HEADER]: getToken() ?? "",
+            },
+            redirect: "manual",
             signal: ctl.signal,
           },
         );
-        if (response.status === 401 || response.status === 403) return;
+        if (
+          response.status === 401 ||
+          response.status === 403 ||
+          response.type === "opaqueredirect"
+        )
+          return;
         if (!response.ok || !response.body) throw new Error(response.statusText);
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
-        let lastID = 0;
         const parser = createStreamParser((event) => {
           if (ctl.signal.aborted) return;
           if (event.type === "snapshot") {
-            const snapshot = JSON.parse(event.data) as {
-              entries: LogEntry[] | null;
-              total: number;
-            };
-            lastID = Math.max(0, ...(snapshot.entries ?? []).map((e) => e.id));
-            setEntries([...(snapshot.entries ?? [])].reverse());
-            setTotal(snapshot.total);
+            applyUpdate({ type: "snapshot", snapshot: JSON.parse(event.data) as LogSnapshot });
+          } else if (event.type === "facets") {
+            applyUpdate({ type: "facets", summary: JSON.parse(event.data) as LogSummary });
           } else if (event.type === "entry") {
-            const update = JSON.parse(event.data) as { entry: LogEntry; total: number };
-            const entry = update.entry;
-            if (entry.id <= lastID) return;
-            lastID = entry.id;
-            setTotal(update.total);
-            setEntries((old) => {
-              if (old?.some((e) => e.id === entry.id)) return old;
-              return [entry, ...(old ?? [])].slice(0, 1000);
-            });
+            const { entry } = JSON.parse(event.data) as { entry: LogEntry };
+            applyUpdate({ type: "entry", entry });
           }
-          setError(null);
         });
         try {
           while (!ctl.signal.aborted) {
@@ -135,23 +254,10 @@ export default function Logs() {
       ctl.abort();
       clearTimeout(timer);
     };
-  }, [follow, level, query]);
+  }, [applyUpdate, follow, level, query, category, component]);
 
-  const visible = useMemo(() => {
-    const ranks: Record<string, number> = { debug: 0, info: 1, warn: 2, error: 3 };
-    const needle = query.trim().toLowerCase();
-    return (
-      entries?.filter(
-        (entry) =>
-          (!level || (ranks[entry.level.toLowerCase()] ?? 1) >= (ranks[level] ?? 1)) &&
-          (!needle ||
-            entry.message.toLowerCase().includes(needle) ||
-            Object.entries(entry.attrs ?? {}).some(([k, v]) =>
-              (k + "=" + v).toLowerCase().includes(needle),
-            )),
-      ) ?? []
-    );
-  }, [entries, level, query]);
+  const categoryLabel = (value?: string) =>
+    CATEGORIES.find((item) => item.value === value)?.label ?? value;
 
   const clear = async () => {
     if (
@@ -164,8 +270,10 @@ export default function Logs() {
     )
       return;
     try {
-      await api.clearLogs();
-      await load();
+      const { oldestId } = await api.clearLogs();
+      applyUpdate({ type: "clear", oldestId });
+      setSelectedEntry(null);
+      await currentLoad.current();
       toast.success(t("Logs cleared"));
     } catch (e) {
       toast.error(t("Couldn't clear logs"), { description: errorMessage(e) });
@@ -192,18 +300,112 @@ export default function Logs() {
   };
 
   return (
-    <section aria-label={t("Logs")} className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-fg-muted">
-          {tn(
-            total,
-            "Newest entries first. {count} entry retained in memory.",
-            "Newest entries first. {count} entries retained in memory.",
-          )}
-        </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setRecord(true)}>
-            <CircleDot size={14} /> {t("Record a problem")}
+    <section aria-label={t("Logs")} className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2" role="search">
+        <div className="relative min-w-32 flex-1 sm:max-w-sm">
+          <Search
+            size={14}
+            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
+            aria-hidden
+          />
+          <Input
+            type="search"
+            className="h-9 pl-8"
+            placeholder={t("Filter messages…")}
+            value={q}
+            onChange={(e) => setQ(e.currentTarget.value)}
+            aria-label={t("Filter logs")}
+          />
+        </div>
+        <SearchSelect
+          ariaLabel={t("Minimum level")}
+          searchable={false}
+          className="w-28"
+          value={level || "all"}
+          onChange={(value) => setFilter("level", value === "all" ? "" : value)}
+          options={LEVELS}
+        />
+        <Popover
+          open={categoriesOpen}
+          onOpenChange={setCategoriesOpen}
+          align="start"
+          className="w-72 max-w-[calc(100vw-1rem)] p-2"
+          trigger={
+            <Button
+              variant="outline"
+              aria-label={t("Category")}
+              aria-expanded={categoriesOpen}
+              onClick={() => setCategoriesOpen(!categoriesOpen)}
+            >
+              {categories.length === 1 ? categoryLabel(categories[0]) : t("Category")}
+              {categories.length > 1 && <Badge variant="secondary">{categories.length}</Badge>}
+              <ChevronDown size={14} aria-hidden />
+            </Button>
+          }
+        >
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label={t("Category")}>
+            {[{ value: "", label: t("All categories") }, ...CATEGORIES].map(({ value, label }) => {
+              const count = value
+                ? (facets.categoryCounts?.[value] ?? 0)
+                : Object.values(facets.categoryCounts ?? {}).reduce((sum, n) => sum + n, 0);
+              const active = value ? categories.includes(value) : categories.length === 0;
+              return (
+                <Button
+                  key={value}
+                  size="sm"
+                  variant={active ? "default" : "outline"}
+                  className="rounded-full"
+                  aria-pressed={active}
+                  onClick={() =>
+                    setFilter(
+                      "category",
+                      value
+                        ? (active
+                            ? categories.filter((item) => item !== value)
+                            : [...categories, value]
+                          ).join(",")
+                        : "",
+                    )
+                  }
+                >
+                  {label} <span className="tabular-nums">{count}</span>
+                </Button>
+              );
+            })}
+          </div>
+        </Popover>
+        <SearchSelect
+          ariaLabel={t("Component")}
+          className="w-36"
+          value={component ? `component:${component}` : "all"}
+          onChange={(value) =>
+            setFilter("component", value === "all" ? "" : value.slice("component:".length))
+          }
+          options={[
+            { value: "all", label: t("All components") },
+            ...[
+              ...new Set([...components, ...Object.keys(facets.componentCounts ?? {}), component]),
+            ]
+              .filter(Boolean)
+              .sort()
+              .map((name) => ({
+                value: `component:${name}`,
+                label: `${name} (${facets.componentCounts?.[name] ?? 0})`,
+              })),
+          ]}
+        />
+        <label className="flex items-center gap-2 text-sm text-fg-muted">
+          <Switch checked={follow} onChange={(e) => setFollow(e.currentTarget.checked)} />
+          {t("Live updates")}
+        </label>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            aria-haspopup="dialog"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings size={14} /> {t("Settings")}
           </Button>
           <Button variant="outline" size="sm" onClick={() => void load()}>
             <RefreshCw size={14} /> {t("Reload")}
@@ -244,66 +446,35 @@ export default function Logs() {
           />
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-3" role="search">
-        <div className="relative min-w-52 flex-1 sm:max-w-sm">
-          <Search
-            size={14}
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
-            aria-hidden
-          />
-          <Input
-            type="search"
-            className="h-9 pl-8"
-            placeholder={t("Filter messages…")}
-            value={q}
-            onChange={(e) => setQ(e.currentTarget.value)}
-            aria-label={t("Filter logs")}
-          />
-        </div>
-        <Segmented
-          ariaLabel={t("Minimum level")}
-          size="sm"
-          value={level}
-          onChange={setLevel}
-          options={LEVELS}
-        />
-        <label className="flex items-center gap-2 text-sm text-fg-muted">
-          <Switch checked={follow} onChange={(e) => setFollow(e.currentTarget.checked)} />{" "}
-          {t("Live updates")}
-        </label>
-      </div>
 
       {error ? (
         <ErrorPanel error={error} onRetry={() => void load()} />
       ) : !entries ? (
         <LoadingRows rows={6} />
-      ) : visible.length === 0 ? (
-        <EmptyState
-          icon={<ScrollText />}
-          title={t("No log entries match")}
-          description={
-            q || level
-              ? t("Try a broader filter.")
-              : t("The server hasn't logged anything since it started or was last cleared.")
-          }
-        />
+      ) : entries.length === 0 ? (
+        <EmptyState icon={<ScrollText />} title={t("No log entries match")} />
       ) : (
         <div
           className="overflow-hidden rounded-xl border border-border bg-surface"
           role="log"
           aria-label={t("Server logs")}
         >
-          <VirtualLogs entries={visible}>
+          <VirtualLogs entries={entries}>
             {(e) => (
-              <div
+              <button
+                type="button"
                 key={e.id}
                 data-log-entry=""
+                aria-haspopup="dialog"
+                onClick={(event) => {
+                  if (event.detail === 0 || !window.getSelection()?.toString()) setSelectedEntry(e);
+                }}
                 className={cn(
-                  "flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-border-subtle px-3 py-2 sm:gap-y-0.5 sm:py-1.5",
+                  "grid w-full select-text items-baseline gap-x-3 gap-y-1 border-b border-border-subtle px-3 py-2 text-start hover:bg-surface-hover sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-y-0.5 sm:py-1.5",
                   e.level.toLowerCase().startsWith("err") && "bg-danger-subtle/40",
                 )}
               >
-                <div className="flex w-full items-center gap-2 sm:w-auto sm:shrink-0 sm:gap-3">
+                <div className="flex items-center gap-2 sm:gap-3">
                   <time
                     className="shrink-0 tabular-nums text-fg-subtle"
                     dateTime={e.time}
@@ -312,31 +483,83 @@ export default function Logs() {
                     {new Date(e.time).toLocaleTimeString(getLocale())}
                   </time>
                   <Badge
-                    variant={levelVariant(e.level)}
+                    variant={levelVariant(e)}
                     className="w-14 justify-center font-mono text-[10px] uppercase"
                   >
                     {e.level}
                   </Badge>
                 </div>
-                <span className="min-w-0 basis-full break-words text-fg sm:flex-1 sm:basis-auto">
-                  {e.message}
-                </span>
-                {e.attrs && Object.keys(e.attrs).length ? (
-                  <span className="w-full break-words text-fg-muted sm:w-auto">
-                    {Object.entries(e.attrs).map(([k, v]) => (
-                      <span key={k} className="mr-2">
-                        <span className="text-fg-subtle">{k}=</span>
-                        {v}
-                      </span>
-                    ))}
-                  </span>
-                ) : null}
-              </div>
+                <div className="min-w-0 wrap-anywhere">
+                  {e.category && (
+                    <Badge variant="secondary" className="me-2">
+                      {categoryLabel(e.category)}
+                    </Badge>
+                  )}
+                  <span className="text-fg">{e.message}</span>
+                  {Object.entries(e.attrs ?? {}).map(([key, value]) => (
+                    <span key={key} className="ms-2 text-fg-muted">
+                      <span className="text-fg-subtle">{key}=</span>
+                      {value}
+                    </span>
+                  ))}
+                </div>
+              </button>
             )}
           </VirtualLogs>
         </div>
       )}
-      <RecordProblem open={record} onClose={() => setRecord(false)} />
+      <Drawer
+        open={selectedEntry !== null}
+        onClose={() => setSelectedEntry(null)}
+        title={t("Details")}
+      >
+        {selectedEntry && (
+          <div className="space-y-3 wrap-anywhere">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant={levelVariant(selectedEntry)}>{selectedEntry.level}</Badge>
+              {selectedEntry.category && (
+                <Badge variant="secondary">{categoryLabel(selectedEntry.category)}</Badge>
+              )}
+              <time dateTime={selectedEntry.time}>
+                {new Date(selectedEntry.time).toLocaleString(getLocale())}
+              </time>
+            </div>
+            <p className="whitespace-pre-wrap">{selectedEntry.message}</p>
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 font-mono text-sm">
+              {Object.entries(selectedEntry.attrs ?? {}).map(([key, value]) => (
+                <div key={key} className="contents">
+                  <dt className="text-fg-muted">{key}</dt>
+                  <dd className="whitespace-pre-wrap">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        )}
+      </Drawer>
+      <Drawer
+        open={settingsOpen}
+        onClose={closeSettings}
+        title={t("Settings")}
+        size="lg"
+        footer={<div className="w-full" ref={setSettingsFooter} />}
+      >
+        <SaveBarHost drawerFooter={{ target: settingsFooter, onClose: closeSettings }}>
+          <div className="space-y-4">
+            <ConfigSection
+              configKey="server"
+              endpoint="server"
+              groups={LOG_LEVEL}
+              label={t("Logs")}
+            />
+            <ConfigSection
+              configKey="telemetry"
+              endpoint="telemetry"
+              groups={TELEMETRY}
+              label={t("Diagnostics export")}
+            />
+          </div>
+        </SaveBarHost>
+      </Drawer>
     </section>
   );
 }

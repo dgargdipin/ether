@@ -133,6 +133,13 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		}
 	}
 	target := subtitles.AutomaticTarget{Current: current, Attach: func(ctx context.Context, expected subtitles.AutomaticPlayback, track core.StreamInfo) error {
+		// A worker begun at Open holds a found track until the stream has
+		// started; every check below then runs as if it had started here.
+		if atStart && start.AwaitPublication != nil {
+			if err := start.AwaitPublication(ctx); err != nil {
+				return err
+			}
+		}
 		cfg := a.cfg.Read()
 		isTranslation := strings.Contains(track.Title, langfeat.TranslatedSubtitleLabel)
 		if (isTranslation && !cfg.Subtitles.TranslateMissing) || (!isTranslation && !cfg.OpenSubtitles.AutomaticPreferred) {
@@ -166,21 +173,23 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		}
 		err = lease.WithPublication(ctx, func(attach func(core.StreamInfo) (core.StreamInfo, error)) error {
 			return intents.Publish(ctx, start.Access.Viewer.ID, start.Item, intent, func() error {
-				var err error
-				track, err = attach(track)
-				if err != nil {
-					return err
-				}
-				if isTranslation && publishTranslation != nil {
-					publishTranslation(track)
-				} else if selectTrack != nil && track.Language == primary {
-					if err = selectTrack(track); err != nil {
-						selection = "server_selection_failed"
-					} else {
-						selection = "server_selected"
+				return b.WithSubtitlePublication(start.Access.Viewer.ID, start.Item, func() error {
+					var err error
+					track, err = attach(track)
+					if err != nil {
+						return err
 					}
-				}
-				return nil
+					if isTranslation && publishTranslation != nil {
+						publishTranslation(track)
+					} else if selectTrack != nil && track.Language == primary {
+						if err = selectTrack(track); err != nil {
+							selection = "server_selection_failed"
+						} else {
+							selection = "server_selected"
+						}
+					}
+					return nil
+				})
 			})
 		})
 		if err != nil {

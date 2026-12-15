@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"path/filepath"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // maxFixtureName bounds fixture file names (without ".json"). Recorded
@@ -34,5 +36,5 @@ func shortenFixtureName(n string) string {
 		return n
 	}
 	sum := sha1.Sum([]byte(n))
-	return n[:maxFixtureName-11] + "~" + hex.EncodeToString(sum[:5])
+	return textclip.Bytes(n, maxFixtureName-11) + "~" + hex.EncodeToString(sum[:5])
 }

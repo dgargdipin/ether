@@ -1007,7 +1007,7 @@ func (m *Manager) handleSaveAddonConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	h, _ := m.store.health(r.Context(), rec.ID)
-	writeJSON(w, http.StatusOK, m.summary(rec, h))
+	writeJSON(w, http.StatusOK, m.summary(r.Context(), rec, h))
 }
 
 // displayHost is how a person reads where an add-on lives. Hosting

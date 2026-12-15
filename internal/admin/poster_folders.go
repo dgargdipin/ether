@@ -1,17 +1,18 @@
 package admin
 
 import (
-	"github.com/braedonsaunders/ether/internal/artwork"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/artwork"
 )
 
 func (h *Handler) posterFolders(w http.ResponseWriter, r *http.Request) {
-	if !h.isOwner(r, tokenFromRequest(r)) {
+	if access, _ := RequestAccess(r.Context()); !access.Owner {
 		writeError(w, 403, "forbidden", "Owner access required")
 		return
 	}

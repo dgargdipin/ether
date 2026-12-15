@@ -1,4 +1,4 @@
-import { Film, ListFilter, Tv, Plug, Layers, ListVideo } from "lucide-react";
+import { Film, Folder, ListFilter, Tv, Plug, Layers, ListVideo } from "lucide-react";
 import { textOf } from "../../lib/extend";
 import type { CatalogueSource, Library } from "./api";
 import { AddAddonDrawer } from "../../components/addons/AddAddonDrawer";
@@ -50,13 +50,15 @@ export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; siz
 
 export function LibrarySourceIcon({ library, size = 18 }: { library: Library; size?: number }) {
   const Icon =
-    library.source === "plugin"
-      ? Plug
-      : library.source === "catalogue"
-        ? ListFilter
-        : library.mediaType === "show"
-          ? Tv
-          : Film;
+    library.source === "local-folders"
+      ? Folder
+      : library.source === "plugin"
+        ? Plug
+        : library.source === "catalogue"
+          ? ListFilter
+          : library.mediaType === "show"
+            ? Tv
+            : Film;
   return (
     <PluginIcon
       src={library.logo}

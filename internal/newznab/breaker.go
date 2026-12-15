@@ -247,7 +247,7 @@ func (b *breaker) neutral(tk breakerTicket) {
 // API errors, budget refusals and auth failures are answers.
 func transientFailure(err error) bool {
 	switch {
-	case err == nil, errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, core.ErrUnauthorized), errors.Is(err, context.Canceled):
+	case err == nil, errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, core.ErrIndexerHostBusy), errors.Is(err, core.ErrUnauthorized), errors.Is(err, context.Canceled):
 		return false
 	case errors.Is(err, core.ErrSourceUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, io.ErrUnexpectedEOF):
 		return true
@@ -269,8 +269,8 @@ func callerLeft(ctx context.Context) bool {
 }
 
 func backgroundSearch(ctx context.Context) bool {
-	return core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) ||
-		core.IsBackgroundAnalysis(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
+	return core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) ||
+		core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
 }
 
 func (c *Client) searchBreaker(ctx context.Context) *breaker {
@@ -292,19 +292,28 @@ func (c *Client) adaptiveFloor() time.Duration {
 	if c.reqTimeout > 0 {
 		return c.reqTimeout
 	}
-	if isProwlarrIndexer(cfg) {
+	if IsProwlarrIndexer(cfg) {
 		return prowlarrAdaptiveFloor
 	}
 	return adaptiveFloor
 }
 
-// guardSearch runs one search request through the breaker and per-host
-// concurrency limiter. Local host-queue wait is excluded from both the
-// adaptive timeout and p95 latency sampling. adaptive applies the adaptive
-// timeout under ceiling (Newznab/Torznab HTTP requests; a backend's own
-// sessions and challenge solving keep their timeouts).
+// guardSearch runs one search request through the pacer, the breaker and
+// the per-host concurrency limiter. The request takes its pacer turn before
+// the breaker admits it, so a paced wait never holds a breaker slot (which
+// would starve a probe or ramp tier). Local pacer and host-queue waits are
+// excluded from both the adaptive timeout and p95 latency sampling, and a
+// search ceiling that expires after the search spent at least half of it
+// waiting locally settles neutral rather than counting against the
+// indexer. adaptive applies the adaptive timeout under ceiling
+// (Newznab/Torznab HTTP requests; a backend's own sessions and challenge
+// solving keep their timeouts).
 func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool, ceiling time.Duration, do func(context.Context) ([]core.Release, error)) ([]core.Release, error) {
 	if err := c.searchPaused(ctx); err != nil {
+		return nil, err
+	}
+	pKey := c.paceKey(hostURL)
+	if err := c.waitForPacer(ctx, pKey); err != nil {
 		return nil, err
 	}
 	br := c.searchBreaker(ctx)
@@ -318,7 +327,9 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 			br.neutral(tk)
 		}
 	}()
-	hctx, releaseHost, err := c.acquireHost(ctx, hostURL)
+	hostStarted := time.Now()
+	hctx, releaseHost, err := c.acquireHostPaced(ctx, hostURL, pKey, true)
+	noteLocalWait(ctx, time.Since(hostStarted))
 	if err != nil {
 		settled = true
 		br.neutral(tk)
@@ -338,9 +349,17 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 	res, err := do(rctx)
 	elapsed := time.Since(started)
 	releaseHost()
-	if err != nil && (errors.Is(err, core.ErrBudgetExhausted) || callerLeft(ctx)) {
+	var releaseRefusal *GrabRefusal
+	if err != nil && (errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) || errors.As(err, &releaseRefusal) || callerLeft(ctx)) {
 		// The caller went away, or a budget or rate-limit pause (which
 		// has its own back-off) refused the request: no verdict.
+		settled = true
+		br.neutral(tk)
+		return res, err
+	}
+	if err != nil && errors.Is(context.Cause(ctx), errSearchCeiling) && localWaitSpent(ctx, ceiling) {
+		// Most of the search budget went to local queueing (pacer turns
+		// and host slots), not to the indexer: no verdict.
 		settled = true
 		br.neutral(tk)
 		return res, err
@@ -403,7 +422,7 @@ func (c *Client) noteCapsTimeout(ctx context.Context, br *breaker, err error, st
 	if !errors.Is(cause, errSearchCeiling) || errors.Is(err, core.ErrBudgetExhausted) {
 		return err
 	}
-	if chargeBudgetExpiry(ctx) {
+	if !localWaitSpent(ctx, c.requestTimeout()) && chargeBudgetExpiry(ctx) {
 		if tk, admitErr := br.admit(c.now()); admitErr == nil {
 			c.settleBreaker(ctx, br, tk, cause, time.Since(started), false)
 		}
@@ -412,11 +431,16 @@ func (c *Client) noteCapsTimeout(ctx context.Context, br *breaker, err error, st
 }
 
 // searchPaused reports whether the indexer is paused by the breaker, so a
-// search can skip it before any caps or budget work.
+// search can skip it before any caps or budget work. A pause that holds
+// every caller until a known time is a gap (searchGapError).
 func (c *Client) searchPaused(ctx context.Context) error {
 	now := c.now()
 	if c.br.blocked(now) || (backgroundSearch(ctx) && c.backgroundBR.blocked(now)) {
-		return fmt.Errorf("indexer %q: %w", c.Name(), ErrIndexerPaused)
+		err := fmt.Errorf("indexer %q: %w", c.Name(), ErrIndexerPaused)
+		if at := c.br.pausedUntil(now); at > 0 {
+			return &searchGapError{until: time.Unix(at, 0), err: err}
+		}
+		return err
 	}
 	return nil
 }

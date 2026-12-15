@@ -38,7 +38,7 @@ func TestHomeShelfSurvivesHTTPCountSequence(t *testing.T) {
 	}
 	for id, source := range map[string]string{"home.toprated": personalize.KindTopRated, "home.showcase.comedy": personalize.KindShowcase} {
 		t.Run(id, func(t *testing.T) {
-			saveCuratedPage(t, e, core.PageHome, 1, core.Row{Source: core.RowSource{Kind: source}})
+			saveCuratedPage(t, e, core.PageHome, core.Row{Source: core.RowSource{Kind: source}})
 			for _, path := range []string{"/hubs?count=12", "/hubs?count=4", "/hubs/promoted?count=4", "/hubs?count=1", "/hubs/promoted?count=5", "/hubs?count=12"} {
 				response := f.get(t, path, "Accept", "application/json", "X-Plex-Product", "Plex for iOS", "X-Plex-Platform", "iOS", "X-Plex-Version", "2026.20.0", "X-Plex-Session-Identifier", "shelf-session")
 				var got struct {

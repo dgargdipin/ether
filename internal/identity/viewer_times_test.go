@@ -215,6 +215,11 @@ func TestViewerTimesConcurrentNodesNeverRegress(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, svc := range []*identity.ViewerTimes{a, b} {
+		if err := svc.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 	result, err := a.Get(ctx, 1, 1)
 	if err != nil || !result.LastActivity.Equal(newer) {
 		t.Fatalf("activity=%+v err=%v", result, err)

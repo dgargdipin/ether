@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -11,6 +12,28 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/notify"
 )
+
+type episodeCatalogResult uint8
+
+const (
+	episodeCatalogAvailable episodeCatalogResult = iota
+	episodeCatalogUnavailable
+	episodeCatalogRetryable
+	episodeCatalogCancelled
+)
+
+func classifyEpisodeCatalogResult(ctx context.Context, err error) episodeCatalogResult {
+	switch {
+	case ctx.Err() != nil:
+		return episodeCatalogCancelled
+	case err == nil:
+		return episodeCatalogAvailable
+	case errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrUnauthorized):
+		return episodeCatalogUnavailable
+	default:
+		return episodeCatalogRetryable
+	}
+}
 
 // favoriteEpisodeCandidates never exposes an episode without the inherited
 // show and section policy. Discovery availability is deliberately not used:
@@ -28,18 +51,25 @@ func (a *App) favoriteEpisodeCandidates(ctx context.Context, viewer *core.User) 
 			continue
 		}
 		show, err := a.catalog.Get(ctx, key)
-		if errors.Is(err, core.ErrNotFound) {
+		switch classifyEpisodeCatalogResult(ctx, err) {
+		case episodeCatalogCancelled:
+			return nil, ctx.Err()
+		case episodeCatalogUnavailable:
 			continue
-		}
-		if err != nil {
-			return nil, err
+		case episodeCatalogRetryable:
+			return nil, fmt.Errorf("read favorite show %s: %w", key, err)
 		}
 		if show == nil || !visibility.Playable(ctx, viewer, show) {
 			continue
 		}
 		episodes, err := a.catalog.Grandchildren(ctx, key)
-		if err != nil {
-			return nil, err
+		switch classifyEpisodeCatalogResult(ctx, err) {
+		case episodeCatalogCancelled:
+			return nil, ctx.Err()
+		case episodeCatalogUnavailable:
+			continue
+		case episodeCatalogRetryable:
+			return nil, fmt.Errorf("read episodes of favorite show %s: %w", key, err)
 		}
 		for i := range episodes {
 			episode := &episodes[i]
@@ -83,7 +113,12 @@ func (a *App) runFavoriteEpisodeAlerts(ctx context.Context) {
 func (a *App) viewerPush() *notify.ViewerPush {
 	return &notify.ViewerPush{Notifications: a.notifications, Preferences: &notify.ViewerAlerts{DB: a.db, Active: a.users.ActiveUser}, Allowed: func(ctx context.Context, viewer *core.User, key core.RatingKey) (bool, error) {
 		episode, err := a.catalog.Get(ctx, key)
-		if err != nil {
+		switch classifyEpisodeCatalogResult(ctx, err) {
+		case episodeCatalogCancelled:
+			return false, ctx.Err()
+		case episodeCatalogUnavailable:
+			return false, nil
+		case episodeCatalogRetryable:
 			return false, err
 		}
 		if episode == nil || episode.Type != core.TypeEpisode || episode.ShowKey == 0 {
@@ -129,9 +164,19 @@ func (a *App) frontendEpisodeAlerts(ctx context.Context, viewer *core.Viewer, it
 		return nil, err
 	}
 	result := make([]frontend.EpisodeAlert, 0, len(rows))
+	var itemErrors []error
 	for _, row := range rows {
 		episode, err := a.themeTitle(core.WithLiveApp(ctx, "silo"), active, row.Episode)
-		if err != nil || episode == nil || episode.Type != core.TypeEpisode || episode.ShowKey == 0 {
+		switch classifyEpisodeCatalogResult(ctx, err) {
+		case episodeCatalogCancelled:
+			return nil, ctx.Err()
+		case episodeCatalogUnavailable:
+			continue
+		case episodeCatalogRetryable:
+			itemErrors = append(itemErrors, fmt.Errorf("read favorite episode %s: %w", row.Episode, err))
+			continue
+		}
+		if episode == nil || episode.Type != core.TypeEpisode || episode.ShowKey == 0 {
 			continue
 		}
 		following, err := a.favorites.Has(ctx, active, favorites.Subject{Kind: favorites.KindTitle, ID: episode.ShowKey.String()})
@@ -142,5 +187,5 @@ func (a *App) frontendEpisodeAlerts(ctx context.Context, viewer *core.Viewer, it
 			result = append(result, frontend.EpisodeAlert{Episode: *episode, CreatedAt: row.CreatedAt})
 		}
 	}
-	return result, nil
+	return result, errors.Join(itemErrors...)
 }

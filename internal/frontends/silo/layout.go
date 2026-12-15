@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // Like Now Available, Catch-up is a virtual library with a reserved wire ID.
@@ -15,6 +16,7 @@ const catchUpLibraryWireID = "2147483647"
 const (
 	maxLayoutIncludedSections = 4
 	maxSectionItemLimit       = 100
+	maxCatalogRowItems        = 1000
 )
 
 func isCatchUpLibrary(id string) bool {
@@ -74,8 +76,7 @@ func (i *instance) sectionPlacement(r *http.Request, v *frontend.Viewer, wire st
 
 func (i *instance) sectionRows(r *http.Request, v *frontend.Viewer, placement frontend.Placement, native string, limit int) ([]frontend.Row, bool, error) {
 	if native == nowAvailableLibraryID {
-		rows, err := i.snapshotHome(r, v, limit)
-		rows = onlyNowAvailable(rows)
+		rows, err := i.nowAvailableRows(r, v, limit)
 		if err == nil && len(rows) == 0 {
 			err = frontend.ErrNotFound
 		}
@@ -96,7 +97,7 @@ type projectedSection struct {
 	more       bool
 }
 
-func projectSections(rows []frontend.Row, library bool) []projectedSection {
+func projectSections(rows []frontend.Row, library bool, locale string) []projectedSection {
 	out := make([]projectedSection, 0, len(rows))
 	used := make(map[string]bool, len(rows))
 	for _, row := range rows {
@@ -130,7 +131,7 @@ func projectSections(rows []frontend.Row, library bool) []projectedSection {
 		}
 		out = append(out, projectedSection{
 			row: row, count: count, collection: collection,
-			metadata: map[string]any{"id": id, "title": row.Title, "section_type": kind, "customized": false,
+			metadata: map[string]any{"id": id, "title": row.TitleMessage.Render(locale, row.Title), "section_type": kind, "customized": false,
 				"featured": featured, "is_custom": kind == "custom", "item_limit": count},
 		})
 	}
@@ -150,4 +151,38 @@ func selectSection(sections []projectedSection, id string) []projectedSection {
 		}
 	}
 	return nil
+}
+
+// readProjectedSections preserves the original row and completeness flags after
+// assigning the same section IDs used by the layout and section endpoints.
+func (i *instance) readProjectedSections(r *http.Request, v *frontend.Viewer, placement frontend.Placement, native string, limit int, id string) ([]projectedSection, bool, error) {
+	rows, partial, err := i.sectionRows(r, v, placement, native, limit)
+	if err != nil {
+		return nil, partial, err
+	}
+	projected := projectSections(rows, native != "", rowtext.Locale(device(r).Language))
+	if id != "" {
+		projected = selectSection(projected, id)
+	}
+	return projected, partial, nil
+}
+
+// sectionTitleRow compacts title entries before paging so the window and
+// displayed impressions use the same membership as the card renderer.
+func sectionTitleRow(row frontend.Row) frontend.Row {
+	row.Items = rowTitles(row)
+	if len(row.Entries) != 0 {
+		entries := make([]frontend.RowEntry, 0, len(row.Items))
+		for _, entry := range row.Entries {
+			if entry.Kind == frontend.RowEntryTitle && entry.Title != nil {
+				entries = append(entries, entry)
+			}
+		}
+		row.Entries = entries
+	}
+	if row.RankedTop10 {
+		row.Items = row.Items[:min(10, len(row.Items))]
+		row.Entries = row.Entries[:min(10, len(row.Entries))]
+	}
+	return row
 }

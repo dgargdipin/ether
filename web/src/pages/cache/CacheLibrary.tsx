@@ -306,14 +306,23 @@ export function CacheLibrary() {
             <Button disabled={busy} onClick={() => void act("check")}>
               {t("Check now")}
             </Button>
-            <Button
-              variant="secondary"
-              disabled={busy}
-              onClick={() => (confirm ? void act("remove") : setConfirm(true))}
-            >
-              {confirm ? t("Confirm removal") : t("Remove")}
-            </Button>
+            {row?.kind !== "usenet" && (
+              <Button
+                variant="secondary"
+                disabled={busy}
+                onClick={() => (confirm ? void act("remove") : setConfirm(true))}
+              >
+                {confirm ? t("Confirm removal") : t("Remove")}
+              </Button>
+            )}
           </div>
+          {row?.kind === "usenet" && (
+            <p className="text-sm text-fg-muted">
+              {t(
+                "Saved NZBs are kept so Ether never grabs the same one twice. Each takes only a few KB.",
+              )}
+            </p>
+          )}
         </div>
       </Drawer>
       <Drawer

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -89,7 +91,18 @@ func TestViewerLifecycleAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := newStore(t, func(c *config.Config) { c.SetupComplete = true })
+	dir := filepath.Join(t.TempDir(), "config")
+	cfg, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.SetupComplete = true
+		c.Quality.Rules = []config.QualityRule{{ID: "bob-limit", Viewers: []int64{bob}, MaxHeight: 720}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	h := admin.NewHandler(admin.Deps{
 		Config: cfg, LocalIdentity: local, IdentityGrants: grants, IdentityLimiter: limiter,
 		RefreshViewers: users.RefreshViewers, Lifecycle: users, Users: users,
@@ -273,6 +286,30 @@ func TestViewerLifecycleAPI(t *testing.T) {
 		t.Fatalf("membership route still live: %d", rec.Code)
 	}
 
+	// Make config writes fail without relying on filesystem permissions.
+	if err := os.Rename(dir, dir+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mergePath, mergeBody := fmt.Sprintf("/ether/api/users/%d/merge", bob), fmt.Sprintf(`{"into":%d}`, amy)
+	viewerPath := fmt.Sprintf("/ether/api/users/%d", bob)
+	for _, r := range []*httptest.ResponseRecorder{do("POST", mergePath, mergeBody), do("DELETE", viewerPath, "")} {
+		if r.Code != 500 {
+			t.Fatalf("failed viewer rules write returned %d: %s", r.Code, r.Body)
+		}
+	}
+	if r := do("GET", viewerPath, ""); r.Code != 200 {
+		t.Fatalf("viewer missing after rollback: %d %s", r.Code, r.Body)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir+".saved", dir); err != nil {
+		t.Fatal(err)
+	}
+
 	// Merge bob into amy, then remove amy: the full lifecycle over HTTP.
 	res = do("POST", fmt.Sprintf("/ether/api/users/%d/merge", bob), fmt.Sprintf(`{"into":%d}`, amy))
 	if res.Code != 200 {
@@ -288,6 +325,9 @@ func TestViewerLifecycleAPI(t *testing.T) {
 	}
 	if res = do("GET", fmt.Sprintf("/ether/api/users/%d", bob), ""); res.Code != 404 {
 		t.Fatalf("merged-away user still visible: %d", res.Code)
+	}
+	if rules := cfg.Read().Quality.Rules; len(rules) != 1 || len(rules[0].Viewers) != 1 || rules[0].Viewers[0] != amy {
+		t.Fatalf("rules were not moved to the surviving viewer: %+v", rules)
 	}
 	res = do("DELETE", fmt.Sprintf("/ether/api/users/%d", amy), "")
 	if res.Code != 200 {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -602,16 +603,18 @@ func TestOpenDiscExplicitHandleRejectsFormatMismatchWithoutFallback(t *testing.T
 }
 
 func TestDiscPreparationContextHasThreeMinuteHardCap(t *testing.T) {
-	started := time.Now()
-	ctx, cancel := discPreparationContext(t.Context())
-	defer cancel()
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		t.Fatal("disc preparation context has no deadline")
-	}
-	if got := deadline.Sub(started); got < discPreparationTimeout-time.Second || got > discPreparationTimeout+time.Second {
-		t.Fatalf("disc preparation deadline = %s, want %s", got, discPreparationTimeout)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		ctx, cancel := discPreparationContext(t.Context())
+		defer cancel()
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("disc preparation context has no deadline")
+		}
+		if got, want := deadline.Sub(started), 3*time.Minute; got != want {
+			t.Fatalf("disc preparation deadline = %s, want %s", got, want)
+		}
+	})
 }
 
 func TestOpenDiscColdUsesProgressiveOfferBeforeOrdinarySnapshot(t *testing.T) {
@@ -625,17 +628,7 @@ func TestOpenDiscColdUsesProgressiveOfferBeforeOrdinarySnapshot(t *testing.T) {
 		Resolution: &core.Resolution{Release: core.Release{ID: "progressive-disc"}},
 	}
 	basePlayback := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 4}
-	ordinaryCalls := 0
-	ordinary := func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
-		ordinaryCalls++
-		time.Sleep(80 * time.Millisecond)
-		return []core.ReleaseVariant{{ID: "ranked-disc", Release: core.Release{ID: "ranked-disc"}, DiscFormat: "bluray"}}, nil
-	}
-	baselineStarted := time.Now()
-	_, _ = ordinary(t.Context(), &core.Viewer{ID: 1}, &core.Title{Key: item}, testDiscClientCaps())
-	baseline := time.Since(baselineStarted)
-
-	// This playback accepts the progressive source used by the corrected path.
+	var offerCalls []string
 	progressivePlayback := &progressiveDiscPlayback{fakePlayback: basePlayback, good: good}
 	broker, err := NewBroker(BrokerDeps{
 		SurfacePolicy: testSessionPolicy, Events: NewEventBus(nil, active), Playback: progressivePlayback,
@@ -645,9 +638,12 @@ func TestOpenDiscColdUsesProgressiveOfferBeforeOrdinarySnapshot(t *testing.T) {
 		Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
 			return &core.Title{Key: key, Type: core.TypeMovie}, nil
 		},
-		Variants: ordinary,
+		Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
+			offerCalls = append(offerCalls, "ordinary snapshot")
+			return []core.ReleaseVariant{{ID: "ranked-disc", Release: core.Release{ID: "ranked-disc"}, DiscFormat: "bluray"}}, nil
+		},
 		DiscVariants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps, string, []string) ([]core.ReleaseVariant, error) {
-			time.Sleep(5 * time.Millisecond)
+			offerCalls = append(offerCalls, "progressive offer")
 			return []core.ReleaseVariant{{ID: "progressive-disc", Release: core.Release{ID: "progressive-disc"}, DiscFormat: "dvd"}}, nil
 		},
 	})
@@ -655,21 +651,18 @@ func TestOpenDiscColdUsesProgressiveOfferBeforeOrdinarySnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { broker.Close(context.Background()) })
-	started := time.Now()
 	opened, err := broker.OpenDisc(t.Context(), t.Context(), frontend.PlanRequest{
 		Protocol: "vela", Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "box"}, Item: item, Caps: testDiscClientCaps(),
 	}, "firstPlay")
-	progressive := time.Since(started)
+	if err == nil {
+		t.Cleanup(opened.Close)
+	}
+	if want := []string{"progressive offer"}; !slices.Equal(offerCalls, want) {
+		t.Errorf("cold disc open offer calls = %v, want %v", offerCalls, want)
+	}
 	if err != nil || opened.Format != disc.DVD {
 		t.Fatalf("OpenDisc = %+v, %v", opened, err)
 	}
-	if ordinaryCalls != 1 {
-		t.Fatalf("ordinary snapshot used during progressive open: calls=%d", ordinaryCalls)
-	}
-	if progressive >= baseline/4 {
-		t.Fatalf("progressive=%v, cached-first baseline=%v", progressive, baseline)
-	}
-	t.Logf("cached-first baseline=%v progressive=%v", baseline, progressive)
 }
 
 type progressiveDiscPlayback struct {

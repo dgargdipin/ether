@@ -107,8 +107,10 @@ func TestApplyPendingSwapsAndKeepsRollback(t *testing.T) {
 	if err := ConfirmRestore(dataDir, rep); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(staged); !os.IsNotExist(err) {
-		t.Fatal("staging folder left behind")
+	// The fixture uses opaque settings. Without readable settings, cleanup
+	// must keep the folder because it cannot verify where live files are.
+	if _, err := os.Stat(staged); err != nil {
+		t.Fatalf("staging folder was not kept: %v", err)
 	}
 	if p, _ := ReadPending(dataDir); p != nil {
 		t.Fatal("pending restore still recorded")

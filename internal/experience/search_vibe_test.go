@@ -24,7 +24,7 @@ func (v *vibeCalls) VibeCollection(ctx context.Context, _ *core.User, _ string) 
 }
 
 func (v *vibeCalls) DescriptiveSearchAvailable() bool { return true }
-func (v *vibeCalls) DescribeSearch(ctx context.Context, _ *core.User, _ string, wait bool) (core.DescriptiveResult, error) {
+func (v *vibeCalls) DescribeSearch(_ context.Context, _ *core.User, _ string, wait bool) (core.DescriptiveResult, error) {
 	v.describe++
 	v.waited = wait
 	if v.result != nil {
@@ -72,7 +72,7 @@ func TestSearchDescriptiveAIFirstAndTitleFastPath(t *testing.T) {
 		t.Fatalf("title match %+v describe=%d vibe=%d err=%v", page, calls.describe, calls.n, err)
 	}
 
-	// The first descriptive request reads local titles while the model works.
+	// A pending answer falls back to local titles while the description job runs.
 	catHits = []core.Title{weakHit}
 	calls.result = &core.DescriptiveResult{State: "pending"}
 	page, err = s.Search(ctx, v, core.Device{ID: "jf-1"}, "cozy rain", frontend.ItemQuery{})
@@ -107,15 +107,16 @@ func TestSearchDescriptiveAIFirstAndTitleFastPath(t *testing.T) {
 	}
 }
 
-func TestLocalResponseDoesNotWaitForDescriptionModel(t *testing.T) {
+func TestLocalResponseHonorsDescriptionWait(t *testing.T) {
 	viewer := &core.User{ID: 1}
 	provider := &vibeCalls{result: &core.DescriptiveResult{State: "pending"}}
 	s := Search{
-		Vibe:    VibeSearch{Source: provider},
-		Catalog: func(context.Context, string, []core.MediaType, int) ([]core.Title, error) { return nil, nil },
+		SettleDelay: -1,
+		Vibe:        VibeSearch{Source: provider},
+		Catalog:     func(context.Context, string, []core.MediaType, int) ([]core.Title, error) { return nil, nil },
 	}
 	result, err := s.Resolve(core.WithLocalResponse(t.Context()), viewer, "cozy rainy day comedy", []core.MediaType{core.TypeMovie}, 10, false)
-	if err != nil || len(result.Items) != 0 || provider.describe != 1 || provider.waited {
+	if err != nil || len(result.Items) != 0 || provider.describe != 1 || !provider.waited {
 		t.Fatalf("local descriptive search = %+v, %v; provider calls %d, waited %t", result, err, provider.describe, provider.waited)
 	}
 }

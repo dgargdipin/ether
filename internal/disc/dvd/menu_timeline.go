@@ -3,6 +3,7 @@ package dvd
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"time"
 
@@ -20,10 +21,11 @@ const (
 )
 
 type menuEvent struct {
-	at   time.Duration
-	kind menuEventKind
-	page int
-	pci  *render.PCI
+	at       time.Duration
+	kind     menuEventKind
+	page     int
+	pci      *render.PCI
+	commands map[int]Command
 }
 
 type menuTimeline struct {
@@ -52,13 +54,22 @@ func makeMenuTimeline(menu *render.RenderedMenu, palette render.Palette, display
 	}
 	var current *render.Highlight
 	page := 0
+	var showIndex int
+	var cancelled map[int]bool
 	for i := range menu.VOBUs {
 		pci := &menu.VOBUs[i].PCI
 		h := &pci.Highlight
 		at := max(0, toTime(pci.VOBUStartPTM))
 		if h.Status == 0 {
 			if current != nil {
-				t.events = append(t.events, menuEvent{at: at, kind: hideHighlight, page: page})
+				if at < t.events[showIndex].at {
+					if cancelled == nil {
+						cancelled = make(map[int]bool)
+					}
+					cancelled[page] = true
+				} else {
+					t.events = append(t.events, menuEvent{at: at, kind: hideHighlight, page: page})
+				}
 				current = nil
 			}
 			continue
@@ -67,7 +78,18 @@ func makeMenuTimeline(menu *render.RenderedMenu, palette render.Palette, display
 			continue
 		}
 		if h.Status == 3 && current != nil {
-			t.events = append(t.events, menuEvent{at: at, kind: updateCommands, page: page, pci: pci})
+			show := &t.events[showIndex]
+			if at < show.at {
+				// Install updates before SetHighlight can run an auto-action.
+				if show.commands == nil {
+					show.commands = make(map[int]Command)
+				}
+				for _, button := range h.ButtonsForDisplay(display) {
+					show.commands[button.Number] = Command(button.Command)
+				}
+			} else {
+				t.events = append(t.events, menuEvent{at: at, kind: updateCommands, page: page, pci: pci})
+			}
 			continue
 		}
 		if !h.Present() || (current != nil && reflect.DeepEqual(current, h)) {
@@ -78,6 +100,7 @@ func makeMenuTimeline(menu *render.RenderedMenu, palette render.Palette, display
 		// Status 1 can repeat in every VOBU. The first copy supplies the
 		// effective HLI start while later copies must not reset selection.
 		at = max(at, toTime(h.StartPTM))
+		showIndex = len(t.events)
 		t.events = append(t.events, menuEvent{at: at, kind: showHighlight, page: page, pci: pci})
 		if t.firstPCI == nil {
 			t.firstPCI = pci
@@ -97,8 +120,11 @@ func makeMenuTimeline(menu *render.RenderedMenu, palette render.Palette, display
 			}
 		}
 	}
+	if len(cancelled) > 0 {
+		t.events = slices.DeleteFunc(t.events, func(event menuEvent) bool { return cancelled[event.page] })
+	}
 	sort.SliceStable(t.events, func(i, j int) bool { return t.events[i].at < t.events[j].at })
-	if len(t.events) > 0 {
+	if t.firstPCI != nil {
 		blank := *menu.Scene
 		blank.Buttons = []disc.MenuButton{}
 		blank.Layers = []disc.MenuLayer{}
@@ -135,6 +161,12 @@ func (e *engine) advanceHighlights() (bool, error) {
 			t.page = event.page
 			highlight := vmHighlight(event.pci.Highlight, t.display)
 			highlight.UserOps = event.pci.UserOps
+			for i := range highlight.Buttons {
+				button := &highlight.Buttons[i]
+				if command, ok := event.commands[button.Number]; ok {
+					button.Command = command
+				}
+			}
 			if err := e.vm.SetHighlight(highlight); err != nil {
 				return changed, err
 			}

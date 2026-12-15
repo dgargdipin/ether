@@ -2,6 +2,7 @@ package silo
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
@@ -26,18 +27,16 @@ func (t *testTracks) SetSubtitle(_ context.Context, _ *frontend.Viewer, language
 	t.value.SubtitleMode = mode
 	return nil
 }
+func (t *testTracks) PrepareTrackEdit(ctx context.Context, v *frontend.Viewer, _, _ string, edit frontend.TrackPreferenceEdit) (func(*sql.Tx) (func(), error), error) {
+	return func(*sql.Tx) (func(), error) {
+		return nil, t.SetSubtitle(ctx, v, *edit.Patch.SubtitleLanguages, *edit.Patch.SubtitleMode)
+	}, nil
+}
+
 func TestProfilePreferencesRoundTrip(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 7, Username: "alice", CreatedAt: time.Unix(10000, 0), UpdatedAt: time.Unix(11000, 0)}
-	var raw json.RawMessage
-	prefs := frontendtest.Preferences{GetFunc: func(context.Context, *frontend.Viewer, string, string) (json.RawMessage, error) {
-		if raw == nil {
-			return nil, frontend.ErrPreferencesNotFound
-		}
-		return raw, nil
-	}, PutFunc: func(_ context.Context, _ *frontend.Viewer, _, _ string, b json.RawMessage) error {
-		raw = append([]byte(nil), b...)
-		return nil
-	}}
+	records := map[string]json.RawMessage{}
+	prefs := profileTestSettings(records)
 	tracks := &testTracks{value: frontend.TrackPreferences{SubtitleMode: "off"}}
 	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
 	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Preferences: prefs, TrackPreferences: tracks, Experience: frontendtest.Experience{}})
@@ -71,7 +70,7 @@ func TestProfilePreferencesRoundTrip(t *testing.T) {
 		{"POST", "/api/v2/profiles/8/verify-pin", `{"pin":"1234"}`, 404},
 	} {
 		res := call(tc.method, tc.path, tc.body)
-		if res.Code != tc.status || res.Header().Get("Content-Type") != "application/problem+json" || raw != nil {
+		if res.Code != tc.status || res.Header().Get("Content-Type") != "application/problem+json" || len(records) != 0 {
 			t.Fatalf("%s %s: %d %s", tc.method, tc.path, res.Code, res.Body.String())
 		}
 	}
@@ -92,19 +91,7 @@ func TestProfilePreferencesRoundTrip(t *testing.T) {
 
 func TestProfileQualityUsesSharedPlaybackPreference(t *testing.T) {
 	v := &frontend.Viewer{ID: 7, Username: "alice", CreatedAt: time.Unix(10000, 0), UpdatedAt: time.Unix(11000, 0)}
-	var raw json.RawMessage
-	prefs := frontendtest.Preferences{
-		GetFunc: func(context.Context, *frontend.Viewer, string, string) (json.RawMessage, error) {
-			if raw == nil {
-				return nil, frontend.ErrPreferencesNotFound
-			}
-			return raw, nil
-		},
-		PutFunc: func(_ context.Context, _ *frontend.Viewer, _, _ string, b json.RawMessage) error {
-			raw = append([]byte(nil), b...)
-			return nil
-		},
-	}
+	prefs := profileTestSettings(map[string]json.RawMessage{})
 	tracks := &settingsTracks{tracks: frontend.TrackPreferences{SubtitleMode: "off"}}
 	host := frontend.Host{Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return v, nil }}, Preferences: prefs, TrackPreferences: tracks, Experience: frontendtest.Experience{}}
 	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), host)
@@ -136,23 +123,7 @@ func TestProfileQualityUsesSharedPlaybackPreference(t *testing.T) {
 func TestProfileAndSettingsSharePreferences(t *testing.T) {
 	v := &frontend.Viewer{ID: 7, Username: "alice", CreatedAt: time.Unix(10000, 0), UpdatedAt: time.Unix(11000, 0)}
 	records := map[string]json.RawMessage{}
-	base := frontendtest.Preferences{
-		GetFunc: func(_ context.Context, _ *frontend.Viewer, client, key string) (json.RawMessage, error) {
-			if raw, ok := records[client+"/"+key]; ok {
-				return raw, nil
-			}
-			return nil, frontend.ErrPreferencesNotFound
-		},
-		PutFunc: func(_ context.Context, _ *frontend.Viewer, client, key string, raw json.RawMessage) error {
-			records[client+"/"+key] = append([]byte(nil), raw...)
-			return nil
-		},
-		DeleteFunc: func(_ context.Context, _ *frontend.Viewer, client, key string) error {
-			delete(records, client+"/"+key)
-			return nil
-		},
-	}
-	prefs := &versionedTestPreferences{Preferences: base, revisions: map[string]int64{}}
+	prefs := profileTestSettings(records)
 	tracks := &settingsTracks{tracks: frontend.TrackPreferences{SubtitleMode: "off"}}
 	host := frontend.Host{Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return v, nil }}, Preferences: prefs, TrackPreferences: tracks, Experience: frontendtest.Experience{}}
 	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), host)
@@ -191,4 +162,24 @@ func TestProfileAndSettingsSharePreferences(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"auto_skip_intro":false`) {
 		t.Fatalf("deleted setting restored stale value: %d %s", w.Code, w.Body.String())
 	}
+}
+
+func profileTestSettings(records map[string]json.RawMessage) *versionedTestPreferences {
+	base := frontendtest.Preferences{
+		GetFunc: func(_ context.Context, _ *frontend.Viewer, client, key string) (json.RawMessage, error) {
+			if raw, ok := records[client+"/"+key]; ok {
+				return raw, nil
+			}
+			return nil, frontend.ErrPreferencesNotFound
+		},
+		PutFunc: func(_ context.Context, _ *frontend.Viewer, client, key string, raw json.RawMessage) error {
+			records[client+"/"+key] = append([]byte(nil), raw...)
+			return nil
+		},
+		DeleteFunc: func(_ context.Context, _ *frontend.Viewer, client, key string) error {
+			delete(records, client+"/"+key)
+			return nil
+		},
+	}
+	return &versionedTestPreferences{Preferences: base, revisions: map[string]int64{}}
 }

@@ -1,6 +1,7 @@
 package silo
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -29,6 +30,12 @@ func (i *instance) profileData(r *http.Request, v *frontend.Viewer) (map[string]
 		return nil, errors.New("profile data unavailable")
 	}
 	p := defaults()
+	updated := v.UpdatedAt
+	advance := func(stamp string) {
+		if parsed, err := time.Parse(time.RFC3339Nano, stamp); err == nil && parsed.After(updated) {
+			updated = parsed
+		}
+	}
 	raw, err := i.host.Preferences.Get(r.Context(), v, "profile", profileKey)
 	if err == nil {
 		if err = json.Unmarshal(raw, &p); err != nil {
@@ -44,6 +51,7 @@ func (i *instance) profileData(r *http.Request, v *frontend.Viewer) (map[string]
 				return nil, err
 			}
 			if found {
+				advance(value.UpdatedAt)
 				var decoded any
 				if err := json.Unmarshal(value.Value, &decoded); err != nil {
 					return nil, err
@@ -54,15 +62,25 @@ func (i *instance) profileData(r *http.Request, v *frontend.Viewer) (map[string]
 				p[profileField] = decoded
 			}
 		}
+		for key := range trackFields {
+			if !profileTrackSetting(key) {
+				continue
+			}
+			value, found, err := i.getSetting(r, v, key, "profile", "")
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				advance(value.UpdatedAt)
+			}
+		}
 	}
+
 	tracks, err := i.host.TrackPreferences.Get(r.Context(), v)
 	if err != nil {
 		return nil, err
 	}
-	p["language"] = ""
-	if len(tracks.AudioLanguages) > 0 {
-		p["language"] = tracks.AudioLanguages[0]
-	}
+	p["language"] = firstLanguage(tracks.AudioLanguages)
 	if scoped, ok := i.host.TrackPreferences.(frontend.ScopedTrackPreferenceService); ok {
 		_, _, height, _, _, err := scoped.GetScoped(r.Context(), v, frontend.TrackScope{})
 		if err != nil {
@@ -73,10 +91,7 @@ func (i *instance) profileData(r *http.Request, v *frontend.Viewer) (map[string]
 			p["max_playback_quality"] = strconv.Itoa(height) + "p"
 		}
 	}
-	subtitle := ""
-	if len(tracks.SubtitleLanguages) > 0 {
-		subtitle = tracks.SubtitleLanguages[0]
-	}
+	subtitle := firstLanguage(tracks.SubtitleLanguages)
 	mode := map[string]string{"off": "off", "forced-only": "forced_only", "always": "always", "foreign-only": "auto"}[tracks.SubtitleMode]
 	if mode == "" {
 		return nil, errors.New("unknown subtitle mode")
@@ -96,11 +111,8 @@ func (i *instance) profileData(r *http.Request, v *frontend.Viewer) (map[string]
 		}
 		views = append(views, wire)
 	}
-	updated := v.UpdatedAt
 	if stamp, ok := p["_updated_at"].(string); ok {
-		if parsed, e := time.Parse(time.RFC3339Nano, stamp); e == nil && parsed.After(updated) {
-			updated = parsed
-		}
+		advance(stamp)
 	}
 	delete(p, "_updated_at")
 	p["id"] = i.viewerWireID(r.Context(), v.ID)
@@ -159,30 +171,14 @@ func (i *instance) patchProfile(w http.ResponseWriter, r *http.Request) {
 		unsupported(w, "Ether profile PINs are unavailable. Sign in with the profile’s Ether account.")
 		return
 	}
-	_, err = i.profileData(r, v)
-	if err != nil {
-		http.Error(w, "Unavailable", 503)
-		return
-	}
-	preferences := defaults()
-	raw, err := i.host.Preferences.Get(r.Context(), v, "profile", profileKey)
-	if err == nil {
-		err = json.Unmarshal(raw, &preferences)
-	}
-	if err != nil && !errors.Is(err, frontend.ErrPreferencesNotFound) {
-		http.Error(w, "Unavailable", 503)
-		return
-	}
-	tracks, err := i.host.TrackPreferences.Get(r.Context(), v)
-	if err != nil {
+	if i.host.Preferences == nil || i.host.TrackPreferences == nil {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
 	var maturity *string
-	var maxHeight *int
-	var audioLanguage *string
+	edit := frontend.TrackPreferenceEdit{PreserveLanguages: true}
 	profileUpdates := map[string]json.RawMessage{}
-	tracksChanged := false
+	blobUpdates := map[string]json.RawMessage{}
 	for k, raw := range patch {
 		switch k {
 		case "max_content_rating":
@@ -192,25 +188,18 @@ func (i *instance) patchProfile(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			maturity = &value
-		case "subtitle_language":
+		case "subtitle_language", "language":
 			var value string
 			if json.Unmarshal(raw, &value) != nil {
 				http.Error(w, "Bad Request", 400)
 				return
 			}
-			if value == "" {
-				tracks.SubtitleLanguages = nil
-			} else if len(tracks.SubtitleLanguages) == 0 || tracks.SubtitleLanguages[0] != value {
-				tracks.SubtitleLanguages = []string{value}
+			langs := languageList(value)
+			if k == "language" {
+				edit.Patch.AudioLanguages = &langs
+			} else {
+				edit.Patch.SubtitleLanguages = &langs
 			}
-			tracksChanged = true
-		case "language":
-			var value string
-			if json.Unmarshal(raw, &value) != nil {
-				http.Error(w, "Bad Request", 400)
-				return
-			}
-			audioLanguage = &value
 		case "subtitle_mode":
 			var value string
 			if json.Unmarshal(raw, &value) != nil {
@@ -222,23 +211,25 @@ func (i *instance) patchProfile(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Unsupported", 422)
 				return
 			}
-			tracks.SubtitleMode = mode
-			tracksChanged = true
+			edit.Patch.SubtitleMode = &mode
 		case "max_playback_quality":
 			var quality *string
 			if json.Unmarshal(raw, &quality) != nil {
 				http.Error(w, "Bad Request", 400)
 				return
 			}
-			height := 0
+			value := "auto"
 			if quality != nil && *quality != "" {
-				height = map[string]int{"1080p": 1080, "2160p": 2160}[*quality]
-				if height == 0 {
-					http.Error(w, "Unsupported", 422)
-					return
-				}
+				value = *quality
 			}
-			maxHeight = &height
+			height, err := qualityHeight(value)
+			if err != nil || (quality != nil && *quality != "" && height == 0) {
+				http.Error(w, "Unsupported", 422)
+				return
+			}
+			edit.Patch.MaxHeight, edit.Patch.PreferredQuality = &height, &value
+			// The empty legacy projection is also how original quality is displayed.
+			edit.PreserveQuality = quality != nil
 		case "avatar", "quality_preference", "preferred_metadata_language", "auto_skip_intro", "auto_skip_credits", "auto_skip_recap", "auto_play_next_preview", "show_forced_subtitles":
 			var value any
 			if json.Unmarshal(raw, &value) != nil {
@@ -260,18 +251,21 @@ func (i *instance) patchProfile(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			preferences[k] = value
+			encoded, _ := json.Marshal(value)
 			if settingKey := profileSettings[k]; settingKey != "" {
 				if k == "preferred_metadata_language" && value == "" {
 					profileUpdates[settingKey] = json.RawMessage("null")
 				} else {
-					profileUpdates[settingKey], _ = json.Marshal(value)
+					profileUpdates[settingKey] = encoded
 				}
 				if !settingDefinitions[settingKey].valid(profileUpdates[settingKey]) {
 					http.Error(w, "Bad Request", 400)
 					return
 				}
+			} else {
+				blobUpdates[k] = encoded
 			}
+
 		default:
 			http.Error(w, "Unsupported", 422)
 			return
@@ -288,55 +282,47 @@ func (i *instance) patchProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if tracksChanged {
-		if err = i.host.TrackPreferences.SetSubtitle(r.Context(), v, tracks.SubtitleLanguages, tracks.SubtitleMode); err != nil {
-			http.Error(w, "Bad Request", 400)
-			return
-		}
-	}
-	if audioLanguage != nil {
-		scoped, ok := i.host.TrackPreferences.(frontend.ScopedTrackPreferenceService)
-		if !ok {
-			http.Error(w, "Unavailable", 503)
-			return
-		}
-		languages := []string{}
-		if *audioLanguage != "" {
-			languages = append(languages, *audioLanguage)
-		}
-		if scoped.SetAudio(r.Context(), v, languages) != nil {
-			http.Error(w, "Bad Request", 400)
-			return
-		}
-	}
-	if maxHeight != nil {
-		scoped, ok := i.host.TrackPreferences.(frontend.ScopedTrackPreferenceService)
-		if !ok {
-			http.Error(w, "Unavailable", 503)
-			return
-		}
-		quality := "auto"
-		if *maxHeight > 0 {
-			quality = strconv.Itoa(*maxHeight) + "p"
-		}
-		if scoped.SetHeight(r.Context(), v, *maxHeight, quality) != nil {
+	ctx := r.Context()
+	var prepare func(*sql.Tx) (func(), error)
+	if edit.Patch.AudioLanguages != nil || edit.Patch.SubtitleLanguages != nil || edit.Patch.SubtitleMode != nil || edit.Patch.MaxHeight != nil {
+		prepare, err = i.prepareTrackEdit(r, v, "profile", "", edit)
+		if err != nil {
 			http.Error(w, "Unavailable", 503)
 			return
 		}
 	}
-	if service, ok := i.host.Preferences.(frontend.VersionedPreferences); ok {
+	var afterCommit func()
+	if err := i.writePreferences(r, v, func(tx *sql.Tx, records frontend.PreferenceRecords) error {
 		for key, value := range profileUpdates {
-			if _, _, err := service.PutVersioned(r.Context(), v, settingsClient("profile", ""), key, value); err != nil {
-				http.Error(w, "Unavailable", 503)
-				return
+			if _, _, err := records.PutVersioned(ctx, v, settingsClient("profile", ""), key, value); err != nil {
+				return err
 			}
 		}
-	}
-	preferences["_updated_at"] = time.Now().UTC().Format(time.RFC3339Nano)
-	encoded, err := json.Marshal(preferences)
-	if err != nil || i.host.Preferences.Put(r.Context(), v, "profile", profileKey, encoded) != nil {
-		http.Error(w, "Unavailable", 503)
+		if len(blobUpdates) != 0 || prepare != nil {
+			if err := updateProfileBlob(ctx, records, v, func(fields map[string]json.RawMessage) {
+				for key, value := range blobUpdates {
+					fields[key] = value
+				}
+			}); err != nil {
+				return err
+			}
+		}
+		if prepare != nil {
+			var err error
+			afterCommit, err = prepare(tx)
+			return err
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, frontend.ErrInvalidPreferences) {
+			http.Error(w, "Bad Request", 400)
+		} else {
+			http.Error(w, "Unavailable", 503)
+		}
 		return
+	}
+	if afterCommit != nil {
+		afterCommit()
 	}
 	p, err := i.profileData(r, v)
 	if err != nil {

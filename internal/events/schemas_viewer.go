@@ -15,6 +15,7 @@ const (
 	EventViewerWatchUnwatched     = "viewer.watch.unwatched"
 	EventViewerWatchProgress      = "viewer.watch.progress"
 	EventViewerRatingSubmitted    = "viewer.rating.submitted"
+	EventViewerReleaseReported    = "viewer.release.reported"
 )
 
 type ViewerAccountJoinedPayload struct {
@@ -96,6 +97,20 @@ type ViewerRatingSubmittedPayload struct {
 	TitleKey  string  `json:"titleKey" event:"label=Title Key;desc=Canonical rating key of the rated title;example=movie:603"`
 	TitleName string  `json:"titleName" event:"label=Title Name;desc=Display name of the rated title;example=The Matrix"`
 	Rating    float64 `json:"rating" event:"label=Rating;desc=Numeric rating submitted by the viewer;example=9.5"`
+}
+
+// ViewerReleaseReportedPayload is a viewer's "Report a problem" about the
+// version one of their plays used. It records a report for the owner without changing playback.
+type ViewerReleaseReportedPayload struct {
+	ViewerID    int64  `json:"viewerId" event:"label=Viewer ID;desc=Viewer who sent the report;example=7"`
+	Username    string `json:"username" event:"label=Username;desc=Viewer display name or username;pii;example=alex"`
+	TitleKey    string `json:"titleKey" event:"label=Title Key;desc=Canonical rating key of the title;example=1000000000000603"`
+	TitleName   string `json:"titleName" event:"label=Title Name;desc=Display name of the title;example=The Matrix"`
+	ReleaseID   string `json:"releaseId" event:"label=Release ID;desc=Release the viewer reported;example=4f1c2e9a"`
+	ReleaseName string `json:"releaseName,omitempty" event:"label=Release Name;desc=Release name when known;example=The.Matrix.1999.1080p.BluRay"`
+	Reason      string `json:"reason" event:"label=Reason;desc=Why the viewer reported it;enum=fake|wrong_audio|out_of_sync|broken|other;example=out_of_sync"`
+	Note        string `json:"note,omitempty" event:"label=Note;desc=Optional note from the viewer;pii;example=Audio is two seconds late"`
+	LinkURL     string `json:"linkUrl,omitempty" event:"label=Link;desc=Problems page in the console;example=https://ether.example/ether/problems/open"`
 }
 
 func init() {
@@ -223,6 +238,24 @@ func RegisterViewerSchemas(r *Registry) {
 			TitleKey:  "movie:603",
 			TitleName: "The Matrix",
 			Rating:    9.5,
+		},
+	})
+
+	mustRegisterBuiltin[ViewerReleaseReportedPayload](r, EventSchema{
+		Type:        EventViewerReleaseReported,
+		Label:       "Viewer reported a problem",
+		Description: "A viewer reported a bad version of something they played.",
+		LegacyNames: []string{"viewer.reported"},
+		Sample: ViewerReleaseReportedPayload{
+			ViewerID:    7,
+			Username:    "alex",
+			TitleKey:    "1000000000000603",
+			TitleName:   "The Matrix",
+			ReleaseID:   "4f1c2e9a",
+			ReleaseName: "The.Matrix.1999.1080p.BluRay",
+			Reason:      "out_of_sync",
+			Note:        "Audio is two seconds late",
+			LinkURL:     "https://ether.example/ether/problems/open",
 		},
 	})
 }

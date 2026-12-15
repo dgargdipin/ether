@@ -303,8 +303,16 @@ type fakeMediaTranscoder struct{ sessions map[string]*fakeMediaSession }
 func (f *fakeMediaTranscoder) Probe(context.Context, string) (*core.MediaInfo, error) {
 	return nil, core.ErrNotAvailable
 }
-func (f *fakeMediaTranscoder) Decide(core.MediaInfo, core.ClientCaps, core.DecideOptions) core.Decision {
-	return core.Decision{Kind: core.DecisionDirectPlay, Container: "mp4"}
+func (f *fakeMediaTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
+	if opts.DirectPlay {
+		return core.Decision{Kind: core.DecisionDirectPlay, Container: "mp4"}
+	}
+	if info.HasPlayableMedia() {
+		return profileTranscoder{}.Decide(info, caps, opts)
+	}
+	// Lifecycle fixtures can supply only subtitle metadata. Their mock encoder
+	// accepts the requested delivery without opening real media.
+	return core.Decision{Kind: core.DecisionRemux, Container: "mpegts", VideoCopy: true, AudioCopy: true}
 }
 func (f *fakeMediaTranscoder) StartHLS(_ context.Context, r core.HLSRequest) (core.HLSSession, error) {
 	s := &fakeMediaSession{id: r.SessionID, protocol: r.Protocol}
@@ -371,6 +379,14 @@ func TestBrokerSegmentedMedia(t *testing.T) {
 	}
 	if got := fetch(baseHLS + "00000.ts"); got != "segment-0" {
 		t.Fatalf("segment %q", got)
+	}
+	// The public grant survives while there is no encoder in the registry.
+	tc.Stop(s.ID)
+	staleSegment := baseHLS + "g-" + strings.Repeat("1", 32) + "-00000.ts"
+	retry := httptest.NewRecorder()
+	broker.ServeMedia(retry, httptest.NewRequest(http.MethodGet, staleSegment, nil))
+	if retry.Code != http.StatusServiceUnavailable || retry.Header().Get("Retry-After") == "" {
+		t.Fatalf("missing HLS producer: %d %v", retry.Code, retry.Header())
 	}
 	dash, err := broker.StartStream(ctx, access, s.ID, frontend.StreamRequest{Format: frontend.StreamDASH})
 	if err != nil {
@@ -821,5 +837,33 @@ func TestBrokerReportPrefersProbedDuration(t *testing.T) {
 	}
 	if progress.duration != 75*time.Minute || progress.position != 50*time.Minute {
 		t.Fatalf("expected probed duration 75m and position 50m, got dur=%v pos=%v", progress.duration, progress.position)
+	}
+}
+
+type failingNeutralDelete struct {
+	DistributedHLS
+	neutralBindingStore
+}
+
+func (failingNeutralDelete) DeleteNeutralBinding(context.Context, string) error {
+	return errors.New("coordinator unavailable")
+}
+
+func TestStopPlaybackReportsBindingDeleteFailure(t *testing.T) {
+	s := &brokerSession{
+		public: frontend.Session{ID: "session", ViewerID: 1, Protocol: "plex"},
+		playID: "source", distributed: true,
+	}
+	events := NewEventBus(nil, nil)
+	defer events.Close()
+	b := &Broker{
+		deps:  BrokerDeps{DistributedHLS: failingNeutralDelete{}, Events: events},
+		gates: NewLifecycle(), sessions: map[string]*brokerSession{s.public.ID: s},
+	}
+	if b.StopPlayback(t.Context(), s.playID) {
+		t.Fatal("stop reported success after binding deletion failed")
+	}
+	if b.sessions[s.public.ID] != s {
+		t.Fatal("failed stop removed session")
 	}
 }

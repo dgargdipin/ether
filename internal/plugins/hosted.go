@@ -214,7 +214,7 @@ func (r *hostedRuntime) Call(ctx context.Context, req Request) (Response, error)
 		headers = cloneHeaders(headers)
 		headers["X-Ether-Locale"] = req.Locale
 	}
-	resp, err := r.p.Call(ctx, wasm.Request{Op: req.Op, ID: req.ID, Method: req.Method, Path: req.Path, Query: q, Headers: headers, Body: req.Body, BodyBase64: req.BodyBase64, ContentType: req.ContentType, Upload: req.Upload, Foreground: req.Foreground, Deadline: req.Deadline, AISearch: req.AISearch, CacheHintSearch: req.CacheHintSearch})
+	resp, err := r.p.Call(ctx, wasm.Request{HostAPIVersion: HostedAPIVersion, SearchPurpose: req.SearchPurpose, Op: req.Op, ID: req.ID, Method: req.Method, Path: req.Path, Query: q, Headers: headers, Body: req.Body, BodyBase64: req.BodyBase64, ContentType: req.ContentType, Upload: req.Upload, Foreground: req.Foreground, Deadline: req.Deadline, AISearch: req.AISearch, CacheHintSearch: req.CacheHintSearch, TitleDetail: req.TitleDetail})
 	if err != nil {
 		return Response{}, err
 	}
@@ -300,7 +300,11 @@ func (m *Manager) HotReady(pluginID string) (HotRuntime, bool) {
 	m.mu.Lock()
 	rt, ok := m.runtimes[pluginID]
 	shadow := m.shadow[pluginID]
+	replacing := m.runtimeReplacing[pluginID]
 	m.mu.Unlock()
+	if replacing {
+		return nil, false
+	}
 	if shadow {
 		// A plugin in shadow mode never changes real picks; replay and the
 		// shadow report show what it would have done.
@@ -363,12 +367,25 @@ func (m *Manager) warmAsync(pluginID string) {
 	}()
 }
 
+// DecodeKVValue converts a kv.put argument to its stored string. JSON null
+// decodes to the empty string, and other non-string values keep their JSON text.
+func DecodeKVValue(raw json.RawMessage) string {
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return string(raw)
+	}
+	return value
+}
+
 // hostBridge maps the hosted runtime's dotted host calls (positional JSON
 // argument arrays) onto the Host interface. Grant checks, journalling and
 // shadow mode all live behind Host.
 type hostBridge struct{ h Host }
 
 func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
+	if isFrontendPublic(ctx) {
+		return nil, wasm.Forbidden("public adapter paths cannot call host services")
+	}
 	if localLaunchPrefetch(ctx) && (strings.HasPrefix(name, "http.") || name == "sources.resolve") {
 		return nil, &wasm.Fault{Code: "play_required", Message: "Network and indexed sources require playback"}
 	}
@@ -409,6 +426,12 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 		out, err := json.Marshal(v)
 		return out, err
 	}
+	if pairing := frontendPairingFromContext(ctx); pairing != nil {
+		if len(args) != 1 {
+			return nil, wasm.Forbidden("only pairing calls are available on pairing paths")
+		}
+		return result(pairing(ctx, name, args[0]))
+	}
 	if strings.HasPrefix(name, "kinds.") {
 		if vs, ok := b.h.(interface {
 			callViewerState(context.Context, string, []json.RawMessage) (any, error, bool)
@@ -434,9 +457,7 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 	case "kv.put":
 		var value string
 		if len(args) > 1 {
-			if err := json.Unmarshal(args[1], &value); err != nil {
-				value = string(args[1]) // non-string values are stored as JSON text
-			}
+			value = DecodeKVValue(args[1])
 		}
 		return result(nil, b.h.KVPut(ctx, str(0), []byte(value)))
 	case "kv.delete":
@@ -723,6 +744,15 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 		}
 		v, err := b.h.FoldersList(ctx, str(0), str(1), opts)
 		return result(v, err)
+	case "folders.matchNFO":
+		matcher, ok := b.h.(interface {
+			MatchFolderNFO(context.Context, string, string, string, int64) (*LocalNFOMatch, error)
+		})
+		if !ok {
+			return result(nil, nil)
+		}
+		v, err := matcher.MatchFolderNFO(ctx, str(0), str(1), str(2), num(3))
+		return result(v, err)
 	case "folders.hashStart":
 		var opts FolderHashOptions
 		if len(args) > 2 && json.Unmarshal(args[2], &opts) != nil {
@@ -796,6 +826,12 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 		return result(v, err)
 	case "notify.owner":
 		return result(nil, b.h.NotifyOwner(ctx, str(0)))
+	case "calendar.active":
+		ok, err := CalendarActive(raw, time.Now())
+		if err != nil {
+			return nil, &wasm.Fault{Code: "bad_arguments", Message: err.Error()}
+		}
+		return result(ok, nil)
 	case "log":
 		level, msg := str(0), str(1)
 		if len(args) == 1 {
@@ -828,6 +864,8 @@ func mapHostError(err error) error {
 		return &wasm.Fault{Code: string(wasm.StatusInvalidInput), Message: input.Message}
 	case errors.As(err, &valid):
 		return &wasm.Fault{Code: string(wasm.StatusInvalidInput), Message: valid.Error()}
+	case errors.Is(err, ErrInvalidPairingInput):
+		return &wasm.Fault{Code: string(wasm.StatusInvalidInput), Message: "invalid pairing input"}
 	case errors.Is(err, ErrPermissionDenied):
 		return wasm.Forbidden(err.Error())
 	case errors.Is(err, ErrNotFound):

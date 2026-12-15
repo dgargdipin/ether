@@ -79,14 +79,8 @@ func TestResolverEmitsAllEvents(t *testing.T) {
 		t.Fatalf("unexpected pin created: %+v", pinCreate)
 	}
 
-	// 4. Pin rejected (excluded) -> resolver.pin.rejected.
-	if _, err := svc.Resolve(ctx, core.ResolveRequest{
-		Title:   title,
-		Client:  core.ClientCaps{Product: "Vela iOS", MaxHeight: 1080},
-		Exclude: []string{"sd720"},
-	}); err == nil {
-		t.Fatal("expected excluded pin to fail")
-	}
+	// 4. The pin rejection event remains available for recorded file rejections.
+	svc.notePinForClient(ctx, title.Key, "sd720", PinRejected, "the selected file is missing", "Vela iOS")
 	evPinRej := rec.WaitFor(t, events.EventResolverPinRejected, time.Second)
 	if err := reg.ValidatePayload(evPinRej.Type, evPinRej.Payload); err != nil {
 		t.Fatalf("pin rejected invalid: %v", err)

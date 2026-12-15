@@ -1,3 +1,4 @@
+import type { ScreenSize } from "../../lib/screen";
 import { t } from "../../i18n";
 import type { EtherUser } from "../../lib/types";
 
@@ -15,6 +16,7 @@ export type Bucket = {
 
 export type Summary = {
   plays: number;
+  uniqueViewers?: number;
   watchedMs: number;
   bytes: number;
   completed: number;
@@ -38,8 +40,25 @@ export type Summary = {
   dailyKinds?: { label: string; movieMs: number; episodeMs: number; liveMs?: number }[];
 };
 
+export type AttemptOutcome = {
+  state: "pending" | "succeeded" | "failed" | "deferred" | "canceled" | "rejected" | "empty";
+  code?: string;
+  detail?: string;
+  stage?: string;
+  releaseDate?: string;
+  profile?: string;
+  retryAt?: string;
+  candidates?: number;
+  otherCopiesTried?: boolean;
+};
+
 export type Play = {
+  attemptOutcome?: AttemptOutcome;
+  screen?: ScreenSize;
   id: string;
+  releaseId?: string;
+  releaseName?: string;
+  qualityFallback?: string;
   userId: number;
   ratingKey?: number;
   username: string;
@@ -53,14 +72,23 @@ export type Play = {
   device: string;
   platform: string;
   decision: string;
+  deliveryKind?: string;
   started: number;
   ended: number;
   bytes: number;
   watchedMs: number;
+  startMs?: number | null;
   completed: boolean;
+  failedStart?: boolean;
   failovers: number;
   error: string;
 };
+
+export type HistoryTotals = Required<
+  Pick<Summary, "plays" | "uniqueViewers" | "watchedMs" | "completed">
+>;
+
+export type HistoryPage = { rows: Play[]; totals: HistoryTotals };
 
 /** Period, viewer and year filters shared by History and Stats. */
 export interface ViewingFilter {
@@ -77,7 +105,8 @@ export const viewerLabel = (viewer: EtherUser) => {
 export function viewingQuery(f: ViewingFilter): string {
   // tz: minutes east of UTC, so day, hour and weekday buckets are local.
   const tz = -new Date().getTimezoneOffset();
-  return `?days=${f.days}&user=${encodeURIComponent(f.user)}${f.year ? `&year=${f.year}` : ""}&tz=${tz}`;
+  const period = f.year ? "year" : "days";
+  return `?${new URLSearchParams({ [period]: f.year || f.days, user: f.user, tz: String(tz) })}`;
 }
 
 /** Hours from milliseconds, one decimal. */
@@ -166,7 +195,7 @@ export type ExperienceCause =
   | { kind: "none" }
   | { kind: "not_enough_data" }
   | { kind: "failed_starts"; reason: string; count: number }
-  | { kind: "away_bitrate"; remotePct: number; sourceKbps: number }
+  | { kind: "away_bitrate"; remotePct: number; sourceKbps: number; count?: number }
   | {
       kind: "transcode_device";
       device: string;
@@ -201,6 +230,7 @@ export type PlayDetail = Play &
     ratingKey?: number;
     platform: string;
     durationMs: number;
+    startMs: number | null;
     ip?: string;
     networkReason?: string;
     avgBitrateKbps?: number;
@@ -237,4 +267,28 @@ export function networkReasonLabel(reason?: string): string {
   return match
     ? t("Home network (source {ip}, listed in Home networks)", { ip: match[1] ?? "" })
     : (reason ?? "");
+}
+
+export function decisionReasonLabel(reason: string): string {
+  switch (reason) {
+    case "Playing at a lower quality because the graphics processor is busy.":
+      return t("Playing at a lower quality because the graphics processor is busy.");
+    case "Playing at a lower quality so the server can keep up.":
+      return t("Playing at a lower quality so the server can keep up.");
+    case "The server is too busy to play this video smoothly.":
+      return t("The server is too busy to play this video smoothly.");
+    case "remux for failover safety: health unverified":
+      return t(
+        "The source has not been fully checked. Direct Stream lets Ether switch files if it fails.",
+      );
+    case "source changed: original byte ranges unavailable":
+      return t(
+        "The original file stopped working. Direct Stream lets playback continue with another copy.",
+      );
+    default:
+      return reason.replace(
+        "tone-map speed at higher quality has not been confirmed yet",
+        t("tone-map speed at higher quality has not been confirmed yet"),
+      );
+  }
 }

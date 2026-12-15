@@ -50,24 +50,23 @@ function PlanTotals({ rows, plays }: { rows: SourceRow[]; plays: number }) {
     const p = r.cost?.price;
     if (p && p.monthly > 0) totals.set(p.currency, (totals.get(p.currency) ?? 0) + p.monthly);
   }
+  if (!totals.size) return null;
   return (
     <p className="text-sm text-fg-muted">
-      {totals.size
-        ? [...totals]
-            .map(([currency, total]) =>
-              plays
-                ? t("Plans total {amount} {currency} a month · {perPlay} per play this month", {
-                    amount: fixed(total, 2),
-                    currency,
-                    perPlay: fixed(total / plays, 2),
-                  })
-                : t("Plans total {amount} {currency} a month", {
-                    amount: fixed(total, 2),
-                    currency,
-                  }),
-            )
-            .join(" · ")
-        : t("Open a source to add its plan price and see what streaming costs.")}
+      {[...totals]
+        .map(([currency, total]) =>
+          plays
+            ? t("Plans total {amount} {currency} a month · {perPlay} per play this month", {
+                amount: fixed(total, 2),
+                currency,
+                perPlay: fixed(total / plays, 2),
+              })
+            : t("Plans total {amount} {currency} a month", {
+                amount: fixed(total, 2),
+                currency,
+              }),
+        )
+        .join(" · ")}
     </p>
   );
 }
@@ -97,13 +96,7 @@ export function SourceUsageTable({
           searchLabel: t("Search sources"),
           searchPlaceholder: t("Find a source…"),
         })}
-        empty={
-          <EmptyState
-            icon={<Database />}
-            title={t("No sources yet")}
-            description={t("Add a Usenet provider, indexer, debrid account or IPTV source first.")}
-          />
-        }
+        empty={<EmptyState icon={<Database />} title={t("No sources yet")} />}
         columns={[
           {
             key: "source",

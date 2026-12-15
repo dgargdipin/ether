@@ -11,9 +11,9 @@ import (
 func TestReportReferencesRedactedJournalLines(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	events := []Event{
-		{Time: now, Kind: KindRequest, Route: "/hubs/promoted", Query: "contentDirectoryID=1", Response: &ResponseSummary{Hubs: []HubSummary{{Identifier: "movie.recent", Style: "shelf", Size: 1, ItemCount: 1, Items: []string{"Example"}}}}},
-		{Time: now, Kind: KindRequest, Route: "/hubs/promoted", Query: "contentDirectoryID=2", Response: &ResponseSummary{Hubs: []HubSummary{{Identifier: "movie.recent", Style: "shelf", Size: 1, ItemCount: 1}}}},
-		{Time: now, Kind: KindRequest, Route: "/hubs/continueWatching", Response: &ResponseSummary{Hubs: []HubSummary{{Identifier: "continueWatching"}}}},
+		{Time: now, Kind: KindRequest, Route: "/hubs/promoted", Query: "contentDirectoryID=1", Response: &ResponseSummary{Hubs: []HubSummary{{Identifier: "movie.recent", Style: "shelf", Size: new(1), ItemCount: new(1), Items: []string{"Example"}}}}},
+		{Time: now, Kind: KindRequest, Route: "/hubs/promoted", Query: "contentDirectoryID=2", Response: &ResponseSummary{Hubs: []HubSummary{{Identifier: "movie.recent", Style: "shelf", Size: new(1), ItemCount: new(1)}}}},
+		{Time: now, Kind: KindRequest, Route: "/hubs/continueWatching", Response: &ResponseSummary{Hubs: []HubSummary{{Identifier: "continueWatching", ItemCount: new(0)}}}},
 	}
 	body, _, _ := eventsJSONL(events, [3]bool{true, false, false}, "test", nil)
 	rows, findings := analyzeJournal(body)

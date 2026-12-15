@@ -194,6 +194,27 @@ func TestPluginViewsAndActionsDoNotExposeSavedSecrets(t *testing.T) {
 	}
 }
 
+func TestPluginViewReportsExceededLimits(t *testing.T) {
+	env := newTestEnv(t)
+	rec := env.installHello(t, "1.0.0")
+	for _, tc := range []struct {
+		body    string
+		message string
+	}{
+		{`{"spec":{"specVersion":1,"layout":"list","body":[` + strings.Repeat(`{"kind":"text","content":"folder"},`, 40) + `{"kind":"text","content":"folder"}]}}`, "This page has more than 40 items."},
+		{`{"data":"` + strings.Repeat("x", 1<<20) + `"}`, "The plugin page is larger than 1 MiB."},
+	} {
+		env.fake.routes["/ether/view/home"] = func(Request) (Response, error) {
+			return Response{Status: 200, Body: json.RawMessage(tc.body)}, nil
+		}
+		w := httptest.NewRecorder()
+		env.m.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/"+rec.ID+"/views/home", nil))
+		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), tc.message) {
+			t.Errorf("want 502 with %q, got %d %s", tc.message, w.Code, w.Body)
+		}
+	}
+}
+
 func TestKVRejectsUnboundedKeys(t *testing.T) {
 	env := newTestEnv(t)
 	rec := env.installHello(t, "1.0.0")
@@ -290,7 +311,7 @@ func (r securityRuntime) Call(ctx context.Context, req Request) (Response, error
 }
 func (r securityRuntime) Close() error { return nil }
 
-func TestHostedReadOnlyToolCannotWriteCollections(t *testing.T) {
+func TestHostedReadOnlyToolCannotWriteOrFetch(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 	rec := env.installHello(t, "1.0.0")
@@ -301,10 +322,14 @@ func TestHostedReadOnlyToolCannotWriteCollections(t *testing.T) {
 	}
 	wrote := false
 	env.m.deps.Backends.CollectionsUpsert = func(context.Context, json.RawMessage) (json.RawMessage, error) { wrote = true; return nil, nil }
-	var hostErr error
+	hostErrors := make(map[string]error)
 	env.m.mu.Lock()
 	env.m.runtimes[rec.ID] = securityRuntime{call: func(ctx context.Context, _ Request) (Response, error) {
-		hostErr = env.m.HostFor(rec.ID).CollectionsUpsert(ctx, json.RawMessage(`{}`))
+		h := env.m.HostFor(rec.ID)
+		hostErrors["collections"] = h.CollectionsUpsert(ctx, json.RawMessage(`{}`))
+		hostErrors["kv put"] = h.KVPut(ctx, "key", []byte("value"))
+		hostErrors["kv delete"] = h.KVDelete(ctx, "key")
+		_, hostErrors["fetch"] = h.HTTPFetch(ctx, FetchRequest{URL: "https://allowed.example.test", Method: http.MethodGet})
 		return Response{Status: 200, Body: json.RawMessage(`{}`)}, nil
 	}}
 	env.m.mu.Unlock()
@@ -312,8 +337,13 @@ func TestHostedReadOnlyToolCannotWriteCollections(t *testing.T) {
 	if _, err := tool.Execute(ctx, tools.Principal{}, map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
-	if wrote || !errors.Is(hostErr, ErrPermissionDenied) {
-		t.Fatalf("read-only tool write: wrote=%v err=%v", wrote, hostErr)
+	if wrote {
+		t.Fatal("read-only tool wrote to collections")
+	}
+	for operation, err := range hostErrors {
+		if !errors.Is(err, ErrPermissionDenied) || !strings.Contains(err.Error(), "read-only tool") {
+			t.Errorf("%s: got %v, want read-only denial", operation, err)
+		}
 	}
 }
 

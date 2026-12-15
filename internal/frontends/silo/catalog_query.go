@@ -71,6 +71,13 @@ func catalogValidation(w http.ResponseWriter, r *http.Request, field, detail str
 	validationFailure(w, prefix+field, "invalid", detail)
 }
 
+func catalogMediaType(media string) string {
+	if media == "show" {
+		return "series"
+	}
+	return media
+}
+
 func catalogQueryOptions(q url.Values, viewer int64) (frontend.ItemQuery, error) {
 	var query frontend.ItemQuery
 	query.Filter.NameStartsWith = q.Get("name_prefix")
@@ -85,14 +92,14 @@ func catalogQueryOptions(q url.Values, viewer int64) (frontend.ItemQuery, error)
 			*target = v
 		}
 	}
-	switch q.Get("type") {
+	switch catalogMediaType(q.Get("type")) {
 	case "":
 	case "video", "video_with_episodes":
 		query.Types = []frontend.MediaType{frontend.TypeMovie, frontend.TypeShow}
 		query.CatalogueOnly = true
 	case "movie":
 		query.Types = []frontend.MediaType{frontend.TypeMovie}
-	case "series", "show":
+	case "series":
 		query.Types = []frontend.MediaType{frontend.TypeShow}
 	case "episode":
 		query.Types, query.Recursive = []frontend.MediaType{frontend.TypeEpisode}, true
@@ -105,7 +112,9 @@ func catalogQueryOptions(q url.Values, viewer int64) (frontend.ItemQuery, error)
 	desc := strings.HasPrefix(sort, "-")
 	switch strings.TrimPrefix(sort, "-") {
 	case "":
-		if q.Get("q") == "" {
+		if q.Get("source") == "history" {
+			query.Sort, desc = frontend.SortPlayed, true
+		} else if q.Get("q") == "" {
 			query.Sort, desc = frontend.SortAdded, true
 		}
 	case "relevance":
@@ -437,6 +446,8 @@ func (r catalogRule) numberFilter() (frontend.Filter, error) {
 	return f, nil
 }
 
+const maxCatalogWindowOffset = 10_000_000
+
 type catalogWindow struct {
 	Scope  string
 	Offset int
@@ -473,6 +484,6 @@ func (c catalogWindow) encode() string {
 func decodeCatalogWindow(raw, scope string) (catalogWindow, bool) {
 	var c catalogWindow
 	data, err := base64.RawURLEncoding.DecodeString(raw)
-	ok := err == nil && len(data) <= 256 && json.Unmarshal(data, &c) == nil && c.Scope == scope && c.Offset >= 0 && c.Offset <= 10_000_000 && c.After >= 0
+	ok := err == nil && len(data) <= 256 && json.Unmarshal(data, &c) == nil && c.Scope == scope && c.Offset >= 0 && c.Offset <= maxCatalogWindowOffset && c.After >= 0
 	return c, ok
 }

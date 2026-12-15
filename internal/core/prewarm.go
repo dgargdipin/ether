@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,6 +15,13 @@ var ErrPrepareSlow = errors.New("playback preparation is still running")
 // waits for completion or context cancellation under the service deadline.
 type PlaybackPrepareWithin interface {
 	PrepareWithin(context.Context, time.Duration, *User, RatingKey, ClientCaps, string, bool) (*PlaySession, error)
+}
+
+// SurfacePrepareWithin is PlaybackPrepareWithin for a surface-scoped source
+// (PrepareSurface). The same ErrPrepareSlow contract applies: the shared
+// preparation keeps running after a positive wait expires.
+type SurfacePrepareWithin interface {
+	PrepareSurfaceWithin(context.Context, time.Duration, *User, RatingKey, ClientCaps, string, bool) (*PlaySession, error)
 }
 
 // Reasons for PrewarmOptions.Reason.
@@ -57,6 +65,58 @@ type PrewarmOptions struct {
 // scheduled (false when skipped by budgets or already warm).
 type Prewarmer interface {
 	Prewarm(ctx context.Context, user *User, key RatingKey, caps ClientCaps, opts PrewarmOptions) bool
+}
+
+// PrewarmAdmission distinguishes newly scheduled work from existing
+// preparation and temporary refusals. The bool Prewarmer remains available
+// for callers that only need to know whether work was scheduled.
+type PrewarmAdmission uint8
+
+const (
+	PrewarmDeferred PrewarmAdmission = iota
+	PrewarmSkipped
+	PrewarmReady
+	PrewarmScheduled
+)
+
+type PrefetchResult struct {
+	BytesRead int64
+	Elapsed   time.Duration
+	Err       error
+}
+
+// ReportingPrewarmer reports admission immediately. For a scheduled warm the
+// worker calls report once from its own goroutine, including on early exit.
+type ReportingPrewarmer interface {
+	PrewarmWithOutcome(ctx context.Context, user *User, key RatingKey, caps ClientCaps, opts PrewarmOptions, report func(PrefetchResult)) PrewarmAdmission
+}
+
+type prefetchBytesKey struct{}
+
+// MeasurePrefetch measures the bytes serviced by the range reader and the time
+// spent warming it. Readers may overlap with other waiters or reuse cache data.
+func MeasurePrefetch(ctx context.Context, read func(context.Context) error) PrefetchResult {
+	var bytes atomic.Int64
+	start := time.Now()
+	err := read(context.WithValue(ctx, prefetchBytesKey{}, &bytes))
+	return PrefetchResult{BytesRead: bytes.Load(), Elapsed: time.Since(start), Err: err}
+}
+
+// AddPrefetchBytes records bytes serviced by a prefetched block or segment.
+func AddPrefetchBytes(ctx context.Context, n int) {
+	if bytes, ok := ctx.Value(prefetchBytesKey{}).(*atomic.Int64); ok {
+		bytes.Add(int64(n))
+	}
+}
+
+// VersionPrechecker is optionally implemented by playback managers that can
+// run, ahead of Play, the source check a picked non-Auto version (selector)
+// will need: its Usenet grab and health check. offer is the release the
+// viewer's menu showed for that pick, when known. It makes no warm entry, so
+// Auto's warm-up and every Auto Play are unchanged, and it never changes
+// which release a Play picks. It reports whether a run was scheduled.
+type VersionPrechecker interface {
+	PrecheckVersion(ctx context.Context, user *User, key RatingKey, caps ClientCaps, selector string, offer Release) bool
 }
 
 // WarmProber is optionally implemented by playback managers that complete a

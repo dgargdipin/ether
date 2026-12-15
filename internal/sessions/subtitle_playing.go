@@ -17,7 +17,10 @@ type PlayingSubtitleSession struct {
 	Options                      core.DecideOptions
 	ManualSubtitle               bool
 	OnStartTrack                 func(core.StreamInfo)
-	requireCurrent               bool
+	// AwaitPublication, when set, must return nil before a startup track is
+	// published. A worker begun at Open waits here for StartStream to finish.
+	AwaitPublication func(context.Context) error
+	requireCurrent   bool
 }
 
 // CurrentSubtitleSession revalidates viewer/session policy and gets the current
@@ -74,15 +77,22 @@ func (s *brokerSession) matchesMediaSource(handle string, defaultSource bool) bo
 // session after accepted playing telemetry; a full worker window defers to the
 // next report. Source lifetime fencing belongs to the worker's exact lease.
 func (b *Broker) enqueueSubtitleWork(s *brokerSession) {
-	b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: s.public.ViewerID}, Device: s.public.Device, Protocol: s.public.Protocol}, "", nil)
+	b.abandonEarlyStartup(s.public.ID)
+	b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: s.public.ViewerID}, Device: s.public.Device, Protocol: s.public.Protocol}, "", nil, nil)
 }
 
 const startupSubtitleWait = 300 * time.Millisecond
 
 // PreferredSubtitleAtStart waits briefly for the shared worker. The worker
 // keeps its own session lifetime and quota if the response has to leave first.
+// A worker StartPreferredSubtitle began at Open is claimed here: its lookup
+// already ran beside StartStream, and it publishes only once this opens its
+// gate, after StartStream, under the same checks as a worker started here.
 func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
+	waitStarted := time.Now()
+	early := b.takeEarlyStartup(id)
 	if ctx.Err() != nil || a.Viewer == nil || a.Device.ID == "" || revision == "" || b.deps.OpenSubtitle == nil {
+		b.abortEarlyStartup(early)
 		return core.StreamInfo{}, false
 	}
 	b.mu.Lock()
@@ -94,9 +104,20 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	}
 	b.mu.Unlock()
 	if s.autoSubtitleIdentity == nil {
+		b.abortEarlyStartup(early)
 		return core.StreamInfo{}, false
 	}
+	var result chan struct{}
+	if early != nil {
+		if b.openEarlyStartup(early, &s, revision) {
+			early.stopWatching()
+			result = early.result
+		} else {
+			b.abortEarlyStartup(early)
+		}
+	}
 	if track, ok := b.advertiseStartupSubtitle(&s, revision); ok {
+		b.logStartupWait(a, waitStarted, result != nil, "track")
 		return track, true
 	}
 	budget := b.deps.StartupSubtitleWait
@@ -105,18 +126,36 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	}
 	wait, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	result := make(chan struct{}, 1)
-	if !b.startSubtitleWork(&s, a, revision, result) {
-		// The existing worker may have published after the first check.
-		return b.advertiseStartupSubtitle(&s, revision)
+	if result == nil {
+		if early != nil {
+			// The source or session changed since Open. The early worker
+			// published nothing; let it leave the session's worker slot so
+			// a worker for the current source can start as it did before.
+			select {
+			case <-early.result:
+			case <-wait.Done():
+			}
+		}
+		result = make(chan struct{}, 1)
+		if !b.startSubtitleWork(&s, a, revision, result, nil) {
+			// The existing worker may have published after the first check.
+			track, ok := b.advertiseStartupSubtitle(&s, revision)
+			b.logStartupWait(a, waitStarted, false, startupWaitOutcome(ok))
+			return track, ok
+		}
+		early = nil
 	}
 	select {
 	case <-result:
 		if wait.Err() != nil {
+			b.logStartupWait(a, waitStarted, early != nil, "timeout")
 			return core.StreamInfo{}, false
 		}
-		return b.advertiseStartupSubtitle(&s, revision)
+		track, ok := b.advertiseStartupSubtitle(&s, revision)
+		b.logStartupWait(a, waitStarted, early != nil, startupWaitOutcome(ok))
+		return track, ok
 	case <-wait.Done():
+		b.logStartupWait(a, waitStarted, early != nil, "timeout")
 		return core.StreamInfo{}, false
 	}
 }
@@ -154,7 +193,10 @@ func (b *Broker) subtitleSourceEpoch(playID string) uint64 {
 	return 1
 }
 
-func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAccess, revision string, result chan struct{}) bool {
+// startSubtitleWork admits one worker for the session. A startup worker has a
+// result channel; an early one (begun at Open) also holds its publication
+// until the wait point, which then records the startup epoch.
+func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAccess, revision string, result chan struct{}, early *earlyStartupSubtitle) bool {
 	if b.deps.OnActualPlaying == nil {
 		return false
 	}
@@ -168,7 +210,10 @@ func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAcce
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	current.autoSubtitleQueued = true
-	if atStart {
+	if early != nil {
+		early.session, early.epoch, early.cancel = current, epoch, cancel
+		current.startupEarly = early
+	} else if atStart {
 		current.subtitleStartEpoch = epoch
 		current.startupSubtitle = nil
 	} else {
@@ -192,6 +237,15 @@ func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAcce
 			}
 			b.mu.Unlock()
 		}()
+		if early != nil {
+			defer func() {
+				if ctx.Err() != nil {
+					early.finished(b, "cancelled")
+				} else {
+					early.finished(b, "no_track")
+				}
+			}()
+		}
 		snapshot, err := b.currentSubtitleSession(ctx, access, s.public.ID, atStart, !atStart && revision != "")
 		if err == nil && snapshot.SourceID == s.playID && (revision == "" || snapshot.SourceRevision == revision) {
 			if atStart {
@@ -202,6 +256,9 @@ func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAcce
 					}
 					b.mu.Unlock()
 					result <- struct{}{}
+				}
+				if early != nil {
+					snapshot.AwaitPublication = early.awaitPublication(b)
 				}
 			}
 			b.deps.OnActualPlaying(ctx, b, snapshot)

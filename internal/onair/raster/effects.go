@@ -224,9 +224,20 @@ func blurWithScratch(pool *scratch, src *image.RGBA, radius int, bounds image.Re
 	return tmp
 }
 
-func (r *render) finish(dst *surface, src *image.RGBA, l scene.Layer, alpha float64, clip *image.Alpha) {
+func (r *render) finish(dst *surface, src *image.RGBA, l scene.Layer, inv matrix, revealWidth, alpha, energy float64, clip *image.Alpha) {
 	if src.Rect.Empty() {
 		return
+	}
+	if wipe := l.Reveal; wipe != nil {
+		u := scene.Ease(wipe.Ease, (r.t-wipe.From)/(wipe.To-wipe.From), energy)
+		if wipe.Out {
+			u = 1 - u
+		}
+		if wipe.Wipe == "rtl" {
+			reveal(src, inv, revealWidth*(1-u), true)
+		} else {
+			reveal(src, inv, revealWidth*u, false)
+		}
 	}
 	r.behaviours(src, l)
 	// Each of the three box passes grows support by one radius. Keep
@@ -239,6 +250,7 @@ func (r *render) finish(dst *surface, src *image.RGBA, l scene.Layer, alpha floa
 	if l.Glow > 0 {
 		radius := boxRadius(l.Glow * float64(r.w) / 1920)
 		gl := blurWithScratch(r.scratch, src, radius, src.Rect.Inset(-3*radius).Intersect(dst.limit))
+		// The authored clip bounds both the filtered glow and the main layer.
 		composite(dst.include(r.scratch, clippedBounds(gl.Rect, clip)), gl, alpha, clip, "screen")
 		r.scratch.release(gl.Pix)
 	}
@@ -264,7 +276,6 @@ func composite(dst, src *image.RGBA, alpha float64, clip *image.Alpha, mode stri
 }
 
 func compositeRows(dst, src *image.RGBA, alpha float64, clip *image.Alpha, mode string, bounds image.Rectangle, lo, hi int) {
-	blend := mode != "" && mode != "normal"
 	for y := bounds.Min.Y + lo; y < bounds.Min.Y+hi; y++ {
 		sp := src.Pix[src.PixOffset(bounds.Min.X, y):][:bounds.Dx()*4]
 		dp := dst.Pix[dst.PixOffset(bounds.Min.X, y):][:bounds.Dx()*4]
@@ -277,36 +288,49 @@ func compositeRows(dst, src *image.RGBA, alpha float64, clip *image.Alpha, mode 
 			if cp != nil {
 				op *= float64(cp[i/4]) / 255
 			}
-			sa := float64(sp[i+3]) / 255 * op
-			if sa == 0 {
-				continue
-			}
-			da := float64(dp[i+3]) / 255
-			for c := 0; c < 3; c++ {
-				s := float64(sp[i+c]) / 255 * op
-				d := float64(dp[i+c]) / 255
-				v := s + d*(1-sa)
-				if blend && da > 0 {
-					su, du := s/sa, d/da
-					b := su
-					switch mode {
-					case "multiply":
-						b = su * du
-					case "screen":
-						b = su + du - su*du
-					case "overlay":
-						if du <= .5 {
-							b = 2 * su * du
-						} else {
-							b = 1 - 2*(1-su)*(1-du)
-						}
-					}
-					v = s*(1-da) + d*(1-sa) + sa*da*b
-				}
-				dp[i+c] = uint8(max(0, min(255, v*255+.5)))
-			}
-			dp[i+3] = uint8((sa+da*(1-sa))*255 + .5)
+			compositePixel(dp[i:][:4], color.RGBA{R: sp[i], G: sp[i+1], B: sp[i+2], A: sp[i+3]}, op, mode)
 		}
+	}
+}
+
+func compositePixel(dst []byte, src color.RGBA, opacity float64, mode string) {
+	if src.A == 0 || opacity == 0 {
+		return
+	}
+	blend := mode != "" && mode != "normal"
+	if opacity == 1 && (dst[3] == 0 || src.A == 255 && !blend) {
+		dst[0], dst[1], dst[2], dst[3] = src.R, src.G, src.B, src.A
+		return
+	}
+	sa := float64(src.A) / 255 * opacity
+	da := float64(dst[3]) / 255
+	for c, channel := range [3]uint8{src.R, src.G, src.B} {
+		s := float64(channel) / 255 * opacity
+		d := float64(dst[c]) / 255
+		v := s + d*(1-sa)
+		if blend && da > 0 {
+			b := blendChannel(mode, s/sa, d/da)
+			v = s*(1-da) + d*(1-sa) + sa*da*b
+		}
+		dst[c] = uint8(max(0, min(255, v*255+.5)))
+	}
+	dst[3] = uint8((sa+da*(1-sa))*255 + .5)
+}
+
+// blendChannel works on straight RGB in [0, 1], with backdrop as the base.
+func blendChannel(mode string, src, backdrop float64) float64 {
+	switch mode {
+	case "multiply":
+		return src * backdrop
+	case "screen":
+		return src + backdrop - src*backdrop
+	case "overlay":
+		if backdrop <= .5 {
+			return 2 * src * backdrop
+		}
+		return 1 - 2*(1-src)*(1-backdrop)
+	default:
+		return src
 	}
 }
 
@@ -345,15 +369,32 @@ func (r *render) post(dst *image.RGBA, effects []scene.Effect) {
 		})
 	}
 }
-func bilinear(at func(int, int) color.RGBA, b image.Rectangle, x, y float64) color.RGBA {
-	x = max(float64(b.Min.X), min(float64(b.Max.X-1), x))
-	y = max(float64(b.Min.Y), min(float64(b.Max.Y-1), y))
+func bilinear(at func(int, int) color.RGBA, bounds image.Rectangle, x, y float64) color.RGBA {
+	// The caller checks coverage in edge coordinates. Bilinear interpolation
+	// is centered on texels and extends the border texels within that coverage.
+	x = max(float64(bounds.Min.X), min(float64(bounds.Max.X-1), x-.5))
+	y = max(float64(bounds.Min.Y), min(float64(bounds.Max.Y-1), y-.5))
 	ix, iy := int(math.Floor(x)), int(math.Floor(y))
-	a := at(ix, iy)
-	bb := at(min(ix+1, b.Max.X-1), iy)
-	c := at(ix, min(iy+1, b.Max.Y-1))
-	d := at(min(ix+1, b.Max.X-1), min(iy+1, b.Max.Y-1))
-	return mix(mix(a, bb, x-float64(ix)), mix(c, d, x-float64(ix)), y-float64(iy))
+	fx, fy := x-float64(ix), y-float64(iy)
+	topLeft := at(ix, iy)
+	if fx == 0 && fy == 0 {
+		return topLeft
+	}
+	nextX, nextY := min(ix+1, bounds.Max.X-1), min(iy+1, bounds.Max.Y-1)
+	topRight := at(nextX, iy)
+	bottomLeft := at(ix, nextY)
+	bottomRight := at(nextX, nextY)
+	channel := func(a, b, c, d uint8) uint8 {
+		top := float64(a) + (float64(b)-float64(a))*fx
+		bottom := float64(c) + (float64(d)-float64(c))*fx
+		return uint8(top + (bottom-top)*fy + .5)
+	}
+	return color.RGBA{
+		R: channel(topLeft.R, topRight.R, bottomLeft.R, bottomRight.R),
+		G: channel(topLeft.G, topRight.G, bottomLeft.G, bottomRight.G),
+		B: channel(topLeft.B, topRight.B, bottomLeft.B, bottomRight.B),
+		A: channel(topLeft.A, topRight.A, bottomLeft.A, bottomRight.A),
+	}
 }
 func (r *render) sample(dst *image.RGBA, l scene.Layer, inv matrix, w, h float64) {
 	src := r.b.Assets[r.s(l.Src)]
@@ -361,11 +402,21 @@ func (r *render) sample(dst *image.RGBA, l scene.Layer, inv matrix, w, h float64
 		return
 	}
 	b := src.Bounds()
+	if b.Empty() {
+		return
+	}
 	scale := min(w/float64(b.Dx()), h/float64(b.Dy()))
 	if l.Fit != "contain" {
 		scale = max(w/float64(b.Dx()), h/float64(b.Dy()))
 	}
 	at := rgbaSampler(src)
+	cx := float64(b.Min.X) + float64(b.Dx())/2
+	cy := float64(b.Min.Y) + float64(b.Dy())/2
+	tintMode := l.TintBlend
+	if tintMode == "" {
+		tintMode = "multiply" // The default for scenes saved without a mode.
+	}
+	tinted := l.Tint != nil || tintMode == "silhouette"
 	tint := rgba(r.s(l.Tint))
 	for y := dst.Rect.Min.Y; y < dst.Rect.Max.Y; y++ {
 		for x := dst.Rect.Min.X; x < dst.Rect.Max.X; x++ {
@@ -373,22 +424,37 @@ func (r *render) sample(dst *image.RGBA, l scene.Layer, inv matrix, w, h float64
 			if p.x < 0 || p.x >= w || p.y < 0 || p.y >= h {
 				continue
 			}
-			xx, yy := (p.x-w/2)/scale+float64(b.Min.X+b.Dx()/2), (p.y-h/2)/scale+float64(b.Min.Y+b.Dy()/2)
+			xx, yy := (p.x-w/2)/scale+cx, (p.y-h/2)/scale+cy
 			if xx < float64(b.Min.X) || xx >= float64(b.Max.X) || yy < float64(b.Min.Y) || yy >= float64(b.Max.Y) {
 				continue
 			}
 			c := bilinear(at, b, xx, yy)
-			if l.TintBlend == "silhouette" {
-				c.R = uint8(uint16(c.A) * uint16(tint.R) / 255)
-				c.G = uint8(uint16(c.A) * uint16(tint.G) / 255)
-				c.B = uint8(uint16(c.A) * uint16(tint.B) / 255)
-			} else if l.Tint != nil {
-				c.R = uint8(uint16(c.R) * uint16(tint.R) / 255)
-				c.G = uint8(uint16(c.G) * uint16(tint.G) / 255)
-				c.B = uint8(uint16(c.B) * uint16(tint.B) / 255)
+			if tinted {
+				c = tintSample(c, tint, tintMode)
 			}
 			dst.SetRGBA(x, y, c)
 		}
+	}
+}
+
+// Tint only the sampled artwork's RGB. Its coverage stays available for the
+// layer compositor, including transparent pixels and interpolated edges.
+func tintSample(sample, tint color.RGBA, mode string) color.RGBA {
+	if sample.A == 0 || tint.A == 0 {
+		return sample
+	}
+	a := float64(sample.A)
+	strength := float64(tint.A) / 255
+	channel := func(base, shade uint8) uint8 {
+		rgb := float64(base) / a
+		blended := blendChannel(mode, float64(shade)/float64(tint.A), rgb)
+		return uint8((rgb+(blended-rgb)*strength)*a + .5)
+	}
+	return color.RGBA{
+		R: channel(sample.R, tint.R),
+		G: channel(sample.G, tint.G),
+		B: channel(sample.B, tint.B),
+		A: sample.A,
 	}
 }
 

@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -81,11 +82,9 @@ func waitFor(t *testing.T, cond func() bool) {
 	}
 }
 
-// After a TS splice onto a lower-bitrate release, the remaining virtual
-// range can extend past the new file's end. That is the end of a healthy
-// source, not a read failure: it must end the response, not fail over
-// again and discard the release just swapped in.
-func TestSplicedShortSourceEndsResponseWithoutFailover(t *testing.T) {
+// A smaller TS replacement requires one restart and stays available for
+// that restart. The original response must end at the source read failure.
+func TestSmallerTSReplacementRequiresOneRestart(t *testing.T) {
 	const sizeA, sizeB = 188 * 3000, 188 * 1000
 	a := &fakeRelease{ID: "A", Name: "A.ts", Size: sizeA, Duration: 50 * time.Second, FailFrom: 188*2000 + 17, FailTo: 188 * 2100}
 	b := &fakeRelease{ID: "B", Name: "B.ts", Size: sizeB, Duration: 50 * time.Second}
@@ -94,9 +93,9 @@ func TestSplicedShortSourceEndsResponseWithoutFailover(t *testing.T) {
 	ps := h.prepare(owner, movieKey, "c1")
 	srv := directPlayServer(t, h.m, ps.ID)
 
-	resp, body, _ := get(t, srv.URL, nil)
-	if resp.StatusCode != 200 || int64(len(body)) >= sizeA {
-		t.Fatalf("status %d, %d bytes; want a short body", resp.StatusCode, len(body))
+	resp, body, err := get(t, srv.URL, nil)
+	if err == nil || resp.StatusCode != http.StatusOK || int64(len(body)) != a.FailFrom {
+		t.Fatalf("TS transfer did not end at the read failure: status=%d err=%v len=%d", resp.StatusCode, err, len(body))
 	}
 	st, ok := h.m.Session(ps.ID)
 	if !ok {
@@ -104,5 +103,8 @@ func TestSplicedShortSourceEndsResponseWithoutFailover(t *testing.T) {
 	}
 	if st.Resolution.Release.ID != "B" || st.Failovers != 1 {
 		t.Fatalf("release %s after %d failovers; want B after 1", st.Resolution.Release.ID, st.Failovers)
+	}
+	if !st.RequiresRemux {
+		t.Fatal("smaller TS replacement did not require a fresh playback decision")
 	}
 }

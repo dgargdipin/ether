@@ -14,14 +14,18 @@ import (
 // Every recorded browsing probe is exercised in both encodings and all three
 // client profiles. Dataset-dependent listings differ; protocol identity and
 // status are still checked against the recording rather than merely parsed.
+const relatedDetailProbe = "/library/metadata/{{movieKey}}?includeExtras=1&includeRelated=1&includeOnDeck=1&includeChapters=1&includeGuids=1"
+
 var contractSkips = func() []loadBearingSkip {
 	var out []loadBearingSkip
 	add := func(id, endpoint, path, reason string) {
 		out = append(out, loadBearingSkip{ID: id, Endpoint: endpoint, Path: path, Fixture: "*", Reason: reason})
 	}
+	add("related-hub-set-xml", relatedDetailProbe, "/MediaContainer/Video/Related/Hub/#hubSet", "Ether supplies its own related rows")
+	add("related-hub-set-json", relatedDetailProbe, "$/MediaContainer/Metadata[]/Related/Hub[]/#hubSet", "Ether supplies its own related rows")
 	reason := "Ether answers allowSync=0; PMS 1.43.4 answers 1. Changing Plex production responses is out of this slice"
 	for _, ep := range []string{
-		"/library/metadata/{{movieKey}}?includeExtras=1&includeRelated=1&includeOnDeck=1&includeChapters=1&includeGuids=1",
+		relatedDetailProbe,
 		"/library/metadata/{{showKey}}/children",
 		"/library/metadata/{{seasonKey}}/children",
 		"/library/metadata/{{episodeKey}}",
@@ -108,6 +112,10 @@ func TestRecordedCorpusProtocolContracts(t *testing.T) {
 						switch diff.Kind {
 						case pmsconform.KindParse, pmsconform.KindType, pmsconform.KindStatus, pmsconform.KindHeader:
 							t.Errorf("%s %s PMS=%v ours=%v", diff.Kind, diff.Path, diff.Reference, diff.Target)
+						case pmsconform.KindMissing, pmsconform.KindExtra:
+							if strings.Contains(diff.Path, "/#hubFields/") {
+								t.Errorf("%s %s PMS=%v ours=%v", diff.Kind, diff.Path, diff.Reference, diff.Target)
+							}
 						case pmsconform.KindValue:
 							if !diff.Blocking || !valueContractPath(probe.Path) {
 								continue

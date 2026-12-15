@@ -327,10 +327,10 @@ func TestVelaLibraryRowsWithLibraryID(t *testing.T) {
 		t.Fatal(err)
 	}
 	inst := &instance{
-		seal:    seal,
-		mux:     http.NewServeMux(),
-		rowMeta: map[string]frontend.RowView{},
-		host:    frontend.Host{Identity: identityFake{}, Experience: source},
+		seal: seal,
+		mux:  http.NewServeMux(),
+
+		host: frontend.Host{Identity: identityFake{}, Experience: source},
 	}
 	inst.routes()
 

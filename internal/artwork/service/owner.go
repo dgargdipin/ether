@@ -10,6 +10,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	_ "golang.org/x/image/webp"
 )
 
 // Owner uploads are durable source images, separate from disposable transforms.
@@ -43,8 +45,14 @@ func (a Source) Upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 }
 
 func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind string, data []byte, ct string, initial bool) error {
-	if req.Viewer == nil || !req.Viewer.IsOwner || req.Viewer.Delegated {
-		return core.ErrUnauthorized
+	if err := a.checkArtworkUploader(req, kind); err != nil {
+		return err
+	}
+	if req.Item.Kind() == core.KindPlaylist {
+		if !validArtworkUpload(data, ct) {
+			return core.ErrNotAvailable
+		}
+		return a.storePlaylistPoster(ctx, req, data, ct)
 	}
 	if a.OwnerEnabled != nil && !a.OwnerEnabled() {
 		return core.ErrNotAvailable
@@ -52,18 +60,25 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 	if !manualArtworkKind(kind) {
 		return core.ErrNotAvailable
 	}
-	t, err := a.title(ctx, req.Item)
-	if err != nil || t == nil || !a.visible(ctx, req.Viewer, t) {
-		return core.ErrNotFound
+	var (
+		t   *core.Title
+		err error
+	)
+	if a.isPersonalKey(req.Item) {
+		t, err = a.PersonalItem(ctx, req.Viewer, req.Device, req.Item)
+		if err != nil || t == nil {
+			return core.ErrNotFound
+		}
+	} else {
+		t, err = a.title(ctx, req.Item)
+		if err != nil || t == nil || !a.visible(ctx, req.Viewer, t) {
+			return core.ErrNotFound
+		}
 	}
 	if kind == frontend.ImageStill && t.Type != core.TypeEpisode || initial && (kind != frontend.ImageStill || t.ManualType != "episode") {
 		return core.ErrUnsupported
 	}
-	if len(data) == 0 || len(data) > MaxImageBytes || (ct != "image/jpeg" && ct != "image/png" && ct != "image/webp") || http.DetectContentType(data) != ct {
-		return core.ErrNotAvailable
-	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width < 1 || cfg.Height < 1 || int64(cfg.Width)*int64(cfg.Height) > 40000000 {
+	if !validArtworkUpload(data, ct) {
 		return core.ErrNotAvailable
 	}
 	if (t.ManualType != "" || kind == frontend.ImageStill && t.Type == core.TypeEpisode) && a.ManualArtworkDB != nil {
@@ -145,25 +160,112 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 	return os.Rename(f.Name(), p)
 }
 
-// UploadRequest shares bounded decoding and URL fetching between adapters.
-func (a Source) UploadRequest(w http.ResponseWriter, r *http.Request, req frontend.ArtworkRequest, kind string, encoded bool) error {
-	if req.Viewer == nil || !req.Viewer.IsOwner || req.Viewer.Delegated {
+func validArtworkUpload(data []byte, ct string) bool {
+	if len(data) == 0 || len(data) > MaxImageBytes || (ct != "image/jpeg" && ct != "image/png" && ct != "image/webp") || http.DetectContentType(data) != ct {
+		return false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	return err == nil && cfg.Width > 0 && cfg.Height > 0 && int64(cfg.Width)*int64(cfg.Height) <= 40000000
+}
+
+func (a Source) checkArtworkUploader(req frontend.ArtworkRequest, kind string) error {
+	if req.Viewer == nil || req.Viewer.Delegated {
 		return core.ErrUnauthorized
 	}
+	if req.Item.Kind() == core.KindPlaylist && kind == frontend.ImagePoster {
+		return nil
+	}
+	if !req.Viewer.IsOwner || req.Item.Kind() == core.KindPlaylist {
+		return core.ErrUnauthorized
+	}
+	return nil
+}
+
+func requestContentType(r *http.Request) (string, bool) {
+	vals := r.Header.Values("Content-Type")
+	if len(vals) == 0 {
+		return "", true
+	}
+	if len(vals) > 1 {
+		return "", false
+	}
+	raw := strings.TrimSpace(vals[0])
+	if raw == "" {
+		return "", true
+	}
+	ct, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return "", false
+	}
+	if ct == "application/octet-stream" || ct == "binary/octet-stream" {
+		return "", true
+	}
+	return ct, true
+}
+
+// UploadRequest shares bounded decoding and URL fetching between adapters.
+func (a Source) UploadRequest(w http.ResponseWriter, r *http.Request, req frontend.ArtworkRequest, kind string, encoded bool) error {
+	if err := a.checkArtworkUploader(req, kind); err != nil {
+		return err
+	}
+	if req.Item.Kind() == core.KindPlaylist {
+		if err := a.checkPlaylistPosterAccess(r.Context(), req); err != nil {
+			return err
+		}
+	}
 	var data []byte
+	var ct string
 	var err error
-	ct := strings.Split(r.Header.Get("Content-Type"), ";")[0]
 	if u := r.URL.Query().Get("url"); u != "" {
 		if a.URLImages == nil {
 			return core.ErrNotAvailable
 		}
 		data, ct, err = a.URLImages.GetUntrustedURL(r.Context(), u)
 	} else {
+		mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if !encoded && mediaType == "multipart/form-data" {
+			r.Body = http.MaxBytesReader(w, r.Body, MaxImageBytes+65536)
+			parts, err := r.MultipartReader()
+			if err != nil {
+				return err
+			}
+			for {
+				part, err := parts.NextPart()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				if part.FileName() == "" {
+					continue
+				}
+				if data != nil {
+					return core.ErrUnsupported
+				}
+				data, err = io.ReadAll(io.LimitReader(part, MaxImageBytes+1))
+				if err != nil {
+					return err
+				}
+				if len(data) > MaxImageBytes {
+					return core.ErrNotAvailable
+				}
+			}
+			return a.Upload(r.Context(), req, kind, data, http.DetectContentType(data))
+		}
+		var ok bool
+		ct, ok = requestContentType(r)
+		if !ok {
+			return core.ErrNotAvailable
+		}
 		var body io.Reader = http.MaxBytesReader(w, r.Body, MaxImageBytes*2)
 		if encoded {
 			body = base64.NewDecoder(base64.StdEncoding, body)
 		}
 		data, err = io.ReadAll(io.LimitReader(body, MaxImageBytes+1))
+		if err == nil && !encoded && ct == "" {
+			ct = http.DetectContentType(data)
+		}
 	}
 	if err != nil {
 		return err
@@ -175,20 +277,29 @@ func (a Source) OwnerArtwork(ctx context.Context, req frontend.ArtworkRequest, k
 	if req.Viewer == nil {
 		return nil, "", core.ErrNotFound
 	}
+	if req.Item.Kind() == core.KindPlaylist {
+		if kind != frontend.ImagePoster {
+			return nil, "", core.ErrNotFound
+		}
+		return a.ReadPlaylistPoster(ctx, req, "")
+	}
 	var t *core.Title
 	var err error
+	personal := a.isPersonalKey(req.Item)
 	if req.Item.IsPluginKey() {
 		if a.PluginItem == nil {
 			return nil, "", core.ErrNotFound
 		}
 		t, _, err = a.PluginItem(ctx, req.Viewer, req.Device, req.Item)
+	} else if personal {
+		t, err = a.PersonalItem(ctx, req.Viewer, req.Device, req.Item)
 	} else {
 		t, err = a.title(ctx, req.Item)
 		if t != nil && !a.visible(ctx, req.Viewer, t) {
 			return nil, "", core.ErrNotFound
 		}
 	}
-	if err != nil || t == nil || t.Key != req.Item || !t.IsReleased(a.now()) {
+	if err != nil || t == nil || t.Key != req.Item || (!personal && !t.IsReleased(a.now())) {
 		return nil, "", core.ErrNotFound
 	}
 	if !manualArtworkKind(kind) {
@@ -248,7 +359,7 @@ func (a Source) selectedOwnerPath(ctx context.Context, key core.RatingKey, kind 
 			return p
 		}
 	}
-	if kind == frontend.ImagePoster && a.Assets != nil && a.AssetFolder != nil && key.Kind() != core.KindCollection && key.Kind() != core.KindSmart && key.Kind() != core.KindPlaylist {
+	if kind == frontend.ImagePoster && a.Assets != nil && a.AssetFolder != nil && key.IsTitleKey() {
 		if t, err := a.title(ctx, key); err == nil {
 			return a.Assets.Path(a.AssetFolder(), t)
 		}

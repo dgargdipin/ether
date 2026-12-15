@@ -1,19 +1,28 @@
+import type { Job } from "./dvr";
 import { toast } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Segmented } from "../../components/fields";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { t } from "../../i18n";
+import { useLocale } from "../../i18n/react";
 import { errorMessage } from "../../lib/api";
 import { formatNumber } from "../../lib/format";
 import { useDebouncedValue, useInterval } from "../../lib/hooks";
 import { LIVE_APPS, liveAppName } from "./ChannelApps";
-import { GuideSourceList, GuideWorkbench, sourceTitle } from "./GuideData";
+import { GuideSourceList, GuideWorkbench, type MappingView } from "./GuideData";
 import { GuideGrid } from "./GuideGrid";
-import { filterGuideChannels, groupGuideChannels, type GuideAppFilter } from "./guide-filter";
+import {
+  channelMatchesScope,
+  filterGuideChannels,
+  groupGuideChannels,
+  scopeValue,
+  type ChannelScope,
+  type GuideAppFilter,
+} from "./guide-filter";
 import {
   MINUTE,
-  compileOwnerGroupMatcher,
   groupBy,
+  isChannelSource,
   sortByNumber,
   tv,
   type Channel,
@@ -26,7 +35,6 @@ import {
 
 const HOUR = 60 * MINUTE;
 const GUIDE_APP_KEY = "ether:guide-app";
-const GUIDE_GROUP_KEY = "ether:guide-group";
 
 function readStored(key: string): string | null {
   try {
@@ -68,6 +76,11 @@ export function GuidePage({
   channels,
   sources,
   ownerGroups = [],
+  scope,
+  onScopeChange,
+  mappingView,
+  onMappingViewChange,
+  toolbarActions,
   coverage,
   query,
   guideUntil,
@@ -77,6 +90,7 @@ export function GuidePage({
   onSelectGuideSource,
   onSelectChannel,
   onInspect,
+  recordingJobs,
   onPlay,
   onMapChannel,
   onToggleFavorite,
@@ -90,6 +104,11 @@ export function GuidePage({
   channels: ChannelSummary[];
   sources: Source[];
   ownerGroups?: OwnerGroup[];
+  scope: ChannelScope;
+  onScopeChange: (scope: ChannelScope) => void;
+  mappingView?: MappingView;
+  onMappingViewChange: (view: MappingView) => void;
+  toolbarActions: ReactNode;
   coverage: Map<string, Coverage> | null;
   query: string;
   /** When listings run out (ms); undefined when some channel never runs out. */
@@ -99,6 +118,7 @@ export function GuidePage({
   guideSourceId: string | null;
   onSelectGuideSource: (id: string | null) => void;
   onSelectChannel: (id: string) => void;
+  recordingJobs?: ReadonlyMap<string, Job>;
   onInspect: (c: Channel, p: Programme) => void;
   onPlay: (c: Channel) => void;
   onMapChannel: (id: string) => void;
@@ -108,16 +128,13 @@ export function GuidePage({
   onEditSource: (id: string) => void;
   onReload: () => Promise<void>;
 }) {
+  const { locale } = useLocale();
   const [sub, setSub] = useState<Sub>(initialSub === "mapping" ? "mapping" : "grid");
   const [app, setApp] = useState<GuideAppFilter>(() => initialGuideApp(readStored(GUIDE_APP_KEY)));
-  const [group, setGroup] = useState<string>(() => readStored(GUIDE_GROUP_KEY) ?? "");
+  const [mappingToolbar, setMappingToolbar] = useState<HTMLDivElement | null>(null);
   const changeApp = (next: GuideAppFilter) => {
     setApp(next);
     writeStored(GUIDE_APP_KEY, next);
-  };
-  const changeGroup = (next: string) => {
-    setGroup(next);
-    writeStored(GUIDE_GROUP_KEY, next);
   };
   const [now, setNow] = useState(() => Date.now());
   useInterval(() => setNow(Date.now()), 30_000);
@@ -132,29 +149,88 @@ export function GuidePage({
   );
   const missingLabel = missingCount ?? missing;
 
-  const groups = useMemo(() => groupGuideChannels(channels), [channels]);
-  // Your groups (by rule, provider group or picked channels) are owner groups,
-  // not channel renames: filter them with the same matcher Channels uses.
-  const sourceNames = useMemo(() => new Map(sources.map((s) => [s.id, sourceTitle(s)])), [sources]);
-  const ownerGroup = group.startsWith("owner:")
-    ? ownerGroups.find((g) => g.id === group.slice(6))
-    : undefined;
   const guideChannels = useMemo(
-    () =>
-      ownerGroup ? channels.filter(compileOwnerGroupMatcher(ownerGroup, sourceNames)) : channels,
-    [channels, ownerGroup, sourceNames],
+    () => channels.filter((channel) => channelMatchesScope(channel, scope)),
+    [channels, scope],
   );
-  // A remembered group that was since deleted or renamed would leave the
-  // guide empty: fall back to every group once the lineup has loaded.
-  useEffect(() => {
-    if (!group || group === "yours" || group === "provider" || channels.length === 0) return;
-    const gone = group.startsWith("owner:")
-      ? !ownerGroups.some((g) => g.id === group.slice(6))
-      : group.startsWith("name:") &&
-        !groups.yours.includes(group.slice(5)) &&
-        !groups.provider.includes(group.slice(5));
-    if (gone) changeGroup("");
-  }, [group, ownerGroups, groups, channels.length]);
+  const groupChoices = useMemo(() => {
+    const groups = groupGuideChannels(channels);
+    const sourceNames = new Map(sources.map((source) => [source.id, source.name]));
+    const bySource = new Map(
+      sources.filter(isChannelSource).map((source) => [source.id, new Set<string>()]),
+    );
+    for (const channel of channels) {
+      if (channel.kind === "virtual") continue;
+      const sourceId = channel.sourceId ?? "";
+      const names = bySource.get(sourceId) ?? new Set<string>();
+      names.add(channel.group ?? "");
+      bySource.set(sourceId, names);
+    }
+    const choices: { scope: ChannelScope; label: string; group?: string }[] = [
+      { scope: { kind: "every" }, label: t("All groups") },
+      ...ownerGroups.map((group) => ({
+        scope: { kind: "ownerGroup" as const, id: group.id },
+        label: group.name,
+        group: t("Your groups"),
+      })),
+    ];
+    if (channels.some((channel) => channel.kind === "virtual") || scope.kind === "virtual") {
+      choices.push({
+        scope: { kind: "virtual" },
+        label: t("Virtual channels"),
+        group: t("Your groups"),
+      });
+    }
+    const namedChoices = new Set<string>();
+    for (const [names, filter, label] of [
+      [groups.yours, "yours", t("Your groups")],
+      [groups.provider, "provider", t("Provider groups")],
+    ] as const) {
+      if (!names.length) continue;
+      if (filter !== "yours" || !ownerGroups.length) {
+        choices.push({ scope: { kind: "named", filter }, label, group: label });
+      }
+      for (const name of names) {
+        if (namedChoices.has(name)) continue;
+        namedChoices.add(name);
+        choices.push({
+          scope: { kind: "named", filter: `name:${name}` },
+          label: name,
+          group: label,
+        });
+      }
+    }
+    for (const [sourceId, names] of bySource) {
+      const sourceName = sourceNames.get(sourceId) || sourceId || "IPTV";
+      choices.push({
+        scope: { kind: "source", sourceId },
+        label: sourceName,
+        group: t("Providers"),
+      });
+      for (const name of names) {
+        choices.push({
+          scope: { kind: "providerGroup", sourceId, group: name },
+          label: name || t("Ungrouped"),
+          group: sourceName,
+        });
+      }
+    }
+    return choices;
+  }, [channels, ownerGroups, scope.kind, sources, locale]);
+
+  const groupPicker =
+    groupChoices.length > 1 || scope.kind !== "every" ? (
+      <ToolbarPicker
+        ariaLabel={t("Group")}
+        value={scopeValue(scope)}
+        onChange={(value) => {
+          const choice = groupChoices.find((choice) => scopeValue(choice.scope) === value);
+          if (choice) onScopeChange(choice.scope);
+        }}
+        className="max-w-44"
+        options={groupChoices.map((choice) => ({ ...choice, value: scopeValue(choice.scope) }))}
+      />
+    ) : null;
 
   const subTabs = (
     <Segmented
@@ -187,50 +263,22 @@ export function GuidePage({
         searchable={false}
         menuClassName="w-48"
       />
-      <ToolbarPicker
-        ariaLabel={t("Group")}
-        value={group}
-        onChange={changeGroup}
-        className="max-w-[11rem]"
-        options={[
-          { value: "", label: t("All groups") },
-          ...ownerGroups.map((g) => ({
-            value: `owner:${g.id}`,
-            label: g.name,
-            group: t("Your groups"),
-          })),
-          ...(groups.yours.length && !ownerGroups.length
-            ? [{ value: "yours", label: t("Your groups"), group: t("Your groups") }]
-            : []),
-          ...(ownerGroups.length ? [] : groups.yours).map((g) => ({
-            value: `name:${g}`,
-            label: g,
-            group: t("Your groups"),
-          })),
-          ...(groups.provider.length
-            ? [
-                {
-                  value: "provider",
-                  label: t("Provider groups"),
-                  group: t("Provider groups"),
-                },
-              ]
-            : []),
-          ...groups.provider.map((g) => ({
-            value: `name:${g}`,
-            label: g,
-            group: t("Provider groups"),
-          })),
-        ]}
-      />
+      {groupPicker}
     </div>
   );
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
       {sub !== "grid" ? (
-        <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-2 sm:px-4">
+        <div
+          role="toolbar"
+          aria-label={t("Channel mapping")}
+          className="flex min-w-0 shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-2 sm:px-4"
+        >
           {subTabs}
+          {groupPicker}
+          <div ref={setMappingToolbar} className="contents" />
+          {toolbarActions}
         </div>
       ) : null}
 
@@ -238,15 +286,16 @@ export function GuidePage({
         <TVGuide
           channels={guideChannels}
           app={app}
-          group={ownerGroup ? "" : group}
           query={query}
           now={now}
           guideUntil={guideUntil}
           toolbarStart={subTabs}
           toolbarFilters={gridFilters}
+          toolbarActions={toolbarActions}
           selectedChannelId={selectedChannelId}
           onSelectChannel={onSelectChannel}
           onInspect={onInspect}
+          recordingJobs={recordingJobs}
           onPlay={onPlay}
           onMapChannel={onMapChannel}
           onToggleFavorite={onToggleFavorite}
@@ -272,7 +321,11 @@ export function GuidePage({
               channels={channels}
               query={query}
               sources={sources}
-              ownerGroups={ownerGroups}
+              scopedChannels={guideChannels}
+              scopeKey={scopeValue(scope)}
+              mappingView={mappingView}
+              onMappingViewChange={onMappingViewChange}
+              toolbarTarget={mappingToolbar}
               coverage={coverage}
               source={guideSource}
               showCoverageCard={false}
@@ -297,29 +350,31 @@ export function GuidePage({
 function TVGuide({
   channels,
   app,
-  group,
   query,
   now,
   guideUntil,
   toolbarStart,
   toolbarFilters,
+  toolbarActions,
   selectedChannelId,
   onSelectChannel,
   onInspect,
+  recordingJobs,
   onPlay,
   onMapChannel,
   onToggleFavorite,
 }: {
   channels: ChannelSummary[];
   app: GuideAppFilter;
-  group: string;
   query: string;
   now: number;
   guideUntil?: number;
   toolbarStart?: ReactNode;
   toolbarFilters?: ReactNode;
+  toolbarActions?: ReactNode;
   selectedChannelId: string | null;
   onSelectChannel: (id: string) => void;
+  recordingJobs?: ReadonlyMap<string, Job>;
   onInspect: (c: Channel, p: Programme) => void;
   onPlay: (c: Channel) => void;
   onMapChannel: (id: string) => void;
@@ -334,13 +389,13 @@ function TVGuide({
 
   const needle = query.trim().toLowerCase();
   const rows = useMemo(() => {
-    const filtered = sortByNumber(filterGuideChannels(channels, { app, group }));
+    const filtered = sortByNumber(filterGuideChannels(channels, { app, group: "" }));
     return needle
       ? filtered.filter((c) =>
           `${c.number} ${c.name} ${c.group ?? ""}`.toLowerCase().includes(needle),
         )
       : filtered;
-  }, [channels, app, group, needle]);
+  }, [channels, app, needle]);
 
   const guideIDs = useMemo(() => {
     const ids = new Set<string>();
@@ -384,6 +439,7 @@ function TVGuide({
       <GuideGrid
         toolbarStart={toolbarStart}
         toolbarFilters={toolbarFilters}
+        toolbarActions={toolbarActions}
         // Summaries carry everything the grid's channel column reads.
         channels={rows as Channel[]}
         guide={guide}
@@ -393,6 +449,7 @@ function TVGuide({
         selected={selectedChannelId}
         onSelect={onSelectChannel}
         onInspect={onInspect}
+        recordingJobs={recordingJobs}
         onPlay={onPlay}
         onMapGuide={(c) => onMapChannel(c.id)}
         onToggleFavorite={onToggleFavorite}

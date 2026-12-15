@@ -10,7 +10,9 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -230,7 +232,7 @@ func (s *ImageGrantService) openClaims(secret string) (imageClaims, error) {
 // stateless image grant scheme, writing zero rows. Serve rechecks viewer
 // activation and current artwork policy before returning bytes.
 func (s *ImageGrantService) SignPage(ctx context.Context, req frontend.ImagePageRequest) ([]frontend.ImageBatchItem, error) {
-	if len(req.Titles) > 10000 || len(req.Kinds) > 6 {
+	if len(req.Titles) > frontend.MaxImagePageTitles || len(req.Kinds) > 6 {
 		return nil, frontend.ErrImageBatchLimit
 	}
 	kinds := req.Kinds
@@ -258,66 +260,81 @@ func (s *ImageGrantService) SignPage(ctx context.Context, req frontend.ImagePage
 	if !req.IncludeVariants {
 		ctx = frontend.WithPrimaryArtworkOnly(ctx)
 	}
-	experience := s.experience()
-	if page, ok := experience.(frontend.ItemArtworkPage); ok {
-		keys := make([]core.RatingKey, 0, len(req.Titles))
-		seen := map[core.RatingKey]bool{}
-		for _, title := range req.Titles {
-			if title.Key == 0 || seen[title.Key] {
-				continue
-			}
-			seen[title.Key] = true
-			keys = append(keys, title.Key)
-		}
-		listed, err := page.ItemArtworkPage(frontend.WithArtworkKinds(ctx, wanted), viewer, req.Device, keys)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]frontend.ImageBatchItem, 0, len(keys))
-		for _, key := range keys {
-			images, ok := listed[key]
-			if !ok {
-				continue
-			}
-			if len(req.Ranked) > 0 {
-				images = rankedPageImages(images, req.Ranked[key], req.RankedWide)
-			}
-			item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, images, true, wanted, req.IncludeVariants)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, item)
-		}
-		return out, nil
-	}
-	out := make([]frontend.ImageBatchItem, 0, len(req.Titles))
+	keys := make([]core.RatingKey, 0, len(req.Titles))
 	seen := map[core.RatingKey]bool{}
 	for _, title := range req.Titles {
-		if title.Key == 0 {
-			return nil, frontend.ErrImageBatchLimit
-		}
-		if seen[title.Key] {
+		if title.Key == 0 || seen[title.Key] {
 			continue
 		}
 		seen[title.Key] = true
-		images, complete, err := s.pageImages(ctx, viewer, req.Device, title.Key)
-		if errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrUnauthorized) {
+		keys = append(keys, title.Key)
+	}
+
+	// A wide ranked Thumb is composed from the poster even when the client
+	// requests just Thumb. Keep the extra source out of the wire response.
+	sourceKinds := wanted
+	if len(req.Ranked) > 0 && wanted[frontend.ImageThumb] && !wanted[frontend.ImagePoster] {
+		sourceKinds = maps.Clone(wanted)
+		sourceKinds[frontend.ImagePoster] = true
+	}
+	listed, unavailable, err := s.listImagePage(ctx, viewer, req.Device, keys, sourceKinds)
+	if err != nil {
+		return nil, err
+	}
+
+	ranks := req.Ranked
+	if !wanted[frontend.ImagePoster] && !wanted[frontend.ImageThumb] {
+		ranks = nil
+	}
+	for key := range ranks {
+		if !slices.ContainsFunc(listed[key], func(img frontend.Image) bool {
+			return img.Kind == frontend.ImagePoster && img.Path != ""
+		}) {
+			ranks = nil
+			break
+		}
+	}
+	out := make([]frontend.ImageBatchItem, 0, len(keys))
+	for _, key := range keys {
+		images, ok := listed[key]
+		if !ok {
+			if unavailable[key] {
+				out = append(out, frontend.ImageBatchItem{Item: key})
+			}
 			continue
 		}
-		if errors.Is(err, core.ErrNotAvailable) {
-			out = append(out, frontend.ImageBatchItem{Item: title.Key})
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, title.Key, rankedPageImages(images, req.Ranked[title.Key], req.RankedWide), complete, wanted, req.IncludeVariants)
+		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, rankedPageImages(images, ranks[key], req.RankedWide), true, wanted, req.IncludeVariants)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, item)
 	}
 	return out, nil
+}
+
+func (s *ImageGrantService) listImagePage(ctx context.Context, viewer *core.Viewer, device core.Device, keys []core.RatingKey, sourceKinds map[string]bool) (map[core.RatingKey][]frontend.Image, map[core.RatingKey]bool, error) {
+	if page, ok := s.experience().(frontend.ItemArtworkPage); ok {
+		listed, err := page.ItemArtworkPage(frontend.WithArtworkKinds(ctx, sourceKinds), viewer, device, keys)
+		return listed, nil, err
+	}
+	listed := make(map[core.RatingKey][]frontend.Image, len(keys))
+	unavailable := map[core.RatingKey]bool{}
+	for _, key := range keys {
+		images, complete, err := s.pageImages(ctx, viewer, device, key)
+		switch {
+		case errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrUnauthorized):
+			continue
+		case errors.Is(err, core.ErrNotAvailable):
+			unavailable[key] = true
+		case err != nil:
+			return nil, nil, err
+		case !complete:
+			unavailable[key] = true
+		default:
+			listed[key] = images
+		}
+	}
+	return listed, unavailable, nil
 }
 
 func sealTitleBatchItem(macKey []byte, encBlock cipher.Block, surface string, viewer int64, language string, key core.RatingKey, images []frontend.Image, complete bool, wanted map[string]bool, includeVariants bool) (frontend.ImageBatchItem, error) {
@@ -551,13 +568,13 @@ func claimMatchesURL(claims imageClaims, r *http.Request) bool {
 }
 
 func rankedPageImages(images []frontend.Image, rank int, wide bool) []frontend.Image {
-	if rank < 1 || rank > 10 {
+	if rank < 1 || rank > frontend.RankedRowSize {
 		return images
 	}
 	out := make([]frontend.Image, 0, len(images)+1)
 	hasPoster := false
 	for _, img := range images {
-		if img.Kind == frontend.ImagePoster {
+		if img.Kind == frontend.ImagePoster && img.Path != "" {
 			hasPoster = true
 			break
 		}

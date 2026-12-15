@@ -2,6 +2,7 @@ package hoststat
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 )
@@ -39,6 +40,8 @@ type Sample struct {
 	ProcessMem float64
 	n          int
 }
+
+func sampleSecond(s Sample) int64 { return s.At.Unix() }
 
 type cpuSnap struct {
 	total, idle, proc uint64
@@ -135,25 +138,14 @@ func (r *Resources) addLocked(span int, s Sample) {
 	if tier == nil {
 		return
 	}
-	if n := len(tier.points); n > 0 && tier.points[n-1].At.Equal(s.At) {
-		tier.points[n-1] = mergeResource(tier.points[n-1], s)
+	i, found := BucketIndex(tier.points, s.At.Unix(), sampleSecond)
+	if found {
+		tier.points[i] = mergeResource(tier.points[i], s)
 	} else {
-		tier.points = append(tier.points, s)
+		tier.points = slices.Insert(tier.points, i, s)
 	}
-	r.dropOldLocked(span)
-}
-
-func (r *Resources) dropOldLocked(span int) {
-	tier := r.tiers[span]
 	if span == SpanSec {
-		cutoff := r.now().Add(-time.Hour)
-		i := 0
-		for i < len(tier.points) && tier.points[i].At.Before(cutoff) {
-			i++
-		}
-		if i > 0 {
-			tier.points = tier.points[i:]
-		}
+		tier.points = RetainSecondBuckets(tier.points, r.now(), sampleSecond)
 		return
 	}
 	capN := resourceCaps[span]
@@ -192,6 +184,9 @@ func (r *Resources) Query(span int, atMin, atMax int64, exact int64, hasExact, h
 	if tier == nil {
 		return nil
 	}
+	if span == SpanSec {
+		tier.points = RetainSecondBuckets(tier.points, r.now(), sampleSecond)
+	}
 	out := make([]Sample, 0, len(tier.points))
 	for _, p := range tier.points {
 		at := p.At.Unix()
@@ -220,7 +215,16 @@ func BucketStart(t time.Time, span int, loc *time.Location) time.Time {
 	case SpanSec:
 		return t.Truncate(time.Second)
 	case SpanHour:
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, loc)
+		// Subtract the elapsed wall time within this hour using the
+		// observation's offset. If the offset changed partway through
+		// the hour, this bucket begins at the transition.
+		elapsed := time.Duration(t.Minute())*time.Minute +
+			time.Duration(t.Second())*time.Second + time.Duration(t.Nanosecond())
+		start := t.Add(-elapsed)
+		if zoneStart, _ := t.ZoneBounds(); !zoneStart.IsZero() && start.Before(zoneStart) {
+			return zoneStart
+		}
+		return start
 	case SpanDay:
 		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
 	case SpanWeek:

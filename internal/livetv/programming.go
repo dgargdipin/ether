@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 )
@@ -10,15 +11,17 @@ import (
 // outrank recurring pins; pins outrank dayparts. Saved order breaks ties.
 type calendarBlock struct {
 	Block
-	index    int
+	slot     int
+	date     string
 	original Block
 	pinned   bool
 	reel     *ReelSnapshot
 }
 
-func baseSegment(c Channel, day time.Time) segment {
+func baseSegment(c Channel, day time.Time, strips stripPositions) segment {
+	var sequences map[string]stripSequence
 	if len(c.Sources) > 0 {
-		c.Items = programmingItems(c.Sources, c.Items, c, day, Block{ID: "base", Start: 0, End: 1440})
+		c.Items, sequences = calendarItems(c.Sources, c.Items, c, day, calendarBlock{original: Block{ID: "base", Start: 0, End: 1440}}, strips)
 		c.Mode = "sources"
 		c.Shuffle = false
 		c.MarathonKey = 0
@@ -27,26 +30,47 @@ func baseSegment(c Channel, day time.Time) segment {
 			c.Fit = "pad"
 		}
 	}
-	return segment{items: c.Items, filler: c.Filler, shuffle: c.Shuffle, mode: c.Mode, align: c.Align, fit: c.Fit, repeat: c.RepeatDays, marathon: c.MarathonKey, fallback: c.Fallback, offAir: c.OffAir}
+	return segment{items: c.Items, strips: sequences, filler: c.Filler, shuffle: c.Shuffle, mode: c.Mode, align: c.Align, fit: c.Fit, repeat: c.RepeatDays, marathon: c.MarathonKey, fallback: c.Fallback, offAir: c.OffAir}
+}
+
+func slotOnDay(date string, days []int, day time.Time) bool {
+	if date != "" {
+		return date == day.Format("2006-01-02")
+	}
+	return len(days) == 0 || slices.Contains(days, int(day.Weekday()))
+}
+
+func slotsOverlap(start, end, otherStart, otherEnd int) bool {
+	return start < otherEnd && otherStart < end
+}
+
+func pinsOverlap(a, b PinnedSlot) bool {
+	if a.Date != b.Date {
+		return false // A special may deliberately preempt a recurring pin.
+	}
+	if a.Date != "" {
+		return slotsOverlap(a.Start, a.End, b.Start, b.End)
+	}
+	return blocksOverlap(Block{Start: a.Start, End: a.End, Days: a.Days}, Block{Start: b.Start, End: b.End, Days: b.Days})
 }
 
 func calendarBlocks(c Channel, day time.Time) []calendarBlock {
 	var choices []calendarBlock
 	for _, dated := range []bool{true, false} {
-		for _, p := range c.Pins {
-			if (p.Date != "") != dated || (dated && p.Date != day.Format("2006-01-02")) || (!dated && !blockOnDay(Block{Days: p.Days}, int(day.Weekday()))) {
+		for i, p := range c.Pins {
+			if (p.Date != "") != dated || !slotOnDay(p.Date, p.Days, day) {
 				continue
 			}
 			label := p.Name + " · pinned slot"
 			if dated {
 				label = p.Name + " · dated special"
 			}
-			choices = append(choices, calendarBlock{Block: Block{ID: p.ID, Name: label, Start: p.Start, End: p.End, Days: p.Days, Items: p.Items, Sources: p.Sources, Mode: p.Mode, RepeatDays: p.RepeatDays, Breaks: p.Breaks}, pinned: true})
+			choices = append(choices, calendarBlock{slot: -i - 1, date: p.Date, Block: Block{ID: p.ID, Name: label, Start: p.Start, End: p.End, Days: p.Days, Items: p.Items, Sources: p.Sources, Mode: p.Mode, RepeatDays: p.RepeatDays, Breaks: p.Breaks}, pinned: true})
 		}
 	}
-	for _, b := range c.Blocks {
-		if blockOnDay(b, int(day.Weekday())) {
-			choices = append(choices, calendarBlock{Block: b})
+	for i, b := range c.Blocks {
+		if slotOnDay("", b.Days, day) {
+			choices = append(choices, calendarBlock{Block: b, slot: i + 1})
 		}
 	}
 	boundaries := []int{0, 1440}
@@ -60,11 +84,10 @@ func calendarBlocks(c Channel, day time.Time) []calendarBlock {
 		if start == end || start < 0 || end > 1440 {
 			continue
 		}
-		for index, b := range choices {
-			b.index = index
+		for _, b := range choices {
 			b.original = b.Block
 			if b.Start <= start && b.End >= end {
-				if len(out) > 0 && out[len(out)-1].index == b.index && out[len(out)-1].End == start {
+				if len(out) > 0 && out[len(out)-1].slot == b.slot && out[len(out)-1].End == start {
 					out[len(out)-1].End = end
 					break
 				}
@@ -81,64 +104,123 @@ func calendarBlocks(c Channel, day time.Time) []calendarBlock {
 	return out
 }
 
-// programmingItems chooses from saved snapshots only. The daily seed changes
-// the weighted source order without disturbing an ordered show's episodes.
+// A cursor is local to one calendar slot and one source. The saved calendar
+// determines their identity even when weekday masks change the winning spans.
+// The slot and nested source path are stable within a programming revision.
+type stripPositions map[string]*int
+
+type stripSequence struct {
+	items    []Item
+	position *int
+}
+
+func stripStart(c Channel, src ProgramSource, date string, loc *time.Location) time.Time {
+	if date == "" {
+		date = src.StartDate
+	}
+	if start, err := time.Parse("2006-01-02", date); err == nil {
+		return start
+	}
+	return civilDay(c.Epoch, loc)
+}
+
+func firstRecurringStripDay(c Channel, loc *time.Location) (first time.Time) {
+	var visit func([]ProgramSource)
+	visit = func(sources []ProgramSource) {
+		for _, source := range sources {
+			if source.Strip && len(source.Items) > 0 {
+				start := stripStart(c, source, "", loc)
+				if first.IsZero() || start.Before(first) {
+					first = start
+				}
+			}
+			if source.Kind != "lineup" {
+				visit(source.Sources)
+			}
+		}
+	}
+	visit(c.Sources)
+	for _, b := range c.Blocks {
+		visit(b.Sources)
+	}
+	for _, p := range c.Pins {
+		if p.Date == "" {
+			visit(p.Sources)
+		}
+	}
+	return first
+}
+
 func programmingItems(sources []ProgramSource, fallback []Item, c Channel, day time.Time, b Block) []Item {
+	return mixProgramming(sources, fallback, c, day, calendarBlock{original: b}, "", nil, nil)
+}
+
+func calendarItems(sources []ProgramSource, fallback []Item, c Channel, day time.Time, b calendarBlock, positions stripPositions) ([]Item, map[string]stripSequence) {
+	var sequences map[string]stripSequence
+	if positions != nil {
+		sequences = make(map[string]stripSequence)
+	}
+	items := mixProgramming(sources, fallback, c, day, b, "", positions, sequences)
+	return items, sequences
+}
+
+// mixProgramming orders source slots using saved snapshots. During playout
+// each strip slot draws the next episode from its own cursor.
+func mixProgramming(sources []ProgramSource, fallback []Item, c Channel, day time.Time, slot calendarBlock, path string, cursors stripPositions, sequences map[string]stripSequence) []Item {
 	if len(sources) == 0 {
 		return fallback
 	}
+	b := slot.original
 	var parts [][]Item
 	var weights []int
 	shareTotal := 0
 	for _, s := range sources {
 		shareTotal += min(max(s.Weight, 1), 100)
 	}
-	for _, s := range sources {
+	for i := range sources {
+		s := &sources[i]
+		id := s.ID
+		childPath := fmt.Sprintf("%s/%d", path, i)
 		var items []Item
 		if s.Kind == "lineup" {
-			items = lineupDay(s, c, day, b, float64(min(max(s.Weight, 1), 100))/float64(shareTotal))
+			lineup, lineupBlock := *s, b
+			if slot.date != "" {
+				lineup.StartDate = slot.date
+				lineupBlock.Days = nil
+			}
+			items = lineupDay(lineup, c, day, lineupBlock, float64(min(max(s.Weight, 1), 100))/float64(shareTotal))
+		} else if len(s.Sources) > 0 {
+			items = mixProgramming(s.Sources, s.Items, c, day, slot, childPath, cursors, sequences)
 		} else {
 			items = append([]Item(nil), s.Items...)
-			if len(s.Sources) > 0 {
-				items = programmingItems(s.Sources, items, c, day, b)
-			}
 		}
 		if s.Order == "shuffle" {
 			items = shuffleItems(items, c.Seed, day.Unix()+int64Hash(s.ID))
 		}
-		if s.Strip && len(items) > 0 {
-			// A strip consumes the same number of slots on every eligible day,
-			// counting only broadcast weekdays since the channel's epoch.
-			epoch := dayStart(c.Epoch, day.Location())
-			if s.StartDate != "" {
-				if at, err := time.ParseInLocation("2006-01-02", s.StartDate, day.Location()); err == nil {
-					epoch = at
+		if s.Strip && sequences != nil && len(items) > 0 {
+			if id == "" {
+				id = childPath
+			}
+			var position *int
+			if !civilDay(day, day.Location()).Before(stripStart(c, *s, slot.date, day.Location())) {
+				key := fmt.Sprintf("%d%s", slot.slot, childPath)
+				position = cursors[key]
+				if position == nil {
+					position = new(int)
+					cursors[key] = position
 				}
+			} else {
+				position = new(int)
 			}
-			elapsed := broadcastDays(epoch, day, b.Days)
-			stripBlock := b
-			if len(sources) == 1 {
-				stripBlock.Align = "half"
-				stripBlock.Fit = "pad"
-			}
-			at := stripPosition(items, elapsed, stripBlock)
-
-			items = append(items[at:], items[:at]...)
+			sequences[id] = stripSequence{items: items, position: position}
 		}
 		for i := range items {
 			if len(s.Sources) == 0 || items[i].SourceID == "" {
-				items[i].SourceID = s.ID
+				items[i].SourceID = id
 			}
 		}
 		parts = append(parts, items)
-		w := s.Weight
-		if w < 1 {
-			w = 1
-		}
-		if w > 100 {
-			w = 100
-		}
-		weights = append(weights, w)
+		weights = append(weights, min(max(s.Weight, 1), 100))
 	}
 	// Weighted fair selection gives every non-empty source its configured share
 	// even when its pool is smaller. Pool sizes never secretly become weights.
@@ -225,50 +307,6 @@ func DaypartPreset(name string) (int, int, error) {
 		return 0, 1440, nil
 	}
 	return 0, 0, fmt.Errorf("unknown daypart preset %q", name)
-}
-
-// stripPosition advances by the programmes actually consumed by each preceding
-// slot. A repeated position skips whole cycles, keeping decades-old epochs cheap.
-func stripPosition(items []Item, days int, b Block) int {
-	at := 0
-	seen := map[int]int{}
-	for d := 0; d < days; d++ {
-		if prior, ok := seen[at]; ok {
-			period := d - prior
-			if period > 0 {
-				skip := (days - d) / period
-				if skip > 0 {
-					d += skip * period
-					if d >= days {
-						break
-					}
-				}
-			}
-		} else {
-			seen[at] = d
-		}
-		remaining := int64(b.End-b.Start) * 60000
-		for remaining > 0 {
-			duration := items[at].DurationMS
-			if duration <= 0 {
-				return at
-			}
-			if b.Fit == "pad" && duration > remaining {
-				break
-			}
-			remaining -= duration
-			at = (at + 1) % len(items)
-			if b.Align != "" && remaining > 0 {
-				step := int64(30 * 60000)
-				if b.Align == "hour" {
-					step = 60 * 60000
-				}
-				used := int64(b.End-b.Start)*60000 - remaining
-				remaining -= (step - used%step) % step
-			}
-		}
-	}
-	return at
 }
 
 func programmeRule(c Channel, item Item) string {

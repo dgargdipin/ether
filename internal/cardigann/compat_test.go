@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -138,7 +139,7 @@ func TestNyaasiDefinition(t *testing.T) {
 	}})
 	var b budget
 	rels, err := r.Search(context.Background(), core.SearchRequest{
-		Type: core.TypeEpisode, Title: "Sousou no Frieren", Anime: true, Season: 2, Episode: 3, AbsoluteEpisode: 3,
+		Type: core.TypeEpisode, Title: "Sousou no Frieren", Anime: true, Season: 2, Episode: 3, AbsoluteEpisode: 3, ShowEpisodeCount: 28,
 	}, []int{5070}, []int{5070}, b.reserve)
 	if err != nil {
 		t.Fatal(err)
@@ -247,5 +248,25 @@ search:
 	defer mu.Unlock()
 	if len(methods) == 0 || methods[0] != http.MethodPost {
 		t.Fatalf("methods %v, want POST for a keyword search", methods)
+	}
+}
+
+func TestRenderRootOddFieldWithModifier(t *testing.T) {
+	vars := baseVars(map[string]any{"cat-id": "a = b c"}, testNow)
+	vars["Categories"] = []string{"one", "two"}
+	tpl := "search/{{ range .Categories }}{{ re_replace $.Config.cat-id ` = ` ` ` }}/{{ end }}"
+	got, err := render(tpl, vars, url.QueryEscape)
+	if err != nil || got != "search/a+b+c/a+b+c/" {
+		t.Fatalf("render = %q, %v", got, err)
+	}
+}
+
+func TestJSONSelectorWithColonKeyAndCharacterLimit(t *testing.T) {
+	doc := map[string]any{"torznab:attr": "日本語テスト 1080p"}
+	for _, sel := range []string{"$['torznab:attr']:contains(1080p)", "$.torznab:attr:contains(1080p)"} {
+		got, ok, err := jsonSelect(doc, sel)
+		if err != nil || !ok || !andMatch(toStr(got), "日本語テスト", 15) {
+			t.Fatalf("jsonSelect(%q) = %v, %v, %v", sel, got, ok, err)
+		}
 	}
 }

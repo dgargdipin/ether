@@ -16,17 +16,38 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-type progressTestCatalog struct{}
+type progressTestCatalog struct {
+	episode bool
+	movie99 bool
+}
 
-func (progressTestCatalog) KeysByProviderID(_ context.Context, provider, id string, types []core.MediaType) ([]core.RatingKey, error) {
+func (c *progressTestCatalog) MaterializeEpisodeSeason(_ context.Context, key core.RatingKey) {
+	c.episode = key == core.SeasonKey(42, 1)
+}
+
+func (*progressTestCatalog) MaterializeEpisodeIDs(context.Context, core.RatingKey) {}
+
+func (c *progressTestCatalog) KeysByProviderID(_ context.Context, provider, id string, types []core.MediaType) ([]core.RatingKey, error) {
 	n, _ := strconv.ParseInt(id, 10, 64)
-	if provider == "tmdb" && types[0] == core.TypeMovie && n > 0 && n < 10 {
+	if provider == "tmdb" && types[0] == core.TypeMovie && (n > 0 && n < 10 || n == 99 && c.movie99) {
 		return []core.RatingKey{core.MovieKey(n)}, nil
+	}
+	if provider == "tmdb" && types[0] == core.TypeShow && n == 42 {
+		return []core.RatingKey{core.ShowKey(n)}, nil
+	}
+	if provider == "tmdb" && types[0] == core.TypeEpisode && n == 99 && c.episode {
+		return []core.RatingKey{core.EpisodeKey(42, 1, 2)}, nil
 	}
 	return nil, nil
 }
 
-func (progressTestCatalog) StoredTitle(_ context.Context, key core.RatingKey) (*core.Title, error) {
+func (*progressTestCatalog) StoredTitle(_ context.Context, key core.RatingKey) (*core.Title, error) {
+	switch key.Kind() {
+	case core.KindShow:
+		return &core.Title{Key: key, Type: core.TypeShow, IDs: core.IDs{TMDB: key.TMDB()}}, nil
+	case core.KindEpisode:
+		return &core.Title{Key: key, Type: core.TypeEpisode, IDs: core.IDs{TMDB: 99}}, nil
+	}
 	return &core.Title{Key: key, Type: core.TypeMovie, IDs: core.IDs{TMDB: key.TMDB()}, Runtime: 100 * time.Minute}, nil
 }
 
@@ -52,6 +73,9 @@ func TestTraktProgressImport(t *testing.T) {
 		return item
 	}
 	first := movie(11, 1, start.Add(10*time.Second), false, 0)
+	episode := progressItem{ID: 31, Watched: old, Show: traktTitle{IDs: traktIDs{TMDB: 42}}}
+	episode.Episode.IDs = traktIDs{Trakt: 101, TMDB: 99}
+	episode.Episode.Season, episode.Episode.Number = 1, 2
 	older := movie(10, 2, old, false, 0)
 	newest := movie(12, 3, start.Add(2*time.Minute), false, 0)
 	backdated := movie(13, 8, old.Add(-time.Minute), false, 0)
@@ -77,12 +101,19 @@ func TestTraktProgressImport(t *testing.T) {
 			} else if p > 5 {
 				watched = start.Add(95 * time.Minute)
 			}
-			respond(progressActivities{Movies: activityTimes{Watched: watched, Paused: paused}})
+			respond(progressActivities{Movies: activityTimes{Watched: watched, Paused: paused}, Episodes: activityTimes{Watched: start}})
+		case "/sync/history/episodes":
+			if p != 0 && p != 1 {
+				t.Errorf("unexpected episode history read in phase %d", p)
+			}
+			respond([]progressItem{episode})
 		case "/sync/history/movies":
 			switch {
 			case p == 0:
 				w.Header().Set("X-Pagination-Item-Count", "2")
 				respond([]progressItem{first, older})
+			case p == 1:
+				respond([]progressItem{first})
 			case p == 2 && r.URL.Query().Get("page") == "1":
 				w.Header().Set("X-Pagination-Item-Count", "3")
 				w.Header().Set("X-Pagination-Page-Count", "2")
@@ -134,8 +165,9 @@ func TestTraktProgressImport(t *testing.T) {
 	}))
 	defer server.Close()
 
+	catalog := &progressTestCatalog{}
 	c := New(Options{Config: config.Trakt{Enabled: true, ClientID: "fixture"}, DB: db,
-		State: st, ProgressCatalog: progressTestCatalog{}, BaseURL: server.URL,
+		State: st, ProgressCatalog: catalog, BaseURL: server.URL,
 		Now: func() time.Time { return now },
 		PlaybackActivity: func(context.Context, int64) map[core.RatingKey]time.Time {
 			return map[core.RatingKey]time.Time{core.MovieKey(7): start}
@@ -179,7 +211,7 @@ func TestTraktProgressImport(t *testing.T) {
 		if p == 7 {
 			now = start.Add(150 * time.Minute)
 		}
-		if err := c.checkProgress(ctx, 1, p < 3); err != nil {
+		if err := c.checkProgress(ctx, 1, p == 1); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -194,7 +226,18 @@ func TestTraktProgressImport(t *testing.T) {
 	if err != nil || syncStatus.UnmatchedCount != 1 {
 		t.Fatalf("unmatched status: %+v, %v", syncStatus, err)
 	}
+	watchedEpisode, err := st.Get(ctx, 1, core.EpisodeKey(42, 1, 2))
+	if err != nil || watchedEpisode.ViewCount == 0 {
+		t.Fatalf("episode was not materialized and imported in one check: %+v, %v", watchedEpisode, err)
+	}
+	catalog.movie99 = true
 	check(1)
+	if status(2).ViewCount != 0 {
+		t.Fatal("manual check missed a deletion with unchanged history activity")
+	}
+	if status(99).ViewOffset != 50*time.Minute {
+		t.Fatal("unchanged playback was not matched again")
+	}
 	check(2)
 	if status(3).ViewCount == 0 || status(8).ViewCount == 0 || status(2).ViewCount != 0 {
 		t.Fatal("history reconciliation missed the new head, older deletion, or backdated addition")

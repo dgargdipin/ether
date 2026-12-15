@@ -7,6 +7,8 @@ type EpisodeIdentity struct {
 	Seasons    map[int]string
 	// Episodes holds the requested season's other episode titles by number.
 	Episodes map[int]string
+	// StoredTitles holds titles and aliases across seasons, keyed by canonical episode.
+	StoredTitles map[RatingKey][]string
 	// Genres and Keywords hold the requested show's locally mirrored tags.
 	Genres   []string
 	Keywords []string

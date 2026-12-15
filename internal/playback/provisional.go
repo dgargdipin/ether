@@ -19,7 +19,7 @@ func (m *Manager) copyArticlePrefix(ctx context.Context, g *generation, src core
 	}
 	send := func(bp *[]byte, n int, err error) bool {
 		select {
-		case ch <- chunk{bp, n, err}:
+		case ch <- chunk{buf: bp, n: n, err: err}:
 			return err == nil
 		case <-ctx.Done():
 			pool.Put(bp)
@@ -27,7 +27,7 @@ func (m *Manager) copyArticlePrefix(ctx context.Context, g *generation, src core
 		}
 	}
 	classify := func(err error) error {
-		if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errDirectReadDeadline) && !recoverableSourceFailure(err) {
+		if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errDirectReadDeadline) && !errors.Is(err, core.ErrStreamLimit) && !recoverableSourceFailure(err) {
 			return fmt.Errorf("%w: %w", core.ErrSourceUnavailable, err)
 		}
 		return err

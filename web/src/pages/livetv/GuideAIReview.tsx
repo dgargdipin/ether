@@ -1,4 +1,4 @@
-import { Badge, Button, Input, Popover, cn, toast } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Input, Popover, Select, cn, toast } from "@braedonsaunders/appkit-ui";
 import { Check, X, ArrowRight, Wand2, SlidersHorizontal, Info } from "lucide-react";
 import {
   useCallback,
@@ -536,8 +536,6 @@ export function GuideAIReviewDrawer({
     );
     setChanging(null);
   };
-  const selectClass =
-    "min-w-0 rounded-lg border border-border bg-surface px-2 py-1.5 text-xs text-fg";
   const estimatedCalls = Math.ceil(counts.pending / BATCH);
   return (
     <Drawer
@@ -656,19 +654,19 @@ export function GuideAIReviewDrawer({
         </div>
         {filters ? (
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-            <select
+            <Select
+              sheetTitle={t("Confidence")}
               aria-label={t("Confidence")}
-              className={selectClass}
               value={band}
               onChange={(e) => setBand(e.target.value)}
             >
               <option value="all">{t("All confidence levels")}</option>
               <option value="high">{t("High confidence")}</option>
               <option value="review">{t("Needs review")}</option>
-            </select>
-            <select
+            </Select>
+            <Select
+              sheetTitle={t("Source")}
               aria-label={t("Source")}
-              className={selectClass}
               value={source}
               onChange={(e) => setSource(e.target.value)}
             >
@@ -678,10 +676,10 @@ export function GuideAIReviewDrawer({
                   {s.name}
                 </option>
               ))}
-            </select>
-            <select
+            </Select>
+            <Select
+              sheetTitle={t("Region")}
               aria-label={t("Region")}
-              className={selectClass}
               value={region}
               onChange={(e) => setRegion(e.target.value)}
             >
@@ -689,10 +687,10 @@ export function GuideAIReviewDrawer({
               {regions.map((r) => (
                 <option key={r}>{r}</option>
               ))}
-            </select>
-            <select
+            </Select>
+            <Select
+              sheetTitle={t("Group")}
               aria-label={t("Group")}
-              className={selectClass}
               value={group}
               onChange={(e) => setGroup(e.target.value)}
             >
@@ -700,10 +698,10 @@ export function GuideAIReviewDrawer({
               {groups.map((g) => (
                 <option key={g}>{g}</option>
               ))}
-            </select>
-            <select
+            </Select>
+            <Select
+              sheetTitle={t("Status")}
               aria-label={t("Status")}
-              className={selectClass}
               value={status}
               onChange={(e) => setStatus(e.target.value)}
             >
@@ -713,10 +711,10 @@ export function GuideAIReviewDrawer({
               <option value="rejected">{t("Rejected")}</option>
               <option value="matched">{t("Matched")}</option>
               <option value="unmatched">{t("Unmatched")}</option>
-            </select>
-            <select
+            </Select>
+            <Select
+              sheetTitle={t("Sort by")}
               aria-label={t("Sort by")}
-              className={selectClass}
               value={sort}
               onChange={(e) => setSort(e.target.value)}
             >
@@ -724,7 +722,7 @@ export function GuideAIReviewDrawer({
               <option value="confidence">{t("Confidence")}</option>
               <option value="source">{t("Source")}</option>
               <option value="status">{t("Status")}</option>
-            </select>
+            </Select>
           </div>
         ) : null}
         <div className="flex flex-wrap items-center gap-1.5">

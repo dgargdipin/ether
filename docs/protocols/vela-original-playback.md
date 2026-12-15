@@ -210,9 +210,10 @@ the time the device observed the position, in RFC 3339. A future value is
 clamped to the time Ether received the request. Ether applies only
 observations newer than the stored `lastViewedAt`. It uses the normal
 completion threshold and preserves titles already marked watched. A client
-with only a completion observation can send `played:true` without a
-position. Stale reports are acknowledged so clients can drop them from the
-offline queue.
+can send `played:true` to report completion explicitly, with or without a
+position. Ether uses the supplied position as playback evidence and clears
+the resume point. Stale reports are acknowledged so clients can drop them
+from the offline queue.
 
 Accepted progress uses the usual watch sync with the observation time.
 Plex clients can report the same observation with `POST /:/timeline`,

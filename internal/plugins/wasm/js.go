@@ -312,9 +312,17 @@ globalThis.ether = (() => {
              rasterize: (lib, name, blobRef, opts) => call("cache.rasterize", opts == null ? [lib, name, blobRef] : [lib, name, blobRef, opts]),
              delete: (blobRef) => call("cache.delete", [blobRef]) },
     archive: { list: (blobRef) => call("archive.list", [blobRef]), open: (blobRef, member, range) => call("archive.open", [blobRef, member, range]), read: (blobRef, reads) => call("archive.read", [blobRef, reads]), extract: (blobRef, member, opts) => call("archive.extract", opts == null ? [blobRef, member] : [blobRef, member, opts]) },
-    frontend: { streamURL: (itemRef, opts) => call("frontend.streamURL", opts == null ? [itemRef] : [itemRef, opts]) },
+    frontend: {
+        streamURL: (itemRef, opts) => call("frontend.streamURL", opts == null ? [itemRef] : [itemRef, opts]),
+        quickConnect: {
+            initiate: (device) => call("frontend.quickConnect.initiate", [device]),
+            poll: (secret) => call("frontend.quickConnect.poll", [secret]),
+        },
+        exchangeCode: (code) => call("frontend.exchangeCode", [code]),
+    },
     folders: { roots: () => call("folders.roots", []),
                list: (root, path, options) => call("folders.list", [root, path ?? "", options ?? {}]),
+               matchNFO: (root, path, kind, showId) => call("folders.matchNFO", [root, path, kind, showId ?? 0]),
                hashStart: (root, path, options) => call("folders.hashStart", [root, path, options ?? {}]),
                hashPoll: (id) => call("folders.hashPoll", [id]),
                hashCancel: (id) => call("folders.hashCancel", [id]),
@@ -325,6 +333,7 @@ globalThis.ether = (() => {
     ai: { complete: (req) => call("ai.complete", [req == null ? {} : req]) },
     media: { probe: (source) => call("media.probe", [source == null ? {} : source]) },
     notify: { owner: (text) => call("notify.owner", [text]) },
+    calendar: { active: (when) => call("calendar.active", [when == null ? {} : when]) },
   };
   return ether;
 })();

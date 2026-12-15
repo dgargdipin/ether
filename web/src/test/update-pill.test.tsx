@@ -126,7 +126,7 @@ describe("header update pill", () => {
 
   it("shows next to the health pill when an update is available and deep-links to release notes", async () => {
     const { fake } = renderApp("/");
-    const health = await screen.findByRole("button", { name: "Server health: All healthy" });
+    const health = await screen.findByRole("link", { name: "Server health: All healthy" });
     const update = await screen.findByRole("link", { name: "Update available: v0.9.1" });
     expect(health).toBeInTheDocument();
     expect(update).toHaveTextContent("Update v0.9.1");
@@ -163,7 +163,7 @@ describe("header update pill", () => {
 
   it("stays hidden when no update is available", async () => {
     renderApp("/", { updateState: "none" });
-    await screen.findByRole("button", { name: "Server health: All healthy" });
+    await screen.findByRole("link", { name: "Server health: All healthy" });
     expect(screen.queryByRole("link", { name: /Update available|Updating/ })).toBeNull();
   });
 
@@ -171,14 +171,14 @@ describe("header update pill", () => {
     const unauth = renderApp("/", {
       bootstrap: { authRequired: false, authenticated: false },
     });
-    await screen.findByRole("button", { name: "Server health: All healthy" });
+    await screen.findByRole("link", { name: "Server health: All healthy" });
     expect(screen.queryByRole("link", { name: /Update available|Updating/ })).toBeNull();
     unauth.unmount();
 
     renderApp("/maintenance/updates", {
       bootstrap: { setupComplete: false, authenticated: true },
     });
-    await screen.findByRole("button", { name: "Server health: Setting up" });
+    await screen.findByRole("link", { name: "Server health: Setting up" });
     expect(screen.queryByRole("link", { name: /Update available|Updating/ })).toBeNull();
   });
 

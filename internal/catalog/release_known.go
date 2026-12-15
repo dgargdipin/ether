@@ -5,9 +5,9 @@ import (
 )
 
 // knownReleaseSQL is the predicate for a stored release instant.
-// released_ts is Unix seconds. Zero means unknown. Any other value, including
-// a negative instant before 1970, is known. release_known is generated from
-// that sentinel so queries and partial indexes share one spelling.
+// released_ts stores Unix seconds. At zero, release_epoch distinguishes
+// an actual Unix epoch release from an unknown date. release_known is
+// generated from both fields so queries and partial indexes agree.
 //
 // Unaliased. Qualify it (t.release_known=1) when the table has an alias.
 // "Already aired" is knownReleaseSQL plus released_ts<=?. released_ts>0 is

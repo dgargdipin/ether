@@ -311,9 +311,10 @@ func encodeNotification(nc model.NotificationContainer) (notification, bool) {
 }
 
 // deliver hands an encoded notification to every interested subscriber.
-func (n *notifier) deliver(msg notification, userID int64) {
+func (n *notifier) deliver(msg notification, userID int64) int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	queued := 0
 	for sub := range n.subs {
 		if msg.typ == "log" && !sub.owner {
 			continue
@@ -326,9 +327,11 @@ func (n *notifier) deliver(msg notification, userID int64) {
 		}
 		select {
 		case sub.ch <- localizeNotification(msg, sub.language):
+			queued++
 		default:
 		}
 	}
+	return queued
 }
 
 func (n *notifier) close() {
@@ -534,7 +537,7 @@ func (s *Server) WatchStateChanged(userID int64, key frontend.RatingKey) {
 // notifyTimeline publishes a completed metadata change (watch state or versions).
 // PMS terminal state 5 must omit metadataState/mediaState: carrying "created"
 // is a processing hint, not the completed invalidation native detail pages need.
-func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, title string, userID int64) {
+func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, title string, userID int64) int {
 	sec, _ := s.sectionFor(t)
 	switch key.Kind() {
 	case frontend.KindMovie, frontend.KindShow, frontend.KindSeason, frontend.KindEpisode:
@@ -572,7 +575,7 @@ func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, ti
 		// leaves the toolbar on "Mark as Watched" until the page is reopened.
 		root = key.String()
 	}
-	s.publishNotification(model.NotificationContainer{
+	return s.publishNotification(model.NotificationContainer{
 		Type: "timeline",
 		Size: 1,
 		TimelineEntry: []model.TimelineEntry{{
@@ -591,14 +594,15 @@ func (s *Server) notifyTimeline(key frontend.RatingKey, t frontend.MediaType, ti
 
 // publishNotification delivers a notification to this node's subscribers
 // and, on a clustered node, to every other node's.
-func (s *Server) publishNotification(nc model.NotificationContainer, userID int64) {
+func (s *Server) publishNotification(nc model.NotificationContainer, userID int64) int {
 	s.recordActivities(nc, userID, time.Time{})
 	msg, ok := encodeNotification(nc)
 	if !ok {
-		return
+		return 0
 	}
-	s.notifier.deliver(msg, userID)
+	queued := s.notifier.deliver(msg, userID)
 	if s.cl != nil {
 		s.cl.shareNotification(msg, userID)
 	}
+	return queued
 }

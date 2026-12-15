@@ -43,7 +43,7 @@ func TestWatchMarkersStayOnTheirFileAndHonourIntroSkip(t *testing.T) {
 	phase := "watch"
 	exp := frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
 		if phase == "seek" {
-			return frontend.ItemDetail{Title: frontend.Title{Key: key}, Versions: []frontend.Version{{ID: "one", Markers: []frontend.Marker{{Type: "intro", Start: 0, End: 10 * time.Second}, {Type: "recap", Start: 10 * time.Second, End: 20 * time.Second}, {Type: "credits", Start: 50 * time.Second, End: 55 * time.Second}}}}}, nil
+			return frontend.ItemDetail{Title: frontend.Title{Key: key}, Versions: []frontend.Version{{ID: "one", Media: media, Markers: []frontend.Marker{{Type: "intro", Start: 0, End: 10 * time.Second}, {Type: "recap", Start: 10 * time.Second, End: 20 * time.Second}, {Type: "credits", Start: 50 * time.Second, End: 55 * time.Second}}}}}, nil
 		}
 		return frontend.ItemDetail{Title: frontend.Title{Key: key, Type: core.TypeMovie, Title: "Film", Released: time.Unix(10000, 0)}, Markers: []frontend.Marker{{Type: "intro", Start: 50 * time.Second, End: 55 * time.Second}}, Versions: []frontend.Version{
 			{ID: "one", Media: media, Markers: []frontend.Marker{{Type: "intro", Start: time.Second, End: 10 * time.Second}, {Type: "credits", Start: 50 * time.Second, End: 55 * time.Second}}},

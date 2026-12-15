@@ -119,15 +119,13 @@ func TestPaddedSegmentAbortsUnlessComplete(t *testing.T) {
 	}{
 		{"segment delivered", func(w http.ResponseWriter, pw *paddedSegmentWriter) {
 			b, _ := os.ReadFile(seg)
-			_, _ = w.Write(b)
-			pw.delivered([]string{seg})
+			s.serveCounted(w, httptest.NewRequest(http.MethodGet, "/segment", nil), "seg.ts", time.Time{}, bytes.NewReader(b), 0, 0, 0, outputRevision{})
 		}, true},
 		{"error after padding", func(w http.ResponseWriter, _ *paddedSegmentWriter) {
 			http.Error(w, "superseded by a newer request", http.StatusServiceUnavailable)
 		}, false},
 		{"short body", func(w http.ResponseWriter, pw *paddedSegmentWriter) {
 			_, _ = w.Write(tsNullPacket)
-			pw.delivered([]string{seg})
 		}, false},
 		{"returned without media", func(http.ResponseWriter, *paddedSegmentWriter) {}, false},
 	} {

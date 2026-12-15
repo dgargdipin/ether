@@ -32,10 +32,16 @@ type clusterInterestMsg struct {
 }
 
 type clusterUpdateMsg struct {
-	PluginID string           `json:"pluginId"`
-	FeedID   string           `json:"feedId"`
-	Events   []core.LiveEvent `json:"events"`
-	Target   string           `json:"target,omitempty"`
+	PluginID    string           `json:"pluginId"`
+	FeedID      string           `json:"feedId"`
+	Events      []core.LiveEvent `json:"events"`
+	SourceTimes []time.Time      `json:"sourceTimes,omitempty"`
+	Target      string           `json:"target,omitempty"`
+}
+
+type clusterEvent struct {
+	event    core.LiveEvent
+	sourceAt time.Time
 }
 
 type clusterAlertMsg struct {
@@ -94,7 +100,10 @@ func (h *Hub) onClusterUpdate(raw []byte) {
 		return
 	}
 	// Merge into local cache and fan out to local subscribers without re-broadcasting.
-	h.ingestEvents(msg.PluginID, msg.FeedID, msg.Events, false)
+	if len(msg.SourceTimes) != len(msg.Events) {
+		msg.SourceTimes = nil
+	}
+	h.commitEvents(msg.PluginID, msg.FeedID, msg.Events, msg.SourceTimes, false, 0, nil)
 }
 
 func (h *Hub) onClusterInterest(raw []byte) {
@@ -150,7 +159,7 @@ func (h *Hub) onClusterInterest(raw []byte) {
 			entry.eventIDs[id] = struct{}{}
 		}
 	}
-	var snapshot map[FeedRef][]core.LiveEvent
+	var snapshot map[FeedRef][]clusterEvent
 	if h.leading {
 		snapshot = h.snapshotForNewInterestLocked(h.remoteInterests[origin], entry, now)
 	}
@@ -167,7 +176,7 @@ func (h *Hub) onClusterInterest(raw []byte) {
 // A newly interested peer may have missed earlier broadcasts. Capture the
 // matching cache entries while reconciling interest so unchanged scores can
 // reach that peer even if the next poll produces no delta.
-func (h *Hub) snapshotForNewInterestLocked(previous, next remotePeerInterest, now time.Time) map[FeedRef][]core.LiveEvent {
+func (h *Hub) snapshotForNewInterestLocked(previous, next remotePeerInterest, now time.Time) map[FeedRef][]clusterEvent {
 	if !now.Before(previous.expires) {
 		previous = remotePeerInterest{}
 	}
@@ -177,13 +186,13 @@ func (h *Hub) snapshotForNewInterestLocked(previous, next remotePeerInterest, no
 			newFeeds[feed] = struct{}{}
 		}
 	}
-	var snapshot map[FeedRef][]core.LiveEvent
+	var snapshot map[FeedRef][]clusterEvent
 	add := func(ce *cachedEvent) {
 		if snapshot == nil {
-			snapshot = make(map[FeedRef][]core.LiveEvent)
+			snapshot = make(map[FeedRef][]clusterEvent)
 		}
 		ref := FeedRef{PluginID: ce.pluginID, FeedID: ce.feedID}
-		snapshot[ref] = append(snapshot[ref], ce.event)
+		snapshot[ref] = append(snapshot[ref], clusterEvent{event: ce.event, sourceAt: ce.sourceAt})
 	}
 	if len(newFeeds) > 0 {
 		for _, ce := range h.events {
@@ -269,7 +278,7 @@ func (h *Hub) publishClusterAlert(ctx context.Context, viewerID int64, alert cor
 
 // publishClusterUpdates chunks events so every clusterbus message
 // fits comfortably under clusterbus.MaxPayload.
-func (h *Hub) publishClusterUpdates(pluginID, feedID string, events []core.LiveEvent, target string) {
+func (h *Hub) publishClusterUpdates(pluginID, feedID string, events []clusterEvent, target string) {
 	if h.cbus == nil || len(events) == 0 {
 		return
 	}
@@ -278,9 +287,17 @@ func (h *Hub) publishClusterUpdates(pluginID, feedID string, events []core.LiveE
 	if maxBody <= 128 {
 		return
 	}
-	batch := make([]core.LiveEvent, 0, len(events))
-	marshal := func(events []core.LiveEvent) ([]byte, error) {
-		return json.Marshal(clusterUpdateMsg{PluginID: pluginID, FeedID: feedID, Events: events, Target: target})
+	batch := make([]clusterEvent, 0, len(events))
+	marshal := func(events []clusterEvent) ([]byte, error) {
+		msg := clusterUpdateMsg{
+			PluginID: pluginID, FeedID: feedID, Target: target,
+			Events: make([]core.LiveEvent, 0, len(events)), SourceTimes: make([]time.Time, 0, len(events)),
+		}
+		for _, ev := range events {
+			msg.Events = append(msg.Events, ev.event)
+			msg.SourceTimes = append(msg.SourceTimes, ev.sourceAt)
+		}
+		return json.Marshal(msg)
 	}
 	flush := func() {
 		if len(batch) == 0 {
@@ -308,7 +325,7 @@ func (h *Hub) publishClusterUpdates(pluginID, feedID string, events []core.LiveE
 		if len(batch) > 0 {
 			flush()
 			// Retry single event on its own.
-			single, err := marshal([]core.LiveEvent{ev})
+			single, err := marshal([]clusterEvent{ev})
 			if err == nil && len(single) <= maxBody {
 				batch = append(batch, ev)
 			}

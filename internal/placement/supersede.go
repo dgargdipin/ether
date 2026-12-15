@@ -43,7 +43,11 @@ func (s *Service) Supersede(ctx context.Context, failed Fence, request Request, 
 			if oldHash != hash {
 				return ErrConflict
 			}
-			out = old
+			now, err := s.now(ctx, tx)
+			if err != nil {
+				return err
+			}
+			out = reservationReplay(old, now)
 			return nil
 		}
 		if old.Fence != failed || old.Retired {

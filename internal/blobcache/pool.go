@@ -31,6 +31,7 @@ type FileInfo struct {
 	Size       int64
 	LastOpen   time.Time
 	InUse      bool
+	Retained   bool
 }
 
 func (c *Cache) lockPool(ctx context.Context) (func(), error) {
@@ -200,35 +201,31 @@ func (n *Namespace) reloadIndex(keepDirty bool) error {
 		}
 		// Read the same generation whose identity we cache, even if the
 		// pathname is replaced while the read is in progress.
-		b, err := io.ReadAll(f)
+		d, err = decodeIndex(f)
 		if err != nil {
 			return err
 		}
-		if err = json.Unmarshal(b, &d); err != nil {
-			return err
-		}
-		if d.Version != 1 {
-			return fmt.Errorf("unrecognized media cache index version %d", d.Version)
-		}
 	}
-	if d.Blobs == nil {
-		d.Blobs = map[string]*blobEntry{}
-	}
-	if d.Keys == nil {
-		d.Keys = map[string]string{}
-	}
-	n.used = 0
+	var used, retained int64
 	for h, e := range d.Blobs {
-		if _, err := ParseRef("blob:" + h); err != nil || e == nil || e.Size < 0 {
+		if digest, err := ParseRef("blob:" + h); err != nil || digest != h || e == nil || e.Size < 0 {
 			return errors.New("invalid media cache index")
 		}
 		e.Hash = h
-		n.used += e.Size
+		used += e.Size
+		if e.Retained {
+			retained += e.Size
+		}
 	}
+	d.rebuildAliases()
+	n.used = used
+	n.retainedBytes = retained
 	n.blobs = d.Blobs
 	n.keys = d.Keys
+	n.keyCreated = d.KeyCreated
 	n.indexInfo = info
 	n.dirty = false
+	n.rewriteIndex = info != nil && d.Version != compatibleIndexVersion
 	return nil
 }
 
@@ -247,17 +244,12 @@ func (n *Namespace) recoverPublication() error {
 	if err != nil {
 		return err
 	}
-	// The failed writer may still have an uncommitted in-memory entry.
 	n.mu.Lock()
-	n.indexInfo = nil
-	n.mu.Unlock()
-	if err := n.refreshIndex(); err != nil {
-		return err
-	}
-	n.mu.Lock()
-	known := n.blobs[h] != nil
-	n.mu.Unlock()
-	if !known {
+	defer n.mu.Unlock()
+	if n.blobs[h] == nil {
+		if n.isOpenLocked(h) {
+			return ErrFileInUse
+		}
 		if err = os.Remove(n.blobPath(h)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -293,20 +285,28 @@ func (n *Namespace) lease(kind, id string, exclusive bool) (*os.File, error) {
 // ErrFileInUse indicates an active reader or writer protects the requested entry.
 var ErrFileInUse = errors.New("cache file in use")
 
+// ErrFileRetained indicates durable data that cannot be cleared as cache.
+var ErrFileRetained = errors.New("cache file retained")
+
 func (n *Namespace) remoteBusy(kind, id string) bool {
+	busy, err := n.remoteLeaseBusy(kind, id)
+	return busy || err != nil
+}
+
+func (n *Namespace) remoteLeaseBusy(kind, id string) (bool, error) {
 	if !n.cache.options.Shared {
-		return false
+		return false, nil
 	}
 	f, err := os.OpenFile(n.leasePath(kind, id), os.O_RDWR, 0)
 	if os.IsNotExist(err) {
-		return false
+		return false, nil
 	}
 	if err != nil {
-		return true
+		return false, err
 	}
 	defer f.Close()
-	idle, _ := tryFileLock(f, true)
-	return !idle
+	idle, err := tryFileLock(f, true)
+	return !idle, err
 }
 
 func (n *Namespace) refreshPartials() error {
@@ -421,7 +421,34 @@ func (n *Namespace) busyReadersLocked() map[string]bool {
 	return busy
 }
 
-// ProtectedBytes reports resident bytes protected by active readers or writers.
+type disposition uint8
+
+const (
+	fileIdle    disposition = 0
+	fileReading disposition = 1 << iota
+	fileRetained
+	fileWriting
+)
+
+func fileDisposition(entry *blobEntry, reading bool) disposition {
+	state := fileIdle
+	if reading {
+		state |= fileReading
+	}
+	if entry.Retained {
+		state |= fileRetained
+	}
+	return state
+}
+
+func (n *Namespace) partialDispositionLocked(id string) disposition {
+	if n.partialLocks[id] != nil || n.remoteBusy("write", id) {
+		return fileWriting
+	}
+	return fileIdle
+}
+
+// ProtectedBytes counts retained files and resident bytes protected by active readers or writers.
 func (c *Cache) ProtectedBytes() int64 {
 	unlock, err := c.readGuard()
 	if err != nil {
@@ -431,13 +458,14 @@ func (c *Cache) ProtectedBytes() int64 {
 	var bytes int64
 	for _, n := range c.listNamespaces() {
 		n.mu.Lock()
+		bytes += n.retainedBytes
 		for h := range n.busyReadersLocked() {
-			if e := n.blobs[h]; e != nil {
+			if e := n.blobs[h]; e != nil && fileDisposition(e, true) == fileReading {
 				bytes += e.Size
 			}
 		}
 		for id, pe := range n.partials {
-			if n.partialLocks[id] != nil || n.remoteBusy("write", id) {
+			if n.partialDispositionLocked(id) != fileIdle {
 				bytes += pe.Size - pe.Holes
 			}
 		}
@@ -452,7 +480,12 @@ func (c *Cache) filesLocked() []FileInfo {
 		n.mu.Lock()
 		busy := n.busyReadersLocked()
 		for h, e := range n.blobs {
-			out = append(out, FileInfo{n.libraryKey, e.Name, Ref("blob:" + h), e.Size, time.Unix(0, e.LastOpen), busy[h]})
+			state := fileDisposition(e, busy[h])
+			out = append(out, FileInfo{
+				LibraryKey: n.libraryKey, Name: e.Name, Ref: Ref("blob:" + h),
+				Size: e.Size, LastOpen: time.Unix(0, e.LastOpen),
+				InUse: state&fileReading != 0, Retained: state&fileRetained != 0,
+			})
 		}
 		n.mu.Unlock()
 	}
@@ -481,6 +514,10 @@ func (c *Cache) EvictFile(key string, ref Ref) (int64, error) {
 	}
 	n := c.Namespace(key, Quota{})
 	n.mu.Lock()
+	if entry := n.blobs[h]; entry != nil && fileDisposition(entry, false)&fileRetained != 0 {
+		n.mu.Unlock()
+		return 0, ErrFileRetained
+	}
 	v, err := n.removeFileLocked(h)
 	n.mu.Unlock()
 	if err != nil {
@@ -514,7 +551,7 @@ func (n *Namespace) clearEligible() (int64, error) {
 	var failures []error
 	n.mu.Lock()
 	for h, entry := range n.blobs {
-		if entry.Retained {
+		if fileDisposition(entry, false)&fileRetained != 0 {
 			continue
 		}
 		size, err := n.removeFileLocked(h)
@@ -524,7 +561,7 @@ func (n *Namespace) clearEligible() (int64, error) {
 		}
 	}
 	for id, pe := range n.partials {
-		if n.partialLocks[id] != nil || n.remoteBusy("write", id) {
+		if n.partialDispositionLocked(id) != fileIdle {
 			failures = append(failures, ErrFileInUse)
 			continue
 		}
@@ -628,12 +665,17 @@ func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) er
 // fileCandidates snapshots only when an admission needs eviction. Callers
 // retain the allocation lock while merging these entries with segment ages.
 func (c *Cache) fileCandidates() ([]segcache.FileCandidate, error) {
+	return c.fileCandidatesExcept(nil, "")
+}
+
+// An unknown digest may match any completed blob in its namespace.
+func (c *Cache) fileCandidatesExcept(protect *Namespace, digest string) ([]segcache.FileCandidate, error) {
 	var candidates []segcache.FileCandidate
 	for _, n := range c.listNamespaces() {
 		n.mu.Lock()
 		busy := n.busyReadersLocked()
 		for h, e := range n.blobs {
-			if e.Retained || busy[h] || e.Size == 0 {
+			if (n == protect && (digest == "" || h == digest)) || fileDisposition(e, busy[h]) != fileIdle || e.Size == 0 {
 				continue
 			}
 			candidates = append(candidates, segcache.FileCandidate{LastUsed: time.Unix(0, e.LastOpen), Evict: func() (int64, error) {
@@ -650,7 +692,7 @@ func (c *Cache) fileCandidates() ([]segcache.FileCandidate, error) {
 			}})
 		}
 		for id, pe := range n.partials {
-			if n.partialLocks[id] != nil || n.remoteBusy("write", id) {
+			if n.partialDispositionLocked(id) != fileIdle {
 				continue
 			}
 			candidates = append(candidates, segcache.FileCandidate{LastUsed: time.Unix(0, pe.UpdatedAt), Evict: func() (int64, error) {
@@ -732,45 +774,15 @@ func (n *Namespace) SetOwnerQuota(q Quota) error {
 	return nil
 }
 
-// AddAliases attaches unclaimed legacy keys to a verified entry during migration.
-func (n *Namespace) AddAliases(ref Ref, keys []string, displayName ...string) error {
-	h, e := ref.Hash()
-	if e != nil {
-		return e
-	}
-	u, e := n.cache.guard(context.Background())
-	if e != nil {
-		return e
-	}
-	defer u()
-	n.mu.Lock()
-	entry := n.blobs[h]
-	if entry == nil {
-		n.mu.Unlock()
-		return ErrNotFound
-	}
-	if len(displayName) > 0 && displayName[0] != "" && (entry.Name == "" || entry.Name == ".") {
-		entry.Name = displayName[0]
-		n.dirty = true
-	}
-	for _, k := range keys {
-		if k != "" && n.keys[k] == "" {
-			n.keys[k] = h
-			entry.Keys = append(entry.Keys, k)
-			n.dirty = true
-		}
-	}
-	n.mu.Unlock()
-	return n.saveIndex()
-}
-
-func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, size int64, expected, mime string, retained bool) (Ref, error) {
+func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, size int64, expected, mime string, retained bool, verify func(Stat) error, imported *blobEntry) (Ref, error) {
 	var id [16]byte
 	rand.Read(id[:])
 	p, err := n.OpenPartial(ctx, fmt.Sprintf("put-%x", id))
 	if err != nil {
 		return "", err
 	}
+	p.verifiedPut = true
+	p.expectedDigest = strings.ToLower(strings.TrimSpace(expected))
 	defer p.Close()
 	defer func() {
 		if !p.committed {
@@ -796,7 +808,12 @@ func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, siz
 	if expected != "" && !strings.EqualFold(strings.TrimSpace(expected), stat.SHA256) {
 		return "", errors.New("blobcache: sha256 mismatch")
 	}
-	result, err := p.commit(ctx, key, mime, &stat, retained)
+	if verify != nil {
+		if err := verify(stat); err != nil {
+			return "", err
+		}
+	}
+	result, err := p.commit(ctx, key, mime, &stat, retained, imported)
 	if err == nil && n.cache.debugOn(ctx) {
 		n.cache.logger.Debug("blobcache: put", "namespace_hash", blobKeyHash(n.key), "ref", result.Ref, "size", p.size, "key_hash", blobKeyHash(key), "unified", true)
 	}

@@ -181,7 +181,7 @@ it("enables and disables MDBList and Ratings from /services/overview", async () 
   await waitFor(() => expect(ratingsSwitch).toBeEnabled());
   fireEvent.click(ratingsSwitch);
   const ratingsDialog = await screen.findByRole("dialog");
-  fireEvent.change(within(ratingsDialog).getByLabelText(/API key/i), {
+  fireEvent.change(within(ratingsDialog).getByLabelText(/^API key/i), {
     target: { value: "ratings-key" },
   });
   fireEvent.click(within(ratingsDialog).getByRole("button", { name: "Save and enable" }));
@@ -398,10 +398,8 @@ it("defaults RemuxDB off, toggles on from its card, edits Base URL under Advance
   await waitFor(() => expect(toggle).toBeEnabled());
   expect(toggle).not.toBeChecked();
   expect(
-    screen.getByText(
-      "Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start.",
-    ),
-  ).toBeInTheDocument();
+    screen.queryByText(/Fills in real video, audio and subtitle tracks before Play/),
+  ).toBeNull();
 
   fireEvent.click(toggle);
   await waitFor(() => expect(fake.state.config.remuxdb?.enabled).toBe(true));
@@ -428,4 +426,129 @@ it("defaults RemuxDB off, toggles on from its card, edits Base URL under Advance
   const lockedToggle = await screen.findByRole("switch", { name: "RemuxDB enabled" });
   expect(lockedToggle).toBeDisabled();
   expect(screen.getByText("Fixed by operator policy")).toBeVisible();
+});
+
+it("merges a multi-kind catalog integration into one card and shows padded Catalogue rows with per-kind counts on Manage", async () => {
+  renderApp("/services/overview");
+  const catalogues = await screen.findByRole("region", { name: "Catalogues" });
+  const cards = await within(catalogues).findAllByRole("listitem", { name: "Audiobookshelf" });
+  expect(cards).toHaveLength(1);
+  expect(within(cards[0]!).getByText("180 titles")).toBeVisible();
+  expect(screen.getAllByRole("tab", { name: "Audiobookshelf" })).toHaveLength(1);
+
+  fireEvent.click(within(cards[0]!).getByRole("link", { name: "Manage Audiobookshelf" }));
+  expect(await screen.findByRole("heading", { name: "Audiobookshelf" })).toBeVisible();
+
+  const catalogueHeading = screen.getByRole("heading", { name: "Catalogue" });
+  const section = catalogueHeading.closest("section")!;
+  expect(section.firstElementChild).toHaveTextContent("Catalogue");
+
+  const rowsParent = section.children[1]!;
+  const rows = Array.from(rowsParent.children);
+  expect(rows).toHaveLength(3);
+  for (const row of rows) {
+    expect(row.className).toContain("px-5");
+  }
+  expect(within(section).getByText("Titles")).toBeVisible();
+  expect(within(section).getByText("Audiobooks: 142 · Podcasts: 38")).toBeVisible();
+  expect(within(section).getByText("180")).toBeVisible();
+  expect(within(section).getByText("Last synced")).toBeVisible();
+  expect(within(section).getByText("Library")).toBeVisible();
+  expect(within(section).getByRole("link", { name: "Books" })).toHaveAttribute(
+    "href",
+    "/libraries/3",
+  );
+});
+
+it("folds uncovered media kinds into a single-catalog-integration plugin card while keeping standalone catalogue plugins separate", async () => {
+  renderApp("/services/overview", {}, (fake) => {
+    const origFetch = fake.fetch;
+    fake.fetch = (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (
+        url.pathname.endsWith("/libraries/catalogue-sources") &&
+        (!init?.method || init.method === "GET")
+      ) {
+        return Promise.resolve(
+          Response.json({
+            sources: [
+              {
+                id: "tmdb-movies",
+                name: "TMDB Movies",
+                owner: "Built in",
+                group: "builtin",
+                mediaTypes: ["movie"],
+                health: "ok",
+                enabled: true,
+                libraries: [],
+              },
+              {
+                id: "plugin:fizzwhirl:movies:cloud",
+                name: "FizzWhirl Cloud",
+                owner: "FizzWhirl",
+                group: "plugin",
+                pluginId: "fizzwhirl",
+                kindKey: "movies",
+                kindLabel: "Movies",
+                mediaTypes: ["movies"],
+                health: "ok",
+                enabled: true,
+                itemCount: 40,
+                libraries: [{ id: 11, name: "Fizz Movies" }],
+                service: {
+                  key: "cloud",
+                  role: "catalog",
+                  description: "Stream movies and shorts from FizzWhirl.",
+                  configured: true,
+                  lastSync: new Date(Date.now() - 600_000).toISOString(),
+                },
+              },
+              {
+                id: "plugin:fizzwhirl:shorts",
+                name: "Shorts",
+                owner: "FizzWhirl",
+                group: "plugin",
+                pluginId: "fizzwhirl",
+                kindKey: "shorts",
+                kindLabel: "Shorts",
+                mediaTypes: ["shorts"],
+                health: "ok",
+                enabled: true,
+                itemCount: 12,
+                libraries: [{ id: 12, name: "Fizz Shorts" }],
+              },
+              {
+                id: "plugin:demo:book",
+                name: "Books",
+                owner: "Open Library",
+                group: "plugin",
+                pluginId: "demo",
+                kindKey: "book",
+                mediaTypes: ["book"],
+                health: "ok",
+                enabled: true,
+                libraries: [{ id: 3, name: "Books" }],
+              },
+            ],
+          }),
+        );
+      }
+      return origFetch(input, init);
+    };
+  });
+
+  const catalogues = await screen.findByRole("region", { name: "Catalogues" });
+  const cloudCard = await within(catalogues).findByRole("listitem", { name: "FizzWhirl Cloud" });
+  expect(within(cloudCard).getByText("52 titles")).toBeVisible();
+  expect(within(catalogues).queryByRole("listitem", { name: "FizzWhirl" })).toBeNull();
+  expect(within(catalogues).getByRole("listitem", { name: "Open Library" })).toBeVisible();
+
+  fireEvent.click(within(cloudCard).getByRole("link", { name: "Manage FizzWhirl Cloud" }));
+  expect(await screen.findByRole("heading", { name: "FizzWhirl Cloud" })).toBeVisible();
+  expect(screen.getByText("Stream movies and shorts from FizzWhirl.")).toBeVisible();
+  const section = screen.getByRole("heading", { name: "Catalogue" }).closest("section")!;
+  expect(within(section).getByText("Movies: 40 · Shorts: 12")).toBeVisible();
+  expect(within(section).getByText("Libraries")).toBeVisible();
+  expect(within(section).getByRole("link", { name: "Fizz Movies" })).toBeVisible();
+  expect(within(section).getByRole("link", { name: "Fizz Shorts" })).toBeVisible();
 });

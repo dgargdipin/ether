@@ -1,8 +1,12 @@
 package remotetranscode
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -165,5 +169,22 @@ func TestTerminalInvalidIdentityAndCancellationHaveNoProof(t *testing.T) {
 	}
 	if len(w.records) != 0 {
 		t.Fatal("invalid terminal request mutated ownership")
+	}
+}
+
+func TestAdapterDropsVerifiedRetirement(t *testing.T) {
+	id := Identity{Controller: "controller", Worker: "worker", Session: "session", Generation: 1}
+	a := &Adapter{opts: AdapterOptions{Capacity: 1}, sessions: make(map[Identity]*Session)}
+	s := &Session{adapter: a, id: id, done: make(chan struct{})}
+	a.sessions[id] = s
+	body, err := json.Marshal(status{Identity: id, State: "retired"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.observe(&http.Response{Body: io.NopCloser(bytes.NewReader(body))}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.sessions) != 0 || s.EncoderErr() != nil {
+		t.Fatal("verified retirement retained a capacity slot or lost terminal proof")
 	}
 }

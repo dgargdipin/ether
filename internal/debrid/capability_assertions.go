@@ -15,5 +15,8 @@ var (
 	_ edgePortableLinks              = (*torBox)(nil)
 	_ cdnEdgeApprover                = (*torBox)(nil)
 	_ zipOnlyCheckBlindProvider      = (*torBox)(nil)
+	_ pacedProvider                  = (*torrin)(nil)
+	_ knownTorrentFinder             = (*torrin)(nil)
+	_ backgroundTorrentFinder        = (*torrin)(nil)
 	_ core.CompressedZipMemberSource = (*zipDeflateSource)(nil)
 )

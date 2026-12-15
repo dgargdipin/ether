@@ -39,7 +39,7 @@ func newRespCache(maxEntries int, maxBytes int64) *respCache {
 }
 
 func itemSize(key string, e cacheEntry) int64 {
-	return int64(len(key) + len(e.body) + len(e.etag) + entryOverhead)
+	return int64(len(key) + cap(e.body) + len(e.etag) + entryOverhead)
 }
 
 // get returns the entry (fresh or stale) and marks it recently used.
@@ -59,5 +59,7 @@ func (c *respCache) put(key string, e cacheEntry, now time.Time) {
 func (c *respCache) sweep(now time.Time) {
 	c.lastSweep = now
 	cutoff := now.Add(-staleRetention)
-	c.lru.RemoveFunc(func(_ string, e cacheEntry) bool { return e.expires.Before(cutoff) })
+	c.lru.RemoveFunc(func(_ string, e cacheEntry) bool {
+		return e.expires.Before(cutoff) || (e.etag == "" && !now.Before(e.expires))
+	})
 }

@@ -119,16 +119,17 @@ func (s *Service) Handler() http.Handler {
 					fail(w, 500, "Could not record test")
 					return
 				}
-				status, detail := "sent", ""
-				if err := s.deliver(ctx, c, e); err != nil {
-					status, detail = "failed", err.Error()
+				if id == 0 {
+					fail(w, http.StatusTooManyRequests, "Could not record test")
+					return
 				}
-				if _, err := s.db.ExecContext(ctx, `UPDATE notify_queue SET status=?,error=? WHERE id=?`, status, detail, id); err != nil {
+				result, _, err := s.sendDelivery(ctx, c, deliveryPayload{event: e, ids: []int64{id}})
+				if err != nil {
 					fail(w, 500, "Test finished but its result could not be recorded")
 					return
 				}
-				if status == "failed" {
-					fail(w, http.StatusBadGateway, detail)
+				if result.Status == "failed" {
+					fail(w, http.StatusBadGateway, result.Error)
 					return
 				}
 				reply(w, http.StatusOK, map[string]any{"sent": true, "id": id})
@@ -191,15 +192,4 @@ func (s *Service) Handler() http.Handler {
 		reply(w, 202, map[string]bool{"queued": true})
 	})
 	return m
-}
-
-func (s *Service) recordDelivery(ctx context.Context, c Channel, e Event) (int64, error) {
-	raw, err := json.Marshal(e)
-	if err != nil {
-		return 0, err
-	}
-	var id int64
-	now := s.opts.Now().Unix()
-	err = s.db.QueryRowContext(ctx, `INSERT INTO notify_queue(channel,event,created,due,status,attempted,claimed_by,claimed_at) VALUES(?,?,?,?,'sending',?,?,?) RETURNING id`, c.ID, string(raw), now, now, now, s.opts.NodeID, now).Scan(&id)
-	return id, err
 }

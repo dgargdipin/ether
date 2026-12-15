@@ -9,8 +9,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
-func (s *Server) livePlayQueue(pq playQueue, info frontend.LiveTVSessionInfo) *model.MediaContainer {
-	md := s.liveSessionMetadata(info)
+func (s *Server) livePlayQueue(r *http.Request, pq playQueue, info frontend.LiveTVSessionInfo) *model.MediaContainer {
+	md := s.liveSessionMetadata(r, info)
 	md.PlayQueueItemID = pq.Items[0].ID
 	return &model.MediaContainer{
 		Size: 1, Identifier: model.LibraryIdentifier, Metadata: []model.Metadata{md},
@@ -36,7 +36,7 @@ func (s *Server) writeLivePlayQueue(w http.ResponseWriter, r *http.Request, pq p
 		s.writeErr(w, r, err)
 		return
 	}
-	s.write(w, r, s.livePlayQueue(pq, info))
+	s.write(w, r, s.livePlayQueue(r, pq, info))
 }
 
 // Live channel progress is not watch history for a catalogue movie/episode.

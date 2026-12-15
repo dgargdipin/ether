@@ -173,13 +173,14 @@ Keep `/config` on a disk in this machine. Ether checks the filesystem under
 it at startup, and the error or warning always names the filesystem type and
 the path it found:
 
-| Where `/config` lives | What happens |
-| --- | --- |
-| A local disk: ext4, XFS, Btrfs, ZFS, f2fs, bcachefs, NTFS (`ntfs3`), JFS, ReiserFS, NILFS2, tmpfs or overlay on Linux; NTFS or ReFS on Windows; APFS or HFS+ on macOS; ZFS or UFS on FreeBSD | Fully supported. |
-| A Docker named volume (`-v ether-config:/config`), including on Docker Desktop | Fully supported. The volume is ext4 inside Docker's VM. |
-| Any other local filesystem (exFAT, FAT32, `fuseblk`/ntfs-3g, mergerfs, ecryptfs...) or a **Docker Desktop bind mount** of a folder from your Mac or PC (`virtiofs`, `fakeowner`, `9p`, `grpcfuse`) | Ether tests the folder at startup (file locking, atomic rename, file identity, fsync). If every check passes, it is fully supported. If not, Ether still starts, cleans up its cache in **safe mode**, and the Overview page shows a *Data folder* warning. |
-| A network share (NFS, SMB/CIFS, Ceph, sshfs, rclone...) | With the built-in SQLite database Ether **won't start**: SQLite's locking is not safe over a network. With PostgreSQL it starts with cache cleanup in safe mode. |
-| An Unraid user share (`/mnt/user/...`, `fuse.shfs`) | With SQLite Ether **won't start**, as for network shares. Map the pool or disk path instead (see below). |
+| Where `/config` lives                                                                                                                                                                        | What happens                                                                                                                                                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A local disk: ext4, XFS, Btrfs, ZFS, f2fs, bcachefs, NTFS (`ntfs3`), JFS, ReiserFS, NILFS2, tmpfs or overlay on Linux; NTFS or ReFS on Windows; APFS or HFS+ on macOS; ZFS or UFS on FreeBSD | Fully supported.                                                                                                                                                                               |
+| A Docker named volume (`-v ether-config:/config`), including on Docker Desktop                                                                                                               | Fully supported. The volume is ext4 inside Docker's VM.                                                                                                                                        |
+| A Docker host folder shared from macOS or Windows (`virtiofs`, `9p`, `fakeowner`, `grpcfuse`, `osxfs`), or a FUSE filesystem                                                                 | SQLite uses a rollback journal and turns off memory-mapped access. Ether shows a Problem with a recommendation for moving the data folder. Ether also checks the filesystem for cache cleanup. |
+| Other local filesystems (exFAT, FAT32, ecryptfs...)                                                                                                                                          | Ether tests the folder at startup (file locking, atomic rename, file identity, fsync). If a check fails, Ether still starts and cleans up its cache in **safe mode**.                          |
+| A network share (NFS, SMB/CIFS, Ceph, sshfs, rclone...)                                                                                                                                      | With the built-in SQLite database Ether **won't start**: SQLite's locking is not safe over a network. With PostgreSQL it starts with cache cleanup in safe mode.                               |
+| An Unraid user share (`/mnt/user/...`, `fuse.shfs`)                                                                                                                                          | With SQLite Ether **won't start**, as for network shares. Map the pool or disk path instead (see below).                                                                                       |
 
 Safe mode only changes one thing. Ether can't use file locks on that
 filesystem to prove that a crashed run has stopped using its files, so it
@@ -188,11 +189,15 @@ before cleaning them up. After a normal shutdown nothing is kept. Playback,
 resume and everything else work as usual. To clear the warning, move
 `/config` to one of the fully supported places above.
 
-**On Docker Desktop (Windows and macOS), use a named volume for `/config`**
-rather than a bind mount of a folder on your computer, for example
-`-v ether-config:/config`. Named volumes are faster and always fully
-supported. A bind mount depends on how Docker Desktop shares that folder, and
-it may land in safe mode.
+**On macOS and Windows, use a named Docker volume for `/config`.**
+This applies to Docker Desktop and OrbStack. Use
+`-v ether-config:/config` with Docker, or `ether-config:/config` in Compose
+with `ether-config:` declared under the top-level `volumes:` key. A named
+volume keeps the database inside Docker's Linux VM, where SQLite can use its
+normal storage settings. Host-shared folders can interrupt catalog updates
+even when they pass the cache checks. If you are moving an existing install,
+stop Ether and copy the entire contents of `/config` to the named volume
+before starting the container with the new mount.
 
 **On Unraid, don't map `/config` from a user share (`/mnt/user/...`).** User
 shares are FUSE (`shfs`). Use the pool or disk path instead, for example
@@ -223,8 +228,11 @@ add it yourself: `--group-add "$(stat -c %g /dev/dri/renderD128)"`. The image is
 FFmpeg needs in order to load VAAPI. It also ships Mesa (AMD) and, on
 amd64, Intel's iHD and i965 VAAPI drivers plus Debian's oneVPL Quick Sync
 runtime. That oneVPL package is not the legacy Media SDK runtime older
-Intel GPUs use for Quick Sync. **Playback › Streams & transcoding** shows what the startup
-probe found.
+Intel GPUs (around Gen9, such as UHD 630) use for Quick Sync; on those GPUs
+use **VA-API** (`transcode.hwAccel: "vaapi"`, or leave Hardware acceleration
+on **Automatic**). **Playback › Streams & transcoding** shows what the
+hardware probe found, and saving a Hardware acceleration change or pressing
+**Re-test** re-runs detection without restarting Ether.
 NVENC: use the NVIDIA container toolkit flags shown in
 `docker-compose.example.yml`.
 
@@ -264,6 +272,9 @@ from support bundles.
 | `ETHER_PUBLIC_URL` | The one public address of this instance, for example `https://alice.example.com:443`. Ether publishes only this URL to plex.tv and uses it for its own public links. See below. |
 | `ETHER_PLEX_CLAIM` | A short-lived code from plex.tv/claim. Ether exchanges it at startup if there is no owner and saves the resulting Plex connection. The code itself is never saved. |
 | `ETHER_PUBLISHED_ADDRESSES` | Comma-separated app addresses such as `jellyfin=https://jf.example.com,vela=https://vela.example.com`. Each entry replaces and locks that app’s published-address list. |
+| `ETHER_JELLYFIN_WEB_THEME` | Locks the Jellyfin Web theme. Use `cinematic-doc`, `mochi`, `marquee`, `jellytwin`, `index`, `lounge`, `latenight`, `kids`, `broadcast` or an empty value for the Jellyfin default. |
+| `ETHER_JELLYFIN_CUSTOM_CSS` | Locks the public Jellyfin Web stylesheet. Accepts up to 64 KiB of CSS. An empty value clears the effective custom CSS. |
+| `ETHER_VIEWER_TAGS` | Optional JSON object keyed by existing viewer ID, for example `{"4":{"allowedTags":["family"],"excludedTags":["scary"]}}`. Ether saves the supplied lists on startup. An empty list clears that restriction and an omitted list keeps its saved value. |
 | `ETHER_TRAKT_CLIENT_ID`, `ETHER_TRAKT_CLIENT_SECRET` | Trakt app credentials. Setting either enables Trakt and locks its switch. |
 | `ETHER_SIMKL_CLIENT_ID`, `ETHER_SIMKL_CLIENT_SECRET` | Simkl app credentials. Setting either enables Simkl and locks its switch. |
 | `ETHER_OPENSUBTITLES_API_KEY`, `ETHER_OPENSUBTITLES_USERNAME`, `ETHER_OPENSUBTITLES_PASSWORD` | OpenSubtitles API key and account credentials. |
@@ -272,6 +283,7 @@ from support bundles.
 | `ETHER_INTRODB_API_KEY`, `ETHER_SKIPDB_API_KEY` | Optional API keys for the matching skip-time providers. |
 | `ETHER_PROWLARR_URL`, `ETHER_PROWLARR_API_KEY` | Prowlarr HTTP(S) base URL and API key for discovery and sync. |
 | `ETHER_PORT`, `ETHER_CONSOLE_PORT` | Main server port and dedicated owner-console port. Each takes a port from 1 to 65535. |
+| `ETHER_OWNER_CONTACT` | JSON for General → Contact, for example `{"email":"owner@example.com","note":"Ask me for help signing in."}`. Accepts `email`, `discord`, `whatsapp`, `telegram`, `otherUrl`, `otherLabel`, and `note`. Replaces and locks the whole card; `{}` hides it. These details are public, including before sign-in. |
 | `ETHER_OUTBOUND_PROXY` | HTTP, HTTPS, or SOCKS5 proxy address for Ether's selective outbound routes. May include credentials; use the file variable for mounted secrets. |
 | `ETHER_OUTBOUND_PROXY_FILE` | Path to a file containing one proxy URL, including optional credentials. A direct `ETHER_OUTBOUND_PROXY` value takes precedence. |
 | `ETHER_OUTBOUND_PROXY_ROUTES` | Comma-separated routes controlled by the operator: `indexers`, `stremio`, `livetv`, `debrid`, `usenet`, `metadata`, `extras`, and `plextv`. Unlisted routes stay direct. |
@@ -280,6 +292,7 @@ from support bundles.
 | `ETHER_RELEASE_BLOCKLIST_URLS` | Up to eight Usenet release blocklist URLs separated by commas or newlines. Overrides and locks the console's URL field. |
 | `ETHER_RELEASE_HEALTH_HUB_URL` | Base URL for an optional Usenet release health hub. Overrides and locks the URL field. |
 | `ETHER_USENET_SERVE_ARTICLE_PREFIX` | `true` or `false`. Overrides and locks the Usenet page's early article start setting (`usenet.serveArticlePrefix`). |
+| `ETHER_REAL_DEBRID_SKIP_ADD_NAMES` | Comma- or newline-separated release name fragments (up to 32 entries of 64 characters) that skip Real-Debrid adds (`debrid.realDebridSkipAddNames`). Overrides and locks the console field. |
 | `ETHER_RELEASE_HEALTH_DEFAULTS` | Comma-separated release-health switches to enable before the owner sets a preference. Accepts `lookup`, `report`, and `playEvents`. |
 
 ### Default AI provider
@@ -801,6 +814,30 @@ this node** or on that node's *General* page (`server.clusterWeight` in its `con
 gets twice the share of a node at the default of `1`. Weights are listed on
 the Cluster page.
 
+### Using PostgreSQL on one machine
+
+In **Maintenance › Database**, check the current database and choose **Move to
+PostgreSQL** to move a SQLite installation. Provide an empty database on
+PostgreSQL 14 or later and test the connection. Once playback is idle, Ether
+makes a backup, stops background work, copies and checks the data, and
+restarts on PostgreSQL. It keeps the original SQLite file and the backup. If
+the move fails before Ether is ready, Ether resumes on SQLite and shows where
+the move stopped. Use a fresh empty destination if the failed attempt already
+prepared its schema.
+
+Deployments can use `ETHER_DATABASE_URL` to open PostgreSQL directly and
+`ETHER_DATABASE_MODE=standalone` to run without cluster membership. Set
+`ETHER_DATABASE_MODE=cluster` to select clustering explicitly. Existing
+PostgreSQL installations without a mode keep their cluster behavior. The
+Database tab shows the effective environment URL with the password masked.
+For a standalone PostgreSQL server whose mode is managed in the console,
+**Cluster › Add node** uses the existing database and restarts so you can
+create a join token.
+
+To return to SQLite with current data, take a fresh backup and restore it
+onto a separate Ether installation using SQLite. Check the restored data
+before redirecting clients.
+
 ### Backups
 
 Scheduled backups run on whichever node leads and are saved on that node.
@@ -855,7 +892,7 @@ Ether listens as soon as its data directory is locked, before it opens the
 database. Until it is ready, `/ether/` shows what it is doing (waiting for
 PostgreSQL, updating the database step by step, restoring a backup) and
 `/ether/api/startup-status` reports the same as read-only JSON without
-credentials; every other request, the Plex API included, gets `503` with
+credentials, error text or the database's address; every other request, the Plex API included, gets `503` with
 `Retry-After`, and GDM discovery and plex.tv publishing wait. A start that
 fails (for example a damaged database or a database that refuses the
 connection) stays on that page with what to do and retries by itself; the
@@ -873,8 +910,8 @@ restore. Sign in as the owner first, with:
   the data directory and to its log while it cannot start. It works once,
   and not through a reverse proxy.
 
-Sign-ins are rate limited and only open the restore actions on that page,
-for 15 minutes. Before setup is finished, the local network needs none.
+Sign-ins are rate limited and only open the restore actions and the
+error behind the failure on that page, for 15 minutes. Before setup is finished, the local network needs none.
 The recovery code also reaches whatever collects Ether's log: the system
 journal under systemd, `docker logs` in a container. Treat those as being as
 private as the data directory.
@@ -1058,6 +1095,7 @@ chose.
 | `Login rejected. Check the username and password.` (NNTP `481` / `502`) | The Usenet provider rejected the credentials or account state. Verify the username and password in **Sources › Usenet** and confirm the subscription is active. |
 | `Password must be at least 12 characters.` | Local owner and viewer passwords set in setup, **Sign-in methods**, **Viewers**, or the API must be at least 12 characters long. Existing shorter passwords continue to work until changed. |
 | Plex Web shows an ASS subtitle track as converted, but no subtitle is drawn (Linux) | libass found no font to burn the cues with. Install `fontconfig` and a font package (`fonts-dejavu-core` on Debian/Ubuntu, `dejavu-sans-fonts` on Fedora/RHEL). The Docker image and the .deb/.rpm packages include them. |
+| `Error initializing an internal MFX session: unsupported (-9)` / `Quick Sync is not supported on this Intel graphics generation in this build` | Older Intel graphics (around Gen9, such as UHD 630) require the legacy Media SDK runtime for Quick Sync, whereas the Debian 13 Docker image ships oneVPL. Set **Playback › Streams & transcoding › Hardware acceleration** to **VA-API (Linux)** (`transcode.hwAccel: "vaapi"`) — or **Automatic**, which falls back to VA-API on the same GPU — and save changes (no restart required). |
 | `this FFmpeg cannot tone-map` | The stream is HDR and the client requested SDR, but the installed `ffmpeg` lacks `zscale` (`libzimg`), `libplacebo`, and hardware/OpenCL tone-mapping filters. Use Ether's packaged installer/container image or install an `ffmpeg` build with `libzimg`. |
 | `credential key is missing or does not match` | `.credentials-key` in the data directory was deleted or belongs to a different server, while `config.json` or `ether.db` still contains sealed secrets. Restore the matching `.credentials-key` from backup, or join a cluster node with a fresh join token. |
 | `503 Service Unavailable` / `/ether/` shows the startup recovery page | Ether is still migrating/restoring, or database startup failed. Open `/ether/` directly on the host to view the exact startup error, unlock recovery with the owner password or `recovery-code.txt`, and restore a snapshot. |

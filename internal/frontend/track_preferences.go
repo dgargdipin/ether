@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 )
 
@@ -39,4 +40,18 @@ type TrackPreferencePatch struct {
 	MaxBitrateKbps                    *int
 	MaxHeight                         *int
 	PreferredQuality                  *string
+}
+
+// TrackPreferenceEdit carries the fields supplied by one client write.
+// The preservation flags keep richer rules when a legacy client echoes them.
+type TrackPreferenceEdit struct {
+	Patch             TrackPreferencePatch
+	PreserveLanguages bool
+	PreserveMode      bool
+	PreserveQuality   bool
+	ClearField        string
+}
+
+type TransactionalTrackPreferences interface {
+	PrepareTrackEdit(context.Context, *Viewer, string, string, TrackPreferenceEdit) (func(*sql.Tx) (afterCommit func(), err error), error)
 }

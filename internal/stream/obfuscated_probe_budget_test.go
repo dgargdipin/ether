@@ -89,7 +89,8 @@ func TestObfuscatedSetShortOfVolumesIsNotMissing(t *testing.T) {
 func TestObfuscatedSetWithMissingHeadStaysMissing(t *testing.T) {
 	f := newFakeFetcher()
 	_, _, doc := obfuscatedRARPost(t, f, 53, 20)
-	f.setMissing(postID(obfName(10+7), 1))
+	missingID := postID(obfName(10+7), 1)
+	f.setMissing(missingID)
 	e := newTestEngine(t, f, nil, Options{})
 	ok, err := e.CheckRelease(context.Background(), "missing", doc)
 	if ok || !errors.Is(err, ErrIncomplete) || !errors.Is(err, core.ErrArticleMissing) || errors.Is(err, errUnidentifiedVolumes) {
@@ -97,5 +98,8 @@ func TestObfuscatedSetWithMissingHeadStaysMissing(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "opaque posted file head was also missing") {
 		t.Fatalf("Check error %q does not report the missing head separately", err)
+	}
+	if n := f.calls(missingID); n != 1 {
+		t.Fatalf("missing head fetched %d times; want one", n)
 	}
 }

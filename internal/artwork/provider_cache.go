@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
 // IsImmutableURL reports whether rawURL addresses an immutable TMDB image path.
@@ -45,6 +47,22 @@ var (
 		HonourNoStore: false,
 	}
 )
+
+func (im *Images) urlCachePolicy() cachePolicy {
+	if im.vault != nil {
+		return cachePolicy{Floor: 30 * 24 * time.Hour, Default: 30 * 24 * time.Hour, Ceiling: 30 * 24 * time.Hour}
+	}
+	return thirdPartyURLPolicy
+}
+
+func (im *Images) posterCachePolicy() cachePolicy {
+	if im.vault != nil {
+		policy := im.urlCachePolicy()
+		policy.HonourNoStore = true
+		return policy
+	}
+	return providerCachePolicy
+}
 
 func setConditionalHeaders(req *http.Request, etag, lastModified string) {
 	if etag != "" {
@@ -118,25 +136,10 @@ func parseCacheHeaders(h http.Header, status int, prevETag, prevLastMod, prevCC 
 	return etag, lastMod, cc, expires, noStore
 }
 
-func parseRetryAfter(h http.Header, now time.Time, ceiling time.Duration) (time.Time, bool) {
-	v := strings.TrimSpace(h.Get("Retry-After"))
-	if v == "" {
-		return time.Time{}, false
-	}
-	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
-		if secs <= 0 {
-			return time.Time{}, false
-		}
-		maxSecs := int64(ceiling / time.Second)
-		return now.Add(time.Duration(min(secs, maxSecs)) * time.Second), true
-	}
-	if t, err := http.ParseTime(v); err == nil && t.After(now) {
-		if t.Sub(now) > ceiling {
-			t = now.Add(ceiling)
-		}
-		return t, true
-	}
-	return time.Time{}, false
+func parseRetryAfter(h http.Header, now time.Time, ceiling time.Duration) time.Duration {
+	// A zero hint uses the caller's fallback, just like an absent hint.
+	delay, _ := retryafter.Parse(h.Get("Retry-After"), now, ceiling)
+	return delay
 }
 
 // Originals have a stable key across client widths. Stale provider art
@@ -174,7 +177,16 @@ func (im *Images) readProviderOriginal(key string) *memImage {
 		return nil
 	}
 	var img providerImage
-	if json.Unmarshal(data, &img) != nil || len(img.Data) == 0 {
+	if framed, ok := bytes.CutPrefix(data, []byte(diskMetaMagic)); ok {
+		header, body, found := bytes.Cut(framed, []byte{'\n'})
+		if !found || json.Unmarshal(header, &img) != nil {
+			return nil
+		}
+		img.Data = body
+	} else if json.Unmarshal(data, &img) != nil {
+		return nil
+	}
+	if len(img.Data) == 0 {
 		return nil
 	}
 	return providerMemoryEntry(key, &img)
@@ -187,10 +199,14 @@ func providerMemoryEntry(key string, img *providerImage) *memImage {
 
 func (im *Images) providerOriginal(ctx context.Context, raw string, generation uint64) (*providerImage, error) {
 	key := providerCacheKey(raw, generation)
+	if im.vault != nil {
+		key = providerCacheKey(raw, 0)
+		defer im.recordVaultUse(ctx, key)
+	}
 	entry := im.readProviderOriginal(key)
 	if entry != nil {
 		img := entry.provider
-		if !im.now().Before(img.Expires) {
+		if !im.now().Before(img.Expires) && !im.cachedArtworkOnly(ctx) {
 			im.startProviderRefresh(key, raw)
 		} else {
 			im.mu.Lock()
@@ -202,6 +218,9 @@ func (im *Images) providerOriginal(ctx context.Context, raw string, generation u
 		return img, nil
 	}
 
+	if im.cachedArtworkOnly(ctx) {
+		return nil, ErrNotFound
+	}
 	entry, err := im.loadProviderOriginal(ctx, key, raw, false)
 	if err != nil {
 		return nil, err
@@ -255,19 +274,29 @@ func (im *Images) loadProviderOriginal(ctx context.Context, key, raw string, ref
 		}
 		result := providerMemoryEntry(key, img)
 		if img.NoStore {
-			if im.o.Dir != "" {
+			if im.vault != nil {
+				im.removeVaultEntry(key)
+			} else if im.o.Dir != "" {
 				im.removeDisk(im.diskPath(key))
 			}
 			im.mu.Lock()
 			im.items.Remove(key)
 			im.mu.Unlock()
 		} else {
-			if im.o.Dir != "" {
-				data, err := json.Marshal(img)
+			if im.o.Dir != "" || im.vault != nil {
+				disk := *img
+				if im.vault != nil {
+					disk.Data = nil
+				}
+				data, err := json.Marshal(disk)
 				if err != nil {
 					return nil, err
 				}
-				im.writeDisk(key, data)
+				if im.vault != nil {
+					im.writeVaultEntry(ctx, key, frameArtwork(data, img.Data), sniff(img.Data))
+				} else {
+					im.writeDisk(key, data)
+				}
 			}
 			im.mu.Lock()
 			im.addLocked(result)
@@ -344,8 +373,8 @@ func (im *Images) fetchProviderOriginal(ctx context.Context, raw string, old *pr
 	}
 	defer resp.Body.Close()
 	now := im.now()
-	if until, ok := parseRetryAfter(resp.Header, now, hostMaxBackoff); ok || resp.StatusCode == http.StatusTooManyRequests {
-		im.recordHostBackoff(backoffKey, until, ok, now)
+	if delay := parseRetryAfter(resp.Header, now, hostMaxBackoff); delay > 0 || resp.StatusCode == http.StatusTooManyRequests {
+		im.hostBackoff.Pause(backoffKey, now, delay)
 	}
 	img := &providerImage{}
 	if resp.StatusCode == http.StatusNotModified && old != nil {
@@ -367,7 +396,7 @@ func (im *Images) fetchProviderOriginal(ctx context.Context, raw string, old *pr
 		return nil, errProvider
 	}
 	img.ETag, img.LastModified, img.CacheControl, img.Expires, img.NoStore = parseCacheHeaders(
-		resp.Header, resp.StatusCode, img.ETag, img.LastModified, img.CacheControl, im.now(), providerCachePolicy,
+		resp.Header, resp.StatusCode, img.ETag, img.LastModified, img.CacheControl, im.now(), im.posterCachePolicy(),
 	)
 	return img, nil
 }

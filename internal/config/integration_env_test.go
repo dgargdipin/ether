@@ -153,3 +153,31 @@ func TestPlexLANViewerEnvironmentOverride(t *testing.T) {
 		t.Fatalf("invalid environment ID was accepted: %v", err)
 	}
 }
+
+func TestJellyfinWebEnvironmentPreservesSavedLook(t *testing.T) {
+	t.Setenv("ETHER_JELLYFIN_WEB_THEME", "mochi")
+	t.Setenv("ETHER_JELLYFIN_CUSTOM_CSS", "")
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := Config{Frontends: map[string]Frontend{"jellyfin": {
+		Enabled:  true,
+		Settings: map[string]any{"webTheme": "index", "customCss": "body {}"},
+	}}}
+	effective := store.effectiveConfig(raw).Frontends["jellyfin"].Settings
+	if effective["webTheme"] != "mochi" || effective["customCss"] != "" {
+		t.Fatalf("missing effective Jellyfin overrides: %v", effective)
+	}
+	next, err := store.prepareUpdate(raw, func(c *Config) error {
+		c.Frontends["jellyfin"].Settings["discovery"] = true
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := next.Frontends["jellyfin"].Settings
+	if saved["webTheme"] != "index" || saved["customCss"] != "body {}" || saved["discovery"] != true {
+		t.Fatalf("wrong saved settings: %v", saved)
+	}
+}

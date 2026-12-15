@@ -76,3 +76,24 @@ the library requested width 600. Repeating all sizes and reconstructing the
 image store against the same disk directory added no requests. Before: six
 upstream requests, 9.062 s cold. After: two requests, 3.044 s cold. This measures
 the artwork-fetch replay, not end-to-end client rendering or a live XRDB account.
+
+## Artwork pack storage
+
+Artwork lives in node-local packs under `<data>/artwork/vault`. Ether's
+database records each pack offset under its node ID, so members sharing a
+PostgreSQL database do not read offsets for a different node's filesystem.
+The NZB vault replicates records with explicit copy and holder tracking. The
+segment cache's NAS mode uses a shared pool and coordinated reclamation.
+Artwork uses neither mechanism. Its bytes can be fetched by the node that
+actually needs them, and kept images remain on the node that stored them.
+
+The Cache page changes the node's artwork budget. Automatic mode uses ten
+percent of available data-disk space, with a 1 GiB baseline, a 10 GiB cap,
+and the same free-space reserve as the media cache. A fixed budget is also
+subject to that reserve. `ETHER_ARTWORK_BUDGET_BYTES` locks the setting in
+the console. Set it to `0` for automatic sizing, or specify a size in bytes.
+
+On upgrade, the importer moves existing image files into packs in the
+background. Legacy filenames contain hashes of the original request keys.
+The vault preserves those hashes and adopts the largest imported TMDB
+rendition as the master when its source path is next requested.

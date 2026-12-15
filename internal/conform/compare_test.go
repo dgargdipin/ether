@@ -238,7 +238,18 @@ func TestRedactKeepsJSONValid(t *testing.T) {
 	if !strings.Contains(out, `"multiuser":true`) {
 		t.Fatalf("multiuser must not be redacted: %s", out)
 	}
-	if _, err := decodeJSON([]byte(out)); err != nil {
+	if _, err := DecodeJSON([]byte(out)); err != nil {
 		t.Fatalf("redaction broke JSON: %v (%s)", err, out)
+	}
+}
+
+func TestEndpointSummaryCountsOnlyBlockingPaths(t *testing.T) {
+	report := Report{Differences: []Difference{
+		{Endpoint: "/list", Path: "$/Optional", Kind: KindMissing},
+		{Endpoint: "/list", Path: "$/Required", Kind: KindType, Blocking: true},
+	}}
+	summary := Summarize(report)[0]
+	if summary.Blocking() != 1 || len(summary.Missing) != 1 {
+		t.Fatalf("summary = %+v", summary)
 	}
 }

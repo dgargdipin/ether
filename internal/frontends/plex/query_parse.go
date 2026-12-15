@@ -193,11 +193,10 @@ func parseQueryTree(rawQuery string, typ int, titles map[string]string) parsedQu
 			top.pending = true
 		case queryParamIgnored(key) && (titles == nil || (key != "checkFiles" && key != "asyncCheckFiles")):
 		default:
-			field := strings.TrimRight(key, "!<>=")
+			field, op, val := decodeFilterKeyOp(key, val)
 			if field == "" {
 				continue
 			}
-			op := key[len(field):] + "="
 			name := stripFieldTypePrefix(field)
 			if titles != nil && !queryFieldKnown(name, op, titles) {
 				q.Error = append(q.Error, queryError{Type: "field", Value: key})
@@ -214,6 +213,9 @@ func parseQueryTree(rawQuery string, typ int, titles map[string]string) parsedQu
 			}
 			if q.Type == 3 {
 				title = ""
+			}
+			if op == "<<" || op == ">>" {
+				op += "="
 			}
 			v := val
 			appendQueryRule(top, queryRule{Type: scope, Field: field, Operator: op, FieldTitle: &title, Value: &v})
@@ -289,7 +291,7 @@ func queryParamIgnored(key string) bool {
 		return true
 	}
 	switch key {
-	case "limit", "group", "checkFiles", "asyncCheckFiles", "skipRefresh", "asyncRefreshLocalMediaAgent", "asyncRefreshAnalysis", "X-Plex-Container-Start", "X-Plex-Container-Size":
+	case "limit", "group", "sourceType", "checkFiles", "asyncCheckFiles", "skipRefresh", "asyncRefreshLocalMediaAgent", "asyncRefreshAnalysis", "X-Plex-Container-Start", "X-Plex-Container-Size":
 		return true
 	}
 	return false

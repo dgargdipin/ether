@@ -247,6 +247,14 @@ func TestActionSlotContract(t *testing.T) {
 	if err := m.Validate(); !hasField(err, "ether.contributes.slots[0].route") {
 		t.Fatalf("expected route error, got %v", err)
 	}
+	m.Ether.Contributes.Slots[0] = SlotMeta{Slot: "title.detail", Key: "notes", Label: "Notes", Route: "/ether/detail/notes"}
+	if err := m.Validate(); !hasField(err, "ether.capabilities") {
+		t.Fatalf("expected ui capability error for title.detail, got %v", err)
+	}
+	m.Ether.Capabilities = []Capability{CapUI}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("valid title.detail slot rejected: %v", err)
+	}
 }
 
 func TestFlowsManifestValidationAndPermissions(t *testing.T) {

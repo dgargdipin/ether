@@ -13,18 +13,18 @@ import (
 
 // nodeFacts are the few settings a start needs before (or without) opening
 // them properly: where to listen, whether setup is finished, whether this
-// node shares a PostgreSQL database, and who owns it. They are read from
+// node uses PostgreSQL, and who owns it. They are read from
 // config.json as plain JSON, so sealed credentials (and a missing
 // credential key) do not matter. A config.json that exists but cannot be
-// read fails closed: setup counts as finished, the node counts as clustered
-// (no restore of a shared database from here), and the port is bound to
+// read fails closed: setup counts as finished, the node counts as using PostgreSQL
+// (no in-place restore from here), and the port is bound to
 // loopback only.
 type nodeFacts struct {
 	// Readable is false when config.json exists but is not valid JSON.
 	Readable      bool
 	SetupComplete bool
 	Server        config.Server
-	// Postgres is set for a node of a cluster (or when that is unknown).
+	// Postgres is set for both PostgreSQL modes, or when the engine is unknown.
 	Postgres         bool
 	OwnerPlexID      int64
 	ClientIdentifier string

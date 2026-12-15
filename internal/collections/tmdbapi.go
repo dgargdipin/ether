@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -183,8 +184,62 @@ func (a *tmdbAPI) toTitle(ctx context.Context, it tmdbItem, kind string) (core.T
 	return t, true
 }
 
-// discover pages /discover/{movie|tv} until want titles or maxPages.
+// discover intersects all-network queries using one network per request.
+// The TV endpoint documents a single network ID, so a list is not proof
+// that each returned title belongs to every network.
 func (a *tmdbAPI) discover(ctx context.Context, kind string, params url.Values, want, maxPages int) ([]core.Title, int, error) {
+	networks := params.Get("with_networks")
+	if kind != "tv" || !strings.Contains(networks, ",") || strings.Contains(networks, "|") {
+		return a.discoverPages(ctx, kind, params, want, maxPages)
+	}
+
+	q := make(url.Values, len(params))
+	for key, values := range params {
+		q[key] = values
+	}
+	var matches []core.Title
+	var partial error
+	complete := true
+	total := 0
+	seen := map[string]bool{}
+	for network := range strings.SplitSeq(networks, ",") {
+		network = strings.TrimSpace(network)
+		if seen[network] {
+			continue
+		}
+		seen[network] = true
+		q.Set("with_networks", network)
+		items, count, err := a.discoverPages(ctx, kind, q, want, maxPages)
+		if err != nil {
+			var unavailable *partialListError
+			if !errors.As(err, &unavailable) {
+				return nil, 0, err
+			}
+			partial = err
+		}
+		complete = complete && err == nil && len(items) >= count
+		if len(seen) == 1 {
+			matches, total = items, count
+		} else {
+			keys := make(map[core.RatingKey]bool, len(items))
+			for _, item := range items {
+				keys[item.Key] = true
+			}
+			matches = slices.DeleteFunc(matches, func(item core.Title) bool { return !keys[item.Key] })
+			total = min(total, count)
+		}
+		if count == 0 && err == nil {
+			return nil, 0, nil
+		}
+	}
+	if complete {
+		total = len(matches)
+	}
+	return matches, total, partial
+}
+
+// discoverPages pages /discover/{movie|tv} until want titles or maxPages.
+func (a *tmdbAPI) discoverPages(ctx context.Context, kind string, params url.Values, want, maxPages int) ([]core.Title, int, error) {
 	if maxPages <= 0 {
 		maxPages = 5
 	}
@@ -232,6 +287,8 @@ func (a *tmdbAPI) personCredits(ctx context.Context, id int64, role string) ([]c
 	switch role {
 	case "cast":
 		items = res.Cast
+	case "any":
+		items = append(res.Cast, res.Crew...)
 	case "director", "writer", "crew":
 		for _, c := range res.Crew {
 			job := strings.ToLower(c.Job)

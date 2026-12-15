@@ -14,9 +14,13 @@ import (
 const PublishedAddressesEnv = "ETHER_PUBLISHED_ADDRESSES"
 const PlexLANViewerEnv = "ETHER_PLEX_LAN_VIEWER_ID"
 const PlexClaimEnv = "ETHER_PLEX_CLAIM"
+const OwnerContactEnv = "ETHER_OWNER_CONTACT"
 
 // UsenetServeArticlePrefixEnv fixes usenet.serveArticlePrefix (true or false).
 const UsenetServeArticlePrefixEnv = "ETHER_USENET_SERVE_ARTICLE_PREFIX"
+
+// RealDebridSkipAddNamesEnv fixes debrid.realDebridSkipAddNames (comma- or newline-separated entries).
+const RealDebridSkipAddNamesEnv = "ETHER_REAL_DEBRID_SKIP_ADD_NAMES"
 
 var integrationEnvironment = map[string]string{
 	"trakt.clientId":         "ETHER_TRAKT_CLIENT_ID",
@@ -44,6 +48,29 @@ func IntegrationEnvironmentSet(path string) bool {
 
 func integrationEnvironmentLocks() (map[string]settingLock, error) {
 	locks := make(map[string]settingLock)
+	if raw := strings.TrimSpace(os.Getenv("ETHER_SIGN_IN_PROVIDERS")); raw != "" {
+		var providers []SignInProvider
+		if err := json.Unmarshal([]byte(raw), &providers); err != nil {
+			return nil, fmt.Errorf("ETHER_SIGN_IN_PROVIDERS: expected a list of providers")
+		}
+		if err := ValidateSignInProviders(providers); err != nil {
+			return nil, fmt.Errorf("ETHER_SIGN_IN_PROVIDERS: %w", err)
+		}
+		lock, err := compileSettingLock("signInProviders", json.RawMessage(raw))
+		if err != nil {
+			return nil, err
+		}
+		lock.environment = "ETHER_SIGN_IN_PROVIDERS"
+		locks[lock.path] = lock
+	}
+	if raw := strings.TrimSpace(os.Getenv(OwnerContactEnv)); raw != "" {
+		lock, err := compileSettingLock("server.contact", json.RawMessage(raw))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", OwnerContactEnv, err)
+		}
+		lock.environment = OwnerContactEnv
+		locks[lock.path] = lock
+	}
 	add := func(path, variable string, value any) error {
 		raw, _ := json.Marshal(value)
 		lock, err := compileSettingLock(path, raw)
@@ -91,8 +118,27 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, err
 		}
 	}
-	const seekPreviews = "ETHER_SEEK_PREVIEWS"
-	if raw := strings.ToLower(strings.TrimSpace(os.Getenv(seekPreviews))); raw != "" {
+	const mediaDelivery = "ETHER_MEDIA_DELIVERY"
+	if mode := strings.ToLower(strings.TrimSpace(os.Getenv(mediaDelivery))); mode != "" {
+		switch mode {
+		case DeliveryRelay, DeliveryAuto, DeliveryRedirect:
+		default:
+			return nil, fmt.Errorf("%s: expected relay, auto, or redirect", mediaDelivery)
+		}
+		if err := add("server.mediaDelivery", mediaDelivery, mode); err != nil {
+			return nil, err
+		}
+	}
+	for _, setting := range []struct{ path, variable string }{
+		{"transcode.seekPreviews", "ETHER_SEEK_PREVIEWS"},
+		{"resolver.oneVersionPerResolution", "ETHER_ONE_VERSION_PER_RESOLUTION"},
+		{"usenet.stagedHealth", "ETHER_USENET_STAGED_HEALTH"},
+		{"plex.showUnwatchedEpisodeCounts", "ETHER_PLEX_SHOW_UNWATCHED_EPISODE_COUNTS"},
+	} {
+		raw := strings.ToLower(strings.TrimSpace(os.Getenv(setting.variable)))
+		if raw == "" {
+			continue
+		}
 		enabled, err := strconv.ParseBool(raw)
 		switch raw {
 		case "on":
@@ -101,9 +147,9 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			enabled, err = false, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: expected true or false", seekPreviews)
+			return nil, fmt.Errorf("%s: expected true or false", setting.variable)
 		}
-		if err := add("transcode.seekPreviews", seekPreviews, enabled); err != nil {
+		if err := add(setting.path, setting.variable, enabled); err != nil {
 			return nil, err
 		}
 	}
@@ -119,6 +165,71 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, fmt.Errorf("%s: expected true or false", UsenetServeArticlePrefixEnv)
 		}
 		if err := add("usenet.serveArticlePrefix", UsenetServeArticlePrefixEnv, on); err != nil {
+			return nil, err
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(RealDebridSkipAddNamesEnv)); raw != "" {
+		var entries []string
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' }) {
+			if entry := strings.TrimSpace(part); entry != "" {
+				entries = append(entries, entry)
+			}
+		}
+		if len(entries) == 0 {
+			return nil, fmt.Errorf("%s: entries must not be empty", RealDebridSkipAddNamesEnv)
+		}
+		if err := add("debrid.realDebridSkipAddNames", RealDebridSkipAddNamesEnv, entries); err != nil {
+			return nil, err
+		}
+	}
+	for _, setting := range []struct{ path, variable string }{
+		{"personalize.microReasons", "ETHER_PERSONALIZE_MICRO_REASONS"},
+		{"personalize.sessionIntent", "ETHER_PERSONALIZE_SESSION_INTENT"},
+	} {
+		raw := strings.TrimSpace(os.Getenv(setting.variable))
+		if raw == "" {
+			continue
+		}
+		on, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: expected true or false", setting.variable)
+		}
+		if err := add(setting.path, setting.variable, on); err != nil {
+			return nil, err
+		}
+	}
+	const clockFormatEnv = "ETHER_PERSONALIZE_CLOCK_FORMAT"
+	if raw, set := os.LookupEnv(clockFormatEnv); set {
+		format := strings.TrimSpace(raw)
+		switch format {
+		case "", "12h", "24h":
+		default:
+			return nil, fmt.Errorf("%s: expected 12h, 24h, or an empty value to use the language", clockFormatEnv)
+		}
+		if err := add("personalize.clockFormat", clockFormatEnv, format); err != nil {
+			return nil, err
+		}
+	}
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv(TelemetryEnabledEnv))); raw != "" {
+		on, err := strconv.ParseBool(raw)
+		switch raw {
+		case "on":
+			on, err = true, nil
+		case "off":
+			on, err = false, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: expected true or false", TelemetryEnabledEnv)
+		}
+		if err := add("telemetry.enabled", TelemetryEnabledEnv, on); err != nil {
+			return nil, err
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(TelemetryEndpointEnv)); raw != "" {
+		if !TelemetryEndpointValid(raw) {
+			return nil, fmt.Errorf("%s: expected an http(s) URL without credentials", TelemetryEndpointEnv)
+		}
+		if err := add("telemetry.endpoint", TelemetryEndpointEnv, raw); err != nil {
 			return nil, err
 		}
 	}
@@ -143,6 +254,17 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 					return nil, err
 				}
 				break
+			}
+		}
+	}
+
+	for field, variable := range map[string]string{
+		"webTheme":  "ETHER_JELLYFIN_WEB_THEME",
+		"customCss": "ETHER_JELLYFIN_CUSTOM_CSS",
+	} {
+		if value, ok := os.LookupEnv(variable); ok {
+			if err := add("frontends.jellyfin.settings."+field, variable, value); err != nil {
+				return nil, err
 			}
 		}
 	}

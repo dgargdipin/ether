@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/langtag"
+	"github.com/braedonsaunders/ether/internal/lru"
 )
 
 // Aligner implements core.TimelineAligner: it maps a moment in one release
@@ -35,16 +36,17 @@ type Aligner struct {
 	s *Service
 
 	mu       sync.Mutex
-	cache    map[string]*Piecewise
-	negative map[string]time.Time
+	cache    *lru.Cache[string, *Piecewise]
+	negative *lru.Cache[string, time.Time]
 	flights  flight.Group[string, *Piecewise]
 }
 
 var _ core.TimelineAligner = (*Aligner)(nil)
 
 const (
-	alignNegativeTTL = time.Hour
-	alignFastWindow  = 2 * time.Second
+	alignNegativeTTL  = time.Hour
+	alignCacheEntries = 1024
+	alignFastWindow   = 2 * time.Second
 )
 
 // TimelineAligner returns the service's (single) core.TimelineAligner.
@@ -56,8 +58,8 @@ func (s *Service) TimelineAligner() *Aligner {
 	s.alignOnce.Do(func() {
 		s.aligner = &Aligner{
 			s:        s,
-			cache:    map[string]*Piecewise{},
-			negative: map[string]time.Time{},
+			cache:    lru.New(lru.Options[string, *Piecewise]{MaxEntries: alignCacheEntries}),
+			negative: lru.New(lru.Options[string, time.Time]{MaxEntries: alignCacheEntries}),
 		}
 	})
 	return s.aligner
@@ -127,8 +129,12 @@ func (a *Aligner) Prewarm(req core.AlignRequest) {
 func (a *Aligner) negRecent(key string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	at, ok := a.negative[key]
-	return ok && a.s.now().Sub(at) < alignNegativeTTL
+	at, ok := a.negative.Get(key)
+	if ok && a.s.now().Sub(at) >= alignNegativeTTL {
+		a.negative.Remove(key)
+		return false
+	}
+	return ok
 }
 
 func (a *Aligner) diskPath(key string) string {
@@ -142,7 +148,7 @@ func (a *Aligner) diskPath(key string) string {
 // read, fast enough for the failover deadline).
 func (a *Aligner) lookup(key string) (*Piecewise, bool) {
 	a.mu.Lock()
-	pw, ok := a.cache[key]
+	pw, ok := a.cache.Get(key)
 	a.mu.Unlock()
 	if ok {
 		return pw, true
@@ -152,7 +158,7 @@ func (a *Aligner) lookup(key string) (*Piecewise, bool) {
 			var stored Piecewise
 			if json.Unmarshal(raw, &stored) == nil && len(stored.Segments) > 0 {
 				a.mu.Lock()
-				a.cache[key] = &stored
+				a.cache.Add(key, &stored)
 				a.mu.Unlock()
 				return &stored, true
 			}
@@ -163,8 +169,8 @@ func (a *Aligner) lookup(key string) (*Piecewise, bool) {
 
 func (a *Aligner) store(key string, pw *Piecewise) {
 	a.mu.Lock()
-	a.cache[key] = pw
-	delete(a.negative, key)
+	a.cache.Add(key, pw)
+	a.negative.Remove(key)
 	a.mu.Unlock()
 	if p := a.diskPath(key); p != "" {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err == nil {
@@ -188,7 +194,7 @@ func (a *Aligner) build(ctx context.Context, key string, req core.AlignRequest) 
 				return nil, err // a cancelled build is not a negative result
 			}
 			a.mu.Lock()
-			a.negative[key] = a.s.now()
+			a.negative.Add(key, a.s.now())
 			a.mu.Unlock()
 			return nil, nil
 		}

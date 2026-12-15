@@ -14,6 +14,7 @@ import { usableAddresses } from "../pages/apps/reachability";
 
 const apiFetch = vi.fn();
 const apiBlob = vi.fn();
+const consoleImage = vi.fn();
 let environmentLocks: Record<string, string> | undefined;
 vi.mock("../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/api")>();
@@ -21,6 +22,7 @@ vi.mock("../lib/api", async (importOriginal) => {
     ...actual,
     apiFetch: (...args: unknown[]) => apiFetch(...args),
     apiBlob: (...args: unknown[]) => apiBlob(...args),
+    consoleImage: (...args: unknown[]) => consoleImage(...args),
     api: { ...actual.api, viewers: async () => (await apiFetch("/viewers")).viewers },
   };
 });
@@ -161,6 +163,8 @@ describe("Apps connection hub", () => {
     setToken("");
     environmentLocks = undefined;
     apiFetch.mockReset();
+    consoleImage.mockReset();
+    consoleImage.mockRejectedValue(new Error("Image unavailable"));
     apiBlob.mockReset();
     apiBlob.mockRejectedValue(new Error("QR unavailable"));
   });
@@ -237,18 +241,18 @@ describe("Apps connection hub", () => {
     expect(proto.container.querySelector("img")?.getAttribute("src")).toMatch(/opensubsonic/);
   });
 
-  it("loads /ether/api plugin adapter icons through apiBlob when an owner token is active", async () => {
+  it("loads /ether/api plugin adapter icons through consoleImage when an owner token is active", async () => {
     setToken("owner-session-token");
     const icon = "/ether/api/plugins/ether.music/icon?adapter=subsonic&v=1.4.0-1";
     const createdUrl = "blob:http://localhost/subsonic-icon";
     const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue(createdUrl);
     const revokeObjectURL = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
 
-    let resolveBlob!: (b: Blob) => void;
-    apiBlob.mockImplementationOnce(
+    let resolveImage!: (b: Response) => void;
+    consoleImage.mockImplementationOnce(
       () =>
-        new Promise<Blob>((resolve) => {
-          resolveBlob = resolve;
+        new Promise<Response>((resolve) => {
+          resolveImage = resolve;
         }),
     );
 
@@ -258,9 +262,9 @@ describe("Apps connection hub", () => {
 
     // While loading, never mount an unauthenticated <img src="/ether/api/plugins/...">; show fallback mark.
     expect(container.querySelector("img")?.getAttribute("src")).toMatch(/opensubsonic/);
-    expect(apiBlob).toHaveBeenCalledWith(icon, expect.any(AbortSignal));
+    expect(consoleImage).toHaveBeenCalledWith(icon, expect.any(AbortSignal));
 
-    resolveBlob(new Blob(["svg"], { type: "image/svg+xml" }));
+    resolveImage(new Response("svg", { headers: { "Content-Type": "image/svg+xml" } }));
     await waitFor(() =>
       expect(container.querySelector("img")?.getAttribute("src")).toBe(createdUrl),
     );
@@ -270,18 +274,18 @@ describe("Apps connection hub", () => {
     expect(revokeObjectURL).toHaveBeenCalledWith(createdUrl);
 
     // Failed authenticated fetch falls back cleanly without mounting the raw API URL.
-    apiBlob.mockRejectedValueOnce(new Error("404"));
+    consoleImage.mockRejectedValueOnce(new Error("404"));
     const failed = render(<>{appBrandMark("plugin:ether.music:subsonic", icon)}</>);
-    await waitFor(() => expect(apiBlob).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(consoleImage).toHaveBeenCalledTimes(2));
     expect(failed.container.querySelector("img")).toBeNull();
     expect(failed.container.querySelector("svg")).not.toBeNull();
     failed.unmount();
 
-    // External URLs bypass apiBlob even when a token is active.
+    // External app branding uses the same image loader and never goes into a raw image tag.
     const ext = "https://cdn.example/adapter.png";
     const external = render(<>{appBrandMark("plugin:ether.music:subsonic", ext)}</>);
-    expect(external.container.querySelector("img")?.getAttribute("src")).toBe(ext);
-    expect(apiBlob).toHaveBeenCalledTimes(2);
+    expect(external.container.querySelector("img")).toBeNull();
+    expect(consoleImage).toHaveBeenLastCalledWith(ext, expect.any(AbortSignal));
     external.unmount();
   });
 
@@ -411,7 +415,9 @@ describe("Apps connection hub", () => {
       </MemoryRouter>,
     );
     expect(await screen.findByRole("heading", { name: "Server address" })).toBeInTheDocument();
-    expect(document.querySelector('[data-setting="server-port"]')).toHaveTextContent("32400");
+    await waitFor(() =>
+      expect(document.querySelector('[data-setting="server-port"]')).toHaveTextContent("32400"),
+    );
     expect(screen.queryByRole("spinbutton", { name: "Port" })).not.toBeInTheDocument();
     expect(screen.getAllByText("http://192.168.1.2:32400").length).toBeGreaterThan(0);
     expect(screen.getByText("http://100.64.0.2:32400")).toBeInTheDocument();
@@ -612,14 +618,15 @@ describe("Apps connection hub", () => {
     expect(screen.getByRole("tab", { name: "Silo" })).toBeInTheDocument();
   });
 
-  it("redirects an unknown app route back to the overview", async () => {
+  it("shows Not found on an unknown app route", async () => {
     apiFetch.mockImplementation(async (path: string) => {
       if (path === "/config") return defaultConfig();
       if (path === "/frontends") return [row("jellyfin", "Jellyfin", true)];
       throw new Error(`Unexpected request: ${path}`);
     });
     renderApps("/apps/not-an-app");
-    await waitFor(() => expect(screen.getByTestId("loc")).toHaveTextContent("/apps/overview"));
+    expect(await screen.findByText("Not found")).toBeInTheDocument();
+    expect(screen.getByTestId("loc")).toHaveTextContent("/apps/not-an-app");
   });
 
   it("edits Vela app name, uploads light and dark wordmarks, updates live preview, and saves trimmed branding", async () => {
@@ -741,11 +748,19 @@ describe("Apps connection hub", () => {
       ),
     );
 
+    const banner = screen.getByRole("switch", { name: "Featured banner" });
+    const playlists = screen.getByRole("switch", { name: "Offer Playlists" });
+    expect(banner).toBeChecked();
+    expect(
+      banner.compareDocumentPosition(playlists) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.click(banner);
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() =>
       expect(savedSettings).toEqual({
         defaultSkinId: "cinematic",
         appName: "Rialto House",
+        featuredBanner: false,
         wordmark: {
           url: "/vela/v0/branding/aaaa.svg",
           width: 240,
@@ -1055,6 +1070,9 @@ describe("Apps connection hub", () => {
     expect(screen.getAllByText("Seen recently")).toHaveLength(2);
     expect(screen.queryByRole("link", { name: "Set up remote access" })).not.toBeInTheDocument();
 
+    const css = await screen.findByRole("textbox", { name: "Custom CSS" });
+    fireEvent.change(css, { target: { value: ".skinHeader { opacity: .9 }" } });
+
     // Open the Published addresses drawer.
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
     const dialog = await screen.findByRole("dialog", { name: "Published addresses" });
@@ -1093,6 +1111,8 @@ describe("Apps connection hub", () => {
         expect.any(AbortSignal),
       ),
     );
+    expect(css).toHaveValue(".skinHeader { opacity: .9 }");
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
   });
 
   it("configures Vela dedicated port and main-port toggle via the Port drawer", async () => {
@@ -1137,6 +1157,8 @@ describe("Apps connection hub", () => {
     });
 
     renderApps("/apps/vela");
+    const appName = await screen.findByRole("textbox", { name: "App name" });
+    fireEvent.change(appName, { target: { value: "Movie Night" } });
     fireEvent.click(await screen.findByRole("button", { name: "Set port" }));
     const dialog = await screen.findByRole("dialog", { name: "Vela port" });
     expect(
@@ -1173,6 +1195,15 @@ describe("Apps connection hub", () => {
         "Listening on dedicated port 8098. /vela is turned off on Ether's main port.",
       ),
     ).toBeInTheDocument();
+    expect(appName).toHaveValue("Movie Night");
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(savedSettings).toMatchObject({
+        appName: "Movie Night",
+        port: 8098,
+        serveOnMainPort: false,
+      }),
+    );
   });
 
   it("lists and revokes Jellyfin API keys on Apps › Jellyfin", async () => {
@@ -1216,5 +1247,92 @@ describe("Apps connection hub", () => {
     await waitFor(() => expect(revokedId).toBe(7));
     await waitFor(() => expect(screen.queryByText("Wizarr")).not.toBeInTheDocument());
     expect(screen.getByText("Jellyseerr")).toBeInTheDocument();
+  });
+
+  it("creates an Emby API key and reveals it once even while Emby is off", async () => {
+    const keys = [
+      {
+        id: 7,
+        appName: "Wizarr",
+        createdAt: "2026-11-18T14:20:00Z",
+        lastUsed: "2026-11-22T17:45:00Z",
+      },
+    ];
+    let createdBody: Record<string, unknown> | undefined;
+    const secret = "ek1_testOneTimeSecretValueForRadarr1234567890abc";
+    vi.mocked(apiFetch).mockImplementation(async (path, options) => {
+      if (path === "/frontends") return [row("emby", "Emby", false)];
+      if (path === "/config") return { server: { port: 32400 } };
+      if (path === "/frontends/emby/settings") return { port: 8096 };
+      if (path === "/frontends/emby/api-keys" && options?.method === "POST") {
+        createdBody = JSON.parse(String(options.body)) as Record<string, unknown>;
+        return {
+          id: 9,
+          appName: String(createdBody.appName),
+          createdAt: "2026-12-09T09:00:00Z",
+          secret,
+        };
+      }
+      if (path === "/frontends/emby/api-keys") return [...keys];
+      throw new Error(`Unexpected request: ${path}`);
+    });
+
+    renderApps("/apps/emby");
+    expect(await screen.findByText("Wizarr")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create key" }));
+    const drawer = await screen.findByRole("dialog", { name: "Create API key" });
+    const submitBtn = within(drawer).getByRole("button", { name: "Create key" });
+    expect(submitBtn).toBeDisabled();
+
+    fireEvent.change(within(drawer).getByRole("textbox", { name: "Name" }), {
+      target: { value: "  Radarr  " },
+    });
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => expect(createdBody).toEqual({ appName: "Radarr" }));
+    expect(await within(drawer).findByText(secret)).toBeInTheDocument();
+    expect(
+      within(drawer).getByText("Copy this key now. It won't be shown again."),
+    ).toBeInTheDocument();
+    expect(within(drawer).getByRole("button", { name: "Copy API key" })).toBeInTheDocument();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByText(secret)).not.toBeInTheDocument());
+    expect(screen.getByText("Radarr")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Revoke" })).toHaveLength(2);
+  });
+
+  it("saves a Jellyfin Web theme and custom CSS on Apps › Jellyfin", async () => {
+    let savedSettings: Record<string, unknown> | undefined;
+    vi.mocked(apiFetch).mockImplementation(async (path, options) => {
+      if (path === "/frontends") return [row("jellyfin", "Jellyfin", true)];
+      if (path === "/config") return { server: { port: 32400 } };
+      if (path === "/frontends/jellyfin/settings" && options?.method === "PUT") {
+        savedSettings = JSON.parse(String(options.body)) as Record<string, unknown>;
+        return { ok: true };
+      }
+      if (path === "/frontends/jellyfin/settings") return { port: 8096 };
+      if (path === "/frontends/jellyfin/api-keys") return [];
+      throw new Error(`Unexpected request: ${path}`);
+    });
+
+    renderApps("/apps/jellyfin");
+    expect(await screen.findByRole("heading", { name: "Jellyfin Web look" })).toBeInTheDocument();
+    const trigger = screen.getByRole("button", { name: "Theme" });
+    expect(trigger).toHaveTextContent("Jellyfin default");
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole("option", { name: "Mochi" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Custom CSS" }), {
+      target: { value: ".skinHeader { opacity: .9 }" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(savedSettings).toMatchObject({
+        webTheme: "mochi",
+        customCss: ".skinHeader { opacity: .9 }",
+      }),
+    );
   });
 });

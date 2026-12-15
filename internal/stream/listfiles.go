@@ -44,7 +44,7 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 	if err := e.ctx.Err(); err != nil {
 		return nil, st, ErrClosed
 	}
-	rel, err := e.acquire(nzbData)
+	rel, err := e.acquire(nzbData, releaseID)
 	if err != nil {
 		return nil, st, err
 	}
@@ -194,8 +194,7 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 						obf = false
 					} else if base := f.BaseName(); base != "" && base != "." && !nzb.IsObfuscated(base) {
 						info := nzb.Classify(base)
-						rel.setFileInfo(func() { pf.file.Name, pf.file.Info, pf.file.Obfuscated = base, info, false })
-						pf.setName(base)
+						rel.identifyFile(pf, base, info, false)
 						out[idx].Path = rel.stableFileName(pf)
 						obf = false
 					}
@@ -205,8 +204,7 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 		if obf && seg != nil && seg.begin == 0 {
 			if yn := path.Base(strings.ReplaceAll(seg.name, `\`, "/")); yn != "" && yn != "." {
 				if info := nzb.Classify(yn); info.Kind != nzb.KindUnknown && !nzb.IsObfuscated(yn) {
-					rel.setFileInfo(func() { pf.file.Name, pf.file.Info, pf.file.Obfuscated = yn, info, false })
-					pf.setName(yn)
+					rel.identifyFile(pf, yn, info, false)
 					out[idx].Path = rel.stableFileName(pf)
 				}
 			}

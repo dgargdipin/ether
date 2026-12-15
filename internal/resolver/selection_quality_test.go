@@ -266,8 +266,8 @@ func TestBelow4KIsExplained(t *testing.T) {
 }
 
 // An Italian dub names its episode in Italian; that is a translation of
-// "Judgment Day", not another episode. An English name with a different
-// title still is another episode.
+// "Judgment Day". An unfamiliar English subtitle also leaves the episode
+// eligible when the numbers match.
 func TestLocalizedEpisodeTitleIsNotAMismatch(t *testing.T) {
 	title := &core.Title{Key: core.EpisodeKey(95480, 6, 6), Type: core.TypeEpisode, ShowIDs: core.IDs{TMDB: 95480},
 		ShowTitle: "Slow Horses", ShowYear: 2022, Title: "Judgment Day", Season: 6, Episode: 6, Runtime: 60 * time.Minute, Language: "en"}
@@ -277,7 +277,7 @@ func TestLocalizedEpisodeTitleIsNotAMismatch(t *testing.T) {
 		t.Fatalf("Italian episode title rejected: %q", got)
 	}
 	other := withParsed(rel("other", "Slow.Horses.S06E06.Hard.Lessons.2160p.ATVP.WEB-DL.DDP5.1.DV.H.265-GRP", 11<<10))
-	if got := rejectIdentity(other, title, sreq, "en-US"); got != "episode title mismatch" {
+	if got := rejectIdentity(other, title, sreq, "en-US"); got != "" {
 		t.Fatalf("different English episode title: %q", got)
 	}
 }
@@ -294,7 +294,7 @@ func TestAlternativeTitleMatchesRomanizedRelease(t *testing.T) {
 		t.Fatalf("romanized release rejected: %q", got)
 	}
 	other := withParsed(rel("other", "Dungeon.Meshi.S01E01.1080p.BluRay.Remux-GRP", 8<<10))
-	if got := rejectIdentity(other, title, sreq, "en-US"); got != `title mismatch (parsed "Dungeon Meshi"; expected "Frieren: Beyond Journey's End", "葬送のフリーレン" or "Frieren")` {
+	if got := rejectIdentity(other, title, sreq, "en-US"); got != `title mismatch (parsed "Dungeon Meshi"; expected "Frieren: Beyond Journey's End", "葬送のフリーレン" or "Frieren" (+1 more))` {
 		t.Fatalf("unrelated release: %q", got)
 	}
 	title.ShowAlternativeTitles = nil

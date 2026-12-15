@@ -32,13 +32,37 @@ func splitMediaGeneration(name string) (generation, file string, ok bool) {
 	return generation, file, file != ""
 }
 
+// IsScopedSegmentName reports whether name addresses a generated HLS resource.
+func IsScopedSegmentName(name string) bool {
+	if _, _, scoped := splitMediaGeneration(name); !scoped {
+		return false
+	}
+	_, ok := ParseSegmentName(name)
+	return ok
+}
+
+// CheckHLSMediaGeneration lets the broker reject an obsolete segment before
+// looking up a rendition that may have disappeared in the replacement.
+func (s *Session) CheckHLSMediaGeneration(w http.ResponseWriter, r *http.Request, playlist string) bool {
+	return s.checkMediaGeneration(w, r, playlist)
+}
+
 func (s *Session) acceptMediaGeneration(w http.ResponseWriter, r *http.Request) bool {
+	return s.checkMediaGeneration(w, r, "")
+}
+
+func (s *Session) checkMediaGeneration(w http.ResponseWriter, r *http.Request, playlist string) bool {
 	if s.isDASH() || s.mediaGeneration == "" {
 		return true
 	}
 	generation, _, ok := splitMediaGeneration(urlpath.Base(r.URL.Path))
 	if !ok || generation != s.mediaGeneration {
 		// Never let a delayed range request for old bytes reach a new producer.
+		if playlist != "" {
+			w.Header().Add("Link", "<"+playlist+">; rel=alternate; type=application/vnd.apple.mpegurl")
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Ether-Playback-Error", "media_generation_expired")
 		http.Error(w, "media generation expired", http.StatusGone)
 		return false
 	}

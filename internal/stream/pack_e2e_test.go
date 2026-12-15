@@ -232,13 +232,23 @@ func TestOpenIncompleteNamedRARSetDoesNotClaimProviderMiss(t *testing.T) {
 	}
 	f := newFakeFetcher()
 	doc := post(t, f, 50_000,
-		postFile{name: "set.part001.rar", data: vols[0]},
 		postFile{name: fmt.Sprintf("set.part%03d.rar", len(vols)), data: vols[len(vols)-1]},
+		postFile{name: obfName(10), data: []byte("unidentified small attachment")},
+		postFile{name: "set.par2", data: par2Index(65_536, rarPar2Files(vols)...)},
 	)
 	e := newTestEngine(t, f, nil, Options{})
-	_, err := e.Open(context.Background(), "gap", doc)
-	if !errors.Is(err, ErrIncomplete) || !errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrArticleMissing) {
-		t.Fatalf("Open = %v, want ErrIncomplete and ErrReleaseRejected without ErrArticleMissing", err)
+	for play := 1; play <= 2; play++ {
+		ok, err := e.CheckRelease(t.Context(), "gap", doc)
+		if ok || !errors.Is(err, ErrIncomplete) || !errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrArticleMissing) {
+			t.Fatalf("Play %d check = %v, %v; want a structural rejection", play, ok, err)
+		}
+		_, err = e.Open(t.Context(), "gap", doc)
+		if !errors.Is(err, ErrIncomplete) || !errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrArticleMissing) {
+			t.Fatalf("Play %d open = %v; want a structural rejection", play, err)
+		}
+		if bodies, stats := f.totalCalls(), f.statCalls; bodies != 0 || stats != 0 {
+			t.Fatalf("Play %d: made %d BODY and %d STAT calls; want zero", play, bodies, stats)
+		}
 	}
 }
 
@@ -384,4 +394,139 @@ func TestSeasonInOneZIPPlaysTheRequestedEpisode(t *testing.T) {
 			t.Fatalf("episode %d played %q, want %q", ep, src.Name(), names[ep-1])
 		}
 	}
+}
+
+// A Usenet range pack posted as one multi-volume RAR set plays the requested
+// episode when multiple episodes are inside (not the largest member), still
+// plays a sole obfuscated member inside a combined-episode archive, and
+// rejects wrong-episode or ambiguous multi-obfuscated archives.
+func TestRangePackSingleArchiveEndToEnd(t *testing.T) {
+	t.Run("multi-episode RAR picks wanted episode not largest", func(t *testing.T) {
+		members := []archivetest.RARFile{
+			{Name: "Hunter.x.Hunter.S01E59.mkv", Data: mkvBytes(91, 600_000)},
+			{Name: "Hunter.x.Hunter.S01E60.mkv", Data: mkvBytes(92, 650_000)},
+			{Name: "Hunter.x.Hunter.S01E64.mkv", Data: mkvBytes(93, 950_000)},
+		}
+		vols := buildRAR(t, members, archivetest.RAROptions{Version: 5, VolumeSize: 300_000})
+		var files []postFile
+		for k, v := range vols {
+			files = append(files, postFile{name: fmt.Sprintf("Hunter.x.Hunter.S01E59-E70.part%02d.rar", k+1), data: v})
+		}
+		f := newFakeFetcher()
+		pack := post(t, f, 50_000, files...)
+		rel := core.Release{
+			Info:   core.ReleaseInfo{Episodes: []int{59, 60, 64}},
+			Target: &core.ReleaseTarget{Season: 1, Episode: 60},
+		}
+		doc, err := debrid.PackEpisodeNZB(pack, rel)
+		if err != nil {
+			t.Fatalf("PackEpisodeNZB: %v", err)
+		}
+		e := newTestEngine(t, f, nil, Options{HealthSamples: 4})
+		src := openSource(t, e, "range-rar-e60", doc)
+		if src.Name() != members[1].Name || src.Size() != int64(len(members[1].Data)) {
+			t.Fatalf("played %q (%d), want %q (%d)", src.Name(), src.Size(), members[1].Name, len(members[1].Data))
+		}
+		got, err := io.ReadAll(io.NewSectionReader(src, 0, src.Size()))
+		if err != nil || !bytes.Equal(got, members[1].Data) {
+			t.Fatalf("content differs from E60: %v", err)
+		}
+
+		// Missing episode inside the same archive must not fall back to another episode.
+		relMissing := core.Release{
+			Info:   core.ReleaseInfo{Episodes: []int{59, 60, 64, 69}},
+			Target: &core.ReleaseTarget{Season: 1, Episode: 69},
+		}
+		docMissing, err := debrid.PackEpisodeNZB(pack, relMissing)
+		if err != nil {
+			t.Fatalf("PackEpisodeNZB missing: %v", err)
+		}
+		if _, err := e.Open(context.Background(), "range-rar-e69", docMissing); !errors.Is(err, ErrNoPlayableFile) {
+			t.Fatalf("Open missing = %v, want ErrNoPlayableFile", err)
+		}
+	})
+
+	t.Run("combined-episode RAR with single obfuscated video plays", func(t *testing.T) {
+		want := archivetest.RARFile{Name: "a9b8c7d6e5f4a9b8c7d6e5f4.mkv", Data: mkvBytes(94, 700_000)}
+		vols := buildRAR(t, []archivetest.RARFile{want}, archivetest.RAROptions{Version: 5, VolumeSize: 250_000})
+		var files []postFile
+		for k, v := range vols {
+			files = append(files, postFile{name: fmt.Sprintf("Show.S01E01E02.part%02d.rar", k+1), data: v})
+		}
+		f := newFakeFetcher()
+		pack := post(t, f, 50_000, files...)
+		rel := core.Release{
+			Info:   core.ReleaseInfo{Episodes: []int{1, 2}},
+			Target: &core.ReleaseTarget{Season: 1, Episode: 2},
+		}
+		doc, err := debrid.PackEpisodeNZB(pack, rel)
+		if err != nil {
+			t.Fatalf("PackEpisodeNZB: %v", err)
+		}
+		e := newTestEngine(t, f, nil, Options{HealthSamples: 4})
+		src := openSource(t, e, "range-rar-obf", doc)
+		if src.Name() != want.Name || !bytes.Equal(readAll(t, src, 32<<10), want.Data) {
+			t.Fatalf("played %q, want %q with matching bytes", src.Name(), want.Name)
+		}
+
+		// Season pack (SingleOK=false) must still reject an archive holding only an obfuscated member.
+		var seasonFiles []postFile
+		for k, v := range vols {
+			seasonFiles = append(seasonFiles, postFile{name: fmt.Sprintf("q9Zr7Tb2Wc8Hn4Jd.part%02d.rar", k+1), data: v})
+		}
+		seasonDoc, err := debrid.EpisodeNZB(post(t, f, 50_000, seasonFiles...), &core.ReleaseTarget{Season: 1, Episode: 2})
+		if err != nil {
+			t.Fatalf("EpisodeNZB season: %v", err)
+		}
+		if _, err := e.Open(context.Background(), "season-rar-obf", seasonDoc); !errors.Is(err, ErrNoPlayableFile) {
+			t.Fatalf("season pack Open = %v, want ErrNoPlayableFile", err)
+		}
+	})
+
+	t.Run("range-pack RAR with single wrong-episode video is rejected", func(t *testing.T) {
+		wrong := archivetest.RARFile{Name: "Show.S01E05.mkv", Data: mkvBytes(95, 700_000)}
+		vols := buildRAR(t, []archivetest.RARFile{wrong}, archivetest.RAROptions{Version: 5, VolumeSize: 250_000})
+		var files []postFile
+		for k, v := range vols {
+			files = append(files, postFile{name: fmt.Sprintf("Show.S01E01E02.part%02d.rar", k+1), data: v})
+		}
+		f := newFakeFetcher()
+		pack := post(t, f, 50_000, files...)
+		doc, err := debrid.PackEpisodeNZB(pack, core.Release{
+			Info:   core.ReleaseInfo{Episodes: []int{1, 2}},
+			Target: &core.ReleaseTarget{Season: 1, Episode: 2},
+		})
+		if err != nil {
+			t.Fatalf("PackEpisodeNZB: %v", err)
+		}
+		e := newTestEngine(t, f, nil, Options{HealthSamples: 4})
+		if _, err := e.Open(context.Background(), "range-rar-wrong", doc); !errors.Is(err, ErrNoPlayableFile) {
+			t.Fatalf("Open wrong episode = %v, want ErrNoPlayableFile", err)
+		}
+	})
+
+	t.Run("range-pack RAR with two obfuscated videos is rejected", func(t *testing.T) {
+		members := []archivetest.RARFile{
+			{Name: "a9b8c7d6e5f4a9b8c7d6e5f4.mkv", Data: mkvBytes(96, 500_000)},
+			{Name: "f1e2d3c4b5a6f1e2d3c4b5a6.mkv", Data: mkvBytes(97, 600_000)},
+		}
+		vols := buildRAR(t, members, archivetest.RAROptions{Version: 5, VolumeSize: 300_000})
+		var files []postFile
+		for k, v := range vols {
+			files = append(files, postFile{name: fmt.Sprintf("Show.S01E01E02.part%02d.rar", k+1), data: v})
+		}
+		f := newFakeFetcher()
+		pack := post(t, f, 50_000, files...)
+		doc, err := debrid.PackEpisodeNZB(pack, core.Release{
+			Info:   core.ReleaseInfo{Episodes: []int{1, 2}},
+			Target: &core.ReleaseTarget{Season: 1, Episode: 2},
+		})
+		if err != nil {
+			t.Fatalf("PackEpisodeNZB: %v", err)
+		}
+		e := newTestEngine(t, f, nil, Options{HealthSamples: 4})
+		if _, err := e.Open(context.Background(), "range-rar-two-obf", doc); !errors.Is(err, ErrNoPlayableFile) {
+			t.Fatalf("Open two obfuscated = %v, want ErrNoPlayableFile", err)
+		}
+	})
 }

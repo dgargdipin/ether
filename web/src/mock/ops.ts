@@ -4,7 +4,7 @@
  * start's phases → ready) so the console's reconnect flow runs for real;
  * `startup` pins the server in a starting or failed state instead.
  */
-import type { RestoreReport, StartupPhase, StartupStatus } from "../lib/ops";
+import type { BackupMediaCoverage, RestoreReport, StartupPhase, StartupStatus } from "../lib/ops";
 
 type Segment = {
   /** Length in paces; Infinity holds the phase. */
@@ -13,7 +13,10 @@ type Segment = {
   /** The segment belongs to a new start (a different `started`). */
   fresh?: boolean;
   steps?: number;
+  task?: string;
   failure?: StartupStatus["failure"];
+  /** The failure's error, which only the signed-in owner reads. */
+  detail?: string;
   restoring?: string;
 };
 
@@ -68,7 +71,14 @@ export function createOpsMock(opts: OpsOptions) {
   let pending: { staged: string; kind: string; source: string; requested: string } | null = null;
   const staged = new Map<
     string,
-    { id: string; kind: string; source: string; created: string; size: number; path: string }
+    BackupMediaCoverage & {
+      id: string;
+      kind: string;
+      source: string;
+      created: string;
+      size: number;
+      path: string;
+    }
   >();
 
   if (opts.restore === "restored" || opts.restore === "failed" || opts.restore === "rolledback") {
@@ -82,6 +92,7 @@ export function createOpsMock(opts: OpsOptions) {
       restoredAt: new Date(Date.now() - 4 * 60_000).toISOString(),
       ...(opts.restore === "restored"
         ? {
+            onairSkipped: true,
             rollback: "restore-20261031T101500.000Z",
             rollbackPath: "/config/rollbacks/restore-20261031T101500.000Z",
             files: ["config.json", ".credentials-key", "ether.db", "ether.db-wal"],
@@ -109,15 +120,17 @@ export function createOpsMock(opts: OpsOptions) {
       phase === "failed"
         ? {
             code: (code ?? "unknown") as NonNullable<StartupStatus["failure"]>["code"],
-            detail:
-              code === "database_unreachable"
-                ? "dial tcp 10.0.0.12:5432: connect: connection refused"
-                : code === "database_corrupt"
-                  ? "database: migration catalog/14: database disk image is malformed (11)"
-                  : "migration playback/9: no such column: resume_ms",
             recoverable: code !== "database_unreachable" && code !== "database_rejected",
           }
         : undefined;
+    const detail =
+      phase !== "failed"
+        ? undefined
+        : code === "database_unreachable"
+          ? "dial tcp 10.0.0.12:5432: connect: connection refused"
+          : code === "database_corrupt"
+            ? "database: migration catalog/14: database disk image is malformed (11)"
+            : "migration playback/9: no such column: resume_ms";
     timeline = {
       at: Date.now(),
       segments: [
@@ -126,7 +139,9 @@ export function createOpsMock(opts: OpsOptions) {
           phase,
           fresh: true,
           steps: phase === "migrating" ? 14 : undefined,
+          task: phase === "migrating" && code === "cluster_copy" ? code : undefined,
           failure,
+          detail,
           restoring: phase === "restoring" ? "ether-20261030T030000.000000000Z.tar.gz" : undefined,
         },
       ],
@@ -162,7 +177,9 @@ export function createOpsMock(opts: OpsOptions) {
     }
   }
 
-  function restartTimeline(restore?: { source: string; created?: string; kind: string }) {
+  function restartTimeline(
+    restore?: BackupMediaCoverage & { source: string; created?: string; kind: string },
+  ) {
     play(
       [
         { paces: 1, phase: "stopping" },
@@ -184,6 +201,8 @@ export function createOpsMock(opts: OpsOptions) {
             kind: restore.kind as RestoreReport["kind"],
             source: restore.source,
             backupCreated: restore.created,
+            onairSkipped: restore.onairSkipped,
+            onairMissing: restore.onairMissing,
             restoredAt: new Date().toISOString(),
             rollback: "restore-20261031T101500.000Z",
             rollbackPath: "/config/rollbacks/restore-20261031T101500.000Z",
@@ -226,7 +245,8 @@ export function createOpsMock(opts: OpsOptions) {
       ...base,
       phase: seg.phase,
       ready: false,
-      database: { kind: "sqlite" },
+      database: { kind: seg.task === "cluster_copy" ? "postgres" : "sqlite" },
+      task: seg.task,
     };
     if (seg.steps) {
       const step = Number.isFinite(seg.paces)
@@ -236,20 +256,16 @@ export function createOpsMock(opts: OpsOptions) {
       st.steps = seg.steps;
     }
     if (seg.phase === "waiting_database") {
-      st.database = { kind: "postgres", host: "db.home.lan:5432" };
+      st.database = { kind: "postgres" };
       st.attempt = 4 + Math.floor(offset / 8000);
       st.retryAt = new Date(Date.now() + 8000 - (offset % 8000)).toISOString();
-      st.failure = {
-        code: "database_unreachable",
-        detail: "dial tcp 10.0.0.12:5432: connect: connection refused",
-      };
+      st.failure = { code: "database_unreachable" };
     }
     if (seg.failure) {
       st.failure = seg.failure;
       st.attempt = 2;
       st.retryAt = new Date(Date.now() + 45_000).toISOString();
-      if (seg.failure.code === "database_unreachable")
-        st.database = { kind: "postgres", host: "db.home.lan:5432" };
+      if (seg.failure.code === "database_unreachable") st.database = { kind: "postgres" };
     }
     if (seg.restoring) st.restoring = seg.restoring;
     return st;
@@ -304,8 +320,20 @@ export function createOpsMock(opts: OpsOptions) {
 
   function restoreRoute(method: string, rest: string[], body: unknown, headers: Headers): Result {
     const clustered = opts.clustered?.() ?? false;
-    if (method === "GET" && rest.length === 0)
-      return { status: 200, body: { oneClick: !clustered, report, pending } };
+    if (method === "GET" && rest.length === 0) {
+      const undoable = Boolean(report?.rollback);
+      return {
+        status: 200,
+        body: {
+          oneClick: !clustered,
+          report,
+          pending,
+          pendingUnreadable: opts.restore === "pending-unreadable",
+          undoable,
+          undoRestoredAt: undoable ? report?.restoredAt : undefined,
+        },
+      };
+    }
     if (method === "POST" && rest[0] === "snapshot" && rest[1]) {
       const name = decodeURIComponent(rest[1]);
       const snap = opts.backups().find((b) => b.name === name);
@@ -318,6 +346,7 @@ export function createOpsMock(opts: OpsOptions) {
         source: name,
         created: snap.created,
         size: snap.size * 3.1,
+        onairMissing: 2,
         path: `/config/${id}`,
       };
       staged.set(id, s);
@@ -367,7 +396,13 @@ export function createOpsMock(opts: OpsOptions) {
       const source =
         rest[0] === "undo"
           ? { source: report?.source ?? "", kind: "undo" }
-          : { source: s?.source ?? "", created: s?.created, kind: s?.kind ?? "snapshot" };
+          : {
+              source: s?.source ?? "",
+              created: s?.created,
+              kind: s?.kind ?? "snapshot",
+              onairMissing: s?.onairMissing,
+              onairSkipped: s?.onairSkipped,
+            };
       pending = {
         staged: rest[1] ?? "undo",
         kind: source.kind,
@@ -422,6 +457,8 @@ export function createOpsMock(opts: OpsOptions) {
     }
     if (!signedIn && !headers.get("X-Ether-Recovery-Token"))
       return { status: 401, body: { error: { code: "unauthorized", message: "sign in" } } };
+    if (route === "GET /details")
+      return { status: 200, body: { detail: current()?.seg.detail ?? "" } };
     if (route === "GET /backups")
       return {
         status: 200,

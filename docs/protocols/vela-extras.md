@@ -52,3 +52,20 @@ have `availability: "unavailable"` and carry `clientPlayback`. Plex Discover
 clips and TMDB videos can appear together in the same best-first list, with
 repeated video IDs deduplicated. When a resolver is present, server playback
 can still fail even though the trailer is listed.
+
+## Active picture
+
+When Ether has measured a server-played trailer, the detail extra and explicit
+trailer playback plan may include `activePicture`. A ready trailer preview
+exposes the same field inside its `grant`.
+
+```json
+{
+  "activePicture": { "x": 0, "y": 0.125, "width": 1, "height": 0.75 }
+}
+```
+
+Coordinates and dimensions are fractions of the displayed frame after rotation
+and sample aspect ratio, with the origin at the top left. A measured full frame
+uses `{"x":0,"y":0,"width":1,"height":1}`. The field is optional, so clients can
+play immediately while Ether measures the cached media.

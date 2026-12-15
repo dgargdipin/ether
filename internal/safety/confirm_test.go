@@ -14,7 +14,11 @@ import (
 
 func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	ctx := context.Background()
-	db := store.OpenTest(t)
+	db, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
 	users, err := auth.New(ctx, db, auth.Options{Now: time.Now})
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +46,22 @@ func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	if len(fresh.AllowedLibraries) != 1 || fresh.AllowedLibraries[0] != 1 {
 		t.Fatalf("fresh sections = %#v", fresh.AllowedLibraries)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE auth_users SET active=0 WHERE id=?`, friend.ID); err != nil {
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.ExecContext(ctx, `UPDATE auth_users SET active=0 WHERE id=?`, friend.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Bound a regression that waits on the writer, which cannot commit
+	// until this call returns. Uncommitted policy must stay invisible.
+	playCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := policy.ConfirmAdmission(playCtx, friend, false, time.Now()); err != nil {
+		t.Fatalf("restricted admission while writer holds a pending deactivation: %v", err)
+	}
+	if err := writer.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := users.Authenticate(ctx, "friend-token"); err != nil {

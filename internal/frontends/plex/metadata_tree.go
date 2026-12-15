@@ -90,7 +90,7 @@ func (s *Server) handleMetadataTree(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	title, err := s.metadataTitle(r.Context(), pr, key)
-	if err != nil || title == nil || !s.titleVisible(pr.User, title) {
+	if err != nil || title == nil || !s.titleVisible(r.Context(), pr.User, title) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}

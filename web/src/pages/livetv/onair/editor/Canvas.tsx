@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Input } from "@braedonsaunders/appkit-ui";
+import { Input, toast } from "@braedonsaunders/appkit-ui";
 import { t } from "../../../../i18n";
 import {
   renderDocument,
@@ -519,11 +519,24 @@ export function Canvas(p: CanvasProps) {
           const cmd = e.metaKey || e.ctrlKey;
           if (e.key === "Delete" || e.key === "Backspace") doc = removeLayers(doc, p.selected);
           else if (cmd && e.key.toLowerCase() === "d") doc = duplicateLayers(doc, p.selected);
-          else if (cmd && e.key.toLowerCase() === "g")
-            doc = e.shiftKey
-              ? p.selected.reduce((d, id) => ungroup(d, id), doc)
-              : groupLayers(doc, p.selected);
-          else if (e.key.startsWith("Arrow")) {
+          else if (cmd && e.key.toLowerCase() === "g") {
+            if (e.shiftKey) {
+              for (const id of p.selected) {
+                if (findLayer(doc, id)?.type !== "group") continue;
+                const next = ungroup(doc, id);
+                if (next === doc) {
+                  e.preventDefault();
+                  toast.error(
+                    t(
+                      "This group has settings that would change how its layers look if ungrouped.",
+                    ),
+                  );
+                  return;
+                }
+                doc = next;
+              }
+            } else doc = groupLayers(doc, p.selected);
+          } else if (e.key.startsWith("Arrow")) {
             for (const id of p.selected) {
               const l = findLayer(doc, id);
               if (!l || l.locked) continue;

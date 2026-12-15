@@ -106,7 +106,7 @@ func qsvCandidates(hw core.HWAccel, f features) (vpp, opencl bool, encoder strin
 		return false, false, ""
 	}
 	vpp = f.vppQSVTonemap
-	opencl = f.hwaccels["vaapi"] && f.hwaccels["opencl"] && f.hasFilter("hwmap") && f.hasFilter("tonemap_opencl")
+	opencl = f.hwaccels["vaapi"] && f.hasFilter("hwmap") && f.listsOpenCLToneMap()
 	return vpp, opencl, encoder
 }
 
@@ -157,7 +157,7 @@ func sourceQSVToneMapKey(hw core.HWAccel, f features) (qsvToneMapKey, bool) {
 	vpp, opencl, enc := qsvCandidates(hw, f)
 	windows := enc != "" && f.goos == "windows" && hw.Device == "" && f.hasFilter("hwdownload")
 	d3d11 := windows && f.hwaccels["d3d11va"] && f.hasFilter("scale_d3d11") && f.hasFilter("tonemap_d3d11")
-	upload := windows && f.hwaccels["opencl"] && f.hasFilter("scale") && f.hasFilter("hwupload") && f.hasFilter("tonemap_opencl")
+	upload := windows && f.hasFilter("scale") && f.hasFilter("hwupload") && f.listsOpenCLToneMap()
 	if !vpp && !opencl && !d3d11 && !upload {
 		return qsvToneMapKey{}, false
 	}
@@ -194,6 +194,9 @@ func (c *qsvToneMapCache) status(hw core.HWAccel, f features) (bool, bool) {
 
 func (c *qsvToneMapCache) method(hw core.HWAccel, f features, wait bool) qsvToneMapMethod {
 	k, ok := sourceQSVToneMapKey(hw, f)
+	if ok && (k.opencl || k.upload) && !f.canOpenCLToneMap() {
+		k, ok = sourceQSVToneMapKey(hw, f)
+	}
 	if !ok {
 		return qsvToneMapNone
 	}
@@ -237,7 +240,7 @@ func (c *qsvToneMapCache) probe(k qsvToneMapKey) (qsvToneMapMethod, string) {
 			Path:       c.ffmpeg,
 			Args:       append([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output", "-threads", "1", "-filter_threads", "1"}, args...),
 			Stderr:     &stderr,
-			Background: true,
+			Background: true, hardwareProbe: true,
 		})
 		detail := strings.TrimSpace(stderr.String())
 		if len(detail) > 400 {
@@ -349,7 +352,7 @@ func (c *qsvToneMapCache) verifySDROutput(ctx context.Context, outPath string) (
 		Path:       c.ffprobe,
 		Args:       []string{"-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt,bits_per_raw_sample,color_range,color_space,color_transfer,color_primaries", "-of", "json", outPath},
 		Stdout:     &stdout,
-		Background: true,
+		Background: true, hardwareProbe: true,
 	})
 	if err != nil {
 		return "output verification ffprobe failed", false

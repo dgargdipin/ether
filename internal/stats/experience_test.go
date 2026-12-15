@@ -62,8 +62,8 @@ func TestExperienceWindowMetricsAndCause(t *testing.T) {
 	}
 	// Two sessions of one viewing (a reopen after a seek) are one row: the
 	// start runs from the first request to the first picture, buffering
-	// and down-switches add up, and the row is a failed start only if no
-	// session ever showed a picture.
+	// and down-switches add up. History calls it a failed start because
+	// the picture appeared, but the viewing never advanced.
 	t0 := now.Add(-30 * time.Minute)
 	first := core.PlaySession{ID: "v1", UserID: 9, Username: "Lee", Key: 500, ClientID: "tv", StartedAt: t0, BytesServed: 2 << 20, DownFailovers: 1,
 		Experience: &core.PlayExperience{Requested: true, RequestedAt: t0, StartFailure: "stalled", BufferEvents: 0}}
@@ -78,7 +78,7 @@ func TestExperienceWindowMetricsAndCause(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if v, err := svc.PlayByID(ctx, "v1"); err != nil || v == nil || v["startMs"] != 64000.0 || v["bufferEvents"] != 4.0 || v["bufferMs"] != 9000.0 || v["failed"] != false || v["bytes"] != float64(5<<20) {
+	if v, err := svc.PlayByID(ctx, "v1"); err != nil || v == nil || v["startMs"] != 64000.0 || v["bufferEvents"] != 4.0 || v["bufferMs"] != 9000.0 || v["failed"] != true || v["bytes"] != float64(5<<20) {
 		t.Fatalf("one viewing, two sessions: %v %v", v, err)
 	}
 	if v, _ := svc.PlayByID(ctx, "v2"); v != nil {

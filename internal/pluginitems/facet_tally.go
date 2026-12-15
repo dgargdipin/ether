@@ -251,6 +251,9 @@ func applyMigration18SQLite(ctx context.Context, tx *sql.Tx) error {
 }
 
 func applyMigration18Postgres(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, pgItemBackfillStats); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, migration18PostgresDDL); err != nil {
 		return err
 	}
@@ -273,6 +276,9 @@ func applyMigration17SQLite(ctx context.Context, tx *sql.Tx) error {
 }
 
 func applyMigration17Postgres(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, pgItemBackfillStats); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, migration17PostgresDDL); err != nil {
 		return err
 	}
@@ -416,10 +422,14 @@ func backfillPersonTallyTx(ctx context.Context, tx *sql.Tx, isPG bool, libraryID
 		args = append(args, libraryID)
 	}
 
+	from := "plugin_item_fields f JOIN plugin_items i ON i.item_ref=f.item_ref"
+	if isPG && libraryID == 0 {
+		from = pgBackfillItemFieldSource
+	}
+
 	rows, err := tx.QueryContext(ctx, `
 SELECT i.library_id, i.level, f.field, f.v_int, `+minExpr+`, COUNT(DISTINCT i.item_ref)
-FROM plugin_item_fields f
-JOIN plugin_items i ON i.item_ref = f.item_ref
+FROM `+from+`
 WHERE `+where.String()+`
 GROUP BY i.library_id, i.level, f.field, f.v_int`, args...)
 	if err != nil {
@@ -585,10 +595,14 @@ func backfillTallyRepsTx(ctx context.Context, tx *sql.Tx, isPG bool, libraryID i
 		args = append(args, libraryID)
 	}
 
+	from := "plugin_items i JOIN plugin_item_fields f ON f.item_ref=i.item_ref"
+	if isPG && libraryID == 0 {
+		from = pgBackfillItemFieldSource
+	}
+
 	rows, err := tx.QueryContext(ctx, `
 SELECT i.library_id, i.level, f.field, f.v_text, f.v_int, i.item_ref, i.released, i.added_at, i.year
-FROM plugin_items i
-JOIN plugin_item_fields f ON f.item_ref = i.item_ref
+FROM `+from+`
 WHERE `+where.String(), args...)
 	if err != nil {
 		return err
@@ -1863,50 +1877,48 @@ func (st libraryTallyState) isSingleLevel(level string) bool {
 }
 
 // libraryTally returns the cached per-request plugin_item_tally summary for
-// libraryID. Results are memoized on ctx keyed by s.writeGen so repeated calls
+// libraryID. Within a catalogue snapshot the memo uses the committed revision,
+// so repeated calls
 // in the same request (e.g. across declared shelves) issue one query total.
 func (s *Service) libraryTally(ctx context.Context, libraryID core.LibraryID) (libraryTallyState, error) {
 	if s == nil || s.db == nil || libraryID <= 0 {
 		return libraryTallyState{}, nil
 	}
-	key := fmt.Sprintf("pluginitems:libtally:%p:%d:%d", s, s.writeGen.Load(), libraryID)
+	gen := s.writeGen.Load()
+	if snapshot := s.snapshot(ctx); snapshot != nil {
+		gen = snapshot.revision.data
+	}
+	key := fmt.Sprintf("pluginitems:libtally:%p:%t:%d:%d", s, s.snapshot(ctx) != nil, gen, libraryID)
 	return reqmemo.Do(ctx, key, func() (libraryTallyState, error) {
-		rows, err := s.db.QueryContext(ctx,
-			`SELECT level, n FROM plugin_item_tally WHERE library_id = ?`,
-			int64(libraryID))
+		// Older databases and raw imports may contain items before a tally
+		// is available. Probe only in the empty-tally branch of the statement.
+		rows, err := s.catalogueReader(ctx).QueryContext(ctx, `
+WITH tally AS (
+	SELECT level, n FROM plugin_item_tally WHERE library_id = ? AND n > 0
+)
+SELECT level, n, FALSE FROM tally
+UNION ALL
+SELECT '', 0, EXISTS(SELECT 1 FROM plugin_items WHERE library_id = ?)
+WHERE NOT EXISTS(SELECT 1 FROM tally)`, int64(libraryID), int64(libraryID))
 		if err != nil {
 			return libraryTallyState{}, err
 		}
-		st := libraryTallyState{levelCounts: map[string]int{}}
+		defer rows.Close()
+
+		st := libraryTallyState{active: true, levelCounts: map[string]int{}}
 		for rows.Next() {
 			var lv string
 			var n int
-			if err := rows.Scan(&lv, &n); err != nil {
-				rows.Close()
+			var untallied bool
+			if err := rows.Scan(&lv, &n, &untallied); err != nil {
 				return libraryTallyState{}, err
 			}
 			if n > 0 {
 				st.levelCounts[lv] = n
 				st.libTotal += n
 			}
+			st.active = !untallied
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return libraryTallyState{}, err
-		}
-		rows.Close()
-
-		if st.libTotal > 0 {
-			st.active = true
-			return st, nil
-		}
-		var hasAny bool
-		if err := s.db.QueryRowContext(ctx,
-			`SELECT EXISTS(SELECT 1 FROM plugin_items WHERE library_id = ?)`,
-			int64(libraryID)).Scan(&hasAny); err != nil {
-			return libraryTallyState{}, err
-		}
-		st.active = !hasAny
-		return st, nil
+		return st, rows.Err()
 	})
 }

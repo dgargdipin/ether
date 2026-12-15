@@ -72,6 +72,11 @@ func (c *Catalog) RecordConsoleReleaseEvidence(ctx context.Context, key core.Rat
 	if key == 0 || r.ID == "" {
 		return nil
 	}
+	tx, finish, err := store.BeginJoinedTx(ctx, c.db)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	hdr, dv, atmos := 0, 0, 0
 	if r.Info.HDR10 {
 		hdr = 1
@@ -86,7 +91,7 @@ func (c *Catalog) RecordConsoleReleaseEvidence(ctx context.Context, key core.Rat
 	// signal; update or clear any prior row for that release without inserting
 	// an already-expired tombstone on every feed item.
 	if verifiedUntil <= 0 && cacheUntil <= 0 && cached < 0 {
-		res, err := c.db.ExecContext(ctx, `UPDATE catalog_release_evidence SET
+		res, err := tx.ExecContext(ctx, `UPDATE catalog_release_evidence SET
 			cache_until=CASE WHEN policy=? AND info_hash=? THEN cache_until ELSE 0 END,
 			cached=CASE WHEN policy=? AND info_hash=? THEN cached ELSE -1 END,
 			info_hash=?,policy=?,verified_until=0,height=?,hdr=?,dv=?,atmos=?
@@ -95,18 +100,29 @@ func (c *Catalog) RecordConsoleReleaseEvidence(ctx context.Context, key core.Rat
 		if err != nil {
 			return err
 		}
-		_, _ = c.db.ExecContext(ctx, `DELETE FROM catalog_release_audio_langs WHERE rating_key=? AND release_id=? AND source_id=?`, int64(key), r.ID, source)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_release_audio_langs WHERE rating_key=? AND release_id=? AND source_id=?`, int64(key), r.ID, source); err != nil {
+			return err
+		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			_, _ = c.db.ExecContext(ctx, `DELETE FROM catalog_release_evidence WHERE rating_key=? AND release_id=? AND source_id=? AND verified_until<=0 AND cache_until<=0`, int64(key), r.ID, source)
+			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_release_evidence WHERE rating_key=? AND release_id=? AND source_id=? AND verified_until<=0 AND cache_until<=0`, int64(key), r.ID, source); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
 			c.writeGen.Add(1)
 		}
 		return nil
 	}
-	_, err := c.db.ExecContext(ctx, `INSERT INTO catalog_release_evidence(rating_key,release_id,source_id,info_hash,policy,verified_until,cache_until,cached,height,hdr,dv,atmos) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rating_key,release_id,source_id) DO UPDATE SET info_hash=excluded.info_hash,policy=excluded.policy,verified_until=excluded.verified_until,cache_until=CASE WHEN excluded.cached<0 AND catalog_release_evidence.policy=excluded.policy AND catalog_release_evidence.info_hash=excluded.info_hash THEN catalog_release_evidence.cache_until ELSE excluded.cache_until END,cached=CASE WHEN excluded.cached<0 AND catalog_release_evidence.policy=excluded.policy AND catalog_release_evidence.info_hash=excluded.info_hash THEN catalog_release_evidence.cached ELSE excluded.cached END,height=excluded.height,hdr=excluded.hdr,dv=excluded.dv,atmos=excluded.atmos`, int64(key), r.ID, source, r.InfoHash, policy, verifiedUntil, cacheUntil, cached, r.Info.Height, hdr, dv, atmos)
+	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_release_evidence(rating_key,release_id,source_id,info_hash,policy,verified_until,cache_until,cached,height,hdr,dv,atmos) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rating_key,release_id,source_id) DO UPDATE SET info_hash=excluded.info_hash,policy=excluded.policy,verified_until=excluded.verified_until,cache_until=CASE WHEN excluded.cached<0 AND catalog_release_evidence.policy=excluded.policy AND catalog_release_evidence.info_hash=excluded.info_hash THEN catalog_release_evidence.cache_until ELSE excluded.cache_until END,cached=CASE WHEN excluded.cached<0 AND catalog_release_evidence.policy=excluded.policy AND catalog_release_evidence.info_hash=excluded.info_hash THEN catalog_release_evidence.cached ELSE excluded.cached END,height=excluded.height,hdr=excluded.hdr,dv=excluded.dv,atmos=excluded.atmos`, int64(key), r.ID, source, r.InfoHash, policy, verifiedUntil, cacheUntil, cached, r.Info.Height, hdr, dv, atmos)
 	if err != nil {
 		return err
 	}
-	_, _ = c.db.ExecContext(ctx, `DELETE FROM catalog_release_audio_langs WHERE rating_key=? AND release_id=? AND source_id=?`, int64(key), r.ID, source)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_release_audio_langs WHERE rating_key=? AND release_id=? AND source_id=?`, int64(key), r.ID, source); err != nil {
+		return err
+	}
 	if verifiedUntil > 0 && len(r.Info.Languages) > 0 {
 		seen := make(map[string]struct{}, len(r.Info.Languages))
 		for _, rawLang := range r.Info.Languages {
@@ -118,8 +134,13 @@ func (c *Catalog) RecordConsoleReleaseEvidence(ctx context.Context, key core.Rat
 				continue
 			}
 			seen[norm] = struct{}{}
-			_, _ = c.db.ExecContext(ctx, `INSERT INTO catalog_release_audio_langs(rating_key,release_id,source_id,policy,verified_until,lang) VALUES(?,?,?,?,?,?) ON CONFLICT(rating_key,release_id,source_id,lang) DO UPDATE SET policy=excluded.policy,verified_until=excluded.verified_until`, int64(key), r.ID, source, policy, verifiedUntil, norm)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_release_audio_langs(rating_key,release_id,source_id,policy,verified_until,lang) VALUES(?,?,?,?,?,?) ON CONFLICT(rating_key,release_id,source_id,lang) DO UPDATE SET policy=excluded.policy,verified_until=excluded.verified_until`, int64(key), r.ID, source, policy, verifiedUntil, norm); err != nil {
+				return err
+			}
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	c.writeGen.Add(1)
 	return nil

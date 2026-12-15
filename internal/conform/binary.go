@@ -2,6 +2,8 @@ package conform
 
 import (
 	"fmt"
+	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -48,26 +50,65 @@ func CompareBinary(a, b Response) Report {
 	return r
 }
 func knownDefect(r Response) bool {
-	if r.ReferenceDefect == nil || r.ReferenceDefect.ID != "emby-suffix-range-ignored" || r.RangeKind != "suffix" || r.Status != 206 || !r.Truncated || r.BodyLength != 65537 || r.Headers.Get("Content-Length") != "65537" {
+	return r.ReferenceDefect != nil && r.ReferenceDefect.ID == "emby-suffix-range-ignored" && r.Truncated && IsEmbySuffixRangeDefect(r)
+}
+
+// IsEmbySuffixRangeDefect recognizes the exact response to Emby's suffix probe.
+func IsEmbySuffixRangeDefect(r Response) bool {
+	if r.RangeKind != "suffix" || r.Status != http.StatusPartialContent || r.BodyLength != 65537 || r.Headers.Get("Content-Length") != "65537" {
 		return false
 	}
-	var first, last, total int64
-	_, err := fmt.Sscanf(r.Headers.Get("Content-Range"), "bytes %d-%d/%d", &first, &last, &total)
+	if r.RequestRange != "" && r.RequestRange != BinaryProbeRange("suffix", 0) {
+		return false
+	}
+	first, last, total, err := ParseContentRange(r.Headers.Get("Content-Range"))
 	return err == nil && first == 0 && last == 65536 && total > 65537
+}
+
+var contentRangePattern = regexp.MustCompile(`^(?i:bytes) ([0-9]+)-([0-9]+)/([0-9]+)$`)
+
+// ParseContentRange parses a complete byte range with a known resource length.
+func ParseContentRange(value string) (start, end, total int64, err error) {
+	parts := contentRangePattern.FindStringSubmatch(value)
+	if parts != nil {
+		start, startErr := strconv.ParseInt(parts[1], 10, 64)
+		end, endErr := strconv.ParseInt(parts[2], 10, 64)
+		total, totalErr := strconv.ParseInt(parts[3], 10, 64)
+		if startErr == nil && endErr == nil && totalErr == nil && start <= end && end < total {
+			return start, end, total, nil
+		}
+	}
+	return 0, 0, 0, fmt.Errorf("invalid Content-Range")
+}
+
+// BinaryProbeRange builds the Range header for a standard 64 KiB probe.
+// The middle probe needs the resource length from preflight.
+func BinaryProbeRange(kind string, total int64) string {
+	switch kind {
+	case "start":
+		return "bytes=0-65535"
+	case "middle":
+		start := total / 2
+		return fmt.Sprintf("bytes=%d-%d", start, min(start+65535, total-1))
+	case "suffix":
+		return "bytes=-65536"
+	default:
+		return ""
+	}
 }
 
 // ValidateBinary checks a live response against strict byte-range semantics.
 func ValidateBinary(r Response) error { return checkRange(r) }
 
 func checkRange(r Response) error {
-	if r.Status != 206 {
+	if r.Status != http.StatusPartialContent {
 		return fmt.Errorf("expected status 206, got %d", r.Status)
 	}
-	var start, end, total int64
-	if _, err := fmt.Sscanf(r.Headers.Get("Content-Range"), "bytes %d-%d/%d", &start, &end, &total); err != nil {
-		return fmt.Errorf("invalid Content-Range")
+	start, end, total, err := ParseContentRange(r.Headers.Get("Content-Range"))
+	if err != nil {
+		return err
 	}
-	if total <= 0 || start < 0 || end < start || end >= total || end-start+1 != r.BodyLength || r.BodyLength > 65536 {
+	if end-start+1 != r.BodyLength || r.BodyLength > 65536 {
 		return fmt.Errorf("inconsistent Content-Range and body length")
 	}
 	if v := r.Headers.Get("Content-Length"); v != "" {
@@ -76,27 +117,18 @@ func checkRange(r Response) error {
 			return fmt.Errorf("inconsistent Content-Length")
 		}
 	}
+	requestRange := r.RequestRange
 	switch r.RangeKind {
-	case "start":
-		if start != 0 {
-			return fmt.Errorf("range does not start at zero")
-		}
-	case "middle":
-		if start != total/2 {
-			return fmt.Errorf("range does not start at midpoint")
+	case "start", "middle", "suffix":
+		// Older fixtures only recorded the kind. Derive the same probe for them.
+		if requestRange == "" {
+			requestRange = BinaryProbeRange(r.RangeKind, total)
 		}
 	case "captured":
-		if err := checkRequestedRange(r.RequestRange, start, end, total); err != nil {
-			return err
-		}
-	case "suffix":
-		if end != total-1 {
-			return fmt.Errorf("range does not end at file end")
-		}
 	default:
 		return fmt.Errorf("unknown range kind")
 	}
-	return nil
+	return checkRequestedRange(requestRange, start, end, total)
 }
 
 func checkRequestedRange(value string, start, end, total int64) error {

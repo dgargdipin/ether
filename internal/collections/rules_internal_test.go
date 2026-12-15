@@ -16,11 +16,55 @@ func cr(field, op string, v any) core.CollectionRule {
 	return core.CollectionRule{Field: field, Op: op, Value: b}
 }
 
+func TestDraftRatingVotes(t *testing.T) {
+	rating := cr("rating", "gte", 8)
+	genre := cr("genre", "is", "Comedy")
+	explicit := cr("votes", "gte", 500)
+	if got := withDraftRatingVotes([]core.CollectionRule{rating, explicit}, MatchAll); !reflect.DeepEqual(got, []core.CollectionRule{rating, explicit}) {
+		t.Fatalf("changed the supplied votes: %v", got)
+	}
+	rules, err := compileRules(withDraftRatingVotes([]core.CollectionRule{rating, genre}, MatchAny))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		title entry
+		want  bool
+	}{
+		{entry{rating: 10, votes: 1}, false},
+		{entry{rating: 8, votes: 100}, true},
+		{entry{rating: 10, votes: 99}, false},
+		{entry{rating: 4, votes: 1, genresLC: []string{"comedy"}}, true},
+	} {
+		if got := matchesRules(&cand{e: &tc.title}, rules, MatchAny, &evalCtx{}); got != tc.want {
+			t.Errorf("rating %v, votes %d, genres %v: match = %v; want %v", tc.title.rating, tc.title.votes, tc.title.genresLC, got, tc.want)
+		}
+	}
+}
+
+func TestMissingNumericMetadataNeverMatches(t *testing.T) {
+	for _, field := range []string{"rating", "votes", "popularity", "runtime"} {
+		for _, rule := range []core.CollectionRule{
+			cr(field, "lte", 0), cr(field, "gte", 0), cr(field, "is", 0),
+			cr(field, "isNot", 1), cr(field, "in", []int{0, 1}),
+			cr(field, "notIn", []int{1, 2}), cr(field, "between", []int{0, 1}),
+		} {
+			compiled, err := compileRule(rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if compiled.match(&entry{}, &evalCtx{}) {
+				t.Errorf("missing %s matched %s %s", field, rule.Op, rule.Value)
+			}
+		}
+	}
+}
+
 func TestRuleEvaluationTable(t *testing.T) {
 	now := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
 	e := &entry{
 		key: core.MovieKey(1), typ: core.TypeMovie, title: "Heist", year: 1985,
-		released: time.Date(1985, 7, 3, 0, 0, 0, 0, time.UTC).Unix(), added: now.Add(-5 * 24 * time.Hour).Unix(),
+		released: time.Date(1985, 7, 3, 0, 0, 0, 0, time.UTC).Unix(), displayAdded: now.Add(-5 * 24 * time.Hour).Unix(),
 		runtime: 116, rating: 8.3, votes: 19000, pop: 75, lang: "en", crating: "PG-13", collID: 264,
 		genresLC: []string{"adventure", "comedy", "science fiction"}, countriesLC: []string{"united states of america"},
 		studiosLC: []string{"amblin entertainment"}, keywordsLC: []string{"time travel", "delorean"},
@@ -75,8 +119,8 @@ func TestRuleEvaluationTable(t *testing.T) {
 		{"released gte relative", cr("released", "gte", "-2y"), false},
 		{"released within", cr("released", "within", "45y"), true},
 		{"released within days", cr("released", "within", 30), false},
-		{"added within", cr("addedAt", "within", "7d"), true},
-		{"added within short", cr("addedAt", "within", "2d"), false},
+		{"added within", cr("displayAddedAt", "within", "7d"), true},
+		{"added within short", cr("displayAddedAt", "within", "2d"), false},
 	}
 	ec := &evalCtx{now: now}
 	for _, c := range cases {
@@ -345,6 +389,33 @@ func TestOriginalLanguageAndOriginAreIndependent(t *testing.T) {
 		englishInKorea := &entry{lang: "en", countriesLC: []string{stored}}
 		if language[0].matchTags(englishInKorea) || !country[0].matchTags(englishInKorea) {
 			t.Fatalf("production origin %q must match independently of language", stored)
+		}
+	}
+}
+
+func TestParseMDBListShareURL(t *testing.T) {
+	const token = "Fixture_aB-012"
+	for _, raw := range []string{
+		"https://mdblist.com/lists/share/" + token + "/",
+		"https://mdblist.com/share/" + token,
+		"https://api.mdblist.com/lists/share/" + token,
+		"https://api.mdblist.com/lists/share/" + token + "/items?apikey=ignore-me",
+		"https://mdblist.com/lists/alice/next-up?share_token=" + token,
+		"https://mdblist.com/lists/alice/next-up?share=" + token,
+		"https://mdblist.com/lists/alice/next-up?token=" + token,
+	} {
+		path, query, err := parseMDBListURL(raw)
+		if err != nil || path != "/lists/share/"+token || len(query) != 0 {
+			t.Errorf("parse %q = %q, %v, %v", raw, path, query, err)
+		}
+	}
+	for _, raw := range []string{
+		"https://example.com/lists/share/" + token,
+		"https://mdblist.com/lists/share/%2e%2e",
+		"https://mdblist.com/lists/alice/next-up?share_token=",
+	} {
+		if _, _, err := parseMDBListURL(raw); err == nil {
+			t.Errorf("accepted invalid share link %q", raw)
 		}
 	}
 }

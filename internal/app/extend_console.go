@@ -91,7 +91,7 @@ func consolePages() []consolePage {
 			Route: "/collections", NavGroup: extend.NavGroupLibrary, InNav: true, Mobile: true,
 			Keywords: T("studio templates rows"),
 		}},
-		{id: "recommendations", label: T("Home screens"), icon: "LayoutTemplate", order: 30, meta: extend.PageMeta{
+		{id: "recommendations", label: T("Home Screens"), icon: "LayoutTemplate", order: 30, meta: extend.PageMeta{
 			Route: "/recommendations", NavGroup: extend.NavGroupLibrary, InNav: true,
 			Keywords: T("home rows pages designer layout personalized curated library recommended plex"),
 		}},
@@ -123,7 +123,7 @@ func consolePages() []consolePage {
 		{id: "sources", label: T("Sources"), icon: "Network", order: 10, meta: extend.PageMeta{
 			Route: "/sources", NavGroup: extend.NavGroupStreaming, InNav: true,
 			Sections: []extend.PageSection{
-				section("debrid", T("Debrid"), T("real-debrid realdebrid torbox alldebrid premiumize debrid-link debridlink offcloud torrent cached")),
+				section("debrid", T("Debrid"), extend.T("real-debrid realdebrid torbox torrin alldebrid premiumize debrid-link debridlink offcloud torrent cached")),
 				section("usenet", T("Usenet"), T("nntp backfill connections")),
 				section("iptv", T("IPTV"), T("m3u xmltv playlist")),
 				section("indexers", T("Indexers"), T("newznab torznab torrent built-in sites definitions cardigann flaresolverr prowlarr stremio addon budget api")),
@@ -219,6 +219,14 @@ func consolePages() []consolePage {
 			Route: "/cluster", NavGroup: extend.NavGroupSystem, InNav: true,
 			Keywords: T("high availability ha nodes failover postgres postgresql join token weight leader"),
 		}},
+		{id: "problems", label: T("Problems"), icon: "CircleAlert", order: 15, meta: extend.PageMeta{
+			Route: "/problems", NavGroup: extend.NavGroupSystem, InNav: true,
+			Keywords: T("problems errors failures alerts health issues broken not working"),
+			Sections: []extend.PageSection{
+				section("open", T("Open"), T("current problems needs attention")),
+				section("resolved", T("Resolved"), T("fixed recovered past problems history")),
+			},
+		}},
 		{id: "maintenance", label: T("Maintenance"), icon: "LifeBuoy", order: 30, meta: extend.PageMeta{
 			Route: "/maintenance", NavGroup: extend.NavGroupSystem, InNav: true,
 			Keywords: T("server maintenance"),
@@ -234,12 +242,12 @@ func consolePages() []consolePage {
 			Route:    "/maintenance/updates",
 			Keywords: T("version channel beta maintenance window update now install"),
 		}},
-		{id: "troubleshooting", label: T("Troubleshooting"), order: 73, meta: extend.PageMeta{
-			Route:    "/maintenance/troubleshooting",
-			Keywords: T("local file test playback"),
+		{id: "troubleshooting", label: T("Server checks"), order: 73, meta: extend.PageMeta{
+			Route:    "/problems?checks=1",
+			Keywords: T("crash watcher uptime heartbeat outage local file test playback"),
 		}},
 		{id: "logs", label: T("Logs"), order: 74, meta: extend.PageMeta{
-			Route:    "/maintenance/logs",
+			Route:    "/problems/logs",
 			Keywords: T("errors debug support zip record a problem"),
 		}},
 	}
@@ -255,13 +263,13 @@ func consoleCommands() []extend.Descriptor {
 	}
 	cmds := []cmd{
 		{id: "record-problem", label: T("Record a problem"), order: 10, meta: extend.CommandMeta{
-			Route: "/maintenance/logs?record=1", Keywords: T("support zip diagnostic capture")}},
+			Route: "/problems/open?record=1", Keywords: T("support zip diagnostic capture")}},
 		{id: "add-indexer", label: T("Add an indexer"), order: 20, meta: extend.CommandMeta{
 			Route: "/sources/indexers", Keywords: T("newznab prowlarr")}},
 		{id: "add-usenet-provider", label: T("Add a Usenet provider"), order: 30, meta: extend.CommandMeta{
 			Route: "/sources/usenet", Keywords: T("nntp")}},
 		{id: "add-debrid-provider", label: T("Add a debrid provider"), order: 40, meta: extend.CommandMeta{
-			Route: "/sources/debrid", Keywords: T("real-debrid torbox alldebrid premiumize debrid-link debridlink offcloud torrent")}},
+			Route: "/sources/debrid", Keywords: extend.T("real-debrid torbox torrin alldebrid premiumize debrid-link debridlink offcloud torrent")}},
 		{id: "new-collection", label: T("New collection"), order: 50, meta: extend.CommandMeta{
 			Route: "/collections/new", Keywords: T("create")}},
 		{id: "new-notification-channel", label: T("New notification channel"), order: 60, meta: extend.CommandMeta{

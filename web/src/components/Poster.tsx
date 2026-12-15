@@ -25,6 +25,7 @@ export function PosterCard({
   onClick,
   className,
   showMeta = true,
+  subtitle = titleSubtitle(item),
   actions,
   eager,
 }: {
@@ -34,6 +35,7 @@ export function PosterCard({
   onClick?: () => void;
   className?: string;
   showMeta?: boolean;
+  subtitle?: string;
   actions?: ReactNode;
   eager?: boolean;
 }) {
@@ -43,6 +45,7 @@ export function PosterCard({
       <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md shadow-sm ring-1 ring-border-subtle transition duration-200 group-hover:shadow-md group-hover:ring-border-strong motion-safe:group-hover:-translate-y-0.5">
         <Artwork
           src={item.poster}
+          mediaClass={item.mediaClass}
           alt={item.title}
           title={item.title}
           className="size-full"
@@ -70,7 +73,7 @@ export function PosterCard({
           <p className="truncate text-xs font-medium text-fg" title={item.title}>
             {item.title}
           </p>
-          <p className="truncate text-[11px] text-fg-muted">{titleSubtitle(item)}</p>
+          <p className="truncate text-[11px] text-fg-muted">{subtitle}</p>
         </div>
       ) : null}
     </>
@@ -108,12 +111,14 @@ export function Shelf({
   reasons,
   posterWidth = "w-28 sm:w-32",
   ariaLabel,
+  onSelect,
   empty,
 }: {
   items: TitleCard[];
   reasons?: Record<string, string>;
   posterWidth?: string;
   ariaLabel: string;
+  onSelect?: (item: TitleCard) => void;
   empty?: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -134,7 +139,11 @@ export function Shelf({
       >
         {items.map((it, i) => (
           <div key={`${it.key}-${i}`} role="listitem" className={cn("shrink-0", posterWidth)}>
-            <PosterCard item={it} reason={reasons?.[it.key]} />
+            <PosterCard
+              item={it}
+              reason={reasons?.[it.key]}
+              onClick={onSelect ? () => onSelect(it) : undefined}
+            />
           </div>
         ))}
       </div>
@@ -171,13 +180,17 @@ export function PosterGrid({
   items,
   reasons,
   caption,
+  subtitle,
   onSelect,
   badge,
+  itemClassName,
   className,
 }: {
   items: TitleCard[];
   reasons?: Record<string, string>;
-  caption?: (item: TitleCard) => string;
+  caption?: (item: TitleCard) => ReactNode;
+  subtitle?: (item: TitleCard) => string | undefined;
+  itemClassName?: (item: TitleCard) => string | undefined;
   onSelect?: (item: TitleCard) => void;
   /** A corner badge per card (a rank, an age rating). */
   badge?: (item: TitleCard, index: number) => ReactNode;
@@ -195,8 +208,10 @@ export function PosterGrid({
         <div key={`${it.key}-${i}`} role="listitem">
           <PosterCard
             item={it}
+            subtitle={subtitle?.(it)}
             reason={reasons?.[it.key]}
             badge={badge?.(it, i)}
+            className={itemClassName?.(it)}
             onClick={onSelect ? () => onSelect(it) : undefined}
             eager={i < 12}
           />

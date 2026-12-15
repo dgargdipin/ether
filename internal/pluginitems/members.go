@@ -3,6 +3,7 @@ package pluginitems
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -76,7 +77,7 @@ func writeMembersTx(ctx context.Context, tx *sql.Tx, isPG bool, ref core.ItemRef
 		return err
 	}
 	if count == 0 {
-		return nil
+		return syncPlaylistOrderTx(ctx, tx, ref, count)
 	}
 	members := `SELECT ?, CAST(m.key AS INTEGER), m.value FROM json_each(?) m WHERE TRUE`
 	if isPG {
@@ -87,7 +88,136 @@ INSERT INTO plugin_item_members(item_ref, position, member_ref)
 `+members+`
 ON CONFLICT(item_ref, position) DO UPDATE SET member_ref = excluded.member_ref
 WHERE plugin_item_members.member_ref <> excluded.member_ref`, string(ref), membersJSON)
-	return err
+	if err != nil {
+		return err
+	}
+	return syncPlaylistOrderTx(ctx, tx, ref, count)
+}
+
+// Display membership admits only stored items. Raw traversal uses a left join
+// so a missing item still occupies its named slot.
+const displayMembers = "plugin_item_members m JOIN plugin_items i ON i.item_ref = m.member_ref"
+
+func displayMemberPredicate(listRef core.ItemRef, levels []string) (string, []any) {
+	where, args := "m.item_ref = ?", []any{string(listRef)}
+	if len(levels) > 0 {
+		where += " AND i.level IN (" + store.Placeholders(len(levels)) + ")"
+		for _, level := range levels {
+			args = append(args, level)
+		}
+	}
+	return where, args
+}
+
+type DisplayMemberQuery struct {
+	ListRef core.ItemRef
+	Levels  []string
+	Cursor  string
+	Limit   int
+}
+
+func displayMemberPosition(cursor string) (after, offset int) {
+	after = -1
+	if position, count, ok := strings.Cut(cursor, ":"); ok {
+		after, _ = strconv.Atoi(position)
+		offset, _ = strconv.Atoi(count)
+	} else {
+		offset, _ = strconv.Atoi(cursor)
+	}
+	return max(after, -1), max(offset, 0)
+}
+
+func (s *Service) ReadDisplayMembers(ctx context.Context, q DisplayMemberQuery) (BrowsePage, int, error) {
+	after, offset := displayMemberPosition(q.Cursor)
+	limit := q.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	where, args := displayMemberPredicate(q.ListRef, q.Levels)
+	var page BrowsePage
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+displayMembers+" WHERE "+where, args...).Scan(&page.Total); err != nil {
+		return BrowsePage{}, offset, err
+	}
+	page.TotalExact = true
+	sqlOffset := offset
+	if after >= 0 {
+		sqlOffset = 0
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT "+prefixedItemCols("i.")+", m.position"+displayMemberWindow(where),
+		append(args, after, limit+1, sqlOffset)...)
+	if err != nil {
+		return BrowsePage{}, offset, err
+	}
+	defer rows.Close()
+	var position int
+	for rows.Next() {
+		if len(page.Items) == limit {
+			page.NextCursor = displayMemberCursor(position, offset+limit)
+			break
+		}
+		item, _, _, err := scanItemRowExtra(rows, &position)
+		if err != nil {
+			return BrowsePage{}, offset, err
+		}
+		page.Items = append(page.Items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return BrowsePage{}, offset, err
+	}
+	if err := rows.Close(); err != nil {
+		return BrowsePage{}, offset, err
+	}
+	return page, offset, s.hydrateArtSlice(ctx, page.Items)
+}
+
+func displayMemberCursor(position, count int) string {
+	return strconv.Itoa(position) + ":" + strconv.Itoa(count)
+}
+
+func displayMemberWindow(where string) string {
+	return " FROM " + displayMembers + " WHERE " + where + " AND m.position > ? ORDER BY m.position LIMIT ? OFFSET ?"
+}
+
+func (s *Service) SkipDisplayMembers(ctx context.Context, q DisplayMemberQuery, n int) (string, int, bool, error) {
+	if n <= 0 {
+		return "", 0, false, nil
+	}
+	after, offset := displayMemberPosition(q.Cursor)
+	where, args := displayMemberPredicate(q.ListRef, q.Levels)
+	if after < 0 {
+		n += offset
+	}
+	positions, err := s.displayMemberBoundary(ctx, where, args, after, n-1)
+	if err != nil {
+		return "", 0, false, err
+	}
+	if len(positions) == 2 {
+		skipped := n
+		if after < 0 {
+			skipped -= offset
+		}
+		return displayMemberCursor(positions[0], offset+skipped), skipped, true, nil
+	}
+	var total int
+	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+displayMembers+" WHERE "+where, args...).Scan(&total)
+	return "", max(total-offset, 0), err == nil, err
+}
+
+func (s *Service) displayMemberBoundary(ctx context.Context, where string, args []any, after, offset int) ([]int, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT m.position"+displayMemberWindow(where), append(args, after, 2, offset)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var positions []int
+	for rows.Next() {
+		var position int
+		if err := rows.Scan(&position); err != nil {
+			return nil, err
+		}
+		positions = append(positions, position)
+	}
+	return positions, rows.Err()
 }
 
 // CountMembersMany counts the stored members of explicit lists in batches.
@@ -102,8 +232,7 @@ func (s *Service) CountMembersMany(ctx context.Context, refs []core.ItemRef) (ma
 		}
 		params := strings.Repeat("?,", len(args)-1) + "?"
 		rows, err := s.db.QueryContext(ctx, `
-			SELECT m.item_ref, COUNT(*) FROM plugin_item_members m
-			JOIN plugin_items i ON i.item_ref = m.member_ref
+			SELECT m.item_ref, COUNT(*) FROM `+displayMembers+`
 			WHERE m.item_ref IN (`+params+`)
 			GROUP BY m.item_ref`, args...)
 		if err != nil {
@@ -138,39 +267,8 @@ func (s *Service) MembersPage(ctx context.Context, listRef core.ItemRef, offset,
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plugin_item_members WHERE item_ref = ?`, string(listRef)).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	if limit <= 0 || limit > 500 {
-		limit = 200
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT m.member_ref FROM plugin_item_members m JOIN plugin_items i ON i.item_ref = m.member_ref
-		WHERE m.item_ref = ? ORDER BY m.position LIMIT ? OFFSET ?`, string(listRef), limit, max(offset, 0))
-	if err != nil {
-		return nil, 0, err
-	}
-	var refs []core.ItemRef
-	for rows.Next() {
-		var ref string
-		if err := rows.Scan(&ref); err != nil {
-			rows.Close()
-			return nil, 0, err
-		}
-		refs = append(refs, core.ItemRef(ref))
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, 0, err
-	}
-	items, err := s.fetchItemsByRefsWithArt(ctx, refs)
-	if err != nil {
-		return nil, 0, err
-	}
-	out := make([]core.KindItem, 0, len(refs))
-	for _, ref := range refs {
-		if item, ok := items[ref]; ok {
-			out = append(out, item)
-		}
-	}
-	return out, total, nil
+	page, _, err := s.ReadDisplayMembers(ctx, DisplayMemberQuery{ListRef: listRef, Cursor: strconv.Itoa(offset), Limit: limit})
+	return page.Items, total, err
 }
 
 // MemberKeysAfter returns a bounded window in position order. A missing item

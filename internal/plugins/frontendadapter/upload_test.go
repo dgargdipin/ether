@@ -216,7 +216,9 @@ func TestAdapterUploadLifecycle(t *testing.T) {
 		t.Fatalf("ordinary cache did not evict: %v", err)
 	}
 
-	store, err = blobcache.OpenDurableStore(storageDir, nil, nil)
+	store, err = blobcache.OpenDurableStore(storageDir, nil, func(string) (blobcache.DurableQuota, int) {
+		return blobcache.DurableQuota{Bytes: 20 << 20}, 0
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,13 +230,6 @@ func TestAdapterUploadLifecycle(t *testing.T) {
 		t.Fatalf("saved size = %d", src.Size())
 	}
 	src.Close()
-	savedPaths, _ := filepath.Glob(filepath.Join(storageDir, "saved", "*", "*"))
-	if len(savedPaths) != 1 {
-		t.Fatal("expected one durable file")
-	}
-	if err := os.Truncate(savedPaths[0], blobcache.DurableDefaultBytes); err != nil {
-		t.Fatal(err)
-	}
 	u, err := store.BeginUpload(decl.PluginID, 1)
 	if err != nil {
 		t.Fatal(err)

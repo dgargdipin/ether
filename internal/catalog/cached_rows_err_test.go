@@ -81,6 +81,8 @@ func (c *trajStubConn) QueryContext(_ context.Context, query string, _ []driver.
 	switch {
 	case strings.Contains(query, "FROM catalog_episode_order"):
 		return &trajStubRows{cols: []string{"has_layouts"}, data: [][]driver.Value{{false}}}, nil
+	case strings.Contains(query, "FROM schema_migrations"):
+		return &trajStubRows{cols: []string{"has_collections"}, data: [][]driver.Value{{false}}}, nil
 	case strings.Contains(query, "FROM catalog_viewer_rules"):
 		return &trajStubRows{cols: []string{"viewer_id", "document", "revision"}}, nil
 	case strings.Contains(query, "FROM catalog_owner_includes"):

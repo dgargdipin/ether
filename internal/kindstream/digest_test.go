@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -77,6 +79,33 @@ func TestReleaseSourceDigestMismatchFailsOpen(t *testing.T) {
 	}
 }
 
+func TestReleaseSourceDigestAlternatives(t *testing.T) {
+	payload := []byte("another good dump")
+	src := releaseSource(func(s *core.PlayableSource) {
+		s.SHA256 = strings.Repeat("0", 64)
+		s.SHA256s = []string{fmt.Sprintf("%X", sha256.Sum256(payload))}
+		s.SHA1 = fmt.Sprintf("%x", sha1.Sum(payload))
+		s.SHA1s = []string{strings.Repeat("0", 40)}
+		s.CRC32s = []string{"00000000", fmt.Sprintf("%08x", crc32.ChecksumIEEE(payload))}
+	})
+	bs, err := Open(context.Background(), src, releaseDeps(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs.Close()
+
+	src.CRC32s = []string{"00000000"}
+	if _, err := Open(context.Background(), src, releaseDeps(payload)); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("CRC32 mismatch with other kinds matching: %v", err)
+	}
+	for _, invalid := range [][]string{{"0"}, {"zzzzzzzz"}, slices.Repeat([]string{"00000000"}, 65)} {
+		src.CRC32s = invalid
+		if _, err := Open(context.Background(), src, Deps{}); !errors.Is(err, ErrPluginAnswer) {
+			t.Fatalf("invalid CRC32 list should fail before opening: %v", err)
+		}
+	}
+}
+
 // A source larger than maxBytes is hashed as it streams: the read that
 // completes the file fails on a mismatch, and the source only ever
 // reports verified after the whole file matched.
@@ -84,7 +113,7 @@ func TestReleaseSourceStreamingDigest(t *testing.T) {
 	payload := []byte("0123456789abcdef0123456789")
 	sum := sha256.Sum256(payload)
 	src := releaseSource(func(s *core.PlayableSource) {
-		s.SHA256 = hex.EncodeToString(sum[:])
+		s.SHA256s = []string{strings.Repeat("0", 64), hex.EncodeToString(sum[:])}
 		s.MaxBytes = 4 // force the streaming path
 	})
 	bs, err := Open(context.Background(), src, releaseDeps(payload))
@@ -116,6 +145,9 @@ func TestReleaseSourceStreamingDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bs.Close()
+	if _, err := bs.ReadAt(make([]byte, 1), bs.Size()-1); err != nil {
+		t.Fatalf("tail read before sequential verification: %v", err)
+	}
 	if _, err := io.ReadAll(io.NewSectionReader(bs, 0, bs.Size())); !errors.Is(err, ErrDigestMismatch) {
 		t.Fatalf("streaming mismatch err = %v, want ErrDigestMismatch", err)
 	}

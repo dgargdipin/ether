@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
@@ -81,7 +82,7 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 			if e = rows.Scan(&id, &rec.expires, &payload); e != nil {
 				return nil, e
 			}
-			if rec.expires <= s.o.Now().UnixMilli() || json.Unmarshal([]byte(payload), &rec.snapshot) != nil {
+			if rec.expires <= s.o.Now().UnixMilli() || json.Unmarshal([]byte(payload), &rec.snapshot) != nil || rowtext.Locale(rec.snapshot.Locale) != rowtext.Locale(first.Device.Language) {
 				return nil, ErrRowViewStale
 			}
 			out[id] = rec
@@ -97,6 +98,20 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 	records, err := load(nil)
 	if err != nil {
 		return nil, err
+	}
+	if s.o.ScopePlacement != nil {
+		snap := records[ids[0].(string)].snapshot
+		samePlacement := true
+		for _, id := range ids[1:] {
+			other := records[id.(string)].snapshot
+			if other.Placement != snap.Placement || other.ViewID != snap.ViewID {
+				samePlacement = false
+				break
+			}
+		}
+		if samePlacement {
+			ctx = s.o.ScopePlacement(ctx, u, snap.Placement, snap.ViewID)
+		}
 	}
 	var refs []core.NeutralEntryRef
 	spans := make([]int, len(reqs)+1)
@@ -165,7 +180,11 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		}
 		start := min(q.Offset, len(entries))
 		end := min(start+q.Limit, len(entries))
-		page := frontend.RowViewPage{ExpiresAt: time.UnixMilli(rec.expires), RankedTop10: snap.Row.RankedTop10 || snap.Row.Layout.RankedTop10, Total: len(entries), TotalExact: !snap.Truncated, Truncated: snap.Truncated, More: end < len(entries), Entries: entries[start:end]}
+		description := &frontend.RowViewDescription{
+			RowView:    frontend.RowView{ID: q.ID, Key: snap.Row.ID, Title: snap.Row.Title, Kind: snap.Row.Kind, Purpose: snap.Row.Purpose, Layout: snap.Row.Layout, Rank: snap.Row.Rank, ExpiresAt: time.UnixMilli(rec.expires)},
+			Collection: snap.Row.Collection, Placement: snap.Placement, ViewID: snap.ViewID, Tab: snap.Tab, Item: snap.Item,
+		}
+		page := frontend.RowViewPage{Description: description, ExpiresAt: time.UnixMilli(rec.expires), RankedTop10: snap.Row.RankedTop10 || snap.Row.Layout.RankedTop10, Total: len(entries), TotalExact: !snap.Truncated, Truncated: snap.Truncated, More: end < len(entries), Entries: entries[start:end]}
 		pages[n] = page
 		offsets[n] = len(subjects)
 		if len(page.Entries) == 0 {
@@ -173,7 +192,7 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		}
 		imp := &core.NeutralImpression{RowID: snap.Row.ID, Kind: snap.Row.Kind, Title: snap.Row.Title, Purpose: snap.Row.Purpose, Rank: snap.Row.Rank, Situation: snap.Situation, Collection: snap.Row.Collection, Placement: string(snap.Placement), ViewID: snap.ViewID, Item: snap.Item}
 		for _, entry := range page.Entries {
-			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry)})
+			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist})
 			if entry.Title != nil {
 				imp.Items = append(imp.Items, entry.Title.Key)
 			}

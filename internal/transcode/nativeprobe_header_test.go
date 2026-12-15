@@ -6,6 +6,9 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type headerBudgetReader struct {
@@ -13,6 +16,63 @@ type headerBudgetReader struct {
 	bytesRead  atomic.Int64
 	maxOffset  atomic.Int64
 	readCalled atomic.Int64
+}
+
+func TestCompleteMatroskaSubtitleTracksAfterPartialProbe(t *testing.T) {
+	tracks := el(mkvTracks,
+		// No native video timing or decoder config. FFprobe supplied the
+		// playable audio and video facts, but omitted the picture subtitles.
+		el(mkvTrackEntry, elU(mkvTrackNumber, 1), elU(mkvTrackType, 1), elS(mkvCodecID, "V_MPEGH/ISO/HEVC")),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 2), elU(mkvTrackType, 2), elS(mkvCodecID, "A_TRUEHD")),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 7), elU(mkvTrackType, 0x11), elS(mkvCodecID, "S_HDMV/PGS"), elS(mkvLanguage, "eng"), elU(mkvFlagForced, 1)),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 8), elU(mkvTrackType, 0x11), elS(mkvCodecID, "S_VOBSUB")),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 9), elU(mkvTrackType, 0x11), elS(mkvCodecID, "S_DVBSUB")),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 10), elU(mkvTrackType, 0x11), elS(mkvCodecID, "S_TEXT/UTF8")),
+	)
+	file := append(el(mkvEBML, elS(mkvDocType, "matroska")), el(mkvSegment, tracks)...)
+	ctx := context.Background()
+	info := core.MediaInfo{Container: "mkv", Duration: time.Hour, StreamListIncomplete: true, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160},
+		{Index: 1, Type: "audio", Codec: "truehd", Channels: 8, SampleRate: 48000},
+		{Index: 3, Type: "subtitle", Codec: "unknown"},
+		{Index: 5, Type: "subtitle", Codec: "subrip", Title: "Existing text"},
+	}}
+	header := ReadMatroskaTracks(ctx, bytes.NewReader(file), int64(len(file)))
+	wrong := core.CloneMediaInfo(info)
+	wrong.Streams[2].Index = 0 // mismatched index is unsafe to supplement
+	CompleteMatroskaSubtitleTracks(&wrong, header)
+	if !wrong.StreamListIncomplete || len(wrong.Streams) != 4 {
+		t.Fatal("merged tracks with contradictory indexes")
+	}
+	if !NeedsMatroskaSubtitleTracks(&info) {
+		t.Fatal("did not identify an unknown subtitle codec")
+	}
+	CompleteMatroskaSubtitleTracks(&info, header)
+	if len(info.Streams) != 6 || info.StreamListIncomplete || info.Streams[1].Codec != "truehd" || info.Streams[5].Title != "Existing text" {
+		t.Fatalf("unexpected completed probe: %+v", info)
+	}
+	for i, codec := range []string{"pgs", "vobsub", "dvbsub"} {
+		index := i + 2
+		st := info.Streams[index]
+		if st.Type != "subtitle" || st.Codec != codec || st.Index != index || st.ContainerTrackID != i+7 || st.External {
+			t.Fatalf("subtitle %d: %+v", i, st)
+		}
+	}
+	if st := info.Streams[2]; st.Language != "eng" || !st.Forced {
+		t.Fatalf("PGS track lost its declaration: %+v", st)
+	}
+	if NeedsMatroskaSubtitleTracks(&info) {
+		t.Fatal("known subtitle codecs should skip completion")
+	}
+	info.Streams = info.Streams[:2]
+	CompleteMatroskaSubtitleTracks(&info, nil)
+	if !info.StreamListIncomplete {
+		t.Fatal("an unavailable header cannot confirm an empty subtitle list")
+	}
+	CompleteMatroskaSubtitleTracks(&info, header[:2])
+	if info.StreamListIncomplete {
+		t.Fatal("a matching header can confirm an empty subtitle list")
+	}
 }
 
 func (r *headerBudgetReader) ReadMetadataAtContext(_ context.Context, p []byte, off int64) (int, error) {

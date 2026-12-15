@@ -29,7 +29,8 @@ func (m *Manager) sessionVideoOff(s *session) bool {
 }
 
 func (m *Manager) probedNeedsVideoTranscode(info core.MediaInfo, caps core.ClientCaps) (core.Decision, bool) {
-	if info.Estimated || info.Video() == nil {
+	video := info.Video()
+	if info.Estimated || video == nil {
 		return core.Decision{}, false
 	}
 	if len(caps.VideoCodecs) == 0 && len(caps.Containers) == 0 && caps.MaxHeight == 0 &&
@@ -41,6 +42,14 @@ func (m *Manager) probedNeedsVideoTranscode(info core.MediaInfo, caps core.Clien
 		caps.NoVideoTranscode = true
 	}
 	opts := core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1}
+	// Source preparation checks video copy. The broker checks the selected
+	// tracks and available audio fallback when it chooses a playback path.
+	originalOpts := opts
+	originalOpts.MaxHeight = caps.MaxHeight
+	if caps.OriginalSourceVideoCandidate(info.Container, video.Codec) && caps.OriginalPlayback.SupportsVideo(info) &&
+		len(transcode.OriginalPlaybackBudgetRejection(info, caps, originalOpts, m.config().Transcode.RemoteMaxBitrateKbps)) == 0 {
+		return core.Decision{Kind: core.DecisionDirectPlay, Container: info.Container, VideoCodec: video.Codec, VideoCopy: true, Reason: "original_runtime"}, false
+	}
 	var dec core.Decision
 	if m.deps.Transcoder != nil {
 		dec = m.deps.Transcoder.Decide(info, caps, opts)
@@ -56,12 +65,22 @@ func (m *Manager) probedNeedsVideoTranscode(info core.MediaInfo, caps core.Clien
 	return dec, true
 }
 
-func (m *Manager) sessionNeedsVideoTranscode(s *session, g *generation, caps core.ClientCaps) bool {
+func (m *Manager) sourceNeedsVideoTranscode(ctx context.Context, info core.MediaInfo, caps core.ClientCaps) (core.Decision, bool) {
+	selection, _ := core.PlaybackSourceDecision(ctx)
+	if !info.Estimated && selection.DirectPlayCheck != nil {
+		if reason, checked := selection.DirectPlayCheck(info, caps); checked {
+			return core.Decision{Reason: reason}, reason != ""
+		}
+	}
+	return m.probedNeedsVideoTranscode(info, caps)
+}
+
+func (m *Manager) sessionNeedsVideoTranscode(ctx context.Context, s *session, g *generation, caps core.ClientCaps) bool {
 	if !m.videoOff(caps) || g == nil {
 		return false
 	}
 	info := g.infoSnapshot()
-	if _, needs := m.probedNeedsVideoTranscode(info, caps); needs {
+	if _, needs := m.sourceNeedsVideoTranscode(ctx, info, caps); needs {
 		return true
 	}
 	if info.Estimated || info.BitrateKbps <= 0 {

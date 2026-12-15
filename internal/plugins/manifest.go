@@ -13,7 +13,30 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/flows"
+	"github.com/braedonsaunders/ether/internal/updater"
 )
+
+// EtherVersionError identifies the minimum host version a plugin needs.
+type EtherVersionError struct {
+	Minimum string
+}
+
+func (e *EtherVersionError) Error() string {
+	return fmt.Sprintf("This plugin needs Ether %s or later. Update Ether and try again.", e.Minimum)
+}
+
+// CheckMinEther checks a requirement from a signed catalogue or a package.
+func CheckMinEther(minimum string) error {
+	minimum = strings.TrimSpace(minimum)
+	if minimum == "" {
+		return nil
+	}
+	order, err := updater.CompareVersions(updater.Version, minimum)
+	if err != nil || order < 0 {
+		return &EtherVersionError{Minimum: minimum}
+	}
+	return nil
+}
 
 // ParseManifest decodes manifest JSON. Unknown fields are ignored (SPEC
 // §5.1.1). Call Validate before trusting the result.
@@ -110,6 +133,7 @@ var capabilityKinds = map[Capability]map[Kind]bool{
 	CapListSource:      {KindIntegration: true, KindExtension: true},
 	CapPluginDirectory: {KindIntegration: true, KindExtension: true, KindSource: true},
 	CapMetadata:        {KindIntegration: true, KindExtension: true, KindSource: true},
+	CapSignIn:          {KindIntegration: true},
 	CapPosterBadges:    {KindIntegration: true, KindExtension: true, KindSource: true, KindContent: true},
 	CapLiveTV:          {KindLiveTVSource: true, KindContent: true},
 	CapSubtitles:       {KindIntegration: true, KindExtension: true},
@@ -226,6 +250,9 @@ func (m Manifest) Validate() error {
 	}
 	if e.Icon != "" && !strings.HasSuffix(strings.ToLower(e.Icon), ".svg") && !strings.HasPrefix(e.Icon, "http") {
 		add("ether.icon", "must be an SVG file")
+	}
+	if m.HasCapability(CapSignIn) && e.Runtime.Kind != "remote" {
+		add("ether.runtime.kind", "sign-in providers require a remote runtime")
 	}
 	if len(e.Contributes.Looks) > 0 && !m.HasCapability(CapLiveTVPack) {
 		add("ether.capabilities", "livetv_pack is required for style contributions")
@@ -461,6 +488,7 @@ func validateSettings(raw json.RawMessage, add func(string, string)) {
 		return
 	}
 	lintSettingsNode(doc, "ether.settings", add)
+	lintSettingsVisibility(doc, "ether.settings", "fields", add)
 }
 
 var settingKinds = map[string]bool{
@@ -469,6 +497,14 @@ var settingKinds = map[string]bool{
 	"list": true, "bytes": true, "hidden": true, "multiSelect": true,
 	"orderedList": true, "language": true, "viewer": true,
 	"collection": true, "folder": true, "url": true, "title": true,
+	"textarea": true, "color": true, "rows": true,
+}
+
+// rowColumnKinds are the kinds a rows field's columns may use: one value
+// each, nothing nested and nothing secret (rows are stored as plain JSON).
+var rowColumnKinds = map[string]bool{
+	"text": true, "textarea": true, "number": true, "bool": true,
+	"select": true, "color": true, "url": true, "viewer": true, "language": true,
 }
 
 // LintSettingsSchema validates a resolved settings schema document
@@ -491,6 +527,26 @@ func lintSettingsNode(node any, path string, add func(string, string)) {
 			} else if !settingKinds[k] {
 				add(path+".kind", "unknown field kind "+strconv.Quote(k))
 			}
+			if k == "rows" {
+				cols, _ := n["columns"].([]any)
+				if len(cols) == 0 {
+					add(path+".columns", "a rows field needs at least one column")
+				}
+				for i, c := range cols {
+					col, ok := c.(map[string]any)
+					if !ok {
+						add(fmt.Sprintf("%s.columns[%d]", path, i), "must be a field object")
+						continue
+					}
+					if _, hasKey := firstString(col, "key", "name", "id", "field"); !hasKey {
+						add(fmt.Sprintf("%s.columns[%d].key", path, i), "is required")
+					}
+					ck, _ := col["kind"].(string)
+					if !rowColumnKinds[ck] {
+						add(fmt.Sprintf("%s.columns[%d].kind", path, i), "a rows column cannot use the "+strconv.Quote(ck)+" kind")
+					}
+				}
+			}
 		}
 		if label, ok := n["label"].(string); ok && !strings.HasPrefix(label, "$t:") {
 			if msg := LintCopy(label, 40); msg != "" {
@@ -506,11 +562,90 @@ func lintSettingsNode(node any, path string, add func(string, string)) {
 			}
 		}
 		for key, v := range n {
+			if key == "visibleWhen" && !strings.HasSuffix(path, ".properties") {
+				continue
+			}
 			lintSettingsNode(v, path+"."+key, add)
 		}
 	case []any:
 		for i, v := range n {
 			lintSettingsNode(v, fmt.Sprintf("%s[%d]", path, i), add)
+		}
+	}
+}
+
+type settingsFieldLocation struct {
+	key, path string
+	field     map[string]any
+}
+
+// Top-level sections share one set of values. Nested groups and individual
+// rows have their own values, so their conditions refer to siblings.
+func lintSettingsVisibility(doc map[string]any, path, fieldList string, add func(string, string)) {
+	var fields []settingsFieldLocation
+	appendFields := func(raw any, path string) {
+		list, _ := raw.([]any)
+		for i, entry := range list {
+			if field, ok := entry.(map[string]any); ok {
+				key, _ := firstString(field, "key", "name", "id", "field")
+				fields = append(fields, settingsFieldLocation{key, fmt.Sprintf("%s[%d]", path, i), field})
+			}
+		}
+	}
+	appendFields(doc[fieldList], path+"."+fieldList)
+	groups, _ := doc["groups"].([]any)
+	for i, entry := range groups {
+		if group, ok := entry.(map[string]any); ok {
+			appendFields(group["fields"], fmt.Sprintf("%s.groups[%d].fields", path, i))
+		}
+	}
+	properties, _ := doc["properties"].(map[string]any)
+	for key, entry := range properties {
+		if field, ok := entry.(map[string]any); ok {
+			fields = append(fields, settingsFieldLocation{key, path + ".properties." + key, field})
+		}
+	}
+
+	keys := make(map[string]bool, len(fields))
+	for _, field := range fields {
+		keys[field.key] = true
+	}
+	for _, location := range fields {
+		field := location.field
+		if condition, exists := field["visibleWhen"]; exists {
+			lintFieldVisibility(condition, location.path+".visibleWhen", location.key, keys, add)
+		}
+		switch field["kind"] {
+		case "group":
+			lintSettingsVisibility(field, location.path, "fields", add)
+		case "rows":
+			lintSettingsVisibility(field, location.path, "columns", add)
+		}
+	}
+}
+
+func lintFieldVisibility(raw any, path, fieldKey string, keys map[string]bool, add func(string, string)) {
+	condition, ok := raw.(map[string]any)
+	if !ok {
+		add(path, "must be an object")
+		return
+	}
+	key, _ := condition["key"].(string)
+	switch {
+	case key == "":
+		add(path+".key", "must name a setting field")
+	case key == fieldKey:
+		add(path+".key", "a setting field cannot depend on itself")
+	case !keys[key]:
+		add(path+".key", "unknown setting field "+strconv.Quote(key))
+	}
+	_, hasEquals := condition["equals"]
+	in, hasIn := condition["in"]
+	if hasEquals == hasIn {
+		add(path, "must specify exactly one of equals or in")
+	} else if hasIn {
+		if _, ok := in.([]any); !ok {
+			add(path+".in", "must be an array of values")
 		}
 	}
 }
@@ -610,6 +745,8 @@ func contributesUseT(c Contributes) bool {
 		check(lf.Title)
 	}
 	if c.Setup != nil {
+		check(c.Setup.Intro)
+		check(c.Setup.Closing)
 		for _, s := range c.Setup.Steps {
 			check(s.Label)
 			check(s.Hint)
@@ -681,9 +818,35 @@ func validateContributes(m Manifest, add func(string, string)) {
 		if c.Metadata == nil || len(c.Metadata.Types) == 0 {
 			add("ether.contributes.metadata.types", "is required for metadata")
 		} else {
+			hasShow := false
 			for _, typ := range c.Metadata.Types {
 				if typ != "movie" && typ != "show" {
 					add("ether.contributes.metadata.types", "must contain movie or show")
+				}
+				if typ == "show" {
+					hasShow = true
+				}
+			}
+			if !c.Metadata.Source {
+				if len(c.Metadata.EpisodeOrders) > 0 || c.Metadata.People || c.Metadata.Images || c.Metadata.Search || c.Metadata.Lists {
+					add("ether.contributes.metadata.source", "must be true when metadata source options are declared")
+				}
+			} else {
+				if e.Stremio {
+					add("ether.contributes.metadata.source", "Stremio add-ons cannot declare a full metadata source")
+				}
+				if len(c.Metadata.EpisodeOrders) > 0 && !hasShow {
+					add("ether.contributes.metadata.episodeOrders", "requires show in metadata.types")
+				}
+				seenOrder := map[string]bool{}
+				for i, ord := range c.Metadata.EpisodeOrders {
+					field := fmt.Sprintf("ether.contributes.metadata.episodeOrders[%d]", i)
+					if ord != "group:*" && !keyRe.MatchString(ord) {
+						add(field, "must be a simple key such as aired, dvd, absolute or group:*")
+					} else if seenOrder[ord] {
+						add(field, "is listed twice")
+					}
+					seenOrder[ord] = true
 				}
 			}
 		}
@@ -902,6 +1065,14 @@ func validateContributes(m Manifest, add func(string, string)) {
 		}
 		label(base+".label", rc.Label, 40)
 	}
+	if c.Seasons != nil {
+		if !m.HasCapability(CapUI) {
+			add("ether.capabilities", "ui is required for seasons")
+		}
+		if !strings.HasPrefix(c.Seasons.Route, "/") || len(c.Seasons.Route) > 200 || strings.ContainsAny(c.Seasons.Route, "?# ") {
+			add("ether.contributes.seasons.route", "must be a plugin path starting with /")
+		}
+	}
 	if m.HasCapability(CapPosterBadges) && len(c.PosterBadges) == 0 {
 		add("ether.contributes.posterBadges", "is required for poster_badges")
 	}
@@ -964,6 +1135,9 @@ func validateContributes(m Manifest, add func(string, string)) {
 		if !knownSlots[sl.Slot] {
 			add(base+".slot", "unknown slot "+strconv.Quote(sl.Slot))
 		}
+		if sl.Slot == "title.detail" && !m.HasCapability(CapUI) {
+			add("ether.capabilities", "ui is required for title.detail")
+		}
 		label(base+".label", sl.Label, 40)
 		if !keyRe.MatchString(sl.Key) {
 			add(base+".key", "must be a simple key")
@@ -1022,10 +1196,22 @@ func validateContributes(m Manifest, add func(string, string)) {
 }
 
 var knownSlots = map[string]bool{
-	"page": true, "title.panel": true, "viewer.tab": true,
+	"page": true, "title.panel": true, "title.detail": true, "viewer.tab": true,
 	"dashboard.panel": true, "actionMenu.title": true,
 	"actionMenu.viewer": true, "actionMenu.collection": true,
 	"actionMenu.release": true, "command": true,
+}
+
+func hasTitleDetailSlot(m Manifest) bool {
+	if m.Ether == nil {
+		return false
+	}
+	for _, sl := range m.Ether.Contributes.Slots {
+		if sl.Slot == "title.detail" && strings.HasPrefix(sl.Route, "/") {
+			return true
+		}
+	}
+	return false
 }
 
 func validateLiveFeeds(m Manifest, add func(string, string), label func(string, string, int)) {

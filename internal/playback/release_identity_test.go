@@ -259,3 +259,138 @@ func TestOpenTimeAnimeBareEpisodeUsesAbsoluteNumber(t *testing.T) {
 		t.Fatal("anime S05E01 absolute 89 rejected season-less E089 at open time")
 	}
 }
+
+func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
+	return (&Manager{}).releaseMatchesTitle(context.Background(), rel, title)
+}
+
+type episodeSubtitleCatalog struct {
+	core.Catalog
+	titles map[core.RatingKey][]string
+}
+
+func (c episodeSubtitleCatalog) StoredEpisodeTitles(context.Context, core.RatingKey) (map[core.RatingKey][]string, error) {
+	return c.titles, nil
+}
+
+func TestExactEpisodeSubtitleIdentity(t *testing.T) {
+	const source = ".2160p.DSNP.WEB-DL.DDP5.1.DV.HDR.H.265.DUAL-Full3R"
+	for _, tc := range []struct {
+		episode    int
+		name, want string
+		alias      []string
+		reason     string
+	}{
+		{episode: 1, name: "Chad.Powers.S02E01.7deg.Quarto" + source, want: "Seventh Quarter"},
+		{episode: 2, name: "Chad.Powers.S02E02.8deg.Quarto" + source, want: "Eighth Quarter"},
+		{episode: 1, name: "Chad.Powers.S02E01.Time.Warp" + source, want: "Seventh Quarter", reason: "subtitle_names_another_episode"},
+		{episode: 1, name: "Chad.Powers.S02E01.Dobra.No.Tempo" + source, want: "Seventh Quarter", reason: "subtitle_names_another_episode"},
+		{episode: 1, name: "Chad.Powers.S02E01.Time.Warp" + source, want: "Seventh Quarter", alias: []string{"Time Warp"}},
+		{episode: 1, name: "Chad.Powers.S02E01.ITVX.1080p.WEB", want: "Seventh Quarter"},
+		{episode: 1, name: "Chad.Powers.S02E01.Chad.Powers.Seventh.Quarter.1080p.WEB-playWEB", want: "Seventh Quarter"},
+		{episode: 3, name: "Chad.Powers.S02E03.0.21.1080p.WEB", want: "Ninth Quarter"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := core.EpisodeKey(100, 2, tc.episode)
+			m := Manager{deps: Deps{Catalog: episodeSubtitleCatalog{titles: map[core.RatingKey][]string{
+				core.EpisodeKey(100, 1, 8): {"Time Warp", "Dobra no Tempo"},
+				key:                        tc.alias,
+			}}}}
+			title := &core.Title{Key: key, Type: core.TypeEpisode, ShowTitle: "Chad Powers", Season: 2, Episode: tc.episode, Title: tc.want}
+			if got := m.releaseIdentityRejection(context.Background(), core.Release{Name: tc.name}, title); got != tc.reason {
+				t.Fatalf("rejection = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+}
+
+func TestReportedExactEpisodeSubtitleIdentity(t *testing.T) {
+	// The reporter provided only the leading portion of names ending in "...".
+	for _, tc := range []struct {
+		show, name, want string
+		season, episode  int
+		siblingEpisode   int
+		sibling          string
+		reason           string
+	}{
+		{"Spider-Noir", "Spider-Noir.S01E01.BW.2160p.AMZN.WEB-DL.DUAL.DDP5.1.Atmos.DoVi.HDR.H.265-TURG", "Step into My Office", 1, 1, 0, "", ""},
+		{"Star Wars Visions Presents The Ninth Jedi", "Star.Wars.Visions.Presents.The.Ninth.Jedi.S01E08.FiNAL.The.Ninth.Jedi.MULTi.AD.2160p.DSNP.WEB.DV.HDR.H265-BYOR", "The Ninth Jedi", 1, 8, 0, "", ""},
+		{"The Ghost in the Shell", "The.Ghost.in.the.Shell.S01E10.FiNAL.MULTi.VFF.1080p.WEB.EAC3.2.0.x265-MTLQC", "EPISODE 10: BRAIN DRAIN iii + GHOST COAST + EPILOGUE", 1, 10, 0, "", ""},
+		{"The Walking Dead", "The.Walking.Dead.S01E04.Vatos.2010.BluRay.1080p.AVC.TrueHD.5.1.REMUX-FraMeSToR", "Vatos", 1, 4, 0, "", ""},
+		{"Silo", "Silo.S02E02.Order.REPACK2.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-Kitsune", "Order", 2, 2, 0, "", ""},
+		{"Slow Horses", "Slow.Horses.S06E06.Judgment.Day...", "Judgement Day", 6, 6, 0, "", ""},
+		{"Taskmaster Australia", "Taskmaster.Australia.S05E04.Jesus.would.have.nailed.this...", "Jesus Would've Nailed This", 5, 4, 0, "", ""},
+		{"The Chelsea Detective", "The.Chelsea.Detective.S01E02.Mrs.and.Mrs.Romano...", "Mrs Romano", 1, 2, 0, "", ""},
+		{"The Middle", "The.Middle.S09E13.Mamapalooza...", "Mommapalooza", 9, 13, 0, "", ""},
+		{"The First 48", "The.First.48.S29E02.Betrayed...", "Betrayal", 29, 2, 0, "", ""},
+		{"Avatar Seven Havens", "Avatar.Seven.Havens.S01E13.The.Root.of.Chakra...", "The Root Chakra", 1, 13, 0, "", ""},
+		{"FBI", "FBI.S08E17.Shabadah...", "Shahadah", 8, 17, 0, "", ""},
+		{"Boardwalk Empire", "Boardwalk.Empire.S02E05.Gimcrack.&.Bunkum...", "Gimcrack & Bunkum", 2, 5, 0, "", ""},
+		{"FBI", "FBI.S08E01.Takedown...", "Takeover", 8, 1, 0, "", ""},
+		{"The Chelsea Detective", "The.Chelsea.Detective.S04E02.The.13th.Earl.1080p.AMZN.WEB-DL.DDP5.1.H.264-playWEB", "Death on the Aether (2)", 4, 2, 3, "The 13th Earl (1)", "subtitle_names_another_episode"},
+		{"The Chelsea Detective", "The.Chelsea.Detective.S04E03.Beauty.Costs...", "The 13th Earl (1)", 4, 3, 5, "Beauty Costs", "subtitle_names_another_episode"},
+		{"Coven Academy", "Coven.Academy.S01E10.Time.Warp.MULTI.1080p.DSNP.US.WEB-DL.DDP5.1.x264-AndreMor", "Bloodlines / After the Ashes", 1, 10, 5, "Time Warp / The Night It Happened", "subtitle_names_another_episode"},
+		{"The Office", "The.Office.Superfan.Episodes.S04E04.Dunder.Mifflin.Infinity.Part.2.Extended.Cut.1080p.PCOK.WEB-DL.DDP5.1.H.264-xblz", "Money", 4, 4, 2, "Dunder Mifflin Infinity", "subtitle_names_another_episode"},
+		{"Coven Academy", "Coven.Academy.S01E10.Bloodlines.MULTI.1080p.DSNP.US.WEB-DL.DDP5.1.x264-AndreMor", "Bloodlines / After the Ashes", 1, 10, 5, "Bloodlines", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := core.EpisodeKey(100, tc.season, tc.episode)
+			stored := map[core.RatingKey][]string{key: {tc.want}}
+			if tc.sibling != "" {
+				stored[core.EpisodeKey(100, tc.season, tc.siblingEpisode)] = []string{tc.sibling}
+			}
+			m := Manager{deps: Deps{Catalog: episodeSubtitleCatalog{titles: stored}}}
+			title := &core.Title{Key: key, Type: core.TypeEpisode, ShowTitle: tc.show, Season: tc.season, Episode: tc.episode, Title: tc.want}
+			if got := m.releaseIdentityRejection(context.Background(), core.Release{Name: tc.name}, title); got != tc.reason {
+				t.Fatalf("rejection = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+}
+
+func TestSeasonTargetShowTitleAllowsOnDemandAndDebridPayload(t *testing.T) {
+	title := &core.Title{
+		Type:      core.TypeEpisode,
+		ShowTitle: "James May: Our Man In...",
+		ShowIDs:   core.IDs{IMDB: "tt10622058"},
+		Season:    1,
+		Episode:   1,
+		Title:     "Go!",
+	}
+	const japan = "James.May.Our.Man.in.Japan.S01E01.Go.2160p.AMZN.WEB-DL.H.265-GRP"
+	const italy = "James.May.Our.Man.In.Italy.S01E01.Go.2160p.AMZN.WEB-DL.H.265-GRP"
+	admitted := core.Release{
+		Name:               japan,
+		Protocol:           core.ProtocolHTTP,
+		StreamOnDemand:     true,
+		StreamURL:          "https://example.invalid/japan.mkv",
+		StremioEpisodeIMDb: "tt10622058",
+		Target: &core.ReleaseTarget{
+			Season:     1,
+			Episode:    1,
+			ShowTitles: []string{"James May Our Man in Japan"},
+		},
+	}
+	m := &Manager{}
+	if reason := m.releaseIdentityRejection(context.Background(), admitted, title); reason != "" {
+		t.Fatalf("admitted standalone-season on-demand release rejected: %q", reason)
+	}
+	wrong := core.Release{
+		Name:               italy,
+		Protocol:           core.ProtocolHTTP,
+		StreamOnDemand:     true,
+		StreamURL:          "https://example.invalid/italy.mkv",
+		StremioEpisodeIMDb: "tt10622058",
+	}
+	if reason := m.releaseIdentityRejection(context.Background(), wrong, title); reason != "addon_series_title" {
+		t.Fatalf("unadmitted sibling-season release reason = %q, want addon_series_title", reason)
+	}
+	admittedPayload := []byte(`ETHER-DEBRID/1` + "\n" + `{"onDemand":true,"path":"` + japan + `.mkv","target":{"season":1,"episode":1,"showTitles":["James May Our Man in Japan"]}}`)
+	if !payloadMatchesTitle(admittedPayload, title) {
+		t.Fatal("admitted standalone-season debrid payload rejected")
+	}
+	wrongPayload := []byte(`ETHER-DEBRID/1` + "\n" + `{"onDemand":true,"path":"` + italy + `.mkv","target":{"season":1,"episode":1}}`)
+	if payloadMatchesTitle(wrongPayload, title) {
+		t.Fatal("unadmitted sibling-season debrid payload accepted")
+	}
+}

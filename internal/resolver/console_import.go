@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // Quality profile import sources.
@@ -168,6 +169,9 @@ func (h *consoleAPI) previewImport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if plan.Unusable != "" {
+		plan.Unusable = localizeImportMessage(r, plan.Unusable, plan.Unusable)
+	}
 	consoleJSON(w, http.StatusOK, plan)
 }
 
@@ -193,7 +197,7 @@ func (h *consoleAPI) applyImport(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrProfileExists):
 			consoleError(w, http.StatusConflict, "exists", fmt.Sprintf("A profile named %q already exists; choose another name.", name))
 		case errors.Is(err, ErrImportUnusable):
-			consoleError(w, http.StatusBadRequest, "unusable", err.Error())
+			consoleError(w, http.StatusBadRequest, "unusable", localizeImportMessage(r, err.Error(), plan.Unusable))
 		case errors.Is(err, ErrImportRejected):
 			consoleError(w, http.StatusBadRequest, "validation", err.Error())
 		default:
@@ -267,9 +271,6 @@ func (h *consoleAPI) plan(w http.ResponseWriter, r *http.Request, in importReque
 			h.dictionarryFail(w, err)
 			return QualityImportPlan{}, false
 		}
-		// Dictionarry profile IDs are name slugs; saving the slug keeps a
-		// later sync working if the guide renames its display name.
-		imp.Source, imp.ProfileID = ImportSourceDictionarry, trashSlug(in.Profile)
 		cfg := config.Config{Resolver: h.s.resolverCfg(), Quality: h.s.qualityCfg()}
 		plan := PlanQualityImport(imp, app, found, cfg)
 		plan.Database = dbID
@@ -278,59 +279,39 @@ func (h *consoleAPI) plan(w http.ResponseWriter, r *http.Request, in importReque
 		}
 		return plan, true
 	}
-	var data []byte
+	profileID := strings.TrimSpace(in.Profile)
+	pasted := strings.TrimSpace(in.JSON) != ""
 	switch {
-	case strings.TrimSpace(in.JSON) != "" && in.Profile != "":
+	case pasted && profileID != "":
 		consoleError(w, http.StatusBadRequest, "invalid", "send a TRaSH profile or pasted JSON, not both")
 		return QualityImportPlan{}, false
-	case strings.TrimSpace(in.JSON) != "":
-		data = []byte(in.JSON)
-	case in.Profile != "":
-		var err error
-		if data, err = h.deps.Guides.Profile(ctx, app, in.Profile); err != nil {
-			h.importFail(w, err)
-			return QualityImportPlan{}, false
-		}
-	default:
+	case !pasted && profileID == "":
 		consoleError(w, http.StatusBadRequest, "invalid", "choose a TRaSH profile or paste its JSON")
 		return QualityImportPlan{}, false
 	}
-	imp, err := ImportQualityProfile(data)
+	loaded, err := h.deps.Guides.loadTrashImport(ctx, app, profileID, "", []byte(in.JSON))
 	if err != nil {
-		msg := strings.TrimPrefix(err.Error(), "quality profile: ")
+		h.importFail(w, err)
+		return QualityImportPlan{}, false
+	}
+	if loaded.parseErr != nil {
+		var entry qualityEntryError
+		if errors.As(loaded.parseErr, &entry) {
+			source, args := entry.message()
+			consoleError(w, http.StatusBadRequest, "invalid", localizeImportMessage(r, entry.Error(), source, args...))
+			return QualityImportPlan{}, false
+		}
+		msg := strings.TrimPrefix(loaded.parseErr.Error(), "quality profile: ")
 		consoleError(w, http.StatusBadRequest, "invalid", strings.ToUpper(msg[:1])+msg[1:]+".")
 		return QualityImportPlan{}, false
 	}
-	if imp.App != "" && imp.App != app && in.JSON != "" {
-		app = imp.App // pasted: the quality names say which app it is for
-	}
-	if strings.TrimSpace(in.JSON) == "" && strings.TrimSpace(in.Profile) != "" {
-		// A fetched profile is synced from the guide it came from; pasted
-		// JSON has no source to fetch again.
-		imp.Source, imp.ProfileID = ImportSourceTrash, strings.TrimSpace(in.Profile)
-	}
-	// TRaSH's default-on format groups hold custom formats the profile's
-	// formatItems don't name — the Base Profile names none of its own.
-	extra, gerr := h.deps.Guides.ProfileGroupFormats(ctx, app, imp.TrashID)
-	if len(extra) > 0 {
-		if imp.FormatIDs == nil {
-			imp.FormatIDs = map[string]string{}
-		}
-		for name, id := range extra {
-			if _, ok := imp.FormatIDs[name]; !ok {
-				imp.FormatIDs[name] = id
-			}
-		}
-	}
-	if gerr != nil && (errors.Is(gerr, ErrTrashPartial) || !errors.Is(gerr, ErrTrashNotFound)) {
+	imp := loaded.profile
+	if gerr := loaded.groupErr; gerr != nil {
 		imp.Warnings = append(imp.Warnings, fmt.Sprintf("Couldn't read every TRaSH default format group (%s); only the profile's own formats and the groups that loaded are in this import.", trashReason(gerr)))
 	}
 	cfg := config.Config{Resolver: h.s.resolverCfg(), Quality: h.s.qualityCfg()}
-	// Formats the owner already has are looked up too: TRaSH's current
-	// scores for them come with the definition.
-	found, ferr := h.deps.Guides.CustomFormats(ctx, app, imp.FormatIDs)
-	plan := PlanQualityImport(imp, app, found, cfg)
-	if ferr != nil {
+	plan := PlanQualityImport(imp, loaded.app, loaded.formats, cfg)
+	if ferr := loaded.formatErr; ferr != nil {
 		missing := 0
 		for _, f := range plan.Formats {
 			if f.Status == FormatMissing {
@@ -351,6 +332,10 @@ func (h *consoleAPI) plan(w http.ResponseWriter, r *http.Request, in importReque
 		plan.NoSync = true
 	}
 	return plan, true
+}
+
+func localizeImportMessage(r *http.Request, fallback, source string, args ...string) string {
+	return rowtext.Template(source, args...).Render(rowtext.Locale(r.Header.Get("Accept-Language")), fallback)
 }
 
 func decodeImport(w http.ResponseWriter, r *http.Request, in *importRequest) bool {
@@ -396,6 +381,8 @@ func (h *consoleAPI) importFail(w http.ResponseWriter, err error) {
 
 func (h *consoleAPI) dictionarryFail(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrDictionarryAmbiguous):
+		consoleError(w, http.StatusBadRequest, "ambiguous_profile", err.Error())
 	case errors.Is(err, ErrDictionarryNotFound):
 		consoleError(w, http.StatusNotFound, "not_found", "Profilarr (Dictionarry) has no such profile")
 	case errors.Is(err, context.Canceled):

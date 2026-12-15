@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -154,9 +156,9 @@ func steadyRefusal(info *core.MediaInfo) (string, string) {
 // refused, or refused only because capacity was short at the time.
 func (s *Service) steadyAllowed(ss *session) bool {
 	ss.mu.Lock()
-	c, refused := ss.info.Channel, ss.steadyRefused
+	c, refused, copyFirst := ss.info.Channel, ss.steadyRefused, ss.copyFirst
 	ss.mu.Unlock()
-	if !s.useBroadcast(c) || c.Kind != "iptv" {
+	if copyFirst || !s.useBroadcast(c) || c.Kind != "iptv" {
 		return false
 	}
 	switch refused {
@@ -225,6 +227,29 @@ func (s *Service) steadyHardware() bool {
 	return hw.Name != "" && hw.Name != "none"
 }
 
+// broadcastPixelFormat returns "nv12" when the active hardware encoder accepts
+// NV12 directly without a software format conversion, and "yuv420p" for
+// software encoders or backends whose raw NV12 input is unprobed.
+func (s *Service) broadcastPixelFormat() string {
+	if s.transcoder() == nil {
+		return "yuv420p"
+	}
+	hw := s.transcoder().HWAccel()
+	switch hw.Name {
+	case transcode.AccelQSV, transcode.AccelVAAPI, transcode.AccelVideoToolbox, transcode.AccelNVENC:
+		if slices.Contains(hw.Encoders, "h264_"+hw.Name) {
+			return "nv12"
+		}
+	}
+	return "yuv420p"
+}
+
+func (s *Service) steadyShapeFor(info *core.MediaInfo) steadyShape {
+	shape := steadyShapeFor(info)
+	shape.format.PixelFormat = s.broadcastPixelFormat()
+	return shape
+}
+
 // continuousBudget is a transcoder that can size continuous outputs.
 type continuousBudget interface {
 	ContinuousBudget() (cores float64, hardware bool)
@@ -289,6 +314,20 @@ type steadyAdmission struct {
 	info        *core.MediaInfo
 	class       string        // allocation class of its source
 	startBudget time.Duration // post-probe output startup window
+	outage      bool          // every candidate returned a confirmed source failure
+}
+
+func confirmedSteadyOutage(candidates int, failures []TuneInputFailure) bool {
+	if candidates == 0 || len(failures) != candidates {
+		return false
+	}
+	for _, failure := range failures {
+		if !(failure.UpstreamStatus >= 400 && failure.UpstreamStatus != http.StatusTooManyRequests ||
+			failure.Code == "network" || failure.Code == "dns") {
+			return false
+		}
+	}
+	return true
 }
 
 // admitSteady probes the best input of channel c through a relay grant that
@@ -296,10 +335,10 @@ type steadyAdmission struct {
 // bytes the probe already read on the same provider connection. It returns
 // a refusal reason when the tune must take a direct path.
 func (s *Service) admitSteady(ctx context.Context, c Channel) (*steadyAdmission, string, string, error) {
-	return s.admitSteadySeed(ctx, c, nil, nil)
+	return s.admitSteadySeed(ctx, c, nil, nil, nil)
 }
 
-func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *directStreamState, manifest *cachedManifest) (*steadyAdmission, string, string, error) {
+func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *directStreamState, manifest *cachedManifest, relaySeed **steadyLink) (*steadyAdmission, string, string, error) {
 	if _, ok := s.transcoder().(continuousBudget); !ok {
 		return nil, steadyRefusedNoTranscoder, "transcoder runs no continuous outputs", nil
 	}
@@ -324,7 +363,7 @@ func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *direct
 	if probed == nil && !errors.Is(last, ErrProviderBusy) && !errors.Is(last, ErrProviderAccountInactive) && s.coldFallbackAllowed(c) && ctx.Err() == nil {
 		// Start the selected slate on the continuous output. Its planner
 		// keeps retrying the provider without interrupting the viewer.
-		probed = &steadyAdmission{shape: steadyShapeFor(nil)}
+		probed = &steadyAdmission{shape: s.steadyShapeFor(nil), outage: confirmedSteadyOutage(len(candidates), failures)}
 	}
 	if probed == nil {
 		if ctx.Err() != nil && len(failures) == 0 {
@@ -335,6 +374,13 @@ func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *direct
 		return nil, "", "", &detail
 	}
 	if code, detail := steadyRefusal(probed.info); code != "" {
+		if relaySeed != nil && probed.link != nil && probed.info.Container == "mpegts" &&
+			(code == steadyRefusedUHD || code == steadyRefusedHDR) {
+			// Keep the already-probed TS tap open for the initial relay tune.
+			// Its own grant still performs the normal source and header checks.
+			*relaySeed = probed.link
+			return nil, code, detail, nil
+		}
 		probed.link.close(s)
 		return nil, code, detail, nil
 	}
@@ -431,7 +477,11 @@ func (s *Service) probeSteadyLink(ctx context.Context, sniffBudget time.Duration
 	// revokeInput runs, so revoking the probe does not close the provider
 	// connection right before the decoder opens it.
 	s.retainProbedTap(probe, link.ss)
-	return s.probeSessionInput(ctx, probe)
+	info, err := s.probeSessionInput(ctx, probe)
+	if err != nil {
+		return nil, Diagnose("probe", err)
+	}
+	return info, nil
 }
 
 func (s *Service) retainProbedTap(from, into *session) {
@@ -495,7 +545,7 @@ func (s *Service) cachedInputFormat(ss *session) string {
 
 // reserveDirectViewer moves a tune Steady refused from the channel output's
 // shared stream budget to its own viewer reservation, as any direct session.
-func (s *Service) reserveDirectViewer(u *core.User, caps core.ClientCaps, ss *session) error {
+func (s *Service) reserveDirectViewer(ctx context.Context, u *core.User, caps core.ClientCaps, ss *session) error {
 	limiter, ok := s.o.Playback.(channelLimiter)
 	if !ok {
 		return nil
@@ -507,7 +557,9 @@ func (s *Service) reserveDirectViewer(u *core.User, caps core.ClientCaps, ss *se
 		return nil
 	}
 	limiter.EndChannel(ss.info.ID)
-	if err := limiter.BeginChannel(u, caps, ss.info.ID); err != nil {
+	reserve := func() error { return limiter.BeginChannel(u, caps, ss.info.ID) }
+	tx, _ := ctx.Value(deviceSwitchKey{}).(*deviceSwitch)
+	if err := tx.reserve(ctx, reserve); err != nil {
 		ss.mu.Lock()
 		ss.reserved = false
 		ss.mu.Unlock()
@@ -519,13 +571,16 @@ func (s *Service) reserveDirectViewer(u *core.User, caps core.ClientCaps, ss *se
 // probeCacheKey is the live probe cache key of a granted input (upstream URL
 // and headers, never the per-tune relay token).
 func probeCacheKey(ss *session) string {
-	key := ss.inputURL
-	if len(ss.inputHeaders) != 0 {
-		encoded, _ := json.Marshal(ss.inputHeaders)
-		key = stableID(ss.inputURL, string(encoded))
+	ss.mu.Lock()
+	raw, headers, caps := ss.inputURL, ss.inputHeaders, ss.caps
+	ss.mu.Unlock()
+	key := raw
+	if len(headers) != 0 {
+		encoded, _ := json.Marshal(headers)
+		key = stableID(raw, string(encoded))
 	}
-	if ss.caps.MaxHeight > 0 || ss.caps.MaxBitrateKbps > 0 {
-		key = stableID(key, variantClass(core.ClientCaps{MaxHeight: ss.caps.MaxHeight, MaxBitrateKbps: ss.caps.MaxBitrateKbps}))
+	if caps.MaxHeight > 0 || caps.MaxBitrateKbps > 0 {
+		key = stableID(key, variantClass(core.ClientCaps{MaxHeight: caps.MaxHeight, MaxBitrateKbps: caps.MaxBitrateKbps}))
 	}
 	return key
 }

@@ -3,6 +3,7 @@ package mediabrowser
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/braedonsaunders/ether/internal/conform/openapi/spectest"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -73,7 +74,7 @@ func TestLiveTVUsesViewerScopedHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := spectest.Document(t, "jellyfin")
-	paths := []string{"/LiveTv/Channels", "/LiveTv/Programs?ChannelIds=" + id + "&MinStartDate=" + url.QueryEscape(start.Format(time.RFC3339)) + "&MaxStartDate=" + url.QueryEscape(start.Add(time.Hour).Format(time.RFC3339))}
+	paths := []string{"/LiveTv/Channels?AddCurrentProgram=false", "/LiveTv/Programs?ChannelIds=" + id + "&MinStartDate=" + url.QueryEscape(start.Format(time.RFC3339)) + "&MaxStartDate=" + url.QueryEscape(start.Add(time.Hour).Format(time.RFC3339))}
 	for _, path := range paths {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", path, nil)
@@ -134,7 +135,7 @@ func TestLivePlaybackUsesAuthorizedChannelTarget(t *testing.T) {
 	if w := call(`{"IsPlayback":false}`); w.Code != 200 || !estimate || opened {
 		t.Fatal(w.Code, estimate, opened)
 	}
-	if w := call(`{"IsPlayback":true}`); w.Code != 200 || estimate || !opened || !strings.Contains(w.Body.String(), "/sessions/media/") {
+	if w := call(`{"IsPlayback":true}`); w.Code != 200 || estimate || !opened || !strings.Contains(w.Body.String(), "/Videos/") {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
@@ -244,7 +245,7 @@ func TestSwiftfinLiveTVChannelsProgramsAndTune(t *testing.T) {
 			return frontend.LiveChannel{ID: "abc", Name: "ABC10", Number: "10", Kind: "iptv"}, nil
 		},
 		ResolveProgrammeFunc: func(_ context.Context, _ *frontend.Viewer, id string, q frontend.LiveGuideQuery) (frontend.LiveProgramme, error) {
-			if id != progID || !q.Until.After(q.From) || q.Until.Sub(q.From) > 48*time.Hour {
+			if id != progID || !q.Until.After(q.From) || q.Until.Sub(q.From) != 15*24*time.Hour {
 				t.Fatal(id, q.From, q.Until)
 			}
 			return frontend.LiveProgramme{ID: "abc-news", ChannelID: "abc", Title: "ABC10 News", Start: start, End: end}, nil
@@ -363,12 +364,16 @@ func TestSwiftfinLiveTVChannelsProgramsAndTune(t *testing.T) {
 			ms["Container"] != "ts" || ms["Protocol"] != "Http" || ms["IsRemote"] != false || ms["IsInfiniteStream"] != true ||
 			ms["ReadAtNativeFramerate"] != true || ms["SupportsDirectPlay"] != false || ms["SupportsDirectStream"] != false ||
 			ms["SupportsTranscoding"] != true || ms["SupportsProbing"] != true || ms["RequiresOpening"] != true || ms["RequiresClosing"] != true ||
-			ms["TranscodingUrl"] != "/sessions/media/session/grant/live/index.m3u8" || ms["TranscodingSubProtocol"] != "hls" || ms["TranscodingContainer"] != "ts" ||
+			ms["TranscodingUrl"] != videoHLSURL(channelID, "/sessions/media/session/grant/live/index.m3u8") || ms["TranscodingSubProtocol"] != "hls" || ms["TranscodingContainer"] != "ts" ||
 			len(streams) != 2 || ms["DefaultAudioStreamIndex"] != float64(1) {
 			t.Fatalf("%s live MediaSource mismatch: %+v", proto, ms)
 		}
 		openResp := call("POST", "/LiveStreams/Open?OpenToken="+channelID, string(reqBytes))
-		if openResp.Code != 200 || !strings.Contains(openResp.Body.String(), `"/sessions/media/session/grant/live/index.m3u8"`) {
+		var opened struct {
+			MediaSource struct{ TranscodingURL string }
+		}
+		if err := json.Unmarshal(openResp.Body.Bytes(), &opened); err != nil || openResp.Code != 200 ||
+			opened.MediaSource.TranscodingURL != ms["TranscodingUrl"] {
 			t.Fatal(proto, openResp.Code, openResp.Body.String())
 		}
 		closeResp := call("POST", "/LiveStreams/Close?liveStreamId=session", `{}`)
@@ -384,7 +389,7 @@ func TestSwiftfinLiveTVChannelsProgramsAndTune(t *testing.T) {
 			t.Fatal(proto, stopped.Code, stopped.Body.String())
 		}
 		playProg := call("POST", "/Items/"+progID+"/PlaybackInfo", `{"IsPlayback":true}`)
-		if playProg.Code != 200 || tuned != "abc" || !strings.Contains(playProg.Body.String(), "/sessions/media/") {
+		if playProg.Code != 200 || tuned != "abc" || !strings.Contains(playProg.Body.String(), "/Videos/"+channelID+"/master.m3u8?") {
 			t.Fatal(proto, playProg.Code, tuned, playProg.Body.String())
 		}
 		if libraryCalls != 1 {
@@ -510,6 +515,54 @@ func TestLiveTVDiscoveryRequiresViewerVisibility(t *testing.T) {
 				(path == "/LiveTv/Info" && !strings.Contains(body, `"EnabledUsers":[]`)) {
 				t.Fatalf("%s %s advertised Live TV to the viewer: %d %s", front.Describe().ID, path, w.Code, body)
 			}
+		}
+	}
+}
+
+// Before the first tune, Jellyfin Android TV 0.20.1 fills its entire channel
+// array with null UUIDs. Both requests must use the first 50 visible channels.
+func TestAndroidTV0201FirstTuneGuideReplay(t *testing.T) {
+	now := time.Date(2026, 12, 13, 10, 30, 0, 0, time.UTC)
+	var channels []frontend.LiveChannel
+	for n := 1; n <= 51; n++ {
+		channels = append(channels, frontend.LiveChannel{ID: fmt.Sprintf("channel-%d", n)})
+	}
+	live := frontendtest.LiveTV{
+		ChannelsFunc: func(context.Context, *frontend.Viewer) ([]frontend.LiveChannel, error) {
+			return channels, nil
+		},
+		GuideFunc: func(_ context.Context, _ *frontend.Viewer, q frontend.LiveGuideQuery) ([]frontend.LiveProgramme, error) {
+			if len(q.Channels) != 50 || q.Channels[0] != "channel-1" || q.Channels[49] != "channel-50" || !q.SkipImages {
+				t.Fatalf("unexpected guide query: %+v", q)
+			}
+			start := q.From.Add(time.Hour)
+			return []frontend.LiveProgramme{{
+				ID: "first-tune", ChannelID: "channel-50", Title: "First tune",
+				Start: start, End: start.Add(time.Hour),
+			}}, nil
+		},
+	}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{
+		Now: func() time.Time { return now },
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+			return &frontend.Viewer{ID: 1}, nil
+		}},
+		LiveTV: live,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, day := range []string{"2026-12-13", "2026-12-14"} {
+		path := "/LiveTv/Programs?" + strings.Repeat("channelIds=null&", 50) +
+			"maxStartDate=" + day + "T14%3A36%3A59-05%3A00&minEndDate=" + day +
+			"T05%3A30%3A00-05%3A00&sortBy=StartDate&enableImages=false&enableTotalRecordCount=true"
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("X-Emby-Token", "grant")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"Name":"First tune"`) ||
+			!strings.Contains(w.Body.String(), `"TotalRecordCount":1`) {
+			t.Fatalf("%s: %d %s", day, w.Code, w.Body.String())
 		}
 	}
 }

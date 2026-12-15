@@ -157,6 +157,11 @@ func runVODAVPlayer(o vodOptions) error {
 	if o.Fixtures == "" {
 		return fmt.Errorf("-vod-avplayer needs -fixture-dir with a staged corpus (run once with -corpus -fixture-dir DIR)")
 	}
+	var err error
+	o.FF, o.FP, err = resolveChaosTools(o.FF, o.FP)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Hour)
 	defer cancel()
 	if err := stageVODSyncFixture(ctx, o.FF, o.Fixtures); err != nil {

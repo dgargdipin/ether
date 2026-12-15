@@ -11,6 +11,11 @@ type ViewerPolicy interface {
 	SetMaxRating(context.Context, *Viewer, string) error
 }
 
+// ReleaseChoicePolicy controls access to the uncurated release menu.
+type ReleaseChoicePolicy interface {
+	CanChooseRelease(*User) bool
+}
+
 // PlaybackAccessPolicy is the optional playback admission check an access
 // policy may expose. Absence means the caller applies no extra restriction.
 type PlaybackAccessPolicy interface {

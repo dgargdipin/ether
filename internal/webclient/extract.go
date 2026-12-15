@@ -17,6 +17,7 @@ import (
 // debs are ar(5) archives whose member names may end in a single '/' when
 // GNU ar wrote a long-name table. The members Ether needs are read in order.
 const arMagic = "!<arch>\n"
+const maxArNameTable = 1 << 20
 
 // Extract unpacks the Jellyfin Web files from a .deb read at the start of r
 // into dstDir. It reads only the "data.tar.xz" member and refuses anything
@@ -66,6 +67,9 @@ func findArMember(r io.ReaderAt, name string) (*io.SectionReader, error) {
 		}
 		switch {
 		case rawName == "//":
+			if size > maxArNameTable {
+				return nil, errors.New("ar: name table too large")
+			}
 			longNames = make([]byte, size)
 			if _, err := r.ReadAt(longNames, dataOff); err != nil {
 				return nil, fmt.Errorf("ar: read name table: %w", err)
@@ -170,7 +174,15 @@ func extractData(data io.Reader, dstDir string) error {
 // memberPath maps a tar member to its path under dstDir, or ok=false when the
 // member is outside the web prefix or is unsafe.
 func memberPath(name string) (string, bool) {
-	clean := path.Clean("/" + strings.TrimPrefix(name, "./"))
+	if path.IsAbs(name) || strings.ContainsAny(name, `\:`) {
+		return "", false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if part == ".." {
+			return "", false
+		}
+	}
+	clean := path.Clean("/" + name)
 	if clean == "/usr/share/doc/jellyfin-web/copyright" {
 		return "COPYRIGHT", true
 	}
@@ -179,11 +191,7 @@ func memberPath(name string) (string, bool) {
 		return "", false
 	}
 	rel := strings.TrimPrefix(clean, prefix)
-	if rel == "" || rel == "." {
-		return "", false
-	}
-	// path.Clean already removed any "..", but re-check for defence.
-	if strings.HasPrefix(rel, "../") || strings.Contains(rel, "/../") {
+	if _, err := filepath.Localize(rel); err != nil || rel == "." {
 		return "", false
 	}
 	return rel, true

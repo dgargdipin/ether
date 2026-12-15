@@ -38,6 +38,11 @@ func TestAppOverridesAreScoped(t *testing.T) {
 	if !Playback(kodi, []core.ClientCapabilityOverride{{Product: "PM4K", MaxHeight: 720}}).HeightLocked || Playback(htpc, []core.ClientCapabilityOverride{{Product: "PM4K", MaxHeight: 720}}).HeightLocked {
 		t.Fatal("PM4K edit crossed into HTPC")
 	}
+	vidhub := Identity{Product: "VidHub", Platform: "iPadOS"}
+	legacy := []core.ClientCapabilityOverride{{ID: "vidhub", MaxHeight: 720}}
+	if Playback(vidhub, nil).ID == "vidhub" || !Playback(vidhub, legacy).HeightLocked || Playback(phone, legacy).HeightLocked {
+		t.Fatal("VidHub selector did not remain available independently of playback defaults")
+	}
 }
 
 func TestPolicyMatchesHistoricalFamilies(t *testing.T) {
@@ -118,6 +123,11 @@ func TestPlaybackMatchesHistoricalProducts(t *testing.T) {
 		{"Plex for Android", "Android", "AFTKA", "AFTKA", true, true, false, 2160, true},
 		{"Plex for Android", "Android", "Living Room", "AFTKRT", true, true, false, 2160, true},
 		{"Plex for Android", "Android", "AFTSS", "AFTSS", true, false, false, 1080, true},
+		{"Plezy", "Android", "AFTR", "", true, true, false, 2160, true},
+		{"Plezy", "Android", "AFTGAZL", "", true, true, false, 2160, true},
+		{"Plezy", "Android", "AFTKM", "", true, true, false, 2160, true},
+		{"Plezy", "Android", "AFTMA08C15", "", true, true, false, 2160, true},
+		{"Plex for Android (TV)", "Android", "AFTR", "AFTR", true, true, false, 2160, true},
 		{"Plex for Roku", "Roku", "Roku Ultra", "", true, true, false, 2160, true},
 		{"Infuse", "tvOS", "Apple TV", "", true, true, true, 2160, true},
 		{"Infuse-Direct", "", "AppleTV", "", true, true, true, 2160, true},
@@ -139,6 +149,45 @@ func TestPlaybackMatchesHistoricalProducts(t *testing.T) {
 				t.Fatalf("%+v", got)
 			}
 		})
+	}
+}
+
+// Fire TVs are told apart by model code. Plezy sends Platform Android and the
+// bare code (AFTR), so a Cube must not fall back to the phone preset, and a
+// Fire TV without an AV1 decoder must not be offered AV1 by any app.
+func TestFireTVModelsDecideAV1(t *testing.T) {
+	cases := []struct {
+		product, platform, device string
+		av1                       bool
+	}{
+		{"Plezy", "Android", "AFTR", false},
+		{"Plex for Android (TV)", "Android", "AFTR", false},
+		{"Plex for Android (TV)", "Android", "AFTA", false},
+		{"Plex for Android (TV)", "Android", "AFTN", false},
+		{"Plex for Android (TV)", "Android", "AFTSS", false},
+		{"Plex for Android (TV)", "Android", "AFTSSS", false},
+		{"Plex for Android (TV)", "Android", "AFTS", false},
+		{"Plezy", "Android", "AFTMM", false},
+		{"Plezy", "Android", "AFTGAZL", true},
+		{"Plezy", "Android", "AFTKM", true},
+		{"Plezy", "Android", "AFTMA08C15", true},
+		{"Plex for Android", "Android", "AFTKA", true},
+		{"Plex for Android", "Android", "AFTKRT", true},
+		{"Plex for Android", "Android", "AFTKM", true},
+		{"Plex for Android", "Android", "AFTMA08C15", true},
+		{"Plex for Fire TV", "Generic", "AFTKRT", true},
+		{"Plex Web", "Android", "AFTGAZL", false},
+		{"Plex Web", "Safari", "AFTKRT", false},
+		{"Plex Web", "", "AFTKM", false},
+		{"Plex for Android (TV)", "Android", "SHIELD Android TV", false},
+		{"Plex for Android (TV)", "Android", "Chromecast with Google TV (4K)", false},
+		{"Plex for Android (TV)", "Android", "Google TV", true},
+	}
+	for _, tc := range cases {
+		got := Playback(Identity{Product: tc.product, Platform: tc.platform, Device: tc.device}, nil)
+		if slices.Contains(got.Video, "av1") != tc.av1 {
+			t.Errorf("%s (%s) on %s: video %v, want av1=%v", tc.product, tc.platform, tc.device, got.Video, tc.av1)
+		}
 	}
 }
 

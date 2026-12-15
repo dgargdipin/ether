@@ -34,10 +34,14 @@ const (
 // descriptor chains that loop back on themselves however they are built.
 type budgetReader struct {
 	io.ReadSeeker
+	ctx  context.Context
 	left int64
 }
 
 func (r *budgetReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if r.left -= int64(len(p)); r.left < 0 {
 		return 0, fmt.Errorf("iso: listing read more than %d bytes", maxListBytes)
 	}
@@ -103,12 +107,15 @@ func iso9660ListDir(rs io.ReadSeeker, dirLBA uint32, dirSize uint64) ([]iso9660D
 	if dirSize > maxDirBytes {
 		return nil, fmt.Errorf("iso9660: directory of %d bytes exceeds %d", dirSize, maxDirBytes)
 	}
-	data := make([]byte, dirSize)
 	if _, err := rs.Seek(int64(dirLBA)*iso9660SectorSize, io.SeekStart); err != nil {
 		return nil, err
 	}
-	if _, err := io.ReadFull(rs, data); err != nil {
+	data, err := io.ReadAll(io.LimitReader(rs, int64(dirSize)))
+	if err != nil {
 		return nil, err
+	}
+	if uint64(len(data)) != dirSize {
+		return nil, io.ErrUnexpectedEOF
 	}
 	var entries []iso9660DirEntry
 	offset := 0
@@ -154,11 +161,11 @@ func iso9660ListDir(rs io.ReadSeeker, dirLBA uint32, dirSize uint64) ([]iso9660D
 
 // iso9660WalkAll recursively lists all non-directory files starting at dirLBA/dirSize.
 // prefix is prepended to each returned path (empty string for the root call).
-func iso9660WalkAll(rs io.ReadSeeker, dirLBA uint32, dirSize uint64, prefix string) ([]isoFileEntry, error) {
-	return iso9660Walk(rs, dirLBA, dirSize, prefix, 0, newWalkState())
+func iso9660WalkAll(ctx context.Context, rs io.ReadSeeker, dirLBA uint32, dirSize uint64, prefix string) ([]isoFileEntry, error) {
+	return iso9660Walk(ctx, rs, dirLBA, dirSize, prefix, 0, newWalkState())
 }
 
-func iso9660Walk(rs io.ReadSeeker, dirLBA uint32, dirSize uint64, prefix string, depth int, w *walkState) ([]isoFileEntry, error) {
+func iso9660Walk(ctx context.Context, rs io.ReadSeeker, dirLBA uint32, dirSize uint64, prefix string, depth int, w *walkState) ([]isoFileEntry, error) {
 	if err := w.enter(uint64(dirLBA), depth); err != nil {
 		return nil, err
 	}
@@ -173,9 +180,13 @@ func iso9660Walk(rs io.ReadSeeker, dirLBA uint32, dirSize uint64, prefix string,
 			entryPath = prefix + "/" + e.name
 		}
 		if e.isDir {
-			sub, subErr := iso9660Walk(rs, e.lba, e.size, entryPath, depth+1, w)
+			sub, subErr := iso9660Walk(ctx, rs, e.lba, e.size, entryPath, depth+1, w)
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
 			if subErr != nil {
-				continue // skip unreadable sub-directories
+				logDirectoryReadError(ctx, entryPath, subErr)
+				continue
 			}
 			result = append(result, sub...)
 		} else {
@@ -192,7 +203,7 @@ func iso9660Walk(rs io.ReadSeeker, dirLBA uint32, dirSize uint64, prefix string,
 			})
 		}
 	}
-	return result, nil
+	return result, ctx.Err()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -464,7 +475,7 @@ func readMetaExtent(rs io.ReadSeeker, startBlock uint32, length int, metaMap []u
 	if length <= 0 {
 		return nil, nil
 	}
-	out := make([]byte, 0, length)
+	var out []byte
 	remaining := length
 	for b := uint32(0); remaining > 0; b++ {
 		ps, err := udfResolveMetaBlock(startBlock+b, metaMap, partStart)
@@ -491,7 +502,7 @@ func readICBExtent(rs io.ReadSeeker, loc udfLBA, length int, metaMap []udfMetaSp
 	if length <= 0 {
 		return nil, nil
 	}
-	out := make([]byte, 0, length)
+	var out []byte
 	remaining := length
 	cur := loc
 	for remaining > 0 {
@@ -682,6 +693,10 @@ func udfSetup(rs io.ReadSeeker) (partStart uint32, metaMap []udfMetaSpan, rootIC
 	return partStart, metaMap, rootICB, nil
 }
 
+func logDirectoryReadError(ctx context.Context, path string, err error) {
+	slog.WarnContext(ctx, "Disc directory read failed", "path", path, "error", err)
+}
+
 // udfWalkAll recursively lists all non-directory files in a UDF filesystem.
 func udfWalkAll(ctx context.Context, rs io.ReadSeeker, dirICB udfLongAD, metaMap []udfMetaSpan, partStart uint32, prefix string) ([]isoFileEntry, error) {
 	return udfWalk(ctx, rs, dirICB, metaMap, partStart, prefix, 0, newWalkState())
@@ -714,8 +729,14 @@ func udfWalk(ctx context.Context, rs io.ReadSeeker, dirICB udfLongAD, metaMap []
 			entryPath = prefix + "/" + e.name
 		}
 		if e.isDir {
-			sub, _ := udfWalk(ctx, rs, e.icb, metaMap, partStart, entryPath, depth+1, w)
+			sub, err := udfWalk(ctx, rs, e.icb, metaMap, partStart, entryPath, depth+1, w)
 			result = append(result, sub...)
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			if err != nil {
+				logDirectoryReadError(ctx, entryPath, err)
+			}
 			continue
 		}
 		if w.files >= maxWalkFiles || w.extents >= maxTotalExtents {
@@ -760,7 +781,7 @@ func udfWalk(ctx context.Context, rs io.ReadSeeker, dirICB udfLongAD, metaMap []
 			extents: extents,
 		})
 	}
-	return result, nil
+	return result, ctx.Err()
 }
 
 // collectFileExtents walks the allocation descriptors of a UDF File Entry
@@ -804,6 +825,13 @@ func collectFileExtents(ctx context.Context, rs io.ReadSeeker, inlineADs []byte,
 		step = 20 // first 16 bytes are a long_ad; trailing 4 bytes are impl-use
 	default:
 		return nil
+	}
+
+	resolveBlock := func(loc udfLBA) (uint32, error) {
+		if allocType == 0 {
+			return udfResolveMetaBlock(loc.block, metaMap, partStart)
+		}
+		return udfResolveICB(loc, metaMap, partStart)
 	}
 
 	var extents []isoExtent
@@ -854,22 +882,15 @@ func collectFileExtents(ctx context.Context, rs io.ReadSeeker, inlineADs []byte,
 				// have these in practice.
 				continue
 			}
-			var lba uint32
-			switch step {
-			case 8:
-				ad := udfParseShortAD(chase, off)
-				resolved, err := udfResolveMetaBlock(ad.block, metaMap, partStart)
-				if err != nil {
-					continue
-				}
-				lba = resolved
-			default:
-				ad := udfParseLongAD(chase, off)
-				resolved, err := udfResolveICB(ad.loc, metaMap, partStart)
-				if err != nil {
-					continue
-				}
-				lba = resolved
+			var loc udfLBA
+			if step == 8 {
+				loc.block = udfParseShortAD(chase, off).block
+			} else {
+				loc = udfParseLongAD(chase, off).loc
+			}
+			lba, err := resolveBlock(loc)
+			if err != nil {
+				continue
 			}
 			if len(extents) >= maxFileExtents {
 				return nil // not a real disc's file; never play part of it
@@ -879,7 +900,7 @@ func collectFileExtents(ctx context.Context, rs io.ReadSeeker, inlineADs []byte,
 		if chain == nil {
 			break
 		}
-		ps, err := udfResolveICB(chain.loc, metaMap, partStart)
+		ps, err := resolveBlock(chain.loc)
 		if err != nil {
 			slog.WarnContext(ctx, "UDF: AED chain truncated",
 				"reason", "icb resolve failed",
@@ -978,7 +999,7 @@ func ListISOFiles(ctx context.Context, rs io.ReadSeeker) ([]isoFileEntry, error)
 	// error message can point an operator at the actual cause (transient
 	// network read, malformed structure, unrecognised version, ...).
 	var udfErr, isoErr error
-	rs = &budgetReader{ReadSeeker: rs, left: maxListBytes}
+	rs = &budgetReader{ReadSeeker: rs, ctx: ctx, left: maxListBytes}
 
 	// Try UDF first (handles Blu-ray and modern discs with correct 64-bit sizes).
 	if partStart, metaMap, rootICB, err := udfSetup(rs); err != nil {
@@ -995,6 +1016,10 @@ func ListISOFiles(ctx context.Context, rs io.ReadSeeker) ([]isoFileEntry, error)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// Fall back to ISO 9660.
 	pvd := make([]byte, iso9660SectorSize)
 	if _, err := rs.Seek(16*iso9660SectorSize, io.SeekStart); err != nil {
@@ -1007,7 +1032,7 @@ func ListISOFiles(ctx context.Context, rs io.ReadSeeker) ([]isoFileEntry, error)
 		rootRec := pvd[156:]
 		dirLBA := binary.LittleEndian.Uint32(rootRec[2:6])
 		dirSize := uint64(binary.LittleEndian.Uint32(rootRec[10:14]))
-		return iso9660WalkAll(rs, dirLBA, dirSize, "")
+		return iso9660WalkAll(ctx, rs, dirLBA, dirSize, "")
 	}
 
 	return nil, fmt.Errorf("iso: not a valid ISO 9660 or UDF image (udf: %v; iso9660: %v)", udfErr, isoErr)

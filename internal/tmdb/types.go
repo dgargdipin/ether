@@ -153,8 +153,10 @@ type Translation struct {
 	Language string `json:"iso_639_1"`
 	Country  string `json:"iso_3166_1"`
 	Data     struct {
-		Title string `json:"title"`
-		Name  string `json:"name"`
+		Title    string `json:"title"`
+		Name     string `json:"name"`
+		Overview string `json:"overview"`
+		Tagline  string `json:"tagline"`
 	} `json:"data"`
 }
 
@@ -300,6 +302,7 @@ type CollectionDetails struct {
 // MultiResult is one /search/multi item (movie, tv or person fields unioned).
 type MultiResult struct {
 	ID               int64   `json:"id"`
+	Adult            bool    `json:"adult"`
 	MediaType        string  `json:"media_type"`
 	Title            string  `json:"title"`
 	Name             string  `json:"name"`
@@ -319,12 +322,12 @@ type MultiResult struct {
 }
 
 func (m MultiResult) AsMovie() Movie {
-	return Movie{ID: m.ID, Title: cmp.Or(m.Title, m.Name), OriginalTitle: cmp.Or(m.OriginalTitle, m.OriginalName),
+	return Movie{ID: m.ID, Adult: m.Adult, Title: cmp.Or(m.Title, m.Name), OriginalTitle: cmp.Or(m.OriginalTitle, m.OriginalName),
 		Overview: m.Overview, PosterPath: m.PosterPath, BackdropPath: m.BackdropPath, ReleaseDate: m.ReleaseDate,
 		GenreIDs: m.GenreIDs, OriginalLanguage: m.OriginalLanguage, Popularity: m.Popularity, VoteAverage: m.VoteAverage, VoteCount: m.VoteCount, MediaType: m.MediaType}
 }
 func (m MultiResult) AsTV() TVShow {
-	return TVShow{ID: m.ID, Name: cmp.Or(m.Name, m.Title), OriginalName: cmp.Or(m.OriginalName, m.OriginalTitle),
+	return TVShow{ID: m.ID, Adult: m.Adult, Name: cmp.Or(m.Name, m.Title), OriginalName: cmp.Or(m.OriginalName, m.OriginalTitle),
 		Overview: m.Overview, PosterPath: m.PosterPath, BackdropPath: m.BackdropPath, FirstAirDate: m.FirstAirDate,
 		GenreIDs: m.GenreIDs, OriginalLanguage: m.OriginalLanguage, Popularity: m.Popularity, VoteAverage: m.VoteAverage, VoteCount: m.VoteCount, MediaType: m.MediaType}
 }

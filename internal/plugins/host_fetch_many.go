@@ -383,30 +383,6 @@ func runFetchMany(
 	return results, nil
 }
 
-type fetchTrafficEntry struct {
-	host  string
-	bytes int64
-}
-
-func (h *host) noteBatchFetchTraffic(entries []fetchTrafficEntry) {
-	if len(entries) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	h.m.healthMu.Lock()
-	defer h.m.healthMu.Unlock()
-	if hh, err := h.m.store.health(ctx, h.plugin); err == nil {
-		for _, e := range entries {
-			if e.host != "" {
-				hh.Observed[e.host]++
-			}
-			hh.EgressBytes += e.bytes
-		}
-		_ = h.m.store.putHealth(ctx, h.plugin, hh)
-	}
-}
-
 func clampHostHTTPFetchTimeout(timeoutMS int64) time.Duration {
 	if timeoutMS <= 0 {
 		return defaultHostHTTPFetchTimeout
@@ -421,7 +397,6 @@ func (h *host) fetchOne(
 	ctx context.Context,
 	req FetchRequest,
 	budget *fetchByteBudget,
-	onTraffic func(req FetchRequest, respBytes int64),
 ) (FetchResponse, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, clampHostHTTPFetchTimeout(req.TimeoutMS))
 	defer cancel()
@@ -436,17 +411,15 @@ func (h *host) fetchOne(
 	defer resp.Body.Close() //nolint:errcheck
 	body, totalRead, err := readFetchBody(resp.Body, MaxFetchBytes, budget)
 	if err != nil {
-		if totalRead > 0 && onTraffic != nil {
-			onTraffic(req, totalRead)
+		if totalRead > 0 {
+			h.noteFetchTraffic(req, totalRead)
 		}
 		if strings.HasPrefix(err.Error(), "plugins:") {
 			return FetchResponse{}, err
 		}
 		return FetchResponse{}, fetchError(hostName, err)
 	}
-	if onTraffic != nil {
-		onTraffic(req, int64(len(body)))
-	}
+	h.noteFetchTraffic(req, int64(len(body)))
 	out := FetchResponse{Status: resp.StatusCode, Headers: map[string]string{}, Body: body}
 	for k := range resp.Header {
 		out.Headers[k] = resp.Header.Get(k)
@@ -463,28 +436,9 @@ func (h *host) fetchOne(
 // response or a per-item error. Canceling ctx aborts in-flight requests and
 // returns ctx.Err().
 func (h *host) HTTPFetchMany(ctx context.Context, reqs []FetchRequest, opts FetchManyOptions) ([]FetchManyResult, error) {
-	var trafficMu sync.Mutex
-	var traffic []fetchTrafficEntry
-	recordTraffic := func(req FetchRequest, respBytes int64) {
-		hostName := ""
-		if u, err := url.Parse(req.URL); err == nil && u != nil {
-			hostName = u.Hostname()
-		}
-		trafficMu.Lock()
-		traffic = append(traffic, fetchTrafficEntry{
-			host:  hostName,
-			bytes: respBytes + int64(len(req.Body)),
-		})
-		trafficMu.Unlock()
-	}
-	results, err := runFetchMany(ctx, reqs, opts, func(itemCtx context.Context, req FetchRequest, budget *fetchByteBudget) (FetchResponse, error) {
-		return h.fetchOne(itemCtx, req, budget, recordTraffic)
+	return runFetchMany(ctx, reqs, opts, func(itemCtx context.Context, req FetchRequest, budget *fetchByteBudget) (FetchResponse, error) {
+		return h.fetchOne(itemCtx, req, budget)
 	})
-	trafficMu.Lock()
-	snapshot := traffic
-	trafficMu.Unlock()
-	h.noteBatchFetchTraffic(snapshot)
-	return results, err
 }
 
 // FetchManyResultWire encodes FetchManyResult entries for the hosted JSON wire

@@ -2,7 +2,9 @@ package vela
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +65,18 @@ func (i *instance) addQualityPaths(ctx context.Context, a frontend.SessionAccess
 }
 
 const adaptivePathID = "adaptive-hls"
+const openingCopyPathID = "original-copy"
+
+// The copy runs on its own timeline. Offer it on demand so a faster
+// connection does not interrupt the adaptive stream the viewer is watching.
+func openingCopyPath(plan frontend.PlayPlan) object {
+	return object{
+		"id": openingCopyPathID, "kind": "remux", "transport": "hls", "original": true,
+		"mimeType": "application/vnd.apple.mpegurl", "readiness": "on-demand",
+		"sourceId": plan.ETag, "timelineId": plan.ETag, "bitrate": plan.Decision.ClientOpeningCopyKbps * 1000,
+		"qualities": []object{}, "boundaries": []object{},
+	}
+}
 
 func adaptivePath(plan object, id string) object {
 	paths := plan["paths"].([]object)
@@ -71,32 +85,92 @@ func adaptivePath(plan object, id string) object {
 			return path
 		}
 	}
-	path := object{"id": id, "kind": "remux", "transport": "hls", "mimeType": "application/vnd.apple.mpegurl",
-		"readiness": "on-demand", "sourceId": paths[0]["sourceId"], "timelineId": paths[0]["timelineId"], "qualities": []object{}, "boundaries": []object{}}
+	path := newAdaptivePath(paths[0], id)
 	plan["paths"] = append(paths, path)
 	return path
 }
 
+func newAdaptivePath(primary object, id string) object {
+	return object{"id": id, "kind": "remux", "transport": "hls", "mimeType": "application/vnd.apple.mpegurl",
+		"readiness": "on-demand", "sourceId": primary["sourceId"], "timelineId": primary["timelineId"], "qualities": []object{}, "boundaries": []object{}}
+}
+
+func (s *playSession) omitAdaptiveOffer() {
+	paths := s.plan["paths"].([]object)
+	s.plan["paths"] = slices.DeleteFunc(paths, func(path object) bool { return path["id"] == adaptivePathID })
+	if fallback, _ := s.plan["fallback"].(object); fallback["pathId"] == adaptivePathID {
+		s.plan["fallback"] = object{"state": "unavailable"}
+	}
+}
+
+// offerAdaptive offers the adaptive master beside a playing original file on
+// demand. The switch, or the server's handoff away from a stalling original,
+// starts it at the position it is needed, so the plan waits for no HLS start.
+// A reason known from the decisions alone is published at once.
 func (i *instance) offerAdaptive(ctx context.Context, a frontend.SessionAccess, s *playSession, direct, hls bool) {
+	s.adaptiveOffered, s.adaptiveOfferOmitted, s.adaptiveUnavailable = false, false, ""
 	if !direct || !s.client.Features.AdaptiveHLS || !(s.client.HLS || s.client.MSE) || s.media.Video() == nil || s.channelID != "" {
 		return
 	}
-	path := adaptivePath(s.plan, adaptivePathID)
 	if !hls {
-		path["readiness"] = "unavailable"
-		setAdaptiveUnavailable(path, "hls_unavailable", a.Device.Language)
+		s.setAdaptiveOffer("", frontend.ErrNotAvailable)
 		return
 	}
-	url, err := i.host.Sessions.StartStream(ctx, a, s.id, frontend.StreamRequest{
-		Format: frontend.StreamHLS, Position: s.position, LazyStart: true, Continuous: true, AdaptiveHLS: true, PrepareOnly: true,
+	// The plan permits the offer; each answer only decides how it is published.
+	s.adaptiveOffered = true
+	reason, err := i.adaptiveHLSUnavailable(ctx, a, s.id)
+	s.setAdaptiveOffer(reason, err)
+}
+
+// adaptiveHLSUnavailable asks the broker why an adaptive start would carry a
+// single variant. Sessions that cannot answer cannot vouch for the offer.
+func (i *instance) adaptiveHLSUnavailable(ctx context.Context, a frontend.SessionAccess, id string) (string, error) {
+	service, ok := i.host.Sessions.(interface {
+		AdaptiveHLSUnavailable(context.Context, frontend.SessionAccess, string) (string, error)
 	})
-	if err != nil {
-		path["readiness"] = "unavailable"
-		setAdaptiveUnavailable(path, "hls_unavailable", a.Device.Language)
+	if !ok {
+		return "", frontend.ErrNotAvailable
+	}
+	return service.AdaptiveHLSUnavailable(ctx, a, id)
+}
+
+func (s *playSession) setAdaptiveOffer(reason string, err error) {
+	s.adaptiveOfferOmitted = err != nil
+	if err != nil && s.plan["selectedPathId"] != adaptivePathID {
+		s.adaptiveUnavailable = ""
+		s.omitAdaptiveOffer()
 		return
 	}
-	path["url"], path["readiness"] = url, "ready"
-	path["timelineOriginSeconds"] = s.position.Seconds()
+	path := adaptivePath(s.plan, adaptivePathID)
+	delete(path, "url")
+	delete(path, "adaptive")
+	if err != nil {
+		s.adaptiveUnavailable = ""
+		path["readiness"] = "unavailable"
+		setAdaptiveUnavailable(path, "hls_unavailable", s.accessDevice.Language)
+		return
+	}
+	s.adaptiveUnavailable = reason
+	delete(path, "adaptiveUnavailable")
+	path["readiness"] = "on-demand"
+}
+
+// recheckAdaptiveOffer asks again when a switch or track change publishes the
+// on-demand offer anew: the session's decisions may have changed.
+func (i *instance) recheckAdaptiveOffer(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession, id string) bool {
+	if !s.adaptiveOffered {
+		return true
+	}
+	var reason string
+	var err error
+	if !s.port(w, func() { reason, err = i.adaptiveHLSUnavailable(r.Context(), i.access(r, v), id) }) {
+		return false
+	}
+	if err != nil && !errors.Is(err, frontend.ErrNotAvailable) {
+		return true // a passing failure keeps the last answer
+	}
+	s.setAdaptiveOffer(reason, err)
+	return true
 }
 
 func pathBitrate(path object) int {
@@ -158,7 +232,7 @@ func (i *instance) prepareFallback(w http.ResponseWriter, r *http.Request, v *fr
 	}
 	for _, p := range s.plan["paths"].([]object) {
 		if p["id"] == pathID {
-			p["url"] = strings.TrimSuffix(url, "master.m3u8") + chosen.ID + "/index.m3u8"
+			p["url"] = fixedQualityURL(url, p, chosen.ID)
 			p["readiness"] = "ready"
 			p["timelineOriginSeconds"] = origin.Seconds()
 		}
@@ -261,6 +335,20 @@ func (s *playSession) rungFor(path object) string {
 	id, _ := path["id"].(string)
 	return s.qualityRungs[id]
 }
+
+func fixedQualityURL(url string, path object, rung string) string {
+	master, _, _ := strings.Cut(url, "?")
+	quality, _ := path["quality"].(object)
+	switch quality["dynamicRange"] {
+	case "hdr10", "hlg":
+		// A bare media playlist cannot advertise the rendition's decoder
+		// and video range to AVPlayer before it opens the stream.
+		return master + "?rendition=" + rung
+	default:
+		return strings.TrimSuffix(master, "master.m3u8") + rung + "/index.m3u8"
+	}
+}
+
 func hlsDirectory(url string) string {
 	if strings.HasSuffix(url, "master.m3u8") {
 		return strings.TrimSuffix(url, "master.m3u8")
@@ -279,6 +367,9 @@ func (s *playSession) invalidatePrepared(selected object) {
 			continue
 		}
 		resetPreparedPath(path)
+	}
+	if s.adaptiveOfferOmitted && selected["id"] != adaptivePathID {
+		s.omitAdaptiveOffer()
 	}
 	s.plan["fallback"] = object{"state": "idle"}
 }

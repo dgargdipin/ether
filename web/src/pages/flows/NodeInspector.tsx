@@ -4,9 +4,11 @@ import { useMemo, useState } from "react";
 import { Field, NumberInput, Segmented } from "../../components/fields";
 import { localized, t } from "../../i18n";
 import { apiFetch } from "../../lib/api";
+import { formatDateTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import { librariesApi } from "../libraries/api";
 import type { NotificationsData } from "../notifications/types";
+import { CommaListInput } from "./CommaListInput";
 import { ConditionBuilder } from "./ConditionBuilder";
 import { knownParams } from "./params";
 import type { Catalogue } from "./shared";
@@ -312,9 +314,10 @@ function ParamEditor({
     const list = Array.isArray(value) ? value.map(String) : [];
     return (
       <Field label={label} hint={param.description ?? t("Separate several with commas.")}>
-        <ListInput
-          aria-label={param.label}
-          value={list}
+        <CommaListInput
+          label={param.label}
+          values={list}
+          parse={(part) => part}
           onChange={(next) => onChange(next.length ? next : undefined)}
         />
       </Field>
@@ -431,41 +434,25 @@ function LibraryParam({
   );
 }
 
-/**
- * Comma-separated text edited as a list; keeps the text while typing. The
- * inspector is keyed by step, so it starts fresh for each step.
- */
-function ListInput({
-  value,
-  onChange,
-  ...rest
-}: {
-  value: string[];
-  onChange: (next: string[]) => void;
-  "aria-label": string;
-}) {
-  const [text, setText] = useState(value.join(", "));
-  const parsed = (s: string) =>
-    s
-      .split(",")
-      .map((x) => x.trim())
-      .filter(Boolean);
-  return (
-    <Input
-      {...rest}
-      value={text}
-      onChange={(e) => {
-        setText(e.target.value);
-        onChange(parsed(e.target.value));
-      }}
-    />
-  );
+interface KeyValueRow {
+  name: string;
+  value: unknown;
+  json?: string;
 }
 
-/**
- * An object param (embed fields, webhook headers, JSON body) as name/value
- * rows. Values are text (templates allowed); empty rows are dropped.
- */
+function emptyRow(): KeyValueRow {
+  return { name: "", value: "" };
+}
+
+function parseJSON(text: string): { value: unknown } | null {
+  try {
+    return { value: JSON.parse(text) as unknown };
+  } catch {
+    return null;
+  }
+}
+
+/** Edit object entries individually so untouched values keep their types. */
 function KeyValueParam({
   value,
   onChange,
@@ -481,68 +468,118 @@ function KeyValueParam({
   sample?: Record<string, unknown>;
   template: boolean;
 }) {
-  const fromValue = (): [string, string][] =>
-    value && typeof value === "object" && !Array.isArray(value)
-      ? Object.entries(value as Record<string, unknown>).map(([k, v]) => [
-          k,
-          typeof v === "string" ? v : JSON.stringify(v),
-        ])
-      : [];
-  const [rows, setRows] = useState<[string, string][]>(() => {
-    const r = fromValue();
-    return r.length ? r : [["", ""]];
+  const [rows, setRows] = useState<KeyValueRow[]>(() => {
+    const entries =
+      value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : [];
+    return entries.length
+      ? entries.map(([name, value]) => ({
+          name,
+          value,
+          json: typeof value === "string" ? undefined : JSON.stringify(value),
+        }))
+      : [emptyRow()];
   });
-  const commit = (next: [string, string][]) => {
+  const commit = (next: KeyValueRow[]) => {
     setRows(next);
-    const obj: Record<string, string> = {};
-    for (const [k, v] of next) if (k.trim()) obj[k.trim()] = v;
-    onChange(Object.keys(obj).length ? obj : undefined);
+    const entries = next
+      .filter((row) => row.name.trim())
+      .map((row) => [row.name.trim(), row.value]);
+    onChange(entries.length ? Object.fromEntries(entries) : undefined);
   };
   return (
     <div className="space-y-1.5">
-      {rows.map(([k, v], i) => (
-        <div key={i} className="flex items-start gap-1.5">
-          <Input
-            aria-label={t("{field} name {n}", { field: ariaLabel, n: i + 1 })}
-            value={k}
-            placeholder={t("Name")}
-            onChange={(e) => commit(rows.map((r, j) => (j === i ? [e.target.value, r[1]] : r)))}
-            className="w-28 shrink-0"
-          />
-          <div className="min-w-0 flex-1">
-            {template ? (
-              <TemplateField
-                value={v}
-                onChange={(next) => commit(rows.map((r, j) => (j === i ? [r[0], next] : r)))}
-                fieldGroups={fieldGroups}
-                sample={sample}
-                ariaLabel={t("{field} value {n}", { field: ariaLabel, n: i + 1 })}
-              />
-            ) : (
-              <Input
-                aria-label={t("{field} value {n}", { field: ariaLabel, n: i + 1 })}
-                value={v}
-                placeholder={t("Value")}
-                onChange={(e) => commit(rows.map((r, j) => (j === i ? [r[0], e.target.value] : r)))}
-              />
-            )}
+      {rows.map((row, i) => {
+        const edit = (patch: Partial<KeyValueRow>) =>
+          rows.map((r, j) => (j === i ? { ...r, ...patch } : r));
+        const label = t("{field} value {n}", { field: ariaLabel, n: i + 1 });
+        const parsed = row.json === undefined ? null : parseJSON(row.json);
+        return (
+          <div key={i} className="flex items-start gap-1.5">
+            <Input
+              aria-label={t("{field} name {n}", { field: ariaLabel, n: i + 1 })}
+              value={row.name}
+              placeholder={t("Name")}
+              onChange={(e) => commit(edit({ name: e.target.value }))}
+              className="w-28 shrink-0"
+            />
+            <div className="min-w-0 flex-1 space-y-1">
+              {row.json !== undefined ? (
+                <>
+                  <Input
+                    aria-label={label}
+                    aria-invalid={!parsed}
+                    value={row.json}
+                    onChange={(e) => setRows(edit({ json: e.target.value }))}
+                  />
+                  {!parsed ? <p className="text-xs text-danger">{t("Enter valid JSON.")}</p> : null}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!parsed || row.json === JSON.stringify(row.value)}
+                    onClick={() => {
+                      if (parsed)
+                        commit(edit({ value: parsed.value, json: JSON.stringify(parsed.value) }));
+                    }}
+                  >
+                    {t("Apply")}
+                  </Button>
+                </>
+              ) : template ? (
+                <TemplateField
+                  value={String(row.value)}
+                  onChange={(next) => commit(edit({ value: next }))}
+                  fieldGroups={fieldGroups}
+                  sample={sample}
+                  ariaLabel={label}
+                />
+              ) : (
+                <Input
+                  aria-label={label}
+                  value={String(row.value)}
+                  placeholder={t("Value")}
+                  onChange={(e) => commit(edit({ value: e.target.value }))}
+                />
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                aria-pressed={row.json !== undefined}
+                onClick={() => {
+                  if (row.json === undefined) setRows(edit({ json: JSON.stringify(row.value) }));
+                  else
+                    commit(
+                      edit({
+                        json: undefined,
+                        value:
+                          typeof row.value === "string" ? row.value : JSON.stringify(row.value),
+                      }),
+                    );
+                }}
+              >
+                {t("Edit as JSON")}
+              </Button>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label={t("Remove row")}
+              onClick={() =>
+                commit(rows.length > 1 ? rows.filter((_, j) => j !== i) : [emptyRow()])
+              }
+            >
+              <Trash2 size={14} />
+            </Button>
           </div>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-label={t("Remove row")}
-            onClick={() => commit(rows.length > 1 ? rows.filter((_, j) => j !== i) : [["", ""]])}
-          >
-            <Trash2 size={14} />
-          </Button>
-        </div>
-      ))}
+        );
+      })}
       <Button
         type="button"
         variant="outline"
         size="sm"
-        onClick={() => setRows([...rows, ["", ""]])}
+        onClick={() => setRows([...rows, emptyRow()])}
       >
         <Plus size={13} /> {t("Add row")}
       </Button>
@@ -565,16 +602,31 @@ export function NodeInspector({
   catalogue,
   fieldGroups,
   sample,
+  scheduleError,
+  scheduleNext,
 }: {
   node: FlowNode;
   onChange: (next: FlowNode) => void;
   catalogue: Catalogue;
   fieldGroups: PickerFieldGroup[];
   sample?: Record<string, unknown>;
+  scheduleError?: string;
+  scheduleNext?: string;
 }) {
   const cfg = (node.config ?? {}) as Record<string, unknown>;
   const setCfg = (patch: Record<string, unknown>) =>
     onChange({ ...node, config: { ...cfg, ...patch } });
+  // Presence records the chosen mode even while its input is empty.
+  const scheduleMode = typeof cfg.cron === "string" ? "times" : "interval";
+  const delayMode =
+    typeof cfg.until === "string"
+      ? "until"
+      : typeof cfg.durationField === "string"
+        ? "field"
+        : "duration";
+  const setDelay = (patch: Record<string, string>) =>
+    setCfg({ duration: undefined, until: undefined, durationField: undefined, ...patch });
+  const delayUntil = delayMode === "until" ? new Date(String(cfg.until)) : null;
   const notices = useAsync(
     () => apiFetch<NotificationsData>("/notifications/").catch(() => null),
     [],
@@ -631,7 +683,7 @@ export function NodeInspector({
         <>
           <Segmented
             ariaLabel={t("Schedule kind")}
-            value={cfg.cron ? "times" : "interval"}
+            value={scheduleMode}
             options={[
               { value: "interval" as const, label: t("Repeat interval") },
               { value: "times" as const, label: t("Specific times") },
@@ -644,8 +696,8 @@ export function NodeInspector({
               )
             }
           />
-          {cfg.cron ? (
-            <Field label={t("When")} hint={describeCron(String(cfg.cron))}>
+          {scheduleMode === "times" ? (
+            <Field label={t("When")} hint={describeCron(String(cfg.cron))} error={scheduleError}>
               <div className="space-y-1.5">
                 <div className="flex flex-wrap gap-1">
                   {SCHEDULE_PRESETS.map((p) => (
@@ -667,6 +719,7 @@ export function NodeInspector({
                 </div>
                 <Input
                   aria-label={t("Cron expression")}
+                  aria-invalid={Boolean(scheduleError)}
                   value={String(cfg.cron)}
                   onChange={(e) => setCfg({ cron: e.target.value })}
                   className="w-44 font-mono text-[13px]"
@@ -679,13 +732,15 @@ export function NodeInspector({
           ) : (
             <DurationField
               label={t("Run every")}
-              value={String(cfg.every ?? "1h")}
+              value={String(cfg.every ?? "")}
               onChange={(every) => setCfg({ every })}
             />
           )}
           <Field
             label={t("Time zone")}
-            hint={t("IANA name, e.g. America/New_York. Blank uses the server's.")}
+            hint={t(
+              "Leave blank to use UTC. For another time zone, enter a name like America/New_York.",
+            )}
           >
             <Input
               aria-label={t("Time zone")}
@@ -695,6 +750,11 @@ export function NodeInspector({
               className="w-52"
             />
           </Field>
+          {scheduleNext ? (
+            <p className="text-sm text-fg-muted">
+              {t("Next run in your time zone: {time}", { time: formatDateTime(scheduleNext) })}
+            </p>
+          ) : null}
         </>
       ) : null}
 
@@ -759,12 +819,60 @@ export function NodeInspector({
       ) : null}
 
       {node.kind === "logic.delay" ? (
-        <DurationField
-          label={t("Wait for")}
-          value={String(cfg.duration ?? "")}
-          onChange={(duration) => setCfg({ duration })}
-          hint={t("The run sleeps durably — restarts don't lose it.")}
-        />
+        <>
+          <Segmented
+            ariaLabel={t("Delay")}
+            value={delayMode}
+            options={[
+              { value: "duration" as const, label: t("Duration") },
+              { value: "until" as const, label: t("Date and time") },
+              { value: "field" as const, label: t("From a field") },
+            ]}
+            onChange={(mode) => {
+              if (mode === delayMode) return;
+              if (mode === "until") setDelay({ until: "" });
+              else if (mode === "field") setDelay({ durationField: "" });
+              else setDelay({ duration: "5m" });
+            }}
+          />
+          {delayMode === "until" ? (
+            <Field label={t("Date and time (UTC)")}>
+              <Input
+                type="datetime-local"
+                step="0.001"
+                aria-label={t("Date and time (UTC)")}
+                value={
+                  delayUntil && Number.isFinite(delayUntil.getTime())
+                    ? delayUntil.toISOString().slice(0, -1)
+                    : ""
+                }
+                onChange={(e) => {
+                  const text = e.target.value;
+                  if (!text) setDelay({ until: "" });
+                  else {
+                    const date = new Date(text + "Z");
+                    if (Number.isFinite(date.getTime())) setDelay({ until: date.toISOString() });
+                  }
+                }}
+              />
+            </Field>
+          ) : delayMode === "field" ? (
+            <Field label={t("Duration field")}>
+              <Input
+                aria-label={t("Duration field")}
+                value={String(cfg.durationField)}
+                onChange={(event) => setDelay({ durationField: event.target.value })}
+              />
+            </Field>
+          ) : (
+            <DurationField
+              label={t("Wait for")}
+              value={String(cfg.duration ?? "")}
+              onChange={(duration) => setDelay({ duration })}
+              hint={t("The run sleeps durably — restarts don't lose it.")}
+            />
+          )}
+        </>
       ) : null}
 
       {node.kind === "logic.wait_event" ? (
@@ -779,7 +887,7 @@ export function NodeInspector({
             <span className="text-sm text-fg">{t("Same session / title / viewer only")}</span>
             <Switch
               aria-label={t("Match the same session")}
-              checked={cfg.matchCorrelation !== false}
+              checked={cfg.matchCorrelation === true}
               onChange={(e) => setCfg({ matchCorrelation: e.target.checked })}
             />
           </label>
@@ -934,11 +1042,18 @@ function SwitchCasesEditor({
         variant="outline"
         size="sm"
         onClick={() => {
-          let n = cases.length + 1;
-          while (cases.some((c) => c.key === `case_${n}`)) n += 1;
+          const key =
+            "case_" +
+            Array.from(crypto.getRandomValues(new Uint32Array(3)), (part) =>
+              part.toString(16).padStart(8, "0"),
+            ).join("");
           setCases([
             ...cases,
-            { key: `case_${n}`, label: t("Case {n}", { n }), condition: { op: "and", rules: [] } },
+            {
+              key,
+              label: t("Case {n}", { n: cases.length + 1 }),
+              condition: { op: "and", rules: [] },
+            },
           ]);
         }}
       >
@@ -1008,9 +1123,9 @@ function ActionEditor({
       {spec?.description ? <p className="-mt-2 text-sm text-fg-muted">{spec.description}</p> : null}
       {(spec?.params ?? []).map((param) => (
         <ParamEditor
-          key={param.key}
+          key={`${actionType}:${param.key}`}
           param={param}
-          value={params[param.key]}
+          value={params[param.key] ?? param.default}
           channels={channels}
           fieldGroups={fieldGroups}
           sample={sample}

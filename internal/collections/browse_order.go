@@ -87,11 +87,17 @@ func browseGroup(builtin bool, spec core.CollectionSpec) string {
 	return ""
 }
 
-// specDocumentColumns is shared by all document rewrites, including
-// background builds, so the browse index always describes the same version.
-const specDocumentColumns = `spec_json=?,browse_group=CASE WHEN builtin=0 THEN ? ELSE '' END,browse_rank=?,browse_type=?,browse_mode=?`
+// specBrowseColumns is also used by the older visibility migration.
+const specBrowseColumns = `spec_json=?,browse_group=CASE WHEN builtin=0 THEN ? ELSE '' END,browse_rank=?,browse_type=?,browse_mode=?`
+
+// Keep both indexes in sync with document writes, including background builds.
+const specDocumentColumns = specBrowseColumns + `,card_name_folded=?`
 
 func specDocumentArgs(raw string) []any {
+	return append(specBrowseArgs(raw), foldedCardName(raw))
+}
+
+func specBrowseArgs(raw string) []any {
 	var spec core.CollectionSpec
 	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
 		return []any{raw, "", browseRank(0), "", -1}

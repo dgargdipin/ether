@@ -616,11 +616,22 @@ func TestEncoderRetirementCapacityFollowsDecisionAcrossRuns(t *testing.T) {
 		t.Fatalf("noncopy decision overcommitted: %v", err)
 	}
 	change(true)
-	m.mu.Lock()
-	charged = m.encodingLocked("")
-	m.mu.Unlock()
-	if charged != 0 {
-		t.Fatalf("verified copy replacement retained completed encoder charge: %d", charged)
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		m.mu.Lock()
+		charged = m.encodingLocked("")
+		m.mu.Unlock()
+		if charged == 0 {
+			break
+		}
+		select {
+		case <-poll.C:
+		case <-deadline.C:
+			t.Fatalf("verified copy replacement retained completed encoder charge: %d", charged)
+		}
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)

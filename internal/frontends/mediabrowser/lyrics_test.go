@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 )
@@ -13,13 +14,13 @@ import (
 // play time to ticks (ms × 10,000), so synced lines carry Start in ticks and
 // plain lines carry no Start key at all.
 func TestJellyfinLyricDTO(t *testing.T) {
-	synced := jellyfinLyricDTO(frontend.Lyrics{Lines: []frontend.LyricLine{
+	synced := jellyfinLyricDTO(frontend.Lyrics{Lines: core.NormalizeLyricLines([]frontend.LyricLine{
 		{Start: 1500 * time.Millisecond, Text: "Hello 🎵 world", Words: []frontend.LyricWord{
 			{Start: 1500 * time.Millisecond, End: 2 * time.Second, Text: "Hello"},
 			{Start: 2 * time.Second, Text: "world"},
 		}},
 		{Start: 3 * time.Second, Text: "Second"},
-	}})
+	})})
 	b, _ := json.Marshal(synced)
 	var got struct {
 		Metadata struct{ IsSynced bool }
@@ -39,14 +40,14 @@ func TestJellyfinLyricDTO(t *testing.T) {
 	if first["Position"].(float64) != 0 || first["EndPosition"].(float64) != 5 || first["End"].(float64) != 20_000_000 {
 		t.Fatalf("first cue = %v", first)
 	}
-	if second["Position"].(float64) != 9 || second["EndPosition"].(float64) != 14 || second["End"] != nil {
+	if second["Position"].(float64) != 9 || second["EndPosition"].(float64) != 14 || second["End"].(float64) != 30_000_000 {
 		t.Fatalf("second cue = %v", second)
 	}
 	if _, ok := got.Lyrics[1]["Cues"]; ok {
 		t.Fatal("a line without word timing got cues")
 	}
 
-	plain := jellyfinLyricDTO(frontend.Lyrics{Plain: "One\r\nTwo\n\n"})
+	plain := jellyfinLyricDTO(frontend.Lyrics{Plain: "One\nTwo"})
 	b, _ = json.Marshal(plain)
 	got.Lyrics = nil
 	if err := json.Unmarshal(b, &got); err != nil {
@@ -148,14 +149,14 @@ func TestEmbyLyricStream(t *testing.T) {
 // Emby Web's lyrics view highlights the last event whose StartPositionTicks
 // is at or before the play position; plain lyrics have no timing.
 func TestEmbyLyricTrackEvents(t *testing.T) {
-	events := embyLyricTrackEvents(frontend.Lyrics{Lines: []frontend.LyricLine{
+	events := embyLyricTrackEvents(frontend.Lyrics{Lines: core.NormalizeLyricLines([]frontend.LyricLine{
 		{Start: 710 * time.Millisecond, Text: "Is this the real life?"},
 		{Start: 6990 * time.Millisecond, Text: "Caught in a landslide"},
-	}})
-	if len(events) != 2 || events[0]["StartPositionTicks"] != int64(7_100_000) || events[0]["EndPositionTicks"] != int64(69_900_000) || events[1]["StartPositionTicks"] != int64(69_900_000) || events[1]["Text"] != "Caught in a landslide" {
+	})})
+	if len(events) != 2 || events[0]["StartPositionTicks"] != int64(7_100_000) || events[0]["EndPositionTicks"] != int64(69_900_000) || events[1]["StartPositionTicks"] != int64(69_900_000) || events[1]["EndPositionTicks"] != int64(109_900_000) || events[1]["Text"] != "Caught in a landslide" {
 		t.Fatalf("synced events = %v", events)
 	}
-	plain := embyLyricTrackEvents(frontend.Lyrics{Plain: "\nOne\r\nTwo\n\n"})
+	plain := embyLyricTrackEvents(frontend.Lyrics{Plain: "One\nTwo"})
 	if len(plain) != 2 || plain[0]["Text"] != "One" || plain[1]["Text"] != "Two" {
 		t.Fatalf("plain events = %v", plain)
 	}

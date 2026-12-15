@@ -27,6 +27,8 @@ var adminDispatchHandlers = map[string]string{
 	"* /api/flows/":                                          "admin.flowsMethodNotAllowed.func1",
 	"POST /api/flows/validate":                               "admin.(*FlowsAPI).handleValidate",
 	"* /api/flows/validate":                                  "admin.flowsMethodNotAllowed.func1",
+	"POST /api/flows/template-preview":                       "admin.(*FlowsAPI).handleTemplatePreview",
+	"* /api/flows/template-preview":                          "admin.flowsMethodNotAllowed.func1",
 	"POST /api/flows/test":                                   "admin.(*FlowsAPI).handleTestDraft",
 	"* /api/flows/test":                                      "admin.flowsMethodNotAllowed.func1",
 	"POST /api/flows/describe":                               "admin.(*FlowsAPI).handleDescribeFlow",
@@ -50,7 +52,7 @@ var adminDispatchHandlers = map[string]string{
 	"POST /api/flows/runs/{runId}/cancel":                    "admin.(*FlowsAPI).handleCancelRun",
 	"* /api/flows/runs/{runId}/cancel":                       "admin.flowsMethodNotAllowed.func1",
 	"* /api/flows/runs/{path...}":                            "admin.serveFlowsNotFound",
-	"* /api/flows/stream":                                    "admin.flowsStreamHandlerWithHeartbeat.func1",
+	"* /api/flows/stream":                                    "admin.streamHandler.func1",
 	"GET /api/flows/{id}":                                    "admin.(*FlowsAPI).handleGetFlow",
 	"PUT /api/flows/{id}":                                    "admin.(*FlowsAPI).handleUpdateFlow",
 	"DELETE /api/flows/{id}":                                 "admin.(*FlowsAPI).handleDeleteFlow",
@@ -78,13 +80,13 @@ var adminDispatchHandlers = map[string]string{
 	"* /api/subtitle-sync/{path...}":                         "subtitles.(*Service).SyncHandler.func1",
 	"POST /api/discovery/translate":                          "app.(*App).translateOverview",
 	"* /api/discovery/{path...}":                             "*chi.Mux",
-	"* /api/livetv/{path...}":                                "livetv.gzipResponses.func1",
+	"* /api/livetv/{path...}":                                "route.wrapped",
 	"* /api/markers/{path...}":                               "markers.(*Service).Handler.func1",
 	"* /api/viewer-plex-defaults/{path...}":                  "auth.(*Service).PlexDefaultsHandler.func1",
 	"* /api/extend/registry/{path...}":                       "extend.Handler.func1",
 	"* /api/indexer-order/{path...}":                         "app.(*App).indexerOrderHandler.func1",
 	"* /api/indexer-usage/{path...}":                         "app.(*App).serveIndexerUsage",
-	"* /api/stream/{path...}":                                "admin.StreamHandler.func1",
+	"* /api/stream/{path...}":                                "admin.streamHandler.func1",
 	"* /api/addon-relay/{path...}":                           "plugins.(*Manager).RelayHandler.func1",
 	"POST /api/plugins/{id}/pair":                            "remote.(*Pairing).serveIssue",
 	"* /api/plugins/{id}/pair":                               "remote.(*Pairing).serveNotFound",
@@ -144,14 +146,6 @@ var adminDispatchNoRoute = map[string]bool{
 	"http.NotFound":            true,
 	"admin.serveFlowsNotFound": true,
 	"trackprefs.serveNoRoute":  true,
-}
-
-// adminDispatchOpaque are console mounts that are neither a Switch nor a
-// router with patterns: wrappers around a ServeMux that hide it from the
-// walk. Selected still reports the ServeMux patterns inside them.
-var adminDispatchOpaque = map[string]string{
-	"releases":     "resolver context wrapper around a route.Mux",
-	"plugin-tests": "owner gate around the subtitle probe ServeMux",
 }
 
 // adminDispatchSubtrees are the chi subtrees, which have one identity each:
@@ -265,14 +259,25 @@ func TestAdminDispatchCoverage(t *testing.T) {
 		{"GET", "/api/pages/collection", http.StatusNotFound},
 		{"POST", "/api/pages/collection/rows/preview", http.StatusNotFound},
 		{"POST", "/api/pages/home/rows/preview", http.StatusBadRequest}, // empty request reaches the preview handler
+		{"POST", "/api/flows/template-preview", http.StatusBadRequest},
+		{"GET", "/api/flows/template-preview", http.StatusMethodNotAllowed},
 	} {
 		if _, status := leaf(tc.method, tc.path); status != tc.want {
 			t.Errorf("%s %s: status %d, want %d", tc.method, tc.path, status, tc.want)
 		}
 	}
+	// The console must authenticate the preview request before it reaches Flows.
+	r := httptest.NewRequest(http.MethodPost, "http://localhost/ether/api/flows/template-preview", strings.NewReader(`{"template":"Hello"}`))
+	r.RemoteAddr = "127.0.0.1:1000"
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Ether-Request", "1")
+	unauthenticated := httptest.NewRecorder()
+	a.Handler().ServeHTTP(unauthenticated, r)
+	if unauthenticated.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated template preview: status %d, want %d", unauthenticated.Code, http.StatusUnauthorized)
+	}
 
-	// Walk the console mounts: each is a Switch, an enumerable router or a
-	// known opaque wrapper. Collect what the Switches can select.
+	// Walk the console mounts and collect what the Switches can select.
 	mounts := maps.Clone(a.extensionHandlers())
 	maps.Copy(mounts, a.publicExtensionHandlers())
 	mux := map[route.Route]bool{}
@@ -325,19 +330,13 @@ func TestAdminDispatchCoverage(t *testing.T) {
 		case isSwitch:
 			collect("/api/"+name, h)
 			terminal(name, h)
-		case adminDispatchOpaque[name] == "":
+		default:
 			t.Errorf("console mount %q dispatches without route identities (%T)", name, h)
 		}
 	}
 	flows := admin.NewFlowsAPI(*a.flowsAdminDeps()).Handler()
 	collect("/api/flows", flows)
 	terminal("flows", flows)
-	for name := range adminDispatchOpaque {
-		if _, ok := mounts[name]; !ok {
-			t.Errorf("opaque mount %q is not mounted", name)
-		}
-	}
-
 	for key := range selectable {
 		if strings.HasSuffix(key, "/{path...}") && adminDispatchSubtrees[key] != "" {
 			subtrees[key] = true

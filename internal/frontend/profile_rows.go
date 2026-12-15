@@ -23,6 +23,12 @@ type HomeLayoutStampSource interface {
 	ViewerHomeLayoutStamp() string
 }
 
+// SuggestionSlotPageSource reports whether a viewer's page for a section
+// fills Picked by Ether slots, so a client caps rows only after filling them.
+type SuggestionSlotPageSource interface {
+	PageUsesSuggestionSlots(context.Context, *User, string) bool
+}
+
 type RowPage = core.RowPage
 type PageVariant = core.PageVariant
 type RowOverride = core.RowOverride

@@ -40,6 +40,7 @@ import { itemName } from "../../lib/qualityRanking";
 import {
   appForMedia,
   qualityGateLabel,
+  guideImportWarning,
   releaseConsole,
   type ImportFormat,
   type ProfileMedia,
@@ -772,10 +773,7 @@ export function TrashImport({
             </div>
           </SettingsSection>
           {chosenPreset ? (
-            <SettingsSection
-              title={t("New profile")}
-              description={t("Edit it like any other profile once added.")}
-            >
+            <SettingsSection title={t("New profile")}>
               <TextRow
                 label={t("Name")}
                 value={name}
@@ -786,7 +784,7 @@ export function TrashImport({
                 }}
                 help={t("Must differ from your other profiles.")}
               />
-              <SettingsRow stacked title={t("What it brings")}>
+              <SettingsRow setting="import-what-it-brings" stacked title={t("What it brings")}>
                 <div className="flex flex-wrap gap-1.5">
                   <Badge variant="secondary">{resolution(chosenPreset)}</Badge>
                   <Badge variant="outline">
@@ -811,10 +809,7 @@ export function TrashImport({
       {step === "blank" ? (
         <div className="space-y-4">
           {backButton}
-          <SettingsSection
-            title={t("New profile")}
-            description={t("Edit it like any other profile once added.")}
-          >
+          <SettingsSection title={t("New profile")}>
             <TextRow
               label={t("Name")}
               value={name}
@@ -834,6 +829,7 @@ export function TrashImport({
           {backButton}
           <SettingsSection title={t("Profilarr database")}>
             <SettingsRow
+              setting="import-database"
               title={t("Database")}
               description={
                 dbCheckedCount != null && dbFormMode === null ? (
@@ -890,6 +886,7 @@ export function TrashImport({
             {dbFormMode === "add" ? (
               <>
                 <SettingsRow
+                  setting="import-github-repository"
                   title={t("GitHub repository")}
                   description={t("A Profilarr database, for example a fork of Dictionarry’s.")}
                   control={
@@ -906,6 +903,7 @@ export function TrashImport({
                   }
                 />
                 <SettingsRow
+                  setting="import-branch"
                   title={t("Branch")}
                   control={
                     <Input
@@ -921,6 +919,7 @@ export function TrashImport({
                   }
                 />
                 <SettingsRow
+                  setting="import-check-it"
                   title={t("Check it")}
                   description={
                     dbCheckError ? <span className="text-danger">{dbCheckError}</span> : undefined
@@ -991,6 +990,7 @@ export function TrashImport({
           {dbFormMode === null ? (
             <SettingsSection title={t("Profile")}>
               <SettingsRow
+                setting="import-for-database"
                 title={t("For")}
                 description={t("Either works for both. The guide is written for one.")}
                 control={
@@ -1055,6 +1055,7 @@ export function TrashImport({
           {backButton}
           <SettingsSection title={t("TRaSH Guides")}>
             <SettingsRow
+              setting="import-for-guide"
               title={t("For")}
               description={t("Either works for both. The guide is written for one.")}
               control={
@@ -1113,6 +1114,7 @@ export function TrashImport({
           {backButton}
           <SettingsSection title={t("Paste or upload a profile file")}>
             <SettingsRow
+              setting="import-for-file"
               title={t("For")}
               description={t("Either works for both. The guide is written for one.")}
               control={
@@ -1129,6 +1131,7 @@ export function TrashImport({
               }
             />
             <SettingsRow
+              setting="import-profile-json"
               stacked
               title={t("Profile JSON")}
               description={t(
@@ -1248,10 +1251,7 @@ function ImportPreview({
           <AlertDescription>{plan.unusable}</AlertDescription>
         </Alert>
       ) : null}
-      <SettingsSection
-        title={t("New profile")}
-        description={t("Edit it like any other profile once added.")}
-      >
+      <SettingsSection title={t("New profile")}>
         <TextRow
           label={t("Name")}
           value={name}
@@ -1261,6 +1261,7 @@ function ImportPreview({
         />
         {plan.source ? (
           <SettingsRow
+            setting="import-keep-in-sync"
             title={t("Keep in sync with {source}", { source: syncSourceName })}
             description={t("Updates this profile when the source changes.")}
             control={
@@ -1272,7 +1273,7 @@ function ImportPreview({
             }
           />
         ) : null}
-        <SettingsRow stacked title={t("What it brings")}>
+        <SettingsRow setting="import-what-it-brings" stacked title={t("What it brings")}>
           <div className="space-y-2">
             <ul className="flex flex-wrap gap-1.5" aria-label={t("Allowed qualities")}>
               {(p.allowedQualities ?? []).map((q) => (
@@ -1364,7 +1365,7 @@ function ImportPreview({
           <AlertDescription>
             <ul className="mt-1 list-disc space-y-1 pl-5">
               {plan.warnings.map((w) => (
-                <li key={w}>{w}</li>
+                <li key={w}>{guideImportWarning(w)}</li>
               ))}
             </ul>
           </AlertDescription>

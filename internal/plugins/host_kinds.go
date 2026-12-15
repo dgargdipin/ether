@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"regexp"
 	"slices"
 	"sort"
@@ -194,11 +195,35 @@ const (
 	HeaderAdapterOrigin = "X-Ether-Origin"
 )
 
-var externalIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
-
 // ValidExternalID reports whether id is a legal plugin external id
 // (spec §2.2: no ':' or '/').
-func ValidExternalID(id string) bool { return externalIDRe.MatchString(id) }
+func ValidExternalID(id string) bool { return core.ValidExternalID(id) }
+
+// KindChangesDeclined reports whether the optional changes feed asks for a full walk.
+func KindChangesDeclined(resp Response) bool {
+	return resp.Status == http.StatusNotImplemented ||
+		resp.Status == http.StatusNotFound && len(bytes.TrimSpace(resp.Body)) == 0
+}
+
+// DecodeKindResponse requires a JSON object, including for empty pages and pending replies.
+func DecodeKindResponse(raw json.RawMessage, dst any) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return ErrMalformedResponse
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+// NormalizeKindBrowseItem fills omitted browse context from the request.
+// Explicit values are preserved so callers can check for mismatches.
+func NormalizeKindBrowseItem(req core.KindBrowseRequest, item *core.KindItem) {
+	if item.Level == "" {
+		item.Level = req.Level
+	}
+	if item.ParentID == "" {
+		item.ParentID = req.ParentID
+	}
+}
 
 // CheckKindItem validates one item envelope against its kind
 // declaration: identity, level, the string caps and the hints shape.
@@ -822,6 +847,14 @@ func (h *host) ResolveSources(ctx context.Context, q core.SourceQuery) ([]core.S
 // ResolveSourcesWithResult runs ResolveSources and preserves per-indexer
 // search status alongside candidates when the backend supports it (#733).
 func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery) (core.SourceResolveResult, error) {
+	switch q.Kind {
+	case "indexers", "debrid", "indexer_search_results":
+		// These queries read local state or results from a search already running.
+	default:
+		if err := h.requireToolNetwork(ctx); err != nil {
+			return core.SourceResolveResult{}, err
+		}
+	}
 	r, g, err := h.record(ctx)
 	if err != nil {
 		return core.SourceResolveResult{}, err
@@ -831,6 +864,12 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 	if !man.HasCapability(CapKindResolver) {
 		h.noteDenied(string(CapKindResolver))
 		return core.SourceResolveResult{}, fmt.Errorf("%w: %s", ErrPermissionDenied, CapKindResolver)
+	}
+	if q.TimeoutMS < 0 && (q.Kind == "indexer_search" || q.Kind == "release_files" || q.Kind == "usenet_check") {
+		return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
+			Field:   "timeoutMs",
+			Message: "timeoutMs must be non-negative",
+		}}}
 	}
 	need := "search"
 	switch q.Kind {
@@ -864,12 +903,6 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
 				Field:   "minResults",
 				Message: "minResults must be non-negative",
-			}}}
-		}
-		if q.TimeoutMS < 0 {
-			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
-				Field:   "timeoutMs",
-				Message: "timeoutMs must be non-negative",
 			}}}
 		}
 		if len(q.SkipIndexers) > MaxSourceIndexerFilters {
@@ -975,6 +1008,9 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 		return core.SourceResolveResult{}, ErrUnavailable
 	}
 	callCtx := ctx
+	if (q.Kind == "debrid_acquire" || q.Kind == "release_files") && isBackgroundCall(ctx) {
+		callCtx = core.WithBackgroundAnalysis(ctx)
+	}
 	var refundCheck func()
 	var resetAt time.Time
 	if nzbQuery {
@@ -1226,6 +1262,7 @@ type adapterViewerGrant struct {
 	searchQuery string
 	origin      string
 	expires     time.Time
+	pairing     FrontendPairingCall
 }
 
 func isFrontendAdapterPath(path string) bool {
@@ -1252,26 +1289,30 @@ func isViewerScreenPath(path string) bool {
 func (m *Manager) bindAdapterViewer(ctx context.Context, pluginID string, req *Request, deadline time.Duration) (context.Context, func()) {
 	if req != nil && req.Headers != nil {
 		for k := range req.Headers {
-			if strings.EqualFold(k, HeaderAdapterViewerToken) {
+			if strings.EqualFold(k, HeaderAdapterViewerToken) || strings.EqualFold(k, HeaderPairingToken) {
 				delete(req.Headers, k)
 			}
 		}
 	}
-	if req == nil || !isFrontendAdapterPath(req.Path) || req.Headers == nil {
+	if req == nil || !isFrontendAdapterPath(req.Path) || req.Headers == nil || isFrontendPublic(ctx) {
 		return ctx, func() {}
 	}
-	raw := req.Headers["X-Ether-Viewer"]
-	if raw == "" {
-		return ctx, func() {}
-	}
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || id <= 0 {
-		return ctx, func() {}
-	}
-	ctx = WithViewer(ctx, id)
-	origin := strings.TrimRight(strings.TrimSpace(req.Headers[HeaderAdapterOrigin]), "/")
-	if origin != "" {
-		ctx = WithAdapterOrigin(ctx, origin)
+	pairing := frontendPairingFromContext(ctx)
+	var id int64
+	var origin string
+	if pairing == nil {
+		parsed, err := strconv.ParseInt(req.Headers["X-Ether-Viewer"], 10, 64)
+		if err != nil || parsed <= 0 {
+			return ctx, func() {}
+		}
+		id = parsed
+		ctx = WithViewer(ctx, id)
+		origin = strings.TrimRight(strings.TrimSpace(req.Headers[HeaderAdapterOrigin]), "/")
+		if origin != "" {
+			ctx = WithAdapterOrigin(ctx, origin)
+		}
+	} else {
+		ctx = context.WithValue(ctx, viewerContextKey{}, struct{}{})
 	}
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -1302,9 +1343,14 @@ func (m *Manager) bindAdapterViewer(ctx context.Context, pluginID string, req *R
 		searchQuery: extractCallSearchQuery(*req),
 		origin:      origin,
 		expires:     now.Add(ttl),
+		pairing:     pairing,
 	}
 	m.adapterViewerMu.Unlock()
-	req.Headers[HeaderAdapterViewerToken] = token
+	if pairing != nil {
+		req.Headers[HeaderPairingToken] = token
+	} else {
+		req.Headers[HeaderAdapterViewerToken] = token
+	}
 	return ctx, func() { m.revokeAdapterViewerToken(token) }
 }
 

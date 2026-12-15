@@ -37,7 +37,7 @@ func TestProbeLinkVerdicts(t *testing.T) {
 		{name: "short tail completes in slow dribbles", off: size - 4096, chunk: 256, pause: 20 * time.Millisecond, want: probeApproved},
 	}
 	h := newHarness(t, size, "torbox")
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

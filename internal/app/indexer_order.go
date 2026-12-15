@@ -42,8 +42,9 @@ type indexerOrderPlugin struct {
 type indexerOrderResponse struct {
 	// Order is every owner indexer id and plugin source id, searched first
 	// to last.
-	Order   []string             `json:"order"`
-	Plugins []indexerOrderPlugin `json:"plugins"`
+	AnimeOnly []string             `json:"animeOnly,omitempty"`
+	Order     []string             `json:"order"`
+	Plugins   []indexerOrderPlugin `json:"plugins"`
 }
 
 func (a *App) indexerOrderHandler() http.Handler {
@@ -69,7 +70,15 @@ func (a *App) indexerOrderHandler() http.Handler {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		httpjson.Write(w, http.StatusOK, indexerOrder(a.cfg.Read(), recs))
+		out := indexerOrder(a.cfg.Read(), recs)
+		if a.indexers != nil {
+			for _, client := range a.indexers.Clients() {
+				if client.AnimeOnly(r.Context()) {
+					out.AnimeOnly = append(out.AnimeOnly, client.Config().ID)
+				}
+			}
+		}
+		httpjson.Write(w, http.StatusOK, out)
 	})
 }
 

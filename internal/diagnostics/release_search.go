@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Bounds for the release-search collector.
@@ -257,6 +258,16 @@ func replaceFold(s, needle, with string) string {
 		return s
 	}
 	lower, ln := strings.ToLower(s), strings.ToLower(needle)
+	if !strings.Contains(lower, ln) {
+		return s
+	}
+	// Lowercasing can change each code point's byte width.
+	var originalStarts []int
+	for i := range s {
+		originalStarts = append(originalStarts, i)
+	}
+	originalStarts = append(originalStarts, len(s))
+	needleRunes := utf8.RuneCountInString(ln)
 	var b strings.Builder
 	for {
 		i := strings.Index(lower, ln)
@@ -264,9 +275,13 @@ func replaceFold(s, needle, with string) string {
 			b.WriteString(s)
 			return b.String()
 		}
-		b.WriteString(s[:i])
+		before := utf8.RuneCountInString(lower[:i])
+		end := before + needleRunes
+		b.WriteString(s[:originalStarts[before]-originalStarts[0]])
 		b.WriteString(with)
-		s, lower = s[i+len(ln):], lower[i+len(ln):]
+		s = s[originalStarts[end]-originalStarts[0]:]
+		originalStarts = originalStarts[end:]
+		lower = lower[i+len(ln):]
 	}
 }
 

@@ -169,6 +169,11 @@ func TestImportOnTwoNodesRecordsHistoryOnce(t *testing.T) {
 	if err := a.db.QueryRow(`SELECT COUNT(*) FROM state_history WHERE user_id=1`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("history rows %d (%v)", n, err)
 	}
+	for _, s := range []*State{a, b} {
+		if err := s.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if events != 1 {
 		t.Fatalf("scrobble events %d, want 1", events)
 	}
@@ -192,6 +197,11 @@ func TestStateEventsFireOnlyOnWritingNode(t *testing.T) {
 	key := core.MovieKey(9)
 	if err := a.Progress(context.Background(), 1, key, 95*time.Minute, 100*time.Minute, "stopped"); err != nil {
 		t.Fatal(err)
+	}
+	for _, s := range []*State{a, b} {
+		if err := s.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()

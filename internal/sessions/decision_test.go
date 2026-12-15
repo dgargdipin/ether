@@ -2,10 +2,10 @@ package sessions
 
 import (
 	"context"
-	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -24,9 +24,9 @@ func (f decisionTranscoder) Session(string) (core.HLSSession, bool) { panic("une
 func (f decisionTranscoder) Stop(string)                            { panic("unexpected stop") }
 func (f decisionTranscoder) HWAccel() core.HWAccel                  { panic("unexpected hw") }
 func TestDecisionRemuxOverride(t *testing.T) {
-	ps := &core.PlaySession{Resolution: &core.Resolution{Release: core.Release{ID: "usenet:1"}}}
-	tc := decisionTranscoder{decision: core.Decision{Kind: core.DecisionDirectPlay}}
-	r := DecisionRequest{Session: ps, PreferRemux: true, Options: core.DecideOptions{DirectStream: true}, Protocol: core.ProtocolDASH}
+	ps := &core.PlaySession{Resolution: &core.Resolution{Release: core.Release{ID: "usenet:1"}}, Info: core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}}
+	tc := policyDecisionTranscoder{}
+	r := DecisionRequest{Session: ps, PreferRemux: true, Options: core.DecideOptions{DirectPlay: true, DirectStream: true}, Protocol: core.ProtocolDASH}
 	got, err := Decide(nil, tc, r)
 	if err != nil || got.Kind != core.DecisionRemux || got.Container != "fmp4" || !got.VideoCopy || !got.AudioCopy {
 		t.Fatalf("decision %+v, %v", got, err)
@@ -43,54 +43,22 @@ func TestDecisionRemuxOverride(t *testing.T) {
 	}
 }
 
-func TestHLSDecisionReconsidersClientRejection(t *testing.T) {
+func TestHLSDecisionReconsidersOriginalFile(t *testing.T) {
 	called := false
-	got := HLSDecision(core.Decision{Kind: core.DecisionDirectPlay}, false, func() core.Decision { called = true; return core.Decision{Kind: core.DecisionTranscode} }, nil)
-	if !called || got.Kind != core.DecisionTranscode || got.Container != "mpegts" {
+	target := core.Decision{Kind: core.DecisionTranscode, VideoCopy: true, AudioCodec: "aac", Container: "fmp4"}
+	got := frontend.OutputDecision(core.Decision{Kind: core.DecisionDirectPlay}, func() core.Decision {
+		called = true
+		return target
+	})
+	if !called || got.Kind != target.Kind || got.Container != target.Container || got.AudioCodec != target.AudioCodec {
 		t.Fatalf("decision %+v, reconsider=%v", got, called)
 	}
-	got = HLSDecision(core.Decision{Kind: core.DecisionDirectPlay}, true, func() core.Decision { t.Fatal("unexpected reconsider"); return core.Decision{} }, nil)
-	if got.Kind != core.DecisionRemux || !got.VideoCopy || !got.AudioCopy || got.Container != "mpegts" {
+	got = frontend.OutputDecision(target, func() core.Decision {
+		t.Fatal("unexpected reconsider")
+		return core.Decision{}
+	})
+	if got.Kind != target.Kind || got.Container != target.Container {
 		t.Fatalf("decision %+v", got)
-	}
-}
-
-func TestHLSDecisionForcedTargetBranch(t *testing.T) {
-	for _, tc := range []struct {
-		name                       string
-		initial                    core.DecisionKind
-		allowDirect                bool
-		reconsidered               core.DecisionKind
-		wantReconsider, wantForced bool
-	}{
-		{"accepted direct still needs segmented output", core.DecisionDirectPlay, true, core.DecisionDirectPlay, false, true},
-		{"rejected direct becomes transcode", core.DecisionDirectPlay, false, core.DecisionTranscode, true, false},
-		{"rejected direct remains direct", core.DecisionDirectPlay, false, core.DecisionDirectPlay, true, true},
-		{"existing remux", core.DecisionRemux, true, core.DecisionRemux, false, false},
-		{"existing transcode", core.DecisionTranscode, false, core.DecisionTranscode, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reconsidered, forced := false, false
-			got := HLSDecision(core.Decision{Kind: tc.initial, AudioCodec: "eac3"}, tc.allowDirect, func() core.Decision {
-				reconsidered = true
-				return core.Decision{Kind: tc.reconsidered, AudioCodec: "eac3"}
-			}, func(dec core.Decision) core.Decision {
-				forced = true
-				if dec.Kind != core.DecisionRemux || !dec.VideoCopy || !dec.AudioCopy || dec.Container != "mpegts" {
-					t.Fatalf("output target ran before forced-remux facts: %+v", dec)
-				}
-				return core.Decision{Kind: core.DecisionTranscode, VideoCopy: true, AudioCodec: "aac"}
-			})
-			if reconsidered != tc.wantReconsider || forced != tc.wantForced {
-				t.Fatalf("reconsider=%v forced=%v", reconsidered, forced)
-			}
-			if got.Container != "mpegts" {
-				t.Fatalf("missing post-reconsider container default: %+v", got)
-			}
-			if forced && (got.AudioCodec != "aac" || got.AudioCopy || !got.VideoCopy) {
-				t.Fatalf("target decision overwritten: %+v", got)
-			}
-		})
 	}
 }
 
@@ -101,16 +69,13 @@ type targetDecisionTranscoder struct {
 
 func (f *targetDecisionTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
 	f.options = append(f.options, opts)
-	if opts.DirectPlay {
-		return core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: true, AudioCopy: true, AudioCodec: "eac3", AudioStream: 7}
-	}
-	if !opts.DirectStream {
-		return core.Decision{Kind: core.DecisionTranscode, VideoCopy: false, VideoCodec: "h264", AudioCopy: false, AudioCodec: "aac", AudioStream: 7}
-	}
-	if slices.Contains(caps.TranscodeAudioCodecs, "eac3") {
-		return core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, AudioCodec: "eac3", AudioStream: 7}
-	}
-	return core.Decision{Kind: core.DecisionTranscode, VideoCopy: true, AudioCodec: "aac", AudioStream: 7}
+	return transcode.Decide(info, caps, opts, transcode.Policy{})
+}
+
+type policyDecisionTranscoder struct{ decisionTranscoder }
+
+func (policyDecisionTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
+	return transcode.Decide(info, caps, opts, transcode.Policy{})
 }
 
 func TestDecisionForcedRemuxHonorsAudioTarget(t *testing.T) {
@@ -122,12 +87,12 @@ func TestDecisionForcedRemuxHonorsAudioTarget(t *testing.T) {
 		wantCalls int
 		wantKind  core.DecisionKind
 	}{
-		{"AAC target on forced stream", []string{"aac"}, true, true, 2, core.DecisionTranscode},
-		{"surround target on forced stream", []string{"aac", "eac3"}, true, true, 1, core.DecisionRemux},
-		{"no target", nil, true, true, 1, core.DecisionRemux},
+		{"AAC target on forced stream", []string{"aac"}, true, true, 2, core.DecisionRemux},
+		{"surround target on forced stream", []string{"aac", "eac3"}, true, true, 2, core.DecisionRemux},
+		{"no target", nil, true, true, 2, core.DecisionRemux},
 		{"direct play exemption", []string{"aac"}, false, true, 1, core.DecisionDirectPlay},
 		{"unverified health without preference remuxes", []string{"aac", "eac3"}, false, false, 2, core.DecisionRemux},
-		{"unverified health preserves forced AAC target", []string{"aac"}, true, false, 2, core.DecisionTranscode},
+		{"unverified health preserves forced AAC target", []string{"aac"}, true, false, 2, core.DecisionRemux},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ps := &core.PlaySession{Resolution: &core.Resolution{HealthVerified: tc.verified, Release: core.Release{ID: "usenet:fixture"}}, Info: core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}, {Type: "audio", Index: 7, Codec: "eac3"}}}}
@@ -136,10 +101,10 @@ func TestDecisionForcedRemuxHonorsAudioTarget(t *testing.T) {
 			if err != nil || got.Kind != tc.wantKind || len(transcoder.options) != tc.wantCalls {
 				t.Fatalf("decision %+v error %v calls %v", got, err, transcoder.options)
 			}
-			if tc.wantKind == core.DecisionRemux && (!got.VideoCopy || !got.AudioCopy) {
+			if tc.wantKind == core.DecisionRemux && (!got.VideoCopy || (got.AudioCodec == "eac3") != got.AudioCopy) {
 				t.Fatalf("remux must copy both streams: %+v", got)
 			}
-			if tc.wantKind == core.DecisionTranscode && (transcoder.options[1].DirectPlay || !transcoder.options[1].DirectStream || transcoder.options[1].AudioStream != 7 || got.AudioCodec != "aac" || got.AudioCopy || !got.VideoCopy) {
+			if len(tc.target) == 1 && tc.prefer && (transcoder.options[1].DirectPlay || !transcoder.options[1].DirectStream || transcoder.options[1].AudioStream != 7 || got.AudioCodec != "aac" || got.AudioCopy || !got.VideoCopy) {
 				t.Fatalf("target reconsider lost selected source facts: %+v %+v", got, transcoder.options)
 			}
 		})
@@ -155,9 +120,9 @@ func TestVideoTargetDirectPlaySurvivesOptionalRemux(t *testing.T) {
 		wantKind              core.DecisionKind
 	}{
 		{"H264 HLS target keeps native 4K HEVC direct play", []string{"h264"}, false, true, 1, core.DecisionDirectPlay},
-		{"required remux converts when target forbids HEVC copy", []string{"h264"}, true, true, 2, core.DecisionTranscode},
-		{"HEVC HLS target still remuxes Usenet", []string{"h264", "hevc"}, false, true, 1, core.DecisionRemux},
-		{"no video target still remuxes Usenet", nil, false, true, 1, core.DecisionRemux},
+		{"required remux converts when target forbids HEVC copy", []string{"h264"}, true, true, 1, core.DecisionTranscode},
+		{"HEVC HLS target still remuxes Usenet", []string{"h264", "hevc"}, false, true, 2, core.DecisionRemux},
+		{"no video target still remuxes Usenet", nil, false, true, 2, core.DecisionRemux},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ps := &core.PlaySession{
@@ -182,7 +147,7 @@ func TestVideoTargetDirectPlaySurvivesOptionalRemux(t *testing.T) {
 			if err != nil || got.Kind != tc.wantKind || len(transcoder.options) != tc.wantCalls {
 				t.Fatalf("decision %+v error %v calls %v", got, err, transcoder.options)
 			}
-			if tc.wantCalls == 2 && (transcoder.options[1].DirectPlay || transcoder.options[1].DirectStream || got.VideoCopy || got.VideoCodec != "h264") {
+			if tc.required && (transcoder.options[0].DirectPlay || !transcoder.options[0].DirectStream || got.VideoCopy || got.VideoCodec != "h264") {
 				t.Fatalf("required remux did not convert HEVC to target H264: %+v %+v", got, transcoder.options)
 			}
 		})
@@ -205,9 +170,13 @@ func TestAndroidDVDirectPlaySurvivesOptionalRemux(t *testing.T) {
 		{"other platform unchanged", "tvOS", 8, true, false, true, core.DecisionRemux},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ps := &core.PlaySession{RequiresRemux: tc.required, Resolution: &core.Resolution{Release: core.Release{ID: "usenet:dv"}}, Info: core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", DolbyVision: true, DolbyVisionProfile: tc.profile}}}}
-			r := DecisionRequest{Session: ps, PreferRemux: true, Caps: core.ClientCaps{Platform: tc.platform, Device: "SHIELD Android TV", DolbyVision: tc.dv}, Options: core.DecideOptions{DirectPlay: tc.allow, DirectStream: true}}
-			transcoder := decisionTranscoder{decision: core.Decision{Kind: core.DecisionDirectPlay}}
+			compatibilityID := 1
+			if tc.profile == 7 {
+				compatibilityID = 6
+			}
+			ps := &core.PlaySession{RequiresRemux: tc.required, Resolution: &core.Resolution{Release: core.Release{ID: "usenet:dv"}}, Info: core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", DolbyVision: true, DolbyVisionProfile: tc.profile, DolbyVisionCompatibilityID: compatibilityID, ColorTransfer: "smpte2084"}}}}
+			r := DecisionRequest{Session: ps, PreferRemux: true, Caps: core.ClientCaps{Platform: tc.platform, Device: "SHIELD Android TV", HDR10: true, DolbyVision: tc.dv}, Options: core.DecideOptions{DirectPlay: tc.allow, DirectStream: true}}
+			transcoder := policyDecisionTranscoder{}
 			got, err := Decide(nil, transcoder, r)
 			if err != nil || got.Kind != tc.want {
 				t.Fatalf("decision=%+v err=%v", got, err)
@@ -234,7 +203,7 @@ func TestDecisionHealthFailoverSafety(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ps := &core.PlaySession{Resolution: &core.Resolution{HealthVerified: tt.verified, Release: core.Release{ID: "test", Protocol: tt.protocol}}, Info: core.MediaInfo{Container: "mkv"}}
-			tr := decisionTranscoder{decision: core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: true, AudioCopy: true}}
+			tr := segmentedDecisionTranscoder{segmented: core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true}}
 			got, err := Decide(nil, tr, DecisionRequest{Session: ps, Options: core.DecideOptions{DirectPlay: true, DirectStream: !tt.directOnly}})
 			if err != nil || got.Kind != tt.want {
 				t.Fatalf("decision=%+v err=%v want=%s", got, err, tt.want)

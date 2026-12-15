@@ -16,7 +16,7 @@ import (
 func TestFacetBucketsCollectionsPeopleAndAddedAtProjection(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
-	s, _ := openTestService(t, Options{Now: func() time.Time { return now }})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true, Now: func() time.Time { return now }})
 
 	decl := plugins.MediaKindMeta{
 		Key:   "game",
@@ -594,7 +594,7 @@ func TestMigration4BackfillsFoldedFieldsInBoundedBatches(t *testing.T) {
 
 func TestTabSearchFoldingCollectionsAndPeople(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 
 	decl := plugins.MediaKindMeta{
 		Key:     "game",

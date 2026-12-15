@@ -1,0 +1,143 @@
+openapi: 3.1.0
+info:
+  title: Vela bitmap subtitle windows
+  version: "0"
+paths:
+  /sessions/media/{session}/{grant}/subtitles/{track}.{format}:
+    parameters:
+      - { in: path, name: session, required: true, schema: { type: string } }
+      - { in: path, name: grant, required: true, schema: { type: string } }
+      - {
+          in: path,
+          name: track,
+          required: true,
+          schema: { type: integer, minimum: 0 },
+        }
+      - {
+          in: path,
+          name: format,
+          required: true,
+          schema: { enum: [pgs, vobsub] },
+        }
+      - { in: query, name: source, required: true, schema: { type: string } }
+      - in: query
+        name: window
+        schema: { type: integer }
+        description: Omit for the listing. Use an index from the template or a server-provided Link.
+    get:
+      operationId: getBitmapSubtitleWindow
+      responses:
+        "200":
+          description: Track listing, empty window, or bitmap payload.
+          headers:
+            Link:
+              description: Previous decoder state and next window links on window responses.
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/Listing"
+                  - $ref: "#/components/schemas/Empty"
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            video/x-matroska:
+              schema: { type: string, format: binary }
+        "202":
+          description: Extraction is pending or busy.
+          headers:
+            Retry-After:
+              schema: { type: integer, const: 1 }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Pending" }
+        "400":
+          description: The window index is invalid.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WindowError" }
+        "404":
+          description: The track, source, or grant is unavailable.
+        "502":
+          description: Ether could not extract this window.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WindowError" }
+  /vela/v0/sessions/{session}/commands:
+    post:
+      operationId: selectBitmapSubtitle
+      summary: Bitmap subtitle selection and optional burn-in
+      parameters:
+        - { in: path, name: session, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, subtitleTrackId]
+              properties:
+                kind: { const: tracks }
+                subtitleTrackId: { type: [string, "null"] }
+                burnImageSubtitles: { type: boolean, default: false }
+                sourceGeneration: { type: integer }
+                seekGeneration: { type: integer }
+      responses:
+        "200":
+          description: Updated Vela playback plan.
+components:
+  schemas:
+    Listing:
+      type: object
+      required:
+        - format
+        - trackId
+        - language
+        - forced
+        - default
+        - width
+        - height
+        - canvasSource
+        - windowDurationMs
+        - durationMs
+        - windowCount
+        - windowUrlTemplate
+        - extension
+        - contentType
+        - timestampOffsetMs
+      properties:
+        format: { enum: [pgs, vobsub] }
+        trackId: { type: string }
+        language: { type: string }
+        forced: { type: boolean }
+        default: { type: boolean }
+        width: { type: integer, minimum: 0 }
+        height: { type: integer, minimum: 0 }
+        canvasSource: { enum: [subtitle, video] }
+        windowDurationMs: { const: 30000 }
+        durationMs: { type: integer, minimum: 0 }
+        windowCount: { type: integer, minimum: 0 }
+        windowUrlTemplate: { type: string }
+        extension: { enum: [sup, mks] }
+        contentType: { enum: [application/octet-stream, video/x-matroska] }
+        timestampOffsetMs: { type: integer }
+    Empty:
+      type: object
+      required: [status, window]
+      properties:
+        status: { const: empty }
+        window: { type: integer }
+    Pending:
+      type: object
+      required: [status, window]
+      properties:
+        status: { const: pending }
+        window: { type: integer }
+    WindowError:
+      type: object
+      required: [status, code, message]
+      properties:
+        status: { const: error }
+        code: { enum: [invalid_subtitle_window, subtitle_window_unavailable] }
+        window: { type: integer }
+        message: { type: string }

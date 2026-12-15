@@ -66,15 +66,17 @@ type DownloadRemuxer struct {
 	budget int64
 	sem    chan struct{}
 
-	mu    sync.Mutex
-	used  int64
-	files map[string]int64
-	// adopted holds the real mtime of fresh dl-* orphans adopted at
-	// startup (see adoptOrphans): a subset of files. Only adopted files
-	// expire by age at runtime (expireStaleAdopted); files this process
-	// remuxed itself are freed only by ReleaseDownload.
-	adopted   map[string]time.Time
-	viewerEnc map[int64]chan struct{}
+	mu          sync.Mutex
+	used        int64
+	files       map[string]downloadFile
+	viewerEnc   map[int64]chan struct{}
+	viewerLimit int
+}
+
+type downloadFile struct {
+	bytes         int64
+	adoptedAt     time.Time
+	removePending bool
 }
 
 var _ core.DownloadRemuxer = (*DownloadRemuxer)(nil)
@@ -103,10 +105,10 @@ func (m *Manager) NewDownloadRemuxer(cfg config.Downloads) (*DownloadRemuxer, er
 	}
 	d := &DownloadRemuxer{
 		m: m, dir: dir, budget: budget,
-		sem:       make(chan struct{}, n),
-		files:     map[string]int64{},
-		adopted:   map[string]time.Time{},
-		viewerEnc: map[int64]chan struct{}{},
+		sem:         make(chan struct{}, n),
+		files:       map[string]downloadFile{},
+		viewerEnc:   map[int64]chan struct{}{},
+		viewerLimit: max(1, cfg.MaxConcurrentPerUser),
 	}
 	d.adoptOrphans()
 	return d, nil
@@ -147,8 +149,7 @@ func (d *DownloadRemuxer) adoptOrphans() {
 			continue
 		}
 		path := filepath.Join(d.dir, e.Name())
-		d.files[path] = info.Size()
-		d.adopted[path] = info.ModTime()
+		d.files[path] = downloadFile{bytes: info.Size(), adoptedAt: info.ModTime()}
 		d.used += info.Size()
 	}
 }
@@ -163,41 +164,27 @@ func (d *DownloadRemuxer) adoptOrphans() {
 func (d *DownloadRemuxer) expireStaleAdopted(now time.Time) {
 	cutoff := now.Add(-staleDownloadAge)
 	d.mu.Lock()
-	var candidates []string
-	for path, mtime := range d.adopted {
-		if mtime.Before(cutoff) && !retainedDownload(path, now) {
-			candidates = append(candidates, path)
-		}
-	}
-	d.mu.Unlock()
-	for _, path := range candidates {
-		// Re-stat: a .part another process is still writing keeps
-		// advancing its mtime and must not expire under us.
-		if info, err := os.Stat(path); err == nil && !info.ModTime().Before(cutoff) {
-			d.mu.Lock()
-			if _, ok := d.adopted[path]; ok {
-				d.adopted[path] = info.ModTime()
-			}
-			d.mu.Unlock()
+	defer d.mu.Unlock()
+	for path, file := range d.files {
+		if file.removePending {
+			d.removeDownloadLocked(path, file)
 			continue
-		} else if err == nil {
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				// Keep the bytes accounted for and retry on later admission.
+		}
+		if file.adoptedAt.IsZero() || !file.adoptedAt.Before(cutoff) || retainedDownload(path, now) {
+			continue
+		}
+		// A partial file left by an active process can still be growing.
+		if info, err := os.Stat(path); err == nil {
+			d.used += info.Size() - file.bytes
+			file.bytes, file.adoptedAt = info.Size(), info.ModTime()
+			d.files[path] = file
+			if !file.adoptedAt.Before(cutoff) {
 				continue
 			}
 		} else if !os.IsNotExist(err) {
-			continue // erro transitório: mantém a contabilidade adotada
+			continue
 		}
-		d.mu.Lock()
-		if size, ok := d.files[path]; ok {
-			if _, adopted := d.adopted[path]; adopted {
-				delete(d.files, path)
-				delete(d.adopted, path)
-				d.used -= size
-				_ = os.Remove(path + ".retain")
-			}
-		}
-		d.mu.Unlock()
+		d.removeDownloadLocked(path, file)
 	}
 }
 
@@ -267,9 +254,8 @@ func downloadProfile(caps core.ClientCaps) core.ClientCaps {
 	return out
 }
 
-func downloadConvertArgs(input string, info core.MediaInfo, dec core.Decision, accel core.HWAccel, feat features, out string) []string {
-	dec.Container = ContainerFMP4
-	spec := runSpec{Input: input, Info: info, Decision: dec, Accel: accel, Features: feat}
+func downloadConvertArgs(spec runSpec, out string) []string {
+	dec, info := spec.Decision, spec.Info
 	args := buildCodecArgs(spec)
 	codec := dec.VideoCodec
 	if dec.VideoCopy {
@@ -317,13 +303,6 @@ func downloadTextArgs(args []string, info core.MediaInfo, index int, out string)
 	return append(filtered, out)
 }
 
-func estimateConvertBytes(info core.MediaInfo, d core.Decision) int64 {
-	if d.BitrateKbps > 0 && info.Duration > 0 {
-		return int64(d.BitrateKbps) * 1000 / 8 * int64(info.Duration.Seconds())
-	}
-	return estimateBytes(info)
-}
-
 func (d *DownloadRemuxer) acquireViewerEncode(ctx context.Context, viewerID int64) (func(), error) {
 	if viewerID == 0 {
 		return func() {}, nil
@@ -331,7 +310,7 @@ func (d *DownloadRemuxer) acquireViewerEncode(ctx context.Context, viewerID int6
 	d.mu.Lock()
 	ch, ok := d.viewerEnc[viewerID]
 	if !ok {
-		ch = make(chan struct{}, 1)
+		ch = make(chan struct{}, d.viewerLimit)
 		d.viewerEnc[viewerID] = ch
 	}
 	d.mu.Unlock()
@@ -341,16 +320,6 @@ func (d *DownloadRemuxer) acquireViewerEncode(ctx context.Context, viewerID int6
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-}
-
-func estimateBytes(info core.MediaInfo) int64 {
-	if info.Size > 0 {
-		return info.Size
-	}
-	if info.BitrateKbps > 0 && info.Duration > 0 {
-		return int64(info.BitrateKbps) * 1000 / 8 * int64(info.Duration.Seconds())
-	}
-	return 0
 }
 
 // downloadAudioStream resolves the requested audio stream index, honoring
@@ -378,9 +347,10 @@ func (d *DownloadRemuxer) RemuxDownload(ctx context.Context, req core.DownloadRe
 	qualityConversion := video != nil && ((req.Options.MaxHeight > 0 && video.Height > req.Options.MaxHeight) ||
 		(req.Options.MaxBitrateKbps > 0 && req.Info.BitrateKbps > req.Options.MaxBitrateKbps))
 	if ok && !downloadBurnsImage(req) && !qualityConversion {
+		hw := d.m.hardware()
 		remux := func(video *core.StreamInfo) (string, int64, error) {
-			return d.runDownload(ctx, req, progress, estimateBytes(req.Info), "remux",
-				func(part string) []string {
+			return d.runDownload(ctx, hw, req, progress, core.EstimateDownloadBytes(req.Info, core.DownloadSourceSize, 0), "remux", hardwareLoad{}, nil,
+				func(part string, _ bool) []string {
 					return downloadTextArgs(downloadArgs(req.InputURL, video, audio, part), req.Info, req.Options.SubtitleStream, part)
 				})
 		}
@@ -398,8 +368,8 @@ func (d *DownloadRemuxer) RemuxDownload(ctx context.Context, req core.DownloadRe
 	path, size, err := d.convertDownload(ctx, req, progress)
 	if err != nil && ctx.Err() == nil && !errors.Is(err, core.ErrDownloadBudget) && !errors.Is(err, ErrVideoTranscodingDisabled) && ok && qualityConversion && !downloadBurnsImage(req) {
 		d.m.log.Warn("download quality conversion failed; trying source quality", "err", err)
-		return d.runDownload(ctx, req, progress, estimateBytes(req.Info), "remux",
-			func(part string) []string {
+		return d.runDownload(ctx, d.m.hardware(), req, progress, core.EstimateDownloadBytes(req.Info, core.DownloadSourceSize, 0), "remux", hardwareLoad{}, nil,
+			func(part string, _ bool) []string {
 				return downloadTextArgs(downloadArgs(req.InputURL, video, audio, part), req.Info, req.Options.SubtitleStream, part)
 			})
 	}
@@ -453,11 +423,12 @@ func (d *DownloadRemuxer) convertDownload(ctx context.Context, req core.Download
 	} else if opts.SubtitleStream == 0 {
 		opts.SubtitleStream = -1
 	}
+	hw := d.m.hardware()
 	dlCaps := downloadProfile(req.Caps)
-	if d.m.VideoTranscodingOff() {
+	if d.m.videoTranscodingOffFor(hw) {
 		dlCaps.NoVideoTranscode = true
 	}
-	dec := d.m.Decide(req.Info, dlCaps, opts)
+	dec := d.m.decideFor(hw, req.Info, dlCaps, opts)
 	if dlCaps.NoVideoTranscode && dec.EncodesVideo(req.Info) {
 		return "", 0, ErrVideoTranscodingDisabled
 	}
@@ -466,9 +437,12 @@ func (d *DownloadRemuxer) convertDownload(ctx context.Context, req core.Download
 		dec.VideoCopy, dec.AudioCopy = req.Info.Video() != nil, true
 	}
 	dec.Container = ContainerFMP4
-	return d.runDownload(ctx, req, progress, estimateConvertBytes(req.Info, dec), "convert",
-		func(part string) []string {
-			args := downloadConvertArgs(req.InputURL, req.Info, dec, d.m.hw, d.m.feat, part)
+	spec := runSpec{Input: req.InputURL, Info: req.Info, Decision: dec, Accel: hw.hw, Features: hw.feat}
+	return d.runDownload(ctx, hw, req, progress, core.EstimateDownloadBytes(req.Info, core.DownloadOutputSize, dec.BitrateKbps), "convert", spec.hardwareLoad(), &spec,
+		func(part string, softwareDecode bool) []string {
+			request := spec
+			request.SoftwareDecode = softwareDecode
+			args := downloadConvertArgs(request, part)
 			if !dec.BurnSubtitles {
 				args = downloadTextArgs(args, req.Info, opts.SubtitleStream, part)
 			}
@@ -476,7 +450,7 @@ func (d *DownloadRemuxer) convertDownload(ctx context.Context, req core.Download
 		})
 }
 
-func (d *DownloadRemuxer) runDownload(ctx context.Context, req core.DownloadRemuxRequest, progress func(float64), est int64, kind string, argsFn func(part string) []string) (string, int64, error) {
+func (d *DownloadRemuxer) runDownload(ctx context.Context, hw *hardwareState, req core.DownloadRemuxRequest, progress func(float64), est int64, kind string, load hardwareLoad, convert *runSpec, argsFn func(part string, softwareDecode bool) []string) (string, int64, error) {
 	// Reclaim adopted orphans that crossed staleDownloadAge before
 	// handing out more budget (runtime expiry; see expireStaleAdopted).
 	d.expireStaleAdopted(time.Now())
@@ -495,25 +469,66 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, req core.DownloadRemu
 		defer slot()
 	}
 
+	final := filepath.Join(d.dir, "dl-"+randomHex(8)+".mp4")
+	part := final + ".part"
 	d.mu.Lock()
-	if est > 0 && d.used+est > d.budget {
+	remaining := d.budget - d.used
+	if est == 0 {
+		// Start unknown files with at most 16 MiB, then charge growth
+		// against the same pool as every other in-flight file.
+		est = min(16<<20, remaining)
+	}
+	if est <= 0 || est > remaining {
 		d.mu.Unlock()
 		return "", 0, core.ErrDownloadBudget
 	}
 	d.used += est
 	d.mu.Unlock()
-	releaseEstimate := func() {
+	reserved := est
+	grow := func(size int64) error {
 		d.mu.Lock()
-		d.used -= est
-		d.mu.Unlock()
+		defer d.mu.Unlock()
+		if size <= reserved {
+			return nil
+		}
+		if size-reserved > d.budget-d.used {
+			return core.ErrDownloadBudget
+		}
+		d.used += size - reserved
+		reserved = size
+		return nil
+	}
+	defer func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if reserved == 0 {
+			return
+		}
+		// Preserve the actual charge when cleanup cannot remove the partial.
+		file := downloadFile{bytes: reserved}
+		if info, err := os.Stat(part); err == nil {
+			d.used += info.Size() - reserved
+			file.bytes = info.Size()
+		}
+		d.removeDownloadLocked(part, file)
+	}()
+
+	if convert != nil && convert.embeddedTextBurn() != nil {
+		dir, err := os.MkdirTemp(d.dir, "burn-")
+		if err != nil {
+			return "", 0, err
+		}
+		defer os.RemoveAll(dir)
+		if err := d.m.prepareTextBurn(ctx, convert, hw.ffmpeg, dir, "", d.m.opts.stallTimeout); err != nil {
+			return "", 0, err
+		}
 	}
 
-	final := filepath.Join(d.dir, "dl-"+randomHex(8)+".mp4")
-	part := final + ".part"
 	var stderr bytes.Buffer
 	cmd := Command{
-		Path:   d.m.ffmpeg,
-		Args:   argsFn(part),
+		Path:         hw.ffmpeg,
+		hardwareLoad: load, hardwareDevice: hw.hw.Device,
+		Args:   argsFn(part, false),
 		Stderr: &stderr,
 	}
 	if progress != nil && req.Info.Duration > 0 {
@@ -521,17 +536,22 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, req core.DownloadRemu
 	}
 	d.m.log.Info("download "+kind+" starting", "input", req.InputURL, "estimateBytes", est)
 	for attempt := 0; ; attempt++ {
-		err := d.runDownloadWatched(ctx, cmd)
+		err := d.runDownloadWatched(ctx, cmd, part, grow)
+		if errors.Is(err, errVAAPIUHDDecodeBusy) {
+			cmd.Args = argsFn(part, true)
+			err = d.runDownloadWatched(ctx, cmd, part, grow)
+		}
 		if err == nil {
 			break
 		}
-		_ = os.Remove(part)
 		if errors.Is(err, errDownloadStalled) && attempt == 0 && ctx.Err() == nil {
 			d.m.log.Warn("stalled download; retrying from start", "kind", kind)
+			if removeErr := os.Remove(part); removeErr != nil && !os.IsNotExist(removeErr) {
+				return "", 0, removeErr
+			}
 			stderr.Reset()
 			continue
 		}
-		releaseEstimate()
 		if ctx.Err() != nil {
 			return "", 0, ctx.Err()
 		}
@@ -539,17 +559,18 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, req core.DownloadRemu
 	}
 	st, err := os.Stat(part)
 	if err != nil {
-		releaseEstimate()
 		return "", 0, fmt.Errorf("transcode: download %s output: %w", kind, err)
 	}
+	if err := grow(st.Size()); err != nil {
+		return "", 0, err
+	}
 	if err := os.Rename(part, final); err != nil {
-		_ = os.Remove(part)
-		releaseEstimate()
 		return "", 0, fmt.Errorf("transcode: download %s rename: %w", kind, err)
 	}
 	d.mu.Lock()
-	d.used += st.Size() - est
-	d.files[final] = st.Size()
+	d.used += st.Size() - reserved
+	d.files[final] = downloadFile{bytes: st.Size()}
+	reserved = 0
 	d.mu.Unlock()
 	if progress != nil {
 		progress(1)
@@ -560,17 +581,21 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, req core.DownloadRemu
 // ReleaseDownload implements core.DownloadRemuxer.
 func (d *DownloadRemuxer) ReleaseDownload(path string) {
 	d.mu.Lock()
-	size, ok := d.files[path]
-	if ok {
-		delete(d.files, path)
-		delete(d.adopted, path)
-		d.used -= size
+	defer d.mu.Unlock()
+	if file, ok := d.files[path]; ok {
+		d.removeDownloadLocked(path, file)
 	}
-	d.mu.Unlock()
-	if ok {
-		_ = os.Remove(path)
-		_ = os.Remove(path + ".retain")
+}
+
+func (d *DownloadRemuxer) removeDownloadLocked(path string, file downloadFile) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		file.removePending = true
+		d.files[path] = file
+		return
 	}
+	delete(d.files, path)
+	d.used -= file.bytes
+	_ = os.Remove(path + ".retain")
 }
 
 // RetainDownload binds a completed file to its queue retention. The small
@@ -581,13 +606,15 @@ func (d *DownloadRemuxer) RetainDownload(path string, expires time.Time) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if _, ok := d.files[path]; !ok {
+	file, ok := d.files[path]
+	if !ok || file.removePending {
 		return os.ErrNotExist
 	}
 	if err := os.WriteFile(path+".retain", []byte(expires.UTC().Format(time.RFC3339Nano)), 0o600); err != nil {
 		return err
 	}
-	delete(d.adopted, path)
+	file.adoptedAt = time.Time{}
+	d.files[path] = file
 	return nil
 }
 

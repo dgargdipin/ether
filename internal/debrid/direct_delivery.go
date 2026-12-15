@@ -1,21 +1,12 @@
 package debrid
 
-// Direct delivery: handing a client the provider's own link for a file instead
-// of streaming its bytes through Ether (core.DirectURLSource).
-//
-// The first version vouches for one shape only: a provider-issued TorBox HTTPS
-// link, on the route the file was minted onto. A direct HTTP stream is read
-// through a safefetch guard with the addon's own request headers, and a plugin
-// provider mints its URL for Ether's client — neither promises a player can
-// fetch it unaided. A replay edge is excluded deliberately: Ether reads that
-// route with redirects refused (the replayRead branch in engine.go), so handing
-// it to a player would send it to a host Ether itself refuses to follow, and
-// answer a Range in coordinates nobody mapped.
-
 import (
 	"net/url"
+	"strings"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
 )
 
 // DirectURL implements core.DirectURLSource. The link is the file's current
@@ -25,17 +16,47 @@ import (
 func (s *httpSource) DirectURL() (core.DirectSourceLink, bool) {
 	f := s.f
 	f.mu.Lock()
-	p, closed := f.pl, f.closed
+	p, unavailable := f.pl, f.closed || f.expiredGen == f.gen
 	f.mu.Unlock()
-	if closed || p.Kind != "torbox" || p.Provider == "" || p.OnReplayEdge || p.Zip != nil || !f.e.svc.fresh(p) {
+	if unavailable || !directKind(p) || (!p.IsDirect() && p.Provider == "") || p.OnReplayEdge || p.Zip != nil || !f.e.svc.fresh(p) {
+		return core.DirectSourceLink{}, false
+	}
+	if p.directUnresolved || p.DirectRedirectUnsafe {
 		return core.DirectSourceLink{}, false
 	}
 	dest, err := url.Parse(p.URL)
 	if err != nil || dest.Scheme != "https" || dest.Host == "" || dest.User != nil {
 		return core.DirectSourceLink{}, false
 	}
-	// The URL travels as the provider wrote it: re-encoding a signed link risks
-	// something and buys nothing. Edge is for the log, which must not carry the
-	// signature.
-	return core.DirectSourceLink{URL: p.URL, Provider: s.Origin(), Edge: dest.Host, Expires: p.Expires}, true
+	if p.IsDirect() {
+		if !strings.HasPrefix(p.Link, "https://") || dest.ForceQuery || dest.RawQuery != "" || dest.Fragment != "" || strings.Contains(p.URL, "#") {
+			return core.DirectSourceLink{}, false
+		}
+		initial, err := url.Parse(p.Link)
+		if err != nil || initial.Host == "" {
+			return core.DirectSourceLink{}, false
+		}
+		if proxy, _, err := egress.Current().Connection(egress.CapStremio, initial, false); err != nil || proxy != "" {
+			return core.DirectSourceLink{}, false
+		}
+	}
+	f.bmu.Lock()
+	cached := f.nblocks > 0 && f.presentLocked(0)
+	f.bmu.Unlock()
+	return core.DirectSourceLink{URL: p.URL, Provider: payloadOrigin(p), Edge: dest.Hostname(),
+		Expires: p.Expires, Addon: p.IsDirect(), CachedHead: cached}, true
+}
+
+// directKind reports whether the provider vouches that a player can fetch the
+// link unaided.
+func directKind(p Payload) bool {
+	switch p.Kind {
+	case KindHTTP:
+		return p.PlainAddonStream && !p.MediaLink && !p.PluginStream && p.StreamProvider == "" && len(p.Headers) == 0
+	case config.DebridTorBox:
+		return true
+	case config.DebridDebridge:
+		return p.Redirectable
+	}
+	return false
 }

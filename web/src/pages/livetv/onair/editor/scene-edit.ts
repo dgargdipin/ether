@@ -1,4 +1,5 @@
-import type { Layer, Scene } from "../scene-renderer";
+import { isAnimated } from "./keyframes";
+import type { Layer, Scene, Value } from "../scene-renderer";
 export type EditorLayer = Layer & {
   name?: string;
   hidden?: boolean;
@@ -114,16 +115,78 @@ export function groupLayers(scene: Scene, ids: string[]): Scene {
     index,
   );
 }
+function affineValue(value: Value | undefined, scale: number, offset: number, fallback: number) {
+  if (scale === 1 && offset === 0) return value;
+  if (isAnimated(value)) {
+    if (value.keys.some((key) => typeof key[1] !== "number")) return;
+    return {
+      keys: value.keys.map(([time, value, ease]): [number, Value, string?] => {
+        const transformed = Number(value) * scale + offset;
+        return ease === undefined ? [time, transformed] : [time, transformed, ease];
+      }),
+    };
+  }
+  if (value === undefined || typeof value === "number") return (value ?? fallback) * scale + offset;
+}
+
+function flattenGroup(group: Layer): Layer[] | undefined {
+  // A uniform static scale commutes with the children's rotation. Other group
+  // transforms and compositing operations may not have an equivalent per layer.
+  const x = group.x ?? 0,
+    y = group.y ?? 0,
+    scale = group.scale ?? 1;
+  const sx = group.scaleX ?? 1,
+    sy = group.scaleY ?? 1;
+  if (
+    typeof x !== "number" ||
+    typeof y !== "number" ||
+    typeof scale !== "number" ||
+    typeof sx !== "number" ||
+    sx !== sy ||
+    scale * sx === 0 ||
+    (group.rotate && group.rotate !== 0) ||
+    group.start ||
+    group.end ||
+    (group.opacity !== undefined && group.opacity !== 1) ||
+    group.hidden ||
+    group.locked ||
+    (group.repeat ?? 1) > 1 ||
+    group.clip ||
+    group.reveal ||
+    group.blur ||
+    group.glow ||
+    (group.blend && group.blend !== "normal") ||
+    group.behave?.length
+  )
+    return;
+  const factor = scale * sx;
+  const children: Layer[] = [];
+  for (const child of group.layers ?? []) {
+    if (factor !== 1 && child.behave?.some((behavior) => behavior.bounce || behavior.drift)) return;
+    const positionX = affineValue(child.x, factor, x, 0);
+    const positionY = affineValue(child.y, factor, y, 0);
+    const childScale = affineValue(child.scale, factor, 0, 1);
+    if (
+      (positionX === undefined && child.x !== undefined) ||
+      (positionY === undefined && child.y !== undefined) ||
+      (childScale === undefined && child.scale !== undefined)
+    )
+      return;
+    children.push({ ...child, x: positionX, y: positionY, scale: childScale });
+  }
+  return children;
+}
+
 export function ungroup(scene: Scene, id: string): Scene {
-  const walk = (ls: Layer[]): Layer[] =>
-    ls.flatMap((l) =>
-      l.id === id && l.type === "group"
-        ? (l.layers ?? []).map((child) => ({
-            ...child,
-            x: (Number(child.x) || 0) + (Number(l.x) || 0),
-            y: (Number(child.y) || 0) + (Number(l.y) || 0),
-          }))
-        : [l.layers ? { ...l, layers: walk(l.layers) } : l],
+  const group = findLayer(scene, id);
+  if (!group || group.type !== "group") return scene;
+  const children = flattenGroup(group);
+  if (!children) return scene;
+  const walk = (layers: Layer[]): Layer[] =>
+    layers.flatMap((layer) =>
+      layer.id === id
+        ? children
+        : [layer.layers ? { ...layer, layers: walk(layer.layers) } : layer],
     );
   return { ...scene, layers: walk(scene.layers) };
 }

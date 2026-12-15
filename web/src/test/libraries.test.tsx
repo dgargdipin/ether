@@ -1,6 +1,11 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import type { CollectionSpec } from "../lib/contract";
 import { CatalogueResults } from "../pages/libraries/browser/CatalogueResults";
+import {
+  TitleEpisodeOrder,
+  episodeOrderReason,
+} from "../pages/libraries/browser/TitleEpisodeOrder";
 import { calls, renderApp, settleUi } from "./harness";
 import { renderAppWith } from "./routes";
 
@@ -154,6 +159,119 @@ describe("Libraries workspace", () => {
     expect(within(nav).getByText("Rules")).toBeInTheDocument();
     expect(within(nav).getByText("Settings")).toBeInTheDocument();
     expect(within(nav).queryByText("Collections")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save view as library" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save as collection" })).not.toBeInTheDocument();
+  });
+
+  it("shows Save as collection only when a browse filter is active and prefills the collection drawer with the rules", async () => {
+    const filters = encodeURIComponent(
+      JSON.stringify({
+        chips: [
+          { field: "genre", op: "is", value: "Thriller" },
+          { field: "rating", op: "min", value: "7.5" },
+        ],
+        mode: "and",
+      }),
+    );
+    const { fake } = renderApp(`/libraries/1?filters=${filters}`);
+    const saveAsCollection = await screen.findByRole(
+      "button",
+      { name: "Save as collection" },
+      { timeout: 15000 },
+    );
+    expect(screen.queryByRole("button", { name: "Save view as library" })).not.toBeInTheDocument();
+    fireEvent.click(saveAsCollection);
+
+    const drawer = await screen.findByRole(
+      "dialog",
+      { name: "New collection" },
+      { timeout: 15000 },
+    );
+    expect(await within(drawer).findByText("Genre is any of Thriller")).toBeInTheDocument();
+    expect(within(drawer).getByText("Rating is at least 7.5")).toBeInTheDocument();
+
+    fireEvent.change(within(drawer).getByLabelText("Collection name"), {
+      target: { value: "Top Thrillers" },
+    });
+    fireEvent.click(within(drawer).getByRole("button", { name: /^Save$/ }));
+    await settleUi(() => {
+      const created = calls(fake, "POST", "/collections").find((c) => c.path === "/collections")
+        ?.body as CollectionSpec | undefined;
+      expect(created?.name).toBe("Top Thrillers");
+      expect(created?.rules).toEqual([
+        { field: "genre", op: "in", value: ["Thriller"] },
+        { field: "rating", op: "gte", value: 7.5 },
+      ]);
+    });
+  });
+
+  it("omits the save action for a one-letter Library search", async () => {
+    renderApp("/libraries/1?view=list&q=s");
+    const search = await screen.findByRole("textbox", { name: "Find a title" }, { timeout: 15000 });
+    expect(search).toHaveValue("s");
+    expect(screen.queryByRole("button", { name: "Save as collection" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/can’t be saved as a collection/)).not.toBeInTheDocument();
+  });
+
+  it("adds selected browse titles to a hand-picked collection and shows a toast", async () => {
+    const { fake } = renderApp("/libraries/1", {}, (server) => {
+      server.state.collections.push({
+        id: "handpicked-1",
+        name: "My Watch Picks",
+        description: "",
+        mediaType: "movie",
+        sources: [{ kind: "titles", keys: ["m-existing"] }],
+        match: "all",
+        rules: [],
+        exclude: [],
+        sort: "source",
+        sortDesc: true,
+        limit: 0,
+        refresh: "live",
+        artwork: { mode: "auto" },
+        browseInApps: true,
+      });
+    });
+
+    const selectLoaded = await screen.findByRole(
+      "button",
+      { name: "Select loaded titles" },
+      { timeout: 15000 },
+    );
+    await settleUi(() => expect(selectLoaded).not.toBeDisabled());
+    const checkboxes = screen.getAllByRole("checkbox", { name: /^Select / });
+    expect(checkboxes.length).toBeGreaterThan(1);
+    fireEvent.click(checkboxes[0]!);
+    fireEvent.click(checkboxes[1]!);
+
+    fireEvent.click(screen.getByRole("button", { name: "2 selected" }));
+    const selection = await screen.findByRole("menu", { name: "2 selected" });
+    expect(
+      within(selection).getByRole("menuitem", { name: "Add to Watchlist" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Add to Watchlist" }).length).toBeGreaterThan(0);
+    fireEvent.click(within(selection).getByRole("menuitem", { name: "Add to collection" }));
+
+    const menu = await screen.findByRole("menu", { name: "Add to collection" });
+    expect(within(menu).getByRole("menuitem", { name: "My Watch Picks" })).toBeInTheDocument();
+    expect(within(menu).getByRole("menuitem", { name: "New collection" })).toBeInTheDocument();
+    expect(within(menu).queryByRole("menuitem", { name: "Edge of Your Seat" })).toBeNull();
+
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "My Watch Picks" }));
+    await settleUi(() => {
+      const put = calls(fake, "PUT", "/collections/handpicked-1").at(-1)?.body as
+        CollectionSpec | undefined;
+      expect(put?.sources).toEqual([
+        {
+          kind: "titles",
+          keys: expect.arrayContaining(["m-existing"]),
+        },
+      ]);
+      const keys = (put?.sources[0] as { kind: "titles"; keys: string[] }).keys;
+      expect(keys.length).toBe(3);
+    });
+    expect(await screen.findByText("Added to My Watch Picks")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "2 selected" })).not.toBeInTheDocument();
   });
 
   it("deletes the built-in Movies library like any other library", async () => {
@@ -199,6 +317,48 @@ describe("Libraries workspace", () => {
     ).toBeInTheDocument();
   });
 
+  it.each([
+    ["TV shows", "show"],
+    ["Movies", "movie"],
+  ])("creates an editable Anime library for %s", async (label, mediaType) => {
+    const { fake } = renderApp("/libraries");
+    fireEvent.click(await screen.findByRole("button", { name: "New library" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Anime" }));
+    const types = await screen.findByRole("radiogroup", { name: "What goes in it" });
+    fireEvent.click(within(types).getByRole("radio", { name: label }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Library name" }), {
+      target: { value: "My anime" },
+    });
+    const create = screen.getByRole("button", { name: "Create library" });
+    expect(create).toBeEnabled();
+    fireEvent.click(create);
+    await screen.findByRole("heading", { name: "My anime", level: 1 });
+    expect(
+      calls(fake, "POST", "/libraries").find((call) => call.path === "/libraries")?.body,
+    ).toMatchObject({
+      name: "My anime",
+      mediaType,
+      visibilityDefault: "hide",
+      rules: [
+        {
+          action: "show",
+          match: "all",
+          mediaType,
+          rules: [{ field: "keyword", op: "in", value: ["anime"] }],
+        },
+        {
+          action: "show",
+          match: "all",
+          mediaType,
+          rules: [
+            { field: "language", op: "in", value: ["ja"] },
+            { field: "genre", op: "in", value: ["Animation"] },
+          ],
+        },
+      ],
+    });
+  });
+
   it("creates a Trakt library through the shared inline source editor", async () => {
     const { fake } = renderApp("/libraries");
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
@@ -231,7 +391,19 @@ describe("Libraries workspace", () => {
   });
 
   it("creates a library from a collection through the From a collection step", async () => {
-    const { fake } = renderApp("/libraries");
+    const { fake } = renderApp("/libraries", { envMetadataKeys: ["tmdb", "tvdb"] });
+    await fake.fetch("/ether/api/collections", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Family picks",
+        mediaType: "mixed",
+        contentScope: ["all"],
+        sources: [{ kind: "catalog" }],
+        rules: [],
+        exclude: [],
+        limit: 0,
+      }),
+    });
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
     fireEvent.click(
       await screen.findByRole("button", {
@@ -239,17 +411,24 @@ describe("Libraries workspace", () => {
         description: "Choose a collection",
       }),
     );
-    await new Promise((r) => setTimeout(r, 300));
 
     expect(await screen.findByText("New library from a collection")).toBeInTheDocument();
-    // Pick the first collection offered; its name seeds the library name.
-    // Every collection card carries its title count; the first reads
-    // "10 titles" in the mock. The wait absorbs the drawer's entry animation
-    // before the card can take a click.
+    const mixed = await screen.findByRole("button", { name: /Family picks/ });
+    fireEvent.click(mixed);
+    const kindGroup = screen.getByRole("radiogroup", { name: "What goes in it" });
+    expect(within(kindGroup).getByRole("radio", { name: "Movies" })).toBeInTheDocument();
+    expect(within(kindGroup).getByRole("radio", { name: "TV shows" })).toBeInTheDocument();
+    expect(within(kindGroup).getByRole("radio", { name: "Books" })).toBeInTheDocument();
+
+    // Pick a movie-only collection; "What goes in it" narrows to the kind actually in it.
     const option = await screen.findByRole("button", { name: /Edge of Your Seat/ });
     fireEvent.click(option);
-    // The card keeps the current selection.
     await settleUi(() => expect(option.getAttribute("aria-current")).toBe("true"));
+    expect(within(kindGroup).getByRole("radio", { name: "Movies" })).toBeInTheDocument();
+    expect(within(kindGroup).queryByRole("radio", { name: "TV shows" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Details from" }));
+    expect(await screen.findByRole("option", { name: "TMDB" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("option", { name: "TheTVDB" }));
     const input = screen.getByLabelText("Library name") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "List picks" } });
     await settleUi(() => expect(input.value).toBe("List picks"));
@@ -260,20 +439,26 @@ describe("Libraries workspace", () => {
 
     await settleUi(() => {
       const post = calls(fake, "POST", "/libraries").at(-1);
-      expect(post?.body).toMatchObject({ name: "List picks", mediaType: "movie" });
+      expect(post?.body).toMatchObject({
+        name: "List picks",
+        mediaType: "movie",
+        metadataSource: "tvdb",
+      });
       expect(typeof (post?.body as { collectionId?: unknown }).collectionId).toBe("number");
     });
   });
 
-  it("opens the Stremio manifest drawer directly from the source picker", async () => {
+  it("opens the Stremio connection form from Integrations", async () => {
     renderApp("/libraries");
     fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
     fireEvent.click(
-      await screen.findByRole("button", {
+      await screen.findByRole("link", {
         name: "Stremio add-on",
-        description: "Paste an add-on's manifest link",
+        description: "Connect in Integrations",
       }),
     );
+    await screen.findByRole("heading", { name: "Integrations" });
+    fireEvent.click(await screen.findByRole("button", { name: "Stremio add-on" }));
     const drawer = await screen.findByRole("dialog", { name: "Add a Stremio add-on" });
     expect(within(drawer).getByRole("textbox", { name: "Install link" })).toBeInTheDocument();
   });
@@ -398,9 +583,6 @@ describe("Libraries workspace", () => {
     expect(screen.queryByText("New releases")).not.toBeInTheDocument();
     expect(screen.queryByText("Source: TMDB")).not.toBeInTheDocument();
 
-    expect(
-      screen.getByText("Each app shows Books as its own library. Pick which apps show it."),
-    ).toBeInTheDocument();
     expect(screen.getByText("Kind")).toBeInTheDocument();
     expect(screen.getByText("Books from Demo books")).toBeInTheDocument();
     expect(screen.getAllByText("Shown as a book library (from plugin)")).toHaveLength(2);
@@ -454,9 +636,6 @@ describe("Libraries workspace", () => {
   it("derives Show in apps hints from the library kind without per-app pickers", async () => {
     const { fake } = renderApp("/libraries/7/settings");
     await screen.findByText("Show in apps", {}, { timeout: 15000 });
-    expect(
-      screen.getByText("Each app shows Anime Shows as its own library. Pick which apps show it."),
-    ).toBeInTheDocument();
     expect(screen.getByText("Kind")).toBeInTheDocument();
     expect(screen.getByText("TV shows")).toBeInTheDocument();
 
@@ -531,5 +710,162 @@ describe("Libraries workspace", () => {
     // The Books plugin library is not video: its settings load, without Releases.
     await screen.findByText("Titles come from", {}, { timeout: 15000 });
     expect(screen.queryByTestId("library-releases")).not.toBeInTheDocument();
+  });
+
+  it("offers installed plugin metadata sources in Details from filtered by library kind and marks disabled ones unavailable", async () => {
+    const installPlugin = async (fake: { fetch: typeof fetch }) => {
+      await fake.fetch("/ether/api/plugins/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: "https://plugins.example.test/anidb/manifest.json",
+          manifest: {
+            id: "community.anidb",
+            name: "AniDB",
+            version: "1.0.0",
+            ether: {
+              protocol: 1,
+              kind: "extension",
+              summary: "Anime metadata source",
+              capabilities: ["metadata"],
+              contributes: {
+                metadata: {
+                  source: true,
+                  types: ["show"],
+                  episodeOrders: ["aired", "absolute"],
+                },
+              },
+            },
+          },
+        }),
+      });
+    };
+
+    // Movie library omits show-only plugin metadata source.
+    const movieView = renderApp("/libraries/1/settings", {}, (fake) => {
+      void installPlugin(fake);
+    });
+    const moviePicker = await screen.findByRole(
+      "button",
+      { name: "Details from" },
+      { timeout: 15000 },
+    );
+    await settleUi(() => expect(moviePicker).not.toBeDisabled());
+    fireEvent.click(moviePicker);
+    expect(await screen.findByRole("option", { name: "TMDB" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "AniDB" })).not.toBeInTheDocument();
+    movieView.unmount();
+
+    // TV show library lists AniDB and saves plugin:community.anidb.
+    const showView = renderApp("/libraries/2/settings", {}, (fake) => {
+      void installPlugin(fake);
+    });
+    const showPicker = await screen.findByRole(
+      "button",
+      { name: "Details from" },
+      { timeout: 15000 },
+    );
+    await settleUi(() => expect(showPicker).not.toBeDisabled());
+    fireEvent.click(showPicker);
+    const anidbOption = await screen.findByRole("option", { name: "AniDB" });
+    fireEvent.click(anidbOption);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await settleUi(() => {
+      const patch = calls(showView.fake, "PATCH", "/libraries/2").at(-1);
+      expect(patch?.body).toMatchObject({ metadataSource: "plugin:community.anidb" });
+    });
+    showView.unmount();
+
+    // When the plugin is disabled, a library still pinned to it shows "{name} (unavailable)".
+    renderApp("/libraries/2/settings", {}, (fake) => {
+      void (async () => {
+        await installPlugin(fake);
+        await fake.fetch("/ether/api/libraries/2", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ metadataSource: "plugin:community.anidb" }),
+        });
+        await fake.fetch("/ether/api/plugins/community.anidb/disable", { method: "POST" });
+      })();
+    });
+    const disabledPicker = await screen.findByRole(
+      "button",
+      { name: "Details from" },
+      { timeout: 15000 },
+    );
+    await settleUi(() => expect(disabledPicker).toHaveTextContent("AniDB (unavailable)"));
+  });
+
+  it("formats plugin metadata source names cleanly in episode order provenance and picker", async () => {
+    const sources = [
+      {
+        id: "plugin:community.anidb",
+        name: "AniDB",
+        configured: true,
+        enabled: true,
+        keySource: "none" as const,
+        movies: false,
+        shows: true,
+        mediaTypes: ["show"],
+      },
+    ];
+    expect(
+      episodeOrderReason(
+        {
+          effective: { source: "plugin:community.anidb", kind: "absolute" },
+          override: { source: "plugin:community.anidb", kind: "absolute" },
+          libraryDefault: { source: "plugin:community.anidb", kind: "aired" },
+          libraryName: "Anime Shows",
+        },
+        sources,
+      ),
+    ).toBe("AniDB · Absolute, set for this show");
+
+    const { fake } = renderApp("/libraries");
+    await fake.fetch("/ether/api/plugins/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: "https://plugins.example.test/anidb/manifest.json",
+        manifest: {
+          id: "community.anidb",
+          name: "AniDB",
+          version: "1.0.0",
+          ether: {
+            protocol: 1,
+            kind: "extension",
+            summary: "Anime metadata source",
+            capabilities: ["metadata"],
+            contributes: {
+              metadata: {
+                source: true,
+                types: ["show"],
+                episodeOrders: ["aired", "absolute"],
+              },
+            },
+          },
+        },
+      }),
+    });
+    render(
+      <TitleEpisodeOrder
+        titleKey="101"
+        open
+        onOpenChange={() => {}}
+        onSaved={async () => {}}
+        details={{
+          effective: { source: "plugin:community.anidb", kind: "aired" },
+          libraryDefault: { source: "plugin:community.anidb", kind: "aired" },
+          libraryName: "Anime Shows",
+          options: [
+            { source: "plugin:community.anidb", kind: "aired" },
+            { source: "plugin:community.anidb", kind: "absolute" },
+          ],
+        }}
+      />,
+    );
+    expect(
+      await screen.findAllByText("AniDB · Aired order, from the Anime Shows library"),
+    ).not.toHaveLength(0);
   });
 });

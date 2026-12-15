@@ -220,6 +220,10 @@ func TestRealDebridRepeatedAddDeclineDoesNotExtendHold(t *testing.T) {
 
 			play("first", h1, "", "tb")
 			play("second", h2, magnet, "tb")
+			// Clear the fallback account's copy so the next play tests Real-Debrid add pacing.
+			if err := tb.Remove(t.Context(), tb.torrents[h2]); err != nil {
+				t.Fatal(err)
+			}
 			time.Sleep(60 * time.Millisecond)
 			play("second-again", h2, magnet, "tb")
 			play("other", h3, "", "rd")

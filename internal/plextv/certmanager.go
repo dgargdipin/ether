@@ -1,6 +1,7 @@
 package plextv
 
 import (
+	"bytes"
 	"context"
 
 	"crypto/tls"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,7 @@ import (
 
 // CertInfo describes the certificate Ether serves.
 type CertInfo struct {
+	chainGeneration uint64
 	Present         bool          `json:"present"`
 	SelfSigned      bool          `json:"selfSigned"`
 	Custom          bool          `json:"custom"` // owner-supplied files, never replaced
@@ -107,6 +110,11 @@ type CertManager struct {
 	mu   sync.RWMutex
 	cert *tls.Certificate
 	info CertInfo
+
+	// tlsCfg is the shared server config (see TLSConfig), under mu; nil
+	// until asked for, and again after a different certificate chain is
+	// installed.
+	tlsCfg *tls.Config
 
 	trustRoots *x509.CertPool
 	trustDial  trustDialFunc
@@ -313,10 +321,30 @@ func (m *CertManager) install(pair *tls.Certificate, leaf *x509.Certificate, cer
 	info.LastAttempt, info.LastError, info.RetryAfter = m.info.LastAttempt, m.info.LastError, m.info.RetryAfter
 	info.ReissueRequired = m.info.ReissueRequired
 	info.rateLimitFailures = m.info.rateLimitFailures
+	info.chainGeneration = m.info.chainGeneration
+	if !sameCertChain(pair, m.cert) {
+		info.chainGeneration++
+		m.trust = certTrust{}
+		// A new config has new session ticket keys. Connections that
+		// select their config after a chain change reject tickets
+		// from the previous config. Handshakes already using the old
+		// config can finish with it.
+		m.tlsCfg = nil
+	}
 	m.cert = pair
 	m.info = info
 	m.mu.Unlock()
 	m.notifyChange()
+}
+
+func sameCertChain(a, b *tls.Certificate) bool {
+	return a != nil && b != nil && slices.EqualFunc(a.Certificate, b.Certificate, bytes.Equal)
+}
+
+func (m *CertManager) sameCertChain(pair *tls.Certificate) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return sameCertChain(m.cert, pair)
 }
 
 func (m *CertManager) notifyChange() {
@@ -360,9 +388,27 @@ func (m *CertManager) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, er
 	return m.cert, nil
 }
 
-// TLSConfig returns a server TLS config backed by GetCertificate.
+// TLSConfig returns the server TLS config, backed by GetCertificate. It is
+// shared until a different certificate chain is installed: crypto/tls keeps the
+// session ticket keys in the config, so a config per connection would make
+// every returning client repeat the full handshake. After a certificate
+// change it is a new config: connections that select their config after the
+// change reject tickets from the previous config; handshakes already using
+// the old config can finish with it. Callers must fetch it for each connection
+// and must not modify it.
 func (m *CertManager) TLSConfig() *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: m.GetCertificate}
+	m.mu.RLock()
+	cfg := m.tlsCfg
+	m.mu.RUnlock()
+	if cfg != nil {
+		return cfg
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tlsCfg == nil {
+		m.tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: m.GetCertificate}
+	}
+	return m.tlsCfg
 }
 
 func (m *CertManager) renewBefore(leaf CertInfo) time.Duration {

@@ -7,6 +7,8 @@ import (
 	"io"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func box(k string, bs ...[]byte) []byte {
@@ -38,7 +40,7 @@ func TestMP4SyncSampleIndexSkipsPayload(t *testing.T) {
 		b := indexedMP4(wide)
 		r := &recordIndexReader{Reader: bytes.NewReader(b)}
 		p := containerIndex(context.Background(), r, int64(len(b)))
-		want := []IndexPoint{{24, 0}, {54, 2100 * time.Millisecond}, {124, 4 * time.Second}}
+		want := []IndexPoint{{24, 0, 10}, {54, 2100 * time.Millisecond, 30}, {124, 4 * time.Second, 50}}
 		if len(p) != len(want) {
 			t.Fatalf("wide=%v: %+v", wide, p)
 		}
@@ -101,7 +103,7 @@ func indexedMKV() ([]byte, []IndexPoint) {
 	header := elementBytes(0x1a45dfa3)
 	b := append(header, elementBytes(0x18538067, payload)...)
 	base := len(b) - len(payload)
-	return b, []IndexPoint{{int64(base) + int64(p1), 0}, {int64(base) + int64(p2), 3 * time.Second}}
+	return b, []IndexPoint{{int64(base) + int64(p1), 0, 0}, {int64(base) + int64(p2), 3 * time.Second, 0}}
 }
 func TestMatroskaTailCuesSelectVideoTrack(t *testing.T) {
 	b, want := indexedMKV()
@@ -169,7 +171,7 @@ func indexedMKVNoSeekHead() ([]byte, []IndexPoint) {
 	header := elementBytes(0x1a45dfa3)
 	b := append(header, elementBytes(0x18538067, payload)...)
 	base := len(b) - len(payload)
-	return b, []IndexPoint{{int64(base) + int64(p1), 0}, {int64(base) + int64(p2), 3 * time.Second}}
+	return b, []IndexPoint{{int64(base) + int64(p1), 0, 0}, {int64(base) + int64(p2), 3 * time.Second, 0}}
 }
 
 func TestMatroskaTailCuesWithoutSeekHead(t *testing.T) {
@@ -207,7 +209,7 @@ func TestFragmentedMP4SidxIndex(t *testing.T) {
 	b := bytes.Join([][]byte{ftyp, moov, sidx, media}, nil)
 	base := int64(len(ftyp) + len(moov) + len(sidx))
 	p := containerIndex(context.Background(), bytes.NewReader(b), int64(len(b)))
-	want := []IndexPoint{{base, 0}, {base + 100, 2 * time.Second}, {base + 200, 4 * time.Second}}
+	want := []IndexPoint{{base, 0, 0}, {base + 100, 2 * time.Second, 0}, {base + 200, 4 * time.Second, 0}}
 	if len(p) != len(want) {
 		t.Fatalf("sidx points: %+v want %+v", p, want)
 	}
@@ -259,5 +261,345 @@ func TestMatroskaSeekHeadJumpsPastManyClustersWithoutScanningPayload(t *testing.
 	}
 	if len(r.reads) > 12 {
 		t.Fatalf("expected SeekHead jump to Cues in <=12 reads, got %d reads", len(r.reads))
+	}
+	cueOffset := int64(len(ebml)+len(segHdr)) + int64(cuesOffset)
+	var tailReads [][2]int64
+	for _, read := range r.reads {
+		if read[0] >= cueOffset {
+			tailReads = append(tailReads, read)
+		}
+	}
+	if len(tailReads) != 1 || tailReads[0] != [2]int64{cueOffset, int64(len(cues))} {
+		t.Fatalf("expected one Cues read containing the header and body, got %v", tailReads)
+	}
+}
+
+func TestMP4LargeMoovSkipsAudioTracks(t *testing.T) {
+	ftyp := box("ftyp", []byte("isom0000"))
+	mdat := box("mdat", make([]byte, 256))
+	// Simulate a feature-length 4K remux whose audio track (e.g. TrueHD) pushes
+	// the total moov box past indexBudget (8 MiB), while the video sync tables
+	// themselves are small.
+	audioStbl := box("stbl", box("stsz", make([]byte, indexBudget+64<<10)))
+	audioTrak := box("trak", box("mdia",
+		box("hdlr", append(words(0, 0), []byte("soun")...)),
+		box("mdhd", words(0, 0, 0, 48000)),
+		box("minf", audioStbl),
+	))
+	videoStbl := box("stbl",
+		box("stsz", words(0, 0, 5, 10, 20, 30, 40, 50)),
+		box("co64", words(0, 3, 0, 24, 0, 54, 0, 124)),
+		box("stsc", words(0, 2, 1, 2, 1, 3, 1, 1)),
+		box("stts", words(0, 1, 5, 1000)),
+		box("ctts", words(0, 3, 2, 0, 1, 100, 2, 0)),
+		box("stss", words(0, 3, 1, 3, 5)),
+	)
+	videoTrak := box("trak", box("mdia",
+		box("hdlr", append(words(0, 0), []byte("vide")...)),
+		box("mdhd", words(0, 0, 0, 1000)),
+		box("minf", videoStbl),
+	))
+	moov := box("moov", box("mvhd", words(0, 0, 0, 1000)), audioTrak, videoTrak)
+	if len(moov) <= indexBudget {
+		t.Fatalf("expected moov > indexBudget, got %d", len(moov))
+	}
+	b := bytes.Join([][]byte{ftyp, mdat, moov}, nil)
+	r := &recordIndexReader{Reader: bytes.NewReader(b)}
+	p, source := containerIndexWithSource(context.Background(), r, int64(len(b)))
+	if source != core.KeyframeIndexMP4STSS {
+		t.Fatalf("source = %q, want %q", source, core.KeyframeIndexMP4STSS)
+	}
+	want := []IndexPoint{{24, 0, 10}, {54, 2100 * time.Millisecond, 30}, {124, 4 * time.Second, 50}}
+	if len(p) != len(want) {
+		t.Fatalf("points = %+v, want %+v", p, want)
+	}
+	for i := range want {
+		if p[i] != want[i] {
+			t.Fatalf("point %d = %+v, want %+v", i, p[i], want[i])
+		}
+	}
+	var totalRead int64
+	for _, rd := range r.reads {
+		totalRead += rd[1]
+		if rd[0] >= 24 && rd[0] < 280 {
+			t.Fatalf("read mdat payload: %v", rd)
+		}
+	}
+	if totalRead >= 64<<10 {
+		t.Fatalf("read %d bytes from oversized moov; audio stbl was not skipped", totalRead)
+	}
+}
+
+func TestContainerIndexProvenance(t *testing.T) {
+	t.Run("non-fragmented MP4 stss", func(t *testing.T) {
+		b := indexedMP4(false)
+		pts, src := containerIndexWithSource(context.Background(), bytes.NewReader(b), int64(len(b)))
+		if len(pts) == 0 || src != core.KeyframeIndexMP4STSS {
+			t.Fatalf("got (%d pts, %q), want (>0, %q)", len(pts), src, core.KeyframeIndexMP4STSS)
+		}
+	})
+
+	t.Run("fragmented MP4 sidx", func(t *testing.T) {
+		ftyp := box("ftyp", []byte("iso60000"))
+		moov := box("moov", box("mvhd", words(0, 0, 0, 1000)))
+		sidx := box("sidx", words(0, 1, 1000, 0, 0, 0x00000002, 100, 2000, 0, 100, 2000, 0))
+		b := bytes.Join([][]byte{ftyp, moov, sidx, make([]byte, 200)}, nil)
+		pts, src := containerIndexWithSource(context.Background(), bytes.NewReader(b), int64(len(b)))
+		if len(pts) != 2 || src != core.KeyframeIndexMP4SIDX {
+			t.Fatalf("got (%d pts, %q), want (2, %q)", len(pts), src, core.KeyframeIndexMP4SIDX)
+		}
+	})
+
+	t.Run("hybrid MP4 with mvex and stss does not claim MP4STSS", func(t *testing.T) {
+		ftyp := box("ftyp", []byte("iso60000"))
+		mdat := box("mdat", make([]byte, 256))
+		stbl := box("stbl",
+			box("stsz", words(0, 0, 3, 10, 20, 30)),
+			box("stco", words(0, 3, 24, 44, 74)),
+			box("stsc", words(0, 1, 1, 1, 1)),
+			box("stts", words(0, 1, 3, 1000)),
+			box("stss", words(0, 2, 1, 3)),
+		)
+		trak := box("trak", box("mdia",
+			box("hdlr", append(words(0, 0), []byte("vide")...)),
+			box("mdhd", words(0, 0, 0, 1000)),
+			box("minf", stbl),
+		))
+		moov := box("moov", box("mvhd", words(0, 0, 0, 1000)), box("mvex"), trak)
+		b := bytes.Join([][]byte{ftyp, mdat, moov}, nil)
+		pts, src := containerIndexWithSource(context.Background(), bytes.NewReader(b), int64(len(b)))
+		if len(pts) != 2 || src != "" {
+			t.Fatalf("got (%d pts, %q), want (2, empty provenance)", len(pts), src)
+		}
+	})
+
+	t.Run("MP4 without stss box does not claim MP4STSS", func(t *testing.T) {
+		ftyp := box("ftyp", []byte("isom0000"))
+		mdat := box("mdat", make([]byte, 256))
+		stbl := box("stbl",
+			box("stsz", words(0, 0, 3, 10, 20, 30)),
+			box("stco", words(0, 3, 24, 44, 74)),
+			box("stsc", words(0, 1, 1, 1, 1)),
+			box("stts", words(0, 1, 3, 1000)),
+		)
+		trak := box("trak", box("mdia",
+			box("hdlr", append(words(0, 0), []byte("vide")...)),
+			box("mdhd", words(0, 0, 0, 1000)),
+			box("minf", stbl),
+		))
+		moov := box("moov", box("mvhd", words(0, 0, 0, 1000)), trak)
+		b := bytes.Join([][]byte{ftyp, mdat, moov}, nil)
+		pts, src := containerIndexWithSource(context.Background(), bytes.NewReader(b), int64(len(b)))
+		if len(pts) != 3 || src != "" {
+			t.Fatalf("got (%d pts, %q), want (3, empty provenance)", len(pts), src)
+		}
+	})
+
+	t.Run("Matroska Cues tagged as mkv_cues", func(t *testing.T) {
+		b, _ := indexedMKV()
+		pts, src := containerIndexWithSource(context.Background(), bytes.NewReader(b), int64(len(b)))
+		if len(pts) == 0 || src != core.KeyframeIndexMKVCues {
+			t.Fatalf("got (%d pts, %q), want (>0, %q)", len(pts), src, core.KeyframeIndexMKVCues)
+		}
+	})
+}
+
+func TestMP4LargeMoovFeatureLengthVideoStbl(t *testing.T) {
+	const samples = 225000 // ~2h36m at 24fps (e.g. Dune 2021 4K remux)
+	const gop = 24
+	ftyp := box("ftyp", []byte("isom0000"))
+	mdatPayloadStart := int64(len(ftyp) + 8)
+	// Build video stbl totaling > maxInlineMoov (8 MiB):
+	// stsz (~0.9 MiB) + co64 (~1.8 MiB) + ctts (~1.8 MiB) + stsc (~2.7 MiB) + stts (~1.8 MiB) + stss (~37 KiB) > 9 MiB.
+	stsz := make([]byte, 12+samples*4)
+	binary.BigEndian.PutUint32(stsz[8:], samples)
+	for i := 0; i < samples; i++ {
+		binary.BigEndian.PutUint32(stsz[12+i*4:], 1)
+	}
+	co64 := make([]byte, 8+samples*8)
+	binary.BigEndian.PutUint32(co64[4:], samples)
+	for i := 0; i < samples; i++ {
+		// Distinct monotonically increasing offsets for sync samples, within mdat.
+		off := uint64(mdatPayloadStart) + uint64(i%3500)
+		if i%gop == 0 {
+			off = uint64(mdatPayloadStart) + uint64(i/gop)%4000
+		}
+		binary.BigEndian.PutUint64(co64[8+i*8:], off)
+	}
+	// Make sync sample offsets strictly increasing across a dedicated range:
+	// enlarge mdat so all 9,375 keyframes have distinct increasing offsets.
+	keyCount := (samples + gop - 1) / gop
+	mdat := box("mdat", make([]byte, keyCount+64))
+	for i := 0; i < samples; i++ {
+		off := uint64(mdatPayloadStart) + uint64(i/gop)
+		binary.BigEndian.PutUint64(co64[8+i*8:], off)
+	}
+	stsc := make([]byte, 8+samples*12)
+	binary.BigEndian.PutUint32(stsc[4:], samples)
+	for i := 0; i < samples; i++ {
+		at := 8 + i*12
+		binary.BigEndian.PutUint32(stsc[at:], uint32(i+1))
+		binary.BigEndian.PutUint32(stsc[at+4:], 1)
+		binary.BigEndian.PutUint32(stsc[at+8:], 1)
+	}
+	stts := make([]byte, 8+samples*8)
+	binary.BigEndian.PutUint32(stts[4:], samples)
+	for i := 0; i < samples; i++ {
+		at := 8 + i*8
+		binary.BigEndian.PutUint32(stts[at:], 1)
+		binary.BigEndian.PutUint32(stts[at+4:], 1001)
+	}
+	ctts := make([]byte, 8+samples*8)
+	binary.BigEndian.PutUint32(ctts[4:], samples)
+	for i := 0; i < samples; i++ {
+		at := 8 + i*8
+		binary.BigEndian.PutUint32(ctts[at:], 1)
+		binary.BigEndian.PutUint32(ctts[at+4:], 0)
+	}
+	stss := make([]byte, 8+keyCount*4)
+	binary.BigEndian.PutUint32(stss[4:], uint32(keyCount))
+	for i := 0; i < keyCount; i++ {
+		binary.BigEndian.PutUint32(stss[8+i*4:], uint32(i*gop+1))
+	}
+
+	videoStbl := box("stbl",
+		box("stsz", stsz),
+		box("co64", co64),
+		box("stsc", stsc),
+		box("stts", stts),
+		box("ctts", ctts),
+		box("stss", stss),
+	)
+	if len(videoStbl) <= maxInlineMoov {
+		t.Fatalf("expected video stbl > maxInlineMoov (%d), got %d", maxInlineMoov, len(videoStbl))
+	}
+	videoTrak := box("trak", box("mdia",
+		box("hdlr", append(words(0, 0), []byte("vide")...)),
+		box("mdhd", words(0, 0, 0, 24000)),
+		box("minf", videoStbl),
+	))
+	audioTrak := box("trak", box("mdia",
+		box("hdlr", append(words(0, 0), []byte("soun")...)),
+		box("mdhd", words(0, 0, 0, 48000)),
+		box("minf", box("stbl", box("stsz", make([]byte, 4<<20)))),
+	))
+	moov := box("moov", box("mvhd", words(0, 0, 0, 1000)), audioTrak, videoTrak)
+	b := bytes.Join([][]byte{ftyp, mdat, moov}, nil)
+	r := &recordIndexReader{Reader: bytes.NewReader(b)}
+
+	pts, source, err := containerIndexWithSourceErr(context.Background(), r, int64(len(b)))
+	if err != nil {
+		t.Fatalf("containerIndexWithSourceErr: %v", err)
+	}
+	if source != core.KeyframeIndexMP4STSS {
+		t.Fatalf("source = %q, want %q", source, core.KeyframeIndexMP4STSS)
+	}
+	if len(pts) != keyCount {
+		t.Fatalf("got %d keyframes, want %d", len(pts), keyCount)
+	}
+	var totalRead int64
+	for _, rd := range r.reads {
+		totalRead += rd[1]
+	}
+	if totalRead >= int64(len(moov))-2<<20 {
+		t.Fatalf("read %d bytes (moov=%d); audio stbl should have been skipped", totalRead, len(moov))
+	}
+}
+
+func TestMP4EmptySTCOFallsBackToCO64(t *testing.T) {
+	ftyp := box("ftyp", []byte("isom0000"))
+	mdat := box("mdat", make([]byte, 256))
+	stbl := box("stbl",
+		box("stsz", words(0, 0, 3, 10, 20, 30)),
+		box("stco", words(0, 0)),
+		box("co64", words(0, 3, 0, 24, 0, 44, 0, 74)),
+		box("stsc", words(0, 1, 1, 1, 1)),
+		box("stts", words(0, 1, 3, 1000)),
+		box("stss", words(0, 2, 1, 3)),
+	)
+	trak := box("trak", box("mdia",
+		box("hdlr", append(words(0, 0), []byte("vide")...)),
+		box("mdhd", words(0, 0, 0, 1000)),
+		box("minf", stbl),
+	))
+	moov := box("moov", box("mvhd", words(0, 0, 0, 1000)), trak)
+	b := bytes.Join([][]byte{ftyp, mdat, moov}, nil)
+	pts, src, err := containerIndexWithSourceErr(context.Background(), bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if src != core.KeyframeIndexMP4STSS || len(pts) != 2 {
+		t.Fatalf("got (%d pts, %q), want (2, %q)", len(pts), src, core.KeyframeIndexMP4STSS)
+	}
+}
+
+func TestMP4LeadingCoverArtVideoTrackSkipped(t *testing.T) {
+	ftyp := box("ftyp", []byte("isom0000"))
+	mdat := box("mdat", make([]byte, 256))
+	coverTrak := box("trak", box("mdia",
+		box("hdlr", append(words(0, 0), []byte("vide")...)),
+		box("mdhd", words(0, 0, 0, 1000)),
+		box("minf", box("stbl",
+			box("stsz", words(0, 0, 1, 16)),
+			box("stco", words(0, 1, 24)),
+			box("stsc", words(0, 1, 1, 1, 1)),
+			box("stts", words(0, 1, 1, 1000)),
+		)),
+	))
+	mainTrak := box("trak", box("mdia",
+		box("hdlr", append(words(0, 0), []byte("vide")...)),
+		box("mdhd", words(0, 0, 0, 1000)),
+		box("minf", box("stbl",
+			box("stsz", words(0, 0, 3, 10, 20, 30)),
+			box("stco", words(0, 3, 40, 60, 90)),
+			box("stsc", words(0, 1, 1, 1, 1)),
+			box("stts", words(0, 1, 3, 1000)),
+			box("stss", words(0, 2, 1, 3)),
+		)),
+	))
+	for _, large := range []bool{false, true} {
+		name := "inline"
+		extra := []byte(nil)
+		if large {
+			name = "large-moov"
+			extra = box("free", make([]byte, maxInlineMoov+64<<10))
+		}
+		t.Run(name, func(t *testing.T) {
+			moov := box("moov", box("mvhd", words(0, 0, 0, 1000)), coverTrak, extra, mainTrak)
+			b := bytes.Join([][]byte{ftyp, mdat, moov}, nil)
+			pts, src, err := containerIndexWithSourceErr(context.Background(), bytes.NewReader(b), int64(len(b)))
+			if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if src != core.KeyframeIndexMP4STSS || len(pts) != 2 {
+				t.Fatalf("got (%d pts, %q), want (2, %q)", len(pts), src, core.KeyframeIndexMP4STSS)
+			}
+		})
+	}
+}
+
+type exactEOFReaderAt struct {
+	b []byte
+}
+
+func (r exactEOFReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(len(r.b)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.b[off:])
+	if off+int64(n) == int64(len(r.b)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestContainerIndexAcceptsExactEOFReadAt(t *testing.T) {
+	b := indexedMP4(false)
+	pts, src, err := containerIndexWithSourceErr(context.Background(), exactEOFReaderAt{b: b}, int64(len(b)))
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if src != core.KeyframeIndexMP4STSS || len(pts) == 0 {
+		t.Fatalf("got (%d pts, %q), want (>0, %q)", len(pts), src, core.KeyframeIndexMP4STSS)
 	}
 }

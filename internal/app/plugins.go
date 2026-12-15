@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,24 +44,27 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/screens"
 	"github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // pluginRuntime is the plugin host and its adapters.
 type pluginRuntime struct {
-	mgr            *plugins.Manager
-	cat            *catalogue.Service
-	studio         *studio.Studio
-	tunnel         *remote.TunnelServer
-	pairing        *remote.Pairing
-	pluginHost     http.Handler
-	subtitleProbe  *adapters.SubtitleProbe
-	catalogImports *adapters.CatalogImporter
-	pluginitems    *pluginitems.Service
-	blobcache      *blobcache.Cache
-	launchResume   *clientlaunch.ResumeStore
-	kindCatalog    *adapters.KindCatalog
-	kindResolver   *adapters.KindResolver
-	screens        *screens.Service
+	librarySchedules *librarySchedules
+	mgr              *plugins.Manager
+	cat              *catalogue.Service
+	studio           *studio.Studio
+	tunnel           *remote.TunnelServer
+	pairing          *remote.Pairing
+	pluginHost       http.Handler
+	subtitleProbe    *adapters.SubtitleProbe
+	catalogImports   *adapters.CatalogImporter
+	pluginitems      *pluginitems.Service
+	blobcache        *blobcache.Cache
+	launchResume     *clientlaunch.ResumeStore
+	kindCatalog      *adapters.KindCatalog
+	kindResolver     *adapters.KindResolver
+	screens          *screens.Service
+	titleDetails     *titleDetailCache
 	// adapterCtrl keeps plugin-provided frontend adapters registered with
 	// the frontend registry; adapterTickets mints the scoped stream tickets
 	// adapter responses embed.
@@ -69,6 +73,11 @@ type pluginRuntime struct {
 }
 
 func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRuntime, error) {
+	publishStore, err := screens.NewPublishStore(ctx, a.db)
+	if err != nil {
+		return nil, fmt.Errorf("load plugin screen settings: %w", err)
+	}
+	a.screenPublish = publishStore
 	var busyMu sync.Mutex
 	var busyAt time.Time
 	var busyValue bool
@@ -89,7 +98,37 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	if a.transcoder != nil {
 		ffmpeg, ffprobe = a.transcoder.FFmpegPath(), a.transcoder.FFprobePath()
 	}
-	mgr, err := plugins.New(plugins.Deps{
+	now := a.fixtureClock()
+	hostZone := newHostZoneChecker()
+	if now == nil {
+		now = time.Now
+	} else {
+		hostZone = nil
+	}
+	schedules := &librarySchedules{
+		now: now, hostZone: hostZone, libs: a.libraries, log: a.log,
+		afterFunc: func(delay time.Duration, fire func()) func() {
+			timer := time.AfterFunc(delay, fire)
+			return func() { timer.Stop() }
+		},
+	}
+	a.libraries.SetChangeHook(schedules.check)
+	a.closers = append(a.closers, func() {
+		a.libraries.SetChangeHook(nil)
+		schedules.close()
+	})
+	var titleDetails *titleDetailCache
+	var mgr *plugins.Manager
+	mgr, err = plugins.New(plugins.Deps{
+		Background: &a.background,
+		OnRecordsChanged: func() {
+			schedules.refresh()
+			if titleDetails != nil && mgr != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				titleDetails.reloadFromManager(ctx, mgr)
+			}
+		},
 		ScheduleManifestRefreshExternally: true,
 		OperatorPolicy:                    a.cfg.OperatorPolicy(),
 		FFmpeg:                            ffmpeg,
@@ -133,8 +172,8 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 					}
 				}
 				if a.load != nil {
-					s := a.load.Snapshot()
-					if s.Current != nil && (s.Current.CPU > 85 || (s.Current.GPU != nil && *s.Current.GPU > 85)) {
+					cpu, gpu := a.load.CurrentLoad()
+					if cpu.Above(85) || gpu.Above(85) {
 						return true
 					}
 				}
@@ -144,12 +183,11 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			return busyValue
 		},
 		OnAirContent: a.pluginContent,
-		ImportStylePack: func(ctx context.Context, id string, files map[string][]byte) error {
+		StageStyleUpdate: func(ctx context.Context, id string, files map[string][]byte) (func(context.Context, *sql.Tx) error, func(), error) {
 			if a.onair == nil {
-				return fmt.Errorf("On Air is unavailable")
+				return nil, nil, fmt.Errorf("On Air is unavailable")
 			}
-			_, err := a.onair.ImportStyleFiles(ctx, id, files)
-			return err
+			return a.onair.StageStyleUpdate(ctx, id, files)
 		},
 		DB: a.db, Sealer: a.cfg,
 		CheckPackage: kit.CheckInstall,
@@ -234,6 +272,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 				return json.Marshal(map[string]any{"titles": out})
 			},
+			LocalNFOMatch: a.localNFOMatch,
 			CatalogGet: func(ctx context.Context, id string) (json.RawMessage, error) {
 				title, err := a.pluginCatalogTitle(ctx, id)
 				if err != nil {
@@ -314,6 +353,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	if err := mgr.PrepareSettings(ctx); err != nil {
 		return nil, err
 	}
+	titleDetails = newTitleDetailCache(mgr, &a.background, now)
 	indexURL, indexKey := cfg.Plugins.Catalogue()
 	cat, err := catalogue.New(catalogue.Options{
 		OperatorPolicy: a.cfg.OperatorPolicy(),
@@ -370,7 +410,11 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		defer cancel()
 		_, _ = mgr.CheckHealth(ctx, pluginID)
 	})
-	host := remote.NewHostHandler(remote.HostOptions{Host: remote.HostAdapter{HostFor: mgr.HostFor, SettingsWithSecrets: mgr.PluginSettings, ResolveAdapterViewerToken: mgr.ResolveAdapterViewerToken, ResolveAdapterCallToken: mgr.ResolveAdapterCallToken}, Auth: auth, Logger: log})
+	host := remote.NewHostHandler(remote.HostOptions{
+		Host: remote.HostAdapter{HostFor: mgr.HostFor, SettingsWithSecrets: mgr.PluginSettings, ResolveAdapterViewerToken: mgr.ResolveAdapterViewerToken, ResolveAdapterCallToken: mgr.ResolveAdapterCallToken},
+		Auth: auth, Logger: log, ResolveCallbackContext: factory.ResolveCallbackContext,
+		Pairing: mgr.CallFrontendPairing,
+	})
 	pairing := remote.NewPairing(a.db, grants, func(ctx context.Context) (int64, error) {
 		owner, err := a.users.Owner(ctx)
 		if err != nil {
@@ -421,7 +465,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		}
 		return out, nil
 	})
-	mgr.OnRemove(func(ctx context.Context, id string) {
+	mgr.OnUninstall(func(ctx context.Context, id string) {
 		if err := a.collections.RemoveEtherRowPlugin(ctx, id); err != nil {
 			a.log.Warn("collections: remove plugin row collections", "err", err)
 		}
@@ -430,6 +474,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	catalogImports := adapters.AttachCatalogImporter(a.db, mgr, a.collections, a.log.With("component", "addon-imports"))
 	adapters.AttachSubtitles(mgr, a.subtitles)
 	adapters.AttachMetadata(mgr, a.catalog)
+	adapters.AttachMetadataSources(mgr, a.metadataSources)
 	adapters.AttachDebrid(mgr, a.debrid)
 	adapters.AttachDebridCacheHints(mgr, a.debrid)
 	// Search-time hint asks stop before the plugin runtimes and the
@@ -458,6 +503,8 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	runCtx, cancelRun := context.WithCancel(context.Background())
 
 	itemsSvc, err := pluginitems.New(ctx, a.db, pluginitems.Options{
+		DisableWriteChunkBudget: a.opts.fixtureDisablePluginWriteChunkBudget,
+
 		Caller:            mgr,
 		Health:            mgr,
 		Jobs:              pluginSyncJobTracker{mgr: mgr},
@@ -475,11 +522,18 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	blobs := a.mediaFiles
 
 	kindCatalog := adapters.AttachKindCatalog(runCtx, adapters.KindCatalogDeps{
+		Background:       &a.background,
+		ScheduleNow:      schedules.localNow,
+		CachedAudioProbe: a.playback.CachedItemProbe,
 		TitleInLibrary: func(ctx context.Context, lib core.Library, key core.RatingKey) (bool, error) {
-			return a.catalog.TitleInFilter(ctx, libraryAccessFilter(lib), key)
+			if lib.IsPluginBacked() {
+				members, err := a.pluginTitlesInLibrary(ctx, lib, []core.RatingKey{key}, true)
+				return members[key], err
+			}
+			return a.catalog.TitleInFilter(ctx, libraryTitleAccessFilter(lib, key), key)
 		},
 		TitlesInLibrary: func(ctx context.Context, lib core.Library, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
-			return a.catalog.TitlesInFilter(ctx, libraryAccessFilter(lib), keys)
+			return a.titlesInLibrary(ctx, lib, keys)
 		},
 		Manager:   mgr,
 		Libraries: a.libraries,
@@ -542,8 +596,16 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			_, err := a.pluginPlayableTitle(ctx, kindCatalog, viewer, key)
 			return err
 		},
-		ProbeCache:    a.playback,
-		ProbeStream:   probeStream,
+		ProbeCache:  a.playback,
+		ProbeStream: probeStream,
+		FFmpegPath: func() string {
+			if a.transcoder != nil {
+				return a.transcoder.FFmpegPath()
+			}
+			cfg := a.cfg.Read().Transcode
+			path, _, _ := transcode.FindMediaTools(cfg.FFmpegPath, cfg.FFprobePath)
+			return path
+		},
 		Logger:        a.log.With("component", "kind-resolver"),
 		PreparingWait: adapters.DefaultKindPreparingWait,
 	})
@@ -646,11 +708,21 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		a.publishLibrarySections()
 	})
 	screensSvc := a.buildScreensService(mgr)
+	mgr.OnSync(func(syncCtx context.Context, r plugins.Record) {
+		titleDetails.syncRecord(syncCtx, mgr, r)
+	})
+	mgr.OnRemove(func(_ context.Context, id string) {
+		titleDetails.removePlugin(id)
+	})
 
 	if a.resolver != nil {
 		a.resolver.SetRankingHooks(adapters.Ranking{Manager: mgr, Registry: a.extendRT.registry})
 	}
+	schedules.mu.Lock()
+	schedules.list = mgr.List
+	schedules.mu.Unlock()
 	unsubscribe := mgr.SubscribeInvalidations()
+	schedules.refresh()
 
 	var studioSvc *studio.Studio
 	if cfg.OperatorPolicy().Allows(operatorpolicy.PluginCode) {
@@ -683,7 +755,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	})
 	// Removing a plugin removes the drafts it was installed from.
 	if studioSvc != nil {
-		mgr.OnRemove(func(ctx context.Context, id string) { studioSvc.ForgetPlugin(ctx, id) })
+		mgr.OnUninstall(func(ctx context.Context, id string) { studioSvc.ForgetPlugin(ctx, id) })
 	}
 
 	// Event sources (SPEC §5.7): playback, watch state and notifications.
@@ -695,6 +767,9 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	stopPlayback := func() {}
 	if a.playback != nil {
 		stopPlayback = a.playback.Subscribe(func(ev playback.Event) {
+			if ev.Kind == "stop" && ev.Session != nil {
+				adapterTickets.PlaybackStopped(ev.Session.ClientID)
+			}
 			if ev.Session != nil && !ev.Session.PreparedOnly && !ev.Session.Info.Estimated {
 				switch ev.Kind {
 				case "start", "surface", "failover", "downfailover":
@@ -770,22 +845,25 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		unsubscribe()
 		pluginWorkers.Wait()
 	})
+	mgr.SetSeasonInstallDate(a.serverInstallDate)
 	return &pluginRuntime{
-		subtitleProbe:  subtitleProbe,
-		catalogImports: catalogImports,
-		mgr:            mgr,
-		cat:            cat,
-		studio:         studioSvc,
-		tunnel:         tunnel,
-		pairing:        pairing,
-		pluginHost:     host,
-		pluginitems:    itemsSvc,
-		blobcache:      blobs,
-		launchResume:   clientlaunch.NewResumeStore(filepath.Join(a.opts.DataDir, "client-resume"), blobs),
-		kindCatalog:    kindCatalog,
-		kindResolver:   kindResolver,
-		screens:        screensSvc,
-		adapterTickets: adapterTickets,
+		librarySchedules: schedules,
+		subtitleProbe:    subtitleProbe,
+		catalogImports:   catalogImports,
+		mgr:              mgr,
+		cat:              cat,
+		studio:           studioSvc,
+		tunnel:           tunnel,
+		pairing:          pairing,
+		pluginHost:       host,
+		pluginitems:      itemsSvc,
+		blobcache:        blobs,
+		launchResume:     clientlaunch.NewResumeStore(filepath.Join(a.opts.DataDir, "client-resume"), blobs),
+		kindCatalog:      kindCatalog,
+		kindResolver:     kindResolver,
+		screens:          screensSvc,
+		titleDetails:     titleDetails,
+		adapterTickets:   adapterTickets,
 	}, nil
 }
 
@@ -815,14 +893,15 @@ func (a *App) pluginHandlers(m map[string]http.Handler) {
 		}
 		m["plugins"] = h
 		if a.pluginsRT.subtitleProbe != nil {
-			tests := a.pluginsRT.subtitleProbe.Handler()
-			m["plugin-tests"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				access, ok := admin.RequestAccess(r.Context())
-				if !ok || !access.Owner {
-					http.Error(w, "owner authentication required", http.StatusUnauthorized)
-					return
-				}
-				tests.ServeHTTP(w, r)
+			m["plugin-tests"] = route.Wrap(a.pluginsRT.subtitleProbe.Handler(), func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					access, ok := admin.RequestAccess(r.Context())
+					if !ok || !access.Owner {
+						http.Error(w, "owner authentication required", http.StatusUnauthorized)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
 			})
 		}
 	}
@@ -879,7 +958,7 @@ func (a *App) startPluginLiveTV(rec plugins.Record) {
 		return
 	}
 	kind := extend.PluginID(rec.ID, "channels")
-	a.background.start(func(context.Context) {
+	a.background.Start(func(context.Context) {
 		a.pluginLiveTVMu.Lock()
 		defer a.pluginLiveTVMu.Unlock()
 		// Finish adding the source for an install already acknowledged to the owner.
@@ -924,13 +1003,8 @@ func (a *App) pluginPlayableTitle(ctx context.Context, kindCatalog *adapters.Kin
 	if err != nil {
 		return nil, core.ErrNotFound
 	}
-	if piv.Library.Hidden || !u.AllowsLibrary(piv.Library.ID) || !kindCatalog.IsPluginLibraryActive(ctx, piv.Library) {
+	if !a.pluginLibraryGrantsItem(ctx, kindCatalog, u, piv) {
 		return nil, core.ErrNotFound
-	}
-	if app := core.LiveApp(ctx); app != "" {
-		if _, _, ok := presentLibraryForProtocol(piv.Library.Present, core.Protocol(app), kindCatalog.RootMediaType(ctx, piv.Library)); !ok {
-			return nil, core.ErrNotFound
-		}
 	}
 	if u.MaxContentRating != "" && piv.Title.ContentRating != "" && contentrating.Exceeds(piv.Title.ContentRating, u.MaxContentRating) {
 		return nil, core.ErrNotFound
@@ -940,6 +1014,67 @@ func (a *App) pluginPlayableTitle(ctx context.Context, kindCatalog *adapters.Kin
 	}
 	t := piv.Title
 	return &t, nil
+}
+
+// pluginLibraryGrantsItem applies app publication and library membership to
+// direct plugin detail, artwork and playback requests.
+func (a *App) pluginLibraryGrantsItem(ctx context.Context, catalog *adapters.KindCatalog, user *core.User, item experience.PluginItemView) bool {
+	return a.pluginLibraryGrants(ctx, catalog, user, map[core.RatingKey]experience.PluginItemView{item.Title.Key: item})[item.Title.Key]
+}
+
+func (a *App) pluginLibraryGrants(ctx context.Context, catalog *adapters.KindCatalog, user *core.User, items map[core.RatingKey]experience.PluginItemView) map[core.RatingKey]bool {
+	allowed := make(map[core.RatingKey]bool, len(items))
+	published := func(lib core.Library) bool {
+		if app := core.LiveApp(ctx); app != "" {
+			_, _, ok := presentLibraryForProtocol(lib.Present, core.Protocol(app), catalog.RootMediaType(ctx, lib))
+			return ok
+		}
+		return true
+	}
+	type kind struct{ plugin, key string }
+	pending := make(map[kind][]core.RatingKey)
+	homePublished := make(map[core.LibraryID]bool)
+	for key, item := range items {
+		home := item.Library
+		if home.Hidden || !catalog.IsPluginLibraryActive(ctx, home) {
+			continue
+		}
+		visible, known := homePublished[home.ID]
+		if !known {
+			visible = user.AllowsLibrary(home.ID) && published(home)
+			homePublished[home.ID] = visible
+		}
+		if visible {
+			allowed[key] = true
+		} else {
+			label := kind{home.PluginID, home.KindKey}
+			pending[label] = append(pending[label], key)
+		}
+	}
+	if len(pending) == 0 {
+		return allowed
+	}
+	libs, err := catalog.Libraries(ctx)
+	if err != nil {
+		return allowed
+	}
+	for _, lib := range libs {
+		keys := pending[kind{lib.PluginID, lib.KindKey}]
+		if len(keys) == 0 || lib.Source != core.LibraryCollection || lib.CollectionID <= 0 ||
+			lib.Hidden || !user.AllowsLibrary(lib.ID) || !published(lib) {
+			continue
+		}
+		members, err := catalog.MembersOf(core.WithCatalogViewer(ctx, user), lib, keys)
+		if err != nil {
+			continue
+		}
+		for key, member := range members {
+			if member {
+				allowed[key] = true
+			}
+		}
+	}
+	return allowed
 }
 
 // isConfiguredIndexerHost reserves plugin egress to configured API hosts.

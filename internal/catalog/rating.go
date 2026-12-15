@@ -145,9 +145,10 @@ func sqlQuotedStrings(vals []string) string {
 
 // adultKeywordsExistsSQL probes catalog_keywords by primary key for a single
 // title keyExpr to detect strong or multi-hit adult-leaning keywords before
-// lazy refresh has populated enforcement_rating.
+// lazy refresh has populated enforcement_rating. OFFSET 0 keeps PostgreSQL
+// from choosing a hashed subplan that reads keywords from the whole catalogue.
 func adultKeywordsExistsSQL(keyExpr string) string {
-	return `(EXISTS (SELECT 1 FROM catalog_keywords ak WHERE ak.key=` + keyExpr + ` AND LOWER(ak.keyword) IN (` + strongAdultSQLList + `))` +
+	return `(EXISTS (SELECT 1 FROM catalog_keywords ak WHERE ak.key=` + keyExpr + ` AND LOWER(ak.keyword) IN (` + strongAdultSQLList + `) LIMIT 1 OFFSET 0)` +
 		` OR (SELECT COUNT(DISTINCT LOWER(ak.keyword)) FROM catalog_keywords ak WHERE ak.key=` + keyExpr + ` AND LOWER(ak.keyword) IN (` + leaningAdultSQLList + `))>=2)`
 }
 

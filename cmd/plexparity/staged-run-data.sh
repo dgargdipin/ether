@@ -288,7 +288,7 @@ timeout --signal=TERM --kill-after=10s "$seconds" docker run --rm --pull=never -
  -v "$ffmpeg_cache":/ffmpeg:ro \
  -e TMPDIR=/tmp -e GOCACHE=/root/.cache/go-build -e GOMODCACHE=/go/pkg/mod -e GOTOOLCHAIN=local -e GOPROXY=off -e GOSUMDB=off -e GOMAXPROCS=2 -e GOMEMLIMIT=3GiB \
  -e ETHER_PARITY_ATTRIBUTION="$attribution" -e ETHER_PARITY_CROWD_DIAG="$crowd_diag" -e ETHER_PARITY_NOTIFICATIONS_ONLY="$notifications_only" -e ETHER_PARITY_LIVETV_ONLY="$livetv_only" -e ETHER_PARITY_DOWNLOADS_ONLY="$downloads_only" -e ETHER_PARITY_TRICKPLAY_ONLY="$trickplay_only" -e ETHER_PARITY_SUBTITLES_ONLY="$subtitles_only" -e ETHER_PARITY_IPTV_ONLY="$iptv_only" -e ETHER_PARITY_POLICY_COUNTERFACTUAL="$counterfactual" -e ETHER_PARITY_TRAIN_RANKER="$train_ranker" -e ETHER_PARITY_RANKER_TRAIN_ONLY="$ranker_train_only" -e ETHER_PARITY_BOTH_MODELS="$both_models" -e ETHER_PARITY_EXPIRY_ONLY="$expiry_only" -e ETHER_PARITY_CLUSTER_ONLY="$cluster_only" -e ETHER_PARITY_INFUSE_ONLY="$infuse_only" -e ETHER_PARITY_EXPECT_EARLY_RESUME="$expect_early_resume" -e ETHER_PARITY_LENIENT_BASELINE="${ETHER_PARITY_LENIENT_BASELINE:-0}" -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false -e PATH=/ffmpeg/linux-amd64:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
- prism-go:1.27.4 bash -c '
+ prism-go:1.27.5 bash -c '
  set -e
  if [ "$ETHER_PARITY_RANKER_TRAIN_ONLY" = 2 ]; then
   cd /driver

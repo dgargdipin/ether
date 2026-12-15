@@ -3,11 +3,13 @@ package identity_test
 import (
 	"context"
 	"errors"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/store"
-	"testing"
-	"time"
 )
 
 func TestInviteSingleUse(t *testing.T) {
@@ -87,4 +89,36 @@ func TestInviteSingleUse(t *testing.T) {
 		t.Fatal(err)
 	}
 
+}
+
+func TestInviteRequestStaysReservedAfterViewerPurge(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	invites, err := identity.NewInvite(db, time.Hour, time.Hour, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := strings.Repeat("ab", 32)
+	viewerID, _, err := invites.CreateViewerForRequest(ctx, "Invited Viewer", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := store.PurgeViewer(ctx, tx, viewerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var linked bool
+	if err := db.QueryRowContext(ctx, `SELECT viewer_id IS NOT NULL FROM identity_invite_requests`).Scan(&linked); err != nil || linked {
+		t.Fatalf("purged invite request still linked=%t, query error=%v", linked, err)
+	}
+	if _, _, err := invites.CreateViewerForRequest(ctx, "Invited Viewer", key); !errors.Is(err, identity.ErrInviteRequestConflict) {
+		t.Fatalf("retry after purge: %v", err)
+	}
 }

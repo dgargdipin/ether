@@ -122,6 +122,46 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 						c.app.log.Debug("plugin integrations unavailable", "plugin", rec.ID, "error", err)
 					}
 				}
+				type kindStatus struct {
+					lastError string
+					health    string
+					count     int
+					hasTally  bool
+					synced    bool
+				}
+				statusByKind := make(map[string]kindStatus, len(e.Contributes.MediaKinds))
+				if c.app.pluginsRT.pluginitems != nil {
+					for _, kind := range e.Contributes.MediaKinds {
+						ks := kindStatus{health: "unknown"}
+						if state, err := c.app.pluginsRT.pluginitems.SyncStateOf(r.Context(), rec.ID, kind.Key); err == nil {
+							if state.DeleteGuard != nil {
+								ks.lastError = state.DeleteGuard.PlainMessage()
+							} else {
+								ks.lastError = state.LastError
+							}
+							ks.synced = !state.LastOK.IsZero()
+							if state.LastError != "" || state.DeleteGuard != nil {
+								ks.health = "error"
+							} else if ks.synced {
+								ks.health = "ok"
+							}
+						}
+						for _, lib := range libs {
+							if lib.PluginID == rec.ID && lib.KindKey == kind.Key {
+								if tally, err := c.app.pluginsRT.pluginitems.LibraryTally(r.Context(), lib.ID); err == nil && len(kind.Levels) > 0 {
+									stored := 0
+									for _, v := range tally {
+										stored += v
+									}
+									ks.count, _ = kindLibraryCounts(kind, tally, stored)
+									ks.hasTally = true
+								}
+								break
+							}
+						}
+						statusByKind[kind.Key] = ks
+					}
+				}
 				for _, kind := range e.Contributes.MediaKinds {
 					label := c.catalogueLabel(r.Context(), rec.ID, kind.Label, rec.Name)
 					src := catalogueSource{ID: "plugin:" + rec.ID + ":" + kind.Key, Name: c.catalogueLabel(r.Context(), rec.ID, kind.Label, rec.Name), Owner: rec.Name, Group: "plugin", PluginID: rec.ID, KindKey: kind.Key, KindLabel: label, SearchCategories: kind.SearchCategories, MediaTypes: []string{kind.Key}, Enabled: rec.Enabled, Health: "unknown", Libraries: []catalogueLibrary{}}
@@ -129,35 +169,23 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 						src.Name = c.catalogueLabel(r.Context(), rec.ID, kind.Library.Name, src.Name)
 					}
 					src.Logo = c.app.pluginsRT.mgr.CatalogueIconURL(r.Context(), rec, kind.Key)
-					if c.app.pluginsRT.pluginitems != nil {
-						if state, err := c.app.pluginsRT.pluginitems.SyncStateOf(r.Context(), rec.ID, kind.Key); err == nil {
-							if state.DeleteGuard != nil {
-								src.LastError = state.DeleteGuard.PlainMessage()
-							} else {
-								src.LastError = state.LastError
-							}
-							if state.LastError != "" || state.DeleteGuard != nil {
-								src.Health = "error"
-							} else if !state.LastOK.IsZero() {
-								src.Health = "ok"
-							}
+					ks, hasStatus := statusByKind[kind.Key]
+					if hasStatus {
+						src.LastError, src.Health = ks.lastError, ks.health
+						if ks.hasTally {
+							count := ks.count
+							src.ItemCount = &count
 						}
-
-						for _, lib := range libs {
-							if lib.PluginID == rec.ID && lib.KindKey == kind.Key {
-								if tally, err := c.app.pluginsRT.pluginitems.LibraryTally(r.Context(), lib.ID); err == nil && len(kind.Levels) > 0 {
-									count := tally[kind.Levels[0].Key]
-									src.ItemCount = &count
-								}
-								break
-							}
+					}
+					catalogServicesOnKind := 0
+					for _, service := range services {
+						if service.Role == "catalog" && slices.Contains(service.MediaKinds, kind.Key) {
+							catalogServicesOnKind++
 						}
 					}
 					// Keep one kind row for existing management and indexer controls.
 					// In the picker, named catalogue services take its place.
-					hasCatalog := slices.ContainsFunc(services, func(service plugins.ContentIntegrationStatus) bool {
-						return service.Role == "catalog" && slices.Contains(service.MediaKinds, kind.Key)
-					})
+					hasCatalog := catalogServicesOnKind > 0
 					if !hasCatalog || !picker && !includeDisabled {
 						out = append(out, src)
 					}
@@ -176,7 +204,23 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 						if entry.Logo == "" {
 							entry.Logo = src.Logo
 						}
-						entry.Enabled, entry.Health, entry.ItemCount = service.Enabled, service.Health, service.ItemCount
+						entry.Enabled, entry.Health = service.Enabled, service.Health
+						if service.Role == "catalog" {
+							serviceTallyTotal := 0
+							for _, mk := range service.MediaKinds {
+								serviceTallyTotal += statusByKind[mk].count
+							}
+							if catalogServicesOnKind == 1 && ks.hasTally && (serviceTallyTotal > 0 || ks.synced || service.LastSync != nil && (service.ItemCount == nil || *service.ItemCount == 0)) {
+								count := ks.count
+								entry.ItemCount = &count
+							} else if len(service.MediaKinds) == 1 {
+								entry.ItemCount = service.ItemCount
+							} else {
+								entry.ItemCount = nil
+							}
+						} else {
+							entry.ItemCount = service.ItemCount
+						}
 						entry.LastError = ""
 						// The catalogue registry is also used by the picker.
 						// Settings and locks belong only to the owner Integrations view.
@@ -209,7 +253,12 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 			var count int
 			var refreshed int64
 			if err := c.app.db.QueryRowContext(r.Context(), `SELECT item_count,refreshed,last_error,listed,item_limit FROM libraries_catalogue_state WHERE source_id=?`, core.CatalogueSourceStorageKey(out[i].ID)).Scan(&count, &refreshed, &out[i].LastError, &out[i].Listed, &out[i].Limit); err == nil {
-				if refreshed > 0 {
+				if refreshed == arrCatalogueSyncing && core.IsArrCatalogueSource(out[i].ID) {
+					out[i].Health = "loading"
+					if out[i].Listed > 0 {
+						out[i].ItemCount = &count
+					}
+				} else if refreshed > 0 {
 					out[i].ItemCount = &count
 					out[i].Health = "ok"
 				} else if count > 0 {
@@ -225,7 +274,7 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 			out[i].LastError = tvdb.ErrKeyRequired.Error()
 		}
 		for _, lib := range libs {
-			if out[i].Group == "plugin" && out[i].Service == nil && lib.PluginID == out[i].PluginID && lib.KindKey == out[i].KindKey {
+			if out[i].Group == "plugin" && (out[i].Service == nil || out[i].Service.Role == "catalog" && !out[i].Selectable) && lib.PluginID == out[i].PluginID && lib.KindKey == out[i].KindKey {
 				out[i].Libraries = append(out[i].Libraries, catalogueLibrary{lib.ID, lib.Name})
 				continue
 			}
@@ -237,7 +286,7 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 			}
 		}
 	}
-	libJSON(w, http.StatusOK, map[string]any{"sources": out})
+	libJSON(w, http.StatusOK, map[string]any{"sources": out, "kinds": libraries.CatalogueKinds()})
 }
 
 func (c *librariesConsole) handleCatalogueSourceSync(w http.ResponseWriter, r *http.Request) {

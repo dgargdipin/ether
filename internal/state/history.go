@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"sort"
 	"strings"
 	"time"
 
@@ -53,6 +52,14 @@ CREATE INDEX state_history_device ON state_history(device_id, user_id, view_type
 		_, err = tx.ExecContext(ctx, strings.ReplaceAll(indexes, "CREATE INDEX ", "CREATE INDEX IF NOT EXISTS "))
 		return err
 	})
+	store.Register("state", 19, `
+CREATE INDEX state_history_user_asc ON state_history(user_id,(viewed_at/1000000000),id);
+CREATE INDEX state_history_all_asc ON state_history((viewed_at/1000000000),id);
+CREATE INDEX state_history_user_desc ON state_history(user_id,(viewed_at/1000000000) DESC,id);
+CREATE INDEX state_history_all_desc ON state_history((viewed_at/1000000000) DESC,id);
+CREATE INDEX state_history_user_type_desc ON state_history(user_id,view_type,(viewed_at/1000000000) DESC,id);
+CREATE INDEX state_history_all_type_desc ON state_history(view_type,(viewed_at/1000000000) DESC,id);
+`)
 }
 
 type historyScrobbleKey struct{}
@@ -64,11 +71,11 @@ func historyViewType(ctx context.Context) int {
 	return 0
 }
 
-func scanHistory(row interface{ Scan(...any) error }) (core.HistoryEntry, error) {
+func scanHistory(row interface{ Scan(...any) error }, extra ...any) (core.HistoryEntry, error) {
 	var h core.HistoryEntry
 	var at int64
 	var snapshot string
-	err := row.Scan(&h.ID, &h.UserID, &h.Key, &at, &h.Completed, &h.ViewType, &h.DeviceID, &snapshot)
+	err := row.Scan(append([]any{&h.ID, &h.UserID, &h.Key, &at, &h.Completed, &h.ViewType, &h.DeviceID, &snapshot}, extra...)...)
 	h.ViewedAt = time.Unix(0, at).UTC()
 	if snapshot != "" {
 		var title core.Title
@@ -81,10 +88,41 @@ func scanHistory(row interface{ Scan(...any) error }) (core.HistoryEntry, error)
 
 const historyColumns = `id,user_id,rating_key,viewed_at,completed,view_type,device_id,snapshot`
 
-func (s *State) QueryHistory(ctx context.Context, q core.HistoryQuery) ([]core.HistoryEntry, error) {
-	if q.UserID != 0 && q.ViewType < 0 && q.Kind == 0 && q.Key == 0 && q.DeviceID == nil && q.At == nil && !q.Asc {
-		return s.newestUserHistory(ctx, q)
+// LatestActivity returns the newest viewing event or resumable position
+// in the inclusive window. Applying the bounds before LIMIT lets an older
+// qualifying event win even if the viewer has newer activity.
+func (s *State) LatestActivity(ctx context.Context, userID int64, since, at time.Time) (time.Time, error) {
+	var latest int64
+	err := s.db.QueryRowContext(ctx, `SELECT viewed_at FROM state_history
+		WHERE user_id=? AND viewed_at>=? AND viewed_at<=?
+		ORDER BY viewed_at DESC LIMIT 1`, userID, since.UnixNano(), at.UnixNano()).Scan(&latest)
+	if err != nil && err != sql.ErrNoRows {
+		return time.Time{}, err
 	}
+	progress, err := s.inProgress(ctx, userID, 1, since, at)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var last time.Time
+	if latest != 0 {
+		last = time.Unix(0, latest)
+	}
+	if len(progress) > 0 && progress[0].LastViewedAt.After(last) {
+		last = progress[0].LastViewedAt
+	}
+	return last, nil
+}
+
+func (s *State) QueryHistory(ctx context.Context, q core.HistoryQuery) ([]core.HistoryEntry, error) {
+	return s.queryHistory(ctx, q, core.HistoryCursor{})
+}
+
+func (s *State) QueryHistoryAfter(ctx context.Context, q core.HistoryQuery, cursor core.HistoryCursor) ([]core.HistoryEntry, error) {
+	q.Offset = 0
+	return s.queryHistory(ctx, q, cursor)
+}
+
+func (s *State) queryHistory(ctx context.Context, q core.HistoryQuery, cursor core.HistoryCursor) ([]core.HistoryEntry, error) {
 	where := []string{"1=1"}
 	args := []any{}
 	add := func(clause string, value any) { where = append(where, clause); args = append(args, value) }
@@ -132,60 +170,10 @@ func (s *State) QueryHistory(ctx context.Context, q core.HistoryQuery) ([]core.H
 		q.Limit = 100
 	}
 	q.Limit = min(q.Limit, 500)
-	args = append(args, q.Limit, max(q.Offset, 0))
-	rows, err := s.db.QueryContext(ctx, "SELECT "+historyColumns+" FROM state_history WHERE "+strings.Join(where, " AND ")+" ORDER BY viewed_at/1000000000 "+order+", id ASC LIMIT ? OFFSET ?", args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []core.HistoryEntry
-	for rows.Next() {
-		h, err := scanHistory(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, h)
-	}
-	return out, rows.Err()
-}
-
-// newestUserHistory is one viewer's history, newest second first and in id
-// order within a second, as QueryHistory orders it. No index has that
-// order without a view type, so the SQL form read and sorted the viewer's
-// whole history; this reads the newest offset+limit rows by viewed_at on
-// state_history_user, plus the rest of the last row's second for its ties.
-func (s *State) newestUserHistory(ctx context.Context, q core.HistoryQuery) ([]core.HistoryEntry, error) {
-	if q.Limit <= 0 {
-		q.Limit = 100
-	}
-	q.Limit = min(q.Limit, 500)
-	offset := max(q.Offset, 0)
-	const second, maxSecond = int64(1_000_000_000), int64(9_223_372_035)
-	where, args := "user_id=?", []any{q.UserID}
-	if q.Since != nil {
-		if *q.Since > maxSecond {
-			return nil, nil
-		}
-		where += " AND viewed_at>=?"
-		args = append(args, max(*q.Since, 0)*second)
-	}
-	if q.Until != nil {
-		if *q.Until < 0 {
-			return nil, nil
-		}
-		if *q.Until < maxSecond {
-			where += " AND viewed_at<?"
-			args = append(args, (*q.Until+1)*second)
-		}
-	}
-	read := func(extra string, extraArgs []any, limit int) ([]core.HistoryEntry, error) {
-		query := "SELECT " + historyColumns + " FROM state_history WHERE " + where + extra + " ORDER BY viewed_at DESC"
-		all := append(append([]any{}, args...), extraArgs...)
-		if limit > 0 {
-			query += " LIMIT ?"
-			all = append(all, limit)
-		}
-		rows, err := s.db.QueryContext(ctx, query, all...)
+	read := func(extra string, extraArgs []any, limit, offset int) ([]core.HistoryEntry, error) {
+		params := append(append([]any{}, args...), extraArgs...)
+		params = append(params, limit, offset)
+		rows, err := s.db.QueryContext(ctx, "SELECT "+historyColumns+" FROM state_history WHERE "+strings.Join(where, " AND ")+extra+" ORDER BY viewed_at/1000000000 "+order+", id ASC LIMIT ? OFFSET ?", params...)
 		if err != nil {
 			return nil, err
 		}
@@ -200,38 +188,22 @@ func (s *State) newestUserHistory(ctx context.Context, q core.HistoryQuery) ([]c
 		}
 		return out, rows.Err()
 	}
-	n := offset + q.Limit
-	out, err := read("", nil, n)
-	if err != nil {
-		return nil, err
+
+	if cursor.ID == 0 {
+		return read("", nil, q.Limit, max(q.Offset, 0))
 	}
-	if len(out) == n {
-		boundary := out[n-1].ViewedAt.UnixNano() / second
-		ties, err := read(" AND viewed_at>=? AND viewed_at<?", []any{boundary * second, (boundary + 1) * second}, 0)
-		if err != nil {
-			return nil, err
-		}
-		seen := make(map[int64]bool, len(out))
-		for _, h := range out {
-			seen[h.ID] = true
-		}
-		for _, h := range ties {
-			if !seen[h.ID] {
-				out = append(out, h)
-			}
-		}
+	// Separate the tie and the following seconds so both reads can seek
+	// directly in the ordered index, even with a large timestamp tie.
+	ties, err := read(" AND viewed_at/1000000000=? AND id>?", []any{cursor.Second, cursor.ID}, q.Limit, 0)
+	if err != nil || len(ties) == q.Limit {
+		return ties, err
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		si, sj := out[i].ViewedAt.UnixNano()/second, out[j].ViewedAt.UnixNano()/second
-		if si != sj {
-			return si > sj
-		}
-		return out[i].ID < out[j].ID
-	})
-	if offset >= len(out) {
-		return nil, nil
+	op := "<"
+	if q.Asc {
+		op = ">"
 	}
-	return out[offset:min(n, len(out))], nil
+	rest, err := read(" AND viewed_at/1000000000"+op+"?", []any{cursor.Second}, q.Limit-len(ties), 0)
+	return append(ties, rest...), err
 }
 
 func (s *State) HistoryByID(ctx context.Context, userID, id int64) (core.HistoryEntry, error) {
@@ -243,8 +215,11 @@ func (s *State) DeleteHistory(ctx context.Context, userID, id int64) error {
 		return err
 	}
 	n, err := result.RowsAffected()
-	if err == nil && n == 0 {
-		return sql.ErrNoRows
+	if err == nil {
+		if n == 0 {
+			return sql.ErrNoRows
+		}
+		s.gen.Add(1)
 	}
 	return err
 }

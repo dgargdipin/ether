@@ -257,7 +257,11 @@ func fakeFilterMatch(t core.Title, f core.Filter) bool {
 
 func browseTitles(t *testing.T, f *fixture, path string) []string {
 	t.Helper()
-	mc := decodeJSON(t, f.get(t, path, jsonAccept...))
+	rec := f.get(t, path, jsonAccept...)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("%s: status = %d, want 200", path, rec.Code)
+	}
+	mc := decodeJSON(t, rec)
 	raw, ok := mc["Metadata"].([]any)
 	if !ok {
 		return nil
@@ -427,16 +431,16 @@ func TestBrowseSortsGrammarLastViewedAndUnknown(t *testing.T) {
 	f.catalog.titles[alienRich.Key] = alienRich
 	f.catalog.titles[matrix.Key] = matrix
 
-	// Unknown sort keys must return HTTP 500 (matching PMS), not silently default to popularity.
+	// Unsupported sorts use the same order as an omitted sort.
+	defaultTitles := browseTitles(t, f, "/library/sections/1/all")
 	for _, bad := range []string{
 		"/library/sections/1/all?sort=bogus",
 		"/library/sections/1/all?sort=leafCount:desc",
 		"/library/sections/1/all?sort=year:desc,bogus:asc",
 		"/library/all?type=1&sort=unknownField",
 	} {
-		rec := f.get(t, bad)
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("%s: status = %d, want 500", bad, rec.Code)
+		if got := browseTitles(t, f, bad); !slices.Equal(got, defaultTitles) {
+			t.Fatalf("%s: got %v, want default order %v", bad, got, defaultTitles)
 		}
 	}
 

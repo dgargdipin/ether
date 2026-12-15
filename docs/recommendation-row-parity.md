@@ -32,9 +32,19 @@ title and ordered contents. The test is unit-level and performs no network I/O.
   through Ether's `/hubs` handlers, so Ether cannot order or hide them. The
   parity contract covers the rows in Ether's server response.
 - **A Plex account's pinned-library selection and order.** Plex clients send
-  `contentDirectoryID` and `pinnedContentDirectoryID`; Ether honors that scope
-  and keeps the saved Home order inside it, but the account/client owns which
-  libraries are pinned and the order of the IDs it requests.
+  `contentDirectoryID` and `pinnedContentDirectoryID`. Combined Home requests
+  use the saved order across all requested libraries. Apple TV, iOS,
+  Android, Android TV, and Fire TV requests for one directory in a shared pin
+  list get the ordered
+  Home rows from the first accessible pinned library, with empty results
+  for the other directories in that list. Library Recommended remains a
+  separate page. When a client requests Continue Watching separately, it
+  owns where that row is displayed.
+- **Landscape cards in Plex Web and desktop.** Their shared web client
+  removes the `coverArt` image during normalization. Ether supplies the
+  landscape artwork in `thumb` on those clients and leaves card proportions
+  to the client. The native landscape hint uses `Meta.DisplayImage` and
+  `Image[type=coverArt]`.
 - **Client-owned MediaBrowser sections.** Jellyfin/Emby apps render Continue
   Watching, Next Up, Latest, and Live TV using their native endpoints and local
   Home-section preferences. Ether controls their viewer-specific contents and

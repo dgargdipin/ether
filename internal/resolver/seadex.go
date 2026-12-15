@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -237,9 +238,14 @@ func (s *Service) cachedSeaDexAniListID(ctx context.Context, reqKey string, sreq
 	}
 	var alID, updatedUnix int64
 	if err := s.db.QueryRowContext(ctx, `SELECT anilist_id, updated_at FROM resolver_seadex_keys WHERE lookup_key=?`, reqKey).Scan(&alID, &updatedUnix); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, false
+		}
 		s.mu.Lock()
-		boundMap(s.seaDexKeyMiss, maxSeaDexKeys, func(t time.Time) bool { return now.Sub(t) >= seaDexDBMissTTL })
-		s.seaDexKeyMiss[reqKey] = now
+		if ctx.Err() == nil {
+			boundMap(s.seaDexKeyMiss, maxSeaDexKeys, func(t time.Time) bool { return now.Sub(t) >= seaDexDBMissTTL })
+			s.seaDexKeyMiss[reqKey] = now
+		}
 		s.mu.Unlock()
 		return 0, false
 	}
@@ -269,9 +275,14 @@ func (s *Service) cachedSeaDexEntry(ctx context.Context, alID int64, now time.Ti
 	var raw string
 	var fetchedUnix, expiresUnix int64
 	if err := s.db.QueryRowContext(ctx, `SELECT payload, fetched_at, expires_at FROM resolver_seadex WHERE anilist_id=?`, alID).Scan(&raw, &fetchedUnix, &expiresUnix); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
 		s.mu.Lock()
-		boundMap(s.seaDexDBMiss, maxSeaDexMem, func(t time.Time) bool { return now.Sub(t) >= seaDexDBMissTTL })
-		s.seaDexDBMiss[alID] = now
+		if ctx.Err() == nil {
+			boundMap(s.seaDexDBMiss, maxSeaDexMem, func(t time.Time) bool { return now.Sub(t) >= seaDexDBMissTTL })
+			s.seaDexDBMiss[alID] = now
+		}
 		s.mu.Unlock()
 		return nil
 	}
@@ -431,11 +442,7 @@ func (s *Service) runSeaDexJob(job seaDexJob) {
 
 	// Drop short-lived detail variant snapshots so the next detail read sees
 	// the newly fetched SeaDex ranking immediately.
-	s.bgMu.Lock()
-	if len(s.detailVariants) > 0 {
-		clear(s.detailVariants)
-	}
-	s.bgMu.Unlock()
+	s.InvalidateDetailVariants()
 }
 
 func (s *Service) saveSeaDexKey(ctx context.Context, reqKey string, alID int64, now time.Time) {

@@ -1,13 +1,15 @@
 package mediaproc
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -16,20 +18,22 @@ func TestFakeFFprobe(t *testing.T) {
 	case "parent":
 		child := exec.Command(os.Args[0], "-test.run=^TestFakeFFprobe$")
 		child.Env = append(os.Environ(), "ETHER_FAKE_PROBE=child")
+		child.Stdin = os.Stdin
 		child.Stdout = os.Stdout
 		child.Stderr = os.Stderr
-		if child.Start() != nil {
+		if err := child.Run(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		_ = os.WriteFile(os.Getenv("ETHER_PROBE_PID"), []byte(strconv.Itoa(child.Process.Pid)), 0600)
-		for {
-			time.Sleep(time.Hour)
-		}
+		os.Exit(0)
 	case "child":
-		for {
-			_ = os.WriteFile(os.Getenv("ETHER_PROBE_BEAT"), []byte(time.Now().String()), 0600)
-			time.Sleep(10 * time.Millisecond)
+		if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
+			os.Exit(3)
 		}
+		// Hang while the test holds stdin open. Closing it during cleanup
+		// also lets the child exit if process-tree cancellation regresses.
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
 	}
 }
 
@@ -38,44 +42,68 @@ func TestFakeFFprobe(t *testing.T) {
 func TestProbeDeadlineKillsTree(t *testing.T) {
 	for _, mode := range []string{"deadline", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
-			dir := t.TempDir()
-			beat := filepath.Join(dir, "beat")
-			pid := filepath.Join(dir, "pid")
-			t.Setenv("ETHER_FAKE_PROBE", "parent")
-			t.Setenv("ETHER_PROBE_PID", pid)
-			t.Setenv("ETHER_PROBE_BEAT", beat)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			timeout := 500 * time.Millisecond
-			if mode == "cancel" {
-				timeout = 30 * time.Second
-			}
-			cmd := CommandContext(ctx, timeout, os.Args[0], "-test.run=^TestFakeFFprobe$")
-			if mode == "cancel" {
-				go func() { time.Sleep(500 * time.Millisecond); cancel() }()
-			}
-			_, err := cmd.Output()
-			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
-				t.Fatalf("deadline: %v", err)
-			}
-			b, err := os.ReadFile(beat)
-			if err != nil {
-				t.Fatalf("child never started: %v", err)
-			}
-			childPIDBytes, e := os.ReadFile(pid)
-			if e != nil {
-				t.Fatal(e)
-			}
-			childPID, e := strconv.Atoi(string(childPIDBytes))
-			if e != nil {
-				t.Fatal(e)
-			}
-			assertStopped(t, childPID)
-			time.Sleep(80 * time.Millisecond)
-			after, _ := os.ReadFile(beat)
-			if string(b) != string(after) {
-				t.Fatal("probe child survived")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				input, keepOpen, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer input.Close()
+				defer keepOpen.Close()
+				output, writer, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer output.Close()
+				defer writer.Close()
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				const timeout = time.Second
+				cmd := CommandContext(ctx, timeout, os.Args[0], "-test.run=^TestFakeFFprobe$")
+				cmd.Env = append(os.Environ(), "ETHER_FAKE_PROBE=parent")
+				cmd.Stdin = input
+				cmd.Stdout = writer
+				cmd.Stderr = writer
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				waited := false
+				defer func() {
+					if !waited {
+						cancel()
+						_ = keepOpen.Close()
+						_ = cmd.Wait()
+					}
+				}()
+				_ = input.Close()
+				_ = writer.Close()
+
+				reader := bufio.NewReader(output)
+				// Waiting on the OS pipe keeps the fake clock frozen until
+				// the grandchild itself has signaled that it is running.
+				ready, err := reader.ReadString('\n')
+				if err != nil || ready != "ready\n" {
+					t.Fatalf("probe child readiness = %q, %v", ready, err)
+				}
+				want := context.Canceled
+				if mode == "deadline" {
+					time.Sleep(timeout) // Advance the fake clock to the command deadline.
+					want = context.DeadlineExceeded
+				} else {
+					cancel()
+				}
+
+				// Both processes hold the output pipe open. EOF before Wait
+				// proves cancellation killed both, with stdin still open.
+				if b, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+					t.Fatalf("probe output after cancellation = %q, %v; want EOF", b, err)
+				}
+				err = cmd.Wait()
+				waited = true
+				if !errors.Is(err, want) {
+					t.Fatalf("probe Wait = %v, want %v", err, want)
+				}
+			})
 		})
 	}
 }

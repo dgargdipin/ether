@@ -144,3 +144,56 @@ func TestPlexPluginMetadataDetailSkipsBuiltInRefillPrewarmWatchAndBatchChildren(
 		t.Fatalf("batch metadata with includeChildren=1 fanned out %d resolving VersionSlots calls, want 0", labelsAfterBatch-labelsAfterDetail)
 	}
 }
+
+type pluginParentBatchExperience struct {
+	*pluginBrowseExperience
+	batches int
+	singles int
+}
+
+func (e *pluginParentBatchExperience) Item(ctx context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+	e.singles++
+	return e.pluginBrowseExperience.Item(ctx, req)
+}
+
+func (e *pluginParentBatchExperience) BatchTitles(_ context.Context, _ *frontend.Viewer, keys []frontend.RatingKey) ([]frontend.Title, error) {
+	e.batches++
+	var titles []frontend.Title
+	for _, key := range keys {
+		if title, ok := e.items[key]; ok {
+			titles = append(titles, title)
+		}
+	}
+	return titles, nil
+}
+
+func TestPluginPageBatchesSeriesRows(t *testing.T) {
+	source := &pluginParentBatchExperience{pluginBrowseExperience: &pluginBrowseExperience{
+		Experience: frontend.NoopExperience(),
+		items:      map[core.RatingKey]core.Title{},
+	}}
+	f := newFixture(func(d *testServerDeps) { d.Experience = source })
+	viewer := &frontend.User{ID: 1}
+	page := make([]frontend.Title, 100)
+	for n := range page {
+		key := core.PluginKey(int64(n + 1))
+		page[n].ShowKey = key
+		if n > 0 {
+			source.items[key] = frontend.Title{Key: key, Title: "Series"}
+		}
+	}
+	ctx := f.srv.withSeriesRows(context.Background(), viewer, page)
+	for n, child := range page {
+		got, err := f.srv.seriesTitle(ctx, child.ShowKey)
+		if n == 0 {
+			if err == nil {
+				t.Fatal("missing parent was admitted")
+			}
+		} else if err != nil || got.Key != child.ShowKey {
+			t.Fatalf("parent for %v = %v, %v", child.ShowKey, got, err)
+		}
+	}
+	if source.batches+source.singles > 2 {
+		t.Fatalf("parent lookup ceiling exceeded: %d batches, %d singles", source.batches, source.singles)
+	}
+}

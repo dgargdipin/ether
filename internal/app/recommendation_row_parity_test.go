@@ -75,9 +75,9 @@ func TestRecommendationRowParityAcrossFrontends(t *testing.T) {
 	})
 
 	everyone := core.Audience{Mode: core.AudienceEveryone}
-	home := core.RowPage{Key: core.PageHome, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
-		{ID: "raaaaaaaa", Name: "Parity trending", Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2, Audience: everyone}},
-		{ID: "rbbbbbbbb", Name: "Parity short", Source: core.RowSource{Kind: personalize.KindShortOnTime}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: everyone}},
+	home := core.RowPage{Key: core.PageHome, ListOrder: true, Rows: []core.Row{
+		{ID: "rbbbbbbbb", Name: "Parity short", Source: core.RowSource{Kind: personalize.KindShortOnTime}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: everyone}},
+		{ID: "raaaaaaaa", Name: "Parity trending", Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: everyone}},
 		{ID: "rcccccccc", Name: "Parity new", Source: core.RowSource{Kind: personalize.KindNewReleases}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: everyone}},
 	}, Variants: []core.PageVariant{{Viewer: viewer.ID, Rows: []core.RowOverride{
 		{Row: "rbbbbbbbb", Placement: &core.RowPlacement{Mode: core.PlacementHide, Audience: everyone}},
@@ -152,7 +152,7 @@ func TestRecommendationRowParityAcrossFrontends(t *testing.T) {
 	}
 	previewRows := func(key core.PageKey) (titles, identities []string) {
 		t.Helper()
-		preview, err := a.personalize.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{Device: core.DeviceWeb, At: fixed, Count: 12})
+		preview, err := a.personalize.PreviewPage(ctx, viewer, key, core.PagePreviewRequest{At: fixed, Count: 12})
 		if err != nil {
 			t.Fatal(err)
 		}

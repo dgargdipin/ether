@@ -101,7 +101,7 @@ func (b *AutomaticBudget) Spend(ctx context.Context, a AutomaticAttempt, now tim
 	result, err := b.db.ExecContext(ctx, `UPDATE subtitles_auto_attempts SET spent=1,status='reserved'
  WHERE viewer_id=? AND rating_key=? AND language=? AND token=? AND spent=0 AND status='searching' AND retry_at>?
  AND NOT EXISTS (SELECT 1 FROM subtitles_auto_attempts WHERE viewer_id=? AND rating_key=? AND language='' AND spent=1)
- AND (NOT ? OR NOT EXISTS (SELECT 1 FROM subtitles_auto_provider_pause WHERE provider='opensubtitles' AND until_at>?))`,
+ AND (?=0 OR NOT EXISTS (SELECT 1 FROM subtitles_auto_provider_pause WHERE provider='opensubtitles' AND until_at>?))`,
 		a.viewer, int64(a.key), a.language, a.token, now.UnixMilli(), a.viewer, int64(a.key), openSubtitles, now.UnixMilli())
 	if err != nil {
 		return false, err

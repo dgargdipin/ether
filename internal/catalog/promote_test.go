@@ -47,7 +47,7 @@ func TestMigrateTiersPromotesCollectionMembersToLibraryTier(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS collections_members (collection_id INTEGER NOT NULL, ord INTEGER NOT NULL, key INTEGER NOT NULL, PRIMARY KEY(collection_id, ord))`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS collections_members (collection_id INTEGER NOT NULL, ord INTEGER NOT NULL, key BIGINT NOT NULL, PRIMARY KEY(collection_id, ord))`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO collections_members(collection_id, ord, key) VALUES (1, 0, ?)`, int64(collMember.Key)); err != nil {

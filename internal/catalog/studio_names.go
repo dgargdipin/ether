@@ -44,8 +44,8 @@ func (c *Catalog) studioFilterTitles(ctx context.Context, f core.Filter) int64 {
 // sort order until it had a page of matches, and its total read them all.
 //
 // catalog_studio_names is the studio vocabulary: one row per stored studio
-// name and how many titles carry it, kept by triggers on catalog_studios
-// (on SQLite with a trigram index, as titles have). A filter first finds the
+// name and how many titles carry it, kept by triggers on catalog_studios.
+// A filter first finds the
 // matching names in the vocabulary, then the titles from catalog_studios'
 // own (studio, key) index, so it reads the matches, not the library.
 func init() {
@@ -75,27 +75,23 @@ IF TG_OP<>'INSERT' THEN `+vocab("OLD.", "-1")+` END IF;
 IF TG_OP<>'DELETE' THEN `+vocab("NEW.", "1")+` END IF;
 RETURN NULL; END $$;
 CREATE TRIGGER catalog_studio_names AFTER INSERT OR DELETE ON catalog_studios FOR EACH ROW EXECUTE FUNCTION catalog_studio_names();
-CREATE TRIGGER catalog_studio_names_update AFTER UPDATE OF studio ON catalog_studios FOR EACH ROW WHEN (OLD.studio IS DISTINCT FROM NEW.studio) EXECUTE FUNCTION catalog_studio_names();
-DO $$
-BEGIN
- CREATE EXTENSION IF NOT EXISTS pg_trgm;
- CREATE INDEX IF NOT EXISTS catalog_studio_names_trgm ON catalog_studio_names USING gin (LOWER(studio) gin_trgm_ops);
-EXCEPTION WHEN OTHERS THEN
- RAISE NOTICE 'catalog: pg_trgm unavailable, studio filters scan the vocabulary: %', SQLERRM;
-END
-$$;`)
+CREATE TRIGGER catalog_studio_names_update AFTER UPDATE OF studio ON catalog_studios FOR EACH ROW WHEN (OLD.studio IS DISTINCT FROM NEW.studio) EXECUTE FUNCTION catalog_studio_names();`+
+		store.PostgresTrigramDDL(`CREATE INDEX IF NOT EXISTS catalog_studio_names_trgm ON catalog_studio_names USING gin (LOWER(studio) %1$s)`))
 }
 
 // studioNamesLike is the stored studio names whose lower-case form matches
 // the LIKE pattern like (already lower-case and escaped): a trigram lookup
-// on SQLite for a plain substring of three or more characters, else a scan
-// of the vocabulary. The recheck keeps LOWER's ASCII-only folding exact.
+// on SQLite for a plain ASCII substring of three or more characters, else a
+// scan of the vocabulary. Non-ASCII queries skip trigram (which is case-sensitive
+// on non-ASCII in SQLite) and use a GLOB-guarded unicode_lower() match.
 func (c *Catalog) studioNamesLike(like, value string) (string, []any) {
-	exact := `SELECT n.studio FROM catalog_studio_names n WHERE n.titles>0 AND LOWER(n.studio) LIKE ? ESCAPE '\'`
-	if store.DialectOf(c.db) == store.SQLite && utf8.RuneCountInString(value) >= 3 && !strings.ContainsAny(value, `%_\`) && strings.HasPrefix(like, "%") && strings.HasSuffix(like, "%") {
-		return exact + ` AND n.rowid IN (SELECT rowid FROM catalog_studio_names_fts WHERE studio LIKE ?)`, []any{like, "%" + value + "%"}
+	d := store.DialectOf(c.db)
+	pred, fArgs := store.FoldShadowLikeSQL(d, "n.studio", "n.studio_fold", like)
+	exact := `SELECT n.studio FROM catalog_studio_names n WHERE n.titles>0 AND ` + pred
+	if d == store.SQLite && store.IsASCII(value) && utf8.RuneCountInString(value) >= 3 && !strings.ContainsAny(value, `%_\`) && strings.HasPrefix(like, "%") && strings.HasSuffix(like, "%") {
+		return exact + ` AND n.rowid IN (SELECT rowid FROM catalog_studio_names_fts WHERE studio LIKE ?)`, append(fArgs, "%"+value+"%")
 	}
-	return exact, []any{like}
+	return exact, fArgs
 }
 
 // positiveStudioNames returns the studio-name vocabulary subquery and its
@@ -119,7 +115,8 @@ func (c *Catalog) positiveStudioNames(f core.Filter) (string, []any, bool) {
 	val := strings.ToLower(sf.Value)
 	switch sf.Op {
 	case "==":
-		return `SELECT n.studio FROM catalog_studio_names n WHERE n.titles>0 AND LOWER(n.studio)=?`, []any{val}, true
+		pred, fArgs := store.FoldShadowEqSQL(store.DialectOf(c.db), "n.studio", "n.studio_fold", val)
+		return `SELECT n.studio FROM catalog_studio_names n WHERE n.titles>0 AND ` + pred, fArgs, true
 	case "<=":
 		names, args := c.studioNamesLike(escapeLike(val)+"%", val)
 		return names, args, true

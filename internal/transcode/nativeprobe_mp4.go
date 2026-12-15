@@ -116,7 +116,7 @@ func (s *nativeSource) mp4ProbeBoxes(kind string, off, end int64, depth int) ([]
 				return nil, err
 			}
 			data = append(data, raw...)
-		case "mvex", "co64", "chap":
+		case "mvex", "co64", "chap", "ctts":
 			data = binary.BigEndian.AppendUint32(data, 8)
 			data = append(data, child...)
 		}
@@ -156,10 +156,14 @@ func mp4Info(b []byte, size int64) (*core.MediaInfo, error) {
 		return nil, incomplete("bad moov children")
 	}
 	hasVideo := false
+	allStartZero := true
 	index := 0
 	for _, k := range kids {
 		if k.typ != "trak" {
 			continue
+		}
+		if !mp4TrackStartsAtZero(b, k) {
+			allStartZero = false
 		}
 		if _, ok := path(b, k, "tref", "chap"); ok {
 			return nil, incomplete("quicktime chapter track")
@@ -190,8 +194,42 @@ func mp4Info(b []byte, size int64) (*core.MediaInfo, error) {
 			m.Chapters = neroChapters(chpl.payload(b), m.Duration)
 		}
 	}
+	if allStartZero {
+		zero := time.Duration(0)
+		m.FormatStartTime = &zero
+	}
 	m.ChaptersProbed = true
 	return m, nil
+}
+
+// mp4TrackStartsAtZero reports whether a non-fragmented MP4 track provably
+// has libavformat start_time == 0: either a single non-empty normal-rate edit
+// list entry (which mov_fix_index anchors at timeline 0), or no edit list and
+// no composition-time offset box. Any delayed, multi-segment, or unedited
+// ctts track returns false so FormatStartTime stays nil (unknown).
+func mp4TrackStartsAtZero(b []byte, trak mp4Box) bool {
+	if elst, ok := path(b, trak, "edts", "elst"); ok {
+		p := elst.payload(b)
+		if len(p) < 8 || p[0] > 1 || binary.BigEndian.Uint32(p[4:8]) != 1 {
+			return false
+		}
+		if p[0] == 1 {
+			if len(p) < 28 {
+				return false
+			}
+			media := int64(binary.BigEndian.Uint64(p[16:24]))
+			rate := binary.BigEndian.Uint32(p[24:28])
+			return media >= 0 && rate == 0x10000
+		}
+		if len(p) < 20 {
+			return false
+		}
+		media := int32(binary.BigEndian.Uint32(p[12:16]))
+		rate := binary.BigEndian.Uint32(p[16:20])
+		return media >= 0 && rate == 0x10000
+	}
+	_, hasCTTS := path(b, trak, "mdia", "minf", "stbl", "ctts")
+	return !hasCTTS
 }
 
 // mp4HandlerName reads the hdlr name. QuickTime stores a Pascal string
@@ -419,9 +457,17 @@ func mp4Video(b []byte, e mp4Box, si *core.StreamInfo) error {
 	}
 	switch e.typ {
 	case "avc1", "avc3", "dva1", "dvav":
-		err = videoConfig(si, "h264", find("avcC"), transfer, dovi)
+		config := find("avcC")
+		err = videoConfig(si, "h264", config, transfer, dovi)
+		if e.typ == "avc1" && len(config) <= 16<<10 && !si.InBandParameterSets {
+			si.PreviewDecoderConfig = string(config)
+		}
 	case "hvc1", "hev1", "dvh1", "dvhe":
-		err = videoConfig(si, "hevc", find("hvcC"), transfer, dovi)
+		config := find("hvcC")
+		err = videoConfig(si, "hevc", config, transfer, dovi)
+		if e.typ == "hvc1" && len(config) <= 16<<10 && si.HEVCParameterSets {
+			si.PreviewDecoderConfig = string(config)
+		}
 	case "av01", "dav1":
 		err = videoConfig(si, "av1", find("av1C"), transfer, dovi)
 	default:

@@ -3,11 +3,127 @@ package livetv
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
+
+type rateLiveDecoder struct {
+	*broadcastFakeDecoder
+	start, ptsOrigin time.Time
+	ratePercent      int
+	requestCPU       func() bool
+}
+
+func (d *rateLiveDecoder) Next(ctx context.Context) (transcode.RawFrame, error) {
+	tick := d.format.FrameTime(d.tick)
+	timer := time.NewTimer(time.Until(d.start.Add(tick * 100 / time.Duration(d.ratePercent))))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return transcode.RawFrame{}, ctx.Err()
+	case <-timer.C:
+	}
+	frame, err := d.broadcastFakeDecoder.Next(ctx)
+	frame.SourcePTS = d.start.Sub(d.ptsOrigin) + tick
+	frame.SourcePTSValid = true
+	return frame, err
+}
+
+func (d *rateLiveDecoder) RetrySlowLiveVideo() bool {
+	return d.requestCPU != nil && d.requestCPU()
+}
+
+func TestSteadyBroadcastKeepsCadenceThroughOneSlowHardwareSwap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		format := smallBroadcastFormat()
+		format.FPSNum = 25
+		plan := broadcastPlan{id: "live", programme: true}
+		planner := &providerBroadcastPlanner{}
+		b, err := newBroadcast(t.Context(), &broadcastFakeRunner{}, broadcastFakePlanner{plan: plan}, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queue := newBroadcastFrameQueue(format.FPSNum)
+		defer queue.close()
+		defer b.close()
+		b.renditions["test"] = &broadcastRendition{queue: queue, encoder: &broadcastFakeEncoder{}, cancel: func() {}}
+		b.burstNoWait = true
+		b.viewers = 1
+		origin := b.origin
+		makeDecoder := func(start time.Time, rate int, picture byte) *rateLiveDecoder {
+			return &rateLiveDecoder{
+				broadcastFakeDecoder: &broadcastFakeDecoder{format: format, value: picture, closed: make(chan struct{})},
+				start:                start,
+				ptsOrigin:            origin,
+				ratePercent:          rate,
+			}
+		}
+		var requested atomic.Bool
+		var opens atomic.Int32
+		hardware := makeDecoder(origin, 90, 80)
+		hardware.requestCPU = func() bool { return requested.CompareAndSwap(false, true) }
+		first, err := hardware.Next(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		life, cancel := context.WithCancel(b.ctx)
+		decoder := &providerBroadcastDecoder{
+			decoder:  &admissionDecoder{Decoder: hardware, first: &first},
+			planner:  planner,
+			sourceID: plan.id,
+			life:     life,
+			cancel:   cancel,
+			frame:    format.FrameTime(1),
+			ready:    func() {},
+			inputHealth: func() UpstreamHealth {
+				return UpstreamHealth{Kind: "ts", LiveSocket: true, ReserveDepth: time.Second, PaceAhead: 2 * time.Second}
+			},
+			reopen: func() (transcode.Decoder, error) {
+				opens.Add(1)
+				if !requested.Load() {
+					return nil, errors.New("decoder reopened without a CPU request")
+				}
+				return makeDecoder(time.Now().Add(200*time.Millisecond), 125, 100), nil
+			},
+		}
+		input := newBroadcastInput(b.ctx, plan, decoder, nil, format)
+		input.activateNow()
+		b.current = input
+		go input.run(plan)
+		synctest.Wait()
+		b.start()
+
+		watch, stop := context.WithTimeout(t.Context(), 21*time.Second)
+		defer stop()
+		sawRepeat, sawCPU := false, false
+		for tick := int64(0); format.FrameTime(tick) < 20*time.Second; tick++ {
+			frame, ok := queue.pop(watch)
+			want := origin.Add(format.FrameTime(tick))
+			if !ok || !frame.OutputTime.Equal(want) || !time.Now().Equal(want) {
+				frame.ReleaseVideo()
+				t.Fatalf("tick %d was due at %v, received at %v with output time %v", tick, want, time.Now(), frame.OutputTime)
+			}
+			picture, hasPTS := frame.Video[0], frame.SourcePTSValid
+			hasPCM := len(frame.PCM) == tickSamples(format, tick)*format.Channels*2 && frame.PCM[len(frame.PCM)-1] != 0
+			frame.ReleaseVideo()
+			if !hasPCM || (picture != 80 && picture != 100) {
+				t.Fatalf("tick %d aired silence or left the programme", tick)
+			}
+			if sawCPU && (picture != 100 || !hasPTS) {
+				t.Fatalf("tick %d lost the fast CPU decoder", tick)
+			}
+			sawRepeat = sawRepeat || !hasPTS
+			sawCPU = sawCPU || picture == 100
+		}
+		if !sawRepeat || !sawCPU || opens.Load() != 1 {
+			t.Fatalf("repeated frames = %v, CPU aired = %v, decoder opens = %d", sawRepeat, sawCPU, opens.Load())
+		}
+	})
+}
 
 type changingLiveDecoder struct {
 	picture bool
@@ -33,7 +149,7 @@ func TestLiveChangeStormFailsOver(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	first := &changingLiveDecoder{}
-	d := &providerBroadcastDecoder{Decoder: first, planner: p, sourceID: "primary", life: ctx, frame: time.Second / 30}
+	d := &providerBroadcastDecoder{decoder: first, planner: p, sourceID: "primary", life: ctx, frame: time.Second / 30}
 	defer d.Close()
 	opens := 1
 	d.reopen = func() (transcode.Decoder, error) {
@@ -47,7 +163,7 @@ func TestLiveChangeStormFailsOver(t *testing.T) {
 	if !errors.Is(err, errSteadyChangeStorm) || opens != steadyChangeLimit {
 		t.Fatalf("opens=%d error=%v, want three distinct failed decoders then change storm", opens, err)
 	}
-	if d.Decoder != first || d.aired.Load() != 0 {
+	if d.currentDecoder() != first || d.aired.Load() != 0 {
 		t.Fatal("failed splices replaced the current decoder or reported playback")
 	}
 	at := l.failed("primary", err, false, false, sources, now)
@@ -84,10 +200,10 @@ func TestLiveChangeStormFailsOver(t *testing.T) {
 	// One change with a good successor splices a picture through the same
 	// wrapper, even before the first picture and without a starvation interface.
 	p.ladder = newSteadyLadder()
-	healed := &providerBroadcastDecoder{Decoder: &changingLiveDecoder{}, planner: p, sourceID: "healed", life: ctx, frame: time.Second / 30, ready: func() {}}
+	healed := &providerBroadcastDecoder{decoder: &changingLiveDecoder{}, planner: p, sourceID: "healed", life: ctx, frame: time.Second / 30, ready: func() {}}
 	defer healed.Close()
 	healed.reopen = func() (transcode.Decoder, error) { return &changingLiveDecoder{picture: true}, nil }
-	healed.cur = startPump(ctx, healed.Decoder)
+	healed.cur = startPump(ctx, healed.currentDecoder())
 	oldPump := healed.cur
 	frame, err := healed.Next(ctx)
 	if err != nil || !frame.SourcePTSValid || !healed.passed {

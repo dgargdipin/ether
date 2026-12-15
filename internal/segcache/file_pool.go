@@ -5,7 +5,6 @@
 package segcache
 
 import (
-	"context"
 	"errors"
 	"math"
 	"time"
@@ -64,6 +63,10 @@ func (c *Cache) trimPoolWatermarked(watermarked bool) bool {
 	if files == nil {
 		return false
 	}
+	if watermarked && c.shared == nil && !c.indexed.Load() {
+		// Defer opportunistic eviction until accounting can rank all retained media.
+		return true
+	}
 	err := files.WithAllocation(func(accounted, unwritten int64, candidates FileCandidates) error {
 		// Retain the segment worker's 95%/90% hysteresis and its last-
 		// segment exception when there is no other class to compare.
@@ -76,7 +79,7 @@ func (c *Cache) trimPoolWatermarked(watermarked bool) bool {
 			}
 			return nil
 		}
-		return c.makeRoom(accounted, unwritten, 0, candidates, watermarked)
+		return c.makeRoom(accounted, unwritten, 0, candidates, roomPolicy{watermarked: watermarked})
 	})
 	if err != nil {
 		c.logger.Debug("media pool sweep", "err", err)
@@ -87,10 +90,22 @@ func (c *Cache) trimPoolWatermarked(watermarked bool) bool {
 // MakeFileRoom is called under the pool allocation lock. Playback and
 // plugin-file admissions use the same order when pressure requires eviction.
 func (c *Cache) MakeFileRoom(accounted, unwritten, additional int64, candidates FileCandidates) error {
-	return c.makeRoom(accounted, unwritten, additional, candidates, false)
+	return c.makeRoom(accounted, unwritten, additional, candidates, roomPolicy{admission: true})
 }
 
-func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates FileCandidates, watermarked bool) error {
+// MakeStagingRoom charges a temporary file only against physical headroom.
+// The verified file's final pool charge is decided separately at publication.
+func (c *Cache) MakeStagingRoom(accounted, unwritten, additional int64, candidates FileCandidates) error {
+	return c.makeRoom(accounted, unwritten, additional, candidates, roomPolicy{staging: true, admission: true})
+}
+
+type roomPolicy struct {
+	watermarked bool
+	staging     bool
+	admission   bool
+}
+
+func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates FileCandidates, policy roomPolicy) error {
 	if accounted < 0 || unwritten < 0 || additional < 0 || unwritten > accounted {
 		return errors.New("invalid media allocation")
 	}
@@ -99,16 +114,8 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	if additional > cap {
 		return ErrTooLarge
 	}
-	if c.shared == nil && !c.indexed.Load() {
-		// Maintenance runs again when the background index completes. A
-		// writer must know about retained segments before spending its bytes.
-		if additional == 0 {
-			return nil
-		}
-		if err := c.indexDisk(context.Background()); err != nil {
-			return err
-		}
-	}
+	// Before accounting completes, use discovered bytes and in-flight
+	// reservations. The same volume floor applies throughout startup.
 	used, pending, err := c.segmentAllocation()
 	if err != nil {
 		return err
@@ -117,8 +124,11 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	if err != nil {
 		return err
 	}
-	shortage := max(total-cap, 0)
-	if watermarked && cap > 0 && used >= highWatermark(cap) {
+	shortage := int64(0)
+	if !policy.staging {
+		shortage = max(total-cap, 0)
+	}
+	if policy.watermarked && cap > 0 && used >= highWatermark(cap) {
 		shortage = max(shortage, total-lowWatermark(cap))
 	}
 	diskShort, err := c.volumeShortfall(used, unwritten, pending, additional)
@@ -141,7 +151,7 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	// only if the older eligible segments did not meet the shortfall.
 	for _, file := range files {
 		if used > 0 {
-			reclaimed, err := c.evictSegmentsBefore(shortage, file.LastUsed)
+			reclaimed, err := c.evictSegmentsBefore(shortage, file.LastUsed, policy.admission)
 			if err != nil {
 				return err
 			}
@@ -161,7 +171,7 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 		}
 	}
 	if used > 0 {
-		reclaimed, err := c.evictSegmentsBefore(shortage, time.Time{})
+		reclaimed, err := c.evictSegmentsBefore(shortage, time.Time{}, policy.admission)
 		if err != nil {
 			return err
 		}
@@ -178,13 +188,23 @@ func (c *Cache) publishFileUsage(retained int64) func() {
 	return func() { c.poolUsage.CompareAndSwap(&retained, nil) }
 }
 
-func (c *Cache) evictSegmentsBefore(need int64, cutoff time.Time) (int64, error) {
+func (c *Cache) evictSegmentsBefore(need int64, cutoff time.Time, admission bool) (int64, error) {
 	if c.shared == nil {
+		if admission {
+			// A local sweep or release removal may be doing disk IO.
+			// Leave the allocation lock available to other writers.
+			if !c.evictMu.TryLock() {
+				return 0, ErrPoolFull
+			}
+		} else {
+			c.evictMu.Lock()
+		}
+		defer c.evictMu.Unlock()
 		return c.evictLocalTarget(false, need, cutoff)
 	}
 	var freed int64
 	for freed < need {
-		more, n, err := c.shared.evictTarget("", false, false, need-freed, cutoff)
+		more, n, err := c.shared.evictTarget("", false, false, need-freed, cutoff, false)
 		freed += n
 		if err != nil || !more {
 			return freed, err

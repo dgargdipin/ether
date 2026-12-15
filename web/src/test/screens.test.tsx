@@ -86,7 +86,7 @@ describe("Overview", () => {
     expect(screen.getByText("Plays · 30 days")).toBeInTheDocument();
     expect(await screen.findByText("Best rows")).toBeInTheDocument();
     // The header health indicator summarises everything.
-    expect(screen.getByRole("button", { name: /Server health/ })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Server health/ })).toBeInTheDocument();
   });
 
   it("shows ranked and low-sample Best rows and renders Activity table with a sticky header", async () => {
@@ -272,17 +272,23 @@ describe("Updates settings", () => {
     expect(await screen.findByText(/Release notes open in Ether/)).toBeInTheDocument();
   });
 
-  it("keeps the channel up front and tucks the feed and wait behind more options", async () => {
+  it("keeps the channel up front and tucks the feed behind more options", async () => {
     renderApp("/maintenance/updates");
     expect(await screen.findByLabelText("Check for updates", {}, WAIT)).toBeInTheDocument();
-    expect(screen.getByLabelText("Channel")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Channel" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Beta" }));
+    expect(
+      screen.getByText("Beta updates can install at any time, once nobody is watching."),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText(/Version .* — Waiting until nobody is watching/)).toBeVisible();
     expect(screen.getByLabelText("Install updates automatically")).toBeInTheDocument();
     expect(screen.queryByLabelText("Update feed")).toBeNull();
     expect(screen.queryByLabelText("Wait for playback to finish")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "More options: Release channel" }));
     expect(screen.queryByLabelText("Maintenance window starts")).toBeNull();
     expect(screen.getByLabelText("Update feed")).toHaveValue("");
-    expect(screen.getByLabelText("Wait for playback to finish")).toHaveValue(null); // an empty duration amount
+    expect(screen.queryByLabelText("Wait for playback to finish")).toBeNull();
   });
 
   it("shows the shared window, saves new hours and lists scheduled tasks", async () => {
@@ -291,7 +297,7 @@ describe("Updates settings", () => {
       "03:00",
     );
     expect(screen.getByLabelText("Maintenance window ends")).toHaveValue("06:00");
-    expect(await screen.findByText("Check and optimize database")).toBeVisible();
+    expect(await screen.findByText("Clean up cached media")).toBeVisible();
     fireEvent.change(screen.getByLabelText("Maintenance window starts"), {
       target: { value: "23:00" },
     });
@@ -313,7 +319,7 @@ describe("Updates settings", () => {
         const original = server.fetch;
         server.fetch = async (input, init) => {
           const response = await original(input, init);
-          if (String(input).endsWith("/maintenance/database")) {
+          if (String(input).endsWith("/maintenance/media-cache")) {
             return Response.json({ confirmationRequired: true });
           }
           return response;
@@ -326,7 +332,7 @@ describe("Updates settings", () => {
       const buttons = await screen.findAllByRole("button", { name: "Run now" });
       fireEvent.click(buttons[1]!);
       await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
-      expect(calls(fake, "POST", "/maintenance/database")).toHaveLength(1);
+      expect(calls(fake, "POST", "/maintenance/media-cache")).toHaveLength(1);
     } finally {
       confirm.mockRestore();
     }

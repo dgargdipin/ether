@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plexguid"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // buildExtras wires the trailers/extras service. On by default whenever a
@@ -38,6 +39,15 @@ func (a *App) buildExtras() {
 		HTTP:     a.opts.plextvHTTP,
 		Token:    plexToken,
 		ClientID: clientID,
+		CachedGUID: func(ctx context.Context, key core.RatingKey) string {
+			a.plexMetaMu.Lock()
+			pg := a.plexGUID
+			a.plexMetaMu.Unlock()
+			if pg == nil {
+				return ""
+			}
+			return pg.PeekCached(ctx, key)
+		},
 		ResolveGUID: func(ctx context.Context, key core.RatingKey) (string, error) {
 			if plexToken() == "" {
 				return "", nil
@@ -64,11 +74,25 @@ func (a *App) buildExtras() {
 	a.extras = extras.New(extras.Options{
 		OperatorPolicy: a.cfg.OperatorPolicy(),
 		DB:             a.db,
+		ThemeShow: func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+			if a.catalog == nil {
+				return nil, core.ErrNotFound
+			}
+			return a.catalog.CachedTitle(ctx, key)
+		},
 		ThemeFFmpeg: func() string {
 			if a.transcoder != nil {
 				return a.transcoder.FFmpegPath()
 			}
 			return ""
+		},
+		TrailerTools: func() (string, string) {
+			if a.transcoder != nil {
+				return a.transcoder.FFmpegPath(), a.transcoder.FFprobePath()
+			}
+			cfg := a.cfg.Read().Transcode
+			ffmpeg, ffprobe, _ := transcode.FindMediaTools(cfg.FFmpegPath, cfg.FFprobePath)
+			return ffmpeg, ffprobe
 		},
 		Videos:     a.tmdb,
 		Discover:   discover,

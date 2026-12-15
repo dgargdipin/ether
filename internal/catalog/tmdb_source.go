@@ -12,6 +12,30 @@ import (
 
 type tmdbSource struct{ catalog *Catalog }
 
+type metadataGroupMappingLoader func(context.Context, int64, string) (*tmdb.GroupMapping, error)
+
+// SetMetadataEpisodeGroupMapping shares the episode-order service's validated group mapping.
+func (c *Catalog) SetMetadataEpisodeGroupMapping(load func(context.Context, int64, string) (*tmdb.GroupMapping, error)) {
+	if load == nil {
+		c.episodeGroupMappingLoader.Store(nil)
+		return
+	}
+	fn := metadataGroupMappingLoader(load)
+	c.episodeGroupMappingLoader.Store(&fn)
+}
+
+func (s tmdbSource) groupMapping(ctx context.Context, id int64, kind string) (*tmdb.GroupMapping, error) {
+	group := strings.TrimPrefix(kind, "group:")
+	if load := s.catalog.episodeGroupMappingLoader.Load(); load != nil {
+		return (*load)(ctx, id, group)
+	}
+	raw, err := s.catalog.metadataEpisodeGroup(ctx, id, group)
+	if err != nil {
+		return nil, err
+	}
+	return tmdb.NormalizeEpisodeGroup(raw)
+}
+
 func NewTMDBSource(c *Catalog) core.MetadataSource { return tmdbSource{c} }
 func (s tmdbSource) ID() core.MetadataSourceID     { return core.MetadataTMDB }
 func (s tmdbSource) Capabilities() core.MetadataCaps {
@@ -160,15 +184,14 @@ func (s tmdbSource) Seasons(ctx context.Context, ref core.ProviderRef, order cor
 		return nil, err
 	}
 	if strings.HasPrefix(order.Kind, "group:") {
-		g, err := s.catalog.metadataEpisodeGroup(ctx, id, strings.TrimPrefix(order.Kind, "group:"))
+		g, err := s.groupMapping(ctx, id, order.Kind)
 		if err != nil {
 			return nil, err
 		}
-		offset := tmdb.GroupSeasonOffset(g)
-		out := make([]core.SeasonSummary, 0, len(g.Groups))
-		for _, sub := range g.Groups {
-			summary := core.SeasonSummary{Ref: core.ProviderRef{Source: s.ID(), ID: sub.ID, Type: core.TypeSeason}, Season: sub.Order + offset, Title: sub.Name, EpisodeCount: len(sub.Episodes)}
-			for _, e := range sub.Episodes {
+		var out []core.SeasonSummary
+		for sub := range g.Seasons() {
+			summary := core.SeasonSummary{Ref: core.ProviderRef{Source: s.ID(), ID: sub.ID, Type: core.TypeSeason}, Season: sub.Number, Title: sub.Name, EpisodeCount: sub.EpisodeCount()}
+			for e := range sub.Episodes() {
 				if e.AirDate != "" && (summary.AirDate == "" || e.AirDate < summary.AirDate) {
 					summary.AirDate = e.AirDate
 				}
@@ -213,27 +236,24 @@ func (s tmdbSource) Episodes(ctx context.Context, ref core.ProviderRef, order co
 		return nil, err
 	}
 	if strings.HasPrefix(order.Kind, "group:") {
-		g, err := s.catalog.metadataEpisodeGroup(ctx, id, strings.TrimPrefix(order.Kind, "group:"))
+		g, err := s.groupMapping(ctx, id, order.Kind)
 		if err != nil {
 			return nil, err
 		}
-		offset := tmdb.GroupSeasonOffset(g)
-		for _, sub := range g.Groups {
-			if sub.Order+offset != season {
-				continue
-			}
-			out := make([]core.EpisodeDetail, 0, len(sub.Episodes))
-			for _, e := range sub.Episodes {
-				row := tmdbEpisode(e.Episode)
-				row.Season, row.Episode = season, e.Order+1
-				if g.Type == 2 && season > 0 {
-					row.Absolute = row.Episode
-				}
-				out = append(out, row)
-			}
-			return out, nil
+		sub, ok := g.Season(season)
+		if !ok {
+			return nil, core.ErrNotFound
 		}
-		return nil, core.ErrNotFound
+		out := make([]core.EpisodeDetail, 0, sub.EpisodeCount())
+		for ep := range sub.Episodes() {
+			out = append(out, core.EpisodeDetail{
+				Ref: tmdbRefFor(ep.ID, core.TypeEpisode), IDs: core.IDs{TMDB: ep.ID},
+				Season: ep.Number.Season, Episode: ep.Number.Episode, Aired: &ep.Aired,
+				Absolute: ep.Absolute, AirDate: ep.AirDate, Title: ep.Name, Summary: ep.Overview,
+				StillPath: ep.StillPath, RuntimeMinutes: ep.RuntimeMinutes,
+			})
+		}
+		return out, nil
 	}
 	if order.Kind != core.OrderAired {
 		return nil, core.ErrUnsupported

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -389,41 +390,63 @@ func (f *staleRegionFetcher) BodyPart(ctx context.Context, id string, groups []s
 // the chunks still in flight ahead of the old one: they are canceled, and the
 // new position is filled while the old position's articles would still hang.
 func TestPlaybackReadAheadSeekCancelsChunksOfTheOldPosition(t *testing.T) {
-	const (
-		part = 1 << 20
-		size = 160 << 20
-		seek = 100 << 20
-	)
-	f := &staleRegionFetcher{fakeFetcher: newFakeFetcher(), stall: map[string]bool{}}
-	for n := 1; n <= seek/part; n++ {
-		f.stall[postID("seek.mkv", n)] = true
-	}
-	doc := post(t, f.fakeFetcher, part, postFile{name: "seek.mkv", data: mkvBytes(37, size)})
-	cache := openCache(t, 4<<30)
-	e := newTestEngine(t, f, cache, Options{
-		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
-		// 1 MiB per minute of media: 40 minutes ahead is 40 MiB.
-		PlaybackReadAhead: 40 * time.Minute,
-		// Raised parallelism: the rolling window.
-		ReadAheadParallel: 16, PrefetchParallel: 8,
-	})
-	src := openSource(t, e, "seek", doc).(*source)
-	src.SetPlaybackDuration(160 * time.Minute)
-	playRead(t, src, 2<<20)
-	waitFor(t, "the old position's buffer fill to hang", func() bool { return f.stalled.Load() >= 4 })
-
-	// Seek and play on: the new reader becomes the buffer fill's target.
-	buf := make([]byte, playPart)
-	for off := int64(seek); off < seek+2<<20; off += int64(len(buf)) {
-		if _, err := src.ReadAt(buf, off); err != nil {
-			t.Fatalf("read at %d: %v", off, err)
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			part = 1 << 20
+			size = 160 << 20
+			seek = 100 << 20
+		)
+		f := &staleRegionFetcher{fakeFetcher: newFakeFetcher(), stall: map[string]bool{}}
+		for n := 1; n <= seek/part; n++ {
+			f.stall[postID("seek.mkv", n)] = true
 		}
-	}
-	waitFor(t, "the new position's buffer fill", func() bool { return onDisk(src, cache, seek+8<<20, 16<<20) })
-	waitFor(t, "the old position's chunks to be canceled", func() bool { return f.stalled.Load() == 0 })
-	if f.canceled.Load() == 0 {
-		t.Fatal("no chunk of the old position was canceled")
-	}
+		doc := post(t, f.fakeFetcher, part, postFile{name: "seek.mkv", data: mkvBytes(37, size)})
+		cache := &memSegmentCache{}
+		e := newTestEngine(t, f, cache, Options{
+			HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+			// 1 MiB per minute of media: 40 minutes ahead is 40 MiB.
+			PlaybackReadAhead: 40 * time.Minute,
+			ReadAheadParallel: 16, PrefetchParallel: 8,
+		})
+		src := openSource(t, e, "seek", doc).(*source)
+		src.SetPlaybackDuration(160 * time.Minute)
+		playRead(t, src, 2<<20)
+		synctest.Wait()
+		stalled := f.stalled.Load()
+		if stalled < 4 {
+			t.Fatalf("old position stalled %d background articles, want at least 4", stalled)
+		}
+
+		// Give the new reader a distinct timestamp on the fake clock.
+		time.Sleep(time.Nanosecond)
+		buf := make([]byte, playPart)
+		for off := int64(seek); off < seek+2<<20; off += int64(len(buf)) {
+			if _, err := src.ReadAt(buf, off); err != nil {
+				t.Fatalf("read at %d: %v", off, err)
+			}
+		}
+
+		// Advance the fake clock past the stalled run's replan tick, then
+		// wait for all runnable work, including cache writes, to settle.
+		time.Sleep(playReplan)
+		synctest.Wait()
+
+		if got := f.stalled.Load(); got != 0 {
+			t.Fatalf("%d articles still stalled at the old position after seeking", got)
+		}
+		if got := f.canceled.Load(); got < stalled {
+			t.Fatalf("canceled %d old articles, want at least %d", got, stalled)
+		}
+		for _, pc := range src.plan.fetchPieces(seek+8<<20, 16<<20) {
+			pf := src.plan.vols[pc.vol]
+			for _, i := range pf.slotsFor(pc.off, pc.n) {
+				slot := pf.cacheSlot(i)
+				if _, ok := cache.Get(src.releaseID, slot); !ok {
+					t.Fatalf("new position's buffer fill did not cache segment %d", slot)
+				}
+			}
+		}
+	})
 }
 
 // With the parallelism left at its defaults the fill keeps fetching in
@@ -713,6 +736,10 @@ type heldCache struct {
 }
 
 func (c *heldCache) Put(releaseID string, segment int, data []byte) error {
+	return c.PutParts(releaseID, segment, nil, data)
+}
+
+func (c *heldCache) PutParts(releaseID string, segment int, head, data []byte) error {
 	if c.hold(segment) {
 		n := c.held.Add(1)
 		for m := c.maxHeld.Load(); n > m && !c.maxHeld.CompareAndSwap(m, n); m = c.maxHeld.Load() {
@@ -720,7 +747,7 @@ func (c *heldCache) Put(releaseID string, segment int, data []byte) error {
 		<-c.release
 		c.held.Add(-1)
 	}
-	return c.Cache.Put(releaseID, segment, data)
+	return c.Cache.PutParts(releaseID, segment, head, data)
 }
 
 // A seek cancels the old position's article fetches, but not a cache write

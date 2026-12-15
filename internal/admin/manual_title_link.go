@@ -49,7 +49,7 @@ func (h *Handler) handleManualTitleLink(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	draft, artwork := readTitleLink(doc, pageURL)
-	client := llm.NewClient(llm.ClientOptions{Config: h.deps.Config.Get().LLM})
+	client := llm.NewClient(llm.ClientOptions{Config: h.deps.Config.Get().LLM, Health: h.deps.LLMHealth})
 	status := "unconfigured"
 	if client.Enabled() {
 		status = "unavailable"

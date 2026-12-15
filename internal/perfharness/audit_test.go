@@ -36,15 +36,15 @@ func TestExplainFlagsScans(t *testing.T) {
 		if err := db.QueryRowContext(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil || version < 160000 {
 			t.Skip("EXPLAIN (GENERIC_PLAN) needs PostgreSQL 16")
 		}
-		plan, issues := explainPostgres(ctx, db, q, map[string]int64{"audit_t": 10000})
-		if len(plan) == 0 || strings.HasPrefix(plan[0], "explain failed") || !strings.Contains(strings.Join(issues, ";"), "sequential scan of audit_t") {
-			t.Fatalf("plan %v issues %v", plan, issues)
+		result := explainPostgres(ctx, db, q, map[string]int64{"audit_t": 10000})
+		if len(result.Plan) == 0 || result.Err != nil || !strings.Contains(strings.Join(result.Issues, ";"), "sequential scan of audit_t") {
+			t.Fatalf("analysis %+v", result)
 		}
 		return
 	}
-	plan, issues := explain(ctx, db, q, map[string]int64{"audit_t": 10000}, nil)
-	joined := strings.Join(issues, ";")
+	result := explain(ctx, db, q, map[string]int64{"audit_t": 10000}, nil)
+	joined := strings.Join(result.Issues, ";")
 	if !strings.Contains(joined, "full table scan of audit_t") || !strings.Contains(joined, "temp b-tree for order by") {
-		t.Fatalf("plan %v issues %v", plan, issues)
+		t.Fatalf("analysis %+v", result)
 	}
 }

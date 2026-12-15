@@ -90,8 +90,6 @@ func (m *Manager) InstallAddon(ctx context.Context, in AddonInstall) (Record, er
 	if err != nil {
 		return Record{}, err
 	}
-	mgr.closeRuntime(id)
-	mgr.syncDescriptors(ctx, saved)
 	mgr.broadcast(ctx)
 	return saved, nil
 }

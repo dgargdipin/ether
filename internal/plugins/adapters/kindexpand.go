@@ -2,9 +2,8 @@ package adapters
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,22 +18,11 @@ import (
 )
 
 const (
-	MaxKindExpandPages           = 20
-	MaxKindExpandItems           = 2000
-	containerExpandFacet         = "__container__"
-	maxContainerHydratePerPlugin = 4
-	containerHydrateBGTimeout    = 2 * time.Minute
+	MaxKindExpandPages        = 20
+	MaxKindExpandItems        = 2000
+	containerExpandFacet      = "__container__"
+	containerHydrateBGTimeout = 2 * time.Minute
 )
-
-// containerHydrateWait bounds how long opening an unhydrated (or stale)
-// container waits for its first page of children before returning stored rows
-// while pagination continues in the background.
-var containerHydrateWait = 1800 * time.Millisecond
-
-type containerHydrateCall struct {
-	firstPage chan struct{}
-	startedAt time.Time
-}
 
 // expansionErrorCooldown suppresses immediately re-launching a facet or
 // container expansion after a failed attempt, so repeated opens of a failing
@@ -49,9 +37,7 @@ type expandWaitState struct {
 // firstOpenWait bounds how long the first page of a studio or performer
 // waits for its fill's first page: the plugin returns the newest titles first,
 // so once that page is stored the first screen is already right, and the rest
-// of the catalogue keeps filling in behind the viewer's scroll. Matches
-// containerHydrateWait so cold person/facet opens stay responsive (~1.8s)
-// while background expansion completes.
+// of the catalogue keeps filling in behind the viewer's scroll.
 var firstOpenWait = 1800 * time.Millisecond
 
 var (
@@ -71,7 +57,7 @@ type expandTarget struct {
 
 // MaybeExpand checks whether viewer browse query q opens a single declared
 // expandable facet bucket or a plugin person's credits on lib. When no fresh
-// expansion exists within ttlHours it launches one via Manager.StartExpandJob.
+// expansion exists within ttlHours it launches one in the viewer expansion pool.
 // The first page of the slice then waits (at most firstOpenWait) for the
 // fill's first stored page, so the first open shows the newest titles. It
 // reports whether it gave up before that page arrived; later pages never wait.
@@ -178,6 +164,7 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 		errCooldown = ttl
 	}
 	var waits []*expandWaitState
+	capacityPending := false
 	now := c.items.Now()
 	routePath := "/ether/v1/kinds/" + rec.KindKey + "/expand"
 	anyRunning := false
@@ -185,8 +172,9 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 
 	for _, t := range targets {
 		dedupKey := rec.KindKey + "\x00" + t.facet + "\x00" + t.valueKey
+		exp, ok, err := c.items.GetFacetExpansion(ctx, rec.PluginID, rec.KindKey, t.facet, t.valueKey)
 		expandLaunchMu.Lock()
-		if c.mgr.IsExpandJobRunning(rec.PluginID, dedupKey) {
+		if c.mgr.JoinExpandJob(rec.PluginID, dedupKey, true) {
 			if v, ok := expandReady.Load(dedupKey); ok {
 				ws := v.(*expandWaitState)
 				if firstOpenWait > 0 && time.Since(ws.startedAt) < firstOpenWait {
@@ -201,8 +189,7 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 			anyRunning = true
 			continue
 		}
-		exp, ok, err := c.items.GetFacetExpansion(ctx, rec.PluginID, rec.KindKey, t.facet, t.valueKey)
-		if err == nil && ok && (exp.IsFresh(now, ttl) || exp.IsInErrorCooldown(now, errCooldown)) {
+		if ctx.Err() != nil || (err == nil && ok && (exp.IsFresh(now, ttl) || exp.IsInErrorCooldown(now, errCooldown))) {
 			expandLaunchMu.Unlock()
 			continue
 		}
@@ -210,14 +197,16 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 		firstPage := make(chan struct{})
 		var firstOnce sync.Once
 		signal := func() { firstOnce.Do(func() { close(firstPage) }) }
+		ws := &expandWaitState{firstPage: firstPage, startedAt: time.Now()}
 		target := t
-		started, startErr := c.mgr.StartExpandJob(rec.PluginID, routePath, dedupKey, func(jobCtx context.Context, run *plugins.ExpandJobRunner) error {
-			defer func() {
-				expandReady.Delete(dedupKey)
-				signal()
-			}()
+		started, startErr := c.mgr.StartExpandJobPriority(rec.PluginID, routePath, dedupKey, true, func(jobCtx context.Context, run *plugins.ExpandJobRunner) error {
+			defer signal()
 			<-ready
 			return c.runFacetExpansion(jobCtx, run, rec, lib.ID, routePath, target, signal)
+		}, func() {
+			<-ready
+			expandReady.CompareAndDelete(dedupKey, ws)
+			signal()
 		})
 		if startErr == nil && !started {
 			close(ready)
@@ -229,13 +218,10 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 		if startErr != nil {
 			close(ready)
 			expandLaunchMu.Unlock()
+			capacityPending = capacityPending || errors.Is(startErr, core.ErrJobsBusy)
 			c.log.Debug("facet expansion deferred", "plugin", rec.PluginID, "kind", rec.KindKey, "facet", t.facet, "err", startErr)
 			continue
 		}
-		markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = c.items.MarkFacetExpansionRunning(markCtx, rec.PluginID, rec.KindKey, lib.ID, t.facet, t.valueKey)
-		cancel()
-		ws := &expandWaitState{firstPage: firstPage, startedAt: time.Now()}
 		expandReady.Store(dedupKey, ws)
 		waits = append(waits, ws)
 		close(ready)
@@ -244,7 +230,7 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 	}
 
 	if !anyRunning {
-		return false
+		return capacityPending
 	}
 	// The first page waits at most once per running fill (remaining time from
 	// startedAt up to firstOpenWait) for the first stored page; callers arriving
@@ -279,166 +265,25 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 			return true
 		}
 	}
-	return hasExpiredInflight
+	return hasExpiredInflight || capacityPending
 }
 
-func (c *KindCatalog) runFacetExpansion(jobCtx context.Context, run *plugins.ExpandJobRunner, rec pluginitems.KindRecord, libID core.LibraryID, routePath string, target expandTarget, firstPage func()) error {
-	var (
-		pages              int
-		callTime, saveTime time.Duration
-		began              = time.Now()
-	)
-	finish := func(state string, added int, errMsg string) {
-		c.log.Info("facet expansion finished", "plugin", rec.PluginID, "kind", rec.KindKey, "facet", target.facet,
-			"state", state, "pages", pages, "added", added, "took", time.Since(began), "plugin_time", callTime, "save_time", saveTime, "err", errMsg)
-		finCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = c.items.FinishFacetExpansion(finCtx, rec.PluginID, rec.KindKey, libID, target.facet, target.valueKey, state, added, errMsg)
-		c.items.BumpGeneration()
-	}
-
+func (c *KindCatalog) runFacetExpansion(ctx context.Context, run *plugins.ExpandJobRunner, rec pluginitems.KindRecord, libID core.LibraryID, routePath string, target expandTarget, firstPage func()) error {
 	rootLevel := "item"
 	if len(rec.Decl.Levels) > 0 {
 		rootLevel = rec.Decl.Levels[0].Key
 	}
-
-	upsertSlice := func(items []core.KindItem) (accepted int, added int, err error) {
-		normalized := make([]core.KindItem, len(items))
-		copy(normalized, items)
+	prepare := func(_ int, items []core.KindItem) ([]core.KindItem, error) {
+		normalized := slices.Clone(items)
 		for i := range normalized {
 			if normalized[i].Level == "" && normalized[i].ParentID == "" {
 				normalized[i].Level = rootLevel
 			}
 		}
-		for start := 0; start < len(normalized); start += pluginitems.MaxUpsertBatch {
-			end := min(start+pluginitems.MaxUpsertBatch, len(normalized))
-			acc, add, uErr := c.items.UpsertPinnedItemsWithAdded(jobCtx, rec.PluginID, rec.KindKey, normalized[start:end])
-			if uErr != nil {
-				return accepted, added, uErr
-			}
-			accepted += acc
-			added += add
-		}
-		return accepted, added, nil
+		return normalized, nil
 	}
-
-	var (
-		cursor        string
-		totalAccepted int
-		totalAdded    int
-		seenCursor    = make(map[string]bool)
-	)
-
-	for pageIdx := 0; pageIdx < MaxKindExpandPages && totalAccepted < MaxKindExpandItems; pageIdx++ {
-		req := target.req
-		req.Cursor = cursor
-		body, err := json.Marshal(req)
-		if err != nil {
-			finish(pluginitems.ExpansionStateError, totalAdded, err.Error())
-			return err
-		}
-
-		callStart := time.Now()
-		resp, err := run.Call(plugins.WithBackgroundCall(jobCtx), plugins.Request{
-			PluginID: rec.PluginID,
-			Method:   http.MethodPost,
-			Path:     routePath,
-			Headers:  map[string]string{"content-type": "application/json"},
-			Body:     body,
-		})
-		callTime += time.Since(callStart)
-		pages++
-		if err != nil {
-			finish(pluginitems.ExpansionStateError, totalAdded, err.Error())
-			return err
-		}
-		if resp.Status == http.StatusNotFound || resp.Status == http.StatusNotImplemented {
-			finish(pluginitems.ExpansionStateDone, totalAdded, "")
-			return nil
-		}
-		if resp.Status < 200 || resp.Status >= 300 {
-			callErr := fmt.Errorf("expand %s/%s (%s=%s): status %d", rec.PluginID, rec.KindKey, target.facet, target.req.Value, resp.Status)
-			finish(pluginitems.ExpansionStateError, totalAdded, callErr.Error())
-			return callErr
-		}
-
-		var page core.KindExpandResponse
-		if len(resp.Body) > 0 {
-			if err := json.Unmarshal(resp.Body, &page); err != nil {
-				finish(pluginitems.ExpansionStateError, totalAdded, err.Error())
-				return err
-			}
-		}
-
-		if len(page.Items) > 0 {
-			remaining := MaxKindExpandItems - totalAccepted
-			batch := page.Items
-			if len(batch) > remaining {
-				batch = batch[:remaining]
-			}
-			saveStart := time.Now()
-			acc, add, uErr := upsertSlice(batch)
-			saveTime += time.Since(saveStart)
-			if uErr != nil {
-				finish(pluginitems.ExpansionStateError, totalAdded, uErr.Error())
-				return uErr
-			}
-			totalAccepted += acc
-			totalAdded += add
-			c.items.BumpGeneration()
-			firstPage()
-			run.SetProgress(fmt.Sprintf("%s: %s (%d items)", target.facet, target.req.Value, totalAccepted))
-		}
-
-		if jobPath := strings.TrimSpace(page.Job); jobPath != "" {
-			beforeCount, _ := c.items.CountKindItems(jobCtx, rec.PluginID, rec.KindKey)
-			stepAdded := 0
-			contErr := run.RunContinuation(jobCtx, jobPath, body, func(stepBody json.RawMessage) error {
-				var stepItems struct {
-					Items []core.KindItem `json:"items"`
-				}
-				if json.Unmarshal(stepBody, &stepItems) == nil && len(stepItems.Items) > 0 && totalAccepted < MaxKindExpandItems {
-					rem := MaxKindExpandItems - totalAccepted
-					batch := stepItems.Items
-					if len(batch) > rem {
-						batch = batch[:rem]
-					}
-					acc, add, uErr := upsertSlice(batch)
-					if uErr != nil {
-						return uErr
-					}
-					totalAccepted += acc
-					totalAdded += add
-					stepAdded += add
-					c.items.BumpGeneration()
-					firstPage()
-				}
-				return nil
-			})
-			cntCtx, cntCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			afterCount, _ := c.items.CountKindItems(cntCtx, rec.PluginID, rec.KindKey)
-			cntCancel()
-			if hostAdded := afterCount - beforeCount - stepAdded; hostAdded > 0 {
-				totalAdded += hostAdded
-			}
-			if contErr != nil {
-				finish(pluginitems.ExpansionStateError, totalAdded, contErr.Error())
-				return contErr
-			}
-			finish(pluginitems.ExpansionStateDone, totalAdded, "")
-			return nil
-		}
-
-		next := page.EffectiveCursor()
-		if next == "" || len(page.Items) == 0 || seenCursor[next] || totalAccepted >= MaxKindExpandItems {
-			break
-		}
-		seenCursor[next] = true
-		cursor = next
-	}
-
-	finish(pluginitems.ExpansionStateDone, totalAdded, "")
-	return nil
+	return c.runManagedExpansion(ctx, run, rec, libID, routePath, target.facet, target.valueKey, target.req, nil, prepare,
+		func(bool) { firstPage() })
 }
 
 func containerExpandDedupKey(pluginID, kindKey string, itemRef core.ItemRef) string {
@@ -453,7 +298,7 @@ func containerExpandDedupKey(pluginID, kindKey string, itemRef core.ItemRef) str
 // container currently has 0 stored direct children, unless a recent failure
 // recorded on plugin_facet_expansions is still within expansionErrorCooldown.
 // Concurrent opens of the same (plugin, kind, itemRef) share one single-flight
-// expand job via Manager.StartExpandJob. Callers wait at most the remaining
+// expand job via the manager. Callers wait at most the remaining
 // firstOpenWait window from the job's start (clamped by ctx.Deadline()) for
 // page 1 to upsert, while later pages continue in the background through the
 // expand job.
@@ -463,13 +308,6 @@ func containerExpandDedupKey(pluginID, kindKey string, itemRef core.ItemRef) str
 // self-refresh), and timedOut is true when page 1 did not finish within the
 // bounded wait.
 func (c *KindCatalog) maybeExpandContainer(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, container core.KindItem) (bool, bool) {
-	return c.expandContainer(ctx, rec, lib, container, true)
-}
-
-// expandContainer starts (or joins) a container's expansion. A viewer's open
-// (interactive) may use one slot beyond the background pool; when even that
-// is busy the expansion is queued and retried, never dropped.
-func (c *KindCatalog) expandContainer(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, container core.KindItem, interactive bool) (bool, bool) {
 	if c == nil || c.items == nil || c.mgr == nil || core.NoContainerExpand(ctx) {
 		return false, false
 	}
@@ -488,79 +326,62 @@ func (c *KindCatalog) expandContainer(ctx context.Context, rec pluginitems.KindR
 	routePath := "/ether/v1/kinds/" + rec.KindKey + "/expand"
 	dedupKey := containerExpandDedupKey(rec.PluginID, rec.KindKey, container.Ref)
 
-	expandLaunchMu.Lock()
-	if c.mgr.IsExpandJobRunning(rec.PluginID, dedupKey) {
-		var ws *expandWaitState
-		if v, ok := expandReady.Load(dedupKey); ok {
-			ws, _ = v.(*expandWaitState)
-		}
-		expandLaunchMu.Unlock()
-		if interactive && ws != nil {
-			return true, c.waitFirstOpen(ctx, ws)
-		}
-		return true, false
-	}
-	if ctx.Err() != nil {
-		expandLaunchMu.Unlock()
+	if c.containerExpansionCurrent(ctx, rec, lib.ID, container, ttl, errCooldown, false) {
 		return false, false
 	}
-	now := c.items.Now()
-	exp, hasExp, expErr := c.items.GetFacetExpansion(ctx, rec.PluginID, rec.KindKey, containerExpandFacet, container.ID)
-	if expErr == nil && hasExp {
-		if exp.IsInErrorCooldown(now, errCooldown) {
-			expandLaunchMu.Unlock()
-			return false, false
-		}
-		if exp.IsFresh(now, ttl) {
-			hasChildren, _, childErr := c.items.ChildrenFreshness(ctx, lib.ID, container.Ref)
-			if childErr == nil && hasChildren {
-				expandLaunchMu.Unlock()
-				return false, false
-			}
-		}
+
+	started, pending, _ := c.startContainerFill(ctx, rec, dedupKey, routePath, true, func(jobCtx context.Context, run *plugins.ExpandJobRunner, signal func()) error {
+		return c.runContainerExpansion(jobCtx, run, rec, lib.ID, routePath, container, signal)
+	})
+	return started, pending
+}
+
+func (c *KindCatalog) startContainerFill(ctx context.Context, rec pluginitems.KindRecord, dedupKey, routePath string, interactive bool, fill func(context.Context, *plugins.ExpandJobRunner, func()) error) (bool, bool, error) {
+	expandLaunchMu.Lock()
+	if err := ctx.Err(); err != nil {
+		expandLaunchMu.Unlock()
+		return false, interactive, err
+	}
+	if c.mgr.JoinExpandJob(rec.PluginID, dedupKey, interactive) {
+		v, _ := expandReady.Load(dedupKey)
+		ws, _ := v.(*expandWaitState)
+		expandLaunchMu.Unlock()
+		return true, interactive && (ws == nil || c.waitFirstOpen(ctx, ws)), nil
 	}
 
 	ready := make(chan struct{})
 	firstPage := make(chan struct{})
-	var firstOnce sync.Once
-	signal := func() { firstOnce.Do(func() { close(firstPage) }) }
-
-	started, startErr := c.mgr.StartExpandJobPriority(rec.PluginID, routePath, dedupKey, interactive, func(jobCtx context.Context, run *plugins.ExpandJobRunner) error {
-		defer func() {
-			expandReady.Delete(dedupKey)
-			signal()
-		}()
-		<-ready
-		return c.runContainerExpansion(jobCtx, run, rec, lib.ID, routePath, container, signal)
-	}, c.kickDeferredExpansions)
-	if startErr == nil && !started {
-		var ws *expandWaitState
-		if v, ok := expandReady.Load(dedupKey); ok {
-			ws, _ = v.(*expandWaitState)
-		}
-		close(ready)
-		expandLaunchMu.Unlock()
-		if interactive && ws != nil {
-			return true, c.waitFirstOpen(ctx, ws)
-		}
-		return true, false
-	}
-	if startErr != nil {
-		close(ready)
-		expandLaunchMu.Unlock()
-		c.log.Debug("container expansion deferred", "plugin", rec.PluginID, "kind", rec.KindKey, "container", container.ID, "level", container.Level, "err", startErr)
-		c.deferExpansion(dedupKey, rec, lib, container)
-		return false, false
-	}
-	markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = c.items.MarkFacetExpansionRunning(markCtx, rec.PluginID, rec.KindKey, lib.ID, containerExpandFacet, container.ID)
-	cancel()
 	ws := &expandWaitState{firstPage: firstPage, startedAt: time.Now()}
-	expandReady.Store(dedupKey, ws)
+	signal := sync.OnceFunc(func() { close(firstPage) })
+	started, err := c.mgr.StartExpandJobPriority(rec.PluginID, routePath, dedupKey, interactive, func(jobCtx context.Context, run *plugins.ExpandJobRunner) error {
+		defer signal()
+		<-ready
+		return fill(jobCtx, run, signal)
+	}, func() {
+		<-ready
+		expandReady.CompareAndDelete(dedupKey, ws)
+		signal()
+	})
+	if started {
+		expandReady.Store(dedupKey, ws)
+	}
 	close(ready)
 	expandLaunchMu.Unlock()
+	if err != nil || !started {
+		return false, interactive, err
+	}
+	return true, interactive && c.waitFirstOpen(ctx, ws), nil
+}
 
-	return true, interactive && c.waitFirstOpen(ctx, ws)
+// Expansion state is persisted by the admitted job. The viewer's request
+// can join the first page without waiting on SQLite while holding the launch lock.
+func (c *KindCatalog) markExpansionRunning(ctx context.Context, rec pluginitems.KindRecord, libID core.LibraryID, facet, value string) (pluginitems.ExpansionAttempt, error) {
+	if rec.LibraryID != libID {
+		return pluginitems.ExpansionAttempt{}, fmt.Errorf("expansion library %d does not match kind library %d", libID, rec.LibraryID)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return c.items.MarkFacetExpansionRunning(ctx, rec, facet, value)
 }
 
 func (c *KindCatalog) waitFirstOpen(ctx context.Context, ws *expandWaitState) bool {
@@ -714,167 +535,55 @@ func (c *KindCatalog) validateContainerExpandItems(ctx context.Context, rec plug
 	return out, nil
 }
 
-func (c *KindCatalog) runContainerExpansion(jobCtx context.Context, run *plugins.ExpandJobRunner, rec pluginitems.KindRecord, libID core.LibraryID, routePath string, container core.KindItem, firstPage func()) error {
-	var (
-		pages              int
-		callTime, saveTime time.Duration
-		began              = time.Now()
-	)
-	finish := func(state string, added int, errMsg string) {
-		c.log.Info("container expansion finished", "plugin", rec.PluginID, "kind", rec.KindKey, "container", container.ID, "level", container.Level,
-			"state", state, "pages", pages, "added", added, "took", time.Since(began), "plugin_time", callTime, "save_time", saveTime, "err", errMsg)
-		finCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = c.items.FinishFacetExpansion(finCtx, rec.PluginID, rec.KindKey, libID, containerExpandFacet, container.ID, state, added, errMsg)
-		c.items.BumpGeneration()
+func (c *KindCatalog) runContainerExpansion(ctx context.Context, run *plugins.ExpandJobRunner, rec pluginitems.KindRecord, libID core.LibraryID, routePath string, container core.KindItem, firstPage func()) error {
+	knownAncestors := map[string]string{container.ID: container.Level}
+	prepare := func(_ int, items []core.KindItem) ([]core.KindItem, error) {
+		return c.validateContainerExpandItems(ctx, rec, container, knownAncestors, items)
 	}
-
-	knownAncestors := map[string]string{
-		container.ID: container.Level,
-	}
-
-	upsertSlice := func(items []core.KindItem) (accepted int, added int, err error) {
-		validated, err := c.validateContainerExpandItems(jobCtx, rec, container, knownAncestors, items)
-		if err != nil {
-			return 0, 0, err
-		}
-		for start := 0; start < len(validated); start += pluginitems.MaxUpsertBatch {
-			end := min(start+pluginitems.MaxUpsertBatch, len(validated))
-			acc, add, uErr := c.items.UpsertPinnedItemsWithAdded(jobCtx, rec.PluginID, rec.KindKey, validated[start:end])
-			if uErr != nil {
-				return accepted, added, uErr
-			}
-			accepted += acc
-			added += add
-		}
-		return accepted, added, nil
-	}
-
-	var (
-		cursor        string
-		totalAccepted int
-		totalAdded    int
-		seenCursor    = make(map[string]bool)
-	)
-
-	for pageIdx := 0; pageIdx < MaxKindExpandPages && totalAccepted < MaxKindExpandItems; pageIdx++ {
-		req := core.KindExpandRequest{
-			ParentID: container.ID,
-			Level:    container.Level,
-			Cursor:   cursor,
-		}
-		body, err := json.Marshal(req)
-		if err != nil {
-			finish(pluginitems.ExpansionStateError, totalAdded, err.Error())
-			return err
-		}
-
-		callStart := time.Now()
-		resp, err := run.Call(plugins.WithBackgroundCall(jobCtx), plugins.Request{
-			PluginID: rec.PluginID,
-			Method:   http.MethodPost,
-			Path:     routePath,
-			Headers:  map[string]string{"content-type": "application/json"},
-			Body:     body,
-		})
-		callTime += time.Since(callStart)
-		pages++
-		if err != nil {
-			finish(pluginitems.ExpansionStateError, totalAdded, err.Error())
-			return err
-		}
-		if resp.Status == http.StatusNotFound || resp.Status == http.StatusNotImplemented {
-			finish(pluginitems.ExpansionStateDone, totalAdded, "")
-			return nil
-		}
-		if resp.Status < 200 || resp.Status >= 300 {
-			callErr := fmt.Errorf("expand %s/%s (%s=%s): status %d", rec.PluginID, rec.KindKey, container.Level, container.ID, resp.Status)
-			finish(pluginitems.ExpansionStateError, totalAdded, callErr.Error())
-			return callErr
-		}
-
-		var page core.KindExpandResponse
-		if len(resp.Body) > 0 {
-			if err := json.Unmarshal(resp.Body, &page); err != nil {
-				finish(pluginitems.ExpansionStateError, totalAdded, err.Error())
-				return err
-			}
-		}
-
-		jobPath := strings.TrimSpace(page.Job)
-		next := page.EffectiveCursor()
-		hasMore := jobPath != "" || (next != "" && len(page.Items) > 0 && !seenCursor[next] && totalAccepted+len(page.Items) < MaxKindExpandItems)
-
-		if len(page.Items) > 0 {
-			remaining := MaxKindExpandItems - totalAccepted
-			batch := page.Items
-			if len(batch) > remaining {
-				batch = batch[:remaining]
-			}
-			saveStart := time.Now()
-			acc, add, uErr := upsertSlice(batch)
-			saveTime += time.Since(saveStart)
-			if uErr != nil {
-				finish(pluginitems.ExpansionStateError, totalAdded, uErr.Error())
-				return uErr
-			}
-			totalAccepted += acc
-			totalAdded += add
-			c.items.BumpGeneration()
-			run.SetProgress(fmt.Sprintf("%s: %s (%d items)", container.Level, container.ID, totalAccepted))
-			if hasMore {
+	req := core.KindExpandRequest{ParentID: container.ID, Level: container.Level}
+	return c.runManagedExpansion(ctx, run, rec, libID, routePath, containerExpandFacet, container.ID, req, &container, prepare,
+		func(more bool) {
+			if more {
 				firstPage()
 			}
-		}
+		})
+}
 
-		if jobPath != "" {
-			beforeCount, _ := c.items.CountKindItems(jobCtx, rec.PluginID, rec.KindKey)
-			stepAdded := 0
-			contErr := run.RunContinuation(jobCtx, jobPath, body, func(stepBody json.RawMessage) error {
-				var stepItems struct {
-					Items []core.KindItem `json:"items"`
-				}
-				if json.Unmarshal(stepBody, &stepItems) == nil && len(stepItems.Items) > 0 && totalAccepted < MaxKindExpandItems {
-					rem := MaxKindExpandItems - totalAccepted
-					batch := stepItems.Items
-					if len(batch) > rem {
-						batch = batch[:rem]
-					}
-					acc, add, uErr := upsertSlice(batch)
-					if uErr != nil {
-						return uErr
-					}
-					totalAccepted += acc
-					totalAdded += add
-					stepAdded += add
-					c.items.BumpGeneration()
-					firstPage()
-				}
-				return nil
-			})
-			cntCtx, cntCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			afterCount, _ := c.items.CountKindItems(cntCtx, rec.PluginID, rec.KindKey)
-			cntCancel()
-			if hostAdded := afterCount - beforeCount - stepAdded; hostAdded > 0 {
-				totalAdded += hostAdded
-			}
-			if contErr != nil {
-				finish(pluginitems.ExpansionStateError, totalAdded, contErr.Error())
-				return contErr
-			}
-			finish(pluginitems.ExpansionStateDone, totalAdded, "")
-			return nil
-		}
-
-		if next == "" || len(page.Items) == 0 || seenCursor[next] || totalAccepted >= MaxKindExpandItems {
-			break
-		}
-		seenCursor[next] = true
-		cursor = next
+// containerExpansionCurrent checks failure cooldown separately from child
+// completeness. The parent tally has one row per child level, so checking
+// declared counts stays bounded even for very large containers.
+func (c *KindCatalog) containerExpansionCurrent(ctx context.Context, rec pluginitems.KindRecord, libID core.LibraryID,
+	parent core.KindItem, ttl, cooldown time.Duration, allowStored bool,
+) bool {
+	now := c.items.Now()
+	exp, hasExp, err := c.items.GetFacetExpansion(ctx, rec.PluginID, rec.KindKey, containerExpandFacet, parent.ID)
+	if err != nil {
+		return false
 	}
-
-	finish(pluginitems.ExpansionStateDone, totalAdded, "")
-	return nil
+	if hasExp && exp.IsInErrorCooldown(now, cooldown) {
+		return true
+	}
+	if (hasExp && !exp.IsFresh(now, ttl)) || (!hasExp && !allowStored) {
+		return false
+	}
+	counts, err := c.items.ParentCountsMany(ctx, libID, []core.ItemRef{parent.Ref})
+	if err != nil {
+		return false
+	}
+	stored := counts[parent.Ref].ChildCount
+	if hasExp {
+		// A terminal response can confirm an overstated child count. Reopen
+		// when the provider announces more children or stored children disappear.
+		if stored < parent.ChildCount && (parent.ChildCount > exp.DeclaredChildren || stored < exp.StoredChildren) {
+			return false
+		}
+		return allowStored || stored > 0
+	}
+	if stored < max(1, parent.ChildCount) {
+		return false
+	}
+	_, sampleAt, err := c.items.ChildrenFreshness(ctx, libID, parent.Ref)
+	return err == nil && !sampleAt.IsZero() && now.Sub(sampleAt) < ttl
 }
 
 // maybeHydrateContainer checks in O(1) whether an opened container (with
@@ -882,18 +591,18 @@ func (c *KindCatalog) runContainerExpansion(jobCtx context.Context, run *plugins
 // When hydration is needed, it launches a per-container deduplicated fetch
 // via POST /ether/v1/kinds/{kind}/expand with {parentId, level} (falling back
 // to POST /ether/v1/kinds/{kind}/browse with parentId), waits up to
-// containerHydrateWait (~1.8s, clamped by ctx) for the first page to commit,
+// firstOpenWait (clamped by ctx) for the first page to commit,
 // and lets remaining pages finish in the background.
-func (c *KindCatalog) maybeHydrateContainer(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, parentItem core.KindItem, levelIdx int) {
+func (c *KindCatalog) maybeHydrateContainer(ctx context.Context, rec pluginitems.KindRecord, lib core.Library, parentItem core.KindItem, levelIdx int) bool {
 	if c == nil || c.items == nil || c.mgr == nil {
-		return
+		return false
 	}
 	if parentItem.ChildCount <= 0 || levelIdx < 0 || levelIdx >= len(rec.Decl.Levels) {
-		return
+		return false
 	}
 	isContainer := rec.Decl.HasChildLevels(parentItem.Level) || rec.Decl.Levels[levelIdx].Container
 	if !isContainer || !c.IsPluginLibraryActive(ctx, lib) {
-		return
+		return false
 	}
 
 	ttlHours := plugins.DefaultKindExpandTTLHours
@@ -905,328 +614,81 @@ func (c *KindCatalog) maybeHydrateContainer(ctx context.Context, rec pluginitems
 	if ttl > 0 && ttl < errCooldown {
 		errCooldown = ttl
 	}
-	now := c.items.Now()
 
-	sfKey := rec.PluginID + "\x00" + rec.KindKey + "\x00" + parentItem.ID
-
-	c.hydrateMu.Lock()
-	if call, inflight := c.hydrateInflight[sfKey]; inflight {
-		c.hydrateMu.Unlock()
-		waitContainerHydrate(ctx, call.firstPage, call.startedAt)
-		return
-	}
-	// Check durability + stored child freshness under the lock only after
-	// verifying no inflight hydration is running, avoiding duplicate launches.
-	exp, hasExp, expErr := c.items.GetFacetExpansion(ctx, rec.PluginID, rec.KindKey, containerExpandFacet, parentItem.ID)
-	if expErr == nil && hasExp && (exp.IsFresh(now, ttl) || exp.IsInErrorCooldown(now, errCooldown)) {
-		c.hydrateMu.Unlock()
-		return
-	}
-	childCount, sampleAt, childErr := c.items.ChildrenCountAndFreshness(ctx, lib.ID, parentItem.Ref)
-	if childErr == nil && childCount > 0 && (parentItem.ChildCount <= 0 || childCount >= parentItem.ChildCount) && !sampleAt.IsZero() && now.Sub(sampleAt) < ttl {
-		c.hydrateMu.Unlock()
-		return
+	if c.containerExpansionCurrent(ctx, rec, lib.ID, parentItem, ttl, errCooldown, true) {
+		return false
 	}
 
-	call := &containerHydrateCall{firstPage: make(chan struct{}), startedAt: time.Now()}
-	if c.hydrateInflight == nil {
-		c.hydrateInflight = make(map[string]*containerHydrateCall)
-	}
-	if c.hydrateSems == nil {
-		c.hydrateSems = make(map[string]chan struct{})
-	}
-	c.hydrateInflight[sfKey] = call
-	sem := c.hydrateSems[rec.PluginID]
-	if sem == nil {
-		sem = make(chan struct{}, maxContainerHydratePerPlugin)
-		c.hydrateSems[rec.PluginID] = sem
-	}
-	c.hydrateMu.Unlock()
-
-	go c.runContainerHydration(sfKey, sem, rec, lib.ID, parentItem, levelIdx, call)
-	waitContainerHydrate(ctx, call.firstPage, call.startedAt)
-}
-
-func waitContainerHydrate(ctx context.Context, firstPage <-chan struct{}, startedAt time.Time) {
-	wait := containerHydrateWait
-	if wait <= 0 {
-		return
-	}
-	if !startedAt.IsZero() {
-		wait -= time.Since(startedAt)
-		if wait <= 0 {
-			return
-		}
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem <= 0 {
-			return
-		} else if rem < wait {
-			wait = rem
-		}
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-firstPage:
-	case <-timer.C:
-	case <-ctx.Done():
-	}
+	dedupKey := containerExpandDedupKey(rec.PluginID, rec.KindKey, parentItem.Ref)
+	routePath := "/ether/v1/kinds/" + rec.KindKey + "/expand"
+	_, pending, _ := c.startContainerFill(ctx, rec, dedupKey, routePath, true, func(jobCtx context.Context, run *plugins.ExpandJobRunner, signalFirst func()) error {
+		bgCtx, cancel := context.WithTimeout(jobCtx, containerHydrateBGTimeout)
+		defer cancel()
+		return c.runContainerHydration(bgCtx, run, rec, lib.ID, parentItem, signalFirst)
+	})
+	return pending
 }
 
 func (c *KindCatalog) runContainerHydration(
-	sfKey string,
-	sem chan struct{},
+	bgCtx context.Context,
+	run *plugins.ExpandJobRunner,
 	rec pluginitems.KindRecord,
 	libID core.LibraryID,
 	parentItem core.KindItem,
-	levelIdx int,
-	call *containerHydrateCall,
-) {
-	var firstOnce sync.Once
-	signalFirst := func() { firstOnce.Do(func() { close(call.firstPage) }) }
-	defer func() {
-		signalFirst()
-		c.hydrateMu.Lock()
-		delete(c.hydrateInflight, sfKey)
-		c.hydrateMu.Unlock()
-	}()
-
-	parentCtx := c.syncCtx
-	if parentCtx == nil {
-		parentCtx = context.Background()
+	signalFirst func(),
+) error {
+	childLevels := rec.Decl.ChildLevels(parentItem.Level)
+	levels := make([]string, 0, len(childLevels))
+	for _, lv := range childLevels {
+		levels = append(levels, lv.Key)
 	}
-	bgCtx, cancel := context.WithTimeout(parentCtx, containerHydrateBGTimeout)
-	defer cancel()
-
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-bgCtx.Done():
-		return
-	}
-
-	markCtx, markCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = c.items.MarkFacetExpansionRunning(markCtx, rec.PluginID, rec.KindKey, libID, containerExpandFacet, parentItem.ID)
-	markCancel()
-
-	finish := func(state string, added int, errMsg string) {
-		finCtx, finCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer finCancel()
-		_ = c.items.FinishFacetExpansion(finCtx, rec.PluginID, rec.KindKey, libID, containerExpandFacet, parentItem.ID, state, added, errMsg)
-		c.items.BumpGeneration()
-	}
-
-	childLevels := make([]string, 0, 2)
-	for _, lv := range rec.Decl.ChildLevels(parentItem.Level) {
-		childLevels = append(childLevels, lv.Key)
-	}
-	if len(childLevels) == 0 {
-		childLevels = []string{""}
+	if len(levels) == 0 {
+		levels = []string{""}
 	}
 	expandPath := "/ether/v1/kinds/" + rec.KindKey + "/expand"
 	browsePath := "/ether/v1/kinds/" + rec.KindKey + "/browse"
-
-	upsertSlice := func(defaultLevel string, items []core.KindItem) (accepted int, added int, err error) {
-		normalized := make([]core.KindItem, len(items))
-		copy(normalized, items)
+	fetch := func(branch int, pos *expansionPosition) (expansionPage, error) {
+		level := levels[branch]
+		if !pos.Browse {
+			req := core.KindExpandRequest{ParentID: parentItem.ID, Level: level, Cursor: pos.Cursor}
+			page, unsupported, err := fetchExpansionPage(bgCtx, run.Call, rec.PluginID, expandPath, req, true)
+			if err != nil {
+				return expansionPage{}, err
+			}
+			if !unsupported && (pos.Cursor != "" || pos.Skip > 0 || len(page.Items) > 0 || page.Next != "" || page.Job != "") {
+				return page, nil
+			}
+			if pos.Cursor != "" || pos.Skip > 0 {
+				return expansionPage{}, errExpansionRoute
+			}
+			pos.Browse = true
+		}
+		req := core.KindBrowseRequest{
+			ParentID: parentItem.ID, Level: level, Cursor: pos.Cursor, Limit: pluginitems.DefaultWalkPageLimit,
+		}
+		page, unsupported, err := fetchExpansionPage(bgCtx, run.Call, rec.PluginID, browsePath, req, false)
+		if unsupported && (pos.Cursor != "" || pos.Skip > 0) {
+			return expansionPage{}, errExpansionRoute
+		}
+		return page, err
+	}
+	prepare := func(branch int, items []core.KindItem) ([]core.KindItem, error) {
+		normalized := slices.Clone(items)
 		for i := range normalized {
 			if normalized[i].ParentID == "" {
 				normalized[i].ParentID = parentItem.ID
 			}
-			if normalized[i].Level == "" && defaultLevel != "" {
-				normalized[i].Level = defaultLevel
+			if normalized[i].Level == "" {
+				normalized[i].Level = levels[branch]
 			}
 		}
-		for start := 0; start < len(normalized); start += pluginitems.MaxUpsertBatch {
-			end := min(start+pluginitems.MaxUpsertBatch, len(normalized))
-			acc, add, uErr := c.items.UpsertPinnedItemsWithAdded(bgCtx, rec.PluginID, rec.KindKey, normalized[start:end])
-			if uErr != nil {
-				return accepted, added, uErr
-			}
-			accepted += acc
-			added += add
-		}
-		return accepted, added, nil
+		return normalized, nil
 	}
 
-	var (
-		totalAccepted int
-		totalAdded    int
-	)
-
-	type levelState struct {
-		childLevel string
-		cursor     string
-		useBrowse  bool
-		done       bool
-		seenCursor map[string]bool
-	}
-	states := make([]*levelState, len(childLevels))
-	for i, cl := range childLevels {
-		states[i] = &levelState{
-			childLevel: cl,
-			seenCursor: make(map[string]bool),
-		}
-	}
-
-	callExpand := func(childLevel, cur string) (items []core.KindItem, next string, fallback bool, err error) {
-		body, mErr := json.Marshal(core.KindExpandRequest{
-			ParentID: parentItem.ID,
-			Level:    childLevel,
-			Cursor:   cur,
-		})
-		if mErr != nil {
-			return nil, "", false, mErr
-		}
-		resp, cErr := c.mgr.Call(plugins.WithBackgroundCall(bgCtx), rec.PluginID, plugins.Request{
-			PluginID: rec.PluginID,
-			Method:   http.MethodPost,
-			Path:     expandPath,
-			Headers:  map[string]string{"content-type": "application/json"},
-			Body:     body,
-		})
-		if cErr != nil {
-			return nil, "", false, cErr
-		}
-		if resp.Status == http.StatusNotFound || resp.Status == http.StatusNotImplemented || resp.Status == http.StatusBadRequest {
-			return nil, "", true, nil
-		}
-		if resp.Status < 200 || resp.Status >= 300 {
-			return nil, "", false, fmt.Errorf("container expand %s/%s (%s): status %d", rec.PluginID, rec.KindKey, parentItem.ID, resp.Status)
-		}
-		var page core.KindExpandResponse
-		if len(resp.Body) > 0 {
-			if uErr := json.Unmarshal(resp.Body, &page); uErr != nil {
-				return nil, "", false, uErr
-			}
-		}
-		return page.Items, page.EffectiveCursor(), false, nil
-	}
-
-	callBrowse := func(childLevel, cur string) (items []core.KindItem, next string, unsupported bool, err error) {
-		body, mErr := json.Marshal(core.KindBrowseRequest{
-			ParentID: parentItem.ID,
-			Level:    childLevel,
-			Cursor:   cur,
-			Limit:    pluginitems.DefaultWalkPageLimit,
-		})
-		if mErr != nil {
-			return nil, "", false, mErr
-		}
-		resp, cErr := c.mgr.Call(plugins.WithBackgroundCall(bgCtx), rec.PluginID, plugins.Request{
-			PluginID: rec.PluginID,
-			Method:   http.MethodPost,
-			Path:     browsePath,
-			Headers:  map[string]string{"content-type": "application/json"},
-			Body:     body,
-		})
-		if cErr != nil {
-			return nil, "", false, cErr
-		}
-		if resp.Status == http.StatusNotFound || resp.Status == http.StatusNotImplemented {
-			return nil, "", true, nil
-		}
-		if resp.Status < 200 || resp.Status >= 300 {
-			return nil, "", false, fmt.Errorf("container browse %s/%s (%s): status %d", rec.PluginID, rec.KindKey, parentItem.ID, resp.Status)
-		}
-		var page core.KindPage
-		if len(resp.Body) > 0 {
-			if uErr := json.Unmarshal(resp.Body, &page); uErr != nil {
-				return nil, "", false, uErr
-			}
-		}
-		return page.Items, strings.TrimSpace(page.NextCursor), false, nil
-	}
-
-	fetchOnePage := func(st *levelState, pageIdx int) (abort bool) {
-		var (
-			pageItems   []core.KindItem
-			next        string
-			fallback    bool
-			unsupported bool
-			err         error
-		)
-		if !st.useBrowse {
-			pageItems, next, fallback, err = callExpand(st.childLevel, st.cursor)
-			if err != nil {
-				finish(pluginitems.ExpansionStateError, totalAdded, err.Error())
-				return true
-			}
-			// Fall back to /browse if /expand doesn't support container hydration
-			// (404/501/400) or returned an empty first page for a non-empty container.
-			if fallback || (pageIdx == 0 && len(pageItems) == 0 && next == "") {
-				st.useBrowse = true
-				pageItems, next, unsupported, err = callBrowse(st.childLevel, st.cursor)
-				if err != nil {
-					finish(pluginitems.ExpansionStateError, totalAdded, err.Error())
-					return true
-				}
-				if unsupported {
-					st.done = true
-					return false
-				}
-			}
-		} else {
-			pageItems, next, unsupported, err = callBrowse(st.childLevel, st.cursor)
-			if err != nil {
-				finish(pluginitems.ExpansionStateError, totalAdded, err.Error())
-				return true
-			}
-			if unsupported {
-				st.done = true
-				return false
-			}
-		}
-
-		if len(pageItems) > 0 {
-			remaining := MaxKindExpandItems - totalAccepted
-			batch := pageItems
-			if len(batch) > remaining {
-				batch = batch[:remaining]
-			}
-			acc, add, uErr := upsertSlice(st.childLevel, batch)
-			if uErr != nil {
-				finish(pluginitems.ExpansionStateError, totalAdded, uErr.Error())
-				return true
-			}
-			totalAccepted += acc
-			totalAdded += add
-			c.items.BumpGeneration()
-		}
-
-		if next == "" || len(pageItems) == 0 || st.seenCursor[next] || totalAccepted >= MaxKindExpandItems {
-			st.done = true
-			return false
-		}
-		st.seenCursor[next] = true
-		st.cursor = next
-		return false
-	}
-
-	// Phase 1: commit the first page of every declared child level before
-	// unblocking the caller so branching containers hydrate all branches (and
-	// populate every branch in plugin_item_parent_tally) on first open.
-	for _, st := range states {
-		if totalAccepted >= MaxKindExpandItems {
-			break
-		}
-		if fetchOnePage(st, 0) {
-			return
-		}
-	}
-	signalFirst()
-
-	// Phase 2: finish remaining pages for each branch in the background.
-	for _, st := range states {
-		for pageIdx := 1; pageIdx < MaxKindExpandPages && totalAccepted < MaxKindExpandItems && !st.done; pageIdx++ {
-			if fetchOnePage(st, pageIdx) {
-				return
-			}
-		}
-	}
-
-	finish(pluginitems.ExpansionStateDone, totalAdded, "")
+	// Each branch gets its first page before the viewer is unblocked.
+	// This fallback path requires inline pages from the plugin.
+	return c.runExpansionPages(bgCtx, rec, libID, containerExpandFacet, parentItem.ID, &parentItem, len(levels),
+		fetch, prepare, nil, nil, signalFirst)
 }
 
 // FillChildren opens a container for a frontend adapter's viewer
@@ -1257,7 +719,7 @@ func (c *KindCatalog) FillChildren(ctx context.Context, lib core.Library, extern
 		return pending, nil
 	}
 	if _, levelIdx, ok := rec.Decl.Level(item.Level); ok {
-		c.maybeHydrateContainer(ctx, rec, lib, item, levelIdx)
+		return c.maybeHydrateContainer(ctx, rec, lib, item, levelIdx), nil
 	}
 	return false, nil
 }

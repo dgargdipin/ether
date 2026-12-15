@@ -148,6 +148,12 @@ func (m *Manager) rememberAudioFallback(key core.RatingKey, profile string, scop
 	exp := now.Add(audioFallbackTTL)
 	k := audioFallbackKey{key: key, profile: profile, releaseID: releaseID, scope: scope}
 	m.cacheAudioFallback(k, now, exp)
+	if m.playbackWrites != nil {
+		m.playbackWrites.Enqueue(fmt.Sprintf("audio/%#v", k), func(ctx context.Context) error {
+			return m.persistAudioFallback(ctx, k, now, exp)
+		})
+		return
+	}
 	if m.hasAudioFallbackDB() {
 		ctx, cancel := context.WithTimeout(context.Background(), audioFallbackDBTimeout)
 		defer cancel()

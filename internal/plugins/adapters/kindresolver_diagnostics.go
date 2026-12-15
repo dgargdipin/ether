@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/resolver"
@@ -24,7 +25,7 @@ func noteKindSourceFailure(ctx context.Context, err error) {
 		return
 	}
 	if errors.Is(err, core.ErrBudgetExhausted) {
-		noteResolveBudgetSkip(ctx)
+		noteResolveBudgetSkip(ctx, err)
 		return
 	}
 	if !isPermanentReleaseFailure(err) {
@@ -42,6 +43,7 @@ type kindDecisionError struct {
 	detail         string
 	candidates     []resolver.CandidateTrace
 	playbackReason core.PlaybackRejectionReason
+	candidateCount int
 }
 
 func (e *kindDecisionError) Error() string { return e.cause.Error() }
@@ -49,6 +51,37 @@ func (e *kindDecisionError) Unwrap() error { return e.cause }
 
 func (e *kindDecisionError) PlaybackProblemReason() core.PlaybackRejectionReason {
 	return e.playbackReason
+}
+
+// PlaybackOwnerReason is read by Activity. Plugin diagnostic text stays in
+// the detailed resolver trace.
+func (e *kindDecisionError) PlaybackOwnerReason() string {
+	if !errors.Is(e.cause, core.ErrKindCandidatesRejected) {
+		return e.reason
+	}
+	reason := core.KindNoPlayableVersionMessage
+	if e.candidateCount > 0 {
+		reason += fmt.Sprintf(". Search results (%d)", e.candidateCount)
+	}
+	switch {
+	case e.playbackReason == core.PlaybackRejectionSceneDateMismatch:
+		reason += ". No version matched the scene date"
+	case e.detail != "" && e.detail != "plugin_rejection_reason_missing":
+		reason += ". " + e.detail
+	}
+	var causes []string
+	for _, candidate := range e.candidates {
+		if !slices.Contains(causes, candidate.Reason) {
+			causes = append(causes, candidate.Reason)
+			if len(causes) == 3 {
+				break
+			}
+		}
+	}
+	if len(causes) > 0 {
+		reason += ". " + strings.Join(causes, " · ")
+	}
+	return textclip.Bytes(reason, 512)
 }
 
 func (s *resolveSearchState) searchError(cause error, reason string) error {
@@ -94,7 +127,7 @@ func (r *KindResolver) recordKindSearch(ctx context.Context, pluginID string, it
 	r.saveKindTrace(ctx, pluginID, tr)
 }
 
-func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, item core.KindItem, winner core.PlayableSource, sources []core.PlayableSource, failover bool, err error) {
+func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, item core.KindItem, winner core.PlayableSource, sources []core.PlayableSource, failover bool, err error, contractFailures ...kindstream.SourceFailure) {
 	if !r.recordsKindTrace(ctx) {
 		return
 	}
@@ -110,7 +143,7 @@ func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, 
 	case err != nil:
 		tr.Err = kindFailureReason(err)
 	}
-	if len(sources) > 0 || err == nil {
+	if len(sources) > 0 || len(contractFailures) > 0 || err == nil {
 		candidate := func(rel core.Release) resolver.CandidateTrace {
 			// Some source IDs incorporate a download URL. History only needs
 			// an opaque ID to join the winner to its candidate.
@@ -126,6 +159,17 @@ func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, 
 			tr.Candidates = append(tr.Candidates, chosen)
 		}
 		seen := map[string]bool{tr.Winner: true}
+		for _, failed := range contractFailures {
+			c := candidate(playableSourceRelease(failed.Source, item.Title))
+			if !seen[c.ReleaseID] {
+				var failure *kindDecisionError
+				if errors.As(failed.Err, &failure) {
+					c.Rejected, c.Attempted, c.Reason = true, true, failure.reason
+					tr.Candidates = append(tr.Candidates, c)
+					seen[c.ReleaseID] = true
+				}
+			}
+		}
 		for _, src := range sources {
 			c := candidate(playableSourceRelease(src, item.Title))
 			if !seen[c.ReleaseID] {
@@ -167,6 +211,9 @@ func kindFailureReason(err error) string {
 			return reason.Error()
 		}
 	}
+	if strings.Contains(err.Error(), kindstream.NoMatchingDumpMessage) {
+		return kindstream.NoMatchingDumpMessage
+	}
 	if isPermanentReleaseFailure(err) {
 		return core.ErrReleaseRejected.Error()
 	}
@@ -186,7 +233,7 @@ type kindRejectionDiagnostics struct {
 	} `json:"debug"`
 }
 
-func (r *KindResolver) kindRejection(ctx context.Context, pluginID string, reply json.RawMessage) error {
+func (r *KindResolver) kindRejection(ctx context.Context, pluginID string, reply json.RawMessage) *kindDecisionError {
 	// Some resolvers include owner-configured indexer names in their prose.
 	// Preserve the reasons and release titles without carrying those labels.
 	var indexerNames []string
@@ -265,20 +312,41 @@ func (r *KindResolver) emptyKindResolve(ctx context.Context, rec pluginitems.Kin
 	r.clearResolveProgress(key)
 	state.mu.Lock()
 	found, incomplete := state.candidatesFound, len(state.searches) > 0 || state.inFlight > 0
-	budgetSkipped := state.budgetSkipped
+	budgetSkipped, answered := state.budgetSkipped, state.indexerAnswered
+	candidateCount := len(state.searchCandidates)
 	var timedOut, hostBusy bool
 	for _, outcome := range state.searches {
 		timedOut = timedOut || outcome.timedOut
 		hostBusy = hostBusy || outcome.hostBusy
 	}
 	state.mu.Unlock()
+	partialBudget := budgetSkipped && answered
+	if found && key.source == "" && !excluded {
+		rejection := r.kindRejection(ctx, rec.PluginID, reply)
+		rejection.candidateCount = candidateCount
+		if sources := r.recoverSceneCandidates(ctx, rec, item, part, state, rejection); len(sources) > 0 {
+			return kindResolveResult{sources: sources}, nil
+		}
+		if !partialBudget {
+			return kindResolveResult{}, rejection
+		}
+	}
+
+	if partialBudget {
+		// The sources that answered did not supply a playable result. Let the
+		// client retry without recording a failed start or caching a miss.
+		// Keep the diagnostic wrapper so the flight exits instead of polling
+		// indexers that have already refused work for this request.
+		return kindResolveResult{}, state.searchError(core.PreparingFromPending(2000), "")
+	}
+
 	if hostBusy {
 		return kindResolveResult{}, &kindDecisionError{
 			cause: core.PreparingFromPending(2000), reason: core.ErrIndexerHostBusy.Error(),
 		}
 	}
 	if budgetSkipped {
-		return kindResolveResult{}, core.ErrBudgetExhausted
+		return kindResolveResult{}, state.budgetError()
 	}
 	if incomplete {
 		reason := "media source temporarily unavailable (indexer search incomplete)"
@@ -287,12 +355,13 @@ func (r *KindResolver) emptyKindResolve(ctx context.Context, rec pluginitems.Kin
 		} else if err := state.indexerPause(); err != nil {
 			return kindResolveResult{}, err
 		}
-		return kindResolveResult{}, state.searchError(core.PreparingFromPending(2000), reason)
+		cause := core.PreparingFromPending(2000)
+		if state.playbackCtx != nil && isKindTrack(rec, lib, item) && state.settledIncompleteSearch() {
+			return kindResolveResult{}, state.searchError(core.ErrSourceUnavailable, reason)
+		}
+		return kindResolveResult{}, state.searchError(cause, reason)
 	}
 	if key.source == "" && !excluded {
-		if found {
-			return kindResolveResult{}, r.kindRejection(ctx, rec.PluginID, reply)
-		}
 		if !key.background && r.items != nil {
 			if isKindTrack(rec, lib, item) {
 				_ = r.items.SaveTrackPartMiss(ctx, item.Ref, part)

@@ -124,67 +124,222 @@ func sourceTitleKind(typ core.MediaType) core.KeyKind {
 	return 0
 }
 
+type identityMatch uint8
+
+const (
+	identityExact identityMatch = iota
+	identityPartial
+	identityConflicting
+	identityAmbiguous
+)
+
+// matchIdentity compares a record with the IDs supplied by the caller.
+// Missing IDs can be filled in, while disagreement on any known ID blocks a link.
+func matchIdentity(stored, supplied core.IDs) identityMatch {
+	if (stored.TMDB != 0 && supplied.TMDB != 0 && stored.TMDB != supplied.TMDB) ||
+		(stored.TVDB != 0 && supplied.TVDB != 0 && stored.TVDB != supplied.TVDB) ||
+		(stored.IMDB != "" && supplied.IMDB != "" && stored.IMDB != supplied.IMDB) {
+		return identityConflicting
+	}
+	if (supplied.TMDB != 0 && stored.TMDB == 0) || (supplied.TVDB != 0 && stored.TVDB == 0) ||
+		(supplied.IMDB != "" && stored.IMDB == "") {
+		return identityPartial
+	}
+	return identityExact
+}
+
+func (m identityMatch) compatible() bool { return m == identityExact || m == identityPartial }
+
+func packedTitleKey(typ core.MediaType, id int64) core.RatingKey {
+	if typ == core.TypeShow {
+		return core.ShowKey(id)
+	}
+	return core.MovieKey(id)
+}
+
+// titleIdentityAt includes the TMDB ID encoded in a packed key even if an
+// older row never stored it. A row that disagrees with its key is unsafe to link.
+func titleIdentityAt(ctx context.Context, db identityDB, key core.RatingKey, typ core.MediaType, ids core.IDs) (core.IDs, identityMatch, error) {
+	var stored core.IDs
+	var storedType core.MediaType
+	err := db.QueryRowContext(ctx, `SELECT type,tmdb_id,tvdb,imdb FROM catalog_titles WHERE key=?`, key).Scan(&storedType, &stored.TMDB, &stored.TVDB, &stored.IMDB)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return stored, identityConflicting, err
+	}
+	if (err == nil && storedType != typ) || key.Kind() != sourceTitleKind(typ) {
+		return stored, identityConflicting, nil
+	}
+	if !key.Allocated() {
+		if stored.TMDB != 0 && stored.TMDB != key.TMDB() {
+			return stored, identityConflicting, nil
+		}
+		stored.TMDB = key.TMDB()
+	}
+	return stored, matchIdentity(stored, ids), err
+}
+
+type identityQueryDB interface {
+	identityDB
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// Each lookup is indexed and stops once it can distinguish unique from ambiguous.
+func findTitleIdentity(ctx context.Context, db identityQueryDB, typ core.MediaType, ids core.IDs, exclude core.RatingKey) (core.RatingKey, identityMatch, error) {
+	var key core.RatingKey
+	result := identityPartial
+	for _, external := range []struct {
+		column  string
+		value   any
+		present bool
+	}{
+		{"tmdb_id", ids.TMDB, ids.TMDB > 0}, {"tvdb", ids.TVDB, ids.TVDB > 0}, {"imdb", ids.IMDB, ids.IMDB != ""},
+	} {
+		if !external.present {
+			continue
+		}
+		rows, err := db.QueryContext(ctx, `SELECT key FROM catalog_titles WHERE `+external.column+`=? AND type=? AND manual_type='' AND key<>?
+ AND NOT EXISTS (SELECT 1 FROM catalog_identity_alias WHERE old_key=catalog_titles.key) LIMIT 2`, external.value, typ, exclude)
+		if err != nil {
+			return 0, identityPartial, err
+		}
+		var candidate core.RatingKey
+		for rows.Next() {
+			if candidate != 0 {
+				rows.Close()
+				return 0, identityAmbiguous, nil
+			}
+			if err := rows.Scan(&candidate); err != nil {
+				rows.Close()
+				return 0, identityPartial, err
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return 0, identityPartial, err
+		}
+		if candidate == 0 {
+			continue
+		}
+		if key != 0 && candidate != key {
+			return 0, identityAmbiguous, nil
+		}
+		_, result, err = titleIdentityAt(ctx, db, candidate, typ, ids)
+		if err != nil || !result.compatible() {
+			return 0, result, err
+		}
+		key = candidate
+	}
+	return key, result, nil
+}
+
+func sourceReferenceIDs(ref core.ProviderRef, ids core.IDs) (core.IDs, error) {
+	switch ref.Source {
+	case core.MetadataTMDB:
+		id, err := tmdbRefID(ref)
+		if err != nil {
+			return ids, err
+		}
+		if ids.TMDB != 0 && ids.TMDB != id {
+			return ids, core.ErrMetadataIdentity
+		}
+		ids.TMDB = id
+	case core.MetadataTVDB:
+		id, _ := strconv.ParseInt(ref.ID, 10, 64)
+		if id > 0 {
+			if ids.TVDB != 0 && ids.TVDB != id {
+				return ids, core.ErrMetadataIdentity
+			}
+			ids.TVDB = id
+		}
+	}
+	return ids, nil
+}
+
 func (c *Catalog) sourceTitleKey(ctx context.Context, ref core.ProviderRef, ids core.IDs) (core.RatingKey, error) {
 	kind := sourceTitleKind(ref.Type)
 	if kind == 0 || ref.Source == "" || strings.TrimSpace(ref.ID) == "" {
 		return 0, core.ErrNotFound
 	}
-	if ref.Source == core.MetadataTMDB {
-		var err error
-		ids.TMDB, err = tmdbRefID(ref)
-		if err != nil {
-			return 0, err
-		}
+	var err error
+	ids, err = sourceReferenceIDs(ref, ids)
+	if err != nil {
+		return 0, err
 	}
-	if ref.Source == core.MetadataTVDB && ids.TVDB == 0 {
-		ids.TVDB, _ = strconv.ParseInt(ref.ID, 10, 64)
-	}
-	canonical := core.RatingKey(0)
+	var canonical core.RatingKey
 	if ids.TMDB > 0 {
-		canonical = core.ShowKey(ids.TMDB)
-		if kind == core.KindMovie {
-			canonical = core.MovieKey(ids.TMDB)
+		canonical = packedTitleKey(ref.Type, ids.TMDB)
+		if canonical.Kind() != kind || canonical.TMDB() != ids.TMDB {
+			return 0, core.ErrMetadataIdentity
 		}
 	}
 	key, err := sourceIdentity(ctx, c.db, kind, ref.Source, ref.ID)
+	if err == nil {
+		_, match, err := titleIdentityAt(ctx, c.db, key, ref.Type, ids)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if !match.compatible() {
+			return 0, core.ErrMetadataIdentity
+		}
+		return key, nil
+	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return key, err
+		return 0, err
 	}
 	if ref.Source == core.MetadataTMDB && ids.TVDB == 0 && ids.IMDB == "" {
 		return canonical, nil
 	}
 
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	key = 0
 	if canonical != 0 {
-		err = c.db.QueryRowContext(ctx, `SELECT key FROM catalog_titles WHERE key=?`, canonical).Scan(&key)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_, match, err := titleIdentityAt(ctx, tx, canonical, ref.Type, ids)
+		switch {
+		case err != nil && !errors.Is(err, sql.ErrNoRows):
 			return 0, err
+		case !match.compatible():
+			if ref.Source == core.MetadataTMDB {
+				return 0, core.ErrMetadataIdentity
+			}
+			canonical = 0
+		case err == nil:
+			key = canonical
 		}
 	}
 	if key == 0 {
-		for _, external := range []struct {
-			column  string
-			value   any
-			present bool
-		}{
-			{"tmdb_id", ids.TMDB, ids.TMDB > 0}, {"tvdb", ids.TVDB, ids.TVDB > 0}, {"imdb", ids.IMDB, ids.IMDB != ""}} {
-			if !external.present {
-				continue
-			}
-			var candidate core.RatingKey
-			err = c.db.QueryRowContext(ctx, `SELECT MIN(key) FROM catalog_titles WHERE `+external.column+`=? AND type=? AND manual_type='' HAVING COUNT(*)=1`, external.value, ref.Type).Scan(&candidate)
-			if err == nil {
-				key = candidate
-				break
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return 0, err
-			}
+		key, _, err = findTitleIdentity(ctx, tx, ref.Type, ids, 0)
+		if err != nil {
+			return 0, err
 		}
 	}
 	if key == 0 {
 		key = canonical
 	}
-	return c.saveSourceIdentity(ctx, kind, ref.Source, ref.ID, key)
+	if key != 0 {
+		if err := store.LockKey(ctx, store.DialectOf(c.db), tx, "title-match:"+key.String()); err != nil {
+			return 0, err
+		}
+		if _, _, err := lockTitleRow(ctx, tx, key, store.DialectOf(c.db) == store.Postgres); err != nil {
+			return 0, err
+		}
+	}
+	key, err = putSourceIdentity(ctx, tx, kind, ref.Source, ref.ID, key, c.now().Unix())
+	if err != nil {
+		return 0, err
+	}
+	_, match, err := titleIdentityAt(ctx, tx, key, ref.Type, ids)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if !match.compatible() {
+		return 0, core.ErrMetadataIdentity
+	}
+	return key, tx.Commit()
 }
 
 // canonicalSourceKey resolves published aliases while retaining the old key
@@ -201,6 +356,24 @@ func (c *Catalog) canonicalSourceKey(ctx context.Context, key core.RatingKey) (c
 	return canonical, err
 }
 
+// PreviousTitleKeys returns the published keys replaced by a canonical title.
+func (c *Catalog) PreviousTitleKeys(ctx context.Context, canonical core.RatingKey) ([]core.RatingKey, error) {
+	rows, err := c.db.QueryContext(ctx, `SELECT old_key FROM catalog_identity_alias WHERE canonical_key=? ORDER BY old_key`, canonical)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
 func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) error {
 	oldKey := t.Key
 	if !oldKey.Allocated() {
@@ -208,28 +381,19 @@ func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) err
 	}
 	var candidate core.RatingKey
 	if t.IDs.TMDB > 0 {
-		candidate = core.MovieKey(t.IDs.TMDB)
-		if t.Type == core.TypeShow {
-			candidate = core.ShowKey(t.IDs.TMDB)
-		}
-	} else if t.IDs.IMDB != "" {
-		// IMDb-only provider records can establish the same canonical
-		// identity. Ambiguous matches leave the allocation in place.
-		var id int64
-		err := c.db.QueryRowContext(ctx, `SELECT MIN(tmdb_id) FROM catalog_titles
- WHERE imdb=? AND type=? AND tmdb_id>0 AND key=CASE WHEN type='show' THEN 2000000000000000 ELSE 1000000000000000 END+tmdb_id
- HAVING COUNT(*)=1`, t.IDs.IMDB, t.Type).Scan(&id)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		candidate = packedTitleKey(t.Type, t.IDs.TMDB)
+	} else {
+		var match identityMatch
+		var err error
+		candidate, match, err = findTitleIdentity(ctx, c.db, t.Type, t.IDs, oldKey)
+		if err != nil {
 			return err
 		}
-		if id > 0 {
-			candidate = core.MovieKey(id)
-			if t.Type == core.TypeShow {
-				candidate = core.ShowKey(id)
-			}
+		if !match.compatible() {
+			return nil
 		}
 	}
-	if candidate == 0 {
+	if candidate == 0 || candidate.Allocated() {
 		return nil
 	}
 	row, err := c.loadByKey(ctx, candidate)
@@ -239,10 +403,9 @@ func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) err
 	if err != nil {
 		return err
 	}
-	if !compatibleEpisodeIDs(t.IDs, row.t.IDs) {
-		return nil
+	if _, match, err := titleIdentityAt(ctx, c.db, candidate, t.Type, t.IDs); err != nil || !match.compatible() {
+		return err
 	}
-	t.IDs = mergeSourceIDs(t.IDs, row.t.IDs)
 
 	rekey := c.sourceIdentityRekey.Load()
 	if rekey == nil {
@@ -270,6 +433,13 @@ func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) err
 			return err
 		}
 	}
+	ids, match, err := titleIdentityAt(ctx, tx, candidate, t.Type, t.IDs)
+	if err != nil || !match.compatible() {
+		return err
+	}
+	if !matchIdentity(old.IDs, mergeSourceIDs(t.IDs, ids)).compatible() {
+		return core.ErrMetadataIdentity
+	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO catalog_identity_alias(old_key,canonical_key) VALUES (?,?) ON CONFLICT(old_key) DO NOTHING`, oldKey, candidate)
 	if err != nil {
 		return err
@@ -279,7 +449,15 @@ func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) err
 		return err
 	}
 	if n == 0 {
-		return tx.QueryRowContext(ctx, `SELECT canonical_key FROM catalog_identity_alias WHERE old_key=?`, oldKey).Scan(&t.Key)
+		var canonical core.RatingKey
+		if err := tx.QueryRowContext(ctx, `SELECT canonical_key FROM catalog_identity_alias WHERE old_key=?`, oldKey).Scan(&canonical); err != nil {
+			return err
+		}
+		if canonical != candidate {
+			return core.ErrMetadataIdentity
+		}
+		t.Key, t.IDs = canonical, mergeSourceIDs(t.IDs, ids)
+		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE catalog_identity SET key=? WHERE key=?`, candidate, oldKey); err != nil {
 		return err
@@ -294,7 +472,7 @@ func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) err
 	if err != nil {
 		return err
 	}
-	if err := reconcileTitleLocks(ctx, tx, oldKey, candidate, t.Type); err != nil {
+	if err := reconcileTitleLocks(ctx, tx, oldKey, candidate, t.Type, store.DialectOf(c.db) == store.Postgres); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET browsable=0 WHERE key=?`, oldKey); err != nil {
@@ -303,7 +481,7 @@ func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) err
 	if err := c.commitOrderWrite(tx); err != nil {
 		return err
 	}
-	t.Key = candidate
+	t.Key, t.IDs = candidate, mergeSourceIDs(t.IDs, ids)
 	if after != nil {
 		after()
 	}
@@ -336,16 +514,9 @@ func (c *Catalog) MaterializeSourceTitle(ctx context.Context, ref core.ProviderR
 	if t == nil || t.Adult || t.Type != ref.Type {
 		return nil, core.ErrNotFound
 	}
-	id, _ := strconv.ParseInt(ref.ID, 10, 64)
-	switch ref.Source {
-	case core.MetadataTMDB:
-		if t.IDs.TMDB == 0 {
-			t.IDs.TMDB = id
-		}
-	case core.MetadataTVDB:
-		if t.IDs.TVDB == 0 {
-			t.IDs.TVDB = id
-		}
+	t.IDs, err = sourceReferenceIDs(ref, t.IDs)
+	if err != nil {
+		return nil, err
 	}
 	key, err := c.sourceTitleKey(ctx, ref, t.IDs)
 	if err != nil {
@@ -353,12 +524,6 @@ func (c *Catalog) MaterializeSourceTitle(ctx context.Context, ref core.ProviderR
 	}
 	t.Key = key
 	if err := c.reconcileTitleIdentity(ctx, t); err != nil {
-		return nil, err
-	}
-	key = t.Key
-	if old, err := c.loadByKey(ctx, key); err == nil {
-		t.IDs = mergeSourceIDs(t.IDs, old.t.IDs)
-	} else if !errors.Is(err, core.ErrNotFound) {
 		return nil, err
 	}
 	if err := c.storeSourceDetails(ctx, t, ref.Source, false); err != nil {
@@ -375,12 +540,34 @@ func (c *Catalog) storeSourceDetails(ctx context.Context, t *core.Title, source 
 		return err
 	}
 	defer tx.Rollback()
-	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
+	if err := store.LockKey(ctx, store.DialectOf(c.db), tx, "title-match:"+t.Key.String()); err != nil {
+		return err
+	}
+	if _, _, err := lockTitleRow(ctx, tx, t.Key, store.DialectOf(c.db) == store.Postgres); err != nil {
+		return err
+	}
+	ids, match, err := titleIdentityAt(ctx, tx, t.Key, t.Type, t.IDs)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if !match.compatible() {
+		return core.ErrMetadataIdentity
+	}
+	t.IDs = mergeSourceIDs(t.IDs, ids)
+	preserveCounts := replace && source != core.MetadataTMDB && t.ChildCount == 0 && t.LeafCount == 0
+	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, preserveCounts: preserveCounts, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
 		return err
 	}
 	if t.Key.Allocated() && t.IDs.TMDB > 0 {
-		if _, err := putSourceIdentity(ctx, tx, t.Key.Kind(), core.MetadataTMDB, strconv.FormatInt(t.IDs.TMDB, 10), t.Key, now); err != nil {
+		canonical := packedTitleKey(t.Type, t.IDs.TMDB)
+		_, match, err := titleIdentityAt(ctx, tx, canonical, t.Type, t.IDs)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		if errors.Is(err, sql.ErrNoRows) && match.compatible() {
+			if _, err := putSourceIdentity(ctx, tx, t.Key.Kind(), core.MetadataTMDB, strconv.FormatInt(t.IDs.TMDB, 10), t.Key, now); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_title_detail_source(key,provider,fetched_at) VALUES (?,?,?)
@@ -425,6 +612,17 @@ func (c *Catalog) openSourceTitle(ctx context.Context, key core.RatingKey, typ c
 	}
 	for _, ref := range refs {
 		if source := c.metadataSources.Get(ref.Source); source != nil && source.Configured() {
+			if noReadWait(ctx) {
+				wait := WithReadWaitBudget(ctx, hydrateWait)
+				loaded, err := c.hydrateValue(wait, "source-open:"+key.String(), hydrateWait, func(bg context.Context) (any, error) {
+					return c.MaterializeSourceTitle(bg, ref)
+				})
+				if err != nil {
+					return nil, err
+				}
+				copy := cloneTitle(*loaded.(*core.Title))
+				return &copy, nil
+			}
 			return c.MaterializeSourceTitle(ctx, ref)
 		}
 	}

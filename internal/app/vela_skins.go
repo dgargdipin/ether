@@ -91,11 +91,7 @@ func (s velaSkinsService) bumpAppearanceRevision(removedID string) error {
 		return nil
 	}
 	return s.app.cfg.Update(func(c *config.Config) error {
-		if c.Frontends == nil {
-			c.Frontends = map[string]config.Frontend{}
-			c.Frontends["plex"] = config.Frontend{Enabled: true}
-		}
-		v := c.Frontends["vela"]
+		v := ensureFrontendEntry(c, "vela")
 		if removedID != "" && v.Settings != nil {
 			if cur, _ := v.Settings["defaultSkinId"].(string); cur == removedID {
 				cp := make(map[string]any, len(v.Settings))

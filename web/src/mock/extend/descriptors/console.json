@@ -9,7 +9,7 @@
     "hint": {},
     "order": 10,
     "meta": {
-      "route": "/maintenance/logs?record=1",
+      "route": "/problems/open?record=1",
       "keywords": {
         "source": "support zip diagnostic capture"
       }
@@ -59,7 +59,7 @@
     "meta": {
       "route": "/sources/debrid",
       "keywords": {
-        "source": "real-debrid torbox alldebrid premiumize debrid-link debridlink offcloud torrent"
+        "source": "real-debrid torbox torrin alldebrid premiumize debrid-link debridlink offcloud torrent"
       }
     }
   },
@@ -693,7 +693,7 @@
     "id": "recommendations",
     "owner": "builtin",
     "label": {
-      "source": "Home screens"
+      "source": "Home Screens"
     },
     "hint": {},
     "icon": "LayoutTemplate",
@@ -830,6 +830,22 @@
     "meta": {
       "route": "/server",
       "page": "general"
+    }
+  },
+  {
+    "kind": "navItem",
+    "id": "problems",
+    "owner": "builtin",
+    "label": {
+      "source": "Problems"
+    },
+    "hint": {},
+    "icon": "CircleAlert",
+    "group": "system",
+    "order": 15,
+    "meta": {
+      "route": "/problems",
+      "page": "problems"
     }
   },
   {
@@ -1024,14 +1040,14 @@
     "id": "troubleshooting",
     "owner": "builtin",
     "label": {
-      "source": "Troubleshooting"
+      "source": "Server checks"
     },
     "hint": {},
     "order": 73,
     "meta": {
-      "route": "/maintenance/troubleshooting",
+      "route": "/problems?checks=1",
       "keywords": {
-        "source": "local file test playback"
+        "source": "crash watcher uptime heartbeat outage local file test playback"
       }
     }
   },
@@ -1045,7 +1061,7 @@
     "hint": {},
     "order": 74,
     "meta": {
-      "route": "/maintenance/logs",
+      "route": "/problems/logs",
       "keywords": {
         "source": "errors debug support zip record a problem"
       }
@@ -1393,7 +1409,7 @@
     "id": "recommendations",
     "owner": "builtin",
     "label": {
-      "source": "Home screens"
+      "source": "Home Screens"
     },
     "hint": {},
     "icon": "LayoutTemplate",
@@ -1572,7 +1588,7 @@
             "source": "Debrid"
           },
           "keywords": {
-            "source": "real-debrid realdebrid torbox alldebrid premiumize debrid-link debridlink offcloud torrent cached"
+            "source": "real-debrid realdebrid torbox torrin alldebrid premiumize debrid-link debridlink offcloud torrent cached"
           }
         },
         {
@@ -1831,6 +1847,46 @@
       "keywords": {
         "source": "settings server name app ports local remote URLs listen proxy vpn setup wizard"
       }
+    }
+  },
+  {
+    "kind": "page",
+    "id": "problems",
+    "owner": "builtin",
+    "label": {
+      "source": "Problems"
+    },
+    "hint": {},
+    "icon": "CircleAlert",
+    "group": "system",
+    "order": 15,
+    "meta": {
+      "route": "/problems",
+      "navGroup": "system",
+      "inNav": true,
+      "keywords": {
+        "source": "problems errors failures alerts health issues broken not working"
+      },
+      "sections": [
+        {
+          "key": "open",
+          "label": {
+            "source": "Open"
+          },
+          "keywords": {
+            "source": "current problems needs attention"
+          }
+        },
+        {
+          "key": "resolved",
+          "label": {
+            "source": "Resolved"
+          },
+          "keywords": {
+            "source": "fixed recovered past problems history"
+          }
+        }
+      ]
     }
   },
   {

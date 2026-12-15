@@ -22,6 +22,14 @@ type Availability struct {
 	up      chan struct{} // closed while available; replaced on each outage
 	subs    map[int]func(bool)
 	next    int
+
+	notifying bool
+	pending   []availabilityNotification
+}
+
+type availabilityNotification struct {
+	reachable bool
+	subs      []func(bool)
 }
 
 // NewAvailability returns a tracker that starts out available. now may be
@@ -74,11 +82,7 @@ func (a *Availability) Fail(err error) {
 	}
 	a.down, a.since = true, a.now()
 	a.up = make(chan struct{})
-	fns := a.subsLocked()
-	a.mu.Unlock()
-	for _, fn := range fns {
-		fn(false)
-	}
+	a.notifyLocked(false)
 }
 
 // OK marks the database reachable again.
@@ -93,19 +97,36 @@ func (a *Availability) OK() {
 	}
 	a.down, a.since, a.lastErr = false, time.Time{}, ""
 	close(a.up)
-	fns := a.subsLocked()
-	a.mu.Unlock()
-	for _, fn := range fns {
-		fn(true)
-	}
+	a.notifyLocked(true)
 }
 
-func (a *Availability) subsLocked() []func(bool) {
-	out := make([]func(bool), 0, len(a.subs))
+// notifyLocked queues transitions under mu and releases it before calling
+// subscribers. The first reporter drains the queue, including transitions
+// reported by other goroutines or by subscribers themselves.
+func (a *Availability) notifyLocked(reachable bool) {
+	subs := make([]func(bool), 0, len(a.subs))
 	for _, fn := range a.subs {
-		out = append(out, fn)
+		subs = append(subs, fn)
 	}
-	return out
+	a.pending = append(a.pending, availabilityNotification{reachable: reachable, subs: subs})
+	if a.notifying {
+		a.mu.Unlock()
+		return
+	}
+	a.notifying = true
+	for len(a.pending) > 0 {
+		next := a.pending[0]
+		a.pending[0] = availabilityNotification{}
+		a.pending = a.pending[1:]
+		a.mu.Unlock()
+		for _, fn := range next.subs {
+			fn(next.reachable)
+		}
+		a.mu.Lock()
+	}
+	a.pending = nil
+	a.notifying = false
+	a.mu.Unlock()
 }
 
 // Down reports whether the database is currently believed unreachable.
@@ -141,8 +162,8 @@ func (a *Availability) State() AvailabilityState {
 	return AvailabilityState{Reachable: !a.down, DownSince: a.since, LastError: a.lastErr}
 }
 
-// Subscribe calls fn(reachable) on every transition, synchronously from
-// the reporting goroutine (keep it quick).
+// Subscribe calls fn(reachable) on every transition in order. The reporter
+// that starts delivery runs the callbacks, so subscribers should return quickly.
 func (a *Availability) Subscribe(fn func(reachable bool)) (unsubscribe func()) {
 	if a == nil || fn == nil {
 		return func() {}
@@ -157,4 +178,18 @@ func (a *Availability) Subscribe(fn func(reachable bool)) (unsubscribe func()) {
 		delete(a.subs, id)
 		a.mu.Unlock()
 	}
+}
+
+// AvailabilityGateNotClosedSQL checks whether a policy has explicitly closed
+// a carried admission. key is an outer rating-key SQL expression, and the
+// parameter is the current gate policy.
+func AvailabilityGateNotClosedSQL(key string) string {
+	return "NOT EXISTS (SELECT 1 FROM availability_gate agc WHERE agc.policy=? AND agc.rating_key=" + key + " AND agc.closed=1 LIMIT 1 OFFSET 0)"
+}
+
+// AvailabilityGateVisibleSQL admits any historical opening unless current
+// evidence has closed the gate. The partial rating-key index formed by the
+// upgrade makes recovery immediate without copying rows on each re-key.
+func AvailabilityGateVisibleSQL(key string) string {
+	return "(EXISTS (SELECT 1 FROM availability_gate ago WHERE ago.rating_key=" + key + " AND ago.closed=0 LIMIT 1 OFFSET 0) AND " + AvailabilityGateNotClosedSQL(key) + ")"
 }

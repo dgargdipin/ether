@@ -12,6 +12,7 @@ type tsGen struct {
 	dts       int64
 	frame     int
 	gop       int
+	videoPID  int   // defaults to 0x100
 	audioLead int64 // audio PTS relative to video DTS
 	ac3       bool  // the PMT announces AC-3 audio (version 1)
 }
@@ -59,10 +60,19 @@ func (g *tsGen) psi() []byte {
 	if g.ac3 {
 		version, audio = 0xc3, 0x81
 	}
-	pmt := psiSection(2, []byte{0, 1, version, 0, 0, 0xe1, 0x00, 0xf0, 0x00,
-		0x1b, 0xe1, 0x00, 0xf0, 0x00,
+	video := g.video()
+	pidHigh, pidLow := 0xe0|byte(video>>8), byte(video)
+	pmt := psiSection(2, []byte{0, 1, version, 0, 0, pidHigh, pidLow, 0xf0, 0x00,
+		0x1b, pidHigh, pidLow, 0xf0, 0x00,
 		audio, 0xe1, 0x01, 0xf0, 0x00})
 	return append(g.pkt(0, true, nil, pat), g.pkt(0x1000, true, nil, pmt)...)
+}
+
+func (g *tsGen) video() int {
+	if g.videoPID == 0 {
+		return 0x100
+	}
+	return g.videoPID
 }
 
 func pesHeader(sid byte, pts, dts int64) []byte {
@@ -95,8 +105,8 @@ func (g *tsGen) next() []byte {
 	if key {
 		nal[10] = 0x65
 	}
-	out = append(out, g.pkt(0x100, true, adapt, append(pesHeader(0xe0, g.dts+3600, g.dts), nal...))...)
-	out = append(out, g.pkt(0x100, false, nil, make([]byte, 184))...)
+	out = append(out, g.pkt(g.video(), true, adapt, append(pesHeader(0xe0, g.dts+3600, g.dts), nal...))...)
+	out = append(out, g.pkt(g.video(), false, nil, make([]byte, 184))...)
 	out = append(out, g.pkt(0x101, true, nil, append(pesHeader(0xc0, g.dts+g.audioLead, g.dts+g.audioLead), 0xff, 0xf1))...)
 	out = append(out, g.pkt(0x101, false, nil, make([]byte, 184))...)
 	g.frame++
@@ -284,6 +294,50 @@ func TestTSSpliceContinuesAResentStream(t *testing.T) {
 	}
 	if psi != 5 {
 		t.Fatalf("PAT count %d: a follow-on splice must not inject PSI", psi)
+	}
+}
+
+func TestTSParallelReplacementReanchorsVideoEdge(t *testing.T) {
+	sp := newTSSplicer()
+	tap := &upstreamTap{ts: sp}
+	old := &tsGen{cc: map[int]byte{}, dts: 900000, gop: 12}
+	for range 3 {
+		sp.feed(old.next(), nil, 0)
+	}
+	oldEdge := sp.maxPTS
+
+	tap.activateSplicedLocked(true)
+	// Model a replacement that uses up its seek budget before sending PSI.
+	sp.seekBytes = 2*tsSeekLimit + tsPacket
+	replacement := &tsGen{cc: map[int]byte{}, videoPID: 0x102, dts: 90000, gop: 12}
+	sp.feed(replacement.pkt(0x1fff, false, nil, nil), nil, 0)
+	edgeAfterGiveUp := sp.maxPTS
+	sp.feed(replacement.next(), nil, 0)
+	for range 3 {
+		out, _ := sp.feed(replacement.next(), nil, 0)
+		for _, packet := range scanOut(t, out) {
+			if packet.pid == replacement.videoPID && packet.hasTS {
+				if sp.maxPTS != packet.pts || sp.maxPTS >= oldEdge {
+					t.Fatalf("replacement edge = %d, want committed PTS %d below old edge %d", sp.maxPTS, packet.pts, oldEdge)
+				}
+				break
+			}
+		}
+	}
+	if edgeAfterGiveUp != -1 {
+		t.Fatalf("edge before replacement video committed = %d, want unknown", edgeAfterGiveUp)
+	}
+	edge := sp.maxPTS
+	if want := replacement.dts - 3600; edge != want {
+		t.Fatalf("replacement edge = %d, want %d after three committed frames", edge, want)
+	}
+
+	tap.activateSplicedLocked(true)
+	next := &tsGen{cc: map[int]byte{}, videoPID: 0x103, dts: 180000, gop: 12}
+	sp.feed(next.next(), nil, 0)
+	sp.feed(next.next(), nil, 0)
+	if want := edge + 3600; sp.maxPTS != want {
+		t.Fatalf("next splice edge = %d, want %d", sp.maxPTS, want)
 	}
 }
 

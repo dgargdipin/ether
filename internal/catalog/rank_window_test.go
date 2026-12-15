@@ -69,7 +69,8 @@ func TestRankingWindowMatchesFullBrowse(t *testing.T) {
 	}
 	reset := func() {
 		c.cacheMu.Lock()
-		c.titleCache, c.browseCache = nil, map[string]cachedBrowse{}
+		c.titleCache = nil
+		c.browseCache.Clear()
 		c.cacheMu.Unlock()
 	}
 	for _, q := range []core.BrowseQuery{

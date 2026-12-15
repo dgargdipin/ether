@@ -51,6 +51,7 @@ type SpoilerStore struct {
 	reveals     map[int64]map[string]int64 // viewerID -> eventID -> revealedAtUnixNano
 	viewerTouch map[int64]int64            // viewerID -> touch seq for bounded LRU eviction
 	seq         int64
+	cacheEpoch  uint64
 }
 
 // NewSpoilerStore constructs a SpoilerStore. db may be nil for in-memory operation.
@@ -80,6 +81,7 @@ func (s *SpoilerStore) SpoilerFree(ctx context.Context, viewerID int64) (bool, e
 		s.mu.Unlock()
 		return val, nil
 	}
+	epoch := s.cacheEpoch
 	s.mu.Unlock()
 
 	if s.db == nil {
@@ -90,18 +92,14 @@ func (s *SpoilerStore) SpoilerFree(ctx context.Context, viewerID int64) (bool, e
 		`SELECT p.value FROM frontend_preferences p JOIN auth_users u ON u.id=p.viewer_id WHERE p.viewer_id=? AND p.surface=? AND p.client=? AND p.pref_key=? AND u.active=1`,
 		viewerID, spoilerPrefSurface, spoilerPrefClient, spoilerPrefKey,
 	).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		s.mu.Lock()
-		s.setSpoilerCacheLocked(viewerID, false)
-		s.mu.Unlock()
-		return false, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 	val := strings.EqualFold(strings.TrimSpace(raw), "true")
 	s.mu.Lock()
-	s.setSpoilerCacheLocked(viewerID, val)
+	if epoch == s.cacheEpoch {
+		s.setSpoilerCacheLocked(viewerID, val)
+	}
 	s.mu.Unlock()
 	return val, nil
 }
@@ -139,10 +137,14 @@ func (s *SpoilerStore) SetSpoilerFree(ctx context.Context, viewerID int64, enabl
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+		// Read the committed value on the next request. A concurrent viewer
+		// change may already have moved or removed this preference.
+		s.InvalidateViewer(viewerID)
+	} else {
+		s.mu.Lock()
+		s.setSpoilerCacheLocked(viewerID, enabled)
+		s.mu.Unlock()
 	}
-	s.mu.Lock()
-	s.setSpoilerCacheLocked(viewerID, enabled)
-	s.mu.Unlock()
 	if s.onMutate != nil {
 		s.onMutate(viewerID)
 	}
@@ -161,6 +163,7 @@ func (s *SpoilerStore) IsRevealed(ctx context.Context, viewerID int64, eventID s
 		s.mu.Unlock()
 		return revealed, nil
 	}
+	epoch := s.cacheEpoch
 	s.mu.Unlock()
 
 	if s.db == nil {
@@ -186,13 +189,26 @@ func (s *SpoilerStore) IsRevealed(ctx context.Context, viewerID int64, eventID s
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
+	// A concurrent commit or cluster invalidation can make this load stale.
 	s.mu.Lock()
-	s.reveals[viewerID] = loaded
-	s.touchLocked(viewerID)
-	s.evictViewersLocked()
-	_, revealed := loaded[eventID]
+	if epoch == s.cacheEpoch {
+		s.reveals[viewerID] = loaded
+		s.touchLocked(viewerID)
+		s.evictViewersLocked()
+	}
 	s.mu.Unlock()
+	_, revealed := loaded[eventID]
 	return revealed, nil
+}
+
+func (s *SpoilerStore) revealed(ctx context.Context, viewerID int64, eventID string) bool {
+	revealed, err := s.IsRevealed(ctx, viewerID, eventID)
+	return err == nil && revealed
+}
+
+func (s *SpoilerStore) maskEvent(ctx context.Context, viewerID int64, eventID string) bool {
+	spoilerFree, err := s.SpoilerFree(ctx, viewerID)
+	return err != nil || (spoilerFree && !s.revealed(ctx, viewerID, eventID))
 }
 
 // Reveal records an explicit per-viewer override revealing scores for eventID.
@@ -264,17 +280,22 @@ func (s *SpoilerStore) Reveal(ctx context.Context, viewerID int64, eventID strin
 	}
 
 	s.mu.Lock()
-	set := s.reveals[viewerID]
-	if set == nil {
-		set = make(map[string]int64)
-		s.reveals[viewerID] = set
+	if s.db != nil {
+		delete(s.reveals, viewerID)
+		s.cacheEpoch++
+	} else {
+		set := s.reveals[viewerID]
+		if set == nil {
+			set = make(map[string]int64)
+			s.reveals[viewerID] = set
+		}
+		set[eventID] = now
+		if len(set) > MaxRevealsPerViewer {
+			evictOldestReveal(set)
+		}
+		s.touchLocked(viewerID)
+		s.evictViewersLocked()
 	}
-	set[eventID] = now
-	if len(set) > MaxRevealsPerViewer {
-		evictOldestReveal(set)
-	}
-	s.touchLocked(viewerID)
-	s.evictViewersLocked()
 	s.mu.Unlock()
 
 	if s.onMutate != nil {
@@ -291,6 +312,7 @@ func (s *SpoilerStore) InvalidateViewer(viewerID int64) {
 	s.mu.Lock()
 	delete(s.spoilerFree, viewerID)
 	delete(s.reveals, viewerID)
+	s.cacheEpoch++
 	delete(s.viewerTouch, viewerID)
 	s.mu.Unlock()
 }
@@ -301,6 +323,7 @@ func (s *SpoilerStore) InvalidateAll() {
 		return
 	}
 	s.mu.Lock()
+	s.cacheEpoch++
 	s.spoilerFree = make(map[int64]bool)
 	s.reveals = make(map[int64]map[string]int64)
 	s.viewerTouch = make(map[int64]int64)

@@ -8,37 +8,41 @@ import type { ProviderSpeedResult } from "../../lib/types";
 
 type Kind = "usenet" | "debrid";
 
-export function useProviderSpeed(kind: Kind, id: string | undefined) {
-  const [result, setResult] = useState<ProviderSpeedResult>();
-  const [measurements, setMeasurements] = useState<Record<string, ProviderSpeedResult>>({});
+export function useProviderSpeed(kind: Kind, id: string | undefined, revision: string) {
+  const [attempt, setAttempt] = useState<{ revision: string; result: ProviderSpeedResult }>();
+  const [measurements, setMeasurements] = useState<
+    Record<string, { revision: string; result: ProviderSpeedResult }>
+  >({});
   const [running, setRunning] = useState(false);
   const request = useRef<AbortController | undefined>(undefined);
 
   useEffect(() => {
-    setResult(undefined);
+    setAttempt(undefined);
     setRunning(false);
     return () => {
       request.current?.abort();
       request.current = undefined;
     };
-  }, [id]);
+  }, [id, revision]);
 
   async function run() {
     if (!id || request.current) return;
     const controller = new AbortController();
     request.current = controller;
-    setResult(undefined);
+    setAttempt(undefined);
     setRunning(true);
     try {
       const next = await api.testProviderSpeed(kind, id, controller.signal);
       if (!controller.signal.aborted) {
-        setResult(next);
+        setAttempt({ revision, result: next });
         if (next.status === "ok") {
-          setMeasurements((previous) => ({ ...previous, [id]: next }));
+          setMeasurements((previous) => ({ ...previous, [id]: { revision, result: next } }));
         }
       }
     } catch {
-      if (!controller.signal.aborted) setResult({ status: "unavailable" });
+      if (!controller.signal.aborted) {
+        setAttempt({ revision, result: { status: "unavailable" } });
+      }
     } finally {
       if (request.current === controller) {
         request.current = undefined;
@@ -47,8 +51,23 @@ export function useProviderSpeed(kind: Kind, id: string | undefined) {
     }
   }
 
-  const measurement = id ? measurements[id] : undefined;
-  return { result: result ?? measurement, measurement, running, run };
+  function forget() {
+    if (!id) return;
+    request.current?.abort();
+    request.current = undefined;
+    setRunning(false);
+    setAttempt(undefined);
+    setMeasurements((previous) => {
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
+  }
+
+  const saved = id ? measurements[id] : undefined;
+  const measurement = saved?.revision === revision ? saved.result : undefined;
+  const result = attempt?.revision === revision ? attempt.result : measurement;
+  return { result, measurement, running, run, forget };
 }
 
 export function ProviderSpeedButton({

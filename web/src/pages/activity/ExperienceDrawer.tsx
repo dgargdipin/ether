@@ -9,6 +9,7 @@ import { getLocale, t, tn } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 import { qualityFallback } from "../../lib/quality-fallback";
 import { relativeTime } from "../../lib/format";
+import { playbackOriginLabel } from "../../lib/health";
 import { useAsync } from "../../lib/hooks";
 import {
   BUFFER_GOOD_PER_HOUR,
@@ -26,6 +27,7 @@ import {
   formatMbps,
   formatPerHour,
   formatSeconds,
+  groupFailedReasons,
   pct,
   reasonPhrase,
   startTone,
@@ -317,7 +319,9 @@ function PlayRow({ p }: { p: ExperiencePlay }) {
           <p className="truncate text-xs text-fg-muted">
             {[
               p.device || p.platform || t("Unknown device"),
-              relativeTime(new Date(p.started * 1000)),
+              p.failed
+                ? new Date(p.started * 1000).toLocaleString(getLocale())
+                : relativeTime(new Date(p.started * 1000)),
             ]
               .filter(Boolean)
               .join(" · ")}
@@ -366,7 +370,7 @@ function PlayRow({ p }: { p: ExperiencePlay }) {
         {decision ? (
           <Badge variant={p.decision === "transcode" ? "warning" : "secondary"}>{decision}</Badge>
         ) : null}
-        {p.origin ? <Badge variant="secondary">{p.origin}</Badge> : null}
+        {p.origin ? <Badge variant="secondary">{playbackOriginLabel(p.origin)}</Badge> : null}
         {p.remote ? (
           <span className="inline-flex items-center gap-0.5">
             <MapPin size={11} /> {t("Away")}
@@ -374,7 +378,11 @@ function PlayRow({ p }: { p: ExperiencePlay }) {
         ) : null}
         {p.switches ? <span>{tn(p.switches, "{count} switch", "{count} switches")}</span> : null}
       </div>
-      {p.failed && p.error ? <p className="text-xs text-danger">{failedReason(p.error)}</p> : null}
+      {p.failed && p.error ? (
+        <p className="text-xs text-danger" title={p.error}>
+          {failedReason(p.error)}
+        </p>
+      ) : null}
       {why ? (
         <p className="text-xs text-fg-subtle">
           {t("Converted because of {reason}", { reason: why })}
@@ -459,9 +467,11 @@ export function ExperienceDrawer({
               <div className="mt-4">
                 <p className="text-xs font-medium text-fg-muted">{t("Why starts failed")}</p>
                 <ul className="mt-1 space-y-0.5 text-sm">
-                  {d.metrics.failedReasons.map((r) => (
-                    <li key={r.reason} className="flex justify-between gap-3">
-                      <span className="min-w-0 truncate text-fg">{failedReason(r.reason)}</span>
+                  {groupFailedReasons(d.metrics.failedReasons).map((r) => (
+                    <li key={r.text} className="flex justify-between gap-3">
+                      <span className="min-w-0 truncate text-fg" title={r.raw || undefined}>
+                        {r.text}
+                      </span>
                       <span className="tabular-nums text-fg-muted">{r.count}</span>
                     </li>
                   ))}

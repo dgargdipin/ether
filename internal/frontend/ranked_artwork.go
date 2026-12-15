@@ -1,9 +1,13 @@
 package frontend
 
 import (
+	"context"
 	"strconv"
 	"strings"
 )
+
+// RankedRowSize is the number of positions in a Top 10 row.
+const RankedRowSize = 10
 
 const rankedArtworkPrefix = "ranked-v1:"
 
@@ -11,7 +15,7 @@ const rankedArtworkPrefix = "ranked-v1:"
 // its ordinary membership and visibility checks. Callers only issue it for a
 // final authorized row position. No provider lookup or raster work occurs here.
 func RankedArtwork(img Image, rank int, wide bool) Image {
-	if rank < 1 || rank > 10 || img.Kind != ImagePoster || strings.HasPrefix(img.Path, rankedArtworkPrefix) {
+	if rank < 1 || rank > RankedRowSize || img.Kind != ImagePoster || img.Path == "" || strings.HasPrefix(img.Path, rankedArtworkPrefix) {
 		return img
 	}
 	shape := "portrait"
@@ -40,7 +44,7 @@ func UnrankArtwork(img Image) (Image, int, bool, error) {
 	rank, err := strconv.Atoi(parts[0])
 	wide := parts[1] == "wide"
 	prefix := rankedArtworkPrefix + parts[0] + ":" + parts[1] + ":"
-	if err != nil || rank < 1 || rank > 10 || strconv.Itoa(rank) != parts[0] || (!wide && parts[1] != "portrait") || parts[2] == "" || strings.HasPrefix(parts[2], rankedArtworkPrefix) || !strings.HasPrefix(img.Tag, prefix) {
+	if err != nil || rank < 1 || rank > RankedRowSize || strconv.Itoa(rank) != parts[0] || (!wide && parts[1] != "portrait") || parts[2] == "" || strings.HasPrefix(parts[2], rankedArtworkPrefix) || !strings.HasPrefix(img.Tag, prefix) {
 		return Image{}, 0, false, ErrUnauthorized
 	}
 	if img.Kind == ImageThumb {
@@ -62,4 +66,17 @@ func RankedCardThumb(img Image, rank int) Image {
 		out.Kind = ImageThumb
 	}
 	return out
+}
+
+type plainRowArtworkKey struct{}
+
+// WithPlainRowArtwork is for clients that reuse posters across rows. Old
+// ranked grants can still authorize the underlying plain poster.
+func WithPlainRowArtwork(ctx context.Context) context.Context {
+	return context.WithValue(ctx, plainRowArtworkKey{}, true)
+}
+
+func PlainRowArtwork(ctx context.Context) bool {
+	plain, _ := ctx.Value(plainRowArtworkKey{}).(bool)
+	return plain
 }

@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // ProjectTools use the same draft service as human editing. Drafts are
@@ -50,7 +53,7 @@ func ProjectTools(s *Studio) []tools.Tool {
 		}
 		return tools.Result{Data: readableProject(p)}, nil
 	}
-	create := tools.Tool{Name: "studio_project_create", Title: "Create Studio draft", Description: "Create a saved plugin draft from template content_kind (a new library), list (Home rows and collections), local_files, notification, ranking, tool or page (console page; only when asked). Drafts are sandboxed and never installed, so this applies immediately. Read the saved source before editing it.", Audience: tools.AudienceOwner, Owner: "builtin", InputSchema: json.RawMessage(`{"type":"object","required":["template","name"],"properties":{"template":{"type":"string"},"name":{"type":"string"},"pluginId":{"type":"string"}},"additionalProperties":false}`)}
+	create := tools.Tool{Name: "studio_project_create", Title: "Create Studio draft", Description: "Create a saved plugin draft from template content_kind (a new library), list (Home rows and collections), notification, ranking, tool or page (console page; only when asked). Drafts are sandboxed and never installed, so this applies immediately. Read the saved source before editing it.", Audience: tools.AudienceOwner, Owner: "builtin", InputSchema: json.RawMessage(`{"type":"object","required":["template","name"],"properties":{"template":{"type":"string"},"name":{"type":"string"},"pluginId":{"type":"string"}},"additionalProperties":false}`)}
 	create.Execute = func(ctx context.Context, _ tools.Principal, input map[string]any) (tools.Result, error) {
 		template, err := reqString(input, "template", 64)
 		if err != nil {
@@ -130,14 +133,20 @@ func ProjectTools(s *Studio) []tools.Tool {
 		}
 		return tools.Result{Data: data}, nil
 	}
-	return []tools.Tool{read, create, save}
+	projectTools := []tools.Tool{read, create, save}
+	for i := range projectTools {
+		projectTools[i].Visible = func(_ context.Context, p tools.Principal) bool {
+			return p.Surface == "console" && p.Route == "/plugins/studio"
+		}
+	}
+	return projectTools
 }
 
 // renderedPreview runs the saved page the way the owner sees it, so the
 // model can catch output that compiles but renders wrong: literal
 // "${...}" text from a quoted template, or "$t:" keys in view data.
 func renderedPreview(ctx context.Context, s *Studio, p *Project) map[string]any {
-	prev, err := s.PreviewProject(ctx, p.ID, p.DefaultPage, "", nil)
+	prev, err := s.PreviewProject(context.WithValue(ctx, offlinePreviewKey{}, true), p.ID, p.DefaultPage, "", nil)
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
@@ -158,10 +167,10 @@ func renderedPreview(ctx context.Context, s *Studio, p *Project) map[string]any 
 	}
 	spec, data := string(prev.Spec), string(prev.Data)
 	if len(spec) > 6<<10 {
-		spec = spec[:6<<10] + "…"
+		spec = textclip.Bytes(spec, 6<<10) + "…"
 	}
 	if len(data) > 4<<10 {
-		data = data[:4<<10] + "…"
+		data = textclip.Bytes(data, 4<<10) + "…"
 	}
 	out["spec"], out["data"] = spec, data
 	return out
@@ -256,6 +265,12 @@ func fileWindow(p *Project, name, src string, offset int) map[string]any {
 	}
 	if end == offset {
 		end = min(len(src), offset+fileWindowSize)
+		// A long line has no newline to split on. Leave any partial rune
+		// for the next window, which starts at this same byte offset.
+		limit := max(offset+1, end-(utf8.UTFMax-1))
+		for end < len(src) && end > limit && !utf8.RuneStart(src[end]) {
+			end--
+		}
 	}
 	out := map[string]any{
 		"id": p.ID, "updatedAt": p.UpdatedAt, "file": name, "size": len(src),
@@ -317,21 +332,26 @@ type jsonPatch struct {
 // applyJSONPatch applies remove, replace and add operations (RFC 6902) to
 // a JSON document and returns it formatted like Studio's other files.
 func applyJSONPatch(src string, ops []jsonPatch) (string, error) {
-	var doc any
-	if err := json.Unmarshal([]byte(src), &doc); err != nil {
+	doc, err := decodePatchJSON(src)
+	if err != nil {
 		return "", fmt.Errorf("is not valid JSON: %w", err)
 	}
 	for _, op := range ops {
+		tokens, err := pointerTokens(op.Path)
+		if err != nil {
+			return "", fmt.Errorf("%s %q: %w", op.Op, op.Path, err)
+		}
 		var val any
 		if op.Op != "remove" {
 			if len(op.Value) == 0 {
 				return "", fmt.Errorf("%s %s needs a value", op.Op, op.Path)
 			}
-			if err := json.Unmarshal(op.Value, &val); err != nil {
+			val, err = decodePatchJSON(string(op.Value))
+			if err != nil {
 				return "", fmt.Errorf("%s %s: %w", op.Op, op.Path, err)
 			}
 		}
-		next, err := patchAt(doc, pointerTokens(op.Path), op.Op, val)
+		next, err := patchAt(doc, tokens, op.Op, val)
 		if err != nil {
 			return "", fmt.Errorf("%s %s: %w", op.Op, op.Path, err)
 		}
@@ -340,15 +360,40 @@ func applyJSONPatch(src string, ops []jsonPatch) (string, error) {
 	return prettyJSON(doc), nil
 }
 
-func pointerTokens(path string) []string {
-	if path == "" || path == "/" {
-		return nil
+func decodePatchJSON(src string) (any, error) {
+	dec := json.NewDecoder(strings.NewReader(src))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
 	}
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("expected one JSON value")
+	}
+	return value, nil
+}
+
+func pointerTokens(path string) ([]string, error) {
+	if path == "" {
+		return nil, nil
+	}
+	if path[0] != '/' {
+		return nil, fmt.Errorf("the path must start with /")
+	}
+	parts := strings.Split(path[1:], "/")
 	for i, p := range parts {
+		for j := 0; j < len(p); j++ {
+			if p[j] != '~' {
+				continue
+			}
+			j++
+			if j == len(p) || (p[j] != '0' && p[j] != '1') {
+				return nil, fmt.Errorf("use ~0 for ~ and ~1 for / in a path")
+			}
+		}
 		parts[i] = strings.ReplaceAll(strings.ReplaceAll(p, "~1", "/"), "~0", "~")
 	}
-	return parts
+	return parts, nil
 }
 
 func patchAt(node any, toks []string, op string, val any) (any, error) {
@@ -388,7 +433,7 @@ func patchAt(node any, toks []string, op string, val any) (any, error) {
 			return append(n, val), nil
 		}
 		i, err := strconv.Atoi(key)
-		if err != nil || i < 0 || i > len(n) || (i == len(n) && !(len(rest) == 0 && op == "add")) {
+		if err != nil || i < 0 || strconv.Itoa(i) != key || i > len(n) || (i == len(n) && !(len(rest) == 0 && op == "add")) {
 			return nil, fmt.Errorf("no index %s", key)
 		}
 		if len(rest) == 0 {

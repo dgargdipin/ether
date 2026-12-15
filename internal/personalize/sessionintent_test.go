@@ -119,6 +119,11 @@ func TestIntentRecordConvertAndHubs(t *testing.T) {
 
 	// Detail opens update scores without reshuffling the page being browsed.
 	// A fresh presentation must still use the newly learned intent.
+	// The startup generic model swaps the fallback Top 10 Today chart for the
+	// shared one when it lands; settle it so only detail opens could move cards.
+	if err := waitGenericReady(h.e, ctx); err != nil {
+		t.Fatal(err)
+	}
 	rows1 := h.e.home(ctx, &u, hc, "", 12, false).Rows
 	share1 := genreShare(rows1, "Horror", KindContinue)
 	comedyTitle := h.cat.titles[movieKey(2, 41)]

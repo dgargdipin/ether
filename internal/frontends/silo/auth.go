@@ -158,9 +158,12 @@ func (i *instance) login(w http.ResponseWriter, r *http.Request) {
 	}
 	token, err := i.host.Identity.SignIn(i.identityContext(r), b.Username, b.Password, device(r))
 	if err != nil {
-		if errors.Is(err, frontend.ErrRateLimited) {
+		switch {
+		case errors.Is(err, frontend.ErrRateLimited):
 			http.Error(w, "Too Many Requests", 429)
-		} else {
+		case errors.Is(err, frontend.ErrIdentityUnavailable):
+			http.Error(w, "Unavailable", 503)
+		default:
 			http.Error(w, "Unauthorized", 401)
 		}
 		return

@@ -13,11 +13,23 @@ type metadataSourceCard struct {
 	ID         core.MetadataSourceID `json:"id"`
 	Name       string                `json:"name"`
 	KeySource  string                `json:"keySource"`
+	MediaTypes []core.MediaType      `json:"mediaTypes"`
 	HasDefault bool                  `json:"hasDefault,omitempty"`
 	Enabled    bool                  `json:"enabled"`
 	Configured bool                  `json:"configured"`
 	Movies     bool                  `json:"movies"`
 	Shows      bool                  `json:"shows"`
+}
+
+func metadataCardMediaTypes(movies, shows bool) []core.MediaType {
+	out := make([]core.MediaType, 0, 2)
+	if movies {
+		out = append(out, core.TypeMovie)
+	}
+	if shows {
+		out = append(out, core.TypeShow)
+	}
+	return out
 }
 
 func (h *Handler) handleMetadataSources(w http.ResponseWriter, _ *http.Request) {
@@ -41,14 +53,27 @@ func (h *Handler) handleMetadataSources(w http.ResponseWriter, _ *http.Request) 
 			cards[i].Configured = cards[i].Enabled && source.Configured()
 			cards[i].Movies, cards[i].Shows = caps.Movies, caps.Shows
 		}
+		cards[i].MediaTypes = metadataCardMediaTypes(cards[i].Movies, cards[i].Shows)
 	}
-	for _, source := range registry.Configured() {
+	for _, source := range registry.All() {
 		if source.ID() == core.MetadataTMDB || source.ID() == core.MetadataTVDB {
 			continue
 		}
 		caps := source.Capabilities()
+		enabled := core.MetadataSourceEnabled(source)
+		mediaTypes := core.MetadataSourceMediaTypes(source)
+		if mediaTypes == nil {
+			mediaTypes = []core.MediaType{}
+		}
 		cards = append(cards, metadataSourceCard{
-			ID: source.ID(), Name: string(source.ID()), KeySource: "none", Enabled: true, Configured: true, Movies: caps.Movies, Shows: caps.Shows,
+			ID:         source.ID(),
+			Name:       core.MetadataSourceName(source),
+			KeySource:  "none",
+			Enabled:    enabled,
+			Configured: enabled && source.Configured(),
+			Movies:     caps.Movies,
+			Shows:      caps.Shows,
+			MediaTypes: mediaTypes,
 		})
 	}
 	resp := map[string]any{"sources": cards}

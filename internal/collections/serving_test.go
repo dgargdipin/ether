@@ -25,11 +25,15 @@ type fakeState struct {
 	mu      sync.Mutex
 	watched map[int64]map[core.RatingKey]bool
 	started map[int64]map[core.RatingKey]bool
+	err     error
 }
 
 func (f *fakeState) GetMany(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
 	out := map[core.RatingKey]core.WatchStatus{}
 	for _, k := range keys {
 		if f.watched[userID][k] {
@@ -402,5 +406,21 @@ func TestPersonalSortRefreshesWhenWatchMembershipChanges(t *testing.T) {
 	}
 	if len(before.Items) != len(after.Items) || !contains(after.Items, core.MovieKey(101)) || contains(after.Items, core.MovieKey(102)) {
 		t.Fatalf("watch-state transition returned stale membership: before=%v after=%v", before.Items, after.Items)
+	}
+	st.mu.Lock()
+	st.err = errors.New("watch state unavailable")
+	st.mu.Unlock()
+	page, err := e.svc.Items(e.ctx, owner, key, 0, 100)
+	if err != nil || len(page.Items) != 0 || page.Total != 0 {
+		t.Fatalf("unwatched items when watch state is down: %+v, %v", page, err)
+	}
+	listed, err := e.svc.List(e.ctx, owner, core.TypeMovie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range listed {
+		if c.Key == key && c.ChildCount != 0 {
+			t.Fatalf("unwatched count when watch state is down: %d", c.ChildCount)
+		}
 	}
 }

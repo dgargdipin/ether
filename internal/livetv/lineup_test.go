@@ -402,3 +402,41 @@ func TestChannelPageOffMatchesDisabled(t *testing.T) {
 		t.Fatalf("off page = %+v, error = %v", page, err)
 	}
 }
+
+// A cold virtual guide may be building when Jellyfin asks for the lineup.
+// A viewer still gets the IPTV channels whose airing policy can be checked.
+func TestAllowedChannelsSkipsColdVirtualGuide(t *testing.T) {
+	ctx := core.WithLiveApp(t.Context(), "jellyfin")
+	s := testService(t, Options{Now: func() time.Time { return guideTestNow }})
+	guide := strings.ReplaceAll(xmltvFixture(3, "a=A"), "</programme>", "<rating><value>G</value></rating></programme>")
+	if _, err := s.ImportSource(ctx, Source{ID: "src", Name: "IPTV", Playlist: m3uFixture("a=A"), Guide: guide}); err != nil {
+		t.Fatal(err)
+	}
+	virtual := testChannel()
+	if _, err := s.SaveChannel(ctx, virtual); err != nil {
+		t.Fatal(err)
+	}
+	flight := &virtualGuideFlight{done: make(chan struct{})}
+	s.virtualGuide.mu.Lock()
+	delete(s.virtualGuide.entries, virtual.ID)
+	s.virtualGuide.inflight = map[string]*virtualGuideFlight{virtual.ID: flight}
+	s.virtualGuide.mu.Unlock()
+	defer func() {
+		s.virtualGuide.mu.Lock()
+		delete(s.virtualGuide.inflight, virtual.ID)
+		close(flight.done)
+		s.virtualGuide.mu.Unlock()
+	}()
+
+	viewer := &core.User{ID: 7, MaxContentRating: "G"}
+	channels, err := s.AllowedChannels(ctx, viewer)
+	if err != nil || len(channels) != 1 || channels[0].GuideID != "a" {
+		t.Fatalf("lineup with a virtual guide in flight: %+v, %v", channels, err)
+	}
+	s.virtualGuide.mu.RLock()
+	_, requested := s.virtualGuide.channelDemand[virtual.ID]
+	s.virtualGuide.mu.RUnlock()
+	if !requested {
+		t.Fatal("cold virtual guide was not requested")
+	}
+}

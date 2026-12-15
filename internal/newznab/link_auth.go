@@ -305,6 +305,14 @@ func (c *Client) resolveLink(rawURL string) (string, error) {
 	return base.ResolveReference(ref).String(), nil
 }
 
+func (c *Client) resolveAuthenticatedLink(rawURL string) (string, error) {
+	resolved, err := c.resolveLink(rawURL)
+	if err != nil {
+		return "", err
+	}
+	return c.authenticateLink(resolved)
+}
+
 // authenticateLink attaches this indexer's credentials (or hydrates
 // StripLinkAuth placeholders) right before fetching a download URL, strictly
 // confined to the indexer's own origin. Off-origin links never receive

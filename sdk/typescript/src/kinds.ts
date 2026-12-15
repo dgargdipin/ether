@@ -46,6 +46,11 @@ import type {
   RawResponse,
   SetupTestRequest,
   SetupTestResult,
+  SetupPairingChallenge,
+  SetupPairingPollRequest,
+  SetupPairingResult,
+  SetupPairingStartRequest,
+  SetupStep,
   SourceCandidate,
   StreamUrlOptions,
 } from "./types.ts";
@@ -111,6 +116,11 @@ export interface FrontendAdapter<S = Record<string, unknown>> {
 
 export interface SetupTester<S = Record<string, unknown>> {
   testSetup(req: SetupTestRequest, ctx: PluginContext<S>): MaybePromise<SetupTestResult>;
+}
+
+export interface SetupPairingProvider<S = Record<string, unknown>> {
+  startPairing(req: SetupPairingStartRequest, ctx: PluginContext<S>): MaybePromise<SetupPairingChallenge>;
+  pollPairing(req: SetupPairingPollRequest, ctx: PluginContext<S>): MaybePromise<SetupPairingResult>;
 }
 
 /** Request an indexer NZB through Ether and get its file list and vault reference. */
@@ -230,6 +240,7 @@ export interface KindHandlers<S = Record<string, unknown>> {
   screenSources?: Map<string, ScreenSourceHandler<S>>;
   screenActions?: Map<string, ScreenActionHandler<S>>;
   setup?: SetupTester<S>;
+  pairing?: SetupPairingProvider<S>;
 }
 
 /** What Ether sends a screen source: the document's arguments with their holes filled. */
@@ -373,6 +384,7 @@ export async function dispatchKinds<S = Record<string, unknown>>(
   handlers: KindHandlers<S>,
   req: RawRequest,
   ctx: PluginContext<S>,
+  setupSteps?: SetupStep[],
 ): Promise<RawResponse | null> {
   const method = (req.method || "GET").toUpperCase();
   const path = (req.path || "/").split("?")[0] ?? "/";
@@ -439,6 +451,17 @@ export async function dispatchKinds<S = Record<string, unknown>>(
     if (!handlers.setup) return err(404, "not_found", "Setup test handler is not registered.");
     const input = { step: String(body.step || parts[1]), fields: body.fields as Record<string, unknown> | undefined };
     return ok(await handlers.setup.testSetup(input, ctx));
+  }
+  if (method === "POST" && parts.length === 3 && parts[0] === "setup") {
+    const step = setupSteps?.find((step) => step.key === parts[1]);
+    if (step?.pairing && (path === step.pairing.start || path === step.pairing.poll)) {
+      if (!handlers.pairing) return err(404, "not_found", "Setup pairing handler is not registered.");
+      if (path === step.pairing.start) {
+        return ok(await handlers.pairing.startPairing({ step: step.key }, ctx));
+      }
+      if (typeof body.handle !== "string") return err(400, "invalid_handle", "A pairing handle is required.");
+      return ok(await handlers.pairing.pollPairing({ step: step.key, handle: body.handle }, ctx));
+    }
   }
 
   if (parts.length === 4 && (parts[0] === "screens" || parts[0] === "surfaces") && (parts[2] === "sources" || parts[2] === "actions")) {

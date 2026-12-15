@@ -81,12 +81,19 @@ func (e *etheLabEngine) Prefetch(ctx context.Context, _ string, _ []byte, _, _ i
 // Observe the real non-blocking scheduling seam without starting work from a test.
 type observedRefillResolver struct {
 	*resolver.Service
-	scheduled chan (<-chan struct{})
+	scheduled     chan (<-chan struct{})
+	warmScheduled chan (<-chan struct{})
 }
 
 func (r *observedRefillResolver) RefillSearchCache(title *core.Title) <-chan struct{} {
 	done := r.Service.RefillSearchCache(title)
 	r.scheduled <- done
+	return done
+}
+
+func (r *observedRefillResolver) RefillWarmupSearchCache(title *core.Title) <-chan struct{} {
+	done := r.Service.RefillWarmupSearchCache(title)
+	r.warmScheduled <- done
 	return done
 }
 
@@ -167,7 +174,11 @@ func (x *etheLab) start(t *testing.T) {
 	t.Helper()
 	// A nil resolver DB ensures there are no owner pins or remembered candidates.
 	x.rs = resolver.New(x.idx, nil, nil, x.cfg, resolver.Options{Now: func() time.Time { return fixedNow }})
-	x.observed = &observedRefillResolver{Service: x.rs, scheduled: make(chan (<-chan struct{}), 16)}
+	x.observed = &observedRefillResolver{
+		Service:       x.rs,
+		scheduled:     make(chan (<-chan struct{}), 16),
+		warmScheduled: make(chan (<-chan struct{}), 16),
+	}
 	var err error
 	x.mgr, err = playback.New(playback.Deps{Catalog: x.f.catalog, State: x.f.state, Resolver: x.observed, Engine: x.engine, Transcoder: x.f.trans, SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return x.rs.ProfileFor(c, u) }, DB: x.db, NativeProbe: func(_ context.Context, s core.MediaSource) (*core.MediaInfo, error) {
 		info := sampleInfo
@@ -344,8 +355,13 @@ func TestResumedDetailRefillDoesNotWaitOrChangeSource(t *testing.T) {
 		t.Fatal("second client warm refused")
 	}
 	x.waitWarm(t)
-	if duplicate := x.scheduledRefill(t); duplicate != done {
-		t.Fatal("clients did not share refill")
+	select {
+	case duplicate := <-x.observed.warmScheduled:
+		if duplicate != done {
+			t.Fatal("detail and warm-up did not share refill")
+		}
+	default:
+		t.Fatal("remembered release warm-up did not request a refill")
 	}
 	// Resolver owns refill, so even manager closure must not strand or cancel it.
 	x.mgr.Close()
@@ -407,14 +423,29 @@ func TestResumedDetailRefillFailureKeepsMedia(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			x := newEtheLab(t, true, "offline-1", 3)
 			x.idx.setSearchResult(nil, tc.err)
-			x.detail(t, "first")
+			x.idx.release = make(chan struct{})
+			// Publish a menu with placeholders and the remembered Auto before
+			// letting the refill finish. The next read must use its outcome.
+			if media := x.detail(t, "search-blocked"); len(media) != 4 {
+				t.Fatalf("in-flight search: Media=%d, want Auto and three placeholders", len(media))
+			}
 			x.assertNoWarm(t)
-			waitResumeRefill(t, x.scheduledRefill(t))
+			done := x.scheduledRefill(t)
+			close(x.idx.release)
+			waitResumeRefill(t, done)
 			media := x.detail(t, tc.name)
-			// Settings reserve Auto plus three stable placeholders from the
-			// first response, even when discovery/refill finds no releases.
-			if len(media) != 4 || media[0]["id"] != float64(x.title.Key) {
-				t.Fatal("unsuccessful search must retain the configured menu and Auto identity")
+			// A failed or budget-limited search keeps Auto plus the three
+			// placeholders. A search that completed and found nothing drops the
+			// placeholders it could not fill, leaving Auto.
+			want := 4
+			if tc.err == nil {
+				want = 1
+			}
+			if len(media) != want {
+				t.Fatalf("completed search: Media=%d, want %d", len(media), want)
+			}
+			if media[0]["id"] != float64(x.title.Key) {
+				t.Fatalf("completed search: Auto ID=%v, want %s", media[0]["id"], x.title.Key)
 			}
 			remembered, releaseID, ok := x.mgr.ResumedTracks(t.Context(), &ownerUser, x.title.Key, x.caps)
 			if !ok || releaseID != "offline-1" {

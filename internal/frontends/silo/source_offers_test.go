@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 )
 
 type testSourceOffers struct {
@@ -174,38 +175,79 @@ func TestDetailSourceOfferFlowsThroughPlaybackAndSessionCheck(t *testing.T) {
 	}
 }
 
-func TestEstimatedAlternativeKeepsUnknownFacts(t *testing.T) {
+func TestEstimatedVersionsShowKnownReleaseFacts(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 7}
 	key := frontend.RatingKey(1000000000000001)
 	media := frontend.MediaInfo{Estimated: true, Container: "mp4", Size: 123456, Duration: time.Hour, BitrateKbps: 9000, Streams: []frontend.StreamInfo{{Type: "video", Codec: "h264", Height: 1080}}}
+	release := frontend.Release{
+		ID: "release", Name: "Example.1080p.mkv", Size: 6 << 30, Indexer: "private-indexer",
+		Info: frontend.ReleaseInfo{Height: 1080, AudioCodec: "eac3", Channels: "5.1"},
+	}
+	display := quality.VariantDisplay(frontend.ReleaseVariant{Release: release, Info: media}, true)
+	slot := frontend.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUiLCJvIjoxfQ"
 	exp := frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
-		return frontend.ItemDetail{Title: frontend.Title{Key: key, Type: "movie"}, Versions: []frontend.Version{{ID: "cut", Media: media}}}, nil
+		return frontend.ItemDetail{Title: frontend.Title{Key: key, Type: "movie"}, Versions: []frontend.Version{{ID: "cut", Media: media}, {ID: slot, ReleaseID: release.ID, Media: media, Display: display}}}, nil
 	}}
 	calls := 0
 	sessions := frontendtest.Sessions{PlanFunc: func(context.Context, frontend.PlanRequest) (frontend.PlayPlan, error) {
 		calls++
 		return frontend.PlayPlan{}, nil
 	}}
-	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}, Experience: exp, Sessions: sessions, VersionHandles: testVersionHandles{}, SourceOffers: testSourceOffers{}, Capabilities: frontendtest.Capabilities{}})
+	offers := testSourceOffers{issue: func(scope frontend.VersionScope, targets []frontend.SourceOfferTarget) ([]frontend.SourceOffer, error) {
+		if len(targets) != 2 || targets[0].ListedRelease != "" || targets[1].ListedRelease != release.ID {
+			t.Fatalf("version rows issued the wrong targets: %+v", targets)
+		}
+		return (testSourceOffers{}).IssueBatch(context.Background(), scope, targets)
+	}}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}, Experience: exp, Sessions: sessions, VersionHandles: testVersionHandles{}, SourceOffers: offers, Capabilities: frontendtest.Capabilities{}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("GET", "/api/v2/watch/"+ids.RatingKeyGUID(key), nil)
-	r.Header.Set("Authorization", "Bearer grant")
-	r.Header.Set("X-Silo-Device-Id", "tv")
-	w := httptest.NewRecorder()
-	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || calls != 0 {
-		t.Fatalf("detail resolved outside DetailPlanner: %d %s calls=%d", w.Code, w.Body.String(), calls)
-	}
-	for _, want := range []string{`"file_size":0`, `"duration_seconds":0`, `"bitrate":0`, `"codec_video":""`, `"resolution":""`, `"file_id":"101"`} {
-		if !strings.Contains(w.Body.String(), want) {
-			t.Errorf("missing unknown sentinel %s: %s", want, w.Body.String())
+	keyGUID := ids.RatingKeyGUID(key)
+	for _, path := range []string{"/api/v2/catalog/items/" + keyGUID, "/api/v2/catalog/items/" + keyGUID + "/versions", "/api/v2/watch/" + keyGUID} {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("Authorization", "Bearer grant")
+		r.Header.Set("X-Silo-Device-Id", "tv")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != 200 || calls != 0 {
+			t.Fatalf("%s: %d %s, plan calls=%d", path, w.Code, w.Body.String(), calls)
 		}
-	}
-	for _, absent := range []string{`"video_tracks"`, `"audio_tracks"`, `"file_name"`, `"playback_variants"`} {
-		if strings.Contains(w.Body.String(), absent) {
-			t.Errorf("invented fact %s: %s", absent, w.Body.String())
+		var payload struct {
+			Versions []struct {
+				FileID      string `json:"file_id"`
+				Size        int64  `json:"file_size"`
+				Resolution  string `json:"resolution"`
+				Audio       string `json:"codec_audio"`
+				Label       string `json:"quality_label"`
+				ReleaseName string `json:"release_name"`
+				FileName    string `json:"file_name"`
+			} `json:"versions"`
+			Items json.RawMessage `json:"items"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Items != nil {
+			if err := json.Unmarshal(payload.Items, &payload.Versions); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(payload.Versions) != 2 {
+			t.Fatalf("%s: versions = %+v", path, payload.Versions)
+		}
+		unknown, known := payload.Versions[0], payload.Versions[1]
+		if unknown.FileID != "101" || unknown.Size != 0 || unknown.Resolution != "" || unknown.FileName != "" {
+			t.Errorf("%s: estimated media published as known: %+v", path, unknown)
+		}
+		if known.FileID != "102" || known.Size != 6<<30 || known.Resolution != "1080p" || known.Audio != "eac3" ||
+			known.Label != "1080p · DD+ 5.1 · 6.0 GB" || known.ReleaseName != release.Name || known.FileName != "Untitled - 1080p.mp4" {
+			t.Errorf("%s: missing version facts: %+v", path, known)
+		}
+		for _, absent := range []string{`"video_tracks"`, `"audio_tracks"`, `"playback_variants"`, release.Indexer} {
+			if strings.Contains(w.Body.String(), absent) {
+				t.Errorf("%s: unexpected %q in %s", path, absent, w.Body.String())
+			}
 		}
 	}
 }

@@ -51,7 +51,7 @@ func TestReleaseVersionSourcesCarryProbedAudioTracksOnAutoAndVariants(t *testing
 			key := frontend.MovieKey(1)
 			auto := i.defaultMediaSource(req, viewer, "tok", key)
 
-			got := i.releaseVersionSourcesFor(req, scope, key, "", variants, auto)
+			got := i.releaseVersionSourcesWith(req, scope, key, frontend.Title{}, variants, auto, nil)
 			if len(got) != 2 {
 				t.Fatalf("sources = %d, want 2", len(got))
 			}
@@ -112,7 +112,7 @@ func TestReleaseVersionSourcesApplyViewerTrackDefaults(t *testing.T) {
 	key := frontend.MovieKey(1)
 	auto := i.defaultMediaSource(req, viewer, "tok", key)
 
-	got := i.releaseVersionSourcesFor(req, scope, key, "ja", variants, auto)
+	got := i.releaseVersionSourcesWith(req, scope, key, frontend.Title{Language: "ja"}, variants, auto, nil)
 	if len(got) != 2 {
 		t.Fatalf("sources = %d, want 2", len(got))
 	}

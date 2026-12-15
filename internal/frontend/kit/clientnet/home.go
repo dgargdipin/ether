@@ -7,15 +7,33 @@ import (
 	"strings"
 )
 
-// ValidateHomeEntry accepts an IP, a non-wildcard CIDR or a dotted DNS name.
+// InvalidHomeEntry explains the formats accepted by the Home networks field.
+const InvalidHomeEntry = "Enter a specific address, such as 192.168.7.129, 192.168.7.0/24, or home.example.com."
+
+// NormalizeHomeEntry accepts an IP, a specific subnet, a dotted host name,
+// or a pasted HTTP(S) address. A URL adds only that host, never a subnet.
+func NormalizeHomeEntry(raw string) (string, error) {
+	entry := strings.TrimSpace(raw)
+	if strings.Contains(entry, "://") {
+		address, err := ParsePublishedAddress(entry)
+		if err != nil {
+			return "", errors.New(InvalidHomeEntry)
+		}
+		entry = address.Host
+	}
+	if _, err := ParseProxyEntry(entry); err == nil {
+		return entry, nil
+	}
+	if _, ok := homeHostName(entry); ok {
+		return entry, nil
+	}
+	return "", errors.New(InvalidHomeEntry)
+}
+
+// ValidateHomeEntry checks that an entry can be used for playback locality.
 func ValidateHomeEntry(raw string) error {
-	if _, err := ParseProxyEntry(raw); err == nil {
-		return nil
-	}
-	if _, ok := homeHostName(raw); ok {
-		return nil
-	}
-	return errors.New("enter a specific IP address, subnet, or fully qualified host name")
+	_, err := NormalizeHomeEntry(raw)
+	return err
 }
 
 func homeHostName(raw string) (string, bool) {

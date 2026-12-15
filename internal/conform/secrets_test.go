@@ -20,3 +20,10 @@ func TestRedactSecrets(t *testing.T) {
 		t.Fatal("sensitive value remained")
 	}
 }
+
+func TestRedactSecretsKeepsPlainTextAfterJSONPrefix(t *testing.T) {
+	got := RedactSecrets(Response{Body: []byte("200 OK token=supersecret123")}, "supersecret123")
+	if string(got.Body) != "200 OK token=[REDACTED]" {
+		t.Fatalf("body = %q", got.Body)
+	}
+}

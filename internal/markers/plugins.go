@@ -2,8 +2,11 @@ package markers
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,7 +36,7 @@ func (s *Service) PutPlugin(ctx context.Context, key core.RatingKey, d time.Dura
 	return err
 }
 
-func (s *Service) mergeSources(ctx context.Context, key core.RatingKey, d time.Duration, chapters, introdb []Marker) []Marker {
+func (s *Service) mergeSources(ctx context.Context, key core.RatingKey, d time.Duration, chapters, introdb []Marker) ([]Marker, error) {
 	if enabled, _, _, _ := s.lookup(); !enabled {
 		introdb = nil
 	}
@@ -43,52 +46,66 @@ func (s *Service) mergeSources(ctx context.Context, key core.RatingKey, d time.D
 	}
 	skipdb := s.skipDBEnabled()
 	if len(order) == 0 {
-		if !skipdb {
-			return merge(chapters, introdb)
-		}
-		order = []string{"chapter", "theintrodb", SkipDBSource}
-	} else if skipdb {
-		hasSkipDB := false
-		for _, source := range order {
-			if source == SkipDBSource {
-				hasSkipDB = true
-				break
-			}
-		}
-		if !hasSkipDB {
+		order = []string{"chapter", "theintrodb"}
+		if skipdb {
 			order = append(order, SkipDBSource)
 		}
+	} else if skipdb && !slices.Contains(order, SkipDBSource) {
+		order = append(slices.Clone(order), SkipDBSource)
 	}
 	var out []Marker
+	var problems []error
 	seen := map[string]bool{}
+	claimed := map[string]bool{}
 	for _, source := range order {
-		if seen[source] {
+		if seen[source] || (source == SkipDBSource && !skipdb) {
 			continue
 		}
 		seen[source] = true
-		if source == SkipDBSource && !skipdb {
-			continue
-		}
+		var rows []Marker
 		switch source {
 		case "chapter":
-			out = merge(out, chapters)
+			rows = chapters
 		case "theintrodb":
-			out = merge(out, introdb)
+			rows = introdb
 		default:
-			if s.o.DB == nil {
-				continue
-			}
-			var raw string
-			err := s.o.DB.QueryRowContext(ctx, `SELECT ranges FROM markers_plugin_cache WHERE rating_key=? AND runtime_ms=? AND source=? AND expires_at>?`, int64(key), d.Milliseconds(), source, s.o.Now().Unix()).Scan(&raw)
-			if err == nil {
-				var rows []Marker
-				if json.Unmarshal([]byte(raw), &rows) == nil {
-					out = merge(out, rows)
-				}
+			var err error
+			rows, err = s.cachedPlugin(ctx, key, d, source)
+			if err != nil {
+				problems = append(problems, err)
 			}
 		}
+		first := len(out)
+		for _, m := range dropMovieBumpers(key, rows) {
+			if !claimed[m.Type] && valid(m, d) {
+				out = append(out, m)
+			}
+		}
+		// A winning source may contribute more than one range of its kind.
+		for _, m := range out[first:] {
+			claimed[m.Type] = true
+		}
 	}
-	return out
+	return out, errors.Join(problems...)
+}
+
+func (s *Service) cachedPlugin(ctx context.Context, key core.RatingKey, d time.Duration, source string) ([]Marker, error) {
+	if s.o.DB == nil {
+		return nil, nil
+	}
+	var raw string
+	err := s.o.DB.QueryRowContext(ctx, `SELECT ranges FROM markers_plugin_cache WHERE rating_key=? AND runtime_ms=? AND source=? AND expires_at>?`, int64(key), d.Milliseconds(), source, s.o.Now().Unix()).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read marker cache for %s: %w", source, err)
+	}
+	var rows []Marker
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+		return nil, fmt.Errorf("decode marker cache for %s: %w", source, err)
+	}
+	return rows, nil
 }
 
 // DeletePlugin removes cached results when a plugin is disabled or removed.

@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -138,6 +139,7 @@ func codecInPlainTitle(product string) bool {
 func projectStreamTitles(out []model.Stream, src []int, info frontend.MediaInfo, pr *Request) {
 	for i := range out {
 		st := info.Streams[src[i]]
+		st.Language = cmp.Or(st.Language, st.ImplicitLanguage)
 		out[i].Language = trackLanguage(st.Language, pr.Language)
 		out[i].ExtendedDisplayTitle = composeTrackTitle(st, pr.Language, true)
 		out[i].DisplayTitle = untitledTrack(st, pr.Language, st.Type == "audio")

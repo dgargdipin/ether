@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// MaxImagePageTitles is the maximum number of titles in a single artwork signing request.
+const MaxImagePageTitles = 10000
+
 var ErrImageBatchLimit = errors.New("frontend: invalid artwork batch")
 
 // ImageGrantRequest asks for one authorized image on one authenticated session.
@@ -252,6 +255,10 @@ func ArtworkRowsFrom(ctx context.Context) *ArtworkRows {
 // ImmutableArtworkPrefix marks grants whose descriptor pins a TMDB image path.
 const ImmutableArtworkPrefix = "immutable-artwork/"
 
+// PersonalPosterPrefix marks a lazily extracted video frame poster for a
+// personal local file (`personal-poster/<fileID>/<mtimeNano>`).
+const PersonalPosterPrefix = "personal-poster/"
+
 // LibraryCollagePrefix marks a generated library-view collage. The remainder
 // is the hex identity of the view and the child posters it was built from.
 const LibraryCollagePrefix = "library-collage/"
@@ -373,16 +380,18 @@ const ViewerAvatarPrefix = "viewer-avatar/"
 // ViewerAvatarImage returns the shared artwork descriptor for a Plex-linked
 // viewer's avatar, or false when the viewer has no Plex link or valid avatar URL.
 func ViewerAvatarImage(v *Viewer) (Image, bool) {
-	if v == nil || v.ID <= 0 || v.PlexID <= 0 {
+	if v == nil || v.ID <= 0 {
 		return Image{}, false
 	}
 	raw := strings.TrimSpace(v.Thumb)
 	if raw == "" {
 		return Image{}, false
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
-		return Image{}, false
+	if !strings.HasPrefix(raw, "/ether/api/profile-photo/") {
+		u, err := url.Parse(raw)
+		if v.PlexID <= 0 || err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+			return Image{}, false
+		}
 	}
 	sum := sha256.Sum256([]byte("viewer-avatar-v1\x00" + raw))
 	digest := hex.EncodeToString(sum[:16])

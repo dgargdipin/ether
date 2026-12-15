@@ -27,7 +27,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/telemetry"
 	"github.com/braedonsaunders/ether/internal/yenc"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Defaults for Options.
@@ -518,7 +521,10 @@ func (f *Fetcher) fetchPart(ctx context.Context, messageID string, groups []stri
 func articlePart(part *yenc.Part) core.ArticlePart {
 	h := part.Header
 	ap := core.ArticlePart{Name: h.Name, FileSize: h.Size, Part: h.Part, Total: h.Total, Begin: h.Begin, End: h.End}
-	if ap.Part == 0 {
+	if ap.Part == 0 && h.Multipart {
+		ap.Part = part.Trailer.Part
+	}
+	if ap.Part == 0 && !h.Multipart {
 		ap.Part, ap.Total = 1, max(h.Total, 1)
 	}
 	return ap
@@ -541,6 +547,51 @@ func validateArticleSlot(ctx context.Context, part *yenc.Part) error {
 	return nil
 }
 
+// poolWaitKey carries a *time.Duration in the context of a body fetch. The
+// body wait writes the time its flight spent waiting for a connection into it
+// when the flight completes, so the fetch log can report pool wait.
+type poolWaitKey struct{}
+
+// hedgedKey carries the telemetry-only flag for a live fetch.
+type hedgedKey struct{}
+
+// bodyOutcome classifies a body fetch's error for the debug log.
+func bodyOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, ErrNoSuchArticle):
+		return "no-such-article"
+	case logredact.ErrorKind(err) == "timeout":
+		return "timeout"
+	default:
+		return "other"
+	}
+}
+
+// logBodyFetch is called only when debug logging is enabled.
+func (f *Fetcher) logBodyFetch(p *pool, prio core.Priority, part *yenc.Part, byteField string, bytes int64, duration, poolWait time.Duration, hedged bool, err error) {
+	n := f.bodyLogSeq.Add(1)
+	if n%50 != 1 && duration < 500*time.Millisecond {
+		return
+	}
+	var decoded int
+	if part != nil {
+		decoded = len(part.Data)
+	}
+	f.log.Debug("usenet: body fetched",
+		"provider", cmp.Or(p.cfg.Name, p.cfg.ID),
+		"prio", prio,
+		byteField, bytes,
+		"decoded_bytes", decoded,
+		"duration", duration,
+		"pool_wait", poolWait,
+		"hedged", hedged,
+		"outcome", bodyOutcome(err),
+		"sample_seq", n,
+	)
+}
+
 // bodyChain fetches one article through the ordinary coalesced provider
 // chain. serving, when set, tracks the provider currently being asked.
 func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[pool], progress *core.ArticleProgress) (*yenc.Part, error) {
@@ -549,7 +600,7 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 	req := routeReq{prio: rprio}
 	metered := core.MeteredUsenetBody(ctx)
 	if !metered {
-		req.joinable = func(p *pool) bool { return p.joinable(id, groups, rprio) }
+		req.joinable = func(p *pool) bool { return p.joinableLimited(id, groups, rprio, articleDecodeLimit(ctx)) }
 	}
 	err := f.each(ctx, id, "fetch-body", req, func(ctx context.Context, p *pool) error {
 		if core.IsBackgroundCheck(ctx) {
@@ -573,33 +624,41 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 		if serving != nil {
 			serving.Store(p)
 		}
-		start := time.Now()
+		debug := debuggate.Enabled(ctx, f.log)
+		var start time.Time
+		var poolWait *time.Duration
+		bctx := ctx
+		var waitSpan trace.Span
+		if telemetry.Enabled() {
+			bctx, waitSpan = startBodyTrace(ctx, prio, "usenet.body.wait", telemetryProvider(p))
+		}
+		if debug || waitSpan != nil {
+			poolWait = new(time.Duration)
+			bctx = context.WithValue(bctx, poolWaitKey{}, poolWait)
+		}
+		if prio == core.PriorityLive || debug {
+			start = time.Now()
+		}
 		var wire int64
-		part, wire, e = p.body(ctx, id, groups, prio, progress)
+		part, wire, e = p.body(bctx, id, groups, prio, progress)
+		p.reportPlaybackTimeout(ctx, e)
 		settle(wire)
 		if e == nil {
 			e = validateArticleSlot(ctx, part)
 		}
-		if e == nil {
-			debug := debuggate.Enabled(ctx, f.log)
-			var d time.Duration
-			if prio == core.PriorityLive || debug {
-				d = time.Since(start)
-			}
-			if prio == core.PriorityLive {
-				p.noteLiveFetch(d)
-			}
-			if debug {
-				if n := f.bodyLogSeq.Add(1); n%50 == 1 || d >= 500*time.Millisecond {
-					f.log.Debug("usenet: body fetched",
-						"prio", prio,
-						"wire_bytes", wire,
-						"decoded_bytes", len(part.Data),
-						"duration", d,
-						"sample_seq", n,
-					)
-				}
-			}
+		if waitSpan != nil {
+			hedged, _ := ctx.Value(hedgedKey{}).(*atomic.Bool)
+			waitSpan.SetAttributes(
+				attribute.Bool("usenet.hedged", hedged != nil && hedged.Load()),
+				attribute.Int64("usenet.pool_wait_ms", poolWait.Milliseconds()),
+			)
+			finishBodyTrace(waitSpan, bodyTraceOutcome(ctx, e))
+		}
+		if e == nil && prio == core.PriorityLive {
+			p.noteLiveFetch(time.Since(start))
+		}
+		if debug {
+			f.logBodyFetch(p, prio, part, "settlement_bytes", wire, time.Since(start), *poolWait, false, e)
 		}
 		return e
 	})
@@ -611,29 +670,41 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 // spend the probe's allowance or be interrupted by its byte limit.
 func (p *pool) meteredBody(ctx context.Context, id string, groups []string, prio core.Priority) (*yenc.Part, error) {
 	var part *yenc.Part
-	err := p.withConn(ctx, prio, func(c *Conn) error {
+	var waitStart time.Time
+	if telemetry.Enabled() {
+		waitStart = time.Now()
+	}
+	err := p.withConn(ctx, prio, func(c *Conn) (err error) {
+		var poolWait time.Duration
+		if !waitStart.IsZero() {
+			poolWait = time.Since(waitStart)
+			defer func() { waitStart = time.Now() }()
+		}
 		const chunk = 256 << 10
-		if err := core.SpendBackground(ctx, "bytes", "usenet", chunk); err != nil {
+		settle, err := core.ReserveBackground(ctx, "bytes", "usenet", chunk)
+		if err != nil {
 			return err
 		}
-		reserved := int64(chunk)
+		// A chunk is reserved only once the previous one is used up, so
+		// only the latest charge can have bytes to return: keep its
+		// settlement and the wire position it started at.
 		before := c.wireBytes()
 		var spendErr error
 		c.wireConn.readLimit = func(want int) (int, error) {
-			left := reserved - (c.wireBytes() - before)
+			left := chunk - (c.wireBytes() - before)
 			if left == 0 {
-				spendErr = core.SpendBackground(ctx, "bytes", "usenet", chunk)
+				var next func(int64)
+				next, spendErr = core.ReserveBackground(ctx, "bytes", "usenet", chunk)
 				if spendErr != nil {
 					return 0, spendErr
 				}
-				reserved += chunk
-				left = chunk
+				settle, before, left = next, c.wireBytes(), chunk
 			}
 			return min(want, int(left)), nil
 		}
 		defer func() {
 			c.wireConn.readLimit = nil
-			core.SettleBackground(ctx, "bytes", "usenet", reserved, c.wireBytes()-before)
+			settle(c.wireBytes() - before)
 		}()
 		if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
 			if err := c.Group(ctx, groups[0]); err != nil && !errors.Is(err, ErrNoSuchGroup) {
@@ -644,8 +715,12 @@ func (p *pool) meteredBody(ctx context.Context, id string, groups []string, prio
 				return err
 			}
 		}
-		var err error
-		part, err = c.BodyDecode(ctx, id, &yenc.DecodeOptions{MaxSize: p.o.MaxArticleSize})
+		wire := newBodyWire(c)
+		span := beginBodySpan(ctx, p, prio, false)
+		defer func() { span.end(ctx, &wire, part, poolWait, err) }()
+		limit := articleDecodeLimit(ctx)
+		part, err = c.BodyDecode(ctx, id, &yenc.DecodeOptions{MaxSize: articleDecodeSize(p.o.MaxArticleSize, limit)})
+		err = articleDecodeError(err, p.o.MaxArticleSize, limit)
 		if spendErr != nil {
 			_ = c.Close()
 			return spendErr
@@ -696,11 +771,17 @@ func (f *Fetcher) Stat(ctx context.Context, messageID string) (bool, error) {
 	return false, err
 }
 
+// liveStatFanout is the most connections one live or readahead STAT check
+// spreads over, plus connections idle right now on a provider that is not
+// streaming (stat_run.go). Each worker sends shallow batches so serial
+// providers can answer several batches concurrently.
+const liveStatFanout = 16
+
 // StatStream checks a set of articles with pipelined STAT, reporting each
 // article to fn as soon as its fate is decided: present=true the moment any
 // STAT-trusted provider answers 223 (or an untrusted provider's 223 passes BODY
 // verification), and present=false once every provider that could answer said
-// 430 (primary tiers first, then backfill). Results flow per pipelined chunk as
+// 430 (primary tiers first, then backfill). Results flow per pipelined batch as
 // they arrive instead of waiting for the slowest batch, so a caller that only
 // needs the first confirmed miss (a health check) can stop early: fn returning
 // false cancels all outstanding work and StatStream returns nil.
@@ -729,7 +810,10 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 			order = append(order, normalized)
 		}
 	}
-	all, spill := f.route(ctx, routeReq{prio: commandPriority(ctx), health: true}, nil)
+	prio := commandPriority(ctx)
+	slotPrio := statSlotPriority(prio)
+	ordered, balanced := f.orderSnapshot()
+	all, spill := routePools(ctx, routeReq{prio: prio, health: true}, nil, ordered, balanced)
 	evidence := core.ReleaseEvidenceFrom(ctx)
 	completeMiss := func(id string, st *statPending) {
 		if evidence != nil && st.directMisses == len(all) {
@@ -744,7 +828,12 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 	// every missing article undecided.
 	var pools []*pool
 	var firstErr error
+	var cooldown core.EarliestSourceCooldown
 	for _, p := range all {
+		if err := p.brk.accountCooldown(); err != nil {
+			cooldown.Add(err)
+			continue
+		}
 		if err := p.brk.allow(); errors.Is(err, ErrProviderDisabled) {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
@@ -753,154 +842,396 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 		}
 		pools = append(pools, p)
 	}
+	paused := cooldown.Failure()
 	if len(pools) == 0 {
+		if paused != nil {
+			return paused
+		}
 		return fmt.Errorf("%w: %w", ErrNoProviders, firstErr)
+	}
+	if paused != nil && firstErr == nil {
+		firstErr = paused
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	for poolIdx, p := range pools {
-		lastPool := poolIdx == len(pools)-1
-		if len(pend) == 0 {
-			break
+	// Equal-priority providers (one tier) pool their connections: a tier's
+	// articles are spread over all its providers and checked in parallel.
+	var tiers [][]*pool
+	untrusted := make(map[*pool]bool, len(pools))
+	for i, p := range pools {
+		untrusted[p] = p.statTrust.isUntrusted()
+		if i > 0 && samePoolTier(pools[i-1], p, balanced) && untrusted[pools[i-1]] == untrusted[p] {
+			tiers[len(tiers)-1] = append(tiers[len(tiers)-1], p)
+			continue
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		tiers = append(tiers, []*pool{p})
+	}
+	// eligible reports whether p may still be asked about an article: not
+	// asked yet, and its backbone has not already answered 430 (same store,
+	// same answer).
+	eligible := func(st *statPending, p *pool) bool {
+		if slices.Contains(st.asked, p.key) {
+			return false
 		}
-		var ids []string
-		backbone := p.backbone()
-		for _, id := range order {
-			if st, ok := pend[id]; ok {
-				// Another account on this backbone already answered 430:
-				// same store, same answer. It stays pending as missed and
-				// is decided with the others after the last provider.
-				if backbone != "" && slices.Contains(st.backbones, backbone) {
-					continue
-				}
-				ids = append(ids, id)
+		b := p.backbone()
+		return b == "" || !slices.Contains(st.backbones, b)
+	}
+	eligibleIn := func(st *statPending, ps []*pool) bool {
+		for _, p := range ps {
+			if eligible(st, p) {
+				return true
 			}
 		}
-		untrusted := p.statTrust.isUntrusted()
-		var claimedSet map[string]bool
-		if untrusted {
-			claimedSet = make(map[string]bool)
+		return false
+	}
+	// statWorkers is how many connections one pass over n ids uses on p.
+	statWorkers := func(p *pool, n int) int {
+		if n <= 0 {
+			return 0
 		}
-		var workers int
-		if commandPriority(ctx) == core.PriorityPrefetch {
-			pipeLimit := max(1, int(p.statPipeLimit.Load()))
-			connBudget := p.target()
-			if pm := p.sem.stats().PrefetchMax; pm > 0 {
-				connBudget = min(connBudget, pm)
+		if prio == core.PriorityPrefetch {
+			pipeLimit := statDepth(core.PriorityPrefetch, p.statLimiter.limit(), false)
+			connBudget := min(p.target()-1, p.sem.stats().PrefetchMax)
+			return max(1, min(prefetchStatFanout, connBudget, (n+pipeLimit-1)/pipeLimit))
+		}
+		// Live and readahead checks fan out over the provider's connections,
+		// keeping one free for body reads of streams in flight.
+		return max(1, min(liveStatFanout, p.target()-1, n))
+	}
+	finalMiss := func(st *statPending) bool {
+		return paused == nil && !st.uncertain && !eligibleIn(st, pools)
+	}
+	trace := core.StatTraceFrom(ctx)
+	if trace != nil {
+		started := time.Now()
+		_, moved := demoteBeyondRetention(postAge(core.PostedAtFrom(ctx)), ordered)
+		defer trace.Update(func(s *core.StatTraceStats) {
+			s.Wall = time.Since(started)
+			s.RetentionDemoted = max(s.RetentionDemoted, moved)
+		})
+	}
+	// Workers of a finished pass may still be answering a straggler batch
+	// that a re-send already answered; they end with ctx.
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+	live := prio != core.PriorityPrefetch
+	for _, tier := range tiers {
+		for len(pend) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			maxUseful := max(1, (len(ids)+pipeLimit-1)/pipeLimit)
-			workers = max(1, min(connBudget, maxUseful, len(ids)))
-		} else {
-			// Preserve existing 4-way start-up fan-out for live checks.
-			workers = max(1, min(4, p.target(), len(ids)))
-		}
-		chunks := make([][]string, workers)
-		for i, id := range ids {
-			chunks[i%workers] = append(chunks[i%workers], id)
-		}
-		type answer struct {
-			chunk  []string
-			values map[string]bool
-			err    error
-		}
-		answers := make(chan answer, len(chunks))
-		launched := 0
-		for _, chunk := range chunks {
-			if len(chunk) == 0 {
-				continue
+			// Spread the articles still open in this tier over its providers,
+			// preferring providers that can start now and then balancing
+			// assigned IDs against their worker capacities. A retry round
+			// sends a 430 only to peers on a different backbone.
+			passes := make([]*poolPass, len(tier))
+			capacity := make([]int, len(tier))
+			ready := make([]bool, len(tier))
+			for i, p := range tier {
+				passes[i] = &poolPass{p: p}
+				capacity[i] = statWorkers(p, len(pend))
+				ready[i] = p.spare(slotPrio, time.Time{}) > 0
 			}
-			launched++
-			go func(chunk []string) {
-				values, err := p.statMany(ctx, chunk)
-				answers <- answer{chunk: chunk, values: values, err: err}
-			}(chunk)
-		}
-		stopped := false
-		received := 0
-		for ; received < launched && !stopped; received++ {
-			a := <-answers
-			if a.err != nil {
-				if firstErr == nil {
-					firstErr = a.err
-				}
-				if errors.Is(a.err, ErrProviderDisabled) || errors.Is(a.err, ErrAuthFailed) {
-					// Locked out mid-request (bad credentials): this
-					// provider cannot answer and is not counted.
-					continue
-				}
-				// A provider error means a negative from another provider
-				// cannot prove global absence for these articles.
-				for _, id := range a.chunk {
-					if st, ok := pend[id]; ok {
-						st.uncertain = true
-					}
-				}
-				continue
-			}
-			if p == spill {
-				p.spillovers.Add(1)
-				spill = nil // one spill per pass, however many chunks
-			}
-			for id, ok := range a.values {
-				st, still := pend[id]
-				if !still {
-					continue
-				}
+			assigned := 0
+			for _, id := range order {
+				st, ok := pend[id]
 				if !ok {
-					st.missed = true
-					st.directMisses++
-					f.noteMissing(id, p)
-					if backbone != "" {
-						st.backbones = append(st.backbones, backbone)
+					continue
+				}
+				best := -1
+				for i, p := range tier {
+					if !eligible(st, p) {
+						continue
 					}
-					// On the last provider a 430 is final (unless an
-					// earlier provider could not answer): report it now
-					// rather than waiting for the slowest chunk.
-					if lastPool && !st.uncertain {
-						delete(pend, id)
-						completeMiss(id, st)
-						if !fn(st.caller, false) {
-							stopped = true
-							break
+					if best < 0 || (ready[i] && !ready[best]) ||
+						(ready[i] == ready[best] && len(passes[i].ids)*capacity[best] < len(passes[best].ids)*capacity[i]) {
+						best = i
+					}
+				}
+				if best < 0 {
+					continue
+				}
+				passes[best].ids = append(passes[best].ids, id)
+				st.asked = append(st.asked, tier[best].key)
+				assigned++
+			}
+			if assigned == 0 {
+				break
+			}
+			var active []*poolPass
+			for _, ps := range passes {
+				if len(ps.ids) > 0 {
+					active = append(active, ps)
+				}
+			}
+			// Each provider's ids go into one shared queue its workers pull
+			// shallow batches from (stat_run.go). Viewer-facing passes add
+			// workers for connections idle right now beyond the usual
+			// fan-out, spreading the ids evenly over all of them.
+			passStart := time.Now()
+			requests := make(chan statReq)
+			replies := make(chan statReply)
+			done := make(chan struct{})
+			runs := make([]*statRun, 0, len(active))
+			worker := 0
+			for _, ps := range active {
+				p := ps.p
+				n := len(ps.ids)
+				base := statWorkers(p, n)
+				depth := statDepth(prio, p.statLimiter.limit(), live && p.statPipe.together())
+				if depth == 1 {
+					depth = statSequentialBatchSize
+					if !live {
+						depth = prefetchStatPipelineLimit
+					}
+				}
+				extra := 0
+				if live {
+					extra = min(p.statIdleConns(), (n+depth-1)/depth, p.target()-1) - base
+					if extra > 0 && !p.statCanBorrow(slotPrio, true) {
+						extra = 0
+					}
+					extra = max(extra, 0)
+				}
+				pull := min(depth, (n+base+extra-1)/(base+extra))
+				if untrusted[p] {
+					ps.claimed = make(map[string]bool)
+				}
+				run := newStatRun(ps, pull, live, passStart)
+				runs = append(runs, run)
+				for i := range base + extra {
+					workers.Add(1)
+					go func(id int, extra bool) {
+						defer workers.Done()
+						statWorker(ctx, run, id, extra, slotPrio, requests, replies, done)
+					}(worker, i >= base)
+					worker++
+				}
+			}
+			// dispatch hands parked workers of r new batches, or releases
+			// them once r is finished.
+			dispatch := func(r *statRun) {
+				for len(r.parked) > 0 {
+					w := r.next(time.Now())
+					if w == nil {
+						if r.finished() {
+							for _, resp := range r.parked {
+								resp <- nil
+							}
+							r.parked = nil
+						}
+						return
+					}
+					r.parked[0] <- w
+					r.parked = r.parked[1:]
+				}
+			}
+			var passResent, passWon int
+			var passWait time.Duration
+			stopped := false
+			// handle applies one batch's answers; fn returning false sets
+			// stopped.
+			handle := func(rep statReply) {
+				r, w := rep.run, rep.w
+				ps := r.ps
+				p := ps.p
+				r.inflight = slices.DeleteFunc(r.inflight, func(x *statWork) bool { return x == w })
+				for _, id := range w.ids {
+					r.copies[id]--
+				}
+				switch {
+				case errors.Is(rep.err, errStatNoSpare):
+					// Not sent. A batch goes back to the front of the
+					// queue; a re-send is tried again shortly.
+					if w.hedge {
+						r.noRoom(w, time.Now())
+					} else {
+						var back []string
+						for _, id := range w.ids {
+							if !r.answered[id] && !r.queued[id] {
+								back = append(back, id)
+								r.queued[id] = true
+							}
+						}
+						r.queue = append(back, r.queue...)
+					}
+				case rep.err != nil:
+					r.senders[rep.worker] = true
+					if firstErr == nil {
+						firstErr = rep.err
+					}
+					if !errors.Is(rep.err, ErrProviderDisabled) && !errors.Is(rep.err, ErrAuthFailed) {
+						// A provider error means a negative from another
+						// provider cannot prove global absence for these
+						// articles, unless another copy of the batch is
+						// answered (settle).
+						for _, id := range w.ids {
+							if !r.answered[id] {
+								r.errored[id] = true
+							}
 						}
 					}
-					continue
+				default:
+					r.senders[rep.worker] = true
+					r.last = time.Now()
+					r.lats = append(r.lats, rep.took)
+					if w.hedge {
+						passResent += len(w.ids)
+						passWait = max(passWait, w.waited)
+					}
+					if p == spill {
+						p.spillovers.Add(1)
+						spill = nil // one spill per pass, however many batches
+					}
+					backbone := p.backbone()
+					for _, id := range w.ids {
+						ok, answered := rep.values[id]
+						if !answered || r.answered[id] {
+							continue
+						}
+						r.answered[id] = true
+						if w.hedge {
+							passWon++
+						}
+						st, still := pend[id]
+						if !still || stopped {
+							continue
+						}
+						if !ok {
+							st.missed = true
+							st.directMisses++
+							f.noteMissing(id, p)
+							if backbone != "" {
+								st.backbones = append(st.backbones, backbone)
+							}
+							// A 430 is final once no provider in this or a
+							// later tier is left to ask (and no earlier
+							// provider failed to answer): report it now
+							// rather than waiting for the slowest batch.
+							if finalMiss(st) {
+								delete(pend, id)
+								completeMiss(id, st)
+								if !fn(st.caller, false) {
+									stopped = true
+								}
+							}
+							continue
+						}
+						if ps.claimed != nil {
+							ps.claimed[id] = true
+							continue
+						}
+						delete(pend, id)
+						if !fn(st.caller, true) {
+							stopped = true
+						}
+					}
 				}
-				if untrusted {
-					claimedSet[id] = true
-					continue
-				}
-				delete(pend, id)
-				if !fn(st.caller, true) {
-					stopped = true
-					break
-				}
-			}
-		}
-		if stopped {
-			cancel()
-			// Workers send into a buffered channel and observe the
-			// cancelled context; drain so none outlive the return.
-			for ; received < launched; received++ {
-				<-answers
-			}
-			return nil
-		}
-		if untrusted && len(claimedSet) > 0 {
-			claimed := make([]string, 0, len(claimedSet))
-			for _, id := range order {
-				if claimedSet[id] {
-					if _, still := pend[id]; still {
-						claimed = append(claimed, id)
+				for _, id := range w.ids {
+					if r.settle(id) {
+						if st, ok := pend[id]; ok {
+							st.uncertain = true
+						}
 					}
 				}
 			}
-			if f.verifyUntrustedStatClaims(ctx, p, claimed, lastPool, &firstErr, pend, fn) {
+			finished := func() bool {
+				for _, r := range runs {
+					if !r.finished() {
+						return false
+					}
+				}
+				return true
+			}
+			for !stopped && !finished() {
+				// Wake for the earliest straggler re-send an idle worker
+				// could take.
+				var wake <-chan time.Time
+				var timer *time.Timer
+				var at time.Time
+				for _, r := range runs {
+					if len(r.parked) == 0 {
+						continue
+					}
+					if t := r.wakeAt(); !t.IsZero() && (at.IsZero() || t.Before(at)) {
+						at = t
+					}
+				}
+				if !at.IsZero() {
+					timer = time.NewTimer(max(time.Until(at), 0))
+					wake = timer.C
+				}
+				select {
+				case <-ctx.Done():
+					if timer != nil {
+						timer.Stop()
+					}
+					close(done)
+					return ctx.Err()
+				case req := <-requests:
+					r := req.run
+					switch w := r.next(time.Now()); {
+					case w != nil:
+						req.resp <- w
+					case r.finished():
+						req.resp <- nil
+					default:
+						r.parked = append(r.parked, req.resp)
+					}
+				case rep := <-replies:
+					handle(rep)
+					if !stopped {
+						dispatch(rep.run)
+					}
+				case <-wake:
+					for _, r := range runs {
+						dispatch(r)
+					}
+				}
+				if timer != nil {
+					timer.Stop()
+				}
+			}
+			close(done)
+			if trace != nil {
+				conns, depth := 0, 0
+				for _, r := range runs {
+					conns += len(r.senders)
+					if len(r.senders) > 0 {
+						depth = max(depth, r.pull)
+					}
+				}
+				trace.Update(func(s *core.StatTraceStats) {
+					s.Conns = max(s.Conns, conns)
+					s.Depth = max(s.Depth, depth)
+					s.Resent += passResent
+					s.ResentWon += passWon
+					s.ResentWait = max(s.ResentWait, passWait)
+				})
+			}
+			if stopped {
 				cancel()
 				return nil
+			}
+			for _, ps := range active {
+				if len(ps.claimed) == 0 {
+					continue
+				}
+				claimed := make([]string, 0, len(ps.claimed))
+				for _, id := range order {
+					if ps.claimed[id] {
+						if _, still := pend[id]; still {
+							claimed = append(claimed, id)
+						}
+					}
+				}
+				if f.verifyUntrustedStatClaims(ctx, ps.p, claimed, finalMiss, &firstErr, pend, fn) {
+					cancel()
+					return nil
+				}
 			}
 		}
 	}
@@ -913,7 +1244,7 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 		if !still {
 			continue
 		}
-		if st.missed && !st.uncertain {
+		if st.missed && finalMiss(st) {
 			completeMiss(id, st)
 			if !fn(st.caller, false) {
 				return nil
@@ -931,9 +1262,9 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 	return nil
 }
 
-// StatMany checks a set of articles while pipelining commands over several
-// connections to the first available provider. Missing articles are retried
-// through the normal provider chain, preserving block-account backfill.
+// StatMany checks a set of articles while pipelining commands over available
+// connections within a provider tier. Missing articles are retried through
+// the provider chain, preserving block-account backfill.
 // Results are keyed by the message-ids exactly as given. If an error leaves
 // any articles undecided, those IDs are absent from the result.
 func (f *Fetcher) StatMany(ctx context.Context, messageIDs []string) (map[string]bool, error) {
@@ -1003,7 +1334,7 @@ func (f *Fetcher) each(ctx context.Context, id, kind string, req routeReq, op fu
 	// backfill remains immediate; missing/corrupt/auth failures never enter this
 	// loop. One fixed budget spans all probes, so a broken provider cannot turn
 	// retries into an unbounded wave. STAT/health probes keep their fast failure.
-	if kind == "fetch-body" && errors.Is(err, ErrProviderBackoff) && ctxErr(ctx) == nil {
+	if kind == "fetch-body" && errors.Is(err, ErrProviderBackoff) && core.SourceRetryAt(err).IsZero() && ctxErr(ctx) == nil {
 		recovery, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		lastBackoff := err
@@ -1055,12 +1386,26 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 	if kind == "fetch-body" && !core.IsBackgroundCheck(ctx) {
 		hint = core.ProviderMissHintFrom(ctx)
 	}
-	pools, spill := f.route(ctx, req, known)
+	ordered, balanced := f.orderSnapshot()
+	pools, spill := routePools(ctx, req, known, ordered, balanced)
 	if len(pools) == 0 {
 		return ErrNoProviders
 	}
+	// Retention routing (retention.go): the post's age teaches each
+	// provider's retention, and providers past it were moved back by route.
+	var age time.Duration
+	var lacking, asked []*pool
+	if hint != nil {
+		age = postAge(hint.PostedAt())
+		for _, p := range pools {
+			if p.retention.lacks(age) {
+				lacking = append(lacking, p)
+			}
+		}
+	}
 	evidence := core.ReleaseEvidenceFrom(ctx)
 	directMisses := 0
+	var cooldown core.EarliestSourceCooldown
 	var (
 		answered, missing int
 		lastErr, corrupt  error
@@ -1079,6 +1424,10 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 			missing++
 			continue
 		}
+		if err := p.brk.accountCooldown(); err != nil {
+			cooldown.Add(err)
+			continue
+		}
 		if err := p.brk.allow(); errors.Is(err, ErrProviderDisabled) {
 			lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
 			if debug {
@@ -1091,6 +1440,9 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 			prevReason = ""
 		}
 		answered++
+		if lacking != nil {
+			asked = append(asked, p)
+		}
 	attempts:
 		for attempt := 0; attempt <= f.o.Retries; attempt++ {
 			err := op(ctx, p)
@@ -1100,6 +1452,10 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				}
 				if hint != nil {
 					hint.Hit(p.key)
+					p.retention.noteHit(age)
+					if lacking != nil {
+						hint.NoteRetentionRouting(retentionAvoided(ordered, lacking, asked, known, p))
+					}
 				}
 				if p == spill {
 					p.spillovers.Add(1)
@@ -1113,7 +1469,10 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				return cerr
 			}
 			switch {
-			case errors.Is(err, core.ErrBudgetExhausted):
+			case errors.Is(err, errSpeculativePause):
+				lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
+				break attempts
+			case errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, ErrArticleDecodeLimit):
 				return err
 			case errors.Is(err, errArticleSlotMismatch):
 				// Identity is specific to the calling NZB's slot. Do not
@@ -1135,6 +1494,9 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 					hint.Miss(p.key)
 					for _, k := range same {
 						hint.Miss(k)
+					}
+					if age > 0 && hint.WholeFileMiss(p.key) {
+						p.retention.noteWholeMiss(age)
 					}
 				}
 				if debug {
@@ -1165,6 +1527,11 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				}
 				break attempts
 			case errors.Is(err, ErrProviderBackoff):
+				if !core.SourceRetryAt(err).IsZero() {
+					cooldown.Add(err)
+					answered--
+					break attempts
+				}
 				lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
 				if debug {
 					prevReason = "backoff"
@@ -1172,8 +1539,7 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				break attempts
 			default:
 				lastErr = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
-				var ne net.Error
-				if errors.As(err, &ne) && ne.Timeout() {
+				if isTimeoutError(err) {
 					if debug {
 						prevReason = "timeout"
 					}
@@ -1196,6 +1562,9 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				}
 			}
 		}
+	}
+	if paused := cooldown.Failure(); paused != nil && answered == missing && corrupt == nil {
+		return paused
 	}
 	switch {
 
@@ -1523,7 +1892,7 @@ func (f *Fetcher) CheckBodyPart(ctx context.Context, messageID string, groups []
 		var bodyStarted bool
 		var used int64
 		defer func() { settle(used) }()
-		err = p.withConn(ctx, prio, func(c *Conn) error {
+		err = p.withConn(ctx, prio, func(c *Conn) (err error) {
 			before := c.wireBytes()
 			defer func() { used += c.wireBytes() - before }()
 			if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
@@ -1531,6 +1900,9 @@ func (f *Fetcher) CheckBodyPart(ctx context.Context, messageID string, groups []
 					return err
 				}
 			}
+			wire := newBodyWire(c)
+			span := beginBodySpan(ctx, p, prio, false)
+			defer func() { span.end(ctx, &wire, nil, 0, err) }()
 			reader, err := c.Body(ctx, id)
 			bodyStarted = c.bodyStarted
 			if err == nil {
@@ -1598,11 +1970,7 @@ func (p *pool) reserveBackgroundBody(ctx context.Context) (settle func(used int6
 	if !core.IsBackgroundCheck(ctx) {
 		return func(int64) {}, nil
 	}
-	reserved := maxEncodedBody(p.o.MaxArticleSize)
-	if err := core.SpendBackground(ctx, "bytes", "usenet", reserved); err != nil {
-		return nil, err
-	}
-	return func(used int64) { core.SettleBackground(ctx, "bytes", "usenet", reserved, used) }, nil
+	return core.ReserveBackground(ctx, "bytes", "usenet", maxEncodedBody(p.o.MaxArticleSize))
 }
 
 // readBoundedLine reads one CRLF line straight from the connection buffer,
@@ -1629,6 +1997,12 @@ func readBoundedLine(c *Conn) (line []byte, terminator bool, err error) {
 	return line, false, nil
 }
 
+func nextLineIsYencPart(c *Conn) bool {
+	const prefix = "=ypart "
+	next, _ := c.r.Peek(len(prefix))
+	return bytes.Equal(next, []byte(prefix))
+}
+
 // readYencHeader scans to the =ybegin line (skipping a bounded preamble)
 // and parses the following =ypart line of multipart posts.
 func readYencHeader(c *Conn) (yenc.Header, error) {
@@ -1648,7 +2022,7 @@ func readYencHeader(c *Conn) (yenc.Header, error) {
 		if err != nil {
 			return hdr, fmt.Errorf("%w: %w", ErrCorrupt, err)
 		}
-		if hdr.Part <= 0 {
+		if hdr.Part <= 0 && !nextLineIsYencPart(c) {
 			return hdr, nil
 		}
 		line, term, err = readBoundedLine(c)
@@ -1671,11 +2045,11 @@ func validateYencHeader(hdr yenc.Header, maxPart int64, want core.ArticlePart) e
 		return fmt.Errorf("%w: part size %d out of range", ErrCorrupt, hdr.PartSize())
 	}
 	part := hdr.Part
-	if part == 0 {
+	if part == 0 && !hdr.Multipart {
 		part = 1 // single-part post
 	}
 	switch {
-	case want.Part > 0 && part != want.Part:
+	case want.Part > 0 && part > 0 && part != want.Part:
 		return fmt.Errorf("%w: yEnc part %d, want %d", ErrCorrupt, part, want.Part)
 	case want.Total > 0 && hdr.Total > 0 && hdr.Total != want.Total:
 		return fmt.Errorf("%w: yEnc total %d, want %d", ErrCorrupt, hdr.Total, want.Total)

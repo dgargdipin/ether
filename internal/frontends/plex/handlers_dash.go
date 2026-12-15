@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -30,7 +29,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 	if id, ok := manifestRefetchFrom(r.Context()); ok {
 		// A native player refetching the manifest it was just handed (see
 		// authenticateManifestRefetch): serve the running session's MPD only.
-		if hs, ok := s.plexHLSSession(id); ok && hs != nil {
+		if hs, _ := s.plexMediaSession(r, id); hs != nil {
 			if ds, isDASH := hs.(frontend.DASHSession); isDASH {
 				s.serveStreamManifest(w, r, id, ds.ServeManifest)
 				return
@@ -110,7 +109,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 	if ok && entry.key == p.key && entry.userID == pr.User.ID {
 		ps, ok = s.playback().Session(entry.playID)
 		if ok && ps != nil {
-			if entry.info.Estimated && !ps.Info.Estimated {
+			if olderStreamList(entry.info, ps.Info) {
 				ok = false
 			} else {
 				ps = sessionWithInfo(ps, entry.info)
@@ -138,6 +137,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 			s.writeStartErr(w, r, pr, err)
 			return
 		}
+		entry.requested.restartEncoder = entry.requested.restartEncoder || dec.StartupAVC != entry.decision.StartupAVC
 		entry.decision = dec
 		startPR = mergeSessionProfile(pr, entry)
 	}
@@ -148,29 +148,22 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 	entry.localOnly = entry.localOnly || frontend.LocalPlayback(ctx)
 	s.transcodes.put(entry)
 
-	dec := entry.decision
-	if dec.Kind == frontend.DecisionDirectPlay {
-		// The client asked for DASH anyway: remux unless the app override
-		// requires video encoding or the DASH target rejects the stream.
+	dec := frontend.OutputDecision(entry.decision, func() frontend.Decision {
+		opts := entry.opts
+		opts.Protocol = frontend.ProtocolDASH
+		opts.DirectPlay = false
+		opts.DirectStream = opts.DirectStream || p.opts.DirectPlay
 		caps := entry.caps
 		if s.cfg().Transcode.VideoTranscodingOff() {
 			caps.NoVideoTranscode = true
 		}
-		dec.Kind, dec.VideoCopy, dec.AudioCopy = frontend.DecisionRemux, true, true
-		videoOK := !(ps.Info.Video() != nil && caps.EffectiveAlwaysEncodeVideo()) && (dec.VideoCodec == "" || frontend.SegmentedVideoCopyOK(caps, dec.VideoCodec))
-		audioOK := len(caps.TranscodeAudioCodecs) == 0 || dec.AudioCodec == "" || slices.Contains(caps.TranscodeAudioCodecs, dec.AudioCodec)
-		if !videoOK || !audioOK {
-			opts := entry.opts
-			opts.DirectPlay = false
-			opts.DirectStream = videoOK
-			dec = s.transcoder().Decide(ps.Info, caps, opts)
-		}
-	}
+		return s.transcoder().Decide(ps.Info, caps, opts)
+	})
 	if existing, ok := s.plexHLSSession(p.sessionID); ok && existing != nil {
 		// The MPD spans the whole title whatever the offset, so a repeated
 		// start for the same decision keeps the session (and its finished
 		// segments); a new decision request starts afresh.
-		if ds, isDASH := existing.(frontend.DASHSession); isDASH && entry.started {
+		if ds, isDASH := existing.(frontend.DASHSession); isDASH && entry.started && !entry.requested.restartEncoder && !frontend.OutputStopped(existing) {
 			dec = liveSessionDecision(existing, dec)
 			s.rebindSessionTranscode(entry)
 			s.notePlexEncoder(p.sessionID, frontend.StreamDASH, dec, p.offset)
@@ -183,6 +176,10 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 		s.stopPlexHLS(p.sessionID)
 	}
 	firstSegmentAt := s.resumeStartHint(ctx, pr, p, entry, priorEntry)
+	if restartAt := directRestartOffset(ps, p, entry, priorEntry); restartAt > 0 {
+		firstSegmentAt = restartAt
+	}
+	plexWeb := strings.EqualFold(strings.TrimSpace(startPR.Product), "Plex Web")
 	hs, err := s.startPlexHLS(ctx, pr.User, ps.ID, p.sessionID, frontend.HLSRequest{
 		SoftSubtitleStream:  sessionSoftSubtitle(entry, startPR, dec),
 		TextSubtitleStreams: s.plexTextTracks(startPR, ps.Info, dec),
@@ -195,7 +192,10 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 		StartOffset:         p.offset,
 		FirstSegmentAt:      firstSegmentAt,
 		Protocol:            frontend.ProtocolDASH,
-		PMSDASH:             !strings.EqualFold(strings.TrimSpace(startPR.Product), "Plex Web"),
+		PMSDASH:             !plexWeb,
+		QualityPinned:       p.opts.QualityPinned,
+		DASHOriginalQuality: plexWeb && entry.opts.MaxBitrateKbps == 0 && entry.caps.MaxBitrateKbps == 0 &&
+			entry.opts.MaxHeight == 0 && entry.opts.MaxWidth == 0 && !p.autoAdjustQuality,
 	})
 	if err != nil {
 		s.writeStartErr(w, r, pr, err)
@@ -218,34 +218,38 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 }
 
 // dashSession resolves the session and representation of a segment URL.
-func (s *Server) dashSession(w http.ResponseWriter, r *http.Request) (frontend.DASHSession, int, string, bool) {
+func (s *Server) dashSession(w http.ResponseWriter, r *http.Request) (frontend.DASHSession, int, *transcodeEntry, bool) {
 	if s.transcoder() == nil {
 		writeHTTPError(w, http.StatusNotFound)
-		return nil, 0, "", false
+		return nil, 0, nil, false
 	}
 	id, idOK := routeSessionID(r)
 	if idOK && s.forwardPlexMedia(w, r, id) {
-		return nil, 0, "", false
+		return nil, 0, nil, false
 	}
 	rep, err := strconv.Atoi(chi.URLParam(r, "stream"))
-	hs, ok := s.plexHLSSession(id)
-	if !idOK || err != nil || rep < 0 || !ok || hs == nil {
+	if !idOK || err != nil || rep < 0 {
 		writeHTTPError(w, http.StatusNotFound)
-		return nil, 0, "", false
+		return nil, 0, nil, false
+	}
+	hs, entry := s.plexMediaSession(r, id)
+	if hs == nil {
+		writeHTTPError(w, http.StatusNotFound)
+		return nil, 0, nil, false
 	}
 	ds, ok := hs.(frontend.DASHSession)
 	if !ok {
 		writeHTTPError(w, http.StatusNotFound)
-		return nil, 0, "", false
+		return nil, 0, nil, false
 	}
 	s.transcodes.touch(id, s.now())
-	return ds, rep, id, true
+	return ds, rep, entry, true
 }
 
 // handleDASHInit is session/{session}/{stream}/header.
 func (s *Server) handleDASHInit(w http.ResponseWriter, r *http.Request) {
-	if ds, rep, id, ok := s.dashSession(w, r); ok {
-		w, finish := s.trackTranscodeResponse(w, r, id)
+	if ds, rep, entry, ok := s.dashSession(w, r); ok {
+		w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), entry.playID)
 		defer finish()
 		ds.ServeInit(w, r, rep)
 	}
@@ -259,11 +263,11 @@ func (s *Server) handleDASHSegment(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
-	if ds, rep, id, ok := s.dashSession(w, r); ok {
-		w, finish := s.trackTranscodeResponse(w, r, id)
+	if ds, rep, entry, ok := s.dashSession(w, r); ok {
+		w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), entry.playID)
 		defer finish()
 		cw := s.newCountWriter(w, r)
-		ds.ServeMedia(cw, r, rep, n)
+		ds.ServeMedia(s.prerollEncodedBytes(cw, r, entry.key), r, rep, n)
 		cw.finish()
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
@@ -212,7 +213,7 @@ func (s *Studio) serveCreateProject(w http.ResponseWriter, r *http.Request) {
 	}
 	proj, err := s.CreateProject(r.Context(), opts)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"project": proj})
@@ -231,7 +232,7 @@ func (s *Studio) serveImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"project": proj})
@@ -282,7 +283,7 @@ func (s *Studio) serveGetProject(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
 	p, err := s.GetProject(ctx, id)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"project": p})
@@ -291,7 +292,7 @@ func (s *Studio) serveGetProject(w http.ResponseWriter, r *http.Request) {
 func (s *Studio) serveDeleteProject(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
 	if err := s.DeleteProject(ctx, id); err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
@@ -310,7 +311,7 @@ func (s *Studio) serveSaveProject(w http.ResponseWriter, r *http.Request) {
 	if len(body.Files) > 0 || body.Shadow != nil || body.Settings != nil {
 		proj, comp, err := s.SaveFiles(ctx, id, body.Files, body.Shadow, body.Settings)
 		if err != nil {
-			writeStudioError(w, err)
+			writeStudioError(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -321,7 +322,7 @@ func (s *Studio) serveSaveProject(w http.ResponseWriter, r *http.Request) {
 	}
 	proj, err := s.GetProject(ctx, id)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"project": proj})
@@ -337,7 +338,7 @@ func (s *Studio) serveCompileProject(w http.ResponseWriter, r *http.Request) {
 	if len(body.Files) > 0 {
 		proj, comp, err := s.SaveFiles(ctx, id, body.Files, nil, nil)
 		if err != nil {
-			writeStudioError(w, err)
+			writeStudioError(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -351,7 +352,7 @@ func (s *Studio) serveCompileProject(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.GetProject(ctx, id)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	comp := s.CompileFiles(p.Files, body.Entry)
@@ -366,13 +367,13 @@ func (s *Studio) serveCheckProject(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&body)
 	if len(body.Files) > 0 {
 		if _, _, err := s.SaveFiles(ctx, id, body.Files, nil, nil); err != nil {
-			writeStudioError(w, err)
+			writeStudioError(w, r, err)
 			return
 		}
 	}
 	rep, err := s.CheckProject(ctx, id)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
@@ -386,7 +387,7 @@ func (s *Studio) serveRunProject(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.RunProject(ctx, id, req)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -419,7 +420,7 @@ func (s *Studio) servePreviewProject(w http.ResponseWriter, r *http.Request) {
 	}
 	prev, err := s.PreviewProject(ctx, id, pageKey, routeOverride, params)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, prev)
@@ -429,7 +430,7 @@ func (s *Studio) servePreviewInstallProject(w http.ResponseWriter, r *http.Reque
 	ctx, id := r.Context(), r.PathValue("id")
 	prev, err := s.PreviewInstallProject(ctx, id)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"preview": prev})
@@ -459,7 +460,7 @@ func (s *Studio) serveInstallProject(w http.ResponseWriter, r *http.Request) {
 		AcceptAddedPermissions: body.AcceptAddedPermissions,
 	})
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"plugin": rec})
@@ -469,7 +470,7 @@ func (s *Studio) serveProjectShadow(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
 	entries, err := s.Journal(ctx, id, true)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	p, _ := s.GetProject(ctx, id)
@@ -493,7 +494,7 @@ func (s *Studio) serveSetProjectShadow(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.SetShadow(ctx, id, body.Shadow)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"project": p, "shadow": p.Shadow})
@@ -503,7 +504,7 @@ func (s *Studio) serveProjectJournal(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
 	entries, err := s.Journal(ctx, id, r.URL.Query().Get("shadow") == "1")
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
@@ -513,7 +514,7 @@ func (s *Studio) serveUndoProject(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
 	n, err := s.Undo(ctx, id)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	entries, _ := s.Journal(ctx, id, false)
@@ -524,7 +525,7 @@ func (s *Studio) serveProjectCalls(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
 	calls, hints, err := s.Calls(ctx, id)
 	if err != nil {
-		writeStudioError(w, err)
+		writeStudioError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"calls": calls, "hints": hints})
@@ -578,8 +579,12 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
-func writeStudioError(w http.ResponseWriter, err error) {
+func writeStudioError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, errDraftIDInUse), errors.Is(err, errAmbiguousDraft), errors.Is(err, errDraftSettings):
+		message := err.Error()
+		locale := rowtext.Locale(r.Header.Get("Accept-Language"))
+		writeError(w, http.StatusBadRequest, "bad_request", rowtext.Template(message).Render(locale, message))
 	case errors.Is(err, ErrProjectNotFound), errors.Is(err, plugins.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
 	default:

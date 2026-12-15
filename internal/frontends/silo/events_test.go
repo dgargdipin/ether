@@ -52,7 +52,11 @@ func TestEventSocketSendsViewerChange(t *testing.T) {
 		}
 		return &frontend.Viewer{ID: 7}, nil
 	}}
-	instance, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Tickets: tickets, Events: eventSource{ch}, Experience: frontendtest.Experience{}})
+	instance, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Tickets: tickets, Events: eventSource{ch}, Experience: frontendtest.Experience{
+		UserDataFunc: func(_ context.Context, _ *frontend.Viewer, keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {
+			return map[core.RatingKey]core.WatchStatus{keys[0]: {ViewCount: 1}}, nil
+		},
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

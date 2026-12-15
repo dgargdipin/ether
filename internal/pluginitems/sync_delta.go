@@ -150,7 +150,7 @@ func (s *Service) applyPlannedDelta(ctx context.Context, kind KindRecord, ops []
 		if err != nil {
 			return err
 		}
-		_, err = s.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err = s.runWriteChunk(ctx, false, func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO plugin_delta_pages(plugin_id, kind_key, position, payload) VALUES(?, ?, ?, ?)`,
 				kind.PluginID, kind.KindKey, i, string(payload)); err != nil {
@@ -185,7 +185,7 @@ func (s *Service) applyStagedDelta(ctx context.Context, kind KindRecord, end int
 SELECT position, payload FROM plugin_delta_pages WHERE plugin_id=? AND kind_key=? AND position<?
 ORDER BY position LIMIT 1`, kind.PluginID, kind.KindKey, end).Scan(&position, &payload)
 		if errors.Is(err, sql.ErrNoRows) {
-			_, err := s.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := s.runWriteChunk(ctx, false, func(ctx context.Context, tx *sql.Tx) error {
 				return finishStagedDelta(ctx, tx, kind)
 			})
 			return err
@@ -223,7 +223,7 @@ ORDER BY position LIMIT 1`, kind.PluginID, kind.KindKey, end).Scan(&position, &p
 		}
 
 		last := position == end-1
-		_, err = s.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err = s.runWriteChunk(ctx, false, func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_delta_pages WHERE plugin_id=? AND kind_key=? AND position=?`, kind.PluginID, kind.KindKey, position); err != nil {
 				return err
 			}
@@ -281,7 +281,7 @@ ORDER BY position LIMIT 1`, kind.PluginID, kind.KindKey).Scan(&position)
 		} else if err != nil {
 			return err
 		}
-		_, err = s.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err = s.runWriteChunk(ctx, false, func(ctx context.Context, tx *sql.Tx) error {
 			if unpublish {
 				if _, err := tx.ExecContext(ctx, `
 UPDATE plugin_sync_state SET delta_end=0, delta_cursor='' WHERE plugin_id=? AND kind_key=?`, kind.PluginID, kind.KindKey); err != nil {

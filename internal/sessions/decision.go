@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -35,10 +36,23 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	if ps == nil {
 		return core.Decision{}, core.ErrNotFound
 	}
+	r.Options.ScreenMaxHeight = ps.Screen.ReleaseCeiling()
 	if r.NoVideoTranscode {
 		r.Caps.NoVideoTranscode = true
 	}
-	dec := core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: !ps.Info.AudioOnly(), AudioCopy: true, Container: ps.Info.Container, AudioStream: r.Options.AudioStream, SubtitleStream: r.Options.SubtitleStream}
+	requiresRemux := sourceRequiresRemux(playback, ps)
+	if r.Options.Protocol == "" {
+		switch r.Protocol {
+		case core.ProtocolDASH, core.ProtocolHTTP:
+			r.Options.Protocol = r.Protocol
+		default:
+			r.Options.Protocol = core.ProtocolHLS
+		}
+	}
+	if requiresRemux {
+		r.Options.DirectPlay = false
+	}
+	var dec core.Decision
 	// An estimated source means the server probe never reached the file
 	// (CDN edge unreachable from this egress). For a direct-play-only client
 	// the honest decision is a copy: the client probes the file itself
@@ -46,7 +60,8 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	// transcode decision here can only fail strict delivery negotiation.
 	unverifiedCopy := ps.Info.Estimated && r.Options.DirectPlay && !r.Options.DirectStream
 	if unverifiedCopy {
-		// Keep the direct-play copy decision initialized above.
+		// Keep the direct-play copy decision.
+		dec = core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: !ps.Info.AudioOnly(), AudioCopy: true, Container: ps.Info.Container, AudioStream: r.Options.AudioStream, SubtitleStream: r.Options.SubtitleStream}
 	} else if transcoder != nil {
 		dec = transcoder.Decide(ps.Info, r.Caps, r.Options)
 	} else {
@@ -58,14 +73,13 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 			return core.Decision{}, &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "conversion", Reasons: []string{"media conversion requires FFmpeg"}}}}
 		}
 	}
-	// Usenet sources can change during failover. Copy-only remux gives MDE
-	// clients fresh container headers; RequiresRemux applies to all clients.
-	// Debrid's stable HTTP file does not need an optional remux.
-	onDemand := ps.Resolution != nil && !strings.HasPrefix(ps.Resolution.Release.ID, "local:")
-	requiresRemux := ps.RequiresRemux
-	if rr, ok := playback.(core.RemuxRequirer); ok && rr.RequiresRemux(ps.ID) {
-		requiresRemux = true
+	if requiresRemux {
+		if dec.Kind != core.DecisionRemux && dec.Kind != core.DecisionTranscode {
+			return core.Decision{}, &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "conversion", Reasons: []string{"the source changed and needs a new stream"}}}}
+		}
+		return dec, nil
 	}
+	onDemand := ps.Resolution != nil && !strings.HasPrefix(ps.Resolution.Release.ID, "local:")
 	healthSafety := onDemand && !ps.Resolution.HealthVerified
 	preferRemux := (r.PreferRemux || healthSafety) && onDemand && ps.Resolution.Release.Protocol != core.ProtocolTorrent &&
 		ps.Resolution.Release.Protocol != core.ProtocolHTTP
@@ -93,6 +107,13 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 		len(r.Caps.TranscodeVideoCodecs) > 0 && !slices.Contains(r.Caps.TranscodeVideoCodecs, v.Codec) {
 		preferRemux = false
 	}
+	// These apps handle original-file playback themselves. Once the
+	// source passed negotiation, an optional remux only changes its delivery.
+	if healthSafety && !r.PreferRemux && dec.Kind == core.DecisionDirectPlay &&
+		(clientreg.InfuseJellyfin(r.Caps.Product) || (strings.EqualFold(r.Caps.Product, "VidHub") || strings.HasPrefix(strings.ToLower(r.Caps.Product), "vidhub/")) ||
+			strings.Contains(strings.ToLower(r.Caps.Product), "swiftfin")) {
+		preferRemux = false
+	}
 	if healthSafety && !r.PreferRemux && r.Caps.Profiles != nil && len(r.Caps.Profiles.DirectPlay) > 0 && len(r.Caps.Profiles.Transcoding) == 0 {
 		preferRemux = false
 	}
@@ -103,76 +124,40 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 		(r.Caps.OwnerPlayback.SupportsAudio(dec.AudioCodec) || dec.AudioCodec == "truehd" || dec.AudioCodec == "mlp") {
 		preferRemux = false
 	}
-	original := dec
-	if (preferRemux || requiresRemux) && r.Options.DirectStream && onDemand && dec.Kind == core.DecisionDirectPlay && transcoder != nil {
-		dec.Kind = core.DecisionRemux
-		dec.VideoCopy, dec.AudioCopy = !ps.Info.AudioOnly(), true
-		videoCodec, audioCodec := "", ""
-		if v := ps.Info.Video(); v != nil {
-			videoCodec = v.Codec
-		}
-		for _, st := range ps.Info.Streams {
-			if st.Type == "audio" && st.Index == dec.AudioStream {
-				audioCodec = st.Codec
-				break
-			}
-		}
-		if r.Protocol == core.ProtocolDASH {
-			dec.Container = transcode.ContainerFMP4
-		} else {
-			dec.Container = transcode.HLSContainer(r.Caps, videoCodec, audioCodec)
-		}
-		dec.Reason = "Direct stream preserves playback across source changes."
-		if healthSafety {
-			dec.Reason = "remux for failover safety: health unverified"
-		}
-		videoCopyOK := !(ps.Info.Video() != nil && r.Caps.EffectiveAlwaysEncodeVideo()) && (videoCodec == "" || transcode.SegmentedVideoCopyOK(r.Caps, videoCodec))
-		audioCopyOK := audioCodec == "" || transcode.SegmentedAudioCopyOK(r.Caps, audioCodec)
-		if !videoCopyOK || !audioCopyOK {
-			opts := r.Options
-			opts.DirectPlay = false
-			if !videoCopyOK {
-				opts.DirectStream = false
-			}
-			dec = transcoder.Decide(ps.Info, r.Caps, opts)
-		}
+	if !preferRemux || !r.Options.DirectStream || dec.Kind != core.DecisionDirectPlay || transcoder == nil {
+		return dec, nil
 	}
-	// Optional health safety must never force quality loss or an encoder on a
-	// client that can only play the original representation. Likewise, when
-	// video transcoding is off, an optional PreferRemux must never push a
-	// direct-playable file into a video encode.
-	if original.Kind == core.DecisionDirectPlay && !requiresRemux &&
-		((healthSafety && !r.PreferRemux && (dec.EncodesVideo(ps.Info) || !dec.AudioCopy)) ||
-			(r.NoVideoTranscode && dec.EncodesVideo(ps.Info))) {
-		dec = original
+	opts := r.Options
+	opts.DirectPlay = false
+	output := transcoder.Decide(ps.Info, r.Caps, opts)
+	if output.Kind != core.DecisionRemux && output.Kind != core.DecisionTranscode {
+		return dec, nil
 	}
-	// The optional health-safety remux above is assembled from per-codec
-	// checks. Take it only when the real segmented decision is a lossless
-	// copy: a stream that drops Dolby Vision to its base layer or cannot
-	// carry the source audio (TrueHD in fMP4) is worse than the file the
-	// client already plays, and AVPlayer refuses some of them outright.
-	if healthSafety && !requiresRemux && !r.PreferRemux && original.Kind == core.DecisionDirectPlay && dec.Kind == core.DecisionRemux && transcoder != nil {
-		opts := r.Options
-		opts.DirectPlay = false
-		segmented := transcoder.Decide(ps.Info, r.Caps, opts)
-		if segmented.EncodesVideo(ps.Info) || !segmented.AudioCopy || (segmented.StripDolbyVision && !original.StripDolbyVision) {
-			dec = original
-		}
-		// The codec lists say the copy fits, but a declared streaming profile
-		// may not take it (Wholphin, Jellyfin for Android and Silo stream only
-		// H.264 in TS). The profile check would then replace the optional
-		// copy with a full encode; the original file plays as it is.
-		if dec.Kind == core.DecisionRemux && r.Caps.Profiles != nil && len(r.Caps.Profiles.Transcoding) > 0 {
-			delivery := "hls"
-			if r.Protocol == core.ProtocolDASH {
-				delivery = "dash"
-			}
-			if !profileDeliveryAllowed(r.Caps.Profiles, dec, ps.Info, delivery) {
-				dec = original
-			}
-		}
+	if r.Caps.NoVideoTranscode && output.EncodesVideo(ps.Info) {
+		return dec, nil
 	}
-	return dec, nil
+	if healthSafety && !r.PreferRemux {
+		// Trade original playback for a copy only when it preserves the
+		// selected tracks and matches the client's delivery profile.
+		if output.Kind != core.DecisionRemux || output.EncodesVideo(ps.Info) || !output.AudioCopy ||
+			(output.StripDolbyVision && !dec.StripDolbyVision) {
+			return dec, nil
+		}
+		if r.Caps.Profiles != nil && len(r.Caps.Profiles.Transcoding) > 0 &&
+			!profileDeliveryAllowed(r.Caps.Profiles, output, ps.Info, opts.Protocol) {
+			return dec, nil
+		}
+		output.Reason = "remux for failover safety: health unverified"
+	}
+	return output, nil
+}
+
+func sourceRequiresRemux(playback core.Playback, ps *core.PlaySession) bool {
+	if ps.RequiresRemux {
+		return true
+	}
+	rr, ok := playback.(core.RemuxRequirer)
+	return ok && rr.RequiresRemux(ps.ID)
 }
 
 // recordPlaybackDecision tells the playback manager which delivery was
@@ -189,9 +174,6 @@ func (b *Broker) recordPlaybackDecision(playID string, dec core.Decision) {
 		rec.SetDecision(playID, dec)
 	}
 }
-
-// HLSDecision lives in internal/frontend (host_sessions_experience.go).
-var HLSDecision = frontend.HLSDecision
 
 // playMethod maps a broker decision to the MediaBrowser PlayMethod vocabulary.
 func playMethod(kind core.DecisionKind) string {

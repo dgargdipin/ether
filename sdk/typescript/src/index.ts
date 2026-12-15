@@ -40,6 +40,7 @@ export {
   PosterBadgeQuotaTitles,
   MAX_KIND_VISIBLE_IDS,
   HEADER_VIEWER_TOKEN,
+  HEADER_PAIRING_TOKEN,
   HEADER_ORIGIN,
   HEADER_IDEMPOTENCY_KEY,
   DefaultAICompletePerMin,
@@ -68,6 +69,7 @@ export {
   type EtherHost,
   type FolderEntry,
   type FolderListOptions,
+  type LocalNFOMatch,
   type FolderPage,
   type FolderHashOptions,
   type FolderFrameOptions,
@@ -156,6 +158,7 @@ export {
   type LiveFeedProvider,
   type Matcher,
   type SetupTester,
+  type SetupPairingProvider,
 } from "./kinds.ts";
 export { archiveList, parseFeed, scrapeLinks, scrapeText, type ArchiveMember, type ParsedFeed } from "./kit.ts";
 export {

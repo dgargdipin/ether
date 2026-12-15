@@ -101,7 +101,7 @@ func TestRepostAlternateServesMissingPart(t *testing.T) {
 	}
 	defer e2.release(rel)
 	// One posted file, so global segment numbers equal its slots.
-	seg, ok := e2.cachedSegment("rel1", 6, rel.files[0], 6)
+	seg, ok := e2.cachedSegment(context.Background(), "rel1", 6, rel.files[0], 6)
 	if !ok {
 		t.Fatal("repost slot not in the segment cache")
 	}

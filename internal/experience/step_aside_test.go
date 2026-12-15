@@ -2,7 +2,6 @@ package experience
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"slices"
 	"testing"
@@ -156,16 +155,11 @@ func newStepAsideFixture() *stepAsideFixture {
 func (f *stepAsideFixture) buildStepAside() *StepAside {
 	return NewStepAside(StepAsideOptions{
 		Held: func() StepAsideHeld { return f.held },
-		AiredEpisodes: func(_ context.Context, shows []core.RatingKey) (map[core.RatingKey][]core.RatingKey, error) {
-			out := make(map[core.RatingKey][]core.RatingKey, len(shows))
-			for _, k := range shows {
-				out[k] = f.aired[k]
-			}
-			return out, nil
+		IndexedShows: func() (map[core.RatingKey]struct{}, uint64) {
+			return map[core.RatingKey]struct{}{f.fullShow.Key: {}}, 1
 		},
 		State:    f.state,
 		Sessions: func() []*core.PlaySession { return f.sessions },
-		Now:      func() time.Time { return f.now },
 	})
 }
 
@@ -216,11 +210,18 @@ func (f *stepAsideFixture) buildService(t *testing.T, protocol core.Protocol, st
 		if stepAside == nil {
 			return LibraryPageExclusions{AvailabilityInSQL: true}
 		}
-		keys, active := stepAside.ExcludedKeys(ctx, viewer, typ)
-		return LibraryPageExclusions{
-			Keys:              keys,
-			AvailabilityInSQL: !active,
+		items := f.shows
+		if typ == core.TypeMovie {
+			items = f.movies
 		}
+		ctx = core.WithCatalogViewer(ctx, viewer)
+		var excluded []core.RatingKey
+		for _, item := range items {
+			if len(stepAside.FilterAvailable(ctx, []core.Title{item})) == 0 {
+				excluded = append(excluded, item.Key)
+			}
+		}
+		return LibraryPageExclusions{Keys: excluded, AvailabilityInSQL: true}
 	}
 
 	searchCatalog := func(ctx context.Context, _ string, _ []core.MediaType, _ int) ([]core.Title, error) {
@@ -270,7 +271,7 @@ func (f *stepAsideFixture) buildService(t *testing.T, protocol core.Protocol, st
 			return out, nil
 		},
 		SeasonEpisodes: func(ctx context.Context, u *core.User, show core.RatingKey, season, offset, limit int) (core.Page, bool, error) {
-			if stepAside != nil && stepAside.HasShowEpisodes(core.WithCatalogViewer(ctx, u), show) {
+			if stepAside != nil && stepAside.HidesShow(core.WithCatalogViewer(ctx, u), show) {
 				return core.Page{}, false, nil
 			}
 			sk := core.SeasonKey(show.TMDB(), season)
@@ -324,15 +325,15 @@ func TestStepAsideMoviesAndFullShowsHiddenOnPlex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := titleKeys(searchRes.Page.Items), []core.RatingKey{f.freeMovie.Key, f.partialShow.Key}; !reflect.DeepEqual(got, want) {
+	if got, want := slices.Sorted(slices.Values(titleKeys(searchRes.Page.Items))), []core.RatingKey{f.heldMovie.Key, f.freeMovie.Key, f.fullShow.Key, f.partialShow.Key}; !slices.Equal(got, want) {
 		t.Fatalf("plex search = %v, want %v", got, want)
 	}
 
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.heldMovie.Key}); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("held movie Item err = %v, want ErrNotFound", err)
+	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.heldMovie.Key}); err != nil {
+		t.Fatalf("held movie Item err = %v, want nil", err)
 	}
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.fullShow.Key}); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("fully held show Item err = %v, want ErrNotFound", err)
+	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.fullShow.Key}); err != nil {
+		t.Fatalf("fully held show Item err = %v, want nil", err)
 	}
 
 	recentMovies, _, err := RecentlyAdded(ctx, viewer, core.TypeMovie, 10, plexVis, func(_ context.Context, q core.BrowseQuery) (core.Page, error) {
@@ -346,7 +347,7 @@ func TestStepAsideMoviesAndFullShowsHiddenOnPlex(t *testing.T) {
 	}
 }
 
-func TestStepAsidePartialShowServesOnlyMissingEpisodes(t *testing.T) {
+func TestStepAsidePartialShowServesEveryEpisode(t *testing.T) {
 	f := newStepAsideFixture()
 	sa := f.buildStepAside()
 	plexSvc, plexVis := f.buildService(t, "plex", sa)
@@ -358,43 +359,31 @@ func TestStepAsidePartialShowServesOnlyMissingEpisodes(t *testing.T) {
 		t.Fatalf("partial show Item = %+v, err=%v", detail, err)
 	}
 
-	// Season 1 is completely held on PMS and hidden; Season 2 is missing S02E02 and stays visible.
+	// Both seasons remain visible while any aired episode is missing.
 	seasons, err := plexSvc.Children(ctx, viewer, core.Device{}, f.partialShow.Key, frontend.ItemQuery{Limit: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := titleKeys(seasons.Items), []core.RatingKey{f.partS2.Key}; !reflect.DeepEqual(got, want) || seasons.Total != 1 {
+	if got, want := titleKeys(seasons.Items), []core.RatingKey{f.partS1.Key, f.partS2.Key}; !reflect.DeepEqual(got, want) || seasons.Total != 2 {
 		t.Fatalf("partial show seasons = %v (total=%d), want %v", got, seasons.Total, want)
 	}
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.partS1.Key}); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("fully held season Item err = %v, want ErrNotFound", err)
+	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.partS1.Key}); err != nil {
+		t.Fatalf("fully held season Item err = %v, want nil", err)
 	}
 
-	// Season 2 serves ONLY the missing episode S02E02, hiding held S02E01.
+	// Season 2 includes the episode already on PMS.
 	eps, err := plexSvc.Children(ctx, viewer, core.Device{}, f.partS2.Key, frontend.ItemQuery{Limit: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := titleKeys(eps.Items), []core.RatingKey{f.partS2E2Free.Key}; !reflect.DeepEqual(got, want) || eps.Total != 1 {
+	if got, want := titleKeys(eps.Items), []core.RatingKey{f.partS2E1Held.Key, f.partS2E2Free.Key}; !reflect.DeepEqual(got, want) || eps.Total != 2 {
 		t.Fatalf("season 2 episodes = %v (total=%d), want %v", got, eps.Total, want)
 	}
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.partS2E1Held.Key}); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("held episode Item err = %v, want ErrNotFound", err)
+	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.partS2E1Held.Key}); err != nil {
+		t.Fatalf("held episode Item err = %v, want nil", err)
 	}
 	if detail, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: f.partS2E2Free.Key}); err != nil || detail.Title.Key != f.partS2E2Free.Key {
 		t.Fatalf("missing episode Item = %+v, err=%v", detail, err)
-	}
-
-	// Unplayed badge counts subtract held unplayed episodes.
-	counts, err := sa.AdjustUnplayedCounts(ctx, viewer.ID, []core.RatingKey{f.partialShow.Key, f.partS2.Key}, map[core.RatingKey]int{
-		f.partialShow.Key: 4,
-		f.partS2.Key:      2,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if counts[f.partialShow.Key] != 1 || counts[f.partS2.Key] != 1 {
-		t.Fatalf("adjusted unplayed counts = %v, want 1 and 1", counts)
 	}
 
 	// Next Up / On Deck: if viewer finished S02E01 (synced from PMS), Ether offers missing S02E02;
@@ -533,8 +522,8 @@ func TestStepAsideInProgressTitleRemainsVisibleAndPlayable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Only the in-progress episode of the otherwise-held season stays visible.
-	if got, want := titleKeys(s1Eps.Items), []core.RatingKey{f.fullS1E1.Key}; !reflect.DeepEqual(got, want) {
+	// The whole season remains visible for the viewer resuming the show.
+	if got, want := titleKeys(s1Eps.Items), []core.RatingKey{f.fullS1E1.Key, f.fullS1E2.Key}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("resuming viewer season children = %v, want %v", got, want)
 	}
 
@@ -543,11 +532,11 @@ func TestStepAsideInProgressTitleRemainsVisibleAndPlayable(t *testing.T) {
 		t.Fatalf("live session viewer Item(heldMovie) err = %v, want nil", err)
 	}
 
-	// Viewer 3 (no progress or session on Ether): both remain hidden on the same Plex service.
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: idleViewer, Key: f.heldMovie.Key}); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("idle viewer Item(heldMovie) err = %v, want ErrNotFound", err)
+	// Viewer 3 can open both titles by key without prior playback on Ether.
+	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: idleViewer, Key: f.heldMovie.Key}); err != nil {
+		t.Fatalf("idle viewer Item(heldMovie) err = %v, want nil", err)
 	}
-	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: idleViewer, Key: f.fullShow.Key}); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("idle viewer Item(fullShow) err = %v, want ErrNotFound", err)
+	if _, err := plexSvc.Item(ctx, frontend.ItemRequest{Viewer: idleViewer, Key: f.fullShow.Key}); err != nil {
+		t.Fatalf("idle viewer Item(fullShow) err = %v, want nil", err)
 	}
 }

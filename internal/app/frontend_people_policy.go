@@ -22,10 +22,11 @@ func validPeopleReadTimes(started, checked time.Time) bool {
 type peoplePolicy struct {
 	viewerID int64
 	policy   safety.Policy
+	tags     safety.OwnerTagSource
 }
 
 func (p peoplePolicy) Allowed(viewer *core.User, title *core.Title) bool {
-	return viewer != nil && viewer.ID == p.viewerID && safety.AllowedWithPolicy(viewer, title, p.policy)
+	return viewer != nil && viewer.ID == p.viewerID && safety.AllowedWithPolicyTags(viewer, title, p.policy, p.tags)
 }
 
 // beginPeopleRead takes no joint locks and does not hold the policy lock while
@@ -88,7 +89,7 @@ func (a *App) beginPeopleRead(ctx context.Context, viewer *core.User) (experienc
 	access := experience.PeopleRead{
 		Viewer:     owned,
 		SectionFor: experienceVisibility(nil, nil, nil, nil, serverLibraries(cfg)).SectionFor,
-		Policy:     peoplePolicy{viewerID: owned.ID, policy: policy},
+		Policy:     peoplePolicy{viewerID: owned.ID, policy: policy, tags: a.safety.OwnerTags()},
 		Titles: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 			return a.catalog.CachedCreditTitles(ctx, keys, cfg.Catalog, now)
 		},

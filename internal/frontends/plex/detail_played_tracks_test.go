@@ -12,6 +12,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"io"
 	"log/slog"
@@ -28,6 +29,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -86,6 +88,7 @@ type playedLab struct {
 	rs     *resolver.Service
 	mgr    *playback.Manager
 	db     *sql.DB
+	probe  func(time.Duration, int64) core.MediaInfo
 	clock  atomic.Int64 // manager and resolver time, unix nanoseconds
 }
 
@@ -109,7 +112,7 @@ var playedAndroid = map[string]string{
 
 func newPlayedLab(t *testing.T, remoteMaxKbps int, sourceSize int64) *playedLab {
 	t.Helper()
-	x := &playedLab{dir: t.TempDir()}
+	x := &playedLab{dir: t.TempDir(), probe: playedProbe}
 	x.cfg = config.Defaults(x.dir)
 	x.cfg.Quality.Profiles = []core.QualityProfile{{Name: "home", MaxHeight: 2160}, {Name: "away", MaxHeight: 1080}}
 	x.cfg.Quality.Default = "home"
@@ -138,13 +141,15 @@ func (x *playedLab) open(t *testing.T) {
 		d.DisableEnrichment = true
 	})
 	x.f.catalog.titles[x.title.Key] = x.title
+	watch := state.New(x.db, state.Options{Now: x.now})
+	x.f.srv.setState(watch)
 	quiet := slog.New(slog.DiscardHandler)
 	// Shared store as in internal/app/build_sources.go: remembered
 	// candidates and pins survive a restart the same way.
 	x.rs = resolver.New(x.idx, nil, x.db, x.cfg, resolver.Options{Now: x.now, Logger: quiet})
 	// Profile selection is wired as in internal/app/build_playback.go.
 	x.mgr, err = playback.New(playback.Deps{
-		Catalog: x.f.catalog, State: x.f.state, Resolver: x.rs, Engine: x.engine, Transcoder: x.f.trans, DB: x.db, Logger: quiet,
+		Catalog: x.f.catalog, State: watch, Resolver: x.rs, Engine: x.engine, Transcoder: x.f.trans, DB: x.db, Logger: quiet,
 		SelectTitleProfile: func(c core.ClientCaps, u *core.User, k core.RatingKey) core.QualityProfile {
 			return x.rs.ProfileForTitle(context.Background(), c, u, &core.Title{Key: k})
 		},
@@ -152,7 +157,7 @@ func (x *playedLab) open(t *testing.T) {
 			return resolver.SelectProfileForMedia(x.cfg.Quality, c, u, media)
 		},
 		NativeProbe: func(_ context.Context, s core.MediaSource) (*core.MediaInfo, error) {
-			info := playedProbe(x.title.Runtime, s.Size())
+			info := x.probe(x.title.Runtime, s.Size())
 			return &info, nil
 		},
 	}, x.cfg, playback.Options{SessionSurface: func(surface string) string {
@@ -383,4 +388,106 @@ func TestDetailKeepsPlayedReleaseTracksWhenSearchFails(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestEpisodeDetailsShowTheAudioThatResumes(t *testing.T) {
+	x := newPlayedLab(t, 0, playedLowBitrate)
+	transcoder := &deliveryTranscoder{fakeTranscoder: x.f.trans}
+	x.f.srv.setTranscoder(transcoder)
+	x.title = bbE1
+	x.title.Runtime = 45 * time.Minute
+	x.f.catalog.titles[x.title.Key] = x.title
+	name := x.title.ShowTitle + ".S01E01.1080p.WEB-DL.DUAL.DDP5.1.H.264-GRP"
+	x.setSearch(t, true, []core.Release{{ID: "dual", GUID: "dual", Indexer: "offline", Name: name, Size: playedLowBitrate, PubDate: fixedNow.Add(-time.Hour), NZBURL: "offline", Info: releaseparse.Parse(name)}})
+	x.probe = func(runtime time.Duration, size int64) core.MediaInfo {
+		info := playedProbe(runtime, size)
+		info.Streams[1].Language = "ja"
+		info.Streams = append(info.Streams, core.StreamInfo{Index: 4, Type: "audio", Codec: "aac", Language: "en", Channels: 2})
+		return info
+	}
+	key := x.title.Key.String()
+	path := "/library/metadata/" + key
+	x.detailSubs(t, playedLAN)
+	play := func(session, offset string) {
+		t.Helper()
+		q := url.Values{"path": {path}, "session": {session}, "protocol": {"hls"}, "directPlay": {"0"}, "directStream": {"1"}, "hasMDE": {"1"}, "mediaIndex": {"0"}, "offset": {offset}}
+		decision := x.request(t, "/video/:/transcode/universal/decision?"+q.Encode(), playedLAN)
+		if decision.Code != http.StatusOK || !strings.Contains(decision.Body.String(), `languageCode="eng"`) {
+			t.Fatalf("decision: %d %s", decision.Code, decision.Body.String())
+		}
+		start := x.request(t, "/video/:/transcode/universal/start.m3u8?"+q.Encode(), playedLAN)
+		if start.Code != http.StatusOK {
+			t.Fatalf("start: %d %s", start.Code, start.Body.String())
+		}
+		segment := x.request(t, "/video/:/transcode/universal/session/"+session+"/base/00000.ts", playedLAN)
+		if segment.Code != http.StatusOK || !transcoder.delivered.Load() {
+			t.Fatalf("segment: %d %s", segment.Code, segment.Body.String())
+		}
+		x.f.trans.mu.Lock()
+		chosen := x.f.trans.lastOpts.AudioStream
+		x.f.trans.mu.Unlock()
+		if chosen != 4 {
+			t.Fatalf("stream selected for playback: %d, want English stream 4", chosen)
+		}
+		if sessions := x.mgr.Sessions(); len(sessions) != 1 || sessions[0].Resolution.Release.ID != "dual" {
+			t.Fatalf("decision did not admit the dual-audio release: %+v", sessions)
+		}
+	}
+	play("played-play", "0")
+	timeline := "/:/timeline?ratingKey=" + key + "&key=" + path + "&time=120000&duration=2700000&session=played-play"
+	if report := x.request(t, timeline+"&state=playing", playedLAN); report.Code != http.StatusOK {
+		t.Fatalf("playing timeline: %d %s", report.Code, report.Body.String())
+	}
+	stop := x.request(t, timeline+"&state=stopped", playedLAN)
+	if stop.Code != http.StatusOK {
+		t.Fatalf("timeline: %d %s", stop.Code, stop.Body.String())
+	}
+	if _, active := x.mgr.SessionFor(ownerUser.ID, playedAndroid["X-Plex-Client-Identifier"], x.title.Key); active {
+		t.Fatal("the timeline stop left playback active")
+	}
+	if status, err := x.f.srv.state().Get(context.Background(), ownerUser.ID, x.title.Key); err != nil || status.ViewOffset != 2*time.Minute {
+		t.Fatalf("saved position after stop: %+v, %v", status, err)
+	}
+	for _, query := range []string{"?includeMarkers=1&checkFiles=1", ""} {
+		detail := x.request(t, path+query, playedLAN)
+		var result struct {
+			Episode struct {
+				Media []struct {
+					Selected bool   `xml:"selected,attr"`
+					Audio    string `xml:"audioCodec,attr"`
+					Part     struct {
+						Selected   bool `xml:"selected,attr"`
+						Exists     bool `xml:"exists,attr"`
+						Accessible bool `xml:"accessible,attr"`
+						Streams    []struct {
+							Type     int  `xml:"streamType,attr"`
+							Index    int  `xml:"index,attr"`
+							Selected bool `xml:"selected,attr"`
+							Default  bool `xml:"default,attr"`
+						} `xml:"Stream"`
+					} `xml:"Part"`
+				} `xml:"Media"`
+			} `xml:"Video"`
+		}
+		if err := xml.Unmarshal(detail.Body.Bytes(), &result); err != nil || detail.Code != http.StatusOK || len(result.Episode.Media) == 0 {
+			t.Fatalf("details %q: %d %v %s", query, detail.Code, err, detail.Body.String())
+		}
+		media := result.Episode.Media[0]
+		if strings.Contains(query, "checkFiles=1") && (!media.Part.Exists || !media.Part.Accessible) {
+			t.Errorf("checkFiles did not return an available resume Part: %+v", media.Part)
+		}
+		var selected []int
+		for _, st := range media.Part.Streams {
+			if st.Type == 2 && st.Selected {
+				selected = append(selected, st.Index)
+			}
+			if st.Type == 2 && st.Default != (st.Index == 4) {
+				t.Errorf("details %q: audio stream %d has default=%t", query, st.Index, st.Default)
+			}
+		}
+		if media.Audio != "aac" || len(selected) != 1 || selected[0] != 4 || !media.Selected || !media.Part.Selected {
+			t.Errorf("details %q: media selected=%t, part selected=%t, codec=%s, audio indexes=%v", query, media.Selected, media.Part.Selected, media.Audio, selected)
+		}
+	}
+	play("played-resume", "120")
 }

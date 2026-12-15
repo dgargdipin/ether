@@ -1,170 +1,84 @@
 package openapi
 
-import (
-	"bytes"
-	"encoding/json"
-	"io"
-	"strings"
-)
+import "github.com/braedonsaunders/ether/internal/conform/jsonvalue"
 
 // ValidExtra reports whether every actual occurrence of a collapsed JSON path
 // is explicitly described by the matched response schema and validates there.
-// Unknown schema constructs, absent paths and invalid JSON fail closed.
 func (d *Document) ValidExtra(method, path string, status int, contentType string, body []byte, field string) bool {
 	schema, err := d.responseSchema(method, path, status, contentType, body)
-	if err != nil || schema == nil || !strings.HasPrefix(field, "$") {
+	if err != nil || schema == nil {
 		return false
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var value any
-	if dec.Decode(&value) != nil || dec.Decode(new(any)) != io.EOF {
+	steps, ok := jsonvalue.ParsePath(field)
+	if !ok || len(steps) > 128 {
 		return false
 	}
-	rest := strings.TrimPrefix(field, "$")
-	var parts []string
-	if rest != "" {
-		parts = strings.Split(strings.TrimPrefix(rest, "/"), "/")
-	}
-	found, valid := d.extraPath(schema, value, parts, 0)
-	return found && valid
-}
-
-// property collects definitions from composed schemas; a typed dictionary is
-// explicit too, but an unspecified additionalProperties is never sufficient.
-func (d *Document) property(schema any, name string, depth int) []any {
-	if depth > 128 {
-		return nil
-	}
-	s, err := d.resolve(schema)
+	value, err := jsonvalue.DecodeJSON(body)
 	if err != nil {
-		return nil
+		return false
 	}
-	var out []any
-	if p, ok := obj(s["properties"])[name]; ok {
-		out = append(out, p)
-	} else if a, ok := s["additionalProperties"].(map[string]any); ok {
-		out = append(out, a)
+	selection := fieldSelection{branches: make(map[string]bool), targets: make(map[string]any)}
+	selection.collect(value, "$", steps)
+	if len(selection.targets) == 0 {
+		return false
 	}
-	for _, k := range []string{"allOf", "oneOf", "anyOf"} {
-		for _, sub := range array(s[k]) {
-			out = append(out, d.property(sub, name, depth+1)...)
+	covered := make(map[string]bool)
+	if d.evaluate(schema, value, "$", 0, steps, &selection, covered) != nil {
+		return false
+	}
+	for path, value := range selection.targets {
+		if !fullyCovered(value, path, covered) {
+			return false
 		}
 	}
-	return out
+	return true
 }
 
-func (d *Document) extraPath(schema, value any, parts []string, depth int) (bool, bool) {
-	if depth > 128 {
-		return false, false
+type fieldSelection struct {
+	branches map[string]bool
+	targets  map[string]any
+}
+
+// collect records actual occurrences and the branches that lead to them.
+// An element that omits the field does not participate in validation.
+func (f fieldSelection) collect(value any, path string, steps []jsonvalue.Step) bool {
+	if len(steps) == 0 {
+		f.targets[path] = value
+		f.branches[path] = true
+		return true
 	}
-	if len(parts) == 0 {
-		return true, d.strictValue(schema, value, depth+1)
-	}
-	part := parts[0]
-	if part == "" {
-		return false, false
-	}
-	// Comparator represents each array dimension with a suffix on its path.
-	name := strings.TrimSuffix(part, "[]")
-	arrayPart := name != part
-	var candidates []any
-	v := value
-	if name != "" {
-		m, ok := value.(map[string]any)
-		if !ok {
-			return false, false
-		}
-		var exists bool
-		v, exists = m[name]
-		if !exists {
-			return false, true
-		}
-		candidates = d.property(schema, name, depth+1)
-	} else {
-		candidates = []any{schema}
-	}
-	if len(candidates) == 0 {
-		return true, false
-	}
-	invalid := false
-	for _, candidate := range candidates {
-		if arrayPart {
-			s, err := d.resolve(candidate)
-			if err != nil || s["type"] != "array" || s["items"] == nil {
-				continue
-			}
-			a, ok := v.([]any)
-			if !ok {
-				invalid = true
-				continue
-			}
-			all, found := true, false
-			for _, item := range a {
-				f, valid := d.extraPath(s["items"], item, parts[1:], depth+1)
-				if !f {
-					continue
-				}
+	step := steps[0]
+	found := false
+	if step.Array {
+		items, _ := value.([]any)
+		for i, item := range items {
+			if f.collect(item, arrayPath(path, i), steps[1:]) {
 				found = true
-				if !valid {
-					all = false
-				}
 			}
-			// An element that omits the field is not an occurrence. Only a
-			// present, invalid value rejects the path.
-			if !found {
-				continue
-			}
-			if all {
-				return true, true
-			}
-			invalid = true
-			continue
 		}
-		f, valid := d.extraPath(candidate, v, parts[1:], depth+1)
-		if f && valid {
-			return true, true
-		}
-		if f && !valid {
-			invalid = true
-		}
+	} else if child, ok := obj(value)[step.Key]; ok {
+		found = f.collect(child, jsonvalue.AppendKey(path, step.Key), steps[1:])
 	}
-	if invalid {
-		return true, false
+	if found {
+		f.branches[path] = true
 	}
-	return false, true
+	return found
 }
 
-func (d *Document) strictValue(schema, value any, depth int) bool {
-	if depth > 128 || d.validate(schema, value, "$", depth) != nil {
-		return false
-	}
-	s, err := d.resolve(schema)
-	if err != nil {
+func fullyCovered(value any, path string, covered map[string]bool) bool {
+	if !covered[path] {
 		return false
 	}
 	switch v := value.(type) {
 	case map[string]any:
-		for k, child := range v {
-			options := d.property(schema, k, depth+1)
-			ok := false
-			for _, option := range options {
-				if d.strictValue(option, child, depth+1) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
+		for key, child := range v {
+			if !fullyCovered(child, jsonvalue.AppendKey(path, key), covered) {
 				return false
 			}
 		}
 	case []any:
-		item := s["items"]
-		if item == nil {
-			return false
-		}
-		for _, child := range v {
-			if !d.strictValue(item, child, depth+1) {
+		for i, child := range v {
+			if !fullyCovered(child, arrayPath(path, i), covered) {
 				return false
 			}
 		}

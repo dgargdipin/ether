@@ -52,8 +52,9 @@ func TestRecentEvidenceWindow(t *testing.T) {
 	put(title, "cam", "Film.2020.1080p.CAM")
 	put(title, "dub", "Film.2020.1080p.WEB-DL.[Ukr.Dub]")
 	put(title, "pre", "Film.2020.1080p.HQ.Pre.Multi")
+	put(title, "unverified", "Film.2020.1080p.WEB-DL.ENG")
 	visible(title, 0)
-	put(title, "good", "Film.2020.1080p.WEB-DL.ENG")
+	x.s.Observe(t.Context(), &title, core.Release{ID: "good", Name: "Film.2020.1080p.WEB-DL.ENG", Indexer: "Fake"})
 	visible(title, 1)
 	// Policy/credential changes start a fresh gate policy without reusing old evidence.
 	x.f.sources[0].Generation = "two"
@@ -75,17 +76,17 @@ func TestRecentEvidenceWindow(t *testing.T) {
 	// Future content remains hidden even when a named upload exists.
 	future := core.Title{Key: core.MovieKey(3), Type: core.TypeMovie, Title: "Film", Year: 2020, Language: "en", Released: x.now.Add(time.Hour)}
 	x.cat.titles[future.Key] = future
-	put(future, "future", "Film.2020.1080p.WEB-DL.ENG")
+	x.s.Observe(t.Context(), &future, core.Release{ID: "future", Name: "Film.2020.1080p.WEB-DL.ENG", Indexer: "Fake"})
 	visible(future, 0)
 	if x.f.calls != 0 || x.v.calls != 0 {
 		t.Fatal("browsing spent provider quota")
 	}
 }
 
-func TestEpisodeEvidenceExpiresAtOneDayNotSeries(t *testing.T) {
+func TestNewEpisodeStaysGatedAfterItsAirDate(t *testing.T) {
 	x := setup(t)
 	ep := core.Title{Key: core.EpisodeKey(7, 1, 2), Type: core.TypeEpisode, Released: x.now.Add(-23 * time.Hour)}
-	epNoEvidence := core.Title{Key: core.EpisodeKey(7, 1, 3), Type: core.TypeEpisode, Released: x.now.Add(-23 * time.Hour)}
+	epNoEvidence := core.Title{Key: core.EpisodeKey(7, 1, 3), Type: core.TypeEpisode, Released: x.now.UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)}
 	show := core.Title{Key: core.ShowKey(7), Type: core.TypeShow, Released: x.now.AddDate(-20, 0, 0)}
 	got := x.s.FilterDiscovery(t.Context(), []core.Title{show, ep, epNoEvidence})
 	if len(got) != 1 || got[0].Key != show.Key {
@@ -94,16 +95,31 @@ func TestEpisodeEvidenceExpiresAtOneDayNotSeries(t *testing.T) {
 	if err := x.s.remember(t.Context(), x.f.sources[0], ep, x.release("ep"), x.s.policy()); err != nil {
 		t.Fatal(err)
 	}
+	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 0 {
+		t.Fatal("unverified upload unlocked episode without playable evidence")
+	}
+	x.s.Observe(t.Context(), &ep, x.release("ep"))
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 1 {
-		t.Fatal("upload must unlock immediately")
+		t.Fatal("verified upload must unlock immediately")
 	}
 	x.s.Invalidate(t.Context(), "ep")
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 1 {
 		t.Fatal("sticky gate must not re-hide after Invalidate")
 	}
-	x.now = x.now.Add(time.Hour)
+	x.now = x.now.Add(72 * time.Hour)
+	restarted, err := New(x.s.d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	for _, service := range []*Service{x.s, restarted} {
+		if got := service.FilterDiscovery(t.Context(), []core.Title{epNoEvidence}); len(got) != 0 {
+			t.Fatal("episode aged out of its evidence requirement")
+		}
+	}
+	x.s.Observe(t.Context(), &epNoEvidence, x.release("late"))
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{epNoEvidence}); len(got) != 1 {
-		t.Fatal("24h assumption did not take effect")
+		t.Fatal("late playable evidence did not unlock the episode")
 	}
 }
 
@@ -116,20 +132,16 @@ func TestNewReleaseOverridesEarlierUnavailableWithoutSearching(t *testing.T) {
 	x.cat.titles[title.Key] = title
 	missing := map[core.RatingKey]time.Time{title.Key: x.now}
 	x.s.d.Validator = cooldownValidator{suitabilityValidator{x.v, r}, missing}
-	put := func(id string) {
-		t.Helper()
-		if err := x.s.remember(t.Context(), x.f.sources[0], title, core.Release{ID: id, Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"}, x.s.policy()); err != nil {
-			t.Fatal(err)
-		}
+	if err := x.s.remember(t.Context(), x.f.sources[0], title, core.Release{ID: "old", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"}, x.s.policy()); err != nil {
+		t.Fatal(err)
 	}
-	put("old")
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 0 {
-		t.Fatal("old evidence defeated negative")
+		t.Fatal("unverified evidence defeated negative")
 	}
 	x.now = x.now.Add(time.Minute)
-	put("new")
+	x.s.Observe(t.Context(), &title, core.Release{ID: "new", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"})
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 1 {
-		t.Fatal("new release stuck behind old cooldown")
+		t.Fatal("verified release stuck behind old cooldown")
 	}
 	if x.f.calls != 0 || x.v.calls != 0 {
 		t.Fatal("provider calls")
@@ -151,19 +163,27 @@ func TestRetainedFeedUnlocksLaterCatalogEpisode(t *testing.T) {
 	next.Key = core.EpisodeKey(7, 1, 3)
 	next.Episode = 3
 	x.cat.titles[next.Key] = next
+	// First browse matches the retained feed item and queues verification without opening unverified.
+	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep, next}); len(got) != 0 {
+		t.Fatalf("unverified retained feed unlocked episode: %+v", got)
+	}
+	x.c.Availability.Monitor = false
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	got := x.s.FilterDiscovery(t.Context(), []core.Title{ep, next})
 	if len(got) != 1 || got[0].Key != ep.Key {
 		t.Fatalf("exact episode match: %+v", got)
 	}
 	x.s.Invalidate(t.Context(), rel.ID)
-	// Sticky gate stays open under the current policy, while the invalidated
-	// retained upload cannot seed a fresh policy fingerprint.
+	// Sticky gate stays open under the current policy, and carries forward
+	// across a policy change without re-verifying the invalidated upload.
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 1 {
 		t.Fatal("sticky gate closed on Invalidate")
 	}
 	x.c.Quality.Default = "new-policy"
-	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 0 {
-		t.Fatal("retained feed resurrected invalidated source under new policy")
+	if got := x.s.FilterDiscovery(t.Context(), []core.Title{ep}); len(got) != 1 || x.s.isGateOpen(t.Context(), x.s.currentGatePolicy(), ep.Key) {
+		t.Fatal("expected a carried admission without current verification")
 	}
 	if x.f.calls != 0 {
 		t.Fatal("refetched feed")
@@ -175,14 +195,12 @@ func TestTransientCheckDoesNotEraseReleaseExistence(t *testing.T) {
 	title := x.cat.titles[core.MovieKey(1)]
 	title.HomeReleased = x.now.Add(-time.Hour)
 	x.cat.titles[title.Key] = title
-	if err := x.s.remember(t.Context(), x.f.sources[0], title, x.release("known"), x.s.policy()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := x.s.db.Exec(`UPDATE availability_releases SET state='unknown',reason='timeout'`); err != nil {
+	x.s.Observe(t.Context(), &title, x.release("known"))
+	if _, err := x.s.db.Exec(`UPDATE availability_releases SET state='unknown',reason='timeout',verified_at=0`); err != nil {
 		t.Fatal(err)
 	}
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 1 {
-		t.Fatal("timeout erased observed existence")
+		t.Fatal("timeout erased opened sticky gate")
 	}
 	x.s.Invalidate(t.Context(), "known")
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 1 {

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // backgroundWriteHold is how long one catalogue background transaction
@@ -92,13 +94,24 @@ var errCatalogWriteChunkBudget = fmt.Errorf("catalog write chunk: %w", context.D
 // runWriteChunk starts the execution budget after writer admission. On error
 // it releases the writer before a caller can retry with a smaller batch.
 func (c *Catalog) runWriteChunk(ctx context.Context, budget time.Duration, write func(context.Context, *sql.Tx) error) (held time.Duration, err error) {
+	return c.runWriteChunkWithOptions(ctx, budget, nil, write)
+}
+
+func (c *Catalog) runWriteChunkWithOptions(ctx context.Context, budget time.Duration, opts *sql.TxOptions, write func(context.Context, *sql.Tx) error) (held time.Duration, err error) {
 	work := ctx
 	var cancel context.CancelCauseFunc
 	if budget > 0 {
 		work, cancel = context.WithCancelCause(ctx)
 		defer cancel(nil)
 	}
-	tx, err := c.db.BeginTx(work, nil)
+	// Queue at the writer gate only a few at a time, so a foreground write
+	// is never behind the whole background queue.
+	releaseBG, err := store.BackgroundWrite(ctx, c.db)
+	if err != nil {
+		return 0, err
+	}
+	defer releaseBG()
+	tx, err := c.db.BeginTx(work, opts)
 	if err != nil {
 		return 0, err
 	}
@@ -131,6 +144,11 @@ func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, write func(
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if count > 1 {
+				if err := store.WaitWALBudget(ctx, c.db); err != nil {
+					return err
+				}
 			}
 			held, err := write(start, start+size)
 			c.holds.summary.observe(summaryHold, size, held)

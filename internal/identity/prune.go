@@ -68,6 +68,10 @@ func (g *Grants) Prune(ctx context.Context) (int64, error) {
 		{`UPDATE identity_quickconnect SET replay_token='' WHERE code IN (SELECT code FROM identity_quickconnect WHERE replay_token<>'' AND replay_until<=? ORDER BY replay_until LIMIT ?)`, []any{now}},
 		{`DELETE FROM identity_quickconnect WHERE code IN (SELECT code FROM identity_quickconnect WHERE expires<? AND replay_until<? ORDER BY expires LIMIT ?)`, []any{cutoff, cutoff}},
 		{`DELETE FROM identity_invites WHERE hash IN (SELECT hash FROM identity_invites WHERE expires<? ORDER BY expires LIMIT ?)`, []any{cutoff}},
+		{`DELETE FROM vela_profile_switch_replays WHERE (prior_hash,device_id,request_key) IN
+			(SELECT prior_hash,device_id,request_key FROM vela_profile_switch_replays WHERE expires<=? ORDER BY expires LIMIT ?)`, []any{now}},
+		{`DELETE FROM vela_profile_pin_attempts WHERE bucket IN
+			(SELECT bucket FROM vela_profile_pin_attempts WHERE expires<=? ORDER BY expires LIMIT ?)`, []any{now}},
 	}
 	var total int64
 	for _, s := range steps {

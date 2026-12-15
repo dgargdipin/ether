@@ -79,8 +79,25 @@ func TestPluginKeyAndLocalKeyGuard(t *testing.T) {
 	if local.IsPluginKey() || local.PluginSeq() != 0 {
 		t.Fatalf("LocalKey(%d) reported as plugin key", local)
 	}
+	if id, ok := local.LocalFileID(); !ok || id != PluginKeyBase-1 {
+		t.Fatalf("LocalFileID(%d) = %d, %v", local, id, ok)
+	}
+	if _, ok := local.LocalFolderID(); ok {
+		t.Fatalf("LocalKey(%d) reported as folder key", local)
+	}
 	if MovieKey(1).IsPluginKey() {
 		t.Fatal("MovieKey reported as plugin key")
+	}
+	folderFirst := LocalFolderKey(1)
+	folderLast := LocalFolderKey(LocalFolderMaxSeq - 1)
+	if id, ok := folderFirst.LocalFolderID(); !ok || id != 1 || folderFirst.Kind() != KindLocal || folderFirst.IsPluginKey() || folderFirst.Allocated() || folderFirst.IsTitleKey() {
+		t.Fatalf("LocalFolderKey(1) = %d, id=%d ok=%v", folderFirst, id, ok)
+	}
+	if id, ok := folderLast.LocalFolderID(); !ok || id != LocalFolderMaxSeq-1 || int64(folderLast) >= 1<<53 {
+		t.Fatalf("LocalFolderKey(max) = %d exceeds 2^53 or invalid (id=%d ok=%v)", folderLast, id, ok)
+	}
+	if _, ok := folderFirst.LocalFileID(); ok {
+		t.Fatalf("LocalFolderKey(%d) reported as file key", folderFirst)
 	}
 	assertPanics := func(name string, fn func()) {
 		t.Helper()
@@ -94,6 +111,8 @@ func TestPluginKeyAndLocalKeyGuard(t *testing.T) {
 	assertPanics("LocalKey(PluginKeyBase)", func() { LocalKey(PluginKeyBase) })
 	assertPanics("PluginKey(0)", func() { PluginKey(0) })
 	assertPanics("PluginKey(PluginKeyMaxSeq)", func() { PluginKey(PluginKeyMaxSeq) })
+	assertPanics("LocalFolderKey(0)", func() { LocalFolderKey(0) })
+	assertPanics("LocalFolderKey(LocalFolderMaxSeq)", func() { LocalFolderKey(LocalFolderMaxSeq) })
 }
 
 func TestPluginPartKeyRoundTrip(t *testing.T) {

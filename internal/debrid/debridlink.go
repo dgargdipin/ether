@@ -99,7 +99,8 @@ type dlTorrent struct {
 	Files           []dlFile `json:"files"`
 }
 
-func (p *debridLink) do(ctx context.Context, r apiRequest) (json.RawMessage, error) {
+func (p *debridLink) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retErr error) {
+	defer scrubProviderError(ctx, &retErr, p.key)
 	return pacedCall(ctx, p.pace, r, r.path == "/seedbox/add", func(ctx context.Context, r apiRequest) (json.RawMessage, error) {
 		return p.request(ctx, r)
 	})
@@ -124,8 +125,8 @@ func (p *debridLink) request(ctx context.Context, r apiRequest) (json.RawMessage
 		return nil, derr
 	}
 	logProviderResponse(ctx, p.key, status, env.Error, env.Desc)
-	env.Desc = cleanDiagnostic(env.Desc, p.key)
-	env.Error = cleanDiagnostic(env.Error, p.key)
+	env.Desc = cleanProviderDiagnostic(ctx, env.Desc, p.key)
+	env.Error = cleanProviderDiagnostic(ctx, env.Error, p.key)
 	err = p.classify(status, env)
 	if status == http.StatusUnavailableForLegalReasons || errors.Is(err, ErrBlocked) {
 		if r.path == "/seedbox/add" || env.Error == "infringingTorrent" {
@@ -214,7 +215,7 @@ func (p *debridLink) Find(ctx context.Context, hash string) (string, error) {
 	if id := p.findKnown(hash); id != "" {
 		return id, nil
 	}
-	return p.list.findShared(ctx, p.opts.Now(), hash, p.loadList)
+	return p.list.find(ctx, p.opts.Now(), hash, p.loadList)
 }
 
 func (p *debridLink) findBackground(ctx context.Context, hash string) string {
@@ -232,7 +233,7 @@ func (p *debridLink) loadList(ctx context.Context) (map[string]string, error) {
 	}
 	m := map[string]string{}
 	for _, it := range items {
-		if it.ID != "" && dlComplete(&it) {
+		if it.ID != "" && it.HashString != "" && dlComplete(&it) {
 			m[strings.ToLower(it.HashString)] = it.ID
 		}
 	}
@@ -283,6 +284,7 @@ func (p *debridLink) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 }
 
 func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, err error) {
+	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var perr error
 		req, perr = prepareAcquire(ctx, p, req, false)
@@ -297,7 +299,11 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		if req.CachedOnly && reInfoHash.MatchString(req.InfoHash) {
 			src, hashOnly = strings.ToLower(req.InfoHash), true
 		}
-		data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/seedbox/add", form: url.Values{"url": {src}}})
+		add := apiRequest{method: http.MethodPost, path: "/seedbox/add", form: url.Values{"url": {src}}}
+		if !hashOnly && len(req.torrentData) > 0 {
+			add = torrentUpload("/seedbox/add", "file", req.torrentData)
+		}
+		data, err := p.do(ctx, add)
 		if errors.Is(err, errDuplicateTorrent) {
 			// The account already holds this hash (added by another app
 			// or node). Only this collision needs a fresh account-wide
@@ -325,23 +331,20 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			}
 		}
 	}
-	cleanup := func() bool {
-		if added && req.RemoveUncached {
-			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			if req.mayRemove(rctx, id) {
-				return p.Remove(rctx, id) == nil
-			}
-		}
-		return false
-	}
+	cleanup := func() bool { return req.cleanupAdded(ctx, added, id, p.Remove) }
 	var chosen File
 	ready := false
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 		if t == nil || polls > 0 {
 			var err error
-			if t, err = p.torrent(ctx, id); err != nil && (!added || !errors.Is(err, ErrGone)) {
-				return nil, err
+			if t, err = p.torrent(ctx, id); err != nil {
+				if errors.Is(err, ErrGone) {
+					p.list.forget(id)
+					p.forgetKnown(id)
+				}
+				if !added || !errors.Is(err, ErrGone) {
+					return nil, err
+				}
 			}
 		}
 		// A torrent just added may not be listed yet, and its metadata may
@@ -395,6 +398,10 @@ func (p *debridLink) link(ctx context.Context, h Handle) (DirectLink, error) {
 	}
 	t, err := p.torrent(ctx, h.TorrentID)
 	if err != nil {
+		if errors.Is(err, ErrGone) {
+			p.list.forget(h.TorrentID)
+			p.forgetKnown(h.TorrentID)
+		}
 		return DirectLink{}, err
 	}
 	f := dlFileByID(t, h.FileID)

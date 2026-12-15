@@ -1,3 +1,4 @@
+import type { ArtworkStorage } from "../pages/cache/CacheArtwork";
 import type { CacheSnapshot, ReleaseDetail } from "../pages/cache/Cache";
 import type { EtherConfig } from "../lib/types";
 
@@ -7,6 +8,16 @@ export function createCacheMock(
   titleName?: (key: number) => string | undefined,
 ) {
   const GiB = 1024 ** 3;
+  const artwork: ArtworkStorage = {
+    totalBytes: Math.round(2.4 * GiB),
+    keptBytes: Math.round(1.6 * GiB),
+    workingBytes: Math.round(0.7 * GiB),
+    images: 11842,
+    packs: 39,
+    budgetBytes: 6 * GiB,
+    fixedBytes: 0,
+    locked: false,
+  };
   const files: NonNullable<CacheSnapshot["files"]> = [
     {
       libraryKey: "pk-demo-recordings",
@@ -25,6 +36,16 @@ export function createCacheMock(
       size: 3 * GiB,
       lastOpen: new Date().toISOString(),
       inUse: true,
+    },
+    {
+      libraryKey: "pk-demo-recordings",
+      library: "Recordings",
+      ref: "blob:" + "c".repeat(64),
+      name: "Library-backup.iso",
+      size: 4 * GiB,
+      lastOpen: new Date(Date.now() - 7200000).toISOString(),
+      inUse: false,
+      retained: true,
     },
   ];
   const releases: CacheSnapshot["releases"] = [
@@ -202,6 +223,22 @@ export function createCacheMock(
     },
   };
 
+  const vaultImports = new Map<
+    string,
+    { id: string; state: string; imported: number; failed: number }
+  >();
+  const vaultRelease = {
+    key: "mock-vault-arrival",
+    name: "Arrival",
+    kind: "usenet",
+    size: 8 * GiB,
+    added: new Date().toISOString(),
+    lastUsed: "",
+    uses: 0,
+    health: "unknown",
+    source: "",
+  };
+
   return (
     method: string,
     seg: string[],
@@ -211,6 +248,43 @@ export function createCacheMock(
     includeFiles = false,
   ) => {
     if (seg[0] !== "cache") return undefined;
+    if (seg[1] === "vault") {
+      if (method === "GET" && seg[2] === "releases") {
+        return { status: 200, body: { rows: vaultImports.size ? [vaultRelease] : [] } };
+      }
+      if (method === "POST" && seg[2] === "import" && seg.length === 3) {
+        const path = (body as { path?: unknown } | null)?.path;
+        const upload = body instanceof FormData && body.get("file") instanceof File;
+        if (!upload && !(typeof path === "string" && path.trim())) {
+          return { status: 400, body: null };
+        }
+        const id = `mock-vault-import-${vaultImports.size + 1}`;
+        vaultImports.set(id, { id, state: "done", imported: vaultImports.size ? 0 : 1, failed: 0 });
+        return { status: 202, body: { id } };
+      }
+      if (method === "GET" && seg[2] === "import" && seg.length === 4) {
+        const job = vaultImports.get(seg[3] ?? "");
+        return job ? { status: 200, body: job } : { status: 404, body: null };
+      }
+      return { status: 404, body: null };
+    }
+    if (seg[1] === "artwork") {
+      if (method === "PUT") {
+        artwork.fixedBytes = (body as { fixedBytes: number }).fixedBytes;
+        artwork.budgetBytes = artwork.fixedBytes || 6 * GiB;
+        return { status: 204 };
+      }
+      if (method === "POST" && seg[2] === "clear-working") {
+        artwork.totalBytes -= artwork.workingBytes;
+        artwork.workingBytes = 0;
+        artwork.images = 7924;
+        artwork.packs = 26;
+        return { status: 204 };
+      }
+      return { status: 200, body: artwork };
+    }
+    const requestedBytes = cfg.cache.memoryBytes ?? 0;
+    const limitBytes = Math.min(requestedBytes, 4 * GiB);
     if (method === "GET" && seg.length === 1)
       return {
         status: 200,
@@ -223,10 +297,11 @@ export function createCacheMock(
             files.reduce((sum, f) => sum + f.size, 0),
           ...(includeFiles ? { files } : {}),
           budget: cfg.cache.budgetBytes,
+          memory: { requestedBytes, limitBytes, usedBytes: Math.floor(limitBytes / 3) },
           directory: cfg.cache.dir,
-          protectedBytes: releases
-            .filter((r) => r.Pins?.length)
-            .reduce((sum, r) => sum + r.Bytes, 0),
+          protectedBytes:
+            releases.filter((r) => r.Pins?.length).reduce((sum, r) => sum + r.Bytes, 0) +
+            files.filter((file) => file.inUse || file.retained).reduce((sum, f) => sum + f.size, 0),
           releases,
           preload: {
             state: "ready",
@@ -348,7 +423,10 @@ export function createCacheMock(
         (file) => file.libraryKey === target.libraryKey && file.ref === target.ref,
       );
       if (index < 0) return { status: 404, body: null };
-      if (files[index]!.inUse) return { status: 409, body: null };
+      if (files[index]!.retained)
+        return { status: 409, body: { error: { code: "cache_file_retained" } } };
+      if (files[index]!.inUse)
+        return { status: 409, body: { error: { code: "cache_file_in_use" } } };
       files.splice(index, 1);
       return { status: 204, body: null };
     }

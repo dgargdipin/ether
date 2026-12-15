@@ -30,7 +30,7 @@ func TestPMSEpisodeFallsBackFromNonTMDBShow(t *testing.T) {
 	for _, parent := range []core.RatingKey{allocated, core.LocalKey(42), core.ShowKey(100_000_000)} {
 		s := &Service{catalog: pmsIdentityCatalog{show: parent}}
 		item := media{Type: "episode", GUID: "tvdb://123/2/3", Season: 2, Episode: 3}
-		if key, err := s.mapMediaGUIDs(context.Background(), "", "", item); key != 0 || !errors.Is(err, core.ErrNotFound) {
+		if key, err := s.mapMediaGUIDs(context.Background(), item); key != 0 || !errors.Is(err, core.ErrNotFound) {
 			t.Fatalf("parent %v mapped to %v, %v", parent, key, err)
 		}
 		item.Grandparent = "7"
@@ -58,7 +58,7 @@ func TestPMSRejectsOversizedOrMismatchedTMDBIdentity(t *testing.T) {
 		{Type: "movie", GUID: "tmdb://123"}, // fake returns the wrong external ID
 	} {
 		s := &Service{catalog: mismatchedPMSCatalog{}}
-		if key, err := s.mapMediaGUIDs(context.Background(), "", "", item); key != 0 || !errors.Is(err, core.ErrNotFound) {
+		if key, err := s.mapMediaGUIDs(context.Background(), item); key != 0 || !errors.Is(err, core.ErrNotFound) {
 			t.Fatalf("%s mapped to %v, %v", item.GUID, key, err)
 		}
 	}

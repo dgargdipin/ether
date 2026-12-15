@@ -23,7 +23,8 @@ type HLSRung struct {
 	Width            int
 	Height           int
 	// Codecs is the planned RFC 6381 string; it may contain estimates.
-	Codecs string
+	Codecs             string
+	SupplementalCodecs string
 	// OutputCodecs is read from an actually produced init segment; empty until known.
 	OutputCodecs        string
 	OutputAudioChannels int
@@ -81,8 +82,12 @@ type HLSIndependentSegments interface {
 // QualityVariant pins a policy-checked explicit rendition to its encode decision.
 // It is trusted host composition, never a client-supplied encode plan.
 type QualityVariant struct {
-	Rung     HLSRung
-	Decision Decision
+	Rung       HLSRung
+	Decision   Decision
+	StepHeight int
+	// AdaptiveAudio lets this rendition use a different audio bitrate on the
+	// shared timeline. It still uses the same codec, layout and sample rate.
+	AdaptiveAudio bool
 }
 
 type QualityLimitation struct {

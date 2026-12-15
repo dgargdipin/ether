@@ -8,6 +8,14 @@ Go authoring package (`github.com/braedonsaunders/ether/sdk/go`) for Ether Plugi
    Compile a standard Go binary and call `p.Serve(ctx, etherplugin.ServeOptions{})` (or mount `p` as an `http.Handler`). Host calls go over HTTP to `/ether/plugin-host/*` authenticated with `X-Ether-Plugin-Credential`.
 2. **Hosted WebAssembly guest**: not yet supported. Go 1.27.3 `GOOS=wasip1 GOARCH=wasm` emits `wasi_snapshot_preview1` imports (including `proc_exit`, `clock_time_get`, and `fd_write`), which the runtime forbids. TinyGo is not installed here, so a compatible TinyGo build has not been verified. Use a sidecar until a guest is built and tested against Ether's raw WASM ABI.
 
+## Usenet category searches
+
+Return a `SourceSearchResponse` with a `StreamEtherExt` per result. Set
+`ReleaseName` and one of `NZBXML` (inline XML), `NZBRef` (a permanent vault
+reference), or `NZB` (an ID). For IDs, set `Routes.SourceNZB` to return the
+XML document for `SourceNZBRequest.ID`. Set `Password` when the archive needs
+one. See [the category search example](../../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
+
 ## Usage
 
 ```go

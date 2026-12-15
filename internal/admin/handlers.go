@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/tmdb"
@@ -64,7 +65,7 @@ func SetupStatus(cfg config.Config) (steps []SetupStep, complete bool) {
 		}
 	}
 	enabledIndexers, keylessSources := 0, 0
-	for _, ix := range cfg.Indexers {
+	for _, ix := range cfg.EffectiveIndexers() {
 		if !ix.Enabled {
 			continue
 		}
@@ -277,6 +278,19 @@ func (h *Handler) claimPlexWithCode(ctx context.Context, code string) error {
 	return claim.ClaimWithCode(ctx, code)
 }
 
+func (h *Handler) handleCheckPlexRemote(w http.ResponseWriter, r *http.Request) {
+	if h.deps.CheckPlexRemote == nil {
+		writeError(w, http.StatusServiceUnavailable, "plex_unavailable", "Remote access checks are unavailable.")
+		return
+	}
+	result, err := h.deps.CheckPlexRemote(r.Context())
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "plex_remote_check_failed", "Remote access checks are unavailable.")
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (h *Handler) handleSyncPlexFriends(w http.ResponseWriter, r *http.Request) {
 	cfg := h.deps.Config.Get()
 	if !cfg.Plex.Claimed || cfg.Plex.Token == "" {
@@ -305,12 +319,16 @@ func (h *Handler) handleSyncPlexFriends(w http.ResponseWriter, r *http.Request) 
 
 func (h *Handler) handlePlexStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := h.deps.Config.Get()
+	status := h.deps.RemoteStatus
+	if status == nil {
+		status = func(context.Context) any { return h.deps.PlexAuth.Status() }
+	}
 	out := map[string]any{
 		"claimed":       cfg.Plex.Claimed,
 		"signedIn":      cfg.Plex.Token != "",
 		"ownerUsername": cfg.Plex.OwnerUsername,
 		"ownerPlexId":   cfg.Plex.OwnerPlexID,
-		"detail":        h.safeStatus(r, func(context.Context) any { return h.deps.PlexAuth.Status() }),
+		"detail":        h.safeStatus(r, status),
 	}
 	if h.deps.PlexWebhookStatus != nil {
 		out["webhooks"] = h.deps.PlexWebhookStatus()
@@ -412,13 +430,14 @@ func withProvider(p config.UsenetProvider) config.Config {
 }
 
 type indexerTestResult struct {
-	OK          bool   `json:"ok"`
-	Error       string `json:"error,omitempty"`
-	DurationMs  int64  `json:"durationMs"`
-	Profile     string `json:"profile,omitempty"`
-	RuleID      string `json:"ruleId,omitempty"`
-	RequestType string `json:"requestType,omitempty"`
-	Route       string `json:"route,omitempty"`
+	OK          bool                  `json:"ok"`
+	Error       string                `json:"error,omitempty"`
+	DurationMs  int64                 `json:"durationMs"`
+	Profile     string                `json:"profile,omitempty"`
+	RuleID      string                `json:"ruleId,omitempty"`
+	RequestType string                `json:"requestType,omitempty"`
+	Route       string                `json:"route,omitempty"`
+	Note        *core.IndexerTestNote `json:"note,omitempty"`
 }
 
 func (h *Handler) handleTestIndexer(w http.ResponseWriter, r *http.Request) {
@@ -461,6 +480,8 @@ func (h *Handler) handleTestIndexer(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		res.Error = err.Error()
+	} else {
+		res.Note = rep.Note
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -584,7 +605,7 @@ func (h *Handler) handleTestIndexerIdentity(w http.ResponseWriter, r *http.Reque
 		id, err := h.deps.TestIndexerIdentity(ctx, target, policy)
 		testErr = err
 		route := "direct"
-		if target.ProwlarrImport != nil || strings.HasPrefix(target.ID, "prowlarr-") {
+		if newznab.IsProwlarrIndexer(target) {
 			route = "prowlarr"
 		}
 		rep = IndexerTestReport{
@@ -610,6 +631,8 @@ func (h *Handler) handleTestIndexerIdentity(w http.ResponseWriter, r *http.Reque
 	}
 	if testErr != nil {
 		res["error"] = testErr.Error()
+	} else if rep.Note != nil {
+		res["note"] = rep.Note
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -950,9 +973,11 @@ func (h *Handler) handleTraces(w http.ResponseWriter, r *http.Request) {
 // ---- Disk ----
 
 func (h *Handler) handleDisk(w http.ResponseWriter, r *http.Request) {
+	cfg := h.deps.Config.Get()
+	access, _ := RequestAccess(r.Context())
 	path := r.URL.Query().Get("path")
-	if path == "" {
-		path = h.deps.Config.Get().Cache.Dir
+	if path == "" || !access.Owner {
+		path = cfg.Cache.Dir
 	}
 	// Statfs needs an existing path: walk up to the nearest existing parent.
 	probe := path
@@ -978,7 +1003,7 @@ func (h *Handler) handleDisk(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path": path, "probedPath": probe,
 		"totalBytes": total, "freeBytes": free, "usedBytes": total - free,
-		"cacheBudgetBytes": h.deps.Config.Get().Cache.BudgetBytes,
+		"cacheBudgetBytes": cfg.Cache.BudgetBytes,
 	})
 }
 
@@ -1022,6 +1047,7 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such user")
 		return
 	}
+	previousTitle := u.Title
 	// Languages belong to the viewer's Audio & subtitles rules, which mirror
 	// them onto the user record; this endpoint does not write them.
 	subtitles, audio := slices.Clone(u.SubtitleLanguages), slices.Clone(u.AudioLanguages)
@@ -1033,6 +1059,12 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	u.SubtitleLanguages, u.AudioLanguages = subtitles, audio
 	u.MaxContentRating = strings.TrimSpace(u.MaxContentRating)
 	var invalid []FieldError
+	if u.Title != previousTitle {
+		u.Title = strings.TrimSpace(u.Title)
+		if !validProfileName(u.Title) {
+			invalid = append(invalid, FieldError{Field: "title", Message: "Enter a name between 1 and 80 characters."})
+		}
+	}
 	if u.StreamLimit < 0 {
 		invalid = append(invalid, FieldError{Field: "streamLimit", Message: "must be >= 0"})
 	}
@@ -1046,6 +1078,12 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if err := h.deps.Users.UpdateUser(r.Context(), *u); err != nil {
 		writeError(w, http.StatusBadGateway, "users_failed", err.Error())
 		return
+	}
+	if h.deps.ProfileDetails != nil && u.Title != previousTitle {
+		if err := h.deps.ProfileDetails.SetProfileDetails(r.Context(), id, &u.Title, nil); err != nil {
+			writeError(w, http.StatusBadGateway, "users_failed", err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
@@ -1062,16 +1100,13 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	entries := h.logs.Entries(limit, r.URL.Query().Get("level"), r.URL.Query().Get("q"))
-	if entries == nil {
-		entries = []LogEntry{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "total": h.logs.Len()})
+	filter := logFilterFromQuery(r.URL.Query())
+	writeJSON(w, http.StatusOK, h.logs.snapshot(limit, filter))
 }
 
 func (h *Handler) handleClearLogs(w http.ResponseWriter, r *http.Request) {
-	h.logs.Clear()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	oldestID := h.logs.Clear()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "oldestId": oldestID})
 }
 
 // DiskFree reports available bytes on the filesystem containing path.

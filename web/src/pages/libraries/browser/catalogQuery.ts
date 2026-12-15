@@ -155,43 +155,70 @@ export function chipFilter(c: Chip, viewer: string): Record<string, unknown> {
     };
   return {};
 }
-export function compileQuery(state: QueryState, viewer = "") {
-  if (!state.chips.length) return {};
-  const leaf = (chip: Chip) => {
-    const filter = chipFilter(chip, viewer);
-    return filter.__state || { operator: "and", filter };
-  };
-  const leaves = (chips: Chip[], operator: string) => {
-    const quality = operator === "and" ? chips.filter((c) => c.field === "quality") : [];
+type FilterMode = QueryState["mode"];
+export type FilterExpression =
+  { kind: "chip"; chip: Chip } | { kind: "qualities"; values: string[] } | FilterGroup;
+export type FilterGroup = { kind: "group"; mode: FilterMode; children: FilterExpression[] };
+
+export function filterExpression(state: QueryState): FilterGroup {
+  const leaves = (chips: Chip[], mode: FilterMode): FilterExpression[] => {
+    const quality = mode === "and" ? chips.filter((c) => c.field === "quality") : [];
     return [
-      ...chips.filter((c) => !quality.includes(c)).map(leaf),
+      ...chips.filter((c) => !quality.includes(c)).map((chip) => ({ kind: "chip" as const, chip })),
       ...(quality.length
-        ? [{ operator: "and", filter: { qualities: [...new Set(quality.map((c) => c.value))] } }]
+        ? [{ kind: "qualities" as const, values: [...new Set(quality.map((c) => c.value))] }]
         : []),
     ];
   };
+  const groupMode = state.groupMode === "or" ? "or" : "and";
   const groups = [...new Set(state.chips.map((c) => c.group || 0))];
   return {
-    group: {
-      operator: state.mode,
-      children: groups.flatMap((group) =>
-        group === 0
-          ? leaves(
-              state.chips.filter((c) => !c.group),
-              state.mode,
-            )
-          : [
-              {
-                operator: state.groupMode || "and",
-                children: leaves(
-                  state.chips.filter((c) => c.group === group),
-                  state.groupMode || "and",
-                ),
-              },
-            ],
-      ),
-    },
+    kind: "group",
+    mode: state.mode,
+    children: groups.flatMap((group): FilterExpression[] =>
+      group === 0
+        ? leaves(
+            state.chips.filter((c) => !c.group),
+            state.mode,
+          )
+        : [
+            {
+              kind: "group",
+              mode: groupMode,
+              children: leaves(
+                state.chips.filter((c) => c.group === group),
+                groupMode,
+              ),
+            },
+          ],
+    ),
   };
+}
+
+function compileExpression(node: FilterExpression, viewer: string): Record<string, unknown> {
+  switch (node.kind) {
+    case "chip": {
+      const { __state, ...filter } = chipFilter(node.chip, viewer);
+      return (__state as Record<string, unknown> | undefined) ?? { operator: "and", filter };
+    }
+    case "qualities":
+      return { operator: "and", filter: { qualities: node.values } };
+    case "group":
+      return compileGroup(node, viewer);
+  }
+}
+
+function compileGroup(node: FilterGroup, viewer: string) {
+  return {
+    operator: node.mode,
+    children: node.children.map((child) => compileExpression(child, viewer)),
+  };
+}
+
+export function compileQuery(state: QueryState, viewer = "") {
+  if (!state.chips.length) return {};
+  const group = compileGroup(filterExpression(state), viewer);
+  return { group };
 }
 
 /** AI responses must be complete, supported drafts: never silently drop a term. */

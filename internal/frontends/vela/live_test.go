@@ -253,7 +253,7 @@ func (f *rowVisitFake) ResolveRowView(_ context.Context, q frontend.RowViewPageR
 }
 func checkFreshHomeVisit(t *testing.T) {
 	source := &rowVisitFake{}
-	i := &instance{host: frontend.Host{Experience: source}, rowMeta: map[string]frontend.RowView{}}
+	i := &instance{host: frontend.Host{Experience: source}}
 	r := httptest.NewRequest(http.MethodGet, "/vela/v0/bootstrap", nil)
 	rows, _, err := i.home(r, &frontend.Viewer{ID: 1}, "token")
 	if err != nil || source.refreshes != 1 || source.lists != 2 || len(rows) != 1 {

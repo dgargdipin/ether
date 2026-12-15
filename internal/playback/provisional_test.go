@@ -181,7 +181,7 @@ func TestDirectRangeEndsOnFailedConfirmation(t *testing.T) {
 	s := h.m.lookup(ps.ID)
 	g := s.current()
 	w := &recordWriter{}
-	err := h.m.streamClientRange(context.Background(), w, s, 1000, 64<<10, nil, false, newProvisionalGrant(s.current()))
+	err := h.m.streamClientRange(context.Background(), w, s, g, 1000, 64<<10, false, true, newProvisionalGrant(g))
 	if !errors.Is(err, errUnconfirmed) || len(w.bytes()) != 100 || s.current() != g || src.calls.Load() != 1 {
 		t.Fatalf("err %v, %d bytes written, switched %v, %d early reads", err, len(w.bytes()), s.current() != g, src.calls.Load())
 	}

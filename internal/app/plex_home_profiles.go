@@ -446,6 +446,12 @@ func (s surfaceIdentity) syncHomeThumbs(ctx context.Context, members []plextv.Ho
 	_ = syncer.SyncPlexThumbs(ctx, thumbs)
 }
 
+// FetchPlexCloudAvatar reads a public avatar URL validated by the Plex photo
+// frontend. The thumbnail is public, so the fetch needs no Plex credential.
+func (s surfaceIdentity) FetchPlexCloudAvatar(ctx context.Context, thumb string) ([]byte, string, error) {
+	return s.app.cachedPlexAvatar(ctx, "", thumb)
+}
+
 // cachedPlexAvatar fetches one Plex account or Plex Home profile avatar once
 // through the plex.tv client and retains it in Ether's shared image cache.
 func (a *App) cachedPlexAvatar(ctx context.Context, token, thumb string) ([]byte, string, error) {

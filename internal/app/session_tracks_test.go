@@ -41,4 +41,8 @@ func TestBrokerTrackSelectionsUseStreamIndexes(t *testing.T) {
 	if err != nil || opts.AudioStream != 8 || opts.SubtitleStream != -1 {
 		t.Fatalf("explicit %+v %v", opts, err)
 	}
+	opts, err = selectBrokerTracks(context.Background(), prefs, viewer, title, info, core.DecideOptions{AudioStream: -1, SubtitleStream: -1}, true, true, nil)
+	if err != nil || opts.AudioStream != 12 || opts.SubtitleStream != -1 {
+		t.Fatalf("negative audio index should fall back to preferences while keeping subtitles off: %+v %v", opts, err)
+	}
 }

@@ -2,6 +2,7 @@ package mediabrowser
 
 import (
 	"net/http"
+	"reflect"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -48,9 +49,49 @@ func (i *instance) seriesForItem(r *http.Request, viewer *frontend.Viewer, key f
 }
 
 func (i *instance) seriesNextUp(r *http.Request, v *frontend.Viewer, series frontend.RatingKey) ([]frontend.Title, error) {
-	title, err := frontend.LoadSeriesNextUp(r.Context(), i.host.Experience, v, device(r), series, queryBool(r, "EnableResumable", true))
+	title, err := frontend.LoadSeriesNextUpWithOrder(r.Context(), i.host.Experience, v, device(r), series, queryBool(r, "EnableResumable", true), frontend.MixedNextUp(r))
 	if err != nil || title == nil {
 		return nil, err
 	}
 	return []frontend.Title{*title}, nil
+}
+
+// watchOrderNextUp lets a player ask about the exact item that just played.
+func (i *instance) watchOrderNextUp(r *http.Request, v *frontend.Viewer) ([]frontend.Title, bool) {
+	key, err := ids.ParseRatingKeyGUID(firstQuery(r, "fromItemId"))
+	if err != nil {
+		return nil, false
+	}
+	next, handled := frontend.WatchOrderNext(r.Context(), i.host.Experience, v, key, frontend.MixedNextUp(r))
+	if next != nil {
+		return []frontend.Title{*next}, true
+	}
+	return nil, handled
+}
+
+// watchOrderEpisodePage supplies the queue suffix for an opted-in player
+// asking to start playback at a specific episode in its series.
+func (i *instance) watchOrderEpisodePage(r *http.Request, v *frontend.Viewer, show frontend.RatingKey, q frontend.ItemQuery) (frontend.Page, bool) {
+	if !frontend.MixedNextUp(r) || q.StartAt.Kind() != frontend.KindEpisode || q.Watched != nil || q.Favorite != nil ||
+		q.FilterByProviderIDs || len(q.ExcludedTypes) > 0 || !reflect.DeepEqual(q.Filter, frontend.Filter{}) {
+		return frontend.Page{}, false
+	}
+	title, ok := i.storedListTitle(r, v, q.StartAt)
+	if !ok || parentShowKey(title) != show || q.Season != nil && *q.Season != title.Season {
+		return frontend.Page{}, false
+	}
+	next, handled := frontend.WatchOrderNext(r.Context(), i.host.Experience, v, q.StartAt, true)
+	if !handled {
+		return frontend.Page{}, false
+	}
+	items := []frontend.Title{title}
+	if next != nil {
+		items = append(items, *next)
+	}
+	start := min(max(q.Offset, 0), len(items))
+	end := len(items)
+	if q.Limit > 0 {
+		end = start + min(q.Limit, end-start)
+	}
+	return frontend.Page{Items: items[start:end], Total: len(items), TotalExact: true}, true
 }

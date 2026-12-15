@@ -36,7 +36,7 @@ func TestColdQueueAndPostplayQueryBudget(t *testing.T) {
 					t.Fatal(err)
 				}
 				if unrelated > 0 {
-					_, err := db.Exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?) INSERT INTO catalog_titles(key,type,show_key,season,episode,title,released_ts) SELECT ?+n,'episode',?,1,n,'Unrelated',? FROM seq`, unrelated, int64(core.EpisodeKey(999, 1, 1)), core.ShowKey(999), fixedNow.Add(-24*time.Hour).Unix())
+					_, err := db.Exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?) INSERT INTO catalog_titles(key,type,show_key,season,episode,title,released_ts) SELECT CAST(? AS BIGINT)+n,'episode',?,1,n,'Unrelated',? FROM seq`, unrelated, int64(core.EpisodeKey(999, 1, 1)), core.ShowKey(999), fixedNow.Add(-24*time.Hour).Unix())
 					if err != nil {
 						t.Fatal(err)
 					}

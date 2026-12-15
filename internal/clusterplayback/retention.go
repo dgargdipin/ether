@@ -82,6 +82,7 @@ var sessionTables = []struct {
 	{"clusterplayback_neutral_bindings", false},
 	{"clusterplayback_neutral_stops", false},
 	{"clusterplayback_coordinators", false},
+	{"clusterplayback_unpublished", false},
 	{"clusterplayback_routes", false},
 }
 

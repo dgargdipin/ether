@@ -109,9 +109,6 @@ describe("automatic update schedule", () => {
     expect(
       screen.getByText("Installs tonight between 03:00 and 05:00, once nobody is watching."),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText("Ether installs updates by itself at night, once nobody is watching."),
-    ).toBeInTheDocument();
   });
 
   it("explains a staged rollout wait", async () => {
@@ -121,13 +118,6 @@ describe("automatic update schedule", () => {
       available: { ...staged, staged: false, installAfter: "2026-11-09T10:00:00Z" },
     });
     expect(screen.getByText(/New releases reach servers a few at a time/)).toBeInTheDocument();
-  });
-
-  it("quietly suggests automatic updates when they are off", async () => {
-    await show({ autoUpdate: false });
-    expect(
-      screen.getByText(/Off\. Turn on “Install updates automatically” below/),
-    ).toBeInTheDocument();
   });
 
   it("gives a container the exact pull commands", async () => {

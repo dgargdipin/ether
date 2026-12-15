@@ -28,11 +28,13 @@ func (g *Grants) ResolveGrantDevice(ctx context.Context, surface, credential, cl
 		return nil, core.Device{}, time.Time{}, core.ErrUnauthorized
 	}
 	queued := g.queuedExpiry(hash, surface)
-	var id, expires int64
+	var id, expires, profileDeadline int64
 	var owner int
 	var device core.Device
-	err := g.db.QueryRowContext(ctx, `SELECT g.viewer_id,u.is_owner,g.expires,g.device_id,g.client,g.product,g.version FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id
- WHERE g.hash=? AND g.surface=? AND g.device_id<>'' AND (?='' OR g.device_id=?) AND g.revoked=0 AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, hash, surface, claim, claim).Scan(&id, &owner, &expires, &device.ID, &device.Client, &device.Product, &device.Version)
+	err := g.db.QueryRowContext(ctx, `SELECT g.viewer_id,u.is_owner,g.expires,g.device_id,g.client,g.product,g.version,
+ COALESCE((SELECT MIN(s.absolute_expiry) FROM identity_refresh_families f JOIN vela_profile_sessions s ON s.family_id=f.id
+ WHERE f.access_hash=g.hash AND g.surface='vela'),0) FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id
+ WHERE g.hash=? AND g.surface=? AND g.device_id<>'' AND (?='' OR g.device_id=?) AND g.revoked=0 AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, hash, surface, claim, claim).Scan(&id, &owner, &expires, &device.ID, &device.Client, &device.Product, &device.Version, &profileDeadline)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.Device{}, time.Time{}, core.ErrUnauthorized
 	}
@@ -43,6 +45,9 @@ func (g *Grants) ResolveGrantDevice(ctx context.Context, surface, credential, cl
 	// and judge the effective expiry, not the not-yet-written row.
 	if queued > expires {
 		expires = queued
+	}
+	if profileDeadline > 0 {
+		expires = min(expires, profileDeadline)
 	}
 	if expires <= g.now().UnixMilli() {
 		return nil, core.Device{}, time.Time{}, core.ErrUnauthorized

@@ -7,7 +7,7 @@
 // "vela.pref.skin.<origin>.<viewer guid>"), else Vela's last pick in this
 // browser, else the server's default skin. Without Vela on the server and
 // without a stored pick, the portal keeps the console's own theme.
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 // Vela's built-in skin documents and their swatches (internal/frontends/vela
 // skins.go builtinSkinDocuments). Used when the release catalog is not
@@ -58,9 +58,24 @@ export function storedVelaSkin(origin: string, viewerId?: number): string {
 type Appearance = {
   defaultSkinId?: string;
   force?: boolean;
-  documents?: Array<{ id?: string; swatches?: unknown }>;
+  documents?: Array<{ id?: string; swatches?: unknown; url?: unknown }>;
   packs?: Array<{ id?: string; swatches?: unknown }>;
 };
+
+const SKIN_DOCUMENT_URL =
+  /^\/vela\/v0\/appearance\/skins\/([a-z][a-z0-9-]{0,31})\/([0-9][0-9A-Za-z._-]{0,63})\.json$/;
+
+export function skinAssetBase(id: string, appearance: Appearance | null): string {
+  for (const entry of appearance?.documents ?? []) {
+    if (entry?.id !== id || typeof entry.url !== "string") continue;
+    const match = SKIN_DOCUMENT_URL.exec(entry.url);
+    if (!match || match[0] !== entry.url || match[1] !== id) continue;
+    const version = match[2];
+    if (!version || version.includes("..") || /(?:\.|-|\.json)$/i.test(version)) continue;
+    return `/vela/v0/appearance/skins/${id}/${version}/`;
+  }
+  return "";
+}
 
 /** Picks the skin: a forced one, else the viewer's, else the server default. */
 export function chooseSkin(appearance: Appearance | null, stored: string): string {
@@ -129,13 +144,15 @@ export function skinTokens(swatches: string[]): { tokens: Record<string, string>
   const dark = luminance(bg) < luminance(fg);
   const black: RGB = [0, 0, 0];
   const white: RGB = [255, 255, 255];
-  // Text on an accent fill: whichever of the skin's background or white has the higher contrast.
   const contrast = (a: RGB, b: RGB) => {
     const la = luminance(a);
     const lb = luminance(b);
     return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
   };
-  const onAccent = contrast(accent, bg) >= contrast(accent, white) ? bg : white;
+  const onAccent = [white, fg].reduce(
+    (best, candidate) => (contrast(accent, candidate) > contrast(accent, best) ? candidate : best),
+    bg,
+  );
   const status = (c: RGB) => channel(mix(bg, c, 0.16));
   const tokens: Record<string, string> = {
     "--ch-bg": channel(bg),
@@ -173,8 +190,8 @@ async function getJSON<T>(url: string): Promise<T | null> {
   }
 }
 
-/** Wears the viewer's Vela skin on the page while mounted; puts the console theme back after. */
-export function useVelaSkinTheme(viewerId?: number): void {
+export function useVelaSkinTheme(viewerId?: number): string {
+  const [assetBase, setAssetBase] = useState("");
   useEffect(() => {
     if (typeof window === "undefined") return;
     const root = document.documentElement;
@@ -197,6 +214,7 @@ export function useVelaSkinTheme(viewerId?: number): void {
     const apply = () => {
       const id = chooseSkin(appearance, storedVelaSkin(window.location.origin, viewerId));
       const swatches = id ? skinSwatches(id, appearance, catalog) : null;
+      setAssetBase(id ? skinAssetBase(id, appearance) : "");
       clear();
       if (!swatches) return;
       const { tokens, dark } = skinTokens(swatches);
@@ -232,4 +250,5 @@ export function useVelaSkinTheme(viewerId?: number): void {
       clear();
     };
   }, [viewerId]);
+  return assetBase;
 }

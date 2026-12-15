@@ -228,3 +228,9 @@ func (s *Service) viewerRecentWatchedGen(u *core.User) uint64 {
 	defer s.mu.Unlock()
 	return s.viewerWatchedGen[u.ID]
 }
+
+// ChannelLastPlayed returns the viewer's bounded recent tune history.
+func (s *Service) ChannelLastPlayed(u *core.User) map[string]time.Time {
+	watched, _ := s.viewerRecentWatched(u)
+	return watched
+}

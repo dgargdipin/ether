@@ -895,6 +895,14 @@ export function createLibraryTabsMock({
           if (mediaType && sp.mediaType && sp.mediaType !== "mixed" && sp.mediaType !== mediaType) {
             return false;
           }
+          if (
+            lib.source !== "builtin" &&
+            sp.contentScope &&
+            !sp.contentScope.some(
+              (scope) => scope === "all" || scope === mediaType || scope === `library:${lib.id}`,
+            )
+          )
+            return false;
           if (query && !sp.name.toLowerCase().includes(query)) return false;
           return true;
         });

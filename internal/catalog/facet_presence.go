@@ -110,7 +110,12 @@ func presenceRows() string {
 
 func presenceCounts() string {
 	return `INSERT INTO catalog_facet_counts(type,facet,lo,hi,n)
- SELECT p.type,p.facet,r.lo,r.hi,COUNT(*) FROM catalog_facet_presence p JOIN (` + rangesSQL() + `) r ON (p.ranks & r.bits)<>0 GROUP BY p.type,p.facet,r.lo,r.hi;`
+ WITH masks AS (
+  SELECT type,facet,ranks,COUNT(*) AS n FROM catalog_facet_presence GROUP BY type,facet,ranks
+ )
+ SELECT m.type,m.facet,r.lo,r.hi,` + presenceSum("m.n") + `
+ FROM masks m JOIN (` + rangesSQL() + `) r ON (m.ranks & r.bits)<>0
+ GROUP BY m.type,m.facet,r.lo,r.hi;`
 }
 
 // presenceRebuild recounts the presence and its counts from the tally, for

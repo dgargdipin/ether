@@ -70,13 +70,24 @@ func (s *Shared) LoadShared(ctx context.Context) (config.SharedDoc, bool, error)
 
 // SaveShared implements config.SharedBackend.
 func (s *Shared) SaveShared(ctx context.Context, d config.SharedDoc, expect int64) (int64, error) {
+	return s.saveShared(ctx, s.db, d, expect)
+}
+
+// SaveSharedTx saves shared settings inside a transaction on the same database.
+func (s *Shared) SaveSharedTx(ctx context.Context, tx *sql.Tx, d config.SharedDoc, expect int64) (int64, error) {
+	return s.saveShared(ctx, tx, d, expect)
+}
+
+func (s *Shared) saveShared(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, d config.SharedDoc, expect int64) (int64, error) {
 	now := s.now().Unix()
 	var res sql.Result
 	var err error
 	if expect == 0 {
-		res, err = s.db.ExecContext(ctx, `INSERT INTO clusterconfig_shared(id, version, doc, key_fingerprint, updated_at) VALUES(1, 1, ?, ?, ?) ON CONFLICT(id) DO NOTHING`, d.Doc, d.KeyFingerprint, now)
+		res, err = db.ExecContext(ctx, `INSERT INTO clusterconfig_shared(id, version, doc, key_fingerprint, updated_at) VALUES(1, 1, ?, ?, ?) ON CONFLICT(id) DO NOTHING`, d.Doc, d.KeyFingerprint, now)
 	} else {
-		res, err = s.db.ExecContext(ctx, `UPDATE clusterconfig_shared SET version=version+1, doc=?, key_fingerprint=?, updated_at=? WHERE id=1 AND version=?`, d.Doc, d.KeyFingerprint, now, expect)
+		res, err = db.ExecContext(ctx, `UPDATE clusterconfig_shared SET version=version+1, doc=?, key_fingerprint=?, updated_at=? WHERE id=1 AND version=?`, d.Doc, d.KeyFingerprint, now, expect)
 	}
 	if err != nil {
 		return 0, err
@@ -89,6 +100,14 @@ func (s *Shared) SaveShared(ctx context.Context, d config.SharedDoc, expect int6
 		return 0, config.ErrSharedConflict
 	}
 	return expect + 1, nil
+}
+
+// LockSharedVersion reads the settings version for a viewer change, keeping
+// concurrent settings writes out until that change commits.
+func (s *Shared) LockSharedVersion(ctx context.Context, tx *sql.Tx) (int64, error) {
+	var version int64
+	err := tx.QueryRowContext(ctx, `SELECT version FROM clusterconfig_shared WHERE id=1`+store.ForUpdate(store.DialectOf(s.db))).Scan(&version)
+	return version, err
 }
 
 // SharedVersion implements config.SharedBackend.

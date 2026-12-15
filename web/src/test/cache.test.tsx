@@ -29,6 +29,22 @@ describe("Cache management", () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
+  it("imports releases from a server folder and refreshes the release library", async () => {
+    const { fake } = renderApp("/cache/library");
+    fireEvent.click(await screen.findByRole("button", { name: "Import an existing setup" }, WAIT));
+    const dialog = screen.getByRole("dialog", { name: "Import an existing setup" });
+    fireEvent.change(within(dialog).getByLabelText("SABnzbd, NZBGet or folder path"), {
+      target: { value: " /media/downloads/usenet " },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Import" }));
+    expect(
+      await within(dialog).findByText("Complete 1 imported · 0 failed", {}, WAIT),
+    ).toBeVisible();
+    expect(calls(fake, "POST", "/cache/vault/import")[0]?.body).toEqual({
+      path: "/media/downloads/usenet",
+    });
+    expect(await screen.findByRole("button", { name: "Arrival" }, WAIT)).toBeInTheDocument();
+  });
   it("keeps a preset as a draft until saved and discards it without a request", async () => {
     const { fake } = renderApp("/cache");
     expect(await screen.findByRole("main", { name: "Cache overview" }, WAIT)).toBeInTheDocument();
@@ -37,15 +53,15 @@ describe("Cache management", () => {
     expect(screen.queryByLabelText("Media disk budget")).not.toBeInTheDocument();
     await chooseProfile(/Encore/);
     expect(screen.getByLabelText("Media disk budget")).toHaveValue(250);
-    expect(calls(fake, "PUT", "/config/cache")).toHaveLength(0);
+    expect(calls(fake, "PATCH", "/config/cache")).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect(calls(fake, "PUT", "/config/cache")).toHaveLength(0);
+    expect(calls(fake, "PATCH", "/config/cache")).toHaveLength(0);
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Save policy" })).not.toBeInTheDocument(),
     );
     await chooseProfile(/Encore/);
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
-    await waitFor(() => expect(calls(fake, "PUT", "/config/cache")).toHaveLength(1));
+    await waitFor(() => expect(calls(fake, "PATCH", "/config/cache")).toHaveLength(1));
     expect(fake.state.config.cache.budgetBytes).toBe(250 * 1024 ** 3);
     expect(fake.state.config.cache.mode).toBe("adaptive");
   });
@@ -60,7 +76,7 @@ describe("Cache management", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Encore/ }, WAIT));
     fireEvent.click(screen.getByRole("button", { name: "Review profile" }));
     expect(screen.getByLabelText("Media disk budget")).toHaveValue(250);
-    expect(calls(fake, "PUT", "/config/cache")).toHaveLength(0);
+    expect(calls(fake, "PATCH", "/config/cache")).toHaveLength(0);
   });
   it("shares NAS policy in a cluster and preserves the node mount path", async () => {
     const { fake } = renderApp("/cache", { cluster: true });
@@ -94,7 +110,7 @@ describe("Cache management", () => {
     expect(
       within(dialog).queryByRole("switch", { name: "Warm detail pages" }),
     ).not.toBeInTheDocument();
-    await pickToolbarOption("Retention strategy", "No persistent media");
+    await pickToolbarOption("Retention strategy", "No disk cache");
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
     await waitFor(() => expect(fake.state.config.cache.mode).toBe("off"));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -110,7 +126,7 @@ describe("Cache management", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(fake.state.config.cache.playbackReadAheadMinutes).toBe(10));
     fireEvent.click(await screen.findByRole("button", { name: "Edit policy" }, WAIT));
-    await pickToolbarOption("Retention strategy", "No persistent media");
+    await pickToolbarOption("Retention strategy", "No disk cache");
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
     await waitFor(() => expect(fake.state.config.cache.mode).toBe("off"));
     expect(screen.getByRole("button", { name: "Read ahead while playing" })).toBeDisabled();
@@ -120,6 +136,8 @@ describe("Cache management", () => {
     expect(await screen.findByText("Archive-one.iso", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByText("Arrival")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Clear Archive-two.iso" })).toBeDisabled();
+    expect(screen.getByText(/Kept for the library/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Clear Library-backup.iso" })).toBeDisabled();
     await pickToolbarOption("Filter cached media", "Library files");
     expect(screen.queryByText("Arrival")).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Search cached media"), {
@@ -128,6 +146,7 @@ describe("Cache management", () => {
     expect(screen.getByText("Archive-one.iso")).toBeInTheDocument();
     await pickToolbarOption("Filter cached media", "Reclaimable");
     expect(screen.queryByText("Archive-two.iso")).not.toBeInTheDocument();
+    expect(screen.queryByText("Library-backup.iso")).not.toBeInTheDocument();
     vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "Clear Archive-one.iso" }));
     await waitFor(() => expect(screen.queryByText("Archive-one.iso")).not.toBeInTheDocument());
@@ -135,6 +154,29 @@ describe("Cache management", () => {
       libraryKey: "pk-demo-recordings",
       ref: "blob:" + "a".repeat(64),
     });
+  });
+  it("explains when a file becomes busy before it can be cleared", async () => {
+    renderApp("/cache/explorer");
+    const clear = await screen.findByRole("button", { name: "Clear Archive-one.iso" }, WAIT);
+    const originalFetch = fetch;
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith("/cache/clear-file")
+          ? Promise.resolve(
+              Response.json({ error: { code: "cache_file_in_use" } }, { status: 409 }),
+            )
+          : originalFetch(input, init),
+      ),
+    );
+    fireEvent.click(clear);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "This file is being played or cached right now. Try again when it is finished.",
+    );
+    expect(alert).not.toHaveTextContent("Something went wrong");
+    expect(screen.getByText("Archive-one.iso")).toBeInTheDocument();
   });
   it("filters retained titles and updates an owner pin", async () => {
     const { fake } = renderApp("/cache/explorer");
@@ -165,15 +207,17 @@ describe("Cache management", () => {
     fireEvent.change(screen.getByLabelText("Household influence"), { target: { value: "80" } });
     fireEvent.change(screen.getByLabelText("Episode window per show"), { target: { value: "6" } });
     await pickToolbarOption("Learn from", "All active shared viewers");
-    const savesBefore = calls(fake, "PUT", "/config/cache").length;
+    const savesBefore = calls(fake, "PATCH", "/config/cache").length;
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() =>
-      expect(calls(fake, "PUT", "/config/cache").length).toBeGreaterThan(savesBefore),
+      expect(calls(fake, "PATCH", "/config/cache").length).toBeGreaterThan(savesBefore),
     );
+    expect(calls(fake, "PATCH", "/config/cache").at(-1)?.body).not.toHaveProperty("budgetBytes");
     expect(fake.state.config.cache.preloadEpisodesAhead).toBe(6);
     expect(fake.state.config.cache.preloadContent).toBe("tv");
     expect(fake.state.config.cache.preloadHouseholdWeight).toBe(80);
     expect(fake.state.config.cache.preloadHouseholdScope).toBe("all");
+    fireEvent.click(screen.getByRole("tab", { name: "Preload selection" }));
     expect((await screen.findAllByText(/Severance · S02E04/)).length).toBeGreaterThan(0);
     expect(screen.getByText(/Next in a household viewing sequence/)).toBeInTheDocument();
   });
@@ -295,8 +339,11 @@ describe("Cache management", () => {
   });
   it("shows cached, queued, and failed shelf states", async () => {
     const { fake } = renderApp("/cache/preloading");
-    expect(await screen.findByText("Preload selection", {}, WAIT)).toBeInTheDocument();
-    expect(screen.getByText("Shelf manifest")).toBeInTheDocument();
+    const activity = await screen.findByRole("tab", { name: "Preload activity" }, WAIT);
+    fireEvent.click(activity);
+    expect(await screen.findByText("Shelf manifest", {}, WAIT)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Preload selection" }));
+    expect(screen.queryByText("Shelf manifest")).not.toBeInTheDocument();
     expect(screen.getAllByText("Cached").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Queued").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Failed").length).toBeGreaterThan(0);
@@ -372,7 +419,7 @@ describe("Cache management", () => {
     expect(await screen.findByText("Playback readiness")).toBeInTheDocument();
     expect(screen.queryByLabelText("Search cached media")).not.toBeInTheDocument();
   });
-  it("styles Clear cache as outline and points Media disk budget to Back to presets → Pass-through", async () => {
+  it("styles Clear cache as outline and points Media disk budget to Back to presets → No disk cache", async () => {
     renderApp("/cache");
     const clearBtn = await screen.findByRole("button", { name: "Clear cache" }, WAIT);
     const editBtn = screen.getByRole("button", { name: "Edit policy" });
@@ -383,9 +430,7 @@ describe("Cache management", () => {
     fireEvent.click(editBtn);
     const dialog = await screen.findByRole("dialog", { name: "Edit cache policy" }, WAIT);
     expect(
-      within(dialog).getByText(
-        /Use Back to presets and choose Pass-through to turn disk caching off/,
-      ),
+      within(dialog).getByText(/Choose No disk cache under Back to presets to turn it off/),
     ).toBeInTheDocument();
   });
   it("hides raw SHA1 keys behind a compact copyable drawer field and merges live playback pills", async () => {

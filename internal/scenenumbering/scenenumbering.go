@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,9 +32,12 @@ type number struct {
 	Absolute int `json:"absolute"`
 }
 type entry struct {
-	numbers *mapping
-	expires time.Time
-	loading chan struct{}
+	numbers     *mapping
+	lastSuccess time.Time
+	lastAttempt time.Time
+	retryAt     time.Time
+	err         error
+	loading     chan struct{}
 }
 type Service struct {
 	opts  Options
@@ -78,10 +82,10 @@ func (s *Service) load(ctx context.Context, id int64) (*mapping, error) {
 	for {
 		s.mu.Lock()
 		e := s.shows[id]
-		if e != nil && s.opts.Now().Before(e.expires) {
-			n := e.numbers
+		if e != nil && s.opts.Now().Before(e.retryAt) {
+			n, err := e.numbers, e.err
 			s.mu.Unlock()
-			return n, nil
+			return n, err
 		}
 		if e != nil && e.loading != nil {
 			wait := e.loading
@@ -94,7 +98,7 @@ func (s *Service) load(ctx context.Context, id int64) (*mapping, error) {
 			}
 		}
 		// Bound memory even when many different shows are resolved. No background sweeper.
-		if len(s.shows) >= 512 {
+		if e == nil && len(s.shows) >= 512 {
 			for k, v := range s.shows {
 				if v.loading == nil {
 					delete(s.shows, k)
@@ -102,16 +106,23 @@ func (s *Service) load(ctx context.Context, id int64) (*mapping, error) {
 				}
 			}
 		}
-		e = &entry{loading: make(chan struct{})}
-		s.shows[id] = e
+		if e == nil {
+			e = &entry{}
+			s.shows[id] = e
+		}
+		e.loading = make(chan struct{})
 		s.mu.Unlock()
 		numbers, err := s.fetch(id)
-		ttl := 7 * 24 * time.Hour
-		if err != nil {
-			ttl = time.Hour
-		}
 		s.mu.Lock()
-		e.numbers, e.expires = numbers, s.opts.Now().Add(ttl)
+		e.lastAttempt = s.opts.Now()
+		e.err = err
+		if err != nil {
+			e.retryAt = e.lastAttempt.Add(time.Hour)
+		} else {
+			e.numbers = numbers
+			e.lastSuccess = e.lastAttempt
+			e.retryAt = e.lastSuccess.Add(7 * 24 * time.Hour)
+		}
 		close(e.loading)
 		e.loading = nil
 		s.mu.Unlock()
@@ -144,36 +155,37 @@ func (s *Service) fetch(id int64) (*mapping, error) {
 		return nil, fmt.Errorf("scenenumbering: oversized mapping")
 	}
 	var result struct {
-		Result string          `json:"result"`
-		Data   json.RawMessage `json:"data"`
+		Result  string       `json:"result"`
+		Data    []mappingRow `json:"data"`
+		Message string       `json:"message"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("scenenumbering: invalid mapping response")
 	}
-	if result.Result == "failure" {
-		// Missing shows and upstream failures both back off without guessing.
-		return nil, fmt.Errorf("scenenumbering: no mapping available")
+	if result.Result == "failure" && result.Data != nil && len(result.Data) == 0 &&
+		strings.EqualFold(strings.TrimSpace(result.Message), "No mapping available") {
+		return nil, nil
 	}
-	if result.Result != "success" {
-		return nil, fmt.Errorf("scenenumbering: invalid result")
+	if result.Result != "success" || result.Data == nil {
+		return nil, fmt.Errorf("scenenumbering: invalid mapping response")
 	}
-	var rows []mappingRow
-	if err := json.Unmarshal(result.Data, &rows); err != nil {
-		return nil, err
+	if len(result.Data) == 0 {
+		return nil, nil
 	}
-	return parseMapping(rows), nil
+	return parseMapping(result.Data), nil
 }
 
 // LookupCached never performs network work.
 func (s *Service) LookupCached(req core.SearchRequest, canonical func() (core.EpisodeLayout, error)) (core.ReleaseNumbering, error) {
 	s.mu.Lock()
 	var numbers *mapping
+	var outcome error
 	if e := s.shows[req.IDs.TVDB]; e != nil {
-		numbers = e.numbers
+		numbers, outcome = e.numbers, e.err
 	}
 	s.mu.Unlock()
 	if numbers == nil {
-		return core.ReleaseNumbering{}, nil
+		return core.ReleaseNumbering{}, outcome
 	}
 	layout, err := canonical()
 	if err != nil {

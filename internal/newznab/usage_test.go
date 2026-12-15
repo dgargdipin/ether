@@ -12,6 +12,21 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func waitIndexerUsage(t *testing.T, c *Client) {
+	t.Helper()
+	c.identityMu.Lock()
+	done := c.identityDone
+	c.identityMu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("indexer usage writes did not drain")
+	}
+}
+
 // The usage report must agree with the indexer's own counter: every
 // request the fake indexer saw is counted once, under the purpose that
 // caused it, and cached answers cost nothing.
@@ -52,6 +67,7 @@ func TestUsageMatchesIndexerCounterByPurpose(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	waitIndexerUsage(t, m.Clients()[0])
 	rep, err := m.Usage(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -190,6 +206,7 @@ func TestUsageCountsEveryHTTPRequestSent(t *testing.T) {
 	if _, err := m.FetchNZB(play, core.Release{ID: "no-url", Name: "x", Indexer: "Fake", Protocol: core.ProtocolUsenet}); err == nil {
 		t.Fatal("a release without a URL cannot be fetched")
 	}
+	waitIndexerUsage(t, m.Clients()[0])
 	rep, err := m.Usage(ctx)
 	if err != nil {
 		t.Fatal(err)

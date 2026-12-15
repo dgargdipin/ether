@@ -400,6 +400,10 @@ func TestContentManifestRules(t *testing.T) {
 			m.Ether.Capabilities = append(m.Ether.Capabilities, CapFrontendAdapter)
 			m.Ether.Contributes.FrontendAdapters = []FrontendAdapterMeta{{Key: "feed", Label: "Recordings feed", ProtocolHint: "custom", PathPrefix: "recordings"}}
 		}, "frontendAdapters[0].pathPrefix"},
+		{"adapter overlaps built-in path", func(m *Manifest) {
+			m.Ether.Capabilities = append(m.Ether.Capabilities, CapFrontendAdapter)
+			m.Ether.Contributes.FrontendAdapters = []FrontendAdapterMeta{{Key: "feed", Label: "Recordings feed", ProtocolHint: "custom", PathPrefix: "/HuBs/feed"}}
+		}, "frontendAdapters[0].pathPrefix"},
 		{"adapter unknown library kind", func(m *Manifest) {
 			m.Ether.Capabilities = append(m.Ether.Capabilities, CapFrontendAdapter)
 			m.Ether.Contributes.FrontendAdapters = []FrontendAdapterMeta{{Key: "feed", Label: "Recordings feed", ProtocolHint: "custom", PathPrefix: "/recordings", Libraries: []string{"missing"}}}

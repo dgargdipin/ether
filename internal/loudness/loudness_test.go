@@ -109,7 +109,7 @@ func TestServiceMeasuresPlayedItems(t *testing.T) {
 	svc := New(Options{
 		DB:     db,
 		FFmpeg: func() string { return ff },
-		Open: func(context.Context, *core.Viewer, core.RatingKey) (*frontend.KindMedia, error) {
+		Open: func(context.Context, *core.Viewer, core.RatingKey, frontend.AudioSource) (*frontend.KindMedia, error) {
 			opened++
 			return &frontend.KindMedia{ReaderAt: media{bytes.NewReader(clip)}, Closer: media{}, Size: int64(len(clip)), MIME: "audio/wav", Name: "01 - Tone.wav"}, nil
 		},
@@ -117,12 +117,16 @@ func TestServiceMeasuresPlayedItems(t *testing.T) {
 			return album, tracks, true
 		},
 	})
+	source := func(key core.RatingKey) frontend.AudioSource {
+		return frontend.AudioSource{Size: int64(len(clip)), ReleaseID: "kind:" + key.String()}
+	}
 	for _, k := range tracks {
-		if err := svc.measure(ctx, job{viewer: 1, key: k}); err != nil {
+		svc.ObserveSource(ctx, k, &frontend.KindMedia{Size: int64(len(clip)), MIME: "audio/wav"})
+		if err := svc.measure(ctx, job{viewer: 1, key: k, source: source(k)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := svc.measure(ctx, job{viewer: 1, key: tracks[0]}); err != nil || opened != 2 {
+	if err := svc.measure(ctx, job{viewer: 1, key: tracks[0], source: source(tracks[0])}); err != nil || opened != 2 {
 		t.Fatalf("a measured item is not opened again: opened=%d err=%v", opened, err)
 	}
 	page := svc.PageLoudness(ctx, []frontend.LoudnessRef{{Key: tracks[0], Parent: album}, {Key: core.PluginKey(999)}})
@@ -141,8 +145,7 @@ func TestServiceMeasuresPlayedItems(t *testing.T) {
 	if tr == nil || !near(tr.StartMs, 1000) || !near(tr.EndMs, 12000) || tr.FadeInEndMs <= tr.StartMs || tr.FadeInEndMs > 3200 || tr.FadeOutStartMs < 8800 || tr.FadeOutStartMs >= tr.EndMs {
 		t.Fatalf("trim: %+v", tr)
 	}
-	media := &frontend.KindMedia{Size: int64(len(clip)), Name: "01 - Tone.wav"}
-	if _, ok := svc.ForSource(ctx, tracks[0], SourceID(media)); !ok {
+	if _, ok := svc.ForSource(ctx, tracks[0], source(tracks[0]).ID()); !ok {
 		t.Fatal("exact source not answered")
 	}
 	if _, ok := svc.ForSource(ctx, tracks[0], "other-source"); ok {

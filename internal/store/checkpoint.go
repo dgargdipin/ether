@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,12 @@ import (
 // small fsync, long enough that an idle server is not rewriting the file
 // continuously.
 const walCheckpointInterval = time.Second
+
+// Background writers stop adding frames while readers keep an oversized WAL
+// from being recycled, even if PASSIVE has already copied all of its pages.
+const activeWALLimit = 2 * journalSizeLimit
+
+type checkpointFenceKey struct{}
 
 // Checkpoint copies WAL frames back into the database using PASSIVE only.
 // The truncate argument is retained for source compatibility, but no longer
@@ -78,7 +85,7 @@ var ErrCheckpointBusy = errors.New("store: WAL truncate checkpoint did not finis
 // file after it, so on nil everything committed before the call is in the
 // synced database file, frames that came with a restored WAL included.
 // A checkpoint that cannot finish returns ErrCheckpointBusy or SQLite's
-// error. PostgreSQL returns nil at once.
+// error. Rollback-journal databases and PostgreSQL need no checkpoint.
 func CheckpointFull(ctx context.Context, db *sql.DB) error {
 	if db == nil || DialectOf(db) == Postgres {
 		return nil
@@ -88,6 +95,13 @@ func CheckpointFull(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer conn.Close()
+	var mode string
+	if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode); err != nil {
+		return err
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return nil
+	}
 	busy, _, _, err := walCheckpoint(ctx, conn, "TRUNCATE")
 	if err != nil {
 		return err
@@ -98,58 +112,125 @@ func CheckpointFull(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// RunCheckpointer PASSIVE-checkpoints until ctx ends. The former truncate
-// callback is retained for compatibility but is not consulted: sampled idle
-// state cannot authorize exclusive maintenance. onErr may be nil.
+// RunCheckpointer copies frames without writer admission. It reclaims an
+// oversized WAL only after a complete copy and a fenced, non-waiting attempt.
+// The old idle callback remains for source compatibility. onErr may be nil.
 func RunCheckpointer(ctx context.Context, db *sql.DB, _ func() bool, onErr func(error)) {
 	if db == nil || DialectOf(db) == Postgres {
 		return
 	}
 	for schedule.Wait(ctx, time.Now, walCheckpointInterval) {
-		err := Checkpoint(ctx, db, false)
+		large, err := walLargerThan(ctx, db, journalSizeLimit)
+		if err == nil && large {
+			_, err = checkpointLargeWAL(ctx, db)
+		} else if err == nil {
+			err = Checkpoint(ctx, db, false)
+		}
 		if err != nil && ctx.Err() == nil && onErr != nil {
 			onErr(err)
 		}
 	}
 }
 
-// walOverBudget reports whether the WAL holds more than limit bytes of
-// frames a PASSIVE checkpoint could not copy (a reader holds them back).
-// journal_size_limit only bounds recycled WAL, not pinned frames.
-func walOverBudget(ctx context.Context, db *sql.DB, limit int64) (bool, int, error) {
-	var seq int
-	var name, path string
-	if err := db.QueryRowContext(ctx, `PRAGMA database_list`).Scan(&seq, &name, &path); err != nil {
-		return false, 0, err
-	}
-	if path == "" {
-		return false, 0, nil
+func walLargerThan(ctx context.Context, db *sql.DB, limit int64) (bool, error) {
+	path, err := sqlitePath(ctx, db)
+	if err != nil || path == "" {
+		return false, err
 	}
 	st, err := os.Stat(path + "-wal")
 	if os.IsNotExist(err) {
-		return false, 0, nil
+		return false, nil
 	}
+	return err == nil && st.Size() > limit, err
+}
+
+// walOverBudget also checks active frames: backfilled pages remain in the WAL
+// until readers let it reset. The on-disk allocation may be larger than the
+// current WAL, so it is only a fast precheck.
+func walOverBudget(ctx context.Context, db *sql.DB, limit int64) (bool, int, error) {
+	large, err := walLargerThan(ctx, db, limit)
+	if err != nil || !large {
+		return false, 0, err
+	}
+	state, err := checkpointLargeWAL(ctx, db)
 	if err != nil {
 		return false, 0, err
 	}
-	if st.Size() <= limit {
-		return false, 0, nil
+	if state.busy || int64(state.frames)*state.frameBytes > activeWALLimit {
+		return true, state.frames, nil
 	}
+	return int64(state.pending)*state.frameBytes > limit, state.pending, nil
+}
+
+type walProgress struct {
+	frames, pending int
+	frameBytes      int64
+	busy            bool
+}
+
+func checkpointLargeWAL(ctx context.Context, db *sql.DB) (walProgress, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return false, 0, err
+		return walProgress{}, err
 	}
 	defer conn.Close()
-	_, frames, copied, err := walCheckpoint(ctx, conn, "PASSIVE")
+	var version int64
+	if err := conn.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&version); err != nil {
+		return walProgress{}, err
+	}
+	busy, frames, copied, err := walCheckpoint(ctx, conn, "PASSIVE")
 	if err != nil {
-		return false, 0, err
+		return walProgress{}, err
+	}
+	if busy != 0 || frames < 0 {
+		// A concurrent checkpoint owns the WAL. Leave admission decisions
+		// to its result on the next poll.
+		return walProgress{busy: busy != 0}, nil
 	}
 	var pageSize int64
 	if err := conn.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil {
-		return false, 0, err
+		return walProgress{}, err
 	}
-	pending := frames - copied
-	return int64(pending)*(pageSize+24) > limit, pending, nil
+	state := walProgress{frames: frames, pending: frames - copied, frameBytes: pageSize + 24}
+	if int64(frames)*state.frameBytes > journalSizeLimit && state.pending == 0 {
+		done, err := tryReclaimWAL(ctx, conn, version)
+		if done || err != nil {
+			return walProgress{}, err
+		}
+	}
+	return state, nil
+}
+
+// The fence prevents an in-process writer from appending frames between the
+// data-version check and TRUNCATE. SQLite's native busy handler stays off:
+// a reader or an external writer wins immediately. PASSIVE did the copying
+// before taking this fence, so it never queues a large copy behind writers.
+func tryReclaimWAL(ctx context.Context, conn *sql.Conn, version int64) (bool, error) {
+	gate := connGate(conn)
+	if gate == nil {
+		return false, nil
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=0`); err != nil {
+		return false, err
+	}
+	defer func() {
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), `PRAGMA busy_timeout=10000`); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	select {
+	case gate.slot <- struct{}{}:
+		gate.held()
+		defer gate.release()
+	default:
+		return false, nil
+	}
+	var current int64
+	if err := conn.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&current); err != nil || version != current {
+		return false, err
+	}
+	busy, _, _, err := walCheckpoint(context.WithValue(ctx, checkpointFenceKey{}, gate), conn, "TRUNCATE")
+	return err == nil && busy == 0, err
 }
 
 // TruncateWAL runs a TRUNCATE checkpoint when the WAL file is larger than

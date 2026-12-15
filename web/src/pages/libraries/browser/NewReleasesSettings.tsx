@@ -297,7 +297,7 @@ function PluginUsenetCheckBudget({
  * The opt-in daily check that the debrid accounts still hold each preferred
  * pin's torrent (`availability.pinUpkeep`); it only reads account lists.
  */
-function PinUpkeepSetting({
+export function PinUpkeepSetting({
   availability,
   onChange,
 }: {
@@ -364,7 +364,6 @@ export function NewReleaseBudgetSection() {
   if (!availability.draft) return null;
   return (
     <SettingsSection title={t("Daily budgets")}>
-      <PinUpkeepSetting availability={availability.draft} onChange={availability.setDraft} />
       <MoreOptions
         setting="daily-budgets"
         label={t("More options: {title}", { title: t("Daily budgets") })}

@@ -39,6 +39,8 @@ TUNNEL_PROTOCOL = "ether-tunnel-v1"
 DEFAULT_MAX_CHUNK_BYTES = 64 * 1024
 MAX_KIND_VISIBLE_IDS = 500
 HEADER_VIEWER_TOKEN = "X-Ether-Viewer-Token"
+HEADER_PAIRING_TOKEN = "X-Ether-Pairing-Token"
+HEADER_RESOLVE_TOKEN = "X-Ether-Resolve-Token"
 HEADER_ORIGIN = "X-Ether-Origin"
 HEADER_IDEMPOTENCY_KEY = "X-Ether-Idempotency-Key"
 
@@ -70,6 +72,72 @@ _BANNED_COPY_RE = re.compile(r"\b(simply|easily|just)\b", re.IGNORECASE)
 _INTERP_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
 
 
+ContentIntegrationRole = Literal["catalog", "enrichment", "source"]
+
+
+class _ContentIntegrationRequired(TypedDict):
+    key: str
+    role: ContentIntegrationRole
+    label: str
+    description: str
+    mediaKinds: List[str]
+
+
+class ContentIntegrationMeta(_ContentIntegrationRequired, total=False):
+    logo: str
+    requiredFields: List[str]
+    settings: List[str]
+    testRoute: str
+    job: str
+    defaultEnabled: bool
+    local: bool
+
+
+class _SetupStepRequired(TypedDict):
+    key: str
+
+
+class SetupPairing(TypedDict):
+    """Two distinct plugin routes under /ether/v1/setup/<step>/."""
+
+    start: str
+    poll: str
+
+
+class SetupStep(_SetupStepRequired, total=False):
+    label: str
+    hint: str
+    fields: List[str]
+    test: str
+    required: bool
+    title: str
+    body: str
+    fieldHelp: Dict[str, str]
+    testLabel: str
+    continueLabel: str
+    skipLabel: str
+    action: str
+    actionLabel: str
+    waitFor: bool
+    optional: bool
+    grant: Literal["folders"]
+    appToken: str
+    pairing: SetupPairing
+    link: str
+    linkLabel: str
+
+
+class _SetupMetaRequired(TypedDict):
+    steps: List[SetupStep]
+
+
+class SetupMeta(_SetupMetaRequired, total=False):
+    """Guided setup copy as Markdown or $t: strings."""
+
+    intro: str  # Shown before the steps.
+    closing: str  # Shown after all steps pass or are skipped.
+
+
 # Wire types for hosted folder results. Python sidecars cannot invoke these
 # host operations, but can consume their results in plugin data or fixtures.
 class _FolderEntryRequired(TypedDict):
@@ -96,6 +164,42 @@ class FolderPage(TypedDict):
 
 class FolderHashOptions(TypedDict, total=False):
     algorithms: List[Literal["crc32", "md5", "sha1", "oshash", "phash"]]
+
+
+SIGN_IN_ROUTES = {
+    "/ether/sign-in/verify": "sign_in_verify",
+    "/ether/sign-in/lookup": "sign_in_lookup",
+    "/ether/sign-in/find": "sign_in_find",
+}
+
+
+class SignInVerifyRequest(TypedDict):
+    username: str
+    password: str
+
+
+class SignInFindRequest(TypedDict):
+    username: str
+
+
+class SignInLookupRequest(TypedDict):
+    externalId: str
+
+
+class SignInGroup(TypedDict):
+    id: str
+    name: str
+
+
+class _SignInIdentityRequired(TypedDict):
+    active: bool
+
+
+class SignInIdentity(_SignInIdentityRequired, total=False):
+    externalId: str
+    displayName: str
+    email: str
+    groups: List[SignInGroup]
 
 
 class _FolderHashMetadata(TypedDict):
@@ -1211,6 +1315,28 @@ def _check_stream_source(source: Optional[str]) -> Optional[str]:
     return source
 
 
+class FrontendPairingDevice(TypedDict, total=False):
+    deviceId: str
+    deviceName: str
+    client: str
+    version: str
+
+
+class FrontendPairingStart(TypedDict):
+    code: str
+    secret: str
+    expiresAt: str
+
+
+class FrontendPairingPoll(TypedDict, total=False):
+    status: Literal["pending", "approved", "expired"]
+    token: str
+
+
+class FrontendPairingGrant(TypedDict):
+    token: str
+
+
 class _FrontendClient:
     def __init__(
         self,
@@ -1219,6 +1345,15 @@ class _FrontendClient:
     ) -> None:
         self._call = call_json
         self._default_viewer_token = default_viewer_token
+
+    def quick_connect_initiate(self, device: FrontendPairingDevice) -> FrontendPairingStart:
+        return self._call("POST", "/ether/plugin-host/frontend/pairing/frontend.quickConnect.initiate", device)
+
+    def quick_connect_poll(self, secret: str) -> FrontendPairingPoll:
+        return self._call("POST", "/ether/plugin-host/frontend/pairing/frontend.quickConnect.poll", secret)
+
+    def exchange_code(self, code: str) -> FrontendPairingGrant:
+        return self._call("POST", "/ether/plugin-host/frontend/pairing/frontend.exchangeCode", code)
 
     def stream_url(
         self,
@@ -1274,6 +1409,8 @@ class RemoteHostClient:
         base_url: Optional[str] = None,
         credential: Optional[str] = None,
         viewer_token: Optional[str] = None,
+        resolve_token: Optional[str] = None,
+        pairing_token: Optional[str] = None,
     ) -> None:
         raw_base = base_url or os.environ.get("ETHER_HOST_URL") or "http://127.0.0.1:32450"
         self.base_url = raw_base.rstrip("/")
@@ -1281,6 +1418,7 @@ class RemoteHostClient:
             credential if credential is not None else os.environ.get("ETHER_PLUGIN_CREDENTIAL", "")
         )
         self.viewer_token = (viewer_token or "").strip()
+        self._pairing_headers = {HEADER_PAIRING_TOKEN: pairing_token} if pairing_token else {}
         self.kv = _KVClient(self._call_json)
         self.badges = _BadgesClient(self._call_json)
         self.secret = _SecretClient(self._call_json)
@@ -1293,7 +1431,7 @@ class RemoteHostClient:
         self.ai = _AIClient(self._call_json, lambda: self.viewer_token)
         self.media = _MediaClient(self._call_json, lambda: self.viewer_token)
         self.notify = _NotifyClient(self._call_json)
-        self.kinds = _KindsClient(self._call_json, lambda: self.viewer_token)
+        self.kinds = _KindsClient(self._call_json, lambda: self.viewer_token, resolve_token)
         self.runtime = _RuntimeClient(self._call_json)
         self.cache = self._Cache(self)
         self.archive = _ArchiveClient(self._call_json)
@@ -1306,7 +1444,7 @@ class RemoteHostClient:
         def _request(self, method: str, path: str, data: Optional[bytes] = None) -> bytes:
             req = urllib.request.Request(
                 f"{self._p.base_url}{path}", data=data, method=method,
-                headers={"X-Ether-Plugin-Credential": self._p.credential},
+                headers={"X-Ether-Plugin-Credential": self._p.credential, **self._p._pairing_headers},
             )
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return resp.read()
@@ -1370,6 +1508,7 @@ class RemoteHostClient:
         headers: Dict[str, str] = {
             "X-Ether-Plugin-Credential": self.credential,
             "Accept": "application/json",
+            **self._pairing_headers,
         }
         if extra_headers:
             for k, v in extra_headers.items():
@@ -1442,8 +1581,10 @@ def create_remote_host_client(
     base_url: Optional[str] = None,
     credential: Optional[str] = None,
     viewer_token: Optional[str] = None,
+    resolve_token: Optional[str] = None,
+    pairing_token: Optional[str] = None,
 ) -> RemoteHostClient:
-    return RemoteHostClient(base_url=base_url, credential=credential, viewer_token=viewer_token)
+    return RemoteHostClient(base_url=base_url, credential=credential, viewer_token=viewer_token, resolve_token=resolve_token, pairing_token=pairing_token)
 
 
 # ---------------------------------------------------------------------------
@@ -1768,14 +1909,19 @@ class PluginInstance:
         pick_token = _get_header(headers, "X-Ether-Pick")
         request_id = _get_header(headers, "X-Ether-Request-ID")
         viewer_token = _get_header(headers, HEADER_VIEWER_TOKEN)
+        pairing_token = _get_header(headers, HEADER_PAIRING_TOKEN)
         host_client = (
             self._host
             if self._host is not None
-            else create_remote_host_client(viewer_token=viewer_token)
+            else create_remote_host_client(
+                viewer_token=viewer_token,
+                pairing_token=pairing_token,
+                resolve_token=_get_header(headers, HEADER_RESOLVE_TOKEN),
+            )
         )
-        settings = dict(self._current_settings)
+        settings = {} if pairing_token else dict(self._current_settings)
         getter = getattr(host_client, "settings_get", None)
-        if callable(getter) and str(req.get("path", "")) != "/ether/configure" and (not isinstance(host_client, RemoteHostClient) or host_client.credential):
+        if not pairing_token and callable(getter) and str(req.get("path", "")) != "/ether/configure" and (not isinstance(host_client, RemoteHostClient) or host_client.credential):
             try:
                 fresh = getter()
                 for field in collect_setting_fields(self._settings_schema):
@@ -1849,6 +1995,13 @@ class PluginInstance:
             if fn:
                 return _ok_response(fn(ctx))
             return _ok_response({"status": "ok"})
+
+        if method == "POST" and path in SIGN_IN_ROUTES:
+            route = SIGN_IN_ROUTES[path]
+            fn = self.routes.get(route)
+            if not fn:
+                return _error_response(404, "not_found", "Sign-in handler is not registered.")
+            return _ok_response(fn(_parse_json_body(req.get("body")), ctx))
 
         if method == "POST" and path == "/ether/subtitles/download":
             if not ctx.pick_token or not ctx.pick_token.strip():
@@ -1940,6 +2093,13 @@ class PluginInstance:
             if isinstance(res, dict) and res.get("streams") is None:
                 res = {**res, "streams": []}
             return _ok_response(res)
+
+        if method == "GET" and path.startswith("/ether/nzb/"):
+            fn = self.routes.get("source_nzb") or self.routes.get("sourceNZB")
+            if not fn:
+                return _error_response(404, "not_found", "The plugin does not supply NZB files by ID.")
+            xml = fn({"id": urllib.parse.unquote(path[len("/ether/nzb/") :])}, ctx)
+            return _ok_response(xml, {"Content-Type": "application/x-nzb"})
 
         if method == "GET" and path.startswith("/ether/files/"):
             fn = self.routes.get("release_files") or self.routes.get("releaseFiles")
@@ -2274,6 +2434,9 @@ class PluginInstance:
     def on_setup_test(self, tester: Any) -> None:
         self._setup_tester = tester
 
+    def on_setup_pairing(self, provider: SetupPairingProvider) -> None:
+        self._setup_pairing_provider = provider
+
     def on_screen_source(self, screen: str, route: str, handler: Callable[..., Any]) -> None:
         """Answer a document's ``plugin`` source; ``screen`` may be ``"*"``.
 
@@ -2306,6 +2469,7 @@ class PluginInstance:
     onLive = on_live
     onFrontend = on_frontend
     onSetupTest = on_setup_test
+    onSetupPairing = on_setup_pairing
     onScreenSource = on_screen_source
     onScreenAction = on_screen_action
 
@@ -2405,6 +2569,21 @@ class PluginInstance:
                 return _error_response(404, "not_found", "Setup test handler is not registered.")
             body.setdefault("step", parts[1])
             return _ok_response(tester.test_setup(ctx, body))
+
+        if method == "POST" and len(parts) == 3 and parts[0] == "setup":
+            setup = (self.manifest.get("ether") or {}).get("contributes", {}).get("setup", {})
+            for step in setup.get("steps", []):
+                pairing = step.get("pairing") or {}
+                if step.get("key") != parts[1] or path not in (pairing.get("start"), pairing.get("poll")):
+                    continue
+                provider = getattr(self, "_setup_pairing_provider", None)
+                if provider is None:
+                    return _error_response(404, "not_found", "Setup pairing handler is not registered.")
+                if path == pairing.get("start"):
+                    return _ok_response(provider.start_pairing(ctx, {"step": parts[1]}))
+                if not isinstance(body.get("handle"), str):
+                    return _error_response(400, "invalid_handle", "A pairing handle is required.")
+                return _ok_response(provider.poll_pairing(ctx, {"step": parts[1], "handle": body["handle"]}))
 
         if len(parts) < 3 or parts[0] != "kinds":
             return None
@@ -3407,7 +3586,7 @@ class MockHostClient:
                     out["searchId"] = str(res["searchId"])
                 if res and "done" in res and res["done"] is not None:
                     out["done"] = bool(res["done"])
-                for key in ("enabled", "cachedOnly"):
+                for key in ("enabled", "cachedOnly", "probeSkipped", "started"):
                     if isinstance(res.get(key), bool):
                         out[key] = res[key]
                 return out  # type: ignore[return-value]
@@ -4241,6 +4420,25 @@ class KindExpandResponse(TypedDict, total=False):
     job: str
 
 
+# Inclusive range: "YYYY-MM-DD" once, or "MM-DD" every year with yearly.
+# Functional form because "from" is a Python keyword.
+LibraryScheduleDate = TypedDict(
+    "LibraryScheduleDate", {"from": str, "to": str, "yearly": bool}, total=False
+)
+
+
+class LibrarySchedule(TypedDict, total=False):
+    """When a scheduled library shows (library.when). Every set field must match."""
+
+    days: List[int]  # 0 = Sunday ... 6 = Saturday
+    dayparts: List[str]  # morning | afternoon | evening | late
+    fromHour: int
+    toHour: int
+    months: List[int]  # 1 = January ... 12
+    dates: List[LibraryScheduleDate]
+    holidays: List[str]
+
+
 class KindLibraryDecl(TypedDict, total=False):
     """Library presentation declaration on a contributed content kind."""
 
@@ -4251,6 +4449,7 @@ class KindLibraryDecl(TypedDict, total=False):
     experience: str  # watch | listen | read | gallery | live, or another id
     tabs: List[KindLibraryTab]
     shelves: List[KindLibraryShelf]
+    when: LibrarySchedule  # show only on this schedule (server local time)
 
 
 class ScreenEventQuery(TypedDict, total=False):
@@ -4415,6 +4614,7 @@ class SourceResolveResult(TypedDict, total=False):
     pending: List[IndexerRef]
     searchId: str
     done: bool
+    started: bool  # repeat the same query to collect the running Usenet work
     probeSkipped: bool  # release_files ran without the content probe; files without a known size are approximate (see sizeApproximate)
 
 
@@ -4449,7 +4649,8 @@ class SourceQuery(TypedDict, total=False):
     minResults: int
     skipIndexers: List[str]
     onlyIndexers: List[str]
-    timeoutMs: int
+    timeoutMs: int  # wait budget for indexer_search, Usenet release_files and usenet_check
+    detach: bool  # start or join a Usenet release_files listing without waiting
     infoHashes: List[str]
     infoHash: str
     magnet: str
@@ -4511,6 +4712,14 @@ class ReleaseHint(TypedDict, total=False):
     fileCount: int
 
 
+class HTTPBasicAuth(TypedDict):
+    """Setting keys for an HTTPS range source, resolved when Ether opens it."""
+
+    addressSetting: str
+    usernameSetting: str
+    passwordSecret: str
+
+
 class PlayableSource(TypedDict, total=False):
     """One candidate way to acquire bytes for a content-kind item.
 
@@ -4520,6 +4729,7 @@ class PlayableSource(TypedDict, total=False):
     the plugin's order across tiers. Omit ``tier`` to keep exact plugin order.
     """
 
+    httpBasicAuth: HTTPBasicAuth
     connections: int
     path: str
     id: str
@@ -4538,6 +4748,9 @@ class PlayableSource(TypedDict, total=False):
     sha256: str
     sha1: str
     crc32: str
+    sha256s: List[str]
+    sha1s: List[str]
+    crc32s: List[str]
     maxBytes: int
     expiresAt: int
     container: ContainerRef
@@ -4656,6 +4869,9 @@ class FrontendAdapterMeta(TypedDict, total=False):
     auth: Literal["ether_token", "basic", "none_lan", "query_credentials"]
     libraries: List[str]
     searchPaths: List[str]
+    pairingPaths: List[str]
+    pairingCodeLength: int
+    publicPaths: List[str]
     uploadPaths: List[FrontendUploadPath]
     # Path to an SVG or PNG inside the package, shown as the adapter's mark
     # on the Apps page. Without one the plugin's icon stands in.
@@ -4676,6 +4892,44 @@ class SetupTester:
     """Answer /ether/v1/setup/{step}/test with {ok, detail, fields?}."""
 
     def test_setup(self, ctx: PluginContext, req: Dict[str, Any]) -> Dict[str, Any]:
+        raise NotImplementedError
+
+
+class SetupPairingStartRequest(TypedDict):
+    step: str
+
+
+class SetupPairingPollRequest(SetupPairingStartRequest):
+    handle: str
+
+
+class _SetupPairingChallengeRequired(TypedDict):
+    code: str
+    verificationUrl: str
+    expiresAt: str
+    handle: str
+
+
+class SetupPairingChallenge(_SetupPairingChallengeRequired, total=False):
+    intervalSeconds: int
+
+
+class _SetupPairingResultRequired(TypedDict):
+    status: Literal["pending", "paired", "expired", "failed"]
+
+
+class SetupPairingResult(_SetupPairingResultRequired, total=False):
+    detail: str
+    retryAfterSeconds: int
+
+
+class SetupPairingProvider:
+    """Answer the pairing routes declared in guided setup steps."""
+
+    def start_pairing(self, ctx: PluginContext, req: SetupPairingStartRequest) -> SetupPairingChallenge:
+        raise NotImplementedError
+
+    def poll_pairing(self, ctx: PluginContext, req: SetupPairingPollRequest) -> SetupPairingResult:
         raise NotImplementedError
 
 
@@ -4736,9 +4990,11 @@ class _KindsClient:
         self,
         call_json: Callable[..., Any],
         default_viewer_token: Optional[Callable[[], str]] = None,
+        resolve_token: Optional[str] = None,
     ) -> None:
         self._call = call_json
         self._default_viewer_token = default_viewer_token
+        self._resolve_headers = {HEADER_RESOLVE_TOKEN: resolve_token} if resolve_token else None
 
     def _resolve_viewer_token(self, viewer_token: Optional[str]) -> str:
         tok = viewer_token if viewer_token is not None else (
@@ -4822,7 +5078,7 @@ class _KindsClient:
           the per-plugin daily allowance (default 20/day), answering
           ``rate_limited`` with ``retry_after_sec`` / ``retry_at`` once spent.
         """
-        result = self._call("POST", "/ether/plugin-host/sources/resolve", dict(query))
+        result = self._call("POST", "/ether/plugin-host/sources/resolve", dict(query), extra_headers=self._resolve_headers)
         return list((result or {}).get("candidates") or [])
 
     def request_nzb(self, release: Union[str, NZBIdentity]) -> SourceCandidate:
@@ -4839,7 +5095,7 @@ class _KindsClient:
 
     def resolve_sources_with_result(self, query: Union[SourceQuery, Dict[str, Any]]) -> SourceResolveResult:
         """Run ``sources.resolve`` and return candidates, search progress, or debrid policy."""
-        result = self._call("POST", "/ether/plugin-host/sources/resolve", dict(query)) or {}
+        result = self._call("POST", "/ether/plugin-host/sources/resolve", dict(query), extra_headers=self._resolve_headers) or {}
         out: Dict[str, Any] = {"candidates": list(result.get("candidates") or [])}
         if "indexers" in result and result["indexers"] is not None:
             out["indexers"] = list(result["indexers"])
@@ -4849,7 +5105,7 @@ class _KindsClient:
             out["searchId"] = str(result["searchId"])
         if "done" in result and result["done"] is not None:
             out["done"] = bool(result["done"])
-        for key in ("enabled", "cachedOnly"):
+        for key in ("enabled", "cachedOnly", "probeSkipped", "started"):
             if isinstance(result.get(key), bool):
                 out[key] = result[key]
         return out  # type: ignore[return-value]

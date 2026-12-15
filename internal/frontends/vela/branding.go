@@ -177,7 +177,8 @@ func CapabilitiesChanged(before, after map[string]any) bool {
 		trailerPlaybackMode(before) != trailerPlaybackMode(after) ||
 		offersPlaylists(before) != offersPlaylists(after) ||
 		offersFavorites(before) != offersFavorites(after) ||
-		offersCalendar(before) != offersCalendar(after)
+		offersCalendar(before) != offersCalendar(after) ||
+		offersFeaturedBanner(before) != offersFeaturedBanner(after)
 }
 
 // NormalizeSettings trims appName, omits unset branding keys, and clones wordmark/icon maps.

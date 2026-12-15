@@ -42,6 +42,8 @@ func TestSDRFallbackRung(t *testing.T) {
 
 	info := mustParse(t, "mkv_hevc_hdr10.json")
 	info.Duration = 10 * time.Minute
+	const pgsStream = 9
+	info.Streams = append(info.Streams, core.StreamInfo{Index: pgsStream, Type: "subtitle", Codec: "hdmv_pgs_subtitle"})
 	a := pickAudio(info, -1)
 	copyHDR := core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioStream: a.Index, AudioCodec: "aac", Container: ContainerFMP4}
 	for _, tc := range []struct {
@@ -50,7 +52,7 @@ func TestSDRFallbackRung(t *testing.T) {
 		adaptive bool
 	}{
 		{"hdr copy", copyHDR, false},
-		{"hdr encode", core.Decision{Kind: core.DecisionTranscode, VideoCodec: "hevc", MaxHeight: 2160, BitrateKbps: 24000, AudioStream: a.Index, AudioCodec: "aac", Container: ContainerFMP4}, true},
+		{"hdr encode", core.Decision{Kind: core.DecisionTranscode, VideoCodec: "hevc", MaxHeight: 2160, BitrateKbps: 24000, AudioStream: a.Index, AudioCodec: "aac", Container: ContainerFMP4, BurnSubtitles: true, SubtitleStream: pgsStream}, true},
 	} {
 		s := start(strings.ReplaceAll(tc.name, " ", "-"), info, tc.decision, tc.adaptive)
 		r, ok := s.SDRFallbackRung()
@@ -61,6 +63,16 @@ func TestSDRFallbackRung(t *testing.T) {
 		for _, hdr := range s.AdaptiveRungs() {
 			if hdr.DynamicRange == "sdr" {
 				t.Fatalf("%s: SDR rung joined the HDR switching set: %+v", tc.name, hdr)
+			}
+		}
+		if tc.adaptive {
+			s.mu.Lock()
+			selected := s.selectOpeningPrimeLocked()
+			run := s.runPlanLocked(s.startupSegment)
+			s.mu.Unlock()
+			if !selected || s.PrimedOpeningRenditionID() != "base" || !HDROutput(info, run.decision) ||
+				!run.decision.BurnSubtitles || run.decision.SubtitleStream != pgsStream {
+				t.Fatalf("opening run did not keep HDR and the selected PGS track: selected=%v decision=%+v", selected, run.decision)
 			}
 		}
 	}

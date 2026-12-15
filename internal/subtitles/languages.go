@@ -1,6 +1,7 @@
 package subtitles
 
 import (
+	"cmp"
 	"sort"
 	"strings"
 
@@ -39,22 +40,45 @@ func searchLanguages(raw string) []string {
 	return out
 }
 
-func matchesSearchLanguages(wanted, actual string) bool {
-	actual = searchLanguage(actual)
-	for _, want := range searchLanguages(wanted) {
-		// Providers catalogue Bokmål under Norwegian, without a separate NB code.
-		w, a := want, actual
-		if w == "nb" {
-			w = "no"
+// providerLanguageMatch retains the actual language and the reason it
+// matched. The provider alias is for matching and queries, never display.
+type providerLanguageMatch struct {
+	actual     string
+	preference int
+	tier       int
+	alias      string
+}
+
+func providerLanguageAlias(lang string) string {
+	// Providers catalogue Bokmål under Norwegian, without a separate NB code.
+	if lang == "nb" {
+		return "no"
+	}
+	return lang
+}
+
+func matchProviderLanguage(wanted []string, raw string) providerLanguageMatch {
+	actual := searchLanguage(raw)
+	alias := providerLanguageAlias(actual)
+	for i, want := range wanted {
+		tier := langtag.MatchTier(want, actual)
+		if tier == 0 && alias == "no" && providerLanguageAlias(want) == alias {
+			tier = 2
 		}
-		if a == "nb" {
-			a = "no"
-		}
-		if langtag.MatchTier(w, a) > 0 {
-			return true
+		if tier > 0 {
+			return providerLanguageMatch{actual: actual, preference: i, tier: tier, alias: alias}
 		}
 	}
-	return false
+	return providerLanguageMatch{}
+}
+
+// compare returns a negative value if m should be ordered first.
+func (m providerLanguageMatch) compare(other providerLanguageMatch) int {
+	return cmp.Or(cmp.Compare(m.preference, other.preference), cmp.Compare(other.tier, m.tier))
+}
+
+func matchesSearchLanguages(wanted, actual string) bool {
+	return matchProviderLanguage(searchLanguages(wanted), actual).tier > 0
 }
 
 // providerLanguages canonicalizes the set so cache keys do not depend on order

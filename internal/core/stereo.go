@@ -5,6 +5,9 @@ import (
 	"fmt"
 )
 
+var ErrThreeDRequired = fmt.Errorf("%w: this profile requires 3D", ErrStereoRequiresVersion)
+var ErrStereoVideoEncode = fmt.Errorf("%w: 3D video must play without video conversion", ErrNotAvailable)
+
 var ErrStereoRequiresVersion = fmt.Errorf("%w: 3D copies require Play Version", ErrNotAvailable)
 
 type automaticVersionKey struct{}

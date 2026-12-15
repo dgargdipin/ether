@@ -9,9 +9,11 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
 
 func init() {
+	store.Register("watchlist", 12, `ALTER TABLE watchlist_availability_jobs ADD COLUMN claim_id TEXT NOT NULL DEFAULT '';`)
 	store.Register("watchlist", 6, `CREATE TABLE watchlist_availability_jobs(user_id INTEGER PRIMARY KEY,state TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0,total INTEGER NOT NULL DEFAULT 0,touched INTEGER NOT NULL);`)
 }
 
@@ -31,8 +33,10 @@ func (s *Service) availabilityStatus(ctx context.Context, uid int64) (availabili
 	}
 	j.Enabled = cfg.Enabled && s.o.Resolver != nil
 	// The UI needs the persisted schedule even when ResumeSchedule is false.
-	var ms int64
-	_ = s.db.QueryRowContext(ctx, `SELECT CAST(v AS INTEGER) FROM watchlist_meta WHERE k='last_pass'`).Scan(&ms)
+	ms, err := s.lastPassMillis(ctx)
+	if err != nil {
+		return j, err
+	}
 	j.NextCheck = time.UnixMilli(ms).Add(s.o.SyncInterval)
 	if j.NextCheck.Before(s.o.Now()) {
 		j.NextCheck = s.o.Now()
@@ -66,15 +70,16 @@ func (s *Service) availabilityRoutes(r chi.Router) {
 			return
 		}
 		now := s.o.Now()
-		res, err := s.db.ExecContext(r.Context(), `INSERT INTO watchlist_availability_jobs(user_id,state,touched) VALUES(?,'running',?)
-			ON CONFLICT(user_id) DO UPDATE SET state='running',done=0,total=0,touched=excluded.touched
-			WHERE watchlist_availability_jobs.state!='running' OR watchlist_availability_jobs.touched<?`, u.ID, now.Unix(), now.Add(-5*time.Minute).Unix())
+		claim := uuid.NewString()
+		res, err := s.db.ExecContext(r.Context(), `INSERT INTO watchlist_availability_jobs(user_id,state,touched,claim_id) VALUES(?,'running',?,?)
+			ON CONFLICT(user_id) DO UPDATE SET state='running',done=0,total=0,touched=excluded.touched,claim_id=excluded.claim_id
+			WHERE watchlist_availability_jobs.state!='running' OR watchlist_availability_jobs.touched<?`, u.ID, now.Unix(), claim, now.Add(-5*time.Minute).Unix())
 		if err != nil {
 			http.Error(w, "Availability check incomplete", 500)
 			return
 		}
-		if n, _ := res.RowsAffected(); n == 1 {
-			go s.runAvailabilityJob(u.ID)
+		if availabilityClaimUpdated(res, nil) {
+			go s.runAvailabilityJob(u.ID, claim)
 		}
 		j, _ = s.availabilityStatus(r.Context(), u.ID)
 		w.Header().Set("Content-Type", "application/json")
@@ -83,7 +88,7 @@ func (s *Service) availabilityRoutes(r chi.Router) {
 	})
 }
 
-func (s *Service) runAvailabilityJob(uid int64) {
+func (s *Service) runAvailabilityJob(uid int64, claim string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
 	defer cancel()
 	// Keep the lease alive even while a scheduled pass owns the resolver mutex.
@@ -95,7 +100,11 @@ func (s *Service) runAvailabilityJob(uid int64) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_, _ = s.db.ExecContext(ctx, `UPDATE watchlist_availability_jobs SET touched=? WHERE user_id=? AND state='running'`, s.o.Now().Unix(), uid)
+				res, err := s.db.ExecContext(ctx, `UPDATE watchlist_availability_jobs SET touched=? WHERE user_id=? AND claim_id=? AND state='running'`, s.o.Now().Unix(), uid, claim)
+				if err == nil && !availabilityClaimUpdated(res, nil) {
+					cancel()
+					return
+				}
 			}
 		}
 	}()
@@ -103,7 +112,7 @@ func (s *Service) runAvailabilityJob(uid int64) {
 	defer func() {
 		finish, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()
-		_, _ = s.db.ExecContext(finish, `UPDATE watchlist_availability_jobs SET state=?,touched=? WHERE user_id=?`, state, s.o.Now().Unix(), uid)
+		_, _ = s.db.ExecContext(finish, `UPDATE watchlist_availability_jobs SET state=?,touched=? WHERE user_id=? AND claim_id=? AND state='running'`, state, s.o.Now().Unix(), uid, claim)
 	}()
 	u, err := s.user(ctx, uid)
 	if err != nil {
@@ -114,8 +123,8 @@ func (s *Service) runAvailabilityJob(uid int64) {
 		return
 	}
 	orderChecks(items)
-	_, err = s.db.ExecContext(ctx, `UPDATE watchlist_availability_jobs SET total=? WHERE user_id=?`, len(items), uid)
-	if err != nil {
+	res, err := s.db.ExecContext(ctx, `UPDATE watchlist_availability_jobs SET total=? WHERE user_id=? AND claim_id=? AND state='running'`, len(items), uid, claim)
+	if !availabilityClaimUpdated(res, err) {
 		return
 	}
 	incomplete := false
@@ -135,12 +144,20 @@ func (s *Service) runAvailabilityJob(uid int64) {
 		if e != nil {
 			incomplete = true
 		}
-		_, err = s.db.ExecContext(ctx, `UPDATE watchlist_availability_jobs SET done=?,touched=? WHERE user_id=?`, i+1, s.o.Now().Unix(), uid)
-		if err != nil {
+		res, err := s.db.ExecContext(ctx, `UPDATE watchlist_availability_jobs SET done=?,touched=? WHERE user_id=? AND claim_id=? AND state='running'`, i+1, s.o.Now().Unix(), uid, claim)
+		if !availabilityClaimUpdated(res, err) {
 			return
 		}
 	}
 	if !incomplete {
 		state = "completed"
 	}
+}
+
+func availabilityClaimUpdated(res sql.Result, err error) bool {
+	if err != nil {
+		return false
+	}
+	n, err := res.RowsAffected()
+	return err == nil && n == 1
 }

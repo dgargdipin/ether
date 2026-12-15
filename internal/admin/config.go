@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
@@ -33,19 +35,59 @@ var configSections = map[string]string{
 	"subtitles": "subtitles", "openSubtitles": "openSubtitles", "subdl": "subdl", "subsource": "subsource", "llm": "llm", "updates": "updates", "spike": "spike",
 	"debrid": "debrid", "indexerSites": "indexerSites", "outbound": "outbound", "clients": "clients",
 	"clientIdentity": "clientIdentity", "livetv": "liveTV", "mdblist": "mdblist", "remuxdb": "remuxdb",
+	"telemetry": "telemetry",
+	"prowlarr":  "prowlarr",
 }
 
 func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := h.deps.Config.Read()
 	response := map[string]any{"config": effectiveRedacted(cfg)}
 	// The default envelope can be echoed back to PUT /config.
-	if r.URL.Query().Get("include") == "streamLimit" {
+	include := r.URL.Query()["include"]
+	if slices.Contains(include, "streamLimit") {
 		response["streamLimit"] = map[string]int{
 			"effective":         playback.ServerStreamLimit(cfg, 0),
 			"usenetConnections": playback.PrimaryUsenetConnections(cfg),
 		}
 	}
+	if slices.Contains(include, "environment") {
+		response["environmentLocks"] = h.configEnvironmentLocks()
+		response["sourcesFile"] = cfg.SourceFileLocks()
+	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+// configEnvironmentLocks names deployment inputs without returning their
+// values. Some inputs are applied by consumers instead of the config store.
+func (h *Handler) configEnvironmentLocks() map[string]string {
+	locks := h.deps.Config.EnvironmentLocks()
+	if tmdb.EnvKey() != "" {
+		locks["catalog.tmdbKey"] = tmdb.APIKeyEnv
+	}
+	if tvdb.EnvKey() != "" {
+		locks["catalog.tvdbKey"] = tvdb.APIKeyEnv
+		locks["catalog.tvdbDisabled"] = tvdb.APIKeyEnv
+	}
+	if entries, _ := config.EnvTrustedProxies(); entries != nil {
+		locks["server.trustedProxyCIDRs"] = config.TrustedProxiesEnv
+	}
+	if config.EnvPublicURLSet() {
+		for _, field := range []string{"plex.remoteAccess", "plex.useUpnp", "plex.publicHost", "plex.publicPort"} {
+			locks[field] = config.PublicURLEnv
+		}
+	}
+	if _, set := config.EnvReleaseHealthHubURL(); set {
+		locks["usenet.releaseHealth.hubUrl"] = config.ReleaseHealthHubURLEnv
+	}
+	return locks
+}
+
+// handleGetConfigDefaults returns the built-in defaults in the same shape as
+// GET /api/config, so the console can tell which settings were changed.
+// The data dir is the folder holding the live config file.
+func (h *Handler) handleGetConfigDefaults(w http.ResponseWriter, _ *http.Request) {
+	dataDir := filepath.Dir(h.deps.Config.Path())
+	writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(config.Defaults(dataDir))})
 }
 
 func (h *Handler) environmentLockedSettings() []string {
@@ -102,6 +144,21 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 		}
 		if len(errs) > 0 {
 			return errConfigValidation
+		}
+		// Preserve unrelated stored settings. Normalize a submitted URL only
+		// after validation has accepted the Home networks edit.
+		if !slices.Equal(next.Server.HomeNetworks, prev.Server.HomeNetworks) {
+			next.Server.HomeNetworks = slices.Clone(next.Server.HomeNetworks)
+			for i, raw := range next.Server.HomeNetworks {
+				if strings.Contains(raw, "://") {
+					host, err := clientnet.NormalizeHomeEntry(raw)
+					if err != nil {
+						errs = []FieldError{{Field: "server.homeNetworks", Message: err.Error()}}
+						return errConfigValidation
+					}
+					next.Server.HomeNetworks[i] = host
+				}
+			}
 		}
 		rollPosters := bumpPosters(next, prev)
 		keepMachine, keepClient := c.Server.MachineIdentifier, c.Plex.ClientIdentifier
@@ -233,12 +290,9 @@ func (h *Handler) validateEnvironmentLocks(next, prev config.Config) []FieldErro
 		errs = append(errs, FieldError{Field: "server.trustedProxyCIDRs", Message: "set by environment (" + config.TrustedProxiesEnv + ")"})
 	}
 	if config.EnvPublicURLSet() {
-		// ETHER_PUBLIC_URL replaces the saved Plex address settings, so
-		// none of them may change while it is set.
+		// Keep the active remote access controls locked. The saved custom
+		// list is editable for use when the override is removed.
 		lock := "set by environment (" + config.PublicURLEnv + ")"
-		if !slices.Equal(next.Plex.CustomURLs, prev.Plex.CustomURLs) {
-			errs = append(errs, FieldError{Field: "plex.customUrls", Message: lock})
-		}
 		if next.Plex.RemoteAccess != prev.Plex.RemoteAccess {
 			errs = append(errs, FieldError{Field: "plex.remoteAccess", Message: lock})
 		}
@@ -294,6 +348,7 @@ func (h *Handler) persistConfig(edit func(*config.Config) error) error {
 // Provenance and the notice timestamp belong to the migration. Only the
 // dismissal can be changed by a config write.
 func preserveQualityMigration(next *config.Quality, current config.Quality) {
+	next.FormatDefaults = current.FormatDefaults
 	origins := make(map[string]*config.QualityRuleOrigin)
 	for _, rule := range current.Rules {
 		if rule.From != nil {
@@ -411,6 +466,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 				return config.Config{}, nil, err
 			}
 		}
+		candidate.SignInProviders = prev.SignInProviders
 		if !hasPlexServers {
 			candidate.PlexServers = prev.PlexServers
 		}
@@ -476,16 +532,17 @@ func (h *Handler) handleGetSection(w http.ResponseWriter, r *http.Request) {
 	}
 	var all map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &all)
-	out := map[string]any{"section": field, "value": json.RawMessage(all[field])}
+	out := configSectionDocument{Section: field, Value: all[field]}
 	scope := configValidationScope(cfg, []string{field})
 	if warnings := h.savedConfigWarnings(cfg, scope); len(warnings) > 0 {
-		out["warnings"] = warnings
+		out.Warnings = warnings
 	}
 	if field == "clientIdentity" {
-		out["defaultUserAgent"] = config.DefaultUserAgent()
+		out.DefaultUserAgent = config.DefaultUserAgent()
 	}
 	if field == "usenet" {
-		out["environment"] = h.releaseHealthEnvironment()
+		environment := h.releaseHealthEnvironment()
+		out.Environment = &environment
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -505,23 +562,10 @@ func (h *Handler) handlePutSection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_json", "could not read request body")
 		return
 	}
-	// Reject ambiguous envelope keys before decoding into a map.
-	if err := rejectDuplicateKeys(body, "value"); err != nil {
+	body, err = decodeConfigSection(field, body)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
-	}
-	// Accept {"value": {...}} envelope too.
-	var probe map[string]json.RawMessage
-	if json.Unmarshal(body, &probe) == nil {
-		if v, has := probe["value"]; has && len(probe) == 1 {
-			body = v
-		}
-	}
-	if field == "plex" {
-		if _, err := validatePlexClaimInput(body); err != nil {
-			writeError(w, http.StatusBadRequest, "bad_json", err.Error())
-			return
-		}
 	}
 	var identity map[string]json.RawMessage
 	if field == "plex" {
@@ -585,7 +629,7 @@ func mergeConfigSection(prev config.Config, field string, body []byte) (config.C
 	if err := json.Unmarshal(prevRaw, &all); err != nil {
 		return config.Config{}, nil, err
 	}
-	merged, err := mergeSection(all[field], body)
+	merged, err := mergeSection(all[field], body, deepMergeMembers[field]...)
 	if err != nil {
 		return config.Config{}, nil, &configSectionInputError{err}
 	}
@@ -597,30 +641,6 @@ func mergeConfigSection(prev config.Config, field string, body []byte) (config.C
 	var next config.Config
 	if err := json.Unmarshal(mergedAll, &next); err != nil {
 		return config.Config{}, nil, &configSectionInputError{fmt.Errorf("section value does not match the config schema: %w", err)}
-	}
-	if field == "usenet" {
-		var edit struct {
-			ReleaseHealth json.RawMessage `json:"releaseHealth"`
-		}
-		if err := json.Unmarshal(body, &edit); err != nil {
-			return config.Config{}, nil, &configSectionInputError{err}
-		}
-		if len(edit.ReleaseHealth) > 0 && !bytes.Equal(edit.ReleaseHealth, []byte("null")) {
-			// Preserve omitted settings while allowing explicit false and empty values.
-			previous, err := json.Marshal(prev.Usenet.ReleaseHealth)
-			if err != nil {
-				return config.Config{}, nil, err
-			}
-			mergedHealth, err := mergeSection(previous, edit.ReleaseHealth)
-			if err != nil {
-				return config.Config{}, nil, &configSectionInputError{err}
-			}
-			var health config.ReleaseHealth
-			if err := json.Unmarshal(mergedHealth, &health); err != nil {
-				return config.Config{}, nil, &configSectionInputError{err}
-			}
-			next.Usenet.ReleaseHealth = health
-		}
 	}
 	if field == "catalog" {
 		var edit struct {
@@ -641,6 +661,9 @@ func mergeConfigSection(prev config.Config, field string, body []byte) (config.C
 	}
 	if field == "availability" {
 		next.Availability.ApplyMode()
+	}
+	if field == "prowlarr" {
+		next.Prowlarr.Tags = config.NormalizeProwlarrTags(next.Prowlarr.Tags)
 	}
 	if field == "cache" {
 		next.SetCachePolicy(next.Cache)
@@ -728,27 +751,62 @@ func isRedactedJSON(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &value) == nil && isRedacted(value)
 }
 
-// mergeSection overlays patch onto current: for objects the patch keys win
-// with unspecified keys preserved; arrays/scalars are replaced wholesale.
-func mergeSection(current, patch json.RawMessage) (json.RawMessage, error) {
+// mergeSection overlays patch onto current. Top-level members the patch
+// names replace their current value, so a form that clears a field by
+// leaving it out of a nested object (quality limits, for one) clears it.
+// Members listed in deep are merged recursively instead: their forms and
+// API callers send partial objects whose omitted values must survive.
+// Arrays, scalars and explicit nulls always replace.
+func mergeSection(current, patch json.RawMessage, deep ...string) (json.RawMessage, error) {
+	if !json.Valid(patch) {
+		return nil, errBadJSON
+	}
 	var curObj, patchObj map[string]json.RawMessage
-	if json.Unmarshal(patch, &patchObj) != nil || json.Unmarshal(current, &curObj) != nil {
-		// Not both objects: replace (validates on decode into Config).
-		var probe any
-		if err := json.Unmarshal(patch, &probe); err != nil {
-			return nil, err
-		}
+	if json.Unmarshal(patch, &patchObj) != nil || patchObj == nil ||
+		json.Unmarshal(current, &curObj) != nil || curObj == nil {
 		return patch, nil
 	}
-	for k, v := range patchObj {
-		curObj[k] = v
+	for key, value := range patchObj {
+		if previous, ok := curObj[key]; ok && slices.Contains(deep, key) {
+			merged, err := mergeSectionValue(previous, value)
+			if err != nil {
+				return nil, err
+			}
+			value = merged
+		}
+		curObj[key] = value
 	}
 	return json.Marshal(curObj)
 }
 
-// mergeQualitySync keeps server-owned run state when a settings form patches
-// only enabled/interval. mergeSection is shallow, so without this a sync
-// form save would erase lastRun/lastError and make the next check due.
+// deepMergeMembers names the section members merged recursively.
+var deepMergeMembers = map[string][]string{
+	"livetv":  {"dvr"},
+	"usenet":  {"releaseHealth"},
+	"quality": {"sync"},
+}
+
+func mergeSectionValue(current, patch json.RawMessage) (json.RawMessage, error) {
+	var curObj, patchObj map[string]json.RawMessage
+	if json.Unmarshal(patch, &patchObj) != nil || patchObj == nil ||
+		json.Unmarshal(current, &curObj) != nil || curObj == nil {
+		return patch, nil
+	}
+	for key, value := range patchObj {
+		if previous, ok := curObj[key]; ok {
+			merged, err := mergeSectionValue(previous, value)
+			if err != nil {
+				return nil, err
+			}
+			value = merged
+		}
+		curObj[key] = value
+	}
+	return json.Marshal(curObj)
+}
+
+// mergeQualitySync keeps server-owned run state even when a stale form
+// sends it back.
 func mergeQualitySync(current, merged json.RawMessage) json.RawMessage {
 	var cur, next map[string]json.RawMessage
 	if json.Unmarshal(current, &cur) != nil || json.Unmarshal(merged, &next) != nil {
@@ -763,17 +821,15 @@ func mergeQualitySync(current, merged json.RawMessage) json.RawMessage {
 	if json.Unmarshal(curSync, &cs) != nil || json.Unmarshal(nextSync, &ns) != nil {
 		return merged
 	}
+	if ns == nil {
+		ns = make(map[string]json.RawMessage)
+	}
 	// Run state belongs to the server even when a stale form sends it back.
 	for _, k := range []string{"lastRun", "lastError"} {
 		if v, ok := cs[k]; ok {
 			ns[k] = v
 		} else {
 			delete(ns, k)
-		}
-	}
-	for k, v := range cs {
-		if _, ok := ns[k]; !ok {
-			ns[k] = v
 		}
 	}
 	if b, err := json.Marshal(ns); err == nil {
@@ -845,13 +901,13 @@ func reconcileLLMWrite(prev, next config.LLM, llmSectionWrite bool) config.LLM {
 	return next
 }
 
-func (h *Handler) releaseHealthEnvironment() map[string]any {
+func (h *Handler) releaseHealthEnvironment() configSectionEnvironment {
 	_, hub := config.EnvReleaseHealthHubURL()
-	return map[string]any{
-		"operatorReleaseBlocklistUrls":  config.OperatorReleaseBlocklistURLs(),
-		"releaseBlocklistUrls":          slices.Contains(h.deps.Config.LockedSettings(), "usenet.releaseHealth.blocklistUrls"),
-		"releaseHealthHubUrl":           hub,
-		"operatorReleaseHealthHubUrl":   config.ReleaseHealth{}.Effective().HubURL,
-		"operatorReleaseHealthDefaults": config.OperatorReleaseHealthDefaults(),
+	return configSectionEnvironment{
+		OperatorReleaseBlocklistURLs:  config.OperatorReleaseBlocklistURLs(),
+		ReleaseBlocklistURLs:          slices.Contains(h.deps.Config.LockedSettings(), "usenet.releaseHealth.blocklistUrls"),
+		ReleaseHealthHubURL:           hub,
+		OperatorReleaseHealthHubURL:   config.ReleaseHealth{}.Effective().HubURL,
+		OperatorReleaseHealthDefaults: config.OperatorReleaseHealthDefaults(),
 	}
 }

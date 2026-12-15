@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 var (
@@ -20,14 +21,24 @@ var (
 	vimeoKeyRe   = regexp.MustCompile(`^[0-9]{6,12}$`)
 )
 
+func canonicalSite(site string) string {
+	switch strings.ToLower(strings.TrimSpace(site)) {
+	case "youtube":
+		return "YouTube"
+	case "vimeo":
+		return "Vimeo"
+	}
+	return ""
+}
+
 // ValidateSiteKey reports whether a TMDB site/key pair is a well-formed
 // video id Ether may hand to the resolver. Anything else is rejected
 // before it can reach a command line.
 func ValidateSiteKey(site, key string) bool {
-	switch strings.ToLower(strings.TrimSpace(site)) {
-	case "youtube":
+	switch canonicalSite(site) {
+	case "YouTube":
 		return youtubeKeyRe.MatchString(key)
-	case "vimeo":
+	case "Vimeo":
 		return vimeoKeyRe.MatchString(key)
 	}
 	return false
@@ -38,10 +49,10 @@ func PageURL(site, key string) (string, bool) {
 	if !ValidateSiteKey(site, key) {
 		return "", false
 	}
-	switch strings.ToLower(strings.TrimSpace(site)) {
-	case "youtube":
+	switch canonicalSite(site) {
+	case "YouTube":
 		return "https://www.youtube.com/watch?v=" + key, true
-	case "vimeo":
+	case "Vimeo":
 		return "https://vimeo.com/" + key, true
 	}
 	return "", false
@@ -50,7 +61,7 @@ func PageURL(site, key string) (string, bool) {
 // ThumbURL returns a public thumbnail URL for an extra when the site
 // offers one without an API call (YouTube only).
 func (e Extra) ThumbURL() string {
-	if strings.EqualFold(e.Site, "youtube") && youtubeKeyRe.MatchString(e.SiteKey) {
+	if canonicalSite(e.Site) == "YouTube" && youtubeKeyRe.MatchString(e.SiteKey) {
 		return "https://i.ytimg.com/vi/" + e.SiteKey + "/hqdefault.jpg"
 	}
 	return ""
@@ -108,7 +119,7 @@ func execRunner(ctx context.Context, name string, args []string) ([]byte, error)
 			msg = strings.TrimSpace(scrubProxyText(msg, rc.proxy))
 		}
 		if len(msg) > 256 {
-			msg = msg[:256]
+			msg = textclip.Bytes(msg, 256)
 		}
 		if msg != "" {
 			return nil, scrubProxyErr(fmt.Errorf("extras resolver: %w: %s", err, msg), rc.proxy)

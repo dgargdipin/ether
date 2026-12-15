@@ -14,7 +14,7 @@ import (
 // show's recursive episode list. They stay out of playback: the broker
 // refuses a future premiere before it resolves a release.
 func (s *Service) appendScheduled(ctx context.Context, v *core.User, parent *core.Title, items []core.Title, q frontend.ItemQuery) ([]core.Title, error) {
-	if s.d.Scheduled == nil {
+	if s.d.Scheduled == nil || s.scheduleBlocked(ctx, v, seriesOfTitle(*parent)) {
 		return items, nil
 	}
 	var seasons []core.Title
@@ -40,7 +40,7 @@ func (s *Service) appendScheduled(ctx context.Context, v *core.User, parent *cor
 	default:
 		return items, nil
 	}
-	if len(seasons) == 0 || s.scheduleBlocked(ctx, v, seriesOfTitle(*parent)) {
+	if len(seasons) == 0 {
 		return items, nil
 	}
 	seen := make(map[core.RatingKey]bool, len(items))
@@ -197,20 +197,18 @@ func (s *Service) futureSeasonEpisodes(ctx context.Context, v *core.User, show c
 }
 
 func (s *Service) pagedSeason(ctx context.Context, v *core.User, key core.RatingKey, q frontend.ItemQuery) (core.Page, bool, error) {
-	if s.d.SeasonEpisodes == nil || !q.Recursive || key.Kind() != core.KindShow || q.Season == nil || q.Limit < 1 || q.Limit > 1000 || q.Offset < 0 || q.AdjacentTo != 0 || q.StartAt != 0 || q.Watched != nil || q.Favorite != nil || q.Desc || q.Sort != "" || !plainItemFilter(q.Filter) {
+	if s.d.SeasonEpisodes == nil || !q.Recursive || key.Kind() != core.KindShow || q.Season == nil || q.Limit < 0 || q.Limit > 1000 || q.Offset < 0 || (q.Limit == 0 && q.Offset != 0) || q.AdjacentTo != 0 || q.StartAt != 0 || q.Resumable || q.Watched != nil || q.Favorite != nil || q.Desc || q.Sort != "" || !plainItemFilter(q.Filter) {
 		return core.Page{}, false, nil
 	}
 	if len(q.Types) > 0 && !containsMediaType(q.Types, core.TypeEpisode) {
 		return core.Page{Items: []core.Title{}}, true, nil
 	}
 	aired, ok, err := s.d.SeasonEpisodes(ctx, v, key, *q.Season, q.Offset, q.Limit)
-	if errors.Is(err, core.ErrNotAvailable) {
-		return core.Page{}, true, err
+	if errors.Is(err, core.ErrNotFound) {
+		return core.Page{Items: []core.Title{}}, true, nil
 	}
 	if err != nil {
-		// A failed season page stays empty. Falling through would list the
-		// show and can paint another season under this one.
-		return core.Page{Items: []core.Title{}}, true, nil
+		return core.Page{}, true, err
 	}
 	if !ok {
 		return core.Page{}, false, nil
@@ -223,7 +221,9 @@ func (s *Service) pagedSeason(ctx context.Context, v *core.User, key core.Rating
 	if items == nil {
 		items = []core.Title{}
 	}
-	if q.Offset >= aired.Total {
+	if q.Limit == 0 {
+		items = append(items, future...)
+	} else if q.Offset >= aired.Total {
 		start := q.Offset - aired.Total
 		if start >= len(future) {
 			items = []core.Title{}
@@ -245,11 +245,9 @@ func (s *Service) pagedSeason(ctx context.Context, v *core.User, key core.Rating
 	if len(items) > 0 && len(matched) == 0 {
 		return core.Page{Items: []core.Title{}}, true, nil
 	}
-	out := make([]core.Title, 0, len(matched))
-	for i := range matched {
-		if s.visible(ctx, v, &matched[i]) {
-			out = append(out, matched[i])
-		}
+	out, err := s.visibleCandidates(ctx, v, matched)
+	if err != nil {
+		return core.Page{}, true, err
 	}
 	return core.Page{Items: out, Total: aired.Total + len(future)}, true, nil
 }
@@ -292,4 +290,38 @@ func (s *Service) vibeMembers(ctx context.Context, v *core.User, query string, q
 		}
 	}
 	return out, nil
+}
+
+// ReleasePlaceholder returns metadata only for a placeholder already visible to
+// the viewer in an episode list or an upcoming collection.
+func (s *Service) ReleasePlaceholder(ctx context.Context, req frontend.ItemRequest) *core.Title {
+	v, err := s.viewer(ctx, req.Viewer)
+	if err != nil {
+		return nil
+	}
+	ctx = s.NoProviderWait(core.WithCatalogViewer(ctx, v))
+	if ep := s.scheduledTitle(ctx, v, req.Key); ep != nil {
+		return ep
+	}
+	if req.Key.Kind() != core.KindMovie && req.Key.Kind() != core.KindShow {
+		return nil
+	}
+	if s.d.CachedGet != nil {
+		if t, err := s.d.CachedGet(ctx, req.Key); err == nil && t != nil && t.Key == req.Key && t.IsFutureRelease(time.Now()) && s.visible(ctx, v, t) {
+			return t
+		}
+	}
+	source, ok := s.d.Collections.(core.CollectionPlaceholder)
+	if !ok {
+		return nil
+	}
+	device := frontend.ClassifyDevice(req.Device.Product, req.Device.Platform, req.Device.DeviceName)
+	title, collection, err := source.FindPlaceholder(ctx, v, req.Key, device)
+	if err != nil || title == nil || title.Key != req.Key || !s.d.Visibility.Playable(ctx, v, title) {
+		return nil
+	}
+	if c, err := s.visibleCollection(ctx, v, collection); err != nil || !c.Upcoming {
+		return nil
+	}
+	return title
 }

@@ -12,6 +12,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/schedule"
 )
 
+func rotatingCollection(spec core.CollectionSpec) bool {
+	return spec.Rotate != nil && spec.Rotate.Size > 0
+}
+
 // rotate picks the subset of keys shown in the current period. Over one
 // cycle (ceil(n/size) periods) every member is shown exactly once; each
 // cycle uses a fresh deterministic shuffle, and within a window titles keep
@@ -103,7 +107,19 @@ func pluginAddonID(sp core.CollectionSpec) string {
 // RunDue rebuilds every collection that is due and returns how many were
 // built.
 func (s *Service) RunDue(ctx context.Context) int {
-	s.repairMemberTiers(ctx)
+	return s.runDue(ctx, true, 0)
+}
+
+// RunDueRebuilds processes due builds outside the maintenance window. Keep
+// builds serial and pause between attempts to spread out overdue work.
+func (s *Service) RunDueRebuilds(ctx context.Context) int {
+	return s.runDue(ctx, false, 250*time.Millisecond)
+}
+
+func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Duration) int {
+	if maintenance {
+		s.repairMemberTiers(ctx)
+	}
 	rows, err := s.loadRows(ctx)
 	if err != nil {
 		s.log.Warn("collections: scheduler", "err", err)
@@ -120,22 +136,29 @@ func (s *Service) RunDue(ctx context.Context) int {
 	}
 	addonBuilds := map[string]int{}
 	built := 0
+	attempted := false
 	for _, row := range rows {
 		if ctx.Err() != nil {
 			break
 		}
 		if !row.builtin && row.owner > 0 && len(row.spec.Sources) == 1 && row.spec.Sources[0].Kind == "titles" && len(row.spec.Sources[0].Keys) == 0 {
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM collections_specs WHERE id=? AND builtin=0`, row.id)
+			if maintenance {
+				_ = s.deleteRow(ctx, row.id)
+			}
 			continue
 		}
 		forced := queued[row.id]
-		if !forced && !s.due(row) {
+		if !forced && (row.seasonal() || !s.due(row)) {
 			continue
 		}
 		addonID := pluginAddonID(row.spec)
 		if addonID != "" && addonBuilds[addonID] >= perAddonLimit {
 			continue
 		}
+		if attempted && spacing > 0 && !schedule.Wait(ctx, time.Now, spacing) {
+			break
+		}
+		attempted = true
 		if forced && !indexInvalidated {
 			s.invalidateBuildIndex()
 			indexInvalidated = true

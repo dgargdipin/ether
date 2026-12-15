@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import debridlink from "../../assets/brands/debridlink.svg?no-inline";
 import stremio from "../../assets/brands/stremio.svg?no-inline";
+import torrin from "../../assets/brands/torrin.png?no-inline";
 
 /**
  * Vendored Simple Icons marks, same treatment as integration-brands.
@@ -34,8 +35,9 @@ export function StremioMark() {
   return <BrandMark src={stremio} color="#685CEE" />;
 }
 
-/** A real mark when Simple Icons publishes one for this debrid service. */
+/** The service's mark, when available. */
 export function debridMark(kind: string): ReactNode | null {
   if (kind === "debridlink") return <DebridLinkMark />;
+  if (kind === "torrin") return <img src={torrin} alt="" className="block size-7 object-contain" />;
   return null;
 }

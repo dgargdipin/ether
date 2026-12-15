@@ -33,8 +33,29 @@ func titleMediaWire(t frontend.Title) object {
 	if list {
 		media["list"] = "playlist"
 	}
-	idx := t.ItemIndex
-	if idx <= 0 {
+	idx, disc := t.ItemIndex, t.Disc
+	relations := t.MediaParents
+	if track, ok := t.MusicTrack(); ok {
+		idx, disc = track.Position, track.Disc
+		for _, parent := range []frontend.TitleParent{track.Album, track.Artist} {
+			if parent.Key == 0 {
+				continue
+			}
+			found := false
+			for _, relation := range relations {
+				if relation.Key == parent.Key {
+					found = true
+					break
+				}
+			}
+			if !found {
+				if len(relations) == len(t.MediaParents) {
+					relations = append([]frontend.TitleParent(nil), relations...)
+				}
+				relations = append(relations, parent)
+			}
+		}
+	} else if idx <= 0 {
 		switch t.Type {
 		case frontend.TypeEpisode:
 			if t.Episode > 0 {
@@ -52,15 +73,15 @@ func titleMediaWire(t frontend.Title) object {
 	if t.IndexDisplay != "" {
 		media["indexDisplay"] = t.IndexDisplay
 	}
-	if t.Disc > 0 {
-		media["disc"] = t.Disc
+	if disc > 0 {
+		media["disc"] = disc
 	}
 	if t.RecordingID != "" {
 		media["recordingId"] = t.RecordingID
 	}
-	if len(t.MediaParents) > 0 {
-		parents := make([]object, 0, len(t.MediaParents))
-		for _, p := range t.MediaParents {
+	if len(relations) > 0 {
+		parents := make([]object, 0, len(relations))
+		for _, p := range relations {
 			pid := p.FacetID
 			if p.Key != 0 {
 				pid = ids.RatingKeyGUID(p.Key)

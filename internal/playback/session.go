@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -30,11 +31,15 @@ type identity struct {
 	discNavigation   bool
 	automaticVersion bool
 	replacement      bool // staged Auto source while the current delivery is still open
+	versionHandover  bool // capacity reservation for a switch ready to commit
 }
 
 // generation is one opened source of a session. A failover creates a new
 // generation; the old one is retired and closed once in-flight reads end.
 type generation struct {
+	usenetUsed           atomic.Bool
+	usenetReadUntil      atomic.Int64
+	usenetAdmission      sync.Mutex
 	historyRecorded      atomic.Bool
 	historyReason        string
 	historyFailover      bool
@@ -68,27 +73,33 @@ type generation struct {
 	// read (or given up on); the prewarm path waits for it, Play does not.
 	// ctx is cancelled on retire so a background index fill stops with
 	// the generation instead of holding its source open.
-	indexReady chan struct{}
-	indexOnce  sync.Once
-	ctx        context.Context
-	cancel     context.CancelFunc
+	indexReady    chan struct{}
+	indexOnce     sync.Once
+	resumeWriteMu sync.Mutex // serializes the initial resume write with the late index write
+	fills         sync.WaitGroup
+	ctx           context.Context
+	cancel        context.CancelFunc
 
 	downloadFailure sync.Once // marks the release unhealthy once per generation
+	deferredHealth  sync.Once
 	// articleMissing records that a read hit core.ErrArticleMissing.
-	articleMissing     atomic.Bool
-	backgroundFailover atomic.Bool // at most one recovery worker for this source
-	badReadMarked      atomic.Bool // record permanent read failure once per source
-	originalRejected   bool        // guarded by the failover semaphore
-	readFailure        error       // protected by mu; distinguishes transient failover from bad data
-	retryEpoch         uint64
-	retryPending       bool
+	articleMissing         atomic.Bool
+	backgroundFailover     atomic.Bool // at most one recovery worker for this source
+	badReadMarked          atomic.Bool // record permanent read failure once per source
+	originalRejected       bool        // guarded by the failover semaphore
+	admissionIndexDeadline time.Time   // guarded by mu; shared by repeated admissions
+	readFailure            error       // protected by mu; distinguishes transient failover from bad data
+	retryEpoch             uint64
+	retryPending           bool
 
-	mu          sync.Mutex
-	needIndex   bool
-	needTrailer bool
-	refs        int
-	retired     bool
-	closed      bool
+	mu             sync.Mutex
+	needIndex      bool
+	needTrailer    bool
+	needTrackProbe bool
+	warmTrackProbe context.Context
+	refs           int
+	retired        bool
+	closed         bool
 }
 
 // acquire takes a read reference; false once the generation is retired.
@@ -162,10 +173,15 @@ func (g *generation) markIndexReady() {
 
 // setIndex installs keyframe points read in the background, updating the
 // generation's TimeMap and published MediaInfo atomically.
-func (g *generation) setIndex(points []IndexPoint) {
+func (g *generation) setIndex(points []IndexPoint, source core.KeyframeIndexSource) {
 	g.mu.Lock()
 	g.tmap.Points = points
 	g.info.Keyframes = keyframesOf(points)
+	if len(points) > 0 {
+		g.info.KeyframesSource = source
+	} else {
+		g.info.KeyframesSource = ""
+	}
 	g.mu.Unlock()
 }
 
@@ -219,6 +235,7 @@ func (s *session) resetTriedForNewPlayLocked() {
 	}
 	s.tried, s.downTried = nil, nil
 	s.downMisses, s.stallDownAttempts = 0, 0
+	s.clientLinkStalls = 0
 	if s.cur != nil {
 		s.cur.stallTimes = [3]time.Time{}
 	}
@@ -236,7 +253,15 @@ func (g *generation) releaseID() string {
 
 // session is the internal, mutable form of a core.PlaySession.
 type session struct {
-	offer           core.VersionOffer // concrete release originally offered for this session's logical slot
+	profileAudioLanguage string
+	threeDMode           string // selected release profile at admission
+	mediaDeliveryReason  string
+	redirect             redirectAttempt
+	offer                core.VersionOffer // concrete release originally offered for this session's logical slot
+	// pickedSlot (a string) is the explicit version slot the viewer picked
+	// when this session opened that slot's listed release exactly
+	// (core.WithPickedVersionSlot); "" otherwise.
+	pickedSlot      atomic.Value
 	versionFallback releasepolicy.VersionFallback
 	offlineOriginal func(core.MediaInfo) bool
 	// alias is the identity a promoted preparation also answers for in
@@ -248,14 +273,21 @@ type session struct {
 	viewerPosition        time.Duration // guarded by mu, from authenticated Plex timeline
 	viewerAt              time.Time
 	viewerState           string
-	viewing               viewingClock    // guarded by mu
-	choiceStartSet        bool            // guarded by mu; tracks real-play duration on an explicit version
-	choiceLastPos         time.Duration   // guarded by mu
-	choicePlayed          time.Duration   // guarded by mu
-	choiceRecorded        bool            // guarded by mu
-	exp                   experienceState // guarded by mu
-	stallObserved         int             // guarded by mu; timeline stalls evaluated against delivery
+	viewing               viewingClock          // guarded by mu
+	choiceStartSet        bool                  // guarded by mu; tracks real-play duration on an explicit version
+	choiceLastPos         time.Duration         // guarded by mu
+	choicePlayed          time.Duration         // guarded by mu
+	choiceRecorded        bool                  // guarded by mu
+	clientCap             core.ClientQualityCap // guarded by mu; latest quality ceiling the client declared
+	exp                   experienceState       // guarded by mu
+	playbackInfoRead      bool                  // guarded by mu
+	clientLinkStallAt     time.Time
+	clientLinkSeekAt      time.Time
+	clientLinkStalls      int
+	clientLinkQuality     string
+	stallObserved         int // guarded by mu; timeline stalls evaluated against delivery
 	timelineEnabled       bool
+	firstMediaRequestSeen bool
 	timelineStalls        int
 	timelineDecided       bool
 	timelineDecision      core.DecisionKind
@@ -288,9 +320,8 @@ type session struct {
 	kindOpenCandidate func(ctx context.Context, exclude []string) (core.MediaSource, core.Release, error)
 	kindSourceID      string
 
-	// virtual is the byte/time layout of the first generation: the file the
-	// client was told about. Direct-play byte offsets are always in these
-	// coordinates, even after a failover swapped the underlying release.
+	// virtual is the byte/time layout of the first generation, fixed for
+	// the lifetime of the original direct-play URL.
 	virtual     TimeMap
 	etag        string
 	modTime     time.Time
@@ -309,18 +340,23 @@ type session struct {
 	mediaBytes     atomic.Int64 // client-facing media bytes delivered (excludes ffmpeg loopback / background probes)
 	directRangeEnd atomic.Int64 // highest delivered byte offset on direct-play media ranges (-1 = none yet)
 	activeReads    atomic.Int32
+	startupRanges  atomic.Uint32
 	rate           rateMeter
 
 	// claimed (guarded by Manager.mu): a caller took the session over
 	// after its flight completed (see abandonFlightLocked).
-	claimed bool
+	claimed        bool
+	warmForeground bool // Manager.mu
 
-	mu               sync.Mutex
-	preparedOnly     bool
-	backgroundHold   *backgroundSourceHold
-	analysisSource   bool
-	stoppedBySurface bool
-	sourcePins       int
+	mu                 sync.Mutex
+	preparedOnly       bool
+	switchFrom         string // staged source, awaiting the active session handover
+	preparedForPreroll bool
+	checkedLocalFiles  bool
+	backgroundHold     *backgroundSourceHold
+	analysisSource     bool
+	stoppedBySurface   bool
+	sourcePins         int
 
 	originalRecoveryTried bool
 	originalRevision      string
@@ -333,6 +369,7 @@ type session struct {
 	preferenceFailed   bool   // the session tried the preference and fell back; survives unpause
 	alternates         []core.Release
 	altVersionSelector string // slot selector carried by alternates when a slot pick fails over
+	altScreen          core.ScreenSize
 	altQualityFallback string // fallback note carried by alternates when a stepped-down pick fails over
 	failovers          int
 	downFailovers      int
@@ -353,6 +390,7 @@ type session struct {
 	// merely a new request. Guarded by mu; see takeStallContinue.
 	stallContinues   int
 	requiresRemux    bool
+	directRestartAt  time.Duration
 	prefer           string             // release ID the viewer picked (PrepareVariant); read-only after creation
 	exact            bool               // exact selection must never switch releases
 	binding          core.SourceBinding // why an exact session holds its release: which failures may still replace it
@@ -391,6 +429,9 @@ type session struct {
 	// Speed-coupled down-failover state (guarded by speedMu).
 	speedMu           sync.Mutex
 	speedSeekAt       time.Time
+	speedEpoch        uint64
+	lastSlowRead      time.Time
+	slowBlockedSince  time.Time
 	speed             speedTracker
 	delivery          deliveryTracker
 	genSince          time.Time     // when the current generation started serving
@@ -450,6 +491,30 @@ func (s *session) noVideoTranscodeActive() bool {
 	}
 }
 
+// notePickedSlot records the slot a viewer's pick of release prefer came
+// from (see pickedSlot). A later pick of the same release can add it.
+func (s *session) notePickedSlot(ctx context.Context, prefer string) {
+	if slot := core.PickedVersionSlot(ctx, prefer); slot != "" {
+		s.pickedSlot.Store(slot)
+	}
+}
+
+// pickedVersionSlot is the slot noted by notePickedSlot, or "".
+func (s *session) pickedVersionSlot() string {
+	slot, _ := s.pickedSlot.Load().(string)
+	return slot
+}
+
+// recordedSelector is the version selector a viewer's pick records for
+// res: the slot it was picked from when res is the release it opened, else
+// the pick itself.
+func (s *session) recordedSelector(res *core.Resolution) string {
+	if slot := s.pickedVersionSlot(); slot != "" && res != nil && res.Release.ID == s.prefer {
+		return slot
+	}
+	return s.prefer
+}
+
 func (s *session) setNoVideoTranscode(off bool) {
 	if off {
 		s.noVideoTranscode.Store(2)
@@ -475,7 +540,8 @@ func (s *session) adopt(g *generation) {
 	s.container = info.Container
 	s.name = g.src.Name()
 	s.contentType = contentTypeForInfo(info, s.name, sourceMIME(g.src))
-	sum := sha1.Sum(fmt.Appendf(nil, "%s:%d", g.releaseID(), s.virtual.Size))
+	// Bind ranges to this opening without exposing its loopback token.
+	sum := sha1.Sum([]byte(g.token))
 	s.etag = `"` + hex.EncodeToString(sum[:10]) + `"`
 	s.modTime = g.res.Release.PubDate
 	if s.modTime.IsZero() {
@@ -523,6 +589,15 @@ func (s *session) invalidateDirectRetryLocked() {
 }
 
 func (s *session) setViewerStateLocked(state string, now time.Time) {
+	if state == "paused" || state == "stopped" {
+		s.cancelReadAheadPreparationLocked()
+	}
+	if state != s.viewerState && (state == "paused" || state == "stopped" || s.viewerState == "paused" || s.viewerState == "stopped") {
+		s.speedMu.Lock()
+		s.gracePeakBuffer = 0
+		s.resetSpeedEvidenceLocked()
+		s.speedMu.Unlock()
+	}
 	if state == "paused" {
 		if s.viewerState != "paused" || s.pausedAt.IsZero() {
 			s.pausedAt = now
@@ -555,6 +630,10 @@ func (s *session) touchMedia(now time.Time) {
 	s.lastActive = now
 	s.lastRead = now
 	s.lastMediaAt = now
+	if !s.closed && !s.caps.NoPlaybackTelemetry && s.caps.Protocol == "jellyfin" &&
+		s.exp.pictureAt.IsZero() && !s.exp.clientStart.IsZero() && s.mediaBytes.Load() > 0 {
+		s.exp.pictureAt, s.exp.failure = now, ""
+	}
 	s.mu.Unlock()
 }
 
@@ -595,17 +674,6 @@ func (s *session) markDirectPlay() bool {
 	return first
 }
 
-// toSource maps a virtual (client-facing) offset into generation g.
-func (s *session) toSource(g *generation, v int64) int64 {
-	s.mu.Lock()
-	virtual := s.virtual
-	s.mu.Unlock()
-	if g.n == 0 {
-		return v
-	}
-	return MapOffset(v, virtual, g.timeMapSnapshot())
-}
-
 func (s *session) snapshot(now time.Time) *core.PlaySession {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -613,6 +681,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 	caps.NoVideoTranscode = s.noVideoTranscodeActive()
 	ps := &core.PlaySession{
 		PreparedOnly:      s.preparedOnly,
+		IndependentRead:   s.ident.staticRead || s.ident.discNavigation,
 		OriginalRevision:  s.originalRevision,
 		ID:                s.id,
 		UserID:            s.ident.userID,
@@ -635,12 +704,14 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		Failovers:         s.failovers,
 		DownFailovers:     s.downFailovers,
 		RequiresRemux:     s.requiresRemux,
+		DirectRestartAt:   s.directRestartAt,
 	}
 	if !s.viewerAt.IsZero() {
 		offset := s.viewerPosition.Milliseconds()
 		ps.ViewOffset = &offset
 	}
 	ps.Watched, ps.PlayedTo = s.viewing.watched, s.viewing.reached
+	ps.PlaybackInfoRead = s.playbackInfoRead
 	if !s.caps.NoPlaybackTelemetry {
 		ps.Experience = s.exp.snapshot(now)
 	}
@@ -650,7 +721,8 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 	if g := s.cur; g != nil {
 		res := *g.res
 		ps.Resolution = &res
-		ps.QualityFallback = res.QualityFallback
+		ps.QualityFallback = cmp.Or(s.clientLinkQuality, res.QualityFallback)
+		ps.Screen = res.Screen
 		ps.Source = g.src
 		ps.Info = g.infoSnapshot()
 		ps.AudioFallback = g.audioFallback
@@ -796,21 +868,46 @@ func (g *generation) noteReadFailure(err error) bool {
 	return !wasPermanent && permanentSourceFailure(err)
 }
 
-func (s *session) setAlternateMeta(versionSelector, qualityFallback string) {
+func (s *session) setAlternateMeta(res *core.Resolution) {
 	s.mu.Lock()
-	s.altVersionSelector = versionSelector
-	s.altQualityFallback = qualityFallback
+	s.altVersionSelector = res.VersionSelector
+	s.altQualityFallback = res.QualityFallback
+	s.altScreen = res.Screen
 	s.mu.Unlock()
 }
 
-func (s *session) alternateMeta() (string, string) {
+func (s *session) alternateMeta() (string, string, core.ScreenSize) {
 	s.mu.Lock()
-	sel, qf := s.altVersionSelector, s.altQualityFallback
-	s.mu.Unlock()
-	return sel, qf
+	defer s.mu.Unlock()
+	return s.altVersionSelector, s.altQualityFallback, s.altScreen
 }
 func (g *generation) sourceFailure() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.readFailure
+}
+
+// canRestartDirectPlay reports whether a direct-play byte-range client can
+// follow a mid-stream 409 ("source changed; restart playback") into a new
+// remux/HLS decision. Plex's MDE re-runs universal/decision on 409 and starts
+// a zero-encode remux; Jellyfin/Emby and other broker range surfaces hand the
+// player a fixed file URL with no restart protocol.
+func (s *session) canRestartDirectPlay() bool {
+	return (s.caps.Protocol == "" || s.caps.Protocol == "plex") &&
+		(s.ident.surface == "" || s.ident.surface == "plex")
+}
+
+func (s *session) noteDownTried(tried []string) {
+	if s == nil || len(tried) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed {
+		for _, id := range tried {
+			if id != "" && !slices.Contains(s.downTried, id) {
+				s.downTried = append(s.downTried, id)
+			}
+		}
+	}
+	s.mu.Unlock()
 }

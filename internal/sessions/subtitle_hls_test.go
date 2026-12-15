@@ -196,8 +196,10 @@ func TestMasterListsTextRenditions(t *testing.T) {
 	if strings.Count(w.Body.String(), "#EXTM3U") != 1 || w.Header().Get("Content-Length") != fmt.Sprint(w.Body.Len()) {
 		t.Fatalf("malformed master: %q", body)
 	}
-	// Other clients' masters are unchanged.
+	// Jellyfin and Emby HLS sessions carry renditions for every client;
+	// other protocols' masters are unchanged.
 	session.caps = core.ClientCaps{}
+	session.public.Protocol = "plex"
 	w = httptest.NewRecorder()
 	broker.serveMaster(w, httptest.NewRequest(http.MethodGet, "/", nil), session, hs)
 	if strings.Contains(w.Body.String(), "SUBTITLES") {

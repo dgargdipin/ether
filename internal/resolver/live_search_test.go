@@ -54,8 +54,7 @@ func (*gatedStreamIndexer) FetchNZB(_ context.Context, r core.Release) ([]byte, 
 //     begins and emits filled non-Auto slots as soon as fast indexers answer,
 //     without waiting for slow straggler indexers.
 //   - Play-intent VersionSlots (without LocalResponse) sees arrived live
-//     releases while the slow indexer is still running, without writing an
-//     incomplete fleet answer into searchCache.
+//     releases while the slow indexer is still running.
 //   - RefillSearchCache does not launch a duplicate search while a live search
 //     is already running for the title.
 func TestWatchVersionSlotsStreamsArrivalsBeforeSlowIndexerFinishes(t *testing.T) {
@@ -134,11 +133,10 @@ func TestWatchVersionSlotsStreamsArrivalsBeforeSlowIndexerFinishes(t *testing.T)
 		t.Fatal("WatchVersionSlots did not emit 4K slot before slow indexer finished")
 	}
 
-	// searchCache must still be empty (never cache an incomplete fleet answer),
-	// yet play-intent VersionSlots must already see the arrived 4K release and
-	// RefillSearchCache must not launch a duplicate search.
-	if _, cached := svc.peekSearchCache(searchCacheKey(searchRequestFor(title))); cached {
-		t.Fatal("searchCache was populated before slow indexer finished")
+	// Play-intent VersionSlots sees arrivals and refill shares the active
+	// search even if Play already published its partial candidates.
+	if entry, cached := svc.searchEntryFor(searchRequestFor(title)); cached && !entry.incomplete {
+		t.Fatal("the search was marked complete before the slow indexer finished")
 	}
 	if ch := svc.RefillSearchCache(title); ch != nil {
 		t.Fatal("RefillSearchCache started a duplicate search while live search was active")
@@ -175,5 +173,29 @@ func TestWatchVersionSlotsStreamsArrivalsBeforeSlowIndexerFinishes(t *testing.T)
 	}
 	if _, cached := svc.peekSearchCache(searchCacheKey(searchRequestFor(title))); !cached {
 		t.Fatal("searchCache not populated after full fleet completed")
+	}
+}
+
+func TestForgetDropsUsenetSearchAndBlocksLatePublication(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.SourcePreference = PreferUsenet
+	cfg.Resolver.SourceAlwaysFirst = true
+	s := New(nil, nil, nil, cfg, Options{})
+	t.Cleanup(func() { _ = s.Close() })
+	title := matrixTitle()
+	req := s.titleSearchRequest(title)
+	s.storeSearchCache(req, movieReleases())
+	ls := s.beginLiveSearch(req)
+	if err := s.Forget(t.Context(), title); err != nil {
+		t.Fatal(err)
+	}
+	s.storeSearchCacheEntry(searchCacheEntry{req: req, results: movieReleases()}, ls.write)
+	s.finishLiveSearch(ls, nil)
+	if _, ok := s.peekSearchCache(searchCacheKey(req)); ok {
+		t.Fatal("forgotten Usenet results were cached")
+	}
+	s.storeSearchCache(req, movieReleases())
+	if _, ok := s.peekSearchCache(searchCacheKey(req)); !ok {
+		t.Fatal("fresh search results were not cached")
 	}
 }

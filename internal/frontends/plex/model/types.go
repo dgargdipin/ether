@@ -197,79 +197,79 @@ type Metadata struct {
 	onDeck      bool
 
 	// On Deck items lead with their sync flag and section (PMS).
-	AllowSync             *bool   `plex:"allowSync"`
-	RatingKey             string  `plex:"ratingKey,omitempty"`
-	Key                   string  `plex:"key,omitempty"`
-	ParentRatingKey       string  `plex:"parentRatingKey,omitempty"`
-	GrandparentRatingKey  string  `plex:"grandparentRatingKey,omitempty"`
-	GUID                  string  `plex:"guid,omitempty"`
-	ParentGUID            string  `plex:"parentGuid,omitempty"`
-	GrandparentGUID       string  `plex:"grandparentGuid,omitempty"`
-	Slug                  string  `plex:"slug,omitempty"`
-	GrandparentSlug       string  `plex:"grandparentSlug,omitempty"`
-	ParentSlug            string  `plex:"parentSlug,omitempty"`
-	ParentStudio          string  `plex:"parentStudio,omitempty"`
-	Studio                string  `plex:"studio,omitempty"`
-	Type                  string  `plex:"type,omitempty"`
-	Subtype               string  `plex:"subtype,omitempty"`
-	Title                 string  `plex:"title"`
-	GrandparentKey        string  `plex:"grandparentKey,omitempty"`
-	ParentKey             string  `plex:"parentKey,omitempty"`
-	LibrarySectionTitle   string  `plex:"librarySectionTitle,omitempty"`
-	LibrarySectionID      int     `plex:"librarySectionID,omitempty"`
-	LibrarySectionKey     string  `plex:"librarySectionKey,omitempty"`
-	LibrarySectionUUID    string  `plex:"librarySectionUUID,omitempty"`
-	GrandparentTitle      string  `plex:"grandparentTitle,omitempty"`
-	ParentTitle           string  `plex:"parentTitle,omitempty"`
-	OriginalTitle         string  `plex:"originalTitle,omitempty"`
-	TitleSort             string  `plex:"titleSort,omitempty"`
-	ContentRating         string  `plex:"contentRating,omitempty"`
-	ContentRatingAge      int     `plex:"contentRatingAge,omitempty"`
-	Summary               string  `plex:"summary"`
-	Smart                 *bool   `plex:"smart"`
-	PlaylistType          string  `plex:"playlistType,omitempty"`
-	Content               string  `plex:"content,omitempty"`
-	Index                 *int    `plex:"index"`
-	ParentIndex           *int    `plex:"parentIndex"`
-	Rating                float64 `plex:"rating,omitempty"`
-	AudienceRating        float64 `plex:"audienceRating,omitempty"`
-	UserRating            float64 `plex:"userRating,omitempty"`
-	ViewOffset            int64   `plex:"viewOffset,omitempty"`
-	ViewCount             int     `plex:"viewCount,omitempty"`
-	SkipCount             int     `plex:"skipCount,omitempty"`
-	LastViewedAt          int64   `plex:"lastViewedAt,omitempty"`
-	IncludedAt            int64   `plex:"includedAt,omitempty"` // joined Continue Watching
-	LastRatedAt           int64   `plex:"lastRatedAt,omitempty"`
-	Year                  int     `plex:"year,omitempty"`
-	ParentYear            int     `plex:"parentYear,omitempty"`
-	Tagline               string  `plex:"tagline,omitempty"`
-	Thumb                 string  `plex:"thumb,omitempty"`
-	Art                   string  `plex:"art,omitempty"`
-	Banner                string  `plex:"banner,omitempty"`
-	Composite             string  `plex:"composite,omitempty"`
-	Icon                  string  `plex:"icon,omitempty"`
-	ParentThumb           string  `plex:"parentThumb,omitempty"`
-	GrandparentThumb      string  `plex:"grandparentThumb,omitempty"`
-	GrandparentArt        string  `plex:"grandparentArt,omitempty"`
-	Theme                 string  `plex:"theme,omitempty"`
-	GrandparentTheme      string  `plex:"grandparentTheme,omitempty"`
-	ParentTheme           string  `plex:"parentTheme,omitempty"`
-	Duration              int64   `plex:"duration,omitempty"`
-	OriginallyAvailableAt string  `plex:"originallyAvailableAt,omitempty"`
-	LeafCount             *int    `plex:"leafCount"`
-	ViewedLeafCount       *int    `plex:"viewedLeafCount"`
-	ChildCount            *int    `plex:"childCount"`
-	MinYear               string  `plex:"minYear,omitempty"`
-	MaxYear               string  `plex:"maxYear,omitempty"`
-	CollectionSort        string  `plex:"collectionSort,omitempty"`
-	AddedAt               int64   `plex:"addedAt,omitempty"`
-	UpdatedAt             int64   `plex:"updatedAt,omitempty"`
-	GlobalViewCount       *int    `plex:"globalViewCount"`
-	UserCount             *int    `plex:"userCount"`
-	AudienceRatingImage   string  `plex:"audienceRatingImage,omitempty"`
-	ChapterSource         string  `plex:"chapterSource,omitempty"`
-	PrimaryExtraKey       string  `plex:"primaryExtraKey,omitempty"`
-	RatingImage           string  `plex:"ratingImage,omitempty"`
+	AllowSync             *bool    `plex:"allowSync"`
+	RatingKey             string   `plex:"ratingKey,omitempty"`
+	Key                   string   `plex:"key,omitempty"`
+	ParentRatingKey       string   `plex:"parentRatingKey,omitempty"`
+	GrandparentRatingKey  string   `plex:"grandparentRatingKey,omitempty"`
+	GUID                  string   `plex:"guid,omitempty"`
+	ParentGUID            string   `plex:"parentGuid,omitempty"`
+	GrandparentGUID       string   `plex:"grandparentGuid,omitempty"`
+	Slug                  string   `plex:"slug,omitempty"`
+	GrandparentSlug       string   `plex:"grandparentSlug,omitempty"`
+	ParentSlug            string   `plex:"parentSlug,omitempty"`
+	ParentStudio          string   `plex:"parentStudio,omitempty"`
+	Studio                string   `plex:"studio,omitempty"`
+	Type                  string   `plex:"type,omitempty"`
+	Subtype               string   `plex:"subtype,omitempty"`
+	Title                 string   `plex:"title"`
+	GrandparentKey        string   `plex:"grandparentKey,omitempty"`
+	ParentKey             string   `plex:"parentKey,omitempty"`
+	LibrarySectionTitle   string   `plex:"librarySectionTitle,omitempty"`
+	LibrarySectionID      int      `plex:"librarySectionID,omitempty"`
+	LibrarySectionKey     string   `plex:"librarySectionKey,omitempty"`
+	LibrarySectionUUID    string   `plex:"librarySectionUUID,omitempty"`
+	GrandparentTitle      string   `plex:"grandparentTitle,omitempty"`
+	ParentTitle           string   `plex:"parentTitle,omitempty"`
+	OriginalTitle         string   `plex:"originalTitle,omitempty"`
+	TitleSort             string   `plex:"titleSort,omitempty"`
+	ContentRating         string   `plex:"contentRating,omitempty"`
+	ContentRatingAge      int      `plex:"contentRatingAge,omitempty"`
+	Summary               string   `plex:"summary"`
+	Smart                 *bool    `plex:"smart"`
+	PlaylistType          string   `plex:"playlistType,omitempty"`
+	Content               string   `plex:"content,omitempty"`
+	Index                 *int     `plex:"index"`
+	ParentIndex           *int     `plex:"parentIndex"`
+	Rating                *float64 `plex:"rating,omitempty"`
+	AudienceRating        *float64 `plex:"audienceRating,omitempty"`
+	UserRating            float64  `plex:"userRating,omitempty"`
+	ViewOffset            int64    `plex:"viewOffset,omitempty"`
+	ViewCount             int      `plex:"viewCount,omitempty"`
+	SkipCount             int      `plex:"skipCount,omitempty"`
+	LastViewedAt          int64    `plex:"lastViewedAt,omitempty"`
+	IncludedAt            int64    `plex:"includedAt,omitempty"` // joined Continue Watching
+	LastRatedAt           int64    `plex:"lastRatedAt,omitempty"`
+	Year                  int      `plex:"year,omitempty"`
+	ParentYear            int      `plex:"parentYear,omitempty"`
+	Tagline               string   `plex:"tagline,omitempty"`
+	Thumb                 string   `plex:"thumb,omitempty"`
+	Art                   string   `plex:"art,omitempty"`
+	Banner                string   `plex:"banner,omitempty"`
+	Composite             string   `plex:"composite,omitempty"`
+	Icon                  string   `plex:"icon,omitempty"`
+	ParentThumb           string   `plex:"parentThumb,omitempty"`
+	GrandparentThumb      string   `plex:"grandparentThumb,omitempty"`
+	GrandparentArt        string   `plex:"grandparentArt,omitempty"`
+	Theme                 string   `plex:"theme,omitempty"`
+	GrandparentTheme      string   `plex:"grandparentTheme,omitempty"`
+	ParentTheme           string   `plex:"parentTheme,omitempty"`
+	Duration              int64    `plex:"duration,omitempty"`
+	OriginallyAvailableAt string   `plex:"originallyAvailableAt,omitempty"`
+	LeafCount             *int     `plex:"leafCount"`
+	ViewedLeafCount       *int     `plex:"viewedLeafCount"`
+	ChildCount            *int     `plex:"childCount"`
+	MinYear               string   `plex:"minYear,omitempty"`
+	MaxYear               string   `plex:"maxYear,omitempty"`
+	CollectionSort        string   `plex:"collectionSort,omitempty"`
+	AddedAt               int64    `plex:"addedAt,omitempty"`
+	UpdatedAt             int64    `plex:"updatedAt,omitempty"`
+	GlobalViewCount       *int     `plex:"globalViewCount"`
+	UserCount             *int     `plex:"userCount"`
+	AudienceRatingImage   string   `plex:"audienceRatingImage,omitempty"`
+	ChapterSource         string   `plex:"chapterSource,omitempty"`
+	PrimaryExtraKey       string   `plex:"primaryExtraKey,omitempty"`
+	RatingImage           string   `plex:"ratingImage,omitempty"`
 	// MediaCount/MediaCountOptimized replace the Media children when a
 	// listing is asked to excludeElements=Media (PMS orders them here).
 	MediaCount          *int   `plex:"mediaCount"`
@@ -298,19 +298,20 @@ type Metadata struct {
 	UltraBlurList []UltraBlurColors `plex:"UltraBlurColors"`
 	// GuidLead is Guid as list items (related hubs) carry it: before the
 	// tags, where detail pages put it after Country.
-	GuidLead   []GUID      `plex:"Guid"`
-	Genre      []Tag       `plex:"Genre"`
-	Country    []Tag       `plex:"Country"`
-	Guid       []GUID      `plex:"Guid"`
-	Rating_    []RatingTag `plex:"Rating"`
-	Collection []Tag       `plex:"Collection"`
-	Director   []Tag       `plex:"Director"`
-	Writer     []Tag       `plex:"Writer"`
-	Role       []Tag       `plex:"Role"`
-	Producer   []Tag       `plex:"Producer"`
-	Label      []Tag       `plex:"Label"`
-	Similar    []Tag       `plex:"Similar"`
-	Studio_    []Tag       `plex:"Studio"`
+	GuidLead   []GUID          `plex:"Guid"`
+	Genre      []Tag           `plex:"Genre"`
+	Country    []Tag           `plex:"Country"`
+	Guid       []GUID          `plex:"Guid"`
+	Rating_    []RatingTag     `plex:"Rating"`
+	Collection []Tag           `plex:"Collection"`
+	Director   []Tag           `plex:"Director"`
+	Writer     []Tag           `plex:"Writer"`
+	Role       []Tag           `plex:"Role"`
+	Producer   []Tag           `plex:"Producer"`
+	Label      []Tag           `plex:"Label"`
+	Similar    []Tag           `plex:"Similar"`
+	Studio_    []Tag           `plex:"Studio"`
+	Fields     []MetadataField `plex:"Field"`
 
 	TopUsers         []HistoryUser  `plex:"User"`
 	User             *SessionUser   `plex:"User,object"`
@@ -473,27 +474,31 @@ type Part struct {
 type Stream struct {
 	lead                 []string
 	alpha                bool
-	ID                   int64  `plex:"id"`
-	StreamType           int    `plex:"streamType"`
-	CanAutoSync          *bool  `plex:"canAutoSync"`          // subtitles
-	CanNormalizeLoudness *bool  `plex:"canNormalizeLoudness"` // audio
-	Selected             *bool  `plex:"selected"`
-	Default              *bool  `plex:"default"`
-	Forced               *bool  `plex:"forced"`
-	HearingImpaired      *bool  `plex:"hearingImpaired"`
-	VisualImpaired       *bool  `plex:"visualImpaired"`
-	Original             *bool  `plex:"original"`
-	Dub                  *bool  `plex:"dub"`
-	Comment              *bool  `plex:"comment"`
-	StreamIdentifier     string `plex:"streamIdentifier,omitempty"`
-	Codec                string `plex:"codec,omitempty"`
-	Index                *int   `plex:"index"`
-	Key                  string `plex:"key,omitempty"`
-	Channels             int    `plex:"channels,omitempty"`
-	Bitrate              int    `plex:"bitrate,omitempty"`
-	Language             string `plex:"language,omitempty"`
-	LanguageTag          string `plex:"languageTag,omitempty"`
-	LanguageCode         string `plex:"languageCode,omitempty"`
+	ID                   int64    `plex:"id"`
+	StreamType           int      `plex:"streamType"`
+	CanAutoSync          *bool    `plex:"canAutoSync"`          // subtitles
+	CanNormalizeLoudness *bool    `plex:"canNormalizeLoudness"` // audio
+	Loudness             *float64 `plex:"loudness"`
+	Peak                 *float64 `plex:"peak"`
+	LRA                  *float64 `plex:"lra"`
+	Threshold            *float64 `plex:"threshold"`
+	Selected             *bool    `plex:"selected"`
+	Default              *bool    `plex:"default"`
+	Forced               *bool    `plex:"forced"`
+	HearingImpaired      *bool    `plex:"hearingImpaired"`
+	VisualImpaired       *bool    `plex:"visualImpaired"`
+	Original             *bool    `plex:"original"`
+	Dub                  *bool    `plex:"dub"`
+	Comment              *bool    `plex:"comment"`
+	StreamIdentifier     string   `plex:"streamIdentifier,omitempty"`
+	Codec                string   `plex:"codec,omitempty"`
+	Index                *int     `plex:"index"`
+	Key                  string   `plex:"key,omitempty"`
+	Channels             int      `plex:"channels,omitempty"`
+	Bitrate              int      `plex:"bitrate,omitempty"`
+	Language             string   `plex:"language,omitempty"`
+	LanguageTag          string   `plex:"languageTag,omitempty"`
+	LanguageCode         string   `plex:"languageCode,omitempty"`
 	// From here PMS lists the technical attributes alphabetically.
 	Anamorphic           *bool   `plex:"anamorphic"`
 	AudioChannelLayout   string  `plex:"audioChannelLayout,omitempty"`
@@ -541,9 +546,10 @@ type Stream struct {
 
 // Hub is a row of items.
 type Hub struct {
-	Meta           *Meta `plex:"Meta,object"`
-	RankedTop10    bool  `plex:"-"`
-	PreviewOnFocus bool  `plex:"-"`
+	Meta             *Meta `plex:"Meta,object"`
+	RankedTop10      bool  `plex:"-"`
+	HideEpisodeCount bool  `plex:"-"`
+	PreviewOnFocus   bool  `plex:"-"`
 	// Layout is the page row's look (core RowLook style: standard, hero,
 	// wide, tiles, tracks; "" = the app's default).
 	Layout string `plex:"-"`
@@ -629,6 +635,11 @@ type Field struct {
 	Title   string `plex:"title"`
 	Type    string `plex:"type"`
 	SubType string `plex:"subType,omitempty"`
+}
+
+type MetadataField struct {
+	Name   string `plex:"name"`
+	Locked bool   `plex:"locked"`
 }
 
 type FieldType struct {

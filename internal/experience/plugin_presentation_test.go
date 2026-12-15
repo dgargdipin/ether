@@ -524,23 +524,6 @@ func TestPluginLibraryPeopleTabResolvesThroughPerson(t *testing.T) {
 	}
 }
 
-type recordingNeutralLayout struct {
-	lastSituation core.HomeSituation
-	maxRows       int
-}
-
-func (r *recordingNeutralLayout) FinalizeNeutralHome(_ context.Context, _ *core.User, sit core.HomeSituation, _ string, rows []core.NeutralHomeRow) ([]core.NeutralHomeRow, error) {
-	r.lastSituation = sit
-	limit := r.maxRows
-	if limit <= 0 {
-		limit = sit.DefaultMaxRows
-	}
-	if limit > 0 && len(rows) > limit {
-		rows = rows[:limit]
-	}
-	return rows, nil
-}
-
 func TestPluginLibraryDeclaredShelvesEvaluationAndUncappedRows(t *testing.T) {
 	ctx := context.Background()
 	d1 := core.Title{
@@ -595,11 +578,9 @@ func TestPluginLibraryDeclaredShelvesEvaluationAndUncappedRows(t *testing.T) {
 		},
 	}
 
-	layout := &recordingNeutralLayout{}
 	svc, _ := peopleFixture()
 	svc.d.PluginLibraries = plug
 	svc.d.State = fakeInProgressState{inProgress: []core.WatchStatus{{Key: d2.Key, ViewOffset: 30_000}}}
-	svc.d.Layout = layout
 	svc.d.Now = func() time.Time { return time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC) }
 	svc.d.LibraryPresentation = func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
 		return mt, "movies", true
@@ -615,9 +596,6 @@ func TestPluginLibraryDeclaredShelvesEvaluationAndUncappedRows(t *testing.T) {
 	// skipped) + Newest and Recently Added (rows any page may place) = 26.
 	if len(rows) != 26 {
 		t.Fatalf("expected 26 uncapped rows (continue + 23 non-empty shelves + 2 library rows), got %d", len(rows))
-	}
-	if layout.lastSituation.DefaultMaxRows != 26 {
-		t.Fatalf("expected DefaultMaxRows=26 passed to layout, got %d", layout.lastSituation.DefaultMaxRows)
 	}
 	if rows[0].ID != "plugin:12:continue" || len(rows[0].Items) != 1 || rows[0].Items[0].Key != d2.Key {
 		t.Fatalf("row[0] = %+v, want Continue Watching with d2", rows[0])

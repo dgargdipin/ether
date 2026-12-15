@@ -268,8 +268,9 @@ func (c *Client) token(ctx context.Context, key string, operator bool) (bearer, 
 }
 
 type pageLinks struct {
-	Next  string `json:"next"`
-	Total *int   `json:"total_items"`
+	Next        string `json:"next"`
+	Total       *int   `json:"total_items"`
+	LegacyTotal *int   `json:"total,omitempty"`
 }
 
 type response struct {

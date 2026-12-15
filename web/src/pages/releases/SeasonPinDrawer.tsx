@@ -147,7 +147,11 @@ export function SeasonPinDrawer({
     setSaveError(null);
     try {
       const saved = await releaseConsole.pinBatch(selectedPins, note, fallback);
-      toast.success(tn(saved.length, "Pinned {count} episode", "Pinned {count} episodes"));
+      toast.success(tn(saved.length, "Pinned {count} episode", "Pinned {count} episodes"), {
+        description: saved.some((pin) => pin.blocklistRemoved)
+          ? t("Removed from the blocklist")
+          : undefined,
+      });
       onPinned?.();
       onClose();
     } catch (e) {
@@ -242,6 +246,15 @@ export function SeasonPinDrawer({
               </div>
             ) : null}
           </div>
+        ) : null}
+
+        {data?.partial && !result.loading && !result.error ? (
+          <p
+            role="status"
+            className="rounded-lg border border-border bg-bg-subtle p-3 text-sm text-fg"
+          >
+            {t("Some sources did not finish. You can use these results or search again.")}
+          </p>
         ) : null}
 
         {result.error ? (
@@ -340,11 +353,7 @@ export function SeasonPinDrawer({
 
         <PinModeField id={`${id}-mode`} fallback={fallback} onChange={setFallback} />
 
-        <Field
-          label={t("Note")}
-          htmlFor={`${id}-note`}
-          hint={t("Optional: why you pinned these releases.")}
-        >
+        <Field label={t("Note")} htmlFor={`${id}-note`}>
           <Input
             id={`${id}-note`}
             value={note}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -63,7 +64,7 @@ func (s *Client) acquirePlexGate(ctx context.Context) (func(time.Time, int), err
 			return nil, err
 		}
 		if nextAt > time.Now().UnixMilli() && status == 429 {
-			return nil, fmt.Errorf("Plex guide rate-limited; retry later")
+			return nil, &guideprovider.UnavailableError{Err: fmt.Errorf("Plex guide rate-limited; retry later")}
 		}
 		timer := time.NewTimer(time.Second)
 		select {
@@ -116,12 +117,12 @@ type plexGuideMetadata struct {
 	Media []struct {
 		Begins   int64 `json:"beginsAt"`
 		Ends     int64 `json:"endsAt"`
-		Premiere bool  `json:"premiere"`
+		Premiere *bool `json:"premiere"`
 		Live     bool  `json:"live"`
 	} `json:"Media"`
 }
 type plexGuideResponse struct {
-	Container struct {
+	Container *struct {
 		Lineups  []PlexLineup        `json:"Lineup"`
 		Channels []plexGuideChannel  `json:"Channel"`
 		Metadata []plexGuideMetadata `json:"Metadata"`
@@ -140,7 +141,7 @@ func (s *Client) plexGuideRequest(ctx context.Context, path string, q url.Values
 	}
 	if delay := time.Until(s.plexGate.next); delay > 0 {
 		if s.plexGate.status == 429 {
-			return result, fmt.Errorf("Plex guide rate-limited; retry later")
+			return result, &guideprovider.UnavailableError{Err: fmt.Errorf("Plex guide rate-limited; retry later")}
 		}
 		t := time.NewTimer(delay)
 		defer t.Stop()
@@ -155,10 +156,11 @@ func (s *Client) plexGuideRequest(ctx context.Context, path string, q url.Values
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
-		if err.Error() == "Plex guide rate-limited; retry later" {
+		var unavailable *guideprovider.UnavailableError
+		if errors.As(err, &unavailable) {
 			return result, err
 		}
-		return result, fmt.Errorf("Plex guide is unavailable")
+		return result, &guideprovider.UnavailableError{Err: fmt.Errorf("Plex guide is unavailable")}
 	}
 	defer func() { release(s.plexGate.next, s.plexGate.status) }()
 	base := plexGuideURL
@@ -190,7 +192,7 @@ func (s *Client) plexGuideRequest(ctx context.Context, path string, q url.Values
 	if err != nil {
 		s.plexGate.failures++
 		s.plexGate.next = time.Now().Add(plexBackoff(s.plexGate.failures))
-		return result, fmt.Errorf("Plex guide is unavailable")
+		return result, &guideprovider.UnavailableError{Err: fmt.Errorf("Plex guide is unavailable")}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -203,17 +205,17 @@ func (s *Client) plexGuideRequest(ctx context.Context, path string, q url.Values
 		s.plexGate.next = time.Now().Add(wait)
 		switch resp.StatusCode {
 		case 401:
-			return result, fmt.Errorf("Plex guide sign-in expired")
+			return result, &guideprovider.UnavailableError{Err: fmt.Errorf("Plex guide sign-in expired")}
 		case 403:
-			return result, fmt.Errorf("Plex guide access refused; Plex Pass may be required")
+			return result, &guideprovider.UnavailableError{Err: fmt.Errorf("Plex guide access refused; Plex Pass may be required")}
 		case 429:
-			return result, fmt.Errorf("Plex guide rate-limited; retry later")
+			return result, &guideprovider.UnavailableError{Err: fmt.Errorf("Plex guide rate-limited; retry later")}
 		default:
 			return result, fmt.Errorf("Plex guide request failed (HTTP %d)", resp.StatusCode)
 		}
 	}
 	s.plexGate.failures = 0
-	if err = json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&result); err != nil {
+	if err = json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&result); err != nil || result.Container == nil {
 		return result, fmt.Errorf("invalid Plex guide response")
 	}
 	return result, nil
@@ -231,7 +233,10 @@ func (s *Client) Lineups(ctx context.Context, country, postal string) ([]PlexLin
 		return nil, fmt.Errorf("enter an uppercase two-letter country and postal code")
 	}
 	v, e := s.plexGuideRequest(ctx, "/lineups", url.Values{"country": {country}, "postalCode": {postal}}, nil)
-	return v.Container.Lineups, e
+	if e != nil {
+		return nil, e
+	}
+	return v.Container.Lineups, nil
 }
 func validPlexID(id string) bool {
 	if len(id) == 0 || len(id) > 128 {
@@ -288,7 +293,7 @@ func (s *Client) Grid(ctx context.Context, key string, date time.Time, budget *i
 			if m.Episode == 0 && season >= 1900 && season <= 2100 {
 				season = 0
 			}
-			out = append(out, guideprovider.Programme{ChannelID: key, Start: time.Unix(air.Begins, 0).UTC(), End: time.Unix(air.Ends, 0).UTC(), Item: guideprovider.Item{Title: title, EpisodeTitle: episode, ShowTitle: m.Show, Summary: m.Summary, Thumb: thumb, Art: art, Genres: genres, Season: season, Episode: m.Episode, ReleasedMS: released, DurationMS: m.Duration, GUID: m.GUID, ShowGUID: m.ShowGUID, MediaType: m.Type, Premiere: air.Premiere, Live: air.Live}})
+			out = append(out, guideprovider.Programme{ChannelID: key, Start: time.Unix(air.Begins, 0).UTC(), End: time.Unix(air.Ends, 0).UTC(), Repeat: air.Premiere != nil && !*air.Premiere, Item: guideprovider.Item{Title: title, EpisodeTitle: episode, ShowTitle: m.Show, Summary: m.Summary, Thumb: thumb, Art: art, Genres: genres, Season: season, Episode: m.Episode, ReleasedMS: released, DurationMS: m.Duration, GUID: m.GUID, ShowGUID: m.ShowGUID, MediaType: m.Type, Premiere: air.Premiere != nil && *air.Premiere, Live: air.Live}})
 		}
 	}
 	return out, nil

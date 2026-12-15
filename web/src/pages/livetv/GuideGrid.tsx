@@ -1,3 +1,4 @@
+import { recordingLabel, type Job } from "./dvr";
 import { programmeArtwork } from "./model";
 import { Badge, Button, Checkbox, Spinner, cn } from "@braedonsaunders/appkit-ui";
 import {
@@ -152,6 +153,7 @@ export function GuideGrid({
   covered,
   onToggleFavorite,
   onInspect,
+  recordingJobs,
   onPlay,
   onMapGuide,
   guideUntil,
@@ -160,6 +162,7 @@ export function GuideGrid({
   bulkActions,
   toolbarStart,
   toolbarFilters,
+  toolbarActions,
 }: {
   /** Sparse by design: only rows near the viewport have been fetched. */
   channels: (Channel | undefined)[];
@@ -182,6 +185,7 @@ export function GuideGrid({
   head?: ReactNode;
   covered?: (c: Channel) => boolean | undefined;
   onToggleFavorite?: (c: Channel) => void;
+  recordingJobs?: ReadonlyMap<string, Job>;
   /** Opens a programme's details; without it a programme selects its channel. */
   onInspect?: (c: Channel, p: Programme) => void;
   /** Plays a channel in the preview player. */
@@ -198,6 +202,7 @@ export function GuideGrid({
   toolbarStart?: ReactNode;
   /** Filters shown before the time controls in the full-width toolbar. */
   toolbarFilters?: ReactNode;
+  toolbarActions?: ReactNode;
 }) {
   const lineup = head !== undefined;
   const compactMedia = useMediaQuery("(max-width: 639px)");
@@ -633,6 +638,7 @@ export function GuideGrid({
                   {full ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
                 </Button>
               </div>
+              {!full ? toolbarActions : null}
             </div>
           )}
         </div>
@@ -910,6 +916,7 @@ export function GuideGrid({
                       const left = x(s);
                       const w = Math.max(2, x(e) - left);
                       const airing = live?.id === p.id;
+                      const recording = recordingJobs?.get(p.id);
                       const past = Date.parse(p.end) <= now;
                       // Slide the label right so it stays readable beside the
                       // sticky channel column when the programme began earlier.
@@ -924,7 +931,9 @@ export function GuideGrid({
                           onClick={() => (onInspect ? onInspect(c, p) : onSelect(c.id))}
                           aria-label={t("{channel}: {title}, {start} to {end}", {
                             channel: c.name,
-                            title: p.item.title,
+                            title: recording
+                              ? `${p.item.title} · ${recordingLabel(recording.status)}`
+                              : p.item.title,
                             start: clock(p.start),
                             end: clock(p.end),
                           })}
@@ -971,6 +980,19 @@ export function GuideGrid({
                                     airing ? "text-fg" : "text-fg",
                                   )}
                                 >
+                                  {recording && (
+                                    <span
+                                      aria-hidden
+                                      className={cn(
+                                        "mr-1.5 inline-block size-2 rounded-full align-[1px]",
+                                        recording.status === "recording"
+                                          ? "bg-danger"
+                                          : recording.status === "conflict"
+                                            ? "bg-warning"
+                                            : "bg-primary",
+                                      )}
+                                    />
+                                  )}
                                   {p.item.title || t("Untitled")}
                                   {p.item.season && p.item.episode ? (
                                     <span className="ml-1.5 text-[11px] font-normal text-fg-subtle">
@@ -1018,11 +1040,6 @@ export function GuideGrid({
             <div className="max-w-sm space-y-2">
               <Tv className="mx-auto text-fg-subtle" size={28} />
               <p className="text-sm font-medium text-fg">{t("No channels match")}</p>
-              <p className="text-xs text-fg-muted">
-                {t(
-                  "Clear the search or filter on the left, create a virtual channel, or add an IPTV source.",
-                )}
-              </p>
             </div>
           </div>
         ) : null}

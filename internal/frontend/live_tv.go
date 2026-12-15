@@ -2,7 +2,9 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -44,11 +46,13 @@ type LiveChannelRevision struct {
 
 // LiveChannel contains public metadata, never provider URLs or credentials.
 type LiveChannel struct {
+	PINRequired                          bool
 	ArchiveDays                          int `json:"archiveDays,omitempty"`
 	Groups                               []LiveGroup
 	ID, Number, Name, Kind, Logo, Rating string
 	Group                                string
 	Favorite                             bool
+	LastPlayed                           time.Time
 	Images                               []Image
 }
 type LiveProgramme struct {
@@ -61,10 +65,16 @@ type LiveProgramme struct {
 	Title, Summary, Rating, Artwork string
 	ShowTitle, EpisodeTitle         string
 	Season, Episode                 int
+	Live, Premiere                  bool
 	Images                          []Image
 }
 
-const MaxLiveGuideExportChannels = 32
+const (
+	MaxLiveGuideExportChannels = 32
+	MaxLiveGuideSpan           = 7 * 24 * time.Hour
+)
+
+var ErrLiveGuideQuery = errors.New("invalid live guide query")
 
 type LiveGuideQuery struct {
 	// PerChannelLimit applies Limit separately to each of at most
@@ -74,6 +84,7 @@ type LiveGuideQuery struct {
 	From, Until     time.Time
 	Limit           int
 	Device          core.Device
+	SkipImages      bool
 }
 
 // LiveGuidePageQuery selects a page of one immutable guide window. Snapshot
@@ -82,17 +93,93 @@ type LiveGuidePageQuery struct {
 	LiveGuideQuery
 	Offset   int
 	Snapshot string
+	// CountOnly skips page enrichment while still returning Total and Snapshot.
+	CountOnly bool
+	// StopAtLimit allows a single page to return an observed count without a snapshot.
+	StopAtLimit bool
+	Filter      LiveGuideFilter
+}
+
+// LiveGuideFilter uses inclusive date bounds. EndsAfter is exclusive, for
+// queries selecting programmes airing at an instant.
+type LiveGuideFilter struct {
+	MinStart, MaxStart, MinEnd, MaxEnd, EndsAfter time.Time
+	IncludeCategories, ExcludeCategories          []string
+	Genres                                        []string
+	GenreIDs                                      map[string]bool
+	AirTime                                       time.Time
+	IsAiring, HasAired                            *bool
+}
+
+func (f LiveGuideFilter) MatchesDates(start, end time.Time) bool {
+	// Jellyfin 10.10 treats IsAiring=false as future OR ended.
+	if f.IsAiring != nil && *f.IsAiring != (!start.After(f.AirTime) && !end.Before(f.AirTime)) {
+		return false
+	}
+	if f.HasAired != nil {
+		// Jellyfin uses inclusive end bounds for both HasAired values.
+		if (*f.HasAired && end.After(f.AirTime)) || (!*f.HasAired && end.Before(f.AirTime)) {
+			return false
+		}
+	}
+	return (f.MinStart.IsZero() || !start.Before(f.MinStart)) &&
+		(f.MaxStart.IsZero() || !start.After(f.MaxStart)) &&
+		(f.MinEnd.IsZero() || !end.Before(f.MinEnd)) &&
+		(f.MaxEnd.IsZero() || !end.After(f.MaxEnd)) &&
+		(f.EndsAfter.IsZero() || end.After(f.EndsAfter))
+}
+
+func (f LiveGuideFilter) HasGenreFilters() bool {
+	return len(f.Genres)+len(f.GenreIDs)+len(f.IncludeCategories)+len(f.ExcludeCategories) > 0
+}
+
+func (f LiveGuideFilter) MatchesGenres(genres []string) bool {
+	matchedName, matchedID := len(f.Genres) == 0, len(f.GenreIDs) == 0
+	for _, genre := range genres {
+		if !matchedID && f.GenreIDs[FacetID("genre", genre)] {
+			matchedID = true
+		}
+		for _, name := range f.Genres {
+			if strings.EqualFold(name, genre) {
+				matchedName = true
+				break
+			}
+		}
+	}
+	return matchedName && matchedID
+}
+
+func (f LiveGuideFilter) MatchesCategories(p LiveProgramme) bool {
+	for _, category := range f.ExcludeCategories {
+		if p.InCategory(category) {
+			return false
+		}
+	}
+	for _, category := range f.IncludeCategories {
+		if p.InCategory(category) {
+			return true
+		}
+	}
+	return len(f.IncludeCategories) == 0
 }
 
 type LiveGuidePage struct {
 	Items    []LiveProgramme
 	Snapshot string
 	More     bool
+	Total    int
+	Channels map[string]LiveChannel
 }
 
 // LiveGuidePager keeps metadata enrichment bounded to the requested page.
 type LiveGuidePager interface {
 	GuidePage(context.Context, *Viewer, LiveGuidePageQuery) (LiveGuidePage, error)
+}
+
+// LiveGuideChannelResolver maps channel GUIDs to guide filters in request order.
+// GuidePage applies viewer policy to the returned channel IDs.
+type LiveGuideChannelResolver interface {
+	ResolveGuideChannelGUIDs(context.Context, *Viewer, []string) ([]string, error)
 }
 
 type LiveGuideWindowState string
@@ -280,10 +367,19 @@ func RegisterLiveTVHelpers(
 
 // DiagnoseLiveTV classifies a Live TV tune or guide error.
 func DiagnoseLiveTV(stage string, err error, languages ...string) LiveTVTuneDiagnosis {
+	var archive *CatchUpError
+	if errors.As(err, &archive) {
+		return LiveTVTuneDiagnosis{Code: archive.Code, Stage: stage, Message: archive.Error()}
+	}
+	if code, _, message := PlaybackSourceProblem(err, languages...); code == PlaybackCapacityCode {
+		return LiveTVTuneDiagnosis{Code: code, Stage: stage, Message: message}
+	}
 	if diagnoseLiveTVFunc != nil {
 		detail := diagnoseLiveTVFunc(stage, err)
 		if detail.Code == "plugin_network_denied" {
 			detail.Message = LiveTVNetworkDeniedMessage(detail.BlockedHost, languages...)
+		} else if message := LiveTVPlaybackMessage(detail.Code, detail.Stage, languages...); message != "" {
+			detail.Message = message
 		}
 		return detail
 	}
@@ -325,4 +421,92 @@ type LiveSearchResults struct {
 // channel, group visibility and programme safety policy.
 type LiveTVDiscoveryPolicy interface {
 	FilterDiscovery(context.Context, *User, []LiveTVProgramme) ([]LiveTVProgramme, []LiveTVChannel, error)
+}
+
+// LiveRecording is one airing a viewer scheduled from their app.
+type LiveRecording struct {
+	ID, ProgrammeID, ChannelID, Title string
+	Start, End                        time.Time
+	// Status is the DVR job status: scheduled, conflict, recording,
+	// completed, partial or failed.
+	Status    string
+	Options   LiveRecordingOptions
+	Programme LiveTVProgramme
+	// RuleID is the series rule that scheduled it; empty for a one-off.
+	RuleID string
+}
+
+// LiveRecordingRuleKind describes what a rule can match.
+type LiveRecordingRuleKind string
+
+const (
+	LiveRecordingSeries  LiveRecordingRuleKind = "series"
+	LiveRecordingMovie   LiveRecordingRuleKind = "movie"
+	LiveRecordingKeyword LiveRecordingRuleKind = "keyword"
+)
+
+// LiveRecordingKeepMode carries policies with no signed count.
+type LiveRecordingKeepMode string
+
+const (
+	LiveRecordingUntilWatched LiveRecordingKeepMode = "watched"
+	LiveRecordingUntilSpace   LiveRecordingKeepMode = "space"
+)
+
+// LiveRecordingRule is a recording rule a viewer made.
+type LiveRecordingRule struct {
+	ID, Title, ChannelID, ProgrammeID string
+	ShowGUID                          string
+	Kind                              LiveRecordingRuleKind
+	Options                           LiveRecordingOptions
+}
+
+// LiveRecorder optionally lets a viewer record Live TV from their app.
+// Non-owner viewers see and change only their own recordings and rules; the
+// owner sees and manages all. LiveRecordAccess returns ErrLiveRecordingOff
+// when the server has no recorder and ErrLiveRecordingNotAllowed when this
+// viewer may not record.
+type LiveRecorder interface {
+	LiveRecordAccess(context.Context, *Viewer) error
+	LiveRecordings(ctx context.Context, v *Viewer, from, until time.Time) ([]LiveRecording, []LiveRecordingRule, error)
+	RecordLiveProgramme(ctx context.Context, v *Viewer, programmeID string) (LiveRecording, error)
+	RecordLiveSeries(ctx context.Context, v *Viewer, programmeID string) (LiveRecordingRule, error)
+	CancelLiveRecording(ctx context.Context, v *Viewer, id string) error
+	DeleteLiveRecordingRule(ctx context.Context, v *Viewer, id string) error
+}
+
+var (
+	ErrLiveRecordingOff        = errors.New("live tv recording is not available")
+	ErrLiveRecordingBusy       = errors.New("this recording can no longer be edited")
+	ErrLiveRecordingNotAllowed = errors.New("this viewer may not record live tv")
+	ErrLiveRecordingInvalid    = errors.New("invalid live tv recording request")
+	// ErrLiveRecordingElsewhere: the recording runs on another server node.
+	ErrLiveRecordingElsewhere = errors.New("this recording is running on another server")
+)
+
+// LiveRecordingOptions are shared recorder preferences. Nil fields keep the
+// current value (or use the server default on creation).
+type LiveRecordingOptions struct {
+	PrePad, PostPad *time.Duration
+	NewOnly         *bool
+	KeepLatest      *int
+	KeepMode        LiveRecordingKeepMode
+	ChannelID       *string
+	SlotMinute      *int
+}
+
+// LiveRecordingCatalogue locates the existing libraries for finished recordings.
+// The experience still checks library and item access when reading a page.
+type LiveRecordingCatalogue interface {
+	LiveRecordingLibrary(context.Context, *Viewer, bool) (View, error)
+}
+
+// LiveDVR extends recording for clients with editable subscription settings.
+type LiveDVR interface {
+	LiveRecorder
+	LiveDVRDefaults(context.Context, *Viewer, *LiveRecordingOptions) (LiveRecordingOptions, error)
+	LiveDVRLibrary(context.Context, *Viewer, bool, bool) (core.LibraryID, error)
+	CreateLiveSubscription(context.Context, *Viewer, string, bool, LiveRecordingOptions) (LiveRecording, LiveRecordingRule, bool, error)
+	UpdateLiveSubscription(context.Context, *Viewer, string, bool, LiveRecordingOptions) error
+	ReplanLiveSubscriptions(context.Context, *Viewer) error
 }

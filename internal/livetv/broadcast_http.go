@@ -178,7 +178,20 @@ func (s *Service) serveBroadcastHTTPMedia(w http.ResponseWriter, r *http.Request
 type broadcastTSWriter struct {
 	http.ResponseWriter
 	header http.Header
+	status int
 }
 
 func (w *broadcastTSWriter) Header() http.Header { return w.header }
-func (w *broadcastTSWriter) WriteHeader(int)     {}
+func (w *broadcastTSWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+}
+
+func (w *broadcastTSWriter) Write(p []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	if w.status != http.StatusOK {
+		return len(p), nil
+	}
+	return w.ResponseWriter.Write(p)
+}

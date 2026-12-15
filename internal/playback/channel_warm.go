@@ -10,7 +10,7 @@ import (
 // A channel entry owns one operation; the engine's per-host caps and background
 // priority remain authoritative. Bytes live in the existing bounded cache.
 func (m *Manager) scheduleChannelWindowLocked(e *warmEntry, at time.Duration) bool {
-	if at <= 0 || e.res == nil || e.probe == nil || e.windowRunning || m.channelWarmActive >= 2 || time.Since(e.windowAt) < 10*time.Second {
+	if e.extrasOwner == nil || e.extrasOwner.Err() != nil || at <= 0 || e.res == nil || e.probe == nil || e.windowRunning || m.channelWarmActive >= 2 || time.Since(e.windowAt) < 10*time.Second {
 		return false
 	}
 	tm := TimeMap{Size: e.probe.info.Size, Duration: e.probe.info.Duration, Points: e.probe.points}
@@ -25,11 +25,19 @@ func (m *Manager) scheduleChannelWindowLocked(e *warmEntry, at time.Duration) bo
 	m.channelWarmActive++
 	m.wg.Add(1)
 	res := *e.res
+	ctx, cancel := context.WithTimeout(e.extrasOwner, 15*time.Second)
 	go func() {
 		defer m.wg.Done()
-		defer func() { m.mu.Lock(); e.windowRunning = false; m.channelWarmActive--; m.mu.Unlock() }()
-		ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-		defer cancel()
+		defer func() {
+			cancel()
+			m.mu.Lock()
+			e.windowRunning = false
+			m.channelWarmActive--
+			m.mu.Unlock()
+		}()
+		if ctx.Err() != nil {
+			return
+		}
 		if err := m.deps.Engine.Prefetch(ctx, res.Release.ID, res.NZB, lo, n); err != nil && ctx.Err() == nil {
 			m.log.Debug("channel join prefetch incomplete", "release", res.Release.ID, "offset", lo, "err", err)
 		}

@@ -84,7 +84,8 @@ func (h *Handler) handleSignInStart(w http.ResponseWriter, r *http.Request) {
 	}
 	id, code, authURL, err := h.deps.SignIn.StartPIN(r.Context(), forward)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "plextv", "Could not reach plex.tv: "+err.Error())
+		h.log.WarnContext(r.Context(), "sign-in: plex.tv PIN", "err", err)
+		writeError(w, http.StatusBadGateway, "plextv", "Could not reach plex.tv.")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"handle": h.pins.add(id), "code": code, "authUrl": authURL})
@@ -104,7 +105,8 @@ func (h *Handler) handleSignInPoll(w http.ResponseWriter, r *http.Request) {
 	token, err := h.deps.SignIn.PINToken(r.Context(), pinID)
 	switch {
 	case err != nil:
-		writeError(w, http.StatusBadGateway, "plextv", "Could not check the sign-in with plex.tv: "+err.Error())
+		h.log.WarnContext(r.Context(), "sign-in: plex.tv PIN check", "err", err)
+		writeError(w, http.StatusBadGateway, "plextv", "Could not check the sign-in with plex.tv.")
 		return
 	case token == "":
 		writeJSON(w, http.StatusOK, map[string]any{"done": false})
@@ -174,8 +176,18 @@ func (h *Handler) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
 		if err == nil && viewer.IsOwner {
 			sum := sha256.Sum256([]byte(token))
 			if err := h.deps.IdentityGrants.RevokeGrant(r.Context(), viewer.ID, hex.EncodeToString(sum[:])); err != nil {
-				writeError(w, http.StatusServiceUnavailable, "session", "Could not sign out: "+err.Error())
+				h.log.WarnContext(r.Context(), "sign-out: revoke owner grant", "err", err)
+				writeError(w, http.StatusServiceUnavailable, "session", "Could not sign out.")
 				return
+			}
+		}
+		if errors.Is(err, core.ErrUnauthorized) {
+			if administrator, resolveErr := h.deps.IdentityGrants.Resolve(r.Context(), adminsSurface, token); resolveErr == nil && !administrator.IsOwner {
+				sum := sha256.Sum256([]byte(token))
+				if _, revokeErr := h.deps.IdentityGrants.RevokeSurface(r.Context(), administrator.ID, adminsSurface, hex.EncodeToString(sum[:])); revokeErr != nil {
+					writeError(w, http.StatusServiceUnavailable, "session", "Could not sign out.")
+					return
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -187,7 +199,8 @@ func (h *Handler) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	if token := tokenFromRequest(r); token != "" {
 		if err := h.deps.Sessions.RevokeOwnerSession(r.Context(), token); err != nil {
-			writeError(w, http.StatusServiceUnavailable, "session", "Could not sign out: "+err.Error())
+			h.log.WarnContext(r.Context(), "sign-out: revoke console session", "err", err)
+			writeError(w, http.StatusServiceUnavailable, "session", "Could not sign out.")
 			return
 		}
 	}
@@ -208,7 +221,8 @@ func (h *Handler) writeSession(w http.ResponseWriter, r *http.Request, credentia
 		writeError(w, http.StatusUnauthorized, "unauthorized", "That token was not accepted as the owner token.")
 		return false
 	case err != nil:
-		writeError(w, http.StatusServiceUnavailable, "session", "Could not start a console session: "+err.Error())
+		h.log.WarnContext(r.Context(), "sign-in: console session", "err", err)
+		writeError(w, http.StatusServiceUnavailable, "session", "Could not start a console session.")
 		return false
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"done": true, "token": token, "expiresAt": expires.Unix()})

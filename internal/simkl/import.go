@@ -17,6 +17,12 @@ import (
 // deliberately skipped because its episode numbering is not necessarily TMDB's.
 // https://api.simkl.org/api-reference/simkl/get-all-items
 func ParseHistory(user int64, data []byte) ([]state.ImportRecord, int, error) {
+	return parseHistory(user, data, "")
+}
+
+// parseHistory decodes a provider history envelope. During a pull, section
+// restricts decoding to the endpoint's own array.
+func parseHistory(user int64, data []byte, section string) ([]state.ImportRecord, int, error) {
 	if user <= 0 {
 		return nil, 0, errors.New("simkl: invalid viewer")
 	}
@@ -30,7 +36,7 @@ func ParseHistory(user int64, data []byte) ([]state.ImportRecord, int, error) {
 		WatchedAt string `json:"watched_at"`
 	}
 	type season struct {
-		Number   int       `json:"number"`
+		Number   *int      `json:"number"`
 		Episodes []episode `json:"episodes"`
 	}
 	var response struct {
@@ -44,8 +50,30 @@ func ParseHistory(user int64, data []byte) ([]state.ImportRecord, int, error) {
 		} `json:"shows"`
 		Anime []json.RawMessage `json:"anime"`
 	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		return nil, 0, err
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(data, &envelope); err != nil || envelope == nil {
+		return nil, 0, errors.New("simkl: invalid history response")
+	}
+	if _, failed := envelope["error"]; failed {
+		return nil, 0, errors.New("simkl: history request failed")
+	}
+	// Simkl can return an empty object or an explicit empty array.
+	if _, present := envelope[section]; section != "" && !present && len(envelope) != 0 {
+		return nil, 0, errors.New("simkl: missing history section")
+	}
+	for name, target := range map[string]any{
+		"movies": &response.Movies,
+		"shows":  &response.Shows,
+		"anime":  &response.Anime,
+	} {
+		if section != "" && section != name {
+			continue
+		}
+		if raw, present := envelope[name]; present {
+			if (section != "" && string(raw) == "null") || json.Unmarshal(raw, target) != nil {
+				return nil, 0, errors.New("simkl: invalid history response")
+			}
+		}
 	}
 	id := func(raw json.RawMessage) int64 {
 		var s string
@@ -59,7 +87,7 @@ func ParseHistory(user int64, data []byte) ([]state.ImportRecord, int, error) {
 	skipped := len(response.Anime)
 	add := func(key core.RatingKey, ts string) {
 		at, err := time.Parse(time.RFC3339Nano, ts)
-		if err != nil || at.IsZero() || !key.Valid() {
+		if err != nil || at.IsZero() || !time.Unix(0, at.UnixNano()).Equal(at) || !key.Valid() {
 			skipped++
 			return
 		}
@@ -81,11 +109,11 @@ func ParseHistory(user int64, data []byte) ([]state.ImportRecord, int, error) {
 		}
 		for _, season := range s.Seasons {
 			for _, ep := range season.Episodes {
-				if season.Number < 0 || season.Number >= 1000 || ep.Number <= 0 || ep.Number >= 10000 {
+				if season.Number == nil || *season.Number < 0 || *season.Number >= 1000 || ep.Number <= 0 || ep.Number >= 10000 {
 					skipped++
 					continue
 				}
-				add(core.EpisodeKey(n, season.Number, ep.Number), ep.WatchedAt)
+				add(core.EpisodeKey(n, *season.Number, ep.Number), ep.WatchedAt)
 			}
 		}
 	}
@@ -97,21 +125,28 @@ func ParseHistory(user int64, data []byte) ([]state.ImportRecord, int, error) {
 // https://api.simkl.org/guides/sync
 func (c AuthClient) PullHistory(ctx context.Context, user int64, token, snapshot string) ([]state.ImportRecord, string, int, error) {
 	var activity struct {
-		All string `json:"all"`
+		All   string          `json:"all"`
+		Error json.RawMessage `json:"error"`
 	}
 	if err := c.request(ctx, http.MethodGet, "/sync/activities", token, nil, nil, &activity); err != nil {
 		return nil, "", 0, err
 	}
-	if _, err := time.Parse(time.RFC3339Nano, activity.All); err != nil {
-		return nil, "", 0, errors.New("simkl: invalid activities timestamp")
+	if activity.Error != nil {
+		return nil, "", 0, errors.New("simkl: activities request failed")
 	}
-	if snapshot == activity.All {
-		return nil, activity.All, 0, nil
+	latest, err := time.Parse(time.RFC3339Nano, activity.All)
+	if err != nil {
+		return nil, "", 0, errors.New("simkl: invalid activities timestamp")
 	}
 	query := url.Values{"extended": {"full"}, "episode_watched_at": {"yes"}, "include_all_episodes": {"original"}}
 	if snapshot != "" {
-		if _, err := time.Parse(time.RFC3339Nano, snapshot); err != nil {
+		previous, err := time.Parse(time.RFC3339Nano, snapshot)
+		if err != nil {
 			return nil, "", 0, errors.New("simkl: invalid saved snapshot")
+		}
+		// Equal or stale activities leave the saved high-water mark intact.
+		if !latest.After(previous) {
+			return nil, snapshot, 0, nil
 		}
 		query.Set("date_from", snapshot)
 	}
@@ -131,27 +166,6 @@ func (c AuthClient) PullHistory(ctx context.Context, user int64, token, snapshot
 		last = time.Now()
 		return c.request(ctx, http.MethodGet, path, token, query, nil, dst)
 	}
-	parse := func(kind string, data []byte) ([]state.ImportRecord, int, error) {
-		var envelope map[string]json.RawMessage
-		if err := json.Unmarshal(data, &envelope); err != nil {
-			return nil, 0, err
-		}
-		if envelope == nil {
-			return nil, 0, errors.New("simkl: invalid history response")
-		}
-		raw, ok := envelope[kind]
-		if !ok {
-			return nil, 0, nil
-		}
-		if string(raw) == "null" {
-			return nil, 0, errors.New("simkl: invalid history response")
-		}
-		var items []json.RawMessage
-		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil, 0, errors.New("simkl: invalid history response")
-		}
-		return ParseHistory(user, data)
-	}
 	var records []state.ImportRecord
 	skipped := 0
 	for _, kind := range []string{"movies", "shows"} {
@@ -170,7 +184,7 @@ func (c AuthClient) PullHistory(ctx context.Context, user int64, token, snapshot
 				if err = get("/sync/all-items/"+kind+"/"+status, &data); err != nil {
 					return nil, "", 0, err
 				}
-				r, n, err := parse(kind, data)
+				r, n, err := parseHistory(user, data, kind)
 				if err != nil {
 					return nil, "", 0, err
 				}
@@ -182,7 +196,7 @@ func (c AuthClient) PullHistory(ctx context.Context, user int64, token, snapshot
 		if err != nil {
 			return nil, "", 0, err
 		}
-		r, n, err := parse(kind, data)
+		r, n, err := parseHistory(user, data, kind)
 		if err != nil {
 			return nil, "", 0, err
 		}

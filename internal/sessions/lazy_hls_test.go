@@ -132,7 +132,11 @@ func TestHLSPlanContainerUsesStartDecision(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			decision := core.Decision{Kind: core.DecisionKind(tc.kind), Container: tc.container, VideoCopy: true, AudioCopy: true, VideoCodec: "h264", AudioCodec: "aac", AudioStream: 1}
-			b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: decisionTranscoder{decision: decision}}}
+			var transcoder core.Transcoder = decisionTranscoder{decision: decision}
+			if decision.Kind == core.DecisionDirectPlay {
+				transcoder = policyDecisionTranscoder{}
+			}
+			b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: transcoder}}
 			req := frontend.PlanRequest{Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, DirectStream: true}}}
 			if tc.delivery != "" {
 				req.Caps.Profiles = &core.ClientCapabilityProfiles{Transcoding: []core.ClientTranscodeProfile{{MediaType: "video", Delivery: tc.delivery, Containers: []string{tc.want, tc.container}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}}}

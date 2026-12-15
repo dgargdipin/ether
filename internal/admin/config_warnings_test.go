@@ -49,7 +49,7 @@ func TestSectionSaveWithStaleConfig(t *testing.T) {
 	if body := request("PATCH", "/config/debrid", `{"cachedOnly":false}`, 400); !strings.Contains(body, field) || !strings.Contains(body, item) {
 		t.Fatalf("missing validation field: %s", body)
 	}
-	request("PATCH", "/config/server", `{"friendlyName":"Recovered server"}`, 200)
+	request("PATCH", "/config/server", `{"friendlyName":"Recovered server","homeNetworks":["http://192.168.7.129:3400/"]}`, 200)
 	var doc struct {
 		Config map[string]json.RawMessage `json:"config"`
 	}
@@ -67,6 +67,9 @@ func TestSectionSaveWithStaleConfig(t *testing.T) {
 	request("POST", "/plex/claim", "{}", 200)
 	request("PUT", "/config/plex", `{"claimed":false}`, 200)
 	got, err := config.Read(dir)
+	if err == nil && (len(got.Server.HomeNetworks) != 1 || got.Server.HomeNetworks[0] != "192.168.7.129") {
+		t.Fatalf("persisted home networks = %v", got.Server.HomeNetworks)
+	}
 	if err != nil || got.Server.FriendlyName != "Wizard server" || got.Plex.Claimed ||
 		len(got.Debrid.Providers) != 1 || got.Debrid.Providers[0].BaseURL != "" {
 		t.Fatalf("persisted state after unrelated writes: name=%q claimed=%v providers=%d error=%v",

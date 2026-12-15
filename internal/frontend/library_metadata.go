@@ -40,6 +40,7 @@ type LibraryCredits interface {
 var ErrAmbiguousLibraryGUID = plexguid.ErrAmbiguous
 
 // Metadata overlay values retain catalogue identity while enriching display.
+type MetadataRating = plexmeta.Rating
 type MetadataOverlay = plexmeta.Overlay
 type CachedMetadataOverlay = plexmeta.Cached
 type MetadataPerson = plexmeta.Person

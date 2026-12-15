@@ -114,7 +114,7 @@ func (b *lexiconBuilder) build() *searchLexicon {
 		if s := topSurfaces(k, e.surfaces); len(s) > 0 {
 			lx.surface[uint32(i)] = s
 		}
-		forEachGram(k, func(g uint64) { gramCount[g]++ })
+		forEachIndexedGram(k, func(g uint64) { gramCount[g]++ })
 	}
 	lx.offs[len(keys)] = uint32(sb.Len())
 	lx.blob = sb.String()
@@ -132,7 +132,7 @@ func (b *lexiconBuilder) build() *searchLexicon {
 	}
 	lx.posts = make([]uint32, lx.gramAt[len(lx.gramKeys)])
 	for i, k := range keys {
-		forEachGram(k, func(g uint64) {
+		forEachIndexedGram(k, func(g uint64) {
 			j, _ := slices.BinarySearch(lx.gramKeys, g)
 			lx.posts[fill[j]] = uint32(i)
 			fill[j]++
@@ -311,6 +311,30 @@ func forEachGram(key string, fn func(uint64)) {
 	for i := 0; i+3 <= len(r); i++ {
 		fn(uint64(r[i])<<42 | uint64(r[i+1])<<21 | uint64(r[i+2]))
 	}
+}
+
+// Index one- and two-character substrings in scripts that commonly write
+// words without spaces. The high bit keeps these postings out of typo lookup.
+func forEachIndexedGram(key string, fn func(uint64)) {
+	forEachGram(key, fn)
+	var previous rune
+	for _, r := range key {
+		if isUnspacedSearchRune(r) {
+			fn(shortSubstringGram(r, 0))
+			if isUnspacedSearchRune(previous) {
+				fn(shortSubstringGram(previous, r))
+			}
+		}
+		previous = r
+	}
+}
+
+func isUnspacedSearchRune(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Thai)
+}
+
+func shortSubstringGram(first, second rune) uint64 {
+	return 1<<63 | uint64(first)<<21 | uint64(second)
 }
 
 // foldedWord is one word of a title or query: its fold and how it is

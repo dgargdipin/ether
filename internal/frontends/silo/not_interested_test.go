@@ -30,7 +30,7 @@ func TestNotInterestedListsAuthorizedEntriesAndRealTimestamp(t *testing.T) {
 		},
 		NotInterestedItemFunc: func(_ context.Context, viewer *frontend.Viewer, _ frontend.Device, item frontend.RatingKey) (frontend.NotInterestedEntry, error) {
 			if viewer != v || item != key {
-				return frontend.NotInterestedEntry{}, errors.New("hidden")
+				return frontend.NotInterestedEntry{}, frontend.ErrNotFound
 			}
 			return entry, nil
 		},

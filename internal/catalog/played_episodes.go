@@ -4,7 +4,25 @@ import (
 	"context"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+// LIMIT keeps PostgreSQL's lookups correlated with the viewer's rows.
+// PostgreSQL can reorder ordinary joins and walk the catalogue first.
+func postgresEpisodeKeyJoins(keyExpr string) string {
+	return ` CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE key=` + keyExpr + ` LIMIT 1) e
+		CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE key=e.show_key LIMIT 1) t`
+}
+
+func (c *Catalog) playedEpisodesFrom() string {
+	if store.DialectOf(c.db) == store.Postgres {
+		return ` FROM state_watch w` + postgresEpisodeKeyJoins("w.rating_key") + `
+		WHERE w.user_id=? AND w.view_count>0 AND `
+	}
+	// Keep the viewer's watch rows as SQLite's outer loop.
+	return ` FROM state_watch w CROSS JOIN catalog_titles e INNER JOIN catalog_titles t ON t.key=e.show_key
+		WHERE w.user_id=? AND w.view_count>0 AND e.key=w.rating_key AND `
+}
 
 // PlayedEpisodesByLastViewed pages a viewer's played episodes, most recently
 // played first (or least recently first), whose series and episode pass the
@@ -22,16 +40,15 @@ func (c *Catalog) PlayedEpisodesByLastViewed(ctx context.Context, show core.Filt
 	if err != nil {
 		return nil, err
 	}
-	dir := "ASC"
+	order := "CASE WHEN w.last_viewed_at>0 THEN 0 ELSE 1 END, w.last_viewed_at ASC"
 	if desc {
-		dir = "DESC"
+		order = "w.last_viewed_at DESC"
 	}
-	q := `SELECT ` + prefixedCols("e") + ` FROM state_watch w CROSS JOIN catalog_titles e JOIN catalog_titles t ON t.key=e.show_key
-		WHERE w.user_id=? AND w.view_count>0 AND e.key=w.rating_key AND ` + where + `
-		ORDER BY w.last_viewed_at ` + dir + `, e.key ASC LIMIT ? OFFSET ?`
+	q := `SELECT ` + prefixedCols("e") + `, w.last_viewed_at` + c.playedEpisodesFrom() + where + `
+		ORDER BY ` + order + `, e.key ASC LIMIT ? OFFSET ?`
 	a := append([]any{userID}, args...)
 	a = append(a, limit, max(offset, 0))
-	return c.queryPagedTitles(ctx, q, a...)
+	return c.queryHistoryTitles(ctx, true, q, a...)
 }
 
 // CountPlayedEpisodes counts the viewer's played episodes matching the
@@ -47,8 +64,12 @@ func (c *Catalog) CountPlayedEpisodes(ctx context.Context, show core.Filter, use
 	}
 	var total int
 	a := append([]any{userID}, args...)
-	err = c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM state_watch w CROSS JOIN catalog_titles e JOIN catalog_titles t ON t.key=e.show_key
-		WHERE w.user_id=? AND w.view_count>0 AND e.key=w.rating_key AND `+where, a...).Scan(&total)
+	conn, err := store.ReadConn(ctx, c.metadataReader(ctx))
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	err = conn.QueryRowContext(ctx, `SELECT COUNT(*)`+c.playedEpisodesFrom()+where, a...).Scan(&total)
 	return total, err
 }
 

@@ -1,9 +1,15 @@
 // Mock Recommendations API (/ether/api/pages…) for `vite --mode mock` and the
 // web tests. A small engine: pages of rows over the generated catalogue,
 // Viewer-specific arrangement, one-row-per-library fan-out (≤6),
-// audience, devices, schedules, viewer variants and a kid viewer with an age
+// audience, schedules, viewer variants and a kid viewer with an age
 // limit, so every designer screen renders without a server.
-import { normalizePins, pinRowsInListOrder } from "../lib/pages";
+import {
+  defaultSeasonal,
+  holidays,
+  normalizePins,
+  pinRowsInListOrder,
+  SEASONAL,
+} from "../lib/pages";
 import { t } from "../i18n";
 import type { CollectionSpec, TitleCard } from "../lib/contract";
 import type {
@@ -26,8 +32,12 @@ interface Deps {
   card: (t: FakeTitle) => TitleCard;
   libraries: () => PageLibrary[];
   viewers: () => { id: number; title: string }[];
-  collections: () => Pick<CollectionSpec, "id" | "name" | "mediaType" | "builtIn" | "sources">[];
+  collections: () => Pick<
+    CollectionSpec,
+    "id" | "name" | "mediaType" | "contentScope" | "builtIn" | "sources"
+  >[];
   collectionMembers: (index: number) => FakeTitle[];
+  matchesCollectionScope: (title: FakeTitle, scope: string) => boolean;
 }
 
 type Json = { status: number; body: unknown };
@@ -58,13 +68,40 @@ const CHOICE = (key: string, label: string, choices: [string, string][], def?: s
 
 function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[] {
   const watch = ["charts"];
+  const genres = [
+    "action",
+    "animation",
+    "anime",
+    "Comedy",
+    "crime",
+    "documentary",
+    "drama",
+    "family",
+    "fantasy",
+    "horror",
+    "mystery",
+    "romance",
+    "science fiction",
+    "sci-fi",
+    "thriller",
+    "western",
+  ];
+  const episodes = ["Episode", "New episodes", "Follow"];
   return [
     {
-      kind: "featured-banner",
-      title: "Featured banner",
-      description: "Featured titles above the rows on Vela Home.",
-      group: "foryou",
+      kind: SEASONAL,
+      title: t("Seasonal"),
+      description: t("Movies and shows for the current holiday."),
+      group: "collections",
       homeOnly: true,
+      personal: false,
+      look: {},
+    },
+    {
+      kind: "picked-by-ether",
+      title: "Picked by Ether",
+      description: "Ether chooses a row here for each viewer",
+      group: "picked-by-ether",
       personal: true,
       look: {},
     },
@@ -81,6 +118,7 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
     },
     {
       kind: "up-next",
+      keywords: episodes,
       title: "Up Next",
       description: "The next episode of shows they're watching",
       group: "keep",
@@ -101,8 +139,9 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
     },
     {
       kind: "trending",
+      keywords: genres,
       title: "Trending",
-      description: "What's trending on TMDB today or this week",
+      description: t("Titles trending on TMDB today or this week."),
       group: "trending",
       personal: false,
       needs: watch,
@@ -116,7 +155,25 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
       look: {},
     },
     {
+      kind: "acclaimed-unseen",
+      title: "Acclaimed & Unseen",
+      description: "Highly rated films each viewer hasn't seen, ordered by their taste.",
+      group: "top",
+      personal: true,
+      look: {},
+    },
+    {
+      kind: "genre-showcase",
+      keywords: genres,
+      title: "Acclaimed in a Genre",
+      description: "Well-rated, popular titles grouped by genre, with a fresh selection each day.",
+      group: "top",
+      personal: false,
+      look: {},
+    },
+    {
       kind: "popular",
+      keywords: genres,
       title: "Popular",
       description: "TMDB's most popular right now",
       group: "trending",
@@ -161,9 +218,23 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
       look: {},
     },
     {
+      kind: "new-releases",
+      title: t("New & Noteworthy"),
+      description: t(
+        "The newest movies and shows by release date, when enough recent titles match your filters.",
+      ),
+      keywords: genres,
+      group: "new",
+      personal: false,
+      needs: ["released"],
+      look: {},
+    },
+    {
       kind: "recently-added",
       title: "Recently added",
-      description: "Newest additions to a library",
+      description: t(
+        "For catalog titles, movies use their release date. Shows use the latest aired episode’s date, or the show’s first air date if no episode date is known.",
+      ),
       group: "new",
       personal: false,
       needs: ["added"],
@@ -171,9 +242,22 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
       look: {},
     },
     {
+      kind: "new-seasons",
+      title: t("New Seasons of Your Shows"),
+      description: t(
+        "Shows you’re caught up on that have a recent season you haven’t started, if there are any.",
+      ),
+      keywords: episodes,
+      group: "new",
+      personal: true,
+      needs: ["episodes", "taste"],
+      look: {},
+    },
+    {
       kind: "airing-today",
+      keywords: episodes,
       title: "Airing today",
-      description: "Shows with an episode out today",
+      description: t("Shows with an episode airing today or this week."),
       group: "new",
       personal: false,
       needs: ["episodes"],
@@ -181,6 +265,7 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
     },
     {
       kind: "upcoming",
+      keywords: genres,
       title: "Upcoming",
       description: "Coming soon, weeks or months ahead",
       group: "new",
@@ -230,6 +315,24 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
       look: { numbered: true },
     },
     {
+      kind: "something-different",
+      title: t("Something Different"),
+      description: t("Well-rated titles outside the viewer’s usual genres."),
+      group: "foryou",
+      personal: true,
+      needs: ["taste"],
+      look: {},
+    },
+    {
+      kind: "fans-also-loved",
+      title: t("Fans of What You Watch Also Loved"),
+      description: t("Titles popular with people who enjoyed the same titles as this viewer."),
+      group: "foryou",
+      personal: true,
+      needs: ["taste"],
+      look: {},
+    },
+    {
       kind: "hidden-gems",
       title: "Hidden gems",
       description: "Little-known titles that fit their taste",
@@ -240,6 +343,7 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
     },
     {
       kind: "top-rated",
+      keywords: genres,
       title: "Top rated",
       description: "TMDB's top rated, optionally in one genre",
       group: "top",
@@ -308,6 +412,7 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
     },
     {
       kind: "by-genre",
+      keywords: genres,
       title: "By genre",
       description: "Ether picks a genre per viewer, or pin one (Anime, Horror…)",
       group: "browse",
@@ -331,7 +436,7 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
     {
       kind: "collection",
       title: "Collection",
-      description: "One of your collections",
+      description: t("A collection on this server."),
       group: "collections",
       personal: false,
       needs: ["catalogue"],
@@ -341,6 +446,7 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
     },
     {
       kind: "newly-available-episodes",
+      keywords: episodes,
       title: t("Newly available episodes"),
       description: t(
         "Episodes that became playable on this server in the time you choose, newest first, if any are still available.",
@@ -455,6 +561,85 @@ function capsOf(l: PageLibrary): string[] {
   return l.mediaType === "show" ? [...base, "episodes"] : [...base, "movies"];
 }
 
+function seasonalNames(): Record<string, string> {
+  return {
+    christmas: t("Christmas Movies"),
+    "new-year": t("New Year's Eve"),
+    halloween: t("Halloween"),
+    valentines: t("Valentine's Day"),
+    easter: t("Easter"),
+    "thanksgiving-us": t("Thanksgiving"),
+    "thanksgiving-ca": t("Thanksgiving"),
+  };
+}
+
+function seasonalOptions() {
+  const names = seasonalNames();
+  return holidays().map(({ id }) => ({
+    id,
+    hasDefault: id in names,
+    enabledByDefault: id in names && id !== "thanksgiving-ca",
+  }));
+}
+
+function mockHolidayWindow(id: string, year: number): [Date, Date] | undefined {
+  switch (id) {
+    case "christmas":
+      return [new Date(year, 11, 1), new Date(year, 11, 26)];
+    case "new-year":
+      return [new Date(year, 11, 26), new Date(year + 1, 0, 1)];
+    case "halloween":
+      return [new Date(year, 9, 1), new Date(year, 9, 31)];
+    case "valentines":
+      return [new Date(year, 1, 7), new Date(year, 1, 14)];
+    case "thanksgiving-us": {
+      const day = 22 + ((4 - new Date(year, 10, 22).getDay() + 7) % 7);
+      return [new Date(year, 10, day - 7), new Date(year, 10, day + 3)];
+    }
+    case "thanksgiving-ca": {
+      const day = 8 + ((1 - new Date(year, 9, 8).getDay() + 7) % 7);
+      return [new Date(year, 9, day - 6), new Date(year, 9, day)];
+    }
+    case "easter": {
+      // Fixtures for the mock calendar around the seed date.
+      const easter: Record<number, [number, number]> = {
+        2025: [3, 20],
+        2026: [3, 5],
+        2027: [2, 28],
+        2028: [3, 16],
+      };
+      const date = easter[year];
+      if (date) return [new Date(year, date[0], date[1] - 7), new Date(year, date[0], date[1] + 1)];
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function mockSeasonal(source: PageRow["source"], at: Date) {
+  const config: NonNullable<PageRow["source"]["seasonal"]> =
+    source.seasonal ?? defaultSeasonal(seasonalOptions());
+  const day = new Date(at.getFullYear(), at.getMonth(), at.getDate());
+  let latest = -Infinity;
+  let selected: (typeof config.holidays)[number] | undefined;
+  for (const holiday of config.holidays) {
+    if (!holiday.enabled) continue;
+    for (let year = at.getFullYear() - 2; year <= at.getFullYear() + 1; year++) {
+      const window = mockHolidayWindow(holiday.id, year);
+      if (!window) continue;
+      const [from, to] = window;
+      from.setDate(from.getDate() - (holiday.daysBefore ?? 0));
+      to.setDate(to.getDate() + (holiday.daysAfter ?? 0));
+      if (from <= day && day <= to && from.getTime() > latest) {
+        selected = holiday;
+        latest = from.getTime();
+      }
+    }
+  }
+  return selected;
+}
+
 function scheduleAllows(s: Schedule | null | undefined, at: Date): boolean {
   if (!s) return true;
   const day = at.getDay();
@@ -527,16 +712,15 @@ export function createPagesMock(deps: Deps) {
       const col = deps.collections()[0];
       return {
         key,
-        length: { rows: 9 },
+        listOrder: true,
         rows: [
-          row("featured-banner", { look: { style: "wide" } }),
-          row("live-now"),
           row("continue", {
             placement: { mode: "pinned", position: 1, audience: { mode: "everyone" } },
           }),
           row("surface:sports:tonight", {
             placement: { mode: "pinned", position: 2, audience: { mode: "everyone" } },
           }),
+          row("picked-by-ether"),
           row("trending", {
             source: { kind: "trending", params: { window: "week" } },
             scope: { libraries: [1, 2], perLibrary: true },
@@ -548,9 +732,8 @@ export function createPagesMock(deps: Deps) {
             scope: { libraries: [1, 2], perLibrary: true },
             placement: { mode: "auto", audience: { mode: "everyone" } },
           }),
-          row("because-you-watched", {
-            placement: { mode: "auto", audience: { mode: "everyone" } },
-          }),
+          row("picked-by-ether"),
+          row("live-now"),
           ...(col
             ? [
                 row("collection", {
@@ -591,7 +774,6 @@ export function createPagesMock(deps: Deps) {
     if (lib && (lib.experience === "listen" || lib.plugin)) {
       return {
         key,
-        length: {},
         rows: [
           row("continue", { look: { style: lib.experience === "listen" ? "tiles" : "" } }),
           row("shelf", { source: { kind: "shelf", params: { shelf: "new" } } }),
@@ -610,7 +792,6 @@ export function createPagesMock(deps: Deps) {
     }
     return {
       key,
-      length: { rows: 8 },
       rows: [
         ...(lib?.mediaType === "show"
           ? [
@@ -640,7 +821,17 @@ export function createPagesMock(deps: Deps) {
   function current(key: string): { page: RowPage; saved: boolean } {
     const s = saved.get(key);
     if (s) return { page: structuredClone(s), saved: true };
-    if (!seededCache.has(key)) seededCache.set(key, normalizePins(seeded(key)));
+    if (!seededCache.has(key)) {
+      const page = seeded(key);
+      seededCache.set(key, {
+        ...page,
+        listOrder: true,
+        rows: page.rows.map((row) => ({
+          ...row,
+          placement: { ...row.placement, mode: "auto", position: undefined },
+        })),
+      });
+    }
     return { page: structuredClone(seededCache.get(key)!), saved: false };
   }
 
@@ -657,17 +848,28 @@ export function createPagesMock(deps: Deps) {
         .map((v) => ({
           id: v.viewer,
           name: names.get(v.viewer) ?? "",
-          changes: v.rows.length + (v.length ? 1 : 0),
+          changes: v.rows.length,
         }))
         .filter((v) => v.changes > 0)
         .sort((a, b) => b.changes - a.changes),
-      defaultLength: key === "home" ? 10 : 8,
     };
   }
 
   function sourcesFor(key: string): SourcesDoc {
     const lib = libOf(key);
     const pageLibs = lib ? [lib] : libs();
+    const scopedDescriptions: Record<string, Record<string, string>> = {
+      "new-releases": {
+        movie: t(
+          "The newest movies by release date, when enough recent titles match your filters.",
+        ),
+        show: t("The newest shows by release date, when enough recent titles match your filters."),
+      },
+      "made-in-a-country": {
+        movie: t("Movies from the country or region you choose."),
+        show: t("Shows from the country or region you choose."),
+      },
+    };
     const { page } = current(key);
     const used = new Map<string, number>();
     for (const r of page.rows) used.set(r.source.kind, (used.get(r.source.kind) ?? 0) + 1);
@@ -685,7 +887,7 @@ export function createPagesMock(deps: Deps) {
       const available =
         !missingMetadata && (s.homeOnly ? !lib : (s.needs ?? []).length === 0 || fits.length > 0);
       const refs =
-        s.kind === "collection"
+        s.kind === "collection" || s.kind === SEASONAL
           ? deps.collections().map((c, i) => ({ value: String(c.id ?? i + 1), label: c.name }))
           : s.kind === "collection-cards"
             ? deps
@@ -707,6 +909,11 @@ export function createPagesMock(deps: Deps) {
         );
       return {
         ...s,
+        split:
+          !["continue", "up-next", "picked-by-ether", "collection-cards", "live-now"].includes(
+            s.kind,
+          ) && !s.kind.startsWith("surface:"),
+        description: scopedDescriptions[s.kind]?.[lib?.mediaType ?? ""] ?? s.description,
         collectionId: builtIn?.id,
         available,
         unavailable: missingMetadata
@@ -721,12 +928,15 @@ export function createPagesMock(deps: Deps) {
     });
     return {
       sources,
+      seasonalOptions: key === "home" ? seasonalOptions() : undefined,
       libraries: pageLibs.map((l) => ({ ...l, caps: capsOf(l) })),
       collections: deps.collections().map((c, i) => ({
         id: String(c.id ?? i + 1),
         name: c.name,
         count: 24,
         mediaType: c.mediaType ?? "movie",
+        contentScope:
+          c.contentScope ?? (c.mediaType === "mixed" ? ["movie", "show"] : [c.mediaType]),
       })),
     };
   }
@@ -765,6 +975,13 @@ export function createPagesMock(deps: Deps) {
     source?: PageRow["source"],
   ): TitleCard[] {
     const pool = deps.catalog.filter((t) => {
+      if (source?.kind === "acclaimed-unseen" && (t.type !== "movie" || (t.rating ?? 0) < 7.3))
+        return false;
+      if (
+        source?.kind === "genre-showcase" &&
+        ((t.rating ?? 0) < 7 || !t.genres?.includes("Drama"))
+      )
+        return false;
       if (source?.kind === "made-in-a-country" && t.country !== (source.params?.country || "US"))
         return false;
       if (
@@ -777,7 +994,21 @@ export function createPagesMock(deps: Deps) {
     });
     const start = hash(seed) % Math.max(1, pool.length - n);
     return pool.slice(start, start + n).map((t) => {
-      const c = deps.card(t);
+      const card = deps.card(t);
+      const episode = source?.kind === "newly-available-episodes";
+      const episodeTitle = "Second Chances";
+      const c: TitleCard = episode
+        ? {
+            ...card,
+            key: `${card.key}-s1e2`,
+            type: "episode",
+            title: episodeTitle,
+            showTitle: card.title,
+            season: 1,
+            episode: 2,
+            backdrop: backdropFor(`${card.key}-s1e2`, episodeTitle),
+          }
+        : card;
       return kid ? { ...c, contentRating: ["G", "PG", "TV-Y7", "TV-PG"][hash(c.key) % 4] } : c;
     });
   }
@@ -803,19 +1034,14 @@ export function createPagesMock(deps: Deps) {
 
   function preview(
     key: string,
-    body: { page?: RowPage; viewer?: number; device?: string; at?: string; count?: number },
+    body: { page?: RowPage; viewer?: number; at?: string; count?: number },
   ): PagePreview {
     const perRow = body.count ?? 12;
     const page = body.page ?? current(key).page;
     const at = body.at ? new Date(body.at) : new Date();
-    const device = body.device ?? "tv";
     const viewer = body.viewer ?? 0;
     const kid = viewer === KID;
     const variant = page.variants?.find((v) => v.viewer === viewer);
-    const length =
-      (variant?.length ?? page.length).byDevice?.[device as "tv"] ??
-      (variant?.length ?? page.length).rows ??
-      (key === "home" ? 10 : 8);
     const pageLib = libOf(key);
     const names = new Map(deps.viewers().map((v) => [v.id, v.title]));
     const ghosts: PreviewRow[] = [];
@@ -823,6 +1049,17 @@ export function createPagesMock(deps: Deps) {
     const fixedSlots = new Set<number>();
     const auto: PreviewRow[][] = [];
     const banners: PreviewRow[] = [];
+    const ordered: PreviewRow[] = [];
+    const suggestions = ["hidden-gems", "popular", "recently-added", "because-you-watched"].filter(
+      (kind) =>
+        !page.rows.some((row) => row.source.kind === kind) &&
+        !page.excludedPicks?.some(
+          (pick) => pick.hub === `${key}.${kind}` && (!pick.viewer || pick.viewer === viewer),
+        ) &&
+        !variant?.rows.some(
+          (row) => row.hub === `${key}.${kind}` && row.placement?.mode === "hide",
+        ),
+    );
     for (const base of page.rows) {
       const o = variant?.rows.find((x) => x.row === base.id);
       const r: PageRow = {
@@ -831,7 +1068,8 @@ export function createPagesMock(deps: Deps) {
         placement: o?.placement ?? base.placement,
       };
       const pl = r.placement;
-      const info = sourceInfo(r.source.kind);
+      const slot = r.source.kind === "picked-by-ether";
+      let info = sourceInfo(r.source.kind);
       if (pl.mode === "pinned") fixedSlots.add(pl.position ?? 1);
       if (pl.mode === "hide" && base.placement.mode === "pinned") {
         fixedSlots.add(base.placement.position ?? 1);
@@ -858,11 +1096,7 @@ export function createPagesMock(deps: Deps) {
           items: [],
         });
       };
-      if (
-        (variant?.onlyFixed ?? page.onlyFixed) &&
-        pl.mode === "auto" &&
-        r.source.kind !== "featured-banner"
-      ) {
+      if ((variant?.onlyFixed ?? page.onlyFixed) && (page.listOrder ? slot : pl.mode === "auto")) {
         ghost("Only fixed rows are shown");
         continue;
       }
@@ -884,9 +1118,16 @@ export function createPagesMock(deps: Deps) {
         ghost(`Not for ${names.get(viewer) ?? "this viewer"}`);
         continue;
       }
-      if (pl.devices?.length && !pl.devices.includes(device as never)) {
-        ghost("Not on this device");
-        continue;
+      if (slot) {
+        const pick = suggestions.shift();
+        if (!pick) {
+          ghost("Ether chooses a row here for each viewer", {
+            emptyReason: "no-titles",
+          });
+          continue;
+        }
+        r.source = { kind: pick };
+        info = sourceInfo(pick);
       }
       const surface = r.source.kind.startsWith("surface:");
       if (surface && viewer === 2) {
@@ -906,6 +1147,17 @@ export function createPagesMock(deps: Deps) {
         ghost(`Nothing within ${names.get(viewer)}'s ${KID_LIMIT} limit`);
         continue;
       }
+      const seasonal = r.source.kind === SEASONAL ? mockSeasonal(r.source, at) : undefined;
+      const seasonalCollection = seasonal?.collectionId
+        ? deps.collections().findIndex((c, i) => String(c.id ?? i + 1) === seasonal.collectionId)
+        : -1;
+      const seasonalTitle = seasonal?.collectionId
+        ? deps.collections()[seasonalCollection]?.name
+        : seasonalNames()[seasonal?.id ?? ""];
+      if (r.source.kind === SEASONAL && !seasonalTitle) {
+        ghost(t("No holiday is active"));
+        continue;
+      }
       if (!scheduleAllows(pl.when, at)) {
         const when = pl.when ? nextAllowed(pl.when, at) : undefined;
         ghost(
@@ -914,7 +1166,14 @@ export function createPagesMock(deps: Deps) {
         );
         continue;
       }
-      if (viewer === 0 && info?.personal && !surface) {
+      if (
+        viewer === 0 &&
+        !slot &&
+        !r.pickedHub &&
+        info?.personal &&
+        !surface &&
+        r.source.kind !== "acclaimed-unseen"
+      ) {
         ghost("", { emptyReason: "personal" });
         continue;
       }
@@ -938,13 +1197,13 @@ export function createPagesMock(deps: Deps) {
       const built: PreviewRow[] = fan.map((l) => {
         const libName = l?.name;
         return {
-          hubId: l ? `${r.id}@${l.id}` : r.id,
+          hubId: r.pickedHub ?? (slot ? `${key}.${r.source.kind}` : l ? `${r.id}@${l.id}` : r.id),
           rowId: r.id,
           library: l?.id,
           mode: pl.mode as never,
           why: "",
           note:
-            !info?.personal && !r.look.keepWhole && ghosts.length > 1
+            !info?.personal && r.look.skipRepeats && ghosts.length > 1
               ? "2 skipped (shown above)"
               : undefined,
           look: r.look,
@@ -963,7 +1222,10 @@ export function createPagesMock(deps: Deps) {
             numbered: r.look.numbered ?? info?.look.numbered ?? undefined,
             surface: surface ? { plugin: "Sports", surface: "sports.tonight" } : undefined,
           },
-          title: titleFor(r, libName, key),
+          title:
+            seasonalTitle && !r.name
+              ? [seasonalTitle, libName].filter(Boolean).join(" ")
+              : titleFor(r, libName, key),
           kind: r.source.kind,
           items: surface
             ? []
@@ -979,16 +1241,20 @@ export function createPagesMock(deps: Deps) {
                 )
               : r.source.kind === "collection-cards"
                 ? collectionCards(r, perRow)
-                : items(
-                    `${r.id}${r.source.kind}${JSON.stringify(r.source.params)}${l?.id ?? ""}`,
-                    l ?? pageLib,
-                    kid,
-                    r.source.kind === "up-next" ? Math.min(3, perRow) : perRow,
-                    r.source,
-                  ),
+                : seasonalCollection >= 0
+                  ? deps.collectionMembers(seasonalCollection).slice(0, perRow).map(deps.card)
+                  : items(
+                      `${r.id}${r.source.kind}${JSON.stringify(r.source.params)}${l?.id ?? ""}`,
+                      l ?? pageLib,
+                      kid,
+                      r.source.kind === "up-next" ? Math.min(3, perRow) : perRow,
+                      r.source,
+                    ),
         };
       });
-      if (r.source.kind === "featured-banner") {
+      if (page.listOrder) {
+        ordered.push(...built);
+      } else if (r.source.kind === "featured-banner") {
         banners.push(...built);
       } else if (pl.mode === "pinned") {
         built.forEach(
@@ -1001,19 +1267,7 @@ export function createPagesMock(deps: Deps) {
         auto.push(built);
       }
     }
-    let room = Math.max(
-      0,
-      length - pinned.flatMap((p) => p.rows).filter((r) => !r.present.surface).length,
-    );
-    const rows: PreviewRow[] = [];
-    const overflow: PreviewRow[] = [];
-    for (const row of auto.flat()) {
-      if (!row.present.surface && room-- <= 0) {
-        row.pageFull = true;
-        row.hiddenReason = "May not show: the page is full";
-        overflow.push(row);
-      } else rows.push(row);
-    }
+    const rows = auto.flat();
     pinned.sort((a, b) => a.pos - b.pos);
     const filledSlots = new Set(pinned.map(({ pos }) => pos));
     for (const pin of pinned) {
@@ -1021,7 +1275,8 @@ export function createPagesMock(deps: Deps) {
       rows.splice(pin.pos - gaps - 1, 0, ...pin.rows);
     }
     rows.unshift(...banners);
-    rows.push(...ghosts, ...overflow);
+    if (page.listOrder) rows.push(...ordered);
+    rows.push(...ghosts);
     // Collection copies in the mock stand in for identical title lists.
     const collectionRows = new Map(
       page.rows.map((row) => [
@@ -1032,12 +1287,12 @@ export function createPagesMock(deps: Deps) {
     );
     const seenCollections = new Map<string, PreviewRow>();
     for (const row of rows) {
-      if (!row.rowId || row.ghost || row.pageFull || !row.items?.length) continue;
+      if (!row.rowId || row.ghost || !row.items?.length) continue;
       const collection = collectionRows.get(row.rowId);
       if (!collection) continue;
       const key = JSON.stringify([collection, row.library]);
       const duplicateOf = seenCollections.get(key);
-      if (duplicateOf && !row.look.keepWhole) {
+      if (duplicateOf && row.look.skipRepeats) {
         row.skippedTitles = duplicateOf.items?.map((item) => ({
           ratingKey: item.key,
           title: item.title,
@@ -1051,12 +1306,12 @@ export function createPagesMock(deps: Deps) {
       } else if (!duplicateOf) seenCollections.set(key, row);
     }
     const counted = rows.filter(
-      (r) => !r.ghost && !r.pageFull && !r.present.surface && r.kind !== "featured-banner",
+      (r) => !r.ghost && !r.present.surface && r.kind !== "featured-banner",
     );
     for (const banner of banners) {
       const featured =
         banner.look?.bannerSource === "first-row"
-          ? rows.find((row) => !row.ghost && !row.pageFull && row.kind !== "featured-banner")
+          ? rows.find((row) => !row.ghost && row.kind !== "featured-banner")
           : counted.find((row) => row.kind === "trending" && row.items?.length);
       if (!featured?.items?.length) continue;
       banner.bannerSource = featured.title;
@@ -1066,7 +1321,6 @@ export function createPagesMock(deps: Deps) {
     return {
       summary: {
         rows: counted.length,
-        length,
         pinned: counted.filter((r) => r.mode === "pinned").length,
         auto: counted.filter((r) => !r.mode || r.mode === "auto").length,
         appOnly: rows.filter((r) => !r.ghost && (r.present.surface || r.kind === "featured-banner"))
@@ -1189,11 +1443,11 @@ export function createPagesMock(deps: Deps) {
     }
     if (sub === "sources" && method === "GET") return ok(sourcesFor(key));
     if (sub === "template" && method === "GET") {
-      // The page's default rows: Continue Watching pinned first, the rest Auto.
+      // The same list order is used for the default page and its preview.
       const everyone = { mode: "everyone" as const };
       const tpl: RowPage = {
         key,
-        length: {},
+        listOrder: true,
         revision: 0,
         rows: [
           {
@@ -1201,19 +1455,18 @@ export function createPagesMock(deps: Deps) {
             source: { kind: "continue", params: {} },
             scope: {},
             look: {},
-            placement: { mode: "pinned", position: 1, audience: everyone },
+            placement: { mode: "auto", audience: everyone },
           },
           {
             id: "rtpltrnd1",
-            source: { kind: "trending", params: { window: "day" } },
-            name: "Trending Now",
+            source: { kind: "picked-by-ether" },
             scope: {},
             look: {},
             placement: { mode: "auto", audience: everyone },
           },
           {
             id: "rtplgems1",
-            source: { kind: "hidden-gems", params: {} },
+            source: { kind: "picked-by-ether" },
             scope: {},
             look: {},
             placement: { mode: "auto", audience: everyone },
@@ -1236,7 +1489,6 @@ export function createPagesMock(deps: Deps) {
         page?: RowPage;
         collectionPage?: boolean;
         viewer?: number;
-        device?: string;
         at?: string;
         count?: number;
       };
@@ -1260,7 +1512,6 @@ export function createPagesMock(deps: Deps) {
       const p = preview(key, {
         page,
         viewer: b.viewer,
-        device: b.device,
         at: b.at,
         count: b.count,
       });
@@ -1287,7 +1538,7 @@ export function createPagesMock(deps: Deps) {
               date === "added" ? title.addedAt : title.released;
             let titles = members.filter(
               (title) =>
-                (media === "all" || title.type === media) &&
+                deps.matchesCollectionScope(title, media) &&
                 (b.viewer !== KID ||
                   title.contentRating === "G" ||
                   title.contentRating === "PG" ||
@@ -1308,7 +1559,11 @@ export function createPagesMock(deps: Deps) {
               case "collection-rated":
                 title = "Top rated";
                 titles = titles
-                  .filter((item) => (item.rating ?? 0) >= Number(rating))
+                  .filter(
+                    (item) =>
+                      (item.rating ?? 0) >= Number(rating) &&
+                      item.votes >= Number(source.params?.votes ?? 0),
+                  )
                   .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
                 break;
               case "collection-genre":
@@ -1344,27 +1599,53 @@ export function createPagesMock(deps: Deps) {
       const page = (body as { page?: RowPage }).page;
       return ok({
         viewers: deps.viewers().length,
-        withChanges: (page?.variants ?? []).filter((v) => v.rows.length || v.length).length,
+        withChanges: (page?.variants ?? []).filter(
+          (v) => v.rows.length || v.onlyFixed !== undefined,
+        ).length,
       });
     }
     return fail(404, "not_found", "no such API endpoint");
   }
 
   function collectionUsage(id: string) {
+    const collection = deps.collections().find((c) => c.id === id);
     return pageKeys().flatMap((key) =>
       current(key)
         .page.rows.filter(
-          (row) => row.source.kind === "collection" && row.source.params?.collection === id,
+          ({ source }) =>
+            source.collectionId === id ||
+            (source.kind === "collection" && source.params?.collection === id) ||
+            (!source.collectionId &&
+              collection?.builtIn &&
+              collection.sources?.[0]?.kind === `ether-row:${source.kind}`),
         )
         .map((row) => ({
           page: key,
           pageName: pageName(key),
           rowId: row.id,
-          rowName: row.name || deps.collections().find((c) => c.id === id)?.name || "",
+          rowName: row.name || collection?.name || "",
           placement: row.placement.mode,
           position: row.placement.position,
         })),
     );
+  }
+
+  function collectionPickedOn(id: string) {
+    if (id !== "ether-row-top-rated") return [];
+    return pageKeys()
+      .filter((key) => {
+        const { page } = current(key);
+        return (
+          page.listOrder &&
+          !page.onlyFixed &&
+          !libOf(key)?.plugin &&
+          page.rows.some(
+            (row) => row.source.kind === "picked-by-ether" && row.placement.mode !== "hide",
+          ) &&
+          !page.rows.some((row) => row.source.kind === "top-rated")
+        );
+      })
+      .map(pageName);
   }
 
   function removeCollectionRows(id: string) {
@@ -1381,7 +1662,7 @@ export function createPagesMock(deps: Deps) {
     }
   }
 
-  return { handle, preview, saved, collectionUsage, removeCollectionRows };
+  return { handle, preview, saved, collectionUsage, collectionPickedOn, removeCollectionRows };
 }
 
 export type PagesMock = ReturnType<typeof createPagesMock>;

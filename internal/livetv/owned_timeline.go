@@ -30,23 +30,29 @@ import (
 // quarter target duration after a segment is due, publishes pre-encoded
 // slate instead.
 type ownedTimeline struct {
-	label   string
-	log     *slog.Logger
-	now     func() time.Time
-	reserve time.Duration // media held back behind the source's edge
-	slates  func(slateProfile) *slateClip
-	// stalled, when set, reports that the producer's input has stopped
-	// (provider health): the next segment cannot arrive, so slate goes out
-	// when that segment is due instead of after the deadline's grace.
-	// stalled and producing are called with mu held: they must only read
-	// state (atomics), never block on the producer or its input.
-	stalled func() bool
-	// producing, when set, reports a producer whose input is flowing and
-	// that is cutting on schedule: a late segment from it is jitter, so it
-	// gets the in-flight allowance before slate.
-	producing func() bool
+	hasA53Captions bool // caption packets observed in the actual HLS output
+	label          string
+	log            *slog.Logger
+	now            func() time.Time
+	reserve        time.Duration // media held back behind the source's edge
+	slates         func(slateProfile) *slateClip
+	// These callbacks read snapshots without waiting on the producer.
+	inputHealth func() (UpstreamHealth, bool)
+	producing   func() bool
+	// An encoded native relay can stop cutting media while transport
+	// packets keep arriving. Protect the player's playlist reload deadline.
+	guardOutputDeadline bool
+	// Relay recovery must finish within a tune budget after media runs out.
+	stopRecovery   context.CancelFunc
+	recoverySince  time.Time
+	recoveryFailed *TuneError // retained after the producer shuts down
+
+	passthroughOutputDeadline bool
 
 	mu                 sync.Mutex
+	changingProducer   bool
+	copyOutputDeadline bool
+	holdCopyCut        bool          // pace holds while an exact fMP4 copy cut is carried into the encoder
 	target             time.Duration // fixed at the first publication
 	windowSpan         time.Duration
 	dvrWindow          time.Duration
@@ -84,27 +90,29 @@ type ownedTimeline struct {
 	spanShift    map[uint32]int64 // the current span's per-track tfdt delta
 	spanMeasured bool             // spanShift was measured for the current span
 
-	firstAt   time.Time // first ingest, bounds the startup wait
-	window    []*ownedSegment
-	history   []*ownedSegment // slid out of the playlist, still served briefly
-	pending   []*ownedSegment // ingested, not yet published: the reserve
-	resources map[string]ownedResource
-	nextSeq   int64
-	discSeq   int64
-	lastAt    time.Time     // scheduled publication time of the newest segment
-	lastDur   time.Duration // its duration
-	elapsed   time.Duration // end of the newest published segment
-	lastPDT   time.Time
-	format    mediaFormat // newest published media format
-	mapRes    string      // newest published media init section
-	hint      slateProfile
-	needDisc  bool // the next media segment starts a new span
-	slating   int  // consecutive slate segments in the current run
-	slateCC   map[uint16]byte
-	notify    chan struct{}
-	inflight  bool // a producer is fetching a segment it has seen listed
-	closed    bool
-	err       error
+	firstAt      time.Time // first ingest, bounds the startup wait
+	lastIngestAt time.Time // newest media received, including the reserve
+	inputFailed  bool      // the producer observed a terminal error
+	window       []*ownedSegment
+	history      []*ownedSegment // slid out of the playlist, still served briefly
+	pending      []*ownedSegment // ingested, not yet published: the reserve
+	resources    map[string]ownedResource
+	nextSeq      int64
+	discSeq      int64
+	lastAt       time.Time     // scheduled publication time of the newest segment
+	lastDur      time.Duration // its duration
+	elapsed      time.Duration // end of the newest published segment
+	lastPDT      time.Time
+	format       mediaFormat // newest published media format
+	mapRes       string      // newest published media init section
+	hint         slateProfile
+	needDisc     bool // the next media segment starts a new span
+	slating      int  // consecutive slate segments in the current run
+	slateCC      map[uint16]byte
+	notify       chan struct{}
+	inflight     bool // a producer is fetching a segment it has seen listed
+	closed       bool
+	err          error
 
 	// Evidence, reported in logs and diagnostics.
 	slateSegments int
@@ -140,6 +148,7 @@ type ownedSegment struct {
 	span       int
 	start      time.Duration // exact cumulative session time, independent of PDT
 	dur        time.Duration
+	rebase     bool // locally remuxed after a passthrough handoff
 	disc       bool
 	pdt        time.Time
 	data       []byte
@@ -244,6 +253,28 @@ func (t *ownedTimeline) producerStarted(at time.Time) {
 	}
 }
 
+// Keep publishing queued media during a planned handoff. If the queue
+// runs out, cover the playlist's reload deadline until new media arrives.
+func (t *ownedTimeline) producerChanging() {
+	t.mu.Lock()
+	t.changingProducer = true
+	t.mu.Unlock()
+	t.warmSlate()
+}
+
+func (t *ownedTimeline) setCopyOutputDeadline(copyVideo, holdCopyCut bool) {
+	t.mu.Lock()
+	t.copyOutputDeadline = copyVideo
+	t.holdCopyCut = holdCopyCut
+	t.mu.Unlock()
+}
+
+func (t *ownedTimeline) endPassthroughDeadline() {
+	t.mu.Lock()
+	t.passthroughOutputDeadline = false
+	t.mu.Unlock()
+}
+
 // expectStart sets how many segments the first playlist should carry
 // (segs > 0) and raises the floor of the target duration (the source's own
 // target). Both are fixed once anything is published: the target duration
@@ -298,8 +329,20 @@ func (t *ownedTimeline) ingestBatch(segments []*ownedSegment) {
 		return
 	}
 	now := t.now()
+	t.lastIngestAt = now
+	t.inputFailed = false
+	t.changingProducer = false
+	t.holdCopyCut = t.holdCopyCut && t.copyOutputDeadline
 	if t.firstAt.IsZero() {
 		t.firstAt = now
+	}
+	if !t.hasA53Captions {
+		for _, seg := range segments {
+			if seg.key.method == "" && a53CaptionPackets(seg.data) {
+				t.hasA53Captions = true
+				break
+			}
+		}
 	}
 	t.pending = append(t.pending, segments...)
 	t.tickLocked(now)
@@ -407,15 +450,36 @@ func (t *ownedTimeline) startWaitRemaining() time.Duration {
 	return 0
 }
 
-func (t *ownedTimeline) projectedTargetLocked() time.Duration {
-	// The target covers the source's own target and every segment already in
-	// hand (Apple rule 7.7: no segment may exceed it). RFC 8216 compares
-	// rounded EXTINF durations with the target.
-	secs := max(math.Ceil(t.targetFloor.Seconds()-0.001), 1)
-	for _, s := range t.pending {
-		secs = max(secs, math.Round(s.dur.Seconds()))
+// segmentHLSTarget accounts for the playlist's millisecond precision before
+// rounding to whole seconds. For example, 3.4996 prints as 3.500 and needs a target of 4.
+func segmentHLSTarget(d time.Duration) time.Duration {
+	return d.Round(time.Millisecond).Round(time.Second)
+}
+
+// fitRelayCut reserves the opening floor under the publication lock. The
+// timeline may publish its existing cuts before the accepted cut is queued.
+func (t *ownedTimeline) fitRelayCut(d, cadence time.Duration) (time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	required := segmentHLSTarget(d)
+	if d >= historyKeyframeGap || max(t.target, t.targetFloor) >= historyKeyframeGap {
+		// Long-GOP relay cuts need the full measured duration to fit.
+		// In particular, a nominal 8 s GOP can mux as 8.008 s.
+		required = time.Duration(math.Ceil(d.Seconds())) * time.Second
 	}
-	return time.Duration(secs) * time.Second
+	if t.target == 0 {
+		t.targetFloor = max(t.targetFloor, required, segmentHLSTarget(cadence))
+		return 0, true
+	}
+	return t.target, required <= t.target
+}
+
+func (t *ownedTimeline) projectedTargetLocked() time.Duration {
+	target := time.Duration(max(math.Ceil(t.targetFloor.Seconds()-0.001), 1)) * time.Second
+	for _, s := range t.pending {
+		target = max(target, segmentHLSTarget(s.dur))
+	}
+	return target
 }
 
 func (t *ownedTimeline) startWaitLocked() time.Duration {
@@ -435,7 +499,7 @@ func (t *ownedTimeline) fail(err error) {
 }
 
 func (t *ownedTimeline) tickLocked(now time.Time) {
-	if t.closed {
+	if t.closed || t.recoveryFailed != nil {
 		return
 	}
 	changed := false
@@ -521,33 +585,57 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		t.pending = t.pending[1:]
 		changed = true
 	}
+	if t.stopRecovery != nil {
+		switch {
+		case len(t.pending) > 0:
+			t.recoverySince = time.Time{}
+		case t.recoverySince.IsZero() && !now.Before(t.lastAt.Add(t.nextDueLocked())):
+			t.recoverySince = now
+		case !t.recoverySince.IsZero() && now.Sub(t.recoverySince) >= iptvStartMax:
+			t.recoveryFailed = ownedStartError("timeout", context.DeadlineExceeded, nil)
+			t.err = t.recoveryFailed
+			t.wakeLocked()
+			t.stopRecovery()
+			return
+		}
+	}
 	if len(t.pending) == 0 && t.slates != nil {
-		// The deadline. Segment durations vary up to the target, so the
-		// next one is late only about a quarter target (at most half a
-		// second) past a target after the last publication, a little longer
-		// while its fetch is already in flight. Then splice slate, so the
-		// playlist never sits unchanged long enough for Apple's 1.5x-target
-		// rule to end playback.
-		wait := t.target + min(t.target/4, 500*time.Millisecond)
-		if t.inflight || t.producing != nil && t.producing() {
-			// A player measures 1.5x target from when it saw the last
-			// change, which is always after this publication.
-			wait = t.target + min(t.target*9/20, time.Second)
+		// Playlist sources have no persistent socket. Use the last new
+		// media received unless the producer has transport health.
+		quiet := now.Sub(t.lastIngestAt) >= 2*t.target
+		if t.inputHealth != nil {
+			if health, ok := t.inputHealth(); ok {
+				quiet = liveInputOutage(health, t.target)
+			}
 		}
-		if t.slating > 0 || t.stalled != nil && !now.Before(t.lastAt.Add(t.nextDueLocked())) && t.stalled() {
-			wait = t.nextDueLocked()
+		elapsed := now.Sub(t.lastAt)
+		outputLate := (t.guardOutputDeadline || t.changingProducer) && (t.slating > 0 || elapsed >= 5*t.target/4)
+		outputLate = outputLate || t.passthroughOutputDeadline && (t.slating > 0 || elapsed >= t.target+passthroughCutGrace)
+		// Copy cannot cut until another keyframe arrives. Transport health
+		// can stay green for the whole long GOP. Cover that wait from the
+		// last published cut, allowing a small poll/muxer scheduling margin.
+		outputLate = outputLate || t.copyOutputDeadline && (t.slating > 0 || elapsed >= t.target+250*time.Millisecond)
+		if t.holdCopyCut {
+			// A long GOP or its handoff can run past one short hold.
+			// Recheck at the playlist deadline before inserting another.
+			outputLate = elapsed >= t.target+250*time.Millisecond
 		}
-		for !now.Before(t.lastAt.Add(wait)) {
+		for (t.inputFailed || quiet || outputLate) && !now.Before(t.lastAt.Add(t.nextDueLocked())) {
 			if !t.publishSlateLocked() {
 				break
 			}
 			changed = true
-			wait = t.nextDueLocked()
 		}
 	}
 	if changed {
 		t.wakeLocked()
 	}
+}
+
+func (t *ownedTimeline) noteInputFailure() {
+	t.mu.Lock()
+	t.inputFailed = true
+	t.mu.Unlock()
 }
 
 // nextDueLocked is how long after the newest publication the next one is
@@ -559,7 +647,16 @@ func (t *ownedTimeline) nextDueLocked() time.Duration {
 	return t.lastDur
 }
 
+func (t *ownedTimeline) relayFailure() *TuneError {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.recoveryFailed
+}
+
 func (t *ownedTimeline) publishLocked(seg *ownedSegment, at time.Time) {
+	if !seg.slate {
+		t.recoverySince = time.Time{}
+	}
 	if len(t.window) == 0 && len(t.history) == 0 {
 		seg.disc = false
 		t.spans = 1
@@ -620,6 +717,12 @@ func (t *ownedTimeline) liveSegmentCountLocked() int {
 	keep := ownedMinWindow
 	if t.target > 0 {
 		keep = max(keep, int(math.Ceil(float64(t.playlistWindow())/float64(t.target))))
+		// A splice can replace long copy cuts with shorter encoded cuts
+		// or slate. Keep enough actual media that sliding the playlist
+		// cannot leave less than three target durations (RFC 8216).
+		for keep < len(t.window) && t.elapsed-t.window[len(t.window)-keep].start < 3*t.target {
+			keep++
+		}
 	}
 	return keep
 }
@@ -689,7 +792,7 @@ func (seg ownedSegment) bytes() ([]byte, error) {
 // of the span moves with it, keeping its media continuous. A span that
 // cannot be measured, or a segment that cannot be moved, goes out as cut.
 func (t *ownedTimeline) rebaseLocked(seg *ownedSegment) {
-	if !t.rebaseMedia {
+	if !t.rebaseMedia && !seg.rebase {
 		return
 	}
 	if seg.disc || len(t.window) == 0 && len(t.history) == 0 {
@@ -984,7 +1087,7 @@ func (t *ownedTimeline) warmSlate() {
 
 func (t *ownedTimeline) publishSlateLocked() bool {
 	clip := t.slates(t.slateProfileLocked())
-	if clip == nil || clip.dur <= 0 {
+	if clip == nil || clip.dur <= 0 || segmentHLSTarget(clip.dur) > t.target {
 		return false
 	}
 	seg := &ownedSegment{dur: clip.dur, ext: clip.ext, slate: true, origin: "slate"}
@@ -1005,7 +1108,7 @@ func (t *ownedTimeline) publishSlateLocked() bool {
 		t.slateRuns++
 		t.needDisc = true
 		t.log.Warn("owned live timeline publishing slate", "since_last_segment", t.now().Sub(t.lastAt), "target", t.target, "reserve_depth", t.depthLocked(),
-			"producing", t.producing != nil && t.producing(), "input_stalled", t.stalled != nil && t.stalled(), "fetch_in_flight", t.inflight)
+			"producing", t.producing != nil && t.producing(), "input_failed", t.inputFailed, "fetch_in_flight", t.inflight)
 	}
 	t.slating++
 	t.slateSegments++
@@ -1134,7 +1237,11 @@ func (t *ownedTimeline) renderSnapshot(seg func(int64, string) string, res func(
 	}
 	b.WriteString("#EXTM3U\n")
 	fmt.Fprintf(&b, "#EXT-X-VERSION:%d\n", version)
-	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", int(t.target/time.Second))
+	target := t.target
+	if target == 0 {
+		target = t.projectedTargetLocked()
+	}
+	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", int(target/time.Second))
 	if t.startBehind > 0 {
 		// RFC 8216: a negative TIME-OFFSET must not exceed the playlist's
 		// duration. A fresh window holds less than the desired start depth

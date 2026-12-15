@@ -1567,3 +1567,30 @@ func TestOffcloudBlockedReleasesDoNotPauseAdds(t *testing.T) {
 		t.Fatalf("next release was prevented from playing: %v", err)
 	}
 }
+
+func TestTorBoxCacheResponseClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		wantErr bool
+	}{
+		{"proxy failure", http.StatusBadGateway, "<html>Bad Gateway</html>", true},
+		{"malformed data", http.StatusOK, `{"success":true,"data":"unavailable"}`, true},
+		{"unknown verdict", http.StatusOK, fmt.Sprintf(`{"success":true,"data":{"%s":null}}`, testHash), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			p := newTorBox(testKey, ProviderOptions{BaseURL: server.URL})
+			got, err := p.CheckCached(t.Context(), []string{testHash})
+			_, present := got[testHash]
+			if present || (tc.wantErr && !errors.Is(err, ErrTransport)) || (!tc.wantErr && err != nil) {
+				t.Fatalf("CheckCached = %v, %v", got, err)
+			}
+		})
+	}
+}

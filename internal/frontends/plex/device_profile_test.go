@@ -113,11 +113,23 @@ func TestDecisionResourceSessionUsesPlaybackIdentity(t *testing.T) {
 	}
 }
 
-func TestLegacyDecoderAudioSelectionKeepsExplicitChoice(t *testing.T) {
-	for _, explicit := range []bool{false, true} {
+func TestLegacyDecoderAudioSelectionKeepsSelectedLanguage(t *testing.T) {
+	for _, tc := range []struct {
+		alternate string
+		explicit  bool
+		want      int
+	}{
+		{alternate: "eng", want: 2},
+		{alternate: "eng", explicit: true, want: 1},
+		{alternate: "jpn", want: 1},
+	} {
 		f := newFixture()
-		f.playback.info = core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080}, {Index: 1, Type: "audio", Codec: "eac3", Language: "eng", Channels: 6, Default: true}, {Index: 2, Type: "audio", Codec: "aac", Language: "eng", Channels: 2}}}
-		if explicit {
+		f.playback.info = core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+			{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+			{Index: 1, Type: "audio", Codec: "eac3", Language: "eng", Channels: 6},
+			{Index: 2, Type: "audio", Codec: "aac", Language: tc.alternate, Channels: 2, Default: true},
+		}}
+		if tc.explicit {
 			f.srv.selections.update(ownerUser.ID, int64(fightClub.Key), func(s *selection) { s.audio = 1; s.audioSet = true })
 		}
 		rec := f.get(t, "/video/:/transcode/universal/decision?path=/library/metadata/"+fightClub.Key.String()+"&directPlay=0", append(jsonAccept, "X-Plex-Client-Capabilities", "audioDecoders=aac")...)
@@ -125,12 +137,8 @@ func TestLegacyDecoderAudioSelectionKeepsExplicitChoice(t *testing.T) {
 		if rec.Code != 200 {
 			t.Fatalf("%d %s", rec.Code, rec.Body.String())
 		}
-		want := 2
-		if explicit {
-			want = 1
-		}
-		if f.trans.lastOpts.AudioStream != want {
-			t.Fatalf("explicit=%v audio=%d want%d", explicit, f.trans.lastOpts.AudioStream, want)
+		if f.trans.lastOpts.AudioStream != tc.want {
+			t.Fatalf("alternate=%s explicit=%v audio=%d want %d", tc.alternate, tc.explicit, f.trans.lastOpts.AudioStream, tc.want)
 		}
 	}
 }

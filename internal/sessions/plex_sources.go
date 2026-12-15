@@ -20,6 +20,16 @@ type PartSources struct {
 	// through a Plex part URL opens through the shared KindPlayback pipeline
 	// (spec §15.1) instead of the catalogue Prepare path.
 	KindSource func(context.Context, *core.Viewer, core.RatingKey) (*core.KindInput, error)
+	// IsKindKey reports whether a RatingKey opens through KindPlayback.
+	// When nil, defaults to core.RatingKey.IsPluginKey.
+	IsKindKey func(core.RatingKey) bool
+}
+
+func (s PartSources) isKindKey(key core.RatingKey) bool {
+	if s.IsKindKey != nil {
+		return s.IsKindKey(key)
+	}
+	return key.IsPluginKey()
 }
 
 func (s PartSources) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
@@ -79,10 +89,10 @@ func (s PartSources) Prepare(ctx context.Context, viewer *core.User, key core.Ra
 	if s.Playback == nil {
 		return nil, core.ErrNotAvailable
 	}
-	// A plugin kind key opens through the shared KindPlayback pipeline, never
+	// A non-catalogue kind key opens through the shared KindPlayback pipeline, never
 	// the catalogue Prepare path (spec §15.1). A release names one /resolve
 	// source; empty (or the Auto slot) opens the default winner.
-	if key.IsPluginKey() && s.KindSource != nil {
+	if s.isKindKey(key) && s.KindSource != nil {
 		return s.prepareKind(ctx, viewer, key, caps, release, exact)
 	}
 	if exact && release == "" {
@@ -93,11 +103,15 @@ func (s PartSources) Prepare(ctx context.Context, viewer *core.User, key core.Ra
 		return nil, core.ErrVersionUnavailable
 	}
 	if p, ok := s.Playback.(core.PlaybackPrepareWithin); ok {
-		if _, err := p.PrepareWithin(ctx, wait, viewer, key, caps, release, exact); err != nil {
+		ps, err := p.PrepareWithin(ctx, wait, viewer, key, caps, release, exact)
+		if err != nil {
 			if exact {
 				err = exactVersionOpenError(err)
 			}
 			return nil, err
+		}
+		if core.PrerollPreparation(ctx) {
+			return ps, nil
 		}
 	}
 	if exact {
@@ -119,7 +133,7 @@ func (s PartSources) Prepare(ctx context.Context, viewer *core.User, key core.Ra
 }
 
 func (s PartSources) bindExactSource(ctx context.Context, ps *core.PlaySession, release string) (*core.PlaySession, error) {
-	if ps == nil || !ps.Resolution.MatchesVersion(release) {
+	if ps == nil || !ps.Resolution.AcceptsVersion(release) {
 		return nil, core.ErrVersionUnavailable
 	}
 	if binder, ok := s.Playback.(core.SourceBinder); ok {
@@ -137,8 +151,8 @@ func (s PartSources) bindExactSource(ctx context.Context, ps *core.PlaySession, 
 // so admission can recognize a fallback to that same live session.
 func (s PartSources) Part(viewer int64, client string, key core.RatingKey, release string) PartSource {
 	ps, ok := s.Playback.SessionFor(viewer, client, key)
-	if key.IsPluginKey() {
-		// A plugin kind session is not in the catalogue SessionFor index.
+	if s.isKindKey(key) {
+		// A non-catalogue kind session is not in the catalogue SessionFor index.
 		if kp, isKind := s.Playback.(core.KindPlayback); isKind {
 			if kps, found := kp.SessionForKind(viewer, client, key); found && kps != nil {
 				ps, ok = kps, true
@@ -157,7 +171,7 @@ func (s PartSources) Part(viewer int64, client string, key core.RatingKey, relea
 	result := PartSource{Session: ps, Matches: ok, AnonymousContinuation: anonymous}
 	if ok && ps != nil {
 		result.PreviousID = ps.ID
-		if release != "" && release != core.KindAutoVersionID && (ps.Resolution == nil || !ps.Resolution.MatchesVersion(release)) {
+		if release != "" && release != core.KindAutoVersionID && !ps.Resolution.AcceptsVersion(release) {
 			result.Matches = false
 		}
 	}

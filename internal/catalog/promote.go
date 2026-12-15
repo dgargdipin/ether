@@ -58,7 +58,7 @@ WHERE key IN (`+placeholders(len(chunk))+`)
   AND browsable = 0
   AND adult = 0
   AND type IN ('movie', 'show')
-  AND ((released_ts <> 0 AND released_ts <= ?) OR (type = 'movie' AND EXISTS (
+  AND ((release_known=1 AND released_ts <= ?) OR (type = 'movie' AND EXISTS (
     SELECT 1 FROM catalog_home_release h
     WHERE h.key = catalog_titles.key AND h.checked <> 0 AND h.earliest_ts <> 0 AND h.earliest_ts <= ?
   )))`, args...)

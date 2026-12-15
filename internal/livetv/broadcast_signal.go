@@ -24,13 +24,14 @@ type liveStaticSource interface {
 // Signal is a live generator, not a decoded looping master. State and plate/
 // typography are prepared once away from the clock; only Render/blend run per tick.
 type signalInputDecoder struct {
-	engine  *signal.Engine
-	overlay *videoOverlay
-	format  transcode.RawFormat
-	tick    int64 // 30 Hz signal tick of the next 30 fps frame
-	audio   []int16
-	closed  chan struct{}
-	once    sync.Once
+	engine        *signal.Engine
+	overlay       *videoOverlay
+	format        transcode.RawFormat
+	tick          int64 // 30 Hz signal tick of the next 30 fps frame
+	audio         []int16
+	chromaScratch []byte
+	closed        chan struct{}
+	once          sync.Once
 	// Other working rates map each output tick onto the 30 Hz signal clock.
 	// Static hiss keeps its own continuous 30 Hz sample clock in a FIFO.
 	static  bool
@@ -83,6 +84,9 @@ func (d *signalInputDecoder) Next(ctx context.Context) (transcode.RawFrame, erro
 			}
 			d.hiss = append(d.hiss[:0], d.hiss[samples*2:]...)
 		}
+	}
+	if f.PixelFormat == "nv12" {
+		i420ToNV12InPlace(frame.Video, f.Width, f.Height, &d.chromaScratch)
 	}
 	d.overlay.blend(frame.Video, f, 255)
 	return frame, nil

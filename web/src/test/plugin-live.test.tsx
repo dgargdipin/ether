@@ -151,7 +151,15 @@ describe("PluginBrowse dateDisplay and live tab", () => {
     expect(screen.getByText("Team A vs Team B")).toBeInTheDocument();
     expect(screen.getByText("1080p60")).toBeInTheDocument();
     expect(screen.getByText("Championship")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Finals" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Filter streams" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Finals" }));
+    await waitFor(() =>
+      expect(liveSpy).toHaveBeenCalledWith(
+        42,
+        expect.objectContaining({ filter: "finals" }),
+        expect.any(AbortSignal),
+      ),
+    );
     expect(liveSpy).toHaveBeenCalledWith(
       42,
       expect.objectContaining({ tab: "live", limit: "48" }),

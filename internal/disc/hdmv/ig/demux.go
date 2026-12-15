@@ -37,22 +37,33 @@ func demux(r io.Reader, wantPID uint16, anyIG bool) (*Stream, error) {
 		}
 		cur = nil
 	}
+	resyncing := false
 	for {
-		_, err := io.ReadFull(br, pkt)
+		head, err := br.Peek(pktSize)
 		if err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
+			if err == io.EOF {
 				break
 			}
 			return nil, err
 		}
-		ts := pkt[skip:]
-		if ts[0] != 0x47 {
-			// Resync: scan forward for sync at next packet boundary.
-			if !resync(br, pkt, pktSize) {
-				break
+		aligned := head[skip] == 0x47
+		if aligned && resyncing {
+			next, _ := br.Peek(pktSize + skip + 1)
+			aligned = len(next) <= pktSize+skip || next[pktSize+skip] == 0x47
+		}
+		if !aligned {
+			// Leave potential packet starts in the reader while discarding
+			// the damaged prefix one byte at a time.
+			if !resyncing {
+				flush()
+				resyncing = true
 			}
+			_, _ = br.Discard(1)
 			continue
 		}
+		resyncing = false
+		_, _ = io.ReadFull(br, pkt) // Peek verified the complete packet.
+		ts := pkt[skip:]
 		pusi := ts[1]&0x40 != 0
 		pid := uint16(ts[1]&0x1F)<<8 | uint16(ts[2])
 		afc := ts[3] >> 4 & 3
@@ -106,47 +117,24 @@ func demux(r io.Reader, wantPID uint16, anyIG bool) (*Stream, error) {
 	return st, nil
 }
 
-func resync(br *bufio.Reader, pkt []byte, size int) bool {
-	for {
-		b, err := br.ReadByte()
-		if err != nil {
-			return false
-		}
-		if b == 0x47 {
-			rest, err := br.Peek(size - 1)
-			if err != nil || len(rest) < size-1 {
-				return false
-			}
-			// Put the sync byte back as packet start (for 188-byte TS).
-			// For 192-byte M2TS this best-effort path bails out.
-			if size == 188 {
-				_ = br.UnreadByte()
-				return true
-			}
-			return false
-		}
-		_ = pkt
-	}
-}
-
 func sniffPacketSize(br *bufio.Reader) (int, error) {
-	head, err := br.Peek(193)
-	if err != nil && len(head) == 0 {
-		return 0, fmt.Errorf("ig: empty transport stream")
-	}
-	if len(head) > 4 && head[4] == 0x47 {
-		// Verify second packet sync when possible.
-		if len(head) < 197 || head[196] == 0x47 {
-			return 192, nil
-		}
-	}
-	if len(head) > 0 && head[0] == 0x47 {
-		return 188, nil
-	}
-	if len(head) > 4 && head[4] == 0x47 {
+	head, _ := br.Peek(197)
+	switch {
+	case len(head) >= 197 && head[4] == 0x47 && head[196] == 0x47:
 		return 192, nil
+	case len(head) > 188 && head[0] == 0x47 && head[188] == 0x47:
+		return 188, nil
+	case len(head) == 192 && head[4] == 0x47:
+		return 192, nil
+	case len(head) >= 188 && head[0] == 0x47:
+		return 188, nil
+	case len(head) >= 192 && head[4] == 0x47:
+		return 192, nil
+	case len(head) == 0:
+		return 0, fmt.Errorf("ig: empty transport stream")
+	default:
+		return 0, fmt.Errorf("ig: no TS sync byte at 188/192 packet size")
 	}
-	return 0, fmt.Errorf("ig: no TS sync byte at 188/192 packet size")
 }
 
 // parsePESHeader returns pts/dts (90kHz, -1 if absent) and payload body.

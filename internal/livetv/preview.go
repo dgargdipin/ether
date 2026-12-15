@@ -120,7 +120,16 @@ func (s *Service) previewRoutes(r chi.Router, owner *core.User) {
 		}
 		caps := previewClientCaps(r)
 		caps.ClientID = "ether-preview-" + randomID()[:12]
-		info, err := s.TuneWithSession(r.Context(), viewer, chi.URLParam(r, "id"), caps, caps.ClientID)
+		var request core.LivePIN
+		if r.ContentLength != 0 && json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request) != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		request.Device = "console-preview"
+		if r.URL.Query().Get("viewer") != "" {
+			request.Create = false
+		}
+		info, err := s.TuneWithSession(core.WithLivePIN(r.Context(), request), viewer, chi.URLParam(r, "id"), caps, caps.ClientID)
 		if err != nil {
 			ownerResult(w, nil, err, r.Header.Get("Accept-Language"))
 			return

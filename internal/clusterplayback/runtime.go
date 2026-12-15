@@ -65,11 +65,14 @@ type Options struct {
 	Encoder         core.OwnedTranscoder
 	Decide          func(core.MediaInfo, core.ClientCaps, core.DecideOptions) core.Decision
 	Hardware        core.HWAccel
+	HardwareFunc    func() core.HWAccel
 	Capacity        int
 	ClockSkew       time.Duration
 	ClockBoundKnown bool
 }
 type Runtime struct {
+	displacedRetirementCursor maintenanceKey // guarded by control
+
 	mediaSessions        map[string]*mediaReplica
 	neutralControl       func(context.Context, frontend.SessionAccess, string, string, frontend.Timeline, frontend.StreamRequest) (string, error)
 	mediaBrowserDelivery http.Handler
@@ -86,6 +89,10 @@ type Runtime struct {
 	adapterDelivery   http.Handler
 	remotePlayback    *RemotePlayback
 	control           sync.Mutex
+	coordinationSweep sync.Mutex
+	leaseCursor       maintenanceKey // guarded by coordinationSweep
+	attachmentCursor  maintenanceKey // guarded by control
+	retirementCursor  maintenanceKey // guarded by control
 	preparations      map[string]*preparation
 	delivery          func(http.ResponseWriter, *http.Request, string)
 	workerStarting    int
@@ -306,10 +313,7 @@ func (r *Runtime) Close() error {
 		r.Stop(id)
 	}
 	for _, x := range inputs {
-		x.cancel()
-		_ = x.gateway.Close()
-		<-x.done
-		x.client.Close()
+		x.close()
 	}
 	return nil
 }

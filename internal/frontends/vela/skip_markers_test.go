@@ -39,6 +39,7 @@ func TestVelaPlaybackPlanCarriesSkipMarkers(t *testing.T) {
 	ranges := []frontend.MarkerRange{
 		{Type: "credits", StartMS: 2_940_000, EndMS: 3_000_000, Final: true},
 		{Type: "recap", StartMS: 0, EndMS: 30_000},
+		{Type: "preview", StartMS: 2_990_000, EndMS: 3_000_000},
 		{Type: "intro", StartMS: 30_500, EndMS: 92_250},
 		{Type: "credits", StartMS: 2_880_000, EndMS: 2_910_000, Final: true},
 	}
@@ -57,23 +58,34 @@ func TestVelaPlaybackPlanCarriesSkipMarkers(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = inst.Close(context.Background()) })
 
-	w := httptest.NewRecorder()
-	inst.Handler().ServeHTTP(w, velaReq("POST", "/vela/v0/playback", `{"idempotencyKey":"play-markers","titleId":"`+ids.RatingKeyGUID(key)+`","positionSeconds":0,"client":{"device":{"id":"dev-1"}}}`))
-	if w.Code != 200 {
-		t.Fatalf("playback = %d %s", w.Code, w.Body.String())
-	}
-	var plan struct {
-		Markers []map[string]any `json:"markers"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
-		t.Fatal(err)
-	}
-	want := []map[string]any{
-		{"kind": "intro", "startSeconds": 30.5, "endSeconds": 92.25},
-		{"kind": "credits", "startSeconds": 2880.0, "endSeconds": 2910.0},
-		{"kind": "credits", "startSeconds": 2940.0, "endSeconds": 3000.0, "final": true},
-	}
-	if !reflect.DeepEqual(plan.Markers, want) {
-		t.Fatalf("markers = %v, want %v", plan.Markers, want)
+	intro := map[string]any{"kind": "intro", "startSeconds": 30.5, "endSeconds": 92.25}
+	credits := map[string]any{"kind": "credits", "startSeconds": 2880.0, "endSeconds": 2910.0}
+	final := map[string]any{"kind": "credits", "startSeconds": 2940.0, "endSeconds": 3000.0, "final": true}
+	for _, tc := range []struct {
+		name, features string
+		want           []map[string]any
+	}{
+		// Older apps labelled unknown kinds as credits.
+		{"older app", ``, []map[string]any{intro, credits, final}},
+		{"recap and preview", `,"features":{"recapPreviewMarkers":true}`, []map[string]any{
+			{"kind": "recap", "startSeconds": 0.0, "endSeconds": 30.0},
+			intro, credits, final,
+			{"kind": "preview", "startSeconds": 2990.0, "endSeconds": 3000.0},
+		}},
+	} {
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, velaReq("POST", "/vela/v0/playback", `{"idempotencyKey":"play-markers-`+tc.name+`","titleId":"`+ids.RatingKeyGUID(key)+`","positionSeconds":0,"client":{"device":{"id":"dev-1"}`+tc.features+`}}`))
+		if w.Code != 200 {
+			t.Fatalf("%s: playback = %d %s", tc.name, w.Code, w.Body.String())
+		}
+		var plan struct {
+			Markers []map[string]any `json:"markers"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(plan.Markers, tc.want) {
+			t.Fatalf("%s: markers = %v, want %v", tc.name, plan.Markers, tc.want)
+		}
 	}
 }

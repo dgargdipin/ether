@@ -34,12 +34,18 @@ func RedactGraphActions(g Graph, actions ActionRegistry) Graph {
 	return g
 }
 
+func actionParamSecret(spec ActionSpec, key string) bool {
+	param, ok := spec.Param(key)
+	return (ok && param.Secret) || (spec.Type == "http.webhook" && key == "url")
+}
+
 var errMissingActionSecret = errors.New("flows: a retained action credential is missing")
 
 type actionSecretMarker struct {
-	index int
-	cfg   ActionNodeConfig
-	keys  []string
+	index   int
+	cfg     ActionNodeConfig
+	keys    []string
+	headers []string
 }
 
 func actionSecretMarkers(g Graph, actions ActionRegistry) []actionSecretMarker {
@@ -61,12 +67,21 @@ func actionSecretMarkers(g Graph, actions ActionRegistry) []actionSecretMarker {
 		}
 		var keys []string
 		for _, param := range spec.Params {
-			if param.Secret && cfg.Params[param.Key] == events.RedactedValue {
+			if actionParamSecret(spec, param.Key) && cfg.Params[param.Key] == events.RedactedValue {
 				keys = append(keys, param.Key)
 			}
 		}
-		if len(keys) > 0 {
-			markers = append(markers, actionSecretMarker{index: i, cfg: cfg, keys: keys})
+		var headers []string
+		if spec.Type == "http.webhook" {
+			values, _ := cfg.Params["headers"].(map[string]any)
+			for name, value := range values {
+				if value == events.RedactedValue {
+					headers = append(headers, name)
+				}
+			}
+		}
+		if len(keys) > 0 || len(headers) > 0 {
+			markers = append(markers, actionSecretMarker{index: i, cfg: cfg, keys: keys, headers: headers})
 		}
 	}
 	return markers
@@ -94,6 +109,15 @@ func restoreActionSecrets(next, previous Graph, markers []actionSecretMarker) (G
 				return Graph{}, errMissingActionSecret
 			}
 			marker.cfg.Params[key] = value
+		}
+		headers, _ := marker.cfg.Params["headers"].(map[string]any)
+		priorHeaders, _ := prior.Params["headers"].(map[string]any)
+		for _, name := range marker.headers {
+			value, ok := priorHeaders[name]
+			if !ok || value == events.RedactedValue {
+				return Graph{}, errMissingActionSecret
+			}
+			headers[name] = value
 		}
 		node.Config = marshalJSONRaw(marker.cfg)
 	}

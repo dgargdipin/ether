@@ -41,12 +41,14 @@ type wireStream struct {
 }
 
 type wirePart struct {
+	File   string       `json:"file"`
 	ID     flexID       `json:"id"`
 	Key    string       `json:"key"`
 	Stream []wireStream `json:"Stream"`
 }
 
 type wireMedia struct {
+	Height   int        `json:"height"`
 	ID       flexID     `json:"id"`
 	Selected flexBool   `json:"selected"`
 	Part     []wirePart `json:"Part"`
@@ -252,9 +254,11 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 	}
 	setSession("rel-failover", failover)
 	check("after failover")
+	// The manufactured failover dropped Dolby Vision. It cannot satisfy a
+	// fresh decision for the original Dolby Vision version.
 	reopened := f.get(t, decisionPath, web...)
-	if media := decodeWireMedia(t, "reopen after failover", reopened.Body); len(media) != 1 || media[0].ID != played.ID || media[0].Part[0].ID != played.Part[0].ID {
-		t.Fatalf("reopen changed the issued Media or Part: %+v", media)
+	if media := decodeWireMedia(t, "reopen after failover", reopened.Body); len(media) != 0 {
+		t.Fatalf("explicit reopen crossed the selected HDR tier: %+v", media)
 	}
 }
 
@@ -296,5 +300,27 @@ func TestIssuedVersionListNeverShrinks(t *testing.T) {
 	p.installVersionFlow(fresh, nil, now.Add(time.Minute), now)
 	if _, ok := p.releases(fresh, now); ok {
 		t.Fatal("empty snapshot must not issue a list")
+	}
+}
+
+func TestProbedSubtitleIDsKeepFullAndPartialTracksDistinct(t *testing.T) {
+	f, _ := newSubtitleFixture(t)
+	key := fightClub.Key
+	identity := playIdentityKey{userID: ownerUser.ID, clientID: "apple-tv", key: key}
+	full := core.StreamInfo{Index: 2, Type: "subtitle", Codec: "ass", Language: "eng", Title: "Full Subtitles"}
+	partial := core.StreamInfo{Index: 2, Type: "subtitle", Codec: "ass", Language: "eng", Title: "Signs & Songs"}
+
+	before := f.srv.issuedStreams(key, identity, int64(key), core.MediaInfo{Streams: []core.StreamInfo{full}}, selection{}, &ownerUser)
+	after := f.srv.issuedStreams(key, identity, int64(key), core.MediaInfo{Streams: []core.StreamInfo{partial}}, selection{}, &ownerUser)
+	if before[0].ID == after[0].ID {
+		t.Fatal("full subtitle ID was reassigned to the signs and songs track")
+	}
+	if pos := resolveSubtitle(&full, 0, core.MediaInfo{Streams: []core.StreamInfo{partial}}); pos != -1 {
+		t.Fatalf("full subtitle request resolved to the signs and songs track at %d", pos)
+	}
+	partial.Forced = true // The probe can confirm a role already known from the title.
+	afterProbe := f.srv.issuedStreams(key, identity, int64(key), core.MediaInfo{Streams: []core.StreamInfo{partial}}, selection{}, &ownerUser)
+	if afterProbe[0].ID != after[0].ID {
+		t.Fatal("the signs and songs ID changed when the forced flag was confirmed")
 	}
 }

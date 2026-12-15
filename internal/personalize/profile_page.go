@@ -30,7 +30,7 @@ func (e *Engine) ViewerHomeLayoutStamp() string {
 	return "starter-rows-v1"
 }
 
-// ViewerRowBindings maps served hub IDs to the configured row they use.
+// ViewerRowBindings identifies configured rows and suggestions for viewer overrides.
 func (e *Engine) ViewerRowBindings(ctx context.Context, page core.RowPage, viewer int64, rows []frontend.Row) map[string]core.RowOverride {
 	plan := e.compilePlan(ctx, page, page.Revision != 0, viewer)
 	out := make(map[string]core.RowOverride, len(rows))
@@ -40,6 +40,8 @@ func (e *Engine) ViewerRowBindings(ctx context.Context, page core.RowPage, viewe
 		}
 		if rule := plan.matchBase(core.HomeRow{HubID: row.ID, Kind: row.Kind}); rule != nil && rule.RowID != "" {
 			out[row.ID] = core.RowOverride{Row: rule.RowID}
+		} else if page.ListOrder && suggestionKind(row.Kind) {
+			out[row.ID] = core.RowOverride{Hub: core.RowPlacementHub(row.ID)}
 		}
 	}
 	return out
@@ -58,10 +60,13 @@ func (e *Engine) SaveViewerRowPage(ctx context.Context, page core.RowPage) error
 // ViewerRowTitle supplies labels for rows absent from the authorized snapshot.
 // A hidden configured row represents the whole fan-out.
 func (e *Engine) ViewerRowTitle(ctx context.Context, viewer *core.User, id string, row *core.Row) (kind, title string) {
-	kind, _ = sourceOf(id, strings.TrimPrefix(id, "home."))
+	kind, _ = sourceOf(id, e.kindOfHub(id))
+	if kind == "other" {
+		kind = strings.TrimPrefix(id, "home.")
+	}
 	if row != nil {
 		kind = row.Source.Kind
-		title = fillLibraryName(row.Name, "")
+		title = core.FillRowLibraryName(row.Name, "")
 		if title == "" && kind == SourceCollection && viewer != nil {
 			spec := e.collectionSpec(ctx, row.Source.Param("collection", ""))
 			if spec != nil && (spec.OwnerUserID == 0 || spec.OwnerUserID == viewer.ID) {

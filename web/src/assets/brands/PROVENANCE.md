@@ -24,6 +24,8 @@ Sanitized on retrieval: XML declaration, titles, roles, and every element other 
 
 `silo.png` is Silo's own app icon, the `web-app-icon-512.png` its server publishes in `site.webmanifest`, retrieved 2026-10-31 from the reference Silo server and scaled to 112×112. It is shown only on the Silo app card, to identify the app Ether serves.
 
+`torrin.png` is the [Torrin website icon](https://torrin.app/favicon.png), retrieved 2026-12-14. The transparent padding was cropped and the mark scaled to 128 pixels wide for Sources.
+
 `opensubsonic.svg` is the OpenSubsonic logo from the OpenSubsonic project website ([opensubsonic/opensubsonic.github.io](https://github.com/opensubsonic/opensubsonic.github.io), `assets/icons/logo.svg`, commit `210552e41fdc3b057ef4a1c5ab61a01e6d8fc5f2`), licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). Modified: the path was redrawn in white with its transforms applied, centred on a rounded `#1e4e79` tile. It is byte-identical to the adapter icon `ether.music` declares, so a Subsonic adapter looks the same before and after its plugin ships an icon. It identifies the Subsonic/OpenSubsonic protocol and does not imply endorsement.
 
 `webdav.svg`, `m3u.svg` and `xtream.svg` are Ether's own marks (GPL-3.0 with the rest of this repository), drawn 2026-11-24 because none of these protocols has an official or licensable logo: a cloud with "DAV" (WebDAV), a playlist file with "M3U" (M3U & XMLTV), and a TV with "IPTV" (Xtream-compatible IPTV apps; the defunct Xtream Codes logo is deliberately not used). Each is one 24×24 single-colour shape with its lettering knocked out through an internal mask; no fonts, scripts or external references.

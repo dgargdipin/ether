@@ -752,12 +752,16 @@ func TestResolvePlaylistStreamsBoundsRepeatedClipExtents(t *testing.T) {
 	for i := range items {
 		items[i] = MPLSPlayItem{ClipName: "00001", InTime: uint32(i), OutTime: uint32(i) + 90}
 	}
-	got, ok := resolvePlaylistStreams(context.Background(), &MPLSPlayList{PlayItems: items[:atLimit]}, entries, "m2ts")
-	if !ok || len(got.streams) != atLimit || got.uniqueClipBytes != 123 || got.inTimes[atLimit-1] != int64(atLimit-1) {
-		t.Fatalf("valid repeats: ok=%v streams=%d unique bytes=%d", ok, len(got.streams), got.uniqueClipBytes)
+	lookup := func(name string) (uint64, int) {
+		entry := playlistStreamEntry(name, entries, nil)
+		return entry.size, len(entry.extents)
 	}
-	if got, ok := resolvePlaylistStreams(context.Background(), &MPLSPlayList{PlayItems: items}, entries, "m2ts"); ok || len(got.streams) != 0 {
-		t.Fatalf("over limit: ok=%v streams=%d", ok, len(got.streams))
+	got, ok := ResolveBluRayPlaylist(context.Background(), "", items[:atLimit], lookup)
+	if !ok || len(got.Items) != atLimit || got.UniqueBytes != 123 || got.Items[atLimit-1].InTime != uint32(atLimit-1) {
+		t.Fatalf("valid repeats: ok=%v streams=%d unique bytes=%d", ok, len(got.Items), got.UniqueBytes)
+	}
+	if got, ok := ResolveBluRayPlaylist(context.Background(), "", items, lookup); ok || len(got.Items) != 0 {
+		t.Fatalf("over limit: ok=%v streams=%d", ok, len(got.Items))
 	}
 }
 

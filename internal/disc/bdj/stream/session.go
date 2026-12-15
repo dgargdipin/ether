@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -171,6 +172,7 @@ type Session struct {
 	playlistEpoch  uint64
 	menuRequested  bool
 	warmMenuKey    disc.DiscKey
+	warmPosition   *float64 // viewer position while waiting for the authored menu
 	warmRejected   bool
 }
 
@@ -404,7 +406,11 @@ func (s *Session) resumeMenuLocked(trigger string) bool {
 	// Keep the authored graphics responsive while FFmpeg reads the frame.
 	if s.isWarmPopupLocked() && s.playlistInfo != nil && s.encoder != nil &&
 		s.cfg.CompositeMode != CompositeOverlayOnly {
-		feeder, err := startPopupFeeder(s.disc.Source, s.playlistInfo, s.positionSec)
+		position := s.positionSec
+		if s.warmPosition != nil {
+			position = *s.warmPosition
+		}
+		feeder, err := startPopupFeeder(s.disc.Source, s.playlistInfo, position)
 		if err == nil {
 			if s.feeder != nil {
 				_ = s.feeder.Close()
@@ -460,20 +466,13 @@ func (s *Session) PushMediaEvent(ctx context.Context, ev MediaEvent) error {
 	switch ev.Kind {
 	case MediaEventPlaylist:
 		return s.handlePlaylistEvent(ctx, ev)
-	case MediaEventPlayItem:
+	case MediaEventPlayItem, MediaEventTime:
 		s.mu.Lock()
-		if ev.PTS >= 0 {
-			s.currentPTS = ev.PTS
-		}
-		s.mu.Unlock()
-		return nil
-	case MediaEventTime:
-		s.mu.Lock()
-		if ev.Seek && ev.Playlist != s.currentPlaylist {
+		if s.currentPlaylist < 0 || (ev.Playlist >= 0 && ev.Playlist != s.currentPlaylist) {
 			s.mu.Unlock()
 			return nil
 		}
-		if ev.PositionSeconds >= 0 {
+		if ev.Kind == MediaEventTime && ev.PositionSeconds >= 0 {
 			s.positionSec = ev.PositionSeconds
 			if ev.Seek && s.mode == disc.Stream {
 				s.seekPosition = &ev.PositionSeconds
@@ -550,20 +549,17 @@ func (s *Session) PushMediaEvent(ctx context.Context, ev MediaEvent) error {
 		return nil
 	case MediaEventTitle:
 		s.mu.Lock()
-		if ev.Title > 0 || ev.Chapters > 0 || ev.TitleName != "" {
-			s.title = &disc.DiscTitle{
-				Number:   ev.Title,
-				Chapters: ev.Chapters,
-				Name:     ev.TitleName,
-			}
-			s.state.Title = cloneTitle(s.title)
-		}
+		notify := s.updateTitleLocked(ev)
 		s.mu.Unlock()
+		if notify {
+			s.notifyHost()
+		}
 		return nil
 	case MediaEventPlaybackEnd:
 		s.mu.Lock()
 		s.cancelHandoffTimerLocked("playback ended")
 		s.currentPlaylist = -1
+		s.currentPTS = -1
 		s.playlistEpoch++
 		s.startingTitle = false
 		s.playlistDur = 0
@@ -621,19 +617,23 @@ func (s *Session) handlePlaylistEvent(ctx context.Context, ev MediaEvent) error 
 	s.playlistInfo = probed
 	s.playlistDur = dur
 	s.playlistMainHint = ev.MainFeature
-	s.positionSec = ev.PositionSeconds
+	if playlistChanged {
+		s.positionSec = 0
+		s.currentPTS = -1
+	}
 	s.seekPosition = nil
 	s.stillActive = false
-	if ev.PTS >= 0 {
-		s.currentPTS = ev.PTS
-	}
-	if ev.Title > 0 || ev.Chapters > 0 || ev.TitleName != "" {
-		s.title = &disc.DiscTitle{
-			Number:   ev.Title,
-			Chapters: ev.Chapters,
-			Name:     ev.TitleName,
+	if ev.Playlist >= 0 {
+		if ev.PositionSeconds >= 0 {
+			s.positionSec = ev.PositionSeconds
 		}
-		s.state.Title = cloneTitle(s.title)
+		if ev.PTS >= 0 {
+			s.currentPTS = ev.PTS
+		}
+	}
+	titleChanged := false
+	if ev.Title > 0 || ev.Chapters > 0 || ev.TitleName != "" {
+		titleChanged = s.updateTitleLocked(ev)
 	}
 	if ev.TopMenu {
 		s.topMenuAvail = true
@@ -658,7 +658,7 @@ func (s *Session) handlePlaylistEvent(ctx context.Context, ev MediaEvent) error 
 	}
 	s.mu.Unlock()
 
-	if ready {
+	if ready || titleChanged {
 		s.notifyHost()
 	}
 
@@ -910,17 +910,29 @@ func (s *Session) HandleInput(ctx context.Context, in disc.DiscInput) (disc.Disc
 		s.mu.Unlock()
 		return disc.DiscState{}, disc.NavigationNotReady{}
 	}
+	seconds, hasPosition := in.PlaybackPosition()
+	if hasPosition {
+		s.positionSec = seconds
+		const ptsHz = 90000
+		s.currentPTS = -1
+		if ticks := math.Round(seconds * ptsHz); ticks < float64(math.MaxInt64) {
+			s.currentPTS = int64(ticks)
+		}
+	}
+	position, pts := s.positionSec, s.currentPTS
 	curMode := s.mode
 	pointer := s.pointer
 	if curMode == disc.Play && in.Action == "key" &&
 		(in.Key == "back" || in.Key == "topMenu" || in.Key == "popupMenu") {
-		s.mu.Unlock()
-		return s.requestWarmMenu(ctx, in.Key)
+		var viewerPosition *float64
+		if hasPosition {
+			viewerPosition = &position
+		}
+		return s.requestWarmMenuLocked(ctx, in.Key, viewerPosition)
 	}
 	if curMode == disc.Play && in.Action == "playback" {
 		s.menuRequested = true
 	}
-	pts := s.currentPTS
 	sigCh := s.stateSignal
 	s.mu.Unlock()
 
@@ -971,17 +983,10 @@ func (s *Session) HandleInput(ctx context.Context, in disc.DiscInput) (disc.Disc
 		})
 
 	case "playback":
-		pos := 0.0
-		if in.PositionSeconds != nil {
-			pos = *in.PositionSeconds
-		}
-		s.mu.Lock()
-		s.positionSec = pos
-		s.mu.Unlock()
 		if s.sink != nil {
 			err = s.sink.NotifyPlayback(ctx, PlaybackEvent{
 				Event:           in.Event,
-				PositionSeconds: pos,
+				PositionSeconds: position,
 				SentAt:          now,
 			})
 		}
@@ -1038,6 +1043,18 @@ func (s *Session) playMenusLocked() *disc.DiscMenus {
 	return &disc.DiscMenus{Top: s.topMenuAvail, Popup: s.popupAvail}
 }
 
+func (s *Session) updateTitleLocked(ev MediaEvent) bool {
+	title := disc.DiscTitle{Number: ev.Title, Chapters: ev.Chapters, Name: ev.TitleName}
+	if s.mode == disc.Ended || (s.title != nil && *s.title == title) {
+		return false
+	}
+	s.title = &title
+	s.state.Title = cloneTitle(s.title)
+	s.stateDirty = true
+	s.signalStateLocked()
+	return true
+}
+
 func (s *Session) updatePlayMenusLocked() bool {
 	if s.mode != disc.Play || s.state.Menus == nil {
 		return false
@@ -1052,13 +1069,17 @@ func (s *Session) updatePlayMenusLocked() bool {
 	return true
 }
 
-func (s *Session) requestWarmMenu(ctx context.Context, requested disc.DiscKey) (disc.DiscState, error) {
+// requestWarmMenuLocked takes ownership of the session lock and releases it
+// while calling the sidecar and waiting for the authored response.
+func (s *Session) requestWarmMenuLocked(ctx context.Context, requested disc.DiscKey, viewerPosition *float64) (disc.DiscState, error) {
 	budget, cancel := context.WithTimeout(ctx, warmMenuWindow)
 	defer cancel()
-	s.mu.Lock()
+	viewerPTS := s.currentPTS
+	s.warmPosition = viewerPosition
 	defer func() {
 		s.menuRequested = false
 		s.warmMenuKey = ""
+		s.warmPosition = nil
 		s.mu.Unlock()
 	}()
 
@@ -1075,7 +1096,11 @@ func (s *Session) requestWarmMenu(ctx context.Context, requested disc.DiscKey) (
 			continue
 		}
 		s.menuRequested, s.warmMenuKey, s.warmRejected = true, key, false
-		ev := KeyEvent{Seq: s.inputSeq.Add(1), Key: key, Action: KeyPress, PTS: s.currentPTS, SentAt: time.Now()}
+		pts := s.currentPTS
+		if viewerPosition != nil {
+			pts = viewerPTS
+		}
+		ev := KeyEvent{Seq: s.inputSeq.Add(1), Key: key, Action: KeyPress, PTS: pts, SentAt: time.Now()}
 		s.mu.Unlock()
 
 		wait := warmMenuWindow
@@ -1409,6 +1434,9 @@ func (e *Engine) Start(ctx context.Context, d disc.Disc) (disc.DiscState, error)
 	}
 	d.Context = sess.ctx
 	if err := sc.Start(ctx, d, sess); err != nil {
+		if sess.log != nil && ctx.Err() == nil {
+			sess.log.WarnContext(ctx, "BD-J menu runtime failed to start", "error", err)
+		}
 		_ = sess.Close()
 		_ = sc.Close()
 		return disc.DiscState{}, fmt.Errorf("bdj/stream: start sidecar: %w", err)

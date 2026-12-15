@@ -1,0 +1,16 @@
+{
+  "device": {
+    "id": "iphone12",
+    "model": "iPhone 12",
+    "os": "iOS 18.6.2"
+  },
+  "app": {
+    "name": "Infuse",
+    "version": "8.5.12"
+  },
+  "state": "setup_blocked",
+  "observations": [],
+  "evidence": [
+    "Infuse reached the lab Ether over Jellyfin and rejected the dedicated viewer credentials during setup. No playback attempt reached Ether."
+  ]
+}

@@ -3,7 +3,7 @@ import { t } from "../../i18n";
 import type { Source } from "../../lib/contract";
 import { textOf } from "../../lib/extend";
 import { SourceEditor } from "../collections/SourceEditor";
-import type { CatalogueSource } from "./api";
+import { libraryKindLabel, type CatalogueSource, type LibraryKind } from "./api";
 
 export function libraryListSourceID(mediaType: string, source: Source) {
   return `list:${mediaType}:${JSON.stringify(source)}`;
@@ -15,27 +15,29 @@ export function LibraryListSourceFields({
   onChange,
   type,
   onType,
+  kinds,
 }: {
   choice: CatalogueSource;
   source: Source;
   onChange: (source: Source) => void;
-  type: "movie" | "show";
-  onType?: (type: "movie" | "show") => void;
+  type: string;
+  onType?: (type: string) => void;
+  kinds?: LibraryKind[];
 }) {
   const descriptor = choice.descriptor;
   if (!descriptor) return null;
+  const kindOptions = (kinds ?? [])
+    .filter((kind) => choice.mediaTypes.includes(kind.key))
+    .map((kind) => ({ value: kind.key, label: libraryKindLabel(kind) }));
   return (
     <>
-      {onType && choice.mediaTypes.length > 1 && descriptor.meta?.editor !== "tmdbChart" ? (
+      {onType && kindOptions.length > 1 && descriptor.meta?.editor !== "tmdbChart" ? (
         <Field label={t("Media type")}>
           <Segmented
             ariaLabel={t("Media type")}
             value={type}
-            onChange={(value) => onType(value === "show" ? "show" : "movie")}
-            options={[
-              { value: "movie", label: t("Movies") },
-              { value: "show", label: t("TV shows") },
-            ]}
+            onChange={onType}
+            options={kindOptions}
           />
         </Field>
       ) : null}
@@ -49,12 +51,14 @@ export function LibraryListSourceFields({
         onRemove={() => {}}
         onChange={(next) => {
           if (descriptor.meta?.editor === "tmdbChart") {
-            onType?.("mediaType" in next && next.mediaType === "show" ? "show" : "movie");
-            if (!onType && "mediaType" in next && next.mediaType !== type) return;
+            if ("mediaType" in next && typeof next.mediaType === "string") {
+              onType?.(next.mediaType);
+              if (!onType && next.mediaType !== type) return;
+            }
           }
           onChange(next);
         }}
-        mediaType={onType ? undefined : type}
+        mediaType={onType ? undefined : type === "movie" || type === "show" ? type : undefined}
         label={textOf(descriptor.label)}
       />
     </>

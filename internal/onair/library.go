@@ -3,6 +3,7 @@ package onair
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -17,10 +18,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/image/draw"
@@ -70,58 +73,53 @@ func (s *Service) libraryInfo(ctx context.Context, a Asset) (LibraryAsset, error
 	if e := s.db.QueryRowContext(ctx, "SELECT created_at FROM onair_assets WHERE digest=?", a.Digest).Scan(&v.CreatedAt); e != nil {
 		return v, e
 	}
-	for _, entry := range []struct{ table, kind string }{{"onair_looks", "style"}, {"onair_reels", "reel"}, {"livetv_channels", "channel"}} {
-		if entry.kind == "channel" {
-			ok, e := s.hasChannelAssets(ctx)
-			if e != nil {
-				return v, e
-			}
-			if !ok {
-				continue
-			}
+	channels, err := s.channelAssetRefs(ctx, s.db)
+	if err != nil {
+		return v, err
+	}
+	query := `SELECT 'style',l.id,l.data FROM onair_look_assets a JOIN onair_looks l ON l.id=a.look_id WHERE a.digest=?
+        UNION ALL SELECT 'reel',r.id,r.data FROM onair_reels r WHERE r.id IN
+        (SELECT reel_id FROM onair_reel_clips WHERE source_digest=?)`
+	args := []any{a.Digest, a.Digest}
+	if channels != "" {
+		query += " UNION ALL SELECT 'channel',c.id,c.data FROM " + channels + " a JOIN livetv_channels c ON c.id=a.channel_id WHERE a.digest=?"
+		args = append(args, a.Digest)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return v, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, id, raw string
+		if err := rows.Scan(&kind, &id, &raw); err != nil {
+			return v, err
 		}
-		query := "SELECT id,data FROM " + entry.table + " WHERE data LIKE ?"
-		if entry.kind == "reel" {
-			query = "SELECT id,data FROM onair_reels WHERE id IN (SELECT reel_id FROM onair_reel_clips WHERE source_digest=?)"
+		var record struct{ Name string }
+		if err := json.Unmarshal([]byte(raw), &record); err != nil {
+			return v, err
 		}
-		arg := "%" + a.Digest + "%"
-		if entry.kind == "reel" {
-			arg = a.Digest
+		if record.Name == "" {
+			record.Name = id
 		}
-		rows, e := s.db.QueryContext(ctx, query, arg)
-		if e != nil {
-			return v, e
-		}
-		for rows.Next() {
-			var id, data string
-			if e = rows.Scan(&id, &data); e != nil {
-				rows.Close()
-				return v, e
+		v.UsedBy = append(v.UsedBy, LibraryUse{Kind: kind, ID: id, Name: record.Name})
+		if kind == "style" {
+			var look Look
+			if err := json.Unmarshal([]byte(raw), &look); err != nil {
+				return v, err
 			}
-			var record struct {
-				Name   string            `json:"name"`
-				Scenes []json.RawMessage `json:"scenes"`
-			}
-			_ = json.Unmarshal([]byte(data), &record)
-			name := record.Name
-			if name == "" {
-				name = id
-			}
-			v.UsedBy = append(v.UsedBy, LibraryUse{Kind: entry.kind, ID: id, Name: name})
-			for _, raw := range record.Scenes {
-				if strings.Contains(string(raw), a.Digest) {
-					var sc struct{ ID, Name string }
-					_ = json.Unmarshal(raw, &sc)
-					v.UsedBy = append(v.UsedBy, LibraryUse{Kind: "style", ID: id, Name: sc.Name, Scene: sc.ID})
+			seen := map[string]bool{}
+			mapLookAssets(&look, func(value, _ string, sc *StyleScene) string {
+				if value == a.Digest && sc != nil && !seen[sc.ID] {
+					seen[sc.ID] = true
+					v.UsedBy = append(v.UsedBy, LibraryUse{Kind: kind, ID: id, Name: sc.Name, Scene: sc.ID})
 				}
-			}
-
+				return value
+			})
 		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return v, e
-		}
+	}
+	if err := rows.Err(); err != nil {
+		return v, err
 	}
 	return v, nil
 }
@@ -142,36 +140,57 @@ func (s *Service) libraryAsset(ctx context.Context, d string) (LibraryAsset, err
 	return s.libraryInfo(ctx, a)
 }
 
-// recordFacts probes media dimensions and duration and stores them on the row.
-// b is the asset's bytes when the caller holds them; path is its file.
-func (s *Service) recordFacts(ctx context.Context, a Asset, b []byte, path string) Asset {
-	a.DurationMS, a.Width, a.Height = 0, 0, 0
-	if a.Kind == "image" {
-		var r io.Reader
-		if b != nil {
-			r = bytes.NewReader(b)
-		} else if f, e := os.Open(path); e == nil {
+// probeAssetFacts returns nil for media that could not be read. The row
+// stays pending rather than storing a successful zero-duration result.
+func (s *Service) probeAssetFacts(ctx context.Context, kind string, b []byte, path string) *assetFacts {
+	switch kind {
+	case "image":
+		var r io.Reader = bytes.NewReader(b)
+		if b == nil {
+			f, err := os.Open(path)
+			if err != nil {
+				return nil
+			}
 			defer f.Close()
 			r = f
 		}
-		if r != nil {
-			if c, _, e := image.DecodeConfig(r); e == nil {
-				a.Width, a.Height = c.Width, c.Height
+		c, _, err := image.DecodeConfig(r)
+		if err != nil {
+			if isSVGDocument(b) {
+				return &assetFacts{}
 			}
+			return nil
 		}
-	}
-	if (a.Kind == "audio" || a.Kind == "video" || a.Kind == "reel") && s.o.Probe != nil {
-		if info, e := s.o.Probe(ctx, path); e == nil {
-			a.DurationMS = info.Duration.Milliseconds()
-			if st := info.Video(); st != nil {
-				a.Width, a.Height = st.Width, st.Height
-			}
+		return &assetFacts{width: c.Width, height: c.Height}
+	case "audio", "video", "reel":
+		if s.o.Probe == nil || path == "" {
+			return nil
 		}
+		info, err := s.o.Probe(ctx, path)
+		if err != nil || info == nil || info.Duration <= 0 {
+			return nil
+		}
+		return mediaAssetFacts(info)
+	default:
+		return &assetFacts{}
 	}
-	if _, e := s.db.ExecContext(ctx, "UPDATE onair_assets SET duration_ms=?,width=?,height=? WHERE digest=?", a.DurationMS, a.Width, a.Height, a.Digest); e != nil {
-		s.o.Logger.Warn("onair asset facts not saved", "asset", a.Digest, "err", e)
+}
+
+func (s *Service) recordFacts(ctx context.Context, a Asset, b []byte, path string) Asset {
+	facts := s.probeAssetFacts(ctx, a.Kind, b, path)
+	if facts == nil {
+		return a
 	}
+	s.storeAssetFacts(ctx, a.Digest, facts)
+	a.DurationMS, a.Width, a.Height = facts.durationMS, facts.width, facts.height
 	return a
+}
+
+func (s *Service) storeAssetFacts(ctx context.Context, digest string, facts *assetFacts) {
+	if _, err := s.db.ExecContext(ctx, "UPDATE onair_assets SET duration_ms=?,width=?,height=? WHERE digest=? AND duration_ms IS NULL",
+		facts.durationMS, facts.width, facts.height, digest); err != nil {
+		s.o.Logger.Warn("onair asset facts not saved", "asset", digest, "err", err)
+	}
 }
 
 // backfillFacts probes assets stored before media facts existed, one at a time.
@@ -217,34 +236,22 @@ func (s *Service) reelLocalMediaPath(ctx context.Context, a LibraryAsset) string
 	if a.Source != "" {
 		w, h := s.workingSize()
 		s.mu.Lock()
-		var candidate string
-		for _, m := range s.reelClipIndex {
-			if m.Link && m.Source == a.Source {
-				key := linkCacheKey(m.Source, w, h, m.LoudnessMatch, m.TrimSilence)
-				if ent, ok := s.linkCache[key]; ok && ent.Path != "" {
-					candidate = ent.Path
-					break
-				}
-			}
-		}
-		if candidate == "" {
-			for _, loudness := range []bool{true, false} {
-				for _, trim := range []bool{true, false} {
-					key := linkCacheKey(a.Source, w, h, loudness, trim)
-					if ent, ok := s.linkCache[key]; ok && ent.Path != "" {
-						candidate = ent.Path
-						break
-					}
-				}
-				if candidate != "" {
-					break
+		var candidates []linkEntry
+		for _, loudness := range []bool{true, false} {
+			for _, trim := range []bool{true, false} {
+				key := linkCacheKey(a.Source, w, h, loudness, trim)
+				if ent, ok := s.linkCache[key]; ok {
+					candidates = append(candidates, ent)
 				}
 			}
 		}
 		s.mu.Unlock()
-		if candidate != "" {
-			if st, err := os.Stat(candidate); err == nil && st.Size() > 0 {
-				return candidate
+		sort.SliceStable(candidates, func(i, j int) bool {
+			return candidates[i].LastAired.After(candidates[j].LastAired)
+		})
+		for _, ent := range candidates {
+			if _, err := nonemptyClipFile(ent.Path); err == nil {
+				return ent.Path
 			}
 		}
 	}
@@ -256,9 +263,11 @@ func (s *Service) reelLocalMediaPath(ctx context.Context, a LibraryAsset) string
 	for rows.Next() {
 		var clipID string
 		if rows.Scan(&clipID) == nil && clipID != "" {
-			p := filepath.Join(s.o.Dir, "reel-"+clipID+".mp4")
-			if st, err := os.Stat(p); err == nil && st.Size() > 0 {
-				return p
+			s.mu.Lock()
+			path := s.reelReady[clipID]
+			s.mu.Unlock()
+			if _, err := nonemptyClipFile(path); err == nil {
+				return path
 			}
 		}
 	}
@@ -352,7 +361,7 @@ func (s *Service) fetchLinkPoster(ctx context.Context, raw string) ([]byte, erro
 	if err != nil || len(data) == 0 {
 		return nil, ErrNotFound
 	}
-	src, _, err := image.Decode(bytes.NewReader(data))
+	src, err := kitimages.DecodeRaster(data)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -399,8 +408,7 @@ func (s *Service) libraryDerived(ctx context.Context, a LibraryAsset, wave bool)
 			}
 		}
 		if a.Kind == "image" {
-			var e error
-			src, _, e = image.Decode(bytes.NewReader(data))
+			src, e = kitimages.DecodeRaster(data)
 			if e != nil {
 				return nil, e
 			}
@@ -548,9 +556,9 @@ func (s *Service) LibraryRoutes(r chi.Router) {
 	r.Post("/assets/{id}/trim", s.trimLibraryAsset)
 }
 func (s *Service) replaceLibraryAsset(w http.ResponseWriter, r *http.Request) {
-	old, e := s.libraryAsset(r.Context(), chi.URLParam(r, "id"))
+	old, e := s.libraryAssetRow(r.Context(), chi.URLParam(r, "id"))
 	if e != nil {
-		result(w, nil, e)
+		assetResult(w, r, nil, e)
 		return
 	}
 	if !multipart(w, r, assetLimit) {
@@ -559,74 +567,107 @@ func (s *Service) replaceLibraryAsset(w http.ResponseWriter, r *http.Request) {
 	defer r.MultipartForm.RemoveAll()
 	f, h, e := r.FormFile("file")
 	if e != nil {
-		result(w, nil, e)
+		assetResult(w, r, nil, e)
 		return
 	}
 	defer f.Close()
-	a, e := s.UploadAsset(r.Context(), h.Filename, old.Kind, old.License, f)
+	ctx := r.Context()
+	data, mime, facts, e := s.prepareAssetUpload(ctx, old.Kind, old.License, f)
 	if e != nil {
-		result(w, nil, e)
+		assetResult(w, r, nil, e)
 		return
 	}
-	if a.Digest == old.Digest {
-		result(w, old, nil)
-		return
-	}
-	s.assetMu.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			s.assetMu.Unlock()
+	a, stored, content := s.assetUpload(ctx, h.Filename, old.Kind, old.License, mime, data)
+	if a.Digest != old.Digest {
+		if e = s.replaceAssetReferences(ctx, old, a, stored, content, data, facts); e != nil {
+			assetResult(w, r, nil, e)
+			return
 		}
-	}()
-	tx, e := s.db.BeginTx(r.Context(), nil)
-	if e != nil {
-		result(w, nil, e)
-		return
+		s.notifyLookChanged(ctx)
+	}
+	v, e := s.libraryAsset(ctx, a.Digest)
+	assetResult(w, r, v, e)
+}
+
+func (s *Service) replaceAssetReferences(ctx context.Context, old, asset Asset, stored string, content, data []byte, facts *assetFacts) error {
+	s.assetMu.Lock()
+	defer s.assetMu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
 	defer tx.Rollback()
-	tables := []string{"onair_looks", "onair_families", "onair_reels"}
-	if ok, _ := s.hasChannelAssets(r.Context()); ok {
-		tables = append(tables, "livetv_channels")
+	if err = lockReelBudget(ctx, tx); err != nil {
+		return err
 	}
-	for _, table := range tables {
-		if _, e = tx.ExecContext(r.Context(), "UPDATE "+table+" SET data=REPLACE(data,?,?) WHERE data LIKE ?", old.Digest, a.Digest, "%"+old.Digest+"%"); e != nil {
-			result(w, nil, e)
-			return
+	var oldKind string
+	if err = tx.QueryRowContext(ctx, "SELECT kind FROM onair_assets WHERE digest=?", old.Digest).Scan(&oldKind); errors.Is(err, sql.ErrNoRows) || (err == nil && oldKind != old.Kind) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	defer func() {
+		// A rollback leaves the database unchanged; clean up any staged file
+		// that did not become shared with another upload.
+		_ = tx.Rollback()
+		s.removeUnreferenced(context.WithoutCancel(ctx), asset.Digest)
+	}()
+	if err = s.writeUploadedAsset(ctx, tx, asset, stored, content, data, facts); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE onair_assets SET
+        source=CASE WHEN source='' THEN ? ELSE source END,
+        attribution=CASE WHEN attribution='' THEN ? ELSE attribution END WHERE digest=?`,
+		old.Source, old.Attribution, asset.Digest); err != nil {
+		return err
+	}
+	looks, err := replaceLookAsset(ctx, tx, old.Digest, asset.Digest)
+	if err != nil {
+		return err
+	}
+	channels, err := s.channelAssetRefs(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if channels != "" {
+		if err = replaceChannelAsset(ctx, tx, channels, old.Digest, asset.Digest); err != nil {
+			return err
 		}
 	}
-	if _, e = tx.ExecContext(r.Context(), "UPDATE onair_reel_clips SET data=REPLACE(data,?,?) WHERE data LIKE ?", old.Digest, a.Digest, "%"+old.Digest+"%"); e != nil {
-		result(w, nil, e)
-		return
+	// A reel import owns its original source, including any normalized master
+	// made from it. Keep that byte record until the last clip is removed.
+	if _, err = tx.ExecContext(ctx, `UPDATE onair_assets SET kind='reel' WHERE digest=?
+        AND EXISTS(SELECT 1 FROM onair_reel_clips WHERE source_digest=?)`, old.Digest, old.Digest); err != nil {
+		return err
 	}
-	for _, q := range []string{"INSERT INTO onair_look_assets(look_id,digest) SELECT look_id,? FROM onair_look_assets WHERE digest=? ON CONFLICT(look_id,digest) DO NOTHING", "UPDATE onair_reel_clips SET source_digest=? WHERE source_digest=?"} {
-		if _, e = tx.ExecContext(r.Context(), q, a.Digest, old.Digest); e != nil {
-			result(w, nil, e)
-			return
+	if err = s.deleteUnusedAsset(ctx, tx, old.Digest, false); err != nil {
+		return err
+	}
+	// Serialize commitment and publication with render planning. Rebuild the
+	// affected hashes before waking the demand-driven scheduler.
+	s.mu.Lock()
+	err = tx.Commit()
+	if err == nil {
+		s.lookRevision++
+		for _, look := range looks {
+			s.looks[look.ID] = look
 		}
 	}
-	if _, e = tx.ExecContext(r.Context(), "DELETE FROM onair_look_assets WHERE digest=?", old.Digest); e == nil {
-		_, e = tx.ExecContext(r.Context(), "DELETE FROM onair_assets WHERE digest=?", old.Digest)
+	s.mu.Unlock()
+	if err != nil {
+		return err
 	}
-	if e == nil {
-		_, e = tx.ExecContext(r.Context(), "DELETE FROM onair_asset_replicas WHERE digest=?", old.Digest)
+	for _, look := range looks {
+		s.refreshLookHashes(look)
 	}
-	if e == nil {
-		e = tx.Commit()
+	s.removeUnreferenced(ctx, old.Digest)
+	if stored == "db" {
+		s.announceAssets(ctx)
 	}
-	if e != nil {
-		result(w, nil, e)
-		return
-	}
-	s.removeUnreferenced(r.Context(), old.Digest)
-	s.assetMu.Unlock()
-	locked = false
-	if s.o.Changed != nil {
-		_ = s.o.Changed(r.Context())
-	}
-	v, e := s.libraryAsset(r.Context(), a.Digest)
-	result(w, v, e)
+	s.WakeUpcoming()
+	return nil
 }
+
 func (s *Service) trimLibraryAsset(w http.ResponseWriter, r *http.Request) {
 	a, e := s.libraryAssetRow(r.Context(), chi.URLParam(r, "id"))
 	if e != nil {
@@ -690,7 +731,7 @@ func (s *Service) trimLibraryAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	asset, e := s.UploadAsset(r.Context(), name, a.Kind, a.License, io.LimitReader(file, assetLimit+1))
 	if e != nil {
-		result(w, nil, e)
+		assetResult(w, r, nil, e)
 		return
 	}
 	if _, e = s.db.ExecContext(r.Context(), "UPDATE onair_assets SET source=?,attribution=? WHERE digest=?", a.Source, a.Attribution, asset.Digest); e != nil {

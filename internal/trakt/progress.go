@@ -54,15 +54,30 @@ ALTER TABLE trakt_progress_cursor ADD COLUMN audit_attempted BIGINT NOT NULL DEF
 ALTER TABLE trakt_progress_cursor ADD COLUMN audit_pending INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE trakt_progress_item ADD COLUMN observed BIGINT NOT NULL DEFAULT 0;
 `)
+	store.Register("trakt", 7, `
+ALTER TABLE trakt_progress_item ADD COLUMN match_data TEXT NOT NULL DEFAULT '';
+ALTER TABLE trakt_progress_item ADD COLUMN match_attempted BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX trakt_progress_match_queue ON trakt_progress_item(user_id, section, match_attempted, event_at, trakt_id)
+  WHERE rating_key=0 AND match_data<>'';
+`)
+	store.Register("trakt", 8, `
+ALTER TABLE trakt_progress_item ADD COLUMN provider_fingerprint TEXT NOT NULL DEFAULT '';
+ALTER TABLE trakt_progress_item ADD COLUMN binding_rekeyed INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX trakt_progress_pending ON trakt_progress_item(user_id, section, match_attempted, event_at, trakt_id)
+  WHERE match_data<>'';
+CREATE INDEX trakt_progress_binding ON trakt_progress_item(rating_key,user_id);
+`)
 	store.RegisterViewerTable("trakt", "trakt_progress_cursor", "user_id", store.ViewerMergeDrop)
 	store.RegisterViewerTable("trakt", "trakt_progress_item", "user_id", store.ViewerMergeDrop)
 	store.RegisterViewerTable("trakt", "trakt_progress_echo", "user_id", store.ViewerMergeDrop)
 }
 
-// ProgressCatalog resolves external identities entirely within the local catalogue.
+// ProgressCatalog resolves external identities and mirrors missing episodes during a check.
 type ProgressCatalog interface {
 	KeysByProviderID(context.Context, string, string, []core.MediaType) ([]core.RatingKey, error)
 	StoredTitle(context.Context, core.RatingKey) (*core.Title, error)
+	MaterializeEpisodeSeason(context.Context, core.RatingKey)
+	MaterializeEpisodeIDs(context.Context, core.RatingKey)
 }
 
 type Direction string
@@ -185,7 +200,7 @@ func (c *Client) ProgressUnmatched(ctx context.Context, userID int64, offset int
 }
 
 // CheckProgress schedules a viewer's check without performing I/O on the caller's
-// path. Manual checks bypass the use throttle, but still respect the link's lease
+// path. Manual checks bypass the use throttle and read complete history, while respecting the link's lease
 // and any server-directed cooldown.
 func (c *Client) CheckProgress(userID int64, manual bool) {
 	if c == nil || c.progressState == nil || c.progressCatalog == nil || userID <= 0 || !c.Enabled() {

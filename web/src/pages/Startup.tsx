@@ -15,6 +15,7 @@ import { useEffect, useRef, useState } from "react";
 import { EtherMark } from "../components/brand";
 import { MutationError } from "../components/feedback";
 import { PasswordInput } from "../components/fields";
+import { DatabaseMoveProgress } from "../components/DatabaseMoveProgress";
 import { ServerProgress, StartFailure, useServerReconnect } from "../components/ServerProgress";
 import { t, tx } from "../i18n";
 import { LanguagePicker } from "../i18n/react";
@@ -49,6 +50,37 @@ export default function Startup({ onReady }: { onReady: () => void }) {
   }, [state.step, onReady]);
 
   const failed = state.step === "failed";
+  const recoverable = failed && Boolean(status?.failure?.recoverable);
+  // The owner's sign-in outlives retries, as the server's does.
+  const [token, setToken] = useState("");
+  const [granted, setGranted] = useState(false);
+  // Why the start failed: only the signed-in owner can read it.
+  const [detail, setDetail] = useState("");
+  const attempt = status?.attempt;
+  useEffect(() => {
+    if (!recoverable || (!token && !granted)) {
+      setDetail("");
+      return;
+    }
+    let live = true;
+    recoveryApi.details(token).then(
+      (d) => {
+        if (live) setDetail(d.detail);
+      },
+      (e) => {
+        if (!live) return;
+        setDetail("");
+        // An expired sign-in asks for a new one.
+        if (e instanceof ApiError && e.status === 401) {
+          setToken("");
+          setGranted(false);
+        }
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [recoverable, token, granted, attempt]);
   usePageTitle([failed ? t("Couldn't start") : t("Starting")]);
   const headline = !status
     ? t("Connecting to Ether…")
@@ -88,10 +120,12 @@ export default function Startup({ onReady }: { onReady: () => void }) {
           </p>
         </div>
         {failed && status ? (
-          <StartFailure status={status} />
+          <StartFailure status={status} detail={recoverable ? detail : undefined} />
         ) : (
           <Card className="reveal p-5 shadow-lg sm:p-6">
-            {status ? (
+            {status?.databaseMove?.kind === "move" ? (
+              <DatabaseMoveProgress {...status.databaseMove} />
+            ) : status ? (
               <ServerProgress kind="startup" state={state} />
             ) : (
               <div className="flex items-center gap-3 text-sm text-fg-muted" role="status">
@@ -103,7 +137,7 @@ export default function Startup({ onReady }: { onReady: () => void }) {
             )}
           </Card>
         )}
-        {failed && status?.failure?.recoverable ? <Recovery /> : null}
+        {recoverable ? <Recovery token={token} onToken={setToken} onGranted={setGranted} /> : null}
         {status?.version ? (
           <p className="mt-6 text-center text-xs text-fg-subtle">
             {t("Ether {version}", { version: status.version })}
@@ -123,10 +157,17 @@ type Method = "local" | "plex" | "code";
  * password, Plex, or the one-time recovery code Ether wrote to its data
  * folder; before setup is finished the local network needs none.
  */
-function Recovery() {
+function Recovery({
+  token,
+  onToken: setToken,
+  onGranted,
+}: {
+  token: string;
+  onToken: (token: string) => void;
+  onGranted: (granted: boolean) => void;
+}) {
   const [access, setAccess] = useState<RecoveryAccess | null>(null);
   const [method, setMethod] = useState<Method>("local");
-  const [token, setToken] = useState("");
   const [data, setData] = useState<{
     snapshots: LocalBackup[];
     undo: RecoveryBackups["undo"];
@@ -140,9 +181,10 @@ function Recovery() {
   useEffect(() => {
     recoveryApi.access().then((a) => {
       setAccess(a);
+      onGranted(Boolean(a.granted));
       setMethod(a.local ? "local" : a.plex ? "plex" : "code");
     }, setError);
-  }, []);
+  }, [onGranted]);
   const allowed = Boolean(access?.granted || token);
   useEffect(() => {
     if (!allowed) return;

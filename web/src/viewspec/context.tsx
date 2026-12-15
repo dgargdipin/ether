@@ -108,10 +108,16 @@ export function textIn(value: Value | undefined, scope: unknown, root: unknown):
   return resolved === undefined || resolved === null ? "" : String(resolved);
 }
 
+const missingBindings = new WeakMap<Record<string, unknown>, Set<string>>();
+
+export function hasMissingBinding(props: Record<string, unknown>, ...keys: string[]): boolean {
+  return keys.some((key) => missingBindings.get(props)?.has(key));
+}
+
 /**
- * Resolve widget props against a scope. Field references become their data
- * values anywhere inside the props object (bounded depth); everything else
- * passes through. This is still only field lookup, never computation.
+ * Resolve every reference in the spec's props. Walk the JSON iteratively so
+ * payload nesting has no separate renderer limit. Data returned by a lookup
+ * is copied as-is, even if it happens to include an object shaped like a ref.
  */
 export function resolveProps(
   props: Record<string, unknown> | undefined,
@@ -119,17 +125,33 @@ export function resolveProps(
   root: unknown,
 ): Record<string, unknown> {
   if (!props) return {};
-  const walk = (value: unknown, depth: number): unknown => {
-    if (isFieldRef(value)) return resolveIn(scope, root, value);
-    if (depth >= 4 || value === null || typeof value !== "object") return value;
-    if (Array.isArray(value)) return value.map((item) => walk(item, depth + 1));
-    const out: Record<string, unknown> = {};
-    for (const [key, child] of Object.entries(value)) {
-      out[key] = walk(child, depth + 1);
+  const resolved: Record<string, unknown> = {};
+  const missing = new Set<string>();
+  for (const [prop, source] of Object.entries(props)) {
+    const pending = [{ target: resolved as object, key: prop, value: source }];
+    while (pending.length > 0) {
+      const { target, key, value } = pending.pop()!;
+      let result = value;
+      if (isFieldRef(value) && Object.keys(value).length === 1) {
+        result = resolveIn(scope, root, value);
+        if (result === undefined) missing.add(prop);
+      } else if (value !== null && typeof value === "object") {
+        const copy = Array.isArray(value) ? new Array<unknown>(value.length) : {};
+        for (const [childKey, child] of Object.entries(value).reverse()) {
+          pending.push({ target: copy, key: childKey, value: child });
+        }
+        result = copy;
+      }
+      Object.defineProperty(target, key, {
+        value: result,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
-    return out;
-  };
-  return walk(props, 0) as Record<string, unknown>;
+  }
+  if (missing.size > 0) missingBindings.set(resolved, missing);
+  return resolved;
 }
 
 /** Rows for tables and repeats: missing reads as empty, non-arrays as empty. */
@@ -149,4 +171,13 @@ export function numberIn(ref: FieldRef, scope: unknown, root: unknown): number {
 export function visible(when: FieldRef | undefined, scope: unknown, root: unknown): boolean {
   if (!when) return true;
   return Boolean(resolveIn(scope, root, when));
+}
+
+/** A change to a result set starts that group's pagination over. */
+export function updateViewFilters(
+  view: PluginViewContextValue,
+  pageKey: string | null,
+  patch: Record<string, string | undefined>,
+) {
+  view.setParams(pageKey === null ? patch : { [pageKey]: undefined, ...patch });
 }

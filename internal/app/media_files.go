@@ -26,14 +26,15 @@ func (a *App) openMediaFiles(disk segcache.DiskUsageFunc) error {
 		}
 	}
 	files, err := blobcache.Open(dir, blobcache.Options{
-		Disabled:     !persistent,
-		SweepPeriod:  -1,
-		DiskUsage:    disk,
-		Unified:      true,
-		Shared:       a.cache.Shared(),
-		CheckVolume:  a.cache.CheckVolume,
-		PoolCapacity: a.cache.MediaFileCapacity,
-		MakeFileRoom: a.cache.MakeFileRoom,
+		Disabled:        !persistent,
+		SweepPeriod:     -1,
+		DiskUsage:       disk,
+		Unified:         true,
+		Shared:          a.cache.Shared(),
+		CheckVolume:     a.cache.CheckVolume,
+		PoolCapacity:    a.cache.MediaFileCapacity,
+		MakeFileRoom:    a.cache.MakeFileRoom,
+		MakeStagingRoom: a.cache.MakeStagingRoom,
 	})
 	if err != nil {
 		return err

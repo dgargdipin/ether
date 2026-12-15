@@ -15,7 +15,7 @@ func TestPlexPreparingErrorMappingAndRetryableDecision(t *testing.T) {
 	s := &Server{log: slog.Default()}
 	prepErr := &core.PreparingError{RetryAfter: 7 * time.Second}
 
-	if got := playbackMessage(prepErr); got != "Finding a source…" {
+	if got := playbackMessage(prepErr); got != "Getting playback ready…" {
 		t.Fatalf("playbackMessage(PreparingError) = %q", got)
 	}
 

@@ -1,5 +1,5 @@
-import type { Layer, Value } from "../scene-renderer";
-import { valueAt } from "./keyframes";
+import type { Layer, SceneBindings, Value } from "../scene-renderer";
+import { isAnimated, replaceKeyframes, valueAt } from "./keyframes";
 export const presets = [
   "fade-in",
   "pop",
@@ -21,34 +21,72 @@ export const presets = [
   "wipe-out",
 ] as const;
 export type AnimationPreset = (typeof presets)[number];
-export function applyAnimation(layer: Layer, preset: AnimationPreset, duration: number): Layer {
-  const timing = layer as Layer & { start?: number; end?: number };
-  const start = timing.start || 0,
-    end = timing.end || duration,
-    span = Math.min(0.8, (end - start) / 3);
+function animatedProperty(preset: AnimationPreset): "x" | "y" | "opacity" | "scale" | undefined {
+  if (preset === "fade-in" || preset === "fade-out") return "opacity";
+  if (preset === "pop" || preset === "pulse") return "scale";
+  if (preset === "slide-left" || preset === "slide-right") return "x";
+  if (preset === "slide-up" || preset === "slide-down" || preset === "drop" || preset === "float")
+    return "y";
+}
+
+export function bindsAnimationProperty(layer: Layer, preset: AnimationPreset): boolean {
+  const prop = animatedProperty(preset);
+  const value = prop && layer[prop];
+  const bound = (value: unknown) => typeof value === "string" && /\{[^{}]+\}/.test(value);
+  return isAnimated(value) ? value.keys.some((key) => bound(key[1])) : bound(value);
+}
+
+export function applyAnimation(
+  layer: Layer,
+  preset: AnimationPreset,
+  duration: number,
+  bindings?: SceneBindings,
+): Layer {
+  const start = layer.start || 0;
+  const end = layer.end || duration;
+  const span = Math.min(0.8, (end - start) / 3);
+  if (span <= 0) return layer;
+  const prop = animatedProperty(preset);
+  if (prop) {
+    if (!bindings && bindsAnimationProperty(layer, preset)) return layer;
+    const value = layer[prop];
+    const exit = preset === "fade-out" || preset === "drop";
+    const repeating = preset === "pulse" || preset === "float";
+    const from = exit ? end - span : start;
+    const to = exit || repeating ? end : start + span;
+    const fallback = prop === "scale" || prop === "opacity" ? 1 : 0;
+    const sampleTime = exit ? from : to;
+    const sampled = valueAt(value, sampleTime, bindings);
+    const base = sampled === undefined ? fallback : Number(sampled);
+    if (sampled === "" || !Number.isFinite(base)) return layer;
+    const original = isAnimated(value) ? value.keys : [];
+    if (repeating) {
+      return replaceKeyframes(
+        layer,
+        prop,
+        Array.from({ length: 9 }, (_, i) => [
+          start + ((end - start) * i) / 8,
+          base + (i % 2 ? (preset === "pulse" ? 0.08 : -18) : 0),
+          "inOut",
+        ]),
+      );
+    }
+    let first = 0;
+    let last = base;
+    if (exit) {
+      first = base;
+      last = preset === "drop" ? base + 1080 : 0;
+    } else if (preset.startsWith("slide-")) {
+      first = base + (/left|up/.test(preset) ? -160 : 160);
+    }
+    const keys: [number, Value, string?][] = original.filter(
+      (key) => key[0] < from || (!exit && key[0] > to),
+    );
+    keys.push([from, first], [to, last, "out"]);
+    return replaceKeyframes(layer, prop, keys);
+  }
   const out = { ...layer };
-  const animate = (prop: keyof Layer, a: Value, b: Value, exit = false) => {
-    Object.assign(out, {
-      [prop]: {
-        keys: [
-          [exit ? end - span : start, a],
-          [exit ? end : start + span, b, "out"],
-        ],
-      },
-    });
-  };
-  const n = (prop: keyof Layer, fallback: number) =>
-    Number(valueAt(layer[prop] as Value, start) ?? fallback);
-  if (preset === "fade-in") animate("opacity", 0, n("opacity", 1));
-  else if (preset === "fade-out") animate("opacity", n("opacity", 1), 0, true);
-  else if (preset === "pop") animate("scale", 0, n("scale", 1));
-  else if (preset.startsWith("slide-")) {
-    const horizontal = /left|right/.test(preset);
-    const prop = horizontal ? "x" : "y";
-    const v = n(prop, 0);
-    animate(prop, v + (/left|up/.test(preset) ? -160 : 160), v);
-  } else if (preset === "drop") animate("y", n("y", 0), n("y", 0) + 1080, true);
-  else if (preset.startsWith("wipe-"))
+  if (preset.startsWith("wipe-"))
     out.reveal = {
       wipe: preset === "wipe-out" ? "rtl" : "ltr",
       from: preset === "wipe-out" ? end - span : start,
@@ -56,19 +94,7 @@ export function applyAnimation(layer: Layer, preset: AnimationPreset, duration: 
       ease: "out",
       ...(preset === "wipe-out" ? { out: true } : {}),
     };
-  else if (preset === "pulse" || preset === "float") {
-    const prop = preset === "pulse" ? "scale" : "y";
-    const v = n(prop, preset === "pulse" ? 1 : 0);
-    Object.assign(out, {
-      [prop]: {
-        keys: Array.from({ length: 9 }, (_, i) => [
-          start + ((end - start) * i) / 8,
-          v + (i % 2 ? (preset === "pulse" ? 0.08 : -18) : 0),
-          "inOut",
-        ]),
-      },
-    });
-  } else {
+  else {
     const kind = preset === "glitch" ? "chroma" : preset;
     out.behave = [
       ...(layer.behave ?? []),

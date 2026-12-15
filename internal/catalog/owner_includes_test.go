@@ -361,23 +361,13 @@ func TestOwnerIncludesPostgresDDLAndBrowsePlan(t *testing.T) {
 		t.Fatalf("passive browseWhere changed after owner include:\nbefore: %s\nafter:  %s", whereBefore, whereAfter)
 	}
 
-	// Verify OwnerIncluded uses a single PK lookup in SQLite's query planner.
-	rows, err := db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT 1 FROM catalog_owner_includes WHERE key=?`, int64(movie.Key))
-	if err != nil {
-		t.Fatal(err)
+	// Verify OwnerIncluded uses a primary-key lookup.
+	plan := explainPlanLines(t, ctx, c, `SELECT 1 FROM catalog_owner_includes WHERE key=?`, int64(movie.Key))
+	want := "USING INTEGER PRIMARY KEY"
+	if store.DialectOf(db) == store.Postgres {
+		want = "using catalog_owner_includes_pkey"
 	}
-	defer rows.Close()
-	var details []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		details = append(details, detail)
-	}
-	plan := strings.Join(details, " | ")
-	if !strings.Contains(plan, "USING INTEGER PRIMARY KEY") {
+	if !strings.Contains(plan, want) {
 		t.Fatalf("OwnerIncluded query plan did not use primary key: %s", plan)
 	}
 }

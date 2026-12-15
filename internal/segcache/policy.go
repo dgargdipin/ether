@@ -69,6 +69,13 @@ type Metrics struct {
 func (c *Cache) Metrics() Metrics  { c.mu.Lock(); defer c.mu.Unlock(); return c.metrics }
 func (c *Cache) Directory() string { return c.dir }
 
+// PassThrough reports whether the current policy disables media retention.
+func (c *Cache) PassThrough() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.policy.Mode == "off"
+}
+
 func (c *Cache) SetPolicy(p Policy) {
 	if c.passThrough {
 		return
@@ -106,10 +113,13 @@ func (c *Cache) RecordProvenance(p core.CacheProvenance) {
 		return
 	}
 	r := c.releaseLocked(p.ReleaseID)
+	r.users++
+	defer c.releaseUse(r)
 	now := c.now()
 	c.mu.Unlock()
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
+	c.loadExperience(r)
 	c.mu.Lock()
 	e := &r.experience
 	if e.CachedAt.IsZero() {
@@ -280,10 +290,7 @@ func (c *Cache) run(ctx context.Context, expire bool) {
 		return
 	}
 	if c.shared == nil {
-		if err := c.indexDisk(ctx); err != nil && ctx.Err() == nil {
-			c.logger.Warn("cache accounting directory", "err", err)
-		}
-		c.trimPool()
+		c.accountLocal(ctx)
 	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -294,6 +301,8 @@ func (c *Cache) run(ctx context.Context, expire bool) {
 		case <-t.C:
 			if c.shared != nil {
 				c.shared.heartbeat()
+			} else if !c.indexed.Load() {
+				c.accountLocal(ctx)
 			}
 			if expire {
 				_ = c.SweepContext(ctx)
@@ -304,39 +313,63 @@ func (c *Cache) run(ctx context.Context, expire bool) {
 	}
 }
 
-// victimLocked picks the least valuable release, then its oldest segment.
-// Per-release lists make selection independent of title size: a 100 GiB
-// favourite cannot lose simply because its oldest segments fill a sample.
-func (c *Cache) victimLocked(protected map[string]bool) *entry {
-	if c.policy.Mode != "adaptive" || c.policy.ReplayBoost <= 0 {
-		return c.lru.tail
+// accountLocal reconciles the pooled budget only after a complete walk.
+func (c *Cache) accountLocal(ctx context.Context) {
+	if err := c.indexDisk(ctx); err != nil {
+		if ctx.Err() == nil {
+			c.logger.Warn("cache accounting directory", "err", err)
+		}
+		return
 	}
-	var best *entry
-	var bestScore int64
+	c.trimPool()
+}
+
+const maxReplayCredits = 8
+
+// releaseRanking defines the adaptive eviction score in nanoseconds. The
+// oldest score wins, with release ID breaking ties. Both stores use seconds
+// for play history so the replay window has the same boundary on either.
+type releaseRanking struct {
+	boost     int64
+	playAfter int64
+}
+
+func (p Policy) ranking(now time.Time) releaseRanking {
+	if p.Mode != "adaptive" || p.ReplayBoost <= 0 {
+		return releaseRanking{}
+	}
+	return releaseRanking{
+		boost:     int64(p.ReplayBoost),
+		playAfter: now.Add(-30 * 24 * time.Hour).Unix(),
+	}
+}
+
+func (rank releaseRanking) score(lastUsed int64, plays int, played int64) int64 {
+	if played > rank.playAfter {
+		return lastUsed + int64(min(max(plays-1, 0), maxReplayCredits))*rank.boost
+	}
+	return lastUsed
+}
+
+// victimLocked picks the least valuable release, then its oldest segment.
+// Per-release lists make selection independent of title size.
+func (c *Cache) victimLocked(protected map[string]bool, rank releaseRanking) (victim *entry, score int64) {
+	if rank.boost == 0 {
+		if e := c.lru.tail; e != nil {
+			return e, e.lastUsed
+		}
+		return nil, 0
+	}
 	for _, r := range c.rels {
 		if r.tail == nil || c.pinnedLocked(r.id) || protected[r.id] {
 			continue
 		}
-		score := c.victimAgeLocked(r.tail)
-		if best == nil || score < bestScore || (score == bestScore && r.id < best.rel.id) {
-			best, bestScore = r.tail, score
+		age := rank.score(r.lastUsed, r.experience.Plays, r.experience.LastPlayed.Unix())
+		if victim == nil || age < score || (age == score && r.id < victim.rel.id) {
+			victim, score = r.tail, age
 		}
 	}
-	return best
-}
-
-// victimAgeLocked is the comparable last-use timestamp after applying the
-// configured replay boost. Adaptive mode scores a release as a whole.
-func (c *Cache) victimAgeLocked(e *entry) int64 {
-	if c.policy.Mode != "adaptive" || c.policy.ReplayBoost <= 0 {
-		return e.lastUsed
-	}
-	r := e.rel
-	boost := time.Duration(0)
-	if c.now().Sub(r.experience.LastPlayed) < 30*24*time.Hour {
-		boost = time.Duration(min(max(r.experience.Plays-1, 0), 8)) * c.policy.ReplayBoost
-	}
-	return r.lastUsed + int64(boost)
+	return victim, score
 }
 
 func (r *release) pushEntry(e *entry) {

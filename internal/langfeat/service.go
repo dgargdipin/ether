@@ -8,7 +8,6 @@ package langfeat
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,14 +25,15 @@ import (
 )
 
 const (
-	// TranslateOfferID is the stable file ID of a manual translation in the cache.
-	// TranscribeOfferID also identifies the existing transcription offer.
+	// Legacy IDs remain reserved for in-flight picks from older clients.
 	TranslateOfferID  int64 = 9000000000000001
 	TranscribeOfferID int64 = 9000000000000002
 
-	offerTTL                   = time.Hour
-	translationOfferBase int64 = 1 << 52
-	translationOfferMask int64 = (1 << 32) - 1
+	offerTTL                     = time.Hour
+	translationOfferBase   int64 = 1 << 52
+	transcriptionOfferBase int64 = translationOfferBase + 1<<51
+	subtitleOfferMask      int64 = (1 << 51) - 1
+	maxPendingOffers             = 1024
 )
 
 // Gates are the switches and whether each requirement is configured.
@@ -63,9 +63,13 @@ type Options struct {
 	// Transcribe reads a 16 kHz mono wav and returns timed subtitle text.
 	Transcribe func(ctx context.Context, wavPath, language string) (string, error)
 	Subtitles  *subtitles.Service
-	// Audio extracts a wav of the playing title. It runs only when a viewer
-	// picks the from-audio track.
+	// AudioSource resolves the current audio revision and returns a lazy
+	// extractor bound to that source. Search never calls the extractor.
+	AudioSource func(user *core.User, title *core.Title, clientID string) (revision string, extract func(context.Context) (string, func(), error))
+	// Audio provides a title-scoped source when playback does not supply one.
 	Audio func(ctx context.Context, user *core.User, title *core.Title) (wavPath string, cleanup func(), err error)
+	// SourceRelease gives cached sidecars the same release timing as playback.
+	SourceRelease func(user *core.User, title *core.Title, clientID string) string
 	// SourceText reads an embedded subtitle when nothing is cached yet.
 	// It runs only when a viewer picks the translated track.
 	SourceText func(ctx context.Context, user *core.User, title *core.Title, exceptLang, clientID string) (lang, text string, err error)
@@ -90,8 +94,8 @@ type pendingKey struct {
 }
 
 type pendingOffer struct {
-	lang string
-	at   time.Time
+	request subtitleRequest
+	at      time.Time
 }
 
 type overviewDoc struct {
@@ -133,48 +137,56 @@ func (s *Service) gates() Gates {
 	return s.gateCache
 }
 
-func (s *Service) note(title core.RatingKey, id int64, lang string) {
+func (s *Service) note(request subtitleRequest) int64 {
 	now := s.o.Now()
+	id := request.offerID()
+	key := pendingKey{request.Title, id}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.pending) > 1024 {
+	if _, known := s.pending[key]; !known && len(s.pending) >= maxPendingOffers {
+		var oldest pendingKey
+		var oldestAt time.Time
 		for k, v := range s.pending {
 			if now.Sub(v.at) >= offerTTL {
 				delete(s.pending, k)
+			} else if oldestAt.IsZero() || v.at.Before(oldestAt) {
+				oldest, oldestAt = k, v.at
 			}
 		}
+		if len(s.pending) >= maxPendingOffers {
+			delete(s.pending, oldest)
+		}
 	}
-	s.pending[pendingKey{title, id}] = pendingOffer{lang: lang, at: now}
+	s.pending[key] = pendingOffer{request: request, at: now}
+	return id
 }
 
-func (s *Service) noted(title core.RatingKey, id int64) (string, bool) {
+func (s *Service) noted(title core.RatingKey, id int64) (subtitleRequest, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, ok := s.pending[pendingKey{title, id}]
-	if !ok || s.o.Now().Sub(v.at) >= offerTTL {
-		return "", false
-	}
-	return v.lang, true
+	return v.request, ok && s.o.Now().Sub(v.at) < offerTTL
 }
 
 // IsReserved reports whether id belongs to a language feature offer.
 func IsReserved(id int64) bool {
-	return IsTranslationOffer(id) || id == TranscribeOfferID
+	return IsTranslationOffer(id) || id == TranscribeOfferID ||
+		(id >= transcriptionOfferBase && id <= transcriptionOfferBase+subtitleOfferMask)
 }
 
 // IsTranslationOffer identifies a manual offer without relying on its TTL.
 func IsTranslationOffer(id int64) bool {
-	return id == TranslateOfferID || (id >= translationOfferBase && id <= translationOfferBase+translationOfferMask)
+	return id == TranslateOfferID || (id >= translationOfferBase && id < transcriptionOfferBase)
 }
 
-func translationOfferID(lang string) int64 {
-	sum := sha256.Sum256([]byte(lang))
-	return translationOfferBase + int64(binary.BigEndian.Uint64(sum[:8])&uint64(translationOfferMask))
-}
-
-// Offers lists the tracks a viewer may ask for. It does not translate,
-// transcribe, or read the media.
+// Offers lists tracks for a caller using a title-scoped audio source.
 func (s *Service) Offers(title *core.Title, lang string) []Offer {
+	return s.OffersForViewer(title, lang, nil, "")
+}
+
+// OffersForViewer lists the tracks a viewer may ask for. It does not translate,
+// transcribe, or read media bytes. A translation offer binds its text at pick time.
+func (s *Service) OffersForViewer(title *core.Title, lang string, user *core.User, clientID string) []Offer {
 	if s == nil || title == nil {
 		return nil
 	}
@@ -185,17 +197,20 @@ func (s *Service) Offers(title *core.Title, lang string) []Offer {
 	g := s.gates()
 	var out []Offer
 	if g.SubtitleTranslate && g.TextReady {
-		id := translationOfferID(lang)
-		s.note(title.Key, id, lang)
+		id := s.note(newSubtitleRequest(translateSubtitle, title.Key, "", lang, ""))
 		out = append(out, Offer{
 			ID: id, Language: lang,
 			Title: "Translated from the existing subtitles", Provider: "Ether",
 		})
 	}
 	if g.SpeechToText && g.SpeechReady {
-		s.note(title.Key, TranscribeOfferID, lang)
+		var revision string
+		if s.o.AudioSource != nil {
+			revision, _ = s.o.AudioSource(user, title, clientID)
+		}
+		id := s.note(newSubtitleRequest(transcribeAudio, title.Key, revision, lang, ""))
 		out = append(out, Offer{
-			ID: TranscribeOfferID, Language: lang,
+			ID: id, Language: lang,
 			Title: "Created from the audio", Provider: "Ether",
 		})
 	}
@@ -208,29 +223,18 @@ func (s *Service) Fulfill(ctx context.Context, user *core.User, title *core.Titl
 	if s == nil || title == nil || s.o.Subtitles == nil {
 		return core.StreamInfo{}, core.ErrNotFound
 	}
-	lang, offered := s.noted(title.Key, id)
-	if IsTranslationOffer(id) {
-		if !offered {
-			return core.StreamInfo{}, core.ErrNotFound
-		}
-		if _, ok := s.o.Subtitles.GeneratedText(title, lang, TranslatedSubtitleLabel, TranslateOfferID); ok {
-			return s.o.Subtitles.StoreText(title, lang, TranslatedSubtitleLabel, "", TranslateOfferID)
-		}
-		g := s.gates()
-		if !g.SubtitleTranslate || !g.TextReady || s.o.Translate == nil {
-			return core.StreamInfo{}, core.ErrNotAvailable
-		}
-		return s.waitTranslation(ctx, user, title, lang, clientID)
+	request, offered := s.noted(title.Key, id)
+	if !offered {
+		return core.StreamInfo{}, core.ErrNotFound
 	}
-	if id == TranscribeOfferID {
-		if st, ok := s.o.Subtitles.StreamByFileID(title, id); ok {
-			return st, nil
-		}
-		if offered {
-			return s.transcribeTrack(ctx, user, title, lang)
-		}
+	switch request.Operation {
+	case translateSubtitle:
+		return s.waitTranslation(ctx, user, title, request, clientID)
+	case transcribeAudio:
+		return s.transcribeTrack(ctx, user, title, request, clientID)
+	default:
+		return core.StreamInfo{}, core.ErrNotFound
 	}
-	return core.StreamInfo{}, core.ErrNotFound
 }
 
 func (s *Service) translateText(ctx context.Context, from, lang, text string) (string, error) {
@@ -245,150 +249,189 @@ func (s *Service) translateText(ctx context.Context, from, lang, text string) (s
 	return subtitles.RenderSRT(translated), nil
 }
 
-func (s *Service) transcribeTrack(ctx context.Context, user *core.User, title *core.Title, lang string) (core.StreamInfo, error) {
-	if s.o.Transcribe == nil || s.o.Audio == nil {
+func (s *Service) transcribeTrack(ctx context.Context, user *core.User, title *core.Title, request subtitleRequest, clientID string) (core.StreamInfo, error) {
+	const label = "Created from the audio"
+	var extract func(context.Context) (string, func(), error)
+	if s.o.AudioSource != nil {
+		revision, read := s.o.AudioSource(user, title, clientID)
+		if read == nil {
+			return core.StreamInfo{}, errors.New("play the title, then ask for subtitles")
+		}
+		if request.Revision != "" && request.Revision != revision {
+			return core.StreamInfo{}, core.ErrNotAvailable
+		}
+		request.Revision, extract = revision, read
+	} else if s.o.Audio != nil {
+		extract = func(ctx context.Context) (string, func(), error) { return s.o.Audio(ctx, user, title) }
+	}
+	if extract == nil || s.o.Transcribe == nil {
 		return core.StreamInfo{}, errors.New("speech-to-text is not set up")
 	}
-	wav, cleanup, err := s.o.Audio(ctx, user, title)
+	g := s.gates()
+	if !g.SpeechReady || !g.SpeechToText {
+		return core.StreamInfo{}, core.ErrNotAvailable
+	}
+	if _, ok := s.o.Subtitles.GeneratedText(title, request.Language, label, request.fileID()); ok {
+		return s.o.Subtitles.StoreText(title, request.Language, label, "", request.fileID())
+	}
+	wav, cleanup, err := extract(ctx)
 	if err != nil {
 		return core.StreamInfo{}, err
 	}
 	if cleanup != nil {
 		defer cleanup()
 	}
-	text, err := s.o.Transcribe(ctx, wav, lang)
+	text, err := s.o.Transcribe(ctx, wav, request.Language)
 	if err != nil {
 		return core.StreamInfo{}, err
 	}
-	if _, err := subtitles.ParseCues(text); err != nil {
-		return core.StreamInfo{}, err
-	}
-	return s.o.Subtitles.StoreText(title, lang, "Created from the audio", text, TranscribeOfferID)
+	return s.o.Subtitles.StoreText(title, request.Language, label, text, request.fileID())
 }
 
-// Overview returns a cached translation. When detail is true and nothing
-// is cached, it translates. A library row passes detail false and never
-// calls the model.
-func (s *Service) Overview(ctx context.Context, title *core.Title, lang string, detail bool) (summary, tagline string, ok bool) {
-	if s == nil || title == nil {
+type overviewSource struct {
+	lang string
+	text overviewDoc
+	path string
+}
+
+// Overview returns cached copy and schedules a bounded background translation
+// on a detail miss. A library row only reads the cache.
+func (s *Service) Overview(_ context.Context, title *core.Title, lang string, detail bool) (summary, tagline string, ok bool) {
+	src, doc, hit, err := s.lookupOverview(title, lang)
+	if err != nil {
 		return "", "", false
 	}
-	g := s.gates()
-	if !g.OverviewTranslate || !g.TextReady {
-		return "", "", false
-	}
-	lang = langtag.Normalize(lang)
-	if lang == "" || lang == langtag.Normalize(title.Language) {
-		return "", "", false
-	}
-	if summary == "" && strings.TrimSpace(title.Summary) == "" && strings.TrimSpace(title.Tagline) == "" {
-		return "", "", false
-	}
-	if doc, hit := s.readOverview(title.Key, lang); hit {
+	if hit {
 		return doc.Summary, doc.Tagline, true
 	}
-	if !detail || s.o.Translate == nil {
-		return "", "", false
+	if detail {
+		s.startOverview(src)
 	}
-	doc, err := s.writeOverview(ctx, title, lang)
-	if err != nil {
-		return "", "", false
-	}
-	return doc.Summary, doc.Tagline, true
+	return "", "", false
 }
 
-// Queue translates one title for an admin. A cached result is returned
-// without another model call.
+func (s *Service) startOverview(src overviewSource) {
+	j := &s.jobs
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.ctx.Err() != nil || len(j.overviews) >= maxTranslationJobs || j.overviews[src.path] {
+		return
+	}
+	j.overviews[src.path] = true
+	j.wg.Go(func() {
+		defer func() {
+			j.mu.Lock()
+			delete(j.overviews, src.path)
+			j.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(j.ctx, 2*time.Minute)
+		defer cancel()
+		if _, hit := src.cached(); !hit {
+			_, _ = s.writeOverview(ctx, src)
+		}
+	})
+}
+
+// Queue translates one title for an admin and surfaces any error.
 func (s *Service) Queue(ctx context.Context, title *core.Title, lang string) (overviewDoc, error) {
+	src, doc, hit, err := s.lookupOverview(title, lang)
+	if err != nil || hit {
+		return doc, err
+	}
+	return s.writeOverview(ctx, src)
+}
+
+func (s *Service) lookupOverview(title *core.Title, lang string) (overviewSource, overviewDoc, bool, error) {
 	if s == nil || title == nil {
-		return overviewDoc{}, errors.New("missing title")
+		return overviewSource{}, overviewDoc{}, false, errors.New("missing title")
 	}
 	g := s.gates()
 	if !g.OverviewTranslate {
-		return overviewDoc{}, errors.New("turn on description translation first")
+		return overviewSource{}, overviewDoc{}, false, errors.New("turn on description translation first")
 	}
 	if !g.TextReady || s.o.Translate == nil {
-		return overviewDoc{}, errors.New("connect a language model first")
+		return overviewSource{}, overviewDoc{}, false, errors.New("connect a language model first")
 	}
 	lang = langtag.Normalize(lang)
 	if lang == "" {
-		return overviewDoc{}, errors.New("use a language code such as fr")
+		return overviewSource{}, overviewDoc{}, false, errors.New("use a language code such as fr")
 	}
-	if lang == langtag.Normalize(title.Language) {
-		return overviewDoc{}, errors.New("that title is already in this language")
+	text := overviewDoc{Summary: strings.TrimSpace(title.Summary), Tagline: strings.TrimSpace(title.Tagline)}
+	if text.Summary == "" && text.Tagline == "" {
+		return overviewSource{}, overviewDoc{}, false, errors.New("this title has no overview or tagline to translate")
 	}
-	if strings.TrimSpace(title.Summary) == "" && strings.TrimSpace(title.Tagline) == "" {
-		return overviewDoc{}, errors.New("this title has no overview or tagline to translate")
+	if (text.Summary == "" || lang == langtag.Normalize(title.SummaryLanguage)) &&
+		(text.Tagline == "" || lang == langtag.Normalize(title.TaglineLanguage)) {
+		return overviewSource{}, overviewDoc{}, false, errors.New("that title is already in this language")
 	}
-	if doc, hit := s.readOverview(title.Key, lang); hit {
-		return doc, nil
-	}
-	return s.writeOverview(ctx, title, lang)
-}
-
-func (s *Service) writeOverview(ctx context.Context, title *core.Title, lang string) (overviewDoc, error) {
-	in, _ := json.Marshal(overviewDoc{Summary: title.Summary, Tagline: title.Tagline})
-	system := "You translate catalogue descriptions. Reply with JSON {\"overview\":\"\",\"tagline\":\"\"} only. Do not add facts. Keep people's names. If a field is empty, return it empty."
-	user := fmt.Sprintf("Translate into %s.\n%s", lang, in)
-	raw, err := s.o.Translate(ctx, system, user)
-	if err != nil {
-		return overviewDoc{}, err
-	}
-	var parsed struct {
-		Overview string `json:"overview"`
-		Tagline  string `json:"tagline"`
-		Summary  string `json:"summary"`
-	}
-	if err := json.Unmarshal(extractJSON(raw), &parsed); err != nil {
-		return overviewDoc{}, fmt.Errorf("language model did not return a translation")
-	}
-	doc := overviewDoc{Summary: clip(parsed.Overview, 8000), Tagline: clip(parsed.Tagline, 500)}
-	if doc.Summary == "" {
-		doc.Summary = clip(parsed.Summary, 8000)
-	}
-	if doc.Summary == "" && doc.Tagline == "" {
-		return overviewDoc{}, fmt.Errorf("language model returned an empty translation")
-	}
-	if err := s.saveOverview(title.Key, lang, doc); err != nil {
-		return overviewDoc{}, err
-	}
-	return doc, nil
-}
-
-func (s *Service) overviewPath(key core.RatingKey, lang string) string {
-	return filepath.Join(s.o.Dir, fmt.Sprintf("%d.%s.json", int64(key), lang))
-}
-
-func (s *Service) readOverview(key core.RatingKey, lang string) (overviewDoc, bool) {
 	if s.o.Dir == "" {
-		return overviewDoc{}, false
+		return overviewSource{}, overviewDoc{}, false, errors.New("translation cache unavailable")
 	}
-	b, err := os.ReadFile(s.overviewPath(key, lang))
+	input, _ := json.Marshal(text)
+	digest := sha256.Sum256(input)
+	// Each source revision has its own destination. An older completion
+	// cannot overwrite the translation of a newer revision.
+	src := overviewSource{lang: lang, text: text,
+		path: filepath.Join(s.o.Dir, fmt.Sprintf("%d.%s.%x.json", title.Key, lang, digest))}
+	doc, hit := src.cached()
+	return src, doc, hit, nil
+}
+
+var errOverviewReply = errors.New("language model did not return a translation")
+
+func (s *Service) writeOverview(ctx context.Context, src overviewSource) (overviewDoc, error) {
+	in, _ := json.Marshal(src.text)
+	system := "You translate catalogue descriptions. Reply with JSON {\"overview\":\"\",\"tagline\":\"\"} only. Do not add facts. Keep people's names. If a field is empty, return it empty."
+	user := fmt.Sprintf("Translate into %s.\n%s", src.lang, in)
+	var doc overviewDoc
+	for range 2 {
+		raw, err := s.o.Translate(ctx, system, user)
+		if err != nil {
+			return overviewDoc{}, errOverviewReply
+		}
+		var parsed struct {
+			Overview string `json:"overview"`
+			Tagline  string `json:"tagline"`
+			Summary  string `json:"summary"`
+		}
+		if json.Unmarshal(extractJSON(raw), &parsed) != nil {
+			continue
+		}
+		doc = overviewDoc{}
+		if src.text.Summary != "" {
+			doc.Summary = clip(parsed.Overview, 8000)
+			if doc.Summary == "" {
+				doc.Summary = clip(parsed.Summary, 8000)
+			}
+		}
+		if src.text.Tagline != "" {
+			doc.Tagline = clip(parsed.Tagline, 500)
+		}
+		if src.complete(doc) {
+			if err := writeJSON(src.path, doc, 0o755, 0o644); err != nil {
+				return overviewDoc{}, errors.New("translation cache unavailable")
+			}
+			return doc, nil
+		}
+	}
+	return overviewDoc{}, errOverviewReply
+}
+
+func (src overviewSource) complete(doc overviewDoc) bool {
+	return (src.text.Summary != "") == (strings.TrimSpace(doc.Summary) != "") &&
+		(src.text.Tagline != "") == (strings.TrimSpace(doc.Tagline) != "")
+}
+
+func (src overviewSource) cached() (overviewDoc, bool) {
+	b, err := os.ReadFile(src.path)
 	if err != nil || len(b) == 0 || len(b) > 64<<10 {
 		return overviewDoc{}, false
 	}
 	var doc overviewDoc
-	if json.Unmarshal(b, &doc) != nil {
-		return overviewDoc{}, false
-	}
-	if doc.Summary == "" && doc.Tagline == "" {
+	if json.Unmarshal(b, &doc) != nil || !src.complete(doc) {
 		return overviewDoc{}, false
 	}
 	return doc, true
-}
-
-func (s *Service) saveOverview(key core.RatingKey, lang string, doc overviewDoc) error {
-	if s.o.Dir == "" {
-		return fmt.Errorf("translation cache unavailable")
-	}
-	if err := os.MkdirAll(s.o.Dir, 0o755); err != nil {
-		return err
-	}
-	b, err := json.Marshal(doc)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(s.overviewPath(key, lang), b, 0o644)
 }
 
 func translateCues(ctx context.Context, tr func(context.Context, string, string) (string, error), cues []subtitles.Cue, from, to string) ([]subtitles.Cue, error) {
@@ -406,29 +449,50 @@ func translateCues(ctx context.Context, tr func(context.Context, string, string)
 		}
 		payload, _ := json.Marshal(lines)
 		user := fmt.Sprintf("Translate into %s. Source language: %s.\n%s", to, from, payload)
-		raw, err := tr(ctx, system, user)
-		if err != nil {
-			return nil, err
-		}
 		var parsed []string
-		if json.Unmarshal(extractJSON(raw), &parsed) != nil || len(parsed) != len(lines) {
-			var wrapped struct {
-				Lines []string `json:"lines"`
+		var replyErr error
+		for range 2 {
+			raw, err := tr(ctx, system, user)
+			if err != nil {
+				return nil, err
 			}
-			if json.Unmarshal(extractJSON(raw), &wrapped) != nil || len(wrapped.Lines) != len(lines) {
-				return nil, fmt.Errorf("translation returned %d lines, want %d", len(parsed), len(lines))
+			parsed, replyErr = decodeCueReply(raw, len(lines))
+			if replyErr == nil {
+				break
 			}
-			parsed = wrapped.Lines
+		}
+		if replyErr != nil {
+			return nil, replyErr
 		}
 		for k, line := range parsed {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				line = lines[k]
-			}
 			out[i+k].Text = line
 		}
 	}
 	return out, nil
+}
+
+func decodeCueReply(raw string, want int) ([]string, error) {
+	data := extractJSON(raw)
+	var lines []string
+	if err := json.Unmarshal(data, &lines); err != nil {
+		var wrapped struct {
+			Lines []string `json:"lines"`
+		}
+		if err := json.Unmarshal(data, &wrapped); err != nil {
+			return nil, errors.New("the language model did not return subtitle lines")
+		}
+		lines = wrapped.Lines
+	}
+	if len(lines) != want {
+		return nil, fmt.Errorf("translation returned %d lines, want %d", len(lines), want)
+	}
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+		if lines[i] == "" {
+			return nil, errors.New("the language model left subtitle lines blank")
+		}
+	}
+	return lines, nil
 }
 
 func extractJSON(s string) []byte {

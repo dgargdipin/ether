@@ -248,7 +248,7 @@ func TestBundleWrongArchitectureUnavailable(t *testing.T) {
 	}
 }
 
-func TestBundlePolicyAndEnvironmentLocks(t *testing.T) {
+func TestBundlePolicyAndHostRuntime(t *testing.T) {
 	t.Run("policy", func(t *testing.T) {
 		m, err := NewBundleManager(BundleOptions{DataDir: t.TempDir(), Enabled: func() bool { return true }, PolicyAllowed: func() bool { return false }, Environment: func(string) (string, bool) { return "", false }, Manifest: Manifest{Version: "test.1"}})
 		if err != nil {
@@ -261,12 +261,27 @@ func TestBundlePolicyAndEnvironmentLocks(t *testing.T) {
 	t.Run("environment", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestBundle(t, dir)
-		m, err := NewBundleManager(BundleOptions{DataDir: t.TempDir(), Enabled: func() bool { return false }, PolicyAllowed: func() bool { return true }, Environment: func(k string) (string, bool) { return dir, k == "ETHER_BDJ_BUNDLE" }, Manifest: Manifest{Version: "test.1"}})
+		m, err := NewBundleManager(BundleOptions{DataDir: t.TempDir(), Enabled: func() bool { return false }, SetEnabled: func(bool) error { return nil }, PolicyAllowed: func() bool { return true }, Environment: func(k string) (string, bool) { return dir, k == "ETHER_BDJ_BUNDLE" }, Manifest: Manifest{Version: "test.1"}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s := m.Status(); !s.Locked || !s.Enabled || s.State != "installed" || s.LockReason != "host" {
+		if s := m.Status(); s.Locked || s.Enabled || s.State != "installed" || !s.HostProvided {
 			t.Fatalf("status = %+v", s)
+		}
+		if bundle, _ := m.Bundle(); bundle != "" {
+			t.Fatalf("runtime while off = %q", bundle)
+		}
+		if err := m.SetEnabled(true); err != nil {
+			t.Fatal(err)
+		}
+		if bundle, message := m.Bundle(); bundle != dir || message != "" {
+			t.Fatalf("runtime after turning on = %q, %q", bundle, message)
+		}
+		if err := m.SetEnabled(false); err != nil {
+			t.Fatal(err)
+		}
+		if bundle, _ := m.Bundle(); bundle != "" {
+			t.Fatalf("runtime after turning off = %q", bundle)
 		}
 	})
 	t.Run("beside executable", func(t *testing.T) {
@@ -274,7 +289,7 @@ func TestBundlePolicyAndEnvironmentLocks(t *testing.T) {
 		dir := filepath.Join(host, "bdj")
 		writeTestBundle(t, dir)
 		m, err := NewBundleManager(BundleOptions{
-			DataDir: t.TempDir(), Enabled: func() bool { return false }, PolicyAllowed: func() bool { return true },
+			DataDir: t.TempDir(), Enabled: func() bool { return true }, PolicyAllowed: func() bool { return true },
 			Environment: func(string) (string, bool) { return "", false },
 			Executable:  func() (string, error) { return filepath.Join(host, "ether"), nil },
 			Manifest:    Manifest{Version: "test.1"},
@@ -282,7 +297,7 @@ func TestBundlePolicyAndEnvironmentLocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s := m.Status(); !s.Locked || !s.Enabled || s.State != "installed" || s.LockReason != "host" {
+		if s := m.Status(); s.Locked || !s.Enabled || s.State != "installed" || !s.HostProvided {
 			t.Fatalf("status = %+v", s)
 		}
 		if bundle, message := m.Bundle(); bundle != dir || message != "" {

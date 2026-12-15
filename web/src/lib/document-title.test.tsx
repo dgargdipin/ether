@@ -48,8 +48,9 @@ describe("resolveRouteTitle", () => {
     expect(titleFor("/collections/templates")).toBe("Collections · Templates — Home");
     expect(titleFor("/collections/new")).toBe("Collections · New collection — Home");
     expect(titleFor("/collections/42")).toBe("Collections · Edit collection — Home");
-    expect(titleFor("/recommendations")).toBe("Home screens — Home");
+    expect(titleFor("/recommendations")).toBe("Home Screens — Home");
     expect(titleFor("/livetv")).toBe("Live TV · Channels — Home");
+    expect(titleFor("/livetv/recordings")).toBe("Live TV · Recordings — Home");
     expect(titleFor("/livetv/looks")).toBe("Live TV · Styles — Home");
     expect(titleFor("/calendar/week")).toBe("Calendar · Week — Home");
     expect(titleFor("/metadata/episodes")).toBe("Metadata · Episode order — Home");
@@ -69,9 +70,7 @@ describe("resolveRouteTitle", () => {
     expect(titleFor("/flows/runs")).toBe("Flows · Runs — Home");
     expect(titleFor("/flows/templates")).toBe("Flows · Templates — Home");
     expect(titleFor("/cluster", "?tab=nodes")).toBe("Cluster · Nodes — Home");
-    expect(titleFor("/maintenance/backups/import")).toBe(
-      "Maintenance · Backups & import · Import & export — Home",
-    );
+    expect(titleFor("/maintenance/backups/import")).toBe("Maintenance · Backups — Home");
   });
 
   it("resolves plugin pages, plugin screens, setup, portal, MCP, and 404", () => {
@@ -109,9 +108,9 @@ describe("document.title integration", () => {
       expect(document.title).toBe("Overview — Living Room Ether");
     });
 
-    fireEvent.click(screen.getAllByRole("link", { name: "Home screens" })[0]!);
+    fireEvent.click(screen.getAllByRole("link", { name: "Home Screens" })[0]!);
     await waitFor(() => {
-      expect(document.title).toBe("Home screens — Living Room Ether");
+      expect(document.title).toBe("Home Screens — Living Room Ether");
     });
   });
 
@@ -138,10 +137,10 @@ describe("document.title integration", () => {
     });
     portal.unmount();
 
-    const drawer = renderApp("/maintenance/logs?record=1");
+    const drawer = renderApp("/problems/open?record=1");
     await screen.findByRole("dialog", {}, { timeout: 15000 });
     await waitFor(() => {
-      expect(document.title).toBe("Maintenance · Logs · Record a problem — Living Room Ether");
+      expect(document.title).toBe("Problems · Open · Record a problem — Living Room Ether");
     });
     drawer.unmount();
 

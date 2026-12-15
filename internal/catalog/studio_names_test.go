@@ -70,25 +70,11 @@ func TestStudioFiltersMatchTheirNames(t *testing.T) {
 		t.Fatalf("Pixar tally: total=%d used=%v err=%v", n, ok, err)
 	}
 
-	lower := func(s string) string { // SQLite's LOWER folds ASCII only
-		return strings.Map(func(r rune) rune {
-			if r >= 'A' && r <= 'Z' {
-				return r + 32
-			}
-			return r
-		}, s)
-	}
-	if store.DialectOf(db) == store.Postgres {
-		lower = strings.ToLower
-	}
-	// The filter lower-cases its value in Go and compares it with LOWER of
-	// the name: equality as is, LIKE folding ASCII case on SQLite.
-	like := func(s string) string { return lower(s) }
 	match := map[string]func(name, v string) bool{
-		"=":  func(n, v string) bool { return strings.Contains(like(lower(n)), like(v)) },
-		"==": func(n, v string) bool { return lower(n) == v },
-		"<=": func(n, v string) bool { return strings.HasPrefix(like(lower(n)), like(v)) },
-		">=": func(n, v string) bool { return strings.HasSuffix(like(lower(n)), like(v)) },
+		"=":  func(n, v string) bool { return strings.Contains(strings.ToLower(n), v) },
+		"==": func(n, v string) bool { return strings.ToLower(n) == v },
+		"<=": func(n, v string) bool { return strings.HasPrefix(strings.ToLower(n), v) },
+		">=": func(n, v string) bool { return strings.HasSuffix(strings.ToLower(n), v) },
 	}
 	for _, v := range []string{"universal", "Universal Pictures", "ghibli", "100%", "a_b", "éclair", "Éclair", "bb", "pic", "focus pictures", "pixar", "zz"} {
 		for op, ok := range match {
@@ -181,5 +167,24 @@ func TestStudioPagePicksItsStrategyBySize(t *testing.T) {
 				t.Fatalf("%s: page not title-sorted", tc.studio)
 			}
 		}
+	}
+}
+
+func TestStudioNamesLikeRestoresTrigramForASCIIAndUsesUnicodeLowerForNonASCII(t *testing.T) {
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("SQLite-specific trigram/unicode_lower plan test")
+	}
+	c, err := New(db, nil, config.Catalog{}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	asciiSQL, asciiArgs := c.studioNamesLike("%universal%", "universal")
+	if !strings.Contains(asciiSQL, "catalog_studio_names_fts") || strings.Contains(asciiSQL, "unicode_lower") || len(asciiArgs) != 2 {
+		t.Fatalf("ASCII studioNamesLike = (%q, %v), want FTS5 trigram without unicode_lower", asciiSQL, asciiArgs)
+	}
+	uniSQL, uniArgs := c.studioNamesLike("%éclair%", "éclair")
+	if strings.Contains(uniSQL, "catalog_studio_names_fts") || !strings.Contains(uniSQL, "n.studio_fold") || !strings.Contains(uniSQL, "unicode_lower") || len(uniArgs) != 2 {
+		t.Fatalf("Unicode studioNamesLike = (%q, %v), want shadow studio_fold + unfolded fallback without FTS5 trigram", uniSQL, uniArgs)
 	}
 }

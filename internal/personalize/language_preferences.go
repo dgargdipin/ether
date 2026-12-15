@@ -7,13 +7,27 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/langtag"
 )
+
+func preferredLanguageKey(code string) string {
+	if normalized := langtag.Normalize(code); normalized != "" {
+		return normalized
+	}
+	// Keep accepting every code the preference editor previously allowed.
+	return strings.ToLower(strings.TrimSpace(code))
+}
 
 func preferredLanguages(overrides []core.TasteOverride) []string {
 	codes := []string{}
+	seen := map[string]bool{}
 	for _, override := range overrides {
 		if override.Kind == preferredLanguageKind {
-			codes = append(codes, override.Value)
+			key := preferredLanguageKey(override.Value)
+			if !seen[key] {
+				codes = append(codes, override.Value)
+				seen[key] = true
+			}
 		}
 	}
 	return codes
@@ -25,7 +39,7 @@ func preferredLanguageSet(overrides []core.TasteOverride) map[string]bool {
 		if set == nil {
 			set = make(map[string]bool)
 		}
-		set[code] = true
+		set[preferredLanguageKey(code)] = true
 	}
 	return set
 }
@@ -54,8 +68,9 @@ func (e *Engine) SetPreferredLanguages(ctx context.Context, user *core.User, cod
 			ve.add(fmt.Sprintf("languages[%d]", i), "Choose a language")
 			continue
 		}
-		if !seen[code] {
-			seen[code] = true
+		key := preferredLanguageKey(code)
+		if !seen[key] {
+			seen[key] = true
 			overrides = append(overrides, core.TasteOverride{Kind: preferredLanguageKind, Value: code, Weight: 1})
 		}
 	}

@@ -70,6 +70,16 @@ func TestProviderImportParsers(t *testing.T) {
 	}
 }
 
+func TestProviderImportTorrin(t *testing.T) {
+	rows, err := parseDecypharr([]byte(`{"debrids":[{"provider":"Torrin","name":"Torrin","api_key":"tr_fixture"}]}`))
+	if err != nil || len(rows) != 1 || rows[0].problem != "" {
+		t.Fatalf("expected one usable account, got %d rows, error %v", len(rows), err)
+	}
+	if d := rows[0].debrid; d == nil || d.Kind != config.DebridTorrin || d.APIKey != "tr_fixture" || !d.Enabled {
+		t.Fatal("Torrin account was not mapped")
+	}
+}
+
 func TestProviderImportAccountIdentity(t *testing.T) {
 	c := config.Config{}
 	c.Debrid.Providers = []config.DebridProvider{{Kind: config.DebridTorBox, APIKey: "fixture-key"}}

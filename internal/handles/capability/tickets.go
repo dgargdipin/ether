@@ -45,10 +45,20 @@ type Ticket struct {
 	ViewerID               int64
 	DeviceJSON, SourceHash string
 }
-type CapacityError struct{ Scope string }
+
+// CapacityError reports a full admission quota. Domain names the quota owner
+// for logs and callers; an empty Domain means the ticket quota.
+type CapacityError struct {
+	Scope  string
+	Domain string
+}
 
 func (e *CapacityError) Error() string {
-	return "capability: ticket capacity reached (" + e.Scope + ")"
+	domain := e.Domain
+	if domain == "" {
+		domain = "ticket"
+	}
+	return "capability: " + domain + " capacity reached (" + e.Scope + ")"
 }
 
 // NewTicketsWithClock preserves a service-owned trusted clock contract. The

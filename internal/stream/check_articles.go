@@ -38,9 +38,12 @@ func (e *Engine) CheckArticles(ctx context.Context, releaseID string, nzbData []
 	return e.CheckFileArticles(ctx, releaseID, nzbData, nil)
 }
 
-// CheckFileArticles checks the selected posted file or its RAR volume set.
+// CheckFileArticles checks the selected posted file or its archive volume set.
 // A nil target uses the whole-release sampling policy.
 func (e *Engine) CheckFileArticles(ctx context.Context, releaseID string, nzbData []byte, target *core.ReleaseTarget) (core.UsenetCheckResult, error) {
+	if err := ctx.Err(); err != nil {
+		return core.UsenetCheckResult{}, err
+	}
 	if err := e.ctx.Err(); err != nil {
 		return core.UsenetCheckResult{}, ErrClosed
 	}
@@ -54,7 +57,7 @@ func (e *Engine) CheckFileArticles(ctx context.Context, releaseID string, nzbDat
 	}
 	ctx = context.WithValue(ctx, healthWorkKey{}, true)
 
-	rel, err := e.acquire(nzbData)
+	rel, err := e.acquire(nzbData, releaseID)
 	if err != nil {
 		return core.UsenetCheckResult{}, err
 	}
@@ -71,8 +74,11 @@ func (e *Engine) CheckFileArticles(ctx context.Context, releaseID string, nzbDat
 			return core.UsenetCheckResult{}, core.ErrWrongContent
 		}
 		files = []*postedFile{pf}
-		if set := rel.checkArchives[pf]; set != nil {
-			files, archSets, missingVols = set.files, []articleCheckSet{set.articleCheckSet}, set.missing
+		rel.infoMu.RLock()
+		set := rel.archivePlanLocked().byFile[pf]
+		rel.infoMu.RUnlock()
+		if set != nil {
+			files, archSets, missingVols = set.files, set.headerChecks(), len(set.Missing)
 		}
 	}
 	if missingVols > 0 {
@@ -299,26 +305,45 @@ func (e *Engine) selectArticleCheckFiles(ctx context.Context, rel *release) ([]*
 	var payload []*postedFile
 	var payloadBytes int64
 	var nonPar2 []*postedFile
-	for _, pf := range rel.files {
-		if pf.numSlots() == 0 {
+	rel.infoMu.RLock()
+	archives := rel.archivePlanLocked()
+	rel.infoMu.RUnlock()
+	activeSets := make(map[*plannedArchive]bool)
+	for _, pf := range rel.postings {
+		if pf.numSlots() == 0 || (archives.byFile[pf] != nil && archives.byFile[pf].Fallback) {
 			continue
 		}
 		rel.infoMu.RLock()
 		info := pf.file.Info
 		rel.infoMu.RUnlock()
-		if info.Kind == nzb.KindPar2 {
+		if !info.Kind.IsPayload() {
 			continue
 		}
 		nonPar2 = append(nonPar2, pf)
 		if info.Sample || info.Kind == nzb.KindNFO || info.Kind == nzb.KindSFV || info.Kind == nzb.KindOther {
 			continue
 		}
-		payload = append(payload, pf)
-		payloadBytes += pf.file.Bytes()
+		if set := archives.byFile[pf]; set != nil {
+			activeSets[set] = true
+		} else {
+			payload = append(payload, pf)
+			payloadBytes += pf.file.Bytes()
+		}
+	}
+
+	var headers []articleCheckSet
+	var gaps int
+	for _, set := range archives.sets {
+		if activeSets[set] {
+			payload = append(payload, set.files...)
+			payloadBytes += set.Bytes()
+			headers = append(headers, set.headerChecks()...)
+			gaps += len(set.Missing)
+		}
 	}
 
 	b := &builder{e: e, rel: rel, prio: healthPriority(ctx)}
-	cands := b.candidates(rel.files)
+	cands := b.candidates(rel.postings)
 	if len(cands) > 0 && len(cands[0].files) > 0 && (payloadBytes == 0 || cands[0].bytes*2 >= payloadBytes) {
 		missingVols := 0
 		if cands[0].set != nil {
@@ -330,92 +355,43 @@ func (e *Engine) selectArticleCheckFiles(ctx context.Context, rel *release) ([]*
 		}
 		return cands[0].files, sets, missingVols
 	}
-	selected := rel.files
-	if len(payload) > 0 {
-		selected = payload
-	} else if len(nonPar2) > 0 {
+	selected := payload
+	if len(selected) == 0 {
 		selected = nonPar2
 	}
-	sets, missingVols := archiveCheckSets(rel, selected)
-	return selected, sets, missingVols
-}
-
-func archiveCheckSets(rel *release, files []*postedFile) ([]articleCheckSet, int) {
-	byFile := make(map[*nzb.File]*postedFile, len(files))
-	rel.infoMu.RLock()
-	var vols []*nzb.File
-	for _, pf := range files {
-		byFile[pf.file] = pf
-		if pf.file.Info.Kind.IsArchive() {
-			vols = append(vols, pf.file)
-		}
-	}
-	grouped := nzb.GroupSets(vols)
-	rel.infoMu.RUnlock()
-	missing := 0
-	var out []articleCheckSet
-	for _, s := range grouped {
-		missing += len(s.Missing)
-		if s.Kind != nzb.KindRAR && s.Kind != nzb.KindSplit {
-			continue
-		}
-		pfs := make([]*postedFile, 0, len(s.Volumes))
-		for _, f := range s.Volumes {
-			if pf := byFile[f]; pf != nil {
-				pfs = append(pfs, pf)
+	if len(payload) == 0 {
+		for _, pf := range selected {
+			if set := archives.byFile[pf]; set != nil {
+				activeSets[set] = true
 			}
 		}
-		if len(pfs) > 0 {
-			out = append(out, articleCheckSet{kind: s.Kind, files: pfs})
+		for _, set := range archives.sets {
+			if !activeSets[set] {
+				continue
+			}
+			headers = append(headers, set.headerChecks()...)
+			gaps += len(set.Missing)
 		}
 	}
-	return out, missing
+	return selected, headers, gaps
 }
 
-type articleCheckArchive struct {
-	articleCheckSet
-	missing int
-}
-
-// Build selectors when the NZB is parsed so selecting a file never searches
-// unrelated postings. Use the descriptor's names and volume numbers.
-func (r *release) indexArticleCheckFiles() {
+// Build name selectors when the NZB is parsed so targeted checks never
+// search unrelated postings.
+func (r *release) indexArticleCheckNames() {
 	r.checkNames = make(map[string]*postedFile, len(r.files))
-	var volumes []*nzb.File
-	byFile := make(map[*nzb.File]*postedFile)
-	for _, pf := range r.files {
+	for i, pf := range r.files {
+		rep := r.files[r.postingReps[i]]
 		for _, name := range [...]string{pf.file.Name, pf.file.OriginalName()} {
 			name = articleCheckBasename(name)
 			if name == "" {
 				continue
 			}
 			if previous, ok := r.checkNames[name]; !ok {
-				r.checkNames[name] = pf
-			} else if previous != pf {
+				r.checkNames[name] = rep
+			} else if previous != rep {
 				r.checkNames[name] = nil // ambiguous basename
 			}
-		}
-		if kind := pf.file.Info.Kind; kind == nzb.KindRAR || kind == nzb.KindSplit {
-			volumes = append(volumes, pf.file)
-			byFile[pf.file] = pf
-		}
-	}
-	if len(volumes) == 0 {
-		return
-	}
-	r.checkArchives = make(map[*postedFile]*articleCheckArchive, len(volumes))
-	for _, set := range nzb.GroupSets(volumes) {
-		entry := &articleCheckArchive{
-			articleCheckSet: articleCheckSet{kind: set.Kind, files: make([]*postedFile, 0, len(set.Volumes))},
-			missing:         len(set.Missing),
-		}
-		for _, file := range set.Volumes {
-			pf := byFile[file]
-			entry.files = append(entry.files, pf)
-			r.checkArchives[pf] = entry
-		}
-		for _, file := range set.Duplicates {
-			r.checkArchives[byFile[file]] = entry
 		}
 	}
 }

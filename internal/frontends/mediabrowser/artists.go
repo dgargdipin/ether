@@ -69,14 +69,17 @@ func (i *instance) artists(albumArtists bool) http.HandlerFunc {
 		}
 
 		favoriteOnly := favoritesRequested(r)
+		sortBy, desc := artistSort(r)
 		// Shape A: hierarchical library declaring a MusicArtist level.
 		artistQuery := frontend.ItemQuery{
-			UnservedTypes: []string{"musicartist"},
-			Recursive:     true,
-			Offset:        offset,
-			Limit:         limit,
-			Sort:          frontend.SortTitle,
-			Filter:        frontend.Filter{Query: searchTerm},
+			UnservedTypes:  []string{"musicartist"},
+			Recursive:      true,
+			Offset:         offset,
+			Limit:          limit,
+			Sort:           sortBy,
+			Desc:           desc,
+			SuppressExpand: true,
+			Filter:         frontend.Filter{Query: searchTerm},
 		}
 		if favoriteOnly {
 			artistQuery.Favorite = &favoriteOnly
@@ -103,11 +106,16 @@ func (i *instance) artists(albumArtists bool) http.HandlerFunc {
 			return
 		}
 		order := "name"
-		for _, raw := range route.Query(r.URL.Query(), "SortBy") {
-			if strings.Contains(strings.ToLower(raw), "playcount") || strings.Contains(strings.ToLower(raw), "albumcount") {
-				order = "count"
-				break
-			}
+		switch sortBy {
+		case frontend.SortPlayCount:
+			order = "plays"
+		case frontend.SortAlbumCount:
+			order = "count"
+		}
+		if desc {
+			order += ":desc"
+		} else if order != "name" {
+			order += ":asc"
 		}
 		page, err := facetReader.LibraryFacetPeople(r.Context(), v, device(r), target.ID, field, order, frontend.PageQuery{
 			Query:  searchTerm,
@@ -134,12 +142,29 @@ func (i *instance) artists(albumArtists bool) http.HandlerFunc {
 			}
 			items = append(items, dto)
 		}
-		total := page.Total
-		if total < offset+len(items) {
-			total = offset + len(items)
-		}
-		i.replyItems(w, r, i.queryResult(items, total, offset))
+		i.replyItems(w, r, i.queryResult(items, page.Total, offset))
 	}
+}
+
+func artistSort(r *http.Request) (frontend.SortOrder, bool) {
+	sortBy := frontend.SortTitle
+	desc := strings.EqualFold(firstListValue(route.Query(r.URL.Query(), "SortOrder")), "Descending")
+	for _, value := range route.Query(r.URL.Query(), "SortBy") {
+		for _, key := range splitCSV(value) {
+			switch strings.ToLower(key) {
+			case "name", "sortname", "title":
+				return sortBy, desc
+			case "playcount":
+				return frontend.SortPlayCount, desc
+			case "albumcount":
+				if firstListValue(route.Query(r.URL.Query(), "SortOrder")) == "" {
+					desc = true
+				}
+				return frontend.SortAlbumCount, desc
+			}
+		}
+	}
+	return sortBy, desc
 }
 
 // artistByName answers GET /Artists/{name} for Jellyfin clients resolving an
@@ -199,7 +224,7 @@ func (i *instance) artistByName(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, item := range page.Items {
 				if strings.EqualFold(strings.TrimSpace(item.Title), name) {
-					dto := i.itemDTO(item, frontend.WatchStatus{})
+					dto := i.itemDTO(r, item, frontend.WatchStatus{})
 					i.replyItems(w, r, dto)
 					return
 				}
@@ -245,22 +270,6 @@ func musicArtistFacetField(view frontend.View, preferAlbumArtists bool) string {
 	return firstPeople
 }
 
-// artistParentKey returns a hierarchical MusicArtist RatingKey when the client
-// passed a title RatingKey GUID in ArtistIds / AlbumArtistIds /
-// ContributingArtistIds (rather than a person facet GUID).
-func artistParentKey(r *http.Request) (frontend.RatingKey, bool) {
-	for _, param := range []string{"AlbumArtistIds", "ArtistIds", "ContributingArtistIds"} {
-		for _, value := range route.Query(r.URL.Query(), param) {
-			for _, id := range strings.Split(value, ",") {
-				if key, err := ids.ParseRatingKeyGUID(strings.TrimSpace(id)); err == nil && key != 0 {
-					return key, true
-				}
-			}
-		}
-	}
-	return 0, false
-}
-
 func hasEmptyArtistFilter(r *http.Request) bool {
 	for _, param := range []string{"AlbumArtistIds", "ArtistIds", "ContributingArtistIds"} {
 		values := route.Query(r.URL.Query(), param)
@@ -296,53 +305,40 @@ func attachMusicArtistCredits(m map[string]any, t frontend.Title) {
 			}
 		}
 	}
-	names := []string{}
-	items := []map[string]any{}
-	seen := map[string]bool{}
-	addArtist := func(rawName, id string, tmdb int64) {
-		name := strings.TrimSpace(rawName)
-		if name == "" {
-			return
-		}
-		low := strings.ToLower(name)
-		if seen[low] {
-			return
-		}
-		seen[low] = true
-		if id == "" {
-			if pid := parentIDs[low]; pid != "" {
-				id = pid
-			} else if tmdb > 0 {
-				id = frontend.FacetID("person", strconv.FormatInt(tmdb, 10))
-			} else {
-				id = frontend.FacetID("person", low)
+	format := func(credits []frontend.MediaCredit) ([]string, []map[string]any) {
+		names := []string{}
+		items := []map[string]any{}
+		seen := map[string]bool{}
+		for _, c := range credits {
+			name := strings.TrimSpace(c.Name)
+			low := strings.ToLower(name)
+			if name == "" || seen[low] {
+				continue
 			}
-		}
-		names = append(names, name)
-		items = append(items, map[string]any{"Name": name, "Id": id})
-	}
-	for _, p := range t.Cast {
-		addArtist(p.Name, p.ID, p.TMDB)
-	}
-	for _, c := range t.MediaCredits {
-		switch strings.ToLower(strings.TrimSpace(c.Role)) {
-		case "", "artist", "albumartist", "album_artist", "performer":
-			addArtist(c.Name, c.PersonID, c.TMDB)
-		}
-	}
-	for _, p := range t.MediaParents {
-		if p.Role == frontend.MediaRoleArtist {
-			id := ""
-			if p.Key != 0 {
-				id = ids.RatingKeyGUID(p.Key)
+			seen[low] = true
+			id := c.PersonID
+			if id == "" {
+				switch {
+				case parentIDs[low] != "":
+					id = parentIDs[low]
+				case c.TMDB > 0:
+					id = frontend.FacetID("person", strconv.FormatInt(c.TMDB, 10))
+				default:
+					id = frontend.FacetID("person", low)
+				}
 			}
-			addArtist(p.Title, id, 0)
+			names = append(names, name)
+			items = append(items, map[string]any{"Name": name, "Id": id})
 		}
+		return names, items
 	}
-	if len(names) > 0 {
-		m["AlbumArtist"] = names[0]
+	performers, albumArtists := t.MusicArtists()
+	names, performerItems := format(performers)
+	albumNames, albumItems := format(albumArtists)
+	if len(albumNames) > 0 {
+		m["AlbumArtist"] = albumNames[0]
 	}
 	m["Artists"] = names
-	m["AlbumArtists"] = items
-	m["ArtistItems"] = items
+	m["AlbumArtists"] = albumItems
+	m["ArtistItems"] = performerItems
 }

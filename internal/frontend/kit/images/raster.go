@@ -10,10 +10,49 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math"
+	"mime"
 
 	"github.com/HugoSmits86/nativewebp"
+	_ "golang.org/x/image/bmp"
+	"golang.org/x/image/draw"
+	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 )
+
+const (
+	maxRasterPixels = 40_000_000
+	maxRasterEdge   = 4000
+)
+
+type rasterFitKey struct{}
+
+// WithRasterFit defers resizing until the caller applies its final transform.
+func WithRasterFit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rasterFitKey{}, true)
+}
+
+// HasRasterFit reports whether the caller will apply the final transform.
+func HasRasterFit(ctx context.Context) bool {
+	return ctx.Value(rasterFitKey{}) == true
+}
+
+// DecodeRaster decodes image data within the shared artwork pixel budget.
+func DecodeRaster(data []byte) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if !WithinRasterBudget(cfg) {
+		return nil, ErrDimensions
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	return img, err
+}
+
+// WithinRasterBudget reports whether a decoded image can fit the pixel budget.
+func WithinRasterBudget(cfg image.Config) bool {
+	return cfg.Width > 0 && cfg.Height > 0 && cfg.Width <= maxRasterPixels/cfg.Height
+}
 
 // RasterTransform describes the requested output. Zero dimensions leave an
 // axis unconstrained when fitting, and Quality zero uses the encoder default.
@@ -22,11 +61,17 @@ type RasterTransform struct {
 	Quality        int
 	Fit            bool
 	Cover, Upscale bool
+	Smooth         bool // use bicubic resampling when the output size changes
+	Normalize      bool // decode and re-encode even when the source already fits
 	Format         string
 	Blur           bool
+	Filters        RasterFilters
 }
 
 func (t RasterTransform) changesRaster(contentType string) bool {
+	if t.Normalize || t.Filters.active() {
+		return true
+	}
 	switch contentType {
 	case "image/jpeg", "image/png", "image/webp", "image/gif":
 		return t.Format != "" || t.Blur || t.Height > 0 || (t.Fit && t.Width > 0) || (t.Quality > 0 && contentType == "image/jpeg")
@@ -37,139 +82,159 @@ func (t RasterTransform) changesRaster(contentType string) bool {
 
 // RasterVariant transforms authorized bytes using the shared variant cache.
 func RasterVariant(ctx context.Context, cache VariantCache, data []byte, contentType string, transform RasterTransform) ([]byte, string, error) {
-	if (!transform.changesRaster(contentType)) ||
-		(transform.Width == 0 && transform.Height == 0 && transform.Quality == 0 && !transform.Blur && contentType == "image/"+transform.Format) {
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	if !transform.changesRaster(mediaType) ||
+		(!transform.Normalize && transform.Width == 0 && transform.Height == 0 && transform.Quality == 0 && !transform.Blur && !transform.Filters.active() && mediaType == "image/"+transform.Format) {
 		return data, contentType, nil
 	}
-	render := func(context.Context) ([]byte, string, error) {
-		return transformRaster(data, contentType, transform)
+	plan, unchanged, err := resolveRaster(data, mediaType, transform)
+	if unchanged {
+		return data, contentType, nil
 	}
 	var out []byte
 	var outType string
-	var err error
-	if cache == nil {
-		out, outType, err = render(ctx)
-	} else {
-		w, h := fitKeySize(data, transform)
-		key := fmt.Sprintf("raster-transform-v2/%d/%d/%s/%t/%t/%d", w, h, transform.Format, transform.Fit, transform.Blur, transform.Quality)
-		if transform.Cover || transform.Upscale {
-			key = fmt.Sprintf("raster-transform-v3/%d/%d/%s/%t/%d", w, h, transform.Format, transform.Blur, transform.Quality)
+	if err == nil {
+		render := func(context.Context) ([]byte, string, error) {
+			return transformRaster(data, plan)
 		}
-		out, outType, err = cache.Variant(ctx, data, contentType, key, render)
+		if cache == nil {
+			out, outType, err = render(ctx)
+		} else {
+			key := fmt.Sprintf("raster-transform-v4/%d/%d/%s/%t/%t/%d", plan.Width, plan.Height, plan.Format, plan.autoAlpha, plan.Blur, plan.Quality)
+			if plan.Smooth {
+				key += "/bicubic"
+			}
+			if f := plan.Filters; f.active() {
+				key += fmt.Sprintf("/filters/%d/%d/%08x", f.Blur, f.Opacity, f.Background)
+			}
+			out, outType, err = cache.Variant(ctx, data, mediaType, key, render)
+		}
 	}
-	// Fitting only makes a picture smaller. When it fails (an oversized or
-	// undecodable source), the original bytes are still a correct answer,
-	// so serve them rather than an error; a requested format or blur has
-	// no such fallback.
-	if err != nil && transform.Fit && transform.Format == "" && !transform.Blur && !errors.Is(err, context.Canceled) {
+	// An undecodable or oversized source can still be served as-is for a fit.
+	if err != nil && transform.Fit && transform.Format == "" && !transform.Normalize && !transform.Blur && !transform.Filters.active() && !errors.Is(err, context.Canceled) {
 		return data, contentType, nil
 	}
 	return out, outType, err
 }
 
-// fitKeySize clamps a fit request's box the way transformRaster does, so
-// requests that render the same picture share one cached variant.
-func fitKeySize(data []byte, transform RasterTransform) (int, int) {
-	if !transform.Fit {
-		return transform.Width, transform.Height
-	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return transform.Width, transform.Height
-	}
-	if transform.Cover || transform.Upscale {
-		return scaledSize(cfg, transform)
-	}
-	w, h := cfg.Width, cfg.Height
-	if transform.Width > 0 {
-		w = min(w, transform.Width)
-	}
-	if transform.Height > 0 {
-		h = min(h, transform.Height)
-	}
-	return min(w, 4000), min(h, 4000)
+type resolvedRaster struct {
+	RasterTransform
+	autoAlpha bool // choose PNG if the rendered WebP or GIF has transparency
 }
 
-func transformRaster(data []byte, contentType string, transform RasterTransform) ([]byte, string, error) {
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+func resolveRaster(data []byte, mediaType string, transform RasterTransform) (resolvedRaster, bool, error) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return nil, "", err
+		return resolvedRaster{}, false, err
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return nil, "", ErrDimensions
+		return resolvedRaster{}, false, ErrDimensions
 	}
-	if transform.Fit && transform.Format != "" && contentType == "image/"+transform.Format {
-		transform.Format = ""
+	if transform.Normalize {
+		mediaType = "image/" + format
 	}
-	if transform.Format != "jpeg" && contentType != "image/jpeg" {
+	if transform.Format != "jpeg" && mediaType != "image/jpeg" {
 		transform.Quality = 0
 	}
+	width, height := transform.Width, transform.Height
 	if transform.Fit && (transform.Cover || transform.Upscale) {
-		transform.Width, transform.Height = scaledSize(cfg, transform)
-		if transform.Width == cfg.Width && transform.Height == cfg.Height && transform.Format == "" && !transform.Blur && transform.Quality == 0 {
-			return data, contentType, nil
-		}
+		width, height = scaledSize(cfg, transform)
 	} else if transform.Fit {
-		maxWidth, maxHeight := cfg.Width, cfg.Height
+		width, height = min(cfg.Width, maxRasterEdge), min(cfg.Height, maxRasterEdge)
 		if transform.Width > 0 {
-			maxWidth = min(maxWidth, transform.Width)
+			width = min(width, transform.Width)
 		}
 		if transform.Height > 0 {
-			maxHeight = min(maxHeight, transform.Height)
+			height = min(height, transform.Height)
 		}
-		// Fitting stays within the encoder's output limit.
-		maxWidth, maxHeight = min(maxWidth, 4000), min(maxHeight, 4000)
-		if maxWidth == cfg.Width && maxHeight == cfg.Height && transform.Format == "" && !transform.Blur && transform.Quality == 0 {
-			return data, contentType, nil
-		}
-		transform.Width, transform.Height = maxWidth, maxHeight
-		if int64(maxWidth)*int64(cfg.Height) <= int64(maxHeight)*int64(cfg.Width) {
-			transform.Height = max(1, int(int64(cfg.Height)*int64(maxWidth)/int64(cfg.Width)))
+		if int64(width)*int64(cfg.Height) <= int64(height)*int64(cfg.Width) {
+			height = max(1, int(int64(cfg.Height)*int64(width)/int64(cfg.Width)))
 		} else {
-			transform.Width = max(1, int(int64(cfg.Width)*int64(maxHeight)/int64(cfg.Height)))
+			width = max(1, int(int64(cfg.Width)*int64(height)/int64(cfg.Height)))
 		}
 	}
-	if cfg.Width > 40_000_000/cfg.Height {
-		return nil, "", ErrDimensions
+	if transform.Fit && !transform.Normalize && width == cfg.Width && height == cfg.Height &&
+		(transform.Format == "" || mediaType == "image/"+transform.Format) &&
+		!transform.Blur && !transform.Filters.active() && transform.Quality == 0 {
+		return resolvedRaster{}, true, nil
 	}
+	if !WithinRasterBudget(cfg) || width > maxRasterEdge || height > maxRasterEdge {
+		return resolvedRaster{}, false, ErrDimensions
+	}
+	switch {
+	case width == 0 && height > 0:
+		width = max(1, cfg.Width*height/cfg.Height)
+	case height == 0 && width > 0:
+		height = max(1, cfg.Height*width/cfg.Width)
+	case width == 0 && height == 0:
+		width, height = cfg.Width, cfg.Height
+	}
+	if (transform.Width != 0 || transform.Height != 0 || transform.Fit) && (width > maxRasterEdge || height > maxRasterEdge) {
+		return resolvedRaster{}, false, ErrDimensions
+	}
+	transform.Width, transform.Height = width, height
+	autoAlpha := transform.Fit && transform.Format == "" && (transform.Normalize && mediaType != "image/jpeg" || mediaType == "image/webp" || mediaType == "image/gif")
+	if transform.Fit && transform.Format == "" && mediaType == "image/png" {
+		transform.Format = "png"
+	}
+	switch transform.Format {
+	case "webp", "png":
+		transform.Quality = 0
+	default:
+		transform.Format = "jpeg"
+		transform.Quality = jpegQuality(transform.Quality)
+	}
+	return resolvedRaster{RasterTransform: transform, autoAlpha: autoAlpha}, false, nil
+}
+
+func transformRaster(data []byte, plan resolvedRaster) ([]byte, string, error) {
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, "", err
 	}
-	width, height := transform.Width, transform.Height
-	if width == 0 && height > 0 {
-		width = max(1, cfg.Width*height/cfg.Height)
-	}
-	if height == 0 && width > 0 {
-		height = max(1, cfg.Height*width/cfg.Width)
-	}
-	if width > 4000 || height > 4000 {
-		return nil, "", ErrDimensions
-	}
-	if width > 0 && height > 0 && (width != cfg.Width || height != cfg.Height) {
-		src, err = Resize(src, width, height)
-		if err != nil {
-			return nil, "", err
+	width, height := plan.Width, plan.Height
+	if width > 0 && height > 0 && (width != src.Bounds().Dx() || height != src.Bounds().Dy()) {
+		if plan.Smooth {
+			dst := image.NewNRGBA(image.Rect(0, 0, width, height))
+			draw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Src, nil)
+			src = dst
+		} else {
+			src, err = Resize(src, width, height)
+			if err != nil {
+				return nil, "", err
+			}
 		}
 	}
-	if transform.Blur {
+	if plan.Blur {
 		src, err = Blur(src)
 		if err != nil {
 			return nil, "", err
 		}
 	}
-	if transform.Fit && transform.Format == "" {
-		switch contentType {
-		case "image/png":
-			transform.Format = "png"
-		case "image/webp", "image/gif":
-			if opaque, ok := src.(interface{ Opaque() bool }); ok && !opaque.Opaque() {
-				transform.Format = "png"
-			}
+	if plan.Filters.active() {
+		src = plan.Filters.apply(src)
+	}
+	if plan.autoAlpha {
+		if opaque, ok := src.(interface{ Opaque() bool }); ok && !opaque.Opaque() {
+			plan.Format = "png"
 		}
 	}
+	return EncodeRaster(src, plan.Format, plan.Quality)
+}
+
+func jpegQuality(quality int) int {
+	if quality <= 0 || quality > 100 {
+		return 90
+	}
+	return quality
+}
+
+// EncodeRaster encodes generated or transformed pixels in the requested format.
+func EncodeRaster(src image.Image, format string, quality int) ([]byte, string, error) {
+	var contentType string
+	var err error
 	var out bytes.Buffer
-	switch transform.Format {
+	switch format {
 	case "webp":
 		err = nativewebp.Encode(&out, src, &nativewebp.Options{CompressionLevel: nativewebp.BestSpeed})
 		contentType = "image/webp"
@@ -177,11 +242,7 @@ func transformRaster(data []byte, contentType string, transform RasterTransform)
 		err = png.Encode(&out, src)
 		contentType = "image/png"
 	default:
-		quality := transform.Quality
-		if quality <= 0 || quality > 100 {
-			quality = 90
-		}
-		err = jpeg.Encode(&out, src, &jpeg.Options{Quality: quality})
+		err = jpeg.Encode(&out, src, &jpeg.Options{Quality: jpegQuality(quality)})
 		contentType = "image/jpeg"
 	}
 	if err != nil {
@@ -190,11 +251,37 @@ func transformRaster(data []byte, contentType string, transform RasterTransform)
 	return out.Bytes(), contentType, nil
 }
 
+// CanvasSize bounds a generated raster. A single requested axis uses the
+// default aspect ratio, while two requested axes define an exact canvas.
+func CanvasSize(width, height, defaultWidth, defaultHeight int, fit bool) (int, int, error) {
+	if width == 0 && height == 0 {
+		width, height = defaultWidth, defaultHeight
+	}
+	if width < 0 || height < 0 || !fit && (width > maxRasterEdge || height > maxRasterEdge) {
+		return 0, 0, ErrDimensions
+	}
+	if fit && (width == 0 || height == 0) {
+		w, h := scaledSize(image.Config{Width: defaultWidth, Height: defaultHeight}, RasterTransform{Width: width, Height: height, Upscale: true})
+		return w, h, nil
+	}
+	width, height = min(width, maxRasterEdge), min(height, maxRasterEdge)
+	if width == 0 {
+		width = max(1, height*defaultWidth/defaultHeight)
+	}
+	if height == 0 {
+		height = max(1, width*defaultHeight/defaultWidth)
+	}
+	if width > maxRasterEdge || height > maxRasterEdge {
+		return 0, 0, ErrDimensions
+	}
+	return width, height, nil
+}
+
 // scaledSize preserves the source aspect ratio. A cover request uses the
 // larger scale factor, so either axis can overflow the requested box.
 func scaledSize(cfg image.Config, transform RasterTransform) (int, int) {
 	ratio := 1.0
-	w, h := min(transform.Width, 4000), min(transform.Height, 4000)
+	w, h := min(transform.Width, maxRasterEdge), min(transform.Height, maxRasterEdge)
 	switch {
 	case w > 0 && h > 0:
 		x, y := float64(w)/float64(cfg.Width), float64(h)/float64(cfg.Height)
@@ -210,7 +297,7 @@ func scaledSize(cfg image.Config, transform RasterTransform) (int, int) {
 	if !transform.Upscale {
 		ratio = min(1, ratio)
 	}
-	ratio = min(ratio, 4000/float64(max(cfg.Width, cfg.Height)))
-	return max(1, min(4000, int(math.Round(float64(cfg.Width)*ratio)))),
-		max(1, min(4000, int(math.Round(float64(cfg.Height)*ratio))))
+	ratio = min(ratio, maxRasterEdge/float64(max(cfg.Width, cfg.Height)))
+	return max(1, min(maxRasterEdge, int(math.Round(float64(cfg.Width)*ratio)))),
+		max(1, min(maxRasterEdge, int(math.Round(float64(cfg.Height)*ratio))))
 }

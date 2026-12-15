@@ -1,11 +1,14 @@
 package safety
 
 import (
+	"context"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/sharefilter"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // PlexShare is the cached plex.tv grant for one viewer. Ether owner policy
@@ -16,11 +19,8 @@ type PlexShare struct {
 	AllowSync        *bool
 }
 
-// LabelMapNote records what a plex.tv label clause can match on Ether.
-// Owner collections and Plex item labels are not stored on the title row;
-// looking them up on a browse path would scale with library size. A title
-// without a TMDB collection name is allowed (the clause is a no-op).
-const LabelMapNote = "TMDB collection name only. Titles without a collection name are not hidden. Owner collections and Plex item labels are not on the title row."
+// LabelMapNote records what a Plex share label can match on Ether.
+const LabelMapNote = "Label filters match collection names and tags."
 
 type shareClause struct {
 	negate bool
@@ -176,7 +176,7 @@ func shareFilterFor(t *core.Title, share compiledShare) compiledFilter {
 	}
 }
 
-func sharePassesCompiled(t *core.Title, f compiledFilter) bool {
+func (s *Service) sharePassesCompiled(t *core.Title, f compiledFilter) bool {
 	if t == nil {
 		return true
 	}
@@ -184,7 +184,7 @@ func sharePassesCompiled(t *core.Title, f compiledFilter) bool {
 	if !ratingCompiledPasses(t.ContentRating, enf, f) {
 		return false
 	}
-	return labelCompiledPasses(t, f)
+	return s.labelCompiledPasses(t, f)
 }
 
 func (f compiledFilter) hasRatingRestriction() bool {
@@ -214,14 +214,71 @@ func ratingCompiledPasses(rating, enf string, f compiledFilter) bool {
 	return true
 }
 
-func labelCompiledPasses(t *core.Title, f compiledFilter) bool {
-	if len(f.allowLabels) > 0 && !labelClausePasses(t, shareClause{values: f.allowLabels}) {
-		return false
+func (s *Service) labelCompiledPasses(t *core.Title, f compiledFilter) bool {
+	if len(f.allowLabels)+len(f.denyLabels) == 0 {
+		return true
+	}
+	if s.ownerTags != nil {
+		return s.taggedLabelPasses(t, f)
 	}
 	if len(f.denyLabels) > 0 && !labelClausePasses(t, shareClause{negate: true, values: f.denyLabels}) {
 		return false
 	}
-	return true
+	allow := len(f.allowLabels) == 0 || labelClausePasses(t, shareClause{values: f.allowLabels})
+	key := t.Key
+	if t.Type == core.TypeSeason || t.Type == core.TypeEpisode {
+		key = t.ShowKey
+	}
+	if !s.ownerCollectionLabels || !key.IsTitleKey() || (allow && len(f.denyLabels) == 0) {
+		return allow
+	}
+	var predicates []string
+	var args []any
+	for _, part := range []struct {
+		labels []string
+		deny   bool
+	}{{f.allowLabels, false}, {f.denyLabels, true}} {
+		if (allow && !part.deny) || len(part.labels) == 0 {
+			continue
+		}
+		pred, bind := sharefilter.OwnerCollectionMatchSQL(store.DialectOf(s.db), "CAST(? AS BIGINT)", part.labels)
+		if part.deny {
+			pred = "NOT " + pred
+		}
+		predicates = append(predicates, pred)
+		args = append(args, key)
+		args = append(args, bind...)
+	}
+	var matches bool
+	err := s.db.QueryRowContext(context.Background(), "SELECT "+strings.Join(predicates, " AND "), args...).Scan(&matches)
+	return err == nil && matches
+}
+
+func (s *Service) taggedLabelPasses(t *core.Title, f compiledFilter) bool {
+	var predicates []string
+	var args []any
+	keySQL := ""
+	if s.ownerCollectionLabels {
+		keySQL = "COALESCE(NULLIF(facts.show_key,0),facts.title_key)"
+	}
+	for _, part := range []struct {
+		labels []string
+		deny   bool
+	}{{f.allowLabels, false}, {f.denyLabels, true}} {
+		if len(part.labels) == 0 {
+			continue
+		}
+		pred, bind := sharefilter.CollectionLabelPredicateSQL(store.DialectOf(s.db), "facts.name", keySQL, part.labels, part.deny, "facts.title_key", "facts.show_key")
+		predicates = append(predicates, pred)
+		args = append(args, bind...)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	args = append(args, t.CollectionName, int64(t.Key), int64(t.ShowKey))
+	var matches bool
+	err := s.db.QueryRowContext(ctx, "SELECT "+strings.Join(predicates, " AND ")+
+		" FROM (SELECT CAST(? AS TEXT) AS name, CAST(? AS BIGINT) AS title_key, CAST(? AS BIGINT) AS show_key) facts", args...).Scan(&matches)
+	return err == nil && matches
 }
 
 func ratingClausePasses(rating, enf string, c shareClause) bool {

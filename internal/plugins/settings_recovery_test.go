@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestCredentialMigrationRetriesAfterContention(t *testing.T) {
@@ -22,8 +23,21 @@ func TestCredentialMigrationRetriesAfterContention(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE plugins_settings SET settings='{"api_token":"fixture"}' WHERE plugin=?`, rec.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `CREATE TRIGGER fixture_cas_conflict BEFORE UPDATE ON plugins_settings
-		BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+	createTrigger := `CREATE TRIGGER fixture_cas_conflict BEFORE UPDATE ON plugins_settings
+		BEGIN SELECT RAISE(IGNORE); END`
+	dropTrigger := `DROP TRIGGER fixture_cas_conflict`
+	if store.DialectOf(db) == store.Postgres {
+		// Returning NULL skips the row update, so the migration sees zero affected rows.
+		if _, err := db.ExecContext(ctx, `CREATE FUNCTION fixture_cas_conflict_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RETURN NULL; END;
+		$$`); err != nil {
+			t.Fatal(err)
+		}
+		createTrigger = `CREATE TRIGGER fixture_cas_conflict BEFORE UPDATE ON plugins_settings
+			FOR EACH ROW EXECUTE FUNCTION fixture_cas_conflict_fn()`
+		dropTrigger += ` ON plugins_settings`
+	}
+	if _, err := db.ExecContext(ctx, createTrigger); err != nil {
 		t.Fatal(err)
 	}
 	if err := env.m.Start(ctx); err != nil {
@@ -32,7 +46,7 @@ func TestCredentialMigrationRetriesAfterContention(t *testing.T) {
 	if !env.m.settingsQuarantined(rec.ID) {
 		t.Fatal("plugin with unfinished migration started")
 	}
-	if _, err := db.ExecContext(ctx, `DROP TRIGGER fixture_cas_conflict`); err != nil {
+	if _, err := db.ExecContext(ctx, dropTrigger); err != nil {
 		t.Fatal(err)
 	}
 	env.m.runOnce(ctx, map[string]time.Time{})

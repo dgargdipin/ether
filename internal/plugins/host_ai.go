@@ -953,6 +953,9 @@ func (m *Manager) rateRefund(bucket map[string][]time.Time, key string) {
 // hard-bounded at MaxAISearchTimeout (20 s), cached per normalized query, and
 // rate-limited per viewer separately from the plugin's background budget.
 func (h *host) AIComplete(ctx context.Context, req AICompleteRequest) (AICompleteResponse, error) {
+	if err := h.requireToolNetwork(ctx); err != nil {
+		return AICompleteResponse{}, err
+	}
 	r, g, err := h.record(ctx)
 	if err != nil {
 		return AICompleteResponse{}, err

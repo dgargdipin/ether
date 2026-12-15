@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -58,36 +59,70 @@ func parseDate(s string) time.Time {
 	return time.Time{}
 }
 
+type feedEnclosure struct {
+	url, length, mediaType string
+}
+
 type rawItem struct {
-	title, guid, link, pubDate string
-	// enclosure is the item's <enclosure url>. Newznab clients (Sonarr,
-	// Radarr) download from it; many indexers put a details page in <link>.
-	enclosure       string
-	enclosureLength int64
-	size            int64
-	grabs           int
-	subs            []string
-	password        bool
-	private         bool
-	category        int
-	poster          string
-	usenetDate      string
+	title, guid, guidAttr, link, pubDate string
+	enclosure                            feedEnclosure
+	size                                 int64
+	grabs                                int
+	subs                                 []string
+	password                             bool
+	private                              bool
+	category                             int
+	poster                               string
+	usenetDate                           string
 	// Torznab
-	infoHash, magnet, encType string
-	seeders, peers, files     int
+	infoHash, magnet      string
+	seeders, peers, files int
 	// debridCached holds the debrid kinds a cachedon attribute named.
 	debridCached []string
 	ids          core.IDs
 }
 
+// Keep the first enclosure with a URL. A URL-less enclosure can still
+// describe a link-only release when no enclosure carries a download URL.
+func (r *rawItem) addEnclosure(enc feedEnclosure) {
+	if r.enclosure.url == "" && (enc.url != "" || r.enclosure == (feedEnclosure{})) {
+		r.enclosure = enc
+	}
+}
+
+func (r *rawItem) addCategory(value string) {
+	for _, token := range strings.FieldsFunc(value, func(c rune) bool {
+		return c == '>' || c == ',' || unicode.IsSpace(c)
+	}) {
+		if n, err := strconv.Atoi(token); err == nil && n > 0 {
+			if r.category == 0 || (!standardCategory(r.category) && standardCategory(n)) {
+				r.category = n
+			}
+		}
+	}
+}
+
+func (r *rawItem) addSize(value string) {
+	if n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64); err == nil {
+		r.size = n
+	}
+}
+
 func (r rawItem) toRelease(indexer string) core.Release {
 	name := strings.TrimSpace(r.title)
+	if r.guid == "" {
+		r.guid = r.guidAttr
+	}
+	length := enclosureLength(r.enclosure.length)
+	if r.size == 0 {
+		r.addSize(r.enclosure.length)
+	}
 	// <link> is the NZB on most indexers, but some put the release's details
 	// page there and the NZB only in <enclosure url> (which is what Sonarr and
 	// Radarr download). Use <link> only when it is an NZB download.
 	nzbURL := r.link
-	if r.enclosure != "" && !strings.HasPrefix(strings.ToLower(r.enclosure), "magnet:") && (nzbURL == "" || !looksLikeNZBDownload(nzbURL)) {
-		nzbURL = r.enclosure
+	if r.enclosure.url != "" && !IsMagnetLink(r.enclosure.url) && (nzbURL == "" || !looksLikeNZBDownload(nzbURL)) {
+		nzbURL = r.enclosure.url
 	}
 	usenetDate := parseDate(r.usenetDate)
 	pub := parseDate(r.pubDate)
@@ -96,7 +131,7 @@ func (r rawItem) toRelease(indexer string) core.Release {
 	}
 	rel := core.Release{
 		GUID: r.guid, Indexer: indexer, Name: name, NZBURL: nzbURL,
-		Size: r.size, EnclosureLength: r.enclosureLength, PubDate: pub, UsenetDate: usenetDate, Poster: strings.TrimSpace(r.poster),
+		Size: r.size, EnclosureLength: length, PubDate: pub, UsenetDate: usenetDate, Poster: strings.TrimSpace(r.poster),
 		Grabs: r.grabs, Password: r.password, Category: r.category,
 		IndexerSubtitles: r.subs,
 		TitleIDs:         r.ids,
@@ -105,7 +140,7 @@ func (r rawItem) toRelease(indexer string) core.Release {
 	// cached NZBs keep their ids.
 	idURL := r.link
 	if idURL == "" {
-		idURL = r.enclosure
+		idURL = r.enclosure.url
 	}
 	rel.ID = releaseID(indexer, r.guid, idURL+name)
 	if name != "" {
@@ -114,13 +149,13 @@ func (r rawItem) toRelease(indexer string) core.Release {
 	rel.Seeders, rel.Peers, rel.FileCount = r.seeders, r.peers, r.files
 	rel.DebridCached = r.debridCached
 	magnet := r.magnet
-	if magnet == "" && strings.HasPrefix(strings.ToLower(r.link), "magnet:") {
+	if magnet == "" && IsMagnetLink(r.link) {
 		magnet = r.link
 	}
-	if magnet == "" && strings.HasPrefix(strings.ToLower(r.enclosure), "magnet:") {
-		magnet = r.enclosure
+	if magnet == "" && IsMagnetLink(r.enclosure.url) {
+		magnet = r.enclosure.url
 	}
-	if strings.HasPrefix(strings.ToLower(rel.NZBURL), "magnet:") {
+	if IsMagnetLink(rel.NZBURL) {
 		rel.NZBURL = "" // a magnet is not a downloadable document
 	}
 	rel.MagnetURL = magnet
@@ -128,11 +163,14 @@ func (r rawItem) toRelease(indexer string) core.Release {
 	if rel.InfoHash == "" && magnet != "" {
 		rel.InfoHash = InfoHashFromMagnet(magnet)
 	}
-	if rel.InfoHash != "" || magnet != "" || strings.Contains(strings.ToLower(r.encType), "bittorrent") {
+	if rel.InfoHash != "" || magnet != "" || strings.Contains(strings.ToLower(r.enclosure.mediaType), "bittorrent") {
 		rel.Protocol = core.ProtocolTorrent
 		rel.Private = r.private
 		if rel.Private {
-			rel.MagnetURL = BareMagnet(rel.InfoHash)
+			rel.SetTorrentSource(magnet, nil)
+			if strings.HasPrefix(strings.ToLower(rel.GUID), "magnet:") {
+				rel.GUID = rel.MagnetURL
+			}
 			// Every completed item counts for the process-wide record
 			// as it is parsed, whatever later happens to the response.
 			core.NotePrivate(context.Background(), []core.Release{rel})
@@ -167,7 +205,10 @@ func parseXMLStream(reader io.Reader, indexer string, arrived func([]core.Releas
 	dec.Entity = xml.HTMLEntity
 	var out []core.Release
 	var cur *rawItem
+	var depth, itemDepth int
+	var seenRoot, inChannel bool
 	var field string
+	var value strings.Builder
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -178,101 +219,113 @@ func parseXMLStream(reader io.Reader, indexer string, arrived func([]core.Releas
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			switch t.Name.Local {
-			case "error":
-				code, desc := 0, ""
-				for _, a := range t.Attr {
-					if a.Name.Local == "code" {
-						code, _ = strconv.Atoi(a.Value)
-					}
-					if a.Name.Local == "description" {
-						desc = a.Value
+			name := t.Name.Local
+			if depth == 0 {
+				if seenRoot || (name != "rss" && name != "error") {
+					return nil, fmt.Errorf("newznab: invalid search response")
+				}
+				seenRoot = true
+			}
+			depth++
+			if depth == 2 && name == "channel" {
+				inChannel = true
+			}
+			if cur == nil {
+				switch name {
+				case "error":
+					code, _ := strconv.Atoi(xmlAttr(t, "code"))
+					return nil, documentError(code, xmlAttr(t, "description"))
+				case "item":
+					if depth == 2 || (depth == 3 && inChannel) {
+						cur = &rawItem{}
+						itemDepth = depth
 					}
 				}
-				return nil, documentError(code, desc)
-			case "item":
-				cur = &rawItem{}
+				continue
+			}
+			if depth != itemDepth+1 {
+				continue
+			}
+			switch name {
 			case "enclosure":
-				if cur != nil {
-					for _, a := range t.Attr {
-						if a.Name.Local == "url" && cur.enclosure == "" {
-							cur.enclosure = a.Value
-						}
-						if a.Name.Local == "length" {
-							cur.enclosureLength = enclosureLength(a.Value)
-							if n, err := strconv.ParseInt(a.Value, 10, 64); err == nil && cur.size == 0 {
-								cur.size = n
-							}
-						}
-						if a.Name.Local == "type" {
-							cur.encType = a.Value
-						}
-					}
-				}
+				cur.addEnclosure(feedEnclosure{xmlAttr(t, "url"), xmlAttr(t, "length"), xmlAttr(t, "type")})
 			case "attr":
-				if cur != nil {
-					var name, val string
-					for _, a := range t.Attr {
-						if a.Name.Local == "name" {
-							name = strings.ToLower(a.Value)
-						}
-						if a.Name.Local == "value" {
-							val = a.Value
-						}
-						// Torznab numeric attributes (category, size, seeders)
-						// carry the number in its own attribute; value wins when
-						// both are present.
-						if a.Name.Local == "number" && val == "" {
-							val = a.Value
-						}
-					}
-					applyAttr(cur, name, val)
+				val := xmlAttr(t, "value")
+				if val == "" {
+					val = xmlAttr(t, "number")
 				}
-			default:
-				if cur != nil {
-					field = t.Name.Local
-					// guid may carry text; enclosure-style attrs ignored.
-				}
+				applyAttr(cur, strings.ToLower(xmlAttr(t, "name")), val)
+			case "title", "guid", "link", "pubDate", "poster", "usenetDate", "usenetdate", "size", "category":
+				field = name
 			}
 		case xml.CharData:
-			if cur != nil && field != "" {
-				text := string(t)
-				switch field {
-				case "title":
-					cur.title += text
-				case "guid":
-					cur.guid += text
-				case "link":
-					cur.link += text
-				case "pubDate":
-					cur.pubDate += text
-				case "poster":
-					cur.poster += text
-				case "usenetDate", "usenetdate":
-					cur.usenetDate += text
-				case "size":
-					if n, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64); err == nil {
-						cur.size = n
-					}
-				case "category":
-					if n, err := strconv.Atoi(strings.TrimSpace(text)); err == nil && cur.category == 0 {
-						cur.category = n
-					}
+			if depth == 0 {
+				outside := string(t)
+				if !seenRoot {
+					outside = strings.TrimPrefix(outside, "\uFEFF")
+				}
+				if strings.TrimSpace(outside) != "" {
+					return nil, fmt.Errorf("newznab: invalid search response")
 				}
 			}
+			if field != "" && depth == itemDepth+1 {
+				value.Write(t)
+			}
 		case xml.EndElement:
-			if t.Name.Local == "item" && cur != nil {
-				out = append(out, cur.toRelease(indexer))
+			if cur != nil && depth == itemDepth+1 && field != "" {
+				cur.applyElement(field, value.String())
+				field = ""
+				value.Reset()
+			}
+			if cur != nil && depth == itemDepth {
+				rel := cur.toRelease(indexer)
+				out = append(out, rel)
 				if arrived != nil {
-					arrived([]core.Release{out[len(out)-1]})
+					arrived([]core.Release{rel})
 				}
 				cur = nil
 			}
-			field = ""
+			if depth == 2 {
+				inChannel = false
+			}
+			depth--
 		}
 	}
 
+	if !seenRoot {
+		return nil, fmt.Errorf("newznab: invalid search response")
+	}
 	return out, nil
+}
+
+func xmlAttr(element xml.StartElement, name string) string {
+	for _, attr := range element.Attr {
+		if attr.Name.Local == name {
+			return attr.Value
+		}
+	}
+	return ""
+}
+
+func (r *rawItem) applyElement(name, value string) {
+	switch name {
+	case "title":
+		r.title += value
+	case "guid":
+		r.guid += value
+	case "link":
+		r.link += value
+	case "pubDate":
+		r.pubDate += value
+	case "poster":
+		r.poster += value
+	case "usenetDate", "usenetdate":
+		r.usenetDate += value
+	case "size":
+		r.addSize(value)
+	case "category":
+		r.addCategory(value)
+	}
 }
 
 // subtitleLanguages reads a Newznab "subs" value. Indexers separate the
@@ -329,9 +382,7 @@ func applyAttr(r *rawItem, name, val string) {
 			r.ids.TVDB = n
 		}
 	case "size":
-		if n, err := strconv.ParseInt(val, 10, 64); err == nil {
-			r.size = n
-		}
+		r.addSize(val)
 	case "grabs", "grab":
 		if n, err := strconv.Atoi(val); err == nil {
 			r.grabs = n
@@ -339,25 +390,14 @@ func applyAttr(r *rawItem, name, val string) {
 	case "password", "haspassword":
 		r.password = val == "1" || strings.EqualFold(val, "true") || strings.EqualFold(val, "yes")
 	case "category":
-		// May be "2040" or "Movies > HD"; keep first numeric token. Torznab
-		// feeds list a standard Newznab category and then the site's own
-		// (2000, then 100001): a standard one, once seen, is kept, so the
-		// media type (and the grab identity) follows it.
-		for _, f := range strings.FieldsFunc(val, func(ru rune) bool { return ru == '>' || ru == ',' || ru == ' ' }) {
-			if n, err := strconv.Atoi(f); err == nil {
-				if r.category == 0 || (!standardCategory(r.category) && standardCategory(n)) {
-					r.category = n
-				}
-				break
-			}
-		}
+		r.addCategory(val)
 	case "poster":
 		r.poster = val
 	case "usenetdate", "usenet_date":
 		r.usenetDate = val
 	case "guid":
-		if r.guid == "" {
-			r.guid = val
+		if r.guidAttr == "" {
+			r.guidAttr = val
 		}
 	// Torznab attributes.
 	case "infohash":
@@ -400,74 +440,75 @@ var cachedOnKinds = map[string]string{
 // --- JSON ---
 
 func parseJSONFeed(body []byte, indexer string) ([]core.Release, error) {
-	var root any
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(&root); err != nil {
-		return nil, fmt.Errorf("newznab: parse json response: %w", err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, fmt.Errorf("newznab: unexpected data after JSON response")
-	}
-	if m, ok := root.(map[string]any); ok {
-		if e, ok := m["error"]; ok {
-			if em, ok := e.(map[string]any); ok {
-				code := 0
-				if cv, ok := em["@attributes"].(map[string]any); ok {
-					code, _ = strconv.Atoi(asString(cv["code"]))
-					return nil, documentError(code, asString(cv["description"]))
-				}
-				code, _ = strconv.Atoi(asString(em["code"]))
-				return nil, documentError(code, asString(em["description"]))
-			}
-		}
-	}
-	return jsonItemReleases(findItems(root), indexer), nil
+	return parseJSONStream(bytes.NewReader(body), indexer, nil)
 }
 
-func jsonItemReleases(items []map[string]any, indexer string) []core.Release {
-	out := make([]core.Release, 0, len(items))
-	for _, it := range items {
-		r := rawItem{
-			title:      asString(it["title"]),
-			guid:       asString(it["guid"]),
-			link:       asString(it["link"]),
-			pubDate:    asString(it["pubDate"]),
-			poster:     asString(it["poster"]),
-			usenetDate: asString(it["usenetDate"]),
-		}
-		if r.usenetDate == "" {
-			r.usenetDate = asString(it["usenetdate"])
-		}
-		if g, ok := it["guid"].(map[string]any); ok {
-			r.guid = asString(g["#text"])
-		}
-		if n, err := strconv.ParseInt(asString(it["size"]), 10, 64); err == nil {
-			r.size = n
-		}
-		if enc, ok := it["enclosure"].(map[string]any); ok {
-			attrs, _ := enc["@attributes"].(map[string]any)
-			if attrs != nil {
-				r.encType = asString(attrs["type"])
-				if u := asString(attrs["url"]); u != "" && r.enclosure == "" {
-					r.enclosure = u
-				}
-				r.enclosureLength = enclosureLength(asString(attrs["length"]))
-				if n, err := strconv.ParseInt(asString(attrs["length"]), 10, 64); err == nil && r.size == 0 {
-					r.size = n
-				}
-			}
-		}
-		for _, a := range attrList(it) {
-			val := asString(a["value"])
-			if val == "" {
-				val = asString(a["number"])
-			}
-			applyAttr(&r, strings.ToLower(asString(a["name"])), val)
-		}
-		out = append(out, r.toRelease(indexer))
+func decodeJSONItem(it map[string]any, indexer string) core.Release {
+	r := rawItem{
+		title:      asString(it["title"]),
+		guid:       asString(it["guid"]),
+		link:       asString(it["link"]),
+		pubDate:    asString(it["pubDate"]),
+		poster:     asString(it["poster"]),
+		usenetDate: asString(it["usenetDate"]),
 	}
-	return out
+	if r.usenetDate == "" {
+		r.usenetDate = asString(it["usenetdate"])
+	}
+	if g, ok := it["guid"].(map[string]any); ok {
+		r.guid = asString(g["#text"])
+	}
+	r.addSize(asString(it["size"]))
+	r.addJSONCategory(it["category"])
+	enc := it["enclosure"]
+	if list, ok := enc.([]any); ok {
+		for _, candidate := range list {
+			r.addJSONEnclosure(candidate)
+		}
+	} else {
+		r.addJSONEnclosure(enc)
+	}
+	for _, a := range attrList(it) {
+		name := strings.ToLower(strings.TrimSpace(asString(a["name"])))
+		value := a["value"]
+		if asString(value) == "" {
+			value = a["number"]
+		}
+		if name == "category" {
+			r.addJSONCategory(value)
+		} else {
+			applyAttr(&r, name, asString(value))
+		}
+	}
+	return r.toRelease(indexer)
+}
+
+func (r *rawItem) addJSONCategory(value any) {
+	switch v := value.(type) {
+	case []any:
+		for _, category := range v {
+			r.addJSONCategory(category)
+		}
+	case map[string]any:
+		r.addCategory(asString(v["#text"]))
+	default:
+		r.addCategory(asString(v))
+	}
+}
+
+func (r *rawItem) addJSONEnclosure(value any) {
+	enc, ok := value.(map[string]any)
+	if !ok {
+		return
+	}
+	attrs, _ := enc["@attributes"].(map[string]any)
+	field := func(name string) string {
+		if text := asString(attrs[name]); text != "" {
+			return text
+		}
+		return asString(enc[name])
+	}
+	r.addEnclosure(feedEnclosure{field("url"), field("length"), field("type")})
 }
 
 func attrList(item map[string]any) []map[string]any {
@@ -504,38 +545,6 @@ func attrList(item map[string]any) []map[string]any {
 		}
 	}
 	return out
-}
-
-func findItems(v any) []map[string]any {
-	switch vv := v.(type) {
-	case []any:
-		var out []map[string]any
-		for _, e := range vv {
-			if m, ok := e.(map[string]any); ok {
-				if _, hasTitle := m["title"]; hasTitle {
-					out = append(out, m)
-				} else {
-					out = append(out, findItems(e)...)
-				}
-			}
-		}
-		return out
-	case map[string]any:
-		if raw, ok := vv["item"]; ok {
-			// XML-to-JSON converters emit a lone result as an object,
-			// not a one-element array.
-			if m, ok := raw.(map[string]any); ok {
-				return []map[string]any{m}
-			}
-			return findItems(raw)
-		}
-		for _, e := range vv {
-			if got := findItems(e); len(got) > 0 {
-				return got
-			}
-		}
-	}
-	return nil
 }
 
 func asString(v any) string {

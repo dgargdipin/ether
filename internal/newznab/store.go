@@ -10,12 +10,28 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/debuggate"
-	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func init() {
+	store.Register("newznab", 13, `ALTER TABLE newznab_budget ADD COLUMN pending_feed_hits INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("newznab", 12, `
+CREATE TABLE newznab_budget_leases (
+  id TEXT PRIMARY KEY,
+  indexer_id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  feed INTEGER NOT NULL,
+  expires_at BIGINT NOT NULL
+);
+CREATE INDEX newznab_budget_leases_account ON newznab_budget_leases(indexer_id, day, expires_at);
+CREATE INDEX newznab_budget_leases_expiry ON newznab_budget_leases(expires_at);
+`)
+	store.Register("newznab", 11, `
+ALTER TABLE newznab_budget ADD COLUMN pending_hits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE newznab_budget ADD COLUMN pending_grabs INTEGER NOT NULL DEFAULT 0;
+`)
 	store.Register("newznab", 9, `CREATE INDEX newznab_cache_by_indexer_expiry ON newznab_cache(indexer_id,expires_at);`)
 	store.Register("newznab", 8, `ALTER TABLE newznab_budget ADD COLUMN feed_hits INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("newznab", 7, `
@@ -31,7 +47,9 @@ CREATE TABLE newznab_nzb_refusals (
 CREATE INDEX newznab_nzb_refusals_expiry ON newznab_nzb_refusals(retry_at);
 `)
 	store.Register("newznab", 5, `CREATE TABLE newznab_search_modes (indexer_id TEXT PRIMARY KEY, identity TEXT NOT NULL, mode INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL);`)
-	store.Register("newznab", 4, `CREATE TABLE newznab_feed_modes (indexer_id TEXT PRIMARY KEY, identity TEXT NOT NULL, unfiltered INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL);`)
+	// Version 4 formerly created newznab_feed_modes.
+	store.Register("newznab", 4, "SELECT 1;")
+	store.Register("newznab", 10, `DROP TABLE IF EXISTS newznab_feed_modes;`)
 	// endpoint fingerprints the URL and API key the caps were fetched
 	// from: an indexer edited to point elsewhere must not reuse them.
 	store.Register("newznab", 3, `ALTER TABLE newznab_caps ADD COLUMN endpoint TEXT NOT NULL DEFAULT '';`)
@@ -61,25 +79,30 @@ CREATE TABLE newznab_caps (
 // installed on the server.
 var ErrMissingDefinition = fmt.Errorf("indexer definition is not installed: %w", core.ErrSourceUnavailable)
 
-// Remaining reports one indexer's budget state for today (UTC).
-// A remaining value of -1 means there is no personal cap; service limits still apply.
-type Remaining struct {
-	Indexer             string `json:"indexer"`
-	Day                 string `json:"day"`
-	HitsUsed            int    `json:"hitsUsed"`
-	HitsLimit           int    `json:"hitsLimit"`
-	HitsRemaining       int    `json:"hitsRemaining"`
-	UnlimitedDailyLimit bool   `json:"unlimitedDailyLimit,omitempty"`
-	GrabsUsed           int    `json:"grabsUsed"`
-	GrabsLimit          int    `json:"grabsLimit"`
-	GrabsRemaining      int    `json:"grabsRemaining"`
-	RetryAt             int64  `json:"retryAt,omitempty"`     // service-reported throttling; automatic retry (Unix seconds)
-	PausedUntil         int64  `json:"pausedUntil,omitempty"` // circuit-breaker pause after repeated failures (Unix seconds)
-	MissingDefinition   bool   `json:"missingDefinition,omitempty"`
-	// Enabled and Torrent let the dashboard warn when nothing can be
-	// searched, or when debrid has no torrent indexer to search.
-	Enabled bool `json:"enabled"`
-	Torrent bool `json:"torrent"` // Torznab, a Stremio addon or a torrent built-in site
+// Remaining is the shared indexer status returned by the budget store.
+type Remaining = core.IndexerStatus
+
+// indexerHealth is the current availability shown in source diagnostics.
+func indexerHealth(enabled, missingDefinition bool, pausedUntil, retryAt, now int64) string {
+	switch {
+	case !enabled:
+		return "disabled"
+	case missingDefinition:
+		return "missing_definition"
+	case pausedUntil > now:
+		return "paused"
+	case retryAt > now:
+		return "rate_limited"
+	default:
+		return "ok"
+	}
+}
+
+// Health reports the same availability as the Usage report, without querying usage history.
+func (c *Client) Health(ctx context.Context) string {
+	now := c.now()
+	retryAt, _ := c.rateLimitUntil(ctx)
+	return indexerHealth(c.Config().Enabled, c.missingDefinition(), c.br.pausedUntil(now), deadlineSeconds(retryAt), now.Unix())
 }
 
 func (c *Client) missingDefinition() bool {
@@ -95,11 +118,14 @@ func (c *Client) missingDefinition() bool {
 }
 
 func (c *Client) indexerID() string {
-	cfg := c.Config()
+	return indexerIDFor(c.Config())
+}
+
+func indexerIDFor(cfg config.Indexer) string {
 	if cfg.ID != "" {
 		return cfg.ID
 	}
-	return c.Name()
+	return indexerName(cfg)
 }
 
 func (c *Client) today() string {
@@ -107,235 +133,543 @@ func (c *Client) today() string {
 }
 
 type memBudget struct {
-	day                   string
-	hits, grabs, feedHits int
+	day                                        string
+	hits, grabs, feedHits                      int
+	pendingHits, pendingGrabs, pendingFeedHits int
 }
 
-// counts returns today's (hits, grabs).
+type budgetSnapshot struct {
+	local                     memBudget
+	serviceHits, serviceGrabs int
+	apiMax, grabMax           int
+}
+
+func (b budgetSnapshot) serviceBudget(kind string) (int, int) {
+	if kind == "grab" {
+		return b.serviceGrabs, b.grabMax
+	}
+	return b.serviceHits, b.apiMax
+}
+
+// counts returns the reservations made today, including those in flight.
 func (c *Client) counts(ctx context.Context) (int, int, error) {
-	day := c.today()
-	if c.db == nil {
-		c.budgetMu.Lock()
-		defer c.budgetMu.Unlock()
-		if c.mem.day != day {
-			return 0, 0, nil
-		}
-		return c.mem.hits, c.mem.grabs, nil
-	}
-	var hits, grabs int
-	err := c.db.QueryRowContext(ctx,
-		`SELECT hits, grabs FROM newznab_budget WHERE indexer_id=? AND day=?`, c.indexerID(), day).
-		Scan(&hits, &grabs)
-	if err == sql.ErrNoRows {
-		return 0, 0, nil
-	}
-	return hits, grabs, err
+	snap, err := c.budgetSnapshot(ctx, c.quotaEndpoint(), c.now())
+	return snap.local.hits + snap.local.pendingHits, snap.local.grabs + snap.local.pendingGrabs, err
 }
 
-// reserve checks and increments one budget counter ("hit" or "grab").
-func (c *Client) reserve(ctx context.Context, kind string) error {
-	if until, err := c.rateLimitUntil(ctx); err != nil {
-		return err
-	} else if c.now().Before(until) {
-		return fmt.Errorf("indexer %q paused until %s: %w: %w", c.Name(), until.UTC().Format(time.RFC3339), errLocalBudget, core.ErrBudgetExhausted)
-	}
-	cfg := c.Config()
-	limit := c.reportedLimit(kind)
-	if cfg.UnlimitedDailyLimit {
-		if kind == "grab" {
-			limit = cfg.DailyGrabs
-		} else {
-			limit = 0
+func (b budgetSnapshot) withPending() budgetSnapshot {
+	b.local.hits += b.local.pendingHits
+	b.local.grabs += b.local.pendingGrabs
+	b.local.feedHits += b.local.pendingFeedHits
+	b.serviceHits += b.local.pendingHits
+	b.serviceGrabs += b.local.pendingGrabs
+	return b
+}
+
+func (c *Client) budgetSnapshot(ctx context.Context, ep quotaEndpoint, now time.Time) (budgetSnapshot, error) {
+	if c.db != nil {
+		if store.DialectOf(c.db) == store.SQLite {
+			return c.cacheWriter.budget.snapshot(ctx, c.db, ep, now.UTC().Format("2006-01-02"), now)
 		}
-	} else if kind == "grab" {
-		limit = lowerLimit(limit, cfg.DailyGrabs)
+		return readBudgetSnapshot(ctx, c.db, ep, now)
 	}
-	totalLimit := cfg.DailyLimit
+	apiMax, grabMax := c.reportedLimit("hit"), c.reportedLimit("grab")
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+	return c.memoryBudgetSnapshot(ep, now.UTC().Format("2006-01-02"), apiMax, grabMax), nil
+}
+
+// memoryBudgetSnapshot requires budgetMu.
+func (c *Client) memoryBudgetSnapshot(ep quotaEndpoint, day string, apiMax, grabMax int) budgetSnapshot {
+	var local memBudget
+	if c.mem.day == day {
+		local = c.mem
+		local.hits -= local.pendingHits
+		local.grabs -= local.pendingGrabs
+		local.feedHits -= local.pendingFeedHits
+	}
+	return budgetSnapshot{
+		local: local, apiMax: apiMax, grabMax: grabMax,
+		serviceHits:  c.memAPIUsage.estimate(ep.fingerprint, day, local.hits),
+		serviceGrabs: c.memGrabUsage.estimate(ep.fingerprint, day, local.grabs),
+	}
+}
+
+type budgetQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func readBudgetSnapshot(ctx context.Context, db budgetQueryer, ep quotaEndpoint, now time.Time) (budgetSnapshot, error) {
+	return readBudgetSnapshotForDay(ctx, db, ep, now.UTC().Format("2006-01-02"), now)
+}
+
+func readBudgetSnapshotForDay(ctx context.Context, db budgetQueryer, ep quotaEndpoint, day string, now time.Time) (budgetSnapshot, error) {
+	var snap budgetSnapshot
+	// The pending offsets include abandoned charges. Only active lease rows
+	// can consume capacity on top of the completed usage below.
+	err := db.QueryRowContext(ctx, `
+		WITH account(id, endpoint, day) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))),
+		active AS (
+			SELECT COALESCE(SUM(CASE WHEN p.kind='hit' THEN 1 ELSE 0 END), 0) AS hits,
+			       COALESCE(SUM(CASE WHEN p.kind='grab' THEN 1 ELSE 0 END), 0) AS grabs,
+			       COALESCE(SUM(p.feed), 0) AS feed_hits
+			FROM newznab_budget_leases p JOIN account q ON p.indexer_id=q.id AND p.day=q.day
+			WHERE p.expires_at>?
+		)
+		SELECT COALESCE(b.hits-b.pending_hits, 0), COALESCE(b.grabs-b.pending_grabs, 0),
+		       COALESCE(b.feed_hits-b.pending_feed_hits, 0), p.hits, p.grabs, p.feed_hits,
+		       COALESCE(b.hits-b.pending_hits, 0)+COALESCE(a.used-a.local_used, 0),
+		       COALESCE(b.grabs-b.pending_grabs, 0)+COALESCE(g.used-g.local_used, 0),
+		       COALESCE(l.api_max, 0), COALESCE(l.grab_max, 0)
+		FROM account q CROSS JOIN active p
+		LEFT JOIN newznab_budget b ON b.indexer_id=q.id AND b.day=q.day
+		LEFT JOIN newznab_quota_usage a ON a.indexer_id=q.id AND a.endpoint=q.endpoint AND a.day=q.day AND a.kind='hit'
+		LEFT JOIN newznab_quota_usage g ON g.indexer_id=q.id AND g.endpoint=q.endpoint AND g.day=q.day AND g.kind='grab'
+		LEFT JOIN newznab_api_limits l ON l.indexer_id=q.id AND l.endpoint=q.endpoint`, ep.id, ep.fingerprint, day, now.UnixNano()).
+		Scan(&snap.local.hits, &snap.local.grabs, &snap.local.feedHits, &snap.local.pendingHits, &snap.local.pendingGrabs, &snap.local.pendingFeedHits,
+			&snap.serviceHits, &snap.serviceGrabs, &snap.apiMax, &snap.grabMax)
+	return snap, err
+}
+
+type budgetCeiling struct {
+	metric string
+	limit  int
+}
+
+type budgetCeilings [3]budgetCeiling
+
+func requestCeilings(kind string, limit, totalLimit, feedLimit int) budgetCeilings {
+	column := "hits"
+	if kind == "grab" {
+		column = "grabs"
+	}
+	return budgetCeilings{
+		{column, limit},
+		{"combined", totalLimit},
+		{"feed", feedLimit},
+	}
+}
+
+func (b budgetCeiling) used(counts memBudget) int {
+	switch b.metric {
+	case "hits":
+		return counts.hits
+	case "grabs":
+		return counts.grabs
+	case "feed":
+		return counts.feedHits
+	default:
+		return counts.hits + counts.grabs
+	}
+}
+
+func (bs budgetCeilings) exhausted(counts memBudget) (budgetCeiling, bool) {
+	for _, b := range bs {
+		if b.limit > 0 && b.used(counts) >= b.limit {
+			return b, true
+		}
+	}
+	return budgetCeiling{}, false
+}
+
+func (bs budgetCeilings) remaining(counts memBudget) int {
+	left := -1
+	for _, b := range bs {
+		if b.limit > 0 {
+			next := max(0, b.limit-b.used(counts))
+			if left < 0 || next < left {
+				left = next
+			}
+		}
+	}
+	return left
+}
+
+// budgetLimits returns the owner's per-kind and combined caps. The
+// service's separate allowances are checked against its own usage below.
+func (c *Client) budgetLimits(ctx context.Context, kind string) (limit, totalLimit int, background bool, err error) {
+	cfg := c.Config()
+	if kind == "grab" {
+		limit = cfg.DailyGrabs
+	}
+	totalLimit = cfg.DailyLimit
 	if cfg.UnlimitedDailyLimit {
 		totalLimit = 0
 	}
-	feed := kind == "hit" && core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
-	background := backgroundSearch(ctx)
-	if wasBackground, caps := ctx.Value(capsRequestKey{}).(bool); caps {
+	background = backgroundSearch(ctx)
+	if _, wasBackground, caps := capsRequest(ctx); caps {
 		background = wasBackground
 	}
 	if err := c.speculativeRoom(ctx, kind); err != nil {
-		return err
+		return 0, 0, background, err
 	}
 	if background && !cfg.UnlimitedDailyLimit {
-		// Every background producer shares a ceiling on total consumption,
-		// including foreground work already spent today.
-		all := lowerLimit(totalLimit, c.reportedLimit("hit"))
-		if all == 0 {
-			all = config.AssumedDailyLimit
+		// Leave room for foreground work in the owner's combined cap.
+		// A service's search limit cannot ration its download allowance.
+		if totalLimit == 0 && c.reportedLimit(kind) == 0 {
+			totalLimit = config.AssumedDailyLimit
 		}
 		pct := 100 - max(20, core.ForegroundReserve(ctx))
-		totalLimit = min(all-2, all*pct/100)
-		if limit > 0 {
-			limit = limit * pct / 100
-			if limit == 0 {
-				return fmt.Errorf("%w: %w: %w", errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted)
-			}
+		scaled := backgroundCap(totalLimit, pct, true)
+		kindCap := backgroundCap(limit, pct, false)
+		if (totalLimit > 0 && scaled <= 0) || (limit > 0 && kindCap <= 0) {
+			return 0, 0, background, fmt.Errorf("%w: %w: %w", errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted)
 		}
-		if totalLimit <= 0 {
-			return fmt.Errorf("%w: %w: %w", errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted)
-		}
+		totalLimit, limit = scaled, kindCap
 	}
-	if err := core.SpendBackground(ctx, kind, c.indexerID(), 1); err != nil {
-		if errors.Is(err, core.ErrBudgetExhausted) {
-			return fmt.Errorf("%w: %w: %w", errLocalBudget, errSpeculativeShare, err)
-		}
-		return err
+	return limit, totalLimit, background, nil
+}
+
+func backgroundCap(limit, percent int, keepTwo bool) int {
+	if keepTwo && limit > 0 {
+		return min(limit-2, int(int64(limit)*int64(percent)/100))
 	}
-	budgetError := func() error {
-		if background {
-			return fmt.Errorf("indexer %q %s budget: %w: %w: %w", c.Name(), kind, errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted)
-		}
-		return fmt.Errorf("indexer %q %s budget: %w: %w", c.Name(), kind, errLocalBudget, core.ErrBudgetExhausted)
-	}
-	day := c.today()
-	if c.db == nil {
-		c.budgetMu.Lock()
-		if c.mem.day != day {
-			c.mem = memBudget{day: day}
-		}
-		used := c.mem.hits
-		if kind == "grab" {
-			used = c.mem.grabs
-		}
-		if (limit > 0 && used >= limit) || (totalLimit > 0 && c.mem.hits+c.mem.grabs >= totalLimit) ||
-			(feed && !cfg.UnlimitedDailyLimit && c.mem.feedHits >= maxDailyFeedHits) {
-			c.budgetMu.Unlock()
-			if !background {
-				effective := lowerLimit(limit, totalLimit)
-				c.emitBudgetExhausted(day, kind, effective, effective)
-			}
-			return budgetError()
-		}
-		if kind == "hit" {
-			c.mem.hits++
-			used = c.mem.hits
-		} else {
-			c.mem.grabs++
-			used = c.mem.grabs
-		}
-		if feed {
-			c.mem.feedHits++
-		}
-		total := c.mem.hits + c.mem.grabs
-		c.budgetMu.Unlock()
-		c.recordUsage(ctx, kind)
-		if !background {
-			c.emitBudgetWarning(day, kind, used, limit)
-			c.emitBudgetWarning(day, "hit", total, totalLimit)
-		}
+	return int(int64(limit) * int64(percent) / 100)
+}
+
+// backgroundBudgetRefusal reports whether a background request would be
+// refused before it can claim a departure from the pacer.
+func (c *Client) backgroundBudgetRefusal(ctx context.Context, kind string) error {
+	if !backgroundSearch(ctx) {
 		return nil
 	}
-	col := "hits"
-	if kind == "grab" {
-		col = "grabs"
-	}
-	if _, err := c.db.ExecContext(ctx,
-		`INSERT INTO newznab_budget(indexer_id, day) VALUES (?,?) ON CONFLICT(indexer_id, day) DO NOTHING`,
-		c.indexerID(), day); err != nil {
+	if err := c.accountCooldown(ctx); err != nil {
 		return err
 	}
-	// One conditional increment checks and reserves atomically, so nodes
-	// sharing the database can never overspend the budget together.
-	q := `UPDATE newznab_budget SET ` + col + `=` + col + `+1`
-	if feed {
-		q += `, feed_hits=feed_hits+1`
-	}
-	q += ` WHERE indexer_id=? AND day=?`
-	args := []any{c.indexerID(), day}
-	if limit > 0 {
-		q += ` AND ` + col + `<?`
-		args = append(args, limit)
-	}
-	if totalLimit > 0 {
-		q += ` AND hits+grabs<?`
-		args = append(args, totalLimit)
-	}
-	if feed && !cfg.UnlimitedDailyLimit {
-		q += ` AND feed_hits<?`
-		args = append(args, maxDailyFeedHits)
-	}
-	res, err := c.db.ExecContext(ctx, q, args...)
+	limit, totalLimit, _, err := c.budgetLimits(ctx, kind)
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
+	cfg := c.Config()
+	if cfg.UnlimitedDailyLimit && limit == 0 {
+		return nil
+	}
+	snap, err := c.budgetSnapshot(ctx, c.quotaEndpoint(), c.now())
 	if err != nil {
-		return err
+		return nil // reserve decides
 	}
-	if n == 0 {
-		if !background {
-			c.emitBudgetExhausted(day, kind, lowerLimit(limit, totalLimit), lowerLimit(limit, totalLimit))
-		}
-		return budgetError()
-	}
-	c.recordUsage(ctx, kind)
-	if !background && (limit > 0 || totalLimit > 0) && c.events != nil {
-		var used, total int
-		if err := c.db.QueryRowContext(ctx, `SELECT `+col+`, hits+grabs FROM newznab_budget WHERE indexer_id=? AND day=?`, c.indexerID(), day).Scan(&used, &total); err == nil {
-			c.emitBudgetWarning(day, kind, used, limit)
-			c.emitBudgetWarning(day, "hit", total, totalLimit)
-		}
+	used, serviceLimit := snap.serviceBudget(kind)
+	serviceSpent := !cfg.UnlimitedDailyLimit && serviceLimit > 0 &&
+		used >= backgroundCap(serviceLimit, 100-max(20, core.ForegroundReserve(ctx)), kind == "hit")
+	_, personalSpent := requestCeilings(kind, limit, totalLimit, 0).exhausted(snap.local)
+	if serviceSpent || personalSpent {
+		return fmt.Errorf("indexer %q %s budget: %w: %w: %w", c.Name(), kind, errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted)
 	}
 	return nil
 }
 
+// reserve spends a request for a backend that owns its transport.
+func (c *Client) reserve(ctx context.Context, kind string) error {
+	finish, err := reserveBudget(c, ctx, kind, 0)
+	if err != nil {
+		return err
+	}
+	return finish(true)
+}
+
+func (c *Client) reserveRequest(ctx context.Context, kind string, timeout time.Duration) (func(sent bool) error, error) {
+	return reserveBudget(c, ctx, kind, timeout)
+}
+
+// Give lease contention its own identity while preserving the host-busy error.
+var errBudgetLeaseHeld = fmt.Errorf("%w", core.ErrIndexerHostBusy)
+
+// reserveBudget is the shared ceiling gate for backend and guarded HTTP
+// requests. It claims a slot atomically across nodes. Guarded HTTP returns
+// the slot if the request never went out.
+func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Duration) (func(sent bool) error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	manual := core.IndexerPurpose(ctx) == core.IndexerPurposeTest
+	if !manual {
+		if until, err := c.rateLimitUntil(ctx); err != nil {
+			return nil, err
+		} else if blocked := c.cooldownError(until); blocked != nil {
+			return nil, blocked
+		}
+	}
+	cfg := c.Config()
+	var limit, totalLimit int
+	var background bool
+	var err error
+	if !manual {
+		limit, totalLimit, background, err = c.budgetLimits(ctx, kind)
+	}
+	lane.Shadow(lane.SiteCeiling, indexerLane(ctx), lane.Ceiling, lane.Indexer, lane.Bool(background))
+	if err != nil {
+		return nil, err
+	}
+	feed := kind == "hit" && core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
+	settle := func(int64) {}
+	if !manual {
+		settle, err = core.ReserveBackground(ctx, kind, c.indexerID(), 1)
+	}
+	if err != nil {
+		if errors.Is(err, core.ErrBudgetExhausted) {
+			return nil, fmt.Errorf("%w: %w: %w", errLocalBudget, errSpeculativeShare, err)
+		}
+		return nil, err
+	}
+	reserved := false
+	defer func() {
+		if !reserved {
+			settle(0)
+		}
+	}()
+	name := indexerName(cfg)
+	budgetError := func() error {
+		if background {
+			return fmt.Errorf("indexer %q %s budget: %w: %w: %w", name, kind, errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted)
+		}
+		return fmt.Errorf("indexer %q %s budget: %w: %w", name, kind, errLocalBudget, core.ErrBudgetExhausted)
+	}
+	feedLimit := 0
+	if feed && !cfg.UnlimitedDailyLimit {
+		feedLimit = maxDailyFeedHits
+	}
+	ceilings := requestCeilings(kind, limit, totalLimit, feedLimit)
+	at := c.now()
+	day := at.UTC().Format("2006-01-02")
+	ep := quotaEndpoint{id: indexerIDFor(cfg), fingerprint: capsEndpointFor(cfg)}
+	pct := 100 - max(20, core.ForegroundReserve(ctx))
+	var refusedBound budgetCeiling
+	var refusedUsed int
+	check := func(snap budgetSnapshot) error {
+		refused := func(b budgetSnapshot) (budgetCeiling, int, bool) {
+			if bound, exhausted := ceilings.exhausted(b.local); exhausted {
+				return bound, bound.used(b.local), true
+			}
+			used, cap := b.serviceBudget(kind)
+			if !manual && !cfg.UnlimitedDailyLimit && cap > 0 {
+				if background {
+					cap = backgroundCap(cap, pct, kind == "hit")
+				}
+				if used >= cap {
+					return budgetCeiling{metric: ceilings[0].metric, limit: cap}, used, true
+				}
+			}
+			return budgetCeiling{}, 0, false
+		}
+		if bound, used, exhausted := refused(snap); exhausted {
+			refusedBound, refusedUsed = bound, used
+			return budgetError()
+		}
+		if _, _, held := refused(snap.withPending()); held {
+			// Another request holds the last slot. A cancellation or expired
+			// lease can free it before midnight.
+			return fmt.Errorf("indexer %q: %w", name, errBudgetLeaseHeld)
+		}
+		return nil
+	}
+	var finish func(bool) (bool, error)
+	claimCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		claimCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	for delay := 10 * time.Millisecond; ; delay = min(2*delay, 250*time.Millisecond) {
+		if c.db == nil {
+			finish, err = c.reserveMemoryBudget(ep, day, kind, feed, timeout > 0, check)
+		} else {
+			sqlitePlayback := playbackAccounting(ctx) && store.DialectOf(c.db) == store.SQLite
+			dbCtx, cancel := claimCtx, func() {}
+			if sqlitePlayback {
+				dbCtx, cancel = context.WithTimeout(store.WithoutSQLiteWriterWait(claimCtx), 250*time.Millisecond)
+			}
+			finish, err = c.reserveDBBudget(dbCtx, ep, day, kind, feed, timeout, check)
+			cancel()
+			if sqlitePlayback && claimCtx.Err() == nil && store.IsWriteContention(err) {
+				finish, err = c.cacheWriter.budget.reserve(claimCtx, c.db, ep, day, kind, feed, at, check)
+			}
+		}
+		if timeout <= 0 || !errors.Is(err, errBudgetLeaseHeld) {
+			break
+		}
+		// Keep the original availability receipt while waiting. The holder
+		// may return the slot, or spend it and make the refusal definitive.
+		timer := time.NewTimer(delay)
+		select {
+		case <-claimCtx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if claimCtx.Err() != nil {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			break
+		}
+		at = c.now()
+		day = at.UTC().Format("2006-01-02")
+	}
+	if err != nil {
+		if !background && refusedBound.limit > 0 && errors.Is(err, core.ErrBudgetExhausted) {
+			c.emitBudgetExhausted(day, refusedBound.metric, refusedUsed, refusedBound.limit)
+		}
+		return nil, err
+	}
+	reserved = true
+	return func(sent bool) error {
+		billed, err := finish(sent)
+		if !sent {
+			settle(0)
+			return err
+		}
+		core.RecordBackgroundSpend(ctx, kind, c.Name(), 1)
+		if err != nil || !billed {
+			return err
+		}
+		c.recordUsage(ctx, kind, ep.id, day, at)
+		if !background && !manual && c.events != nil {
+			warn := func(ctx context.Context) error {
+				wctx, cancel := context.WithTimeout(ctx, learnedLimitsTimeout)
+				defer cancel()
+				if snap, err := c.budgetSnapshot(wctx, ep, at); err == nil {
+					for _, bound := range ceilings {
+						c.emitBudgetWarning(day, bound.metric, bound.used(snap.local), bound.limit)
+					}
+					if !cfg.UnlimitedDailyLimit {
+						used, cap := snap.serviceBudget(kind)
+						c.emitBudgetWarning(day, ceilings[0].metric, used, cap)
+					}
+				}
+				return nil
+			}
+			if playbackAccounting(ctx) {
+				c.queueUsageJob(warn)
+			} else {
+				_ = warn(context.Background())
+			}
+		}
+		return nil
+	}, nil
+}
+
+func (c *Client) reserveMemoryBudget(ep quotaEndpoint, day, kind string, feed, pending bool, check func(budgetSnapshot) error) (func(bool) (bool, error), error) {
+	apiMax, grabMax := c.reportedLimit("hit"), c.reportedLimit("grab")
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+	if c.mem.day != day {
+		c.mem = memBudget{day: day}
+	}
+	if err := check(c.memoryBudgetSnapshot(ep, day, apiMax, grabMax)); err != nil {
+		return nil, err
+	}
+	used, held := &c.mem.hits, &c.mem.pendingHits
+	if kind == "grab" {
+		used, held = &c.mem.grabs, &c.mem.pendingGrabs
+	}
+	*used++
+	if feed {
+		c.mem.feedHits++
+	}
+	if !pending {
+		return func(sent bool) (bool, error) { return sent, nil }, nil
+	}
+	*held++
+	if feed {
+		c.mem.pendingFeedHits++
+	}
+	return func(sent bool) (bool, error) {
+		c.budgetMu.Lock()
+		defer c.budgetMu.Unlock()
+		if c.mem.day != day {
+			return false, nil
+		}
+		*held--
+		if !sent {
+			*used--
+		}
+		if feed {
+			c.mem.pendingFeedHits--
+			if !sent {
+				c.mem.feedHits--
+			}
+		}
+		return sent, nil
+	}, nil
+}
+
 // Remaining returns today's budget state.
 func (c *Client) Remaining(ctx context.Context) (Remaining, error) {
-	hits, grabs, err := c.counts(ctx)
+	r, _, err := c.remaining(ctx, true)
+	return r, err
+}
+
+func (c *Client) remaining(ctx context.Context, includePending bool) (Remaining, time.Time, error) {
 	cfg := c.Config()
 	now := c.now()
+	day := now.UTC().Format("2006-01-02")
+	snap, err := c.budgetSnapshot(ctx, c.quotaEndpoint(), now)
+	hits, grabs := snap.local.hits, snap.local.grabs
+	if includePending {
+		snap = snap.withPending()
+	}
 	r := Remaining{
-		Indexer: c.Name(), Day: c.today(),
-		HitsUsed: hits, HitsLimit: c.DailyAPILimit(), HitsRemaining: -1,
+		ID: cfg.ID, Indexer: indexerName(cfg), Day: day,
+		HitsUsed: hits, HitsRemaining: -1,
 		UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
-		GrabsUsed:           grabs, GrabsLimit: c.dailyGrabLimit(), GrabsRemaining: -1,
+		GrabsUsed:           grabs, GrabsRemaining: -1,
 		PausedUntil:       c.br.pausedUntil(now),
 		MissingDefinition: c.missingDefinition(),
 		Enabled:           cfg.Enabled, Torrent: cfg.IsTorrent(),
 	}
-	if !cfg.UnlimitedDailyLimit {
-		if limit := c.reportedLimit("hit"); limit > 0 {
-			r.HitsRemaining = max(0, limit-hits)
-		}
+	combinedLimit := cfg.DailyLimit
+	if cfg.UnlimitedDailyLimit {
+		combinedLimit, snap.apiMax, snap.grabMax = 0, 0, 0
 	}
-	if r.GrabsLimit > 0 {
-		r.GrabsRemaining = max(0, r.GrabsLimit-grabs)
+	r.HitsLimit = lowerLimit(combinedLimit, snap.apiMax)
+	r.GrabsLimit = lowerLimit(cfg.DailyGrabs, snap.grabMax)
+	r.HitsRemaining = requestCeilings("hit", 0, combinedLimit, 0).remaining(snap.local)
+	r.GrabsRemaining = requestCeilings("grab", cfg.DailyGrabs, combinedLimit, 0).remaining(snap.local)
+	if snap.apiMax > 0 {
+		r.HitsRemaining = lowerRemaining(r.HitsRemaining, snap.apiMax-snap.serviceHits)
 	}
-	if !cfg.UnlimitedDailyLimit && cfg.DailyLimit > 0 {
-		left := max(0, cfg.DailyLimit-hits-grabs)
-		if r.HitsRemaining < 0 || r.HitsRemaining > left {
-			r.HitsRemaining = left
-		}
-		if r.GrabsRemaining < 0 || r.GrabsRemaining > left {
-			r.GrabsRemaining = left
-		}
+	if snap.grabMax > 0 {
+		r.GrabsRemaining = lowerRemaining(r.GrabsRemaining, snap.grabMax-snap.serviceGrabs)
 	}
-	if until, rateErr := c.rateLimitUntil(ctx); rateErr != nil && err == nil {
+	until, rateErr := c.rateLimitUntil(ctx)
+	if err == nil {
 		err = rateErr
-	} else if now.Before(until) {
-		r.RetryAt = until.Unix()
 	}
-	return r, err
+	if now.Before(until) {
+		r.RetryAt = deadlineSeconds(until)
+	}
+	return r, until, err
+}
+
+func lowerRemaining(current, other int) int {
+	if current < 0 {
+		return max(0, other)
+	}
+	return min(current, max(0, other))
 }
 
 // Exhausted reports whether either daily budget is spent.
 func (c *Client) Exhausted(ctx context.Context) bool {
-	r, err := c.Remaining(ctx)
-	return err == nil && (r.HitsRemaining == 0 || r.GrabsRemaining == 0 || r.RetryAt > c.now().Unix())
+	r, deadline, err := c.remaining(ctx, true)
+	return err == nil && (r.HitsRemaining == 0 || r.GrabsRemaining == 0 || c.now().Before(deadline))
 }
 
-func (c *Client) searchExhausted(ctx context.Context) bool {
-	r, err := c.Remaining(ctx)
+// searchExhausted reports whether the daily search quota is spent or a
+// service pause holds the indexer, and when both have cleared: the next
+// UTC day for a spent quota, the pause's end for a pause.
+func (c *Client) searchExhausted(ctx context.Context) (time.Time, bool) {
+	r, deadline, err := c.remaining(ctx, false)
 	if err != nil {
-		return false
+		return time.Time{}, false
 	}
-	return r.HitsRemaining == 0 || r.RetryAt > c.now().Unix()
+	now := c.now()
+	var until time.Time
+	if r.HitsRemaining == 0 {
+		until = nextBudgetDay(now)
+	}
+	if now.Before(deadline) {
+		until = later(until, deadline)
+	}
+	return until, !until.IsZero()
 }
 
 // --- result cache ---
@@ -369,10 +703,15 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 		core.NotePrivateHashes(ctx, e.private)
 		return c.bindReleases(e.results), true
 	}
+	if job := c.cacheWriter.lookup(key, now); job != nil {
+		if rels, ok := c.readSearchWrite(ctx, job); ok {
+			return rels, true
+		}
+	}
 	var raw string
-	var exp int64
-	err := c.db.QueryRowContext(ctx, `SELECT results, expires_at FROM newznab_cache WHERE cache_key=? AND indexer_id=?`, key, c.indexerID()).Scan(&raw, &exp)
-	if err != nil || now.Unix() > exp {
+	err := c.db.QueryRowContext(ctx, `SELECT `+searchCacheResultsSQL+` FROM newznab_cache WHERE cache_key=? AND indexer_id=? AND expires_at>=?`,
+		key, c.indexerID(), now.Unix()).Scan(&raw)
+	if err != nil {
 		return nil, false
 	}
 	rels, private, ok := c.decodeCachedPrivate(raw)
@@ -380,6 +719,15 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 		core.NotePrivateHashes(ctx, private)
 	}
 	return rels, ok
+}
+
+func (c *Client) readSearchWrite(ctx context.Context, job *searchCacheWrite) ([]core.Release, bool) {
+	cfg := c.Config()
+	if job.indexer != indexerIDFor(cfg) || job.identity != searchIdentity(cfg) {
+		return nil, false
+	}
+	core.NotePrivateHashes(ctx, job.private)
+	return c.bindReleases(searchCacheSnapshot(job.results)), true
 }
 
 // emptySearchCacheTTL bounds how long a 0-result indexer search is cached, so
@@ -406,18 +754,12 @@ func (c *Client) cachePut(ctx context.Context, key string, results []core.Releas
 		c.memCache[key] = memCacheEntry{results: append([]core.Release(nil), results...), private: private, expires: exp}
 		return
 	}
-	raw, ok := c.encodeCached(results, private)
-	if !ok {
+	if !cacheableSearch(results) {
 		return
 	}
-	if _, err := c.db.ExecContext(ctx,
-		`INSERT INTO newznab_cache(cache_key, indexer_id, results, expires_at) VALUES (?,?,?,?)
-		 ON CONFLICT(cache_key) DO UPDATE SET results=excluded.results, expires_at=excluded.expires_at`,
-		key, c.indexerID(), raw, exp.Unix()); err != nil {
-		if debuggate.Enabled(context.Background(), c.log) {
-			c.log.Debug("newznab cache save failed", "outcome", logredact.ErrorKind(err))
-		}
-	}
+	cfg := c.Config()
+	c.cacheWriter.put(&searchCacheWrite{client: c, cfg: cfg, indexer: indexerIDFor(cfg), identity: searchIdentity(cfg),
+		key: key, results: searchCacheSnapshot(results), private: private, expires: exp, elapsedExpiry: time.Now().Add(ttl)})
 }
 
 // --- caps cache ---
@@ -449,12 +791,12 @@ func (c *Client) capsToDB(ctx context.Context, caps *Caps, endpoint string) {
 	if err != nil {
 		return
 	}
-	if _, err := c.db.ExecContext(ctx,
-		`INSERT INTO newznab_caps(indexer_id, caps, fetched_at, endpoint) VALUES (?,?,?,?)
-		 ON CONFLICT(indexer_id) DO UPDATE SET caps=excluded.caps, fetched_at=excluded.fetched_at, endpoint=excluded.endpoint`,
-		c.indexerID(), string(raw), c.now().Unix(), endpoint); err != nil {
-		if debuggate.Enabled(context.Background(), c.log) {
-			c.log.Debug("newznab caps save failed", "outcome", logredact.ErrorKind(err))
-		}
-	}
+	id, at := c.indexerID(), c.now().Unix()
+	c.saveOptional(ctx, func(ctx context.Context) error {
+		_, err := c.db.ExecContext(ctx,
+			`INSERT INTO newznab_caps(indexer_id, caps, fetched_at, endpoint) VALUES (?,?,?,?)
+			 ON CONFLICT(indexer_id) DO UPDATE SET caps=excluded.caps, fetched_at=excluded.fetched_at, endpoint=excluded.endpoint
+			 WHERE newznab_caps.fetched_at <= excluded.fetched_at`, id, string(raw), at, endpoint)
+		return err
+	})
 }

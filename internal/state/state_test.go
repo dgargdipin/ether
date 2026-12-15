@@ -2,9 +2,11 @@ package state
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,11 +201,12 @@ func TestInProgressOrderingAndAny(t *testing.T) {
 func TestEvents(t *testing.T) {
 	s, _ := newTestState(t)
 	var kinds []EventKind
-	unsub := s.Subscribe(func(ev Event) { kinds = append(kinds, ev.Kind) })
-	s.Subscribe(func(Event) { panic("boom") }) // must be recovered
+	flush, unsub := subscribeTest(t, s, func(ev Event) { kinds = append(kinds, ev.Kind) })
+	defer s.Subscribe(func(Event) { panic("boom") })() // must be recovered
 	key := core.MovieKey(3)
 	_ = s.Progress(ctx, 1, key, 95*time.Minute, 100*time.Minute, "stopped")
 	_ = s.Rate(ctx, 1, key, 7)
+	flush()
 	unsub()
 	_ = s.Scrobble(ctx, 1, key)
 	want := []EventKind{EventProgress, EventCompleted, EventRated}
@@ -294,7 +297,7 @@ func TestConcurrentProgressNoLostUpdates(t *testing.T) {
 	s := New(db, Options{})
 	var completions int
 	var mu sync.Mutex
-	s.Subscribe(func(ev Event) {
+	flush, _ := subscribeTest(t, s, func(ev Event) {
 		if ev.Kind == EventCompleted {
 			mu.Lock()
 			completions++
@@ -313,6 +316,7 @@ func TestConcurrentProgressNoLostUpdates(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	flush()
 	ws, _ := s.Get(ctx, 1, key)
 	mu.Lock()
 	defer mu.Unlock()
@@ -382,12 +386,14 @@ func TestScrobbleManyRollup(t *testing.T) {
 	s, _ := newTestState(t)
 	eps := []core.RatingKey{core.EpisodeKey(8, 1, 1), core.EpisodeKey(8, 1, 2), core.EpisodeKey(8, 2, 1)}
 	var evs []Event
-	s.Subscribe(func(ev Event) { evs = append(evs, ev) })
+	flush, _ := subscribeTest(t, s, func(ev Event) { evs = append(evs, ev) })
 	_ = s.Progress(ctx, 1, eps[1], 10*time.Minute, 40*time.Minute, "paused")
+	flush()
 	evs = nil
 	if err := s.ScrobbleMany(ctx, 1, eps); err != nil {
 		t.Fatal(err)
 	}
+	flush()
 	if len(evs) != 3 || evs[0].Kind != EventScrobble || evs[2].Key != eps[2] {
 		t.Fatalf("events: %+v", evs)
 	}
@@ -717,4 +723,204 @@ func TestInProgressQueryBudget(t *testing.T) {
 	if stats.Queries() > 5 {
 		t.Fatalf("InProgress used %d queries, want a small fixed budget (<=5)", stats.Queries())
 	}
+}
+
+// subscribeTest observes the real asynchronous delivery path. The sentinel
+// lets these tests read their captures after the earlier events are handled.
+func subscribeTest(t *testing.T, s *State, fn func(Event)) (flush, unsubscribe func()) {
+	t.Helper()
+	const barrier EventKind = "test_barrier"
+	done := make(chan struct{})
+	unsubscribe = s.Subscribe(func(ev Event) {
+		if ev.Kind == barrier {
+			done <- struct{}{}
+			return
+		}
+		fn(ev)
+	})
+	t.Cleanup(unsubscribe)
+	return func() {
+		s.emit(Event{Kind: barrier})
+		<-done
+	}, unsubscribe
+}
+
+func TestSubscriberFloodPreservesOrderAndCriticalEvents(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newTestState(t)
+	defer func() { _ = s.Close(ctx) }()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var got []Event
+	first := true
+	unsub := s.Subscribe(func(ev Event) {
+		if first {
+			first = false
+			close(entered)
+			<-release
+		}
+		mu.Lock()
+		got = append(got, ev)
+		mu.Unlock()
+	})
+	defer unsub()
+
+	// Block the subscriber on the first event so the queue builds up.
+	s.emit(Event{UserID: 1, Key: core.MovieKey(1), Kind: EventProgress, State: "playing", Offset: time.Second, Duration: time.Hour})
+	<-entered
+
+	// Flood with noisy playing, buffering, and paused heartbeats far past soft limits.
+	for i := 0; i < 400; i++ {
+		s.emit(Event{UserID: 1, Key: core.MovieKey(1), Kind: EventProgress, State: "playing", Offset: time.Duration(i+2) * time.Second, Duration: time.Hour})
+	}
+	for i := 0; i < 200; i++ {
+		s.emit(Event{UserID: 1, Key: core.MovieKey(1), Kind: EventProgress, State: "buffering", Offset: time.Duration(i+500) * time.Second, Duration: time.Hour})
+	}
+	for i := 0; i < 400; i++ {
+		s.emit(Event{UserID: 1, Key: core.MovieKey(1), Kind: EventProgress, State: "paused", Offset: time.Duration(i+800) * time.Second, Duration: time.Hour})
+	}
+
+	// Emit critical lifecycle and durable events that must never be lost or reordered.
+	critical := []Event{
+		{UserID: 1, Key: core.MovieKey(1), Kind: EventProgress, State: "playing", Completed: true, Offset: 55 * time.Minute, Duration: time.Hour},
+		{UserID: 1, Key: core.MovieKey(1), Kind: EventCompleted, Offset: 55 * time.Minute, Duration: time.Hour},
+		{UserID: 1, Key: core.MovieKey(1), Kind: EventProgress, State: "stopped", Offset: 55 * time.Minute, Duration: time.Hour},
+		{UserID: 1, Key: core.MovieKey(2), Kind: EventScrobble},
+		{UserID: 1, Key: core.MovieKey(2), Kind: EventRated, Rating: 8},
+	}
+	for _, ev := range critical {
+		s.emit(ev)
+	}
+
+	close(release)
+	if err := s.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) > 300 {
+		t.Fatalf("expected disposable progress to be shed under flood, got %d events", len(got))
+	}
+	// Verify all critical events arrived in exact FIFO order at the tail.
+	if len(got) < len(critical) {
+		t.Fatalf("received too few events: %d", len(got))
+	}
+	tail := got[len(got)-len(critical):]
+	for i, want := range critical {
+		if tail[i].Kind != want.Kind || tail[i].State != want.State || tail[i].Completed != want.Completed || tail[i].Key != want.Key || tail[i].Rating != want.Rating {
+			t.Fatalf("critical[%d] = %+v, want %+v", i, tail[i], want)
+		}
+	}
+}
+
+func TestSubscriberBulkDurableBurstNotDropped(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newTestState(t)
+	defer func() { _ = s.Close(ctx) }()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var keys []core.RatingKey
+	first := true
+	unsub := s.Subscribe(func(ev Event) {
+		if first {
+			first = false
+			close(entered)
+			<-release
+		}
+		mu.Lock()
+		keys = append(keys, ev.Key)
+		mu.Unlock()
+	})
+	defer unsub()
+
+	const total = 1205
+	s.emit(Event{UserID: 1, Key: core.MovieKey(1), Kind: EventScrobble, Imported: true})
+	<-entered
+	for i := 2; i <= total; i++ {
+		s.emit(Event{UserID: 1, Key: core.MovieKey(int64(i)), Kind: EventScrobble, Imported: true})
+	}
+	close(release)
+	if err := s.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(keys) != total {
+		t.Fatalf("delivered %d/%d bulk durable events", len(keys), total)
+	}
+	for i, k := range keys {
+		if want := core.MovieKey(int64(i + 1)); k != want {
+			t.Fatalf("key[%d] = %v, want %v", i, k, want)
+		}
+	}
+}
+
+func TestCloseDrainsUnsubscribedAndAbortsOnExpiredContext(t *testing.T) {
+	t.Run("drains unsubscribed worker before Close returns", func(t *testing.T) {
+		s, _ := newTestState(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		doneCallback := make(chan struct{})
+		unsub := s.Subscribe(func(ev Event) {
+			close(entered)
+			<-release
+			close(doneCallback)
+		})
+		s.emit(Event{UserID: 1, Key: core.MovieKey(1), Kind: EventScrobble})
+		<-entered
+		// Unsubscribe before Close (mirrors app LIFO closer order).
+		unsub()
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- s.Close(context.Background()) }()
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned before unsubscribed worker finished: %v", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+		close(release)
+		if err := <-closeDone; err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+		select {
+		case <-doneCallback:
+		default:
+			t.Fatal("callback had not completed when Close returned")
+		}
+	})
+
+	t.Run("returns context error and aborts queued items on timeout", func(t *testing.T) {
+		s, _ := newTestState(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var handled atomic.Int32
+		s.Subscribe(func(ev Event) {
+			if handled.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+		})
+		s.emit(Event{UserID: 1, Key: core.MovieKey(1), Kind: EventScrobble})
+		<-entered
+		for i := 2; i <= 10; i++ {
+			s.emit(Event{UserID: 1, Key: core.MovieKey(int64(i)), Kind: EventScrobble})
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		err := s.Close(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Close err = %v, want DeadlineExceeded", err)
+		}
+		close(release)
+		time.Sleep(25 * time.Millisecond)
+		if got := handled.Load(); got != 1 {
+			t.Fatalf("aborted subscriber processed %d queued events after Close timeout, want 1", got)
+		}
+	})
 }

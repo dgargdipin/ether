@@ -103,12 +103,23 @@ func (s Source) ArtPath(ctx context.Context, req frontend.ArtworkRequest, elemen
 				return "", 0, err
 			}
 			for _, k := range keys {
-				if t, err := s.title(ctx, k); err == nil && s.visible(ctx, u, t) {
-					if element == "art" && t.BackdropPath != "" {
-						return t.BackdropPath, 1280, nil
-					}
-					if t.PosterPath != "" {
-						return t.PosterPath, 500, nil
+				if k == 0 || k.Kind() == core.KindPlaylist || k.Kind() == core.KindCollection || k.Kind() == core.KindSmart {
+					continue
+				}
+				member := req
+				member.Item = k
+				// Episodes often only have a still of their own. Use the
+				// normal title selection to inherit the show's poster.
+				want := "poster"
+				if element == "art" {
+					want = "art"
+				}
+				if path, width, err := s.ArtPath(ctx, member, want); err == nil && path != "" {
+					return path, width, nil
+				}
+				if want == "art" {
+					if path, width, err := s.ArtPath(ctx, member, "poster"); err == nil && path != "" {
+						return path, width, nil
 					}
 				}
 			}

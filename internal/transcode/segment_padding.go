@@ -2,8 +2,9 @@ package transcode
 
 import (
 	"encoding/binary"
+	"errors"
+	"io"
 	"net/http"
-	"os"
 	"time"
 )
 
@@ -69,9 +70,8 @@ type paddedSegmentWriter struct {
 	http.ResponseWriter
 	unit      []byte
 	committed bool
-	failed    bool
-	complete  bool  // the segment's bytes were all written
-	media     int64 // body bytes written after the padding
+	err       error
+	complete  bool // the segment's bytes were all written
 	spare     http.Header
 }
 
@@ -91,41 +91,29 @@ func (p *paddedSegmentWriter) WriteHeader(code int) {
 		return
 	}
 	if code != http.StatusOK {
-		p.failed = true
+		if p.err == nil {
+			p.err = errors.New("segment response failed after padding")
+		}
 	}
 }
 
 func (p *paddedSegmentWriter) Write(b []byte) (int, error) {
-	if p.failed {
-		return len(b), nil
+	if p.err != nil {
+		return 0, p.err
 	}
 	n, err := p.ResponseWriter.Write(b)
-	p.media += int64(n)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	p.err = err
 	return n, err
-}
-
-// delivered records that the segment files in paths were served: a
-// committed response is complete only if all their bytes went out.
-func (p *paddedSegmentWriter) delivered(paths []string) {
-	if p == nil || !p.committed || p.failed {
-		return
-	}
-	var size int64
-	for _, path := range paths {
-		st, err := os.Stat(path)
-		if err != nil {
-			return
-		}
-		size += st.Size()
-	}
-	p.complete = size > 0 && p.media == size
 }
 
 func (p *paddedSegmentWriter) Unwrap() http.ResponseWriter { return p.ResponseWriter }
 
 // pad commits the response (the first time) and sends one padding unit.
 func (p *paddedSegmentWriter) pad(s *Session) {
-	if p.failed {
+	if p.err != nil {
 		return
 	}
 	if !p.committed {
@@ -135,20 +123,20 @@ func (p *paddedSegmentWriter) pad(s *Session) {
 		h.Set("Accept-Ranges", "none")
 		p.ResponseWriter.WriteHeader(http.StatusOK)
 		p.committed = true
-		p.media = 0
 	}
-	if _, err := p.ResponseWriter.Write(p.unit); err != nil {
-		p.failed = true
+	if _, err := p.Write(p.unit); err != nil {
 		return
 	}
-	_ = http.NewResponseController(p.ResponseWriter).Flush()
+	if err := http.NewResponseController(p.ResponseWriter).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		p.err = err
+	}
 }
 
 // finish aborts a committed response that did not carry its whole
 // segment: without the chunked terminator the player sees a failed request,
 // never a valid-looking empty or short segment.
 func (p *paddedSegmentWriter) finish() {
-	if p != nil && p.committed && !p.complete {
+	if p != nil && p.committed && (!p.complete || p.err != nil) {
 		panic(http.ErrAbortHandler)
 	}
 }

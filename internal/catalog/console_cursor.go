@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -56,10 +55,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 	} else if q.AfterKey != 0 {
 		columns := make([]string, len(specs))
 		for i, s := range specs {
-			columns[i] = sortColumn("t", s.Sort)
-			if i == 0 && s.Sort == core.SortAdded {
-				columns[i] = "CASE WHEN t.type='show' THEN t.show_added_ts ELSE t.released_ts END"
-			}
+			columns[i] = browseSortColumn("t", q.Filter.Type, s.Sort)
 		}
 		after = make([]any, len(columns))
 		dest := make([]any, len(columns))
@@ -74,11 +70,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 	if q.Filter.Type == "" {
 		types = []core.MediaType{core.TypeMovie, core.TypeShow}
 	}
-	type row struct {
-		key    core.RatingKey
-		values []any
-	}
-	all := make([]row, 0, limit*len(types))
+	all := make([]browseSortRow, 0, limit*len(types))
 	for _, typ := range types {
 		typed := q.Filter
 		typed.Type = typ
@@ -90,10 +82,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 		columns := make([]string, len(specs))
 		orders := make([]string, len(specs))
 		for i, s := range specs {
-			columns[i] = sortColumn("t", s.Sort)
-			if i == 0 && s.Sort == core.SortAdded && typ == core.TypeShow {
-				columns[i] = "t.show_added_ts"
-			}
+			columns[i] = browseSortColumn("t", typ, s.Sort)
 			dir := "ASC"
 			if s.Desc {
 				dir = "DESC"
@@ -105,10 +94,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 			if rankOnly(where) {
 				from, columns[0] = "catalog_rank t", "t.rk"
 			} else {
-				from, columns[0] = "catalog_rank r CROSS JOIN catalog_titles t ON t.key=r.key", "r.rk"
-				if store.DialectOf(c.db) == store.Postgres {
-					from = "catalog_rank r JOIN catalog_titles t ON t.key=r.key"
-				}
+				from, columns[0] = "catalog_rank r"+c.orderedJoin()+"catalog_titles t ON t.key=r.key", "r.rk"
 				where += " AND r.type='" + string(typ) + "' AND r.browsable=1 AND r.adult=0"
 			}
 			orders[0] = columns[0] + " ASC"
@@ -116,7 +102,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 				orders[0] = columns[0] + " DESC"
 			}
 		}
-		hint := ""
+		hint := c.browseIndexHint(typed)
 		// Availability projections can be much smaller than the title domain;
 		// let the planner drive those key sets before ordering the candidates.
 		selectiveEvidence := typed.Playable != "" || typed.DebridCached != "" || len(typed.Qualities) > 0 || len(typed.EvidenceResolutions) > 0 || len(typed.EvidenceHDR) > 0 || len(typed.EvidenceAudioLanguages) > 0 || typed.ReleaseGate != ""
@@ -128,15 +114,24 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 				hint = c.indexHint("catalog_titles_console_year_title_page")
 			}
 		}
+		if specs[0].Sort == core.SortReleased {
+			got, err := c.releaseKeys(ctx, "t", where, args, typ, specs, after, q.AfterKey, limit)
+			if err != nil {
+				return core.Page{}, err
+			}
+			all = append(all, got...)
+			continue
+		}
 		for _, seek := range consoleSeekRanges(columns, specs, after, q.AfterKey) {
-			if !useRank && store.DialectOf(c.db) != store.Postgres && consolePositiveEvidence(typed) && len(specs) == 1 && specs[0].Sort == core.SortPopularity && specs[0].Desc && !c.config().ShowUpcomingMovies && c.indexHint("catalog_titles_console_pop_page") != "" {
+			orderBy := strings.Join(orders, ",") + ",t.key ASC"
+			if !useRank && !ownedLibrarySource(typed) && store.DialectOf(c.db) != store.Postgres && consolePositiveEvidence(typed) && len(specs) == 1 && specs[0].Sort == core.SortPopularity && specs[0].Desc && !c.config().ShowUpcomingMovies && c.indexHint("catalog_titles_console_pop_page") != "" {
 				matches, complete, err := c.consoleEvidencePilot(ctx, typ, where, args, seek, limit)
 				if err != nil {
 					return core.Page{}, err
 				}
 				if complete {
 					for _, r := range matches {
-						all = append(all, row{key: r.key, values: []any{r.popularity}})
+						all = append(all, browseSortRow{key: r.key, values: []any{r.popularity}})
 					}
 					continue
 				}
@@ -144,12 +139,12 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 			sqlArgs := append(append([]any{}, args...), string(typ))
 			sqlArgs = append(sqlArgs, seek.args...)
 			sqlArgs = append(sqlArgs, limit)
-			rows, err := c.db.QueryContext(ctx, `SELECT t.key,`+strings.Join(columns, ",")+` FROM `+from+hint+` WHERE `+where+` AND t.type=?`+seek.predicate+` ORDER BY `+strings.Join(orders, ",")+`,t.key ASC LIMIT ?`, sqlArgs...)
+			rows, err := c.db.QueryContext(ctx, `SELECT t.key,`+strings.Join(columns, ",")+` FROM `+from+hint+` WHERE `+where+` AND t.type=?`+seek.predicate+` ORDER BY `+orderBy+` LIMIT ?`, sqlArgs...)
 			if err != nil {
 				return core.Page{}, err
 			}
 			for rows.Next() {
-				r := row{values: make([]any, len(specs))}
+				r := browseSortRow{values: make([]any, len(specs))}
 				dest := []any{&r.key}
 				for i := range r.values {
 					dest = append(dest, &r.values[i])
@@ -167,16 +162,8 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 			}
 		}
 	}
-	slices.SortFunc(all, func(a, b row) int {
-		for i, s := range specs {
-			if n := compareSQL(a.values[i], b.values[i]); n != 0 {
-				if s.Desc {
-					return -n
-				}
-				return n
-			}
-		}
-		return cmp.Compare(a.key, b.key)
+	slices.SortFunc(all, func(a, b browseSortRow) int {
+		return compareBrowseSortRows(a, b, specs)
 	})
 	keys := make([]core.RatingKey, 0, min(limit, len(all)))
 	for _, r := range all[:min(limit, len(all))] {
@@ -190,7 +177,7 @@ func (c *Catalog) consoleCursorPage(ctx context.Context, q core.BrowseQuery) (co
 		items = []core.Title{}
 	}
 	if q.Sort == core.SortAdded {
-		if err := applyAirAddedTimes(ctx, c.db, items, c.now()); err != nil {
+		if err := c.applyAirAddedTimes(ctx, items, c.now()); err != nil {
 			return core.Page{}, err
 		}
 	}
@@ -210,6 +197,10 @@ func consoleSeekRanges(columns []string, specs []core.SortSpec, values []any, ke
 	if key == 0 {
 		return []consoleSeekRange{{}}
 	}
+	return browseSeekRanges(columns, specs, values, "t.key", false, key)
+}
+
+func browseSeekRanges(columns []string, specs []core.SortSpec, values []any, keyColumn string, reverseKey bool, key core.RatingKey) []consoleSeekRange {
 	ranges := make([]consoleSeekRange, 0, len(columns)+1)
 	for i := 0; i <= len(columns); i++ {
 		parts := make([]string, 0, i+1)
@@ -219,7 +210,11 @@ func consoleSeekRanges(columns []string, specs []core.SortSpec, values []any, ke
 			args = append(args, values[j])
 		}
 		if i == len(columns) {
-			parts = append(parts, "t.key>?")
+			op := ">"
+			if reverseKey {
+				op = "<"
+			}
+			parts = append(parts, keyColumn+op+"?")
 			args = append(args, int64(key))
 		} else {
 			op := ">"

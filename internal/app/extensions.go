@@ -19,7 +19,7 @@ import (
 // extensionHandlers keeps optional owner features behind the same LAN, token
 // and CSRF boundaries as the existing admin API.
 func (a *App) extensionHandlers() map[string]http.Handler {
-	m := map[string]http.Handler{"safety/policies": a.safety.Handler()}
+	m := map[string]http.Handler{"safety/policies": a.safety.Handler(), "safety/viewers": a.viewerSafetyHandler()}
 	m["viewer-plex-defaults"] = route.Leaf(a.users.PlexDefaultsHandler())
 	m["simkl"] = simkl.Handler(simkl.HandlerDeps{Device: a.simklDevice, Service: a.simklService, Enabled: a.simklEnabled, Viewer: func(ctx context.Context, id int64) bool {
 		users, err := a.users.Users(ctx)
@@ -62,7 +62,7 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 		m["notifications"] = a.notifications.Handler()
 	}
 	if a.livetv != nil {
-		m["livetv"] = route.Opaque(a.livetv.Handler()) // chi behind gzip
+		m["livetv"] = a.livetv.Handler()
 	} else if !a.cfg.OperatorPolicy().Allows(operatorpolicy.LiveTV) {
 		m["livetv"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.LiveTV)
@@ -92,14 +92,16 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	m["updates"] = a.updatesHandler()
 	m["server/restart"] = a.restartHandler()
 	m["cluster"] = a.clusterHandler()
+	m["database"] = a.databaseHandler()
 	if a.resolver != nil {
 		var syncQuality func(ctx context.Context) (resolver.QualitySyncReport, error)
 		if a.qualitySync != nil {
 			syncQuality = a.qualitySync.Sync
 		}
 		m["releases"] = a.resolver.ConsoleHandler(resolver.ConsoleDeps{
-			Catalog:      a.catalog,
-			TorrentFiles: a.debrid.ListReleaseFiles,
+			Catalog:         a.catalog,
+			TorrentFiles:    a.debrid.ListReleaseFiles,
+			BlockBadRelease: a.blockBadRelease,
 			Invalidate: func(key core.RatingKey) {
 				if a.playback != nil {
 					// Every node drops its warm entries for the title.
@@ -115,6 +117,7 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	}
 
 	a.libraryHandlers(m)
+	m["local-folders"] = a.localFoldersHandler()
 	a.discoveryHandlers(m)
 	adoptionHandlers(a, m)
 	a.extensibilityHandlers(m)

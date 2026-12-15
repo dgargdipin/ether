@@ -308,8 +308,24 @@ func TestPlexMetaSaferRatingSectionListing(t *testing.T) {
 		t.Fatalf("kid rows = %v, want only %s", got, alien.Key)
 	}
 	// The row admission itself, pinned and not: the batch in
-	// visibleTitlesWith decides, with no per-title reads after it.
+	// visibleTitlesWithCtx decides, with no per-title reads after it.
 	titles := []core.Title{f.catalog.titles[fightClub.Key], f.catalog.titles[alien.Key]}
+	ctx := f.srv.withRatingBatch(t.Context(), &kid, titles)
+	batch, ok := ctx.Value(plexMetaCtxKey{}).(plexMetaBatch)
+	if !ok {
+		t.Fatal("missing rating batch")
+	}
+	// The preloaded snapshot is authoritative for admission even if the
+	// backing store has a different rating.
+	row := batch.rows[fightClub.Key]
+	row.ContentRating = "PG"
+	batch.rows[fightClub.Key] = row
+	if !f.srv.plexMetaRatingAllowed(ctx, &kid, &titles[0]) {
+		t.Fatal("rating check ignored the preloaded overlay")
+	}
+	if got := f.srv.visibleTitles(ctx, &kid, titles); len(got) != 2 {
+		t.Fatalf("preloaded row admission = %v", got)
+	}
 	for _, pinned := range []bool{false, true} {
 		meta.single.Store(0)
 		meta.many.Store(0)

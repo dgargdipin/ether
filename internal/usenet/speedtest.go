@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/sockerr"
@@ -20,7 +21,7 @@ type speedArticle struct {
 	groups []string
 }
 
-func speedArticles(ctx context.Context, doc *nzb.NZB) []speedArticle {
+func speedArticles(ctx context.Context, doc *nzb.NZB, attempted map[string]struct{}) []speedArticle {
 	// Use distinct articles across the release and cap even season packs.
 	const maxArticles = 32768
 	var articles []speedArticle
@@ -33,14 +34,18 @@ func speedArticles(ctx context.Context, doc *nzb.NZB) []speedArticle {
 			continue
 		}
 		for _, seg := range file.Segments {
-			if seg.MessageID == "" {
+			id, err := normalizeMessageID(seg.MessageID)
+			if err != nil {
 				continue
 			}
-			if _, found := seen[seg.MessageID]; found {
+			if _, found := attempted[id]; found {
 				continue
 			}
-			seen[seg.MessageID] = struct{}{}
-			articles = append(articles, speedArticle{seg.MessageID, file.Groups})
+			if _, found := seen[id]; found {
+				continue
+			}
+			seen[id] = struct{}{}
+			articles = append(articles, speedArticle{id, file.Groups})
 			if len(articles) == maxArticles {
 				return articles
 			}
@@ -50,15 +55,15 @@ func speedArticles(ctx context.Context, doc *nzb.NZB) []speedArticle {
 }
 
 type speedReads struct {
-	start, end                                    time.Duration
-	bytes                                         int64
-	admitted, used, opened, refused, hits, misses int
-	failedReaders                                 int
-	spare, yielded                                bool
+	start, end                                                  time.Duration
+	bytes                                                       int64
+	admitted, attempted, readers, opened, refused, hits, misses int
+	usableMisses                                                int
+	spare, yielded, failed                                      bool
 }
 
 // SpeedTest measures uncached BODY reads on exactly one saved provider.
-func (f *Fetcher) SpeedTest(ctx context.Context, id string, docs []*nzb.NZB, playback bool) speedtest.Result {
+func (f *Fetcher) SpeedTest(ctx context.Context, id string, docs []*nzb.NZB, playback bool, expected ...config.UsenetProvider) speedtest.Result {
 	var p *pool
 	f.mu.RLock()
 	for _, candidate := range f.pools {
@@ -69,7 +74,7 @@ func (f *Fetcher) SpeedTest(ctx context.Context, id string, docs []*nzb.NZB, pla
 	}
 	f.mu.RUnlock()
 	r := speedtest.Result{Status: "unavailable", SpareOnly: playback}
-	if p == nil {
+	if p == nil || (len(expected) > 0 && !sameIgnoringBackbone(p.cfg, expected[0])) {
 		return r
 	}
 	if p.brk.idleAllowed() != nil {
@@ -77,10 +82,14 @@ func (f *Fetcher) SpeedTest(ctx context.Context, id string, docs []*nzb.NZB, pla
 		return r
 	}
 	start := time.Now()
-	testCtx, stop := context.WithTimeout(ctx, speedtest.Duration)
+	deadline := start.Add(speedtest.Duration)
+	testCtx, stop := context.WithDeadline(ctx, deadline)
 	defer stop()
-	addDiagnostics := func(run speedReads) {
-		r.Connections = max(r.Connections, run.used)
+	attempted := make(map[string]struct{})
+	addDiagnostics := func(run speedReads, articles []speedArticle) {
+		for _, article := range articles[:run.attempted] {
+			attempted[article.id] = struct{}{}
+		}
 		r.Opened += run.opened
 		r.Refused += run.refused
 		r.Misses += run.misses
@@ -97,8 +106,8 @@ func (f *Fetcher) SpeedTest(ctx context.Context, id string, docs []*nzb.NZB, pla
 		if doc == nil {
 			continue
 		}
-		articles := speedArticles(testCtx, doc)
-		if len(articles) == 0 {
+		articles := speedArticles(testCtx, doc, attempted)
+		if len(articles) < 2 {
 			continue
 		}
 		// Verify a spread of articles with BODY. STAT can return 223 for
@@ -114,8 +123,8 @@ func (f *Fetcher) SpeedTest(ctx context.Context, id string, docs []*nzb.NZB, pla
 				rest = append(rest, a)
 			}
 		}
-		run := p.readSpeedArticles(testCtx, probe, 1, playback, n/2+1)
-		addDiagnostics(run)
+		run := p.readSpeedArticles(testCtx, deadline, probe, 1, playback, n/2+1)
+		addDiagnostics(run, probe)
 		switch {
 		case run.yielded || run.admitted == 0:
 			r.Status = "busy"
@@ -127,30 +136,26 @@ func (f *Fetcher) SpeedTest(ctx context.Context, id string, docs []*nzb.NZB, pla
 			r.Status = "unavailable"
 			return r
 		}
-		if len(rest) > 0 {
-			run = p.readSpeedArticles(testCtx, rest, p.sem.stats().Size, playback, 0)
-			addDiagnostics(run)
-		}
+		run = p.readSpeedArticles(testCtx, deadline, rest, p.sem.stats().Size, playback, 0)
+		addDiagnostics(run, rest)
 		switch {
-		case run.misses > run.hits:
-			r.Status = "sample_missing"
-		case run.admitted == 0 || (run.yielded && run.hits == 0):
+		case run.admitted == 0 || (run.yielded && run.readers == 0):
 			r.Status = "busy"
 			return r
-		case run.hits == 0 || run.failedReaders == run.used:
+		case run.usableMisses > run.hits:
+			r.Status = "sample_missing"
+		case ctx.Err() != nil || run.hits == 0 || run.readers == 0:
 			r.Status = "unavailable"
 			return r
 		default:
-			r.Bytes, r.Connections = run.bytes, run.used
-			r.Status = "unavailable"
-			r.MeasureTransfer(run.end - run.start)
+			r.FinishTransfer("ok", run.bytes, run.end-run.start, run.readers)
 			return r
 		}
 	}
 	return r
 }
 
-func (p *pool) readSpeedArticles(ctx context.Context, articles []speedArticle, workers int, playback bool, missLimit int) speedReads {
+func (p *pool) readSpeedArticles(ctx context.Context, deadline time.Time, articles []speedArticle, workers int, playback bool, missLimit int) speedReads {
 	var run speedReads
 	var wg sync.WaitGroup
 	var next atomic.Int64
@@ -197,23 +202,23 @@ func (p *pool) readSpeedArticles(ctx context.Context, articles []speedArticle, w
 				local.opened++
 			}
 			for worker.Err() == nil {
+				if p.brk.idleAllowed() != nil {
+					return
+				}
 				i := int(next.Add(1) - 1)
 				if i >= len(articles) {
 					return
 				}
-				if p.brk.idleAllowed() != nil {
-					local.failedReaders = local.used
-					return
-				}
-				local.used = 1
-				n, started, err := p.readSpeedBody(worker, c, articles[i])
-				if n > 0 && (err == nil || errors.Is(ctxErr(worker), context.DeadlineExceeded)) {
+				started := speedTransferTime()
+				n, err := p.readSpeedBody(worker, c, articles[i])
+				expired := speedtest.ReachedDeadline(worker, deadline, err)
+				if n > 0 && (err == nil || expired) {
 					if local.bytes == 0 {
 						local.start = started
 					}
-					local.end = speedTransferTime()
 					local.bytes += n
 				}
+				local.end = speedTransferTime()
 				switch {
 				case err == nil:
 					if n > 0 {
@@ -231,9 +236,7 @@ func (p *pool) readSpeedArticles(ctx context.Context, articles []speedArticle, w
 					if speedConnectionRefused(err) {
 						local.refused++
 					}
-					if ctxErr(worker) == nil {
-						local.failedReaders++
-					}
+					local.failed = !expired
 					p.commandFailed(c, err, !fresh, worker)
 					return
 				}
@@ -243,19 +246,23 @@ func (p *pool) readSpeedArticles(ctx context.Context, articles []speedArticle, w
 	}
 	close(goRead)
 	wg.Wait()
+	run.attempted = int(min(next.Load(), int64(len(articles))))
 	for _, local := range results[:run.admitted] {
 		run.yielded = run.yielded || local.yielded
-		run.used += local.used
 		run.opened += local.opened
 		run.refused += local.refused
-		run.hits += local.hits
 		run.misses += local.misses
-		run.failedReaders += local.failedReaders
+		if local.failed || local.yielded {
+			continue
+		}
+		run.end = max(run.end, local.end)
+		run.hits += local.hits
+		run.usableMisses += local.misses
 		if local.bytes > 0 {
-			if run.bytes == 0 || local.start < run.start {
+			if run.readers == 0 || local.start < run.start {
 				run.start = local.start
 			}
-			run.end = max(run.end, local.end)
+			run.readers++
 			run.bytes += local.bytes
 		}
 	}
@@ -266,20 +273,22 @@ func speedConnectionRefused(err error) bool {
 	return errors.Is(err, ErrServiceUnavailable) || sockerr.IsConnRefused(err)
 }
 
-func (p *pool) readSpeedBody(ctx context.Context, c *Conn, a speedArticle) (int64, time.Duration, error) {
+func (p *pool) readSpeedBody(ctx context.Context, c *Conn, a speedArticle) (n int64, err error) {
 	if p.o.UseGroup && len(a.groups) > 0 && !slices.Contains(a.groups, c.CurrentGroup()) {
 		if err := c.Group(ctx, a.groups[0]); err != nil && !errors.Is(err, ErrNoSuchGroup) {
-			return 0, 0, err
+			return 0, err
 		}
 	}
+	wire := newBodyWire(c)
+	span := beginBodySpan(ctx, p, core.PriorityLive, false)
+	defer func() { span.end(ctx, &wire, nil, 0, err) }()
 	reader, err := c.Body(ctx, a.id)
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
-	started := speedTransferTime()
-	n, err := io.Copy(io.Discard, reader)
+	n, err = io.Copy(io.Discard, reader)
 	if closeErr := reader.Close(); err == nil {
 		err = closeErr
 	}
-	return n, started, err
+	return n, err
 }

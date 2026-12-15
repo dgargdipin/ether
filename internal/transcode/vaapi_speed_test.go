@@ -47,7 +47,8 @@ func TestVAAPIToneAdmission(t *testing.T) {
 
 func TestManagerDecideStepsDownSlowVAAPIToneMap(t *testing.T) {
 	newMgr := func(entries map[vaapiSpeedKey]vaapiSpeedResult, vulkanUnavailable bool) *Manager {
-		m := &Manager{
+		m := &Manager{}
+		st := &hardwareState{
 			hw: core.HWAccel{
 				Name:     AccelVAAPI,
 				Device:   "/dev/dri/renderD128",
@@ -59,15 +60,16 @@ func TestManagerDecideStepsDownSlowVAAPIToneMap(t *testing.T) {
 			},
 		}
 		if vulkanUnavailable {
-			m.feat.vaapiVulkan = &vaapiVulkanState{}
-			m.feat.vaapiVulkan.lost.Store(true)
+			st.feat.vaapiVulkan = &vaapiVulkanState{}
+			st.feat.vaapiVulkan.lost.Store(true)
 		}
-		m.vaapiSpeed = newVAAPISpeedCache(m)
-		t.Cleanup(m.vaapiSpeed.close)
+		st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
+		m.state.Store(st)
+		t.Cleanup(st.vaapiSpeed.close)
 		for k, res := range entries {
 			done := make(chan struct{})
 			close(done)
-			m.vaapiSpeed.runs[k] = &vaapiSpeedEntry{done: done, result: res}
+			st.vaapiSpeed.runs[k] = &vaapiSpeedEntry{done: done, result: res}
 		}
 		return m
 	}
@@ -216,11 +218,43 @@ func TestManagerDecideStepsDownSlowVAAPIToneMap(t *testing.T) {
 			t.Fatalf("got ToneMap=%v MaxHeight=%d, want true 1080", d.ToneMap, d.MaxHeight)
 		}
 	})
+
+	t.Run("measured 1080p CPU route wins over a slow lower rung", func(t *testing.T) {
+		key720 := key1080
+		key720.output = 720
+		m := newMgr(map[vaapiSpeedKey]vaapiSpeedResult{
+			key720:  {cpu: 1.12},
+			key1080: {method: vaapiToneVulkanVPP, cpu: 1.30, gpu: 1.49, cpuScale: true},
+		}, true)
+		info := hdrInfo(3840, 2160)
+		d := m.Decide(info, sdrCaps, opts)
+		if d.MaxHeight != 1080 {
+			t.Fatalf("measured 1080p route masked by lower rung: %+v", d)
+		}
+		if err := m.AdmitDecision(info, d); err != nil {
+			t.Fatalf("measured 1080p CPU route refused: %v", err)
+		}
+		spec := runSpec{Info: info, Decision: d, Accel: m.hardware().hw}
+		release := m.admitVAAPITone(&spec, "live")
+		if release != nil {
+			defer release(nil)
+		}
+		if got := spec.vaapiToneDecision; got == nil || got.Route != "cpu" || !got.cpuScale || got.GPU != 0 {
+			t.Fatalf("wanted measured hardware scale and CPU tone map, got %+v", got)
+		}
+	})
 }
 
 func TestManagerAdmitDecisionVAAPIToneMap(t *testing.T) {
 	newMgr := func(entries map[vaapiSpeedKey]vaapiSpeedResult) *Manager {
 		m := &Manager{
+			sessions: make(map[string]*Session),
+			tempDir:  t.TempDir(),
+			runner:   newFakeRunner(),
+			log:      slog.New(slog.DiscardHandler),
+		}
+		st := &hardwareState{
+			ffmpeg: "ffmpeg",
 			hw: core.HWAccel{
 				Name:     AccelVAAPI,
 				Device:   "/dev/dri/renderD128",
@@ -230,18 +264,14 @@ func TestManagerAdmitDecisionVAAPIToneMap(t *testing.T) {
 				encoders: map[string]bool{"h264_vaapi": true, "hevc_vaapi": true},
 				filters:  map[string]bool{"tonemapx": true, "scale_vaapi": true},
 			},
-			sessions: make(map[string]*Session),
-			tempDir:  t.TempDir(),
-			runner:   newFakeRunner(),
-			ffmpeg:   "ffmpeg",
-			log:      slog.New(slog.DiscardHandler),
 		}
-		m.vaapiSpeed = newVAAPISpeedCache(m)
-		t.Cleanup(m.vaapiSpeed.close)
+		st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
+		m.state.Store(st)
+		t.Cleanup(st.vaapiSpeed.close)
 		for k, res := range entries {
 			done := make(chan struct{})
 			close(done)
-			m.vaapiSpeed.runs[k] = &vaapiSpeedEntry{done: done, result: res}
+			st.vaapiSpeed.runs[k] = &vaapiSpeedEntry{done: done, result: res}
 		}
 		return m
 	}
@@ -317,7 +347,7 @@ func TestManagerAdmitDecisionVAAPIToneMap(t *testing.T) {
 		m := newMgr(map[vaapiSpeedKey]vaapiSpeedResult{
 			key720: {method: vaapiToneOpenCL, cpu: 1.46, gpu: 1.81},
 		})
-		device := vaapiDevice(m.hw)
+		device := vaapiDevice(m.HWAccel())
 		vaapiToneAdmission.Lock()
 		prevCPU := vaapiToneAdmission.cpu
 		if vaapiToneAdmission.gpu == nil {
@@ -346,7 +376,8 @@ func TestManagerAdmitDecisionVAAPIToneMap(t *testing.T) {
 		m := newMgr(map[vaapiSpeedKey]vaapiSpeedResult{
 			key720: {method: vaapiToneOpenCL, cpu: 1.05, gpu: 1.45},
 		})
-		spec := runSpec{Info: info, Decision: toneDec(720), Accel: m.hw, Features: m.feat}
+		st := m.hardware()
+		spec := runSpec{Info: info, Decision: toneDec(720), Accel: st.hw, Features: st.feat}
 		release := m.admitVAAPITone(&spec, "outgoing")
 		if release == nil {
 			t.Fatal("could not admit the outgoing encoder on an idle host")
@@ -362,4 +393,19 @@ func TestManagerAdmitDecisionVAAPIToneMap(t *testing.T) {
 			t.Fatalf("same session replacement = %v", err)
 		}
 	})
+}
+
+func TestStereoVideoAdmission(t *testing.T) {
+	m := &Manager{}
+	for _, layout := range []string{"HSBS", "HOU", "MVC", "MV-HEVC"} {
+		info := core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Stereo3D: layout}}}
+		encode := core.Decision{Kind: core.DecisionTranscode}
+		if err := m.AdmitDecision(info, encode); !errors.Is(err, core.ErrStereoVideoEncode) {
+			t.Errorf("%s video encode admission = %v", layout, err)
+		}
+		audioOnly := core.Decision{Kind: core.DecisionTranscode, VideoCopy: true}
+		if err := m.AdmitDecision(info, audioOnly); err != nil {
+			t.Errorf("%s video copy with audio conversion = %v", layout, err)
+		}
+	}
 }

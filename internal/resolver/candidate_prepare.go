@@ -1,10 +1,12 @@
 package resolver
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,7 +41,15 @@ func claimHealthAttempt(ctx context.Context) bool {
 	if core.IsSpeculative(ctx) && int64(speculativeHealthAttempts) < limit {
 		limit = int64(speculativeHealthAttempts)
 	}
-	return budget.Add(1) <= limit
+	for {
+		used := budget.Load()
+		if used >= limit {
+			return false
+		}
+		if budget.CompareAndSwap(used, used+1) {
+			return true
+		}
+	}
 }
 
 // launchValidation runs one candidate check in its own goroutine: a
@@ -49,6 +59,10 @@ func claimHealthAttempt(ctx context.Context) bool {
 // The caller owns workCtx cancellation and joining wg; results buffering is
 // the caller's choice and is unchanged by this extraction.
 func (s *Service) launchValidation(wg *sync.WaitGroup, workCtx context.Context, cand candidate, i int, finalWave bool, results chan<- validation) {
+	if !claimHealthAttempt(workCtx) {
+		results <- validation{index: i, err: errHealthBudget, budgetExhausted: true}
+		return
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -56,10 +70,8 @@ func (s *Service) launchValidation(wg *sync.WaitGroup, workCtx context.Context, 
 	}()
 }
 
+// runValidation starts after the caller has reserved a health check for the lead.
 func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, finalWave bool) validation {
-	if !claimHealthAttempt(workCtx) {
-		return validation{index: i, err: errHealthBudget, budgetExhausted: true}
-	}
 	runMemberCtx := func(parent context.Context, m candidate, final bool) validation {
 		budget := checkBudgetFor(parent, m.rel, final)
 		if end, ok := parent.Deadline(); ok && m.rel.OpensOnDemand() && m.keys.addonOrder > 0 && playbackSearch(parent) {
@@ -76,6 +88,13 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 		// Retire the losing open before publishing its result: a timeout must
 		// not let the next on-demand candidate start beside it.
 		cancel()
+		// A quota refusal did not check the media. Leave the health check slot
+		// available for the next copy or the next release.
+		if errors.Is(mv.err, core.ErrBudgetExhausted) && !mv.healthChecked {
+			if attempts, ok := parent.Value(healthAttemptsKey{}).(*atomic.Int64); ok {
+				attempts.Add(-1)
+			}
+		}
 		return mv
 	}
 
@@ -92,7 +111,7 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 			if fb.rel.OpensOnDemand() || s.isBadRelease(fb.rel) || s.recentlyFailedRelease(fb.rel) {
 				continue
 			}
-			if leadCID != "" && fb.rel.EffectiveContentID() == leadCID {
+			if sameIndexedNZB(cand.rel, fb.rel) || leadCID != "" && fb.rel.EffectiveContentID() == leadCID {
 				continue
 			}
 			hedgeCandidateIdx = idx
@@ -158,6 +177,9 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 					tried = append(tried, fallbackValidation{trace: fb.trace, rel: fbRel, val: *hedgeVal})
 					promoted := fb
 					promoted.rel = fbRel
+					if leadVal != nil && !rejectsCandidate(leadVal.err) {
+						tried = append(tried, fallbackValidation{trace: cand.trace, rel: cand.rel, val: *leadVal})
+					}
 					fv := *hedgeVal
 					fv.promoted = &promoted
 					fv.fallbacks = tried
@@ -218,7 +240,7 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 			if workCtx.Err() != nil {
 				break
 			}
-			if pastPlayDeadline(workCtx) && (inconclusiveCheck(v) || hasUnverified(workCtx)) {
+			if pastPlayDeadline(workCtx) && (inconclusiveCheck(workCtx, v) || hasUnverified(workCtx)) {
 				break
 			}
 			if fb.rel.OpensOnDemand() && !core.OnDemandAllowedAt(workCtx, fb.rel, i) {
@@ -255,7 +277,7 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 			if workCtx.Value(speculativeHealthKey{}) == nil && (fv.err == nil || permanentFailure(fv.err) || (!fv.healthChecked && permanentGrabFailure(fv.err))) {
 				s.recordFailedValidation(workCtx, fbRel, fv)
 			}
-			if pastPlayDeadline(workCtx) && (inconclusiveCheck(fv) || hasUnverified(workCtx)) {
+			if pastPlayDeadline(workCtx) && (inconclusiveCheck(workCtx, fv) || hasUnverified(workCtx)) {
 				break
 			}
 		}
@@ -284,7 +306,7 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 		if key := vault.KeyOf(r); key != "" && s.vault != nil && r.Protocol != core.ProtocolTorrent {
 			rec, err := s.vault.Get(ctx, key)
 			if err == nil && rec != nil && rec.Kind == vault.KindUsenet && len(rec.XML) > 0 {
-				_ = s.vault.Touch(ctx, key, true)
+				s.persistWrite(ctx, func(ctx context.Context) error { return s.vault.Touch(ctx, key, true) })
 				return rec.XML, nil
 			}
 			if s.indexer == nil {
@@ -302,56 +324,78 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 	return s.FetchPlaybackNZB(ctx, rel, fetch)
 }
 
-func (s *Service) validateOne(ctx context.Context, rel core.Release) validation {
+func (s *Service) validateOne(ctx context.Context, rel core.Release) (result validation) {
+	defer func() { rememberVerifiedAlternate(ctx, result) }()
+	defer vault.HoldRelease(s.vault, rel)()
+	pinned := core.IsOwnerPinnedRelease(ctx, rel.ID)
 	if !reserveSpeculativeCheck(ctx) {
 		return validation{err: errHealthBudget, budgetExhausted: true}
 	}
-	if key := vault.KeyOf(rel); key != "" && s.vault != nil {
+	if key := vault.KeyOf(rel); !pinned && key != "" && s.vault != nil {
 		if err := s.verifyVault(ctx, key); err != nil {
 			return validation{err: err}
 		}
 	}
-	if protocolOf(rel) == core.ProtocolUsenet && s.usenetVerdicts != nil {
+	if !pinned && protocolOf(rel) == core.ProtocolUsenet && s.usenetVerdicts != nil {
 		if urlKey := s.usenetVerdictURLKey(rel); urlKey != "" {
 			if verdict, ok := s.usenetVerdicts.Lookup(s.now(), urlKey, "", ""); ok && !verdict.Available {
 				return validation{rel: rel, err: core.ErrArticleMissing}
 			}
 		}
 	}
+	title, _ := ctx.Value(observationTitleKey{}).(*core.Title)
+	var key core.RatingKey
+	if title != nil {
+		key = title.Key
+	}
+	exactTitleKey, exactCheck := ctx.Value(exactVersionCheckKey{}).(core.RatingKey)
+	if !key.Valid() && exactCheck {
+		key = exactTitleKey
+	}
+
+	var completeObservation func(context.Context, core.Release) error
+	if title != nil && s.beginObservation != nil && vault.KeyOf(rel) == "" {
+		completeObservation = s.beginObservation(ctx, title, rel)
+	}
 	v := validation{rel: rel}
 	searchHealthKeys := s.releaseHealth.KeysForObservation(rel)
-	at := time.Now()
-	finishFetch := core.MeasureWait(ctx, "resolver.fetch_descriptor")
-	v.nzb, v.err = s.fetchPlaybackCandidate(ctx, rel)
-	finishFetch()
-	v.fetchDuration = time.Since(at)
-	if titleKey, ok := ctx.Value(exactVersionCheckKey{}).(core.RatingKey); ok && rel.Protocol == core.ProtocolTorrent && ctx.Err() == nil {
-		key := versionSourceKey(titleKey, rel.ID)
-		switch {
-		case errors.Is(v.err, core.ErrWrongContent):
-			s.noteFailedGrab(ctx, []string{key}, "torrent cannot serve the selected title or file")
-		case errors.Is(v.err, core.ErrNotCached) && !errors.Is(v.err, core.ErrDownloadLimit):
-			s.noteFailedHealth(key)
+	prepared := preparedAutoSource(ctx)
+	reusedPrepared := !pinned && preparedMatchesRelease(prepared, rel) && s.preparedReadyValid(ctx, key, rel, prepared.NZB)
+	if reusedPrepared {
+		v.nzb = bytes.Clone(prepared.NZB)
+	} else {
+		finishFetch := core.MeasureWait(ctx, "resolver.fetch_descriptor")
+		v = s.grabCandidate(ctx, rel)
+		finishFetch()
+	}
+	if protocolOf(rel) == core.ProtocolTorrent && ctx.Err() == nil && v.err != nil {
+		if exactCheck {
+			ekey := versionSourceKey(exactTitleKey, rel.ID)
+			switch {
+			case errors.Is(v.err, core.ErrWrongContent):
+				s.noteFailedGrab(ctx, titleSourceKeys(exactTitleKey, rel), "torrent cannot serve the selected title or file")
+			case errors.Is(v.err, core.ErrNotCached) && !errors.Is(v.err, core.ErrDownloadLimit):
+				s.noteFailedHealth(ekey)
+			}
+		} else if !pinned && key.Valid() && errors.Is(v.err, core.ErrWrongContent) {
+			s.noteFailedGrab(ctx, titleSourceKeys(key, rel), "torrent cannot serve the selected title or file")
+		}
+		if !pinned && errors.Is(v.err, core.ErrNotCached) &&
+			!errors.Is(v.err, core.ErrDownloadLimit) &&
+			!errors.Is(v.err, core.ErrDebridThrottled) &&
+			!errors.Is(v.err, core.ErrDebridAddPaced) {
+			s.noteUncachedTorrent(rel)
 		}
 	}
 	if v.err == nil {
-		if len(v.nzb) > 0 {
-			rel.SourceHash = fmt.Sprintf("%x", sha256.Sum256(v.nzb))
-		}
-		var extraKeys []string
-		title, _ := ctx.Value(observationTitleKey{}).(*core.Title)
-		var key core.RatingKey
-		if title != nil {
-			key = title.Key
-		}
-		rel, extraKeys = s.learnReleaseContent(ctx, key, rel, v.nzb)
+		rel, extraKeys := s.learnGrabbedContent(ctx, key, rel, v.nzb)
 		v.rel = rel
 		v.extraContentKeys = extraKeys
-		if title != nil && s.rejectedFor(key, rel) {
+		if !pinned && title != nil && s.rejectedFor(key, rel) {
 			v.err = core.ErrReleaseRejected
 			return v
 		}
-		if s.isBadRelease(rel, extraKeys...) {
+		if !pinned && s.isBadRelease(rel, extraKeys...) {
 			v.err = core.ErrReleaseRejected
 			return v
 		}
@@ -365,16 +409,34 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 		}
 		s.con.mu.Unlock()
 		verifyKeys := s.allVerificationKeys(rel, extraKeys...)
-		if !s.recentlyVerifiedKeys(ctx, verifyKeys) && s.recentlyFailedRelease(rel, extraKeys...) {
+		if !pinned && !s.recentlyVerifiedKeys(ctx, verifyKeys) && s.recentlyFailedRelease(rel, extraKeys...) {
 			v.err = core.ErrArticleMissing
 			return v
 		}
 		v.healthy = true
+		if reusedPrepared {
+			if s.usenetVerdictRejected(rel, v.nzb) {
+				v.healthy = false
+				v.err = core.ErrArticleMissing
+				return v
+			}
+			verified := prepared.HealthVerified || s.recentlyVerifiedKeys(ctx, verifyKeys)
+			// The quicker automatic slate can bypass slow sources only
+			// on a successful health check or an existing verified payload.
+			if verified || ctx.Value(verifyPreparedAutoKey{}) == nil || protocolOf(rel) != core.ProtocolUsenet {
+				v.healthChecked = verified
+				v.healthCached = verified
+				if !verified && s.health != nil && protocolOf(rel) == core.ProtocolUsenet && core.PlaybackAudioSearch(ctx) == nil {
+					s.optimisticCheck(rel, v.nzb)
+				}
+				return v
+			}
+		}
 		if s.health != nil {
 			v.healthChecked = true
-			at = time.Now()
+			at := time.Now()
 			reusedVerdict := false
-			if protocolOf(rel) == core.ProtocolUsenet && s.usenetVerdicts != nil {
+			if !pinned && protocolOf(rel) == core.ProtocolUsenet && s.usenetVerdicts != nil {
 				urlKey, nzbHash, contentID := s.usenetVerdictKeys(rel, v.nzb)
 				if verdict, ok := s.usenetVerdicts.Lookup(s.now(), urlKey, nzbHash, contentID); ok {
 					if !verdict.Available {
@@ -396,6 +458,11 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 				if s.releaseHealth != nil && protocolOf(rel) == core.ProtocolUsenet && playbackSearch(ctx) && s.releaseHealth.Observing() {
 					healthCtx, evidence = core.WithReleaseEvidence(healthCtx)
 				}
+				var staged *stagedCheck
+				if s.stagedHealthFor(ctx, rel, pinned) && !s.usenetBackingOff() {
+					staged = s.newStagedCheck(healthCtx, rel, v.nzb, verifyKeys, extraKeys, slices.Concat(healthKeys, searchHealthKeys), evidence)
+					healthCtx = core.WithStagedHealth(healthCtx, staged.request)
+				}
 				if s.usenetBackingOff() && protocolOf(rel) == core.ProtocolUsenet {
 					v.healthy, v.err = core.CheckReleaseHealth(healthCtx, s.health, rel.ID, v.nzb)
 					if v.healthy && v.err == nil && ctx.Value(speculativeHealthKey{}) == nil {
@@ -404,11 +471,16 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 				} else {
 					v.healthy, v.healthCached, v.err = s.checkHealthCachedKeys(healthCtx, rel.ID, verifyKeys, v.nzb)
 				}
-				if evidence != nil && !v.healthCached {
+				if staged.started() {
+					v.stagedHealth = staged.request
+				}
+				// A staged check that passed its first stage reports once its
+				// background stage ends (stagedCheck.done).
+				if evidence != nil && !v.healthCached && v.stagedHealth == nil {
 					s.releaseHealth.Observe(healthCtx, rel, append(healthKeys, searchHealthKeys...), v.nzb, evidence, v.err, v.healthy, false, true)
 				}
 				cancelHealth()
-				if !v.healthCached && ctx.Value(speculativeHealthKey{}) == nil {
+				if !v.healthCached && v.stagedHealth == nil && !pinned && ctx.Value(speculativeHealthKey{}) == nil {
 					if v.healthy && v.err == nil {
 						s.recordUsenetVerdict(rel, v.nzb, true, "")
 					} else if (!v.healthy && v.err == nil) || permanentFailure(v.err) {
@@ -420,8 +492,10 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 					}
 				}
 			}
-			if v.healthy && v.err == nil && !v.healthCached && s.observed != nil && vault.KeyOf(rel) == "" {
-				if title, ok := ctx.Value(observationTitleKey{}).(*core.Title); ok {
+			if v.healthy && v.err == nil && !v.healthCached {
+				if completeObservation != nil {
+					s.persistWrite(ctx, func(ctx context.Context) error { return completeObservation(ctx, rel) })
+				} else if title != nil && s.observed != nil && vault.KeyOf(rel) == "" {
 					s.persistBookkeeping(ctx, func(ctx context.Context) { s.observed(ctx, title, rel) })
 				}
 			}
@@ -437,13 +511,22 @@ type candidateCheck struct {
 	done             chan struct{}
 	cancel           context.CancelFunc
 	result           validation                       // immutable after done closes
+	finished         time.Time                        // when result was set; read only after done closes
 	retrySpeculative func(context.Context) validation // foreground may admit work speculation refused
+	shortLocalProbe  bool
+	startNow         chan struct{} // normal validation can advance a delayed hedge
 }
 
 func (c *candidateCheck) wait(ctx context.Context) validation {
 	select {
+	case c.startNow <- struct{}{}:
+	default:
+	}
+	select {
 	case <-c.done:
-		if c.retrySpeculative != nil && (errors.Is(c.result.err, core.ErrNotCached) || errors.Is(c.result.err, core.ErrBudgetExhausted) || errors.Is(c.result.err, core.ErrForegroundOnly) || (!core.IsSpeculative(ctx) && errors.Is(c.result.err, errHealthBudget))) {
+		localProbeExpired := c.shortLocalProbe && ctx.Err() == nil &&
+			!core.IsBackgroundFileProbe(ctx) && errors.Is(c.result.err, context.DeadlineExceeded)
+		if c.retrySpeculative != nil && (localProbeExpired || errors.Is(c.result.err, core.ErrNotCached) || errors.Is(c.result.err, core.ErrBudgetExhausted) || errors.Is(c.result.err, core.ErrForegroundOnly) || (!core.IsSpeculative(ctx) && errors.Is(c.result.err, errHealthBudget))) {
 			return c.retrySpeculative(ctx)
 		}
 		return c.result
@@ -462,7 +545,7 @@ func (c *candidateCheck) wait(ctx context.Context) validation {
 		// Preserve any already-fetched NZB and healthChecked state so
 		// lastResort can play an inconclusive Usenet check after a timeout,
 		// while reporting ctx.Err() when c.cancel() stopped the check.
-		if res.err == nil || errors.Is(res.err, context.Canceled) {
+		if res.err == nil || errors.Is(res.err, context.Canceled) && !errors.Is(res.err, core.ErrSourceLayoutUnknown) {
 			res.err = ctx.Err()
 		}
 		return res
@@ -486,15 +569,45 @@ type candidateChecks struct {
 }
 
 func (c *candidateChecks) start(ctx context.Context, s *Service, rel core.Release) *candidateCheck {
+	return c.startAfter(ctx, s, rel, 0)
+}
+
+func (c *candidateChecks) startAfter(ctx context.Context, s *Service, rel core.Release, delay time.Duration) *candidateCheck {
 	budget := candidateBudget
-	if !core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) {
+	if rel.GrantedLocalFile() {
+		budget = core.LocalFileProbeTimeout(ctx)
+	} else if !core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) {
 		budget = finalCandidateBudget
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget+delay)
 	stop := context.AfterFunc(s.bgCtx, cancel)
-	f := &candidateCheck{started: time.Now(), done: make(chan struct{}), cancel: cancel}
+	f := &candidateCheck{
+		started: time.Now(), done: make(chan struct{}), cancel: cancel,
+		shortLocalProbe: rel.GrantedLocalFile() && core.IsBackgroundFileProbe(ctx),
+	}
+	if delay > 0 {
+		f.startNow = make(chan struct{}, 1)
+	}
 	c.all = append(c.all, f)
-	go func() { defer close(f.done); defer cancel(); defer stop(); f.result = s.validateOne(ctx, rel) }()
+	go func() {
+		defer close(f.done)
+		defer cancel()
+		defer stop()
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				f.result = validation{err: ctx.Err()}
+				f.finished = time.Now()
+				return
+			case <-timer.C:
+			case <-f.startNow:
+			}
+		}
+		f.result = s.validateOne(ctx, rel)
+		f.finished = time.Now()
+	}()
 	return f
 }
 
@@ -520,4 +633,19 @@ func (c *candidateChecks) close() {
 			p.consumed = true
 		}
 	}
+}
+
+// grabCandidate returns the same timed attempt to both the optimistic and
+// health-checked source paths. Callers still own the deadline and retries.
+func (s *Service) grabCandidate(ctx context.Context, rel core.Release) validation {
+	started := time.Now()
+	nzb, err := s.fetchPlaybackCandidate(ctx, rel)
+	return validation{rel: rel, nzb: nzb, err: err, fetchDuration: time.Since(started)}
+}
+
+func (s *Service) learnGrabbedContent(ctx context.Context, key core.RatingKey, rel core.Release, nzb []byte) (core.Release, []string) {
+	if len(nzb) > 0 {
+		rel.SourceHash = fmt.Sprintf("%x", sha256.Sum256(nzb))
+	}
+	return s.learnReleaseContent(ctx, key, rel, nzb)
 }

@@ -52,48 +52,48 @@ func (s *Service) expandLineup(ctx context.Context, src *ProgramSource) ([]Item,
 	f.ExcludeGenres = append([]string(nil), src.ExcludeGenres...)
 	claimed, _ := ctx.Value(claimedSeriesKey{}).(map[core.RatingKey]bool)
 	pool := lineupPool(*src)
-	page, err := s.o.Catalog.Browse(ctx, core.BrowseQuery{Filter: f, Sort: core.SortPopularity, Desc: true, Limit: min(pool+len(claimed), 200)})
-	if err != nil {
-		return nil, err
-	}
 	previous := map[core.RatingKey]ProgramSource{}
 	for _, child := range src.Sources {
 		previous[child.ShowKey] = child
 	}
-	var children []ProgramSource
-	// Unclaimed series first; a lineup short of series shares already-homed
-	// ones rather than going dark.
-	var candidates []core.Title
-	for _, show := range page.Items {
-		if show.Type == core.TypeShow && !show.Adult && !claimed[show.Key] {
-			candidates = append(candidates, show)
+	var children, shared []ProgramSource
+	// Bound catalogue work per expansion even when matching series have no
+	// playable episodes. Prefer unclaimed series, then share to fill the
+	// active lineup if there weren't enough playable unclaimed matches.
+	const scanLimit, pageSize = 200, 32
+	for offset := 0; offset < scanLimit && len(children) < pool; {
+		limit := min(pageSize, scanLimit-offset)
+		page, err := s.o.Catalog.Browse(ctx, core.BrowseQuery{
+			Filter: f, Sort: core.SortPopularity, Desc: true, Limit: limit, Offset: offset, NoTotal: true,
+		})
+		if err != nil {
+			return nil, err
 		}
-	}
-	if short := lineupShows(*src) - len(candidates); short > 0 {
 		for _, show := range page.Items {
-			if short > 0 && show.Type == core.TypeShow && !show.Adult && claimed[show.Key] {
-				candidates = append(candidates, show)
-				short--
+			if show.Type != core.TypeShow || show.Adult || (claimed[show.Key] && len(shared) >= lineupShows(*src)) {
+				continue
+			}
+			child, ok := s.playableLineupSeries(ctx, src.ID, show, previous[show.Key])
+			if !ok {
+				continue
+			}
+			if claimed[show.Key] {
+				shared = append(shared, child)
+				continue
+			}
+			children = append(children, child)
+			if len(children) == pool {
+				break
 			}
 		}
-	}
-	for _, show := range candidates {
-		if len(children) == pool {
+		if len(page.Items) < limit {
 			break
 		}
-		episodes, err := s.lineupEpisodes(ctx, show)
-		if err != nil || len(episodes) == 0 {
-			// A series the catalogue cannot list today keeps its last snapshot.
-			if old, ok := previous[show.Key]; ok && len(old.Items) > 0 {
-				children = append(children, old)
-			}
-			continue
-		}
-		id := fmt.Sprintf("%s-%d", src.ID, show.Key)
-		for i := range episodes {
-			episodes[i].SourceID = id
-		}
-		children = append(children, ProgramSource{ID: id, Kind: "show", ShowKey: show.Key, Name: show.Title, Order: "order", Items: episodes})
+		offset += len(page.Items)
+	}
+	short := min(lineupShows(*src), pool) - len(children)
+	if short > 0 {
+		children = append(children, shared[:min(short, len(shared))]...)
 	}
 	// Group membership depends only on each series, not on its popularity
 	// rank, so a refresh that admits one new series leaves the others' groups.
@@ -110,6 +110,19 @@ func (s *Service) expandLineup(ctx context.Context, src *ProgramSource) ([]Item,
 		preview = append(preview, child.Items[0])
 	}
 	return preview, nil
+}
+
+func (s *Service) playableLineupSeries(ctx context.Context, prefix string, show core.Title, previous ProgramSource) (ProgramSource, bool) {
+	episodes, err := s.lineupEpisodes(ctx, show)
+	if err != nil || len(episodes) == 0 {
+		// A series the catalogue cannot list today keeps its last snapshot.
+		return previous, len(previous.Items) > 0
+	}
+	id := fmt.Sprintf("%s-%d", prefix, show.Key)
+	for i := range episodes {
+		episodes[i].SourceID = id
+	}
+	return ProgramSource{ID: id, Kind: "show", ShowKey: show.Key, Name: show.Title, Order: "order", Items: episodes}, true
 }
 
 func sortLineup(children []ProgramSource) {

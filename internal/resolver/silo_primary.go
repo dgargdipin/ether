@@ -98,16 +98,17 @@ func (s *Service) resolveSiloPrimary(ctx context.Context, req core.ResolveReques
 			cutoff.MaxHeight = height
 		}
 	}
+	preferSubtitles := profile.CustomFormatScores[core.FormatViewerSubtitles] > 0 && len(wantedSubtitles(req.User)) > 0
 	ranked = slices.DeleteFunc(ranked, func(c candidate) bool {
 		if !reachesVaultCutoff(c, cutoff) || c.identityConflict || c.starved || c.videoPenalty != 0 || c.audio == audioConverts ||
-			(prefersViewerSubtitles(profile, req.User) && !c.preferredSubtitles) {
+			(preferSubtitles && !c.hasViewerSubtitles) {
 			return true
 		}
 		if preferOriginal {
 			return c.trackPreference < confirmedOriginalPreference
 		}
 		return profileRequiredLanguage(profile) == "" && len(preferred) > 0 && c.trackPreference == 0 &&
-			!declaresConcreteLanguage(c.rel.Info, preferred[0], req.Title)
+			!releasepolicy.DeclaresConcreteLanguage(c.rel.Info, preferred[0], req.Title)
 	})
 	if len(ranked) == 0 {
 		outcome = "no_qualifying_release"

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -27,7 +26,7 @@ var errSampleNotApplied = errors.New("sessions: sample not applied")
 // ReportSample uses the same policy and ownership gate as ordinary reporting,
 // but requires a synchronous receipt writer instead of the availability outbox.
 func (b *Broker) ReportSample(ctx context.Context, a frontend.SessionAccess, id string, sample frontend.ProgressSample) (frontend.ReportOutcome, error) {
-	if a.Protocol != "silo" || !canonicalUUID(sample.InstallationID) || sample.Sequence == 0 || math.IsNaN(sample.PositionSeconds) || math.IsInf(sample.PositionSeconds, 0) || sample.PositionSeconds < 0 || sample.PositionSeconds >= float64(math.MaxInt64)/float64(time.Second) {
+	if a.Protocol != "silo" || !canonicalUUID(sample.InstallationID) || sample.Sequence == 0 || !frontend.ValidProgressPosition(sample.PositionSeconds) {
 		return "", core.ErrUnauthorized
 	}
 	if _, ok := b.deps.Progress.(receiptProgress); !ok || b.deps.DB == nil {
@@ -43,9 +42,6 @@ func (b *Broker) ReportSample(ctx context.Context, a frontend.SessionAccess, id 
 	}
 	if s.live || s.public.Item.Kind() == core.KindExtra {
 		return "", core.ErrNotAvailable
-	}
-	if sample.PositionSeconds == 0 {
-		sample.PositionSeconds = 0
 	}
 	report := &sampleReport{sample: sample, outcome: frontend.ReportStale}
 	status := "playing"
@@ -84,7 +80,7 @@ func (b *Broker) sampleReceipt(ctx context.Context, s *brokerSession, report *sa
 			}
 		}
 		encoded := fmt.Sprintf("%020d", report.sample.Sequence)
-		fingerprint := fmt.Sprintf("%016x/%t", math.Float64bits(report.sample.PositionSeconds), report.sample.Paused)
+		fingerprint := frontend.ProgressFingerprint(report.sample)
 		var oldSeq, oldFingerprint, installation string
 		err := tx.QueryRowContext(ctx, `SELECT sequence,fingerprint,installation_id FROM sessions_sample_receipts WHERE session_id=?`, s.public.ID).Scan(&oldSeq, &oldFingerprint, &installation)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -94,15 +90,9 @@ func (b *Broker) sampleReceipt(ctx context.Context, s *brokerSession, report *sa
 			if installation != report.sample.InstallationID {
 				return core.ErrUnauthorized
 			}
-			if oldSeq > encoded {
-				report.outcome = frontend.ReportStale
-				return errSampleNotApplied
-			}
-			if oldSeq == encoded {
-				report.outcome = frontend.ReportConflict
-				if oldFingerprint == fingerprint {
-					report.outcome = frontend.ReportReplayed
-				}
+			outcome := frontend.CompareProgressReceipt(oldSeq, encoded, oldFingerprint, fingerprint)
+			if outcome != frontend.ReportApplied {
+				report.outcome = outcome
 				return errSampleNotApplied
 			}
 		}
@@ -126,6 +116,15 @@ func (b *Broker) sampleReceipt(ctx context.Context, s *brokerSession, report *sa
 func (b *Broker) cleanupSampleReceipt(ctx context.Context, s *brokerSession) {
 	if s.public.Protocol != "silo" || b.deps.DB == nil {
 		return
+	}
+	if b.deliveryWrites != nil {
+		id := s.public.ID
+		if b.deliveryWrites.Enqueue("receipt/"+id, func(ctx context.Context) error {
+			_, err := b.deps.DB.ExecContext(ctx, `DELETE FROM sessions_sample_receipts WHERE session_id=?`, id)
+			return err
+		}) {
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()

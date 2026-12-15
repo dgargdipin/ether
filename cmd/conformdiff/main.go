@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -190,9 +192,10 @@ func run(args []string) error {
 	default:
 		return fmt.Errorf("unknown command %q", cmd)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errNoExecution) {
 		return err
 	}
+	runErr := err
 	ignorePatterns := append([]string(nil), p.IgnorePaths()...)
 	if *ignore != "" {
 		ignorePatterns = append(ignorePatterns, *ignore)
@@ -205,6 +208,9 @@ func run(args []string) error {
 		report = filterReport(report, re)
 	}
 	emit(os.Stdout, report, *format, *summary, *values)
+	if runErr != nil {
+		return runErr
+	}
 	if n := report.Blocking(); n > 0 {
 		return fmt.Errorf("report contains %d errors or blocking differences", n)
 	}
@@ -255,6 +261,105 @@ func corpus(p pmsconform.Protocol, profile, only string) []pmsconform.Request {
 	return out
 }
 
+var errNoExecution = errors.New("no requests were run")
+
+type probeJob struct {
+	req      pmsconform.Request
+	json     bool
+	filename string
+}
+
+type profilePlan struct {
+	profile string
+	jobs    []probeJob
+}
+
+// planRun checks names across the full profile before a partial run can
+// overwrite a fixture belonging to a request outside the filter.
+func planRun(p pmsconform.Protocol, sel, only string, report *pmsconform.Report) ([]profilePlan, error) {
+	var plan []profilePlan
+	formats := p.Formats()
+	seenProfiles := map[string]bool{}
+	for _, profile := range profiles(p, sel) {
+		if seenProfiles[profile] {
+			continue
+		}
+		seenProfiles[profile] = true
+		jobs := profilePlan{profile: profile}
+		names := map[string]probeJob{}
+		for _, req := range p.Corpus(profile) {
+			selected := strings.Contains(req.Path, only)
+			for _, jsonMode := range formats {
+				if req.FixtureOnly {
+					if selected {
+						report.Skipped = append(report.Skipped, pmsconform.SkippedRequest{
+							Client: profile, Format: formatName(jsonMode), Endpoint: req.Path,
+							Reason: "saved response only",
+						})
+					}
+				}
+				name := p.FixtureName(profile, req, jsonMode)
+				job := probeJob{req, jsonMode, name}
+				key := strings.ToLower(name)
+				if prev, exists := names[key]; exists &&
+					((!prev.req.FixtureOnly && strings.Contains(prev.req.Path, only)) || (!req.FixtureOnly && selected)) {
+					return nil, fmt.Errorf("requests %s %s and %s %s share fixture %q for %s",
+						prev.req.Method, prev.req.Path, req.Method, req.Path, name, profile)
+				}
+				names[key] = job
+				if selected && !req.FixtureOnly {
+					jobs.jobs = append(jobs.jobs, job)
+				}
+			}
+		}
+		if len(jobs.jobs) > 0 {
+			plan = append(plan, jobs)
+		}
+	}
+	if len(plan) == 0 {
+		return nil, fmt.Errorf("%w for client %q and filter %q", errNoExecution, sel, only)
+	}
+	return plan, nil
+}
+
+type probeResult struct {
+	report  pmsconform.Report
+	trimmed bool
+}
+
+// runJobs preserves plan order in the results, including for serial flows
+// whose requests use identifiers learned from earlier responses.
+func runJobs(jobs []probeJob, concurrency int, run func(probeJob) probeResult) []probeResult {
+	results := make([]probeResult, len(jobs))
+	queue := make(chan int)
+	var workers sync.WaitGroup
+	for i := 0; i < min(concurrency, len(jobs)); i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for index := range queue {
+				results[index] = run(jobs[index])
+			}
+		}()
+	}
+	for i := range jobs {
+		queue <- i
+	}
+	close(queue)
+	workers.Wait()
+	return results
+}
+
+func jobError(profile string, job probeJob, err error) probeResult {
+	d := pmsconform.Difference{
+		Client: profile, Format: formatName(job.json), Endpoint: job.req.Path,
+		Path:      profile + " " + job.req.Method + " " + job.req.Path,
+		RequestID: job.filename, Kind: pmsconform.KindRequestError, Reference: string(pmsconform.Redact([]byte(err.Error()))), Blocking: true,
+	}
+	fmt.Fprintf(os.Stderr, "ERROR %s %s: %v\n", d.Format, d.Path, d.Reference)
+	return probeResult{report: pmsconform.Report{Differences: []pmsconform.Difference{d}}}
+}
+
 func record(p pmsconform.Protocol, variables map[string]string, base, token, out, sel, only string, timeout time.Duration, concurrency int) (pmsconform.Report, error) {
 	if _, ok := p.(pmsconform.ResponseObserver); ok {
 		concurrency = 1
@@ -263,12 +368,13 @@ func record(p pmsconform.Protocol, variables map[string]string, base, token, out
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
 	defer cancel()
 	report := pmsconform.Report{}
-	var mu sync.Mutex
-	for _, profile := range profiles(p, sel) {
-		requests := corpus(p, profile, only)
-		if len(requests) == 0 {
-			return report, fmt.Errorf("no requests match client %q and filter %q", profile, only)
-		}
+	plan, err := planRun(p, sel, only, &report)
+	if err != nil {
+		return report, err
+	}
+	var attempted, saved, trimmed []recordedRequest
+	for _, entry := range plan {
+		profile := entry.profile
 		// A partial recording reuses the saved IDs so the new fixtures
 		// describe the same items as the rest of the set. Captured Jellyfin
 		// clients still discover, because each request is bound to the
@@ -289,57 +395,38 @@ func record(p pmsconform.Protocol, variables map[string]string, base, token, out
 		for k, v := range variables {
 			ids.Values[k] = v
 		}
-		type job struct {
-			req  pmsconform.Request
-			json bool
-		}
-		jobs := make(chan job)
-		var wg sync.WaitGroup
-		var fixtureMu sync.Mutex
-		for i := 0; i < concurrency; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := range jobs {
-					resp, e := p.Fetch(ctx, client, base, token, j.req, profile, ids.Values, j.json)
-					filename := p.FixtureName(profile, j.req, j.json)
-					if e != nil {
-						mu.Lock()
-						report.Differences = append(report.Differences, errorDifference(profile, j.req, e))
-						fmt.Fprintf(os.Stderr, "ERROR %s %s: %v\n", profile, j.req.Path, e)
-						mu.Unlock()
-						continue
-					}
-					if observer, ok := p.(pmsconform.ResponseObserver); ok {
-						observer.Observe(j.req, resp, ids.Values)
-					}
-					fixtureMu.Lock()
-					n, e := pmsconform.SaveFixtureTrimmed(filepath.Join(out, profile), filename, scrubSecrets(p.Redact(resp), ids.Values, token))
-					fixtureMu.Unlock()
-					mu.Lock()
-					if e != nil {
-						report.Differences = append(report.Differences, errorDifference(profile, j.req, e))
-						fmt.Fprintf(os.Stderr, "ERROR saving %s %s: %v\n", profile, j.req.Path, e)
-					} else if n > 0 {
-						report.Discovery = append(report.Discovery, fmt.Sprintf("%s %s trimmed to first 50 entries", profile, j.req.Path))
-					}
-					mu.Unlock()
-				}
-			}()
-		}
-		for _, req := range requests {
-			if req.FixtureOnly {
-				continue
+		results := runJobs(entry.jobs, concurrency, func(j probeJob) probeResult {
+			resp, err := p.Fetch(ctx, client, base, token, j.req, profile, ids.Values, j.json)
+			if err != nil {
+				return jobError(profile, j, err)
 			}
-			for _, jm := range p.Formats() {
-				jobs <- job{req, jm}
+			if observer, ok := p.(pmsconform.ResponseObserver); ok {
+				observer.Observe(j.req, resp, ids.Values)
+			}
+			trimmed, err := pmsconform.SaveFixtureTrimmed(filepath.Join(out, profile), j.filename, scrubSecrets(p.Redact(resp), ids.Values, token))
+			if err != nil {
+				return jobError(profile, j, fmt.Errorf("save fixture: %w", err))
+			}
+			return probeResult{trimmed: trimmed > 0}
+		})
+		for i, result := range results {
+			report = mergeReports(report, result.report)
+			job := entry.jobs[i]
+			key := recordedRequest{profile, formatName(job.json), job.req.Method, job.req.Path, job.filename}
+			attempted = append(attempted, key)
+			if len(result.report.Differences) == 0 {
+				saved = append(saved, key)
+			}
+			if result.trimmed {
+				trimmed = append(trimmed, key)
 			}
 		}
-		close(jobs)
-		wg.Wait()
 	}
-	if e := writeManifest(out, report, only); e != nil {
+	if e := writeManifest(out, report, attempted, saved, trimmed); e != nil {
 		return report, e
+	}
+	for _, key := range trimmed {
+		report.Discovery = append(report.Discovery, fmt.Sprintf("%s %s %s saved with the first %d entries in each list", key.Client, key.Format, key.Endpoint, pmsconform.FixtureListLimit))
 	}
 	return report, nil
 }
@@ -355,23 +442,15 @@ func compare(p pmsconform.Protocol, variables map[string]string, dir, base, toke
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
 	defer cancel()
 	out := pmsconform.Report{}
-	for _, profile := range profiles(p, sel) {
-		requests := corpus(p, profile, only)
-		if len(requests) == 0 {
-			return out, fmt.Errorf("no requests match client %q and filter %q", profile, only)
-		}
-		for _, req := range requests {
-			found := false
-			for _, endpoint := range out.Endpoints {
-				if endpoint == req.Path {
-					found = true
-					break
-				}
-			}
-			if !found {
-				out.Endpoints = append(out.Endpoints, req.Path)
-			}
-		}
+	requestOnlyProfiles, _ := p.(interface{ RequestOnly(string) bool })
+	plan, err := planRun(p, sel, only, &out)
+	if err != nil {
+		return out, err
+	}
+	out.Discovery = append(out.Discovery, fmt.Sprintf("Listing comparisons use up to %d entries per list", pmsconform.FixtureListLimit))
+	for _, entry := range plan {
+		profile := entry.profile
+		requestOnly := requestOnlyProfiles != nil && requestOnlyProfiles.RequestOnly(profile)
 		refIDs, e := loadDiscovery(dir, profile)
 		if e != nil {
 			refIDs = pmsconform.DiscoveredIDs{Values: map[string]string{}, Warnings: []string{"reference discovery unavailable; fallback IDs may be used"}}
@@ -386,61 +465,36 @@ func compare(p pmsconform.Protocol, variables map[string]string, dir, base, toke
 		for _, w := range targetIDs.Warnings {
 			out.Discovery = append(out.Discovery, profile+" target: "+w)
 		}
-		type job struct {
-			req  pmsconform.Request
-			json bool
-		}
-		type result struct{ report pmsconform.Report }
-		jobs := make(chan job)
-		results := make(chan result)
-		var wg sync.WaitGroup
-		for i := 0; i < concurrency; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := range jobs {
-					name := p.FixtureName(profile, j.req, j.json)
-					a, e := pmsconform.LoadFixture(filepath.Join(dir, profile, name+".json"))
-					if e != nil {
-						d := errorDifference(profile, j.req, fmt.Errorf("load fixture: %w", e))
-						d.Format = formatName(j.json)
-						fmt.Fprintf(os.Stderr, "ERROR %s: %v\n", d.Path, d.Reference)
-						results <- result{pmsconform.Report{Differences: []pmsconform.Difference{d}}}
-						continue
-					}
-					b, e := p.Fetch(ctx, client, base, token, j.req, profile, targetIDs.Values, j.json)
-					if e != nil {
-						d := errorDifference(profile, j.req, e)
-						d.Format = formatName(j.json)
-						fmt.Fprintf(os.Stderr, "ERROR %s: %v\n", d.Path, d.Reference)
-						results <- result{pmsconform.Report{Differences: []pmsconform.Difference{d}}}
-						continue
-					}
-					if observer, ok := p.(pmsconform.ResponseObserver); ok {
-						observer.Observe(j.req, b, targetIDs.Values)
-					}
-					r := compareRedacted(p, j.req, a, b, targetIDs.Values, token).WithRequest(profile, formatName(j.json), j.req.Path)
-					applyNotApplicable(&r, j.req.Path, notApplicable)
-					results <- result{r}
-				}
-			}()
-		}
-		go func() {
-			for _, req := range requests {
-				if req.FixtureOnly {
-					continue
-				}
-				for _, jm := range p.Formats() {
-					jobs <- job{req, jm}
-				}
+		results := runJobs(entry.jobs, concurrency, func(j probeJob) probeResult {
+			a, err := pmsconform.LoadFixture(filepath.Join(dir, profile, j.filename+".json"))
+			statusOnly := requestOnly && j.req.ExpectedStatus > 0 && errors.Is(err, os.ErrNotExist)
+			if err != nil && !statusOnly {
+				return jobError(profile, j, fmt.Errorf("load fixture: %w", err))
 			}
-			close(jobs)
-			wg.Wait()
-			close(results)
-		}()
-		for r := range results {
-			out.Differences = append(out.Differences, r.report.Differences...)
-			out.ReferenceDefects = append(out.ReferenceDefects, r.report.ReferenceDefects...)
+			b, err := p.Fetch(ctx, client, base, token, j.req, profile, targetIDs.Values, j.json)
+			if err != nil {
+				return jobError(profile, j, err)
+			}
+			if observer, ok := p.(pmsconform.ResponseObserver); ok {
+				observer.Observe(j.req, b, targetIDs.Values)
+			}
+			var result probeResult
+			if statusOnly {
+				if b.Status != j.req.ExpectedStatus {
+					result = jobError(profile, j, fmt.Errorf("expected status %d, got %d", j.req.ExpectedStatus, b.Status))
+				}
+			} else {
+				result.report = compareRedacted(p, j.req, a, b, targetIDs.Values, token).WithRequest(profile, formatName(j.json), j.req.Path)
+				for i, line := range result.report.Discovery {
+					result.report.Discovery[i] = profile + " " + formatName(j.json) + " " + line
+				}
+				applyNotApplicable(&result.report, j.req.Path, notApplicable)
+			}
+			result.report.Endpoints = []string{j.req.Path}
+			return result
+		})
+		for _, result := range results {
+			out = mergeReports(out, result.report)
 		}
 	}
 	return out, nil
@@ -510,6 +564,15 @@ func compareRedacted(p pmsconform.Protocol, request pmsconform.Request, referenc
 	if playlist {
 		clean.Body = target.Body
 	}
+	// Apply the fixture writer's sample to both bodies. The response's
+	// count fields and headers still describe the original listing.
+	sampled := reference.Sampled
+	if body, trimmed := pmsconform.TrimBody(reference.Body); trimmed {
+		reference.Body, sampled = body, true
+	}
+	if body, trimmed := pmsconform.TrimBody(clean.Body); trimmed {
+		clean.Body, sampled = body, true
+	}
 	var report pmsconform.Report
 	if contextual, ok := p.(pmsconform.RequestComparer); ok {
 		report = contextual.CompareRequest(request, reference, clean)
@@ -525,6 +588,9 @@ func compareRedacted(p pmsconform.Protocol, request pmsconform.Request, referenc
 		if json.Unmarshal(redacted.Body, &report) != nil {
 			return pmsconform.Report{Differences: []pmsconform.Difference{{Path: "$report", Kind: pmsconform.KindRequestError, Blocking: true}}}
 		}
+	}
+	if sampled {
+		report.Discovery = append(report.Discovery, fmt.Sprintf("%s compared using the first %d entries in each list", request.Path, pmsconform.FixtureListLimit))
 	}
 	return report
 }
@@ -555,13 +621,20 @@ func withRunDevice(align *pmsconform.DiscoveredIDs, variables map[string]string)
 	values["device_id"] = deviceID
 	return &pmsconform.DiscoveredIDs{Values: values}
 }
-func errorDifference(profile string, req pmsconform.Request, e error) pmsconform.Difference {
-	return pmsconform.Difference{Client: profile, Endpoint: req.Path, Path: profile + " " + req.Method + " " + req.Path, Kind: pmsconform.KindRequestError, Reference: string(pmsconform.Redact([]byte(e.Error()))), Blocking: true}
-}
 func mergeReports(a, b pmsconform.Report) pmsconform.Report {
 	a.Differences = append(a.Differences, b.Differences...)
 	a.Discovery = append(a.Discovery, b.Discovery...)
 	a.ReferenceDefects = append(a.ReferenceDefects, b.ReferenceDefects...)
+	for _, endpoint := range b.Endpoints {
+		if !slices.Contains(a.Endpoints, endpoint) {
+			a.Endpoints = append(a.Endpoints, endpoint)
+		}
+	}
+	for _, skipped := range b.Skipped {
+		if !slices.Contains(a.Skipped, skipped) {
+			a.Skipped = append(a.Skipped, skipped)
+		}
+	}
 	return a
 }
 func emit(w io.Writer, r pmsconform.Report, format string, summary, values bool) {
@@ -572,7 +645,8 @@ func emit(w io.Writer, r pmsconform.Report, format string, summary, values bool)
 				Discovery        []string                     `json:"discovery,omitempty"`
 				ReferenceDefects []pmsconform.ReferenceDefect `json:"reference_defects,omitempty"`
 				Endpoints        []pmsconform.EndpointSummary `json:"endpoints"`
-			}{r.Discovery, r.ReferenceDefects, pmsconform.Summarize(r)}
+				Skipped          []pmsconform.SkippedRequest  `json:"skipped,omitempty"`
+			}{r.Discovery, r.ReferenceDefects, pmsconform.Summarize(r), r.Skipped}
 		}
 		b, _ := json.MarshalIndent(v, "", "  ")
 		fmt.Fprintln(w, string(b))
@@ -584,37 +658,94 @@ func emit(w io.Writer, r pmsconform.Report, format string, summary, values bool)
 	}
 	pmsconform.WriteText(w, r, values)
 }
-func writeManifest(dir string, r pmsconform.Report, only string) error {
+
+type recordedRequest struct {
+	Client    string `json:"client"`
+	Format    string `json:"format"`
+	Method    string `json:"method"`
+	Endpoint  string `json:"endpoint"`
+	RequestID string `json:"requestId"`
+}
+
+func writeManifest(dir string, r pmsconform.Report, attempted, saved, trimmed []recordedRequest) error {
 	if e := os.MkdirAll(dir, 0755); e != nil {
 		return e
 	}
-	trimmed, discovery := []string{}, []string{}
-	seenDiscovery := map[string]bool{}
-	if only != "" {
-		// Keep what the previous recording noted about the other requests.
-		var old struct {
-			Trimmed   []string `json:"trimmedResponses"`
-			Discovery []string `json:"discoveryWarnings"`
+	path := filepath.Join(dir, "manifest.json")
+	data := map[string]json.RawMessage{}
+	if raw, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(raw, &data); err != nil {
+			return err
 		}
-		if b, e := os.ReadFile(filepath.Join(dir, "manifest.json")); e == nil && json.Unmarshal(b, &old) == nil {
-			for _, line := range old.Trimmed {
-				if !strings.Contains(line, only) {
-					trimmed = append(trimmed, line)
-				}
-			}
-			for _, line := range old.Discovery {
-				if !seenDiscovery[line] {
-					seenDiscovery[line] = true
-					discovery = append(discovery, line)
-				}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if data == nil {
+		data = map[string]json.RawMessage{}
+	}
+	var old struct {
+		Trimmed   []json.RawMessage       `json:"trimmedResponses"`
+		Discovery []string                `json:"discoveryWarnings"`
+		Errors    []pmsconform.Difference `json:"requestErrors"`
+	}
+	for name, target := range map[string]any{
+		"trimmedResponses": &old.Trimmed, "discoveryWarnings": &old.Discovery, "requestErrors": &old.Errors,
+	} {
+		if raw, ok := data[name]; ok {
+			if err := json.Unmarshal(raw, target); err != nil {
+				return fmt.Errorf("read manifest %s: %w", name, err)
 			}
 		}
 	}
+
+	notices := make([]json.RawMessage, 0, len(old.Trimmed)+len(trimmed))
+	for _, raw := range old.Trimmed {
+		var key recordedRequest
+		var legacy string
+		switch {
+		case json.Unmarshal(raw, &key) == nil && key.RequestID != "":
+			if slices.Contains(saved, key) {
+				continue
+			}
+		case json.Unmarshal(raw, &legacy) == nil:
+			// Old notices lack method and format. A recording attempts
+			// every format of the selected path.
+			if slices.ContainsFunc(saved, func(job recordedRequest) bool {
+				return legacy == fmt.Sprintf("%s %s trimmed to first 50 entries", job.Client, job.Endpoint)
+			}) {
+				continue
+			}
+		}
+		notices = append(notices, raw)
+	}
+	for _, key := range trimmed {
+		raw, err := json.Marshal(key)
+		if err != nil {
+			return err
+		}
+		notices = append(notices, raw)
+	}
+
+	var failures []pmsconform.Difference
+	for _, failure := range old.Errors {
+		if slices.ContainsFunc(attempted, func(job recordedRequest) bool {
+			if job.Client != failure.Client || job.Endpoint != failure.Endpoint {
+				return false
+			}
+			if failure.RequestID != "" {
+				return failure.Format == job.Format && failure.RequestID == job.RequestID
+			}
+			return (failure.Format == "" || failure.Format == job.Format) &&
+				failure.Path == job.Client+" "+job.Method+" "+job.Endpoint
+		}) {
+			continue
+		}
+		failures = append(failures, failure)
+	}
+	failures = append(failures, r.Differences...)
+	discovery := old.Discovery
 	for _, line := range r.Discovery {
-		if strings.Contains(line, "trimmed to first 50") {
-			trimmed = append(trimmed, line)
-		} else if !seenDiscovery[line] {
-			seenDiscovery[line] = true
+		if !slices.Contains(discovery, line) {
 			discovery = append(discovery, line)
 		}
 	}
@@ -638,20 +769,18 @@ func writeManifest(dir string, r pmsconform.Report, only string) error {
 			}
 		}
 	}
-	data := map[string]any{}
-	if b, e := os.ReadFile(filepath.Join(dir, "manifest.json")); e == nil {
-		_ = json.Unmarshal(b, &data)
-	}
-	if data == nil {
-		data = map[string]any{}
-	}
 	if _, ok := data["fixturePolicy"]; !ok {
-		data["fixturePolicy"] = "Response listings are trimmed to the first 50 entries per repeated container child."
+		data["fixturePolicy"], _ = json.Marshal(fmt.Sprintf("Response listings are trimmed to the first %d entries per repeated container child.", pmsconform.FixtureListLimit))
 	}
-	data["trimmedResponses"] = trimmed
-	data["fixtureCounts"] = counts
-	data["discoveryWarnings"] = discovery
-	data["requestErrors"] = r.Differences
+	for name, value := range map[string]any{
+		"trimmedResponses": notices, "fixtureCounts": counts, "discoveryWarnings": discovery, "requestErrors": failures,
+	} {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		data[name] = raw
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -659,7 +788,7 @@ func writeManifest(dir string, r pmsconform.Report, only string) error {
 	if e := enc.Encode(data); e != nil {
 		return e
 	}
-	return os.WriteFile(filepath.Join(dir, "manifest.json"), buf.Bytes(), 0644)
+	return os.WriteFile(path, buf.Bytes(), 0644)
 }
 func saveDiscovery(dir, profile string, ids pmsconform.DiscoveredIDs) error {
 	if e := os.MkdirAll(filepath.Join(dir, profile), 0755); e != nil {

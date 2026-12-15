@@ -109,9 +109,7 @@ export function SignInLockouts() {
   return (
     <SettingsSection
       title={t("Sign-in lockouts")}
-      description={t(
-        "Devices and accounts temporarily blocked after repeated failed sign-in attempts.",
-      )}
+
       footer={footer}
     >
       {error != null ? (

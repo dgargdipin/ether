@@ -320,12 +320,13 @@ func ParseLanguages(title string) []string {
 		if audioJunkTokens[lower] {
 			return
 		}
+		canonical := canonicalPrimary(lower)
 		var code string
 		switch {
 		case displayLanguageAliases[lower] != "":
 			code = displayLanguageAliases[lower]
-		case len(lower) == 3 && iso6392to1[lower] != "":
-			code = iso6392to1[lower]
+		case len(lower) == 3 && len(canonical) == 2:
+			code = canonical
 		case lower == "pob":
 			code = "pt-BR"
 		case len(rawTok) == 2 && rawTok == strings.ToUpper(rawTok) && validTwoLetterTokens[lower]:

@@ -55,8 +55,8 @@ func (s *State) PatchItemPlayback(ctx context.Context, user int64, key core.Rati
 	if patch.LastPlayedAt != nil && patch.LastPlayedAt.Before(at) {
 		at = *patch.LastPlayedAt
 	}
-	return s.updateAt(ctx, user, []core.RatingKey{key}, at, func(cur *row, now time.Time) (bool, bool, []Event) {
-		if s.staleOfflineProgress(cur, now, user, key) {
+	return s.updateWatchAt(ctx, user, []core.RatingKey{key}, at, func(cur *row, now time.Time) (bool, bool, []Event) {
+		if staleOfflineProgress(cur, now) {
 			cur.skipSave = true
 			return false, false, nil
 		}
@@ -69,18 +69,23 @@ func (s *State) PatchItemPlayback(ctx context.Context, user int64, key core.Rati
 		if count != nil {
 			cur.ws.ViewCount = *count
 		}
-		if watched {
-			cur.ws.ViewCount = max(1, cur.ws.ViewCount)
+		switch {
+		case watched:
+			applyWatchTransition(cur, completeWatch, 0, max(1, cur.ws.ViewCount))
+		case position != nil:
+			applyWatchTransition(cur, beginWatch, *position, 0)
+		case count != nil && *count == 0:
+			resume := cur.ws.ViewOffset
+			applyWatchTransition(cur, unwatch, 0, 0)
+			cur.ws.ViewOffset = resume // A count-only patch leaves the position alone.
+		case count != nil:
+			cur.counted = cur.ws.ViewCount > 0
 		}
 		if position != nil {
-			cur.ws.ViewOffset = *position
 			cur.ws.Duration = dur
 		}
 		if patch.LastPlayedAt != nil || patch.Position != nil || watched {
 			cur.ws.LastViewedAt = now
-		}
-		if position != nil || count != nil {
-			cur.counted = watched || (position == nil && cur.ws.ViewCount > 0)
 		}
 		cur.watchAt = now
 		if now.After(cur.ws.UpdatedAt) {
@@ -98,7 +103,6 @@ func (s *State) PatchItemPlayback(ctx context.Context, user int64, key core.Rati
 	})
 }
 
-func (s *State) staleOfflineProgress(cur *row, at time.Time, user int64, key core.RatingKey) bool {
-	return !at.After(cur.ws.LastViewedAt) || !at.After(cur.watchAt) ||
-		(s.pending != nil && !at.After(s.pending.latestAt(progressKey{user, key})))
+func staleOfflineProgress(cur *row, at time.Time) bool {
+	return !at.After(cur.ws.LastViewedAt) || !at.After(cur.watchAt)
 }

@@ -3,6 +3,9 @@ package sysload
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,9 +16,11 @@ import (
 )
 
 // readGPUs reports every GPU this platform can describe: NVIDIA through
-// nvidia-smi (Linux and Windows), Apple GPUs through ioreg, and AMD on
-// Linux through sysfs. Other adapters (Intel, AMD on Windows) have no
-// unprivileged utilisation counter, so they are left out.
+// nvidia-smi (Linux and Windows), Apple GPUs through ioreg, AMD on Linux
+// through sysfs, and Intel on Linux through the i915 perf PMU when the
+// kernel lets this process open it (see readIntelPMU). Other adapters
+// (Intel elsewhere, AMD on Windows) have no unprivileged utilisation
+// counter, so they are left out.
 func readGPUs(ctx context.Context) ([]GPU, error) {
 	var gpus []GPU
 	if smi, err := exec.LookPath("nvidia-smi"); err == nil {
@@ -34,6 +39,7 @@ func readGPUs(ctx context.Context) ([]GPU, error) {
 		}
 	case "linux":
 		gpus = append(gpus, readAMDSysfs("/sys/class/drm")...)
+		gpus = append(gpus, readIntelPMU(ctx, "/sys/bus/event_source/devices", intelWindow)...)
 	}
 	return gpus, nil
 }
@@ -42,24 +48,34 @@ func readGPUs(ctx context.Context) ([]GPU, error) {
 // in MiB and unsupported fields read "[N/A]".
 func parseNvidiaSMI(out []byte) []GPU {
 	var gpus []GPU
-	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
-		f := strings.Split(line, ",")
-		if len(f) < 6 {
+	reader := csv.NewReader(bytes.NewReader(out))
+	reader.TrimLeadingSpace = true
+	reader.FieldsPerRecord = 6
+	for {
+		f, err := reader.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
 			continue
 		}
 		for i := range f {
 			f[i] = strings.TrimSpace(f[i])
 		}
 		g := GPU{Name: f[0], Util: pct(f[1]), Encoder: pct(f[2]), Decoder: pct(f[3])}
-		if v, err := strconv.ParseFloat(f[4], 64); err == nil {
-			g.MemUsed = uint64(v) << 20
-		}
-		if v, err := strconv.ParseFloat(f[5], 64); err == nil {
-			g.MemTotal = uint64(v) << 20
-		}
+		g.MemUsed = mibBytes(f[4])
+		g.MemTotal = mibBytes(f[5])
 		gpus = append(gpus, g)
 	}
 	return gpus
+}
+
+func mibBytes(s string) uint64 {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || !finite(v) || v < 0 || v >= 1<<44 {
+		return 0
+	}
+	return uint64(v) << 20
 }
 
 var (
@@ -127,6 +143,17 @@ func pct(s string) *float64 {
 	if err != nil {
 		return nil
 	}
-	v = clampPct(v)
-	return &v
+	return availablePct(&v)
+}
+
+func availablePct(v *float64) *float64 {
+	if v == nil || !finite(*v) {
+		return nil
+	}
+	value := clampPct(*v)
+	return &value
+}
+
+func finite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }

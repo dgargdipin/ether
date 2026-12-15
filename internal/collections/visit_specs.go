@@ -30,6 +30,14 @@ func init() {
 // visitOwnedSpecs reads browse candidates in indexed display order.
 func (s *Service) visitCollectionSpecs(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, sharedOnly bool, visit func(*specRow) (bool, error)) (bool, error) {
 
+	order, err := s.tabOrder(ctx)
+	if err != nil {
+		return false, err
+	}
+	if order.Mode != core.CollectionOrderExisting {
+		return s.visitOrderedTabSpecs(ctx, order, user, typ, query, batchSize, after, sharedOnly, visit)
+	}
+
 	var userID int64
 	if user != nil && !sharedOnly {
 		userID = user.ID

@@ -3,12 +3,13 @@ package plex
 import (
 	"context"
 	"encoding/base64"
-	"math"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/go-chi/chi/v5"
 )
@@ -85,10 +86,10 @@ func discoveryArtworkURL(key frontend.RatingKey, kind, version, lang string) str
 type DiscoveryFeatures = frontend.DiscoveryFeatures
 
 func (s *Server) discoveryHubs(ctx context.Context, pr *Request, limit int) []hubSpec {
-	return s.discoveryHubsFor(ctx, pr, limit, false)
+	return s.discoveryHubsFor(ctx, pr, limit, false, s.visibilityCtx(ctx))
 }
 
-func (s *Server) discoveryHubsFor(ctx context.Context, pr *Request, limit int, section bool) []hubSpec {
+func (s *Server) discoveryHubsFor(ctx context.Context, pr *Request, limit int, section bool, vis frontend.Visibility) []hubSpec {
 	d := s.discovery()
 	if d == nil || pr.User == nil {
 		return nil
@@ -96,7 +97,7 @@ func (s *Server) discoveryHubsFor(ctx context.Context, pr *Request, limit int, s
 	var out []hubSpec
 	add := func(purpose frontend.RowPurpose, load func(context.Context, *frontend.User, int) ([]frontend.Hub, error)) {
 		var hubs []frontend.Hub
-		selector := s.exp().NewDiscoverySelection(frontend.DiscoverySelectionOptions{Visibility: s.visibility(), Unrestricted: func(u *frontend.User) bool { return !s.viewerRestricted(u) }})
+		selector := s.exp().NewDiscoverySelection(frontend.DiscoverySelectionOptions{Visibility: vis, Unrestricted: func(u *frontend.User) bool { return !s.viewerRestricted(u) }})
 		rows := selector.Load(ctx, pr.User, limit, func(ctx context.Context, fetch int) []frontend.DiscoveryCandidate {
 			hubs, _ = load(ctx, pr.User, fetch)
 			candidates := make([]frontend.DiscoveryCandidate, len(hubs))
@@ -143,7 +144,7 @@ func (s *Server) discoveryRemoveContinue(ctx context.Context, pr *Request, key f
 	if e != nil {
 		return e
 	}
-	if !s.visibleTitle(ctx, pr.User, t) {
+	if !s.visibleOrWatchlistTitle(ctx, pr, t) {
 		return frontend.ErrNotFound
 	}
 	return s.discovery().Personal.RemoveContinue(ctx, pr.User.ID, key)
@@ -151,7 +152,7 @@ func (s *Server) discoveryRemoveContinue(ctx context.Context, pr *Request, key f
 
 func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, show *frontend.Title, m *model.Metadata, allowTranslation bool) {
 	d := s.discovery()
-	if d == nil || t == nil || pr.User == nil || !s.titleAllowed(pr.User, t) {
+	if d == nil || t == nil || pr.User == nil || !s.titleAllowed(ctx, pr.User, t) {
 		return
 	}
 	selected := d.SelectArtwork(ctx, pr.User, t, pr.Language)
@@ -162,12 +163,21 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 		m.Tagline = localized.Tagline
 	}
 	if d.OverviewTranslate != nil && pr.Language != "" {
-		if summary, tagline, ok := d.OverviewTranslate(ctx, t, pr.Language, allowTranslation); ok {
-			if summary != "" {
-				m.Summary = summary
-			}
-			if tagline != "" {
-				m.Tagline = tagline
+		description := t
+		if localized != nil {
+			description = localized
+		}
+		lang := frontend.NormalizeLanguage(pr.Language)
+		summaryLocalized := lang != "" && lang == frontend.NormalizeLanguage(description.SummaryLanguage)
+		taglineLocalized := lang != "" && lang == frontend.NormalizeLanguage(description.TaglineLanguage)
+		if (!summaryLocalized && t.Summary != "") || (!taglineLocalized && t.Tagline != "") {
+			if summary, tagline, ok := d.OverviewTranslate(ctx, t, pr.Language, allowTranslation); ok {
+				if summary != "" && !summaryLocalized {
+					m.Summary = summary
+				}
+				if tagline != "" && !taglineLocalized {
+					m.Tagline = tagline
+				}
 			}
 		}
 	}
@@ -194,7 +204,7 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 			}
 		}
 	}
-	if (t.Type == frontend.TypeEpisode || t.Type == frontend.TypeSeason) && !selected.Enabled && d.Overlays != nil && d.Overlays.CustomPostersEnabled() {
+	if (t.Type == frontend.TypeEpisode || t.Type == frontend.TypeSeason) && d.Overlays != nil && d.Overlays.CustomPostersEnabled() {
 		showKey := t.ShowKey
 		if showKey == 0 {
 			showKey = t.Key.Parent()
@@ -202,7 +212,7 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 				showKey = showKey.Parent()
 			}
 		}
-		if showKey.Kind() == frontend.KindShow && (show == nil || s.titleAllowed(pr.User, show)) {
+		if showKey.Kind() == frontend.KindShow && (show == nil || s.titleAllowed(ctx, pr.User, show)) {
 			target := show
 			if target == nil {
 				target = &frontend.Title{Key: showKey, Type: frontend.TypeShow}
@@ -256,51 +266,6 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 			m.Image = append(m.Image, model.Image{Alt: m.Title, Type: "clearLogo", URL: discoveryArtworkURL(t.Key, "logo", selected.LogoVersion, pr.Language)})
 		}
 	}
-	if d.Ratings != nil && (t.Type == frontend.TypeMovie || t.Type == frontend.TypeShow) {
-		bs, e := d.Ratings.Cached(ctx, t)
-		cfg, ce := d.Ratings.Settings(ctx)
-		if e == nil && ce == nil && cfg.Enabled {
-			d.Ratings.Queue(*t)
-			if cfg.Audience != "" && cfg.Audience != "none" && cfg.Missing == "tmdb" {
-				m.AudienceRating, m.AudienceRatingImage = 0, ""
-				if t.VoteCount > 0 && t.Rating > 0 && t.Rating <= 10 {
-					m.AudienceRating, m.AudienceRatingImage = math.Round(t.Rating*10)/10, "themoviedb://image.rating"
-				}
-			}
-			if cfg.Audience == "none" || (cfg.Audience != "" && cfg.Missing == "none") {
-				m.AudienceRating, m.AudienceRatingImage = 0, ""
-			}
-			if cfg.Critic != "" && cfg.Critic != "none" && cfg.Missing == "tmdb" {
-				m.Rating, m.RatingImage = 0, ""
-				if t.VoteCount > 0 && t.Rating > 0 && t.Rating <= 10 {
-					m.Rating, m.RatingImage = math.Round(t.Rating*10)/10, "themoviedb://image.rating"
-				}
-			}
-			if cfg.Critic == "none" || (cfg.Critic != "" && cfg.Missing == "none") {
-				m.Rating, m.RatingImage = 0, ""
-			}
-			for _, b := range bs {
-				if b.Source == cfg.Critic && b.Image != "" {
-					m.Rating = b.Value
-					m.RatingImage = b.Image
-				}
-				if b.Source == cfg.Audience && b.Image != "" {
-					m.AudienceRating = b.Value
-					m.AudienceRatingImage = b.Image
-				}
-			}
-		}
-		if e == nil && ce == nil && cfg.Enabled && (len(bs) > 0 || cfg.Audience == "none" || cfg.Missing != "") && len(m.Rating_) > 0 {
-			m.Rating_ = nil
-			if m.RatingImage != "" {
-				m.Rating_ = append(m.Rating_, model.RatingTag{Type: "critic", Image: m.RatingImage, Value: m.Rating})
-			}
-			if m.AudienceRatingImage != "" {
-				m.Rating_ = append(m.Rating_, model.RatingTag{Type: "audience", Image: m.AudienceRatingImage, Value: m.AudienceRating})
-			}
-		}
-
-	}
 	if d.LLM != nil && d.Watchlist != nil && (t.Type == frontend.TypeSeason || t.Type == frontend.TypeEpisode) {
 		if d.Watchlist.RecapsEnabled(ctx) {
 			entry := d.CachedRecap(pr.User, t, s.state(), s.now())
@@ -321,6 +286,120 @@ func (s *Server) handleDiscoveryPoster(w http.ResponseWriter, r *http.Request) {
 	s.serveDiscoveryPoster(w, r, k, q.Get("kind"), q.Get("lang"))
 }
 
+// watchlistAllowedTitle reports whether t is on pr.User's watchlist and allowed
+// by viewer policy. Watchlist shelves already exempt saved titles from
+// availability gating on Home, so their posters, detail pages, children, and
+// playback queues must remain reachable under the same viewer policy.
+func (s *Server) watchlistAllowedTitle(ctx context.Context, pr *Request, t *frontend.Title) bool {
+	key := watchlistTitleKey(t)
+	if key == 0 || pr == nil || pr.User == nil || pr.User.ID <= 0 {
+		return false
+	}
+	d := s.discovery()
+	if d == nil || d.Watchlist == nil || !s.watchlistPlaybackPolicy(ctx, pr.User, t) {
+		return false
+	}
+	ok, err := reqmemo.Do(ctx, fmt.Sprintf("plex:watchlist:%d:%s", pr.User.ID, key.String()), func() (bool, error) {
+		return d.Watchlist.Contains(ctx, pr.User.ID, key)
+	})
+	return err == nil && ok
+}
+
+func watchlistTitleKey(t *frontend.Title) frontend.RatingKey {
+	if t == nil || t.Adult {
+		return 0
+	}
+	switch t.Key.Kind() {
+	case frontend.KindMovie, frontend.KindShow:
+		return t.Key
+	case frontend.KindSeason, frontend.KindEpisode:
+		return titleShow(t)
+	default:
+		return 0
+	}
+}
+
+func (s *Server) watchlistPlaybackPolicy(ctx context.Context, viewer *frontend.User, t *frontend.Title) bool {
+	if (t.Type == frontend.TypeSeason || t.Type == frontend.TypeEpisode) && t.ShowKey == 0 {
+		copy := *t
+		copy.ShowKey = titleShow(t)
+		t = &copy
+	}
+	return s.playableTitle(ctx, viewer, t)
+}
+
+func (s *Server) visibleOrWatchlistTitle(ctx context.Context, pr *Request, t *frontend.Title) bool {
+	return pr != nil && (s.visibleTitle(ctx, pr.User, t) || s.admittedTitle(t) && s.watchlistAllowedTitle(ctx, pr, t))
+}
+
+func (s *Server) visibleOrWatchlistTitles(ctx context.Context, pr *Request, titles []frontend.Title) ([]frontend.Title, bool) {
+	visible := s.visibleTitles(ctx, pr.User, titles)
+	if len(visible) == len(titles) {
+		return visible, false
+	}
+	return s.addWatchlistTitles(ctx, pr, titles, visible)
+}
+
+// addWatchlistTitles keeps input order and does one membership read for the
+// distinct saved movies and shows in this batch.
+func (s *Server) addWatchlistTitles(ctx context.Context, pr *Request, titles, visible []frontend.Title) ([]frontend.Title, bool) {
+	d := s.discovery()
+	if d == nil || d.Watchlist == nil || pr.User == nil || pr.User.ID <= 0 {
+		return visible, false
+	}
+	seen := make(map[frontend.RatingKey]bool, len(visible))
+	for _, t := range visible {
+		seen[t.Key] = true
+	}
+	var keys []frontend.RatingKey
+	for i := range titles {
+		t := &titles[i]
+		if key := watchlistTitleKey(t); key != 0 && !seen[t.Key] && s.admittedTitle(t) {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return visible, false
+	}
+	members, err := d.Watchlist.ContainsMany(ctx, pr.User.ID, dedupeKeys(keys))
+	if err != nil || len(members) == 0 {
+		return visible, false
+	}
+	ctx = s.withRatingBatch(s.withSeriesRows(ctx, pr.User, titles), pr.User, titles)
+	out := make([]frontend.Title, 0, len(titles))
+	usedWatchlist := false
+	for i := range titles {
+		t := &titles[i]
+		if seen[t.Key] {
+			out = append(out, *t)
+		} else if members[watchlistTitleKey(t)] && s.admittedTitle(t) && s.watchlistPlaybackPolicy(ctx, pr.User, t) {
+			out = append(out, *t)
+			usedWatchlist = true
+		}
+	}
+	return out, usedWatchlist
+}
+
+func (s *Server) watchlistFutureTitle(ctx context.Context, pr *Request, key frontend.RatingKey) *frontend.Title {
+	d := s.discovery()
+	if d == nil || d.Watchlist == nil || pr == nil || pr.User == nil || pr.User.ID <= 0 {
+		return nil
+	}
+	source, ok := s.catalog().(frontend.StoredTitleLookup)
+	if !ok || key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindShow {
+		return nil
+	}
+	t, err := source.StoredTitle(ctx, key)
+	if err == nil && t != nil && t.Key == key && s.futurePlaybackTitle(t) && s.watchlistAllowedTitle(ctx, pr, t) {
+		return t
+	}
+	return nil
+}
+
+func (s *Server) watchlistArtworkAllowed(ctx context.Context, pr *Request, t *frontend.Title) bool {
+	return (s.admittedTitle(t) || s.futurePlaybackTitle(t)) && s.watchlistAllowedTitle(ctx, pr, t)
+}
+
 // serveDiscoveryPoster also serves Plex's photo transcode wrapper. Keep the
 // authenticated outer request: credentials inside an artwork URL grant nothing.
 func (s *Server) serveDiscoveryPoster(w http.ResponseWriter, r *http.Request, k frontend.RatingKey, kind, lang string) {
@@ -333,7 +412,7 @@ func (s *Server) serveDiscoveryPoster(w http.ResponseWriter, r *http.Request, k 
 	r = r.WithContext(ctx)
 	pr := FromContext(ctx)
 	t, e := s.artworkTitle(ctx, k)
-	if e != nil || pr.User == nil || !s.visibleTitle(ctx, pr.User, t) {
+	if e != nil || pr.User == nil || (!s.visibleTitle(ctx, pr.User, t) && !s.watchlistArtworkAllowed(ctx, pr, t)) {
 		writeHTTPError(w, 404)
 		return
 	}
@@ -346,6 +425,14 @@ func (s *Server) serveDiscoveryPoster(w http.ResponseWriter, r *http.Request, k 
 		return
 	}
 	width, height := photoDimensions(r)
+	if kind == "poster" && t.Type != frontend.TypeEpisode {
+		if width > 0 || height > 0 {
+			// The photo transform owns the final fit. Give it the catalogue
+			// source instead of a JPEG already scaled to the render bucket.
+			ctx = kitimages.WithRasterFit(ctx)
+		}
+		r = r.WithContext(context.WithValue(ctx, posterPhotoKey{}, discoveryPosterPhoto))
+	}
 	var data []byte
 	var ct string
 	if kind == "backdrop" && (width > 1280 || width == 0 && height > 0) {

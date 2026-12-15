@@ -107,7 +107,7 @@ func TestPicturePreparationFailureAndReuse(t *testing.T) {
 		_, err := cmd.Stdout.Write(b)
 		return err
 	}
-	s := &Session{m: &Manager{runner: fr, ffmpeg: "ffmpeg"}, sessionInput: sessionInput{contract: c}, log: testLogger(t)}
+	s := &Session{m: (&Manager{runner: fr}).setTestState(hardwareState{ffmpeg: "ffmpeg"}), sessionInput: sessionInput{contract: c}, log: testLogger(t)}
 	for i := 0; i < 2; i++ {
 		if err := s.PrepareSwap(t.Context(), "http://127.0.0.1/replacement", repl, 168*time.Second); err == nil {
 			t.Fatal("accepted incomplete picture preparation")
@@ -142,7 +142,7 @@ func TestInputChangeSupersedesInFlightPicturePreparation(t *testing.T) {
 		_, err := cmd.Stdout.Write(make([]byte, 320*180*8))
 		return err
 	}
-	s := &Session{m: &Manager{runner: fr, ffmpeg: "ffmpeg"}, sessionInput: sessionInput{contract: contract, input: "original"}, log: testLogger(t)}
+	s := &Session{m: (&Manager{runner: fr}).setTestState(hardwareState{ffmpeg: "ffmpeg"}), sessionInput: sessionInput{contract: contract, input: "original"}, log: testLogger(t)}
 	done := make(chan error, 1)
 	go func() { done <- s.SwapInput(t.Context(), "replacement", repl, 0) }()
 	<-entered

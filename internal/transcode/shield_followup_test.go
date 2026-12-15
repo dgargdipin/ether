@@ -67,7 +67,7 @@ func TestIntegrationShieldHDRTextSegments(t *testing.T) {
 	}
 	for _, tone := range []bool{false, true} {
 		t.Run(fmt.Sprint(tone), func(t *testing.T) {
-			if tone && !e.m.feat.filters["zscale"] {
+			if tone && !e.m.hardware().feat.filters["zscale"] {
 				t.Skip("local FFmpeg lacks zscale; tone-map encoder graph covered by TestShieldTroySubtitleEncoderPaths")
 			}
 			d := core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioCopy: false, AudioCodec: "aac", AudioStream: 1, SubtitleStream: 2}

@@ -22,7 +22,7 @@ afterEach(async () => {
 });
 
 async function openPrerolls(seed = true) {
-  const app = renderApp("/playback/prerolls", { prerolls: seed });
+  const app = renderApp("/playback/prerolls/list", { prerolls: seed });
   if (seed) await screen.findByText("Halloween sting", {}, WAIT);
   return app;
 }
@@ -93,6 +93,7 @@ describe("pre-rolls console", () => {
   it("explains which pre-roll would play and why the others don't", async () => {
     const { fake } = await openPrerolls();
     const horror = fake.catalog.find((t) => t.type === "movie" && t.genres?.includes("Horror"))!;
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const card = screen.getByRole("region", { name: "What would play?" });
     fireEvent.click(within(card).getByRole("button", { name: "Viewer" }));
     fireEvent.click(await screen.findByRole("option", { name: "Sam Rivera" }));
@@ -128,8 +129,8 @@ describe("pre-rolls console", () => {
 
   it("starts empty, requires a name, and reports a failed upload in plain words", async () => {
     const { fake } = await openPrerolls(false);
-    const empty = await screen.findByText("No pre-rolls yet", {}, WAIT);
-    fireEvent.click(within(empty.parentElement!).getByRole("button", { name: "Add pre-roll" }));
+    await screen.findByText("No pre-rolls yet", {}, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "Add pre-roll" }));
     const dialog = await screen.findByRole("dialog", {}, WAIT);
     const save = () =>
       fireEvent.click(within(dialog).getAllByRole("button", { name: "Add pre-roll" }).at(-1)!);

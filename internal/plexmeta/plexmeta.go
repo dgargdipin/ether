@@ -10,15 +10,20 @@ import (
 	"sync"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/store"
+	"strconv"
 )
 
 func init() {
 	store.Register("plexmeta", 1, `CREATE TABLE plexmeta_titles(rating_key INTEGER PRIMARY KEY,guid TEXT NOT NULL,payload TEXT NOT NULL,fetched_at INTEGER NOT NULL);`)
 	store.Register("plexmeta", 2, `ALTER TABLE plexmeta_titles ADD COLUMN rating_level INTEGER NOT NULL DEFAULT 0;`)
+	backfill := func(d store.Dialect) string {
+		return `UPDATE plexmeta_titles SET rating_level=` + strconv.Itoa(unknownOverlayRank) + ` WHERE rating_level=0 AND TRIM(` + store.JSONText(d, "payload", "contentRating") + `) <> '';`
+	}
+	store.Register("plexmeta", 3, backfill(store.SQLite))
+	store.RegisterDialect("plexmeta", 3, store.Postgres, backfill(store.Postgres))
 	store.RegisterAfter("plexmeta_retention", "plexmeta")
 	store.Register("plexmeta_retention", 1, `CREATE INDEX plexmeta_titles_fetched ON plexmeta_titles(fetched_at) WHERE fetched_at>0;`)
 }
@@ -205,11 +210,15 @@ func (s *Service) Cached(ctx context.Context, k core.RatingKey) (Cached, bool) {
 	if err := s.db.QueryRowContext(ctx, `SELECT guid,payload,fetched_at FROM plexmeta_titles WHERE rating_key=?`, int64(k)).Scan(&guid, &raw, &at); err != nil {
 		return Cached{}, false
 	}
-	var o Overlay
-	if raw != "" {
-		_ = json.Unmarshal([]byte(raw), &o)
+	return decodeCached(raw, guid, at)
+}
+
+func decodeCached(raw, guid string, at int64) (Cached, bool) {
+	var o *Overlay
+	if err := json.Unmarshal([]byte(raw), &o); err != nil || o == nil {
+		return Cached{}, false
 	}
-	return Cached{Overlay: o, GUID: guid, FetchedAt: time.Unix(at, 0)}, true
+	return Cached{Overlay: *o, GUID: guid, FetchedAt: time.Unix(at, 0)}, true
 }
 
 // CachedMany batch-loads overlays by rating key only.
@@ -262,11 +271,9 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 			if err := rows.Scan(&rk, &guid, &raw, &at); err != nil {
 				continue
 			}
-			var o Overlay
-			if raw != "" {
-				_ = json.Unmarshal([]byte(raw), &o)
+			if cached, ok := decodeCached(raw, guid, at); ok {
+				out[core.RatingKey(rk)] = cached
 			}
-			out[core.RatingKey(rk)] = Cached{Overlay: o, GUID: guid, FetchedAt: time.Unix(at, 0)}
 		}
 		_ = rows.Close()
 	}
@@ -278,7 +285,7 @@ func (s *Service) store(ctx context.Context, k core.RatingKey, guid string, o Ov
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO plexmeta_titles(rating_key,guid,payload,fetched_at,rating_level) VALUES(?,?,?,?,?) ON CONFLICT(rating_key) DO UPDATE SET guid=excluded.guid,payload=excluded.payload,fetched_at=excluded.fetched_at,rating_level=excluded.rating_level`, int64(k), guid, string(raw), now.Unix(), int(contentrating.EnforceLevelOf(o.ContentRating)))
+	_, err = s.db.ExecContext(ctx, `INSERT INTO plexmeta_titles(rating_key,guid,payload,fetched_at,rating_level) VALUES(?,?,?,?,?) ON CONFLICT(rating_key) DO UPDATE SET guid=excluded.guid,payload=excluded.payload,fetched_at=excluded.fetched_at,rating_level=excluded.rating_level`, int64(k), guid, string(raw), now.Unix(), overlayRatingRank(o.ContentRating))
 	return err
 }
 

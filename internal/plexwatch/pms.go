@@ -26,7 +26,7 @@ import (
 // The owner adds servers and maps each PMS account to one Ether viewer.
 // Nothing is guessed from names. Reads are incremental: PMS watch history
 // after a stored cursor, and Ether's watch rows after a stored
-// (updated_at, rating_key) cursor on the state_watch_updated index. No
+// commit sequence on the state_watch_pms_export index. No
 // request path lists a whole PMS library or Ether's catalogue.
 //
 // Echo safety rests on plexwatch_pms_sent, one row per server, viewer and
@@ -279,6 +279,8 @@ var (
 	ErrPMSLimit = errors.New("plexwatch: limit reached")
 	// ErrPMSNeedsToken means sending to Plex for this account needs its own token.
 	ErrPMSNeedsToken = errors.New("plexwatch: sending to Plex for this person needs their token for this server")
+	// ErrPMSAddressNeedsToken means a move requires the owner to enter a token.
+	ErrPMSAddressNeedsToken = errors.New("plexwatch: re-enter the Plex token when changing the server address")
 	// ErrPMSInvalid means the request is malformed.
 	ErrPMSInvalid = errors.New("plexwatch: invalid server settings")
 )
@@ -381,8 +383,8 @@ func (s *Servers) Add(ctx context.Context, name, baseURL, token string) (PMSServ
 }
 
 // Update renames a server, moves it to a new address or replaces its token.
-// An empty token keeps the stored one. The address must still answer as the
-// same server, so cursors and matches stay valid.
+// An empty token keeps the stored one only at the same address. The address
+// must still answer as the same server, so cursors and matches stay valid.
 func (s *Servers) Update(ctx context.Context, id int64, name, baseURL, token string) (PMSServer, error) {
 	row, err := s.loadServer(ctx, id)
 	if err != nil {
@@ -401,6 +403,9 @@ func (s *Servers) Update(ctx context.Context, id int64, name, baseURL, token str
 	}
 	sealed := ""
 	if token == "" {
+		if u.String() != row.baseURL {
+			return PMSServer{}, ErrPMSAddressNeedsToken
+		}
 		if token, err = s.open(row.token, row.machineID); err != nil {
 			return PMSServer{}, err
 		}
@@ -876,26 +881,28 @@ func (s *Servers) MapAccount(ctx context.Context, id, accountID int64, in PMSMap
 			return PMSServer{}, err
 		}
 	}
-	// A direction switched on starts at now. Ether rows are read from now on;
+	// A direction switched on starts at the current export sequence;
 	// PMS history is read from a few minutes back to absorb clock skew.
 	gainSend := in.Direction&pmsSend != 0 && cur.direction&pmsSend == 0
 	gainRecv := in.Direction&pmsReceive != 0 && cur.direction&pmsReceive == 0
 	keepSend := in.Direction&pmsSend != 0
 	keepRecv := in.Direction&pmsReceive != 0
 	_, err = tx.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET account_name=?,owner=?,token=?,direction=?,interval_min=?,
+		out_seq=CASE WHEN ?<>0 THEN (SELECT seq FROM plexwatch_pms_export_clock WHERE id=1) ELSE out_seq END,
 		out_cursor=CASE WHEN ?<>0 THEN ? ELSE out_cursor END,
 		out_key=CASE WHEN ?<>0 THEN 0 ELSE out_key END,
 		out_baseline=CASE WHEN ?<>0 THEN ? ELSE out_baseline END,
 		in_cursor=CASE WHEN ?<>0 THEN ? ELSE in_cursor END,
 		in_skip=CASE WHEN ?<>0 THEN 0 ELSE in_skip END,
+		in_boundary=CASE WHEN ?<>0 THEN '' ELSE in_boundary END,
 		in_backfill=CASE WHEN ?=0 THEN 0 ELSE in_backfill END,
 		out_backfill=CASE WHEN ?=0 THEN 0 ELSE out_backfill END,
 		next_run=CASE WHEN ?<>0 THEN ? ELSE next_run END,
 		problem=CASE WHEN ?=0 THEN '' ELSE problem END
 		WHERE server_id=? AND account_id=?`,
 		acct.Name, store.BoolInt(owner), sealed, in.Direction, in.Interval,
-		gainSend, nowNS, gainSend, gainSend, nowNS,
-		gainRecv, now.Add(-5*time.Minute).Unix(), gainRecv,
+		gainSend, gainSend, nowNS, gainSend, gainSend, nowNS,
+		gainRecv, now.Add(-5*time.Minute).Unix(), gainRecv, gainRecv,
 		keepRecv, keepSend,
 		gainSend || gainRecv, nowNS, in.Direction,
 		id, accountID)

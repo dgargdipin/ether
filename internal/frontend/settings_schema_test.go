@@ -28,6 +28,10 @@ func TestSettingsSchemasValidate(t *testing.T) {
 		"jellyfin unknown":     {jf, Settings{"bogus": true}, false},
 		"jellyfin bool type":   {jf, Settings{"discovery": "yes"}, false},
 		"emby no quickconnect": {MediaBrowserSchema(false), Settings{"quickConnect": true}, false},
+		"jellyfin look":        {jf, Settings{"webTheme": "mochi", "customCss": ".card{border-radius:0}"}, true},
+		"jellyfin css type":    {jf, Settings{"customCss": 3.0}, false},
+		"jellyfin css max":     {jf, Settings{"customCss": strings.Repeat("a", 65537)}, false},
+		"emby no look":         {MediaBrowserSchema(false), Settings{"webTheme": "mochi"}, false},
 		"silo":                 {NamedServerSchema(), Settings{"port": 8090.0, "discovery": false}, true},
 		"silo picker rejected": {NamedServerSchema(), Settings{"publicViewerPicker": true}, false},
 		"dlna viewer":          {DLNASchema(), Settings{"viewerId": 3.0}, true},
@@ -66,7 +70,7 @@ func TestSettingsSchemaJSON(t *testing.T) {
 	if err := json.Unmarshal(out, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if !decoded.SettingsSchema.SignInHelp || len(decoded.SettingsSchema.Sections) != 1 {
+	if !decoded.SettingsSchema.SignInHelp || len(decoded.SettingsSchema.Sections) != 2 {
 		t.Fatalf("schema did not round trip: %s", out)
 	}
 }

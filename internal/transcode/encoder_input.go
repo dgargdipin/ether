@@ -3,6 +3,7 @@ package transcode
 import (
 	"encoding/hex"
 	"errors"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -62,6 +63,10 @@ type scopedCommandError struct {
 func (e scopedCommandError) Error() string    { return e.message }
 func (e scopedCommandError) Unwrap() error    { return e.cause }
 func (e scopedCommandError) GoString() string { return e.message }
+func (s runSpec) redactedEncoderArgs(args []string) string {
+	return strings.Join(redactedRTXArgs(args), " ")
+}
+
 func redactScopedCommandError(err error, spec runSpec) error {
 	if err == nil || len(spec.InputScopeHeaders) == 0 {
 		return err

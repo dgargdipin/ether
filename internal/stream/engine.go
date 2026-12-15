@@ -36,6 +36,7 @@ import (
 	disccache "github.com/braedonsaunders/ether/internal/disc/cache"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/ramcache"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -45,6 +46,7 @@ const DefaultBackoffHold = 45 * time.Second
 
 // Options tune the engine. Zero values take the defaults noted.
 type Options struct {
+	MemoryCache *ramcache.Cache
 	// WantLayout skips background discovery for releases that cannot save layouts.
 	WantLayout func(releaseID string) bool
 	OnLayout   func(releaseID string, l vault.Layout)
@@ -73,7 +75,7 @@ type Options struct {
 	// HealthSamples is how many articles Check STATs (default 12, from
 	// config Resolver.HealthSamples).
 	HealthSamples int
-	// HealthParallel caps concurrent STATs of one Check (default 16).
+	// HealthParallel caps concurrent BODY probes and fallback STAT workers of one Check (default 16).
 	HealthParallel int
 	// OpenParallel caps concurrent header fetches while opening (default 16).
 	OpenParallel int
@@ -228,15 +230,17 @@ type Engine struct {
 	ctx    context.Context // cancelled by Close; parent of every fetch
 	cancel context.CancelFunc
 
-	mu          sync.Mutex
-	healthMu    sync.RWMutex
-	healthTrace HealthTrace
-	releases    map[string]*list.Element // digest -> *release
-	relLRU      *list.List
-	flights     map[flightKey]*flight
-	persisting  map[persistKey]*persisting
-	wg          sync.WaitGroup // fetch goroutines
-	closed      bool
+	mu           sync.Mutex
+	healthMu     sync.RWMutex
+	healthTrace  HealthTrace
+	releases     map[string]*list.Element // digest -> *release
+	relLRU       *list.List
+	flights      map[flightKey]*flight
+	persisting   map[persistKey]*persisting
+	cacheWriters map[string]int
+	clearingDisk map[string]chan struct{}
+	wg           sync.WaitGroup // fetch goroutines
+	closed       bool
 
 	fetches, fetchedBytes, hotHits, cacheHits, missing, coalesced, active atomic.Int64
 
@@ -280,6 +284,28 @@ type HealthTrace struct {
 	// says which probe decided it.
 	FailFast   bool   `json:"failFast"`
 	FailReason string `json:"failReason,omitempty"`
+	// How the STAT sample ran (usenet StatStream): its wall time, the most
+	// connections a pass used, the deepest pipeline, straggler ids re-sent
+	// on an idle connection (and how many of those the re-send answered
+	// first), the longest a straggler had waited on its provider, and how
+	// many providers were asked last as past their learned retention.
+	StatWall         time.Duration `json:"statWall,omitempty"`
+	StatConns        int           `json:"statConns,omitempty"`
+	StatDepth        int           `json:"statDepth,omitempty"`
+	StatResent       int           `json:"statResent,omitempty"`
+	StatResentWon    int           `json:"statResentWon,omitempty"`
+	StatResentWait   time.Duration `json:"statResentWait,omitempty"`
+	RetentionDemoted int           `json:"retentionDemoted,omitempty"`
+	// A staged check (usenet.stagedHealth) answers after its first stage
+	// and checks the rest of the same sample in the background: Stage1 and
+	// Stage1Samples cover what Play waited for, Stage2Samples what was
+	// left for the background. Quick
+	// marks a re-check of a release whose trust expired after a full pass.
+	Stage1        time.Duration `json:"stage1,omitempty"`
+	Stage1Samples int           `json:"stage1Samples,omitempty"`
+	Stage2Samples int           `json:"stage2Samples,omitempty"`
+	Background    bool          `json:"background,omitempty"`
+	Quick         bool          `json:"quick,omitempty"`
 }
 
 // HealthTimings returns timing for the most recent Check call.
@@ -318,8 +344,11 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		relLRU:        list.New(),
 		flights:       map[flightKey]*flight{},
 		persisting:    map[persistKey]*persisting{},
+		cacheWriters:  map[string]int{},
+		clearingDisk:  map[string]chan struct{}{},
 		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}
+	e.hot.extended = opts.MemoryCache
 	e.playAhead.Store(int64(max(opts.PlaybackReadAhead, 0)))
 	e.UpdateArticlePrefix(opts.ArticlePrefix)
 	e.playMaxSpans = playMaxSpans
@@ -410,7 +439,7 @@ func (e *Engine) Open(ctx context.Context, releaseID string, nzbData []byte) (co
 	if err := e.ctx.Err(); err != nil {
 		return nil, ErrClosed
 	}
-	rel, err := e.acquire(nzbData)
+	rel, err := e.acquire(nzbData, releaseID)
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +455,7 @@ func (e *Engine) OpenForProbe(ctx context.Context, releaseID string, data []byte
 	if err := e.ctx.Err(); err != nil {
 		return nil, ErrClosed
 	}
-	rel, err := e.acquire(data)
+	rel, err := e.acquire(data, releaseID)
 	if err != nil {
 		return nil, err
 	}
@@ -558,10 +587,14 @@ func (e *Engine) openArchiveVolumesSource(rel *release, p *plan, releaseID strin
 // Prefetch warms [offset, offset+length) of the main video into the
 // segment cache at background priority.
 func (e *Engine) Prefetch(ctx context.Context, releaseID string, nzbData []byte, offset, length int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx = core.WithInterruptiblePrefetch(ctx)
 	if err := e.ctx.Err(); err != nil {
 		return ErrClosed
 	}
-	rel, err := e.acquire(nzbData)
+	rel, err := e.acquire(nzbData, releaseID)
 	if err != nil {
 		return err
 	}
@@ -575,10 +608,10 @@ func (e *Engine) Prefetch(ctx context.Context, releaseID string, nzbData []byte,
 
 // acquire returns the release state for an NZB (parsing it once) and takes
 // a reference that release must drop.
-func (e *Engine) acquire(nzbData []byte) (*release, error) {
+func (e *Engine) acquire(nzbData []byte, aliases ...string) (*release, error) {
 	sum := sha256.Sum256(nzbData)
 	digest := hex.EncodeToString(sum[:12])
-	if rel := e.cachedRelease(digest); rel != nil {
+	if rel := e.cachedRelease(digest, aliases...); rel != nil {
 		return rel, nil
 	}
 
@@ -586,11 +619,11 @@ func (e *Engine) acquire(nzbData []byte) (*release, error) {
 	if err != nil {
 		return nil, err
 	}
-	return e.retainRelease(newRelease(e, digest, doc)), nil
+	return e.retainRelease(newRelease(e, digest, doc), aliases...), nil
 }
 
-func (e *Engine) cachedRelease(digest string) *release {
-	e.mu.Lock()
+func (e *Engine) cachedRelease(digest string, aliases ...string) *release {
+	e.lockForCacheOpen(aliases)
 	defer e.mu.Unlock()
 	el := e.releases[digest]
 	if el == nil {
@@ -598,22 +631,25 @@ func (e *Engine) cachedRelease(digest string) *release {
 	}
 	r := el.Value.(*release)
 	r.refs++
+	e.linkReleaseLocked(r, aliases)
 	e.relLRU.MoveToFront(el)
 	return r
 }
 
-func (e *Engine) retainRelease(rel *release) *release {
+func (e *Engine) retainRelease(rel *release, aliases ...string) *release {
 	digest := rel.digest
 
-	e.mu.Lock()
+	e.lockForCacheOpen(aliases)
 	defer e.mu.Unlock()
 	if el, ok := e.releases[digest]; ok { // lost a race; use the winner
 		other := el.Value.(*release)
 		other.refs++
+		e.linkReleaseLocked(other, aliases)
 		e.relLRU.MoveToFront(el)
 		return other
 	}
 	rel.refs = 1
+	e.linkReleaseLocked(rel, aliases)
 	e.releases[digest] = e.relLRU.PushFront(rel)
 	e.trimReleasesLocked()
 	return rel

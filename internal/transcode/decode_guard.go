@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,11 +24,21 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 			spec.SoftwareDecode = true
 		}
 	}
-	if spec.Start <= 0 || spec.Decision.VideoCopy {
+	if spec.Decision.VideoCopy {
 		return
 	}
 	v := spec.Info.Video()
-	if v == nil || (NormalizeCodec(v.Codec) != "hevc" && v.Codec != "h264") {
+	if v == nil {
+		return
+	}
+	// On a keyframe-aligned TS tune, FFmpeg's VAAPI path parses the
+	// headers and skips bad SEI before submitting pictures. The strict
+	// SPS check used for client copy is more conservative. Let VAAPI
+	// start here and retain the decode watchdog for real picture errors.
+	if spec.LiveInput && v.MalformedHEVC && !spec.vaapiLiveOpening() {
+		spec.SoftwareDecode = true
+	}
+	if spec.Start <= 0 || (NormalizeCodec(v.Codec) != "hevc" && v.Codec != "h264") {
 		return
 	}
 	// A VAAPI restart inside a transport-stream GOP hands VCN frames with
@@ -42,6 +53,11 @@ func (m *Manager) guardDecode(spec *runSpec, release string) {
 	case "mpegts", "m2ts", "ts", "mpeg", "hevc", "h264", "hls":
 		spec.SoftwareDecode = true
 	}
+}
+
+func (s runSpec) vaapiLiveOpening() bool {
+	return s.LiveInput && s.Accel.Name == AccelVAAPI && s.Start == 0 &&
+		(s.LiveKeyframeInput || s.LiveKeyframeOpening && s.Info.Container == "mpegts")
 }
 
 func (m *Manager) recordDecodeFallback(log *slog.Logger, spec runSpec, session, release, reason, line string) {
@@ -87,7 +103,7 @@ func corruptHardwareDecodeLine(line string) bool {
 	if strings.Contains(l, "could not find ref with poc") ||
 		strings.Contains(l, "error constructing the frame rps") ||
 		strings.Contains(l, "first slice in a frame missing") ||
-		strings.Contains(l, "skipping invalid undecodable nalu") ||
+		undecodableSliceNALU(l) ||
 		strings.Contains(l, "hardware accelerator failed") {
 		return true
 	}
@@ -100,14 +116,28 @@ func corruptHardwareDecodeLine(line string) bool {
 		strings.Contains(l, "failed to upload decode") || strings.Contains(l, "failed to upload slices"))
 }
 
+// HEVC types 32 and up are parameter sets and SEI, not picture data.
+// Software decoders log the same skip for them on live channels.
+func undecodableSliceNALU(l string) bool {
+	_, rest, ok := strings.Cut(l, "skipping invalid undecodable nalu:")
+	if !ok {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(rest))
+	return err != nil || n < 32
+}
+
 // The watcher calls this once for the current run or its handoff predecessor.
 // A predecessor still needs to be stopped, but finish only retries the current run.
 func (s *Session) fallbackDecodeLocked(r *run, reason, line string) bool {
 	if s.closed || r.finished || r.stopped || r.decodeFallback != "" || (s.cur != r && s.handoff != r) {
 		return false
 	}
-	s.softwareDecode = true
 	r.decodeFallback = reason
+	if !s.measuredArchive && s.m.tryAlternateDecode(s.hardware(), &s.gpuFailover, r.spec, s.id) {
+		return true
+	}
+	s.softwareDecode = true
 	s.m.recordDecodeFallback(s.log, r.spec, s.id, r.releaseID, reason, line)
 	return true
 }
@@ -115,6 +145,24 @@ func (s *Session) fallbackDecodeLocked(r *run, reason, line string) bool {
 func hasHardwareDecode(args []string) bool {
 	i := slices.Index(args, "-hwaccel")
 	return i >= 0 && i+1 < len(args) && args[i+1] != "none"
+}
+
+// An owned relay can splice a lower-resolution encode with a new init.
+// Scale software-decoded UHD frames early, before upload and encode, to
+// reduce downstream work. Full-resolution HEVC decode itself still costs CPU.
+func boundLiveSoftwareDecode(spec *runSpec, args []string) bool {
+	v := spec.Info.Video()
+	if v == nil || NormalizeCodec(v.Codec) != "hevc" || (v.Height < 2160 && v.Width < 3840) ||
+		!spec.Decision.EncodesVideo(spec.Info) || hasHardwareDecode(args) {
+		return false
+	}
+	spec.SoftwareDecode = true
+	if spec.Decision.MaxHeight > 0 && spec.Decision.MaxHeight <= 720 {
+		return false
+	}
+	spec.Decision.MaxHeight = 720
+	spec.Decision.BitrateKbps = min(spec.Decision.BitrateKbps, bitrateCeiling(720, spec.Decision.VideoCodec))
+	return true
 }
 
 // Locally readable files have no network producer to starve. For network
@@ -131,6 +179,28 @@ func trackDecodeInput(input string, lease core.EncoderInputLease) decodeInput {
 	}
 	stat, err := os.Stat(input)
 	return decodeInput{local: err == nil && stat.Mode().IsRegular()}
+}
+
+// consumedInput tracks completed source writes only: a text-burn preload
+// counts as alive while the encoder keeps reading, never on a held write.
+type consumedInput struct {
+	lease interface{ EncoderInputWroteSince(time.Time) bool }
+}
+
+func trackConsumedInput(input string, lease core.EncoderInputLease) consumedInput {
+	if !isNetworkURL(input) {
+		return consumedInput{}
+	}
+	wrote, _ := lease.(interface{ EncoderInputWroteSince(time.Time) bool })
+	return consumedInput{lease: wrote}
+}
+
+func (in consumedInput) flowing(now, started time.Time, timeout time.Duration) bool {
+	since := now.Add(-timeout / 2)
+	if started.After(since) {
+		since = started
+	}
+	return in.lease != nil && in.lease.EncoderInputWroteSince(since)
 }
 
 func (in decodeInput) flowing(now time.Time, timeout time.Duration) bool {
@@ -191,6 +261,7 @@ func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeC
 				if !flowing && reader.started.Load() {
 					continue
 				}
+				coolDownHardwareProcess(proc)
 				_ = reader.CloseWithError(errors.New("transcode: HTTP encoder stalled"))
 				proc.Stop()
 				reason := ""

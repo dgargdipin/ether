@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 )
@@ -64,7 +65,7 @@ func (p *SubtitleProbe) take(id string) *subtitleProbeSession {
 	return s
 }
 func (p *SubtitleProbe) Handler() http.Handler {
-	mux := http.NewServeMux()
+	mux := &route.Mux{}
 	mux.HandleFunc("POST /subtitles/search", p.search)
 	mux.HandleFunc("POST /subtitles/{session}/pick", p.pick)
 	mux.HandleFunc("DELETE /subtitles/{session}", func(w http.ResponseWriter, r *http.Request) {

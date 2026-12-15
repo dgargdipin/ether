@@ -1,27 +1,28 @@
 package remuxdb
 
 import (
-	"path"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Match finds the probed file a torrent release stands for. When the torrent
-// holds several probed files (a disc structure, extras, a pack probed per
-// episode), the file index or file name has to single one out; without that
-// there is no match rather than a guess. fileIdx is zero-based, as in Stremio
-// and in Ether's release targets.
+// Match finds the unique probed file a torrent release stands for. fileIdx
+// is zero-based, as in Stremio and in Ether's release targets.
 func Match(versions []Version, infoHash string, fileIdx *int, filePath string) (Version, bool) {
-	hash := strings.ToLower(strings.TrimSpace(infoHash))
-	if hash == "" {
+	return matchSelectedFile(versions, core.SelectedReleaseFile{
+		InfoHash:  strings.ToLower(strings.TrimSpace(infoHash)),
+		FileIndex: fileIdx,
+		Path:      core.NormalizeReleaseFilePath(filePath),
+	})
+}
+
+func matchSelectedFile(versions []Version, file core.SelectedReleaseFile) (Version, bool) {
+	if file.InfoHash == "" {
 		return Version{}, false
-	}
-	base := strings.ToLower(path.Base(strings.ReplaceAll(filePath, "\\", "/")))
-	if filePath == "" {
-		base = ""
 	}
 	found := -1
 	for i, v := range versions {
-		if !holds(v, hash, fileIdx, base) {
+		if !holds(v, file) {
 			continue
 		}
 		if found >= 0 {
@@ -35,18 +36,17 @@ func Match(versions []Version, infoHash string, fileIdx *int, filePath string) (
 	return versions[found], true
 }
 
-func holds(v Version, hash string, fileIdx *int, base string) bool {
+func holds(v Version, file core.SelectedReleaseFile) bool {
 	for _, s := range v.Sources {
-		if s.Kind != "torrent" || strings.ToLower(s.TorrentInfoHash) != hash {
+		if s.Kind != "torrent" || !strings.EqualFold(strings.TrimSpace(s.TorrentInfoHash), file.InfoHash) {
 			continue
 		}
-		if fileIdx != nil && (s.TorrentFileIdx == nil || *s.TorrentFileIdx != *fileIdx) {
+		if file.FileIndex != nil && (s.TorrentFileIdx == nil || *s.TorrentFileIdx != *file.FileIndex) {
 			continue
 		}
-		if base != "" && strings.ToLower(path.Base(strings.ReplaceAll(s.Filename, "\\", "/"))) != base {
-			continue
+		if file.MatchesPath(core.NormalizeReleaseFilePath(s.Filename), file.FileIndex != nil) {
+			return true
 		}
-		return true
 	}
 	return false
 }

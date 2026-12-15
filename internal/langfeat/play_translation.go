@@ -2,8 +2,6 @@ package langfeat
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -14,35 +12,38 @@ func (s *Service) TranslateForPlay(ctx context.Context, title *core.Title, lang,
 	if !s.gates().TextReady || s.o.Translate == nil || revision == "" {
 		return core.StreamInfo{}, core.ErrNotAvailable
 	}
-	label := TranslatedSubtitleLabel
-	if style == "sdh" {
-		label += " (SDH)"
-		revision += "/sdh"
+	request := newSubtitleRequest(translateSubtitle, title.Key, revision, lang, style)
+	if request.Language == "" {
+		return core.StreamInfo{}, core.ErrNotAvailable
 	}
-	sum := sha256.Sum256([]byte(revision))
-	// A negative file ID keeps automatic AI cache entries out of the provider
-	// ID namespace. cacheID additionally includes the playable title and language.
-	id := int64(binary.BigEndian.Uint64(sum[:8]) | (1 << 63))
-	if st, ok := s.o.Subtitles.GeneratedText(title, lang, label, id); ok {
+	label := TranslatedSubtitleLabel
+	if request.Style == "sdh" {
+		label += " (SDH)"
+	}
+	from, text, err := source(ctx)
+	if err != nil {
+		return core.StreamInfo{}, err
+	}
+	request, err = request.withTextRevision(request.Revision, from, text)
+	if err != nil {
+		return core.StreamInfo{}, err
+	}
+	if st, ok := s.o.Subtitles.GeneratedText(title, request.Language, label, request.fileID()); ok {
 		return st, nil
 	}
 	if err := s.takeTranslationSlot(ctx); err != nil {
 		return core.StreamInfo{}, err
 	}
 	defer s.releaseTranslationSlot()
-	if st, ok := s.o.Subtitles.GeneratedText(title, lang, label, id); ok {
+	if st, ok := s.o.Subtitles.GeneratedText(title, request.Language, label, request.fileID()); ok {
 		return st, nil
 	}
-	from, text, err := source(ctx)
-	if err != nil {
-		return core.StreamInfo{}, err
-	}
-	out, err := s.translateText(ctx, from, lang, text)
+	out, err := s.translateText(ctx, from, request.Language, text)
 	if err != nil {
 		return core.StreamInfo{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return core.StreamInfo{}, err
 	}
-	return s.o.Subtitles.CacheGeneratedText(title, lang, label, out, id)
+	return s.o.Subtitles.CacheGeneratedText(title, request.Language, label, out, request.fileID())
 }

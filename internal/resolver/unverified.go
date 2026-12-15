@@ -10,19 +10,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/sockerr"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // unverifiedReason marks a winner committed to after every health check
 // timed out: nothing contradicted it, but nothing confirmed it either.
 const unverifiedReason = "played unverified after health checks timed out"
 
-// minForegroundHealthCheck is the minimum Usenet health-check window granted
+// minForegroundHealthCheck is the minimum source health-check window granted
 // to a candidate on an interactive play even when indexer discovery already
 // consumed playStartDeadline.
-const minForegroundHealthCheck = 1500 * time.Millisecond
+const minForegroundHealthCheck = 3 * time.Second
 
 // unverifiedPool collects, for one Resolve call, the candidates whose NZB
 // was fetched but whose health check timed out. A congested provider can
@@ -33,6 +36,8 @@ const minForegroundHealthCheck = 1500 * time.Millisecond
 type unverifiedPool struct {
 	mu           sync.Mutex
 	nzbs         map[string][]byte // release id -> fetched NZB
+	verified     map[string][]byte // checked payloads available for immediate opening
+	unsafeLayout map[string]bool   // layout rejected or still unidentified
 	previous     map[string][]byte // prior capped passes, read-only
 	final        bool
 	warm         recentWarmPick // consumed by this Resolve only
@@ -40,6 +45,78 @@ type unverifiedPool struct {
 }
 
 type unverifiedPoolKey struct{}
+type manualHealthFallbackKey struct{}
+
+// explicitHealthMode classifies how an explicit or preferred candidate handles
+// health validation so optimistic starts, synchronous checks, and inconclusive
+// fallbacks come from one decision point.
+type explicitHealthMode int
+
+const (
+	explicitHealthSync explicitHealthMode = iota
+	explicitHealthOptimistic
+	explicitHealthInconclusiveFallback
+)
+
+func manualHealthFallback(ctx context.Context) bool {
+	return ctx.Value(manualHealthFallbackKey{}) != nil
+}
+
+// A concrete Play no longer needs a verdict to choose between releases.
+// Owner pins and known failures keep their existing stricter retry rules.
+func (s *Service) deferFixedUsenetHealth(ctx context.Context, req core.ResolveRequest, pin *Pin, rel core.Release) bool {
+	return s.health != nil && pin == nil && req.PreferredOnly && !core.AutomaticVersion(ctx) && core.ExplicitPlay(ctx) &&
+		!core.DiscNavigation(ctx) && req.Client.BroadcastBitrateKbps == 0 && s.canStartUsenetBeforeFullHealth(ctx, rel)
+}
+
+func (s *Service) canStartUsenetBeforeFullHealth(ctx context.Context, rel core.Release) bool {
+	return !channelAvailabilityCheck(ctx) && playbackSearch(ctx) &&
+		core.PlaybackAudioSearch(ctx) == nil && protocolOf(rel) == core.ProtocolUsenet &&
+		vault.KeyOf(rel) == "" && !rel.OpensOnDemand() && !rel.GrantedLocalFile() &&
+		!s.isBadRelease(rel) && !s.recentlyFailedRelease(rel) && !s.usenetVerdictRejected(rel, nil)
+}
+
+func (s *Service) usenetVerdictRejected(rel core.Release, payload []byte) bool {
+	if s.usenetVerdicts == nil || protocolOf(rel) != core.ProtocolUsenet {
+		return false
+	}
+	if len(payload) == 0 {
+		urlKey := s.usenetVerdictURLKey(rel)
+		if urlKey == "" {
+			return false
+		}
+		verdict, ok := s.usenetVerdicts.Lookup(s.now(), urlKey, "", "")
+		return ok && !verdict.Available
+	}
+	urlKey, nzbHash, contentID := s.usenetVerdictKeys(rel, payload)
+	verdict, ok := s.usenetVerdicts.Lookup(s.now(), urlKey, nzbHash, contentID)
+	return ok && !verdict.Available
+}
+
+// explicitPickHealthMode chooses one validation strategy for a preferred or
+// explicitly picked candidate:
+//   - Owner pins stay synchronous; strict pins keep inconclusive timeout fallback.
+//   - Foreground Usenet picks with OptimisticStart skip the blocking health
+//     check and verify asynchronously in the background.
+//   - Other manual picks (OptimisticStart off, debrid, vault/local, etc.) stay
+//     synchronous and may still play if the health check is only inconclusive.
+//   - Speculative, background, channel, audio-search, and non-strict picks stay
+//     synchronous with no unverified fallback.
+func (s *Service) explicitPickHealthMode(ctx context.Context, rcfg config.Resolver, pin *Pin, rel core.Release) explicitHealthMode {
+	if pin != nil {
+		if !pin.Fallback {
+			return explicitHealthInconclusiveFallback
+		}
+		return explicitHealthSync
+	}
+	if rcfg.OptimisticStart && s.canStartUsenetBeforeFullHealth(ctx, rel) {
+		return explicitHealthOptimistic
+	}
+	if manualHealthFallback(ctx) {
+		return explicitHealthInconclusiveFallback
+	}
+	return explicitHealthSync
+}
 
 func withUnverifiedPool(ctx context.Context) (context.Context, *unverifiedPool) {
 	previous, final := core.ValidationPass(ctx)
@@ -49,9 +126,44 @@ func withUnverifiedPool(ctx context.Context) (context.Context, *unverifiedPool) 
 	}
 	if !core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) {
 		p.playDeadline = time.Now().Add(playStartDeadline)
-		ctx = core.WithDebridPlaybackDeadline(ctx, p.playDeadline)
+		if !core.IsDebridActiveRecovery(ctx) {
+			ctx = core.WithDebridPlaybackDeadline(ctx, p.playDeadline)
+		}
 	}
 	return context.WithValue(ctx, unverifiedPoolKey{}, p), p
+}
+
+// rememberVerifiedAlternate keeps a small request-local reserve. No additional
+// check is launched to fill it, and on-demand opens keep their usual lifecycle.
+func rememberVerifiedAlternate(ctx context.Context, v validation) {
+	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	if p == nil || !v.healthy || v.err != nil || !v.healthChecked || v.stagedHealth != nil || len(v.nzb) == 0 ||
+		v.rel.ID == "" || v.rel.OpensOnDemand() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.verified) < 4 {
+		if p.verified == nil {
+			p.verified = make(map[string][]byte)
+		}
+		p.verified[v.rel.ID] = v.nzb
+	}
+}
+
+func (p *unverifiedPool) verifiedAlternates(alternates []core.Release) map[string][]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var payloads map[string][]byte
+	for _, alt := range alternates {
+		if data := p.verified[alt.ID]; len(data) > 0 {
+			if payloads == nil {
+				payloads = make(map[string][]byte)
+			}
+			payloads[alt.ID] = data
+		}
+	}
+	return payloads
 }
 
 // continuation snapshots the timeout evidence after the pass's checks have
@@ -70,6 +182,9 @@ func (p *unverifiedPool) continuation(err error, tr *Trace) error {
 		}
 	}
 	maps.Copy(nzbs, p.nzbs)
+	for id := range p.unsafeLayout {
+		delete(nzbs, id)
+	}
 	if len(nzbs) == 0 {
 		return err
 	}
@@ -80,7 +195,7 @@ func supersedesTimeout(c CandidateTrace) bool {
 	return c.Attempted && c.Rejected && !errors.Is(c.err, errHealthBudget) && !(c.HealthChecked && checkTimedOut(c.err))
 }
 
-// withForegroundHealthDeadline caps an interactive Usenet health check to
+// withForegroundHealthDeadline caps an interactive source health check to
 // the play-start target (with a minForegroundHealthCheck floor so a healthy
 // candidate still gets a fair chance to verify after slow discovery).
 // Never extends an earlier parent deadline.
@@ -127,12 +242,24 @@ func pastPlayDeadlineWithUnverified(ctx context.Context) bool {
 // It is a no-op outside a Resolve call and for every other outcome.
 func noteValidation(ctx context.Context, rel core.Release, v validation) {
 	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
-	if p == nil || !inconclusiveCheck(v) {
+	if p == nil {
+		return
+	}
+	unsafe := errors.Is(v.err, core.ErrSourceLayoutUnknown) || errors.Is(v.err, core.ErrReleaseRejected)
+	if !unsafe && !inconclusiveCheck(ctx, v) {
 		return
 	}
 	p.mu.Lock()
-	p.nzbs[rel.ID] = v.nzb
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	if unsafe {
+		if p.unsafeLayout == nil {
+			p.unsafeLayout = make(map[string]bool)
+		}
+		p.unsafeLayout[rel.ID] = true
+		delete(p.nzbs, rel.ID)
+	} else if !p.unsafeLayout[rel.ID] {
+		p.nzbs[rel.ID] = v.nzb
+	}
 }
 
 // drainValidations notes the results of checks still running when a
@@ -162,12 +289,13 @@ func noteDroppedValidation(ctx context.Context, cands []candidate, v validation)
 	}
 }
 
-// inconclusiveCheck reports a check that fetched the NZB and then ran out
-// of time (see checkTimedOut). Every other failure is either decisive
-// (missing or corrupt articles, an archive or PAR2 rejection, a debrid
-// miss, an unhealthy sample) or means no provider could be reached.
-func inconclusiveCheck(v validation) bool {
-	return len(v.nzb) > 0 && v.healthChecked && checkTimedOut(v.err)
+// inconclusiveCheck requires a fetched payload and an interrupted health check.
+// For a manual debrid pick, a canceled probe also leaves the payload usable.
+func inconclusiveCheck(ctx context.Context, v validation) bool {
+	if len(v.nzb) == 0 || !v.healthChecked {
+		return false
+	}
+	return checkInterrupted(v.err, manualHealthFallback(ctx) && debrid.IsPayload(v.nzb))
 }
 
 // checkTimedOut reports a timeout-class check failure: the check's or the
@@ -178,7 +306,11 @@ func inconclusiveCheck(v validation) bool {
 // breaker backoff or locked out (core.ErrSourceUnavailable), and failed
 // dials, refused connections or DNS errors.
 func checkTimedOut(err error) bool {
-	if err == nil || permanentFailure(err) || errors.Is(err, core.ErrSourceUnavailable) || sockerr.IsConnRefused(err) {
+	return checkInterrupted(err, false)
+}
+
+func checkInterrupted(err error, allowCancel bool) bool {
+	if err == nil || errors.Is(err, core.ErrSourceLayoutUnknown) || permanentFailure(err) || errors.Is(err, core.ErrNotCached) || errors.Is(err, core.ErrSourceUnavailable) || sockerr.IsConnRefused(err) {
 		return false
 	}
 	var dns *net.DNSError
@@ -189,7 +321,8 @@ func checkTimedOut(err error) bool {
 	if errors.As(err, &op) && op.Op == "dial" {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		(allowCancel && errors.Is(err, context.Canceled)) {
 		return true
 	}
 	var ne net.Error
@@ -209,9 +342,16 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	explicitPick := manualHealthFallback(ctx)
 	nzbFor := func(c candidate) []byte {
+		if p.unsafeLayout[c.rel.ID] {
+			return nil
+		}
 		if nzb := p.nzbs[c.rel.ID]; len(nzb) > 0 {
 			return nzb
+		}
+		if explicitPick {
+			return nil // a manual pick requires evidence from this attempt
 		}
 		ct := tr.Candidates[c.trace]
 		if !ct.Rejected || (ct.HealthChecked && checkTimedOut(ct.err)) {
@@ -266,6 +406,12 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 			return tr.Candidates[o.trace].Rejected && len(nzbFor(o)) == 0
 		})
 		res.ValidationFallback = p.final
+		// Only a timeout on this attempt's payload can defer the next full
+		// check. Old payloads and owner pins still use normal admission.
+		res.DeferredPlaybackHealth = len(p.nzbs[c.rel.ID]) > 0 &&
+			core.ExplicitPlay(ctx) && playbackSearch(ctx) && !core.DiscNavigation(ctx) &&
+			!core.IsOwnerPinnedRelease(ctx, c.rel.ID) && protocolOf(c.rel) == core.ProtocolUsenet &&
+			!debrid.IsPayload(nzb) && !c.rel.GrantedLocalFile() && !c.rel.OpensOnDemand()
 		if c.fallback || c.belowScore {
 			res.QualityFallback = qualityFallbackReason(c.rel, tr)
 			tr.Downgrade = res.QualityFallback

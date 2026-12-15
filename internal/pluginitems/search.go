@@ -2,9 +2,14 @@ package pluginitems
 
 import (
 	"context"
+	"encoding/json"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
@@ -17,36 +22,51 @@ type SearchQuery struct {
 	NoTotal bool
 	// CheapTotal, paired with NoTotal, still populates TotalExact when the
 	// result fits on one page or is already cached for the current generation.
-	CheapTotal bool
-	Policy     *libraryfilter.Filter
-	TabPolicy  *libraryfilter.Filter
-	ViewerID   int64
-	Hidden     bool
-	LibraryID  core.LibraryID
-	Query      string
-	Level      string
-	Levels     []string
-	PersonID   int64
-	Facets     map[string][]string
+	CheapTotal   bool
+	Policy       *libraryfilter.Filter
+	TabPolicy    *libraryfilter.Filter
+	ViewerID     int64
+	Hidden       bool
+	LibraryID    core.LibraryID
+	CollectionID int64
+	MemberRefs   []core.ItemRef // nil reads the library; a non-nil slice supplies the complete scope
+	ScopePolicy  *libraryfilter.Filter
+	Query        string
+	Level        string
+	Levels       []string
+	PersonID     int64
+	Facets       map[string][]string
 	// AllFacets requires every listed value per field; ExcludeFacets
 	// drops items having any listed value; AnyGroups adds one OR-group
 	// per entry (single field or cross-field {any: [...]}); Empty tests
 	// field presence/absence; ExcludeQuery drops items matching the text
 	// query (see BrowseQuery, #767, #807).
-	AllFacets     map[string][]string
-	ExcludeFacets map[string][]string
-	AnyGroups     []core.KindBrowseFacetGroup
-	Empty         map[string]bool
-	ExcludeQuery  string
-	Limit         int
+	AllFacets        map[string][]string
+	ExcludeFacets    map[string][]string
+	AnyGroups        []core.KindBrowseFacetGroup
+	Empty            map[string]bool
+	ExcludeQuery     string
+	Limit            int
+	Cursor           string
+	Offset           int
+	Sort             string
+	Desc             bool
+	MaxContentRating string
+	Watched          *bool
+	ExcludeKeys      []core.RatingKey
 }
 
 // Search executes a library-scoped full-text search over plugin items
 // (SQLite FTS5 or PostgreSQL tsvector, spec §2.3, §3.4, §10).
 func (s *Service) Search(ctx context.Context, q SearchQuery) (BrowsePage, error) {
-	if q.LibraryID <= 0 {
+	if q.LibraryID <= 0 || (q.MemberRefs != nil && len(q.MemberRefs) == 0) {
 		return BrowsePage{}, nil
 	}
+	ctx, done, err := s.beginCatalogueRead(ctx)
+	if err != nil {
+		return BrowsePage{}, err
+	}
+	defer done()
 	if len(q.Empty) > 0 {
 		rec, err := s.GetKindByLibrary(ctx, q.LibraryID)
 		if err != nil {
@@ -67,43 +87,138 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (BrowsePage, error)
 	if limit > MaxBrowseLimit {
 		limit = MaxBrowseLimit
 	}
+	if q.CollectionID > 0 {
+		return s.searchCollection(ctx, q, tokens, limit)
+	}
 	if store.DialectOf(s.db) == store.Postgres {
 		return s.searchPostgres(ctx, q, tokens, limit)
 	}
 	return s.searchSQLite(ctx, q, tokens, limit)
 }
 
-// searchItemWindow gives title-only matches first claim on the bounded
-// candidate window. Both passes use the same indexed predicate and policies.
-func (s *Service) searchItemWindow(ctx context.Context, query string, args []any, matchArg int, titleMatch string, limit int) ([]core.KindItem, error) {
-	if titleMatch == "" {
-		return s.queryItems(ctx, query, args, true)
+// searchOrder keeps both FTS backends on the same explicit sort and paging
+// rules. Empty and server sorts retain each backend's relevance ordering.
+type searchOrder struct {
+	column     string
+	desc       bool
+	sql        string
+	args       []any
+	prefix     string
+	prefixArgs []any
+}
+
+func (s *Service) resolveSearchOrder(ctx context.Context, q SearchQuery, viewerID int64) (searchOrder, error) {
+	name := strings.ToLower(strings.TrimSpace(q.Sort))
+	if (name == "" || name == "server" || name == "relevance") && !q.Desc {
+		return searchOrder{column: "relevance"}, nil
 	}
-	preferredArgs := slices.Clone(args)
-	preferredArgs[matchArg] = titleMatch
-	items, err := s.queryItems(ctx, query, preferredArgs, false)
-	if err != nil {
-		return nil, err
+	col, kind, desc, _ := parseBrowseSort(BrowseQuery{Sort: q.Sort, Desc: q.Desc})
+	order := searchOrder{column: col, desc: desc}
+	dir := "ASC"
+	if desc {
+		dir = "DESC"
 	}
-	if len(items) <= limit {
-		fallback, err := s.queryItems(ctx, query, args, false)
+	switch kind {
+	case "field":
+		field, err := s.resolveIndexedBrowseSort(ctx, q.LibraryID, col)
 		if err != nil {
-			return nil, err
+			return searchOrder{}, err
 		}
-		seen := make(map[core.ItemRef]bool, len(items))
-		for _, item := range items {
-			seen[item.Ref] = true
+		order.sql = "(SELECT sf." + field.column + " FROM plugin_item_fields sf" +
+			" WHERE sf.item_ref=i.item_ref AND sf.field=? AND sf.v_text='' LIMIT 1) " + dir +
+			" NULLS LAST, i.item_ref " + dir
+		order.args = []any{field.key}
+	case "last_viewed":
+		order.sql = browseOrderBy("sort_title", false)
+		if viewerID > 0 {
+			order.prefix = rolledBrowseHistoryCTE("")
+			order.prefixArgs = []any{viewerID, int64(q.LibraryID)}
+			order.sql = "(SELECT last_viewed_at FROM rolled WHERE item_ref=i.item_ref) " + dir + " NULLS LAST, " + order.sql
 		}
-		for _, item := range fallback {
-			if len(items) > limit {
-				break
+	default:
+		order.sql = browseOrderBy(col, desc)
+	}
+	return order, nil
+}
+
+func (s *Service) pageSearch(ctx context.Context, q SearchQuery, limit int, order searchOrder,
+	from, where string, args []any, matchArg int, titleMatch, otherMatch string,
+	relevanceSQL string, relevanceArgs []any) (BrowsePage, error) {
+	offset := max(0, q.Offset)
+	if strings.TrimSpace(q.Cursor) != "" {
+		cursor, err := decodeBrowseCursor(q.Cursor)
+		if err != nil || cursor.Sort != "search:"+order.column || cursor.Desc != order.desc ||
+			cursor.ItemRef != q.Query || cursor.StrVal != strconv.FormatInt(int64(q.LibraryID), 10) ||
+			cursor.IntVal <= 0 || cursor.IntVal > int64(math.MaxInt-offset-limit) {
+			return BrowsePage{}, errInvalidPageCursor
+		}
+		offset += int(cursor.IntVal)
+	}
+	orderSQL, orderArgs := order.sql, order.args
+	if orderSQL == "" {
+		orderSQL, orderArgs = relevanceSQL, relevanceArgs
+	}
+	countSQL := "SELECT COUNT(*) FROM " + from + " WHERE " + where
+	pageSQL := order.prefix + "SELECT " + prefixedItemCols("i.") + " FROM " + from +
+		" WHERE " + where + " ORDER BY " + orderSQL + " LIMIT ? OFFSET ?"
+	read := func(match string, n, skip int) ([]core.KindItem, error) {
+		pageArgs := append(slices.Clone(order.prefixArgs), args...)
+		if match != "" {
+			pageArgs[len(order.prefixArgs)+matchArg] = match
+		}
+		pageArgs = append(pageArgs, orderArgs...)
+		return s.queryItems(ctx, pageSQL, append(pageArgs, n, skip), false)
+	}
+
+	var items []core.KindItem
+	var err error
+	if order.sql == "" && titleMatch != "" {
+		// Keep the original title-only relevance pass ahead of other hits.
+		// The fallback match excludes it at the index, so offsets count
+		// each matching item once even when a page crosses that boundary.
+		items, err = read(titleMatch, limit+1, offset)
+		if err != nil {
+			return BrowsePage{}, err
+		}
+		if len(items) <= limit {
+			otherOffset := 0
+			if offset > 0 && len(items) == 0 {
+				titleArgs := slices.Clone(args)
+				titleArgs[matchArg] = titleMatch
+				var titleCount int
+				if err := s.catalogueReader(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM (SELECT 1 FROM "+from+" WHERE "+where+" LIMIT ?) hits",
+					append(titleArgs, offset)...).Scan(&titleCount); err != nil {
+					return BrowsePage{}, err
+				}
+				otherOffset = offset - titleCount
 			}
-			if !seen[item.Ref] {
-				items = append(items, item)
+			tail, err := read(otherMatch, limit+1-len(items), otherOffset)
+			if err != nil {
+				return BrowsePage{}, err
 			}
+			items = append(items, tail...)
+		}
+	} else {
+		items, err = read("", limit+1, offset)
+		if err != nil {
+			return BrowsePage{}, err
 		}
 	}
-	return items, s.hydrateArtSlice(ctx, items)
+
+	hasMore := len(items) > limit
+	page := BrowsePage{Items: items}
+	if hasMore {
+		page.Items = items[:limit]
+		if offset <= math.MaxInt-limit {
+			page.NextCursor = encodeBrowseCursor(browseCursor{Sort: "search:" + order.column, Desc: order.desc,
+				ItemRef: q.Query, StrVal: strconv.FormatInt(int64(q.LibraryID), 10), IntVal: int64(offset + limit)})
+		}
+	}
+	if err := s.hydrateArtSlice(ctx, page.Items); err != nil {
+		return BrowsePage{}, err
+	}
+	page.Total, page.TotalExact, err = s.resolveSearchTotal(ctx, q, countSQL, where, args, hasMore, len(page.Items), offset)
+	return page, err
 }
 
 // searchTokenPrefix reports whether token i of n is matched as a prefix.
@@ -127,7 +242,7 @@ func tokenizeSearchQuery(raw string) []string {
 			cur.Reset()
 		}
 	}
-	for _, r := range strings.ToLower(raw) {
+	for _, r := range strings.ToLower(norm.NFC.String(raw)) {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			cur.WriteRune(r)
 		} else {
@@ -155,6 +270,7 @@ func escapeLike(raw string) string {
 }
 
 func searchTitleTierArgs(rawQuery string) (exactTitle, exactSort, prefixTitle, prefixSort string) {
+	rawQuery = norm.NFC.String(rawQuery)
 	exactTitle = strings.ToLower(strings.TrimSpace(rawQuery))
 	exactSort = SortTitle(rawQuery)
 	if exactSort == "" {
@@ -173,22 +289,27 @@ func (s *Service) resolveSearchTotal(
 	args []any,
 	hasMore bool,
 	itemCount int,
+	offset int,
 ) (int, bool, error) {
 	if q.NoTotal && !q.CheapTotal {
 		return itemCount, false, nil
 	}
-	if !hasMore {
-		return itemCount, true, nil
+	if !hasMore && (offset == 0 || itemCount > 0) {
+		return offset + itemCount, true, nil
 	}
 
-	cacheable := !strings.Contains(whereKey, "state_watch")
+	cacheable := q.Watched == nil && !strings.Contains(whereKey, "state_watch")
 	var (
 		ckey   string
 		gen    uint64
 		minute int64
 	)
 	if cacheable {
-		gen = s.writeGen.Load()
+		rev, err := s.catalogueRevision(ctx)
+		if err != nil {
+			return 0, false, err
+		}
+		gen = rev.data
 		minute = s.countMinuteBucket()
 		ckey = browseCountCacheKey("search", whereKey, args)
 		if cached, ok := s.countCacheGet(ckey, gen, minute); ok {
@@ -200,11 +321,21 @@ func (s *Service) resolveSearchTotal(
 	}
 
 	var total int
-	if err := s.db.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
+	if err := s.catalogueReader(ctx).QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
 		return 0, false, err
 	}
 	if cacheable {
 		s.countCachePut(ckey, total, gen, minute)
 	}
 	return total, true, nil
+}
+
+// memberRefSource transfers the indexed collection member list from its owner
+// without making the plugin item store depend on the collection schema.
+func memberRefSource(isPG bool, refs []core.ItemRef) (string, string) {
+	data, _ := json.Marshal(refs)
+	if isPG {
+		return "SELECT DISTINCT value AS item_ref FROM jsonb_array_elements_text(CAST(? AS jsonb))", string(data)
+	}
+	return "SELECT DISTINCT value AS item_ref FROM json_each(?)", string(data)
 }

@@ -64,6 +64,7 @@ func (m *Manager) PrepareSettings(ctx context.Context) error {
 					nextRetry: m.now().Add(settingsRetryInitial),
 					retryable: !errors.Is(err, errInvalidStoredSettings),
 				})
+				m.store.invalidateHostAccess()
 				m.log.Error("plugins: saved settings could not be prepared", "plugin", r.ID, "err", err)
 			}
 		}
@@ -75,12 +76,16 @@ func (m *Manager) PrepareSettings(ctx context.Context) error {
 // retryPluginSettings runs only for quarantined plugins. A cluster invalidation
 // can also indicate that the owner repaired a damaged document on another node.
 func (m *Manager) retryPluginSettings(ctx context.Context, id string, automatic bool) (Record, bool) {
+	return m.retryPluginSettingsWithLock(ctx, id, automatic, automatic)
+}
+
+func (m *Manager) retryPluginSettingsWithLock(ctx context.Context, id string, automatic, tryLock bool) (Record, bool) {
 	value, blocked := m.settingsQuarantine.Load(id)
 	if !blocked || (automatic && !value.(settingsRetryState).due(m.now())) {
 		return Record{}, false
 	}
 	lock := m.notificationLock(id)
-	if automatic {
+	if tryLock {
 		// Configure and notification delivery may hold this lock across a plugin call.
 		if !lock.TryLock() {
 			return Record{}, false

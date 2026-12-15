@@ -24,7 +24,7 @@ import type { Rule, RuleField } from "../../lib/contract";
 import { formatNumber } from "../../lib/format";
 import { useAsync, useDebouncedValue } from "../../lib/hooks";
 import { libraryRowsHref } from "../../lib/recommendations";
-import { fieldMeta, isRuleComplete, type FieldMeta } from "../../lib/rules";
+import { fieldMeta, isRuleComplete, putRule, type FieldMeta } from "../../lib/rules";
 import { titlePosterURL } from "../../lib/titles";
 import { RuleRow } from "../collections/RuleRow";
 import {
@@ -508,7 +508,7 @@ export function AddTabPickerDrawer({
       {
         kind: "recommended" as const,
         title: t("Recommendations"),
-        description: t("Rows for this library, arranged in Home screens."),
+        description: t("Rows for this library, arranged in Home Screens."),
         badge: hasRecommended ? t("Already in tabs") : undefined,
         disabled: false,
       },
@@ -559,15 +559,7 @@ export function AddTabPickerDrawer({
   );
 
   return (
-    <Drawer
-      open={open}
-      onClose={onClose}
-      title={t("Add tab")}
-      description={t("Choose what this tab shows when viewers open {name} in Vela.", {
-        name: library.name,
-      })}
-      size="md"
-    >
+    <Drawer open={open} onClose={onClose} title={t("Add tab")} size="md">
       <div className="space-y-2.5">
         {cards.map((card) => (
           <button
@@ -851,7 +843,7 @@ function TabEditDrawerInner({
     }
     return {
       allowedFields: RULE_FIELDS.filter(
-        (f) => f === "year" || f === "rating" || Boolean(mapped[f]),
+        (f) => f === "year" || f === "rating" || f === "votes" || Boolean(mapped[f]),
       ),
       pluginFields: mapped,
     };
@@ -1053,8 +1045,8 @@ function TabEditDrawerInner({
               <h3 className="text-sm font-medium text-fg">{t("Rows on this tab")}</h3>
               <p className="text-xs text-fg-muted">
                 {isNew
-                  ? t("Add the tab first, then choose its rows in Home screens.")
-                  : t("Choose, order and schedule this tab's rows in Home screens.")}
+                  ? t("Add the tab first, then choose its rows in Home Screens.")
+                  : t("Choose, order and schedule this tab's rows in Home Screens.")}
               </p>
             </div>
             {!isNew ? (
@@ -1289,7 +1281,7 @@ function TabEditDrawerInner({
                   renderCondition(
                     rule,
                     i,
-                    (next) => setRules(rules.map((r, idx) => (idx === i ? next : r))),
+                    (next) => setRules(putRule(rules, i, next, matchMode)),
                     () => {
                       setFreshRuleIndex(null);
                       setRules(rules.filter((_, idx) => idx !== i));
@@ -1322,10 +1314,14 @@ function TabEditDrawerInner({
                   onChange={(e) => {
                     if (!e.target.value) return;
                     setFreshRuleIndex(null);
-                    setRules([
-                      ...rules,
-                      newBrowseCondition(e.target.value, isPlugin ? library.kind : undefined),
-                    ]);
+                    setRules(
+                      putRule(
+                        rules,
+                        rules.length,
+                        newBrowseCondition(e.target.value, isPlugin ? library.kind : undefined),
+                        matchMode,
+                      ),
+                    );
                   }}
                 >
                   <option value="">{t("More conditions…")}</option>
@@ -1387,9 +1383,7 @@ function TabEditDrawerInner({
           <section className="space-y-3 rounded-xl border border-border bg-surface p-4">
             <div className="space-y-1.5">
               <span className="block text-sm font-medium text-fg">{t("Layout")}</span>
-              <p className="text-xs text-fg-muted">
-                {t("Choose how matching titles are arranged in Vela.")}
-              </p>
+
               <Segmented
                 ariaLabel={t("Layout")}
                 size="sm"
@@ -1410,9 +1404,7 @@ function TabEditDrawerInner({
           <section className="space-y-3 rounded-xl border border-border bg-surface p-4">
             <div className="space-y-1.5">
               <span className="block text-sm font-medium text-fg">{t("Card shape")}</span>
-              <p className="text-xs text-fg-muted">
-                {t("Choose how live stream thumbnails appear in this tab.")}
-              </p>
+
               <Segmented
                 ariaLabel={t("Card shape")}
                 size="sm"

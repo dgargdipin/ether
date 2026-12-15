@@ -11,51 +11,79 @@ export interface AsyncState<T> {
 
 /**
  * Load data on mount (and whenever `deps` change). Stale responses from a
- * superseded run are dropped so fast dependency changes never flash old data.
+ * superseded run are dropped. Pass a query key to keep data and errors scoped
+ * to the active query while still allowing same-query reloads.
  */
 export function useAsync<T>(
   loader: (signal: AbortSignal) => Promise<T>,
   deps: unknown[],
-): AsyncState<T> {
-  const [data, setDataState] = useState<T | undefined>(undefined);
-  const [error, setError] = useState<unknown>(null);
-  const [loading, setLoading] = useState(true);
+  queryKey?: string,
+): AsyncState<T> & { reloadIfIdle: () => void } {
+  const [result, setResult] = useState<{
+    queryKey: string | undefined;
+    data?: T;
+    error: unknown;
+    loading: boolean;
+  }>();
+  const active = result?.queryKey === queryKey ? result : undefined;
   const runId = useRef(0);
   const controller = useRef<AbortController | null>(null);
-  const loaderRef = useRef(loader);
-  loaderRef.current = loader;
+  const request = useRef({ loader, queryKey });
+  request.current = { loader, queryKey };
 
   const run = useCallback(async () => {
     const id = ++runId.current;
     controller.current?.abort();
     const ctl = new AbortController();
     controller.current = ctl;
-    setLoading(true);
+    const { loader, queryKey } = request.current;
+    setResult((prev) => ({
+      queryKey,
+      data: prev?.queryKey === queryKey ? prev?.data : undefined,
+      error: prev?.queryKey === queryKey ? prev?.error : null,
+      loading: true,
+    }));
     try {
-      const value = await loaderRef.current(ctl.signal);
-      if (id !== runId.current) return;
-      setDataState(value);
-      setError(null);
+      const data = await loader(ctl.signal);
+      if (id !== runId.current || ctl.signal.aborted) return;
+      setResult({ queryKey, data, error: null, loading: false });
     } catch (e) {
       if (id !== runId.current || ctl.signal.aborted) return;
-      setError(e);
+      setResult((prev) => ({ queryKey, data: prev?.data, error: e, loading: false }));
     } finally {
-      if (id === runId.current) setLoading(false);
+      if (id === runId.current) {
+        controller.current = null;
+      }
     }
   }, []);
 
   useEffect(() => {
     void run();
     return () => controller.current?.abort();
-  }, deps);
+  }, [queryKey, ...deps]);
 
   const setData = useCallback((next: T | ((prev: T | undefined) => T)) => {
-    setDataState((prev) =>
-      typeof next === "function" ? (next as (p: T | undefined) => T)(prev) : next,
-    );
+    const { queryKey } = request.current;
+    setResult((prev) => {
+      const active = prev?.queryKey === queryKey ? prev : undefined;
+      const data =
+        typeof next === "function" ? (next as (p: T | undefined) => T)(active?.data) : next;
+      return { queryKey, data, error: active?.error ?? null, loading: active?.loading ?? true };
+    });
   }, []);
 
-  return { data, error, loading, reload: run, setData };
+  const reloadIfIdle = useCallback(() => {
+    if (!controller.current) void run();
+  }, [run]);
+
+  return {
+    data: active?.data,
+    error: active?.error ?? null,
+    loading: active?.loading ?? true,
+    reload: run,
+    reloadIfIdle,
+    setData,
+  };
 }
 
 /** Re-run `fn` every `ms` while the tab is visible. */

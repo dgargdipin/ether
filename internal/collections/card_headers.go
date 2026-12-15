@@ -40,6 +40,11 @@ func cardTypes(spec core.CollectionSpec) []core.MediaType {
 	return []core.MediaType{core.MediaType(spec.MediaType)}
 }
 
+func cardNeedsOrderedWindow(spec core.CollectionSpec, section core.MediaType) bool {
+	return rotatingCollection(spec) || spec.Sort == "personal" ||
+		section != "" && (spec.Limit > 0 || spec.RankedTop10)
+}
+
 // WithCollectionCardFilter installs the same indexed viewer predicates used
 // for library browsing, including the viewer's share and availability rules.
 func WithCollectionCardFilter(filter func(context.Context, *core.User, core.MediaType) (core.Filter, bool, error)) Option {
@@ -66,7 +71,7 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 	ctx = core.WithCatalogViewer(ctx, user)
 	ids := make([]int64, 0, len(keys))
 	for _, key := range keys {
-		base, section := key.CollectionSection()
+		base, section := s.collectionSection(ctx, key)
 		if base.Kind() == core.KindSmart && (extended || section == "") && !key.IsEphemeral() {
 			ids = append(ids, base.TMDB())
 			byBase[base] = append(byBase[base], key)
@@ -97,13 +102,62 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 			}
 			continue
 		}
+		if rowNeedsPluginServing(row.spec) {
+			if !row.hasCardCandidates() {
+				continue
+			}
+			served, ms, err := s.serveWithMembers(ctx, row, user, false)
+			if err != nil {
+				continue
+			}
+			served = served[:min(len(served), collectionReadLimit(row.spec))]
+			for _, key := range byBase[row.key()] {
+				_, section := s.collectionSection(ctx, key)
+				if section != "" && row.spec.MediaType != MediaMixed {
+					continue
+				}
+				secKeys := s.sectionKeysFor(ctx, served, section)
+				if len(secKeys) == 0 {
+					continue
+				}
+				c := s.collectionFor(ctx, row.withMembership(ms), user, section, served)
+				c.Key = key
+				if exactCount {
+					c.ChildCount = len(secKeys)
+				} else {
+					c.ChildCount = 1
+					if user.IsOwner {
+						c.ChildCount = max(1, len(secKeys))
+					}
+					if c.RankedTop10 {
+						c.ChildCount = min(c.ChildCount, 10)
+					}
+				}
+				out[key] = &c
+			}
+			continue
+		}
 		facet, value, local := cardFacet(row.spec)
-		if !local && (row.itemCount == 0 || row.buildHash == "") {
+		if !local && (!row.hasCardCandidates()) {
 			continue
 		}
 		for _, key := range byBase[row.key()] {
-			_, section := key.CollectionSection()
+			_, section := s.collectionSection(ctx, key)
 			if section != "" && row.spec.MediaType != MediaMixed {
+				continue
+			}
+			if cardNeedsOrderedWindow(row.spec, section) {
+				window, revision, err := s.orderedCardWindow(ctx, user, row, section)
+				if err != nil {
+					return nil, err
+				}
+				if len(window) > 0 {
+					c := s.windowCard(ctx, row, user, key, section, window, revision)
+					if !exactCount && !user.IsOwner {
+						c.ChildCount = 1
+					}
+					out[key] = &c
+				}
 				continue
 			}
 			var visibleCount int
@@ -189,7 +243,7 @@ func (s *Service) CollectionReadPage(ctx context.Context, user *core.User, key c
 
 func (s *Service) collectionCardPage(ctx context.Context, user *core.User, key core.RatingKey, after int64, offset, limit int, extended bool, layout *core.Collection) ([]core.CollectionCardMember, string, error) {
 	source, ok := s.cat.(cardMemberSource)
-	base, section := key.CollectionSection()
+	base, section := s.collectionSection(ctx, key)
 	if !ok || s.cardFilter == nil || user == nil || base.Kind() != core.KindSmart || (!extended && section != "") || key.IsEphemeral() {
 		return nil, "", core.ErrNotFound
 	}
@@ -222,8 +276,48 @@ func (s *Service) collectionCardPage(ctx context.Context, user *core.User, key c
 		}
 		return members, card.MembershipRevision, nil
 	}
+	if rowNeedsPluginServing(row.spec) {
+		if !row.hasCardCandidates() {
+			return nil, "", core.ErrNotFound
+		}
+		served, ms, err := s.serveWithMembers(ctx, row, user, false)
+		if err != nil {
+			return nil, "", err
+		}
+		header := row.withMembership(ms)
+		served = served[:min(len(served), collectionReadLimit(row.spec))]
+		keys := s.sectionKeysFor(ctx, served, section)
+		window := make([]core.CollectionCardMember, len(keys))
+		for i, k := range keys {
+			window[i] = core.CollectionCardMember{Position: int64(i), Key: k}
+		}
+		revision := buildHash(header.spec, keys, nil)
+		if layout != nil {
+			*layout = s.windowCard(ctx, header, user, key, section, window, revision)
+			if row.spec.MediaType == MediaMixed {
+				layout.Type = ""
+			}
+		}
+		return pageCardWindow(window, after, offset, limit, layout != nil), revision, nil
+	}
+	if cardNeedsOrderedWindow(row.spec, section) {
+		if !row.hasCardCandidates() {
+			return nil, "", core.ErrNotFound
+		}
+		window, revision, err := s.orderedCardWindow(ctx, user, row, section)
+		if err != nil {
+			return nil, "", err
+		}
+		if layout != nil {
+			*layout = s.windowCard(ctx, row, user, key, section, window, revision)
+			if row.spec.MediaType == MediaMixed {
+				layout.Type = ""
+			}
+		}
+		return pageCardWindow(window, after, offset, limit, layout != nil), revision, nil
+	}
 	facet, value, local := cardFacet(row.spec)
-	if !local && (row.itemCount == 0 || row.buildHash == "") {
+	if !local && (!row.hasCardCandidates()) {
 		return nil, "", core.ErrNotFound
 	}
 	if layout == nil {
@@ -282,6 +376,74 @@ func (s *Service) collectionCardPage(ctx context.Context, user *core.User, key c
 	return members[:min(len(members), limit)], revision, nil
 }
 
+// orderedCardWindow reads only persisted candidates under the indexed viewer
+// predicates. Order and cap the combined window before selecting a section.
+func (s *Service) orderedCardWindow(ctx context.Context, user *core.User, row *specRow, section core.MediaType) ([]core.CollectionCardMember, string, error) {
+	source, ok := s.cat.(cardMemberSource)
+	if !ok {
+		return nil, "", core.ErrNotAvailable
+	}
+	var candidates []core.CollectionCardMember
+	for _, typ := range cardTypes(row.spec) {
+		filter, fits, err := s.cardFilter(ctx, user, typ)
+		if err != nil {
+			return nil, "", err
+		}
+		if !fits {
+			continue
+		}
+		var anyPersonal *core.FilterGroup
+		filter.Group, anyPersonal = cardPersonalRules(row.spec, user.ID)
+		members, err := source.CollectionCardMembers(ctx, filter, row.id, "", "", anyPersonal, row.spec.ReleaseMode, row.spec.LookaheadDays, -1, maxMembers)
+		if err != nil {
+			return nil, "", err
+		}
+		candidates = append(candidates, members...)
+	}
+	slices.SortFunc(candidates, func(a, b core.CollectionCardMember) int { return cmp.Compare(a.Position, b.Position) })
+	keys := make([]core.RatingKey, len(candidates))
+	byKey := make(map[core.RatingKey]core.CollectionCardMember, len(candidates))
+	for i, member := range candidates {
+		keys[i] = member.Key
+		byKey[member.Key] = member
+	}
+	sp := row.spec
+	keys = s.orderAndLimitMembers(ctx, row.id, row.buildHash, sp, user, keys)
+	if rotatingCollection(sp) {
+		keys = rotate(keys, sp.Rotate.Size, sp.Rotate.Every, row.publicID(), s.now())
+	}
+	keys = keys[:min(len(keys), collectionReadLimit(sp))]
+	keys = s.sectionKeysFor(ctx, keys, section)
+	window := make([]core.CollectionCardMember, len(keys))
+	for i, key := range keys {
+		member := byKey[key]
+		member.Position = int64(i)
+		window[i] = member
+	}
+	return window, buildHash(sp, keys, nil), nil
+}
+
+func (s *Service) windowCard(ctx context.Context, row *specRow, user *core.User, key core.RatingKey, section core.MediaType, window []core.CollectionCardMember, revision string) core.Collection {
+	keys := make([]core.RatingKey, len(window))
+	for i, member := range window {
+		keys[i] = member.Key
+	}
+	card := s.collectionFor(ctx, row, user, section, keys)
+	card.Key = key
+	card.MembershipRevision = revision
+	return card
+}
+
+func pageCardWindow(window []core.CollectionCardMember, after int64, offset, limit int, layout bool) []core.CollectionCardMember {
+	if layout {
+		return window
+	}
+	start := max(min(int64(len(window)-1), after)+1, int64(max(offset, 0)))
+	start = min(start, int64(len(window)))
+	size := min(max(limit, 0), 101, len(window)-int(start))
+	return window[start : start+int64(size)]
+}
+
 // etherRowCard uses the viewer's generated row members. These built-ins
 // have no materialized membership for the indexed card queries to read.
 func (s *Service) etherRowCard(ctx context.Context, row *specRow, user *core.User, key core.RatingKey) (core.Collection, []core.RatingKey, error) {
@@ -289,7 +451,7 @@ func (s *Service) etherRowCard(ctx context.Context, row *specRow, user *core.Use
 	if err != nil {
 		return core.Collection{}, nil, err
 	}
-	_, section := key.CollectionSection()
+	_, section := s.collectionSection(ctx, key)
 	limit := collectionReadLimit(row.spec)
 	var keys []core.RatingKey
 	art := make(map[core.RatingKey]core.Title)
@@ -333,6 +495,15 @@ func collectionReadLimit(spec core.CollectionSpec) int {
 	return limit
 }
 
+// The stored count measures shared matches. Personal OR rules can match
+// other candidates in the persisted member set.
+func (row *specRow) hasCardCandidates() bool {
+	return row.buildHash != "" && (row.itemCount > 0 ||
+		row.spec.Match == MatchAny && slices.ContainsFunc(row.spec.Rules, func(rule core.CollectionRule) bool {
+			return rule.Field == "watched" || rule.Field == "inProgress"
+		}))
+}
+
 func cardPersonalRules(spec core.CollectionSpec, viewer int64) (required, anyPersonal *core.FilterGroup) {
 	var all, any []core.FilterGroup
 	for _, rules := range []struct {
@@ -357,13 +528,7 @@ func cardPersonalRules(spec core.CollectionSpec, viewer int64) (required, anyPer
 				g = watched
 			}
 			if rule.field == "inProgress" {
-				offset := core.FilterGroup{UserID: viewer, StateField: "viewOffset", StateOperator: ">"}
-				if match {
-					g = core.FilterGroup{Operator: "and", Children: []core.FilterGroup{offset, unwatched}}
-				} else {
-					offset.StateOperator = "<="
-					g = core.FilterGroup{Operator: "or", Children: []core.FilterGroup{offset, watched}}
-				}
+				g = core.FilterGroup{UserID: viewer, InProgress: &match}
 			}
 			if spec.Match == MatchAny && !rules.exclude {
 				any = append(any, g)

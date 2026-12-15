@@ -35,6 +35,24 @@ type DescriptiveSearchController interface {
 	CancelDescribeSearch(user *User, query string)
 }
 
+// WithDescribeSubscription gives a search a lifetime independent of the
+// HTTP request that initiated it. The source calls complete when the job ends.
+func WithDescribeSubscription(ctx, lifetime context.Context, complete func()) context.Context {
+	return context.WithValue(ctx, describeSubscriptionKey{}, describeSubscription{lifetime, complete})
+}
+
+type describeSubscriptionKey struct{}
+
+type describeSubscription struct {
+	lifetime context.Context
+	complete func()
+}
+
+func DescribeSubscriptionFrom(ctx context.Context) (context.Context, func()) {
+	sub, _ := ctx.Value(describeSubscriptionKey{}).(describeSubscription)
+	return sub.lifetime, sub.complete
+}
+
 // DescriptiveCatalog evaluates a generated spec locally, without gathering a
 // library-sized in-memory collection or fetching external lists.
 type DescriptiveCatalog interface {

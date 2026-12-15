@@ -1,9 +1,83 @@
 package flows
 
-import "github.com/braedonsaunders/ether/internal/store"
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
+)
 
 func init() {
+	store.RegisterLocalTable("flows_enqueue_sequence")
+	store.RegisterRestore("flows", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		return restoreEnqueueSequence, nil
+	}, "flows_enqueue_sequence", "flows_runs")
+
+	const enqueueColumn = `ALTER TABLE flows_runs ADD COLUMN enqueue_seq BIGINT NOT NULL DEFAULT 0;`
+	const enqueueIndex = `
+CREATE INDEX flows_runs_enqueue ON flows_runs(enqueue_seq, started_at_ms, id) WHERE status IN ('pending', 'running', 'waiting');
+CREATE INDEX flows_runs_corr_enqueue ON flows_runs(flow_id, correlation_key, enqueue_seq, started_at_ms, id) WHERE status IN ('pending', 'running', 'waiting');
+`
+	store.Register("flows", 4, enqueueColumn+`
+CREATE TABLE flows_enqueue_sequence (value BIGINT NOT NULL);
+INSERT INTO flows_enqueue_sequence(value) VALUES (0);
+CREATE TRIGGER flows_assign_enqueue_seq AFTER INSERT ON flows_runs
+BEGIN
+	UPDATE flows_enqueue_sequence SET value=value+1;
+	UPDATE flows_runs SET enqueue_seq=(SELECT value FROM flows_enqueue_sequence) WHERE id=NEW.id;
+END;
+`+enqueueIndex)
+	store.RegisterDialect("flows", 4, store.Postgres, enqueueColumn+`
+CREATE SEQUENCE flows_enqueue_sequence;
+ALTER TABLE flows_runs ALTER COLUMN enqueue_seq SET DEFAULT nextval('flows_enqueue_sequence');
+`+enqueueIndex)
+
+	store.Register("flows", 3, `
+CREATE TABLE flows_event_dispositions (
+	id TEXT PRIMARY KEY,
+	flow_id TEXT NOT NULL REFERENCES flows_definitions(id) ON DELETE CASCADE
+);
+CREATE INDEX flows_event_dispositions_flow ON flows_event_dispositions(flow_id);
+`)
 	store.Register("flows", 1, flowsMigration1)
+	store.Register("flows", 2, `CREATE INDEX flows_waiters_run_status ON flows_waiters(run_id,status,timeout_at_ms);`)
+	const deadlineSchema = `
+ALTER TABLE flows_runs ADD COLUMN deadline_at_ms BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX flows_runs_deadline ON flows_runs(deadline_at_ms) WHERE status='waiting' AND deadline_at_ms>0;
+`
+	backfillDeadline := func(limit, clamp string) string {
+		return fmt.Sprintf(`
+UPDATE flows_runs AS r SET deadline_at_ms=r.started_at_ms+1000*(
+	SELECT CASE WHEN %[1]s>0 THEN %[2]s(CAST(%[1]s AS BIGINT), %[3]d) ELSE %[4]d END
+	FROM flows_definitions f WHERE f.id=r.flow_id
+) WHERE r.status='waiting';
+`, limit, clamp, HardMaxRunDuration/time.Second, DefaultMaxRunDuration/time.Second)
+	}
+	store.Register("flows", 5, deadlineSchema+backfillDeadline("json_extract(f.limits_json, '$.maxRunDurationSec')", "min"))
+	store.RegisterDialect("flows", 5, store.Postgres, deadlineSchema+backfillDeadline("CAST(f.limits_json::json->>'maxRunDurationSec' AS BIGINT)", "least"))
+
+	store.Register("flows", 6, `ALTER TABLE flows_runs ADD COLUMN execution_json TEXT NOT NULL DEFAULT '';`)
+}
+
+// Restore preserves each run's enqueue position. Resume issuing positions
+// above the restored range, including when the source used another engine.
+func restoreEnqueueSequence(ctx context.Context, tx *sql.Tx) error {
+	if store.RestoreDialect(ctx) == store.Postgres {
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE flows_runs IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			SELECT setval('flows_enqueue_sequence', restored.max_seq, true)
+			FROM flows_enqueue_sequence, (SELECT MAX(enqueue_seq) AS max_seq FROM flows_runs) restored
+			WHERE restored.max_seq > last_value OR (restored.max_seq = last_value AND NOT is_called)`)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `
+		UPDATE flows_enqueue_sequence
+		SET value=MAX(value, COALESCE((SELECT MAX(enqueue_seq) FROM flows_runs), 0))`)
+	return err
 }
 
 const flowsMigration1 = `

@@ -344,7 +344,7 @@ func TestMetadataReleaseTitleNormalRankingMakesZeroTMDBCalls(t *testing.T) {
 		profile := SelectProfile(cfg.Quality, webCaps(), nil)
 		req := core.ResolveRequest{Title: title, Client: webCaps()}
 
-		cands, _, err := s.rankCandidatesWith(t.Context(), req, sreq, profile, []core.Release{good, alias}, nil, "", true, false)
+		cands, _, err := s.rankCandidatesWith(t.Context(), req, sreq, profile, []core.Release{good, alias}, nil, "", rankEnv{allowReleaseTitleSync: true})
 		if err != nil {
 			t.Fatalf("rankCandidatesWith: %v", err)
 		}

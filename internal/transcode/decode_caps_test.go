@@ -99,7 +99,12 @@ func TestDecodeToneMapAdmission(t *testing.T) {
 				}
 				args := buildArgs(s)
 				mustContain(t, args, "-hwaccel "+tc.hw, "-c:v h264_"+tc.accel, "tonemapx=", "scale=1280:720")
-				mustNotContain(t, args, "-hwaccel_output_format")
+				if tc.accel == AccelQSV {
+					// QSV surfaces are downloaded before the software tone map.
+					mustContain(t, args, "-hwaccel_output_format qsv", "[0:0]hwdownload,format=p010le,")
+				} else {
+					mustNotContain(t, args, "-hwaccel_output_format")
+				}
 				graph := joined(args)
 				if dv == 5 {
 					mustContain(t, args, "apply_dovi=1")

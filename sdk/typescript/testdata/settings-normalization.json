@@ -1,0 +1,66 @@
+{
+  "schema": {
+    "fields": [
+      { "key": "n", "kind": "number", "required": true, "min": 1, "max": 4 },
+      { "key": "tags", "kind": "multiSelect" },
+      {
+        "key": "entries",
+        "kind": "rows",
+        "columns": [
+          { "key": "title", "kind": "text", "required": true },
+          { "key": "size", "kind": "bytes", "min": 1 }
+        ]
+      }
+    ],
+    "groups": [
+      {
+        "key": "options",
+        "fields": [{ "key": "enabled", "kind": "bool", "default": false }]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "input": { "n": null },
+      "settings": { "n": null, "enabled": false },
+      "errors": { "/n": "is required" }
+    },
+    {
+      "input": { "n": 99 },
+      "settings": { "n": 99, "enabled": false },
+      "errors": { "/n": "must be at most 4" }
+    },
+    {
+      "input": { "n": "3" },
+      "settings": { "n": 3, "enabled": false },
+      "errors": {}
+    },
+    {
+      "input": { "n": 2, "tags": 123 },
+      "settings": { "n": 2, "tags": 123, "enabled": false },
+      "errors": { "/tags": "must be a list" }
+    },
+    {
+      "input": {
+        "n": "0x2",
+        "tags": ["a"],
+        "entries": [{ "title": "A", "size": "2e2" }]
+      },
+      "settings": {
+        "n": 2,
+        "tags": ["a"],
+        "enabled": false,
+        "entries": [{ "title": "A", "size": 200 }]
+      },
+      "errors": {}
+    },
+    {
+      "input": { "n": 1, "entries": [{ "size": "0" }], "enabled": true },
+      "settings": { "n": 1, "entries": [{ "size": 0 }], "enabled": true },
+      "errors": {
+        "/entries/0/title": "is required",
+        "/entries/0/size": "must be at least 1"
+      }
+    }
+  ]
+}

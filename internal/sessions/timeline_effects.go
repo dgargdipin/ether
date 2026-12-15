@@ -81,11 +81,34 @@ func (b *Broker) applyTimelineEffects(ctx context.Context, s *brokerSession, v *
 			observer.ObserveClientThroughput(s.playID, t.ThroughputBps)
 		}
 	}
-	if progress, ok := b.deps.Playback.(core.PlaybackTimeline); ok {
+	switch progress := b.deps.Playback.(type) {
+	case interface {
+		PlaybackSessionProgress(string, time.Duration, string)
+	}:
+		if !b.applyJellyfinTimeline(s, t) {
+			progress.PlaybackSessionProgress(s.playID, t.Position, t.State)
+		}
+	case core.PlaybackTimeline:
 		progress.PlaybackProgress(s.public.ViewerID, s.clientID, s.public.Item, t.Position, t.State)
+	}
+	if t.State == "playing" && !t.DecoderError && !t.SourceError {
+		b.noteStartupVideoSuccess(ctx, s)
 	}
 	if b.deps.OnTimeline != nil {
 		b.deps.OnTimeline(v, s.public.Item, t.Position, t.Duration, t.State)
 	}
 	b.publish(ctx, sessionEvent("SessionUpdated", s.public, &t))
+}
+
+func (b *Broker) applyJellyfinTimeline(s *brokerSession, t frontend.Timeline) bool {
+	if s.live || s.public.Protocol != "jellyfin" {
+		return false
+	}
+	progress, ok := b.deps.Playback.(interface {
+		JellyfinSessionProgress(string, time.Duration, string, bool)
+	})
+	if ok {
+		progress.JellyfinSessionProgress(s.playID, t.Position, t.State, t.Started)
+	}
+	return ok
 }

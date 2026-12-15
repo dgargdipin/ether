@@ -39,6 +39,11 @@ func newAnonBroker(state *anonState, device frontend.Device) frontendtest.Sessio
 		},
 		ServeMediaFunc: func(w http.ResponseWriter, r *http.Request) {
 			state.served = append(state.served, r.URL.Path)
+			if strings.HasSuffix(r.URL.Path, ".m3u8") {
+				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+				_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-ENDLIST\n"))
+				return
+			}
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write([]byte("bytes"))
 		},
@@ -197,7 +202,7 @@ func TestAnonymousHLSStreamRidesSession(t *testing.T) {
 	r := httptest.NewRequest("GET", "/jellyfin/Videos/"+ids.RatingKeyGUID(5)+"/master.m3u8", nil)
 	r.Header.Set("X-Test-IP", "192.0.2.1")
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusTemporaryRedirect || w.Header().Get("Location") != "/jellyfin/sessions/media/session-1/scoped/index.m3u8" {
+	if w.Code != http.StatusOK || w.Header().Get("Location") != "" || w.Header().Get("Content-Type") != "application/x-mpegURL" || len(state.served) != 1 || state.served[0] != "/sessions/media/session-1/scoped/index.m3u8" {
 		t.Fatalf("anonymous HLS = %d %q", w.Code, w.Header().Get("Location"))
 	}
 	if len(state.startedTo) != 1 || state.startedTo[0] != "session-1" {
@@ -312,8 +317,8 @@ func TestAnonymousQueuePrefetchDefersOpen(t *testing.T) {
 	}
 }
 
-// A stream alias for an already-started HLS session must redirect straight to
-// its active master playlist instead of calling StartStream again at position 0.
+// A stream alias for an already-started HLS session must serve
+// its active playlist instead of calling StartStream again at position 0.
 func TestServeAliasSessionReusesActiveHLSMaster(t *testing.T) {
 	device := frontend.Device{ID: "tablet"}
 	startCalls := 0
@@ -325,15 +330,32 @@ func TestServeAliasSessionReusesActiveHLSMaster(t *testing.T) {
 			startCalls++
 			return "/sessions/media/hls-session/scoped/master.m3u8", nil
 		},
+		ServeMediaFunc: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			switch r.URL.Path {
+			case "/sessions/media/hls-session/scoped/master.m3u8":
+				_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000\nbase/index.m3u8\n"))
+			case "/sessions/media/hls-session/scoped/base/index.m3u8":
+				_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4,\n0.ts\n#EXT-X-ENDLIST\n"))
+			default:
+				t.Fatalf("unexpected broker path %s", r.URL.Path)
+			}
+		},
 	}
 	inst := mountAnonTest(t, "jellyfin", broker)
-	r := httptest.NewRequest("GET", "/jellyfin/Videos/"+ids.RatingKeyGUID(5)+"/master.m3u8?PlaySessionId=hls-session", nil)
-	r.Header.Set("X-Emby-Token", "grant")
-	r.Header.Set("X-Emby-Device-Id", "tablet")
-	w := httptest.NewRecorder()
-	inst.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusTemporaryRedirect || w.Header().Get("Location") != "/jellyfin/sessions/media/hls-session/scoped/master.m3u8" || startCalls != 0 {
-		t.Fatalf("HLS alias = %d loc=%q startCalls=%d, want 307 without restarting stream", w.Code, w.Header().Get("Location"), startCalls)
+	for _, tc := range []struct{ name, want string }{
+		{"master.m3u8", "main.m3u8?MediaGrant=scoped&MediaResource=base%2Findex.m3u8&PlaySessionId=hls-session"},
+		{"main.m3u8", "hls1/base/0.ts?MediaGrant=scoped&PlaySessionId=hls-session"},
+	} {
+		r := httptest.NewRequest("GET", "/jellyfin/Videos/"+ids.RatingKeyGUID(5)+"/"+tc.name+"?PlaySessionId=hls-session", nil)
+		r.Header.Set("X-Emby-Token", "grant")
+		r.Header.Set("X-Emby-Device-Id", "tablet")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK || w.Header().Get("Location") != "" || w.Header().Get("Content-Type") != "application/x-mpegURL" ||
+			!strings.Contains(w.Body.String(), "\n"+tc.want+"\n") || startCalls != 0 {
+			t.Fatalf("%s = %d %v %q, stream starts = %d", tc.name, w.Code, w.Header(), w.Body.String(), startCalls)
+		}
 	}
 }
 

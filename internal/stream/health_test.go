@@ -253,7 +253,9 @@ func TestCheckStatStreamFailsFastOnConfirmedMiss(t *testing.T) {
 	}
 	hf.mu.Lock()
 	defer hf.mu.Unlock()
-	if len(hf.wants) != 2 {
+	// A confirmed miss cancels outstanding body probes, so they may stop
+	// before reaching the provider; never more than the two issued.
+	if len(hf.wants) > 2 {
 		t.Fatalf("CheckBodyPart calls = %d", len(hf.wants))
 	}
 	for _, w := range hf.wants {

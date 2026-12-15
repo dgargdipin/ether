@@ -51,7 +51,7 @@ func (*Service) NewContinue(o frontend.ContinueOptions) frontend.Continue {
 	c := Continue{
 		ShowOnDeck: o.ShowOnDeck, PrepareShowOnDeck: o.PrepareShowOnDeck, PrefetchTitles: o.PrefetchTitles,
 		Filter: o.Filter, State: o.State, Now: o.Now, Grandchildren: o.Grandchildren,
-		NextEpisode: o.NextEpisode, NextEpisodes: o.NextEpisodes, Visible: o.Visible,
+		NextEpisode: o.NextEpisode, NextEpisodes: o.NextEpisodes, Visible: o.Visible, PreloadRatings: o.PreloadRatings,
 		SameDayUnavailable: o.SameDayUnavailable, GetTitles: o.GetTitles, SectionAllowed: o.SectionAllowed,
 		OnError: o.OnError, FavoriteShows: o.FavoriteShows, Unrestricted: o.Unrestricted,
 	}
@@ -67,7 +67,7 @@ func (*Service) NewHomeSelection(o frontend.HomeSelectionOptions) frontend.HomeS
 	return HomeSelection{Source: o.Source, Visibility: o.Visibility, Restricted: o.Restricted}
 }
 func (*Service) NewScopedCollection(o frontend.ScopedCollectionOptions) frontend.ScopedCollection {
-	return ScopedCollection{Collections: o.Collections, Visibility: o.Visibility, Now: o.Now, Unrestricted: o.Unrestricted, TitleAllowed: o.TitleAllowed, Openable: o.Openable}
+	return ScopedCollection{Collections: o.Collections, Visibility: o.Visibility, Now: o.Now, Unrestricted: o.Unrestricted, TitleAllowed: o.TitleAllowed, PreloadRatings: o.PreloadRatings, Openable: o.Openable}
 }
 func (*Service) NewPlaylistSelection(o frontend.PlaylistSelectionOptions) frontend.PlaylistSelection {
 	return PlaylistSelection{Playlists: o.Playlists, Collections: o.Collections, Visibility: o.Visibility, Children: o.Children, Grandchildren: o.Grandchildren}

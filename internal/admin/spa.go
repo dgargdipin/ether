@@ -19,10 +19,10 @@ func ConsoleBuilt() bool {
 // falls back to index.html so client-side routes survive reloads.
 func (h *Handler) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if h.ui != nil {
-		serveSPAFrom(w, r, h.ui)
+		serveSPAFrom(w, r, h.ui, h.allowVelaPreview)
 		return
 	}
-	serveSPA(w, r)
+	serveSPA(w, r, h.allowVelaPreview)
 }
 
 // Shell serves the console's static files without its API, for a server
@@ -43,20 +43,20 @@ func Shell() http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'; "+consoleScriptPolicy())
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		serveSPA(w, r2)
+		serveSPA(w, r2, nil)
 	})
 }
 
-func serveSPA(w http.ResponseWriter, r *http.Request) {
+func serveSPA(w http.ResponseWriter, r *http.Request, indexHeaders http.HandlerFunc) {
 	sub, err := fs.Sub(distFS, "dist")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "embedded UI unavailable")
 		return
 	}
-	serveSPAFrom(w, r, sub)
+	serveSPAFrom(w, r, sub, indexHeaders)
 }
 
-func serveSPAFrom(w http.ResponseWriter, r *http.Request, sub fs.FS) {
+func serveSPAFrom(w http.ResponseWriter, r *http.Request, sub fs.FS, indexHeaders http.HandlerFunc) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET is supported here")
 		return
@@ -66,6 +66,9 @@ func serveSPAFrom(w http.ResponseWriter, r *http.Request, sub fs.FS) {
 		name = "index.html"
 	}
 	if name == "index.html" || !fileExists(sub, name) {
+		if indexHeaders != nil {
+			indexHeaders(w, r)
+		}
 		serveIndex(w, r, sub)
 		return
 	}

@@ -54,7 +54,7 @@ func (c *itemJSONCache) put(gen itemJSONGen, key string, frag []byte) {
 
 func dynamicItemKey(key string) bool {
 	switch key {
-	case "UserData", "ImageTags", "BackdropImageTags", "ImageBlurHashes", "PrimaryImageAspectRatio", "PrimaryImageTag", "SeriesPrimaryImageTag", "ParentPrimaryImageTag", "ParentLogoImageTag", "ParentBackdropImageTags", "MediaSources", "Path":
+	case "UserData", "ImageTags", "BackdropImageTags", "ImageBlurHashes", "PrimaryImageAspectRatio", "PrimaryImageTag", "SeriesPrimaryImageTag", "SeriesThumbImageTag", "ParentThumbImageTag", "ParentThumbItemId", "ParentPrimaryImageTag", "AlbumPrimaryImageTag", "ParentLogoImageTag", "ParentBackdropImageTags", "MediaSources", "Path":
 		return true
 	default:
 		return false

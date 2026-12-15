@@ -1,0 +1,550 @@
+{
+  "config": {
+    "vela": {},
+    "posters": {
+      "accounts": {
+        "postersplus": {
+          "enabled": false,
+          "baseUrl": "",
+          "apiKey": "",
+          "urlTemplate": "",
+          "profile": ""
+        },
+        "xrdb": {
+          "enabled": false,
+          "baseUrl": "",
+          "apiKey": "",
+          "urlTemplate": "",
+          "profile": ""
+        },
+        "betterposters": {
+          "enabled": false,
+          "baseUrl": "",
+          "apiKey": "",
+          "urlTemplate": "",
+          "profile": ""
+        },
+        "rpdb": {
+          "enabled": false,
+          "baseUrl": "",
+          "apiKey": "",
+          "urlTemplate": "",
+          "profile": ""
+        },
+        "custom": {
+          "enabled": false,
+          "baseUrl": "",
+          "apiKey": "",
+          "urlTemplate": "",
+          "profile": ""
+        }
+      },
+      "enabled": false,
+      "source": "",
+      "baseUrl": "",
+      "apiKey": "",
+      "urlTemplate": "",
+      "profile": ""
+    },
+    "availability": {
+      "disableMovieEvidenceGate": false,
+      "movieEvidenceDays": 0,
+      "monitor": true,
+      "verify": false,
+      "preferVerified": true,
+      "newlyAvailable": true,
+      "indexerIds": null,
+      "debrid": true,
+      "pollMinutes": 15,
+      "maxPages": 5,
+      "feedRequests": 400,
+      "checkRequests": 100,
+      "grabs": 20,
+      "checks": 20,
+      "pluginUsenetChecks": 20,
+      "checkBytes": 536870912,
+      "reservePercent": 80,
+      "mode": "playable"
+    },
+    "server": {
+      "mediaDelivery": "auto",
+      "startupAnimation": true,
+      "port": 32400,
+      "bindAddress": "0.0.0.0",
+      "friendlyName": "Ether",
+      "machineIdentifier": "fixed",
+      "logLevel": "info",
+      "defaultStreamLimit": 2,
+      "maxStreams": 0
+    },
+    "plex": {
+      "fileCheckTimeout": "2s",
+      "token": "",
+      "clientIdentifier": "fixed",
+      "ownerPlexId": 0,
+      "ownerUsername": "",
+      "claimed": false,
+      "remoteAccess": false,
+      "useUpnp": true,
+      "publicPort": 0,
+      "publicHost": "",
+      "customUrls": null,
+      "certFile": "",
+      "keyFile": "",
+      "certHash": "",
+      "secureConnections": "preferred"
+    },
+    "usenet": {
+      "releaseHealth": {},
+      "repair": {
+        "adaptiveSummaries": true,
+        "enabled": false,
+        "summaryRows": 4,
+        "maxDownloadBytes": 536870912,
+        "liveWait": "2s",
+        "aheadWait": "1m30s"
+      },
+      "providers": null,
+      "minIdle": 2
+    },
+    "indexers": null,
+    "clientIdentity": {},
+    "prowlarr": {
+      "url": "",
+      "apiKey": "",
+      "dailyLimit": 0,
+      "dailyGrabs": 0,
+      "priority": 0
+    },
+    "cache": {
+      "dir": "/var/lib/ether/cache",
+      "budgetBytes": 53687091200,
+      "prefetchNextEpisode": true,
+      "prefetchBytes": 67108864,
+      "keepInProgressWarm": true,
+      "nextEpisodeAt": 0.8,
+      "inProgressPinMaxAge": "720h0m0s",
+      "inProgressPinPercent": 50
+    },
+    "catalog": {
+      "showUpcomingEpisodes": false,
+      "showUpcomingMovies": false,
+      "hideFranchiseCollections": false,
+      "tvdbKey": "",
+      "tmdbKey": "",
+      "tmdbDisabled": false,
+      "language": "en-US",
+      "region": "US",
+      "minPopularity": 5,
+      "minVotes": 100,
+      "includeAdult": false,
+      "refreshInterval": "24h0m0s"
+    },
+    "resolver": {
+      "healthRace": 0,
+      "optimisticStart": false,
+      "healthSamples": 12,
+      "searchCacheTtl": "6h0m0s",
+      "unavailableCooloff": "24h0m0s",
+      "maxCandidates": 3,
+      "sameQualityAlternatives": 1,
+      "oneVersionPerResolution": false,
+      "preferDirectVersions": "prefer",
+      "offerHigherVersions": false,
+      "blockedGroups": null,
+      "blockedTerms": null
+    },
+    "quality": {
+      "profiles": [
+        {
+          "qualityOrder": [
+            {
+              "name": "2160p",
+              "qualities": [
+                "remux-2160",
+                "bluray-2160",
+                "webdl-2160",
+                "webrip-2160",
+                "hdtv-2160",
+                "dvd-2160",
+                "unknown-2160"
+              ]
+            },
+            {
+              "name": "1080p",
+              "qualities": [
+                "remux-1080",
+                "bluray-1080",
+                "webdl-1080",
+                "webrip-1080",
+                "hdtv-1080",
+                "dvd-1080",
+                "unknown-1080"
+              ]
+            },
+            {
+              "name": "720p",
+              "qualities": [
+                "remux-720",
+                "bluray-720",
+                "webdl-720",
+                "webrip-720",
+                "hdtv-720",
+                "dvd-720",
+                "unknown-720"
+              ]
+            }
+          ],
+          "customFormatScores": {
+            "ether:atmos": 3,
+            "ether:atmos-passthrough": 5,
+            "ether:audio-aac": 4,
+            "ether:audio-ac3": 8,
+            "ether:audio-direct": 10,
+            "ether:audio-dtshd": 12,
+            "ether:audio-eac3": 16,
+            "ether:audio-transcode": -15,
+            "ether:audio-truehd": 20,
+            "ether:bluray": 6000,
+            "ether:chapters": 3,
+            "ether:codec-av1": 12,
+            "ether:codec-h264": 6,
+            "ether:codec-hevc": 18,
+            "ether:dolby-vision": 500,
+            "ether:dvd": 3,
+            "ether:hdr": 500,
+            "ether:hdr10": 8,
+            "ether:hdtv": 3,
+            "ether:low-bitrate": -60,
+            "ether:past-retention": -20,
+            "ether:remux": 8000,
+            "ether:repack-proper": 6,
+            "ether:series-year-differs": -10000,
+            "ether:tone-mapping": -15,
+            "ether:video-transcode": -20,
+            "ether:viewer-language": 20000,
+            "ether:viewer-subtitles": 15,
+            "ether:webdl": 4000,
+            "ether:webrip": 2000
+          },
+          "name": "4K",
+          "maxHeight": 2160,
+          "minHeight": 720,
+          "allowHdr": true,
+          "allowDolbyVision": true,
+          "minSizeMbPerMin": 15,
+          "maxSizeMbPerMin": 1000,
+          "preferredLanguages": null,
+          "audioLanguageMode": "preferred",
+          "allowCam": false
+        },
+        {
+          "qualityOrder": [
+            {
+              "name": "1080p",
+              "qualities": [
+                "remux-1080",
+                "bluray-1080",
+                "webdl-1080",
+                "webrip-1080",
+                "hdtv-1080",
+                "dvd-1080",
+                "unknown-1080"
+              ]
+            },
+            {
+              "name": "720p",
+              "qualities": [
+                "remux-720",
+                "bluray-720",
+                "webdl-720",
+                "webrip-720",
+                "hdtv-720",
+                "dvd-720",
+                "unknown-720"
+              ]
+            }
+          ],
+          "customFormatScores": {
+            "ether:atmos": 3,
+            "ether:atmos-passthrough": 5,
+            "ether:audio-aac": 4,
+            "ether:audio-ac3": 8,
+            "ether:audio-direct": 10,
+            "ether:audio-eac3": 12,
+            "ether:audio-transcode": -15,
+            "ether:bluray": 3000,
+            "ether:chapters": 3,
+            "ether:codec-h264": 12,
+            "ether:codec-hevc": 6,
+            "ether:dolby-vision": 200,
+            "ether:dvd": 3,
+            "ether:hdr": 200,
+            "ether:hdtv": 1000,
+            "ether:low-bitrate": -60,
+            "ether:past-retention": -20,
+            "ether:remux": 3,
+            "ether:repack-proper": 6,
+            "ether:series-year-differs": -5000,
+            "ether:tone-mapping": -15,
+            "ether:video-transcode": -20,
+            "ether:viewer-language": 10000,
+            "ether:viewer-subtitles": 15,
+            "ether:webdl": 4000,
+            "ether:webrip": 2000
+          },
+          "name": "1080p",
+          "maxHeight": 1080,
+          "minHeight": 720,
+          "allowHdr": false,
+          "allowDolbyVision": false,
+          "minSizeMbPerMin": 5,
+          "maxSizeMbPerMin": 150,
+          "preferredLanguages": null,
+          "audioLanguageMode": "preferred",
+          "allowCam": false
+        },
+        {
+          "qualityOrder": [
+            {
+              "name": "720p",
+              "qualities": [
+                "remux-720",
+                "bluray-720",
+                "webdl-720",
+                "webrip-720",
+                "hdtv-720",
+                "dvd-720",
+                "unknown-720"
+              ]
+            },
+            {
+              "name": "576p",
+              "qualities": [
+                "remux-576",
+                "bluray-576",
+                "webdl-576",
+                "webrip-576",
+                "hdtv-576",
+                "dvd-576",
+                "unknown-576"
+              ]
+            },
+            {
+              "name": "480p",
+              "qualities": [
+                "remux-480",
+                "bluray-480",
+                "webdl-480",
+                "webrip-480",
+                "hdtv-480",
+                "dvd-480",
+                "unknown-480"
+              ]
+            }
+          ],
+          "customFormatScores": {
+            "ether:atmos": 3,
+            "ether:atmos-passthrough": 5,
+            "ether:audio-aac": 12,
+            "ether:audio-ac3": 8,
+            "ether:audio-direct": 10,
+            "ether:audio-eac3": 4,
+            "ether:audio-transcode": -15,
+            "ether:bluray": 2000,
+            "ether:chapters": 3,
+            "ether:codec-h264": 6,
+            "ether:dolby-vision": 200,
+            "ether:dvd": 3,
+            "ether:hdr": 200,
+            "ether:hdtv": 1000,
+            "ether:low-bitrate": -60,
+            "ether:past-retention": -20,
+            "ether:remux": 3,
+            "ether:repack-proper": 6,
+            "ether:series-year-differs": -5000,
+            "ether:tone-mapping": -15,
+            "ether:video-transcode": -20,
+            "ether:viewer-language": 10000,
+            "ether:viewer-subtitles": 15,
+            "ether:webdl": 4000,
+            "ether:webrip": 3000
+          },
+          "name": "720p",
+          "maxHeight": 720,
+          "minHeight": 480,
+          "allowHdr": false,
+          "allowDolbyVision": false,
+          "minSizeMbPerMin": 2,
+          "maxSizeMbPerMin": 60,
+          "preferredLanguages": null,
+          "audioLanguageMode": "preferred",
+          "allowCam": false
+        }
+      ],
+      "rules": [],
+      "default": "4K",
+      "sync": {
+        "enabled": false,
+        "lastRun": "0001-01-01T00:00:00Z"
+      },
+      "formatDefaults": 1
+    },
+    "transcode": {
+      "rtxVideo": {
+        "mode": "off",
+        "executablePath": "",
+        "sourceMaxHeight": 720,
+        "targetMaxHeight": 1080,
+        "quality": 2,
+        "maxConcurrent": 1
+      },
+      "seekPreviews": true,
+      "videoTranscoding": "on",
+      "ffmpegPath": "",
+      "ffprobePath": "",
+      "hwAccel": "auto",
+      "vaapiDevice": "",
+      "tempDir": "/var/lib/ether/transcode",
+      "pauseReleaseMinutes": 15,
+      "maxTranscodes": 2,
+      "remoteMaxBitrateKbps": 0,
+      "remoteUploadBudgetKbps": 0,
+      "fastStart": true,
+      "fastStartSegments": 2,
+      "fastStartSegment": "2s",
+      "fastStartMaxHeight": 720,
+      "abrLadder": true,
+      "abrLadderUnderCopy": true,
+      "vbvReservoir": true,
+      "vbvBufferSeconds": 8,
+      "throttleSeconds": 0,
+      "spikeGovernor": false,
+      "spikeMarginPercent": 125
+    },
+    "discMenus": {},
+    "trakt": {
+      "enabled": false,
+      "clientId": "",
+      "clientSecret": ""
+    },
+    "simkl": {
+      "enabled": false,
+      "clientId": "",
+      "clientSecret": ""
+    },
+    "mdblist": {
+      "enabled": false
+    },
+    "plexServers": {
+      "enabled": true
+    },
+    "openSubtitles": {
+      "automaticPreferred": false,
+      "enabled": false,
+      "apiKey": "",
+      "username": "",
+      "password": ""
+    },
+    "subdl": {
+      "enabled": false,
+      "apiKey": ""
+    },
+    "subsource": {
+      "enabled": false,
+      "apiKey": ""
+    },
+    "subtitles": {
+      "translateMissing": false
+    },
+    "liveTV": {
+      "latencyProfile": "auto"
+    },
+    "llm": {
+      "enabled": false,
+      "provider": "",
+      "baseUrl": "",
+      "apiKey": "",
+      "model": ""
+    },
+    "updates": {
+      "enabled": true,
+      "channel": "stable",
+      "autoUpdate": true,
+      "feedUrl": "",
+      "maintenanceStart": "03:00",
+      "maintenanceEnd": "06:00"
+    },
+    "plugins": {
+      "runtimeLimits": {}
+    },
+    "spike": {
+      "enabled": false,
+      "localFiles": null
+    },
+    "downloads": {
+      "enabled": true,
+      "allowFriends": false,
+      "maxConcurrent": 2,
+      "maxConcurrentPerUser": 1,
+      "diskBudgetBytes": 21474836480,
+      "expiry": "24h0m0s",
+      "maxHeight": 1080,
+      "limitUnit": "",
+      "limitAmount": 0,
+      "limitPeriod": "",
+      "noTranscode": false
+    },
+    "markers": {
+      "theIntroDb": true,
+      "apiKey": "",
+      "skipDb": false,
+      "skipDbApiKey": ""
+    },
+    "remuxdb": {
+      "enabled": false
+    },
+    "telemetry": {
+      "enabled": false
+    },
+    "personalize": {
+      "postPlay": true,
+      "postPlayPrebuffer": true,
+      "microReasons": true,
+      "sessionIntent": true,
+      "clockFormat": ""
+    },
+    "extras": {
+      "themeMusic": true,
+      "enabled": true,
+      "defaultOnMigrated": true,
+      "resolverTimeout": "20s",
+      "prewarmBytes": 50331648
+    },
+    "debrid": {
+      "providers": null,
+      "cachedOnly": true,
+      "removeUncached": true
+    },
+    "clients": {
+      "overrides": null
+    },
+    "database": {
+      "driver": "sqlite"
+    },
+    "indexerSites": {},
+    "outbound": {
+      "enabled": false,
+      "url": "",
+      "indexers": true,
+      "stremio": true,
+      "liveTV": true,
+      "debrid": true,
+      "usenet": true,
+      "metadata": false,
+      "plextv": false,
+      "extras": false
+    },
+    "setupComplete": false
+  }
+}

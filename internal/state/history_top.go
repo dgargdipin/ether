@@ -58,9 +58,8 @@ func (s *State) HistoryTop(ctx context.Context, q core.HistoryQuery, kind core.K
 		query = `SELECT rating_key,history_views,last_history FROM state_history_rank WHERE user_id=? AND kind=? AND history_views>0 ORDER BY history_views DESC,last_history DESC,rating_key LIMIT ?`
 		args = []any{q.UserID, int(kind), q.Limit}
 	} else {
-		where := []string{"rating_key>=?", "rating_key<?"}
-		const base int64 = 1000000000000000
-		args = []any{int64(kind) * base, int64(kind+1) * base}
+		where := []string{store.RatingKeyKindSQL("rating_key") + "=?"}
+		args = []any{int(kind)}
 		if q.UserID != 0 {
 			where = append(where, "user_id=?")
 			args = append(args, q.UserID)

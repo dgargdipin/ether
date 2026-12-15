@@ -20,8 +20,8 @@ func TestMetadataOverlayRatingAllowed(t *testing.T) {
 	if !MetadataOverlayRatingAllowed(kid, "PG", "PG") {
 		t.Fatal("matching cap should allow")
 	}
-	if !MetadataOverlayRatingAllowed(kid, "PG", "NR") {
-		t.Fatal("rated catalogue item with unrated overlay keeps catalogue rating")
+	if MetadataOverlayRatingAllowed(kid, "PG", "NR") {
+		t.Fatal("explicitly unrated overlay must be rejected for a capped viewer")
 	}
 	if MetadataOverlayRatingAllowed(kid, "PG", "R") {
 		t.Fatal("overlay stricter rating exceeding cap must be rejected")

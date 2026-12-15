@@ -14,7 +14,7 @@ import (
 )
 
 // TestMediaBrowserVideoChildUnderMusicArtist proves a branching video level
-// (MBItemType: "Video") under a MusicArtist renders as a playable Video item
+// (MBItemType: "MusicVideo") under a MusicArtist renders as a playable MusicVideo item
 // with MediaType="Video", IsFolder=false, ParentId=artistGUID, and video
 // MediaSources (not mislabelled as Audio or Folder).
 func TestMediaBrowserVideoChildUnderMusicArtist(t *testing.T) {
@@ -51,7 +51,7 @@ func TestMediaBrowserVideoChildUnderMusicArtist(t *testing.T) {
 		Key:         concertKey,
 		LibraryID:   77,
 		Type:        core.TypeMovie,
-		MBItemType:  "Video",
+		MBItemType:  "MusicVideo",
 		MediaClass:  core.MediaClassVideo,
 		MediaRole:   "concert",
 		ParentKey:   artistKey,
@@ -115,7 +115,7 @@ func TestMediaBrowserVideoChildUnderMusicArtist(t *testing.T) {
 		t.Fatalf("artist children len = %d, want 2: %+v", len(list.Items), list.Items)
 	}
 	vid := list.Items[1]
-	if vid["Type"] != "Video" || vid["MediaType"] != "Video" || vid["IsFolder"] != false || vid["ParentId"] != artistGUID {
+	if vid["Type"] != "MusicVideo" || vid["MediaType"] != "Video" || vid["IsFolder"] != false || vid["ParentId"] != artistGUID {
 		t.Fatalf("video child DTO = %+v, want Type=Video MediaType=Video IsFolder=false ParentId=%s", vid, artistGUID)
 	}
 
@@ -135,7 +135,7 @@ func TestMediaBrowserVideoChildUnderMusicArtist(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
 		t.Fatal(err)
 	}
-	if detail["Type"] != "Video" || detail["MediaType"] != "Video" || detail["IsFolder"] != false || detail["ParentId"] != artistGUID {
+	if detail["Type"] != "MusicVideo" || detail["MediaType"] != "Video" || detail["IsFolder"] != false || detail["ParentId"] != artistGUID {
 		t.Fatalf("concert detail DTO = %+v", detail)
 	}
 }
@@ -191,7 +191,7 @@ func TestMediaBrowserBranchingArtistCountsAndSeparatedLevels(t *testing.T) {
 		Key:         concertKey,
 		LibraryID:   78,
 		Type:        core.TypeMovie,
-		MBItemType:  "Video",
+		MBItemType:  "MusicVideo",
 		KindLevel:   "concert",
 		MediaClass:  core.MediaClassVideo,
 		MediaRole:   "concert",
@@ -235,7 +235,7 @@ func TestMediaBrowserBranchingArtistCountsAndSeparatedLevels(t *testing.T) {
 					if u == "musicalbum" && it.MBItemType == "MusicAlbum" {
 						matched = true
 					}
-					if u == "video" && it.MBItemType == "Video" {
+					if frontend.MatchesPluginMBType(u, it.MBItemType) && it.MBItemType == "MusicVideo" {
 						matched = true
 					}
 				}
@@ -287,7 +287,7 @@ func TestMediaBrowserBranchingArtistCountsAndSeparatedLevels(t *testing.T) {
 	// 3. IncludeItemTypes=Video returns Video only.
 	videosDTO := call("/Items?ParentId=" + artistGUID + "&IncludeItemTypes=Video")
 	videoItems, _ := videosDTO["Items"].([]any)
-	if len(videoItems) != 1 || videoItems[0].(map[string]any)["Type"] != "Video" {
+	if len(videoItems) != 1 || videoItems[0].(map[string]any)["Type"] != "MusicVideo" {
 		t.Fatalf("Video query items = %+v, want single Video", videoItems)
 	}
 

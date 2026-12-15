@@ -130,6 +130,41 @@ func (b *builder) acclaimed(t *core.Title, frac, min float64) bool {
 	return float64(t.VoteCount) >= need && weightedRating(t) >= min
 }
 
+// rankAcclaimed preserves the vote floors for titles with known vote counts.
+// Highly rated titles from sources without vote counts can fill a thin row,
+// after the titles with trustworthy ratings.
+func (b *builder) rankAcclaimed(src []core.Title, voteFraction, rating float64, minimum int, fitWeight, qualityWeight, popWeight float64) []candItem {
+	var trusted, uncounted []core.Title
+	for _, t := range src {
+		switch {
+		case b.acclaimed(&t, voteFraction, rating):
+			trusted = append(trusted, t)
+		case t.VoteCount == 0 && t.Rating >= rating:
+			uncounted = append(uncounted, t)
+		}
+	}
+	personal := b.personal()
+	score := func(t *core.Title, _, _ int, fit float64, why string) (float64, string) {
+		q := quality(t)
+		if t.VoteCount == 0 {
+			q = clamp((t.Rating-5.5)/3, 0, 1)
+		}
+		if !personal {
+			fit, why = 0, ""
+		}
+		return fitWeight*fit + qualityWeight*q + popWeight*popularity(t), withWhy(ratedPhrase(t), why)
+	}
+	items := b.rank(trusted, score)
+	if len(items) < minimum {
+		fallback := b.rankWith(uncounted, score, false)
+		for i := range fallback {
+			fallback[i].base *= 0.5
+		}
+		items = append(items, fallback...)
+	}
+	return items
+}
+
 // notable reports whether a title is known enough to recommend at all:
 // the vote floor; a fifth of it with current popularity; or a recent
 // release with at least minRecentVotes votes that is as popular as the

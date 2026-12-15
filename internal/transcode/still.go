@@ -83,11 +83,12 @@ func (m *Manager) ExtractStill(ctx context.Context, inputURL string, info core.M
 }
 
 func (m *Manager) extractStillAt(ctx context.Context, inputURL string, v *core.StreamInfo, seek time.Duration, maxWidth, maxHeight int) ([]byte, error) {
-	args := m.extractStillArgs(inputURL, v, seek, maxWidth, maxHeight)
+	st := m.hardware()
+	args := extractStillArgsFor(st.feat, inputURL, v, seek, maxWidth, maxHeight)
 	out := limitedBuffer{limit: stillMaxBytes}
 	stderr := newTailBuffer(20)
 	err := m.runner.Run(ctx, Command{
-		Path:       m.ffmpeg,
+		Path:       st.ffmpeg,
 		Args:       args,
 		Stdout:     &out,
 		Stderr:     &lineWriter{fn: stderr.add},
@@ -106,7 +107,7 @@ func (m *Manager) extractStillAt(ctx context.Context, inputURL string, v *core.S
 	return out.buf.Bytes(), nil
 }
 
-func (m *Manager) extractStillArgs(inputURL string, v *core.StreamInfo, seek time.Duration, maxWidth, maxHeight int) []string {
+func extractStillArgsFor(feat features, inputURL string, v *core.StreamInfo, seek time.Duration, maxWidth, maxHeight int) []string {
 	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error"}
 	args = append(args, inputSafetyArgs(inputURL, false)...)
 	args = append(args, httpInputArgs(inputURL, true)...)
@@ -120,7 +121,7 @@ func (m *Manager) extractStillArgs(inputURL string, v *core.StreamInfo, seek tim
 		streamMap = "0:" + strconv.Itoa(v.Index)
 	}
 	args = append(args, "-map", streamMap)
-	if vf := stillFilterChain(v, m.feat, maxWidth, maxHeight); vf != "" {
+	if vf := stillFilterChain(v, feat, maxWidth, maxHeight); vf != "" {
 		args = append(args, "-vf", vf)
 	}
 	args = append(args, "-frames:v", "1", "-an", "-sn", "-dn", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1")

@@ -15,6 +15,16 @@ func TrackEncodedResponse(w http.ResponseWriter, r *http.Request, playback Playb
 	return w, func() {}
 }
 
+// TrackExtraResponse meters an authenticated clip when the host supports it.
+func TrackExtraResponse(source any, w http.ResponseWriter, r *http.Request, row PlaySession) (http.ResponseWriter, *http.Request, func()) {
+	if tracker, ok := source.(interface {
+		TrackExtraMedia(http.ResponseWriter, *http.Request, PlaySession) (http.ResponseWriter, *http.Request, func())
+	}); ok {
+		return tracker.TrackExtraMedia(w, r, row)
+	}
+	return w, r, func() {}
+}
+
 // MeterMediaResponse observes the bytes written in a successful media response.
 func MeterMediaResponse(w http.ResponseWriter, record func(int)) http.ResponseWriter {
 	return &mediaDeliveryWriter{ResponseWriter: w, record: record}

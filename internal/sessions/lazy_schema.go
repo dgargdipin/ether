@@ -4,6 +4,9 @@ import "github.com/braedonsaunders/ether/internal/store"
 
 func init() {
 	store.RegisterAfter("sessions", "capability_headers")
+	store.Register("sessions", 14, `
+CREATE INDEX sessions_lazy_viewer_expiry ON sessions_lazy_streams(viewer_id,expires);
+CREATE INDEX sessions_delivery_header ON sessions_delivery_authority(header_digest);`)
 	// Counters include expired rows until explicit deletion. Do not prune during
 	// migration: an older node may still be transferring one of these capabilities.
 	// Grandfather existing rows, but never allow an oversized store to grow.

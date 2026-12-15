@@ -326,7 +326,7 @@
                 "id": 1000000000000348,
                 "key": "/library/parts/1000000000000348/1788220800/file.mkv",
                 "duration": 7020000,
-                "file": "/ether/Alien (1979).mkv",
+                "file": "/Movies/Alien (1979)/Alien (1979).mkv",
                 "container": "mkv"
               }
             ]
@@ -379,7 +379,7 @@
                 "id": 1000000000000550,
                 "key": "/library/parts/1000000000000550/1790812800/file.mkv",
                 "duration": 8340000,
-                "file": "/ether/Fjord Harbor (1999).mkv",
+                "file": "/Movies/Fjord Harbor (1999)/Fjord Harbor (1999).mkv",
                 "container": "mkv"
               }
             ]

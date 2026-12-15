@@ -95,7 +95,7 @@ func (a FrontendArtwork) RemoteCache() frontend.ArtworkImageCache {
 	if a.Server == nil {
 		return nil
 	}
-	return a.Server.images
+	return a.Server.svc().images
 }
 
 func (a FrontendArtwork) PaletteCache() frontend.ArtworkPaletteCache {
@@ -133,7 +133,7 @@ func withStoredPolicy(ctx context.Context) context.Context {
 // Ordinary Plex routes retain their existing catalogue Get refresh behavior.
 // Hub lists use the mirrored show for the playable check.
 func (s *Server) artworkTitle(ctx context.Context, key frontend.RatingKey) (*frontend.Title, error) {
-	if key.IsPluginKey() {
+	if s.isExpKindKey(key) {
 		return s.kindItem(ctx, FromContext(ctx), key)
 	}
 	if ctx != nil && ctx.Value(storedPolicyKey{}) != nil {

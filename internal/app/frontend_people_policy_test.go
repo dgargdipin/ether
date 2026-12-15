@@ -302,23 +302,11 @@ func TestVelaPersonDetailDoesNotWaitForWriter(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+credential)
 	r.Header.Set("X-Vela-Device-Id", device.ID)
 	w := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		inst.Handler().ServeHTTP(w, r)
-		close(done)
-	}()
-	blocked := false
-	select {
-	case <-done:
-	case <-time.After(500 * time.Millisecond):
-		blocked = true
-	}
-	if err := writer.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	<-done
+	// Keep the writer held until the handler returns. Any attempted write
+	// or writer-gate wait fails the checks below.
+	inst.Handler().ServeHTTP(w, r)
 	t.Logf("queries=%d rows=%d writes=%d lock_wait=%s", stats.Queries(), stats.Rows(), stats.Writes(), stats.LockWait())
-	if blocked || stats.Writes() != 0 || stats.LockWait() != 0 || w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"photo":{`)) {
-		t.Fatalf("person detail under writer contention: status=%d blocked=%t writes=%d lock_wait=%s", w.Code, blocked, stats.Writes(), stats.LockWait())
+	if stats.Writes() != 0 || stats.LockWait() != 0 || w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"photo":{`)) {
+		t.Fatalf("person detail under writer contention: status=%d writes=%d lock_wait=%s", w.Code, stats.Writes(), stats.LockWait())
 	}
 }

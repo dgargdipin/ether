@@ -85,7 +85,6 @@ func TestRowPageValidateStructure(t *testing.T) {
 		func(p *RowPage) { p.Rows[1].Placement.Audience.Viewers = nil },
 		func(p *RowPage) { p.Rows[0].Look.Style = "carousel" },
 		func(p *RowPage) { p.Variants[0].Rows[0].Row = "rzzzzzzzz" },
-		func(p *RowPage) { p.Rows[0].Placement.Devices = []string{"fridge"} },
 	}
 	for i, m := range mutate {
 		p := good

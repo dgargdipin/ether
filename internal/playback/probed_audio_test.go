@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // A per-language version slot leads the session's audio preference
@@ -127,6 +128,35 @@ func TestAudioProbedAcceptablePreferOriginal(t *testing.T) {
 	}
 }
 
+func TestAudioLanguageEvidenceCreditsUntaggedOriginalLanguage(t *testing.T) {
+	untaggedRemux := core.Release{
+		ID:   "cinephiles",
+		Name: "The.End.of.Oak.Street.2026.2160p.UHD.BluRay.REMUX.DV.HDR10Plus.HEVC.TrueHD.7.1.Atmos-CiNEPHiLES",
+	}
+	taggedWeb := core.Release{
+		ID:   "ubweb",
+		Name: "[Tao Chu Jue Ming Jie].The.End.of.Oak.Street.2026.2160p.HMAX.WEB-DL.DDP5.1.Atmos.DV.H.265.ENG-UBWEB",
+	}
+	if got := audioLanguageEvidenceFor(untaggedRemux, core.MediaInfo{}, []string{"en"}, "en"); got != core.AudioNamed {
+		t.Fatalf("untagged English-original evidence = %v, want AudioNamed (%v)", got, core.AudioNamed)
+	}
+	if got := audioLanguageEvidenceFor(untaggedRemux, core.MediaInfo{}, []string{"en"}, "ja"); got != core.AudioUnknown {
+		t.Fatalf("untagged Japanese-original evidence for English = %v, want AudioUnknown", got)
+	}
+	dubIndexer := untaggedRemux
+	dubIndexer.SourceLanguage = "de"
+	if got := audioLanguageEvidenceFor(dubIndexer, core.MediaInfo{}, []string{"en"}, "en"); got != core.AudioUnknown {
+		t.Fatalf("German-indexer untagged release evidence for English = %v, want AudioUnknown", got)
+	}
+
+	m := &Manager{ctx: context.Background()}
+	_, search := core.WithAudioSearch(context.Background(), nil)
+	alts := m.audioSearchAlternates(search, []string{"en"}, "", "en", []core.Release{untaggedRemux, taggedWeb})
+	if len(alts) != 2 || alts[0].ID != "cinephiles" || alts[1].ID != "ubweb" {
+		t.Fatalf("audioSearchAlternates reordered untagged original-language remux behind tagged WEB-DL: %+v", alts)
+	}
+}
+
 // Regression for #674: once a release is rejected for probed audio during a
 // start, content-equivalent reposts (same release name or payload hash under
 // distinct release IDs) must not be reopened/reprobed in a loop within the
@@ -182,5 +212,32 @@ func TestAudioRejectedReleaseNotRetriedViaReposts(t *testing.T) {
 	}
 	if probedByID["idx1-good"] != 1 {
 		t.Fatalf("idx1-good probe count = %d, want 1", probedByID["idx1-good"])
+	}
+}
+
+func TestOriginalAudioOnFirstPlayOfDualLanguageRemux(t *testing.T) {
+	rel := mkv("remux", 8<<20, time.Minute)
+	rel.Name = "Game.of.Thrones.S01E01.Der.Winter.naht.BluRay.2160p.HEVC.DTSMA.DL.Remux-TvR.mkv"
+	rel.AudioLanguages = []string{"ger", "eng", "English"}
+	h := newHarness(t, []*fakeRelease{rel}, []string{rel.ID})
+	profile := core.QualityProfile{Language: core.ProfileLanguageOriginal}
+	h.m.deps.SelectTitleProfile = func(core.ClientCaps, *core.User, core.RatingKey) core.QualityProfile {
+		return profile
+	}
+	title := h.catalog.titles[epKey]
+	title.ShowTitle, title.Language = "Game of Thrones", "en"
+	viewer := &core.User{ID: 2, AudioLanguages: []string{"de"}}
+	partial := core.MediaInfo{StreamListIncomplete: true, Streams: []core.StreamInfo{{Type: "audio", Language: "ger"}}}
+	if !h.m.probedAudioAcceptable(&session{title: title, user: *viewer}, profile, partial) {
+		t.Fatal("incomplete probe rejected the release on language")
+	}
+
+	ps := h.prepare(viewer, epKey, "remux-client")
+	if ps.Info.Estimated || ps.Info.StreamListIncomplete || len(ps.Info.Streams) != 4 {
+		t.Fatalf("first play tracks = %+v", ps.Info)
+	}
+	ps.Info.Streams[1].Default = true
+	if pos := frontend.PickAudio(ps.Info, viewer.AudioLanguages); pos != 2 {
+		t.Fatalf("audio position = %d, want the first English track", pos)
 	}
 }

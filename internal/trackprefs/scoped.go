@@ -2,10 +2,10 @@ package trackprefs
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"maps"
-	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/reqmemo"
@@ -39,12 +39,27 @@ func (s *Service) DeleteScopedField(ctx context.Context, user int64, scope, id, 
 	_, err := s.db.ExecContext(ctx, `DELETE FROM trackprefs_scoped WHERE user_id=? AND scope=? AND scope_id=? AND field=?`, user, scope, id, field)
 	if err == nil {
 		s.forgetRules()
-		reqmemo.Forget(ctx, scopedAllMemoKey(user))
 	}
 	return err
 }
 
 func (s *Service) PutScoped(ctx context.Context, user int64, scope, id string, value ScopedRules) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := putScoped(ctx, tx, user, scope, id, value); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.InvalidateTrackEdit(ctx)
+	return nil
+}
+
+func putScoped(ctx context.Context, tx *sql.Tx, user int64, scope, id string, value ScopedRules) error {
 	if user <= 0 || (scope != "device" && scope != "series" && scope != "library") || id == "" || len(id) > 128 || strings.ContainsAny(id, "\x00\r\n") {
 		return errors.New("invalid scoped track preference")
 	}
@@ -85,18 +100,9 @@ func (s *Service) PutScoped(ctx context.Context, user int64, scope, id string, v
 		return err
 	}
 	if value.AudioLanguages == nil && value.SubtitleLanguages == nil && value.SubtitleMode == nil && value.SubtitleAppearance == nil && value.MaxBitrateKbps == nil && value.MaxHeight == nil {
-		_, err := s.db.ExecContext(ctx, `DELETE FROM trackprefs_scoped WHERE user_id=? AND scope=? AND scope_id=?`, user, scope, id)
-		if err == nil {
-			s.forgetRules()
-			reqmemo.Forget(ctx, scopedAllMemoKey(user))
-		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM trackprefs_scoped WHERE user_id=? AND scope=? AND scope_id=?`, user, scope, id)
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	fields := map[string]any{}
 	if value.AudioLanguages != nil {
 		fields["audio"] = *value.AudioLanguages
@@ -136,11 +142,6 @@ func (s *Service) PutScoped(ctx context.Context, user int64, scope, id string, v
 			return e
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	s.forgetRules()
-	reqmemo.Forget(ctx, scopedAllMemoKey(user))
 	return nil
 }
 
@@ -160,20 +161,13 @@ func (s *Service) ScopedRules(ctx context.Context, user int64, scope Scope) (Rul
 func (s *Service) ScopedRulesWithSources(ctx context.Context, user int64, scope Scope) (Rules, map[string]string, error) {
 	key := rulesCacheKey{user: user, device: scope.Device, series: scope.Series, library: scope.Library}
 	s.mu.Lock()
-	if s.options.ViewerGeneration != nil {
-		if gen := s.options.ViewerGeneration(); gen != s.viewerGeneration {
-			s.viewerGeneration = gen
-			s.rulesGeneration++
-			s.rulesCache = nil
-		}
-	}
-	generation := s.rulesGeneration
+	generation := s.currentRulesGeneration()
 	if hit, ok := s.rulesCache[key]; ok {
 		s.mu.Unlock()
 		return cloneRules(hit.rules), maps.Clone(hit.sources), nil
 	}
 	s.mu.Unlock()
-	r, err := s.GetRules(ctx, user)
+	r, err := s.getRules(ctx, generation, user)
 	if err != nil {
 		return r, nil, err
 	}
@@ -191,7 +185,7 @@ func (s *Service) ScopedRulesWithSources(ctx context.Context, user int64, scope 
 			}
 		}
 	}
-	if _, ok, err := s.storedRules(ctx, user); err != nil {
+	if _, ok, err := s.storedRules(ctx, generation, user); err != nil {
 		return r, nil, err
 	} else if ok {
 		for _, field := range scopedFields {
@@ -205,7 +199,7 @@ func (s *Service) ScopedRulesWithSources(ctx context.Context, user int64, scope 
 		if entry.id == "" {
 			continue
 		}
-		stored, e := s.scopedRows(ctx, user, entry.kind, entry.id)
+		stored, e := s.scopedRows(ctx, generation, user, entry.kind, entry.id)
 		if e != nil {
 			return r, nil, e
 		}
@@ -273,16 +267,12 @@ func LimitBitrate(existing, preference int) int {
 type scopedRow struct{ field, raw string }
 type scopedLookupKey struct{ kind, id string }
 
-func scopedAllMemoKey(user int64) string {
-	return "trackprefs:scoped-all:" + strconv.FormatInt(user, 10)
-}
-
 // scopedRows reads one scope's overrides. Within a request memo, all of the
-// viewer's scoped overrides are read once so a hub or shelf of 20+ items never
+// viewer's scoped overrides are read once per generation so a hub or shelf of 20+ items never
 // issues one trackprefs_scoped query per item.
-func (s *Service) scopedRows(ctx context.Context, user int64, kind, id string) ([]scopedRow, error) {
+func (s *Service) scopedRows(ctx context.Context, generation uint64, user int64, kind, id string) ([]scopedRow, error) {
 	if reqmemo.Active(ctx) {
-		all, err := reqmemo.Do(ctx, scopedAllMemoKey(user), func() (map[scopedLookupKey][]scopedRow, error) {
+		all, err := reqmemo.Do(ctx, s.rulesMemoKey("scoped-all", generation, user), func() (map[scopedLookupKey][]scopedRow, error) {
 			rows, err := s.db.QueryContext(ctx, `SELECT scope,scope_id,field,value FROM trackprefs_scoped WHERE user_id=?`, user)
 			if err != nil {
 				return nil, err

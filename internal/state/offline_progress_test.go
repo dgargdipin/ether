@@ -20,7 +20,7 @@ func TestOfflineProgressMergesByObservationAndPreservesCompletion(t *testing.T) 
 	}
 
 	var events []Event
-	s.Subscribe(func(ev Event) { events = append(events, ev) })
+	flush, _ := subscribeTest(t, s, func(ev Event) { events = append(events, ev) })
 	report := func(observed, received time.Time, position time.Duration) frontend.TimelinePersistenceResult {
 		t.Helper()
 		got, err := s.ApplyOfflineProgress(ctx, 1, key, frontend.OfflineProgress{
@@ -38,12 +38,14 @@ func TestOfflineProgressMergesByObservationAndPreservesCompletion(t *testing.T) 
 			t.Fatalf("stale completion changed current progress: %+v", got)
 		}
 	}
+	flush()
 	if len(events) != 0 {
 		t.Fatalf("stale reports emitted events: %+v", events)
 	}
 	if got := report(received.Add(time.Hour), received, 90*time.Minute); !got.Completed || got.ViewCount != 1 {
 		t.Fatalf("future report at the completion threshold: %+v", got)
 	}
+	flush()
 	for _, ev := range events {
 		if !ev.At.Equal(received) || !ev.Offline {
 			t.Fatalf("sync event lost its clamped observation: %+v", ev)

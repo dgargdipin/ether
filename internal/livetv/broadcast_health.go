@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // sanitizeDiagnostics drops URLs (relay grants, provider tokens) from decoder
@@ -11,7 +12,7 @@ import (
 func sanitizeDiagnostics(s string) string {
 	s = logredact.Source(s)
 	if len(s) > 900 {
-		s = s[:900] + "…"
+		s = textclip.Bytes(s, 900) + "…"
 	}
 	return s
 }
@@ -49,7 +50,7 @@ func (b *broadcast) logHealth(reason string, now, scheduled time.Time) {
 	if b.holdMode != "" {
 		attrs = append(attrs, "hold", b.holdMode, "holdFor", now.Sub(b.holdSince).Round(time.Millisecond))
 	}
-	if b.current != nil && reason != "periodic" {
+	if b.current != nil && (reason != "periodic" || len(b.current.frames) == 0) {
 		d := b.current.decoder
 		if wrapped, ok := d.(*overlayDecoder); ok {
 			d = wrapped.Decoder
@@ -64,6 +65,12 @@ func (b *broadcast) logHealth(reason string, now, scheduled time.Time) {
 	b.mu.Lock()
 	for id, r := range b.renditions {
 		attrs = append(attrs, "rendition", id, "queued", r.queue.pending())
+		if source, ok := r.encoder.(interface{ VideoBackend() string }); ok {
+			attrs = append(attrs, "videoOutput", source.VideoBackend())
+		}
+		if source, ok := r.encoder.(interface{ RealtimeSpeed() float64 }); ok {
+			attrs = append(attrs, "encodeSpeed", source.RealtimeSpeed())
+		}
 		if index := r.encoder.Segments(); index != nil {
 			if latest, ok := index.Latest(); ok {
 				attrs = append(attrs, "publishedLead", time.Until(latest.Start.Add(latest.Duration)).Round(time.Millisecond))
@@ -86,9 +93,13 @@ func (p *providerBroadcastPlanner) healthAttrs() []any {
 	if a == nil || a.link == nil {
 		return []any{"source", "none"}
 	}
+	attrs := []any{"source", a.src.ID}
+	if reason := a.link.decode.FallbackReason(); reason != "" {
+		attrs = append(attrs, "videoInput", "CPU", "videoInputFallback", reason)
+	}
 	h, ok := p.s.inputHealth(a.link.ss)
 	if !ok {
-		return []any{"source", a.src.ID, "transport", "unknown", "grant", p.s.healthGrant(a.link.ss) != nil}
+		return append(attrs, "transport", "unknown", "grant", p.s.healthGrant(a.link.ss) != nil)
 	}
 	behind := any("unknown")
 	p.mu.Lock()
@@ -105,11 +116,11 @@ func (p *providerBroadcastPlanner) healthAttrs() []any {
 		}
 		behind = d.Round(time.Millisecond)
 	}
-	return []any{"source", a.src.ID, "transport", h.Kind, "behindLive", behind,
+	return append(attrs, "transport", h.Kind, "behindLive", behind,
 		"reserve", h.ReserveDepth.Round(time.Millisecond), "reserveTarget", h.Target, "paceAhead", h.PaceAhead.Round(time.Millisecond), "readers", h.Readers, "readerSpread", h.Spread.Round(time.Millisecond),
 		"dataAge", h.DataAge.Round(time.Millisecond), "stallAfter", h.StallAfter.Round(time.Millisecond),
 		"liveSocket", h.LiveSocket, "providerStalled", h.Stalled, "failed", h.Failed,
-		"reconnects", h.Reconnects, "kbps", h.Bitrate / 1000}
+		"reconnects", h.Reconnects, "kbps", h.Bitrate/1000)
 }
 
 func (q *broadcastFrameQueue) pending() int {
@@ -130,6 +141,65 @@ func (p *providerBroadcastPlanner) refillInput() {
 	if a != nil && a.link != nil {
 		p.s.refillSteadyInput(a.link.ss)
 	}
+}
+
+const slowDecodeWindow = 6 * time.Second
+
+// observeDecodeRate runs on the output clock. Measure complete A/V pairs
+// while the decoded queue is thin enough that playout is not backpressuring
+// the decoder. Confirm the provider had media to decode before requesting CPU
+// recovery. The reader's pace clock can re-anchor independently of decoding.
+func (d *providerBroadcastDecoder) observeDecodeRate(now time.Time, decodedAhead time.Duration) {
+	if d.inputHealth == nil || d.decodeSlowReported {
+		return
+	}
+	if decodedAhead > 120*time.Millisecond {
+		d.decodeWindowAt = time.Time{}
+		return
+	}
+	if now.Sub(d.decodeSampleAt) < 250*time.Millisecond {
+		return
+	}
+	if now.Sub(d.decodeSampleAt) > time.Second {
+		d.decodeWindowAt = time.Time{}
+	}
+	d.decodeSampleAt = now
+	h := d.inputHealth()
+	if h.Stalled || h.Failed || !(h.Kind == "ts" && h.LiveSocket || h.Kind == "hls" && h.Connected) {
+		d.decodeWindowAt = time.Time{}
+		return
+	}
+	pairs := d.decodedPairs.Load()
+	sameInput := !d.decodeWindowAt.IsZero() && h.Reconnects == d.decodeWindowHealth.Reconnects &&
+		h.FormatGeneration == d.decodeWindowHealth.FormatGeneration
+	if sameInput {
+		elapsed := now.Sub(d.decodeWindowAt)
+		if elapsed < slowDecodeWindow {
+			return
+		}
+		decoded := time.Duration(pairs-d.decodeWindowPairs) * d.frame
+		// Allow ordinary scheduling jitter and the reserve pacer's 0.965x
+		// rate. A decoder sustaining 0.9x falls below this threshold.
+		if decoded > 0 && decoded < elapsed*94/100 && enoughDecodeInput(d.decodeWindowHealth, h, elapsed) {
+			d.decodeSlowReported = true
+			d.slowVideo.Store(true)
+		}
+	}
+	d.decodeWindowAt, d.decodeWindowPairs, d.decodeWindowHealth = now, pairs, h
+}
+
+func enoughDecodeInput(start, end UpstreamHealth, elapsed time.Duration) bool {
+	if min(start.ReserveDepth, end.ReserveDepth) >= 500*time.Millisecond {
+		return true
+	}
+	if end.Kind == "ts" && start.EdgePTS >= 0 && end.EdgePTS >= 0 {
+		// A decoder can read ahead into its own buffers. The tap's media
+		// clock still measures incoming supply when the reader reserve is low.
+		ticks := (end.EdgePTS - start.EdgePTS + tsWrap) % tsWrap
+		advanced := time.Duration(ticks) * time.Second / tsClockHz
+		return advanced >= elapsed*96/100 && advanced <= elapsed*3/2
+	}
+	return false
 }
 
 // growLead reports that the frame clock may tick a little early to raise a

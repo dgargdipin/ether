@@ -69,7 +69,7 @@ func (s *Session) swapPictureCrop(ctx context.Context, input string, info core.M
 		return nil, fmt.Errorf("%w: unverified replacement picture input", ErrIncompatibleSwap)
 	}
 	out := &pictureSample{limit: width * height * frames}
-	if err := s.encoderRun(ctx, Command{Path: s.m.ffmpeg, Args: args, Stdout: out, Stderr: io.Discard}); err != nil {
+	if err := s.encoderRun(ctx, Command{Path: s.hardware().ffmpeg, Args: args, Stdout: out, Stderr: io.Discard}); err != nil {
 		s.log.Warn("replacement picture sample failed", "at", at, "timedOut", ctx.Err() != nil)
 		return nil, fmt.Errorf("%w: replacement picture sample unavailable", ErrIncompatibleSwap)
 	}

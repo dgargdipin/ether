@@ -68,20 +68,30 @@ func Check(ctx context.Context, pkg *Package) (rep Report) {
 		return rep
 	}
 
+	stringsByLocale := checkPackageFiles(ctx, &rep, man, pkg.Files)
+	checkMediaKinds(&rep, man)
+
+	// 5. Runtime checks (hosted WASM/JS/TS or remote with local entry).
+	if man.Ether.Runtime.Kind == "hosted" {
+		checkHostedRuntime(ctx, &rep, man, pkg.Files, stringsByLocale)
+	}
+
+	return rep
+}
+
+// checkPackageFiles validates manifest assets against the files that will ship.
+func checkPackageFiles(ctx context.Context, rep *Report, man plugins.Manifest, files map[string][]byte) map[string]map[string]string {
 	// 2. Resolve and lint strings across every shipped locale, plus $t: references.
-	stringsByLocale := checkStringsAndCopy(&rep, man, pkg.Files)
+	stringsByLocale := checkStringsAndCopy(rep, man, files)
 
 	// 3. Resolve and lint settings schema, including $t: references in every locale.
-	checkSettingsSchema(&rep, man, pkg.Files, stringsByLocale)
-
-	// 3a. Content-kind conformance notes beyond Validate (spec §9.4).
-	checkMediaKinds(&rep, man)
+	checkSettingsSchema(rep, man, files, stringsByLocale)
 
 	// 3b. Screen and surface documents compile exactly as install compiles
 	// them (limits, sources, no URLs, Vela's document schema).
 	if plugins.ScreensUseDocuments(man) {
 		english := func(k string) (string, bool) { t, ok := stringsByLocale["en"][k]; return t, ok }
-		if _, err := plugins.CompileScreenDocuments(man, pkg.Files, english); err != nil {
+		if _, err := plugins.CompileScreenDocuments(man, files, english); err != nil {
 			var ve *plugins.ValidationError
 			if errors.As(err, &ve) {
 				for _, fe := range ve.Fields {
@@ -94,15 +104,18 @@ func Check(ctx context.Context, pkg *Package) (rep Report) {
 	}
 
 	// 4. Validate SVG icon if present (rasterize and check legibility on light and dark).
-	checkIcon(&rep, ctx, man, pkg.Files)
-	checkAdapterIcons(&rep, ctx, man, pkg.Files)
+	checkIcon(rep, ctx, man, files)
+	checkAdapterIcons(rep, ctx, man, files)
 
-	// 5. Runtime checks (hosted WASM/JS/TS or remote with local entry).
-	if man.Ether.Runtime.Kind == "hosted" {
-		checkHostedRuntime(ctx, &rep, man, pkg.Files, stringsByLocale)
+	return stringsByLocale
+}
+
+func stringsFilePath(raw json.RawMessage) string {
+	var filePath string
+	if json.Unmarshal(raw, &filePath) != nil {
+		return ""
 	}
-
-	return rep
+	return filePath
 }
 
 // stringUsage records how a $t:key is used so every locale is linted against
@@ -125,9 +138,8 @@ func checkStringsAndCopy(rep *Report, man plugins.Manifest, files map[string][]b
 
 	for _, loc := range locs {
 		raw := e.Strings[loc]
-		var filePath string
 		var doc map[string]string
-		if json.Unmarshal(raw, &filePath) == nil && filePath != "" {
+		if filePath := stringsFilePath(raw); filePath != "" {
 			if isUnsafePath(filePath) {
 				rep.addErr("strings", "ether.strings."+loc, "file path must stay inside the package")
 				continue
@@ -875,6 +887,12 @@ func (h *recordingHost) CallHost(ctx context.Context, name string, raw json.RawM
 		return json.RawMessage(`{"name":"movie.mkv","path":"movie.mkv","dir":false,"size":1024}`), nil
 	case "notify.owner":
 		return json.RawMessage("null"), nil
+	case "calendar.active":
+		ok, err := plugins.CalendarActive(raw, time.Now())
+		if err != nil {
+			return nil, &wasm.Fault{Code: "bad_arguments", Message: err.Error()}
+		}
+		return json.Marshal(ok)
 	case "ai.complete":
 		if h.man.Ether == nil || !plugins.AIPermissionAllowsComplete(h.man.Ether.Permissions.AI) {
 			return nil, wasm.Forbidden("ai: complete permission not declared")
@@ -1000,27 +1018,12 @@ func checkHostedRuntime(ctx context.Context, rep *Report, man plugins.Manifest, 
 }
 
 func loadOrCompileEntry(entry string, files map[string][]byte) (string, error) {
-	if b, ok := files[entry]; ok {
-		if isTSPath(entry) {
-			srcMap := collectSources(files)
-			js, _, diags := wasm.Compile(srcMap, entry)
-			if err := compileDiagsError(diags); err != nil {
-				return "", err
-			}
-			return string(js), nil
-		}
-		return string(b), nil
-	}
-	tsEntry := findTSEntry(files, entry)
-	if tsEntry == "" {
-		return "", fmt.Errorf("missing entry file %q", entry)
-	}
-	srcMap := collectSources(files)
-	js, _, diags := wasm.Compile(srcMap, tsEntry)
-	if err := compileDiagsError(diags); err != nil {
+	plan, err := planHostedBuild(entry, files, "")
+	if err != nil {
 		return "", err
 	}
-	return string(js), nil
+	js, _, err := plan.compile(files, "")
+	return string(js), err
 }
 
 type routeFixture struct {
@@ -1032,7 +1035,8 @@ type routeFixture struct {
 	validate func(resp wasm.Response) string
 	// search runs the fixture as a search-time cache-hint ask with this
 	// deadline (wasm.Request.CacheHintSearch).
-	search time.Duration
+	search        time.Duration
+	allowNotFound bool
 }
 
 func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *wasm.Plugin, stringsByLocale map[string]map[string]string, host *recordingHost) {
@@ -1052,7 +1056,8 @@ func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *w
 		man.HasCapability(plugins.CapNotify) ||
 		man.HasCapability(plugins.CapEvents) ||
 		man.HasCapability(plugins.CapFlowActions) ||
-		man.HasCapability(plugins.CapLiveEvents)
+		man.HasCapability(plugins.CapLiveEvents) ||
+		(man.HasCapability(plugins.CapMetadata) && !man.SpeaksStremio())
 
 	if !plug.HasHandle() {
 		if needsHandle {
@@ -1258,6 +1263,47 @@ func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *w
 		})
 	}
 
+	// Metadata source routes.
+	if man.HasCapability(plugins.CapMetadata) && !man.SpeaksStremio() && man.Ether.Contributes.Metadata != nil && man.Ether.Contributes.Metadata.Source {
+		sampleType := "movie"
+		if len(man.Ether.Contributes.Metadata.Types) > 0 {
+			sampleType = man.Ether.Contributes.Metadata.Types[0]
+		}
+		lookupBody, _ := json.Marshal(map[string]any{"id": "ether-check-1", "type": sampleType, "source": "plugin:" + man.ID})
+		fixtures = append(fixtures, routeFixture{
+			method:        "POST",
+			path:          "/ether/metadata/lookup",
+			body:          lookupBody,
+			allowNotFound: true,
+			validate: func(resp wasm.Response) string {
+				var doc map[string]json.RawMessage
+				if err := decodeResponseBody(resp.Body, &doc); err != nil {
+					return "metadata lookup response must be a JSON object: " + err.Error()
+				}
+				if _, ok := doc["title"]; !ok {
+					return "metadata lookup response must include a title field (object or null)"
+				}
+				return ""
+			},
+		})
+		findBody, _ := json.Marshal(map[string]any{"ids": map[string]any{"imdb": "tt0012349"}, "type": sampleType})
+		fixtures = append(fixtures, routeFixture{
+			method:        "POST",
+			path:          "/ether/metadata/find",
+			body:          findBody,
+			allowNotFound: true,
+			validate: func(resp wasm.Response) string {
+				var doc struct {
+					Refs []map[string]any `json:"refs"`
+				}
+				if err := decodeResponseBody(resp.Body, &doc); err != nil {
+					return "metadata find response must be a JSON object with refs[]: " + err.Error()
+				}
+				return ""
+			},
+		})
+	}
+
 	// Markers.
 	if man.HasCapability(plugins.CapMarkers) {
 		fixtures = append(fixtures, routeFixture{
@@ -1397,6 +1443,26 @@ func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *w
 	}
 	for _, sl := range man.Ether.Contributes.Slots {
 		if strings.HasPrefix(sl.Slot, "actionMenu.") || sl.Slot == "command" {
+			continue
+		}
+		if sl.Slot == "title.detail" {
+			// title.detail answers {"detail": ...} structured data for item pages, not a ViewSpec view.
+			fixtures = append(fixtures, routeFixture{
+				method:        "GET",
+				path:          sl.Route,
+				query:         map[string][]string{"type": {"movie"}, "tmdbId": {"550"}, "imdbId": {"tt0137523"}, "title": {"Fight Club"}, "year": {"1999"}},
+				allowNotFound: true,
+				validate: func(resp wasm.Response) string {
+					if resp.Status == 204 || len(bytes.TrimSpace(resp.Body)) == 0 {
+						return ""
+					}
+					var doc map[string]any
+					if err := decodeResponseBody(resp.Body, &doc); err != nil {
+						return "title.detail response must be a JSON object: " + err.Error()
+					}
+					return ""
+				},
+			})
 			continue
 		}
 		route := sl.Route
@@ -1615,6 +1681,10 @@ func runRouteFixture(ctx context.Context, rep *Report, plug *wasm.Plugin, fx rou
 			rt.Error = msg
 			rep.Routes = append(rep.Routes, rt)
 			rep.addErr("error_shape", fx.path, msg)
+			return
+		}
+		if fx.allowNotFound && resp.Status == 404 {
+			rep.Routes = append(rep.Routes, rt)
 			return
 		}
 		rt.OK = false

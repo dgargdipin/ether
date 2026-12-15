@@ -44,8 +44,8 @@ type ZipMember struct {
 // Payload identifies one file of a torrent held by a debrid provider. It is
 // persisted by playback for resume, so it stores stable identifiers (info
 // hash, magnet, provider torrent and file ids, path and size) from which a
-// fresh link can be generated after the last one expires. It never holds
-// an API key.
+// fresh link can be generated after the last one expires. Magnets can contain
+// tracker credentials.
 type Payload struct {
 	Key       string    `json:"key,omitempty"`       // payload cache key (release + target)
 	ReleaseID string    `json:"releaseId,omitempty"` // core.Release.ID (segment cache key)
@@ -53,7 +53,7 @@ type Payload struct {
 	Kind      string    `json:"kind"`                // config.DebridKinds
 	InfoHash  string    `json:"infoHash"`            // lower-case hex v1 info hash
 	Magnet    string    `json:"magnet,omitempty"`    // magnet URI used to (re)add the torrent
-	Private   bool      `json:"private,omitempty"`   // private-tracker torrent: bare hash & existing cache only
+	Private   bool      `json:"private,omitempty"`   // private-tracker torrent
 	TorrentID string    `json:"torrentId,omitempty"` // provider torrent / magnet id
 	FileID    string    `json:"fileId,omitempty"`    // provider file id
 	Path      string    `json:"path"`                // file path inside the torrent
@@ -63,26 +63,41 @@ type Payload struct {
 	Expires   time.Time `json:"expires,omitempty"`   // when URL should be regenerated
 	// RefreshAt is when lookups start taking a new URL (shortLinkRefresh);
 	// zero means linkMargin before Expires. URL may be sent until Expires.
-	RefreshAt time.Time `json:"refreshAt,omitempty"`
-	noCache   bool      // link is only valid for the active source
+	RefreshAt   time.Time `json:"refreshAt,omitempty"`
+	torrentData []byte    // original metainfo is passed only to the provider add call
+	noCache     bool      // link is only valid for the active source
 	// OnReplayEdge records that URL stands on a CDN edge the engine moved
 	// the link to (resumeOnAnotherEdge), not on the host the provider
 	// signed. Media reads on such a link refuse redirects: a followed hop
 	// would receive the signed URL as Go's Referer header, token included,
 	// from an authority the provider never approved.
-	OnReplayEdge bool                `json:"onReplayEdge,omitempty"`
+	OnReplayEdge bool `json:"onReplayEdge,omitempty"`
+	// PlainAddonStream records that the add-on declared no request headers.
+	PlainAddonStream bool `json:"plainAddonStream,omitempty"`
+	// DirectRedirectUnsafe marks a direct HTTP stream whose redirect chain
+	// crossed a non-HTTPS or outbound-proxied hop and therefore must relay.
+	DirectRedirectUnsafe bool `json:"directRedirectUnsafe,omitempty"`
+	// directUnresolved marks a direct HTTP stream whose URL was reset back to
+	// its add-on redirector Link after a failure and has not yet been resolved
+	// to a verified 206 media destination.
+	directUnresolved bool
+	// Redirectable records the provider's promise that a player can fetch
+	// URL unaided (Debridge). It travels with URL and is replaced with it.
+	Redirectable bool                `json:"redirectable,omitempty"`
 	Target       *core.ReleaseTarget `json:"target,omitempty"`
 	Release      string              `json:"release,omitempty"` // release name, for logs
 	// Direct HTTP streams (Kind KindHTTP, direct.go): Link is the addon's
 	// stream link, Headers the request headers it requires and Origin the
 	// owner-configured addon origin. Link and Headers can carry the
 	// addon's credentials.
-	MediaLink      bool              `json:"mediaLink,omitempty"` // owner-managed HTTP file link
-	OnDemand       bool              `json:"onDemand,omitempty"`
-	PluginStream   bool              `json:"pluginStream,omitempty"`
-	StreamProvider string            `json:"streamProvider,omitempty"`
-	Headers        map[string]string `json:"headers,omitempty"`
-	Origin         string            `json:"origin,omitempty"`
+	AddonStream    *core.AddonStreamRef `json:"addonStream,omitempty"`
+	MediaLink      bool                 `json:"mediaLink,omitempty"` // owner-managed HTTP file link
+	OnDemand       bool                 `json:"onDemand,omitempty"`
+	PluginStream   bool                 `json:"pluginStream,omitempty"`
+	StreamProvider string               `json:"streamProvider,omitempty"`
+	Headers        map[string]string    `json:"headers,omitempty"`
+	DisplayOrigin  string               `json:"displayOrigin,omitempty"`
+	Origin         string               `json:"origin,omitempty"`
 	// Zip is set when the provider holds the torrent only as a server-side ZIP
 	// and Path/Size name a member inside that archive.
 	Zip *ZipMember `json:"zip,omitempty"`

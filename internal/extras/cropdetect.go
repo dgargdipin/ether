@@ -35,13 +35,14 @@ func detectTrailerPicture(ctx context.Context, ffmpeg, ffprobe, path string) (*f
 		return nil, false
 	}
 	duration, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
-	if err != nil || math.IsNaN(duration) || math.IsInf(duration, 0) || duration < 2 {
+	if err != nil || math.IsNaN(duration) || math.IsInf(duration, 0) || duration <= 0 {
 		return nil, false
 	}
 
 	fractions := [...]float64{0.15, 0.33, 0.5, 0.67, 0.85}
 	votes := make([]pixelCrop, 0, len(fractions))
 	var bounds pixelCrop
+	usableSamples := 0
 	// Seek past the opening and leave room to decode the last short sample.
 	start := min(3, duration*0.25)
 	end := max(start, duration-0.75)
@@ -59,12 +60,17 @@ func detectTrailerPicture(ctx context.Context, ffmpeg, ffprobe, path string) (*f
 		if !valid || !bounds.include(crop) {
 			return nil, false
 		}
+		if crop.frameWidth > 0 {
+			usableSamples++
+		}
 		if stable {
 			votes = append(votes, crop)
 		}
 	}
-	if !hasCropConsensus(votes, len(fractions)/2+1) {
-		return nil, false
+	if !hasCropConsensus(votes, max(2, usableSamples/2+1)) {
+		// The samples contain too little picture or disagree about its bounds.
+		// Persist a conservative full frame instead of probing on every play.
+		return &frontend.ActivePicture{Width: 1, Height: 1}, true
 	}
 
 	// Treat an axis as full-frame when both of its edge insets are tiny.
@@ -85,7 +91,7 @@ func stableSampleCrop(log []byte) (bounds pixelCrop, stable, valid bool) {
 	var x1, x2, y1, y2 int
 	var haveEdges bool
 	var black bool
-	var frames, fw, fh int
+	var fw, fh int
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		switch {
@@ -110,8 +116,12 @@ func stableSampleCrop(log []byte) (bounds pixelCrop, stable, valid bool) {
 			}
 			fw, fh = width, height
 			if !black {
-				frames++
-				if haveEdges && x1 >= 0 && y1 >= 0 && x1 <= x2 && y1 <= y2 && x2 < fw && y2 < fh {
+				if !haveEdges {
+					return pixelCrop{}, false, false
+				}
+				// Dark frames can have isolated bright pixels without a picture
+				// large enough for cropdetect to identify valid edges.
+				if x1 >= 0 && y1 >= 0 && x1 <= x2 && y1 <= y2 && x2 < fw && y2 < fh {
 					crop := pixelCrop{fw, fh, x1, y1, x2 - x1 + 1, y2 - y1 + 1}
 					votes = append(votes, crop)
 					bounds.include(crop)
@@ -120,10 +130,10 @@ func stableSampleCrop(log []byte) (bounds pixelCrop, stable, valid bool) {
 			haveEdges, black = false, false
 		}
 	}
-	if scanner.Err() != nil || fw == 0 || fh == 0 || len(votes) != frames {
+	if scanner.Err() != nil || fw == 0 || fh == 0 {
 		return pixelCrop{}, false, false
 	}
-	return bounds, hasCropConsensus(votes, max(3, frames/2+1)), true
+	return bounds, hasCropConsensus(votes, max(3, len(votes)/2+1)), true
 }
 
 func cropLogInt(b []byte) int {
@@ -170,9 +180,6 @@ func (p *pixelCrop) include(other pixelCrop) bool {
 }
 
 func (p pixelCrop) activePicture() *frontend.ActivePicture {
-	if p.width == p.frameWidth && p.height == p.frameHeight {
-		return nil
-	}
 	// FFmpeg autorotates before filtering. SAR scales both the width and the
 	// horizontal pixel coordinates by the same factor, so it cancels here.
 	return &frontend.ActivePicture{

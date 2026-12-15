@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // The ranking is Radarr's and Sonarr's DownloadDecisionComparer with Ether's
@@ -16,7 +17,7 @@ import (
 // (docs/quality-ranking.md):
 //
 //	gates       Only-play fallback tier, accepted audio language, fits the connection
-//	standard    quality position, viewer subtitle priority, revision, custom format score, preferred
+//	standard    quality position, revision, custom format score, preferred
 //	            protocol, soft source-delivery hint, indexer priority, seeders
 //	            and peers (torrents) or age (Usenet), size
 //	tie-breaks  played fine recently, indexer reliability, a single episode
@@ -48,44 +49,41 @@ type rankKeys struct {
 	hasAge      bool
 	size        float64 // size in 200 MB steps
 	reliability float64 // learned indexer grab success
+	chapters    int
 }
 
 // compareCandidates reports whether a ranks before b.
 func compareCandidates(a, b candidate) bool {
+	return compareCandidateRanks(a, b, false)
+}
+
+func compareCandidatesWithChapters(a, b candidate) bool {
+	return compareCandidateRanks(a, b, true)
+}
+
+func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	// Shared names never outrank evidence identifying the requested show.
 	if a.identityWeak != b.identityWeak {
 		return !a.identityWeak
+	}
+	// A file the owner already has plays before any release Ether would
+	// fetch, whatever their qualities.
+	if a.localFirst != b.localFirst {
+		return a.localFirst
 	}
 	// Releases with confirmed required audio languages always precede releases
 	// whose audio tracks still require media-probe verification.
 	if a.audioUnverified != b.audioUnverified {
 		return !a.audioUnverified
 	}
+	if a.audioEvidence != b.audioEvidence {
+		return a.audioEvidence > b.audioEvidence
+	}
 	if a.trackPreference != b.trackPreference {
 		return a.trackPreference > b.trackPreference
 	}
-	// A file the owner already has plays before any release Ether would
-	// fetch, whatever their qualities (Resolver.PreferLocalFiles).
-	if a.localFirst != b.localFirst {
-		return a.localFirst
-	}
-	// Soft profile preferences precede the ordinary quality comparer.
-	if a.belowScore != b.belowScore {
-		return !a.belowScore
-	}
-	if a.belowScore && a.counted != b.counted {
-		return a.counted > b.counted
-	}
-	if a.fallback != b.fallback {
-		return !a.fallback
-	}
-	// Unlisted lower qualities still prefer the closest resolution.
-	if a.fallback && b.fallback && a.keys.height != b.keys.height {
-		return a.keys.height > b.keys.height
-	}
-	// Gates.
-	if a.policy.Fallback != b.policy.Fallback {
-		return a.policy.Fallback < b.policy.Fallback
+	if order := compareFallbackRanks(a, b); order != 0 {
+		return order < 0
 	}
 	if a.langOK != b.langOK {
 		return a.langOK
@@ -106,18 +104,11 @@ func compareCandidates(a, b candidate) bool {
 		}
 		return !x.pack && y.pack
 	}
-	// Radarr/Sonarr.
-	if x.position != y.position {
-		return x.position > y.position
+	if a.seasonEvidence != b.seasonEvidence {
+		return a.seasonEvidence
 	}
-	if a.subtitlePriority != b.subtitlePriority {
-		return a.subtitlePriority
-	}
-	if x.revision != y.revision {
-		return x.revision > y.revision
-	}
-	if a.cf != b.cf {
-		return a.cf > b.cf
+	if order := compareQualityRanks(a, b); order != 0 {
+		return order < 0
 	}
 	if a.rangeFit != b.rangeFit {
 		return a.rangeFit > b.rangeFit
@@ -159,7 +150,56 @@ func compareCandidates(a, b candidate) bool {
 	}
 	// With nothing else to tell them apart, the single-episode release
 	// goes first: it is the episode's own file, not a season to open.
-	return !x.pack && y.pack
+	if x.pack != y.pack {
+		return !x.pack
+	}
+	return chapterTiebreak && x.chapters > y.chapters
+}
+
+// compareFallbackRanks orders the profile gates shared by playback and plugin scoring.
+func compareFallbackRanks(a, b candidate) int {
+	if order := comparePreferred(!a.belowScore, !b.belowScore); order != 0 {
+		return order
+	}
+	if a.belowScore && a.counted != b.counted {
+		return cmp.Compare(b.counted, a.counted)
+	}
+	if order := comparePreferred(!a.fallback, !b.fallback); order != 0 {
+		return order
+	}
+	// Unlisted lower qualities still prefer the closest resolution.
+	if a.fallback && a.keys.height != b.keys.height {
+		return cmp.Compare(b.keys.height, a.keys.height)
+	}
+	return cmp.Compare(a.policy.Fallback, b.policy.Fallback)
+}
+
+func compareQualityRanks(a, b candidate) int {
+	// Preferred 3D leads. Otherwise 2D wins within a quality tier.
+	if order := comparePreferred(a.preferredStereo, b.preferredStereo); order != 0 {
+		return order
+	}
+	if a.keys.position != b.keys.position {
+		return cmp.Compare(b.keys.position, a.keys.position)
+	}
+	if order := comparePreferred(!releaseparse.IsStereo(a.rel.Info.Stereo3D), !releaseparse.IsStereo(b.rel.Info.Stereo3D)); order != 0 {
+		return order
+	}
+	if a.keys.revision != b.keys.revision {
+		return cmp.Compare(b.keys.revision, a.keys.revision)
+	}
+	return cmp.Compare(b.cf, a.cf)
+}
+
+func comparePreferred(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return -1
+	default:
+		return 1
+	}
 }
 
 // rankContext is what the keys read besides the release.
@@ -169,11 +209,11 @@ type rankContext struct {
 	now               time.Time
 	preferSource      string // the owner's source preference: PreferUsenet, PreferDebrid or "" for none
 	preferRevision    bool
-	preferLocal       bool            // the owner plays granted local files first (Resolver.PreferLocalFiles)
 	priority          map[string]int  // indexer id → priority
 	addonOrder        map[string]bool // indexer id → keep add-on result order
 	sourceBand        map[string]int  // indexer id → priority band (nil when no source uses add-on order)
 	defaultSourceBand int             // band for sources outside cfg.Indexers
+	chapterGroups     map[string]bool
 	reliability       func(indexer string) float64
 }
 
@@ -263,6 +303,12 @@ func keysFor(rel core.Release, starved bool, rc rankContext) rankKeys {
 	if rc.addonOrder[rel.IndexerID] {
 		k.addonOrder = rel.SourceOrder
 	}
+	if score := rc.profile.CustomFormatScores[core.FormatChapters]; score != 0 &&
+		k.addonOrder == 0 &&
+		((info.Source == core.SourceWEBDL && releaseparse.HasStreamingServiceTag(rel.Name, info.Group)) ||
+			(len(rc.chapterGroups) > 0 && rc.chapterGroups[chapterGroup(rel)])) {
+		k.chapters = score
+	}
 	k.position = core.QualityPosition(rc.profile.QualityOrder, info, k.height)
 	if rc.preferRevision {
 		k.revision = revisionRank(info)
@@ -302,12 +348,12 @@ func gradedHeight(h int, starved bool) int {
 	if !starved {
 		return h
 	}
-	switch {
-	case h >= 2160:
+	switch core.ResolutionTier(0, h) {
+	case 2160:
 		return 1080
-	case h >= 1080:
+	case 1080:
 		return 720
-	case h >= 720:
+	case 720:
 		return 480
 	}
 	return h
@@ -357,11 +403,20 @@ func preferredSource(mode string) string {
 
 // prioritizeOwnerTracks restores audio preference after soft quality and
 // delivery promotions, keeping identity and required-audio checks first.
-func prioritizeOwnerTracks(cands []candidate) {
+func prioritizeOwnerTracks(cands []candidate) { prioritizeOwnerTracksAt(cands, 0) }
+
+// prioritizeOwnerTracksAt is prioritizeOwnerTracks for a request that declared
+// an explicitly declared height cap (preferred >= 720, see declaredHeight): a
+// copy at that height keeps its place ahead of taller copies, whatever their
+// track preference, unless it is known to lack the wanted audio.
+func prioritizeOwnerTracksAt(cands []candidate, preferred int) {
 	if len(cands) < 2 || !slices.ContainsFunc(cands[1:], func(c candidate) bool {
-		return c.trackPreference != cands[0].trackPreference
+		return c.localFirst != cands[0].localFirst || c.trackPreference != cands[0].trackPreference
 	}) {
 		return
+	}
+	atPreferred := func(c candidate) bool {
+		return preferred >= 720 && !c.audioKnownWrong && !c.identityConflict && !c.starved && !c.belowScore && c.langOK && c.rel.Info.Height >= 720 && c.rel.Info.Height <= preferred
 	}
 	slices.SortStableFunc(cands, func(a, b candidate) int {
 		if a.identityWeak != b.identityWeak {
@@ -370,8 +425,27 @@ func prioritizeOwnerTracks(cands []candidate) {
 			}
 			return -1
 		}
+		if a.localFirst != b.localFirst {
+			if a.localFirst {
+				return -1
+			}
+			return 1
+		}
 		if a.audioUnverified != b.audioUnverified {
 			if a.audioUnverified {
+				return 1
+			}
+			return -1
+		}
+		if atPreferred(a) != atPreferred(b) {
+			if atPreferred(a) {
+				return -1
+			}
+			return 1
+		}
+		// A copy below the profile's floor never outranks one that meets it.
+		if a.fallback != b.fallback {
+			if a.fallback {
 				return 1
 			}
 			return -1
@@ -380,38 +454,31 @@ func prioritizeOwnerTracks(cands []candidate) {
 	})
 }
 
-func samePreferenceTier(a, b candidate) bool {
-	return sameProfilePreferenceTier(a, b) && a.subtitlePriority == b.subtitlePriority
-}
-
-// weakerTrackPreference reports when playback history would undo a current
-// track preference. Subtitle priority applies within the same quality group.
-func weakerTrackPreference(played, lead candidate) bool {
-	if played.trackPreference != lead.trackPreference {
-		return played.trackPreference < lead.trackPreference
+// weakerPlaybackPreference reports when playback history would undo a local
+// file or audio track preference.
+func weakerPlaybackPreference(played, lead candidate) bool {
+	if lead.localFirst && !played.localFirst {
+		return true
 	}
-	return played.keys.position == lead.keys.position && sameProfilePreferenceTier(played, lead) &&
-		lead.subtitlePriority && !played.subtitlePriority
+	if lead.preferredStereo && !played.preferredStereo {
+		return true
+	}
+	if cachedUsenetPrecedes(lead, played) {
+		return true
+	}
+	return played.trackPreference < lead.trackPreference
 }
 
-func sameProfilePreferenceTier(a, b candidate) bool {
-	return a.rangeFit == b.rangeFit && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
+func samePreferenceTier(a, b candidate) bool {
+	return a.autoVideo == b.autoVideo && a.preferredStereo == b.preferredStereo && a.audioEvidence == b.audioEvidence && a.seasonEvidence == b.seasonEvidence && a.rangeFit == b.rangeFit && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
 		(!a.belowScore || a.counted == b.counted) && (!a.fallback || a.keys.height == b.keys.height)
 }
 
-// grantedLocalFile reports a release a source plugin serves from a folder the
-// owner granted it (the plugin:<id>:file:<path> GUID), as opposed to a
-// stream or download it found elsewhere.
-func grantedLocalFile(rel core.Release) bool {
-	if rel.Protocol == "direct" && strings.HasPrefix(rel.GUID, "arr-file:") {
-		return true
+// declaredHeight is the height cap the client explicitly declared, 0 when the
+// preferred source height is only a default.
+func declaredHeight(caps core.ClientCaps) int {
+	if caps.ExplicitMaxHeight && caps.PreferredSourceHeight >= 720 {
+		return caps.PreferredSourceHeight
 	}
-	rest, ok := strings.CutPrefix(rel.GUID, "plugin:")
-	return ok && rel.Protocol == "direct" && strings.Contains(rest, ":file:")
-}
-
-// localFirst reports a candidate PreferLocalFiles plays first: a granted local
-// file outside every Never-play fallback tier, in an accepted audio language.
-func localFirst(rc rankContext, rel core.Release, policyFallback int, langOK bool) bool {
-	return rc.preferLocal && grantedLocalFile(rel) && policyFallback == 0 && langOK
+	return 0
 }

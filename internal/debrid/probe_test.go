@@ -92,6 +92,7 @@ func TestProbePayloadAndCachedFileMetadata(t *testing.T) {
 	}
 
 	// 4. Reloading Service from DB preloads CachedFileMetadata without API hits.
+	h.svc.verdictWriter.wg.Wait()
 	reloaded := NewService(h.svc.Config(), Options{DB: h.svc.db})
 	meta, ok = reloaded.CachedFileMetadata(cached)
 	if !ok || meta.Path != p.Path {

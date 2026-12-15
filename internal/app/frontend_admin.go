@@ -331,11 +331,7 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 		return err
 	}
 	err = f.config.Update(func(c *config.Config) error {
-		if c.Frontends == nil {
-			c.Frontends = map[string]config.Frontend{}
-			c.Frontends["plex"] = config.Frontend{Enabled: true} // Preserve the default main-listener registration.
-		}
-		v := c.Frontends[string(id)]
+		v := ensureFrontendEntry(c, id)
 		if id == "vela" && vela.AppearanceChanged(v.Settings, s) {
 			if v.AppearanceRevision >= 9007199254740991 {
 				return errors.New("appearance revision exhausted")
@@ -358,7 +354,15 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 			}
 		}
 		_, hasPort := s["port"].(float64)
+		previousSettings := v.Settings
 		v.Settings = make(map[string]any, len(s))
+		if id == "jellyfin" {
+			for _, key := range []string{"webTheme", "customCss"} {
+				if value, ok := previousSettings[key]; ok {
+					v.Settings[key] = value
+				}
+			}
+		}
 		for k, val := range s {
 			if k == "port" {
 				continue
@@ -581,4 +585,26 @@ func frontendDesired(c config.Config, id frontend.Protocol) bool {
 		return true
 	}
 	return c.Frontends == nil && frontendHostPolicy(id).MainListener
+}
+
+// ensureFrontendEntry preserves the effective enabled state when settings
+// first make a frontend explicit.
+func ensureFrontendEntry(c *config.Config, id frontend.Protocol) config.Frontend {
+	if entry, ok := c.Frontends[string(id)]; ok {
+		return entry
+	}
+	entry := config.Frontend{Enabled: frontendDesired(*c, id)}
+	if c.Frontends == nil {
+		// Making the map explicit removes the implicit main-listener
+		// defaults. Materialize them before replacing the nil map.
+		defaults := make(map[string]config.Frontend)
+		for protocol, policy := range frontendHostPolicies {
+			if policy.MainListener {
+				defaults[string(protocol)] = config.Frontend{Enabled: frontendDesired(*c, protocol)}
+			}
+		}
+		c.Frontends = defaults
+	}
+	c.Frontends[string(id)] = entry
+	return entry
 }

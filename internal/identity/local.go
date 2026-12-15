@@ -21,6 +21,7 @@ import (
 // Local authenticates unique local usernames, independent of display names.
 // Membership is checked at authentication time against the viewer record.
 type Local struct {
+	external        *SignInProviders
 	db              *sql.DB
 	verify          func(string, string) bool
 	onViewerCreated atomic.Pointer[func(viewerID int64, username, role, source string)]
@@ -97,6 +98,25 @@ func hashPassword(password string) (string, error) {
 	return hashPasswordWith(argonCurrent, password)
 }
 
+// ErrCurrentPassword indicates that the viewer must prove their existing password.
+var ErrCurrentPassword = fmt.Errorf("identity: incorrect current password: %w", core.ErrUnauthorized)
+
+func passwordHashForChange(ctx context.Context, oldHash, current, password string) (string, error) {
+	if len(password) < MinPasswordLength {
+		return "", ErrPasswordTooShort
+	}
+	select {
+	case loginKDFSlots <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	defer func() { <-loginKDFSlots }()
+	if oldHash != "" && !verifyPassword(oldHash, current) {
+		return "", ErrCurrentPassword
+	}
+	return hashPassword(password)
+}
+
 func hashPasswordWith(profile argonProfile, password string) (string, error) {
 	if len(password) == 0 || len(password) > 1024 {
 		return "", errors.New("identity: invalid password length")
@@ -153,7 +173,7 @@ func (l *Local) Create(ctx context.Context, viewerID int64, username, password s
 	if err != nil {
 		return err
 	}
-	result, err := l.db.ExecContext(ctx, `INSERT INTO identity_links (viewer_id,provider,subject,display,verified_at,password_hash) SELECT ?, 'local', ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM auth_users WHERE id=? AND origin<>'dlna_guest')`, viewerID, username, username, time.Now().Unix(), hash, viewerID)
+	result, err := l.db.ExecContext(ctx, `INSERT INTO identity_links (viewer_id,provider,subject,display,verified_at,password_hash) SELECT ?, 'local', ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM auth_users WHERE id=? AND origin NOT IN ('dlna_guest','sign_in'))`, viewerID, username, username, time.Now().Unix(), hash, viewerID)
 	if err != nil {
 		return fmt.Errorf("identity: create local identity: %w", err)
 	}
@@ -172,7 +192,7 @@ func (l *Local) SetPassword(ctx context.Context, viewerID int64, username, passw
 	if err != nil {
 		return err
 	}
-	result, err := l.db.ExecContext(ctx, `UPDATE identity_links SET password_hash=? WHERE viewer_id=? AND provider='local' AND subject=? AND EXISTS(SELECT 1 FROM auth_users WHERE id=? AND origin<>'dlna_guest')`, hash, viewerID, username, viewerID)
+	result, err := l.db.ExecContext(ctx, `UPDATE identity_links SET password_hash=? WHERE viewer_id=? AND provider='local' AND subject=? AND EXISTS(SELECT 1 FROM auth_users WHERE id=? AND origin NOT IN ('dlna_guest','sign_in'))`, hash, viewerID, username, viewerID)
 	if err != nil {
 		return err
 	}
@@ -192,7 +212,7 @@ func (l *Local) Authenticate(ctx context.Context, username, password string) (vi
 		return 0, 0, core.ErrUnauthorized
 	}
 	var hash string
-	err = l.db.QueryRowContext(ctx, `SELECT l.viewer_id,l.id,l.password_hash FROM identity_links l JOIN auth_users u ON u.id=l.viewer_id WHERE l.provider='local' AND l.subject=? AND u.active=1 AND u.origin<>'dlna_guest'`, username).Scan(&viewerID, &identityID, &hash)
+	err = l.db.QueryRowContext(ctx, `SELECT l.viewer_id,l.id,l.password_hash FROM identity_links l JOIN auth_users u ON u.id=l.viewer_id WHERE l.provider='local' AND l.subject=? AND u.active=1 AND u.origin NOT IN ('dlna_guest','sign_in')`, username).Scan(&viewerID, &identityID, &hash)
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {
 		return 0, 0, err
@@ -211,21 +231,21 @@ func (l *Local) Authenticate(ctx context.Context, username, password string) (vi
 		return 0, 0, core.ErrUnauthorized
 	}
 	if strings.HasPrefix(hash, argonLegacy.prefix()) {
-		l.background.start(func() { l.rehash(viewerID, username, password) })
+		l.background.start(func() { l.rehash(viewerID, username, password, hash) })
 	}
 	return viewerID, identityID, nil
 }
 
 // rehash replaces a legacy Argon2id encoding after it has already verified.
 // A failed rewrite leaves the old hash in place for the next sign-in.
-func (l *Local) rehash(viewerID int64, username, password string) {
+func (l *Local) rehash(viewerID int64, username, password, oldHash string) {
 	hash, err := hashPasswordWith(argonCurrent, password)
 	if err != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, _ = l.db.ExecContext(ctx, `UPDATE identity_links SET password_hash=? WHERE viewer_id=? AND provider='local' AND subject=?`, hash, viewerID, username)
+	_, _ = l.db.ExecContext(ctx, `UPDATE identity_links SET password_hash=? WHERE viewer_id=? AND provider='local' AND subject=? AND password_hash=?`, hash, viewerID, username, oldHash)
 }
 
 // HasPassword reports whether an active viewer has a local password identity.

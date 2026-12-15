@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 const hlsProfileExtra = "add-transcode-target(type=videoProfile&context=all&protocol=hls&container=mpegts&videoCodec=h264,hevc&audioCodec=aac,eac3,ac3)"
@@ -464,7 +466,7 @@ func fetchText(ctx context.Context, client *http.Client, cfg benchConfig, sessID
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := strings.TrimSpace(string(body))
 		if len(snippet) > 160 {
-			snippet = snippet[:160]
+			snippet = textclip.Bytes(snippet, 160)
 		}
 		return "", resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
 	}

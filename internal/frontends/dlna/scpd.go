@@ -41,6 +41,33 @@ func variable(name, typ string, event bool) serviceVariable {
 	}
 	return serviceVariable{events, name, typ}
 }
+
+const mediaServerType = "urn:schemas-upnp-org:device:MediaServer:1"
+
+type directoryService struct {
+	name        string
+	description func() serviceDescription
+	control     func(*instance, http.ResponseWriter, *http.Request)
+}
+
+var services = [...]directoryService{
+	{"ContentDirectory", contentService, (*instance).contentControl},
+	{"ConnectionManager", connectionService, (*instance).connectionControl},
+}
+
+func (s directoryService) serviceType() string {
+	return "urn:schemas-upnp-org:service:" + s.name + ":1"
+}
+func (s directoryService) path() string { return "/" + s.name }
+
+func discoveryTypes(uuid string) []string {
+	types := []string{"upnp:rootdevice", "uuid:" + uuid, mediaServerType}
+	for _, svc := range services {
+		types = append(types, svc.serviceType())
+	}
+	return types
+}
+
 func contentService() serviceDescription {
 	in, out := "in", "out"
 	return serviceDescription{Namespace: "urn:schemas-upnp-org:service-1-0", Version: serviceVersion{1, 0}, Actions: []serviceAction{

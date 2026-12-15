@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/faillog"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // MaintenanceDiagnostics retains every recovered panic even when repeated
@@ -47,7 +48,7 @@ func (s *Service) maintenanceStep(site string, tracker *faillog.Tracker, step fu
 		if value := recover(); value != nil {
 			message := fmt.Sprint(value)
 			if len(message) > 2048 {
-				message = message[:2048]
+				message = textclip.Bytes(message, 2048)
 			}
 			now := time.Now()
 			if s.o.Now != nil {

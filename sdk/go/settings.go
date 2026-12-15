@@ -21,6 +21,9 @@ var allowedSettingKinds = map[string]bool{
 	"hidden":      true,
 	"multiSelect": true,
 	"orderedList": true,
+	"textarea":    true,
+	"color":       true,
+	"rows":        true,
 	"language":    true,
 	"viewer":      true,
 	"collection":  true,
@@ -182,9 +185,41 @@ func DecodeSettings(
 			if !ok || (!strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://")) {
 				errors[ptr] = "must be an http or https URL"
 			}
+		case "textarea":
+			if _, ok := val.(string); !ok {
+				errors[ptr] = "must be text"
+			}
+		case "color":
+			if s, ok := val.(string); !ok || !hexColor(s) {
+				errors[ptr] = "must be a colour like #e3424f"
+			}
+		case "rows":
+			rows, ok := val.([]any)
+			if !ok {
+				errors[ptr] = "must be a list of rows"
+				continue
+			}
+			for _, r := range rows {
+				if _, ok := r.(map[string]any); !ok {
+					errors[ptr] = "must be a list of rows"
+					break
+				}
+			}
 		}
 	}
 	return result, errors
+}
+
+func hexColor(s string) bool {
+	if len(s) != 7 || s[0] != '#' {
+		return false
+	}
+	for _, c := range s[1:] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func toFloat64(v any) (float64, bool) {

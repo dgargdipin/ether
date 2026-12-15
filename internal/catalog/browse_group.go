@@ -2,11 +2,22 @@ package catalog
 
 import (
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func (c *Catalog) compileBrowseGroup(g *core.FilterGroup, alias string, kind core.KeyKind, rootType core.MediaType) (string, []any, error) {
+	return c.compileBrowseGroupForRow(g, alias, kind, rootType, false)
+}
+
+func (c *Catalog) compileBrowseGroupForRow(g *core.FilterGroup, alias string, kind core.KeyKind, rootType core.MediaType, typed bool) (string, []any, error) {
+	if g.MatchNone {
+		return "1=0", nil, nil
+	}
+	if g.Scope != "" {
+		return c.compileScopedBrowseGroup(g, alias, kind, rootType)
+	}
 	if g.ParentOnly && kind != 0 {
 		copy := *g
 		copy.ParentOnly = false
@@ -93,7 +104,21 @@ func (c *Catalog) compileBrowseGroup(g *core.FilterGroup, alias string, kind cor
 			addWatched(!*g.Unwatched)
 		}
 		if g.InProgress != nil {
-			addWatch("w.view_offset_ns>0", *g.InProgress)
+			if g.UserID <= 0 {
+				if *g.InProgress {
+					parts = append(parts, "1=0")
+				} else {
+					parts = append(parts, "1=1")
+				}
+			} else {
+				p := "EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key=" + alias + ".key" +
+					" AND (w.view_offset_ns>0 OR (w.reading_locator<>'' AND w.reading_fraction>0 AND w.reading_fraction<?)))"
+				if !*g.InProgress {
+					p = "NOT " + p
+				}
+				parts = append(parts, p)
+				args = append(args, g.UserID, core.ReadingCompletedThreshold)
+			}
 		}
 		if g.History != nil {
 			addWatch("(w.last_viewed_at>0 OR w.view_count>0 OR w.view_offset_ns>0)", *g.History)
@@ -217,6 +242,24 @@ func (c *Catalog) compileBrowseGroup(g *core.FilterGroup, alias string, kind cor
 		if kind == 0 {
 			return c.browseWhere(f)
 		}
+		if typed {
+			nested := f.Group
+			f.Group = nil
+			sql, args, err := c.browseWhereMode(f, true)
+			if err != nil {
+				return "", nil, err
+			}
+			sql = "EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=" + alias + ".key AND " + sql + ")"
+			if nested != nil {
+				clause, values, err := c.compileBrowseGroupForRow(nested, alias, kind, rootType, true)
+				if err != nil {
+					return "", nil, err
+				}
+				sql += " AND (" + clause + ")"
+				args = append(args, values...)
+			}
+			return sql, args, nil
+		}
 		show, excluded := splitStoredFilter(f, kind)
 		sql, args, err := c.browseWhere(show)
 		if err != nil {
@@ -227,6 +270,14 @@ func (c *Catalog) compileBrowseGroup(g *core.FilterGroup, alias string, kind cor
 			sql += " AND " + strings.Join(child, " AND ")
 			args = append(args, vals...)
 		}
+		if f.Group != nil {
+			nested, values, err := c.compileBrowseGroup(f.Group, alias, kind, rootType)
+			if err != nil {
+				return "", nil, err
+			}
+			sql += " AND (" + nested + ")"
+			args = append(args, values...)
+		}
 		return sql, args, nil
 	}
 	if g.Operator != "and" && g.Operator != "or" {
@@ -235,7 +286,7 @@ func (c *Catalog) compileBrowseGroup(g *core.FilterGroup, alias string, kind cor
 	parts := make([]string, 0, len(g.Children))
 	var args []any
 	for i := range g.Children {
-		sql, vals, err := c.compileBrowseGroup(&g.Children[i], alias, kind, rootType)
+		sql, vals, err := c.compileBrowseGroupForRow(&g.Children[i], alias, kind, rootType, typed)
 		if err != nil {
 			return "", nil, err
 		}
@@ -250,4 +301,61 @@ func (c *Catalog) compileBrowseGroup(g *core.FilterGroup, alias string, kind cor
 		op = " OR "
 	}
 	return strings.Join(parts, op), args, nil
+}
+
+// compileScopedBrowseGroup applies the entire subtree to the same hierarchy
+// row. The child lookup follows the catalog's show_key and season indexes.
+func (c *Catalog) compileScopedBrowseGroup(g *core.FilterGroup, alias string, kind core.KeyKind, rootType core.MediaType) (string, []any, error) {
+	scope := g.Scope
+	leaf := *g
+	leaf.Scope = ""
+	result := rootType
+	switch kind {
+	case core.KindSeason:
+		result = core.TypeSeason
+	case core.KindEpisode:
+		result = core.TypeEpisode
+	}
+	if scope == result {
+		return c.compileBrowseGroupForRow(&leaf, alias, kind, rootType, true)
+	}
+	if scope == core.TypeShow && kind != 0 {
+		return c.compileBrowseGroup(&leaf, "t", 0, core.TypeShow)
+	}
+	if (result == core.TypeMovie || scope == core.TypeMovie) || (kind == 0 && result != core.TypeShow) {
+		return "1=0", nil, nil
+	}
+	childKind := core.KindEpisode
+	if scope == core.TypeSeason {
+		childKind = core.KindSeason
+	}
+	showKey := alias + ".show_key"
+	if result == core.TypeShow {
+		showKey = alias + ".key"
+	}
+	const child = "scoped_child"
+	match := child + ".show_key=" + showKey
+	if kind != 0 {
+		match += " AND " + child + ".season=" + alias + ".season"
+	}
+	availability := child + ".release_known=1 AND " + child + ".released_ts<=?"
+	if childKind == core.KindSeason {
+		availability = "((" + availability + ") OR " + child + ".season=0)"
+	}
+	predicate, args, err := c.compileBrowseGroupForRow(&leaf, child, childKind, core.TypeShow, true)
+	if err != nil {
+		return "", nil, err
+	}
+	where := child + ".type=? AND " + child + ".adult=0 AND " + availability + " AND (" + predicate + ")"
+	args = append([]any{scope, c.now().Unix()}, args...)
+	if result == core.TypeShow && scope == core.TypeEpisode {
+		if uid, ok := episodeResumeViewer(&leaf); ok {
+			// A positive progress constraint can start from this viewer's
+			// resume index and resolve each episode by its primary key.
+			return alias + ".key IN (SELECT " + child + ".show_key FROM state_watch resume CROSS JOIN catalog_titles " +
+					child + " WHERE resume.user_id=? AND resume.view_offset_ns>0 AND " + child + ".key=resume.rating_key AND " + where + ")",
+				append([]any{uid}, args...), nil
+		}
+	}
+	return "EXISTS (SELECT 1 FROM catalog_titles " + child + " WHERE " + match + " AND " + where + ")", args, nil
 }

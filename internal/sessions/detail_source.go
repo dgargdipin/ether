@@ -27,6 +27,9 @@ func (b *Broker) issueDetailSource(ctx context.Context, req frontend.PlanRequest
 	if b.deps.DB == nil || req.Viewer == nil || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID == "" || len(ps.Resolution.Release.ID) > 512 || etag == "" {
 		return "", nil
 	}
+	if b.detailSourceWrites != nil {
+		return b.issueLocalDetailSource(ctx, req, ps.Resolution.Release.ID, etag)
+	}
 	handle, err := randomUUID()
 	if err != nil {
 		return "", err
@@ -91,21 +94,27 @@ func (b *Broker) resolveDetailSource(ctx context.Context, scope frontend.Version
 	if err != nil {
 		return out, err
 	}
-	var item int64
-	err = b.deps.DB.QueryRowContext(ctx, `SELECT item_id,release_id,revision FROM sessions_detail_sources WHERE handle=? AND viewer_id=? AND surface=? AND device_id=? AND expires>?`, normalizeVersionHandle(handle), viewer.ID, string(scope.Protocol), scope.Device.ID, b.deps.Now().UnixMilli()).Scan(&item, &out.release, &out.revision)
-	if errors.Is(err, sql.ErrNoRows) {
-		return detailSourceRecord{}, frontend.ErrSourceGone
+	handle = normalizeVersionHandle(handle)
+	selector, ok := b.pendingDetailSource(handle, viewer.ID, scope.Protocol, scope.Device.ID)
+	if ok && selector.expires > b.deps.Now().UnixMilli() {
+		out = selector.detailSourceRecord
+	} else {
+		var item int64
+		err = b.deps.DB.QueryRowContext(ctx, `SELECT item_id,release_id,revision FROM sessions_detail_sources WHERE handle=? AND viewer_id=? AND surface=? AND device_id=? AND expires>?`, handle, viewer.ID, string(scope.Protocol), scope.Device.ID, b.deps.Now().UnixMilli()).Scan(&item, &out.release, &out.revision)
+		if errors.Is(err, sql.ErrNoRows) {
+			return detailSourceRecord{}, frontend.ErrSourceGone
+		}
+		if err != nil {
+			return detailSourceRecord{}, err
+		}
+		out.item = core.RatingKey(item)
 	}
-	if err != nil {
-		return detailSourceRecord{}, err
-	}
-	out.item = core.RatingKey(item)
 	lookup := b.deps.MediaLookup
 	if lookup == nil {
 		lookup = b.deps.Lookup
 	}
 	title, err := lookup(core.WithLiveApp(ctx, string(scope.Protocol)), viewer, scope.Device, out.item)
-	if err != nil || title == nil || title.Key != out.item || (!title.Released.IsZero() && title.Released.After(b.deps.Now())) {
+	if err != nil || title == nil || title.Key != out.item || b.titleUnreleased(ctx, title) {
 		return detailSourceRecord{}, core.ErrNotFound
 	}
 	return out, nil
@@ -148,7 +157,7 @@ func (b *Broker) ResolveStaleDetailParent(ctx context.Context, scope frontend.Ve
 		lookup = b.deps.Lookup
 	}
 	title, err := lookup(core.WithLiveApp(ctx, string(scope.Protocol)), viewer, scope.Device, key)
-	if err != nil || title == nil || title.Key != key || (!title.Released.IsZero() && title.Released.After(b.deps.Now())) {
+	if err != nil || title == nil || title.Key != key || b.titleUnreleased(ctx, title) {
 		return 0, core.ErrNotFound
 	}
 	return key, nil

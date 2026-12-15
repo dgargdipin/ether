@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -103,7 +102,7 @@ func TestAndroidPosterPagePerformance(t *testing.T) {
 		return time.Duration(ru.Utime.Sec+ru.Stime.Sec)*time.Second + time.Duration(ru.Utime.Usec+ru.Stime.Usec)*time.Microsecond
 	}
 	for _, state := range []string{"cold", "warm"} {
-		f.srv.setImages(artworkservice.NewRemoteCache(128<<20, upstream.Client()))
+		f.srv.setImages(newFixtureArtworkCache(128<<20, upstream.Client()))
 		if state == "warm" {
 			page()
 		}
@@ -112,7 +111,7 @@ func TestAndroidPosterPagePerformance(t *testing.T) {
 		var usedCPU time.Duration
 		for i := 0; i < samples; i++ {
 			if state == "cold" {
-				f.srv.setImages(artworkservice.NewRemoteCache(128<<20, upstream.Client()))
+				f.srv.setImages(newFixtureArtworkCache(128<<20, upstream.Client()))
 			}
 			beforeCPU := cpu()
 			start := time.Now()

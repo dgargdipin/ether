@@ -113,6 +113,9 @@ func (s *Service) SaveParts(ctx context.Context, itemRef core.ItemRef, parts []c
 		if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_item_parts WHERE item_ref = ?`, string(itemRef)); err != nil {
 			return nil, err
 		}
+		if err := s.refreshPickedStoredPartsTx(ctx, tx, itemRef); err != nil {
+			return nil, err
+		}
 		if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 			return nil, err
 		}
@@ -203,10 +206,20 @@ RETURNING part_index, seq`, string(itemRef), len(parts))
 	if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_item_parts WHERE item_ref = ? AND part_index >= ?`, string(itemRef), len(parts)); err != nil {
 		return nil, err
 	}
+	if err := s.refreshPickedStoredPartsTx(ctx, tx, itemRef); err != nil {
+		return nil, err
+	}
 	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return nil, err
 	}
 	s.partsState.Store(2)
+	if observer := s.metadataObserver.Load(); observer != nil {
+		keys := make([]core.RatingKey, len(out))
+		for i, part := range out {
+			keys[i] = part.Key
+		}
+		(*observer)(ctx, keys)
+	}
 	return out, nil
 }
 

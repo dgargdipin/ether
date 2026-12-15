@@ -58,6 +58,7 @@ func TestSearchKeepsPrivateHashes(t *testing.T) {
 		c := New(cfg, db, Options{})
 		for i, answer := range []string{"live", "cache"} {
 			if withDB && i > 0 {
+				waitSearchCache(t, c.cacheWriter)
 				c = New(cfg, db, Options{}) // a restart reads the stored row
 			}
 			gctx, gather, _ := core.WithSearchGather(ctx)
@@ -92,6 +93,9 @@ func TestCachedResultsKeepDroppedPrivateHashes(t *testing.T) {
 		putCtx, _ := core.WithPrivateHashes(ctx)
 		core.NotePrivateHashes(putCtx, []string{privHashShared})
 		c.cachePut(putCtx, "k", []core.Release{{ID: "public", Protocol: core.ProtocolTorrent, InfoHash: privHashShared}})
+		if sdb != nil {
+			waitSearchCache(t, c.cacheWriter)
+		}
 		getCtx, gather, _ := core.WithSearchGather(ctx)
 		if _, ok := c.cacheGet(getCtx, "k"); !ok {
 			t.Fatalf("%s: cache miss", name)
@@ -194,6 +198,7 @@ func TestCachedCategoryListingKeepsPrivateHashes(t *testing.T) {
 	putCtx, _ := core.WithPrivateHashes(ctx)
 	core.NotePrivateHashes(putCtx, []string{privHashShared})
 	c.cachePut(putCtx, "k", []core.Release{{ID: "public", Category: 2040, Protocol: core.ProtocolTorrent, InfoHash: privHashShared}})
+	waitSearchCache(t, c.cacheWriter)
 	gctx, gather, _ := core.WithSearchGather(ctx)
 	rs, err := c.cachedCategoryListing(gctx, []int{2000})
 	if err != nil || len(rs) != 1 {
@@ -272,6 +277,7 @@ func TestFeedPageCacheKeepsPrivateHashes(t *testing.T) {
 		t.Fatalf("feed %v, %v", rs, err)
 	}
 	var raw string
+	waitSearchCache(t, c.cacheWriter)
 	if err := db.QueryRow(`SELECT results FROM newznab_cache WHERE cache_key LIKE '%|feed|%'`).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
@@ -296,6 +302,7 @@ func TestCachedCategoryListingCountsPrivateRows(t *testing.T) {
 		return core.Release{ID: id, Category: 3000, Protocol: core.ProtocolTorrent, InfoHash: hash, Private: true}
 	}
 	c.cachePut(ctx, "a", []core.Release{music("a", hashA)}) // no private set on ctx
+	waitSearchCache(t, c.cacheWriter)
 	if rs, err := c.cachedCategoryListing(ctx, []int{2000}); err != nil || len(rs) != 0 {
 		t.Fatalf("listing %v, %v", rs, err)
 	}
@@ -317,6 +324,7 @@ func TestCachedReleasesCountPrivateRows(t *testing.T) {
 	m := NewManager(db, []config.Indexer{testConfig("https://x")}, Options{})
 	c := m.Clients()[0]
 	c.cachePut(ctx, "b", []core.Release{{ID: "b", Category: 3000, Protocol: core.ProtocolTorrent, InfoHash: hashB, Private: true}})
+	waitSearchCache(t, c.cacheWriter)
 	if _, err := m.CachedReleases(ctx); err != nil {
 		t.Fatal(err)
 	}

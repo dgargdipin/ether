@@ -14,9 +14,12 @@ type leadership struct {
 	term   uint64 // incremented on every acquisition (local)
 	next   int
 	subs   map[int]func(bool)
+	jobs   map[context.Context]context.CancelFunc
 }
 
-func newLeadership() *leadership { return &leadership{subs: map[int]func(bool){}} }
+func newLeadership() *leadership {
+	return &leadership{subs: map[int]func(bool){}, jobs: map[context.Context]context.CancelFunc{}}
+}
 
 func (l *leadership) get() (leader bool, term uint64) {
 	l.mu.Lock()
@@ -52,6 +55,10 @@ func (l *leadership) set(leader bool, epoch int64) {
 		l.term++
 	} else {
 		l.epoch = 0
+		for _, cancel := range l.jobs {
+			cancel()
+		}
+		clear(l.jobs)
 	}
 	fns := make([]func(bool), 0, len(l.subs))
 	for _, fn := range l.subs {
@@ -79,6 +86,23 @@ func (l *leadership) subscribe(fn func(bool)) func() {
 			delete(l.subs, id)
 			l.mu.Unlock()
 		})
+	}
+}
+
+// jobContext subscribes the job to the current term before it can start.
+func (l *leadership) jobContext(ctx context.Context, term uint64) (context.Context, context.CancelFunc) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.leader || l.term != term || ctx.Err() != nil {
+		return nil, nil
+	}
+	job, cancel := context.WithCancel(ctx)
+	l.jobs[job] = cancel
+	return job, func() {
+		l.mu.Lock()
+		delete(l.jobs, job)
+		l.mu.Unlock()
+		cancel()
 	}
 }
 
@@ -114,15 +138,21 @@ func runAsLeader(ctx context.Context, log *slog.Logger, name string, l *leadersh
 		if cancel != nil && (!lead || term != runTerm) {
 			log.Info("cluster: leadership lost; stopping leader job", "job", name)
 			stop()
+			continue
 		}
 		if lead && cancel == nil && !(ran && term == runTerm) {
-			jctx, c := context.WithCancel(ctx)
+			jctx, c := l.jobContext(ctx, term)
+			if jctx == nil {
+				continue
+			}
 			d := make(chan struct{})
 			cancel, done, runTerm, ran = c, d, term, true
 			log.Info("cluster: starting leader job", "job", name)
 			go func() {
 				defer close(d)
-				fn(jctx)
+				if jctx.Err() == nil {
+					fn(jctx)
+				}
 			}()
 		}
 		var finished <-chan struct{}

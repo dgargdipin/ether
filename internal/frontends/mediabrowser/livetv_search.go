@@ -1,89 +1,108 @@
 package mediabrowser
 
 import (
-	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"context"
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
-func (i *instance) liveSearchItems(r *http.Request, viewer *frontend.Viewer, token, query string, catchUp bool) ([]any, error) {
-	out := []any{}
-	search, ok := i.host.LiveTV.(frontend.LiveTVSearch)
-	if !ok {
-		return out, nil
+const (
+	liveSearchLimit  = 100
+	liveSearchBudget = 100 * time.Millisecond
+)
+
+type liveSearchSources struct {
+	channels, programmes, catchUp bool
+}
+
+func planLiveSearch(r *http.Request, q frontend.ItemQuery) liveSearchSources {
+	if !unscopedLibraryRequest(r) || (q.Favorite != nil && *q.Favorite) {
+		return liveSearchSources{}
 	}
-	results, err := search.SearchLiveTV(r.Context(), viewer, query, 100)
-	if err != nil {
-		return nil, err
-	}
-	include := strings.ToLower(strings.Join(route.Query(r.URL.Query(), "IncludeItemTypes"), ","))
-	exclude := strings.ToLower(strings.Join(route.Query(r.URL.Query(), "ExcludeItemTypes"), ","))
-	wants := func(names ...string) bool {
-		for _, n := range names {
-			if strings.Contains(exclude, n) {
+	all := len(q.Types) == 0 && len(q.UnservedTypes) == 0
+	wants := func(types ...string) bool {
+		included := all
+		for _, kind := range types {
+			if slices.Contains(q.ExcludedTypes, frontend.MediaType(kind)) {
 				return false
 			}
+			included = included || slices.Contains(q.UnservedTypes, kind)
 		}
-		if include == "" {
-			return true
-		}
-		for _, n := range names {
-			if strings.Contains(include, n) {
-				return true
-			}
-		}
-		return false
+		return included
 	}
-	if wants("livetvchannel", "tvchannel") {
+	return liveSearchSources{
+		channels:   wants("livetvchannel", "tvchannel"),
+		programmes: wants("livetvprogram", "program"),
+		catchUp: firstLibraryParent(r) == "" && (all || slices.Contains(q.Types, frontend.TypeShow)) &&
+			!slices.Contains(q.ExcludedTypes, frontend.TypeShow),
+	}
+}
+
+func (i *instance) liveSearchItems(r *http.Request, viewer *frontend.Viewer, token, query string, sources liveSearchSources) []any {
+	if sources == (liveSearchSources{}) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), liveSearchBudget)
+	defer cancel()
+	var out []any
+	var results frontend.LiveSearchResults
+	if search, ok := i.host.LiveTV.(frontend.LiveTVSearch); ok && (sources.channels || sources.programmes) {
+		found, err := search.SearchLiveTV(ctx, viewer, query, liveSearchLimit)
+		if err == nil {
+			results = found
+		} else {
+			i.logSearchSourceFailure("guide", err)
+		}
+	}
+	if sources.channels {
 		for _, c := range results.Channels {
 			if dto, ok := i.channelDTO(r, token, frontend.LiveChannel{ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, Logo: c.Logo, Rating: c.Rating, Group: c.Group}); ok {
 				out = append(out, dto)
 			}
 		}
 	}
-	if lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary); catchUp && ok && wants("series") && strings.TrimSpace(query) != "" {
-		page, err := lib.CatchUpItems(r.Context(), viewer, frontend.CatchUpQuery{Search: query, Limit: 100})
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range page.Items {
-			out = append(out, i.catchUpDTO(r, item, token))
+	if lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary); ok && sources.catchUp && query != "" {
+		page, err := lib.CatchUpItems(ctx, viewer, frontend.CatchUpQuery{Search: query, Limit: liveSearchLimit})
+		if err == nil {
+			for _, item := range page.Items {
+				out = append(out, i.catchUpDTO(r, item, token))
+			}
+		} else {
+			i.logSearchSourceFailure("catch-up", err)
 		}
 	}
-	if wants("livetvprogram", "program") {
+	if sources.programmes {
 		for _, p := range results.Programmes {
 			if dto, ok := i.programmeDTO(r, token, frontend.LiveProgramme{ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, EpisodeTitle: p.Item.EpisodeTitle, ShowTitle: p.Item.ShowTitle, Genres: p.Item.Genres, MediaType: p.Item.MediaType, Season: p.Item.Season, Episode: p.Item.Episode}, frontend.LiveChannel{}); ok {
 				out = append(out, dto)
 			}
 		}
 	}
-	return out, nil
+	return out
 }
 
-func (i *instance) writeLiveSearchItems(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer) bool {
-	terms := route.Query(r.URL.Query(), "SearchTerm")
-	if len(terms) != 1 || strings.TrimSpace(terms[0]) == "" {
-		return false
+func (i *instance) logSearchSourceFailure(source string, err error) {
+	if i.host.Log != nil && !errors.Is(err, frontend.ErrNotAvailable) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		i.host.Log.Warn("mediabrowser search source unavailable", "frontend", i.protocol, "source", source, "err", err)
 	}
-	include := strings.ToLower(strings.Join(route.Query(r.URL.Query(), "IncludeItemTypes"), ","))
-	if include != "" && !strings.Contains(include, "livetv") && !strings.Contains(include, "tvchannel") && include != "program" {
-		return false
-	}
-	for _, kind := range strings.Split(include, ",") {
-		if kind != "livetvchannel" && kind != "tvchannel" && kind != "livetvprogram" && kind != "program" {
-			return false
+}
+
+func liveSearchTypesOnly(r *http.Request) bool {
+	include := route.Query(r.URL.Query(), "IncludeItemTypes")
+	for _, value := range include {
+		for _, kind := range splitCSV(value) {
+			switch strings.ToLower(kind) {
+			case "livetvchannel", "tvchannel", "livetvprogram", "program":
+			default:
+				return false
+			}
 		}
 	}
-	_, token, _ := i.viewer(r)
-	live, err := i.liveSearchItems(r, viewer, token, terms[0], false)
-	if err != nil {
-		http.Error(w, "Unavailable", 503)
-		return true
-	}
-	offset := queryInt(r, "StartIndex", 0)
-	limit := queryInt(r, "Limit", 50)
-	jsonReply(w, i.queryResult(paging.Slice(live, offset, limit), len(live), offset))
-	return true
+	return len(include) > 0 && len(splitCSV(strings.Join(include, ","))) > 0
 }

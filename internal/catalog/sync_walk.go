@@ -43,7 +43,8 @@ type walkSpec struct {
 	// keep picks the titles the walk passes on; nil is the browse bar.
 	keep func(core.Title) bool
 	// video reads video releases too (the names walk: they are findable).
-	video bool
+	video     bool
+	hasExport bool // discovery results overlap rows counted by the export pass
 }
 
 // walkSink receives a walk's titles: the sync's writer, or the tail's
@@ -291,7 +292,10 @@ func (c *Catalog) walkDiscover(ctx context.Context, spec walkSpec, w walkSink) (
 			}
 			c.setProgress(func(p *SyncProgress) {
 				p.PagesDone++
-				p.TitlesSeen += len(res.titles)
+				p.DiscoverRows += len(res.titles)
+				if !spec.hasExport {
+					p.TitlesSeen += len(res.titles)
+				}
 			})
 			saved = walkCursor{Done: cur.Done, Leaf: key, Page: page + 1}
 			if stop || page >= min(res.totalPages, discoverMaxPages) || len(res.titles) == 0 {

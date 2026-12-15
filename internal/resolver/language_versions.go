@@ -68,7 +68,7 @@ func (s *Service) menuAudioCandidates(ranked []candidate, langs []string, t *cor
 		if c.langOK {
 			out := make([]candidate, 0, len(ranked))
 			for _, candidate := range ranked {
-				if candidate.langOK {
+				if candidate.langOK || candidate.localFirst {
 					out = append(out, candidate)
 					continue
 				}

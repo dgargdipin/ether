@@ -4,7 +4,30 @@ import { useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { errorMessage } from "../../lib/api";
 import { formatDateTime, relativeTime } from "../../lib/format";
-import { restartApi, restoreApi, type RestoreReport } from "../../lib/ops";
+import {
+  restartApi,
+  restoreApi,
+  type BackupMediaCoverage,
+  type RestoreReport,
+} from "../../lib/ops";
+
+export function BackupMediaWarning({ onairSkipped, onairMissing = 0 }: BackupMediaCoverage) {
+  if (!onairSkipped && onairMissing <= 0) return null;
+  return (
+    <Alert variant="warning">
+      <AlertDescription>
+        {onairSkipped && (
+          <span className="block">{t("This backup was made without On Air media files.")}</span>
+        )}
+        {onairMissing > 0 && (
+          <span className="block">
+            {t("On Air media files missing from this backup ({count}).", { count: onairMissing })}
+          </span>
+        )}
+      </AlertDescription>
+    </Alert>
+  );
+}
 
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -26,7 +49,7 @@ export function RestoreReportPanel({
   onDismissed,
 }: {
   report: RestoreReport;
-  onUndo: () => void;
+  onUndo?: () => void;
   onDismissed: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -93,7 +116,7 @@ export function RestoreReportPanel({
           </p>
         </div>
         <div className="flex flex-wrap gap-2 sm:shrink-0">
-          {ok && report.rollback ? (
+          {onUndo ? (
             <Button size="sm" variant="outline" disabled={busy} onClick={onUndo}>
               <RotateCcw size={14} /> {t("Undo restore")}
             </Button>
@@ -103,6 +126,11 @@ export function RestoreReportPanel({
           </Button>
         </div>
       </div>
+      {report.onairSkipped || (report.onairMissing ?? 0) > 0 ? (
+        <div className="px-5 pb-4">
+          <BackupMediaWarning {...report} />
+        </div>
+      ) : null}
       <dl className="grid gap-4 border-t border-border bg-bg-subtle px-5 py-4 sm:grid-cols-2">
         {report.source ? (
           <Fact label={report.kind === "undo" ? t("Undid the restore of") : t("Restored from")}>

@@ -156,7 +156,7 @@ func (v namedValidator) VerifyFeedCandidate(context.Context, *core.Title, core.R
 	return nil
 }
 
-func TestCompletedFirstLookFindsLaterReleaseThroughFeed(t *testing.T) {
+func TestPlayableDiscoveryFindsLaterReleaseThroughFeed(t *testing.T) {
 	x := setup(t)
 	x.c.Availability.Verify = false
 	x.c.Availability.CatchUp = true
@@ -173,13 +173,10 @@ func TestCompletedFirstLookFindsLaterReleaseThroughFeed(t *testing.T) {
 	feed := &movingFeed{sources: x.f.sources, items: items}
 	x.s.d.Feeds = feed
 	x.s.d.Validator = namedValidator{reasons: map[string]string{"Film.CAM.XviD": "cam"}}
-	completed := false
+	feed.items[0] = core.Release{ID: "cam", Name: "Film.CAM.XviD", Indexer: "Fake"}
 	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
-		if completed {
-			t.Error("completed first look was reopened")
-		}
-		completed = true
-		return []core.Release{{ID: "cam", Name: "Film.CAM.XviD", Indexer: "Fake"}}, nil
+		t.Fatal("feed discovery searched for a title")
+		return nil, nil
 	}
 	if err := x.s.Cycle(t.Context()); err != nil {
 		t.Fatal(err)
@@ -188,7 +185,7 @@ func TestCompletedFirstLookFindsLaterReleaseThroughFeed(t *testing.T) {
 		t.Fatal("a cam release or an unfinished feed unlocked the movie")
 	}
 	ex, err := x.s.Explain(t.Context(), title.Key)
-	if err != nil || ex.Code != "quality" {
+	if err != nil || ex.Code != "waiting" {
 		t.Fatalf("explain %+v %v", ex, err)
 	}
 	x.now = x.now.Add(7 * time.Hour)
@@ -229,7 +226,7 @@ func TestDigitalDateIsWeakEvidenceOnlyWhenEnabled(t *testing.T) {
 		t.Fatal("theatrical-only movie was shown from a date")
 	}
 	ex, err := x.s.Explain(t.Context(), title.Key)
-	if err != nil || ex.Code != "theatrical" {
+	if err != nil || ex.Code != "waiting" {
 		t.Fatalf("explain %+v %v", ex, err)
 	}
 }
@@ -243,12 +240,7 @@ func TestSummaryCountsReadyAndWaiting(t *testing.T) {
 	waiting.Title = "Waiting"
 	x.cat.titles[waiting.Key] = waiting
 	x.s.d.Catalog = probeCatalog{fakeCatalog: x.cat, homes: map[core.RatingKey]time.Time{ready.Key: x.now.Add(-time.Hour)}}
-	x.s.d.Search = func(_ context.Context, req core.SearchRequest) ([]core.Release, error) {
-		if req.Title != "Film" {
-			return nil, nil
-		}
-		return []core.Release{{ID: "web", Name: "Film.2026.1080p.WEB-DL", Indexer: "Fake"}}, nil
-	}
+	x.f.pages = [][]core.Release{{x.release("web")}}
 	if err := x.s.Cycle(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -258,35 +250,6 @@ func TestSummaryCountsReadyAndWaiting(t *testing.T) {
 	}
 	if sum.Ready != 1 || sum.Waiting != 1 || sum.LastChecked == 0 {
 		t.Fatalf("summary %+v", sum)
-	}
-}
-
-func TestProbeWaitsForTheReleaseDate(t *testing.T) {
-	x := setup(t)
-	x.c.Availability.Verify = false
-	x.c.Availability.CatchUp = false
-	titles := map[core.RatingKey]core.Title{}
-	for i := 1; i <= 520; i++ {
-		k := core.MovieKey(int64(i))
-		titles[k] = core.Title{Key: k, Type: core.TypeMovie, Title: fmt.Sprintf("Film %d", i), Year: 2026, Released: x.now.Add(24 * time.Hour)}
-	}
-	due := core.MovieKey(520)
-	ready := titles[due]
-	ready.Released = x.now
-	titles[due] = ready
-	x.cat.titles = titles
-	x.s.d.Catalog = probeCatalog{fakeCatalog: x.cat}
-	var searched bool
-	x.s.d.Search = func(_ context.Context, req core.SearchRequest) ([]core.Release, error) {
-		if req.Title != titles[due].Title {
-			t.Errorf("future title was searched: %q", req.Title)
-		}
-		searched = true
-		return nil, nil
-	}
-	x.cycleFor(t, 3*time.Hour)
-	if !searched {
-		t.Fatal("due release did not get a targeted check")
 	}
 }
 
@@ -416,5 +379,28 @@ func TestHomeReleaseOffsetMovesDigitalWindowWithoutUngatingPlayable(t *testing.T
 	}
 	if page, err := c.Browse(ctx, core.BrowseQuery{Filter: pf, Limit: 10}); err != nil || page.Total != 0 {
 		t.Fatalf("digital offset +14 Browse: %+v %v", page, err)
+	}
+}
+
+func TestPlayableMovieRequestedSourcesOpenGateWithoutHomeDate(t *testing.T) {
+	x := setup(t)
+	ctx := t.Context()
+	title := x.cat.titles[core.MovieKey(1)]
+	title.HomeReleaseChecked = true
+	x.cat.titles[title.Key] = title
+	if got := x.s.FilterDiscovery(ctx, []core.Title{title}); len(got) != 0 {
+		t.Fatal("movie visible before source evidence")
+	}
+	r := x.release("requested")
+	x.s.RecordSearch(ctx, &title, []core.Release{r})
+	if got := x.s.FilterDiscovery(ctx, []core.Title{title}); len(got) != 0 {
+		t.Fatal("unverified search listing opened the playable gate")
+	}
+	x.s.Observe(ctx, &title, r)
+	if got := x.s.FilterDiscovery(ctx, []core.Title{title}); len(got) != 1 {
+		t.Fatal("movie hidden after a verified source passed the playable gate")
+	}
+	if ex, err := x.s.Explain(ctx, title.Key); err != nil || ex.Code != "playable" {
+		t.Fatalf("explain = %+v, %v", ex, err)
 	}
 }

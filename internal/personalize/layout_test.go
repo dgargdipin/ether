@@ -2,7 +2,10 @@ package personalize
 
 import (
 	"math"
+	"slices"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestPlacePinned(t *testing.T) {
@@ -21,6 +24,97 @@ func TestPlacePinned(t *testing.T) {
 			t.Fatalf("placePinned = %v, want %v", got, want)
 		}
 	}
+}
+
+func TestApplyViewerListPositionsKeepsProjectionGroups(t *testing.T) {
+	pin := func(pos int) *core.RowPlacement {
+		return &core.RowPlacement{Mode: core.PlacementPinned, Position: pos, Audience: core.Audience{Mode: core.AudienceEveryone}}
+	}
+	t.Run("pinning multi-projection row to top preserves order and slot", func(t *testing.T) {
+		rows := []core.HomeRow{
+			{HubID: "home.trending", RowID: "rA", Slot: 1},
+			{HubID: "home.recent", ProjectionID: "home.recent@1", RowID: "rB", Slot: 2},
+			{HubID: "home.recent", ProjectionID: "home.recent@2", RowID: "rB", Slot: 2},
+		}
+		got := applyViewerListPositions(rows, &core.PageVariant{
+			Viewer: 1,
+			Rows:   []core.RowOverride{{Row: "rB", Placement: pin(1)}},
+		})
+		ids := []string{listRowIdentity(got[0]), listRowIdentity(got[1]), listRowIdentity(got[2])}
+		slots := []int{got[0].Slot, got[1].Slot, got[2].Slot}
+		if !slices.Equal(ids, []string{"home.recent@1", "home.recent@2", "home.trending"}) {
+			t.Fatalf("order = %v, want [home.recent@1 home.recent@2 home.trending]", ids)
+		}
+		if !slices.Equal(slots, []int{1, 1, 2}) {
+			t.Fatalf("slots = %v, want [1 1 2]", slots)
+		}
+	})
+
+	t.Run("pinning after multi-projection row keeps group intact and slots monotonic", func(t *testing.T) {
+		rows := []core.HomeRow{
+			{HubID: "home.recent", ProjectionID: "home.recent@1", RowID: "r1", Slot: 1},
+			{HubID: "home.recent", ProjectionID: "home.recent@2", RowID: "r1", Slot: 1},
+			{HubID: "home.trending", RowID: "r2", Slot: 2},
+			{HubID: "home.popular", RowID: "r3", Slot: 3},
+		}
+		got := applyViewerListPositions(rows, &core.PageVariant{
+			Viewer: 1,
+			Rows:   []core.RowOverride{{Row: "r3", Placement: pin(2)}},
+		})
+		ids := []string{listRowIdentity(got[0]), listRowIdentity(got[1]), listRowIdentity(got[2]), listRowIdentity(got[3])}
+		slots := []int{got[0].Slot, got[1].Slot, got[2].Slot, got[3].Slot}
+		if !slices.Equal(ids, []string{"home.recent@1", "home.recent@2", "home.popular", "home.trending"}) {
+			t.Fatalf("order = %v, want [home.recent@1 home.recent@2 home.popular home.trending]", ids)
+		}
+		if !slices.Equal(slots, []int{1, 1, 2, 3}) {
+			t.Fatalf("slots = %v, want [1 1 2 3]", slots)
+		}
+	})
+
+	t.Run("pinning multi-projection row by hub preserves projection order", func(t *testing.T) {
+		rows := []core.HomeRow{
+			{HubID: "home.trending", RowID: "rA", Slot: 1},
+			{HubID: "home.recent", ProjectionID: "home.recent@1", RowID: "rB", Slot: 2},
+			{HubID: "home.recent", ProjectionID: "home.recent@2", RowID: "rB", Slot: 2},
+		}
+		got := applyViewerListPositions(rows, &core.PageVariant{
+			Viewer: 1,
+			Rows:   []core.RowOverride{{Hub: "home.recent", Placement: pin(1)}},
+		})
+		ids := []string{listRowIdentity(got[0]), listRowIdentity(got[1]), listRowIdentity(got[2])}
+		slots := []int{got[0].Slot, got[1].Slot, got[2].Slot}
+		if !slices.Equal(ids, []string{"home.recent@1", "home.recent@2", "home.trending"}) {
+			t.Fatalf("order = %v, want [home.recent@1 home.recent@2 home.trending]", ids)
+		}
+		if !slices.Equal(slots, []int{1, 1, 2}) {
+			t.Fatalf("slots = %v, want [1 1 2]", slots)
+		}
+	})
+
+	t.Run("separate projected producers under one rule get distinct slots", func(t *testing.T) {
+		page := core.RowPage{
+			Key:       core.PageHome,
+			ListOrder: true,
+			Rows: []core.Row{
+				{ID: "because", Source: core.RowSource{Kind: KindBecause}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}}},
+			},
+		}
+		pl := compilePage(page, false, 1, nil)
+		rows := []core.HomeRow{
+			{HubID: "home.because.1", ProjectionID: "home.because.1@1", Kind: KindBecause, Hub: core.Hub{ItemCount: 1}},
+			{HubID: "home.because.2", ProjectionID: "home.because.2@1", Kind: KindBecause, Hub: core.Hub{ItemCount: 1}},
+			{HubID: "home.because.1", ProjectionID: "home.because.1@2", Kind: KindBecause, Hub: core.Hub{ItemCount: 1}},
+			{HubID: "home.because.2", ProjectionID: "home.because.2@2", Kind: KindBecause, Hub: core.Hub{ItemCount: 1}},
+		}
+		got := arrangeListRows(rows, pl, 1, core.HubContext{}, nil, nil)
+		slots := map[string]int{}
+		for _, r := range got {
+			slots[r.ProjectionID] = r.Slot
+		}
+		if slots["home.because.1@1"] != 1 || slots["home.because.1@2"] != 1 || slots["home.because.2@1"] != 2 || slots["home.because.2@2"] != 2 {
+			t.Fatalf("slots = %v, want producer 1 on slot 1 and producer 2 on slot 2", slots)
+		}
+	})
 }
 
 func TestBanditPosterior(t *testing.T) {

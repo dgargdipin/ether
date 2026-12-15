@@ -117,6 +117,47 @@ func TestListPersistsAcrossRestartAndPrunes(t *testing.T) {
 	}
 }
 
+func TestItemUpsertPreservesLiveCompleteMetadataAndLongestExpiry(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := context.Background()
+	initialExpiry := testNow.Add(time.Hour)
+	shorterExpiry := testNow.Add(5 * time.Minute)
+	longerExpiry := testNow.Add(2 * time.Hour)
+	refreshedExpiry := initialExpiry.Add(5 * time.Minute)
+	for i, tc := range []struct {
+		name        string
+		now         time.Time
+		expires     time.Time
+		wantPartial bool
+		wantExpiry  time.Time
+	}{
+		{"shorter expiry keeps complete item and expiry", testNow, shorterExpiry, false, initialExpiry},
+		{"longer expiry extends complete item", testNow, longerExpiry, false, longerExpiry},
+		{"expired complete item is replaced", initialExpiry, refreshedExpiry, true, refreshedExpiry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(Options{DB: db, Now: func() time.Time { return tc.now }})
+			defer s.Close()
+			complete := Extra{Key: core.ExtraKey(int64(i + 1)), ParentKey: movie().Key, Title: "Complete trailer", Source: SourceCommand}
+			partial := complete
+			partial.Title = "Partial trailer"
+			partial.partial = true
+			s.saveListDB(ctx, "", complete.ParentKey, []Extra{complete}, testNow, initialExpiry)
+			s.saveListDB(ctx, "", complete.ParentKey, []Extra{partial}, tc.now, tc.expires)
+
+			want := complete
+			if tc.wantPartial {
+				want = partial
+			}
+			got, ok := s.lookupItemDB(complete.Key)
+			if !ok || got.Title != want.Title || got.partial != want.partial || !got.lookupExpires.Equal(tc.wantExpiry) {
+				t.Fatalf("lookup = (%q, partial=%v, expiry=%v, found=%v), want (%q, partial=%v, expiry=%v, found=true)",
+					got.Title, got.partial, got.lookupExpires, ok, want.Title, want.partial, tc.wantExpiry)
+			}
+		})
+	}
+}
+
 type blockingVideos struct {
 	fakeVideos
 	started  chan struct{}

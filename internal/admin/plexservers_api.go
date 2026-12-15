@@ -94,6 +94,8 @@ func (h *Handler) plexServerError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "not_found", "not found")
 	case errors.Is(err, plexwatch.ErrPMSInvalid), errors.Is(err, errBadJSON):
 		writeError(w, http.StatusBadRequest, "invalid", "invalid server settings")
+	case errors.Is(err, plexwatch.ErrPMSAddressNeedsToken):
+		writeError(w, http.StatusBadRequest, "address_needs_token", "enter the Plex token again when changing the server address")
 	case errors.Is(err, plexwatch.ErrPMSAddress):
 		writeError(w, http.StatusBadRequest, "address", "enter the server address, like http://192.168.1.10:32400")
 	default:

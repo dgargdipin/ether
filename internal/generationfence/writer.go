@@ -113,11 +113,17 @@ func (w *Writer) valid() bool {
 	return false
 }
 func (w *Writer) WriteHeader(status int) {
+	w.AdmitHeader(status)
+}
+
+// AdmitHeader reports whether the requested status was committed.
+func (w *Writer) AdmitHeader(status int) bool {
 	if w.committed || !w.valid() {
-		return
+		return false
 	}
 	w.committed = true
 	w.ResponseWriter.WriteHeader(status)
+	return true
 }
 func (w *Writer) Write(b []byte) (int, error) {
 	if !w.valid() {

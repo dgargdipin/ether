@@ -86,7 +86,7 @@ func (a *assembly) admit(c *candRow, hubID string, newViewer bool) (float64, boo
 	if w := a.surfaceWeight(c); w > 0 {
 		return w, true
 	}
-	if a.section == "" && newViewer && c.coldHome {
+	if !a.inLibrary() && newViewer && c.coldHome {
 		return 1, true
 	}
 	if a.ownerPlaced(c, hubID) && (pageRow(hubID) || fitsSurface(c.kind, a.surface())) {
@@ -189,7 +189,7 @@ func (a *assembly) surfaceMult(c *candRow) float64 {
 	if c.kind == KindOccasion {
 		m *= occasionMult(c.id, a.hc)
 	}
-	if a.section != "" {
+	if a.inLibrary() {
 		m *= sectionBoost(c.kind) / editorialBoost(c.kind)
 		if a.lead != nil && a.lead.same[c.id] != nil {
 			m *= 0.8 // the Home already shows this row
@@ -204,7 +204,7 @@ func (a *assembly) surfaceMult(c *candRow) float64 {
 // sectionCap is the per-kind row cap on this surface.
 func (a *assembly) kindCap(kind string) int {
 	info := infoFor(kind)
-	if a.section != "" && info.sectionCap > 0 {
+	if a.inLibrary() && info.sectionCap > 0 {
 		return info.sectionCap
 	}
 	return info.cap

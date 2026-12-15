@@ -240,6 +240,18 @@ func validateRedirectHeaderPatterns(raw []string, allowHost func(host string) bo
 	return patterns, nil
 }
 
+func authorizeRequest(req *http.Request, authorize func(context.Context, *url.URL) (context.Context, error)) error {
+	if authorize == nil {
+		return nil
+	}
+	ctx, err := authorize(req.Context(), req.URL)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrHostNotAllowed, err)
+	}
+	*req = *req.WithContext(ctx)
+	return nil
+}
+
 func wrapRedirectClient(
 	base *http.Client,
 	initial *url.URL,
@@ -247,6 +259,7 @@ func wrapRedirectClient(
 	secretHeaderKeys []string,
 	patterns []safefetch.RedirectHeaderPattern,
 	allowHost func(host string) bool,
+	authorize func(context.Context, *url.URL) (context.Context, error),
 ) *http.Client {
 	client := *base
 	redirectHeaders := safefetch.NewRedirectHeaderState(initial, safefetch.RedirectHeaderOptions{
@@ -268,6 +281,9 @@ func wrapRedirectClient(
 		}
 		if allowHost != nil && !allowHost(next.URL.Hostname()) {
 			return fmt.Errorf("%w: redirect host %q", ErrHostNotAllowed, next.URL.Hostname())
+		}
+		if err := authorizeRequest(next, authorize); err != nil {
+			return err
 		}
 		next.Close = via[0].Close
 		redirectHeaders.Apply(next)

@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"context"
-	"encoding/json"
 	"sort"
 	"strings"
 	"time"
@@ -95,7 +94,7 @@ func (s *Service) SupportTraces(ctx context.Context, from, until time.Time, user
 				return nil, err
 			}
 			var tr Trace
-			if json.Unmarshal([]byte(raw), &tr) == nil {
+			if DecodeHistoryTrace(raw, &tr) == nil {
 				add(tr)
 			}
 		}
@@ -174,7 +173,7 @@ func (s *Service) lastSearchedTrace(ctx context.Context, key core.RatingKey, at 
 			return best
 		}
 		var tr Trace
-		if json.Unmarshal([]byte(raw), &tr) == nil {
+		if DecodeHistoryTrace(raw, &tr) == nil {
 			consider(tr)
 		}
 	}

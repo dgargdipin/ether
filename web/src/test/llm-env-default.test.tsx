@@ -4,12 +4,13 @@ import { renderApp } from "./harness";
 
 afterEach(cleanup);
 
-it("shows Built in on Overview and Language model tab when using the environment default", async () => {
+it("shows unused health alongside the built-in provider on both integration views", async () => {
   renderApp("/services/overview", { envBuiltInAI: true });
 
   const toggle = await screen.findByRole("switch", { name: "Language model enabled" });
   expect(toggle).toBeChecked();
-  expect(await screen.findByText("Built in")).toBeInTheDocument();
+  expect(await screen.findByText("No calls yet")).toBeVisible();
+  expect(screen.getByText("Built in")).toBeVisible();
 
   cleanup();
   renderApp("/services/llm", { envBuiltInAI: true });
@@ -19,7 +20,8 @@ it("shows Built in on Overview and Language model tab when using the environment
       "Using the built-in language model. Choose a provider to use your own.",
     ),
   ).toBeInTheDocument();
-  expect(screen.getAllByText("Built in").length).toBeGreaterThanOrEqual(2);
+  expect(screen.getByRole("button", { name: "Provider" })).toHaveTextContent("Built in");
+  expect(await screen.findAllByText("No calls yet")).toHaveLength(2);
   expect(screen.getByRole("switch", { name: "Language model account enabled" })).toBeChecked();
   expect(screen.queryByLabelText("Endpoint URL")).toBeNull();
   expect(screen.queryByLabelText("API key")).toBeNull();

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -177,21 +176,6 @@ func queryPasswordValue(raw string) (string, bool) {
 		return string(decoded), true
 	}
 	return raw, true
-}
-
-// stripQueryCredentials removes the credential parameters from a query the
-// plugin will see. The username stays: it is the login name the client shows,
-// not a secret.
-func stripQueryCredentials(values url.Values) url.Values {
-	out := make(url.Values, len(values))
-	for k, v := range values {
-		switch k {
-		case queryPassword, queryToken, querySalt:
-			continue
-		}
-		out[k] = v
-	}
-	return out
 }
 
 // authenticateLAN follows the DLNA rule: only a request Ether has already

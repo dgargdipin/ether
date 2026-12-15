@@ -514,6 +514,8 @@ test("resolveSourcesWithResult forwards indexer_search options and decodes index
     skipIndexers: ["slow"],
     timeoutMs: 3000,
   };
+  const detached = { kind: "release_files", nzbRef: "ref", detach: true } as const;
+  const started = { candidates: [], started: true };
   const reply = {
     candidates: [{ title: "Fast.Release", indexerId: "fast", indexer: "Fast" }],
     indexers: [
@@ -544,7 +546,7 @@ test("resolveSourcesWithResult forwards indexer_search options and decodes index
   g.__ether_host = (name: string, raw: string) => {
     if (name === "sources.resolve") {
       seenHostedArgs = JSON.parse(raw);
-      return JSON.stringify(JSON.parse(raw)[0].kind === "debrid_check" ? { candidates: [], cachedOnly: false } : reply);
+      return JSON.stringify(JSON.parse(raw)[0].kind === "release_files" ? started : reply);
     }
     throw new Error(`unexpected host call: ${name}`);
   };
@@ -554,6 +556,8 @@ test("resolveSourcesWithResult forwards indexer_search options and decodes index
     assert.deepEqual(seenHostedArgs, [query]);
     assert.deepEqual(hRes, reply);
     assert.deepEqual(hosted.kinds!.resolveSources(query), reply.candidates);
+    assert.deepEqual(await hosted.kinds!.resolveSourcesWithResult!(detached), started);
+    assert.deepEqual(seenHostedArgs, [detached]);
   } finally {
     if (prevHost === undefined) delete g.__ether_host;
     else g.__ether_host = prevHost;

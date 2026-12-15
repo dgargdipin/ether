@@ -1,8 +1,9 @@
-import { Badge } from "@braedonsaunders/appkit-ui";
+import { Badge, Select } from "@braedonsaunders/appkit-ui";
 import { Segmented } from "../../components/fields";
 import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { apiFetch } from "../../lib/api";
+import { StudioNotice } from "./StudioDismiss";
 
 /**
  * Studio's live preview of a draft's screens and surfaces: the real Vela web
@@ -135,9 +136,10 @@ export function ScreenPreview({ projectId, epoch }: { projectId: string; epoch?:
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="info">{t("Live preview")}</Badge>
           {info?.screens && info.screens.length > 1 ? (
-            <select
+            <Select
+              sheetTitle={t("Screen")}
+              className="w-auto max-w-full"
               aria-label={t("Screen")}
-              className="rounded-md border border-border bg-surface px-2 py-1 text-sm"
               value={target}
               onChange={(e) => setTarget(e.target.value)}
             >
@@ -146,7 +148,7 @@ export function ScreenPreview({ projectId, epoch }: { projectId: string; epoch?:
                   {s.title || s.id}
                 </option>
               ))}
-            </select>
+            </Select>
           ) : null}
         </div>
         <Segmented
@@ -162,14 +164,19 @@ export function ScreenPreview({ projectId, epoch }: { projectId: string; epoch?:
         />
       </div>
       {diagnostics.length > 0 ? (
-        <ul className="space-y-1 rounded-lg border border-danger/40 bg-danger/5 px-3 py-2 text-sm">
-          {diagnostics.map((d, i) => (
-            <li key={i}>
-              {d.field ? <code className="mr-2 text-xs text-fg-muted">{d.field}</code> : null}
-              {d.message}
-            </li>
-          ))}
-        </ul>
+        <StudioNotice
+          className="rounded-lg border border-danger/40 bg-danger/5 px-3 py-2"
+          onDismiss={() => setDiagnostics([])}
+        >
+          <ul className="space-y-1">
+            {diagnostics.map((d, i) => (
+              <li key={i}>
+                {d.field ? <code className="mr-2 text-xs text-fg-muted">{d.field}</code> : null}
+                {d.message}
+              </li>
+            ))}
+          </ul>
+        </StudioNotice>
       ) : null}
       <div ref={box} className="w-full overflow-hidden rounded-xl border border-border bg-black">
         <div style={{ width: size.width * scale, height: size.height * scale }} className="mx-auto">

@@ -48,7 +48,7 @@ export function McpAuthorize() {
     }
   };
   return (
-    <div className="mx-auto max-w-xl space-y-5 p-6">
+    <div className="reveal mx-auto max-w-xl space-y-5 p-6">
       <h1 className="text-2xl font-semibold text-fg">{t("Connect an AI app")}</h1>
       {error ? <ErrorPanel error={error} /> : null}
       {details ? (

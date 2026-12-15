@@ -80,7 +80,7 @@ export function normalizeAddonUrl(url: string): string {
 }
 
 const DEBRID_KEY_PARAM =
-  /(?:^|[/|&?,;])(?:realdebrid|torbox|alldebrid|premiumize|debridlink|offcloud|putio)=/i;
+  /(?:^|[/|&?,;])(?:realdebrid|torbox|torrin|alldebrid|premiumize|debridlink|offcloud|putio)=/i;
 const DEBRID_KEY_FIELD = /"(?:debridApiKey|apiKey|debridService)"\s*:\s*"[^"]+"/i;
 
 /** A base64 or base64url path segment decoded, when it is a JSON object. */

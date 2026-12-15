@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
-
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -105,7 +105,7 @@ func (s *continuousStore) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut, http.MethodPost:
-		data, err := io.ReadAll(io.LimitReader(r.Body, storeMaxBody+1))
+		data, err := readContinuousBody(r.Body, r.ContentLength)
 		if err != nil || len(data) > storeMaxBody {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
@@ -118,6 +118,20 @@ func (s *continuousStore) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method", http.StatusMethodNotAllowed)
 	}
+}
+
+// A known HTTP body size avoids allocation growth as compressed segments
+// arrive. FFmpeg may use chunked uploads, which still need the bounded read.
+func readContinuousBody(body io.Reader, length int64) ([]byte, error) {
+	if length > storeMaxBody {
+		return nil, errors.New("continuous upload exceeds maximum size")
+	}
+	if length > 0 {
+		data := make([]byte, int(length))
+		_, err := io.ReadFull(body, data)
+		return data, err
+	}
+	return io.ReadAll(io.LimitReader(body, storeMaxBody+1))
 }
 
 func storeSegment(name string) bool {
@@ -263,8 +277,17 @@ func (s *continuousStore) open(name string) (io.ReadSeeker, time.Time, func(), e
 	return file, f.received, func() { file.Close() }, nil
 }
 
-// read returns a small file (init section or playlist) whole.
+// read returns immutable bytes for a playlist, init section or DASH track
+// extraction. Memory-backed segments can be shared with the caller.
 func (s *continuousStore) read(name string) ([]byte, bool) {
+	s.mu.Lock()
+	f := s.files[name]
+	if f != nil && f.data != nil {
+		data := f.data
+		s.mu.Unlock()
+		return data[:len(data):len(data)], true
+	}
+	s.mu.Unlock()
 	r, _, done, err := s.open(name)
 	if err != nil {
 		return nil, false

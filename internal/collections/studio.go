@@ -9,11 +9,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The Collection Studio API, used by internal/admin.
@@ -105,7 +103,7 @@ func (s *Service) GetSpec(ctx context.Context, id string) (*core.CollectionSpec,
 // CreateSpec validates, saves and builds a new collection. The build is
 // bounded; if it runs long it finishes in the background.
 func (s *Service) CreateSpec(ctx context.Context, sp core.CollectionSpec) (*core.CollectionSpec, error) {
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	if err := s.validate(&sp); err != nil {
 		return nil, err
 	}
@@ -121,7 +119,7 @@ func (s *Service) CreateSpec(ctx context.Context, sp core.CollectionSpec) (*core
 // remote catalogues lets the scheduler build them in bounded batches instead
 // of launching a burst of concurrent upstream requests.
 func (s *Service) CreateSpecDeferred(ctx context.Context, sp core.CollectionSpec) (*core.CollectionSpec, error) {
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	if err := s.validate(&sp); err != nil {
 		return nil, err
 	}
@@ -139,8 +137,11 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 	if err != nil {
 		return nil, err
 	}
-	if err := s.prepareUpdate(row, &sp); err != nil {
+	if err := s.prepareUpdate(ctx, row, &sp); err != nil {
 		return nil, err
+	}
+	if _, dynamic := etherSource(sp); dynamic {
+		s.resolveEtherRowRuleNames(ctx, &sp)
 	}
 	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && membershipSpecEqual(row.spec, sp)
 	if err := s.updateRow(ctx, row.id, sp, keepBuild); err != nil {
@@ -160,14 +161,14 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 }
 
 // prepareUpdate applies the Studio's validation rules to an existing collection.
-func (s *Service) prepareUpdate(row *specRow, sp *core.CollectionSpec) error {
+func (s *Service) prepareUpdate(ctx context.Context, row *specRow, sp *core.CollectionSpec) error {
 	if src, dynamic := etherSource(row.spec); row.builtin && dynamic {
 		next, ok := etherSource(*sp)
 		if !ok || next.Kind != src.Kind || next.List != src.List {
 			return &ValidationError{Fields: map[string]string{"sources": "Keep this collection’s Ether row source"}}
 		}
 	}
-	Normalize(sp)
+	s.normalizeScope(ctx, sp)
 	// If the owner swapped away from the synced add-on catalogue source,
 	// detach the add-on sync metadata automatically.
 	if sp.AddonSync != nil {
@@ -217,7 +218,7 @@ func (s *Service) UpdateSpecFromAddonSync(ctx context.Context, id string, mutate
 	}
 	sp := cloneSpec(row.spec)
 	warnings, setWarnings := mutate(&sp, append([]string(nil), row.warnings...))
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	allowMissing := map[string]bool{}
 	if sp.AddonSync != nil && sp.AddonSync.Removed {
 		for _, src := range sp.Sources {
@@ -248,11 +249,14 @@ func (s *Service) UpdateSpecFromAddonSync(ctx context.Context, id string, mutate
 // existing built members.
 func membershipSpecEqual(a, b core.CollectionSpec) bool {
 	type key struct {
+		WatchOrder    bool
+		ContentScope  []string
 		MediaType     string                  `json:"mediaType"`
 		Sources       []core.CollectionSource `json:"sources"`
 		Match         string                  `json:"match"`
 		Rules         []core.CollectionRule   `json:"rules"`
 		Exclude       []core.CollectionRule   `json:"exclude"`
+		ExcludeKeys   []string                `json:"excludeKeys"`
 		Sort          string                  `json:"sort"`
 		SortDesc      bool                    `json:"sortDesc"`
 		Limit         int                     `json:"limit"`
@@ -263,11 +267,14 @@ func membershipSpecEqual(a, b core.CollectionSpec) bool {
 	}
 	makeKey := func(sp core.CollectionSpec) key {
 		k := key{
+			WatchOrder:    sp.WatchOrder,
+			ContentScope:  sp.ContentScope,
 			MediaType:     sp.MediaType,
 			Sources:       sp.Sources,
 			Match:         sp.Match,
 			Rules:         sp.Rules,
 			Exclude:       sp.Exclude,
+			ExcludeKeys:   sp.ExcludeKeys,
 			Sort:          sp.Sort,
 			SortDesc:      sp.SortDesc,
 			Limit:         sp.Limit,
@@ -300,13 +307,17 @@ func (s *Service) afterSave(ctx context.Context, row *specRow) (*core.Collection
 	}
 	if hasRemoteListSource(row.spec) {
 		gate := s.remoteBuildGate()
-		go func() {
-			gate <- struct{}{}
+		s.background.Start(func(parent context.Context) {
+			select {
+			case gate <- struct{}{}:
+			case <-parent.Done():
+				return
+			}
 			defer func() { <-gate }()
-			bctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			bctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 			defer cancel()
 			_, _ = s.build(bctx, row)
-		}()
+		})
 		v := row.view()
 		return &v, nil
 	}
@@ -339,6 +350,32 @@ func (s *Service) DeleteSpec(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteSpecIf removes an owner collection only while its spec still matches
+// and the caller's usage check succeeds under the page save lock.
+func (s *Service) DeleteSpecIf(ctx context.Context, id string, unchanged func(core.CollectionSpec) bool, unused func() bool) error {
+	row, err := s.rowByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if row.builtin {
+		return conflictError{ErrBuiltIn}
+	}
+	if !unchanged(row.view()) {
+		return conflictError{errors.New("This collection has changed.")}
+	}
+	if err := s.deleteRowMatching(ctx, row.id, row, func() error {
+		if !unused() {
+			return conflictError{errors.New("This collection is used on a page.")}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.forgetRowMemo(ctx)
+	s.changed(row.id)
+	return nil
+}
+
 func (s *Service) deleteSpecRow(ctx context.Context, row *specRow) error {
 	if row.builtin {
 		return conflictError{ErrBuiltIn}
@@ -353,6 +390,14 @@ func (s *Service) Rebuild(ctx context.Context, id string) (*core.CollectionSpec,
 		return nil, err
 	}
 	if _, dynamic := etherSource(row.spec); dynamic {
+		sp := row.view()
+		if s.resolveEtherRowRuleNames(ctx, &sp) {
+			if err := s.writeSpecUpdateOn(ctx, s.db, row.id, sp, true, nil, false, row); err != nil {
+				return nil, err
+			}
+			s.forgetRowMemo(ctx)
+			s.changed(row.id)
+		}
 		return s.GetSpec(ctx, row.publicID())
 	}
 	s.invalidate(row.id)
@@ -369,15 +414,69 @@ func (s *Service) Rebuild(ctx context.Context, id string) (*core.CollectionSpec,
 	return &v, nil
 }
 
+// SavedBuild reads the shared titles and time from the same persisted build.
+// It does not evaluate the spec or refresh its sources.
+func (s *Service) SavedBuild(ctx context.Context, id string) ([]core.Title, time.Time, error) {
+	row, err := s.rowByID(ctx, id)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT s.last_built_at, s.item_count, m.key, COALESCE(p.token, '')
+		FROM collections_specs s
+		LEFT JOIN collections_members m ON m.spec_id=s.id AND m.shared=1
+		LEFT JOIN collections_plugin_members p ON p.spec_id=m.spec_id AND p.pos=m.pos
+		WHERE s.id=? ORDER BY m.pos`, row.id)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer rows.Close()
+	var builtAt int64
+	var count int
+	var rawRows []storedMemberRow
+	for rows.Next() {
+		var key sql.NullInt64
+		var itemRef string
+		if err := rows.Scan(&builtAt, &count, &key, &itemRef); err != nil {
+			return nil, time.Time{}, err
+		}
+		if key.Valid && len(rawRows) < count {
+			rawRows = append(rawRows, storedMemberRow{specID: row.id, key: core.RatingKey(key.Int64), shared: 1, itemRef: itemRef})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, time.Time{}, err
+	}
+	resolved, err := s.resolveStoredMemberRows(ctx, rawRows)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	keys := make([]core.RatingKey, 0, len(resolved))
+	for _, r := range resolved {
+		keys = append(keys, r.key)
+	}
+	items, err := s.serveMemberTitles(ctx, keys, true)
+	return items, unixStamp(builtAt), err
+}
+
 // Preview evaluates an unsaved spec and returns the first n titles. Titles
 // come from the in-memory catalogue index, so a preview over the whole
 // catalogue never waits on the database.
 func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*core.CollectionPreview, error) {
+	return s.preview(ctx, sp, n, false)
+}
+
+// PreviewBuild evaluates the same sources as Preview, with membership before
+// display truncation and before per-viewer rules and ordering are applied.
+func (s *Service) PreviewBuild(ctx context.Context, sp core.CollectionSpec, n int) (*core.CollectionPreview, error) {
+	return s.preview(ctx, sp, n, true)
+}
+
+func (s *Service) preview(ctx context.Context, sp core.CollectionSpec, n int, compareBuild bool) (*core.CollectionPreview, error) {
 	started := time.Now()
 	if n <= 0 || n > 200 {
 		n = 60
 	}
-	Normalize(&sp)
+	s.normalizeScope(ctx, &sp)
 	// A preview is of an unsaved draft: everything must be valid except
 	// that it may not have a name yet.
 	named := sp
@@ -417,6 +516,19 @@ func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*
 		return nil, err
 	}
 	keys := res.keys
+	var buildItems []core.Title
+	if compareBuild && !res.incomplete {
+		count := min(len(keys), res.itemCount())
+		buildItems = make([]core.Title, 0, count)
+		for _, key := range keys {
+			if len(buildItems) == count {
+				break
+			}
+			if e := res.snap.entries[key]; e != nil && !res.unshared[key] {
+				buildItems = append(buildItems, e.card())
+			}
+		}
+	}
 	warnings := res.warnings
 	if len(res.personal)+len(res.personalX) > 0 {
 		var owner *core.User
@@ -459,7 +571,7 @@ func (s *Service) Preview(ctx context.Context, sp core.CollectionSpec, n int) (*
 	if warnings == nil {
 		warnings = []string{}
 	}
-	preview := &core.CollectionPreview{Total: total, MatchedTotal: matchedTotal, Items: items, Warnings: warnings, TookMs: time.Since(started).Milliseconds()}
+	preview := &core.CollectionPreview{Total: total, MatchedTotal: matchedTotal, Items: items, Warnings: warnings, TookMs: time.Since(started).Milliseconds(), BuildItems: buildItems}
 	for _, rules := range [][]core.CollectionRule{sp.Rules, sp.Exclude} {
 		for _, rule := range rules {
 			if rule.Field == "popularity" {
@@ -507,7 +619,7 @@ func (s *Service) CollectionArtwork(ctx context.Context, user *core.User, key co
 	if key.Kind() != core.KindSmart || s.art == nil {
 		return nil, "", false, nil
 	}
-	base, section := key.CollectionSection()
+	base, section := s.collectionSection(ctx, key)
 	row, err := s.rowByKey(ctx, base)
 	if err != nil || !visible(row, user) || section != "" && row.spec.MediaType != MediaMixed {
 		return nil, "", false, nil
@@ -525,7 +637,7 @@ func (s *Service) CollectionArtwork(ctx context.Context, user *core.User, key co
 	if err != nil {
 		return nil, "", false, nil
 	}
-	keys = sectionKeys(keys, section)
+	keys = s.sectionKeysFor(ctx, keys, section)
 	data, ct, _, err := s.artworkFor(ctx, row, keys, w)
 	if err != nil {
 		return nil, "", false, nil
@@ -578,6 +690,24 @@ func (s *Service) artworkFor(ctx context.Context, row *specRow, keys []core.Rati
 			}
 		}
 	}
+	if (art.Mode == "" || art.Mode == "auto") && len(keys) == 1 {
+		if s.images != nil {
+			if snap := s.idx.current(); snap != nil {
+				if entry := snap.entries[keys[0]]; entry != nil {
+					title := entry.card()
+					if data, ct, err := s.images.GetPoster(ctx, &title, entry.poster, w); err == nil {
+						return data, ct, stamp, nil
+					}
+				}
+			}
+		}
+		if s.art != nil && s.pluginMemberPoster != nil && keys[0].IsPluginKey() {
+			poster := s.pluginMemberPoster(ctx, keys[0])
+			if data, ct, err := s.art.ReadMemberPoster(ctx, poster, w); err == nil {
+				return data, ct, stamp, nil
+			}
+		}
+	}
 	if s.art == nil {
 		return nil, "", time.Time{}, ErrNoArtwork
 	}
@@ -585,21 +715,26 @@ func (s *Service) artworkFor(ctx context.Context, row *specRow, keys []core.Rati
 	if req.Mode == "tmdb" || req.Mode == "custom" {
 		req.Mode = "auto"
 	}
-	if snap := s.idx.current(); snap != nil {
-		for _, k := range keys {
-			e := snap.entries[k]
-			if e == nil {
-				continue
+	snap := s.idx.current()
+	for _, k := range keys {
+		var poster, backdrop string
+		if snap != nil {
+			if e := snap.entries[k]; e != nil {
+				poster = e.poster
+				backdrop = e.backdrop
 			}
-			if e.poster != "" && len(req.Posters) < 6 {
-				req.Posters = append(req.Posters, e.poster)
-			}
-			if e.backdrop != "" && len(req.Backdrops) < 3 {
-				req.Backdrops = append(req.Backdrops, e.backdrop)
-			}
-			if len(req.Posters) >= 6 && len(req.Backdrops) >= 3 {
-				break
-			}
+		}
+		if k.IsPluginKey() && !artwork.ValidPath(poster) && s.pluginMemberPoster != nil {
+			poster = s.pluginMemberPoster(ctx, k)
+		}
+		if poster != "" && len(req.Posters) < 6 {
+			req.Posters = append(req.Posters, poster)
+		}
+		if artwork.ValidPath(backdrop) && len(req.Backdrops) < 3 {
+			req.Backdrops = append(req.Backdrops, backdrop)
+		}
+		if len(req.Posters) >= 6 && len(req.Backdrops) >= 3 {
+			break
 		}
 	}
 	req.Subtitle = subtitleFor(row.spec, len(keys))
@@ -636,63 +771,6 @@ func (s *Service) tmdbCollectionPoster(ctx context.Context, sp core.CollectionSp
 		}
 		if art, err := s.mirror.CollectionArt(ctx, src.ID); err == nil && art.PosterPath != "" {
 			return art.PosterPath
-		}
-	}
-	return ""
-}
-
-// FindCollectionCardKeys matches the start of a collection name using the
-// collection-card index. Stored IDs and match results use the same rating keys.
-func (s *Service) FindCollectionCardKeys(ctx context.Context, prefix string, limit int) ([]core.RatingKey, error) {
-	if prefix == "" || limit <= 0 {
-		return nil, nil
-	}
-	limit = min(limit, core.MaxCollectionCards)
-	var rows *sql.Rows
-	var err error
-	if store.DialectOf(s.db) == store.Postgres {
-		name := `LOWER(spec_json::jsonb->>'name') COLLATE "C"`
-		prefix = strings.ToLower(prefix)
-		seek := name + ">=?"
-		args := []any{prefix}
-		if upper := nextCollectionPrefix(prefix); upper != "" {
-			seek += " AND " + name + "<?"
-			args = append(args, upper)
-		}
-		rows, err = s.db.QueryContext(ctx, "SELECT id FROM collections_specs WHERE browse_mode<>0 AND owner_user_id=0 AND "+seek+" ORDER BY "+name+",id LIMIT ?", append(args, limit)...)
-	} else {
-		pattern := strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(prefix) + "%"
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id FROM collections_specs
-			WHERE browse_mode<>0 AND owner_user_id=0 AND json_extract(spec_json, '$.name') LIKE ? ESCAPE '\'
-			ORDER BY json_extract(spec_json, '$.name') COLLATE NOCASE, id LIMIT ?`, pattern, limit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		keys = append(keys, core.SmartKey(id))
-	}
-	return keys, rows.Err()
-}
-
-// nextCollectionPrefix gives the exclusive upper bound of a prefix in byte order.
-func nextCollectionPrefix(prefix string) string {
-	for prefix != "" {
-		last, size := utf8.DecodeLastRuneInString(prefix)
-		prefix = prefix[:len(prefix)-size]
-		if last < utf8.MaxRune {
-			last++
-			if last == 0xD800 {
-				last = 0xE000
-			}
-			return prefix + string(last)
 		}
 	}
 	return ""

@@ -62,6 +62,8 @@ func TestProviderMissCachedAsNoRatings(t *testing.T) {
 			if err == nil {
 				t.Fatalf("provider error not reported: %v", bs)
 			}
+			// Key and quota failures pause this provider for an hour.
+			now = now.Add(time.Hour)
 			if _, err := s.Refresh(ctx, title); err == nil || calls != 2 {
 				t.Fatalf("transient error cached: calls = %d, err %v", calls, err)
 			}

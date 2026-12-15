@@ -1,7 +1,10 @@
 // Package disc hosts disc navigation engines and the Vela disc menu protocol.
 package disc
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // PlaybackPlan is the ordinary Vela wire plan provided by the playback broker.
 type PlaybackPlan = map[string]any
@@ -22,9 +25,10 @@ type DiscMenusFeature struct {
 }
 
 type TitleDisc struct {
-	VersionID string `json:"versionId,omitempty"`
-	Format    string `json:"format"`
-	Menus     string `json:"menus"`
+	VersionID  string     `json:"versionId,omitempty"`
+	Format     string     `json:"format"`
+	Menus      string     `json:"menus"`
+	MenuFormat DiscFormat `json:"menuFormat,omitempty"`
 }
 
 type Viewport struct {
@@ -234,4 +238,14 @@ type DiscInput struct {
 	Kind            string   `json:"kind,omitempty"`
 	Event           string   `json:"event,omitempty"`
 	PositionSeconds *float64 `json:"positionSeconds,omitempty"`
+}
+
+// PlaybackPosition returns the optional native playback position carried by
+// key and playback inputs. Zero is a valid position after a seek.
+func (in DiscInput) PlaybackPosition() (float64, bool) {
+	if (in.Action != "key" && in.Action != "playback") || in.PositionSeconds == nil {
+		return 0, false
+	}
+	seconds := *in.PositionSeconds
+	return seconds, seconds >= 0 && !math.IsInf(seconds, 0)
 }

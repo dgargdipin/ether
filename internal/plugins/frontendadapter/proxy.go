@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -54,7 +55,15 @@ func (i *instance) Close(context.Context) error { return nil }
 // proxyHandler builds the HTTP handler that authenticates, rate-limits and
 // relays each request to the plugin.
 func (f *Frontend) proxyHandler(inst *instance) http.Handler {
+	mediaPrefix := f.decl.Meta.PathPrefix + AdapterMediaPath
+	media, _ := f.mgr.(interface {
+		ServeAdapterTicket(http.ResponseWriter, *http.Request, string, string, string)
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if media != nil && strings.HasPrefix(r.URL.Path, mediaPrefix) {
+			media.ServeAdapterTicket(w, r, mediaPrefix, f.decl.PluginID, f.decl.Meta.Key)
+			return
+		}
 		subpath := stripPrefix(r.URL.Path, f.decl.Meta.PathPrefix)
 		stagedUpload := f.decl.Meta.UploadLimit(subpath) > 0
 		if f.decl.Meta.Auth == AuthQueryCredentials {
@@ -73,6 +82,17 @@ func (f *Frontend) proxyHandler(inst *instance) http.Handler {
 		}
 		auth, err := inst.auth.authenticate(r.Context(), r)
 		if err != nil {
+			meta := f.decl.Meta
+			if len(r.Header.Values("Authorization")) == 0 && errors.Is(err, errUnauthenticated) && meta.SupportsAnonymousPaths() {
+				switch {
+				case r.Method == http.MethodGet && slices.Contains(meta.PublicPaths, subpath):
+					f.relayAnonymous(w, r, inst, "/.public"+subpath, nil)
+					return
+				case r.Method == http.MethodPost && slices.Contains(meta.PairingPaths, subpath):
+					f.relayPairing(w, r, inst, subpath)
+					return
+				}
+			}
 			if f.decl.Meta.Auth == AuthQueryCredentials && errors.Is(err, errUnauthenticated) {
 				f.relayUnauthenticated(w, r, inst)
 				return
@@ -85,12 +105,13 @@ func (f *Frontend) proxyHandler(inst *instance) http.Handler {
 			http.Error(w, "rate limited", http.StatusTooManyRequests)
 			return
 		}
+		query := f.pluginQuery(r)
 		req := plugins.Request{
 			PluginID:      f.decl.PluginID,
 			Method:        r.Method,
 			Path:          pluginPath(f.decl.Meta.Key, subpath),
-			Query:         firstValues(f.pluginQuery(r)),
-			RepeatedQuery: repeatedValues(f.pluginQuery(r)),
+			Query:         firstValues(query),
+			RepeatedQuery: repeatedValues(query),
 			Headers:       outboundHeaders(r, auth, requestOrigin(r, inst.host)),
 		}
 		if stagedUpload && r.Body != nil && r.Body != http.NoBody {
@@ -192,16 +213,99 @@ func allowAnyOrigin(w http.ResponseWriter, r *http.Request) bool {
 // (for example a capabilities list the protocol defines as auth-free).
 const UnauthenticatedPath = "/.unauthenticated"
 
+func (f *Frontend) relayPairing(w http.ResponseWriter, r *http.Request, inst *instance, subpath string) {
+	w.Header().Set("Cache-Control", "no-store")
+	service, ok := f.mgr.(interface {
+		PairingCall(context.Context, string, string, json.RawMessage) (any, error)
+	})
+	if !ok {
+		writeAuthError(w, errUnauthenticated)
+		return
+	}
+	f.relayAnonymous(w, r, inst, plugins.FrontendPairingPath+subpath, func(ctx context.Context, operation string, value json.RawMessage) (any, error) {
+		return service.PairingCall(ctx, string(f.ID()), operation, value)
+	})
+}
+
+func (f *Frontend) relayAnonymous(w http.ResponseWriter, r *http.Request, inst *instance, path string, pairing plugins.FrontendPairingCall) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !inst.limits.allow(anonymousViewer, time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return
+	}
+	query := f.pluginQuery(r)
+	req := plugins.Request{
+		PluginID:      f.decl.PluginID,
+		Method:        r.Method,
+		Path:          pluginPath(f.decl.Meta.Key, path),
+		Query:         firstValues(query),
+		RepeatedQuery: repeatedValues(query),
+		Headers:       allowedRequestHeaders(r),
+	}
+	ctx := r.Context()
+	if pairing == nil {
+		ctx = plugins.WithFrontendPublic(ctx)
+	} else {
+		body, err := readBody(r)
+		if err != nil {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		setRequestBody(&req, r.Header.Get("Content-Type"), body)
+		ctx = plugins.WithFrontendPairing(ctx, pairing)
+	}
+	resp, stream, err := f.call(ctx, req)
+	if stream != nil {
+		defer stream.Close()
+	}
+	if err != nil || resp.Blob != nil || resp.Media != nil || resp.Art != nil || resp.Status == http.StatusNotFound {
+		writeAuthError(w, errUnauthenticated)
+		return
+	}
+	for name := range resp.Headers {
+		if strings.EqualFold(name, "Cache-Control") {
+			delete(resp.Headers, name)
+		}
+	}
+	if stream != nil {
+		writeStream(w, resp, stream)
+		return
+	}
+	writeResponse(w, resp)
+}
+
 // anonymousViewer is the shared rate-limit bucket for unauthenticated relays.
 const anonymousViewer int64 = 0
 
-// pluginQuery is the query the plugin sees: query credentials are removed so
-// the plugin never receives a password or a token.
-func (f *Frontend) pluginQuery(r *http.Request) map[string][]string {
-	if f.decl.Meta.Auth == AuthQueryCredentials {
-		return stripQueryCredentials(r.URL.Query())
+// pluginQuery removes account and playback credentials before either the
+// authenticated or anonymous relay builds its plugin request.
+func (f *Frontend) pluginQuery(r *http.Request) url.Values {
+	query := r.URL.Query()
+	// Short fields are used for app logins and can also be ordinary
+	// parameters on other adapters. Recognize the login shape there.
+	appLogin := f.decl.Meta.Auth == AuthQueryCredentials ||
+		query.Has(queryUser) && (query.Has(queryPassword) || query.Has(queryToken) && query.Has(querySalt))
+	for name := range query {
+		if isCredentialQuery(name, appLogin) {
+			delete(query, name)
+		}
 	}
-	return r.URL.Query()
+	return query
+}
+
+func isCredentialQuery(name string, appLogin bool) bool {
+	switch strings.ToLower(name) {
+	case "x-plex-token", "api_key", "apikey", "x-emby-token", "x-mediabrowser-token",
+		"x-jellyfin-token", "x-emby-authorization", "authorization", "proxy-authorization",
+		"cookie", "x-api-key", "x-auth-token", "token", "access_token", "accesstoken",
+		"refresh_token", "refreshtoken", "password":
+		return true
+	case queryPassword, queryToken, querySalt:
+		return appLogin
+	default:
+		return isEtherHeader(name)
+	}
 }
 
 // relayUnauthenticated forwards a request without valid query credentials to
@@ -219,18 +323,12 @@ func (f *Frontend) relayUnauthenticated(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
 	}
-	headers := make(map[string]string, len(forwardedRequestHeaders))
-	for _, name := range forwardedRequestHeaders {
-		if v := r.Header.Get(name); v != "" {
-			headers[name] = v
-		}
-	}
 	req := plugins.Request{
 		PluginID: f.decl.PluginID,
 		Method:   r.Method,
 		Path:     pluginPath(f.decl.Meta.Key, UnauthenticatedPath+stripPrefix(r.URL.Path, f.decl.Meta.PathPrefix)),
 		Query:    firstValues(f.pluginQuery(r)),
-		Headers:  headers,
+		Headers:  allowedRequestHeaders(r),
 	}
 	resp, stream, err := f.call(r.Context(), req)
 	if stream != nil {

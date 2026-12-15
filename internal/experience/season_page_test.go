@@ -113,7 +113,7 @@ func TestFailedSeasonPageDoesNotSubstituteAnotherSeason(t *testing.T) {
 		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 1, true }},
 	}}
 	page, err := s.Children(context.Background(), &core.User{ID: 1}, core.Device{}, show, frontend.ItemQuery{Recursive: true, Season: &season, Limit: 50, Types: []core.MediaType{core.TypeEpisode}})
-	if err != nil || loaded || page.Total != 0 || len(page.Items) != 0 {
+	if err == nil || loaded || page.Total != 0 || len(page.Items) != 0 {
 		t.Fatalf("failed page %+v loaded %v %v", page, loaded, err)
 	}
 }

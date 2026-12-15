@@ -146,11 +146,7 @@ describe("Releases › Rules", () => {
   it("lists rules in order with the two fallback rows fixed at the bottom", async () => {
     renderApp("/releases/rules");
     expect(await screen.findByText("Living room Apple TV", {}, WAIT)).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "Checked from the top. The first rule with a profile picks it; every matching limit applies.",
-      ),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "More information" })).toBeInTheDocument();
     expect(screen.getByText("Everyone else, at home")).toBeInTheDocument();
     expect(screen.getByText("Everyone else, away")).toBeInTheDocument();
     expect(screen.getByText("Same as at home")).toBeInTheDocument();

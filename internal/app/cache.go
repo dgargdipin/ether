@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,6 +53,7 @@ func (a *App) adoptMountedCache(cfg config.Config) config.Config {
 }
 
 func (a *App) configureCache(c config.Cache) {
+	a.memoryCache.SetBudget(c.MemoryBytes)
 	// Keep the active backend and its policy together until the node restarts.
 	if a.cache.Directory() != c.Dir || a.cache.Shared() != (c.Storage == "shared") {
 		return
@@ -74,39 +76,18 @@ func (a *App) cacheHandler() http.Handler {
 	mux := &route.Mux{}
 	a.registerWarmingControls(mux)
 	a.registerVaultAdmin(mux)
+	a.registerArtworkStorage(mux)
 	mux.HandleFunc("POST /clear-all", func(w http.ResponseWriter, r *http.Request) {
-		if len(a.playback.Sessions()) > 0 || len(a.playback.RemoteSessions(r.Context())) > 0 {
+		protection := a.cachePlaybackProtection(r.Context(), "")
+		if protection.playing {
 			cacheConflict(w)
 			return
 		}
-		var freed int64
-		complete := true
-		pins := a.cache.Pins()
-		for _, release := range a.cache.Releases() {
-			before := a.cache.ReleaseBytes(release.ReleaseID)
-			// With nothing playing, Clear cache removes everything,
-			// including the resume protection kept for unfinished titles;
-			// the next play caches them again.
-			for _, reason := range pins[release.ReleaseID] {
-				if reason == playback.PinReasonInProgress {
-					_ = a.cache.Unpin(release.ReleaseID, reason)
-				}
-			}
-			if err := a.cache.ClearUnpinned(release.ReleaseID); err != nil {
-				complete = false
-				continue
-			}
-			freed += max(int64(0), before-a.cache.ReleaseBytes(release.ReleaseID))
-		}
-		if a.mediaFiles != nil {
-			n, err := a.mediaFiles.ClearFiles()
-			freed += n
-			if err != nil {
-				complete = false
-			}
-		}
+		result := a.evictCachedRelease(r.Context(), "", clearAllCache, protection.ids)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"freedBytes": freed, "complete": complete})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"freedBytes": result.freed, "complete": result.complete(), "retainedLayers": result.retained,
+		})
 	})
 	mux.HandleFunc("POST /clear-file", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -129,8 +110,10 @@ func (a *App) cacheHandler() http.Handler {
 		switch {
 		case errors.Is(err, blobcache.ErrNotFound):
 			http.NotFound(w, r)
+		case errors.Is(err, blobcache.ErrFileRetained):
+			cacheActionConflict(w, "cache_file_retained", "This file contains saved data and cannot be cleared from the cache.")
 		case errors.Is(err, blobcache.ErrFileInUse):
-			http.Error(w, "File is in use", http.StatusConflict)
+			cacheActionConflict(w, "cache_file_in_use", "This file is being played or cached right now. Try again when it is finished.")
 		case err != nil:
 			http.Error(w, "Could not clear file", http.StatusInternalServerError)
 		default:
@@ -259,11 +242,11 @@ func (a *App) cacheHandler() http.Handler {
 				if name == "." || name == "/" || name == "" {
 					name = string(f.Ref)
 				}
-				files = append(files, map[string]any{"libraryKey": f.LibraryKey, "library": library, "ref": f.Ref, "name": name, "size": f.Size, "lastOpen": f.LastOpen, "inUse": f.InUse})
+				files = append(files, map[string]any{"libraryKey": f.LibraryKey, "library": library, "ref": f.Ref, "name": name, "size": f.Size, "lastOpen": f.LastOpen, "inUse": f.InUse, "retained": f.Retained})
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "policy": a.runningCacheConfig(), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "policy": a.runningCacheConfig(), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "memory": a.memoryCache.Stats(), "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
 	})
 	mux.HandleFunc("POST /warm", func(w http.ResponseWriter, r *http.Request) {
 		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
@@ -271,7 +254,7 @@ func (a *App) cacheHandler() http.Handler {
 		}
 		cfg := a.runningCacheConfig()
 		if cfg.DisableSpeculation || cfg.Mode == "off" || !cfg.KeepInProgressWarm {
-			http.Error(w, "Enable resume warming first", http.StatusConflict)
+			cacheActionConflict(w, "cache_resume_warming_disabled", "Enable resume warming first.")
 			return
 		}
 		a.prefetch.WarmNow()
@@ -387,50 +370,42 @@ func (a *App) clearReleaseCache(w http.ResponseWriter, r *http.Request, block bo
 		http.Error(w, "Invalid release", 400)
 		return
 	}
-	sessions := append(a.playback.Sessions(), a.playback.RemoteSessions(r.Context())...)
-	for _, s := range sessions {
-		if s.Resolution != nil && s.Resolution.Release.ID == body.ReleaseID {
-			cacheConflict(w)
-			return
-		}
+	protection := a.cachePlaybackProtection(r.Context(), body.ReleaseID)
+	if protection.playing {
+		cacheConflict(w)
+		return
 	}
-	var found *segcache.ReleaseUsage
-	for _, item := range a.cache.Releases() {
-		if item.ReleaseID == body.ReleaseID {
-			copy := item
-			found = &copy
-			break
-		}
+	title, pins, found, err := a.cache.EvictionTarget(body.ReleaseID)
+	if err != nil {
+		cacheConflict(w)
+		return
 	}
-	if found == nil {
+	if !found {
 		http.Error(w, "Release no longer cached", 404)
 		return
 	}
-	for _, pin := range found.Pins {
-		if pin == "playback:live" {
-			cacheConflict(w)
-			return
-		}
+	if slices.Contains(pins, playback.PinReasonLive) {
+		cacheConflict(w)
+		return
 	}
+	policy := clearOneCache
 	if block {
 		if err := a.playback.RejectReleaseID(r.Context(), body.ReleaseID); err != nil {
 			http.Error(w, "Could not persist release rejection", 500)
 			return
 		}
-		if _, err := a.resolver.Block(r.Context(), resolver.BlockRequest{ReleaseID: body.ReleaseID, Name: found.Title}, "Cleared and blocked from Cache by owner"); err != nil {
+		if _, err := a.blockBadRelease(r.Context(), resolver.BlockRequest{ReleaseID: body.ReleaseID, Name: title}, "Cleared and blocked from Cache by owner"); err != nil {
 			http.Error(w, "Could not persist release block", 500)
 			return
 		}
+		policy = blockReleaseCache
 	}
-	// Owner pins can be explicitly discarded; background and playback pins must
-	// retain their lifetime ownership, including pins on other nodes.
-	err := a.cache.Unpin(body.ReleaseID, "owner")
-	if err == nil {
-		err = a.cache.ClearUnpinned(body.ReleaseID)
-	}
-	message := clearMessage(block, a.cache.Shared(), err == nil)
+	result := a.evictCachedRelease(r.Context(), body.ReleaseID, policy, protection.ids)
+	message := clearMessage(block, a.cache.Shared(), result.complete())
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"blocked": block, "cleared": err == nil, "message": message})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"blocked": block, "cleared": result.complete(), "message": message, "retainedLayers": result.retained,
+	})
 }
 
 func clearMessage(block, shared, cleared bool) string {
@@ -451,7 +426,9 @@ func clearMessage(block, shared, cleared bool) string {
 }
 
 func cacheConflict(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusConflict)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "playback_active", "message": "Stop active or paused playback before clearing this release."}})
+	cacheActionConflict(w, "playback_active", "Stop playback before clearing the cache.")
+}
+
+func cacheActionConflict(w http.ResponseWriter, code, message string) {
+	libJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }

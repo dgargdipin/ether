@@ -14,7 +14,7 @@ import { t, tn } from "../../i18n";
 import { Block, Channel, Pin, ProgramSource, blockLabel, minutesOfDay, timeOfDay } from "./model";
 import type { CollectionChoice } from "./ChannelStudio";
 import { ProgrammePicker } from "./ProgrammePicker";
-import { WeekGrid } from "./WeekGrid";
+import { WeekGrid, WeekGridHelp } from "./WeekGrid";
 import { SubtabNav } from "../../components/layout";
 import { Link, useSearchParams } from "react-router-dom";
 import { ClockRows } from "./onair/ClockRows";
@@ -22,6 +22,18 @@ import { BreakPatternEditor, breakPatternPreset } from "./onair/BreakPatternEdit
 import { personalRecipe } from "./onair/defaults";
 import { ChannelLook, OnAirAsset, Reel, onair } from "./onair/model";
 import { RundownOrderEditor } from "./onair/RundownOrderEditor";
+
+// Presets and older drafts can reach the editor before the server projects
+// their filter as a source. Expanded items are a preview of that filter.
+function editableBlock(block: Block): Block {
+  if (!block.filter || block.sources?.length) return block;
+  const { filter, collection, watched, ...fields } = block;
+  return {
+    ...fields,
+    sources: [{ kind: "filter", filter, collection, watched }],
+    items: [],
+  };
+}
 
 function detectedBreaks(channel: Channel): number {
   const counts = new Map<number, number>();
@@ -49,6 +61,23 @@ function detectedBreaks(channel: Channel): number {
   }
   return [...counts.values()].reduce((n, count) => n + count, 0);
 }
+function channelDate(timezone?: string): string {
+  const now = new Date();
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone || "UTC",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(now);
+    const part = (type: string) => parts.find((entry) => entry.type === type)?.value;
+    return `${part("year")}-${part("month")}-${part("day")}`;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return now.toISOString().slice(0, 10);
+  }
+}
+
 const id = () => uuid();
 const weekdays = [1, 2, 3, 4, 5];
 const lookDefault = (): ChannelLook => ({ lookId: "", ident: false, upNext: false, offAir: true });
@@ -156,13 +185,18 @@ export function ProgrammingEditor({
       if (pin >= 0)
         setEditing({ kind: "pin", index: iPin(pin), value: structuredClone(pins[pin]!) });
       else if (block >= 0)
-        setEditing({ kind: "block", index: block, value: structuredClone(blocks[block]!) });
+        setEditing({
+          kind: "block",
+          index: block,
+          value: editableBlock(structuredClone(blocks[block]!)),
+        });
     }
     onEditHandled?.();
   }, [editRequest]);
 
   const openBlock = (i: number) => {
-    if (blocks[i]) setEditing({ kind: "block", index: i, value: structuredClone(blocks[i]!) });
+    if (blocks[i])
+      setEditing({ kind: "block", index: i, value: editableBlock(structuredClone(blocks[i]!)) });
   };
   const add = (kind: "block" | "daypart" | "pin" | "special") => {
     setAdding(false);
@@ -193,7 +227,7 @@ export function ProgrammingEditor({
           start: 1200,
           end: 1230,
           days: weekdays,
-          date: kind === "special" ? new Date().toISOString().slice(0, 10) : undefined,
+          date: kind === "special" ? channelDate(c.timezone) : undefined,
           sources: [
             {
               ...newSource(),
@@ -260,7 +294,10 @@ export function ProgrammingEditor({
       {section === "blocks" && (
         <>
           <div className="flex items-center justify-between gap-3">
-            <h3 className="font-semibold">{t("Dayparts and programme blocks")}</h3>
+            <div className="flex items-center gap-2">
+              <h3 className="font-semibold">{t("Dayparts and programme blocks")}</h3>
+              <WeekGridHelp />
+            </div>
             <Button size="sm" onClick={() => setAdding(true)}>
               <Plus size={16} />
               {t("Add")}
@@ -269,14 +306,14 @@ export function ProgrammingEditor({
           {
             <WeekGrid
               blocks={blocks}
-              onChange={(next) => {
-                onChange({ blocks: next });
-                if (next.length > blocks.length)
-                  setEditing({
-                    kind: "block",
-                    index: next.length - 1,
-                    value: structuredClone(next[next.length - 1]!),
-                  });
+              onChange={(next) => onChange({ blocks: next })}
+              onAdd={(block) => {
+                setError("");
+                setEditing({
+                  kind: "block",
+                  index: -1,
+                  value: editableBlock({ ...block, id: id() }),
+                });
               }}
               selected={editing?.kind === "block" ? editing.index : null}
               onSelect={(i) => {
@@ -496,6 +533,7 @@ export function ProgrammingEditor({
             )}
             {editing.kind === "pin" && (
               <SettingsRow
+                setting="livetv-one-off-special"
                 title={t("One-off special")}
                 control={
                   <Switch
@@ -503,9 +541,7 @@ export function ProgrammingEditor({
                     checked={!!editing.value.date}
                     onChange={(e) =>
                       update({
-                        date: e.currentTarget.checked
-                          ? new Date().toISOString().slice(0, 10)
-                          : undefined,
+                        date: e.currentTarget.checked ? channelDate(c.timezone) : undefined,
                       })
                     }
                   />
@@ -589,6 +625,7 @@ export function ProgrammingEditor({
               </Field>
             )}
             <SettingsRow
+              setting="livetv-customize-breaks-for-block"
               title={t("Customize breaks for this block")}
               control={
                 <Switch
@@ -749,7 +786,7 @@ function Sources({
                 filter={s.filter}
                 onChange={(filter) => set(i, { filter: { ...s.filter, ...filter } })}
               />
-              <Field label={t("Movies in the pool")} hint={t("The most popular matches.")}>
+              <Field label={t("Movies in the pool")}>
                 <Input
                   aria-label={t("Movies in the pool")}
                   type="number"
@@ -828,6 +865,7 @@ function Sources({
                 </Field>
               </div>
               <SettingsRow
+                setting="livetv-strip-continue-episodes"
                 title={t("Strip: continue episodes each day")}
                 control={
                   <Switch
@@ -1078,6 +1116,13 @@ function Creative({
     };
   }, []);
   const set = (p: Partial<ChannelLook>) => onChange({ ...lookDefault(), ...value, ...p });
+  const lookSwitch = (key: "ident" | "upNext" | "tonight", label: string) => (
+    <Switch
+      aria-label={label}
+      checked={key === "tonight" ? (value?.tonight ?? !!value?.upNext) : !!value?.[key]}
+      onChange={(e) => set({ [key]: e.currentTarget.checked })}
+    />
+  );
   return (
     <div className="space-y-3">
       <div className="grid gap-3 sm:grid-cols-2">
@@ -1108,26 +1153,23 @@ function Creative({
           </Field>
         ))}
       </div>
-      {(
-        [
-          { key: "ident", label: t("Ident when tuning in") },
-          { key: "upNext", label: t("Up next") },
-          { key: "tonight", label: t("Upcoming shows") },
-        ] as const
-      ).map((x) => (
-        <SettingsRow
-          key={x.key}
-          title={x.label}
-          control={
-            <Switch
-              aria-label={x.label}
-              checked={x.key === "tonight" ? (value?.tonight ?? !!value?.upNext) : !!value?.[x.key]}
-              onChange={(e) => set({ [x.key]: e.currentTarget.checked })}
-            />
-          }
-        />
-      ))}
       <SettingsRow
+        setting="livetv-channel-ident"
+        title={t("Ident when tuning in")}
+        control={lookSwitch("ident", t("Ident when tuning in"))}
+      />
+      <SettingsRow
+        setting="livetv-channel-up-next"
+        title={t("Up next")}
+        control={lookSwitch("upNext", t("Up next"))}
+      />
+      <SettingsRow
+        setting="livetv-channel-upcoming-shows"
+        title={t("Upcoming shows")}
+        control={lookSwitch("tonight", t("Upcoming shows"))}
+      />
+      <SettingsRow
+        setting="livetv-station-ids"
         title={t("Station IDs")}
         control={
           <Switch
@@ -1157,6 +1199,7 @@ function Creative({
         }
       />
       <SettingsRow
+        setting="livetv-break-return-bumpers"
         title={t("Break and return bumpers")}
         control={
           <Switch
@@ -1234,7 +1277,8 @@ function SmartFilter({
   onChange: (patch: Record<string, unknown>) => void;
 }) {
   const decade = typeof filter?.yearFrom === "number" ? String(filter.yearFrom) : "";
-  const keywords = Array.isArray(filter?.keywords) ? (filter.keywords as string[]).join(", ") : "";
+  const [keywordInput, setKeywordInput] = useState<string>();
+  const keywords = Array.isArray(filter?.keywords) ? filter.keywords.join(", ") : "";
   const minutes = (value: unknown) => {
     const n = Number(value);
     if (!n) return "";
@@ -1268,7 +1312,7 @@ function SmartFilter({
           ))}
         </Select>
       </Field>
-      <Field label={t("Age level")} hint={t("Nothing more mature than this rating.")}>
+      <Field label={t("Age level")}>
         <Select
           aria-label={t("Age level")}
           value={String(filter?.maxContentRating ?? "")}
@@ -1296,15 +1340,18 @@ function SmartFilter({
       >
         <Input
           id="smart-keyword"
-          value={keywords}
-          onChange={(e) =>
+          value={keywordInput ?? keywords}
+          onBlur={() => setKeywordInput(undefined)}
+          onChange={(e) => {
+            const raw = e.currentTarget.value;
+            setKeywordInput(raw);
             onChange({
-              keywords: e.currentTarget.value
+              keywords: raw
                 .split(",")
                 .map((s) => s.trim())
                 .filter(Boolean),
-            })
-          }
+            });
+          }}
           placeholder={t("space, heist")}
         />
       </Field>

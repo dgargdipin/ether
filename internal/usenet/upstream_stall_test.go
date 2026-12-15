@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -152,66 +155,58 @@ func TestMidBodyStallContextCancelIsBoundedAndProviderSurvives(t *testing.T) {
 	}
 }
 
-// When every attempt stalls mid-body, the fetcher must stop within its
-// existing budgets — one timed-out attempt per fetch against the
-// provider, then the circuit breaker after FailThreshold consecutive
-// failures — report a transient error (never "article missing"), leak
-// no connections, and serve the article again once the provider
-// recovers and the short backoff lapses: a stall is not a blacklist.
+// Three stalled attempts open the breaker. Each attempt fails over
+// without replaying the BODY, marking the article missing, or leaving a
+// stalled socket in the pool. A fresh attempt can recover after backoff.
 func TestPersistentMidBodyStallIsBoundedTransientAndRecovers(t *testing.T) {
-	s := nntptest.Start(t, nntptest.Options{})
-	want := randData(9, 100_000)
-	addSeg(t, s, "a@x", want)
-	s.SetFault(func(cmd, arg string) nntptest.Fault {
-		if cmd == "BODY" {
-			return nntptest.Fault{BodyDelay: 30 * time.Second}
-		}
-		return nntptest.Fault{}
-	})
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{
-		IdleReadTimeout: 40 * time.Millisecond, CommandTimeout: 5 * time.Second,
-		FailThreshold: 2, BackoffMin: 120 * time.Millisecond, BackoffMax: 250 * time.Millisecond,
-	})
-
-	var lastErr error
-	for i := 0; i < 3; i++ {
-		_, lastErr = f.Body(context.Background(), "a@x", nil, core.PriorityLive)
-		if lastErr == nil {
-			t.Fatal("persistently stalling provider served a body")
-		}
-		if errors.Is(lastErr, core.ErrArticleMissing) {
-			t.Fatalf("stall misclassified as missing: %v", lastErr)
-		}
-	}
-	// Two timed-out attempts trip the breaker; the third fetch is
-	// refused locally instead of issuing another doomed BODY.
-	if n := s.BodyRequests("a@x"); n != 2 {
-		t.Fatalf("BODY requests = %d, want 2 (fail threshold)", n)
-	}
-	if st := statsFor(f, "p"); st.LiveConnections != 0 {
-		t.Fatalf("stalled connections leaked into the pool: %+v", st)
-	}
-	waitServerActive(t, s, 0)
-
-	// The provider answers again: after the backoff lapses the same
-	// article fetches with exact bytes. Poll, because a fetch during
-	// backoff is refused without touching the server.
-	s.SetFault(nil)
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		got, err := f.Body(context.Background(), "a@x", nil, core.PriorityLive)
-		if err == nil {
-			if !bytes.Equal(got, want) {
-				t.Fatal("recovered fetch returned wrong bytes")
+	synctest.Test(t, func(t *testing.T) {
+		want := randData(9, 100_000)
+		reply := pipelineReply(t, string(want))
+		lines := strings.SplitN(reply, "\r\n", 4)
+		partial := strings.Join(lines[:3], "\r\n") + "\r\n"
+		var recovered atomic.Bool
+		var active, bodies atomic.Int32
+		dial := stallTestDial(&active, func(string) string {
+			bodies.Add(1)
+			if recovered.Load() {
+				return reply
 			}
-			break
+			return partial
+		})
+		f := newFetcher(t, []config.UsenetProvider{stallTestProvider("p", false)}, Options{
+			DialContext: dial, IdleReadTimeout: 40 * time.Millisecond, BackoffMin: time.Minute, FailThreshold: 2,
+		})
+		for i := 1; i <= 3; i++ {
+			_, err := f.Body(t.Context(), "a@x", nil, core.PriorityLive)
+			if err == nil || errors.Is(err, core.ErrArticleMissing) {
+				t.Fatalf("stall result = %v, want a transient failure", err)
+			}
+			if got := bodies.Load(); got != int32(i) {
+				t.Fatalf("after fetch %d: %d BODY requests, want %d", i, got, i)
+			}
+			synctest.Wait()
+			if n := active.Load(); n != 0 {
+				t.Fatalf("after fetch %d: %d connections still open on the upstream side", i, n)
+			}
+			wantState := StateOK
+			if i == 3 {
+				wantState = StateBackoff
+			}
+			if st := statsFor(f, "p"); st.LiveConnections != 0 || st.State != wantState {
+				t.Fatalf("after fetch %d: %+v, want state %q and no live connections", i, st, wantState)
+			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("provider never recovered from stalls: %v", err)
+		if _, err := f.Stat(t.Context(), "a@x"); !errors.Is(err, ErrProviderBackoff) {
+			t.Fatalf("STAT during cooldown = %v, want provider backoff", err)
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if st := statsFor(f, "p"); st.State != StateOK {
-		t.Fatalf("provider state after recovery: %+v", st)
-	}
+		recovered.Store(true)
+		time.Sleep(time.Minute)
+		got, err := f.Body(t.Context(), "a@x", nil, core.PriorityLive)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("recovered BODY = %d bytes, %v", len(got), err)
+		}
+		if st := statsFor(f, "p"); st.State != StateOK {
+			t.Fatalf("provider state after recovery: %+v", st)
+		}
+	})
 }

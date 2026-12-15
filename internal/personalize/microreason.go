@@ -27,7 +27,8 @@ const matchConfidence = 0.25
 
 // MicroReason implements core.MicroReasoner. It only reads t.
 func (e *Engine) MicroReason(ctx context.Context, user *core.User, t *core.Title, now time.Time) core.MicroReason {
-	ctx = core.WithCatalogViewer(ctx, user)
+	ctx, cancel := core.WithDetailEnrichment(core.WithCatalogViewer(ctx, user))
+	defer cancel()
 	var mr core.MicroReason
 	if t == nil || user == nil {
 		return mr
@@ -37,15 +38,8 @@ func (e *Engine) MicroReason(ctx context.Context, user *core.User, t *core.Title
 	}
 	now = now.In(e.loc)
 	var ts *Taste
-	e.mu.Lock()
-	e.users[user.ID] = *user // a queued build must see the real restrictions
-	if m := e.models[user.ID]; m != nil {
+	if m := e.readyViewerModel(user); m != nil {
 		ts = m.taste
-	}
-	e.mu.Unlock()
-	if ts == nil {
-		// Do not trigger a build for a cosmetic header; queue one.
-		e.request(user.ID)
 	}
 	if ts != nil && ts.Confidence >= matchConfidence {
 		fit, why := ts.Fit(t)

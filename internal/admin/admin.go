@@ -30,9 +30,12 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/auditlog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
@@ -41,8 +44,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/llm"
+	"github.com/braedonsaunders/ether/internal/mediaservers"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/speedtest"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/veladist"
 	"github.com/go-chi/chi/v5/middleware"
 )
@@ -133,14 +139,18 @@ type ConsoleListenerStatus struct {
 // IndexerTestReport carries credential-free identity and route diagnostics for
 // an indexer or identity test.
 type IndexerTestReport struct {
-	Profile     string `json:"profile,omitempty"`
-	RuleID      string `json:"ruleId,omitempty"`
-	UserAgent   string `json:"userAgent,omitempty"`
-	RequestType string `json:"requestType,omitempty"`
-	Route       string `json:"route,omitempty"`
+	Profile     string                `json:"profile,omitempty"`
+	RuleID      string                `json:"ruleId,omitempty"`
+	UserAgent   string                `json:"userAgent,omitempty"`
+	RequestType string                `json:"requestType,omitempty"`
+	Route       string                `json:"route,omitempty"`
+	Note        *core.IndexerTestNote `json:"note,omitempty"`
 }
 
 type Deps struct {
+	ConsoleStream      *StreamHub
+	SignInPlugins      func(context.Context) ([]SignInChoice, error)
+	SQLiteHealth       func() *store.SQLiteHealth
 	ProxyAuth          *ProxyAuth
 	SetupCode          *SetupCode
 	ViewerCatalogRules ViewerCatalogRules
@@ -151,17 +161,27 @@ type Deps struct {
 	Frontends          FrontendAdmin
 	FrontendAPIKeys    FrontendAPIKeys
 	FavoritesMirror    FavoritesMirror
+	ViewerReports      ViewerReports
 	NotInterested      NotInterestedPortal
+	ViewerContacts     ViewerContacts
 	ViewerAlerts       ViewerAlertPreferences
 	ActiveViewer       func(context.Context, int64) (*core.User, error)
 	AppAddress         func(context.Context, frontend.Protocol, *http.Request, bool) (string, error)
 	ConsoleListener    func() ConsoleListenerStatus
 	ViewerPortalURL    func(context.Context, *http.Request) (string, error)
 	StremioPortalURL   func(context.Context, *http.Request) (string, error)
-	CreateDLNAGuest    func(context.Context) (*core.Viewer, error)
-	LocalIdentity      *identity.Local
-	IdentityGrants     *identity.Grants
-	IdentityLimiter    *identity.LoginLimiter
+	// MyKids backs a parent's "My kids" section on /ether/me. Nil hides it.
+	ProfileDetails      ProfileDetails
+	IsKidProfile        func(int64) bool
+	ParentGroupKids     func(context.Context) (map[string][]int64, error)
+	ClearProfileHistory func(context.Context, int64) error
+	MyKids              MyKids
+	WatchTogether       WatchTogetherRooms
+	CreateDLNAGuest     func(context.Context) (*core.Viewer, error)
+	LocalIdentity       *identity.Local
+	IdentityGrants      *identity.Grants
+	OwnerAPIReady       func(context.Context) error
+	IdentityLimiter     *identity.LoginLimiter
 	// OwnerCredentialChanged runs after an owner local sign-in, setup and
 	// any local password change (the app refreshes the owner's recovery
 	// sign-in from it). Nil does nothing.
@@ -180,6 +200,17 @@ type Deps struct {
 	AuthenticatePlex func(context.Context, string) (*core.User, error)
 	LinkPlex         func(context.Context, int64, string) error
 
+	// HasSeasons reports whether any enabled plugin contributes seasonal
+	// occasions. Optional; when false or nil, UI surfaces make no season requests.
+	HasSeasons func(ctx context.Context) bool
+	// Season returns the seasonal occasion a surface shows for a viewer
+	// (plugins.ActiveSeason), or nil. Optional.
+	Season func(ctx context.Context, viewerID int64, surface string) any
+	// SeasonPrefs reads what a viewer switched off for themselves and the
+	// occasions they may choose from; SaveSeasonPrefs stores it. Optional.
+	SeasonPrefs     func(ctx context.Context, viewerID int64) (SeasonPrefs, any, error)
+	SaveSeasonPrefs func(ctx context.Context, viewerID int64, prefs SeasonPrefs) (SeasonPrefs, error)
+
 	// Extensions are owner-authenticated API subtrees keyed by relative path.
 	Extensions map[string]http.Handler
 	// PublicExtensions are API subtrees that authorise each request
@@ -194,6 +225,14 @@ type Deps struct {
 	Logger *slog.Logger
 	// EventBus receives structured auth events (sign-in success/failure).
 	EventBus *events.Bus
+	// AuditLog stores console changes and notable events for the audit log at
+	// /ether/api/audit-log. Nil turns the audit log off.
+	AuditLog *auditlog.Store
+	// Problems serves the /ether/api/problems routes. Nil answers them with
+	// an empty list.
+	Problems http.Handler
+	// Admins holds the console's administrator roles. Nil keeps the console owner-only.
+	Admins *admins.Store
 	// Logs is the in-memory log ring served at /ether/api/logs. A fresh
 	// 2000-entry buffer is created when nil (retrieve it via
 	// Handler.Logs()); pass a shared one to tail server logs.
@@ -204,6 +243,9 @@ type Deps struct {
 	// Support is the in-memory problem-capture recorder. Nil answers the
 	// support routes with the same not-found result as an unknown path.
 	Support *diagnostics.Recorder
+	// RecordedProblem saves a finished recording as a problem and returns
+	// its id. Nil skips it.
+	RecordedProblem func(ctx context.Context, capture diagnostics.CaptureView) (string, error)
 	// Version is reported by /ether/api/bootstrap ("dev" when empty).
 	Version string
 	// UI overrides the embedded console bundle (tests). Nil serves the
@@ -246,6 +288,7 @@ type Deps struct {
 	TestOpenSubtitles func(ctx context.Context, cfg config.OpenSubtitles) error
 	TestSubDL         func(ctx context.Context, cfg config.SubDL) error
 	TestSubSource     func(ctx context.Context, cfg config.SubSource) error
+	LLMHealth         *llm.HealthTracker
 	TestLLM           func(ctx context.Context, cfg config.LLM) error
 	// LLMModels lists the models the provider in cfg offers.
 	LLMModels func(ctx context.Context, cfg config.LLM) ([]LLMModel, error)
@@ -271,6 +314,7 @@ type Deps struct {
 	StartCatalogSync    func(ctx context.Context) error
 	ResumeCatalogRetier func()
 	CatalogBarsChanged  func(prev, next config.Catalog)
+	CheckPlexRemote     func(context.Context) (any, error)
 	RemoteStatus        StatusFunc // "remote" — remote access
 	HWAccelStatus       StatusFunc // "hwaccel" — transcoding hardware
 	RetestHardware      func()
@@ -330,7 +374,11 @@ type Deps struct {
 	// AddonCatalogImports backs /api/collections/addon-imports*.
 	AddonCatalogImports AddonCatalogImporter
 	// CatalogHelper backs /api/catalog/*.
-	CatalogHelper   CatalogHelper
+	CatalogHelper CatalogHelper
+	// CatalogTags backs the owner tag routes under /api/catalog (the
+	// catalog, not the collections service behind CatalogHelper). Nil falls
+	// back to CatalogHelper.
+	CatalogTags     any
 	TitleManagement CatalogTitleManagement
 	MetadataSources *core.MetadataSources
 	// PluginTitleDetail resolves plugin-library rating keys for
@@ -345,7 +393,8 @@ type Deps struct {
 	// Nil leaves the waiting catalog filter empty.
 	WaitingReleaseKeys func(context.Context) []core.RatingKey
 	// Images backs the TMDB image proxy at /api/image.
-	Images ImageProxy
+	Images        ImageProxy
+	CatalogPoster func(context.Context, core.RatingKey, int) ([]byte, string, error)
 	// OwnerArtwork manages uploads independently of the catalog.
 	OwnerArtwork interface {
 		OwnerStatus() (int, time.Time, bool, error)
@@ -369,7 +418,8 @@ type Deps struct {
 
 	// PlexServers is watch sync with owner-run Plex Media Servers. Nil
 	// hides the routes.
-	PlexServers PlexServers
+	PlexServers  PlexServers
+	MediaServers *mediaservers.Service
 
 	// SharePlexViewer grants library access on plex.tv to the given username,
 	// email or user ID for this server. Nil ignores cloud library sharing.
@@ -403,6 +453,7 @@ type Handler struct {
 	log            *slog.Logger
 	logs           *LogBuffer
 	mux            *route.Mux
+	openAPI        []byte
 	version        string
 	ui             fs.FS
 	scriptCSP      string
@@ -410,11 +461,13 @@ type Handler struct {
 	portalPins     *pinHandles
 	linkPins       *pinHandles
 	authLimit      *authLimiter
+	ownerAPILimit  ownerAPILimiter
 	loginBodySlots chan struct{}
 	proxyHintNames proxyHintCache
 	imports        providerImports
 	rebuilds       collectionRebuilds
 	pagePreviews   pagePreviewCache
+	viewerCuration [64]sync.Mutex
 }
 
 // NewHandler builds the admin handler. It panics when Deps.Config is nil.
@@ -503,8 +556,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		w.Header().Set("Cache-Control", "no-store")
+		if identity.IsOwnerAPICredential(tokenFromRequest(r)) {
+			r = h.admitOwnerAPI(w, r)
+			if r == nil {
+				return
+			}
+		}
 	}
 	h.mux.ServeHTTP(w, r)
+}
+
+// DispatchOwnerAPI replays an in-process console request with the authority
+// of the outer, authenticated owner request. Each nested change gets its own
+// audit entry. No credentials or network connection are needed.
+func (h *Handler) DispatchOwnerAPI(w http.ResponseWriter, r *http.Request) {
+	access, ok := RequestAccess(r.Context())
+	if !ok || !access.Owner {
+		writeError(w, http.StatusForbidden, "forbidden", "Owner access required")
+		return
+	}
+	ctx := context.WithValue(r.Context(), auditlogKey{}, (*auditNote)(nil))
+	h.mux.ServeHTTP(w, r.WithContext(ctx))
 }
 
 type requestLogKey struct{}
@@ -513,6 +585,16 @@ type requestLogKey struct{}
 // route patterns and response metadata reach the debug record.
 func (h *Handler) serveOwnerAPI(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
 	path := r.URL.Path
+	note, _ := r.Context().Value(auditlogKey{}).(*auditNote)
+	if h.deps.AuditLog != nil && auditlog.IsConsoleChangeMethod(r.Method) && strings.HasPrefix(path, "/api/") &&
+		note == nil {
+		note := &auditNote{}
+		rWithAudit := r.WithContext(context.WithValue(r.Context(), auditlogKey{}, note))
+		recorder := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		h.serveOwnerAPI(recorder, rWithAudit, next)
+		h.recordConsoleChange(rWithAudit, recorder.Status(), note)
+		return
+	}
 	if !debuggate.Enabled(r.Context(), h.log) || !strings.HasPrefix(path, "/api/") ||
 		path == "/api/logs" || strings.HasPrefix(path, "/api/logs/") ||
 		r.Context().Value(requestLogKey{}) != nil {
@@ -550,14 +632,17 @@ func safeHTTPMethod(method string) string {
 
 func (h *Handler) routes() *route.Mux {
 	mux := &route.Mux{}
+	var ownerRoutes []route.Route
 	mux.HandleFunc("GET /api/web-player", h.webPlayer)
 	mux.HandleFunc("POST /api/web-player", h.webPlayer)
 	api := func(pattern string, fn http.HandlerFunc) {
 		mux.HandleFunc(pattern, h.requireAuth(fn))
+		method, path, _ := strings.Cut(pattern, " ")
+		ownerRoutes = append(ownerRoutes, route.Route{Method: method, Pattern: path})
 	}
 	// Public bootstrap: minimal, non-sensitive; the SPA needs it before auth.
 	mux.HandleFunc("GET /api/bootstrap", h.handleBootstrap)
-	mux.HandleFunc("GET /api/health", h.handleBootstrap)
+	mux.HandleFunc("GET /api/health", h.handleHealth)
 	mux.HandleFunc("POST /api/auth/local", h.handleLocalOwnerLogin)
 	if h.deps.OwnerReset != nil {
 		mux.HandleFunc("POST /api/auth/owner-reset/{action}", h.handleOwnerReset)
@@ -566,11 +651,33 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/setup/local", h.handleLocalSetup)
 	mux.HandleFunc("POST /api/me/login", h.handleLocalViewerLogin)
 	mux.HandleFunc("GET /api/me", h.handleMe)
+	mux.HandleFunc("GET /api/me/owner-contact", h.handleOwnerContact)
+	mux.HandleFunc("GET /api/me/contact-info", h.handleMeContactInfo)
+	mux.HandleFunc("PUT /api/me/contact-info", h.handleMeContactInfo)
+	mux.HandleFunc("GET /api/me/season", h.handleMeSeason)
+	mux.HandleFunc("GET /api/me/season/prefs", h.handleMeSeasonPrefs)
+	mux.HandleFunc("GET /api/me/watch-together", h.handleMeWatchTogether)
+	mux.HandleFunc("PUT /api/me/season/prefs", h.handleMeSeasonPrefs)
+	api("GET /api/season", h.handleSeason)
 	mux.HandleFunc("GET /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
 	mux.HandleFunc("POST /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
+	mux.HandleFunc("GET /api/me/reports", h.viewerReports)
+	mux.HandleFunc("POST /api/me/reports", h.viewerReports)
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)
+	mux.HandleFunc("GET /api/me/apps/{surface}/logo", h.portalConnectAppLogo)
+	mux.HandleFunc("GET /api/me/kids", h.handleMyKids)
+	mux.HandleFunc("PUT /api/me/profile", h.handleOwnProfile)
+	api("GET /api/profile-photo/{id}/{tag}", h.handleProfilePhoto)
+	api("PUT /api/users/{id}/profile", h.handleOwnerProfile)
+	api("DELETE /api/users/{id}/history", h.handleClearProfileHistory)
+	mux.HandleFunc("GET /api/me/content-guide", h.handleMyContentGuide)
+	mux.HandleFunc("PUT /api/me/content-guide", h.handleMyContentGuide)
+	mux.HandleFunc("GET /api/me/kids/{id}/policy", h.handleMyKidPolicy)
+	mux.HandleFunc("PUT /api/me/kids/{id}/policy", h.handleMyKidPolicy)
+	mux.HandleFunc("POST /api/me/kids/{id}/bonus", h.handleMyKidBonus)
+	mux.HandleFunc("POST /api/me/kids/{id}/message", h.handleMyKidMessage)
 	mux.HandleFunc("POST /api/me/apps/{surface}", h.portalConnectApps)
 	mux.HandleFunc("POST /api/me/trakt", h.portalTraktStatus)
 	mux.HandleFunc("POST /api/me/trakt/device", h.portalTraktStart)
@@ -592,6 +699,11 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/auth/pin", h.limitAuth(h.handleSignInStart))
 	mux.HandleFunc("POST /api/auth/pin/{handle}", requireCSRF(h.limitAuth(h.handleSignInPoll)))
 	api("GET /api/auth/lockouts", h.handleListLockouts)
+	if h.deps.IdentityGrants != nil {
+		api("GET /api/owner-api-tokens", h.handleOwnerAPITokens)
+		api("POST /api/owner-api-tokens", h.handleOwnerAPITokens)
+		api("DELETE /api/owner-api-tokens/{id}", h.handleOwnerAPITokens)
+	}
 	api("DELETE /api/auth/lockouts", h.handleClearAllLockouts)
 	api("DELETE /api/auth/lockouts/{key}", h.handleClearLockout)
 	mux.HandleFunc("POST /api/auth/session", h.limitAuth(h.handleSessionCreate))
@@ -603,6 +715,8 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/viewers/{id}/favorite-episode-alert", h.ownerFavoriteEpisodeAlert)
 	api("GET /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
 	api("POST /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
+	api("GET /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
+	api("PUT /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("GET /api/viewers/{id}/apps", h.ownerConnectApps)
 	api("POST /api/viewers/{id}/apps/{surface}", h.ownerConnectApps)
 	api("POST /api/frontends/dlna/guest", h.ownerCreateDLNAGuest)
@@ -614,6 +728,7 @@ func (h *Handler) routes() *route.Mux {
 	api("PUT /api/frontends/{id}/settings", h.frontendSettings)
 	api("PUT /api/frontends/{id}/enabled", h.frontendToggle)
 	api("GET /api/frontends/{id}/api-keys", h.frontendAPIKeys)
+	api("POST /api/frontends/{id}/api-keys", h.frontendAPIKeyCreate)
 	api("DELETE /api/frontends/{id}/api-keys/{keyId}", h.frontendAPIKeyRevoke)
 	api("GET /api/poster-folders", h.posterFolders)
 	api("GET /api/posters/status", h.posterStatus)
@@ -622,6 +737,8 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/provider-import/apply", h.handleProviderImportApply)
 
 	api("GET /api/config", h.handleGetConfig)
+	api("GET /api/config/defaults", h.handleGetConfigDefaults)
+	api("GET /api/openapi.json", h.handleOpenAPI)
 	api("PUT /api/config", h.handlePutConfig)
 	api("GET /api/config/{section}", h.handleGetSection)
 	api("PUT /api/config/{section}", h.handlePutSection)
@@ -638,26 +755,38 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/plex/pin/{id}", h.handlePINPoll)
 	api("POST /api/plex/claim", h.handleClaim)
 	api("POST /api/plex/friends/sync", h.handleSyncPlexFriends)
+	api("POST /api/plex/remote/check", h.handleCheckPlexRemote)
 	api("GET /api/plex/status", h.handlePlexStatus)
 
-	api("POST /api/test/usenet", h.handleTestUsenet)
-	api("POST /api/test/{kind}/{id}/speed", h.handleProviderSpeed)
-	api("POST /api/test/indexer", h.handleTestIndexer)
-	api("POST /api/test/indexer-identity", h.handleTestIndexerIdentity)
+	for _, diagnostic := range []struct {
+		path    string
+		handler http.HandlerFunc
+	}{
+		{"usenet", h.handleTestUsenet},
+		{"{kind}/{id}/speed", h.handleProviderSpeed},
+		{"indexer", h.handleTestIndexer},
+		{"indexer-identity", h.handleTestIndexerIdentity},
+		{"debrid", h.handleTestDebrid},
+		{"tmdb", h.handleTestTMDB},
+		{"tvdb", h.handleTestTVDB},
+		{"opensubtitles", h.handleTestOpenSubtitles},
+		{"subdl", h.handleTestSubDL},
+		{"subsource", h.handleTestSubSource},
+		{"llm", h.handleTestLLM},
+		{"trakt", h.handleTestTrakt},
+		{"introdb", h.handleTestIntroDB},
+		{"skipdb", h.handleTestSkipDB},
+	} {
+		api("POST /api/test/"+diagnostic.path, withAuditOperation(auditlog.ConsoleDiagnostic, diagnostic.handler))
+	}
 	api("POST /api/indexer/preview", h.handleIndexerPreview)
-	api("POST /api/test/debrid", h.handleTestDebrid)
-	api("POST /api/test/tmdb", h.handleTestTMDB)
-	api("POST /api/test/tvdb", h.handleTestTVDB)
 	api("GET /api/metadata/sources", h.handleMetadataSources)
-	api("POST /api/test/opensubtitles", h.handleTestOpenSubtitles)
-	api("POST /api/test/subdl", h.handleTestSubDL)
-	api("POST /api/test/subsource", h.handleTestSubSource)
-	api("POST /api/test/llm", h.handleTestLLM)
+	api("GET /api/llm/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, h.deps.LLMHealth.Snapshot())
+	})
 	api("GET /api/llm/providers", h.handleLLMProviders)
 	api("POST /api/llm/models", h.handleLLMModels)
-	api("POST /api/test/trakt", h.handleTestTrakt)
-	api("POST /api/test/introdb", h.handleTestIntroDB)
-	api("POST /api/test/skipdb", h.handleTestSkipDB)
 	api("POST /api/outbound/check", h.handleOutboundCheck)
 	api("GET /api/outbound/connection", h.handleOutboundConnection)
 	api("PUT /api/outbound/rules", h.handleOutboundRule)
@@ -675,6 +804,7 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/traces", h.handleTraces)
 	api("GET /api/disk", h.handleDisk)
 
+	h.profileGroupRoutes(api)
 	api("GET /api/users/{id}/identities", h.ownerIdentityManagement)
 	api("POST /api/users/{id}/password", h.ownerIdentityManagement)
 	api("GET /api/users/{id}/devices", h.ownerIdentityManagement)
@@ -695,6 +825,22 @@ func (h *Handler) routes() *route.Mux {
 	api("PATCH /api/users/{id}", h.handleUpdateUser)
 
 	api("GET /api/logs", h.handleLogs)
+	api("GET /api/audit-log", h.handleAuditLog)
+	api("GET /api/problems", h.problems)
+	api("GET /api/problems/summary", h.problems)
+	api("GET /api/problems/{id}", h.problems)
+	api("GET /api/problems/{id}/bundle", h.problems)
+	api("POST /api/problems/{id}/resolve", withAuditOperation(auditlog.ConsoleMutation, h.problems))
+	api("POST /api/problems/{id}/reopen", h.problems)
+	api("POST /api/problems/{id}/mute", h.problems)
+	api("POST /api/problems/{id}/ask", h.problems)
+	api("POST /api/problems/{id}/actions/{action}", h.problems)
+	api("GET /api/admins", h.handleAdmins)
+	api("POST /api/admins/roles", h.handleAdminsRoleSave)
+	api("PUT /api/admins/roles/{id}", h.handleAdminsRoleSave)
+	api("DELETE /api/admins/roles/{id}", h.handleAdminsRoleDelete)
+	api("PUT /api/admins/members/{id}", h.handleAdminsMemberSet)
+	api("DELETE /api/admins/members/{id}", h.handleAdminsMemberRemove)
 	api("GET /api/logs/stream", h.handleLogsStream)
 	api("GET /api/logs/download", h.handleLogsDownload)
 	api("DELETE /api/logs", h.handleClearLogs)
@@ -703,16 +849,21 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/support/captures", h.handleSupportCreate)
 	api("GET /api/support/captures/{id}", h.handleSupportGet)
 	api("POST /api/support/captures/{id}/device", h.handleSupportDevice)
+	api("PATCH /api/support/captures/{id}/flags", h.handleSupportFlags)
 	api("POST /api/support/captures/{id}/finish", h.handleSupportFinish)
 	api("DELETE /api/support/captures/{id}", h.handleSupportDiscard)
 	api("GET /api/support/captures/{id}/archive", h.handleSupportArchive)
 
 	for path, handler := range h.deps.Extensions {
 		prefix := "/api/" + path
-		serve := h.requireAuth(route.StripPrefix(prefix, route.OpaqueChi(handler)).ServeHTTP)
-		mux.Handle(prefix+"/", serve)
+		ownerRoutes = appendMountedRoutes(ownerRoutes, prefix, handler)
+		handler = route.OpaqueChi(handler)
+		mounted := route.StripPrefix(prefix, ownerAPIMount(handler))
+		serve := h.requireAuth(mounted.ServeHTTP)
+		mux.Handle(prefix+"/", route.Mount(serve))
 		if path == "arr-integrations" {
-			mux.Handle("POST "+prefix+"/title", requireCSRF(func(w http.ResponseWriter, r *http.Request) {
+			ownerRoutes = append(ownerRoutes, route.Route{Method: http.MethodPost, Pattern: prefix + "/title"})
+			mux.Handle("POST "+prefix+"/title", route.Mount(requireCSRF(func(w http.ResponseWriter, r *http.Request) {
 				if core.IsGrantCredential(tokenFromRequest(r)) {
 					if viewer, err := h.portalViewer(r); err == nil && viewer != nil && !viewer.IsOwner {
 						writeError(w, http.StatusForbidden, "forbidden", "Owner access required")
@@ -720,17 +871,17 @@ func (h *Handler) routes() *route.Mux {
 					}
 				}
 				serve(w, r)
-			}))
+			})))
 		}
 		// Serve the subtree root directly. ServeMux's slash redirect otherwise
 		// loses the outer /ether prefix after the console strips it.
-		mux.Handle(prefix, h.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		mux.Handle(prefix, route.Mount(h.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 			next := r.Clone(r.Context())
 			u := *r.URL
 			u.Path = prefix + "/"
 			next.URL = &u
-			serve(w, next)
-		}))
+			mounted.ServeHTTP(w, next)
+		})))
 	}
 	for path, handler := range h.deps.PublicExtensions {
 		prefix := "/api/" + path
@@ -742,13 +893,15 @@ func (h *Handler) routes() *route.Mux {
 	h.collectionRoutes(mux, api)
 	h.prerollRoutes(api)
 	h.plexServerRoutes(api)
+	h.mediaServerRoutes(api)
 	h.viewersPlexImportRoutes(api)
-	h.flowsRoutes(mux)
+	ownerRoutes = h.flowsRoutes(mux, ownerRoutes)
 
 	mux.HandleFunc("/api/", h.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such API endpoint")
 	}))
 	mux.HandleFunc("/", h.handleSPA)
+	h.openAPI = buildOpenAPI(h.version, ownerRoutes)
 	return mux
 }
 

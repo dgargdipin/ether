@@ -168,6 +168,22 @@ func (o *videoOverlay) blend(dst []byte, f transcode.RawFormat, fade byte) {
 		}
 	}
 	uv := f.Width * f.Height
+	if f.PixelFormat == "nv12" {
+		for y := 0; y < h/2; y++ {
+			base := (o.rect.Min.Y/2+y)*(f.Width/2) + o.rect.Min.X/2
+			for x := 0; x < w/2; x++ {
+				i := y*(w/2) + x
+				a := (int(o.uvA[i])*int(fade) + 127) / 255
+				if a == 0 {
+					continue
+				}
+				at := uv + (base+x)*2
+				dst[at] = byte((int(o.u[i])*a + int(dst[at])*(255-a) + 127) / 255)
+				dst[at+1] = byte((int(o.v[i])*a + int(dst[at+1])*(255-a) + 127) / 255)
+			}
+		}
+		return
+	}
 	plane := uv / 4
 	for y := 0; y < h/2; y++ {
 		base := (o.rect.Min.Y/2+y)*(f.Width/2) + o.rect.Min.X/2
@@ -231,6 +247,7 @@ func (o *programmeOverlays) blend(video []byte, f transcode.RawFormat, now, star
 }
 
 type overlayDecoder struct {
+	source    programmeTiming
 	policy    *broadcastPolicyTag
 	wallStart time.Time
 	format    transcode.RawFormat

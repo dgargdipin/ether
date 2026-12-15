@@ -206,9 +206,13 @@ func TestMediaPoolAccountsForSegmentsOnRestart(t *testing.T) {
 	}
 
 	node := startMediaNode(t, dir, nil, "a")
+	// Playback can discover pinned segments before the startup scan reaches them.
+	if !node.seg.Has("pinned", 0) {
+		t.Fatal("pinned segment missing after restart")
+	}
 	_, err = node.games.Put(context.Background(), "disc", bytes.NewReader(make([]byte, 500)), 500)
 	if err == nil {
-		t.Fatal("unindexed pinned segments were omitted from admission")
+		t.Fatal("known pinned segments were omitted from admission")
 	}
 	if err := node.seg.Put("too-large", 0, make([]byte, 500)); err == nil {
 		t.Fatal("segment claimed bytes held before restart")

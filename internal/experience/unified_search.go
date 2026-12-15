@@ -2,7 +2,7 @@ package experience
 
 import (
 	"context"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -52,15 +52,7 @@ const (
 const searchFullMatchCutoff = 10
 
 func mergeKeywordSearch(query string, titles, pluginHits []core.Title) []core.Title {
-	items := append(titles, pluginHits...)
-	if len(pluginHits) > 0 {
-		sort.SliceStable(items, func(i, j int) bool {
-			if items[i].SearchScore != items[j].SearchScore {
-				return items[i].SearchScore > items[j].SearchScore
-			}
-			return items[i].Popularity > items[j].Popularity
-		})
-	}
+	items := mergeRankedSearchTitles(titles, pluginHits)
 	matchTitle := catalog.MultiTermTitleMatch(query)
 	if matchTitle == nil || len(items) == 0 {
 		return items
@@ -107,16 +99,7 @@ func namesTitle(query string, items []core.Title) bool {
 }
 
 func namesExactTitle(query string, items []core.Title) bool {
-	name := strings.Join(foldWords(query), "")
-	if name == "" {
-		return false
-	}
-	for _, t := range items {
-		if name == strings.Join(foldWords(t.Title), "") || name == strings.Join(foldWords(t.OriginalTitle), "") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(items, catalog.ExactTitleMatcher(query))
 }
 
 func foldWords(s string) []string { return core.FoldSearchWords(s) }
@@ -215,11 +198,7 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 	source := s.descriptiveSource()
 	ctrl, _ := source.(core.DescriptiveSearchController)
 	client := core.SearchClientFrom(ctx)
-	// Any other query from this client, a title or a prefix being typed
-	// included, drops the Describe job of the one before: nobody waits on it.
-	if prev, superseded := s.ensureSearchGate().supersede(viewer, client, query); superseded && ctrl != nil {
-		ctrl.CancelDescribeSearch(viewer, prev)
-	}
+	s.ensureSearchGate().supersede(ctx, viewer, query)
 	// A one- or two-letter prefix is still being typed: never AI.
 	if confident || core.IsShortSearch(query) || source == nil || !source.DescriptiveSearchAvailable() || max(q.Offset, 0) > 0 {
 		return out, nil
@@ -267,7 +246,9 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 	if len(merged) > limit {
 		merged = merged[:limit]
 	}
-	out.Page.Items = merged
+	q.Limit = limit
+	out.SearchPage = searchWindowPage(query, merged, q, out.Pending, false)
+	out.Descriptive = described.Descriptive
 	out.Match = frontend.SearchMatchDescription
 	for _, t := range merged {
 		if !out.Described[t.Key] {
@@ -275,7 +256,8 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 			break
 		}
 	}
-	// A described list is one page: its order is the AI's, not a window.
+	// The merged list is one page. Descriptive matches lead, and each
+	// group uses the requested sort or its own relevance order.
 	out.Continuation = frontend.ContinuationExhausted
 	if out.Pending {
 		out.Continuation = frontend.ContinuationUnknown

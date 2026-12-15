@@ -1,9 +1,11 @@
 package availability
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -22,6 +24,29 @@ CREATE TABLE availability_hidden_current (
 );`
 
 func init() {
+	store.Register("availability", 10, `
+CREATE TABLE availability_feed_matches (
+ source_id TEXT NOT NULL,
+ generation TEXT NOT NULL,
+ release_id TEXT NOT NULL,
+ rating_key BIGINT NOT NULL,
+ PRIMARY KEY(source_id,generation,release_id,rating_key)
+);
+-- The previous count recorded processing attempts, so it cannot seed distinct matches.
+UPDATE availability_feeds SET discovered=0;
+`)
+	store.Register("availability", 9, `
+ALTER TABLE availability_feeds ADD COLUMN catchup_bridge TEXT NOT NULL DEFAULT '';
+ALTER TABLE availability_feeds ADD COLUMN catchup_front_tail TEXT NOT NULL DEFAULT '';
+ALTER TABLE availability_feeds ADD COLUMN catchup_front_offset INTEGER NOT NULL DEFAULT 0;
+`)
+	store.Register("availability", 11, `
+ALTER TABLE availability_releases ADD COLUMN check_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE availability_releases ADD COLUMN check_result TEXT NOT NULL DEFAULT '';
+ALTER TABLE availability_releases ADD COLUMN check_scope TEXT NOT NULL DEFAULT '';`)
+	store.Register("availability", 12, `ALTER TABLE availability_releases ADD COLUMN check_identity TEXT NOT NULL DEFAULT '';`)
+	store.Register("availability", 8, `ALTER TABLE availability_budget ADD COLUMN last_spent BIGINT NOT NULL DEFAULT 0;`)
+
 	// Ephemeral derived paging sets: never exported in logical backups, and
 	// rebuilt on demand after restore.
 	store.RegisterLocalTable("availability_hidden")
@@ -202,55 +227,161 @@ CREATE INDEX availability_title ON availability_releases(rating_key,verified_at)
 CREATE TABLE availability_budget(day TEXT NOT NULL, resource TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day,resource));
 `)
 }
+
 func (s *Service) spend(ctx context.Context, kind string, n, limit int64) error {
+	_, err := s.spendDay(ctx, kind, n, limit)
+	return err
+}
+
+// spendDay is spend reporting the day row it charged, so a later refund of
+// the same charge returns to that day even after midnight.
+func (s *Service) spendDay(ctx context.Context, kind string, n, limit int64) (day string, err error) {
 	if n <= 0 {
-		return nil
+		return "", nil
 	}
 	if limit <= 0 {
-		return core.ErrBudgetExhausted
+		return "", core.ErrBudgetExhausted
 	}
-	day := s.now().UTC().Format("2006-01-02")
+	day = s.now().UTC().Format("2006-01-02")
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO availability_budget(day,resource) VALUES(?,?) ON CONFLICT(day,resource) DO NOTHING`, day, kind); err != nil {
-		return err
+		return "", err
 	}
 	// ceiling remembers the highest allowance that admitted a request today.
 	// Lowering the allowance later leaves used above the new number; it does
 	// not mean the cap was bypassed.
 	result, err := s.db.ExecContext(ctx, `UPDATE availability_budget SET used=used+?, ceiling=CASE WHEN ceiling>=? THEN ceiling ELSE ? END WHERE day=? AND resource=? AND used<=?`, n, limit, limit, day, kind, limit-n)
 	if err != nil {
-		return err
+		return "", err
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if rows == 0 {
-		return core.ErrBudgetExhausted
+		return "", core.ErrBudgetExhausted
 	}
-	return nil
+	return day, nil
 }
+
+// The digest stores both the material identity and the complete payload hash.
+// Legacy observations with an identical complete hash retain their evidence.
+const changedObservation = `(availability_releases.generation<>excluded.generation OR
+ (availability_releases.policy_digest<>substr(excluded.policy_digest,66) AND
+ substr(availability_releases.policy_digest,1,65)<>substr(excluded.policy_digest,1,65)))`
+
+const changedSourceCheck = `(availability_releases.generation<>excluded.generation OR
+ availability_releases.check_identity<>excluded.check_identity)`
+
+const observationColumns = `INSERT INTO availability_releases(id,rating_key,source_id,generation,payload,title,name,protocol,first_seen,last_seen,priority,policy,policy_digest,check_identity) VALUES `
+const observationConflict = ` ON CONFLICT(id,rating_key,source_id) DO UPDATE SET
+ generation=excluded.generation,last_seen=excluded.last_seen,title=excluded.title,name=excluded.name,protocol=excluded.protocol,priority=excluded.priority,
+ payload=CASE WHEN availability_releases.policy_digest=excluded.policy_digest THEN availability_releases.payload ELSE excluded.payload END,
+ first_seen=CASE WHEN availability_releases.generation<>excluded.generation THEN excluded.first_seen ELSE availability_releases.first_seen END,
+ policy_digest=excluded.policy_digest,check_identity=excluded.check_identity,
+ check_at=CASE WHEN ` + changedSourceCheck + ` THEN 0 ELSE availability_releases.check_at END,
+ check_result=CASE WHEN ` + changedSourceCheck + ` THEN '' ELSE availability_releases.check_result END,
+ check_scope=CASE WHEN ` + changedSourceCheck + ` THEN '' ELSE availability_releases.check_scope END,
+ revision=CASE WHEN ` + changedObservation + ` THEN availability_releases.revision+1 ELSE availability_releases.revision END,
+ verified_at=CASE WHEN ` + changedObservation + ` THEN 0 ELSE availability_releases.verified_at END,
+ first_verified=CASE WHEN ` + changedObservation + ` THEN 0 ELSE availability_releases.first_verified END,
+ next_check=CASE WHEN ` + changedObservation + ` THEN 0 ELSE availability_releases.next_check END,
+ attempts=CASE WHEN ` + changedObservation + ` THEN 0 ELSE availability_releases.attempts END,
+ checked_id=CASE WHEN ` + changedObservation + ` THEN '' ELSE availability_releases.checked_id END,
+ reason=CASE WHEN ` + changedObservation + ` THEN '' ELSE availability_releases.reason END,
+ state=CASE WHEN ` + changedObservation + ` THEN 'observed' ELSE availability_releases.state END`
+
+// observationUpsert applies the same descriptor transition to single and batched writes.
+func observationUpsert(rows int, guard string) string {
+	const values = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+	return observationColumns + strings.Repeat(values+",", rows-1) + values + observationConflict + guard
+}
+
+func observationDigest(r core.Release) string {
+	full := releasePolicyDigest(r)
+	// These fields can change when the same playable release is listed again.
+	r.Indexer, r.Poster = "", ""
+	r.Score, r.Grabs, r.Seeders, r.Peers, r.SourceOrder = 0, 0, 0, 0, 0
+	return releasePolicyDigest(r) + ":" + full
+}
+
+// remember records an observed release candidate without opening its gate.
 func (s *Service) remember(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy string) error {
+	_, err := s.rememberRevision(ctx, f, t, r, policy)
+	return err
+}
+
+func (s *Service) rememberRevision(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy string) (int64, error) {
+	return s.writeObservation(ctx, f, t, r, policy, "", "")
+}
+
+func (s *Service) writeObservation(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy, digest, guard string, guardArgs ...any) (int64, error) {
 	defer s.clearVisibility()
 	if r.Info.Title == "" && r.Name != "" {
 		r.Info = releaseparse.Parse(r.Name)
 	}
 	raw, err := s.encode(r)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	now := s.now().Unix()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO availability_releases(id,rating_key,source_id,generation,payload,title,name,protocol,first_seen,last_seen,priority,policy,policy_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
- ON CONFLICT(id,rating_key,source_id) DO UPDATE SET last_seen=excluded.last_seen,payload=CASE WHEN availability_releases.policy_digest=excluded.policy_digest THEN availability_releases.payload ELSE excluded.payload END,policy_digest=excluded.policy_digest,priority=excluded.priority,
- verified_at=CASE WHEN availability_releases.generation<>excluded.generation THEN 0 ELSE availability_releases.verified_at END,
- first_verified=CASE WHEN availability_releases.generation<>excluded.generation THEN 0 ELSE availability_releases.first_verified END,
- next_check=CASE WHEN availability_releases.generation<>excluded.generation THEN 0 ELSE availability_releases.next_check END,
- state=CASE WHEN availability_releases.generation<>excluded.generation THEN 'observed' ELSE availability_releases.state END,
- generation=excluded.generation`, r.ID, t.Key, f.ID, f.Generation, raw, t.Title, r.Name, r.Protocol, now, now, t.Popularity, policy, releasePolicyDigest(r))
+	var revision int64
+	if digest == "" {
+		digest = observationDigest(r)
+	}
+	args := append([]any{r.ID, t.Key, f.ID, f.Generation, raw, t.Title, r.Name, cmp.Or(r.Protocol, f.Protocol), now, now, t.Popularity, policy, digest, releaseCheckIdentity(r, f.Protocol)}, guardArgs...)
+	err = s.db.QueryRowContext(ctx, observationUpsert(1, guard)+` RETURNING revision`, args...).Scan(&revision)
 	if err == nil {
 		s.publishConsoleEvidence(ctx, t.Key, r, f.ID, policy, -1)
-		_ = s.maybeOpenGateFromRelease(ctx, f, t, r, s.now(), false)
 	}
-	return err
+	return revision, err
+}
+
+// captureObservation fences evidence produced before its descriptor is written.
+func (s *Service) captureObservation(ctx context.Context, f core.ReleaseFeed, key core.RatingKey, id string) (string, []any, error) {
+	if id == "" {
+		return "", nil, nil
+	}
+	var revision int64
+	var generation string
+	err := s.db.QueryRowContext(ctx, `SELECT generation,revision FROM availability_releases WHERE id=? AND rating_key=? AND source_id=?`, id, key, f.ID).Scan(&generation, &revision)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", nil, err
+	}
+	guard, args := observationGuard(generation, revision, err == nil)
+	return guard, args, nil
+}
+
+func observationGuard(generation string, revision int64, exists bool) (string, []any) {
+	if !exists {
+		return " WHERE availability_releases.generation=excluded.generation AND availability_releases.revision=0 AND NOT " + changedObservation, nil
+	}
+	return " WHERE availability_releases.generation=? AND availability_releases.revision=?", []any{generation, revision}
+}
+
+type savedSourceCheck struct {
+	at            int64
+	result, scope string
+}
+
+func (s *Service) completeObservation(ctx context.Context, q queued, state, reason, checkedID, policy string, verified, next int64, attempts int, checks ...savedSourceCheck) (bool, error) {
+	var c *savedSourceCheck
+	if len(checks) != 0 {
+		c = &checks[0]
+	}
+	var at, result, scope any
+	if c != nil {
+		at, result, scope = c.at, c.result, c.scope
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE availability_releases SET state=?,reason=?,verified_at=?,checked_id=?,
+ check_at=COALESCE(?,check_at),check_result=COALESCE(?,check_result),check_scope=COALESCE(?,check_scope),
+ first_verified=CASE WHEN first_verified=0 AND ?>0 THEN ? ELSE first_verified END,
+ policy=?,next_check=?,attempts=attempts+? WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=?`,
+		state, reason, verified, checkedID, at, result, scope, verified, verified, policy, next, attempts, q.id, q.key, q.source, q.generation, q.revision)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // Prune removes expired observations, retired hidden generations, and aged
@@ -295,6 +426,12 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 		}
 		total += n
 	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM availability_spending WHERE started<?`, s.now().Add(-spendingRetention).Unix())
+	if err != nil {
+		return total, err
+	}
+	n, _ := res.RowsAffected()
+	total += n
 	// First-look completion is durable. Pruning it would queue old titles again.
 	return total, nil
 }
@@ -366,6 +503,7 @@ func (s *Service) prune(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM availability_budget WHERE day<?`, budgetCutoff)
 	return err
 }
+
 func benign(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrBudgetExhausted)
 }
@@ -395,6 +533,7 @@ func (s *Service) markPolled(ctx context.Context, f core.ReleaseFeed) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE availability_feeds SET polled_at=? WHERE source_id=? AND generation=?`, s.now().Unix(), f.ID, f.Generation)
 	return err
 }
+
 func safeReason(err error) string {
 	switch {
 	case errors.Is(err, core.ErrBudgetExhausted):

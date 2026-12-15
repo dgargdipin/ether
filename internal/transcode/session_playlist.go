@@ -3,6 +3,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -19,16 +20,23 @@ func (s *Session) ServePlaylist(w http.ResponseWriter, r *http.Request) {
 	s.servePlaylist(w, r, false)
 }
 
+// ServeRelayPlaylist preserves startup errors for the in-process live relay.
+// The response body still carries only the public playlist or a plain error.
+func (s *Session) ServeRelayPlaylist(w http.ResponseWriter, r *http.Request) error {
+	return s.servePlaylist(w, r, false)
+}
+
 // ServeArchiveEventPlaylist lists the available prefix of a start-over range.
 func (s *Session) ServeArchiveEventPlaylist(w http.ResponseWriter, r *http.Request) {
 	s.servePlaylist(w, r, true)
 }
 
-func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing bool) {
+func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing bool) error {
 	if s.isDASH() {
 		s.ServeManifest(w, r)
-		return
+		return nil
 	}
+	started := time.Now()
 	s.TouchPlaylist()
 	if err := s.awaitLiveTarget(r.Context(), 0); err != nil {
 		message := "live playlist unavailable"
@@ -36,27 +44,25 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 			message = http.StatusText(http.StatusServiceUnavailable)
 		}
 		http.Error(w, message, http.StatusServiceUnavailable)
-		return
+		return err
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		http.Error(w, "session closed", http.StatusGone)
-		return
+		return nil
 	}
 	var body []byte
 	if s.measuredArchive {
 		if s.inputFailed {
 			s.mu.Unlock()
 			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-			return
+			return nil
 		}
 		body = s.archivePlaylistLocked()
 	} else if growing && s.archiveInput && s.plan != nil {
 		listed := s.listedLocked(0)
-		body = s.scopePlaylistInit(planPlaylist(s.plan, s.container, s.segName, func(n int) bool {
-			return s.discontBeforeLocked(0, n)
-		}, true, listed == s.total, listed, false))
+		body = planPlaylist(s.plan, s.container, s.segName, s.playlistBoundaryLocked(0), true, listed == s.total, listed, false)
 	} else {
 		body = s.renderPlaylistLocked(0)
 	}
@@ -68,13 +74,17 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		body = bytes.ReplaceAll(body, []byte("#EXT-X-INDEPENDENT-SEGMENTS\n"), nil)
 		body = bytes.Replace(body, []byte("#EXT-X-MEDIA-SEQUENCE:"), []byte("#EXT-X-ALLOW-CACHE:NO\n#EXT-X-MEDIA-SEQUENCE:"), 1)
 	}
+	if r.Method == http.MethodGet {
+		s.noteStartupManifestLocked("hls", started, len(body))
+	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-cache")
 	if r.Method == http.MethodHead {
-		return
+		return nil
 	}
 	_, _ = w.Write(body)
+	return nil
 }
 
 func (s *Session) span() time.Duration {
@@ -92,51 +102,63 @@ func (s *Session) span() time.Duration {
 // playlist without EXT-X-ENDLIST causes RFC 8216 §6.3.3 players (notably
 // AVPlayer on Apple TV) to start three segments from the end as a live edge.
 func (s *Session) renderPlaylistLocked(t int) []byte {
-	return s.scopePlaylistInit(s.renderMediaPlaylistLocked(t))
-}
-
-func (s *Session) scopePlaylistInit(body []byte) []byte {
-	if hasInitSegment(s.container) {
-		name := initSegmentName(s.container)
-		body = bytes.ReplaceAll(body, []byte(`URI="`+name+`"`), []byte(`URI="`+s.scopeMediaName(name)+`"`))
-	}
-	return body
-}
-
-func (s *Session) renderMediaPlaylistLocked(t int) []byte {
 	if s.measuredMKV {
-		return s.measuredMatroskaPlaylistLocked()
+		body := s.measuredMatroskaPlaylistLocked()
+		name := initSegmentName(s.container)
+		return bytes.ReplaceAll(body, []byte(`URI="`+name+`"`), []byte(`URI="`+s.scopeMediaName(name)+`"`))
 	}
 	independent := !s.requireIndependentProof || s.segmentsIndependent
+	boundary := s.playlistBoundaryLocked(t)
 	if s.liveInput && s.total == 0 && !s.isDASH() {
-		return s.livePlaylistLocked(t, func(n int) bool { return s.discontBeforeLocked(t, n) })
+		return s.livePlaylistLocked(t)
 	}
 	if s.total == 0 {
 		s.log.Warn("using growing HLS playlist", "reason", "source duration unavailable")
 	}
 	if s.plan == nil {
 		if s.total > 0 {
-			return mediaPlaylistWithIndependence(s.span(), s.segDur, s.container, s.segName, independent)
+			return mediaPlaylistWithIndependence(s.span(), s.segDur, s.container, s.segName, independent, boundary)
 		}
 		done := make([]int, 0, len(s.done[0]))
 		for n := range s.done[0] {
 			done = append(done, n)
 		}
 		sort.Ints(done)
-		return eventPlaylist(done, s.segDur, s.container, s.endSeg >= 0, s.segName)
+		return eventPlaylist(done, s.segDur, s.container, s.endSeg >= 0, s.segName, boundary)
 	}
-	discont := func(n int) bool { return s.discontBeforeLocked(t, n) }
 	if s.total > 0 {
 		if t == 0 {
 			if s.playlist == nil {
-				s.playlist = planPlaylist(s.plan, s.container, s.segName, discont, false, true, 0, independent)
+				s.playlist = planPlaylist(s.plan, s.container, s.segName, boundary, false, true, 0, independent)
 			}
 			return s.playlist
 		}
-		return planPlaylist(s.plan, s.container, s.segName, discont, false, true, 0, independent)
+		return planPlaylist(s.plan, s.container, s.segName, boundary, false, true, 0, independent)
 	}
 	// Unknown duration: list the contiguous completed prefix.
-	return planPlaylist(s.plan, s.container, s.segName, discont, true, s.endSeg >= 0, s.listedLocked(t), independent)
+	return planPlaylist(s.plan, s.container, s.segName, boundary, true, s.endSeg >= 0, s.listedLocked(t), independent)
+}
+
+func (s *Session) playlistBoundaryLocked(t int) playlistBoundary {
+	return func(b *bytes.Buffer, n int, first bool) {
+		discont := n > 0 && s.discontBeforeLocked(t, n)
+		if !first && !discont {
+			return
+		}
+		init := ""
+		if hasInitSegment(s.container) {
+			init = initSegmentName(s.container)
+			if s.fmp4ResetTracks[t] {
+				scope, _ := s.clockLocked(n, t)
+				saved := s.fmp4Inits[scope]
+				if saved.seq > 0 && (scope.from > 0 || saved.reset) {
+					init = fmt.Sprintf("init-%d.mp4", saved.seq)
+				}
+			}
+			init = s.scopeMediaName(init)
+		}
+		writePlaylistBoundary(b, first, discont, init)
+	}
 }
 
 // liveWindow is how many segments a live playlist lists. It slides: a live
@@ -149,12 +171,12 @@ const liveWindow = 10
 // length ffmpeg actually cut (copy cuts at source keyframes, so lengths
 // vary), and EXT-X-DISCONTINUITY-SEQUENCE counting the discontinuities that
 // slid out (RFC 8216 section 4.3.3.3; Apple authoring rule 8.17).
-func (s *Session) livePlaylistLocked(t int, discont func(int) bool) []byte {
+func (s *Session) livePlaylistLocked(t int) []byte {
 	listed := s.listedLocked(t)
 	first := max(0, listed-liveWindow)
 	discSeq := 0
 	for n := 1; n < first; n++ {
-		if discont(n) {
+		if s.discontBeforeLocked(t, n) {
 			discSeq++
 		}
 	}
@@ -163,6 +185,11 @@ func (s *Session) livePlaylistLocked(t int, discont func(int) bool) []byte {
 		return nil
 	}
 	target := s.liveTarget
+	if s.retainsOwnedFMP4CopyCuts() {
+		for n := first; n < listed; n++ {
+			target = max(target, time.Duration(math.Ceil(s.liveDurationLocked(t, n).Seconds()))*time.Second)
+		}
+	}
 	var b bytes.Buffer
 	version := 3
 	if hasInitSegment(s.container) {
@@ -173,15 +200,11 @@ func (s *Session) livePlaylistLocked(t int, discont func(int) bool) []byte {
 	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", int(math.Ceil(target.Seconds())))
 	fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:%d\n", first)
 	fmt.Fprintf(&b, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", discSeq)
-	if hasInitSegment(s.container) {
-		fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", initSegmentName(s.container))
-	}
+	boundary := s.playlistBoundaryLocked(t)
+	boundary(&b, first, true)
 	for n := first; n < listed; n++ {
-		if n > 0 && discont(n) {
-			b.WriteString("#EXT-X-DISCONTINUITY\n")
-			if hasInitSegment(s.container) && n > first {
-				fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", initSegmentName(s.container))
-			}
+		if n > first {
+			boundary(&b, n, false)
 		}
 		fmt.Fprintf(&b, "#EXTINF:%.6f,\n%s\n", s.liveDurationLocked(t, n).Seconds(), s.segName(n))
 	}
@@ -255,14 +278,14 @@ func (s *Session) rampTranscodesLocked() bool {
 // discontBeforeLocked: a discontinuity is needed exactly where the encode
 // parameters the decoder sees change — ramp encode -> copy, and in/out of
 // governor-clamped segments. Same-codec/same-resolution preset changes
-// (transcode ramp) need none, matching ordinary seek restarts. Rung
-// tracks (t > 0) are steady transcodes of one shape, so only the primary
-// track can have discontinuities.
+// (transcode ramp) need none, matching ordinary seek restarts. Planned
+// TS discontinuities appear at the same media sequence on every rung so
+// the discontinuity sequence still locates the same media after a switch.
 func (s *Session) discontBeforeLocked(t, n int) bool {
-	if s.rtxDiscontinuities[n] || s.liveDiscontinuities[n] || (t == 0 && s.copyDiscontinuities[n]) {
+	if s.fmp4Inits[clockScope{t, n}].reset || s.rtxDiscontinuities[n] || s.liveDiscontinuities[n] || (t == 0 && s.copyDiscontinuities[n]) {
 		return true
 	}
-	if s.plan == nil || t != 0 || n <= 0 {
+	if s.plan == nil || n <= 0 || (t != 0 && s.container != ContainerMPEGTS) {
 		return false
 	}
 	prev, cur := s.plan.ModeAt(n-1), s.plan.ModeAt(n)
@@ -283,13 +306,18 @@ type runPlan struct {
 	mode      SegMode
 	planEnd   int // exclusive; -1 = to the end (or unknown)
 	rate      rateControl
+	budgeted  bool
 }
 
 // runPlanLocked resolves the plan at seg into a run: decision (primary
 // decision, fast-start or clamp variant, or the wanted rung's), segment
 // length for ffmpeg's muxer and the segment where the mode changes.
 func (s *Session) runPlanLocked(seg int) runPlan {
-	rp := runPlan{decision: s.trackDecisionLocked(s.wantTrack), hlsDur: s.segDur, planEnd: -1, rate: s.vbvRateLocked(s.wantTrack)}
+	return s.trackRatePlanLocked(s.wantTrack, s.decision, s.budgetCapKbps, s.budgetRung, seg).runPlan
+}
+
+func (s *Session) segmentRunPlanLocked(seg, requestedTrack, resolvedTrack int, decision core.Decision, capped bool) runPlan {
+	rp := runPlan{decision: decision, hlsDur: s.segDur, planEnd: -1}
 	if s.sourceLimitKbps > 0 && s.info.Video() != nil {
 		rp.decision = sourceLimitedDecision(rp.decision, s.info, s.sourceLimitPicture)
 		rp.mode = ModeTranscode
@@ -305,7 +333,7 @@ func (s *Session) runPlanLocked(seg int) runPlan {
 		return rp
 	}
 
-	if s.wantTrack != 0 {
+	if requestedTrack != 0 {
 		// The media playlist already commits every rendition to the base clock.
 		// A lower rung must cut the same 2s startup slots before the 4s steady
 		// slots, rather than labelling four seconds of media as a two-second slot.
@@ -319,7 +347,7 @@ func (s *Session) runPlanLocked(seg int) runPlan {
 	}
 	rp.mode = s.plan.ModeAt(seg)
 	rp.planEnd = s.plan.NextChange(seg)
-	if rp.mode == ModeCopy && s.budgetCapKbps > 0 && s.container == ContainerMPEGTS && s.budgetRung > 0 {
+	if rp.mode == ModeCopy && resolvedTrack != requestedTrack {
 		rp.mode = ModeTranscode
 	}
 	switch rp.mode {
@@ -327,12 +355,18 @@ func (s *Session) runPlanLocked(seg int) runPlan {
 		rp.fastStart = true
 		rp.hlsDur = s.plan.Dur(seg)
 		if s.rampTranscodesLocked() {
-			rp.decision = fastStartDecision(s.decision, s.info, s.adapt)
-			rp.rate = rateControl{}
+			if rp.decision.VideoCopy {
+				rp.decision = fastStartDecision(rp.decision, s.info, s.adapt)
+			} else {
+				rp.decision.MaxHeight = minPositive(rp.decision.MaxHeight, s.adapt.FastStartMaxHeight)
+			}
 		}
 	case ModeClamp:
-		rp.decision = clampDecision(s.decision, s.info, s.plan.ClampKbps(seg))
-		rp.rate = rateControl{}
+		kbps := s.plan.ClampKbps(seg)
+		if capped && rp.decision.EncodesVideo(s.info) {
+			kbps = minPositive(kbps, rp.decision.BitrateKbps)
+		}
+		rp.decision = clampDecision(rp.decision, s.info, kbps)
 	}
 	// An in-session seek restart of a transcode (the playlist, and so the
 	// segment lengths, are already fixed) still gets a fast start: the
@@ -341,7 +375,11 @@ func (s *Session) runPlanLocked(seg int) runPlan {
 	// mid-playlist (the switch would need a discontinuity the player does
 	// not have); they ramp when Plex restarts the session at the seek
 	// offset, which is the usual seek path.
-	if s.seekRampSeg == seg && s.adapt.FastStart && rp.mode == ModeTranscode && !rp.fastStart {
+	//
+	// An encoder without a fast-start setting (VA-API, QSV) would encode the
+	// ramp with the steady arguments and then restart at its end: one more
+	// device init, input open and seek a few seconds after every seek.
+	if s.seekRampSeg == seg && s.adapt.FastStart && rp.mode == ModeTranscode && !rp.fastStart && s.fastStartChangesLocked(rp.decision) {
 		rp.fastStart = true
 		if end := seg + s.adapt.RampSegs; rp.planEnd < 0 || end < rp.planEnd {
 			rp.planEnd = end
@@ -350,65 +388,105 @@ func (s *Session) runPlanLocked(seg int) runPlan {
 	return rp
 }
 
-// trackDecisionLocked is the steady decision of track t: an HLS rung's
-// own decision, or for DASH the decision of the rung behind video
-// track t.
+// fastStartChangesLocked reports whether a run of decision d would encode
+// with different arguments under FastStart, on this session's current
+// accelerator (CPU after a hardware fallback).
+func (s *Session) fastStartChangesLocked(d core.Decision) bool {
+	if s.m == nil {
+		return true
+	}
+	hw := s.hardware()
+	accel := hw.hw
+	if s.forceCPU {
+		accel = core.HWAccel{Name: AccelNone}
+	}
+	encoder, _ := (runSpec{Info: s.info, Decision: d, Accel: accel, Features: s.featuresForLocked(hw)}).videoEncoder()
+	return fastStartChangesEncoder(encoder)
+}
+
+// trackRatePlan is the steady encode for a requested track. capKbps is
+// the total allowance after accounting for the encoder's minimum.
+type trackRatePlan struct {
+	track   int
+	capKbps int
+	runPlan
+}
+
+// steadyTrackPlan requests the rendition's steady decision without a segment variant.
+const steadyTrackPlan = -1
+
 func (s *Session) trackDecisionLocked(t int) core.Decision {
-	if s.isDASH() {
-		if r := rungForDashTrack(t); r >= 0 && r < len(s.rungs) {
-			return s.rungs[r].decision
-		}
-		return s.decision
-	}
-	if t >= 0 && t < len(s.rungs) {
-		return s.applyBudgetDecisionLocked(t, s.rungs[t].decision)
-	}
 	return s.applyBudgetDecisionLocked(t, s.decision)
 }
 
-// vbvRateLocked is track t's VBV rate plan for a new run. A DASH track is
-// not a rung index (track 1 is audio); map it like trackDecisionLocked.
-func (s *Session) vbvRateLocked(t int) rateControl {
+func (s *Session) applyBudgetDecisionLocked(t int, fallback core.Decision) core.Decision {
+	return s.trackRatePlanLocked(t, fallback, s.budgetCapKbps, s.budgetRung, steadyTrackPlan).decision
+}
+
+func (s *Session) trackRatePlanLocked(t int, fallback core.Decision, capKbps, budgetRung, seg int) trackRatePlan {
+	track := t
 	if s.isDASH() {
-		t = rungForDashTrack(t)
+		track, capKbps = rungForDashTrack(t), 0
+	} else if capKbps > 0 && s.container == ContainerMPEGTS && budgetRung > t && budgetRung < len(s.rungs) {
+		track = budgetRung
 	}
-	if !s.adapt.VBV || t < 0 || t >= len(s.rungs) {
-		return rateControl{}
+
+	plan := trackRatePlan{track: track, capKbps: capKbps, runPlan: runPlan{decision: fallback}}
+	var target, peak int
+	if track >= 0 && track < len(s.rungs) {
+		r := s.rungs[track]
+		plan.decision, target, peak = r.decision, r.avgKbps, r.peakKbps
 	}
-	r := s.rungs[t]
-	if !s.isDASH() && s.budgetCapKbps > 0 && s.container == ContainerMPEGTS && s.budgetRung > t && s.budgetRung < len(s.rungs) {
-		r = s.rungs[s.budgetRung]
+	stepped := capKbps > 0 && track != t
+	allowVBV := true
+	if seg >= 0 {
+		videoCopy := plan.decision.VideoCopy
+		plan.runPlan = s.segmentRunPlanLocked(seg, t, track, plan.decision, capKbps > 0)
+		allowVBV = plan.mode != ModeClamp && !(plan.mode == ModeFastStart && videoCopy && !plan.decision.VideoCopy)
 	}
-	if r.decision.VideoCopy || r.peakKbps <= 0 {
-		return rateControl{}
-	}
-	maxrate := r.peakKbps
-	target := r.avgKbps
-	if !s.isDASH() && s.budgetCapKbps > 0 {
-		if target == 0 || s.budgetCapKbps < target {
-			target = s.budgetCapKbps
+	if capKbps > 0 {
+		d := &plan.decision
+		limited := stepped
+		if d.EncodesVideo(s.info) {
+			plan.budgeted = true
+			audio := decisionAudioKbps(s.info, *d)
+			minimum := core.MinUploadBudgetKbps + audio
+			plan.capKbps = max(capKbps, minimum)
+			bitrate := max(minimum, minPositive(d.BitrateKbps, plan.capKbps))
+			if d.BitrateKbps != bitrate {
+				d.BitrateKbps = bitrate
+				limited = true
+			}
+			target = videoBitrate(s.info, *d)
+			if peak > 0 {
+				peak = min(peak, peakKbps(plan.capKbps)) - audio
+			}
 		}
-		if budgetPeak := peakKbps(s.budgetCapKbps); budgetPeak > 0 && budgetPeak < maxrate {
-			maxrate = budgetPeak
+		if limited {
+			d.Reason = core.UploadBudgetReason(plan.capKbps)
 		}
+	}
+	if !allowVBV || !s.adapt.VBV || plan.decision.VideoCopy || peak <= 0 {
+		return plan
 	}
 	if gp := s.goodput.Kbps(); gp > 0 {
 		// Leave a modest delivery margin while allowing the reservoir to
 		// spend bits on complex scenes.
-		cap := gp * 9 / 10
-		if cap > 0 && cap < maxrate {
-			maxrate = cap
+		if limit := gp * 9 / 10; limit > 0 {
+			peak = min(peak, limit)
 		}
 	}
-	if maxrate < 300 {
-		maxrate = 300
-	}
+	peak = max(peak, core.MinUploadBudgetKbps)
 	seconds := s.adapt.VBVBufSeconds
 	if seconds <= 0 {
 		seconds = 8
 	}
-	return rateControl{Quality: true, MaxrateKbps: maxrate,
-		BufsizeKbps: maxrate * seconds, TargetKbps: target}
+	if capKbps > 0 {
+		target = min(target, peak)
+	}
+	plan.rate = rateControl{Quality: true, MaxrateKbps: peak,
+		BufsizeKbps: peak * seconds, TargetKbps: target}
+	return plan
 }
 
 // maybeGovernLocked re-plans upcoming copy segments as clamped transcodes
@@ -440,6 +518,10 @@ func (s *Session) maybeGovernLocked() {
 	if margin < 1 {
 		margin = 1.25
 	}
+	clamp := max(300, goodput*8/10)
+	if decisionAudioKbps(s.info, s.decision)+minRungVideoKbps > clamp {
+		return
+	}
 	for n := s.lastReq + 1; n <= s.lastReq+maxSegs; n++ {
 		if s.plan.ModeAt(n) != ModeCopy || s.plan.ClampKbps(n) != 0 {
 			continue
@@ -458,10 +540,6 @@ func (s *Session) maybeGovernLocked() {
 		}
 		// Clamp total output below observed goodput; clampDecision retains
 		// the source resolution and audio selection.
-		clamp := goodput * 8 / 10
-		if clamp < 300 {
-			clamp = 300
-		}
 		s.plan.SetClamp(n, clamp)
 		s.playlist = nil
 		// Stop the active primary copy run at the new boundary. The run's
@@ -493,6 +571,11 @@ func (s *Session) establishLiveTargetLocked(d time.Duration) {
 		if base <= 0 {
 			base = DefaultSegmentDuration
 		}
+		if s.ownedRelay && s.decision.VideoCopy && s.info.Container == "mpegts" {
+			// This is the private producer playlist. The owned timeline sets
+			// the public target and can split or re-encode an oversized cut.
+			base = max(base, 6*time.Second)
+		}
 		s.liveTarget = time.Duration(math.Ceil(max(2*base, d).Seconds())) * time.Second
 	}
 }
@@ -516,7 +599,7 @@ func (s *Session) awaitLiveTarget(ctx context.Context, track int) error {
 		if s.closed {
 			return fmt.Errorf("transcode: session closed")
 		}
-		if s.failErr != nil && (!s.measuredArchive || s.inputFailed || s.sessionExhausted) {
+		if s.failErr != nil && (!s.measuredArchive || s.inputFailed || s.sessionExhausted || errors.Is(s.failErr, errHardwareDevice)) {
 			return s.failErr
 		}
 		// Live lazy/ladder sessions cannot wait for a segment GET: there is no
@@ -556,10 +639,19 @@ func (e *liveTargetError) Error() string {
 
 func (s *Session) validateLiveDurationLocked(n int, d time.Duration) error {
 	s.establishLiveTargetLocked(d)
+	if d > 0 && s.retainsOwnedFMP4CopyCuts() {
+		// The owned timeline enforces its own fixed target. It needs the
+		// original fragment to re-encode a cut that no longer fits.
+		return nil
+	}
 	// EXTINF is printed to six decimal places; compare that same value using
 	// RFC 8216 nearest-integer rounding, including the half-second boundary.
 	if d <= 0 || math.Round(math.Round(d.Seconds()*1e6)/1e6) > s.liveTarget.Seconds() {
 		return &liveTargetError{n, d, s.liveTarget}
 	}
 	return nil
+}
+
+func (s *Session) retainsOwnedFMP4CopyCuts() bool {
+	return s.ownedRelay && s.container == ContainerFMP4 && s.decision.VideoCopy
 }

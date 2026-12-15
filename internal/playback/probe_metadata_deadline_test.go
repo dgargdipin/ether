@@ -429,7 +429,7 @@ func TestTakeWarmResolutionAdoptsPlayProbeForClientlessStream(t *testing.T) {
 	profile := h.m.selectProfile(nativeCaps, owner, movieKey)
 	takeDone := make(chan *warmEntry, 1)
 	go func() {
-		takeDone <- h.m.takeWarmResolution(context.Background(), nativeID, profile, nativeCaps, "", "")
+		takeDone <- h.m.takeWarmResolution(context.Background(), nativeID, profile, nativeCaps, "", "", nil)
 	}()
 	close(gate)
 
@@ -455,7 +455,7 @@ func TestTakeWarmResolutionAdoptsPlayProbeForClientlessStream(t *testing.T) {
 		key:      movieKey,
 		surface:  h2.m.playbackSurface(string(otherNative.Protocol)),
 	}
-	if got := h2.m.takeWarmResolution(context.Background(), otherNativeID, h2.m.selectProfile(otherNative, owner, movieKey), otherNative, "", ""); got != nil {
+	if got := h2.m.takeWarmResolution(context.Background(), otherNativeID, h2.m.selectProfile(otherNative, owner, movieKey), otherNative, "", "", nil); got != nil {
 		t.Fatalf("non-playProbe speculative entry cross-adopted by another clientID: %+v", got)
 	}
 }

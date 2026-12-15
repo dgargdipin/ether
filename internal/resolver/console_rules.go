@@ -39,6 +39,7 @@ func (h *consoleAPI) previewRules(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var results []core.Release
 	var title *core.Title
+	var sreq core.SearchRequest
 	if in.Key != "" {
 		if len(in.Names) > 0 {
 			consoleError(w, 400, "invalid", "choose a title or filenames, not both")
@@ -52,11 +53,13 @@ func (h *consoleAPI) previewRules(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		if h.s.indexer == nil {
+		if h.s.indexer == nil && h.s.vault == nil {
 			consoleError(w, 503, "unavailable", "no indexer configured")
 			return
 		}
-		results, _, err = h.s.searchCached(ctx, searchRequestFor(title), false)
+		sreq = h.s.searchRequest(ctx, title)
+		req := core.ResolveRequest{Title: title}
+		results, _, err = h.s.consoleCandidates(ctx, req, &sreq, in.Profile, SearchOptions{}, nil)
 		if err != nil {
 			h.fail(w, err)
 			return
@@ -85,7 +88,7 @@ func (h *consoleAPI) previewRules(w http.ResponseWriter, r *http.Request) {
 		var trace Trace
 		// Console preview is device-neutral, just like normal release search.
 		caps := core.ClientCaps{}
-		candidates, _, err := h.s.rankCandidatesLocal(ctx, core.ResolveRequest{Title: title, Client: caps}, h.s.cachedSearchRequest(title), in.Profile, results, &trace, "", false)
+		candidates, _, err := h.s.rankCandidatesLocal(ctx, core.ResolveRequest{Title: title, Client: caps}, sreq, in.Profile, results, &trace, "", false)
 		if err != nil {
 			h.fail(w, err)
 			return

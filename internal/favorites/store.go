@@ -123,6 +123,15 @@ func valid(s Subject) bool {
 	}
 	return true
 }
+func canonicalSubject(subject Subject) Subject {
+	if subject.Kind == KindTitle {
+		if key, err := core.ParseRatingKey(subject.ID); err == nil {
+			subject.ID = key.String()
+		}
+	}
+	return subject
+}
+
 func (s *Service) authorize(ctx context.Context, viewer *core.User, subject Subject) error {
 	if viewer == nil || viewer.ID <= 0 || !valid(subject) {
 		return ErrForbidden
@@ -147,9 +156,17 @@ func (s *Service) SetMany(ctx context.Context, viewer *core.User, subjects []Sub
 }
 
 func (s *Service) setMany(ctx context.Context, viewer *core.User, subjects []Subject, on bool, expected core.RatingKey) ([]Subject, error) {
+	return s.setManyPlaylist(ctx, viewer, subjects, on, expected, 0, false)
+}
+
+func (s *Service) setManyPlaylist(ctx context.Context, viewer *core.User, subjects []Subject, on bool, expected core.RatingKey, maxItems int, requireAll bool) ([]Subject, error) {
 	seen := make(map[Subject]bool, len(subjects))
 	unique := make([]Subject, 0, len(subjects))
 	for _, subject := range subjects {
+		if !valid(subject) {
+			return nil, ErrForbidden
+		}
+		subject = canonicalSubject(subject)
 		if seen[subject] {
 			continue
 		}
@@ -204,7 +221,16 @@ func (s *Service) setMany(ctx context.Context, viewer *core.User, subjects []Sub
 			}
 		}
 	}
+	var count int
+	if on && maxItems > 0 {
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM favorites_items WHERE viewer_id=? AND kind=?`, viewer.ID, string(KindTitle)).Scan(&count)
+		if err != nil {
+			return nil, err
+		}
+	}
 	changed := make([]Subject, 0, len(unique))
+	revised := make(map[Kind]bool)
+	roleRepaired := false
 	for _, subject := range unique {
 		var result sql.Result
 		if on {
@@ -219,19 +245,37 @@ func (s *Service) setMany(ctx context.Context, viewer *core.User, subjects []Sub
 		if err != nil {
 			return nil, err
 		}
+		if n == 0 && requireAll {
+			return nil, core.ErrNotFound
+		}
 		if n > 0 {
 			changed = append(changed, subject)
+			revised[subject.Kind] = true
+		} else if on && roles[subject] != "" {
+			res, err := tx.ExecContext(ctx, `UPDATE favorites_items SET role=?
+				WHERE viewer_id=? AND kind='title' AND subject_id=? AND role=''`, roles[subject], viewer.ID, subject.ID)
+			if err != nil {
+				return nil, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			roleRepaired = roleRepaired || n > 0
 		}
 	}
-	if len(changed) > 0 {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO favorites_mirror(viewer_id,disabled,updated_at) VALUES(?,0,?) ON CONFLICT(viewer_id) DO UPDATE SET updated_at=CASE WHEN excluded.updated_at>favorites_mirror.updated_at THEN excluded.updated_at ELSE favorites_mirror.updated_at+1 END`, viewer.ID, s.o.Now().UnixNano()); err != nil {
+	if on && maxItems > 0 && len(changed) > 0 && count+len(changed) > maxItems {
+		return nil, core.ErrPlaylistTooLarge
+	}
+	for kind := range revised {
+		if err := advanceRevision(ctx, tx, viewer.ID, kind, s.o.Now()); err != nil {
 			return nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	if len(changed) > 0 {
+	if len(changed) > 0 || roleRepaired {
 		s.gen.Add(1)
 	}
 	for _, subject := range changed {
@@ -240,6 +284,10 @@ func (s *Service) setMany(ctx context.Context, viewer *core.User, subjects []Sub
 	return changed, nil
 }
 func (s *Service) Has(ctx context.Context, viewer *core.User, subject Subject) (bool, error) {
+	if !valid(subject) {
+		return false, ErrForbidden
+	}
+	subject = canonicalSubject(subject)
 	if err := s.authorize(ctx, viewer, subject); err != nil {
 		return false, err
 	}
@@ -255,10 +303,15 @@ func (s *Service) Has(ctx context.Context, viewer *core.User, subject Subject) (
 // primary-key prefix, and whether that is all of them. It is a filter's
 // candidate set: callers still apply visibility to what it names.
 func (s *Service) TitleKeys(ctx context.Context, viewer *core.User, limit int) ([]core.RatingKey, bool, error) {
-	if viewer == nil || viewer.ID <= 0 || limit <= 0 {
+	return s.TitleKeysPage(ctx, viewer, 0, limit)
+}
+
+// TitleKeysPage returns a window of title identities and whether it ends the list.
+func (s *Service) TitleKeysPage(ctx context.Context, viewer *core.User, offset, limit int) ([]core.RatingKey, bool, error) {
+	if viewer == nil || viewer.ID <= 0 || offset < 0 || limit <= 0 {
 		return nil, false, ErrForbidden
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT subject_id FROM favorites_items WHERE viewer_id=? AND kind=? LIMIT ?`, viewer.ID, string(KindTitle), limit+1)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT subject_id FROM favorites_items WHERE viewer_id=? AND kind=? ORDER BY subject_id LIMIT ? OFFSET ?`, viewer.ID, string(KindTitle), limit+1, offset)
 	if err != nil {
 		return nil, false, err
 	}
@@ -269,9 +322,11 @@ func (s *Service) TitleKeys(ctx context.Context, viewer *core.User, limit int) (
 		if err := rows.Scan(&id); err != nil {
 			return nil, false, err
 		}
-		if key, err := core.ParseRatingKey(id); err == nil {
-			out = append(out, key)
+		key, err := core.ParseRatingKey(id)
+		if err != nil {
+			return nil, false, err
 		}
+		out = append(out, key)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, err
@@ -480,7 +535,7 @@ func (s *Service) removeTitleAt(ctx context.Context, viewer *core.User, expected
 			return err
 		}
 		if n > 0 {
-			if _, err = tx.ExecContext(ctx, `INSERT INTO favorites_mirror(viewer_id,disabled,updated_at) VALUES(?,0,?) ON CONFLICT(viewer_id) DO UPDATE SET updated_at=CASE WHEN excluded.updated_at>favorites_mirror.updated_at THEN excluded.updated_at ELSE favorites_mirror.updated_at+1 END`, viewer.ID, s.o.Now().UnixNano()); err != nil {
+			if err = advanceRevision(ctx, tx, viewer.ID, KindTitle, s.o.Now()); err != nil {
 				tx.Rollback()
 				return err
 			}
@@ -575,7 +630,14 @@ func (s *Service) setMirror(ctx context.Context, viewer *core.User, enabled bool
 
 // MoveTitle preserves hidden entries while changing the ordering of visible titles.
 func (s *Service) MoveTitle(ctx context.Context, viewer *core.User, expected core.RatingKey, from, to int) error {
-	if viewer == nil || viewer.ID <= 0 || from < 0 || to < 0 {
+	if from < 0 || to < 0 {
+		return ErrForbidden
+	}
+	return s.moveTitle(ctx, viewer, expected, func([]string) (int, int) { return from, to })
+}
+
+func (s *Service) moveTitle(ctx context.Context, viewer *core.User, expected core.RatingKey, resolve func([]string) (int, int)) error {
+	if viewer == nil || viewer.ID <= 0 {
 		return ErrForbidden
 	}
 	active, err := s.o.Active(ctx, viewer.ID)
@@ -609,14 +671,15 @@ func (s *Service) MoveTitle(ctx context.Context, viewer *core.User, expected cor
 			positions = append(positions, i)
 		}
 	}
-	if from >= len(positions) || to >= len(positions) {
-		return core.ErrNotFound
-	}
-	ordered := append([]string(nil), before...)
 	visible := make([]string, len(positions))
 	for i, p := range positions {
 		visible[i] = before[p]
 	}
+	from, to := resolve(visible)
+	if from < 0 || to < 0 || from >= len(positions) || to >= len(positions) {
+		return core.ErrNotFound
+	}
+	ordered := append([]string(nil), before...)
 	item := visible[from]
 	visible = append(visible[:from], visible[from+1:]...)
 	visible = append(visible, "")
@@ -655,7 +718,7 @@ func (s *Service) MoveTitle(ctx context.Context, viewer *core.User, expected cor
 			return err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO favorites_mirror(viewer_id,disabled,updated_at) VALUES(?,0,?) ON CONFLICT(viewer_id) DO UPDATE SET updated_at=CASE WHEN excluded.updated_at>favorites_mirror.updated_at THEN excluded.updated_at ELSE favorites_mirror.updated_at+1 END`, viewer.ID, s.o.Now().UnixNano()); err != nil {
+	if err = advanceRevision(ctx, tx, viewer.ID, KindTitle, s.o.Now()); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

@@ -24,6 +24,17 @@ type momentHistory struct {
 	last      map[string]time.Time
 	next      int
 	lastBreak time.Time
+	limits    repeatLimits[string]
+}
+
+// Clip IDs are nonempty. The empty key reserves the time of a break itself.
+func (h *momentHistory) breakAllowed(at time.Time, spacing time.Duration) bool {
+	return h.limits.allows("", at) && (h.lastBreak.IsZero() || at.Sub(h.lastBreak) >= spacing)
+}
+
+func (h *momentHistory) recordBreak(at time.Time, spacing time.Duration) {
+	h.lastBreak = at
+	h.limits.record("", at, spacing)
 }
 
 func (s *Service) ensureChannelReels(ctx context.Context, c Channel) {
@@ -129,15 +140,18 @@ func (c Channel) reelItems(at time.Time, budget time.Duration) []Item {
 				continue
 			}
 			start := at.Add(played)
-			if last, ok := c.momentHistory.last[clip.ID]; ok && c.reel.Repeat > 0 && start.Sub(last) < c.reel.Repeat {
+			h := c.momentHistory
+			last, playedBefore := h.last[clip.ID]
+			if !h.limits.allows(clip.ID, start) || (playedBefore && c.reel.Repeat > 0 && start.Sub(last) < c.reel.Repeat) {
 				continue
 			}
 			if budget > 0 && played+clip.Duration > budget {
 				continue
 			}
 			out = append(out, Item{Slate: "reel", Title: clip.Name, DurationMS: clip.Duration.Milliseconds(), ReelID: c.reel.ID, ReelClipID: clip.ID})
-			c.momentHistory.last[clip.ID] = start
-			c.momentHistory.next = (index + 1) % len(pool)
+			h.last[clip.ID] = start
+			h.limits.record(clip.ID, start, c.reel.Repeat)
+			h.next = (index + 1) % len(pool)
 			played += clip.Duration
 			found = true
 			break

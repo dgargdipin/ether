@@ -222,6 +222,9 @@ func (h *host) HTTPHash(ctx context.Context, req HashRequest) (HashResult, error
 		}
 		return e.HashResult, nil
 	}
+	if err := h.requireToolNetwork(ctx); err != nil {
+		return HashResult{}, err
+	}
 	m := h.m
 	m.remoteHashMu.Lock()
 	defer m.remoteHashMu.Unlock()
@@ -256,10 +259,15 @@ func (h *host) HTTPHash(ctx context.Context, req HashRequest) (HashResult, error
 	if len(req.Headers) > 0 {
 		workerReq.Headers = maps.Clone(req.Headers)
 	}
-	workCtx, cancel := context.WithTimeout(context.Background(), 12*time.Hour)
+	parent, done, admitted := m.deps.Background.Enter(context.Background())
+	if !admitted {
+		return HashResult{}, context.Canceled
+	}
+	workCtx, cancel := context.WithTimeout(parent, 12*time.Hour)
 	w := &remoteHashWork{key: key, cancel: cancel, done: make(chan struct{})}
 	m.remoteHashes[h.plugin] = w
 	go func() {
+		defer done()
 		defer cancel()
 		select {
 		case folderHashSlots <- struct{}{}:

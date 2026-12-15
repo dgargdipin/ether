@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/contactinfo"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -30,15 +32,19 @@ import (
 	"github.com/braedonsaunders/ether/internal/trakt"
 	"github.com/braedonsaunders/ether/internal/transcode"
 	"github.com/braedonsaunders/ether/internal/usenet"
+	"golang.org/x/sync/semaphore"
 )
 
 func (a *App) buildAdmin() http.Handler {
+	a.adminRolesOnce.Do(func() { a.adminRoles = admins.NewStore(a.db) })
 	local, _ := identity.NewLocal(a.db)
 	grants, _ := identity.NewGrants(a.db, a.users, 30*24*time.Hour, nil, a.cfg)
 	limiter, _ := identity.NewLoginLimiter(a.db, 15*time.Minute, 30, 8, nil)
 	pollLimiter, _ := identity.NewPollLimiter(a.db, time.Minute, 120, 60, nil)
 	quick, _ := identity.NewQuickConnect(a.db, 10*time.Minute, 30*24*time.Hour, nil)
 	invites, _ := identity.NewInvite(a.db, 24*time.Hour, 30*24*time.Hour, nil)
+	a.wireSignInProviders(local, grants)
+	quick.SetViewerRecheck(grants.RecheckSignIn)
 	a.wireIdentityLocal(local)
 	a.wireIdentityGrants(grants)
 	a.wireIdentityLimiter(limiter, "login")
@@ -46,19 +52,41 @@ func (a *App) buildAdmin() http.Handler {
 	a.wireIdentityQuickConnect(quick)
 	a.wireIdentityInvite(invites)
 	deps := admin.Deps{
+		SignInPlugins:    a.signInPluginChoices,
+		SQLiteHealth:     a.sqliteHealth,
 		EventBus:         a.eventBus,
+		AuditLog:         a.auditLog(),
+		Problems:         a.problemsHandler(),
+		Admins:           a.adminRoles,
+		HasSeasons:       a.hasSeasons,
+		Season:           a.seasonFor,
+		SeasonPrefs:      a.seasonPrefs,
+		SaveSeasonPrefs:  a.saveSeasonPrefs,
 		Flows:            a.flowsAdminDeps(),
 		FavoritesMirror:  a.favorites,
+		ViewerReports:    viewerReports{a},
 		NotInterested:    notInterestedPortal{a},
+		ViewerContacts:   contactinfo.Store{DB: a.db},
 		ViewerAlerts:     &notify.ViewerAlerts{DB: a.db, Active: a.users.ActiveUser},
 		ActiveViewer:     a.users.ActiveUser,
 		AppAddress:       a.frontends.appAddress,
 		ConsoleListener:  a.consoleListenerStatus,
 		ViewerPortalURL:  a.frontends.viewerPortalURL,
 		StremioPortalURL: a.frontends.viewerPortalSecureURL,
-		CreateDLNAGuest:  a.createDLNAGuest,
-		Invites:          invites,
-		Lifecycle:        a.users,
+		WatchTogether:    a.frontends.watchTogether,
+		MyKids:           myKidsPortal{a},
+		ProfileDetails:   a.users,
+		IsKidProfile:     func(id int64) bool { return a.safety != nil && a.safety.Get(id).KidProfile },
+		ParentGroupKids: func(ctx context.Context) (map[string][]int64, error) {
+			if a.safety == nil {
+				return nil, nil
+			}
+			return a.safety.ParentGroupKids(ctx)
+		},
+		ClearProfileHistory: a.clearProfileHistory,
+		CreateDLNAGuest:     a.createDLNAGuest,
+		Invites:             invites,
+		Lifecycle:           a.users,
 		LocalOwnerConfigured: func(ctx context.Context) bool {
 			owner, err := a.users.Owner(ctx)
 			if err != nil {
@@ -77,6 +105,7 @@ func (a *App) buildAdmin() http.Handler {
 		},
 		AuthenticatePlex: a.users.Authenticate, LinkPlex: a.users.LinkPlex, LocalIdentity: local, IdentityGrants: grants, IdentityLimiter: limiter, OwnerCredentialChanged: a.syncOwnerRecovery, PollLimiter: pollLimiter, QuickConnect: quick, RefreshViewers: a.users.RefreshViewers, OwnerConfigured: func(ctx context.Context) bool { _, err := a.users.Owner(ctx); return err == nil },
 		Config:           a.cfg,
+		OwnerAPIReady:    a.ownerAPIUnderstood,
 		Frontends:        a.frontends.control,
 		FrontendAPIKeys:  a.mustAPIKeyStore(),
 		Vela:             a.velaManager(),
@@ -88,6 +117,7 @@ func (a *App) buildAdmin() http.Handler {
 		Logger:           a.log.With("component", "admin"),
 		Logs:             a.logs,
 		Support:          a.support,
+		RecordedProblem:  a.recordedProblem,
 		LogDir:           filepath.Join(a.opts.DataDir, "logs"),
 		Version:          a.opts.Version,
 		PlexAuth:         &plexAuth{app: a, pins: map[string]*plextv.PIN{}},
@@ -198,9 +228,10 @@ func (a *App) buildAdmin() http.Handler {
 		TestSkipDB: func(ctx context.Context, apiKey string) error {
 			return markers.ProbeSkipDB(ctx, "", apiKey)
 		},
+		LLMHealth: &a.llmHealth,
 		TestLLM: func(ctx context.Context, c config.LLM) error {
 			c.Enabled = true // test the settings before the owner switches them on
-			_, err := llm.NewClient(llm.ClientOptions{Config: c, Logger: a.log.With("component", "llm")}).Chat(ctx,
+			_, err := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: c, Logger: a.log.With("component", "llm")}).Chat(ctx,
 				[]llm.Message{{Role: "user", Content: "Reply with the word ok."}}, false)
 			return err
 		},
@@ -238,10 +269,14 @@ func (a *App) buildAdmin() http.Handler {
 				a.log.Warn("catalog: queue browse re-tier", "err", err)
 			}
 		},
-		RemoteStatus: func(context.Context) any { return a.registrar.Status() },
-		SystemLoad:   func(context.Context) any { return a.load.Snapshot() },
+		CheckPlexRemote: func(ctx context.Context) (any, error) { return a.checkRemoteAccess(ctx) },
+		RemoteStatus:    func(ctx context.Context) any { return a.remoteStatus(ctx) },
+		SystemLoad:      func(context.Context) any { return a.load.Snapshot() },
 		RetestHardware: func() {
 			a.transcoder.RetestHardware()
+			if a.deployment != nil && a.deployment.encoder != nil {
+				a.deployment.encoder.RetestHardware()
+			}
 		},
 		HWAccelStatus: func(context.Context) any {
 			if a.transcoder == nil {
@@ -253,6 +288,12 @@ func (a *App) buildAdmin() http.Handler {
 				hw["vendor"] = vendor
 			}
 			cap := a.transcoder.Capability()
+			if cap.Reason != "" {
+				hw["reason"] = cap.Reason
+			}
+			if cap.Testing {
+				hw["testing"] = true
+			}
 			if cap.Notice != "" {
 				hw["notice"] = cap.Notice
 				hw["noticeInformational"] = cap.NoticeInformational
@@ -313,6 +354,7 @@ func (a *App) buildAdmin() http.Handler {
 			return a.pluginsRT.catalogImports
 		}(),
 		CatalogHelper:      a.collections,
+		CatalogTags:        a.catalog,
 		TitleManagement:    a,
 		MetadataSources:    a.metadataSources,
 		PluginTitleDetail:  a.pluginTitleDetail,
@@ -351,12 +393,21 @@ func (a *App) buildAdmin() http.Handler {
 			}
 			return libraryScopeFilter(lib, req), nil
 		},
-		Images:                a.images,
+		Images: a.images,
+		CatalogPoster: func(ctx context.Context, key core.RatingKey, width int) ([]byte, string, error) {
+			title, err := a.catalog.StoredTitle(ctx, key)
+			if err != nil || title == nil || title.PosterPath == "" || key.IsPluginKey() ||
+				(title.Type != core.TypeMovie && title.Type != core.TypeShow) {
+				return nil, "", core.ErrNotFound
+			}
+			return a.images.GetCatalogPoster(ctx, title, title.PosterPath, title.Language, width)
+		},
 		TitlePosters:          a.titlePosters(),
 		OwnerArtwork:          a.artwork,
 		PlexWatch:             a.plexWatchAPI(),
 		Trakt:                 a.traktAPI(),
 		PlexServers:           a.plexServersAPI(),
+		MediaServers:          a.mediaServers,
 		SharePlexViewer:       a.sharePlexViewer,
 		SharePlexViewerNoSync: a.sharePlexViewerNoSync,
 		SyncPlexFriends:       a.syncPlexFriends,
@@ -419,6 +470,9 @@ func (a *App) buildAdmin() http.Handler {
 	cfg := a.cfg.Read()
 	deps.SetupCode = admin.NewSetupCode(a.opts.DataDir, a.log,
 		a.proxyAuth == nil && !cfg.SetupComplete && !cfg.Plex.Claimed && !deps.OwnerConfigured(context.Background()))
+	if a.streamRT != nil {
+		deps.ConsoleStream = a.streamRT.hub
+	}
 	h := admin.NewHandler(deps)
 	a.adminRoutes = h
 	if a.streamRT != nil {
@@ -430,7 +484,9 @@ func (a *App) buildAdmin() http.Handler {
 		}
 	}
 	a.startCatalogStatus()
-	console := catalogueDeadline("console", sourceOwnerContext(h))
+	// A preview can wait for a fresh personalization model. Reserve the
+	// client catalogue slots for interactive pages even while previews run.
+	console := catalogueDeadline("console", sourceOwnerContext(h), semaphore.NewWeighted(1))
 	if a.proxyAuth != nil {
 		return console
 	}
@@ -979,5 +1035,6 @@ func toAdminTestReport(rep newznab.TestReport) admin.IndexerTestReport {
 		UserAgent:   rep.UserAgent,
 		RequestType: rep.RequestType,
 		Route:       rep.Route,
+		Note:        rep.Note,
 	}
 }

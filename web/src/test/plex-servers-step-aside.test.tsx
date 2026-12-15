@@ -91,7 +91,7 @@ describe("PlexServers step-aside toggle", () => {
     expect(toggle.checked).toBe(false);
     expect(
       screen.getByText(
-        "Hide movies, complete shows, and episodes this server already has from Plex apps.",
+        "Hide movies this server already has from Plex apps. A show stays in Ether until this server has every aired episode.",
       ),
     ).toBeTruthy();
 

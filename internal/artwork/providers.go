@@ -57,6 +57,7 @@ func (im *Images) GetPoster(ctx context.Context, t *core.Title, fallback string,
 			if err == nil {
 				// Content identity keeps local variants valid across a 304 and
 				// replaces them immediately when the upstream poster changes.
+				w = im.Bucket(w)
 				key := "provider-resize-v2/" + hex.EncodeToString(original.digest[:]) + "/" + strconv.Itoa(clampWidth(w))
 				load := func(context.Context) ([]byte, string, error) {
 					data, err := ResizePoster(original.Data, w)
@@ -76,10 +77,7 @@ func (im *Images) GetPoster(ctx context.Context, t *core.Title, fallback string,
 			}
 		}
 	}
-	if strings.HasPrefix(fallback, "http://") || strings.HasPrefix(fallback, "https://") {
-		return im.GetUntrustedURL(ctx, fallback)
-	}
-	return im.Get(ctx, fallback, w)
+	return im.GetCatalogPoster(ctx, t, fallback, "", w)
 }
 
 func providerURL(p config.Posters, t *core.Title) (string, bool) {

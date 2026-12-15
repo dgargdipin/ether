@@ -34,7 +34,7 @@ func TestBlockedArtworkIsLoggedOnceAndNotNegativeCached(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		w.Header().Set("Content-Type", "image/svg+xml")
-		_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`))
+		_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="blue"/></svg>`))
 	}))
 	defer srv.Close()
 
@@ -69,8 +69,8 @@ func TestBlockedArtworkIsLoggedOnceAndNotNegativeCached(t *testing.T) {
 	}
 
 	trusted := safefetch.WithTrustedOriginFor(context.Background(), srv.URL, first)
-	if _, _, err := images.GetUntrustedURL(trusted, first); err != nil {
-		t.Fatalf("same URL remained negatively cached after becoming trusted: %v", err)
+	if data, ct, err := images.GetUntrustedURL(trusted, first); err != nil || ct != "image/png" || sniff(data) != ct {
+		t.Fatalf("trusted SVG logo: content type %q, error %v; want PNG", ct, err)
 	}
 	if requests.Load() != 1 {
 		t.Fatalf("trusted artwork requests = %d, want 1", requests.Load())

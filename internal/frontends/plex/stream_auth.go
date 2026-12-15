@@ -146,7 +146,7 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 		return false
 	}
 	e, ok := s.transcodes.get(cap.sessionID)
-	if !ok || e.localOnly || !e.started || e.userID != cap.userID || e.clientID != cap.clientID {
+	if !ok || e.localOnly || !e.started || e.userID != cap.userID || e.clientID != cap.clientID || e.key != cap.key {
 		return false
 	}
 	u := s.activeViewer(r.Context(), cap.userID)

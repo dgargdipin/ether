@@ -88,7 +88,7 @@ func (s *Service) RestoreBuiltin(ctx context.Context, mt core.MediaType) (core.L
 	if err := tx.Commit(); err != nil {
 		return core.Library{}, err
 	}
-	s.gen.Add(1)
+	s.changed()
 	return lib, nil
 }
 

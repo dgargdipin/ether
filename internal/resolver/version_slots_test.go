@@ -15,9 +15,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// A configured menu is a settings contract, not a projection of discovery.
-// Verify cold/warm/expired caches, optional modes and admission of an explicit
-// logical choice, including its unavailable-source fallback.
+// Verify configured slots before discovery, the filled menu after discovery,
+// and admission of an explicit choice including its unavailable-source fallback.
 func TestConfiguredVersionSlots(t *testing.T) {
 	for _, mode := range []string{"default", "higher", "resolution", "source", "both"} {
 		t.Run(mode, func(t *testing.T) {
@@ -44,8 +43,8 @@ func TestConfiguredVersionSlots(t *testing.T) {
 			}
 			want := 3
 			if mode == "higher" {
-				// Auto plus the configured alternatives and four offered tiers.
-				want = 7
+				// Auto plus the configured alternatives and three offered tiers.
+				want = 6
 			} else if mode != "default" {
 				want = core.MaxVariants
 			}
@@ -59,8 +58,13 @@ func TestConfiguredVersionSlots(t *testing.T) {
 			primeSearchCache(t, svc, req.Client)
 			searches := idx.searches.Load()
 			warm, err := svc.VersionSlots(ctx, req, core.MaxVariants, true)
-			if err != nil || !reflect.DeepEqual(ids(warm), before) {
-				t.Fatalf("cache changed slots: %v", err)
+			if err != nil || len(warm) == 0 || warm[0].ID != before[0] {
+				t.Fatalf("completed menu lost Auto: %v", err)
+			}
+			for _, v := range warm[1:] {
+				if v.Release.ID == "" || strings.HasPrefix(v.Release.ID, core.VersionSelectorPrefix) {
+					t.Fatalf("unexpected slot in completed menu: %+v", v)
+				}
 			}
 			if idx.searches.Load() != searches {
 				t.Fatal("labels searched")
@@ -80,7 +84,7 @@ func TestConfiguredVersionSlots(t *testing.T) {
 			// acquire labels only through the bounded background snapshot.
 			local := core.WithLocalResponse(ctx)
 			immediate, e := svc.VersionSlots(local, req, core.MaxVariants, true)
-			if e != nil || !reflect.DeepEqual(ids(immediate), before) {
+			if e != nil || !reflect.DeepEqual(ids(immediate), ids(warm)) {
 				t.Fatalf("local slots: %v", e)
 			}
 			svc.bgWG.Wait()
@@ -100,20 +104,8 @@ func TestConfiguredVersionSlots(t *testing.T) {
 				}
 				break
 			}
-			for _, v := range warm[1:] {
-				if v.Release.ID != v.ID {
-					continue
-				}
-				selected := req
-				selected.Prefer = v.ID
-				result, e := svc.Resolve(ctx, selected)
-				if e != nil || result == nil || result.VersionSelector != "" {
-					t.Fatalf("unavailable configured slot: %v", e)
-				}
-				break
-			}
-			// This configured but absent source remains visible and safely falls
-			// back to normal ranking. It must not gain a false selector receipt.
+			// An older client can still submit an absent selector, which safely
+			// falls back to normal ranking without a selector receipt.
 			missing := versionSlot{Kind: "tier", Height: 480, Source: "remux"}.id()
 			selected := req
 			selected.Prefer = missing
@@ -128,10 +120,10 @@ func TestConfiguredVersionSlots(t *testing.T) {
 		cfg.Quality.Rules = nil
 		cfg.Resolver.AlternativesPerResolution = true
 		cfg.Resolver.OfferHigherVersions = true
-		idx := &fakeIndexer{releases: []core.Release{rel("high", "The.Signal.1999.2160p.WEB-DL.HEVC.DDP5.1-GRP", 20000), rel("hd", "The.Signal.1999.1080p.WEB-DL.H.264.DDP5.1-GRP", 8000)}}
+		idx := &fakeIndexer{releases: []core.Release{rel("high", "The.Signal.1999.2160p.WEB-DL.HEVC.DDP5.1-GRP", 20000)}}
 		svc := New(idx, fakeHealth{}, nil, cfg, Options{})
 		defer svc.Close()
-		req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+		req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps(), PreferredOnly: true}
 		slots, err := svc.VersionSlots(context.Background(), req, core.MaxVariants, false)
 		if err != nil {
 			t.Fatal(err)
@@ -231,6 +223,13 @@ func TestColdVersionSlotsPlaceholderHasNoPresumedAudioLanguage(t *testing.T) {
 		if !slot.Info.Estimated {
 			t.Fatalf("slot %d not estimated: %+v", i, slot.Info)
 		}
+		if !slot.Auto {
+			if !core.IsExplicitVersionSlotSelector(slot.ID) || slot.Release.ID != slot.ID ||
+				slot.Info.BitrateKbps != 0 || slot.Info.Container != "" || len(slot.Info.Streams) != 0 {
+				t.Fatalf("slot %d should keep its selector without claiming file facts: %+v", i, slot)
+			}
+			continue
+		}
 		var audio *core.StreamInfo
 		for j := range slot.Info.Streams {
 			if slot.Info.Streams[j].Type == "audio" {
@@ -317,8 +316,8 @@ func TestVersionSlotsExplicitNonAutoPlayStaysInOwnSlot(t *testing.T) {
 		t.Fatalf("cold 4K slot = %q, want rel-4k-b", cold4K)
 	}
 
-	// When remembered choice (≥5% watch) promotes rel-4k-b into Auto, 4K slot
-	// must NOT be refilled with unprobed rel-4k-a (dedupe folds the duplicate).
+	// Remembering the 4K pick leaves Auto within the 1080p profile.
+	// The active 4K slot still represents the release the viewer picked.
 	if err := svc.RecordViewerChoice(ctx, user.ID, req.Title, slot4K, rels[2], nil); err != nil {
 		t.Fatal(err)
 	}
@@ -326,13 +325,14 @@ func TestVersionSlotsExplicitNonAutoPlayStaysInOwnSlot(t *testing.T) {
 	if err != nil || len(remSlots) == 0 {
 		t.Fatalf("remembered VersionSlots = %d, %v", len(remSlots), err)
 	}
-	if !remSlots[0].Remembered || remSlots[0].Release.ID != "rel-4k-b" {
-		t.Fatalf("Auto after remembered choice = %+v, want Remembered rel-4k-b", remSlots[0])
+	if remSlots[0].Remembered || remSlots[0].Release.ID != "rel-1080" {
+		t.Fatalf("Auto after remembered choice = %q (remembered=%v), want rel-1080", remSlots[0].Release.ID, remSlots[0].Remembered)
 	}
-	for _, s := range remSlots[1:] {
-		if s.ID == slot4K || s.Release.ID == "rel-4k-a" {
-			t.Fatalf("remembered 4K slot was refilled instead of folded: %+v", s)
-		}
+	if i := slices.IndexFunc(remSlots, func(v core.ReleaseVariant) bool { return v.ID == slot4K }); i < 0 || remSlots[i].Release.ID != "rel-4k-b" {
+		t.Fatal("4K slot should still represent the selected release")
+	}
+	if res, err := svc.Resolve(ctx, req); err != nil || res == nil || res.Release.ID != "rel-1080" {
+		t.Fatalf("Resolve(Auto) after remembered 4K = %+v, %v; want rel-1080", res, err)
 	}
 }
 
@@ -343,12 +343,20 @@ func TestColdDetailSlotsReadProbeFromCachedSearch(t *testing.T) {
 	title := matrixTitle()
 	req := core.ResolveRequest{Title: title, Client: appleTVCaps()}
 	primeSearchCache(t, svc, req.Client)
+	if _, err := svc.VersionSlots(ctx, req, core.MaxVariants, true); err != nil {
+		t.Fatal(err)
+	}
 	svc.SetProbedMedia(func(core.Release) (core.MediaInfo, bool) {
 		return core.MediaInfo{Streams: []core.StreamInfo{
 			{Index: 0, Type: "video", Codec: "h264"},
 			{Index: 4, Type: "subtitle", Codec: "ass"},
 		}}, true
 	})
+	list, err := svc.VersionSlots(ctx, req, core.MaxVariants, false)
+	if err != nil || len(list) == 0 || list[0].Info.Estimated {
+		t.Fatalf("list did not refresh the cached menu with the available probe: %v", err)
+	}
+	svc.InvalidateDetailVariants()
 	cached, err := svc.VersionSlots(core.WithColdDetail(core.WithLocalResponse(ctx), title.Key), req, core.MaxVariants, true)
 	if err != nil || len(cached) == 0 || cached[0].Info.Estimated || len(cached[0].Info.Streams) != 2 {
 		t.Fatalf("first detail did not use the cached probe: %v", err)
@@ -422,7 +430,11 @@ func TestSearchRefreshInvalidatesOnlyMatchingDetailSlots(t *testing.T) {
 	if svc.detailVariants[key] != nil {
 		t.Fatal("stale detail labels survived a search refresh")
 	}
-	got, err := svc.detailVariantRead(otherReq, core.MaxVariants, true)
+	otherKey, err := svc.detailVariantKey(otherReq, core.MaxVariants, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := svc.detailVariantRead(otherReq, core.MaxVariants, otherKey, svc.detailSearchExpiry(otherReq))
 	if err != nil || len(got) != 1 || got[0].Release.ID != versions[0].Release.ID {
 		t.Fatalf("refresh evicted an unrelated detail snapshot: %+v, %v", got, err)
 	}
@@ -490,6 +502,36 @@ func TestPickedTierSlotFailsOverWithinTierAndStepsDownNeverUp(t *testing.T) {
 		rel("hd4", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GOOD2", 7500),
 		rel("sd1", "The.Signal.1999.720p.BluRay.x264-SD1", 4000),
 	}
+
+	t.Run("cold remux pick preserves its source and height on every frontend", func(t *testing.T) {
+		cfg := newCfg()
+		cfg.Quality.Default, cfg.Quality.DefaultAway = "1080p", "1080p"
+		cfg.Resolver.OfferHigherVersions = true
+		cfg.Resolver.AlternativesPerSource = true
+		remux := rel("remux", "The.Signal.1999.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-GRP", 13000)
+		releases := append(slices.Clone(rels[1:]), remux, rel("uhd1", "The.Signal.1999.2160p.WEB-DL.HEVC.DDP5.1-GRP", 20000))
+		svc := New(&fakeIndexer{releases: releases}, fakeHealth{unhealthy: map[string]bool{"remux": true}}, nil, cfg, Options{})
+		defer svc.Close()
+		for _, protocol := range []string{"plex", "jellyfin", "emby", "vela"} {
+			t.Run(protocol, func(t *testing.T) {
+				caps := appleTVCaps()
+				caps.Protocol = core.Protocol(protocol)
+				req := core.ResolveRequest{Title: matrixTitle(), Client: caps}
+				if auto, err := svc.Resolve(ctx, req); err != nil || auto == nil || auto.Release.Info.Height != 1080 {
+					t.Fatalf("Auto = %+v, %v; want 1080p", auto, err)
+				}
+				req.Prefer = versionSlot{Kind: "tier", Height: 2160, Source: "web"}.id()
+				req.PreferredOnly = true
+				if higher, err := svc.Resolve(ctx, req); err != nil || higher == nil || higher.Release.ID != "uhd1" {
+					t.Fatalf("explicit 4K = %+v, %v; want uhd1", higher, err)
+				}
+				req.Prefer = versionSlot{Kind: "tier", Height: 1080, Source: "remux"}.id()
+				if wrong, err := svc.Resolve(ctx, req); wrong != nil || !errors.Is(err, core.ErrNotAvailable) {
+					t.Fatalf("unavailable Remux = %+v, %v; want ErrNotAvailable", wrong, err)
+				}
+			})
+		}
+	})
 
 	t.Run("same-tier failover skips dead copies and keeps slot receipt", func(t *testing.T) {
 		svc := New(&fakeIndexer{releases: rels}, fakeHealth{unhealthy: map[string]bool{"hd1": true, "hd2": true}}, nil, newCfg(), Options{})
@@ -648,6 +690,14 @@ func TestVersionSlotHonorsIssuedReleaseAfterRerank(t *testing.T) {
 			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps(), Prefer: versionSlot{Kind: "tier", Height: 1080}.id()}
 			offer := core.ReleaseVariant{Release: shown, Label: "1080p Dolby Vision Remux"}
 			ctx := core.WithVersionVariantOffer(t.Context(), req.Prefer, offer, "ja")
+			if tc.want != shown.ID {
+				// An exact retry may use only the listed tier, even when
+				// the surface originally issued a concrete release handle.
+				req.Prefer, req.PreferredOnly, req.Exclude = core.VersionCopySelector, true, []string{shown.ID}
+				ctx = core.WithPlaybackVersionOffer(t.Context(), req.Prefer, core.VersionOffer{
+					Release: shown, Label: offer.Label, AudioLanguage: "ja", SameTier: true,
+				})
+			}
 			result, err := svc.Resolve(ctx, req)
 			if tc.want == "" {
 				var unavailable *core.PickedVersionError
@@ -771,5 +821,88 @@ func TestVersionSlotsColdPlayedReleaseStaysFilled(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("menu lost the played release: %+v", slots)
+	}
+}
+
+func TestVersionCopyRetryUsesOriginalLanguageForUntaggedRelease(t *testing.T) {
+	cfg := testCfg()
+	cfg.Quality.Rules = nil
+	cfg.Quality.Default, cfg.Quality.DefaultAway = "4K", "4K"
+	shown := rel("missing", "The.Signal.1999.2160p.BDRemux.HDR10.HEVC.TrueHD-GRP", 42000)
+	backup := rel("backup", "The.Signal.1999.2160p.WEB-DL.HDR10.HEVC.DDP-PEER", 17000)
+	idx := &fakeIndexer{releases: []core.Release{
+		shown,
+		rel("lower", "The.Signal.1999.1080p.BDRemux.HDR10.HEVC.Eng-GRP", 27000),
+		rel("wrong-hdr", "The.Signal.1999.2160p.BDRemux.DV.HEVC.Eng-GRP", 41000),
+		rel("wrong-language", "The.Signal.1999.2160p.BDRemux.HDR10.HEVC.French-GRP", 40000),
+		backup,
+	}}
+	svc := New(idx, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+	title := matrixTitle()
+	title.Language = "en"
+	req := core.ResolveRequest{Title: title, Client: appleTVCaps(), Prefer: core.VersionCopySelector,
+		PreferredOnly: true, Exclude: []string{shown.ID}}
+	ctx := core.WithPlaybackVersionOffer(t.Context(), req.Prefer, core.VersionOffer{
+		Release: shown, SameTier: true, AudioLanguage: "en",
+	})
+	result, err := svc.Resolve(ctx, req)
+	if err != nil || result == nil || result.Release.ID != backup.ID || !result.MatchesVersion(req.Prefer) {
+		t.Fatalf("copy retry = %+v, %v, want %s in the original version", result, err, backup.ID)
+	}
+}
+
+func TestCachedVersionSlotRefreshesUnknownAudio(t *testing.T) {
+	idx := &fakeIndexer{}
+	svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	title := matrixTitle()
+	title.Language = ""
+	req := core.ResolveRequest{Title: title, Client: appleTVCaps()}
+	old := core.ReleaseVariant{
+		ID: versionSlot{Kind: "auto"}.id(), Auto: true,
+		Release: core.Release{ID: "old", Name: "Example.2025.1080p.WEB-DL.FRENCH.AAC"},
+		Info: core.MediaInfo{Estimated: true, Streams: []core.StreamInfo{
+			{Index: 1, Type: "audio", Codec: "aac", Language: "und", Default: true},
+		}},
+	}
+	svc.cacheDetailVariants(req, core.MaxVariants, true, []core.ReleaseVariant{old})
+
+	got, err := svc.VersionSlots(core.WithLocalResponse(t.Context()), req, core.MaxVariants, true)
+	if err != nil || len(got) != 1 || !got[0].Info.Estimated {
+		t.Fatalf("cached versions = %+v, %v", got, err)
+	}
+	if audio := got[0].Info.Streams[0]; audio.Language != "fr" || audio.Codec != "aac" || !audio.Default {
+		t.Fatalf("refreshed track = %+v", audio)
+	}
+	if old.Info.Streams[0].Language != "und" || idx.searches.Load() != 0 {
+		t.Fatal("serving an estimate mutated the cache input or searched for a release")
+	}
+}
+
+func TestDetailAutoKeepsAnOfferedCopyUntilReplacementIsPlayable(t *testing.T) {
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	req := core.ResolveRequest{Title: matrixTitle()}
+	played := core.Release{ID: "played", Name: "Played.1080p.WEB-DL"}
+	later := core.Release{ID: "later", Name: "Later.2160p.WEB-DL"}
+	probed := core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}
+	previous := []core.ReleaseVariant{{Auto: true, Release: played, Info: probed}}
+	svc.cacheDetailVariants(req, core.MaxVariants, false, previous)
+	candidate := core.ReleaseVariant{Auto: true, Release: later, Availability: core.VersionCached, Info: core.MediaInfo{Estimated: true}}
+	if got := svc.cacheDetailVariants(req, core.MaxVariants, false, []core.ReleaseVariant{candidate}); got[0].Release.ID != played.ID {
+		t.Fatalf("an estimated replacement displaced %s: %s", played.ID, got[0].Release.ID)
+	}
+	candidate.Info = probed
+	if got := svc.cacheDetailVariants(req, core.MaxVariants, false, []core.ReleaseVariant{candidate}); got[0].Release.ID != later.ID {
+		t.Fatalf("a playable replacement was hidden behind %s", got[0].Release.ID)
+	}
+	req.PlayedRelease, req.PlayedReleaseRecord = played.ID, &played
+	req.ResumePlayback = true
+	resumeMenu := []core.ReleaseVariant{candidate}
+	svc.presentResumeAuto(req, resumeMenu)
+	if resumeMenu[0].Release.ID != played.ID || resumeMenu[0].AutoSelectionReason != core.AutoResumeSource {
+		t.Fatalf("an in-progress viewer was shown a different release: %+v", resumeMenu[0])
+
 	}
 }

@@ -42,6 +42,81 @@ func (m *memTrickplay) Close() error {
 	return nil
 }
 
+type pendingSheetTrickplay struct {
+	memTrickplay
+	jpeg       []byte
+	reads      int
+	emptyFirst bool
+}
+
+func (p *pendingSheetTrickplay) TrickplayEnabled() bool                                 { return true }
+func (p *pendingSheetTrickplay) RequestTrickplay(context.Context, core.TrickplaySource) {}
+func (p *pendingSheetTrickplay) TrickplayState(string, time.Duration) (core.TrickplayState, bool) {
+	return core.TrickplayState{SampleJPEG: p.jpeg}, true
+}
+
+func (p *pendingSheetTrickplay) TrickplaySheetSnapshot(_ string, _ time.Duration, _, count int) (core.TrickplaySheetSnapshot, bool) {
+	p.reads++
+	if p.reads == 1 {
+		return core.TrickplaySheetSnapshot{State: core.TrickplayState{Generating: !p.emptyFirst}}, false
+	}
+	cells := make([][]byte, count)
+	for index := range cells {
+		cells[index] = p.jpeg
+	}
+	return core.TrickplaySheetSnapshot{State: core.TrickplayState{SampleJPEG: p.jpeg}, Cells: cells, Drawn: true}, true
+}
+
+func TestFindroidColdSheetRespondsWithRequestedTile(t *testing.T) {
+	key := core.RatingKey(5)
+	viewer := &core.Viewer{ID: 7}
+	device := core.Device{ID: "phone", Client: "Findroid"}
+	provider := &pendingSheetTrickplay{jpeg: tinyJPEG(t)}
+	play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "avc-dts"}}, Info: core.MediaInfo{
+		Duration: time.Hour, Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}, {Type: "audio", Codec: "dts"}},
+	}}
+	b := &Broker{
+		deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: provider,
+			Playback:     &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}},
+			ActiveViewer: func(context.Context, int64) (*core.Viewer, error) { return viewer, nil },
+			Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+				return &core.Title{Key: key}, nil
+			}, Now: time.Now,
+		},
+		sessions: map[string]*brokerSession{"s": {
+			public: frontend.Session{ID: "s", ViewerID: viewer.ID, Item: key, Protocol: "jellyfin", Device: device}, playID: play.ID,
+		}},
+	}
+	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "jellyfin"}
+	for _, tc := range []struct {
+		name       string
+		emptyFirst bool
+		requests   int
+	}{
+		{name: "wait for the first attempt", requests: 1},
+		{name: "retry a completed empty attempt", emptyFirst: true, requests: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider.emptyFirst, provider.reads, provider.ensured = tc.emptyFirst, 0, nil
+			body, err := b.TrickplaySheet(t.Context(), access, key, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := jpeg.Decode(bytes.NewReader(body)); err != nil {
+				t.Fatal(err)
+			}
+			if len(provider.ensured) != tc.requests {
+				t.Fatalf("requested %d windows, want %d", len(provider.ensured), tc.requests)
+			}
+			for _, src := range provider.ensured {
+				if *src.Request != (core.TrickplayRequest{Start: 2000 * time.Second, Slots: 100, EarlyFrame: true}) {
+					t.Fatalf("thumbnail generation should request only the requested far sheet: %+v", src.Request)
+				}
+			}
+		})
+	}
+}
+
 func tinyJPEG(t *testing.T) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, 8, 4))

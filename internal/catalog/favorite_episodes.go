@@ -2,31 +2,20 @@ package catalog
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/store"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// favoritesTitleJoin is the favourite-episode read's FROM clause: the viewer's
-// favourite title rows (a few hundred at most, indexed by the favorites
-// primary key) probed against the catalogue by rating key. It reads the
-// viewer's own favorite set, so a page costs the favorites, never the
-// catalogue's size. subject_id is the rating key as a fixed-width decimal
-// string; comparing it as an integer lets the catalogue's key index serve the
-// probe.
-const favoritesTitleJoin = ` FROM favorites_items f JOIN catalog_titles e ON e.key=CAST(f.subject_id AS BIGINT) JOIN catalog_titles t ON t.key=e.show_key`
-
-// favoritesTitleJoinSQLite pins the join order with CROSS JOIN, which SQLite
-// treats as "left table drives": with a covering favorites index the planner
-// otherwise walks every released episode and probes the viewer's favorites,
-// which scales with the library instead of the favorite set.
-const favoritesTitleJoinSQLite = ` FROM favorites_items f CROSS JOIN catalog_titles e ON e.key=CAST(f.subject_id AS INTEGER) JOIN catalog_titles t ON t.key=e.show_key`
-
-func (c *Catalog) favoritesJoin() string {
+func (c *Catalog) favoriteEpisodesFrom() string {
+	const favorites = ` WHERE f.viewer_id=? AND f.kind='title' AND `
 	if store.DialectOf(c.db) == store.Postgres {
-		return favoritesTitleJoin
+		// Cast the decimal subject ID so the lookup can use the title key.
+		return ` FROM favorites_items f` + postgresEpisodeKeyJoins("CAST(f.subject_id AS BIGINT)") + favorites
 	}
-	return favoritesTitleJoinSQLite
+	// Keep the viewer's favorites as SQLite's outer loop.
+	return ` FROM favorites_items f CROSS JOIN catalog_titles e JOIN catalog_titles t ON t.key=e.show_key` +
+		favorites + `e.key=CAST(f.subject_id AS INTEGER) AND `
 }
 
 // favoriteEpisodesWhere is playedEpisodesWhere's filter shape without the
@@ -58,8 +47,7 @@ func (c *Catalog) FavoriteEpisodesByKey(ctx context.Context, show core.Filter, u
 	if err != nil {
 		return nil, err
 	}
-	q := `SELECT ` + prefixedCols("e") + c.favoritesJoin() +
-		` WHERE f.viewer_id=? AND f.kind='title' AND ` + where +
+	q := `SELECT ` + prefixedCols("e") + c.favoriteEpisodesFrom() + where +
 		` ORDER BY t.sort_title ASC, e.season ASC, e.episode ASC, e.key ASC LIMIT ? OFFSET ?`
 	a := append([]any{userID}, args...)
 	a = append(a, limit, max(offset, 0))
@@ -75,7 +63,6 @@ func (c *Catalog) CountFavoriteEpisodes(ctx context.Context, show core.Filter, u
 	}
 	var total int
 	a := append([]any{userID}, args...)
-	err = c.db.QueryRowContext(ctx, `SELECT COUNT(*)`+c.favoritesJoin()+
-		` WHERE f.viewer_id=? AND f.kind='title' AND `+where, a...).Scan(&total)
+	err = c.db.QueryRowContext(ctx, `SELECT COUNT(*)`+c.favoriteEpisodesFrom()+where, a...).Scan(&total)
 	return total, err
 }

@@ -61,13 +61,19 @@ func (s *Server) handlePlaylistArtworkCandidates(w http.ResponseWriter, r *http.
 	}
 	mc := libraryContainer()
 	if strings.HasSuffix(r.URL.Path, "/posters") {
-		stamp := unixOrZero(pl.UpdatedAt)
-		if stamp == 0 {
-			stamp = 1
+		composite := playlistComposite(pl)
+		if store, ok := s.getHost().Artwork.(frontend.PlaylistPosterArtwork); ok {
+			tags, err := store.PlaylistPosterTags(r.Context(), frontend.ArtworkRequest{Viewer: FromContext(r.Context()).User, Item: k})
+			if err == nil && len(tags) > 0 {
+				composite = "/library/metadata/" + k.String() + "/thumb/" + playlistDefaultPosterStamp
+				for _, tag := range tags {
+					path := playlistPosterPath(k, tag)
+					mc.Metadata = append(mc.Metadata, model.Metadata{RatingKey: path, Key: path + "?width=400&height=600", Thumb: path + "?width=200&height=300", Extra: []model.Attr{model.A("selected", tag == pl.PosterTag)}})
+				}
+			}
 		}
-		composite := "/playlists/" + pl.Key.String() + "/composite/" + strconv.FormatInt(stamp, 10)
-		mc.Metadata = []model.Metadata{{RatingKey: "default://", Key: composite + "?width=400&height=600", Thumb: composite + "?width=200&height=300", Extra: []model.Attr{model.A("selected", true)}}}
-		mc.Size = 1
+		mc.Metadata = append(mc.Metadata, model.Metadata{RatingKey: "default://", Key: composite + "?width=400&height=600", Thumb: composite + "?width=200&height=300", Extra: []model.Attr{model.A("selected", pl.PosterTag == "")}})
+		mc.Size = len(mc.Metadata)
 	}
 	s.write(w, r, mc)
 }

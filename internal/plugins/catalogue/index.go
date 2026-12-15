@@ -60,19 +60,15 @@ type Version struct {
 	Permissions *plugins.Permissions `json:"permissions,omitempty" yaml:"permissions,omitempty"`
 }
 
-// Latest returns the highest semantic version for the entry, or the first
-// version when none exist.
+// Latest returns the highest version compatible with this Ether build.
 func (e Entry) Latest() (Version, bool) {
-	if len(e.Versions) == 0 {
-		return Version{}, false
-	}
-	best := e.Versions[0]
-	for _, v := range e.Versions[1:] {
-		if plugins.CompareSemVer(v.Version, best.Version) > 0 {
+	var best Version
+	for _, v := range e.Versions {
+		if plugins.CheckMinEther(v.MinEther) == nil && (best.Version == "" || plugins.CompareSemVer(v.Version, best.Version) > 0) {
 			best = v
 		}
 	}
-	return best, true
+	return best, best.Version != ""
 }
 
 // FindVersion returns a specific version or the latest when version is empty.

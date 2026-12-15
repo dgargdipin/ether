@@ -36,7 +36,7 @@ func (t rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return t.rt.RoundTrip(clone)
 }
 
-func TestArtworkSharedFrontendPersistsTMDBInCacheImagesOnce(t *testing.T) {
+func TestArtworkSharedFrontendPersistsTMDBInVaultOnce(t *testing.T) {
 	img := image.NewRGBA(image.Rect(0, 0, 24, 36))
 	img.SetRGBA(0, 0, color.RGBA{R: 120, G: 80, B: 200, A: 255})
 	var buf bytes.Buffer
@@ -47,7 +47,7 @@ func TestArtworkSharedFrontendPersistsTMDBInCacheImagesOnce(t *testing.T) {
 
 	var tmdbImageHits atomic.Int32
 	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/t/p/w500/steward.jpg" {
+		if r.URL.Path == "/t/p/w780/steward.jpg" {
 			tmdbImageHits.Add(1)
 			w.Header().Set("Content-Type", "image/jpeg")
 			_, _ = w.Write(posterBytes)
@@ -142,9 +142,9 @@ func TestArtworkSharedFrontendPersistsTMDBInCacheImagesOnce(t *testing.T) {
 	}
 	a1.Close()
 
-	entries, err := os.ReadDir(filepath.Join(dir, "cache", "images"))
+	entries, err := os.ReadDir(filepath.Join(dir, "artwork", "vault"))
 	if err != nil || len(entries) == 0 {
-		t.Fatalf("expected disk cache entries in cache/images: %v", err)
+		t.Fatalf("expected pack files in the artwork vault: %v", err)
 	}
 
 	// Second App instance on the same DataDir serves the poster from disk without contacting TMDB.

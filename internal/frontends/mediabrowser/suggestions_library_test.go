@@ -27,6 +27,12 @@ func TestLibraryScopedSuggestionsAndRecommendations(t *testing.T) {
 			var seenRequests []frontend.RowRequest
 
 			exp := frontendtest.Experience{
+				ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+					return []frontend.View{
+						{ID: "3", LibraryID: 3, Type: "movie", Name: "Kids Movies"},
+						{ID: "1", LibraryID: frontend.LibraryMovies, Type: "movie", Name: "Movies"},
+					}, nil
+				},
 				RowsFunc: func(_ context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
 					seenRequests = append(seenRequests, req)
 					if req.Placement == frontend.PlacementLibrary && req.ViewID == "3" {
@@ -42,6 +48,10 @@ func TestLibraryScopedSuggestionsAndRecommendations(t *testing.T) {
 								Items:   []frontend.Title{libMovie},
 							},
 						}, nil
+					}
+					if req.Placement == frontend.PlacementLibrary && req.ViewID == "1" {
+						return []frontend.Row{{ID: "lib1.picks", Title: "Movie Picks", Purpose: frontend.RowRecommendation,
+							Items: []frontend.Title{{Key: 201, Type: "movie", Title: "Movies Library Pick"}}}}, nil
 					}
 					if req.Placement == frontend.PlacementHome {
 						homeMovie := frontend.Title{Key: 101, Type: "movie", Title: "Global Home Movie"}
@@ -121,7 +131,7 @@ func TestLibraryScopedSuggestionsAndRecommendations(t *testing.T) {
 				t.Fatalf("scoped /Movies/Recommendations = %+v, want Kids Movie Pick", recCategories)
 			}
 
-			// 3. Unscoped /Movies/Recommendations still uses PlacementHome.
+			// 3. Unscoped /Movies/Recommendations uses the default Movies library.
 			w = get("/Movies/Recommendations")
 			if w.Code != 200 {
 				t.Fatalf("unscoped /Movies/Recommendations status=%d body=%s", w.Code, w.Body)
@@ -129,8 +139,8 @@ func TestLibraryScopedSuggestionsAndRecommendations(t *testing.T) {
 			if err := json.Unmarshal(w.Body.Bytes(), &recCategories); err != nil {
 				t.Fatal(err)
 			}
-			if len(recCategories) != 1 || recCategories[0].Items[0].Name != "Global Home Movie" {
-				t.Fatalf("unscoped /Movies/Recommendations = %+v, want Global Home Movie", recCategories)
+			if len(recCategories) != 1 || len(recCategories[0].Items) != 1 || recCategories[0].Items[0].Name != "Movies Library Pick" {
+				t.Fatalf("unscoped /Movies/Recommendations = %+v, want Movies Library Pick", recCategories)
 			}
 
 			// 4. Non-library virtual views (e.g. Collections view) return empty 200; duplicate parentId returns 400.

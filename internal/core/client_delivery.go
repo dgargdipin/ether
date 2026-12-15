@@ -22,10 +22,15 @@ const (
 	AutoSourceDelivery     AutoSelectionReason = "source_delivery"
 	AutoResumeSource       AutoSelectionReason = "resume_source"
 	AutoSourceSelection    AutoSelectionReason = "source_selection"
+	AutoVersionUnavailable AutoSelectionReason = "version_unavailable"
 	AutoSourceBelow4K      AutoSelectionReason = "source_below_4k"
 	AutoEncoderBusy        AutoSelectionReason = "encoder_busy"
 	AutoEncoderDisabled    AutoSelectionReason = "encoder_disabled"
 )
+
+// MinUploadBudgetKbps is the minimum video bitrate under an upload budget.
+// The total encoder allowance also includes the selected audio track.
+const MinUploadBudgetKbps = 300
 
 // UploadBudgetReason identifies the configured per-stream allowance.
 func UploadBudgetReason(kbps int) string {

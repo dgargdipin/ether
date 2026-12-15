@@ -216,16 +216,8 @@ func (r *Recommender) browseFor(ctx context.Context, user *core.User, q core.Bro
 	return page.Items
 }
 
-func (r *Recommender) unwatchedOnly(ctx context.Context, user *core.User, items []core.Title) []core.Title {
-	if r.state == nil || len(items) == 0 {
-		return items
-	}
-	keys := make([]core.RatingKey, len(items))
-	for i, t := range items {
-		keys[i] = t.Key
-	}
-	statuses, err := r.state.GetMany(ctx, userIDOf(user), keys)
-	if err != nil {
+func unwatchedOnly(items []core.Title, statuses map[core.RatingKey]core.WatchStatus) []core.Title {
+	if len(statuses) == 0 {
 		return items
 	}
 	out := items[:0:0]
@@ -238,14 +230,25 @@ func (r *Recommender) unwatchedOnly(ctx context.Context, user *core.User, items 
 	return out
 }
 
+// RelatedTitle reads the stored detail facts used by related and post-play rows.
+func RelatedTitle(ctx context.Context, catalog core.Catalog, key core.RatingKey) (*core.Title, error) {
+	if cached, ok := catalog.(interface {
+		CachedGet(context.Context, core.RatingKey) (*core.Title, error)
+	}); ok {
+		return cached.CachedGet(ctx, key)
+	}
+	return catalog.Get(ctx, key)
+}
+
 func (r *Recommender) Related(ctx context.Context, user *core.User, key core.RatingKey, limit int) ([]core.Hub, error) {
+	ctx = core.WithLocalResponse(ctx)
 	if r.catalog == nil {
 		return nil, fmt.Errorf("recommend: no catalog configured")
 	}
 	if limit <= 0 {
 		limit = 20
 	}
-	title, err := r.catalog.Get(ctx, key)
+	title, err := RelatedTitle(ctx, r.catalog, key)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +294,63 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 			similar = interleave(similar, extra)
 		}
 	}
-	add(prefix+".similar", "More Like This", "hub."+prefix+".similar", r.personalOrder(ctx, user, r.unwatchedOnly(ctx, user, similar)), true)
+	type personRow struct {
+		person core.Person
+		label  string
+		items  []core.Title
+	}
+	var people []personRow
+	personWork := func(p core.Person, roleWord string) {
+		if p.TMDB == 0 {
+			return
+		}
+		people = append(people, personRow{person: p, label: roleWord})
+	}
+	if len(title.Directors) > 0 {
+		personWork(title.Directors[0], "from director")
+	} else if len(title.Crew) > 0 {
+		for _, cr := range title.Crew {
+			if cr.Role == "Creator" || cr.Role == "Showrunner" {
+				personWork(cr, "from creator")
+				break
+			}
+		}
+	}
+	if len(title.Cast) > 0 {
+		personWork(title.Cast[0], "with")
+	}
+	if len(title.Cast) > 1 {
+		personWork(title.Cast[1], "with")
+	}
+	keys := make([]core.RatingKey, 0, len(similar))
+	seenKeys := map[core.RatingKey]bool{}
+	collect := func(items []core.Title) {
+		for _, t := range items {
+			if !seenKeys[t.Key] {
+				keys = append(keys, t.Key)
+				seenKeys[t.Key] = true
+			}
+		}
+	}
+	collect(similar)
+	work := map[int64][]core.Title{}
+	for i := range people {
+		p := &people[i]
+		items, ok := work[p.person.TMDB]
+		if !ok {
+			items = r.browseFor(ctx, user, core.BrowseQuery{Filter: core.Filter{Person: p.person.TMDB}, Sort: core.SortPopularity, Desc: true, Limit: limit, NoTotal: true})
+			work[p.person.TMDB] = items
+			collect(items)
+		}
+		p.items = items
+	}
+	var statuses map[core.RatingKey]core.WatchStatus
+	if r.state != nil && len(keys) > 0 {
+		if batch, err := r.state.GetMany(ctx, userIDOf(user), keys); err == nil {
+			statuses = batch
+		}
+	}
+	add(prefix+".similar", "More Like This", "hub."+prefix+".similar", r.personalOrder(ctx, user, unwatchedOnly(similar, statuses)), true)
 
 	if title.CollectionID != 0 {
 		name, items, err := r.catalog.Collection(ctx, title.CollectionID)
@@ -318,31 +377,10 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 			}
 		}
 	}
-
-	personWork := func(p core.Person, roleWord string) {
-		if p.TMDB == 0 {
-			return
-		}
-		items := r.browseFor(ctx, user, core.BrowseQuery{Filter: core.Filter{Person: p.TMDB}, Sort: core.SortPopularity, Desc: true, Limit: limit})
-		items = r.personalOrder(ctx, user, r.unwatchedOnly(ctx, user, items))
-		add(fmt.Sprintf("%s.by.actor.or.director.%d", prefix, p.TMDB), fmt.Sprintf("More %s %s", roleWord, p.Name),
+	for _, p := range people {
+		items := r.personalOrder(ctx, user, unwatchedOnly(p.items, statuses))
+		add(fmt.Sprintf("%s.by.actor.or.director.%d", prefix, p.person.TMDB), fmt.Sprintf("More %s %s", p.label, p.person.Name),
 			"hub."+prefix+".by.actor.or.director", items, true)
-	}
-	if len(title.Directors) > 0 {
-		personWork(title.Directors[0], "from director")
-	} else if len(title.Crew) > 0 {
-		for _, cr := range title.Crew {
-			if cr.Role == "Creator" || cr.Role == "Showrunner" {
-				personWork(cr, "from creator")
-				break
-			}
-		}
-	}
-	if len(title.Cast) > 0 {
-		personWork(title.Cast[0], "with")
-	}
-	if len(title.Cast) > 1 {
-		personWork(title.Cast[1], "with")
 	}
 	return hubs, nil
 }

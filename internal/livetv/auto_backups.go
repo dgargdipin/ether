@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 const (
@@ -455,7 +457,7 @@ func defaultAutoBackupName(donor Channel) string {
 		label = "Automatic backup"
 	}
 	if len(label) > 180 {
-		label = strings.TrimSpace(label[:180])
+		label = strings.TrimSpace(textclip.Bytes(label, 180))
 	}
 	return label
 }

@@ -96,7 +96,7 @@ func (g *Grants) IssueAppLogin(ctx context.Context, viewerID int64, surface stri
 		}
 		password = frontend.FormatAppLoginPassword(string(raw))
 		credential, _ = frontend.AppLoginCredential(username, password)
-		sealed, e := g.sealer.SealField(password, "identity_grants", "xtream_password", strconv.FormatInt(viewerID, 10), username)
+		sealed, e := g.sealer.SealField(password, xtreamPasswordContext(viewerID, username)...)
 		if e != nil {
 			return "", "", "", e
 		}
@@ -110,6 +110,10 @@ func (g *Grants) IssueAppLogin(ctx context.Context, viewerID int64, surface stri
 		return username, password, credential, nil
 	}
 	return "", "", "", errXtreamNameUnavailable
+}
+
+func xtreamPasswordContext(viewerID int64, username string) []string {
+	return []string{"identity_grants", "xtream_password", strconv.FormatInt(viewerID, 10), username}
 }
 
 // RevealXtream is called only by the owner's explicit reveal endpoint.
@@ -128,7 +132,7 @@ func (g *Grants) RevealAppLogin(ctx context.Context, viewerID int64, surface, ha
 	if g.sealer == nil {
 		return "", "", false, errors.New("identity: credential encryption unavailable")
 	}
-	plain, legacy, err := g.sealer.OpenField(sealed, "identity_grants", "xtream_password", strconv.FormatInt(viewerID, 10), username)
+	plain, legacy, err := g.sealer.OpenField(sealed, xtreamPasswordContext(viewerID, username)...)
 	if err != nil {
 		return "", "", false, err
 	}
@@ -157,7 +161,7 @@ func (g *Grants) AppLoginTokenCredential(ctx context.Context, surface, username,
 	if err != nil || sealed == "" {
 		return "", false
 	}
-	plain, legacy, err := g.sealer.OpenField(sealed, "identity_grants", "xtream_password", strconv.FormatInt(viewerID, 10), username)
+	plain, legacy, err := g.sealer.OpenField(sealed, xtreamPasswordContext(viewerID, username)...)
 	if err != nil || legacy || plain == "" {
 		return "", false
 	}

@@ -16,7 +16,7 @@ func TestMatchLibraryPeopleUsesIndexedMembership(t *testing.T) {
 		}
 	}
 	exec(`CREATE TABLE IF NOT EXISTS collections_members (
-		spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key INTEGER NOT NULL,
+		spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key BIGINT NOT NULL,
 		shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(spec_id, pos))`)
 	in, out, show := core.MovieKey(101), core.MovieKey(102), core.ShowKey(103)
 	for _, row := range []struct {

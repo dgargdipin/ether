@@ -214,6 +214,7 @@ func TestPlaybackStopSessionSelectors(t *testing.T) {
 	dry, err := h.Execute(ctx, flows.ActionContext{DryRun: true}, map[string]any{
 		"selector":  "explicit",
 		"sessionId": "s-vip-4k",
+		"message":   strings.Repeat("停", 200),
 	})
 	if err != nil || dry.Output["dryRun"] != true || dry.Output["sessionId"] != "s-vip-4k" || len(fp.stopped) != before {
 		t.Fatalf("dry = %+v, err=%v, stoppedCount=%d", dry, err, len(fp.stopped))

@@ -97,6 +97,7 @@ export function TextRow({
 }
 
 export function NumRow({
+  setting,
   label,
   value,
   onChange,
@@ -106,6 +107,7 @@ export function NumRow({
   max,
   unit,
 }: {
+  setting?: string;
   label: string;
   value: number;
   onChange: (n: number) => void;
@@ -117,6 +119,7 @@ export function NumRow({
 }) {
   return (
     <SettingsRow
+      setting={setting}
       title={label}
       description={<Help help={help} error={error} />}
       control={
@@ -138,11 +141,13 @@ export function NumRow({
 }
 
 export function BoolRow({
+  setting,
   label,
   value,
   onChange,
   help,
 }: {
+  setting?: string;
   label: string;
   value: boolean;
   onChange: (v: boolean) => void;
@@ -150,6 +155,7 @@ export function BoolRow({
 }) {
   return (
     <SettingsRow
+      setting={setting}
       title={label}
       description={help}
       control={

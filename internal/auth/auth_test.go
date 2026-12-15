@@ -46,7 +46,7 @@ func (v *fakeValidator) Account(ctx context.Context, token string) (*plextv.Acco
 	return &a, nil
 }
 
-func (v *fakeValidator) HasServer(ctx context.Context, token string) (bool, error) {
+func (v *fakeValidator) HasServer(ctx context.Context, token string, _, _ int64) (bool, error) {
 	v.hasCalls.Add(1)
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -427,11 +427,14 @@ func TestPlexTVValidator(t *testing.T) {
 			}
 			w.Write([]byte(`{"id":7,"username":"u"}`))
 		case "/api/v2/resources":
-			if tok == "shared" {
-				w.Write([]byte(`[{"clientIdentifier":"mid","provides":"server"}]`))
-				return
+			resources := map[string]string{
+				"shared":     `[{"clientIdentifier":"MID","provides":"server,player","ownerId":42}]`,
+				"owned":      `[{"clientIdentifier":"mid","provides":"server","owned":true}]`,
+				"client":     `[{"clientIdentifier":"mid","provides":"player","ownerId":42}]`,
+				"wrong-host": `[{"clientIdentifier":"mid","provides":"server","ownerId":21}]`,
+				"no-owner":   `[{"clientIdentifier":"mid","provides":"server"}]`,
 			}
-			w.Write([]byte(`[]`))
+			w.Write([]byte(resources[tok]))
 		}
 	}))
 	defer srv.Close()
@@ -439,7 +442,7 @@ func TestPlexTVValidator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := PlexTVValidator{Client: c, MachineID: "mid"}
+	v := PlexTVValidator{Client: c, MachineID: "mid", ClaimedOwner: func() int64 { return 42 }}
 	ctx := context.Background()
 	if a, err := v.Account(ctx, "good"); err != nil || a.ID != 7 {
 		t.Fatal(a, err)
@@ -447,11 +450,36 @@ func TestPlexTVValidator(t *testing.T) {
 	if _, err := v.Account(ctx, "bad"); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatal(err)
 	}
-	if ok, err := v.HasServer(ctx, "shared"); !ok || err != nil {
-		t.Fatal(ok, err)
+	for _, tc := range []struct {
+		token   string
+		account int64
+		want    bool
+	}{
+		{"shared", 7, true},
+		{"owned", 42, true},
+		{"owned", 7, false},
+		{"client", 7, false},
+		{"wrong-host", 7, false},
+		{"no-owner", 7, false},
+	} {
+		if ok, err := v.HasServer(ctx, tc.token, tc.account, 42); ok != tc.want || err != nil {
+			t.Errorf("%s account %d: access=%t, err=%v, want %t", tc.token, tc.account, ok, err, tc.want)
+		}
 	}
-	if ok, err := v.HasServer(ctx, "other"); ok || err != nil {
-		t.Fatal(ok, err)
+}
+
+func TestUnclaimedServerDoesNotCreatePlexViewer(t *testing.T) {
+	ctx := context.Background()
+	v := &acceptingValidator{}
+	s, err := New(ctx, openDB(t), Options{Validator: v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Authenticate(ctx, "personal-token"); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("unclaimed server accepted personal token: %v", err)
+	}
+	if u := s.ActivePlexUserByPlexID(100); u != nil {
+		t.Fatalf("unexpected viewer: %+v", u)
 	}
 }
 

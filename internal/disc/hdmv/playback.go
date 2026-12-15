@@ -24,12 +24,13 @@ func newTimeline(playlist *iso.MPLSPlayList) timeline {
 	}
 	for _, mark := range playlist.Marks {
 		if mark.Type == 1 {
-			if at, err := t.markTicks(mark); err == nil {
+			if at, err := t.markTicks(mark); err == nil && at < t.length() {
 				t.chapters = append(t.chapters, at)
 			}
 		}
 	}
 	slices.Sort(t.chapters)
+	t.chapters = slices.Compact(t.chapters)
 	return t
 }
 
@@ -55,20 +56,20 @@ func (t timeline) locate(s Playback) (item int, ticks int64, err error) {
 		if s.Index >= uint32(len(t.playlist.PlayItems)) {
 			return 0, 0, fmt.Errorf("hdmv: PlayItem %d out of range", s.Index)
 		}
-		return int(s.Index), t.starts[s.Index], nil
+		ticks = t.starts[s.Index]
 	case MarkStart:
 		if s.Index >= uint32(len(t.playlist.Marks)) {
 			return 0, 0, fmt.Errorf("hdmv: mark %d out of range", s.Index)
 		}
 		mark := t.playlist.Marks[s.Index]
 		ticks, err = t.markTicks(mark)
-		return int(mark.PlayItem), ticks, err
+		if err != nil {
+			return 0, 0, err
+		}
 	case ResumeStart:
 		ticks = min(max(s.Ticks, 0), t.length())
-		return t.itemAt(ticks), ticks, nil
-	default:
-		return 0, 0, nil
 	}
+	return t.itemAt(ticks), ticks, nil
 }
 
 func (t timeline) itemAt(ticks int64) int {

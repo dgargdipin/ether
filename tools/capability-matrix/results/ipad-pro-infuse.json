@@ -1,0 +1,423 @@
+{
+  "device": {
+    "id": "ipad-pro",
+    "model": "iPad13,8",
+    "os": "iPadOS 27.2.1"
+  },
+  "app": {
+    "name": "Infuse",
+    "version": "8.5.12",
+    "build": "8.5.5851",
+    "product": "Infuse-Direct"
+  },
+  "protocol": "jellyfin",
+  "observations": [
+    {
+      "clip": "Audio - AAC.mkv",
+      "observedAt": "2026-12-10T19:58:15-05:00",
+      "state": "paywall",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "request": {
+        "method": "POST",
+        "route": "/Items/{id}/PlaybackInfo",
+        "deviceProfile": {
+          "MaxStreamingBitrate": 200000000,
+          "MaxStaticBitrate": 200000000,
+          "TranscodingProfiles": [
+            {
+              "MaxAudioChannels": "2",
+              "Context": "Streaming",
+              "BreakOnNonKeyFrames": true,
+              "Type": "Audio",
+              "AudioCodec": "aac",
+              "MinSegments": 1,
+              "Protocol": "hls",
+              "Container": "aac"
+            },
+            {
+              "MaxAudioChannels": "2",
+              "Context": "Streaming",
+              "ManifestSubtitles": "vtt",
+              "BreakOnNonKeyFrames": true,
+              "Type": "Video",
+              "VideoCodec": "hevc,h264,av1",
+              "AudioCodec": "aac",
+              "MinSegments": 1,
+              "Protocol": "hls",
+              "Container": "ts"
+            }
+          ],
+          "SubtitleProfiles": [
+            {
+              "Format": "vtt",
+              "Method": "External",
+              "AllowChunkedResponse": true
+            },
+            {
+              "Format": "ass",
+              "Method": "External"
+            },
+            {
+              "Format": "ssa",
+              "Method": "External"
+            }
+          ]
+        },
+        "loggedProfile": {
+          "maxHeight": 0,
+          "heightDeclared": false,
+          "hdr10": false,
+          "dolbyVision": false
+        },
+        "responseStatus": 404,
+        "path": "/jellyfin/Items/0000000000000001001ff973cafa800e/PlaybackInfo",
+        "query": {
+          "userId": "[redacted-viewer-id]"
+        },
+        "mediaSourceId": "4514f85e",
+        "isPlayback": true,
+        "enableDirectPlay": true
+      },
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Ether logged direct play after the PlaybackInfo response returned 404.",
+        "Infuse opened its player and displayed the Upgrade to Infuse PRO screen. Rendered frames and original audio were unverified.",
+        "A scoped wire capture recovered the app's eight-character MediaSourceId. Replaying the same item with that prefix returned 404. Replays with the full issued UUID in either spelling returned 200."
+      ],
+      "clipSha256": "24811f789159c1cf961db45e201756357a74fb3d8892510a55291d77110d921e"
+    },
+    {
+      "clip": "Audio - AAC.mkv",
+      "clipSha256": "24811f789159c1cf961db45e201756357a74fb3d8892510a55291d77110d921e",
+      "observedAt": "2026-12-10T20:18:48.429-05:00",
+      "appTier": "Pro",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Two on-device frames show the clip counter advancing from frame 41 to frame 138.",
+        "The early image labels Audio - AAC and shows 0% volume.",
+        "Thread storage: capability-evidence/ipad-infuse-aac-early.png and ipad-infuse-aac-later.png."
+      ]
+    },
+    {
+      "clip": "Audio - AC3.mkv",
+      "observedAt": "2026-12-10T20:19:12.249-05:00",
+      "appTier": "Pro",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AC3 track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Thread storage capability-evidence: ipad-infuse-audio-ac3-a.png, ipad-infuse-audio-ac3-b.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 8.1 in MP4.mp4",
+      "observedAt": "2026-12-10T20:19:59.086-05:00",
+      "appTier": "Pro",
+      "state": "plays",
+      "picture": "Rendered source frames; Dolby Vision display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Thread storage capability-evidence: ipad-infuse-dolby-vision-profile-8-1-in-mp4-a.png, ipad-infuse-dolby-vision-profile-8-1-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T20:20:29.553-05:00",
+      "appTier": "Pro",
+      "state": "plays",
+      "picture": "Advancing picture; HDR display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Thread storage capability-evidence: ipad-infuse-hevc-hdr10-in-mp4-a.png, ipad-infuse-hevc-hdr10-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 5 in MP4.mp4",
+      "observedAt": "2026-12-10T20:19:35.470-05:00",
+      "appTier": "Pro",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "request": {
+        "playbackInfoStatus": 404,
+        "staticStreamStatus": 409
+      },
+      "evidence": [
+        "Infuse displayed HTTP 409 before frames rendered. Thread storage capability-evidence/ipad-infuse-dolby-vision-profile-5-in-mp4-a.png."
+      ],
+      "serverReplay": {
+        "revision": "8083190c86f6fac2ff8035a46c97a1e464f3965e",
+        "deviceIdentity": "iPad",
+        "profileFrom": "Captured Infuse PlaybackInfo device profile in this file",
+        "playbackInfo": {
+          "shortSourceId": 404,
+          "fullCompactSourceId": 200,
+          "supportsDirectPlay": true,
+          "supportsTranscoding": false
+        },
+        "staticRangeWithFullMediaSourceId": 206,
+        "deviceDisplay": "unverified"
+      }
+    },
+    {
+      "clip": "Dolby Vision Profile 5 in MP4.mp4",
+      "observedAt": "2026-12-10T20:38:19.850-05:00",
+      "appTier": "Pro",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "request": {
+        "labRevision": "8083190c86f6fac2ff8035a46c97a1e464f3965e",
+        "method": "POST",
+        "path": "/jellyfin/Items/0000000000000001001ff973cafa8015/PlaybackInfo",
+        "playbackInfoStatus": 404
+      },
+      "evidence": [
+        "Infuse displayed File Not Found before opening the player. Ether logged a 404 from PlaybackInfo.",
+        "Thread storage: capability-evidence/ipad-infuse-dolby-vision-5-live-404.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 5 in MP4.mp4",
+      "observedAt": "2026-12-10T20:49:28.899-05:00",
+      "appTier": "Pro",
+      "state": "plays",
+      "picture": "Advancing source frames; Dolby Vision display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "request": {
+        "labRevision": "e63b2ddae78a34be1448b2c95a8b83069866ab55",
+        "playbackInfoStatus": 404
+      },
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "serverReplay": {
+        "freshDetailMediaSourceIdLength": 32,
+        "freshDetailMediaSourceIdDashes": 0,
+        "playbackInfoWithFreshSourceId": {
+          "status": 200,
+          "supportsDirectPlay": true,
+          "supportsTranscoding": false
+        },
+        "playbackInfoWithEightCharacterPrefix": 404,
+        "authenticatedStaticRangeStatus": 206
+      },
+      "evidence": [
+        "On lab.22, Infuse rendered the original Profile 5 test clip after falling back to the static stream.",
+        "The live app retry still received a PlaybackInfo 404. A separate fresh detail request issued the compact source ID, and replaying the captured profile with that ID advertised direct play.",
+        "Thread storage: capability-evidence/ipad-infuse-dolby-vision-5-lab22-playing.png and ipad-infuse-dolby-vision-5-lab22-later.png."
+      ],
+      "postRefreshWireCapture": {
+        "time": "2026-12-10T20:54:05.242-05:00",
+        "actions": [
+          "Scan for Changes",
+          "Refresh Metadata"
+        ],
+        "playbackInfo": {
+          "mediaSourceId": "6b57b78e",
+          "status": 404
+        },
+        "staticStream": {
+          "mediaSourceId": "6b57b78eaf634b53a7a3746e64aa9bce",
+          "destination": "/jellyfin/Videos/0000000000000001001ff973cafa8015/stream",
+          "decision": "directplay"
+        },
+        "deviceProfile": "Same DeviceProfile as the first captured request"
+      }
+    },
+    {
+      "clip": "Dolby Vision Profile 5 in MP4.mp4",
+      "observedAt": "2026-12-10T22:18:38.713-05:00",
+      "appTier": "Pro",
+      "state": "plays",
+      "picture": "Original picture rendered. Dolby Vision display mode unverified.",
+      "audio": "Original AAC track delivered. The Infuse volume control showed 0%.",
+      "subtitles": "not_applicable",
+      "request": {
+        "AutoOpenLiveStream": true,
+        "EnableDirectPlay": true,
+        "IsPlayback": true,
+        "MediaSourceId": "6b57b78e",
+        "deviceFamily": "ipad",
+        "method": "POST",
+        "path": "/jellyfin/Items/0000000000000001001ff973cafa8015/PlaybackInfo",
+        "query": {
+          "userId": "[lab-viewer-id]"
+        },
+        "status": 200,
+        "DeviceProfile": {
+          "MaxStaticBitrate": 200000000,
+          "MaxStreamingBitrate": 200000000,
+          "SubtitleProfiles": [
+            {
+              "AllowChunkedResponse": true,
+              "Format": "vtt",
+              "Method": "External"
+            },
+            {
+              "Format": "ass",
+              "Method": "External"
+            },
+            {
+              "Format": "ssa",
+              "Method": "External"
+            }
+          ],
+          "TranscodingProfiles": [
+            {
+              "AudioCodec": "aac",
+              "BreakOnNonKeyFrames": true,
+              "Container": "aac",
+              "Context": "Streaming",
+              "MaxAudioChannels": "2",
+              "MinSegments": 1,
+              "Protocol": "hls",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "aac",
+              "BreakOnNonKeyFrames": true,
+              "Container": "ts",
+              "Context": "Streaming",
+              "ManifestSubtitles": "vtt",
+              "MaxAudioChannels": "2",
+              "MinSegments": 1,
+              "Protocol": "hls",
+              "Type": "Video",
+              "VideoCodec": "hevc,h264,av1"
+            }
+          ]
+        },
+        "labRevision": "601113fe7b993b7255be918fceaa3d05b7ea245c"
+      },
+      "staticStream": {
+        "deviceFamily": "ipad",
+        "method": "GET",
+        "path": "/jellyfin/Videos/0000000000000001001ff973cafa8015/stream",
+        "query": {
+          "MediaSourceId": "6b57b78eaf634b53a7a3746e64aa9bce",
+          "Static": "true",
+          "UserId": "[lab-viewer-id]"
+        },
+        "status": 206
+      },
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "serverReplay": {
+        "freshDetailMediaSourceIdLength": 32,
+        "playbackInfoWithEightCharacterPrefix": {
+          "status": 200,
+          "supportsDirectPlay": true,
+          "supportsTranscoding": false
+        },
+        "authenticatedStaticRangeStatus": 206
+      },
+      "evidence": [
+        "The actual Infuse iPad request still sent eight characters and received PlaybackInfo HTTP 200. Its next static request used the full compact ID and received HTTP 206.",
+        "Thread storage: capability-evidence/ipad-infuse-dolby-vision-5-lab23-a.png.",
+        "The same source rendered advancing frames on the repeat at 2026-12-10T22:19:34.156-05:00. Thread storage: capability-evidence/ipad-infuse-dolby-vision-5-lab23-repeat-b.png and capability-evidence/ipad-infuse-dolby-vision-5-lab23-repeat-c.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 4K in MP4.mp4",
+      "observedAt": "2026-12-10T23:52:33.977-05:00",
+      "labBuild": "0.4.0-beta.1-lab.24",
+      "state": "plays",
+      "picture": "Advancing original frames.",
+      "audio": "Original AAC delivered. Player volume showed 0%. Audio rendering remains unverified.",
+      "subtitles": "No subtitles in the source.",
+      "delivery": {
+        "decision": "directplay",
+        "container": "mp4",
+        "videoCopy": true,
+        "audioCopy": true
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-infuse-lab24-h-264-high-4k-in-mp4-a.png and capability-evidence/ipad-infuse-lab24-h-264-high-4k-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main10 4K in MP4.mp4",
+      "observedAt": "2026-12-10T23:53:14.820-05:00",
+      "labBuild": "0.4.0-beta.1-lab.24",
+      "state": "plays",
+      "picture": "Advancing original frames.",
+      "audio": "Original AAC delivered. Player volume showed 0%. Audio rendering remains unverified.",
+      "subtitles": "No subtitles in the source.",
+      "delivery": {
+        "decision": "directplay",
+        "container": "mp4",
+        "videoCopy": true,
+        "audioCopy": true
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-infuse-lab24-hevc-main10-4k-in-mp4-a.png and capability-evidence/ipad-infuse-lab24-hevc-main10-4k-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 8.4 in MP4.mp4",
+      "observedAt": "2026-12-10T23:53:47.049-05:00",
+      "labBuild": "0.4.0-beta.1-lab.24",
+      "state": "plays",
+      "picture": "Advancing original frames. Dolby Vision display mode remains unverified.",
+      "audio": "Original AAC delivered. Player volume showed 0%. Audio rendering remains unverified.",
+      "subtitles": "No subtitles in the source.",
+      "delivery": {
+        "decision": "directplay",
+        "container": "mp4",
+        "videoCopy": true,
+        "audioCopy": true
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-infuse-lab24-dolby-vision-profile-8-4-in-mp4-a.png and capability-evidence/ipad-infuse-lab24-dolby-vision-profile-8-4-in-mp4-b.png."
+      ]
+    }
+  ]
+}

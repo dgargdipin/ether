@@ -2,6 +2,7 @@ package extras
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net/http"
@@ -17,13 +18,23 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+const trailerMP4Fixture = "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00\x00\x00\x00\x10moov\x00\x00\x00\x08free\x00\x00\x00\x09mdatx"
+
+func sizedTrailerMP4Fixture(total int, tag string) []byte {
+	body := make([]byte, total)
+	copy(body, trailerMP4Fixture)
+	copy(body[12:16], tag)
+	binary.BigEndian.PutUint32(body[32:36], uint32(total-32))
+	return body
+}
+
 func TestTrailerCacheBoundsAndEviction(t *testing.T) {
 	ctx := context.Background()
-	payload := []byte("0000ftypisom00000000000000000000")
+	payload := []byte(trailerMP4Fixture)
 	downloads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { downloads++; _, _ = w.Write(payload) }))
 	defer server.Close()
-	cfg := config.Extras{Enabled: true, TrailerCacheMaxBytes: 64}
+	cfg := config.Extras{Enabled: true, TrailerCacheMaxBytes: int64(2 * len(payload))}
 	now := time.Now()
 	opts := Options{CacheDir: t.TempDir(), Config: func() config.Extras { return cfg }, Now: func() time.Time { return now }, LookPath: func(s string) (string, error) { return s, nil }, Runner: func(context.Context, string, []string) ([]byte, error) { return []byte(server.URL), nil }}
 	s := New(opts)
@@ -61,17 +72,20 @@ func TestTrailerCacheBoundsAndEviction(t *testing.T) {
 	if _, err = restarted.CacheTrailer(ctx, extra("aaaaaaaaaaa")); err != nil || downloads != 3 {
 		t.Fatal("cache did not survive restart", err, downloads)
 	}
-	cfg.TrailerCacheMaxBytes = 32
+	cfg.TrailerCacheMaxBytes = int64(len(payload))
 	if _, err = restarted.CacheTrailer(ctx, extra("aaaaaaaaaaa")); err != nil {
 		t.Fatal(err)
 	}
 	entries, _ := os.ReadDir(opts.CacheDir)
 	var bytes int64
 	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".mp4") {
+			continue
+		}
 		info, _ := os.Stat(filepath.Join(opts.CacheDir, entry.Name()))
 		bytes += info.Size()
 	}
-	if bytes > 32 {
+	if bytes > int64(len(payload)) {
 		t.Fatal("lowered cap exceeded", bytes)
 	}
 	cfg.ResolverArgs = []string{"changed"}
@@ -95,7 +109,7 @@ func TestTrailerCacheBoundsAndEviction(t *testing.T) {
 
 func TestDownloadExtraSizeCapAndSkippedFallback(t *testing.T) {
 	ctx := context.Background()
-	mp4 := []byte("0000ftypisom00000000000000000000")
+	mp4 := []byte(trailerMP4Fixture)
 
 	// Smart default entry limit covers >64 MiB 1080p trailers under the 512 MiB
 	// cache cap, scales up for larger caps, and never exceeds a lowered cap.
@@ -187,7 +201,7 @@ func TestTrailerFillSurvivesInitiatorCancellation(t *testing.T) {
 	resolving := make(chan struct{})
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("0000ftypisom00000000000000000000"))
+		_, _ = w.Write([]byte(trailerMP4Fixture))
 	}))
 	defer server.Close()
 	s := New(Options{
@@ -232,7 +246,7 @@ type trailerRoundTrip func(*http.Request) (*http.Response, error)
 func (f trailerRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestTrailerDownloadHasIndependentDeadline(t *testing.T) {
-	const payload = "0000ftypisom00000000000000000000"
+	const payload = trailerMP4Fixture
 	timeout := 5 * time.Second
 	s := New(Options{
 		CacheDir: t.TempDir(),

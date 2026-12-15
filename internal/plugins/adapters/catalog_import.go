@@ -85,7 +85,7 @@ func AttachCatalogImporter(db *sql.DB, mgr *plugins.Manager, cols *collections.S
 	}
 	if mgr != nil {
 		mgr.OnSync(ci.onPluginSync)
-		mgr.OnRemove(ci.onPluginRemove)
+		mgr.OnUninstall(ci.onPluginRemove)
 	}
 	return ci
 }

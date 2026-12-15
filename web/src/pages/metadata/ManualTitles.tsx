@@ -1,8 +1,9 @@
-import { Button, EmptyState, Spinner, SubtabNav, toast } from "@braedonsaunders/appkit-ui";
+import { Button, EmptyState, Spinner, toast } from "@braedonsaunders/appkit-ui";
 import { Film, LockKeyhole, Plus } from "lucide-react";
 import { useState } from "react";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel } from "../../components/feedback";
+import { PageTabBar } from "../../components/layout";
 import { t } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 import type { TitleCard } from "../../lib/contract";
@@ -83,8 +84,7 @@ export function ManualTitles() {
         }
         main={
           <div className="mx-auto w-full max-w-4xl space-y-4 p-4 sm:p-6">
-            <h1 className="text-lg font-semibold">{t("Manual titles")}</h1>
-            <SubtabNav
+            <PageTabBar
               ariaLabel={t("Title sections")}
               tabs={tabs}
               active={list}
@@ -94,12 +94,14 @@ export function ManualTitles() {
                 setSelected([]);
                 setConfirm(undefined);
               }}
+              actions={
+                list === "edited" && selected.length ? (
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => void reset()}>
+                    {t("Reset selected to source")}
+                  </Button>
+                ) : null
+              }
             />
-            {list === "edited" && selected.length ? (
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void reset()}>
-                {t("Reset selected to source")}
-              </Button>
-            ) : null}
             {titles.loading ? (
               <Spinner label={t("Loading…")} />
             ) : titles.error ? (

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -43,6 +44,38 @@ func (s *session) canRaceFallback(cands []core.Release, next, running int) bool 
 	return next < len(cands) && (running == 0 || s.compareFallbackQuality(cands[next-1], cands[next]) == 0)
 }
 
+type verifiedAlternatesKey struct{}
+
+const plexColdAlternateFetchBudget = 4 * time.Second
+
+func coldAlternateFetchContext(ctx context.Context, s *session, alt core.Release, hasNext bool) (context.Context, context.CancelFunc) {
+	if hasNext && s.caps.Protocol == "plex" && alt.Protocol == core.ProtocolTorrent && !alt.OpensOnDemand() {
+		// Leave time for the other candidates and their probes during the
+		// client's source wait. A sole candidate keeps the usual open budget.
+		return context.WithTimeout(ctx, plexColdAlternateFetchBudget)
+	}
+	return ctx, func() {}
+}
+
+func verifiedAlternate(ctx context.Context, alt core.Release) []byte {
+	payloads, _ := ctx.Value(verifiedAlternatesKey{}).(map[string][]byte)
+	return payloads[alt.ID]
+}
+
+func (m *Manager) fetchAlternate(ctx context.Context, alt core.Release, fetch func(context.Context, core.Release) ([]byte, error)) ([]byte, error) {
+	if payload := verifiedAlternate(ctx, alt); len(payload) > 0 {
+		return payload, nil
+	}
+	if prepared, _ := ctx.Value(readAheadAlternateKey{}).(*core.Resolution); prepared != nil && prepared.Release.ID == alt.ID {
+		return prepared.NZB, nil
+	}
+	ctx = core.WithDebridFailover(ctx)
+	if alt.Protocol == core.ProtocolTorrent && !core.IsDebridActiveRecovery(ctx) {
+		ctx = core.WithDebridPlaybackDeadline(ctx, time.Now().Add(2*time.Second))
+	}
+	return fetch(ctx, alt)
+}
+
 type tentativeStartupProbeKey struct{}
 
 type raceResult struct {
@@ -59,12 +92,12 @@ type raceResult struct {
 // (core.Release.OpensOnDemand) never race: each open makes the add-on fetch
 // a release, so the sequential failover tries them one after another.
 func (m *Manager) raceAlternates(ctx context.Context, s *session, tried []string, alternates []core.Release, fallback func(int64) core.MediaInfo, width int, accept func(context.Context, *generation) error, prefer func(*generation) bool) (*generation, []string, error) {
-	return m.raceGenerations(ctx, s, tried, alternates, fallback, width, accept, prefer, true)
+	return m.raceGenerations(ctx, s, tried, alternates, fallback, width, accept, prefer, true, nil)
 }
 
-func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []string, alternates []core.Release, fallback func(int64) core.MediaInfo, width int, accept func(context.Context, *generation) error, prefer func(*generation) bool, swap bool) (*generation, []string, error) {
+func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []string, alternates []core.Release, fallback func(int64) core.MediaInfo, width int, accept func(context.Context, *generation) error, prefer func(*generation) bool, swap bool, budget *failoverBudget) (*generation, []string, error) {
 	var cands []core.Release
-	gate := m.preferenceGate(s, tried)
+	gate := m.failoverPreferenceGate(ctx, s, tried)
 	if !swap {
 		// Copy substitution runs after startup has selected a playable
 		// primary. The gate's untried preference only orders source
@@ -72,7 +105,7 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		gate.untried = ""
 	}
 	for _, alt := range alternates {
-		if alt.ID != "" && m.ownerPinAllows(s, alt.ID) && !gate.blocks(alt.ID) && !alt.OpensOnDemand() && !slices.Contains(tried, alt.ID) && !m.titleReleaseRejected(ctx, s.ident.key, alt) && releaseMatchesTitle(alt, s.title) {
+		if alt.ID != "" && m.sourceAllowedByAlwaysUsenet(alt) && m.ownerPinAllows(s, alt.ID) && !gate.blocks(alt.ID) && !alt.OpensOnDemand() && !slices.Contains(tried, alt.ID) && !m.titleReleaseRejected(ctx, s.ident.key, alt) && m.releaseMatchesTitle(ctx, alt, s.title) {
 			cands = append(cands, alt)
 		}
 	}
@@ -84,24 +117,25 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		rctx = context.WithValue(rctx, tentativeStartupProbeKey{}, true)
 	}
 	results := make(chan raceResult, len(cands))
-	altSel, altFallback := s.alternateMeta()
+	altSel, altFallback, screen := s.alternateMeta()
 	next, running := 0, 0
 	launch := func() {
+		budget.charge()
 		alt := cands[next]
 		next++
 		running++
 		go func() {
-			nzb, err := m.deps.FetchNZB(rctx, alt)
+			nzb, err := m.fetchAlternate(rctx, alt, m.deps.FetchNZB)
 			if err != nil {
 				results <- raceResult{alt: alt, err: err, fetch: true}
 				return
 			}
-			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, Title: s.ident.key, Release: alt, NZB: nzb, ResolvedAt: m.now()}
+			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, Screen: screen, Title: s.ident.key, Release: alt, NZB: nzb, ResolvedAt: m.now()}
 			var persisted *probeCache
 			if !swap {
 				persisted = m.persistedProbe(rctx, s.ident.userID, s.ident.key, alt.ID, nzb)
 			}
-			g, err := m.openGeneration(rctx, s, res, fallback, persisted)
+			g, err := m.openGenerationRetryDatabase(rctx, s, res, fallback, persisted)
 			if err == nil && swap {
 				if perr := m.preflightSwap(rctx, s, g); perr != nil {
 					m.dropGeneration(g)
@@ -119,11 +153,11 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		}()
 	}
 	// A cancelled caller (a stopped session) starts no provider requests.
-	for running < width && s.canRaceFallback(cands, next, running) && ctx.Err() == nil {
+	for running < width && budget.available() && s.canRaceFallback(cands, next, running) && ctx.Err() == nil {
 		launch()
 	}
 	var failed []string
-	var lastErr error
+	var lastErr, databaseErr error
 	var held *generation
 	var timer *time.Timer
 	var deadline <-chan time.Time
@@ -158,7 +192,7 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 				} else {
 					m.dropGeneration(r.g)
 				}
-				for running < width && s.canRaceFallback(cands, next, running) && s.compareFallbackQuality(held.res.Release, cands[next]) == 0 && m.attemptAllowed(next) && ctx.Err() == nil {
+				for running < width && budget.available() && s.canRaceFallback(cands, next, running) && s.compareFallbackQuality(held.res.Release, cands[next]) == 0 && m.attemptAllowed(next) && ctx.Err() == nil {
 					launch()
 				}
 				continue
@@ -180,23 +214,31 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 			}
 			return nil, failed, ctx.Err()
 		}
-		failed = append(failed, r.alt.ID)
-		lastErr = r.err
-		if r.fetch {
-			m.recordTimeline(s, TimelineEvent{
-				Kind:    "candidate",
-				Level:   "warn",
-				Failing: true,
-				Message: "Candidate failed: " + releaseLabel(r.alt),
-				Detail:  OwnerError(r.err),
-			})
+		if transientDatabaseOpen(r.err) {
+			databaseErr = r.err
+		} else {
+			failed = append(failed, r.alt.ID)
+			lastErr = r.err
+			if r.fetch && core.SourceRetryAt(r.err).IsZero() {
+				m.recordTimeline(s, TimelineEvent{
+					Kind:    "candidate",
+					Level:   "warn",
+					Failing: true,
+					Message: "Candidate failed: " + releaseLabel(r.alt),
+					Detail:  OwnerError(r.err),
+				})
+			}
+			stage := "startup"
+			if swap {
+				stage = "failover"
+			}
+			if isNeedsEncodingRejection(r.err) {
+				m.log.Debug("alternate candidate requires video encoding", "stage", stage, "session", s.id, "release", r.alt.Name, "err", r.err)
+			} else if core.SourceRetryAt(r.err).IsZero() {
+				m.log.Warn("alternate candidate failed", "stage", stage, "session", s.id, "release", r.alt.Name, "err", r.err)
+			}
 		}
-		stage := "startup"
-		if swap {
-			stage = "failover"
-		}
-		m.log.Warn("alternate candidate failed", "stage", stage, "session", s.id, "release", r.alt.Name, "err", r.err)
-		for running < width && s.canRaceFallback(cands, next, running) && (held == nil || (s.compareFallbackQuality(held.res.Release, cands[next]) == 0 && m.attemptAllowed(next))) {
+		for running < width && budget.available() && s.canRaceFallback(cands, next, running) && (held == nil || (s.compareFallbackQuality(held.res.Release, cands[next]) == 0 && m.attemptAllowed(next))) {
 			launch()
 		}
 	}
@@ -204,12 +246,15 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 	if held != nil {
 		return held, failed, nil
 	}
+	if databaseErr != nil {
+		return nil, failed, preparingOpen(databaseErr)
+	}
 	return nil, failed, lastErr
 }
 
 // drainRace waits for the remaining racers, releases any that opened and
 // records the ones that failed so later failovers skip them. Racers that
-// were only cancelled are left untried.
+// were only cancelled or rejected solely for needing video encoding are left untried.
 func (m *Manager) drainRace(s *session, results chan raceResult, n int) {
 	m.mu.Lock()
 	track := !m.closed
@@ -226,7 +271,7 @@ func (m *Manager) drainRace(s *session, results chan raceResult, n int) {
 			switch {
 			case r.err == nil && r.g != nil:
 				m.dropGeneration(r.g)
-			case r.err != nil && !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, errStandbyNeedsEncoding):
+			case r.err != nil && !transientDatabaseOpen(r.err) && !errors.Is(r.err, context.Canceled) && !isNeedsEncodingRejection(r.err):
 				s.mu.Lock()
 				if !slices.Contains(s.tried, r.alt.ID) {
 					s.tried = append(s.tried, r.alt.ID)
@@ -253,11 +298,27 @@ type initialRaceOutcome struct {
 	fallbackBurned bool
 	audioFallback  bool
 	failed         []string
+	staleFailed    []string
 	audioRejected  []core.Release
 	attempted      int
 	lastErr        error
+	databaseErr    error
+	cooldown       *core.PlaybackCooldownError
+	unsettled      bool
 	allUncached    bool
 	remaining      []core.Release
+}
+
+type initialVideoCopyKey struct{}
+
+func initialAlternateOrder(s *session, videoCopy map[string]bool, a, b core.Release) int {
+	if videoCopy[a.ID] != videoCopy[b.ID] {
+		if videoCopy[a.ID] {
+			return -1
+		}
+		return 1
+	}
+	return s.compareFallbackQuality(a, b)
 }
 
 // raceInitialAlternates opens untried, non-on-demand alternates concurrently
@@ -267,8 +328,14 @@ type initialRaceOutcome struct {
 // untouched. Any alternates ineligible for racing (on-demand add-on links or
 // releases needing unknown-audio probe accounting) are returned in remaining
 // for the sequential loop.
-func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, profile core.QualityProfile, tried []string, audioRejected []core.Release, alternates []core.Release, fallback func(int64) core.MediaInfo, width, maxBudget int) initialRaceOutcome {
-	if m.deps.FetchNZB == nil || len(alternates) < 2 {
+func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, profile core.QualityProfile, tried []string, audioRejected []core.Release, alternates []core.Release, fallback func(int64) core.MediaInfo, width, maxBudget int) (out initialRaceOutcome) {
+	videoCopy, _ := openCtx.Value(initialVideoCopyKey{}).(map[string]bool)
+	canRace := func(cands []core.Release, next, running int) bool {
+		return next < len(cands) && (running == 0 || initialAlternateOrder(s, videoCopy, cands[next-1], cands[next]) == 0)
+	}
+	var cooldown core.EarliestSourceCooldown
+	defer func() { out.cooldown = cooldown.Failure() }()
+	if m.deps.FetchNZB == nil || len(alternates) == 0 {
 		return initialRaceOutcome{remaining: alternates, allUncached: true}
 	}
 	m.mu.Lock()
@@ -287,10 +354,16 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 	var cands, remaining []core.Release
 	var skipped []string
 	gate := m.preferenceGate(s, tried)
+	cfg := m.config().Resolver
+	usenetFirst := strings.EqualFold(strings.TrimSpace(cfg.SourcePreference), "usenet") &&
+		(cfg.SourceAlwaysFirst || isAutoVersionSelector(s.prefer))
 	for _, alt := range alternates {
+		if usenetFirst && alt.Protocol != core.ProtocolUsenet {
+			continue
+		}
 		if alt.ID == "" || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(s, alt) ||
 			slices.Contains(tried, alt.ID) || slices.Contains(s.caps.BroadcastExclude, alt.ID) ||
-			openFailed[alt.ID] || m.titleReleaseRejected(openCtx, s.ident.key, alt) || audioExcluded(audioRejected, alt) || !releaseMatchesTitle(alt, s.title) {
+			openFailed[alt.ID] || m.titleReleaseRejected(openCtx, s.ident.key, alt) || audioExcluded(audioRejected, alt) || !m.releaseMatchesTitle(openCtx, alt, s.title) {
 			continue
 		}
 		if m.releaseNamesakeRejected(openCtx, s, alt) {
@@ -308,31 +381,54 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				continue
 			}
 		}
-		if len(remaining) > 0 && s.compareFallbackQuality(remaining[0], alt) < 0 ||
+		if len(remaining) > 0 && initialAlternateOrder(s, videoCopy, remaining[0], alt) < 0 &&
+			(videoCopy[remaining[0].ID] != videoCopy[alt.ID] || len(verifiedAlternate(openCtx, alt)) == 0) ||
 			maxBudget > 0 && len(cands) >= maxBudget {
 			remaining = append(remaining, alt)
 			continue
 		}
 		cands = append(cands, alt)
 	}
-	if len(cands) < 2 {
+	// A verified candidate can open immediately. Keep cold candidates
+	// available if the verified ones fail, without starting a provider grab.
+	readyCount := 0
+	for _, alt := range cands {
+		if videoCopy[alt.ID] == videoCopy[cands[0].ID] && len(verifiedAlternate(openCtx, alt)) > 0 {
+			readyCount++
+		}
+	}
+	if readyCount > 0 {
+		ready := make([]core.Release, 0, readyCount)
+		for _, alt := range cands {
+			if videoCopy[alt.ID] == videoCopy[cands[0].ID] && len(verifiedAlternate(openCtx, alt)) > 0 {
+				ready = append(ready, alt)
+			} else {
+				remaining = append(remaining, alt)
+			}
+		}
+		cands = ready
+	}
+	if len(cands) < 2 && readyCount == 0 {
 		return initialRaceOutcome{failed: skipped, remaining: alternates, allUncached: true}
 	}
 	rctx, cancel := context.WithCancel(core.WithIndexerPurpose(openCtx, core.IndexerPurposePlayback))
 	results := make(chan initialRaceResult, len(cands))
-	altSel, altFallback := s.alternateMeta()
+	altSel, altFallback, screen := s.alternateMeta()
+	hasNext := len(cands)+len(remaining) > 1
 	next, running := 0, 0
 	launch := func() {
 		alt := cands[next]
 		next++
 		running++
 		go func() {
-			nzb, err := m.deps.FetchNZB(rctx, alt)
+			fetchCtx, cancelFetch := coldAlternateFetchContext(rctx, s, alt, hasNext)
+			nzb, err := m.fetchAlternate(fetchCtx, alt, m.deps.FetchNZB)
+			cancelFetch()
 			if err != nil {
 				results <- initialRaceResult{alt: alt, err: err, fetch: true}
 				return
 			}
-			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, Title: s.ident.key, Release: alt, NZB: nzb, ResolvedAt: m.now()}
+			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, Screen: screen, Title: s.ident.key, Release: alt, NZB: nzb, HealthVerified: len(verifiedAlternate(rctx, alt)) > 0, ResolvedAt: m.now()}
 			if len(res.NZB) > 0 {
 				res.Release.SourceHash = fmt.Sprintf("%x", sha256.Sum256(res.NZB))
 			}
@@ -341,13 +437,13 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				return
 			}
 			cached := m.persistedProbe(rctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
-			g, err := m.openGeneration(rctx, s, res, fallback, cached)
+			g, err := m.openGenerationRetryDatabase(rctx, s, res, fallback, cached)
 			if err != nil {
 				results <- initialRaceResult{alt: res.Release, err: err}
 				return
 			}
 			if m.videoOff(s.caps) {
-				if dec, needs := m.probedNeedsVideoTranscode(g.infoSnapshot(), s.caps); needs {
+				if dec, needs := m.sourceNeedsVideoTranscode(rctx, g.infoSnapshot(), s.caps); needs {
 					reason := core.ErrVideoTranscodingDisabled.Error()
 					if dec.Reason != "" {
 						reason += " (" + dec.Reason + ")"
@@ -360,7 +456,11 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 						Detail:  reason,
 					})
 					m.dropGeneration(g)
-					results <- initialRaceResult{alt: res.Release, err: core.ErrVideoTranscodingDisabled}
+					err := core.ErrVideoTranscodingDisabled
+					if dec.Reason != "" {
+						err = fmt.Errorf("%w (%s)", err, dec.Reason)
+					}
+					results <- initialRaceResult{alt: res.Release, err: err}
 					return
 				}
 			}
@@ -386,10 +486,10 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 			results <- initialRaceResult{alt: res.Release, g: g, burned: burned, preferOK: preferOK, audioReject: !audioOK}
 		}()
 	}
-	for running < width && s.canRaceFallback(cands, next, running) && openCtx.Err() == nil {
+	for running < width && canRace(cands, next, running) && openCtx.Err() == nil {
 		launch()
 	}
-	out := initialRaceOutcome{
+	out = initialRaceOutcome{
 		failed:      skipped,
 		allUncached: true,
 		remaining:   remaining,
@@ -471,7 +571,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				} else {
 					m.dropGeneration(r.g)
 				}
-				for running < width && s.canRaceFallback(cands, next, running) && openCtx.Err() == nil {
+				for running < width && canRace(cands, next, running) && openCtx.Err() == nil {
 					launch()
 				}
 				continue
@@ -494,16 +594,29 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 			out.lastErr = openCtx.Err()
 			return out
 		}
+		if transientDatabaseOpen(r.err) {
+			out.databaseErr = r.err
+			for running < width && canRace(cands, next, running) && openCtx.Err() == nil {
+				launch()
+			}
+			continue
+		}
 		out.failed = append(out.failed, r.alt.ID)
 		if r.audioReject {
 			out.audioRejected = append(out.audioRejected, r.alt)
+		} else if !errors.Is(r.err, core.ErrReleaseIdentity) && !errors.Is(r.err, core.ErrVersionUnavailable) && !errors.Is(r.err, context.DeadlineExceeded) && !errors.Is(r.err, core.ErrDebridThrottled) {
+			out.staleFailed = append(out.staleFailed, r.alt.ID)
 		}
 		if !errors.Is(r.err, core.ErrWrongContent) {
 			out.attempted++
 		}
 		out.lastErr = r.err
+		cooldown.Add(r.err)
+		out.unsettled = out.unsettled || !settledCooldownCandidate(r.err)
 		out.allUncached = out.allUncached && errors.Is(r.err, core.ErrNotCached)
-		if r.fetch {
+		if !core.SourceRetryAt(r.err).IsZero() {
+			// The account transition already records this refusal.
+		} else if r.fetch {
 			m.log.Warn("alternate nzb fetch failed", "session", s.id, "release", r.alt.Name, "err", r.err)
 			m.recordTimeline(s, TimelineEvent{
 				Kind:    "candidate",
@@ -515,7 +628,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 		} else {
 			m.log.Warn("release failed to open", "session", s.id, "release", r.alt.Name, "err", r.err)
 		}
-		for running < width && s.canRaceFallback(cands, next, running) && openCtx.Err() == nil {
+		for running < width && canRace(cands, next, running) && openCtx.Err() == nil {
 			launch()
 		}
 	}
@@ -541,7 +654,7 @@ func (m *Manager) drainInitialRace(s *session, results chan initialRaceResult, n
 			switch {
 			case r.err == nil && r.g != nil:
 				m.dropGeneration(r.g)
-			case r.err != nil && !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, errRuntimeMismatchDeferred):
+			case r.err != nil && !transientDatabaseOpen(r.err) && !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, errRuntimeMismatchDeferred):
 				s.mu.Lock()
 				if !slices.Contains(s.tried, r.alt.ID) {
 					s.tried = append(s.tried, r.alt.ID)

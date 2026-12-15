@@ -31,6 +31,19 @@ type fakeRuntime struct {
 	inst   Installed
 }
 
+func (f *fakeRuntime) open(inst Installed) (Runtime, error) {
+	f.mu.Lock()
+	f.inst = inst
+	f.mu.Unlock()
+	return f, nil
+}
+
+func (f *fakeRuntime) installed() Installed {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inst
+}
+
 func (f *fakeRuntime) Call(ctx context.Context, req Request) (Response, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, req)
@@ -94,7 +107,6 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	env := &testEnv{fake: &fakeRuntime{routes: map[string]func(Request) (Response, error){}},
 		reg: extend.New(), tools: tools.NewCatalogue(), lead: true}
-	env.fake.inst = Installed{}
 	m, err := New(Deps{
 		DB: store.OpenTest(t), Registry: env.reg, Tools: env.tools,
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -107,14 +119,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.RegisterRuntime("hosted", func(inst Installed) (Runtime, error) {
-		env.fake.inst = inst
-		return env.fake, nil
-	})
-	m.RegisterRuntime("remote", func(inst Installed) (Runtime, error) {
-		env.fake.inst = inst
-		return env.fake, nil
-	})
+	m.RegisterRuntime("hosted", env.fake.open)
+	m.RegisterRuntime("remote", env.fake.open)
 	env.m = m
 	t.Cleanup(func() {
 		env.m.cancelActionJobs("")
@@ -289,6 +295,49 @@ func TestFailurePolicyDisables(t *testing.T) {
 	}
 	if h, err := env.m.CheckHealth(ctx, rec.ID); err != nil || h.Status != "ok" {
 		t.Fatalf("health after re-enable: %+v %v", h, err)
+	}
+}
+
+func TestSuccessClearsFailureWindow(t *testing.T) {
+	env := newTestEnv(t)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	env.m.now = func() time.Time { return now }
+	ctx := context.Background()
+	rec := env.installHello(t, "1.0.0")
+	setFail := func(err error) {
+		env.fake.mu.Lock()
+		env.fake.fail = err
+		env.fake.mu.Unlock()
+	}
+	check := func() {
+		_, _ = env.m.CheckHealth(ctx, rec.ID)
+		now = now.Add(10 * time.Second)
+	}
+	setFail(errors.New("boom"))
+	for i := 0; i < 4; i++ {
+		check()
+	}
+	setFail(nil)
+	check()
+	setFail(errors.New("boom"))
+	check()
+	got, err := env.m.Get(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Enabled {
+		t.Fatal("plugin disabled by failures separated by a success")
+	}
+	// Four more in a row after that one make five consecutive: disabled.
+	for i := 0; i < 4; i++ {
+		check()
+	}
+	got, err = env.m.Get(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Enabled {
+		t.Fatal("plugin should be disabled after five failures in a row")
 	}
 }
 

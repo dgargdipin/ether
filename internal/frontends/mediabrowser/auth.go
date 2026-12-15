@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -52,12 +53,6 @@ func (i *instance) identityContext(r *http.Request) context.Context {
 type verifiedDeviceKey struct{}
 
 func device(r *http.Request) frontend.Device {
-	if stored, ok := r.Context().Value(verifiedDeviceKey{}).(frontend.Device); ok {
-		if stored.Language == "" {
-			stored.Language = r.Header.Get("Accept-Language")
-		}
-		return stored
-	}
 	p, _ := authhdr.MediaBrowser(r.Header.Get("Authorization"))
 	if len(p) == 0 {
 		p, _ = authhdr.MediaBrowser(r.Header.Get("X-Emby-Authorization"))
@@ -78,9 +73,85 @@ func device(r *http.Request) frontend.Device {
 		}
 		return ""
 	}
+	culture := cmp.Or(get("Culture", "X-Emby-Language"), r.Header.Get("X-MediaBrowser-Language"), r.Header.Get("Accept-Language"))
+	if stored, ok := r.Context().Value(verifiedDeviceKey{}).(frontend.Device); ok {
+		stored.Language = cmp.Or(culture, stored.Language)
+		return stored
+	}
 	client := get("Client", "X-Emby-Client")
-	return frontend.Device{ID: get("DeviceId", "X-Emby-Device-Id"), Client: client, Product: client, Version: get("Version", "X-Emby-Client-Version"), DeviceName: get("Device", "X-Emby-Device-Name"), Language: r.Header.Get("Accept-Language")}
+	name := get("Device", "X-Emby-Device-Name")
+	platform := platformFromRequest(client, r.UserAgent())
+	if platform == "" || platform == "Android" {
+		switch reported := platformFromRequest("", name); reported {
+		case "Android TV", "Fire TV", "tvOS", "iOS", "iPadOS", "macOS":
+			platform = reported
+		default:
+			if platform == "" && strings.EqualFold(name, "Android") {
+				platform = "Android"
+			}
+		}
+	}
+	return frontend.Device{
+		ID:         get("DeviceId", "X-Emby-Device-Id"),
+		Client:     client,
+		Product:    client,
+		Version:    get("Version", "X-Emby-Client-Version"),
+		DeviceName: name,
+		Platform:   platform,
+		Language:   culture,
+	}
+}
 
+func isDesktopMediaBrowserClient(client string) bool {
+	c := strings.ToLower(strings.TrimSpace(client))
+	return c == "jmp" || strings.Contains(c, "jellyfin media player") || strings.Contains(c, "jellyfin desktop") ||
+		strings.Contains(c, "emby theater") || strings.Contains(c, "emby theatre")
+}
+
+// platformFromRequest supplies platform clues missing from MediaBrowser
+// authorization. Desktop WebView shells (QtWebEngine, Electron) stay Desktop
+// rather than Web so browser rules do not apply to native desktop players.
+func platformFromRequest(client, userAgent string) string {
+	ua := strings.ToLower(userAgent)
+	switch {
+	case strings.Contains(ua, "tvos"), strings.Contains(ua, "apple tv"), strings.Contains(ua, "appletv"), strings.Contains(ua, "apple-tv"):
+		return "tvOS"
+	case strings.Contains(ua, "fire tv"), strings.Contains(ua, "firetv"), strings.Contains(ua, "fire-tv"):
+		return "Fire TV"
+	case strings.Contains(ua, "android tv"), strings.Contains(ua, "androidtv"), strings.Contains(ua, "android-tv"),
+		strings.Contains(ua, "google tv"), strings.Contains(ua, "googletv"), strings.Contains(ua, "google-tv"):
+		return "Android TV"
+	case strings.Contains(ua, "roku"):
+		return "Roku"
+	case strings.Contains(ua, "tizen"):
+		return "Tizen"
+	case strings.Contains(ua, "webos"):
+		return "webOS"
+	case strings.Contains(ua, "qtwebengine"), strings.Contains(ua, "electron"),
+		strings.Contains(ua, "jellyfinmediaplayer"), strings.Contains(ua, "embytheater"):
+		return "Desktop"
+	case strings.HasPrefix(ua, "mozilla/") && !strings.Contains(ua, "; wv"):
+		if isDesktopMediaBrowserClient(client) {
+			return "Desktop"
+		}
+		return "Web"
+	case strings.Contains(ua, "ipad"):
+		return "iPadOS"
+	case strings.Contains(ua, "iphone"), strings.Contains(ua, "ios"):
+		return "iOS"
+	case strings.Contains(ua, "android"),
+		strings.EqualFold(strings.TrimSpace(client), "Findroid"),
+		strings.EqualFold(strings.TrimSpace(client), "Streamyfin") && strings.HasPrefix(ua, "okhttp/"):
+		return "Android"
+	case strings.Contains(ua, "mac os"), strings.Contains(ua, "macos"), strings.Contains(ua, "macintosh"):
+		return "macOS"
+	case strings.Contains(ua, "windows"), strings.Contains(ua, "win64"), strings.Contains(ua, "win32"):
+		return "Windows"
+	case strings.Contains(ua, "linux"):
+		return "Linux"
+	default:
+		return ""
+	}
 }
 
 func isJellyfinRoku(dev frontend.Device) bool {
@@ -125,11 +196,18 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, string, erro
 		if grants, ok := i.host.Identity.(frontend.GrantDeviceIdentity); ok {
 			claim := device(r)
 			boundViewer, stored, _, bindingErr := grants.ResolveGrantDevice(r.Context(), token, claim.ID)
+			if temporaryIdentityFailure(bindingErr) {
+				i.logIdentityFailure("device-binding", bindingErr)
+				return nil, "", bindingErr
+			}
 			// Device ids are form-decoded ("+" is a space, as Jellyfin does).
 			// A grant issued before that stored the literal "+" form.
 			if legacy := strings.ReplaceAll(claim.ID, " ", "+"); bindingErr != nil && legacy != claim.ID {
 				if bv, st, _, e := grants.ResolveGrantDevice(r.Context(), token, legacy); e == nil {
 					boundViewer, stored, bindingErr, claim.ID = bv, st, nil, legacy
+				} else if temporaryIdentityFailure(e) {
+					i.logIdentityFailure("device-binding", e)
+					return nil, "", e
 				}
 			}
 			// Jellyfin for Android's native player signs requests with the
@@ -137,6 +215,9 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, string, erro
 			if base, ok := userScopedDeviceID(claim.ID, v.ID); bindingErr != nil && ok {
 				if bv, st, _, e := grants.ResolveGrantDevice(r.Context(), token, base); e == nil {
 					boundViewer, stored, bindingErr, claim.ID = bv, st, nil, base
+				} else if temporaryIdentityFailure(e) {
+					i.logIdentityFailure("device-binding", e)
+					return nil, "", e
 				}
 			}
 			// Roku appends the sanitized User.Name from the sign-in response
@@ -146,6 +227,9 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, string, erro
 				if base, ok := rokuBaseDeviceID(claim.ID, frontend.ViewerDisplayName(v)); ok {
 					if bv, st, _, e := grants.ResolveGrantDevice(r.Context(), token, base); e == nil && isJellyfinRoku(st) {
 						boundViewer, stored, bindingErr, claim.ID = bv, st, nil, base
+					} else if temporaryIdentityFailure(e) {
+						i.logIdentityFailure("device-binding", e)
+						return nil, "", e
 					}
 				}
 			}
@@ -157,6 +241,9 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, string, erro
 			if bindingErr != nil && i.protocol == "jellyfin" && frontend.JellyfinAndroidTVClient(claim.Client) {
 				if bv, st, _, e := grants.ResolveGrantDevice(r.Context(), token, ""); e == nil && frontend.JellyfinAndroidTVClient(st.Client) {
 					boundViewer, stored, bindingErr, claim.ID = bv, st, nil, st.ID
+				} else if temporaryIdentityFailure(e) {
+					i.logIdentityFailure("device-binding", e)
+					return nil, "", e
 				}
 			}
 			if bindingErr != nil || boundViewer == nil || boundViewer.ID != v.ID || stored.ID == "" || (claim.ID != "" && claim.ID != stored.ID) {
@@ -171,7 +258,10 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, string, erro
 			if claim.Version != "" {
 				stored.Version = claim.Version
 			}
-			stored.DeviceName, stored.Platform, stored.Language = claim.DeviceName, claim.Platform, claim.Language
+			if claim.Platform != "" {
+				stored.Platform = claim.Platform
+			}
+			stored.DeviceName, stored.Language = claim.DeviceName, claim.Language
 			*r = *r.WithContext(context.WithValue(r.Context(), verifiedDeviceKey{}, stored))
 			v = boundViewer
 		}
@@ -568,7 +658,9 @@ func (i *instance) authSessionDTO(r *http.Request, v *frontend.Viewer) map[strin
 	return session
 }
 func identityError(w http.ResponseWriter, err error) {
-	if errors.Is(err, frontend.ErrRateLimited) {
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		http.Error(w, "Sign-in is temporarily unavailable. Try again later.", http.StatusServiceUnavailable)
+	} else if errors.Is(err, frontend.ErrRateLimited) {
 		http.Error(w, "Too Many Requests", 429)
 	} else {
 		http.Error(w, "Unauthorized", 401)
@@ -589,7 +681,7 @@ func (i *instance) logIdentityFailure(stage string, err error) {
 		reason = "canceled"
 	case errors.Is(err, frontend.ErrRateLimited):
 		reason = "rate-limited"
-	case errors.Is(err, frontend.ErrIdentityUnavailable):
+	case temporaryIdentityFailure(err):
 		reason = "unavailable"
 	}
 	i.host.Log.Debug("MediaBrowser authentication failed", "stage", stage, "reason", reason)

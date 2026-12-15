@@ -240,12 +240,13 @@ func TestApplyRemoteNotifiesWithoutExport(t *testing.T) {
 	ctx := context.Background()
 	s := New(store.OpenTest(t), Options{})
 	var got []Event
-	s.Subscribe(func(ev Event) { got = append(got, ev) })
+	flush, _ := subscribeTest(t, s, func(ev Event) { got = append(got, ev) })
 	key := core.MovieKey(4)
 	watched := true
 	if err := s.ApplyRemote(ctx, 6, key, &watched, time.Unix(10, 0), nil, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
+	flush()
 	if len(got) != 1 || got[0].Kind != EventScrobble || !got[0].Imported || !got[0].Account {
 		t.Fatalf("events %+v", got)
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -37,7 +38,7 @@ func (s surfaceIdentity) Resolve(ctx context.Context, credential string) (*core.
 	}
 	viewer, err := s.resolver.Resolve(ctx, string(s.surface), credential)
 	s.observeTraktUse(ctx, viewer, err)
-	return viewer, err
+	return viewer, identityLookupErr(err)
 }
 
 func (s surfaceIdentity) observeTraktUse(ctx context.Context, viewer *core.Viewer, err error) {
@@ -164,14 +165,15 @@ func (s surfaceIdentity) ResolveDevice(ctx context.Context, credential string, d
 	}
 	viewer, expires, err := s.grants.ResolveDevice(ctx, string(s.surface), credential, device)
 	s.observeTraktUse(ctx, viewer, err)
-	return viewer, expires, err
+	return viewer, expires, identityLookupErr(err)
 }
 
 func (s surfaceIdentity) ResolveGrantDevice(ctx context.Context, credential, claim string) (*core.Viewer, core.Device, time.Time, error) {
 	if s.surface == "" || s.policy.ExternalIdentity || s.grants == nil {
 		return nil, core.Device{}, time.Time{}, core.ErrUnauthorized
 	}
-	return s.grants.ResolveGrantDevice(ctx, string(s.surface), credential, claim)
+	viewer, device, expires, err := s.grants.ResolveGrantDevice(ctx, string(s.surface), credential, claim)
+	return viewer, device, expires, identityLookupErr(err)
 }
 
 func (s surfaceIdentity) surfaceAppName(device core.Device) string {
@@ -209,6 +211,10 @@ func surfaceDisplayName(surface string) string {
 }
 
 func (s surfaceIdentity) allowApp(ctx context.Context, limiter *identity.LoginLimiter, key, app string) error {
+	return s.allowAttempt(ctx, limiter.AllowWithRetry, key, app)
+}
+
+func (s surfaceIdentity) allowAttempt(ctx context.Context, allow func(context.Context, string, netip.Addr) (bool, time.Duration, error), key, app string) error {
 	ip, ok := frontend.ClientIP(ctx)
 	if !ok || ip.IsUnspecified() || ip.IsMulticast() {
 		return core.ErrUnauthorized
@@ -216,7 +222,7 @@ func (s surfaceIdentity) allowApp(ctx context.Context, limiter *identity.LoginLi
 	if app == "" {
 		app = surfaceDisplayName(string(s.surface))
 	}
-	allowed, retry, err := limiter.AllowWithRetry(identity.WithRateLimitApp(ctx, app), key, ip)
+	allowed, retry, err := allow(identity.WithRateLimitApp(ctx, app), key, ip)
 	if err != nil {
 		return err
 	}
@@ -270,7 +276,7 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 	}
 	appName := s.surfaceAppName(device)
 	origUsername := username
-	if err := s.allowApp(ctx, s.login, origUsername, appName); err != nil {
+	if err := s.allowAttempt(ctx, s.login.AllowPasswordWithRetry, origUsername, appName); err != nil {
 		s.app.emitLoginFailed(username, "password", "rate_limited", clientName, string(s.surface), remoteIP)
 		return "", err
 	}
@@ -295,9 +301,13 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 		s.app.emitLoginSucceeded(viewerID, username, "grant", clientName, string(s.surface), remoteIP)
 		return tok, nil
 	}
-	viewer, link, err := s.local.Authenticate(ctx, username, password)
+	viewer, link, err := s.local.SignInPassword(ctx, username, password)
 	if err != nil {
-		s.app.emitLoginFailed(username, "password", "invalid_credentials", clientName, string(s.surface), remoteIP)
+		reason := "invalid_credentials"
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			reason = "unavailable"
+		}
+		s.app.emitLoginFailed(username, "password", reason, clientName, string(s.surface), remoteIP)
 		return "", err
 	}
 	// The grant is the sign-in. Login timestamps are recorded after the
@@ -401,6 +411,9 @@ func (s surfaceIdentity) SignInWithPlex(ctx context.Context, plexToken string, d
 }
 func (s surfaceIdentity) IssueRefresh(ctx context.Context, access string, device core.Device) (string, error) {
 	return s.grants.IssueRefresh(ctx, string(s.surface), access, device)
+}
+func (s surfaceIdentity) VerifyRefreshDevice(ctx context.Context, token string, device core.Device) (bool, error) {
+	return s.grants.VerifyRefreshDevice(ctx, string(s.surface), token, device)
 }
 func (s surfaceIdentity) Refresh(ctx context.Context, token string, device core.Device) (string, string, error) {
 	if err := s.allowApp(ctx, s.poll, "refresh", s.surfaceAppName(device)); err != nil {

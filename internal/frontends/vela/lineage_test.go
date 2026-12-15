@@ -49,6 +49,9 @@ func (s lineageIdentity) QuickConnectPollDevice(ctx context.Context, a string, d
 func (s lineageIdentity) Refresh(ctx context.Context, a string, d frontend.Device) (string, string, error) {
 	return s.grants.Refresh(ctx, "vela", a, d)
 }
+func (s lineageIdentity) VerifyRefreshDevice(ctx context.Context, token string, d frontend.Device) (bool, error) {
+	return s.grants.VerifyRefreshDevice(ctx, "vela", token, d)
+}
 func (s lineageIdentity) Revoke(ctx context.Context, a string) error {
 	return s.grants.RevokeGrant(ctx, 1, hash(a))
 }
@@ -139,7 +142,14 @@ func checkPairingLineage(t *testing.T) {
 	if err != nil || len(listed) != 1 || listed[0].Surface != "vela" {
 		t.Fatal("paired login missing from device list", err)
 	}
-	refreshed := call(i, "/auth/refresh", "", object{"idempotencyKey": "refresh", "refreshToken": second.RefreshToken, "device": d})
+	refreshRequest := object{"idempotencyKey": "refresh", "refreshToken": second.RefreshToken, "device": d}
+	refreshed := call(i, "/auth/refresh", "", refreshRequest)
+	remounted := newInstance()
+	remounted.routes()
+	retry := call(remounted, "/auth/refresh", "", refreshRequest)
+	if retry.Code != http.StatusOK || retry.Body.String() != refreshed.Body.String() {
+		t.Fatalf("refresh retry on a new instance: %d %s", retry.Code, retry.Body)
+	}
 	var next tokenPair
 	if refreshed.Code != 200 || json.Unmarshal(refreshed.Body.Bytes(), &next) != nil {
 		t.Fatal("refresh failed", refreshed.Body.String())

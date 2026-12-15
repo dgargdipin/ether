@@ -46,7 +46,7 @@ func digitalMovieYearMigration(d store.Dialect) string {
 UPDATE catalog_titles SET year=` + movieYearSQL(d, "debut.ts") + `, year_source='digital'
 FROM debut
 WHERE catalog_titles.key=debut.key AND type='movie' AND tmdb_id>0 AND detail=1 AND manual_type=''
- AND (catalog_titles.released_ts=0 OR debut.ts<catalog_titles.released_ts)
+ AND (catalog_titles.release_known=0 OR debut.ts<catalog_titles.released_ts)
  AND (year=0 OR year>` + movieYearSQL(d, "debut.ts") + `)
  AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year');`
 }
@@ -301,7 +301,7 @@ func (c *Catalog) rederiveStoredMovieYears(ctx context.Context) (int, error) {
 	}
 	dialect := store.DialectOf(c.db)
 	total := 0
-	n, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+movieYearSQL(dialect, "released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND released_ts<>0 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
+	n, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+movieYearSQL(dialect, "released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND release_known=1 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
 	if err != nil {
 		return 0, err
 	}
@@ -327,10 +327,10 @@ func (c *Catalog) settleUnchangedMovieYears(ctx context.Context) error {
 		return nil
 	}
 	month := movieReleaseMonthSQL(store.DialectOf(c.db))
-	if _, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND released_ts=0`, yearSourceNone); err != nil {
+	if _, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND release_known=0`, yearSourceNone); err != nil {
 		return err
 	}
-	_, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND NOT (detail=1 AND released_ts<>0 AND `+month+` BETWEEN 1 AND 3)`, yearSourceReleased)
+	_, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND NOT (detail=1 AND release_known=1 AND `+month+` BETWEEN 1 AND 3)`, yearSourceReleased)
 	return err
 }
 

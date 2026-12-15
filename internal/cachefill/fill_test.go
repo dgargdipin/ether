@@ -3,6 +3,7 @@ package cachefill
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
@@ -51,10 +53,14 @@ type engineFake struct {
 	opens  int
 	size   int // source size; 0 means 32 bytes
 	during func(context.Context)
+	opened func(context.Context)
 }
 
-func (e *engineFake) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
+func (e *engineFake) Open(ctx context.Context, id string, _ []byte) (core.MediaSource, error) {
 	e.opens++
+	if e.opened != nil {
+		e.opened(ctx)
+	}
 	return &sourceFake{Reader: bytes.NewReader(make([]byte, max(e.size, 32))), id: id}, nil
 }
 func (e *engineFake) Prefetch(context.Context, string, []byte, int64, int64) error {
@@ -145,6 +151,32 @@ func TestFillsPersistsAndReusesCompletedShelf(t *testing.T) {
 		t.Fatal("completed sources fetched again")
 	}
 }
+
+// Opening a resolved release can refresh its link, and a debrid refresh
+// can add the torrent again. Nobody waits on a fill, so that open keeps
+// the fill's background marks and never gets a viewer's add rights.
+func TestFillOpensSourcesAsBackgroundWork(t *testing.T) {
+	m, _, eng, _ := harness(t)
+	var reads []lane.Read
+	eng.opened = func(ctx context.Context) {
+		if !core.SpeculativeIndexerWork(ctx) {
+			t.Error("fill opened a source as foreground work")
+		}
+		reads = append(reads, lane.Of(ctx))
+	}
+	if err := m.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reads) == 0 {
+		t.Fatal("fill opened no source")
+	}
+	for _, r := range reads {
+		if r.Lane != lane.Background {
+			t.Fatalf("fill opened a source in lane %v (marks %v), want background", r.Lane, r.Marks)
+		}
+	}
+}
+
 func TestDisabledPreloadingNeverResolvesAndReleasesItsPins(t *testing.T) {
 	m, cfg, eng, res := harness(t)
 	cfg.PreloadEnabled = false
@@ -254,7 +286,7 @@ func TestFailedTitlesWithoutSourceDoNotFillTitleCap(t *testing.T) {
 	now := time.Now()
 	raw, _ := json.Marshal(*cfg)
 	m.mu.Lock()
-	m.settings = string(raw) // unchanged settings keep the failure backoff
+	m.settings = fmt.Sprintf("%x", sha256.Sum256(raw)) // unchanged settings keep the failure backoff
 	m.failed = map[core.RatingKey]failure{}
 	for _, k := range []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3), core.MovieKey(50)} {
 		m.items[k] = Item{Key: k, Title: fmt.Sprint(k), State: "failed", Updated: now}

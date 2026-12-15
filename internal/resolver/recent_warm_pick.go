@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -41,6 +42,7 @@ func playPickKey(req core.ResolveRequest) (warmPickKey, bool) {
 
 type recentWarmPick struct {
 	release    core.Release
+	profile    string
 	nzb        []byte
 	verified   bool
 	optimistic bool
@@ -53,7 +55,7 @@ func (s *Service) rememberWarmPick(key warmPickKey, res *core.Resolution, unveri
 		return
 	}
 	now := s.now()
-	pick := recentWarmPick{release: res.Release, nzb: bytes.Clone(res.NZB), verified: res.HealthVerified, optimistic: optimistic, expires: now.Add(recentWarmPickTTL)}
+	pick := recentWarmPick{release: res.Release, profile: res.ProfileIdentity, nzb: bytes.Clone(res.NZB), verified: res.HealthVerified, optimistic: optimistic, expires: now.Add(recentWarmPickTTL)}
 	pick.release.Fallbacks = nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -96,7 +98,7 @@ func (p recentWarmPick) matches(rel core.Release) bool {
 // choice, owner pins and release policy have been applied. Immediate reuse
 // requires verification and current rank equivalence. Other eligible picks
 // enter the last resort while normal validation runs.
-func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []candidate, pool *unverifiedPool, tr *Trace) *core.Resolution {
+func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []candidate, pool *unverifiedPool, tr *Trace, profileIdentity string) *core.Resolution {
 	if ctx.Err() != nil || len(ranked) == 0 || ranked[0].keys.addonOrder > 0 || ranked[0].rel.OpensOnDemand() {
 		return nil
 	}
@@ -113,20 +115,24 @@ func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []c
 	}
 	for i, c := range ranked {
 		if !pick.matches(c.rel) || tr.Candidates[c.trace].Rejected ||
-			drasticDowngrade(c, reference) || !samePreferenceTier(lead, c) ||
-			lead.keys.sourceBand != c.keys.sourceBand || !releasepolicy.Equivalent(lead.policy, c.policy) ||
+			drasticDowngrade(c, reference) ||
+			lead.keys.sourceBand != c.keys.sourceBand ||
 			s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) {
 			continue
 		}
 		if s.checkReleaseChoice(ctx, c.rel, pick.nzb) != nil {
 			continue
 		}
-		if !pick.verified || (i != 0 && !equivalentHedge(lead, c, margin)) {
+		if !pick.verified && (!samePreferenceTier(lead, c) || !releasepolicy.Equivalent(lead.policy, c.policy)) {
+			return nil
+		}
+		if !pick.verified || pick.profile != profileIdentity ||
+			(i != 0 && !equivalentHedge(lead, c, margin)) || !s.canReuseAutoWinner(key.title, ranked, i, tr) {
 			pool.warm = pick
 			return nil
 		}
 		ct := &tr.Candidates[c.trace]
-		ct.HealthChecked, ct.Healthy = true, true
+		ct.HealthChecked, ct.Healthy, ct.reusedVerified = true, true, true
 		return s.acceptResolution(ctx, key.title, ranked, i, pick.nzb, tr)
 	}
 	return nil
@@ -135,18 +141,18 @@ func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []c
 // reuseVerifiedPlay admits the preceding Play's exact NZB after its optimistic
 // check has populated the verification cache. Re-rank with the current request
 // so changed policy, client limits, and playback exclusions still apply.
-func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, prepared *core.Resolution, pick recentWarmPick, trace *Trace) *core.Resolution {
+func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, prepared *core.Resolution, pick recentWarmPick, library, feed []core.Release, trace *Trace) *core.Resolution {
 	// A single verified release cannot establish the best mobile quality.
-	if mobileAuto(req.Client) {
+	if !core.IsAutoVersionSelector(req.Prefer) || mobileAuto(req.Client) {
 		return nil
 	}
 	if prepared != nil && prepared.Title == req.Title.Key && len(prepared.NZB) > 0 &&
 		s.now().Before(prepared.ResolvedAt.Add(recentWarmPickTTL)) {
-		pick = recentWarmPick{release: prepared.Release, nzb: prepared.NZB}
+		pick = recentWarmPick{release: prepared.Release, profile: prepared.ProfileIdentity, nzb: prepared.NZB}
 	} else if !pick.optimistic {
 		return nil
 	}
-	if !rememberedVersionEligible(req.Client.Protocol, pick.release) {
+	if pick.profile != profile.SelectionIdentity() || !rememberedVersionEligible(req.Client.Protocol, pick.release) {
 		return nil
 	}
 	if pick.release.Protocol != core.ProtocolUsenet || len(pick.nzb) == 0 ||
@@ -161,22 +167,41 @@ func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest
 			rel.SourceHash != "" && pick.release.SourceHash != "" && rel.SourceHash != pick.release.SourceHash) {
 		return nil
 	}
+	cached, ok := s.searchEntryFor(search)
+	if !ok || cached.incomplete {
+		return nil
+	}
+	pool := slices.Concat(cached.results, library, feed)
+	if prepared != nil {
+		pool = withRelease(pool, prepared.Release)
+		pool = append(pool, prepared.Alternates...)
+	}
+	pool = withRelease(pool, pick.release)
 	local := *trace
 	local.Candidates = nil
-	core.NotePrivate(ctx, []core.Release{pick.release})
-	ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, search, profile, []core.Release{pick.release}, &local, "", false)
+	core.NotePrivate(ctx, pool)
+	ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, search, profile, pool, &local, "", false)
 	if err != nil || len(ranked) == 0 {
 		return nil
 	}
-	c := ranked[0]
+	favorRequestedSource(ranked, req.Client)
+	prioritizeOwnerTracksAt(ranked, declaredHeight(req.Client))
+	rankAutoVideoCopy(ranked)
+	i := slices.IndexFunc(ranked, func(c candidate) bool { return pick.matches(c.rel) })
+	if i < 0 || !s.canReuseAutoWinner(req.Title.Key, ranked, i, &local) {
+		return nil
+	}
+	c := ranked[i]
+	if core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed {
+		return nil
+	}
 	if c.identityWeak || c.identityConflict || c.audioUnverified || !pick.matches(c.rel) ||
 		s.checkReleaseChoice(ctx, c.rel, pick.nzb) != nil || ctx.Err() != nil {
 		return nil
 	}
 	ct := &local.Candidates[c.trace]
-	ct.HealthChecked, ct.Healthy = true, true
-	ct.Reason = "reused verified play selection"
+	ct.HealthChecked, ct.Healthy, ct.reusedVerified = true, true, true
 	*trace = local
 	trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: "verified-play", Count: 1})
-	return s.acceptResolution(ctx, req.Title.Key, ranked, 0, bytes.Clone(pick.nzb), trace)
+	return s.acceptResolution(ctx, req.Title.Key, ranked, i, bytes.Clone(pick.nzb), trace)
 }

@@ -4,14 +4,11 @@ import {
   SearchSelect,
   SettingsSection,
   Spinner,
-  Switch,
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { RefreshCw, X } from "lucide-react";
-import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
-import { secretConfigured } from "../../components/IntegrationAccount";
 import { ErrorPanel, MutationError } from "../../components/feedback";
 import { NumberInput, PasswordInput } from "../../components/fields";
 import { Section } from "../../components/layout";
@@ -19,7 +16,7 @@ import { TitleSearch } from "../../components/pickers";
 import { titleSubtitle } from "../../components/Poster";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
-import { localized, t, tn, tx } from "../../i18n";
+import { localized, t, tn } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { apiFetch, errorMessage } from "../../lib/api";
 import type { TitleCard } from "../../lib/contract";
@@ -130,6 +127,7 @@ export function RatingSources({
   draftRef.current = draft;
   const providerDraftKeys = useRef<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const [savedRevision, setSavedRevision] = useState(0);
   const [error, setError] = useState<unknown>(null);
 
   // The metadata page shares its workspace with Artwork and Episode order.
@@ -155,10 +153,25 @@ export function RatingSources({
     const write = async () => {
       const body = draftRef.current;
       if (!body) return;
-      const payload = setup ? { ...body, enabled: true } : body;
       setSaving(true);
       setError(null);
       try {
+        // The integration owns the provider, keys and on/off switch. Keep the
+        // saved connection when changing how scores are shown in Metadata.
+        const latest = accountOnIntegrations
+          ? await apiFetch<RatingSettings>("/discovery/ratings/settings")
+          : body;
+        const payload = setup
+          ? { ...body, enabled: true }
+          : accountOnIntegrations
+            ? {
+                ...latest,
+                critic: body.critic,
+                audience: body.audience,
+                missing: body.missing,
+                cacheHours: body.cacheHours,
+              }
+            : body;
         const next = await apiFetch<RatingSettings>("/discovery/ratings/settings", {
           method: "PUT",
           body: JSON.stringify(payload),
@@ -170,6 +183,7 @@ export function RatingSources({
         } else {
           doc.setData(next);
         }
+        setSavedRevision((revision) => revision + 1);
         toast.success(t("Rating sources saved"));
       } catch (e) {
         setError(e);
@@ -211,6 +225,7 @@ export function RatingSources({
   };
   const providerRow = (
     <SettingsRow
+      setting="ratings-provider"
       title={<label htmlFor="ratings-provider">{t("Provider")}</label>}
       description={t(
         "OMDb has IMDb, Rotten Tomatoes critics and Metacritic. MDBList adds audience and Letterboxd scores.",
@@ -247,6 +262,7 @@ export function RatingSources({
   );
   const keyRow = (
     <SettingsRow
+      setting="ratings-api-key"
       stacked
       title={<label htmlFor="ratings-key">{t("API key")}</label>}
       description={
@@ -273,14 +289,7 @@ export function RatingSources({
     return (
       <>
         {setup && error ? <MutationError error={error} /> : null}
-        <SettingsSection
-          title={undefined}
-          footer={
-            <Link to="/metadata/ratings" className="text-sm text-primary underline">
-              {t("Choose which scores apps show")}
-            </Link>
-          }
-        >
+        <SettingsSection>
           {mdblistEndpoint ? (
             <p className="[overflow-wrap:anywhere] px-5 pt-3 text-xs text-fg-muted">
               {t("MDBList uses a custom endpoint ({variable}): {url}", {
@@ -292,6 +301,7 @@ export function RatingSources({
           {providerRow}
           {keyRow}
           <SettingsRow
+            setting="ratings-backup-provider"
             title={<label htmlFor="ratings-backup">{t("Backup ratings provider")}</label>}
             control={
               <div className="sm:w-72">
@@ -319,6 +329,7 @@ export function RatingSources({
           />
           {draft.backupProvider && (
             <SettingsRow
+              setting="ratings-backup-api-key"
               stacked
               title={<label htmlFor="ratings-backup-key">{t("Backup API key")}</label>}
               control={
@@ -359,47 +370,6 @@ export function RatingSources({
                 "Show IMDb and Rotten Tomatoes scores. Missing scores stay blank. The provider's US content rating (such as TV-G) also rates titles TMDB leaves unrated.",
               )}
             >
-              <SettingsRow
-                title={<label htmlFor="ratings-enabled">{t("External ratings")}</label>}
-                description={
-                  draft.enabled
-                    ? t("On: apps show the scores chosen below.")
-                    : t("Off: apps show the catalogue rating.")
-                }
-                control={
-                  <Switch
-                    id="ratings-enabled"
-                    aria-label={t("External ratings")}
-                    checked={draft.enabled}
-                    onChange={(e) => set({ enabled: e.currentTarget.checked })}
-                  />
-                }
-              />
-              {accountOnIntegrations ? null : providerRow}
-              {accountOnIntegrations ? (
-                <SettingsRow
-                  title={t("Account")}
-                  description={
-                    secretConfigured(draft.apiKey) ? (
-                      <Link to="/services/ratings" className="text-primary underline">
-                        {draft.provider === "mdblist"
-                          ? t("MDBList connected")
-                          : t("OMDb connected")}
-                      </Link>
-                    ) : (
-                      tx("Connect OMDb or MDBList in {link}.", {
-                        link: (
-                          <Link to="/services/ratings" className="text-primary underline">
-                            {t("Integrations")}
-                          </Link>
-                        ),
-                      })
-                    )
-                  }
-                />
-              ) : (
-                keyRow
-              )}
               {(
                 [
                   ["critic", t("Plex rating"), t("The main score on a title's page.")],
@@ -408,6 +378,9 @@ export function RatingSources({
               ).map(([key, label, hint]) => (
                 <SettingsRow
                   key={key}
+                  setting={
+                    key === "critic" ? "ratings-plex-rating" : "ratings-plex-audience-rating"
+                  }
                   title={<label htmlFor={`ratings-${key}`}>{label}</label>}
                   description={hint}
                   control={
@@ -428,6 +401,7 @@ export function RatingSources({
                 />
               ))}
               <SettingsRow
+                setting="ratings-when-missing"
                 title={<label htmlFor="ratings-missing">{t("When a rating is missing")}</label>}
                 control={
                   <div className="w-full sm:w-72">
@@ -446,6 +420,7 @@ export function RatingSources({
                 }
               />
               <SettingsRow
+                setting="ratings-keep-scores-for"
                 title={<label htmlFor="ratings-cache">{t("Keep scores for")}</label>}
                 description={t("Hours before a title's scores are looked up again.")}
                 control={
@@ -468,13 +443,9 @@ export function RatingSources({
             <BadgePreview
               enabled={Boolean((controlled ? saved : doc.data)?.enabled)}
               dirty={dirty}
+              sourcesKey={JSON.stringify([savedRevision, controlled ? saved : doc.data])}
             />
-            <Section
-              title={t("Available scores")}
-              description={t(
-                "Availability varies by title and provider. Missing scores stay blank.",
-              )}
-            >
+            <Section title={t("Available scores")}>
               <table className="metadata-table">
                 <thead>
                   <tr>
@@ -510,23 +481,42 @@ export function RatingSources({
 }
 
 /** Look up one title's badges with the saved sources. */
-function BadgePreview({ enabled, dirty }: { enabled: boolean; dirty: boolean }) {
+function BadgePreview({
+  enabled,
+  dirty,
+  sourcesKey,
+}: {
+  enabled: boolean;
+  dirty: boolean;
+  sourcesKey: string;
+}) {
   const [title, setTitle] = useState<TitleCard | null>(null);
   const [badges, setBadges] = useState<RatingBadge[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const generation = useRef(0);
+  useLayoutEffect(() => {
+    setBadges(null);
+    setBusy(false);
+    return () => {
+      generation.current++;
+    };
+  }, [sourcesKey]);
+
   const refresh = async (card: TitleCard) => {
+    const request = ++generation.current;
     setBusy(true);
     try {
-      setBadges(
-        await apiFetch<RatingBadge[]>(`/discovery/ratings/refresh/${card.key}`, {
-          method: "POST",
-          body: "{}",
-        }),
-      );
+      const result = await apiFetch<RatingBadge[]>(`/discovery/ratings/refresh/${card.key}`, {
+        method: "POST",
+        body: "{}",
+      });
+      if (request === generation.current) setBadges(result);
     } catch (e) {
-      toast.error(t("Couldn't look up ratings"), { description: errorMessage(e) });
+      if (request === generation.current) {
+        toast.error(t("Couldn't look up ratings"), { description: errorMessage(e) });
+      }
     } finally {
-      setBusy(false);
+      if (request === generation.current) setBusy(false);
     }
   };
   return (
@@ -552,8 +542,10 @@ function BadgePreview({ enabled, dirty }: { enabled: boolean; dirty: boolean }) 
               className="size-8"
               aria-label={t("Choose another title")}
               onClick={() => {
+                generation.current++;
                 setTitle(null);
                 setBadges(null);
+                setBusy(false);
               }}
             >
               <X size={14} />

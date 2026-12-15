@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -16,6 +17,100 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
+
+func TestPlaybackFloorPreservesDeclaredRangeForUnmeasuredAppleApps(t *testing.T) {
+	for _, product := range []string{"Swiftfin", "Infuse-Direct", "VidHub", "Cedar", "Zaply", "Rex"} {
+		t.Run(product, func(t *testing.T) {
+			declared := core.ClientCaps{Protocol: "jellyfin", Product: product, DeviceName: "Apple TV", Platform: "tvOS",
+				Profiles: &core.ClientCapabilityProfiles{Transcoding: []core.ClientTranscodeProfile{{MediaType: "video", VideoCodecs: []string{"h264"}}}}}
+			got := playbackFloor(declared, nil)
+			if got.HDR10 || got.DolbyVision {
+				t.Fatalf("unmeasured app inherited a dynamic range declaration: %+v", got)
+			}
+			declared.HDR10 = true
+			declared.DolbyVision = true
+			if got := playbackFloor(declared, nil); !got.HDR10 || !got.DolbyVision {
+				t.Fatalf("app range declaration lost: %+v", got)
+			}
+		})
+	}
+}
+
+func TestInfuseCapturedProfileDirectPlaysDolbyVision5(t *testing.T) {
+	raw, err := os.ReadFile("../../tools/capability-matrix/results/ipad-pro-infuse.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var capture struct {
+		Observations []struct {
+			Request struct {
+				DeviceProfile caps.DeviceProfile
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &capture); err != nil || len(capture.Observations) == 0 {
+		t.Fatalf("invalid Infuse capture: %v", err)
+	}
+	profile := capture.Observations[0].Request.DeviceProfile
+	client, err := (caps.Builder{}).Build(context.Background(), caps.DeviceInfo{
+		Protocol: "jellyfin", Product: "Infuse-Direct", Platform: "iPadOS", DeviceName: "iPad", Version: "8.5.12",
+	}, profile, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client = playbackFloor(client, nil)
+	if !client.HDR10 || !client.DolbyVision || client.MaxHeight != 2160 ||
+		!slices.Equal(client.VideoCodecs, []string{"h264", "hevc"}) ||
+		!slices.Equal(client.AudioCodecs, []string{"aac", "ac3"}) ||
+		!slices.Equal(client.Containers, []string{"mp4", "mkv"}) {
+		t.Fatalf("measured Infuse defaults not applied: %+v", client)
+	}
+	client.DVProfiles = transcode.ClientPolicyFor(client).DolbyVisionProfiles
+	client.NoVideoTranscode = true
+	media := core.MediaInfo{Container: "mp4", Streams: []core.StreamInfo{
+		{Type: "video", Codec: "hevc", Width: 1920, Height: 1080, BitDepth: 10, DolbyVision: true, DolbyVisionProfile: 5},
+		{Type: "audio", Index: 1, Codec: "aac", Channels: 2},
+	}}
+	decision := transcode.Decide(media, client, core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1}, transcode.Policy{})
+	if decision.Kind != core.DecisionDirectPlay || !decision.VideoCopy || !decision.AudioCopy {
+		t.Fatalf("Infuse Profile 5 decision = %+v", decision)
+	}
+	client.ExplicitNoHDR, client.HDR10, client.DolbyVision = true, false, false
+	if got := playbackFloor(client, nil); got.HDR10 || got.DolbyVision {
+		t.Fatalf("Infuse explicit range refusal lost: %+v", got)
+	}
+}
+
+func TestSwiftfinCapturedProfileDoesNotOfferAV1(t *testing.T) {
+	raw, err := os.ReadFile("../../tools/capability-matrix/results/ipad-pro-swiftfin.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type observation struct {
+		Clip    string
+		Request struct{ DeviceProfile caps.DeviceProfile }
+	}
+	var capture struct{ Observations []observation }
+	if err := json.Unmarshal(raw, &capture); err != nil {
+		t.Fatal(err)
+	}
+	index := slices.IndexFunc(capture.Observations, func(result observation) bool {
+		return result.Clip == "AV1 HDR10 in MP4.mp4" && len(result.Request.DeviceProfile.DirectPlayProfiles) > 0
+	})
+	if index < 0 {
+		t.Fatal("missing captured Swiftfin direct-play profile")
+	}
+	client, err := (caps.Builder{}).Build(context.Background(), caps.DeviceInfo{
+		Protocol: "jellyfin", Product: "Swiftfin iPadOS", Platform: "iPadOS", DeviceName: "iPad", Version: "1.7.1",
+	}, capture.Observations[index].Request.DeviceProfile, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client = playbackFloor(client, nil)
+	if !client.SupportsVideo("hevc") || client.SupportsVideo("av1") {
+		t.Fatalf("Swiftfin playback codecs = %v", client.VideoCodecs)
+	}
+}
 
 func TestSurfaceCapabilitiesApplyQuirksAndOwnerRules(t *testing.T) {
 	a := setupTestApp(t, true)
@@ -62,7 +157,9 @@ func TestSurfaceCapabilitiesApplyQuirksAndOwnerRules(t *testing.T) {
 	if _, err := provider.Build(lan, request); err != nil {
 		t.Fatal(err)
 	}
-	a.familyWrites.Wait()
+	if err := a.closeFrontendFamilies(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	w := httptest.NewRecorder()
 	a.playbackPolicyHandler().ServeHTTP(w, httptest.NewRequest("GET", "/policy", nil))
 	if w.Code != 200 {

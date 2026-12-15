@@ -76,19 +76,42 @@ func IsVideoRelease(name string) bool {
 // movie or series so words that belong to the title itself (e.g. "Soundtrack")
 // are not mistaken for non-video release tags.
 func IsNonVideoRelease(name, fileName string, expectedTitles ...string) bool {
-	if IsBaitFile(name) || IsBaitFile(fileName) {
+	var n, f nameKind // nameKindOf("") is the zero value
+	if name != "" {
+		n = memoized(nameKinds, name, nameKindOf)
+	}
+	if fileName != "" {
+		f = memoized(nameKinds, fileName, nameKindOf)
+	}
+	if n.bait || f.bait {
 		return true
 	}
-	if fileName != "" && nonVideoFileExts[trailingExt(cleanReleaseExtTarget(fileName))] && !hasVideoEvidence(fileName) {
+	if fileName != "" && f.nonVideoExt && !f.video {
 		return true
 	}
-	if name != "" && nonVideoFileExts[trailingExt(cleanReleaseExtTarget(name))] && !hasVideoEvidence(name) {
+	if name != "" && n.nonVideoExt && !n.video {
 		return true
 	}
-	if hasVideoEvidence(name) || (fileName != "" && hasVideoEvidence(fileName)) {
+	if n.video || (fileName != "" && f.video) {
 		return false
 	}
 	return hasNonVideoPayloadTag(name, expectedTitles) || hasNonVideoPayloadTag(fileName, expectedTitles)
+}
+
+// nameKind is what IsNonVideoRelease reads from one name or file hint
+// before it considers the expected titles.
+type nameKind struct {
+	bait, nonVideoExt, video bool
+}
+
+var nameKinds = newMemo[nameKind]()
+
+func nameKindOf(s string) nameKind {
+	return nameKind{
+		bait:        IsBaitFile(s),
+		nonVideoExt: nonVideoFileExts[trailingExt(cleanReleaseExtTarget(s))],
+		video:       hasVideoEvidence(s),
+	}
 }
 
 func cleanReleaseExtTarget(s string) string {
@@ -123,19 +146,6 @@ func trailingExt(s string) string {
 }
 
 func hasVideoEvidence(s string) bool {
-	if s != "" {
-		if evidence, ok := videoEvidence.get(s); ok {
-			return evidence
-		}
-	}
-	evidence := hasVideoEvidenceFor(s)
-	if s != "" {
-		videoEvidence.put(s, evidence)
-	}
-	return evidence
-}
-
-func hasVideoEvidenceFor(s string) bool {
 	trimmed := cleanReleaseExtTarget(s)
 	if trimmed == "" {
 		return false

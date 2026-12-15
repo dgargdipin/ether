@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -28,5 +29,21 @@ func TestChannelAvailabilityUsesOneVerdict(t *testing.T) {
 	known, ready = s.CheckChannelAvailability(ctx, matrixTitle())
 	if !known || !ready || checks.Load() != 1 || idx.searches.Load() != searches {
 		t.Fatal("cached verdict repeated discovery or validation")
+	}
+}
+
+func TestUsenetSampleUpdatesAllDescriptorAliases(t *testing.T) {
+	cache := NewUsenetVerdictCache()
+	now := time.Unix(1750000000, 0)
+	cache.Store(now, "first-url", "descriptor", "", core.UsenetCheckResult{Available: true})
+	cache.Store(now, "second-url", "descriptor", "", core.UsenetCheckResult{Available: false})
+	for _, key := range []string{"first-url", "second-url"} {
+		if result, ok := cache.Lookup(now, key, "", ""); !ok || result.Available {
+			t.Errorf("alias %s did not return the latest negative verdict", key)
+		}
+	}
+	cache.Store(now, "second-url", "replacement", "", core.UsenetCheckResult{Available: true})
+	if result, ok := cache.Lookup(now, "first-url", "", ""); !ok || result.Available {
+		t.Error("reused URL changed the verdict for the previous descriptor")
 	}
 }

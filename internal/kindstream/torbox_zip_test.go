@@ -134,10 +134,11 @@ func TestTorBoxZipStoredAndDeflateMemberInsideMemberEndToEnd(t *testing.T) {
 	}, debrid.Options{
 		NewProvider: func(c config.DebridProvider, o debrid.ProviderOptions) (debrid.Provider, error) {
 			o.BaseURL = tbSrv.URL
+			o.MediaHTTPClient = cdn.Client()
 			return debrid.NewProvider(c, o)
 		},
 	})
-	eng := debrid.NewEngine(svc, debrid.EngineOptions{})
+	eng := debrid.NewEngine(svc, debrid.EngineOptions{HTTPClient: cdn.Client(), HedgeClient: cdn.Client()})
 	t.Cleanup(func() { _ = eng.Close() })
 
 	cache, err := blobcache.Open(t.TempDir(), blobcache.Options{SweepPeriod: -1})

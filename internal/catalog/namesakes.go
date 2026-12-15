@@ -79,22 +79,23 @@ func (c *Catalog) Namesakes(ctx context.Context, key core.RatingKey) (bool, erro
 		variants = namesakeTitleVariants(t.OriginalTitle)
 	}
 	if len(variants) > 0 {
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(variants)), ",")
-		// Year is bound once in each bound (>= y-1, <= y+1) rather than as
-		// ABS(year-?)<=1 so the window reads the index range directly. Lower-cased
-		// comparison keeps one statement for every dialect (SQLite and PostgreSQL).
-		args := make([]any, 0, len(variants)+5)
-		args = append(args, string(t.Type))
-		for _, v := range variants {
-			args = append(args, strings.ToLower(v))
+		folded := make([]string, len(variants))
+		for i, v := range variants {
+			folded[i] = strings.ToLower(v)
 		}
+		pred, fArgs := store.FoldShadowInSQL(store.DialectOf(c.db), "title", "title_fold", folded)
+		// Year is bound once in each bound (>= y-1, <= y+1) rather than as
+		// ABS(year-?)<=1 so the window reads the index range directly.
+		args := make([]any, 0, len(fArgs)+4)
+		args = append(args, string(t.Type))
+		args = append(args, fArgs...)
 		args = append(args, t.Year-1, t.Year+1, key)
 		rows, err := c.db.QueryContext(ctx, fmt.Sprintf(`
 SELECT key, title, year FROM catalog_titles
-WHERE type=? AND LOWER(title) IN (%s)
+WHERE type=? AND %s
   AND year>=? AND year<=?
   AND key<>?
-LIMIT %d`, placeholders, namesakeMaxRows), args...)
+LIMIT %d`, pred, namesakeMaxRows), args...)
 		if err != nil {
 			return false, err
 		}
@@ -150,12 +151,16 @@ func (c *Catalog) SeriesNamesake(ctx context.Context, key core.RatingKey, title 
 	if len(variants) == 0 || year == 0 {
 		return false, nil
 	}
-	args := []any{string(core.TypeShow)}
-	for _, v := range variants {
-		args = append(args, strings.ToLower(v))
+	folded := make([]string, len(variants))
+	for i, v := range variants {
+		folded[i] = strings.ToLower(v)
 	}
+	pred, fArgs := store.FoldShadowInSQL(store.DialectOf(c.db), "title", "title_fold", folded)
+	args := make([]any, 0, len(fArgs)+3)
+	args = append(args, string(core.TypeShow))
+	args = append(args, fArgs...)
 	args = append(args, year, key)
-	rows, err := c.db.QueryContext(ctx, `SELECT title FROM catalog_titles WHERE type=? AND LOWER(title) IN (`+strings.TrimSuffix(strings.Repeat("?,", len(variants)), ",")+`) AND year>0 AND year<>? AND key<>? LIMIT 16`, args...)
+	rows, err := c.db.QueryContext(ctx, `SELECT title FROM catalog_titles WHERE type=? AND `+pred+` AND year>0 AND year<>? AND key<>? LIMIT 16`, args...)
 	if err != nil {
 		return false, err
 	}

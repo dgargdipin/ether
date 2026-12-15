@@ -89,3 +89,16 @@ func TestQueryParseAuditMalformedGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestExactQueryOperators(t *testing.T) {
+	for _, tc := range []struct{ query, op string }{
+		{"title==Alien", "=="},
+		{"title!==Alien", "!=="},
+		{"title!%3D=Alien", "!=="},
+	} {
+		rule := parseQueryTree(tc.query, 1, nil).Rule
+		if rule == nil || rule.Operator != tc.op || rule.Value == nil || *rule.Value != "Alien" {
+			t.Fatalf("%s: unexpected rule %+v", tc.query, rule)
+		}
+	}
+}

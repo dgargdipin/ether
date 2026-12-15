@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -190,7 +192,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		sel, found = s.loadSelection(p.Title, lang, p.Release, p.Preferences)
 	}
 	if found && selectionSatisfies(sel, p.Preferences) {
-		return attach(sidecarStream(0, lang, sel))
+		return attach(sidecarStream(0, sel.languageOr(lang), sel))
 	}
 	lookupSum := sha256.Sum256([]byte(cacheRelease + "\x00" + prefSig(p.Preferences)))
 	lookupKey := hex.EncodeToString(lookupSum[:16])
@@ -220,20 +222,9 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		finish("error")
 		return err
 	}
-	var chosen *Candidate
-	release := releaseSig(p.Release)
-	for _, c := range candidates {
-		// Automatic choices require affirmative release compatibility. A high
-		// popularity score alone must not spend quota on a different edition.
-		if !c.HashMatch && releaseMatch(p.Release, c) < 2 && (release == "any" || releaseSig(c.Release) != release) {
-			continue
-		}
-		if langtag.MatchTier(lang, c.Language) == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, p.Preferences) {
-			continue
-		}
-		copy := c
-		chosen = &copy
-		break
+	chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
+	if fallback {
+		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release)
 	}
 	if chosen == nil {
 		finish("no_match")
@@ -251,7 +242,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		finish("cancelled")
 		return core.ErrSourceChanged
 	}
-	id := cacheID(p.Title, lang, chosen.FileID)
+	id := cacheID(p.Title, chosen.languageMatch.actual, chosen.FileID)
 	if !s.cached(id, "srt") || !s.cached(id, "vtt") {
 		ok, err = budget.Spend(ctx, attempt, s.now(), chosen.ProviderID == "opensubtitles")
 		if err != nil || !ok {
@@ -271,7 +262,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 			return err
 		}
 	}
-	sel = selection{ProviderTitle: chosen.Provider, ID: id, FileID: chosen.FileID, Language: lang, Release: chosen.Release, At: s.now().UTC(), Forced: chosen.Forced, SDH: chosen.HearingImp, Preference: prefSig(p.Preferences)}
+	sel = selection{ProviderTitle: chosen.Provider, ID: id, FileID: chosen.FileID, Language: chosen.languageMatch.actual, LookupLanguage: lang, Release: chosen.Release, At: s.now().UTC(), Forced: chosen.Forced, SDH: chosen.HearingImp, Preference: prefSig(p.Preferences)}
 	path := s.indexPath(p.Title, lang, cacheRelease, p.Preferences)
 	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		finish("error")
@@ -285,10 +276,69 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		finish("error")
 		return err
 	}
-	if err = attach(sidecarStream(0, lang, sel)); err != nil {
+	if err = attach(sidecarStream(0, sel.languageOr(lang), sel)); err != nil {
 		finish("cancelled")
 		return err
 	}
 	finish("attached")
 	return nil
+}
+
+// Search ranks the list by hash, release and language. Keep its first
+// eligible fallback while looking for a matching hash or exact release.
+func automaticCandidate(release, lang string, prefs Preferences, candidates []Candidate) (*Candidate, bool) {
+	var nearest, exact *Candidate
+	clean := cleanReleaseName(release)
+	words := tokens(clean)
+	for i := range candidates {
+		c := &candidates[i]
+		if c.languageMatch.tier == 0 {
+			c.languageMatch = matchProviderLanguage(searchLanguages(lang), c.Language)
+		}
+		if c.AITranslated || c.languageMatch.tier == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
+			continue
+		}
+		if c.HashMatch {
+			return c, false
+		}
+		names := append([]string{c.Release, c.FileName}, c.Releases...)
+		if slices.ContainsFunc(names, func(name string) bool {
+			name = cleanReleaseName(name)
+			return name == clean || (len(words) > 0 && maps.Equal(words, tokens(name)))
+		}) {
+			if exact == nil || c.languageMatch.compare(exact.languageMatch) < 0 {
+				exact = c
+			}
+		} else if nearest == nil && sameEdition(release, *c) {
+			nearest = c
+		}
+	}
+	if exact != nil {
+		return exact, false
+	}
+	return nearest, nearest != nil
+}
+
+// Match whole labels after normalizing release separators and apostrophes.
+var editionLabel = regexp.MustCompile(`\b(extended|unrated|uncut|director(?:s| s)? cut|ultimate|redux|imax|theatrical|final cut|special edition|remastered)\b`)
+
+func editions(names ...string) map[string]bool {
+	out := map[string]bool{}
+	for _, name := range names {
+		normalized := tokenSplit.ReplaceAllString(strings.ToLower(name), " ")
+		for _, label := range editionLabel.FindAllString(normalized, -1) {
+			if strings.HasPrefix(label, "director") {
+				label = "directors cut"
+			}
+			out[label] = true
+		}
+	}
+	return out
+}
+
+// sameEdition requires matching labels, including when neither side has one.
+func sameEdition(release string, c Candidate) bool {
+	want := editions(release)
+	have := editions(append([]string{c.Release, c.FileName}, c.Releases...)...)
+	return maps.Equal(want, have)
 }

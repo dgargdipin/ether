@@ -748,8 +748,9 @@ func fetchLiveCatalogEvents(ctx context.Context, addon stremio.Addon, guideChID,
 	enriched := enrichEventMetas(ctx, addon, []stremio.Catalog{cat}, [][]stremio.MetaPreview{metas}, maxTuneLiveEvents)
 	all := buildCatalogEventProgrammes(guideChID, catType, catName, metas, enriched, now)
 	var live []livetv.Programme
+	ceiling := livetv.LiveEventStartCeiling(now)
 	for _, p := range all {
-		if p.End.After(now) && !p.Start.After(now.Add(999*time.Millisecond)) {
+		if p.End.After(now) && p.Start.Before(ceiling) {
 			live = append(live, p)
 		}
 	}

@@ -77,3 +77,20 @@ func TestRatingCapComparesLevels(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseChoiceDefaultsAndOverrides(t *testing.T) {
+	s := &Service{policies: map[int64]Policy{}}
+	owner := &core.User{ID: 1, IsOwner: true}
+	adult := &core.User{ID: 2}
+	kid := &core.User{ID: 3, PlexRestricted: true}
+	limited := &core.User{ID: 4, MaxContentRating: "PG"}
+	if !s.CanChooseRelease(owner) || !s.CanChooseRelease(adult) || s.CanChooseRelease(kid) || s.CanChooseRelease(limited) {
+		t.Fatal("release-choice default did not follow viewer restrictions")
+	}
+	allow, block := true, false
+	s.policies[kid.ID] = Policy{AllowReleaseChoice: &allow}
+	s.policies[owner.ID] = Policy{AllowReleaseChoice: &block}
+	if !s.CanChooseRelease(kid) || s.CanChooseRelease(owner) {
+		t.Fatal("explicit release-choice override did not win")
+	}
+}

@@ -24,6 +24,11 @@ type clusteredStore struct {
 	wake    chan struct{}
 }
 
+var (
+	_ Capper        = (*clusteredStore)(nil)
+	_ SearchCounter = (*clusteredStore)(nil)
+)
+
 func WithCluster(ctx context.Context, local ReplicaStore, node clusterbus.Node, peer FramePeer, log *slog.Logger) (Store, func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &clusteredStore{ReplicaStore: local, node: node, peer: peer, pending: make(map[Key]struct{}), wake: make(chan struct{}, 1)}
@@ -86,16 +91,45 @@ func (s *clusteredStore) push(ctx context.Context, k Key) {
 
 func (s *clusteredStore) Put(ctx context.Context, r PutRequest) (Key, error) {
 	k, err := s.ReplicaStore.Put(ctx, r)
-	if err == nil && s.peer != nil && s.node != nil {
-		s.mu.Lock()
-		s.pending[k] = struct{}{}
-		s.mu.Unlock()
-		select {
-		case s.wake <- struct{}{}:
-		default:
-		}
+	if err == nil {
+		s.queuePush(k)
 	}
 	return k, err
+}
+
+func (s *clusteredStore) SetLayout(ctx context.Context, k Key, layout Layout) error {
+	err := s.ReplicaStore.SetLayout(ctx, k, layout)
+	if err == nil {
+		s.queuePush(k)
+		s.iv.Notify(string(k))
+	}
+	return err
+}
+
+func (s *clusteredStore) queuePush(k Key) {
+	if s.peer == nil || s.node == nil {
+		return
+	}
+	s.mu.Lock()
+	s.pending[k] = struct{}{}
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *clusteredStore) SetCapBytes(n int64) {
+	if c, ok := s.ReplicaStore.(Capper); ok {
+		c.SetCapBytes(n)
+	}
+}
+
+func (s *clusteredStore) SearchAvoided(ctx context.Context, k Key) error {
+	if c, ok := s.ReplicaStore.(SearchCounter); ok {
+		return c.SearchAvoided(ctx, k)
+	}
+	return ErrNotImplemented
 }
 
 func (s *clusteredStore) Get(ctx context.Context, k Key) (*Record, error) {
@@ -184,4 +218,11 @@ func (s *clusteredStore) KeysFor(ctx context.Context, releases []core.Release) (
 		return ar.KeysFor(ctx, releases)
 	}
 	return nil, ErrNotImplemented
+}
+
+func (s *clusteredStore) Hold(ids ...string) func() {
+	if h, ok := s.ReplicaStore.(Holder); ok {
+		return h.Hold(ids...)
+	}
+	return func() {}
 }

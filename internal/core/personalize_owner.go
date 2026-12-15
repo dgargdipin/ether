@@ -80,7 +80,9 @@ const (
 // explanation the Recommendations designer shows. Items are catalogue
 // titles; the admin API turns them into TitleCards.
 type HomeRow struct {
-	HubID string `json:"hubId"`
+	HubID              string `json:"hubId"`
+	ProjectionID       string `json:"-"`
+	UnwatchedItemCount *int   `json:"-"`
 	// RowID is the page row this row came from; "" is one of Ether's picks.
 	RowID string `json:"rowId,omitempty"`
 	// Library is the library of a one-row-per-library row.
@@ -112,8 +114,7 @@ type HomeRow struct {
 	// Flags are viewer-access flags ("3 unrated titles", "Rating not known").
 	Flags []string `json:"flags,omitempty"`
 	// Ghost marks a page row shown faintly in the console preview.
-	Ghost    bool `json:"ghost,omitempty"`
-	PageFull bool `json:"pageFull,omitempty"`
+	Ghost bool `json:"ghost,omitempty"`
 	// PreviewAs and PreviewAt suggest a viewer or time that can show the row.
 	PreviewAs int64      `json:"previewAs,omitempty"`
 	PreviewAt *time.Time `json:"previewAt,omitempty"`
@@ -151,6 +152,8 @@ type RankerInsight struct {
 	// trained on.
 	Examples  int `json:"examples"`
 	Positives int `json:"positives"`
+	// CurrentOutcomes counts labelled impressions still available for training.
+	CurrentOutcomes int `json:"currentOutcomes"`
 	// AUC of the learned model and of the hand-tuned baseline on held-out
 	// impressions (0.5 = chance). Zero when there is not enough data.
 	AUC         float64 `json:"auc"`

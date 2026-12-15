@@ -83,6 +83,8 @@ export const MaxBadgeLabelLen = 16;
 export const PosterBadgeQuotaTitles = 200_000;
 export const MAX_KIND_VISIBLE_IDS = 500;
 export const HEADER_VIEWER_TOKEN = "X-Ether-Viewer-Token";
+export const HEADER_PAIRING_TOKEN = "X-Ether-Pairing-Token";
+export const HEADER_RESOLVE_TOKEN = "X-Ether-Resolve-Token";
 export const HEADER_ORIGIN = "X-Ether-Origin";
 export const HEADER_IDEMPOTENCY_KEY = "X-Ether-Idempotency-Key";
 
@@ -465,6 +467,12 @@ export interface FolderHash {
 export interface FolderHashOptions {
   algorithms?: ("crc32" | "md5" | "sha1" | "oshash" | "phash")[];
 }
+export interface LocalNFOMatch {
+  tmdbId: number;
+  type: "movie" | "show";
+  season?: number;
+  episode?: number;
+}
 export interface FolderListOptions { cursor?: string; limit?: number }
 export interface FolderPage { entries: FolderEntry[]; nextCursor: string; truncated: boolean }
 export interface FolderFrameOptions { atSec: number; width: number; libraryKey?: string }
@@ -504,6 +512,18 @@ export interface KVUsage {
   keys: number;
   quotaBytes: number;
   quotaKeys: number;
+}
+
+/** A "when": every set field must match; within a field any value does. */
+export interface CalendarWhen {
+  /** 0 = Sunday … 6 = Saturday. */
+  days?: number[];
+  /** 1 = January … 12. */
+  months?: number[];
+  /** Inclusive ranges: "YYYY-MM-DD", or "MM-DD" with yearly. */
+  dates?: { from: string; to: string; yearly?: boolean }[];
+  /** Holiday ids such as "christmas", "ramadan" or "diwali". */
+  holidays?: string[];
 }
 
 export interface EtherHost {
@@ -578,6 +598,8 @@ export interface EtherHost {
     /** Absolute owner-picked roots on a hosted non-client route. Empty without a live grant. */
     roots(): MaybePromise<string[]>;
     list(root: string, path?: string, options?: FolderListOptions): MaybePromise<FolderPage>;
+    /** Resolve a sidecar in a granted folder during a background scan. */
+    matchNFO?(root: string, path: string, kind: "movie" | "show" | "episode" | "file", showId?: number): MaybePromise<LocalNFOMatch | null>;
     frame(root: string, path: string, options: FolderFrameOptions): MaybePromise<FolderFrame>;
     stat(root: string, path: string): MaybePromise<FolderEntry>;
     hash(root: string, path: string, options?: FolderHashOptions): MaybePromise<FolderHash>;
@@ -615,6 +637,14 @@ export interface EtherHost {
   notify: {
     owner(text: string): MaybePromise<void>;
   };
+  /**
+   * Calendar checks in the server's local time. `active` reports whether a
+   * schedule (days, months, dates, holidays; the same "when" rows use)
+   * allows now. Hosted plugins only.
+   */
+  calendar?: {
+    active(when: CalendarWhen): MaybePromise<boolean>;
+  };
   /** Content-kind host services (hosted, remote, and mock clients provide them). */
   kinds?: {
     upsert(kind: string, items: import("./types.ts").KindItem[]): MaybePromise<number>;
@@ -625,7 +655,7 @@ export interface EtherHost {
     /** Browses or searches a kind library with Rules and viewer policy applied for the requesting adapter viewer (#615). */
     browse(kind: string, query?: import("./types.ts").KindBrowseQuery, viewerToken?: string): MaybePromise<import("./types.ts").KindPage>;
     resolveSources(q: import("./types.ts").SourceQuery): MaybePromise<import("./types.ts").SourceCandidate[]>;
-    /** Runs sources.resolve and returns both candidates and per-indexer status entries for indexer_search queries (#733). */
+    /** Runs sources.resolve and returns the full reply, including Usenet started and indexer search status. */
     resolveSourcesWithResult?(q: import("./types.ts").SourceQuery): MaybePromise<import("./types.ts").SourceResolveResult>;
   };
   cache?: {
@@ -656,6 +686,11 @@ export interface EtherHost {
    * bytes are then served by Ether, never by the plugin.
    */
   frontend?: {
+    quickConnect?: {
+      initiate(device: import("./types.ts").FrontendPairingDevice): MaybePromise<import("./types.ts").FrontendPairingStart>;
+      poll(secret: string): MaybePromise<import("./types.ts").FrontendPairingPoll>;
+    };
+    exchangeCode?(code: string): MaybePromise<import("./types.ts").FrontendPairingGrant>;
     streamUrl(viewerId: number, itemRef: string, partIndexOrOpts?: number | import("./types.ts").StreamUrlOptions): MaybePromise<string>;
   };
   log(level: string, message: string, attrs?: Record<string, unknown>): MaybePromise<void>;
@@ -714,6 +749,7 @@ interface GlobalEtherBindings {
     folders: {
       roots: () => string[];
       list: (root: string, path?: string, options?: FolderListOptions) => FolderPage;
+      matchNFO?: (root: string, path: string, kind: "movie" | "show" | "episode" | "file", showId?: number) => LocalNFOMatch | null;
       frame: (root: string, path: string, options: FolderFrameOptions) => FolderFrame;
       stat: (root: string, path: string) => FolderEntry;
       hash: (root: string, path: string, options?: FolderHashOptions) => FolderHash;
@@ -730,6 +766,9 @@ interface GlobalEtherBindings {
     };
     notify: {
       owner: (text: string) => void;
+    };
+    calendar?: {
+      active: (when: CalendarWhen) => boolean;
     };
     ai?: {
       complete: <T = unknown>(req: AICompleteRequest) => AICompleteResponse<T>;
@@ -1001,6 +1040,10 @@ export function createHostedClient(): EtherHost {
         if (g.ether?.folders) return g.ether.folders.list(root, path, options);
         return callHost<FolderPage>("folders.list", [root, path, options]);
       },
+      matchNFO(root: string, path: string, kind: "movie" | "show" | "episode" | "file", showId?: number): LocalNFOMatch | null {
+        if (g.ether?.folders) return g.ether.folders.matchNFO?.(root, path, kind, showId) ?? null;
+        return callHost<LocalNFOMatch | null>("folders.matchNFO", [root, path, kind, showId ?? 0]);
+      },
       frame(root: string, path: string, options: FolderFrameOptions): FolderFrame {
         if (g.ether?.folders) return g.ether.folders.frame(root, path, options);
         return callHost<FolderFrame>("folders.frame", [root, path, options]);
@@ -1063,6 +1106,12 @@ export function createHostedClient(): EtherHost {
         callHost("notify.owner", [text]);
       },
     },
+    calendar: {
+      active(when: CalendarWhen): boolean {
+        if (g.ether?.calendar) return g.ether.calendar.active(when);
+        return callHost<boolean>("calendar.active", [when ?? {}]);
+      },
+    },
     kinds: {
       upsert(kind, items) {
         if (g.ether?.kinds?.upsert) {
@@ -1113,10 +1162,17 @@ export function createHostedClient(): EtherHost {
         if (r?.done !== undefined) out.done = r.done;
         if (r?.enabled !== undefined) out.enabled = r.enabled;
         if (r?.cachedOnly !== undefined) out.cachedOnly = r.cachedOnly;
+        if (r?.probeSkipped !== undefined) out.probeSkipped = r.probeSkipped;
+        if (r?.started !== undefined) out.started = r.started;
         return out;
       },
     },
     frontend: {
+      quickConnect: {
+        initiate: (device) => callHost("frontend.quickConnect.initiate", [device]),
+        poll: (secret) => callHost("frontend.quickConnect.poll", [secret]),
+      },
+      exchangeCode: (code) => callHost("frontend.exchangeCode", [code]),
       streamUrl(viewerId: number, itemRef: string, partIndexOrOpts?: number | import("./types.ts").StreamUrlOptions): string {
         // The hosted binding is viewer-scoped by Ether already; the viewerId
         // argument is accepted for parity with the remote client.
@@ -1174,6 +1230,9 @@ export interface RemoteHostOptions {
   credential?: string;
   /** Optional host-minted frontend adapter viewer token (`X-Ether-Viewer-Token`, #615). */
   viewerToken?: string;
+  pairingToken?: string;
+  /** Optional token from the current kind resolve, echoed only on source callbacks. */
+  resolveToken?: string;
   /** Optional custom fetch implementation for testing. */
   fetchImpl?: typeof fetch;
 }
@@ -1192,6 +1251,8 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
   const base = rawBase.replace(/\/+$/, "");
   const credential = opts.credential ?? readEnv("ETHER_PLUGIN_CREDENTIAL") ?? "";
   const doFetch = opts.fetchImpl ?? fetch;
+  const resolveHeaders = opts.resolveToken ? { [HEADER_RESOLVE_TOKEN]: opts.resolveToken } : undefined;
+  const pairingHeaders: Record<string, string> = opts.pairingToken ? { [HEADER_PAIRING_TOKEN]: opts.pairingToken } : {};
 
   const callJson = async <T>(
     method: string,
@@ -1204,6 +1265,7 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
       "X-Ether-Plugin-Credential": credential,
       Accept: "application/json",
       ...(extraHeaders ?? {}),
+      ...pairingHeaders,
     };
     let payload: string | undefined;
     if (body !== undefined) {
@@ -1472,11 +1534,11 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
         return r ?? { items: [] };
       },
       async resolveSources(q) {
-        const r = await callJson<import("./types.ts").SourceResolveResult>("POST", "/ether/plugin-host/sources/resolve", q);
+        const r = await callJson<import("./types.ts").SourceResolveResult>("POST", "/ether/plugin-host/sources/resolve", q, false, resolveHeaders);
         return r?.candidates ?? [];
       },
       async resolveSourcesWithResult(q) {
-        const r = await callJson<import("./types.ts").SourceResolveResult>("POST", "/ether/plugin-host/sources/resolve", q);
+        const r = await callJson<import("./types.ts").SourceResolveResult>("POST", "/ether/plugin-host/sources/resolve", q, false, resolveHeaders);
         const out: import("./types.ts").SourceResolveResult = { candidates: r?.candidates ?? [] };
         if (r?.indexers !== undefined) out.indexers = r.indexers;
         if (r?.pending !== undefined) out.pending = r.pending;
@@ -1484,6 +1546,8 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
         if (r?.done !== undefined) out.done = r.done;
         if (r?.enabled !== undefined) out.enabled = r.enabled;
         if (r?.cachedOnly !== undefined) out.cachedOnly = r.cachedOnly;
+        if (r?.probeSkipped !== undefined) out.probeSkipped = r.probeSkipped;
+        if (r?.started !== undefined) out.started = r.started;
         return out;
       },
     },
@@ -1507,7 +1571,7 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
         }
         const resp = await doFetch(`${base}/ether/plugin-host/cache/${encodeURIComponent(libraryKey)}?name=${encodeURIComponent(name)}`, {
           method: "POST",
-          headers: credential ? { "X-Ether-Plugin-Credential": credential } : {},
+          headers: { "X-Ether-Plugin-Credential": credential, ...pairingHeaders },
           body: data as BodyInit,
         });
         if (!resp.ok) throw new Error(`plugin-host cache put: status ${resp.status}`);
@@ -1515,7 +1579,7 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
       },
       async open(blobRef) {
         const resp = await doFetch(`${base}/ether/plugin-host/cache/${blobRef.replace(/^\//, "")}`, {
-          headers: credential ? { "X-Ether-Plugin-Credential": credential } : {},
+          headers: { "X-Ether-Plugin-Credential": credential, ...pairingHeaders },
         });
         if (!resp.ok) throw new Error(`plugin-host cache open: status ${resp.status}`);
         return new Uint8Array(await resp.arrayBuffer());
@@ -1525,6 +1589,11 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
       },
     },
     frontend: {
+      quickConnect: {
+        initiate: async (device) => (await callJson<import("./types.ts").FrontendPairingStart>("POST", "/ether/plugin-host/frontend/pairing/frontend.quickConnect.initiate", device))!,
+        poll: async (secret) => (await callJson<import("./types.ts").FrontendPairingPoll>("POST", "/ether/plugin-host/frontend/pairing/frontend.quickConnect.poll", secret))!,
+      },
+      exchangeCode: async (code) => (await callJson<import("./types.ts").FrontendPairingGrant>("POST", "/ether/plugin-host/frontend/pairing/frontend.exchangeCode", code))!,
       async streamUrl(viewerId: number, itemRef: string, partIndexOrOpts?: number | import("./types.ts").StreamUrlOptions): Promise<string> {
         const streamOpts = normalizeStreamUrlOptions(partIndexOrOpts);
         const tok = (opts.viewerToken ?? "").trim();

@@ -1,6 +1,6 @@
 package plex
 
-// Direct delivery (plex.delivery = "redirect"): an authorised direct-play part
+// Direct delivery (server.mediaDelivery): an authorised direct-play part
 // read can hand the client a temporary TorBox file URL. The player then
 // fetches the bytes directly from the provider.
 //
@@ -11,43 +11,60 @@ package plex
 // which is signed, never reaches the log.
 //
 // A URL-authenticated read takes two hops, because a redirected request names the
-// URL that redirected it (delivery_grant.go); a read with its Plex credential in
-// a header relays, because only the client knows which of its headers survive the
-// trip to a foreign host.
+// URL that redirected it (delivery_grant.go). A request with a credential
+// header must also match a client measured to drop that header off-origin.
 
 import (
 	"net/http"
 	"net/url"
-	"regexp"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 )
 
 // partDirectDelivery answers r with a redirect when direct delivery is configured
 // and this session's file has a live provider URL. It reports whether it answered
 // the request; false means the caller serves the bytes.
 func (s *Server) partDirectDelivery(w http.ResponseWriter, r *http.Request, sessionID string) bool {
-	if !s.cfg().Plex.Redirects() {
+	if !s.cfg().Server.DirectMediaEnabled() {
+		frontend.NoteMediaRelay(s.playback(), sessionID, "all apps are set to relay")
 		return false
 	}
 	pr := FromContext(r.Context())
 	if pr == nil {
 		return false // handlePart has already answered without a request context
 	}
-	// Before any hop that leaves for another host: a header credential may
-	// travel with the client, and the provider's edge is not Ether's host.
-	if requestHeaderCredential(r) || !providerRangeRequest(r) {
+	headerCredential := clientcaps.RequestHeaderCredential(r)
+	if headerCredential && pr.Capability {
+		frontend.NoteMediaRelay(s.playback(), sessionID, "this request uses account headers")
+		return false
+	}
+	if ok, reason := clientcaps.DirectRequestRelayReason(r, "plex", frontend.ClientCaps{Product: pr.Product, Platform: pr.Platform}, true); !ok {
+		if reason != "" {
+			frontend.NoteMediaRelay(s.playback(), sessionID, reason)
+		}
 		return false
 	}
 	if pr.deliveryGrantHop {
 		return s.redirectToProvider(w, r, sessionID)
 	}
-	if !requestQueryCredential(r.URL.Query()) {
+	query := r.URL.Query()
+	queryCredential := requestQueryCredential(query)
+	if headerCredential && !queryCredential && query.Has(deliveryGrantParam) {
+		// The Plex token can survive the same-origin hop. Authentication has
+		// already checked it; only a live grant for that viewer may leave Ether.
+		// An invalid or replayed grant falls back to the authorized relay.
+		if _, ok := s.deliveryGrants.take(query.Get(deliveryGrantParam), r.URL.RequestURI(), pr.User.ID); !ok {
+			return false
+		}
+		return s.redirectToProvider(w, r, sessionID)
+	}
+	if !queryCredential && !headerCredential {
 		// No URL credential of ours to hide: a read authenticated by a stream
 		// grant or a read capability keeps relaying in this version.
 		return false
 	}
-	if _, ok := s.directDelivery(sessionID); !ok {
+	if _, ok := s.directDelivery(r, pr.Remote, sessionID, true); !ok {
 		return false
 	}
 	location := s.deliveryGrants.mint(pr.User.ID, r)
@@ -64,7 +81,7 @@ func (s *Server) partDirectDelivery(w http.ResponseWriter, r *http.Request, sess
 
 // redirectToProvider answers the granted second hop with the provider's own URL.
 func (s *Server) redirectToProvider(w http.ResponseWriter, r *http.Request, sessionID string) bool {
-	link, ok := s.directDelivery(sessionID)
+	link, ok := s.directDelivery(r, FromContext(r.Context()).Remote, sessionID, false)
 	if !ok {
 		return false
 	}
@@ -84,12 +101,12 @@ func (s *Server) redirectToProvider(w http.ResponseWriter, r *http.Request, sess
 // fetched from. A playback that cannot answer — a remote cluster session, a
 // Usenet source, a session that moved to another generation or needs a remux —
 // keeps relaying, and answers with its own status (409 included).
-func (s *Server) directDelivery(sessionID string) (frontend.DirectSourceLink, bool) {
-	deliverer, ok := s.playback().(frontend.DirectDeliverer)
+func (s *Server) directDelivery(r *http.Request, remote bool, sessionID string, preview bool) (frontend.DirectSourceLink, bool) {
+	deliverer, ok := s.playback().(frontend.MediaRedirector)
 	if !ok {
 		return frontend.DirectSourceLink{}, false
 	}
-	link, ok := deliverer.DirectDelivery(sessionID)
+	link, ok := deliverer.MediaRedirect(r.Context(), sessionID, remote, preview, r.Header.Get("Range"))
 	if !ok || link.URL == "" {
 		return frontend.DirectSourceLink{}, false
 	}
@@ -97,19 +114,4 @@ func (s *Server) directDelivery(sessionID string) (frontend.DirectSourceLink, bo
 		return frontend.DirectSourceLink{}, false
 	}
 	return link, true
-}
-
-// Plex ignores conditional validators and has its own response for multi-range
-// and nonstandard Range requests. A CDN can instead send a complete movie,
-// a multipart body, or an error. Keep those requests on Plex's range handler.
-var providerByteRange = regexp.MustCompile(`^bytes=([0-9]+-[0-9]*|-[1-9][0-9]*)$`)
-
-func providerRangeRequest(r *http.Request) bool {
-	for _, field := range []string{"If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
-		if len(r.Header.Values(field)) > 0 {
-			return false
-		}
-	}
-	ranges := r.Header.Values("Range")
-	return len(ranges) == 0 || (len(ranges) == 1 && providerByteRange.MatchString(ranges[0]))
 }

@@ -25,11 +25,15 @@ func (s DetailRelated) SourceVisible(ctx context.Context, viewer *core.User, key
 	return err == nil && s.Visibility.Visible(ctx, viewer, title)
 }
 func (s DetailRelated) Rows(ctx context.Context, viewer *core.User, key core.RatingKey, count int) ([]core.Hub, error) {
-	ctx = core.WithCatalogViewer(ctx, viewer)
 	if s.Source == nil {
 		return nil, nil
 	}
+	ctx, cancel := core.WithDetailEnrichment(core.WithCatalogViewer(ctx, viewer))
+	defer cancel()
 	hubs, err := s.Source.Related(ctx, viewer, key, count)
+	if ctx.Err() != nil {
+		return nil, nil
+	}
 	out := make([]core.Hub, len(hubs))
 	copy(out, hubs)
 	for i := range out {

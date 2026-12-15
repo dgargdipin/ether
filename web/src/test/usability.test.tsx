@@ -80,7 +80,7 @@ describe("Owner usability", () => {
   });
 
   it("shows newest logs first, including entries sharing a timestamp", async () => {
-    const { fake } = renderApp("/maintenance/logs", {}, (f) => {
+    const { fake } = renderApp("/problems/logs", {}, (f) => {
       f.state.logs = [
         { id: 1, time: "2026-10-19T09:00:00Z", level: "info", message: "oldest" },
         { id: 2, time: "2026-10-19T10:00:00Z", level: "info", message: "first at ten" },

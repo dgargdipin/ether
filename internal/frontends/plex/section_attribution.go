@@ -46,13 +46,20 @@ type sectionAttributor struct {
 // of the type, then the other catalogue sections in published order. Plugin
 // sections own their items by key and are not candidates.
 func (s *Server) sectionAttributor(ctx context.Context) sectionAttributor {
-	u := FromContext(ctx).User
+	return s.sectionAttributorFor(ctx, FromContext(ctx).User)
+}
+
+func (s *Server) sectionAttributorFor(ctx context.Context, u *frontend.User) sectionAttributor {
 	var uid int64
+	var allowed []frontend.LibraryID
 	if u != nil {
 		uid = u.ID
+		if !u.IsOwner {
+			allowed = u.AllowedLibraries
+		}
 	}
 	prefer := preferredSections(ctx)
-	key := fmt.Sprintf("plex:sectionattr:%p:%d:%v", s, uid, prefer)
+	key := fmt.Sprintf("plex:sectionattr:%p:%d:%v:%v", s, uid, allowed, prefer)
 	a, _ := reqmemo.Do(ctx, key, func() (sectionAttributor, error) {
 		secs := s.withLibraryTitles(s.getSectionsCtx(ctx))
 		a := sectionAttributor{
@@ -106,12 +113,17 @@ func (s *Server) sectionsForTitles(ctx context.Context, ts []frontend.Title) map
 	}
 	a := s.sectionAttributor(ctx)
 	libs := a.resolver.Resolve(ctx, ts)
+	local := localSearchSections(ctx)
 	for i := range ts {
 		t := &ts[i]
 		if _, done := out[t.Key]; done {
 			continue
 		}
-		if t.Key.IsPluginKey() && t.LibraryID != 0 {
+		if sec, ok := local[t.Key]; ok {
+			out[t.Key] = sec
+			continue
+		}
+		if s.isExpKindKey(t.Key) && t.LibraryID != 0 {
 			if sec, ok := s.sectionForLibraryCtx(ctx, t.LibraryID); ok {
 				out[t.Key] = sec
 			}
@@ -166,7 +178,7 @@ func (s *Server) keySections(ctx context.Context, keys []frontend.RatingKey) map
 func (s *Server) playlistEntrySections(ctx context.Context, keys []frontend.RatingKey, plugins map[frontend.RatingKey]frontend.Title) map[frontend.RatingKey]Section {
 	ts := make([]frontend.Title, 0, len(keys))
 	for _, k := range keys {
-		if k.IsPluginKey() {
+		if s.isExpKindKey(k) {
 			if title, ok := plugins[k]; ok {
 				ts = append(ts, title)
 			}
@@ -193,4 +205,23 @@ func sectionIDList(raw string) []int {
 		}
 	}
 	return ids
+}
+
+// playbackSections verifies indexed membership before using section attribution
+// to grant access. Rendering can use the single-candidate and base fallbacks.
+func (s *Server) playbackSections(ctx context.Context, u *frontend.User, titles []frontend.Title) (sectionAttributor, map[frontend.RatingKey]frontend.LibraryID) {
+	a := s.sectionAttributorFor(ctx, u)
+	a.resolver.VerifyMembership = true
+	members := a.resolver.Members
+	if members != nil {
+		a.resolver.Members = func(ctx context.Context, lib frontend.LibraryID, keys []frontend.RatingKey) (map[frontend.RatingKey]bool, bool, error) {
+			// Built-in section-only hide rules affect browsing, while direct
+			// access keeps the same policy as the session broker.
+			if lib == frontend.LibraryMovies || lib == frontend.LibraryShows {
+				return nil, false, nil
+			}
+			return members(ctx, lib, keys)
+		}
+	}
+	return a, a.resolver.Resolve(frontend.WithCatalogViewer(ctx, u), titles)
 }

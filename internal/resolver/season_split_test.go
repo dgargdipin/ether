@@ -102,7 +102,7 @@ func TestSeasonSplitAddsOnlyMissingLanguage(t *testing.T) {
 				found = append(found, splitRelease(name))
 			}
 			ctx := withSeasonSplit(context.Background(), tc.audio, show)
-			svc.cachedSplitMetadata(ctx, splitRequest(14))
+			svc.cachedSplitMetadata(ctx, splitRequest(14), true)
 			svc.bgWG.Wait()
 			var got []string
 			for _, rel := range svc.addSeasonSplit(ctx, splitRequest(14), found) {
@@ -141,7 +141,7 @@ func TestSeasonSplitRespectsExplicitNumbering(t *testing.T) {
 		ctx := withSeasonSplit(context.Background(), []string{"de"}, nil)
 		req := splitRequest(13)
 		rel := targetSeasonSplit(splitRelease(again1), req)
-		svc.cachedSplitMetadata(ctx, req)
+		svc.cachedSplitMetadata(ctx, req, true)
 		svc.bgWG.Wait()
 		mapped := svc.explicitNumberedRequest(ctx, req)
 		if got := svc.addSeasonSplit(ctx, mapped, nil); len(got) != 0 || !mapped.DisableSeasonSplits {
@@ -226,7 +226,7 @@ func (x *splitIndexer) Search(_ context.Context, req core.SearchRequest) ([]core
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.queries = append(x.queries, req)
-	if req.Season == 2 && req.Episode == 0 {
+	if req.Season == 2 {
 		return x.answer(req, x.season), nil
 	}
 	return x.answer(req, x.episode), nil
@@ -265,7 +265,7 @@ func TestResolveSplitSeason(t *testing.T) {
 		{"found by season search", "de", japanese, []string{cont13, cont14}, nil, 13, 2, cont13},
 		{"found by rescue, proven by season search", "de", japanese, []string{cont14}, []string{cont13, unproven}, 13, 2, cont13},
 		{"count restarts", "de", japanese, []string{again1}, nil, 13, 2, again1},
-		{"original language needs nothing more", "ja", japanese, []string{cont13, cont14}, nil, 13, 1, japanese},
+		{"alternate labels searched with original language available", "ja", japanese, []string{cont13, cont14}, nil, 13, 3, japanese},
 		{"same name is another episode", "de", japanese25, []string{cont13, cont14}, []string{cont13}, 25, 2, japanese25},
 		{"nothing to prove it", "de", japanese, []string{cont13}, nil, 13, 2, japanese},
 	} {
@@ -276,10 +276,8 @@ func TestResolveSplitSeason(t *testing.T) {
 			}})
 			defer svc.Close()
 			request := core.ResolveRequest{Title: title(tc.episode), Client: webCaps(), User: &core.User{ID: 1, AudioLanguages: []string{tc.audio, "en"}}}
-			if tc.audio != "ja" {
-				svc.cachedSplitMetadata(context.Background(), splitRequest(tc.episode))
-				svc.bgWG.Wait()
-			}
+			svc.cachedSplitMetadata(context.Background(), splitRequest(tc.episode), true)
+			svc.bgWG.Wait()
 			for range 2 {
 				res, err := svc.Resolve(context.Background(), request)
 				if err != nil || res.Release.Name != tc.want {
@@ -307,5 +305,235 @@ func TestResolveSplitSeason(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestResolveTVDBSplitSeason(t *testing.T) {
+	const hdtv = "Night.Harbor.2024.S01E21.Answer.1080p.HDTV.H264-GRP"
+	const remux = "Night.Harbor.2024.S02E09.Answer.1080p.BluRay.REMUX.AVC-FraMeSToR"
+	const wrong = "Night.Harbor.2024.S02E09.Another.Episode.2160p.BluRay.REMUX.HEVC-GRP"
+	for _, explicit := range []bool{false, true} {
+		indexer := &splitIndexer{episode: []string{hdtv}, season: []string{remux, wrong}}
+		cfg := testCfg()
+		cfg.Resolver.AlternativesPerSource = true
+		for i := range cfg.Quality.Profiles {
+			cfg.Quality.Profiles[i].CustomFormatScores[core.SourceFormat(core.SourceRemux)] = 5000
+		}
+		svc := New(indexer, fakeHealth{}, nil, cfg, Options{
+			EpisodeNumbering: func(context.Context, core.SearchRequest, bool) (core.ReleaseNumbering, error) {
+				return core.ReleaseNumbering{CanonicalOnly: explicit}, nil
+			},
+			LocalSeasonSplit: func(context.Context, core.SearchRequest) (core.SeasonSplit, error) {
+				return core.SeasonSplit{Season: 2, Offset: 12, Length: 13, RequireTitle: true}, nil
+			},
+		})
+		t.Cleanup(func() { _ = svc.Close() })
+		title := &core.Title{Key: core.EpisodeKey(4242, 1, 21), Type: core.TypeEpisode, Title: "Answer", ShowTitle: "Night Harbor",
+			ShowKey: core.ShowKey(4242), ShowIDs: core.IDs{TMDB: 4242}, ShowYear: 2024, Season: 1, Episode: 21,
+			EpisodeOrder: core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}}
+		ctx := context.Background()
+		req := searchRequestFor(title)
+		if !explicit {
+			// A canonical cache hit must still allow the first manual pick to
+			// discover the remux under its split-season number.
+			if _, _, err := svc.searchCached(ctx, req, false); err != nil {
+				t.Fatal(err)
+			}
+			pick := core.ResolveRequest{Title: title, Client: webCaps(), PreferredOnly: true,
+				Prefer: versionSlot{Kind: "tier", Height: 1080, Source: "remux"}.id()}
+			got, err := svc.Resolve(ctx, pick)
+			if err != nil || got.Release.Name != remux || !got.MatchesVersion(pick.Prefer) {
+				t.Fatalf("1080p Remux: %+v %v", got, err)
+			}
+		}
+		ctx = withSeasonSplit(ctx, nil, title)
+		found, _, err := svc.searchWithNumbering(ctx, &req, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if explicit {
+			if len(found) != 1 || indexer.searched() != 1 {
+				t.Fatalf("explicit numbering: found %v with %d queries", found, indexer.searched())
+			}
+			continue
+		}
+		if len(found) != 2 || found[1].Name != remux || !seasonSplitTarget(found[1], req) ||
+			found[1].Target == nil || found[1].Target.EpisodeOrder != title.EpisodeOrder ||
+			!svc.RememberedReleaseAllowed(ctx, title, found[1]) {
+			t.Fatalf("automatic numbering: found %v", found)
+		}
+		tmdbTitle := *title
+		tmdbTitle.EpisodeOrder = core.EpisodeOrder{}
+		if svc.RememberedReleaseAllowed(ctx, &tmdbTitle, found[1]) {
+			t.Fatal("TVDB split accepted after switching show to TMDB order")
+		}
+		dvdTitle := *title
+		dvdTitle.EpisodeOrder = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderDVD}
+		if svc.RememberedReleaseAllowed(ctx, &dvdTitle, found[1]) {
+			t.Fatal("TVDB aired split accepted under TVDB DVD order")
+		}
+		if indexer.searched() != 3 || indexer.queries[1].ManualQuery != "Night Harbor S02E09" ||
+			indexer.queries[2].ManualQuery != "Night Harbor S02E21" {
+			t.Fatalf("queries: %v", indexer.queries)
+		}
+		res, err := svc.Resolve(ctx, core.ResolveRequest{Title: title, Client: webCaps()})
+		if err != nil || res.Release.Name != remux {
+			t.Fatalf("resolve: %+v %v, want %s", res, err, remux)
+		}
+	}
+}
+
+func TestSeasonSplitSearchCacheIsolatesEpisodeOrders(t *testing.T) {
+	const airedRel = "Night.Harbor.2024.S01E21.Answer.1080p.HDTV.H264-GRP"
+	const splitRemux = "Night.Harbor.2024.S02E09.Answer.1080p.BluRay.REMUX.AVC-FraMeSToR"
+	indexer := &splitIndexer{episode: []string{airedRel}, season: []string{splitRemux}}
+	svc := New(indexer, fakeHealth{}, nil, testCfg(), Options{
+		LocalSeasonSplit: func(_ context.Context, req core.SearchRequest) (core.SeasonSplit, error) {
+			if req.EffectiveEpisodeOrder() == (core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}) {
+				return core.SeasonSplit{Season: 2, Offset: 12, Length: 13, RequireTitle: true}, nil
+			}
+			return core.SeasonSplit{}, nil
+		},
+	})
+	t.Cleanup(func() { _ = svc.Close() })
+
+	airDate := time.Date(2024, 5, 30, 0, 0, 0, 0, time.UTC)
+	base := core.Title{
+		Key:            core.EpisodeKey(4242, 2, 9),
+		Type:           core.TypeEpisode,
+		Title:          "Answer",
+		ShowTitle:      "Night Harbor",
+		ShowKey:        core.ShowKey(4242),
+		ShowIDs:        core.IDs{TMDB: 4242},
+		ShowYear:       2024,
+		Season:         1,
+		Episode:        21,
+		EpisodeAirDate: airDate,
+	}
+	tvdbAired := base
+	tvdbAired.EpisodeOrder = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
+	tvdbDVD := base
+	tvdbDVD.EpisodeOrder = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderDVD}
+	tmdbAired := base
+	tmdbAired.EpisodeOrder = core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}
+	tmdbGroup := base
+	tmdbGroup.EpisodeOrder = core.EpisodeOrder{Source: core.MetadataTMDB, Kind: "group:g1"}
+
+	reqAired := searchRequestFor(&tvdbAired)
+	reqDVD := searchRequestFor(&tvdbDVD)
+	reqTMDB := searchRequestFor(&tmdbAired)
+	reqGroup := searchRequestFor(&tmdbGroup)
+	reqOrderOnly := reqTMDB
+	reqOrderOnly.EpisodeOrder = tvdbAired.EpisodeOrder
+
+	if searchCacheKey(reqAired) == searchCacheKey(reqDVD) {
+		t.Fatal("TVDB aired and TVDB DVD share searchCacheKey")
+	}
+	if searchCacheKey(reqTMDB) == searchCacheKey(reqGroup) {
+		t.Fatal("TMDB aired and TMDB episode group share searchCacheKey")
+	}
+	if searchCacheKey(reqTMDB) == searchCacheKey(reqOrderOnly) {
+		t.Fatal("EpisodeOrder-only TVDB request collided with TMDB aired searchCacheKey")
+	}
+	if (searchCacheEntry{req: reqAired}).serves(reqDVD) {
+		t.Fatal("TVDB aired searchCacheEntry served a TVDB DVD request")
+	}
+
+	ctx := withSeasonSplit(context.Background(), nil, &tvdbAired)
+	gotAired, _, err := svc.searchWithNumbering(ctx, &reqAired, false)
+	if err != nil || len(gotAired) != 2 || !seasonSplitTarget(gotAired[1], reqAired) {
+		t.Fatalf("TVDB aired search = %v, %v", gotAired, err)
+	}
+	// A subsequent TVDB DVD search must not reuse TVDB aired's cached entry
+	// or return TVDB aired's split target.
+	ctxDVD := withSeasonSplit(context.Background(), nil, &tvdbDVD)
+	gotDVD, cached, err := svc.searchWithNumbering(ctxDVD, &reqDVD, false)
+	if err != nil || cached {
+		t.Fatalf("TVDB DVD search unexpectedly hit cache: cached=%v err=%v", cached, err)
+	}
+	for _, r := range gotDVD {
+		if r.Target != nil && r.Target.SeasonSplit {
+			t.Fatalf("TVDB DVD search received TVDB aired split target: %+v", r.Target)
+		}
+	}
+	// TVDB aired's cached entry must remain intact with its split target.
+	if entry, ok := svc.searchEntryFor(reqAired); !ok || len(entry.results) != 2 || !seasonSplitTarget(entry.results[1], reqAired) {
+		t.Fatalf("TVDB aired cache entry was clobbered: ok=%v results=%+v", ok, entry.results)
+	}
+
+	// versionRankingKey must also separate different episode orders even when
+	// SearchRequest.EpisodeOrder carries json:"-".
+	caps := webCaps()
+	caps.Protocol = "vela"
+	kAired, ok1 := svc.versionRankingKey(core.ResolveRequest{Title: &tvdbAired, Client: caps}, reqAired, core.QualityProfile{}, "")
+	kDVD, ok2 := svc.versionRankingKey(core.ResolveRequest{Title: &tvdbAired, Client: caps}, reqDVD, core.QualityProfile{}, "")
+	if !ok1 || !ok2 || kAired == kDVD {
+		t.Fatalf("versionRankingKey ignored SearchRequest.EpisodeOrder: ok1=%v ok2=%v equal=%v", ok1, ok2, kAired == kDVD)
+	}
+}
+
+func TestRememberedReleaseAllowedRejectsSeasonSplitCrossOrderAndCanonicalMismatch(t *testing.T) {
+	const remux = "Night.Harbor.2024.S02E09.Answer.1080p.BluRay.REMUX.AVC-FraMeSToR"
+	tvdbAired := core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
+	splitRel := core.Release{
+		ID:       "split-remux",
+		Name:     remux,
+		Protocol: core.ProtocolUsenet,
+		Info:     releaseparse.Parse(remux),
+		Target: &core.ReleaseTarget{
+			CanonicalSeason:  1,
+			CanonicalEpisode: 21,
+			Season:           2,
+			Episode:          9,
+			Aliases:          []core.EpisodeNumber{{Season: 2, Episode: 9}},
+			SeasonSplit:      true,
+			EpisodeOrder:     tvdbAired,
+		},
+	}
+
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	t.Cleanup(func() { _ = svc.Close() })
+	ctx := context.Background()
+
+	// 1. Different episode (TMDB S02E09) whose own numbers equal Target.Season/Episode.
+	otherEpisode := &core.Title{
+		Key:       core.EpisodeKey(4242, 2, 9),
+		Type:      core.TypeEpisode,
+		Title:     "Answer",
+		ShowTitle: "Night Harbor",
+		ShowKey:   core.ShowKey(4242),
+		ShowIDs:   core.IDs{TMDB: 4242},
+		ShowYear:  2024,
+		Season:    2,
+		Episode:   9,
+	}
+	if svc.RememberedReleaseAllowed(ctx, otherEpisode, splitRel) {
+		t.Fatal("RememberedReleaseAllowed accepted TVDB S01E21 split target for TMDB S02E09")
+	}
+
+	// 2. TMDB S01E21 with an explicit alias to (2, 9): releaseNumbers returns (2, 9),
+	// but the release carries a TVDB SeasonSplit target (and explicit numbering disables splits).
+	aliasedSvc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{
+		EpisodeNumbering: func(context.Context, core.SearchRequest, bool) (core.ReleaseNumbering, error) {
+			return core.ReleaseNumbering{
+				Explicit: true,
+				Aliases:  []core.EpisodeNumber{{Season: 2, Episode: 9}},
+			}, nil
+		},
+	})
+	t.Cleanup(func() { _ = aliasedSvc.Close() })
+	tmdbEp21 := &core.Title{
+		Key:       core.EpisodeKey(4242, 1, 21),
+		Type:      core.TypeEpisode,
+		Title:     "Answer",
+		ShowTitle: "Night Harbor",
+		ShowKey:   core.ShowKey(4242),
+		ShowIDs:   core.IDs{TMDB: 4242},
+		ShowYear:  2024,
+		Season:    1,
+		Episode:   21,
+	}
+	if aliasedSvc.RememberedReleaseAllowed(ctx, tmdbEp21, splitRel) {
+		t.Fatal("RememberedReleaseAllowed accepted TVDB SeasonSplit target under aliased TMDB S01E21")
 	}
 }

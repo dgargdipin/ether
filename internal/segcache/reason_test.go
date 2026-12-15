@@ -120,3 +120,22 @@ func TestReleaseDetailAndProvenanceMetadata(t *testing.T) {
 		t.Fatalf("unexpected coverage = %+v", detail.Coverage)
 	}
 }
+
+func TestEmptyReleaseReapedAndProvenanceRestored(t *testing.T) {
+	c := openT(t, t.TempDir(), 1024)
+	mustPut(t, c, "film", 0, []byte("first"))
+	c.RecordPlay("film", "Film", 100)
+	if err := c.Remove("film"); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	_, retained := c.rels["film"]
+	c.mu.Unlock()
+	if retained {
+		t.Fatal("empty release still indexed")
+	}
+	mustPut(t, c, "film", 0, []byte("second"))
+	if got := c.Releases(); len(got) != 1 || got[0].Plays != 1 || got[0].Title != "Film" {
+		t.Fatalf("restored release = %+v", got)
+	}
+}

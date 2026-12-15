@@ -18,6 +18,7 @@ import { t } from "../../i18n";
 
 import { apiFetch, errorMessage } from "../../lib/api";
 import type { StudioProject } from "./studio-types";
+import { StudioClose, StudioNotice } from "./StudioDismiss";
 import { PaneResizer, useStudioPanes } from "./code/panes";
 
 const CodeMirrorPane = lazy(() => import("./code/CodeMirrorPane"));
@@ -299,6 +300,11 @@ export function CodeStudio({
         <div className="flex shrink-0 items-center gap-2 border-b border-border bg-bg-subtle px-3 py-1.5">
           <span className="font-mono text-xs text-fg">{file}</span>
           <span className={cn("ml-auto text-xs", status.tone)}>{status.text}</span>
+          {panes.toolsHidden ? (
+            <Button size="sm" variant="outline" onClick={() => panes.setToolsHidden(false)}>
+              {t("Tools")}
+            </Button>
+          ) : null}
           <Button size="sm" disabled={saving || !unsaved} onClick={onSave}>
             <Play size={13} /> {saving ? t("Saving…") : t("Save and run")}
           </Button>
@@ -322,7 +328,10 @@ export function CodeStudio({
 
       <section
         aria-label={t("Tools")}
-        className="relative flex min-h-[28rem] flex-col border-t border-border lg:min-h-0 lg:border-l lg:border-t-0"
+        className={cn(
+          "relative flex min-h-[28rem] flex-col border-t border-border lg:min-h-0 lg:border-l lg:border-t-0",
+          panes.toolsHidden && "hidden",
+        )}
       >
         <PaneResizer
           side="left"
@@ -332,40 +341,40 @@ export function CodeStudio({
           onReset={panes.resetRight}
           label={t("Resize tools")}
         />
-        <div
-          role="tablist"
-          className="flex shrink-0 items-center gap-0.5 border-b border-border bg-bg-subtle px-1.5"
-        >
-          {(
-            [
-              ["preview", <Eye size={14} key="i" />, t("Preview")],
-              ["try", <TerminalSquare size={14} key="i" />, t("Try it")],
-              ["problems", <AlertTriangle size={14} key="i" />, t("Problems")],
-              ["activity", <History size={14} key="i" />, t("Activity")],
-            ] as [Panel, ReactNode, string][]
-          ).map(([key, icon, label]) => (
-            <button
-              key={key}
-              role="tab"
-              type="button"
-              aria-selected={panel === key}
-              onClick={() => setPanel(key)}
-              className={cn(
-                "-mb-px inline-flex h-9 items-center gap-1.5 border-b-2 px-2.5 text-xs transition",
-                panel === key
-                  ? "border-primary text-fg"
-                  : "border-transparent text-fg-muted hover:text-fg",
-              )}
-            >
-              {icon}
-              {label}
-              {key === "problems" && problems ? (
-                <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                  {problems}
-                </Badge>
-              ) : null}
-            </button>
-          ))}
+        <div className="flex shrink-0 items-center justify-between gap-1 border-b border-border bg-bg-subtle px-1.5">
+          <div role="tablist" className="flex min-w-0 flex-wrap items-center gap-0.5">
+            {(
+              [
+                ["preview", <Eye size={14} key="i" />, t("Preview")],
+                ["try", <TerminalSquare size={14} key="i" />, t("Try it")],
+                ["problems", <AlertTriangle size={14} key="i" />, t("Problems")],
+                ["activity", <History size={14} key="i" />, t("Activity")],
+              ] as [Panel, ReactNode, string][]
+            ).map(([key, icon, label]) => (
+              <button
+                key={key}
+                role="tab"
+                type="button"
+                aria-selected={panel === key}
+                onClick={() => setPanel(key)}
+                className={cn(
+                  "-mb-px inline-flex h-9 items-center gap-1.5 border-b-2 px-2.5 text-xs transition",
+                  panel === key
+                    ? "border-primary text-fg"
+                    : "border-transparent text-fg-muted hover:text-fg",
+                )}
+              >
+                {icon}
+                {label}
+                {key === "problems" && problems ? (
+                  <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                    {problems}
+                  </Badge>
+                ) : null}
+              </button>
+            ))}
+          </div>
+          <StudioClose onClick={() => panes.setToolsHidden(true)} />
         </div>
         <div className="app-scroll min-h-0 flex-1 overflow-y-auto p-4">
           {panel === "preview" ? preview : null}
@@ -496,11 +505,7 @@ function TryIt({ project, epoch }: { project: StudioProject; epoch: number }) {
           <Play size={13} /> {busy ? t("Running…") : t("Send")}
         </Button>
       </div>
-      {error ? (
-        <p role="alert" className="text-sm text-danger">
-          {error}
-        </p>
-      ) : null}
+      {error ? <StudioNotice onDismiss={() => setError("")}>{error}</StudioNotice> : null}
       {result ? (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -510,6 +515,9 @@ function TryIt({ project, epoch }: { project: StudioProject; epoch: number }) {
             <span className="text-fg-muted">{result.ms} ms</span>
             <span className="text-fg-muted">
               {t("{units} budget units", { units: result.units })}
+            </span>
+            <span className="ml-auto">
+              <StudioClose onClick={() => setResult(null)} />
             </span>
           </div>
           {result.hints?.map((h, i) => (
@@ -545,12 +553,7 @@ function Activity({ project, epoch }: { project: StudioProject; epoch: number })
     };
   }, [project.id, epoch]);
   if (!calls) return <p className="text-xs text-fg-muted">{t("Loading…")}</p>;
-  if (!calls.length)
-    return (
-      <p className="text-xs text-fg-muted">
-        {t("Every call Ether makes to the draft shows up here.")}
-      </p>
-    );
+  if (!calls.length) return null;
   return (
     <ul className="divide-y divide-border rounded-lg border border-border">
       {calls.slice(0, 50).map((c) => (

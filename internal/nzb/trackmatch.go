@@ -3,6 +3,7 @@ package nzb
 import (
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -15,7 +16,7 @@ type parsedTrack struct {
 	number   int
 	altDisc  int
 	altNum   int
-	tokens   []string
+	stem     string
 }
 
 var (
@@ -25,6 +26,8 @@ var (
 	reFileLeadNum    = regexp.MustCompile(`(?i)^(?:(?:track|tr|t)\s*[-_.]?\s*)?0*([1-9][0-9]{0,2})(?:$|[^0-9])`)
 	reFileMidNum     = regexp.MustCompile(`(?i)(?:\s+-\s+|\s*[-_]\s*)0*([0-9]{2,3})(?:\s+-\s+|\s*[-_.]\s+)`)
 
+	reFeaturing       = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:feat\.?|ft\.?|featuring)(?:[^\pL\pN]|$).*$`)
+	reTitleSeparator  = regexp.MustCompile(`\s+[-–—]\s+`)
 	reParenOrBracket  = regexp.MustCompile(`\s*[\(\[][^\)\]]*[\)\]]`)
 	reTrailingEdition = regexp.MustCompile(`(?i)\s+-\s+(?:\d{4}\s+)?(?:remaster(?:ed)?|deluxe|live|demo|bonus|radio\s+edit|single\s+version|album\s+version|acoustic|instrumental|explicit|clean|version|edit|mix|mono|stereo)\b.*$`)
 )
@@ -78,13 +81,8 @@ func parseDirDiscSegment(seg string) (disc int, weak bool) {
 	return disc, weak
 }
 
-// MatchTrackIndex finds a unique audio file in names matching want:
-//  1. Disc + track number first (disambiguated by normalised title tokens when
-//     multiple candidates share a number, failing with ambiguous=true if still
-//     not unique).
-//  2. Normalised title tokens when no track number was given or no candidate
-//     matched by number (contiguous token sequence first, then all tokens
-//     present), failing with ambiguous=true when multiple candidates tie.
+// MatchTrackIndex uses disc and number when consistent with the filename,
+// then looks for a unique title when the release uses a different track order.
 func MatchTrackIndex(names []string, want TrackHint, mimeFilter string) (idx int, found bool, ambiguous bool) {
 	if !want.NonEmpty() {
 		return -1, false, false
@@ -124,80 +122,92 @@ func MatchTrackIndex(names []string, want TrackHint, mimeFilter string) (idx int
 			break
 		}
 	}
-	wantTokens := normaliseTrackTokens(want.Title)
-	var strippedTokens []string
-	if stripped := stripTitleEdition(want.Title); stripped != "" {
-		if st := normaliseTrackTokens(stripped); len(st) > 0 && !slicesEqual(st, wantTokens) {
-			strippedTokens = st
+	wantTitle := trackTitleKey(want.Title)
+	strippedTitle := trackTitleKey(stripTitleEdition(want.Title))
+	var byNum, byDisc []parsedTrack
+	for _, c := range cands {
+		if want.Disc <= 0 || c.disc == 0 || c.disc == want.Disc {
+			byDisc = append(byDisc, c)
+		}
+		if want.Number <= 0 {
+			continue
+		}
+		// Support 3-digit disc+track numbering (e.g. CD2/205 or 205.flac).
+		if c.number == want.Number {
+			if trackDiscMatches(c.disc, want.Disc, hasDisc1) {
+				byNum = append(byNum, c)
+			}
+		} else if want.Number < 100 {
+			disc := want.Disc
+			if disc <= 0 {
+				disc = c.disc
+			}
+			if disc > 0 && (c.disc == 0 || c.disc == disc) && c.number == disc*100+want.Number {
+				byNum = append(byNum, c)
+			}
 		}
 	}
-
-	// 1. Match by disc + track number first.
-	if want.Number > 0 {
-		var byNum []parsedTrack
-		for _, c := range cands {
-			if c.number == want.Number {
-				if trackDiscMatches(c.disc, want.Disc, hasDisc1) {
-					byNum = append(byNum, c)
-				}
-				continue
-			}
-			// Support 3-digit disc+track numbering (e.g. 105 / 205), both
-			// untagged and inside a matching disc folder (e.g. CD1/105, CD2/205).
-			if want.Number < 100 {
-				if want.Disc > 0 && (c.disc == 0 || c.disc == want.Disc) && c.number == want.Disc*100+want.Number {
-					byNum = append(byNum, c)
-				} else if want.Disc == 0 && c.disc > 0 && c.number == c.disc*100+want.Number {
-					byNum = append(byNum, c)
+	if wantTitle != "" {
+		// Prefer the requested slot and disc within each title rank. Search
+		// the other slots for the exact edition before relaxing the title.
+		for _, relaxed := range []bool{false, true} {
+			for _, group := range [][]parsedTrack{byNum, byDisc, cands} {
+				if i, ok, ambig := matchTrackByTitle(group, wantTitle, strippedTitle, relaxed); ok || ambig {
+					return i, ok, ambig
 				}
 			}
 		}
-		if len(byNum) == 1 {
-			if len(wantTokens) > 0 && !candidateMatchesAnyTokens(byNum[0], wantTokens, strippedTokens) {
-				var eligible []parsedTrack
-				for _, c := range cands {
-					if trackDiscMatches(c.disc, want.Disc, hasDisc1) {
-						eligible = append(eligible, c)
-					}
-				}
-				if midx, mok, mambig := matchTrackByTitle(eligible, wantTokens, strippedTokens); mok && !mambig {
-					return midx, true, false
-				}
-				if want.Disc > 0 && len(eligible) < len(cands) {
-					if midx, mok, mambig := matchTrackByTitle(cands, wantTokens, strippedTokens); mok && !mambig {
-						return midx, true, false
-					}
-				}
-			}
+	}
+	if len(byNum) == 0 && want.Disc <= 1 && want.Number > 0 {
+		byNum = continuousTrackMatches(cands, want.Number)
+	}
+	if len(byNum) == 1 {
+		// Some releases name files only by their track number.
+		if wantTitle == "" || trackTitleKey(trackNameWithoutNumber(byNum[0].stem)) == "" {
 			return byNum[0].idx, true, false
 		}
-		if len(byNum) > 1 {
-			if len(wantTokens) > 0 {
-				if midx, mok, mambig := matchTrackByTitle(byNum, wantTokens, strippedTokens); mok || mambig {
-					return midx, mok, mambig
-				}
-			}
-			return -1, false, true
-		}
 	}
+	return -1, false, len(byNum) > 1
+}
 
-	// 2. Fallback to normalised title tokens.
-	if len(wantTokens) > 0 {
-		var eligible []parsedTrack
-		for _, c := range cands {
-			if want.Disc > 0 && c.disc > 0 && c.disc != want.Disc {
-				continue
+// Derive a continuous number only from consecutive numbered tracks on
+// consecutive discs. A gap leaves the offset unknown.
+func continuousTrackMatches(cands []parsedTrack, number int) []parsedTrack {
+	slots := make(map[int]map[int][]parsedTrack)
+	for _, c := range cands {
+		disc := c.disc
+		if disc == 0 {
+			disc = 1
+		}
+		n := c.number
+		if c.disc > 0 && n/100 == c.disc && n%100 > 0 {
+			n %= 100
+		}
+		if n <= 0 {
+			return nil
+		}
+		if slots[disc] == nil {
+			slots[disc] = make(map[int][]parsedTrack)
+		}
+		slots[disc][n] = append(slots[disc][n], c)
+	}
+	for disc := 1; disc <= len(slots); disc++ {
+		tracks := slots[disc]
+		if len(tracks) == 0 {
+			return nil
+		}
+		for n := 1; n <= len(tracks); n++ {
+			match := tracks[n]
+			if len(match) == 0 {
+				return nil
 			}
-			eligible = append(eligible, c)
-		}
-		if midx, mok, mambig := matchTrackByTitle(eligible, wantTokens, strippedTokens); mok || mambig {
-			return midx, mok, mambig
-		}
-		if want.Disc > 0 && len(eligible) < len(cands) {
-			return matchTrackByTitle(cands, wantTokens, strippedTokens)
+			number--
+			if number == 0 {
+				return match
+			}
 		}
 	}
-	return -1, false, false
+	return nil
 }
 
 func trackDiscMatches(candDisc, wantDisc int, releaseHasDisc1 bool) bool {
@@ -408,7 +418,7 @@ func parseTrackCandidate(idx int, raw string) parsedTrack {
 		number:   num,
 		altDisc:  altDisc,
 		altNum:   altNum,
-		tokens:   normaliseTrackTokens(stem),
+		stem:     stem,
 	}
 }
 
@@ -435,118 +445,85 @@ func stripTitleEdition(title string) string {
 	return strings.TrimSpace(s)
 }
 
-func slicesEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
+func trackNameWithoutNumber(stem string) string {
+	if m := reFileDiscNum.FindStringSubmatchIndex(stem); m != nil && !isFollowedByDatePart(stem, m[7]) {
+		return stem[m[7]:]
 	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+	if m := reFileLeadNum.FindStringSubmatchIndex(stem); m != nil {
+		return stem[m[3]:]
+	}
+	return stem
+}
+
+func trackTitleKey(title string) string {
+	title = reFeaturing.ReplaceAllString(title, "")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, title)
+}
+
+func trackTitleKeys(stem string, relaxed bool) []string {
+	title := strings.TrimLeftFunc(trackNameWithoutNumber(stem), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	editionKey := trackTitleKey
+	if relaxed {
+		editionKey = func(s string) string { return trackTitleKey(stripTitleEdition(s)) }
+	}
+	keys := []string{editionKey(stem), editionKey(title)}
+	// A spaced separator after a standalone track number may introduce a
+	// title that starts with digits (e.g. "02 - 02 Degrees").
+	if sep := reTitleSeparator.FindStringIndex(stem); sep != nil {
+		prefix := stem[:sep[0]]
+		if m := reFileLeadNum.FindStringIndex(prefix); m != nil && m[1] == len(prefix) {
+			keys = append(keys, editionKey(stem[sep[1]:]))
 		}
 	}
-	return true
-}
-
-func candidateMatchesTokens(c parsedTrack, want []string) bool {
-	return len(want) > 0 && (hasContiguousTokens(c.tokens, want) || hasAllTokens(c.tokens, want))
-}
-
-func candidateMatchesAnyTokens(c parsedTrack, want, stripped []string) bool {
-	return candidateMatchesTokens(c, want) || candidateMatchesTokens(c, stripped)
-}
-
-func matchTrackByTitle(cands []parsedTrack, wantTokens, strippedTokens []string) (idx int, found bool, ambiguous bool) {
-	idx, found, ambiguous = matchTrackByTokens(cands, wantTokens)
-	if found || ambiguous || len(strippedTokens) == 0 {
-		return idx, found, ambiguous
+	// Artist - Title and Artist - Track Number - Title both occur in
+	// compilations. Scene filenames also use bare dashes between fields
+	// with underscores between words.
+	if relaxed {
+		title = stripTitleEdition(title)
 	}
-	return matchTrackByTokens(cands, strippedTokens)
-}
-
-func normaliseTrackTokens(s string) []string {
-	var out []string
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() > 0 {
-			out = append(out, cur.String())
-			cur.Reset()
+	if fields := reTitleSeparator.Split(title, -1); len(fields) > 1 {
+		keys = append(keys, editionKey(fields[len(fields)-1]))
+	} else if !strings.ContainsAny(title, " \t") {
+		fields := strings.Split(title, "-")
+		// Numbered scene filenames may omit the release group after the title.
+		lead := reFileLeadNum.FindStringSubmatchIndex(stem)
+		numbered := lead != nil && strings.HasPrefix(stem[lead[3]:], "-")
+		if len(fields) == 3 || len(fields) == 2 && numbered {
+			keys = append(keys, editionKey(fields[1]))
 		}
 	}
-	for _, r := range strings.ToLower(s) {
-		switch {
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			cur.WriteRune(r)
-		case r == '\'' || r == '\u2019':
-			// Collapse apostrophes so "Don't" matches "dont" and "don_t" both
-			// gracefully: skip apostrophe inside words.
-		default:
-			flush()
-		}
-	}
-	flush()
-	return out
+	return keys
 }
 
-func matchTrackByTokens(cands []parsedTrack, want []string) (idx int, found bool, ambiguous bool) {
-	if len(want) == 0 || len(cands) == 0 {
-		return -1, false, false
+func matchTrackByTitle(cands []parsedTrack, title, stripped string, relaxed bool) (int, bool, bool) {
+	wants := []string{title}
+	if relaxed && stripped != title {
+		wants = append(wants, stripped)
 	}
-	var contiguous []parsedTrack
-	var allPresent []parsedTrack
-	for _, c := range cands {
-		if hasContiguousTokens(c.tokens, want) {
-			contiguous = append(contiguous, c)
-		} else if hasAllTokens(c.tokens, want) {
-			allPresent = append(allPresent, c)
+	for _, want := range wants {
+		if want == "" {
+			continue
 		}
-	}
-	if len(contiguous) == 1 {
-		return contiguous[0].idx, true, false
-	}
-	if len(contiguous) > 1 {
-		return -1, false, true
-	}
-	if len(allPresent) == 1 {
-		return allPresent[0].idx, true, false
-	}
-	if len(allPresent) > 1 {
-		return -1, false, true
+		match := -1
+		for _, cand := range cands {
+			if !slices.Contains(trackTitleKeys(cand.stem, relaxed), want) {
+				continue
+			}
+			if match >= 0 {
+				return -1, false, true
+			}
+			match = cand.idx
+		}
+		if match >= 0 {
+			return match, true, false
+		}
 	}
 	return -1, false, false
-}
-
-func hasContiguousTokens(haystack, needle []string) bool {
-	if len(needle) == 0 || len(needle) > len(haystack) {
-		return false
-	}
-	for i := 0; i <= len(haystack)-len(needle); i++ {
-		ok := true
-		for j := range needle {
-			if haystack[i+j] != needle[j] {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			return true
-		}
-	}
-	return false
-}
-
-func hasAllTokens(haystack, needle []string) bool {
-	if len(needle) == 0 || len(needle) > len(haystack) {
-		return false
-	}
-	counts := make(map[string]int, len(haystack))
-	for _, tok := range haystack {
-		counts[tok]++
-	}
-	for _, tok := range needle {
-		if counts[tok] <= 0 {
-			return false
-		}
-		counts[tok]--
-	}
-	return true
 }

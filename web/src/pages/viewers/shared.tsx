@@ -1,7 +1,7 @@
 import { MoreOptions } from "../../components/ConfigSection";
 import { Input, SearchSelect, Select, SettingsSection, Switch } from "@braedonsaunders/appkit-ui";
 import { ArrowLeft, ArrowRight, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { SettingsRow } from "../../components/SettingsRow";
 import { getLocale, localized, t } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
@@ -56,6 +56,71 @@ export function trackLanguageName(code: string, locale = getLocale()): string {
   }
 }
 
+export function TrackLanguageSelect({
+  value,
+  onChange,
+  ariaLabel,
+  placeholder,
+  disabled,
+  exclude,
+  allowOtherTags = false,
+  clearable,
+  id,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  ariaLabel: string;
+  placeholder?: string;
+  disabled?: boolean;
+  exclude?: string[];
+  allowOtherTags?: boolean;
+  clearable?: boolean;
+  id?: string;
+}) {
+  const { locale } = useLocale();
+  const [query, setQuery] = useState("");
+  const options = useMemo(() => {
+    const seen = new Set(exclude?.map((code) => canonicalTrackCode(code).toLowerCase()));
+    const result: { value: string; label: string }[] = [];
+    const add = (code: string) => {
+      const key = canonicalTrackCode(code).toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      result.push({ value: code, label: trackLanguageName(code, locale) });
+    };
+    add(value);
+    for (const tag of LANGUAGE_TAGS) add(baseLanguage(tag));
+    for (const tag of REGIONAL_TRACK_TAGS) add(tag);
+    result.sort((left, right) => left.label.localeCompare(right.label, locale));
+    const tag = query.trim();
+    if (allowOtherTags && tag.length <= 35 && /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(tag)) {
+      add(tag);
+      const key = canonicalTrackCode(tag).toLowerCase();
+      const option = result.find((item) => canonicalTrackCode(item.value).toLowerCase() === key);
+      if (option && !option.label.toLowerCase().includes(tag.toLowerCase())) {
+        option.label = `${option.label} (${tag})`;
+      }
+    }
+    return result;
+  }, [allowOtherTags, exclude, locale, query, value]);
+
+  return (
+    <SearchSelect
+      {...searchSelectLabels()}
+      value={value}
+      options={options}
+      onChange={onChange}
+      onSearchChange={allowOtherTags ? setQuery : undefined}
+      ariaLabel={ariaLabel}
+      searchable
+      clearable={clearable}
+      id={id}
+      disabled={disabled}
+      placeholder={placeholder}
+    />
+  );
+}
+
 /**
  * Ordered multi-select language picker by name. Reuses the console's
  * `LANGUAGE_TAGS` + `REGIONAL_TRACK_TAGS` vocabulary and AppKit `SearchSelect`,
@@ -74,20 +139,6 @@ export function OrderedLanguagePicker({
 }) {
   const { locale } = useLocale();
   const list = value ?? [];
-  const options = useMemo(() => {
-    const selectedKeys = new Set(list.map((c) => canonicalTrackCode(c).toLowerCase()));
-    const seen = new Set<string>();
-    const out: { value: string; label: string }[] = [];
-    const push = (code: string) => {
-      const key = canonicalTrackCode(code).toLowerCase();
-      if (!key || seen.has(key) || selectedKeys.has(key)) return;
-      seen.add(key);
-      out.push({ value: code, label: trackLanguageName(code, locale) });
-    };
-    for (const tag of LANGUAGE_TAGS) push(baseLanguage(tag));
-    for (const tag of REGIONAL_TRACK_TAGS) push(tag);
-    return out.sort((a, b) => a.label.localeCompare(b.label, locale));
-  }, [list, locale]);
 
   const move = (from: number, to: number) => {
     if (to < 0 || to >= list.length) return;
@@ -151,15 +202,13 @@ export function OrderedLanguagePicker({
           })}
         </ol>
       ) : null}
-      <SearchSelect
-        {...searchSelectLabels()}
+      <TrackLanguageSelect
         value=""
-        options={options}
+        exclude={list}
         onChange={(next) => {
           if (next) onChange([...list, next]);
         }}
         ariaLabel={ariaLabel}
-        searchable
         disabled={disabled}
         placeholder={list.length > 0 ? t("Add language…") : t("Any language")}
       />
@@ -340,12 +389,14 @@ export function StreamRulesFields({
   onChange,
   disabled,
   part,
+  additionalLanguageRow,
 }: {
   value: StreamRules;
   onChange: (next: StreamRules) => void;
   disabled?: boolean;
   /** Only the audio rows or only the subtitle rows; both when omitted. */
   part?: "audio" | "subtitles";
+  additionalLanguageRow?: ReactNode;
 }) {
   const audio = part !== "subtitles";
   const subtitles = part !== "audio";
@@ -356,16 +407,13 @@ export function StreamRulesFields({
     set("subtitleAppearance", { ...DEFAULT_SUBTITLE_APPEARANCE, ...appearance, ...patch });
   return (
     <>
-      <SettingsSection
-        title={t("Languages")}
-        description={t("Plex track changes are remembered for later episodes of the same show.")}
-      >
+      <SettingsSection title={t("Languages")}>
         {audio ? (
           <>
             <SettingsRow
               setting="audio-languages"
               title={t("Audio languages")}
-              description={t("Tried in order from first to last.")}
+
               control={
                 <div className="w-72 max-w-full">
                   <OrderedLanguagePicker
@@ -390,6 +438,7 @@ export function StreamRulesFields({
                 />
               }
             />
+            {additionalLanguageRow}
           </>
         ) : null}
         {subtitles ? (
@@ -397,7 +446,7 @@ export function StreamRulesFields({
             <SettingsRow
               setting="subtitle-languages"
               title={t("Subtitle languages")}
-              description={t("Tried in order from first to last.")}
+
               control={
                 <div className="w-72 max-w-full">
                   <OrderedLanguagePicker
@@ -454,12 +503,7 @@ export function StreamRulesFields({
         ) : null}
       </SettingsSection>
       {subtitles ? (
-        <SettingsSection
-          title={t("Subtitle appearance")}
-          description={t(
-            "Size, colour, background and position, in apps that can style subtitles.",
-          )}
-        >
+        <SettingsSection title={t("Subtitle appearance")}>
           <MoreOptions
             setting="subtitle-appearance"
             label={t("More options: {title}", { title: t("Subtitle appearance") })}
@@ -598,14 +642,26 @@ export function StreamRulesFields({
 // ---- Safety policy (/safety/policies/:user) ----------------------------------------
 
 export type SafetyPolicy = {
-  bedtime?: { time: string; wakeTime: string; timezone: string; days?: number[] } | null;
+  bedtime?: {
+    time: string;
+    /** Bedtime on weekend nights (the nights before a weekend day); absent uses `time`. */
+    weekendTime?: string;
+    wakeTime: string;
+    timezone: string;
+    days?: number[];
+  } | null;
   blockedGenres: string[];
   blockedKeywords: string[];
+  /** Show only titles carrying one of these owner tags; empty is off. */
+  allowedTags?: string[];
+  /** Hide titles carrying any of these owner tags. */
+  excludedTags?: string[];
   remoteDisabled: boolean;
   maxBitrateKbps: number;
   videoTranscodingDisabled?: boolean;
   /** Owner override for offline downloads; absent follows the server setting. */
   allowDownloads?: boolean | null;
+  allowReleaseChoice?: boolean;
   /** Downloads only from releases that need no video conversion. */
   downloadTranscodingDisabled?: boolean;
   /** "" follows the server, "none" is no limit, else what the limit counts. */
@@ -616,6 +672,31 @@ export type SafetyPolicy = {
   downloadMaxHeight?: number;
   allowedHours: number[];
   timezone: string;
+  /** Daily watch time in minutes on school days; 0 or absent is no limit. */
+  dailyMinutesSchoolDay?: number;
+  /** Daily watch time in minutes on weekend days. */
+  dailyMinutesWeekend?: number;
+  /** The weekend: "sat-sun" (the default, also for empty) or "fri-sat". */
+  weekend?: "" | "sat-sun" | "fri-sat";
+  /** Titles in a row before a 30-minute break; 0 or absent is no limit. */
+  episodesInARow?: number;
+  /** Stop what is playing at bedtime instead of letting it finish. */
+  stopAtBedtime?: boolean;
+  /** Opt-in warnings before a limit stops playback. */
+  limitWarnings?: { minutes: number; text?: string }[];
+  limitWarningsOff?: boolean;
+  /** Final message when today's watch time stops playback; empty uses the default. */
+  limitStopMessage?: string;
+  /** Final message when bedtime stops playback; empty uses the default. */
+  bedtimeStopMessage?: string;
+  /** Stop a stream paused this many minutes; 0 or absent is off. */
+  pausedStopMinutes?: number;
+  /** The Kids account switch's age group: preschool, family or teens. */
+  kidsAge?: string;
+  /** Optional local Parents Guide playback filter, independent of age rating. */
+  contentGuideEnabled?: boolean;
+  contentGuideMax?: Record<string, string>;
+  contentGuideUnknown?: "allow" | "block";
 };
 
 function emptyPolicy(): SafetyPolicy {
@@ -636,6 +717,9 @@ export function normalizePolicy(p: Partial<SafetyPolicy> | null | undefined): Sa
     ...p,
     blockedGenres: p?.blockedGenres ?? [],
     blockedKeywords: p?.blockedKeywords ?? [],
+    contentGuideMax: { ...(p?.contentGuideMax ?? {}) },
+    allowedTags: p?.allowedTags ?? [],
+    excludedTags: p?.excludedTags ?? [],
     allowedHours: [...(p?.allowedHours ?? [])].sort((a, b) => a - b),
     timezone:
       p?.bedtime?.timezone || p?.timezone || (p?.allowedHours?.length ? "UTC" : base.timezone),

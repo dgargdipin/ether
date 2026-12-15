@@ -43,6 +43,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/remote"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/stremio"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 func main() {
@@ -1167,7 +1168,7 @@ func paren(s string) string {
 		return ""
 	}
 	if len(s) > 70 {
-		s = s[:67] + "..."
+		s = textclip.Bytes(s, 67) + "..."
 	}
 	return "(" + s + ")"
 }

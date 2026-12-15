@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type gateFilterKey struct{}
@@ -44,6 +45,7 @@ func clearGateFields(f *core.Filter) {
 	f.GatePolicy = ""
 	f.MovieGateCutoff = 0
 	f.ShowGateCutoff = 0
+	f.GateShowAired = false
 	f.EpisodeGateCutoff = 0
 	f.GateNow = 0
 	f.GateUpcomingMovies = false
@@ -58,31 +60,25 @@ func gateNowTS(f core.Filter, fallback int64) int64 {
 	return fallback
 }
 
-// gateEvidenceSQL uses the indexed published gate, or provisional retained
+// gateEvidenceSQL uses the indexed published gate, or provisional verified
 // evidence until the seed's completion marker commits. key is catalogue SQL.
-func gateEvidenceSQL(key string, movie bool, f core.Filter, nowTS int64) (string, []any) {
-	published := "EXISTS (SELECT 1 FROM availability_gate ag WHERE ag.policy=? AND ag.rating_key=" + key + " LIMIT 1 OFFSET 0)"
+func gateEvidenceSQL(key string, f core.Filter) (string, []any) {
+	published := store.AvailabilityGateVisibleSQL(key)
 	args := []any{f.GatePolicy}
 	if f.GateSeedCutoff == 0 {
 		return published, args
 	}
-	retained := "ap.state IN ('verified','observed')"
-	if movie {
-		retained = "(ap.state='verified' OR (ap.state='observed' AND EXISTS (SELECT 1 FROM catalog_home_release ah WHERE ah.key=" + key + " AND ah.checked=1 AND ah.earliest_ts>0 AND ah.earliest_ts<=?)))"
-	}
 	provisional := "NOT EXISTS (SELECT 1 FROM availability_gate_policy apc WHERE apc.policy=?) AND EXISTS (SELECT 1 FROM availability_releases ap WHERE ap.rating_key=" +
-		key + " AND ap.last_seen>=? AND " + retained + " LIMIT 1 OFFSET 0)"
-	args = append(args, f.GatePolicy, f.GateSeedCutoff)
-	if movie {
-		args = append(args, nowTS)
-	}
+		key + " AND ap.last_seen>=? AND ap.state='verified' LIMIT 1 OFFSET 0)"
+	provisional += " AND " + store.AvailabilityGateNotClosedSQL(key)
+	args = append(args, f.GatePolicy, f.GateSeedCutoff, f.GatePolicy)
 	return "(" + published + " OR (" + provisional + "))", args
 }
 
 // movieGateSQL builds the sticky release-gate clause for a movie row aliased as
 // alias. Unary + on released_ts and key prevents SQLite's OR-by-union planner
 // from abandoning the outer sort/rank index scan, while the correlated EXISTS
-// probes availability_gate by its (policy, rating_key) primary key only for
+// probes availability_gate by rating key only for
 // recent movies inside the evidence window.
 func movieGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 	if f.GatePolicy == "" || f.MovieGateCutoff == 0 {
@@ -111,7 +107,7 @@ func movieGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 	sb.WriteString(".key>=? AND +")
 	sb.WriteString(alias)
 	sb.WriteString(".key<?) OR ")
-	evidence, evidenceArgs := gateEvidenceSQL(alias+".key", true, f, gNow)
+	evidence, evidenceArgs := gateEvidenceSQL(alias+".key", f)
 	sb.WriteString(evidence)
 	args = append(args, localStart, localEnd)
 	args = append(args, evidenceArgs...)
@@ -135,29 +131,69 @@ func movieGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 	return sb.String(), args
 }
 
-// showGateSQL builds the sticky release-gate clause for a show row aliased as
-// alias. Shows premiered at or before ShowGateCutoff bypass the episode check
-// immediately; first-day series require at least one released regular episode
-// that is either settled or present in availability_gate (or a synthetic S01E01
-// gate row when TMDB has not mirrored any regular episodes yet).
-func showGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
-	if f.GatePolicy == "" || f.ShowGateCutoff == 0 {
+func (c *Catalog) airedShowEpisodesSQL(alias string) string {
+	return "SELECT 1 FROM catalog_titles ce" + c.indexedBy("catalog_titles_show") + " WHERE ce.show_key=" + alias + ".key AND ce.type='episode' AND ce.season>0 AND ce.release_known=1 AND ce.adult=0 AND ce.released_ts<=?"
+}
+
+// Sync can know a series has aired before any individual episode is mirrored.
+// Use episode counts only when there are no regular child rows to judge.
+func (c *Catalog) settledShowSummarySQL(alias string, cutoff, nowTS int64) (string, []any) {
+	children := "SELECT 1 FROM catalog_titles cs" + c.indexedBy("catalog_titles_show") + " WHERE cs.show_key=" + alias + ".key AND cs.season>0"
+	clause := "(+" + alias + ".released_ts<=? AND ((" + alias + ".last_air_ts<>0 AND " + alias + ".last_air_ts<=?) OR " +
+		"EXISTS (" + children + " AND cs.type='season' AND cs.adult=0 AND cs.release_known=1 AND cs.released_ts<=? LIMIT 1 OFFSET 0) OR " +
+		"(" + alias + ".leaf_count>0 AND " + alias + ".last_air_ts=0 AND NOT EXISTS (" + children + " AND cs.type IN ('season','episode') LIMIT 1 OFFSET 0))))"
+	return clause, []any{cutoff, nowTS, nowTS}
+}
+
+// showGateSQL applies the premiere window to series discovery. With a feed,
+// older series bypass the episode check, and retained evidence can establish
+// a premiere before the first episode is mirrored. The date fallback uses
+// stored airing metadata for older series.
+func (c *Catalog) showGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
+	if f.ShowGateCutoff == 0 || (f.GatePolicy == "" && !f.GateShowAired) {
 		return "", nil
 	}
 	gNow := gateNowTS(f, nowTS)
+	episodeEvidence, episodeArgs := gateEvidenceSQL("ce.key", f)
+	airedEpisodes := c.airedShowEpisodesSQL(alias)
+	if f.GateShowAired {
+		// A settled series can use the summary that sync already mirrored.
+		// During the premiere window an aired episode still needs evidence.
+		if f.GatePolicy == "" {
+			episodeEvidence = "EXISTS (SELECT 1 FROM availability_releases ar WHERE ar.rating_key=ce.key AND ar.state='verified' LIMIT 1 OFFSET 0)"
+			episodeArgs = nil
+		}
+		summary, summaryArgs := c.settledShowSummarySQL(alias, f.ShowGateCutoff, gNow)
+		clause := "(" + alias + ".manual_type<>'' OR " + summary + " OR EXISTS (" + airedEpisodes +
+			" AND (+" + alias + ".released_ts<=? OR " + episodeEvidence + ") LIMIT 1 OFFSET 0))"
+		return clause, append(append(summaryArgs, gNow, f.ShowGateCutoff), episodeArgs...)
+	}
 	epCutoff := f.EpisodeGateCutoff
 	if epCutoff == 0 {
 		epCutoff = f.ShowGateCutoff
 	}
 	synthKey := fmt.Sprintf("(%d+(%s.key-%d)*10000000)", int64(core.EpisodeKey(0, 1, 1)), alias, int64(core.ShowKey(0)))
-	episodeEvidence, episodeArgs := gateEvidenceSQL("ce.key", false, f, gNow)
-	synthEvidence, synthArgs := gateEvidenceSQL(synthKey, false, f, gNow)
+	synthEvidence, synthArgs := gateEvidenceSQL(synthKey, f)
 	clause := "(+" + alias + ".released_ts<=? OR +" + alias + ".released_ts>? OR " +
-		"EXISTS (SELECT 1 FROM catalog_titles ce WHERE ce.show_key=" + alias + ".key AND ce.type='episode' AND ce.season>0 AND ce.release_known=1 AND ce.adult=0 AND ce.released_ts<=? AND (+ce.released_ts<=? OR " + episodeEvidence + ") LIMIT 1 OFFSET 0) OR " +
-		"(NOT EXISTS (SELECT 1 FROM catalog_titles ce WHERE ce.show_key=" + alias + ".key AND ce.type='episode' AND ce.season>0 LIMIT 1 OFFSET 0) AND " + synthEvidence + "))"
+		"EXISTS (" + airedEpisodes + " AND (+ce.released_ts<=? OR " + episodeEvidence + ") LIMIT 1 OFFSET 0) OR " +
+		"(NOT EXISTS (SELECT 1 FROM catalog_titles ce" + c.indexedBy("catalog_titles_show") + " WHERE ce.show_key=" + alias + ".key AND ce.type='episode' AND ce.season>0 LIMIT 1 OFFSET 0) AND " + synthEvidence + "))"
 	args := append([]any{f.ShowGateCutoff, gNow, gNow, epCutoff}, episodeArgs...)
 	args = append(args, synthArgs...)
 	return clause, args
+}
+
+// A playback pin can provide premiere evidence for a show that has aired.
+// Keep the requirement for prior airing outside the pin bypass in discovery.
+func (c *Catalog) gateWithPlaybackPins(alias, predicate string, f core.Filter, nowTS int64, args []any) (string, []any) {
+	gate := c.orPlaybackPin(alias, predicate)
+	if gate != predicate && f.GateShowAired && (f.Type == "" || f.Type == core.TypeShow) {
+		gNow := gateNowTS(f, nowTS)
+		summary, summaryArgs := c.settledShowSummarySQL(alias, f.ShowGateCutoff, gNow)
+		gate = "(" + gate + " AND (" + alias + ".type<>'show' OR " + alias + ".manual_type<>'' OR " + summary + " OR EXISTS (" +
+			c.airedShowEpisodesSQL(alias) + " LIMIT 1 OFFSET 0)))"
+		args = append(append(args, summaryArgs...), gNow)
+	}
+	return gate, args
 }
 
 // episodeGateSQL builds the sticky release-gate clause for an episode row.
@@ -166,7 +202,7 @@ func episodeGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 		return "", nil
 	}
 	gNow := gateNowTS(f, nowTS)
-	evidence, evidenceArgs := gateEvidenceSQL(alias+".key", false, f, gNow)
+	evidence, evidenceArgs := gateEvidenceSQL(alias+".key", f)
 	clause := "(+" + alias + ".released_ts<=? OR +" + alias + ".released_ts>? OR " + evidence
 	args := append([]any{f.EpisodeGateCutoff, gNow}, evidenceArgs...)
 	if len(f.AvailabilityKeepKeys) > 0 {
@@ -181,8 +217,8 @@ func episodeGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 
 // browseGateConds returns the sticky availability_gate SQL predicates for
 // browseWhere on table alias "t".
-func browseGateConds(f core.Filter, nowTS int64) ([]string, []any) {
-	if f.GatePolicy == "" {
+func (c *Catalog) browseGateConds(f core.Filter, nowTS int64) ([]string, []any) {
+	if f.GatePolicy == "" && !f.GateShowAired {
 		return nil, nil
 	}
 	var conds []string
@@ -198,7 +234,7 @@ func browseGateConds(f core.Filter, nowTS int64) ([]string, []any) {
 		}
 	}
 	if f.Type == "" || f.Type == core.TypeShow {
-		if sc, sa := showGateSQL("t", f, nowTS); sc != "" {
+		if sc, sa := c.showGateSQL("t", f, nowTS); sc != "" {
 			if f.Type == core.TypeShow {
 				conds = append(conds, sc)
 			} else {
@@ -208,13 +244,16 @@ func browseGateConds(f core.Filter, nowTS int64) ([]string, []any) {
 		}
 	}
 	if (f.Type == core.TypeEpisode || f.Type == core.TypeSeason) && f.ShowGateCutoff != 0 {
-		if sc, sa := showGateSQL("gsh", f, nowTS); sc != "" {
+		if sc, sa := c.showGateSQL("gsh", f, nowTS); sc != "" {
 			conds = append(conds, "EXISTS (SELECT 1 FROM catalog_titles gsh WHERE gsh.key=t.show_key AND "+sc+" LIMIT 1 OFFSET 0)")
 			args = append(args, sa...)
 		}
 	}
-	if f.Type == core.TypeEpisode && f.EpisodeGateCutoff != 0 {
+	if (f.Type == "" || f.Type == core.TypeEpisode) && f.EpisodeGateCutoff != 0 {
 		if ec, ea := episodeGateSQL("t", f, nowTS); ec != "" {
+			if f.Type == "" {
+				ec = "(t.type<>'episode' OR " + ec + ")"
+			}
 			conds = append(conds, ec)
 			args = append(args, ea...)
 		}
@@ -232,17 +271,17 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 	nowTS := c.now().Unix()
 	var parts []string
 	var args []any
-	if f.GatePolicy != "" {
+	if f.GatePolicy != "" || f.GateShowAired {
 		if mc, ma := movieGateSQL(alias, f, nowTS); mc != "" {
 			parts = append(parts, "("+alias+".type<>'movie' OR "+mc+")")
 			args = append(args, ma...)
 		}
-		if sc, sa := showGateSQL(alias, f, nowTS); sc != "" {
+		if sc, sa := c.showGateSQL(alias, f, nowTS); sc != "" {
 			parts = append(parts, "("+alias+".type<>'show' OR "+sc+")")
 			args = append(args, sa...)
 		}
 		if f.ShowGateCutoff != 0 {
-			if sc, sa := showGateSQL("gsh", f, nowTS); sc != "" {
+			if sc, sa := c.showGateSQL("gsh", f, nowTS); sc != "" {
 				parts = append(parts, "("+alias+".type NOT IN ('season','episode') OR EXISTS (SELECT 1 FROM catalog_titles gsh WHERE gsh.key="+alias+".show_key AND "+sc+" LIMIT 1 OFFSET 0))")
 				args = append(args, sa...)
 			}
@@ -286,27 +325,41 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 	if len(parts) == 0 {
 		return "", nil
 	}
-	return strings.Join(parts, " AND "), args
+	return c.gateWithPlaybackPins(alias, "("+strings.Join(parts, " AND ")+")", f, nowTS, args)
 }
 
-// ScheduledGateCandidates returns recent and near-horizon movies and episodes
-// for seeding availability_title_checks so air/release-time retries wake via
-// the due-items index without polling catalog_titles on idle ticks.
-func (c *Catalog) ScheduledGateCandidates(ctx context.Context, movieSince, epSince, movieHorizon, epHorizon time.Time) ([]core.Title, error) {
-	var out []core.Title
-	if !movieSince.IsZero() {
-		movies, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='movie' AND browsable=1 AND release_known=1 AND released_ts>? AND released_ts<=? ORDER BY key`, movieSince.Unix(), movieHorizon.Unix())
+// PublishedDiscoveryShows checks availability for the provided series keys
+// with the same evidence predicate as catalogue paging.
+func (c *Catalog) PublishedDiscoveryShows(ctx context.Context, keys []core.RatingKey, f core.Filter) (map[core.RatingKey]bool, error) {
+	visible := make(map[core.RatingKey]bool, len(keys))
+	nowTS := c.now().Unix()
+	gate, gateArgs := c.showGateSQL("t", f, nowTS)
+	if f.GateShowAired {
+		gate, gateArgs = c.gateWithPlaybackPins("t", gate, f, nowTS, gateArgs)
+	}
+	for part := range store.Chunks(keys, 500) {
+		member, args := c.keyMembership("t.key", false, part)
+		if gate != "" {
+			member += " AND (" + gate + ")"
+			args = append(args, gateArgs...)
+		}
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT t.key FROM catalog_titles t WHERE "+member, args...)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, movies...)
-	}
-	if !epSince.IsZero() {
-		eps, err := c.queryPagedTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='episode' AND adult=0 AND release_known=1 AND released_ts>? AND released_ts<=? ORDER BY released_ts, key`, epSince.Unix(), epHorizon.Unix())
+		for rows.Next() {
+			var key core.RatingKey
+			if err := rows.Scan(&key); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			visible[key] = true
+		}
+		err = rows.Err()
+		rows.Close()
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, eps...)
 	}
-	return out, nil
+	return visible, nil
 }

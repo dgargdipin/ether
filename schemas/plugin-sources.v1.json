@@ -702,6 +702,17 @@
         "mime": {
           "type": "string"
         },
+        "httpBasicAuth": {
+          "type": "object",
+          "description": "Current settings references for an HTTPS range source.",
+          "additionalProperties": false,
+          "required": ["addressSetting", "usernameSetting", "passwordSecret"],
+          "properties": {
+            "addressSetting": { "type": "string", "minLength": 1 },
+            "usernameSetting": { "type": "string", "minLength": 1 },
+            "passwordSecret": { "type": "string", "minLength": 1 }
+          }
+        },
         "connections": {
           "type": "integer",
           "minimum": 1,

@@ -41,11 +41,14 @@ func (c *Catalog) collectionCardQuery(ctx context.Context, f core.Filter, id int
 	}
 	from, position = "collections_members m", "m.pos"
 	seek, bind := "m.spec_id=? AND m.shared=1", []any{id}
+	d := store.DialectOf(c.db)
 	switch facet {
 	case "genre":
-		from, position, seek, bind = "catalog_genres m", "m.key", "LOWER(m.genre)=?", []any{value}
+		from, position = "catalog_genres m", "m.key"
+		seek, bind = store.FoldShadowEqSQL(d, "m.genre", "m.genre_fold", value)
 	case "studio":
-		from, position, seek, bind = "catalog_studios m", "m.key", "LOWER(m.studio)=?", []any{value}
+		from, position = "catalog_studios m", "m.key"
+		seek, bind = store.FoldShadowEqSQL(d, "m.studio", "m.studio_fold", value)
 	case "":
 		if anyPersonal != nil {
 			expr, values, err := c.compileBrowseGroup(anyPersonal, "t", 0, f.Type)

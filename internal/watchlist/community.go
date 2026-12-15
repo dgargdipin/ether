@@ -164,7 +164,10 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 		st := previous[f.ID]
 		st.ID, st.Username, st.Configured = f.ID, f.Username, true
 		st.Problem, st.Error = "", ""
-		titles, unmatched, e := s.communityTitles(ctx, token, f.ID)
+		snapshot, unmatched, e := s.communitySnapshot(ctx, token, f.ID)
+		if e == nil {
+			e = requireUsableSnapshot(snapshot)
+		}
 		source := "plex-community:" + f.ID
 
 		if e == nil {
@@ -180,7 +183,7 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 					return errors.New("Plex watchlists are disabled")
 				}
 				if u == nil {
-					st.Imported, err = s.replaceHouseholdFeedSnapshot(ctx, source, titles)
+					st.Imported, err = s.applyHouseholdFeedSnapshot(ctx, source, snapshot, nil)
 				} else {
 					latest, lookupErr := s.user(ctx, u.ID)
 					if lookupErr != nil {
@@ -189,7 +192,7 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 					if latest.PlexID != u.PlexID || latest.UUID != u.UUID {
 						return errors.New("Viewer identity changed")
 					}
-					st.Imported, err = s.replaceOwnerFeedSnapshot(ctx, source, latest, titles)
+					st.Imported, err = s.applyOwnerFeedSnapshot(ctx, source, latest, snapshot)
 				}
 				return err
 			})
@@ -255,21 +258,29 @@ func (s *Service) preserveActiveFriendsRSSItems(ctx context.Context, tx *sql.Tx,
 }
 
 func (s *Service) communityTitles(ctx context.Context, token, id string) ([]core.Title, int, error) {
-	var out []core.Title
+	snapshot, unmatched, err := s.communitySnapshot(ctx, token, id)
+	if err == nil {
+		err = requireUsableSnapshot(snapshot)
+	}
+	return snapshot.Titles, unmatched, err
+}
+
+func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core.WatchlistSnapshot, int, error) {
+	var snapshot core.WatchlistSnapshot
 	unmatched := 0
 	cursor := ""
 	seen := map[string]bool{}
 	for total := 0; total < 500; {
 		page, err := s.o.Community.WatchlistPage(ctx, token, id, cursor, min(100, 500-total))
 		if err != nil {
-			return nil, 0, err
+			return snapshot, 0, err
 		}
 		if len(page.Nodes) > min(100, 500-total) {
-			return nil, 0, errors.New("Plex community page exceeds requested limit")
+			return snapshot, 0, errors.New("Plex community page exceeds requested limit")
 		}
 		for _, item := range page.Nodes {
 			if item.ID == "" {
-				return nil, 0, errors.New("Plex community item identity missing")
+				return snapshot, 0, errors.New("Plex community item identity missing")
 			}
 			itemType := strings.ToLower(strings.TrimSpace(item.Type))
 			if itemType != "movie" && itemType != "show" {
@@ -283,7 +294,7 @@ func (s *Service) communityTitles(ctx context.Context, token, id string) ([]core
 					guid = "plex://" + itemType + "/" + guid
 				}
 				if s.o.PlexLookup == nil {
-					return nil, 0, errors.New("Plex identity lookup unavailable")
+					return snapshot, 0, errors.New("Plex identity lookup unavailable")
 				}
 				key, e := s.o.PlexLookup(ctx, guid)
 				if e != nil && !errors.Is(e, core.ErrNotFound) {
@@ -291,7 +302,7 @@ func (s *Service) communityTitles(ctx context.Context, token, id string) ([]core
 						unmatched++
 						continue
 					}
-					return nil, 0, e
+					return snapshot, 0, e
 				}
 				if e == nil {
 					title, err = s.o.Catalog.Get(ctx, key)
@@ -300,24 +311,27 @@ func (s *Service) communityTitles(ctx context.Context, token, id string) ([]core
 				title, err = s.resolveRSSItem(ctx, rssItem{Guids: []string{item.ID}, Categories: []rssCategory{{Value: itemType}}})
 			}
 			if err != nil && !errors.Is(err, core.ErrNotFound) {
-				return nil, 0, err
+				return snapshot, 0, err
 			}
 			if title == nil {
 				unmatched++
 			} else {
-				out = append(out, *title)
+				snapshot.Titles = append(snapshot.Titles, *title)
 			}
 		}
 		total += len(page.Nodes)
-		if !page.PageInfo.HasNextPage || total == 500 {
-			return out, unmatched, nil
+		snapshot.Observed = total
+		if !page.PageInfo.HasNextPage {
+			snapshot.Complete = true
+			break
 		}
 		next := page.PageInfo.EndCursor
 		if len(page.Nodes) == 0 || next == "" || next == cursor || seen[next] {
-			return nil, 0, errors.New("Plex community pagination did not advance")
+			return snapshot, 0, errors.New("Plex community pagination did not advance")
 		}
 		seen[next] = true
 		cursor = next
 	}
-	return out, unmatched, nil
+	snapshot.Capped = !snapshot.Complete
+	return snapshot, unmatched, nil
 }

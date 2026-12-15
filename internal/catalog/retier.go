@@ -54,12 +54,18 @@ type RetierProgress struct {
 // JobsStatus is the cheap progress snapshot polled by the TMDB settings.
 func (c *Catalog) JobsStatus(ctx context.Context) any {
 	sync := c.SyncProgress()
+	jobs := map[string]any{
+		"running": sync.Running, "titlesSeen": sync.TitlesSeen,
+		"failed": sync.Result == "failed", "finished": sync.Result != "",
+		"attemptId": sync.AttemptID, "trigger": sync.Trigger, "phase": sync.Phase,
+		"result": sync.Result, "lastProgressAt": sync.LastProgressAt,
+		"diagnostic": sync.Diagnostic,
+	}
+	if !sync.NextRetryAt.IsZero() {
+		jobs["nextRetryAt"] = sync.NextRetryAt
+	}
 	return map[string]any{
-		"sync": map[string]any{
-			"running": sync.Running, "titlesSeen": sync.TitlesSeen,
-			"failed":   sync.LastError != "" || (!sync.Running && c.getMeta(ctx, "sync_error") != ""),
-			"finished": !sync.FinishedAt.IsZero(),
-		},
+		"sync":   jobs,
 		"retier": c.retierProgress(ctx),
 	}
 }

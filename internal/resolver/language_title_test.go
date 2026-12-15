@@ -135,7 +135,7 @@ func TestEnglishTitleIdentityMatching(t *testing.T) {
 		SeriesYearConflict: func(_ context.Context, show core.RatingKey, title string, year int) (bool, error) {
 			return show == ep.ShowKey && title == "Dream Kingdom" && (year == 2015 || year == 2018), nil
 		},
-		EpisodeIdentity: func(_ context.Context, show core.RatingKey, season, episode int, names []string) (core.EpisodeIdentity, error) {
+		EpisodeIdentity: func(_ context.Context, show core.RatingKey, _ core.EpisodeOrder, season, episode int, names []string) (core.EpisodeIdentity, error) {
 			if show == ep.ShowKey && season == 1 && episode == 1 && slices.Contains(names, "Dream Kingdom") {
 				return core.EpisodeIdentity{
 					OtherShows: map[string][]core.EpisodeNamesake{

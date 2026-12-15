@@ -3,7 +3,13 @@ import { libraryMock } from "./onair-library";
 import type { Programme } from "../pages/livetv/model";
 import clipPreview from "./clip-preview.mp4?url";
 import { referenceLooks, templates } from "../pages/livetv/onair/fixtures";
-import type { Look, Reel, OnAirAsset, DownloaderStatus } from "../pages/livetv/onair/model";
+import type {
+  Look,
+  Reel,
+  ReelClip,
+  OnAirAsset,
+  DownloaderStatus,
+} from "../pages/livetv/onair/model";
 export function createOnAirMock(
   tv: {
     handle: (
@@ -120,6 +126,7 @@ export function createOnAirMock(
         );
     }
   const conversions = new Map<string, number>();
+  const invalidUploads = new Set<string>();
   return {
     handle(
       method: string,
@@ -321,16 +328,19 @@ export function createOnAirMock(
           }
           if (method === "POST") {
             const file = body instanceof FormData ? (body.get("file") as File) : null;
-            const clip = {
+            const replacing = body instanceof FormData ? body.get("replace") : null;
+            const clip: ReelClip = {
               id: "clip-" + ++serial,
               name: file?.name || "Uploaded clip",
-              durationMs: 30000,
-              status: "converting" as const,
+              durationMs: 0,
+              status: "converting",
               progress: 0,
+              replacing: typeof replacing === "string" ? replacing : undefined,
             };
             reel.clips.push(clip);
             conversions.set(clip.id, Date.now());
-            return { body: clip };
+            if (file?.type.startsWith("text/")) invalidUploads.add(clip.id);
+            return { body: { ...clip } };
           }
           if (method === "DELETE") {
             reel.clips = reel.clips.filter((c) => c.id !== clipId);
@@ -345,20 +355,52 @@ export function createOnAirMock(
           }
           return { body: { url: "/mock/clip.mp4" } };
         }
-        for (const r of reels)
+        for (const r of reels) {
+          const replaced = new Map<string, ReelClip>();
           for (const c of r.clips) {
             const start = conversions.get(c.id);
             if (start) {
               c.progress = Math.min(100, Math.floor((Date.now() - start) / 60));
-              c.status = c.progress === 100 ? "ready" : "converting";
+              if (c.progress < 100) continue;
+              conversions.delete(c.id);
+              if (invalidUploads.delete(c.id)) {
+                c.status = "error";
+                continue;
+              }
+              c.status = "ready";
+              c.durationMs = 30000;
+              c.preview = clipPreview;
+              if (c.replacing) {
+                c.replaces = c.replacing;
+                c.replacing = undefined;
+                replaced.set(c.replaces, c);
+              }
             }
           }
+          if (replaced.size) {
+            const candidates = new Set(replaced.values());
+            r.clips = r.clips.filter((c) => !candidates.has(c)).map((c) => replaced.get(c.id) ?? c);
+          }
+        }
         if (method === "GET") return { body: id ? reel : reels };
         if (method === "DELETE") {
           reels = reels.filter((r) => r.id !== id);
           return { body: null };
         }
-        const r = { ...data, id: id || "reel-" + ++serial };
+        const requested = (data.clips ?? []) as Pick<ReelClip, "id" | "name">[];
+        const remaining = new Map(reel?.clips.map((c) => [c.id, c]));
+        const clips: ReelClip[] = [];
+        for (const { id, name } of requested) {
+          const clip = remaining.get(id);
+          if (!clip) continue;
+          clips.push({ ...clip, name: name ?? clip.name });
+          remaining.delete(id);
+        }
+        const r = {
+          ...data,
+          id: id || "reel-" + ++serial,
+          clips: [...clips, ...remaining.values()],
+        };
         reels = reels.filter((x) => x.id !== r.id);
         reels.push(r);
         return { body: r };

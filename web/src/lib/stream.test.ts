@@ -111,7 +111,7 @@ describe("shared stream connection", () => {
     const [url, init] = fetcher.mock.calls[0]!;
     expect(String(url)).toBe("/ether/api/stream/");
     expect(new Headers(init?.headers).get("X-Ether-Admin-Token")).toBe("test-session");
-    expect(new Headers(init?.headers).get("Accept")).toBe("text/event-stream");
+    expect(new Headers(init?.headers).get("Accept")).toBe("text/event-stream, application/json");
     expect(String(url)).not.toContain("test-session");
     unmount();
   });

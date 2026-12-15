@@ -66,7 +66,16 @@ func TestPremiereSeriesRequiresVisibleEpisode(t *testing.T) {
 	put("pack", "Series.S01.1080p.WEB-DL") // Unsupported Usenet packs are not playable evidence.
 	check(show, false)
 	put("good", "Series.S01E01.1080p.WEB-DL")
-	check(show, true) // Feed arrived before any episode metadata.
+	check(show, false) // Unverified feed listing queues check without opening gate.
+	x.c.Availability.Monitor = false
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if x.v.calls != 1 {
+		t.Fatalf("expected 1 health verification for premiere S01E01, got %d", x.v.calls)
+	}
+	x.v.calls = 0
+	check(show, true) // Verified feed opened gate before episode metadata arrived.
 	x.s.Invalidate(t.Context(), "good")
 	check(show, true) // Sticky gate stays open once opened.
 	x.f.sources[0].Generation = "changed"
@@ -110,6 +119,10 @@ func TestPremiereSeriesAcceptsAnotherReleasedEpisodeButNotFutureShow(t *testing.
 	if err := x.s.remember(t.Context(), x.f.sources[0], ep, x.release("ep"), x.s.policy()); err != nil {
 		t.Fatal(err)
 	}
+	if len(x.s.FilterDiscovery(t.Context(), []core.Title{show})) != 0 {
+		t.Fatal("unverified child unlocked series")
+	}
+	x.s.Observe(t.Context(), &ep, x.release("ep"))
 	if len(x.s.FilterDiscovery(t.Context(), []core.Title{show})) != 1 {
 		t.Fatal("visible child did not unlock series")
 	}

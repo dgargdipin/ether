@@ -1,3 +1,4 @@
+import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { ProgrammingEditor } from "./ProgrammingEditor";
 import { programmeArtwork } from "./model";
 import { styleCopy } from "./onair/naming";
@@ -6,7 +7,7 @@ import { LookTab } from "./onair/LookTab";
 import { RecipeTab } from "./onair/RecipeTab";
 import { apiFetch } from "../../lib/api";
 import { SubtabNav } from "../../components/layout";
-import { Avatar, Badge, Button, Input, Select, Switch, cn } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Input, Select, Switch, cn } from "@braedonsaunders/appkit-ui";
 import {
   KeyRound,
   Play,
@@ -27,7 +28,7 @@ import { Field, Segmented } from "../../components/fields";
 import { errorMessage, isAbort } from "../../lib/api";
 import type { CollectionSpec } from "../../lib/contract";
 import type { EtherUser } from "../../lib/types";
-import { localized, t, tn, tx } from "../../i18n";
+import { getLocale, localized, t, tn, tx } from "../../i18n";
 import { relativeTime } from "../../lib/format";
 import { useDebouncedValue } from "../../lib/hooks";
 import { ChannelApps } from "./ChannelApps";
@@ -35,7 +36,9 @@ import { ChannelLogo } from "./ChannelLogo";
 import { MapGuideButton } from "./GuideData";
 import { LivePreview } from "./LivePreview";
 import { STABILITY } from "./stability";
+import { PlaybackModeField } from "./PlaybackModeField";
 import { ScheduleTimeline, type TimelineElement } from "./ScheduleTimeline";
+import { timeLabel } from "./schedule-layout";
 import { Drawer } from "../../components/Drawer";
 import { MatchRuleRows, extractRuleErrors } from "./OwnerGroupDrawer";
 import {
@@ -188,7 +191,9 @@ export function ChannelStudio({
   const virtual = c.kind === "virtual";
   const [tab, setTab] = useState(virtual ? "programming" : "stream");
   const [watching, setWatching] = useState(false);
-  const [selectedElement, setSelectedElement] = useState<TimelineElement | null>(null);
+  const [selectedElement, setSelectedElement] = useState<
+    (TimelineElement & { timezone: string }) | null
+  >(null);
   const [editRequest, setEditRequest] = useState<
     { start?: number; blockId?: string; pinId?: string } | undefined
   >();
@@ -196,6 +201,7 @@ export function ChannelStudio({
   const [seedText, setSeedText] = useState(String(c.seed));
   useEffect(() => setSeedText(String(c.seed)), [c.seed]);
   const [preview, setPreview] = useState<Programme[] | null>(null);
+  const [rundown, setRundown] = useState<Programme[] | null>(null);
   const [previewError, setPreviewError] = useState("");
   // Another channel (or a new one becoming saved) starts on its first tab with
   // the player stopped. Adjusted during render, not in an effect: an effect
@@ -208,6 +214,7 @@ export function ChannelStudio({
     if (shown.id !== c.id) {
       setWatching(false);
       setPreview(null);
+      setRundown(null);
     }
   }
 
@@ -247,10 +254,10 @@ export function ChannelStudio({
   }, [previewKey, horizon]);
 
   const [viewer, setViewer] = useState(String(users[0]?.id ?? "1"));
-  const [rundown, setRundown] = useState<Programme[]>([]);
+  const timelineViewer = c.personal ? viewer : undefined;
   useEffect(() => {
     if (!c.personal || !c.id) {
-      setRundown([]);
+      setRundown(null);
       return;
     }
     const ctl = new AbortController();
@@ -269,26 +276,24 @@ export function ChannelStudio({
     return () => ctl.abort();
   }, [c.id, Boolean(c.personal), viewer]);
   const schedule = c.personal
-    ? rundownPreview(rundown, c.look)
+    ? rundownPreview(rundown ?? [], c.look)
     : virtual
       ? (preview ?? (isNew ? [] : guide))
       : guide;
-  const live =
-    onNow(
-      schedule.filter((p) => !p.slate),
-      now,
-    ) ??
-    (onNow(schedule, now)?.slate
-      ? schedule.filter((p) => !p.slate && Date.parse(p.end) <= now).at(-1)
-      : undefined);
-  const next = upNext(
-    schedule.filter((p) => !p.slate),
-    now,
-  );
+  const programmes = schedule.filter((p) => !p.slate);
+  const live = onNow(programmes, now);
+  const next = upNext(programmes, now);
+  const scheduleLoaded = c.personal ? rundown !== null : preview !== null;
   const windowFrom = now - 30 * MINUTE;
   const windowUntil = virtual ? now + horizon * 24 * 60 * MINUTE : now + 8 * 60 * MINUTE;
   const hue = hueOf(c.id || c.name || "new");
   const source = sources.find((s) => s.id === c.sourceId);
+  const preferredInput = c.streamSources
+    ?.filter((input) => input.enabled)
+    .sort((a, b) => a.priority - b.priority)[0];
+  const playbackSource = preferredInput?.authSourceId
+    ? sources.find((s) => s.id === preferredInput.authSourceId)
+    : source;
 
   const tabs = virtual
     ? [
@@ -392,7 +397,18 @@ export function ChannelStudio({
                     ? t("Create this channel to build each viewer's schedule.")
                     : isNew && !dirty
                       ? composed.error || t("Create this channel to build its schedule.")
-                      : composed.error || previewError || t("Building the schedule…")
+                      : composed.error ||
+                        previewError ||
+                        (scheduleLoaded
+                          ? next
+                            ? t("Up next at {time} · {title}", {
+                                time: clock(next.start),
+                                title: next.item.title,
+                              })
+                            : t(
+                                "No programmes are scheduled. Check this channel’s programming sources.",
+                              )
+                          : t("Building the schedule…"))
                   : coverage && coverage.programmes === 0
                     ? c.guideId
                       ? t("Mapped to a guide channel, but its guide has no upcoming listings.")
@@ -466,14 +482,17 @@ export function ChannelStudio({
                   <span className="text-xs text-fg-muted">{t("Preview as")}</span>
                   <ToolbarPicker
                     value={viewer}
-                    onChange={setViewer}
+                    onChange={(value) => {
+                      setViewer(value);
+                      setSelectedElement(null);
+                    }}
                     ariaLabel={t("Preview as")}
                     searchable
                     searchPlaceholder={t("Find a viewer…")}
                     options={users.map((u) => ({
                       value: String(u.id),
                       label: u.title || u.username,
-                      icon: <Avatar name={u.title || u.username} src={u.thumb} size={22} />,
+                      icon: <ConsoleAvatar name={u.title || u.username} src={u.thumb} size={22} />,
                     }))}
                   />
                 </>
@@ -502,9 +521,10 @@ export function ChannelStudio({
             </div>
             <ScheduleTimeline
               channelId={c.id}
+              viewer={timelineViewer}
               range={{ from: windowFrom, to: windowUntil }}
               selectedId={selectedElement?.id}
-              onSelect={setSelectedElement}
+              onSelect={(element, timezone) => setSelectedElement({ ...element, timezone })}
               onAdd={({ start, blockId }) => {
                 setEditRequest({ start, blockId });
                 setTab("programming");
@@ -524,10 +544,10 @@ export function ChannelStudio({
           <div className="space-y-4">
             <p className="text-sm text-fg-muted">{selectedElement.subtitle}</p>
             <Field label={t("Start time")}>
-              <p>{clock(new Date(selectedElement.start))}</p>
+              <p>{timeLabel(selectedElement.start, selectedElement.timezone, getLocale())}</p>
             </Field>
             <Field label={t("End time")}>
-              <p>{clock(new Date(selectedElement.end))}</p>
+              <p>{timeLabel(selectedElement.end, selectedElement.timezone, getLocale())}</p>
             </Field>
             <Field label={t("Rule")}>
               <p className="text-sm">{selectedElement.rule}</p>
@@ -553,7 +573,7 @@ export function ChannelStudio({
           </div>
         </Drawer>
       )}
-      <div className="sticky top-0 z-20 border-b border-border bg-bg/95 px-4 backdrop-blur sm:px-6">
+      <div className="sticky top-0 z-20 border-b border-border bg-bg px-4 sm:px-6">
         <SubtabNav ariaLabel={t("Channel settings")} active={tab} onSelect={setTab} tabs={tabs} />
       </div>
 
@@ -564,7 +584,7 @@ export function ChannelStudio({
               <RecipeTab
                 recipe={c.personal}
                 onChange={(personal) => set({ personal })}
-                rundown={rundown.filter((p) => !p.slate)}
+                rundown={(rundown ?? []).filter((p) => !p.slate)}
                 collections={collections}
               />
             ) : (
@@ -582,6 +602,7 @@ export function ChannelStudio({
           c.id ? (
             <ScheduleTimeline
               channelId={c.id}
+              viewer={timelineViewer}
               range={{ from: windowFrom, to: now + 7 * 24 * 60 * MINUTE }}
               loadMore
             />
@@ -592,7 +613,7 @@ export function ChannelStudio({
           )
         ) : null}
         {tab === "stream" && !virtual ? (
-          <section className="max-w-2xl space-y-4">
+          <section className="min-w-0 space-y-4">
             <StreamSources channel={c} sources={sources} onChange={set} />
             <MergeMatchingFeeds channel={c} sources={sources} onChange={set} />
             <Field label={t("Group")} htmlFor="ch-group">
@@ -602,7 +623,7 @@ export function ChannelStudio({
                 onChange={(e) => set({ group: e.currentTarget.value })}
               />
             </Field>
-            <label className="flex items-start gap-3 rounded-xl border border-border bg-surface p-3">
+            <label className="flex items-start gap-3 border-y border-border py-3">
               <Switch
                 checked={c.transcode || false}
                 onChange={(e) => set({ transcode: e.currentTarget.checked })}
@@ -619,13 +640,20 @@ export function ChannelStudio({
                 </span>
               </span>
             </label>
+            <PlaybackModeField
+              value={c.playbackMode ?? ""}
+              inherited={playbackSource?.playbackMode ?? "automatic"}
+              onChange={(playbackMode: NonNullable<Channel["playbackMode"]>) =>
+                set({ playbackMode })
+              }
+            />
             <Field
               label={t("Stream stability")}
               htmlFor="ch-stability"
               hint={
                 c.stability
                   ? STABILITY.find((s) => s.value === c.stability)?.body()
-                  : t("Follows the stream stability chosen for every channel under Sources.")
+                  : t("Uses the default in Live TV settings.")
               }
             >
               <Select
@@ -754,11 +782,7 @@ export function ChannelStudio({
                   {t("Advanced schedule settings")}
                 </summary>
                 <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                  <Field
-                    label={t("Schedule anchor (UTC)")}
-                    htmlFor="ch-epoch"
-                    hint={t("Start time of the repeating running order.")}
-                  >
+                  <Field label={t("Schedule anchor (UTC)")} htmlFor="ch-epoch">
                     <Input
                       id="ch-epoch"
                       type="datetime-local"
@@ -1231,21 +1255,11 @@ function MergeMatchingFeeds({
   };
 
   return (
-    <section
-      className="space-y-3 rounded-xl border border-border bg-surface p-4"
-      aria-labelledby={headingId}
-    >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="space-y-0.5">
-          <h3 id={headingId} className="text-sm font-semibold text-fg">
-            {t("Merge matching feeds")}
-          </h3>
-          <p className="text-xs text-fg-muted">
-            {t(
-              "Attach matching streams across your IPTV providers as automatic failover inputs, ordered by provider priority and stream quality.",
-            )}
-          </p>
-        </div>
+    <section className="space-y-3 border-y border-border py-3" aria-labelledby={headingId}>
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 id={headingId} className="me-auto text-sm font-semibold text-fg">
+          {t("Merge matching feeds")}
+        </h3>
         {rules.length > 0 ? (
           <Segmented
             ariaLabel={t("Match mode")}
@@ -1258,6 +1272,9 @@ function MergeMatchingFeeds({
             ]}
           />
         ) : null}
+        <Button type="button" variant="outline" size="sm" onClick={addRule}>
+          <Plus size={14} /> {t("Add rule")}
+        </Button>
       </div>
 
       <MatchRuleRows
@@ -1265,12 +1282,11 @@ function MergeMatchingFeeds({
         ruleErrors={ruleErrors}
         onUpdate={updateRule}
         onRemove={removeRule}
-        onAdd={addRule}
         regexPlaceholder="^(?:US\s*\|\s*)?ESPN\b"
       />
 
       {rules.length > 0 ? (
-        <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-bg-subtle/40 p-2.5">
+        <label className="flex cursor-pointer items-start gap-3 py-2">
           <Switch
             checked={hideDuplicates}
             onChange={(e) => setMerge(rules, match, e.currentTarget.checked)}
@@ -1305,7 +1321,7 @@ function MergeMatchingFeeds({
           </div>
 
           {preview && preview.inputs.length > 0 ? (
-            <ol className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-bg-subtle/30">
+            <ol className="divide-y divide-border">
               {preview.inputs.map((item, idx) => {
                 const roleLabel = !item.included
                   ? t("Skipped")
@@ -1542,7 +1558,7 @@ function ViewerAccess({
                   : "border-border bg-surface hover:border-border-strong",
               )}
             >
-              <Avatar src={user.thumb} name={name} size={30} />
+              <ConsoleAvatar src={user.thumb} name={name} size={30} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm font-medium text-fg">{name}</span>
                 {reason ? <span className="block text-xs text-fg-muted">{reason}</span> : null}

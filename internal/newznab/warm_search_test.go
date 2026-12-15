@@ -8,7 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-func TestCategoryWarmSearchAdmitsEligibleSources(t *testing.T) {
+func TestColdCategoryWarmSearchStaysLocal(t *testing.T) {
 	first := newFakeIndexer(t, "")
 	second := newFakeIndexer(t, "")
 	firstCfg, secondCfg := testConfig(first.server.URL), testConfig(second.server.URL)
@@ -29,10 +29,11 @@ func TestCategoryWarmSearchAdmitsEligibleSources(t *testing.T) {
 	}
 	ctx := core.WithUnattendedSearch(core.WithIndexerPurpose(context.Background(), core.IndexerPurposeWarmup))
 	req := core.SearchRequest{Title: "An Album", Category: "music"}
-	if _, err := m.SearchWithOptions(ctx, req, SearchOptions{}); err != nil {
-		t.Fatal(err)
+	results, _ := m.SearchWithOptions(ctx, req, SearchOptions{})
+	if len(results.Releases) != 0 {
+		t.Fatal("a cold cache unexpectedly returned releases")
 	}
-	if first.hitsFor("search") == 0 || second.hitsFor("search") == 0 {
-		t.Fatal("both eligible Newznab sources should receive the cold category search")
+	if first.hitsFor("search") != 0 || second.hitsFor("search") != 0 {
+		t.Fatal("a cold category warm-up searched an indexer")
 	}
 }

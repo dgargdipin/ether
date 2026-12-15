@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -20,6 +23,9 @@ CREATE INDEX IF NOT EXISTS state_playlist_items_title_match ON state_playlist_it
 
 // RekeyTitle moves title-bound state in the caller's transaction.
 func RekeyTitle(ctx context.Context, tx *sql.Tx, ranges []core.TitleKeyRange) error {
+	if err := advanceRekeyedPlaylistRevisions(ctx, tx, ranges); err != nil {
+		return fmt.Errorf("title match: playlist revisions: %w", err)
+	}
 	historyKeys := make(map[[2]int64]bool)
 	for _, r := range ranges {
 		if r.Delta == 0 {
@@ -46,7 +52,71 @@ func RekeyTitle(ctx context.Context, tx *sql.Tx, ranges []core.TitleKeyRange) er
 	return nil
 }
 
+// Lock affected headers before changing entries, in the same order as
+// playlist edits. A playlist with entries in multiple ranges advances once.
+func advanceRekeyedPlaylistRevisions(ctx context.Context, tx *sql.Tx, ranges []core.TitleKeyRange) error {
+	const batchSize = 400
+	affected := make(map[int64]struct{})
+	for chunk := range store.Chunks(ranges, batchSize) {
+		var matches []string
+		var args []any
+		for _, r := range chunk {
+			if r.Delta != 0 {
+				matches = append(matches, "SELECT playlist_id FROM state_playlist_items WHERE rating_key BETWEEN ? AND ?")
+				args = append(args, r.First, r.Last)
+			}
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		rows, err := tx.QueryContext(ctx, strings.Join(matches, " UNION "), args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			affected[id] = struct{}{}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+	}
+	now := time.Now().UnixNano()
+	for chunk := range store.Chunks(slices.Sorted(maps.Keys(affected)), batchSize) {
+		args := []any{now, now}
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE state_playlists
+   SET updated_at=CASE WHEN updated_at>=? THEN updated_at+1 ELSE ? END
+   WHERE id IN (`+store.Placeholders(len(chunk))+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func rekeyHistory(ctx context.Context, tx *sql.Tx, r core.TitleKeyRange, affected map[[2]int64]bool) error {
+	sourceKind := core.RatingKey(r.First).Kind()
+	destinationKind := core.RatingKey(r.First + r.Delta).Kind()
+	isEpisode := sourceKind == core.KindEpisode
+	for _, table := range []string{"state_history_events", "state_lifetime_events"} {
+		if isEpisode {
+			query := `SELECT DISTINCT parent.rating_key FROM ` + table + ` episode
+				JOIN ` + table + ` parent ON parent.history_id=episode.history_id
+				AND parent.rating_key<>episode.rating_key WHERE episode.rating_key BETWEEN ? AND ?`
+			if err := collectHistoryKeys(ctx, tx, affected, query, r.First, r.Last); err != nil {
+				return err
+			}
+		}
+	}
+
 	// An imported destination history row wins. Delete its duplicate's
 	// lifetime projections too so it cannot count twice after the rematch.
 	const duplicate = `SELECT old.id FROM state_history old WHERE old.rating_key BETWEEN ? AND ?
@@ -64,77 +134,64 @@ func rekeyHistory(ctx context.Context, tx *sql.Tx, r core.TitleKeyRange, affecte
 		return err
 	}
 
-	// Parent projections of episodes follow the episode's new coordinates.
-	// Direct show and season plays follow their own ranges independently.
-	const keyBase = 1_000_000_000_000_000
-	sourceHasParents := r.First/keyBase == 4
-	destinationHasParents := (r.First+r.Delta)/keyBase == 4
-	const projectedShow = `2000000000000000+(moved.destination%1000000000000000)/10000000`
-	const projectedSeason = `3000000000000000+((moved.destination%1000000000000000)/10000000)*10000+((moved.destination%1000000000000000)/10000)%1000`
+	// Reproject parents from the moved leaf, including lifetime-only plays.
 	for _, table := range []string{"state_history_events", "state_lifetime_events"} {
-		switch {
-		case sourceHasParents && destinationHasParents:
-			if _, err := tx.ExecContext(ctx, `WITH moved AS (
-				SELECT history_id, rating_key+? AS destination FROM `+table+` WHERE rating_key BETWEEN ? AND ?
-			) UPDATE `+table+` AS parent SET rating_key=CASE WHEN parent.rating_key/1000000000000000=2
-				THEN `+projectedShow+` ELSE `+projectedSeason+` END
-			FROM moved WHERE parent.history_id=moved.history_id AND parent.rating_key/1000000000000000 IN (2,3)`, r.Delta, r.First, r.Last); err != nil {
+		if isEpisode {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE history_id IN (SELECT history_id FROM `+table+
+				` WHERE rating_key BETWEEN ? AND ?) AND rating_key NOT BETWEEN ? AND ?`,
+				r.First, r.Last, r.First, r.Last); err != nil {
 				return err
-			}
-		case sourceHasParents:
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE rating_key/1000000000000000 IN (2,3)
-				AND history_id IN (SELECT history_id FROM `+table+` WHERE rating_key BETWEEN ? AND ?)`, r.First, r.Last); err != nil {
-				return err
-			}
-		case destinationHasParents:
-			for _, parentKey := range []string{projectedShow, projectedSeason} {
-				if _, err := tx.ExecContext(ctx, `WITH moved AS (
-					SELECT history_id, user_id, viewed_at, rating_key+? AS destination FROM `+table+` WHERE rating_key BETWEEN ? AND ?
-				) INSERT INTO `+table+` (history_id,rating_key,user_id,viewed_at)
-				SELECT moved.history_id,`+parentKey+`,moved.user_id,moved.viewed_at FROM moved WHERE true
-				ON CONFLICT(history_id,rating_key) DO NOTHING`, r.Delta, r.First, r.Last); err != nil {
-					return err
-				}
 			}
 		}
 		query := `UPDATE ` + table + ` AS leaf SET rating_key=leaf.rating_key+? WHERE leaf.rating_key BETWEEN ? AND ?`
-		if kind := r.First / keyBase; kind == 2 || kind == 3 {
-			query += ` AND NOT EXISTS (SELECT 1 FROM ` + table + ` ep WHERE ep.history_id=leaf.history_id AND ep.rating_key/1000000000000000=4)`
+		if sourceKind == core.KindShow || sourceKind == core.KindSeason {
+			query += ` AND NOT EXISTS (SELECT 1 FROM ` + table + ` ep WHERE ep.history_id=leaf.history_id AND ` +
+				store.RatingKeyKindSQL("ep.rating_key") + `=4)`
 		}
 		if _, err := tx.ExecContext(ctx, query, r.Delta, r.First, r.Last); err != nil {
 			return err
 		}
-	}
-	for _, delta := range []int64{0, r.Delta} {
-		first, last := r.First+delta, r.Last+delta
-		affected[[2]int64{first, last}] = true
-		if first/keyBase == 4 {
-			firstShow, lastShow := (first%keyBase)/10000000, (last%keyBase)/10000000
-			firstSeason, lastSeason := int((first%keyBase)/10000%1000), int((last%keyBase)/10000%1000)
-			affected[[2]int64{int64(core.ShowKey(firstShow)), int64(core.ShowKey(lastShow))}] = true
-			affected[[2]int64{int64(core.SeasonKey(firstShow, firstSeason)), int64(core.SeasonKey(lastShow, lastSeason))}] = true
+		if destinationKind == core.KindEpisode {
+			projected := historyEventProjection(`SELECT history_id,rating_key,user_id,viewed_at
+				FROM ` + table + ` WHERE rating_key BETWEEN ? AND ?`)
+			// Use only the rows in the destination range after the move.
+			args := []any{r.First + r.Delta, r.Last + r.Delta}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+" "+projected+
+				` ON CONFLICT(history_id,rating_key) DO NOTHING`, args...); err != nil {
+				return err
+			}
+			if err := collectHistoryKeys(ctx, tx, affected, `SELECT DISTINCT rating_key FROM (`+projected+`) moved`, args...); err != nil {
+				return err
+			}
 		}
 	}
+	affected[[2]int64{r.First, r.Last}] = true
+	affected[[2]int64{r.First + r.Delta, r.Last + r.Delta}] = true
 	return nil
+}
+
+func collectHistoryKeys(ctx context.Context, tx *sql.Tx, affected map[[2]int64]bool, query string, args ...any) error {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key int64
+		if err := rows.Scan(&key); err != nil {
+			return err
+		}
+		affected[[2]int64{key, key}] = true
+	}
+	return rows.Err()
 }
 
 func rebuildHistoryRanks(ctx context.Context, tx *sql.Tx, keys [2]int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM state_history_rank WHERE rating_key BETWEEN ? AND ?`, keys[0], keys[1]); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `WITH counts AS (
-		SELECT rating_key,user_id,count(*) AS history_views,0 AS lifetime_views,max(viewed_at) AS last_history,0 AS last_lifetime
-		FROM state_history_events WHERE rating_key BETWEEN ? AND ? GROUP BY rating_key,user_id
-		UNION ALL
-		SELECT rating_key,user_id,0,count(*),0,max(viewed_at)
-		FROM state_lifetime_events WHERE rating_key BETWEEN ? AND ? GROUP BY rating_key,user_id
-	)
-	INSERT INTO state_history_rank
-	SELECT rating_key,user_id,rating_key/1000000000000000,sum(history_views),sum(lifetime_views),max(last_history),max(last_lifetime)
-	FROM counts GROUP BY rating_key,user_id
-	UNION ALL
-	SELECT rating_key,0,rating_key/1000000000000000,sum(history_views),sum(lifetime_views),max(last_history),max(last_lifetime)
-	FROM counts GROUP BY rating_key`, keys[0], keys[1], keys[0], keys[1])
+	const where = " WHERE rating_key BETWEEN ? AND ?"
+	_, err := tx.ExecContext(ctx, historyRankInsert(where), keys[0], keys[1], keys[0], keys[1])
 	return err
 }
 

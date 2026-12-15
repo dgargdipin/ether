@@ -1,6 +1,8 @@
 package remuxdb
 
 import (
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -83,17 +85,29 @@ func language(tag string) string {
 	return tag
 }
 
-// pixelFormatDepth reads the bit depth ffprobe leaves out for many video
-// tracks from the pixel format name (yuv420p10le is 10-bit).
+var pixelFormatDepthPattern = regexp.MustCompile(`^(?:(?:yuv(?:a)?[0-9]{3}p|gbrap?|gray|xyz|y2|x2rgb|x2bgr)|p[024])(9|10|12|14|16)(?:le|be)$`)
+
+// pixelFormatDepth infers per-component depth for known FFmpeg pixel formats.
 func pixelFormatDepth(format string) int {
-	switch {
-	case format == "":
-		return 0
-	case strings.Contains(format, "p12"):
-		return 12
-	case strings.Contains(format, "p10"):
-		return 10
-	default:
+	format = strings.ToLower(strings.TrimSpace(format))
+	if match := pixelFormatDepthPattern.FindStringSubmatch(format); match != nil {
+		depth, _ := strconv.Atoi(match[1])
+		return depth
+	}
+	switch format {
+	case "yuv420p", "yuv422p", "yuv444p", "yuv410p", "yuv411p", "yuv440p",
+		"yuvj420p", "yuvj422p", "yuvj444p", "yuvj411p", "yuvj440p",
+		"yuva420p", "yuva422p", "yuva444p", "yuyv422", "uyvy422",
+		"nv12", "nv21", "nv16", "nv24", "nv42", "gray", "gray8",
+		"rgb24", "bgr24", "rgba", "bgra", "argb", "abgr", "gbrp", "gbrap":
 		return 8
+	case "xv30le", "xv30be":
+		return 10
+	case "xv36le", "xv36be":
+		return 12
+	case "rgb48le", "rgb48be", "bgr48le", "bgr48be", "rgba64le", "rgba64be", "bgra64le", "bgra64be":
+		return 16
+	default:
+		return 0
 	}
 }

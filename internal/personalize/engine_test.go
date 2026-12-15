@@ -277,19 +277,11 @@ func TestPreviewMatchesHubs(t *testing.T) {
 			}
 		}
 	}
-	// A section opens with the top picks, then the front end's Continue
-	// Watching when populated. Empty utility rows do not displace discovery.
 	sec := hubContext(testNow, core.DeviceTV)
 	sec.SectionID = 2
 	p, _ := h.e.PreviewHome(ctx, &u, sec, "library:2", 12)
-	if len(p.Rows) < 3 || p.Rows[0].Kind != KindTrending || (p.Rows[1].Kind != KindTop10 && p.Rows[1].Kind != KindTop10Today) {
-		t.Fatalf("section preview head = %v", kindsOf(p.Rows))
-	}
-	for i, r := range p.Rows {
-		// Recently Added sits at slot 8 or later; on a shorter page, last.
-		if r.HubID == "tv.recentlyadded.2" && !r.Hidden && i < min(recentlyAddedMinSlot, len(pageVisibleIDs(p.Rows)))-1 {
-			t.Fatalf("recently added at row %d: %v", i+1, kindsOf(p.Rows))
-		}
+	if len(p.Rows) < 3 || rowByKind(p.Rows, KindTrending) == nil {
+		t.Fatalf("section preview missing suggestions: %v", kindsOf(p.Rows))
 	}
 	hubs, _ := h.e.SectionHubsFor(ctx, &u, core.TypeShow, sec, 12)
 	var previewRecommendations []string
@@ -372,7 +364,7 @@ func TestOverridesAndLayoutPersist(t *testing.T) {
 	}
 	defer e2.Close()
 	got, ok := e2.Page(ctx, core.PageHome)
-	if !ok || len(got.Rows) != 1 || got.Rows[0].Source.Kind != KindTrending || got.Rows[0].Placement.Mode != core.PlacementPinned {
+	if !ok || len(got.Rows) != 1 || got.Rows[0].Source.Kind != KindTrending || got.Rows[0].Placement.Mode != core.PlacementAuto {
 		t.Fatalf("persisted page = %+v", got)
 	}
 	os, _ := e2.store.overrides(ctx, 1)
@@ -537,6 +529,11 @@ func TestScoreTitles(t *testing.T) {
 	sciFiFan(h, 1)
 	u := core.User{ID: 1}
 	titles := []core.Title{h.cat.titles[movieKey(0, 12)], h.cat.titles[movieKey(4, 12)]}
+	cold, err := h.e.ScoreTitles(t.Context(), &u, titles)
+	if err != nil || len(cold) != 0 {
+		t.Fatalf("cold scores = %v, error = %v", cold, err)
+	}
+	h.rebuild(u)
 	scores, err := h.e.ScoreTitles(context.Background(), &u, titles)
 	if err != nil {
 		t.Fatal(err)

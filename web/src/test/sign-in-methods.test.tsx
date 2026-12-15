@@ -35,7 +35,12 @@ it("links Plex using the portal credential", async () => {
       expect((init?.headers as Record<string, string>)["X-Ether-Request"]).toBe("1");
       return new Response(JSON.stringify({ handle: "abc", authUrl: "https://plex.tv/auth" }));
     }
-    if (url.endsWith("/link/plex/abc")) return new Response(JSON.stringify({ done: true }));
+    if (url.endsWith("/link/plex/abc")) {
+      expect(init?.method).toBe("POST");
+      expect(new Headers(init?.headers).get("X-Ether-Request")).toBe("1");
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer viewer");
+      return new Response(JSON.stringify({ done: true }));
+    }
     throw new Error("unexpected request");
   });
   vi.stubGlobal("fetch", fetchMock);

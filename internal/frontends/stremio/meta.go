@@ -1,11 +1,14 @@
 package stremio
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
 func (i *instance) meta(w http.ResponseWriter, r *http.Request) {
@@ -23,77 +26,54 @@ func (i *instance) meta(w http.ResponseWriter, r *http.Request) {
 	}
 	rawID := strings.TrimSuffix(raw, ".json")
 	device := deviceFor(credential)
-	if frontend.ItemRef(rawID).Valid() {
-		i.metaPluginItem(w, r, credential, viewer, device, typ, rawID)
-		return
+	ctx := r.Context()
+	var key frontend.RatingKey
+	var refs frontend.KindRefKeys
+	if ref := frontend.ItemRef(rawID); ref.Valid() {
+		refs, _ = i.host.KindStreams.(frontend.KindRefKeys)
+		if refs == nil {
+			http.NotFound(w, r)
+			return
+		}
+		key, err = refs.KeyForRef(ctx, viewer, ref)
+	} else {
+		key, err = i.resolveCatalogID(r, viewer, device, typ, rawID, false)
+		if err == nil {
+			ctx = frontend.WithColdDetail(ctx, key)
+		}
 	}
-	key, err := i.resolveCatalogID(r, viewer, device, typ, rawID, false)
 	if err != nil {
-		http.NotFound(w, r)
+		writeMetaLookupError(w, r, err)
 		return
 	}
-	detail, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), frontend.ItemRequest{Viewer: viewer, Device: device, Key: key})
+
+	detail, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: key})
 	if err != nil {
-		http.NotFound(w, r)
+		writeMetaLookupError(w, r, err)
 		return
 	}
-	title := detail.Title
-	meta := map[string]any{"id": strings.TrimSuffix(raw, ".json"), "type": typ, "name": title.Title, "description": stremioDescription(r, i.host.Experience, viewer, title), "genres": title.Genres}
-	if title.Year > 0 {
-		meta["releaseInfo"] = strconv.Itoa(title.Year)
-	}
-	if poster := i.artwork(r, credential, viewer, device, []frontend.Title{title})[title.Key]; poster != "" {
-		meta["poster"] = poster
-	}
-	if trailers, streams := stremioTrailers(detail.Extras); len(trailers) > 0 {
-		meta["trailers"] = trailers
-		meta["trailerStreams"] = streams
-	}
+
+	meta := i.buildMeta(r, credential, viewer, device, typ, rawID, detail)
 	if typ == "series" {
-		videos := make([]map[string]any, 0)
-		for offset := 0; ; {
-			page, e := i.host.Experience.Children(r.Context(), viewer, device, key, frontend.ItemQuery{Offset: offset, Limit: 500, Recursive: true})
-			if e != nil {
-				http.Error(w, "Unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			for _, episode := range page.Items {
-				if string(episode.Type) != "episode" {
-					continue
-				}
-				// Keep the stream ID stable when the show's displayed numbers change.
-				episodeID := catalogKeyPrefix + episode.Key.String()
-				videos = append(videos, map[string]any{"id": episodeID, "title": episode.Title, "season": episode.Season, "episode": episode.Episode, "overview": episode.Summary})
-			}
-			offset += len(page.Items)
-			if len(page.Items) == 0 || offset >= page.Total {
-				break
-			}
+		videos, err := i.metaVideos(r.Context(), viewer, device, key, detail.Title, refs)
+		if err != nil {
+			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+			return
 		}
 		meta["videos"] = videos
 	}
 	writeJSON(w, map[string]any{"meta": meta})
 }
 
-// metaPluginItem answers a pk: ItemRef meta request (spec §6.4). The ItemRef
-// resolves to the stored item's RatingKey through the host seam; children of a
-// series presentation are addressed by their own pk: ItemRefs.
-func (i *instance) metaPluginItem(w http.ResponseWriter, r *http.Request, credential string, viewer *frontend.Viewer, device frontend.Device, typ, rawID string) {
-	refs, ok := i.host.KindStreams.(frontend.KindRefKeys)
-	if !ok {
+func writeMetaLookupError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrUnauthorized) || errors.Is(err, ids.ErrInvalid) {
 		http.NotFound(w, r)
 		return
 	}
-	key, err := refs.KeyForRef(r.Context(), viewer, frontend.ItemRef(rawID))
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: viewer, Device: device, Key: key})
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
+	http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+}
+
+func (i *instance) buildMeta(r *http.Request, credential string, viewer *frontend.Viewer, device frontend.Device, typ, rawID string, detail frontend.ItemDetail) map[string]any {
 	title := detail.Title
 	meta := map[string]any{"id": rawID, "type": typ, "name": title.Title, "description": stremioDescription(r, i.host.Experience, viewer, title), "genres": title.Genres}
 	if title.Year > 0 {
@@ -106,37 +86,56 @@ func (i *instance) metaPluginItem(w http.ResponseWriter, r *http.Request, creden
 		meta["trailers"] = trailers
 		meta["trailerStreams"] = streams
 	}
-	if typ == "series" {
-		videos := make([]map[string]any, 0)
-		for offset := 0; ; {
-			page, e := i.host.Experience.Children(r.Context(), viewer, device, key, frontend.ItemQuery{Offset: offset, Limit: 500, Recursive: true})
-			if e != nil {
-				http.Error(w, "Unavailable", http.StatusServiceUnavailable)
-				return
-			}
+	return meta
+}
+
+// pluginItemRefs resolves the plugin IDs needed by one page of titles.
+func pluginItemRefs(ctx context.Context, viewer *frontend.Viewer, refs frontend.KindRefKeys, keys []frontend.RatingKey) (map[frontend.RatingKey]frontend.ItemRef, error) {
+	if refs == nil || viewer == nil || len(keys) == 0 {
+		return nil, nil
+	}
+	return refs.RefsForKeys(ctx, viewer, keys)
+}
+
+func (i *instance) metaVideos(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey, title frontend.Title, refs frontend.KindRefKeys) ([]map[string]any, error) {
+	videos := make([]map[string]any, 0)
+	for offset := 0; ; {
+		page, err := i.host.Experience.Children(ctx, viewer, device, key, frontend.ItemQuery{Offset: offset, Limit: 500, Recursive: true})
+		if err != nil {
+			return nil, err
+		}
+
+		var childRefs map[frontend.RatingKey]frontend.ItemRef
+		if refs != nil {
 			keys := make([]frontend.RatingKey, 0, len(page.Items))
 			for _, child := range page.Items {
 				keys = append(keys, child.Key)
 			}
-			childRefs, _ := refs.RefsForKeys(r.Context(), viewer, keys)
-			for _, child := range page.Items {
+			childRefs, err = pluginItemRefs(ctx, viewer, refs, keys)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, child := range page.Items {
+			var id string
+			if refs != nil {
 				if title.MediaClass != "" && child.MediaClass != "" && child.MediaClass != title.MediaClass {
 					continue
 				}
-				childRef := childRefs[child.Key]
-				if childRef == "" {
-					continue
-				}
-				videos = append(videos, map[string]any{"id": string(childRef), "title": child.Title, "season": child.Season, "episode": child.Episode, "overview": child.Summary})
+				id = string(childRefs[child.Key])
+			} else if child.Type == "episode" {
+				// Keep the stream ID stable when displayed episode numbers change.
+				id = catalogKeyPrefix + child.Key.String()
 			}
-			offset += len(page.Items)
-			if len(page.Items) == 0 || offset >= page.Total {
-				break
+			if id != "" {
+				videos = append(videos, map[string]any{"id": id, "title": child.Title, "season": child.Season, "episode": child.Episode, "overview": child.Summary})
 			}
 		}
-		meta["videos"] = videos
+		offset += len(page.Items)
+		if len(page.Items) == 0 || offset >= page.Total {
+			return videos, nil
+		}
 	}
-	writeJSON(w, map[string]any{"meta": meta})
 }
 
 // stremioDescription puts the match header at the start of the only prose

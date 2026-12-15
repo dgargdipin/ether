@@ -81,7 +81,7 @@ func (r *debridgeRig) start(t *testing.T, ttl string, link ...func(n int64) stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.eng = NewEngine(r.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
+	r.eng = newFixtureEngine(r.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
 	t.Cleanup(func() { r.eng.Close() })
 	source, err := r.eng.Open(ctx, rel.ID, raw)
 	if err != nil {
@@ -226,7 +226,7 @@ func TestOtherProviderLinkMarginUnchanged(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		eng := NewEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
+		eng := newFixtureEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
 		source, err := eng.Open(ctx, rel.ID, raw)
 		if err != nil {
 			t.Fatal(err)
@@ -671,7 +671,7 @@ func TestOtherProviderExpiryAfterAdmissionUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := NewEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
+	eng := newFixtureEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
 	defer eng.Close()
 	source, err := eng.Open(ctx, rel.ID, raw)
 	if err != nil {
@@ -867,7 +867,7 @@ func TestDebridgeRateLimitedRefreshMovesProvider(t *testing.T) {
 	clock := newClock()
 	cfg := config.Debrid{Providers: []config.DebridProvider{
 		{ID: "a", Kind: config.DebridDebridge, Enabled: true, BaseURL: a.URL, APIKey: testKey, Priority: 0},
-		{ID: "b", Kind: config.DebridDebridge, Enabled: true, BaseURL: b.URL, APIKey: testKey, Priority: 1},
+		{ID: "b", Kind: config.DebridDebridge, Enabled: true, BaseURL: b.URL, APIKey: "other-test-key", Priority: 1},
 	}}
 	svc := NewService(cfg, Options{Now: clock.now})
 	t.Cleanup(svc.Close)
@@ -878,7 +878,7 @@ func TestDebridgeRateLimitedRefreshMovesProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	bReady.Store(true)
-	eng := NewEngine(svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
+	eng := newFixtureEngine(svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
 	t.Cleanup(func() { eng.Close() })
 	source, err := eng.Open(ctx, rel.ID, raw)
 	if err != nil {

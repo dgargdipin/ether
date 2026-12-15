@@ -9,7 +9,9 @@ import (
 // are served to clients as extras, so their rating keys are KindExtra keys
 // with payloads in a range the extras registry never assigns.
 const (
-	prerollPayloadBase int64 = 999_999_000_000_000
+	prerollPayloadBase  int64 = 999_999_000_000_000
+	prerollAttemptBase  int64 = 998_000_000_000_000
+	prerollAttemptLimit int64 = 999_000_000_000_000
 	// MaxPrerollID is the largest pre-roll id a key can carry.
 	MaxPrerollID int64 = 999_999_999
 )
@@ -19,7 +21,7 @@ func PrerollKey(id int64) RatingKey { return ExtraKey(prerollPayloadBase + id) }
 
 // PrerollID returns the pre-roll id of a pre-roll key, else 0.
 func (k RatingKey) PrerollID() int64 {
-	if k.Kind() != KindExtra {
+	if k.Kind() != KindExtra || k.PrerollAttemptID() != 0 {
 		return 0
 	}
 	if p := k.payload(); p > prerollPayloadBase {
@@ -28,8 +30,24 @@ func (k RatingKey) PrerollID() int64 {
 	return 0
 }
 
-// IsPreroll reports whether k addresses a pre-roll.
-func (k RatingKey) IsPreroll() bool { return k.PrerollID() > 0 }
+// PrerollAttemptKey identifies one selection of a pre-roll in a range
+// separate from existing extra and catalogue IDs.
+func PrerollAttemptKey(id int64) RatingKey {
+	if id <= 0 || id > prerollAttemptLimit-prerollAttemptBase {
+		return 0
+	}
+	return RatingKey(prerollAttemptBase + id)
+}
+
+func (k RatingKey) PrerollAttemptID() int64 {
+	if k > RatingKey(prerollAttemptBase) && k <= RatingKey(prerollAttemptLimit) {
+		return int64(k) - prerollAttemptBase
+	}
+	return 0
+}
+
+// IsPreroll reports whether k addresses a pre-roll or a selection of one.
+func (k RatingKey) IsPreroll() bool { return k.PrerollID() > 0 || k.PrerollAttemptID() > 0 }
 
 // Pre-roll placement relative to Cinema Trailers.
 const (
@@ -60,6 +78,7 @@ type PrerollRequest struct {
 // PrerollClip is a ready pre-roll video on this node.
 type PrerollClip struct {
 	Key         RatingKey
+	AttemptKey  RatingKey // playback item key issued by Pick
 	Name        string
 	Path        string // converted MP4 (H.264/AAC, faststart)
 	Duration    time.Duration
@@ -70,6 +89,14 @@ type PrerollClip struct {
 	// Order is PrerollBeforeTrailers or PrerollAfterTrailers.
 	Order     string
 	UpdatedAt time.Time
+}
+
+// PlaybackKey is the item ID clients should use for this selection.
+func (c PrerollClip) PlaybackKey() RatingKey {
+	if c.AttemptKey != 0 {
+		return c.AttemptKey
+	}
+	return c.Key
 }
 
 // PrerollPlay records that a pre-roll actually started for a viewer.
@@ -93,6 +120,6 @@ type Prerolls interface {
 	Clip(ctx context.Context, key RatingKey) (PrerollClip, bool)
 	// Thumb returns the pre-roll's JPEG thumbnail path.
 	Thumb(ctx context.Context, key RatingKey) (string, bool)
-	// Started records a play once per viewer, pre-roll and feature.
+	// Started records a play once per selected attempt.
 	Started(ctx context.Context, play PrerollPlay)
 }

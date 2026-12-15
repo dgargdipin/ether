@@ -219,6 +219,13 @@ func (m *memViewerAdmin) UpdateViewerPolicy(_ context.Context, id int64, update 
 	return nil
 }
 
+func (m *memViewerAdmin) ChangeOwnerPassword(ctx context.Context, id int64, current, password, _ string) error {
+	if err := m.VerifyViewerPassword(ctx, id, current); err != nil {
+		return err
+	}
+	return m.SetViewerPassword(ctx, id, password, false)
+}
+
 func (m *memViewerAdmin) SetViewerPassword(_ context.Context, id int64, password string, reset bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -2,6 +2,7 @@ import { Badge, Button, EmptyState, cn } from "@braedonsaunders/appkit-ui";
 import { Play, Radio, RefreshCw, Search, Users } from "lucide-react";
 import { useState } from "react";
 import { Artwork } from "../../components/Artwork";
+import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { t, tn } from "../../i18n";
 import { formatNumber } from "../../lib/format";
@@ -79,42 +80,18 @@ export function PluginLiveTab({ library, tab }: { library: Library; tab: Library
             />
           </label>
         ) : null}
-        {filters.length > 0 ? (
-          <div
-            className="flex flex-wrap items-center gap-1.5"
-            role="group"
-            aria-label={t("Filter streams")}
-          >
-            <button
-              type="button"
-              onClick={() => setFilter("")}
-              className={cn(
-                "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                filter === ""
-                  ? "border-primary bg-primary-subtle text-primary"
-                  : "border-border bg-surface text-fg-muted hover:text-fg",
-              )}
-            >
-              {t("All")}
-            </button>
-            {filters.map((f) => (
-              <button
-                key={f.key}
-                type="button"
-                onClick={() => setFilter(filter === f.key ? "" : f.key)}
-                className={cn(
-                  "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                  filter === f.key
-                    ? "border-primary bg-primary-subtle text-primary"
-                    : "border-border bg-surface text-fg-muted hover:text-fg",
-                )}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
-        ) : null}
         <span className="flex-1" />
+        {filters.length > 0 ? (
+          <ToolbarPicker
+            ariaLabel={t("Filter streams")}
+            value={filter}
+            onChange={setFilter}
+            options={[
+              { value: "", label: t("All streams") },
+              ...filters.map((f) => ({ value: f.key, label: f.label })),
+            ]}
+          />
+        ) : null}
         <Button
           type="button"
           size="sm"
@@ -147,11 +124,6 @@ export function PluginLiveTab({ library, tab }: { library: Library; tab: Library
           icon={<Radio size={22} aria-hidden />}
           title={
             debouncedQuery || filter ? t("No matching live streams") : t("Nothing live right now")
-          }
-          description={
-            debouncedQuery || filter
-              ? t("Try clearing your search or filter.")
-              : t("Live streams reported by this plugin appear here.")
           }
         />
       ) : (

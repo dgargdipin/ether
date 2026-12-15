@@ -31,6 +31,9 @@ func (s *Service) ExportLibraryPage(ctx context.Context, viewer *core.Viewer, de
 	if scope.none {
 		return frontend.LibraryExportPage{Done: true}, nil
 	}
+	if len(filter.CatalogueSources) == 1 && (core.IsArrCatalogueSource(filter.CatalogueSources[0]) || core.IsLocalCatalogueSource(filter.CatalogueSources[0])) {
+		ctx = core.WithLibraryVisibilityScope(ctx, filter)
+	}
 	limit = min(max(limit, 1), 250)
 	// An export row shows list facts (genres, directors, three cast) and
 	// carries what this viewer's policy reads; a title availability judges
@@ -54,7 +57,7 @@ func (s *Service) ExportLibraryPage(ctx context.Context, viewer *core.Viewer, de
 	}
 	candidates := s.d.Visibility.Available(ctx, v, page.Items)
 	for _, t := range candidates {
-		if s.d.Visibility.TitleAllowed(v, &t) && s.d.Visibility.Playable(ctx, v, &t) {
+		if s.d.Visibility.Playable(ctx, v, &t) {
 			result.Items = append(result.Items, t)
 		}
 	}
@@ -173,9 +176,11 @@ func (s *Service) ExportPolicy(ctx context.Context, viewer *core.Viewer, _ core.
 		ExtraFallback               string
 		CatalogueSources            []string
 		CollectionMembers           int64
+		RequireTags, NotTags        []string
 	}{v.ID, v.IsOwner, v.MaxContentRating, sections, scope.library.ID, scope.library.Type, scope.none, ex.Keys, ex.ExcludeGenres, ex.ExcludeKeywords,
 		share.ContentRatings, share.ExcludeContentRatings, share.MinContentRating, share.MaxContentRating, share.IncludeCollectionNames, share.ExcludeCollectionNames, facts, rules, rulesJudged,
-		scope.filter.ExtraRules, scope.filter.ExtraFallback, scope.filter.CatalogueSources, scope.filter.CollectionMembers}
+		scope.filter.ExtraRules, scope.filter.ExtraFallback, scope.filter.CatalogueSources, scope.filter.CollectionMembers,
+		share.RequireViewerTags, share.ExcludeTags}
 	raw, err := json.Marshal(stamp)
 	if err != nil {
 		return frontend.ExportPolicy{}, err
@@ -184,7 +189,8 @@ func (s *Service) ExportPolicy(ctx context.Context, viewer *core.Viewer, _ core.
 	judged := v.MaxContentRating != "" || len(sections) > 0 || len(ex.ExcludeGenres) > 0 || len(ex.ExcludeKeywords) > 0 || facts != 0 || rulesJudged ||
 		len(scope.filter.ExtraRules) > 0 || scope.filter.ExtraFallback != "" || len(scope.filter.CatalogueSources) > 0 || scope.filter.CollectionMembers > 0 ||
 		len(share.ContentRatings) > 0 || len(share.ExcludeContentRatings) > 0 || share.MinContentRating != "" || share.MaxContentRating != "" ||
-		len(share.IncludeCollectionNames) > 0 || len(share.ExcludeCollectionNames) > 0
+		len(share.IncludeCollectionNames) > 0 || len(share.ExcludeCollectionNames) > 0 ||
+		len(share.RequireViewerTags) > 0 || len(share.ExcludeTags) > 0
 	return frontend.ExportPolicy{Stamp: hex.EncodeToString(sum[:]), TitleJudged: judged}, nil
 }
 

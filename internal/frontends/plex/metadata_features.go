@@ -14,7 +14,10 @@ func (s *Server) metadataTitle(ctx context.Context, pr *Request, k frontend.Rati
 	if t, ok := shelfMember(ctx, k); ok {
 		return &t, nil
 	}
-	if k.IsPluginKey() {
+	if _, _, ok := k.PluginArtist(); ok {
+		return s.spokenAuthorTitle(ctx, pr, k)
+	}
+	if s.isExpKindKey(k) {
 		return s.kindItem(ctx, pr, k)
 	}
 	if s.episodeOrder() != nil {
@@ -23,7 +26,7 @@ func (s *Server) metadataTitle(ctx context.Context, pr *Request, k frontend.Rati
 	return s.catalog().Get(ctx, k)
 }
 func (s *Server) metadataChildren(ctx context.Context, pr *Request, k frontend.RatingKey) ([]frontend.Title, error) {
-	if k.IsPluginKey() {
+	if s.isExpKindKey(k) {
 		return s.kindChildren(ctx, pr, k)
 	}
 	load := func() ([]frontend.Title, error) {
@@ -57,7 +60,7 @@ const (
 )
 
 func (s *Server) metadataGrandchildren(ctx context.Context, pr *Request, k frontend.RatingKey) ([]frontend.Title, error) {
-	if k.IsPluginKey() {
+	if s.isExpKindKey(k) {
 		parent, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, k)
 		if err != nil {
 			return nil, err
@@ -96,10 +99,10 @@ func (s *Server) metadataGrandchildrenOf(ctx context.Context, pr *Request, paren
 	if parent == nil {
 		return nil, frontend.ErrNotFound
 	}
-	if !parent.Key.IsPluginKey() {
+	if !s.isExpKindKey(parent.Key) {
 		return s.metadataGrandchildren(ctx, pr, parent.Key)
 	}
-	base, _ := s.kindSectionBaseForTitle(parent)
+	base, _ := s.kindSectionBaseForTitle(ctx, parent)
 	excludeVideo := base == plexBaseArtist || (parent.MediaClass != "" && parent.MediaClass != frontend.MediaClassVideo)
 
 	children, err := s.kindChildrenForParent(ctx, pr, parent)
@@ -118,7 +121,8 @@ func (s *Server) metadataGrandchildrenOf(ctx context.Context, pr *Request, paren
 			if excludeVideo && ch.MediaClass == frontend.MediaClassVideo {
 				continue
 			}
-			if ch.Type != frontend.TypeShow && ch.Type != frontend.TypeSeason {
+			spokenAlbum := s.isSpokenAlbum(ctx, &ch)
+			if ch.Type != frontend.TypeShow && ch.Type != frontend.TypeSeason && !spokenAlbum {
 				out = append(out, ch)
 				if len(out) >= maxExpand {
 					out = out[:maxExpand]
@@ -130,7 +134,13 @@ func (s *Server) metadataGrandchildrenOf(ctx context.Context, pr *Request, paren
 				continue
 			}
 			before := len(out)
-			sub, serr := s.kindChildren(walkCtx, pr, ch.Key)
+			var sub []frontend.Title
+			var serr error
+			if spokenAlbum {
+				sub, serr = s.kindChildrenForParent(walkCtx, pr, &ch)
+			} else {
+				sub, serr = s.kindChildren(walkCtx, pr, ch.Key)
+			}
 			if serr != nil {
 				continue
 			}
@@ -275,7 +285,7 @@ func (s *Server) episodeOrderList(ctx context.Context, pr *Request, ts []fronten
 			}
 			defer func() { <-sem }()
 			if kids, e := s.metadataChildren(ctx, pr, k); e == nil {
-				n := len(s.visibleTitles(pr.User, kids))
+				n := len(s.visibleTitles(ctx, pr.User, kids))
 				mu.Lock()
 				v.children[k] = n
 				mu.Unlock()
@@ -288,7 +298,7 @@ func (s *Server) episodeOrderList(ctx context.Context, pr *Request, ts []fronten
 
 // Viewer-specific TMDB groups only supplement an aired catalogue order.
 func viewerEpisodeOrder(t *frontend.Title) bool {
-	return !t.Key.IsPluginKey() && (t.EpisodeOrder.Source == "" ||
+	return !t.Key.IsPluginKey() && !t.Key.IsLocalPersonalKey() && (t.EpisodeOrder.Source == "" ||
 		t.EpisodeOrder.Source == frontend.MetadataTMDB && t.EpisodeOrder.Kind == frontend.OrderAired)
 }
 
@@ -310,7 +320,7 @@ func (s *Server) applyEpisodeOrder(ctx context.Context, pr *Request, t *frontend
 			return
 		}
 		if kids, e := s.metadataChildren(ctx, pr, t.Key); e == nil {
-			m.ChildCount = model.Ptr(len(s.visibleTitles(pr.User, kids)))
+			m.ChildCount = model.Ptr(len(s.visibleTitles(ctx, pr.User, kids)))
 		}
 		return
 	}

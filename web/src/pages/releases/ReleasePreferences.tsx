@@ -33,7 +33,7 @@ import {
 import { withRuleScores } from "../../lib/qualityRanking";
 import type { QualityProfile, ReleaseCondition, ReleaseRule } from "../../lib/types";
 import type { ConsoleRelease } from "../../lib/releases";
-import { TitlePicker } from "./Search";
+import { TitlePicker } from "./TitlePicker";
 
 /**
  * Ranking step and rule field descriptor metadata, mirroring

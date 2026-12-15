@@ -167,6 +167,7 @@ func replacesViewingUnit(id, other identity) bool {
 }
 
 type externalGroup struct {
+	started   time.Time
 	broadcast string
 	user      core.User
 	caps      core.ClientCaps
@@ -235,7 +236,7 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 	if m.externalGroups == nil {
 		m.externalGroups = map[string]externalGroup{}
 	}
-	m.externalGroups[group] = externalGroup{user: *u, caps: caps, broadcast: output}
+	m.externalGroups[group] = externalGroup{user: *u, caps: caps, broadcast: output, started: m.now()}
 	m.mu.Unlock()
 	if m.reg == nil {
 		return nil
@@ -249,7 +250,7 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 		claimGroup = "multiview-" + caps.MultiviewGroup
 	}
 	claim := unitRow{id: groupID(group), user: u.ID, client: caps.ClientID, grp: claimGroup, kind: unitGroup,
-		started: m.now().UnixMilli()}
+		data: sharedSnapshot((externalGroup{user: *u, caps: caps, started: m.now()}).snapshot(group)), started: m.now().UnixMilli()}
 	if err := m.reg.admit(ctx, u, id, claim, userN, total, userLimit, serverLimit); err != nil {
 		m.mu.Lock()
 		delete(m.externalGroups, group)
@@ -327,4 +328,9 @@ func (m *Manager) ChannelReadyRelease(ctx context.Context, u *core.User, key cor
 	req.Title = &copyTitle
 	r, ok = remembered.ReadyRememberedChannelRelease(ctx, req, file)
 	return r.ID, ok
+}
+
+func (g externalGroup) snapshot(id string) *core.PlaySession {
+	return &core.PlaySession{ID: id, UserID: g.user.ID, Username: g.user.Username,
+		ClientID: g.caps.ClientID, Client: g.caps, Liveness: core.SessionLivenessOpen, StartedAt: g.started}
 }

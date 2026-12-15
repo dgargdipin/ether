@@ -46,7 +46,7 @@ const META: Record<
     title: () => t("Catalogues"),
     about: () => t("Lists you can add as rows on Home or a library page, or save as a collection."),
     href: "/recommendations",
-    link: () => t("Open Home screens"),
+    link: () => t("Open Home Screens"),
   },
   debrid_provider: {
     icon: Film,

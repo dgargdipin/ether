@@ -140,7 +140,7 @@ const send = <T>(path: string, method: string, body?: unknown) =>
 /** Style Studio API. Paths are relative to /ether/api. */
 export const studio = {
   templates: () => apiFetch<Template[]>("/onair/templates"),
-  styles: () => apiFetch<Style[]>("/onair/looks"),
+  styles: (signal?: AbortSignal) => apiFetch<Style[]>("/onair/looks", { signal }),
   style: (id: string) => apiFetch<Style>(`/onair/looks/${enc(id)}`),
   createStyle: (style: Style) => send<Style>("/onair/looks", "POST", style),
   saveStyle: (style: Style) => send<Style>(`/onair/looks/${enc(style.id)}`, "PUT", style),

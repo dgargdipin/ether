@@ -42,7 +42,7 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 		return "", 0, false, nil
 	}
 	col, kind, desc, defaultDesc := parseBrowseSort(q)
-	if kind == "last_viewed" {
+	if kind == "last_viewed" || q.MemberRefs != nil {
 		return "", 0, false, nil
 	}
 	level := strings.TrimSpace(q.Level)
@@ -57,8 +57,7 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 		if err != nil {
 			return "", 0, false, nil // Browse returns the error
 		}
-		if kind == "field" && (parsed.Sort != col || parsed.Desc != desc ||
-			parsed.Phase < 0 || parsed.Phase > 1 || (parsed.StartPhase && parsed.Phase != 1)) {
+		if !parsed.matchesSort(col, desc, kind == "field") {
 			return "", 0, false, nil
 		}
 	}
@@ -68,6 +67,12 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 	}
 	if (tally.totalExact && tally.total == 0) || tally.knownEmpty {
 		return "", 0, true, nil
+	}
+	if q.CollectionID > 0 && col != "released" && col != "updated_at" && col != "rating_key" {
+		next, skipped, indexed, err := s.skipRankedCollection(ctx, q, col, kind, desc, parsed, n, tally, nil)
+		if indexed || err != nil {
+			return next, skipped, indexed, err
+		}
 	}
 	if q.ReleaseFrom != nil {
 		tally.totalExact = false
@@ -83,23 +88,52 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 	if plan.empty {
 		return "", 0, true, nil
 	}
+	if col == "released" {
+		return s.skipReleased(ctx, plan, parsed, desc, n)
+	}
+	// When there is no stored histogram for these predicates, count
+	// admission within the rank ranges. For a small indexed candidate
+	// set it is cheaper to seek directly in that set.
+	if q.CollectionID > 0 && col != "updated_at" && col != "rating_key" && (plan.collectionDriver == nil || plan.collectionDriver.estCount > 2*planLimit) {
+		next, skipped, indexed, err := s.skipRankedCollection(ctx, q, col, kind, desc, parsed, n, tally, &plan)
+		if indexed || err != nil {
+			return next, skipped, indexed, err
+		}
+	}
 	if kind == "field" {
 		field, err := s.resolveIndexedBrowseSort(ctx, q.LibraryID, col)
 		if err != nil {
 			return "", 0, false, err
 		}
+		if q.CollectionID > 0 {
+			return s.skipCollectionField(ctx, q, plan, field, parsed, desc, n)
+		}
 		return s.skipIndexedField(ctx, q, plan, field, parsed, desc, n)
 	}
 
 	pageWhere, args := plan.fullWhereAndArgs()
+	if q.CollectionID > 0 {
+		pageWhere, args = plan.baseWhere, plan.baseArgs
+	}
 	pageArgs := append([]any(nil), args...)
 	if hasCursor {
-		where, args := browseKeysetWhere(col, kind, desc, parsed)
+		where, args := q.browseKeyset(col, kind, desc, parsed)
 		pageWhere += where
 		pageArgs = append(pageArgs, args...)
 	}
 	querySQL := browseBoundarySQL(col, desc, pageWhere)
-	rows, err := s.db.QueryContext(ctx, querySQL, append(pageArgs, n-1)...)
+	queryArgs := append(append([]any(nil), pageArgs...), n-1)
+	if q.CollectionID > 0 || col == "seq" {
+		// A cold numeric offset is relative to the filtered order. Use the
+		// same indexed scope as Browse and read just its two boundary keys.
+		isPG := store.DialectOf(s.db) == store.Postgres
+		cols := "i.item_ref,i." + col
+		if q.CollectionID > 0 {
+			cols = "r.item_ref,r." + col
+		}
+		querySQL, queryArgs = plan.pageSQLAndArgs(isPG, cols, pageWhere, pageArgs, browseOrderBy(col, desc), 2, n-1)
+	}
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, querySQL, queryArgs...)
 	if err != nil {
 		return "", 0, false, err
 	}
@@ -115,7 +149,18 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 			return "", tally.total, true, nil
 		}
 		var total int
-		err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM plugin_items i WHERE "+pageWhere, pageArgs...).Scan(&total)
+		countSQL := "SELECT COUNT(*) FROM plugin_items i WHERE " + pageWhere
+		if q.CollectionID > 0 && col != "rating_key" {
+			// A policy-filtered EOF has no cheap count. The collection
+			// caller treats the returned position as an unknown total.
+			return "", 0, true, nil
+		}
+		if col == "rating_key" {
+			where, scopeArgs := collectionPredicate(q.CollectionID, q.LibraryID)
+			countSQL = "SELECT COUNT(*) FROM " + collectionIndexSource(store.DialectOf(s.db) == store.Postgres, "") + " WHERE " + where + " AND " + pageWhere
+			pageArgs = append(scopeArgs, pageArgs...)
+		}
+		err := s.catalogueReader(ctx).QueryRowContext(ctx, countSQL, pageArgs...).Scan(&total)
 		return "", total, err == nil, err
 	}
 	var ref string
@@ -204,7 +249,7 @@ func (s *Service) skipIndexedField(ctx context.Context, q BrowseQuery, plan brow
 	}
 	if skipped == n {
 		var exists bool
-		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM plugin_items i WHERE "+where+")", args...).Scan(&exists); err != nil {
+		if err := s.catalogueReader(ctx).QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM plugin_items i WHERE "+where+")", args...).Scan(&exists); err != nil {
 			return "", 0, false, err
 		}
 		if exists {
@@ -225,7 +270,7 @@ func (s *Service) skipIndexedField(ctx context.Context, q BrowseQuery, plan brow
 // after it. Asking past the end needs one scalar count for the exact total.
 func (s *Service) seekBrowseKeys(ctx context.Context, from, where, refCol, valueCol, order string, args []any, kind string, n int) (string, browseSortValue, int, bool, error) {
 	query := "SELECT " + refCol + ", " + valueCol + " FROM " + from + " WHERE " + where + " ORDER BY " + order + " LIMIT 2 OFFSET ?"
-	rows, err := s.db.QueryContext(ctx, query, append(append([]any(nil), args...), n-1)...)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, query, append(append([]any(nil), args...), n-1)...)
 	var value browseSortValue
 	if err != nil {
 		return "", value, 0, false, err
@@ -236,7 +281,7 @@ func (s *Service) seekBrowseKeys(ctx context.Context, from, where, refCol, value
 			return "", value, 0, false, err
 		}
 		var count int
-		err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+from+" WHERE "+where, args...).Scan(&count)
+		err := s.catalogueReader(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM "+from+" WHERE "+where, args...).Scan(&count)
 		return "", value, count, false, err
 	}
 	var ref string

@@ -48,7 +48,7 @@ func (s paritySource) labReleases(q core.SearchRequest) []core.Release {
 				info.Container = f.Media.Container
 			}
 			if v := f.Media.Video(); v != nil {
-				info.Height = v.Height
+				info.Height = core.ResolutionTier(v.Width, v.Height)
 				info.VideoCodec = v.Codec
 			}
 		}

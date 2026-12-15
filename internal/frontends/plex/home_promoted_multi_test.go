@@ -27,7 +27,6 @@ func (multiLibraryViewsExperience) PublishedViews(context.Context) ([]frontend.V
 
 type multiLibraryRecommender struct {
 	bySection map[int][]core.Hub
-	budget    int
 }
 
 func (r *multiLibraryRecommender) HomeHubs(context.Context, *core.User, int) ([]core.Hub, error) {
@@ -48,10 +47,6 @@ func (r *multiLibraryRecommender) HomeHubsFor(context.Context, *core.User, core.
 
 func (r *multiLibraryRecommender) SectionHubsFor(_ context.Context, _ *core.User, _ core.MediaType, hc core.HubContext, _ int) ([]core.Hub, error) {
 	return r.bySection[hc.SectionID], nil
-}
-
-func (r *multiLibraryRecommender) HomeRowBudget(context.Context, *core.User, core.HubContext) int {
-	return r.budget
 }
 
 // Regression for #760: multi-library /hubs/promoted?contentDirectoryID=1,3,4,2
@@ -125,7 +120,6 @@ func TestMultiLibraryPromotedHubsDedupesSubsetsAndCapsTotal(t *testing.T) {
 	}
 
 	f.srv.setRecommender(&multiLibraryRecommender{
-		budget: 14,
 		bySection: map[int][]core.Hub{
 			1: movieRows,
 			2: showRows,
@@ -164,8 +158,8 @@ func TestMultiLibraryPromotedHubsDedupesSubsetsAndCapsTotal(t *testing.T) {
 	}
 
 	_, _, _, hubs := decode("/hubs/promoted?contentDirectoryID=1,3,4,2&count=4&excludeContinueWatching=1")
-	if len(hubs) > 14 {
-		t.Fatalf("total hubs = %d, want <= 14 (budget): %+v", len(hubs), hubs)
+	if len(hubs) > defaultHomeRowBudget {
+		t.Fatalf("total hubs = %d, want <= %d: %+v", len(hubs), defaultHomeRowBudget, hubs)
 	}
 
 	byID := map[string]hubWire{}
@@ -225,10 +219,10 @@ func TestMultiLibraryPromotedHubsDedupesSubsetsAndCapsTotal(t *testing.T) {
 	// Restricted viewer allowed only Kids Movies (3) has no parent present, so its
 	// rows are neither suppressed nor suffixed.
 	_, _, _, kidHubs := decode("/hubs/promoted?contentDirectoryID=1,3,4,2&count=4&excludeContinueWatching=1", "X-Plex-Token", kidToken)
-	if len(kidHubs) != 2 {
-		t.Fatalf("kid-only viewer got %d hubs, want 2: %+v", len(kidHubs), kidHubs)
+	if len(kidHubs) != 3 || kidHubs[0].HubIdentifier != "movie.recentlyadded.3" {
+		t.Fatalf("kid-only viewer should get Recently Added and two recommendations: %+v", kidHubs)
 	}
-	if kidHubs[0].Title != "Top 10 for You" || kidHubs[1].Title != "Hidden Gems for You" {
+	if kidHubs[1].Title != "Top 10 for You" || kidHubs[2].Title != "Hidden Gems for You" {
 		t.Fatalf("kid-only viewer titles should stay unqualified: %+v", kidHubs)
 	}
 }

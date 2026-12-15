@@ -1,6 +1,7 @@
 import { Button } from "@braedonsaunders/appkit-ui";
 import { useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
+import { API_CALL_HEADERS } from "../lib/api";
 
 const POLL_MS = 20_000;
 
@@ -22,9 +23,18 @@ export function UpdateReady({ bootVersion }: { bootVersion?: string | null } = {
 
   useEffect(() => {
     let cancelled = false;
+    // Signed out at an auth proxy: stop polling until the page reloads.
+    let signedOut = false;
     const tick = async () => {
       try {
-        const res = await fetch("/ether/api/bootstrap");
+        const res = await fetch("/ether/api/bootstrap", {
+          headers: API_CALL_HEADERS,
+          redirect: "manual",
+        });
+        if (res.status === 401 || res.status === 403 || res.type === "opaqueredirect") {
+          signedOut = true;
+          return;
+        }
         if (!res.ok || cancelled) return;
         const boot = (await res.json()) as { version?: string };
         const next = boot.version ?? "";
@@ -40,7 +50,7 @@ export function UpdateReady({ bootVersion }: { bootVersion?: string | null } = {
     };
     if (bootVersion === undefined) void tick();
     const id = window.setInterval(() => {
-      if (document.visibilityState !== "hidden") void tick();
+      if (!signedOut && document.visibilityState !== "hidden") void tick();
     }, POLL_MS);
     const onPreload = (event: Event) => {
       event.preventDefault();

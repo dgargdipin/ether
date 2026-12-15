@@ -134,6 +134,13 @@ func TestQuickConnectReplayIsDeviceBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var receipt string
+	if err := db.QueryRowContext(ctx, `SELECT replay_token FROM identity_quickconnect WHERE code=?`, code).Scan(&receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt == "" || receipt == first {
+		t.Fatal("expected a sealed replay receipt")
+	}
 	again, err := q.PollSurfaceDevice(ctx, "jellyfin", secret, phone)
 	if err != nil || again != first {
 		t.Fatalf("replay %q %v", again, err)

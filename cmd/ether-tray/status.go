@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // Status is what the tray displays about the local server.
@@ -17,15 +18,14 @@ type Status struct {
 	FriendlyName  string
 	Version       string
 	VersionIsPMS  bool  // identity reports a compatibility version, not Ether's release
-	SetupComplete *bool // nil when /ether/api/status is unreachable/unknown
+	SetupComplete *bool // nil when setup state is unknown
 	Streams       int   // active streams, -1 when unknown
 }
 
-// StatusClient polls the local Ether server: Plex's GET /identity (always
-// served once the process is up) and the admin API's GET /ether/api/status
-// (richer; optional — the tray still works against identity alone).
+// StatusClient reads the console and falls back to Plex identity when needed.
 type StatusClient struct {
 	baseURL string
+	mainURL string
 	http    *http.Client
 }
 
@@ -33,7 +33,8 @@ func NewStatusClient(baseURL string, hc *http.Client) *StatusClient {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	return &StatusClient{baseURL: strings.TrimSuffix(baseURL, "/"), http: hc}
+	baseURL = strings.TrimRight(baseURL, "/")
+	return &StatusClient{baseURL: baseURL, mainURL: baseURL, http: hc}
 }
 
 type identityXML struct {
@@ -48,72 +49,103 @@ type identityXML struct {
 type apiStatus struct {
 	Version       string `json:"version"`
 	FriendlyName  string `json:"friendlyName"`
+	Server        string `json:"server"`
 	SetupComplete *bool  `json:"setupComplete"`
 	ActiveStreams *int   `json:"activeStreams"`
 	Streams       *int   `json:"streams"`
 }
 
-// Poll fetches current status. A transport error means "not running" and
-// is reported as (Status{Running:false}, err) — callers that only render
-// may ignore err.
+type bootstrapStatus struct {
+	Version       string `json:"version"`
+	SetupComplete *bool  `json:"setupComplete"`
+	ServerName    string `json:"serverName"`
+}
+
+func (c *StatusClient) bootstrap(ctx context.Context) (bootstrapStatus, error) {
+	var boot bootstrapStatus
+	body, err := c.get(ctx, c.baseURL, "/ether/api/bootstrap")
+	if err != nil {
+		return boot, err
+	}
+	if err := json.Unmarshal(body, &boot); err != nil {
+		return boot, err
+	}
+	if boot.Version == "" && boot.SetupComplete == nil {
+		return boot, fmt.Errorf("invalid Ether bootstrap response")
+	}
+	return boot, nil
+}
+
+// Poll uses the public bootstrap when the widget needs authentication or
+// omits setup state. A separate Plex listener can still report liveness.
 func (c *StatusClient) Poll(ctx context.Context) (Status, error) {
 	st := Status{Streams: -1}
-	body, err := c.get(ctx, "/identity")
+	consoleCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var api apiStatus
+	if body, err := c.get(consoleCtx, c.baseURL, "/ether/api/status"); err == nil && json.Unmarshal(body, &api) == nil {
+		st.Running = api.Version != "" || api.SetupComplete != nil
+		st.FriendlyName = api.FriendlyName
+		if st.FriendlyName == "" {
+			st.FriendlyName = api.Server
+		}
+		st.Version = strings.TrimPrefix(api.Version, "v")
+		st.SetupComplete = api.SetupComplete
+		switch {
+		case api.ActiveStreams != nil:
+			st.Streams = *api.ActiveStreams
+		case api.Streams != nil:
+			st.Streams = *api.Streams
+		}
+	}
+	if !st.Running || st.SetupComplete == nil || st.Version == "" {
+		if boot, err := c.bootstrap(consoleCtx); err == nil {
+			st.Running = true
+			if st.Version == "" {
+				st.Version = strings.TrimPrefix(boot.Version, "v")
+			}
+			if st.SetupComplete == nil {
+				st.SetupComplete = boot.SetupComplete
+			}
+			if st.FriendlyName == "" {
+				st.FriendlyName = boot.ServerName
+			}
+		}
+	}
+
+	// Keep identity metadata when the console shares the main listener.
+	// For a dedicated console, Plex is only needed as a liveness fallback.
+	if st.Running && c.mainURL != c.baseURL {
+		return st, nil
+	}
+	body, err := c.get(ctx, c.mainURL, "/identity")
 	if err != nil {
+		if st.Running {
+			return st, nil
+		}
 		return st, err
 	}
 	var id identityXML
 	if err := xml.Unmarshal(body, &id); err != nil {
+		if st.Running {
+			return st, nil
+		}
 		return st, fmt.Errorf("parse /identity: %w", err)
 	}
 	st.Running = true
 	st.MachineID = id.MachineIdentifier
-	st.FriendlyName = id.FriendlyName
-	st.Version = strings.TrimPrefix(id.Version, "v")
-	st.VersionIsPMS = true
-
-	// Richer status is best-effort.
-	if body, err := c.get(ctx, "/ether/api/status"); err == nil {
-		var api apiStatus
-		if json.Unmarshal(body, &api) == nil {
-			if api.Version != "" {
-				st.Version = strings.TrimPrefix(api.Version, "v")
-				st.VersionIsPMS = false
-			}
-			if api.FriendlyName != "" {
-				st.FriendlyName = api.FriendlyName
-			}
-			st.SetupComplete = api.SetupComplete
-			switch {
-			case api.ActiveStreams != nil:
-				st.Streams = *api.ActiveStreams
-			case api.Streams != nil:
-				st.Streams = *api.Streams
-			}
-			return st, nil
-		}
+	if st.FriendlyName == "" {
+		st.FriendlyName = id.FriendlyName
 	}
-	// Once setup is complete the status API needs an owner token, which
-	// the tray does not hold. The public bootstrap endpoint still names
-	// the running Ether release (the restart-after-upgrade check needs it).
-	if body, err := c.get(ctx, "/ether/api/bootstrap"); err == nil {
-		var boot struct {
-			Version       string `json:"version"`
-			SetupComplete *bool  `json:"setupComplete"`
-		}
-		if json.Unmarshal(body, &boot) == nil {
-			if boot.Version != "" {
-				st.Version = strings.TrimPrefix(boot.Version, "v")
-				st.VersionIsPMS = false
-			}
-			st.SetupComplete = boot.SetupComplete
-		}
+	if st.Version == "" {
+		st.Version = strings.TrimPrefix(id.Version, "v")
+		st.VersionIsPMS = true
 	}
 	return st, nil
 }
 
-func (c *StatusClient) get(ctx context.Context, path string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+func (c *StatusClient) get(ctx context.Context, base, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
 	if err != nil {
 		return nil, err
 	}

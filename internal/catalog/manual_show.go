@@ -69,12 +69,12 @@ func (in ManualTitleInput) validateSeasons(t *core.Title) error {
 	return nil
 }
 
-func writeManualShow(ctx context.Context, tx *sql.Tx, show *core.Title, seasons []ManualSeasonInput, now int64) error {
+func writeManualShow(ctx context.Context, tx *sql.Tx, show *core.Title, seasons []ManualSeasonInput, now int64, postgres bool) error {
 	manifest := make([]core.SeasonSummary, 0, len(seasons))
 	for _, season := range seasons {
 		manifest = append(manifest, core.SeasonSummary{Season: season.Number, Title: strings.TrimSpace(season.Title), EpisodeCount: len(season.Episodes)})
 	}
-	if err := writeOrderManifest(ctx, tx, show, manualAired, manifest, now); err != nil {
+	if err := writeOrderManifest(ctx, tx, show, manualAired, manifest, now, postgres); err != nil {
 		return err
 	}
 	for _, season := range seasons {
@@ -96,7 +96,7 @@ func writeManualShow(ctx context.Context, tx *sql.Tx, show *core.Title, seasons 
 			t := core.Title{Key: key, Type: core.TypeEpisode, ManualType: "episode", IDs: episode.IDs, ShowKey: show.Key, ShowIDs: show.IDs, ShowTitle: show.Title,
 				SeasonTitle: season.Title, Season: row.Season, Episode: row.Episode, Title: row.Title, Summary: row.Summary, Released: manualEpisodeAirDate(row.AirDate),
 				Runtime: time.Duration(row.RuntimeMinutes) * time.Minute}
-			if err := upsertOne(ctx, tx, t, upsertOpts{detail: true, ownerWrite: true}, now); err != nil {
+			if err := upsertOne(ctx, tx, t, upsertOpts{detail: true, ownerWrite: true, postgres: postgres}, now); err != nil {
 				return err
 			}
 			if err := markManualChild(ctx, tx, key, "episode"); err != nil {

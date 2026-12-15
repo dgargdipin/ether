@@ -1,7 +1,10 @@
 package plex
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/json"
+	"encoding/xml"
 	"io"
 	"mime"
 	"net/http"
@@ -54,6 +57,10 @@ const (
 	// A timeline older than this means the player is not reporting; a
 	// controller's timeline poll then asks it to (timeline/subscribe).
 	companionTimelineFresh = 10 * time.Second
+	// Give the player time to renew before withdrawing its last known state.
+	companionTimelineGrace     = 60 * time.Second
+	companionSubscribeReplyTTL = 15 * time.Second
+	companionMaxSubscriptions  = 2
 )
 
 type companionKey struct {
@@ -65,8 +72,10 @@ type companionCommand struct {
 	id        int64
 	attrs     []model.Attr
 	reply     chan companionReply // nil when nobody waits for the answer
+	writing   bool
 	delivered bool
 	answered  bool
+	replyBy   time.Time // set when a subscription is sent
 }
 
 type companionReply struct {
@@ -80,16 +89,15 @@ type companionPlayer struct {
 	name, product, version, address            string
 	deviceClass, protocolVersion, capabilities string
 
-	lastPoll     time.Time
-	queue        []*companionCommand
-	pollWake     chan struct{} // owned by the single active player poll
-	waiting      map[int64]*companionCommand
-	timeline     companionReply
-	timeAt       time.Time
-	timeWake     chan struct{} // closed when a new timeline arrives
-	timeWaiters  int
-	subscribe    time.Time
-	subscription *companionCommand
+	lastPoll    time.Time
+	queue       []*companionCommand
+	pollWake    chan struct{} // owned by the single active player poll
+	pending     map[int64]*companionCommand
+	timeline    companionReply
+	timeAt      time.Time
+	timeWake    chan struct{} // closed when a new timeline arrives
+	timeWaiters int
+	subscribe   time.Time
 }
 
 type companionRelay struct {
@@ -171,8 +179,10 @@ func (c *companionRelay) admit(w http.ResponseWriter, viewer int64, report bool)
 func (c *companionRelay) pruneLocked(now time.Time) {
 	for k, p := range c.players {
 		if p.pollWake == nil && now.Sub(p.lastPoll) > c.stale {
-			for _, cmd := range p.waiting {
-				close(cmd.reply)
+			for _, cmd := range p.pending {
+				if cmd.reply != nil {
+					close(cmd.reply)
+				}
 			}
 			close(p.timeWake)
 			delete(c.players, k)
@@ -181,8 +191,17 @@ func (c *companionRelay) pruneLocked(now time.Time) {
 }
 
 func (c *companionRelay) live(key companionKey) *companionPlayer {
-	c.pruneLocked(c.now())
-	return c.players[key]
+	now := c.now()
+	c.pruneLocked(now)
+	p := c.players[key]
+	if p != nil {
+		for id, cmd := range p.pending {
+			if !cmd.replyBy.IsZero() && !now.Before(cmd.replyBy) {
+				delete(p.pending, id)
+			}
+		}
+	}
+	return p
 }
 
 func companionPlayerKey(pr *Request) (companionKey, bool) {
@@ -270,8 +289,7 @@ func (s *Server) handleCompanionPoll(w http.ResponseWriter, r *http.Request) {
 	c := s.companion
 	token := sha256.Sum256([]byte(pr.Token))
 	c.mu.Lock()
-	now := c.now()
-	c.pruneLocked(now)
+	p := c.live(key)
 	select {
 	case <-c.stopping:
 		c.mu.Unlock()
@@ -279,7 +297,6 @@ func (s *Server) handleCompanionPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 	}
-	p := c.players[key]
 	if p == nil {
 		viewerPlayers := 0
 		for existing := range c.players {
@@ -292,7 +309,7 @@ func (s *Server) handleCompanionPoll(w http.ResponseWriter, r *http.Request) {
 			writeHTTPError(w, http.StatusTooManyRequests)
 			return
 		}
-		p = &companionPlayer{token: token, waiting: make(map[int64]*companionCommand), timeWake: make(chan struct{})}
+		p = &companionPlayer{token: token, pending: make(map[int64]*companionCommand), timeWake: make(chan struct{})}
 		key.clientID = strings.Clone(key.clientID)
 		c.players[key] = p
 	} else if p.token != token {
@@ -305,13 +322,31 @@ func (s *Server) handleCompanionPoll(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusTooManyRequests)
 		return
 	}
-	p.name, p.product, p.version = strings.Clone(name), strings.Clone(product), strings.Clone(version)
+	nameProvided := companionDescriptorPresent(r, q, "X-Plex-Device-Name") ||
+		companionDescriptorPresent(r, q, "X-Plex-Device")
+	if p.name == "" || nameProvided {
+		p.name = strings.Clone(name)
+	}
+	if companionDescriptorPresent(r, q, "X-Plex-Product") {
+		p.product = strings.Clone(product)
+	}
+	if companionDescriptorPresent(r, q, "X-Plex-Version") {
+		p.version = strings.Clone(version)
+	}
 	p.address = ""
 	if pr.RemoteIP.IsValid() {
 		p.address = pr.RemoteIP.String()
 	}
-	p.deviceClass, p.protocolVersion, p.capabilities = deviceClass, protocolVersion, capabilities
-	p.lastPoll = now
+	if q.Has("deviceClass") {
+		p.deviceClass = deviceClass
+	}
+	if q.Has("protocolVersion") {
+		p.protocolVersion = protocolVersion
+	}
+	if q.Has("protocolCapabilities") {
+		p.capabilities = capabilities
+	}
+	p.lastPoll = c.now()
 	wake := make(chan struct{}, 1)
 	p.pollWake = wake
 	pending := len(p.queue) != 0
@@ -329,28 +364,75 @@ func (s *Server) handleCompanionPoll(w http.ResponseWriter, r *http.Request) {
 		timer.Stop()
 	}
 
-	// A dropped or revoked poll must leave the queue for the next poll.
-	current := r.Context().Err() == nil && s.acceptanceCurrent(r)
-	c.mu.Lock()
-	p.pollWake = nil
-	p.lastPoll = c.now()
-	var cmd *companionCommand
-	if current && c.players[key] == p && !s.Closed() && len(p.queue) != 0 {
-		cmd = p.queue[0]
-		p.queue[0] = nil
-		p.queue = p.queue[1:]
-		cmd.delivered = true
-	}
-	c.mu.Unlock()
-	if !s.companionRequestCurrent(w, r, current) {
+	// Keep the active poll and queue head reserved through the response write.
+	defer func() {
+		c.mu.Lock()
+		p.pollWake = nil
+		p.lastPoll = c.now()
+		c.mu.Unlock()
+	}()
+	if !s.companionRequestCurrent(w, r, s.acceptanceCurrent(r)) {
 		return
 	}
-	out := companionPollContainer{}
-	if cmd != nil {
-		out.Size = 1
-		out.Command = []companionCommandElement{{Attrs: cmd.attrs}}
+	c.mu.Lock()
+	var cmd *companionCommand
+	if c.live(key) == p && len(p.queue) != 0 {
+		cmd = p.queue[0]
 	}
-	s.write(w, r, &out)
+	c.mu.Unlock()
+	out := companionPollContainer{}
+	if cmd == nil {
+		s.write(w, r, &out)
+		return
+	}
+
+	out.Size = 1
+	out.Command = []companionCommandElement{{Attrs: cmd.attrs}}
+	writer := &companionPollWriter{ResponseWriter: w, start: func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		cmd.writing = r.Context().Err() == nil && !s.Closed() &&
+			c.live(key) == p && len(p.queue) != 0 && p.queue[0] == cmd
+		return cmd.writing
+	}}
+	s.write(writer, r, &out)
+	c.mu.Lock()
+	cmd.writing = false
+	// A positive byte count or an early reply means retrying could run the
+	// command twice. With zero progress, leave the head in place if pending.
+	if writer.wrote || cmd.answered {
+		p.dropLocked(cmd)
+		cmd.delivered = true
+		if cmd.reply == nil {
+			cmd.replyBy = c.now().Add(companionSubscribeReplyTTL)
+		}
+	}
+	c.mu.Unlock()
+}
+
+type companionPollWriter struct {
+	http.ResponseWriter
+	start func() bool
+	ok    bool
+	wrote bool
+}
+
+func (w *companionPollWriter) WriteHeader(status int) {
+	w.ok = status == http.StatusOK
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *companionPollWriter) Write(body []byte) (int, error) {
+	if w.ok && w.start != nil {
+		start := w.start
+		w.start = nil
+		if !start() {
+			return 0, io.ErrClosedPipe
+		}
+	}
+	n, err := w.ResponseWriter.Write(body)
+	w.wrote = w.wrote || (w.ok && n > 0)
+	return n, err
 }
 
 func (s *Server) companionRequestCurrent(w http.ResponseWriter, r *http.Request, accepted bool) bool {
@@ -415,6 +497,10 @@ func (s *Server) handleCompanionReport(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	reply := companionReply{body: body, contentType: ct}
+	if timeline && !reply.validTimeline() {
+		writeHTTPError(w, http.StatusBadRequest)
+		return
+	}
 	c := s.companion
 	token := sha256.Sum256([]byte(pr.Token))
 	c.mu.Lock()
@@ -426,15 +512,12 @@ func (s *Server) handleCompanionReport(w http.ResponseWriter, r *http.Request, i
 		close(p.timeWake)
 		p.timeWake = make(chan struct{})
 	} else if ok {
-		cmd := p.waiting[id]
-		if p.subscription != nil && p.subscription.id == id {
-			cmd = p.subscription
-		}
-		ok = cmd != nil && cmd.delivered && !cmd.answered
+		cmd := p.pending[id]
+		ok = cmd != nil && (cmd.writing || cmd.delivered) && !cmd.answered
 		if ok {
 			cmd.answered = true
 			if cmd.reply == nil {
-				p.subscription = nil
+				delete(p.pending, id)
 			} else {
 				cmd.reply <- reply
 			}
@@ -465,16 +548,17 @@ func (s *Server) relayCompanionCommand(w http.ResponseWriter, r *http.Request, k
 		writeHTTPError(w, http.StatusServiceUnavailable)
 		return
 	}
-	defer func() {
+	finish := func() {
 		c.mu.Lock()
-		delete(p.waiting, cmd.id)
+		delete(p.pending, cmd.id)
 		p.dropLocked(cmd)
 		c.mu.Unlock()
-	}()
+	}
 	timer := time.NewTimer(c.commandWait)
 	defer timer.Stop()
 	select {
 	case reply, ok := <-cmd.reply:
+		finish()
 		if !ok {
 			writeHTTPError(w, http.StatusNotFound)
 			return
@@ -483,14 +567,66 @@ func (s *Server) relayCompanionCommand(w http.ResponseWriter, r *http.Request, k
 			reply.write(w)
 		}
 	case <-timer.C:
+		finish()
 		if s.companionRequestCurrent(w, r, s.acceptanceCurrent(r)) {
 			writeHTTPError(w, http.StatusGatewayTimeout)
 		}
 	case <-r.Context().Done():
+		finish()
 	case <-c.stopping:
+		finish()
 		writeHTTPError(w, http.StatusServiceUnavailable)
 	case <-s.ctx.Done():
+		finish()
 		writeHTTPError(w, http.StatusServiceUnavailable)
+	}
+}
+
+// Validate timeline documents without re-encoding the player's report.
+func (reply companionReply) validTimeline() bool {
+	if reply.contentType == "application/json" {
+		var doc struct {
+			MediaContainer struct {
+				Timeline []map[string]json.RawMessage
+			}
+		}
+		if json.Unmarshal(reply.body, &doc) != nil {
+			return false
+		}
+		for _, row := range doc.MediaContainer.Timeline {
+			if row != nil {
+				return true
+			}
+		}
+		return false
+	}
+
+	d := xml.NewDecoder(bytes.NewReader(reply.body))
+	depth := 0
+	root, timeline := false, false
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return err == io.EOF && root && timeline && depth == 0
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
+			if depth == 0 {
+				if root || t.Name.Local != "MediaContainer" {
+					return false
+				}
+				root = true
+			} else if depth == 1 && t.Name.Local == "Timeline" {
+				timeline = true
+			}
+			depth++
+		case xml.EndElement:
+			depth--
+		case xml.CharData:
+			if depth == 0 && len(bytes.TrimSpace(t)) != 0 {
+				return false
+			}
+		}
 	}
 }
 
@@ -503,7 +639,20 @@ func (reply companionReply) write(w http.ResponseWriter) {
 
 // enqueueLocked numbers a command, queues it and wakes the held poll.
 func (c *companionRelay) enqueueLocked(p *companionPlayer, path string, q url.Values, wait bool) (*companionCommand, bool) {
-	if len(p.queue) >= companionMaxQueued || (wait && len(p.waiting) >= companionMaxQueued) {
+	if len(p.queue) >= companionMaxQueued {
+		return nil, false
+	}
+	limit := companionMaxSubscriptions
+	if wait {
+		limit = companionMaxQueued
+	}
+	count := 0
+	for _, cmd := range p.pending {
+		if (cmd.reply != nil) == wait {
+			count++
+		}
+	}
+	if count >= limit {
 		return nil, false
 	}
 	c.nextID++
@@ -528,8 +677,8 @@ func (c *companionRelay) enqueueLocked(p *companionPlayer, path string, q url.Va
 	}
 	if wait {
 		cmd.reply = make(chan companionReply, 1)
-		p.waiting[cmd.id] = cmd
 	}
+	p.pending[cmd.id] = cmd
 	p.queue = append(p.queue, cmd)
 	select {
 	case p.pollWake <- struct{}{}:
@@ -571,6 +720,17 @@ func upperFirst(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
+func (c *companionRelay) renewTimelineLocked(p *companionPlayer, now time.Time) {
+	for _, cmd := range p.queue {
+		if cmd.reply == nil {
+			return
+		}
+	}
+	if _, ok := c.enqueueLocked(p, "/player/timeline/subscribe", url.Values{"protocol": {"http"}}, false); ok {
+		p.subscribe = now
+	}
+}
+
 // handleCompanionTimelinePoll answers a controller from the player's last
 // report. wait=1 holds for a newer report. A player that has not reported
 // recently is asked to (timeline/subscribe), as a controller cannot reach it
@@ -592,12 +752,8 @@ func (s *Server) handleCompanionTimelinePoll(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	now := c.now()
-	if now.Sub(p.timeAt) > companionTimelineFresh && now.Sub(p.subscribe) > companionTimelineFresh &&
-		(p.subscription == nil || p.subscription.delivered) {
-		if cmd, ok := c.enqueueLocked(p, "/player/timeline/subscribe", url.Values{"protocol": {"http"}}, false); ok {
-			p.subscribe = now
-			p.subscription = cmd
-		}
+	if now.Sub(p.timeAt) > companionTimelineFresh && now.Sub(p.subscribe) > companionTimelineFresh {
+		c.renewTimelineLocked(p, now)
 	}
 	wake := p.timeWake
 	if wait {
@@ -625,10 +781,15 @@ func (s *Server) handleCompanionTimelinePoll(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	c.mu.Lock()
-	reply, live := p.timeline, c.players[key] == p
+	live := c.live(key) == p
+	reply, expired := p.timeline, !p.timeAt.IsZero() && c.now().Sub(p.timeAt) >= companionTimelineGrace
 	c.mu.Unlock()
 	if !live {
 		writeHTTPError(w, http.StatusNotFound)
+		return
+	}
+	if expired {
+		writeHTTPError(w, http.StatusServiceUnavailable)
 		return
 	}
 	// Plex Web checks the receiver identity before applying a timeline.
@@ -719,6 +880,18 @@ func companionStoppedTimeline(commandID string) *companionTimelineContainer {
 	return &companionTimelineContainer{CommandID: commandID, Location: "navigation", Timeline: []companionTimelineState{
 		{Type: "video", State: "stopped"}, {Type: "music", State: "stopped"}, {Type: "photo", State: "stopped"},
 	}}
+}
+
+func companionDescriptorPresent(r *http.Request, q url.Values, name string) bool {
+	if _, ok := r.Header[http.CanonicalHeaderKey(name)]; ok {
+		return true
+	}
+	for key := range q {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func companionName(pr *Request) string {

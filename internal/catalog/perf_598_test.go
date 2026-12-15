@@ -13,15 +13,15 @@ import (
 func explainPlanLines(t *testing.T, ctx context.Context, c *Catalog, query string, args ...any) string {
 	t.Helper()
 	if store.DialectOf(c.db) == store.Postgres {
-		conn, err := c.db.Conn(ctx)
+		tx, err := c.db.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer conn.Close()
-		if _, err := conn.ExecContext(ctx, `SET enable_seqscan = off`); err != nil {
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
 			t.Fatal(err)
 		}
-		rows, err := conn.QueryContext(ctx, "EXPLAIN "+query, args...)
+		rows, err := tx.QueryContext(ctx, "EXPLAIN "+query, args...)
 		if err != nil {
 			t.Fatalf("EXPLAIN failed: %v\nSQL: %s", err, query)
 		}
@@ -63,17 +63,28 @@ func assertEpisodeReleasePlan(t *testing.T, isPostgres bool, plan string, ordere
 	t.Helper()
 	if isPostgres {
 		if ordered {
-			if !strings.Contains(plan, "catalog_titles_episode_release") {
-				t.Fatalf("expected PostgreSQL ordered plan to use catalog_titles_episode_release, got:\n%s", plan)
+			// The partial episode index and the type-leading shelf index
+			// both support an ordered seek on the episode release date.
+			episodeSeek := false
+			lines := strings.Split(plan, "\n")
+			for i, line := range lines[:len(lines)-1] {
+				if strings.Contains(line, "Scan using ") && strings.Contains(line, " on catalog_titles e ") &&
+					strings.Contains(lines[i+1], "Index Cond:") && strings.Contains(lines[i+1], "released_ts") {
+					episodeSeek = true
+				}
+			}
+			if !episodeSeek || strings.Contains(plan, "Sort Key: e.released_ts") {
+				t.Fatalf("expected PostgreSQL ordered episode release seek, got:\n%s", plan)
 			}
 		} else if !(strings.Contains(plan, "catalog_titles_episode_release") || strings.Contains(plan, "catalog_titles_episode_recent")) {
 			t.Fatalf("expected PostgreSQL count plan to use a partial episode release index, got:\n%s", plan)
 		}
-	} else if !(strings.Contains(plan, "catalog_titles_episode_release") || strings.Contains(plan, "catalog_titles_episode_recent") || strings.Contains(plan, "catalog_plex_shelf_order")) {
+	} else if !(strings.Contains(plan, "catalog_titles_episode_release") || strings.Contains(plan, "catalog_titles_episode_recent") || strings.Contains(plan, "catalog_plex_shelf_order") || strings.Contains(plan, "catalog_titles_episode_date_desc (released_ts<")) {
 		t.Fatalf("expected SQLite plan to use an episode release index, got:\n%s", plan)
 	}
-	if strings.Contains(plan, "Seq Scan on catalog_titles") || strings.Contains(plan, "Hash Join") || strings.Contains(plan, "USE TEMP B-TREE") {
-		t.Fatalf("unexpected Seq Scan, Hash Join, or temp sort on catalog_titles:\n%s", plan)
+	if strings.Contains(plan, "Seq Scan on catalog_titles") || strings.Contains(plan, "Hash Join") ||
+		strings.Contains(plan, "hashed SubPlan") || strings.Contains(plan, "USE TEMP B-TREE") {
+		t.Fatalf("unexpected catalogue scan, hash, or temp sort:\n%s", plan)
 	}
 	if isPostgres {
 		if !(strings.Contains(plan, "catalog_titles_pkey") || strings.Contains(plan, "catalog_titles_type_key_page")) {

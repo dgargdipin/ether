@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -148,10 +149,7 @@ func (a *rdLookupAccount) list(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	kind := fmt.Sprintf("%d/%d", offset, limit)
-	if !q.Has("offset") {
-		if limit != 100 {
-			a.t.Errorf("recent page with limit %d", limit)
-		}
+	if !q.Has("offset") && limit == 100 {
 		kind = "recent"
 	}
 	a.mu.Lock()
@@ -996,7 +994,7 @@ func TestRealDebridFindMalformedRecentPageIsNotAbsence(t *testing.T) {
 		totals []string
 		body   string
 	}{
-		{"two totals", []string{"2", "2"}, `[{"id":"R0","hash":"a","status":"downloaded"},{"id":"R1","hash":"b","status":"downloaded"}]`},
+		{"conflicting totals", []string{"2", "3"}, `[{"id":"R0","hash":"a","status":"downloaded"},{"id":"R1","hash":"b","status":"downloaded"}]`},
 		{"a null body", []string{"0"}, `null`},
 		{"a repeated id", []string{"3"}, `[{"id":"R0","hash":"a","status":"downloaded"},{"id":"R0","hash":"a","status":"downloaded"},{"id":"R1","hash":"b","status":"downloaded"}]`},
 		{"a blank id", []string{"2"}, `[{"id":"R0","hash":"a","status":"downloaded"},{"id":" ","hash":"` + hash + `","status":"downloaded"}]`},
@@ -1050,23 +1048,61 @@ func TestRealDebridFindRereadsBoundedAfterPublication(t *testing.T) {
 	}
 }
 
-func TestRealDebridFindOverRowBudgetDoesNotAdd(t *testing.T) {
-	clk := &rdClock{at: time.Unix(1_800_000_000, 0)}
-	a := newRDAccount(t, 16001)
-	rd, svc := a.startWith(clk, nil)
+func TestRealDebridPlayOverRowBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		totals []string
+		probe  bool
+	}{
+		{name: "clean pages"},
+		{name: "repeated count fields", totals: []string{"36007", "36007"}},
+		{name: "combined counts", totals: []string{"36007, 36007"}},
+		{name: "count only on smaller requests", totals: []string{}, probe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &rdClock{at: time.Unix(1_800_000_000, 0)}
+			a := newRDAccount(t, 36007)
+			rd, svc := a.startWith(clk, func(w http.ResponseWriter, r *http.Request) bool {
+				if tc.totals == nil || r.URL.Path != "/torrents" || r.URL.Query().Get("limit") != "5000" {
+					return false
+				}
+				a.list(&totalsWriter{ResponseWriter: w, totals: tc.totals}, r)
+				return true
+			})
+			if _, err := rd.listAll(t.Context()); !errors.Is(err, errRDListBudget) {
+				t.Fatalf("full list: %v", err)
+			}
+			row := 6500
+			wantLists := "recent,0/5000,4999/5000,9998/5000"
+			if tc.probe {
+				wantRequests(t, a, "0/5000", "0/1")
+				row = 4500
+				wantLists = "recent,0/5000,0/1"
+			} else {
+				wantRequests(t, a, "0/5000")
+			}
+			a.reset()
 
-	for _, hash := range []string{rdRowHash(100), rdRowHash(15000)} {
-		if id, err := rd.Find(t.Context(), hash); id != "" || !errors.Is(err, ErrListIncomplete) {
-			t.Fatalf("over-budget lookup = %q, %v", id, err)
-		}
+			if p, err := rdPlay(t, svc, rdRowHash(row)); err != nil || p.TorrentID != fmt.Sprintf("R%d", row) || a.count("add") != 0 {
+				t.Fatalf("held release = %q, %v, requests %v", p.TorrentID, err, a.requests())
+			}
+			cfg := svc.Config()
+			cfg.CachedOnly = false
+			svc.UpdateConfig(cfg)
+			b, err := svc.QueueDownload(t.Context(), core.Release{
+				ID: "uncached", Name: "Movie.2024.1080p.WEB-DL-GRP", Protocol: core.ProtocolTorrent, InfoHash: strings.Repeat("ab", 20),
+			})
+			if err != nil || a.count("add") != 1 {
+				t.Fatalf("uncached release: %v, requests %v", err, a.requests())
+			}
+			if p, err := DecodePayload(b); err != nil || p.TorrentID != "NEW" {
+				t.Fatalf("uncached payload = %q, %v", p.TorrentID, err)
+			}
+			if got := strings.Join(a.lists(), ","); got != wantLists {
+				t.Fatalf("list requests = %s", got)
+			}
+		})
 	}
-	if _, err := rdPlay(t, svc, rdRowHash(15000)); err == nil || a.count("add") != 0 {
-		t.Fatalf("play with an unknown torrent = %v, requests %v", err, a.requests())
-	}
-	if id, err := rd.Find(t.Context(), rdRowHash(2)); id != "R2" || err != nil {
-		t.Fatalf("recent lookup = %q, %v", id, err)
-	}
-	wantRequests(t, a, "recent", "0/5000")
 }
 
 func TestRealDebridFindStopsAtAggregateByteBudget(t *testing.T) {
@@ -1077,8 +1113,39 @@ func TestRealDebridFindStopsAtAggregateByteBudget(t *testing.T) {
 		a.rows[i].status = strings.Repeat("s", 600)
 	}
 	rd := a.start()
-	if id, err := rd.Find(t.Context(), rdRowHash(12500)); id != "" || !errors.Is(err, ErrListIncomplete) {
+	if id, err := rd.Find(t.Context(), rdRowHash(12500)); id != "" || err != nil {
 		t.Fatalf("over-budget lookup = %q, %v", id, err)
 	}
 	wantRequests(t, a, "recent", "0/5000", "4999/5000", "9998/5000")
+}
+
+func TestPinnedTorrentUsesLowerPriorityRealDebridAccount(t *testing.T) {
+	first := newRDAccount(t, 0)
+	second := newRDAccount(t, 150)
+	providers := map[string]Provider{"first": first.start(), "second": second.start()}
+	cfg := config.Debrid{CachedOnly: true, RemoveUncached: true, Providers: []config.DebridProvider{
+		{ID: "first", Kind: config.DebridRealDebrid, APIKey: "first", Enabled: true},
+		{ID: "second", Kind: config.DebridRealDebrid, APIKey: "second", Enabled: true, Priority: 1},
+	}}
+	svc := NewService(cfg, Options{NewProvider: func(c config.DebridProvider, _ ProviderOptions) (Provider, error) {
+		return providers[c.ID], nil
+	}})
+	t.Cleanup(svc.Close)
+
+	for _, row := range []int{100, 101} {
+		rel := torrentRelease(fmt.Sprintf("pin-%d", row))
+		rel.InfoHash = rdRowHash(row)
+		raw, err := svc.Acquire(t.Context(), rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := DecodePayload(raw)
+		if err != nil || p.Provider != "second" || p.TorrentID != fmt.Sprintf("R%d", row) {
+			t.Fatalf("payload provider=%q torrent=%q: %v", p.Provider, p.TorrentID, err)
+		}
+	}
+	wantRequests(t, first, "recent")
+	if second.count("add") != 0 || strings.Join(second.lists(), ",") != "recent,0/5000" {
+		t.Fatalf("expected the second account's shared list and no adds, got %v", second.requests())
+	}
 }

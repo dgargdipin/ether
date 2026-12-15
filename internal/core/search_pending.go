@@ -7,6 +7,7 @@ import (
 
 type searchPendingKey struct{}
 type searchLocalOnlyKey struct{}
+type scopedSearchKey struct{}
 type coldSearchKey struct{}
 
 // WithColdSearch lets the catalogue briefly check for missing search results
@@ -29,6 +30,16 @@ func WithSearchLocalOnly(ctx context.Context) context.Context {
 func SearchLocalOnly(ctx context.Context) bool {
 	localOnly, _ := ctx.Value(searchLocalOnlyKey{}).(bool)
 	return localOnly
+}
+
+// WithScopedSearch includes the literal substring matches of a library's search.
+func WithScopedSearch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scopedSearchKey{}, true)
+}
+
+func ScopedSearch(ctx context.Context) bool {
+	scoped, _ := ctx.Value(scopedSearchKey{}).(bool)
+	return scoped
 }
 
 // SearchPending collects, for one search request, whether a source answered

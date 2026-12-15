@@ -98,6 +98,9 @@ func ClaimAlternateTVDBLookup(ctx context.Context) bool {
 // releases that already pass every other identity gate (title/alias, year,
 // episode/air-date). Unrelated shows never trigger lookups.
 func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title, sreq core.SearchRequest, catalogLang string, results []core.Release) {
+	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
+		return
+	}
 	if s.verifyTitleIDs == nil || t == nil || sreq.IDs == (core.IDs{}) {
 		return
 	}
@@ -183,6 +186,9 @@ func (s *Service) storeTitleIDVerdict(key titleIDCacheKey, verdict TitleIDVerdic
 // verification has already confirmed the mapping (or proved a TV episode was
 // mis-tagged with a movie-only ID while strongly matching on title + episode).
 func (s *Service) applyVerifiedTitleIDs(rel core.Release, t *core.Title, sreq core.SearchRequest) core.Release {
+	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
+		return rel
+	}
 	if s.verifyTitleIDs == nil || sreq.IDs == (core.IDs{}) {
 		return rel
 	}

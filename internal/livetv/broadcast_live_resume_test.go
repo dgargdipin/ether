@@ -118,7 +118,7 @@ func TestBroadcastStaleLivePlaylistDoesNotReplay(t *testing.T) {
 		if attempt > 1 {
 			d = frameNotifyingDecoder{Decoder: d, onFrame: noteStaleFrame}
 		}
-		return &providerBroadcastDecoder{Decoder: d, planner: watermark, sourceID: "provider", ready: func() {}}, nil, nil
+		return &providerBroadcastDecoder{decoder: d, planner: watermark, sourceID: "provider", ready: func() {}}, nil, nil
 	}}
 	b, e := newBroadcast(ctx, runner, broadcastFakePlanner{plan: plan, screenPlan: s.signalPlan(Channel{ID: "live", Screens: &ChannelScreens{NoSignal: "static"}}, "reconnecting", "", format)}, format)
 	if e != nil {

@@ -17,7 +17,10 @@ func TestRunSoakInjectsFaults(t *testing.T) {
 	var mu sync.Mutex
 	var faults []string
 	var ffmpeg atomic.Int32
-	ftyp := append([]byte{0, 0, 0, 0x18}, []byte("ftyp")...)
+	media := make([]byte, 3*188)
+	for offset := 0; offset < len(media); offset += 188 {
+		copy(media[offset:], []byte{0x47, 0x41, 0x00, 0x10, 0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80})
+	}
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/__scorecard/telemetry":
@@ -33,7 +36,7 @@ func TestRunSoakInjectsFaults(t *testing.T) {
 				signaled = 1
 				ffmpeg.Store(0)
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "signaled": signaled})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "signaled": signaled, "at": time.Now()})
 		case r.URL.Path == "/library/sections":
 			_, _ = w.Write([]byte(`{"MediaContainer":{"Directory":[{"key":"1","type":"movie"}]}}`))
 		case strings.Contains(r.URL.Path, "/all"):
@@ -42,12 +45,12 @@ func TestRunSoakInjectsFaults(t *testing.T) {
 			_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"key":"/library/parts/1/file.mov"}]}]}]}}`))
 		case strings.Contains(r.URL.Path, "/library/parts/"):
 			w.WriteHeader(http.StatusPartialContent)
-			_, _ = w.Write(ftyp)
+			_, _ = w.Write(media)
 		case strings.Contains(r.URL.Path, "start.m3u8"):
 			ffmpeg.Store(1)
 			_, _ = w.Write([]byte("#EXTM3U\nseg.ts\n"))
 		case strings.HasSuffix(r.URL.Path, "seg.ts"):
-			_, _ = w.Write([]byte{0x47, 0x00})
+			_, _ = w.Write(media)
 		case r.URL.Path == "/Users/AuthenticateByName":
 			_, _ = w.Write([]byte(`{"AccessToken":"tok","User":{"Id":"user"}}`))
 		case strings.Contains(r.URL.Path, "/Items") && r.Method == http.MethodGet && !strings.Contains(r.URL.Path, "PlaybackInfo"):
@@ -67,7 +70,7 @@ func TestRunSoakInjectsFaults(t *testing.T) {
 			_, _ = w.Write([]byte("#EXTM3U\n/video/seg.ts\n"))
 		case strings.Contains(r.URL.Path, "/Videos/"):
 			w.WriteHeader(http.StatusPartialContent)
-			_, _ = w.Write(ftyp)
+			_, _ = w.Write(media)
 		default:
 			w.WriteHeader(http.StatusOK)
 		}

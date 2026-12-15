@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/kit"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
@@ -28,6 +29,12 @@ import (
 
 // ErrProjectNotFound is returned when a Studio project ID does not exist.
 var ErrProjectNotFound = errors.New("studio: project not found")
+
+var (
+	errDraftIDInUse   = errors.New(extend.T("Another draft already uses this plugin ID.").Source)
+	errDraftSettings  = errors.New(extend.T("These settings could not be saved.").Source)
+	errAmbiguousDraft = errors.New(extend.T("More than one draft uses this plugin ID. Open the draft from the Studio list.").Source)
+)
 
 // Deps are the explicit dependencies for the Studio service.
 type Deps struct {
@@ -230,7 +237,7 @@ func (s *Studio) freshPluginID(ctx context.Context, name string, tpl Template) s
 	base := "community." + slug
 	taken := func(id string) bool {
 		s.mu.Lock()
-		_, used := s.lookupLocked(id)
+		used := s.projects[id] != nil || len(s.projectIDs[id]) != 0
 		s.mu.Unlock()
 		if used {
 			return true
@@ -259,48 +266,57 @@ func (s *Studio) CreateProject(ctx context.Context, opts CreateProjectOptions) (
 	if !ok {
 		return nil, fmt.Errorf("studio: unknown template %q", tplID)
 	}
-	if strings.TrimSpace(opts.PluginID) == "" {
-		// Each draft is its own plugin: a second draft from the same template
-		// must never update or replace the first one once installed.
-		opts.PluginID = s.freshPluginID(ctx, opts.Name, tpl)
+	autoID := strings.TrimSpace(opts.PluginID) == ""
+	for {
+		if autoID {
+			opts.PluginID = s.freshPluginID(ctx, opts.Name, tpl)
+		}
+		pluginID, name, files := applyProjectOptions(tpl, opts)
+		comp := s.CompileFiles(files, "")
+		draft, err := s.createDraft(ctx, &Project{
+			Template: tpl.ID, Name: name, PluginID: pluginID,
+			Slot: strings.TrimSpace(opts.Slot), Files: files, Diagnostics: comp.Diagnostics,
+			DefaultPage: tpl.DefaultPage, DefaultPath: tpl.DefaultRoute,
+		})
+		if !autoID || !errors.Is(err, errDraftIDInUse) {
+			return draft, err
+		}
 	}
-	pluginID, name, files := applyProjectOptions(tpl, opts)
-	comp := s.CompileFiles(files, "")
+}
 
+// createDraft allocates and publishes a compiled draft under the same lock.
+// An import may reuse the draft created by a concurrent import.
+func (s *Studio) createDraft(ctx context.Context, p *Project) (*Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.seq++
-	projID := pluginID
-	for s.projects[projID] != nil {
+	if p.Installed {
+		existing, err := s.draftForPluginLocked(p.PluginID)
+		if existing != nil || err != nil {
+			if err != nil {
+				return nil, err
+			}
+			return cloneProject(existing), nil
+		}
+	}
+	p.ID = p.PluginID
+	for s.projects[p.ID] != nil || (p.ID != p.PluginID && len(s.projectIDs[p.ID]) != 0) {
 		s.seq++
-		projID = fmt.Sprintf("%s-%d", pluginID, s.seq)
+		p.ID = fmt.Sprintf("%s-%d", p.PluginID, s.seq)
 	}
-	now := s.now()
-	p := &Project{
-		ID:          projID,
-		Template:    tpl.ID,
-		Name:        name,
-		PluginID:    pluginID,
-		Slot:        strings.TrimSpace(opts.Slot),
-		Files:       files,
-		Shadow:      true,
-		Settings:    map[string]any{},
-		Diagnostics: comp.Diagnostics,
-		DefaultPage: tpl.DefaultPage,
-		DefaultPath: tpl.DefaultRoute,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-		kv:          map[string][]byte{},
-		calls:       []plugins.CallRecord{},
-		logs:        []string{},
-		journal:     []plugins.JournalEntry{},
-		collections: map[string]json.RawMessage{},
-		watchState:  map[string]bool{},
+	p.Shadow = true
+	p.Settings = map[string]any{}
+	p.kv = map[string][]byte{}
+	p.collections = map[string]json.RawMessage{}
+	p.watchState = map[string]bool{}
+	p.calls = []plugins.CallRecord{}
+	p.logs = []string{}
+	p.journal = []plugins.JournalEntry{}
+	if man, err := plugins.ParseManifest([]byte(p.Files["manifest.json"])); err == nil {
+		p.updatePageDefaults(man)
 	}
-	if err := s.persistLocked(ctx, p); err != nil {
+	if err := s.commitDraftLocked(ctx, p); err != nil {
 		return nil, err
 	}
-	s.setProjectLocked(p)
 	return cloneProject(p), nil
 }
 
@@ -339,14 +355,73 @@ func (s *Studio) ListProjects(_ context.Context) []ProjectSummary {
 }
 
 func (s *Studio) lookupLocked(id string) (*Project, bool) {
+	p, err := s.resolveProjectLocked(id)
+	return p, err == nil
+}
+
+func (s *Studio) resolveProjectLocked(id string) (*Project, error) {
 	id = strings.TrimPrefix(id, "studio:")
-	if p, ok := s.projects[id]; ok {
-		return p, true
+	if p := s.projects[id]; p != nil {
+		return p, nil
 	}
-	if ids := s.projectIDs[id]; len(ids) > 0 {
-		return s.projects[ids[0]], true
+	p, err := s.draftForPluginLocked(id)
+	if p == nil && err == nil {
+		return nil, ErrProjectNotFound
 	}
-	return nil, false
+	return p, err
+}
+
+func (s *Studio) draftForPluginLocked(pluginID string) (*Project, error) {
+	ids := s.projectIDs[pluginID]
+	switch len(ids) {
+	case 0:
+		return nil, nil
+	case 1:
+		return s.projects[ids[0]], nil
+	default:
+		return nil, errAmbiguousDraft
+	}
+}
+
+func (s *Studio) commitDraftLocked(ctx context.Context, p *Project) error {
+	previous := s.projects[p.ID]
+	if previous == nil || previous.PluginID != p.PluginID {
+		if len(s.projectIDs[p.PluginID]) != 0 {
+			return errDraftIDInUse
+		}
+	}
+	p.UpdatedAt = s.now()
+	if previous == nil {
+		p.CreatedAt = p.UpdatedAt
+	} else if !p.UpdatedAt.After(previous.UpdatedAt) {
+		p.UpdatedAt = previous.UpdatedAt.Add(time.Nanosecond)
+	}
+	if err := s.persistLocked(ctx, p); err != nil {
+		return err
+	}
+	s.setProjectLocked(p)
+	return nil
+}
+
+// updatePageDefaults pairs the default page with its current route. A starter
+// may also have a separate Run route, such as the list starter's catalog.
+func (p *Project) updatePageDefaults(man plugins.Manifest) {
+	keepStarterRoute := false
+	if p.DefaultPath != "" && !strings.HasPrefix(p.DefaultPath, "/ether/view/") {
+		tpl, ok := LookupTemplate(p.Template)
+		keepStarterRoute = ok && tpl.DefaultRoute == p.DefaultPath
+	}
+	p.DefaultPage = ""
+	if !keepStarterRoute {
+		p.DefaultPath = ""
+	}
+	if man.Ether != nil && len(man.Ether.Contributes.Pages) > 0 {
+		page := man.Ether.Contributes.Pages[0]
+		p.DefaultPage = page.Key
+		if !keepStarterRoute {
+			p.DefaultPath = page.Route
+		}
+	}
 }
 
 func (s *Studio) setProjectLocked(p *Project) {
@@ -379,9 +454,9 @@ func (s *Studio) removeProjectIDLocked(p *Project) {
 func (s *Studio) GetProject(_ context.Context, id string) (*Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.lookupLocked(id)
-	if !ok {
-		return nil, ErrProjectNotFound
+	p, err := s.resolveProjectLocked(id)
+	if err != nil {
+		return nil, err
 	}
 	return cloneProject(p), nil
 }
@@ -402,10 +477,10 @@ func (s *Studio) saveFilesVersion(ctx context.Context, id string, files map[stri
 }
 func (s *Studio) saveFiles(ctx context.Context, id string, files map[string]string, shadow *bool, settings map[string]any, version string) (*Project, CompileResult, error) {
 	s.mu.Lock()
-	p, ok := s.lookupLocked(id)
-	if !ok {
+	p, err := s.resolveProjectLocked(id)
+	if err != nil {
 		s.mu.Unlock()
-		return nil, CompileResult{}, ErrProjectNotFound
+		return nil, CompileResult{}, err
 	}
 	if version != "" && p.UpdatedAt.Format(time.RFC3339Nano) != version {
 		s.mu.Unlock()
@@ -426,7 +501,9 @@ func (s *Studio) saveFiles(ctx context.Context, id string, files map[string]stri
 	p.Files = merged
 	if manRaw, hasMan := merged["manifest.json"]; hasMan {
 		if man, err := plugins.ParseManifest([]byte(manRaw)); err == nil {
-			if man.ID != "" {
+			p.updatePageDefaults(man)
+			if man.ID != "" && man.ID != p.PluginID {
+				p.Installed = false
 				p.PluginID = man.ID
 			}
 			if man.Name != "" {
@@ -438,16 +515,26 @@ func (s *Studio) saveFiles(ctx context.Context, id string, files map[string]stri
 		p.Shadow = *shadow
 	}
 	if settings != nil {
-		p.Settings = settings
+		// Put caller-owned maps, slices and custom JSON values into the
+		// same JSON representation that saved drafts use.
+		raw, err := json.Marshal(settings)
+		if err == nil {
+			decoder := json.NewDecoder(bytes.NewReader(raw))
+			decoder.UseNumber()
+			p.Settings = nil
+			err = decoder.Decode(&p.Settings)
+		}
+		if err != nil {
+			s.mu.Unlock()
+			return nil, CompileResult{}, errDraftSettings
+		}
 	}
 	comp := s.CompileFiles(p.Files, "")
 	p.Diagnostics = comp.Diagnostics
-	p.UpdatedAt = s.now()
-	if err := s.persistLocked(ctx, p); err != nil {
+	if err := s.commitDraftLocked(ctx, p); err != nil {
 		s.mu.Unlock()
 		return nil, CompileResult{}, err
 	}
-	s.setProjectLocked(p)
 	cloned := cloneProject(p)
 	s.mu.Unlock()
 
@@ -466,10 +553,14 @@ func (s *Studio) saveFiles(ctx context.Context, id string, files map[string]stri
 func (s *Studio) DeleteProject(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.lookupLocked(id)
-	if !ok {
-		return ErrProjectNotFound
+	p, err := s.resolveProjectLocked(id)
+	if err != nil {
+		return err
 	}
+	return s.deleteDraftLocked(ctx, p)
+}
+
+func (s *Studio) deleteDraftLocked(ctx context.Context, p *Project) error {
 	if s.db != nil {
 		if _, err := s.db.ExecContext(ctx, "DELETE FROM plugin_studio_projects WHERE id=?", p.ID); err != nil {
 			return err
@@ -700,7 +791,8 @@ func (s *Studio) RunProject(ctx context.Context, id string, req RunRequest) (Run
 		return RunResponse{}, fmt.Errorf("studio: %s", msg)
 	}
 
-	host := &devHost{s: s, projectID: projID}
+	offline, _ := ctx.Value(offlinePreviewKey{}).(bool)
+	host := &devHost{s: s, projectID: projID, offline: offline}
 	plug, err := s.eng.LoadJS(pluginID, "0.1.0-dev", string(comp.compiledJS), host, wasm.Limits{})
 	if err != nil {
 		return RunResponse{}, err
@@ -746,7 +838,7 @@ func (s *Studio) RunProject(ctx context.Context, id string, req RunRequest) (Run
 				"slow":      out.SlowCandidates,
 			})
 		}
-		return s.recordDevCall(projID, "POST", "hot:rank_key", status, ms, out.Units, facts, bodyBytes, errStr), nil
+		return s.recordDevCall(projID, "POST", "hot:rank_key", status, ms, out.Units, facts, bodyBytes, nil, errStr), nil
 	}
 
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
@@ -782,7 +874,10 @@ func (s *Studio) RunProject(ctx context.Context, id string, req RunRequest) (Run
 		Body:    req.Body,
 	})
 	ms := s.now().Sub(start).Milliseconds()
-	body := unwrapBody(resp.Body)
+	body := unwrapResponseBody(resp.Body)
+	if len(bytes.TrimSpace(body)) == 0 {
+		body = json.RawMessage("{}")
+	}
 	status := resp.Status
 	errStr := ""
 	if callErr != nil {
@@ -793,7 +888,7 @@ func (s *Studio) RunProject(ctx context.Context, id string, req RunRequest) (Run
 	} else if status == 0 {
 		status = http.StatusOK
 	}
-	return s.recordDevCall(projID, method, routePath, status, ms, outcome.Units, req.Body, body, errStr), nil
+	return s.recordDevCall(projID, method, routePath, status, ms, outcome.Units, req.Body, body, resp.Headers, errStr), nil
 }
 
 func (s *Studio) recordDevCall(
@@ -801,13 +896,14 @@ func (s *Studio) recordDevCall(
 	status int,
 	ms, units int64,
 	reqBody, respBody json.RawMessage,
+	headers map[string]string,
 	errStr string,
 ) RunResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.lookupLocked(projID)
 	if !ok {
-		return RunResponse{Status: status, Body: respBody, MS: ms, Units: units}
+		return RunResponse{Status: status, Headers: headers, Body: respBody, MS: ms, Units: units}
 	}
 	p.nextCallID++
 	call := plugins.CallRecord{
@@ -831,6 +927,7 @@ func (s *Studio) recordDevCall(
 	journal := append([]plugins.JournalEntry(nil), p.journal...)
 	return RunResponse{
 		Status:  status,
+		Headers: headers,
 		Body:    respBody,
 		MS:      ms,
 		Units:   units,
@@ -866,6 +963,9 @@ func (s *Studio) PreviewProject(
 			}
 			if route == "" {
 				for _, sl := range man.Ether.Contributes.Slots {
+					if sl.Slot == "title.detail" {
+						continue
+					}
 					if sl.Key == page || sl.Slot == page || strings.ReplaceAll(sl.Slot, ".", "-") == page {
 						route = sl.Route
 						break
@@ -877,9 +977,15 @@ func (s *Studio) PreviewProject(
 			page = man.Ether.Contributes.Pages[0].Key
 			route = man.Ether.Contributes.Pages[0].Route
 		}
-		if route == "" && len(man.Ether.Contributes.Slots) > 0 {
-			page = man.Ether.Contributes.Slots[0].Key
-			route = man.Ether.Contributes.Slots[0].Route
+		if route == "" {
+			for _, sl := range man.Ether.Contributes.Slots {
+				if sl.Slot == "title.detail" || sl.Route == "" {
+					continue
+				}
+				page = sl.Key
+				route = sl.Route
+				break
+			}
 		}
 	}
 	if route == "" {
@@ -955,13 +1061,28 @@ func (s *Studio) InstallProject(ctx context.Context, id string, opts plugins.Ins
 	if s.mgr == nil {
 		return plugins.Record{}, fmt.Errorf("studio: plugin manager is not configured")
 	}
-	preview, err := s.PreviewInstallProject(ctx, id)
+	s.mu.Lock()
+	original, err := s.resolveProjectLocked(id)
+	if err == nil {
+		_, err = s.draftForPluginLocked(original.PluginID)
+	}
+	if err != nil {
+		s.mu.Unlock()
+		return plugins.Record{}, err
+	}
+	p := cloneProject(original)
+	s.mu.Unlock()
+	src, err := s.installSourceFor(ctx, p)
+	if err != nil {
+		return plugins.Record{}, err
+	}
+	preview, err := s.mgr.PreviewInstall(ctx, src)
 	if err != nil {
 		return plugins.Record{}, err
 	}
 	rec, err := s.mgr.Install(ctx, preview, opts)
 	if err == nil {
-		s.markInstalled(ctx, id)
+		s.markInstalled(ctx, original, rec.ID)
 		s.NotifyInstalled(ctx, rec)
 	}
 	return rec, err
@@ -974,47 +1095,53 @@ func (s *Studio) InstallProjectCopy(ctx context.Context, id string, opts plugins
 	if err != nil {
 		return plugins.Record{}, err
 	}
-	copyID := s.freshPluginID(ctx, p.Name+" copy", Template{DefaultPluginID: p.PluginID})
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(p.Files["manifest.json"]), &doc); err != nil {
 		return plugins.Record{}, err
 	}
-	doc["id"] = copyID
 	if name, _ := doc["name"].(string); name != "" {
 		doc["name"] = name + " (copy)"
 	}
-	files := map[string]string{"manifest.json": prettyJSON(doc)}
-	created, err := s.createFromFiles(ctx, p.Name+" (copy)", copyID, p.Template, p.AddonOf, p.Files, files, false)
-	if err != nil {
-		return plugins.Record{}, err
+	for {
+		copyID := s.freshPluginID(ctx, p.Name+" copy", Template{DefaultPluginID: p.PluginID})
+		doc["id"] = copyID
+		files := map[string]string{"manifest.json": prettyJSON(doc)}
+		created, err := s.createFromFiles(ctx, p.Name+" (copy)", copyID, p.Template, p.AddonOf, p.Files, files, false)
+		if errors.Is(err, errDraftIDInUse) {
+			continue
+		}
+		if err != nil {
+			return plugins.Record{}, err
+		}
+		return s.InstallProject(ctx, created.ID, opts)
 	}
-	return s.InstallProject(ctx, created.ID, opts)
 }
 
-func (s *Studio) markInstalled(ctx context.Context, id string) {
+func (s *Studio) markInstalled(ctx context.Context, original *Project, pluginID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if p, ok := s.lookupLocked(id); ok && !p.Installed {
-		p.Installed = true
-		_ = s.persistLocked(ctx, p)
+	// The install used a specific snapshot. A replacement or edit made
+	// while it ran must not be marked as the installed source.
+	p := s.projects[original.ID]
+	if p != original || p.PluginID != pluginID || p.Installed {
+		return
+	}
+	candidate := *p
+	candidate.Installed = true
+	if err := s.commitDraftLocked(ctx, &candidate); err != nil {
+		s.log.Warn("could not save installed draft", "project", p.ID, "err", err)
 	}
 }
 
-// ForgetPlugin drops the drafts of a plugin that was removed, so stale
-// drafts never linger in Studio's list.
+// ForgetPlugin removes the installed plugin's draft when ownership is clear.
 func (s *Studio) ForgetPlugin(ctx context.Context, pluginID string) {
 	s.mu.Lock()
-	var ids []string
-	for id, p := range s.projects {
-		// Draft plugin ids are unique, so every draft with this id is the
-		// removed plugin's own source; none is left behind as stale.
-		if p.PluginID == pluginID {
-			ids = append(ids, id)
+	defer s.mu.Unlock()
+	p, err := s.draftForPluginLocked(pluginID)
+	if err == nil && p != nil && p.Installed {
+		if err := s.deleteDraftLocked(ctx, p); err != nil {
+			s.log.Warn("could not remove installed draft", "project", p.ID, "err", err)
 		}
-	}
-	s.mu.Unlock()
-	for _, id := range ids {
-		_ = s.DeleteProject(ctx, id)
 	}
 }
 
@@ -1028,11 +1155,19 @@ func (s *Studio) NotifyInstalled(ctx context.Context, rec plugins.Record) {
 // installBundlePath is where an installed Studio plugin's compiled bundle lives.
 const installBundlePath = "dist/plugin.js"
 
+// studioSourceEntry is package metadata on ether.runtime. The host uses entry
+// to run the bundle, and Studio uses this field to reopen the original source.
+const studioSourceEntry = "studioSourceEntry"
+
 func (s *Studio) buildInstallSource(ctx context.Context, id string) (plugins.Source, error) {
 	p, err := s.GetProject(ctx, id)
 	if err != nil {
 		return plugins.Source{}, err
 	}
+	return s.installSourceFor(ctx, p)
+}
+
+func (s *Studio) installSourceFor(ctx context.Context, p *Project) (plugins.Source, error) {
 	comp := s.CompileFiles(p.Files, "")
 	if !comp.OK {
 		return plugins.Source{}, fmt.Errorf("studio: fix compile and manifest errors before installing")
@@ -1050,13 +1185,24 @@ func (s *Studio) buildInstallSource(ctx context.Context, id string) (plugins.Sou
 		// Install the bundle Studio already built, under a .js entry. Left at
 		// the .ts path, the host would bundle the bundle again and its
 		// exports would vanish inside the second wrapper.
+		sourceEntry := man.Ether.Runtime.Entry
 		entry := installBundlePath
+		for suffix := 2; ; suffix++ {
+			existing, hasEntry := byteFiles[entry]
+			_, hasMap := byteFiles[entry+".map"]
+			if !hasMap && (!hasEntry || (entry == sourceEntry && bytes.Equal(existing, comp.compiledJS))) {
+				break
+			}
+			entry = fmt.Sprintf("dist/plugin-%d.js", suffix)
+		}
 		byteFiles[entry] = comp.compiledJS
 		if len(comp.sourcemap) > 0 {
 			byteFiles[entry+".map"] = comp.sourcemap
 		}
 		var doc map[string]any
-		if err := json.Unmarshal(manifest, &doc); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(manifest))
+		dec.UseNumber()
+		if err := dec.Decode(&doc); err != nil {
 			return plugins.Source{}, err
 		}
 		ether, _ := doc["ether"].(map[string]any)
@@ -1065,6 +1211,7 @@ func (s *Studio) buildInstallSource(ctx context.Context, id string) (plugins.Sou
 			return plugins.Source{}, fmt.Errorf("studio: manifest runtime is missing")
 		}
 		runtime["entry"] = entry
+		runtime[studioSourceEntry] = sourceEntry
 		if manifest, err = json.Marshal(doc); err != nil {
 			return plugins.Source{}, err
 		}
@@ -1088,16 +1235,19 @@ func (s *Studio) buildInstallSource(ctx context.Context, id string) (plugins.Sou
 }
 
 // SetShadow toggles shadow mode on a Studio project's dev instance.
-func (s *Studio) SetShadow(_ context.Context, id string, shadow bool) (*Project, error) {
+func (s *Studio) SetShadow(ctx context.Context, id string, shadow bool) (*Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.lookupLocked(id)
-	if !ok {
-		return nil, ErrProjectNotFound
+	p, err := s.resolveProjectLocked(id)
+	if err != nil {
+		return nil, err
 	}
-	p.Shadow = shadow
-	p.UpdatedAt = s.now()
-	return cloneProject(p), nil
+	candidate := *p
+	candidate.Shadow = shadow
+	if err := s.commitDraftLocked(ctx, &candidate); err != nil {
+		return nil, err
+	}
+	return cloneProject(&candidate), nil
 }
 
 // Journal returns the dev instance's recorded writes (shadow and live).
@@ -1118,6 +1268,13 @@ func (s *Studio) Journal(_ context.Context, id string, shadowOnly bool) ([]plugi
 	return out, nil
 }
 
+type collectionUpsertInverse struct {
+	ID       string          `json:"id"`
+	Existed  bool            `json:"existed"`
+	Previous json.RawMessage `json:"previous"`
+	Doc      json.RawMessage `json:"doc"`
+}
+
 // Undo reverts all non-undone entries in the dev instance's journal, newest first.
 func (s *Studio) Undo(_ context.Context, id string) (int, error) {
 	s.mu.Lock()
@@ -1135,12 +1292,9 @@ func (s *Studio) Undo(_ context.Context, id string) (int, error) {
 		if !e.Shadow {
 			switch e.Op {
 			case "collections.upsert":
-				var inv struct {
-					ID       string          `json:"id"`
-					Previous json.RawMessage `json:"previous"`
-				}
+				var inv collectionUpsertInverse
 				if json.Unmarshal(e.Inverse, &inv) == nil && inv.ID != "" {
-					if len(inv.Previous) > 0 {
+					if inv.Existed {
 						p.collections[inv.ID] = inv.Previous
 					} else {
 						delete(p.collections, inv.ID)
@@ -1175,12 +1329,21 @@ func (s *Studio) Calls(_ context.Context, id string) ([]plugins.CallRecord, []Va
 }
 
 // devHost implements wasm.Host for a Studio sandboxed dev instance.
+type offlinePreviewKey struct{}
+
 type devHost struct {
+	offline   bool
 	s         *Studio
 	projectID string
 }
 
 func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
+	if h.offline {
+		switch name {
+		case "http.fetch", "http.fetchMany", "addon.get", "ai.complete":
+			return nil, wasm.Forbidden(extend.T("Network access is off in this preview.").Source)
+		}
+	}
 	var args []json.RawMessage
 	if len(raw) > 0 && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &args); err != nil {
@@ -1293,9 +1456,9 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 
 	case "kv.put":
 		key := str(0)
-		val := str(1)
-		if val == "" && len(args) > 1 {
-			val = string(args[1])
+		var val string
+		if len(args) > 1 {
+			val = plugins.DecodeKVValue(args[1])
 		}
 		p.kv[key] = []byte(val)
 		h.s.mu.Unlock()
@@ -1448,14 +1611,15 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 		if colName == "" {
 			colName = colID
 		}
-		prev := p.collections[colID]
+		prev, existed := p.collections[colID]
 		if !p.Shadow && colID != "" {
 			p.collections[colID] = rawDoc
 		}
-		recordJournal("collections.upsert", colName, map[string]any{
-			"id":       colID,
-			"previous": prev,
-			"doc":      rawDoc,
+		recordJournal("collections.upsert", colName, collectionUpsertInverse{
+			ID:       colID,
+			Existed:  existed,
+			Previous: prev,
+			Doc:      rawDoc,
 		})
 		h.s.mu.Unlock()
 		return json.RawMessage("null"), nil
@@ -1480,6 +1644,14 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 		})
 		h.s.mu.Unlock()
 		return json.RawMessage("null"), nil
+
+	case "calendar.active":
+		h.s.mu.Unlock()
+		ok, err := plugins.CalendarActive(raw, time.Now())
+		if err != nil {
+			return nil, &wasm.Fault{Code: "bad_arguments", Message: err.Error()}
+		}
+		return json.Marshal(ok)
 
 	case "notify.owner":
 		text := str(0)
@@ -1632,8 +1804,10 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 		return plugins.AddonResult(resp)
 
 	case "catalog.search":
+		// Agent previews use the sample catalogue, since live lookups can
+		// refresh data through metadata providers.
 		h.s.mu.Unlock()
-		if h.s.mgr != nil {
+		if !h.offline && h.s.mgr != nil {
 			if out, ok, err := h.s.mgr.PreviewCatalogSearch(ctx, str(0), int(num(1)), int(num(2))); ok {
 				if err != nil {
 					return nil, &wasm.Fault{Code: "unavailable", Message: err.Error()}
@@ -1645,7 +1819,7 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 
 	case "catalog.get":
 		h.s.mu.Unlock()
-		if h.s.mgr != nil {
+		if !h.offline && h.s.mgr != nil {
 			if out, ok, err := h.s.mgr.PreviewCatalogGet(ctx, str(0)); ok {
 				if err != nil {
 					return nil, &wasm.Fault{Code: "unavailable", Message: err.Error()}
@@ -1672,23 +1846,6 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 		h.s.mu.Unlock()
 		return json.RawMessage("null"), nil
 	}
-}
-
-func unwrapBody(raw json.RawMessage) json.RawMessage {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
-		return json.RawMessage("{}")
-	}
-	if strings.HasPrefix(trimmed, `"`) {
-		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			sTrim := strings.TrimSpace(s)
-			if strings.HasPrefix(sTrim, "{") || strings.HasPrefix(sTrim, "[") {
-				return json.RawMessage(sTrim)
-			}
-		}
-	}
-	return raw
 }
 
 func resolveStringsInJSON(raw json.RawMessage, files map[string]string, locale string) json.RawMessage {
@@ -1766,9 +1923,32 @@ func cloneMap(in map[string]string) map[string]string {
 func cloneProject(p *Project) *Project {
 	cp := *p
 	cp.Files = cloneMap(p.Files)
+	if p.Settings != nil {
+		cp.Settings = cloneSetting(p.Settings).(map[string]any)
+	}
 	cp.Diagnostics = append([]wasm.Diagnostic(nil), p.Diagnostics...)
 	cp.calls = append([]plugins.CallRecord(nil), p.calls...)
 	cp.logs = append([]string(nil), p.logs...)
 	cp.journal = append([]plugins.JournalEntry(nil), p.journal...)
 	return &cp
+}
+
+// cloneSetting copies the JSON containers used by saved drafts.
+func cloneSetting(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(value))
+		for k, v := range value {
+			out[k] = cloneSetting(v)
+		}
+		return out
+	case []any:
+		out := make([]any, len(value))
+		for i, v := range value {
+			out[i] = cloneSetting(v)
+		}
+		return out
+	default:
+		return value
+	}
 }

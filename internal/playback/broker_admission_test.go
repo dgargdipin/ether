@@ -180,7 +180,10 @@ func TestSurfacePlansDoNotReplaceOtherPreparedSources(t *testing.T) {
 
 func TestPrepareVersionSwitchReusesActiveSource(t *testing.T) {
 	ctx := context.Background()
-	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute), mkv("B", 10000, time.Minute)}, []string{"A", "B"})
+	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute), mkv("B", 10000, time.Minute)}, []string{"A", "B"}, func(h *harness, _ *Options) {
+		h.cfg.Server.DefaultStreamLimit = 1
+		h.cfg.Server.MaxStreams = 1
+	})
 	caps := defaultCaps("version-switch")
 	caps.Protocol = "vela"
 	active, err := h.m.PrepareSurface(ctx, friend, movieKey, caps, "A", true)
@@ -194,6 +197,23 @@ func TestPrepareVersionSwitchReusesActiveSource(t *testing.T) {
 	other, err := h.m.PrepareVersionSwitch(ctx, 0, friend, movieKey, caps, "B", true, active.ID)
 	if err != nil || other.ID == active.ID || other.SourceReleaseID() != "B" {
 		t.Fatalf("different release: %+v, %v", other, err)
+	}
+
+	// A retry may know more about the release after a search refresh.
+	retryCtx := core.WithExactReleaseChoice(ctx, other.Resolution.Release)
+	for range 3 {
+		retry, err := h.m.PrepareVersionSwitch(retryCtx, 0, friend, movieKey, caps, "B", true, active.ID)
+		if err != nil || retry.ID != other.ID || h.m.SessionActive(other.ID) || len(h.m.ActivitySessions()) != 2 {
+			t.Fatalf("retry opened another source or held capacity: %+v, %v", retry, err)
+		}
+	}
+	release, err := h.m.ReserveVersionSwitch(ctx, other.ID, active.ID)
+	if err != nil {
+		t.Fatalf("reserve handover at the stream limit: %v", err)
+	}
+	defer release()
+	if !h.m.MarkSurfaceOpened(other.ID) || !h.m.SessionActive(other.ID) {
+		t.Fatal("admitted switch did not become active")
 	}
 }
 

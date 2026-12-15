@@ -247,8 +247,8 @@ func TestNoSpillAwayFromJoinableFlight(t *testing.T) {
 	if _, spill := f.route(context.Background(), req, nil); spill == nil || spill.cfg.ID != "secondary" {
 		t.Fatalf("expected a spill with nothing in flight, got %v", spill)
 	}
-	fctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	fctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 	key := primary.bodyKeyFor("a@x", nil, core.PriorityReadahead)
 	primary.bodyMu.Lock()
 	primary.bodyFlights[key] = &bodyFlight{key: key, ctx: fctx, cancel: cancel, done: make(chan struct{}), started: true}

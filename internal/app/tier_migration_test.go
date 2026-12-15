@@ -171,6 +171,17 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 		var key core.RatingKey
 		var value any
 		switch {
+		case src.BareID && col == "tmdb":
+			// A bare TMDB ID can keep both the movie and the show.
+			for {
+				key = pickShow()
+				movie := core.MovieKey(key.TMDB())
+				if fate[movie] == gone {
+					fate[movie] = touch
+					break
+				}
+			}
+			value = key.TMDB()
 		case strings.Contains(col, "episode"):
 			key = pickShow()
 			value = int64(core.EpisodeKey(key.TMDB(), 2, 3))

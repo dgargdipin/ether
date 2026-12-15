@@ -111,7 +111,7 @@ func TestTimeMap(t *testing.T) {
 	}
 
 	// With an index: the first half of the bytes covers 20% of the time.
-	idx := TimeMap{Size: 1000, Duration: 100 * time.Second, Points: []IndexPoint{{500, 20 * time.Second}}}
+	idx := TimeMap{Size: 1000, Duration: 100 * time.Second, Points: []IndexPoint{{500, 20 * time.Second, 0}}}
 	if got := idx.TimeAt(250); got != 10*time.Second {
 		t.Fatalf("indexed TimeAt(250) = %v", got)
 	}
@@ -122,7 +122,7 @@ func TestTimeMap(t *testing.T) {
 		t.Fatalf("indexed OffsetAt(60s) = %d", got)
 	}
 	// Bad points are ignored.
-	bad := TimeMap{Size: 1000, Duration: 100 * time.Second, Points: []IndexPoint{{2000, time.Second}, {0, 0}}}
+	bad := TimeMap{Size: 1000, Duration: 100 * time.Second, Points: []IndexPoint{{2000, time.Second, 0}, {0, 0, 0}}}
 	if got := bad.TimeAt(500); got != 50*time.Second {
 		t.Fatalf("bad-index TimeAt = %v", got)
 	}
@@ -620,6 +620,55 @@ func TestPrepareProbeFailureUsesEstimate(t *testing.T) {
 	}
 }
 
+type deferredHealthResolver struct {
+	*fakeResolver
+	verified, queued int
+}
+
+func (r *deferredHealthResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	res, err := r.fakeResolver.Resolve(ctx, req)
+	if err == nil && res.Release.ID == "A" {
+		res.DeferredPlaybackHealth = true
+	}
+	return res, err
+}
+
+func (r *deferredHealthResolver) VerifyPlaybackResolution(context.Context, *core.Resolution) error {
+	r.verified++
+	return nil
+}
+
+func (r *deferredHealthResolver) CheckDeferredPlaybackHealth(*core.Resolution) { r.queued++ }
+
+func TestExplicitPlayDefersFullHealthOnlyAfterReadableOpening(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		a := mkv("A", 20_000, time.Minute)
+		if missing {
+			a.setFail(0, 1, core.ErrArticleMissing)
+		}
+		var verifier *deferredHealthResolver
+		h := newHarness(t, []*fakeRelease{a, mkv("B", 20_000, time.Minute)}, []string{"A", "B"}, func(h *harness, _ *Options) {
+			h.testEngine = &contextEngine{h.engine}
+			verifier = &deferredHealthResolver{fakeResolver: h.resolver}
+			h.testResolver = verifier
+		})
+		caps := defaultCaps("vela-deferred-health")
+		caps.Protocol = "vela"
+		ps, err := h.m.PrepareSurface(core.WithExplicitPlay(t.Context()), owner, movieKey, caps, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, checks, queued := "A", 0, 1
+		if missing {
+			want, checks, queued = "B", 1, 0
+		}
+		if ps.Resolution.Release.ID != want || verifier.verified != checks || verifier.queued != queued {
+			t.Fatalf("missing head %v: release %s, foreground checks %d, queued checks %d", missing,
+				ps.Resolution.Release.ID, verifier.verified, verifier.queued)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Failover
 
@@ -702,7 +751,7 @@ func TestDirectPlayRejectsDifferentSizeReplacement(t *testing.T) {
 	}
 }
 
-func TestFailoverMidResponseSplicesTS(t *testing.T) {
+func TestFailoverMidResponseRequiresRestartForTS(t *testing.T) {
 	const sizeA, sizeB = 188 * 1000, 188 * 3000
 	a := &fakeRelease{ID: "A", Name: "A.ts", Size: sizeA, Duration: 50 * time.Second, FailFrom: 188*500 + 17, FailTo: 188 * 600}
 	b := &fakeRelease{ID: "B", Name: "B.ts", Size: sizeB, Duration: 50 * time.Second}
@@ -711,20 +760,22 @@ func TestFailoverMidResponseSplicesTS(t *testing.T) {
 	srv := directPlayServer(t, h.m, ps.ID)
 
 	resp, body, err := get(t, srv.URL, nil)
-	if err != nil || resp.StatusCode != 200 || len(body) != sizeA {
-		t.Fatalf("splice: %d %v len=%d", resp.StatusCode, err, len(body))
+	if err == nil || resp.StatusCode != http.StatusOK || int64(len(body)) != a.FailFrom {
+		t.Fatalf("TS transfer did not end at the read failure: %d %v len=%d", resp.StatusCode, err, len(body))
 	}
-	if !bytes.Equal(body[:a.FailFrom], expected("A", 0, a.FailFrom)) {
+	if !bytes.Equal(body, expected("A", 0, a.FailFrom)) {
 		t.Fatal("prefix not from A")
 	}
-	newOff := alignPacket(a.FailFrom*sizeB/sizeA, tsPacket)
-	rest := int64(sizeA) - a.FailFrom
-	if !bytes.Equal(body[a.FailFrom:], expected("B", newOff, rest)) {
-		t.Fatal("suffix not spliced from B at the aligned mapped offset")
+	if st, _ := h.m.Session(ps.ID); st.DirectRestartAt != 25*time.Second {
+		t.Fatalf("TS restart time = %v, want 25s at the last complete packet", st.DirectRestartAt)
+	}
+	retry, _, err := get(t, srv.URL, map[string]string{"Range": "bytes=110000-110999", "If-Range": resp.Header.Get("ETag")})
+	if err != nil || retry.StatusCode != http.StatusConflict || retry.Header.Get("ETag") != "" {
+		t.Fatalf("stale TS range: status=%d ETag=%q err=%v", retry.StatusCode, retry.Header.Get("ETag"), err)
 	}
 }
 
-func TestFailoverMidResponseSplicesBDAVOnPacketBoundary(t *testing.T) {
+func TestFailoverMidResponseRequiresRestartForBDAV(t *testing.T) {
 	const sizeA, sizeB = 192 * 1000, 192 * 3000
 	a := &fakeRelease{ID: "A", Name: "A.m2ts", Size: sizeA, Duration: 50 * time.Second, FailFrom: 192*500 + 17, FailTo: 192 * 600}
 	b := &fakeRelease{ID: "B", Name: "B.m2ts", Size: sizeB, Duration: 50 * time.Second}
@@ -732,16 +783,16 @@ func TestFailoverMidResponseSplicesBDAVOnPacketBoundary(t *testing.T) {
 	ps := h.prepare(owner, movieKey, "c1")
 	srv := directPlayServer(t, h.m, ps.ID)
 
-	resp, body, err := get(t, srv.URL, nil)
-	if err != nil || resp.StatusCode != 200 || len(body) != sizeA {
-		t.Fatalf("splice: %d %v len=%d", resp.StatusCode, err, len(body))
+	start := a.FailFrom - 8*bdavPacket + 1
+	resp, body, err := get(t, srv.URL, map[string]string{"Range": fmt.Sprintf("bytes=%d-", start)})
+	if err == nil || resp.StatusCode != http.StatusPartialContent || int64(len(body)) != a.FailFrom-start {
+		t.Fatalf("BDAV transfer did not end at the read failure: %d %v len=%d", resp.StatusCode, err, len(body))
 	}
-	newOff := alignPacket(a.FailFrom*sizeB/sizeA, bdavPacket)
-	if newOff%192 != 0 || newOff%188 == 0 {
-		t.Fatalf("test offset %d does not distinguish packet sizes", newOff)
+	if !bytes.Equal(body, expected("A", start, a.FailFrom-start)) {
+		t.Fatal("BDAV prefix not from A")
 	}
-	if !bytes.Equal(body[a.FailFrom:], expected("B", newOff, int64(sizeA)-a.FailFrom)) {
-		t.Fatal("suffix not spliced from B at a 192-byte packet boundary")
+	if !h.m.RequiresRemux(ps.ID) {
+		t.Fatal("BDAV replacement did not require a fresh playback decision")
 	}
 }
 

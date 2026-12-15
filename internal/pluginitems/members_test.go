@@ -140,13 +140,15 @@ func TestExpansionOutdatedByNewDeclaration(t *testing.T) {
 	defer s.Close()
 	const pluginID, kindKey, libID = "test.music", "music", core.LibraryID(94)
 	decl := branchingMusicDecl()
-	if _, err := s.UpsertKind(ctx, pluginID, libID, decl, false); err != nil {
+	kind, err := s.UpsertKind(ctx, pluginID, libID, decl, false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.MarkFacetExpansionRunning(ctx, pluginID, kindKey, libID, "__container__", "art-1"); err != nil {
+	attempt, err := s.MarkFacetExpansionRunning(ctx, kind, "__container__", "art-1")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.FinishFacetExpansion(ctx, pluginID, kindKey, libID, "__container__", "art-1", ExpansionStateDone, 3, ""); err != nil {
+	if err := s.FinishFacetExpansion(ctx, attempt, ExpansionStateDone, 3, "", "", ExpansionChildCoverage{}); err != nil {
 		t.Fatal(err)
 	}
 	exp, ok, err := s.GetFacetExpansion(ctx, pluginID, kindKey, "__container__", "art-1")

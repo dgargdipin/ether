@@ -62,7 +62,7 @@ func (b *offerAdmissionBroker) StartStream(ctx context.Context, access frontend.
 }
 
 func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
-	for _, kind := range []string{"detail", "version"} {
+	for _, kind := range []string{"detail", "version", "listed-version"} {
 		for _, change := range []string{"expiry", "revocation", "offer-revocation", "source-replacement", "request-cancel"} {
 			for _, boundary := range []string{"before-plan", "before-match", "before-publication", "after-publication"} {
 				if (change == "source-replacement" && (kind != "detail" || boundary == "after-publication")) || (change == "request-cancel" && boundary == "after-publication") {
@@ -95,8 +95,12 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 					lookup := func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
 						return &core.Title{Key: key, Type: core.TypeMovie}, nil
 					}
+					slot := core.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUiLCJvIjoxfQ"
+					changedSlot := []core.ReleaseVariant{{ID: slot, Release: core.Release{ID: "local:other"}}}
 					broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, DB: db, Events: events, Playback: playback, Lookup: lookup, MediaLookup: lookup, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, Progress: &fakeProgress{}, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
-						return []core.ReleaseVariant{{ID: "local:test"}}, nil
+						return append([]core.ReleaseVariant{{ID: "local:test"}}, changedSlot...), nil
+					}, ProjectVersionSlots: func(context.Context, core.ResolveRequest, int, bool) ([]core.ReleaseVariant, error) {
+						return changedSlot, nil
 					}})
 					if err != nil {
 						t.Fatal(err)
@@ -116,7 +120,11 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 						}
 						target.DetailSource, target.ETag = detail.DetailSource, detail.ETag
 					} else {
-						target.VersionHandle, err = versionAPI.Issue(ctx, scope, item, "local:test")
+						selector := "local:test"
+						if kind == "listed-version" {
+							selector, target.ListedRelease = slot, "local:test"
+						}
+						target.VersionHandle, err = versionAPI.Issue(ctx, scope, item, selector)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -128,6 +136,13 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 					offer, err := offers.Issue(ctx, scope, target)
 					if err != nil {
 						t.Fatal(err)
+					}
+					if kind == "listed-version" {
+						target.ListedRelease = "local:other"
+						updated, err := offers.Issue(ctx, scope, target)
+						if err != nil || updated.ID == offer.ID {
+							t.Fatalf("changed slot reused the old file ID: %+v, %v", updated, err)
+						}
 					}
 					wrapped := &offerAdmissionBroker{Broker: broker, boundary: boundary, reached: make(chan struct{}), resume: make(chan struct{})}
 					inst, err := (silo.Frontend{MachineID: "admission-test"}).Mount(ctx, frontend.Host{Identity: offerAdmissionIdentity{frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return scope.Viewer, nil }}}, Sessions: wrapped, Capabilities: frontendtest.Capabilities{}, VersionHandles: versionAPI, SourceOffers: offers})
@@ -152,7 +167,7 @@ func TestSourceOfferHTTPAdmissionExpiryAndRevocationBoundaries(t *testing.T) {
 					if caps.Code != 200 || json.Unmarshal(caps.Body.Bytes(), &discovery) != nil || discovery.Installation == "" {
 						t.Fatalf("caps %d %s", caps.Code, caps.Body.String())
 					}
-					raw, _ := json.Marshal(map[string]any{"protocol_version": 3, "file_id": offer.ID, "installation_id": discovery.Installation, "playback_attempt_id": "attempt"})
+					raw, _ := json.Marshal(map[string]any{"protocol_version": 3, "file_id": offer.ID, "installation_id": discovery.Installation, "playback_attempt_id": "attempt", "allow_alternate_versions": false})
 					result := make(chan *httptest.ResponseRecorder, 1)
 					go func() { result <- request("POST", "/api/v2/playback/start", string(raw)) }()
 					resumed := false

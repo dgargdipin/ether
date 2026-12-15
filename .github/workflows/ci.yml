@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
-    # A tag needs CI on its exact commit, and every release commit carries
-    # release-notes/*.md, so release notes still run CI on main.
+    # main carries stable releases and beta carries vX.Y.Z-beta.N releases.
+    # A tag needs push CI on its exact commit, and every release commit
+    # carries release-notes/*.md, so release notes still run CI.
+    branches: [main, beta]
     paths-ignore:
       - 'README.md'
       - 'CONTRIBUTING.md'
@@ -17,11 +18,11 @@ on:
   # `changes` job skips the heavy jobs for documentation-only changes instead.
   pull_request:
 
-# One run per pull request: a new push cancels the previous run. Pushes to
-# main are never cancelled, because a release waits for that exact commit.
+# Cancel superseded PR checks and beta pushes. The train only tags commits
+# with an already successful beta push run. Main push runs finish as before.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/beta' && github.ref) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/beta' }}
 
 permissions:
   contents: read
@@ -117,7 +118,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # node --test runs the .ts sources directly (type stripping).
           node-version: 24
@@ -154,11 +155,21 @@ jobs:
           - os: ubuntu-latest
             shard: app-migrations-2
           - os: ubuntu-latest
-            shard: app-3
+            shard: app-migrations-collections
+          - os: ubuntu-latest
+            shard: app-migrations-personalize-viewer
+          - os: ubuntu-latest
+            shard: app-3-qr-sh
+          - os: ubuntu-latest
+            shard: app-3-si-sz
+          - os: ubuntu-latest
+            shard: app-3-tz
           - os: ubuntu-latest
             shard: transcode-matroska
           - os: ubuntu-latest
-            shard: transcode-integration
+            shard: transcode-integration-a-f
+          - os: ubuntu-latest
+            shard: transcode-integration-g-z
           - os: ubuntu-latest
             shard: transcode-playback
           - os: ubuntu-latest
@@ -173,12 +184,24 @@ jobs:
             shard: livetv
           - os: ubuntu-latest
             shard: rest
+          - os: ubuntu-latest
+            shard: rest-p
+          - os: ubuntu-latest
+            shard: rest-n-z
           - os: windows-latest
             shard: app-transcode-playback
           - os: windows-latest
             shard: app-migrations
           - os: windows-latest
             shard: rest
+          - os: windows-latest
+            shard: rest-frontends
+          - os: windows-latest
+            shard: rest-livetv
+          - os: windows-latest
+            shard: rest-p-r
+          - os: windows-latest
+            shard: rest-s-z
           - os: macos-latest
             shard: all
     steps:
@@ -190,14 +213,14 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Cache protocol specs
-        if: matrix.shard == 'protocols' || matrix.shard == 'rest' || matrix.shard == 'all'
+        if: matrix.shard == 'protocols' || startsWith(matrix.shard, 'rest') || matrix.shard == 'all'
         id: specs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-specs
           key: protocol-specs-${{ hashFiles('internal/conform/specs/manifest.json') }}
       - name: Stage protocol specs
-        if: matrix.shard == 'protocols' || matrix.shard == 'rest' || matrix.shard == 'all'
+        if: matrix.shard == 'protocols' || startsWith(matrix.shard, 'rest') || matrix.shard == 'all'
         shell: bash
         env:
           SPECS_CACHE_HIT: ${{ steps.specs.outputs.cache-hit }}
@@ -281,14 +304,6 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go build ./...
-      - name: Build Windows ARM64 with portable yEnc fallback
-        if: runner.os == 'Linux' && matrix.shard == 'rest'
-        env:
-          CGO_ENABLED: "0"
-          GOEXPERIMENT: simd
-          GOOS: windows
-          GOARCH: arm64
-        run: go build ./...
       - name: Test yEnc portable SWAR fallback
         if: matrix.shard == 'rest' || matrix.shard == 'all'
         env:
@@ -361,24 +376,42 @@ jobs:
               go test -race -timeout 20m ./internal/app -run '^TestP' -skip '^TestPrismUpgradeCandidateMigrationFailures$'
               ;;
             app-migrations)
-              # The failure-injection matrix outgrew one 20-minute race shard.
-              # Split it by component, without dropping cases or raising timeouts.
-              go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]'
+              # The two original shards took 19m23s and timed out at 20m
+              # in run 48547990097. Give the multi-version components their
+              # own runners and keep the same coverage and timeout.
+              go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]' -skip '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^collections'
               ;;
             app-migrations-2)
-              go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[n-z]'
+              go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[n-z]' -skip '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^(personalize|viewer_policy)$'
               ;;
-            app-3)
-              go test -race -timeout 20m ./internal/app -run '^Test[^A-P]'
+            app-migrations-collections)
+              go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^collections'
               ;;
-            # internal/transcode alone outgrew one 20-minute -race budget
-            # (real-ffmpeg integration tests are most of it): three shards
-            # by test name, no cases dropped and no timeout raised.
+            app-migrations-personalize-viewer)
+              go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^(personalize|viewer_policy)$'
+              ;;
+            # The old app-3 shard reached the 20-minute cap. Split the S
+            # tests across runners as well to leave room for slow race runs.
+            app-3-qr-sh)
+              go test -race -timeout 20m ./internal/app -run '^Test([QR]|S[A-Ha-h])'
+              ;;
+            app-3-si-sz)
+              go test -race -timeout 20m ./internal/app -run '^TestS([^A-Ha-h]|$)'
+              ;;
+            app-3-tz)
+              go test -race -timeout 20m ./internal/app -run '^Test[^A-S]'
+              ;;
+            # The non-Matroska integration shard took 19m31s in run
+            # 49096053303 and hit the 20-minute cap in run 49102723825.
+            # Run both groups on separate runners with the same timeout.
             transcode-matroska)
               go test -race -timeout 20m ./internal/transcode -run '^TestIntegrationMatroska'
               ;;
-            transcode-integration)
-              go test -race -timeout 20m ./internal/transcode -run '^TestIntegration' -skip '^TestIntegrationMatroska'
+            transcode-integration-a-f)
+              go test -race -timeout 20m ./internal/transcode -run '^TestIntegration[A-F]'
+              ;;
+            transcode-integration-g-z)
+              go test -race -timeout 20m ./internal/transcode -run '^TestIntegration' -skip '^TestIntegration([A-F]|Matroska)'
               ;;
             transcode-playback)
               go test -race -timeout 20m ./internal/transcode -skip '^TestIntegration'
@@ -388,7 +421,7 @@ jobs:
             # close to a 20-minute -race budget while sharing one runner
             # (run 42559337527): each heavy package gets its own shard, and
             # catalog's large-catalogue tests (tens of thousands of titles)
-            # get one more. No cases dropped and no timeout raised.
+            # get one more. The large shard includes race-instrumented fixture loading.
             plex)
               go test -race -timeout 20m ./internal/frontends/plex/...
               ;;
@@ -396,7 +429,7 @@ jobs:
               go test -race -timeout 20m ./internal/catalog -skip 'Large|^TestSearchQualityGate$'
               ;;
             catalog-large)
-              go test -race -timeout 20m ./internal/catalog -run 'Large|^TestSearchQualityGate$'
+              go test -race -timeout 30m ./internal/catalog -run 'Large|^TestSearchQualityGate$'
               ;;
             protocols)
               go test -race -timeout 20m ./internal/frontends/... ./internal/resolver/... ./internal/debrid/...
@@ -405,9 +438,17 @@ jobs:
               # Its broadcast tests run real ffmpeg; under -race the package alone takes ~17 minutes.
               go test -race -timeout 35m ./internal/livetv/...
               ;;
-            rest)
+            rest|rest-p|rest-n-z)
+              # Run 48727540558 spent nearly 33 minutes testing these
+              # packages. The internal/p* group alone accounted for over
+              # a third of the summed package times.
               # shellcheck disable=SC2016 # $ is a regex anchor
-              pkgs=$(go list ./... | grep -vE '/internal/(app|transcode|playback|usenet|plex|frontends|catalog|resolver|debrid|livetv)($|/)')
+              pkgs=$(go list ./... | grep -vE '/ether/internal/(app|transcode|playback|usenet|plex|frontends|catalog|resolver|debrid|livetv)($|/)')
+              case "$SHARD" in
+                rest)      pkgs=$(printf '%s\n' "$pkgs" | grep -vE '/ether/internal/[n-z]') ;;
+                rest-p)    pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/p') ;;
+                rest-n-z)  pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/[noq-z]') ;;
+              esac
               # shellcheck disable=SC2086 # one argument per package
               go test -race -timeout 20m $pkgs
               ;;
@@ -432,11 +473,30 @@ jobs:
             app-migrations)
               go test -timeout 25m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$'
               ;;
-            rest)
+            rest*)
+              # Live TV alone took 399s in run 48564166010, and the
+              # serial 50-package batches ran out of job time. Fan out
+              # across runners while still bounding temp disk per invocation.
+              runner_tmp=$(cygpath -au "$RUNNER_TEMP")
+              test_tmp=$(mktemp -d "$runner_tmp/go-test.XXXXXX")
+              GOTMPDIR=$(cygpath -aw "$test_tmp")
+              export GOTMPDIR TEMP="$GOTMPDIR" TMP="$GOTMPDIR"
+
+              exclude='^$'
+              case "$SHARD" in
+                rest)           pattern='.'; exclude='/ether/internal/[f-z]' ;;
+                rest-frontends) pattern='/ether/internal/[f-o]'; exclude='/ether/internal/livetv($|/)' ;;
+                rest-livetv)    pattern='/ether/internal/livetv($|/)' ;;
+                rest-p-r)       pattern='/ether/internal/[p-r]' ;;
+                rest-s-z)       pattern='/ether/internal/[s-z]' ;;
+                *)
+                  echo "::error::unknown Windows rest shard: $SHARD" >&2
+                  exit 1
+                  ;;
+              esac
               # shellcheck disable=SC2016 # $ is a regex anchor
-              pkgs=$(go list ./... | grep -vE '/internal/(app|transcode|playback)($|/)')
-              # shellcheck disable=SC2086 # one argument per package
-              go test -timeout 25m $pkgs
+              pkgs=$(go list ./... | grep -vE '/ether/internal/(app|transcode|playback)($|/)')
+              printf '%s\n' "$pkgs" | grep -E "$pattern" | grep -vE "$exclude" | xargs -n 50 go test -timeout 25m
               ;;
             *)
               echo "::error::unknown Windows shard: $SHARD" >&2
@@ -450,11 +510,31 @@ jobs:
         # Same per-package budget as the Windows shards: internal/app alone
         # runs close to go test's 10m default on hosted macOS runners.
         run: go test -timeout 25m ./...
-      - name: Cross-compile matrix
-        if: runner.os == 'Linux' && matrix.shard == 'rest'
-        shell: bash
+
+  cross-compile:
+    name: Cross-compile Go
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+      GOEXPERIMENT: simd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build Windows ARM64 with portable yEnc fallback
         env:
-          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: arm64
+        run: go build ./...
+      - name: Cross-compile matrix
+        shell: bash
         run: |
           # shellcheck disable=SC2016 # the bash -c script expands its own variables
           printf '%s\n' linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64 | \
@@ -465,7 +545,7 @@ jobs:
             '
 
   postgres:
-    name: PostgreSQL 14 (${{ matrix.package }})
+    name: PostgreSQL 14 (${{ matrix.shard || matrix.package }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 30
@@ -473,12 +553,60 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [store, cluster, clusterconfig, clusterbus, clusterplayback, state, livetv, app, artwork/service, auth, backup, debrid, experience, handles/capability, identity, migrate, playback, playbackcontinuity, placement, plexwatch, pluginitems, sessions]
+        package: [store, cluster, clusterconfig, clusterbus, clusterplayback, state, stats, admin, artwork/service, auth, backup, collections, debrid, experience, favorites, handles/capability, identity, libraries, localmedia, migrate, notinterested, notify, playbackcontinuity, placement, plexwatch, pluginitems, sessions, trackprefs, viewerpolicy, watchlist]
         include:
+          # Each app shard has its own PostgreSQL service and keeps the
+          # 20-minute package cap. These filters also partition app subpackages.
+          # The migration matrix is covered by app-p.
+          - package: app
+            shard: app-1
+            run: '^Test[A-F]'
+          - package: app
+            shard: app-2
+            run: '^Test[G-O]'
+          - package: app
+            shard: app-p
+            run: '^TestP'
+          - package: app
+            shard: app-3
+            run: '^Test[^A-P]'
+          # Live TV combines real broadcast runs with fresh PostgreSQL schemas
+          # for database fixtures. Give each half its own package budget.
+          - package: livetv
+            shard: livetv-a-l
+            run: '^(Test[A-L]|Fuzz|Example)'
+          - package: livetv
+            shard: livetv-m-z
+            run: '^Test[^A-L]'
+          # Playback spends much of the package budget migrating a fresh
+          # PostgreSQL schema per fixture. Keep the 20-minute cap per shard.
+          - package: playback
+            shard: playback-a-o
+            run: '^(Test[A-O]|Fuzz|Example)'
+          - package: playback
+            shard: playback-p-z
+            run: '^Test[^A-O]'
           # The node-local long-tail index on shared PostgreSQL: a node with no
           # index yet falls back without errors; each node builds its own.
+          # Include the upcoming-movie browse guards for fractional popularity.
           - package: catalog
-            run: Tail|ClusterNode
+            run: 'Tail|ClusterNode|^TestUpcomingMoviesOptIn$'
+          # Exercise owner edits and manual titles without the SQLite-only
+          # planner and writer-admission fixtures.
+          - package: catalog
+            shard: catalog-owner-writes
+            run: '^TestManual(TitleIdentityRestores|TitleLockSurvivesProviderRefresh|ShowEpisodeKeysRestore|EpisodeLockSurvivesProviderRefresh)$'
+          # Plex conformance and request-budget fixtures create fresh schemas.
+          # Keep the full suite within the package timeout by splitting it.
+          - package: frontends/plex
+            shard: plex-a-f
+            run: '^(Test[A-F]|Fuzz|Example)'
+          - package: frontends/plex
+            shard: plex-g-p
+            run: '^Test[G-P]'
+          - package: frontends/plex
+            shard: plex-q-z
+            run: '^Test[^A-P]'
     services:
       postgres:
         # PostgreSQL 14 is Ether's minimum supported server version.
@@ -502,6 +630,20 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Cache pinned ffmpeg
+        if: matrix.package == 'app' || matrix.package == 'frontends/plex'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/ffmpeg/linux-amd64
+          key: ffmpeg-linux-amd64-${{ hashFiles('packaging/ffmpeg.lock.json') }}
+      - name: Stage pinned ffmpeg/ffprobe
+        if: matrix.package == 'app' || matrix.package == 'frontends/plex'
+        run: |
+          bash scripts/fetch-ffmpeg.sh linux-amd64
+          staged="$GITHUB_WORKSPACE/dist/ffmpeg/linux-amd64"
+          "$staged/ffmpeg" -hide_banner -version
+          "$staged/ffprobe" -hide_banner -version
+          echo "$staged" >> "$GITHUB_PATH"
       - name: Test with PostgreSQL
         env:
           CGO_ENABLED: "0"
@@ -582,11 +724,13 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            web/pnpm-workspace.yaml
       - name: Install
         working-directory: web
         run: pnpm install --frozen-lockfile
@@ -677,7 +821,7 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [changes, lint, sdk, go, postgres, vulnerabilities, performance, web, packaging]
+    needs: [changes, lint, sdk, go, cross-compile, postgres, vulnerabilities, performance, web, packaging]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

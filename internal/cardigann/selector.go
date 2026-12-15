@@ -351,11 +351,50 @@ func objectValues(obj map[string]any) []any {
 	return out
 }
 
+// jsonFilterStart finds the first filter outside a bracketed path segment.
+func jsonFilterStart(sel string) int {
+	var quote rune
+	depth := 0
+	escaped := false
+	for i, c := range sel {
+		if quote != 0 {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == quote:
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			if depth > 0 {
+				quote = c
+			}
+		case '[':
+			depth++
+		case ']':
+			depth--
+		case ':':
+			if depth != 0 {
+				continue
+			}
+			suffix := sel[i+1:]
+			if next := strings.IndexAny(suffix, "(:.[]"); next > 0 && suffix[next] == '(' {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 // splitJSONSelector separates "path:filter(arg):filter(arg)" into the path
 // and its filters. Filter arguments may themselves contain ':' and
 // parentheses.
 func splitJSONSelector(sel string) (string, [][2]string) {
-	i := strings.IndexByte(sel, ':')
+	i := jsonFilterStart(sel)
 	if i < 0 {
 		return sel, nil
 	}

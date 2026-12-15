@@ -187,9 +187,9 @@ func TestFetchNZBErrorNotCachedPastFlight(t *testing.T) {
 	}
 }
 
-// A background check (warm-up) runs on a reduced grab share. When it is
-// refused, a foreground play that joined its flight must not inherit the
-// refusal: it fetches on its own budget.
+// A background check (warm-up) runs on a reduced grab share and can queue.
+// A foreground play that finds it still queued must neither wait behind it
+// nor inherit its refusal: it fetches on its own budget.
 func TestFetchNZBForegroundRetriesBackgroundBudgetRefusal(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -216,13 +216,21 @@ func TestFetchNZBForegroundRetriesBackgroundBudgetRefusal(t *testing.T) {
 		_, err := c.FetchNZB(context.Background(), rel)
 		fgErr <- err
 	}()
-	waitFor(t, "the foreground caller to join", func() bool { return nzbWaiters(c, rel.ID) == 2 })
-	close(gate)
-	if err := <-bgErr; !errors.Is(err, core.ErrBudgetExhausted) {
-		t.Fatalf("background err = %v, want ErrBudgetExhausted", err)
+	// The background fetch is still queued (nothing sent), so the
+	// foreground caller takes it over instead of waiting behind it.
+	select {
+	case err := <-fgErr:
+		if err != nil {
+			t.Fatalf("foreground err = %v, want its own successful fetch", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("foreground fetch waited behind the queued background fetch")
 	}
-	if err := <-fgErr; err != nil {
-		t.Fatalf("foreground err = %v, want its own successful fetch", err)
+	close(gate)
+	// The replaced background check fetches again and finds the NZB the
+	// foreground fetch kept, without a second indexer grab.
+	if err := <-bgErr; err != nil {
+		t.Fatalf("background err = %v, want the kept NZB", err)
 	}
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("server hits = %d, want 1", got)
@@ -420,6 +428,43 @@ func TestFetchNZBConcurrentPackTargetsCoalesce(t *testing.T) {
 	}
 	if &bodies[0][0] == &bodies[1][0] {
 		t.Fatal("concurrent pack targets shared the same backing byte slice")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("server hits = %d, want 1", got)
+	}
+}
+
+// Once a background fetch has reached the indexer, a foreground caller
+// joins it rather than grabbing the same NZB a second time.
+func TestFetchNZBForegroundJoinsSentBackgroundFetch(t *testing.T) {
+	var hits atomic.Int32
+	release := make(chan struct{})
+	srv, body := blockingNZBServer(t, &hits, release)
+	c := New(testConfig(srv.URL), nil, Options{Vault: &testVault{}, HTTPClient: srv.Client()})
+	rel := core.Release{ID: "sent1", GUID: "s1", Name: "X", NZBURL: srv.URL + "/nzb?id=s1"}
+	bgCtx := core.WithSpeculativeGrabs(core.WithBackgroundBudget(context.Background(), func(context.Context, string, string, int64) error { return nil }))
+	results := make(chan []byte, 2)
+	go func() {
+		got, err := c.FetchNZB(bgCtx, rel)
+		if err != nil {
+			t.Errorf("background: %v", err)
+		}
+		results <- got
+	}()
+	waitFor(t, "the background request to reach the indexer", func() bool { return hits.Load() == 1 })
+	go func() {
+		got, err := c.FetchNZB(context.Background(), rel)
+		if err != nil {
+			t.Errorf("foreground: %v", err)
+		}
+		results <- got
+	}()
+	waitFor(t, "the foreground caller to join", func() bool { return nzbWaiters(c, rel.ID) == 2 })
+	close(release)
+	for range 2 {
+		if got := <-results; !bytes.Equal(got, body) {
+			t.Fatalf("body of %d bytes, want %d", len(got), len(body))
+		}
 	}
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("server hits = %d, want 1", got)

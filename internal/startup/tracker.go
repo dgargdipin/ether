@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // Phase is what a starting (or stopping) server is doing.
@@ -56,18 +57,29 @@ type Database struct {
 // Failure is why a start failed.
 type Failure struct {
 	Code string `json:"code"`
-	// Detail is the error, with credentials scrubbed.
+	// Detail is the error, with credentials scrubbed. Only the owner,
+	// signed in on the startup page, reads it (see Public).
 	Detail string `json:"detail,omitempty"`
 	// Recoverable is set when the start page may restore a backup (a
 	// standalone server, whose database is a file it can replace).
 	Recoverable bool `json:"recoverable,omitempty"`
 }
 
+// DatabaseMove is the credential-free progress of a database transition.
+type DatabaseMove struct {
+	Kind   string `json:"kind"`
+	Stage  string `json:"stage"`
+	Tables int    `json:"tables,omitempty"`
+	Total  int    `json:"total,omitempty"`
+	Rows   int64  `json:"rows,omitempty"`
+}
+
 // Status is the startup status endpoint's document. It carries no
-// settings and no credentials.
+// settings and no credentials; the endpoint serves its Public view.
 type Status struct {
-	Phase Phase `json:"phase"`
-	Ready bool  `json:"ready"`
+	Phase        Phase         `json:"phase"`
+	Ready        bool          `json:"ready"`
+	DatabaseMove *DatabaseMove `json:"databaseMove,omitempty"`
 	// Message is a one-line English summary (for logs and API clients;
 	// the console words its own from Phase and the fields below).
 	Message string `json:"message"`
@@ -130,7 +142,7 @@ func (t *Tracker) Begin() {
 	defer t.mu.Unlock()
 	now := t.now().UTC()
 	db, version := t.st.Database, t.st.Version
-	t.st = Status{Phase: PhaseStarting, Message: messages[PhaseStarting], Started: now, Since: now, Database: db, Version: version}
+	t.st = Status{Phase: PhaseStarting, Message: messages[PhaseStarting], Started: now, Since: now, Database: db, Version: version, DatabaseMove: t.st.DatabaseMove}
 }
 
 // Set moves to phase, clearing the previous phase's details.
@@ -146,6 +158,11 @@ func (t *Tracker) Set(phase Phase) {
 			s.Restoring = ""
 		}
 	})
+}
+
+// SetDatabaseMove records progress across the stop and subsequent start.
+func (t *Tracker) SetDatabaseMove(move *DatabaseMove) {
+	t.update(func(s *Status) { s.DatabaseMove = move })
 }
 
 // Work records a real operation independently of the migration ordinal.
@@ -238,6 +255,31 @@ func (t *Tracker) Snapshot() Status {
 	return s
 }
 
+// MigrationTask stands in for a database update's name in the public
+// status: the page counts updates (Step of Steps) instead of naming them.
+const MigrationTask = "migration"
+
+// Public is what anyone who reaches the server may read: what the server is
+// doing and a failure's code (the page words both), but not the error
+// itself, the database server's address, or the name of the database update
+// running. The owner reads the error after signing in on the startup page.
+func (s Status) Public() Status {
+	if s.Failure != nil {
+		f := *s.Failure
+		f.Detail = ""
+		s.Failure = &f
+	}
+	if s.Database != nil {
+		s.Database = &Database{Kind: s.Database.Kind}
+	}
+	// Database updates are named component/version; other work has a
+	// plain name the page words.
+	if strings.Contains(s.Task, "/") {
+		s.Task = MigrationTask
+	}
+	return s
+}
+
 // Phase is the current phase.
 func (t *Tracker) Phase() Phase {
 	t.mu.Lock()
@@ -251,7 +293,7 @@ func (t *Tracker) update(fn func(*Status)) {
 	fn(&t.st)
 }
 
-// maxDetail bounds an error shown on the public status page.
+// maxDetail bounds an error shown on the startup page.
 const maxDetail = 400
 
 func scrub(err error) string { return scrubText(err.Error()) }
@@ -263,7 +305,7 @@ var (
 	dbUser = regexp.MustCompile(`(?i)(\buser[= ]+)"?[^\s"'),;]+"?`)
 )
 
-// scrubText trims an error message for the public status page: no
+// scrubText trims an error message for the startup page: no
 // credentials (URL passwords, tokens), no database user names, file paths
 // reduced to the file name, and short.
 func scrubText(s string) string {
@@ -277,7 +319,7 @@ func scrubText(s string) string {
 	s = dbUser.ReplaceAllString(s, "${1}…")
 	s = strings.TrimSpace(s)
 	if len(s) > maxDetail {
-		s = s[:maxDetail] + "…"
+		s = textclip.Bytes(s, maxDetail) + "…"
 	}
 	return s
 }

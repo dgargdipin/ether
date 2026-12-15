@@ -9,9 +9,36 @@ import type {
   Operator,
   PickerFieldGroup,
 } from "./types";
+import { CommaListInput } from "./CommaListInput";
 import { operatorLabel, operatorRequiresValue, operatorsForFieldType } from "./types";
 
 type FieldWithPath = FieldSchema & { path: string };
+
+function takesList(op: Operator): boolean {
+  return op === "in" || op === "not_in" || op === "contains_any" || op === "contains_all";
+}
+
+function listValues(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : value == null ? [] : [value];
+}
+
+function parseListValue(text: string, type?: FieldSchema["type"]): string | number {
+  // Timestamps can also be literal dates, so convert only numeric entries.
+  if (type === "int" || type === "float" || type === "duration_ms" || type === "timestamp") {
+    const number = Number(text);
+    if (Number.isFinite(number)) return number;
+  }
+  return text;
+}
+
+function valueForOperator(rule: ConditionRule, op: Operator, field?: FieldWithPath): unknown {
+  if (!operatorRequiresValue(op)) return undefined;
+  if (rule.value === undefined) return defaultValue(field, op);
+  if (takesList(op)) {
+    return listValues(rule.value).map((part) => parseListValue(String(part), field?.type));
+  }
+  return takesList(rule.op) ? (listValues(rule.value)[0] ?? defaultValue(field, op)) : rule.value;
+}
 
 function findField(groups: PickerFieldGroup[], path: string): FieldWithPath | undefined {
   for (const g of groups) for (const f of g.fields) if (f.path === path) return f;
@@ -21,7 +48,7 @@ function findField(groups: PickerFieldGroup[], path: string): FieldWithPath | un
 /** Coerce a rule's value when its field or operator changes. */
 function defaultValue(field: FieldWithPath | undefined, op: Operator): unknown {
   if (!operatorRequiresValue(op)) return undefined;
-  if (op === "in" || op === "not_in" || op === "contains_any" || op === "contains_all") {
+  if (takesList(op)) {
     return field?.enum?.[0] ? [field.enum[0].value] : [];
   }
   if (!field) return "";
@@ -43,23 +70,10 @@ function ValueEditor({
 }) {
   if (!operatorRequiresValue(rule.op))
     return <span className="text-xs text-fg-subtle">{t("No value needed")}</span>;
-  const multi =
-    rule.op === "in" ||
-    rule.op === "not_in" ||
-    rule.op === "contains_any" ||
-    rule.op === "contains_all";
-  if (field?.type === "bool") {
-    return (
-      <Switch
-        aria-label={t("Value")}
-        checked={rule.value === true}
-        onChange={(e) => onChange(e.target.checked)}
-      />
-    );
-  }
+  const multi = takesList(rule.op);
   if (field?.enum?.length) {
     if (multi) {
-      const selected = new Set((Array.isArray(rule.value) ? rule.value : []).map(String));
+      const selected = new Set(listValues(rule.value).map(String));
       return (
         <div className="flex flex-wrap gap-1">
           {field.enum.map((opt) => (
@@ -101,6 +115,27 @@ function ValueEditor({
       </Select>
     );
   }
+  if (multi) {
+    return (
+      <CommaListInput
+        key={rule.field}
+        label={t("Values, separated by commas")}
+        values={listValues(rule.value).map(String)}
+        placeholder={t("values, separated by commas")}
+        parse={(text) => parseListValue(text, field?.type)}
+        onChange={onChange}
+      />
+    );
+  }
+  if (field?.type === "bool") {
+    return (
+      <Switch
+        aria-label={t("Value")}
+        checked={rule.value === true}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+    );
+  }
   if (field && (field.type === "int" || field.type === "duration_ms")) {
     return (
       <span className="flex items-center gap-1.5">
@@ -127,27 +162,6 @@ function ValueEditor({
         />
         {field.unit ? <span className="text-xs text-fg-subtle">{field.unit}</span> : null}
       </span>
-    );
-  }
-  if (
-    multi ||
-    (field?.type === "string_list" && (rule.op === "contains_any" || rule.op === "contains_all"))
-  ) {
-    const text = Array.isArray(rule.value) ? rule.value.join(", ") : String(rule.value ?? "");
-    return (
-      <Input
-        aria-label={t("Values, separated by commas")}
-        value={text}
-        placeholder={t("values, separated by commas")}
-        onChange={(e) =>
-          onChange(
-            e.target.value
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean),
-          )
-        }
-      />
     );
   }
   return (
@@ -257,9 +271,7 @@ export function ConditionBuilder({
                   setRule({
                     ...rule,
                     op,
-                    value: operatorRequiresValue(op)
-                      ? (rule.value ?? defaultValue(field, op))
-                      : undefined,
+                    value: valueForOperator(rule, op, field),
                   });
                 }}
               >

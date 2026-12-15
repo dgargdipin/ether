@@ -13,6 +13,7 @@ import (
 	"context"
 	"log/slog"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 )
@@ -20,15 +21,20 @@ import (
 // Sample is one reading. Rates and percentages cover the interval since
 // the previous reading; percentages are of the whole machine (all cores).
 type Sample struct {
-	At       time.Time `json:"at"`
-	CPU      float64   `json:"cpu"`
-	MemUsed  uint64    `json:"memUsed"`
-	NetRxBps float64   `json:"netRxBps"`
-	NetTxBps float64   `json:"netTxBps"`
-	ProcCPU  float64   `json:"procCpu"`
-	ProcRSS  uint64    `json:"procRss"`
+	At           time.Time  `json:"at"`
+	CPU          float64    `json:"cpu"`
+	CPUAt        *time.Time `json:"cpuAt,omitempty"`
+	MemTotal     uint64     `json:"memTotal,omitempty"`
+	MemUsed      uint64     `json:"memUsed"`
+	NetRxBps     float64    `json:"netRxBps"`
+	NetTxBps     float64    `json:"netTxBps"`
+	ProcCPU      float64    `json:"procCpu"`
+	ProcRSS      uint64     `json:"procRss"`
+	ProcCPUValid bool       `json:"procCpuValid"`
+	NetworkValid bool       `json:"networkValid"`
 	// GPU is the busiest GPU's utilisation, when known.
-	GPU *float64 `json:"gpu,omitempty"`
+	GPU   *float64   `json:"gpu,omitempty"`
+	GPUAt *time.Time `json:"gpuAt,omitempty"`
 }
 
 // GPU is one graphics adapter's current state. Unknown figures are nil or 0.
@@ -64,10 +70,19 @@ type Counters struct {
 	MemUsed, MemTotal uint64
 	SwapUsed          uint64
 	SwapTotal         uint64
-	NetRx, NetTx      uint64  // bytes on physical interfaces
-	ProcCPU           float64 // this process's CPU seconds
-	ProcRSS           uint64
-	Load              []float64
+	// Interfaces holds per-interface byte counters. A source reporting only
+	// aggregate counters may supply NetRx and NetTx instead.
+	Interfaces     map[string]InterfaceCounters
+	NetRx, NetTx   uint64
+	NetworkMissing bool
+	ProcCPU        float64 // this process's CPU seconds
+	ProcCPUMissing bool
+	ProcRSS        uint64
+	Load           []float64
+}
+
+type InterfaceCounters struct {
+	Rx, Tx uint64
 }
 
 // Source reads the machine. The default reads the real one; tests fake it.
@@ -98,17 +113,19 @@ type Options struct {
 type Sampler struct {
 	opts Options
 
-	mu        sync.Mutex
-	prev      *Counters
-	prevAt    time.Time
-	last      Counters
-	history   []Sample
-	gpus      []GPU
-	gpuAt     time.Time
-	gpuBusy   bool
-	viewedAt  time.Time
-	err       error
-	loggedErr bool
+	mu            sync.Mutex
+	prev          *Counters
+	prevAt        time.Time
+	last          Counters
+	history       []Sample
+	gpus          []GPU
+	gpuAttemptAt  time.Time
+	gpuObservedAt time.Time
+	gpuLoad       Reading
+	gpuBusy       bool
+	viewedAt      time.Time
+	err           error
+	loggedErr     bool
 }
 
 // New builds a Sampler; call Run to start sampling.
@@ -184,15 +201,23 @@ func (s *Sampler) Sample(ctx context.Context) {
 }
 
 func (s *Sampler) derive(a, b Counters, dt float64, now time.Time) Sample {
-	smp := Sample{At: now, MemUsed: b.MemUsed, ProcRSS: b.ProcRSS}
-	if total := b.CPUTotal - a.CPUTotal; total > 0 {
-		smp.CPU = clampPct((b.CPUBusy - a.CPUBusy) / total * 100)
-		// The process's CPU seconds against every core's elapsed time.
-		smp.ProcCPU = clampPct((b.ProcCPU - a.ProcCPU) / total * 100)
+	smp := Sample{At: now, MemUsed: b.MemUsed, MemTotal: b.MemTotal, ProcRSS: b.ProcRSS}
+	smp.setGPU(s.currentGPULocked(now))
+	if dt > s.maxCPUAge().Seconds() {
+		return smp
 	}
-	smp.NetRxBps = rate(a.NetRx, b.NetRx, dt)
-	smp.NetTxBps = rate(a.NetTx, b.NetTx, dt)
-	smp.GPU = busiest(s.gpus)
+	if total := b.CPUTotal - a.CPUTotal; total > 0 && finite(total) {
+		if busy := b.CPUBusy - a.CPUBusy; busy >= 0 && finite(busy) {
+			smp.CPUAt = &now
+			smp.CPU = clampPct(busy / total * 100)
+		}
+		// After a missing read, wait for two consecutive process counters.
+		if proc := b.ProcCPU - a.ProcCPU; !a.ProcCPUMissing && !b.ProcCPUMissing && proc >= 0 && finite(proc) {
+			smp.ProcCPU = clampPct(proc / total * 100)
+			smp.ProcCPUValid = true
+		}
+	}
+	smp.NetRxBps, smp.NetTxBps, smp.NetworkValid = networkRates(a, b, dt)
 	return smp
 }
 
@@ -200,7 +225,7 @@ func (s *Sampler) derive(a, b Counters, dt float64, now time.Time) Sample {
 // recently and the last reading is stale. Readings may spawn a helper
 // (nvidia-smi, ioreg), so they never block sampling.
 func (s *Sampler) maybeGPULocked(ctx context.Context, now time.Time) {
-	if s.opts.DisableGPU || s.gpuBusy || now.Sub(s.viewedAt) > s.opts.GPUIdle || now.Sub(s.gpuAt) < s.opts.GPUInterval {
+	if s.opts.DisableGPU || s.gpuBusy || !s.gpuDemandLocked(now) || (!s.gpuAttemptAt.IsZero() && now.Sub(s.gpuAttemptAt) < s.opts.GPUInterval) {
 		return
 	}
 	s.gpuBusy = true
@@ -211,25 +236,70 @@ func (s *Sampler) maybeGPULocked(ctx context.Context, now time.Time) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.gpuBusy = false
-		s.gpuAt = s.opts.Now()
-		if err == nil {
-			s.gpus = gpus
+		s.gpuAttemptAt = s.opts.Now()
+		if err == nil && s.gpuDemandLocked(s.gpuAttemptAt) {
+			s.gpus = slices.Clone(gpus)
+			s.gpuObservedAt = s.gpuAttemptAt
+			s.gpuLoad = Reading{}
+			for i := range s.gpus {
+				g := &s.gpus[i]
+				g.Util, g.Encoder, g.Decoder = availablePct(g.Util), availablePct(g.Encoder), availablePct(g.Decoder)
+				if g.Util != nil && (s.gpuLoad.At.IsZero() || *g.Util > s.gpuLoad.Percent) {
+					s.gpuLoad = Reading{Percent: *g.Util, At: s.gpuObservedAt}
+				}
+			}
 		}
 	}()
 }
 
-// CPUPercent returns the latest recent host CPU reading without collecting GPU
-// counters or copying history. Zero also represents an unavailable reading.
-func (s *Sampler) CPUPercent() float64 {
+// Reading is a percentage observed at At. A zero timestamp means unavailable.
+type Reading struct {
+	Percent float64
+	At      time.Time
+}
+
+// Above reports whether a known reading exceeds threshold.
+func (r Reading) Above(threshold float64) bool {
+	return !r.At.IsZero() && r.Percent > threshold
+}
+
+func (s *Sampler) maxCPUAge() time.Duration { return 3 * s.opts.Interval }
+
+func (s *Sampler) gpuDemandLocked(now time.Time) bool {
+	return !s.viewedAt.IsZero() && now.Sub(s.viewedAt) <= s.opts.GPUIdle
+}
+
+func (s *Sampler) gpuFreshLocked(now time.Time) bool {
+	return s.gpuDemandLocked(now) && !s.gpuObservedAt.IsZero() &&
+		now.Sub(s.gpuObservedAt) <= 2*s.opts.GPUInterval
+}
+
+func (s *Sampler) currentGPULocked(now time.Time) Reading {
+	if s.gpuFreshLocked(now) {
+		return s.gpuLoad
+	}
+	return Reading{}
+}
+
+// CurrentLoad reads recent scheduling signals without renewing Overview demand.
+func (s *Sampler) CurrentLoad() (cpu, gpu Reading) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.opts.Now()
 	if n := len(s.history); n > 0 {
 		last := s.history[n-1]
-		if s.opts.Now().Sub(last.At) <= 3*s.opts.Interval {
-			return last.CPU
+		if last.CPUAt != nil && now.Sub(*last.CPUAt) <= s.maxCPUAge() {
+			cpu = Reading{Percent: last.CPU, At: *last.CPUAt}
 		}
 	}
-	return 0
+	return cpu, s.currentGPULocked(now)
+}
+
+func (smp *Sample) setGPU(gpu Reading) {
+	smp.GPU, smp.GPUAt = nil, nil
+	if !gpu.At.IsZero() {
+		smp.GPU, smp.GPUAt = &gpu.Percent, &gpu.At
+	}
 }
 
 // Snapshot returns the current state and history, and keeps GPU readings
@@ -238,30 +308,55 @@ func (s *Sampler) Snapshot() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.opts.Now()
-	wasIdle := now.Sub(s.viewedAt) > s.opts.GPUIdle
-	s.viewedAt = now
-	if wasIdle {
-		s.maybeGPULocked(context.Background(), now)
+	if !s.gpuDemandLocked(now) {
+		s.gpuObservedAt = time.Time{}
 	}
+	s.viewedAt = now
+	s.maybeGPULocked(context.Background(), now)
 	out := Snapshot{
 		Cores:           runtime.NumCPU(),
 		MemTotal:        s.last.MemTotal,
 		SwapUsed:        s.last.SwapUsed,
 		SwapTotal:       s.last.SwapTotal,
-		Load:            s.last.Load,
+		Load:            slices.Clone(s.last.Load),
 		IntervalSeconds: s.opts.Interval.Seconds(),
 		History:         append([]Sample{}, s.history...),
-		GPUs:            append([]GPU{}, s.gpus...),
+		GPUs:            []GPU{},
 	}
-	if n := len(out.History); n > 0 {
-		cur := out.History[n-1]
-		cur.GPU = busiest(s.gpus)
+	if s.gpuFreshLocked(now) {
+		out.GPUs = cloneGPUs(s.gpus)
+	}
+	for i := range out.History {
+		smp := &out.History[i]
+		smp.CPUAt, smp.GPU, smp.GPUAt = clonePtr(smp.CPUAt), clonePtr(smp.GPU), clonePtr(smp.GPUAt)
+	}
+	if n := len(s.history); n > 0 {
+		cur := s.history[n-1]
+		cur.CPUAt = clonePtr(cur.CPUAt)
+		cur.setGPU(s.currentGPULocked(now))
 		out.Current = &cur
 	}
 	if s.err != nil {
 		out.Error = s.err.Error()
 	}
 	return out
+}
+
+func networkRates(a, b Counters, dt float64) (rx, tx float64, valid bool) {
+	if a.NetworkMissing || b.NetworkMissing {
+		return 0, 0, false
+	}
+	if a.Interfaces == nil && b.Interfaces == nil {
+		return rate(a.NetRx, b.NetRx, dt), rate(a.NetTx, b.NetTx, dt), true
+	}
+	for name, current := range b.Interfaces {
+		if previous, ok := a.Interfaces[name]; ok {
+			rx += rate(previous.Rx, current.Rx, dt)
+			tx += rate(previous.Tx, current.Tx, dt)
+			valid = true
+		}
+	}
+	return rx, tx, valid || (a.Interfaces != nil && b.Interfaces != nil && len(a.Interfaces) == 0 && len(b.Interfaces) == 0)
 }
 
 func rate(a, b uint64, dt float64) float64 {
@@ -275,13 +370,19 @@ func clampPct(v float64) float64 {
 	return max(0, min(100, v))
 }
 
-func busiest(gpus []GPU) *float64 {
-	var best *float64
-	for _, g := range gpus {
-		if g.Util != nil && (best == nil || *g.Util > *best) {
-			v := *g.Util
-			best = &v
-		}
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
 	}
-	return best
+	v := *p
+	return &v
+}
+
+func cloneGPUs(gpus []GPU) []GPU {
+	out := append([]GPU{}, gpus...)
+	for i := range out {
+		g := &out[i]
+		g.Util, g.Encoder, g.Decoder = clonePtr(g.Util), clonePtr(g.Encoder), clonePtr(g.Decoder)
+	}
+	return out
 }

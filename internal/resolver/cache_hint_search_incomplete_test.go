@@ -83,14 +83,9 @@ func TestSearchCacheHintsIncompleteCoverage(t *testing.T) {
 		case tc.follower && len(calls) != 0:
 			t.Fatalf("%s: a search on a shared indexer answer asked %v", tc.name, calls)
 		}
-		svc.mu.RLock()
-		n := len(svc.searchCache)
-		svc.mu.RUnlock()
-		if tc.follower && n == 0 {
-			t.Fatalf("%s: the search on a complete shared answer was not cached", tc.name)
-		}
-		if !tc.follower && n != 0 {
-			t.Fatalf("%s: the incomplete search was cached", tc.name)
+		entry, ok := svc.searchEntryFor(req)
+		if !ok || entry.incomplete == tc.follower || len(entry.results) == 0 {
+			t.Fatalf("%s: unexpected cached answer: hit=%t incomplete=%t results=%d", tc.name, ok, entry.incomplete, len(entry.results))
 		}
 	}
 }

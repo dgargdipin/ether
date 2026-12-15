@@ -33,28 +33,28 @@ func TestJellyfinUserDataKeyIsDashed(t *testing.T) {
 func TestPre1970PremiereAndDateAdded(t *testing.T) {
 	i := &instance{protocol: "jellyfin"}
 	released := time.Date(1942, 11, 26, 0, 0, 0, 0, time.UTC)
-	item := i.itemDTO(frontend.Title{Key: core.MovieKey(289), Type: "movie", Title: "Casablanca", Released: released}, frontend.WatchStatus{})
+	item := i.itemDTO(nil, frontend.Title{Key: core.MovieKey(289), Type: "movie", Title: "Casablanca", Released: released}, frontend.WatchStatus{})
 	if item["PremiereDate"] != wireTime(released) || item["DateCreated"] != wireTime(released) {
 		t.Fatalf("movie premiere %v created %v", item["PremiereDate"], item["DateCreated"])
 	}
 	aired := time.Date(1960, 12, 9, 0, 0, 0, 0, time.UTC)
-	episode := i.itemDTO(frontend.Title{Key: core.EpisodeKey(91759, 1, 1), Type: "episode", Season: 1, Episode: 1, Released: aired}, frontend.WatchStatus{})
+	episode := i.itemDTO(nil, frontend.Title{Key: core.EpisodeKey(91759, 1, 1), Type: "episode", Season: 1, Episode: 1, Released: aired}, frontend.WatchStatus{})
 	if episode["PremiereDate"] != wireTime(aired) || episode["DateCreated"] != wireTime(aired) {
 		t.Fatalf("episode premiere %v created %v", episode["PremiereDate"], episode["DateCreated"])
 	}
-	unknown := i.itemDTO(frontend.Title{Key: core.MovieKey(1), Type: "movie", Title: "Undated"}, frontend.WatchStatus{})
+	unknown := i.itemDTO(nil, frontend.Title{Key: core.MovieKey(1), Type: "movie", Title: "Undated"}, frontend.WatchStatus{})
 	if _, ok := unknown["PremiereDate"]; ok || unknown["DateCreated"] != nil {
 		t.Fatalf("unknown dates %#v", unknown)
 	}
 	theatrical := time.Date(1943, 1, 15, 0, 0, 0, 0, time.UTC)
-	split := i.itemDTO(frontend.Title{Key: core.MovieKey(289), Type: "movie", Title: "Casablanca", Year: 1942, Released: theatrical}, frontend.WatchStatus{})
+	split := i.itemDTO(nil, frontend.Title{Key: core.MovieKey(289), Type: "movie", Title: "Casablanca", Year: 1942, Released: theatrical}, frontend.WatchStatus{})
 	if split["ProductionYear"] != 1942 || split["PremiereDate"] != wireTime(theatrical) {
 		t.Fatalf("split year %v premiere %v", split["ProductionYear"], split["PremiereDate"])
 	}
-	future := time.Now().Add(48 * time.Hour).UTC()
-	later := i.itemDTO(frontend.Title{Key: core.MovieKey(2), Type: "movie", Title: "Later", Released: future}, frontend.WatchStatus{})
-	if later["PremiereDate"] != wireTime(future) || later["DateCreated"] != nil {
-		t.Fatalf("future premiere %v created %v", later["PremiereDate"], later["DateCreated"])
+	future := time.Date(2099, 11, 21, 0, 0, 0, 0, time.UTC)
+	later := i.itemDTO(nil, frontend.Title{Key: core.MovieKey(2), Type: "movie", Title: "Later", Released: future}, frontend.WatchStatus{})
+	if later["PremiereDate"] != wireTime(future) || later["DateCreated"] != nil || later["LocationType"] != "Virtual" || later["Overview"] != "Coming 21 Nov 2099 · not playable yet" {
+		t.Fatalf("future movie DTO %#v", later)
 	}
 }
 
@@ -165,7 +165,7 @@ func TestJellyfinMovieAndEpisodeSourcesLookLikeFiles(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &listed) != nil || len(listed.Items) != 1 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	assertJellyfinFile(t, listed.Items[0], "/Movies/Arrival (2016)/Arrival (2016).mkv")
+	assertJellyfinFile(t, listed.Items[0], "/Videos/"+ids.RatingKeyGUID(movie.Key)+"/stream?Static=true")
 
 	w = httptest.NewRecorder()
 	r = httptest.NewRequest(http.MethodGet, "/Shows/"+ids.RatingKeyGUID(show)+"/Episodes?Fields=MediaSources", nil)
@@ -175,7 +175,7 @@ func TestJellyfinMovieAndEpisodeSourcesLookLikeFiles(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &episodes) != nil || len(episodes.Items) != 1 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	assertJellyfinFile(t, episodes.Items[0], "/TV/Coronation Street/Season 01/Coronation Street - S01E01.mkv")
+	assertJellyfinFile(t, episodes.Items[0], "/Videos/"+ids.RatingKeyGUID(episode.Key)+"/stream?Static=true")
 }
 
 func assertJellyfinFile(t *testing.T, item map[string]any, path string) {
@@ -186,7 +186,7 @@ func assertJellyfinFile(t *testing.T, item map[string]any, path string) {
 	}
 	source := sources[0].(map[string]any)
 	streams, _ := source["MediaStreams"].([]any)
-	if source["Protocol"] != "File" || source["IsRemote"] != false || source["Path"] != path || source["Container"] != "mkv" || len(streams) < 1 {
+	if source["Protocol"] != "Http" || source["IsRemote"] != true || source["Path"] != path || source["Container"] != "mkv" || len(streams) < 1 {
 		t.Fatal(source["Protocol"], source["IsRemote"], source["Path"], source["Container"], len(streams))
 	}
 }
@@ -547,7 +547,7 @@ func TestJellyfinNextUpUsesContinueEpisodes(t *testing.T) {
 	r.Header.Set("X-Emby-Token", "grant")
 	inst.Handler().ServeHTTP(w, r)
 	var body struct{ Items []map[string]any }
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Items) != 1 || body.Items[0]["Name"] != "Two" || body.Items[0]["SeriesName"] != "The Scene" {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Items) != 0 {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
@@ -672,25 +672,25 @@ func TestJellyfinUnplayedCountUsesEpisodeWatchState(t *testing.T) {
 
 func TestJellyfinEpisodeParentsComeFromTheTitle(t *testing.T) {
 	i := &instance{protocol: "jellyfin"}
-	encoded := i.itemDTO(frontend.Title{Key: core.EpisodeKey(42, 1, 3), Type: "episode", Title: "Pilot", ShowKey: core.ShowKey(42), ParentKey: core.SeasonKey(42, 1), Season: 1, Episode: 3}, frontend.WatchStatus{})
+	encoded := i.itemDTO(nil, frontend.Title{Key: core.EpisodeKey(42, 1, 3), Type: "episode", Title: "Pilot", ShowKey: core.ShowKey(42), ParentKey: core.SeasonKey(42, 1), Season: 1, Episode: 3}, frontend.WatchStatus{})
 	showID := ids.RatingKeyGUID(core.ShowKey(42))
 	seasonID := ids.RatingKeyGUID(core.SeasonKey(42, 1))
 	if encoded["SeriesId"] != showID || encoded["SeasonId"] != seasonID || encoded["ParentId"] != seasonID || encoded["SeasonName"] != "Season 1" {
 		t.Fatal(encoded["SeriesId"], encoded["SeasonId"], encoded["ParentId"], encoded["SeasonName"])
 	}
 	allocated, _ := core.AllocatedKey(core.KindEpisode, 8)
-	named := i.itemDTO(frontend.Title{Key: allocated, Type: "episode", ShowKey: core.ShowKey(42), ParentKey: core.SeasonKey(42, 1), ShowTitle: "Show", SeasonTitle: "The Beginning", Season: 1, Episode: 3}, frontend.WatchStatus{})
+	named := i.itemDTO(nil, frontend.Title{Key: allocated, Type: "episode", ShowKey: core.ShowKey(42), ParentKey: core.SeasonKey(42, 1), ShowTitle: "Show", SeasonTitle: "The Beginning", Season: 1, Episode: 3}, frontend.WatchStatus{})
 	if named["SeriesName"] != "Show" || named["SeasonName"] != "The Beginning" || named["SeasonId"] != seasonID {
 		t.Fatal(named["SeriesName"], named["SeasonName"], named["SeasonId"])
 	}
-	movie := i.itemDTO(frontend.Title{Key: core.MovieKey(3), Type: "movie", Title: "Film"}, frontend.WatchStatus{})
+	movie := i.itemDTO(nil, frontend.Title{Key: core.MovieKey(3), Type: "movie", Title: "Film"}, frontend.WatchStatus{})
 	if _, ok := movie["SeriesId"]; ok {
 		t.Fatal(movie["SeriesId"])
 	}
 	if _, ok := movie["SeasonId"]; ok {
 		t.Fatal(movie["SeasonId"])
 	}
-	show := i.itemDTO(frontend.Title{Key: core.ShowKey(42), Type: "show", Title: "Show", Studios: []string{"A24"}}, frontend.WatchStatus{})
+	show := i.itemDTO(nil, frontend.Title{Key: core.ShowKey(42), Type: "show", Title: "Show", Studios: []string{"A24"}}, frontend.WatchStatus{})
 	i.shapeJellyfinItem(nil, nil, show, frontend.Title{Type: "show", Studios: []string{"A24"}})
 	data, _ := show["UserData"].(map[string]any)
 	if data["PlayedPercentage"] != float64(0) {
@@ -1337,7 +1337,7 @@ func TestJellyfinPersonsHonourSearchTerm(t *testing.T) {
 	r.Header.Set("X-Emby-Token", "grant")
 	inst.Handler().ServeHTTP(w, r)
 	body := w.Body.String()
-	if w.Code != 200 || asked.Query != "star" || asked.Limit != 24 || !strings.Contains(body, `"Name":"Ringo Starr"`) || !strings.Contains(body, `"Type":"Person"`) || !strings.Contains(body, `"TotalRecordCount":2`) {
+	if w.Code != 200 || asked.Query != "star" || asked.Limit != searchPeoplePool || !strings.Contains(body, `"Name":"Ringo Starr"`) || !strings.Contains(body, `"Type":"Person"`) || !strings.Contains(body, `"TotalRecordCount":2`) {
 		t.Fatal(w.Code, asked, body)
 	}
 }

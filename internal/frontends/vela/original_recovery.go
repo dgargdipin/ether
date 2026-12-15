@@ -19,8 +19,9 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 		return
 	}
 	source, seek, item, caps := s.source, s.seek, s.item, s.declaredCaps
+	recapPreview := s.client.Features.RecapPreviewMarkers
 	active := s.active
-	formats := append([]string(nil), s.subtitleFormats...)
+	client := s.client
 	s.mu.Unlock()
 
 	access := frontend.SessionAccess{Viewer: v, Device: device, Protocol: "vela"}
@@ -57,13 +58,13 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 			path["originalVideo"] = facts
 		}
 	}
-	audio, subtitles, selectedAudio, selectedSub := i.playbackTracks(ctx, access, id, state.Media, state.Decision, state.Decision.SubtitleStream, original, formats, false)
-	markers := i.skipMarkers(ctx, item, state.Media)
+	audio, subtitles, selectedAudio, selectedSub := i.playbackTracks(ctx, access, id, state.Media, state.Decision, state.Decision.SubtitleStream, client.usesEmbeddedSubtitles(path), client, false)
+	markers := i.skipMarkers(ctx, item, state.Media, recapPreview)
 	if active.autoReason != "" && active.release.ID != state.ReleaseID {
 		active.autoReason = frontend.AutoSourceSelection
 	}
 	active.release, active.media = frontend.Release{ID: state.ReleaseID}, state.Media
-	active.releaseName = state.ReleaseName
+	active.releaseName, active.sourceOrigin = state.ReleaseName, state.Origin
 	versionPlan := object{}
 	cold, sources := i.attachPlaybackVersions(ctx, v, device, item, caps, active, versionPlan)
 
@@ -74,6 +75,7 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 	}
 	s.media, s.active, s.position = state.Media, active, state.Position
 	s.canBurn, s.qualityRungs = false, nil
+	s.adaptiveOffered, s.adaptiveOfferOmitted, s.adaptiveUnavailable = false, false, ""
 	s.versionsCold, s.versionSources = cold, sources
 	applyVersionPlan(s.plan, versionPlan)
 	delete(s.plan, "serverHandoff")
@@ -83,12 +85,11 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 	if selectedAudio != "" {
 		s.plan["selectedAudioTrackId"] = selectedAudio
 	}
-	s.plan["selectedSubtitleTrackId"] = selectedSub
+	s.setSubtitleSelection(state.Decision.SubtitleStream, selectedSub)
 	s.plan["chapters"], s.plan["durationSeconds"] = chapters(state.Media), state.Media.Duration.Seconds()
 	s.plan["fallback"] = object{"state": "unsupported"}
 	delete(s.plan, "qualityLimitations")
 	delete(s.plan, "sourceFailure")
-	s.plan["sourceOrigin"] = state.Origin
 	s.plan["replacementSourceId"] = state.Revision
 	setSkipMarkers(s.plan, markers)
 	s.retainDiagnostics()

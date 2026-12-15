@@ -608,7 +608,7 @@
       "source": "MDBList"
     },
     "hint": {
-      "source": "A public MDBList URL"
+      "source": "A public or shared MDBList link"
     },
     "icon": "list-video",
     "order": 130,

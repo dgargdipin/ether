@@ -16,12 +16,13 @@ import (
 func (m *Manager) SetSeekPreviewTap(previews *Thumbnails) { m.seekPreviews.Store(previews) }
 
 type previewTap struct {
-	store  *Thumbnails
-	source string
-	job    *thumbJob
-	at     time.Duration
-	path   string
-	done   chan struct{}
+	store   *Thumbnails
+	source  string
+	job     *thumbJob
+	current func() bool
+	at      time.Duration
+	path    string
+	done    chan struct{}
 }
 
 func (m *Manager) appendPreviewTap(spec runSpec, args []string, sequence int) ([]string, *previewTap) {
@@ -32,7 +33,7 @@ func (m *Manager) appendPreviewTap(spec runSpec, args []string, sequence int) ([
 		return args, nil
 	}
 	video := spec.Info.Video()
-	if video == nil {
+	if video == nil || keepsHDR(video) && !spec.Features.hasFilter("lut3d") {
 		return args, nil
 	}
 	at := (spec.Start + t.interval - 1) / t.interval * t.interval
@@ -43,7 +44,12 @@ func (m *Manager) appendPreviewTap(spec runSpec, args []string, sequence int) ([
 	if tap == nil {
 		return args, nil
 	}
-	filter := "select='gte(t," + strconv.FormatFloat((at-spec.Start).Seconds(), 'f', 6, 64) + ")'," + previewScale(t.width)
+	picture, err := previewPictureFilter(t.width, video, tap.path+".cube")
+	if err != nil {
+		tap.finish(nil)
+		return args, nil
+	}
+	filter := "select='gte(t," + strconv.FormatFloat((at-spec.Start).Seconds(), 'f', 6, 64) + ")'," + picture
 	args = append(args, "-map", inputStream(spec, video), "-vf", filter,
 		"-c:v", "mjpeg", "-q:v", strconv.Itoa(t.quality), "-threads", "1", "-frames:v", "1",
 		"-fps_mode", "passthrough", "-f", "image2", "-update", "1", "-atomic_writing", "1", tap.path)
@@ -58,7 +64,7 @@ func (t *Thumbnails) claimPreviewTap(input, dir string, sequence int, at time.Du
 	}
 	for key, job := range t.running {
 		src := job.source
-		if job.canceled || job.tap != nil || src.InputURL != input || at >= src.Info.Duration || src.Request == nil {
+		if job.canceled || job.previewDone || job.tap != nil || src.LocalLifetime != nil || src.InputURL != input || at >= src.Info.Duration || src.Request == nil {
 			continue
 		}
 		req := src.Request
@@ -73,7 +79,7 @@ func (t *Thumbnails) claimPreviewTap(input, dir string, sequence int, at time.Du
 			continue
 		}
 		tap := &previewTap{
-			store: t, source: key, job: job, at: at, done: make(chan struct{}),
+			store: t, source: key, job: job, current: src.Current, at: at, done: make(chan struct{}),
 			path: filepath.Join(dir, fmt.Sprintf("seek-preview-%d.jpg", sequence)),
 		}
 		job.tap = tap
@@ -95,12 +101,12 @@ func (p *previewTap) collect(exited bool) bool {
 }
 
 func (p *previewTap) finish(raw []byte) {
+	_ = os.Remove(p.path + ".cube")
 	if raw != nil {
 		_ = os.Remove(p.path)
 	}
 	raw = limitPreviewJPEG(raw)
-	current := p.job.source.Current
-	valid := len(raw) > 0 && (current == nil || current())
+	valid := len(raw) > 0 && (p.current == nil || p.current())
 	t := p.store
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -108,14 +114,8 @@ func (p *previewTap) finish(raw []byte) {
 		return
 	}
 	p.job.tap = nil
-	if valid && !t.disabled && !p.job.canceled && t.running[p.source] == p.job {
-		entry := t.entries[p.source]
-		if len(entry.frames[p.at]) == 0 {
-			entry.frames[p.at] = raw
-			entry.bytes += int64(len(raw))
-			t.bumpRevisionLocked(entry)
-			p.job.tapPublished = true
-		}
+	if valid && t.running[p.source] == p.job {
+		t.publishPreviewLocked(p.source, p.at, raw)
 	}
 	close(p.done)
 }

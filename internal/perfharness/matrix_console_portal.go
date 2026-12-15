@@ -17,6 +17,7 @@ func matrixConsolePortalScenarios() []Step {
 		{Name: "fixture create portal invitation", Method: http.MethodPost, Path: "/me/invite", Headers: portal, Discover: discoverConsoleInvite},
 		{Name: "fixture redeem portal invitation", Method: http.MethodPost, Path: "/me/invite/redeem", Body: `{"secret":"{consolePortalInvite}"}`, Discover: discoverConsoleScratchPortalToken},
 		{Name: "fixture set portal episode alerts", Method: http.MethodPost, Path: "/me/favorite-episode-alert", Headers: portal, Body: `{"enabled":false}`},
+		{Name: "fixture set portal contact info", Method: http.MethodPut, Path: "/me/contact-info", Headers: portal, Body: `{"email":"viewer@example.com"}`},
 		{Name: "fixture set portal favorites mirror", Method: http.MethodPost, Path: "/me/favorites-mirror", Headers: portal, Body: `{"enabled":true}`},
 		{Name: "fixture approve portal Quick Connect", Method: http.MethodPost, Path: "/me/quickconnect", Headers: portal, Body: `{"code":"{consolePortalQuickCode}"}`},
 		{Name: "fixture disconnect portal Trakt", Method: http.MethodPost, Path: "/me/trakt/disconnect", Headers: portal},

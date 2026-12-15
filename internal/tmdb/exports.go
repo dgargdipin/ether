@@ -99,7 +99,7 @@ type Exports struct {
 	backoff time.Duration
 
 	mu    sync.Mutex
-	kinds map[ExportKind]*sync.Mutex
+	kinds map[ExportKind]*exportCache
 }
 
 // ExportOption customises Exports.
@@ -125,93 +125,119 @@ func NewExports(dir string, log *slog.Logger, opts ...ExportOption) *Exports {
 		log = slog.Default()
 	}
 	e := &Exports{dir: dir, base: DefaultExportBaseURL, log: log, now: time.Now, backoff: 5 * time.Second,
-		client: egress.Client(egress.CapMetadata, 10*time.Minute), kinds: map[ExportKind]*sync.Mutex{}}
+		client: egress.Client(egress.CapMetadata, 10*time.Minute), kinds: map[ExportKind]*exportCache{}}
 	for _, fn := range opts {
 		fn(e)
 	}
 	return e
 }
 
-func (e *Exports) kindLock(kind ExportKind) *sync.Mutex {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	m := e.kinds[kind]
-	if m == nil {
-		m = &sync.Mutex{}
-		e.kinds[kind] = m
-	}
-	return m
+// The gate covers selection and verification, while each caller owns its
+// open snapshot. Replacing a cache entry cannot change an active reader.
+type exportCache struct {
+	gate     chan struct{}
+	verified map[bool]os.FileInfo // keyed by whether the reader decodes names
 }
 
-// Each calls fn for every row of the newest available export of kind: the
-// newest published day it can download, else the kept copy if it is at most
-// two weeks old. The file is verified (complete gzip, at most 1% malformed
-// lines) before any row is passed on. fn's error stops the stream.
+func (e *Exports) kindCache(kind ExportKind) *exportCache {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cache := e.kinds[kind]
+	if cache == nil {
+		cache = &exportCache{gate: make(chan struct{}, 1), verified: make(map[bool]os.FileInfo, 2)}
+		e.kinds[kind] = cache
+	}
+	return cache
+}
+
+// Each calls fn for every row of the newest available export of kind:
+// the newest published day it can download, else a verified kept copy
+// at most two weeks old. fn's error stops the stream.
 func (e *Exports) Each(ctx context.Context, kind ExportKind, fn func(ExportRow) error) (ExportInfo, error) {
-	return e.each(ctx, kind, func(r io.Reader) (int, int, error) { return ParseExport(r, fn) })
+	var named func(ExportRow, string) error
+	if fn != nil {
+		named = func(row ExportRow, _ string) error { return fn(row) }
+	}
+	return e.each(ctx, kind, named, false)
 }
 
 // EachNamed is Each with each row's original title or name.
 func (e *Exports) EachNamed(ctx context.Context, kind ExportKind, fn func(ExportRow, string) error) (ExportInfo, error) {
-	return e.each(ctx, kind, func(r io.Reader) (int, int, error) { return ParseExportNamed(r, fn) })
+	return e.each(ctx, kind, fn, true)
 }
 
-func (e *Exports) each(ctx context.Context, kind ExportKind, parse func(io.Reader) (int, int, error)) (ExportInfo, error) {
-	path, info, err := e.latest(ctx, kind)
-	if err != nil {
-		return info, err
-	}
-	f, err := os.Open(path)
+func (e *Exports) each(ctx context.Context, kind ExportKind, fn func(ExportRow, string) error, names bool) (ExportInfo, error) {
+	f, info, err := e.latest(ctx, kind, names)
 	if err != nil {
 		return info, err
 	}
 	defer f.Close()
-	rows, bad, err := parse(f)
-	info.Rows, info.Malformed = rows, bad
+	info.Rows, info.Malformed, err = parseExport(ctx, f, fn, names)
 	return info, err
 }
 
-func (e *Exports) latest(ctx context.Context, kind ExportKind) (string, ExportInfo, error) {
-	lock := e.kindLock(kind)
-	lock.Lock()
-	defer lock.Unlock()
+func (e *Exports) latest(ctx context.Context, kind ExportKind, names bool) (*os.File, ExportInfo, error) {
 	info := ExportInfo{Kind: kind}
-	if err := os.MkdirAll(e.dir, 0o755); err != nil {
-		return "", info, err
+	cache := e.kindCache(kind)
+	select {
+	case <-ctx.Done():
+		return nil, info, ctx.Err()
+	case cache.gate <- struct{}{}:
 	}
-	keptPath, keptDay := e.kept(kind)
+	defer func() { <-cache.gate }()
+	if err := ctx.Err(); err != nil {
+		return nil, info, err
+	}
+	if err := os.MkdirAll(e.dir, 0o755); err != nil {
+		return nil, info, err
+	}
+
 	today := e.now().UTC().Truncate(24 * time.Hour)
 	var lastErr error
-	for back := 0; back <= exportLookback; back++ {
-		day := today.AddDate(0, 0, -back)
-		if !keptDay.IsZero() && !day.After(keptDay) {
-			break // the kept copy is this day or newer
+	// Walk only the usable UTC days. Try acquisition on each recent day
+	// after rejecting its damaged copy, before falling back to an older day.
+	for back := 0; time.Duration(back)*24*time.Hour <= exportMaxAge; back++ {
+		if err := ctx.Err(); err != nil {
+			return nil, info, err
 		}
-		path, err := e.download(ctx, kind, day)
+		day := today.AddDate(0, 0, -back)
+		path := filepath.Join(e.dir, exportFileName(kind, day))
+		f, err := cache.open(ctx, path, names)
 		if err == nil {
-			if keptPath != "" && keptPath != path {
-				_ = os.Remove(keptPath)
-			}
-			info.Day = day
-			return path, info, nil
+			info.Day, info.Cached = day, true
+			return f, info, nil
 		}
 		if ctx.Err() != nil {
-			return "", info, ctx.Err()
+			return nil, info, ctx.Err()
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			lastErr = err
+			e.log.Warn("tmdb: daily export cache", "kind", kind, "day", day.Format(time.DateOnly), "err", err)
+		}
+		if back > exportLookback {
+			continue
+		}
+		f, err = e.download(ctx, cache, path, names)
+		if err == nil {
+			if previous := e.previousExport(kind, day); previous != "" {
+				_ = os.Remove(previous)
+			}
+			info.Day = day
+			return f, info, nil
+		}
+		if ctx.Err() != nil {
+			return nil, info, ctx.Err()
 		}
 		var nf *exportNotPublished
 		if !errors.As(err, &nf) {
 			lastErr = err
-			e.log.Warn("tmdb: daily export download", "kind", kind, "day", day.Format("2006-01-02"), "err", err)
+			e.log.Warn("tmdb: daily export download", "kind", kind, "day", day.Format(time.DateOnly), "err", err)
 		}
-	}
-	if keptPath != "" && today.Sub(keptDay) <= exportMaxAge {
-		info.Day, info.Cached = keptDay, true
-		return keptPath, info, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no file published in the last %d days", exportLookback+1)
 	}
-	return "", info, fmt.Errorf("%w: %s: %v", ErrExportUnavailable, kind, lastErr)
+	return nil, info, fmt.Errorf("%w: %s: %v", ErrExportUnavailable, kind, lastErr)
 }
 
 type exportNotPublished struct{ status int }
@@ -222,52 +248,112 @@ func exportFileName(kind ExportKind, day time.Time) string {
 	return fmt.Sprintf("%s_%s.json.gz", kind, day.Format("01_02_2006"))
 }
 
-// kept finds the newest verified copy of kind in dir.
-func (e *Exports) kept(kind ExportKind) (string, time.Time) {
+// previousExport finds the predecessor to remove after a successful download.
+func (e *Exports) previousExport(kind ExportKind, day time.Time) string {
 	matches, _ := filepath.Glob(filepath.Join(e.dir, string(kind)+"_??_??_????.json.gz"))
-	var best string
-	var bestDay time.Time
-	for _, m := range matches {
-		name := strings.TrimSuffix(filepath.Base(m), ".json.gz")
-		day, err := time.Parse("01_02_2006", strings.TrimPrefix(name, string(kind)+"_"))
-		if err != nil {
-			continue
-		}
-		if day.After(bestDay) {
-			best, bestDay = m, day
+	var path string
+	var best time.Time
+	for _, match := range matches {
+		name := strings.TrimSuffix(filepath.Base(match), ".json.gz")
+		d, err := time.Parse("01_02_2006", strings.TrimPrefix(name, string(kind)+"_"))
+		if err == nil && d.Before(day) && d.After(best) {
+			path, best = match, d
 		}
 	}
-	return best, bestDay
+	return path
+}
+
+func sameExport(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) &&
+		a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+func (c *exportCache) open(ctx context.Context, path string, names bool) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	stat, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := c.verify(ctx, f, stat, names); err != nil {
+		f.Close()
+		if ctx.Err() == nil {
+			// Do not quarantine a replacement installed while we were reading.
+			if current, err := os.Stat(path); err == nil && sameExport(stat, current) {
+				_ = os.Rename(path, path+".invalid")
+			}
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// verify accepts the same bytes from disk and from a download, and rewinds
+// the verified descriptor for streaming. The memo is local to the kind.
+func (c *exportCache) verify(ctx context.Context, f *os.File, stat os.FileInfo, names bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if sameExport(c.verified[names], stat) {
+		return nil
+	}
+	if !stat.Mode().IsRegular() || stat.Size() > exportMaxBytes {
+		return fmt.Errorf("verify: invalid export file or size")
+	}
+	rows, bad, err := parseExport(ctx, f, nil, names)
+	if err != nil {
+		return fmt.Errorf("verify: %w", err)
+	}
+	if rows == 0 || float64(bad) > exportMaxBadShare*float64(rows+bad) {
+		return fmt.Errorf("verify: %d rows, %d malformed lines", rows, bad)
+	}
+	current, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !sameExport(stat, current) {
+		return fmt.Errorf("verify: export changed while reading")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	c.verified[names] = current
+	return nil
 }
 
 // download fetches one day's file to a temporary file, verifies it and
 // renames it into place. Transient failures are retried with backoff.
-func (e *Exports) download(ctx context.Context, kind ExportKind, day time.Time) (string, error) {
-	name := exportFileName(kind, day)
-	final := filepath.Join(e.dir, name)
+func (e *Exports) download(ctx context.Context, cache *exportCache, final string, names bool) (*os.File, error) {
+	url := e.base + "/" + filepath.Base(final)
 	delay := e.backoff
 	var err error
 	for attempt := 1; attempt <= exportAttempts; attempt++ {
-		err = e.fetchOnce(ctx, e.base+"/"+name, final)
+		err = e.fetchOnce(ctx, cache, url, final, names)
+		if err == nil {
+			return cache.open(ctx, final, names)
+		}
 		var nf *exportNotPublished
-		if err == nil || errors.As(err, &nf) || ctx.Err() != nil {
-			return final, err
+		if errors.As(err, &nf) || ctx.Err() != nil {
+			return nil, err
 		}
 		if attempt < exportAttempts {
 			t := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
 				t.Stop()
-				return "", ctx.Err()
+				return nil, ctx.Err()
 			case <-t.C:
 			}
 			delay *= 4
 		}
 	}
-	return "", err
+	return nil, err
 }
 
-func (e *Exports) fetchOnce(ctx context.Context, url, final string) error {
+func (e *Exports) fetchOnce(ctx context.Context, cache *exportCache, url, final string, names bool) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -317,12 +403,15 @@ func (e *Exports) fetchOnce(ctx context.Context, url, final string) error {
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	rows, bad, err := ParseExport(tmp, nil)
+	stat, err := tmp.Stat()
 	if err != nil {
-		return fmt.Errorf("verify: %w", err)
+		return err
 	}
-	if rows == 0 || float64(bad) > exportMaxBadShare*float64(rows+bad) {
-		return fmt.Errorf("verify: %d rows, %d malformed lines", rows, bad)
+	if err := cache.verify(ctx, tmp, stat, names); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
@@ -347,13 +436,13 @@ func ParseExport(r io.Reader, fn func(ExportRow) error) (rows, malformed int, er
 	if fn != nil {
 		named = func(row ExportRow, _ string) error { return fn(row) }
 	}
-	return parseExport(r, named, false)
+	return parseExport(context.Background(), r, named, false)
 }
 
 // ParseExportNamed is ParseExport that also passes each row's original
 // title (movies) or original name (series).
 func ParseExportNamed(r io.Reader, fn func(ExportRow, string) error) (rows, malformed int, err error) {
-	return parseExport(r, fn, true)
+	return parseExport(context.Background(), r, fn, true)
 }
 
 type exportLine struct {
@@ -362,7 +451,10 @@ type exportLine struct {
 	OriginalName  string `json:"original_name"`
 }
 
-func parseExport(r io.Reader, fn func(ExportRow, string) error, names bool) (rows, malformed int, err error) {
+func parseExport(ctx context.Context, r io.Reader, fn func(ExportRow, string) error, names bool) (rows, malformed int, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	zr, err := gzip.NewReader(r)
 	if err != nil {
 		return 0, 0, fmt.Errorf("export: %w", err)
@@ -370,18 +462,24 @@ func parseExport(r io.Reader, fn func(ExportRow, string) error, names bool) (row
 	defer zr.Close()
 	br := bufio.NewReaderSize(zr, exportMaxLine)
 	for {
+		if err := ctx.Err(); err != nil {
+			return rows, malformed, err
+		}
 		line, rerr := br.ReadSlice('\n')
 		if errors.Is(rerr, bufio.ErrBufferFull) {
 			// Over-long line: skip to its end.
 			malformed++
 			for errors.Is(rerr, bufio.ErrBufferFull) {
+				if err := ctx.Err(); err != nil {
+					return rows, malformed, err
+				}
 				_, rerr = br.ReadSlice('\n')
 			}
 			if rerr != nil && !errors.Is(rerr, io.EOF) {
 				return rows, malformed, fmt.Errorf("export: %w", rerr)
 			}
 			if rerr != nil {
-				return rows, malformed, nil
+				return rows, malformed, ctx.Err()
 			}
 			continue
 		}
@@ -406,6 +504,9 @@ func parseExport(r io.Reader, fn func(ExportRow, string) error, names bool) (row
 					if name == "" {
 						name = row.OriginalName
 					}
+					if err := ctx.Err(); err != nil {
+						return rows, malformed, err
+					}
 					if err := fn(row.ExportRow, name); err != nil {
 						return rows, malformed, err
 					}
@@ -413,7 +514,7 @@ func parseExport(r io.Reader, fn func(ExportRow, string) error, names bool) (row
 			}
 		}
 		if rerr != nil {
-			return rows, malformed, nil
+			return rows, malformed, ctx.Err()
 		}
 	}
 }

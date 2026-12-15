@@ -39,26 +39,63 @@ func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.Ratin
 		}
 	}
 	m.mu.Unlock()
-	now := m.now()
 	watching := viewingSession(sessions)
+	if state == "stopped" {
+		m.applyPlaybackProgress(sessions, watching, position, state, false)
+	} else if watching != nil {
+		// An item report has no source identity. Give it to the current
+		// delivery only, so an older release or a plan cannot inherit its lease.
+		m.applyPlaybackProgress([]*session{watching}, watching, position, state, false)
+	}
+}
+
+// PlaybackSessionProgress applies a broker report only to its bound source.
+// The item-level fallback is for clients without a session binding.
+func (m *Manager) PlaybackSessionProgress(id string, position time.Duration, state string) {
+	if s := m.lookup(id); s != nil {
+		m.applyPlaybackProgress([]*session{s}, s, position, state, false)
+	}
+}
+
+// JellyfinSessionProgress preserves the player's explicit start report for
+// the bound source, including when its playhead is still at zero.
+func (m *Manager) JellyfinSessionProgress(id string, position time.Duration, state string, started bool) {
+	if s := m.lookup(id); s != nil {
+		m.applyPlaybackProgress([]*session{s}, s, position, state, started)
+	}
+}
+
+func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, position time.Duration, state string, started bool) {
+	now := m.now()
 	for _, s := range sessions {
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			continue
+		}
 		prevState := s.viewerState
 		prevPausedAt := s.pausedAt
 		prevPos := s.viewerPosition
 		prevProgressAt := s.lastProgressAt
 		stateChanged := s.viewerAt.IsZero() || s.viewerState != state
 		newPos := max(0, position)
-		s.viewing.observe(now, newPos, state, s == watching)
+		if s.caps.Protocol == "jellyfin" && state == "stopped" && position == 0 {
+			newPos = prevPos // a bare stop carries no playhead
+		}
+		if !s.caps.NoPlaybackTelemetry {
+			if s.caps.Protocol == "jellyfin" {
+				s.exp.observeJellyfinStart(now, newPos, state, started, s.mediaBytes.Load() > 0, prevState == "playing")
+			}
+			s.exp.observe(now, !s.caps.InferBuffering && s.caps.Protocol != "jellyfin", newPos, state)
+		}
+		s.observeViewing(now, newPos, state, s == watching)
+		m.confirmRedirect(s, newPos, state, now)
 		s.viewerPosition = newPos
 		s.viewerAt = now
 		s.lastProgressAt = now
 		s.setViewerStateLocked(state, now)
 		if state == "paused" || state == "stopped" {
 			s.invalidateDirectRetryLocked()
-		}
-		if !s.caps.NoPlaybackTelemetry {
-			s.exp.observe(now, !s.caps.InferBuffering, newPos, state)
 		}
 		if state == "playing" || state == "paused" {
 			s.lastActive = now
@@ -74,10 +111,13 @@ func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.Ratin
 			pausedRelease = s.cur.releaseID()
 		}
 		s.mu.Unlock()
+		if s == watching && prevState == "playing" && newPos > prevPos && (state == "playing" || state == "stopped") {
+			m.queueVideoLoudness(s, prevPos, newPos)
+		}
 		m.observeViewerVersionChoice(s, newPos, state, prevState)
 		m.observeProgressDomainEvents(s, prevState, prevPausedAt, prevPos, prevProgressAt, state, newPos, now)
 		m.noteTimelineStall(s, now)
-		m.observeTimelineStall(s, now)
+		m.observeTimelineStall(s, now, nil, playbackSpeedEvidence{})
 		if stateChanged {
 			m.emitEvent("progress", s, nil)
 		}
@@ -178,7 +218,7 @@ func (m *Manager) noteRepair(g *generation, event core.RepairEvent) core.RepairW
 		d.monitoring = true
 	}
 	d.mu.Unlock()
-	if event.Phase != "repaired" && event.Phase != "obsolete" {
+	if !event.PreparingAhead && event.Phase != "repaired" && event.Phase != "obsolete" {
 		m.prepareDamageAlternate(g)
 	}
 	if start {
@@ -258,7 +298,10 @@ func (m *Manager) monitorRepair(g *generation) {
 			}
 			ctx, cancel := context.WithTimeout(g.sess.stopCtx, m.opts.FailoverTimeout)
 			position, _, _ := m.repairHorizon(g, core.RepairEvent{Offset: -1})
-			_, err := m.failoverWith(ctx, g.sess, g, position, failoverOpts{reason: "repair cannot beat playback deadline", followPlayer: true, quietFailure: true, preserveBuffer: true, stillNeeded: func() bool { return m.repairMustSwitch(g) }})
+			_, err := m.failoverWith(ctx, g.sess, g, position, failoverOpts{
+				reason: "repair cannot beat playback deadline", followPlayer: true, quietFailure: true,
+				preserveBuffer: true, repairDeadline: true, stillNeeded: func() bool { return m.repairMustSwitch(g) },
+			})
 			cancel()
 			g.backgroundFailover.Store(false)
 			if err != nil {

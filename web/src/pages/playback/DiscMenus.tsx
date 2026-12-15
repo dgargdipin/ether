@@ -1,5 +1,7 @@
 import { Button, Progress, SettingsSection, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { useEffect, useState } from "react";
+import { ErrorPanel } from "../../components/feedback";
+import { useAsync } from "../../lib/hooks";
 import { SettingsRow } from "../../components/SettingsRow";
 import { t } from "../../i18n";
 import { apiFetch, errorMessage } from "../../lib/api";
@@ -9,7 +11,8 @@ export type BDJStatus = {
   state: "off" | "downloading" | "installed" | "failed" | "unavailable";
   enabled: boolean;
   locked: boolean;
-  lockReason?: "host" | "operator-policy" | "platform";
+  lockReason?: "operator-policy" | "platform";
+  hostProvided?: boolean;
   version?: string;
   size?: number;
   downloaded?: number;
@@ -29,7 +32,8 @@ const globalEndpoint = "/playback/disc-menus";
 const endpoint = "/playback/disc-menus/java";
 
 function statusText(status: BDJStatus): string {
-  if (status.lockReason === "host") return t("Provided by the host");
+  if (status.hostProvided)
+    return t("Some Blu-ray menus need Java. This install already includes it.");
   if (status.state === "unavailable") return t("Not available on this platform");
   if (status.state === "downloading")
     return t("Downloading {downloaded} of {size}", {
@@ -52,34 +56,35 @@ export function DiscMenus({
   policyLocked?: boolean;
   javaAllowed?: boolean;
 }) {
-  const [global, setGlobal] = useState<DiscMenusStatus | null>(null);
-  const [status, setStatus] = useState<BDJStatus | null>(null);
+  const globalRequest = useAsync(
+    (signal) => apiFetch<DiscMenusStatus>(globalEndpoint, { signal }),
+    [],
+  );
+  const javaRequest = useAsync(
+    (signal) => (javaAllowed ? apiFetch<BDJStatus>(endpoint, { signal }) : Promise.resolve(null)),
+    [javaAllowed],
+  );
+  const global = policyLocked ? { enabled: false, locked: true } : globalRequest.data;
+  const status = javaRequest.data;
+  const reloadJava = javaRequest.reload;
   const [busy, setBusy] = useState(false);
-  const load = () =>
-    Promise.all([apiFetch<DiscMenusStatus>(globalEndpoint), apiFetch<BDJStatus>(endpoint)]).then(
-      ([globalStatus, javaStatus]) => {
-        setGlobal(
-          policyLocked
-            ? { enabled: false, locked: true, lockReason: "operator-policy" }
-            : globalStatus,
-        );
-        setStatus(javaStatus);
-      },
-    );
-
   useEffect(() => {
-    void load();
-  }, []);
-  useEffect(() => {
-    if (status?.state !== "downloading") return;
-    const timer = window.setInterval(() => void load(), 500);
-    return () => window.clearInterval(timer);
-  }, [status?.state]);
+    if (
+      !javaAllowed ||
+      status?.state !== "downloading" ||
+      javaRequest.loading ||
+      javaRequest.error ||
+      busy
+    )
+      return;
+    const timer = window.setTimeout(() => void reloadJava(), 500);
+    return () => window.clearTimeout(timer);
+  }, [javaAllowed, status, javaRequest.loading, javaRequest.error, busy, reloadJava]);
 
   const act = async (path: string, init: RequestInit) => {
     setBusy(true);
     try {
-      setStatus(await apiFetch<BDJStatus>(path, init));
+      javaRequest.setData(await apiFetch<BDJStatus>(path, init));
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -89,7 +94,7 @@ export function DiscMenus({
   const setDiscMenus = async (enabled: boolean) => {
     setBusy(true);
     try {
-      setGlobal(
+      globalRequest.setData(
         await apiFetch<DiscMenusStatus>(globalEndpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -102,19 +107,21 @@ export function DiscMenus({
       setBusy(false);
     }
   };
-  if (!status || !global) return null;
-  const percent = status.downloadSize
+  const percent = status?.downloadSize
     ? Math.min(100, ((status.downloaded ?? 0) / status.downloadSize) * 100)
     : 0;
-  const details = (
+  const javaMenusTitle = t("Blu-ray Java menus");
+  const details = status ? (
     <span className="block">
-      <span>
-        {t(
-          "Runs Java menus on some Blu-ray discs. Downloads about 41 MB when turned on. DVD and standard Blu-ray menus already work without it.",
-        )}
-      </span>
+      {!status.hostProvided ? (
+        <span>
+          {t(
+            "Runs Java menus on some Blu-ray discs. Downloads about 41 MB when turned on. DVD and standard Blu-ray menus already work without it.",
+          )}
+        </span>
+      ) : null}
       <span className="mt-2 block space-y-2 text-sm text-fg-muted">
-        <span role="status" className="block">
+        <span role="status" aria-label={javaMenusTitle} className="block">
           {statusText(status)}
         </span>
         {status.state === "downloading" ? (
@@ -123,14 +130,16 @@ export function DiscMenus({
         {status.state === "failed" ? (
           <span className="flex flex-wrap items-center gap-2">
             <span className="text-danger">{status.error}</span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => void act(`${endpoint}/retry`, { method: "POST" })}
-            >
-              {t("Retry")}
-            </Button>
+            {!status.hostProvided ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void act(`${endpoint}/retry`, { method: "POST" })}
+              >
+                {t("Retry")}
+              </Button>
+            ) : null}
           </span>
         ) : null}
         {!status.enabled && status.canRemove ? (
@@ -145,41 +154,47 @@ export function DiscMenus({
         ) : null}
       </span>
     </span>
-  );
+  ) : null;
   return (
     <SettingsSection title={t("Disc menus")}>
-      <SettingsRow
-        setting="disc-menus"
-        title={t("Disc menus")}
-        description={
-          <span>
-            {t("Let apps open DVD and Blu-ray menus from full-disc copies.")}
-            {global.locked ? (
-              <span role="status" className="mt-2 block text-sm text-fg-muted">
-                {t("Disabled by operator policy")}
-              </span>
-            ) : null}
-          </span>
-        }
-        control={
-          <Switch
-            aria-label={t("Disc menus")}
-            checked={global.enabled}
-            disabled={global.locked || busy}
-            onChange={(event) => void setDiscMenus(event.currentTarget.checked)}
-          />
-        }
-      />
+      <ErrorPanel error={globalRequest.error} onRetry={() => void globalRequest.reload()} />
+      {global ? (
+        <SettingsRow
+          setting="disc-menus"
+          title={t("Disc menus")}
+          description={
+            <span>
+              {t("Let apps open DVD and Blu-ray menus from full-disc copies.")}
+              {global.locked ? (
+                <span className="mt-2 block text-sm text-fg-muted">
+                  {t("Disabled by operator policy")}
+                </span>
+              ) : null}
+            </span>
+          }
+          control={
+            <Switch
+              aria-label={t("Disc menus")}
+              checked={global.enabled}
+              disabled={global.locked || busy}
+              onChange={(event) => void setDiscMenus(event.currentTarget.checked)}
+            />
+          }
+        />
+      ) : null}
       {javaAllowed ? (
+        <ErrorPanel error={javaRequest.error} onRetry={() => void reloadJava()} />
+      ) : null}
+      {javaAllowed && status ? (
         <SettingsRow
           setting="disc-menus-java"
-          title={t("Blu-ray Java menus")}
+          title={javaMenusTitle}
           description={details}
           control={
             <Switch
-              aria-label={t("Blu-ray Java menus")}
+              aria-label={javaMenusTitle}
               checked={status.enabled}
-              disabled={!global.enabled || global.locked || status.locked || busy}
+              disabled={!global?.enabled || global.locked || status.locked || busy}
               onChange={(event) =>
                 void act(endpoint, {
                   method: "POST",

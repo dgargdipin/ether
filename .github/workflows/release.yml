@@ -1,6 +1,7 @@
 name: Release
 
-# Tag v1.2.3 (or v1.2.3-beta.1 for the beta channel) to release.
+# Tag v1.2.3 on main, or v1.2.3-beta.1 on the beta branch for the beta
+# channel, to release. The tagged commit needs green push CI first.
 # Flow: goreleaser (binaries/tarballs/deb/rpm/docker, draft release) ->
 # macOS DMG (sign+notarise) -> Windows installer + standalone binaries
 # (Azure Artifact Signing via GitHub OIDC; signing failure fails the release)
@@ -52,13 +53,16 @@ jobs:
         run: |
           set -eu
           run=""
+          # A rerun or another branch can be newer than an existing green push.
+          run=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$SHA" --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$run" ]; then exit 0; fi
           for _attempt in $(seq 1 12); do
             run=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty')
             if [ -n "$run" ]; then break; fi
             sleep 5
           done
           if [ -z "$run" ]; then
-            echo "::error::No main-branch CI run found for release commit $SHA"
+            echo "::error::No push CI run found for release commit $SHA; push it to main (stable) or beta (vX.Y.Z-beta.N) first"
             exit 1
           fi
           gh run watch "$run" --repo "$REPO" --interval 30 --exit-status
@@ -101,6 +105,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -eu
+          bash scripts/beta-train-notes.sh "$RELEASE_TAG"
           notes="release-notes/$RELEASE_TAG.md"
           if [ ! -s "$notes" ]; then
             echo "::error::Write $notes with the major changes and upgrade notes before tagging."
@@ -161,7 +166,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           # No cache in release builds. v4 caches only when cache: is set;
@@ -196,6 +201,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-tags: true
+      - name: Load beta train release notes
+        shell: bash
+        run: bash scripts/beta-train-notes.sh "$GITHUB_REF_NAME"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -203,7 +212,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
@@ -255,6 +264,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-tags: true
+      - name: Load beta train release notes
+        shell: bash
+        run: bash scripts/beta-train-notes.sh "$GITHUB_REF_NAME"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -262,7 +275,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
@@ -501,6 +514,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Load beta train release notes
+        run: bash scripts/beta-train-notes.sh "$GITHUB_REF_NAME"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -657,11 +673,14 @@ jobs:
           commit=$(git rev-parse HEAD)
           for arch in amd64 arm64; do
             docker buildx imagetools create --tag "$image:$VERSION-$arch" "$image:candidate-$commit-$arch"
+            # beta follows the newest release of any kind, so :beta users get stables too.
+            docker buildx imagetools create --tag "$image:beta-$arch" "$image:candidate-$commit-$arch"
             if [ "$CHANNEL" = stable ]; then
               docker buildx imagetools create --tag "$image:latest-$arch" "$image:candidate-$commit-$arch"
             fi
           done
           docker buildx imagetools create --tag "$image:$VERSION" "$image:candidate-$commit"
+          docker buildx imagetools create --tag "$image:beta" "$image:candidate-$commit"
           if [ "$CHANNEL" = stable ]; then
             docker buildx imagetools create --tag "$image:latest" "$image:candidate-$commit"
           fi

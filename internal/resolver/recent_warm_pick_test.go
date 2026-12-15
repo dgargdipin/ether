@@ -196,7 +196,7 @@ func TestPlayWarmPickRespectsCurrentRank(t *testing.T) {
 			}
 			tr := Trace{Candidates: make([]CandidateTrace, len(ranked))}
 			pool := &unverifiedPool{}
-			res := s.reuseWarmPick(t.Context(), key, ranked, pool, &tr)
+			res := s.reuseWarmPick(t.Context(), key, ranked, pool, &tr, "")
 			if tc.warm {
 				if res == nil || res.Release.ID != warm.ID || !res.HealthVerified {
 					t.Fatalf("reuse = %+v, want verified warm pick", res)

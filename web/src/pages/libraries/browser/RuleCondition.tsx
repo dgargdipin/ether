@@ -6,6 +6,7 @@ import { t } from "../../../i18n";
 import { formatNumber } from "../../../lib/format";
 import { useDebouncedValue } from "../../../lib/hooks";
 import { librariesApi, type MediaKind } from "../api";
+import { putRule } from "../../../lib/rules";
 import type { Rule, RuleField } from "../../../lib/contract";
 import {
   SHORT_VALUE_LIST_LIMIT,
@@ -863,6 +864,7 @@ export function ExtendedCondition({
       : null;
 
   const children = Array.isArray(rule.value) ? (rule.value as Rule[]) : [];
+  const match = rule.op === "is" ? "all" : "any";
   const runtime = !kind && (rule.field.includes("Runtime") || rule.field.includes("Runtimes"));
   const convert = (value: unknown, mult: number): unknown =>
     Array.isArray(value)
@@ -928,7 +930,7 @@ export function ExtendedCondition({
             renderChild(
               child,
               i,
-              (next) => onChange({ ...rule, value: children.map((v, j) => (i === j ? next : v)) }),
+              (next) => onChange({ ...rule, value: putRule(children, i, next, match) }),
               () => onChange({ ...rule, value: children.filter((_, j) => j !== i) }),
             ),
           )}
@@ -939,7 +941,12 @@ export function ExtendedCondition({
               if (e.target.value)
                 onChange({
                   ...rule,
-                  value: [...children, newBrowseCondition(e.target.value, kind)],
+                  value: putRule(
+                    children,
+                    children.length,
+                    newBrowseCondition(e.target.value, kind),
+                    match,
+                  ),
                 });
             }}
           >

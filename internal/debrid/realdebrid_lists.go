@@ -12,7 +12,7 @@ import (
 )
 
 // rdLists keeps a Real-Debrid account's recent page and, for an account
-// larger than that page, its whole list, each for listTTL from the start of
+// larger than that page, a scan of its list, each for listTTL from the start of
 // its read. Each list is read once for all callers, detached from the
 // caller that started it, so a caller giving up does not fail the others.
 // Adds and confirmed deletes made here are applied to the lists held and to
@@ -41,7 +41,7 @@ type rdList struct {
 	// neither names, by id.
 	second map[string]string
 	rest   map[string]string
-	more   bool // a recent page that did not show the whole account
+	more   bool // a scan that did not show the whole account
 	flight *rdRead
 }
 
@@ -105,7 +105,9 @@ func (c *rdLists) known(now time.Time, hash string) (string, error) {
 		}
 	}
 	if c.full.fresh(now) {
-		return c.full.byHash[hash], nil
+		if id := c.full.byHash[hash]; id != "" || !c.full.more {
+			return id, nil
+		}
 	}
 	if c.recent.fresh(now) && c.recent.byHash[hash] != "" {
 		return c.recent.byHash[hash], nil

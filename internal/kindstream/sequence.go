@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -19,9 +22,16 @@ type Leaf struct {
 	Open func(ctx context.Context) (ByteSource, error)
 }
 
+const sequenceOpenLimit = 2
+
+var errSequenceClosed = errors.New("kindstream: sequence closed")
+
 type openLeafEntry struct {
 	index int
+	ready chan struct{}
 	src   ByteSource
+	err   error
+	users int
 }
 
 // Sequence presents an ordered list of Leaf sources both as discrete addressable
@@ -40,15 +50,17 @@ type Sequence struct {
 	name      string
 	mime      string
 
-	mu     sync.Mutex
-	closed bool
-	open   []openLeafEntry // at most 2 open leaves, ordered by recency (open[len-1] is newest)
+	mu          sync.Mutex
+	lifetime    context.Context
+	cancel      context.CancelFunc
+	changed     chan struct{}
+	open        []*openLeafEntry // least recently used first, including reserved opens
+	prefetching bool
 }
 
 // NewSequence constructs a Sequence over leaves.
 func NewSequence(leaves []Leaf) *Sequence {
-	cp := make([]Leaf, len(leaves))
-	copy(cp, leaves)
+	cp := slices.Clone(leaves)
 
 	starts := make([]int64, len(cp)+1)
 	concatOK := len(cp) > 0
@@ -59,6 +71,11 @@ func NewSequence(leaves []Leaf) *Sequence {
 			concatOK = false
 			if concatErr == nil {
 				concatErr = fmt.Errorf("kindstream: sequence leaf %d (%q) has unknown size %d; concatenated ReadAt requires known sizes", i, l.Name, l.Size)
+			}
+		} else if l.Size > math.MaxInt64-total {
+			concatOK = false
+			if concatErr == nil {
+				concatErr = errors.New("kindstream: sequence size is too large")
 			}
 		} else {
 			total += l.Size
@@ -80,7 +97,11 @@ func NewSequence(leaves []Leaf) *Sequence {
 		}
 	}
 
+	lifetime, cancel := context.WithCancel(context.Background())
 	return &Sequence{
+		lifetime:  lifetime,
+		cancel:    cancel,
+		changed:   make(chan struct{}),
 		leaves:    cp,
 		starts:    starts,
 		totalSize: total,
@@ -91,12 +112,19 @@ func NewSequence(leaves []Leaf) *Sequence {
 	}
 }
 
+// NewSequenceWithFirst transfers ownership of an already-open first leaf to
+// the sequence. Its description must use the source's size.
+func NewSequenceWithFirst(leaves []Leaf, first ByteSource) *Sequence {
+	s := NewSequence(leaves)
+	s.open = append(s.open, &openLeafEntry{src: first})
+	return s
+}
+
 // Len returns the number of leaves in the sequence.
 func (s *Sequence) Len() int { return len(s.leaves) }
 
-// Leaf opens (or returns the already-open) ByteSource for leaf i (0-based).
-// The returned ByteSource shares the sequence's open-leaf pool; calling Close
-// on the returned leaf handle is a no-op (Sequence.Close closes all open leaves).
+// Leaf opens leaf i (0-based). The handle remains usable until Sequence.Close.
+// Each read reacquires the source if it was evicted. Closing a handle is a no-op.
 func (s *Sequence) Leaf(i int) (ByteSource, error) {
 	return s.LeafContext(context.Background(), i)
 }
@@ -106,78 +134,201 @@ func (s *Sequence) LeafContext(ctx context.Context, i int) (ByteSource, error) {
 	if i < 0 || i >= len(s.leaves) {
 		return nil, fmt.Errorf("kindstream: leaf index %d out of range [0,%d)", i, len(s.leaves))
 	}
-	src, err := s.acquireLeaf(ctx, i, -1)
+	entry, err := s.acquireLeaf(ctx, i, -1)
 	if err != nil {
 		return nil, err
 	}
-	return &pinnedLeafSource{ByteSource: src}, nil
+	src := entry.src
+	handle := &sequenceLeaf{s: s, index: i, size: src.Size(), name: src.Name(), mime: src.MIME()}
+	s.releaseLeaf(entry)
+	return handle, nil
 }
 
-// acquireLeaf returns the open ByteSource for leaf idx, opening it if needed,
-// while preserving keepIdx in the 2-slot open pool when possible.
-func (s *Sequence) acquireLeaf(ctx context.Context, idx int, keepIdx int) (ByteSource, error) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil, errors.New("kindstream: sequence closed")
+func (s *Sequence) signalChange() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+// reserveLeaf must run under mu. The replacement holds the slot while the
+// evicted source closes and while the new one opens.
+func (s *Sequence) reserveLeaf(idx, keep int) (*openLeafEntry, ByteSource) {
+	var victim ByteSource
+	if len(s.open) == sequenceOpenLimit {
+		pos := slices.IndexFunc(s.open, func(entry *openLeafEntry) bool {
+			return entry.users == 0 && entry.ready == nil && entry.index != keep
+		})
+		if pos < 0 {
+			return nil, nil
+		}
+		victim = s.open[pos].src
+		s.open = slices.Delete(s.open, pos, pos+1)
 	}
-	for pos, e := range s.open {
-		if e.index == idx {
-			// Move to most-recently-used position.
-			if pos == 0 && len(s.open) == 2 {
-				s.open[0], s.open[1] = s.open[1], s.open[0]
-			}
-			src := e.src
+	entry := &openLeafEntry{index: idx, ready: make(chan struct{}), users: 1}
+	s.open = append(s.open, entry)
+	return entry, victim
+}
+
+func (s *Sequence) acquireLeaf(ctx context.Context, idx, keep int) (*openLeafEntry, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if s.lifetime.Err() != nil {
 			s.mu.Unlock()
-			return src, nil
+			return nil, errSequenceClosed
+		}
+		for pos, entry := range s.open {
+			if entry.index != idx {
+				continue
+			}
+			s.open = append(slices.Delete(s.open, pos, pos+1), entry)
+			entry.users++
+			ready := entry.ready
+			s.mu.Unlock()
+			if ready != nil {
+				select {
+				case <-ready:
+				case <-ctx.Done():
+					s.releaseLeaf(entry)
+					return nil, ctx.Err()
+				case <-s.lifetime.Done():
+					s.releaseLeaf(entry)
+					return nil, errSequenceClosed
+				}
+			}
+			return s.checkLease(ctx, entry)
+		}
+
+		entry, victim := s.reserveLeaf(idx, keep)
+		if entry == nil && keep >= 0 {
+			entry, victim = s.reserveLeaf(idx, -1)
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		if entry != nil {
+			s.openLeaf(ctx, entry, victim)
+			return s.checkLease(ctx, entry)
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.lifetime.Done():
+			return nil, errSequenceClosed
 		}
 	}
-	openFn := s.leaves[idx].Open
-	s.mu.Unlock()
+}
 
-	if openFn == nil {
-		return nil, fmt.Errorf("kindstream: sequence leaf %d has nil Open callback", idx)
+// checkLease runs after the entry is ready, with one user already reserved.
+func (s *Sequence) checkLease(ctx context.Context, entry *openLeafEntry) (*openLeafEntry, error) {
+	err := entry.err
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	} else if s.lifetime.Err() != nil {
+		err = errSequenceClosed
 	}
-	opened, err := openFn(ctx)
 	if err != nil {
+		s.releaseLeaf(entry)
 		return nil, err
 	}
+	return entry, nil
+}
 
-	var toClose []ByteSource
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		_ = opened.Close()
-		return nil, errors.New("kindstream: sequence closed")
+func (s *Sequence) openLeaf(ctx context.Context, entry *openLeafEntry, victim ByteSource) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.lifetime, cancel)
+	defer stop()
+	defer cancel()
+	if victim != nil {
+		_ = victim.Close()
 	}
-	// Check if another goroutine opened the same leaf concurrently.
-	for pos, e := range s.open {
-		if e.index == idx {
-			if pos == 0 && len(s.open) == 2 {
-				s.open[0], s.open[1] = s.open[1], s.open[0]
+
+	leaf := s.leaves[entry.index]
+	var src ByteSource
+	err := ctx.Err()
+	switch {
+	case s.lifetime.Err() != nil:
+		err = errSequenceClosed
+	case err != nil:
+	case leaf.Open == nil:
+		err = fmt.Errorf("kindstream: sequence leaf %d has nil Open callback", entry.index)
+	default:
+		src, err = leaf.Open(ctx)
+		if err == nil {
+			if src == nil {
+				err = errors.New("kindstream: media part is unavailable")
+			} else if leaf.Size > 0 && src.Size() != leaf.Size {
+				err = errors.New("kindstream: media part size changed")
 			}
-			existing := e.src
-			s.mu.Unlock()
-			_ = opened.Close()
-			return existing, nil
 		}
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil && src != nil {
+		_ = src.Close()
+		src = nil
 	}
 
-	for len(s.open) >= 2 {
-		evictPos := 0
-		if s.open[0].index == keepIdx && len(s.open) > 1 {
-			evictPos = 1
-		}
-		toClose = append(toClose, s.open[evictPos].src)
-		s.open = append(s.open[:evictPos], s.open[evictPos+1:]...)
+	s.mu.Lock()
+	entry.src, entry.err = src, err
+	close(entry.ready)
+	entry.ready = nil
+	if err != nil {
+		s.removeLeaf(entry)
 	}
-	s.open = append(s.open, openLeafEntry{index: idx, src: opened})
+	s.signalChange()
 	s.mu.Unlock()
+}
 
-	for _, old := range toClose {
-		_ = old.Close()
+func (s *Sequence) removeLeaf(entry *openLeafEntry) {
+	if pos := slices.Index(s.open, entry); pos >= 0 {
+		s.open = slices.Delete(s.open, pos, pos+1)
 	}
-	return opened, nil
+}
+
+func (s *Sequence) releaseLeaf(entry *openLeafEntry) {
+	s.mu.Lock()
+	entry.users--
+	closeSource := entry.users == 0 && entry.src != nil && s.lifetime.Err() != nil
+	if entry.users == 0 {
+		if closeSource {
+			s.removeLeaf(entry)
+		}
+		s.signalChange()
+	}
+	s.mu.Unlock()
+	if closeSource {
+		_ = entry.src.Close()
+	}
+}
+
+func (s *Sequence) prefetchNext(ctx context.Context, idx int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if idx >= len(s.leaves) || s.prefetching || s.lifetime.Err() != nil {
+		return
+	}
+	for _, entry := range s.open {
+		if entry.index == idx {
+			return
+		}
+	}
+	entry, victim := s.reserveLeaf(idx, idx-1)
+	if entry == nil {
+		return
+	}
+	s.prefetching = true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		s.openLeaf(ctx, entry, victim)
+		s.releaseLeaf(entry)
+		s.mu.Lock()
+		s.prefetching = false
+		s.mu.Unlock()
+	}()
 }
 
 // ReadAt reads len(p) bytes at offset off across the concatenated leaves.
@@ -229,29 +380,14 @@ func (s *Sequence) ReadAtContext(ctx context.Context, p []byte, off int64) (int,
 			chunk = int(avail)
 		}
 
-		src, err := s.acquireLeaf(ctx, leafIdx, leafIdx+1)
+		entry, err := s.acquireLeaf(ctx, leafIdx, leafIdx+1)
 		if err != nil {
 			return totalRead, err
 		}
 
-		var (
-			n    int
-			rerr error
-		)
-		if cr, ok := src.(core.ContextReaderAt); ok {
-			n, rerr = cr.ReadAtContext(ctx, p[totalRead:totalRead+chunk], relOff)
-		} else {
-			n, rerr = src.ReadAt(p[totalRead:totalRead+chunk], relOff)
-		}
+		n, rerr := readSequenceLeaf(ctx, entry.src, p[totalRead:totalRead+chunk], relOff)
+		s.releaseLeaf(entry)
 		totalRead += n
-
-		// Prefetch leafIdx+1 when read crosses 90% of leafIdx.
-		endInLeaf := relOff + int64(n)
-		threshold := (leafSize * 9) / 10
-		if endInLeaf >= threshold && leafIdx+1 < len(s.leaves) {
-			_, _ = s.acquireLeaf(ctx, leafIdx+1, leafIdx)
-		}
-
 		if n < chunk {
 			if rerr == nil || errors.Is(rerr, io.EOF) {
 				rerr = io.ErrUnexpectedEOF
@@ -260,6 +396,10 @@ func (s *Sequence) ReadAtContext(ctx context.Context, p []byte, off int64) (int,
 		}
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
 			return totalRead, rerr
+		}
+		// Only speculate after a successful read that needs no more parts.
+		if totalRead == want && ctx.Err() == nil && relOff+int64(n) >= leafSize-leafSize/10 {
+			s.prefetchNext(ctx, leafIdx+1)
 		}
 		leafIdx++
 	}
@@ -289,42 +429,80 @@ func (s *Sequence) MIME() string { return s.mime }
 func (s *Sequence) OpenLeafCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.open)
+	count := 0
+	for _, entry := range s.open {
+		if entry.src != nil {
+			count++
+		}
+	}
+	return count
 }
 
 // IsLeafOpen reports whether leaf i is currently open in the sequence pool.
 func (s *Sequence) IsLeafOpen(i int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, e := range s.open {
-		if e.index == i {
+	for _, entry := range s.open {
+		if entry.index == i && entry.src != nil {
 			return true
 		}
 	}
 	return false
 }
 
-// Close closes any currently open leaves.
+// Close cancels pending opens and closes idle leaves. Active reads retain their
+// sources until they release them.
 func (s *Sequence) Close() error {
 	s.mu.Lock()
-	s.closed = true
-	entries := s.open
-	s.open = nil
+	s.cancel()
+	var idle []ByteSource
+	s.open = slices.DeleteFunc(s.open, func(entry *openLeafEntry) bool {
+		if entry.users > 0 {
+			return false
+		}
+		idle = append(idle, entry.src)
+		return true
+	})
 	s.mu.Unlock()
 
 	var firstErr error
-	for _, e := range entries {
-		if err := e.src.Close(); err != nil && firstErr == nil {
+	for _, src := range idle {
+		if err := src.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
-type pinnedLeafSource struct {
-	ByteSource
+type sequenceLeaf struct {
+	s     *Sequence
+	index int
+	size  int64
+	name  string
+	mime  string
 }
 
-func (p *pinnedLeafSource) Close() error {
-	return nil
+func (l *sequenceLeaf) Size() int64  { return l.size }
+func (l *sequenceLeaf) Name() string { return l.name }
+func (l *sequenceLeaf) MIME() string { return l.mime }
+func (l *sequenceLeaf) Close() error { return nil }
+
+func (l *sequenceLeaf) ReadAt(p []byte, off int64) (int, error) {
+	return l.ReadAtContext(context.Background(), p, off)
+}
+
+func (l *sequenceLeaf) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	entry, err := l.s.acquireLeaf(ctx, l.index, -1)
+	if err != nil {
+		return 0, err
+	}
+	defer l.s.releaseLeaf(entry)
+	return readSequenceLeaf(ctx, entry.src, p, off)
+}
+
+func readSequenceLeaf(ctx context.Context, src ByteSource, p []byte, off int64) (int, error) {
+	if cr, ok := src.(core.ContextReaderAt); ok {
+		return cr.ReadAtContext(ctx, p, off)
+	}
+	return src.ReadAt(p, off)
 }

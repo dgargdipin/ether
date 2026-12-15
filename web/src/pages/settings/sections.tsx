@@ -198,6 +198,7 @@ function installPlanText(s: UpdateStatus): string | null {
   if (s.requested) return null; // the toast and state already say it
   if (!s.autoUpdate) return t("Installs when you choose Update now.");
   if (a.critical) return t("Security fix: installs the next time nobody is watching.");
+  if (s.channel === "beta") return null;
   if (a.installAfter)
     return t(
       "New releases reach servers a few at a time. This one installs on its own after {time}, at night once nobody is watching.",
@@ -320,16 +321,18 @@ function ManualUpdate({ s }: { s: UpdateStatus }) {
 }
 
 export function UpdatesStatus({
+  savedRevision = 0,
   onStatus,
   openAvailableNotes = false,
   onCloseAvailableNotes,
 }: {
+  savedRevision?: number;
   onStatus?: (status: UpdateStatus | null) => void;
   openAvailableNotes?: boolean;
   onCloseAvailableNotes?: () => void;
 } = {}) {
   const app = useAppOptional();
-  const status = useAsync(() => api.updateStatus(), []);
+  const status = useAsync(() => api.updateStatus(), [savedRevision]);
   const [busy, setBusy] = useState(false);
   const [notes, setNotes] = useState<{ version: string; available?: boolean } | null>(null);
   const s = status.data;
@@ -510,24 +513,6 @@ export function UpdatesStatus({
           ) : null
         }
       />
-      {s.capability === "self-apply" ? (
-        <SettingsRow
-          title={t("Automatic updates")}
-          description={
-            s.autoUpdate
-              ? t("Ether installs updates by itself at night, once nobody is watching.")
-              : t(
-                  "Off. Turn on “Install updates automatically” below to get fixes overnight, while nobody is watching.",
-                )
-          }
-          control={
-            <LevelBadge
-              level={s.autoUpdate ? "ok" : "off"}
-              label={s.autoUpdate ? t("On") : t("Off")}
-            />
-          }
-        />
-      ) : null}
       <SettingsRow
         title={
           s.lastCheck

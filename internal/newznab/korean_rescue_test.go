@@ -23,7 +23,7 @@ func TestRescueAttemptsIncludeKoreanAlternativeBareEpisodeAndAirDate(t *testing.
 		Released:          time.Date(2024, 11, 15, 0, 0, 0, 0, time.UTC),
 	}
 
-	attempts := cl.rescueAttempts(req, &Caps{})
+	attempts := cl.rescueAttempts(req, &Caps{}, false)
 	var queries []string
 	for _, a := range attempts {
 		if q := a.Get("q"); q != "" {

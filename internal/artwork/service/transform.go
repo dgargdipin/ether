@@ -1,35 +1,24 @@
 package service
 
 import (
-	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"strconv"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
-	"image"
-	"image/color"
-	"image/jpeg"
-	"image/png"
-	"strconv"
 )
 
 // Palette holds neutral image corner colours, without protocol serialization flags.
 type Palette = frontend.ArtworkPalette
 
-// renderUltraBlur paints the same four colours Plex provides to its clients.
+// RenderUltraBlur paints the same four colours Plex provides to its clients.
 // Palette selection itself stays in the shared UltraBlur cache and pipeline.
 func RenderUltraBlur(colors Palette, transform frontend.ArtworkTransform) ([]byte, string, error) {
-	width, height := transform.Width, transform.Height
-	if width == 0 && height == 0 {
-		width, height = 640, 360
-	}
-	if width == 0 {
-		width = max(1, height*16/9)
-	}
-	if height == 0 {
-		height = max(1, width*9/16)
-	}
-	if width > 4000 || height > 4000 {
+	width, height, err := kitimages.CanvasSize(transform.Width, transform.Height, 640, 360, transform.Fit)
+	if err != nil {
 		return nil, "", core.ErrNotAvailable
 	}
 	values := [4]string{colors.TopLeft, colors.TopRight, colors.BottomLeft, colors.BottomRight}
@@ -55,17 +44,7 @@ func RenderUltraBlur(colors Palette, transform frontend.ArtworkTransform) ([]byt
 			img.SetNRGBA(x, y, color.NRGBA{R: c[0], G: c[1], B: c[2], A: 255})
 		}
 	}
-	var out bytes.Buffer
-	if transform.Format == "png" {
-		if err := png.Encode(&out, img); err != nil {
-			return nil, "", err
-		}
-		return out.Bytes(), "image/png", nil
-	}
-	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 90}); err != nil {
-		return nil, "", err
-	}
-	return out.Bytes(), "image/jpeg", nil
+	return kitimages.EncodeRaster(img, transform.Format, transform.Quality)
 }
 
 func Transform(data []byte, contentType string, transform frontend.ArtworkTransform) ([]byte, string, error) {

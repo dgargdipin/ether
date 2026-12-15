@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // TestPlayedEpisodesByLastViewed orders a viewer's played episodes by their
@@ -115,37 +116,26 @@ func TestPlayedEpisodesQueryUsesTheWatchIndex(t *testing.T) {
 	for e := 1; e <= 3; e++ {
 		exec(`INSERT INTO state_watch(user_id,rating_key,view_count,last_viewed_at,updated_at) VALUES(7,?,1,?,?)`, int64(core.EpisodeKey(10, 1, e)), int64(e), int64(e))
 	}
-	plan := func(q string, args ...any) string {
-		t.Helper()
-		rows, err := c.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rows.Close()
-		var out string
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				t.Fatal(err)
-			}
-			out += detail + "\n"
-		}
-		return out
-	}
 	show := core.Filter{Type: core.TypeShow}
 	where, args, err := c.playedEpisodesWhere(ctx, show, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := `SELECT ` + prefixedCols("e") + ` FROM state_watch w CROSS JOIN catalog_titles e JOIN catalog_titles t ON t.key=e.show_key WHERE w.user_id=? AND w.view_count>0 AND e.key=w.rating_key AND ` + where + ` ORDER BY w.last_viewed_at DESC, e.key ASC LIMIT ? OFFSET ?`
-	p := plan(q, append([]any{int64(7)}, append(args, 10, 0)...)...)
+	q := `SELECT ` + prefixedCols("e") + c.playedEpisodesFrom() + where + ` ORDER BY w.last_viewed_at DESC, e.key ASC LIMIT ? OFFSET ?`
+	p := explainPlanLines(t, ctx, c, q, append([]any{int64(7)}, append(args, 10, 0)...)...)
 	if !strings.Contains(p, "state_watch_played") {
 		t.Fatalf("the page did not use the played watch index:\n%s", p)
 	}
-	cq := `SELECT COUNT(*) FROM state_watch w CROSS JOIN catalog_titles e JOIN catalog_titles t ON t.key=e.show_key WHERE w.user_id=? AND w.view_count>0 AND e.key=w.rating_key AND ` + where
-	pc := plan(cq, append([]any{int64(7)}, args...)...)
-	if !strings.Contains(pc, "state_watch_played") && !strings.Contains(pc, "state_watch_last_viewed") {
+	cq := `SELECT COUNT(*)` + c.playedEpisodesFrom() + where
+	pc := explainPlanLines(t, ctx, c, cq, append([]any{int64(7)}, args...)...)
+	if !strings.Contains(pc, "state_watch_played") && !strings.Contains(pc, "state_watch_last_viewed") && !strings.Contains(pc, "state_watch_completed_key") {
 		t.Fatalf("the count did not use a played watch index:\n%s", pc)
+	}
+	if store.DialectOf(c.db) == store.Postgres {
+		for _, plan := range []string{p, pc} {
+			if !strings.Contains(plan, "Index Cond: (key = w.rating_key)") || !strings.Contains(plan, "Index Cond: (key = e.show_key)") {
+				t.Errorf("expected keyed episode and show probes:\n%s", plan)
+			}
+		}
 	}
 }

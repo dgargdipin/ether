@@ -26,6 +26,10 @@ func TestVersionHandlesBindParentViewerDeviceAndSurface(t *testing.T) {
 	events := NewEventBus(nil, active)
 	defer events.Close()
 	offered := true
+	local := core.LocalKey(1)
+	// These release IDs have the same eight-hex handle prefix for this item
+	// and test key. Admission must reject the prefix when both are offered.
+	localOffers := []core.ReleaseVariant{{ID: "collision-80568"}}
 	playback := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}
 	b, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, Events: events, Playback: playback, Progress: &fakeProgress{}, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: k}, nil
@@ -34,6 +38,11 @@ func TestVersionHandlesBindParentViewerDeviceAndSurface(t *testing.T) {
 			return nil, nil
 		}
 		return []core.ReleaseVariant{{ID: "release-secret"}}, nil
+	}, IsKindKey: func(k core.RatingKey) bool { return k.IsLocalFileKey() }, KindVersions: func(_ context.Context, _ *core.Viewer, item core.RatingKey) ([]core.ReleaseVariant, error) {
+		if item != local {
+			return nil, core.ErrNotFound
+		}
+		return localOffers, nil
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -135,6 +144,31 @@ func TestVersionHandlesBindParentViewerDeviceAndSurface(t *testing.T) {
 	offered = false
 	if _, err = jelly.Resolve(ctx, scope, handle); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("withdrawn version resolved: %v", err)
+	}
+	slot := core.VersionSelectorPrefix + "eyJrIjoicmVzb2x1dGlvbiIsImgiOjcyMH0"
+	listed := jelly.(frontend.ListedVersionHandles)
+	projected := listed.ListedHandle(scope, item, slot)
+	jelly.(frontend.VersionOfferRecorder).RememberVersionOffer(scope, projected, core.ReleaseVariant{ID: slot, Release: core.Release{ID: slot}})
+	if _, err := listed.ResolveListed(ctx, scope, core.MovieKey(2), projected); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("projected handle crossed titles: %v", err)
+	}
+	if got, err := listed.ResolveListed(ctx, scope, item, projected); err != nil || got.Release != slot {
+		t.Fatalf("projected slot did not resolve after leaving offers: %+v %v", got, err)
+	}
+	infuse := scope
+	infuse.Device.Client = "Infuse-Direct"
+	resolver := jelly.(frontend.ListedVersionPrefixResolver)
+	full := listed.ListedHandle(infuse, local, localOffers[0].ID)
+	prefix := full[:8]
+	if got, target, err := resolver.ResolveListedPrefix(ctx, infuse, local, prefix); err != nil || got != full || target.Item != local || target.Release != localOffers[0].ID {
+		t.Fatalf("unique prefix: got %q, target %+v, error %v", got, target, err)
+	}
+	if _, _, err := resolver.ResolveListedPrefix(ctx, infuse, core.LocalKey(2), prefix); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("prefix crossed items: %v", err)
+	}
+	localOffers = append(localOffers, core.ReleaseVariant{ID: "collision-114937"})
+	if _, _, err := resolver.ResolveListedPrefix(ctx, infuse, local, prefix); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("ambiguous prefix resolved: %v", err)
 	}
 }
 
@@ -310,24 +344,33 @@ type sourceChangedPlayback struct {
 	exactCalls    int
 	fallbackCalls int
 	onExactFail   func()
+	exactRelease  string
+	sameTierCopy  string
 }
 
 func (p *sourceChangedPlayback) PrepareSurface(ctx context.Context, v *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool) (*core.PlaySession, error) {
+	selector := ""
 	if exact {
 		p.exactCalls++
-		if p.onExactFail != nil {
-			p.onExactFail()
+		if core.PlaybackVersionOfferDetails(ctx, release).SameTier && p.sameTierCopy != "" {
+			selector, release = release, p.sameTierCopy
+		} else if release != p.exactRelease {
+			if p.onExactFail != nil {
+				p.onExactFail()
+			}
+			return nil, core.ErrSourceChanged
 		}
-		return nil, core.ErrSourceChanged
+	} else {
+		p.fallbackCalls++
+		release = "fallback-release"
 	}
-	p.fallbackCalls++
 	ps, err := p.fakePlayback.Prepare(ctx, v, key, caps)
 	if err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ps.Resolution = &core.Resolution{Release: core.Release{ID: "fallback-release"}}
+	ps.Resolution = &core.Resolution{Release: core.Release{ID: release}, VersionSelector: selector}
 	ps.Info.Duration = 2*time.Hour + 16*time.Minute + 20*time.Second
 	ps.Info.Estimated = false
 	return ps, nil
@@ -344,6 +387,8 @@ func TestExplicitReplayRefusesWhenReleaseRevisionChanges(t *testing.T) {
 		fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 4},
 		onExactFail:  func() { staleFailed = true },
 	}
+	const slot = core.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUiLCJvIjoxfQ"
+
 	broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy,
 		DB:           db,
 		Events:       bus,
@@ -356,6 +401,9 @@ func TestExplicitReplayRefusesWhenReleaseRevisionChanges(t *testing.T) {
 		OnTimeline:   func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
 		Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
 			return &core.Title{Key: k}, nil
+		},
+		ProjectVersionSlots: func(context.Context, core.ResolveRequest, int, bool) ([]core.ReleaseVariant, error) {
+			return []core.ReleaseVariant{{ID: slot, Release: core.Release{ID: "cached-av1"}}}, nil
 		},
 		Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
 			if staleFailed {
@@ -402,6 +450,46 @@ func TestExplicitReplayRefusesWhenReleaseRevisionChanges(t *testing.T) {
 	if _, err := service.Resolve(ctx, scope, handle); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("withdrawn handle resolved after failed open: %v", err)
 	}
+	req.Intent.AllowVersionFallback = true
+	if _, err := broker.Plan(ctx, req); !errors.Is(err, core.ErrVersionUnavailable) || playback.fallbackCalls != 0 {
+		t.Fatalf("listed pick changed sources: fallback=%d, err=%v", playback.fallbackCalls, err)
+	}
+
+	service.(frontend.VersionOfferRecorder).RememberVersionOffer(scope, handle, core.ReleaseVariant{
+		ID: "stale-release", Release: core.Release{ID: "stale-release", Info: core.ReleaseInfo{Height: 1080}},
+	})
+	playback.sameTierCopy = "equivalent-release"
+	recovered, err := broker.Plan(ctx, req)
+	if err != nil || recovered.ReleaseID != "equivalent-release" || recovered.VersionHandle != handle ||
+		recovered.AutoSelectionReason != "" || playback.fallbackCalls != 0 {
+		t.Fatalf("listed pick did not retain its version on same-tier recovery: plan=%+v err=%v", recovered, err)
+	}
+
+	// A persisted slot handle survives the node-local menu cache. Recover its
+	// cached pick before preparing Auto, which would reopen fallback-release.
+	scope.Device = core.Device{ID: "new-device"}
+	req.Device = scope.Device
+	projected := service.(frontend.ProjectedVersionHandles)
+	issued, err := projected.IssueProjectedVersions(ctx, scope, item, []string{slot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	playback.exactRelease = "cached-av1"
+	fallbackCalls := playback.fallbackCalls
+	req.Version, req.ResolvedRelease = issued[slot], ""
+	plan, err := broker.Plan(ctx, req)
+	if err != nil || plan.ReleaseID != "cached-av1" || plan.AutoSelectionReason != "" || playback.fallbackCalls != fallbackCalls {
+		t.Fatalf("cached selection opened another release: plan=%+v err=%v", plan, err)
+	}
+
 }
 
 var testVersionKey = []byte("test-version-id-key-0123456789ab")
+
+func TestExactVersionOpenErrorPreservesReleaseIdentity(t *testing.T) {
+	err := core.ErrReleaseIdentity
+	got := exactVersionOpenError(err)
+	if !errors.Is(got, core.ErrReleaseIdentity) || errors.Is(got, core.ErrVersionUnavailable) {
+		t.Fatalf("exactVersionOpenError(%v) = %v, want ErrReleaseIdentity without ErrVersionUnavailable", err, got)
+	}
+}

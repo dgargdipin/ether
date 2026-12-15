@@ -35,7 +35,7 @@ func TestTracePlaybackLogsHLSRequestsOnly(t *testing.T) {
 		"method=GET",
 		"path=/video/:/transcode/universal/session/abc/base/00039.mkv",
 		"offset=153",
-		"X-Plex-Token=redacted",
+		"%5Bredacted-key%5D=%5Bredacted%5D",
 		`range="bytes=0-"`,
 		"status=206",
 		"bytes=12",
@@ -45,7 +45,7 @@ func TestTracePlaybackLogsHLSRequestsOnly(t *testing.T) {
 			t.Fatalf("log missing %q:\n%s", want, line)
 		}
 	}
-	if bytes.Contains(logs.Bytes(), []byte("secret")) {
+	if bytes.Contains(logs.Bytes(), []byte("secret")) || bytes.Contains(logs.Bytes(), []byte("X-Plex-Token")) {
 		t.Fatal(line)
 	}
 	logs.Reset()

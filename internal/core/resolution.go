@@ -21,6 +21,16 @@ func ResolutionTier(w, h int) int {
 	}
 }
 
+// ResolutionTier returns the nominal tier when only release metadata is available.
+func (info ReleaseInfo) ResolutionTier() int {
+	return ResolutionTier(0, info.Height)
+}
+
+// MatchesResolution matches a nominal tier or an explicitly configured height.
+func (info ReleaseInfo) MatchesResolution(height int) bool {
+	return info.ResolutionTier() == height || info.Height == height
+}
+
 // ResolutionLabel is the presentation label for nominal dimensions.
 func ResolutionLabel(w, h int) string {
 	switch ResolutionTier(w, h) {

@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -114,6 +115,7 @@ func (h *Handler) handleCatalogBrowse(w http.ResponseWriter, r *http.Request) {
 			}
 			q.Filter = sf
 		}
+		q.Filter.LibraryScopeID = core.LibraryID(libID)
 	}
 
 	if p.Has("q") {
@@ -227,7 +229,16 @@ func (h *Handler) handleCatalogBrowse(w http.ResponseWriter, r *http.Request) {
 	if q.CursorPage && hasMore && len(page.Items) > 0 {
 		nextCursor = encodeCatalogCursor(q, page.Items[len(page.Items)-1].Key)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": cardsFor(page.Items), "total": page.Total, "totalExact": !q.NoTotal, "hasMore": hasMore, "nextCursor": nextCursor})
+	cards := cardsFor(page.Items)
+	if h.deps.CatalogPoster != nil {
+		for i, title := range page.Items {
+			if !title.Key.IsPluginKey() && (title.Type == core.TypeMovie || title.Type == core.TypeShow) &&
+				title.PosterPath != "" && title.ManualArtwork&(core.ManualPoster|core.ManualStill) == 0 {
+				cards[i].Poster = "/ether/api/catalog/poster/" + cards[i].Key + "?w=342"
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": cards, "total": page.Total, "totalExact": !q.NoTotal, "hasMore": hasMore, "nextCursor": nextCursor})
 }
 
 // ImageProxy serves TMDB artwork by path at the TMDB size covering w.
@@ -239,9 +250,14 @@ type ImageProxy interface {
 
 // TitleCard is the shared title shape of the owner API.
 type TitleCard struct {
+	TMDBID        int64   `json:"tmdbId,omitempty"`
 	ManualType    string  `json:"manualType,omitempty"`
 	Key           string  `json:"key"`
 	Type          string  `json:"type"`
+	ContentKind   string  `json:"contentKind,omitempty"`
+	MediaClass    string  `json:"mediaClass,omitempty"`
+	KindLabel     string  `json:"kindLabel,omitempty"`
+	ItemRef       string  `json:"itemRef,omitempty"`
 	Title         string  `json:"title"`
 	Year          int     `json:"year,omitempty"`
 	Summary       string  `json:"summary,omitempty"`
@@ -283,7 +299,8 @@ func pluginImageURL(path string) string {
 // CardFor converts a catalogue title to a TitleCard.
 func CardFor(t core.Title) TitleCard {
 	c := TitleCard{
-		Key: t.Key.String(), Type: string(t.Type), ManualType: t.ManualType, Title: t.Title, Year: t.Year, Summary: t.Summary,
+		Key: t.Key.String(), Type: string(t.Type), ContentKind: string(t.ContentKind), MediaClass: string(t.MediaClass), KindLabel: t.KindLabel, ItemRef: string(t.ItemRef),
+		TMDBID: t.IDs.TMDB, ManualType: t.ManualType, Title: t.Title, Year: t.Year, Summary: t.Summary,
 		Rating: roundRating(t.Rating), VoteCount: t.VoteCount, Popularity: t.Popularity, ContentRating: t.ContentRating, ContentRatingSource: t.ContentRatingSource, RuntimeMinutes: int(t.Runtime / time.Minute),
 		Genres: t.Genres, ShowTitle: t.ShowTitle, Season: t.Season, Episode: t.Episode,
 	}
@@ -372,6 +389,10 @@ func cardsFor(ts []core.Title) []TitleCard {
 func roundRating(r float64) float64 { return float64(int(r*10+0.5)) / 10 }
 
 func mediaTypeParam(v string) core.MediaType {
+	v = strings.TrimSpace(v)
+	if pluginID, kindKey, ok := core.ParsePluginMediaType(v); ok {
+		return core.MediaType(core.PluginMediaType(pluginID, kindKey))
+	}
 	switch strings.ToLower(v) {
 	case "movie", "movies":
 		return core.TypeMovie
@@ -502,7 +523,6 @@ type personCard struct {
 }
 
 type titleDetail struct {
-	TMDBID int64  `json:"tmdbId,omitempty"`
 	IMDBID string `json:"imdbId,omitempty"`
 	TitleCard
 	Cast       []personCard `json:"cast"`
@@ -521,6 +541,7 @@ type titleDetail struct {
 	Status                 string   `json:"status,omitempty"`
 	Studios                []string `json:"studios,omitempty"`
 	Countries              []string `json:"countries,omitempty"`
+	IsReleased             bool     `json:"isReleased"`
 	ReleaseDate            string   `json:"releaseDate,omitempty"`
 	HomeRelease            string   `json:"homeReleaseDate,omitempty"`
 	HomeReleaseAgeAdmitted bool     `json:"homeReleaseAgeAdmitted,omitempty"`
@@ -543,6 +564,16 @@ func people(ps []core.Person, max int) []personCard {
 func (h *Handler) handleCatalogTitle(w http.ResponseWriter, r *http.Request) {
 	key, err := core.ParseRatingKey(r.PathValue("key"))
 	if err != nil {
+		if ref, refErr := core.ParseItemRef(r.PathValue("key")); refErr == nil {
+			if resolver, ok := h.deps.CatalogHelper.(interface {
+				ResolvePluginTitle(context.Context, core.ItemRef) (core.RatingKey, error)
+			}); ok {
+				key, err = resolver.ResolvePluginTitle(r.Context(), ref)
+			}
+		}
+	}
+
+	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such title")
 		return
 	}
@@ -564,13 +595,13 @@ func (h *Handler) handleCatalogTitle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such title")
 		return
 	}
-	d := titleDetail{TMDBID: t.IDs.TMDB, IMDBID: t.IDs.IMDB, TitleCard: CardFor(*t), Cast: people(t.Cast, 20), Directors: people(t.Directors, 5), Keywords: t.Keywords,
+	now := time.Now()
+	d := titleDetail{IMDBID: t.IDs.IMDB, TitleCard: CardFor(*t), Cast: people(t.Cast, 20), Directors: people(t.Directors, 5), Keywords: t.Keywords,
 		Tagline: t.Tagline, Language: t.Language, Status: t.Status, Studios: t.Studios, Countries: t.Countries,
-		ReleaseDate: airDate(t.Released), HomeRelease: airDate(t.HomeReleased), LastAirDate: airDate(t.LastAirDate),
+		IsReleased: t.IsReleased(now), ReleaseDate: airDate(t.Released), HomeRelease: airDate(t.HomeReleased), LastAirDate: airDate(t.LastAirDate),
 		Seasons: t.ChildCount, Episodes: t.LeafCount}
 	if !key.IsPluginKey() {
 		av := h.deps.Config.Get().Availability
-		now := time.Now()
 		d.HomeReleaseAgeAdmitted = av.ModeFor(string(t.Type)) == config.ModeDigital && catalog.HomeReleaseAgeAdmitted(t, now) && (!t.HomeReleaseChecked || t.HomeReleased.IsZero() || catalog.HomeReleaseAdmission(t.HomeReleased, av.HomeReleaseOffsetDays).After(now))
 	}
 	if t.OriginalTitle != t.Title {
@@ -596,6 +627,27 @@ func (h *Handler) handleCatalogTitle(w http.ResponseWriter, r *http.Request) {
 // errImageNotFound and errInvalidImage are matched by message-agnostic
 // interfaces so the proxy can live in another package.
 var errBadImagePath = errors.New("path must be a TMDB image path like /abc123.jpg")
+
+func (h *Handler) handleCatalogPoster(w http.ResponseWriter, r *http.Request) {
+	key, err := core.ParseRatingKey(r.PathValue("key"))
+	if err != nil || h.deps.CatalogPoster == nil {
+		writeError(w, http.StatusNotFound, "not_found", "image not found")
+		return
+	}
+	width, _ := strconv.Atoi(r.URL.Query().Get("w"))
+	if width <= 0 || width > 4000 {
+		width = 500
+	}
+	data, ct, err := h.deps.CatalogPoster(r.Context(), key, width)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "image not found")
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Security-Policy", imageCSP)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+}
 
 // handleImage proxies TMDB artwork for the owner UI. It is public (images
 // are loaded by <img> tags, which cannot send the owner token) but only
@@ -641,6 +693,51 @@ func (h *Handler) handleImage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)
 	}
+}
+
+// handleRemoteImage reuses the guarded artwork cache for console images from
+// services and feeds. The JSON request goes through the console auth and CSRF checks.
+func (h *Handler) handleRemoteImage(w http.ResponseWriter, r *http.Request) {
+	access, _ := RequestAccess(r.Context())
+	if !access.Owner && !access.Admins {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in with an owner account")
+		return
+	}
+	var request struct {
+		URL string `json:"url"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := decodeJSON(r, &request); err != nil || len(request.URL) > 8192 {
+		writeError(w, http.StatusBadRequest, "bad_image", errBadImagePath.Error())
+		return
+	}
+	h.serveRemoteImage(w, r, request.URL)
+}
+
+func (h *Handler) serveRemoteImage(w http.ResponseWriter, r *http.Request, rawURL string) {
+	u, err := url.Parse(rawURL)
+	if err != nil || len(rawURL) > 8192 || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		writeError(w, http.StatusBadRequest, "bad_image", errBadImagePath.Error())
+		return
+	}
+	images, ok := h.deps.Images.(interface {
+		GetUntrustedURL(context.Context, string) ([]byte, string, error)
+	})
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "could not fetch the image")
+		return
+	}
+	u.Fragment = ""
+	data, contentType, err := images.GetUntrustedURL(r.Context(), u.String())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "upstream", "could not fetch the image")
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Security-Policy", imageCSP)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store")
+	_, _ = w.Write(data)
 }
 
 // imageCSP sandboxes proxied images: an SVG opened directly cannot run

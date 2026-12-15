@@ -1,13 +1,55 @@
 package flows
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestRestorePreservesFlowEnqueueOrder(t *testing.T) {
+	ctx := context.Background()
+	source, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	target := store.OpenTest(t)
+	exec := func(db *sql.DB, query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(source, `INSERT INTO flows_definitions(id,name,graph_json,created_at_ms,updated_at_ms)
+		VALUES('flow','Fixture','{}',0,0)`)
+	const insertRun = `INSERT INTO flows_runs(id,flow_id,trigger_kind,started_at_ms,updated_at_ms)
+		VALUES(?,'flow','trigger.event',0,0)`
+	exec(source, insertRun, "restored")
+	exec(source, `UPDATE flows_runs SET enqueue_seq=100 WHERE id='restored'`)
+	var dump bytes.Buffer
+	if err := store.ExportLogical(ctx, source, &dump); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ImportLogical(ctx, target, &dump); err != nil {
+		t.Fatal(err)
+	}
+	exec(target, insertRun, "new")
+	var restored, queued int64
+	if err := target.QueryRowContext(ctx, `SELECT enqueue_seq FROM flows_runs WHERE id='restored'`).Scan(&restored); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.QueryRowContext(ctx, `SELECT enqueue_seq FROM flows_runs WHERE id='new'`).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if restored != 100 || queued <= restored {
+		t.Fatalf("restored position %d, subsequent position %d", restored, queued)
+	}
+}
 
 func TestFlowsMigrationsAndCascades(t *testing.T) {
 	ctx := context.Background()

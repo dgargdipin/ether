@@ -93,6 +93,14 @@ func (s *State) HiddenRecordingCopies(ctx context.Context, uid int64) ([]core.Ra
 	return slices.Clone(keys), err
 }
 
+// HasHiddenRecordingCopies reports whether a viewer has hidden any releases.
+func (s *State) HasHiddenRecordingCopies(ctx context.Context, uid int64) (bool, error) {
+	var hidden bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM state_recording_hidden WHERE user_id=?)`, uid).Scan(&hidden)
+	return hidden, err
+}
+
 func hiddenRecordingMemoKey(uid int64) string {
 	return "state:hidden-recordings:" + strconv.FormatInt(uid, 10)
 }

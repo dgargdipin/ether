@@ -14,13 +14,18 @@ func TestLimits(t *testing.T) {
 			t.Fatalf("accepted %s", s)
 		}
 	}
+	for _, invalid := range []string{strings.Replace(base, "ident", "break back", 1), strings.Replace(base, "rect", "rect ellipse", 1)} {
+		if _, err := scene.Decode([]byte(invalid)); err == nil {
+			t.Errorf("accepted multi-token enum in %s", invalid)
+		}
+	}
 	if _, e := scene.Decode([]byte(base)); e != nil {
 		t.Fatal(e)
 	}
 }
 func TestBinding(t *testing.T) {
-	b := scene.Bindings{Tokens: map[string]any{"accent": "#ff0000", "type": map[string]any{"mono": "inter"}}, Slots: map[string]string{"next.title": "Hello"}}
-	if got := b.Resolve("{accent}@0.5 {type.mono} {next.title}"); got != "#ff0000@0.5 inter Hello" {
+	b := scene.Bindings{Tokens: map[string]any{"accent": "#ff0000", "type": map[string]any{"mono": "inter"}}, Slots: map[string]string{"next.title": "Hello {accent} {world}"}}
+	if got := b.Resolve("{accent}@0.5 {type.mono} {next.title}"); got != "#ff0000@0.5 inter Hello {accent} {world}" {
 		t.Fatal(got)
 	}
 }
@@ -50,5 +55,12 @@ func TestLiveStaticForeground(t *testing.T) {
 	d.Layers[1] = scene.Layer{Type: "text", X: map[string]any{"keys": []any{}}}
 	if _, live := d.StaticForeground(); live {
 		t.Fatal("keyframed foreground must animate")
+	}
+}
+
+func TestPluginKeyframesUseSceneDuration(t *testing.T) {
+	doc := `{"v":1,"moment":"plugin:weather","duration":120,"layers":[{"id":"x","type":"rect","opacity":{"keys":[[0,0],[45,1]]}}]}`
+	if _, err := scene.Decode([]byte(doc)); err != nil {
+		t.Fatal(err)
 	}
 }

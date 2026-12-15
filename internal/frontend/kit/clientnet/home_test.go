@@ -7,12 +7,24 @@ import (
 )
 
 func TestHomeEntryValidation(t *testing.T) {
+	for raw, want := range map[string]string{
+		"http://192.168.7.129:3400/": "192.168.7.129",
+		"https://home.example.com":   "home.example.com",
+		"http://[2001:db8::1]:3400/": "2001:db8::1",
+	} {
+		if got, err := NormalizeHomeEntry(raw); err != nil || got != want {
+			t.Errorf("NormalizeHomeEntry(%q) = %q, %v; want %q", raw, got, err, want)
+		}
+	}
+	if !PlaybackLAN(netip.MustParseAddr("192.168.7.129"), nil) {
+		t.Fatal("private addresses should count as home without any entries")
+	}
 	for _, valid := range []string{"203.0.113.8", "2001:db8:1200::/56", "Home.Example.com.", " ::ffff:203.0.113.8/128 "} {
 		if err := ValidateHomeEntry(valid); err != nil {
 			t.Errorf("%q: %v", valid, err)
 		}
 	}
-	for _, invalid := range []string{"0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96", "proxy", "foo.-test.net", "https://home.example.com", "home.example.com:123"} {
+	for _, invalid := range []string{"0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96", "proxy", "foo.-test.net", "ftp://home.example.com", "home.example.com:123"} {
 		if ValidateHomeEntry(invalid) == nil {
 			t.Errorf("accepted %q", invalid)
 		}

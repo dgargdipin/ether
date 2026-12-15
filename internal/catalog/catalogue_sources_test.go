@@ -54,3 +54,77 @@ func TestCatalogueSourceUnionAndNarrowing(t *testing.T) {
 		t.Fatalf("narrowed: %+v", page)
 	}
 }
+
+func TestArrCatalogueMembershipUsesDownloadedFiles(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c, err := New(db, nil, config.Catalog{ReleaseMode: config.ModeDigital}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	future := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	downloaded, missing := core.MovieKey(1), core.MovieKey(2)
+	show, season, episode := core.ShowKey(3), core.SeasonKey(3, 2), core.EpisodeKey(3, 2, 1)
+	for _, title := range []core.Title{
+		{Key: downloaded, Type: core.TypeMovie},
+		{Key: missing, Type: core.TypeMovie},
+		{Key: show, Type: core.TypeShow},
+		{Key: core.SeasonKey(3, 1), Type: core.TypeSeason, ShowKey: show, Season: 1},
+		{Key: season, Type: core.TypeSeason, ShowKey: show, Season: 2},
+		{Key: episode, Type: core.TypeEpisode, ShowKey: show, Season: 2, Episode: 1, IDs: core.IDs{TVDB: 31}},
+		{Key: core.EpisodeKey(3, 1, 2), Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 2},
+	} {
+		title.Title, title.Released = "Fixture", future
+		if err := c.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, row := range []struct {
+		source string
+		key    core.RatingKey
+		data   string
+	}{
+		{"arr:radarr", downloaded, `{"hasFile":true}`},
+		{"arr:radarr", missing, `{"hasFile":false,"monitored":true}`},
+		{"arr:sonarr", show, `{"statistics":{"episodeFileCount":1},"etherEpisodePaths":[{"season":1,"episode":2,"tvdbId":31}]}`},
+	} {
+		exec("INSERT INTO arr_titles(source_id,arr_id,key,arr_url,data) VALUES (?,?,?,'',?)", row.source, i+1, row.key, row.data)
+		exec("INSERT INTO libraries_catalogue_members(source_id,key) VALUES (?,?)", row.source, row.key)
+	}
+	for _, tc := range []struct {
+		source string
+		kind   core.MediaType
+		key    core.RatingKey
+	}{
+		{"arr:radarr", core.TypeMovie, downloaded},
+		{"arr:sonarr", core.TypeShow, show},
+		{"arr:sonarr", core.TypeSeason, season},
+		{"arr:sonarr", core.TypeEpisode, episode},
+	} {
+		f := core.Filter{Type: tc.kind, CatalogueSources: []string{tc.source}, GatePolicy: "no evidence", MovieGateCutoff: 1, ShowGateCutoff: 1, EpisodeGateCutoff: 1}
+		page, err := c.Browse(ctx, core.BrowseQuery{Filter: f, Limit: 10})
+		if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Key != tc.key {
+			t.Errorf("%s: page=%+v err=%v", tc.kind, page, err)
+		}
+		member, err := c.TitleInFilter(ctx, f, tc.key)
+		if err != nil || !member {
+			t.Errorf("%s: downloaded title missing from direct membership, err=%v", tc.kind, err)
+		}
+	}
+	// Sonarr's original episode numbers need not match the catalogue's.
+	f := core.Filter{Type: core.TypeEpisode, CatalogueSources: []string{"arr:sonarr"}}
+	member, err := c.TitleInFilter(ctx, f, core.EpisodeKey(3, 1, 2))
+	if err != nil || member {
+		t.Fatalf("episode at the old numbering admitted, err=%v", err)
+	}
+}

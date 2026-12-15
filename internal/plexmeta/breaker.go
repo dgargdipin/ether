@@ -28,7 +28,7 @@ func (b *breaker) Success() {
 	b.failures = 0
 }
 
-func (b *breaker) Failure(retryAfter time.Duration) {
+func (b *breaker) Failure(retryAfter time.Duration, rateLimited bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.failures++
@@ -36,9 +36,11 @@ func (b *breaker) Failure(retryAfter time.Duration) {
 	if retryAfter > wait {
 		wait = retryAfter
 	}
-	if retryAfter > 0 || b.failures >= b.threshold {
-		b.openUntil = b.now().Add(wait)
-		if retryAfter > 0 {
+	if rateLimited || b.failures >= b.threshold {
+		if until := b.now().Add(wait); until.After(b.openUntil) {
+			b.openUntil = until
+		}
+		if rateLimited {
 			b.failures = 0
 		}
 	}

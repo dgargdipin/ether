@@ -98,8 +98,6 @@ func TestPluginLiveServiceCacheThumbsResolveAndConsole(t *testing.T) {
 	svc := NewPluginLiveService(a)
 	svc.caller = caller
 	svc.now = func() time.Time { return now }
-	a.pluginLive = svc
-	a.opts.urlImages = fakeURLImages{data: map[string][]byte{"https://thumbs.example.invalid/live/m1.jpg": []byte("JPEGDATA")}}
 
 	// 1. List caches within 45s TTL and registers opaque library-scoped thumb ref.
 	page1, err := svc.List(ctx, lib, frontend.LibraryLiveRequest{Tab: "live", Limit: 20})
@@ -161,12 +159,16 @@ func TestPluginLiveServiceCacheThumbsResolveAndConsole(t *testing.T) {
 	// 3. AllowViewer checks active plugin, viewer access, protocol publication, and visible live tab.
 	owner := &core.Viewer{ID: 0, IsOwner: true}
 	// With pluginsRT present and plugin not installed/active, AllowViewer rejects.
-	if a.pluginsRT != nil && a.pluginsRT.kindCatalog != nil {
-		if _, _, err := svc.AllowViewer(core.WithLiveApp(ctx, "vela"), owner, lib.ID, ""); !errors.Is(err, core.ErrNotFound) {
-			t.Fatalf("inactive plugin must fail: %v", err)
-		}
-		a.pluginsRT = nil
+	if _, _, err := svc.AllowViewer(core.WithLiveApp(ctx, "vela"), owner, lib.ID, ""); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("inactive plugin must fail: %v", err)
 	}
+	// The fake caller needs no installed plugin. Keep it on a separate
+	// console fixture so the running app retains its plugin runtime.
+	console := &App{
+		cfg: a.cfg, libraries: a.libraries, users: a.users, pluginLive: svc,
+		opts: Options{urlImages: fakeURLImages{data: map[string][]byte{"https://thumbs.example.invalid/live/m1.jpg": []byte("JPEGDATA")}}},
+	}
+	svc.app = console
 	if _, tab, err := svc.AllowViewer(core.WithLiveApp(ctx, "vela"), owner, lib.ID, ""); err != nil || tab != "live" {
 		t.Fatalf("AllowViewer vela failed: tab=%q err=%v", tab, err)
 	}
@@ -179,7 +181,7 @@ func TestPluginLiveServiceCacheThumbsResolveAndConsole(t *testing.T) {
 	}
 
 	// 4. Console live list & thumb proxy endpoints work and never expose raw thumb URLs.
-	c := &librariesConsole{app: a}
+	c := &librariesConsole{app: console}
 	h := c.handler()
 	idStr := strconv.FormatInt(int64(lib.ID), 10)
 	w := httptest.NewRecorder()

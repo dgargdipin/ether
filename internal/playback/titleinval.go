@@ -12,9 +12,9 @@ import (
 // into its own warm entries, so an owner change that must reach the next
 // Play (a pin, unpin, block, unblock or forgotten search made on one node)
 // is broadcast as "invalidate:playback-title" with the rating key, and
-// every other node drops its warm entries for that title. A bus resync
-// drops every warm entry. A standalone server has no bus and only drops
-// its own entries.
+// every other node invalidates that title. A bus resync clears all local
+// warm entries, stale picks and cached resume choices. A standalone server
+// has no bus and only applies its own title invalidations.
 
 // startTitleInvalidation subscribes when the Manager is clustered.
 func (m *Manager) startTitleInvalidation(bus clusterbus.Bus) {
@@ -32,11 +32,12 @@ func (m *Manager) InvalidateTitleEverywhere(key core.RatingKey) int {
 	return n
 }
 
-func (m *Manager) applyTitleInvalidation(_ context.Context, hints []string, all bool) {
+func (m *Manager) applyTitleInvalidation(ctx context.Context, hints []string, all bool) {
 	if all {
-		m.mu.Lock()
-		clear(m.warm)
-		m.mu.Unlock()
+		m.invalidateWarmAndPreferences(0)
+		if m.resume != nil {
+			m.resume.invalidateLocalTitle(ctx, 0)
+		}
 		return
 	}
 	for _, h := range hints {

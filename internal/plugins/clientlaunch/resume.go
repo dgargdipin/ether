@@ -1,6 +1,7 @@
 package clientlaunch
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 const resumePath = "resume"
 const maxResumeState = 32 << 20
 const maxResumeThumbnail = 256 << 10
+const maxResumeCleanup = 4
 
 var resumeGeneration = regexp.MustCompile("^[a-f0-9]{32}$")
 
@@ -40,6 +42,10 @@ func (s ResumeSpec) valid() bool {
 	return s.MaxStateBytes > 0 && s.MaxStateBytes <= maxResumeState &&
 		s.Format != "" && len(s.Format) <= 128 && plainResumeText(s.Format) &&
 		s.Compatibility != "" && len(s.Compatibility) <= 128 && plainResumeText(s.Compatibility)
+}
+
+func (s ResumeSpec) acceptsSize(size int64) bool {
+	return size > 0 && size <= s.MaxStateBytes
 }
 
 func plainResumeText(value string) bool {
@@ -56,20 +62,34 @@ type ResumeInfo struct {
 
 type resumeBlob struct {
 	ResumeInfo
-	Offset    int64 `json:"offset"`
-	Size      int64 `json:"size"`
-	ImageSize int64 `json:"imageSize,omitempty"`
-	Width     int   `json:"width,omitempty"`
-	Height    int   `json:"height,omitempty"`
+	Location  resumeLocation `json:"location"`
+	Offset    int64          `json:"offset"`
+	Size      int64          `json:"size"`
+	ImageSize int64          `json:"imageSize,omitempty"`
+	Width     int            `json:"width,omitempty"`
+	Height    int            `json:"height,omitempty"`
+}
+
+func (b *resumeBlob) compatibleWith(spec ResumeSpec) bool {
+	return b.Format == spec.Format && b.Compatibility == spec.Compatibility && spec.acceptsSize(b.Size)
+}
+
+type resumeLocation struct {
+	Library string `json:"library"`
+	Key     string `json:"key"`
 }
 
 type resumeRecord struct {
-	Item       string      `json:"item"`
-	LaunchedAt *time.Time  `json:"launchedAt,omitempty"`
-	Library    string      `json:"library"`
-	Active     *resumeBlob `json:"active,omitempty"`
-	Staged     *resumeBlob `json:"staged,omitempty"`
-	Retired    string      `json:"retired,omitempty"`
+	Item       string           `json:"item"`
+	LaunchedAt *time.Time       `json:"launchedAt,omitempty"`
+	Library    string           `json:"library"`
+	Active     *resumeBlob      `json:"active,omitempty"`
+	Staged     *resumeBlob      `json:"staged,omitempty"`
+	Pending    *resumeLocation  `json:"pending,omitempty"`
+	Cleanup    []resumeLocation `json:"cleanup,omitempty"`
+	Tag        string           `json:"tag,omitempty"`
+	BaseTag    string           `json:"baseTag,omitempty"`
+	Retired    string           `json:"retired,omitempty"`
 }
 
 // ResumeStore keeps the commit record outside the media pool. The per-library
@@ -102,14 +122,30 @@ func (s *ResumeStore) scope(viewer int64, item string) resumeScope {
 	return resumeScope{s, filepath.Join(s.root, viewerKey, key), "resume:" + viewerKey + ":" + key + ":", &s.locks[digest[0]%64]}
 }
 
-func readResumeRecord(dir string) (resumeRecord, error) {
+// loadResumeRecord returns found=false and no error for an absent record.
+func loadResumeRecord(dir string) (record resumeRecord, found bool, err error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "record.json"))
-	if err != nil {
-		return resumeRecord{}, err
+	if errors.Is(err, os.ErrNotExist) {
+		return resumeRecord{}, false, nil
 	}
-	var record resumeRecord
-	err = json.Unmarshal(raw, &record)
-	return record, err
+	if err != nil {
+		return resumeRecord{}, false, err
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return resumeRecord{}, false, err
+	}
+	// Earlier versions used the record's library and the upload generation
+	// as the physical location. Materialize those before a library move.
+	for _, blob := range []*resumeBlob{record.Active, record.Staged} {
+		if blob != nil && blob.Location.Key == "" {
+			blob.Location = resumeLocation{record.Library, blob.Generation}
+		}
+	}
+	if record.Retired != "" {
+		record.Cleanup = append(record.Cleanup, resumeLocation{record.Library, record.Retired})
+		record.Retired = ""
+	}
+	return record, true, nil
 }
 
 func (s resumeScope) save(record resumeRecord) error {
@@ -123,32 +159,48 @@ func (s resumeScope) save(record resumeRecord) error {
 	return atomicfile.Write(filepath.Join(s.dir, "record.json"), body, 0600)
 }
 
-func (s resumeScope) library(record resumeRecord) *blobcache.Namespace {
-	return s.store.files.Namespace(record.Library, blobcache.Quota{})
+func (s resumeScope) open(ctx context.Context, location resumeLocation) (blobcache.ByteSource, error) {
+	ns, err := s.store.files.RetainedNamespace(location.Library)
+	if err != nil {
+		return nil, err
+	}
+	return ns.OpenRetainedByKey(ctx, s.key+location.Key)
 }
 
-func (s resumeScope) open(record resumeRecord, generation string) (blobcache.ByteSource, error) {
-	ns := s.library(record)
-	ref, ok := ns.LookupKey(s.key + generation)
-	if !ok {
-		return nil, blobcache.ErrNotFound
+func (s resumeScope) remove(ctx context.Context, location resumeLocation) error {
+	ns, err := s.store.files.RetainedNamespace(location.Library)
+	if err != nil {
+		return err
 	}
-	return ns.Open(ref)
-}
-
-func (s resumeScope) remove(ctx context.Context, record resumeRecord, generation string) error {
-	if generation == "" {
-		return nil
-	}
-	ns := s.library(record)
-	ref, ok := ns.LookupKey(s.key + generation)
-	if !ok {
-		return nil
-	}
-	return ns.RemoveRetained(ctx, ref)
+	return ns.RemoveRetainedByKey(ctx, s.key+location.Key)
 }
 
 func resumeETag(generation string) string { return `"` + generation + `"` }
+
+func (r resumeRecord) activeTag() string {
+	if r.Active == nil {
+		return ""
+	}
+	if r.Tag == "" {
+		return resumeETag(r.Active.Generation)
+	}
+	return r.Tag
+}
+
+func checkpointPrecondition(r *http.Request, tag string) bool {
+	match, exclude := strings.Join(r.Header.Values("If-Match"), ","), strings.Join(r.Header.Values("If-None-Match"), ",")
+	if tag == "" {
+		return match == "" && exclude == "*" && slotPrecondition(r, tag, false) == 0
+	}
+	return match == tag && exclude == "" && slotPrecondition(r, tag, true) == 0
+}
+
+func checkpointOpenStatus(err error) int {
+	if errors.Is(err, blobcache.ErrNotFound) {
+		return http.StatusNotFound
+	}
+	return http.StatusServiceUnavailable
+}
 
 func (s *Service) serveResume(w http.ResponseWriter, r *http.Request, grant ticket, access Access, resource string) {
 	spec := grant.plan.Resume
@@ -172,43 +224,48 @@ func (s *Service) serveResume(w http.ResponseWriter, r *http.Request, grant tick
 }
 
 func (s resumeScope) info(w http.ResponseWriter, r *http.Request, library string) {
-	record, err := readResumeRecord(s.dir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	record, found, err := loadResumeRecord(s.dir)
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	if record.Active == nil || record.Library != library {
+	if !found || record.Active == nil || record.Library != library {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("ETag", resumeETag(record.Active.Generation))
+	w.Header().Set("ETag", record.activeTag())
 	_ = json.NewEncoder(w).Encode(record.Active.ResumeInfo)
 }
 
 func (s resumeScope) state(w http.ResponseWriter, r *http.Request, library string, spec ResumeSpec) {
 	s.lock.Lock()
-	record, err := readResumeRecord(s.dir)
-	if record.Active == nil || record.Library != library || err != nil {
+	record, found, err := loadResumeRecord(s.dir)
+	if err != nil {
+		s.lock.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if !found || record.Active == nil || record.Library != library {
 		s.lock.Unlock()
 		http.NotFound(w, r)
 		return
 	}
 	active := record.Active
-	if r.Header.Get("If-Match") != resumeETag(active.Generation) {
+	if match := strings.Join(r.Header.Values("If-Match"), ","); match != record.activeTag() || !slotTagMatches(match, record.activeTag(), true, false) {
 		s.lock.Unlock()
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
-	if active.Format != spec.Format || active.Compatibility != spec.Compatibility || active.Size > spec.MaxStateBytes {
+	if !active.compatibleWith(spec) {
 		s.lock.Unlock()
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	source, err := s.open(record, active.Generation)
+	source, err := s.open(r.Context(), active.Location)
 	if err != nil {
 		s.lock.Unlock()
-		http.NotFound(w, r)
+		w.WriteHeader(checkpointOpenStatus(err))
 		return
 	}
 	s.lock.Unlock()
@@ -261,12 +318,11 @@ func (s resumeScope) stage(w http.ResponseWriter, r *http.Request, item, library
 	}
 	defer state.Close()
 	staged.Size = stateHeader.Size
-	if staged.Size <= 0 || staged.Size > spec.MaxStateBytes {
+	if !spec.acceptsSize(staged.Size) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
-	parts := []io.Reader{strings.NewReader(s.key + generation), state}
-	staged.Offset = int64(len(s.key) + len(generation))
+	parts := []io.Reader{state}
 	if imageParts := r.MultipartForm.File["thumbnail"]; len(imageParts) == 1 {
 		header := imageParts[0]
 		if header.Size <= 0 || header.Size > maxResumeThumbnail {
@@ -298,52 +354,111 @@ func (s resumeScope) stage(w http.ResponseWriter, r *http.Request, item, library
 func (s resumeScope) storeStage(ctx context.Context, item, library string, staged *resumeBlob, body io.Reader) int {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	record, err := readResumeRecord(s.dir)
-	if errors.Is(err, os.ErrNotExist) {
-		record = resumeRecord{Item: item, Library: library}
-	} else if err != nil {
+	record, found, err := loadResumeRecord(s.dir)
+	if err != nil {
 		return http.StatusInternalServerError
 	}
-	if record.Library != library || record.Active != nil && record.Active.Generation == staged.Generation {
-		return http.StatusConflict
+	if !found {
+		record = resumeRecord{Item: item, Library: library}
 	}
-	if err := s.remove(ctx, record, record.Retired); err != nil {
+	if record.Active != nil && record.Active.Generation == staged.Generation {
 		return http.StatusConflict
-	}
-	record.Retired = ""
-	if record.Staged != nil {
-		if record.Staged.Generation == staged.Generation {
-			if source, err := s.open(record, staged.Generation); err == nil {
-				source.Close()
-				return http.StatusNoContent
-			}
-		}
-		if err := s.remove(ctx, record, record.Staged.Generation); err != nil {
-			return http.StatusConflict
-		}
 	}
 	active := record.Active
 	if staged.ImageSize == 0 && active != nil && active.ImageSize > 0 &&
 		active.Format == staged.Format && active.Compatibility == staged.Compatibility {
-		source, err := s.open(record, active.Generation)
+		source, err := s.open(ctx, active.Location)
 		if err != nil {
-			return http.StatusConflict
+			return checkpointOpenStatus(err)
 		}
 		defer source.Close()
-		// Copy the previous image into the staged bundle. The ordinary CAS
-		// publishes its bytes with the new state or leaves both untouched.
 		body = io.MultiReader(body, io.NewSectionReader(source, active.Offset+active.Size, active.ImageSize))
 		staged.ImageSize, staged.Width, staged.Height = active.ImageSize, active.Width, active.Height
 	}
-	record.Staged = staged
-	// Record the staged key before admission so interrupted writes can be
-	// found and removed on the next transaction without a storage scan.
+	if previous := record.Staged; previous != nil && previous.Generation == staged.Generation {
+		source, err := s.open(ctx, previous.Location)
+		if err == nil {
+			defer source.Close()
+			status := compareStage(previous, staged, source, body)
+			if status == http.StatusNoContent && record.Library != library {
+				record.Library = library
+				if err := s.save(record); err != nil {
+					return http.StatusInternalServerError
+				}
+				s.store.revision.Add(1)
+			}
+			return status
+		}
+		if !errors.Is(err, blobcache.ErrNotFound) {
+			return http.StatusServiceUnavailable
+		}
+	}
+
+	// Retry only the keys recorded for this title. Bound the number of
+	// retained files even when a cleanup is repeatedly unavailable.
+	if record.Pending != nil {
+		if err := s.remove(ctx, *record.Pending); err != nil {
+			return http.StatusServiceUnavailable
+		}
+	}
+	remaining := record.Cleanup[:0]
+	for _, location := range record.Cleanup {
+		if err := s.remove(ctx, location); err != nil {
+			remaining = append(remaining, location)
+		}
+	}
+	record.Cleanup = remaining
+	if len(record.Cleanup) > maxResumeCleanup-2 {
+		return http.StatusServiceUnavailable
+	}
+	ns, err := s.store.files.RetainedNamespace(library)
+	if err != nil {
+		return http.StatusServiceUnavailable
+	}
+	staged.Location = resumeLocation{library, fmt.Sprintf("%x", randomBytes())}
+	prefix := s.key + staged.Location.Key
+	staged.Offset = int64(len(prefix))
+	moved := record.Library != library
+	record.Library = library
+	record.Pending = &staged.Location
+	// Journal admission first. The current stage stays committable through
+	// a failed write or a restart before the publication of the new stage.
 	if err := s.save(record); err != nil {
 		return http.StatusInternalServerError
 	}
-	ns := s.library(record)
-	if _, err := ns.PutRetained(ctx, s.key+staged.Generation, body, staged.Offset+staged.Size+staged.ImageSize); err != nil {
+	if moved {
+		s.store.revision.Add(1)
+	}
+	size := staged.Offset + staged.Size + staged.ImageSize
+	if _, err := ns.PutRetained(ctx, prefix, io.MultiReader(strings.NewReader(prefix), body), size); err != nil {
 		return http.StatusInsufficientStorage
+	}
+	if record.Staged != nil {
+		record.Cleanup = append(record.Cleanup, record.Staged.Location)
+	}
+	record.Staged, record.Pending = staged, nil
+	if err := s.save(record); err != nil {
+		return http.StatusInternalServerError
+	}
+	return http.StatusNoContent
+}
+
+func compareStage(previous, incoming *resumeBlob, source blobcache.ByteSource, body io.Reader) int {
+	if previous.Format != incoming.Format || previous.Compatibility != incoming.Compatibility ||
+		previous.DeviceName != incoming.DeviceName || previous.Size != incoming.Size ||
+		previous.ImageSize != incoming.ImageSize || previous.Width != incoming.Width || previous.Height != incoming.Height {
+		return http.StatusConflict
+	}
+	size := previous.Size + previous.ImageSize
+	want, got := sha256.New(), sha256.New()
+	if _, err := io.CopyN(want, io.NewSectionReader(source, previous.Offset, size), size); err != nil {
+		return http.StatusServiceUnavailable
+	}
+	if n, err := io.Copy(got, body); err != nil || n != size {
+		return http.StatusServiceUnavailable
+	}
+	if !bytes.Equal(want.Sum(nil), got.Sum(nil)) {
+		return http.StatusConflict
 	}
 	return http.StatusNoContent
 }
@@ -360,19 +475,36 @@ func (s resumeScope) commit(w http.ResponseWriter, r *http.Request, library stri
 	}
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	record, err := readResumeRecord(s.dir)
-	if err != nil || record.Library != library {
+	record, found, err := loadResumeRecord(s.dir)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if !found || record.Library != library {
 		http.NotFound(w, r)
 		return
 	}
-	tag := resumeETag(command.Generation)
+	tag := record.activeTag()
 	if record.Active != nil && record.Active.Generation == command.Generation {
+		if record.Tag != "" && !checkpointPrecondition(r, record.BaseTag) && !checkpointPrecondition(r, tag) {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		if !record.Active.compatibleWith(spec) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		source, err := s.open(r.Context(), record.Active.Location)
+		if err != nil {
+			w.WriteHeader(checkpointOpenStatus(err))
+			return
+		}
+		source.Close()
 		w.Header().Set("ETag", tag)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if record.Active == nil && (r.Header.Get("If-None-Match") != "*" || r.Header.Get("If-Match") != "") ||
-		record.Active != nil && (r.Header.Get("If-Match") != resumeETag(record.Active.Generation) || r.Header.Get("If-None-Match") != "") {
+	if !checkpointPrecondition(r, tag) {
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
@@ -380,27 +512,28 @@ func (s resumeScope) commit(w http.ResponseWriter, r *http.Request, library stri
 		http.NotFound(w, r)
 		return
 	}
-	if record.Staged.Format != spec.Format || record.Staged.Compatibility != spec.Compatibility {
+	if !record.Staged.compatibleWith(spec) {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	source, err := s.open(record, command.Generation)
+	source, err := s.open(r.Context(), record.Staged.Location)
 	if err != nil {
-		w.WriteHeader(http.StatusConflict)
+		w.WriteHeader(checkpointOpenStatus(err))
 		return
 	}
 	source.Close()
 	if record.Active != nil {
-		record.Retired = record.Active.Generation
+		record.Cleanup = append(record.Cleanup, record.Active.Location)
 	}
 	record.Active, record.Staged = record.Staged, nil
+	record.BaseTag, record.Tag = tag, fmt.Sprintf(`"%x"`, randomBytes())
 	record.Active.SavedAt = now.UTC()
 	if err := s.save(record); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	s.store.revision.Add(1)
-	w.Header().Set("ETag", tag)
+	w.Header().Set("ETag", record.Tag)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -409,8 +542,8 @@ func (s *ResumeStore) Metadata(viewer int64, item, library string) (info ResumeI
 	if s == nil {
 		return info, 0, 0, false
 	}
-	record, err := readResumeRecord(s.scope(viewer, item).dir)
-	if err != nil || record.Library != library || record.Active == nil {
+	record, found, err := loadResumeRecord(s.scope(viewer, item).dir)
+	if err != nil || !found || record.Library != library || record.Active == nil {
 		return info, 0, 0, false
 	}
 	return record.Active.ResumeInfo, record.Active.Width, record.Active.Height, true
@@ -423,11 +556,14 @@ func (s *ResumeStore) Thumbnail(viewer int64, item, library, generation string) 
 	scope := s.scope(viewer, item)
 	scope.lock.Lock()
 	defer scope.lock.Unlock()
-	record, err := readResumeRecord(scope.dir)
-	if err != nil || record.Library != library || record.Active == nil || record.Active.Generation != generation || record.Active.ImageSize <= 0 {
+	record, found, err := loadResumeRecord(scope.dir)
+	if err != nil {
+		return nil, err
+	}
+	if !found || record.Library != library || record.Active == nil || record.Active.Generation != generation || record.Active.ImageSize <= 0 {
 		return nil, os.ErrNotExist
 	}
-	source, err := scope.open(record, generation)
+	source, err := scope.open(context.Background(), record.Active.Location)
 	if err != nil {
 		return nil, err
 	}
@@ -452,22 +588,37 @@ func (s *ResumeStore) RecordLaunch(viewer int64, item, library string, now time.
 	scope := s.scope(viewer, item)
 	scope.lock.Lock()
 	defer scope.lock.Unlock()
-	record, err := readResumeRecord(scope.dir)
-	if errors.Is(err, os.ErrNotExist) {
-		record = resumeRecord{Item: item, Library: library}
-	} else if err != nil {
+	record, found, err := loadResumeRecord(scope.dir)
+	if err != nil {
 		return err
 	}
-	if record.Library != library || record.LaunchedAt != nil && !now.After(*record.LaunchedAt) {
+	if !found {
+		record = resumeRecord{Item: item, Library: library}
+	}
+	if record.LaunchedAt == nil || now.After(*record.LaunchedAt) {
+		record.LaunchedAt = &now
+	} else if record.Library == library {
 		return nil
 	}
-	record.LaunchedAt = &now
+	record.Library = library
 	if err := scope.save(record); err != nil {
 		return err
 	}
 	s.revision.Add(1)
 	return nil
 }
+
+// PartialResumeActivityError reports unreadable records alongside healthy rows.
+type PartialResumeActivityError struct {
+	count int
+	first error
+}
+
+func (e *PartialResumeActivityError) Error() string {
+	return fmt.Sprintf("could not read %d resume activity records: %v", e.count, e.first)
+}
+
+func (e *PartialResumeActivityError) Unwrap() error { return e.first }
 
 // Activity lists each launched or checkpointed item with its latest activity.
 // Callers still enforce the viewer's current library and title policy.
@@ -484,6 +635,7 @@ func (s *ResumeStore) Activity(ctx context.Context, viewer int64, pluginID strin
 	if err != nil {
 		return nil, err
 	}
+	var partial PartialResumeActivityError
 	for _, dir := range dirs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -491,12 +643,22 @@ func (s *ResumeStore) Activity(ctx context.Context, viewer int64, pluginID strin
 		if !dir.IsDir() {
 			continue
 		}
-		record, err := readResumeRecord(filepath.Join(home, dir.Name()))
-		if err != nil {
+		record, found, err := loadResumeRecord(filepath.Join(home, dir.Name()))
+		if !found && err == nil {
 			continue
 		}
-		ref, err := core.ParseItemRef(record.Item)
-		if err != nil || pluginID != "" && ref.Plugin() != pluginID {
+		var ref core.ItemRef
+		if err == nil {
+			ref, err = core.ParseItemRef(record.Item)
+		}
+		if err != nil {
+			partial.count++
+			if partial.first == nil {
+				partial.first = fmt.Errorf("record %s: %w", dir.Name(), err)
+			}
+			continue
+		}
+		if pluginID != "" && ref.Plugin() != pluginID {
 			continue
 		}
 		var at time.Time
@@ -509,6 +671,9 @@ func (s *ResumeStore) Activity(ctx context.Context, viewer int64, pluginID strin
 		if !at.IsZero() {
 			items[ref] = at
 		}
+	}
+	if partial.count != 0 {
+		return items, &partial
 	}
 	return items, nil
 }

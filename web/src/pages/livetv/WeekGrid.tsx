@@ -39,6 +39,22 @@ function overlaps(blocks: Block[], day: number, start: number, end: number, skip
   });
 }
 
+export function WeekGridHelp() {
+  const help = t(
+    "Drag across a day to paint a block. Arrow keys move, Enter paints the focused hour, Delete removes the block under the cursor.",
+  );
+  return (
+    <button
+      type="button"
+      className="grid size-6 place-items-center rounded-full text-fg-muted hover:bg-bg-subtle hover:text-fg"
+      title={help}
+      aria-label={help}
+    >
+      <HelpCircle size={14} aria-hidden />
+    </button>
+  );
+}
+
 /**
  * A week of dayparts. Drag across a day to paint a block, or use the arrow
  * keys: Enter paints the focused hour, Shift+arrows resize the focused block.
@@ -46,11 +62,13 @@ function overlaps(blocks: Block[], day: number, start: number, end: number, skip
 export function WeekGrid({
   blocks,
   onChange,
+  onAdd,
   selected = null,
   onSelect,
 }: {
   blocks: Block[];
   onChange: (blocks: Block[]) => void;
+  onAdd: (block: Block) => void;
   selected?: number | null;
   onSelect?: (index: number | null) => void;
 }) {
@@ -74,14 +92,12 @@ export function WeekGrid({
     const e = Math.min(1440, Math.max(start, end));
     const check = day < 0 ? WEEK : [day];
     if (e - s < 30 || check.some((d) => overlaps(blocks, d, s, e))) return;
-    onChange([
-      ...blocks,
-      { start: s, end: e, ...(day < 0 ? {} : { days: [day] }), items: [], shuffle: false },
-    ]);
-    onSelect?.(blocks.length);
+    onAdd({ start: s, end: e, ...(day < 0 ? {} : { days: [day] }), items: [], shuffle: false });
   };
 
   const onKey = (event: React.KeyboardEvent) => {
+    if (!(event.target instanceof HTMLElement) || event.target.getAttribute("role") !== "gridcell")
+      return;
     const { day, hour } = focus;
     if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
       event.preventDefault();
@@ -110,21 +126,8 @@ export function WeekGrid({
     }
   };
 
-  const help = t(
-    "Drag across a day to paint a block. Arrow keys move, Enter paints the focused hour, Delete removes the block under the cursor.",
-  );
   return (
     <div className="space-y-2">
-      <div className="flex justify-end">
-        <button
-          type="button"
-          className="grid size-6 place-items-center rounded-full text-fg-muted hover:bg-bg-subtle hover:text-fg"
-          title={help}
-          aria-label={help}
-        >
-          <HelpCircle size={14} aria-hidden />
-        </button>
-      </div>
       <div
         role="grid"
         ref={scroller}
@@ -193,7 +196,9 @@ export function WeekGrid({
                         on && "ring-2 ring-inset ring-primary",
                       )}
                       onFocus={() => setFocus({ day, hour })}
-                      onClick={() => paint(day, hour * 60, (hour + 1) * 60)}
+                      onClick={(event) => {
+                        if (event.detail === 0) paint(day, hour * 60, (hour + 1) * 60);
+                      }}
                       onPointerDown={(event) => {
                         drag.current = { day, anchor: hour, current: hour };
                         setGhost({ day, start: hour * 60, end: (hour + 1) * 60 });
@@ -222,6 +227,11 @@ export function WeekGrid({
                       aria-label={label}
                       aria-pressed={on}
                       onClick={() => onSelect?.(index)}
+                      onKeyDown={(event) => {
+                        if (event.key !== "Delete" && event.key !== "Backspace") return;
+                        event.preventDefault();
+                        onChange(blocks.filter((_, i) => i !== index));
+                      }}
                       className={cn(
                         "absolute inset-y-1 truncate rounded-md px-1 text-left text-[10px] font-medium leading-7 text-white",
                         on && "ring-2 ring-white",
@@ -256,19 +266,15 @@ export function WeekGrid({
           size="sm"
           variant="outline"
           onClick={() => {
-            onChange([
-              ...blocks,
-              {
-                start: 8 * 60,
-                end: 12 * 60,
-                days: [6],
-                name: "Cartoons",
-                items: [],
-                shuffle: false,
-                filter: { type: "show", genres: ["Animation"], maxContentRating: "PG" },
-              },
-            ]);
-            onSelect?.(blocks.length);
+            onAdd({
+              start: 8 * 60,
+              end: 12 * 60,
+              days: [6],
+              name: "Cartoons",
+              items: [],
+              shuffle: false,
+              filter: { type: "show", genres: ["Animation"], maxContentRating: "PG" },
+            });
           }}
         >
           {t("Saturday morning cartoons")}
@@ -278,20 +284,16 @@ export function WeekGrid({
           size="sm"
           variant="outline"
           onClick={() => {
-            onChange([
-              ...blocks,
-              {
-                start: 20 * 60,
-                end: 23 * 60,
-                days: [5],
-                name: "Movie night",
-                items: [],
-                shuffle: false,
-                mode: "shuffle",
-                filter: { type: "movie" },
-              },
-            ]);
-            onSelect?.(blocks.length);
+            onAdd({
+              start: 20 * 60,
+              end: 23 * 60,
+              days: [5],
+              name: "Movie night",
+              items: [],
+              shuffle: false,
+              mode: "shuffle",
+              filter: { type: "movie" },
+            });
           }}
         >
           {t("Movie night")}

@@ -65,7 +65,7 @@ func (a Source) programmeEntries(ctx context.Context, req frontend.ArtworkReques
 			if image.Kind == frontend.ImageBackdrop {
 				path = p.Item.Art
 			}
-			out = append(out, frontendArtworkEntry{image: image, programmePath: path})
+			out = append(out, frontendArtworkEntry{image: image, programmePath: path, programme: &p})
 		}
 		if len(out) == 0 && p.Item.Title != "" {
 			out = append(out, frontendArtworkEntry{image: a.ProgrammeCard(req.Viewer, p), programmeTitle: p.Item.Title})

@@ -256,59 +256,77 @@ func countryMatches(t *core.Title, iso, fullName string) bool {
 	return false
 }
 
-func (s *Service) searchTitle(ctx context.Context, typ, title string, year int) (*core.Title, error) {
+type titleMatchPolicy string
+
+const (
+	exactTitleYear    titleMatchPolicy = "exact"
+	tolerantTitleYear titleMatchPolicy = "tolerant"
+)
+
+var errAmbiguousTitle = errors.New("more than one title matched")
+
+func (s *Service) searchTitle(ctx context.Context, typ, title string, year int, policy titleMatchPolicy) (*core.Title, error) {
 	title = strings.TrimSpace(title)
-	if base, y := splitTitleYear(title); y > 0 {
-		if year == 0 {
-			year = y
+	if title == "" || s.catalog == nil || (policy == exactTitleYear && year <= 0) {
+		return nil, core.ErrNotFound
+	}
+	if policy == tolerantTitleYear {
+		if base, y := splitTitleYear(title); y > 0 {
+			if year == 0 {
+				year = y
+			}
+			title = base
 		}
-		title = base
 	}
 	load := func() (*core.Title, error) {
 		ts, err := s.catalogSearch(ctx, title, []core.MediaType{core.MediaType(typ)}, 20)
 		if err != nil {
 			return nil, err
 		}
-		pick := func(matchFn func(*core.Title) bool, yearDiff int) (*core.Title, bool) {
-			var match *core.Title
-			for i := range ts {
-				t := &ts[i]
-				if string(t.Type) != typ || !matchFn(t) {
-					continue
-				}
-				diff := t.Year - year
-				if diff < 0 {
-					diff = -diff
-				}
-				if diff != yearDiff {
-					continue
-				}
-				if match != nil && match.Key != t.Key {
-					return nil, false
-				}
-				match = t
-			}
-			return match, match != nil
-		}
-		if match, ok := pick(func(t *core.Title) bool { return titleMatchesExact(t, title) }, 0); ok {
-			return match, nil
+		maxYearDiff := 0
+		if policy == tolerantTitleYear && year > 0 {
+			maxYearDiff = 1
 		}
 		wantNorm := normalizeAlnum(title)
-		if match, ok := pick(func(t *core.Title) bool { return titleMatchesNormalized(t, wantNorm) }, 0); ok {
-			return match, nil
-		}
-		if year > 0 {
-			if match, ok := pick(func(t *core.Title) bool { return titleMatchesExact(t, title) }, 1); ok {
-				return match, nil
+		bestRank := 4
+		var match *core.Title
+		ambiguous := false
+		for i := range ts {
+			t := &ts[i]
+			if string(t.Type) != typ || t.Key == 0 {
+				continue
 			}
-			if match, ok := pick(func(t *core.Title) bool { return titleMatchesNormalized(t, wantNorm) }, 1); ok {
-				return match, nil
+			diff := t.Year - year
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > maxYearDiff {
+				continue
+			}
+			rank := diff * 2
+			if !titleMatchesExact(t, title) {
+				if policy == exactTitleYear || !titleMatchesNormalized(t, wantNorm) {
+					continue
+				}
+				rank++
+			}
+			switch {
+			case rank < bestRank:
+				match, bestRank, ambiguous = t, rank, false
+			case rank == bestRank && match != nil && match.Key != t.Key:
+				ambiguous = true
 			}
 		}
-		return nil, core.ErrNotFound
+		if ambiguous {
+			return nil, errAmbiguousTitle
+		}
+		if match == nil {
+			return nil, core.ErrNotFound
+		}
+		return match, nil
 	}
 	if m := memoFrom(ctx); m != nil {
-		return m.external("search\n"+typ+"\n"+strings.ToLower(title)+"\n"+strconv.Itoa(year), load)
+		return m.external("search\n"+string(policy)+"\n"+typ+"\n"+strings.ToLower(title)+"\n"+strconv.Itoa(year), load)
 	}
 	return load()
 }
@@ -319,9 +337,9 @@ func (s *Service) searchShow(ctx context.Context, title string, maxAirYear, seas
 		return nil, core.ErrNotFound
 	}
 	if base, y := splitTitleYear(title); y > 0 {
-		if t, err := s.searchTitle(ctx, "show", base, y); err == nil && t != nil && t.Key != 0 {
+		if t, err := s.searchTitle(ctx, "show", base, y, tolerantTitleYear); err == nil && t != nil && t.Key != 0 {
 			return t, nil
-		} else if errors.Is(err, context.Canceled) {
+		} else if errors.Is(err, context.Canceled) || errors.Is(err, errAmbiguousTitle) {
 			return nil, err
 		}
 		title = base

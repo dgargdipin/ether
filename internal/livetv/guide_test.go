@@ -951,3 +951,52 @@ func TestNameCandidatesOnlyForChannelsWithoutGuide(t *testing.T) {
 		t.Fatalf("present guide id was kept as a name candidate: %+v", got)
 	}
 }
+
+func TestGuideChannelsMatchesUnicodeCaseInsensitively(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	svc, err := New(Options{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_sources(id, data) VALUES ('src1', '{"id":"src1","name":"French","kind":"xmltv"}')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_guide_channels(source_id, guide_id, name, names, logo) VALUES ('src1', 'lequipe.fr', 'L''Équipe TV', 'L''Équipe TV', '')`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.GuideChannels(ctx, "équipe", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].GuideID != "lequipe.fr" {
+		t.Fatalf("GuideChannels(équipe) = %+v, want lequipe.fr", got)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,names) VALUES
+		('src1', 'summer.fr', 'ÉTÉ', '[]'), ('src1', 'КАНАЛ.fr', 'A ÉTÉ', '["НОВОСТИ"]')`); err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.GuideChannels(ctx, "éTÉ", "src1", 1)
+	if err != nil || len(got) != 1 || got[0].GuideID != "summer.fr" {
+		t.Fatalf("GuideChannels(éTÉ) = %+v, %v, want the exact match summer.fr", got, err)
+	}
+	got, err = svc.GuideChannels(ctx, "канал новости", "src1", 10)
+	if err != nil || len(got) != 1 || got[0].GuideID != "КАНАЛ.fr" {
+		t.Fatalf("GuideChannels(канал новости) = %+v, %v, want КАНАЛ.fr", got, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE livetv_guide_channels SET names='["ΕΛΛΑΔΑ"]' WHERE guide_id='КАНАЛ.fr'`); err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.GuideChannels(ctx, "ελλαδα", "src1", 10)
+	if err != nil || len(got) != 1 || got[0].GuideID != "КАНАЛ.fr" {
+		t.Fatalf("GuideChannels(ελλαδα) = %+v, %v, want the updated alias on КАНАЛ.fr", got, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data)
+		VALUES ('legacy', 'ÉTÉ.legacy', 0, 1, '{}'), ('legacy', 'ÉTÉ.legacy', 1, 2, '{}')`); err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.GuideChannels(ctx, "été.legacy", "legacy", 10)
+	if err != nil || len(got) != 1 || got[0].GuideID != "ÉTÉ.legacy" {
+		t.Fatalf("GuideChannels(été.legacy) = %+v, %v, want one programme-derived channel", got, err)
+	}
+}

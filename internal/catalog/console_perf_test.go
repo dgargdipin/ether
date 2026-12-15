@@ -216,7 +216,7 @@ func TestConsole600K(t *testing.T) {
 			times := make([]time.Duration, samples)
 			for i := range times {
 				c.cacheMu.Lock()
-				c.browseCache = map[string]cachedBrowse{}
+				c.browseCache.Clear()
 				c.cacheMu.Unlock()
 				start := time.Now()
 				_, err := c.Browse(context.Background(), tc.q)

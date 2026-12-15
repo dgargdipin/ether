@@ -27,6 +27,8 @@ import (
 
 func init() {
 	store.Register("markers", 1, `CREATE TABLE markers_cache(rating_key INTEGER NOT NULL,runtime_ms INTEGER NOT NULL,ranges TEXT NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(rating_key,runtime_ms));`)
+	// Older rows cannot distinguish an explicit whole-title range from empty endpoints.
+	store.Register("markers", 5, `DELETE FROM markers_cache;`)
 }
 
 type Marker = frontend.MarkerRange
@@ -41,7 +43,8 @@ type Lookup struct {
 	SourceOrder []string
 	// SkipDB turns the built-in SkipDB source on. Reads are open, so it has
 	// no key requirement; results are cached like a plugin source.
-	SkipDB bool
+	SkipDB       bool
+	SkipDBAPIKey string
 }
 
 type Options struct {
@@ -79,6 +82,11 @@ type markerCacheKey struct {
 	runtimeMS int64
 }
 
+type markerWarmKey struct {
+	markerCacheKey
+	source string
+}
+
 type markerLogKey struct {
 	key    core.RatingKey
 	reason string
@@ -90,7 +98,7 @@ type Service struct {
 	fetchFlight flight.Group[markerCacheKey, []Marker]
 
 	warmMu     sync.Mutex
-	warming    map[markerCacheKey]chan struct{}
+	warming    map[markerWarmKey]chan struct{}
 	warmWG     sync.WaitGroup
 	warmCtx    context.Context
 	warmCancel context.CancelFunc
@@ -119,7 +127,7 @@ func New(o Options) *Service {
 	warmCtx, warmCancel := context.WithCancel(context.Background())
 	return &Service{
 		o:          o,
-		warming:    map[markerCacheKey]chan struct{}{},
+		warming:    map[markerWarmKey]chan struct{}{},
 		warmCtx:    warmCtx,
 		warmCancel: warmCancel,
 		logged:     map[markerLogKey]struct{}{},
@@ -155,32 +163,52 @@ func (s *Service) logOnce(level slog.Level, key core.RatingKey, reason, msg stri
 // caller's request path. Concurrent requests for the same (key, duration) share
 // one fetch, and total in-flight background warms are bounded.
 func (s *Service) Warm(key core.RatingKey, info core.MediaInfo) <-chan struct{} {
-	closed := make(chan struct{})
-	close(closed)
-	if s == nil || info.Estimated || info.Duration <= 0 || (key.Kind() != core.KindEpisode && key.Kind() != core.KindMovie) {
-		return closed
+	if s == nil || info.UnmappedEpisodeTimeline || info.Estimated || info.Duration <= 0 || (key.Kind() != core.KindEpisode && key.Kind() != core.KindMovie) {
+		return completedWarm()
 	}
 	enabled, _, _, _ := s.lookup()
 	if !enabled {
-		return closed
+		return completedWarm()
 	}
-	ck := markerCacheKey{key: key, runtimeMS: info.Duration.Milliseconds()}
+	return s.warmIntroDB(key, info, introDBTargetForKey(key))
+}
+
+func (s *Service) warmIntroDB(key core.RatingKey, info core.MediaInfo, target introDBTarget) <-chan struct{} {
+	return s.warm(key, info.Duration, "theintrodb", func(ctx context.Context) {
+		_, _ = s.introDBMarkers(ctx, key, info, target)
+	})
+}
+
+func completedWarm() <-chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+func (s *Service) warm(key core.RatingKey, duration time.Duration, source string, run func(context.Context)) <-chan struct{} {
+	ck := markerWarmKey{markerCacheKey: markerCacheKey{key: key, runtimeMS: duration.Milliseconds()}, source: source}
 	s.warmMu.Lock()
 	if s.warmClosed {
 		s.warmMu.Unlock()
-		return closed
+		return completedWarm()
 	}
 	if s.warming == nil {
-		s.warming = map[markerCacheKey]chan struct{}{}
+		s.warming = map[markerWarmKey]chan struct{}{}
 	}
 	if ch, ok := s.warming[ck]; ok {
 		s.warmMu.Unlock()
 		return ch
 	}
-	if len(s.warming) >= maxConcurrentWarms {
+	active := 0
+	for running := range s.warming {
+		if running.source == source {
+			active++
+		}
+	}
+	if active >= maxConcurrentWarms {
 		s.warmMu.Unlock()
-		s.logOnce(slog.LevelDebug, key, "warm-busy", "marker warm skipped: concurrency limit reached", "key", key, "duration_ms", ck.runtimeMS)
-		return closed
+		s.logOnce(slog.LevelDebug, key, "warm-busy", "marker warm skipped: concurrency limit reached", "key", key, "duration_ms", ck.runtimeMS, "source", source)
+		return completedWarm()
 	}
 	baseCtx := s.warmCtx
 	if baseCtx == nil {
@@ -205,7 +233,7 @@ func (s *Service) Warm(key core.RatingKey, info core.MediaInfo) <-chan struct{} 
 		}()
 		wctx, cancel := context.WithTimeout(baseCtx, timeout)
 		defer cancel()
-		_, _ = s.Markers(wctx, key, info)
+		run(wctx)
 	}()
 	return done
 }
@@ -284,43 +312,57 @@ func valid(m Marker, d time.Duration) bool {
 	return (m.Type == "intro" || m.Type == "credits" || m.Type == "recap" || m.Type == "preview") && m.StartMS >= 0 && m.EndMS > m.StartMS && m.EndMS <= d.Milliseconds()
 }
 
-// chapterSlack is how far a chapter may end past the media duration and
-// still be read as ending at it: container durations and the last
-// chapter's end are probed separately and routinely disagree by a few
-// milliseconds.
-const chapterSlack = 2 * time.Second
-
-// chapterEnd is a chapter's end, snapped to the duration when it overruns
-// it by no more than chapterSlack.
-func chapterEnd(c core.Chapter, d time.Duration) time.Duration {
-	if d > 0 && c.End > d && c.End-d <= chapterSlack {
-		return d
-	}
-	return c.End
+// FromChapters returns the chapter-only skip timeline when no marker
+// service is available.
+func FromChapters(info core.MediaInfo) []Marker {
+	return ApplyStingers(chapterMarkers(info), StingersFromChapters(info), info.Duration)
 }
 
-// FromChapters uses explicit chapter labels only; generic Chapter 01 is not evidence.
-func FromChapters(info core.MediaInfo) []Marker {
+// chapterMarkers collects explicit chapter ranges for source selection.
+func chapterMarkers(info core.MediaInfo) []Marker {
 	var out []Marker
-	for _, c := range info.Chapters {
-		c.End = chapterEnd(c, info.Duration)
-		label := strings.ToLower(strings.TrimSpace(c.Title))
-		kind := ""
-		switch label {
-		case "intro", "opening", "opening credits", "opening titles":
-			kind = "intro"
-		case "credits", "end credits", "closing credits", "ending":
-			kind = "credits"
-		case "recap", "previously on":
-			kind = "recap"
+	for _, chapter := range info.Chapters {
+		c, ok := chapter.OnTimeline(info.Duration)
+		if !ok {
+			continue
 		}
-		m := Marker{Type: kind, StartMS: c.Start.Milliseconds(), EndMS: c.End.Milliseconds(), Final: kind == "credits" && c.End >= info.Duration-time.Second, Source: "chapter"}
+		m := Marker{
+			Type: chapterKind(c.Title), StartMS: c.Start.Milliseconds(),
+			EndMS: c.End.Milliseconds(), Source: "chapter",
+		}
 		if valid(m, info.Duration) {
 			out = append(out, m)
 		}
 	}
 	return out
 }
+
+var errPartialIntroDB = errors.New("theintrodb cache has incomplete ranges")
+
+// Partial responses keep their usable ranges for cached readers while allowing
+// live lookups to retry. Complete responses retain the plain array format.
+type partialIntroDBCache struct {
+	Ranges []Marker `json:"partial"`
+}
+
+func decodeIntroDBCache(raw string) ([]Marker, error) {
+	if strings.HasPrefix(strings.TrimSpace(raw), "{") {
+		var row partialIntroDBCache
+		if err := json.Unmarshal([]byte(raw), &row); err != nil {
+			return nil, err
+		}
+		if len(row.Ranges) == 0 {
+			return nil, errors.New("invalid partial theintrodb cache row")
+		}
+		return row.Ranges, errPartialIntroDB
+	}
+	var ranges []Marker
+	if err := json.Unmarshal([]byte(raw), &ranges); err != nil {
+		return nil, err
+	}
+	return ranges, nil
+}
+
 func (s *Service) cached(ctx context.Context, key core.RatingKey, d time.Duration) ([]Marker, bool, error) {
 	if s.o.DB == nil {
 		return nil, false, nil
@@ -337,11 +379,14 @@ func (s *Service) cached(ctx context.Context, key core.RatingKey, d time.Duratio
 	if exp <= s.o.Now().Unix() {
 		return nil, false, nil
 	}
-	var out []Marker
-	err = json.Unmarshal([]byte(raw), &out)
+	out, err := decodeIntroDBCache(raw)
 	return out, err == nil, err
 }
 func (s *Service) Put(ctx context.Context, key core.RatingKey, d time.Duration, ranges []Marker) error {
+	return s.putIntroDB(ctx, key, d, ranges, false)
+}
+
+func (s *Service) putIntroDB(ctx context.Context, key core.RatingKey, d time.Duration, ranges []Marker, partial bool) error {
 	if s.o.DB == nil {
 		return errors.New("marker cache requires database")
 	}
@@ -350,7 +395,11 @@ func (s *Service) Put(ctx context.Context, key core.RatingKey, d time.Duration, 
 			return errors.New("invalid marker range")
 		}
 	}
-	b, err := json.Marshal(ranges)
+	var payload any = ranges
+	if partial {
+		payload = partialIntroDBCache{Ranges: ranges}
+	}
+	b, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -363,28 +412,31 @@ func (s *Service) Put(ctx context.Context, key core.RatingKey, d time.Duration, 
 // submitted against a different cut), with stinger scenes cut out of the
 // credits ranges.
 func (s *Service) Markers(ctx context.Context, key core.RatingKey, info core.MediaInfo) ([]Marker, error) {
-	out, err := s.rawMarkers(ctx, key, info)
-	_, _, intro, credits := s.lookup()
-	return offer(s.applyStingers(ctx, key, info, dropMovieBumpers(key, out)), intro, credits), err
+	if info.UnmappedEpisodeTimeline || info.Estimated || info.Duration <= 0 {
+		return nil, nil
+	}
+	remote, err := s.introDBMarkers(ctx, key, info, introDBTargetForKey(key))
+	return s.reduceMarkers(ctx, key, info, remote, err)
 }
 
 // CachedMarkers uses chapters and locally cached ranges only. It never fetches
 // or aligns remote markers, making it safe for non-resolving detail pages.
 func (s *Service) CachedMarkers(ctx context.Context, key core.RatingKey, info core.MediaInfo) ([]Marker, error) {
-	if info.Estimated || info.Duration <= 0 {
+	if info.UnmappedEpisodeTimeline || info.Estimated || info.Duration <= 0 {
 		return nil, nil
 	}
-	out := FromChapters(info)
-	var cached []Marker
+	var remote []Marker
 	var err error
 	if enabled, _, _, _ := s.lookup(); enabled {
-		cached, _, err = s.cached(ctx, key, info.Duration)
+		remote, _, err = s.cached(ctx, key, info.Duration)
 	}
-	if err == nil {
-		out = s.mergeSources(ctx, key, info.Duration, out, cached)
-	}
+	return s.reduceMarkers(ctx, key, info, remote, err)
+}
+
+func (s *Service) reduceMarkers(ctx context.Context, key core.RatingKey, info core.MediaInfo, remote []Marker, remoteErr error) ([]Marker, error) {
+	out, err := s.mergeSources(ctx, key, info.Duration, chapterMarkers(info), remote)
 	_, _, intro, credits := s.lookup()
-	return offer(s.applyStingers(ctx, key, info, dropMovieBumpers(key, out)), intro, credits), err
+	return offer(s.applyStingers(ctx, key, info, out), intro, credits), errors.Join(remoteErr, err)
 }
 
 // applyStingers detects mid-/post-credits scenes (chapters first, then
@@ -411,80 +463,56 @@ func (s *Service) applyStingers(ctx context.Context, key core.RatingKey, info co
 	return ApplyStingers(out, stingers, info.Duration)
 }
 
-func (s *Service) rawMarkers(ctx context.Context, key core.RatingKey, info core.MediaInfo) ([]Marker, error) {
-	if info.Estimated {
+func (s *Service) introDBMarkers(ctx context.Context, key core.RatingKey, info core.MediaInfo, target introDBTarget) ([]Marker, error) {
+	enabled, apiKey, _, _ := s.lookup()
+	if !enabled || (key.Kind() != core.KindEpisode && key.Kind() != core.KindMovie) {
 		return nil, nil
 	}
-	out := FromChapters(info)
-	enabled, apiKey, _, _ := s.lookup()
-	if !enabled || info.Duration <= 0 || (key.Kind() != core.KindEpisode && key.Kind() != core.KindMovie) {
-		return s.mergeSources(ctx, key, info.Duration, out, nil), nil
-	}
 	cached, ok, err := s.cached(ctx, key, info.Duration)
-	if err != nil {
-		return out, err
-	}
-	if ok {
-		return s.mergeSources(ctx, key, info.Duration, out, cached), nil
+	if ok || (err != nil && !errors.Is(err, errPartialIntroDB)) || target.tmdb <= 0 {
+		return cached, err
 	}
 	ck := markerCacheKey{key: key, runtimeMS: info.Duration.Milliseconds()}
 	remote, err := s.fetchFlight.Do(ctx, ck, func(fctx context.Context) ([]Marker, error) {
-		if cached, ok, cerr := s.cached(fctx, key, info.Duration); cerr != nil {
-			return nil, cerr
-		} else if ok {
-			return cached, nil
+		previous, ok, cerr := s.cached(fctx, key, info.Duration)
+		if ok || (cerr != nil && !errors.Is(cerr, errPartialIntroDB)) {
+			return previous, cerr
 		}
-		fetched, refDuration, ferr := s.fetch(fctx, key, info.Duration, apiKey)
+		fetched, refDuration, ferr := s.fetch(fctx, target, info.Duration, apiKey)
+		fetched = s.shiftToPlayed(fctx, key, fetched, refDuration, info.Duration)
 		if ferr != nil {
 			s.logOnce(slog.LevelInfo, key, "theintrodb-err", "theintrodb marker fetch failed", "key", key, "tmdb_id", key.TMDB(), "duration_ms", ck.runtimeMS, "err", ferr)
-			return nil, ferr
-		}
-		fetched = s.shiftToPlayed(fctx, key, fetched, refDuration, info.Duration)
-		if len(fetched) == 0 {
+			if len(fetched) == 0 {
+				return previous, ferr
+			}
+		} else if len(fetched) == 0 {
 			s.logOnce(slog.LevelDebug, key, "theintrodb-empty", "theintrodb returned no markers", "key", key, "tmdb_id", key.TMDB(), "duration_ms", ck.runtimeMS)
 		} else if s.o.Logger != nil {
 			s.o.Logger.Debug("theintrodb markers fetched", "key", key, "tmdb_id", key.TMDB(), "duration_ms", ck.runtimeMS, "count", len(fetched))
 		}
 		if s.o.DB != nil {
-			if perr := s.Put(fctx, key, info.Duration, fetched); perr != nil {
+			if perr := s.putIntroDB(fctx, key, info.Duration, fetched, ferr != nil); perr != nil {
 				s.logOnce(slog.LevelWarn, key, "cache-put-err", "marker cache write failed", "key", key, "duration_ms", ck.runtimeMS, "err", perr)
-				return fetched, perr
+				return fetched, errors.Join(ferr, perr)
 			}
 		}
-		return fetched, nil
+		return fetched, ferr
 	})
-	if err != nil {
-		if enabled, _, _, _ := s.lookup(); enabled && len(remote) > 0 {
-			return merge(out, remote), err
-		}
-		return s.mergeSources(ctx, key, info.Duration, out, nil), err
+	if err != nil && len(remote) == 0 {
+		return cached, err
 	}
-	return s.mergeSources(ctx, key, info.Duration, out, remote), nil
-}
-func merge(a, b []Marker) []Marker {
-	// Existing sources win for each kind, while retaining every range from
-	// the chosen source (TheIntroDB may supply several intros/credit ranges).
-	blocked := map[string]bool{}
-	for _, m := range a {
-		blocked[m.Type] = true
-	}
-	for _, m := range b {
-		if !blocked[m.Type] {
-			a = append(a, m)
-		}
-	}
-	return a
+	return remote, err
 }
 
 // fetch reads TheIntroDB markers. The second result is the reference
 // runtime the returned timestamps were submitted against
 // (group_duration_ms, present with details=true), or 0 when the API does
 // not say; markers are validated against it when known.
-func (s *Service) fetch(ctx context.Context, key core.RatingKey, d time.Duration, apiKey string) ([]Marker, time.Duration, error) {
-	q := url.Values{"tmdb_id": {strconv.FormatInt(key.TMDB(), 10)}, "duration_ms": {strconv.FormatInt(d.Milliseconds(), 10)}, "merge_unknown": {"false"}, "details": {"true"}}
-	if key.Kind() == core.KindEpisode {
-		q.Set("season", strconv.Itoa(key.Season()))
-		q.Set("episode", strconv.Itoa(key.Episode()))
+func (s *Service) fetch(ctx context.Context, target introDBTarget, d time.Duration, apiKey string) ([]Marker, time.Duration, error) {
+	q := url.Values{"tmdb_id": {strconv.FormatInt(target.tmdb, 10)}, "duration_ms": {strconv.FormatInt(d.Milliseconds(), 10)}, "merge_unknown": {"false"}, "details": {"true"}}
+	if target.episode > 0 {
+		q.Set("season", strconv.Itoa(target.season))
+		q.Set("episode", strconv.Itoa(target.episode))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.o.BaseURL, "/")+"/media?"+q.Encode(), nil)
 	if err != nil {
@@ -519,6 +547,7 @@ func (s *Service) fetch(ctx context.Context, key core.RatingKey, d time.Duration
 		}
 	}
 	var out []Marker
+	var problems []error
 	for _, kind := range []string{"intro", "credits", "recap"} {
 		raw := body[kind]
 		if len(raw) == 0 {
@@ -529,9 +558,13 @@ func (s *Service) fetch(ctx context.Context, key core.RatingKey, d time.Duration
 			End   *int64 `json:"end_ms"`
 		}
 		if err = json.Unmarshal(raw, &ranges); err != nil {
-			return nil, 0, err
+			problems = append(problems, fmt.Errorf("theintrodb: invalid %s ranges: %w", kind, err))
+			continue
 		}
 		for _, r := range ranges {
+			if r.Start == nil && r.End == nil {
+				continue
+			}
 			start, end := int64(0), ref.Milliseconds()
 			if r.Start != nil {
 				start = *r.Start
@@ -548,7 +581,7 @@ func (s *Service) fetch(ctx context.Context, key core.RatingKey, d time.Duration
 	if ref == d {
 		ref = 0 // no distinct reference runtime reported
 	}
-	return out, ref, nil
+	return out, ref, errors.Join(problems...)
 }
 
 // shiftToPlayed maps remote markers from their reference runtime into the

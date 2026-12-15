@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
 // contextualRecommender records the contexts it is asked for and the
@@ -207,5 +209,35 @@ func TestHubsContinueFirstWithoutPlaceholder(t *testing.T) {
 	last := rec.impressions[len(rec.impressions)-1]
 	if len(last) != 1 || last[0].ID != "home.trending" {
 		t.Fatalf("filtered impressions = %+v", last)
+	}
+}
+
+func TestHomeHubTitlesFollowRequestLanguage(t *testing.T) {
+	rec := &contextualRecommender{fakeRecommender: fakeRecommender{
+		home: []core.Hub{
+			{ID: "home.because.1", Title: "Because You Watched Alien", TitleMessage: rowtext.Template("Because You Watched {title}", "title", "Alien"), Items: []core.Title{fightClub}, Promoted: true},
+			{ID: "home.custom", Title: "Trending Now", Items: []core.Title{alien}, Promoted: true},
+		},
+	}}
+	f := newContextualFixture(t, rec)
+	for _, tc := range []struct{ locale, want string }{
+		{"de", "Weil du „Alien“ gesehen hast"},
+		{"en", "Because You Watched Alien"},
+		{"de", "Weil du „Alien“ gesehen hast"},
+	} {
+		resp := f.get(t, "/hubs", "Accept", "application/json", "Accept-Language", tc.locale)
+		var body struct {
+			MediaContainer struct{ Hub []model.Hub }
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		titles := map[string]string{}
+		for _, h := range body.MediaContainer.Hub {
+			titles[h.HubIdentifier] = h.Title
+		}
+		if titles["home.because.1"] != tc.want || titles["home.custom"] != "Trending Now" {
+			t.Fatalf("%s hub titles = %v", tc.locale, titles)
+		}
 	}
 }

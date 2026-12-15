@@ -33,8 +33,9 @@ func TestInfuseStaticStreamProgressReachesWatchState(t *testing.T) {
 	lookup := func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: key, Type: core.TypeMovie, Title: "Abzurdah"}, nil
 	}
+	playback := &infusePlaybackInfoObserver{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}}
 	broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy,
-		Events: events, Playback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}, Transcoder: fakeBrokerTranscoder{},
+		Events: events, Playback: playback, Transcoder: fakeBrokerTranscoder{},
 		Progress: watch, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true },
 		BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
 		Lookup: lookup, MediaLookup: lookup,
@@ -92,9 +93,15 @@ func TestInfuseStaticStreamProgressReachesWatchState(t *testing.T) {
 	if head.Code != http.StatusOK && head.Code != http.StatusPartialContent {
 		t.Fatalf("static HEAD %d %s", head.Code, head.Body.String())
 	}
+	if playback.playbackInfoReads != 0 {
+		t.Fatal("HEAD counted as a playback attempt")
+	}
 	stream := call(http.MethodGet, streamPath, "", "bytes=0-3")
 	if stream.Code != http.StatusOK && stream.Code != http.StatusPartialContent {
 		t.Fatalf("static stream %d %s", stream.Code, stream.Body.String())
+	}
+	if playback.playbackInfoReads != 1 {
+		t.Fatal("file GET did not match explicit PlaybackInfo")
 	}
 	listed, err := broker.Sessions(ctx, frontend.SessionAccess{Viewer: viewer, Device: core.Device{ID: "appletv"}, Protocol: "jellyfin"})
 	if err != nil || len(listed) != 1 || listed[0].ID != play.PlaySessionId {
@@ -112,6 +119,17 @@ func TestInfuseStaticStreamProgressReachesWatchState(t *testing.T) {
 	report("/jellyfin/Sessions/Playing/Progress", 9000000000)
 	const stoppedTicks int64 = 17983060777
 	report("/jellyfin/Sessions/Playing/Stopped", stoppedTicks)
+	// Late or failed stops can carry only the runtime or an unusable position.
+	// Cover both the retired PlaybackInfo ID and the item-only fallback.
+	for _, fields := range []string{
+		`"PlaySessionId":"` + play.PlaySessionId + `","RunTimeTicks":54000000000`,
+		`"Failed":true,"PositionTicks":53000000000,"RunTimeTicks":54000000000`,
+	} {
+		body := `{"ItemId":"` + guid + `",` + fields + `}`
+		if w := call(http.MethodPost, "/jellyfin/Sessions/Playing/Stopped", body, ""); w.Code != http.StatusNoContent {
+			t.Fatalf("stop %d %s", w.Code, w.Body.String())
+		}
+	}
 	var offset int64
 	if err := db.QueryRow(`SELECT view_offset_ns FROM state_watch WHERE user_id=1 AND rating_key=?`, int64(key)).Scan(&offset); err != nil {
 		t.Fatal(err)
@@ -126,6 +144,13 @@ type failingPrepare struct {
 	*fakePlayback
 	err error
 }
+
+type infusePlaybackInfoObserver struct {
+	*fakePlayback
+	playbackInfoReads int
+}
+
+func (p *infusePlaybackInfoObserver) NotePlaybackInfoRead(string) { p.playbackInfoReads++ }
 
 func (p *failingPrepare) Prepare(context.Context, *core.User, core.RatingKey, core.ClientCaps) (*core.PlaySession, error) {
 	return nil, p.err
@@ -145,8 +170,8 @@ func TestJellyfinStaticMissingSourceMatchesMissingFile(t *testing.T) {
 	}{
 		{name: "not-found", err: core.ErrNotFound, status: http.StatusNotFound, body: "Error processing request.", content: "text/plain"},
 		{name: "unavailable", err: core.ErrNotAvailable, status: http.StatusNotFound, body: "Error processing request.", content: "text/plain"},
-		{name: "preparing-queued", err: &core.PreparingError{RetryAfter: 5 * time.Second, Err: &core.UncachedError{Err: core.ErrDownloadQueued}}, status: http.StatusServiceUnavailable, retry: "5", body: "{\"error\":{\"code\":\"preparing\",\"message\":\"Waiting for the download service…\"}}\n", content: "application/json"},
-		{name: "preparing-queued-behind", err: &core.PreparingError{RetryAfter: 5 * time.Second, Err: &core.UncachedError{Err: &core.DownloadQueuedError{Provider: "TorBox", ActiveDownloads: 3, Err: core.ErrDownloadQueued}}}, status: http.StatusServiceUnavailable, retry: "5", body: "{\"error\":{\"code\":\"preparing\",\"message\":\"Waiting for the download service (queued at TorBox behind 3 active downloads)…\"}}\n", content: "application/json"},
+		{name: "preparing-queued", err: &core.PreparingError{RetryAfter: 5 * time.Second, Err: &core.UncachedError{Err: core.ErrDownloadQueued}}, status: http.StatusServiceUnavailable, retry: "5", body: "{\"error\":{\"code\":\"preparing\",\"message\":\"Getting playback ready…\"}}\n", content: "application/json"},
+		{name: "preparing-queued-behind", err: &core.PreparingError{RetryAfter: 5 * time.Second, Err: &core.UncachedError{Err: &core.DownloadQueuedError{Provider: "TorBox", ActiveDownloads: 3, Err: core.ErrDownloadQueued}}}, status: http.StatusServiceUnavailable, retry: "5", body: "{\"error\":{\"code\":\"preparing\",\"message\":\"Getting playback ready…\"}}\n", content: "application/json"},
 		{name: "busy", err: &frontend.SessionBusyError{RetryAfter: 1500 * time.Millisecond}, status: http.StatusServiceUnavailable, retry: "2", body: "playback unavailable\n", content: "text/plain; charset=utf-8"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -207,8 +232,9 @@ func TestInfuseStaticStreamOpensWithoutPlaybackInfo(t *testing.T) {
 	lookup := func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: key, Type: core.TypeMovie, Title: "Sintel"}, nil
 	}
+	playback := &infusePlaybackInfoObserver{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 1}}
 	broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy,
-		Events: events, Playback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 1}, Transcoder: fakeBrokerTranscoder{},
+		Events: events, Playback: playback, Transcoder: fakeBrokerTranscoder{},
 		Progress: &fakeProgress{}, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true },
 		BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
 		Lookup: lookup, MediaLookup: lookup,
@@ -258,6 +284,9 @@ func TestInfuseStaticStreamOpensWithoutPlaybackInfo(t *testing.T) {
 	listed, err := broker.Sessions(ctx, frontend.SessionAccess{Viewer: viewer, Device: core.Device{ID: "appletv"}, Protocol: "jellyfin"})
 	if err != nil || len(listed) != 1 || listed[0].Item != core.MovieKey(9) {
 		t.Fatalf("static stream did not open a broker session %+v err=%v", listed, err)
+	}
+	if playback.playbackInfoReads != 0 {
+		t.Fatal("bare file GET counted as a playback attempt")
 	}
 }
 

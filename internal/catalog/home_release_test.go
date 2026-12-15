@@ -335,3 +335,54 @@ func TestHomeReleaseOffsetDaysAcrossCatalogAndSearch(t *testing.T) {
 		t.Fatalf("offset +14 browse: %+v %v", page, err)
 	}
 }
+
+func TestLegacyHomeReleaseRefreshClassifiesTVAndTheatricalMovies(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	client := &releaseClient{details: map[int64]*tmdb.MovieDetails{
+		1: releaseDetail(t, `{"id":1,"title":"TV","release_date":"2026-11-01","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":6,"release_date":"2026-11-01T00:00:00Z"}]}]}}`),
+		2: releaseDetail(t, `{"id":2,"title":"Premiere and TV","release_date":"2026-11-01","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":1,"release_date":"2026-11-01T00:00:00Z"},{"type":6,"release_date":"2026-11-15T00:00:00Z"}]}]}}`),
+		3: releaseDetail(t, `{"id":3,"title":"Cinema","release_date":"2026-11-01","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":3,"release_date":"2026-11-01T00:00:00Z"}]}]}}`),
+	}}
+	c, err := New(db, client, config.Catalog{ReleaseMode: config.ModeDigital}, nil, WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)}
+	for _, key := range keys {
+		if err := c.UpsertTitle(ctx, c.movieDetailsToTitle(ctx, client.details[key.TMDB()]), true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, "INSERT INTO catalog_home_release(key,checked) VALUES(?,1)", key); err != nil {
+			t.Fatal(err)
+		}
+		if c.TheatricalOnlyMovies(ctx, []core.RatingKey{key})[key] {
+			t.Fatalf("legacy row %v implied a theatrical release", key)
+		}
+	}
+	if n, err := c.backfillHomeReleases(ctx, 3, true); n != 3 || err != nil {
+		t.Fatalf("legacy backfill = %d, %v", n, err)
+	}
+	if n, err := c.backfillHomeReleases(ctx, 3, true); n != 0 || err != nil {
+		t.Fatalf("repeated legacy backfill = %d, %v", n, err)
+	}
+	got, err := c.HomeReleases(ctx, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	theatrical := c.TheatricalOnlyMovies(ctx, keys)
+	for i, want := range []time.Time{tmdb.ParseDate("2026-11-01"), tmdb.ParseDate("2026-11-15"), {}} {
+		if got[keys[i]] != want || theatrical[keys[i]] != (i == 2) {
+			t.Fatalf("movie %v: home = %v, theatrical only = %t", keys[i], got[keys[i]], theatrical[keys[i]])
+		}
+	}
+	page, err := c.Browse(ctx, core.BrowseQuery{})
+	if err != nil || page.Total != 2 {
+		t.Fatalf("digital browse = %+v, %v", page, err)
+	}
+}

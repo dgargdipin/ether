@@ -1,11 +1,13 @@
 package livetv
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -163,72 +165,60 @@ func buildSourcePriorityMaps(srcs []Source) (names map[string]string, ranks map[
 	return names, ranks
 }
 
-type compiledChannelMerge struct {
-	channelID      string
-	hideDuplicates bool
-	compiled       *compiledOwnerGroup
-}
-
-// inputMergeIndex caches compiled channel input merge rules per
-// livetv_channel_epoch generation so preview and reconciliation reuse compiled
-// regexes across calls within the same lineup epoch.
+// inputMergeIndex is the preview's immutable view of one lineup revision.
 type inputMergeIndex struct {
 	rev         int64
-	targets     map[string]compiledChannelMerge
+	channels    []Channel
+	byID        map[string]int
 	sourceNames map[string]string
 	sourceRanks map[string]int
 }
 
-func compileInputMergeIndex(rev int64, cs []Channel, srcs []Source) *inputMergeIndex {
-	names, ranks := buildSourcePriorityMaps(srcs)
-	targets := map[string]compiledChannelMerge{}
-	for i := range cs {
-		c := cs[i]
-		if !hasInputMergeRules(c) {
+func (s *Service) previewMergeIndex(ctx context.Context) (*inputMergeIndex, error) {
+	for {
+		var rev int64
+		if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&rev); err != nil {
+			return nil, err
+		}
+		s.inputMergeMu.Lock()
+		cached := s.inputMergeIdx
+		s.inputMergeMu.Unlock()
+		if cached != nil && cached.rev == rev {
+			return cached, nil
+		}
+
+		cs, err := s.chanSnap.read(ctx, s.o.DB, rev)
+		if err != nil {
+			return nil, err
+		}
+		srcs, err := s.sourcesTx(ctx, s.o.DB)
+		if err != nil {
+			return nil, err
+		}
+		// Both reads must describe the same revision. Source order changes
+		// bump this epoch even when a channel's row stays the same.
+		var current int64
+		if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&current); err != nil {
+			return nil, err
+		}
+		if current != rev {
 			continue
 		}
-		cg := compileSingleOwnerGroupBestEffort(OwnerGroup{
-			Rules: c.InputMerge.Rules,
-			Match: c.InputMerge.Match,
-		}, names)
-		targets[c.ID] = compiledChannelMerge{
-			channelID:      c.ID,
-			hideDuplicates: c.InputMerge.hideDuplicatesEnabled(),
-			compiled:       cg,
+		names, ranks := buildSourcePriorityMaps(srcs)
+		idx := &inputMergeIndex{
+			rev: rev, channels: orderedMergeChannels(cs),
+			byID: make(map[string]int), sourceNames: names, sourceRanks: ranks,
 		}
+		for i, c := range idx.channels {
+			idx.byID[c.ID] = i
+		}
+		s.inputMergeMu.Lock()
+		if s.inputMergeIdx == nil || s.inputMergeIdx.rev <= rev {
+			s.inputMergeIdx = idx
+		}
+		s.inputMergeMu.Unlock()
+		return idx, nil
 	}
-	return &inputMergeIndex{
-		rev:         rev,
-		targets:     targets,
-		sourceNames: names,
-		sourceRanks: ranks,
-	}
-}
-
-func (s *Service) getCachedInputMergeIndex(rev int64) *inputMergeIndex {
-	s.inputMergeMu.Lock()
-	defer s.inputMergeMu.Unlock()
-	if s.inputMergeIdx != nil && s.inputMergeRev == rev {
-		return s.inputMergeIdx
-	}
-	return nil
-}
-
-func (s *Service) setCachedInputMergeIndex(idx *inputMergeIndex) {
-	if idx == nil {
-		return
-	}
-	s.inputMergeMu.Lock()
-	s.inputMergeIdx = idx
-	s.inputMergeRev = idx.rev
-	s.inputMergeMu.Unlock()
-}
-
-func (s *Service) invalidateInputMergeIndex() {
-	s.inputMergeMu.Lock()
-	s.inputMergeIdx = nil
-	s.inputMergeRev = 0
-	s.inputMergeMu.Unlock()
 }
 
 func (s *Service) sourcesTx(ctx context.Context, q interface {
@@ -258,58 +248,26 @@ func (s *Service) sourcesTx(ctx context.Context, q interface {
 	return out, nil
 }
 
-func donorCandidateStreams(donor Channel) []StreamSource {
-	if len(donor.StreamSources) > 0 {
-		out := make([]StreamSource, 0, len(donor.StreamSources))
-		for _, src := range donor.StreamSources {
-			if src.MergedFrom != "" || src.AutoFrom != "" || !validStreamURL(strings.TrimSpace(src.URL)) {
-				continue
-			}
-			out = append(out, src)
+// channelOwnBaseStreams returns configured inputs, excluding derived backups.
+func channelOwnBaseStreams(c Channel) []StreamSource {
+	if len(c.StreamSources) == 0 {
+		// Legacy channels stored just their own StreamURL.
+		if !validStreamURL(strings.TrimSpace(c.StreamURL)) {
+			return nil
 		}
-		if len(out) > 0 {
-			return out
+		id, name := stableID(c.ID, "primary"), "Primary stream"
+		if c.SourceID != "" {
+			id, name = stableID(c.ID, "playlist"), "Imported stream"
+		}
+		return []StreamSource{{ID: id, Name: name, URL: strings.TrimSpace(c.StreamURL), Enabled: true}}
+	}
+	var own []StreamSource
+	for _, src := range c.StreamSources {
+		if src.MergedFrom == "" && src.AutoFrom == "" {
+			own = append(own, src)
 		}
 	}
-	rawURL := strings.TrimSpace(donor.StreamURL)
-	if !validStreamURL(rawURL) {
-		return nil
-	}
-	return []StreamSource{{
-		ID:      stableID(donor.ID, "playlist"),
-		Name:    "Imported stream",
-		URL:     rawURL,
-		Enabled: true,
-	}}
-}
-
-func channelOwnBaseStreams(target Channel) []StreamSource {
-	var out []StreamSource
-	for _, src := range target.StreamSources {
-		if src.MergedFrom != "" {
-			continue
-		}
-		out = append(out, src)
-	}
-	if len(out) > 0 {
-		return out
-	}
-	rawURL := strings.TrimSpace(target.StreamURL)
-	if !validStreamURL(rawURL) {
-		return nil
-	}
-	id := stableID(target.ID, "primary")
-	name := "Primary stream"
-	if target.SourceID != "" {
-		id = stableID(target.ID, "playlist")
-		name = "Imported stream"
-	}
-	return []StreamSource{{
-		ID:      id,
-		Name:    name,
-		URL:     rawURL,
-		Enabled: true,
-	}}
+	return own
 }
 
 func effectiveInputSourceID(target Channel, src StreamSource) string {
@@ -322,112 +280,164 @@ func effectiveInputSourceID(target Channel, src StreamSource) string {
 	return ""
 }
 
-func inputQualityNames(target Channel, src StreamSource, donorByID map[string]Channel) []string {
-	if src.MergedFrom != "" {
-		if donor, ok := donorByID[src.MergedFrom]; ok {
-			return []string{src.Name, donor.Name, donor.TvgName}
-		}
-		return []string{src.Name}
-	}
-	if src.ID == stableID(target.ID, "playlist") || src.ID == stableID(target.ID, "primary") {
-		if src.Name != "" && src.Name != "Imported stream" && src.Name != "Primary stream" {
-			return []string{src.Name, target.TvgName, target.Name}
-		}
-		return []string{target.TvgName, target.Name}
-	}
-	return []string{src.Name}
+type mergeInputCandidate struct {
+	input        StreamSource
+	channel      *Channel
+	donorInputID string
+	sourceID     string
+	sourceRank   int
+	qualityRank  int
+	quality      string
+	ownPrimary   bool
+	saved        bool
+	included     bool
 }
 
-type rankedChannelInput struct {
-	src        StreamSource
-	sourceRank int
-	quality    int
-	ownPrimary bool
-	order      int
+type channelMergePlan struct {
+	candidates []mergeInputCandidate
+	matchCount int
 }
 
-func orderAndBoundTargetInputs(target Channel, candidates []StreamSource, sourceRanks map[string]int, donorByID map[string]Channel) []StreamSource {
-	playlistID := stableID(target.ID, "playlist")
-	primaryID := stableID(target.ID, "primary")
+func orderedMergeChannels(cs []Channel) []Channel {
+	donors := iptvOnly(cs)
+	slices.SortFunc(donors, func(a, b Channel) int {
+		if cmp := parseNumberKey(a.Number).compare(parseNumberKey(b.Number)); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return donors
+}
 
-	ranked := make([]rankedChannelInput, 0, len(candidates))
-	for i, src := range candidates {
+func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGroup, ranks map[string]int) channelMergePlan {
+	var plan channelMergePlan
+	usedIDs := map[string]bool{}
+	nativeURLs := map[string]bool{}
+	previous := make(map[string]StreamSource, len(target.StreamSources))
+	for _, src := range target.StreamSources {
+		if src.MergedFrom != "" {
+			previous[src.ID] = src
+		}
+	}
+	rank := func(input StreamSource, channel *Channel, donorInputID string, ownPrimary, saved bool, qualityNames ...string) mergeInputCandidate {
+		sourceID := effectiveInputSourceID(*target, input)
+		sourceRank := unrankedSourcePriority
+		if sourceID != "" {
+			sourceRank = unrankedSourcePriority - 1
+			if r, ok := ranks[sourceID]; ok {
+				sourceRank = r
+			}
+		}
+		qualityRank, quality := streamQualityTier(qualityNames...)
+		return mergeInputCandidate{
+			input: input, channel: channel, donorInputID: donorInputID, sourceID: sourceID,
+			sourceRank: sourceRank, qualityRank: qualityRank, quality: quality,
+			ownPrimary: ownPrimary, saved: saved,
+		}
+	}
+
+	for _, src := range channelOwnBaseStreams(*target) {
 		src.URL = strings.TrimSpace(src.URL)
 		if !validStreamURL(src.URL) {
 			continue
 		}
-		effSource := effectiveInputSourceID(target, src)
-		sRank := unrankedSourcePriority
-		if effSource != "" {
-			if r, ok := sourceRanks[effSource]; ok {
-				sRank = r
-			} else {
-				sRank = unrankedSourcePriority - 1
-			}
-		}
-		qRank, _ := streamQualityTier(inputQualityNames(target, src, donorByID)...)
-		own := src.MergedFrom == "" && (src.ID == playlistID || src.ID == primaryID)
-		ranked = append(ranked, rankedChannelInput{
-			src:        src,
-			sourceRank: sRank,
-			quality:    qRank,
-			ownPrimary: own,
-			order:      i,
-		})
-	}
-
-	sort.SliceStable(ranked, func(i, j int) bool {
-		a, b := ranked[i], ranked[j]
-		if a.sourceRank != b.sourceRank {
-			return a.sourceRank < b.sourceRank
-		}
-		if a.quality != b.quality {
-			return a.quality < b.quality
-		}
-		if a.ownPrimary != b.ownPrimary {
-			return a.ownPrimary
-		}
-		return a.order < b.order
-	})
-
-	deduped := make([]StreamSource, 0, min(len(ranked), MaxChannelInputs))
-	seenIDs := make(map[string]bool, len(ranked))
-	seenURLs := make(map[string]bool, len(ranked))
-	var displacedOwn *StreamSource
-
-	for _, item := range ranked {
-		src := item.src
 		if src.ID == "" {
 			src.ID = stableID(target.ID, src.URL)
 		}
-		if seenIDs[src.ID] || seenURLs[src.URL] {
+		usedIDs[src.ID], nativeURLs[src.URL] = true, true
+		primary := src.ID == stableID(target.ID, "playlist") || src.ID == stableID(target.ID, "primary")
+		names := []string{src.Name}
+		if primary {
+			names = append(names, target.TvgName, target.Name)
+		}
+		plan.candidates = append(plan.candidates, rank(src, target, "", primary, true, names...))
+	}
+	native := slices.Clone(plan.candidates)
+
+	for i := range donors {
+		donor := &donors[i]
+		if donor.ID == target.ID || hasInputMergeRules(*donor) || !rule.matchesChannel(*donor) {
 			continue
 		}
-		seenIDs[src.ID] = true
-		seenURLs[src.URL] = true
-		if len(deduped) < MaxChannelInputs {
-			deduped = append(deduped, src)
-		} else if item.ownPrimary && displacedOwn == nil {
-			cp := src
-			displacedOwn = &cp
+		matched := false
+		for _, src := range channelOwnBaseStreams(*donor) {
+			src.URL = strings.TrimSpace(src.URL)
+			if !validStreamURL(src.URL) {
+				continue
+			}
+			matched = true
+			if nativeURLs[src.URL] {
+				continue
+			}
+			id := "merge-" + stableID(donor.ID, src.ID)
+			if isAddonInput(src.ID) {
+				id = AddonInputPrefix + id
+			}
+			// Native input IDs can be owner supplied. Keep those IDs even if
+			// one happens to equal a generated attachment ID.
+			for suffix := 1; usedIDs[id]; suffix++ {
+				id = fmt.Sprintf("%s-%d", id, suffix)
+			}
+			usedIDs[id] = true
+			input, saved := syncMergedDonorInput(*donor, src, id, previous)
+			plan.candidates = append(plan.candidates, rank(input, donor, src.ID, false, saved, src.Name, donor.Name, donor.TvgName))
+		}
+		if matched {
+			plan.matchCount++
 		}
 	}
 
-	// Keep the target channel's own playlist input in the final slot if 16
-	// higher-priority feeds displaced it, so removing merge rules later never
-	// loses the target channel's native stream.
-	if displacedOwn != nil && len(deduped) == MaxChannelInputs {
-		deduped[MaxChannelInputs-1] = *displacedOwn
-	}
+	sort.SliceStable(plan.candidates, func(i, j int) bool {
+		a, b := plan.candidates[i], plan.candidates[j]
+		if a.sourceRank != b.sourceRank {
+			return a.sourceRank < b.sourceRank
+		}
+		if a.qualityRank != b.qualityRank {
+			return a.qualityRank < b.qualityRank
+		}
+		return a.ownPrimary && !b.ownPrimary
+	})
 
-	for i := range deduped {
-		deduped[i].Priority = i
+	// The owner's inputs keep their relative order even when an attachment
+	// takes first place. Reserve their slots before selecting donor feeds.
+	available := MaxChannelInputs - len(native)
+	nextNative := 0
+	seenURLs := make(map[string]bool, len(plan.candidates))
+	plan.candidates = slices.DeleteFunc(plan.candidates, func(c mergeInputCandidate) bool {
+		if seenURLs[c.input.URL] {
+			return true
+		}
+		seenURLs[c.input.URL] = true
+		return false
+	})
+	var firstIncluded *mergeInputCandidate
+	hasEnabled := false
+	for i := range plan.candidates {
+		c := &plan.candidates[i]
+		if c.input.MergedFrom == "" {
+			if target.OwnerStreamSources {
+				*c = native[nextNative]
+				nextNative++
+			}
+			c.included = true
+		} else if available > 0 {
+			c.included = true
+			available--
+		}
+		if c.included {
+			if firstIncluded == nil {
+				firstIncluded = c
+			}
+			hasEnabled = hasEnabled || c.input.Enabled
+		}
 	}
-	return deduped
+	if target.Enabled && !hasEnabled && firstIncluded != nil {
+		firstIncluded.input.Enabled = true
+	}
+	return plan
 }
 
-func syncMergedDonorInput(donor Channel, donorSrc StreamSource, prev map[string]StreamSource) StreamSource {
-	playlistID := stableID(donor.ID, "playlist")
+func syncMergedDonorInput(donor Channel, donorSrc StreamSource, id string, prev map[string]StreamSource) (StreamSource, bool) {
 	name := strings.TrimSpace(donor.Name)
 	if donorSrc.Name != "" && donorSrc.Name != "Imported stream" && donorSrc.Name != "Primary stream" {
 		name = strings.TrimSpace(donorSrc.Name)
@@ -436,33 +446,48 @@ func syncMergedDonorInput(donor Channel, donorSrc StreamSource, prev map[string]
 		name = "Imported stream"
 	}
 
-	if existing, ok := prev[donorSrc.ID]; ok {
-		if donorSrc.ID == playlistID {
-			// Reuse mergeImportedStreams so refreshed playlist URLs and headers
-			// stay in sync while preserving owner enablement on the input.
-			donorCopy := donor
-			donorCopy.StreamURL = donorSrc.URL
-			donorCopy.StreamSources = []StreamSource{donorSrc}
-			synced := mergeImportedStreams(donorCopy, Channel{StreamSources: []StreamSource{existing}})
-			existing = synced[0]
-		} else {
-			existing.URL = donorSrc.URL
-			existing.Headers = CleanInputHeaders(donorSrc.Headers)
-		}
-		existing.Name = name
-		existing.AuthSourceID = donor.SourceID
-		existing.MergedFrom = donor.ID
-		return existing
+	existing, saved := prev[id]
+	if !saved {
+		// Older rows kept the donor input ID as-is. Match that row only
+		// when it was attached from this same donor.
+		existing, saved = prev[donorSrc.ID]
 	}
-
-	return StreamSource{
-		ID:           donorSrc.ID,
+	saved = saved && existing.MergedFrom == donor.ID
+	input := StreamSource{
+		ID:           id,
 		Name:         name,
 		URL:          donorSrc.URL,
 		Enabled:      true,
 		AuthSourceID: donor.SourceID,
 		MergedFrom:   donor.ID,
 		Headers:      CleanInputHeaders(donorSrc.Headers),
+	}
+	if saved {
+		input.Enabled = existing.Enabled
+		input.MergedName = existing.MergedName
+		if input.MergedName != "" {
+			input.Name = input.MergedName
+		}
+	}
+	return input, saved
+}
+
+func rememberMergedInputNames(c *Channel, old Channel) {
+	previous := make(map[string]StreamSource, len(old.StreamSources))
+	for _, src := range old.StreamSources {
+		if src.MergedFrom != "" {
+			previous[src.ID] = src
+		}
+	}
+	for i := range c.StreamSources {
+		src := &c.StreamSources[i]
+		src.MergedName = ""
+		if prev, ok := previous[src.ID]; ok && prev.MergedFrom == src.MergedFrom {
+			src.MergedName = prev.MergedName
+			if src.Name != prev.Name {
+				src.MergedName = src.Name
+			}
+		}
 	}
 }
 
@@ -478,151 +503,82 @@ func needsMergeReconcile(cs []Channel) bool {
 // reconcileChannelInputMerges evaluates all target channels' InputMerge rules
 // against the IPTV channel universe, mutates cs in place, and returns the
 // indices of channels whose persisted JSON changed.
-func reconcileChannelInputMerges(cs []Channel, srcs []Source, cached *inputMergeIndex) []int {
+func reconcileChannelInputMerges(cs []Channel, srcs []Source) []int {
 	if !needsMergeReconcile(cs) {
 		return nil
 	}
-	before := make([][]byte, len(cs))
+	before := slices.Clone(cs)
+	names, ranks := buildSourcePriorityMaps(srcs)
+	donors := orderedMergeChannels(cs)
+	byID := make(map[string]int, len(cs))
 	for i := range cs {
-		before[i], _ = json.Marshal(cs[i])
-	}
-
-	var names map[string]string
-	var ranks map[string]int
-	var compiledTargets map[string]compiledChannelMerge
-	if cached != nil {
-		names = cached.sourceNames
-		ranks = cached.sourceRanks
-		compiledTargets = cached.targets
-	} else {
-		idx := compileInputMergeIndex(0, cs, srcs)
-		names = idx.sourceNames
-		ranks = idx.sourceRanks
-		compiledTargets = idx.targets
-	}
-	_ = names
-
-	// Sort candidate evaluation deterministically by channel number then ID.
-	donorOrder := make([]int, 0, len(cs))
-	donorByID := make(map[string]Channel, len(cs))
-	for i := range cs {
-		if cs[i].Kind == "iptv" {
-			donorOrder = append(donorOrder, i)
-			donorByID[cs[i].ID] = cs[i]
-		}
-	}
-	sort.SliceStable(donorOrder, func(i, j int) bool {
-		a, b := cs[donorOrder[i]], cs[donorOrder[j]]
-		if cmp := parseNumberKey(a.Number).compare(parseNumberKey(b.Number)); cmp != 0 {
-			return cmp < 0
-		}
-		return a.ID < b.ID
-	})
-
-	// Clear stale MergedInto first; active target rules re-apply below.
-	for i := range cs {
+		byID[cs[i].ID] = i
 		cs[i].MergedInto = ""
 	}
 
-	// Process target channels in deterministic number/ID order.
-	for _, ti := range donorOrder {
-		target := &cs[ti]
-		base := channelOwnBaseStreams(*target)
-
-		entry, active := compiledTargets[target.ID]
-		if !active || entry.compiled == nil {
+	// A donor retained by multiple targets belongs to the first target in
+	// number/ID order that hides its duplicates.
+	for _, channel := range donors {
+		target := &cs[byID[channel.ID]]
+		if !hasInputMergeRules(*target) {
 			if hasMergedStreamSources(*target) {
-				target.StreamSources = base
-				hasEnabled := false
-				for _, s := range target.StreamSources {
-					if s.Enabled {
-						hasEnabled = true
-						break
-					}
-				}
-				if target.Enabled && !hasEnabled && len(target.StreamSources) > 0 {
-					target.StreamSources[0].Enabled = true
-				}
-				_ = normalizeStreamSources(target)
+				setMergedPlayback(target, channelOwnBaseStreams(*target))
 			}
 			continue
 		}
 
-		prevByID := make(map[string]StreamSource, len(target.StreamSources))
-		for _, src := range target.StreamSources {
-			prevByID[src.ID] = src
-		}
-
-		candidates := make([]StreamSource, 0, len(base))
-		for _, src := range base {
-			if src.AutoFrom == "" {
-				candidates = append(candidates, src)
-			}
-		}
-		if len(candidates) == 0 && validStreamURL(strings.TrimSpace(target.StreamURL)) {
-			id := stableID(target.ID, "primary")
-			name := "Primary stream"
-			if target.SourceID != "" {
-				id = stableID(target.ID, "playlist")
-				name = "Imported stream"
-			}
-			candidates = append(candidates, StreamSource{
-				ID:      id,
-				Name:    name,
-				URL:     strings.TrimSpace(target.StreamURL),
-				Enabled: true,
-			})
-		}
-		for _, di := range donorOrder {
-			if di == ti {
+		rule := compileSingleOwnerGroupBestEffort(OwnerGroup{
+			Rules: target.InputMerge.Rules,
+			Match: target.InputMerge.Match,
+		}, names)
+		plan := planChannelMerge(target, donors, rule, ranks)
+		inputs := make([]StreamSource, 0, min(len(plan.candidates), MaxChannelInputs))
+		for _, c := range plan.candidates {
+			if !c.included {
 				continue
 			}
-			donor := &cs[di]
-			// A channel that itself defines merge rules is a target channel, not
-			// a duplicate feed to be hidden under another target.
-			if hasInputMergeRules(*donor) {
-				continue
-			}
-			if !entry.compiled.matchesChannel(*donor) {
-				continue
-			}
-			dStreams := donorCandidateStreams(*donor)
-			if len(dStreams) == 0 {
-				continue
-			}
-			for _, ds := range dStreams {
-				candidates = append(candidates, syncMergedDonorInput(*donor, ds, prevByID))
-			}
-			if entry.hideDuplicates && donor.MergedInto == "" {
-				donor.MergedInto = target.ID
-			}
-		}
-
-		ordered := orderAndBoundTargetInputs(*target, candidates, ranks, donorByID)
-		if len(ordered) > 0 {
-			hasEnabled := false
-			for _, s := range ordered {
-				if s.Enabled {
-					hasEnabled = true
-					break
+			inputs = append(inputs, c.input)
+			if target.InputMerge.hideDuplicatesEnabled() && c.input.Enabled && c.input.MergedFrom != "" {
+				donor := &cs[byID[c.input.MergedFrom]]
+				if donor.MergedInto == "" {
+					donor.MergedInto = target.ID
 				}
 			}
-			if target.Enabled && !hasEnabled {
-				ordered[0].Enabled = true
-			}
-			target.StreamSources = ordered
-			_ = normalizeStreamSources(target)
 		}
+		setMergedPlayback(target, inputs)
 	}
 
 	var changed []int
 	for i := range cs {
-		after, err := json.Marshal(cs[i])
-		if err != nil || !bytes.Equal(before[i], after) {
+		old, updated := before[i], cs[i]
+		if old.MergedInto != updated.MergedInto || old.StreamURL != updated.StreamURL ||
+			old.Enabled != updated.Enabled || !reflect.DeepEqual(old.StreamSources, updated.StreamSources) {
 			changed = append(changed, i)
 		}
 	}
 	return changed
+}
+
+func setMergedPlayback(target *Channel, inputs []StreamSource) {
+	target.StreamURL = ""
+	if len(inputs) == 0 {
+		target.StreamSources = nil
+		// A legacy lossy merge may already have discarded every native
+		// input. Its old playback URL belongs to a donor.
+		target.Enabled = false
+		return
+	}
+	target.StreamSources = inputs
+	for i := range inputs {
+		inputs[i].Priority = i
+		if target.StreamURL == "" && inputs[i].Enabled {
+			target.StreamURL = inputs[i].URL
+		}
+	}
+	if target.Enabled && target.StreamURL == "" {
+		inputs[0].Enabled = true
+		target.StreamURL = inputs[0].URL
+	}
 }
 
 // reconcileImportedMerges runs inside importSource's transaction before
@@ -662,7 +618,7 @@ func (s *Service) reconcileImportedMerges(ctx context.Context, tx *sql.Tx, src S
 		universe = append(universe, c)
 	}
 
-	changedIdx := reconcileChannelInputMerges(universe, srcs, nil)
+	changedIdx := reconcileChannelInputMerges(universe, srcs)
 	copy(stored, universe[:otherBase])
 
 	crossChanged := false
@@ -685,16 +641,26 @@ func (s *Service) reconcileImportedMerges(ctx context.Context, tx *sql.Tx, src S
 			written = map[string][]byte{}
 		}
 		written[updated.ID] = b
-		if prev, ok := otherOld[updated.ID]; ok && prev.StreamURL != updated.StreamURL {
+		if prev, ok := otherOld[updated.ID]; ok && mergePlaybackChanged(prev, updated) {
 			invalidated = append(invalidated, updated.ID)
 		}
 	}
-	s.invalidateInputMergeIndex()
 	return crossChanged, invalidated, written, nil
 }
 
-// reconcileInputMergesTx reconciles all stored channels' merge rules inside tx,
-// returning the IDs of channels whose active StreamURL changed.
+// mergePlaybackChanged includes backup-only changes. Running sessions may
+// hold the previous fallback list even when their first URL still matches.
+func mergePlaybackChanged(before, after Channel) bool {
+	return before.StreamURL != after.StreamURL || before.MergedInto != after.MergedInto ||
+		!slices.EqualFunc(before.StreamSources, after.StreamSources, func(a, b StreamSource) bool {
+			return a.ID == b.ID && a.URL == b.URL && a.Enabled == b.Enabled &&
+				a.AuthSourceID == b.AuthSourceID && a.MergedFrom == b.MergedFrom &&
+				a.AutoFrom == b.AutoFrom && maps.Equal(a.Headers, b.Headers)
+		})
+}
+
+// reconcileInputMergesTx applies the plan to the revision visible in tx, which
+// includes the caller's edits. Results and channel edits commit together.
 func (s *Service) reconcileInputMergesTx(ctx context.Context, tx *sql.Tx) (changed bool, invalidated []string, err error) {
 	all, err := channels(ctx, tx)
 	if err != nil {
@@ -707,155 +673,145 @@ func (s *Service) reconcileInputMergesTx(ctx context.Context, tx *sql.Tx) (chang
 	if err != nil {
 		return false, nil, err
 	}
-	prevStreamURL := make(map[string]string, len(all))
-	for _, c := range all {
-		prevStreamURL[c.ID] = c.StreamURL
-	}
-	changedIdx := reconcileChannelInputMerges(all, srcs, nil)
+	before := slices.Clone(all)
+	changedIdx := reconcileChannelInputMerges(all, srcs)
 	for _, idx := range changedIdx {
 		updated := all[idx]
-		b, err := json.Marshal(updated)
-		if err != nil {
+		if err := writeMergeChannel(ctx, tx, updated); err != nil {
 			return false, nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, updated.ID, b); err != nil {
-			return false, nil, err
-		}
-		if prevStreamURL[updated.ID] != updated.StreamURL {
+		if mergePlaybackChanged(before[idx], updated) {
 			invalidated = append(invalidated, updated.ID)
 		}
 	}
-	s.invalidateInputMergeIndex()
 	return len(changedIdx) > 0, invalidated, nil
 }
 
-// saveChannelWithMerges persists c and reconciles input merges across stored
-// channels atomically when merge rules or merged state are involved.
-func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel) ([]string, error) {
+func writeMergeChannel(ctx context.Context, tx *sql.Tx, c Channel) error {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, c.ID, b)
+	return err
+}
+
+func mergeInputsChanged(before, after Channel) bool {
+	if before.Kind != "iptv" && after.Kind != "iptv" {
+		return false
+	}
+	return before.Kind != after.Kind || before.Enabled != after.Enabled ||
+		targetFromChannel(before) != targetFromChannel(after) || before.TvgName != after.TvgName ||
+		before.MergedInto != after.MergedInto || before.OwnerStreamSources != after.OwnerStreamSources ||
+		before.StreamURL != after.StreamURL || !reflect.DeepEqual(before.StreamSources, after.StreamSources) ||
+		!reflect.DeepEqual(before.InputMerge, after.InputMerge)
+}
+
+// saveChannelWithMerges persists c and any derived merge changes atomically.
+func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revision *string) ([]string, error) {
 	tx, err := s.o.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-
 	if err := s.lockChannelWriter(ctx, tx); err != nil {
 		return nil, err
 	}
 
-	all, err := channels(ctx, tx)
-	if err != nil {
+	var raw []byte
+	var old Channel
+	err = tx.QueryRowContext(ctx, `SELECT data FROM livetv_channels WHERE id=?`, c.ID).Scan(&raw)
+	if err == nil {
+		if err := json.Unmarshal(raw, &old); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	c.Archive = nil
-	replaced := false
-	needReconcile := hasInputMergeRules(*c) || c.MergedInto != "" || hasMergedStreamSources(*c)
-	prevStreamURL := make(map[string]string, len(all)+1)
-	for i := range all {
-		prevStreamURL[all[i].ID] = all[i].StreamURL
-		if all[i].ID == c.ID {
-			if hasInputMergeRules(all[i]) || all[i].MergedInto != "" || hasMergedStreamSources(all[i]) {
-				needReconcile = true
-			}
-			if c.Kind == "iptv" && (c.SourceID == "" || c.SourceID == all[i].SourceID) {
-				if all[i].ProviderNumber != "" && all[i].Number == all[i].ProviderNumber && c.Number == c.ProviderNumber {
-					c.Number = all[i].Number
-				}
-				if all[i].ProviderGuideID != "" && all[i].GuideSourceID == "" && all[i].GuideID == all[i].ProviderGuideID && c.GuideSourceID == "" && c.GuideID == c.ProviderGuideID {
-					c.GuideID = all[i].GuideID
-				}
-				c.SourceID = all[i].SourceID
-				c.Archive = all[i].Archive
-				c.ProviderAdult = all[i].ProviderAdult
-				if all[i].SourceID != "" {
-					if !all[i].CustomLogo && all[i].Logo == all[i].ProviderLogo && !c.CustomLogo && c.ProviderLogo != "" && c.Logo == c.ProviderLogo {
-						c.Logo = all[i].Logo
-						c.LogoMatched = all[i].LogoMatched
-					} else if c.Logo != all[i].Logo {
-						c.LogoMatched = false
-						c.CustomLogo = all[i].ProviderLogo == "" || c.Logo != all[i].ProviderLogo
-					} else if all[i].CustomLogo {
-						c.CustomLogo = true
-					}
-				}
-				c.ProviderNumber = all[i].ProviderNumber
-				c.ProviderGuideID = all[i].ProviderGuideID
-				c.ProviderLogo = all[i].ProviderLogo
-			}
-			all[i] = *c
-			replaced = true
-		} else if hasInputMergeRules(all[i]) || all[i].MergedInto == c.ID {
-			needReconcile = true
+	if revision != nil {
+		storedRevision := ""
+		if old.ID != "" {
+			storedRevision = ChannelRevision(old)
+		}
+		if storedRevision != *revision {
+			return nil, ErrChannelChanged
 		}
 	}
-	if !replaced {
-		all = append(all, *c)
+
+	c.Archive = nil
+	numberEdited := false
+	if old.ID != "" && c.Kind == "iptv" && (c.SourceID == "" || c.SourceID == old.SourceID) {
+		if old.ProviderNumber != "" && old.Number == old.ProviderNumber && c.Number == c.ProviderNumber {
+			c.Number = old.Number
+		}
+		if old.ProviderGuideID != "" && old.GuideSourceID == "" && old.GuideID == old.ProviderGuideID && c.GuideSourceID == "" && c.GuideID == c.ProviderGuideID {
+			c.GuideID = old.GuideID
+		}
+		c.SourceID = old.SourceID
+		c.Archive = old.Archive
+		c.ProviderAdult = old.ProviderAdult
+		if old.SourceID != "" {
+			rememberPlaylistHeaderEdits(c.StreamSources, old.StreamSources, stableID(c.ID, "playlist"))
+			if !old.CustomLogo && old.Logo == old.ProviderLogo && !c.CustomLogo && c.ProviderLogo != "" && c.Logo == c.ProviderLogo {
+				c.Logo = old.Logo
+				c.LogoMatched = old.LogoMatched
+			} else if c.Logo != old.Logo {
+				c.LogoMatched = false
+				c.CustomLogo = old.ProviderLogo == "" || c.Logo != old.ProviderLogo
+			} else if old.CustomLogo {
+				c.CustomLogo = true
+			}
+		}
+		c.ProviderNumber = old.ProviderNumber
+		c.PlaylistIdentity = old.PlaylistIdentity
+		c.NumberOrigin, c.OwnerNumber = old.NumberOrigin, old.OwnerNumber
+		numberEdited = c.Number != old.Number
+		if numberEdited {
+			c.OwnerNumber = c.Number != c.ProviderNumber
+		}
+		c.ProviderGuideID = old.ProviderGuideID
+		c.ProviderLogo = old.ProviderLogo
 	}
 	if c.SourceID != "" {
 		if err := s.lockSourceEdits(ctx, tx, []string{c.SourceID}); err != nil {
 			return nil, err
 		}
-	}
-
-	if !needReconcile {
-		b, err := json.Marshal(*c)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, c.ID, b); err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return []string{c.ID}, nil
-	}
-
-	srcs, err := s.sourcesTx(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	changedIdx := reconcileChannelInputMerges(all, srcs, nil)
-	writtenC := false
-	invalidated := []string{c.ID}
-	for _, idx := range changedIdx {
-		updated := all[idx]
-		if updated.ID == c.ID {
-			*c = updated
-			writtenC = true
-		}
-		b, err := json.Marshal(updated)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, updated.ID, b); err != nil {
-			return nil, err
-		}
-		if updated.ID != c.ID && prevStreamURL[updated.ID] != updated.StreamURL {
-			invalidated = append(invalidated, updated.ID)
-		}
-	}
-	if !writtenC {
-		for i := range all {
-			if all[i].ID == c.ID {
-				*c = all[i]
-				break
+		if numberEdited {
+			if err := writeNumberReservations(ctx, tx, []numberReservation{reserveChannelNumber(*c, s.o.Now())}); err != nil {
+				return nil, err
 			}
 		}
-		b, err := json.Marshal(*c)
+	}
+
+	rememberMergedInputNames(c, old)
+	if err := writeMergeChannel(ctx, tx, *c); err != nil {
+		return nil, err
+	}
+	invalidated := []string{c.ID}
+	if mergeInputsChanged(old, *c) {
+		changed, affected, err := s.reconcileInputMergesTx(ctx, tx)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, c.ID, b); err != nil {
-			return nil, err
+		for _, id := range affected {
+			if id != c.ID {
+				invalidated = append(invalidated, id)
+			}
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
-		return nil, err
+		if changed {
+			if err := tx.QueryRowContext(ctx, `SELECT data FROM livetv_channels WHERE id=?`, c.ID).Scan(&raw); err != nil {
+				return nil, err
+			}
+			var saved Channel
+			if err := json.Unmarshal(raw, &saved); err != nil {
+				return nil, err
+			}
+			*c = saved
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	s.invalidateInputMergeIndex()
 	return invalidated, nil
 }
 
@@ -949,7 +905,6 @@ func (s *Service) SetSourceOrder(ctx context.Context, ids []string) ([]Source, e
 		return nil, err
 	}
 	if anyChanged || channelsChanged {
-		s.invalidateInputMergeIndex()
 		for _, cid := range invalidated {
 			s.invalidate(cid, "")
 		}
@@ -1009,233 +964,61 @@ func (s *Service) PreviewChannelMerge(ctx context.Context, req ChannelMergePrevi
 		return res, nil
 	}
 
-	var rev int64
-	_ = s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&rev)
-
-	all, err := s.Channels(ctx)
+	idx, err := s.previewMergeIndex(ctx)
 	if err != nil {
 		return ChannelMergePreviewResult{}, err
 	}
-	var names map[string]string
-	var ranks map[string]int
-	if cached := s.getCachedInputMergeIndex(rev); cached != nil && rev > 0 {
-		names = cached.sourceNames
-		ranks = cached.sourceRanks
-	} else {
-		srcs, err := s.sourcesTx(ctx, s.o.DB)
-		if err != nil {
-			return ChannelMergePreviewResult{}, err
-		}
-		idx := compileInputMergeIndex(rev, all, srcs)
-		if rev > 0 {
-			s.setCachedInputMergeIndex(idx)
-		}
-		names = idx.sourceNames
-		ranks = idx.sourceRanks
-	}
 
-	cg, err := compileSingleOwnerGroup(OwnerGroup{Rules: rules, Match: match}, names)
+	cg, err := compileSingleOwnerGroup(OwnerGroup{Rules: rules, Match: match}, idx.sourceNames)
 	if err != nil {
 		return ChannelMergePreviewResult{}, fmt.Errorf("invalid merge rules: %w", err)
 	}
 
 	var target Channel
-	hasTarget := false
-	donorByID := make(map[string]Channel, len(all))
-	donors := make([]Channel, 0, len(all))
-	for _, c := range all {
-		if c.Kind != "iptv" {
-			continue
-		}
-		donorByID[c.ID] = c
-		if req.ChannelID != "" && c.ID == req.ChannelID {
-			target = c
-			hasTarget = true
-			continue
-		}
-		donors = append(donors, c)
+	if i, ok := idx.byID[req.ChannelID]; ok {
+		target = idx.channels[i]
 	}
-	if !hasTarget {
-		target = Channel{
-			ID:        req.ChannelID,
-			Name:      strings.TrimSpace(req.Name),
-			Kind:      "iptv",
-			SourceID:  strings.TrimSpace(req.SourceID),
-			StreamURL: strings.TrimSpace(req.StreamURL),
-			Enabled:   true,
-		}
+	if target.ID == "" {
+		target = Channel{ID: req.ChannelID, Kind: "iptv", Enabled: true}
 		if target.ID == "" {
 			target.ID = "preview"
 		}
-	} else {
-		if strings.TrimSpace(req.Name) != "" {
-			target.Name = strings.TrimSpace(req.Name)
-		}
-		if strings.TrimSpace(req.SourceID) != "" {
-			target.SourceID = strings.TrimSpace(req.SourceID)
-		}
-		if strings.TrimSpace(req.StreamURL) != "" && req.StreamURL != redactedSecret {
-			target.StreamURL = strings.TrimSpace(req.StreamURL)
-		}
+	}
+	if name := strings.TrimSpace(req.Name); name != "" {
+		target.Name = name
+	}
+	if sourceID := strings.TrimSpace(req.SourceID); sourceID != "" {
+		target.SourceID = sourceID
+	}
+	if url := strings.TrimSpace(req.StreamURL); url != "" && url != redactedSecret {
+		target.StreamURL = url
 	}
 
-	sort.SliceStable(donors, func(i, j int) bool {
-		if cmp := parseNumberKey(donors[i].Number).compare(parseNumberKey(donors[j].Number)); cmp != 0 {
-			return cmp < 0
+	plan := planChannelMerge(&target, idx.channels, cg, idx.sourceRanks)
+	for _, c := range plan.candidates {
+		src := c.input
+		healthChannelID, healthInput := target.ID, src
+		own := src.MergedFrom == ""
+		if !own && !c.saved {
+			healthChannelID, healthInput.ID = c.channel.ID, c.donorInputID
 		}
-		return donors[i].ID < donors[j].ID
-	})
-
-	prevByID := make(map[string]StreamSource, len(target.StreamSources))
-	for _, src := range target.StreamSources {
-		prevByID[src.ID] = src
-	}
-
-	type rawCandidate struct {
-		src      StreamSource
-		donor    Channel
-		primary  bool
-		qualName []string
-	}
-	var raw []rawCandidate
-	for _, base := range channelOwnBaseStreams(target) {
-		if base.AutoFrom != "" || !validStreamURL(strings.TrimSpace(base.URL)) {
-			continue
-		}
-		raw = append(raw, rawCandidate{
-			src:      base,
-			donor:    target,
-			primary:  true,
-			qualName: inputQualityNames(target, base, donorByID),
-		})
-	}
-	if len(raw) == 0 && validStreamURL(strings.TrimSpace(target.StreamURL)) {
-		id := stableID(target.ID, "primary")
-		name := "Primary stream"
-		if target.SourceID != "" {
-			id = stableID(target.ID, "playlist")
-			name = "Imported stream"
-		}
-		base := StreamSource{
-			ID:      id,
-			Name:    name,
-			URL:     strings.TrimSpace(target.StreamURL),
-			Enabled: true,
-		}
-		raw = append(raw, rawCandidate{
-			src:      base,
-			donor:    target,
-			primary:  true,
-			qualName: inputQualityNames(target, base, donorByID),
-		})
-	}
-
-	matchedChannels := 0
-	for _, donor := range donors {
-		if hasInputMergeRules(donor) || !cg.matchesChannel(donor) {
-			continue
-		}
-		dStreams := donorCandidateStreams(donor)
-		if len(dStreams) == 0 {
-			continue
-		}
-		matchedChannels++
-		for _, ds := range dStreams {
-			synced := syncMergedDonorInput(donor, ds, prevByID)
-			raw = append(raw, rawCandidate{
-				src:      synced,
-				donor:    donor,
-				primary:  false,
-				qualName: []string{synced.Name, donor.Name, donor.TvgName},
-			})
-		}
-	}
-
-	type sortablePreview struct {
-		cand       rawCandidate
-		sourceRank int
-		quality    int
-		qualLabel  string
-		order      int
-	}
-	sorted := make([]sortablePreview, 0, len(raw))
-	for i, c := range raw {
-		effSrc := effectiveInputSourceID(target, c.src)
-		sRank := unrankedSourcePriority
-		if effSrc != "" {
-			if r, ok := ranks[effSrc]; ok {
-				sRank = r
-			} else {
-				sRank = unrankedSourcePriority - 1
-			}
-		}
-		qRank, qLabel := streamQualityTier(c.qualName...)
-		sorted = append(sorted, sortablePreview{
-			cand:       c,
-			sourceRank: sRank,
-			quality:    qRank,
-			qualLabel:  qLabel,
-			order:      i,
-		})
-	}
-	sort.SliceStable(sorted, func(i, j int) bool {
-		a, b := sorted[i], sorted[j]
-		if a.sourceRank != b.sourceRank {
-			return a.sourceRank < b.sourceRank
-		}
-		if a.quality != b.quality {
-			return a.quality < b.quality
-		}
-		if a.cand.primary != b.cand.primary {
-			return a.cand.primary
-		}
-		return a.order < b.order
-	})
-
-	seenIDs := map[string]bool{}
-	seenURLs := map[string]bool{}
-	for _, sp := range sorted {
-		src := sp.cand.src
-		src.URL = strings.TrimSpace(src.URL)
-		if src.ID == "" {
-			src.ID = stableID(target.ID, src.URL)
-		}
-		if seenIDs[src.ID] || seenURLs[src.URL] {
-			continue
-		}
-		seenIDs[src.ID] = true
-		seenURLs[src.URL] = true
-
-		effSrc := effectiveInputSourceID(target, src)
-		healthChannelID := target.ID
-		if !hasTarget && !sp.cand.primary {
-			healthChannelID = sp.cand.donor.ID
-		} else if hasTarget {
-			if _, existed := prevByID[src.ID]; !existed && !sp.cand.primary {
-				healthChannelID = sp.cand.donor.ID
-			}
-		}
-		st := s.sourceStatus(healthChannelID, src)
+		st := s.sourceStatus(healthChannelID, healthInput)
 		displayName := src.Name
-		if sp.cand.primary && (displayName == "" || displayName == "Imported stream" || displayName == "Primary stream") && target.Name != "" {
+		if own && (displayName == "" || displayName == "Imported stream" || displayName == "Primary stream") && target.Name != "" {
 			displayName = target.Name
-		}
-		prio := 0
-		if effSrc != "" {
-			prio = ranks[effSrc]
 		}
 		res.Inputs = append(res.Inputs, ChannelMergePreviewItem{
 			ID:             src.ID,
-			ChannelID:      sp.cand.donor.ID,
+			ChannelID:      c.channel.ID,
 			Name:           displayName,
-			Group:          sp.cand.donor.Group,
-			GuideID:        sp.cand.donor.GuideID,
-			SourceID:       effSrc,
-			SourceName:     names[effSrc],
-			SourcePriority: prio,
-			Quality:        sp.qualLabel,
-			Primary:        sp.cand.primary,
-			Included:       len(res.Inputs) < MaxChannelInputs,
+			Group:          c.channel.Group,
+			GuideID:        c.channel.GuideID,
+			SourceID:       c.sourceID,
+			SourceName:     idx.sourceNames[c.sourceID],
+			SourcePriority: idx.sourceRanks[c.sourceID],
+			Quality:        c.quality,
+			Primary:        own,
+			Included:       c.included,
 			State:          st.State,
 			Failures:       st.Failures,
 			LastPlayed:     st.LastPlayed,
@@ -1243,7 +1026,7 @@ func (s *Service) PreviewChannelMerge(ctx context.Context, req ChannelMergePrevi
 			LastError:      st.LastError,
 		})
 	}
-	res.MatchCount = matchedChannels
+	res.MatchCount = plan.matchCount
 	res.TotalFeeds = len(res.Inputs)
 	return res, nil
 }

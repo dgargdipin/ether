@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/braedonsaunders/ether/internal/artwork/selection"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 	"image"
@@ -111,10 +112,10 @@ func TestVersionedPersonalizedArtworkAndTruthfulQuality(t *testing.T) {
 }
 func TestPinnedAndLanguageVariants(t *testing.T) {
 	variants := []Variant{{Path: "/en.jpg", Language: "en"}, {Path: "/fr.jpg", Language: "fr"}}
-	if got := choose(variants, "", "/default.jpg", "fr-CA", nil); got != "/fr.jpg" {
+	if got := choose(variants, "", "/default.jpg", selection.New("fr-CA", ""), nil); got != "/fr.jpg" {
 		t.Fatal(got)
 	}
-	if got := choose(variants, "/pin.jpg", "/default.jpg", "fr", nil); got != "/pin.jpg" {
+	if got := choose(variants, "/pin.jpg", "/default.jpg", selection.New("fr", ""), nil); got != "/pin.jpg" {
 		t.Fatal(got)
 	}
 }

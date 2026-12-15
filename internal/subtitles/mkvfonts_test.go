@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -428,5 +429,13 @@ func TestASSInlineFontOverridesUseOriginalTextOffsets(t *testing.T) {
 	got := assInlineFontOverrides(`İ {\FNArial\fnＭＳ ゴシック} K {\fNCalibri}`)
 	if strings.Join(got, "|") != "Arial|ＭＳ ゴシック|Calibri" {
 		t.Fatalf("inline font families = %q", got)
+	}
+}
+
+func TestShiftASSClipsOpeningDialogue(t *testing.T) {
+	raw := "[Events]\nDialogue: 0,0:00:00.10,0:00:01.00,Default,,0,0,0,,Expired\nDialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,Clipped\n"
+	want := "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Clipped\n"
+	if got := string(ShiftASS([]byte(raw), -time.Second)); got != want {
+		t.Fatalf("shifted ASS: %q, want %q", got, want)
 	}
 }

@@ -7,11 +7,73 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/yenc"
 	"github.com/mnightingale/rapidyenc"
 )
+
+func TestRapidSplitTerminator(t *testing.T) {
+	if rapidyenc.DecodeKernel() == "generic" {
+		t.Skip("requires the SIMD decoder")
+	}
+	for _, tc := range []struct {
+		name    string
+		size    int
+		split   int
+		wireLen int
+	}{
+		{name: "split after dot", size: 8192, split: 1},
+		{name: "split after carriage return", size: 8192, split: 2},
+		{name: "unsplit at end of window", size: 95100, wireLen: 3*(32<<10) - 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := randData(97, tc.size)
+			opt := yenc.EncodeOptions{Name: "split.bin", LineLength: 128}
+			article, err := yenc.EncodeBytes(data, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wireLen > 0 {
+				// Put the dot two bytes before the end of the decoder's read window.
+				if len(article) > tc.wireLen {
+					t.Fatalf("encoded fixture too long to pad: %d bytes", len(article))
+				}
+				opt.Name = strings.Repeat("x", tc.wireLen-len(article)) + opt.Name
+				article, err = yenc.EncodeBytes(data, opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(article) != tc.wireLen {
+					t.Fatalf("terminator offset = %d, want %d", len(article), tc.wireLen)
+				}
+			}
+			const nextResponse = "223 next\r\n"
+			wire := append(article, ".\r\n"+nextResponse...)
+			var r io.Reader = bytes.NewReader(wire)
+			if tc.split != 0 {
+				split := len(article) + tc.split
+				r = io.MultiReader(bytes.NewReader(wire[:split]), bytes.NewReader(wire[split:]))
+			}
+			c := &Conn{r: bufio.NewReaderSize(r, 128<<10)}
+			br := &BodyReader{c: c, end: func(err error) error { return err }}
+			p, err := decodeBody(br, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(p.Data, data) || p.Trailer.Size != int64(len(data)) || !p.Trailer.HasCRC {
+				t.Fatal("wrong payload or trailer")
+			}
+			if err := br.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if next, err := c.r.ReadString('\n'); err != nil || next != nextResponse {
+				t.Fatalf("next response %q: %v", next, err)
+			}
+		})
+	}
+}
 
 func TestRapidWireBoundary(t *testing.T) {
 	t.Logf("RapidYenc kernel: %s", rapidyenc.DecodeKernel())

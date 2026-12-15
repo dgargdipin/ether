@@ -39,6 +39,7 @@ func TestStreamMetadataMountedSourceFacts(t *testing.T) {
 			{"multiple resolved tracks", multiple, false, []string{"H264 - 720x480", "AAC - 1 ch", "Commentary - Opus - 2 ch", "English captions - Undefined - SUBRIP"}, []string{"avc1", "mp4a", "", ""}, []string{"4:3", "", "", ""}},
 			{"unknown", []frontend.StreamInfo{{Index: 3, Type: "video"}}, false, []string{""}, []string{""}, []string{""}},
 			{"estimated", multiple[:2], true, []string{"H264 - 720x480", "AAC - 1 ch"}, []string{"avc1", "mp4a"}, []string{"4:3", ""}},
+			{"estimated multiple tracks", multiple[:3], true, []string{"H264 - 720x480"}, []string{"avc1"}, []string{"4:3"}},
 		} {
 			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
 				viewer := &frontend.Viewer{ID: 1}
@@ -76,7 +77,18 @@ func TestStreamMetadataMountedSourceFacts(t *testing.T) {
 						if dto["Index"] != float64(tc.streams[n].Index) {
 							t.Fatal("track index changed", dto)
 						}
-						for field, want := range map[string]string{"AspectRatio": tc.ratios[n], "CodecTag": tc.tags[n], "DisplayTitle": tc.titles[n]} {
+						title := tc.titles[n]
+						if protocol == "jellyfin" && tc.streams[n].Type == "audio" {
+							if dto["Language"] != "und" {
+								t.Errorf("track %d Language = %#v, want und", n, dto["Language"])
+							}
+							prefix := ""
+							if tc.streams[n].Title != "" {
+								prefix = tc.streams[n].Title + " - "
+							}
+							title = prefix + "Unknown language - " + strings.TrimPrefix(title, prefix)
+						}
+						for field, want := range map[string]string{"AspectRatio": tc.ratios[n], "CodecTag": tc.tags[n], "DisplayTitle": title} {
 							got, present := dto[field]
 							if (want == "" && present) || (want != "" && got != want) {
 								t.Errorf("track %d %s = %#v, want %q (empty means absent)", n, field, got, want)
@@ -168,8 +180,18 @@ func TestDisplayTitleMatchesLabJellyfin(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(string(protocol)+"/"+tc.name, func(t *testing.T) {
 				dto := (&instance{protocol: protocol}).mediaStreams([]frontend.StreamInfo{tc.stream})[0].(map[string]any)
-				if dto["DisplayTitle"] != tc.want {
-					t.Fatalf("DisplayTitle=%#v, want %q", dto["DisplayTitle"], tc.want)
+				want := tc.want
+				if tc.stream.Type == "audio" && tc.stream.Language == "und" {
+					want = "GPAC ISO Audio Handler - Unknown language - MP3 - Stereo - Default"
+				}
+				if protocol == "jellyfin" && tc.stream.Type == "audio" && tc.stream.Language == "" {
+					want = "Unknown language - AAC - Stereo - Default"
+					if dto["Language"] != "und" {
+						t.Fatalf("Language=%#v, want und", dto["Language"])
+					}
+				}
+				if dto["DisplayTitle"] != want {
+					t.Fatalf("DisplayTitle=%#v, want %q", dto["DisplayTitle"], want)
 				}
 			})
 		}

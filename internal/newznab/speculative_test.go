@@ -16,7 +16,7 @@ import (
 
 // On an indexer that reports no limits (assumed: the strictest private
 // tier, 1,000 API requests and 1,000 grabs a day), work nobody is waiting
-// on takes at most 10% of each; playback is never refused by that share,
+// on sends no title searches and takes at most 10% of grabs; playback is never refused by that share,
 // a warm-up promoted to Play is playback, and an NZB once downloaded is
 // read from disk instead of being grabbed again.
 func TestUnattendedWorkKeepsToItsShare(t *testing.T) {
@@ -45,15 +45,15 @@ func TestUnattendedWorkKeepsToItsShare(t *testing.T) {
 		return core.Release{ID: fmt.Sprint("r", i), Name: fmt.Sprint("r", i), Indexer: "IX", NZBURL: srv.URL + "/nzb"}
 	}
 	search(warm, 150, "w")
-	if hits.Load() != 100 {
-		t.Fatalf("unattended searches reached the indexer %d times, want its 10%% share (100)", hits.Load())
+	if hits.Load() != 0 {
+		t.Fatalf("unattended searches reached the indexer %d times, want zero", hits.Load())
 	}
 	search(play, 20, "p")
 	promoted, promote := core.WithSpeculative(core.WithIndexerPurpose(context.Background(), core.IndexerPurposeWarmup))
 	promote()
 	search(promoted, 5, "q")
-	if hits.Load() != 125 {
-		t.Fatalf("playback and promoted warm-ups were refused: %d hits, want 125", hits.Load())
+	if hits.Load() != 25 {
+		t.Fatalf("playback and promoted warm-ups were refused: %d hits, want 25", hits.Load())
 	}
 	for i := range 130 {
 		_, _ = m.FetchNZB(core.WithSpeculativeGrabs(warm), release(i))
@@ -91,8 +91,8 @@ func TestRescueInheritsSpeculativeClass(t *testing.T) {
 		_, _ = m.Search(warm, core.SearchRequest{Type: core.TypeMovie, Title: fmt.Sprint("w", i), Year: 2020})
 	}
 	spent := hits.Load()
-	if spent != 10 {
-		t.Fatalf("warm-ups sent %d requests, want their 10%% share of 100", spent)
+	if spent != 0 {
+		t.Fatalf("warm-ups sent %d requests, want zero", spent)
 	}
 	rescue := core.SearchRequest{Type: core.TypeEpisode, Title: "Show", Season: 1, Episode: 2}
 	for _, ctx := range []context.Context{

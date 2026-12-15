@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/clusterplayback"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/plextv"
 )
 
@@ -32,6 +33,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	var background backgroundGroup
 	defer background.Wait()
 	defer cancel()
+	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { a.runNodeControl(ctx) })
 	background.start(func() { a.refreshHomeNetworks(ctx) })
 	if a.certs != nil {
@@ -81,11 +83,13 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	}
 
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleServer) {
-		background.start(func() { a.runRegistrarAsLeader(ctx) })
-		background.start(func() { a.registrar.RunPortMapping(ctx) })
 		if a.registrar != nil {
 			a.registrar.ListenerReady()
 		}
+		background.start(func() { a.runRegistrarAsLeader(ctx) })
+		background.start(func() { a.registrar.RunPortMapping(ctx) })
+		background.start(func() { a.registrar.RunCertTrust(ctx) })
+		background.start(func() { a.runNodeReachability(ctx) })
 	}
 	var result error
 	select {
@@ -134,6 +138,7 @@ func (a *App) startServerWorkers(ctx context.Context, g *backgroundGroup) {
 	g.start(func() { a.catalog.FinishStartup(ctx) })
 	// Every node that serves search keeps its own long-tail index.
 	g.start(func() { a.catalog.RunTail(ctx) })
+	g.start(func() { a.catalog.RunPostgresSearchIndexes(ctx) })
 	g.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	g.start(func() { a.trakt.Start(ctx) })
 	g.start(func() { a.cluster.RunAsLeader(ctx, "scheduled maintenance", a.runMaintenance) })
@@ -171,6 +176,7 @@ func (a *App) applyServerConfig(c config.Config) {
 	c = admin.RuntimeSourceConfig(c)
 	a.tmdb.UpdateConfig(c.Catalog)
 	a.catalog.UpdateConfig(c.Catalog)
+	a.llmHealth.SetConfig(c.LLM)
 	a.llm.UpdateConfig(c.LLM)
 	a.trakt.UpdateConfig(c.Trakt)
 	a.subtitles.UpdateConfig(c.OpenSubtitles)

@@ -1,9 +1,12 @@
 package resolver
 
 import (
+	"context"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
@@ -64,10 +67,91 @@ func (s *Service) healthHedgeDelay(rel core.Release) time.Duration {
 	return defaultHealthHedgeDelay
 }
 
+func (s *Service) immediateCachedHedge(lead, backup candidate, margin float64) bool {
+	return equivalentHedge(lead, backup, margin) && lead.keys.addonOrder == 0 &&
+		protocolOf(lead.rel) == core.ProtocolTorrent && !s.knownCached(lead.rel) && s.knownCached(backup.rel)
+}
+
 func equivalentHedge(lead, backup candidate, margin float64) bool {
-	return samePreferenceTier(lead, backup) && releasepolicy.Equivalent(lead.policy, backup.policy) && pluginKeysEqual(lead, backup) &&
-		!lead.verified && backup.bandwidth >= lead.bandwidth &&
+	return releaseparse.IsStereo(lead.rel.Info.Stereo3D) == releaseparse.IsStereo(backup.rel.Info.Stereo3D) &&
+		samePreferenceTier(lead, backup) && releasepolicy.Equivalent(lead.policy, backup.policy) && pluginKeysEqual(lead, backup) &&
+		!lead.verified && !cachedUsenetPrecedes(lead, backup) && backup.bandwidth >= lead.bandwidth &&
+		lead.identityWeak == backup.identityWeak && lead.identityConflict == backup.identityConflict &&
 		sameTier(backup, lead) &&
 		backup.rel.Info.Edition == lead.rel.Info.Edition &&
 		backup.rel.Score >= lead.rel.Score-margin
+}
+
+// equivalentGraceKey marks a viewer's Auto Play (set by Resolve). On it an
+// already healthy equivalent backup that is no worse in audio or HDR
+// (earlyEquivalent) waits less for a better-ranked lead still checking:
+// the lead's grace counts from when source discovery began, not from its
+// own late start, and once the backup is healthy the lead keeps at most
+// its health hedge delay of what is left. Picked versions, pins and
+// remembered choices never carry it, and the grace itself is unchanged.
+type equivalentGraceKey struct{}
+
+type equivalentGrace struct {
+	origin time.Time // when source discovery began; zero when unknown
+}
+
+func withEquivalentGrace(ctx context.Context, origin time.Time) context.Context {
+	return context.WithValue(ctx, equivalentGraceKey{}, equivalentGrace{origin: origin})
+}
+
+// equivalentGraceFrom reports whether ctx is an Auto Play with the shorter
+// equivalent wait, and when its source discovery began (zero if unknown).
+func equivalentGraceFrom(ctx context.Context) (time.Time, bool) {
+	g, ok := ctx.Value(equivalentGraceKey{}).(equivalentGrace)
+	return g.origin, ok
+}
+
+// earlyEquivalent reports whether backup, already equivalent to lead
+// (equivalentHedge: same tier, i.e. resolution and HDR class, same edition,
+// policy and preference tier, bandwidth and score margin), may also win
+// sooner: it is no worse in HDR class, Atmos, audio codec class or channel
+// count. The score margin alone could let a plain-audio copy pass a
+// TrueHD Atmos lead, so an early win checks these directly. Unknown lead
+// values ask nothing; an unknown backup value never passes a known lead.
+func earlyEquivalent(lead, backup candidate) bool {
+	l, b := lead.rel.Info, backup.rel.Info
+	if hdrClass(b) < hdrClass(l) || l.Atmos && !b.Atmos {
+		return false
+	}
+	if audioClass(b.AudioCodec) < audioClass(l.AudioCodec) {
+		return false
+	}
+	return channelCount(b.Channels) >= channelCount(l.Channels)
+}
+
+func hdrClass(info core.ReleaseInfo) int {
+	switch {
+	case info.DolbyVision:
+		return 2
+	case info.HDR10:
+		return 1
+	}
+	return 0
+}
+
+// audioClass ranks an audio codec: lossless, lossy surround, other, unknown.
+func audioClass(codec string) int {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "":
+		return -1
+	case "truehd", "dtshd", "flac", "pcm", "lpcm":
+		return 3
+	case "eac3", "dts", "ac3":
+		return 2
+	}
+	return 1
+}
+
+// channelCount is the channel count of a "5.1"-style string, or zero when
+// it is unknown.
+func channelCount(s string) int {
+	if strings.TrimSpace(s) == "" {
+		return 0
+	}
+	return channelsFromString(s).count
 }

@@ -87,7 +87,7 @@ func TestCustomTVRecommendedContinueWatching(t *testing.T) {
 			defer e.Close()
 			f.srv.setRecommender(e)
 			f.srv.bindHost(frontend.Host{Experience: customTVContinueExperience{f.srv.exp()}})
-			saveCuratedPage(t, e, core.LibraryPage(4, "recommended"), 1, core.Row{Source: core.RowSource{Kind: personalize.KindContinue}})
+			saveCuratedPage(t, e, core.LibraryPage(4, "recommended"), core.Row{Source: core.RowSource{Kind: personalize.KindContinue}})
 
 			read := func(t *testing.T, path string) model.MediaContainer {
 				t.Helper()

@@ -242,6 +242,42 @@ func (i sharedInstance) Listeners() []frontend.ListenerSpec {
 func (i sharedInstance) Discovery() []frontend.Announcer        { return nil }
 func (i sharedInstance) Status(context.Context) frontend.Status { return frontend.Status{} }
 func (i sharedInstance) Close(context.Context) error            { return nil }
+func TestAdapterListenerPathRegistration(t *testing.T) {
+	ctx := context.Background()
+	reg := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
+	m := newFrontendListeners(reg)
+	for _, test := range []struct {
+		path      string
+		wantError bool
+	}{
+		{"/identity/detail", true},
+		{"/api", true},
+		{"/api/reader", false},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			const id frontend.Protocol = "plugin:reader:catalog"
+			if err := reg.Register(sharedFrontend{id, test.path}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := reg.Unregister(id); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := m.start(ctx, id); (err != nil) != test.wantError {
+				t.Fatalf("start returned %v", err)
+			}
+			if test.wantError {
+				if _, ok := reg.Instance(id); ok {
+					t.Fatal("listener rejection left an instance mounted")
+				}
+			} else if err := m.stop(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSharedFrontendPaths(t *testing.T) {
 	ctx := context.Background()
 	reg := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
@@ -458,5 +494,50 @@ func TestFrontendNon2xxLogsRouteStatusReason(t *testing.T) {
 	m.observe("jellyfin", "", ok).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/Items/abc", nil))
 	if logs.Len() != before {
 		t.Fatal(logs.String()[before:])
+	}
+}
+
+func TestPlaybackDiscoveryRoute(t *testing.T) {
+	for _, tc := range []struct {
+		id                  frontend.Protocol
+		method, path        string
+		scoped, progressive bool
+	}{
+		{"jellyfin", "POST", "/Items/one/PlaybackInfo", true, false},
+		{"emby", "POST", "/Emby/Items/one/PlaybackInfo", true, false},
+		{"vela", "POST", "/vela/v0/playback", true, false},
+		{"vela", "POST", "/vela/v0/sessions/one/commands", true, false},
+		{"vela", "GET", "/vela/v0/playback", false, false},
+		{"plex", "GET", "/video/:/transcode/universal/decision", true, false},
+		{"plex", "GET", "/video/:/transcode/universal/start.m3u8", true, false},
+		{"plex", "GET", "/video/:/transcode/universal/start.mpd", true, false},
+		{"plex", "GET", "/video/:/transcode/universal/start.mkv", true, true},
+		{"plex", "GET", "/music/:/transcode/universal/start", true, true},
+		{"plex", "GET", "/library/metadata/one?checkFiles=1&includeChapters=1", true, false},
+		{"plex", "HEAD", "/library/metadata/one?includeChapters=1", true, false},
+		{"plex", "GET", "/library/metadata/one", true, false},
+		{"plex", "GET", "/library/metadata/one,two?checkFiles=1", true, false},
+		{"plex", "GET", "/library/metadata/one,two?checkFiles=0", false, false},
+		{"plex", "GET", "/library/metadata/one/children?checkFiles=1", false, false},
+		{"plex", "GET", "/video/:/transcode/universal/session/one/base/index.m3u8", false, false},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			scoped, progressive := playbackDiscoveryRoute(tc.id, httptest.NewRequest(tc.method, tc.path, nil))
+			if scoped != tc.scoped || progressive != tc.progressive {
+				t.Fatalf("got (%t, %t), want (%t, %t)", scoped, progressive, tc.scoped, tc.progressive)
+			}
+		})
+	}
+}
+
+func TestProgressivePlaybackDiscoveryFinishesAtResponseStart(t *testing.T) {
+	rec := httptest.NewRecorder()
+	finished := 0
+	w := &playbackDiscoveryWriter{ResponseWriter: rec, finish: func() { finished++ }}
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write([]byte("media"))
+	w.Flush()
+	if finished != 1 || rec.Code != http.StatusPartialContent || rec.Body.String() != "media" || !rec.Flushed {
+		t.Fatalf("unexpected response or verdict handoff: status=%d body=%q flushed=%t finished=%d", rec.Code, rec.Body.String(), rec.Flushed, finished)
 	}
 }

@@ -5,6 +5,7 @@ package dvd
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -18,6 +19,9 @@ import (
 const SectorSize = 2048
 const maxIFO = 16 << 20
 const maxDiscIFO = 64 << 20
+
+// ErrInvalidIFO means the authored navigation data could not be parsed.
+var ErrInvalidIFO = errors.New("invalid DVD navigation data")
 
 type Command [8]byte
 
@@ -168,11 +172,11 @@ func LoadFiles(ctx context.Context, open func(context.Context, string) (io.ReadC
 				return nil, closeErr
 			}
 			if len(data) > maxIFO {
-				return nil, fmt.Errorf("dvd: %s exceeds IFO size limit", name)
+				return nil, fmt.Errorf("%w: %s exceeds IFO size limit", ErrInvalidIFO, name)
 			}
 			totalBytes += len(data)
 			if totalBytes > maxDiscIFO {
-				return nil, fmt.Errorf("dvd: IFO data exceeds disc size limit")
+				return nil, fmt.Errorf("%w: IFO data exceeds disc size limit", ErrInvalidIFO)
 			}
 			return data, nil
 		}
@@ -184,7 +188,7 @@ func LoadFiles(ctx context.Context, open func(context.Context, string) (io.ReadC
 	}
 	d, err := ParseVMGI(data)
 	if err != nil {
-		return nil, fmt.Errorf("VIDEO_TS.IFO: %w", err)
+		return nil, fmt.Errorf("%w: VIDEO_TS.IFO: %w", ErrInvalidIFO, err)
 	}
 	for n := 1; n <= int(be.Uint16(data[0x3e:])); n++ {
 		name := fmt.Sprintf("VTS_%02d_0.IFO", n)
@@ -194,7 +198,7 @@ func LoadFiles(ctx context.Context, open func(context.Context, string) (io.ReadC
 		}
 		vts, err := ParseVTSI(data)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
+			return nil, fmt.Errorf("%w: %s: %w", ErrInvalidIFO, name, err)
 		}
 		d.TitleSets[n] = vts
 	}

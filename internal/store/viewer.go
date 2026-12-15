@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 // Per-viewer data lifecycle. Every component that stores rows belonging to
@@ -193,6 +195,15 @@ func PurgeViewer(ctx context.Context, tx *sql.Tx, viewerID int64) error {
 // MergeViewer runs every registered merge from one viewer into another
 // inside tx, early registrations first.
 func MergeViewer(ctx context.Context, tx *sql.Tx, fromID, intoID int64) error {
+	return MergeViewerWithSealer(ctx, tx, fromID, intoID, nil)
+}
+
+// MergeViewerWithSealer also rebinds credentials to the destination viewer.
+func MergeViewerWithSealer(ctx context.Context, tx *sql.Tx, fromID, intoID int64, sealer config.FieldSealer) error {
+	if fromID == intoID {
+		return nil
+	}
+	ctx = context.WithValue(ctx, viewerMergeSealerKey{}, sealer)
 	return applyViewerChanges(ctx, tx, sortedViewerChanges(&viewerMerges), "merge", fromID, intoID)
 }
 

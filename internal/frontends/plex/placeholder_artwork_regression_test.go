@@ -11,8 +11,15 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/discovery"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/overlays"
 )
+
+type placeholderPosterCache struct{ frontend.ArtworkImageCache }
+
+func (placeholderPosterCache) GetCatalogPoster(context.Context, *frontend.Title, string, string, int) ([]byte, string, error) {
+	return []byte("catalogue poster"), "image/jpeg", nil
+}
 
 func TestPlaceholderArtworkAuthorization(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -26,6 +33,7 @@ func TestPlaceholderArtworkAuthorization(t *testing.T) {
 				setDepsHTTPClient(d, upstream.Client())
 			})
 			f.srv.setImageURL(func(path, size string) string { return upstream.URL + path })
+			f.srv.setImages(placeholderPosterCache{f.srv.svc().images})
 			defer f.srv.Close()
 			ck := core.SmartKey(991)
 			title := core.Title{Key: core.MovieKey(991123), Type: core.TypeMovie, Title: "Future", Released: fixedNow.Add(48 * time.Hour), PosterPath: "/future.jpg", BackdropPath: "/future-art.jpg"}
@@ -47,8 +55,12 @@ func TestPlaceholderArtworkAuthorization(t *testing.T) {
 					t.Fatalf("invalid scoped image URL %q", path)
 				}
 				for _, target := range []string{path, "/photo/:/transcode?url=" + url.QueryEscape(path)} {
-					if r := f.get(t, target); r.Code != http.StatusOK {
+					r := f.get(t, target)
+					if r.Code != http.StatusOK {
 						t.Fatalf("%s: %d %s", target, r.Code, r.Body.String())
+					}
+					if path == md.Thumb && r.Body.String() != "catalogue poster" {
+						t.Fatalf("%s: poster bypassed the catalogue cache", target)
 					}
 					if r := f.get(t, target, "X-Plex-Token", friendToken); r.Code != http.StatusNotFound {
 						t.Fatalf("forbidden %s: %d", target, r.Code)

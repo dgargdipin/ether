@@ -17,13 +17,14 @@ import (
 // before anything is created.
 func (s *Service) ImportPMS(ctx context.Context, value string) ([]Preroll, error) {
 	type item struct {
-		path     string
-		priority int
+		path  string
+		group int
 	}
 	var items []item
 	seen := map[string]bool{}
-	groups := strings.Split(value, ";")
-	for gi, group := range groups {
+	groupCount := 0
+	for _, group := range strings.Split(value, ";") {
+		start := len(items)
 		for _, raw := range strings.Split(group, ",") {
 			raw = strings.TrimSpace(raw)
 			if raw == "" {
@@ -37,7 +38,10 @@ func (s *Service) ImportPMS(ctx context.Context, value string) ([]Preroll, error
 				continue
 			}
 			seen[path] = true
-			items = append(items, item{path: path, priority: min((len(groups)-gi)*10, 1000)})
+			items = append(items, item{path: path, group: groupCount})
+		}
+		if len(items) > start {
+			groupCount++
 		}
 	}
 	if len(items) == 0 {
@@ -46,17 +50,26 @@ func (s *Service) ImportPMS(ctx context.Context, value string) ([]Preroll, error
 	if len(items) > 100 {
 		return nil, invalid("paths", "import at most 100 videos at once")
 	}
-	created := make([]Preroll, 0, len(items))
+	if s.conv == nil {
+		return nil, ErrConverterUnavailable
+	}
+	s.mediaMu.Lock()
+	defer s.mediaMu.Unlock()
+	if s.usedBytes() >= s.maxTotal {
+		return nil, ErrStorageFull
+	}
+	drafts := make([]prerollDraft, 0, len(items))
 	for _, it := range items {
 		name := strings.TrimSuffix(filepath.Base(it.path), filepath.Ext(it.path))
-		p, err := s.Create(ctx, Input{Name: clip(name, maxNameLen), Priority: it.priority, Order: core.PrerollBeforeTrailers})
-		if err != nil {
-			return created, err
-		}
-		if p, err = s.AttachPath(ctx, p.ID, it.path); err != nil {
-			return created, err
-		}
-		created = append(created, p)
+		drafts = append(drafts, prerollDraft{
+			input: Input{Name: clip(name, maxNameLen), Priority: (groupCount - it.group) * 10, Order: core.PrerollBeforeTrailers},
+			path:  it.path,
+		})
 	}
+	created, err := s.createBatch(ctx, drafts)
+	if err != nil {
+		return nil, err
+	}
+	s.signal()
 	return created, nil
 }

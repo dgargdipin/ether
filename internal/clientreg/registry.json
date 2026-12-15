@@ -3,6 +3,14 @@
   "apps": [
     {
       "protocol": "plex",
+      "name": "Plex for Meta Quest",
+      "identity": {"product": "Plex for Meta Quest", "platform": "Meta Horizon", "device": "Meta Quest"},
+      "devices": ["Meta Quest"],
+      "directPlay": "reported",
+      "certification": "builtin"
+    },
+    {
+      "protocol": "plex",
       "name": "Plex Web",
       "devices": ["Browser"],
       "directPlay": "browser",
@@ -185,6 +193,14 @@
     },
     {
       "protocol": "jellyfin",
+      "name": "Wholphin",
+      "identity": {"product": "Wholphin", "platform": "Android", "device": "Android TV"},
+      "devices": ["Android TV", "Google TV", "NVIDIA Shield"],
+      "directPlay": "reported",
+      "certification": "pending"
+    },
+    {
+      "protocol": "jellyfin",
       "name": "JellyCon",
       "devices": ["Kodi"],
       "directPlay": "open",
@@ -249,6 +265,38 @@
       "note": "sdk",
       "certification": "pending"
     },
+    {"protocol": "jellyfin", "name": "VidHub", "identity": {"product": "VidHub", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["VidHub", "VidHub/"]},
+    {"protocol": "emby", "name": "VidHub", "identity": {"product": "VidHub", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["VidHub", "VidHub/"]},
+    {"protocol": "plex", "name": "VidHub", "identity": {"product": "VidHub", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["VidHub", "VidHub/"]},
+    {"protocol": "jellyfin", "name": "Cedar", "identity": {"product": "Cedar", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "Cedar", "identity": {"product": "Cedar", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Cedar", "identity": {"product": "Cedar", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Zaply", "identity": {"product": "Zaply", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "Zaply", "identity": {"product": "Zaply", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Zaply", "identity": {"product": "Zaply", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Rex", "identity": {"product": "Rex", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "Rex", "identity": {"product": "Rex", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Rex", "identity": {"product": "Rex", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Odin", "identity": {"product": "Odin", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "SenPlayer", "identity": {"product": "SenPlayer", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "SenPlayer", "identity": {"product": "SenPlayer", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "Reflix", "identity": {"product": "Reflix", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Dusk", "identity": {"product": "Dusk", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Dusk", "identity": {"product": "Dusk", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Vivid", "identity": {"product": "Vivid", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Vivid", "Vivid iPhone"]},
+    {"protocol": "emby", "name": "Vivid", "identity": {"product": "Vivid", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Vivid", "Vivid iPhone"]},
+    {"protocol": "silo", "name": "Vivid", "identity": {"product": "Vivid", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Vivid", "Vivid iPhone"]},
+    {"protocol": "plex", "name": "Coax", "identity": {"product": "Coax", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Coax", "Coax: Relax with Coax"]},
+    {"protocol": "jellyfin", "name": "JellyTV", "identity": {"product": "JellyTV", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Zuno", "identity": {"product": "Zuno", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "Zuno", "identity": {"product": "Zuno", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "LiquidFin", "identity": {"product": "LiquidFin", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "jellyfin", "name": "Moonfin", "identity": {"product": "Moonfin", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Moonfin", "Moonfin for iOS"]},
+    {"protocol": "emby", "name": "Moonfin", "identity": {"product": "Moonfin", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending", "products": ["Moonfin", "Moonfin for iOS"]},
+    {"protocol": "jellyfin", "name": "NowSeen", "identity": {"product": "NowSeen", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "emby", "name": "NowSeen", "identity": {"product": "NowSeen", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "plex", "name": "NowSeen", "identity": {"product": "NowSeen", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
+    {"protocol": "silo", "name": "NowSeen", "identity": {"product": "NowSeen", "platform": "iOS"}, "devices": ["iOS", "Apple TV"], "directPlay": "reported", "certification": "pending"},
     {
       "protocol": "silo",
       "name": "Silo for Apple TV",
@@ -320,6 +368,7 @@
     }
   ],
   "devices": [
+    {"name": "Meta Quest", "identity": {"product": "Plex for Meta Quest", "platform": "Meta Horizon", "device": "Meta Quest"}, "aliases": ["Quest", "Oculus Quest", "Horizon OS"]},
     {"id": "Apple TV", "name": "Apple TV 4K", "identity": {"product": "Plex for Apple TV", "platform": "tvOS", "device": "Apple TV", "model": "AppleTV14,1"}, "aliases": ["Apple TV", "tvOS"]},
     {"name": "Apple TV HD", "parent": "Apple TV", "identity": {"product": "Plex for Apple TV", "platform": "tvOS", "device": "Apple TV", "model": "AppleTV5,3"}, "aliases": ["AppleTV5,3"]},
     {"name": "iOS", "identity": {"product": "Plex for iOS", "platform": "iOS", "device": "iPhone"}, "aliases": ["iPhone", "iPad", "iPadOS"]},
@@ -352,6 +401,7 @@
     {"model": "AFTSS", "name": "Fire TV Stick Lite"},
     {"model": "AFTMM", "name": "Fire TV Stick 4K"},
     {"model": "AFTKM", "name": "Fire TV Stick 4K (2nd gen)"},
+    {"model": "AFTMA08C15", "name": "Fire TV Stick 4K Plus"},
     {"model": "AFTKA", "name": "Fire TV Stick 4K Max"},
     {"model": "AFTKRT", "name": "Fire TV Stick 4K Max (2nd gen)"},
     {"model": "AFTA", "name": "Fire TV Cube (1st gen)"},
@@ -451,6 +501,126 @@
   },
   "definitions": [
     {
+      "id": "infuse-ipad",
+      "role": "policy",
+      "class": "mobile",
+      "family": "Infuse",
+      "dolbyVisionProfiles": [5, 8],
+      "match": {"all": [
+        {"field": "product", "op": "equals", "value": "Infuse-Direct"},
+        {"field": "platform", "op": "equals", "value": "iPadOS"},
+        {"field": "version", "op": "equals", "value": "8.5.12"}
+      ]}
+    },
+    {
+      "id": "infuse-ipad",
+      "role": "playback",
+      "class": "mobile",
+      "family": "Infuse",
+      "video": ["h264", "hevc"],
+      "audio": ["aac", "ac3"],
+      "containers": ["mp4", "mkv"],
+      "maxHeight": 2160,
+      "hdr10": true,
+      "dolbyVision": true,
+      "match": {"all": [
+        {"field": "product", "op": "equals", "value": "Infuse-Direct"},
+        {"field": "platform", "op": "equals", "value": "iPadOS"},
+        {"field": "version", "op": "equals", "value": "8.5.12"}
+      ]}
+    },
+    {
+      "id": "macos",
+      "role": "override-alias",
+      "match": {"all": [
+        {"field": "platform", "op": "equals", "value": "macos"}
+      ], "none": [{"field": "product", "op": "equals", "value": "vela"}]}
+    },
+    {
+      "id": "apple-third-party",
+      "role": "override-alias",
+      "match": {"any": [
+        {"field": "product", "op": "equals", "value": "reflix"},
+        {"field": "product", "op": "equals", "value": "rex"},
+        {"field": "product", "op": "equals", "value": "dusk"},
+        {"field": "product", "op": "equals", "value": "vivid iphone"},
+        {"field": "product", "op": "prefix", "value": "coax:"},
+        {"field": "product", "op": "equals", "value": "jellytv"},
+        {"field": "product", "op": "equals", "value": "zuno"},
+        {"field": "product", "op": "equals", "value": "liquidfin"},
+        {"field": "product", "op": "equals", "value": "moonfin for ios"},
+        {"field": "product", "op": "equals", "value": "nowseen"},
+        {"field": "product", "op": "equals", "value": "zaply"}
+      ]}
+    },
+    {
+      "id": "apple-software-player",
+      "role": "override-alias",
+      "match": {"any": [
+        {"field": "product", "op": "equals", "value": "senplayer"},
+        {"field": "product", "op": "equals", "value": "odin"},
+        {"all": [{"field": "product", "op": "equals", "value": "cedar"},{"any": [{"field": "platform", "op": "equals", "value": "tvos"},{"field": "platform", "op": "equals", "value": "ios"},{"field": "platform", "op": "equals", "value": "ipados"},{"field": "platform", "op": "equals", "value": "macos"}]}]}
+      ]}
+    },
+    {
+      "id": "vidhub",
+      "role": "override-alias",
+      "match": {"any": [
+        {"field": "product", "op": "equals", "value": "vidhub"},
+        {"field": "product", "op": "prefix", "value": "vidhub/"}
+      ]}
+    },
+    {
+      "id": "infuse",
+      "role": "override-alias",
+      "match": {"all": [
+        {"field": "product", "op": "equals", "value": "Infuse-Direct"},
+        {"field": "platform", "op": "equals", "value": "iPadOS"},
+        {"field": "version", "op": "equals", "value": "8.5.12"}
+      ]}
+    },
+    {
+      "id": "ios",
+      "role": "override-alias",
+      "match": {"all": [
+        {"field": "product", "op": "equals", "value": "Infuse-Direct"},
+        {"field": "platform", "op": "equals", "value": "iPadOS"},
+        {"field": "version", "op": "equals", "value": "8.5.12"}
+      ]}
+    },
+    {
+      "id": "meta-quest",
+      "role": "policy",
+      "family": "Meta Quest",
+      "preset": "text",
+      "match": {"any": [
+        {"field": "product", "op": "equals", "value": "Plex for Meta Quest"},
+        {"field": "platform", "op": "equals", "value": "Meta Horizon"},
+        {"field": "platform", "op": "equals", "value": "Horizon OS"},
+        {"field": "platform", "op": "equals", "value": "Meta Horizon OS"},
+        {"field": "device", "op": "prefix", "value": "Meta Quest"},
+        {"field": "device", "op": "prefix", "value": "Oculus Quest"}
+      ]}
+    },
+    {
+      "id": "meta-quest",
+      "role": "playback",
+      "class": "tv",
+      "video": ["h264", "hevc"],
+      "audio": ["aac"],
+      "containers": ["mp4", "mkv"],
+      "maxHeight": 2160,
+      "notes": "Conservative defaults; see internal/conform/research/plex-meta-quest.md.",
+      "match": {"any": [
+        {"field": "product", "op": "equals", "value": "Plex for Meta Quest"},
+        {"field": "platform", "op": "equals", "value": "Meta Horizon"},
+        {"field": "platform", "op": "equals", "value": "Horizon OS"},
+        {"field": "platform", "op": "equals", "value": "Meta Horizon OS"},
+        {"field": "device", "op": "prefix", "value": "Meta Quest"},
+        {"field": "device", "op": "prefix", "value": "Oculus Quest"}
+      ]}
+    },
+    {
       "id": "class-media-apps-tv",
       "role": "class",
       "class": "tv",
@@ -511,6 +681,13 @@
         {"field": "product", "op": "contains", "value": "emby for tv"},
         {"field": "product", "op": "contains", "value": "emby for android tv"}
       ]}
+    },
+    {
+      "id": "class-wholphin",
+      "role": "class",
+      "class": "tv",
+      "notes": "Wholphin is an Android TV Jellyfin app that can report plain Android.",
+      "match": {"field": "product", "op": "contains", "value": "wholphin"}
     },
     {
       "id": "class-emby-web",
@@ -947,23 +1124,43 @@
       "class": "tv",
       "preset": "androidTV",
       "match": {
-        "all": [
+        "any": [
+          {"field": "product", "op": "contains", "value": "wholphin"},
           {
-            "any": [
-              {"field": "product", "op": "contains", "value": "android"},
+            "all": [
+              {"field": "product", "op": "notContains", "value": "web"},
               {
-                "all": [
-                  {"field": "product", "op": "equals", "value": "plezy"},
-                  {"field": "platform", "op": "equals", "value": "android"}
+                "any": [
+                  {"field": "platform", "op": "equals", "value": "android tv"},
+                  {"field": "platform", "op": "equals", "value": "androidtv"},
+                  {"field": "platform", "op": "equals", "value": "android-tv"},
+                  {"field": "platform", "op": "equals", "value": "google tv"},
+                  {"field": "platform", "op": "equals", "value": "googletv"},
+                  {"field": "platform", "op": "equals", "value": "google-tv"}
                 ]
               }
             ]
           },
           {
-            "any": [
-              {"field": "product", "op": "contains", "value": "tv"},
-              {"field": "device", "op": "contains", "value": "shield"},
-              {"field": "device", "op": "contains", "value": "tv"}
+            "all": [
+              {
+                "any": [
+                  {"field": "product", "op": "contains", "value": "android"},
+                  {
+                    "all": [
+                      {"field": "platform", "op": "equals", "value": "android"},
+                      {"field": "product", "op": "notContains", "value": "web"}
+                    ]
+                  }
+                ]
+              },
+              {
+                "any": [
+                  {"field": "product", "op": "contains", "value": "tv"},
+                  {"field": "device", "op": "contains", "value": "shield"},
+                  {"field": "device", "op": "contains", "value": "tv"}
+                ]
+              }
             ]
           }
         ]
@@ -1134,9 +1331,129 @@
       "notes": "Hardware AV1 on AFTKRT. https://developer.amazon.com/docs/device-specs/device-specifications-fire-tv-streaming-media-player?v=ftvstick4kmax_gen2_16",
       "patchAddVideo": ["av1"],
       "match": {
+        "all": [
+          {
+            "any": [
+              {"field": "product", "op": "contains", "value": "android"},
+              {"field": "product", "op": "contains", "value": "fire tv"},
+              {
+                "all": [
+                  {"field": "platform", "op": "equals", "value": "android"},
+                  {"field": "product", "op": "notContains", "value": "web"}
+                ]
+              }
+            ]
+          },
+          {
+            "any": [
+              {"field": "model", "op": "equals", "value": "AFTKRT"},
+              {"field": "device", "op": "equals", "value": "AFTKRT"}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "fire-tv-4k",
+      "role": "patch",
+      "notes": "4K HDR10 Fire TVs reached through a plain Android identity (Plezy sends Platform Android and the bare model). https://developer.amazon.com/docs/device-specs/device-specifications-fire-tv-cube?v=ftvcubegen2 (AFTR), ?v=ftvcubegen1 (AFTA), the same page's default 3rd gen tab (AFTGAZL), and device-specifications-fire-tv-streaming-media-player?v=ftvstick4k (AFTMM), ?v=ftvstick4k_gen2_8 (AFTKM), Fire TV Stick 4K Plus (AFTMA08C15), ?v=ftvgen3 (AFTN)",
+      "patchHeight": 2160,
+      "patchHdr10": true,
+      "match": {
+        "all": [
+          {
+            "any": [
+              {"field": "product", "op": "contains", "value": "android"},
+              {
+                "all": [
+                  {"field": "platform", "op": "equals", "value": "android"},
+                  {"field": "product", "op": "notContains", "value": "web"}
+                ]
+              }
+            ]
+          },
+          {
+            "any": [
+              {"field": "device", "op": "equals", "value": "AFTR"},
+              {"field": "model", "op": "equals", "value": "AFTR"},
+              {"field": "device", "op": "equals", "value": "AFTA"},
+              {"field": "model", "op": "equals", "value": "AFTA"},
+              {"field": "device", "op": "equals", "value": "AFTGAZL"},
+              {"field": "model", "op": "equals", "value": "AFTGAZL"},
+              {"field": "device", "op": "equals", "value": "AFTMM"},
+              {"field": "model", "op": "equals", "value": "AFTMM"},
+              {"field": "device", "op": "equals", "value": "AFTKM"},
+              {"field": "model", "op": "equals", "value": "AFTKM"},
+              {"field": "device", "op": "equals", "value": "AFTMA08C15"},
+              {"field": "model", "op": "equals", "value": "AFTMA08C15"},
+              {"field": "device", "op": "equals", "value": "AFTN"},
+              {"field": "model", "op": "equals", "value": "AFTN"}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "fire-tv-no-av1",
+      "role": "patch",
+      "notes": "These Fire TVs have no hardware AV1 decoder, so a Fire TV app on the Android TV preset must not be offered AV1 (intersection-only: never grants codecs or changes resolution/HDR). Covers 4K non-AV1 models (AFTR, AFTA, AFTMM, AFTN) and older/HD models (AFTB, AFTS, AFTM, AFTT, AFTSSS, AFTSS).",
+      "video": ["h264", "hevc", "vp9"],
+      "match": {
         "any": [
-          {"field": "model", "op": "equals", "value": "AFTKRT"},
-          {"field": "device", "op": "equals", "value": "AFTKRT"}
+          {"field": "device", "op": "equals", "value": "AFTR"},
+          {"field": "model", "op": "equals", "value": "AFTR"},
+          {"field": "device", "op": "equals", "value": "AFTA"},
+          {"field": "model", "op": "equals", "value": "AFTA"},
+          {"field": "device", "op": "equals", "value": "AFTMM"},
+          {"field": "model", "op": "equals", "value": "AFTMM"},
+          {"field": "device", "op": "equals", "value": "AFTN"},
+          {"field": "model", "op": "equals", "value": "AFTN"},
+          {"field": "device", "op": "equals", "value": "AFTB"},
+          {"field": "model", "op": "equals", "value": "AFTB"},
+          {"field": "device", "op": "equals", "value": "AFTS"},
+          {"field": "model", "op": "equals", "value": "AFTS"},
+          {"field": "device", "op": "equals", "value": "AFTM"},
+          {"field": "model", "op": "equals", "value": "AFTM"},
+          {"field": "device", "op": "equals", "value": "AFTT"},
+          {"field": "model", "op": "equals", "value": "AFTT"},
+          {"field": "device", "op": "equals", "value": "AFTSSS"},
+          {"field": "model", "op": "equals", "value": "AFTSSS"},
+          {"field": "device", "op": "equals", "value": "AFTSS"},
+          {"field": "model", "op": "equals", "value": "AFTSS"}
+        ]
+      }
+    },
+    {
+      "id": "fire-tv-av1",
+      "role": "patch",
+      "notes": "Hardware AV1 on Fire TV Stick 4K Max (1st gen, AFTKA), Fire TV Stick 4K (2nd gen, AFTKM), Fire TV Stick 4K Plus (AFTMA08C15), and Fire TV Cube (3rd gen, AFTGAZL). https://developer.amazon.com/docs/device-specs/device-specifications-fire-tv-streaming-media-player?v=ftvstick4kmax and ?v=ftvstick4k_gen2_8 and https://developer.amazon.com/docs/device-specs/device-specifications-fire-tv-cube (3rd gen tab)",
+      "patchAddVideo": ["av1"],
+      "match": {
+        "all": [
+          {
+            "any": [
+              {"field": "product", "op": "contains", "value": "android"},
+              {"field": "product", "op": "contains", "value": "fire tv"},
+              {
+                "all": [
+                  {"field": "platform", "op": "equals", "value": "android"},
+                  {"field": "product", "op": "notContains", "value": "web"}
+                ]
+              }
+            ]
+          },
+          {
+            "any": [
+              {"field": "model", "op": "equals", "value": "AFTKA"},
+              {"field": "device", "op": "equals", "value": "AFTKA"},
+              {"field": "model", "op": "equals", "value": "AFTKM"},
+              {"field": "device", "op": "equals", "value": "AFTKM"},
+              {"field": "model", "op": "equals", "value": "AFTMA08C15"},
+              {"field": "device", "op": "equals", "value": "AFTMA08C15"},
+              {"field": "model", "op": "equals", "value": "AFTGAZL"},
+              {"field": "device", "op": "equals", "value": "AFTGAZL"}
+            ]
+          }
         ]
       }
     },
@@ -1383,6 +1700,7 @@
             ]
           },
           {"field": "product", "op": "notContains", "value": "tv"},
+          {"field": "product", "op": "notContains", "value": "wholphin"},
           {"field": "device", "op": "notContains", "value": "shield"},
           {"field": "device", "op": "notContains", "value": "tv"}
         ]
@@ -1516,8 +1834,7 @@
             {"field": "platform", "op": "equals", "value": "android"},
             {"field": "platform", "op": "equals", "value": "ios"}
           ]}
-        ]},
-        {"field": "product", "op": "contains", "value": "infuse"}
+        ]}
       ]}
     }
   ]

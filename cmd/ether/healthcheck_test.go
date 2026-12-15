@@ -23,9 +23,6 @@ func TestHealthcheckSubcommand(t *testing.T) {
 	getMode := func() string { modeMu.Lock(); defer modeMu.Unlock(); return modeValue }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		expectedPath := "/ether/api/health"
-		if getMode() == "proxy" {
-			expectedPath = "/ether/api/bootstrap"
-		}
 		if r.URL.Path != expectedPath {
 			http.NotFound(w, r)
 			return

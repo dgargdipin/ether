@@ -3,7 +3,7 @@
 <Hub hubKey="/library/metadata/1000000000000550" key="/library/sections/1/all?sort=addedAt:desc" title="Recently Added in Movies" type="movie" hubIdentifier="movie.recentlyadded.1" context="hub.movie.recentlyadded" size="1" more="0" style="shelf" promoted="1">
 <Video ratingKey="1000000000000550" key="/library/metadata/1000000000000550" guid="com.plexapp.agents.themoviedb://550?lang=en" studio="Northlight Pictures" type="movie" title="Fjord Harbor" librarySectionTitle="Movies" librarySectionID="1" librarySectionKey="/library/sections/1" contentRating="R" contentRatingAge="17" summary="An insomniac office worker..." audienceRating="8.4" year="1999" tagline="Quiet waters run deep." thumb="/library/metadata/1000000000000550/thumb/1790812800" art="/library/metadata/1000000000000550/art/1790812800" duration="8340000" originallyAvailableAt="1999-10-15" addedAt="939945600" updatedAt="1790812800" audienceRatingImage="themoviedb://image.rating">
 <Media id="1000000000000550" duration="8340000" container="mkv" hasVoiceActivity="0">
-<Part id="1000000000000550" key="/library/parts/1000000000000550/1790812800/file.mkv" duration="8340000" file="/ether/Fjord Harbor (1999).mkv" container="mkv" />
+<Part id="1000000000000550" key="/library/parts/1000000000000550/1790812800/file.mkv" duration="8340000" file="/Movies/Fjord Harbor (1999)/Fjord Harbor (1999).mkv" container="mkv" />
 </Media>
 <Image alt="Fjord Harbor" type="coverPoster" url="/library/metadata/1000000000000550/thumb/1790812800" />
 <Image alt="Fjord Harbor" type="background" url="/library/metadata/1000000000000550/art/1790812800" />
@@ -20,7 +20,7 @@
 <Hub hubKey="/library/metadata/1000000000000550?etherShelf=GENERATION" key="/hubs/items/movie.toprated?contentDirectoryID=1&amp;etherShelf=GENERATION" title="Top Rated" type="movie" hubIdentifier="movie.toprated" context="hub.movie.toprated" size="1" more="0" style="shelf" promoted="0">
 <Video ratingKey="1000000000000550" key="/library/metadata/1000000000000550" guid="com.plexapp.agents.themoviedb://550?lang=en" studio="Northlight Pictures" type="movie" title="Fjord Harbor" librarySectionTitle="Movies" librarySectionID="1" librarySectionKey="/library/sections/1" contentRating="R" contentRatingAge="17" summary="An insomniac office worker..." audienceRating="8.4" year="1999" tagline="Quiet waters run deep." thumb="/library/metadata/1000000000000550/thumb/1790812800" art="/library/metadata/1000000000000550/art/1790812800" duration="8340000" originallyAvailableAt="1999-10-15" addedAt="939945600" updatedAt="1790812800" audienceRatingImage="themoviedb://image.rating">
 <Media id="1000000000000550" duration="8340000" container="mkv" hasVoiceActivity="0">
-<Part id="1000000000000550" key="/library/parts/1000000000000550/1790812800/file.mkv" duration="8340000" file="/ether/Fjord Harbor (1999).mkv" container="mkv" />
+<Part id="1000000000000550" key="/library/parts/1000000000000550/1790812800/file.mkv" duration="8340000" file="/Movies/Fjord Harbor (1999)/Fjord Harbor (1999).mkv" container="mkv" />
 </Media>
 <Image alt="Fjord Harbor" type="coverPoster" url="/library/metadata/1000000000000550/thumb/1790812800" />
 <Image alt="Fjord Harbor" type="background" url="/library/metadata/1000000000000550/art/1790812800" />

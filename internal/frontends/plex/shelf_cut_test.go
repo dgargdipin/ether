@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -114,6 +115,17 @@ func shelfGenerationPagingInvariant(t *testing.T, collection, evidence bool) {
 		}
 		if got := get(h.HubKey); !reflect.DeepEqual(keys(got.Metadata), expected[:h.Size]) {
 			t.Fatal("hubKey changed visible subset")
+		}
+		u, err := url.Parse(h.HubKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := u.Query()
+		q.Set("X-Plex-Container-Start", strconv.Itoa(h.Size))
+		q.Set("X-Plex-Container-Size", "5")
+		u.RawQuery = q.Encode()
+		if got := get(u.String()); !reflect.DeepEqual(keys(got.Metadata), expected[h.Size:h.Size+5]) {
+			t.Fatalf("hubKey continuation: %v", keys(got.Metadata))
 		}
 		for seed := int64(0); seed < 12; seed++ {
 			rng := rand.New(rand.NewSource(seed))

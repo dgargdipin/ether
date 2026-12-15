@@ -1,11 +1,12 @@
-// Package support connects authenticated frontend requests to the owner's
-// bounded diagnostics recorder. Bodies are sampled only during a capture.
+// Package support connects frontend requests to the owner's bounded
+// diagnostics recorder. Bodies are sampled only for bound devices.
 package support
 
 import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -24,8 +25,9 @@ type subject struct {
 	device frontend.Device
 }
 type bag struct {
-	mu    sync.Mutex
-	value subject
+	mu      sync.Mutex
+	value   subject
+	receipt diagnostics.Event
 }
 type bagKey struct{}
 
@@ -40,14 +42,25 @@ func Sighting(rec *diagnostics.Recorder, protocol string, device frontend.Device
 // Seen is called only after the adapter has authenticated the viewer and
 // checked its device binding. Raw credentials never cross this interface.
 func Seen(r *http.Request, rec *diagnostics.Recorder, protocol string, user *frontend.Viewer, device frontend.Device) {
-	if rec == nil || user == nil || device.ID == "" {
+	if rec == nil || user == nil {
 		return
 	}
-	Sighting(rec, protocol, device)
+	if device.ID != "" {
+		rec.Observe(diagnostics.Event{Kind: diagnostics.KindDevice, Protocol: protocol, DeviceKey: frontend.PlaybackClientID(frontend.Protocol(protocol), device.ID), ViewerID: user.ID, Product: device.Product, Platform: device.Platform, DeviceName: device.DeviceName, AppVersion: device.Version})
+	}
 	if b, ok := r.Context().Value(bagKey{}).(*bag); ok {
 		b.mu.Lock()
 		b.value = subject{user: user, device: device}
+		receipt := b.receipt
+		b.receipt = diagnostics.Event{}
 		b.mu.Unlock()
+		if receipt.Kind != "" {
+			receipt.ViewerID = user.ID
+			if device.ID != "" {
+				receipt.DeviceKey = frontend.PlaybackClientID(frontend.Protocol(protocol), device.ID)
+			}
+			rec.ObservePlayback(receipt)
+		}
 	}
 }
 
@@ -72,24 +85,66 @@ func (s *sample) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Wrap leaves the writer untouched outside an active recording. Authentication
-// and the device binding are checked before a response can be sampled.
+// Wrap observes playback outside an active recording. Authentication and
+// the device binding are checked before a response can be sampled.
 func Wrap(rec *diagnostics.Recorder, protocol string, authenticate func(*http.Request) (*frontend.Viewer, frontend.Device), safePath func(string) string, next http.Handler) http.Handler {
 	if rec == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !rec.Recording() {
+		recording := rec.Recording()
+		playbackRoute := diagnostics.PlaybackTrafficRoute(protocol, r.URL.Path)
+		if !recording && playbackRoute == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
+		start := time.Now()
 		b := &bag{}
 		r = r.WithContext(context.WithValue(r.Context(), bagKey{}, b))
-		viewer, d := authenticate(r)
+		var viewer *frontend.Viewer
+		var d frontend.Device
+		var attempt string
+		if playbackRoute != "" {
+			attempt = rand.Text()
+		}
+		mediaBrowser := protocol == "emby" || protocol == "jellyfin"
+		if recording || mediaBrowser {
+			// Media Browser has already authenticated its principal in the
+			// outer middleware. Its callback only checks the viewer scope.
+			viewer, d = authenticate(r)
+		}
+		if !recording {
+			b.receipt = diagnostics.Event{
+				Time: start, Kind: diagnostics.KindRequestStarted, Protocol: protocol, Method: r.Method, Route: playbackRoute,
+				AttemptKey: attempt,
+			}
+			if playbackRoute == "/sessions/lazy/*" || (mediaBrowser && viewer == nil) {
+				rec.ObservePlayback(b.receipt)
+				b.receipt = diagnostics.Event{}
+			}
+		}
 		if viewer != nil {
 			Seen(r, rec, protocol, viewer, d)
 		}
-		sampleBody := viewer != nil && d.ID != "" && sampleable(protocol, r) && rec.BeginSample(frontend.PlaybackClientID(frontend.Protocol(protocol), d.ID))
+		path := playbackRoute
+		if recording && (protocol != "stremio" || playbackRoute == "") {
+			path = safePath(r.URL.Path)
+		}
+		ev := diagnostics.Event{Protocol: protocol, Method: r.Method, Route: path, AttemptKey: attempt}
+		if recording && playbackRoute != "" {
+			receipt := ev
+			receipt.Time, receipt.Kind = start, diagnostics.KindRequestStarted
+			if viewer != nil {
+				receipt.ViewerID = viewer.ID
+				if d.ID != "" {
+					receipt.DeviceKey = frontend.PlaybackClientID(frontend.Protocol(protocol), d.ID)
+				}
+			} else {
+				receipt.Route = playbackRoute
+			}
+			rec.Observe(receipt)
+		}
+		sampleBody := recording && viewer != nil && d.ID != "" && sampleable(protocol, r) && rec.BeginSample(frontend.PlaybackClientID(frontend.Protocol(protocol), d.ID))
 		if sampleBody {
 			defer rec.EndSample()
 		}
@@ -98,21 +153,47 @@ func Wrap(rec *diagnostics.Recorder, protocol string, authenticate func(*http.Re
 		if sampleBody {
 			sw.Tee(&data)
 		}
-		start := time.Now()
 		next.ServeHTTP(sw, r)
 		b.mu.Lock()
 		subject := b.value
+		pending := b.receipt
 		b.mu.Unlock()
-		if subject.user == nil || subject.device.ID == "" {
+		if pending.Kind != "" {
+			rec.ObservePlayback(pending)
+		}
+		if (subject.user == nil || subject.device.ID == "") && playbackRoute == "" {
 			return
 		}
-		ev := diagnostics.Event{Time: time.Now(), Kind: diagnostics.KindRequest, Protocol: protocol, DeviceKey: frontend.PlaybackClientID(frontend.Protocol(protocol), subject.device.ID), ViewerID: subject.user.ID, Username: subject.user.Username, Product: subject.device.Product, Platform: subject.device.Platform, DeviceName: subject.device.DeviceName, Device: subject.device.Client, AppVersion: subject.device.Version, Method: r.Method, Route: safePath(r.URL.Path), Query: diagnostics.SafeQuery(r.URL.Query()), Status: sw.Status(), Bytes: int64(sw.BytesWritten()), Duration: time.Since(start), Cancelled: r.Context().Err() != nil}
+		ev.Time, ev.Kind = time.Now(), diagnostics.KindRequest
+		ev.Status, ev.Bytes, ev.Duration = sw.Status(), int64(sw.BytesWritten()), time.Since(start)
+		ev.Cancelled = r.Context().Err() != nil
+		if subject.user != nil {
+			ev.ViewerID = subject.user.ID
+		}
+		if subject.user != nil && subject.device.ID != "" {
+			d := subject.device
+			ev.DeviceKey = frontend.PlaybackClientID(frontend.Protocol(protocol), d.ID)
+			if recording {
+				ev.Product, ev.Platform, ev.DeviceName, ev.Device, ev.AppVersion = d.Product, d.Platform, d.DeviceName, d.Client, d.Version
+				ev.Username = subject.user.Username
+				ev.Query = diagnostics.SafeQuery(r.URL.Query())
+			}
+		} else {
+			ev.Route = playbackRoute
+		}
 		if ev.Status == 0 {
 			ev.Status = http.StatusOK
+			if ev.Cancelled {
+				ev.Status = 499
+			}
 		}
 		if stats := store.QueryStatsFrom(r.Context()); stats != nil {
 			ev.DBQueries = stats.Queries()
 			ev.DBTime = stats.DBTime()
+		}
+		if !recording {
+			rec.ObservePlayback(ev)
+			return
 		}
 		// A response sample is usable only when its pre-auth claim was verified.
 		if sampleBody && d.ID == subject.device.ID && viewer != nil && viewer.ID == subject.user.ID {
@@ -143,19 +224,11 @@ func sampleable(protocol string, r *http.Request) bool {
 
 func summarize(raw []byte, truncated bool, encoding string) *diagnostics.ResponseSummary {
 	if truncated {
-		return &diagnostics.ResponseSummary{Truncated: true}
+		return &diagnostics.ResponseSummary{BodyIncomplete: true, Truncated: true}
 	}
-	if strings.EqualFold(strings.TrimSpace(encoding), "gzip") {
-		gz, err := gzip.NewReader(bytes.NewReader(raw))
-		if err != nil {
-			return &diagnostics.ResponseSummary{Truncated: true}
-		}
-		defer gz.Close()
-		decoded, err := io.ReadAll(io.LimitReader(gz, (1<<20)+1))
-		if err != nil || len(decoded) > 1<<20 {
-			return &diagnostics.ResponseSummary{Truncated: true}
-		}
-		raw = decoded
+	raw, ok := DecodeResponseBody(raw, encoding)
+	if !ok {
+		return &diagnostics.ResponseSummary{BodyIncomplete: true, Truncated: true}
 	}
 	var doc map[string]json.RawMessage
 	if json.Unmarshal(raw, &doc) != nil {
@@ -164,7 +237,7 @@ func summarize(raw []byte, truncated bool, encoding string) *diagnostics.Respons
 			return &diagnostics.ResponseSummary{Decision: "failed", ErrorCode: strings.TrimSpace(string(raw))}
 		}
 		var list []json.RawMessage
-		if json.Unmarshal(raw, &list) != nil {
+		if json.Unmarshal(raw, &list) != nil || list == nil {
 			return nil
 		}
 		doc = map[string]json.RawMessage{"items": raw}
@@ -199,10 +272,10 @@ func summarize(raw []byte, truncated bool, encoding string) *diagnostics.Respons
 			DirectStream bool `json:"SupportsDirectStream"`
 			Transcode    bool `json:"SupportsTranscoding"`
 		}
-		if json.Unmarshal(raw, &sources) == nil {
+		if json.Unmarshal(raw, &sources) == nil && sources != nil {
 			matched = true
-			out.Size = len(sources)
-			out.ItemCount = len(sources)
+			out.Size = new(len(sources))
+			out.ItemCount = new(len(sources))
 			if len(sources) > 0 {
 				switch {
 				case sources[0].DirectPlay:
@@ -229,17 +302,14 @@ func summarize(raw []byte, truncated bool, encoding string) *diagnostics.Respons
 	}
 	var list []json.RawMessage
 	for _, key := range []string{"Items", "items", "metas", "streams", "results", "playlists"} {
-		if v, ok := doc[key]; ok && json.Unmarshal(v, &list) == nil {
-			break
+		if v, ok := doc[key]; ok {
+			var items []json.RawMessage
+			if json.Unmarshal(v, &items) == nil && items != nil {
+				list = items
+				break
+			}
 		}
 	}
-	if list == nil {
-		if matched {
-			return out
-		}
-		return nil
-	}
-	out.Size, out.ItemCount = len(list), len(list)
 	if raw, ok := doc["page"]; ok {
 		var page struct {
 			HasMore *bool `json:"has_more"`
@@ -250,13 +320,20 @@ func summarize(raw []byte, truncated bool, encoding string) *diagnostics.Respons
 	}
 	for _, key := range []string{"TotalRecordCount", "totalRecordCount", "total"} {
 		if raw, ok := doc[key]; ok {
-			var n int
-			if json.Unmarshal(raw, &n) == nil {
-				out.TotalSize = &n
+			var n *int
+			if json.Unmarshal(raw, &n) == nil && n != nil {
+				out.TotalSize = n
 				break
 			}
 		}
 	}
+	if list == nil {
+		if matched || out.TotalSize != nil || out.More != nil {
+			return out
+		}
+		return nil
+	}
+	out.Size, out.ItemCount = new(len(list)), new(len(list))
 	for _, raw := range list {
 		var item struct {
 			Name  string            `json:"Name"`
@@ -273,8 +350,8 @@ func summarize(raw []byte, truncated bool, encoding string) *diagnostics.Respons
 			if title != "" {
 				out.Items = append(out.Items, title)
 			}
-			if item.Items != nil && len(out.Hubs) < 64 {
-				hub := diagnostics.HubSummary{Identifier: item.ID, Title: title, Type: item.Type, Size: len(item.Items), ItemCount: len(item.Items)}
+			if item.Items != nil {
+				hub := diagnostics.HubSummary{Identifier: item.ID, Title: title, Type: item.Type, Size: new(len(item.Items)), ItemCount: new(len(item.Items))}
 				for _, child := range item.Items {
 					var c struct {
 						Name  string `json:"name"`
@@ -287,19 +364,26 @@ func summarize(raw []byte, truncated bool, encoding string) *diagnostics.Respons
 							hub.Items = append(hub.Items, c.Name)
 						}
 					}
-					if len(hub.Items) >= 64 {
-						break
-					}
 				}
 				out.Hubs = append(out.Hubs, hub)
 			}
 		}
-		if len(out.Items) >= 64 {
-			if len(list) > 64 {
-				out.Truncated = true
-			}
-			break
-		}
 	}
-	return out
+	projected := out.LimitSamples()
+	return &projected
+}
+
+// DecodeResponseBody decodes a captured response, bounding decompressed gzip
+// payloads so diagnostic capture cannot expand them beyond one MiB.
+func DecodeResponseBody(raw []byte, encoding string) ([]byte, bool) {
+	if !strings.EqualFold(strings.TrimSpace(encoding), "gzip") {
+		return raw, true
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, false
+	}
+	defer gz.Close()
+	decoded, err := io.ReadAll(io.LimitReader(gz, (1<<20)+1))
+	return decoded, err == nil && len(decoded) <= 1<<20
 }

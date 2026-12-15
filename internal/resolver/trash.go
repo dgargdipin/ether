@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/braedonsaunders/ether/internal/textutil"
 	"io"
 	"net/http"
@@ -649,7 +650,7 @@ func summariseTrashProfile(file string, data []byte) (TrashProfile, error) {
 // line breaks kept, entities decoded and runs of spaces collapsed.
 func plainText(s string) string {
 	if len(s) > 16<<10 {
-		s = s[:16<<10]
+		s = textclip.Bytes(s, 16<<10)
 	}
 	z := html.NewTokenizer(strings.NewReader(s))
 	var b strings.Builder

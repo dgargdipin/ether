@@ -113,10 +113,11 @@ func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *htt
 	})
 
 	items, err := pluginitems.New(ctx, db, pluginitems.Options{
-		Caller:   mgr,
-		Health:   mgr,
-		Logger:   log,
-		IsLeader: func() bool { return true },
+		DisableWriteChunkBudget: true,
+		Caller:                  mgr,
+		Health:                  mgr,
+		Logger:                  log,
+		IsLeader:                func() bool { return true },
 	})
 	if err != nil {
 		t.Fatal(err)

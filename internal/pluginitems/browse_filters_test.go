@@ -40,7 +40,7 @@ func sampleAlbumFilterDecl() plugins.MediaKindMeta {
 
 func TestBrowseEmptyCrossFieldAnyAndExcludeQuery(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	if _, err := s.UpsertKind(ctx, "community.music", 20, sampleAlbumFilterDecl(), false); err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ LIMIT 11`, int64(20), "album", "genres", "label", "North", "parentLabel", "North
 
 func TestBrowseRareEmptyFieldPresence(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	const pluginID, kindKey, libID = "test.presence", "album", 83
 	if _, err := s.UpsertKind(ctx, pluginID, libID, sampleAlbumFilterDecl(), false); err != nil {
 		t.Fatal(err)

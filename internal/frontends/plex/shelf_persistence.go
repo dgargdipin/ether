@@ -3,12 +3,14 @@ package plex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/writequeue"
 )
 
 const (
@@ -21,18 +23,20 @@ type shelfWrite struct {
 	generation, scope, path string
 	keys                    []frontend.RatingKey
 	expires                 int64
+	at                      time.Time
 }
 type shelfBatchKey struct{}
 type shelfBatch struct{ records map[string]shelfWrite }
 type shelfPersistence struct {
-	mu      sync.Mutex
-	pending map[string]shelfWrite
-	active  map[string]bool
-	wake    chan struct{}
-	commits atomic.Uint64
-	rows    atomic.Uint64
-	dropped atomic.Uint64
-	swept   time.Time // owned by the single writer
+	mu          sync.Mutex
+	pending     map[string]shelfWrite
+	interrupted map[string]shelfWrite
+	active      map[string]bool
+	wake        chan struct{}
+	commits     atomic.Uint64
+	rows        atomic.Uint64
+	dropped     atomic.Uint64
+	swept       time.Time // owned by the single writer
 }
 
 func (s *Server) stageShelf(ctx context.Context, record shelfWrite) {
@@ -55,6 +59,9 @@ func (s *Server) enqueueShelves(records map[string]shelfWrite) bool {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return false
+	}
 	added := 0
 	for key := range records {
 		if _, ok := w.pending[key]; !ok && !w.active[key] {
@@ -63,6 +70,7 @@ func (s *Server) enqueueShelves(records map[string]shelfWrite) bool {
 	}
 	if len(w.pending)+added > shelfPendingLimit {
 		w.dropped.Add(uint64(added))
+		s.log.Warn("Plex shelf persistence queue full", "generations", added)
 		return false
 	}
 	for key, record := range records {
@@ -112,17 +120,48 @@ func (s *Server) writeShelves() {
 		if len(batch) == 0 {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, shelfWriteTimeout)
-		err := s.persistShelfBatch(ctx, batch)
-		cancel()
+		err := s.retryShelfBatch(s.ctx, batch)
 		if err != nil && s.ctx.Err() == nil {
 			s.log.Warn("persist shelf batch", "generations", len(batch), "err", err)
 		}
 		w.mu.Lock()
+		if err != nil && s.ctx.Err() != nil {
+			w.interrupted = batch
+		}
 		for key := range batch {
 			delete(w.active, key)
 		}
 		w.mu.Unlock()
+	}
+}
+
+func (s *Server) retryShelfBatch(ctx context.Context, batch map[string]shelfWrite) error {
+	return writequeue.Retry(ctx, shelfWriteTimeout, func(attempt context.Context) error {
+		return s.persistShelfBatch(attempt, batch)
+	})
+}
+
+// The worker has stopped before the server hands its active and queued
+// batches over to the shutdown drain.
+func (s *Server) drainShelves() {
+	w := s.shelfWriter
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	interrupted, pending := w.interrupted, w.pending
+	w.interrupted, w.pending = nil, nil
+	w.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var err error
+	for _, batch := range []map[string]shelfWrite{interrupted, pending} {
+		if len(batch) != 0 {
+			err = errors.Join(err, s.retryShelfBatch(ctx, batch))
+		}
+	}
+	if err != nil {
+		s.log.Warn("Plex shelves still pending at shutdown", "err", err)
 	}
 }
 
@@ -163,7 +202,15 @@ func (s *Server) persistShelfBatch(ctx context.Context, batch map[string]shelfWr
 	if err != nil {
 		return err
 	}
-	now := s.now()
+	var now time.Time
+	for _, record := range batch {
+		if record.at.After(now) {
+			now = record.at
+		}
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	cutoff := now.Add(24 * time.Hour).Unix()
 	work := make([]shelfWrite, 0, len(batch))
 	for key, record := range batch {

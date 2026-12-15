@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -173,12 +174,18 @@ func TestTorBoxDownloadTooLargeFailoverNoBreakerAndNoQueue(t *testing.T) {
 // failover to other providers and falsely blames the plugin).
 func TestTorBoxPreCachedZippedArchiveFailsOverAndSummarizes(t *testing.T) {
 	var deleted int
+	// The item's created_at shows the add made it, so cleanup may remove it.
+	answered := time.Date(2026, 12, 13, 19, 34, 25, 0, time.UTC)
 	tbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/torrents/createtorrent":
+			w.Header().Set("Date", answered.Format(http.TimeFormat))
 			fmt.Fprint(w, `{"success":true,"data":{"torrent_id":91}}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/torrents/mylist":
-			fmt.Fprintf(w, `{"success":true,"data":{"id":91,"hash":"%s","download_present":true,"download_finished":true,"files":[{"id":0,"name":"No-Intro.zip","size":4000000000,"mimetype":"application/zip","zipped":true}]}}`, testHash)
+			fmt.Fprintf(w, `{"success":true,"data":{"id":91,"hash":"%s","created_at":%q,"download_present":true,"download_finished":true,"files":[{"id":0,"name":"No-Intro.zip","size":4000000000,"mimetype":"application/zip","zipped":true}]}}`, testHash, answered.Add(-time.Second).Format(time.RFC3339))
+		case r.Method == http.MethodGet && r.URL.Path == "/torrents/requestdl":
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"success":false,"error":"ITEM_NOT_FOUND"}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/torrents/controltorrent":
 			deleted++
 			fmt.Fprint(w, `{"success":true,"data":null}`)

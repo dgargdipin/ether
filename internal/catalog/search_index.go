@@ -3,19 +3,16 @@ package catalog
 import (
 	"context"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/namematch"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// Title search uses a trigram index, so a substring match costs a lookup of
-// the query's trigrams instead of a LIKE over every catalogue row. On SQLite
-// it is an external-content FTS5 table kept in step by triggers; on
-// PostgreSQL a pg_trgm GIN index, which the planner applies to the same
-// ILIKE predicate, when the server has the extension (otherwise searches
-// fall back to a scan, as before).
+// Title search uses a trigram index. SQLite maintains FTS5 with triggers.
+// PostgreSQL uses the original GIN indexes for ASCII queries and folded GIN
+// keys for Unicode queries once those indexes are ready.
 func init() {
 	store.Register("catalog", 16, `
 CREATE VIRTUAL TABLE catalog_titles_fts USING fts5(title, original_title, content='catalog_titles', content_rowid='key', tokenize='trigram');
@@ -43,16 +40,10 @@ CREATE TRIGGER catalog_alt_titles_fts_update AFTER UPDATE OF title ON catalog_al
  INSERT INTO catalog_alt_titles_fts(catalog_alt_titles_fts, rowid, title) VALUES ('delete', old.rowid, old.title);
  INSERT INTO catalog_alt_titles_fts(rowid, title) VALUES (new.rowid, new.title);
 END;`)
-	store.RegisterDialect("catalog", 16, store.Postgres, `
-DO $$
-BEGIN
- CREATE EXTENSION IF NOT EXISTS pg_trgm;
- CREATE INDEX IF NOT EXISTS catalog_titles_title_trgm ON catalog_titles USING gin (title gin_trgm_ops, original_title gin_trgm_ops);
- CREATE INDEX IF NOT EXISTS catalog_alt_titles_title_trgm ON catalog_alt_titles USING gin (title gin_trgm_ops);
-EXCEPTION WHEN OTHERS THEN
- RAISE NOTICE 'catalog: pg_trgm unavailable, title search scans: %', SQLERRM;
-END
-$$;`)
+	store.RegisterDialect("catalog", 16, store.Postgres, store.PostgresTrigramDDL(
+		`CREATE INDEX IF NOT EXISTS catalog_titles_title_trgm ON catalog_titles USING gin (title %1$s, original_title %1$s)`,
+		`CREATE INDEX IF NOT EXISTS catalog_alt_titles_title_trgm ON catalog_alt_titles USING gin (title %1$s)`,
+	))
 }
 
 // People search uses a word-prefix index over every credited person's name.
@@ -109,15 +100,8 @@ CREATE FUNCTION catalog_person_names_credit_fn() RETURNS trigger LANGUAGE plpgsq
  END IF;
  RETURN NULL;
 END $$;
-CREATE TRIGGER catalog_person_names_credit AFTER INSERT OR DELETE OR UPDATE OF name ON catalog_credits FOR EACH ROW EXECUTE FUNCTION catalog_person_names_credit_fn();
-DO $$
-BEGIN
- CREATE EXTENSION IF NOT EXISTS pg_trgm;
- CREATE INDEX IF NOT EXISTS catalog_person_names_trgm ON catalog_person_names USING gin (name gin_trgm_ops);
-EXCEPTION WHEN OTHERS THEN
- RAISE NOTICE 'catalog: pg_trgm unavailable, people search scans: %', SQLERRM;
-END
-$$;`)
+CREATE TRIGGER catalog_person_names_credit AFTER INSERT OR DELETE OR UPDATE OF name ON catalog_credits FOR EACH ROW EXECUTE FUNCTION catalog_person_names_credit_fn();`+
+		store.PostgresTrigramDDL(`CREATE INDEX IF NOT EXISTS catalog_person_names_trgm ON catalog_person_names USING gin (name %1$s)`))
 }
 
 // Browse totals count from an index alone: every browse filters on type,
@@ -141,24 +125,75 @@ CREATE INDEX catalog_titles_type_browse_count ON catalog_titles(type, browsable,
 // titleMatch is the substring match of query against a title's name,
 // original name or one of its alternative titles (romanized and regional
 // names, so "Sousou no Frieren" finds Frieren). alias qualifies the
-// catalogue's columns ("t." or "", meaning catalog_titles itself). On SQLite
-// a query of three or more characters with no LIKE metacharacters is answered from
-// the trigram index (FTS5 uses the index only without an ESCAPE clause);
-// anything else keeps the plain LIKE.
+// catalogue's columns ("t." or "", meaning catalog_titles itself). For queries
+// that provide trigrams, PostgreSQL splits the alternatives into a UNION so
+// each leg can use its GIN index. SQLite uses FTS5 for plain terms of three or
+// more characters.
 func (c *Catalog) titleMatch(alias, query string) (string, []any) {
+	return titleMatchForDialect(store.DialectOf(c.db), alias, query, c.pgSearchReady.Load())
+}
+
+func titleMatchForDialect(d store.Dialect, alias, query string, postgresFold bool) (string, []any) {
 	if alias == "" {
 		// Qualified, so the alternative-title subquery's key never binds to
 		// its own table.
 		alias = "catalog_titles."
 	}
 	like := "%" + escapeLike(query) + "%"
-	d := store.DialectOf(c.db)
-	if d == store.SQLite && utf8.RuneCountInString(query) >= 3 && !strings.ContainsAny(query, `%_\`) {
+	if d == store.SQLite && sqliteTrigramMatch(query) {
 		return alias + `key IN (SELECT rowid FROM catalog_titles_fts WHERE title LIKE ? UNION SELECT rowid FROM catalog_titles_fts WHERE original_title LIKE ?
 			UNION SELECT a.key FROM catalog_alt_titles a WHERE a.rowid IN (SELECT rowid FROM catalog_alt_titles_fts WHERE title LIKE ?))`, []any{like, like, like}
 	}
+	if d == store.Postgres {
+		if postgresTitleHasTrigrams(query, postgresFold) {
+			primary, alternate, primaryArgs, alternateArgs := postgresTitlePredicates("", query, postgresFold)
+			return alias + `key IN (SELECT key FROM catalog_titles WHERE ` + primary + `
+				UNION SELECT a.key FROM catalog_alt_titles a WHERE ` + alternate + `)`, append(primaryArgs, alternateArgs...)
+		}
+		if postgresFold && !store.IsASCII(query) {
+			return postgresTitleMatchRow(alias, query, true)
+		}
+	}
 	op := store.Like(d)
 	return "(" + alias + "title " + op + ` ? ESCAPE '\' OR ` + alias + "original_title " + op + ` ? ESCAPE '\' OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=` + alias + "key AND a.title " + op + ` ? ESCAPE '\'))`, []any{like, like, like}
+}
+
+func postgresTitleHasTrigrams(query string, folded bool) bool {
+	if folded && !store.IsASCII(query) {
+		// Two UTF-8 bytes give four hex digits, even for a single non-ASCII rune.
+		return len(strings.ToLower(query)) >= 2
+	}
+	return utf8.RuneCountInString(query) >= 3
+}
+
+func postgresTitlePredicates(alias, query string, folded bool) (primary, alternate string, primaryArgs, alternateArgs []any) {
+	if !folded || store.IsASCII(query) {
+		like := "%" + escapeLike(query) + "%"
+		return `(` + alias + `title ILIKE ? ESCAPE '\' OR ` + alias + `original_title ILIKE ? ESCAPE '\')`,
+			`a.title ILIKE ? ESCAPE '\'`, []any{like, like}, []any{like}
+	}
+	needle := strings.ToLower(query)
+	match := func(col string) (string, []any) {
+		value := `ether_search_lower(` + col + `)`
+		if len(needle) >= 2 {
+			return `(ether_search_key(` + value + `) LIKE ? AND strpos(` + value + `,?)>0)`, []any{store.PostgresSearchPattern(needle), needle}
+		}
+		return `strpos(` + value + `,?)>0`, []any{needle}
+	}
+	title, titleArgs := match(alias + "title")
+	original, originalArgs := match(alias + "original_title")
+	alternate, alternateArgs = match("a.title")
+	return `(` + title + ` OR ` + original + `)`, alternate, append(titleArgs, originalArgs...), alternateArgs
+}
+
+func postgresTitleMatchRow(alias, query string, folded bool) (string, []any) {
+	primary, alternate, primaryArgs, alternateArgs := postgresTitlePredicates(alias, query, folded)
+	return `(` + primary + ` OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=` + alias + `key AND ` + alternate + `))`, append(primaryArgs, alternateArgs...)
+}
+
+// sqliteTrigramMatch reports whether titleMatch uses the SQLite FTS key set.
+func sqliteTrigramMatch(query string) bool {
+	return utf8.RuneCountInString(query) >= 3 && !strings.ContainsAny(query, `%_\`)
 }
 
 // PersonMatch is a credited person a people search may return.
@@ -168,16 +203,22 @@ type PersonMatch struct {
 	Credits int
 }
 
-// MatchPeople returns up to limit credited people, most credited first,
-// whose name has a word starting with each of terms (lower-case words, as
-// split by the caller). The match is a candidate set: on PostgreSQL it is a
-// substring match, so callers recheck names with their own word rules.
+// MatchPeople returns credited people ranked by name match and credit count.
+// With no name, it returns the most credited people.
 func (c *Catalog) MatchPeople(ctx context.Context, terms []string, limit int) ([]PersonMatch, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	if len(terms) > 0 {
-		return c.matchPeople(ctx, terms, limit)
+		matches, err := c.matchPeople(ctx, namematch.Parse(strings.Join(terms, " ")), limit)
+		if err != nil {
+			return nil, err
+		}
+		var out []PersonMatch
+		for _, match := range matches {
+			out = append(out, match.PersonMatch)
+		}
+		return out, nil
 	}
 	// No name: the most credited people, from catalog_person_names_credits.
 	rows, err := c.db.QueryContext(ctx, `SELECT person_tmdb, name, credits FROM catalog_person_names WHERE credits>0 ORDER BY credits DESC, person_tmdb LIMIT ?`, limit)
@@ -197,52 +238,60 @@ func (c *Catalog) MatchPeople(ctx context.Context, terms []string, limit int) ([
 }
 
 func (c *Catalog) matchPeopleSQL(terms []string, limit int) (string, []any) {
-	var q string
-	var args []any
-	if store.DialectOf(c.db) == store.Postgres {
-		var conds []string
-		for _, term := range terms {
-			folded := foldPersonQueryTerm(term)
-			if folded == "" {
-				continue
-			}
-			if utf8.RuneCountInString(folded) < 3 {
-				conds = append(conds, `(catalog_fold_person_name(name) COLLATE "C") LIKE ? ESCAPE '\'`)
-				args = append(args, escapeLike(folded)+"%")
-			} else {
-				conds = append(conds, `catalog_fold_person_name(name) LIKE ? ESCAPE '\'`)
-				args = append(args, "%"+escapeLike(folded)+"%")
-			}
-		}
-		if len(conds) == 0 {
-			return `SELECT person_tmdb, name, credits FROM catalog_person_names WHERE FALSE LIMIT ?`, []any{limit}
-		}
-		q = `SELECT person_tmdb, name, credits FROM catalog_person_names WHERE credits>0 AND ` + strings.Join(conds, " AND ") + ` LIMIT ?`
-	} else {
-		// The index keeps no positions (detail=none), so every quoted
-		// string must be one token: a term the tokenizer would split, such
-		// as "o’brien" typed with a curly apostrophe, becomes a prefix per
-		// word instead of a phrase FTS5 refuses. Splitting on more than
-		// unicode61 does only widens the candidate set callers recheck.
-		// Sorting happens in Go on the bounded candidate set so SQLite never
-		// materializes a temp B-tree over all FTS postings for broad terms.
-		var parts []string
-		for _, term := range terms {
-			for _, word := range strings.FieldsFunc(term, func(r rune) bool {
-				return !unicode.IsLetter(r) && !unicode.IsNumber(r) && !unicode.Is(unicode.Co, r)
-			}) {
-				parts = append(parts, `"`+word+`"*`)
-			}
-		}
-		if len(parts) == 0 {
-			return `SELECT person_tmdb, name, credits FROM catalog_person_names WHERE 0 LIMIT ?`, []any{limit}
-		}
-		args = append(args, strings.Join(parts, " "))
-		q = `SELECT p.person_tmdb, p.name, p.credits FROM catalog_person_names_fts f JOIN catalog_person_names p ON p.person_tmdb=f.rowid
-			WHERE catalog_person_names_fts MATCH ? AND p.credits>0 LIMIT ?`
+	return c.personPrefixSQL(namematch.Parse(strings.Join(terms, " ")), limit)
+}
+
+func (c *Catalog) personPrefixSQL(terms namematch.Terms, limit int) (string, []any) {
+	const people = `SELECT p.person_tmdb,p.name,p.credits FROM catalog_person_names p`
+	if len(terms.Split) == 0 {
+		return people + ` WHERE FALSE LIMIT ?`, []any{limit}
 	}
-	args = append(args, limit)
-	return q, args
+	if store.DialectOf(c.db) == store.Postgres {
+		expr := personPrefixExpression(terms, "'", ":*", " & ", " | ")
+		predicate := ` WHERE p.credits>0 AND ` + postgresPersonLexemes + ` @@ CAST(? AS tsquery)`
+		if c.pgSearchReady.Load() {
+			// The longest split token is also present in the compact and joined
+			// forms, so the trigram can narrow the probe without filtering out
+			// valid prefix matches. The tsquery still decides which names match.
+			var longest string
+			for _, token := range terms.Split {
+				if !postgresShortPersonToken(token) && len(token) > len(longest) {
+					longest = token
+				}
+			}
+			if utf8.RuneCountInString(longest) >= 3 {
+				return people + predicate + ` AND ether_search_key(p.search_terms) LIKE ? LIMIT ?`,
+					[]any{expr, store.PostgresSearchPattern(longest), limit}
+			}
+		}
+		return people + predicate + ` LIMIT ?`, []any{expr, limit}
+	}
+	expr := personPrefixExpression(terms, `"`, "*", " ", " OR ")
+	return `SELECT p.person_tmdb,p.name,p.credits FROM catalog_person_names_fts f
+		CROSS JOIN catalog_person_names p NOT INDEXED
+		WHERE p.person_tmdb=f.rowid AND catalog_person_names_fts MATCH ? AND p.credits>0 LIMIT ?`, []any{expr, limit}
+}
+
+func postgresShortPersonToken(token string) bool {
+	return len(token) < 4 && store.IsASCII(token)
+}
+
+func personPrefixExpression(terms namematch.Terms, quote, prefix, and, or string) string {
+	var groups []string
+	for _, words := range [][]string{terms.Split, terms.Compact} {
+		if len(words) == 0 {
+			continue
+		}
+		parts := make([]string, len(words))
+		for i, word := range words {
+			parts[i] = quote + word + quote + prefix
+		}
+		groups = append(groups, "("+strings.Join(parts, and)+")")
+	}
+	if len(terms.Split) > 1 {
+		groups = append(groups, quote+terms.Joined+quote+prefix)
+	}
+	return strings.Join(groups, or)
 }
 
 // MatchLibraryPeople selects people from indexed credits on titles matching
@@ -291,7 +340,16 @@ func (c *Catalog) MatchLibraryPeople(ctx context.Context, f core.Filter, terms [
 		args = append(nameArgs, args...)
 	}
 	args = append(args, limit)
-	rows, err := c.db.QueryContext(ctx, query, args...)
+	var reader Queryer = c.db
+	if len(terms) > 0 {
+		customReader, cleanup, err := store.CustomPlanReader(ctx, c.db)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+		reader = customReader
+	}
+	rows, err := reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +365,7 @@ func (c *Catalog) MatchLibraryPeople(ctx context.Context, f core.Filter, terms [
 	return out, rows.Err()
 }
 
-// SearchPeople returns up to limit credited people matching terms, most credited first.
+// SearchPeople returns up to limit credited people matching terms, ordered by relevance.
 func (c *Catalog) SearchPeople(ctx context.Context, terms []string, limit int) ([]core.Person, error) {
 	if len(terms) == 0 {
 		return nil, nil

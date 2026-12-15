@@ -65,7 +65,7 @@ describe("Console surfaces without installed plugins", () => {
     for (const name of [
       "RPDB",
       "PosterFlow",
-      "Plex Media Server Sync",
+      "Media servers",
       "Radarr",
       "Sonarr",
       "Language model",

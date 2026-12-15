@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -174,30 +175,45 @@ func TestStatStreamPrimaryThenBackfill(t *testing.T) {
 	}
 }
 
-// fn returning false must cancel the slowest outstanding chunk: one STAT
-// is delayed by the server, but the confirmed miss returns immediately.
+// The missing article is only reported once the server has a STAT in flight
+// on the other connection. That STAT stays blocked until after cancellation.
 func TestStatStreamEarlyStopCancelsSlowChunk(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{})
-	for _, id := range []string{"a@x", "b@x", "c@x", "d@x", "slow@x"} {
-		addSeg(t, s, id, []byte("x"))
-	}
+	addSeg(t, s, "slow@x", []byte("x"))
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	defer close(releaseSlow)
+	var started sync.Once
 	s.SetFault(func(cmd, arg string) nntptest.Fault {
 		if cmd == "STAT" && arg == "slow@x" {
-			return nntptest.Fault{Delay: 1500 * time.Millisecond}
+			started.Do(func() { close(slowStarted) })
+			<-releaseSlow
 		}
 		return nntptest.Fault{}
 	})
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 4)}, Options{})
+	// Keep the command deadline beyond the test timeout so a timeout cannot
+	// stand in for the cancellation this test expects.
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 3)}, Options{CommandTimeout: time.Hour})
 	reported := 0
-	err := f.StatStream(context.Background(), []string{"a@x", "b@x", "c@x", "d@x", "slow@x", "gone@x"}, func(id string, present bool) bool {
+	err := f.StatStream(t.Context(), []string{"slow@x", "gone@x"}, func(id string, present bool) bool {
 		reported++
-		return present // stop at the first confirmed miss
+		if id != "gone@x" || present {
+			t.Errorf("reported %s present=%t, want only the confirmed miss", id, present)
+		}
+		<-slowStarted
+		return false
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reported == 0 || reported >= 6 {
-		t.Fatalf("reported %d ids, want a partial stream", reported)
+	if reported != 1 {
+		t.Fatalf("reported %d ids, want exactly one", reported)
+	}
+	if inUse := f.pools[0].sem.stats().InUse; inUse != 0 {
+		t.Errorf("slow STAT still holds %d slots after cancellation", inUse)
+	}
+	if st := statsFor(f, "p"); st.LiveConnections != 1 || st.IdleConnections != 1 {
+		t.Errorf("want only the completed STAT connection to be reusable: %+v", st)
 	}
 }
 

@@ -42,7 +42,7 @@ func clientIdentity(caps core.ClientCaps) clientreg.Identity {
 // quality rule lifts it. The match is the registry quirk
 // android-mobile-ceiling, the same fact the capability engine uses.
 func defaultCappedAndroidClient(caps core.ClientCaps) bool {
-	return clientreg.HasQuirk(clientreg.Identity{Product: caps.Product, Platform: caps.Platform, Device: clientDevice(caps), Version: caps.Version}, "android-mobile-ceiling")
+	return clientreg.HasQuirk(clientIdentity(caps), "android-mobile-ceiling")
 }
 
 // ProfileSource names what picked a play's quality profile.
@@ -200,7 +200,7 @@ func containsMatches(want string, caps core.ClientCaps) bool {
 	if strings.Contains(strings.ToLower(caps.Product), w) || strings.Contains(strings.ToLower(caps.Platform), w) {
 		return true
 	}
-	return (w == "fire tv" || w == "firetv") && core.IsFireTV(caps.Product, caps.Device)
+	return (w == "fire tv" || w == "firetv") && (core.IsFireTV(caps.Product, caps.Device) || core.IsFireTV("", caps.Model))
 }
 
 // ruleMatches reports whether every non-empty condition of rule holds for
@@ -340,7 +340,7 @@ type ruleEffect struct {
 func stripSurroundAudioCaps(caps core.ClientCaps) core.ClientCaps {
 	caps.ConvertSurroundAudio = true
 	if len(caps.AudioCodecs) == 0 {
-		if defaults := clientreg.Playback(clientreg.Identity{Product: caps.Product, Platform: caps.Platform, Device: clientDevice(caps), Version: caps.Version}, nil); len(defaults.Audio) > 0 {
+		if defaults := clientreg.Playback(clientIdentity(caps), nil); len(defaults.Audio) > 0 {
 			caps.AudioCodecs = append([]string(nil), defaults.Audio...)
 		} else {
 			caps.AudioCodecs = []string{"aac", "mp3", "flac", "alac", "opus"}
@@ -457,7 +457,7 @@ func applyClientRules(q config.Quality, caps core.ClientCaps, user *core.User, t
 		caps.DeviceMaxHeightCaptured = true
 	}
 	if len(caps.VideoCodecs) == 0 && !caps.PreserveEmptyVideoCodecs {
-		if defaults := clientreg.Playback(clientreg.Identity{Product: caps.Product, Platform: caps.Platform, Device: clientDevice(caps), Version: caps.Version}, nil); defaults.ID != "" && defaults.ID != "generic" && len(defaults.Video) > 0 {
+		if defaults := clientreg.Playback(clientIdentity(caps), nil); defaults.ID != "" && defaults.ID != "generic" && len(defaults.Video) > 0 {
 			caps.VideoCodecs = append([]string(nil), defaults.Video...)
 		}
 	}
@@ -565,6 +565,9 @@ func decideProfile(q config.Quality, caps core.ClientCaps, user *core.User, targ
 		caps.MaxHeight = caps.DownloadSourceMaxHeight
 	}
 	caps, eff := applyClientRules(q, caps, user, target)
+	if eff.choice.source == ProfileFromRule || caps.QualityRuleMaxHeight > 0 || caps.QualityRuleMaxBitrateKbps > 0 {
+		caps.Screen = core.ScreenSize{}
+	}
 	prof := eff.choice.profile
 	// Deep-copy slices so callers cannot mutate config.
 	prof.PreferredLanguages = append([]string(nil), prof.PreferredLanguages...)

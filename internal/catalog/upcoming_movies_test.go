@@ -50,4 +50,17 @@ func TestUpcomingMoviesOptIn(t *testing.T) {
 			t.Fatalf("enabled %v: %+v", enabled, rows)
 		}
 	}
+	for _, tc := range []struct {
+		floor float64
+		want  int
+	}{{49.5, 1}, {50.5, 0}} {
+		c.UpdateConfig(config.Catalog{ShowUpcomingMovies: true, ReleaseMode: config.ModeDigital, MinPopularity: tc.floor})
+		rows, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Type: core.TypeMovie}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows.Items) != tc.want {
+			t.Fatalf("popularity floor %.1f: got %d titles, want %d", tc.floor, len(rows.Items), tc.want)
+		}
+	}
 }

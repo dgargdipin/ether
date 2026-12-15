@@ -80,11 +80,6 @@ export function DirectoryBrowser({
   return (
     <Drawer open onClose={onClose} title={t("Browse plugin directories")} size="lg">
       <div className="space-y-5">
-        <p className="text-sm text-fg-muted">
-          {t(
-            "Some installed plugins publish a list of other plugins, such as Cinemeta's community catalogue. Pick a list to see what is in it, then review any plugin before installing.",
-          )}
-        </p>
         {!registry.loading && !lists.length ? (
           <p className="rounded-xl border border-dashed border-border p-4 text-sm text-fg-muted">
             {t(

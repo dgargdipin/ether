@@ -110,7 +110,7 @@ func normalizeTitleRuleMap(v map[string]any) bool {
 			return changed
 		}
 		rk, err := ParseRatingKey(keyStr)
-		if err != nil || !rk.IsTitleKey() {
+		if err != nil || (!rk.IsTitleKey() && !rk.IsPluginItemKey()) {
 			return changed
 		}
 		lbl := ""

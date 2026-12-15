@@ -48,6 +48,12 @@ func (p *passthroughProducer) onSteady() bool {
 	return p.steady != nil
 }
 
+func (p *passthroughProducer) waitingForSteady() bool {
+	p.steadyMu.Lock()
+	defer p.steadyMu.Unlock()
+	return p.steadyBusy || p.steadyReady != nil
+}
+
 // wantSteady starts a hand-off of the whole channel in the background.
 func (p *passthroughProducer) wantSteady(ctx context.Context, class string) {
 	if p.viewer == nil || !p.tl.tsOnly() {
@@ -67,6 +73,12 @@ func (p *passthroughProducer) wantSteady(ctx context.Context, class string) {
 		p.steadyMu.Lock()
 		defer p.steadyMu.Unlock()
 		p.steadyBusy = false
+		if ctx.Err() != nil {
+			if feed != nil {
+				feed.Close()
+			}
+			return
+		}
 		if err != nil {
 			p.steadyRetryAt = time.Now().Add(steadyRetry)
 			if !errors.Is(err, context.Canceled) {
@@ -92,12 +104,17 @@ func (p *passthroughProducer) wantSteady(ctx context.Context, class string) {
 		done(nil, errors.New("livetv: Steady not allowed for this channel"))
 		return
 	}
+	// Freeze ingestion at this boundary while queued passthrough media airs.
+	var position sourcePosition
+	if p.ingest != nil {
+		position = p.ingest.position
+	}
 	go func() {
-		feed, err := p.s.steadyHandoff(ctx, rep)
+		handoff, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		feed, err := p.s.steadyHandoffFrom(handoff, rep, position)
 		if err == nil {
-			rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			err = feed.Ready(rctx)
-			cancel()
+			err = feed.Ready(handoff)
 			if err != nil {
 				feed.Close()
 				feed = nil
@@ -122,14 +139,17 @@ func (p *passthroughProducer) takeSteady() bool {
 	}
 	p.steadyMu.Unlock()
 	p.releaseInput()
+	p.tl.endPassthroughDeadline()
 	p.reportHistory()
 	p.s.noteSourceMode(p.c.ID, p.src, "passthrough", "escalated")
 	if p.ingest == nil {
 		p.ingest = newHLSIngest(p.tl, nil, p.log, 0, 2)
 	}
 	p.ingest.live = true
+	p.ingest.passthrough = false
+	p.ingest.pluginInput = false
+	p.ingest.seed, p.ingest.seedBase = nil, nil
 	p.ingest.rebase(&steadyOrigin{feed: feed})
-	p.tl.splice(true)
 	p.log.Warn("owned passthrough handed off to Steady", "evidence", class)
 	return true
 }

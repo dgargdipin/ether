@@ -1,23 +1,43 @@
-import { Button, Checkbox } from "@braedonsaunders/appkit-ui";
+import { Button, Checkbox, Popover } from "@braedonsaunders/appkit-ui";
+import { Bookmark, ChevronDown, Columns3, ListChecks, X } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { Artwork } from "../../../components/Artwork";
 import type { TitleCard } from "../../../lib/contract";
-import { fixed } from "../../../lib/format";
+import { fixed, formatNumber } from "../../../lib/format";
 import { t, tn } from "../../../i18n";
+import { CatalogToolbarAction, CatalogToolbarTooltip } from "./CatalogToolbarTooltip";
+import { SelectionAction } from "./SelectionAction";
 import "./CatalogueResults.css";
 
 export type CatalogueCard = Pick<
   TitleCard,
   "key" | "title" | "poster" | "year" | "rating" | "runtimeMinutes" | "genres" | "summary"
-> & { caption?: string };
+> & { type?: TitleCard["type"]; caption?: string };
+
+function sizedPoster(src: string | undefined, width: number): string | undefined {
+  if (!src?.startsWith("/ether/api/")) return src;
+  const url = new URL(src, window.location.origin);
+  if (
+    url.pathname.startsWith("/ether/api/catalog/poster/") ||
+    url.pathname === "/ether/api/image" ||
+    url.pathname === "/ether/api/image/generated"
+  ) {
+    url.searchParams.set("w", String(width));
+    return url.pathname + url.search;
+  }
+  return src;
+}
 
 export interface CatalogueResultsProps {
   items: CatalogueCard[];
@@ -30,7 +50,14 @@ export interface CatalogueResultsProps {
   onInspect: (key: string) => void;
   renderAction?: (key: string) => ReactNode;
   onVisibleKeys?: (keys: string[]) => void;
+  toolbarTarget?: HTMLElement | null;
   onBulkWatchlist?: (keys: string[]) => Promise<void>;
+  renderSelectionAction?: (
+    selected: CatalogueCard[],
+    clear: () => void,
+    busy: boolean,
+    menu: boolean,
+  ) => ReactNode;
 }
 
 const LIST_COLUMNS = ["year", "rating", "runtime", "genres"] as const;
@@ -47,7 +74,9 @@ export function CatalogueResults({
   onInspect,
   renderAction,
   onVisibleKeys,
+  toolbarTarget,
   onBulkWatchlist,
+  renderSelectionAction,
 }: CatalogueResultsProps) {
   const [pages, setPages] = useState<{ key: string; pages: Record<number, CatalogueCard[]> }>({
     key: queryKey,
@@ -56,13 +85,21 @@ export function CatalogueResults({
   const viewport = useRef<HTMLDivElement>(null);
   const scrollParent = useRef<HTMLElement | null>(null);
   const measureView = useRef<(() => void) | null>(null);
-  const [size, setSize] = useState({ width: 900, height: 640, top: 0 });
+  const [size, setSize] = useState({ width: 900, height: 640, top: 0, dpr: 1 });
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [focused, setFocused] = useState(0);
   const [columns, setColumns] = useState<string[]>([...LIST_COLUMNS]);
   const [writing, setWriting] = useState(false);
+  const [columnsOpen, setColumnsOpen] = useState(false);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectionOpen, setSelectionOpen] = useState(false);
+  const selectionTrigger = useRef<HTMLButtonElement>(null);
+  const focusFirstSelectionAction = useCallback((panel: HTMLDivElement | null) => {
+    panel
+      ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+      ?.focus({ preventScroll: true });
+  }, []);
   const [bulkError, setBulkError] = useState(false);
-  const [peek, setPeek] = useState<string | null>(null);
   const requested = useRef(0);
   useEffect(() => {
     if (loading) return;
@@ -73,8 +110,9 @@ export function CatalogueResults({
   }, [items, loading, page, queryKey]);
   useEffect(() => {
     setSelected(new Set());
+    setSelectionMode(false);
+    setSelectionOpen(false);
     setFocused(0);
-    setPeek(null);
     requested.current = 0;
     if (scrollParent.current) scrollParent.current.scrollTop = 0;
     else window.scrollTo(0, 0);
@@ -98,11 +136,15 @@ export function CatalogueResults({
       const edge = surface ? surface.getBoundingClientRect().top + surface.clientTop : 0;
       const next = {
         width: el.clientWidth || 900,
+        dpr: window.devicePixelRatio || 1,
         height: (surface ? surface.clientHeight : window.innerHeight) || 640,
         top: edge - el.getBoundingClientRect().top,
       };
       setSize((prev) =>
-        prev.width === next.width && prev.height === next.height && prev.top === next.top
+        prev.width === next.width &&
+        prev.height === next.height &&
+        prev.top === next.top &&
+        prev.dpr === next.dpr
           ? prev
           : next,
       );
@@ -132,7 +174,11 @@ export function CatalogueResults({
     return [...new Map(all.map((title) => [title.key, title])).values()];
   }, [pages, queryKey, loading, page, items]); // i18n: memo holds no copy
   const lanes = list ? 1 : Math.max(2, Math.floor(size.width / 165));
-  const rowHeight = list ? 84 : Math.round((size.width / lanes - 16) * 1.5) + 114;
+  const cardWidth = size.width / lanes - 16;
+  const rowHeight = list ? 84 : Math.round(cardWidth * 1.5) + 114;
+  // Use a shared width for each row and round up to avoid new cache entries
+  // for every single-pixel change in the console window.
+  const posterWidth = Math.min(4000, Math.max(64, Math.ceil((cardWidth * size.dpr) / 64) * 64));
   const rowCount = Math.ceil(titles.length / lanes);
   const firstRow = Math.max(0, Math.floor(size.top / rowHeight) - 2);
   const lastRow = Math.max(
@@ -197,91 +243,269 @@ export function CatalogueResults({
     "--catalogue-data-cols": [
       "minmax(10rem, 1.8fr)",
       showYear ? "4.5rem" : "",
-      showRating ? "4.5rem" : "",
+      showRating ? "5.5rem" : "",
       showRuntime ? "5.25rem" : "",
       showGenres ? "minmax(8rem, 1.2fr)" : "",
     ]
       .filter(Boolean)
       .join(" "),
   } as CSSProperties;
+  const selectable = Boolean(onBulkWatchlist || renderSelectionAction);
   const hasSelection = selected.size > 0;
-  return (
-    <div className="catalogue-result-browser" style={list ? listColsStyle : undefined}>
-      <div className="catalogue-result-options">
-        {onBulkWatchlist ? (
-          <>
-            {!!selected.size && (
-              <span role="status">{tn(selected.size, "{count} selected", "{count} selected")}</span>
-            )}
+  const selecting = hasSelection || (list && selectionMode);
+  const showCheckboxes = selectable && (!list || selecting);
+  const selectLoaded = () => setSelected(new Set(titles.map((title) => title.key)));
+  const selectedTitles = useMemo(() => {
+    if (!selected.size) return [];
+    const byKey = new Map(titles.map((title) => [title.key, title]));
+    return [...selected].map((key) => byKey.get(key) ?? ({ key, title: key } as CatalogueCard));
+  }, [selected, titles]); // i18n: memo holds no copy
+  const clearSelection = () => {
+    setSelected(new Set());
+    setSelectionMode(false);
+    setSelectionOpen(false);
+  };
+  const closeSelectionMenu = () => {
+    setSelectionOpen(false);
+    selectionTrigger.current?.focus();
+  };
+  const menu = Boolean(toolbarTarget);
+  const selectionActions = selecting ? (
+    <>
+      {list ? (
+        <SelectionAction
+          menu={menu}
+          disabled={writing}
+          onClick={() => {
+            if (menu) closeSelectionMenu();
+            selectLoaded();
+          }}
+        >
+          {menu && <ListChecks size={14} className="shrink-0" aria-hidden />}
+          {t("Select loaded titles")}
+        </SelectionAction>
+      ) : null}
+      {hasSelection && onBulkWatchlist ? (
+        <SelectionAction
+          menu={menu}
+          disabled={writing}
+          onClick={async () => {
+            if (menu) closeSelectionMenu();
+            setWriting(true);
+            setBulkError(false);
+            try {
+              await onBulkWatchlist([...selected]);
+              clearSelection();
+            } catch {
+              setBulkError(true);
+            } finally {
+              setWriting(false);
+            }
+          }}
+        >
+          {menu && <Bookmark size={14} className="shrink-0" aria-hidden />}
+          {t("Add to Watchlist")}
+        </SelectionAction>
+      ) : null}
+      {hasSelection ? renderSelectionAction?.(selectedTitles, clearSelection, writing, menu) : null}
+      {menu && <div role="separator" className="my-1 border-t border-border" />}
+      <SelectionAction
+        menu={menu}
+        variant="ghost"
+        onClick={() => {
+          if (menu) closeSelectionMenu();
+          clearSelection();
+        }}
+      >
+        {menu && <X size={14} className="shrink-0" aria-hidden />}
+        {t("Clear selection")}
+      </SelectionAction>
+    </>
+  ) : null;
+  const selectedLabel = tn(selected.size, "{count} selected", "{count} selected");
+  const selectionMenuKeys = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.target as Node)) return;
+    if (event.key === "Escape" || event.key === "Tab") {
+      closeSelectionMenu();
+      if (event.key === "Escape") event.stopPropagation();
+      return;
+    }
+    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const items = Array.from(
+      event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    );
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? items.length - 1
+          : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+    items[next]?.focus();
+  };
+  const selectionMenu = (
+    <Popover
+      open={selectionOpen && selecting}
+      onOpenChange={setSelectionOpen}
+      align="end"
+      side="bottom"
+      className="w-max max-w-[min(18rem,calc(100vw-1rem))] p-1"
+      trigger={
+        <CatalogToolbarAction
+          ref={selectionTrigger}
+          type="button"
+          variant="outline"
+          collapse="select"
+          label={selecting ? selectedLabel : t("Select")}
+          icon={selecting ? formatNumber(selected.size) : <ListChecks size={14} />}
+          aria-haspopup={selecting ? "menu" : undefined}
+          aria-expanded={selecting ? selectionOpen : undefined}
+          onClick={() => (selecting ? setSelectionOpen(!selectionOpen) : setSelectionMode(true))}
+        >
+          {list ? (
+            <span className="grid [font-variant-numeric:tabular-nums]">
+              <span aria-hidden className="invisible col-start-1 row-start-1">
+                {t("Select")}
+              </span>
+              <span aria-hidden className="invisible col-start-1 row-start-1">
+                {tn(0, "{count} selected", "{count} selected")}
+              </span>
+              <span aria-hidden className="invisible col-start-1 row-start-1">
+                {tn(1, "{count} selected", "{count} selected")}
+              </span>
+              <span aria-hidden className="invisible col-start-1 row-start-1">
+                {tn(titles.length, "{count} selected", "{count} selected")}
+              </span>
+              <span className="col-start-1 row-start-1">
+                {selecting ? selectedLabel : t("Select")}
+              </span>
+            </span>
+          ) : (
+            selectedLabel
+          )}
+          <ChevronDown
+            size={13}
+            className={selecting ? "text-fg-subtle" : "invisible"}
+            aria-hidden
+          />
+        </CatalogToolbarAction>
+      }
+    >
+      <div
+        ref={focusFirstSelectionAction}
+        role="menu"
+        aria-label={selectedLabel}
+        onKeyDown={selectionMenuKeys}
+      >
+        {selectionActions}
+      </div>
+    </Popover>
+  );
+  const columnsButton = (
+    <Button
+      size="sm"
+      variant="outline"
+      className={menu ? "catalog-list-action catalog-narrow-action px-2" : "ms-auto"}
+      aria-label={t("Columns")}
+      aria-haspopup="dialog"
+      aria-expanded={columnsOpen}
+      onClick={() => setColumnsOpen(!columnsOpen)}
+    >
+      {menu && <Columns3 size={14} className="catalog-narrow-icon" aria-hidden />}
+      <span>{t("Columns")}</span>
+      <ChevronDown size={13} className="text-fg-subtle" aria-hidden />
+    </Button>
+  );
+  const resultOptions = (
+    <div className={`catalogue-result-options${toolbarTarget ? " in-toolbar" : ""}`}>
+      {selectable && titles.length ? (
+        <>
+          {list ? (
+            menu ? (
+              selectionMenu
+            ) : (
+              <Button
+                size="sm"
+                variant="outline"
+                aria-pressed={selecting}
+                onClick={() => (selecting ? clearSelection() : setSelectionMode(true))}
+              >
+                {t("Select")}
+              </Button>
+            )
+          ) : (
             <Button
               size="sm"
-              variant="ghost"
-              disabled={!titles.length}
-              onClick={() => setSelected(new Set(titles.map((title) => title.key)))}
+              variant={toolbarTarget ? "outline" : "ghost"}
+              aria-label={t("Select loaded titles")}
+              title={toolbarTarget ? t("Select loaded titles") : undefined}
+              onClick={selectLoaded}
             >
-              {t("Select loaded titles")}
+              {toolbarTarget ? t("Select") : t("Select loaded titles")}
             </Button>
-            {!!selected.size && (
+          )}
+          {selecting &&
+            (menu ? (
+              !list && selectionMenu
+            ) : (
               <>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={writing}
-                  onClick={async () => {
-                    setWriting(true);
-                    setBulkError(false);
-                    try {
-                      await onBulkWatchlist([...selected]);
-                      setSelected(new Set());
-                    } catch {
-                      setBulkError(true);
-                    } finally {
-                      setWriting(false);
-                    }
-                  }}
-                >
-                  {t("Add to Watchlist")}
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
-                  {t("Clear selection")}
-                </Button>
+                <span role="status">{selectedLabel}</span>
+                {selectionActions}
               </>
-            )}
-          </>
-        ) : null}
-        {list && (
-          <details className="catalogue-columns">
-            <summary>{t("Columns")}</summary>
-            <div>
-              {LIST_COLUMNS.map((column) => (
-                <label key={column}>
-                  <Checkbox
-                    checked={columns.includes(column)}
-                    onChange={() =>
-                      setColumns((prev) =>
-                        prev.includes(column)
-                          ? prev.filter((v) => v !== column)
-                          : LIST_COLUMNS.filter((c) => c === column || prev.includes(c)),
-                      )
-                    }
-                  />
-                  {column === "year"
-                    ? t("Year")
-                    : column === "rating"
-                      ? t("Rating")
-                      : column === "runtime"
-                        ? t("Runtime")
-                        : t("Genres")}
-                </label>
-              ))}
-            </div>
-          </details>
-        )}
-      </div>
+            ))}
+        </>
+      ) : null}
+      {list && (
+        <Popover
+          open={columnsOpen}
+          onOpenChange={setColumnsOpen}
+          align="end"
+          trigger={
+            menu ? (
+              <CatalogToolbarTooltip label={t("Columns")} className="catalog-narrow-tooltip">
+                {columnsButton}
+              </CatalogToolbarTooltip>
+            ) : (
+              columnsButton
+            )
+          }
+        >
+          <div className="grid gap-2 p-3 text-sm">
+            {LIST_COLUMNS.map((column) => (
+              <label key={column} className="flex items-center gap-2">
+                <Checkbox
+                  checked={columns.includes(column)}
+                  autoFocus={column === LIST_COLUMNS[0]}
+                  onChange={() =>
+                    setColumns((prev) =>
+                      prev.includes(column)
+                        ? prev.filter((v) => v !== column)
+                        : LIST_COLUMNS.filter((c) => c === column || prev.includes(c)),
+                    )
+                  }
+                />
+                {column === "year"
+                  ? t("Year")
+                  : column === "rating"
+                    ? t("Rating")
+                    : column === "runtime"
+                      ? t("Runtime")
+                      : t("Genres")}
+              </label>
+            ))}
+          </div>
+        </Popover>
+      )}
+    </div>
+  );
+  return (
+    <div className="catalogue-result-browser" style={list ? listColsStyle : undefined}>
+      {toolbarTarget ? createPortal(resultOptions, toolbarTarget) : resultOptions}
       {bulkError && <p role="alert">{t("Some watchlists could not be updated. Try again.")}</p>}
       {list && titles.length > 0 && (
         <div className="catalogue-list-header" role="row">
-          {onBulkWatchlist && <span className="catalogue-list-select-spacer" aria-hidden />}
+          {showCheckboxes && <span className="catalogue-list-select-spacer" aria-hidden />}
           <div className="catalogue-list-header-open">
             <span aria-hidden />
             <div className="catalogue-list-header-cols">
@@ -343,10 +567,8 @@ export function CatalogueResults({
                   width: `${100 / lanes}%`,
                   height: rowHeight,
                 }}
-                onMouseEnter={() => setPeek(title.key)}
-                onMouseLeave={() => setPeek(null)}
               >
-                {onBulkWatchlist && (
+                {showCheckboxes && (
                   <label className="catalogue-result-select">
                     <Checkbox
                       checked={isSelected}
@@ -359,16 +581,12 @@ export function CatalogueResults({
                   className="catalogue-result-open"
                   data-catalog-index={index}
                   tabIndex={index === tabTarget ? 0 : -1}
-                  onFocus={() => {
-                    setFocused(index);
-                    setPeek(title.key);
-                  }}
-                  onBlur={() => setPeek(null)}
+                  onFocus={() => setFocused(index)}
                   onClick={() => onInspect(title.key)}
                   aria-label={t("Inspect {title}", { title: title.title })}
                 >
                   <Artwork
-                    src={title.poster}
+                    src={list ? title.poster : sizedPoster(title.poster, posterWidth)}
                     alt=""
                     title={title.title}
                     className="catalogue-result-artwork"
@@ -403,13 +621,6 @@ export function CatalogueResults({
                 </button>
                 {renderAction && (
                   <div className="catalogue-result-action">{renderAction(title.key)}</div>
-                )}
-                {peek === title.key && title.summary && (
-                  <div className="catalogue-result-peek">
-                    <strong>{title.title}</strong>
-                    <p>{title.summary}</p>
-                    <span>{title.genres?.join(" · ")}</span>
-                  </div>
                 )}
               </article>
             );

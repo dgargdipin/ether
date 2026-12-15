@@ -118,6 +118,16 @@ func TestPrewarmTrailerDuringPlayback(t *testing.T) {
 	if h.m.Prewarm(context.Background(), owner, movie3, caps, core.PrewarmOptions{Reason: core.PrewarmDetail}) {
 		t.Fatal("detail warm ran during playback")
 	}
+	// Another viewer opening a title page still warms it: only the
+	// viewer's own playback holds a detail warm back.
+	if !h.m.Prewarm(context.Background(), friend, movie3, defaultCaps("f2"), core.PrewarmOptions{Reason: core.PrewarmDetail}) {
+		t.Fatal("another viewer's detail warm skipped while the owner plays")
+	}
+	waitWarm(t, h, friend.ID, "f2", movie3)
+	// Other speculative warm-ups still wait for the playback to end.
+	if h.m.Prewarm(context.Background(), friend, movie2, defaultCaps("f3"), core.PrewarmOptions{Reason: core.PrewarmBrowse}) {
+		t.Fatal("browse warm ran during another viewer's playback")
+	}
 	if !h.m.Prewarm(context.Background(), owner, movie2, caps, core.PrewarmOptions{Reason: core.PrewarmTrailer, DuringPlayback: true}) {
 		t.Fatal("trailer warm skipped during playback")
 	}
@@ -136,7 +146,7 @@ func TestPrewarmTrailerDuringPlayback(t *testing.T) {
 		h.engine.mu.Lock()
 		n := len(h.engine.prefetch)
 		h.engine.mu.Unlock()
-		if n >= 2 || time.Now().After(deadline) {
+		if n >= 3 || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -146,7 +156,10 @@ func TestPrewarmTrailerDuringPlayback(t *testing.T) {
 	h.engine.mu.Unlock()
 	var lengths []int64
 	for _, p := range prefetch {
-		lengths = append(lengths, p.Length)
+		// The friend's detail warm makes its own opening prefetch.
+		if p.Length == 48<<20 || p.Length == 64<<20 {
+			lengths = append(lengths, p.Length)
+		}
 	}
 	if len(lengths) != 2 || !((lengths[0] == 48<<20 && lengths[1] == 64<<20) || (lengths[0] == 64<<20 && lengths[1] == 48<<20)) {
 		t.Fatalf("prefetch lengths = %v, want 48MiB and 64MiB(clamped) in either order", lengths)
@@ -409,6 +422,7 @@ type adaptiveDownFailoverHLS struct {
 	*fakeHLS
 	cappedInput string
 	capKbps     int
+	failed      bool
 }
 
 func (h *adaptiveDownFailoverHLS) CapAdaptiveBitrate(input string, kbps int) (core.Decision, error) {
@@ -416,7 +430,16 @@ func (h *adaptiveDownFailoverHLS) CapAdaptiveBitrate(input string, kbps int) (co
 	return core.Decision{Kind: core.DecisionTranscode}, nil
 }
 
+func (h *adaptiveDownFailoverHLS) RecoveryBuffer() core.RecoveryBuffer { return core.RecoveryBuffer{} }
+func (h *adaptiveDownFailoverHLS) FailPlaybackStart()                  { h.failed = true }
+
 func TestDownFailoverTriggersOnSlowSource(t *testing.T) {
+	t.Run("automatic", func(t *testing.T) { testDownFailoverSlowStart(t, core.SourceBindingAuto) })
+	t.Run("remembered", func(t *testing.T) { testDownFailoverSlowStart(t, core.SourceBindingRemembered) })
+	t.Run("viewer choice", func(t *testing.T) { testDownFailoverSlowStart(t, core.SourceBindingExplicit) })
+}
+
+func testDownFailoverSlowStart(t *testing.T, binding core.SourceBinding) {
 	h := newHarness(t, []*fakeRelease{
 		mkv("A", 80_000_000, 100*time.Second),       // 6.4 Mbps
 		mkv("Lighter", 60_000_000, 100*time.Second), // Still needs 600 KB/s.
@@ -427,6 +450,17 @@ func TestDownFailoverTriggersOnSlowSource(t *testing.T) {
 	hls := &adaptiveDownFailoverHLS{fakeHLS: h.tr.addHLS(ps.ID)}
 	h.m.deps.HLSLookup = func(string) (core.HLSSession, bool) { return hls, true }
 	s := h.m.lookup(ps.ID)
+	if binding != core.SourceBindingAuto {
+		s.mu.Lock()
+		s.exact, s.prefer, s.binding = true, "A", binding
+		s.mu.Unlock()
+	}
+	stopped := make(chan struct{}, 1)
+	defer h.m.Subscribe(func(event Event) {
+		if event.Kind == "stop" {
+			stopped <- struct{}{}
+		}
+	})()
 
 	h.clock.Advance(2 * time.Second) // past the grace period
 	// ~327 KB/s of fetch against an 800 KB/s media rate.
@@ -438,7 +472,22 @@ func TestDownFailoverTriggersOnSlowSource(t *testing.T) {
 		t.Fatal("swapped on first slow check")
 	default:
 	}
+	h.clock.Advance(time.Second)
+	feedFetches(s, 1, 64<<10, 200*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
+	if binding == core.SourceBindingExplicit {
+		select {
+		case <-stopped:
+		case <-hls.swapC:
+			t.Fatal("swapped the version the viewer chose")
+		case <-time.After(3 * time.Second):
+			t.Fatal("playback did not stop")
+		}
+		if !hls.failed {
+			t.Fatal("the chosen source must receive a playback error without a swap")
+		}
+		return
+	}
 	select {
 	case <-hls.swapC:
 	case <-time.After(3 * time.Second):
@@ -544,6 +593,8 @@ func TestDownFailoverSkipsFastSourceAndGraceAndUnsafe(t *testing.T) {
 		h.clock.Advance(2 * time.Second)
 		feedFetches(h.m.lookup(ps.ID), 10, 64<<10, 200*time.Millisecond, h.clock.Now())
 		h.m.checkSpeeds()
+		h.clock.Advance(time.Second)
+		feedFetches(h.m.lookup(ps.ID), 1, 64<<10, 200*time.Millisecond, h.clock.Now())
 		h.m.checkSpeeds()
 		deadline := time.Now().Add(3 * time.Second)
 		for {
@@ -578,6 +629,9 @@ func TestDownFailoverFromThrottledReads(t *testing.T) {
 	}
 	h.clock.Advance(2 * time.Second)
 	h.m.checkSpeeds()
+	if _, _, err := get(t, srv.URL, map[string]string{"Range": "bytes=524288-1048575"}); err != nil {
+		t.Fatal(err)
+	}
 	h.m.checkSpeeds()
 	select {
 	case <-hls.swapC:
@@ -605,44 +659,31 @@ func TestKeyframesPublishedInBackground(t *testing.T) {
 	rel := &fakeRelease{ID: "K", Name: "K.mkv", Size: int64(len(b)), Duration: 10 * time.Second, Content: b}
 	h := newHarness(t, []*fakeRelease{rel}, []string{"K"})
 	ps := h.prepare(owner, movieKey, "c1")
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		st, _ := h.m.Session(ps.ID)
-		if st != nil && len(st.Info.Keyframes) == len(want) {
-			for i, p := range want {
-				if st.Info.Keyframes[i].Offset != p.Offset || st.Info.Keyframes[i].Time != p.Time {
-					t.Fatalf("keyframe %d = %+v, want %+v", i, st.Info.Keyframes[i], p)
-				}
-			}
-			break
+	s := h.m.lookup(ps.ID)
+	g := s.current()
+	<-g.indexReady
+	st, _ := h.m.Session(ps.ID)
+	if st == nil || len(st.Info.Keyframes) != len(want) {
+		t.Fatalf("keyframes were not published: %+v", st)
+	}
+	for i, p := range want {
+		if st.Info.Keyframes[i].Offset != p.Offset || st.Info.Keyframes[i].Time != p.Time {
+			t.Fatalf("keyframe %d = %+v, want %+v", i, st.Info.Keyframes[i], p)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("keyframes never published: %+v", st)
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	// The virtual TimeMap uses them too.
-	s := h.m.lookup(ps.ID)
 	s.mu.Lock()
 	pts := s.virtual.Points
 	s.mu.Unlock()
 	if len(pts) != len(want) {
 		t.Fatalf("virtual points = %v", pts)
 	}
-	// Persistence follows publication and can still be in flight, especially
-	// on PostgreSQL. Wait for the same index the session already published.
-	var rp *ResumePoint
-	var err error
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		rp, err = h.m.ResumePoint(context.Background(), owner.ID, movieKey)
-		if err == nil && rp != nil && len(rp.Keyframes) == len(want) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("resume keyframe index = %+v, %v", rp, err)
-		}
-		time.Sleep(5 * time.Millisecond)
+	// The index fill and the initial resume save can finish in either order.
+	g.fills.Wait()
+	h.m.waitResumeSaves()
+	rp, err := h.m.ResumePoint(t.Context(), owner.ID, movieKey)
+	if err != nil || rp == nil || len(rp.Keyframes) != len(want) {
+		t.Fatalf("resume keyframe index = %+v, %v", rp, err)
 	}
 	for i, p := range want {
 		if rp.Keyframes[i].Offset != p.Offset || rp.Keyframes[i].Time != p.Time {
@@ -651,7 +692,7 @@ func TestKeyframesPublishedInBackground(t *testing.T) {
 	}
 	// Callers receive snapshots; mutating one must not corrupt the published
 	// index used by later timeline mapping or snapshots.
-	st, _ := h.m.Session(ps.ID)
+	st, _ = h.m.Session(ps.ID)
 	st.Info.Keyframes[0].Offset = -1
 	st2, _ := h.m.Session(ps.ID)
 	if st2.Info.Keyframes[0].Offset != want[0].Offset {
@@ -660,7 +701,7 @@ func TestKeyframesPublishedInBackground(t *testing.T) {
 }
 
 func TestKeyframeOffsetAtSnapsToKeyframe(t *testing.T) {
-	m := TimeMap{Size: 1000, Duration: 100 * time.Second, Points: []IndexPoint{{0, 0}, {500, 20 * time.Second}, {900, 80 * time.Second}}}
+	m := TimeMap{Size: 1000, Duration: 100 * time.Second, Points: []IndexPoint{{0, 0, 0}, {500, 20 * time.Second, 0}, {900, 80 * time.Second, 0}}}
 	if got := m.KeyframeOffsetAt(50 * time.Second); got != 500 {
 		t.Fatalf("snap = %d, want 500", got)
 	}

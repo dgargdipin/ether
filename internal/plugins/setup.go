@@ -4,11 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
-	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 func init() {
@@ -41,10 +42,17 @@ type SetupTestResult struct {
 }
 
 func validateSetup(e *EtherBlock, add func(string, string), label func(string, string, int)) {
-	if e.Contributes.Setup == nil {
+	setup := e.Contributes.Setup
+	if setup == nil {
 		return
 	}
-	steps := e.Contributes.Setup.Steps
+	if setup.Intro != "" {
+		label("ether.contributes.setup.intro", setup.Intro, 300)
+	}
+	if setup.Closing != "" {
+		label("ether.contributes.setup.closing", setup.Closing, 300)
+	}
+	steps := setup.Steps
 	if len(steps) == 0 {
 		add("ether.contributes.setup.steps", "must list at least one step")
 	}
@@ -56,7 +64,32 @@ func validateSetup(e *EtherBlock, add func(string, string), label func(string, s
 			add(base+".key", "must be a unique simple key")
 		}
 		seen[s.Key] = true
-		label(base+".label", s.Label, 60)
+		if s.Title != "" {
+			label(base+".title", s.Title, 60)
+		}
+		if s.Title == "" || s.Label != "" {
+			label(base+".label", s.Label, 60)
+		}
+		if s.Body != "" {
+			label(base+".body", s.Body, 300)
+			if strings.ContainsAny(s.Body, "\r\n") {
+				add(base+".body", "must be one short paragraph")
+			}
+		}
+		for _, copy := range []struct{ field, value string }{
+			{"testLabel", s.TestLabel}, {"continueLabel", s.ContinueLabel}, {"skipLabel", s.SkipLabel},
+			{"actionLabel", s.ActionLabel}, {"linkLabel", s.LinkLabel},
+		} {
+			if copy.value != "" {
+				label(base+"."+copy.field, copy.value, 40)
+			}
+		}
+		for key, help := range s.FieldHelp {
+			if !slices.Contains(s.Fields, key) {
+				add(base+".fieldHelp."+key, "must name a field collected by this step")
+			}
+			label(base+".fieldHelp."+key, help, 120)
+		}
 		if s.Hint != "" && !strings.HasPrefix(s.Hint, "$t:") {
 			if msg := LintCopy(s.Hint, 120); msg != "" {
 				add(base+".hint", msg)
@@ -74,6 +107,45 @@ func validateSetup(e *EtherBlock, add func(string, string), label func(string, s
 		}
 		if s.Test != "" && !strings.HasPrefix(s.Test, "/") {
 			add(base+".test", "must be a plugin route starting with /")
+		}
+		if s.Action != "" {
+			if id, ok := strings.CutPrefix(s.Action, "/ether/action/"); !ok || !keyRe.MatchString(id) {
+				add(base+".action", "must be /ether/action/ followed by an action key")
+			}
+		}
+		if (s.WaitFor || s.Link != "") && s.Test == "" {
+			add(base+".test", "a waiting or linked step needs a test route")
+		}
+		if s.Link != "" {
+			target, err := url.Parse(s.Link)
+			if err != nil || !strings.HasPrefix(s.Link, "/") || strings.HasPrefix(s.Link, "//") ||
+				target.IsAbs() || target.Host != "" || strings.HasPrefix(target.Path, "//") ||
+				strings.ContainsAny(target.Path, "\\\r\n") || strings.Contains(target.Path, "..") ||
+				target.Path == "/ether" || strings.HasPrefix(target.Path, "/ether/") {
+				add(base+".link", "must be a console route such as /sources")
+			}
+		}
+		if s.Grant != "" && (s.Grant != "folders" || e.Permissions.Folders != "read") {
+			add(base+".grant", "folders requires the folders read permission")
+		}
+		if s.AppToken != "" && !slices.ContainsFunc(e.Contributes.FrontendAdapters, func(adapter FrontendAdapterMeta) bool {
+			return adapter.Key == s.AppToken && adapter.Auth != "none_lan"
+		}) {
+			add(base+".appToken", "must name a frontend adapter that uses an app sign-in")
+		}
+		if s.Pairing != nil {
+			if !validSetupPairingRoute(s.Key, s.Pairing.Start) {
+				add(base+".pairing.start", "must be a route under /ether/v1/setup/<step>/")
+			}
+			if !validSetupPairingRoute(s.Key, s.Pairing.Poll) || s.Pairing.Poll == s.Pairing.Start {
+				add(base+".pairing.poll", "must be a different route under /ether/v1/setup/<step>/")
+			}
+			if s.Test != "" || s.WaitFor || s.Action != "" || s.Grant != "" || s.AppToken != "" || s.Link != "" {
+				add(base+".pairing", "cannot be combined with a test, waitFor, action, grant, appToken, or link")
+			}
+			if e.Runtime.Kind == "data" {
+				add(base+".pairing", "requires a plugin runtime that handles requests")
+			}
 		}
 	}
 }
@@ -192,7 +264,7 @@ func (m *Manager) SetupBlockers(ctx context.Context, pluginID string) ([]string,
 	}
 	var blocked []string
 	for _, step := range e.Contributes.Setup.Steps {
-		if !step.Required {
+		if !step.Required || step.Optional {
 			continue
 		}
 		if st := byStep[step.Key]; st.Status != SetupOK && st.Status != SetupSkipped {
@@ -213,6 +285,87 @@ func setupStepOf(r Record, key string) (SetupStep, bool) {
 	return SetupStep{}, false
 }
 
+// ConfigureSetupStep saves settings through Configure's normal validation and
+// sealing, with access to integration fields declared by this setup step.
+func (m *Manager) ConfigureSetupStep(ctx context.Context, pluginID, step string, values map[string]any) (map[string]string, error) {
+	return m.configure(ctx, pluginID, values, false, step)
+}
+
+type SetupActionResult struct {
+	Detail string `json:"detail,omitempty"`
+	Job    string `json:"job,omitempty"`
+}
+
+func (m *Manager) RunSetupAction(ctx context.Context, pluginID, stepKey, locale string) (SetupActionResult, error) {
+	var result SetupActionResult
+	record, err := m.Get(ctx, pluginID)
+	if err != nil {
+		return result, err
+	}
+	step, ok := setupStepOf(record, stepKey)
+	if !ok || step.Action == "" {
+		return result, fmt.Errorf("%w: this step has no action", ErrUnavailable)
+	}
+	response, err := m.Call(ctx, pluginID, Request{Method: "POST", Path: step.Action, Body: json.RawMessage(`{}`), Locale: locale})
+	if err != nil {
+		return result, err
+	}
+	var reply struct {
+		OK     *bool  `json:"ok"`
+		Detail string `json:"detail"`
+		Toast  string `json:"toast"`
+		Job    string `json:"job"`
+	}
+	if len(response.Body) > 0 && json.Unmarshal(response.Body, &reply) != nil {
+		return result, fmt.Errorf("the plugin returned an invalid action reply")
+	}
+	detail := reply.Detail
+	if detail == "" {
+		detail = reply.Toast
+	}
+	result.Detail = m.store.redactKnown(ctx, pluginID, detail)
+	if response.Status < 200 || response.Status >= 300 || (reply.OK != nil && !*reply.OK) {
+		if result.Detail == "" {
+			result.Detail = "The action did not work"
+		}
+		return result, fmt.Errorf("%s", result.Detail)
+	}
+	job, err := m.startJob(pluginID, response.Body, nil, "", true, false)
+	if err != nil {
+		return result, err
+	}
+	if job != nil {
+		result.Job = job.snapshot().Path
+	} else if reply.Job != "" {
+		return result, fmt.Errorf("the plugin returned an invalid job")
+	}
+	if step.Test == "" && step.Grant == "" && step.AppToken == "" && step.Pairing == nil {
+		if err := m.recordSetupResult(ctx, record, stepKey, SetupOK, result.Detail); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+func (m *Manager) recordSetupResult(ctx context.Context, record Record, stepKey, status, detail string) error {
+	if err := m.store.putSetupState(ctx, record.ID, stepKey, status, detail); err != nil {
+		return err
+	}
+	m.broadcast(ctx, record.ID)
+	return nil
+}
+
+// SetupSettingLocks identifies integration settings managed by the environment.
+func (m Manifest) SetupSettingLocks() map[string]string {
+	locks := map[string]string{}
+	for key := range integrationFields(m) {
+		if name, value := contentEnvironment(m, key); value != "" {
+			locks[key] = name
+		}
+	}
+	return locks
+}
+
 // TestSetupStep runs one setup step's test against the saved settings
 // and records the result. Only the step's non-secret field values are
 // sent; secrets reach the plugin through SecretGet, never in the test
@@ -226,14 +379,12 @@ func (m *Manager) TestSetupStep(ctx context.Context, pluginID, stepKey string) (
 	if !ok {
 		return SetupTestResult{}, fmt.Errorf("%w: plugin has no setup step %q", ErrUnavailable, stepKey)
 	}
+	if step.Pairing != nil {
+		return SetupTestResult{}, fmt.Errorf("%w: this step completes when the device pairs", ErrUnavailable)
+	}
 	if step.Test == "" {
 		res := SetupTestResult{OK: true}
-		if err := m.store.putSetupState(ctx, pluginID, stepKey, SetupOK, ""); err != nil {
-			return res, err
-		}
-		m.syncDescriptors(ctx, r)
-		m.broadcast(ctx)
-		return res, nil
+		return res, m.recordSetupResult(ctx, r, stepKey, SetupOK, "")
 	}
 	settings, err := m.HostFor(pluginID).Settings(ctx)
 	if err != nil {
@@ -253,10 +404,8 @@ func (m *Manager) TestSetupStep(ctx context.Context, pluginID, stepKey string) (
 	defer cancel()
 	resp, err := m.Call(callCtx, pluginID, Request{Method: "POST", Path: step.Test, Body: body})
 	if err != nil {
-		_ = m.store.putSetupState(ctx, pluginID, stepKey, SetupFailed, "The plugin did not answer")
-		m.syncDescriptors(ctx, r)
-		m.broadcast(ctx)
-		return SetupTestResult{OK: false, Detail: "The plugin did not answer"}, nil
+		res := SetupTestResult{OK: false, Detail: "The plugin did not answer"}
+		return res, m.saveSetupTestResult(ctx, r, step, res)
 	}
 	var res SetupTestResult
 	if len(resp.Body) > 0 {
@@ -268,17 +417,27 @@ func (m *Manager) TestSetupStep(ctx context.Context, pluginID, stepKey string) (
 			res.Detail = fmt.Sprintf("The plugin answered with status %d", resp.Status)
 		}
 	}
-	res.Detail = textclip.Bytes(res.Detail, 500)
+	res.Detail = m.store.redactKnown(ctx, pluginID, res.Detail)
+	return res, m.saveSetupTestResult(ctx, r, step, res)
+}
+
+func (m *Manager) saveSetupTestResult(ctx context.Context, record Record, step SetupStep, result SetupTestResult) error {
 	status := SetupFailed
-	if res.OK {
+	if result.OK {
 		status = SetupOK
 	}
-	if err := m.store.putSetupState(ctx, pluginID, stepKey, status, res.Detail); err != nil {
-		return SetupTestResult{}, err
+	if step.WaitFor {
+		previous, err := m.store.setupState(ctx, record.ID)
+		if err != nil {
+			return err
+		}
+		for _, state := range previous {
+			if state.Step == step.Key && state.Status == status && state.Detail == result.Detail {
+				return nil
+			}
+		}
 	}
-	m.syncDescriptors(ctx, r)
-	m.broadcast(ctx)
-	return res, nil
+	return m.recordSetupResult(ctx, record, step.Key, status, result.Detail)
 }
 
 // SkipSetupStep records the owner's "skip for now" on one step, which
@@ -294,7 +453,6 @@ func (m *Manager) SkipSetupStep(ctx context.Context, pluginID, stepKey string) e
 	if err := m.store.putSetupState(ctx, pluginID, stepKey, SetupSkipped, ""); err != nil {
 		return err
 	}
-	m.syncDescriptors(ctx, r)
-	m.broadcast(ctx)
+	m.broadcast(ctx, pluginID)
 	return nil
 }

@@ -15,3 +15,8 @@ type HistoryStore interface {
 	HistoryByID(context.Context, int64, int64) (HistoryEntry, error)
 	DeleteHistory(context.Context, int64, int64) error
 }
+
+// OrderedHistoryReader resumes after a raw row, including when it was deleted.
+type OrderedHistoryReader interface {
+	QueryHistoryAfter(context.Context, HistoryQuery, HistoryCursor) ([]HistoryEntry, error)
+}

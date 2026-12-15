@@ -67,7 +67,8 @@ func TestIndexedBrowseOrderTracksGroupAnchorAndCursor(t *testing.T) {
 	resolved.Folder = "other"
 	resolved.SortOrder = 3
 	resolved.BrowseInApps = false
-	resolved.MediaType = MediaShow
+	resolved.ContentScope = []string{MediaShow}
+	Normalize(&resolved)
 	raw, err := specJSON(resolved)
 	if err != nil {
 		t.Fatal(err)

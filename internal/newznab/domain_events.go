@@ -41,7 +41,14 @@ func (c *Client) emitRequestFailed(kind string, err error, latency time.Duration
 	statusCode := 0
 	var ae *APIError
 	if errors.As(err, &ae) {
-		statusCode = ae.Code
+		statusCode = ae.HTTPStatus
+		if statusCode == 0 {
+			statusCode = ae.Code
+		}
+	}
+	var refusal *GrabRefusal
+	if errors.As(err, &refusal) {
+		statusCode = refusal.HTTPStatus
 	}
 	c.publishDomainEvent(events.EventIndexerRequestFailed, events.IndexerRequestFailedPayload{
 		IndexerID:   c.indexerID(),
@@ -53,7 +60,7 @@ func (c *Client) emitRequestFailed(kind string, err error, latency time.Duration
 	})
 }
 
-func (c *Client) emitBudgetWarning(day, kind string, used, limit int) {
+func (c *Client) emitBudgetWarning(day, metric string, used, limit int) {
 	if c == nil || c.events == nil || limit <= 0 || used <= 0 {
 		return
 	}
@@ -61,7 +68,6 @@ func (c *Client) emitBudgetWarning(day, kind string, used, limit int) {
 	if pct < indexerBudgetWarnPercent {
 		return
 	}
-	metric := budgetMetricName(kind)
 	c.budgetEventMu.Lock()
 	if c.budgetWarnDay == nil {
 		c.budgetWarnDay = map[string]string{}
@@ -83,11 +89,10 @@ func (c *Client) emitBudgetWarning(day, kind string, used, limit int) {
 	})
 }
 
-func (c *Client) emitBudgetExhausted(day, kind string, used, limit int) {
+func (c *Client) emitBudgetExhausted(day, metric string, used, limit int) {
 	if c == nil || c.events == nil || limit <= 0 {
 		return
 	}
-	metric := budgetMetricName(kind)
 	c.budgetEventMu.Lock()
 	if c.budgetExhaustDay == nil {
 		c.budgetExhaustDay = map[string]string{}
@@ -116,24 +121,23 @@ func (c *Client) emitRateLimited(until time.Time, cause error) {
 		return
 	}
 	retryMS := max(int64(0), until.Sub(c.now()).Milliseconds())
-	statusCode := 429
+	statusCode, documentCode := 429, 0
 	var ae *APIError
-	if errors.As(cause, &ae) && ae.Code > 0 {
-		statusCode = ae.Code
+	if errors.As(cause, &ae) {
+		documentCode = ae.DocumentCode
+		if ae.HTTPStatus != 0 {
+			statusCode = ae.HTTPStatus
+		} else if ae.Code > 0 && documentCode == 0 {
+			statusCode = ae.Code
+		}
 	}
 	c.publishDomainEvent(events.EventIndexerRateLimited, events.IndexerRateLimitedPayload{
 		IndexerID:    c.indexerID(),
 		IndexerName:  c.Name(),
 		RetryAfterMS: retryMS,
 		StatusCode:   statusCode,
+		DocumentCode: documentCode,
 	})
-}
-
-func budgetMetricName(kind string) string {
-	if kind == "grab" {
-		return "grabs"
-	}
-	return "hits"
 }
 
 var _ = core.ErrBudgetExhausted

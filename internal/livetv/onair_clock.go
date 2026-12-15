@@ -11,7 +11,16 @@ import (
 func clockSchedule(c Channel, from, until time.Time) []Programme {
 	loc := zoneOf(c.Timezone)
 	var out []Programme
-	for day := dayStart(from, loc); day.Before(until); day = day.AddDate(0, 0, 1) {
+	for date := civilDay(from, loc); ; date = date.AddDate(0, 0, 1) {
+		// Resolve each calendar boundary independently, including skipped midnights.
+		day := broadcastDay(date, loc)
+		if !day.Before(until) {
+			break
+		}
+		end := broadcastDay(date.AddDate(0, 0, 1), loc)
+		if !end.After(day) {
+			continue
+		}
 		type reservation struct {
 			at   int
 			item Item
@@ -20,7 +29,7 @@ func clockSchedule(c Channel, from, until time.Time) []Programme {
 		for _, slot := range c.Clock {
 			on := len(slot.Days) == 0
 			for _, d := range slot.Days {
-				on = on || int(day.Weekday()) == d
+				on = on || int(date.Weekday()) == d
 			}
 			if !on {
 				continue
@@ -45,14 +54,17 @@ func clockSchedule(c Channel, from, until time.Time) []Programme {
 		sort.SliceStable(slots, func(i, j int) bool { return slots[i].at < slots[j].at })
 		plain := c
 		plain.Clock = nil
-		// Calendar boundaries are independent of the caller's query window.
 		cursor := day
-		end := day.AddDate(0, 0, 1)
 		// Compute the underlying day once. Every clock window clips the same
 		// deterministic timeline; rebuilding it per reservation is quadratic.
 		programmes := Schedule(plain, day, end)
 		for _, slot := range slots {
-			start := time.Date(day.Year(), day.Month(), day.Day(), slot.at/60, slot.at%60, 0, 0, loc)
+			start := time.Date(date.Year(), date.Month(), date.Day(), slot.at/60, slot.at%60, 0, 0, loc)
+			// time.Date can move a nonexistent local time across a clock change.
+			hour, minute, second := start.Clock()
+			if civilDay(start, loc) != date || hour*60+minute != slot.at || second != 0 {
+				continue
+			}
 			stop := start.Add(time.Duration(slot.item.DurationMS) * time.Millisecond)
 			if start.Before(cursor) || stop.After(end) {
 				continue

@@ -1,7 +1,10 @@
 package core
 
 // EpisodeNumber is a season/episode pair in one numbering system.
-type EpisodeNumber struct{ Season, Episode int }
+type EpisodeNumber struct {
+	Season  int `json:"season"`
+	Episode int `json:"episode"`
+}
 
 // CourMapping describes how an anime season entry in anime-lists maps an
 // offset TMDB season episode to its cour (part) and TVDB season/episode.
@@ -23,6 +26,8 @@ type EpisodeLayout struct {
 type ReleaseNumbering struct {
 	Aliases     []EpisodeNumber
 	PackTargets []EpisodeNumber
+	// PackTargetsKnown preserves a scene conflict even when no alias survives.
+	PackTargetsKnown bool
 	// Explicit reports an owner-chosen episode ordering ("group" mode) that
 	// should be queried alongside canonical numbering on the initial pass.
 	Explicit bool

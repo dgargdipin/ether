@@ -2,6 +2,7 @@ package events
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ const (
 	FieldTimestamp  FieldType = "timestamp"
 	FieldEnum       FieldType = "enum"
 	FieldStringList FieldType = "string_list"
+	FieldArray      FieldType = "array"
 	FieldObject     FieldType = "object"
 )
 
@@ -34,7 +36,7 @@ const (
 func (t FieldType) Valid() bool {
 	switch t {
 	case FieldString, FieldInt, FieldFloat, FieldBool, FieldDurationMS,
-		FieldTimestamp, FieldEnum, FieldStringList, FieldObject:
+		FieldTimestamp, FieldEnum, FieldStringList, FieldArray, FieldObject:
 		return true
 	default:
 		return false
@@ -165,6 +167,7 @@ func (s EventSchema) Redact(payload map[string]any, opts RedactOptions) map[stri
 
 func (s EventSchema) clone() EventSchema {
 	out := s
+	out.Sample = deepCopyValue(s.Sample)
 	if s.LegacyNames != nil {
 		out.LegacyNames = slices.Clone(s.LegacyNames)
 	}
@@ -174,6 +177,7 @@ func (s EventSchema) clone() EventSchema {
 			if f.Enum != nil {
 				f.Enum = slices.Clone(f.Enum)
 			}
+			f.Example = deepCopyValue(f.Example)
 			out.Fields[i] = f
 		}
 	}
@@ -188,7 +192,7 @@ var ErrDuplicateSchema = errors.New("events: schema already registered")
 type Registry struct {
 	mu      sync.RWMutex
 	schemas map[string]EventSchema
-	legacy  map[string]string // legacy alias -> canonical event type
+	legacy  map[string][]string // legacy alias -> event types in registration order
 	version uint64
 }
 
@@ -196,14 +200,14 @@ type Registry struct {
 func NewRegistry() *Registry {
 	return &Registry{
 		schemas: map[string]EventSchema{},
-		legacy:  map[string]string{},
+		legacy:  map[string][]string{},
 	}
 }
 
 // Register adds a single EventSchema to the registry.
 func (r *Registry) Register(s EventSchema) error {
-	s = normalizeSchema(s)
-	if err := s.Validate(); err != nil {
+	s, err := prepareSchema(s)
+	if err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -211,14 +215,16 @@ func (r *Registry) Register(s EventSchema) error {
 	if _, exists := r.schemas[s.Type]; exists {
 		return fmt.Errorf("%w: %s", ErrDuplicateSchema, s.Type)
 	}
-	r.schemas[s.Type] = s.clone()
-	for _, alias := range s.LegacyNames {
-		if alias != "" {
-			r.legacy[alias] = s.Type
-		}
-	}
-	r.version++
+	r.applySchemas("", []EventSchema{s})
 	return nil
+}
+
+func prepareSchema(s EventSchema) (EventSchema, error) {
+	s = normalizeSchema(s)
+	if err := s.Validate(); err != nil {
+		return EventSchema{}, err
+	}
+	return s.clone(), nil
 }
 
 // MustRegister registers s and panics on error (intended for static built-in schemas).
@@ -259,39 +265,59 @@ func (r *Registry) ReplacePlugin(pluginID string, schemas []EventSchema) error {
 	seen := make(map[string]bool, len(schemas))
 	for _, s := range schemas {
 		s.Owner = pluginID
-		s = normalizeSchema(s)
-		if err := s.Validate(); err != nil {
+		s, err := prepareSchema(s)
+		if err != nil {
 			return err
 		}
 		if seen[s.Type] {
 			return fmt.Errorf("%w: %s", ErrDuplicateSchema, s.Type)
 		}
 		seen[s.Type] = true
-		prepared = append(prepared, s.clone())
+		prepared = append(prepared, s)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for k, existing := range r.schemas {
-		if existing.Owner == pluginID {
-			delete(r.schemas, k)
-		}
-	}
-	for _, s := range prepared {
-		r.schemas[s.Type] = s
-	}
-	r.version++
+	r.applySchemas(pluginID, prepared)
 	return nil
 }
 
 // RemovePlugin removes every EventSchema owned by pluginID.
 func (r *Registry) RemovePlugin(pluginID string) {
+	if pluginID == "" || pluginID == OwnerBuiltin {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	changed := false
-	for k, existing := range r.schemas {
-		if existing.Owner == pluginID && pluginID != OwnerBuiltin {
+	r.applySchemas(pluginID, nil)
+}
+
+// applySchemas commits prepared copies, aliases and the version under the write
+// lock. A non-nil prepared slice represents a registration or replacement.
+func (r *Registry) applySchemas(owner string, prepared []EventSchema) {
+	changed := prepared != nil
+	if owner != "" {
+		for k, existing := range r.schemas {
+			if existing.Owner != owner {
+				continue
+			}
+			for _, alias := range existing.LegacyNames {
+				types := slices.DeleteFunc(r.legacy[alias], func(t string) bool { return t == k })
+				if len(types) == 0 {
+					delete(r.legacy, alias)
+				} else {
+					r.legacy[alias] = types
+				}
+			}
 			delete(r.schemas, k)
 			changed = true
+		}
+	}
+	for _, s := range prepared {
+		r.schemas[s.Type] = s
+		for _, alias := range s.LegacyNames {
+			if alias != "" {
+				r.legacy[alias] = append(r.legacy[alias], s.Type)
+			}
 		}
 	}
 	if changed {
@@ -314,15 +340,11 @@ func (r *Registry) Get(eventType string) (EventSchema, bool) {
 func (r *Registry) GetByLegacy(legacyName string) (EventSchema, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	canonical, ok := r.legacy[legacyName]
-	if !ok {
+	types := r.legacy[legacyName]
+	if len(types) == 0 {
 		return EventSchema{}, false
 	}
-	s, ok := r.schemas[canonical]
-	if !ok {
-		return EventSchema{}, false
-	}
-	return s.clone(), true
+	return r.schemas[types[len(types)-1]].clone(), true
 }
 
 // List returns all registered schemas sorted by domain then type.
@@ -380,7 +402,9 @@ func (r *Registry) ValidatePayload(eventType string, raw json.RawMessage) error 
 	if !isJSONObject(raw) {
 		return fmt.Errorf("events: payload for %q must be a JSON object", eventType)
 	}
-	schema, ok := r.Get(eventType)
+	r.mu.RLock()
+	schema, ok := r.schemas[eventType]
+	r.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("events: unknown event type %q", eventType)
 	}
@@ -391,7 +415,10 @@ func (r *Registry) ValidatePayload(eventType string, raw json.RawMessage) error 
 		return fmt.Errorf("events: decode payload for %q: %w", eventType, err)
 	}
 	for _, f := range schema.Fields {
-		val, present := lookupDotPath(doc, f.Name)
+		val, present, err := lookupDotPath(doc, f.Name)
+		if err != nil {
+			return fmt.Errorf("events: %s.%s: %w", eventType, f.Name, err)
+		}
 		if !present || val == nil {
 			continue
 		}
@@ -469,6 +496,10 @@ func validateFieldValue(f FieldSchema, val any) error {
 			if _, ok := item.(string); !ok {
 				return fmt.Errorf("expected string element in list, got %T", item)
 			}
+		}
+	case FieldArray:
+		if _, ok := val.([]any); !ok {
+			return fmt.Errorf("expected an array")
 		}
 	case FieldObject:
 		if _, ok := val.(map[string]any); !ok {
@@ -548,20 +579,20 @@ func fieldsFromStruct(rt reflect.Type, prefix string) []FieldSchema {
 		if label == "" {
 			label = humanizeFieldName(jsonName)
 		}
-		filterable := fieldType != FieldObject
-		if tag.noFilter {
-			filterable = false
+		unit := tag.unit
+		if ft == durationType && fieldType == FieldInt {
+			unit = "ns"
 		}
 		fs := FieldSchema{
 			Name:        fullName,
 			Type:        fieldType,
 			Label:       label,
 			Description: tag.desc,
-			Unit:        tag.unit,
+			Unit:        unit,
 			Enum:        tag.enum,
 			PII:         tag.pii,
 			Secret:      tag.secret,
-			Filterable:  filterable,
+			Filterable:  fieldType != FieldObject && fieldType != FieldArray && !tag.noFilter,
 			Example:     parseExample(fieldType, tag.example),
 		}
 		out = append(out, fs)
@@ -656,14 +687,16 @@ func inferFieldType(ft reflect.Type, tag parsedEventTag) FieldType {
 	if len(tag.enum) > 0 {
 		return FieldEnum
 	}
+	// encoding/json writes time.Duration as an integer count of nanoseconds.
+	// A millisecond field must use a value already converted to milliseconds.
+	if ft == durationType {
+		return FieldInt
+	}
 	if tag.durationMS {
 		return FieldDurationMS
 	}
 	if ft == timeType {
 		return FieldTimestamp
-	}
-	if ft == durationType {
-		return FieldDurationMS
 	}
 	if ft == rawMsgType {
 		return FieldObject
@@ -679,10 +712,16 @@ func inferFieldType(ft reflect.Type, tag parsedEventTag) FieldType {
 	case reflect.Float32, reflect.Float64:
 		return FieldFloat
 	case reflect.Slice, reflect.Array:
+		if ft.Kind() == reflect.Slice && ft.Elem().Kind() == reflect.Uint8 {
+			p := reflect.PointerTo(ft.Elem())
+			if !p.Implements(reflect.TypeFor[json.Marshaler]()) && !p.Implements(reflect.TypeFor[encoding.TextMarshaler]()) {
+				return FieldString // encoding/json encodes byte slices as base64.
+			}
+		}
 		if ft.Elem().Kind() == reflect.String {
 			return FieldStringList
 		}
-		return FieldObject
+		return FieldArray
 	case reflect.Map, reflect.Struct, reflect.Interface:
 		return FieldObject
 	default:
@@ -706,6 +745,13 @@ func parseExample(ft FieldType, raw string) any {
 	case FieldBool:
 		if b, err := strconv.ParseBool(raw); err == nil {
 			return b
+		}
+	case FieldArray:
+		var items []any
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		if json.Valid([]byte(raw)) && dec.Decode(&items) == nil {
+			return items
 		}
 	case FieldStringList:
 		parts := strings.Split(raw, ",")
@@ -789,6 +835,8 @@ func sampleFromFields(fields []FieldSchema) map[string]any {
 			v = "2026-01-01T00:00:00Z"
 		case f.Type == FieldStringList:
 			v = []string{}
+		case f.Type == FieldArray:
+			v = []any{}
 		case f.Type == FieldObject:
 			v = map[string]any{}
 		}
@@ -838,24 +886,20 @@ func humanizeFieldName(name string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func lookupDotPath(doc map[string]any, path string) (any, bool) {
-	if doc == nil || path == "" {
-		return nil, false
-	}
-	parts := strings.Split(path, ".")
-	var cur any = doc
-	for _, p := range parts {
-		m, ok := cur.(map[string]any)
+func lookupDotPath(doc map[string]any, path string) (any, bool, error) {
+	for {
+		part, rest, nested := strings.Cut(path, ".")
+		v, exists := doc[part]
+		if !exists || !nested {
+			return v, exists, nil
+		}
+		var ok bool
+		doc, ok = v.(map[string]any)
 		if !ok {
-			return nil, false
+			return nil, false, fmt.Errorf("expected an object for %q", part)
 		}
-		v, exists := m[p]
-		if !exists {
-			return nil, false
-		}
-		cur = v
+		path = rest
 	}
-	return cur, true
 }
 
 func setOrDeletePath(doc map[string]any, path string, val any, del bool) {
@@ -892,17 +936,73 @@ func deepCopyMap(m map[string]any) map[string]any {
 
 func deepCopyValue(v any) any {
 	switch x := v.(type) {
+	case nil:
+		return nil
 	case map[string]any:
 		return deepCopyMap(x)
 	case []any:
-		out := make([]any, len(x))
-		for i, item := range x {
+		out := slices.Clone(x)
+		for i, item := range out {
 			out[i] = deepCopyValue(item)
 		}
 		return out
 	case []string:
 		return slices.Clone(x)
+	case string, bool, json.Number, float64:
+		return v
+	default:
+		return copyJSONValue(reflect.ValueOf(v)).Interface()
+	}
+}
+
+// copyJSONValue copies JSON-shaped values without changing their Go types or
+// converting numbers. Sample and example values must be acyclic JSON values.
+func copyJSONValue(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer, reflect.Map, reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+	}
+	switch v.Kind() {
+	case reflect.Interface:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(copyJSONValue(v.Elem()))
+		return out
+	case reflect.Pointer:
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(copyJSONValue(v.Elem()))
+		return out.Convert(v.Type())
+	case reflect.Map:
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		for iter := v.MapRange(); iter.Next(); {
+			out.SetMapIndex(iter.Key(), copyJSONValue(iter.Value()))
+		}
+		return out
+	case reflect.Slice:
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		copyJSONElements(out, v)
+		return out
+	case reflect.Array:
+		out := reflect.New(v.Type()).Elem()
+		copyJSONElements(out, v)
+		return out
+	case reflect.Struct:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(v)
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() {
+				out.Field(i).Set(copyJSONValue(v.Field(i)))
+			}
+		}
+		return out
 	default:
 		return v
+	}
+}
+
+func copyJSONElements(out, in reflect.Value) {
+	for i := range in.Len() {
+		out.Index(i).Set(copyJSONValue(in.Index(i)))
 	}
 }

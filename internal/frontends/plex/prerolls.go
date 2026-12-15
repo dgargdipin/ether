@@ -63,22 +63,10 @@ func (s *Server) prerollExtra(ctx context.Context, key frontend.RatingKey) (fron
 		return frontend.ExtraClip{}, frontend.PrerollClip{}, false
 	}
 	return frontend.ExtraClip{
-		Key: clip.Key, Title: clip.Name, Subtype: "trailer", ExtraType: 1,
+		Key: clip.PlaybackKey(), Title: clip.Name, Subtype: "trailer", ExtraType: 1,
 		Duration: clip.Duration, Size: clip.Height, Source: prerollSource,
 		Official: true, PublishedAt: clip.UpdatedAt,
 	}, clip, true
-}
-
-// prerollInfo is the converted clip's media info (H.264 High, AAC stereo,
-// faststart MP4).
-func prerollInfo(clip frontend.PrerollClip) frontend.MediaInfo {
-	return frontend.MediaInfo{
-		Container: "mp4", Duration: clip.Duration, Size: clip.Size, BitrateKbps: clip.BitrateKbps,
-		Streams: []frontend.StreamInfo{
-			{Index: 0, Type: "video", Codec: "h264", Profile: "high", Width: clip.Width, Height: clip.Height, PixelFormat: "yuv420p", Default: true},
-			{Index: 1, Type: "audio", Codec: "aac", Profile: "lc", Channels: 2, SampleRate: 48000, Default: true},
-		},
-	}
 }
 
 func prerollStamp(clip frontend.PrerollClip) string {
@@ -104,7 +92,9 @@ func (s *Server) prerollMetadata(e frontend.ExtraClip, clip frontend.PrerollClip
 	}
 	if withMedia {
 		syn := &frontend.Title{Key: e.Key, Type: frontend.TypeMovie, Title: e.Title, Runtime: e.Duration}
-		md.Media = []model.Media{buildMedia(syn, prerollInfo(clip), 1)}
+		info := frontend.PrerollMediaInfo(clip)
+		file := displayPartFile(syn, "", frontend.ReleaseVariant{Info: info})
+		md.Media = []model.Media{buildFileMedia(syn, info, 1, file)}
 	}
 	return md
 }
@@ -151,9 +141,7 @@ func (s *Server) prerollPart(w http.ResponseWriter, r *http.Request, key fronten
 		return
 	}
 	s.prewarmFeature(ctx, pr, s.featureForExtra(pr, e), s.clientCaps(pr))
-	if r.Method != http.MethodHead {
-		s.prerollStarted(ctx, pr, e)
-	}
+	w = rangefile.OnMediaBytes(w, r, func() { s.prerollStarted(ctx, pr, e) })
 	w.Header().Set("Content-Type", "video/mp4")
 	rangefile.Serve(w, r, "", filepath.Base(clip.Path), st.Size(), st.ModTime(), f)
 }
@@ -164,13 +152,25 @@ func (s *Server) prerollStarted(ctx context.Context, pr *Request, e frontend.Ext
 		return
 	}
 	play := frontend.PrerollPlay{Viewer: pr.User, Key: e.Key, Client: pr.Product}
-	if feature := s.featureForExtra(pr, e); feature != 0 {
+	if feature := s.featureForExtra(pr, e); feature != 0 && e.Key.PrerollAttemptID() == 0 {
 		play.Feature = feature
-		if t, err := s.metadataTitle(ctx, pr, feature); err == nil && t != nil {
+		if t, err := s.metadataTitle(ctx, pr, feature); feature != 0 && err == nil && t != nil {
 			play.FeatureTitle = prerollFeatureTitle(t)
 		}
 	}
 	s.prerollsRecordPlay(context.WithoutCancel(ctx), play)
+}
+
+// prerollEncodedBytes records a selected pre-roll when the encoder
+// delivers media. Manifests and init segments never pass through here.
+func (s *Server) prerollEncodedBytes(w http.ResponseWriter, r *http.Request, key frontend.RatingKey) http.ResponseWriter {
+	if key.PrerollAttemptID() == 0 {
+		return w
+	}
+	ctx := r.Context()
+	return rangefile.OnMediaBytes(w, r, func() {
+		s.prerollStarted(ctx, FromContext(ctx), frontend.ExtraClip{Key: key, Source: prerollSource})
+	})
 }
 
 func prerollFeatureTitle(t *frontend.Title) string {
@@ -245,5 +245,5 @@ func (s *Server) prerollKey(ctx context.Context, pr *Request, feature frontend.R
 	if !ok {
 		return 0, ""
 	}
-	return clip.Key, clip.Order
+	return clip.PlaybackKey(), clip.Order
 }

@@ -6,7 +6,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
 func (a *App) buildAvailability() error {
@@ -22,36 +21,15 @@ func (a *App) buildAvailability() error {
 			}
 		}
 	}
+	if a.resolver != nil {
+		a.catalog.SetPlaybackPins(a.resolver.HasPlaybackPin)
+	}
 	s, err := availability.New(availability.Deps{Clustered: a.clustered(), DB: a.db, Config: a.cfg.Read, ConfigGeneration: a.cfg.Generation, Feeds: a.indexers, Catalog: a.catalog, Validator: a.resolver,
-		CacheCheck: a.debrid.CheckCached, PackFiles: a.debrid.CachedPackMatcher, Search: func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+		CacheCheck: a.debrid.CheckCached, CachedRelease: a.debrid.KnownCachedRelease, PackFiles: a.debrid.CachedPackMatcher, Search: func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 			if a.indexers == nil {
 				return nil, nil
 			}
-			return a.indexers.Search(ctx, req)
-		}, Watchlist: func(ctx context.Context) (map[core.RatingKey]bool, error) {
-			out := map[core.RatingKey]bool{}
-			keys, err := watchlist.ListedTitleKeys(ctx, a.db)
-			if err != nil {
-				return nil, err
-			}
-			if a.state != nil {
-				recent, err := a.state.RecentlyViewedKeys(ctx, time.Now().Add(-30*24*time.Hour), 200)
-				if err != nil {
-					return nil, err
-				}
-				keys = append(keys, recent...)
-			}
-			parents, err := a.catalog.ChildAncestry(ctx, keys)
-			if err != nil {
-				return nil, err
-			}
-			for _, key := range keys {
-				out[key] = true
-				if show := parents[key].ShowKey; show != 0 {
-					out[show] = true
-				}
-			}
-			return out, nil
+			return a.indexers.Search(core.WithCachedIndexerSearch(ctx), req)
 		}, Active: func() bool { return len(a.playback.Sessions()) > 0 },
 		Seal: func(raw string) (string, error) { return a.cfg.Seal("availability-release", []byte(raw)) },
 		Open: func(raw string) (string, error) {
@@ -86,9 +64,19 @@ func (a *App) discoveredReleases(ctx context.Context, t *core.Title) []core.Rele
 	}
 	return a.availability.Candidates(ctx, t)
 }
-func (a *App) observeRelease(ctx context.Context, t *core.Title, r core.Release) {
+func (a *App) beginReleaseObservation(ctx context.Context, t *core.Title, r core.Release) func(context.Context, core.Release) error {
+	if a.availability == nil {
+		return nil
+	}
+	return a.availability.BeginObservation(ctx, t, r)
+}
+
+func (a *App) invalidatePinVisibility() {
+	if a.catalog != nil {
+		a.catalog.InvalidatePlaybackPinVisibility()
+	}
 	if a.availability != nil {
-		a.availability.Observe(ctx, t, r)
+		a.availability.InvalidateTitleMatches()
 	}
 }
 
@@ -98,10 +86,11 @@ func (a *App) invalidateRelease(ctx context.Context, id string) {
 	}
 }
 
-func (a *App) observeSearch(ctx context.Context, t *core.Title, rs []core.Release) {
+func (a *App) observeSearch(ctx context.Context, t *core.Title, rs []core.Release) error {
 	if a.availability != nil {
-		a.availability.RecordSearch(ctx, t, rs)
+		return a.availability.RecordSearch(ctx, t, rs)
 	}
+	return nil
 }
 
 func (a *App) revealTitleSeason(key core.RatingKey) {

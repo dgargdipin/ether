@@ -27,7 +27,7 @@ import { profileUses, tidyLimits, withProfileRenamed, type RuleRef } from "../..
 import { releaseConsole, type QualitySyncReport } from "../../lib/releases";
 import type { CustomFormatDefinition, QualityProfile } from "../../lib/types";
 import { parseDuration } from "../settings/duration";
-import { LocalFilesFirstSection, SourceOrderSection } from "../sources/EqualQuality";
+import { SourceOrderSection } from "../sources/EqualQuality";
 import { ConfigSection } from "../../components/ConfigSection";
 import { PLAY_VERSIONS } from "../settings/schema";
 import {
@@ -194,7 +194,6 @@ function SyncSection({ quality, onSaved }: { quality: Quality; onSaved: () => Pr
   return (
     <Section
       title={title}
-      description={t("Only profiles imported from TRaSH Guides or Profilarr are updated.")}
       actions={
         <Switch
           aria-label={title}
@@ -284,7 +283,6 @@ export function QualityTab() {
       />
       <SyncSection quality={quality} onSaved={refresh} />
       <SourceOrderSection />
-      <LocalFilesFirstSection />
       <ConfigSection
         configKey="resolver"
         endpoint="resolver"
@@ -490,9 +488,7 @@ function ProfileList({
     <>
       <Section
         title={t("Profiles")}
-        description={t(
-          "A profile says which releases to prefer: resolution, HDR, release type and language. Rules decide who gets which profile.",
-        )}
+
         actions={
           <Button size="sm" onClick={() => setImporting(true)}>
             <Plus size={14} /> {t("Add profile")}
@@ -501,11 +497,7 @@ function ProfileList({
         bodyClassName=""
       >
         {profiles.length === 0 ? (
-          <EmptyState
-            icon={<SlidersHorizontal />}
-            title={t("No profiles")}
-            description={t("Add a profile so Ether knows which releases to prefer.")}
-          />
+          <EmptyState icon={<SlidersHorizontal />} title={t("No profiles")} />
         ) : (
           <ul className="divide-y divide-border">
             {profiles.map((p, i) => {
@@ -557,7 +549,7 @@ function ProfileList({
         open={editing !== null}
         onClose={() => !saving && setEditing(null)}
         title={isNew ? t("New profile") : draft?.name || t("Profile")}
-        description={t("How releases are filtered and ranked for plays that use this profile.")}
+
         subtabs={
           draft ? (
             <div className="[&>div]:mb-0">
@@ -633,6 +625,7 @@ function ProfileList({
                 />
                 {draft.import ? (
                   <SettingsRow
+                    setting="profile-imported-from"
                     title={t("Imported from")}
                     control={<Badge variant="outline">{importSource(draft)}</Badge>}
                   />
@@ -683,6 +676,38 @@ function ProfileList({
               <QualityOrderSection draft={draft} patch={patch} />
 
               <LanguageSection draft={draft} patch={patch} />
+
+              <SettingsSection title={t("3D video")}>
+                <SettingsRow
+                  setting="profile-3d-mode"
+                  title={t("Choose which versions play automatically")}
+                  description={t(
+                    "Meta Quest headsets prefer 3D automatically unless turned off here.",
+                  )}
+                >
+                  <div className="w-64 max-w-full">
+                    <SearchSelect
+                      {...searchSelectLabels()}
+                      ariaLabel={t("3D video")}
+                      value={draft.threeDMode ?? "auto"}
+                      onChange={(value) =>
+                        patch({
+                          threeDMode:
+                            value === "off" || value === "prefer" || value === "require"
+                              ? value
+                              : undefined,
+                        })
+                      }
+                      options={[
+                        { value: "auto", label: t("Prefer 3D on Meta Quest") },
+                        { value: "off", label: t("Play 3D only when picked") },
+                        { value: "prefer", label: t("Prefer 3D, otherwise play 2D") },
+                        { value: "require", label: t("Only play 3D") },
+                      ]}
+                    />
+                  </div>
+                </SettingsRow>
+              </SettingsSection>
             </>
           ) : drawerTab === "limits" ? (
             <SettingsSection
@@ -692,6 +717,7 @@ function ProfileList({
               )}
             >
               <SettingsRow
+                setting="profile-resolution"
                 title={t("Resolution")}
                 description={
                   errors.minHeight || errors.maxHeight ? (

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,8 +22,7 @@ const (
 	// segments, transport errors at the tap) at which a source's next relay
 	// starts re-encoded: copy hands damage straight to the player.
 	historyDamagePerHour = 1.0
-	// historyKeyframeGap is the longest keyframe gap at which copy cannot
-	// cut segments inside the tune budget.
+	// historyKeyframeGap marks long GOPs in source reports.
 	historyKeyframeGap = 4 * time.Second
 
 	// A session escalates to Steady after this many slate episodes or
@@ -51,22 +51,72 @@ func (s *Service) historyStart(channelID string, src StreamSource) string {
 
 // historyDecision turns a copy decision into a re-encode when the source's
 // history says copy would fail; evidence is "" when it stays as it was.
-func (s *Service) historyDecision(ss *session, info core.MediaInfo, dec core.Decision) (core.Decision, string) {
-	if !dec.VideoCopy || !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) {
+func (s *Service) historyDecision(ss *session, info core.MediaInfo, dec core.Decision, cut time.Duration) (core.Decision, string) {
+	if ss.copyFirst || !dec.VideoCopy || !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) {
 		return dec, ""
 	}
 	ev := s.historyStart(ss.info.Channel.ID, ss.inputSource)
+	if ev == "keyframe" && keyframeRelayOpening(info) {
+		// A measured gap within the copy budget can use a larger fixed target.
+		// Old history sometimes measured elapsed wall time between muxer cuts.
+		gop := s.relayCopyGOP(ss, info)
+		if gop > 0 && gop+cut <= relayCopyTargetLimit {
+			ev = ""
+		}
+	}
 	if ev == "" {
 		return dec, ""
 	}
-	next := s.transcoder().Decide(info, relayCaps(ss.caps), core.DecideOptions{DirectStream: false, AudioStream: -1, SubtitleStream: -1})
+	tc := s.transcoder()
+	caps := relayCaps(ss.caps)
+	opts := core.DecideOptions{AudioStream: -1, SubtitleStream: -1}
+	next := tc.Decide(info, caps, opts)
+	if ss.caps.Protocol == "vela" && next.EncodesVideo(info) && next.VideoCodec == "hevc" &&
+		transcode.OutputDynamicRange(info, next) == "sdr" && caps.SupportsVideo("h264") &&
+		(len(caps.TranscodeVideoCodecs) == 0 || slices.Contains(caps.TranscodeVideoCodecs, "h264")) {
+		// A history-driven encode already has to decode a problematic
+		// stream. Use AVC for SDR when available so a software fallback
+		// does not also have to encode HEVC at live speed.
+		caps.TranscodeVideoCodecs = []string{"h264"}
+		alternate := tc.Decide(info, caps, opts)
+		if alternate.EncodesVideo(info) && alternate.VideoCodec == "h264" {
+			next = alternate
+		}
+	}
 	if next.VideoCopy {
 		return dec, ""
 	}
-	if next.Container != transcode.ContainerFMP4 && next.Container != transcode.ContainerMPEGTS {
-		next.Container = dec.Container
-	}
+	next.Container = dec.Container
 	return next, ev
+}
+
+// relayCopyGOP uses the current tap's cadence, falling back to a matching
+// probe until the tap has seen enough keyframes to measure it.
+func (s *Service) relayCopyGOP(ss *session, info core.MediaInfo) time.Duration {
+	if gop := s.tuneSourceGOP(ss); gop > 0 {
+		return gop
+	}
+	if facts := s.lastTuneFacts(ss); facts != nil && sameTuneStreams(&facts.Info, &info) {
+		return facts.GOP
+	}
+	return 0
+}
+
+const relayCopyTargetLimit = 12 * time.Second
+
+func (s *Service) relayCopyTarget(ss *session, info core.MediaInfo, cut time.Duration) time.Duration {
+	target := cut
+	if gop := s.relayCopyGOP(ss, info); gop > cut {
+		// The muxer waits until the first keyframe after its requested cut.
+		target = max(target, min(gop+cut, relayCopyTargetLimit))
+	}
+	v := info.Video()
+	if v != nil && v.Codec == "hevc" && (v.Height >= 2160 || v.Width >= 3840) {
+		// A short UHD probe can see only a regular part of a variable GOP
+		// sequence. Leave room for irregular cuts such as 8.008 or 10.01 s.
+		target = max(target, 11*time.Second)
+	}
+	return ((target + time.Second - 1) / time.Second) * time.Second
 }
 
 // LearnedSourceHealth is the owner-facing summary of a source's history: the

@@ -14,7 +14,14 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+type verifiedRefreshIdentity struct{ plexAuthTestIdentity }
+
+func (verifiedRefreshIdentity) VerifyRefreshDevice(_ context.Context, token string, d frontend.Device) (bool, error) {
+	return token == "er1_old" && d.ID == "tv-1", nil
+}
 
 // A refresh whose caller gave up mid-flight must leave its key replayable or
 // re-executable. Vela derives the key from the refresh token, so a key stuck
@@ -49,7 +56,7 @@ func TestAbandonedRefreshSameKeyNeverStuck(t *testing.T) {
 		}
 		return fmt.Sprintf("eg1_rotated_%d", n), fmt.Sprintf("er1_rotated_%d", n), nil
 	}
-	inst, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(t.Context(), frontend.Host{Identity: id, Experience: frontendtest.Experience{}, Sessions: frontendtest.Sessions{}})
+	inst, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(t.Context(), frontend.Host{Identity: verifiedRefreshIdentity{id}, Experience: frontendtest.Experience{}, Sessions: frontendtest.Sessions{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,5 +111,51 @@ func TestAbandonedRefreshSameKeyNeverStuck(t *testing.T) {
 	}
 	if after := post(t.Context()); after.Code != http.StatusOK || refreshToken(after) != "er1_rotated_2" {
 		t.Fatalf("lapsed claim: %d %s", after.Code, after.Body.String())
+	}
+}
+
+func TestPublicRequestsAndRefusalsLeaveNoMutationReceipts(t *testing.T) {
+	db := store.OpenTest(t)
+	i := &instance{
+		ctx: t.Context(), db: db, mux: http.NewServeMux(),
+		host: frontend.Host{Identity: identityFake{}}, replays: make(map[string]*replay),
+	}
+	var err error
+	i.seal, err = encryption(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Supplying a successful response also checks that the public routing
+	// decision is independent of the handler's status.
+	i.route("POST", "/auth/device", func(w http.ResponseWriter, _ *http.Request) {
+		send(w, http.StatusOK, object{"code": "example"})
+	})
+	i.route("POST", "/negotiate", i.negotiate)
+	i.route("POST", "/action", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	for _, tc := range []struct {
+		path   string
+		body   string
+		status int
+	}{
+		{"/negotiate", `{"idempotencyKey":"negotiation","client":{"protocolVersions":[0],"device":{"id":"device","appVersion":"0.2.0"}}}`, http.StatusOK},
+		{"/auth/device", `{"idempotencyKey":"pairing","device":{"id":"device"}}`, http.StatusOK},
+		{"/action", `{"idempotencyKey":"action"}`, http.StatusBadRequest},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/vela/v0"+tc.path, strings.NewReader(tc.body))
+		if tc.path == "/action" {
+			r.Header.Set("Authorization", "Bearer test")
+			r.Header.Set("X-Vela-Device-Id", "device")
+		}
+		w := httptest.NewRecorder()
+		i.serve(w, r)
+		if w.Code != tc.status {
+			t.Fatalf("%s: got %d, want %d (%s)", tc.path, w.Code, tc.status, w.Body)
+		}
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM vela_replays`).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s: got %d replay rows, err=%v", tc.path, count, err)
+		}
 	}
 }

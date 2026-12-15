@@ -5307,7 +5307,7 @@
         "match": "all",
         "rules": [
           {
-            "field": "addedAt",
+            "field": "displayAddedAt",
             "op": "within",
             "value": "14d"
           }

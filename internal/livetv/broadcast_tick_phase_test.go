@@ -153,3 +153,20 @@ func TestBroadcastLateRenditionKeepsPCMTickPhase(t *testing.T) {
 func frameDurationOf(f transcode.RawFormat) time.Duration {
 	return time.Second * time.Duration(f.FPSDen) / time.Duration(f.FPSNum)
 }
+
+func TestBroadcastClockAfterTwoDays(t *testing.T) {
+	format := transcode.RawFormat{FPSNum: 60000, FPSDen: 1001}
+	const tick = 60000 * 173
+	const elapsed = 173 * 1001 * time.Second
+	b := &broadcast{tick: tick, segment: 1001 * time.Second, format: format}
+	if got := format.FrameTime(tick); got != elapsed {
+		t.Fatalf("elapsed media time = %v, want %v", got, elapsed)
+	}
+	if !b.atSegmentBoundary() {
+		t.Fatal("expected an exact segment boundary")
+	}
+	b.tick++
+	if b.atSegmentBoundary() {
+		t.Fatal("next frame is not a segment boundary")
+	}
+}

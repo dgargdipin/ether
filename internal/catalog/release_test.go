@@ -118,7 +118,7 @@ func TestMovieTheatricalDateAndRemoteLists(t *testing.T) {
 	check("cached list", items, err)
 	items, err = c.Search(ctx, "Film", []core.MediaType{core.TypeMovie}, 20)
 	check("search", items, err)
-	items, err = c.Similar(ctx, core.MovieKey(1), 20)
+	items, err = c.BuildSimilar(ctx, core.MovieKey(1), 20)
 	check("similar", items, err)
 	_, items, err = c.Collection(ctx, 1)
 	check("franchise", items, err)

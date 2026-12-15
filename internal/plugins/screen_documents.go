@@ -21,13 +21,17 @@ type ScreenDocuments struct {
 // package files. It is the install-time check and the serving source, so a
 // document that installs is exactly the document clients get.
 func CompileScreenDocuments(man Manifest, files map[string][]byte, english func(key string) (string, bool)) (ScreenDocuments, error) {
+	return compileScreenDocumentsFrom(man, packageFiles(files), english)
+}
+
+func compileScreenDocumentsFrom(man Manifest, read packageFileReader, english func(key string) (string, bool)) (ScreenDocuments, error) {
 	out := ScreenDocuments{Screens: map[string]map[string][]*screendoc.Compiled{}, Surfaces: map[string][]*screendoc.Compiled{}}
 	if man.Ether == nil || !ScreensUseDocuments(man) {
 		return out, nil
 	}
 	c := man.Ether.Contributes
 	opts := screendoc.Options{
-		Asset: func(p string) bool { _, ok := files[p]; return ok },
+		Asset: func(p string) bool { _, ok := read(p); return ok },
 		Text:  english,
 	}
 	for _, f := range c.LiveFeeds {
@@ -41,7 +45,7 @@ func CompileScreenDocuments(man Manifest, files map[string][]byte, english func(
 		var docs []*screendoc.Compiled
 		renderers := map[int]bool{}
 		for _, path := range paths {
-			raw, ok := files[path]
+			raw, ok := read(path)
 			if !ok {
 				fields = append(fields, FieldError{field, fmt.Sprintf("the document %s is missing from the package", path)})
 				continue

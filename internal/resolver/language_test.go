@@ -258,8 +258,8 @@ func TestViewerSubtitlesScoringAndRemoval(t *testing.T) {
 	audioTranscode := rel("audio-transcode-subs", "The.Signal.1999.1080p.WEB-DL.H264.DDP5.1-BBB", 4000)
 	audioTranscode.IndexerSubtitles = []string{"arabic"}
 	audioDirect := rel("audio-direct", "The.Signal.1999.1080p.WEB-DL.H264.AAC-AAA", 4000)
-	// With direct-play weighting off, the existing subtitle preference can
-	// still choose a source whose audio needs conversion.
+	// The separate device ordering is off. The profile's 25-point audio
+	// score difference still outweighs the 15-point subtitle bonus.
 	cfg.Resolver.PreferDirectVersions = "off"
 	s3 := New(&fakeIndexer{releases: []core.Release{audioDirect, audioTranscode}}, nil, nil, cfg, Options{})
 	defer s3.Close()
@@ -267,8 +267,8 @@ func TestViewerSubtitlesScoringAndRemoval(t *testing.T) {
 		Title: matrixTitle(), User: viewer,
 		Client: core.ClientCaps{VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
 	})
-	if err != nil || res.Release.ID != audioTranscode.ID {
-		t.Fatalf("same-quality source with subtitles and audio conversion: got (%+v, %v), want %s", res, err, audioTranscode.ID)
+	if err != nil || res.Release.ID != audioDirect.ID {
+		t.Fatalf("same-quality source with the higher profile score: got (%+v, %v), want %s", res, err, audioDirect.ID)
 	}
 }
 
@@ -935,6 +935,69 @@ func TestProfileAudioLanguagePreferredVsRequired(t *testing.T) {
 				if !found {
 					t.Errorf("%s: CustomFormats = %+v, want %s containing %q", id, ct.CustomFormats, core.FormatViewerLanguage, wantSub)
 				}
+			}
+		})
+	}
+}
+
+func TestAutoRemuxScoreOutranksViewerSubtitles(t *testing.T) {
+	title := &core.Title{Key: core.MovieKey(284052), Type: core.TypeMovie,
+		Title: "Doctor Strange", Year: 2016, Language: "en", Runtime: 115 * time.Minute}
+	web := rel("dudu", "Doctor.Strange.2016.2160p.WEB-DL.DDP5.1.HEVC-DUDU", 22426)
+	remux := rel("framestor", "Doctor.Strange.2016.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.HYBRID.REMUX-FraMeSToR", 50586)
+	otherRemux := rel("trinity", "Doctor Strange 2016 Hybrid 2160p UHD BluRay REMUX DV HDR HEVC TrueHD 7.1 Atmos-TRiNiTY", 58061)
+	web.IndexerSubtitles, otherRemux.IndexerSubtitles = []string{"en"}, []string{"en"}
+	cfg := testCfg()
+	cfg.Catalog.Language = "en-US"
+	cfg.Quality.Default = "4K"
+	for i := range cfg.Quality.Profiles {
+		p := &cfg.Quality.Profiles[i]
+		if p.Name != "4K" {
+			continue
+		}
+		p.QualityOrder = []core.QualityItem{{Qualities: []string{"remux-2160", "webdl-2160"}}}
+		p.ReleaseRules = []core.ReleaseRule{{ID: "framestor", Name: "FraMeSToR", Action: "prefer",
+			Conditions: []core.ReleaseCondition{{Field: "name", Operator: "contains", Value: "FraMeSToR"}}}}
+		p.CustomFormatScores = map[string]int{
+			core.SourceFormat(core.SourceRemux): 985600,
+			core.SourceFormat(core.SourceWEBDL): 940600,
+			core.RuleFormatPrefix + "framestor": 80,
+			core.FormatViewerSubtitles:          15,
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		languages []string
+		bonus     float64
+	}{
+		{name: "no viewer subtitle preference"},
+		{name: "viewer prefers English subtitles", languages: []string{"en"}, bonus: 15},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := &fakeIndexer{releases: []core.Release{web, otherRemux, remux}}
+			s := New(idx, fakeHealth{}, nil, cfg, Options{})
+			defer s.Close()
+			res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, User: &core.User{ID: 7, SubtitleLanguages: tc.languages}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Release.ID != remux.ID || res.Release.Score != 985680 {
+				t.Errorf("Auto chose %s (%.0f), want %s (985680)", res.Release.ID, res.Release.Score, remux.ID)
+			}
+			wantScores := map[string]float64{web.ID: 940600 + tc.bonus, otherRemux.ID: 985600 + tc.bonus, remux.ID: 985680}
+			for _, c := range s.Traces()[0].Candidates {
+				if want, ok := wantScores[c.ReleaseID]; ok {
+					if c.Score != want || c.Rejected {
+						t.Errorf("%s score = %.0f, rejected = %t, want %.0f and eligible", c.ReleaseID, c.Score, c.Rejected, want)
+					}
+					if strings.Contains(c.CompatibilityReason, "ranked ahead of higher-scored release: preferred subtitle language") {
+						t.Errorf("%s had a subtitle ranking verdict: %s", c.ReleaseID, c.CompatibilityReason)
+					}
+					delete(wantScores, c.ReleaseID)
+				}
+			}
+			if len(wantScores) != 0 {
+				t.Errorf("missing releases from History: %v", wantScores)
 			}
 		})
 	}

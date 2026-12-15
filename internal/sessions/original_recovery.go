@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/trackmatch"
 )
 
 func (b *Broker) recoverOriginal(ctx context.Context, observed *brokerSession, viewer *core.Viewer, explicit bool) {
@@ -149,40 +150,8 @@ func matchRecoveryTrack(old, next core.MediaInfo, kind string, index int) (int, 
 	if want == nil {
 		return -1, 1
 	}
-	best, bestScore := -1, -1
-	var fit float64
-	role := func(value *bool) bool { return value != nil && *value }
-	for _, track := range next.Streams {
-		if track.Type != kind {
-			continue
-		}
-		sameLanguage := frontend.LanguageMatchTier(track.Language, want.Language) > 0 ||
-			(track.Language == "" && want.Language == "")
-		sameRole := track.Forced == want.Forced && role(track.Commentary) == role(want.Commentary) &&
-			role(track.VisualImpaired) == role(want.VisualImpaired) && role(track.Dub) == role(want.Dub) &&
-			role(track.HearingImpaired) == role(want.HearingImpaired)
-		if kind == "subtitle" && !sameLanguage {
-			continue
-		}
-		score := 0
-		if sameLanguage {
-			score += 8
-		}
-		if sameRole {
-			score += 4
-		}
-		if track.Codec == want.Codec {
-			score += 2
-		}
-		if track.Default {
-			score++
-		}
-		if score > bestScore {
-			best, bestScore = track.Index, score
-			fit = float64(score&12) / 12
-		}
-	}
-	return best, fit
+	match := trackmatch.Best(next.Streams, *want, trackmatch.Options{Position: -1, AllowAudioFallback: true})
+	return match.Index, match.Quality
 }
 
 func (b *Broker) OriginalPlaybackState(ctx context.Context, a frontend.SessionAccess, id string) (frontend.OriginalPlaybackState, error) {
@@ -195,9 +164,9 @@ func (b *Broker) OriginalPlaybackState(ctx context.Context, a frontend.SessionAc
 		out.Media, out.URL, out.Revision = *s.public.Media, s.public.MediaPath, s.sourceETag
 		out.ReleaseID, out.Decision, out.Position = s.exactRelease, s.decision, s.originalResumeAt
 		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
-			out.Origin = ps.Origin
 			if ps.Resolution != nil && ps.Resolution.Release.ID == out.ReleaseID {
-				out.ReleaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
+				out.ReleaseName = frontend.PlayingReleaseName(ps)
+				out.Origin = frontend.PlayingSourceOrigin(ps)
 			}
 		}
 	}

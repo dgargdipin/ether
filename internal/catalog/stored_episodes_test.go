@@ -182,7 +182,7 @@ func TestCountStoredEpisodesServesStaleLargeTotal(t *testing.T) {
 	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable,adult) VALUES(?,'show','s','s',?,1,0)`, int64(core.ShowKey(1)), past); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.db.ExecContext(ctx, `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n< ?) INSERT INTO catalog_titles(key,type,show_key,season,episode,title,sort_title,released_ts,adult) SELECT ?+n,'episode',?,1,n,'e','e',?,0 FROM seq`, total, int64(core.EpisodeKey(1, 1, 0)), int64(core.ShowKey(1)), past); err != nil {
+	if _, err := c.db.ExecContext(ctx, `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n< ?) INSERT INTO catalog_titles(key,type,show_key,season,episode,title,sort_title,released_ts,adult) SELECT CAST(? AS BIGINT)+n,'episode',?,1,n,'e','e',?,0 FROM seq`, total, int64(core.EpisodeKey(1, 1, 0)), int64(core.ShowKey(1)), past); err != nil {
 		t.Fatal(err)
 	}
 	n, err := c.CountStoredEpisodes(ctx, core.Filter{})
@@ -212,7 +212,7 @@ func TestCollectionBrowseSortAddedAndScopedEpisodes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec(`CREATE TABLE IF NOT EXISTS collections_members (spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key INTEGER NOT NULL, shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (spec_id, pos))`)
+	exec(`CREATE TABLE IF NOT EXISTS collections_members (spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key BIGINT NOT NULL, shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (spec_id, pos))`)
 	exec(`CREATE INDEX IF NOT EXISTS collections_members_profile_lookup ON collections_members(spec_id, key, shared)`)
 
 	// Older-premiering show in the collection has the newest aired episode;
@@ -323,41 +323,40 @@ func TestCollectionBrowseSortAddedAndScopedEpisodes(t *testing.T) {
 
 	// Query plans for collection shows and episodes must drive from
 	// collections_members rather than scanning the full catalogue.
-	showWhere, showArgs, err := c.browseWhere(core.Filter{Type: core.TypeShow, KnownAddedDate: true, CollectionMembers: 7})
+	showFrom, showFilter, showFromArgs := c.collectionBrowseScope(core.Filter{Type: core.TypeShow, KnownAddedDate: true, CollectionMembers: 7})
+	showWhere, showArgs, err := c.browseWhere(showFilter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	epWhere, epArgs, err := c.storedEpisodesWhere(core.Filter{Type: core.TypeEpisode, KnownAddedDate: true, CollectionMembers: 7})
+	epFrom, epFilter, epFromArgs := c.storedEpisodePageScope(core.Filter{Type: core.TypeEpisode, KnownAddedDate: true, CollectionMembers: 7})
+	epWhere, epArgs, err := c.storedEpisodesWhere(epFilter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	epCrossArgs := append([]any{showKeyStart, showKeyEnd, episodeKeyStart, episodeKeyEnd}, epArgs...)
 	for _, tc := range []struct {
 		name string
 		sql  string
 		args []any
 	}{
-		{"collection shows", `SELECT t.key FROM catalog_titles t WHERE ` + showWhere + ` ORDER BY t.show_added_ts DESC, t.key ASC LIMIT 10`, showArgs},
-		{"collection episodes", `SELECT e.key FROM catalog_titles t CROSS JOIN catalog_titles e WHERE t.key>? AND t.key<? AND e.show_key=t.key AND e.key>? AND e.key<? AND ` + epWhere + ` ORDER BY e.released_ts DESC, e.key ASC LIMIT 10`, epCrossArgs},
+		{"collection shows", `SELECT t.key FROM ` + showFrom + ` WHERE ` + showWhere + ` ORDER BY t.show_added_ts DESC, t.key ASC LIMIT 10`, append(showFromArgs, showArgs...)},
+		{"collection episodes", `SELECT e.key` + epFrom + epWhere + ` ORDER BY e.released_ts DESC, e.key ASC LIMIT 10`, append(epFromArgs, epArgs...)},
 	} {
-		rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+tc.sql, tc.args...)
-		if err != nil {
-			t.Fatalf("%s explain: %v", tc.name, err)
-		}
-		var plan strings.Builder
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				t.Fatal(err)
+		plan := explainPlanLines(t, ctx, c, tc.sql, tc.args...)
+		keyedProbe := strings.Contains(plan, "LIST SUBQUERY") &&
+			(strings.Contains(plan, "SEARCH t USING INTEGER PRIMARY KEY") || strings.Contains(plan, "key=?"))
+		if store.DialectOf(c.db) == store.Postgres {
+			keyedProbe = false
+			episodeProbe := tc.name != "collection episodes"
+			for _, line := range strings.Split(plan, "\n") {
+				if strings.Contains(line, "Index Cond:") {
+					keyedProbe = keyedProbe || strings.Contains(line, "key = collections_members.key") || strings.Contains(line, "key = cm.key")
+					episodeProbe = episodeProbe || strings.Contains(line, "show_key = t.key")
+				}
 			}
-			plan.WriteString(detail)
-			plan.WriteByte('\n')
+			keyedProbe = keyedProbe && episodeProbe && !strings.Contains(plan, "Seq Scan on catalog_titles")
 		}
-		rows.Close()
-		text := plan.String()
-		if !strings.Contains(text, "collections_members") || !strings.Contains(text, "LIST SUBQUERY") || (!strings.Contains(text, "SEARCH t USING INTEGER PRIMARY KEY") && !strings.Contains(text, "key=?")) {
-			t.Fatalf("%s plan must drive from collections_members into keyed catalog_titles lookup:\n%s", tc.name, text)
+		if !strings.Contains(plan, "collections_members") || !keyedProbe {
+			t.Fatalf("%s plan must drive from collections_members into keyed catalog_titles lookup:\n%s", tc.name, plan)
 		}
 	}
 }
@@ -376,8 +375,8 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 	t2 := time.Date(2025, 2, 10, 0, 0, 0, 0, time.UTC)
 
 	for _, stmt := range []string{
-		`CREATE TABLE IF NOT EXISTS libraries_catalogue_members (source_id TEXT NOT NULL, key INTEGER NOT NULL, PRIMARY KEY (source_id, key))`,
-		`CREATE TABLE IF NOT EXISTS collections_members (spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key INTEGER NOT NULL, shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (spec_id, pos))`,
+		`CREATE TABLE IF NOT EXISTS libraries_catalogue_members (source_id TEXT NOT NULL, key BIGINT NOT NULL, PRIMARY KEY (source_id, key))`,
+		`CREATE TABLE IF NOT EXISTS collections_members (spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key BIGINT NOT NULL, shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (spec_id, pos))`,
 		`CREATE TABLE IF NOT EXISTS favorites_items (viewer_id INTEGER NOT NULL, kind TEXT NOT NULL, subject_id TEXT NOT NULL, added_at INTEGER NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (viewer_id, kind, subject_id))`,
 	} {
 		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
@@ -553,7 +552,7 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 	loaded := false
 	c.SetCatalogueSourceLoader(func(ctx context.Context, sources []string) error {
 		loaded = true
-		_, err := c.db.ExecContext(ctx, `INSERT OR IGNORE INTO libraries_catalogue_members(source_id,key) VALUES ('custom-src',?)`, int64(core.ShowKey(20)))
+		_, err := c.db.ExecContext(ctx, `INSERT INTO libraries_catalogue_members(source_id,key) VALUES ('custom-src',?) ON CONFLICT DO NOTHING`, int64(core.ShowKey(20)))
 		return err
 	})
 	srcEp, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Type: core.TypeEpisode, CatalogueSources: []string{"custom-src"}}, Limit: 10})
@@ -643,7 +642,7 @@ func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
 				c.writeGen.Add(1)
 			case "page cache eviction":
 				c.cacheMu.Lock()
-				clear(c.browseCache)
+				c.browseCache.Clear()
 				c.cacheMu.Unlock()
 			case "different client":
 				ctx = core.WithBrowseScope(ctx, "other|/library/sections/2/allLeaves|")

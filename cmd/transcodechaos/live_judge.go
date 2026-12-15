@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +18,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/hlstest"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // The protocol judge reads the client playlist as an HLS player does and
@@ -43,6 +45,7 @@ type judgedSegment struct {
 	Seq       int64    `json:"seq"`
 	Path      string   `json:"path"`
 	Duration  float64  `json:"duration"`
+	Gap       bool     `json:"gap,omitempty"`
 	Disc      bool     `json:"discontinuity,omitempty"`
 	DiscNum   int64    `json:"discontinuityNumber"`
 	SeenAt    float64  `json:"seenAt"`
@@ -51,13 +54,13 @@ type judgedSegment struct {
 	Bytes     int      `json:"bytes"`
 	Probe     segProbe `json:"probe"`
 	// Content analysis of the published media, sampled at 10 Hz.
-	MediaS       float64 `json:"mediaSeconds"` // measured, vs the EXTINF Duration
-	ContentS     float64 `json:"contentSeconds"`
-	NonContentS  float64 `json:"nonContentSeconds"`
-	FrozenS      float64 `json:"frozenSeconds"`
-	SilenceS     float64 `json:"silenceSeconds"`
-	DecodeErrors int     `json:"decodeErrors"`
-	file         string
+	MediaS           float64 `json:"mediaSeconds"` // measured, vs the EXTINF Duration
+	ContentS         float64 `json:"contentSeconds"`
+	NonContentS      float64 `json:"nonContentSeconds"`
+	FrozenS          float64 `json:"frozenSeconds"`
+	SilenceS         float64 `json:"silenceSeconds"`
+	DecodeErrors     int     `json:"decodeErrors"`
+	mediaURL, mapURL string
 	// Lip-sync pulse samples (sync fixture rows only).
 	syncVideo, syncAudio []syncSample
 }
@@ -107,93 +110,22 @@ type protocolReport struct {
 	SegmentLog      []*judgedSegment `json:"segmentLog,omitempty"`
 }
 
-type playlistEntry struct {
-	seq      int64
-	uri      string
-	dur      float64
-	disc     bool
-	discNum  int64
-	hasMap   string
-	gapTag   bool
-	rawIndex int
-}
-
-type parsedPlaylist struct {
-	td      float64
-	msn     int64
-	dsn     int64
-	entries []playlistEntry
-	ended   bool
-	hasDSN  bool
-}
-
-func parseMediaPlaylist(body string) (parsedPlaylist, error) {
-	var p parsedPlaylist
-	if !strings.HasPrefix(strings.TrimSpace(body), "#EXTM3U") {
-		return p, fmt.Errorf("not a playlist")
-	}
-	var dur float64
-	disc, gap := false, false
-	mapURI := ""
-	seq := int64(-1)
-	discNum := int64(0)
-	for _, raw := range strings.Split(body, "\n") {
-		line := strings.TrimSpace(raw)
-		switch {
-		case strings.HasPrefix(line, "#EXT-X-TARGETDURATION:"):
-			p.td, _ = strconv.ParseFloat(strings.TrimPrefix(line, "#EXT-X-TARGETDURATION:"), 64)
-		case strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"):
-			p.msn, _ = strconv.ParseInt(strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"), 10, 64)
-		case strings.HasPrefix(line, "#EXT-X-DISCONTINUITY-SEQUENCE:"):
-			p.dsn, _ = strconv.ParseInt(strings.TrimPrefix(line, "#EXT-X-DISCONTINUITY-SEQUENCE:"), 10, 64)
-			p.hasDSN = true
-		case line == "#EXT-X-DISCONTINUITY":
-			disc = true
-		case line == "#EXT-X-GAP":
-			gap = true
-		case line == "#EXT-X-ENDLIST":
-			p.ended = true
-		case strings.HasPrefix(line, "#EXT-X-MAP:"):
-			if m := regexp.MustCompile(`URI="([^"]+)"`).FindStringSubmatch(line); m != nil {
-				mapURI = m[1]
-			}
-		case strings.HasPrefix(line, "#EXTINF:"):
-			v := strings.TrimPrefix(line, "#EXTINF:")
-			if i := strings.IndexByte(v, ','); i >= 0 {
-				v = v[:i]
-			}
-			dur, _ = strconv.ParseFloat(v, 64)
-		case line != "" && !strings.HasPrefix(line, "#"):
-			if seq < 0 {
-				seq = p.msn
-				discNum = p.dsn
-			}
-			if disc {
-				discNum++
-			}
-			p.entries = append(p.entries, playlistEntry{seq: seq, uri: line, dur: dur, disc: disc, discNum: discNum, hasMap: mapURI, gapTag: gap, rawIndex: len(p.entries)})
-			seq++
-			disc, gap = false, false
-		}
-	}
-	return p, nil
-}
-
 type protocolJudge struct {
-	ff, fp   string
-	playlist string
-	dir      string
-	started  time.Time
-	client   *http.Client
-	mu       sync.Mutex
-	report   protocolReport
-	known    map[int64]*judgedSegment
-	order    []*judgedSegment
-	lastMSN  int64
-	lastDSN  int64
-	queue    chan *judgedSegment
-	wg       sync.WaitGroup
-	polls    int
+	ff, fp    string
+	playlist  string
+	dir       string
+	started   time.Time
+	client    *http.Client
+	mu        sync.Mutex
+	report    protocolReport
+	known     map[int64]*judgedSegment
+	order     []*judgedSegment
+	nextFetch int
+	lastMSN   int
+	lastDSN   int
+	queue     chan *judgedSegment
+	wg        sync.WaitGroup
+	polls     int
 	// sync measures the fixture's lip-sync pulses in every segment.
 	sync bool
 	// handled reports Ether's own handling time for a tagged request.
@@ -227,7 +159,7 @@ func shortNetError(err error) string {
 		}
 	}
 	if len(s) > 60 {
-		s = s[:60]
+		s = textclip.Bytes(s, 60)
 	}
 	return s
 }
@@ -245,6 +177,9 @@ func (j *protocolJudge) Run(ctx context.Context) {
 		j.poll(ctx)
 		select {
 		case <-ctx.Done():
+			if j.nextFetch < len(j.order) {
+				j.report.SequenceErrors = append(j.report.SequenceErrors, "segment download queue could not keep up with the playlist")
+			}
 			close(j.queue)
 			j.wg.Wait()
 			return
@@ -289,7 +224,7 @@ func (j *protocolJudge) poll(ctx context.Context) {
 		j.httpError("playlist", resp.StatusCode, nil)
 		return
 	}
-	p, err := parseMediaPlaylist(string(body))
+	p, err := hlstest.ParsePlaylist(resp.Request.URL, body)
 	if err != nil {
 		j.httpError("playlist-parse", 0, err)
 		return
@@ -304,58 +239,59 @@ func (j *protocolJudge) poll(ctx context.Context) {
 		j.report.FirstPlaylistS = now
 		j.report.FirstPlaylistResponseS = math.Round(served*1000) / 1000
 	}
-	if p.td > 0 {
-		j.report.TargetDuration = p.td
+	if p.TargetDuration > 0 {
+		j.report.TargetDuration = p.TargetDuration
 	}
-	j.report.Ended = j.report.Ended || p.ended
-	j.report.MaxPlaylistEntries = max(j.report.MaxPlaylistEntries, len(p.entries))
-	if j.lastMSN >= 0 && p.msn < j.lastMSN {
-		j.report.SequenceErrors = append(j.report.SequenceErrors, fmt.Sprintf("%.1fs media sequence went back %d -> %d", now, j.lastMSN, p.msn))
+	j.report.Ended = j.report.Ended || p.Ended
+	j.report.MaxPlaylistEntries = max(j.report.MaxPlaylistEntries, len(p.Segments))
+	if j.lastMSN >= 0 && p.MediaSequence < j.lastMSN {
+		j.report.SequenceErrors = append(j.report.SequenceErrors, fmt.Sprintf("%.1fs media sequence went back %d -> %d", now, j.lastMSN, p.MediaSequence))
 	}
-	if j.lastDSN >= 0 && p.dsn < j.lastDSN {
-		j.report.SequenceErrors = append(j.report.SequenceErrors, fmt.Sprintf("%.1fs discontinuity sequence went back %d -> %d", now, j.lastDSN, p.dsn))
+	if j.lastDSN >= 0 && p.DiscontinuitySequence < j.lastDSN {
+		j.report.SequenceErrors = append(j.report.SequenceErrors, fmt.Sprintf("%.1fs discontinuity sequence went back %d -> %d", now, j.lastDSN, p.DiscontinuitySequence))
 	}
-	j.lastMSN, j.lastDSN = p.msn, p.dsn
-	base, _ := url.Parse(j.playlist)
-	for _, e := range p.entries {
-		ref, err := url.Parse(e.uri)
-		if err != nil {
-			continue
-		}
-		abs := base.ResolveReference(ref)
-		if old, ok := j.known[e.seq]; ok {
-			if old.Path != abs.Path || old.DiscNum != e.discNum {
-				j.report.SequenceErrors = append(j.report.SequenceErrors, fmt.Sprintf("%.1fs seq %d changed: %s disc %d -> %s disc %d", now, e.seq, old.Path, old.DiscNum, abs.Path, e.discNum))
-				old.Path, old.DiscNum = abs.Path, e.discNum
+	j.lastMSN, j.lastDSN = p.MediaSequence, p.DiscontinuitySequence
+	for _, e := range p.Segments {
+		seq, discNum := int64(e.Sequence), int64(e.DiscontinuityNumber)
+		if old, ok := j.known[seq]; ok {
+			if old.Path != e.Path || old.DiscNum != discNum || old.Gap != e.Gap {
+				j.report.SequenceErrors = append(j.report.SequenceErrors, fmt.Sprintf("%.1fs seq %d changed: %s disc %d gap %t -> %s disc %d gap %t", now, e.Sequence, old.Path, old.DiscNum, old.Gap, e.Path, e.DiscontinuityNumber, e.Gap))
 			}
 			continue
 		}
-		if len(j.order) > 0 && e.seq < j.order[len(j.order)-1].Seq {
+		if len(j.order) > 0 && seq < j.order[len(j.order)-1].Seq {
 			continue // slid out before we saw it; not new content
 		}
-		seg := &judgedSegment{Seq: e.seq, Path: abs.Path, Duration: e.dur, Disc: e.disc, DiscNum: e.discNum, SeenAt: now}
-		j.known[e.seq] = seg
-		j.order = append(j.order, seg)
-		if e.dur > j.report.MaxSegmentS {
-			j.report.MaxSegmentS = e.dur
+		seg := &judgedSegment{
+			Seq: seq, Path: e.Path, Duration: e.Duration.Seconds(), Disc: e.Discontinuity,
+			DiscNum: discNum, Gap: e.Gap, SeenAt: now, mediaURL: e.URI, mapURL: e.Map,
 		}
-		if p.td > 0 && e.dur > p.td+0.5 {
+		j.known[seq] = seg
+		j.order = append(j.order, seg)
+		j.report.MaxSegmentS = math.Max(j.report.MaxSegmentS, seg.Duration)
+		if p.TargetDuration > 0 && seg.Duration > p.TargetDuration+0.5 {
 			j.report.OverlongSegments++
 		}
-		if e.disc {
+		if e.Discontinuity {
 			j.report.Discontinuities++
 		}
-		u := abs.String()
-		if e.hasMap != "" {
-			if mref, err := url.Parse(e.hasMap); err == nil {
-				u += "\x00" + base.ResolveReference(mref).String()
+	}
+	j.scheduleDownloads()
+}
+
+// The publication log also holds requests waiting for a free queue slot,
+// including entries that have since slid out of the playlist window.
+func (j *protocolJudge) scheduleDownloads() {
+	for j.nextFetch < len(j.order) {
+		seg := j.order[j.nextFetch]
+		if !seg.Gap {
+			select {
+			case j.queue <- seg:
+			default:
+				return
 			}
 		}
-		seg.file = u
-		select {
-		case j.queue <- seg:
-		default:
-		}
+		j.nextFetch++
 	}
 }
 
@@ -381,16 +317,15 @@ func (j *protocolJudge) get(ctx context.Context, u string) (int, []byte, error) 
 }
 
 func (j *protocolJudge) fetch(ctx context.Context, seg *judgedSegment) {
-	parts := strings.SplitN(seg.file, "\x00", 2)
 	var init []byte
-	if len(parts) == 2 {
-		code, b, err := j.get(ctx, parts[1])
+	if seg.mapURL != "" {
+		code, b, err := j.get(ctx, seg.mapURL)
 		if err != nil || code != 200 {
 			j.httpError("init", code, err)
 		}
 		init = b
 	}
-	code, body, err := j.get(ctx, parts[0])
+	code, body, err := j.get(ctx, seg.mediaURL)
 	if ctx.Err() != nil {
 		return
 	}
@@ -422,7 +357,6 @@ func (j *protocolJudge) fetch(ctx context.Context, seg *judgedSegment) {
 	seg.Probe, seg.ContentS, seg.NonContentS, seg.FrozenS, seg.SilenceS, seg.DecodeErrors = probe, content, noncontent, frozen, silence, decodeErrs
 	seg.syncVideo, seg.syncAudio = syncV, syncA
 	seg.MediaS = math.Round((content+noncontent)*10) / 10
-	seg.file = file
 	j.mu.Unlock()
 }
 
@@ -624,41 +558,66 @@ func playerModel(segs []*judgedSegment, td, end float64) (stall float64, fatal s
 		}
 		start = max(0, n-3)
 	}
-	t := segs[start].FetchedAt
-	if t == 0 {
+	firstMedia := start
+	for firstMedia < len(segs) && segs[firstMedia].Gap {
+		firstMedia++
+	}
+	if firstMedia == len(segs) || segs[firstMedia].FetchedAt <= 0 || segs[firstMedia].FetchedAt > end {
 		return 0, "first segment never fetched"
 	}
-	buffer, i := 0.0, start
-	stalled := false
+	t := segs[firstMedia].FetchedAt
+	published, delivered := 0, start
 	lastNew := segs[start].SeenAt
-	const step = 0.1
-	for ; t < end; t += step {
-		for i < len(segs) && segs[i].FetchedAt > 0 && segs[i].FetchedAt <= t {
-			if segs[i].Status == 200 {
-				buffer += segs[i].Duration
+	type span struct {
+		remaining float64
+		gap       bool
+	}
+	spans := make([]span, 0, len(segs)-start)
+	for t < end {
+		next := end
+		for published < len(segs) && segs[published].SeenAt <= t {
+			lastNew = math.Max(lastNew, segs[published].SeenAt)
+			published++
+		}
+		if published < len(segs) {
+			next = min(next, segs[published].SeenAt)
+		}
+		for delivered < published {
+			s := segs[delivered]
+			if !s.Gap {
+				if s.FetchedAt <= 0 {
+					break
+				}
+				if s.FetchedAt > t {
+					next = min(next, s.FetchedAt)
+					break
+				}
 			}
-			lastNew = math.Max(lastNew, segs[i].SeenAt)
-			i++
-		}
-		if i < len(segs) && segs[i].SeenAt <= t {
-			lastNew = math.Max(lastNew, segs[i].SeenAt)
-		}
-		if t-lastNew > 1.5*td && fatal == "" {
-			fatal = fmt.Sprintf("-12888 predicted at %.1fs (playlist gained no segment for %.1fs)", t, t-lastNew)
-		}
-		if stalled {
-			stall += step
-			if buffer >= td {
-				stalled = false
+			if s.Gap || s.Status == 200 {
+				spans = append(spans, span{remaining: s.Duration, gap: s.Gap})
 			}
-			continue
+			delivered++
 		}
-		if buffer <= 0 {
-			stalled = true
-			stall += step
-			continue
+		if len(spans) > 0 {
+			front := &spans[0]
+			elapsed := next - t
+			if front.gap {
+				stall += min(elapsed, front.remaining)
+			}
+			if front.remaining <= elapsed {
+				t = min(next, t+front.remaining)
+				spans = spans[1:]
+				continue
+			}
+			front.remaining -= elapsed
+		} else {
+			stall += next - t
+			starved := max(t, lastNew+1.5*td)
+			if fatal == "" && starved < next {
+				fatal = fmt.Sprintf("-12888 predicted at %.1fs (playlist gained no segment for %.1fs)", starved, starved-lastNew)
+			}
 		}
-		buffer -= step
+		t = next
 	}
 	return stall, fatal
 }

@@ -1,10 +1,11 @@
-import { MoreOptions } from "../../components/ConfigSection";
+import { ConfigSection } from "../../components/ConfigSection";
+import type { FieldGroup } from "../settings/SchemaForm";
+import { SubtabNav } from "../../components/layout";
 import {
   Alert,
   AlertDescription,
   Badge,
   Button,
-  EmptyState,
   Input,
   SearchSelect,
   SettingsSection,
@@ -13,25 +14,17 @@ import {
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { Download, Plus, RefreshCw, Upload } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { t, tn } from "../../i18n";
+import { useEffect, useState } from "react";
+import { localized, t, tn } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows, MutationError } from "../../components/feedback";
 import { ChipGroup, SecretInput } from "../../components/fields";
-import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
 import { api, ApiError, newId } from "../../lib/api";
 import { formatDate, formatNumber } from "../../lib/format";
-import type {
-  CatalogEntry,
-  EtherConfig,
-  Indexer,
-  IndexerSitesConfig,
-  SiteDefinition,
-  SiteSetting,
-} from "../../lib/types";
-import { BoolRow, TextRow, recordErrors, toastError } from "./form";
+import type { CatalogEntry, Indexer, SiteDefinition, SiteSetting } from "../../lib/types";
+import { BoolRow, TextRow, toastError } from "./form";
 
 /** Sites: indexers Ether searches itself from an installed definition. */
 export function isBuiltin(ix: { kind?: string }) {
@@ -129,6 +122,7 @@ function DefinitionWarnings({ def }: { def: SiteDefinition }) {
 export function SiteDefinitionRow({ def }: { def: SiteDefinition }) {
   return (
     <SettingsRow
+      setting="site-definition"
       title={t("Definition")}
       description={
         <>
@@ -179,10 +173,7 @@ export function SiteSettingsFields({
   const fields = def.settings.filter((s) => !isInfoSetting(s) || s.label || s.default);
   if (!fields.length) return null;
   return (
-    <SettingsSection
-      title={t("Site settings")}
-      description={t("Settings {site} needs.", { site: def.name })}
-    >
+    <SettingsSection title={t("Site settings")}>
       {fields.map((s) => {
         const label = s.label || s.name;
         const value = settings[s.name] ?? settingDefault(s);
@@ -283,6 +274,7 @@ export function SitePicker({
   onUpload: () => void;
 }) {
   const [query, setQuery] = useState("");
+  const [tab, setTab] = useState("installed");
   const [catalog, setCatalog] = useState<CatalogEntry[] | null>(null);
   const [catalogState, setCatalogState] = useState<"idle" | "loading" | "none" | "error">("idle");
   const [catalogError, setCatalogError] = useState<unknown>(null);
@@ -345,13 +337,19 @@ export function SitePicker({
           <Upload size={14} /> {t("Upload definition")}
         </Button>
       </div>
-      <section aria-label={t("Installed sites")} className="space-y-2">
-        <h3 className="text-sm font-semibold text-fg">{t("Installed")}</h3>
+      <SubtabNav
+        ariaLabel={t("Add a site")}
+        active={tab}
+        onSelect={setTab}
+        tabs={[
+          { key: "installed", label: t("Installed") },
+          { key: "source", label: t("From your definitions source") },
+        ]}
+      />
+      <section hidden={tab !== "installed"} aria-label={t("Installed sites")} className="space-y-2">
         {definitions.length === 0 ? (
           <p className="text-sm text-fg-muted">
-            {t(
-              "No site definitions installed yet. Upload one, or install one from your definitions source below.",
-            )}
+            {tn(0, "{count} definition installed.", "{count} definitions installed.")}
           </p>
         ) : installed.length === 0 ? (
           <p className="text-sm text-fg-muted">{t("No installed site matches.")}</p>
@@ -380,9 +378,12 @@ export function SitePicker({
           </ul>
         )}
       </section>
-      <section aria-label={t("From your definitions source")} className="space-y-2">
+      <section
+        hidden={tab !== "source"}
+        aria-label={t("From your definitions source")}
+        className="space-y-2"
+      >
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-fg">{t("From your definitions source")}</h3>
           {catalogState !== "none" ? (
             <Button
               size="sm"
@@ -395,11 +396,7 @@ export function SitePicker({
           ) : null}
         </div>
         {catalogState === "none" ? (
-          <p className="text-sm text-fg-muted">
-            {t(
-              "No definitions source is set. Add one under Site definitions, below your indexers, to browse it here.",
-            )}
-          </p>
+          <p className="text-sm text-fg-muted">{t("Not configured")}</p>
         ) : catalogState === "error" ? (
           <MutationError error={catalogError} />
         ) : catalogState === "loading" ? (
@@ -484,7 +481,7 @@ export function UploadDrawer({
     >
       <div className="space-y-4">
         {error ? <MutationError error={error} /> : null}
-        <SettingsRow stacked title={t("Definition file")}>
+        <SettingsRow setting="site-definition-file" stacked title={t("Definition file")}>
           <input
             type="file"
             accept=".yml,.yaml,text/yaml"
@@ -496,7 +493,7 @@ export function UploadDrawer({
             }}
           />
         </SettingsRow>
-        <SettingsRow stacked title={t("Or paste it")}>
+        <SettingsRow setting="site-definition-paste" stacked title={t("Or paste it")}>
           <Textarea
             aria-label={t("Definition YAML")}
             rows={14}
@@ -519,17 +516,34 @@ export function UploadDrawer({
  * an indexer uses is shown in that indexer's drawer instead, so a site is
  * never listed twice on the page.
  */
+const SITE_CONNECTIONS: FieldGroup[] = localized(() => [
+  {
+    title: t("Connections"),
+    fields: [
+      {
+        key: "definitionsUrl",
+        label: t("Definitions source"),
+        kind: "url",
+        placeholder: "https://…/definitions/",
+      },
+      {
+        key: "flareSolverrUrl",
+        label: "FlareSolverr",
+        kind: "url",
+        placeholder: "http://localhost:8191",
+      },
+    ],
+  },
+]);
+
 export function SiteDefinitions({
-  cfg,
   definitions,
   definitionsError,
   inUse,
   onAdd,
   onUpload,
-  onConfigSaved,
   onDefinitionsChanged,
 }: {
-  cfg: EtherConfig;
   definitions: SiteDefinition[] | null;
   definitionsError: unknown;
   /** Definition ids configured indexers use. */
@@ -537,38 +551,9 @@ export function SiteDefinitions({
   /** Start a new indexer from an installed definition. */
   onAdd: (def: SiteDefinition) => void;
   onUpload: () => void;
-  onConfigSaved: () => Promise<void> | void;
   onDefinitionsChanged: () => void;
 }) {
-  const saved = useMemo<IndexerSitesConfig>(
-    () => ({
-      definitionsUrl: cfg.indexerSites?.definitionsUrl ?? "",
-      flareSolverrUrl: cfg.indexerSites?.flareSolverrUrl ?? "",
-    }),
-    [cfg.indexerSites?.definitionsUrl, cfg.indexerSites?.flareSolverrUrl],
-  );
-  const { draft, setDraft, dirty, reset } = useDraft<IndexerSitesConfig>(saved);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<unknown>(null);
-  const [errors, setErrors] = useState<Record<string, string>>({});
   const [updating, setUpdating] = useState(false);
-
-  async function save() {
-    if (!draft) return;
-    setSaving(true);
-    setError(null);
-    setErrors({});
-    try {
-      await api.putSection("indexerSites", draft);
-      toast.success(t("Settings saved"), { description: t("Site definitions") });
-      await onConfigSaved();
-    } catch (e) {
-      setError(e);
-      setErrors(recordErrors(e, "indexerSites."));
-    } finally {
-      setSaving(false);
-    }
-  }
 
   async function update() {
     setUpdating(true);
@@ -609,42 +594,23 @@ export function SiteDefinitions({
     }
   }
 
-  if (!draft) return null;
   const installed = definitions ?? [];
   const fromSource = installed.some((d) => d.source === "source");
-  const used = installed.filter((d) => inUse.has(d.id)).length;
   const unused = installed.filter((d) => !inUse.has(d.id));
   const summary =
     definitions === null
       ? t("Checking installed definitions…")
-      : installed.length === 0
-        ? t(
-            "None installed yet. Upload one, or set a definitions source and pick a site when you add an indexer.",
-          )
-        : used === 0
-          ? tn(installed.length, "{count} definition installed.", "{count} definitions installed.")
-          : used === installed.length
-            ? tn(
-                installed.length,
-                "{count} definition installed, all used by your indexers above.",
-                "{count} definitions installed, all used by your indexers above.",
-              )
-            : tn(
-                installed.length,
-                "{count} definition installed, {used} used by your indexers above.",
-                "{count} definitions installed, {used} used by your indexers above.",
-                { used },
-              );
+      : tn(installed.length, "{count} definition installed.", "{count} definitions installed.");
   return (
     <>
+      <ConfigSection
+        configKey="indexerSites"
+        groups={SITE_CONNECTIONS}
+        label={t("Site definitions")}
+      />
       <SettingsSection title={t("Site definitions")}>
-        {saved.definitionsUrl?.trim() ? null : (
-          <EmptyState
-            icon={<Upload />}
-            title={t("Add a definitions source under More options to search tracker sites")}
-          />
-        )}
         <SettingsRow
+          setting="site-definitions-installed"
           title={t("Installed")}
           description={summary}
           control={
@@ -669,11 +635,7 @@ export function SiteDefinitions({
             <ErrorPanel error={definitionsError} onRetry={onDefinitionsChanged} />
           </SettingsRow>
         ) : unused.length ? (
-          <SettingsRow
-            stacked
-            title={t("Not added as an indexer")}
-            description={t("Installed, but not searched until you add them.")}
-          >
+          <SettingsRow stacked title={t("Not added as an indexer")}>
             <ul
               aria-label={t("Unused definitions")}
               className="divide-y divide-border rounded-xl border border-border"
@@ -716,47 +678,7 @@ export function SiteDefinitions({
             </ul>
           </SettingsRow>
         ) : null}
-        <MoreOptions
-          setting="site-definitions"
-          label={t("More options: {title}", { title: t("Site definitions") })}
-        >
-          <TextRow
-            setting="definitions-source"
-            label={t("Definitions source")}
-            type="url"
-            value={draft.definitionsUrl ?? ""}
-            placeholder="https://…/definitions/"
-            error={errors.definitionsUrl}
-            help={t(
-              "Optional. A folder of Cardigann-format definitions you trust: a GitHub folder or raw folder URL, a GitHub contents API URL, or a plain list of definition URLs. Ether lists it when you add a site and updates installed definitions from it.",
-            )}
-            onChange={(v) => setDraft({ ...draft, definitionsUrl: v })}
-          />
-          <TextRow
-            setting="flaresolverr"
-            label="FlareSolverr"
-            type="url"
-            value={draft.flareSolverrUrl ?? ""}
-            placeholder="http://localhost:8191"
-            error={errors.flareSolverrUrl}
-            help={t(
-              "Optional. Passes Cloudflare browser challenges for sites that use them. Without it, those sites report that they need FlareSolverr.",
-            )}
-            onChange={(v) => setDraft({ ...draft, flareSolverrUrl: v })}
-          />
-        </MoreOptions>
       </SettingsSection>
-      <SaveBar
-        dirty={dirty}
-        saving={saving}
-        error={error}
-        onSave={save}
-        onDiscard={() => {
-          reset();
-          setError(null);
-          setErrors({});
-        }}
-      />
     </>
   );
 }

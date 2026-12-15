@@ -65,14 +65,23 @@ func TestJellyfinSmartModeSelectsForcedForUnderstoodAudioAndFullForForeign(t *te
 
 	englishMedia := frontend.MediaInfo{Streams: []frontend.StreamInfo{
 		{Index: 0, Type: "video"},
+		{Index: 4, Type: "audio", Language: "ja", Default: true},
 		{Index: 1, Type: "audio", Language: "en"},
 		{Index: 2, Type: "subtitle", Language: "en", Codec: "subrip"},
-		{Index: 3, Type: "subtitle", Language: "en", Codec: "hdmv_pgs_subtitle", Forced: true},
+		{Index: 3, Type: "subtitle", Language: "zxx", Codec: "hdmv_pgs_subtitle", Title: "Official Signs Songs"},
+		{Index: 7, Type: "subtitle", Language: "zxx", Codec: "ass", Title: "Femme (Signs Songs) (Modified)"},
 	}}
 	source := map[string]any{}
-	inst.jellyfinViewerStreamDefaults(req, viewer, frontend.MovieKey(10), "en", source, englishMedia)
-	if source["DefaultAudioStreamIndex"] != 1 || source["DefaultSubtitleStreamIndex"] != 3 {
-		t.Fatalf("understood audio Smart defaults = %#v, want audio=1 forced subtitle=3", source)
+	inst.viewerStreamDefaults(req, viewer, frontend.MovieKey(10), "en", source, englishMedia)
+	if source["DefaultAudioStreamIndex"] != 1 || source["DefaultSubtitleStreamIndex"] != 7 {
+		t.Fatalf("understood audio Smart defaults = %#v, want audio=1 signs subtitle=7", source)
+	}
+	emby := &instance{protocol: "emby", host: inst.host}
+	source = map[string]any{}
+	emby.embyMediaSourceDTO(source, "item", englishMedia)
+	emby.viewerStreamDefaults(req, viewer, frontend.MovieKey(10), "ja", source, englishMedia)
+	if source["DefaultAudioStreamIndex"] != 1 {
+		t.Fatalf("Emby detail defaults = %#v, want audio=1", source)
 	}
 
 	norwegianMedia := frontend.MediaInfo{Streams: []frontend.StreamInfo{
@@ -82,7 +91,7 @@ func TestJellyfinSmartModeSelectsForcedForUnderstoodAudioAndFullForForeign(t *te
 		{Index: 3, Type: "subtitle", Language: "en", Codec: "subrip", Forced: true},
 	}}
 	source = map[string]any{}
-	inst.jellyfinViewerStreamDefaults(req, viewer, frontend.MovieKey(11), "no", source, norwegianMedia)
+	inst.viewerStreamDefaults(req, viewer, frontend.MovieKey(11), "no", source, norwegianMedia)
 	if source["DefaultAudioStreamIndex"] != 1 || source["DefaultSubtitleStreamIndex"] != 2 {
 		t.Fatalf("foreign audio Smart defaults = %#v, want audio=1 full subtitle=2", source)
 	}

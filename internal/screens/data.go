@@ -33,7 +33,7 @@ type RecordEntry struct {
 	Value any   `json:"value"`
 }
 
-// SourceError is why one source has no value.
+// SourceError describes an unavailable or incomplete source.
 type SourceError struct {
 	Code  string `json:"code"`
 	Retry bool   `json:"retry,omitempty"`
@@ -53,7 +53,8 @@ type DataResponse struct {
 	Live    *LiveRef               `json:"live,omitempty"`
 
 	// refresh is the soonest re-read a plugin source asked for.
-	refresh time.Duration
+	refresh    time.Duration
+	sourceRevs map[string]int64
 }
 
 // DataRequest asks for one page's or surface's sources.
@@ -216,9 +217,10 @@ type readCtx struct {
 	// clientLocale is the request's locale, handed to plugin calls.
 	clientLocale string
 
-	mu      sync.Mutex
-	records map[string]any
-	events  map[string]*eventFetch
+	mu       sync.Mutex
+	records  map[string]any
+	imageIDs map[string][]byte
+	events   map[string]*eventFetch
 	// refresh is the soonest re-read a plugin source asked for while
 	// someone watches (0: none).
 	refresh time.Duration
@@ -235,7 +237,8 @@ func (rc *readCtx) img(raw string) string {
 	if raw == "" || rc.images == nil {
 		return ""
 	}
-	return rc.images.Plugin(rc.t.plugin.pluginID, raw)
+	raw = strings.TrimSpace(raw)
+	return rc.rememberImage(rc.images.Plugin(rc.t.plugin.pluginID, raw), "plugin", rc.t.plugin.pluginID, raw)
 }
 
 func (rc *readCtx) signEvent(v *EventView) {
@@ -257,7 +260,24 @@ func (rc *readCtx) channelLogo(t WatchTargetView) string {
 	if t.Logo == "" || t.ChannelID == "" || rc.images == nil {
 		return ""
 	}
-	return rc.images.Channel(t.ChannelID)
+	return rc.rememberImage(rc.images.Channel(t.ChannelID), "channel", t.ChannelID, t.Logo)
+}
+
+// Keep grant URLs in the response and use the underlying image identity
+// when comparing revisions. Neither the provider URL nor the identity goes
+// on the wire.
+func (rc *readCtx) rememberImage(signed string, identity ...string) string {
+	if signed != "" && signed != identity[len(identity)-1] {
+		quoted, _ := json.Marshal(signed)
+		stable, _ := json.Marshal(identity)
+		rc.mu.Lock()
+		if rc.imageIDs == nil {
+			rc.imageIDs = map[string][]byte{}
+		}
+		rc.imageIDs[string(quoted)] = stable
+		rc.mu.Unlock()
+	}
+	return signed
 }
 
 func (rc *readCtx) signLeagues(ls []LeagueView) []LeagueView {
@@ -335,7 +355,7 @@ func (s *Service) Data(ctx context.Context, viewer *core.User, req DataRequest) 
 	}
 	rc := &readCtx{ctx: ctx, s: s, viewer: viewer, t: t, b: b, loc: loc, now: now, favs: favs, images: req.Images, clientLocale: req.Locale,
 		records: map[string]any{}, events: map[string]*eventFetch{}}
-	out := DataResponse{Sources: map[string]any{}, Records: map[string]RecordEntry{}}
+	out := DataResponse{Sources: map[string]any{}, Records: map[string]RecordEntry{}, sourceRevs: map[string]int64{}}
 	type result struct {
 		id    string
 		value any
@@ -360,7 +380,7 @@ func (s *Service) Data(ctx context.Context, viewer *core.User, req DataRequest) 
 				// A source that failed because its budget ran out (an
 				// interrupted query, a cancelled plugin call) is a timeout,
 				// not an outage: the hub keeps the late answer for the retry.
-				if r.err != nil && sctx.Err() != nil && ctx.Err() == nil {
+				if r.err != nil && !errors.Is(r.err, errPartialEvents) && sctx.Err() != nil && ctx.Err() == nil {
 					r.err = context.DeadlineExceeded
 				}
 				results <- r
@@ -376,7 +396,9 @@ func (s *Service) Data(ctx context.Context, viewer *core.User, req DataRequest) 
 			if out.Errors[r.id].Code == "unavailable" {
 				slog.Warn("screen source unavailable", "plugin", t.plugin.pluginID, "source", r.id, "from", t.doc.Sources[r.id].From, "err", r.err)
 			}
-			continue
+			if !errors.Is(r.err, errPartialEvents) {
+				continue
+			}
 		}
 		raw, _ := json.Marshal(r.value)
 		if len(raw) > maxSourceBytes {
@@ -390,9 +412,19 @@ func (s *Service) Data(ctx context.Context, viewer *core.User, req DataRequest) 
 	out.refresh = rc.refresh
 	rc.mu.Unlock()
 	rc.resolveEventRecords(ctx, recs)
-	out.Rev = s.revs.stamp(recs, out.Records)
+	rc.mu.Lock()
+	imageIDs := maps.Clone(rc.imageIDs)
+	rc.mu.Unlock()
+	out.Rev = s.revs.stamp(recs, out.Records, imageIDs)
 	for id, v := range out.Sources {
-		out.Rev = max(out.Rev, s.revs.stampSource(t.plugin.pluginID+"\x00"+t.wireID+"\x00"+t.page+"\x00"+id+"\x00"+canonicalBindings(b, t.doc.Sources[id].Deps), v))
+		_, partial := out.Errors[id]
+		// Include completeness in the revision so a client resuming from a
+		// partial read receives a complete list even when its members match.
+		rev := s.revs.stampSource(t.plugin.pluginID+"\x00"+t.wireID+"\x00"+t.page+"\x00"+id+"\x00"+canonicalBindings(b, t.doc.Sources[id].Deps), []any{partial, v}, imageIDs)
+		if !partial {
+			out.sourceRevs[id] = rev
+		}
+		out.Rev = max(out.Rev, rev)
 	}
 	if raw, _ := json.Marshal(out); len(raw) > maxResponseBytes {
 		return DataResponse{}, errResponseTooLarge
@@ -406,6 +438,7 @@ func (s *Service) Data(ctx context.Context, viewer *core.User, req DataRequest) 
 var (
 	errSourceTooLarge   = errors.New("screens: source answer too large")
 	errResponseTooLarge = errors.New("screens: data response too large")
+	errPartialEvents    = errors.New("screens: some events are unavailable")
 	errUnsupported      = errors.New("screens: source type not available")
 )
 
@@ -414,6 +447,8 @@ func setErr(m map[string]SourceError, id string, err error) map[string]SourceErr
 		m = map[string]SourceError{}
 	}
 	switch {
+	case errors.Is(err, errPartialEvents):
+		m[id] = SourceError{Code: "partial", Retry: true}
 	case errors.Is(err, context.DeadlineExceeded):
 		m[id] = SourceError{Code: "timeout", Retry: true}
 	case errors.Is(err, core.ErrNotFound):
@@ -552,6 +587,7 @@ func (rc *readCtx) fetchEvents(ctx context.Context, feed, league string, from, t
 	seen := map[string]bool{}
 	var out []core.LiveEvent
 	var firstErr error
+	successes := 0
 	for _, ef := range fetches {
 		select {
 		case <-ef.done:
@@ -564,6 +600,7 @@ func (rc *readCtx) fetchEvents(ctx context.Context, feed, league string, from, t
 			}
 			continue
 		}
+		successes++
 		for _, ev := range ef.events {
 			if !seen[ev.ID] {
 				seen[ev.ID] = true
@@ -571,8 +608,11 @@ func (rc *readCtx) fetchEvents(ctx context.Context, feed, league string, from, t
 			}
 		}
 	}
-	if len(out) == 0 && firstErr != nil {
-		return nil, firstErr
+	if firstErr != nil {
+		if successes == 0 {
+			return nil, firstErr
+		}
+		return out, errPartialEvents
 	}
 	return out, nil
 }
@@ -758,7 +798,7 @@ func (rc *readCtx) liveEvents(ctx context.Context, src screendoc.Source) (any, e
 		from, to = d, d.AddDate(0, 0, 1)
 	}
 	raw, err := rc.fetchEvents(ctx, feed, q.league, from, to)
-	if err != nil {
+	if err != nil && !errors.Is(err, errPartialEvents) {
 		return nil, err
 	}
 	exclude := strings.TrimPrefix(rc.b.text(src.Args, "exclude"), "event:")
@@ -806,7 +846,7 @@ func (rc *readCtx) liveEvents(ctx context.Context, src screendoc.Source) (any, e
 	if len(events) > limit {
 		events = events[:limit]
 	}
-	return map[string]any{"events": rc.eventRecords(events, kind)}, nil
+	return map[string]any{"events": rc.eventRecords(events, kind)}, err
 }
 
 // tickerMember keeps what a ticker shows: events in progress, finals that
@@ -920,7 +960,7 @@ func (rc *readCtx) liveSchedule(ctx context.Context, src screendoc.Source) (any,
 	// One hub query covers the whole strip, so every day's count is real.
 	stripFrom, stripTo := day.AddDate(0, 0, -2), day.AddDate(0, 0, 5)
 	raw, err := rc.fetchEvents(ctx, feed, league, stripFrom, stripTo)
-	if err != nil {
+	if err != nil && !errors.Is(err, errPartialEvents) {
 		return nil, err
 	}
 	counts := map[string]int{}
@@ -958,7 +998,7 @@ func (rc *readCtx) liveSchedule(ctx context.Context, src screendoc.Source) (any,
 		"next":     day.AddDate(0, 0, 1).Format("2006-01-02"),
 		"days":     days,
 		"events":   rc.eventRecords(events, kind),
-	}, nil
+	}, err
 }
 
 func (rc *readCtx) liveEvent(ctx context.Context, src screendoc.Source) (any, error) {
@@ -1033,7 +1073,7 @@ func (rc *readCtx) liveTables(ctx context.Context, src screendoc.Source) (any, e
 func (rc *readCtx) todayLeagues(ctx context.Context, feed string) ([]LeagueView, []core.LiveEvent, error) {
 	from, to := rc.window("today", nil)
 	raw, err := rc.fetchEvents(ctx, feed, "", from, to)
-	if err != nil {
+	if err != nil && !errors.Is(err, errPartialEvents) {
 		return nil, nil, err
 	}
 	seen := map[string]bool{}
@@ -1046,12 +1086,12 @@ func (rc *readCtx) todayLeagues(ctx context.Context, feed string) ([]LeagueView,
 		seen[strings.ToLower(id)] = true
 		out = append(out, league(ev.League))
 	}
-	return out, raw, nil
+	return out, raw, err
 }
 
 func (rc *readCtx) leagueByID(ctx context.Context, feed, id string) (LeagueView, bool) {
 	leagues, _, err := rc.todayLeagues(ctx, feed)
-	if err != nil {
+	if err != nil && !errors.Is(err, errPartialEvents) {
 		return LeagueView{}, false
 	}
 	for _, l := range leagues {
@@ -1065,13 +1105,13 @@ func (rc *readCtx) leagueByID(ctx context.Context, feed, id string) (LeagueView,
 func (rc *readCtx) liveLeagues(ctx context.Context, src screendoc.Source) (any, error) {
 	feed, _ := src.Args["feed"].(string)
 	leagues, _, err := rc.todayLeagues(ctx, feed)
-	if err != nil {
+	if err != nil && !errors.Is(err, errPartialEvents) {
 		return nil, err
 	}
 	if leagues == nil {
 		leagues = []LeagueView{}
 	}
-	return map[string]any{"leagues": rc.signLeagues(leagues), "selected": ""}, nil
+	return map[string]any{"leagues": rc.signLeagues(leagues), "selected": ""}, err
 }
 
 func (rc *readCtx) liveEntities(ctx context.Context, src screendoc.Source) (any, error) {
@@ -1085,8 +1125,8 @@ func (rc *readCtx) liveEntities(ctx context.Context, src screendoc.Source) (any,
 		return nil, core.ErrNotAvailable
 	}
 	pluginID := rc.t.plugin.pluginID
-	leagues, today, err := rc.todayLeagues(ctx, feed)
-	if err != nil {
+	leagues, today, slateErr := rc.todayLeagues(ctx, feed)
+	if slateErr != nil && !errors.Is(slateErr, errPartialEvents) {
 		leagues = nil
 	}
 	// Favourites the viewer follows in this feed, fetched by id (bounded).
@@ -1133,6 +1173,7 @@ func (rc *readCtx) liveEntities(ctx context.Context, src screendoc.Source) (any,
 	}
 	var rows []core.LiveEventEntity
 	if opening != "" {
+		var err error
 		rows, err = hub.Entities(ctx, rc.viewer, EntityQuery{PluginID: pluginID, Feed: feed, Kind: kind, League: opening, Query: rc.b.text(src.Args, "q")})
 		if err != nil && !errors.Is(err, core.ErrNotFound) {
 			return nil, err
@@ -1169,7 +1210,10 @@ func (rc *readCtx) liveEntities(ctx context.Context, src screendoc.Source) (any,
 	if leagues == nil {
 		leagues = []LeagueView{}
 	}
-	return map[string]any{"entities": refs, "leagues": rc.signLeagues(leagues), "opening": opening}, nil
+	if !errors.Is(slateErr, errPartialEvents) {
+		slateErr = nil
+	}
+	return map[string]any{"entities": refs, "leagues": rc.signLeagues(leagues), "opening": opening}, slateErr
 }
 
 func (rc *readCtx) watch(ctx context.Context, src screendoc.Source) (any, error) {
@@ -1248,14 +1292,26 @@ func newRevStore(now func() time.Time) *revStore {
 	return &revStore{byKey: map[string]revEntry{}, now: now}
 }
 
-// signedImageRe matches a signed image URL. Grants are sealed per request,
-// so the same picture signs differently each time; content revisions ignore
-// the grant, or every read would look like a change.
-var signedImageRe = regexp.MustCompile(`"/vela/v0/images/[^"]*"`)
+// jsonString matches complete strings in marshalled JSON, including escapes.
+var jsonString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 
-func (r *revStore) revFor(key string, value any) int64 {
+func (r *revStore) revFor(key string, value any, imageIDs map[string][]byte) int64 {
 	raw, _ := json.Marshal(value)
-	raw = signedImageRe.ReplaceAll(raw, []byte(`"img"`))
+	// Cards are projected by the frontend with grants already in place.
+	// Keep their existing grant-insensitive comparison until the projector
+	// can supply the underlying artwork identities.
+	card := strings.HasPrefix(key, "r\x00item:") || strings.HasPrefix(key, "r\x00channel:")
+	if len(imageIDs) > 0 || card {
+		raw = jsonString.ReplaceAllFunc(raw, func(quoted []byte) []byte {
+			if id, ok := imageIDs[string(quoted)]; ok {
+				return id
+			}
+			if card && strings.HasPrefix(string(quoted), `"/vela/v0/images/`) {
+				return []byte(`"img"`)
+			}
+			return quoted
+		})
+	}
 	sum := sha256.Sum256(raw)
 	h := hex.EncodeToString(sum[:12])
 	r.mu.Lock()
@@ -1292,16 +1348,16 @@ func (r *revStore) evictLocked() {
 	}
 }
 
-func (r *revStore) stamp(values map[string]any, out map[string]RecordEntry) int64 {
+func (r *revStore) stamp(values map[string]any, out map[string]RecordEntry, imageIDs map[string][]byte) int64 {
 	var hi int64
 	for k, v := range values {
-		rev := r.revFor("r\x00"+k, v)
+		rev := r.revFor("r\x00"+k, v, imageIDs)
 		out[k] = RecordEntry{Rev: rev, Value: v}
 		hi = max(hi, rev)
 	}
 	return hi
 }
 
-func (r *revStore) stampSource(key string, v any) int64 {
-	return r.revFor("s\x00"+key, v)
+func (r *revStore) stampSource(key string, v any, imageIDs map[string][]byte) int64 {
+	return r.revFor("s\x00"+key, v, imageIDs)
 }

@@ -3,7 +3,6 @@ package resolver
 import (
 	"context"
 	"errors"
-	"os"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -12,184 +11,154 @@ import (
 const (
 	maxSearchRefills   = 2
 	searchRefillBudget = 45 * time.Second
-	refillRetryDelay   = 5 * time.Minute // after a budget refusal only
+	refillRetryDelay   = 15 * time.Minute
+	detailBudgetRetry  = 5 * time.Minute
 )
 
 var (
 	_ core.SearchCacheRefiller       = (*Service)(nil)
 	_ core.WarmupSearchCacheRefiller = (*Service)(nil)
 
-	errRecentEmptyRefill = errors.New("speculative search skipped after a recent empty answer")
 	errSpeculativePaused = errors.New("speculative search paused after a budget refusal")
 )
 
 type refillSearchContextKey struct{}
 type joinColdDetailRefillKey struct{}
 
+// searchRefill tracks one background discovery. interactive marks a viewer's
+// detail discovery that a cold Play may join; unattended warm-ups never block
+// a foreground Play.
 type searchRefill struct {
 	done        chan struct{}
-	live        *liveSearch
 	interactive bool
 }
 
-type refillKind int
-
-const (
-	refillDetail refillKind = iota
-	refillDetailPrefetch
-	refillWarmup
-	refillContinueWatching
-)
-
-// refillMark records a finished detail discovery: no other discovery for
-// the title until until; missed reports that it left no search answer.
-type refillMark struct {
-	until    time.Time
-	emptyFor *core.SearchRequest
-}
-
-// RefillSearchCache recovers candidates for an open detail page. It never
-// waits for capacity or performs resolution, descriptor fetching, health
-// checks or provider work.
-//
-// An open detail page can retry a miss using the bounded detail allowance.
+// RefillSearchCache recovers picker candidates for a viewer's open detail
+// page from already-discovered sources. It never waits for capacity.
 func (s *Service) RefillSearchCache(title *core.Title) <-chan struct{} {
-	return s.refillSearchCache(title, refillDetail)
+	if title == nil || title.Key.IsPluginKey() {
+		return nil
+	}
+	req := s.cachedSearchRequest(title)
+	if title.IsReleased(s.now()) {
+		if entry, ok := s.searchEntryFor(req); ok {
+			ctx := context.WithValue(s.bgCtx, requestBookkeepingKey{}, true)
+			ctx = core.WithCachedIndexerSearch(core.WithIndexerPurpose(ctx, core.IndexerPurposeDetail))
+			s.observeReleaseSearch(ctx, title, entry.results)
+		}
+	}
+	return s.startSearchRefill(title, req, core.IndexerPurposeDetail)
 }
 
 // PrefetchSearchCache starts discovery for a playable detail page. Repeated
 // page requests reuse recent successes and respect failed-search cooldowns.
 func (s *Service) PrefetchSearchCache(title *core.Title) {
-	s.refillSearchCache(title, refillDetailPrefetch)
+	_ = s.RefillSearchCache(title)
 }
 
-// RefillWarmupSearchCache recovers picker candidates for a warm-up reusing
-// a remembered source. No viewer is waiting on this work, so it uses the
-// unattended share, even when the warm-up originated from a detail page.
+// RefillWarmupSearchCache recovers picker candidates for a remembered source.
 func (s *Service) RefillWarmupSearchCache(title *core.Title) <-chan struct{} {
-	return s.refillSearchCache(title, refillWarmup)
+	if title == nil || title.Key.IsPluginKey() {
+		return nil
+	}
+	return s.startSearchRefill(title, s.cachedSearchRequest(title), core.IndexerPurposeWarmup)
 }
 
 // PrefetchContinuationSearch fills the candidate cache for a recent resume
 // or next episode, spending only the unattended search allowance.
 func (s *Service) PrefetchContinuationSearch(title *core.Title) <-chan struct{} {
-	return s.refillSearchCache(title, refillContinueWatching)
-}
-
-func (s *Service) refillSearchCache(title *core.Title, kind refillKind) <-chan struct{} {
 	if title == nil || title.Key.IsPluginKey() {
 		return nil
 	}
-	purpose := core.IndexerPurposeDetail
-	unattended := kind == refillWarmup || kind == refillContinueWatching
-	if unattended {
-		purpose = core.IndexerPurposeWarmup
+	return s.startSearchRefillContext(title, s.cachedSearchRequest(title), core.IndexerPurposeWarmup, core.WithContinuationSearch, false)
+}
+
+// A real Play can start on a ready source while one discovery fills the
+// fallback cache. It has its own key and never joins a detail refill.
+func (s *Service) startSearchRefill(title *core.Title, req core.SearchRequest, purpose string) <-chan struct{} {
+	interactive := purpose == core.IndexerPurposeDetail
+	return s.startSearchRefillContext(title, req, purpose, nil, interactive)
+}
+
+func (s *Service) startSearchRefillContext(title *core.Title, req core.SearchRequest, purpose string, decorate func(context.Context) context.Context, interactive bool) <-chan struct{} {
+	queryKey := searchCacheKey(req)
+	key := queryKey
+	play := purpose == core.IndexerPurposePlayback
+	if play {
+		key += "/play"
 	}
-	req := searchRequestFor(title)
-	if kind == refillDetail && req.Anime {
-		if e, ok := s.getAvailability(s.bgCtx, int64(title.Key)); !ok || e.available {
-			s.warmSeaDexForOpen(title, req)
-		}
+	if purpose == core.IndexerPurposeDetail {
+		// Detail discovery asks indexers for a fresh fleet answer; per-source
+		// caches still govern what each source can return.
+		req.Fresh = true
 	}
-	key := searchCacheKey(req)
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
 	if s.bgClosed {
 		return nil
 	}
-	if refill := s.refills[key]; refill.done != nil {
-		return refill.done
+	if done := s.refills[key]; done.done != nil {
+		return done.done
 	}
-	if until, ok := s.speculativeBudgetUntil[purpose]; ok && s.now().Before(until) {
+	if s.now().Before(s.refillRetryAfter[key]) || len(s.refills) >= maxSearchRefills || s.activeLiveSearch(queryKey) != nil {
 		return nil
 	}
-	if s.activeLiveSearch(key) != nil || len(s.refills) >= maxSearchRefills {
-		return nil
-	}
-	if kind != refillDetail {
-		if mark := s.refillRetryAfter[key]; s.now().Before(mark.until) {
-			return nil
-		}
-		if _, ok := s.peekSearchCache(key); ok {
-			return nil
-		}
-		if unattended {
-			if e, ok := s.getAvailability(s.bgCtx, int64(title.Key)); ok && !e.available {
-				return nil
-			}
-		}
-	} else if _, cached := s.peekSearchCache(key); cached && !s.searchNeedsRefresh(s.bgCtx, title, req) {
+	entry, cached := s.searchEntryFor(req)
+	if cached && (play && !entry.incomplete || !play && !entry.emptyFromSharedSearch()) {
 		return nil
 	}
 	if s.refills == nil {
 		s.refills = make(map[string]searchRefill)
 	}
 	done := make(chan struct{})
-	cooloff := s.cooloffFor(title)
-	// Publish the live search synchronously before returning so a concurrent
-	// play-intent version prober never misses a refill started by a resumed Auto.
-	ls := s.beginLiveSearch(req)
-	s.refills[key] = searchRefill{done: done, live: ls, interactive: !unattended}
-	// Use the service lifetime, not the metadata request or source warm-up.
-	searchCtx := core.WithIndexerPurpose(context.WithValue(s.bgCtx, refillSearchContextKey{}, true), core.IndexerPurposeDetail)
-	if kind == refillWarmup {
-		searchCtx = core.WithCachedIndexerSearch(core.WithUnattendedSearch(core.WithIndexerPurpose(searchCtx, purpose)))
-	} else if kind == refillContinueWatching {
-		searchCtx = core.WithContinuationSearch(core.WithUnattendedSearch(core.WithIndexerPurpose(searchCtx, purpose)))
+	s.refills[key] = searchRefill{done: done, interactive: interactive}
+	requestCtx := core.WithIndexerPurpose(s.bgCtx, purpose)
+	searchCtx := requestCtx
+	var write *searchWrite
+	if !play {
+		write = s.beginSearchWrite(req)
+		searchCtx = core.WithUnattendedSearch(searchCtx)
+		searchCtx = context.WithValue(searchCtx, refillSearchContextKey{}, write)
 	}
-	searchCtx = context.WithValue(searchCtx, liveSearchContextKey{}, ls)
+	if decorate != nil {
+		searchCtx = decorate(searchCtx)
+	}
 	ctx, cancel := context.WithTimeout(searchCtx, searchRefillBudget)
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
-		var err error
-		mark := refillMark{}
-		defer func() {
-			s.finishLiveSearch(ls, nil)
-			cancel()
-			s.bgMu.Lock()
+		defer close(done)
+		defer cancel()
+		if write != nil {
+			defer s.endSearchWrite(write)
+		}
+		results, _, err := s.searchCached(ctx, req, play && cached)
+		if err == nil && len(results) > 0 {
+			if title.IsReleased(s.now()) && (play || purpose == core.IndexerPurposeDetail) {
+				// The refill was requested by Play or an open detail page.
+				// Keep its lookup cache-only where required, and record the
+				// answer with the intent that requested it.
+				observationCtx, cancelObservation := context.WithTimeout(requestCtx, 2*time.Second)
+				if !play {
+					observationCtx = core.WithCachedIndexerSearch(observationCtx)
+				}
+				s.observeReleaseSearch(observationCtx, title, results)
+				cancelObservation()
+			}
+			s.warmReleaseTitlesForSearch(title, req, results)
+		}
+		s.bgMu.Lock()
+		defer s.bgMu.Unlock()
+		if s.refills[key].done != done {
+			return
+		}
+		delete(s.refills, key)
+		if err != nil && ctx.Err() == nil {
 			if s.refillRetryAfter == nil {
-				s.refillRetryAfter = make(map[string]refillMark)
+				s.refillRetryAfter = make(map[string]time.Time)
 			}
-			boundMap(s.refillRetryAfter, maxSearchCache, func(m refillMark) bool { return !s.now().Before(m.until) })
-			next := cooloff
-			if errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, errSpeculativePaused) {
-				next = refillRetryDelay
-			}
-			mark.until = s.now().Add(next)
-			s.refillRetryAfter[key] = mark
-			delete(s.refills, key)
-			close(done)
-			s.bgMu.Unlock()
-		}()
-		// Search as Play does (cour mapping, owner-chosen episode group), so
-		// the answer is the one Play reads under the same key. The lookups
-		// may load their data, so they run here, never on the caller's path.
-		lookupCtx, cancelLookup := context.WithTimeout(s.bgCtx, searchRefillBudget)
-		sreq := s.explicitNumberedRequest(lookupCtx, s.searchRequest(lookupCtx, title))
-		cancelLookup()
-		ls.retarget(sreq)
-		// Recheck the cache: a foreground search may have filled it since
-		// admission. No admin-console discovery/observation side effects.
-		start := time.Now()
-		var profile *core.WaitProfile
-		if os.Getenv("ETHER_PERF_PHASES") == "1" {
-			ctx, profile = core.WithWaitProfile(ctx)
-		}
-		ctx, coverage := core.WithSearchCoverage(ctx)
-		var results []core.Release
-		var cached bool
-		results, cached, err = s.searchCached(ctx, sreq, !unattended && s.searchNeedsRefresh(ctx, title, sreq))
-		if profile != nil {
-			s.log.Info("indexer prefetch finished", "key", title.Key, "purpose", purpose,
-				"duration", time.Since(start), "candidates", len(results), "cached", cached,
-				"complete", err == nil && !coverage.Incomplete(), "request_id", profile.ID, "phases", profile.Snapshot())
-		}
-		if err == nil && len(results) == 0 && !coverage.Incomplete() && searchCacheKey(sreq) == key {
-			mark.emptyFor = &sreq
-		}
-		if !unattended && err == nil && len(results) > 0 {
-			s.warmReleaseTitlesForSearch(title, sreq, results)
+			boundMap(s.refillRetryAfter, maxSearchCache, func(until time.Time) bool { return !s.now().Before(until) })
+			s.refillRetryAfter[key] = s.now().Add(refillRetryDelay)
 		}
 	}()
 	return done
@@ -215,6 +184,6 @@ func (s *Service) noteSpeculativeBudgetExhausted(ctx context.Context) {
 	if s.speculativeBudgetUntil == nil {
 		s.speculativeBudgetUntil = make(map[string]time.Time)
 	}
-	s.speculativeBudgetUntil[purpose] = s.now().Add(refillRetryDelay)
+	s.speculativeBudgetUntil[purpose] = s.now().Add(detailBudgetRetry)
 	s.bgMu.Unlock()
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/state"
 )
 
 // ref is a TMDB entity referenced by a rule or source: by id, by name, or
@@ -28,8 +30,9 @@ type rule struct {
 	class fieldClass
 	op    string
 	label string
+	text  string // classTitleText
 
-	tags []string  // lower-cased (classTags)
+	tags []string  // lower-cased (classTags) or canonical keys (classTitle)
 	refs []ref     // classRefs
 	nums []float64 // classNumber: one value, a [lo,hi] pair, or a list
 	// classDate: absolute bounds or a relative window resolved at
@@ -37,8 +40,9 @@ type rule struct {
 	from, to   dateValue
 	within     time.Duration
 	boolVal    bool
-	region     string // watchProvider rules
-	ratingRank int    // contentRating gte/lte
+	region     string  // watchProvider rules
+	ratingRank int     // contentRating gte/lte
+	children   []*rule // rating and vote conditions that must all match
 }
 
 // dateValue is an absolute date or an offset from "now".
@@ -133,6 +137,23 @@ func compileRules(rs []core.CollectionRule) ([]*rule, error) {
 }
 
 func compileRule(cr core.CollectionRule) (*rule, error) {
+	if cr.Field == "group" {
+		var children []core.CollectionRule
+		if cr.Op != "is" || json.Unmarshal(cr.Value, &children) != nil || len(children) == 0 || len(children) > 50 {
+			return nil, fmt.Errorf("expected a group of 1 to 50 rating or vote conditions")
+		}
+		for _, child := range children {
+			if child.Field != "rating" && child.Field != "votes" {
+				return nil, fmt.Errorf("only rating and vote conditions can be grouped")
+			}
+		}
+		compiled, err := compileRules(children)
+		if err != nil {
+			return nil, err
+		}
+		return &rule{field: "group", children: compiled}, nil
+	}
+
 	class, ok := ruleFields[cr.Field]
 	if !ok {
 		return nil, fmt.Errorf("unknown field %q", cr.Field)
@@ -147,6 +168,22 @@ func compileRule(cr core.CollectionRule) (*rule, error) {
 		return nil, fmt.Errorf("%s needs a value", cr.Field)
 	}
 	switch class {
+	case classTitleText:
+		if json.Unmarshal(raw, &r.text) != nil || !catalog.CanSaveTitleSearch(r.text) {
+			return nil, fmt.Errorf("enter at least three characters without %%, _ or backslashes")
+		}
+	case classTitle:
+		vals, err := stringList(raw)
+		if err != nil || len(vals) == 0 || len(vals) > 500 {
+			return nil, fmt.Errorf("choose between 1 and 500 titles")
+		}
+		for _, val := range vals {
+			val = strings.TrimSpace(val)
+			if !isValidHandPickToken(val) {
+				return nil, fmt.Errorf("invalid title reference %q", val)
+			}
+			r.tags = append(r.tags, val)
+		}
 	case classTags:
 		vals, err := stringList(raw)
 		if err != nil {
@@ -310,6 +347,13 @@ func stringList(raw json.RawMessage) ([]string, error) {
 	return out, nil
 }
 
+func numericRefID(n float64) (int64, error) {
+	if n <= 0 || n >= 1<<63 || n != math.Trunc(n) {
+		return 0, fmt.Errorf("ids are positive whole numbers")
+	}
+	return int64(n), nil
+}
+
 // refList accepts 123, "123", "name", {"id":123,"name":"…","region":"US"}
 // and lists of those.
 func refList(raw json.RawMessage) ([]ref, string, error) {
@@ -323,10 +367,11 @@ func refList(raw json.RawMessage) ([]ref, string, error) {
 	add = func(v any) error {
 		switch x := v.(type) {
 		case float64:
-			if x <= 0 || x != math.Trunc(x) {
-				return fmt.Errorf("ids are positive whole numbers")
+			id, err := numericRefID(x)
+			if err != nil {
+				return err
 			}
-			out = append(out, ref{ID: int64(x)})
+			out = append(out, ref{ID: id})
 		case string:
 			x = strings.TrimSpace(x)
 			if x == "" {
@@ -342,7 +387,11 @@ func refList(raw json.RawMessage) ([]ref, string, error) {
 			if id, ok := x["id"]; ok {
 				switch n := id.(type) {
 				case float64:
-					rf.ID = int64(n)
+					var err error
+					rf.ID, err = numericRefID(n)
+					if err != nil {
+						return err
+					}
 				case string:
 					rf.ID, _ = strconv.ParseInt(n, 10, 64)
 				}
@@ -491,7 +540,8 @@ func parseDateValue(s string) (dateValue, error) {
 
 // evalCtx carries what rule evaluation needs beyond the entry itself.
 type evalCtx struct {
-	now time.Time
+	titleMatches map[string]map[core.RatingKey]bool
+	now          time.Time
 	// providers maps a watchProvider rule (by pointer) to the set of keys
 	// streaming there, fetched from TMDB before evaluation.
 	providers map[*rule]map[core.RatingKey]bool
@@ -506,13 +556,25 @@ type evalCtx struct {
 // keywords were never fetched, say) fails positive conditions and passes
 // negative ones.
 func (r *rule) match(e *entry, ec *evalCtx) bool {
+	if r.field == "group" {
+		return !slices.ContainsFunc(r.children, func(child *rule) bool { return !child.match(e, ec) })
+	}
 	switch r.class {
+	case classTitleText:
+		return ec != nil && ec.titleMatches[r.text][e.key]
+	case classTitle:
+		return setOp(r.op, len(r.tags), func(i int) bool {
+			return r.tags[i] == e.key.String() || r.tags[i] == string(e.itemRef)
+		})
 	case classTags:
 		return r.matchTags(e)
 	case classRefs:
 		return r.matchRefs(e, ec)
 	case classNumber:
 		v, known := r.numberOf(e)
+		if !known && (r.field == "year" || r.field == "decade") {
+			return r.op == "isNot" || r.op == "notIn"
+		}
 		return matchNumber(r.op, r.nums, v, known)
 	case classDate:
 		if r.airDateRule() {
@@ -523,10 +585,13 @@ func (r *rule) match(e *entry, ec *evalCtx) bool {
 			return set != nil && set[e.key]
 		}
 		var ts int64
-		if r.field == "released" {
+		switch r.field {
+		case "released":
 			ts = e.released
-		} else {
-			ts = e.added
+		case "displayAddedAt":
+			ts = e.displayAdded
+		case "addedAt", "etherAdded":
+			ts = e.catalogAdded
 		}
 		if ts == 0 {
 			return false
@@ -549,9 +614,9 @@ func (r *rule) match(e *entry, ec *evalCtx) bool {
 		st := ec.status[e.key]
 		var v bool
 		if r.field == "watched" {
-			v = st.ViewCount > 0
+			v = state.IsWatched(st)
 		} else {
-			v = st.ViewOffset > 0 && st.ViewCount == 0
+			v = state.IsInProgress(st)
 		}
 		if r.op == "isNot" {
 			return v != r.boolVal
@@ -668,11 +733,11 @@ func (r *rule) numberOf(e *entry) (float64, bool) {
 	case "decade":
 		return float64(e.year / 10 * 10), e.year > 0
 	case "rating":
-		return e.rating, e.votes > 0 || e.rating > 0
+		return e.rating, e.rating > 0
 	case "votes":
-		return float64(e.votes), true
+		return float64(e.votes), e.votes > 0
 	case "popularity":
-		return e.pop, true
+		return e.pop, e.pop > 0
 	case "runtime":
 		return float64(e.runtime), e.runtime > 0
 	}
@@ -680,18 +745,18 @@ func (r *rule) numberOf(e *entry) (float64, bool) {
 }
 
 func matchNumber(op string, nums []float64, v float64, known bool) bool {
+	if !known {
+		return false
+	}
 	eq := func(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 	switch op {
 	case "gte":
-		return known && v >= nums[0]
+		return v >= nums[0]
 	case "lte":
-		return known && v <= nums[0]
+		return v <= nums[0]
 	case "between":
-		return known && v >= nums[0] && v <= nums[1]
+		return v >= nums[0] && v <= nums[1]
 	case "is", "in":
-		if !known {
-			return false
-		}
 		for _, n := range nums {
 			if eq(v, n) {
 				return true
@@ -699,9 +764,6 @@ func matchNumber(op string, nums []float64, v float64, known bool) bool {
 		}
 		return false
 	case "isNot", "notIn":
-		if !known {
-			return true
-		}
 		for _, n := range nums {
 			if eq(v, n) {
 				return false

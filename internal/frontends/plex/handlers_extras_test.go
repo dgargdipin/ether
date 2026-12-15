@@ -112,7 +112,7 @@ func TestExtrasListAndDetailXML(t *testing.T) {
 		t.Fatalf("extras: %d %s", rec.Code, body)
 	}
 	for _, want := range []string{
-		`type="clip"`, `subtype="trailer"`, `extraType="1"`, `subtype="featurette"`, `extraType="6"`,
+		`type="clip"`, `subtype="trailer"`, `extraType="1"`, `subtype="featurette"`, `extraType="10"`,
 		`ratingKey="` + fightClubTrailer.Key.String() + `"`, "<Media", "<Part",
 		`parentRatingKey="` + fightClub.Key.String() + `"`,
 	} {

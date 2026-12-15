@@ -166,10 +166,11 @@ func (p *Protocol) LoadCapturedBindings(dir, profile string) error {
 			if a != b && x.Type == y.Type && sharedProvider(x, y) && !distinctEditionSize(m, a, b) {
 				m.ambiguous[a] = true
 				m.ambiguous[b] = true
-				delete(m.sizes, a)
-				delete(m.sizes, b)
 			}
 		}
+	}
+	for id := range m.ambiguous {
+		delete(m.sizes, id)
 	}
 	for id, item := range m.items {
 		if size, ok := m.sizes[id]; ok && !m.ambiguous[id] {

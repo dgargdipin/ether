@@ -3,7 +3,6 @@ package plex
 import (
 	"context"
 	"errors"
-	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +33,10 @@ func TestFrontendWatchSubscriptionFollowsMount(t *testing.T) {
 	change := func(surface core.Protocol, want bool) {
 		t.Helper()
 		if err := watch.Scrobble(state.WithOrigin(ctx, state.Origin{Surface: surface, SuppressMetadataRefresh: surface == "plex"}), ownerUser.ID, core.MovieKey(5)); err != nil {
+			t.Fatal(err)
+		}
+		// Subscribers run on their own queues; wait for this event to land.
+		if err := watch.Flush(ctx); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -93,7 +96,7 @@ func TestFrontendRetainsActiveRequestSessionAndImmutableHostOnRemount(t *testing
 	var releaseOnce sync.Once
 	releaseRequest := func() { releaseOnce.Do(func() { close(release) }) }
 	defer releaseRequest()
-	f.srv.setImages(artworkservice.NewRemoteCache(1024, &http.Client{Transport: heldArtworkTransport{started, release}}))
+	f.srv.setImages(newFixtureArtworkCache(1024, &http.Client{Transport: heldArtworkTransport{started, release}}))
 	adapter := Frontend{Server: f.srv}
 	first, err := adapter.Mount(ctx, frontend.Host{Sessions: firstHost})
 	if err != nil {

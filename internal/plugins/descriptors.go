@@ -190,6 +190,7 @@ func (m *Manager) syncDescriptors(ctx context.Context, r Record) {
 	m.mu.Unlock()
 	m.syncPosterBadgeSets(ctx, r)
 	m.syncLiveFeeds(ctx, r)
+	m.syncSeasons(ctx, r)
 	m.syncFlowsPlugin(ctx, r)
 	if m.deps.Registry != nil {
 		var ds []extend.Descriptor
@@ -223,7 +224,7 @@ func (m *Manager) syncDescriptors(ctx context.Context, r Record) {
 // pluginTool adapts one contributed tool to the catalogue. Read-only tools
 // execute through /ether/tool/{name}; writes return a Proposal whose
 // Apply runs the call after owner approval (SPEC §5.10). Hosted read-only
-// calls carry a host-enforced write restriction; remote tools always require
+// calls carry host-enforced write and network restrictions; remote tools require
 // approval because a sidecar can write independently of the current call.
 func (m *Manager) pluginTool(r Record, tl ToolMeta) tools.Tool {
 	pluginID, name := r.ID, tl.Name

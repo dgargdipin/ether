@@ -1,6 +1,7 @@
 package flows
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,36 +20,88 @@ type ScheduleEntry struct {
 // after for cfg. Monotonic clock readings are stripped so sleep/resume or clock
 // adjustments coalesce missed firings rather than creating a backlog storm.
 func NextScheduleTime(cfg ScheduleTriggerConfig, after time.Time) (time.Time, error) {
-	after = after.Round(0).UTC()
+	schedule, issues := compileSchedule(cfg)
+	if len(issues) != 0 {
+		return time.Time{}, ValidationResult{Errors: issues}
+	}
+	return schedule.Next(after)
+}
 
+type compiledSchedule struct {
+	every time.Duration
+	cron  cronSpec
+	zone  *time.Location
+}
+
+func (s compiledSchedule) Next(after time.Time) (time.Time, error) {
+	after = after.Round(0).UTC()
+	if s.every > 0 {
+		return after.Add(s.every), nil
+	}
+	return s.cron.Next(after.In(s.zone))
+}
+
+func compileSchedule(cfg ScheduleTriggerConfig) (compiledSchedule, []ValidationIssue) {
+	s := compiledSchedule{zone: time.UTC}
+	var issues []ValidationIssue
+	add := func(code, path, message string) {
+		issues = append(issues, ValidationIssue{Code: code, Path: path, Message: message})
+	}
 	hasCron := strings.TrimSpace(cfg.Cron) != ""
 	hasEvery := strings.TrimSpace(cfg.Every) != ""
-	if hasCron == hasEvery {
-		return time.Time{}, fmt.Errorf("flows: schedule trigger requires exactly one of cron or every")
-	}
-
-	if hasEvery {
-		d, err := ParseDuration(strings.TrimSpace(cfg.Every))
-		if err != nil || d <= 0 {
-			return time.Time{}, fmt.Errorf("flows: invalid schedule interval %q", cfg.Every)
+	switch {
+	case hasCron == hasEvery:
+		add("invalid_schedule", "", "schedule trigger requires exactly one of cron or every")
+	case hasCron:
+		var err error
+		s.cron, err = parseCronSpec(cfg.Cron)
+		if err != nil {
+			add("invalid_cron", ".cron", err.Error())
 		}
-		return after.Add(d).UTC(), nil
+	case hasEvery:
+		d, err := ParseDuration(cfg.Every)
+		if err != nil || d <= 0 {
+			add("invalid_interval", ".every", durationIssue(cfg.Every, "schedule interval", time.Minute, time.Duration(1<<63-1)))
+		}
+		s.every = d
 	}
-
-	loc := time.UTC
 	if tz := strings.TrimSpace(cfg.Timezone); tz != "" {
 		var err error
-		loc, err = time.LoadLocation(tz)
+		s.zone, err = time.LoadLocation(tz)
 		if err != nil {
-			return time.Time{}, fmt.Errorf("flows: invalid schedule timezone %q: %w", cfg.Timezone, err)
+			add("invalid_timezone", ".timezone", fmt.Sprintf("unknown timezone %q", cfg.Timezone))
 		}
 	}
+	return s, issues
+}
 
-	spec, err := parseCronSpec(cfg.Cron)
+func scheduleNodeNext(n Node, index int, now time.Time, checkMinInterval bool) (time.Time, ValidationResult) {
+	cfg, err := DecodeConfig[ScheduleTriggerConfig](n)
+	var next time.Time
+	var issues []ValidationIssue
 	if err != nil {
-		return time.Time{}, err
+		issues = []ValidationIssue{{Code: "invalid_config", Message: err.Error()}}
+	} else {
+		schedule, compileIssues := compileSchedule(cfg)
+		issues = compileIssues
+		if checkMinInterval && schedule.every > 0 && schedule.every < time.Minute {
+			issues = append(issues, ValidationIssue{Code: "invalid_interval", Path: ".every", Message: "schedule interval must be at least 1m"})
+		}
+		if len(issues) == 0 {
+			next, err = schedule.Next(now)
+			switch {
+			case errors.Is(err, errNoScheduleTime):
+				issues = []ValidationIssue{{Code: "schedule_no_run", Path: ".cron", Message: err.Error()}}
+			case err != nil:
+				issues = []ValidationIssue{{Code: "schedule_search_failed", Path: ".cron", Message: "The next run could not be found. Try a different day or time."}}
+			}
+		}
 	}
-	return spec.next(after.In(loc))
+	for i := range issues {
+		issues[i].Path = fmt.Sprintf("nodes[%d].config%s", index, issues[i].Path)
+		issues[i].NodeID = n.ID
+	}
+	return next, ValidationResult{Valid: len(issues) == 0, Errors: issues}
 }
 
 type cronSpec struct {
@@ -75,7 +128,7 @@ func parseCronSpec(expr string) (cronSpec, error) {
 	}
 	fields := strings.Fields(expr)
 	if len(fields) != 5 {
-		return cronSpec{}, fmt.Errorf("flows: cron expression must have 5 fields (min hour dom month dow)")
+		return cronSpec{}, fmt.Errorf("cron expression must have 5 fields (min hour dom month dow)")
 	}
 
 	var spec cronSpec
@@ -84,7 +137,7 @@ func parseCronSpec(expr string) (cronSpec, error) {
 
 	mins, err := parseCronField(fields[0], 0, 59)
 	if err != nil {
-		return cronSpec{}, fmt.Errorf("flows: cron minute: %w", err)
+		return cronSpec{}, fmt.Errorf("cron field 1 (%q): %w", fields[0], err)
 	}
 	for _, v := range mins {
 		spec.minute[v] = true
@@ -92,7 +145,7 @@ func parseCronSpec(expr string) (cronSpec, error) {
 
 	hours, err := parseCronField(fields[1], 0, 23)
 	if err != nil {
-		return cronSpec{}, fmt.Errorf("flows: cron hour: %w", err)
+		return cronSpec{}, fmt.Errorf("cron field 2 (%q): %w", fields[1], err)
 	}
 	for _, v := range hours {
 		spec.hour[v] = true
@@ -100,7 +153,7 @@ func parseCronSpec(expr string) (cronSpec, error) {
 
 	doms, err := parseCronField(fields[2], 1, 31)
 	if err != nil {
-		return cronSpec{}, fmt.Errorf("flows: cron day-of-month: %w", err)
+		return cronSpec{}, fmt.Errorf("cron field 3 (%q): %w", fields[2], err)
 	}
 	for _, v := range doms {
 		spec.dom[v] = true
@@ -108,7 +161,7 @@ func parseCronSpec(expr string) (cronSpec, error) {
 
 	months, err := parseCronField(fields[3], 1, 12)
 	if err != nil {
-		return cronSpec{}, fmt.Errorf("flows: cron month: %w", err)
+		return cronSpec{}, fmt.Errorf("cron field 4 (%q): %w", fields[3], err)
 	}
 	for _, v := range months {
 		spec.month[v] = true
@@ -116,7 +169,7 @@ func parseCronSpec(expr string) (cronSpec, error) {
 
 	dows, err := parseCronField(fields[4], 0, 7)
 	if err != nil {
-		return cronSpec{}, fmt.Errorf("flows: cron day-of-week: %w", err)
+		return cronSpec{}, fmt.Errorf("cron field 5 (%q): %w", fields[4], err)
 	}
 	for _, v := range dows {
 		if v == 7 {
@@ -188,47 +241,51 @@ func (s cronSpec) matchesDay(t time.Time) bool {
 	return domMatch && dowMatch
 }
 
-// next finds the earliest UTC instant strictly after after (in its Location)
-// matching s, searching up to 5 years ahead (handles leap years and DST).
-func (s cronSpec) next(after time.Time) (time.Time, error) {
-	loc := after.Location()
-	// Advance to the next whole minute strictly after after.
-	t := after.Truncate(time.Minute).Add(time.Minute).In(loc)
-	limit := after.AddDate(5, 0, 0)
+var (
+	errNoScheduleTime = errors.New("This schedule has no upcoming run. Choose a different day or time.")
+	errScheduleSearch = errors.New("flows: schedule search exceeded iteration bound")
+)
 
-	// Bounded iteration count protects against any pathological TZ/cron combo.
+// Next finds the earliest UTC instant strictly after after in its location.
+func (s cronSpec) Next(after time.Time) (time.Time, error) {
+	loc := after.Location()
+	// Allow the eight-year gap between leap days around a non-leap century.
+	limit := after.AddDate(8, 0, 0)
+	t := after
+
 	for range 100000 {
 		if t.After(limit) {
-			return time.Time{}, fmt.Errorf("flows: cron expression has no matching time within 5 years")
+			return time.Time{}, errNoScheduleTime
 		}
-		if !s.month[int(t.Month())] {
-			y, m := t.Year(), t.Month()+1
-			if m > 12 {
-				y++
-				m = 1
-			}
-			t = time.Date(y, m, 1, 0, 0, 0, 0, loc)
-			continue
+		// Represent civil time in UTC for calendar arithmetic. The offset is
+		// valid only until the next transition, where we recheck all fields.
+		_, offsetSeconds := t.Zone()
+		offset := time.Duration(offsetSeconds) * time.Second
+		wall := t.UTC().Add(offset)
+		var boundary time.Time
+		switch {
+		case !s.month[int(wall.Month())]:
+			boundary = time.Date(wall.Year(), wall.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+		case !s.matchesDay(wall):
+			boundary = wall.Truncate(24 * time.Hour).Add(24 * time.Hour)
+		case !s.hour[wall.Hour()]:
+			boundary = wall.Truncate(time.Hour).Add(time.Hour)
+		case !s.minute[wall.Minute()] || wall.Second() != 0 || wall.Nanosecond() != 0 || !t.After(after):
+			boundary = wall.Truncate(time.Minute).Add(time.Minute)
+		default:
+			return t.UTC(), nil
 		}
-		if !s.matchesDay(t) {
-			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc)
-			continue
+		next := boundary.Add(-offset)
+		_, zoneEnd := t.ZoneBounds()
+		if !zoneEnd.IsZero() && !zoneEnd.After(t) {
+			// POSIX rules can report a synthetic year end early in a
+			// leap year. Recheck at the next UTC day, as in core schedules.
+			zoneEnd = t.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
 		}
-		if !s.hour[t.Hour()] {
-			// Step by an hour in real time or to next local hour boundary,
-			// ensuring strictly forward progress across fall-back DST transitions.
-			nextH := time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, loc)
-			if !nextH.After(t) {
-				nextH = t.Add(time.Hour)
-			}
-			t = nextH
-			continue
+		if !zoneEnd.IsZero() && zoneEnd.Before(next) {
+			next = zoneEnd
 		}
-		if !s.minute[t.Minute()] {
-			t = t.Add(time.Minute).In(loc)
-			continue
-		}
-		return t.UTC(), nil
+		t = next.In(loc)
 	}
-	return time.Time{}, fmt.Errorf("flows: cron search exceeded iteration bound")
+	return time.Time{}, errScheduleSearch
 }

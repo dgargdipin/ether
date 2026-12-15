@@ -81,8 +81,10 @@ type ocFile struct {
 
 // do sends r with a JSON body (when body != nil) and returns the raw
 // answer, or a classified error when the answer is an error object.
-func (p *offcloud) do(ctx context.Context, r apiRequest, body any) (json.RawMessage, error) {
-	r.pace = p.api
+func (p *offcloud) do(ctx context.Context, r apiRequest, body any) (_ json.RawMessage, retErr error) {
+	defer scrubProviderError(ctx, &retErr, p.key)
+	var retryDelay time.Duration
+	r.pace, r.retryDelay = p.api, &retryDelay
 	if r.query == nil {
 		r.query = url.Values{}
 	}
@@ -103,14 +105,22 @@ func (p *offcloud) do(ctx context.Context, r apiRequest, body any) (json.RawMess
 	t := bytes.TrimSpace(data)
 	var e ocError
 	if len(t) > 0 && t[0] == '{' {
-		_ = json.Unmarshal(t, &e)
+		if err := json.Unmarshal(t, &e); err != nil {
+			if status < 200 || status >= 300 {
+				return nil, statusError("offcloud", status, "")
+			}
+			return nil, fmt.Errorf("offcloud: unexpected response: %w", ErrTransport)
+		}
 	}
 	if status >= 200 && status < 300 && e.Error == "" && e.NotAvailable == "" {
 		if len(t) == 0 {
-			return nil, nil
+			if r.path == "/cloud/remove" {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("offcloud: empty response: %w", ErrTransport)
 		}
-		if t[0] != '{' && t[0] != '[' {
-			return nil, errors.New("offcloud: unexpected response")
+		if (t[0] != '{' && t[0] != '[') || !json.Valid(t) {
+			return nil, fmt.Errorf("offcloud: unexpected response: %w", ErrTransport)
 		}
 		return t, nil
 	}
@@ -119,7 +129,11 @@ func (p *offcloud) do(ctx context.Context, r apiRequest, body any) (json.RawMess
 		msg = e.NotAvailable
 	}
 	logProviderResponse(ctx, p.key, status, "", msg)
-	return nil, ocClassify(status, e)
+	err = ocClassify(status, e)
+	if errors.Is(err, ErrRateLimited) {
+		p.api.pauseRefusal(retryDelay)
+	}
+	return nil, err
 }
 
 // ocClassify maps Offcloud errors. Only NOAUTH and the not_available values
@@ -166,14 +180,12 @@ func (p *offcloud) CheckCached(ctx context.Context, hashes []string) (map[string
 			return nil, err
 		}
 		var items []struct {
-			Cached bool `json:"cached"`
+			Cached *bool `json:"cached"`
 		}
 		if err := json.Unmarshal(data, &items); err != nil {
 			return nil, errors.New("offcloud: unexpected cache response")
 		}
-		for i, h := range batch {
-			out[strings.ToLower(h)] = i < len(items) && items[i].Cached
-		}
+		recordPositionalCache(out, batch[:min(len(batch), len(items))], func(i int) *bool { return items[i].Cached })
 	}
 	return out, nil
 }
@@ -273,6 +285,7 @@ func (p *offcloud) files(ctx context.Context, id string) ([]File, error) {
 }
 
 func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var perr error
 		req, perr = prepareAcquire(ctx, p, req, false)
@@ -290,7 +303,11 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 			if err != nil {
 				return nil, err
 			}
-			if !cached[strings.ToLower(req.InfoHash)] {
+			hit, known := cached[strings.ToLower(req.InfoHash)]
+			if !known {
+				return nil, ErrTransient
+			}
+			if !hit {
 				return nil, fmt.Errorf("offcloud: %w", core.ErrNotCached)
 			}
 		}
@@ -307,16 +324,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 		}
 		id, added, state = out.RequestID, true, out.Status
 	}
-	cleanup := func() bool {
-		if added && req.RemoveUncached {
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
-			if req.mayRemove(rctx, id) {
-				return p.Remove(rctx, id) == nil
-			}
-		}
-		return false
-	}
+	cleanup := func() bool { return req.cleanupAdded(ctx, added, id, p.Remove) }
 	for polls := 0; state != "downloaded" && polls < p.opts.ReadyPolls; polls++ {
 		if polls > 0 || state == "" {
 			var err error

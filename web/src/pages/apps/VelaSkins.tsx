@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../components/ConsoleImage";
 import {
   Alert,
   AlertDescription,
@@ -69,11 +70,12 @@ function SkinPreviewCard({ skin }: { skin: VelaSkin }) {
   if (skin.preview && !imgFailed) {
     return (
       <div className="aspect-[16/9] w-full overflow-hidden border-b border-border bg-surface-muted/40">
-        <img
+        <ConsoleImage
           src={skin.preview}
           alt=""
           loading="lazy"
           onError={() => setImgFailed(true)}
+          onUnavailable={() => setImgFailed(true)}
           className="h-full w-full object-cover"
         />
       </div>
@@ -256,6 +258,7 @@ export function VelaSkins({
     <>
       <SettingsSection title={t("Skins")}>
         <SettingsRow
+          setting="vela-default-skin"
           title={t("Default skin")}
           description={t("The look viewers start with. They can choose their own in Vela.")}
           control={
@@ -268,6 +271,7 @@ export function VelaSkins({
           }
         />
         <SettingsRow
+          setting="vela-force-skin"
           title={t("Use this skin for everyone")}
           description={t(
             "Lock Vela to the default skin so viewers cannot switch skins on their own.",
@@ -281,10 +285,7 @@ export function VelaSkins({
           }
         />
         <div className="space-y-4 border-t border-border p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-sm text-fg-muted">
-              {t("Built-in skins and custom .vskin packages installed on this server.")}
-            </p>
+          <div className="flex flex-wrap items-center justify-end gap-3">
             <Button type="button" variant="outline" size="sm" onClick={() => setInstallOpen(true)}>
               <Plus size={14} aria-hidden />
               {t("Install skin")}

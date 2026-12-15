@@ -12,7 +12,7 @@ var _ core.PreferenceFallbackObserver = (*Service)(nil)
 
 // RecordPreferenceFallback also covers opens that reuse Auto without Resolve.
 // Use the same bounded off-request-path queue as ordinary resolve outcomes.
-func (s *Service) RecordPreferenceFallback(_ context.Context, req core.ResolveRequest, played, reason string, retry time.Duration) {
+func (s *Service) RecordPreferenceFallback(ctx context.Context, req core.ResolveRequest, played, reason string, retry time.Duration) {
 	if req.Title == nil {
 		return
 	}
@@ -22,7 +22,9 @@ func (s *Service) RecordPreferenceFallback(_ context.Context, req core.ResolveRe
 	// in the detailed decision, including successful automatic playback.
 	tr.Err = tr.Downgrade
 	s.addTrace(tr)
-	s.queueHistory(tr, nil)
+	if !core.SpeculativeIndexerWork(ctx) && !core.UnattendedIndexerSearch(ctx) {
+		s.queueHistory(tr, nil)
+	}
 }
 
 // PreferredVersionRecovered never searches, ranks the library, or reads storage.
@@ -32,8 +34,9 @@ func (s *Service) PreferredVersionRecovered(title *core.Title, prefer, played st
 	if title == nil {
 		return false
 	}
+	key := searchCacheKey(s.titleSearchRequest(title))
 	s.mu.RLock()
-	e, ok := s.searchCache[searchCacheKey(searchRequestFor(title))]
+	e, ok := s.searchCache[key]
 	s.mu.RUnlock()
 	if !ok || !e.refreshed.After(since) || !s.now().Before(e.expires) {
 		return false

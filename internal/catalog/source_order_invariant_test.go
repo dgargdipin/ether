@@ -233,3 +233,33 @@ func TestAllocatedSourceAliasKeepsCanonicalWatchIdentity(t *testing.T) {
 		t.Fatalf("alias stopped resolving: %+v %v", alias, err)
 	}
 }
+
+func TestReleaseSplitFromMirroredAiredSeason(t *testing.T) {
+	layout := EpisodeLayout{Seasons: map[int]core.RatingKey{1: 1}, Complete: map[int]bool{1: true}}
+	aired := time.Date(2014, 10, 4, 0, 0, 0, 0, time.UTC)
+	for n := 1; n <= 25; n++ {
+		if n == 13 {
+			aired = aired.AddDate(0, 3, 0)
+		}
+		layout.Episodes = append(layout.Episodes, EpisodeCoordinate{Season: 1, Episode: n, AirDate: aired})
+		aired = aired.AddDate(0, 0, 7)
+	}
+	episodes, ok := consecutiveSplitEpisodes(layout, false)
+	if !ok {
+		t.Fatal("full aired season rejected")
+	}
+	for _, n := range []int{12, 20, 21} {
+		part := splitAtBroadcastBreak(episodes, n)
+		if n == 12 {
+			if part.Season != 0 {
+				t.Fatalf("first cour was renumbered: %+v", part)
+			}
+		} else if part.Season != 2 || part.Offset != 12 || part.Length != 13 || !part.RequireTitle {
+			t.Fatalf("episode %d: wrong split %+v", n, part)
+		}
+	}
+	layout.Complete[1] = false
+	if _, ok := consecutiveSplitEpisodes(layout, false); ok {
+		t.Fatal("incomplete season accepted as split evidence")
+	}
+}

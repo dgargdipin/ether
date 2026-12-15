@@ -15,11 +15,15 @@ import (
 // shared startup slots, and a bounded overlap that preserves the old output
 // until the requested replacement segment has actually been published.
 func TestABRRungHandoff(t *testing.T) {
-	for _, protocol := range []string{ContainerMPEGTS, ContainerFMP4, core.ProtocolDASH} {
-		t.Run(protocol, func(t *testing.T) {
+	for _, tc := range []struct{ protocol, accel string }{
+		{ContainerMPEGTS, AccelNone}, {ContainerFMP4, AccelNone}, {core.ProtocolDASH, AccelNone},
+		{ContainerFMP4, AccelVideoToolbox},
+	} {
+		protocol := tc.protocol
+		t.Run(protocol+"/"+tc.accel, func(t *testing.T) {
 			fr := newFakeRunner()
 			fr.segDelay = 200 * time.Millisecond
-			m := newTestManager(t, fr, config.Transcode{ABRLadder: true, FastStart: true, FastStartSegments: 2, FastStartSegment: config.Duration(2 * time.Second)})
+			m := newTestManager(t, fr, config.Transcode{HWAccel: tc.accel, ABRLadder: true, FastStart: true, FastStartSegments: 2, FastStartSegment: config.Duration(2 * time.Second)})
 			req := ladderEncodeRequest(t, "handoff-"+protocol, 2*time.Minute)
 			if protocol == core.ProtocolDASH {
 				req.Protocol = core.ProtocolDASH
@@ -61,7 +65,6 @@ func TestABRRungHandoff(t *testing.T) {
 			if s.isDASH() {
 				target = 2
 			}
-			started := time.Now()
 			done := make(chan *httptest.ResponseRecorder, 1)
 			go func() { done <- fetch(target, 1) }()
 			deadline := time.Now().Add(time.Second)
@@ -71,12 +74,13 @@ func TestABRRungHandoff(t *testing.T) {
 			if fr.startCount() != before+1 {
 				t.Fatalf("switch start count %d -> %d", before, fr.startCount())
 			}
-			if old.wasKilled() {
-				t.Fatal("previous rendition killed before replacement produced requested segment")
+			if tc.accel == AccelNone && old.wasKilled() {
+				t.Fatal("software rendition killed before replacement produced requested segment")
+			}
+			if tc.accel != AccelNone && !old.wasKilled() {
+				t.Fatal("replacement hardware encoder started before the previous rendition was killed")
 			}
 			w := <-done
-			elapsed := time.Since(started)
-			t.Logf("requested segment 1 ready after %s", elapsed)
 			if w.Code != 200 {
 				t.Fatalf("handoff status=%d", w.Code)
 			}
@@ -88,7 +92,12 @@ func TestABRRungHandoff(t *testing.T) {
 					t.Fatal("DASH switch did not seek to requested slot")
 				}
 			} else {
-				mustContain(t, args, "-start_number 1", "-ss 2.000")
+				mustContain(t, args, "-start_number 1")
+				if tc.accel == AccelNone {
+					mustContain(t, args, "trim=start=2.000")
+				} else {
+					mustContain(t, args, "-ss 2.000")
+				}
 			}
 			deadline = time.Now().Add(time.Second)
 			for !old.wasKilled() && time.Now().Before(deadline) {

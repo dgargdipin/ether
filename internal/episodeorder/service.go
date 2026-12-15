@@ -3,19 +3,20 @@
 package episodeorder
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/reqmemo"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
@@ -23,6 +24,7 @@ import (
 func init() {
 	store.Register("episodeorder", 1, `CREATE TABLE episodeorder_preferences(user_id INTEGER NOT NULL,show_key INTEGER NOT NULL,group_id TEXT NOT NULL,specials TEXT NOT NULL DEFAULT 'last',PRIMARY KEY(user_id,show_key)); CREATE TABLE episodeorder_groups(id TEXT PRIMARY KEY,body TEXT NOT NULL,updated_at INTEGER NOT NULL);`)
 	store.Register("episodeorder", 2, `CREATE TABLE episodeorder_release_preferences(show_key INTEGER PRIMARY KEY,mode TEXT NOT NULL,group_id TEXT NOT NULL);`)
+	store.Register("episodeorder", 3, `CREATE INDEX episodeorder_preferences_hidden ON episodeorder_preferences(user_id, show_key) WHERE specials='hidden';`)
 }
 
 type Source interface {
@@ -39,19 +41,20 @@ type cachedLayout struct {
 	expires time.Time
 }
 type Service struct {
-	db         *sql.DB
-	source     Source
-	catalog    core.Catalog
-	mu         sync.Mutex
-	cache      map[string]cachedLayout
-	generation uint64 // changes whenever preferences invalidate in-flight layouts
+	db          *sql.DB
+	source      Source
+	catalog     core.Catalog
+	mu          sync.Mutex
+	cache       map[string]cachedLayout
+	groupsCache map[string]groupSnapshot
+	generation  uint64 // changes whenever preferences or groups invalidate in-flight layouts
 
 	invalMu sync.Mutex
 	inval   *clusterbus.Invalidator // nil on a standalone server
 }
 
 // SetBus connects the cluster bus (nil disconnects): preference changes on
-// any node drop every node's cached episode layouts.
+// any node and changed group bodies drop every node's cached episode layouts.
 func (s *Service) SetBus(bus clusterbus.Bus) {
 	iv := clusterbus.NewInvalidator(bus, "episodeorder", nil, func(context.Context, []string, bool) { s.invalidate() })
 	s.invalMu.Lock()
@@ -170,6 +173,62 @@ func (s *Service) Customized(ctx context.Context, u *core.User) (bool, error) {
 	return custom, err
 }
 
+// HiddenSpecials returns the stored episodes removed by the effective specials
+// preference. The preference rows drive the query, so an alternate layout on
+// one show never forces a traversal of unrelated shows or episodes.
+func (s *Service) HiddenSpecials(ctx context.Context, u *core.User) ([]core.RatingKey, error) {
+	if !s.groupsConfigured() {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT e.key, e.show_key
+ FROM episodeorder_preferences p
+ CROSS JOIN catalog_titles e
+ LEFT JOIN catalog_episode_order o ON o.show_key=p.show_key
+ WHERE p.user_id IN (0,?) AND p.specials='hidden'
+ AND p.show_key<? AND e.key<?
+ AND e.show_key=p.show_key AND e.type='episode' AND e.season=0
+ AND (o.show_key IS NULL OR (o.provider='tmdb' AND o.order_kind='aired'))
+ AND (p.user_id<>0 OR NOT EXISTS (
+   SELECT 1 FROM episodeorder_preferences own WHERE own.user_id=? AND own.show_key=p.show_key AND own.user_id<>0
+ ))`, userID(u), int64(core.ShowKey(0))+core.AllocatedTitleBase, core.AllocatedEpisodeBase, userID(u))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type special struct{ key, show core.RatingKey }
+	var candidates []special
+	for rows.Next() {
+		var item special
+		if err := rows.Scan(&item.key, &item.show); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, item)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	allowed := map[core.RatingKey]bool{}
+	var keys []core.RatingKey
+	for _, item := range candidates {
+		hide, known := allowed[item.show]
+		if !known {
+			title, err := s.overlayShow(ctx, item.show)
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
+				return nil, err
+			}
+			hide = title != nil && allowsViewerOrder(*title)
+			allowed[item.show] = hide
+		}
+		if hide {
+			keys = append(keys, item.key)
+		}
+	}
+	return keys, nil
+}
+
 // Grouped reports which of the shows present an alternate episode group to
 // the viewer: their own preference, else the owner's default. A show without
 // one keeps the canonical season tree, so a list can render it from the
@@ -273,7 +332,7 @@ func (s *Service) Save(ctx context.Context, user int64, show core.RatingKey, p P
 		if !valid {
 			return fmt.Errorf("episode group does not belong to show")
 		}
-		if _, e = s.group(ctx, p.GroupID); e != nil {
+		if _, e = s.group(ctx, p.GroupID, false); e != nil {
 			return e
 		}
 	}
@@ -287,49 +346,138 @@ func (s *Service) Reset(ctx context.Context, user int64, show core.RatingKey) er
 	return e
 }
 
-// MetadataGroup reads the existing shared group cache after verifying show ownership.
+// MetadataGroup reads the shared group cache after verifying show ownership.
 func (s *Service) MetadataGroup(ctx context.Context, id int64, groupID string) (*tmdb.EpisodeGroup, error) {
-	if s.source == nil || id <= 0 {
-		return nil, core.ErrUnsupported
-	}
-	groups, err := s.source.EpisodeGroups(ctx, id)
+	g, err := s.metadataGroup(ctx, id, groupID)
 	if err != nil {
 		return nil, err
 	}
-	for _, group := range groups {
-		if group.ID == groupID {
-			return s.group(ctx, groupID)
-		}
+	var raw tmdb.EpisodeGroup
+	if err := json.Unmarshal([]byte(g.body), &raw); err != nil {
+		return nil, err
 	}
-	return nil, core.ErrNotFound
+	return &raw, nil
 }
 
-func (s *Service) group(ctx context.Context, id string) (*tmdb.EpisodeGroup, error) {
+func (s *Service) MetadataGroupMapping(ctx context.Context, id int64, groupID string) (*tmdb.GroupMapping, error) {
+	g, err := s.metadataGroup(ctx, id, groupID)
+	return g.mapping, err
+}
+
+func (s *Service) metadataGroup(ctx context.Context, id int64, groupID string) (groupSnapshot, error) {
+	if s.source == nil || id <= 0 {
+		return groupSnapshot{}, core.ErrUnsupported
+	}
+	groups, err := s.source.EpisodeGroups(ctx, id)
+	if err != nil {
+		return groupSnapshot{}, err
+	}
+	for _, group := range groups {
+		if group.ID == groupID {
+			return s.group(ctx, groupID, false)
+		}
+	}
+	return groupSnapshot{}, core.ErrNotFound
+}
+
+type groupSnapshot struct {
+	body    string
+	mapping *tmdb.GroupMapping
+}
+
+// group reads the database before using the parsed cache, so a node always
+// validates the body currently committed by any writer.
+func (s *Service) group(ctx context.Context, id string, cachedOnly bool) (groupSnapshot, error) {
 	var body string
 	var at int64
-	if e := s.db.QueryRowContext(ctx, `SELECT body,updated_at FROM episodeorder_groups WHERE id=?`, id).Scan(&body, &at); e == nil && !core.MetadataRefreshRequested(ctx) && time.Since(time.Unix(at, 0)) < 24*time.Hour {
-		var g tmdb.EpisodeGroup
-		if json.Unmarshal([]byte(body), &g) == nil {
-			return &g, nil
+	err := s.db.QueryRowContext(ctx, `SELECT body,updated_at FROM episodeorder_groups WHERE id=?`, id).Scan(&body, &at)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return groupSnapshot{}, err
+	}
+	cached := s.decodeGroup(id, body)
+	force := core.MetadataRefreshRequested(ctx)
+	if cachedOnly || (cached.mapping != nil && !force && time.Since(time.Unix(at, 0)) < 24*time.Hour) {
+		return cached, nil
+	}
+	raw, err := s.source.EpisodeGroup(ctx, id)
+	if err != nil {
+		if cached.mapping != nil {
+			return cached, nil
+		}
+		return groupSnapshot{}, err
+	}
+	mapping, err := tmdb.NormalizeEpisodeGroup(raw)
+	if err != nil {
+		if cached.mapping != nil && !force {
+			return cached, nil
+		}
+		return groupSnapshot{}, err
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return groupSnapshot{}, err
+	}
+	next := groupSnapshot{body: string(encoded), mapping: mapping}
+	now := time.Now().Unix()
+	// A concurrent writer may have replaced the body while we were fetching.
+	// Keep its result rather than overwrite it with an older response.
+	result, err := s.db.ExecContext(ctx, `INSERT INTO episodeorder_groups(id,body,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at WHERE episodeorder_groups.body=? AND episodeorder_groups.body<>excluded.body`, id, next.body, now, body)
+	if err != nil {
+		return groupSnapshot{}, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return groupSnapshot{}, err
+	}
+	if changed > 0 {
+		s.changed()
+	} else {
+		err := s.db.QueryRowContext(ctx, `SELECT body FROM episodeorder_groups WHERE id=?`, id).Scan(&body)
+		if err != nil {
+			return groupSnapshot{}, err
+		}
+		if body != next.body {
+			winner := s.decodeGroup(id, body)
+			if winner.mapping == nil {
+				return groupSnapshot{}, fmt.Errorf("invalid episode order")
+			}
+			return winner, nil
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE episodeorder_groups SET updated_at=? WHERE id=? AND body=?`, now, id, next.body); err != nil {
+			return groupSnapshot{}, err
 		}
 	}
-	g, e := s.source.EpisodeGroup(ctx, id)
-	if e != nil {
-		var stale tmdb.EpisodeGroup
-		if body != "" && json.Unmarshal([]byte(body), &stale) == nil {
-			return &stale, nil
-		}
-		return nil, e
+	s.rememberGroup(id, next)
+	return next, nil
+}
+
+func (s *Service) decodeGroup(id, body string) groupSnapshot {
+	if body == "" {
+		return groupSnapshot{}
 	}
-	if len(g.Groups) > 999 {
-		return nil, fmt.Errorf("too many episode groups")
+	s.mu.Lock()
+	cached := s.groupsCache[id]
+	s.mu.Unlock()
+	if cached.body == body {
+		return cached
 	}
-	b, e := json.Marshal(g)
-	if e != nil {
-		return nil, e
+	var raw tmdb.EpisodeGroup
+	var mapping *tmdb.GroupMapping
+	if json.Unmarshal([]byte(body), &raw) == nil {
+		mapping, _ = tmdb.NormalizeEpisodeGroup(&raw)
 	}
-	_, e = s.db.ExecContext(ctx, `INSERT INTO episodeorder_groups(id,body,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at`, id, string(b), time.Now().Unix())
-	return g, e
+	g := groupSnapshot{body: body, mapping: mapping}
+	s.rememberGroup(id, g)
+	return g
+}
+
+func (s *Service) rememberGroup(id string, g groupSnapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.groupsCache == nil || len(s.groupsCache) >= 64 {
+		s.groupsCache = make(map[string]groupSnapshot)
+	}
+	s.groupsCache[id] = g
 }
 
 // Presentation seasons use a reserved range; no synthetic episode key is ever
@@ -342,9 +490,9 @@ type position struct {
 	name            string
 }
 type layout struct {
-	positions map[core.RatingKey]position
-	seasons   []core.Title
-	episodes  []core.Title
+	positions  map[core.RatingKey]position
+	seasons    []core.Title
+	preference Preference
 }
 
 func userID(u *core.User) int64 {
@@ -381,10 +529,10 @@ func (s *Service) overlayShow(ctx context.Context, key core.RatingKey) (*core.Ti
 	})
 }
 func (s *Service) layout(ctx context.Context, u *core.User, k core.RatingKey) (*layout, error) {
-	l, _, err := s.layoutWithPref(ctx, u, k)
+	l, _, err := s.layoutWithPref(ctx, u, k, nil)
 	return l, err
 }
-func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.RatingKey) (*layout, Preference, error) {
+func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.RatingKey, loadEpisodes func() ([]core.Title, error)) (*layout, Preference, error) {
 	if k.Allocated() || !s.groupsConfigured() {
 		return nil, Preference{Specials: "last"}, nil
 	}
@@ -402,7 +550,7 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 		if err != nil || st == nil || !allowsViewerOrder(*st) {
 			return nil, Preference{}, err
 		}
-		return cached.value, Preference{}, nil
+		return cached.value, cached.value.preference, nil
 	}
 	p, e := s.Preference(ctx, userID(u), show)
 	if e != nil {
@@ -415,24 +563,29 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 	if e != nil || st == nil || !allowsViewerOrder(*st) {
 		return nil, Preference{}, e
 	}
-	g, e := s.group(ctx, p.GroupID)
+	g, e := s.group(ctx, p.GroupID, false)
 	if errors.Is(e, tmdb.ErrNoKey) {
 		return nil, p, nil
 	}
 	if e != nil {
 		return nil, p, e
 	}
-	eps, e := s.catalog.Grandchildren(ctx, show)
+	if loadEpisodes == nil {
+		loadEpisodes = s.episodeLoader(ctx, show)
+	}
+	eps, e := loadEpisodes()
 	if e != nil {
 		return nil, p, e
 	}
-	out := &layout{positions: map[core.RatingKey]position{}}
+	out := &layout{positions: map[core.RatingKey]position{}, preference: p}
 	byKey := map[core.RatingKey]core.Title{}
+	byID := map[int64]core.Title{}
 	for _, ep := range eps {
 		byKey[ep.Key] = ep
+		if ep.IDs.TMDB > 0 {
+			byID[ep.IDs.TMDB] = ep
+		}
 	}
-	groups := append([]tmdb.EpisodeSubgroup(nil), g.Groups...)
-	sort.SliceStable(groups, func(i, j int) bool { return groups[i].Order < groups[j].Order })
 	addSeason := func(n int, name string, kids []core.Title) {
 		if len(kids) == 0 {
 			return
@@ -448,28 +601,27 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 			added = st.DateAdded(now)
 		}
 		out.seasons = append(out.seasons, core.Title{Key: core.SeasonKey(show.TMDB(), n), Type: core.TypeSeason, ParentKey: show, ShowKey: show, ShowIDs: st.IDs, ShowTitle: st.Title, Title: name, SeasonTitle: name, Season: n, ChildCount: len(kids), LeafCount: len(kids), PosterPath: st.PosterPath, BackdropPath: st.BackdropPath, ContentRating: st.ContentRating, AddedAt: added})
-		out.episodes = append(out.episodes, kids...)
 	}
-	for i, group := range groups {
-		ordered := append([]tmdb.OrderedEpisode(nil), group.Episodes...)
-		sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Order < ordered[j].Order })
+	season := virtualBase
+	for group := range g.mapping.Seasons() {
 		var kids []core.Title
-		for _, ep := range ordered {
-			key := core.EpisodeKey(show.TMDB(), ep.SeasonNumber, ep.EpisodeNumber)
-			t, ok := byKey[key]
+		for ep := range group.Episodes() {
+			t, ok := byID[ep.ID]
 			if !ok {
-				continue
+				key := core.EpisodeKey(show.TMDB(), ep.Aired.Season, ep.Aired.Episode)
+				t, ok = byKey[key]
+				if !ok || (ep.ID > 0 && t.IDs.TMDB > 0 && ep.ID != t.IDs.TMDB) {
+					continue
+				}
 			}
-			if _, seen := out.positions[key]; seen {
-				continue
-			}
-			if ep.SeasonNumber == 0 && p.Specials == "hidden" {
+			if _, seen := out.positions[t.Key]; seen || (t.Season == 0 && p.Specials == "hidden") {
 				continue
 			}
 			kids = append(kids, t)
-			out.positions[key] = position{virtualBase + i, len(kids), group.Name}
+			out.positions[t.Key] = position{season, len(kids), group.Name}
 		}
-		addSeason(virtualBase+i, group.Name, kids)
+		addSeason(season, group.Name, kids)
+		season++
 	}
 	var specials, other []core.Title
 	for _, ep := range eps {
@@ -496,7 +648,6 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 		if p.Specials == "first" {
 			last := out.seasons[len(out.seasons)-1]
 			out.seasons = append([]core.Title{last}, out.seasons[:len(out.seasons)-1]...)
-			out.episodes = append(specials, out.episodes[:len(out.episodes)-len(specials)]...)
 		}
 	}
 	s.mu.Lock()
@@ -561,32 +712,47 @@ func (s *Service) CachedVirtualSeason(ctx context.Context, u *core.User, k core.
 	}
 	return nil, core.ErrNotFound
 }
+
+// The cold layout and its caller can share one read. A warm layout only
+// supplies coordinates and season summaries, never cached episode titles.
+func (s *Service) episodeLoader(ctx context.Context, show core.RatingKey) func() ([]core.Title, error) {
+	return sync.OnceValues(func() ([]core.Title, error) {
+		return s.catalog.Grandchildren(ctx, show)
+	})
+}
+
 func (s *Service) Children(ctx context.Context, u *core.User, k core.RatingKey) ([]core.Title, error) {
 	if k.Kind() != core.KindShow && k.Kind() != core.KindSeason {
 		return s.catalog.Children(ctx, k)
 	}
-	l, pref, e := s.layoutWithPref(ctx, u, k)
-	if e != nil || l == nil {
-		if e != nil {
-			return nil, e
-		}
+	load := s.episodeLoader(ctx, showKey(k))
+	l, pref, err := s.layoutWithPref(ctx, u, k, load)
+	if err != nil {
+		return nil, err
+	}
+	if l == nil {
 		return s.canonicalChildren(ctx, k, pref)
 	}
 	if k.Kind() == core.KindShow {
-		return l.seasons, nil
+		return slices.Clone(l.seasons), nil
 	}
-	var out []core.Title
-	for _, ep := range l.episodes {
-		if l.positions[ep.Key].season == k.Season() {
-			out = append(out, ep)
+	items, err := load()
+	if err != nil {
+		return nil, err
+	}
+	var children []core.Title
+	for _, ep := range items {
+		if pos, ok := l.positions[ep.Key]; ok && pos.season == k.Season() {
+			children = append(children, ep)
 		}
 	}
-	return out, nil
+	return orderTitles(pref, children, l.positions), nil
 }
+
 func (s *Service) canonicalChildren(ctx context.Context, k core.RatingKey, p Preference) ([]core.Title, error) {
-	items, e := s.catalog.Children(ctx, k)
-	if e != nil {
-		return nil, e
+	items, err := s.catalog.Children(ctx, k)
+	if err != nil {
+		return nil, err
 	}
 	if k.Allocated() || (len(items) > 0 && !allowsViewerOrder(items[0])) {
 		return items, nil
@@ -595,72 +761,74 @@ func (s *Service) canonicalChildren(ctx context.Context, k core.RatingKey, p Pre
 		return nil, nil
 	}
 	if k.Kind() == core.KindShow {
-		var special, normal []core.Title
-		for _, t := range items {
-			if t.Season == 0 {
-				special = append(special, t)
-			} else {
-				normal = append(normal, t)
-			}
-		}
-		if p.Specials == "hidden" {
-			return normal, nil
-		}
-		if p.Specials == "first" {
-			return append(special, normal...), nil
-		}
-		return append(normal, special...), nil
+		return orderTitles(p, items, nil), nil
 	}
 	return items, nil
 }
-func (s *Service) Grandchildren(ctx context.Context, u *core.User, k core.RatingKey) ([]core.Title, error) {
-	l, pref, e := s.layoutWithPref(ctx, u, k)
-	if e != nil {
-		return nil, e
-	}
-	if l != nil {
-		return l.episodes, nil
-	}
-	items, e := s.catalog.Grandchildren(ctx, k)
-	if e != nil {
-		return nil, e
-	}
-	return orderUngroupedEpisodes(pref, items), nil
-}
 
-// OrderStoredGrandchildren presents an already loaded canonical episode set.
-// It lets batched browse reads preserve Specials preferences without loading
-// every show's full catalogue metadata again.
-func (s *Service) OrderStoredGrandchildren(ctx context.Context, u *core.User, k core.RatingKey, items []core.Title) ([]core.Title, error) {
-	l, pref, err := s.layoutWithPref(ctx, u, k)
+func (s *Service) Grandchildren(ctx context.Context, u *core.User, k core.RatingKey) ([]core.Title, error) {
+	load := s.episodeLoader(ctx, showKey(k))
+	l, pref, err := s.layoutWithPref(ctx, u, k, load)
 	if err != nil {
 		return nil, err
 	}
-	if l != nil {
-		return l.episodes, nil
+	if l == nil && k.Kind() != core.KindShow {
+		load = s.episodeLoader(ctx, k)
 	}
-	return orderUngroupedEpisodes(pref, items), nil
+	items, err := load()
+	if err != nil {
+		return nil, err
+	}
+	return orderTitles(pref, items, l.episodePositions()), nil
 }
 
-func orderUngroupedEpisodes(p Preference, items []core.Title) []core.Title {
-	if len(items) > 0 && !allowsViewerOrder(items[0]) {
-		return items
+// OrderStoredGrandchildren presents only the canonical episodes supplied by the caller.
+func (s *Service) OrderStoredGrandchildren(ctx context.Context, u *core.User, k core.RatingKey, items []core.Title) ([]core.Title, error) {
+	l, pref, err := s.layoutWithPref(ctx, u, k, nil)
+	if err != nil {
+		return nil, err
 	}
-	var special, normal []core.Title
-	for _, t := range items {
-		if t.Season == 0 {
-			special = append(special, t)
-		} else {
-			normal = append(normal, t)
-		}
+	return orderTitles(pref, items, l.episodePositions()), nil
+}
+
+func (l *layout) episodePositions() map[core.RatingKey]position {
+	if l == nil {
+		return nil
+	}
+	return l.positions
+}
+
+// orderTitles preserves the source order for tied or unpositioned titles.
+// Grouped specials retain their group placement unless hidden.
+func orderTitles(p Preference, items []core.Title, positions map[core.RatingKey]position) []core.Title {
+	out := slices.Clone(items)
+	if len(items) == 0 || !allowsViewerOrder(items[0]) {
+		return out
 	}
 	if p.Specials == "hidden" {
-		return normal
+		out = slices.DeleteFunc(out, func(t core.Title) bool { return t.Season == 0 })
 	}
-	if p.Specials == "first" {
-		return append(special, normal...)
+	rank := func(t core.Title) (int, int) {
+		if pos, ok := positions[t.Key]; ok && pos.season != 0 {
+			return pos.season, pos.episode
+		}
+		if t.Season == 0 {
+			if p.Specials == "first" {
+				return -1, 0
+			}
+			return remainder + 1, 0
+		}
+		return remainder, 0
 	}
-	return append(normal, special...)
+	slices.SortStableFunc(out, func(a, b core.Title) int {
+		aSeason, aEpisode := rank(a)
+		bSeason, bEpisode := rank(b)
+		if aSeason != bSeason {
+			return cmp.Compare(aSeason, bSeason)
+		}
+		return cmp.Compare(aEpisode, bEpisode)
+	})
+	return out
 }
 
 // Position returns only presentation fields, leaving the catalogue title intact.
@@ -685,40 +853,18 @@ func (s *Service) SearchNumbering(ctx context.Context, show core.RatingKey, seas
 	if err != nil || p.Mode != "group" {
 		return 0, 0, err
 	}
-	var g *tmdb.EpisodeGroup
-	if cachedOnly {
-		var body string
-		if err := s.db.QueryRowContext(ctx, `SELECT body FROM episodeorder_groups WHERE id=?`, p.GroupID).Scan(&body); err != nil {
-			return 0, 0, nil
-		}
-		g = &tmdb.EpisodeGroup{}
-		if json.Unmarshal([]byte(body), g) != nil {
-			return 0, 0, nil
-		}
-	} else {
-		g, err = s.group(ctx, p.GroupID)
-	}
-	if err != nil {
+	g, err := s.group(ctx, p.GroupID, cachedOnly)
+	if err != nil || g.mapping == nil {
 		return 0, 0, err
 	}
-	seasonOffset := tmdb.GroupSeasonOffset(g)
-	var found bool
-	var sn, en int
-	for _, group := range g.Groups {
-		for _, ep := range group.Episodes {
-			if ep.SeasonNumber == season && ep.EpisodeNumber == episode {
-				if found {
-					return 0, 0, nil
-				} // ambiguous membership
-				found = true
-				sn, en = group.Order+seasonOffset, ep.Order+1
-			}
-		}
+	ep, ok := g.mapping.ByAired(core.EpisodeNumber{Season: season, Episode: episode})
+	if !ok {
+		return 0, 0, nil
 	}
-	return sn, en, nil
+	return ep.Number.Season, ep.Number.Episode, nil
 }
 
-// Generation changes when episode layout preferences are invalidated.
+// Generation changes when episode layouts are invalidated.
 func (s *Service) Generation() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()

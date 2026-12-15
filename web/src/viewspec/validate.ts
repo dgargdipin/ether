@@ -34,7 +34,10 @@ function normalize(value: unknown): unknown {
   if (!isObj(value)) return value;
   const out: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value)) {
-    if ((key === "widget" || key === "frame") && typeof child === "string") {
+    if (key === "props") {
+      // AppKit treats widget and frame props as opaque data.
+      out[key] = child;
+    } else if ((key === "widget" || key === "frame") && typeof child === "string") {
       out[key] = child
         .replace(/^ether\./, "ether-")
         .replace(/([a-z])([A-Z])/g, "$1-$2")
@@ -46,18 +49,29 @@ function normalize(value: unknown): unknown {
   return out;
 }
 
-/** The Ether plugin rules, walked over the raw document. */
+/** Class-name fields are forbidden in the whole document, including props. */
+function rejectClassFields(raw: unknown, errors: string[]): void {
+  const pending = [{ value: raw, path: "" }];
+  while (pending.length > 0) {
+    const { value, path } = pending.pop()!;
+    if (value === null || typeof value !== "object") continue;
+    for (const [key, child] of Object.entries(value)) {
+      const childPath = path ? `${path}.${key}` : key;
+      if (CLASS_FIELDS.has(key)) {
+        errors.push(`${childPath}: class-name fields are not allowed in plugin documents`);
+      }
+      pending.push({ value: child, path: childPath });
+    }
+  }
+}
+
+/** Apply Ether's widget, frame and block rules at schema positions. */
 function etherRules(value: unknown, path: string, errors: string[]): void {
   if (Array.isArray(value)) {
     value.forEach((item, i) => etherRules(item, `${path}.${i}`, errors));
     return;
   }
   if (!isObj(value)) return;
-  for (const key of Object.keys(value)) {
-    if (CLASS_FIELDS.has(key)) {
-      errors.push(`${path}.${key}: class-name fields are not allowed in plugin documents`);
-    }
-  }
   const kind = value.kind;
   if (kind === "widget" || (typeof value.widget === "string" && !("kind" in value))) {
     const name = value.widget;
@@ -111,7 +125,7 @@ function etherRules(value: unknown, path: string, errors: string[]): void {
     errors.push(`${path}.variant: plugin tables use the app variant`);
   }
   for (const [key, child] of Object.entries(value)) {
-    etherRules(child, path ? `${path}.${key}` : key, errors);
+    if (key !== "props") etherRules(child, path ? `${path}.${key}` : key, errors);
   }
 }
 
@@ -122,8 +136,11 @@ function etherRules(value: unknown, path: string, errors: string[]): void {
  */
 export function validatePluginSpec(raw: unknown): PluginSpecValidation {
   const errors: string[] = [];
-  etherRules(raw, "", errors);
+  rejectClassFields(raw, errors);
+  // AppKit measures string limits (including the 200-unit field path limit)
+  // in Unicode code points, the same unit as the Go validator.
   const structural = validateSpec(normalize(raw));
+  if (structural.ok) etherRules(raw, "", errors);
   if (!structural.ok) errors.push(...structural.errors);
   if (errors.length > 0 || !structural.ok) return { ok: false, errors };
   // The structural pass ran on a name-normalized copy; hand back the real

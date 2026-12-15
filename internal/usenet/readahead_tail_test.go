@@ -84,7 +84,7 @@ func (r *tailRig) queue(t *testing.T) {
 			t.Fatal("admission")
 		}
 		key := bodyKey{id: id, prio: core.PriorityReadahead}
-		fctx, cancel := context.WithCancel(context.Background())
+		fctx, cancel := context.WithCancelCause(context.Background())
 		fl := &bodyFlight{key: key, ctx: fctx, cancel: cancel, done: make(chan struct{}), waiters: 1}
 		fl.raised = true // queued past the stream's connections
 		p.bodyFlights[key] = fl

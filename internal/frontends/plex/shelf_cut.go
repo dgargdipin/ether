@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -84,6 +85,9 @@ func (s *Server) shelfScopeHash(pr *Request, rev frontend.HomeRevision) string {
 	data, _ := json.Marshal([]any{json.RawMessage(user), pr.User != nil && pr.User.Delegated, policy,
 		pr.Language, pr.Product, pr.Version, pr.Platform, pr.PlatformVersion,
 		pr.Device, pr.Model, pr.ProfileExtra, pr.ClientCapabilities, pr.Remote})
+	if pr.RowLocale != "" && pr.RowLocale != "en" {
+		data = append(data, pr.RowLocale...)
+	}
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
@@ -206,7 +210,7 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 	}
 	s.shelfMu.Unlock()
 	if persist && ctx.Err() == nil {
-		s.stageShelf(ctx, shelfWrite{generation: generation, scope: g.scope, path: g.path, keys: g.keys, expires: now.Add(shelfRetention).Unix()})
+		s.stageShelf(ctx, shelfWrite{generation: generation, scope: g.scope, path: g.path, keys: g.keys, expires: now.Add(shelfRetention).Unix(), at: now})
 	}
 
 	return g.items, generation, nil
@@ -354,27 +358,43 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 			writeHTTPError(w, http.StatusNotFound)
 			return true
 		}
-		for i, key := range requested {
-			if keys[i] != key {
+		// Presentation may omit cards from the generation's visible page.
+		// Accept an ordered subset of the same authorized membership.
+		remaining := keys
+		for _, key := range requested {
+			i := slices.Index(remaining, key)
+			if i < 0 {
 				writeHTTPError(w, http.StatusNotFound)
 				return true
 			}
+			remaining = remaining[i+1:]
 		}
-		keys = requested
+		if !pr.HasPage {
+			keys = requested
+		}
 	} else if r.URL.Path != g.path {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
 	total := len(keys)
 	start, end := pr.window(total)
-	if metadata {
+	detailSubset := metadata && !pr.HasPage
+	if detailSubset {
 		start, end = 0, total
-	} // PMS hubKey names a detail subset, not a listing.
+	}
 	titles, ok := s.shelfTitles(r.Context(), pr, g, keys[start:end])
 	if !ok {
 		return false
 	}
-	if metadata {
+	if raw, ok := strings.CutPrefix(g.path, "/library/collections/"); ok {
+		if key, err := frontend.ParseRatingKey(strings.TrimSuffix(raw, "/children")); err == nil {
+			titles, err = s.collectionSelectionDetails(r.Context(), key, titles)
+			if err != nil {
+				return false
+			}
+		}
+	}
+	if detailSubset {
 		members := map[frontend.RatingKey]frontend.Title{}
 		for _, t := range titles {
 			members[t.Key] = t
@@ -397,6 +417,10 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 	mc.Metadata = s.renderTitles(withShelfMembers(r.Context(), titles), pr, titles, renderOpts{media: true, availabilityInSQL: true})
 	mc.Size = len(mc.Metadata)
 	mc.SetPage(start, total)
+	q := r.URL.Query()
+	if q.Get(rankedShelfParam) == "1" {
+		paintRankedCollection(pr, mc, start, q.Get(wideShelfParam) == "1")
+	}
 	s.write(w, r, mc)
 	return true
 }

@@ -6,18 +6,23 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hlstest"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -118,9 +123,52 @@ func command(ctx context.Context, exe string, args ...string) error {
 	}
 	return nil
 }
+
+var errNoScenarioMatch = errors.New("no scenarios match")
+
+func resolveExecutable(name string) (string, error) {
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return "", fmt.Errorf("find executable %q: %w", name, err)
+	}
+	return filepath.Abs(path)
+}
+
+func resolveChaosTools(ff, fp string) (string, string, error) {
+	ff, err := resolveExecutable(ff)
+	if err != nil {
+		return "", "", err
+	}
+	fp, err = resolveExecutable(fp)
+	if err != nil {
+		return "", "", err
+	}
+	return ff, fp, nil
+}
+
 func run(ff, fp, report, only, fixtures, cache, mode string, useCorpus bool, serverURL, mediaKey string) error {
 	if mode != "short" && mode != "full" {
 		return fmt.Errorf("-mode must be short or full")
+	}
+	cases := []scenario{{"healthy", "mpegts", "none", "", true}, {"healthy", "mpegts", "none", "", false}, {"healthy", "fmp4", "none", "", false}, {"seek", "mpegts", "none", "", false}, {"corrupt-ts", "mpegts", "none", "corrupt", false}, {"truncated", "mpegts", "none", "truncate", false}, {"source-503", "mpegts", "none", "503", false}, {"transient-503", "mpegts", "none", "once-503", false}, {"transient-416", "mpegts", "none", "once-416", false}, {"slow-first-byte", "mpegts", "none", "slow-first", false}, {"midrange-stall", "mpegts", "none", "stall", false}, {"persistent-stall-then-recover", "mpegts", "none", "long-stall", false}, {"connection-drop", "mpegts", "none", "drop", false}, {"short-reads", "mpegts", "none", "short-writes", false}, {"changing-source", "mpegts", "none", "changing", false}, {"live-corrupt", "mpegts", "none", "corrupt", false}, {"hardware-failure", "mpegts", "videotoolbox", "hwfail", false}, {"hardware-failure-fmp4", "fmp4", "videotoolbox", "hwfail", false}, {"hardware-failure-dash", "dash", "videotoolbox", "hwfail", false}, {"healthy", "mpegts", "videotoolbox", "", false}}
+	for _, name := range []string{"input-backward-dts", "input-timestamp-jump", "input-corrupt-mkv", "input-corrupt-mp4", "input-text-subtitle", "input-ass-subtitle", "input-broken-text", "input-broken-ass", "input-pgs", "input-dolby-vision", "input-missing-keyframe", "input-open-gop", "input-long-gop", "input-pts-wrap", "input-resolution-change", "input-samplerate-change", "input-audio-late", "input-audio-early-end", "input-vfr", "input-interlaced", "input-hevc10-hdr", "input-multi-audio"} {
+		cases = append(cases, scenario{name, "mpegts", "none", "", false})
+	}
+	if only != "" {
+		selected := cases[:0]
+		for _, sc := range cases {
+			if strings.Contains(sc.Name, only) {
+				selected = append(selected, sc)
+			}
+		}
+		if len(selected) == 0 {
+			return fmt.Errorf("%w %q", errNoScenarioMatch, only)
+		}
+		cases = selected
+	}
+	ff, fp, err := resolveChaosTools(ff, fp)
+	if err != nil {
+		return err
 	}
 	root, err := os.MkdirTemp("", "ether-chaos-")
 	if err != nil {
@@ -145,10 +193,6 @@ func run(ff, fp, report, only, fixtures, cache, mode string, useCorpus bool, ser
 	if err != nil {
 		return err
 	}
-	cases := []scenario{{"healthy", "mpegts", "none", "", true}, {"healthy", "mpegts", "none", "", false}, {"healthy", "fmp4", "none", "", false}, {"seek", "mpegts", "none", "", false}, {"corrupt-ts", "mpegts", "none", "corrupt", false}, {"truncated", "mpegts", "none", "truncate", false}, {"source-503", "mpegts", "none", "503", false}, {"transient-503", "mpegts", "none", "once-503", false}, {"transient-416", "mpegts", "none", "once-416", false}, {"slow-first-byte", "mpegts", "none", "slow-first", false}, {"midrange-stall", "mpegts", "none", "stall", false}, {"persistent-stall-then-recover", "mpegts", "none", "long-stall", false}, {"connection-drop", "mpegts", "none", "drop", false}, {"short-reads", "mpegts", "none", "short-writes", false}, {"changing-source", "mpegts", "none", "changing", false}, {"live-corrupt", "mpegts", "none", "corrupt", false}, {"hardware-failure", "mpegts", "videotoolbox", "hwfail", false}, {"hardware-failure-fmp4", "fmp4", "videotoolbox", "hwfail", false}, {"hardware-failure-dash", "dash", "videotoolbox", "hwfail", false}, {"healthy", "mpegts", "videotoolbox", "", false}}
-	for _, name := range []string{"input-backward-dts", "input-timestamp-jump", "input-corrupt-mkv", "input-corrupt-mp4", "input-text-subtitle", "input-ass-subtitle", "input-broken-text", "input-broken-ass", "input-pgs", "input-dolby-vision", "input-missing-keyframe", "input-open-gop", "input-long-gop", "input-pts-wrap", "input-resolution-change", "input-samplerate-change", "input-audio-late", "input-audio-early-end", "input-vfr", "input-interlaced", "input-hevc10-hdr", "input-multi-audio"} {
-		cases = append(cases, scenario{name, "mpegts", "none", "", false})
-	}
 	if fixtures != "" {
 		if err := os.MkdirAll(fixtures, 0700); err != nil {
 			return err
@@ -157,9 +201,6 @@ func run(ff, fp, report, only, fixtures, cache, mode string, useCorpus bool, ser
 	results := make([]result, 0, len(cases))
 	failures := 0
 	for _, sc := range cases {
-		if only != "" && !strings.Contains(sc.Name, only) {
-			continue
-		}
 		if only == "" && mode == "short" && sc.Name != "healthy" && sc.Name != "seek" && sc.Name != "corrupt-ts" && sc.Name != "input-multi-audio" {
 			continue
 		}
@@ -448,47 +489,24 @@ func exercise(parent context.Context, ff, fp, root string, good []byte, sc scena
 		return "start: " + err.Error()
 	}
 	defer s.Close()
-	playlist := httptest.NewRecorder()
-	s.ServePlaylist(playlist, httptest.NewRequestWithContext(ctx, "GET", "/index.m3u8", nil))
-	// An unknown-duration VOD uses an EVENT playlist. It is initially empty
-	// while the first segment is encoded, so poll as an HLS client would.
-	if !live && protocol == core.ProtocolHLS && info.Duration <= 0 {
-		deadline := time.NewTimer(12 * time.Second)
-		defer deadline.Stop()
-		for playlist.Code == 200 && !strings.Contains(playlist.Body.String(), "#EXTINF") {
-			select {
-			case <-ctx.Done():
-				return "playlist wait canceled"
-			case <-deadline.C:
-				return "unknown-duration playlist did not advance"
-			case <-time.After(100 * time.Millisecond):
-			}
-			playlist = httptest.NewRecorder()
-			s.ServePlaylist(playlist, httptest.NewRequestWithContext(ctx, "GET", "/index.m3u8", nil))
-		}
-	}
-	if playlist.Code != 200 || (sc.Container == "dash" && !strings.Contains(playlist.Body.String(), "<MPD")) || (sc.Container != "dash" && !live && !strings.Contains(playlist.Body.String(), "#EXTINF")) {
-		return fmt.Sprintf("playlist HTTP %d", playlist.Code)
-	}
 	var init, audioInit []byte
-	if sc.Container == "fmp4" || sc.Container == "dash" {
-		w := httptest.NewRecorder()
-		if sc.Container == "dash" {
-			s.(core.DASHSession).ServeInit(w, httptest.NewRequestWithContext(ctx, "GET", "/init", nil), 0)
-		} else {
-			s.ServeSegment(w, httptest.NewRequestWithContext(ctx, "GET", "/init", nil), transcode.InitSegment)
+	var playlist hlstest.Playlist
+	base := &url.URL{Scheme: "http", Host: "example.com", Path: "/index.m3u8"}
+	growing := live || info.Duration <= 0
+	if protocol == core.ProtocolDASH {
+		manifest := httptest.NewRecorder()
+		s.ServePlaylist(manifest, httptest.NewRequestWithContext(ctx, "GET", "/index.m3u8", nil))
+		if manifest.Code != 200 || !strings.Contains(manifest.Body.String(), "<MPD") {
+			return fmt.Sprintf("manifest HTTP %d", manifest.Code)
 		}
-		if w.Code != 200 {
-			return fmt.Sprintf("init HTTP %d", w.Code)
-		}
-		init = w.Body.Bytes()
-		if sc.Container == "dash" {
-			audio := httptest.NewRecorder()
-			s.(core.DASHSession).ServeInit(audio, httptest.NewRequestWithContext(ctx, "GET", "/audio-init", nil), 1)
-			if audio.Code != 200 || audio.Body.Len() == 0 {
-				return fmt.Sprintf("audio init HTTP %d", audio.Code)
+		dash := s.(core.DASHSession)
+		for track, dst := range []*[]byte{&init, &audioInit} {
+			w := httptest.NewRecorder()
+			dash.ServeInit(w, httptest.NewRequestWithContext(ctx, "GET", "/init", nil), track)
+			if w.Code != 200 || w.Body.Len() == 0 {
+				return fmt.Sprintf("track %d init HTTP %d", track, w.Code)
 			}
-			audioInit = audio.Body.Bytes()
+			*dst = w.Body.Bytes()
 		}
 	}
 	order := []int{0, 1, 2}
@@ -501,16 +519,57 @@ func exercise(parent context.Context, ff, fp, root string, good []byte, sc scena
 	if sc.Name == "seek" {
 		order = []int{0, 2, 1, 2, 0}
 	}
-	timeline := timelineCheck{discontinuities: discontinuities(playlist.Body.String())}
+	timeline := timelineCheck{discontinuities: map[int]bool{}}
+	nextSequence := 0
+	lastMap := ""
+	var lastDiscontinuity int
 	for _, n := range order {
 		w := httptest.NewRecorder()
 		start := time.Now()
 		if sc.Container == "dash" {
 			s.(core.DASHSession).ServeMedia(w, httptest.NewRequestWithContext(ctx, "GET", "/segment", nil), 0, n)
 		} else {
-			s.ServeSegment(w, httptest.NewRequestWithContext(ctx, "GET", "/segment", nil), n)
+			if !growing {
+				nextSequence = n
+			}
+			entry, found, err := nextChaosMedia(ctx, s, base, &playlist, nextSequence, growing)
+			if err != nil {
+				return err.Error()
+			}
+			if !found {
+				if growing && nextSequence > 0 {
+					break
+				}
+				return fmt.Sprintf("segment %d is missing from the playlist", nextSequence)
+			}
+			n, found = transcode.ParseSegmentName(entry.Path)
+			if !found || n == transcode.InitSegment {
+				return fmt.Sprintf("invalid media URI for segment %d", entry.Sequence)
+			}
+			timeline.discontinuities[n] = entry.Discontinuity || entry.DiscontinuityNumber != lastDiscontinuity
+			lastDiscontinuity = entry.DiscontinuityNumber
+			nextSequence = entry.Sequence + 1
+			if entry.Map == "" {
+				init, lastMap = nil, ""
+			} else if mapURL := entry.Map; mapURL != lastMap {
+				rec := httptest.NewRecorder()
+				s.ServeSegment(rec, httptest.NewRequestWithContext(ctx, "GET", mapURL, nil), transcode.InitSegment)
+				if rec.Code != 200 || rec.Body.Len() == 0 {
+					return fmt.Sprintf("init HTTP %d", rec.Code)
+				}
+				init, lastMap = rec.Body.Bytes(), mapURL
+			}
+			r := httptest.NewRequestWithContext(ctx, "GET", entry.URI, nil)
+			if sc.Name == "source-503" || sc.Name == "truncated" {
+				// A full byte range leaves the status uncommitted while the
+				// encoder retries, so the fault cases can verify its final 502.
+				r.Header.Set("Range", "bytes=0-")
+			}
+			if err := serveChaosSegment(s, w, r, n); err != nil {
+				return err.Error()
+			}
 		}
-		if w.Code != 200 {
+		if w.Code != http.StatusOK && w.Code != http.StatusPartialContent {
 			return fmt.Sprintf("segment %d HTTP %d after %s", n, w.Code, time.Since(start).Round(time.Millisecond))
 		}
 		if w.Body.Len() == 0 {
@@ -574,4 +633,60 @@ func exercise(parent context.Context, ff, fp, root string, good []byte, sc scena
 		return "session survived stop"
 	}
 	return ""
+}
+
+// The in-process recorder bypasses net/http's handling of an aborted
+// streaming response. Treat that response as a failed segment fetch.
+func serveChaosSegment(s core.HLSSession, w http.ResponseWriter, r *http.Request, n int) (err error) {
+	defer func() {
+		if cause := recover(); cause != nil {
+			if cause != http.ErrAbortHandler {
+				panic(cause)
+			}
+			err = fmt.Errorf("segment %d download interrupted", n)
+		}
+	}()
+	s.ServeSegment(w, r, n)
+	return nil
+}
+
+// nextChaosMedia waits for a requested segment or the next available entry in
+// a sliding window. For VOD the caller supplies the sequence in seek order.
+func nextChaosMedia(ctx context.Context, s core.HLSSession, base *url.URL, playlist *hlstest.Playlist, seq int, growing bool) (hlstest.Segment, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	for {
+		if growing || playlist.Segments == nil {
+			w := httptest.NewRecorder()
+			s.ServePlaylist(w, httptest.NewRequestWithContext(ctx, "GET", base.String(), nil))
+			if w.Code != 200 {
+				return hlstest.Segment{}, false, fmt.Errorf("playlist HTTP %d", w.Code)
+			}
+			p, err := hlstest.ParsePlaylist(base, w.Body.Bytes())
+			if err != nil {
+				return hlstest.Segment{}, false, err
+			}
+			*playlist = p
+		}
+		if growing {
+			seq = max(seq, playlist.MediaSequence)
+		}
+		for i := seq - playlist.MediaSequence; i >= 0 && i < len(playlist.Segments); i++ {
+			entry := playlist.Segments[i]
+			if !entry.Gap {
+				return entry, true, nil
+			}
+			if !growing {
+				break
+			}
+		}
+		if !growing || playlist.Ended {
+			return hlstest.Segment{}, false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return hlstest.Segment{}, false, fmt.Errorf("playlist did not list segment %d: %w", seq, ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

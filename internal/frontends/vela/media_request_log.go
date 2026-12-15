@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,12 +25,21 @@ func logMediaRequest(log *slog.Logger, r *http.Request, out *requestlog.Recorder
 	if r.Method == http.MethodHead {
 		written = 0
 	}
-	log.LogAttrs(r.Context(), slog.LevelDebug, "request",
+	loggedPath := mediaLogPath(tail)
+	attrs := []slog.Attr{
 		slog.String("frontend", "vela"), slog.String("session", sessionID), slog.String("client", clientID),
-		slog.String("method", r.Method), slog.String("path", mediaLogPath(tail)),
+		slog.String("method", r.Method), slog.String("path", loggedPath),
 		slog.String("range", r.Header.Get("Range")), slog.Int("status", status),
 		slog.String("contentRange", out.ContentRange), slog.Int64("bytes", written),
-		slog.Duration("dur", time.Since(start)), slog.Bool("writeFailed", out.WriteFailed), slog.Bool("clientAborted", aborted))
+		slog.Duration("dur", time.Since(start)), slog.Bool("writeFailed", out.WriteFailed), slog.Bool("clientAborted", aborted),
+	}
+	if strings.Contains(loggedPath, "/subtitles/") {
+		attrs = append(attrs, slog.String("contentType", out.Header().Get("Content-Type")))
+		if index, err := strconv.ParseInt(r.URL.Query().Get("window"), 10, 32); err == nil {
+			attrs = append(attrs, slog.Int64("window", index))
+		}
+	}
+	log.LogAttrs(r.Context(), slog.LevelDebug, "request", attrs...)
 }
 
 // mediaLogPath only emits known route components. The usual grant is the
@@ -55,6 +65,12 @@ func mediaLogPath(tail string) string {
 
 func mediaLogResource(resource string) string {
 	name := path.Base(resource)
+	if resource == "subtitles/"+name {
+		ext := path.Ext(name)
+		if ext == ".pgs" || ext == ".vobsub" {
+			return "subtitles/{track}" + ext
+		}
+	}
 	switch name {
 	case "file", "stream", "stream.mp4", "stream.mkv", "stream.ts", "preview.mp4", "master.m3u8", "index.m3u8", "init.mp4":
 		return name

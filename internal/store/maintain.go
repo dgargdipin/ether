@@ -27,9 +27,6 @@ func Maintain(ctx context.Context, db *sql.DB) error {
 		}
 		return nil
 	}
-	if path, err := sqlitePath(ctx, db); err == nil && path != "" {
-		sweepPreMigrate(ctx, db, path, time.Now())
-	}
 	if _, err := ReleaseFreePages(ctx, db); err != nil {
 		return err
 	}
@@ -48,6 +45,9 @@ func Maintain(ctx context.Context, db *sql.DB) error {
 	}
 	if !res.OK {
 		return &CorruptionError{Integrity: res}
+	}
+	if path, err := sqlitePath(ctx, db); err == nil && path != "" {
+		sweepPreMigrate(ctx, db, path, time.Now())
 	}
 	return nil
 }

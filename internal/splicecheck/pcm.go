@@ -67,20 +67,7 @@ func joinedAudio(ctx context.Context, segs []Segment, o Options, dir string) ([]
 	}
 	return out, int(rate), nil
 }
-func audioClock(x observation) ([]float64, []float64) {
-	var pts, end []float64
-	for _, p := range x.packets {
-		if p.CodecType == "audio" {
-			t, _ := number(p.PTS)
-			d, _ := number(p.Duration)
-			pts = append(pts, t)
-			end = append(end, t+d)
-		}
-	}
-	return pts, end
-}
 func checkPCM(ctx context.Context, segs, refs []Segment, obs, reference []observation, o Options, dir string, r *Report) error {
-	r.PCMContinuous = Result{true, "zero missing/overlapping samples; SNR >=30dB; no boundary click"}
 	candidate, rate, err := joinedAudio(ctx, segs, o, dir)
 	if err != nil {
 		return err
@@ -92,37 +79,31 @@ func checkPCM(ctx context.Context, segs, refs []Segment, obs, reference []observ
 	if rate != refRate || rate <= 0 || len(obs) != len(reference) {
 		return fmt.Errorf("PCM reference clock mismatch")
 	}
-	origin, _ := audioClock(reference[0])
-	if len(origin) == 0 {
-		return fmt.Errorf("PCM reference has no audio")
+	r.AudioClockVsReference = compareAudioClock(segs, obs, reference, 0.5/float64(rate))
+	verdict := Result{false, "no audio handoff measured"}
+	for _, s := range segs {
+		if s.Generation == 0 {
+			r.PCMContinuous = Result{false, "audio handoff cannot be measured with unknown generations"}
+			return nil
+		}
 	}
-	fail := func(s string) { r.PCMContinuous = Result{false, s} }
-	// Every AU timestamp must equal the uninterrupted run's timestamp in the
-	// decoded sample domain, including the AU immediately following the splice.
-	for i := range obs {
-		a, _ := audioClock(obs[i])
-		b, _ := audioClock(reference[i])
-		if len(a) != len(b) {
-			fail(fmt.Sprintf("segment %d AAC frame count %d vs %d", segs[i].Index, len(a), len(b)))
-		}
-		for j := 0; j < min(len(a), len(b)); j++ {
-			if math.Abs(a[j]-b[j])*float64(rate) > 0.5 {
-				fail(fmt.Sprintf("segment %d AU %d differs by %.3f samples", segs[i].Index, j, (a[j]-b[j])*float64(rate)))
-			}
-		}
-		if i == 0 || segs[i].Generation == segs[i-1].Generation {
+	fail := func(s string) { verdict = Result{false, s} }
+	origin := reference[0].audioClock[0].pts
+	for i := 1; i < len(segs); i++ {
+		if segs[i].Generation == segs[i-1].Generation {
 			continue
 		}
-		_, prev := audioClock(obs[i-1])
-		if len(a) == 0 || len(prev) == 0 {
-			return fmt.Errorf("missing boundary audio")
+		if len(r.PCMBoundaries) == 0 {
+			verdict = Result{true, "zero missing/overlapping samples; SNR >=30dB; no boundary click"}
 		}
-		delta := int(math.Round((a[0] - prev[len(prev)-1]) * float64(rate)))
+		a := obs[i].audioClock[0].pts
+		prev := obs[i-1].audioClock
+		delta := int(math.Round((a - prev[len(prev)-1].end) * float64(rate)))
 		m := PCMMeasurement{Index: segs[i].Index, MissingSamples: max(0, delta), OverlappingSamples: max(0, -delta)}
 		if delta != 0 {
 			fail(fmt.Sprintf("boundary %d missing %d overlapping %d samples", m.Index, m.MissingSamples, m.OverlappingSamples))
 		}
-		center := int(math.Round((a[0] - origin[0]) * float64(rate)))
+		center := int(math.Round((a - origin) * float64(rate)))
 		lo, hi := center-rate/10, center+rate/10
 		if lo < 1 || hi*2 > len(candidate) || hi*2 > len(ref) {
 			return fmt.Errorf("PCM boundary window unavailable at %d", m.Index)
@@ -150,5 +131,6 @@ func checkPCM(ctx context.Context, segs, refs []Segment, obs, reference []observ
 		}
 		r.PCMBoundaries = append(r.PCMBoundaries, m)
 	}
+	r.PCMContinuous = verdict
 	return nil
 }

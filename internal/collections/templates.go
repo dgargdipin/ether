@@ -465,7 +465,7 @@ var templateDefs = []templateDef{
 	{"new-series", extend.T("New Series").Source, extend.T("Shows that premiered in the last two months.").Source, catNew,
 		with(tpl(extend.T("New Series").Source, MediaShow, catalogSrc(), mkRule("released", "within", "60d")), sortBy("released", true), refresh(RefreshHourly))},
 	{"recently-added", extend.T("Recently Added").Source, extend.T("Movies and episodes from the last two weeks, and series or seasons with an episode that aired in that window.").Source, catNew,
-		with(tpl(extend.T("Recently Added").Source, MediaMixed, catalogSrc(), mkRule("addedAt", "within", "14d")), sortBy("added", true), refresh(RefreshHourly))},
+		with(tpl(extend.T("Recently Added").Source, MediaMixed, catalogSrc(), mkRule("displayAddedAt", "within", "14d")), sortBy("added", true), refresh(RefreshHourly))},
 
 	// --- For each viewer -------------------------------------------------------
 	{"for-you-unseen-acclaimed", extend.T("Acclaimed and Unwatched").Source, extend.T("Highly rated films each viewer hasn't seen, ordered by their taste.").Source, catForYou,

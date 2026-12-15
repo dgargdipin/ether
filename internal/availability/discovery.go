@@ -33,28 +33,51 @@ func evidenceWindow(t core.Title, now time.Time, cfg config.Availability) bool {
 		default:
 			return !cfg.DisableMovieEvidenceGate && age < time.Duration(cfg.EffectiveMovieEvidenceDays())*24*time.Hour
 		}
-	case core.TypeEpisode, core.TypeShow:
+	case core.TypeEpisode:
+		return cfg.ModeFor(hiddenShows) == config.ModePlayable && t.Released.After(initialEpisodeGateCutoff(now))
+	case core.TypeShow:
 		if cfg.ModeFor(hiddenShows) != config.ModePlayable {
 			return false
 		}
-		return age < episodeEvidence
+		return age < showEvidence
 	}
 	return false
 }
 
-// episodeEvidence is how long after release an episode or show needs
-// release evidence to be discovered.
-const episodeEvidence = 24 * time.Hour
+// showEvidence is how long a newly premiered series container needs a
+// playable child. Episodes have their own persistent cutoff.
+const showEvidence = 24 * time.Hour
+
+func initialEpisodeGateCutoff(now time.Time) time.Time {
+	// Include yesterday's date-only metadata on the first run. A midnight
+	// UTC timestamp can be more than a day old by the local air time.
+	return now.UTC().Truncate(24 * time.Hour).Add(-24*time.Hour - time.Second)
+}
+
+func (input discoverySnapshot) needsEvidence(t core.Title) bool {
+	if t.Type == core.TypeShow && input.usesReleaseDate(core.TypeEpisode) {
+		return t.Key.Kind() == core.KindShow && t.ManualType == ""
+	}
+	return !input.usesReleaseDate(t.Type) && input.evidenceEligible(t)
+}
+
+func (input discoverySnapshot) evidenceEligible(t core.Title) bool {
+	if t.Type == core.TypeEpisode && !input.episodeGateCutoff.IsZero() {
+		return input.availability.ModeFor(hiddenShows) == config.ModePlayable &&
+			t.ManualType == "" && t.Key.Kind() != core.KindLocal && t.Released.After(input.episodeGateCutoff)
+	}
+	return evidenceWindow(t, input.now, input.availability)
+}
 
 // EpisodesSettledBefore is the release time at or before which
 // FilterDiscovery keeps an episode without looking for evidence, at the
 // clock the request's later FilterDiscovery calls use.
 func (s *Service) EpisodesSettledBefore(ctx context.Context) time.Time {
 	snap := s.snapshotFor(ctx)
-	if snap.availability.ModeFor(hiddenShows) != config.ModePlayable {
+	if snap.usesReleaseDate(core.TypeEpisode) || snap.availability.ModeFor(hiddenShows) != config.ModePlayable {
 		return snap.now
 	}
-	return snap.now.Add(-episodeEvidence)
+	return snap.episodeGateCutoff
 }
 
 // filterReleaseDiscovery checks sticky availability_gate state (plus digital
@@ -66,7 +89,7 @@ func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title
 	var keys []core.RatingKey
 	for i := range items {
 		t := &items[i]
-		if !input.upcomingMovie(*t) && evidenceWindow(*t, input.now, input.availability) && titles[t.Key] == nil {
+		if !input.upcomingMovie(*t) && input.needsEvidence(*t) && titles[t.Key] == nil {
 			keys = append(keys, t.Key)
 			titles[t.Key] = t
 		}
@@ -97,7 +120,14 @@ func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title
 	}
 
 	if len(playableKeys) > 0 {
-		for k := range s.openGateKeys(ctx, input.gatePolicy, playableKeys) {
+		published := core.PublishedAvailability(ctx)
+		var open, rejected map[core.RatingKey]bool
+		if published {
+			open = s.visibleGateKeys(ctx, input.gatePolicy, playableKeys)
+		} else {
+			open, rejected = s.discoveryGateKeys(ctx, input, playableKeys, titles)
+		}
+		for k := range open {
 			acceptable[k] = true
 		}
 		if input.availability.DigitalDateEvidence {
@@ -117,11 +147,12 @@ func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title
 				ungated[k] = titles[k]
 			}
 		}
-		if len(ungated) > 0 {
-			feeds := make(map[string]core.ReleaseFeed, len(input.feeds))
-			for _, f := range input.feeds {
-				feeds[f.ID] = f
+		if published {
+			if seeding {
+				s.provisionalGateKeys(ctx, ungated, input, acceptable)
 			}
+		} else if len(ungated) > 0 {
+			feeds := input.sources.byID
 			_ = s.reopenRetainedGates(ctx, ungated, feeds, input, acceptable)
 			for k := range ungated {
 				if acceptable[k] {
@@ -130,6 +161,9 @@ func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title
 			}
 			s.matchRetainedAndOpenGate(ctx, ungated, feeds, input, acceptable)
 			if seeding {
+				for k := range rejected {
+					delete(ungated, k)
+				}
 				s.provisionalGateKeys(ctx, ungated, input, acceptable)
 			}
 		}
@@ -147,15 +181,11 @@ func (s *Service) filterReleaseDiscovery(ctx context.Context, items []core.Title
 // filterLegacyReleaseEvidence supports read-only databases opened before the
 // availability_gate migration without issuing writes.
 func (s *Service) filterLegacyReleaseEvidence(ctx context.Context, items []core.Title, titles map[core.RatingKey]*core.Title, keys []core.RatingKey, input discoverySnapshot) []core.Title {
-	feeds := map[string]core.ReleaseFeed{}
-	for _, f := range input.feeds {
-		feeds[f.ID] = f
-	}
+	feeds := input.sources.byID
 	acceptable := map[core.RatingKey]bool{}
 	if input.availability.DigitalDateEvidence || input.availability.ModeFor(hiddenMovies) == config.ModeDigital {
 		s.acceptDigitalReleases(ctx, keys, input.now, input.availability.HomeReleaseOffsetDays, acceptable)
 	}
-	passed := s.officialDatesPassed(ctx, titles, input.now)
 	var pairs []feedPair
 	for start := 0; start < len(keys); start += 500 {
 		batch := keys[start:min(start+500, len(keys))]
@@ -166,29 +196,28 @@ func (s *Service) filterLegacyReleaseEvidence(ctx context.Context, items []core.
 			args = append(args, k)
 		}
 		args = append(args, input.retentionCutoff().Unix())
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,state,revision FROM availability_releases WHERE rating_key IN (`+strings.Join(marks, ",")+`) AND last_seen>=?`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload FROM availability_releases WHERE rating_key IN (`+strings.Join(marks, ",")+`) AND last_seen>=? AND state='verified'`, args...)
 		if err != nil {
 			continue
 		}
 		for rows.Next() {
 			var key core.RatingKey
-			var src, gen, payload, state string
-			var rev int64
-			if rows.Scan(&key, &src, &gen, &payload, &state, &rev) != nil {
-				continue
-			}
-			if acceptable[key] || state == "unavailable" || (state == "unknown" && rev > 0) {
-				continue
-			}
-			if state != "verified" && !passed[key] {
+			var src, gen, payload string
+			if rows.Scan(&key, &src, &gen, &payload) != nil || acceptable[key] {
 				continue
 			}
 			f, ok := feeds[src]
-			if !ok || f.Generation != gen || !input.usable(f.Protocol) {
+			if src != "probe" && (!ok || f.Generation != gen) {
 				continue
 			}
 			r, err := s.decode(payload)
 			if err != nil {
+				continue
+			}
+			if r.Protocol == "" {
+				r.Protocol = f.Protocol
+			}
+			if !input.usable(r.Protocol) {
 				continue
 			}
 			r.Info = releaseparse.Parse(r.Name)
@@ -214,7 +243,7 @@ func (s *Service) filterLegacyReleaseEvidence(ctx context.Context, items []core.
 // Viewer browse/rows/search evaluate availability_gate directly in SQL.
 func (s *Service) HiddenMovies(ctx context.Context) []core.RatingKey {
 	input := s.snapshotFor(ctx)
-	if input.availability.DisableMovieEvidenceGate || input.availability.ModeFor(hiddenMovies) == config.ModeImmediate {
+	if input.usesReleaseDate(core.TypeMovie) || input.availability.DisableMovieEvidenceGate || input.availability.ModeFor(hiddenMovies) == config.ModeImmediate {
 		return nil
 	}
 	return s.hidden(ctx, hiddenMovies, input)
@@ -270,7 +299,7 @@ func (s *Service) recent(ctx context.Context, kind string, input discoverySnapsh
 		if !ok {
 			return nil, false, nil
 		}
-		ts, err := c.RecentEvidenceEpisodes(ctx, input.now.Add(-24*time.Hour))
+		ts, err := c.RecentEvidenceEpisodes(ctx, input.episodeGateCutoff)
 		return ts, true, err
 	default:
 		c, ok := s.d.Catalog.(interface {
@@ -285,10 +314,13 @@ func (s *Service) recent(ctx context.Context, kind string, input discoverySnapsh
 }
 
 func hiddenKey(kind string, input discoverySnapshot) string {
-	return fmt.Sprintf("%s:%s:%+v:%+v:%t", kind, input.policy, input.availability, input.feeds, input.showUpcomingMovies)
+	return fmt.Sprintf("%s:%s:%+v:%+v:%t", kind, input.policy, input.availability, input.sources.all, input.showUpcomingMovies)
 }
 
 func (s *Service) hidden(ctx context.Context, kind string, input discoverySnapshot) []core.RatingKey {
+	if input.usesReleaseDate(core.MediaType(kind)) {
+		return nil
+	}
 	items, ok, err := s.recent(ctx, kind, input)
 	if err != nil || !ok || len(items) == 0 {
 		return nil
@@ -300,7 +332,7 @@ func (s *Service) hidden(ctx context.Context, kind string, input discoverySnapsh
 	seen := map[core.RatingKey]bool{}
 	var out []core.RatingKey
 	for _, t := range items {
-		if !visible[t.Key] && !input.upcomingMovie(t) && evidenceWindow(t, input.now, input.availability) && !seen[t.Key] {
+		if !visible[t.Key] && !input.upcomingMovie(t) && input.needsEvidence(t) && !seen[t.Key] {
 			seen[t.Key] = true
 			out = append(out, t.Key)
 		}

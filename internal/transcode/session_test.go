@@ -267,15 +267,20 @@ func TestRokuStartupBufferStartsAtResumeSegment(t *testing.T) {
 	s := &Session{
 		startupSegments: 4,
 		startupSegment:  39,
+		dir:             t.TempDir(),
+		container:       ContainerMPEGTS,
 		total:           41,
 		sessionDelivery: sessionDelivery{done: []map[int]bool{{39: true}}},
 	}
-	if s.startupBufferReadyLocked(0, 39) {
-		t.Fatal("resume start was released without a following segment")
+	if missing := s.startupBufferDependencyLocked(0, 39); missing != 40 {
+		t.Fatalf("resume start dependency = %d, want 40", missing)
+	}
+	if err := os.WriteFile(s.trackSegPath(0, 40), []byte("segment"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	s.done[0][40] = true
-	if !s.startupBufferReadyLocked(0, 39) {
-		t.Fatal("resume start waited beyond the end of the title")
+	if missing := s.startupBufferDependencyLocked(0, 39); missing != -1 {
+		t.Fatalf("resume start dependency = %d, want none", missing)
 	}
 }
 
@@ -398,6 +403,34 @@ func TestSessionSeekRestarts(t *testing.T) {
 	}
 	if fr.startCount() != 3 {
 		t.Errorf("finished segment caused a restart (%d starts)", fr.startCount())
+	}
+}
+
+func TestIndexedAndroidMatroskaRestartsForShortForwardSeek(t *testing.T) {
+	m := newTestManager(t, newFakeRunner(), config.Transcode{})
+	s := &Session{
+		m: m, container: ContainerMatroska, androidMatroskaHLS: true,
+		segDur: 2 * time.Second, plan: &Timeline{steady: 2 * time.Second, keyframed: true},
+		cur:      &run{produced: 15, maxDone: 14, spec: runSpec{Decision: core.Decision{VideoCopy: true}}},
+		inflight: map[int]int{16: 1, 23: 1},
+		done:     []map[int]bool{{14: true}},
+		lastReq:  14,
+	}
+	if s.needsRestartLocked(23) {
+		t.Fatal("a forward request displaced an older GET that was still waiting")
+	}
+	delete(s.inflight, 16)
+	s.inflight[14] = 1 // The client may still be reading a published segment.
+	if !s.needsRestartLocked(23) || !s.mayMoveEncoderLocked(0, 23, true) {
+		t.Fatal("the 16-second hop should restart at the indexed GOP")
+	}
+	s.inflight[16] = 1
+	if s.needsRestartLocked(16) {
+		t.Fatal("a contiguous buffer fill should keep the producer")
+	}
+	s.androidMatroskaHLS = false
+	if s.needsRestartLocked(23) {
+		t.Fatal("other transports should retain the regular restart window")
 	}
 }
 
@@ -526,13 +559,15 @@ func TestSessionMissingToneMapFilterDoesNotRetrySameGraph(t *testing.T) {
 		failures <- err
 	}))
 	// Strip every tone-map alternative so the retry has no second graph.
-	m.feat.filters = map[string]bool{}
-	for name := range testFeatures().filters {
-		m.feat.filters[name] = true
-	}
-	for _, name := range []string{"libplacebo", "tonemap_opencl", "scale_vt", "tonemap_vaapi", "tonemap_cuda", "tonemap_videotoolbox", "colorspace"} {
-		delete(m.feat.filters, name)
-	}
+	m.editTestState(func(st *hardwareState) {
+		st.feat.filters = map[string]bool{}
+		for name := range testFeatures().filters {
+			st.feat.filters[name] = true
+		}
+		for _, name := range []string{"libplacebo", "tonemap_opencl", "scale_vt", "tonemap_vaapi", "tonemap_cuda", "tonemap_videotoolbox", "colorspace"} {
+			delete(st.feat.filters, name)
+		}
+	})
 	s := startSession(t, m, transcodeRequest(t, "hdr-noz"))
 	r := get(t, s, 0)
 	if r.Code != http.StatusBadGateway && r.Code != http.StatusInternalServerError {
@@ -1183,41 +1218,28 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// Wiring: a real session (fake runner) whose runs fall back HEVC->libx264
-// must warn at most once per session, however many runs startRunLocked
-// starts (StartHLS's first run plus a seek restart here). Removing the
-// call site in startRunLocked makes the count 0 and fails this test.
-func TestSessionHEVCEncoderFallbackWarnsOncePerSession(t *testing.T) {
+func TestSessionRejectsHEVCWithoutCompatibleEncoder(t *testing.T) {
 	fr := newFakeRunner()
 	m := newTestManager(t, fr, config.Transcode{})
-	var buf lockedBuffer
-	m.log = slog.New(slog.NewTextHandler(&buf, nil))
-	// No HW HEVC and no libx265: HEVC encodes fall back to libx264.
-	// Filters stay probed so the HDR tone map is a real graph; an unread
-	// filter list is not treated as zscale.
-	m.hw = core.HWAccel{Name: AccelNone}
-	m.feat = features{
-		encoders:      map[string]bool{"libx264": true},
-		filters:       map[string]bool{"zscale": true, "tonemap": true, "scale": true},
-		filtersProbed: true,
-	}
+	m.editTestState(func(st *hardwareState) {
+		st.hw = core.HWAccel{Name: AccelNone}
+		st.feat = features{
+			encoders:      map[string]bool{"libx264": true},
+			filters:       map[string]bool{"zscale": true, "tonemap": true, "scale": true},
+			filtersProbed: true,
+		}
+	})
 
-	req := transcodeRequest(t, "hevc-fallback-once")
+	req := transcodeRequest(t, "hevc-encoder-required")
 	req.Decision.VideoCodec = "hevc"
 	req.Decision.VideoCopy = false
-	s := startSession(t, m, req) // first run: warns
-
-	s.mu.Lock()
-	err := s.startRunLocked(5, false) // seek restart: must not warn again
-	s.mu.Unlock()
-	if err != nil {
-		t.Fatalf("second startRunLocked: %v", err)
+	_, err := m.StartHLS(context.Background(), req)
+	var graphErr *GraphError
+	if !errors.As(err, &graphErr) {
+		t.Fatalf("StartHLS error = %v, want an HEVC graph error", err)
 	}
-	if n := fr.startCount(); n != 2 {
-		t.Fatalf("ffmpeg starts = %d, want 2 (two runs went through startRunLocked)", n)
-	}
-	if n := strings.Count(buf.String(), "falling back to libx264"); n != 1 {
-		t.Errorf("HEVC fallback warnings = %d, want exactly 1 per session; log:\n%s", n, buf.String())
+	if n := fr.startCount(); n != 0 {
+		t.Fatalf("ffmpeg starts = %d, want 0", n)
 	}
 }
 

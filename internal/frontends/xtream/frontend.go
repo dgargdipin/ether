@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lineup"
@@ -22,6 +21,8 @@ import (
 )
 
 type Frontend struct{}
+
+const MountPath = "/xtream"
 
 func (Frontend) Describe() frontend.Descriptor {
 	return frontend.Descriptor{ID: "xtream", Name: "IPTV apps (Xtream)", Version: "1.0", SettingsSchema: frontend.AccountSchema("xtream")}
@@ -98,13 +99,13 @@ func (i *instance) Handler() http.Handler {
 		}
 		r = r.Clone(ctx)
 		u := *r.URL
-		u.Path = strings.TrimPrefix(u.Path, "/xtream")
+		u.Path = strings.TrimPrefix(u.Path, MountPath)
 		r.URL = &u
 		i.router.ServeHTTP(w, r)
 	})
 }
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: "/xtream"}}
+	return []frontend.ListenerSpec{{Shared: true, PathPrefix: MountPath}}
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {
@@ -250,8 +251,12 @@ func (i *instance) api(w http.ResponseWriter, r *http.Request, l login) {
 				port = "443"
 			}
 		}
-		now := time.Now().UTC()
-		jsonResponse(w, map[string]any{"user_info": map[string]any{"username": l.username, "password": l.password, "auth": 1, "status": "Active", "message": "Ether", "exp_date": nil, "is_trial": "0", "active_cons": strconv.Itoa(i.active(r, l)), "created_at": "0", "max_connections": strconv.Itoa(i.connectionLimit(r, l)), "allowed_output_formats": []string{"m3u8", "ts"}}, "server_info": map[string]any{"url": base.Hostname(), "port": port, "https_port": "443", "server_protocol": base.Scheme, "rtmp_port": "0", "timezone": "UTC", "timestamp_now": now.Unix(), "time_now": now.Format("2006-01-02 15:04:05")}})
+		httpsPort := "443"
+		if base.Scheme == "https" {
+			httpsPort = port
+		}
+		now := i.liveNow()
+		jsonResponse(w, map[string]any{"user_info": map[string]any{"username": l.username, "password": l.password, "auth": 1, "status": "Active", "message": "Ether", "exp_date": nil, "is_trial": "0", "active_cons": strconv.Itoa(i.active(r, l)), "created_at": "0", "max_connections": strconv.Itoa(i.connectionLimit(r, l)), "allowed_output_formats": []string{"m3u8", "ts"}}, "server_info": map[string]any{"url": base.Hostname(), "port": port, "https_port": httpsPort, "server_protocol": base.Scheme, "rtmp_port": "0", "timezone": "UTC", "timestamp_now": now.Unix(), "time_now": now.Format("2006-01-02 15:04:05")}})
 	case "get_live_categories", "get_live_streams":
 		i.live(w, r, l, action)
 	case "get_short_epg", "get_simple_data_table":

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 )
 
 const maxBlocklistBytes = 8 << 20
+const maxScopedEntriesPerKey = 32
 
 type listEntry struct {
 	scopes []string
@@ -57,6 +59,7 @@ func parseList(r io.Reader) (map[string][]listEntry, error) {
 	limited := &io.LimitedReader{R: r, N: maxBlocklistBytes + 1}
 	scanner := bufio.NewScanner(limited)
 	out := make(map[string][]listEntry)
+	overflow := make(map[string]struct{})
 	valid := false
 	header := false
 	invalid := 0
@@ -72,7 +75,11 @@ func parseList(r io.Reader) (map[string][]listEntry, error) {
 		if len(strings.TrimSpace(scanner.Text())) == 0 {
 			continue
 		}
-		if json.Unmarshal(scanner.Bytes(), &row) != nil {
+		if err := json.Unmarshal(scanner.Bytes(), &row); err != nil {
+			var syntax *json.SyntaxError
+			if errors.As(err, &syntax) {
+				return nil, err
+			}
 			invalid++
 			continue
 		}
@@ -98,13 +105,21 @@ func parseList(r io.Reader) (map[string][]listEntry, error) {
 			valid = true
 			entry := listEntry{}
 			if row.Verdict == "dead" {
-				entry.scopes = row.Scopes
-				for i, scope := range entry.scopes {
-					entry.scopes[i] = normalizeHost(scope)
-				}
+				entry.scopes = canonicalScopes(row.Scopes)
 			}
-			if len(out[row.Key]) < 32 {
-				out[row.Key] = append(out[row.Key], entry)
+			entries := out[row.Key]
+			switch {
+			case len(entry.scopes) == 0:
+				// An unconditional verdict covers every provider set.
+				out[row.Key] = []listEntry{entry}
+				delete(overflow, row.Key)
+			case slices.ContainsFunc(entries, func(prev listEntry) bool {
+				return len(prev.scopes) == 0 || slices.Equal(prev.scopes, entry.scopes)
+			}):
+			case len(entries) == maxScopedEntriesPerKey:
+				overflow[row.Key] = struct{}{}
+			default:
+				out[row.Key] = append(entries, entry)
 			}
 		default:
 			invalid++
@@ -116,11 +131,88 @@ func parseList(r io.Reader) (map[string][]listEntry, error) {
 	if (!valid && (!header || invalid > 0)) || limited.N == 0 || wire.N == 0 {
 		return nil, errors.New("invalid or oversized release blocklist")
 	}
+	if len(overflow) > 0 {
+		return nil, errors.New("too many distinct scoped verdicts for a release key")
+	}
 	return out, nil
 }
 
 func normalizeHost(host string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+var backboneRegionSuffix = regexp.MustCompile(`:[a-z]{2}(?:_[a-z]{2})*$`)
+
+// Punctuation-only variants (such as "Uzo Reto" and "uzo-reto") already
+// converge when normalized. These aliases account for differences in names.
+var backboneAliases = map[string]string{
+	"eweka":     "ewekainternetservices",
+	"highwinds": "omicron",
+}
+
+func canonicalBackbone(name string) string {
+	name = backboneRegionSuffix.ReplaceAllString(normalizeHost(name), "")
+	name = strings.Map(func(r rune) rune {
+		if ('a' <= r && r <= 'z') || ('0' <= r && r <= '9') {
+			return r
+		}
+		return -1
+	}, name)
+	if alias, ok := backboneAliases[name]; ok {
+		return alias
+	}
+	return name
+}
+
+func canonicalScopes(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var scopes []string
+	for _, scope := range raw {
+		host, hostOnly := strings.CutPrefix(normalizeHost(scope), "host:")
+		// Legacy bare scopes can match either a host or a backbone.
+		if host != "" {
+			scopes = append(scopes, "host:"+host)
+		}
+		if !hostOnly {
+			if backbone := canonicalBackbone(scope); backbone != "" {
+				scopes = append(scopes, "backbone:"+backbone)
+			}
+		}
+	}
+	if len(scopes) == 0 {
+		// A scoped row with no usable scopes covers no providers.
+		return []string{""}
+	}
+	slices.Sort(scopes)
+	return slices.Compact(scopes)
+}
+
+// These mappings are only for interpreting blocklist scopes. List only
+// providers whose backbone is well established: a wrong entry would let a
+// scoped dead verdict skip a release the provider still serves.
+var blocklistBackbonesByDomain = map[string]string{
+	"newshosting.com":   "omicron",
+	"easynews.com":      "omicron",
+	"usenetserver.com":  "omicron",
+	"eweka.nl":          "ewekainternetservices",
+	"tweaknews.eu":      "baseip",
+	"usenetexpress.com": "usenetexpress",
+	"newsdemon.com":     "usenetexpress",
+	"giganews.com":      "giganews",
+	"xsnews.nl":         "abavia",
+	"usenet.farm":       "usenetfarm",
+}
+
+func inferredBlocklistBackbone(host string) string {
+	for domain := host; domain != ""; {
+		if backbone, ok := blocklistBackbonesByDomain[domain]; ok {
+			return backbone
+		}
+		_, domain, _ = strings.Cut(domain, ".")
+	}
+	return ""
 }
 
 func (e listEntry) covers(providers []config.UsenetProvider) bool {
@@ -132,15 +224,17 @@ func (e listEntry) covers(providers []config.UsenetProvider) bool {
 		if !p.Enabled {
 			continue
 		}
-		host, backbone := normalizeHost(p.Host), normalizeHost(p.Backbone)
-		match := false
-		for _, scope := range e.scopes {
-			if scope != "" && (host == scope || backbone == scope || strings.HasSuffix(host, "."+scope)) {
-				match = true
-				break
-			}
+		host := normalizeHost(p.Host)
+		backbone := canonicalBackbone(p.Backbone)
+		if strings.TrimSpace(p.Backbone) == "" {
+			backbone = inferredBlocklistBackbone(host)
 		}
-		if !match {
+		if !slices.ContainsFunc(e.scopes, func(scope string) bool {
+			if hostScope, ok := strings.CutPrefix(scope, "host:"); ok {
+				return host == hostScope || strings.HasSuffix(host, "."+hostScope)
+			}
+			return backbone != "" && scope == "backbone:"+backbone
+		}) {
 			return false
 		}
 		covered = true

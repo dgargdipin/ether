@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   Alert,
   AlertDescription,
@@ -5,69 +6,77 @@ import {
   Button,
   Checkbox,
   Input,
+  Select,
 } from "@braedonsaunders/appkit-ui";
-import { Check, Database, Network, Server } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Check, Database, Network, Plus, Server } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
 import { Drawer } from "../../components/Drawer";
 import { Field, SecretInput } from "../../components/fields";
-import { t, tx } from "../../i18n";
+import { t, t as translateSetupMessage, tx } from "../../i18n";
 import { api, ApiError, errorMessage } from "../../lib/api";
+import { startupStatus } from "../../lib/ops";
+import { phaseText } from "../../lib/startup-text";
 import type { ClusterSetupRequest } from "../../lib/types";
 
 export function ClusterSetup({
   available,
   onComplete,
+  existingDatabase,
 }: {
   available: boolean;
+  existingDatabase?: { canPromote: boolean; onAdd: () => void };
   onComplete: () => void;
 }) {
   const [mode, setMode] = useState<"create" | "join" | null>(null);
+  const close = useCallback(() => setMode(null), []);
   const app = useAppOptional();
   const configured = app?.boot.setupComplete ?? true;
   return (
     <>
-      <div className="grid gap-4 md:grid-cols-2">
-        <div className="space-y-4 rounded-xl border border-border bg-surface p-6">
-          <Database size={24} className="text-primary" />
-          <div>
-            <h2 className="text-base font-semibold text-fg">{t("Create a cluster")}</h2>
-            <p className="mt-1 text-sm text-fg-muted">
-              {t(
-                "Make this server the first node. Ether backs up your data and moves your settings, viewers and history to PostgreSQL.",
-              )}
-            </p>
-          </div>
-          <Button disabled={!available || !configured} onClick={() => setMode("create")}>
-            {t("Create cluster")}
-          </Button>
-          {!configured ? (
-            <p className="text-xs text-fg-muted">
-              {tx("{finishSetup} before creating a cluster.", {
-                finishSetup: (
-                  <Link className="underline" to="/setup">
-                    {t("Finish this server’s setup")}
-                  </Link>
-                ),
-              })}
-            </p>
-          ) : null}
-        </div>
-        <div className="space-y-4 rounded-xl border border-border bg-surface p-6">
-          <Network size={24} className="text-primary" />
-          <div>
-            <h2 className="text-base font-semibold text-fg">{t("Join an existing cluster")}</h2>
-            <p className="mt-1 text-sm text-fg-muted">
-              {t(
-                "Add this machine using a one-time token from another node. It adopts the cluster’s server identity and shared settings.",
-              )}
-            </p>
-          </div>
+      <div className="grid auto-rows-fr gap-4 md:grid-cols-2">
+        <SetupCard
+          icon={<Database size={24} aria-hidden />}
+          title={existingDatabase ? t("Add another machine") : t("Create a cluster")}
+          description={
+            existingDatabase
+              ? t("Use this machine’s database for the new cluster.")
+              : t("Start a cluster with an empty PostgreSQL database.")
+          }
+          note={
+            existingDatabase
+              ? !existingDatabase.canPromote &&
+                t("Your environment controls whether this server can join a cluster.")
+              : !configured &&
+                tx("{finishSetup} before creating a cluster.", {
+                  finishSetup: (
+                    <Link className="underline" to="/setup">
+                      {t("Finish this server’s setup")}
+                    </Link>
+                  ),
+                })
+          }
+        >
+          {existingDatabase ? (
+            <Button disabled={!existingDatabase.canPromote} onClick={existingDatabase.onAdd}>
+              <Plus size={14} /> {t("Add node")}
+            </Button>
+          ) : (
+            <Button disabled={!available || !configured} onClick={() => setMode("create")}>
+              {t("Create cluster")}
+            </Button>
+          )}
+        </SetupCard>
+        <SetupCard
+          icon={<Network size={24} aria-hidden />}
+          title={t("Join an existing cluster")}
+          description={t("Use a join token from another machine.")}
+        >
           <Button variant="outline" disabled={!available} onClick={() => setMode("join")}>
             {t("Join cluster")}
           </Button>
-        </div>
+        </SetupCard>
       </div>
       {!available ? (
         <Alert variant="warning">
@@ -78,20 +87,36 @@ export function ClusterSetup({
           </AlertDescription>
         </Alert>
       ) : null}
-      <p className="text-sm text-fg-muted">
-        {t(
-          "You supply a PostgreSQL 14+ database reachable by every node. Ether handles the backup, migration and restart automatically. Database hosting and availability are managed separately.",
-        )}
-      </p>
       {mode ? (
-        <SetupWizard
-          mode={mode}
-          configured={configured}
-          onClose={() => setMode(null)}
-          onComplete={onComplete}
-        />
+        <SetupWizard mode={mode} configured={configured} onClose={close} onComplete={onComplete} />
       ) : null}
     </>
+  );
+}
+
+function SetupCard({
+  icon,
+  title,
+  description,
+  note,
+  children,
+}: {
+  icon: ReactNode;
+  title: string;
+  description: string;
+  note?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col items-start gap-4 rounded-xl border border-border bg-surface p-6">
+      <div className="text-primary">{icon}</div>
+      <div className="space-y-1">
+        <h2 className="text-base font-semibold text-fg">{title}</h2>
+        <p className="text-sm text-fg-muted">{description}</p>
+        {note && <p className="text-xs text-fg-muted">{note}</p>}
+      </div>
+      <div className="mt-auto">{children}</div>
+    </div>
   );
 }
 
@@ -141,12 +166,13 @@ function SetupWizard({
 
   useEffect(() => {
     if (!waiting) return;
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const state = await api.clusterSetupStatus();
-        if (cancelled) return;
+        const state = await api.clusterSetupStatus(signal);
+        if (signal.aborted) return;
         if (state.state === "complete") {
           onComplete();
           onClose();
@@ -161,22 +187,34 @@ function SetupWizard({
         if (state.state === "failed") {
           setWaiting(false);
           setStep(0);
-          setError(state.message || t("Cluster setup failed. Try again."));
+          setError(
+            state.message
+              ? translateSetupMessage(state.message)
+              : t("Cluster setup failed. Try again."),
+          );
           return;
         }
-        if (state.message) setMessage(state.message);
+        if (state.message) setMessage(translateSetupMessage(state.message));
       } catch (e) {
         // A joined server now requires the cluster owner's credential.
-        if (!cancelled && e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+        if (!signal.aborted && e instanceof ApiError && (e.status === 401 || e.status === 403)) {
           window.location.reload();
           return;
         }
+        if (e instanceof ApiError && e.status === 503) {
+          try {
+            const status = await startupStatus(signal);
+            if (!signal.aborted && !status.ready) setMessage(phaseText(status).detail);
+          } catch {
+            // Keep the last reported step while the connection is unavailable.
+          }
+        }
       }
-      if (!cancelled) timer = setTimeout(poll, 2000);
+      if (!signal.aborted) timer = setTimeout(poll, 2000);
     };
     void poll();
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [waiting, onClose, onComplete]);
@@ -188,7 +226,7 @@ function SetupWizard({
       await api.checkClusterSetup(request);
       setStep(1);
     } catch (e) {
-      setError(errorMessage(e));
+      setError(translateSetupMessage(errorMessage(e)));
     } finally {
       setBusy(false);
     }
@@ -208,7 +246,7 @@ function SetupWizard({
       if (e instanceof ApiError && e.status === 0) {
         setWaiting(true);
         setStep(2);
-      } else setError(errorMessage(e));
+      } else setError(translateSetupMessage(errorMessage(e)));
     } finally {
       setBusy(false);
     }
@@ -221,7 +259,7 @@ function SetupWizard({
         if (!busy && !waiting) onClose();
       }}
       title={create ? t("Create cluster") : t("Join cluster")}
-      description={t("Set up this node without leaving Server Manager.")}
+
       size="lg"
       footer={
         waiting ? (
@@ -282,7 +320,7 @@ function SetupWizard({
                 <h3 className="font-medium text-fg">{t("Connect your database")}</h3>
                 <p className="mt-1 text-sm text-fg-muted">
                   {t(
-                    "Use an empty PostgreSQL database. The connection is tested from this Ether server.",
+                    "Use an empty PostgreSQL 14 or newer database that every server in the cluster can reach.",
                   )}
                 </p>
               </div>
@@ -325,16 +363,17 @@ function SetupWizard({
                 <SecretInput id="cluster-password" value={password} onChange={setPassword} />
               </Field>
               <Field label={t("Database encryption")} htmlFor="cluster-tls">
-                <select
+                <Select
+                  sheetTitle={t("Database encryption")}
+                  aria-label={t("Database encryption")}
                   id="cluster-tls"
-                  className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm"
                   value={tls}
                   onChange={(e) => setTLS(e.target.value)}
                 >
                   <option value="verify-full">{t("Verify TLS certificate and hostname")}</option>
                   <option value="require">{t("TLS without certificate verification")}</option>
                   <option value="disable">{t("No TLS (credentials are sent unencrypted)")}</option>
-                </select>
+                </Select>
                 {tls !== "verify-full" ? (
                   <p className="mt-2 text-sm text-warning" role="alert">
                     {tls === "disable"

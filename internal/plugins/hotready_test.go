@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -94,8 +95,8 @@ func TestPlainStremioManifestUsesTheRemoteRuntime(t *testing.T) {
 	if err != nil || rt == nil {
 		t.Fatalf("a plain Stremio add-on must open on the remote runtime: %v", err)
 	}
-	if env.fake.inst.ID != plain.ID {
-		t.Fatalf("remote factory opened %q", env.fake.inst.ID)
+	if got := env.fake.installed().ID; got != plain.ID {
+		t.Fatalf("remote factory opened %q", got)
 	}
 }
 
@@ -166,41 +167,65 @@ func TestKVPrefixListingSeesPastOtherKeys(t *testing.T) {
 	}
 }
 
+func waitForPluginJobSignal(t *testing.T, signal <-chan struct{}, failure string) {
+	t.Helper()
+	timer := time.NewTimer(time.Minute)
+	defer timer.Stop()
+	select {
+	case <-signal:
+	case <-timer.C:
+		t.Fatal(failure)
+	}
+}
+
 func TestActionResultStartsABackgroundJobOnce(t *testing.T) {
 	env := newTestEnv(t)
 	rec := env.installHello(t, "1.0.0")
 	release := make(chan struct{})
-	started := make(chan string, 4)
+	releaseJob := sync.OnceFunc(func() { close(release) })
+	defer releaseJob()
+	started := make(chan struct{})
+	signalStarted := sync.OnceFunc(func() { close(started) })
 	env.fake.mu.Lock()
-	env.fake.routes = map[string]func(Request) (Response, error){
-		"/ether/job/": func(r Request) (Response, error) {
-			started <- r.Path
-			<-release
-			return Response{Status: 200}, nil
-		},
+	env.fake.routes["/ether/job/scan"] = func(r Request) (Response, error) {
+		if r.Path != "/ether/job/scan" {
+			return Response{Status: 404}, nil
+		}
+		signalStarted()
+		<-release
+		return Response{Status: 200}, nil
 	}
 	env.fake.mu.Unlock()
 	body := json.RawMessage(`{"toast":"Scanning","job":"scan"}`)
-	env.m.startActionJob(rec.ID, body)
-	env.m.startActionJob(rec.ID, body) // a second click while running
-	select {
-	case p := <-started:
-		if p != "/ether/job/scan" {
-			t.Fatalf("job path = %q", p)
+	if err := env.m.startActionJob(rec.ID, body); err != nil {
+		t.Fatal(err)
+	}
+	key := rec.ID + "|/ether/job/scan"
+	value, ok := env.m.jobs.Load(key)
+	if !ok {
+		t.Fatal("scan job was not registered")
+	}
+	job := value.(*actionJob)
+	waitForPluginJobSignal(t, started, "the scan job never entered its route")
+	if err := env.m.startActionJob(rec.ID, body); err != nil {
+		t.Fatal(err)
+	}
+	if current, _ := env.m.jobs.Load(key); current != job {
+		t.Fatal("a second click replaced the running scan job")
+	}
+	releaseJob()
+	waitForPluginJobSignal(t, job.done, "the scan job did not finish")
+	if status := job.snapshot(); status.State != "done" || status.Attempts != 1 {
+		t.Fatalf("expected one successful scan call, got %+v", status)
+	}
+
+	if err := env.m.startActionJob(rec.ID, json.RawMessage(`{"job":"../../ether/configure"}`)); err != nil {
+		t.Fatal(err)
+	}
+	env.m.jobs.Range(func(k, v any) bool {
+		if k != key || v != job {
+			t.Fatalf("unexpected job registered: %v", k)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the job never started")
-	}
-	select {
-	case <-started:
-		t.Fatal("the same job must not run twice at once")
-	case <-time.After(200 * time.Millisecond):
-	}
-	close(release)
-	env.m.startActionJob(rec.ID, json.RawMessage(`{"job":"../../ether/configure"}`))
-	select {
-	case p := <-started:
-		t.Fatalf("a path outside /ether/job/ must not run: %q", p)
-	case <-time.After(200 * time.Millisecond):
-	}
+		return true
+	})
 }

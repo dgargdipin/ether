@@ -174,6 +174,7 @@ func TestMeasureSortTitleFold540k(t *testing.T) {
 func TestGenerateMatchesLiveTriggers(t *testing.T) {
 	ctx := context.Background()
 	s := SmallScale.Divide(50)
+	s.PluginItems = 300
 	s.Viewers, s.HistoryPerViewer, s.InProgressPerViewer = 2, 30, 5
 	now := time.Now()
 	open := func(live bool) *sql.DB {
@@ -201,9 +202,9 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 		tables[name] = `SELECT * FROM "` + name + `"`
 	}
 	rows.Close()
-	// The generation counts writes, and the cursor holds the migration's
-	// clock.
-	for _, skip := range []string{"viewer_policy_epoch", "catalog_show_added_cursor"} {
+	// The generation and the Step Aside series versions count writes, and
+	// the cursor holds the migration's clock.
+	for _, skip := range []string{"viewer_policy_epoch", "catalog_show_added_cursor", "catalog_step_aside_versions"} {
 		delete(tables, skip)
 	}
 	// Live tallies sit in their delta tables until the catalogue folds

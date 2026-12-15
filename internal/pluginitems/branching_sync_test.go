@@ -148,7 +148,7 @@ func TestBranchingSyncWalkParentTallyProjectionAndFilteredBrowse(t *testing.T) {
 		t.Fatal(err)
 	}
 	conTitle := Project(conItem, decl, decl.Present)
-	if conTitle.Type != core.TypeMovie || conTitle.MediaClass != core.MediaClassVideo || conTitle.MediaRole != "concert" || conTitle.MBItemType != "Video" {
+	if conTitle.Type != core.TypeMovie || conTitle.MediaClass != core.MediaClassVideo || conTitle.MediaRole != "concert" || conTitle.MBItemType != "MusicVideo" {
 		t.Fatalf("projected concert = Type:%q MediaClass:%q MediaRole:%q MBItemType:%q", conTitle.Type, conTitle.MediaClass, conTitle.MediaRole, conTitle.MBItemType)
 	}
 	trkItem, _, err := s.GetByRef(ctx, ref("trk-1"))

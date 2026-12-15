@@ -2,6 +2,7 @@ package liveevents
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ const (
 type FeedPollResult struct {
 	Events      []core.LiveEvent
 	NextPollSec int
+	NextPollAt  time.Time
 }
 
 // AlertFeedPoller fetches schedule and active-window event updates from a
@@ -42,16 +44,18 @@ type feedKey struct {
 }
 
 type trackedAlertWindow struct {
-	eventID     string
+	event       core.LiveEvent
 	feed        feedKey
 	start       time.Time
 	windowStart time.Time
 	windowEnd   time.Time
-	terminal    bool
 }
 
 type feedScheduleState struct {
-	lastScheduleFetch time.Time
+	schedule          map[string]core.LiveEvent
+	undatedStarts     map[string]time.Time
+	matchedFavorites  []ParsedEntityKey
+	nextScheduleAt    time.Time
 	lastPoll          time.Time
 	nextPollAt        time.Time
 	consecutiveErrors int
@@ -59,13 +63,16 @@ type feedScheduleState struct {
 
 // AlertSchedulerOptions configures the A7 bounded alert-window scheduler.
 type AlertSchedulerOptions struct {
-	Favorites        FavoriteEntitiesReader
-	Poller           AlertFeedPoller
-	Engine           *AlertEngine
-	Now              func() time.Time
-	ScheduleInterval time.Duration
-	MinPollInterval  time.Duration
-	MaxWindowAge     time.Duration
+	Favorites FavoriteEntitiesReader
+	Poller    AlertFeedPoller
+	Engine    *AlertEngine
+	// SeedScheduleEvent establishes silent discovery baselines for callers
+	// that deliver accepted transitions separately.
+	SeedScheduleEvent func(core.LiveEvent)
+	Now               func() time.Time
+	ScheduleInterval  time.Duration
+	MinPollInterval   time.Duration
+	MaxWindowAge      time.Duration
 }
 
 // AlertScheduler performs bounded background alert polling ONLY inside open
@@ -74,13 +81,14 @@ type AlertSchedulerOptions struct {
 // favourites. When no viewer has favourites, it performs zero fetches and
 // sleeps idle until NotifyFavoritesChanged is signaled.
 type AlertScheduler struct {
-	favorites        FavoriteEntitiesReader
-	poller           AlertFeedPoller
-	engine           *AlertEngine
-	now              func() time.Time
-	scheduleInterval time.Duration
-	minPollInterval  time.Duration
-	maxWindowAge     time.Duration
+	favorites         FavoriteEntitiesReader
+	poller            AlertFeedPoller
+	engine            *AlertEngine
+	seedScheduleEvent func(core.LiveEvent)
+	now               func() time.Time
+	scheduleInterval  time.Duration
+	minPollInterval   time.Duration
+	maxWindowAge      time.Duration
 
 	wakeCh chan struct{}
 
@@ -107,17 +115,22 @@ func NewAlertScheduler(opts AlertSchedulerOptions) *AlertScheduler {
 	if maxWin <= 0 {
 		maxWin = DefaultMaxAlertWindowDuration
 	}
+	seed := opts.SeedScheduleEvent
+	if seed == nil && opts.Engine != nil {
+		seed = opts.Engine.SeedScheduleEvent
+	}
 	return &AlertScheduler{
-		favorites:        opts.Favorites,
-		poller:           opts.Poller,
-		engine:           opts.Engine,
-		now:              nowFn,
-		scheduleInterval: schedInt,
-		minPollInterval:  minPoll,
-		maxWindowAge:     maxWin,
-		wakeCh:           make(chan struct{}, 1),
-		feeds:            make(map[feedKey]*feedScheduleState),
-		windows:          make(map[string]*trackedAlertWindow),
+		favorites:         opts.Favorites,
+		poller:            opts.Poller,
+		engine:            opts.Engine,
+		seedScheduleEvent: seed,
+		now:               nowFn,
+		scheduleInterval:  schedInt,
+		minPollInterval:   minPoll,
+		maxWindowAge:      maxWin,
+		wakeCh:            make(chan struct{}, 1),
+		feeds:             make(map[feedKey]*feedScheduleState),
+		windows:           make(map[string]*trackedAlertWindow),
 	}
 }
 
@@ -212,7 +225,7 @@ func (s *AlertScheduler) Step(ctx context.Context) (nextWake time.Time, hasWake 
 		}
 	}
 	for id, w := range s.windows {
-		if _, active := favsByFeed[w.feed]; !active || w.terminal || !now.Before(w.windowEnd) {
+		if _, active := favsByFeed[w.feed]; !active || !now.Before(w.windowEnd) {
 			delete(s.windows, id)
 		}
 	}
@@ -245,23 +258,30 @@ func (s *AlertScheduler) Step(ctx context.Context) (nextWake time.Time, hasWake 
 		st := s.feedState(fk)
 
 		// 1. Schedule discovery: at most 1 fetch per feed per scheduleInterval (1h).
-		if st.lastScheduleFetch.IsZero() || !now.Before(st.lastScheduleFetch.Add(s.scheduleInterval)) {
+		refreshed := false
+		if !now.Before(st.nextScheduleAt) {
 			res, fetchErr := s.poller.FetchSchedule(ctx, fk.pluginID, fk.feedID, now.Add(-scheduleLookbackWindow), now.Add(scheduleLookaheadWindow))
-			s.mu.Lock()
-			st.lastScheduleFetch = now
-			s.mu.Unlock()
+			st.nextScheduleAt = now.Add(s.scheduleInterval)
+			if fetchErr != nil && res.NextPollAt.After(now) {
+				st.nextScheduleAt = res.NextPollAt
+			}
 			if fetchErr == nil {
-				s.ingestSchedule(ctx, fk, feedFavs, favs, res.Events, now)
+				st.replaceSchedule(res.Events)
+				refreshed = true
 			}
 		}
-		considerWake(st.lastScheduleFetch.Add(s.scheduleInterval))
+		// A favorites change can open a window from the last schedule without
+		// spending another discovery request.
+		if refreshed || !slices.Equal(st.matchedFavorites, feedFavs) {
+			s.ingestSchedule(ctx, fk, feedFavs, favs, st, now)
+			st.matchedFavorites = feedFavs
+		}
+		considerWake(st.nextScheduleAt)
 
 		// 2. Active window check: poll ONLY events inside [start - 15m, final].
 		openIDs, earliestUpcoming := s.openAndUpcomingForFeed(fk, now)
-		if !earliestUpcoming.IsZero() {
-			considerWake(earliestUpcoming)
-		}
 		if len(openIDs) == 0 {
+			considerWake(earliestUpcoming)
 			continue
 		}
 
@@ -271,12 +291,13 @@ func (s *AlertScheduler) Step(ctx context.Context) (nextWake time.Time, hasWake 
 		scheduledNext := st.nextPollAt
 		s.mu.Unlock()
 		if !due {
+			considerWake(earliestUpcoming)
 			considerWake(scheduledNext)
 			continue
 		}
 
 		res, pollErr := s.poller.PollEvents(ctx, fk.pluginID, fk.feedID, openIDs)
-		pollInterval := s.effectivePollInterval(res.NextPollSec)
+		pollInterval := max(s.minPollInterval, effectivePollInterval(FeedInfo{}, res.NextPollSec))
 		s.mu.Lock()
 		if pollErr != nil {
 			st.consecutiveErrors++
@@ -285,12 +306,15 @@ func (s *AlertScheduler) Step(ctx context.Context) (nextWake time.Time, hasWake 
 			st.consecutiveErrors = 0
 		}
 		st.lastPoll = now
-		st.nextPollAt = s.now().Add(pollInterval)
+		st.nextPollAt = res.NextPollAt
+		if st.nextPollAt.IsZero() {
+			st.nextPollAt = s.now().Add(pollInterval)
+		}
 		scheduledNext = st.nextPollAt
 		s.mu.Unlock()
 
 		if pollErr == nil {
-			s.ingestPollEvents(ctx, favs, res.Events, now)
+			s.ingestPollEvents(ctx, fk, st, feedFavs, favs, res.Events, now)
 		}
 
 		// Re-check whether any windows remain open after processing poll updates
@@ -298,9 +322,8 @@ func (s *AlertScheduler) Step(ctx context.Context) (nextWake time.Time, hasWake 
 		remainingOpen, nextUpcoming := s.openAndUpcomingForFeed(fk, now)
 		if len(remainingOpen) > 0 {
 			considerWake(scheduledNext)
-		} else if !nextUpcoming.IsZero() {
-			considerWake(nextUpcoming)
 		}
+		considerWake(nextUpcoming)
 	}
 
 	return nextWake, hasWake, nil
@@ -311,10 +334,38 @@ func (s *AlertScheduler) feedState(fk feedKey) *feedScheduleState {
 	defer s.mu.Unlock()
 	st, ok := s.feeds[fk]
 	if !ok {
-		st = &feedScheduleState{}
+		st = &feedScheduleState{schedule: make(map[string]core.LiveEvent), undatedStarts: make(map[string]time.Time)}
 		s.feeds[fk] = st
 	}
 	return st
+}
+
+func (st *feedScheduleState) replaceSchedule(events []core.LiveEvent) {
+	schedule := make(map[string]core.LiveEvent, len(events))
+	for _, ev := range events {
+		if ev.ID == "" {
+			continue
+		}
+		if previous := st.schedule[ev.ID]; IsStaleUpdate(previous.UpdatedAt, ev.UpdatedAt) {
+			ev = previous
+		}
+		schedule[ev.ID] = ev
+	}
+	for id := range st.undatedStarts {
+		if _, present := schedule[id]; !present {
+			delete(st.undatedStarts, id)
+		}
+	}
+	st.schedule = schedule
+}
+
+func matchesAnyFavorite(ev core.LiveEvent, favorites []ParsedEntityKey) bool {
+	for _, key := range favorites {
+		if EventMatchesEntityKey(ev, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *AlertScheduler) ingestSchedule(
@@ -322,74 +373,87 @@ func (s *AlertScheduler) ingestSchedule(
 	fk feedKey,
 	feedFavs []ParsedEntityKey,
 	allFavs []EntityFavorite,
-	scheduleEvents []core.LiveEvent,
+	st *feedScheduleState,
 	now time.Time,
 ) {
 	var matchingLive []core.LiveEvent
 	s.mu.Lock()
-	for _, ev := range scheduleEvents {
-		if ev.ID == "" {
+	for id, w := range s.windows {
+		if w.feed == fk && !matchesAnyFavorite(w.event, feedFavs) {
+			delete(s.windows, id)
+		}
+	}
+	for _, ev := range st.schedule {
+		s.updateWindowLocked(fk, st, feedFavs, ev, now)
+		if !matchesAnyFavorite(ev, feedFavs) {
 			continue
 		}
-		matched := false
-		for _, pk := range feedFavs {
-			if EventMatchesEntityKey(ev, pk) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			continue
-		}
-		if isTerminalEventState(ev.Status.State) {
-			if s.engine != nil {
-				s.engine.SeedScheduleEvent(ev)
-			}
-			delete(s.windows, ev.ID)
-			continue
-		}
-		start := parseEventTime(ev.Start)
-		if start.IsZero() {
-			start = now
-		}
-		wStart := start.Add(-AlertWindowLeadTime)
-		wEnd := start.Add(s.maxWindowAge)
-		if !now.Before(wEnd) {
-			continue
-		}
-		s.windows[ev.ID] = &trackedAlertWindow{
-			eventID:     ev.ID,
-			feed:        fk,
-			start:       start,
-			windowStart: wStart,
-			windowEnd:   wEnd,
-		}
-		if ev.Status.State == core.LiveEventStateIn {
+		if ev.Status.State == core.LiveEventStateIn && s.engine != nil {
 			matchingLive = append(matchingLive, ev)
-		} else if s.engine != nil {
-			s.engine.SeedScheduleEvent(ev)
+		} else if s.seedScheduleEvent != nil {
+			s.seedScheduleEvent(ev)
 		}
 	}
 	s.mu.Unlock()
 
-	if len(matchingLive) > 0 && s.engine != nil {
+	if len(matchingLive) > 0 {
 		_ = s.engine.ProcessEventsWithFavorites(ctx, matchingLive, allFavs)
 	}
 }
 
-func (s *AlertScheduler) ingestPollEvents(ctx context.Context, allFavs []EntityFavorite, polled []core.LiveEvent, now time.Time) {
-	if s.engine != nil && len(polled) > 0 {
-		_ = s.engine.ProcessEventsWithFavorites(ctx, polled, allFavs)
-	}
+func (s *AlertScheduler) ingestPollEvents(ctx context.Context, fk feedKey, st *feedScheduleState, feedFavs []ParsedEntityKey, allFavs []EntityFavorite, polled []core.LiveEvent, now time.Time) {
+	var updates []core.LiveEvent
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, ev := range polled {
-		if w, ok := s.windows[ev.ID]; ok {
-			if isTerminalEventState(ev.Status.State) || !now.Before(w.windowEnd) {
-				w.terminal = true
-				delete(s.windows, ev.ID)
-			}
+		w := s.windows[ev.ID]
+		if w == nil || w.feed != fk || IsStaleUpdate(w.event.UpdatedAt, ev.UpdatedAt) {
+			continue
 		}
+		if s.engine != nil && s.engine.hasNewerRevision(ev) {
+			continue
+		}
+		st.schedule[ev.ID] = ev
+		s.updateWindowLocked(fk, st, feedFavs, ev, now)
+		if s.engine != nil {
+			updates = append(updates, ev)
+		}
+	}
+	s.mu.Unlock()
+	if len(updates) > 0 {
+		_ = s.engine.ProcessEventsWithFavorites(ctx, updates, allFavs)
+	}
+}
+
+func (s *AlertScheduler) updateWindowLocked(fk feedKey, st *feedScheduleState, feedFavs []ParsedEntityKey, ev core.LiveEvent, now time.Time) {
+	if w := s.windows[ev.ID]; w != nil && IsStaleUpdate(w.event.UpdatedAt, ev.UpdatedAt) {
+		return
+	}
+	if isTerminalEventState(ev.Status.State) || !matchesAnyFavorite(ev, feedFavs) {
+		delete(s.windows, ev.ID)
+		return
+	}
+	start := parseEventTime(ev.Start)
+	if start.IsZero() {
+		start = st.undatedStarts[ev.ID]
+		if start.IsZero() {
+			start = now
+			if w := s.windows[ev.ID]; w != nil {
+				start = w.start
+			}
+			st.undatedStarts[ev.ID] = start
+		}
+	} else {
+		delete(st.undatedStarts, ev.ID)
+	}
+	wEnd := start.Add(s.maxWindowAge)
+	if !now.Before(wEnd) {
+		delete(s.windows, ev.ID)
+		return
+	}
+	s.windows[ev.ID] = &trackedAlertWindow{
+		event: ev, feed: fk, start: start,
+		windowStart: start.Add(-AlertWindowLeadTime),
+		windowEnd:   wEnd,
 	}
 }
 
@@ -397,7 +461,7 @@ func (s *AlertScheduler) openAndUpcomingForFeed(fk feedKey, now time.Time) (open
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, w := range s.windows {
-		if w.feed != fk || w.terminal {
+		if w.feed != fk {
 			continue
 		}
 		if !now.Before(w.windowEnd) {
@@ -405,21 +469,13 @@ func (s *AlertScheduler) openAndUpcomingForFeed(fk feedKey, now time.Time) (open
 			continue
 		}
 		if !now.Before(w.windowStart) {
-			openIDs = append(openIDs, w.eventID)
+			openIDs = append(openIDs, id)
 		} else if earliestUpcoming.IsZero() || w.windowStart.Before(earliestUpcoming) {
 			earliestUpcoming = w.windowStart
 		}
 	}
 	sort.Strings(openIDs)
 	return openIDs, earliestUpcoming
-}
-
-func (s *AlertScheduler) effectivePollInterval(nextPollSec int) time.Duration {
-	d := time.Duration(nextPollSec) * time.Second
-	if d < s.minPollInterval {
-		return s.minPollInterval
-	}
-	return d
 }
 
 // ActiveWindowCount reports the number of currently tracked upcoming or open

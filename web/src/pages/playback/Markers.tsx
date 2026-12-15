@@ -45,12 +45,7 @@ export function MarkerCoverage() {
     : [];
 
   return (
-    <Section
-      title={t("Intro & credits coverage")}
-      description={t(
-        "Episodes already stored on this server. The times come from IntroDB, chapter titles, and subtitle dialogue.",
-      )}
-    >
+    <Section title={t("Intro & credits coverage")}>
       <div className="flex flex-wrap items-start gap-3">
         <div className="min-w-64 flex-1">
           <TitleSearch

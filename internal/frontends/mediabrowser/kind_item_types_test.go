@@ -17,7 +17,7 @@ func TestItemDTODeclaredKindTypes(t *testing.T) {
 	albumKey := core.PluginKey(41)
 	artistKey := core.PluginKey(40)
 
-	track := jellyfin.itemDTO(frontend.Title{
+	track := jellyfin.itemDTO(nil, frontend.Title{
 		Key: core.PluginKey(42), Type: "episode", MBItemType: "Audio", KindLevel: "track",
 		Title: "Fog Horn", ItemIndex: 3, ParentKey: albumKey, ParentTitle: "Harbour",
 		ShowKey: artistKey, ShowTitle: "The Recordists",
@@ -38,7 +38,7 @@ func TestItemDTODeclaredKindTypes(t *testing.T) {
 		t.Fatalf("track carries a SeasonId: %v", track)
 	}
 
-	album := jellyfin.itemDTO(frontend.Title{
+	album := jellyfin.itemDTO(nil, frontend.Title{
 		Key: albumKey, Type: "season", MBItemType: "MusicAlbum", KindLevel: "album",
 		Title: "Harbour", ParentKey: artistKey, ParentTitle: "The Recordists",
 	}, frontend.WatchStatus{})
@@ -49,28 +49,28 @@ func TestItemDTODeclaredKindTypes(t *testing.T) {
 		t.Fatalf("album carries a MediaType: %v", album["MediaType"])
 	}
 
-	artist := jellyfin.itemDTO(frontend.Title{
+	artist := jellyfin.itemDTO(nil, frontend.Title{
 		Key: artistKey, Type: "show", MBItemType: "MusicArtist", KindLevel: "artist", Title: "The Recordists",
 	}, frontend.WatchStatus{})
 	if artist["Type"] != "MusicArtist" || artist["IsFolder"] != true {
 		t.Fatalf("artist dto = %v %v", artist["Type"], artist["IsFolder"])
 	}
 
-	book := jellyfin.itemDTO(frontend.Title{
+	book := jellyfin.itemDTO(nil, frontend.Title{
 		Key: core.PluginKey(43), Type: "movie", MBItemType: "Book", KindLevel: "book", Title: "Dune",
 	}, frontend.WatchStatus{})
 	if book["Type"] != "Book" || book["MediaType"] != "Book" || book["IsFolder"] != false {
 		t.Fatalf("book dto = %v %v %v", book["Type"], book["MediaType"], book["IsFolder"])
 	}
 
-	audiobook := jellyfin.itemDTO(frontend.Title{
+	audiobook := jellyfin.itemDTO(nil, frontend.Title{
 		Key: core.PluginKey(44), Type: "movie", MBItemType: "AudioBook", KindLevel: "audiobook", Title: "Dune (audio)",
 	}, frontend.WatchStatus{})
 	if audiobook["Type"] != "AudioBook" || audiobook["MediaType"] != "Audio" || audiobook["IsFolder"] != false {
 		t.Fatalf("audiobook dto = %v %v %v", audiobook["Type"], audiobook["MediaType"], audiobook["IsFolder"])
 	}
 
-	movie := jellyfin.itemDTO(frontend.Title{Key: 5, Type: "movie", Title: "Film"}, frontend.WatchStatus{})
+	movie := jellyfin.itemDTO(nil, frontend.Title{Key: 5, Type: "movie", Title: "Film"}, frontend.WatchStatus{})
 	if movie["Type"] != "Movie" || movie["MediaType"] != "Video" || movie["IsFolder"] != false {
 		t.Fatalf("movie dto changed: %v %v %v", movie["Type"], movie["MediaType"], movie["IsFolder"])
 	}
@@ -80,7 +80,7 @@ func TestItemDTODeclaredKindTypes(t *testing.T) {
 // declared non-video kind names its plugin library view as parent, not a
 // built-in section.
 func TestItemDTOEmbyKindRootNamesOwnLibrary(t *testing.T) {
-	emby := (&instance{protocol: "emby"}).itemDTO(frontend.Title{
+	emby := (&instance{protocol: "emby"}).itemDTO(nil, frontend.Title{
 		Key: core.PluginKey(40), Type: "show", MBItemType: "MusicArtist", KindLevel: "artist",
 		Title: "The Recordists", LibraryID: 7,
 	}, frontend.WatchStatus{})

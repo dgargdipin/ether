@@ -20,7 +20,11 @@ var (
 func (a *App) initStreamSources(inner core.Indexer) *adapters.StreamSources {
 	ss := adapters.NewStreamSources(inner)
 	ss.SetManualSource(a.catalog.ManualSource)
-	ss.SetArrFiles(a.arrLocalReleases, a.prepareArrFile, a.openArrFile)
+	if svc := a.localMediaService(); svc != nil {
+		ss.SetLocalFiles(svc.ReleasesForSearch, a.prepareLocalFile, svc.OpenGUID)
+		ss.SetLocalFilePresence(svc.HasLocalFileForSearch)
+		ss.SetLocalSourceOpen(svc.OpenSourceGUID)
+	}
 	a.closers = append(a.closers, a.manualFileBrowser.close)
 	ss.SetClientIdentity(func() config.ClientIdentity {
 		if a.cfg == nil {

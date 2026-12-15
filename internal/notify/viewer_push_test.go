@@ -255,3 +255,66 @@ func TestViewerPushRevocationAndDeactivationAreTransactional(t *testing.T) {
 		t.Fatalf("deactivation: %d %v", n, err)
 	}
 }
+
+func TestViewerPushMergeKeepsReadableSubscriptions(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	testPushGrants(t, db)
+	sealer := upgradedSealer(t)
+	now := time.Unix(1000, 0)
+	prefs := &ViewerAlerts{DB: db, Now: func() time.Time { return now }, Active: func(_ context.Context, id int64) (*core.User, error) {
+		return &core.User{ID: id}, nil
+	}}
+	var sent []string
+	push := &ViewerPush{Notifications: New(db, Options{Sealer: sealer}), Preferences: prefs,
+		Now:     func() time.Time { return now },
+		Allowed: func(context.Context, *core.User, core.RatingKey) (bool, error) { return true, nil },
+		Send: func(_ context.Context, sub PushSubscription, _ Event) error {
+			sent = append(sent, sub.Endpoint)
+			return nil
+		},
+	}
+	source, target := &core.User{ID: 1}, &core.User{ID: 2}
+	if err := prefs.SetEnabled(ctx, target, true); err != nil {
+		t.Fatal(err)
+	}
+	good := testViewerPushSubscription(t, "https://push.test/good")
+	bad := testViewerPushSubscription(t, "https://push.test/bad")
+	for _, sub := range []PushSubscription{good, bad} {
+		if err := push.Register(ctx, source, sub, testGrant(source.ID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	badHash := pushHash(bad.Endpoint)
+	var oldCiphertext string
+	if err := db.QueryRow(`SELECT subscription FROM viewer_push_subscriptions WHERE endpoint_hash=?`, badHash).Scan(&oldCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := store.MergeViewerWithSealer(ctx, tx, source.ID, target.ID, sealer); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate one subscription left behind by an older merge.
+	if _, err := db.Exec(`UPDATE viewer_push_subscriptions SET subscription=? WHERE endpoint_hash=?`, oldCiphertext, badHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO viewer_episode_alerts VALUES(?,?,?,?,?,?)`,
+		target.ID, core.EpisodeKey(3, 1, 2).String(), "Show", "Episode", 1001, now.UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	now = time.Unix(1002, 0)
+	if err := push.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 1 || sent[0] != good.Endpoint {
+		t.Fatalf("expected delivery to the re-sealed subscription, got %v", sent)
+	}
+}

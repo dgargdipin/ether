@@ -156,14 +156,18 @@ func TestMatrixStudioCardIsNotAnIntro(t *testing.T) {
 }
 
 func TestMergePreservesMultipleRemoteRanges(t *testing.T) {
+	s := New(Options{Enabled: true})
+	defer s.Close()
+	ctx := t.Context()
+	key := core.EpisodeKey(1, 1, 1)
 	remote := []Marker{{Type: "intro", StartMS: 1, EndMS: 2}, {Type: "intro", StartMS: 3, EndMS: 4}, {Type: "credits", StartMS: 5, EndMS: 6}}
-	if got := merge(nil, remote); len(got) != 3 {
-		t.Fatalf("lost ranges: %+v", got)
+	if got, err := s.mergeSources(ctx, key, time.Second, nil, remote); err != nil || len(got) != 3 {
+		t.Fatalf("lost ranges: %+v (%v)", got, err)
 	}
 	chapter := []Marker{{Type: "intro", StartMS: 9, EndMS: 10}}
-	got := merge(chapter, remote)
-	if len(got) != 2 || got[0].StartMS != 9 || got[1].Type != "credits" {
-		t.Fatalf("source priority: %+v", got)
+	got, err := s.mergeSources(ctx, key, time.Second, chapter, remote)
+	if err != nil || len(got) != 2 || got[0].StartMS != 9 || got[1].Type != "credits" {
+		t.Fatalf("source priority: %+v (%v)", got, err)
 	}
 }
 

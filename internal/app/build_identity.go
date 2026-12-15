@@ -24,11 +24,26 @@ func (a *App) buildIdentity(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("plex.tv client: %w", err)
 	}
 	if a.users, err = auth.New(context.Background(), a.db, auth.Options{
-		Now:       parityClock(),
-		Validator: auth.PlexTVValidator{Client: a.plextv, MachineID: cfg.Server.MachineIdentifier},
-		Logger:    log.With("component", "auth"),
+		AsyncProfileRefresh: !a.clustered(),
+		Now:                 parityClock(),
+		Sealer:              a.cfg,
+		Validator: auth.PlexTVValidator{
+			Client:    a.plextv,
+			MachineID: cfg.Server.MachineIdentifier,
+			ClaimedOwner: func() int64 {
+				p := a.cfg.Read().Plex
+				if !p.Claimed || p.Token == "" {
+					return 0
+				}
+				return p.OwnerPlexID
+			},
+		},
+		Logger: log.With("component", "auth"),
 	}); err != nil {
 		return fmt.Errorf("auth: %w", err)
+	}
+	if !a.clustered() {
+		a.closers = append(a.closers, a.users.Close)
 	}
 	if cfg.Plex.Token != "" {
 		if err := a.users.BootstrapOwner(context.Background(), cfg.Plex); err != nil {

@@ -466,3 +466,26 @@ func TestAlertSchedulerBacksOffFailedPolls(t *testing.T) {
 	poller.pollErr, poller.nextPollSec = errors.New("poll failed again"), 0
 	step(15*time.Second, 4)
 }
+
+func TestAlertSchedulerRematchesCachedSchedule(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	game := sampleEvent("example.sport:main:a", core.LiveEventStatePre, "", "", now.Format(time.RFC3339))
+	game.Start = now.Add(12 * time.Minute).Format(time.RFC3339)
+	game.Competitors[0].EntityID = "owls"
+	favs := &fakeFavoritesStore{}
+	favs.Set([]EntityFavorite{{ViewerID: 1, Key: "example.sport:main:team:cats"}})
+	poller := &fakeFeedPoller{schedule: []core.LiveEvent{game}}
+	scheduler := NewAlertScheduler(AlertSchedulerOptions{Favorites: favs, Poller: poller, Now: func() time.Time { return now }})
+	if _, _, err := scheduler.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(3 * time.Minute)
+	favs.Set([]EntityFavorite{{ViewerID: 1, Key: "example.sport:main:team:cats"}, {ViewerID: 2, Key: "example.sport:main:team:owls"}})
+	scheduler.NotifyFavoritesChanged()
+	if _, _, err := scheduler.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if poller.pollCalls == 0 {
+		t.Fatal("new favorite did not open an alert window")
+	}
+}

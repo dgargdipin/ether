@@ -67,6 +67,17 @@ func stremioURLHost(raw string) string {
 	return strings.ToLower(u.Host)
 }
 
+// savedStremioURL restores a marker after the caller matches the entry's ID and kind.
+func savedStremioURL(marker, stored string) string {
+	if isRedacted(marker) {
+		return stored
+	}
+	if host := stremioURLHost(marker); host != "" && host == stremioURLHost(stored) {
+		return stored
+	}
+	return ""
+}
+
 // RedactConfig returns a copy of cfg with every secret replaced by
 // RedactedSecret ("••••"). Empty secrets stay empty so the UI can tell
 // "unset" from "set". The input is not modified.
@@ -257,7 +268,11 @@ func indexerIdentity(ix config.Indexer, flareSolverr string) string {
 }
 
 func debridIdentity(p config.DebridProvider) string {
-	return strings.ToLower(strings.TrimSpace(p.Kind))
+	kind := strings.ToLower(strings.TrimSpace(p.Kind))
+	if kind == config.DebridDebridge {
+		return kind + "\x00" + normURL(p.WithEffectiveBaseURL().BaseURL)
+	}
+	return kind
 }
 
 // llmIdentity is the provider and the endpoint requests actually go to
@@ -325,9 +340,8 @@ func UnredactConfig(next, prev config.Config) (config.Config, []FieldError) {
 			if p.Kind == config.SubtitleProviderStremio && isRedactedStremioURL(p.URL) {
 				restored := ""
 				for _, o := range prev.Subtitles.Providers {
-					if p.ID != "" && o.ID == p.ID && o.Kind == config.SubtitleProviderStremio &&
-						(isRedacted(p.URL) || stremioURLHost(p.URL) == stremioURLHost(o.URL)) {
-						restored = o.URL
+					if p.ID != "" && o.ID == p.ID && o.Kind == config.SubtitleProviderStremio {
+						restored = savedStremioURL(p.URL, o.URL)
 						break
 					}
 				}
@@ -425,17 +439,14 @@ func (e *placeholderErrors) unredactIndexer(field string, ix config.Indexer, fla
 			break
 		}
 	}
-	// A legacy Stremio indexer row (migrated at start into an installed
-	// add-on) keeps its link redacted. A redacted install URL restores only for the same entry
-	// still pointing at the same host; anything else must be pasted again.
 	if ix.IsStremio() && isRedactedStremioURL(ix.URL) {
-		if found && old.IsStremio() && stremioURLHost(ix.URL) != "" && stremioURLHost(ix.URL) == stremioURLHost(old.URL) {
-			ix.URL = old.URL
-		} else if found && isRedacted(ix.URL) && old.IsStremio() {
-			ix.URL = old.URL
-		} else {
+		marker := ix.URL
+		ix.URL = ""
+		if found && old.IsStremio() {
+			ix.URL = savedStremioURL(marker, old.URL)
+		}
+		if ix.URL == "" {
 			e.add(field + ".url")
-			ix.URL = ""
 		}
 	}
 	bound := found && indexerIdentity(old, prev.IndexerSites.FlareSolverrURL) == indexerIdentity(ix, flareSolverr)

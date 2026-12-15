@@ -15,6 +15,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
+
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
@@ -66,7 +68,7 @@ func TestStreamErrorPreparingQueuedDownloadNotMaskedAsNotFound(t *testing.T) {
 		}
 		w2 := httptest.NewRecorder()
 		streamError(proto, w2, &frontend.PreparingError{RetryAfter: 5 * time.Second, Err: &frontend.UncachedError{Err: &frontend.DownloadQueuedError{Provider: "TorBox", ActiveDownloads: 3, Err: frontend.ErrDownloadQueued}}})
-		if w2.Code != http.StatusServiceUnavailable || !strings.Contains(w2.Body.String(), "Waiting for the download service (queued at TorBox behind 3 active downloads)…") {
+		if w2.Code != http.StatusServiceUnavailable || !strings.Contains(w2.Body.String(), "Getting playback ready…") {
 			t.Fatalf("%s streamError(queued behind) = %d %s", proto, w2.Code, w2.Body.String())
 		}
 	}
@@ -85,7 +87,7 @@ func TestJellyfinStreamErrorIncludesSafePluginRejectionDetail(t *testing.T) {
 	w := httptest.NewRecorder()
 	streamError("jellyfin", w, err)
 	if w.Code != http.StatusUnprocessableEntity ||
-		!strings.Contains(w.Body.String(), "No release matched this title: No indexed release matched this scene's date.") {
+		!strings.Contains(w.Body.String(), "This title can't play right now. Try again in a few minutes.") {
 		t.Fatalf("Jellyfin rejection = %d %q", w.Code, w.Body.String())
 	}
 }
@@ -331,6 +333,12 @@ func TestStreamAliasChecksSessionItemAndOmitsCredential(t *testing.T) {
 			t.Fatal(id, req)
 		}
 		return "/sessions/media/session/scoped/index.m3u8", nil
+	}, ServeMediaFunc: func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sessions/media/session/scoped/index.m3u8" || strings.Contains(r.URL.RawQuery, "secret") {
+			t.Fatalf("unexpected internal URL %s", r.URL)
+		}
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-ENDLIST\n"))
 	}}
 	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
 	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Sessions: sessions})
@@ -347,7 +355,7 @@ func TestStreamAliasChecksSessionItemAndOmitsCredential(t *testing.T) {
 	if w := call(6); w.Code != 404 || calls != 0 {
 		t.Fatal(w.Code, calls)
 	}
-	if w := call(5); w.Code != 307 || calls != 1 || w.Header().Get("Location") != "/jellyfin/sessions/media/session/scoped/index.m3u8" || strings.Contains(w.Header().Get("Location"), "secret") {
+	if w := call(5); w.Code != http.StatusOK || calls != 1 || w.Header().Get("Location") != "" {
 		t.Fatal(w.Code, w.Header(), calls)
 	}
 }
@@ -388,8 +396,9 @@ func TestPlaybackQueryPassesSelectionsAndVerifiedPeer(t *testing.T) {
 func TestVersionSelectionDelegatesToBroker(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 1}
 	var version string
+	var keepVersion bool
 	broker := frontendtest.Sessions{PlanFunc: func(_ context.Context, r frontend.PlanRequest) (frontend.PlayPlan, error) {
-		version = r.Version
+		version, keepVersion = r.Version, r.Intent.KeepVersion
 		return frontend.PlayPlan{Estimated: true}, nil
 	}}
 	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
@@ -401,7 +410,7 @@ func TestVersionSelectionDelegatesToBroker(t *testing.T) {
 	r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo?MediaSourceId=variant-1", strings.NewReader(`{"IsPlayback":false}`))
 	r.Header.Set("X-Emby-Token", "grant")
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || version != "variant-1" {
+	if w.Code != 200 || version != "variant-1" || !keepVersion {
 		t.Fatal(w.Code, version, w.Body.String())
 	}
 }
@@ -575,5 +584,135 @@ func TestPlayingPingKeepsSessionAlive(t *testing.T) {
 				t.Fatalf("ping status=%d kept=%q reports=%d", w.Code, kept, reports)
 			}
 		})
+	}
+}
+
+func TestPlaybackInfoNegativeAudioIndexLeavesAudioUnset(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	var got frontend.PlayIntent
+	broker := frontendtest.Sessions{PlanFunc: func(_ context.Context, r frontend.PlanRequest) (frontend.PlayPlan, error) {
+		got = r.Intent
+		return frontend.PlayPlan{Estimated: true}, nil
+	}}
+	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Sessions: broker, Capabilities: frontendtest.Capabilities{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, query, body string
+	}{
+		{"body", "", `{"IsPlayback":false,"AudioStreamIndex":-1,"SubtitleStreamIndex":-1}`},
+		{"query", "?AudioStreamIndex=-1&SubtitleStreamIndex=-1", `{"IsPlayback":false,"AudioStreamIndex":2}`},
+	} {
+		got = frontend.PlayIntent{}
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo"+tc.query, strings.NewReader(tc.body))
+		r.Header.Set("X-Emby-Token", "grant")
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != 200 || got.AudioSet || got.Options.AudioStream != -1 || !got.SubtitleSet || got.Options.SubtitleStream != -1 {
+			t.Fatalf("%s: status=%d intent=%+v", tc.name, w.Code, got)
+		}
+	}
+}
+
+func TestFindroidPlaybackInfoUsesAndroidCeiling(t *testing.T) {
+	host := frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+			return &frontend.Viewer{ID: 1}, nil
+		}},
+		Capabilities: frontendtest.Capabilities{BuildFunc: func(ctx context.Context, req frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
+			client, err := (caps.Builder{}).Build(ctx, req.Device, req.Profile, nil, req.UserAgent)
+			return frontend.CapabilityResult{Client: client}, err
+		}},
+		Sessions: frontendtest.Sessions{PlanFunc: func(_ context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
+			if req.Caps.MaxHeight != 1080 || req.Caps.MaxBitrateKbps != 1_000_000 {
+				t.Fatalf("Findroid caps: %+v", req.Caps)
+			}
+			return frontend.PlayPlan{Estimated: true, Transcoding: true, Decision: frontend.Decision{Kind: "transcode"}}, nil
+		}},
+	}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(t.Context(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+	body := `{"IsPlayback":false,"DeviceProfile":{"Name":"Direct play all","MaxStreamingBitrate":1000000000,"CodecProfiles":[],"DirectPlayProfiles":[],"TranscodingProfiles":[]}}`
+	r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo", strings.NewReader(body))
+	r.Header.Set("Authorization", `MediaBrowser Client="Findroid", Device="Reno11 Pro", DeviceId="phone", Version="1.2.0", Token="grant"`)
+	w := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"SupportsDirectPlay":false`) || !strings.Contains(w.Body.String(), `"Protocol":"File"`) {
+		t.Fatalf("PlaybackInfo: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestFindroidPlaybackInfoOffersSeekableHLSPath(t *testing.T) {
+	const master = "/sessions/media/findroid-session/scoped/master.m3u8"
+	duration := 107*time.Minute + 41789*time.Millisecond
+	session := frontend.Session{ID: "findroid-session", Item: 5, Protocol: "jellyfin"}
+	starts := 0
+	broker := frontendtest.Sessions{
+		PlanFunc: func(context.Context, frontend.PlanRequest) (frontend.PlayPlan, error) {
+			return frontend.PlayPlan{
+				ID: "plan", HLS: true, HTTP: true, HLSContainer: "fmp4", Transcoding: true,
+				Decision: frontend.Decision{Kind: "transcode", VideoCopy: true},
+				Media: frontend.MediaInfo{Container: "mkv", Duration: duration, Streams: []frontend.StreamInfo{
+					{Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+					{Type: "audio", Codec: "dts", Index: 1, Channels: 8},
+				}},
+			}, nil
+		},
+		OpenFunc: func(_ context.Context, req frontend.OpenRequest) (frontend.Session, error) {
+			session.Device = req.Device
+			return session, nil
+		},
+		StartStreamFunc: func(_ context.Context, _ frontend.SessionAccess, _ string, req frontend.StreamRequest) (string, error) {
+			starts++
+			if req.Format != frontend.StreamHLS || !req.FullTimeline || req.Position != 85*time.Second {
+				t.Fatalf("stream request = %+v", req)
+			}
+			session.MediaPath = master
+			return master, nil
+		},
+		SessionsFunc: func(context.Context, frontend.SessionAccess) ([]frontend.Session, error) {
+			return []frontend.Session{session}, nil
+		},
+	}
+	host := frontend.Host{
+		Sessions: broker, Capabilities: frontendtest.Capabilities{}, ClientIP: anonClientIP,
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+			return &frontend.Viewer{ID: 1}, nil
+		}},
+		SurfaceURL: func(context.Context, *http.Request) (string, error) { return "https://ether.example/jellyfin", nil },
+	}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(t.Context(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+	item := ids.RatingKeyGUID(5)
+	r := httptest.NewRequest("POST", "/jellyfin/Items/"+item+"/PlaybackInfo", strings.NewReader(
+		`{"IsPlayback":true,"StartTimeTicks":850000000,"DeviceProfile":{"Name":"Direct play all","MaxStreamingBitrate":1000000000}}`))
+	r.Header.Set("Authorization", `MediaBrowser Client="Findroid", Device="Reno11 Pro", DeviceId="phone", Version="1.2.0", Token="grant"`)
+	w := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(w, r)
+	var response struct {
+		MediaSources []struct {
+			Path, Protocol, TranscodingSubProtocol string
+			RunTimeTicks                           int64
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != http.StatusOK || len(response.MediaSources) != 1 {
+		t.Fatalf("PlaybackInfo = %d %s, decode error %v", w.Code, w.Body.String(), err)
+	}
+	source := response.MediaSources[0]
+	if source.Path != "https://ether.example/jellyfin"+master || source.Protocol != "Http" ||
+		source.TranscodingSubProtocol != "hls" || source.RunTimeTicks != duration.Nanoseconds()/100 {
+		t.Fatalf("unexpected media source %+v", source)
+	}
+	alias := anonymousStream(inst, "jellyfin", 5, "", "&mediaSourceId="+item)
+	if alias.Code != http.StatusTemporaryRedirect || alias.Header().Get("Location") != "/jellyfin"+videoHLSURL(item, master) || starts != 1 {
+		t.Fatalf("static alias = %d %q, stream starts = %d", alias.Code, alias.Header().Get("Location"), starts)
 	}
 }

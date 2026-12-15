@@ -79,7 +79,9 @@ describe("sitemap", () => {
     expect(hrefs).toContain("/services/tmdb");
     expect(hrefs).toContain("/services/ratings");
     expect(hrefs).toContain("/services/introdb");
-    expect(hrefs).toContain("/maintenance/health");
+    expect(hrefs).toContain("/problems?checks=1");
+    expect(hrefs).toContain("/problems/logs");
+    expect(hrefs).not.toContain("/maintenance/health");
     expect(hrefs).not.toContain("/notifications/protection");
   });
 });
@@ -87,14 +89,15 @@ describe("sitemap", () => {
 describe("settings index", () => {
   it("finds moved settings on their new pages", () => {
     const at = (title: string) => settingsIndex().filter((s) => s.title === title);
-    expect(at("Log level")[0]).toMatchObject({ href: "/maintenance/logs" });
+    expect(at("Log level")[0]).toMatchObject({ href: "/problems/logs" });
+    expect(at("Send uptime heartbeat")[0]).toMatchObject({ href: "/problems?checks=1" });
     expect(at("Streams per viewer")[0]).toMatchObject({ href: "/playback/transcoding" });
     expect(at("Allow downloads")[0]).toMatchObject({ href: "/apps/plex/downloads" });
     expect(at("Trailers and Cinema Trailers")[0]).toMatchObject({ href: "/playback/prerolls" });
     expect(at("Custom server URLs")[0]).toMatchObject({ href: "/apps/overview" });
     expect(at("Watchlist monitoring")[0]).toMatchObject({ href: "/viewers/watchlists" });
     expect(at("Adapt Home to tonight's browsing")[0]).toMatchObject({
-      href: "/viewers/watchlists",
+      href: "/recommendations?settings=1",
     });
   });
 

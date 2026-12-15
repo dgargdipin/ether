@@ -143,13 +143,7 @@ func (s *Service) transaction(ctx context.Context, fn func(context.Context, *sql
 	return nil
 }
 func (s *Service) now(ctx context.Context, q store.Querier) (int64, error) {
-	query := `SELECT CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)`
-	if store.DialectOf(s.db) == store.Postgres {
-		query = `SELECT CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000) AS BIGINT)`
-	}
-	var n int64
-	err := q.QueryRowContext(ctx, query).Scan(&n)
-	return n, err
+	return store.ClockMillis(ctx, store.DialectOf(s.db), q)
 }
 
 // SetPool persists a role-specific resource budget. Zero closes admission; absent
@@ -293,6 +287,13 @@ func (s *Service) Reserve(ctx context.Context, request Request) (Record, error) 
 	return out, err
 }
 
+// Reservation replays report the original deadline, even after renewal.
+func reservationReplay(record Record, now int64) Record {
+	record.Deadline = record.InitialDeadline
+	record.Authority = !record.Retired && record.Deadline.UnixMilli() > now
+	return record
+}
+
 func (s *Service) reserveInTx(ctx context.Context, tx *sql.Tx, r Request, hash string, out *Record) error {
 	old, oldHash, e := read(ctx, tx, r.Session)
 	exists := e == nil
@@ -307,9 +308,7 @@ func (s *Service) reserveInTx(ctx context.Context, tx *sql.Tx, r Request, hash s
 		if oldHash != hash {
 			return ErrConflict
 		}
-		*out = old
-		out.Deadline = old.InitialDeadline
-		out.Authority = !old.Retired && out.Deadline.UnixMilli() > now
+		*out = reservationReplay(old, now)
 		return nil
 	}
 	if e := s.checkLedgerQuota(ctx, tx); e != nil {

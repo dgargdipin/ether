@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/uploadbudget"
 )
 
 func ownerGateKey(viewerID int64, clientID string) string {
@@ -85,6 +86,10 @@ type LiveMediaBackend interface {
 	TuneMedia(context.Context, *core.Viewer, string, core.ClientCaps, string) (string, *core.MediaInfo, error)
 }
 
+type liveEncodingBackend interface {
+	LiveVideoEncoded(string) (bool, error)
+}
+
 // DirectLiveBackend optionally supports tuning direct-URL live streams (such as
 // plugin library live tabs) without registering a Live TV channel.
 type DirectLiveBackend interface {
@@ -100,7 +105,7 @@ func liveAttemptTitle(req frontend.PlanRequest) *core.Title {
 	return &core.Title{Title: "Live channel " + req.Channel}
 }
 
-func (b *Broker) planLive(ctx context.Context, req frontend.PlanRequest, viewer *core.Viewer) (frontend.PlayPlan, error) {
+func (b *Broker) planLive(ctx context.Context, req frontend.PlanRequest, viewer *core.Viewer, uploadReservation *uploadbudget.Reservation) (frontend.PlayPlan, error) {
 	// Live TV is unaffected by the per-viewer "no video transcoding" switch,
 	// matching the server-wide switch.
 	req.Caps.NoVideoTranscode = false
@@ -149,7 +154,7 @@ func (b *Broker) planLive(ctx context.Context, req frontend.PlanRequest, viewer 
 		return frontend.PlayPlan{Estimated: true, Media: info, Decision: decision, Transcoding: true, HLS: true, HLSContainer: container}, nil
 	}
 	if !b.reservePlan(viewer.ID) {
-		b.recordPlanLimit(viewer, liveAttemptTitle(req), req.Caps, b.deps.Now())
+		b.recordPlanLimit(ctx, viewer, liveAttemptTitle(req), req.Caps, b.deps.Now())
 		return frontend.PlayPlan{}, core.ErrStreamLimit
 	}
 	defer b.releasePlanReservation(viewer.ID)
@@ -159,7 +164,8 @@ func (b *Broker) planLive(ctx context.Context, req frontend.PlanRequest, viewer 
 	if b.closed {
 		return frontend.PlayPlan{}, core.ErrStreamLimit
 	}
-	b.plans[id] = brokerPlan{request: req, decision: decision, created: b.deps.Now(), live: true, baseMaxHeight: baseMaxHeight}
+	uploadReservation.Update(0, "", planLifetime)
+	b.plans[id] = brokerPlan{uploadReservation: uploadReservation, request: req, decision: decision, created: b.deps.Now(), live: true, baseMaxHeight: baseMaxHeight}
 	return frontend.PlayPlan{ID: id, Media: info, Decision: decision, Transcoding: true, HLS: true, HLSContainer: container}, nil
 }
 
@@ -189,7 +195,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 			MaxHeight: tileHeight,
 		}
 	}
-	ctx = core.WithLiveApp(ctx, string(req.Protocol))
+	ctx = core.WithLiveApp(p.uploadReservation.Context(ctx), string(req.Protocol))
 	if mvSession != nil {
 		ctx = core.WithLiveHandover(ctx)
 	}
@@ -207,7 +213,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 		}
 		liveID, tunedMedia, err = db.TuneDirect(ctx, viewer, p.request.DirectLive, p.request.Caps, p.request.Intent.ClientSessionID)
 		if err != nil {
-			b.recordAdmissionAttempt(viewer, liveAttemptTitle(p.request), p.request.Caps, started, err)
+			b.recordAdmissionAttempt(ctx, viewer, liveAttemptTitle(p.request), p.request.Caps, started, err)
 			return frontend.Session{}, capacityError(err)
 		}
 		// Retain only non-secret identity fields for ongoing policy re-checks.
@@ -227,7 +233,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 			liveID, err = b.deps.Live.Tune(ctx, viewer, p.request.Channel, p.request.Caps, p.request.Intent.ClientSessionID)
 		}
 		if err != nil {
-			b.recordAdmissionAttempt(viewer, liveAttemptTitle(p.request), p.request.Caps, started, err)
+			b.recordAdmissionAttempt(ctx, viewer, liveAttemptTitle(p.request), p.request.Caps, started, err)
 			return frontend.Session{}, capacityError(err)
 		}
 	}
@@ -241,6 +247,9 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 	session := frontend.Session{ID: id, MediaPath: "/sessions/media/" + id + "/" + grant + "/live/index.m3u8", Protocol: req.Protocol, ViewerID: viewer.ID, Device: p.request.Device, Channel: p.request.Channel, Multiview: mvSession, Media: &liveMedia, StartedAt: b.deps.Now(), PlayMethod: "Transcode"}
 	if req.Protocol == "silo" {
 		session.ClientSessionID = p.request.Intent.ClientSessionID
+		measured := siloMeasuredLiveMedia(tunedMedia)
+		session.Media = &measured
+		session.LiveQualityUnavailable = directRef != nil
 	}
 	if err := b.enrichCapabilities(ctx, &session); err != nil {
 		_ = b.deps.Live.Stop(ctx, viewer, liveID)
@@ -290,6 +299,8 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 		b.bumpNonGroupEpochLocked(viewer.ID, s.clientID)
 	}
 	superseded := b.collectSupersededLocked(s)
+	s.uploadReservation = p.uploadReservation
+	s.uploadReservation.Update(liveMedia.BitrateKbps, liveID, planLifetime)
 	b.sessions[id] = s
 	b.mu.Unlock()
 	b.finishSuperseded(ctx, superseded, liveID)
@@ -298,6 +309,18 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 	}
 	b.publish(ctx, sessionEvent("SessionStarted", session, nil))
 	return copySession(session), nil
+}
+
+// Silo describes measured tracks separately from codec defaults used to
+// keep the client compatible with an unmeasured tune.
+func siloMeasuredLiveMedia(media *core.MediaInfo) core.MediaInfo {
+	if media == nil {
+		return core.MediaInfo{Estimated: true}
+	}
+	out := publicMedia(*media)
+	out.Duration, out.Size = 0, 0
+	out.Chapters, out.Keyframes = nil, nil
+	return out
 }
 
 func normalizeLiveMedia(in *core.MediaInfo, defaultContainer string) core.MediaInfo {

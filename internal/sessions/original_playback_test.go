@@ -3,9 +3,12 @@ package sessions
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,6 +20,65 @@ import (
 type originalAudioTranscoder struct {
 	*fakeMediaTranscoder
 	requests []core.HLSRequest
+}
+
+func TestMeasuredVelaAV1Admission(t *testing.T) {
+	for _, device := range []string{"firetv-4k", "tab-a11"} {
+		t.Run(device, func(t *testing.T) {
+			raw, err := os.ReadFile("../../tools/capability-matrix/results/" + device + "-vela.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			type declaration struct {
+				Client struct {
+					Containers, VideoCodecs, AudioCodecs []string
+					OriginalPlayback                     *frontend.OriginalPlaybackCapabilities
+				}
+				Device struct{ Platform string }
+			}
+			type observation struct{ Clip, State string }
+			var capture struct {
+				PlaybackDeclaration, Negotiation declaration
+				Observations                     []observation
+			}
+			if err := json.Unmarshal(raw, &capture); err != nil {
+				t.Fatal(err)
+			}
+			reported := capture.PlaybackDeclaration
+			if reported.Client.OriginalPlayback == nil {
+				reported = capture.Negotiation
+			}
+			index := slices.IndexFunc(capture.Observations, func(o observation) bool { return o.Clip == "AV1 8-bit in MP4.mp4" })
+			if index < 0 || reported.Client.OriginalPlayback == nil {
+				t.Fatal("missing measured AV1 result or original playback declaration")
+			}
+			source := &core.PlaySession{Info: core.MediaInfo{Container: "mp4", Streams: []core.StreamInfo{
+				{Type: "video", Codec: "av1", Width: 1920, Height: 1080, BitDepth: 8},
+				{Type: "audio", Index: 1, Codec: "aac", Channels: 2},
+			}}}
+			request := frontend.PlanRequest{
+				Protocol: "vela",
+				Caps: core.ClientCaps{Protocol: "vela", Product: "Vela", Platform: reported.Device.Platform, NoVideoTranscode: true,
+					Containers: reported.Client.Containers, VideoCodecs: reported.Client.VideoCodecs, AudioCodecs: reported.Client.AudioCodecs},
+				Intent: frontend.PlayIntent{OriginalPlayback: reported.Client.OriginalPlayback,
+					Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1}},
+			}
+			broker := &Broker{deps: BrokerDeps{Transcoder: profileTranscoder{}}}
+			decision, err := broker.decideProfile(source, request)
+			switch capture.Observations[index].State {
+			case "plays":
+				if err != nil || decision.Kind != core.DecisionDirectPlay || !decision.VideoCopy || !decision.AudioCopy {
+					t.Fatalf("measured original playback: decision=%+v, err=%v", decision, err)
+				}
+			case "server_refused":
+				if !errors.Is(err, core.ErrVideoTranscodingDisabled) {
+					t.Fatalf("measured server refusal: decision=%+v, err=%v", decision, err)
+				}
+			default:
+				t.Fatalf("unverified measurement: %+v", capture.Observations[index])
+			}
+		})
+	}
 }
 
 func (t *originalAudioTranscoder) AudioFallbackAvailable() bool { return true }
@@ -37,20 +99,30 @@ func TestOriginalPlaybackNegotiationAndGeneration(t *testing.T) {
 	}
 	// Original decoder admission uses observed codecs and the selected/default
 	// track. HEVC Main10 plus DTS remains playable with conversion disabled,
-	// even when an unselected commentary track uses another codec.
+	// even when an unselected commentary track uses another codec and a
+	// client that omits window formats selects an embedded PGS track.
 	for _, selected := range []int{-1, 4} {
 		req := request
 		c := *runtime
 		c.AudioDecoders = []string{"dts"}
 		req.Intent.OriginalPlayback = &c
 		req.Intent.Options.AudioStream = selected
+		req.Intent.Options.SubtitleStream = 6
+		req.Caps.Protocol = "vela"
+		req.Caps.SubtitleCodecs = []string{"pgs"}
 		no := false
 		req.Intent.AllowTranscoding = &no
 		media := info
-		media.Streams = []core.StreamInfo{{Type: "video", Index: 0, Codec: "hevc", Profile: "Main 10", BitDepth: 10}, {Type: "audio", Index: 4, Codec: "dts"}, {Type: "audio", Index: 5, Codec: "aac"}}
+		media.Streams = []core.StreamInfo{
+			{Type: "video", Index: 0, Codec: "hevc", Profile: "Main 10", BitDepth: 10},
+			{Type: "audio", Index: 4, Codec: "dts"},
+			{Type: "audio", Index: 5, Codec: "aac"},
+			{Type: "subtitle", Index: 6, Codec: "hdmv_pgs_subtitle"},
+		}
 		d, err := b.decideProfile(&core.PlaySession{Info: media}, req)
-		if err != nil || d.Reason != "original_runtime" || d.AudioStream != 4 || d.AudioCodec != "dts" {
-			t.Fatalf("original DTS admission: %+v %v", d, err)
+		if err != nil || d.Kind != core.DecisionDirectPlay || d.Reason != "original_runtime" ||
+			d.AudioStream != 4 || d.AudioCodec != "dts" || d.SubtitleStream != 6 || d.BurnSubtitles {
+			t.Fatalf("original DTS and embedded PGS: %+v %v", d, err)
 		}
 	}
 	for _, change := range []func(*frontend.PlanRequest){

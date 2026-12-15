@@ -117,7 +117,7 @@ func (h *Handler) handleCatalogTitleSchedule(w http.ResponseWriter, r *http.Requ
 	sizes := make(map[int]int, len(s.Seasons))
 	out := showSchedule{Seasons: make([]seasonCard, 0, len(s.Seasons)), Episodes: make([]episodeCard, 0, len(s.Window))}
 	for _, season := range s.Seasons {
-		sizes[season.Season] = season.Episodes
+		sizes[season.Season] = season.LastEpisode
 		title := season.Title
 		if title == "" {
 			title = "Season " + strconv.Itoa(season.Season)
@@ -161,7 +161,7 @@ func (h *Handler) handleCatalogTitleSeason(w http.ResponseWriter, r *http.Reques
 	now := time.Now()
 	sizes := map[int]int{}
 	for _, e := range eps {
-		sizes[e.Season] = max(sizes[e.Season], e.Episode)
+		sizes[e.Season] = max(sizes[e.Season], e.Episode, e.LastEpisode)
 	}
 	out := make([]episodeCard, 0, len(eps))
 	for _, e := range eps {

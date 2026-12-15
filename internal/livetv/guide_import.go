@@ -29,11 +29,6 @@ func (w importWrites) changed() bool {
 	return w.ProgrammesWritten+w.ProgrammesDeleted+w.ChannelsWritten+w.ChannelsDeleted+w.GuideChannelsWritten+w.GuideChannelsDeleted > 0
 }
 
-type programmeKey struct {
-	channel string
-	start   int64
-}
-
 // programmePlan is an incoming guide encoded for writeProgrammes, prepared
 // before the import takes the writer.
 type programmePlan struct {
@@ -49,16 +44,15 @@ type programmeIn struct {
 }
 
 func planProgrammes(ps []Programme) (programmePlan, error) {
+	ps = dedupeProgrammes(ps)
 	p := programmePlan{in: make(map[programmeKey]*programmeIn, len(ps)), order: make([]programmeKey, 0, len(ps))}
 	for _, pr := range ps {
 		b, err := json.Marshal(pr)
 		if err != nil {
 			return p, err
 		}
-		k := programmeKey{pr.ChannelID, pr.Start.UnixMilli()}
-		if _, dup := p.in[k]; !dup {
-			p.order = append(p.order, k)
-		}
+		k := guideProgrammeKey(pr)
+		p.order = append(p.order, k)
 		p.in[k] = &programmeIn{end: pr.End.UnixMilli(), data: b, key: programmeTitleKey(pr.Item.Title)}
 	}
 	return p, nil

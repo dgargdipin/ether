@@ -72,14 +72,18 @@ func TestSectionLoadsJudgeNoFeedReleaseOnceVerdictsExist(t *testing.T) {
 	if err := x.s.retainFeed(ctx, x.f.sources[0], feed); err != nil {
 		t.Fatal(err)
 	}
-	if hidden := x.s.HiddenMovies(ctx); len(hidden) != 0 {
-		t.Fatalf("an accepted feed release left the movie hidden: %v", hidden)
+	if hidden := x.s.HiddenMovies(ctx); len(hidden) != 1 || hidden[0] != movie.Key {
+		t.Fatalf("unverified feed releases unlocked the movie: %v", hidden)
 	}
 	if v.judged == 0 {
 		t.Fatal("the first pass judged nothing")
 	}
+	x.s.Observe(ctx, &movie, feed[0])
+	if hidden := x.s.HiddenMovies(ctx); len(hidden) != 0 {
+		t.Fatalf("a verified feed release left the movie hidden: %v", hidden)
+	}
 
-	// A restart on the same database answers from the durable verdicts.
+	// A restart on the same database answers from the durable verdicts and sticky gate.
 	v.judged = 0
 	restarted, err := New(x.s.d)
 	if err != nil {
@@ -108,5 +112,13 @@ func TestSectionLoadsJudgeNoFeedReleaseOnceVerdictsExist(t *testing.T) {
 	}
 	if v.judged == 0 {
 		t.Fatal("a policy change reused verdicts judged under the old policy")
+	}
+	v.judged = 0
+	restarted.clearVisibility()
+	if hidden := restarted.HiddenMovies(ctx); len(hidden) != 1 || hidden[0] != movie.Key {
+		t.Fatalf("repeat load under blocked group changed visibility: %v", hidden)
+	}
+	if v.judged != 0 {
+		t.Fatalf("repeat section load under new policy judged %d releases", v.judged)
 	}
 }

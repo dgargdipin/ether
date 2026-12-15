@@ -93,7 +93,7 @@ func (e *Engine) PostedFileInfo(ctx context.Context, id string, payload []byte, 
 	if e.ctx.Err() != nil {
 		return core.ArticlePart{}, ErrClosed
 	}
-	r, err := e.acquire(payload)
+	r, err := e.acquire(payload, id)
 	if err != nil {
 		return core.ArticlePart{}, err
 	}
@@ -118,7 +118,7 @@ func (e *Engine) ReadPostedRange(ctx context.Context, id string, payload []byte,
 	if e.ctx.Err() != nil {
 		return 0, ErrClosed
 	}
-	r, err := e.acquire(payload)
+	r, err := e.acquire(payload, id)
 	if err != nil {
 		return 0, err
 	}

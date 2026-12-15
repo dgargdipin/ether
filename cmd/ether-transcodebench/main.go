@@ -13,12 +13,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/transcode"
 	"github.com/braedonsaunders/ether/internal/transcodebench"
 )
 
@@ -35,7 +38,7 @@ func run() error {
 	flag.StringVar(&cfg.Input, "input", "", "local fixture media file (required)")
 	flag.StringVar(&cfg.FFmpeg, "ffmpeg", "", "ffmpeg path (default: Manager discovery)")
 	flag.StringVar(&cfg.FFprobe, "ffprobe", "", "ffprobe path (default: Manager discovery)")
-	flag.StringVar(&cfg.HWAccel, "hwaccel", "none", "none|auto|videotoolbox|nvenc|qsv|vaapi|amf")
+	flag.StringVar(&cfg.HWAccel, "hwaccel", transcode.AccelNone, strings.Join(transcode.AccelModes(), "|"))
 	flag.StringVar(&cfg.Mode, "mode", "transcode", "transcode|remux (remux is the stream-copy control)")
 	flag.StringVar(&cfg.Codec, "codec", "h264", "target video codec for -mode transcode: h264|hevc")
 	flag.IntVar(&cfg.MaxHeight, "max-height", 0, "max output height; 0 = source height")
@@ -55,17 +58,15 @@ func run() error {
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	res, err := transcodebench.Run(context.Background(), cfg, log)
-	if res != nil && cfg.ResultPath != "" {
-		if werr := transcodebench.WriteResult(cfg.ResultPath, res); werr != nil && err == nil {
-			err = fmt.Errorf("write -result: %w", werr)
-		}
-	}
 	if res != nil {
 		fmt.Printf("success=%v sessions ok=%d failed=%d segments=%d bytes=%d media=%.1fs wall=%dms hw=%s fallback=%v decision=%s/%s\n",
 			res.Success, res.Totals.SessionsOK, res.Totals.SessionsFailed, res.Totals.Segments,
 			res.Totals.Bytes, res.Totals.MediaSec, res.WallMs, res.Runtime.HWDetected,
 			res.Runtime.HWFallback, res.Decision.Kind, res.Decision.VideoCodec)
 		if cfg.ResultPath != "" {
+			if writeErr := transcodebench.WriteResult(cfg.ResultPath, res); writeErr != nil {
+				return errors.Join(err, fmt.Errorf("write -result: %w", writeErr))
+			}
 			fmt.Printf("result written to %s\n", cfg.ResultPath)
 		}
 	}

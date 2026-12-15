@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lru"
 )
 
 type playTrialsKey struct{}
@@ -17,12 +18,11 @@ type playTrials struct {
 }
 
 type playTrial struct {
-	owner  *playTrials
-	svc    *Service
-	entry  *entry
-	p      Payload
-	mu     sync.Mutex
-	reused bool
+	owner            *playTrials
+	svc              *Service
+	entry            *entry
+	p                Payload
+	reused, removing bool // guarded by svc.playTrialsMu
 }
 
 // TrackPlayTrials records account items created during preparation of one
@@ -60,28 +60,57 @@ func (s *Service) trackPlayTrial(ctx context.Context, e *entry, p Payload) bool 
 	key := leaseKey{p.Provider, p.TorrentID}
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if _, exists := s.playTrials.LoadOrStore(key, trial); exists {
+	s.playTrialsMu.Lock()
+	defer s.playTrialsMu.Unlock()
+	if s.playTrials[key] != nil {
 		return false
 	}
+	if s.playTrials == nil {
+		s.playTrials = make(map[leaseKey]*playTrial)
+	}
+	s.playTrials[key] = trial
 	owner.adds = append(owner.adds, trial)
 	return true
 }
 
-func (s *Service) reusePlayTrial(ctx context.Context, p Payload) {
+func (s *Service) reusePlayTrial(ctx context.Context, p Payload, added bool) bool {
 	owner, _ := ctx.Value(playTrialsKey{}).(*playTrials)
-	if pending, ok := s.playTrials.Load(leaseKey{p.Provider, p.TorrentID}); ok {
-		trial := pending.(*playTrial)
+	key := leaseKey{p.Provider, p.TorrentID}
+	s.playTrialsMu.Lock()
+	defer s.playTrialsMu.Unlock()
+	if trial := s.playTrials[key]; trial != nil {
+		if trial.removing {
+			return false
+		}
 		if trial.owner != owner {
-			trial.mu.Lock()
 			trial.reused = true
-			trial.mu.Unlock()
 		}
 	}
+	if s.removedTrials != nil {
+		if added {
+			s.removedTrials.Remove(key)
+		} else if _, removed := s.removedTrials.Get(key); removed {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *playTrial) finish(ctx context.Context, winner Payload) {
 	p, s, e := t.p, t.svc, t.entry
-	defer s.playTrials.Delete(leaseKey{p.Provider, p.TorrentID})
+	key := leaseKey{p.Provider, p.TorrentID}
+	removed := false
+	defer func() {
+		s.playTrialsMu.Lock()
+		defer s.playTrialsMu.Unlock()
+		if removed {
+			if s.removedTrials == nil {
+				s.removedTrials = lru.New(lru.Options[leaseKey, struct{}]{MaxEntries: 1024})
+			}
+			s.removedTrials.Add(key, struct{}{})
+		}
+		delete(s.playTrials, key)
+	}()
 	if p.Provider == winner.Provider && p.TorrentID == winner.TorrentID {
 		return
 	}
@@ -89,20 +118,23 @@ func (t *playTrial) finish(ctx context.Context, winner Payload) {
 		return
 	}
 	defer e.release()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.reused {
-		return
-	}
 	if mayRemove := s.mayRemove(p.Provider); mayRemove != nil && !mayRemove(ctx, p.TorrentID) {
 		return
 	}
+	s.playTrialsMu.Lock()
+	if t.reused {
+		s.playTrialsMu.Unlock()
+		return
+	}
+	t.removing = true
+	s.playTrialsMu.Unlock()
 	err := e.p.Remove(ctx, p.TorrentID)
 	s.observe(e, err)
 	if err != nil && !errors.Is(err, ErrGone) {
 		s.log.Debug("debrid: rejected Play trial retained", "provider", p.Provider)
 		return
 	}
+	removed = true
 	if e.api != nil {
 		key := answerKey{hash: p.InfoHash}
 		if a := e.api.answer(ctx, key, e.api.now()); a.torrentID == p.TorrentID {
@@ -112,12 +144,6 @@ func (t *playTrial) finish(ctx context.Context, winner Payload) {
 	if s.db != nil {
 		_, _ = s.db.ExecContext(ctx, `UPDATE debrid_torrents SET torrent_id = '' WHERE provider_id = ? AND info_hash = ? AND torrent_id = ?`,
 			p.Provider, p.InfoHash, p.TorrentID)
-		var raw string
-		if err := s.db.QueryRowContext(ctx, "SELECT payload FROM debrid_payloads WHERE release_key = ?", p.Key).Scan(&raw); err == nil {
-			stored, err := DecodePayload([]byte(raw))
-			if err == nil && stored.Provider == p.Provider && stored.TorrentID == p.TorrentID {
-				_, _ = s.db.ExecContext(ctx, "DELETE FROM debrid_payloads WHERE release_key = ? AND payload = ?", p.Key, raw)
-			}
-		}
+		s.verdictWriter.enqueuePayload(s, p.Key, payloadWrite{provider: p.Provider, torrentID: p.TorrentID})
 	}
 }

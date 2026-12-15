@@ -135,15 +135,16 @@ func TestContinuousMeasurements(t *testing.T) {
 				}
 			}
 			e.m.runner = continuousTimedRunner{Runner: base, report: report}
-			e.m.hw = core.HWAccel{}
+			hw := core.HWAccel{}
 			if w.mode != "" && w.mode != "software" {
 				switch w.mode {
 				case "nvenc", "videotoolbox", "qsv", "vaapi":
 				default:
 					t.Fatal("unsupported encoder mode")
 				}
-				e.m.hw = core.HWAccel{Name: w.mode, Encoders: []string{"h264_" + w.mode}, Device: "/dev/dri/renderD128"}
+				hw = core.HWAccel{Name: w.mode, Encoders: []string{"h264_" + w.mode}, Device: "/dev/dri/renderD128"}
 			}
+			e.m.editTestState(func(st *hardwareState) { st.hw = hw })
 			ctx, cancel := context.WithTimeout(t.Context(), *continuousMeasureDuration+10*time.Second)
 			defer cancel()
 			var proc *continuousProcess

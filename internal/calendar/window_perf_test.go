@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -20,10 +21,6 @@ import (
 func TestViewerCalendarWindowQueryShape(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := t.Context()
-	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const series = `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<25000) `
 	for _, q := range []struct {
 		query string
@@ -40,11 +37,27 @@ func TestViewerCalendarWindowQueryShape(t *testing.T) {
 				2000000000000000+n,n,1,1,CAST(? AS BIGINT) FROM seq WHERE n>350`, []any{day(1).AddDate(-1, 0, 0).Unix()}},
 		{series + `INSERT INTO catalog_home_release(key,checked,earliest_ts)
 			SELECT 1000000000000000+n,1,CAST(? AS BIGINT) FROM seq`, []any{day(1).AddDate(-1, 0, 0).Unix()}},
+		{`INSERT INTO catalog_episode_order(show_key,provider,order_kind) VALUES(2000000000000001,'tvdb','dvd')`, nil},
+		{series + `INSERT INTO catalog_order_seasons(show_key,provider,order_kind,season,season_key,title,summary,poster,air_date,episode_count)
+			SELECT 2000000000000000+n,'tvdb','dvd',1,3000000000000001+CAST(n AS BIGINT)*10000,
+				'Season','','','2025-11-01',1 FROM seq`, nil},
+		{series + `INSERT INTO catalog_order_episodes(show_key,provider,order_kind,season,episode,episode_key,absolute,air_date)
+			SELECT 2000000000000000+n,'tvdb','dvd',1,1,4000000000010001+CAST(n AS BIGINT)*10000000,
+				1,'2025-11-01' FROM seq`, nil},
+		{series + `INSERT INTO catalog_episode_provider_air(key,air_ts)
+			SELECT 4000000000010001+CAST(n AS BIGINT)*10000000,CAST(? AS BIGINT) FROM seq`,
+			[]any{day(1).AddDate(-1, 0, 0).Unix()}},
+		{`ANALYZE catalog_episode_provider_air`, nil},
+		{`ANALYZE catalog_order_episodes`, nil}, {`ANALYZE catalog_order_seasons`, nil},
 		{`ANALYZE catalog_titles`, nil}, {`ANALYZE catalog_home_release`, nil},
 	} {
 		if _, err := db.ExecContext(ctx, q.query, q.args...); err != nil {
 			t.Fatal(err)
 		}
+	}
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	state := state.New(db, state.Options{})
 	service := New(Options{Catalog: cat})
@@ -73,16 +86,23 @@ func TestViewerCalendarWindowQueryShape(t *testing.T) {
 
 	// Rows returned cannot detect a wide scan inside SQL. Replay the actual
 	// window statements and check that the planner constrains date by index.
-	var plans int
+	var titlePlans, orderPlans int
+	until := to.AddDate(0, 0, 1)
 	for _, stmt := range stats.Statements() {
-		if !strings.HasPrefix(stmt.SQL, "SELECT t.key,") || !strings.HasSuffix(stmt.SQL, "LIMIT ?") {
+		if !strings.HasPrefix(stmt.SQL, "SELECT t.key,") {
 			continue
 		}
-		plans++
-		checkCalendarDatePlan(t, db, stmt.SQL, from.Unix(), to.AddDate(0, 0, 1).Unix(), maxEntries)
+		switch {
+		case strings.Contains(stmt.SQL, ",p.air_date FROM ("):
+			orderPlans++
+			checkCalendarDatePlan(t, db, stmt.SQL, until.Format(time.DateOnly), from.Format(time.DateOnly), 0, 500)
+		case strings.HasSuffix(stmt.SQL, "LIMIT ?"):
+			titlePlans++
+			checkCalendarDatePlan(t, db, stmt.SQL, until.Unix(), from.Unix(), 0, 500)
+		}
 	}
-	if plans < 4 {
-		t.Fatalf("only saw %d date plans", plans)
+	if titlePlans != 5 || orderPlans != 2 {
+		t.Fatalf("saw %d title and %d order date plans, want 5 and 2", titlePlans, orderPlans)
 	}
 }
 
@@ -111,13 +131,13 @@ func checkCalendarDatePlan(t *testing.T, db *sql.DB, query string, args ...any) 
 			t.Fatal(err)
 		}
 		fmt.Fprintln(&plan, step)
-		date := strings.Contains(step, "released_ts") || strings.Contains(step, "earliest_ts")
-		bounded = bounded || date && (pg && strings.Contains(step, "Index Cond:") || !pg && strings.Contains(step, "SEARCH"))
+		date := strings.Contains(step, "released_ts") || strings.Contains(step, "earliest_ts") || strings.Contains(step, "air_date") || strings.Contains(step, "air_ts")
+		bounded = bounded || date && strings.Contains(step, "<") && strings.Contains(step, ">") && (pg && strings.Contains(step, "Index Cond:") || !pg && strings.Contains(step, "SEARCH"))
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if !bounded || strings.Contains(plan.String(), "Seq Scan") || strings.Contains(plan.String(), "SCAN t") || strings.Contains(plan.String(), "SCAN h") {
+	if !bounded || strings.Contains(plan.String(), "Seq Scan") || strings.Contains(plan.String(), "SCAN t") || strings.Contains(plan.String(), "SCAN h") || strings.Contains(plan.String(), "SCAN p USING") {
 		t.Fatalf("calendar date query bypassed a bounded lookup:\n%s", plan.String())
 	}
 }

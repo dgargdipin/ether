@@ -96,7 +96,7 @@ func scanCopyTimeline(ctx context.Context, r Runner, path, input string, info *c
 			return
 		}
 	}
-	info.CopyTimeline, info.Keyframes = p, points
+	info.CopyTimeline, info.Keyframes, info.KeyframesSource = p, points, ""
 }
 
 type copyPacket struct {

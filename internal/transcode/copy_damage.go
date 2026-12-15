@@ -16,6 +16,10 @@ import (
 // retain copy: a timeout is not evidence of damaged media. This is deliberately
 // not a full-title integrity check and cannot detect later, unsampled damage.
 func (m *Manager) copyDamage(ctx context.Context, req core.HLSRequest, d core.Decision, life *encoderLifetime) (bool, bool) {
+	return m.copyDamageFor(ctx, m.hardware().ffmpeg, req, d, life)
+}
+
+func (m *Manager) copyDamageFor(ctx context.Context, ffmpeg string, req core.HLSRequest, d core.Decision, life *encoderLifetime) (bool, bool) {
 	v := req.Info.Video()
 	if req.LiveInput || !d.VideoCopy || v == nil || v.Codec != "h264" || encodedRange(v) != rangeSDR || req.Resume != nil || req.Ramp.Version != 0 || ValidCopyTimeline(req) {
 		return false, false
@@ -42,7 +46,7 @@ func (m *Manager) copyDamage(ctx context.Context, req core.HLSRequest, d core.De
 		args = appendInputHeaders(args, spec.commandHeaders())
 		args = append(args, "-ss", secs(at), "-i", req.InputURL, "-map", fmt.Sprintf("0:%d", v.Index), "-an", "-sn", "-frames:v", "24", "-threads", "1", "-f", "null", "-")
 		evidence := &copyDamageEvidence{}
-		err := m.runEncoderPreflight(ctx, life, Command{Path: m.ffmpeg, Args: args, Stderr: evidence, Stdout: io.Discard, Background: true})
+		err := m.runEncoderPreflight(ctx, life, Command{Path: ffmpeg, Args: args, Stderr: evidence, Stdout: io.Discard, Background: true})
 		// Failed opens/probes and aborted decodes never trigger conversion.
 		if err != nil || ctx.Err() != nil {
 			return result{}

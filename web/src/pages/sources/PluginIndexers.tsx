@@ -245,11 +245,13 @@ export function PluginIndexerDrawer({
           ) : null}
           <SettingsSection title={t("Source")}>
             <SettingsRow
+              setting="plugin-indexer-type"
               title={t("Type")}
               control={<Badge variant="outline">{pluginSourceTypeLabel(source)}</Badge>}
             />
             {abilities.length > 0 ? (
               <SettingsRow
+                setting="plugin-indexer-abilities"
                 title={t("Abilities")}
                 control={
                   <div className="flex flex-wrap justify-end gap-1.5">
@@ -263,18 +265,26 @@ export function PluginIndexerDrawer({
               />
             ) : null}
             <SettingsRow
+              setting="plugin-indexer-limits"
               title={t("Limits")}
-              description={t("Ether follows the limits the plugin declares and the service's own.")}
+
               control={
                 <span className="text-xs text-fg-muted">
                   {limits.length > 0 ? limits.join(" · ") : t("Automatic limits")}
                 </span>
               }
             />
-            {usage ? <SettingsRow title={t("Requests")} control={usage} /> : null}
+            {usage ? (
+              <SettingsRow
+                setting="plugin-indexer-requests"
+                title={t("Requests")}
+                control={usage}
+              />
+            ) : null}
           </SettingsSection>
           <SettingsSection title={t("Plugin")}>
             <SettingsRow
+              setting="plugin-indexer-added-by"
               title={t("Added by")}
               control={
                 <span className="text-sm text-fg">
@@ -286,11 +296,13 @@ export function PluginIndexerDrawer({
               }
             />
             <SettingsRow
+              setting="plugin-indexer-plugin-id"
               title={t("Plugin ID")}
               control={<span className="font-mono text-xs text-fg-muted">{source.plugin}</span>}
             />
             {plugin?.healthReason || plugin?.lastError ? (
               <SettingsRow
+                setting="plugin-indexer-status"
                 title={t("Status")}
                 control={
                   <span className="text-xs text-danger">
@@ -300,8 +312,9 @@ export function PluginIndexerDrawer({
               />
             ) : null}
             <SettingsRow
+              setting="plugin-indexer-settings"
               title={t("Settings")}
-              description={t("Accounts, addresses and other settings belong to the plugin.")}
+
               control={
                 <Button asChild variant="outline" size="sm">
                   <Link to={`/plugins/installed?plugin=${encodeURIComponent(source.plugin)}`}>

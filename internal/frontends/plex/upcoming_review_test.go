@@ -25,12 +25,12 @@ func TestReviewFutureRevocationAndNoWarm(t *testing.T) {
 	scoped := base + "?collection=" + ck.String()
 	for _, path := range []string{base, scoped} {
 		r := f.get(t, path)
-		if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "Scheduled release") {
+		if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "not playable yet") {
 			t.Fatalf("%s: %d %s", path, r.Code, r.Body.String())
 		}
 	}
 	r := f.get(t, "/video/:/transcode/universal/decision?path="+url.QueryEscape(scoped))
-	if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "has not been released") {
+	if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "out until") {
 		t.Fatalf("decision: %d %s", r.Code, r.Body.String())
 	}
 	if playback.prepared != 0 {

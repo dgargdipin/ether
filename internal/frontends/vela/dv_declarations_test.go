@@ -152,6 +152,8 @@ func dvSource(variant string) core.MediaInfo {
 		v.DolbyVisionProfile = 5
 	case "7.6":
 		v.DolbyVisionProfile, v.DolbyVisionCompatibilityID, v.ColorTransfer = 7, 6, "smpte2084"
+		present := true
+		v.DolbyVisionBLPresent, v.DolbyVisionELPresent, v.DolbyVisionRPUPresent = &present, &present, &present
 	case "8.1":
 		v.DolbyVisionProfile, v.DolbyVisionCompatibilityID, v.ColorTransfer = 8, 1, "smpte2084"
 	case "8.4":
@@ -320,9 +322,61 @@ func TestVelaDeclaredDVProfilesOnAndroid(t *testing.T) {
 	}
 }
 
-// Where the registry has profiles the declared list changes nothing: Apple's
-// real list on tvOS, iOS and iPadOS plans exactly as no list, the Profile 7
-// Matroska original among them, and a Shield keeps its registry profiles.
+func TestVelaAndroidTVDeclaredDV7Original(t *testing.T) {
+	off := false
+	for _, tc := range []struct {
+		name     string
+		platform string
+		device   string
+		profiles []string
+		override *core.ClientCapabilityOverride
+		original bool
+		want     string
+	}{
+		{name: "native decoder", profiles: []string{"5", "7", "8.1", "8.4"}, original: true, want: "direct"},
+		{name: "local conversion", profiles: []string{"7", "8.1", "8.4"}, original: true, want: "direct"},
+		{name: "8.1 only", profiles: []string{"8.1"}, original: true, want: "base"},
+		{name: "omitted", original: true, want: "base"},
+		{name: "empty", profiles: []string{}, original: true, want: "base"},
+		{name: "owner off", profiles: []string{"7"}, override: &core.ClientCapabilityOverride{DolbyVision: &off}, original: true, want: "base"},
+		{name: "owner excludes 7", profiles: []string{"7"}, override: &core.ClientCapabilityOverride{DolbyVisionProfiles: []int{8}}, original: true, want: "base"},
+		{name: "owner forces 7", override: &core.ClientCapabilityOverride{DolbyVisionProfiles: []int{7}}, original: true, want: "direct"},
+		{name: "registry takes precedence", device: "SHIELD Android TV", profiles: []string{"7"}, original: true, want: "base"},
+		{name: "phone", platform: "android", device: "Pixel", profiles: []string{"7"}, original: true, want: "base"},
+		{name: "remux", profiles: []string{"7"}, want: "base"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			platform, device := tc.platform, tc.device
+			if platform == "" {
+				platform = "androidtv"
+			}
+			if device == "" {
+				device = "Android TV"
+			}
+			extra := map[string]any{}
+			if tc.profiles != nil {
+				extra["dolbyVisionProfiles"] = tc.profiles
+			}
+			if tc.original {
+				extra["originalPlayback"] = object{"version": 1, "range": true, "demuxContainers": []string{"mkv"}, "videoDecoders": []string{"hevc"}, "audioDecoders": []string{"eac3"}}
+			}
+			h := newDVHarness()
+			if tc.override != nil {
+				override := *tc.override
+				override.Force, override.Product, override.ProductExact = true, "Vela", true
+				h.overrides = []core.ClientCapabilityOverride{override}
+			}
+			got, signalled, d := h.dvPlan(t, velaClientOn(platform, device, []string{"hdr10", "dv"}, extra), "7.6")
+			if got != tc.want || (got == "direct" && (d.Reason != "original_runtime" || d.StripDolbyVision)) || (got == "base" && signalled) {
+				t.Fatalf("got %s (%s), Dolby Vision signalled %v; want %s", got, d.Reason, signalled, tc.want)
+			}
+		})
+	}
+}
+
+// The declared list preserves the registry's original playback policy.
+// Apple devices still play the Profile 7 original and the Shield keeps its
+// registry profiles while exposing its 8.1 declaration for remux decisions.
 func TestVelaDeclaredDVProfilesKeepRegistry(t *testing.T) {
 	original := object{"version": 1, "range": true, "demuxContainers": []string{"mkv", "mp4"}, "videoDecoders": []string{"hevc"}, "audioDecoders": []string{"eac3"}}
 	hdr := []string{"hdr10", "hlg", "dv"}
@@ -342,7 +396,13 @@ func TestVelaDeclaredDVProfilesKeepRegistry(t *testing.T) {
 	}
 	h := newDVHarness()
 	shield := func(extra map[string]any) object { return velaClientOn("android", "SHIELD Android TV", hdr, extra) }
-	if with, without := h.playCaps(t, shield(map[string]any{"dolbyVisionProfiles": []string{"8.1"}})), h.playCaps(t, shield(nil)); !reflect.DeepEqual(with, without) || !reflect.DeepEqual(without.DVProfiles, []int{5, 8}) {
+	with := h.playCaps(t, shield(map[string]any{"dolbyVisionProfiles": []string{"8.1"}}))
+	without := h.playCaps(t, shield(nil))
+	if !with.DV81Declared || without.DV81Declared {
+		t.Errorf("shield conversion declaration with list = %v, without = %v", with.DV81Declared, without.DV81Declared)
+	}
+	with.DV81Declared = false
+	if !reflect.DeepEqual(with, without) || !reflect.DeepEqual(without.DVProfiles, []int{5, 8}) {
 		t.Errorf("shield profiles %v, want %v as without a list", with.DVProfiles, without.DVProfiles)
 	}
 }

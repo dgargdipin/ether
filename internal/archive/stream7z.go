@@ -387,8 +387,13 @@ func streamsInfoWithCRCs(s *sz7Buf) (*sz7Streams, [][]uint32, [][]bool) {
 	st := &sz7Streams{}
 	var subCRCs [][]uint32
 	var subHasCRC [][]bool
+	var previous byte
 	for s.err == nil {
-		switch id := s.byte(); id {
+		id := s.nextStreamsInfoID(&previous)
+		if s.err != nil {
+			break
+		}
+		switch id {
 		case sz7End:
 			if st.subSizes == nil {
 				st.subSizes = make([][]uint64, len(st.folders))

@@ -122,21 +122,26 @@ type Reel struct {
 	ChannelIDs    []string   `json:"channelIds"`
 }
 type ReelClip struct {
-	Source       string   `json:"source,omitempty"`
-	Attribution  string   `json:"attribution,omitempty"`
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	DurationMS   int64    `json:"durationMs"`
-	SourceDigest string   `json:"sourceDigest,omitempty"`
-	Status       string   `json:"status"`
-	Progress     float64  `json:"progress,omitempty"`
-	Size         int64    `json:"size,omitempty"`
-	Preview      string   `json:"preview,omitempty"`
-	Error        string   `json:"error,omitempty"`
-	Link         bool     `json:"link,omitempty"`
-	Cached       bool     `json:"cached,omitempty"`
-	Tags         []string `json:"tags,omitempty"`
-	AutoName     bool     `json:"autoName,omitempty"`
+	playablePath  string
+	Source        string   `json:"source,omitempty"`
+	Attribution   string   `json:"attribution,omitempty"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	DurationMS    int64    `json:"durationMs"`
+	SourceDigest  string   `json:"sourceDigest,omitempty"`
+	Status        string   `json:"status"`
+	Progress      float64  `json:"progress,omitempty"`
+	Size          int64    `json:"size,omitempty"`
+	Preview       string   `json:"preview,omitempty"`
+	Error         string   `json:"error,omitempty"`
+	Link          bool     `json:"link,omitempty"`
+	Cached        bool     `json:"cached,omitempty"`
+	Tags          []string `json:"tags,omitempty"`
+	AutoName      bool     `json:"autoName,omitempty"`
+	NormalizedKey string   `json:"normalizedKey,omitempty"`
+	DurationHint  *int64   `json:"durationHintMs,omitempty"`
+	Replacing     string   `json:"replacing,omitempty"`
+	Replaces      string   `json:"replaces,omitempty"`
 }
 
 // Every owned document goes through the strict, cost-limited scene decoder.

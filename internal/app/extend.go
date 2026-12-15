@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/plugins/studio"
@@ -40,6 +41,11 @@ func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) error {
 	if a.pluginsRT, err = a.buildPlugins(ctx, cfg); err != nil {
 		return fmt.Errorf("plugins: %w", err)
 	}
+	a.pluginsRT.pluginitems.SetMetadataObserver(func(ctx context.Context, keys []core.RatingKey) {
+		if err := a.favorites.RepairTitleRoles(ctx, keys); err != nil {
+			a.log.Warn("Could not fill favorite roles", "error", err)
+		}
+	})
 	if _, err := a.migrateAssistantTranscripts(ctx); err != nil {
 		return fmt.Errorf("assistant transcript upgrade: %w", err)
 	}

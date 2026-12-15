@@ -58,7 +58,7 @@
                     "id": 4000013960010001,
                     "key": "/library/parts/4000013960010001/1790899200/file.mkv",
                     "duration": 3480000,
-                    "file": "/ether/Boundary Bay - s01e01 - Pilot.mkv",
+                    "file": "/TV Shows/Boundary Bay/Season 01/Boundary Bay - S01E01 - Pilot.mkv",
                     "container": "mkv"
                   }
                 ]
@@ -85,7 +85,7 @@
         ]
       },
       {
-        "hubKey": "/library/metadata/1000000000000550,1000000000000348",
+        "hubKey": "/library/metadata/1000000000000550,1000000000000348?etherHub=trending.week.movie",
         "key": "/hubs/items/trending.week.movie",
         "title": "Trending This Week",
         "type": "movie",
@@ -130,7 +130,7 @@
                     "id": 1000000000000550,
                     "key": "/library/parts/1000000000000550/1790812800/file.mkv",
                     "duration": 8340000,
-                    "file": "/ether/Fjord Harbor (1999).mkv",
+                    "file": "/Movies/Fjord Harbor (1999)/Fjord Harbor (1999).mkv",
                     "container": "mkv"
                   }
                 ]
@@ -213,7 +213,7 @@
                     "id": 1000000000000348,
                     "key": "/library/parts/1000000000000348/1788220800/file.mkv",
                     "duration": 7020000,
-                    "file": "/ether/Alien (1979).mkv",
+                    "file": "/Movies/Alien (1979)/Alien (1979).mkv",
                     "container": "mkv"
                   }
                 ]

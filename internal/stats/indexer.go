@@ -12,6 +12,12 @@ func init() {
 	store.Register("stats", 13, `ALTER TABLE stats_indexer_days ADD COLUMN requests INTEGER NOT NULL DEFAULT 0;ALTER TABLE stats_indexer_days ADD COLUMN cache_hits INTEGER NOT NULL DEFAULT 0;UPDATE stats_indexer_days SET requests=searches+grabs WHERE requests=0 AND (searches>0 OR grabs>0);`)
 }
 func (s *Service) ObserveIndexer(e newznab.Event) {
+	if s.observations != nil {
+		if err := s.queueObservation(func(ctx context.Context) error { return s.RecordIndexer(ctx, e) }); err != nil {
+			s.opts.Logger.Warn("queue indexer stats", "err", err)
+		}
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := s.RecordIndexer(ctx, e); err != nil {

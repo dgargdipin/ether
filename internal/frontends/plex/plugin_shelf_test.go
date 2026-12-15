@@ -33,7 +33,7 @@ func TestPluginShelfReadFailureIsRetryable(t *testing.T) {
 	base := testServerDeps{
 		Catalog: &fakeCatalog{titles: map[frontend.RatingKey]frontend.Title{movie.Key: movie}},
 		Recommender: &multiLibraryRecommender{
-			budget: 10,
+
 			bySection: map[int][]frontend.Hub{
 				1: {{ID: "movie.featured", Title: "Healthy Movies", Type: frontend.TypeMovie, Items: []frontend.Title{movie}, Promoted: true}},
 			},

@@ -155,7 +155,7 @@ func TestMatch(t *testing.T) {
 		{"single file, hash only", strings.ToUpper(packHash), nil, "", "single"},
 		{"several files, no file known", movieHash, nil, "", ""},
 		{"several files, file index", movieHash, idx(46), "", "main"},
-		{"several files, file name", movieHash, nil, `D:\dl\00003.m2ts`, "extra"},
+		{"several files, file name", movieHash, nil, `D:\dl\00003.m2ts`, ""},
 		{"file index not probed", movieHash, idx(7), "", ""},
 		{"known file name differs", packHash, nil, "Show 02.mkv", ""},
 		{"unknown torrent", "ffffffffffffffffffffffffffffffffffffffff", nil, "", ""},

@@ -45,11 +45,8 @@ func bareMagnet(infoHash string) string {
 	return "magnet:?xt=urn:btih:" + h
 }
 
-// prepareAcquire is the single gate for torrent acquisition requests sent to
-// any debrid provider. For private-tracker torrents it enforces:
-//  1. bare info hash only (any tracker URLs or magnet query parameters are stripped);
-//  2. existing debrid cache only (CachedOnly and RemoveUncached forced on);
-//  3. never adding or downloading an uncached release.
+// prepareAcquire keeps the cache-only path for private torrents without
+// announce URLs. An explicit download can use the complete source.
 func prepareAcquire(ctx context.Context, p Provider, req AcquireRequest, knownCached bool) (AcquireRequest, error) {
 	if !req.Private {
 		return req, nil
@@ -59,10 +56,19 @@ func prepareAcquire(ctx context.Context, p Provider, req AcquireRequest, knownCa
 		return AcquireRequest{}, fmt.Errorf("debrid: private torrent has no valid info hash: %w", core.ErrReleaseRejected)
 	}
 	req.InfoHash = hash
-	req.Magnet = "magnet:?xt=urn:btih:" + hash
+	req.privateChecked = true
+	miss := core.ErrPrivateUncached
+	if core.HasTorrentTrackers(req.Magnet) {
+		if !req.CachedOnly {
+			return req, nil
+		}
+		miss = core.ErrNotCached
+	} else {
+		req.Magnet = bareMagnet(hash)
+		req.torrentData = nil
+	}
 	req.CachedOnly = true
 	req.RemoveUncached = true
-	req.privateChecked = true
 	if req.TorrentID != "" {
 		return req, nil
 	}
@@ -72,10 +78,10 @@ func prepareAcquire(ctx context.Context, p Provider, req AcquireRequest, knownCa
 			if VerdictOf(cached, hash) == CacheUnknown {
 				// A private torrent is only touched when known cached;
 				// an unknown verdict skips it like a negative one.
-				return AcquireRequest{}, core.ErrPrivateUncached
+				return AcquireRequest{}, miss
 			}
 			if !cached[hash] {
-				return AcquireRequest{}, core.ErrPrivateUncached
+				return AcquireRequest{}, miss
 			}
 			knownCached = true
 		} else if !errors.Is(err, ErrUnsupported) {
@@ -89,14 +95,13 @@ func prepareAcquire(ctx context.Context, p Provider, req AcquireRequest, knownCa
 		}
 		atomic, ok := p.(atomicHashCacheProvider)
 		if !ok || !atomic.supportsAtomicHashCache(hash) {
-			return AcquireRequest{}, core.ErrPrivateUncached
+			return AcquireRequest{}, miss
 		}
 	}
 	return req, nil
 }
 
-// prepareHandle strips any tracker parameters from a private payload handle
-// before a provider regenerates a direct link from its magnet.
+// prepareHandle normalizes older private payloads that lack an announce URL.
 func prepareHandle(h Handle) (Handle, error) {
 	if !h.Private {
 		return h, nil
@@ -106,7 +111,9 @@ func prepareHandle(h Handle) (Handle, error) {
 		return Handle{}, fmt.Errorf("debrid: private torrent handle has no valid info hash: %w", core.ErrReleaseRejected)
 	}
 	h.InfoHash = hash
-	h.Magnet = "magnet:?xt=urn:btih:" + hash
+	if !core.HasTorrentTrackers(h.Magnet) {
+		h.Magnet = bareMagnet(hash)
+	}
 	return h, nil
 }
 

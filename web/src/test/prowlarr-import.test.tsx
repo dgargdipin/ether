@@ -47,7 +47,12 @@ describe("Prowlarr import limits", () => {
     // Import is additive: the UI never reports removals.
     expect(screen.queryByText(/Removed \d+ previously imported/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Import indexers" }));
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    // Count the preview and the import; reads (config, defaults) carry no body.
+    await waitFor(() =>
+      expect(
+        fetch.mock.calls.filter((call) => (call as unknown as [string, RequestInit])[1]?.body),
+      ).toHaveLength(2),
+    );
     // Import keeps surfacing the skipped/warning diagnostics.
     expect(screen.getByText(/Skipped 1 indexer with an unsupported protocol/)).toBeInTheDocument();
     expect(screen.queryByText(/Removed \d+ previously imported/)).not.toBeInTheDocument();

@@ -117,7 +117,7 @@ func TestProgressiveFlightIsNeverPipelined(t *testing.T) {
 				t.Fatal("admission")
 			}
 			key := bodyKey{id: id, prio: core.PriorityLive}
-			fctx, cancel := context.WithCancel(context.Background())
+			fctx, cancel := context.WithCancelCause(context.Background())
 			fl := &bodyFlight{key: key, ctx: fctx, cancel: cancel, done: make(chan struct{}), waiters: 1}
 			if i == progressive {
 				fl.reportProgress(&core.ArticleProgress{Prefix: func(core.ArticlePart, []byte) {}})
@@ -212,8 +212,8 @@ func TestProgressCallbackStaysWithItsBatch(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var heard [][]byte
-	fctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	fctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 	fl := &bodyFlight{key: bodyKey{id: "a@test", prio: core.PriorityLive}, ctx: fctx, cancel: cancel, done: make(chan struct{}), waiters: 1}
 	fl.reportProgress(&core.ArticleProgress{Prefix: func(_ core.ArticlePart, data []byte) {
 		mu.Lock()

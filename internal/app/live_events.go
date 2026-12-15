@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -52,6 +53,11 @@ func (a *App) buildLiveEvents() {
 		Log:        log,
 	})
 	a.liveEvents = hub
+	if a.users != nil {
+		a.users.AddViewerParticipant(auth.ViewerParticipant{Committed: func(_ context.Context, change auth.ViewerChange) {
+			hub.InvalidateViewerSpoilers(change.FromID, change.IntoID)
+		}})
+	}
 
 	watchMatcher := liveevents.NewWatchMatcher(liveevents.WatchMatcherOptions{
 		Guide:            appLiveTVGuideSource{app: a},
@@ -106,9 +112,9 @@ func (a *App) buildLiveEvents() {
 		})
 		a.liveAlertEngine = alertEngine
 		a.liveAlertScheduler = liveevents.NewAlertScheduler(liveevents.AlertSchedulerOptions{
-			Favorites: favReader,
-			Poller:    hubAlertPoller{hub: hub},
-			Engine:    alertEngine,
+			Favorites:         favReader,
+			Poller:            hubAlertPoller{hub: hub},
+			SeedScheduleEvent: alertEngine.SeedScheduleEvent,
 		})
 		hub.OnEventBatch(func(changed []core.LiveEvent) {
 			if !hub.IsLeading() {
@@ -289,14 +295,10 @@ func (p hubAlertPoller) FetchSchedule(ctx context.Context, pluginID, feedID stri
 	if p.hub == nil {
 		return liveevents.FeedPollResult{}, nil
 	}
-	resp, err := p.hub.FetchEvents(ctx, pluginID, feedID, liveevents.EventQuery{
+	return p.hub.FetchEventsForPoll(ctx, pluginID, feedID, liveevents.EventQuery{
 		From: from.UTC().Format(time.RFC3339),
 		To:   to.UTC().Format(time.RFC3339),
 	})
-	if err != nil {
-		return liveevents.FeedPollResult{}, err
-	}
-	return liveevents.FeedPollResult{Events: resp.Events, NextPollSec: resp.NextPollSec}, nil
 }
 
 func (p hubAlertPoller) PollEvents(ctx context.Context, pluginID, feedID string, eventIDs []string) (liveevents.FeedPollResult, error) {
@@ -311,11 +313,7 @@ func (p hubAlertPoller) PollEvents(ctx context.Context, pluginID, feedID string,
 			localIDs = append(localIDs, raw)
 		}
 	}
-	resp, err := p.hub.FetchEvents(ctx, pluginID, feedID, liveevents.EventQuery{IDs: localIDs})
-	if err != nil {
-		return liveevents.FeedPollResult{}, err
-	}
-	return liveevents.FeedPollResult{Events: resp.Events, NextPollSec: resp.NextPollSec}, nil
+	return p.hub.FetchEventsForPoll(ctx, pluginID, feedID, liveevents.EventQuery{IDs: localIDs})
 }
 
 type surfaceLiveEventLink struct {

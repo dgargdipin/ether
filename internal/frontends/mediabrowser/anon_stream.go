@@ -413,8 +413,9 @@ func (i *instance) reopenAnonymous(r *http.Request, peer netip.Addr, key fronten
 	viewer := entry.viewer
 	request := *entry.plan
 	request.Viewer = &viewer
+	request.Intent.ViewerPlay = r.Method == http.MethodGet
 	ctx := r.Context()
-	if r.Method == http.MethodGet {
+	if request.Intent.ViewerPlay {
 		ctx = frontend.WithPlaybackDelivery(ctx)
 	}
 	plan, err := i.host.Sessions.Plan(ctx, request)
@@ -458,6 +459,8 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 	}
 	format := frontend.StreamDirect
 	switch {
+	case r.PathValue("rendition") != "":
+		format = frontend.StreamHLS
 	case name == "stream", strings.HasPrefix(name, "stream."), name == "universal":
 	case name == "master.m3u8", name == "main.m3u8":
 		format = frontend.StreamHLS
@@ -468,6 +471,11 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 	entry, ok := i.anon.lookup(peer, key)
 	if !ok {
 		return false
+	}
+	if r.PathValue("rendition") != "" {
+		if ids := route.Query(r.URL.Query(), "PlaySessionId"); len(ids) > 0 && (len(ids) != 1 || ids[0] != entry.sessionID) {
+			return false
+		}
 	}
 	// A mediaSourceId/version handle given on the anonymous URL must be the
 	// one the session was opened for; nothing else is served.
@@ -480,7 +488,7 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 	}
 	access, sessions, found := i.liveAnonymousSession(r, entry)
 	if !found {
-		if !entry.superseded {
+		if !entry.superseded || r.PathValue("rendition") != "" {
 			return false
 		}
 		if entry, access, sessions, found = i.reopenAnonymous(r, peer, key); !found {
@@ -517,27 +525,49 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 			return
 		}
 	}
-	serveDirect := func(mediaPath string) {
+	serveMedia := func(mediaPath string) {
 		req := r.Clone(r.Context())
 		u := *req.URL
 		u.Path = mediaPath
 		u.RawPath = ""
 		req.URL = &u
-		if i.protocol == "emby" {
-			i.embyMediaHeaders(w, req)
+		i.serveSessionMedia(w, req)
+	}
+	if resource := hlsRenditionResource(r); resource != "" {
+		for _, session := range sessions {
+			if session.ID == sessionID && strings.HasPrefix(session.MediaPath, "/sessions/media/") {
+				if dir, ok := strings.CutSuffix(session.MediaPath, "/master.m3u8"); ok {
+					serveMedia(dir + "/" + resource)
+					return
+				}
+			}
 		}
-		i.host.Sessions.ServeMedia(w, req)
+		http.NotFound(w, r)
+		return
 	}
 	adaptiveHLS := queryBool(r, "EnableAdaptiveBitrateStreaming", false)
+	jellyfinStatic := i.protocol == "jellyfin" && queryBool(r, "Static", false)
 	// PlaybackInfo already started this stream. Reuse its direct file or HLS
 	// master instead of calling StartStream again at position 0 (which would
 	// tear down and restart a resumed HLS stream from the beginning).
 	if format == frontend.StreamDirect {
 		for _, session := range sessions {
-			if session.ID != sessionID || !directFilePath(session.MediaPath) {
+			if session.ID != sessionID {
 				continue
 			}
-			serveDirect(session.MediaPath)
+			if jellyfinStatic && strings.EqualFold(session.Device.Client, "Findroid") && strings.HasPrefix(session.MediaPath, "/sessions/media/") &&
+				strings.HasSuffix(session.MediaPath, "/master.m3u8") && !strings.ContainsAny(session.MediaPath, "\r\n?#") {
+				url := clientnet.RedirectPath(requestRedirectPrefix(r, i.host.Origin), "", videoHLSURL(videoHLSItem(session.Item, session.Channel), session.MediaPath))
+				http.Redirect(w, r, url, http.StatusTemporaryRedirect)
+				return
+			}
+			progressiveVideo := jellyfinStatic &&
+				strings.HasPrefix(session.MediaPath, "/sessions/media/") && strings.HasSuffix(session.MediaPath, "/stream.mp4") &&
+				!strings.ContainsAny(session.MediaPath, "\r\n?#")
+			if !directFilePath(session.MediaPath) && !progressiveVideo {
+				continue
+			}
+			serveMedia(session.MediaPath)
 			return
 		}
 	} else if format == frontend.StreamHLS {
@@ -552,14 +582,18 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 					break
 				}
 			}
-			url := clientnet.RedirectPath(requestRedirectPrefix(r, i.host.Origin), "", session.MediaPath)
+			if i.serveAliasVideoHLS(w, r, videoHLSItem(session.Item, session.Channel), session.MediaPath, session.Channel == "") {
+				return
+			}
+			url := clientnet.RedirectPath(requestRedirectPrefix(r, i.host.Origin), "", videoHLSURL(videoHLSItem(session.Item, session.Channel), session.MediaPath))
 			http.Redirect(w, r, url, http.StatusTemporaryRedirect)
 			return
 		}
 	}
-	fullTimeline := i.protocol == "jellyfin" && format == frontend.StreamHLS
+	fullTimeline := format == frontend.StreamHLS
 	url, err := i.host.Sessions.StartStream(r.Context(), access, sessionID, frontend.StreamRequest{Format: format, FullTimeline: fullTimeline, AdaptiveHLS: adaptiveHLS})
 	if err != nil {
+		abortCanceledStream(r)
 		streamError(i.protocol, w, err, r.Header.Get("Accept-Language"))
 		return
 	}
@@ -568,8 +602,20 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 		return
 	}
 	if !explicitSession && format == frontend.StreamDirect && directFilePath(url) {
-		serveDirect(url)
+		serveMedia(url)
 		return
+	}
+	if format == frontend.StreamHLS {
+		for _, session := range sessions {
+			if session.ID == sessionID {
+				item := videoHLSItem(session.Item, session.Channel)
+				if i.serveAliasVideoHLS(w, r, item, url, session.Channel == "") {
+					return
+				}
+				url = videoHLSURL(item, url)
+				break
+			}
+		}
 	}
 	url = clientnet.RedirectPath(requestRedirectPrefix(r, i.host.Origin), "", url)
 	http.Redirect(w, r, url, http.StatusTemporaryRedirect)

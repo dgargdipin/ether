@@ -43,6 +43,9 @@ func (c *Catalog) visibilityFor(ctx context.Context) *libraryfilter.Filter {
 	if core.CatalogCandidates(ctx) {
 		return nil
 	}
+	if f, ok := core.LibraryVisibilityScope(ctx); ok {
+		return c.libraryViewerPolicy(f, core.CatalogViewerID(ctx), core.DiscoveryRulesWaived(ctx))
+	}
 	return c.viewerFilter(core.CatalogViewerID(ctx), core.DiscoveryRulesWaived(ctx))
 }
 
@@ -62,10 +65,19 @@ func (c *Catalog) Visible(t *core.Title) bool {
 
 // SearchVisible skips rules limited to browsing, for explicit search results.
 func (c *Catalog) SearchVisible(t *core.Title) bool {
+	return c.SearchVisibleInScope(context.Background(), t)
+}
+
+// SearchVisibleInScope checks credited titles for ranked section search.
+func (c *Catalog) SearchVisibleInScope(ctx context.Context, t *core.Title) bool {
 	if c.isTitleOrShowOwnerIncluded(t) {
 		return c.visibleWith(nil, t)
 	}
-	return c.visibleWith(c.searchFilter(), t)
+	policy := c.searchFilter()
+	if f, ok := core.LibraryVisibilityScope(ctx); ok {
+		policy = libraryBrowsePolicy(f, policy)
+	}
+	return c.visibleWith(policy, t)
 }
 
 func (c *Catalog) visibleWith(f *libraryfilter.Filter, t *core.Title) bool {
@@ -84,14 +96,27 @@ type requestStoredRatingFacts struct {
 }
 
 func (c *Catalog) storedRatingMemo(ctx context.Context, generation uint64) *requestStoredRatingFacts {
+	if snapshot := c.searchSnapshots(ctx); snapshot != nil {
+		generation = snapshot.generation
+	}
 	facts, _ := reqmemo.Do(ctx, fmt.Sprintf("catalog:stored-ratings:%p:%d", c, generation), func() (*requestStoredRatingFacts, error) {
 		return &requestStoredRatingFacts{byKey: make(map[core.RatingKey]storedRatingFacts)}, nil
 	})
 	return facts
 }
 
-func storedEnforcementSQL() string {
-	return `CASE WHEN enforcement_rating<>'' THEN enforcement_rating WHEN content_rating='' AND (` + adultKeywordsExistsSQL("catalog_titles.key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
+func storedEnforcementSQL(table string) string {
+	return `CASE WHEN enforcement_rating<>'' THEN enforcement_rating WHEN content_rating='' AND (` + adultKeywordsExistsSQL(table+".key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
+}
+
+func (c *Catalog) rememberStoredRatings(ctx context.Context, generation uint64, ratings map[core.RatingKey]storedRatingFacts) {
+	if len(ratings) == 0 {
+		return
+	}
+	memo := c.storedRatingMemo(ctx, generation)
+	memo.mu.Lock()
+	maps.Copy(memo.byKey, ratings)
+	memo.mu.Unlock()
 }
 
 // loadStoredRatings copies known local certifications onto remote summaries.
@@ -110,7 +135,7 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 			missing = append(missing, key)
 		}
 	}
-	enfCol := storedEnforcementSQL()
+	enfCol := storedEnforcementSQL("catalog_titles")
 	for part := range store.Chunks(missing, 200) {
 		args := make([]any, len(part))
 		for i, key := range part {
@@ -329,6 +354,13 @@ func (c *Catalog) PreviewVisibilityPolicy(ctx context.Context, specs []core.Libr
 	return c.PreviewVisibilityScoped(ctx, specs, fallback, nil)
 }
 
+func libraryBrowsePolicy(f core.Filter, policy *libraryfilter.Filter) *libraryfilter.Filter {
+	if ownedLibrarySource(f) {
+		policy, _ = policy.ForArrLibrary()
+	}
+	return policy
+}
+
 func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.LibraryExclusion, fallback string, scopeFilter *core.Filter) (any, error) {
 	if scopeFilter != nil {
 		if err := c.ensureCatalogueSources(ctx, *scopeFilter); err != nil {
@@ -340,6 +372,17 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 	if err != nil {
 		return nil, err
 	}
+	if scopeFilter != nil && ownedLibrarySource(*scopeFilter) {
+		var indices []int
+		f, indices = f.ForArrLibrary()
+		if indices != nil {
+			for i, index := range indices {
+				keptIndices[i] = keptIndices[index]
+			}
+			keptIndices = keptIndices[:len(indices)]
+		}
+	}
+	f = f.ForDialect(store.DialectOf(c.db))
 	where, args := f.SQLHidden()
 	p := VisibilityPreview{Items: []core.Title{}, Shown: []core.Title{}, Rules: []VisibilityRulePreview{}}
 	scope, scopeArgs := mirrorBrowsableWhere, []any(nil)
@@ -368,7 +411,11 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 	if p.Visible < 0 {
 		p.Visible = 0
 	}
-	p.Items, err = c.queryTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+base+` ORDER BY t.popularity DESC,t.key LIMIT 24`, args...)
+	read := c.queryTitles
+	if scopeFilter != nil && ownedLibrarySource(*scopeFilter) {
+		read = c.queryPagedTitles
+	}
+	p.Items, err = read(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+base+` ORDER BY t.popularity DESC,t.key LIMIT 24`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +424,7 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 	}
 	shownWhere, shownArgs := f.SQLHidden()
 	shownArgs = append(append([]any(nil), scopeArgs...), shownArgs...)
-	p.Shown, err = c.queryTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+scope+` AND NOT (`+shownWhere+`) ORDER BY t.popularity DESC,t.key LIMIT 24`, shownArgs...)
+	p.Shown, err = read(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+scope+` AND NOT (`+shownWhere+`) ORDER BY t.popularity DESC,t.key LIMIT 24`, shownArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +437,7 @@ func (c *Catalog) PreviewVisibilityScoped(ctx context.Context, specs []core.Libr
 	sel, catchArgs := f.CatchCountsSQL()
 	if sel != "" {
 		row := c.db.QueryRowContext(ctx, `SELECT `+sel+` FROM catalog_titles t WHERE `+scope, append(append([]any(nil), catchArgs...), scopeArgs...)...)
-		nums := make([]int, len(keptSpecs)*2)
+		nums := make([]int, len(keptIndices)*2)
 		dest := make([]any, len(nums))
 		for i := range nums {
 			dest[i] = &nums[i]
@@ -427,6 +474,10 @@ func (c *Catalog) bindLibraryRules(f *libraryfilter.Filter) (*libraryfilter.Filt
 
 func (c *Catalog) bindLibraryRulesModeForViewer(f *libraryfilter.Filter, membershipOnly bool, viewerID int64) (*libraryfilter.Filter, error) {
 	return f.BindCatalogue(func(p core.Filter) (string, []any, error) {
+		if p.AnyOwnerTag || len(p.RequireAnyTags) > 0 {
+			predicate, args := ownerTagPredicate(p.RequireAnyTags)
+			return predicate, args, nil
+		}
 		p.LocalOnly = true
 		p.CatalogCandidates = true
 		if p.Group != nil && p.Group.UserID == 0 && viewerID > 0 {
@@ -448,7 +499,7 @@ func (c *Catalog) bindLibraryRulesModeForViewer(f *libraryfilter.Filter, members
 		var count int
 		err := c.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM catalog_titles t WHERE t.key=? AND (`+q+`)`, append([]any{int64(t.Key)}, args...)...).Scan(&count)
 		return err == nil && count > 0
-	})
+	}, c.bindLibraryMembership)
 }
 
 // CompileLibraryRules validates library writes using the same bound predicates

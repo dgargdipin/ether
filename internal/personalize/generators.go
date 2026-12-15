@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // generator proposes candidate rows of one kind.
@@ -69,7 +69,7 @@ var generators = []generator{
 
 func newRow(kind, id, title, reason string, items []candItem) *candRow {
 	info := infoFor(kind)
-	return &candRow{kind: kind, id: id, title: title, reason: reason, context: info.context, source: info.source,
+	return &candRow{kind: kind, id: id, title: title, titleMessage: rowtext.Label(title), reason: reason, context: info.context, source: info.source,
 		items: items, minItems: 4, scale: 1}
 }
 
@@ -141,14 +141,14 @@ func (e *Engine) continueItems(ctx context.Context, user *core.User, limit int) 
 func (e *Engine) continueFrom(ctx context.Context, sts []core.WatchStatus) []candItem {
 	keys := make([]core.RatingKey, 0, len(sts))
 	for _, ws := range sts {
-		if !state.ContinueFinished(ws) {
+		if !core.ReachedWatchedThreshold(ws.ViewOffset, ws.Duration) {
 			keys = append(keys, ws.Key)
 		}
 	}
 	preloadTitles(ctx, e.catalog, keys)
 	var out []candItem
 	for i, ws := range sts {
-		if state.ContinueFinished(ws) {
+		if core.ReachedWatchedThreshold(ws.ViewOffset, ws.Duration) {
 			continue
 		}
 		t, err := e.catalog.Get(ctx, ws.Key)
@@ -444,6 +444,10 @@ func (b *builder) genTop10() []*candRow {
 		}
 	}
 	r := newRow(KindTop10, "top10", "Top 10 for You", "The ten titles your taste model, what fans of your favourites love and your recent viewing momentum rate highest right now.", capItems(kept, 40))
+	r.titleMessage = rowtext.Template("Top 10 on {server} Today", "server", b.e.serverName())
+	if b.e.serverName() == "This Server" {
+		r.titleMessage = rowtext.Label("Top 10 Today")
+	}
 	r.maxItems, r.minItems = 10, 5
 	return []*candRow{r}
 }
@@ -569,6 +573,7 @@ func (b *builder) genBecause() []*candRow {
 		r := withTyped(newRow(KindBecause, fmt.Sprintf("because.%d", int64(s.Key)), "Because You Watched "+seed.Title,
 			fmt.Sprintf("You %s %s%s; these are the closest matches you haven't seen.", verb, seed.Title, agoPhrase(s.At, b.now)),
 			capItems(items, 40)), items)
+		r.titleMessage = rowtext.Template("Because You Watched {title}", "title", seed.Title)
 		r.scale = 1 - 0.07*float64(i)
 		rows = append(rows, r)
 	}
@@ -619,24 +624,25 @@ func (b *builder) genPerson() []*candRow {
 		if len(items) == 0 {
 			continue
 		}
-		title := "More with " + name
+		caption := "More with {name}"
 		switch info.role {
 		case "director":
-			title = "More from " + name
+			caption = "More from {name}"
 		case "writer":
-			title = "More Written by " + name
+			caption = "More Written by {name}"
 		case "creator":
-			title = "Created by " + name
+			caption = "Created by {name}"
 		case "cinematographer":
-			title = "Shot by " + name
+			caption = "Shot by {name}"
 		case "composer":
-			title = "Scored by " + name
+			caption = "Scored by {name}"
 		}
 		reason := fmt.Sprintf("%s is one of your most-watched %ss", name, roleNoun(info.role))
 		if credits > 1 {
 			reason = fmt.Sprintf("You've finished %d titles with %s", credits, name)
 		}
-		r := withTyped(newRow(KindPerson, fmt.Sprintf("person.%d", kv.k), title, reason, capItems(items, 40)), items)
+		r := withTyped(newRow(KindPerson, fmt.Sprintf("person.%d", kv.k), strings.ReplaceAll(caption, "{name}", name), reason, capItems(items, 40)), items)
+		r.titleMessage = rowtext.Template(caption, "name", name)
 		r.scale = 0.8 + 0.2*kv.w
 		rows = append(rows, r)
 	}
@@ -769,6 +775,7 @@ func (b *builder) genBridge() []*candRow {
 		title := fmt.Sprintf("Where %s Meets %s", p.a.Title.Title, p.c.Title.Title)
 		reason := fmt.Sprintf("Titles that connect what you loved about %s and %s.", p.a.Title.Title, p.c.Title.Title)
 		r := withTyped(newRow(KindBridge, id, title, reason, capItems(items, 40)), items)
+		r.titleMessage = rowtext.Template("Where {a} Meets {b}", "a", p.a.Title.Title, "b", p.c.Title.Title)
 		r.minItems = 5
 		r.scale = 0.92 - 0.06*float64(idx)
 		if len(items) < 5 {
@@ -786,9 +793,6 @@ func (b *builder) genBridge() []*candRow {
 }
 
 func (b *builder) genTrendingTaste() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	src := append(b.both(func(t core.MediaType) []core.Title { return b.list("trending_week", t, 40) }),
 		b.both(func(t core.MediaType) []core.Title { return b.list("trending_day", t, 20) })...)
 	items := b.rank(src, func(t *core.Title, idx, n int, fit float64, why string) (float64, string) {
@@ -801,7 +805,7 @@ func (b *builder) genTrendingTaste() []*candRow {
 	})
 	kept := items[:0:0]
 	for _, it := range items {
-		if it.fit > 0.08 {
+		if !b.personal() || it.fit > 0.08 {
 			kept = append(kept, it)
 		}
 	}
@@ -812,9 +816,6 @@ func (b *builder) genTrendingTaste() []*candRow {
 }
 
 func (b *builder) genHiddenGems() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	var src []core.Title
 	for _, g := range b.taste.TopGenres(4) {
 		// Popular-first within the genre: obscure titles sort first by raw
@@ -855,7 +856,7 @@ func (b *builder) genHiddenGems() []*candRow {
 	})
 	kept := items[:0:0]
 	for _, it := range items {
-		if it.fit >= 0.12 {
+		if !b.personal() || it.fit >= 0.12 {
 			kept = append(kept, it)
 		}
 	}
@@ -877,18 +878,19 @@ func votesPhrase(n int) string {
 }
 
 func (b *builder) genNewThisWeek() []*candRow {
-	if !b.personal() {
-		return nil
-	}
 	genres := b.taste.TopGenres(3)
 	if len(genres) == 0 {
-		return nil
+		genres = []string{""}
 	}
 	var src []core.Title
 	for _, g := range genres {
+		var filter core.Filter
+		if g != "" {
+			filter.Genres = []string{g}
+		}
 		// Generous limits: catalogues showing unreleased titles list
 		// upcoming ones first, and those are filtered out.
-		src = append(src, b.browse(core.BrowseQuery{Filter: core.Filter{Genres: []string{g}}, Sort: core.SortReleased, Desc: true, Limit: 300})...)
+		src = append(src, b.browse(core.BrowseQuery{Filter: filter, Sort: core.SortReleased, Desc: true, Limit: 300})...)
 	}
 	within := func(days int) []core.Title {
 		var out []core.Title
@@ -911,12 +913,16 @@ func (b *builder) genNewThisWeek() []*candRow {
 		}
 		return 0.45*fit + 0.25*recency(t, b.now) + 0.15*popularity(t) + 0.15*quality(t), r
 	})
+	if genres[0] == "" {
+		return []*candRow{newRow(KindNewThisWeek, "newthisweek", "New This Week", "Recently released titles you haven't watched.", capItems(items, 40))}
+	}
 	title := "New This Week in " + genres[0]
 	if len(genres) > 1 {
 		title += " & " + genres[1]
 	}
 	r := newRow(KindNewThisWeek, "newthisweek", title,
 		fmt.Sprintf("Released %s in %s, the genres you watch most.", window, strings.Join(genres, ", ")), capItems(items, 40))
+	r.titleMessage = rowtext.Template("New This Week in {genre}", "genre", genres[0])
 	return []*candRow{r}
 }
 
@@ -975,7 +981,7 @@ func (b *builder) genDifferent() []*candRow {
 	for _, t := range src {
 		ok := len(t.Genres) > 0
 		for _, g := range normGenres(t.Genres) {
-			if topSet[g] || b.taste.Genre[g] <= -0.3 {
+			if topSet[g] || b.taste.genreWeight(g) <= -0.3 {
 				ok = false
 				break
 			}
@@ -987,7 +993,7 @@ func (b *builder) genDifferent() []*candRow {
 	items := b.rank(outside, func(t *core.Title, _, _ int, fit float64, _ string) (float64, string) {
 		maxG := 0.0
 		for _, g := range normGenres(t.Genres) {
-			maxG = math.Max(maxG, b.taste.Genre[g])
+			maxG = math.Max(maxG, b.taste.genreWeight(g))
 		}
 		r := "Acclaimed"
 		if len(t.Genres) > 0 {
@@ -1125,12 +1131,13 @@ func (b *builder) genFranchise() []*candRow {
 				items[i].reason = "Still to watch in " + name
 			}
 		}
-		title := "Finish " + name
+		caption := "Finish {name}"
 		if !strings.HasSuffix(strings.ToLower(name), "collection") {
-			title = "Finish the " + name + " Films"
+			caption = "Finish the {name} Films"
 		}
-		r := newRow(KindFranchise, fmt.Sprintf("franchise.%d", cid), title,
+		r := newRow(KindFranchise, fmt.Sprintf("franchise.%d", cid), strings.ReplaceAll(caption, "{name}", name),
 			fmt.Sprintf("You've seen %d of %d %s films.", watched, released, name), items)
+		r.titleMessage = rowtext.Template(caption, "name", name)
 		r.keepOrder, r.minItems, r.collKey = true, 1, core.CollectionKey(cid)
 		r.scale = 0.7 + 0.3*float64(watched)/float64(released)
 		rows = append(rows, r)
@@ -1201,7 +1208,9 @@ func (b *builder) genLLM() []*candRow {
 		if !strings.HasPrefix(id, "llm.") {
 			id = "llm." + id
 		}
-		rows = append(rows, newRow(KindLLM, id, h.Title, "A themed row your LLM suggested from your recent favourites.", items))
+		row := newRow(KindLLM, id, h.Title, "A themed row your LLM suggested from your recent favourites.", items)
+		row.titleMessage = nil
+		rows = append(rows, row)
 	}
 	return rows
 }
@@ -1306,6 +1315,10 @@ func (b *builder) genPopularServer() []*candRow {
 	name := b.e.serverName()
 	r := newRow(KindPopularServer, "popular.server", "Popular on "+name,
 		"What other viewers on this server watched most in the last 30 days.", items)
+	r.titleMessage = rowtext.Template("Popular on {server}", "server", name)
+	if name == "This Server" {
+		r.titleMessage = rowtext.Label("Popular on This Server")
+	}
 	return []*candRow{r}
 }
 
@@ -1423,6 +1436,21 @@ func (b *builder) genAiringToday() []*candRow {
 // limited to titles with a trustworthy rating. It leads a new viewer's
 // Home and is a reliable row for everyone.
 func (b *builder) genTop10Today() []*candRow {
+	if !b.generic && b.library == 0 {
+		if b.e.hasSharedChart() {
+			return nil // all viewers use the chart in the shared model
+		}
+		// The startup shared model has not landed yet: build the same
+		// server-wide chart as a fallback so early viewer builds never serve
+		// a Home missing Top 10 Today. withSharedChart replaces this row with
+		// the shared snapshot as soon as genericID finishes.
+		chart := b.genericChart()
+		rows := chart.genTop10Today()
+		if chart.sourceFailed {
+			b.sourceFailed = true
+		}
+		return rows
+	}
 	trendRank := map[core.RatingKey]float64{}
 	var src []core.Title
 	for _, list := range []struct {
@@ -1442,25 +1470,23 @@ func (b *builder) genTop10Today() []*candRow {
 	src = append(src, b.both(func(t core.MediaType) []core.Title {
 		return b.browse(core.BrowseQuery{Filter: core.Filter{Type: t}, Sort: core.SortPopularity, Desc: true, Limit: 60})
 	})...)
-	here := b.serverPlays(7)
+	var here map[core.RatingKey]int
+	var bz *buzzMap
+	if b.library == 0 {
+		here = b.serverPlays(7)
+		bz = b.buzz()
+	}
 	maxHere := 0
 	for _, n := range here {
 		maxHere = max(maxHere, n)
 	}
-	var ok, okAll []core.Title
+	var eligible []core.Title
 	for _, t := range src {
-		// Vote-floored: a tenth of the floor and a decent weighted rating,
-		// so a week-old blockbuster qualifies and an obscure title with a
-		// burst of traffic does not.
 		if b.acclaimed(&t, 0.1, 6.0) {
-			okAll = append(okAll, t)
-			if b.watchesLanguage(&t) {
-				ok = append(ok, t)
-			}
+			eligible = append(eligible, t)
 		}
 	}
-	bz := b.buzz() // trending lists plus Trakt's public lists when set up
-	score := func(t *core.Title, _, _ int, fit float64, _ string) (float64, string) {
+	score := func(t *core.Title, _, _ int, _ float64, _ string) (float64, string) {
 		h := 0.0
 		if maxHere > 0 {
 			h = float64(here[tasteKey(t.Key)]) / float64(maxHere)
@@ -1472,22 +1498,44 @@ func (b *builder) genTop10Today() []*candRow {
 			reason = "Popular with viewers here"
 		case trend == 0:
 			reason = "One of the most popular titles right now"
-		case bz.trakt:
+		case bz != nil && bz.trakt:
 			reason = bz.reason(t.Key)
 		}
-		return 0.45*trend + 0.25*popularity(t) + 0.15*quality(t) + 0.1*h + 0.05*fit, reason
+		return 0.45*trend + 0.25*popularity(t) + 0.15*quality(t) + 0.1*h, reason
 	}
-	items := b.rank(ok, score)
+	items := b.rank(eligible, score)
 	r := newRow(KindTop10Today, "top10.today", "Top 10 on "+b.e.serverName()+" Today",
-		"Today's most watched and talked-about titles with a trustworthy rating: trending now, catalogue popularity and what viewers here are watching.", capItems(items, 40))
-	r.maxItems, r.minItems = 10, 5
-	if len(okAll) > len(ok) {
-		b.relaxLanguage(r, okAll, score)
+		"Today's most watched and talked-about titles with a trustworthy rating: trending now, catalogue popularity and what viewers here are watching.", items)
+	r.titleMessage = rowtext.Template("Top 10 on {server} Today", "server", b.e.serverName())
+	if b.e.serverName() == "This Server" {
+		r.titleMessage = rowtext.Label("Top 10 Today")
 	}
+	r.maxItems, r.minItems = 10, 5
+	r.keepOrder = true
 	return []*candRow{r}
 }
 
-// serverPlays counts other viewers' plays per title over the last days.
+// genericChart returns a server-wide builder for the fallback Top 10 Today
+// chart when a viewer model builds before the shared generic model has landed.
+func (b *builder) genericChart() *builder {
+	u := core.User{ID: genericID}
+	return &builder{
+		e:           b.e,
+		ctx:         core.WithCatalogViewer(b.ctx, &u),
+		user:        u,
+		generic:     true,
+		taste:       buildTaste(tasteInput{userID: u.ID, now: b.now, loc: b.e.loc}),
+		now:         b.now,
+		touched:     map[core.RatingKey]bool{},
+		statuses:    map[core.RatingKey]core.WatchStatus{},
+		memo:        map[string][]core.Title{},
+		fits:        map[core.RatingKey]fitMemo{},
+		hydrateLeft: hydrateBudget,
+		tally:       b.tally,
+	}
+}
+
+// serverPlays counts all viewers' completed or ongoing plays for the chart.
 func (b *builder) serverPlays(days int) map[core.RatingKey]int {
 	out := map[core.RatingKey]int{}
 	plays, err := b.e.store.plays(b.ctx, 0, b.now.AddDate(0, 0, -days))
@@ -1495,7 +1543,7 @@ func (b *builder) serverPlays(days int) map[core.RatingKey]int {
 		return out
 	}
 	for _, p := range plays {
-		if (b.generic || p.userID != b.user.ID) && !p.abandoned {
+		if !p.abandoned {
 			out[p.tasteKey]++
 		}
 	}
@@ -1506,9 +1554,6 @@ func (b *builder) serverPlays(days int) map[core.RatingKey]int {
 // viewers get three of them, one per genre cluster, rotating daily: what
 // they play from them is the first evidence of their taste.
 func (b *builder) genShowcase() []*candRow {
-	if b.taste != nil && b.taste.Confidence >= coldStartConfidence {
-		return nil
-	}
 	windows, batched := b.showcaseWindows()
 	var rows []*candRow
 	for ci, cluster := range showcaseClusters {
@@ -1517,16 +1562,10 @@ func (b *builder) genShowcase() []*candRow {
 			if !batched {
 				candidates = b.browse(core.BrowseQuery{Filter: core.Filter{Genres: []string{g}}, Sort: core.SortPopularity, Desc: true, Limit: 200})
 			}
-			var qualified []core.Title
-			for _, t := range candidates {
-				if b.acclaimed(&t, 1, 7.0) {
-					qualified = append(qualified, t)
-				}
-			}
-			items := b.rank(qualified, func(t *core.Title, _, _ int, fit float64, _ string) (float64, string) {
-				return 0.5*quality(t) + 0.35*popularity(t) + 0.15*fit, fmt.Sprintf("Rated %.1f by %s viewers", t.Rating, votesPhrase(t.VoteCount))
-			})
-			if len(items) == 0 {
+			// A genre that can't fill the row's minimum, even with titles that
+			// have a rating but no vote count yet, isn't offered at all.
+			items := b.rankAcclaimed(candidates, 1, 7.0, 6, 0.15, 0.5, 0.35)
+			if len(items) < 6 {
 				continue
 			}
 			name := genrePlural[g]
@@ -1535,6 +1574,7 @@ func (b *builder) genShowcase() []*candRow {
 			}
 			r := withTyped(newRow(KindShowcase, "showcase."+genreSlug(g), "Acclaimed "+name,
 				fmt.Sprintf("A taste of the best %s, to learn what you like.", strings.ToLower(name)), capItems(items, 40)), items)
+			r.titleMessage = rowtext.Template("Acclaimed {genre}", "genre", g)
 			r.coldOnly, r.group, r.minItems = true, fmt.Sprint(ci), 6
 			rows = append(rows, r)
 		}
@@ -1543,6 +1583,9 @@ func (b *builder) genShowcase() []*candRow {
 }
 
 func (b *builder) showcaseWindows() (map[string][]core.Title, bool) {
+	if b.library != 0 {
+		return nil, false // the batched global genre source has no library scope
+	}
 	catalog, ok := b.e.catalog.(interface {
 		PopularGenreCandidates(context.Context, []string, string, int, func(core.Title) bool) (map[string][]core.Title, bool, error)
 	})
@@ -1559,7 +1602,7 @@ func (b *builder) showcaseWindows() (map[string][]core.Title, bool) {
 		// The scalar projection omits the release date. Applying the older
 		// title's vote floor here cannot exclude a recently released title
 		// that passes the stricter floor after release facts are hydrated.
-		return b.acclaimed(&t, 1, 7.0)
+		return b.acclaimed(&t, 1, 7.0) || t.VoteCount == 0 && t.Rating >= 7.0
 	})
 	if err != nil {
 		b.e.log.Debug("personalize: batch showcase windows failed", "err", err)

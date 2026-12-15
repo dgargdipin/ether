@@ -38,6 +38,10 @@ type lookDemoPlayback struct {
 func (p *lookDemoPlayback) Prepare(context.Context, *core.User, core.RatingKey, core.ClientCaps) (*core.PlaySession, error) {
 	return &core.PlaySession{ID: fmt.Sprint(p.count.Add(1))}, nil
 }
+
+// Local fixtures have no separately probed playback session.
+func (p *lookDemoPlayback) Session(string) (*core.PlaySession, bool) { return nil, false }
+
 func (p *lookDemoPlayback) InputURL(string) string { return p.path }
 func (p *lookDemoPlayback) Stop(string)            {}
 

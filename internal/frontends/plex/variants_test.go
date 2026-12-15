@@ -115,7 +115,7 @@ func mkVariant(id, label, edition string, auto bool, height int, vcodec, acodec 
 	}
 	info := core.MediaInfo{
 		Container: "mkv", Duration: 139 * time.Minute, Size: 8_000_000_000, BitrateKbps: kbps, Estimated: true,
-		Streams: []core.StreamInfo{video, {Index: 1, Type: "audio", Codec: acodec, Language: "en", Channels: 6, SampleRate: 48000, Default: true}},
+		Streams: []core.StreamInfo{video, {Index: 1, Type: "audio", Codec: acodec, Channels: 6, SampleRate: 48000, Default: true}},
 	}
 	return core.ReleaseVariant{ID: id, Label: label, Edition: edition, Auto: auto, Release: core.Release{ID: id}, Info: info}
 }
@@ -263,9 +263,9 @@ func TestDetailRendersPlayVersionMedia(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"4K Dolby Vision Remux"`) {
 		t.Errorf("json variant label missing: %d %s", rec.Code, rec.Body.String())
 	}
-	// The rendered order is remembered for mediaIndex.
+	// The rendered order is remembered for mediaIndex, with no release selector for Auto.
 	ids, ok := f.srv.playIDs.releases(playIdentityKey{userID: ownerUser.ID, clientID: "client-1", key: fightClub.Key}, fixedNow)
-	if !ok || len(ids) != 3 || ids[0] != "rel-auto" || ids[1] != "rel-4k" || ids[2] != "rel-compat" {
+	if !ok || len(ids) != 3 || ids[0] != "" || ids[1] != "rel-4k" || ids[2] != "rel-compat" {
 		t.Errorf("rendered set %v ok=%v", ids, ok)
 	}
 }

@@ -29,8 +29,10 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 		Shared:            sharedShelf,
 		Allowed:           a.safety.Allowed,
 		WatchlistPosition: a.cacheWatchlistPosition,
-		WatchlistIntents:  a.cacheWatchlistIntents, WatchlistDone: a.cacheWatchlistDone,
-		Catalog: a.catalog, Resolver: a.resolver, Engine: a.media, Cache: a.cache,
+		WatchlistIntents:  a.cacheWatchlistIntents,
+		WatchlistDone:     a.cacheWatchlistDone,
+		WatchlistDefer:    a.cacheWatchlistDefer,
+		Catalog:           a.catalog, Resolver: a.resolver, Engine: a.media, Cache: a.cache,
 		State: a.state, Household: a.cacheHousehold,
 		Config: a.runningCacheConfig, Owner: a.users.Owner,
 		Active: func() bool {
@@ -56,7 +58,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	}
 	a.buildDiscovery()
 	a.episodeorder = episodeorder.New(a.db, a.tmdb, a.catalog)
-	a.catalog.SetMetadataEpisodeGroup(a.episodeorder.MetadataGroup)
+	a.catalog.SetMetadataEpisodeGroupMapping(a.episodeorder.MetadataGroupMapping)
 	a.buildUploadBudget()
 	if err := a.buildLiveTV(); err != nil {
 		return fmt.Errorf("live TV: %w", err)
@@ -80,6 +82,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	if err := a.collections.PruneEtherRowPlugins(ctx); err != nil {
 		return fmt.Errorf("plugin row collections: %w", err)
 	}
+	a.buildDVRLibrary(ctx)
 	if a.transcoder != nil {
 		if a.subtitles != nil {
 			a.subtitles.SetFFmpeg(a.transcoder.FFmpegPath())
@@ -90,7 +93,10 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 			OnDemand: true, Disabled: !cfg.Transcode.SeekPreviews,
 			WaitForPlayback: a.waitForPreviewCapacity,
 			PreviewInput:    a.previewInput,
-			Hardware:        a.transcoder.PreviewHardware,
+			IndexedPreviewInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
+				return a.playback.IndexedPreviewInput(ctx, input, at)
+			},
+			Hardware: a.transcoder.PreviewHardware,
 		})
 		a.transcoder.SetSeekPreviewTap(previews)
 		a.cfg.Subscribe(func(c config.Config) { previews.SetPreviewEnabled(c.Transcode.SeekPreviews) })

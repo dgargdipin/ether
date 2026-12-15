@@ -34,10 +34,12 @@ const fadeLU = 10.0
 type Result struct {
 	LUFS           float64 // integrated loudness
 	PeakDBFS       float64 // true peak
-	StartMs        int64   // first non-silent moment
-	EndMs          int64   // last non-silent moment
-	FadeInEndMs    int64   // first moment within fadeLU of the integrated loudness
-	FadeOutStartMs int64   // last such moment before the end fades away for good
+	RangeLU        float64
+	ThresholdLUFS  float64
+	StartMs        int64 // first non-silent moment
+	EndMs          int64 // last non-silent moment
+	FadeInEndMs    int64 // first moment within fadeLU of the integrated loudness
+	FadeOutStartMs int64 // last such moment before the end fades away for good
 	DurationMs     int64
 }
 
@@ -55,10 +57,17 @@ var ErrNoAudio = errors.New("loudness: no audio measured")
 // Analyze reads src to the end through ffmpeg's ebur128 filter, at most for
 // timeout, and returns the measurement. It never plays anything.
 func Analyze(ctx context.Context, ffmpeg string, src io.Reader, timeout time.Duration) (Result, error) {
-	cmd := mediaproc.CommandContext(ctx, timeout, ffmpeg,
-		"-hide_banner", "-nostdin", "-nostats", "-v", "info", "-threads", "1",
-		"-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn",
+	return analyzeInput(ctx, ffmpeg, "pipe:0", "0:a:0", src, timeout)
+}
+
+func analyzeInput(ctx context.Context, ffmpeg, input, stream string, src io.Reader, timeout time.Duration) (Result, error) {
+	args := []string{"-hide_banner", "-nostdin", "-nostats", "-v", "info", "-threads", "1"}
+	if src == nil {
+		args = append(args, "-xerror", "-filter_threads", "1")
+	}
+	args = append(args, "-i", input, "-map", stream, "-vn", "-sn", "-dn",
 		"-af", "ebur128=peak=true:framelog=info", "-f", "null", "-")
+	cmd := mediaproc.CommandContext(ctx, timeout, ffmpeg, args...)
 	cmd.Stdin = src
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -70,19 +79,21 @@ func Analyze(ctx context.Context, ffmpeg string, src io.Reader, timeout time.Dur
 	res, parseErr := parse(stderr)
 	_, _ = io.Copy(io.Discard, stderr)
 	waitErr := cmd.Wait()
+	if waitErr != nil {
+		return Result{}, fmt.Errorf("loudness: ffmpeg: %w", errors.Join(waitErr, parseErr))
+	}
 	if parseErr != nil {
 		return Result{}, parseErr
-	}
-	if waitErr != nil && res.DurationMs == 0 {
-		return Result{}, fmt.Errorf("loudness: ffmpeg: %w", waitErr)
 	}
 	return res, nil
 }
 
 var (
-	frameLine   = regexp.MustCompile(`\bt:\s*([0-9.]+)\s.*?\bM:\s*(-?[0-9.]+|-inf)`)
-	summaryI    = regexp.MustCompile(`^\s+I:\s*(-?[0-9.]+|-inf)\s+LUFS`)
-	summaryPeak = regexp.MustCompile(`^\s+Peak:\s*(-?[0-9.]+|-inf)\s+dBFS`)
+	frameLine        = regexp.MustCompile(`\bt:\s*([0-9.]+)\s.*?\bM:\s*(-?[0-9.]+|-inf)`)
+	summaryI         = regexp.MustCompile(`^\s+I:\s*(-?[0-9.]+|-inf)\s+LUFS`)
+	summaryRange     = regexp.MustCompile(`^\s+LRA:\s*(-?[0-9.]+)\s+LU`)
+	summaryThreshold = regexp.MustCompile(`^\s+Threshold:\s*(-?[0-9.]+)\s+LUFS`)
+	summaryPeak      = regexp.MustCompile(`^\s+Peak:\s*(-?[0-9.]+|-inf)\s+dBFS`)
 )
 
 type frame struct {
@@ -93,10 +104,12 @@ type frame struct {
 // parse reads ebur128's 100 ms frame log and its summary.
 func parse(r io.Reader) (Result, error) {
 	var (
-		frames  []frame
-		lufs    = math.Inf(-1)
-		peak    = math.Inf(-1)
-		haveSum bool
+		frames                 []frame
+		lufs                   = math.Inf(-1)
+		peak                   = math.Inf(-1)
+		haveSum                bool
+		haveThreshold          bool
+		rangeLU, thresholdLUFS float64
 	)
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -109,6 +122,10 @@ func parse(r io.Reader) (Result, error) {
 		if haveSum {
 			if m := summaryI.FindStringSubmatch(line); m != nil {
 				lufs = number(m[1])
+			} else if m := summaryThreshold.FindStringSubmatch(line); m != nil && !haveThreshold {
+				thresholdLUFS, haveThreshold = number(m[1]), true
+			} else if m := summaryRange.FindStringSubmatch(line); m != nil {
+				rangeLU = number(m[1])
 			} else if m := summaryPeak.FindStringSubmatch(line); m != nil {
 				peak = number(m[1])
 			}
@@ -125,10 +142,10 @@ func parse(r io.Reader) (Result, error) {
 	if len(frames) == 0 || math.IsInf(lufs, 0) || lufs <= -70 {
 		return Result{}, ErrNoAudio
 	}
-	res := Result{LUFS: round1(lufs), PeakDBFS: peak, DurationMs: frames[len(frames)-1].ms}
 	if math.IsInf(peak, 0) {
-		res.PeakDBFS = lufs
+		return Result{}, errors.New("loudness: missing true peak")
 	}
+	res := Result{LUFS: round1(lufs), PeakDBFS: peak, RangeLU: rangeLU, ThresholdLUFS: thresholdLUFS, DurationMs: frames[len(frames)-1].ms}
 	res.StartMs, res.EndMs = 0, res.DurationMs
 	if i := firstFrame(frames, func(f frame) bool { return f.m > silenceLUFS }); i >= 0 {
 		// The momentary window is 400 ms wide; sound begins up to that much earlier.
@@ -137,7 +154,11 @@ func parse(r io.Reader) (Result, error) {
 	if i := lastFrame(frames, func(f frame) bool { return f.m > silenceLUFS }); i >= 0 {
 		res.EndMs = frames[i].ms
 	}
-	playing := func(f frame) bool { return f.m >= lufs-fadeLU }
+	res.EndMs = min(res.EndMs, res.DurationMs)
+	res.StartMs = min(res.StartMs, res.EndMs)
+	playing := func(f frame) bool {
+		return f.ms >= res.StartMs && f.ms <= res.EndMs && f.m > silenceLUFS && f.m >= lufs-fadeLU
+	}
 	res.FadeInEndMs, res.FadeOutStartMs = res.StartMs, res.EndMs
 	if i := firstFrame(frames, playing); i >= 0 {
 		res.FadeInEndMs = frames[i].ms
@@ -145,6 +166,7 @@ func parse(r io.Reader) (Result, error) {
 	if i := lastFrame(frames, playing); i >= 0 {
 		res.FadeOutStartMs = frames[i].ms
 	}
+	res.FadeOutStartMs = max(res.FadeOutStartMs, res.FadeInEndMs)
 	return res, nil
 }
 

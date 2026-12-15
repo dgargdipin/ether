@@ -1,10 +1,12 @@
 import {
   plugin,
+  decodeText,
   type Manifest,
   type HostFetchResponse,
   type PluginContext,
   type EtherHost,
 } from "../../typescript/src/index.ts";
+import { decodeBase64 } from "../../typescript/src/host.ts";
 import manifest from "./manifest.json" with { type: "json" };
 
 type Settings = { region: string };
@@ -136,7 +138,29 @@ function fetchGuideSlice(
   }
 }
 
-function streamURL(ctx: PluginContext<Settings>, id: string): string {
+function sessionExpiry(token: string): string {
+  // Give anonymous stitcher sessions a bounded lifetime even when the boot
+  // response uses an opaque token. A JWT may give us an earlier deadline.
+  let deadline = Date.now() + 30 * 60_000;
+  const payload = token.split(".")[1];
+  if (payload) {
+    try {
+      const base64 = payload.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
+      const { exp } = JSON.parse(decodeText(decodeBase64(padded)));
+      if (typeof exp === "number" && Number.isFinite(exp) && exp > 0)
+        deadline = Math.min(deadline, exp * 1000);
+    } catch {
+      // The token is only a playback credential. Its claims are hints for renewal.
+    }
+  }
+  return new Date(deadline).toISOString();
+}
+
+function openStream(
+  ctx: PluginContext<Settings>,
+  id: string,
+): { url: string; expiresAt: string } {
   const client = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(
     /[xy]/g,
     (c) => {
@@ -159,7 +183,10 @@ function streamURL(ctx: PluginContext<Settings>, id: string): string {
   const base = boot.servers?.stitcher || "";
   if (!boot.sessionToken || !/^https:\/\/[a-z0-9.-]+\.pluto\.tv$/i.test(base))
     throw new Error("Pluto TV session response is invalid");
-  return `${base}/v2/stitch/hls/channel/${encodeURIComponent(id)}/master.m3u8?jwt=${encodeURIComponent(boot.sessionToken)}&masterJWTPassthrough=true${boot.stitcherParams ? "&" + boot.stitcherParams : ""}`;
+  return {
+    url: `${base}/v2/stitch/hls/channel/${encodeURIComponent(id)}/master.m3u8?jwt=${encodeURIComponent(boot.sessionToken)}&masterJWTPassthrough=true${boot.stitcherParams ? "&" + boot.stitcherParams : ""}`,
+    expiresAt: sessionExpiry(boot.sessionToken),
+  };
 }
 
 export function createPlugin(host?: EtherHost) {
@@ -236,8 +263,10 @@ export function createPlugin(host?: EtherHost) {
       },
       stream(req, ctx) {
         const channel = getChannels(ctx).find((c) => c._id === req.id);
-        const url = channel ? streamURL(ctx, channel._id) : undefined;
-        return { streams: url ? [{ name: channel!.name, url }] : [] };
+        if (!channel) return { streams: [] };
+        return {
+          streams: [{ name: channel.name, ...openStream(ctx, channel._id) }],
+        };
       },
       test(ctx) {
         return { ok: getChannels(ctx).length > 0 };

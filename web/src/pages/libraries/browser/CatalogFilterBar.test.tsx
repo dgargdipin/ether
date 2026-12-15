@@ -1,10 +1,10 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter, useNavigate, useSearchParams, type NavigateOptions } from "react-router-dom";
 import { describe, it, expect, vi } from "vitest";
 import { CatalogFilterBar } from "./CatalogFilterBar";
 import { readQuery } from "./catalogQuery";
 describe("catalogue filter URL transactions", () => {
-  it("retains a just-applied chip when group matching changes before the router commits", () => {
+  it("retains a just-applied chip when group matching changes before the router commits", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(
@@ -33,9 +33,11 @@ describe("catalogue filter URL transactions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     fireEvent.click(screen.getByRole("button", { name: "Genre" }));
     fireEvent.change(screen.getByLabelText("Value"), { target: { value: "Comedy" } });
-    fireEvent.change(screen.getByLabelText("Group"), { target: { value: "1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Group" }));
+    fireEvent.click(await screen.findByRole("option", { name: "1" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
-    fireEvent.change(screen.getByLabelText("Match within groups"), { target: { value: "or" } });
+    fireEvent.click(screen.getByRole("button", { name: "Match within groups" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Any in each group" }));
     const final = changes.at(-1)!;
     expect(readQuery(final.get("filters"))).toMatchObject({
       groupMode: "or",
@@ -53,13 +55,15 @@ describe("AI search action", () => {
     const search = vi.fn();
     const change = vi.fn();
     render(
-      <CatalogFilterBar
-        params={new URLSearchParams({ q: "cute whimsical rainy girls night in" })}
-        viewers={[]}
-        onChange={change}
-        aiEnabled
-        onAISearch={search}
-      />,
+      <MemoryRouter>
+        <CatalogFilterBar
+          params={new URLSearchParams({ q: "cute whimsical rainy girls night in" })}
+          viewers={[]}
+          onChange={change}
+          aiEnabled
+          onAISearch={search}
+        />
+      </MemoryRouter>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Search with AI" }));
     expect(search).toHaveBeenCalledWith("cute whimsical rainy girls night in");
@@ -68,12 +72,60 @@ describe("AI search action", () => {
   });
   it("does not offer AI without a configured model", () => {
     render(
-      <CatalogFilterBar
-        params={new URLSearchParams({ q: "Seven" })}
-        viewers={[]}
-        onChange={() => {}}
-      />,
+      <MemoryRouter>
+        <CatalogFilterBar
+          params={new URLSearchParams({ q: "Seven" })}
+          viewers={[]}
+          onChange={() => {}}
+        />
+      </MemoryRouter>,
     );
     expect(screen.queryByRole("button", { name: "Search with AI" })).not.toBeInTheDocument();
   });
+});
+
+it("keeps newer typed text through a delayed URL commit and restores browser history", () => {
+  const writes: { params: URLSearchParams; options?: NavigateOptions }[] = [];
+  let commit!: (index: number) => void;
+  let go!: (delta: number) => void;
+  function Toolbar() {
+    const [params, setParams] = useSearchParams();
+    const navigate = useNavigate();
+    commit = (index) => {
+      const write = writes[index]!;
+      setParams(write.params, write.options);
+    };
+    go = (delta) => navigate(delta);
+    return (
+      <CatalogFilterBar
+        params={params}
+        viewers={[]}
+        onChange={(params, options) => writes.push({ params, options })}
+      />
+    );
+  }
+  render(
+    <MemoryRouter initialEntries={["/library?q=previous", "/library?page=2&sort=title"]}>
+      <Toolbar />
+    </MemoryRouter>,
+  );
+  const input = screen.getByRole("textbox", { name: "Find a title" });
+  fireEvent.change(input, { target: { value: "h" } });
+  fireEvent.change(input, { target: { value: "ha" } });
+  act(() => commit(0));
+  expect(input).toHaveValue("ha");
+  fireEvent.change(input, { target: { value: "harbor" } });
+  expect(writes[2]!.params.toString()).toBe("sort=title&q=harbor");
+  act(() => commit(2));
+  expect(input).toHaveValue("harbor");
+  fireEvent.change(input, { target: { value: "harbors" } });
+  act(() => go(-1));
+  expect(input).toHaveValue("previous");
+  act(() => go(1));
+  expect(input).toHaveValue("harbor");
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(input).toHaveValue("");
+  expect(writes[4]!.params.has("q")).toBe(false);
+  act(() => commit(4));
+  expect(input).toHaveValue("");
 });

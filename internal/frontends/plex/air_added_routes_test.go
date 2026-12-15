@@ -201,6 +201,28 @@ func TestSectionAllLeavesAndSeasonRoutesForTracearr(t *testing.T) {
 		t.Fatalf("episode page 2: %+v", page2)
 	}
 
+	for _, tc := range []struct {
+		route string
+		sort  string
+		keys  []core.RatingKey
+	}{
+		{"all", "show.id:desc", []core.RatingKey{showB, showA}},
+		{"all", "id:desc,unknownSort", []core.RatingKey{showA, showB}},
+		{"allLeaves", "id", []core.RatingKey{eA1, eA2, eB1}},
+		{"allLeaves", "ratingKey:desc", []core.RatingKey{eB1, eA2, eA1}},
+		{"allLeaves", "unknownSort", []core.RatingKey{eA1, eA2, eB1}},
+	} {
+		t.Run(tc.route+"/"+tc.sort, func(t *testing.T) {
+			for offset, key := range tc.keys {
+				path := fmt.Sprintf("/library/sections/2/%s?sort=%s&X-Plex-Container-Start=%d&X-Plex-Container-Size=1", tc.route, tc.sort, offset)
+				mc := decode(t, f.get(t, path, jsonAccept...))
+				if mc.TotalSize == nil || *mc.TotalSize != len(tc.keys) || len(mc.Metadata) != 1 || mc.Metadata[0].RatingKey != key.String() {
+					t.Fatalf("page %d: want key %s and total %d, got %+v", offset, key, len(tc.keys), mc)
+				}
+			}
+		})
+	}
+
 	// 3. TV section /all?type=3 returns all 2 aired seasons with accurate leafCount and parent metadata.
 	seasonsMC := decode(t, f.request(t, http.MethodGet, "/library/sections/2/all?type=3&includeGuids=1", map[string]string{
 		"Accept":                 "application/json",

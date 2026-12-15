@@ -28,7 +28,7 @@ func (p *warmRecordingPlayback) DiscardWarm(_ *core.User, c core.ClientCaps, _ c
 }
 
 // A detail warm-up must be keyed and profiled exactly like the Prepare that
-// later takes it, and only with caps the device declared for playback.
+// later takes it when the device has already declared its playback caps.
 func TestDetailWarmUsesDeclaredPlayCaps(t *testing.T) {
 	ctx := context.Background()
 	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
@@ -46,8 +46,14 @@ func TestDetailWarmUsesDeclaredPlayCaps(t *testing.T) {
 	generic := core.ClientCaps{Product: "App", ClientID: "tv"}
 	detail := frontend.PlanRequest{Viewer: viewer, Device: dev, Protocol: "jellyfin", Item: core.MovieKey(2), Caps: generic}
 	if b.WarmDetail(ctx, detail) || len(pb.warmed) != 0 {
-		t.Fatal("warmed a device that never declared playback caps")
+		t.Fatal("ordinary detail warmed without declared playback caps")
 	}
+	tracks := detail
+	tracks.Intent.ReadTracks = true
+	if !b.WarmDetail(ctx, tracks) || len(pb.warmed) != 1 || pb.warmed[0].Product != generic.Product {
+		t.Fatal("explicit media sources did not warm with inferred playback caps")
+	}
+	pb.warmed = nil
 	declared := core.ClientCaps{Product: "App", ClientID: "tv", VideoCodecs: []string{"hevc", "h264"}, MaxHeight: 2160, HDR10: true, MaxBitrateKbps: 80000}
 	if _, err := b.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: dev, Protocol: "jellyfin", Item: core.MovieKey(1), Caps: declared, Intent: frontend.PlayIntent{DeclaredCaps: true, Options: core.DecideOptions{DirectPlay: true}}}); err != nil {
 		t.Fatal(err)

@@ -365,7 +365,11 @@ func (r *Recorder) safeRawQuery(raw string) string {
 		}
 		k, v, _ := strings.Cut(pair, "=")
 		name, _ := url.QueryUnescape(k)
-		value, _ := url.QueryUnescape(v)
+		decoded, err := url.QueryUnescape(v)
+		if err != nil {
+			decoded = v
+		}
+		value := decoded
 		switch {
 		case sensitiveKey(name):
 			value = "${access_token}"
@@ -380,7 +384,7 @@ func (r *Recorder) safeRawQuery(raw string) string {
 		default:
 			value = string(conform.Redact([]byte(value)))
 		}
-		enc := url.QueryEscape(name) + "=" + preserveQueryValue(v, value)
+		enc := url.QueryEscape(name) + "=" + preserveQueryValue(v, decoded, value)
 		parts = append(parts, enc)
 	}
 	return strings.Join(parts, "&")
@@ -413,7 +417,7 @@ func plexLibraryPath(v string) string {
 	return string(conform.Redact([]byte(v)))
 }
 
-func preserveQueryValue(original, redacted string) string {
+func preserveQueryValue(original, decoded, redacted string) string {
 	if strings.Contains(redacted, "{{") || strings.Contains(redacted, "${") {
 		enc := url.QueryEscape(redacted)
 		enc = strings.ReplaceAll(enc, "%24", "$")
@@ -421,7 +425,7 @@ func preserveQueryValue(original, redacted string) string {
 		enc = strings.ReplaceAll(enc, "%7D", "}")
 		return enc
 	}
-	if original == "" {
+	if decoded != redacted {
 		return url.QueryEscape(redacted)
 	}
 	return original
@@ -521,10 +525,7 @@ func (r *Recorder) sanitize(body []byte, secrets []string, path string) []byte {
 	res = conform.RedactSecrets(res, secrets...)
 	// Preserve JSON shape while removing opaque server/item identifiers. Tokens
 	// in URLs and headers are handled before values are transformed.
-	var v any
-	dec := json.NewDecoder(bytes.NewReader(res.Body))
-	dec.UseNumber()
-	if dec.Decode(&v) == nil {
+	if v, err := conform.DecodeJSON(res.Body); err == nil {
 		r.mu.Lock()
 		var walk func(any) any
 		walk = func(v any) any {

@@ -684,8 +684,8 @@ func TestStatManyFallsBackToSequentialOnMidPipelineDrop(t *testing.T) {
 	}
 }
 
-func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
-	// 1. Verify StatMany scales beyond 4 workers and pipelines up to 64-deep.
+func TestPrefetchStatManyCapsFanoutAndToleratesStalls(t *testing.T) {
+	// 1. Verify prefetch StatMany fans out to the per-call cap and pipelines 16-deep.
 	s := nntptest.Start(t, nntptest.Options{MaxConns: 12})
 	const totalIDs = 512
 	ids := make([]string, totalIDs)
@@ -695,15 +695,16 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 		addSeg(t, s, id, []byte("ok"))
 	}
 	f := newFetcher(t, []config.UsenetProvider{s.Provider("primary", 10)}, Options{CommandTimeout: 2 * time.Second, PrefetchFraction: 0.8})
-	// Hold the first STAT from each 64-article batch until all eight
+	// Hold the first STAT from each worker's batch until all
 	// workers have acquired a connection. Fast replies can otherwise let
-	// the workers reuse idle sockets and hide the actual fan-out.
+	// the workers reuse idle sockets and hide the actual fan-out. Workers
+	// pull 16-id batches from one shared queue in order.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	const workers = 8
+	const workers = prefetchStatFanout
 	first := make(map[string]bool, workers)
-	for _, id := range ids[:workers] {
-		first[id] = true
+	for k := range workers {
+		first[ids[k*prefetchStatPipelineLimit]] = true
 	}
 	var seen sync.Map
 	var arrived atomic.Int32
@@ -734,7 +735,8 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 		t.Fatalf("peak concurrent STAT connections = %d, want %d", active, workers)
 	}
 
-	// 2. Verify graceful step-down: 64 -> 16 -> 1 on repeated mid-batch stalls.
+	// 2. Verify graceful step-down: one stall is tolerated, two within the
+	// window step 64 -> 16.
 	s2 := nntptest.Start(t, nntptest.Options{})
 	const stepIDsCount = 80
 	stepIDs := make([]string, stepIDsCount)
@@ -743,15 +745,12 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 		stepIDs[i] = id
 		addSeg(t, s2, id, []byte("ok"))
 	}
-	// Drop once on the 20th article (mid-64 batch -> steps down 64 -> 16),
-	// then drop once on the 30th article (mid-16 batch -> steps down 16 -> 1),
-	// then answer sequential STATs cleanly.
-	var drop64, drop16 atomic.Bool
+	// Drop twice in a 16-deep batch and its retry. Already received
+	// replies are carried forward.
+	var firstDrop, secondDrop atomic.Bool
 	s2.SetFault(func(cmd, arg string) nntptest.Fault {
-		if cmd == "STAT" && arg == "step-019@x" && drop64.CompareAndSwap(false, true) {
-			return nntptest.Fault{Drop: true}
-		}
-		if cmd == "STAT" && arg == "step-025@x" && drop16.CompareAndSwap(false, true) {
+		if cmd == "STAT" && (arg == "step-010@x" && firstDrop.CompareAndSwap(false, true) ||
+			arg == "step-012@x" && secondDrop.CompareAndSwap(false, true)) {
 			return nntptest.Fault{Drop: true}
 		}
 		return nntptest.Fault{}
@@ -761,7 +760,7 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 		FailThreshold:  1,
 		Retries:        0,
 	})
-	got2, err := f2.StatMany(context.Background(), stepIDs)
+	got2, err := f2.StatMany(bgCtx, stepIDs)
 	if err != nil {
 		t.Fatalf("StatMany step-down: %v", err)
 	}
@@ -770,8 +769,8 @@ func TestStatManyScalesWorkersAndStepsDown64To16To1(t *testing.T) {
 			t.Fatalf("missing %s after step-down", id)
 		}
 	}
-	if limit := f2.pools[0].statPipeLimit.Load(); limit != 1 {
-		t.Fatalf("statPipeLimit = %d, want 1 after 64->16->1 step-down", limit)
+	if limit := f2.pools[0].statLimiter.limit(); limit != 16 {
+		t.Fatalf("statPipeLimit = %d, want 16 after two stalls", limit)
 	}
 	if st := f2.Stats()[0]; st.State != StateOK {
 		t.Fatalf("step-down should not trip breaker; state=%s lastErr=%q", st.State, st.LastError)
@@ -1222,48 +1221,52 @@ func TestStatManyKeysByCallerID(t *testing.T) {
 func TestPrimaryIdleFloorSurvivesTimeoutWithoutRedial(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{})
 	addSeg(t, s, "floor@x", []byte("warm"))
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("primary", 4)}, Options{MinIdle: 2, IdleTimeout: time.Hour, KeepAlive: time.Second})
-	if err := f.Warm(context.Background(), 4); err != nil {
+	// Drive the pool directly so only this test runs a sweep. The fetcher's
+	// janitor can otherwise borrow a floor connection for DATE while the
+	// test counts idle sockets.
+	opts := Options{MinIdle: 2, IdleTimeout: time.Hour, KeepAlive: time.Second}
+	opts.withDefaults()
+	p := newPool("primary", s.Provider("primary", 4), &opts, quiet, opts.MinIdle, nil)
+	t.Cleanup(p.close)
+	ctx := context.Background()
+	if err := p.warm(ctx, 4); err != nil {
 		t.Fatal(err)
 	}
-	pool := f.pools[0]
-	agedUsed := time.Now().Add(-2 * time.Second)
-	agedIdle := time.Now().Add(-2 * time.Hour)
-	pool.mu.Lock()
-	if len(pool.idle) < 2 {
-		pool.mu.Unlock()
-		t.Fatalf("idle=%d", len(pool.idle))
+	if got := len(p.idle); got != 4 {
+		t.Fatalf("idle before sweep = %d, want 4", got)
 	}
-	for _, c := range pool.idle {
-		c.used = agedUsed
-		c.idleSince = agedIdle
+	expired := time.Unix(1, 0)
+	for _, c := range p.idle {
+		c.used = expired
+		c.idleSince = expired
 	}
-	pool.mu.Unlock()
-	pool.sweep()
-	st := statsFor(f, "primary")
-	if st.LiveConnections != 2 {
+	dates := s.Stats().Commands["DATE"]
+	dials := p.stats().Dials
+
+	p.sweep()
+
+	if st := p.stats(); st.LiveConnections != 2 {
 		t.Fatalf("warm floor: %+v", st)
 	}
-	pool.mu.Lock()
-	if len(pool.idle) != 2 {
-		pool.mu.Unlock()
-		t.Fatalf("idle floor=%d", len(pool.idle))
-	}
-	for _, c := range pool.idle {
-		if !c.used.After(agedUsed) {
-			t.Errorf("floor connection not kept alive: used %v aged %v", c.used, agedUsed)
+	p.mu.Lock()
+	idle := len(p.idle)
+	for _, c := range p.idle {
+		if c.used.Equal(expired) {
+			t.Error("floor connection was not kept alive")
 		}
 	}
-	pool.mu.Unlock()
-	if s.Stats().Commands["DATE"] < 2 {
-		t.Fatalf("warm connections were not pinged: %+v", s.Stats().Commands)
+	p.mu.Unlock()
+	if idle != 2 {
+		t.Fatalf("idle floor = %d, want 2", idle)
 	}
-	dials := st.Dials
-	if _, err := f.Body(context.Background(), "floor@x", nil, core.PriorityLive); err != nil {
+	if got := s.Stats().Commands["DATE"] - dates; got != 2 {
+		t.Fatalf("DATE commands during sweep = %d, want 2", got)
+	}
+	if _, err := p.meteredBody(ctx, "floor@x", nil, core.PriorityLive); err != nil {
 		t.Fatal(err)
 	}
-	if statsFor(f, "primary").Dials != dials {
-		t.Fatal("request redialled the warm floor")
+	if p.stats().Dials != dials {
+		t.Fatal("sweep or request redialled the warm floor")
 	}
 }
 
@@ -1319,26 +1322,55 @@ func TestWarmWithShrunkSemaphoreDoesNotDeadlock(t *testing.T) {
 }
 
 func TestStatStreamLiveUsesFourWayFanout(t *testing.T) {
-	// With 22 articles and 15ms latency per STAT reply, a 1-connection serial
-	// pipeline takes ~330ms, while 4-way fan-out finishes in ~90-120ms.
-	s := nntptest.Start(t, nntptest.Options{Latency: 15 * time.Millisecond})
+	const fanout = 4
+	s := nntptest.Start(t, nntptest.Options{})
 	ids := make([]string, 22)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("live-%02d@x", i)
 		addSeg(t, s, ids[i], []byte("x"))
 	}
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 4)}, Options{MinIdle: -1})
-	if err := f.Warm(context.Background(), 4); err != nil {
-		t.Fatal(err)
+	// Four STAT workers leave one connection free for BODY.
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", fanout+1)}, Options{MinIdle: -1})
+	ready, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	var arrived atomic.Int32
+	s.SetFault(func(cmd, _ string) nntptest.Fault {
+		if cmd == "STAT" {
+			if arrived.Add(1) == fanout {
+				close(ready)
+			}
+			<-release
+		}
+		return nntptest.Fault{}
+	})
+	type result struct {
+		found map[string]bool
+		err   error
 	}
-	start := time.Now()
-	got, err := f.StatMany(context.Background(), ids)
-	elapsed := time.Since(start)
-	if err != nil || len(got) != len(ids) {
-		t.Fatalf("StatMany = (%d, %v), want %d", len(got), err, len(ids))
+	done := make(chan result, 1)
+	go func() {
+		found, err := f.StatMany(t.Context(), ids)
+		done <- result{found, err}
+	}()
+	select {
+	case <-ready:
+	case got := <-done:
+		t.Fatalf("StatMany returned before %d STATs were in flight: %v", fanout, got.err)
 	}
-	if elapsed > 240*time.Millisecond {
-		t.Fatalf("live 22-article StatMany took %s (expected 4-way fan-out < 240ms)", elapsed)
+	if got := f.pools[0].sem.stats().InUse; got != fanout {
+		t.Fatalf("STAT connections in use = %d, want %d", got, fanout)
+	}
+	unblock()
+	got := <-done
+	if got.err != nil || len(got.found) != len(ids) {
+		t.Fatalf("StatMany = (%d, %v), want %d", len(got.found), got.err, len(ids))
+	}
+	for _, id := range ids {
+		if !got.found[id] {
+			t.Errorf("STAT missed %s", id)
+		}
 	}
 }
 
@@ -1356,17 +1388,17 @@ func TestStatManyProtocolErrorDoesNotDemotePipeline(t *testing.T) {
 	})
 	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 2)}, Options{MinIdle: -1, Retries: -1})
 	p := f.pools[0]
-	before := p.statPipeLimit.Load()
+	before := p.statLimiter.limit()
 	_, err := p.statMany(context.Background(), ids)
 	if err == nil {
 		t.Fatal("expected 502 error")
 	}
-	if after := p.statPipeLimit.Load(); after != before {
+	if after := p.statLimiter.limit(); after != before {
 		t.Fatalf("protocol 502 error demoted statPipeLimit from %d to %d", before, after)
 	}
 }
 
-func TestStatManySequentialFallbackYieldsBetweenBatches(t *testing.T) {
+func TestSequentialPrefetchYieldsToBodyOnOneConnection(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{})
 	ids := make([]string, 24)
 	for i := range ids {
@@ -1377,7 +1409,7 @@ func TestStatManySequentialFallbackYieldsBetweenBatches(t *testing.T) {
 	addSeg(t, s, "live@x", []byte("x"))
 	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{MinIdle: -1})
 	p := f.pools[0]
-	p.statPipeLimit.Store(1)
+	p.statLimiter.learned = 1
 
 	firstBackground := make(chan struct{})
 	liveQueued := make(chan struct{})
@@ -1387,13 +1419,12 @@ func TestStatManySequentialFallbackYieldsBetweenBatches(t *testing.T) {
 		queueOnce.Do(func() { close(liveQueued) })
 	}
 	s.SetFault(func(cmd, arg string) nntptest.Fault {
-		if cmd == "STAT" {
-			if arg == "live@x" {
-				liveAfter.Store(bgCommands.Load())
-			} else if bgCommands.Add(1) == 1 {
-				close(firstBackground)
-				<-liveQueued
-			}
+		if cmd == "BODY" && arg == "live@x" {
+			liveAfter.Store(bgCommands.Load())
+		}
+		if cmd == "STAT" && bgCommands.Add(1) == 1 {
+			close(firstBackground)
+			<-liveQueued
 		}
 		return nntptest.Fault{}
 	})
@@ -1405,12 +1436,12 @@ func TestStatManySequentialFallbackYieldsBetweenBatches(t *testing.T) {
 		bgDone <- err
 	}()
 	<-firstBackground
-	ok, err := f.Stat(context.Background(), "live@x")
-	if err != nil || !ok {
-		t.Fatalf("live Stat = (%v, %v)", ok, err)
+	body, err := f.Body(t.Context(), "live@x", nil, core.PriorityLive)
+	if err != nil || string(body) != "x" {
+		t.Fatalf("live BODY = (%q, %v)", body, err)
 	}
 	if got := liveAfter.Load(); got != statSequentialBatchSize {
-		t.Fatalf("live STAT serviced after %d background commands, want %d", got, statSequentialBatchSize)
+		t.Fatalf("live BODY serviced after %d background commands, want %d", got, statSequentialBatchSize)
 	}
 	if err := <-bgDone; err != nil {
 		t.Fatalf("background StatMany: %v", err)
@@ -1440,7 +1471,7 @@ func TestStatManyRetriesDropBeforeFirstReplySequentially(t *testing.T) {
 	if got := p.statBatches.Load(); got != 2 {
 		t.Fatalf("STAT batches = %d, want one failed pipeline and one sequential batch", got)
 	}
-	if got := p.statPipeLimit.Load(); got != defaultStatPipelineLimit {
+	if got := p.statLimiter.limit(); got != defaultStatPipelineLimit {
 		t.Fatalf("single drop changed the provider's pipeline limit to %d", got)
 	}
 }

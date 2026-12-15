@@ -1,7 +1,7 @@
 import { ConfirmRoot } from "@braedonsaunders/appkit-ui";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invalidateRegistry } from "../lib/extend";
 import { createFakeServer } from "../mock/server";
 import { SetupWizard } from "../pages/libraries/SetupWizard";
@@ -80,7 +80,7 @@ describe("Server › Plugins (WS10a)", () => {
     });
   });
 
-  it("renders the Installed empty state explaining plugins in one sentence and offering the marketplace and Studio", async () => {
+  it("offers the marketplace and Studio when no plugins are installed", async () => {
     customIntercept = (url, init) => {
       if (url.pathname === "/ether/api/plugins" && (!init?.method || init.method === "GET")) {
         return new Response(JSON.stringify({ plugins: [] }), {
@@ -94,12 +94,6 @@ describe("Server › Plugins (WS10a)", () => {
     renderPlugins("/plugins");
 
     expect(await screen.findByText("No plugins installed")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "Plugins add sources, channels, subtitle providers and custom pages to Ether.",
-      ),
-    ).toBeTruthy();
-
     expect(screen.getByRole("button", { name: "Open the marketplace" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Add" })).toBeTruthy();
     expect(screen.getByRole("link", { name: /Build a plugin/i })).toBeTruthy();
@@ -383,11 +377,11 @@ describe("Server › Plugins (WS10a)", () => {
     renderPlugins("/plugins/marketplace");
 
     expect(await screen.findByText("SubDL Subtitles")).toBeTruthy();
-    expect(screen.getByText("Local folders")).toBeTruthy();
+    expect(screen.getByText("Home Assistant")).toBeTruthy();
     expect(screen.getByText("Pluto TV")).toBeTruthy();
 
     // Every catalogue entry has a Reviewed badge, and Pluto TV shows Installed + Update available.
-    expect(screen.getAllByText("Reviewed").length).toBeGreaterThanOrEqual(4);
+    expect(screen.getAllByText("Reviewed").length).toBeGreaterThanOrEqual(3);
     expect(screen.getByText("Update available")).toBeTruthy();
 
     // Submit link and Refresh action live in the section header.
@@ -399,13 +393,8 @@ describe("Server › Plugins (WS10a)", () => {
     await waitFor(() => expect(refreshed).toBe(true));
 
     // Real kind filters (no fake webhook/folder/composite filters).
-    const kindGroup = screen.getByRole("group", { name: "Filter by kind" });
-    expect(
-      within(kindGroup)
-        .getAllByRole("button")
-        .map((b) => b.textContent),
-    ).toEqual([
-      "All kinds",
+    fireEvent.click(screen.getByRole("button", { name: "Kind" }));
+    expect((await screen.findAllByRole("menuitemcheckbox")).map((b) => b.textContent)).toEqual([
       "Source",
       "Integration",
       "Notification",
@@ -413,12 +402,13 @@ describe("Server › Plugins (WS10a)", () => {
       "Extension",
       "Content",
     ]);
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
     // Search filter
     const searchInput = screen.getByLabelText("Search catalogue");
     fireEvent.change(searchInput, { target: { value: "SubDL" } });
     expect(screen.getByText("SubDL Subtitles")).toBeTruthy();
-    expect(screen.queryByText("Local folders")).toBeNull();
+    expect(screen.queryByText("Home Assistant")).toBeNull();
 
     // Open SubDL Subtitles card drawer and install via {kind:"catalogue", id}
     fireEvent.click(screen.getByText("SubDL Subtitles"));
@@ -554,14 +544,22 @@ describe("Server › Plugins (WS10a)", () => {
   });
 
   it("replaces card Open in Studio with Configure, keeps Open in Studio in ⋯, moves Limits behind More options, and avoids sliced initials on missing icons", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const failedIcon = "https://broken.example.invalid/404.png";
+    let requestedIcon = false;
     customIntercept = async (url, init) => {
+      if (
+        url.pathname === "/ether/api/image/remote" &&
+        JSON.parse(String(init?.body)).url === failedIcon
+      ) {
+        requestedIcon = true;
+        return new Response(null, { status: 404 });
+      }
       if (url.pathname === "/ether/api/plugins" && (!init?.method || init.method === "GET")) {
         const res = await fakeServer.fetch(url.toString(), init);
         const data = (await res.json()) as { plugins: Record<string, unknown>[] };
         data.plugins = data.plugins.map((p) =>
-          p.id === "community.plutotv.ether"
-            ? { ...p, icon: "https://broken.example.invalid/404.png" }
-            : p,
+          p.id === "community.plutotv.ether" ? { ...p, icon: failedIcon } : p,
         );
         return Response.json(data);
       }
@@ -578,9 +576,8 @@ describe("Server › Plugins (WS10a)", () => {
     const dubConfigure = within(dubCard).getByRole("button", { name: "Configure" });
 
     // A 404 icon falls back to the centred glyph without two-letter initials ("PT"), and cards without icons show no initials ("DL").
-    const brokenImg = plutoCard.querySelector("img");
-    expect(brokenImg).not.toBeNull();
-    fireEvent.error(brokenImg!);
+    await waitFor(() => expect(requestedIcon).toBe(true));
+    expect(plutoCard.querySelector("img")).toBeNull();
     expect(within(plutoCard).queryByText("PT")).toBeNull();
     expect(within(dubCard).queryByText("DL")).toBeNull();
 
@@ -605,28 +602,46 @@ describe("Server › Plugins (WS10a)", () => {
     cleanup();
     customIntercept = null;
     renderPlugins("/plugins/marketplace");
-    expect(await screen.findByText("Local folders")).toBeTruthy();
-    expect(screen.queryByText("LF")).toBeNull();
+    expect(await screen.findByText("Home Assistant")).toBeTruthy();
+    expect(screen.queryByText("HA")).toBeNull();
   });
 
   it("preserves passing setup step details per step in SetupWizard", async () => {
     let stepStatus: "pending" | "ok" = "pending";
     let stepDetail = "";
+    const saved = vi.fn();
     customIntercept = (url, init) => {
       if (url.pathname === "/ether/api/plugins-setup/community.archive.ether") {
         return new Response(
           JSON.stringify({
             pluginId: "community.archive.ether",
             pluginName: "Archive",
-            schema: { fields: [{ key: "email", label: "Email" }] },
-            settings: {},
+            schema: {
+              fields: [
+                {
+                  key: "token",
+                  kind: "secret",
+                  label: "Access key",
+                  description: "Your library key",
+                },
+                { key: "refresh", kind: "bool", label: "Refresh automatically" },
+                {
+                  key: "formats",
+                  kind: "multiSelect",
+                  label: "Book formats",
+                  options: [{ value: "ebook", label: "E-books" }],
+                },
+                { key: "region", kind: "select", search: true, label: "Region" },
+              ],
+            },
+            settings: { refresh: true, formats: ["ebook"] },
             blockers: stepStatus === "ok" ? [] : ["account"],
             steps: [
               {
                 key: "account",
                 label: "Account",
                 required: true,
-                fields: ["email"],
+                fields: ["token", "refresh", "formats", "region"],
                 test: "/ether/v1/setup/account/test",
                 status: stepStatus,
                 detail: stepDetail,
@@ -644,10 +659,11 @@ describe("Server › Plugins (WS10a)", () => {
         );
       }
       if (
-        url.pathname === "/ether/api/plugins/community.archive.ether/settings" &&
+        url.pathname === "/ether/api/plugins-setup/community.archive.ether/settings" &&
         init?.method === "PUT"
       ) {
-        return new Response(JSON.stringify({ settings: {} }), {
+        saved(url.searchParams.get("step"), JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ fieldErrors: null }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -672,9 +688,31 @@ describe("Server › Plugins (WS10a)", () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: "Save and test" }));
-    // Advances to step 2 without leaking step 1's detail onto step 2.
-    expect(await screen.findByRole("heading", { name: "Catalogue" })).toBeTruthy();
+    const token = await screen.findByLabelText("Access key");
+    expect(token).toHaveAttribute("type", "password");
+    expect(screen.getByText("Your library key")).toBeVisible();
+    expect(screen.getByRole("switch", { name: "Refresh automatically" })).toBeChecked();
+    expect(
+      within(screen.getByRole("button", { name: "Book formats" })).getByText("E-books"),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: /^Search$/ })).toBeDisabled();
+
+    fireEvent.change(token, { target: { value: "fake-test-key" } });
+    fireEvent.click(screen.getByRole("switch", { name: "Refresh automatically" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save and test" }));
+    expect(saved).toHaveBeenCalledWith("account", {
+      token: "fake-test-key",
+      refresh: false,
+      formats: ["ebook"],
+    });
+    expect(await screen.findByText("Anonymous access works and is rate-limited.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByRole("region", { name: "Catalogue" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Catalogue" })).toHaveAttribute(
+      "aria-current",
+      "step",
+    );
+    expect(screen.getAllByText("Catalogue")).toHaveLength(1);
     expect(screen.queryByText("Anonymous access works and is rate-limited.")).toBeNull();
 
     // Selecting step 1 shows its passing test detail.

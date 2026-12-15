@@ -39,6 +39,7 @@ type Message struct {
 // Client talks to the owner's chosen provider (config.LLMProviders).
 type Client struct {
 	cfg        config.LLM
+	health     *HealthTracker
 	http       *http.Client
 	retryDelay func(int) time.Duration
 	log        *slog.Logger
@@ -48,6 +49,7 @@ type Client struct {
 // ClientOptions build a Client from a config snapshot.
 type ClientOptions struct {
 	Config     config.LLM
+	Health     *HealthTracker
 	HTTPClient *http.Client
 	Logger     *slog.Logger
 }
@@ -64,7 +66,7 @@ func NewClient(opts ClientOptions) *Client {
 	if !cfg.BuiltIn {
 		cfg = cfg.Effective()
 	}
-	return &Client{cfg: cfg, http: opts.HTTPClient, log: opts.Logger, retryDelay: completionRetryDelay}
+	return &Client{cfg: cfg, health: opts.Health, http: opts.HTTPClient, log: opts.Logger, retryDelay: completionRetryDelay}
 }
 
 // UpdateConfig swaps the LLM settings.
@@ -95,6 +97,12 @@ type chatRequest struct {
 	Messages            []Message      `json:"messages"`
 	Temperature         *float64       `json:"temperature,omitempty"`
 	ResponseFormat      map[string]any `json:"response_format,omitempty"`
+	ReasoningEffort     string         `json:"reasoning_effort,omitempty"`
+	Reasoning           *chatReasoning `json:"reasoning,omitempty"`
+}
+
+type chatReasoning struct {
+	Effort string `json:"effort"`
 }
 
 type chatResponse struct {
@@ -152,6 +160,7 @@ func (c *Client) chat(ctx context.Context, msgs []Message, jsonMode bool) (strin
 	if base == "" || cfg.Model == "" {
 		return "", fmt.Errorf("llm endpoint and model are required")
 	}
+	generation := c.health.begin(cfg)
 	var content string
 	var err error
 	switch p.API {
@@ -162,6 +171,7 @@ func (c *Client) chat(ctx context.Context, msgs []Message, jsonMode bool) (strin
 	default:
 		content, err = c.openAIChat(ctx, base, cfg, msgs, jsonMode)
 	}
+	c.health.finish(generation, err)
 	return StripReasoning(content), err
 }
 
@@ -183,41 +193,47 @@ func (c *Client) Complete(ctx context.Context, opts CompleteOptions) (string, er
 	if budget <= 0 {
 		budget = defaultChatMaxTokens
 	}
+	generation := c.health.begin(cfg)
 	var content string
 	var err error
 	switch p.API {
 	case config.LLMAPIAnthropic:
 		content, err = c.anthropicChatBudget(ctx, base, cfg, opts.Messages, budget)
 	case config.LLMAPIGoogle:
-		content, err = c.openAIComplete(ctx, base+"/openai", cfg, opts.Messages, opts.JSONMode, budget, opts.Temperature)
+		content, err = c.openAIComplete(ctx, base+"/openai", cfg, opts.Messages, opts.JSONMode, budget, opts.Temperature, "")
 	default:
-		content, err = c.openAIComplete(ctx, base, cfg, opts.Messages, opts.JSONMode, budget, opts.Temperature)
+		content, err = c.openAIComplete(ctx, base, cfg, opts.Messages, opts.JSONMode, budget, opts.Temperature, "")
 	}
+	c.health.finish(generation, err)
 	if errors.Is(err, errTruncated) {
 		err = nil
 	}
 	return StripReasoning(content), err
 }
 
-func (c *Client) openAIComplete(ctx context.Context, base string, cfg config.LLM, msgs []Message, jsonMode bool, budget int, temp *float64) (string, error) {
+func (c *Client) openAIComplete(ctx context.Context, base string, cfg config.LLM, msgs []Message, jsonMode bool, budget int, temp *float64, effort string) (string, error) {
 	// Guide batches have an explicit cost ceiling of one HTTP request.
 	if _, bounded := ctx.Value(chatBudgetKey{}).(int); bounded {
 		p, _ := cfg.Endpoint()
-		content, _, err := c.chatOnceBudget(ctx, base, cfg, msgs, jsonMode && p.ID == "openai", budget, nil, nil)
+		content, _, err := c.chatOnceBudget(ctx, base, cfg, msgs, jsonMode && p.ID == "openai", budget, nil, "", nil)
 		return content, err
 	}
 	retries := 0
 	useTemp := temp
 	for {
-		content, status, err := c.chatOnceBudget(ctx, base, cfg, msgs, jsonMode, budget, useTemp, &retries)
+		content, status, err := c.chatOnceBudget(ctx, base, cfg, msgs, jsonMode, budget, useTemp, effort, &retries)
 		if err == nil || ctx.Err() != nil || (status != http.StatusBadRequest && status != http.StatusUnprocessableEntity) {
 			return content, err
 		}
 		switch {
+		case effort != "" && strings.Contains(strings.ToLower(err.Error()), "reasoning"):
+			effort = ""
 		case useTemp != nil && strings.Contains(strings.ToLower(err.Error()), "temperature"):
 			useTemp = nil
 		case jsonMode:
 			jsonMode = false
+		case effort != "":
+			effort = ""
 		case useTemp != nil:
 			useTemp = nil
 		default:
@@ -238,7 +254,7 @@ func (c *Client) openAIChat(ctx context.Context, base string, cfg config.LLM, ms
 		budget = b
 	}
 	temp := temperature
-	return c.openAIComplete(ctx, base, cfg, msgs, jsonMode, budget, &temp)
+	return c.openAIComplete(ctx, base, cfg, msgs, jsonMode, budget, &temp, "")
 }
 
 var thinkRe = regexp.MustCompile(`(?is)<(think|thinking|reasoning)>.*?</(think|thinking|reasoning)>`)
@@ -273,8 +289,16 @@ func useMaxCompletionTokens(cfg config.LLM) bool {
 	return p.ID == "openai" || strings.HasPrefix(cfg.Model, "gpt-5") || strings.HasPrefix(cfg.Model, "o1") || strings.HasPrefix(cfg.Model, "o3") || strings.HasPrefix(cfg.Model, "o4")
 }
 
-func (c *Client) chatOnceBudget(ctx context.Context, base string, cfg config.LLM, msgs []Message, jsonMode bool, budget int, temp *float64, retries *int) (string, int, error) {
+func (c *Client) chatOnceBudget(ctx context.Context, base string, cfg config.LLM, msgs []Message, jsonMode bool, budget int, temp *float64, effort string, retries *int) (string, int, error) {
 	cr := chatRequest{Model: cfg.Model, Messages: msgs}
+	if effort != "" {
+		p, _ := cfg.Endpoint()
+		if p.ID == "openrouter" {
+			cr.Reasoning = &chatReasoning{Effort: effort}
+		} else {
+			cr.ReasoningEffort = effort
+		}
+	}
 	if budget <= 0 {
 		budget = defaultChatMaxTokens
 	}
@@ -302,7 +326,8 @@ func (c *Client) chatOnceBudget(ctx context.Context, base string, cfg config.LLM
 		return "", status, fmt.Errorf("llm chat: no choices")
 	}
 	choice := out.Choices[0]
-	if choice.FinishReason == "length" {
+	switch strings.ToLower(choice.FinishReason) {
+	case "length", "max_tokens":
 		return choice.Message.Content, status, errTruncated
 	}
 	return choice.Message.Content, status, nil
@@ -389,7 +414,12 @@ type providerHTTPError struct {
 	message string
 }
 
-func (e *providerHTTPError) Error() string { return e.status + ": " + e.message }
+func (e *providerHTTPError) Error() string {
+	if e.status == "" {
+		return e.message
+	}
+	return e.status + ": " + e.message
+}
 
 // providerMessage pulls error.message out of an error body (OpenAI and
 // Anthropic both use that shape; Gemini wraps it in a one-element array),
@@ -463,42 +493,113 @@ func (f flexRef) ref() TitleRef {
 	return r
 }
 
-type flexRow struct {
-	Title  string          `json:"title"`
-	Name   string          `json:"name"`
-	Theme  string          `json:"theme"`
-	Reason string          `json:"reason"`
-	Titles json.RawMessage `json:"titles"`
-	Items  json.RawMessage `json:"items"`
-	Movies json.RawMessage `json:"movies"`
-}
-
 func parseRefs(raw json.RawMessage) []TitleRef {
-	var flex []flexRef
-	if err := json.Unmarshal(raw, &flex); err == nil {
-		out := make([]TitleRef, 0, len(flex))
-		for _, f := range flex {
-			if r := f.ref(); r.Title != "" {
-				out = append(out, r)
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	var out []TitleRef
+	for _, entry := range entries {
+		var ref TitleRef
+		switch entry[0] {
+		case '{':
+			var f flexRef
+			if json.Unmarshal(entry, &f) == nil {
+				ref = f.ref()
+			}
+		case '"':
+			var line string
+			if json.Unmarshal(entry, &line) == nil {
+				ref = parseLineRef(line)
+			}
+		case '[':
+			// Compact themed-row tuple: [title, year, type].
+			var fields []json.RawMessage
+			if json.Unmarshal(entry, &fields) != nil || len(fields) != 3 {
+				continue
+			}
+			f := flexRef{Year: fields[1]}
+			if json.Unmarshal(fields[0], &f.Title) != nil || json.Unmarshal(fields[2], &f.Type) != nil {
+				continue
+			}
+			ref = f.ref()
+			if ref.Year <= 0 || (ref.Type != "movie" && ref.Type != "show") {
+				continue
 			}
 		}
-		return out
-	}
-	var strs []string
-	if err := json.Unmarshal(raw, &strs); err == nil {
-		out := make([]TitleRef, 0, len(strs))
-		for _, s := range strs {
-			out = append(out, parseLineRef(s))
+		if ref.Title != "" {
+			out = append(out, ref)
 		}
-		return out
 	}
-	return nil
+	return out
+}
+
+func collectionRefs(obj map[string]json.RawMessage) []TitleRef {
+	var refs []TitleRef
+	// The generic keys are alternatives for the same collection.
+	for _, key := range []string{"titles", "items", "recommendations", "results"} {
+		if refs = parseRefs(obj[key]); len(refs) > 0 {
+			break
+		}
+	}
+	genericCount := len(refs)
+	for _, list := range []struct{ key, kind string }{{"movies", "movie"}, {"shows", "show"}} {
+		for _, ref := range parseRefs(obj[list.key]) {
+			ref.Type = list.kind
+			refs = append(refs, ref)
+		}
+	}
+	if len(refs) == genericCount {
+		return refs
+	}
+
+	type titleYear struct {
+		title string
+		year  int
+	}
+	type identity struct {
+		titleYear
+		kind string
+	}
+	// Infer a missing type from a typed list only when both sides agree
+	// on the name and year and there is a single possible media type.
+	typed := make(map[titleYear]string)
+	for _, ref := range refs[genericCount:] {
+		key := titleYear{normTitle(ref.Title), ref.Year}
+		if kind, ok := typed[key]; ok && kind != ref.Type {
+			typed[key] = ""
+		} else {
+			typed[key] = ref.Type
+		}
+	}
+	seen := make(map[identity]bool)
+	out := refs[:0]
+	for _, ref := range refs {
+		key := titleYear{normTitle(ref.Title), ref.Year}
+		kind := strings.ToLower(strings.TrimSpace(ref.Type))
+		switch kind {
+		case "":
+			kind = typed[key]
+			ref.Type = kind
+		case "film":
+			kind = "movie"
+		case "tv", "series", "tv show", "tv series":
+			kind = "show"
+		}
+		id := identity{key, kind}
+		if key.title != "" && seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, ref)
+	}
+	return out
 }
 
 var lineRefRe = regexp.MustCompile(`^(?:\d+[.)]\s*|[-*]\s*)?(.+?)(?:\s*\((\d{4})\))?\s*$`)
 
 func parseLineRef(line string) TitleRef {
-	line = strings.Trim(line, " \t\"'")
+	line = strings.Trim(strings.TrimRight(strings.TrimSpace(line), ","), " \t\"'")
 	m := lineRefRe.FindStringSubmatch(line)
 	if m == nil {
 		return TitleRef{Title: line}
@@ -622,133 +723,99 @@ func extractJSONRaw(s string) string {
 // arrived: {"titles":[...]}, {"rows":[...]}, a bare array, or a plain list
 // of "Title (Year)" lines.
 func ParseTitles(content string) []TitleRef {
-	if rows := ParseRows(content); len(rows) > 0 {
-		var out []TitleRef
-		for _, r := range rows {
-			out = append(out, r.Titles...)
-		}
-		if len(out) > 0 {
-			return out
-		}
-	}
-	js := extractJSON(content)
-	if js != "" {
-		if strings.HasPrefix(js, "[") {
-			if refs := parseRefs(json.RawMessage(js)); len(refs) > 0 {
-				return refs
-			}
-		} else {
-			var obj map[string]json.RawMessage
-			if err := json.Unmarshal([]byte(js), &obj); err == nil {
-				for _, key := range []string{"titles", "items", "movies", "shows", "recommendations", "results"} {
-					if raw, ok := obj[key]; ok {
-						if refs := parseRefs(raw); len(refs) > 0 {
-							return refs
-						}
-					}
-				}
-			}
-		}
-	}
-	// Line-by-line fallback.
 	var out []TitleRef
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "{") || strings.HasPrefix(line, "}") || strings.Contains(line, "\"") && strings.Contains(line, ":") {
-			continue
-		}
-		if r := parseLineRef(strings.TrimSuffix(line, ",")); r.Title != "" && len(r.Title) < 120 {
-			out = append(out, r)
-		}
+	for _, row := range ParseRows(content) {
+		out = append(out, row.Titles...)
 	}
-	return out
+	if len(out) > 0 {
+		return out
+	}
+	return parseTitleLines(content, true)
 }
 
 // ParseRows extracts themed rows from model output.
 func ParseRows(content string) []ThemedRow {
-	js := extractJSON(content)
-	if js == "" {
-		if refs := ParseTitlesLinesOnly(content); len(refs) > 0 {
-			return []ThemedRow{{Title: "Picked for you", Titles: refs}}
+	return parseRows(content, true)
+}
+
+func parseRow(obj map[string]json.RawMessage) ThemedRow {
+	var row ThemedRow
+	for _, key := range []string{"title", "name", "theme"} {
+		if json.Unmarshal(obj[key], &row.Title) == nil && row.Title != "" {
+			break
 		}
+	}
+	_ = json.Unmarshal(obj["reason"], &row.Reason)
+	row.Titles = collectionRefs(obj)
+	return row
+}
+
+func parseRowList(raw json.RawMessage) []ThemedRow {
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
 		return nil
 	}
-	parseFlexRows := func(raw json.RawMessage) []ThemedRow {
-		var flex []flexRow
-		if err := json.Unmarshal(raw, &flex); err != nil {
+	var rows []ThemedRow
+	for _, entry := range entries {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(entry, &obj) == nil {
+			if row := parseRow(obj); len(row.Titles) > 0 {
+				rows = append(rows, row)
+			}
+		}
+	}
+	return rows
+}
+
+func parseRows(content string, allowPlainText bool) []ThemedRow {
+	asShelf := func(refs []TitleRef) []ThemedRow {
+		if len(refs) == 0 {
 			return nil
 		}
-		out := make([]ThemedRow, 0, len(flex))
-		for _, f := range flex {
-			title := f.Title
-			if title == "" {
-				title = f.Name
-			}
-			if title == "" {
-				title = f.Theme
-			}
-			raw := f.Titles
-			if len(raw) == 0 {
-				raw = f.Items
-			}
-			if len(raw) == 0 {
-				raw = f.Movies
-			}
-			refs := parseRefs(raw)
-			if len(refs) > 0 {
-				out = append(out, ThemedRow{Title: title, Reason: f.Reason, Titles: refs})
-			}
-		}
-		return out
+		return []ThemedRow{{Title: "Picked for you", Titles: refs}}
 	}
-	if strings.HasPrefix(js, "[") {
-		if rows := parseFlexRows(json.RawMessage(js)); len(rows) > 0 {
-			return rows
-		}
-		if refs := parseRefs(json.RawMessage(js)); len(refs) > 0 {
-			return []ThemedRow{{Title: "Picked for you", Titles: refs}}
+	js := extractJSON(content)
+	if js == "" {
+		if allowPlainText {
+			return asShelf(parseTitleLines(content, false))
 		}
 		return nil
+	}
+	if strings.HasPrefix(js, "[") {
+		if rows := parseRowList(json.RawMessage(js)); len(rows) > 0 {
+			return rows
+		}
+		return asShelf(parseRefs(json.RawMessage(js)))
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(js), &obj); err != nil {
 		return nil
 	}
 	for _, key := range []string{"rows", "themes", "collections", "hubs"} {
-		if raw, ok := obj[key]; ok {
-			if rows := parseFlexRows(raw); len(rows) > 0 {
-				return rows
-			}
-		}
-	}
-	// A single named row object: {"title":"theme","titles":[...]}.
-	_, hasTitle := obj["title"]
-	_, hasName := obj["name"]
-	_, hasTheme := obj["theme"]
-	if hasTitle || hasName || hasTheme {
-		if rows := parseFlexRows(json.RawMessage("[" + js + "]")); len(rows) > 0 && rows[0].Title != "" {
+		if rows := parseRowList(obj[key]); len(rows) > 0 {
 			return rows
 		}
 	}
-	for _, key := range []string{"titles", "items", "movies", "shows", "recommendations", "results"} {
-		if raw, ok := obj[key]; ok {
-			if refs := parseRefs(raw); len(refs) > 0 {
-				return []ThemedRow{{Title: "Picked for you", Titles: refs}}
-			}
-		}
+	row := parseRow(obj)
+	if row.Title != "" && len(row.Titles) > 0 {
+		return []ThemedRow{row}
 	}
-	return nil
+	return asShelf(row.Titles)
 }
 
-// ParseTitlesLinesOnly is the plain-text fallback used by ParseRows.
+// ParseTitlesLinesOnly extracts refs from plain text replies.
 func ParseTitlesLinesOnly(content string) []TitleRef {
 	if extractJSON(content) != "" {
 		return nil
 	}
+	return parseTitleLines(content, false)
+}
+
+func parseTitleLines(content string, skipJSONLines bool) []TitleRef {
 	var out []TitleRef
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" {
+		if skipJSONLines && (strings.HasPrefix(line, "{") || strings.HasPrefix(line, "}") || strings.Contains(line, "\"") && strings.Contains(line, ":")) {
 			continue
 		}
 		if r := parseLineRef(line); r.Title != "" && len(r.Title) < 120 {

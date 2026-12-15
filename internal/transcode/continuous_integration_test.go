@@ -99,7 +99,7 @@ func TestContinuousPlayout(t *testing.T) {
 	}
 	for i, seg := range segments {
 		start, frames := continuousSegmentFrames(format, 4*time.Second, false, int64(i))
-		if seg.Seq != int64(i) || seg.Duration != continuousFrameTime(format, frames) || !seg.Start.Equal(segments[0].Start.Add(continuousFrameTime(format, start))) {
+		if seg.Seq != int64(i) || seg.Duration != format.FrameTime(frames) || !seg.Start.Equal(segments[0].Start.Add(format.FrameTime(start))) {
 			t.Fatalf("segment clock: %v", segments)
 		}
 	}
@@ -233,7 +233,7 @@ func TestContinuousSegmentIndex(t *testing.T) {
 	e.store = store
 	start := time.Unix(1000, 0)
 	index.setStart(start)
-	for n := int64(0); n < 6; n++ {
+	for n := int64(0); n < 10; n++ {
 		first, count := continuousSegmentFrames(e.req.Source, e.req.SegmentDuration, e.req.LiveSource, n)
 		for tick := first; tick < first+count; tick++ {
 			index.recordPolicy(tick, []any{"programme", n})
@@ -244,7 +244,7 @@ func TestContinuousSegmentIndex(t *testing.T) {
 		index.refresh()
 	}
 	segments := index.Since(-1, 10)
-	if len(segments) != 2 || segments[0].Seq != 4 || segments[1].Seq != 5 {
+	if len(segments) != 6 || segments[0].Seq != 4 || segments[5].Seq != 9 {
 		t.Fatal(segments)
 	}
 	for _, seg := range segments {
@@ -263,8 +263,8 @@ func TestContinuousSegmentIndex(t *testing.T) {
 			t.Fatalf("evicted %s still stored", name)
 		}
 	}
-	got, err := index.Wait(ctx, 4)
-	if err != nil || got.Seq != 5 {
+	got, err := index.Wait(ctx, 8)
+	if err != nil || got.Seq != 9 {
 		t.Fatalf("wait: %v %v", got, err)
 	}
 	if window := index.Window(segments[0].Start.Add(time.Millisecond), segments[1].Start); len(window) != 1 || window[0].Seq != 4 {
@@ -272,7 +272,7 @@ func TestContinuousSegmentIndex(t *testing.T) {
 	}
 	blocked, cancelWait := context.WithCancel(ctx)
 	cancelWait()
-	if _, err := index.Wait(blocked, 5); !errors.Is(err, context.Canceled) {
+	if _, err := index.Wait(blocked, 9); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }

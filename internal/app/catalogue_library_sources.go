@@ -68,7 +68,15 @@ func scheduledCatalogueSource(id string) bool {
 
 // Mark the source due. Membership stays readable while the scheduler works.
 func (a *App) queueCatalogueSync(ctx context.Context, id string) error {
-	_, err := a.db.ExecContext(ctx, `UPDATE libraries_catalogue_state SET refreshed=0,last_error='' WHERE source_id=?`, core.CatalogueSourceStorageKey(id))
+	key := core.CatalogueSourceStorageKey(id)
+	var err error
+	if core.IsArrCatalogueSource(id) {
+		_, err = a.db.ExecContext(ctx, `INSERT INTO libraries_catalogue_state(source_id,refreshed) VALUES(?,?)
+			ON CONFLICT(source_id) DO UPDATE SET refreshed=excluded.refreshed,listed=0,last_error=''
+			WHERE libraries_catalogue_state.refreshed<>excluded.refreshed`, key, arrCatalogueSyncing)
+	} else {
+		_, err = a.db.ExecContext(ctx, `UPDATE libraries_catalogue_state SET refreshed=0,last_error='' WHERE source_id=?`, key)
+	}
 	if err == nil {
 		a.wakeCatalogueSync()
 	}
@@ -112,7 +120,7 @@ func (a *App) refreshDueCatalogueSources(ctx context.Context) {
 	}
 	seen := map[string]bool{}
 	var due []string
-	consider := func(id string) {
+	consider := func(id string, queuedOnly bool) {
 		if !scheduledCatalogueSource(id) || seen[id] {
 			return
 		}
@@ -124,18 +132,20 @@ func (a *App) refreshDueCatalogueSources(ctx context.Context) {
 		}
 		var refreshed int64
 		_ = a.db.QueryRowContext(ctx, `SELECT refreshed FROM libraries_catalogue_state WHERE source_id=?`, core.CatalogueSourceStorageKey(id)).Scan(&refreshed)
+		if queuedOnly && refreshed != arrCatalogueSyncing {
+			delete(seen, id)
+			return
+		}
 		if time.Since(time.Unix(refreshed, 0)) >= time.Hour {
 			due = append(due, id)
 		}
 	}
 	for _, row := range a.cfg.Read().ArrIntegrations {
-		if row.Mode == "full" || row.ArrPath != "" {
-			consider(core.ArrCatalogueSourcePrefix + row.ID)
-		}
+		consider(core.ArrCatalogueSourcePrefix+row.ID, row.Mode != "full" && row.ArrPath == "")
 	}
 	for _, lib := range libs {
 		for _, id := range lib.Sources {
-			consider(id)
+			consider(id, false)
 		}
 	}
 	for batch := range slices.Chunk(due, catalogueSyncSlots) {

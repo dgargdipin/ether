@@ -21,15 +21,13 @@ func init() {
 			return NewPaletteCache(db, submit, now, log, compute)
 		},
 		func(ctx context.Context, cache frontend.ArtworkImageCache, imageURL frontend.ImageURLFunc, key frontend.RatingKey, path string, now time.Time, art frontend.ArtworkCollectionArt) (frontend.ArtworkPalette, error) {
-			rc, _ := cache.(*RemoteCache)
-			return ComputeItemPalette(ctx, rc, imageURL, key, path, now, art)
+			return ComputeItemPalette(ctx, cache, imageURL, key, path, now, art)
 		},
 		newFrontendSource,
 	)
 }
 
 func newFrontendSource(cfg frontend.ArtworkSourceConfig) frontend.ArtworkSource {
-	rc, _ := cfg.Images.(*RemoteCache)
 	pc, _ := cfg.Palettes.(*PaletteCache)
 	src := Source{
 		Catalog:          cfg.Catalog,
@@ -38,7 +36,7 @@ func newFrontendSource(cfg frontend.ArtworkSourceConfig) frontend.ArtworkSource 
 		Playlists:        cfg.Playlists,
 		Visibility:       cfg.Visibility,
 		Discovery:        cfg.Discovery,
-		Images:           rc,
+		Images:           cfg.Images,
 		ImageURL:         cfg.ImageURL,
 		Palettes:         pc,
 		Now:              cfg.Now,

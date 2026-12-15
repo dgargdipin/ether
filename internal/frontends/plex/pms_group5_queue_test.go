@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"math"
 	"net/url"
+	"strconv"
 	"testing"
 )
 
@@ -41,7 +43,7 @@ func TestPMSGroup5QueueTransitions(t *testing.T) {
 	if f.request(t, "GET", path, headers).Code != 200 {
 		t.Fatal("creator retired transferred queue")
 	}
-	for query, want := range map[string]int{"window=1": 2, "window=0": 0, "center=999999&window=1": 0, "includeBefore=0": 2, "includeAfter=0": 0} {
+	for query, want := range map[string]int{"window=1": 2, "window=" + strconv.Itoa(math.MaxInt): 3, "window=0": 0, "center=999999&window=1": 0, "includeBefore=0": 2, "includeAfter=0": 0} {
 		r = f.request(t, "GET", path+"?"+query, headers)
 		if r.Code != 200 || decodeJSON(t, r)["size"] != float64(want) {
 			t.Fatalf("%s: %s", query, r.Body.String())

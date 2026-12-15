@@ -41,8 +41,9 @@ type nfoMetadata struct {
 	Season    int      `xml:"season"`
 	Episode   int      `xml:"episode"`
 	IDs       []struct {
-		Type string `xml:"type,attr"`
-		Text string `xml:",chardata"`
+		Type    string `xml:"type,attr"`
+		Text    string `xml:",chardata"`
+		Default string `xml:"default,attr"`
 	} `xml:"uniqueid"`
 	Actors []struct {
 		Name string `xml:"name"`

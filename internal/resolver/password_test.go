@@ -38,11 +38,11 @@ func TestPasswordedPinProtocolGate(t *testing.T) {
 	candidate := rel("encrypted", "The.Signal.1999.1080p.BluRay.x264-GRP", 8000)
 	candidate.Password = true
 	req := core.SearchRequest{Type: core.TypeMovie}
-	if reason := svc.pinRejectReason(candidate, req, webCaps(), nil); reason != "" {
+	if reason := svc.rememberedChoiceRejectReason(candidate, req, nil); reason != "" {
 		t.Fatalf("Usenet pin rejected before NZB validation: %s", reason)
 	}
 	candidate.Protocol = core.ProtocolTorrent
-	if reason := svc.pinRejectReason(candidate, req, webCaps(), nil); reason != "passworded" {
+	if reason := svc.rememberedChoiceRejectReason(candidate, req, nil); reason != "passworded" {
 		t.Fatalf("passworded torrent gate lost: %q", reason)
 	}
 }

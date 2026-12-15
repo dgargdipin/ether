@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,7 +16,7 @@ import (
 	"golang.org/x/image/font/opentype"
 )
 
-const Version = "onair-raster-4-static-detail-175"
+const Version = "onair-raster-5"
 
 // Bindings keeps decoded artwork outside the document; images are immutable during a job.
 type Bindings struct {
@@ -177,15 +178,8 @@ func (r *render) layer(dst *surface, l scene.Layer, m matrix, alpha, energy floa
 	if localClip != nil && localClip.Rect.Empty() {
 		return
 	}
-	if l.Type == "group" {
-		if l.Blur > 0 || l.Glow > 0 || l.Blend != "" && l.Blend != "normal" || alpha != 1 {
-			tmp := surface{&image.RGBA{}, dst.limit}
-			r.layers(&tmp, l.Layers, m, 1, localClip)
-			r.finish(dst, tmp.dst, l, alpha, nil)
-			r.scratch.release(tmp.dst.Pix)
-		} else {
-			r.layers(dst, l.Layers, m, alpha, localClip)
-		}
+	if l.Type == "group" && !isolateGroup(l, alpha) {
+		r.layers(dst, l.Layers, m, alpha, localClip)
 		return
 	}
 
@@ -210,16 +204,17 @@ func (r *render) layer(dst *surface, l scene.Layer, m matrix, alpha, energy floa
 	limit := dst.limit
 	if localClip != nil && l.Blur == 0 && l.Glow == 0 {
 		limit = limit.Intersect(localClip.Rect)
-		for _, b := range l.Behave {
-			if b.Chroma != nil {
-				limit = dst.limit // Chroma samples neighbors before clipping.
-				break
-			}
+		if slices.ContainsFunc(l.Behave, func(b scene.Behavior) bool { return b.Chroma != nil }) {
+			limit = dst.limit // Chroma samples neighbors before clipping.
 		}
 	}
 	inv := m.inverse()
 	var tmp *image.RGBA
 	switch l.Type {
+	case "group":
+		children := surface{&image.RGBA{}, dst.limit}
+		r.layers(&children, l.Layers, m, 1, nil)
+		tmp = children.dst
 	case "text":
 		tmp = r.text(limit, l, m, inv)
 	case "image", "art", "logo", "noise":
@@ -263,20 +258,14 @@ func (r *render) layer(dst *surface, l scene.Layer, m matrix, alpha, energy floa
 	if tmp == nil {
 		return
 	}
-	if l.Reveal != nil {
-		u := scene.Ease(l.Reveal.Ease, (r.t-l.Reveal.From)/(l.Reveal.To-l.Reveal.From), energy)
-		if l.Reveal.Out {
-			u = 1 - u
-		}
-		width := max(l.MaxWidth, w)
-		if l.Reveal.Wipe == "rtl" {
-			reveal(tmp, inv, width*(1-u), true)
-		} else {
-			reveal(tmp, inv, width*u, false)
-		}
-	}
-	r.finish(dst, tmp, l, alpha, localClip)
+	r.finish(dst, tmp, l, inv, max(l.MaxWidth, w), alpha, energy, localClip)
 	r.scratch.release(tmp.Pix)
+}
+
+func isolateGroup(l scene.Layer, alpha float64) bool {
+	return alpha != 1 || l.Blur > 0 || l.Glow > 0 || l.Reveal != nil ||
+		(l.Blend != "" && l.Blend != "normal") ||
+		slices.ContainsFunc(l.Behave, func(b scene.Behavior) bool { return b.Glint != nil || b.Chroma != nil })
 }
 
 func (r *render) path(data string) []contour {
@@ -401,7 +390,11 @@ func (r *render) paint(dst *image.RGBA, mask *image.Alpha, bounds image.Rectangl
 	}
 	dx, dy := cv[2]-cv[0], cv[3]-cv[1]
 	linearDenom := max(.001, dx*dx+dy*dy)
-	radialDenom := max(.001, cv[3]-cv[2])
+	startRadius := max(0, cv[2])
+	radialDenom := max(0, cv[3]) - startRadius
+	if gradient && radial && radialDenom == 0 {
+		return // Coincident circles have no gradient area.
+	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		maskRow := mask.Pix[mask.PixOffset(bounds.Min.X, y):]
 		row := dst.Pix[dst.PixOffset(bounds.Min.X, y):]
@@ -416,7 +409,7 @@ func (r *render) paint(dst *image.RGBA, mask *image.Alpha, bounds image.Rectangl
 				u := 0.0
 				if radial {
 					dx, dy := p.x-cv[0], p.y-cv[1]
-					u = (math.Hypot(dx, dy) - cv[2]) / radialDenom
+					u = (math.Hypot(dx, dy) - startRadius) / radialDenom
 				} else {
 					u = ((p.x-cv[0])*dx + (p.y-cv[1])*dy) / linearDenom
 				}
@@ -437,8 +430,7 @@ func (r *render) paint(dst *image.RGBA, mask *image.Alpha, bounds image.Rectangl
 			c.G = uint8(uint16(c.G) * uint16(a) / 255)
 			c.B = uint8(uint16(c.B) * uint16(a) / 255)
 			c.A = uint8(uint16(c.A) * uint16(a) / 255)
-			pixel := row[i*4:][:4]
-			pixel[0], pixel[1], pixel[2], pixel[3] = c.R, c.G, c.B, c.A
+			compositePixel(row[i*4:][:4], c, 1, "normal")
 		}
 	}
 }

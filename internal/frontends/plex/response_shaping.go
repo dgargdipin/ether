@@ -40,15 +40,14 @@ func queryNames(q url.Values, key string) map[string]bool {
 // every container that carries rows, its own attributes included, except a
 // transcode decision. Live TV providers and the playlist and play-queue
 // family (encoded with their own long-standing rule) are left alone.
-func responseExclusions(r *http.Request) (fields, elements map[string]bool) {
+func responseExclusions(r *http.Request, q url.Values, requestedElements map[string]bool) (fields, elements map[string]bool) {
 	p := r.URL.Path
 	if strings.HasSuffix(p, "/decision") || strings.HasPrefix(p, "/playlists") || strings.HasPrefix(p, "/playQueues") ||
 		strings.HasPrefix(p, "/livetv") || strings.HasPrefix(p, "/tv.plex.providers") {
 		return nil, nil
 	}
-	q := r.URL.Query()
 	fields = queryNames(q, "excludeFields")
-	for name := range queryNames(q, "excludeElements") {
+	for name := range requestedElements {
 		if pmsExcludableElements[name] {
 			if elements == nil {
 				elements = map[string]bool{}
@@ -66,48 +65,73 @@ var listMediaSkip = true
 // excludesListMedia reports a request whose rows will be answered without
 // Media, so listing rows need not build it (renderTitles).
 func excludesListMedia(r *http.Request) bool {
-	_, elements := responseExclusions(r)
+	q := r.URL.Query()
+	_, elements := responseExclusions(r, q, excludedElements(q))
 	return elements["Media"]
 }
 
-// substituteExcludedCounts gives every row the counts PMS sends in place of
-// excluded children: mediaCount for Media, Media@partCount for Part. It
-// reaches rows nested in hubs, search results and inline blocks.
-func substituteExcludedCounts(mc *model.MediaContainer, elements map[string]bool) {
-	media, part := elements["Media"], elements["Part"]
-	if !media && !part {
+// projectResponseRows applies row-level options before the serializer filters
+// fields and elements. Inline OnDeck has its own set of supported exclusions.
+func projectResponseRows(mc *model.MediaContainer, omitChapters, excludeMedia, excludePart bool, inlineExclusions map[string]bool) {
+	if !omitChapters && !excludeMedia && !excludePart && len(inlineExclusions) == 0 {
 		return
 	}
-	var row func(*model.Metadata)
-	rows := func(ms []model.Metadata) {
-		for i := range ms {
-			row(&ms[i])
+	walkResponseRows(mc, func(row *model.Metadata, inline bool) {
+		if omitChapters {
+			row.Chapter = nil
 		}
-	}
-	row = func(m *model.Metadata) {
-		switch {
-		case media:
-			if m.MediaCount == nil {
-				// As applyExcludedElements: a playable row whose Media
-				// was not built still has its one version.
-				count := len(m.Media)
-				if count == 0 && isPlayable(frontend.MediaType(m.Type)) {
-					count = 1
-				}
-				if count > 0 {
-					m.MediaCount = model.Ptr(count)
+		inline = inline && len(inlineExclusions) != 0
+		fillExcludedCounts(row, excludeMedia || inline && inlineExclusions["Media"], excludePart)
+		if inline {
+			applyRowExcludedElements(row, inlineExclusions)
+			if inlineExclusions["Guid"] {
+				row.GuidLead = nil
+			}
+		}
+	})
+}
+
+// fillExcludedCounts keeps totals supplied by a compact or expanded row.
+func fillExcludedCounts(m *model.Metadata, media, part bool) {
+	switch {
+	case media:
+		if m.MediaCount == nil {
+			count := len(m.Media)
+			if count == 0 && isPlayable(frontend.MediaType(m.Type)) {
+				count = 1 // A playable row whose Media was not built.
+			}
+			if count > 0 {
+				m.MediaCount = model.Ptr(count)
+				if m.MediaCountOptimized == nil {
 					m.MediaCountOptimized = model.Ptr(0)
 				}
 			}
-		case part:
-			for j := range m.Media {
-				if m.Media[j].PartCount == nil {
-					m.Media[j].PartCount = model.Ptr(len(m.Media[j].Part))
-				}
+		}
+	case part:
+		for i := range m.Media {
+			if m.Media[i].PartCount == nil {
+				m.Media[i].PartCount = model.Ptr(len(m.Media[i].Part))
 			}
 		}
+	}
+}
+
+func walkResponseRows(mc *model.MediaContainer, visit func(*model.Metadata, bool)) {
+	var row func(*model.Metadata, bool)
+	rows := func(items []model.Metadata) {
+		for i := range items {
+			row(&items[i], false)
+		}
+	}
+	hubs := func(items []model.Hub) {
+		for i := range items {
+			rows(items[i].Metadata)
+		}
+	}
+	row = func(m *model.Metadata, inline bool) {
+		visit(m, inline)
 		if m.OnDeck != nil {
-			row(&m.OnDeck.Metadata)
+			row(&m.OnDeck.Metadata, true)
 		}
 		if m.Children != nil {
 			rows(m.Children.Metadata)
@@ -116,18 +140,14 @@ func substituteExcludedCounts(mc *model.MediaContainer, elements map[string]bool
 			rows(m.Extras.Metadata)
 		}
 		if m.Related != nil {
-			for h := range m.Related.Hub {
-				rows(m.Related.Hub[h].Metadata)
-			}
+			hubs(m.Related.Hub)
 		}
 	}
 	rows(mc.Metadata)
-	for h := range mc.Hub {
-		rows(mc.Hub[h].Metadata)
-	}
+	hubs(mc.Hub)
 	for i := range mc.SearchResult {
-		if mc.SearchResult[i].Metadata != nil {
-			row(mc.SearchResult[i].Metadata)
+		if m := mc.SearchResult[i].Metadata; m != nil {
+			row(m, false)
 		}
 	}
 }

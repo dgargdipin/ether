@@ -263,9 +263,6 @@ export function ChannelDrawer({
         <label className="flex items-center justify-between gap-3 rounded-lg border border-border px-4 py-3">
           <span>
             <span className="block text-sm font-medium text-fg">{t("Enabled")}</span>
-            <span className="block text-xs text-fg-muted">
-              {t("Turn off to stop sending without deleting the channel.")}
-            </span>
           </span>
           <Switch
             checked={channel.enabled}

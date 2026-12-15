@@ -11,7 +11,7 @@ import (
 // Encoding (BD PG/IG object data):
 //
 //	nn           n != 0: one pixel of color nn
-//	00 00        : end of line (handled implicitly by run accounting / 00 sequences)
+//	00 00        : end of line
 //	00 0LLLLLL   : L pixels of color 0          (00, then bits 0,0 + 6-bit len)
 //	00 1LLLLLLLLLLLLLLL : L pixels of color 0   (14-bit len)
 //	00 10LLLLLL c: L pixels of color c          (6-bit len + color byte)
@@ -25,7 +25,7 @@ func (o *Object) Decode() error {
 	total := o.Width * o.Height
 	pix := make([]uint8, total)
 	r := newBitReader(o.RLE)
-	n := 0
+	n, rowStart := 0, 0
 	for !r.eof() {
 		ln := 1
 		var col uint8
@@ -57,8 +57,11 @@ func (o *Object) Decode() error {
 		}
 		if ln == 0 {
 			// End of line: pad to the next row boundary (pixels already 0).
-			if rem := o.Width - n%max(o.Width, 1); o.Width > 0 && n%o.Width != 0 {
-				n += rem
+			if o.Width > 0 {
+				// A full row has already advanced n. An empty row still
+				// advances by one line from the previous marker.
+				rowStart = max(rowStart+o.Width, ((n+o.Width-1)/o.Width)*o.Width)
+				n = min(total, rowStart)
 			}
 			continue
 		}

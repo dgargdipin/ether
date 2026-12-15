@@ -20,6 +20,25 @@ start-over (`0`) and deliberate seeks. No title-pin source exists, so production
 does not emit `featured`.
 Labels are omitted when the source provides none.
 
+## Visibility receipts
+
+Send a card's issued `receiptToken` with `kind: "visible"` to
+`POST /vela/v0/interactions` once the card qualifies for viewport visibility.
+The request can report that card on its own. The hero carries the entry
+receipt from its source row, so the client does not need a row ID or a row
+receipt. Ether records a visible card without recording a row impression or
+giving the ranker another row serve. Repeating the same action on the same
+receipt is safe. A selection uses the entry receipt with `kind: "selected"`.
+
+Standalone cards with no issued receipt, including plain title search
+results, cannot report impressions. Detail recommendations delivered as
+rows use their issued entry receipts. Skip a card with a missing or empty
+`receiptToken`. A visible report without a receipt returns HTTP 400
+`receipt_required`. An unknown, expired, or out-of-scope receipt returns
+HTTP 400 `invalid_receipt`. Both errors are non-retryable.
+
+## Featured titles
+
 Only real signed backdrop sources qualify. Known dimensions must be landscape;
 unmeasured sources retain 0/0. No pixel fetch, trailer discovery, provider call,
 or ranker invocation is added by band composition. Heroes and shelves dedupe

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Provider states reported in statistics.
@@ -39,7 +41,10 @@ const (
 	tripNone tripCause = iota
 	tripConnect
 	tripCommand
+	tripReadTimeout // recorded on the command ladder after three consecutive read timeouts
 )
+
+const readTimeoutTripCount = 3
 
 type breaker struct {
 	mu            sync.Mutex
@@ -63,6 +68,9 @@ type breaker struct {
 	connectIPLocked bool // only a fresh recovery probe can clear an IP refusal
 	commandFailures int
 	commandUntil    time.Time
+	rateUntil       time.Time
+	rateName        string
+	readTimeouts    int // consecutive read timeouts
 
 	authErr   error
 	authFails int       // consecutive failed logins (initial failure + probes)
@@ -119,6 +127,9 @@ func (b *breaker) authDisabled() error {
 func (b *breaker) idleAllowed() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.now().Before(b.rateUntil) {
+		return b.accountCooldownLocked()
+	}
 	if b.authErr != nil {
 		return fmt.Errorf("%w: %v", ErrProviderDisabled, b.authErr)
 	}
@@ -132,6 +143,9 @@ func (b *breaker) idleAllowed() error {
 func (b *breaker) allow() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.now().Before(b.rateUntil) {
+		return b.accountCooldownLocked()
+	}
 	if b.authErr != nil {
 		return fmt.Errorf("%w: %v", ErrProviderDisabled, b.authErr)
 	}
@@ -150,6 +164,9 @@ func (b *breaker) allow() error {
 func (b *breaker) admit() (uint64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.now().Before(b.rateUntil) {
+		return 0, b.accountCooldownLocked()
+	}
 	if b.authErr != nil {
 		return 0, fmt.Errorf("%w: %v", ErrProviderDisabled, b.authErr)
 	}
@@ -207,6 +224,7 @@ func (b *breaker) connectOK(probeID uint64) {
 	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.readTimeouts = 0
 	if (probeID != 0 && b.networkProbe != probeID) || (probeID == 0 && b.connectIPLocked) {
 		return
 	}
@@ -262,6 +280,7 @@ func (b *breaker) bodyOK(probeID uint64) {
 	prevState, prevErr = b.reportedLocked()
 	b.commandFailures = 0
 	b.commandUntil = time.Time{}
+	b.readTimeouts = 0
 	if (probeID == 0 && !b.connectIPLocked) || (probeID != 0 && b.networkProbe == probeID) {
 		b.connectFailures = 0
 		b.connectUntil = time.Time{}
@@ -317,6 +336,17 @@ func (b *breaker) commandFailure(err error) time.Duration {
 	return b.open(&b.commandFailures, &b.commandUntil, tripCommand, err, false, 0)
 }
 
+func (b *breaker) readTimeout(err error) {
+	b.open(&b.commandFailures, &b.commandUntil, tripReadTimeout, err, true, 0)
+}
+
+// commandCompleted ends a read-timeout streak without clearing command backoff.
+func (b *breaker) commandCompleted() {
+	b.mu.Lock()
+	b.readTimeouts = 0
+	b.mu.Unlock()
+}
+
 func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err error, immediate bool, probeID uint64) time.Duration {
 	var notify bool
 	var trans bool
@@ -335,6 +365,10 @@ func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err err
 	if probeID != 0 && b.networkProbe != probeID {
 		return 0
 	}
+	if !core.SourceRetryAt(err).IsZero() {
+		b.releaseProbeLocked(probeID)
+		return 0
+	}
 	var prevErr string
 	prevState, prevErr = b.reportedLocked()
 	// Runs under the same lock hold, after the cooldown is recorded below.
@@ -350,6 +384,16 @@ func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err err
 			}
 		}
 	}()
+	if cause == tripReadTimeout {
+		b.lastErr, b.lastAt = err, b.now()
+		b.readTimeouts = min(b.readTimeouts+1, readTimeoutTripCount)
+		if b.readTimeouts < readTimeoutTripCount {
+			return 0
+		}
+		cause = tripCommand
+	} else {
+		b.readTimeouts = 0
+	}
 	*failures++
 	if immediate && *failures < b.failThreshold {
 		*failures = b.failThreshold
@@ -420,6 +464,7 @@ func (b *breaker) authFailureProbe(probeID uint64, err error) time.Duration {
 	}
 	b.probing = false
 	b.authErr = err
+	b.readTimeouts = 0
 	b.authFails++
 	d := b.authMin
 	for i := 1; i < b.authFails && d < b.authMax; i++ {
@@ -498,6 +543,7 @@ func (b *breaker) authProbeInconclusive(err error) {
 // noteError records a non-tripping error for statistics.
 func (b *breaker) noteError(err error) {
 	b.mu.Lock()
+	b.readTimeouts = 0
 	b.lastErr, b.lastAt = err, b.now()
 	b.mu.Unlock()
 }
@@ -518,6 +564,9 @@ func (b *breaker) state() (state string, until time.Time, lastErr error, lastAt 
 
 func (b *breaker) blockedUntil() time.Time {
 	until := b.connectUntil
+	if b.rateUntil.After(until) {
+		until = b.rateUntil
+	}
 	if b.commandUntil.After(until) {
 		until = b.commandUntil
 	}
@@ -549,6 +598,9 @@ func (b *breaker) backoffWait(hasIdle bool) (ready, disabled, hasTimer bool, wai
 		return false, true, false, 0, nil
 	}
 	now := b.now()
+	if now.Before(b.rateUntil) {
+		return false, false, true, b.rateUntil.Sub(now), b.changed
+	}
 	if now.Before(b.commandUntil) {
 		return false, false, true, b.commandUntil.Sub(now), b.changed
 	}

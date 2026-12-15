@@ -76,6 +76,7 @@ export default hello;
 - `meta` (`GET /meta/{type}/{id}.json`)
 - `stream` (`GET /stream/{type}/{id}[/{extra}].json`) and `openStream` (`GET /ether/open/{streamId}[?file=&fileIndex=]`, also `POST /ether/stream/open`)
 - `sourceSearch` (`GET /ether/search`, for a `contributes.source.search` declaration) and `releaseFiles` (`GET /ether/files/{id}`)
+- `sourceNZB` (`GET /ether/nzb/{id}`) returns XML text for a category search answer with `ether.nzb`. A search can also return `ether.nzbXml` or a permanent `ether.nzbRef`, plus an optional `ether.password`. See [the category search example](../../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
 - `subtitles` (`GET /subtitles/{type}/{id}[/{extra}].json`, requires `X-Ether-Pick` header)
 - `markers` (`GET /ether/markers/{type}/{id}.json`)
 - `debridCacheHints` (`POST /ether/debrid/hints`, capability `debrid_cache_hints` on Play or `debrid_cache_hints_search` at search time: which listed torrents a debrid service holds; see `docs/plugin-debrid.md`)
@@ -117,6 +118,75 @@ and no plugin call happens while rendering.
 
 Tunnel mode currently makes one connection. Use a process supervisor to
 restart the sidecar after a disconnection.
+
+## Device pairing in guided setup
+
+Add a step like this to `ether.contributes.setup.steps`:
+
+```json
+{
+  "key": "pair-device",
+  "title": "Pair your device",
+  "body": "Connect a device to your account.",
+  "fields": [],
+  "test": "",
+  "required": true,
+  "pairing": {
+    "start": "/ether/v1/setup/pair-device/start",
+    "poll": "/ether/v1/setup/pair-device/poll"
+  }
+}
+```
+
+Both routes use POST and have distinct names underneath
+`/ether/v1/setup/<step>/`. The name `test` is reserved. Register a provider on
+the plugin instance. In this example, `device-auth.ts` implements the service's
+device authorization flow and saves the connected account.
+
+```ts
+import { beginDeviceAuth, checkDeviceAuth } from "./device-auth.ts";
+
+myPlugin.onSetupPairing({
+  async startPairing(_request, ctx) {
+    const flow = await beginDeviceAuth(ctx);
+    return {
+      code: flow.userCode,
+      verificationUrl: flow.verificationUrl,
+      expiresAt: flow.expiresAt.toISOString(),
+      intervalSeconds: flow.intervalSeconds,
+      handle: flow.deviceCode,
+    };
+  },
+  async pollPairing({ handle }, ctx) {
+    // Return "paired" only after saving the connection. Repeated polls
+    // for the same handle should return the same terminal status.
+    return await checkDeviceAuth(handle, ctx);
+  },
+});
+```
+
+Use `OnSetupPairing` in Go or `on_setup_pairing` in Python. Raw handlers receive
+`{step}` on start and `{step, handle}` on poll. Ether saves any fields collected
+by the step first. Read saved settings from the SDK context and read secrets
+through the usual host APIs.
+
+The challenge contains a display code (up to 128 bytes), an absolute HTTP(S)
+verification URL (up to 1,024 bytes, without embedded credentials), an RFC 3339
+expiry in the next 24 hours, and a private handle (up to 4,096 bytes). Use HTTPS
+for internet services. Ether shows the code and link to the owner and encodes
+the same link in the QR code. Only the plugin sees the original handle.
+
+Poll returns `{status, detail?, retryAfterSeconds?}`. Use `pending` while waiting,
+`paired` for success, `expired` for an expired code, or `failed` for a denial or
+other terminal failure. Keep optional owner-facing detail free of secrets and
+under 1,024 bytes. Ether waits five seconds between polls by default. Set
+`intervalSeconds` at start or return a longer `retryAfterSeconds` with `pending`
+to respect the provider's limit (whole seconds, up to 3,600). Ether backs off
+when a request fails and stops when the code expires or the owner leaves the
+step. The owner can request a fresh code after expiry or failure.
+
+Only `paired` completes the step automatically. The owner can still skip it.
+Use separate steps for tests, waits, actions, grants, app credentials, or links.
 
 ## Sidecars
 
@@ -216,7 +286,7 @@ including the route-clamped `deadline` and `unitBudget`, `poolSize`, plus
 
 Viewer request-path calls derive their unit budget directly from each route's
 deadline (`10,000 units/s`): `/stream/*` and `/ether/open*` get 3 s (30,000 units;
-20 s / 200,000 units for Stremio add-ons), `/subtitles/*`, `/ether/subtitles/*` and
+60 s / 600,000 units for a Stremio add-on's `/stream/*`), `/subtitles/*`, `/ether/subtitles/*` and
 `/ether/v1/kinds/*/match` or `/live/resolve` get 5 s (50,000 units).
 Kind `/resolve` gets 12 s (120,000 units). `/catalog/*`,
 `/meta/*`, `/ether/metadata/*`, `/ether/markers*`, `/ether/v1/kinds/*/search`,

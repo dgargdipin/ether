@@ -21,7 +21,7 @@ func waitRatingsIdle(t *testing.T, s *Service, key core.RatingKey) {
 	defer tick.Stop()
 	for {
 		s.qmu.Lock()
-		busy := s.queued[key]
+		_, busy := s.queued[key]
 		s.qmu.Unlock()
 		if !busy {
 			return

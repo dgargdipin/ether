@@ -31,12 +31,12 @@ func (s *Service) CheckChannelAvailability(ctx context.Context, title *core.Titl
 	if !core.IsBackgroundCheck(ctx) {
 		return false, false
 	}
-	ctx = context.WithValue(ctx, channelAvailabilityKey{}, true)
+	ctx, coverage := core.WithSearchCoverage(context.WithValue(ctx, channelAvailabilityKey{}, true))
 	_, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: feedClient})
 	if err == nil {
 		return true, true
 	}
-	if errors.Is(err, core.ErrNotAvailable) && !errors.Is(err, core.ErrForegroundOnly) && ctx.Err() == nil {
+	if !coverage.Incomplete() && errors.Is(err, core.ErrNotAvailable) && !errors.Is(err, core.ErrForegroundOnly) && ctx.Err() == nil {
 		s.setAvailability(ctx, int64(title.Key), false, 5*time.Minute)
 	}
 	return s.Available(ctx, title.Key)

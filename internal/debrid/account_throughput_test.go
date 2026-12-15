@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -92,7 +93,8 @@ func TestAccountThroughputSamplesSustainedPlaybackBodyOnly(t *testing.T) {
 			for i := range flights {
 				flights[i] = &blockFlight{done: make(chan struct{})}
 			}
-			f.fetchRun(withAccountSample(ctx, caller), 0, flights, tc.mode, false)
+			// fetchRun drops published flights from the slice it is given.
+			f.fetchRun(withAccountSample(ctx, caller), 0, slices.Clone(flights), tc.mode, false)
 			for _, fl := range flights {
 				if fl.err != nil || len(fl.data) != testBlock {
 					t.Fatalf("range failed: bytes=%d err=%v", len(fl.data), fl.err)

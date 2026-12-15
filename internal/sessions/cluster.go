@@ -192,7 +192,9 @@ func (c *brokerCluster) reconcile() {
 		}
 		active, updated, err := c.store.brokerRowState(ctx, id)
 		if err == nil && active == 0 {
-			_ = c.broker.stopLocked(ctx, s)
+			if err := c.broker.stopLocked(ctx, s); err != nil && c.broker.deps.OnEventError != nil {
+				c.broker.deps.OnEventError(err)
+			}
 		}
 		if err == nil && active == 3 && !s.outgoing {
 			c.broker.adoptOutgoing(ctx, id, updated.Add(OutgoingHandover))

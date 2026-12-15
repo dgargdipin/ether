@@ -6,10 +6,10 @@ import (
 	"time"
 )
 
-// ClassifyDevice maps a Plex client's X-Plex-Product, X-Plex-Platform and
-// X-Plex-Device headers onto a hub form factor (DeviceTV, DeviceMobile,
-// DeviceWeb, DeviceDesktop). Playback codecs, HDR and subtitle support are
-// not decided here; those come from the client capability registry.
+var deviceSeparators = strings.NewReplacer("-", " ", "_", " ")
+
+// ClassifyDevice maps a client's product, platform and device name onto the
+// form factors used for Home and Library rows.
 //
 //   - TV: Apple TV, Android TV / Google TV / Fire TV / Shield, Roku, smart
 //     TVs (Samsung Tizen, LG webOS, Vizio, Hisense, Sony...), game consoles
@@ -18,11 +18,13 @@ import (
 //   - Web: Plex Web in any browser.
 //   - Mobile: Plex for iOS / Android phones and tablets.
 //
-// Unknown clients fall back on their platform, then on DeviceWeb.
+// Cross-platform apps use the available platform and hardware clues before
+// falling back to an app default. Unknown clients fall back to DeviceWeb.
 func ClassifyDevice(product, platform, device string) string {
-	p := strings.ToLower(strings.TrimSpace(product))
-	pl := strings.ToLower(strings.TrimSpace(platform))
-	d := strings.ToLower(strings.TrimSpace(device))
+	normalize := func(s string) string {
+		return strings.Join(strings.Fields(deviceSeparators.Replace(strings.ToLower(s))), " ")
+	}
+	p, pl, d := normalize(product), normalize(platform), normalize(device)
 	all := p + " | " + pl + " | " + d
 	has := func(s string, subs ...string) bool {
 		for _, sub := range subs {
@@ -39,24 +41,46 @@ func ClassifyDevice(product, platform, device string) string {
 		return DeviceDesktop
 	}
 	// Living-room devices.
-	if has(all, "apple tv", "appletv", "tvos", "android tv", "androidtv", "google tv", "fire tv", "firetv",
+	if pl == "tv" || d == "tv" || has(all, "apple tv", "appletv", "tvos", "android tv", "androidtv", "google tv", "googletv", "fire tv", "firetv",
 		"(tv)", "shield", "roku", "tizen", "webos", "netcast", "vizio", "smartcast", "hisense", "vidaa",
 		"xbox", "playstation", "ps4", "ps5", "chromecast", "tivo", "xfinity", "comcast", "bravia",
-		"smart tv", "smarttv", "plex for samsung", "plex for lg", "panasonic", "philips", "toshiba") {
+		"smart tv", "smarttv", "plex for samsung", "plex for lg", "panasonic", "philips", "toshiba") ||
+		has(p, "emby for tv") {
 		return DeviceTV
 	}
 	// Amazon Fire TV model numbers ("AFTMM", "AFTKA") and Android TV boxes.
 	if IsFireTV("", device) {
 		return DeviceTV
 	}
-	if has(p, "plex web") || has(pl, "chrome", "safari", "firefox", "edge", "opera", "web") {
+	if has(p, "plex web", "jellyfin web", "emby web") {
 		return DeviceWeb
 	}
-	if has(all, "ios", "iphone", "ipad", "ipod", "android", "mobile", "tablet") {
+	if pl == "desktop" || d == "desktop" || p == "jmp" ||
+		has(p, "jellyfin media player", "jellyfin desktop", "emby theater", "emby theatre") {
+		return DeviceDesktop
+	}
+	if has(pl, "chrome", "safari", "firefox", "edge", "opera", "web") {
+		return DeviceWeb
+	}
+	if has(all, "ios", "iphone", "ipad", "ipod", "mobile", "tablet") {
+		return DeviceMobile
+	}
+	// Wholphin may report only Android even on a TV.
+	if has(p, "wholphin") {
+		return DeviceTV
+	}
+	if has(all, "android") {
 		return DeviceMobile
 	}
 	if has(pl, "windows", "macos", "mac os", "osx", "linux") {
 		return DeviceDesktop
+	}
+	if has(p, "swiftfin", "findroid", "streamyfin") {
+		return DeviceMobile
+	}
+	// Infuse's Apple TV client can send a product-only agent and a custom name.
+	if has(p, "infuse") {
+		return DeviceTV
 	}
 	return DeviceWeb
 }
@@ -105,7 +129,7 @@ func NewHubContext(now time.Time, product, platform, device string) HubContext {
 }
 
 // Bucket is a stable cache key for the context's coarse shape:
-// "section/device/daypart/weekday|weekend".
+// "section/daypart/weekday|weekend".
 func (hc HubContext) Bucket() string {
 	wk := "weekday"
 	if hc.Weekend {
@@ -115,15 +139,15 @@ func (hc HubContext) Bucket() string {
 	if hc.SectionID > 0 {
 		sec = "s" + strconv.Itoa(hc.SectionID)
 	}
-	return sec + "/" + hc.Device + "/" + hc.Daypart + "/" + wk
+	return sec + "/" + hc.Daypart + "/" + wk
 }
 
 // IsFireTV reports an Amazon Fire TV. The Plex app there calls itself
 // "Plex for Android (TV)"; the device header carries the model number
-// ("AFTKRT", "AFTMM"), or a name that says Fire TV.
+// ("AFTKRT", "AFTMM", "AFTMA08C15"), or a name that says Fire TV.
 func IsFireTV(product, device string) bool {
 	d := strings.ToLower(strings.TrimSpace(device))
-	if strings.HasPrefix(d, "aft") && len(d) <= 8 {
+	if strings.HasPrefix(d, "aft") && (len(d) <= 8 || d == "aftma08c15") {
 		return true
 	}
 	all := strings.ToLower(product + " " + device)

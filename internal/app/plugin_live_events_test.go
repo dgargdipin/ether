@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/screens"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -187,7 +188,11 @@ func TestPluginLiveEventsConsoleEndpoint(t *testing.T) {
 		t.Fatalf("insert programme: %v", err)
 	}
 
-	a := &App{db: db, cfg: cfgStore, log: log, livetv: ltv}
+	publish, err := screens.NewPublishStore(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db, cfg: cfgStore, log: log, livetv: ltv, screenPublish: publish}
 	a.pluginsRT = &pluginRuntime{mgr: mgr, screens: a.buildScreensService(mgr)}
 	a.buildLiveEvents()
 	defer a.liveEvents.Close()

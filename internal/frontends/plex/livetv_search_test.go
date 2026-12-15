@@ -178,8 +178,8 @@ func TestLiveChannelSearchContractAndPolicy(t *testing.T) {
 	if err := service.SavePolicy(ctx, livetv.Policy{UserID: friendUser.ID, Restricted: true}); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.request(t, "GET", path+"Lantern", map[string]string{"X-Plex-Token": friendToken}); r.Code != 404 {
-		t.Fatalf("restricted search: %d", r.Code)
+	if mc := request("Lantern", friendToken); mc["size"] != float64(0) {
+		t.Fatalf("restricted search: %#v", mc)
 	}
 	if err := service.SavePolicy(ctx, livetv.Policy{UserID: friendUser.ID, MaxRating: "G"}); err != nil {
 		t.Fatal(err)
@@ -190,8 +190,8 @@ func TestLiveChannelSearchContractAndPolicy(t *testing.T) {
 	if err := service.SavePolicy(ctx, livetv.Policy{UserID: friendUser.ID, Disabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.request(t, "GET", path+"Lantern", map[string]string{"X-Plex-Token": friendToken}); r.Code != 404 {
-		t.Fatalf("disabled search: %d", r.Code)
+	if mc := request("Lantern", friendToken); mc["size"] != float64(0) {
+		t.Fatalf("disabled search: %#v", mc)
 	}
 	if r := f.request(t, "GET", path+strings.Repeat("a", 257), nil); r.Code != 400 {
 		t.Fatalf("oversize query: %d", r.Code)
@@ -200,8 +200,8 @@ func TestLiveChannelSearchContractAndPolicy(t *testing.T) {
 	if _, err := service.SaveChannel(ctx, ch); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.request(t, "GET", path+"Lantern", map[string]string{"X-Plex-Token": ownerToken}); r.Code != 404 {
-		t.Fatalf("disabled channel search: %d", r.Code)
+	if mc := request("Lantern", ownerToken); mc["size"] != float64(0) {
+		t.Fatalf("disabled channel search: %#v", mc)
 	}
 }
 

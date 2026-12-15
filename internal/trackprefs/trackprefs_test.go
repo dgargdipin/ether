@@ -580,3 +580,59 @@ func TestWantedLanguageCommentaryLosesToOriginal(t *testing.T) {
 		t.Fatalf("commentary only: pick = %d, want 0", got)
 	}
 }
+
+func TestSelectSignsWithNoSingleLanguage(t *testing.T) {
+	ctx := context.Background()
+	svc := New(store.OpenTest(t))
+	info := core.MediaInfo{Streams: []core.StreamInfo{
+		{Type: "audio", Language: "eng"},
+		{Type: "subtitle", Language: "eng", Codec: "ass", Title: "Femme (Modified)"},
+		{Type: "subtitle", Language: "zxx", Codec: "hdmv_pgs_subtitle", Title: "Official Signs Songs", Default: true},
+		{Type: "subtitle", Language: "zxx", Codec: "ass", Title: "Femme (Signs Songs) (Modified)"},
+		{Type: "subtitle", Language: "eng", Codec: "hdmv_pgs_subtitle", Title: "Official Full"},
+		{Type: "subtitle", Language: "zxx", Codec: "ass", Title: "Full Signs and Dialogue"},
+	}}
+	for _, tc := range []struct {
+		name, mode, style, audio, signs string
+		addTagged, removeFull, textPair bool
+		want                            int
+	}{
+		{name: "dub", mode: "foreign-only", audio: "eng", signs: "zxx", want: 3},
+		{name: "undetermined", mode: "forced-only", audio: "eng", signs: "und", want: 3},
+		{name: "probe cleared undetermined", mode: "forced-only", audio: "eng", want: 3},
+		{name: "multiple", mode: "always", style: "forced", audio: "eng", signs: "mul", want: 3},
+		{name: "off with foreign audio", mode: "off", audio: "jpn", signs: "zxx", want: 3},
+		{name: "tagged forced wins", mode: "forced-only", audio: "eng", signs: "zxx", addTagged: true, want: 6},
+		{name: "dialogue", mode: "foreign-only", audio: "jpn", signs: "zxx", want: 1},
+		{name: "dialogue missing", mode: "always", audio: "jpn", signs: "zxx", removeFull: true, want: -1},
+		{name: "signs without full", mode: "forced-only", audio: "eng", signs: "zxx", removeFull: true, want: 3},
+		{name: "text with a matching full counterpart", mode: "forced-only", audio: "eng", signs: "zxx", textPair: true, want: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			streams := append([]core.StreamInfo(nil), info.Streams...)
+			streams[0].Language, streams[3].Language = tc.audio, tc.signs
+			rules := Default()
+			rules.AudioLanguages = []string{"en"}
+			rules.SubtitleLanguages = []string{"en"}
+			rules.SubtitleMode = tc.mode
+			if tc.style != "" {
+				rules.SubtitleStyle = tc.style
+			}
+			if tc.removeFull {
+				streams[1].Language, streams[4].Language = "zxx", "zxx"
+				rules.SubtitleLanguages = append(rules.SubtitleLanguages, "zxx")
+			}
+			if tc.textPair {
+				streams[2].Codec = "subrip"
+				streams[4].Language = "fr"
+			}
+			if tc.addTagged {
+				streams = append(streams, core.StreamInfo{Type: "subtitle", Language: "eng", Codec: "hdmv_pgs_subtitle", Forced: true})
+			}
+			got, err := svc.selectRules(ctx, 7, core.MovieKey(1), core.MediaInfo{Streams: streams}, "ja", rules)
+			if err != nil || got.Subtitle != tc.want {
+				t.Fatalf("selection = %+v, %v, want subtitle %d", got, err, tc.want)
+			}
+		})
+	}
+}

@@ -24,8 +24,7 @@ func liveProgrammeOnAir(p frontend.LiveTVProgramme, now time.Time) bool {
 
 func (s *Server) liveSearchProgrammeMetadata(r *http.Request, c frontend.LiveTVChannel, p frontend.LiveTVProgramme, now time.Time, source string) (model.Metadata, bool) {
 	onAir := liveProgrammeOnAir(p, now)
-	md := s.liveProgrammeMetadata(c, p, onAir)
-	s.applyGuideChannelThumb(r, &md, c)
+	md := s.liveProgrammeMetadata(c, p, onAir, s.liveGuideLogo(r, c))
 	if source != "" {
 		md.Extra = append(md.Extra, model.A("source", source))
 	}
@@ -373,9 +372,6 @@ func (s *Server) searchLiveTVLibrary(r *http.Request, pr *Request, query string,
 }
 
 func (s *Server) appendLiveSearchHubs(r *http.Request, mc *model.MediaContainer, query string, limit int) {
-	if r.URL.Query().Get("sectionId") != "" {
-		return
-	}
 	pr := FromContext(r.Context())
 	search, ok := s.canSearchLiveTV(r.Context(), pr)
 	if !ok {
@@ -434,12 +430,17 @@ func (s *Server) liveSearchHubs(r *http.Request, results frontend.LiveSearchResu
 		}
 		for i, c := range results.Channels {
 			md := s.liveChannelMetadata(r, c)
+			if !ensureLiveHubThumb(&md) {
+				continue
+			}
 			md.Score = strconv.FormatFloat(reportedScore(searchScore(i, len(results.Channels))), 'f', 5, 64)
 			md.Extra = append(md.Extra, model.A("source", source))
 			hub.Metadata = append(hub.Metadata, md)
 		}
 		hub.Size = len(hub.Metadata)
-		liveHubs = append(liveHubs, hub)
+		if hub.Size > 0 {
+			liveHubs = append(liveHubs, hub)
+		}
 	}
 	parents := map[string]frontend.LiveTVChannel{}
 	for _, c := range results.ProgrammeChannels {
@@ -461,6 +462,9 @@ func (s *Server) liveSearchHubs(r *http.Request, results frontend.LiveSearchResu
 				continue
 			}
 			md, _ := s.liveSearchProgrammeMetadata(r, c, p, now, source)
+			if !ensureLiveHubThumb(&md) {
+				continue
+			}
 			if hub.Type == "" {
 				hub.Type = md.Type
 			} else if hub.Type != md.Type {

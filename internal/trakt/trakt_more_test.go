@@ -294,9 +294,13 @@ func TestQueueBoundAndPacing(t *testing.T) {
 	db, _ := store.OpenMemory(context.Background())
 	defer db.Close()
 	st := state.New(db, state.Options{})
+	defer func() { _ = st.Close(context.Background()) }()
 	c.SubscribeTo(st)
 	for i := 0; i < 10; i++ {
 		_ = st.Rate(context.Background(), 1, core.MovieKey(int64(i+1)), 5)
+	}
+	if err := st.Flush(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	c.evMu.Lock()
 	n, first := len(c.queue), c.queue[0].Key

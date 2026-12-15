@@ -2,12 +2,16 @@ package livetv
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 )
 
 // expandProgramSource runs only while saving or rebuilding background snapshots.
@@ -139,7 +143,143 @@ func (s *Service) expandProgramSource(ctx context.Context, src *ProgramSource, d
 	return items, err
 }
 
+var errDuplicateSlot = errors.New(extend.T("Two programming slots have the same ID.").Source)
+
+// Slot IDs identify both calendar entries and their graphics overrides.
+func slotIDs(c Channel) []*string {
+	ids := make([]*string, 0, len(c.Blocks)+len(c.Pins))
+	for i := range c.Blocks {
+		ids = append(ids, &c.Blocks[i].ID)
+	}
+	for i := range c.Pins {
+		ids = append(ids, &c.Pins[i].ID)
+	}
+	return ids
+}
+
+func validateSlotIDs(c Channel) error {
+	ids := slotIDs(c)
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if *id == "" {
+			continue
+		}
+		if seen[*id] {
+			return errDuplicateSlot
+		}
+		seen[*id] = true
+	}
+	return nil
+}
+
+func assignSlotIDs(c *Channel, generate func(slot, attempt int) string) {
+	ids := slotIDs(*c)
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		seen[*id] = true
+	}
+	for slot, id := range ids {
+		for attempt := 0; *id == ""; attempt++ {
+			candidate := generate(slot, attempt)
+			if !seen[candidate] {
+				*id = candidate
+				seen[candidate] = true
+			}
+		}
+	}
+}
+
+func prepareProgramming(c *Channel, now func() time.Time) error {
+	if err := validateSlotIDs(*c); err != nil {
+		return err
+	}
+	restoreLegacyFilterSelectors(c)
+	assignSlotIDs(c, func(_, _ int) string { return randomID() })
+	var today string
+	var prepare func([]ProgramSource, string, string)
+	prepare = func(sources []ProgramSource, prefix, date string) {
+		for i := range sources {
+			src := &sources[i]
+			if src.ID == "" {
+				src.ID = fmt.Sprintf("%s-source-%d", prefix, i)
+			}
+			if src.Strip || src.Kind == "lineup" {
+				if date != "" {
+					src.StartDate = date
+				} else if src.StartDate == "" {
+					if today == "" {
+						today = now().In(zoneOf(c.Timezone)).Format("2006-01-02")
+					}
+					src.StartDate = today
+				}
+			}
+			prepare(src.Sources, src.ID, date)
+		}
+	}
+	prepare(c.Sources, c.ID, "")
+	for i := range c.Blocks {
+		b := &c.Blocks[i]
+		// Older editors could submit the expanded titles as a manual source
+		// when the only change was the order of a legacy filter.
+		if b.Filter != nil && len(b.Sources) == 1 {
+			src := &b.Sources[0]
+			if src.Kind == "items" && src.ID == "" && src.Filter == nil && src.Collection == 0 && src.Order != "" {
+				src.Kind, src.Filter, src.Collection, src.Watched = "filter", b.Filter, b.Collection, b.Watched
+				src.Items = nil
+				b.Filter, b.Collection, b.Watched = nil, 0, ""
+			}
+		}
+		prepare(b.Sources, b.ID, "")
+	}
+	for i := range c.Pins {
+		p := &c.Pins[i]
+		prepare(p.Sources, p.ID, p.Date)
+	}
+	return nil
+}
+
+// Present legacy filters as selectors to the editor. Keep the block's old
+// playout settings for callers that round-trip the selector unchanged.
+func legacyFilterSelector(b Block) ProgramSource {
+	return ProgramSource{ID: b.ID + "-legacy-filter", Kind: "filter", Filter: b.Filter, Collection: b.Collection, Watched: b.Watched}
+}
+
+func presentLegacyFilterSelectors(c *Channel) {
+	for i, b := range c.Blocks {
+		if b.Filter != nil && len(b.Sources) == 0 {
+			c.Blocks = append([]Block(nil), c.Blocks...)
+			for j := i; j < len(c.Blocks); j++ {
+				block := &c.Blocks[j]
+				if block.Filter != nil && len(block.Sources) == 0 {
+					block.Sources = []ProgramSource{legacyFilterSelector(*block)}
+				}
+			}
+			return
+		}
+	}
+}
+
+func restoreLegacyFilterSelectors(c *Channel) {
+	for i := range c.Blocks {
+		b := &c.Blocks[i]
+		if b.Filter == nil || len(b.Sources) == 0 {
+			continue
+		}
+		legacy := legacyFilterSelector(*b)
+		if len(b.Sources) == 1 && reflect.DeepEqual(b.Sources[0], legacy) {
+			b.Sources = nil
+			continue
+		}
+		if slices.ContainsFunc(b.Sources, func(src ProgramSource) bool { return src.ID == legacy.ID }) {
+			b.Filter, b.Collection, b.Watched = nil, 0, ""
+		}
+	}
+}
+
 func validateProgramming(c *Channel, check func([]Item) error) error {
+	if err := validateSlotIDs(*c); err != nil {
+		return err
+	}
 	var sources func([]ProgramSource, int) error
 	sources = func(list []ProgramSource, depth int) error {
 		if depth > 8 || len(list) > 100 {
@@ -262,10 +402,7 @@ func validateProgramming(c *Channel, check func([]Item) error) error {
 			return err
 		}
 		for _, other := range c.Pins[i+1:] {
-			if p.Date != other.Date {
-				continue
-			}
-			if blocksOverlap(Block{Start: p.Start, End: p.End, Days: p.Days}, Block{Start: other.Start, End: other.End, Days: other.Days}) {
+			if pinsOverlap(p, other) {
 				return fmt.Errorf("pinned slots must not overlap")
 			}
 		}

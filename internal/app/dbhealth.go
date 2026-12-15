@@ -13,6 +13,7 @@ import (
 // it: GET /ether/api/cluster/ (field "database") and
 // GET /ether/api/status/database.
 type databaseHealth struct {
+	Engine string `json:"engine,omitempty"`
 	// Clustered is false on a standalone (SQLite) server, which reports
 	// nothing else.
 	Clustered bool `json:"clustered"`
@@ -32,16 +33,24 @@ type databaseHealth struct {
 	Outboxes []store.OutboxStatus `json:"outboxes,omitempty"`
 	// Message is a one-line summary for the owner.
 	Message string `json:"message,omitempty"`
-	// Integrity is the last check of a SQLite database for damage (at
-	// start and in daily maintenance); absent until the first one ran.
-	Integrity *store.Integrity `json:"integrity,omitempty"`
+	// Integrity is the last SQLite check for damage in this process.
+	// Checks run during maintenance, on demand, or after a restore.
+	Integrity *store.Integrity    `json:"integrity,omitempty"`
+	SQLite    *store.SQLiteHealth `json:"sqlite,omitempty"`
 }
 
 func (a *App) databaseHealth() databaseHealth {
-	if !a.clustered() {
-		return databaseHealth{State: "ok", Reachable: true, Integrity: a.integrity.Load()}
+	if a.dbAvail == nil {
+		h := databaseHealth{Engine: "sqlite", State: "ok", Reachable: true, Integrity: a.integrity.Load(), SQLite: a.sqliteHealth()}
+		if h.SQLite != nil {
+			h.State, h.Reachable = h.SQLite.State, h.SQLite.State == "ok"
+		}
+		if h.Integrity != nil && !h.Integrity.OK {
+			h.State = "degraded"
+		}
+		return h
 	}
-	h := databaseHealth{Clustered: true}
+	h := databaseHealth{Engine: "postgres", Clustered: a.clustered()}
 	av := a.dbAvail.State()
 	h.Reachable, h.LastError = av.Reachable, av.LastError
 	if !av.DownSince.IsZero() {
@@ -84,6 +93,14 @@ func (a *App) databaseHealth() databaseHealth {
 	return h
 }
 
+func (a *App) sqliteHealth() *store.SQLiteHealth {
+	if a.sqliteMonitor == nil {
+		return nil
+	}
+	h := a.sqliteMonitor.Snapshot()
+	return &h
+}
+
 func (a *App) databaseStatus(context.Context) any { return a.databaseHealth() }
 
 // storageStatus is the playback data folder's filesystem and whether cache
@@ -120,4 +137,28 @@ func (a *App) checkDatabase(ctx context.Context) (any, error) {
 	}
 	a.recordIntegrity(res)
 	return a.databaseHealth(), nil
+}
+
+// A standalone PostgreSQL server has no heartbeat. Probe connectivity so
+// held progress writes can resume even when the server is otherwise idle.
+func (a *App) monitorStandalonePostgres(ctx context.Context) {
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			check, cancel := context.WithTimeout(ctx, 2*time.Second)
+			err := a.db.PingContext(check)
+			cancel()
+			if ctx.Err() == nil {
+				if err == nil {
+					a.dbAvail.OK()
+				} else {
+					a.dbAvail.Fail(err)
+				}
+			}
+		}
+	}
 }

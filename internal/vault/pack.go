@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -25,25 +24,21 @@ const (
 	vaultQuotaRecoverPercent = 70.0
 )
 
-type trackKey struct {
-	key     Key
-	season  int
-	episode int
+type quotaCap struct {
+	bytes   int64
+	checked atomic.Bool
 }
-
-const maxVaultTrackCache = 4096
 
 type library struct {
 	Options
-	capBytes     atomic.Int64 // 0 = no limit
-	quotaWarned  atomic.Bool
-	mu           sync.Mutex // writer name and transaction ordering on standalone SQLite
-	writer       string
-	cacheMu      sync.Mutex
-	cache        []cached
-	trackMu      sync.RWMutex
-	tracks       map[trackKey]core.MediaInfo
-	tracksLoaded bool
+	cap         atomic.Pointer[quotaCap] // nil = no limit
+	quotaWarned atomic.Bool
+	mu          sync.Mutex // writer name and transaction ordering on standalone SQLite
+	writer      string
+	cacheMu     sync.Mutex
+	cache       []cached
+	holdsMu     sync.Mutex
+	holds       map[string]int
 }
 
 func (v *library) publishEvent(eventType string, payload any, opts ...events.EnvelopeOption) {
@@ -94,6 +89,7 @@ var (
 	_ Capper        = (*library)(nil)
 	_ TrackStore    = (*library)(nil)
 	_ AliasResolver = (*library)(nil)
+	_ Holder        = (*library)(nil)
 )
 
 func Open(ctx context.Context, o Options) (Store, error) {
@@ -110,14 +106,62 @@ func Open(ctx context.Context, o Options) (Store, error) {
 		return nil, err
 	}
 	lib := &library{Options: o}
-	lib.capBytes.Store(max(o.CapBytes, 0))
-	lib.preloadTracks(ctx)
+	lib.SetCapBytes(o.CapBytes)
 	return lib, nil
 }
 
 // SetCapBytes implements Capper. A lower cap takes effect at the next
 // store; nothing is evicted eagerly.
-func (v *library) SetCapBytes(n int64) { v.capBytes.Store(max(n, 0)) }
+func (v *library) SetCapBytes(n int64) {
+	if n <= 0 {
+		v.cap.Store(nil)
+	} else if current := v.cap.Load(); current == nil || current.bytes != n {
+		v.cap.Store(&quotaCap{bytes: n})
+	}
+}
+
+func (v *library) capBytes() int64 {
+	if cap := v.cap.Load(); cap != nil {
+		return cap.bytes
+	}
+	return 0
+}
+
+// Hold implements Holder. Held IDs are excluded from quota eviction until
+// released.
+func (v *library) Hold(ids ...string) func() {
+	var held []string
+	for _, id := range ids {
+		if id != "" {
+			held = append(held, id)
+		}
+	}
+	if len(held) == 0 {
+		return func() {}
+	}
+	v.holdsMu.Lock()
+	if v.holds == nil {
+		v.holds = make(map[string]int, len(held))
+	}
+	for _, id := range held {
+		v.holds[id]++
+	}
+	v.holdsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			v.holdsMu.Lock()
+			for _, id := range held {
+				if n := v.holds[id] - 1; n > 0 {
+					v.holds[id] = n
+				} else {
+					delete(v.holds, id)
+				}
+			}
+			v.holdsMu.Unlock()
+		})
+	}
+}
 func (v *library) node() string {
 	if v.Shared {
 		return ""
@@ -261,10 +305,6 @@ func (v *library) DropCache() {
 	v.cacheMu.Lock()
 	v.cache = nil
 	v.cacheMu.Unlock()
-	v.trackMu.Lock()
-	v.tracks = nil
-	v.tracksLoaded = false
-	v.trackMu.Unlock()
 }
 func (v *library) InstallFrame(ctx context.Context, k Key, b []byte) error {
 	if len(b) > 64<<20 || !check(b) {

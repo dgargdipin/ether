@@ -100,6 +100,8 @@ func (s *Server) handleHistoryTop(w http.ResponseWriter, r *http.Request) {
 		counts[h.Key] = h
 	}
 	titles := s.getTitles(r.Context(), keys)
+	ctx := s.withRatingBatch(r.Context(), pr.User, titles)
+	vis := s.visibilityCtx(ctx)
 	// Fetch is batched; retain the rank selected by the statistics index.
 	byKey := map[frontend.RatingKey]frontend.Title{}
 	for _, t := range titles {
@@ -107,7 +109,7 @@ func (s *Server) handleHistoryTop(w http.ResponseWriter, r *http.Request) {
 	}
 	titles = nil
 	for _, k := range keys {
-		if t, ok := byKey[k]; ok && s.visibleTitle(r.Context(), pr.User, &t) {
+		if t, ok := byKey[k]; ok && s.visibleTitleWith(ctx, vis, pr.User, &t) {
 			titles = append(titles, t)
 		}
 	}

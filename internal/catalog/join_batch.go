@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // joinBatch replaces the facet and credit rows of every title a transaction
@@ -18,12 +19,13 @@ import (
 // viewer-policy triggers and touches each index. A title appearing twice is
 // written in order (the batch flushes before the repeat).
 type joinBatch struct {
-	titles []core.Title
-	keys   map[int64]bool
+	titles  []core.Title
+	keys    map[int64]bool
+	tracked map[int64]*bool
 	// personFold: the person-name triggers honour the bulk marker, so new
 	// credits are counted by foldPersonNames instead. bulk: the
 	// transaction already holds the marker (a title fold).
-	personFold, bulk bool
+	personFold, bulk, postgres bool
 }
 
 // orRows matches n rows by their full key: "(key=? AND col=?) OR ...". Each
@@ -51,7 +53,7 @@ func hasJoins(t *core.Title) bool {
 		t.Cast != nil || t.Directors != nil || t.Writers != nil || t.Crew != nil
 }
 
-func (b *joinBatch) add(ctx context.Context, tx *sql.Tx, t core.Title, now int64) error {
+func (b *joinBatch) add(ctx context.Context, tx *sql.Tx, t core.Title, now int64, changed *bool) error {
 	if !hasJoins(&t) {
 		return nil
 	}
@@ -65,14 +67,24 @@ func (b *joinBatch) add(ctx context.Context, tx *sql.Tx, t core.Title, now int64
 		b.keys = map[int64]bool{}
 	}
 	b.titles = append(b.titles, t)
-	b.keys[int64(t.Key)] = true
+	key := int64(t.Key)
+	b.keys[key] = true
+	if changed != nil {
+		if b.tracked == nil {
+			b.tracked = make(map[int64]*bool)
+		}
+		b.tracked[key] = changed
+	}
 	return nil
 }
 
 // facetTables are the one-value-per-row facets a title upsert replaces.
-var facetTables = []struct{ table, col string }{
-	{"catalog_genres", "genre"}, {"catalog_keywords", "keyword"}, {"catalog_alt_titles", "title"},
-	{"catalog_studios", "studio"}, {"catalog_countries", "country"},
+var facetTables = []struct{ table, col, foldCol string }{
+	{"catalog_genres", "genre", "genre_fold"},
+	{"catalog_keywords", "keyword", "keyword_fold"},
+	{"catalog_alt_titles", "title", ""},
+	{"catalog_studios", "studio", "studio_fold"},
+	{"catalog_countries", "country", "country_fold"},
 }
 
 func titleFacets(t *core.Title) [][]string {
@@ -85,21 +97,25 @@ const joinChunk = 100
 
 func (b *joinBatch) flush(ctx context.Context, tx *sql.Tx, now int64) error {
 	titles := b.titles
-	b.titles, b.keys = nil, nil
+	tracked := b.tracked
+	b.titles, b.keys, b.tracked = nil, nil, nil
 	if len(titles) == 0 {
 		return nil
 	}
 	changed := map[int64]bool{}
-	if err := writeFacets(ctx, tx, titles, changed); err != nil {
+	if err := writeFacets(ctx, tx, titles, changed, b.postgres); err != nil {
 		return err
 	}
-	if err := writeCredits(ctx, tx, titles, changed, b.personFold, b.bulk); err != nil {
+	if err := writeCredits(ctx, tx, titles, changed, b.personFold, b.bulk, b.postgres); err != nil {
 		return err
 	}
 	var keys []any
 	for _, t := range titles {
 		if k := int64(t.Key); changed[k] {
 			keys = append(keys, k)
+			if outcome := tracked[k]; outcome != nil {
+				*outcome = true
+			}
 			delete(changed, k)
 		}
 	}
@@ -112,7 +128,7 @@ func (b *joinBatch) flush(ctx context.Context, tx *sql.Tx, now int64) error {
 	return nil
 }
 
-func writeFacets(ctx context.Context, tx *sql.Tx, titles []core.Title, changed map[int64]bool) error {
+func writeFacets(ctx context.Context, tx *sql.Tx, titles []core.Title, changed map[int64]bool, postgres bool) error {
 	var keys []any
 	for i := range titles {
 		for _, f := range titleFacets(&titles[i]) {
@@ -197,10 +213,25 @@ func writeFacets(ctx context.Context, tx *sql.Tx, titles []core.Title, changed m
 				return err
 			}
 		}
-		for start := 0; start < len(added); start += joinChunk * 2 {
-			part := added[start:min(start+joinChunk*2, len(added))]
-			if _, err := tx.ExecContext(ctx, `INSERT INTO `+f.table+`(key,`+f.col+`) VALUES `+valueRows(len(part)/2, 2)+` ON CONFLICT DO NOTHING`, part...); err != nil {
-				return err
+		if !postgres && f.foldCol != "" {
+			for start := 0; start < len(added); start += joinChunk * 2 {
+				part := added[start:min(start+joinChunk*2, len(added))]
+				rows := len(part) / 2
+				args := make([]any, 0, rows*3)
+				for j := 0; j < len(part); j += 2 {
+					v := part[j+1].(string)
+					args = append(args, part[j], v, store.FoldColumnValue(v))
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO `+f.table+`(key,`+f.col+`,`+f.foldCol+`) VALUES `+valueRows(rows, 3)+` ON CONFLICT DO NOTHING`, args...); err != nil {
+					return err
+				}
+			}
+		} else {
+			for start := 0; start < len(added); start += joinChunk * 2 {
+				part := added[start:min(start+joinChunk*2, len(added))]
+				if _, err := tx.ExecContext(ctx, `INSERT INTO `+f.table+`(key,`+f.col+`) VALUES `+valueRows(len(part)/2, 2)+` ON CONFLICT DO NOTHING`, part...); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -227,7 +258,7 @@ func hasCredits(t *core.Title) bool {
 // writeCredits makes each title's stored credits exactly its cast and crew.
 // The first credit of a (person, kind, role) wins, as INSERT ... DO NOTHING
 // kept it.
-func writeCredits(ctx context.Context, tx *sql.Tx, titles []core.Title, changed map[int64]bool, personFold, bulk bool) error {
+func writeCredits(ctx context.Context, tx *sql.Tx, titles []core.Title, changed map[int64]bool, personFold, bulk, postgres bool) error {
 	type titleCredits struct {
 		key   int64
 		want  map[creditKey]*creditRow
@@ -346,6 +377,28 @@ func writeCredits(ctx context.Context, tx *sql.Tx, titles []core.Title, changed 
 		}
 		if !bulk {
 			if err := endBulk(ctx, tx); err != nil {
+				return err
+			}
+		}
+	}
+	if !postgres {
+		// Populate SQLite name_fold for non-ASCII people written through the
+		// per-row credit triggers (non-bulk inserts or credit renames).
+		seenFold := map[int64]string{}
+		for _, tc := range batch {
+			for _, k := range tc.order {
+				w := tc.want[k]
+				if k.person <= 0 || w.name == "" || store.IsASCII(w.name) {
+					continue
+				}
+				if w.update || (w.inserted && !fold) {
+					seenFold[k.person] = w.name
+				}
+			}
+		}
+		for pid, name := range seenFold {
+			folded := strings.ToLower(name)
+			if _, err := tx.ExecContext(ctx, `UPDATE catalog_person_names SET name_fold=? WHERE person_tmdb=? AND name=? AND (name_fold IS NULL OR name_fold<>?)`, folded, pid, name, folded); err != nil {
 				return err
 			}
 		}

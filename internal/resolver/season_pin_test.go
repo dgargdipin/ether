@@ -35,6 +35,15 @@ func (c seasonCatalog) Children(_ context.Context, key core.RatingKey) ([]core.T
 	return nil, core.ErrNotFound
 }
 
+type incompleteSeasonIndexer struct{ *rescueFakeIndexer }
+
+func (i incompleteSeasonIndexer) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+	if req.Episode == 2 {
+		return nil, context.DeadlineExceeded
+	}
+	return i.rescueFakeIndexer.Search(ctx, req)
+}
+
 func TestConsoleSeasonReleasesAndBatchPin(t *testing.T) {
 	ctx := context.Background()
 	db := openTestDB(t)
@@ -99,7 +108,7 @@ func TestConsoleSeasonReleasesAndBatchPin(t *testing.T) {
 		fakeIndexer: &fakeIndexer{releases: []core.Release{ep1Single, ep2Single}},
 		rescued:     []core.Release{seasonPack},
 	}
-	svc := New(idx, fakeHealth{}, db, testCfg(), Options{})
+	svc := New(incompleteSeasonIndexer{idx}, fakeHealth{}, db, testCfg(), Options{})
 	defer svc.Close()
 
 	var mu sync.Mutex
@@ -161,7 +170,10 @@ func TestConsoleSeasonReleasesAndBatchPin(t *testing.T) {
 	if len(seasonRes.Episodes) != 2 {
 		t.Fatalf("expected 2 aired episodes (excluding future ep3), got %d: %+v", len(seasonRes.Episodes), seasonRes.Episodes)
 	}
-	if seasonRes.Episodes[0].Winner != "ep1-web" || seasonRes.Episodes[1].Winner != "ep2-web" {
+	if !seasonRes.Partial {
+		t.Fatal("the expired episode lookup should be reported as partial")
+	}
+	if seasonRes.Episodes[0].Winner != "ep1-web" || seasonRes.Episodes[1].Winner != core.TargetReleaseID("s01-pack", core.ReleaseTarget{Season: 1, Episode: 2}) {
 		t.Fatalf("unexpected per-episode winners: ep1=%q ep2=%q", seasonRes.Episodes[0].Winner, seasonRes.Episodes[1].Winner)
 	}
 	for _, ep := range seasonRes.Episodes {

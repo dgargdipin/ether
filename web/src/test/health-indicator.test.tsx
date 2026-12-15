@@ -2,39 +2,41 @@ import { fireEvent, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { renderApp } from "./harness";
 
-/** Open the full health detail from the header pill. */
+/** Follow the header pill to Problems, then open the full health detail from its status line. */
 async function openHealthDetail(status: string): Promise<HTMLElement> {
+  fireEvent.click(await screen.findByRole("link", { name: `Server health: ${status}` }));
   fireEvent.click(await screen.findByRole("button", { name: `Server health: ${status}` }));
   return screen.findByRole("dialog");
 }
 
 describe("health reporting", () => {
-  it.each(["/", "/maintenance/health"])(
+  it.each(["/", "/problems"])(
     "keeps hosted policy notices out of attention at %s",
     async (path) => {
       const notice =
         "Video encoding is disabled by operator policy. Hardware acceleration probing was skipped.";
       renderApp(path, { hostedHealth: true, hwaccel: { notice, noticeInformational: true } });
+      if (path === "/") {
+        await screen.findByRole("link", { name: "Server health: All healthy" });
+        const health = (await screen.findByText("Health")).closest("section")!;
+        expect(within(health).getByText("All healthy")).toBeInTheDocument();
+        expect(within(health).getByText("Not needed")).toBeInTheDocument();
+      }
       const detail = await openHealthDetail("All healthy");
       expect(within(detail).queryByRole("region", { name: "Needs attention" })).toBeNull();
       expect(within(detail).getByText(notice)).toBeInTheDocument();
       expect(within(detail).getByText("Off")).toBeInTheDocument();
       expect(within(detail).getAllByText("Not needed").length).toBeGreaterThan(0);
       expect(screen.queryByText("Certificate reissue pending")).toBeNull();
-      if (path === "/") {
-        const health = screen.getByText("Health").closest("section")!;
-        expect(within(health).getByText("All healthy")).toBeInTheDocument();
-        expect(within(health).getByText("Not needed")).toBeInTheDocument();
-      }
     },
   );
 
   it("shows a verified plex.direct certificate as valid", async () => {
     renderApp("/");
-    const trigger = await screen.findByRole("button", {
+    const trigger = await screen.findByRole("link", {
       name: "Server health: All healthy",
     });
-    const health = screen.getByText("Health").closest("section")!;
+    const health = (await screen.findByText("Health")).closest("section")!;
     expect(within(health).getByText("Valid")).toBeInTheDocument();
     expect(within(health).getByText("plex.direct")).toBeInTheDocument();
     expect(within(health).getByText("All healthy")).toBeInTheDocument();
@@ -42,8 +44,7 @@ describe("health reporting", () => {
     expect(screen.queryByText("Status incomplete")).toBeNull();
     // The header pill and the Overview pill give the same verdict.
     expect(trigger).toHaveTextContent("All healthy");
-    fireEvent.click(trigger);
-    const detail = await screen.findByRole("dialog");
+    const detail = await openHealthDetail("All healthy");
     expect(within(detail).getByText("Server health")).toBeInTheDocument();
     const certificate = within(detail).getByText("plex.direct").closest("a")!;
     expect(within(certificate).getByText("Valid")).toBeInTheDocument();
@@ -55,7 +56,7 @@ describe("health reporting", () => {
         "Expiry alone does not verify certificate trust or device association.",
       ),
     ).toBeNull();
-    expect(screen.queryByRole("button", { name: "Server health: Checking…" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Server health: Checking…" })).toBeNull();
   });
 
   it("shows Checking only until the initial dashboard response arrives", async () => {
@@ -72,13 +73,13 @@ describe("health reporting", () => {
     });
     try {
       expect(
-        await screen.findByRole("button", { name: "Server health: Checking…" }),
+        await screen.findByRole("link", { name: "Server health: Checking…" }),
       ).toBeInTheDocument();
     } finally {
       release();
     }
     expect(
-      await screen.findByRole("button", { name: "Server health: All healthy" }),
+      await screen.findByRole("link", { name: "Server health: All healthy" }),
     ).toBeInTheDocument();
   });
 
@@ -90,10 +91,8 @@ describe("health reporting", () => {
           ? new Response(JSON.stringify({ error: { message: "offline" } }), { status: 503 })
           : original(input, init);
     });
-    expect(
-      await screen.findByRole("button", { name: "Server health: Problem" }),
-    ).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Server health: Checking…" })).toBeNull();
+    expect(await screen.findByRole("link", { name: "Server health: Problem" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Server health: Checking…" })).toBeNull();
   });
 
   it("still reports expired certificates as a problem", async () => {
@@ -108,7 +107,7 @@ describe("health reporting", () => {
       };
     });
     expect(
-      await screen.findByRole("button", { name: "Server health: 1 to fix" }),
+      await screen.findByRole("link", { name: "Server health: 1 to fix" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Certificate expired")).toBeInTheDocument();
   });
@@ -167,7 +166,7 @@ describe("health reporting", () => {
       };
     });
     expect(
-      await screen.findByRole("button", { name: "Server health: Status incomplete" }),
+      await screen.findByRole("link", { name: "Server health: Status incomplete" }),
     ).toBeInTheDocument();
     expect(screen.getAllByText("Not reported").length).toBeGreaterThan(0);
   });
@@ -184,7 +183,7 @@ describe("health reporting", () => {
       };
     });
     expect(
-      await screen.findByRole("button", { name: "Server health: 1 to fix" }),
+      await screen.findByRole("link", { name: "Server health: 1 to fix" }),
     ).toBeInTheDocument();
     expect(screen.getByText("plex.tv rejects this server's sign-in")).toBeInTheDocument();
   });
@@ -222,7 +221,7 @@ describe("health reporting", () => {
       };
     });
     expect(
-      await screen.findByRole("button", { name: "Server health: Status incomplete" }),
+      await screen.findByRole("link", { name: "Server health: Status incomplete" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Certificate dates are incomplete")).toBeInTheDocument();
     expect(screen.queryByText("Not verified")).toBeNull();
@@ -241,7 +240,7 @@ describe("health reporting", () => {
       };
     });
     expect(
-      await screen.findByRole("button", { name: "Server health: 1 to fix" }),
+      await screen.findByRole("link", { name: "Server health: 1 to fix" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Certificate is not valid yet")).toBeInTheDocument();
     expect(screen.queryByText("Not verified")).toBeNull();
@@ -265,6 +264,6 @@ describe("health reporting", () => {
     });
     const detail = await openHealthDetail("2 things to set up");
     expect(within(detail).getByRole("region", { name: "To set up" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Server health: Problem" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Server health: Problem" })).toBeNull();
   });
 });

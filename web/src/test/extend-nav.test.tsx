@@ -65,7 +65,12 @@ describe("registry navigation", () => {
     ]);
     expect(groups[3]!.items.map((i) => i.href)).toEqual(["/apps", "/services", "/plugins"]);
     expect(groups[4]!.items.map((i) => i.href)).toEqual(["/notifications", "/flows"]);
-    expect(groups[5]!.items.map((i) => i.href)).toEqual(["/server", "/cluster", "/maintenance"]);
+    expect(groups[5]!.items.map((i) => i.href)).toEqual([
+      "/server",
+      "/problems",
+      "/cluster",
+      "/maintenance",
+    ]);
     // Mobile tab bar membership is unchanged.
     const mobile = groups.flatMap((g) => g.items).filter((i) => i.mobile);
     expect(mobile.map((i) => i.href)).toEqual(["/", "/activity", "/viewers", "/collections"]);

@@ -120,12 +120,19 @@ func (i *instance) systemConnections(w http.ResponseWriter, r *http.Request) {
 		"server_id": i.id, "current": map[string]string{"kind": "default"}, "endpoints": endpoints})
 }
 
-func (i *instance) branding(w http.ResponseWriter, _ *http.Request) {
+func (i *instance) branding(w http.ResponseWriter, r *http.Request) {
 	var settings frontend.Settings
 	if i.host.Config != nil {
 		settings = i.host.Config()
 	}
-	reply(w, http.StatusOK, map[string]any{"server_name": frontend.AdvertisedName(settings), "login_subtitle": "", "storage_available": false})
+	// The sign-in screen greets everyone with the season's greeting.
+	subtitle := ""
+	if i.host.Season != nil {
+		if season := i.host.Season(r.Context(), 0, "silo"); season != nil {
+			subtitle = season.Greeting
+		}
+	}
+	reply(w, http.StatusOK, map[string]any{"server_name": frontend.AdvertisedName(settings), "login_subtitle": subtitle, "storage_available": false})
 }
 func (i *instance) setup(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, map[string]any{"needs_setup": false, "wizard_completed": true})

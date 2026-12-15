@@ -351,7 +351,7 @@ func TestPluginRecordPushKeepsPluginNamespace(t *testing.T) {
 		reg.byID[id] = &docPlugin{pluginID: id}
 	}
 	svc := NewService(ServiceOptions{Documents: reg})
-	signals, unwatch := svc.watchPlugins([]string{first, second}, 1)
+	signals, unwatch := svc.watchPlugins([]string{first, second}, 1, nil)
 	defer unwatch()
 
 	source := &readCtx{s: svc, t: target{plugin: reg.byID[first]}, records: map[string]any{}}
@@ -369,7 +369,8 @@ func TestPluginRecordPushKeepsPluginNamespace(t *testing.T) {
 		if n, err := svc.PutRecords(ctx, id, []PutRecord{{Type: "story", ID: "one:two", Value: id}}); err != nil || n != 1 {
 			t.Fatalf("push from %s = %d, %v", id, n, err)
 		}
-		pushed := <-signals
+		<-signals.wake
+		pushed := svc.pushes.take(signals)
 		for key, entry := range pushed.records {
 			if (key == firstKey) != (id == first) || entry.Value != id {
 				t.Fatalf("push from %s used key %q and value %v", id, key, entry.Value)

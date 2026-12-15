@@ -25,6 +25,13 @@ type workerInput struct {
 	forgetAt time.Time // forgetTerminal grace deadline
 }
 
+func (v *workerInput) close() {
+	v.cancel()
+	_ = v.gateway.Close()
+	<-v.done
+	v.client.Close()
+}
+
 func remoteIdentity(rt Route) remotetranscode.Identity {
 	return remotetranscode.Identity{Controller: rt.Fence.Controller.Boot, Worker: rt.Fence.Target.Boot, Session: rt.Fence.Session, Generation: uint64(rt.Fence.Generation)}
 }
@@ -82,7 +89,7 @@ func (r *Runtime) authorizeWorker(ctx context.Context, peer, op string, id remot
 		info.Keyframes = append([]core.KeyframePoint(nil), start.Keyframes...)
 		// ManifestSessionID is set only by the primitive after request admission;
 		// the external SupportsRequest gate intentionally rejects caller markers.
-		request := core.HLSRequest{MediaGeneration: start.MediaGeneration, Ramp: start.Ramp, Resume: start.Resume, SessionID: id.Session, ReleaseID: start.ReleaseID, Info: info, Decision: start.Decision, Protocol: start.Protocol, StartOffset: start.Offset, SegmentDuration: start.SegmentDuration, PMSDASH: start.PMSDASH, SoftSubtitleStream: start.SoftSubtitleStream, RequireIndependentProof: start.IndependentProof, RecoveryStart: core.CloneRecoveryStart(start.RecoveryStart)}
+		request := core.HLSRequest{MediaGeneration: start.MediaGeneration, Ramp: start.Ramp, Resume: start.Resume, SessionID: id.Session, ReleaseID: start.ReleaseID, Info: info, Decision: start.Decision, Protocol: start.Protocol, StartOffset: start.Offset, SegmentDuration: start.SegmentDuration, QualityPinned: start.QualityPinned, PMSDASH: start.PMSDASH, SoftSubtitleStream: start.SoftSubtitleStream, RequireIndependentProof: start.IndependentProof, RecoveryStart: core.CloneRecoveryStart(start.RecoveryStart)}
 		if !r.supportsBackend(request) {
 			return ErrDenied
 		}
@@ -165,9 +172,18 @@ func (r *Runtime) resolveInput(ctx context.Context, peer string, s remotetransco
 	go func() { defer close(v.done); _ = gateway.Serve(life) }()
 	input, e := gateway.Admit(ctx, s, response.Grant, response.Size)
 	r.mu.Lock()
+	if input == nil {
+		delete(r.inputs, s.Identity)
+		r.mu.Unlock()
+		v.close()
+		return remotetranscode.Source{}, e
+	}
 	v.input = input
 	r.mu.Unlock()
-	return remotetranscode.Source{Gateway: input}, e
+	if e != nil {
+		return remotetranscode.Source{Lease: input}, e
+	}
+	return remotetranscode.Source{Gateway: input}, nil
 }
 func (r *Runtime) renewInput(ctx context.Context, peer string, s remotetranscode.Start, n remotetranscode.Renewal) (remotetranscode.RenewalReceipt, error) {
 	if r.authorizeWorker(ctx, peer, "renew", s.Identity, nil) != nil {

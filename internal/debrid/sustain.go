@@ -181,7 +181,7 @@ func (s *httpSource) recordConsumption(n int, off int64, epoch context.Context) 
 			median = samples[count/2-1] + (median-samples[count/2-1])/2
 		}
 	}
-	f.e.log.Info("debrid playback throughput", "release", f.id, "source", fmt.Sprintf("%p", s),
+	f.e.log.Info("debrid playback throughput", "delivery", "relay", "release", f.id, "source", fmt.Sprintf("%p", s),
 		"deliveredBytes", delivered, "intervalBytes", intervalBytes, "intervalSeconds", elapsed.Seconds(),
 		"goodputMbps", float64(intervalBytes)*8/elapsed.Seconds()/1e6,
 		"consumptionMbps", rate*8/1e6, "bitrateFloorMbps", float64(f.bitrateFloor.Load())*8/1e6, "connectionMbps", tput*8/1e6,

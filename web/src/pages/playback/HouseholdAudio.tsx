@@ -54,12 +54,7 @@ export function HouseholdAudio({
       ) : !draft ? (
         <LoadingRows rows={4} />
       ) : (
-        <>
-          <p className="max-w-3xl text-sm text-fg-muted">
-            {t("Every viewer uses these unless their profile sets its own.")}
-          </p>
-          <StreamRulesFields value={draft} onChange={setDraft} disabled={saving} part={part} />
-        </>
+        <StreamRulesFields value={draft} onChange={setDraft} disabled={saving} part={part} />
       )}
       <SaveBar
         dirty={dirty}

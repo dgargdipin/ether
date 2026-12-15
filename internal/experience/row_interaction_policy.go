@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -14,10 +13,14 @@ import (
 // RowInteractionPolicy rechecks persisted impressions against current scope
 // before recording personalization events.
 type RowInteractionPolicy struct {
-	Libraries           []Library
-	LiveLibraries       func() []Library
-	Visibility          Visibility
-	Get                 func(context.Context, core.RatingKey) (*core.Title, error)
+	Libraries            []Library
+	LiveLibraries        func() []Library
+	PluginLibraryAllowed func(context.Context, *core.User, core.LibraryID) bool
+	ScopeLibrary         func(context.Context, *core.User, string) context.Context
+	Visibility           Visibility
+	Get                  func(context.Context, core.RatingKey) (*core.Title, error)
+	// GetMany supplies the same stored catalogue shows used by AllowEntry.
+	GetMany             func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	AllowEntry          func(context.Context, *core.User, string, string) bool
 	CollectionMembers   func(context.Context, *core.User, core.RatingKey, []core.NeutralEntryRef) bool
 	Collections         core.Collections
@@ -36,35 +39,27 @@ func (p RowInteractionPolicy) libraries() []Library {
 }
 
 func (p RowInteractionPolicy) Allowed(ctx context.Context, u *core.User, subject ReceiptSubject) bool {
-	if imp := subject.Impression; imp != nil {
-		if cache, ok := ctx.Value(rowInteractionBatchKey{}).(map[*core.NeutralImpression]bool); ok {
-			allowed, checked := cache[imp]
-			if !checked {
-				allowed = p.allowedImpression(ctx, u, imp)
-				cache[imp] = allowed
-			}
-			if !allowed {
-				return false
-			}
-		} else if !p.allowedImpression(ctx, u, imp) {
-			return false
-		}
-		if subject.Kind == "row" {
-			return true
-		}
-		i := strings.LastIndex(subject.ID, "/"+subject.Kind+"/")
-		if i < 0 {
-			return false
-		}
-		id := subject.ID[i+len(subject.Kind)+2:]
-		for _, entry := range imp.Entries {
-			if entry.Kind == subject.Kind && entry.ID == id {
-				return true
-			}
-		}
+	imp := subject.Impression
+	if imp == nil {
 		return false
 	}
-	return false
+	if cache, ok := ctx.Value(rowInteractionBatchKey{}).(map[*core.NeutralImpression]bool); ok {
+		allowed, checked := cache[imp]
+		if !checked {
+			allowed = p.allowedImpression(ctx, u, imp)
+			cache[imp] = allowed
+		}
+		if !allowed {
+			return false
+		}
+	} else if !p.allowedImpression(ctx, u, imp) {
+		return false
+	}
+	if subject.Kind == "row" {
+		return true
+	}
+	_, ok := receiptEntry(subject)
+	return ok
 }
 
 // This memo exists only during one issuance policy pass, fenced by the
@@ -84,6 +79,7 @@ type rowInteractionPrefetch struct {
 	channels     map[string]bool
 	playlists    map[core.RatingKey]bool
 	checkedPls   map[core.RatingKey]bool
+	libraryShows map[string]map[core.RatingKey]bool
 }
 
 // PrepareBatch runs at the start of one fenced IssueBatch pass to batch
@@ -96,6 +92,7 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 	seenImp := map[*core.NeutralImpression]bool{}
 	var colKeys, plKeys, cardKeys []core.RatingKey
 	var channelIDs []string
+	showsByView := map[string]map[core.RatingKey]bool{}
 	checkedCols := map[core.RatingKey]bool{}
 	want := map[core.RatingKey][]core.RatingKey{}
 	checkedPls := map[core.RatingKey]bool{}
@@ -121,6 +118,15 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 		}
 		for _, entry := range imp.Entries {
 			switch frontend.RowEntryKind(entry.Kind) {
+			case frontend.RowEntryTitle:
+				if p.GetMany != nil && p.Visibility.TitleScope == nil && imp.Placement == string(frontend.PlacementLibrary) && !entry.Watchlist {
+					if key, err := core.ParseRatingKey(entry.ID); err == nil && key.Kind() == core.KindShow && !key.Allocated() {
+						if showsByView[imp.ViewID] == nil {
+							showsByView[imp.ViewID] = map[core.RatingKey]bool{}
+						}
+						showsByView[imp.ViewID][key] = true
+					}
+				}
 			case frontend.RowEntryCollection:
 				if k, err := core.ParseRatingKey(entry.ID); err == nil {
 					cardKeys = append(cardKeys, k)
@@ -136,6 +142,16 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 		}
 	}
 	pf := rowInteractionPrefetch{viewer: u}
+	if len(showsByView) != 0 {
+		pf.libraryShows = make(map[string]map[core.RatingKey]bool, len(showsByView))
+		for view, showKeys := range showsByView {
+			id, err := strconv.Atoi(view)
+			if err != nil || !SectionAllowed(u, id) {
+				continue
+			}
+			pf.libraryShows[view] = p.prepareLibraryShows(ctx, u, view, showKeys)
+		}
+	}
 	if p.ChannelPermissions != nil && len(channelIDs) > 0 {
 		pf.channels, _ = p.ChannelPermissions(ctx, u, channelIDs)
 	}
@@ -163,10 +179,41 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 			pf.checkedPls = checkedPls
 		}
 	}
-	if pf.checkedCols == nil && pf.checkedPls == nil && pf.channels == nil && !pf.cardsChecked {
+	if pf.checkedCols == nil && pf.checkedPls == nil && pf.channels == nil && !pf.cardsChecked && len(pf.libraryShows) == 0 {
 		return ctx
 	}
 	return context.WithValue(ctx, rowInteractionPrefetchKey{}, pf)
+}
+
+// Issuing a page's receipts still applies the current visibility policy.
+// Batch availability for canonical shows from the same library, since an
+// aired-episode check for each show would repeat a query per card.
+func (p RowInteractionPolicy) prepareLibraryShows(ctx context.Context, u *core.User, view string, keys map[core.RatingKey]bool) map[core.RatingKey]bool {
+	ctx = core.WithCatalogViewer(ctx, u)
+	if p.ScopeLibrary != nil {
+		ctx = p.ScopeLibrary(ctx, u, view)
+	}
+	list := make([]core.RatingKey, 0, len(keys))
+	for key := range keys {
+		list = append(list, key)
+	}
+	titles, err := p.GetMany(ctx, list)
+	if err != nil {
+		return nil
+	}
+	var eligible []core.Title
+	result := make(map[core.RatingKey]bool, len(titles))
+	for _, key := range list {
+		t, ok := titles[key]
+		if ok && t.Key == key && t.Type == core.TypeShow && t.ShowKey == 0 && p.Visibility.Playable(ctx, u, &t) {
+			eligible = append(eligible, t)
+			result[key] = false
+		}
+	}
+	for _, t := range p.Visibility.Available(ctx, u, eligible) {
+		result[t.Key] = true
+	}
+	return result
 }
 
 func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.User, imp *core.NeutralImpression) bool {
@@ -210,8 +257,14 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 				break
 			}
 		}
-		if err != nil || !valid || !SectionAllowed(u, id) {
+		if err != nil || !SectionAllowed(u, id) {
 			return false
+		}
+		if !valid && (p.PluginLibraryAllowed == nil || !p.PluginLibraryAllowed(ctx, u, core.LibraryID(id))) {
+			return false
+		}
+		if p.ScopeLibrary != nil {
+			ctx = p.ScopeLibrary(ctx, u, imp.ViewID)
 		}
 	case frontend.PlacementDetail:
 		if imp.Item == 0 {
@@ -225,6 +278,17 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 		return false
 	}
 	for _, entry := range imp.Entries {
+		if entry.Kind == string(frontend.RowEntryTitle) && entry.Watchlist {
+			key, err := core.ParseRatingKey(entry.ID)
+			if err != nil {
+				return false
+			}
+			title, err := p.Get(core.WithCatalogViewer(ctx, u), key)
+			if err != nil || title == nil || title.Key != key || !p.Visibility.RowTitle(ctx, u, title, entry.Watchlist) {
+				return false
+			}
+			continue
+		}
 		if entry.Kind == string(frontend.RowEntryCollection) {
 			if checker, ok := p.Collections.(collectionCardHeaders); ok {
 				key, err := core.ParseRatingKey(entry.ID)
@@ -245,6 +309,17 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 		}
 		if hasPF {
 			switch frontend.RowEntryKind(entry.Kind) {
+			case frontend.RowEntryTitle:
+				if imp.Placement == string(frontend.PlacementLibrary) {
+					if k, err := core.ParseRatingKey(entry.ID); err == nil {
+						if allowed, checked := pf.libraryShows[imp.ViewID][k]; checked {
+							if !allowed {
+								return false
+							}
+							continue
+						}
+					}
+				}
 			case frontend.RowEntryLiveChannel:
 				if pf.channels != nil {
 					if !pf.channels[entry.ID] {
@@ -277,6 +352,8 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 }
 
 // AllowedAction distinguishes a row exposure from one actually visible entry.
+// An entry's own receipt carries its scope even when the card is shown outside
+// the source row. Reporting the row is a separate action.
 func (p RowInteractionPolicy) AllowedAction(subject ReceiptSubject, kind frontend.RowInteractionKind) bool {
 	if subject.Impression == nil {
 		return false
@@ -326,11 +403,11 @@ func (p RowInteractionPolicy) Record(ctx context.Context, u *core.User, subject 
 		return ErrReceipt
 	}
 	if kind == frontend.RowClick && subject.Kind == string(frontend.RowEntryTitle) {
-		idx := strings.LastIndex(subject.ID, "/title/")
-		if idx < 0 {
+		entry, ok := receiptEntry(subject)
+		if !ok {
 			return ErrReceipt
 		}
-		key, err := core.ParseRatingKey(subject.ID[idx+len("/title/"):])
+		key, err := core.ParseRatingKey(entry.ID)
 		if err != nil {
 			return err
 		}

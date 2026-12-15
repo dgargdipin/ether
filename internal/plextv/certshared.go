@@ -205,8 +205,8 @@ func (m *CertManager) syncSharedLocked(ctx context.Context) (bool, error) {
 		pair.Leaf = leaf
 		cur := m.Info()
 		// The stored certificate is the cluster's: a newer version replaces
-		// whatever this node serves.
-		if !cur.Present || cur.SelfSigned || Fingerprint(leaf) != cur.Fingerprint {
+		// whatever this node serves, including chain-only updates.
+		if !cur.Present || cur.SelfSigned || !m.sameCertChain(&pair) {
 			if err := ctx.Err(); err != nil {
 				return false, err // shutting down: the next start syncs again
 			}

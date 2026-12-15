@@ -530,3 +530,13 @@ func TestCaptureRedactsEncodedEmailInPath(t *testing.T) {
 		t.Fatal("encoded email leaked into path")
 	}
 }
+
+func TestSafeRawQueryRedactsValuesAndKeepsUntouchedEncoding(t *testing.T) {
+	r := &Recorder{}
+	got := r.safeRawQuery("callback=http://192.168.1.50:32400/hook&email=alice@example.com&plain=hello%20world")
+	if strings.Contains(got, "192.168.1.50") || strings.Contains(got, "alice@example.com") ||
+		!strings.Contains(got, "%5BREDACTED_IP%5D") || !strings.Contains(got, "%5BREDACTED_EMAIL%5D") ||
+		!strings.Contains(got, "plain=hello%20world") {
+		t.Fatalf("safe query = %q", got)
+	}
+}

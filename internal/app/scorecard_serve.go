@@ -277,6 +277,13 @@ func startScorecard(ctx context.Context, dir, username, password string, items [
 			}
 		}
 	}
+	type fixtureProgress struct {
+		key              core.RatingKey
+		played           bool
+		position, length time.Duration
+	}
+	titles := make([]core.Title, 0, len(items))
+	var progress []fixtureProgress
 	for _, x := range items {
 		if (x.Type == "Movie" || x.Type == "Episode") && !mapped[x.Path] {
 			continue
@@ -355,15 +362,21 @@ func startScorecard(ctx context.Context, dir, username, password string, items [
 		default:
 			continue
 		}
-		if e = a.catalog.UpsertDetailedTitle(ctx, title); e != nil {
-			return fail(e)
+		titles = append(titles, title)
+		if x.UserData.Played || x.UserData.PlaybackPositionTicks > 0 {
+			progress = append(progress, fixtureProgress{title.Key, x.UserData.Played, time.Duration(x.UserData.PlaybackPositionTicks) * 100 * time.Nanosecond, title.Runtime})
 		}
-		if x.UserData.Played {
-			if e = a.state.Scrobble(ctx, viewer.ID, title.Key); e != nil {
+	}
+	if e = a.catalog.UpsertDetailedTitles(ctx, titles); e != nil {
+		return fail(e)
+	}
+	for _, p := range progress {
+		if p.played {
+			if e = a.state.Scrobble(ctx, viewer.ID, p.key); e != nil {
 				return fail(e)
 			}
-		} else if x.UserData.PlaybackPositionTicks > 0 {
-			if e = a.state.Progress(ctx, viewer.ID, title.Key, time.Duration(x.UserData.PlaybackPositionTicks)*100*time.Nanosecond, title.Runtime, "stopped"); e != nil {
+		} else {
+			if e = a.state.Progress(ctx, viewer.ID, p.key, p.position, p.length, "stopped"); e != nil {
 				return fail(e)
 			}
 		}

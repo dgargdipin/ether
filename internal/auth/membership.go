@@ -15,7 +15,7 @@ func (s *Service) SetOwnerEnabled(ctx context.Context, viewerID int64, enabled b
 	if enabled {
 		state = 1
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET owner_enabled=?, active=CASE WHEN ?=1 AND (plex_id IS NULL OR plex_shared=1) THEN 1 ELSE 0 END,updated_at=? WHERE id=? AND is_owner=0`, state, state, time.Now().Unix(), viewerID)
+	res, err := s.db.ExecContext(ctx, `UPDATE auth_users SET owner_enabled=?, active=CASE WHEN ?=1 AND (origin<>'sign_in' OR EXISTS (SELECT 1 FROM identity_links WHERE viewer_id=auth_users.id AND provider LIKE 'plugin:%' AND verified_at>0)) AND (plex_id IS NULL OR plex_shared=1) THEN 1 ELSE 0 END,updated_at=? WHERE id=? AND is_owner=0`, state, state, time.Now().Unix(), viewerID)
 	if err != nil {
 		return err
 	}

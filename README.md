@@ -84,7 +84,7 @@ Keep Plex Media Server, Jellyfin, or Emby and the tools that curate the files yo
 | **Sonarr & Radarr** | Resolution happens at **Play** time (or during detail-page warmup) using your quality profiles, a draggable "What matters most" ranking ladder, Never play filters, edition rules, release pins, and **TRaSH Guides** or **Profilarr (Dictionarry)** profile imports. |
 | **Prowlarr & Jackett** | Native Newznab and Torznab manager with daily quota tracking, `Retry-After` backoff, result caching, 1-click **Prowlarr import with tag sync**, a built-in **Cardigann engine** for the definitions you add (no bundled definitions), and **Stremio stream addons** as sources. |
 | **SABnzbd, NZBGet, NzbDAV, AltMount** | Native NNTP connection pools, cross-tier busy spillover, learned connection limits, wire-pipelined `BODY` fetching, SWAR yEnc decoding, and direct byte-range seeking inside store-mode RAR4, RAR5, and 7z sets (including password-protected stored archives). |
-| **zurg, rclone, Riven, plex_debrid** | Native HTTPS range streaming for **Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link, and Offcloud**, including single-episode extraction from torrent season packs without FUSE or WebDAV mounts. |
+| **zurg, rclone, Riven, plex_debrid** | Native HTTPS range streaming for **Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, and Offcloud**, including single-episode extraction from torrent season packs without FUSE or WebDAV mounts. |
 | **Overseerr & Jellyseerr** | Released titles need no requests. Viewers' Plex and Trakt Watchlists sync automatically; newly playable titles appear in a *Now available* row on that viewer's Home, and the owner can be alerted. |
 | **Kometa (Plex Meta Manager)** | Live visual poster studio and rule-based collection builder in the browser. Renders `4K / DV / Atmos` and rating badges in pure Go on demand from verified release facts. |
 | **Bazarr** | Automatic OpenSubtitles matching, on-pick subtitle timing correction (against embedded text tracks or speech audio), mojibake repair, and piecewise dialogue alignment across different cuts without downloading video. |
@@ -111,7 +111,7 @@ Keep Plex Media Server, Jellyfin, or Emby and the tools that curate the files yo
   │  Media & GPU Transcode   Direct play · Copy remux · HW ABR HLS/DASH/HTTP · RTX Video VSR      │
   └──────────────────────────────────┬───────────────────────────────────────┬────────────────────┘
                                      │                                       │
-                        Usenet Providers (Primary + Backfill)       Debrid Accounts (RD · TorBox · AD · PM · DL · OC)
+                        Usenet Providers (Primary + Backfill)       Debrid Accounts (RD · TorBox · Torrin · AD · PM · DL · OC)
                         + Newznab Indexers & Cardigann Sites        + Torznab, Stremio Addons & Cardigann
 ```
 
@@ -293,7 +293,7 @@ Open **`http://localhost:32400/ether/`** and complete the setup wizard. If Plex 
 
 1. **Choose your language** for the console and default household audio and subtitle tracks.
 2. **Choose your apps** (Plex, Jellyfin, Emby, Stremio, Silo, DLNA, Files/WebDAV, M3U & XMLTV) and **create your owner account**: sign in with Plex and claim the server, or create a local Ether owner account (password at least 12 characters).
-3. **Add a streaming source and indexer:** a debrid account (**Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link, Offcloud**), a Usenet provider, or both, plus a Stremio addon link, Torznab/Newznab URL, or Prowlarr import (tracker sites can be added later under **Sources › Indexers**).
+3. **Add a streaming source and indexer:** a debrid account (**Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, Offcloud**), a Usenet provider, or both, plus a Stremio addon link, Torznab/Newznab URL, or Prowlarr import (tracker sites can be added later under **Sources › Indexers**).
 4. **Choose a cache preset** (an SSD with 32–50 GiB is plenty to start).
 5. **Catalogue:** official builds include a TMDB key; custom builds without a bundled key need a free [TMDB API key](https://www.themoviedb.org/settings/api). Add Trakt, Simkl, OpenSubtitles, or a local language model (Ollama/LM Studio) later under **Integrations**.
 
@@ -306,7 +306,7 @@ Open **`http://localhost:32400/ether/`** and complete the setup wizard. If Plex 
 - **What Ether is not:** Ether is not a local-file media server. It does not scan folders of video files on your disk, and it does not replace Plex Media Server, Jellyfin, or Emby for your personal media collection. Ether also ships no media content, no Usenet providers, no debrid accounts, no indexers, and no tracker definitions.
 - **What accounts you need:**
   1. Catalogue metadata and artwork come from TMDB. Official builds include a TMDB key; custom builds without a bundled key need a free [**TMDB API key**](https://www.themoviedb.org/settings/api).
-  2. At least one **streaming source**: a Usenet provider, a debrid service (Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link, or Offcloud), or both.
+  2. At least one **streaming source**: a Usenet provider, a debrid service (Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, or Offcloud), or both.
   3. At least one **indexer**: a Newznab or Torznab indexer, a Prowlarr instance, or a Stremio stream addon.
   4. **Optional:** a Plex account if you want to use official Plex apps. Jellyfin, Emby, Silo, Stremio, WebDAV, M3U/XMLTV, and DLNA work with local Ether accounts alone.
 - **System requirements:**

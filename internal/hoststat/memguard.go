@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"runtime/metrics"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,8 +15,8 @@ import (
 // set just above a heap that had grown through the day. The guard watches
 // the collector's CPU share and, for a limit Ether chose itself, raises the
 // limit (never past the container or RAM ceiling) so memory pressure costs
-// memory instead of every core. A GOMEMLIMIT from the environment is never
-// changed; the guard only says what it sees.
+// memory instead of every core. It also asks playback to retain less before
+// the live heap reaches that point, including with an explicit GOMEMLIMIT.
 
 const (
 	// guardInterval is how often the guard samples the runtime.
@@ -55,16 +56,44 @@ func guardDecision(prev, cur gcSample, limit, ceiling int64) (next int64, thrash
 	return min(next, ceiling), true
 }
 
-// memoryCeiling is the most the guard may raise an automatic limit to:
-// 95% of a container limit, else RAM less the OS reserve, else unknown.
-func memoryCeiling(cgroupLimit, physicalRAM uint64) int64 {
+// memoryCeiling is the tightest known guard bound after reserves.
+func memoryCeiling(cgroupLimit, physicalRAM uint64, swap swapAvailability) int64 {
+	var container, host uint64
 	if cgroupLimit > 0 && cgroupLimit < unlimitedSentinel {
-		return int64(cgroupLimit - cgroupLimit/20)
+		container = uint64(containerMemoryLimit(cgroupLimit, swap))
 	}
 	if physicalRAM > ramReserve {
-		return int64(physicalRAM - ramReserve)
+		host = physicalRAM - ramReserve
+	} else {
+		host = physicalRAM
 	}
-	return 0
+	return int64(smallerMemoryBound(container, host))
+}
+
+var optionalMemoryPressure atomic.Bool
+
+// OptionalMemoryLimit lowers playback retention before the next heap target
+// runs into the live heap. It never changes the user's GC configuration.
+func OptionalMemoryLimit() int64 {
+	limit := debug.SetMemoryLimit(-1)
+	if optionalMemoryPressure.Load() {
+		return limit / 2
+	}
+	return limit
+}
+
+func updateOptionalMemoryPressure(live uint64, limit int64) {
+	if limit <= 0 {
+		return
+	}
+	// Leave room for non-heap Go memory and for allocations between collections.
+	// Hysteresis keeps optional retention from immediately rebuilding after a trim.
+	switch {
+	case live >= uint64(limit-limit/3):
+		optionalMemoryPressure.Store(true)
+	case live < uint64(limit/2):
+		optionalMemoryPressure.Store(false)
+	}
 }
 
 var guardMetrics = []string{
@@ -93,15 +122,22 @@ func readGCSample() gcSample {
 }
 
 // watchMemoryLimit runs for the life of the process. adjustable is false
-// when the limit came from GOMEMLIMIT: the guard then only warns, once.
+// when the limit came from GOMEMLIMIT: the runtime limit is then fixed.
 func watchMemoryLimit(log *slog.Logger, adjustable bool, ceiling int64) {
 	prev := readGCSample()
 	warned := false
-	t := time.NewTicker(guardInterval)
+	const sampleInterval = 2 * time.Second
+	nextCheck := time.Now().Add(guardInterval)
+	t := time.NewTicker(sampleInterval)
 	defer t.Stop()
-	for range t.C {
+	for now := range t.C {
 		cur := readGCSample()
 		limit := debug.SetMemoryLimit(-1)
+		updateOptionalMemoryPressure(cur.live, limit)
+		if now.Before(nextCheck) {
+			continue
+		}
+		nextCheck = now.Add(guardInterval)
 		bound := ceiling
 		if !adjustable {
 			bound = 0

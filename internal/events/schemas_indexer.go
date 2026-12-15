@@ -43,7 +43,7 @@ type IndexerServiceRecoveredPayload struct {
 type IndexerBudgetWarningPayload struct {
 	IndexerID   string  `json:"indexerId" event:"label=Indexer ID;example=idx_nzbgeek"`
 	IndexerName string  `json:"indexerName" event:"label=Indexer name;example=NZBGeek"`
-	Metric      string  `json:"metric" event:"label=Budget metric;enum=hits|grabs;example=hits"`
+	Metric      string  `json:"metric" event:"label=Budget metric;enum=hits|grabs|combined|feed;example=hits"`
 	Used        int     `json:"used" event:"label=Used count;example=800"`
 	Limit       int     `json:"limit" event:"label=Daily limit;example=1000"`
 	PercentUsed float64 `json:"percentUsed" event:"label=Percent used;unit=%;example=80"`
@@ -53,7 +53,7 @@ type IndexerBudgetWarningPayload struct {
 type IndexerBudgetExhaustedPayload struct {
 	IndexerID   string     `json:"indexerId" event:"label=Indexer ID;example=idx_nzbgeek"`
 	IndexerName string     `json:"indexerName" event:"label=Indexer name;example=NZBGeek"`
-	Metric      string     `json:"metric" event:"label=Budget metric;enum=hits|grabs;example=hits"`
+	Metric      string     `json:"metric" event:"label=Budget metric;enum=hits|grabs|combined|feed;example=hits"`
 	Used        int        `json:"used" event:"label=Used count;example=1000"`
 	Limit       int        `json:"limit" event:"label=Daily limit;example=1000"`
 	ResetsAt    *time.Time `json:"resetsAt,omitempty" event:"label=Budget resets at;example=2026-11-20T00:00:00Z"`
@@ -65,6 +65,7 @@ type IndexerRateLimitedPayload struct {
 	IndexerName  string `json:"indexerName" event:"label=Indexer name;example=NZBGeek"`
 	RetryAfterMS int64  `json:"retryAfterMs" event:"label=Retry after;duration_ms;unit=ms;example=60000"`
 	StatusCode   int    `json:"statusCode,omitempty" event:"label=HTTP status code;example=429"`
+	DocumentCode int    `json:"documentCode,omitempty" event:"label=Provider error code;example=500"`
 }
 
 // RegisterIndexerSchemas registers all built-in indexer event schemas.

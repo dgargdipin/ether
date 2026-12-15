@@ -41,6 +41,24 @@ type searchHit struct {
 	pop float64
 }
 
+func searchWalkCountQuery(d store.Dialect, adult, fts, query string, ftsArgs []any, denseLimit int, folded bool) (string, []any) {
+	if d == store.Postgres {
+		primary, alternate, primaryArgs, alternateArgs := postgresTitlePredicates("", query, folded)
+		q := `SELECT COUNT(*) FROM (` +
+			`(SELECT key FROM catalog_titles WHERE type IN ('movie','show','season','episode')` + adult + ` AND ` + primary + ` LIMIT ?)` +
+			` UNION ` +
+			`(SELECT key FROM catalog_titles WHERE type IN ('movie','show','season','episode')` + adult + ` AND catalog_titles.key IN (SELECT a.key FROM catalog_alt_titles a WHERE ` + alternate + `) LIMIT ?)` +
+			` LIMIT ?) AS matches`
+		args := append(primaryArgs, denseLimit)
+		args = append(args, alternateArgs...)
+		return q, append(args, denseLimit, denseLimit)
+	}
+	args := make([]any, 0, len(ftsArgs)+1)
+	args = append(args, ftsArgs...)
+	args = append(args, denseLimit)
+	return `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_titles WHERE type IN ('movie','show','season','episode')` + adult + ` AND ` + fts + ` LIMIT ?) AS matches`, args
+}
+
 // searchByPopularity returns the keys of the n most popular titles of the
 // four searchable types matching query, most popular first, exactly as the
 // sorted query would choose and order them. ok is false when the walk does
@@ -52,17 +70,28 @@ func (c *Catalog) searchByPopularity(ctx context.Context, query string, n int, u
 		return nil, false, nil
 	}
 	like := "%" + escapeLike(query) + "%"
-	op := store.Like(store.DialectOf(c.db))
+	d := store.DialectOf(c.db)
+	folded := c.pgSearchReady.Load() && !store.IsASCII(query)
+	op := store.Like(d)
 	match := `(title ` + op + ` ? ESCAPE '\' OR original_title ` + op + ` ? ESCAPE '\' OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=catalog_titles.key AND a.title ` + op + ` ? ESCAPE '\'))`
+	matchArgs := []any{like, like, like}
+	if d == store.Postgres && folded {
+		match, matchArgs = postgresTitleMatchRow("catalog_titles.", query, folded)
+	}
 	adult := ""
 	if unfiltered {
 		adult = ` AND adult=0`
 	}
-	if utf8.RuneCountInString(query) >= 3 && !strings.ContainsAny(query, `%_\`) {
+	indexed := utf8.RuneCountInString(query) >= 3 && !strings.ContainsAny(query, `%_\`)
+	if d == store.Postgres && folded {
+		indexed = postgresTitleHasTrigrams(query, true)
+	}
+	if indexed {
 		// Count matches through the trigram index, up to the threshold.
 		fts, args := c.titleMatch("", query)
+		countQ, countArgs := searchWalkCountQuery(d, adult, fts, query, args, searchDenseMatches, folded)
 		var count int
-		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_titles WHERE type IN ('movie','show','season','episode')`+adult+` AND `+fts+` LIMIT ?) AS matches`, append(args, searchDenseMatches)...).Scan(&count); err != nil {
+		if err := c.db.QueryRowContext(ctx, countQ, countArgs...).Scan(&count); err != nil {
 			return nil, false, err
 		}
 		if count < searchDenseMatches {
@@ -112,29 +141,27 @@ func (c *Catalog) searchByPopularity(ctx context.Context, query string, n int, u
 		}
 	}
 	fetch := func(s *searchStream) error {
-		q := `SELECT key, popularity FROM catalog_titles WHERE type='` + s.typ + `' AND browsable=?` + adult + ` AND ` + match + gateWhere
-		args := append([]any{s.browsable, like, like, like}, gateArgs...)
-		if s.started {
-			q += ` AND popularity<=? AND (popularity<? OR key>?)`
-			args = append(args, s.lastPop, s.lastPop, s.lastKey)
-		}
-		q += ` ORDER BY popularity DESC, key ASC LIMIT ?`
+		var q string
+		args := append([]any{s.browsable}, matchArgs...)
+		args = append(args, gateArgs...)
 		if rankStream(s.typ) {
-			join := "CROSS JOIN"
-			if store.DialectOf(c.db) == store.Postgres {
-				join = "JOIN"
-			}
 			radult := ""
 			if adult != "" {
 				radult = ` AND r.adult=0`
 			}
-			q = `SELECT r.key, -r.rk FROM catalog_rank r ` + join + ` catalog_titles ON catalog_titles.key=r.key WHERE r.type='` + s.typ + `' AND r.browsable=?` + radult + ` AND ` + match + gateWhere
-			args = append([]any{s.browsable, like, like, like}, gateArgs...)
+			q = `SELECT r.key, -r.rk FROM catalog_rank r` + c.orderedJoin() + `catalog_titles ON catalog_titles.key=r.key WHERE r.type='` + s.typ + `' AND r.browsable=?` + radult + ` AND ` + match + gateWhere
 			if s.started {
 				q += ` AND r.rk>=? AND (r.rk>? OR r.key>?)`
 				args = append(args, -s.lastPop, -s.lastPop, s.lastKey)
 			}
 			q += ` ORDER BY r.rk ASC, r.key ASC LIMIT ?`
+		} else {
+			q = `SELECT key, popularity FROM catalog_titles WHERE type='` + s.typ + `' AND browsable=?` + adult + ` AND ` + match + gateWhere
+			if s.started {
+				q += ` AND popularity<=? AND (popularity<? OR key>?)`
+				args = append(args, s.lastPop, s.lastPop, s.lastKey)
+			}
+			q += ` ORDER BY popularity DESC, key ASC LIMIT ?`
 		}
 		rows, err := c.db.QueryContext(ctx, q, append(args, searchWalkBatch)...)
 		if err != nil {

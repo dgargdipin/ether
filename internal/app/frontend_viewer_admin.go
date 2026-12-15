@@ -170,15 +170,26 @@ func (v *surfaceViewerAdmin) UpdateViewerPolicy(ctx context.Context, id int64, u
 	return nil
 }
 
+func (v *surfaceViewerAdmin) ChangeOwnerPassword(ctx context.Context, id int64, current, password, credential string) error {
+	if v.grants == nil {
+		return core.ErrUnauthorized
+	}
+	if err := v.grants.ChangeOwnerPassword(ctx, id, current, password, credential); err != nil {
+		return mapViewerAdminError(err)
+	}
+	v.app.syncOwnerRecovery(ctx)
+	return nil
+}
+
 func (v *surfaceViewerAdmin) SetViewerPassword(ctx context.Context, id int64, password string, reset bool) error {
 	mv, err := v.GetViewer(ctx, id)
 	if err != nil {
 		return err
 	}
+	if mv.User.IsOwner {
+		return frontend.ErrViewerProtected
+	}
 	if reset && password == "" {
-		if mv.User.IsOwner {
-			return frontend.ErrViewerProtected
-		}
 		if err := v.local.ClearPassword(ctx, id); err != nil {
 			return err
 		}
@@ -201,9 +212,7 @@ func (v *surfaceViewerAdmin) SetViewerPassword(ctx context.Context, id int64, pa
 	if err := v.local.UpsertPassword(ctx, id, subject, password); err != nil {
 		return mapViewerAdminError(err)
 	}
-	if mv.User.IsOwner {
-		v.app.syncOwnerRecovery(ctx)
-	} else if reset {
+	if reset {
 		if v.grants != nil {
 			_, _ = v.grants.SignOutViewer(ctx, id)
 		}
@@ -235,7 +244,7 @@ func (v *surfaceViewerAdmin) RemoveViewer(ctx context.Context, id int64) error {
 	if _, err := v.GetViewer(ctx, id); err != nil {
 		return err
 	}
-	if err := v.app.users.RemoveViewer(ctx, id); err != nil {
+	if err := v.app.users.RemoveViewerWithRules(ctx, id, v.app.cfg); err != nil {
 		return mapViewerAdminError(err)
 	}
 	if v.app.catalog != nil {

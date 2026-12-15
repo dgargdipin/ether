@@ -123,6 +123,21 @@ export function t(source: string, values?: Values): string {
   return translator(source, values);
 }
 
+/** Separates a message's context from its English in catalogue sources. */
+const CONTEXT = "\u0004";
+
+/**
+ * Translate a word whose meaning depends on where it is shown:
+ * `tc("problem status", "Open")` is the adjective, apart from the verb
+ * `t("Open")` on buttons. Catalogues key it by `context␄source`; English
+ * shows `source`.
+ */
+export function tc(context: string, source: string, values?: Values): string {
+  const prefix = context + CONTEXT;
+  const out = translator(prefix + source, values);
+  return out.startsWith(prefix) ? out.slice(prefix.length) : out;
+}
+
 /**
  * Translate a count-dependent phrase: `tn(n, "{count} title", "{count} titles")`.
  * `{count}` is filled with the locale-formatted number.

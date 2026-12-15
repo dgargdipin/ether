@@ -1,7 +1,7 @@
 package plex
 
 import (
-	"encoding/binary"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,11 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-const (
-	previewIndexImageBytes = frontend.TrickplayMaxJPEGBytes
-	previewIndexHeader     = 64
-	previewIndexEntry      = 8
-)
+const previewIndexImageBytes = frontend.TrickplayMaxJPEGBytes
 
 // A fixed-sized image record keeps the byte ranges handed to a Plex client
 // valid while the cache fills. JPEG readers stop at the end-of-image marker.
@@ -27,25 +23,15 @@ type previewIndex struct {
 }
 
 func newPreviewIndex(duration, step time.Duration) *previewIndex {
-	count := int((duration + step - 1) / step)
-	images := previewIndexHeader + (count+1)*previewIndexEntry
-	idx := &previewIndex{
-		header: make([]byte, images), frames: make(map[int][]byte),
-		size: int64(images + count*previewIndexImageBytes),
+	offer, ok := frontend.DescribeTrickplay(duration, step, frontend.TrickplayDefaultWidth)
+	if !ok {
+		return nil
 	}
-	copy(idx.header, "\x89BIF\r\n\x1a\n")
-	binary.LittleEndian.PutUint32(idx.header[12:], uint32(count))
-	binary.LittleEndian.PutUint32(idx.header[16:], 1000)
-	for i := 0; i <= count; i++ {
-		at := uint32(i * int(step/time.Second))
-		if i == count {
-			at = 0xffffffff
-		}
-		entry := idx.header[previewIndexHeader+i*previewIndexEntry:]
-		binary.LittleEndian.PutUint32(entry, at)
-		binary.LittleEndian.PutUint32(entry[4:], uint32(images+i*previewIndexImageBytes))
+	header, size, err := frontend.PaddedBIFIndex(offer.Count, step, previewIndexImageBytes)
+	if err != nil {
+		return nil
 	}
-	return idx
+	return &previewIndex{header: header, frames: make(map[int][]byte), size: size}
 }
 
 func (idx *previewIndex) Seek(offset int64, whence int) (int64, error) {
@@ -119,7 +105,7 @@ func (s *Server) servePreviewIndex(w http.ResponseWriter, r *http.Request, key f
 	step := frontend.TrickplayCoarseInterval
 	if raw := r.URL.Query().Get("interval"); raw != "" {
 		ms, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || ms < 10_000 || ms > int64((24*time.Hour)/time.Millisecond) {
+		if err != nil || ms < 10_000 || ms > int64(frontend.TrickplayMaxDuration/time.Millisecond) {
 			writeHTTPError(w, http.StatusNotFound)
 			return
 		}
@@ -128,8 +114,13 @@ func (s *Server) servePreviewIndex(w http.ResponseWriter, r *http.Request, key f
 		}
 	}
 	idx := newPreviewIndex(ps.Info.Duration, step)
+	if idx == nil {
+		writeHTTPError(w, http.StatusNotFound)
+		return
+	}
 	cacheKey := frontend.TrickplayCacheKey(ps)
-	etag := fmt.Sprintf(`"%s-%d"`, cacheKey, step)
+	layout := sha256.Sum256(idx.header)
+	etag := fmt.Sprintf(`"bif-v1-%s-%x"`, cacheKey, layout[:16])
 	w.Header().Set("ETag", etag)
 	rangeHeader := r.Header.Get("Range")
 	if validator := r.Header.Get("If-Range"); validator != "" && validator != etag {
@@ -150,15 +141,23 @@ func (s *Server) servePreviewIndex(w http.ResponseWriter, r *http.Request, key f
 			if !ok || len(jpeg) > previewIndexImageBytes {
 				if first == last {
 					if s.previewSource(r.Context(), ps, true, &at) {
+						if frame, ready := s.trickplayFrame(cacheKey, at); ready && len(frame) <= previewIndexImageBytes {
+							idx.frames[int(i)] = frame
+							continue
+						}
 						// A frame range may be an optional JPEG-size probe.
 						// A missing image must not invalidate the BIF offer.
 						w.Header().Set("Cache-Control", "no-store")
 						w.Header().Set("Retry-After", "1")
 					}
 					writeHTTPError(w, http.StatusNotFound)
-				} else {
-					s.previewSource(r.Context(), ps, true, nil)
+					return
+				}
+				if s.previewSource(r.Context(), ps, true, nil) ||
+					(rangeHeader != "" && s.previewSource(r.Context(), ps, true, &at)) {
 					previewPending(w)
+				} else {
+					writeHTTPError(w, http.StatusNotFound)
 				}
 				return
 			}

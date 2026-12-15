@@ -17,7 +17,12 @@ func TestProgressiveSubtitleAdapter(t *testing.T) {
 		"runtime.bundle.js":       `s.miniCssF=function(){return "test"};`,
 		"main.jellyfin.bundle.js": "E.SubtitleProfiles=[];",
 		"htmlVideoPlayer-plugin.02b37b7cfd0e06696bd1.chunk.js": `function(e,t,n){return F.apply(this,arguments)} key:"destroyCustomTrack",value:function(e,t){`,
+		"65126.1932a6d52e2f813f2205.chunk.js":                  `i.A.tv?o+='<h2 class="sectionTitle sectionTitle-cards">'+s.Ay.translate("LatestFromLibrary",g()(n.Name))+"</h2>":(o+='<a is="emby-linkbutton" href="'+T.appRouter.getRouteUrl(n,{section:"latest"})+'" class="more button-flat button-flat-mini sectionTitleTextButton">',o+='<h2 class="sectionTitle sectionTitle-cards">',o+=s.Ay.translate("LatestFromLibrary",g()(n.Name)),o+="</h2>"`,
+		"user-home.e4ae606b60dda7eefc69.chunk.js":              `e.element.innerHTML=u.Ay.translateHtml(n,"core")`,
 	} {
+		if !AdaptedAsset(name) {
+			t.Fatalf("%s not marked as adapted", name)
+		}
 		if fixtures != "" {
 			raw, err := os.ReadFile(filepath.Join(fixtures, name))
 			if err != nil {
@@ -25,21 +30,21 @@ func TestProgressiveSubtitleAdapter(t *testing.T) {
 			}
 			source = string(raw)
 		}
-		adapted, err := AdaptSubtitles(name, []byte(source))
+		adapted, err := Adapt(name, []byte(source))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(string(adapted), "ether") {
 			t.Fatal("adapter missing")
 		}
-		if _, err := AdaptSubtitles(name, []byte("upstream changed")); err == nil {
+		if _, err := Adapt(name, []byte("upstream changed")); err == nil {
 			t.Fatal("unsupported upstream accepted")
 		}
 		if fixtures != "" && name != "index.html" {
 			cmd := exec.Command("node", "--check")
 			cmd.Stdin = strings.NewReader(string(adapted))
 			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("adapted bundle syntax: %v %s", err, output)
+				t.Fatalf("adapted bundle syntax (%s): %v %s", name, err, output)
 			}
 		}
 	}
@@ -47,7 +52,8 @@ func TestProgressiveSubtitleAdapter(t *testing.T) {
 	if err != nil {
 		t.Skip("node unavailable")
 	}
-	cmd := exec.Command(node, "-e", `global.window=global;global.document={baseURI:"http://ether/"};global.VTTCue=class {constructor(start,end,text){this.startTime=start;this.endTime=end;this.text=text}};`+subtitleAdapter+adapterLifecycleCheck)
+	cmd := exec.Command(node, "-e", `global.window=global;global.document={baseURI:"http://ether/"};global.VTTCue=class {constructor(start,end,text){this.startTime=start;this.endTime=end;this.text=text}};`+subtitleAdapter+"\n"+homeAdapter+"\n"+adapterLifecycleCheck)
+	cmd.Env = append(os.Environ(), "JELLYFIN_WEB_FIXTURE="+fixtures)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("adapter lifecycle: %v %s", err, out)
 	}
@@ -58,6 +64,7 @@ const adapterLifecycleCheck = `
 // browser, timers, network, or a second copy of the player implementation.
 async function check() {
  const assert = require('node:assert/strict');
+ const fs = require('node:fs');
  const listeners = new Map();
  const created = [];
  const video = { currentTime: 5, paused: false, ended: false,
@@ -90,6 +97,29 @@ async function check() {
  listeners.get('pause')();assert.equal(requests[2].signal.aborted,true);
  window.__etherSubtitles.stop(player);
  assert.equal(created[0].cues.length,0);assert.equal(listeners.size,0);
+
+ const g = {
+  getCurrentLocale() { return this.locale; },
+  translate(key, arg) { return key === 'LatestFromLibrary' ? 'Recently Added in ' + arg : key; },
+  translateHtml(html) { return html.replace('${None}', 'None'); },
+  locale: 'fr'
+ };
+ assert.equal(window.__etherHome.rowTitle({ Id: '00000000000000044123456789abcdef' }, g, 'Recently Added'), 'Recently Added');
+ assert.equal(window.__etherHome.rowTitle({ Id: '00000000-0000-0004-5abc-def012345678' }, g, 'Top 10 for you'), 'Top 10 for you');
+ assert.equal(window.__etherHome.rowTitle({ Id: '00000000000000040000000000000001' }, g, 'Movies'), 'Recently Added in Movies');
+ assert.equal(window.__etherHome.rowTitle({ Id: '00000000000000042000000000000001' }, g, 'Live TV'), 'Recently Added in Live TV');
+ assert.equal(
+  window.__etherHome.translateHomeForm('<option value="latestmedia">${HeaderLatestMedia}</option><option value="none">${None}</option>', g),
+  '<option value="latestmedia">Rangées Ether et ajouts récents</option><option value="none">None</option>'
+ );
+ const fixture = process.env.JELLYFIN_WEB_FIXTURE;
+ if (fixture) {
+  for (const entry of fs.readdirSync(fixture)) {
+   if (!entry.includes('-json.') || !entry.endsWith('.chunk.js')) continue;
+   const code = entry.split('-json.')[0].replace(/_/g, '-').toLowerCase();
+   assert.ok(window.__etherHome.labels[code], 'missing home section label for locale ' + code);
+  }
+ }
 }
 check().catch(error=>{console.error(error);process.exitCode=1});
 `

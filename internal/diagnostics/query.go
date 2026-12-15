@@ -22,7 +22,7 @@ var supportQueryKeys = map[string]bool{
 	"includeondeck": true, "includecollections": true, "includestations": true,
 	"includeexternalmetadata": true, "includelibraryplaylists": true,
 	"x-plex-container-start": true, "x-plex-container-size": true,
-	"startindex": true, "limit": true, "skip": true, "recursive": true,
+	"startindex": true, "limit": true, "skip": true, "recursive": true, "offset": true,
 	"includetotalrecordcount": true, "enableimages": true, "enableuserdata": true,
 	"isplayed": true, "sortorder": true,
 	"videobitrate": true, "maxvideobitrate": true, "videoquality": true, "videoresolution": true,

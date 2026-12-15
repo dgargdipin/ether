@@ -36,9 +36,12 @@ func (i *instance) downloadSidecars(ctx context.Context, viewer *frontend.Viewer
 }
 
 func (i *instance) downloadSubtitle(w http.ResponseWriter, r *http.Request) {
-	ticket := i.downloads.acquire(r.PathValue("ticket"), i.serverNow())
+	if strings.HasPrefix(r.PathValue("ticket"), preparedTicketPrefix) {
+		i.servePrepared(w, r)
+		return
+	}
+	ticket := i.acquireDownload(w, r)
 	if ticket == nil {
-		http.NotFound(w, r)
 		return
 	}
 	defer i.downloads.release(ticket)
@@ -48,7 +51,11 @@ func (i *instance) downloadSubtitle(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	reader, format, err := i.host.Subtitles.OpenFormatFrom(sidecar, "vtt", ticket.source.Release)
+	i.serveDownloadSidecar(w, r, name, sidecar, ticket.source.Release)
+}
+
+func (i *instance) serveDownloadSidecar(w http.ResponseWriter, r *http.Request, name, sidecar, release string) {
+	reader, format, err := i.host.Subtitles.OpenFormatFrom(sidecar, "vtt", release)
 	if err != nil {
 		http.NotFound(w, r)
 		return

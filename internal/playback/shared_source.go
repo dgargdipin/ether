@@ -15,6 +15,7 @@ import (
 // last holder leaves, so stopping one protocol does not stop another.
 type sharedHold struct {
 	src      core.MediaSource
+	opener   context.Context
 	refs     int
 	ready    bool
 	draining bool // last holder has detached; new opens must see the backend again
@@ -35,6 +36,20 @@ func (s *sharedSource) ReadAt(p []byte, off int64) (int, error) { return s.inner
 func (s *sharedSource) Size() int64                             { return s.inner.Size() }
 func (s *sharedSource) Name() string                            { return s.inner.Name() }
 func (s *sharedSource) ReleaseID() string                       { return s.inner.ReleaseID() }
+func (s *sharedSource) PlaybackFilename() string {
+	if source, ok := s.inner.(interface{ PlaybackFilename() string }); ok {
+		return source.PlaybackFilename()
+	}
+	return s.inner.Name()
+}
+
+func (s *sharedSource) Origin() string {
+	if source, ok := s.inner.(core.OriginSource); ok {
+		return source.Origin()
+	}
+	return ""
+}
+
 func (s *sharedSource) Close() error {
 	s.once.Do(func() { s.err = s.m.releaseShared(s.key, s.hold) })
 	return s.err
@@ -87,10 +102,17 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 		return m.openResolution(ctx, res)
 	}
 	key := res.Release.ID + "\x00" + nzbHash(res.NZB)
+	winner, _ := ctx.Value(warmOpenWinnerKey{}).(*sharedSource)
+	race := warmRaceFrom(ctx)
 	for {
 		m.sharedMu.Lock()
 		if m.shared == nil {
 			m.shared = map[string]*sharedHold{}
+		}
+		if winner != nil && winner.key == key && winner.hold.refs > 0 && !winner.hold.draining {
+			winner.hold.refs++
+			m.sharedMu.Unlock()
+			return &sharedSource{inner: winner.inner, hold: winner.hold, m: m, key: key}, nil
 		}
 		h := m.shared[key]
 		// A detached holder has not closed yet. Joining it would keep the
@@ -103,23 +125,45 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 			m.sharedMu.Unlock()
 			return &sharedSource{inner: h.src, hold: h, m: m, key: key}, nil
 		}
-		if h != nil && !h.ready {
-			wait := h.wait
-			m.sharedMu.Unlock()
-			select {
-			case <-wait:
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
+		var competing *sharedHold
+		if h != nil && !h.ready && h.opener.Err() == nil {
+			wait, opener := h.wait, h.opener
+			owner, _ := opener.Value(warmOpenOwnerKey{}).(*warmEntry)
+			if race != nil && owner == race.entry {
+				// Play needs its own open while this warm-up is blocked.
+				// Keep the existing placeholder for its other waiters.
+				competing = h
+			} else {
+				m.sharedMu.Unlock()
+				select {
+				case <-wait:
+					continue
+				case <-opener.Done():
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 		}
-		h = &sharedHold{wait: make(chan struct{}), refs: 1}
-		m.shared[key] = h
+		h = &sharedHold{wait: make(chan struct{}), refs: 1, opener: ctx}
+		if competing == nil {
+			m.shared[key] = h
+		}
 		m.sharedMu.Unlock()
 
 		src, err := m.openResolution(ctx, res)
 		m.sharedMu.Lock()
-		h.src, h.err, h.ready = src, err, true
+		if ctx.Err() != nil {
+			// A superseded warm opener may return after Play has started
+			// its own open. Its caller still owns cleanup of that source.
+			if m.shared[key] == h {
+				delete(m.shared, key)
+			}
+			close(h.wait)
+			m.sharedMu.Unlock()
+			return src, ctx.Err()
+		}
+		h.src, h.err, h.ready, h.opener = src, err, true, nil
 		if err != nil || src == nil {
 			if m.shared[key] == h {
 				delete(m.shared, key)
@@ -133,6 +177,9 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 				err = errors.New("playback: backend returned no source")
 			}
 			return nil, err
+		}
+		if current := m.shared[key]; competing != nil && (current == nil || current == competing && !current.ready) {
+			m.shared[key] = h
 		}
 		close(h.wait)
 		m.sharedMu.Unlock()

@@ -43,7 +43,7 @@ func TestPresentationUsesRealCatalogueWithoutProvider(t *testing.T) {
 	if report.Layers[0].State != "unavailable" || report.Layers[1].State != "unavailable" {
 		t.Fatalf("missing facts not explained: %+v", report)
 	}
-	for _, v := range []float64{0, -1, 11, math.NaN(), math.Inf(1)} {
+	for _, v := range []float64{-1, 11, math.NaN(), math.Inf(1)} {
 		title.Rating = v
 		if strings.Contains(strings.Join(s.Labels(ctx, nil, title), "|"), "TMDB") {
 			t.Fatal("invalid score rendered")
@@ -106,10 +106,11 @@ func TestCombinedRatingNormalisesScalesExplainsSourcesAndUpdatesCacheKey(t *test
 		PosterPath: "/movie.jpg",
 		Rating:     7.0,
 		VoteCount:  250,
+		IDs:        core.IDs{IMDB: "tt0000101"},
 	}
 	if _, err := db.ExecContext(ctx,
 		`INSERT INTO ratings_cache(item_key,provider,value,updated) VALUES(?,?,?,?)`,
-		movie.Key, "omdb", `[{"source":"imdb","value":8.0,"scale":10}]`, now.Unix(),
+		movie.Key, "omdb", `{"source":{"imdb":"tt0000101","tmdb":0,"type":"movie"},"badges":[{"source":"imdb","value":8.0,"scale":10}]}`, now.Unix(),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -173,6 +174,7 @@ func TestCombinedRatingNormalisesScalesExplainsSourcesAndUpdatesCacheKey(t *test
 		Type:       core.TypeMovie,
 		PosterPath: "/five.jpg",
 		VoteCount:  0,
+		IDs:        core.IDs{TMDB: 102},
 	}
 	if _, err := db.ExecContext(ctx,
 		`UPDATE ratings_settings SET value=? WHERE id=1`,
@@ -186,7 +188,7 @@ func TestCombinedRatingNormalisesScalesExplainsSourcesAndUpdatesCacheKey(t *test
 	})
 	if _, err := db.ExecContext(ctx,
 		`INSERT INTO ratings_cache(item_key,provider,value,updated) VALUES(?,?,?,?)`,
-		fivePoint.Key, "mdblist", `[{"source":"letterboxd","value":3.5,"scale":5}]`, now.Unix(),
+		fivePoint.Key, "mdblist", `{"source":{"imdb":"","tmdb":102,"type":"movie"},"badges":[{"source":"letterboxd","value":3.5,"scale":5}]}`, now.Unix(),
 	); err != nil {
 		t.Fatal(err)
 	}

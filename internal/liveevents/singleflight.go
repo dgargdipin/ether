@@ -3,6 +3,7 @@ package liveevents
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // singleflight deduplicates concurrent calls with the same key while allowing
@@ -18,10 +19,9 @@ type sfCall[T any] struct {
 	err  error
 }
 
-// Do executes fn at most once concurrently for key. fn receives runCtx (not the
-// individual waiter's ctx) so one cancelled waiter cannot abort another waiter's
-// shared fetch.
-func (g *singleflight[T]) Do(waitCtx context.Context, runCtx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
+// Do executes fn at most once concurrently for key. The flight owns its timeout,
+// rooted in runCtx, while each caller can cancel its own wait.
+func (g *singleflight[T]) Do(waitCtx context.Context, runCtx context.Context, timeout time.Duration, key string, fn func(context.Context) (T, error)) (T, error) {
 	g.mu.Lock()
 	if g.calls == nil {
 		g.calls = make(map[string]*sfCall[T])
@@ -47,7 +47,9 @@ func (g *singleflight[T]) Do(waitCtx context.Context, runCtx context.Context, ke
 			g.mu.Unlock()
 			close(c.done)
 		}()
-		c.val, c.err = fn(runCtx)
+		ctx, cancel := context.WithTimeout(runCtx, timeout)
+		defer cancel()
+		c.val, c.err = fn(ctx)
 	}()
 
 	select {

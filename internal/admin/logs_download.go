@@ -18,8 +18,8 @@ import (
 )
 
 // handleLogsDownload streams this node's logs as one text file for a bug
-// report: the rotated log files oldest first (or the in-memory buffer when
-// there are none), every line passed through the credential redactor. It
+// report: the rotated log files oldest first, with the in-memory buffer
+// included if the main log files yielded no lines. Every line is redacted. It
 // never includes config.json, the credential key or the database.
 func (h *Handler) handleLogsDownload(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
@@ -33,47 +33,55 @@ func (h *Handler) handleLogsDownload(w http.ResponseWriter, r *http.Request) {
 	if h.deps.LogDir != "" {
 		files = logfile.Files(h.deps.LogDir)
 	}
-	if len(files) == 0 {
-		fmt.Fprintln(bw, "\n===== recent log entries (in memory) =====")
-		if h.logs != nil {
-			for _, e := range h.logs.Entries(h.logs.Len(), "", "") { // oldest first
-				line := e.Time.UTC().Format(time.RFC3339) + " " + e.Level + " " + e.Message
-				for _, k := range sortedKeys(e.Attrs) {
-					line += " " + k + "=" + fmt.Sprint(e.Attrs[k])
-				}
-				fmt.Fprintln(bw, logredact.String(line))
-			}
+	mainContributed := false
+	for _, path := range files {
+		name := filepath.Base(path)
+		fmt.Fprintf(bw, "\n===== %s =====\n", name)
+		contributed, err := copyRedacted(bw, path)
+		if err != nil {
+			fmt.Fprintf(bw, "# could not read %s: %v\n", name, err)
 		}
+		if contributed && (name == logfile.MainLogName || strings.HasPrefix(name, logfile.MainLogName+".")) {
+			mainContributed = true
+		}
+	}
+	if mainContributed {
 		return
 	}
-	for _, path := range files {
-		fmt.Fprintf(bw, "\n===== %s =====\n", filepath.Base(path))
-		if err := copyRedacted(bw, path); err != nil {
-			fmt.Fprintf(bw, "# could not read %s: %v\n", filepath.Base(path), err)
+	fmt.Fprintln(bw, "\n===== recent log entries (in memory) =====")
+	if h.logs != nil {
+		for _, e := range h.logs.Entries(h.logs.Len(), "", "") { // oldest first
+			line := e.Time.UTC().Format(time.RFC3339) + " " + e.Level + " " + e.Message
+			for _, k := range sortedKeys(e.Attrs) {
+				line += " " + k + "=" + fmt.Sprint(e.Attrs[k])
+			}
+			fmt.Fprintln(bw, logredact.String(line))
 		}
 	}
 }
 
 // copyRedacted writes the file at path to w line by line, scrubbed.
-func copyRedacted(w io.Writer, path string) error {
+func copyRedacted(w io.Writer, path string) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
+	contributed := false
 	rd := bufio.NewReaderSize(f, 64<<10)
 	for {
 		line, err := rd.ReadString('\n')
 		if line != "" {
 			if _, werr := io.WriteString(w, logredact.String(strings.TrimSuffix(line, "\n"))+"\n"); werr != nil {
-				return werr
+				return contributed, werr
 			}
+			contributed = true
 		}
 		if err == io.EOF {
-			return nil
+			return contributed, nil
 		}
 		if err != nil {
-			return err
+			return contributed, err
 		}
 	}
 }

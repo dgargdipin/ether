@@ -37,6 +37,23 @@ func TestPlexWebGuideLogoUsesServerOriginAndViewer(t *testing.T) {
 	if err != nil || logo.Scheme != "http" || logo.Host != "example.com" || logo.Path != liveLogo(livetv.ToFrontendChannel(channel)) || logo.Query().Get("X-Plex-Token") != ownerToken {
 		t.Fatal("Plex Web logo does not point to the authenticated server")
 	}
+	channelArt := channels[0].(map[string]any)
+	images, _ := channelArt["Image"].([]any)
+	if channelArt["art"] != logo.String() || len(images) != 1 || images[0].(map[string]any)["url"] != logo.String() {
+		t.Fatal("lineup did not publish channel artwork")
+	}
+	for _, path := range []string{"/grid?date=2026-10-18", "/watchnow/all", "/hubs?promoted=1"} {
+		guide := decodeJSON(t, f.get(t, liveProviderPath+path, "Accept", "application/json", "X-Plex-Product", "Plex Web"))
+		if hubs, ok := guide["Hub"].([]any); ok {
+			guide = hubs[0].(map[string]any)
+		}
+		item := guide["Metadata"].([]any)[0].(map[string]any)
+		media := item["Media"].([]any)[0].(map[string]any)
+		if media["channelThumb"] != logo.String() || media["channelArt"] != logo.String() {
+			t.Fatalf("%s did not use the lineup logo: %v", path, media)
+		}
+	}
+
 	if rec := f.get(t, logo.RequestURI()); rec.Code != http.StatusOK {
 		t.Fatalf("logo status: %d", rec.Code)
 	}

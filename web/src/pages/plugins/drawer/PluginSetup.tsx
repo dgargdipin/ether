@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { TestButton, type TestState } from "../../../components/fields";
 import { Section } from "../../../components/layout";
 import { useViewers } from "../../../components/pickers";
-import { SaveBarHost } from "../../../components/SaveBar";
+import { SaveBarHost, type DrawerSaveFooter } from "../../../components/SaveBar";
 import { SettingsRow } from "../../../components/SettingsRow";
 import { t } from "../../../i18n";
 import { useLocale } from "../../../i18n/react";
@@ -17,14 +17,13 @@ import {
   ViewerGrantsPicker,
 } from "../PermissionSheet";
 import { RuntimeLimitsEditor } from "../RuntimeLimitsEditor";
-import { usePluginOptions } from "../options";
+import { loadPluginStaticOptions, usePluginOptions } from "../options";
 import { AddonSettings } from "./AddonSettings";
 import { settingsQuarantineReason } from "./health";
 import {
   buildGrantItems,
   mapApiFieldErrors,
   schemaToFieldGroups,
-  selectFieldsNeedingOptions,
   type PluginDetail,
   type PluginGrants,
 } from "../types";
@@ -35,11 +34,13 @@ import {
  */
 export function PluginSetup({
   detail,
+  drawerFooter,
   onDetail,
   onChanged,
   onError,
 }: {
   detail: PluginDetail;
+  drawerFooter?: DrawerSaveFooter;
   /** Reload the plugin after a change made here. */
   onDetail: () => Promise<void>;
   onChanged: () => void;
@@ -68,23 +69,7 @@ export function PluginSetup({
       setDraft(res.settings ?? {});
       const sch = res.schema ?? {};
       setSchema(sch);
-      const fields = selectFieldsNeedingOptions(sch);
-      const entries = await Promise.all(
-        fields.map(async (field) => {
-          try {
-            const r = await apiFetch<{
-              options: { value: string; label: string; hint?: string }[];
-            }>(
-              `/plugins/${encodeURIComponent(id)}/options/${encodeURIComponent(field)}?locale=${encodeURIComponent(locale)}`,
-              { method: "POST" },
-            );
-            return [field, r.options ?? []] as const;
-          } catch {
-            return [field, []] as const;
-          }
-        }),
-      );
-      setOptions(Object.fromEntries(entries));
+      setOptions(await loadPluginStaticOptions(id, sch, locale));
     } catch {
       // A plugin that cannot answer keeps an empty form.
     } finally {
@@ -201,7 +186,27 @@ export function PluginSetup({
   // add-ons that always follow their link have nothing to auto-update.
   const updatable = detail.sourceKind !== "studio" && !detail.stremioOnly;
 
-  return (
+  const runtimeEditor = (
+    <RuntimeLimitsEditor
+      key={detail.id}
+      plugin={detail.id}
+      limits={detail.runtimeLimits}
+      requested={detail.manifest.ether?.runtime?.limits}
+      storedItems={detail.impact.items}
+      maxItems={detail.impact.maxItems}
+      listItems={detail.listItems}
+      listsOnly={!hasRuntime}
+      hasUploadRoutes={hasUploadRoutes}
+      hasDurableStorage={hasDurableStorage}
+      hasMediaKinds={Boolean(detail.manifest.ether?.contributes?.mediaKinds?.length)}
+      flush
+      onSaved={() => {
+        void onDetail();
+        onChanged();
+      }}
+    />
+  );
+  const content = (
     <div className="space-y-5">
       {detail.host ? (
         <AddonSettings
@@ -292,6 +297,7 @@ export function PluginSetup({
             <div className="divide-y divide-border border-t border-border">
               {updatable ? (
                 <SettingsRow
+                  setting="plugin-auto-update"
                   title={<label htmlFor="plugin-auto-update">{t("Auto-update")}</label>}
                   description={t("Install new versions that ask for no new access.")}
                   control={
@@ -309,6 +315,7 @@ export function PluginSetup({
                 return (
                   <SettingsRow
                     key={g.key}
+                    setting="plugin-permission"
                     title={g.label}
                     description={allowed ? undefined : t("Blocked. Calls that need this fail.")}
                     control={
@@ -327,26 +334,11 @@ export function PluginSetup({
                 );
               })}
               {hasRuntimeLimits ? (
-                <SaveBarHost>
-                  <RuntimeLimitsEditor
-                    key={detail.id}
-                    plugin={detail.id}
-                    limits={detail.runtimeLimits}
-                    requested={detail.manifest.ether?.runtime?.limits}
-                    storedItems={detail.impact.items}
-                    maxItems={detail.impact.maxItems}
-                    listItems={detail.listItems}
-                    listsOnly={!hasRuntime}
-                    hasUploadRoutes={hasUploadRoutes}
-                    hasDurableStorage={hasDurableStorage}
-                    hasMediaKinds={Boolean(detail.manifest.ether?.contributes?.mediaKinds?.length)}
-                    flush
-                    onSaved={() => {
-                      void onDetail();
-                      onChanged();
-                    }}
-                  />
-                </SaveBarHost>
+                drawerFooter ? (
+                  runtimeEditor
+                ) : (
+                  <SaveBarHost>{runtimeEditor}</SaveBarHost>
+                )
               ) : null}
             </div>
           ) : null}
@@ -354,4 +346,5 @@ export function PluginSetup({
       ) : null}
     </div>
   );
+  return drawerFooter ? <SaveBarHost drawerFooter={drawerFooter}>{content}</SaveBarHost> : content;
 }

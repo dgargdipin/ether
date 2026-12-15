@@ -1,6 +1,9 @@
 package livetv
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // The reserve keeps a raw MPEG-TS input as packet-aligned bytes with a media
 // clock beside them, so a reader can be held N seconds behind the live edge
@@ -36,8 +39,9 @@ const (
 	tsWrap       = int64(1) << 33
 	tsNoPID      = -1
 	tsMarkEvery  = tsClockHz / 10 // a time mark at most every 100 ms
-	tsSeekLimit  = 24 << 20       // give up waiting for a keyframe after this much
-	tsPCRMaxStep = 2 * tsClockHz  // a larger PCR step is a discontinuity, not playtime
+	tsHeldLimit  = (4 << 20) / tsPacket
+	tsSeekLimit  = 24 << 20      // give up waiting for a keyframe after this much
+	tsPCRMaxStep = 2 * tsClockHz // a larger PCR step is a discontinuity, not playtime
 	// tsSameClock is how close two connections' clocks must be to count as
 	// one provider timeline.
 	tsSameClock = 60 * tsClockHz
@@ -57,6 +61,7 @@ type tsMark struct {
 type tsHeld struct {
 	pkt    []byte
 	key    bool
+	video  bool
 	format int
 }
 
@@ -91,12 +96,15 @@ type tsSplicer struct {
 	lastDTS   map[int]int64 // last committed PES DTS (or PTS) per PID, output timeline
 	lastStep  map[int]int64 // last positive DTS step per PID
 	maxPTS    int64         // highest committed video PTS, output timeline; -1 none
+	rebasePTS bool          // first video PTS committed after a splice starts a new high-water mark
 	frameDur  int64         // estimated video frame duration, 90 kHz
 	// The last committed video PES as the provider sent it: its original
 	// DTS and a fingerprint of its first packet, to recognise a re-sent copy.
-	lastOrig  int64
-	lastPrint [tsPacket]byte
-	haveOrig  bool
+	lastOrig     int64
+	lastPrint    [tsPacket]byte
+	haveOrig     bool
+	lastVideo    int
+	lastVideoOff int64
 	// The previous connection's program, assumed until the new one's PMT.
 	prevVideo int
 	prevPES   map[int]bool
@@ -106,6 +114,9 @@ type tsSplicer struct {
 	damage  int64        // continuity breaks, transport-error packets, lost sync
 	lastKey int64        // clock of the last committed keyframe, -1 none
 	maxGap  time.Duration
+	// Recent gaps for copy cadence, independent of source history reports.
+	copyGaps    [8]time.Duration
+	copyGapNext int
 	// Index.
 	clock     int64 // continuous media clock, 90 kHz
 	lastPCR   int64 // last committed PCR base, -1 none
@@ -119,8 +130,10 @@ func newTSSplicer() *tsSplicer {
 	return &tsSplicer{pmtPID: tsNoPID, pcrPID: tsNoPID, videoPID: tsNoPID, pesPIDs: map[int]bool{},
 		ccOff: map[int]byte{}, lastCC: map[int]byte{}, guard: map[int]int64{}, dropPES: map[int]bool{},
 		lastDTS: map[int]int64{}, lastStep: map[int]int64{}, maxPTS: -1, lastPCR: -1, lastPAT: -1, frameDur: 3600,
-		inputCC: map[int]byte{}, lastKey: -1}
+		inputCC: map[int]byte{}, lastKey: -1, prevVideo: tsNoPID}
 }
+
+func (s *tsSplicer) cadence() time.Duration { return slices.Max(s.copyGaps[:]) }
 
 // looksTS reports whether b starts (after at most one packet of junk) with
 // three packets' worth of sync bytes.
@@ -169,7 +182,7 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 		for _, h := range s.held {
 			pkt := h.pkt
 			s.continuity(pkt)
-			s.observe(pkt)
+			s.observe(pkt, h.video)
 			off := at + int64(len(out)-base)
 			if pid(pkt) == 0 && pkt[1]&0x40 != 0 {
 				s.lastPAT = off
@@ -181,6 +194,8 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 					if s.lastKey >= 0 {
 						if gap := time.Duration(s.clock-s.lastKey) * time.Second / tsClockHz; gap > 0 && gap <= time.Minute {
 							s.maxGap = max(s.maxGap, gap)
+							s.copyGaps[s.copyGapNext] = gap
+							s.copyGapNext = (s.copyGapNext + 1) % len(s.copyGaps)
 						}
 					}
 					s.lastKey = s.clock
@@ -194,6 +209,7 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 				marks = append(marks, m)
 			}
 		}
+		clear(s.held)
 		s.held = s.held[:0]
 	}
 	queue := func(pkt []byte, key bool) {
@@ -202,8 +218,9 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 			// A new frame starts: everything before it is whole.
 			commit()
 		}
-		s.held = append(s.held, tsHeld{pkt: pkt, key: key, format: s.format})
-		if s.videoPID == tsNoPID {
+		s.held = append(s.held, tsHeld{pkt: pkt, key: key, video: id == s.videoPID, format: s.format})
+		if s.videoPID == tsNoPID || len(s.held) >= tsHeldLimit {
+			// A broken video PID may never announce another frame.
 			commit()
 		}
 	}
@@ -304,6 +321,12 @@ func (s *tsSplicer) packet(in []byte, queue func([]byte, bool)) {
 		// A connection without a usable program or keyframe: relay it as is
 		// rather than hold the reserve's refill hostage.
 		s.seeking, s.tsOff = false, 0
+		// Raw timestamps may start a different timeline. A later splice can
+		// only anchor against timestamps committed from here on.
+		s.maxPTS, s.haveOrig = -1, false
+		clear(s.lastDTS)
+		clear(s.lastStep)
+		clear(s.guard)
 	}
 	if s.seeking {
 		s.seekBytes += tsPacket
@@ -326,7 +349,7 @@ func (s *tsSplicer) packet(in []byte, queue func([]byte, bool)) {
 func (s *tsSplicer) seek(pkt []byte, pl, id int, pusi, key bool, queue func([]byte, bool)) bool {
 	ready := s.pat != nil && s.pmt != nil && s.videoPID != tsNoPID
 	video := s.videoPID
-	if video == tsNoPID {
+	if s.pmt == nil && video == tsNoPID {
 		video = s.prevVideo
 	}
 	if !pusi {
@@ -336,7 +359,7 @@ func (s *tsSplicer) seek(pkt []byte, pl, id int, pusi, key bool, queue func([]by
 	if dts < 0 {
 		dts = pts
 	}
-	if id == video && video != tsNoPID && dts >= 0 && s.haveOrig {
+	if id == video && id == s.lastVideo && dts >= 0 && s.haveOrig {
 		orig := readTS(pkt[dts:])
 		ahead := (orig - s.lastOrig + tsWrap) % tsWrap
 		same := ahead < tsSameClock || tsWrap-ahead < tsSameClock
@@ -348,7 +371,8 @@ func (s *tsSplicer) seek(pkt []byte, pl, id int, pusi, key bool, queue func([]by
 				if s.videoPID == tsNoPID {
 					s.videoPID, s.pesPIDs = s.prevVideo, s.prevPES
 				}
-				s.enter(false)
+				s.tsOff = s.lastVideoOff
+				s.enter()
 				return true
 			}
 		}
@@ -370,7 +394,7 @@ func (s *tsSplicer) seek(pkt []byte, pl, id int, pusi, key bool, queue func([]by
 	if !s.anchor(pkt, pl) {
 		return false
 	}
-	s.enter(true)
+	s.enter()
 	for _, psi := range append(append([][]byte{}, s.pat...), s.pmt...) {
 		queue(append([]byte(nil), psi...), false)
 	}
@@ -391,8 +415,9 @@ func samePrint(pkt, print []byte) bool {
 
 // enter finishes a splice. A keyframe entry rewrites timestamps (anchor
 // set tsOff); a follow-on entry keeps the old epoch's offset.
-func (s *tsSplicer) enter(rewrite bool) {
+func (s *tsSplicer) enter() {
 	s.seeking = false
+	s.rebasePTS = true
 	s.guard = map[int]int64{}
 	for p, v := range s.lastDTS {
 		step := s.lastStep[p]
@@ -408,7 +433,6 @@ func (s *tsSplicer) enter(rewrite bool) {
 	for p := range s.pesPIDs {
 		s.dropPES[p] = true
 	}
-	_ = rewrite
 }
 
 // tsSection collects one PAT or PMT section starting at the payload pointer.
@@ -517,6 +541,8 @@ func (s *tsSplicer) parsePMT(b []byte) bool {
 	if sig := string(b[5:6]) + string(b[start:]); sig != s.pmtSig {
 		if s.pmtSig != "" {
 			s.format++
+			clear(s.copyGaps[:])
+			s.lastKey = -1
 		}
 		s.pmtSig = sig
 	}
@@ -638,19 +664,12 @@ func (s *tsSplicer) anchor(pkt []byte, pl int) bool {
 	if dts < 0 {
 		dts = pts
 	}
-	prev, ok := s.lastDTS[s.videoPID]
-	if !ok {
-		// Anchor on the old video PID even if the new connection renumbered it.
-		for p, v := range s.lastDTS {
-			if !ok || p == s.videoPID {
-				prev, ok = v, true
-			}
-		}
-	}
-	if !ok {
+	if !s.haveOrig {
 		s.tsOff = 0
 		return true
 	}
+	// The last committed video can have a different PID from the new PMT.
+	prev := (s.lastOrig + s.lastVideoOff) % tsWrap
 	byDTS := ((prev+s.frameDur-readTS(pkt[dts:]))%tsWrap + tsWrap) % tsWrap
 	s.tsOff = byDTS
 	if s.maxPTS >= 0 {
@@ -736,7 +755,7 @@ func (s *tsSplicer) continuity(pkt []byte) {
 }
 
 // observe updates the clock and timestamp history from a committed packet.
-func (s *tsSplicer) observe(pkt []byte) {
+func (s *tsSplicer) observe(pkt []byte, video bool) {
 	id := pid(pkt)
 	if id == s.pcrPID || s.pcrPID == tsNoPID {
 		if at := pcrAt(pkt); at >= 0 {
@@ -750,7 +769,7 @@ func (s *tsSplicer) observe(pkt []byte) {
 			s.haveClock = true
 		}
 	}
-	if pkt[1]&0x40 == 0 || !s.pesPIDs[id] {
+	if pkt[1]&0x40 == 0 || (!video && !s.pesPIDs[id]) {
 		return
 	}
 	pl := payloadAt(pkt)
@@ -758,24 +777,27 @@ func (s *tsSplicer) observe(pkt []byte) {
 	if dts < 0 {
 		dts = pts
 	}
-	if dts < 0 {
+	if pts < 0 {
 		return
 	}
 	v := readTS(pkt[dts:])
 	if prev, ok := s.lastDTS[id]; ok {
 		if d := (v - prev + tsWrap) % tsWrap; d > 0 && d <= tsClockHz {
 			s.lastStep[id] = d
-			if id == s.videoPID && d >= 900 && d <= 9000 {
+			if video && s.haveOrig && id == s.lastVideo && d >= 900 && d <= 9000 {
 				s.frameDur = d
 			}
 		}
 	}
 	s.lastDTS[id] = v
-	if id == s.videoPID {
+	if video {
 		p := readTS(pkt[pts:])
-		if s.maxPTS < 0 || (p-s.maxPTS+tsWrap)%tsWrap < tsWrap/2 {
+		if s.rebasePTS || !s.haveOrig || id != s.lastVideo || (p-s.maxPTS+tsWrap)%tsWrap < tsWrap/2 {
 			s.maxPTS = p
 		}
+		s.rebasePTS = false
+		s.lastVideo = id
+		s.lastVideoOff = s.tsOff
 		s.lastOrig, s.haveOrig = (v-s.tsOff+tsWrap)%tsWrap, true
 		// Fingerprint the packet as the provider sent it.
 		copy(s.lastPrint[:], pkt)

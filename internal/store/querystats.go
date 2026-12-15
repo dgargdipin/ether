@@ -37,8 +37,12 @@ type QueryStats struct {
 	dbNanos      atomic.Int64
 	lockWait     atomic.Int64
 
-	mu    sync.Mutex
-	stmts map[string]*StatementStat
+	mu             sync.Mutex
+	stmts          map[string]*StatementStat
+	trackOpen      atomic.Bool
+	openStatements map[*openStatement]struct{}
+	activeWaits    map[*queryWait]struct{}
+	waitTotals     [queryWaitKinds]time.Duration
 }
 
 // StatementStat is one SQL text's share of a QueryStats.
@@ -50,6 +54,7 @@ type StatementStat struct {
 	Count int64         `json:"count"`
 	Rows  int64         `json:"rows"`
 	Time  time.Duration `json:"time"`
+	Open  int64         `json:"open,omitempty"`
 }
 
 type queryStatsKey struct{}
@@ -59,7 +64,7 @@ type queryStatsKey struct{}
 // measurement never hides cost from the request that paid for it.
 func WithQueryStats(ctx context.Context) (context.Context, *QueryStats) {
 	s := &QueryStats{}
-	if outer := QueryStatsFrom(ctx); outer != nil {
+	if outer := recorderFrom(ctx); outer != nil {
 		return context.WithValue(ctx, queryStatsKey{}, &chainedStats{inner: s, outer: outer}), s
 	}
 	return context.WithValue(ctx, queryStatsKey{}, s), s
@@ -77,6 +82,12 @@ func DebugTimingEnabled(ctx context.Context) bool { return storeDebugEnabled(ctx
 
 func storeDebugEnabled(ctx context.Context) bool {
 	return debuggate.Enabled(ctx, slog.Default())
+}
+
+// The app's in-memory log sink keeps thresholded timing signals even when
+// detailed debug logs are off. No SQL fingerprint is needed for those rows.
+func slowSignalsEnabled(ctx context.Context) bool {
+	return slog.Default().Enabled(ctx, slog.LevelDebug)
 }
 
 // sqlVerbs is the set of statement verbs sql_op may report. Anything else is
@@ -110,6 +121,8 @@ func logSlowQuery(ctx context.Context, op, query string, d time.Duration) {
 	if log := storeLog(); debuggate.Enabled(ctx, log) {
 		verb, hash := sqlFingerprint(query)
 		log.Debug("store: slow query", "op", op, "duration", d, "sql_op", verb, "sql_hash", hash)
+	} else {
+		log.Debug("store: slow query", "duration", d)
 	}
 }
 
@@ -117,9 +130,7 @@ func logSlowTxBegin(ctx context.Context, d time.Duration) {
 	if d < slowQueryThreshold {
 		return
 	}
-	if log := storeLog(); debuggate.Enabled(ctx, log) {
-		log.Debug("store: slow tx begin", "duration", d)
-	}
+	storeLog().DebugContext(ctx, "store: slow tx begin", "duration", d)
 }
 
 // DetachQueryStats returns ctx without its QueryStats: work a request starts
@@ -143,7 +154,7 @@ func QueryStatsFrom(ctx context.Context) *QueryStats {
 	return nil
 }
 
-// recorder is what a driver records into: a QueryStats, or a nested pair.
+// recorder is what a driver records into: a QueryStats, or a chain of nested measurements.
 type recorder interface {
 	record(query string, rows int64, d time.Duration)
 	wrote()
@@ -151,7 +162,10 @@ type recorder interface {
 	beganWrite()
 }
 
-type chainedStats struct{ inner, outer *QueryStats }
+type chainedStats struct {
+	inner *QueryStats
+	outer recorder
+}
 
 func (c *chainedStats) record(q string, rows int64, d time.Duration) {
 	c.inner.record(q, rows, d)
@@ -235,12 +249,17 @@ const storePackage = "github.com/braedonsaunders/ether/internal/store."
 const maxTrackedStatements = 256
 
 func (s *QueryStats) record(query string, rows int64, d time.Duration) {
+	s.recordStatement(query, rows, d, nil)
+}
+
+func (s *QueryStats) recordStatement(query string, rows int64, d time.Duration, open *openStatement) {
 	s.queries.Add(1)
 	s.rows.Add(rows)
 	for max := s.maxRows.Load(); rows > max && !s.maxRows.CompareAndSwap(max, rows); max = s.maxRows.Load() {
 	}
-	s.dbNanos.Add(int64(d))
 	s.mu.Lock()
+	delete(s.openStatements, open)
+	s.dbNanos.Add(int64(d))
 	st := s.stmts[query]
 	if st == nil && len(s.stmts) < maxTrackedStatements {
 		if s.stmts == nil {
@@ -269,9 +288,8 @@ func (s *QueryStats) WriteTransactions() int64 { return s.transactions.Load() }
 
 func (s *QueryStats) wrote() { s.writes.Add(1) }
 
-// Writes is the number of statements executed for their effect (Exec):
-// inserts, updates and deletes. A read path should have none; each one
-// waits for SQLite's single writer.
+// Writes counts executed statements classified as mutations, including
+// statements that return rows.
 func (s *QueryStats) Writes() int64 { return s.writes.Load() }
 
 // Queries is the number of statements executed.
@@ -280,11 +298,24 @@ func (s *QueryStats) Queries() int64 { return s.queries.Load() }
 // Rows is the number of result rows read back from the database.
 func (s *QueryStats) Rows() int64 { return s.rows.Load() }
 
-// MaxRows is the largest result set returned by one statement.
+// MaxRows is the most rows read from any one statement, across its result sets.
 func (s *QueryStats) MaxRows() int64 { return s.maxRows.Load() }
 
 // DBTime is the time spent inside the driver (executing, stepping rows).
-func (s *QueryStats) DBTime() time.Duration { return time.Duration(s.dbNanos.Load()) }
+func (s *QueryStats) DBTime() time.Duration {
+	if !s.trackOpen.Load() {
+		return time.Duration(s.dbNanos.Load())
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := time.Duration(s.dbNanos.Load())
+	now := time.Now()
+	for st := range s.openStatements {
+		snapshot := st.snapshot(now)
+		d += snapshot.Time
+	}
+	return d
+}
 
 // LockWait is the time spent waiting to begin a transaction (SQLite's write
 // lock, a PostgreSQL BEGIN).
@@ -293,9 +324,13 @@ func (s *QueryStats) LockWait() time.Duration { return time.Duration(s.lockWait.
 // Statements returns the per-SQL breakdown, most expensive first.
 func (s *QueryStats) Statements() []StatementStat {
 	s.mu.Lock()
-	out := make([]StatementStat, 0, len(s.stmts))
+	out := make([]StatementStat, 0, len(s.stmts)+len(s.openStatements))
 	for _, st := range s.stmts {
 		out = append(out, *st)
+	}
+	now := time.Now()
+	for st := range s.openStatements {
+		out = append(out, st.snapshot(now))
 	}
 	s.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool {
@@ -307,6 +342,85 @@ func (s *QueryStats) Statements() []StatementStat {
 	return out
 }
 
+// TrackOpenStatements lets a deadline observer account for a statement before
+// database/sql has returned or closed its rows. Normal counters still record
+// each statement once, on completion.
+func (s *QueryStats) TrackOpenStatements() { s.trackOpen.Store(true) }
+
+type openStatement struct {
+	query   string
+	mu      sync.Mutex
+	started time.Time // nonzero while inside a driver call
+	spent   time.Duration
+	rows    int64
+}
+
+func trackStatement(rec recorder, query string, start time.Time) *openStatement {
+	var open *openStatement
+	for rec != nil {
+		var s *QueryStats
+		switch r := rec.(type) {
+		case *chainedStats:
+			s, rec = r.inner, r.outer
+		case *QueryStats:
+			s, rec = r, nil
+		}
+		if !s.trackOpen.Load() {
+			continue
+		}
+		if open == nil {
+			open = &openStatement{query: query, started: start}
+		}
+		s.mu.Lock()
+		if s.openStatements == nil {
+			s.openStatements = make(map[*openStatement]struct{})
+		}
+		s.openStatements[open] = struct{}{}
+		s.mu.Unlock()
+	}
+	return open
+}
+
+func (s *openStatement) snapshot(now time.Time) StatementStat {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.spent
+	if !s.started.IsZero() {
+		d += max(0, now.Sub(s.started))
+	}
+	return StatementStat{SQL: s.query, Count: 1, Rows: s.rows, Time: d, Open: 1}
+}
+
+func (s *openStatement) resume(start time.Time) {
+	if s != nil {
+		s.mu.Lock()
+		s.started = start
+		s.mu.Unlock()
+	}
+}
+
+func (s *openStatement) pause(spent time.Duration, rows int64) {
+	if s != nil {
+		s.mu.Lock()
+		s.started, s.spent, s.rows = time.Time{}, spent, rows
+		s.mu.Unlock()
+	}
+}
+
+func finishStatement(rec recorder, open *openStatement, query string, rows int64, d time.Duration) {
+	if open == nil {
+		rec.record(query, rows, d)
+		return
+	}
+	switch r := rec.(type) {
+	case *QueryStats:
+		r.recordStatement(query, rows, d, open)
+	case *chainedStats:
+		r.inner.recordStatement(query, rows, d, open)
+		finishStatement(r.outer, open, query, rows, d)
+	}
+}
+
 // countedRows wraps driver rows to count the rows read and the time spent
 // stepping them, and records the statement when the rows are closed.
 type countedRows struct {
@@ -316,22 +430,40 @@ type countedRows struct {
 	n     int64
 	spent time.Duration
 	done  bool
+	open  *openStatement
 }
 
 func (r *countedRows) Next(dest []driver.Value) error {
 	start := time.Now()
+	r.open.resume(start)
 	err := r.Rows.Next(dest)
 	r.spent += time.Since(start)
 	if err == nil {
 		r.n++
-	} else if err == io.EOF {
+	} else if err == io.EOF && !r.HasNextResultSet() {
 		r.finish()
 	}
+	r.open.pause(r.spent, r.n)
+	return err
+}
+
+func (r *countedRows) NextResultSet() error {
+	start := time.Now()
+	r.open.resume(start)
+	err := r.rowsExtras.NextResultSet()
+	r.spent += time.Since(start)
+	if err == io.EOF {
+		r.finish()
+	}
+	r.open.pause(r.spent, r.n)
 	return err
 }
 
 func (r *countedRows) Close() error {
 	start := time.Now()
+	if !r.done {
+		r.open.resume(start)
+	}
 	err := r.Rows.Close()
 	r.spent += time.Since(start)
 	r.finish()
@@ -343,7 +475,7 @@ func (r *countedRows) finish() {
 		return
 	}
 	r.done = true
-	r.rec.record(r.query, r.n, r.spent)
+	finishStatement(r.rec, r.open, r.query, r.n, r.spent)
 }
 
 // rowsExtras wraps driver rows keeping every optional column and result-set
@@ -405,6 +537,7 @@ func (r rowsExtras) ColumnTypePrecisionScale(i int) (precision, scale int64, ok 
 
 // countRows wraps rows for rec, starting from the time already spent
 // executing the query.
-func countRows(rows driver.Rows, rec recorder, query string, spent time.Duration) driver.Rows {
-	return &countedRows{rowsExtras: rowsExtras{rows}, rec: rec, query: query, spent: spent}
+func countRows(rows driver.Rows, rec recorder, query string, spent time.Duration, open *openStatement) driver.Rows {
+	open.pause(spent, 0)
+	return &countedRows{rowsExtras: rowsExtras{rows}, rec: rec, query: query, spent: spent, open: open}
 }

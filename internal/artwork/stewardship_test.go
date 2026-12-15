@@ -670,6 +670,8 @@ func TestEvictedDiskImageRefetchedOnce(t *testing.T) {
 		t.Fatalf("initial /a.png hits = %d, want 1", hitsA.Load())
 	}
 
+	im.waitBackground() // Get schedules eviction before returning.
+
 	// /a.png was evicted from disk; 50 concurrent requests must refetch it once.
 	var wg sync.WaitGroup
 	start := make(chan struct{})

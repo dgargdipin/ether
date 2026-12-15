@@ -29,3 +29,27 @@ func TestScorecardSessionFailureReportsOnlySanitizedStage(t *testing.T) {
 		t.Fatalf("wrong diagnostic: %+v", events)
 	}
 }
+
+type scorecardFakeSessions = frontendtest.Sessions
+
+type scorecardAdaptiveGate struct{ scorecardFakeSessions }
+
+func (scorecardAdaptiveGate) AdaptiveHLSUnavailable(context.Context, frontend.SessionAccess, string) (string, error) {
+	return "dynamic_range_unavailable", nil
+}
+
+func TestScorecardSessionsForwardAdaptiveCheck(t *testing.T) {
+	type check interface {
+		AdaptiveHLSUnavailable(context.Context, frontend.SessionAccess, string) (string, error)
+	}
+	wrapped, ok := scorecardSessions(&App{}, scorecardAdaptiveGate{}).(check)
+	if !ok {
+		t.Fatal("the scorecard wrapper hides the adaptive check")
+	}
+	if reason, err := wrapped.AdaptiveHLSUnavailable(context.Background(), frontend.SessionAccess{}, "s"); err != nil || reason != "dynamic_range_unavailable" {
+		t.Fatalf("forwarded check: %q %v", reason, err)
+	}
+	if _, err := scorecardSessions(&App{}, frontendtest.Sessions{}).(check).AdaptiveHLSUnavailable(context.Background(), frontend.SessionAccess{}, "s"); err == nil {
+		t.Fatal("a session service without the check vouched for adaptive HLS")
+	}
+}

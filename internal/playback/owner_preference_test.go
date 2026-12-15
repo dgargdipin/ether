@@ -89,7 +89,7 @@ func TestPreferenceResolvedBeforeCachedAlternates(t *testing.T) {
 	}
 	// A strict pin is unchanged: nothing else may play.
 	pins.set("A", "", false)
-	if h.m.ownerPinAllows(s, "B") || !h.m.ownerChoiceCovers(s, "B") {
+	if h.m.ownerPinAllows(s, "B") || h.m.ownerChoiceCovers(s, "B") || !h.m.ownerChoiceCovers(s, "A") {
 		t.Fatal("strict pin semantics changed")
 	}
 }

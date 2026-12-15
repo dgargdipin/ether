@@ -5,6 +5,8 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"slices"
+	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -40,16 +42,44 @@ type xmlEpisode struct {
 	System string `xml:"system,attr"`
 	Value  string `xml:",chardata"`
 }
+type xmlRating struct {
+	Value string `xml:"value"`
+}
 type xmlProgramme struct {
-	Start       string      `xml:"start,attr"`
-	Stop        string      `xml:"stop,attr"`
-	Channel     string      `xml:"channel,attr"`
 	Title       string      `xml:"title"`
-	Description string      `xml:"desc,omitempty"`
+	Description *string     `xml:"desc,omitempty"`
 	Episode     string      `xml:"sub-title,omitempty"`
 	Number      *xmlEpisode `xml:"episode-num,omitempty"`
-	Rating      string      `xml:"rating>value,omitempty"`
+	Rating      *xmlRating  `xml:"rating,omitempty"`
 	Icon        *xmlIcon    `xml:"icon,omitempty"`
+}
+
+// EpisodeNumber formats a known episode as xmltv_ns, with an empty season
+// component when the season is unknown.
+func EpisodeNumber(season, episode int) string {
+	if episode <= 0 {
+		return ""
+	}
+	prefix := ""
+	if season > 0 {
+		prefix = strconv.Itoa(season - 1)
+	}
+	return fmt.Sprintf("%s.%d.", prefix, episode-1)
+}
+
+func programme(p frontend.LiveProgramme, alwaysDescribe bool) xmlProgramme {
+	row := xmlProgramme{Title: p.Title, Episode: p.EpisodeTitle}
+	if p.Rating != "" {
+		row.Rating = &xmlRating{Value: p.Rating}
+	}
+	if alwaysDescribe || p.Summary != "" {
+		description := p.Summary
+		row.Description = &description
+	}
+	if number := EpisodeNumber(p.Season, p.Episode); number != "" {
+		row.Number = &xmlEpisode{System: "xmltv_ns", Value: number}
+	}
+	return row
 }
 
 // WriteM3U encodes the M3U guide in the supplied programme order.
@@ -72,26 +102,35 @@ func WriteM3U(w io.Writer, channels []frontend.LiveChannel, programmes []fronten
 			return err
 		}
 	}
-	imageCache := make(map[frontend.RatingKey]string)
+	type imageMapping struct {
+		images []frontend.Image
+		url    string
+	}
+	imageCache := make(map[frontend.RatingKey]imageMapping)
 	for _, p := range programmes {
 		if !allowed[p.ChannelID] || !p.End.After(p.Start) {
 			continue
 		}
-		item := xmlProgramme{Start: p.Start.UTC().Format(timeFormat), Stop: p.End.UTC().Format(timeFormat), Channel: p.ChannelID, Title: p.Title, Description: p.Summary, Episode: p.EpisodeTitle, Rating: p.Rating}
+		item := programme(p, false)
 		if p.Item != 0 {
-			src, ok := imageCache[p.Item]
-			if !ok {
-				src = imageURL(p.Item, "", p.Images)
-				imageCache[p.Item] = src
+			mapping, ok := imageCache[p.Item]
+			if !ok || !slices.EqualFunc(mapping.images, p.Images, frontend.SameImage) {
+				mapping = imageMapping{images: p.Images, url: imageURL(p.Item, "", p.Images)}
+				if mapping.url != "" {
+					imageCache[p.Item] = mapping
+				}
 			}
-			if src != "" {
-				item.Icon = &xmlIcon{Src: src}
+			if mapping.url != "" {
+				item.Icon = &xmlIcon{Src: mapping.url}
 			}
 		}
-		if p.Season > 0 && p.Episode > 0 {
-			item.Number = &xmlEpisode{System: "xmltv_ns", Value: fmt.Sprintf("%d.%d.", p.Season-1, p.Episode-1)}
-		}
-		if err := e.EncodeElement(item, xml.StartElement{Name: xml.Name{Local: "programme"}}); err != nil {
+		row := struct {
+			Start   string `xml:"start,attr"`
+			Stop    string `xml:"stop,attr"`
+			Channel string `xml:"channel,attr"`
+			xmlProgramme
+		}{Start: p.Start.UTC().Format(timeFormat), Stop: p.End.UTC().Format(timeFormat), Channel: p.ChannelID, xmlProgramme: item}
+		if err := e.EncodeElement(row, xml.StartElement{Name: xml.Name{Local: "programme"}}); err != nil {
 			return err
 		}
 	}
@@ -111,10 +150,7 @@ func WriteXtream(w io.Writer, channels []frontend.LiveChannel, programmes []fron
 		return err
 	}
 	for _, c := range channels {
-		row := struct {
-			ID   string `xml:"id,attr"`
-			Name string `xml:"display-name"`
-		}{ID: c.ID, Name: c.Name}
+		row := xmlChannel{ID: c.ID, Name: c.Name}
 		if err := e.EncodeElement(row, xml.StartElement{Name: xml.Name{Local: "channel"}}); err != nil {
 			return err
 		}
@@ -125,18 +161,16 @@ func WriteXtream(w io.Writer, channels []frontend.LiveChannel, programmes []fron
 			if !p.End.After(p.Start) {
 				continue
 			}
-			var icon *xmlIcon
+			item := programme(p, true)
 			if src := iconURL(p); src != "" {
-				icon = &xmlIcon{Src: src}
+				item.Icon = &xmlIcon{Src: src}
 			}
 			row := struct {
-				Channel string   `xml:"channel,attr"`
-				Start   string   `xml:"start,attr"`
-				Stop    string   `xml:"stop,attr"`
-				Title   string   `xml:"title"`
-				Desc    string   `xml:"desc"`
-				Icon    *xmlIcon `xml:"icon,omitempty"`
-			}{Icon: icon, Channel: c.ID, Start: p.Start.UTC().Format(timeFormat), Stop: p.End.UTC().Format(timeFormat), Title: p.Title, Desc: p.Summary}
+				Channel string `xml:"channel,attr"`
+				Start   string `xml:"start,attr"`
+				Stop    string `xml:"stop,attr"`
+				xmlProgramme
+			}{Channel: p.ChannelID, Start: p.Start.UTC().Format(timeFormat), Stop: p.End.UTC().Format(timeFormat), xmlProgramme: item}
 			if err := e.EncodeElement(row, xml.StartElement{Name: xml.Name{Local: "programme"}}); err != nil {
 				return err
 			}

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setToken } from "../lib/api";
@@ -43,18 +43,10 @@ describe("Logs download and mobile/support ergonomics", () => {
     click.mockRestore();
   });
 
-  it("opens Record a problem with styled pickers and friendly category labels", async () => {
+  it("shows log attributes and keeps the extra actions in one menu", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.endsWith("/support/devices"))
-          return new Response(
-            JSON.stringify({
-              devices: [{ id: "tv-1", name: "Living Room TV", product: "Plex for Apple TV" }],
-            }),
-            { headers: { "Content-Type": "application/json" } },
-          );
+      vi.fn(async () => {
         return new Response(
           JSON.stringify({
             entries: [
@@ -77,23 +69,8 @@ describe("Logs download and mobile/support ergonomics", () => {
         <Logs />
       </MemoryRouter>,
     );
-    expect(await screen.findByText("usenet connection pool ready")).toHaveClass("basis-full");
+    const message = await screen.findByText("usenet connection pool ready");
+    expect(message.closest("[data-log-entry]")).toHaveTextContent("host=news.example.invalid");
     expect(screen.getByRole("button", { name: "More actions" })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Record a problem" }));
-    const dialog = await screen.findByRole("dialog", { name: "Record a problem" });
-    expect(dialog.querySelectorAll("select")).toHaveLength(0);
-
-    const devicePicker = within(dialog).getByRole("button", { name: "Device" });
-    expect(devicePicker).toHaveTextContent("I don't know which device");
-
-    const categoryPicker = within(dialog).getByRole("button", { name: "Category" });
-    expect(categoryPicker).toHaveTextContent("Playback");
-    fireEvent.click(categoryPicker);
-    for (const label of ["Playback", "Picture", "Subtitles", "Library", "Other"]) {
-      expect(await screen.findByRole("option", { name: label })).toBeInTheDocument();
-    }
-    fireEvent.click(screen.getByRole("option", { name: "Subtitles" }));
-    expect(categoryPicker).toHaveTextContent("Subtitles");
   });
 });

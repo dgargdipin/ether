@@ -23,9 +23,10 @@ func TestMetadataSourcesReportTVDBEnvKey(t *testing.T) {
 		}
 		var body struct {
 			Sources []struct {
-				ID        string `json:"id"`
-				KeySource string `json:"keySource"`
-				Enabled   bool   `json:"enabled"`
+				ID         string   `json:"id"`
+				KeySource  string   `json:"keySource"`
+				MediaTypes []string `json:"mediaTypes"`
+				Enabled    bool     `json:"enabled"`
 			} `json:"sources"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
@@ -33,6 +34,9 @@ func TestMetadataSourcesReportTVDBEnvKey(t *testing.T) {
 		}
 		for _, s := range body.Sources {
 			if s.ID == string(core.MetadataTVDB) {
+				if len(s.MediaTypes) != 2 || s.MediaTypes[0] != "movie" || s.MediaTypes[1] != "show" {
+					t.Fatalf("unexpected mediaTypes: %+v", s.MediaTypes)
+				}
 				return s.KeySource, s.Enabled
 			}
 		}

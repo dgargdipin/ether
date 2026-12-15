@@ -63,8 +63,25 @@ const NowMarker = memo(function NowMarker({
     </div>
   ) : null;
 });
-export function ScheduleTimeline({
+export function ScheduleTimeline(props: ScheduleTimelineProps) {
+  return <TimelineView key={JSON.stringify([props.channelId, props.viewer])} {...props} />;
+}
+
+interface ScheduleTimelineProps {
+  channelId: string;
+  viewer?: string;
+  snapshot?: TimelineResponse;
+  range: TimelineRange;
+  loadMore?: boolean;
+  showLegend?: boolean;
+  onSelect?: (element: TimelineElement, timezone: string) => void;
+  onAdd?: (value: { start: number; blockId?: string }) => void;
+  selectedId?: string;
+}
+
+function TimelineView({
   channelId,
+  viewer,
   snapshot,
   range: requestedRange,
   loadMore = false,
@@ -72,22 +89,8 @@ export function ScheduleTimeline({
   onSelect,
   onAdd,
   selectedId,
-}: {
-  channelId: string;
-  snapshot?: TimelineResponse;
-  range: TimelineRange;
-  loadMore?: boolean;
-  showLegend?: boolean;
-  onSelect?: (element: TimelineElement) => void;
-  onAdd?: (value: { start: number; blockId?: string }) => void;
-  selectedId?: string;
-}) {
-  const [extended, setExtended] = useState({
-    channelId,
-    from: requestedRange.from,
-    to: requestedRange.to,
-  });
-  if (extended.channelId !== channelId) setExtended({ channelId, ...requestedRange });
+}: ScheduleTimelineProps) {
+  const [extended, setExtended] = useState(requestedRange);
   const range = loadMore ? extended : requestedRange;
   const loaded = useRef(range.from);
   useEffect(() => {
@@ -128,7 +131,7 @@ export function ScheduleTimeline({
     let timer: ReturnType<typeof setTimeout>;
     const load = () =>
       apiFetch<TimelineResponse>(
-        `/livetv/channels/${encodeURIComponent(channelId)}/timeline?from=${append ? loaded.current : range.from}&to=${range.to}`,
+        `/livetv/channels/${encodeURIComponent(channelId)}/timeline?from=${append ? loaded.current : range.from}&to=${range.to}${viewer ? `&viewer=${encodeURIComponent(viewer)}` : ""}`,
         { method: "POST", signal: controller.signal },
       )
         .then((d) => {
@@ -174,7 +177,7 @@ export function ScheduleTimeline({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [channelId, range.from, range.to, loadMore, snapshot]);
+  }, [channelId, viewer, range.from, range.to, loadMore, snapshot]);
   const scale = width / (hours * HOUR),
     total = Math.max(width, (range.to - range.from) * scale);
   const items = useMemo(
@@ -462,7 +465,7 @@ export function ScheduleTimeline({
               aria-label={tooltipContent(el, timezone, [], locale)}
               aria-describedby={tip?.el.id === el.id ? "schedule-tooltip" : undefined}
               aria-pressed={selectedId === el.id}
-              onClick={() => onSelect?.(el)}
+              onClick={() => onSelect?.(el, timezone)}
               onFocus={(e) => {
                 setActive(el.id);
                 showTip(el, e.currentTarget);
@@ -482,19 +485,26 @@ export function ScheduleTimeline({
                 {el.title}
                 {detail === "subtitle" && <small>{el.subtitle || kindLabel(el.kind)}</small>}
               </span>
-              {el.breakPoints?.map((b, i) => (
-                <span
-                  key={i}
-                  className="schedule-breakpoint"
-                  style={{ left: Math.max(0, (el.start + b.atMs - range.from) * scale - x) }}
-                  title={t("Break point · {confidence}%", {
-                    confidence: Math.round(b.confidence * 100),
-                  })}
-                  aria-label={t("Break point · {confidence}%", {
-                    confidence: Math.round(b.confidence * 100),
-                  })}
-                />
-              ))}
+              {el.breakPoints?.map((b, i) => {
+                const at = el.start + b.atMs;
+                if (at < Math.max(el.start, range.from) || at >= Math.min(el.end, range.to))
+                  return null;
+                const label =
+                  b.confidence === undefined
+                    ? t("Break point")
+                    : t("Break point · {confidence}%", {
+                        confidence: Math.round(b.confidence * 100),
+                      });
+                return (
+                  <span
+                    key={i}
+                    className="schedule-breakpoint"
+                    style={{ left: (at - range.from) * scale - x }}
+                    title={label}
+                    aria-label={label}
+                  />
+                );
+              })}
             </button>
           ))}
           <NowMarker from={range.from} to={range.to} scale={scale} />

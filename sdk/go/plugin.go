@@ -28,6 +28,10 @@ type Context struct {
 	Query     map[string]string
 	Ether     Host
 	I18n      *I18n
+	// HostAPIVersion is the hosted API revision, or zero when absent.
+	HostAPIVersion int
+	// SearchPurpose is Ether-owned metadata for hosted source searches.
+	SearchPurpose SearchPurpose
 }
 
 // T resolves a localized string key with optional parameter interpolation.
@@ -76,33 +80,47 @@ func (c *Context) MediaProbe(src PlayableSource) (MediaProbeResult, error) {
 
 // Routes holds the capability handlers for a Plugin.
 type Routes struct {
-	Catalog          func(ctx *Context, req CatalogRequest) (CatalogResponse, error)
-	Meta             func(ctx *Context, req MetaRequest) (MetaResponse, error)
-	Stream           func(ctx *Context, req StreamRequest) (StreamResponse, error)
-	OpenStream       func(ctx *Context, req OpenStreamRequest) (OpenStreamResponse, error)
-	FileCoverage     func(ctx *Context, req FileCoverageRequest) (FileCoverageResponse, error)
-	SourceSearch     func(ctx *Context, req SourceSearchRequest) (SourceSearchResponse, error)
-	ReleaseFiles     func(ctx *Context, req ReleaseFilesRequest) (ReleaseFilesResponse, error)
-	Subtitles        func(ctx *Context, req SubtitlesRequest) (SubtitlesResponse, error)
-	SubtitleDownload func(ctx *Context, req SubtitleDownloadRequest) (SubtitleDownloadResponse, error)
-	Markers          func(ctx *Context, req MarkersRequest) (MarkersResponse, error)
-	DebridCacheHints func(ctx *Context, req DebridCacheHintsRequest) (DebridCacheHintsResponse, error)
-	Channels         func(ctx *Context) (ChannelsResponse, error)
-	Guide            func(ctx *Context, req GuideRequest) (GuideResponse, error)
-	Configure        func(ctx *Context, settings map[string]any) (ConfigureResponse, error)
-	Test             func(ctx *Context) (TestResponse, error)
-	Options          func(ctx *Context, field string) ([]FieldOption, error)
-	Health           func(ctx *Context) (HealthResponse, error)
-	Notify           func(ctx *Context, req NotifyRequest) (NotifyResponse, error)
-	Event            func(ctx *Context, events []EtherEvent) (EventResponse, error)
-	FlowAction       func(ctx *Context, req FlowActionRequest) (FlowActionResponse, error)
-	View             func(ctx *Context, req ViewRequest) (ViewResponse, error)
-	Action           func(ctx *Context, req ActionRequest) (ActionResponse, error)
-	Tool             func(ctx *Context, req ToolRequest) (ToolResponse, error)
-	Job              func(ctx *Context, req JobRequest) (JobResponse, error)
-	File             func(ctx *Context, req FileRequest) (FileRangeResponse, error)
-	RankKey          func(candidate CandidateFacts, config map[string]any) int64
-	CondMatch        func(candidate CandidateFacts, operator string, value any) bool
+	Catalog               func(ctx *Context, req CatalogRequest) (CatalogResponse, error)
+	Meta                  func(ctx *Context, req MetaRequest) (MetaResponse, error)
+	SignInVerify          func(ctx *Context, req SignInVerifyRequest) (SignInIdentity, error)
+	SignInFind            func(ctx *Context, req SignInFindRequest) (SignInIdentity, error)
+	SignInLookup          func(ctx *Context, req SignInLookupRequest) (SignInIdentity, error)
+	MetadataResolve       func(ctx *Context, req MetadataResolveRequest) (MetadataResolveResponse, error)
+	MetadataLookup        func(ctx *Context, req MetadataLookupRequest) (MetadataLookupResponse, error)
+	MetadataFind          func(ctx *Context, req MetadataFindRequest) (MetadataFindResponse, error)
+	MetadataSearch        func(ctx *Context, req MetadataSearchRequest) (MetadataSearchResponse, error)
+	MetadataSeasons       func(ctx *Context, req MetadataSeasonsRequest) (MetadataSeasonsResponse, error)
+	MetadataEpisodes      func(ctx *Context, req MetadataEpisodesRequest) (MetadataEpisodesResponse, error)
+	MetadataEpisodeOrders func(ctx *Context, req MetadataEpisodeOrdersRequest) (MetadataEpisodeOrdersResponse, error)
+	MetadataImages        func(ctx *Context, req MetadataImagesRequest) (MetadataImagesResponse, error)
+	MetadataPerson        func(ctx *Context, req MetadataPersonRequest) (MetadataPersonResponse, error)
+	MetadataLists         func(ctx *Context, req MetadataListsRequest) (MetadataListsResponse, error)
+	Stream                func(ctx *Context, req StreamRequest) (StreamResponse, error)
+	OpenStream            func(ctx *Context, req OpenStreamRequest) (OpenStreamResponse, error)
+	FileCoverage          func(ctx *Context, req FileCoverageRequest) (FileCoverageResponse, error)
+	SourceSearch          func(ctx *Context, req SourceSearchRequest) (SourceSearchResponse, error)
+	SourceNZB             func(ctx *Context, req SourceNZBRequest) (string, error)
+	ReleaseFiles          func(ctx *Context, req ReleaseFilesRequest) (ReleaseFilesResponse, error)
+	Subtitles             func(ctx *Context, req SubtitlesRequest) (SubtitlesResponse, error)
+	SubtitleDownload      func(ctx *Context, req SubtitleDownloadRequest) (SubtitleDownloadResponse, error)
+	Markers               func(ctx *Context, req MarkersRequest) (MarkersResponse, error)
+	DebridCacheHints      func(ctx *Context, req DebridCacheHintsRequest) (DebridCacheHintsResponse, error)
+	Channels              func(ctx *Context) (ChannelsResponse, error)
+	Guide                 func(ctx *Context, req GuideRequest) (GuideResponse, error)
+	Configure             func(ctx *Context, settings map[string]any) (ConfigureResponse, error)
+	Test                  func(ctx *Context) (TestResponse, error)
+	Options               func(ctx *Context, field string) ([]FieldOption, error)
+	Health                func(ctx *Context) (HealthResponse, error)
+	Notify                func(ctx *Context, req NotifyRequest) (NotifyResponse, error)
+	Event                 func(ctx *Context, events []EtherEvent) (EventResponse, error)
+	FlowAction            func(ctx *Context, req FlowActionRequest) (FlowActionResponse, error)
+	View                  func(ctx *Context, req ViewRequest) (ViewResponse, error)
+	Action                func(ctx *Context, req ActionRequest) (ActionResponse, error)
+	Tool                  func(ctx *Context, req ToolRequest) (ToolResponse, error)
+	Job                   func(ctx *Context, req JobRequest) (JobResponse, error)
+	File                  func(ctx *Context, req FileRequest) (FileRangeResponse, error)
+	RankKey               func(candidate CandidateFacts, config map[string]any) int64
+	CondMatch             func(candidate CandidateFacts, operator string, value any) bool
 }
 
 // Definition configures a new Plugin instance.
@@ -333,18 +351,23 @@ func (p *Plugin) buildContext(ctx context.Context, req RawRequest) *Context {
 	if tok := headerValue(req.Headers, HeaderViewerToken); tok != "" {
 		ctx = WithViewerToken(ctx, tok)
 	}
+	if tok := headerValue(req.Headers, headerResolveToken); tok != "" {
+		ctx = context.WithValue(ctx, resolveTokenContextKey{}, tok)
+	}
 
 	return &Context{
-		Context:   ctx,
-		Manifest:  p.manifest,
-		Settings:  p.GetSettings(),
-		Locale:    locale,
-		PickToken: headerValue(req.Headers, "X-Ether-Pick"),
-		RequestID: headerValue(req.Headers, "X-Ether-Request-ID"),
-		Headers:   hdrs,
-		Query:     query,
-		Ether:     hostClient,
-		I18n:      p.i18n,
+		Context:        ctx,
+		Manifest:       p.manifest,
+		HostAPIVersion: req.HostAPIVersion,
+		SearchPurpose:  req.SearchPurpose,
+		Settings:       p.GetSettings(),
+		Locale:         locale,
+		PickToken:      headerValue(req.Headers, "X-Ether-Pick"),
+		RequestID:      headerValue(req.Headers, "X-Ether-Request-ID"),
+		Headers:        hdrs,
+		Query:          query,
+		Ether:          hostClient,
+		I18n:           p.i18n,
 	}
 }
 
@@ -442,10 +465,17 @@ func decodeJSONMap(raw json.RawMessage) (map[string]any, error) {
 
 // Dispatch routes a RawRequest through the plugin and returns a RawResponse.
 func (p *Plugin) Dispatch(ctx context.Context, req RawRequest) RawResponse {
+	pairingToken := headerValue(req.Headers, HeaderPairingToken)
+	if pairingToken != "" {
+		ctx = context.WithValue(ctx, pairingTokenKey{}, pairingToken)
+	}
 	pctx := p.buildContext(ctx, req)
+	if pairingToken != "" {
+		pctx.Settings = map[string]any{}
+	}
 	if getter, ok := pctx.Ether.(interface {
 		SettingsGet(context.Context) (map[string]any, error)
-	}); ok && req.Path != "/ether/configure" {
+	}); ok && pairingToken == "" && req.Path != "/ether/configure" {
 		remote, isRemote := pctx.Ether.(*RemoteHostClient)
 		if !isRemote || remote.credential != "" {
 			settings, err := getter.SettingsGet(ctx)
@@ -637,6 +667,21 @@ func (p *Plugin) Dispatch(ctx context.Context, req RawRequest) RawResponse {
 		return okJSON(res, http.StatusOK)
 	}
 
+	if method == http.MethodGet && strings.HasPrefix(path, "/ether/nzb/") {
+		if p.routes.SourceNZB == nil {
+			return errorJSON(http.StatusNotFound, "not_found", "The plugin does not supply NZB files by ID.")
+		}
+		id, _ := url.PathUnescape(strings.TrimPrefix(path, "/ether/nzb/"))
+		xml, err := p.routes.SourceNZB(pctx, SourceNZBRequest{ID: id})
+		if err != nil {
+			return toRouteErrorResponse(err)
+		}
+		res := okJSON(xml, http.StatusOK)
+		res.Headers["Content-Type"] = "application/x-nzb"
+		res.BinaryBody = []byte(xml)
+		return res
+	}
+
 	if method == http.MethodGet && strings.HasPrefix(path, "/ether/files/") {
 		if p.routes.ReleaseFiles == nil {
 			return errorJSON(http.StatusNotFound, "not_found", "Release files handler is not registered.")
@@ -713,6 +758,22 @@ func (p *Plugin) Dispatch(ctx context.Context, req RawRequest) RawResponse {
 			return toRouteErrorResponse(err)
 		}
 		return okJSON(res, http.StatusOK)
+	}
+
+	if method == http.MethodPost {
+		switch path {
+		case "/ether/sign-in/verify":
+			return runJSONRoute(pctx, req.Body, p.routes.SignInVerify, "Sign-in handler is not registered.")
+		case "/ether/sign-in/find":
+			return runJSONRoute(pctx, req.Body, p.routes.SignInFind, "Account search handler is not registered.")
+		case "/ether/sign-in/lookup":
+			return runJSONRoute(pctx, req.Body, p.routes.SignInLookup, "Account lookup handler is not registered.")
+		}
+	}
+	if method == http.MethodPost && strings.HasPrefix(path, "/ether/metadata/") {
+		if resp, handled := p.dispatchMetadataRoute(pctx, path, req.Body); handled {
+			return resp
+		}
 	}
 
 	if method == http.MethodPost && path == "/ether/notify" {
@@ -1231,4 +1292,57 @@ func (p *Plugin) Serve(ctx context.Context, opts ServeOptions) error {
 	}
 	<-ctx.Done()
 	return h.Close()
+}
+
+func decodeTypedRouteJSON[T any](raw []byte, dst *T) *RawResponse {
+	if len(raw) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		resp := errorJSON(http.StatusBadRequest, "invalid_json", "Request body must be valid JSON.")
+		return &resp
+	}
+	return nil
+}
+
+func runJSONRoute[Req any, Resp any](pctx *Context, raw []byte, fn func(*Context, Req) (Resp, error), missingMsg string) RawResponse {
+	if fn == nil {
+		return errorJSON(http.StatusNotFound, "not_found", missingMsg)
+	}
+	var req Req
+	if bad := decodeTypedRouteJSON(raw, &req); bad != nil {
+		return *bad
+	}
+	res, err := fn(pctx, req)
+	if err != nil {
+		return toRouteErrorResponse(err)
+	}
+	return okJSON(res, http.StatusOK)
+}
+
+func (p *Plugin) dispatchMetadataRoute(pctx *Context, path string, body []byte) (RawResponse, bool) {
+	switch path {
+	case "/ether/metadata/resolve":
+		return runJSONRoute(pctx, body, p.routes.MetadataResolve, "Metadata resolve handler is not registered."), true
+	case "/ether/metadata/lookup":
+		return runJSONRoute(pctx, body, p.routes.MetadataLookup, "Metadata lookup handler is not registered."), true
+	case "/ether/metadata/find":
+		return runJSONRoute(pctx, body, p.routes.MetadataFind, "Metadata find handler is not registered."), true
+	case "/ether/metadata/search":
+		return runJSONRoute(pctx, body, p.routes.MetadataSearch, "Metadata search handler is not registered."), true
+	case "/ether/metadata/seasons":
+		return runJSONRoute(pctx, body, p.routes.MetadataSeasons, "Metadata seasons handler is not registered."), true
+	case "/ether/metadata/episodes":
+		return runJSONRoute(pctx, body, p.routes.MetadataEpisodes, "Metadata episodes handler is not registered."), true
+	case "/ether/metadata/episode-orders":
+		return runJSONRoute(pctx, body, p.routes.MetadataEpisodeOrders, "Metadata episode orders handler is not registered."), true
+	case "/ether/metadata/images":
+		return runJSONRoute(pctx, body, p.routes.MetadataImages, "Metadata images handler is not registered."), true
+	case "/ether/metadata/person":
+		return runJSONRoute(pctx, body, p.routes.MetadataPerson, "Metadata person handler is not registered."), true
+	case "/ether/metadata/lists":
+		return runJSONRoute(pctx, body, p.routes.MetadataLists, "Metadata lists handler is not registered."), true
+	default:
+		return RawResponse{}, false
+	}
 }

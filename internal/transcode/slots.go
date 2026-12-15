@@ -79,6 +79,7 @@ func (m *Manager) acquirePrioritySlotForGroup(ctx context.Context, p SlotPriorit
 			m.releaseSlotLocked(holder)
 			m.mu.Unlock()
 			releaseCalibration()
+			m.closeRetiredHardwareIfIdle()
 		})
 	}
 	return jobCtx, holder, release, nil

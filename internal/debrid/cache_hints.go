@@ -5,9 +5,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 )
 
 // CacheHintCandidate is one torrent a cache-hint source is asked about: its
@@ -79,7 +81,7 @@ func (s *Service) cacheHinter() CacheHinter {
 // playback purpose that downloads and failovers carry too, and not
 // speculative, unattended, background or analysis work.
 func explicitPlay(ctx context.Context) bool {
-	return core.ExplicitPlay(ctx) &&
+	return core.ExplicitPlay(ctx) && !core.PlayCacheHintsSuppressed(ctx) &&
 		!core.SpeculativeIndexerWork(ctx) && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx)
 }
 
@@ -92,7 +94,7 @@ func explicitPlay(ctx context.Context) bool {
 // ApplyHints as it arrives, and nothing is written after the deadline.
 // Misses, errors and late answers write nothing.
 func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
-	if len(out) == 0 || ctx.Err() != nil || !explicitPlay(ctx) {
+	if len(out) == 0 || ctx.Err() != nil || !shadowed(ctx, lane.SiteHintsPlay, lane.PlayHints, lane.PluginProvider, explicitPlay(ctx)) {
 		return
 	}
 	h := x.svc.cacheHinter()
@@ -124,7 +126,20 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 	if len(all) == 0 {
 		return
 	}
-	x.svc.askHints(ctx, cacheHintDeadline, lead, all, h.CacheHints)
+	started := time.Now()
+	var answers atomic.Int64
+	var asked atomic.Bool
+	x.svc.askHints(ctx, cacheHintDeadline, lead, all, func(ctx context.Context, cands []CacheHintCandidate, found func(map[string][]string)) {
+		asked.Store(true)
+		h.CacheHints(ctx, cands, func(answer map[string][]string) {
+			answers.Add(int64(len(answer)))
+			found(answer)
+		})
+	})
+	// asked is false when every account already had an answer or the
+	// lead is known cached: the reads alone decided.
+	x.svc.log.Info("debrid: play cache hints", "torrents", len(all), "asked", asked.Load(), "answers", answers.Load(),
+		"elapsed_ms", time.Since(started).Milliseconds())
 }
 
 // AskSearchCacheHints asks the search-time cache-hint sources about a
@@ -205,8 +220,12 @@ func (s *Service) AskSearchCacheHints(ctx context.Context, rels []core.Release, 
 }
 
 // Close stops the search-time asks: queued ones are dropped, running ones
-// cancelled and waited for. It is safe to call more than once.
-func (s *Service) Close() { s.hintJobs.close() }
+// cancelled and waited for. Pending verdict writes are drained. It is safe
+// to call more than once.
+func (s *Service) Close() {
+	s.hintJobs.close()
+	s.verdictWriter.close()
+}
 
 // WaitSearchCacheHints blocks until no search-time ask is queued or
 // running, or the service is closed, so a test can look at an ask's

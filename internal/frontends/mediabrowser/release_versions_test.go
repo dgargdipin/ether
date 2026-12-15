@@ -115,9 +115,10 @@ func mountVariants(t *testing.T, front frontend.Frontend, editions *variantEditi
 func TestDetailListsAutoAndReleaseVariants(t *testing.T) {
 	variants := []frontend.ReleaseVariant{
 		{Auto: true, Release: frontend.Release{ID: "auto-rel", Info: frontend.ReleaseInfo{Height: 1080, Source: "bluray"}}, Info: frontend.MediaInfo{Estimated: true}},
-		releaseVariant("rel-2160", "2160p WEB-DL HEVC DV", 2160, 18_400_000_000),
+		releaseVariant("rel-2160", "4K Dolby Vision WEB-DL · TrueHD 7.1 · 17.1 GB", 2160, 18_400_000_000),
 		releaseVariant("rel-1080", "1080p BluRay HEVC", 1080, 4_200_000_000),
 	}
+	variants[1].Release.Info.DolbyVision = true
 	editions := &variantEditions{variants: variants}
 	for _, tc := range []struct {
 		name  string
@@ -152,8 +153,12 @@ func TestDetailListsAutoAndReleaseVariants(t *testing.T) {
 			t.Fatalf("%s: variant handles missing: %v", tc.name, sources)
 		}
 		name, _ := sources[1]["Name"].(string)
-		if !strings.Contains(name, "2160p") || !strings.Contains(name, "HEVC") || !strings.Contains(name, "TrueHD") || !strings.Contains(name, "GB") {
-			t.Fatalf("%s: variant name not built from facts: %q", tc.name, name)
+		if want := variants[1].Label + " · HEVC"; name != want {
+			t.Fatalf("%s: source name = %q, want shared version label %q", tc.name, name, want)
+		}
+		if sources[1]["Path"] != "/Movies/Movie/Movie - 2160p WEB-DL HEVC DV.mkv" ||
+			sources[2]["Path"] != "/Movies/Movie/Movie - 1080p WEB-DL HEVC.mkv" {
+			t.Fatalf("%s: incorrect version paths: %v, %v", tc.name, sources[1]["Path"], sources[2]["Path"])
 		}
 		if strings.Contains(body, "rel-2160") || strings.Contains(body, "rel-1080") {
 			t.Fatalf("%s: release ids leaked: %s", tc.name, body)

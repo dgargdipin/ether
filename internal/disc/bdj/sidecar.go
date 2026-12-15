@@ -64,6 +64,11 @@ type Sidecar struct {
 
 var _ stream.Sidecar = (*Sidecar)(nil)
 
+const (
+	localStartupTimeout  = 20 * time.Second
+	remoteStartupTimeout = 60 * time.Second
+)
+
 type event struct {
 	overlay *stream.OverlayUpdate
 	media   *stream.MediaEvent
@@ -225,7 +230,13 @@ func (s *Sidecar) Start(ctx context.Context, d disc.Disc, feed stream.Feed) erro
 	}
 	started, s.proc = true, p
 
-	startup, stopTimer := context.WithTimeout(ctx, 20*time.Second)
+	startupBudget := localStartupTimeout
+	if mode != "path" {
+		// libbluray can fetch disc members and Java archives before sending READY.
+		// A cached feature probe does not warm those startup reads.
+		startupBudget = remoteStartupTimeout
+	}
+	startup, stopTimer := context.WithTimeout(ctx, startupBudget)
 	defer stopTimer()
 	start := make([]byte, 4, 7)
 	le.PutUint32(start, title)

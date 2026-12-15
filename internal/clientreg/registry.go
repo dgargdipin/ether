@@ -600,6 +600,16 @@ func recordIDs(playbackID, policyID string) []string {
 }
 
 func matchingOverrides(ids []string, id Identity, overrides []core.ClientCapabilityOverride) []int {
+	if len(overrides) == 0 {
+		return nil
+	}
+	// Keep saved override selectors when an app's playback defaults change.
+	// An alias supplies only a match against an existing override.
+	for _, alias := range loaded.Definitions {
+		if alias.Role == "override-alias" && alias.Match.ok(id) && !slices.Contains(ids, alias.ID) {
+			ids = append(ids, alias.ID)
+		}
+	}
 	var out []int
 	for i, o := range overrides {
 		if OverrideApplies(o, ids, id) {

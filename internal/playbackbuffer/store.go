@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"sort"
 	"sync"
 )
@@ -134,23 +135,18 @@ func reservation(k Key, n int64) Budget {
 }
 
 // Retain reserves five times the declared size (bytes plus bounded parsing
-// workspace) before reading, reduced to exact retained bytes on success. It and requires EOF immediately
-// after it. Reader must honor ctx itself if its Read can block; no hidden reader
-// goroutine is created. All failed reads release their reservation. Successful
-// bytes are staged and cannot be acquired until Publish or PublishTransition.
+// workspace) before reading, reduced to exact retained bytes on success. It
+// requires EOF immediately after the declared bytes. A blocking reader must
+// honor ctx itself. Failed reads release their reservation. Successful bytes
+// are staged and cannot be acquired until Publish or PublishTransition.
 func (s *Store) Retain(ctx context.Context, k Key, f Format, n int64, r io.Reader) error {
-	if ctx == nil || r == nil || n <= 0 || n > int64(int(^uint(0)>>1)) || k.Sequence < 0 || k.Kind > Init || f > FMP4 {
+	if ctx == nil || r == nil || !validReservation(k, n) || f > FMP4 {
 		return errors.New("invalid retain")
 	}
 	s.mu.Lock()
 	ss := s.sessions[k.Session]
-	// Charge a conservative parser/read workspace allowance while staging.
-	if n > (int64(^uint64(0)>>1))/5 {
-		s.mu.Unlock()
-		return errors.New("size overflow")
-	}
 	d := reservation(k, n)
-	if ss == nil || !ss.accepts(k) || ss.entries[k] != nil || ss.pending[k] {
+	if ss == nil || !ss.canReserve(k) {
 		s.mu.Unlock()
 		return errors.New("stale or duplicate retain")
 	}
@@ -208,7 +204,7 @@ func (s *Store) Retain(ctx context.Context, k Key, f Format, n int64, r io.Reade
 		return err
 	}
 	if !ss.accepts(k) {
-		return errors.New("generation changed during read")
+		return errors.New("publication state changed during read")
 	}
 	ss.entries[k] = &entry{meta: Metadata{Key: k, Format: f, Size: n, Facts: facts}, data: b}
 	s.used.Bytes -= 4 * n
@@ -230,9 +226,6 @@ func (s *Store) Snapshot(id string) (Snapshot, error) {
 	v := Snapshot{State: ss.state, Frozen: ss.frozen != nil, Usage: ss.used, FirstPublishedSequence: -1}
 	for _, e := range ss.entries {
 		v.Entries = append(v.Entries, cloneMeta(e.meta))
-		if e.meta.Published && e.meta.Key.Kind == Segment && (v.FirstPublishedSequence < 0 || e.meta.Key.Sequence < v.FirstPublishedSequence) {
-			v.FirstPublishedSequence = e.meta.Key.Sequence
-		}
 	}
 	sort.Slice(v.Entries, func(i, j int) bool {
 		a, b := v.Entries[i].Key, v.Entries[j].Key
@@ -244,6 +237,20 @@ func (s *Store) Snapshot(id string) (Snapshot, error) {
 		}
 		return a.Kind < b.Kind
 	})
+	// Published segment sequences increase across generations. Walk backward
+	// from the floor and stop at the first hole left by eviction.
+	next := ss.state.PublishedFloor
+	for i := len(v.Entries) - 1; i >= 0; i-- {
+		m := v.Entries[i]
+		if !m.Published || m.Key.Kind != Segment {
+			continue
+		}
+		if m.Key.Sequence != next {
+			break
+		}
+		v.FirstPublishedSequence = next
+		next--
+	}
 	return v, nil
 }
 
@@ -360,6 +367,7 @@ func (s *Store) PublishTransition(t *FreezeToken, keys []Key) error {
 	}
 	ss.state = t.next
 	ss.frozen = nil
+	s.removeStaging(ss, true)
 	return nil
 }
 
@@ -421,18 +429,22 @@ func (l *Lease) Close() error {
 // both budgets. Those segments are behind the restart watermark: recovery
 // resumes at floor+1 and never needs them, and the floor segment itself stays
 // as the transition boundary. It releases nothing and reports false when even
-// releasing every such segment would not make the reservation fit.
-func (s *Store) MakeRoom(k Key, n int64) bool {
-	if n <= 0 || n > (int64(^uint64(0)>>1))/5 {
-		return false
+// releasing every such segment would not make the reservation fit. On success,
+// it returns the keys removed.
+func (s *Store) MakeRoom(k Key, n int64) ([]Key, bool) {
+	if !validReservation(k, n) {
+		return nil, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ss := s.sessions[k.Session]
-	if ss == nil {
-		return false
+	if ss == nil || !ss.canReserve(k) {
+		return nil, false
 	}
 	d := reservation(k, n)
+	if fits(s.used, d, s.limits.Global) && fits(ss.used, d, s.limits.PerSession) {
+		return nil, true
+	}
 	var old []*entry
 	for _, e := range ss.entries {
 		if e.meta.Published && e.meta.Key.Kind == Segment && e.meta.Key.Sequence < ss.state.PublishedFloor && e.readers == 0 {
@@ -447,13 +459,14 @@ func (s *Store) MakeRoom(k Key, n int64) bool {
 		release++
 	}
 	if !fits(global, d, s.limits.Global) || !fits(local, d, s.limits.PerSession) {
-		return false
+		return nil, false
 	}
+	removed := make([]Key, 0, release)
 	for _, e := range old[:release] {
-		delete(ss.entries, e.meta.Key)
+		s.remove(ss, e)
+		removed = append(removed, e.meta.Key)
 	}
-	s.used, ss.used = global, local
-	return true
+	return removed, true
 }
 
 // Has reports whether k still holds staged or published bytes.
@@ -492,12 +505,40 @@ func (s *Store) Delete(k Key) error {
 	if e.meta.Published || e.readers != 0 {
 		return errors.New("promised bytes")
 	}
-	d := delta(k, e.meta.Size)
-	s.used = sub(s.used, d)
-	ss.used = sub(ss.used, d)
-	delete(ss.entries, k)
+	s.remove(ss, e)
 	return nil
 }
+
+func (s *Store) remove(ss *session, e *entry) {
+	d := delta(e.meta.Key, e.meta.Size)
+	s.used = sub(s.used, d)
+	ss.used = sub(ss.used, d)
+	delete(ss.entries, e.meta.Key)
+}
+
+// DiscardStaged releases unpublished bytes when the controller stops buffering.
+func (s *Store) DiscardStaged(id string) []Key {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ss := s.sessions[id]
+	if ss == nil {
+		return nil
+	}
+	return s.removeStaging(ss, false)
+}
+
+func (s *Store) removeStaging(ss *session, obsoleteOnly bool) []Key {
+	var removed []Key
+	for k, e := range ss.entries {
+		if e.meta.Published || (obsoleteOnly && ss.accepts(k)) {
+			continue
+		}
+		s.remove(ss, e)
+		removed = append(removed, k)
+	}
+	return removed
+}
+
 func (s *Store) CloseSession(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -518,7 +559,18 @@ func (s *Store) CloseSession(id string) error {
 	return nil
 }
 
+func validReservation(k Key, n int64) bool {
+	return n > 0 && n <= math.MaxInt && n <= math.MaxInt64/5 && k.Sequence >= 0 && k.Kind <= Init
+}
+
+func (ss *session) canReserve(k Key) bool {
+	return ss.accepts(k) && ss.entries[k] == nil && !ss.pending[k]
+}
+
 func (ss *session) accepts(k Key) bool {
+	if k.Kind == Segment && k.Sequence <= ss.state.PublishedFloor {
+		return false
+	}
 	if ss.frozen != nil && k.Generation == ss.frozen.next.Generation && k.SeekEpoch == ss.frozen.next.SeekEpoch {
 		return true
 	}
@@ -527,16 +579,17 @@ func (ss *session) accepts(k Key) bool {
 
 // AdvanceGeneration is a controller-authorized fixed-grid ownership change.
 // The contiguous published prefix remains immutable and readable. Old staged
-// bytes cannot publish after this CAS; the next generation begins at floor+1.
+// bytes are removed and their keys returned; the next generation begins at
+// floor+1. Pending reservations release their own charges when the reads end.
 // This method does not certify media/audio continuity; the encoder resume
 // contract and independent playback acceptance must establish those facts.
-func (s *Store) AdvanceGeneration(id string, expected State, generation uint64) error {
+func (s *Store) AdvanceGeneration(id string, expected State, generation uint64) ([]Key, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ss := s.sessions[id]
-	if ss == nil || ss.state != expected || ss.frozen != nil || generation != expected.Generation+1 {
-		return errors.New("generation CAS failed")
+	if ss == nil || ss.state != expected || ss.frozen != nil || expected.Generation == math.MaxUint64 || generation != expected.Generation+1 {
+		return nil, errors.New("generation CAS failed")
 	}
 	ss.state.Generation = generation
-	return nil
+	return s.removeStaging(ss, true), nil
 }

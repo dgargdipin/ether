@@ -9,7 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
 )
 
 // Defaults for the main log file.
@@ -21,6 +25,8 @@ const (
 const (
 	dirMode  = 0o750
 	fileMode = 0o640
+
+	fileCheckInterval = time.Second
 )
 
 // Writer is a concurrency-safe io.Writer that appends to a file and
@@ -33,9 +39,11 @@ type Writer struct {
 	maxSize int64
 	keep    int
 
-	mu   sync.Mutex
-	f    *os.File
-	size int64
+	mu        sync.Mutex
+	f         *os.File
+	fileInfo  os.FileInfo
+	size      int64
+	nextCheck time.Time
 }
 
 // Open creates the directory if needed and opens path for appending.
@@ -81,8 +89,30 @@ func (w *Writer) openLocked() error {
 		f.Close()
 		return fmt.Errorf("logfile: %w", err)
 	}
-	w.f, w.size = f, st.Size()
+	w.f, w.fileInfo, w.size = f, st, st.Size()
+	w.nextCheck = time.Now().Add(fileCheckInterval)
 	return nil
+}
+
+// refreshLocked reconciles the open file with the current path. This runs
+// periodically on writes and before rotation, even if the last check was recent.
+func (w *Writer) refreshLocked(now time.Time) error {
+	st, err := os.Stat(w.path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("logfile: %w", err)
+	}
+	if err != nil || !os.SameFile(w.fileInfo, st) {
+		w.f.Close()
+		w.f = nil
+		return w.openLocked()
+	}
+	w.size = st.Size()
+	w.nextCheck = now.Add(fileCheckInterval)
+	return nil
+}
+
+func (w *Writer) needsRotation(n int) bool {
+	return w.size > 0 && int64(n) > w.maxSize-w.size
 }
 
 // Write appends p, rotating first when p would push the file past
@@ -94,8 +124,12 @@ func (w *Writer) Write(p []byte) (int, error) {
 		if err := w.openLocked(); err != nil {
 			return 0, err
 		}
+	} else if now := time.Now(); w.needsRotation(len(p)) || !now.Before(w.nextCheck) {
+		if err := w.refreshLocked(now); err != nil {
+			return 0, err
+		}
 	}
-	if w.size > 0 && w.size+int64(len(p)) > w.maxSize {
+	if w.needsRotation(len(p)) {
 		if err := w.rotateLocked(); err != nil {
 			return 0, err
 		}
@@ -177,18 +211,36 @@ const MainLogName = "ether.log"
 // (rotated, then current), then the main log's rotations from the highest
 // number down, then the active main log.
 func Files(dir string) []string {
-	var names []string
-	names = append(names, CrashLogName+".1", CrashLogName)
-	for i := 64; i >= 1; i-- {
-		names = append(names, fmt.Sprintf("%s.%d", MainLogName, i))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
 	}
-	names = append(names, MainLogName)
+	prefix := MainLogName + "."
+	var rotations []int
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), prefix)
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(suffix)
+		if err == nil && n > 0 && strconv.Itoa(n) == suffix {
+			rotations = append(rotations, n)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(rotations)))
+
 	var out []string
-	for _, n := range names {
-		p := filepath.Join(dir, n)
+	add := func(name string) {
+		p := filepath.Join(dir, name)
 		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
 			out = append(out, p)
 		}
 	}
+	add(CrashLogName + ".1")
+	add(CrashLogName)
+	for _, n := range rotations {
+		add(prefix + strconv.Itoa(n))
+	}
+	add(MainLogName)
 	return out
 }

@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,7 +51,7 @@ INSERT INTO plugin_catalogue_revision (id, revision) VALUES (1, 0) ON CONFLICT(i
 	store.RegisterRestore("pluginitems_search", func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
 			pluginItemsRestoreGen.Add(1)
-			if err := advanceCatalogueRevision(ctx, tx); err != nil {
+			if err := advanceCatalogueRevision(ctx, tx, true); err != nil {
 				return err
 			}
 			if store.RestoreDialect(ctx) == store.Postgres {
@@ -150,6 +149,14 @@ ALTER TABLE plugin_sync_state ADD COLUMN guard_json TEXT NOT NULL DEFAULT '';
 	store.Register("pluginitems", 19, `SELECT 1;`)
 	store.RegisterDialect("pluginitems", 19, store.Postgres, migration19PostgresDDL)
 
+	// Exact-match facet drivers use a compact hash key even when many
+	// distinct provider values share a long prefix. Keep the prefix index
+	// for range and alphabetical facet operations.
+	store.Register("pluginitems", 56, "SELECT 1;")
+	store.RegisterDialect("pluginitems", 56, store.Postgres, `
+CREATE INDEX plugin_item_fields_exact ON plugin_item_fields(field, (md5(v_text)), item_ref);
+`)
+
 	// Migration 8 (#623): restrict the numeric field lookup indexes to rows
 	// their queries read so text-heavy libraries do not store and maintain
 	// (field, 0, item_ref) entries for every text value. Both SQLite and
@@ -161,7 +168,8 @@ DROP INDEX IF EXISTS plugin_item_fields_lookup_int;
 CREATE INDEX plugin_item_fields_lookup_int ON plugin_item_fields(field, v_int, item_ref) WHERE v_text = '' OR v_int <> 0;
 `)
 
-	store.Register("pluginitems", 7, `
+	fieldTallyMigration := func(from string) string {
+		return `
 CREATE TABLE plugin_item_field_tally (
 	library_id INTEGER NOT NULL,
 	level      TEXT    NOT NULL,
@@ -172,8 +180,7 @@ CREATE TABLE plugin_item_field_tally (
 );
 INSERT INTO plugin_item_field_tally(library_id, level, field, v_text, cnt)
 SELECT i.library_id, i.level, f.field, f.v_text, COUNT(*)
-FROM plugin_item_fields f
-JOIN plugin_items i ON i.item_ref = f.item_ref
+FROM ` + from + `
 WHERE f.v_text <> '' AND i.level <> ''
 GROUP BY i.library_id, i.level, f.field, f.v_text;
 INSERT INTO plugin_item_field_tally(library_id, level, field, v_text, cnt)
@@ -183,7 +190,10 @@ WHERE level <> ''
 GROUP BY library_id, field, v_text;
 CREATE INDEX plugin_item_field_tally_count
 	ON plugin_item_field_tally(library_id, level, field, cnt DESC, v_text);
-`)
+`
+	}
+	store.Register("pluginitems", 7, fieldTallyMigration("plugin_item_fields f JOIN plugin_items i ON i.item_ref=f.item_ref"))
+	store.RegisterDialect("pluginitems", 7, store.Postgres, pgItemBackfillStats+store.TranslateDDL(fieldTallyMigration(pgBackfillItemFieldSource)))
 
 	store.Register("pluginitems", 5, `
 CREATE TABLE plugin_facet_expansions (
@@ -516,6 +526,9 @@ type Options struct {
 	OnAttention func(ctx context.Context, pluginID, reason string)
 	// OnSyncEvent is an optional non-blocking observer for plugin library sync lifecycle.
 	OnSyncEvent func(SyncEvent)
+	// DisableWriteChunkBudget lets fixtures use the caller's context for
+	// SQLite writes when they are exercising behavior outside the write budget.
+	DisableWriteChunkBudget bool
 }
 
 // SyncEvent describes a plugin library sync lifecycle transition.
@@ -547,16 +560,20 @@ type Service struct {
 	isLeader          func() bool
 	onAttention       func(ctx context.Context, pluginID, reason string)
 	onSyncEvent       func(SyncEvent)
+	metadataObserver  atomic.Pointer[func(context.Context, []core.RatingKey)]
 	maxPluginItems    int
 	maxPluginItemsFor func(pluginID string) int
+
+	disableWriteChunkBudget bool
 
 	syncGen  atomic.Uint64
 	writeGen atomic.Uint64
 
-	kindCacheMu  sync.RWMutex
-	kindCacheGen uint64
-	kindByLib    map[core.LibraryID]KindRecord
-	kindByKey    map[string]KindRecord
+	kindCacheMu     sync.RWMutex
+	kindCacheGen    uint64
+	kindCacheSchema uint64
+	kindByLib       map[core.LibraryID]KindRecord
+	kindByKey       map[string]KindRecord
 
 	partsState atomic.Int32 // 0 = unknown, 1 = empty, 2 = non-empty
 
@@ -590,7 +607,11 @@ type Service struct {
 	pinCh      chan core.ItemRef
 	pinDone    chan struct{}
 
-	stats *statsRefresher
+	stats                *statsRefresher
+	playlistReverseReady atomic.Bool
+	playlistIndexDone    chan struct{}
+	playlistOrderDone    chan struct{}
+	searchUpgradeDone    chan struct{}
 }
 
 // New opens the pluginitems Service over a migrated database.
@@ -639,6 +660,8 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		pinPending:        map[core.ItemRef]struct{}{},
 		pinCh:             make(chan core.ItemRef, 256),
 		pinDone:           make(chan struct{}),
+
+		disableWriteChunkBudget: o.DisableWriteChunkBudget,
 	}
 	// Seed the sequence row if a test opened the table without data, and
 	// load the highest stored sync generation so PageFreshness never rewinds.
@@ -662,7 +685,20 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	}
 	s.stats = newStatsRefresher(ctx, db, s.log, s.now, s.leader)
 	go s.runPinWorker()
+	if store.DialectOf(db) == store.Postgres {
+		s.playlistIndexDone = make(chan struct{})
+		go s.runPlaylistIndexWorker()
+		s.searchUpgradeDone = make(chan struct{})
+		go s.runPostgresSearchUpgrade()
+	}
+	s.playlistOrderDone = make(chan struct{})
+	go s.backfillPlaylistOrder()
 	return s, nil
+}
+
+// SetMetadataObserver observes keys published by a committed metadata write.
+func (s *Service) SetMetadataObserver(fn func(context.Context, []core.RatingKey)) {
+	s.metadataObserver.Store(&fn)
 }
 
 // Now returns the service clock's current UTC time.
@@ -925,29 +961,6 @@ func (s *Service) WriteGen() uint64 {
 	return s.writeGen.Load()
 }
 
-// CommittedCatalogueRevision reads the same committed database state as the
-// surrounding page queries, including writes by other service instances.
-func (s *Service) CommittedCatalogueRevision(ctx context.Context) (uint64, bool) {
-	var revision uint64
-	err := s.db.QueryRowContext(ctx, "SELECT revision FROM plugin_catalogue_revision WHERE id = 1").Scan(&revision)
-	return revision, err == nil
-}
-
-func advanceCatalogueRevision(ctx context.Context, tx *sql.Tx) error {
-	// A restore can replace the revision row with an earlier database
-	// image. Publish a fresh value so no previously cached scope is reused.
-	_, err := tx.ExecContext(ctx, `INSERT INTO plugin_catalogue_revision (id, revision) VALUES (1, ?)
-ON CONFLICT(id) DO UPDATE SET revision = excluded.revision`, rand.Int64())
-	return err
-}
-
-func (s *Service) commitCatalogueWrite(ctx context.Context, tx *sql.Tx) error {
-	if err := advanceCatalogueRevision(ctx, tx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 func (s *Service) noteWrite() {
 	if s != nil {
 		s.writeGen.Add(1)
@@ -972,7 +985,7 @@ func (s *Service) countCacheGet(key string, gen uint64, minute int64) (int, bool
 }
 
 func (s *Service) countCachePut(key string, total int, gen uint64, minute int64) {
-	if s == nil || s.writeGen.Load() != gen {
+	if s == nil {
 		return
 	}
 	s.countCacheMu.Lock()

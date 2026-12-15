@@ -189,21 +189,22 @@ func TestStreamTableEstimatedTransition(t *testing.T) {
 		t.Fatalf("lookup estimated: got=%+v ok=%v", got, ok)
 	}
 
-	// Re-binding the same slot with a real probed stream clears Estimated.
+	// The matching probed descriptor gets its own ID. The client-specific
+	// alias can then point the estimated ID at the selected probed track.
 	id2, err := table.Bind(StreamBinding{Key: key, Index: 1, Info: audio, Estimated: false})
-	if err != nil || id2 != id {
-		t.Fatalf("bind real: id=%d want %d err=%v", id2, id, err)
+	if err != nil || id2 == 0 || id2 == id {
+		t.Fatalf("bind real: id=%d, estimated id=%d, err=%v", id2, id, err)
 	}
-	got, ok = table.Lookup(id)
+	got, ok = table.Lookup(id2)
 	if !ok || got.Estimated {
 		t.Fatalf("lookup after real bind: got=%+v ok=%v", got, ok)
 	}
 
 	// A later estimated render never downgrades a real stream binding.
-	if _, err := table.Bind(StreamBinding{Key: key, Index: 1, Info: audio, Estimated: true}); err != nil {
-		t.Fatalf("rebind estimated: %v", err)
+	if id3, err := table.Bind(StreamBinding{Key: key, Index: 1, Info: audio, Estimated: true}); err != nil || id3 != id {
+		t.Fatalf("rebind estimated: id=%d want %d err=%v", id3, id, err)
 	}
-	got, ok = table.Lookup(id)
+	got, ok = table.Lookup(id2)
 	if !ok || got.Estimated {
 		t.Fatalf("estimated render downgraded real binding: got=%+v ok=%v", got, ok)
 	}

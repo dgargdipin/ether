@@ -3,9 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -162,27 +160,7 @@ func FlowsStreamHandler(hub *StreamHub, defaultFlowID, defaultRunID string) http
 }
 
 func flowsStreamHandlerWithHeartbeat(hub *StreamHub, defaultFlowID, defaultRunID string, heartbeat time.Duration) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET")
-			return
-		}
-		if hub == nil {
-			writeError(w, http.StatusServiceUnavailable, "unavailable", "flow live stream is not configured")
-			return
-		}
-		fl, ok := w.(http.Flusher)
-		if !ok {
-			writeError(w, http.StatusInternalServerError, "streaming_unsupported", "this server cannot stream events")
-			return
-		}
-		var lastID uint64
-		if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
-			lastID, _ = strconv.ParseUint(raw, 10, 64)
-		} else if raw := strings.TrimSpace(r.URL.Query().Get("lastEventId")); raw != "" {
-			lastID, _ = strconv.ParseUint(raw, 10, 64)
-		}
+	return streamHandler(hub, heartbeat, func(r *http.Request) func(StreamEvent) bool {
 		flowID := strings.TrimSpace(defaultFlowID)
 		if flowID == "" {
 			flowID = strings.TrimSpace(r.URL.Query().Get("flowId"))
@@ -192,45 +170,8 @@ func flowsStreamHandlerWithHeartbeat(hub *StreamHub, defaultFlowID, defaultRunID
 			runID = strings.TrimSpace(r.URL.Query().Get("runId"))
 		}
 
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, "retry: 10000\n\n")
-		fl.Flush()
-
-		serveFilteredStreamEvents(w, r, hub, lastID, heartbeat, fl, func(ev StreamEvent) bool {
+		return func(ev StreamEvent) bool {
 			return matchesFlowStreamFilter(ev, flowID, runID)
-		})
-	})
-}
-
-func serveFilteredStreamEvents(w http.ResponseWriter, r *http.Request, hub *StreamHub, lastID uint64, heartbeat time.Duration, fl http.Flusher, accept func(StreamEvent) bool) {
-	ch, cancel := hub.Subscribe(lastID)
-	defer cancel()
-	if heartbeat <= 0 {
-		heartbeat = streamHeartbeat
-	}
-	beat := time.NewTicker(heartbeat)
-	defer beat.Stop()
-	ctx := r.Context()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-beat.C:
-			_, _ = fmt.Fprintf(w, ": heartbeat %d\n\n", time.Now().Unix())
-			fl.Flush()
-		case ev, ok := <-ch:
-			if !ok {
-				return
-			}
-			if accept != nil && !accept(ev) {
-				continue
-			}
-			writeStreamEvent(w, ev)
-			fl.Flush()
 		}
-	}
+	})
 }

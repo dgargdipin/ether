@@ -45,8 +45,9 @@ const MaxStreamTopics = 4
 // ErrTooManyTopics reports a stream asking for more than MaxStreamTopics.
 var ErrTooManyTopics = errors.New("screens: too many stream topics")
 
-// streamCoalesce gathers bursts of hub updates into one re-read.
-const streamCoalesce = 400 * time.Millisecond
+// Retry missing slices while an affected stream is open. Hub updates still
+// trigger immediate reads.
+const partialRetry = 2 * time.Second
 
 type openTopic struct {
 	topic  Topic
@@ -122,6 +123,10 @@ func (s *Service) Stream(ctx context.Context, viewer *core.User, tokens []string
 		defer close(out)
 		defer stop()
 		sent := map[string]int64{}
+		shown := map[string]int64{}
+		watch, unwatch := s.watchPlugins(pluginsOf(topics), viewer.ID, shown)
+		defer unwatch()
+		partial := map[string]SourceError{}
 		floor := since
 		var refresh time.Duration
 		push := func() bool {
@@ -143,38 +148,68 @@ func (s *Service) Stream(ctx context.Context, viewer *core.User, tokens []string
 					refresh = res.refresh
 				}
 				changed := map[string]RecordEntry{}
+				s.pushes.mu.Lock()
 				for k, e := range res.Records {
-					if e.Rev > sent["r:"+k] {
+					if e.Rev > shown[k] {
 						// What the client already had (rev <= since) is
 						// remembered too, so it is not sent later unchanged.
 						if e.Rev > floor {
 							changed[k] = e
 						}
-						sent["r:"+k] = e.Rev
+						shown[k] = e.Rev
 					}
 				}
+				s.pushes.mu.Unlock()
 				if len(changed) > 0 && !send(sctx, out, "records", map[string]any{"records": changed}) {
 					return false
 				}
-				for id, v := range res.Sources {
-					rev := s.revs.stampSource(ot.target.plugin.pluginID+"\x00"+ot.target.wireID+"\x00"+ot.target.page+"\x00"+id+"\x00"+canonicalBindings(mustBind(ot), ot.target.doc.Sources[id].Deps), v)
-					key := "s:" + ot.topic.Key() + "\x00" + id
-					if rev <= sent[key] {
-						continue
-					}
-					sent[key] = rev
-					if rev <= floor {
-						continue
-					}
-					frame := map[string]any{"source": id, "rev": rev, "value": v}
+				for _, id := range req.Sources {
+					key := ot.topic.Key() + "\x00" + id
+					lastError, wasPartial := partial[key]
+					sourceErr, failed := res.Errors[id]
+					frame := map[string]any{"source": id}
 					if ot.target.kind == "surface" {
 						frame["surface"] = ot.target.wireID
 					} else {
 						frame["screen"] = ot.target.wireID
 						frame["page"] = ot.target.page
 					}
-					if !send(sctx, out, "source", frame) {
-						return false
+					if sourceErr.Code == "partial" || (wasPartial && failed) {
+						if sourceErr.Retry && (refresh == 0 || refresh > partialRetry) {
+							refresh = partialRetry
+						}
+						if !wasPartial || lastError != sourceErr {
+							partial[key] = sourceErr
+							frame["error"] = sourceErr
+							if !send(sctx, out, "source_error", frame) {
+								return false
+							}
+						}
+						// Scores from available records can advance while list
+						// membership waits for a complete read.
+						continue
+					}
+					rev, ok := res.sourceRevs[id]
+					if !ok {
+						continue
+					}
+					if rev > sent[key] {
+						sent[key] = rev
+						if rev > floor {
+							frame["rev"], frame["value"] = rev, res.Sources[id]
+							if !send(sctx, out, "source", frame) {
+								return false
+							}
+						}
+					}
+					if wasPartial {
+						delete(partial, key)
+						delete(frame, "rev")
+						delete(frame, "value")
+						frame["error"] = nil
+						if !send(sctx, out, "source_error", frame) {
+							return false
+						}
 					}
 				}
 			}
@@ -184,80 +219,52 @@ func (s *Service) Stream(ctx context.Context, viewer *core.User, tokens []string
 		if !push() {
 			return
 		}
-		signals, unwatch := s.watchPlugins(pluginsOf(topics), viewer.ID)
-		defer unwatch()
-		for {
-			var refreshC <-chan time.Time
-			var refreshTimer *time.Timer
+		timer := time.NewTimer(0)
+		timer.Stop()
+		defer timer.Stop()
+		rearm := func() <-chan time.Time {
+			timer.Stop()
 			if refresh > 0 {
-				refreshTimer = time.NewTimer(refresh)
-				refreshC = refreshTimer.C
+				timer.Reset(refresh)
+				return timer.C
 			}
-			stopTimer := func() {
-				if refreshTimer != nil {
-					refreshTimer.Stop()
-				}
-			}
+			return nil
+		}
+		refreshC := rearm()
+		for {
 			select {
 			case <-sctx.Done():
-				stopTimer()
 				return
 			case <-refreshC:
-				// A plugin source asked to be re-read this often while open.
-				if !push() {
+			case <-watch.wake:
+				sig := s.pushes.take(watch)
+				changed := map[string]RecordEntry{}
+				s.pushes.mu.Lock()
+				for k, e := range sig.records {
+					if e.Rev > shown[k] {
+						changed[k] = e
+						shown[k] = e.Rev
+					}
+				}
+				s.pushes.mu.Unlock()
+				if len(changed) > 0 && !send(sctx, out, "records", map[string]any{"records": changed}) {
 					return
 				}
-			case sig := <-signals:
-				stopTimer()
-				if len(sig.records) > 0 {
-					// Pushed records go to streams that already show them.
-					changed := map[string]RecordEntry{}
-					for k, e := range sig.records {
-						if _, shown := sent["r:"+k]; shown && e.Rev > sent["r:"+k] {
-							changed[k] = e
-							sent["r:"+k] = e.Rev
-						}
-					}
-					if len(changed) > 0 && !send(sctx, out, "records", map[string]any{"records": changed}) {
-						return
-					}
+				if !sig.reread {
 					continue
 				}
-				if !push() {
-					return
-				}
 			case _, ok := <-updates:
-				stopTimer()
 				if !ok {
 					return
 				}
-				timer := time.NewTimer(streamCoalesce)
-			drain:
-				for {
-					select {
-					case <-updates:
-					case <-timer.C:
-						break drain
-					case <-sctx.Done():
-						timer.Stop()
-						return
-					}
-				}
-				if !push() {
-					return
-				}
 			}
+			if !push() {
+				return
+			}
+			refreshC = rearm()
 		}
 	}()
 	return out, stop, nil
-}
-
-func mustBind(ot openTopic) bindings {
-	b, err := bind(ot.target, ot.topic.Params, ot.topic.TZ)
-	if err != nil {
-		return bindings{}
-	}
-	return b
 }
 
 // topicSources are the sources a topic re-reads: the ones its data read

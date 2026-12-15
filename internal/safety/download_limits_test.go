@@ -127,7 +127,7 @@ func TestDownloadLimitReservationReconcileReleaseAndRollover(t *testing.T) {
 	}
 
 	// 3. Reconciling k1 to actual prepared 2 GB frees room so k2 (3 GB) now fits.
-	if rec := s.ReconcileDownloadBytes(ctx, friend, k1, 2<<30); !rec.Allowed {
+	if rec := s.ReconcileDownloadBytes(ctx, friend, k1, dec1.Booking, 2<<30); !rec.Allowed {
 		t.Fatalf("k1 reconcile 2GB = %+v, want allowed", rec)
 	}
 	dec2 = s.AdmitDownload(ctx, friend, k2, 3<<30)
@@ -136,17 +136,17 @@ func TestDownloadLimitReservationReconcileReleaseAndRollover(t *testing.T) {
 	}
 
 	// 4. Reconciling k2 to actual 4 GB overshoots 2 + 4 > 5 GB -> refused; caller releases k2's reservation.
-	if rec := s.ReconcileDownloadBytes(ctx, friend, k2, 4<<30); rec.Allowed || rec.Unit != "gb" || !rec.ResetAt.Equal(wantReset) {
+	if rec := s.ReconcileDownloadBytes(ctx, friend, k2, dec2.Booking, 4<<30); rec.Allowed || rec.Unit != "gb" || !rec.ResetAt.Equal(wantReset) {
 		t.Fatalf("k2 reconcile overshoot = %+v, want refused gb reset %v", rec, wantReset)
 	}
-	s.ReleaseDownloadReservation(ctx, friend, k2)
+	s.ReleaseDownloadReservation(ctx, friend, k2, dec2.Booking)
 
 	// 5. After releasing k2, k3 at 2 GB fits cleanly.
 	dec3 := s.AdmitDownload(ctx, friend, k3, 2<<30)
 	if !dec3.Allowed || !dec3.Reserved {
 		t.Fatalf("k3 admit after release = %+v, want allowed+reserved", dec3)
 	}
-	s.RecordDownloadBytes(ctx, friend, k3, 2<<30)
+	s.RecordDownloadBytes(ctx, friend, k3, dec3.Booking, 2<<30)
 
 	// 6. Re-downloading k1 on the same day is free and returns Reserved=false.
 	reK1 := s.AdmitDownload(ctx, friend, k1, 3<<30)
@@ -197,8 +197,9 @@ func TestOfflineDownloadSharesReservationAcrossReset(t *testing.T) {
 	})
 	viewer := &core.User{ID: 2}
 	title, other := core.MovieKey(101), core.MovieKey(102)
-	if decision := s.AdmitDownload(ctx, viewer, title, 10); !decision.Reserved {
-		t.Fatalf("initial reservation = %+v", decision)
+	attempt := s.AdmitDownload(ctx, viewer, title, 10)
+	if !attempt.Reserved {
+		t.Fatalf("initial reservation = %+v", attempt)
 	}
 	binding := core.OfflineDownloadBinding{Release: "release", VersionID: "version", ETag: `"original"`}
 	grant := func() {
@@ -208,7 +209,7 @@ func TestOfflineDownloadSharesReservationAcrossReset(t *testing.T) {
 		}
 	}
 	grant()
-	s.ReleaseDownloadReservation(ctx, viewer, title)
+	s.ReleaseDownloadReservation(ctx, viewer, title, attempt.Booking)
 	if decision := s.AdmitDownload(ctx, viewer, other, 10); decision.Allowed {
 		t.Fatalf("canceling another protocol's attempt erased the grant: %+v", decision)
 	}

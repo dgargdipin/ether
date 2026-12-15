@@ -89,8 +89,12 @@ func resolveLevelPresentation(level string, decl plugins.MediaKindMeta, present 
 	if present.MediaBrowser != nil {
 		if len(present.MediaBrowser.ItemTypes) > 0 {
 			mbItemType = present.MediaBrowser.ItemTypes[level]
-		} else if res.Effective.MediaBrowser != nil {
-			mbItemType = res.Effective.MediaBrowser.ItemTypes[level]
+		}
+		if res.Effective.MediaBrowser != nil {
+			if effective := res.Effective.MediaBrowser.ItemTypes[level]; len(present.MediaBrowser.ItemTypes) == 0 ||
+				(effective == "MusicVideo" && (mbItemType == "" || mbItemType == "Video")) {
+				mbItemType = effective
+			}
 		}
 	}
 	return class, role, mbItemType
@@ -133,9 +137,22 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 	}
 
 	level, _, declared := decl.Level(item.Level)
+	var contentKind core.MediaType
+	if item.Ref.Valid() {
+		if pluginID, kindKey, _, ok := item.Ref.Parse(); ok {
+			contentKind = core.PluginMediaType(pluginID, kindKey)
+		}
+	}
+	kindLabel := plugins.ResolveTextValue(decl.Label, decl.Key, resolve)
+	if declared && level.Label != "" {
+		kindLabel = plugins.ResolveTextValue(level.Label, kindLabel, resolve)
+	}
 	t := core.Title{
 		Key:               item.Key,
+		ItemRef:           item.Ref,
 		Type:              mediaType,
+		ContentKind:       contentKind,
+		KindLabel:         kindLabel,
 		MBItemType:        mbItemType,
 		LyricsDeclared:    decl.Lyrics && declared && level.Playable && item.Playable && item.Unavailable == nil,
 		RecordingID:       item.Recording,
@@ -145,6 +162,8 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		PrimaryChildLevel: primaryChildLevel,
 		ItemIndex:         effIndex,
 		PluginAddedAt:     item.AddedAt,
+		LastViewedSortAt:  item.LastViewedSortAt,
+		UpdatedAt:         kindItemUpdateTime(item.UpdatedAt),
 		LandscapeCard:     EffectiveCard(ownerCard, decl.Library) == core.CardLandscape,
 		DateDisplay:       dateDisplay,
 		MediaClass:        mediaClass,
@@ -169,6 +188,8 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		if t.Year == 0 {
 			t.Year = t.Released.Year()
 		}
+	} else {
+		t.StoredReleaseTimestamp = item.Released
 	}
 
 	if level.Presentation != nil {
@@ -205,7 +226,7 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 				continue
 			}
 			switch a.Role {
-			case "poster":
+			case "", "poster":
 				if t.PosterPath == "" {
 					t.PosterPath = u
 				}
@@ -465,7 +486,7 @@ func projectMediaType(level string, decl plugins.MediaKindMeta, present core.Pre
 	}
 	if present.MediaBrowser != nil && len(present.MediaBrowser.ItemTypes) > 0 {
 		switch present.MediaBrowser.ItemTypes[level] {
-		case "Movie", "Video":
+		case "Movie", "Video", "MusicVideo":
 			return core.TypeMovie
 		case "Series":
 			return core.TypeShow
@@ -1113,4 +1134,11 @@ func extractPeopleFromFields(fields map[string]json.RawMessage, keys ...string) 
 		}
 	}
 	return out
+}
+
+func kindItemUpdateTime(unix int64) time.Time {
+	if unix == 0 {
+		return time.Time{}
+	}
+	return time.Unix(unix, 0).UTC()
 }

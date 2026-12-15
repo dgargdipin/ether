@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/faillog"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -203,6 +204,9 @@ func pendingID(node string, id identity) string {
 	if id.replacement {
 		base += "/replacement"
 	}
+	if id.versionHandover {
+		base += "/version-handover"
+	}
 	if id.variant != "" || id.exact {
 		hash := sha256.Sum256([]byte(fmt.Sprintf("%t:%s", id.exact, id.variant)))
 		return fmt.Sprintf("%s/%x", base, hash)
@@ -236,6 +240,7 @@ func sharedSnapshot(ps *core.PlaySession) string {
 		return ""
 	}
 	cp := *ps
+	cp.PlaybackSource = frontend.PlayingSourceDisplay(ps)
 	cp.Source = nil
 	if cp.Resolution != nil {
 		res := core.Resolution{Title: cp.Resolution.Title, Release: cp.Resolution.Release, ResolvedAt: cp.Resolution.ResolvedAt, AutoSelectionReason: cp.Resolution.AutoSelectionReason}
@@ -264,9 +269,9 @@ func (r *registry) desired() []unitRow {
 	for s := range m.usenetClaims {
 		rows = append(rows, usenetClaim(s))
 	}
-	for id := range m.reservations {
-		rows = append(rows, unitRow{id: pendingID(r.self, id), user: id.userID, client: clusterClientID(id),
-			grp: m.channelGroups[id], kind: unitPending})
+	for id, pending := range m.reservations {
+		rows = append(rows, unitRow{id: pending.ID, user: id.userID, client: clusterClientID(id),
+			grp: pending.PlaybackGroup, kind: unitPending, data: sharedSnapshot(&pending), started: pending.StartedAt.UnixMilli()})
 	}
 	exts := make([]ext, 0, len(m.externalGroups))
 	for g, slot := range m.externalGroups {
@@ -276,11 +281,13 @@ func (r *registry) desired() []unitRow {
 	now := m.now()
 	for _, s := range sessions {
 		l := m.sessionLiveness(s, now)
-		if !countsSourceForLimit(s.ident, l) {
+		if !l.CountsForLimit() {
 			continue
 		}
 		ps := s.snapshot(now)
 		ps.Liveness = l.State
+		usenet := s.current().usesUsenet()
+		ps.UsenetSlot = &usenet
 		rows = append(rows, unitRow{id: ps.ID, user: ps.UserID, client: clusterClientID(s.ident), grp: ps.PlaybackGroup,
 			kind: unitSession, data: sharedSnapshot(ps), started: ps.StartedAt.UnixMilli()})
 	}
@@ -290,8 +297,7 @@ func (r *registry) desired() []unitRow {
 			ps = m.deps.DescribeGroup(e.group)
 		}
 		if ps == nil {
-			ps = &core.PlaySession{ID: e.group, UserID: e.slot.user.ID, ClientID: e.slot.caps.ClientID,
-				Username: e.slot.user.Username, Client: e.slot.caps}
+			ps = e.slot.snapshot(e.group)
 		}
 		rows = append(rows, unitRow{id: groupID(e.group), user: e.slot.user.ID, client: e.slot.caps.ClientID,
 			grp: func() string {
@@ -460,9 +466,15 @@ func remoteUsenetCount(rows []unitRow, id identity) int {
 			if id.surface != "webdav" && !id.staticRead && u.user == id.userID && u.client == clusterClientID(id) {
 				continue
 			}
-			var source struct{ Origin string }
-			if json.Unmarshal([]byte(u.data), &source) == nil && strings.EqualFold(source.Origin, "usenet") {
-				units[u.id] = struct{}{}
+			var source struct {
+				Origin     string
+				UsenetSlot *bool
+			}
+			if json.Unmarshal([]byte(u.data), &source) == nil {
+				if source.UsenetSlot != nil && *source.UsenetSlot ||
+					source.UsenetSlot == nil && strings.EqualFold(source.Origin, "usenet") {
+					units[u.id] = struct{}{}
+				}
 			}
 		}
 	}
@@ -508,10 +520,14 @@ func (r *registry) admit(ctx context.Context, user *core.User, id identity, clai
 			ru, rt = remoteCounts(rows, id)
 		}
 		if userLimit > 0 && localUser+ru >= userLimit {
-			return fmt.Errorf("%w: %s is using %d of %d streams across the cluster", core.ErrStreamLimit, userLabel(user), localUser+ru, userLimit)
+			return &core.ViewerStreamLimitError{Viewer: userLabel(user), InUse: localUser + ru, Limit: userLimit, Cluster: true}
 		}
 		if serverLimit > 0 && localTotal+rt >= serverLimit {
-			return &core.ServerStreamLimitError{Limit: serverLimit}
+			err := &core.ServerStreamLimitError{Limit: serverLimit}
+			if usenetOnly {
+				err.UsenetConnectionsPerStream = r.m.opts.ConnectionsPerStream
+			}
+			return err
 		}
 		if err := upsertUnit(ctx, tx, r.self, claim, r.m.now().UnixMilli()); err != nil {
 			return err
@@ -544,9 +560,15 @@ func (r *registry) remoteSessions(ctx context.Context) []*core.PlaySession {
 			groups[u.grp] = true
 		}
 	}
+	registered := make(map[string]bool)
+	for _, u := range rows {
+		if u.kind == unitSession {
+			registered[u.id] = true
+		}
+	}
 	var out []*core.PlaySession
 	for _, u := range rows {
-		if u.kind == unitPending || u.data == "" || (u.kind == unitSession && u.grp != "" && groups[u.grp]) {
+		if (u.kind == unitUsenetClaim && registered[strings.TrimPrefix(u.id, "usenet/")]) || u.data == "" || (u.kind == unitSession && u.grp != "" && groups[u.grp]) {
 			continue
 		}
 		var ps core.PlaySession

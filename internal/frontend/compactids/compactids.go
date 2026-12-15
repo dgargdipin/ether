@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -79,7 +80,7 @@ func (a *Allocator) Resolve(ctx context.Context, surface, kind string, id int32)
 	var ref string
 	err := a.db.QueryRowContext(ctx, `SELECT ref FROM frontend_compact_ids WHERE surface=? AND kind=? AND id=?`, surface, kind, id).Scan(&ref)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("compact ids: not found")
+		return "", fmt.Errorf("compact ids: %w", core.ErrNotFound)
 	}
 	return ref, err
 }

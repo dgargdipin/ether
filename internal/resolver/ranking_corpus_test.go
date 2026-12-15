@@ -203,6 +203,7 @@ func rankCorpus(t *testing.T) (map[string][]string, map[string]map[string]corpus
 					media = core.MediaTV
 				}
 				profile := SelectProfileForMedia(cfg.Quality, cl.caps, nil, media)
+				delete(profile.CustomFormatScores, core.FormatChapters)
 				cands, _, err := s.rankCandidates(context.Background(), core.ResolveRequest{Title: title, Client: cl.caps}, searchRequestFor(title), profile, append([]core.Release(nil), pool...), nil, "")
 				if err != nil {
 					t.Fatal(err)

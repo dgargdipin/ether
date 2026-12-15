@@ -80,7 +80,7 @@ func validatedRetryAfter(v string) string {
 type prowlarrIndexer struct {
 	ID           int             `json:"id"`
 	Name         string          `json:"name"`
-	Enable       bool            `json:"enable"`
+	Enable       *bool           `json:"enable"`
 	Protocol     json.RawMessage `json:"protocol"`
 	Priority     int             `json:"priority"`
 	Tags         []int           `json:"tags"`
@@ -116,6 +116,9 @@ func DiscoverProwlarrReport(ctx context.Context, cfg config.Prowlarr, opts Optio
 	if err = json.Unmarshal(data, &items); err != nil {
 		return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer response: %w", err)
 	}
+	if items == nil {
+		return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer list")
+	}
 	scope := prowlarrScope(base.String())
 	var out []config.Indexer
 	var present []string
@@ -124,9 +127,21 @@ func DiscoverProwlarrReport(ctx context.Context, cfg config.Prowlarr, opts Optio
 	for _, item := range items {
 		// Prowlarr's public API serializes protocol as "usenet" or "torrent"
 		// (older exports can contain its enum values 1 and 2).
-		protocol := strings.ToLower(strings.Trim(string(item.Protocol), "\""))
+		if item.ID <= 0 || strings.TrimSpace(item.Name) == "" || item.Enable == nil {
+			return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer in list")
+		}
+		protocol := string(item.Protocol)
+		if len(protocol) == 0 || !((protocol[0] >= '0' && protocol[0] <= '9') || protocol[0] == '-' || protocol[0] == '"') {
+			return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer protocol")
+		}
+		if protocol[0] == '"' {
+			if err := json.Unmarshal(item.Protocol, &protocol); err != nil {
+				return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer protocol: %w", err)
+			}
+		}
+		protocol = strings.ToLower(protocol)
 		torrent := protocol == "torrent" || protocol == "2"
-		if !item.Enable || item.ID <= 0 || seen[item.ID] {
+		if !*item.Enable || seen[item.ID] {
 			continue
 		}
 		// Mark seen before any filtering so a duplicated source entry —

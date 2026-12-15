@@ -221,7 +221,7 @@ func TestReportItemProgressObservesTracks(t *testing.T) {
 		t.Helper()
 		if err := b.ReportItemProgress(ctx, access, key, frontend.Timeline{
 			State: "playing", Position: time.Minute, Duration: time.Hour,
-			AudioStreamIndex: &audio, SubtitleStreamIndex: &subtitle,
+			AudioStreamIndex: &audio, SubtitleStreamIndex: &subtitle, AllowStaleTrackIndices: true,
 		}); err != nil {
 			t.Fatal(err)
 		}

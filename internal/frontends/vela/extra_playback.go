@@ -87,6 +87,9 @@ func (i *instance) extraPlayback(w http.ResponseWriter, r *http.Request, v *fron
 	}
 	path := object{"id": "extra-file", "kind": "direct", "transport": "file", "mimeType": g.MIMEType, "url": g.URL, "readiness": "ready", "range": true, "qualities": []object{}, "boundaries": []object{}}
 	plan := object{"sessionId": g.SessionID, "extraId": extraID, "purpose": "playback", "revision": uint64(1), "sourceGeneration": uint64(g.SourceGeneration), "seekGeneration": uint64(g.SeekGeneration), "state": "ready", "positionSeconds": 0, "paths": []object{path}, "selectedPathId": "extra-file", "audioTracks": []object{}, "subtitleTracks": []object{}, "selectedSubtitleTrackId": nil, "chapters": []object{}, "fallback": object{"state": "unsupported"}}
+	if g.ActivePicture != nil {
+		plan["activePicture"] = g.ActivePicture
+	}
 	i.mu.Lock()
 	for id, old := range i.sessions {
 		old.mu.Lock()

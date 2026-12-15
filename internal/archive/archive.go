@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 )
 
 // Sentinel errors. Errors returned by this package wrap one of these (via
@@ -95,6 +96,8 @@ type Volume struct {
 // Member is one inner file mapped onto volume byte ranges.
 type Member struct {
 	data7z     *data7zPlan
+	zipEntry   *ZIPEntry
+	zipCRC     *uint32 // expected CRC for directly readable ZIP members
 	Name       string
 	Size       int64 // unpacked size
 	Stored     bool
@@ -104,6 +107,25 @@ type Member struct {
 	Method     string      // human-readable, e.g. "store", "rar5:m3", "lzma", "copy", "aes"
 	Extents    []Extent    // in order; ciphertext ranges when Encryption is non-nil
 	Encryption *Encryption // ephemeral decryption metadata; nil for plain/unsupported encryption
+}
+
+func (m Member) isDirectory() bool { return m.Dir }
+
+// FileEntries visits entries in archive order, with consecutive indexes for
+// files. ZIP entries retain the original record, including both names.
+func FileEntries[T interface{ isDirectory() bool }](entries []T) iter.Seq2[int, T] {
+	return func(yield func(int, T) bool) {
+		index := 0
+		for _, entry := range entries {
+			if entry.isDirectory() {
+				continue
+			}
+			if !yield(index, entry) {
+				return
+			}
+			index++
+		}
+	}
 }
 
 // Extent is a contiguous byte range inside one volume.
@@ -141,10 +163,11 @@ func readAt(r io.ReaderAt, buf []byte, off, limit int64) error {
 			off, len(buf), limit, ErrCorrupt)
 	}
 	n, err := r.ReadAt(buf, off)
-	if n == len(buf) {
+	err = classifyReadAt(n, len(buf), err)
+	if err == nil {
 		return nil
 	}
-	if err == nil || err == io.EOF || err == io.ErrUnexpectedEOF {
+	if n < len(buf) && errors.Is(err, io.ErrUnexpectedEOF) {
 		return fmt.Errorf("archive: short read at offset %d (%d of %d bytes): %w", off, n, len(buf), ErrCorrupt)
 	}
 	return fmt.Errorf("archive: read at offset %d: %w", off, err)

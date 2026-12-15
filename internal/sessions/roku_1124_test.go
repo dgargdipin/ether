@@ -212,7 +212,7 @@ func TestRoku1124PlaybackInfo(t *testing.T) {
 				t.Fatalf("PlaybackInfo response: %v\n%s", err, rec.Body)
 			}
 			source := response.MediaSources[0]
-			if source.TranscodingSubProtocol != "hls" || !strings.HasPrefix(source.TranscodingURL, "/sessions/media/") || !strings.HasSuffix(source.TranscodingURL, "/master.m3u8") {
+			if source.TranscodingSubProtocol != "hls" || !strings.HasPrefix(source.TranscodingURL, "/Videos/"+id+"/master.m3u8?") {
 				t.Fatalf("expected a Roku-relative HLS URL, got %+v", source)
 			}
 			fetch := func(path string) string {

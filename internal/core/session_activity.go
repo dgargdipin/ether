@@ -31,11 +31,21 @@ const (
 	// PlayingEvidenceWindowLive is how recently a Live TV viewer must have
 	// consumed live media bytes/segments to count as playing.
 	PlayingEvidenceWindowLive = 30 * time.Second
+
+	// PlayingEvidenceWindowShort covers brief gaps between reads of clips.
+	PlayingEvidenceWindowShort = 5 * time.Second
 )
 
 // SessionActivity is an optional output-session extension. Only authenticated,
 // ownership-checked player timelines may renew it; playlist polls may not.
 type SessionActivity interface{ PlaybackState(state string) }
+
+// OutputStopped reports whether an output is waiting to be retired after a
+// player stop. Start handlers use it before reusing an existing output.
+func OutputStopped(output HLSSession) bool {
+	stopped, ok := output.(interface{ PlaybackStopped() bool })
+	return ok && stopped.PlaybackStopped()
+}
 
 // MediaAccessTracker is an optional output-session extension reporting when
 // client-facing media bytes (segments, init segments, or HTTP stream bytes —
@@ -60,8 +70,11 @@ const (
 	// SessionLivenessStarting means the session was just opened/prepared within
 	// StartupGraceWindow and has not yet served media bytes or reported a
 	// playback position. Holds a brief stream-limit slot during client startup;
-	// hidden from Activity/Overview and excluded from restart/upload-budget.
+	// visible in Activity/Overview and excluded from restart/upload-budget.
 	SessionLivenessStarting SessionLivenessState = "starting"
+
+	// SessionLivenessOpen holds a file or live output reservation between reads.
+	SessionLivenessOpen SessionLivenessState = "open"
 
 	// SessionLivenessIdle means the session has no recent playing evidence and
 	// was not explicitly paused. Hidden from Activity/Overview and excluded
@@ -90,14 +103,13 @@ func (l SessionLiveness) Active() bool {
 // Playing streams and freshly opened sessions within StartupGraceWindow count;
 // paused, idle, abandoned, and stopped sessions do not.
 func (l SessionLiveness) CountsForLimit() bool {
-	return !l.Expired && (l.State == SessionLivenessPlaying || l.State == SessionLivenessStarting)
+	return !l.Expired && (l.State == SessionLivenessPlaying || l.State == SessionLivenessStarting || l.State == SessionLivenessOpen)
 }
 
 // Visible reports whether the session should appear in Console Overview and
-// Activity. Playing sessions appear as playing; explicitly paused sessions
-// appear as Paused. Starting/abandoned, idle/stale, and stopped sessions are hidden.
+// Activity. Show reservations alongside playing and paused sessions.
 func (l SessionLiveness) Visible() bool {
-	return !l.Expired && (l.State == SessionLivenessPlaying || l.State == SessionLivenessPaused)
+	return l.CountsForLimit() || (!l.Expired && l.State == SessionLivenessPaused)
 }
 
 // SessionLivenessInput holds the session timestamps and counters needed to
@@ -193,7 +205,13 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 	// Explicit client pause is retained up to pauseRetention and shown as
 	// Paused, but never counts as an active stream for restart/budget/limits.
 	if in.ViewerState == "paused" {
-		ref := latestTime(in.PausedAt, in.LastProgressAt, in.StartedAt)
+		// Count from the moment the pause began. Paused timelines repeat while
+		// the app sits on its pause screen; they refresh LastProgressAt, so
+		// counting from it would keep such a session open indefinitely.
+		ref := in.PausedAt
+		if ref.IsZero() {
+			ref = latestTime(in.LastProgressAt, in.StartedAt)
+		}
 		expired := !in.BackgroundHeld && in.ActiveReads <= 0 && !ref.IsZero() && now.Sub(ref) > pauseRetention
 		return SessionLiveness{
 			State:         SessionLivenessPaused,
@@ -202,9 +220,8 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 		}
 	}
 
-	// Prepared-only sources (detail plans before Open) stay hidden from
-	// Activity/Overview and restart/budget, hold a brief startup limit slot,
-	// and expire after abandonedAfter unless background-held.
+	// Prepared-only sources (detail plans before Open) hold a brief startup
+	// reservation and expire after abandonedAfter unless background-held.
 	if in.PreparedOnly {
 		ref := latestTime(in.LastMediaAt, in.LastProgressAt, in.OpenedAt, in.StartedAt)
 		expired := !in.BackgroundHeld && in.ActiveReads <= 0 && !ref.IsZero() && now.Sub(ref) > abandonedAfter
@@ -289,18 +306,16 @@ func SessionActiveStream(ps *PlaySession) bool {
 }
 
 // SessionVisible reports whether ps should be shown in Console Overview and
-// Activity (playing or explicitly paused).
+// Activity.
 func SessionVisible(ps *PlaySession) bool {
-	st := PlaySessionLiveness(ps)
-	return st == SessionLivenessPlaying || st == SessionLivenessPaused
+	return (SessionLiveness{State: PlaySessionLiveness(ps)}).Visible()
 }
 
 // SessionCountsForLimit reports whether ps counts toward stream limits.
 // Playing streams and freshly starting sessions count; paused, idle, abandoned,
 // and stopped sessions do not.
 func SessionCountsForLimit(ps *PlaySession) bool {
-	st := PlaySessionLiveness(ps)
-	return st == SessionLivenessPlaying || st == SessionLivenessStarting
+	return (SessionLiveness{State: PlaySessionLiveness(ps)}).CountsForLimit()
 }
 
 // SessionPaused reports whether ps is explicitly paused.

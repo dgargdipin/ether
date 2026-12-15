@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/speedtest"
 )
@@ -52,8 +53,8 @@ type Request struct {
 	Payload    *Query    `json:"payload,omitempty"`
 }
 
-// Status and every other textual response field are closed enums. Real service
-// adapters must project existing diagnostics, never copy raw errors/config/logs.
+// Status values are closed enums. Real service adapters must project existing
+// diagnostics, never copy raw errors, credentials, endpoint URLs or logs.
 type Status string
 
 const (
@@ -73,16 +74,8 @@ type Provider struct {
 	NodeShare         int    `json:"nodeShare"`
 }
 type Indexer struct {
-	Slot              int   `json:"slot"`
-	HitsUsed          int   `json:"hitsUsed"`
-	HitsRemaining     int   `json:"hitsRemaining"`
-	GrabsUsed         int   `json:"grabsUsed"`
-	GrabsRemaining    int   `json:"grabsRemaining"`
-	RetryAt           int64 `json:"retryAt"`
-	PausedUntil       int64 `json:"pausedUntil,omitempty"`
-	MissingDefinition bool  `json:"missingDefinition,omitempty"`
-	Enabled           bool  `json:"enabled"`
-	Torrent           bool  `json:"torrent"`
+	core.IndexerStatus
+	LegacyNameKey string `json:"legacyNameKey,omitempty"`
 }
 type Cache struct {
 	Used     int64 `json:"used"`

@@ -12,6 +12,7 @@ import type {
   PluginLiveEventsOverview,
 } from "../../pages/plugins/types";
 import type { ExtendHandler } from "./index";
+import { bookSetupCopy, bookSetupSteps } from "../plugin-setup";
 import { createStudioMock } from "./studio";
 
 interface PluginSummary {
@@ -103,6 +104,14 @@ export interface MockSourcePlugin {
   rolesOff: string[];
   source?: { class?: string; abilities?: string[]; limits?: Record<string, number> };
   version: string;
+}
+
+export interface MockMetadataSourcePlugin {
+  id: string;
+  name: string;
+  enabled: boolean;
+  mediaTypes: string[];
+  episodeOrders?: string[];
 }
 
 interface Fixture {
@@ -223,25 +232,6 @@ function catalogueFixtures(): CatalogueFixture[] {
           connect: "fields",
           test: true,
         },
-      },
-    }),
-    makeCatalogueFixture({
-      id: "community.local.folders",
-      name: "Local folders",
-      version: "1.0.2",
-      kind: "source",
-      category: "sources",
-      summary: "Plays media files from folders you pick on this server",
-      description: "Scans folders you choose and matches files to titles in your catalogue.",
-      author: "Ether Community",
-      repo: "https://github.com/ether-plugins/local-folders",
-      capabilities: ["stream_source", "ui"],
-      permissions: { folders: "read", catalog: "read" },
-      permissionLines: ["Reads folders you choose", "Reads your catalogue"],
-      sha256: "3333333333333333333333333333333333333333333333333333333333333333",
-      contributes: {
-        source: { class: "direct", abilities: ["movies", "tv"] },
-        pages: [{ key: "unmatched", label: "Unmatched files", route: "/ether/view/unmatched" }],
       },
     }),
     makeCatalogueFixture({
@@ -804,6 +794,160 @@ function fixturePlugins(): Fixture[] {
   });
 
   return [
+    {
+      detail: {
+        id: "ether.ldap",
+        name: "LDAP and Active Directory",
+        version: "0.1.0",
+        kind: "integration",
+        summary: "Sign in with an existing directory account",
+        enabled: true,
+        verified: true,
+        shadow: false,
+        autoUpdate: false,
+        health: "ok",
+        capabilities: ["sign_in"],
+        sourceKind: "pkg",
+        installedAt: 1762000000,
+        manifest: {
+          id: "ether.ldap",
+          name: "LDAP and Active Directory",
+          version: "0.1.0",
+          description: "Sign in to Ether with an existing directory account.",
+          ether: {
+            protocol: 1,
+            kind: "integration",
+            summary: "Sign in with an existing directory account",
+            author: {
+              name: "Ether",
+            },
+            license: "MIT",
+            runtime: {
+              kind: "remote",
+            },
+            sidecar: {
+              command: "ether-plugin-ldap",
+            },
+            capabilities: ["sign_in"],
+            permissions: {
+              secrets: ["bindPassword"],
+            },
+          },
+        },
+        permissions: {
+          lines: ["Stores a directory search password"],
+          declared: {
+            secrets: ["bindPassword"],
+          },
+          grants: {},
+          needsViewers: false,
+          needsFolders: false,
+        },
+        healthDetail: {
+          status: "ok",
+          restarts: 0,
+          slow: 0,
+          drops: 0,
+          egressBytes: 0,
+        },
+        privacy: {
+          declaredHosts: [],
+          observedHosts: {},
+        },
+        impact: {
+          calls: 2,
+          errors: 0,
+          p50Ms: 42,
+          p95Ms: 56,
+          egressBytes: 0,
+          kvBytes: 0,
+          slow: 0,
+          eventDrops: 0,
+          restarts: 0,
+        },
+      },
+      settings: {
+        directory: "ad",
+        servers: "ldaps://directory.example.net",
+        userBase: "DC=example,DC=net",
+        groupBase: "OU=Groups,DC=example,DC=net",
+        bindDN: "CN=Ether Search,OU=Services,DC=example,DC=net",
+        bindPassword: "••••",
+        startTLS: true,
+        nestedGroups: true,
+        timeoutSeconds: 4,
+      },
+      schema: {
+        groups: [
+          {
+            key: "connection",
+            label: "Directory connection",
+            fields: [
+              { key: "servers", kind: "text", label: "Directory addresses", required: true },
+              {
+                key: "directory",
+                kind: "select",
+                label: "Directory type",
+                default: "ldap",
+                options: [
+                  { value: "ldap", label: "OpenLDAP or LLDAP" },
+                  { value: "ad", label: "Active Directory" },
+                  { value: "freeipa", label: "FreeIPA" },
+                ],
+              },
+              {
+                key: "startTLS",
+                kind: "bool",
+                label: "Encrypt ldap:// connections",
+                default: true,
+              },
+              { key: "caCertificate", kind: "textarea", label: "Trusted certificate (PEM)" },
+              { key: "skipVerify", kind: "bool", label: "Skip certificate checks", default: false },
+              { key: "bindDN", kind: "text", label: "Search account name (DN)" },
+              { key: "bindPassword", kind: "secret", label: "Search account password" },
+              {
+                key: "timeoutSeconds",
+                kind: "number",
+                label: "Connection timeout in seconds",
+                default: 4,
+                min: 1,
+                max: 15,
+              },
+            ],
+          },
+          {
+            key: "accounts",
+            label: "Account search",
+            fields: [
+              { key: "userBase", kind: "text", label: "Where to find accounts", required: true },
+              { key: "userFilter", kind: "text", label: "Account search filter" },
+              { key: "idAttribute", kind: "text", label: "Permanent account ID field" },
+              {
+                key: "nameAttribute",
+                kind: "text",
+                label: "Display name field",
+                default: "displayName",
+              },
+              { key: "emailAttribute", kind: "text", label: "Email field", default: "mail" },
+            ],
+          },
+          {
+            key: "groups",
+            label: "Group search",
+            fields: [
+              { key: "groupBase", kind: "text", label: "Where to find groups" },
+              { key: "groupFilter", kind: "text", label: "Group search filter" },
+              { key: "nestedGroups", kind: "bool", label: "Include parent groups", default: true },
+            ],
+          },
+        ],
+      },
+      descriptors: [],
+      journal: [],
+      shadowJournal: [],
+      logs: [],
+      calls: [],
+    },
     streamAddon,
     easynews,
     animeTosho,
@@ -1277,11 +1421,14 @@ export function createPluginsMock(): {
   descriptors: () => Descriptor[];
   pluginEnabled: (id: string) => boolean | undefined;
   sourcePlugins: () => MockSourcePlugin[];
+  metadataSourcePlugins: () => MockMetadataSourcePlugin[];
   version: () => number;
 } {
   let version = 1;
   const fixtures = fixturePlugins();
   const books = addonDetail("demo", "Open Library", "books.example", []);
+  books.permissions.needsFolders = true;
+  books.permissions.declared.folders = "read";
   books.manifest = {
     id: "demo",
     name: "Open Library",
@@ -1290,6 +1437,7 @@ export function createPluginsMock(): {
       protocol: 1,
       kind: "integration",
       contributes: {
+        setup: { ...bookSetupCopy, steps: bookSetupSteps },
         mediaKinds: [
           {
             key: "book",
@@ -1707,7 +1855,7 @@ export function createPluginsMock(): {
           404,
         );
       }
-      return json(prev);
+      return json({ ...prev, reviewFingerprint: "0".repeat(64) });
     }
     if (method === "POST" && seg[1] === "install" && seg.length === 2) {
       const options =
@@ -2023,26 +2171,31 @@ export function createPluginsMock(): {
       });
     }
     if (method === "POST" && seg[2] === "update" && seg.length === 3) {
-      const accept = Boolean(
-        (body as { acceptAddedPermissions?: boolean } | null)?.acceptAddedPermissions,
-      );
-      if (!d.updateVersion) {
+      const fromFile = body instanceof FormData;
+      const options = fromFile ? JSON.parse(String(body.get("options") ?? "{}")) : body;
+      const accept = fromFile
+        ? options?.acceptAddedPermissions && options?.permissionConfirmation === "mock-file-access"
+        : options?.acceptAddedPermissions;
+      const nextVersion = fromFile ? (d.updateVersion ?? "2.0.0") : d.updateVersion;
+      const added = fromFile ? ["Connects to api.example.com"] : (d.addedPermissions ?? []);
+      if (!nextVersion) {
         return json({ error: { code: "error", message: "No update is waiting." } }, 400);
       }
-      if ((d.addedPermissions?.length ?? 0) > 0 && !accept) {
+      if (added.length > 0 && !accept) {
         return json(
           {
             error: {
               code: "permission_increase",
               message: "This update asks for more access. Review it, then confirm.",
-              fields: (d.addedPermissions ?? []).map((a) => ({ field: "permissions", message: a })),
+              fields: added.map((a) => ({ field: "permissions", message: a })),
+              confirmation: fromFile ? "mock-file-access" : undefined,
             },
           },
           409,
         );
       }
       d.prevVersion = d.version;
-      d.version = d.updateVersion;
+      d.version = nextVersion;
       d.updateVersion = undefined;
       d.addedPermissions = undefined;
       bump();
@@ -2110,6 +2263,37 @@ export function createPluginsMock(): {
             source: ether?.contributes?.source as MockSourcePlugin["source"],
             version: f.detail.version,
           };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+    metadataSourcePlugins: () =>
+      fixtures
+        .flatMap((f) => {
+          const meta = (
+            f.detail.manifest as {
+              ether?: {
+                contributes?: {
+                  metadata?: {
+                    source?: boolean;
+                    types?: string[];
+                    episodeOrders?: string[];
+                  };
+                };
+              };
+            }
+          ).ether?.contributes?.metadata;
+          if (!meta?.source || !Array.isArray(meta.types) || meta.types.length === 0) {
+            return [];
+          }
+          const role = f.detail.roles?.find((r) => r.role === "metadata");
+          return [
+            {
+              id: f.detail.id,
+              name: f.detail.name,
+              enabled: f.detail.enabled && (role ? role.on : true),
+              mediaTypes: meta.types,
+              episodeOrders: meta.episodeOrders,
+            },
+          ];
         })
         .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
     descriptors: () =>

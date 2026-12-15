@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/flows"
+	"github.com/braedonsaunders/ether/internal/jsonvalue"
 )
 
 var validVarKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
@@ -305,6 +306,11 @@ func coerceVariableValue(raw any, valueType string) (any, error) {
 			return v, nil
 		case float64:
 			return int64(v), nil
+		case json.Number:
+			if n, ok := jsonvalue.TruncInt64(v); ok {
+				return n, nil
+			}
+			return nil, fmt.Errorf("cannot parse %q as int", v)
 		case string:
 			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 			if err != nil {
@@ -322,6 +328,8 @@ func coerceVariableValue(raw any, valueType string) (any, error) {
 			return float64(v), nil
 		case int64:
 			return float64(v), nil
+		case json.Number:
+			return v.Float64()
 		case string:
 			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 			if err != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/placement"
+	"github.com/braedonsaunders/ether/internal/playbackbuffer"
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -57,9 +58,17 @@ func (r *Runtime) probeEncoder(ctx context.Context, x *execution) (string, error
 	return "status-failure", err
 }
 
+func bufferRepresentationSupported(q core.HLSRequest) bool {
+	video, audio := transcode.HLSOutputCodecs(q)
+	return playbackbuffer.SupportsMPEGTSCodecs(video, audio)
+}
+
 // encoderRecoverySupported is shared with dead-boot retirement: lack of spare
 // capacity or a temporary RPC failure must not turn a recoverable plan terminal.
 func encoderRecoverySupported(q core.HLSRequest, encoder string) bool {
+	if !bufferRepresentationSupported(q) {
+		return false
+	}
 	if q.Decision.VideoCopy {
 		return transcode.ValidCopyTimeline(q)
 	}
@@ -172,6 +181,7 @@ func (r *Runtime) finishSupersession(ctx context.Context, x *execution) error {
 	r.mu.Lock()
 	replacement := x.replacement
 	old := x.route
+	output := x.output
 	r.mu.Unlock()
 	if replacement == nil {
 		return nil
@@ -296,7 +306,9 @@ func (r *Runtime) finishSupersession(ctx context.Context, x *execution) error {
 	}
 	r.routeChanged(ctx, route.Fence.Session)
 	if snapshot.State.Generation != uint64(route.Fence.Generation) {
-		err = r.o.OutputBuffer.AdvanceGeneration(old.Fence.Session, snapshot.State, uint64(route.Fence.Generation))
+		var removed []playbackbuffer.Key
+		removed, err = r.o.OutputBuffer.AdvanceGeneration(old.Fence.Session, snapshot.State, uint64(route.Fence.Generation))
+		output.headers.remove(removed)
 	}
 	if err != nil {
 		return err
@@ -355,7 +367,7 @@ func (r *Runtime) startReplacement(ctx context.Context, x *execution) error {
 			return ErrDenied
 		}
 		next.epoch = coordinator.Epoch
-		adapter, err := remotetranscode.NewAdapter(remotetranscode.AdapterOptions{RequestHeaders: r.coordinatorHeaders(route.Fence.Session, coordinator.Epoch), Capabilities: next.recoveryCaps, Endpoint: endpoint, Client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}}, RecheckServer: check, Decide: r.o.Decide, Hardware: r.o.Hardware, Capacity: 1,
+		adapter, err := remotetranscode.NewAdapter(remotetranscode.AdapterOptions{RequestHeaders: r.coordinatorHeaders(route.Fence.Session, coordinator.Epoch), Capabilities: next.recoveryCaps, Endpoint: endpoint, Client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}}, RecheckServer: check, Decide: r.o.Decide, Hardware: r.hardware(), HardwareFunc: r.hardware, Capacity: 1,
 			Assign: func(context.Context, core.HLSRequest) (remotetranscode.Assignment, error) {
 				return remotetranscode.Assignment{Identity: remoteIdentity(route), Grant: bound.Stable, Expires: rec.Deadline.Add(-2 * r.o.ClockSkew).UTC()}, nil
 			},
@@ -380,7 +392,7 @@ func (r *Runtime) startReplacement(ctx context.Context, x *execution) error {
 		return err
 	}
 	r.mu.Lock()
-	output := r.bufferedHandle(route, next.session, &bufferedOutput{headers: make(map[int64]http.Header), supersededAt: -1})
+	output := r.bufferedHandle(route, next.session, &bufferedOutput{headers: x.output.headers, supersededAt: -1})
 	x.previous = append(x.previous, x.output)
 	x.epoch = next.epoch
 	x.route = route
@@ -545,40 +557,21 @@ func (r *Runtime) retiredWorkerBoot(ctx context.Context, f placement.Fence) erro
 	return r.o.MemberRole(ctx, nodewire.Identity{Cluster: r.o.Self.Cluster, NodeID: f.Target.NodeID, Boot: boot}, config.RoleTranscode)
 }
 func (r *Runtime) reconcileBootRetirements(ctx context.Context) error {
-	rows, err := r.o.DB.QueryContext(ctx, `SELECT record FROM placement_displaced ORDER BY session,generation LIMIT ?`, r.o.HistoryCapacity)
-	if err != nil {
-		return err
+	displacedErr := r.sweepBootRetirements(ctx, retireDisplacedBoot, &r.displacedRetirementCursor, r.reconcileDisplacedBootRetirement)
+	return errors.Join(displacedErr, r.reconcileOrdinaryBootRetirements(ctx))
+}
+
+func (r *Runtime) reconcileDisplacedBootRetirement(ctx context.Context, candidate maintenanceCandidate) error {
+	raw := candidate.displacedRecord
+	var record placement.Record
+	if len(raw) > 16384 || json.Unmarshal([]byte(raw), &record) != nil {
+		return ErrDenied
 	}
-	var records []placement.Record
-	for rows.Next() {
-		var raw string
-		var record placement.Record
-		if err = rows.Scan(&raw); err != nil {
-			break
-		}
-		if len(raw) > 16384 || json.Unmarshal([]byte(raw), &record) != nil {
-			err = ErrDenied
-			break
-		}
-		records = append(records, record)
+	if r.retiredWorkerBoot(ctx, record.Fence) == nil {
+		return r.o.Placement.RetireDisplaced(ctx, record.Fence, "clusterplayback/authenticated-new-boot")
 	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, record := range records {
-		if r.retiredWorkerBoot(ctx, record.Fence) == nil {
-			if err = r.o.Placement.RetireDisplaced(ctx, record.Fence, "clusterplayback/authenticated-new-boot"); err != nil {
-				return err
-			}
-		} else {
-			// Durable displaced fences survive loss of a coordinator's local
-			// session pointers and retirement of the current generation.
-			_ = r.attachDisplacedRetirement(ctx, record)
-		}
-	}
-	return r.reconcileOrdinaryBootRetirements(ctx)
+	// Durable displaced fences survive loss of a coordinator's local
+	// session pointers and retirement of the current generation.
+	_ = r.attachDisplacedRetirement(ctx, record)
+	return nil
 }

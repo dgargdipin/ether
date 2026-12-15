@@ -11,11 +11,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/favorites"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/overlays"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/simkl"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/trakt"
 	"github.com/braedonsaunders/ether/internal/vault"
 	"github.com/braedonsaunders/ether/internal/watchlist"
 )
@@ -258,7 +260,7 @@ func (a *App) moveTitleBindings(ctx context.Context, old, next *core.Title, rang
 		}
 	}
 
-	afterCommit, err := a.rekeyTitleBindings(ctx, tx, old, next, ranges)
+	afterCommit, err := a.rekeyTitleBindings(ctx, tx, old, next, ranges, true)
 	if err != nil {
 		return err
 	}
@@ -281,15 +283,21 @@ func (a *App) moveTitleBindings(ctx context.Context, old, next *core.Title, rang
 
 // rekeyTitleBindings is shared by explicit rematches and catalogue alias
 // reconciliation. The caller owns the transaction and post-commit callback.
-func (a *App) rekeyTitleBindings(ctx context.Context, tx *sql.Tx, old, next *core.Title, ranges []core.TitleKeyRange) (func(), error) {
+func (a *App) rekeyTitleBindings(ctx context.Context, tx *sql.Tx, old, next *core.Title, ranges []core.TitleKeyRange, explicit bool) (func(), error) {
 	changedCollections, err := collections.RekeyTitle(ctx, tx, old.Key, next.Key, ranges)
 	if err != nil {
+		return nil, err
+	}
+	if err := trakt.RekeyProgress(ctx, tx, ranges); err != nil {
 		return nil, err
 	}
 	if err := state.RekeyTitle(ctx, tx, ranges); err != nil {
 		return nil, err
 	}
-	if err := favorites.RekeyTitle(ctx, tx, ranges); err != nil {
+	if err := simkl.RekeyTitle(ctx, tx, ranges); err != nil {
+		return nil, err
+	}
+	if err := a.favorites.RekeyTitle(ctx, tx, ranges); err != nil {
 		return nil, err
 	}
 	if err := a.availability.RekeyTitle(ctx, tx, ranges, next); err != nil {
@@ -308,13 +316,22 @@ func (a *App) rekeyTitleBindings(ctx context.Context, tx *sql.Tx, old, next *cor
 	if err := watchlist.RekeyTitle(ctx, tx, old, next, ranges); err != nil {
 		return nil, err
 	}
-	if err := vault.RekeyTitle(ctx, tx, old, next); err != nil {
+	if err := vault.RekeyTitle(ctx, tx, old, next, explicit); err != nil {
 		return nil, err
 	}
 	if err := catalog.RekeyTitle(ctx, tx, ranges, next.Key); err != nil {
 		return nil, err
 	}
+	// Artwork follows the owner's match, as do the other title bindings.
+	if err := overlays.RekeyTitle(ctx, tx, ranges); err != nil {
+		return nil, err
+	}
+	invalidateEpisodeOrder, err := a.episodeorder.RekeyTitlePreferences(ctx, tx, old, next)
+	if err != nil {
+		return nil, err
+	}
 	return func() {
+		invalidateEpisodeOrder()
 		if a.catalog != nil {
 			a.catalog.TitleBindingsChanged(old.Key, next.Key)
 		}

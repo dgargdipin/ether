@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // A video copy restart must begin on the keyframe before its seek point:
@@ -26,6 +28,95 @@ var copyKeyframeWindows = []time.Duration{6 * time.Second, 20 * time.Second}
 
 const copyKeyframeProbeTimeout = 3 * time.Second
 
+func isMP4Container(container string) bool {
+	switch NormalizeContainer(strings.ToLower(strings.TrimSpace(container))) {
+	case "mp4", "mov", "m4v":
+		return true
+	}
+	return false
+}
+
+func isSelfIndexedCopyContainer(container string) bool {
+	switch NormalizeContainer(strings.ToLower(strings.TrimSpace(container))) {
+	case "mp4", "mov", "m4v", "mkv", "matroska":
+		return true
+	}
+	return false
+}
+
+// canBoundCopyOriginProbe reports whether reduced ffprobe probesize and
+// analyzeduration cannot alter format.start_time. Only a non-fragmented MP4
+// with a full moov qualifies (libavformat reads every track's start_time from
+// moov headers without scanning media packets). Fragmented MP4, Matroska, and
+// transport streams must keep default probe limits so late streams and moof
+// start_time discovery remain exact.
+func canBoundCopyOriginProbe(info core.MediaInfo) bool {
+	if !isMP4Container(info.Container) {
+		return false
+	}
+	// KeyframeIndexMP4STSS is tagged only for non-fragmented MP4 moov/stss
+	// tables (no mvex). Native MP4 probing also rejects mvex and requires a
+	// full moov before setting Has64bitOffsets and OptimizedForStreaming.
+	return info.KeyframesSource == core.KeyframeIndexMP4STSS ||
+		(info.Has64bitOffsets != nil && info.OptimizedForStreaming != nil)
+}
+
+// indexedCopyOrigin resolves the copy presentation origin and opening GOP
+// boundary directly from a complete non-fragmented MP4 stss keyframe index,
+// rebasing by format.start_time to match ffmpeg -start_at_zero. When the index
+// provenance or format start offset cannot be proved exact, it returns false so
+// callers fall back to continuousCopyOrigin.
+func indexedCopyOrigin(info core.MediaInfo, at time.Duration) (copyOpening, bool) {
+	if !isMP4Container(info.Container) || info.KeyframesSource != core.KeyframeIndexMP4STSS ||
+		len(info.Keyframes) == 0 || info.FormatStartTime == nil {
+		return copyOpening{}, false
+	}
+	startOffset := *info.FormatStartTime
+	// Match copyKeyframes, which rebases every packet PTS by format.start_time.
+	// Allow 1ms tolerance for ffprobe's 6-decimal formatting vs float64 ticks.
+	first := info.Keyframes[0].Time - startOffset
+	if first < -time.Millisecond || first > 100*time.Millisecond {
+		return copyOpening{}, false
+	}
+	var origin time.Duration
+	found := false
+	for _, k := range info.Keyframes {
+		t := k.Time - startOffset
+		if t < -time.Millisecond {
+			continue
+		}
+		if t < 0 {
+			t = 0
+		}
+		if (at == 0 && (!found || t < origin)) || (t <= at && (!found || t > origin)) {
+			origin, found = t, true
+		}
+	}
+	if !found || at-origin > 20*time.Second {
+		return copyOpening{}, false
+	}
+	var next time.Duration
+	for _, k := range info.Keyframes {
+		t := k.Time - startOffset
+		if t < -time.Millisecond {
+			continue
+		}
+		if t < 0 {
+			t = 0
+		}
+		if t > origin && (next == 0 || t < next) {
+			next = t
+		}
+	}
+	if next == 0 && info.Duration > origin && info.Duration-origin <= 20*time.Second {
+		next = info.Duration
+	}
+	if next <= origin || next-origin > 20*time.Second {
+		return copyOpening{}, false
+	}
+	return copyOpening{origin: origin, next: next}, true
+}
+
 // needsCopyKeyframe reports whether s is a video copy restart whose input
 // cannot seek to a keyframe by itself.
 func needsCopyKeyframe(s runSpec) bool {
@@ -42,10 +133,8 @@ func needsCopyKeyframe(s runSpec) bool {
 	return false
 }
 
-// copyKeyframeBefore is the title time of the last video keyframe at or
-// before s.Start, when one can be found quickly.
-func (m *Manager) copyKeyframeBefore(ctx context.Context, s runSpec) (time.Duration, bool) {
-	if !needsCopyKeyframe(s) || m.ffprobe == "" {
+func (m *Manager) copyKeyframeBeforeFor(ctx context.Context, ffprobe string, s runSpec) (time.Duration, bool) {
+	if !needsCopyKeyframe(s) || ffprobe == "" {
 		return 0, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, copyKeyframeProbeTimeout)
@@ -63,7 +152,7 @@ func (m *Manager) copyKeyframeBefore(ctx context.Context, s runSpec) (time.Durat
 			"-read_intervals", "+"+secs(from)+"%+"+secs(s.Start-from+time.Millisecond),
 			"-show_entries", "packet=pts_time,dts_time,flags:format=start_time", "-of", "csv", "-i", s.Input)
 		var out cappedProbeBuffer
-		if m.runner.Run(ctx, Command{Path: m.ffprobe, Args: args, Stdout: &out}) != nil {
+		if m.runner.Run(ctx, Command{Path: ffprobe, Args: args, Stdout: &out}) != nil {
 			return 0, false
 		}
 		if at, ok := lastKeyframeAtOrBefore(out.buf.Bytes(), s.Start); ok {
@@ -167,7 +256,14 @@ func copyKeyframePresentation(listing []byte, at time.Duration) (time.Duration, 
 
 // stopContext is a context canceled when stop closes (never, for nil).
 func stopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
+	return cancelOnStop(context.Background(), stop)
+}
+
+func cancelOnStop(parent context.Context, stop <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if stop == nil {
+		return ctx, cancel
+	}
 	go func() {
 		select {
 		case <-stop:
@@ -181,25 +277,56 @@ func stopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
 // continuousCopyOrigin measures presentation time, not decode time or the
 // requested seek. Bounded packet headers are enough; no frame decoding or
 // whole-title index is needed. A failed proof must not publish a false origin.
-func (m *Manager) continuousCopyOrigin(ctx context.Context, s runSpec) (copyOpening, error) {
+func (m *Manager) continuousCopyOrigin(ctx context.Context, s runSpec, life *encoderLifetime) (copyOpening, error) {
+	return m.continuousCopyOriginFor(ctx, m.hardware().ffprobe, s, life)
+}
+
+func (m *Manager) continuousCopyOriginFor(ctx context.Context, ffprobe string, s runSpec, life *encoderLifetime) (copyOpening, error) {
 	ctx, cancel := context.WithTimeout(ctx, copyKeyframeProbeTimeout)
 	defer cancel()
 	var sample copyOpening
 	haveMeasured := false
 	entries := "packet=pts_time,dts_time,flags:format=start_time"
-	for _, window := range copyKeyframeWindows {
+	selfIndexed := isSelfIndexedCopyContainer(s.Info.Container)
+	boundProbe := canBoundCopyOriginProbe(s.Info)
+	for i, window := range copyKeyframeWindows {
 		from := max(0, s.Start-window)
+		span := s.Start - from + window
+		if selfIndexed {
+			if i == 0 {
+				// Self-indexed containers (MP4/MOV/MKV) seek backward to the
+				// keyframe at or before the interval start. Seeking directly
+				// to s.Start avoids downloading prior GOPs and prevents a
+				// backward snap from ending the interval before the next keyframe.
+				from = s.Start
+				span = window + 500*time.Millisecond
+			} else if haveMeasured {
+				// Origin is already known; extend forward from it rather than
+				// re-reading a wide prefix before the seek target. Round past
+				// millisecond truncation so ffprobe does not snap back to the
+				// previous GOP and omit the next keyframe.
+				if sample.origin > 0 {
+					from = copyOriginSeek(sample.origin)
+				} else {
+					from = 0
+				}
+				span = window
+			}
+		}
 		args := []string{"-hide_banner", "-v", "error"}
+		if boundProbe {
+			args = append(args, "-probesize", "524288", "-analyzeduration", "500000")
+		}
 		args = append(args, inputSafetyArgs(s.Input, false)...)
 		args = append(args, httpInputArgs(s.Input, false)...)
 		args = appendInputHeaders(args, s.commandHeaders())
 		// A demuxer may seek earlier than from; allow one extra window so a
 		// later keyframe before the target is not accidentally omitted.
 		args = append(args, "-select_streams", strconv.Itoa(s.Info.Video().Index),
-			"-read_intervals", "+"+secs(from)+"%+"+secs(s.Start-from+window),
+			"-read_intervals", "+"+secs(from)+"%+"+secs(span),
 			"-show_entries", entries, "-of", "csv", "-i", s.Input)
 		var out cappedProbeBuffer
-		if err := m.runner.Run(ctx, Command{Path: m.ffprobe, Args: args, Stdout: &out}); err != nil {
+		if err := m.runEncoderPreflight(ctx, life, Command{Path: ffprobe, Args: args, Stdout: &out}); err != nil {
 			if haveMeasured {
 				return sample, nil
 			}

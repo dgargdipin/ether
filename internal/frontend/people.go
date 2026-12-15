@@ -23,6 +23,8 @@ type PeopleQuery struct {
 	Query  string
 	Limit  int
 	Scope  PeopleScope
+	// IndexedOnly refuses to scan the title catalogue when a name index is unavailable.
+	IndexedOnly bool
 	// ItemKeys scopes the catalogue search to the resolved titles of a
 	// viewer's personal shelf. A non-nil empty slice matches nothing.
 	ItemKeys []RatingKey

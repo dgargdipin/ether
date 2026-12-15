@@ -21,14 +21,19 @@ type TitleEdit struct {
 	Fields   map[string]json.RawMessage `json:"fields"`
 	Reset    []string                   `json:"reset"`
 	ResetAll bool                       `json:"resetAll"`
+	Lock     []string                   `json:"-"`
+	Unlock   []string                   `json:"-"`
 }
 
 var lockedColumns = map[string][]string{
 	"title":          {"title", "sort_title"},
 	"originalTitle":  {"original_title"},
 	"summary":        {"summary"},
+	"tagline":        {"tagline"},
+	"poster":         {"poster"},
+	"backdrop":       {"backdrop"},
 	"year":           {"year"},
-	"releaseDate":    {"released_ts"},
+	"releaseDate":    {"released_ts", "release_epoch"},
 	"runtimeMinutes": {"runtime_sec"},
 	"language":       {"language"},
 	"contentRating":  {"content_rating", "content_rating_rank", "content_rating_source", "enforcement_rating", "certifications"},
@@ -102,26 +107,30 @@ func readLockedValue(ctx context.Context, tx *sql.Tx, key core.RatingKey, field 
 	return string(raw), err
 }
 
-func applyLockedValue(ctx context.Context, tx *sql.Tx, key core.RatingKey, field, raw string) error {
+func applyLockedValue(ctx context.Context, tx *sql.Tx, key core.RatingKey, field, raw string, postgres bool) error {
 	if field == "genres" {
 		var genres []string
 		if err := json.Unmarshal([]byte(raw), &genres); err != nil {
 			return err
 		}
-		return writeFacets(ctx, tx, []core.Title{{Key: key, Genres: genres}}, map[int64]bool{})
+		return writeFacets(ctx, tx, []core.Title{{Key: key, Genres: genres}}, map[int64]bool{}, postgres)
 	}
 	cols := lockedColumns[field]
 	var values []json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &values); err != nil {
 		return err
 	}
+	// A legacy release override only stored the timestamp.
+	if field == "releaseDate" && len(values) == 1 {
+		values = append(values, json.RawMessage("0"))
+	}
 	if len(cols) == 0 || len(cols) != len(values) {
 		return fmt.Errorf("catalog: invalid stored override %q", field)
 	}
-	assign := make([]string, len(cols))
-	args := make([]any, 0, len(cols)+1)
+	assign := make([]string, 0, len(cols)+2)
+	args := make([]any, 0, len(cols)+3)
 	for i, col := range cols {
-		assign[i] = col + "=?"
+		assign = append(assign, col+"=?")
 		var value any
 		if err := json.Unmarshal(values[i], &value); err != nil {
 			return err
@@ -134,6 +143,12 @@ func applyLockedValue(ctx context.Context, tx *sql.Tx, key core.RatingKey, field
 			value = n
 		}
 		args = append(args, value)
+		if !postgres && (col == "title" || col == "original_title") {
+			if s, ok := value.(string); ok {
+				assign = append(assign, col+"_fold=?")
+				args = append(args, store.FoldColumnValue(s))
+			}
+		}
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET `+strings.Join(assign, ",")+` WHERE key=?`, append(args, key)...)
 	return err
@@ -185,9 +200,13 @@ func encodeTitleEdit(field string, raw json.RawMessage, manual bool) (string, er
 			}
 			ts = d.Unix()
 		}
-		values = []any{ts}
-	case "title", "originalTitle", "summary", "language", "contentRating", "searchTerms":
-		max := map[string]int{"title": 300, "originalTitle": 300, "summary": 16000, "language": 35, "contentRating": 64, "searchTerms": 300}
+		epoch := 0
+		if ts == 0 && s != "" {
+			epoch = 1
+		}
+		values = []any{ts, epoch}
+	case "title", "originalTitle", "summary", "tagline", "language", "contentRating", "searchTerms":
+		max := map[string]int{"title": 300, "originalTitle": 300, "summary": 16000, "tagline": 1000, "language": 35, "contentRating": 64, "searchTerms": 300}
 		if json.Unmarshal(raw, &s) != nil || len(s) > max[field] || field == "searchTerms" && !manual {
 			return "", core.ErrUnsupported
 		}
@@ -218,6 +237,16 @@ func (c *Catalog) EditTitle(ctx context.Context, key core.RatingKey, edit TitleE
 	if (key.Kind() != core.KindMovie && key.Kind() != core.KindShow && key.Kind() != core.KindEpisode) || len(edit.Fields) > len(lockedColumns)+1 || len(edit.Reset) > len(lockedColumns)+1 {
 		return core.ErrUnsupported
 	}
+	for _, fields := range [][]string{edit.Lock, edit.Unlock} {
+		if len(fields) > len(lockedColumns)+1 {
+			return core.ErrUnsupported
+		}
+		for _, field := range fields {
+			if len(lockedColumns[field]) == 0 && field != "genres" {
+				return core.ErrUnsupported
+			}
+		}
+	}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -235,6 +264,11 @@ func (c *Catalog) EditTitle(ctx context.Context, key core.RatingKey, edit TitleE
 		return err
 	}
 	coordinatesChanged := false
+	for _, field := range edit.Unlock {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_title_overrides WHERE key=? AND field=?`, key, field); err != nil {
+			return err
+		}
+	}
 	for _, lock := range locks {
 		if !edit.ResetAll && !slices.Contains(edit.Reset, lock.field) {
 			continue
@@ -252,7 +286,7 @@ func (c *Catalog) EditTitle(ctx context.Context, key core.RatingKey, edit TitleE
  WHERE key=? AND NOT EXISTS (SELECT 1 FROM catalog_manual_artwork WHERE key=? AND kind='still')`, core.ManualStill, key, key); err != nil {
 				return err
 			}
-		} else if err := applyLockedValue(ctx, tx, key, lock.field, lock.source); err != nil {
+		} else if err := applyLockedValue(ctx, tx, key, lock.field, lock.source, store.DialectOf(c.db) == store.Postgres); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_title_overrides WHERE key=? AND field=?`, key, lock.field); err != nil {
@@ -274,11 +308,22 @@ func (c *Catalog) EditTitle(ctx context.Context, key core.RatingKey, edit TitleE
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,?,?,?)
+		if !slices.Contains(edit.Unlock, field) {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,?,?,?)
 		 ON CONFLICT(key,field) DO UPDATE SET value=excluded.value`, key, field, source, value); err != nil {
+				return err
+			}
+		}
+		if err := applyLockedValue(ctx, tx, key, field, value, store.DialectOf(c.db) == store.Postgres); err != nil {
 			return err
 		}
-		if err := applyLockedValue(ctx, tx, key, field, value); err != nil {
+	}
+	for _, field := range edit.Lock {
+		value, err := readLockedValue(ctx, tx, key, field)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, key, field, value, value); err != nil {
 			return err
 		}
 	}
@@ -297,7 +342,7 @@ func (c *Catalog) EditTitle(ctx context.Context, key core.RatingKey, edit TitleE
 		return err
 	}
 	if t, err := c.storedTitle(ctx, key); err == nil {
-		c.noteSearchWrites([]core.Title{*t})
+		c.noteSearchWrites(ctx, []core.Title{*t})
 	}
 	return nil
 }
@@ -317,9 +362,23 @@ func lockTitleRow(ctx context.Context, tx *sql.Tx, key core.RatingKey, postgres 
 }
 
 func upsertProviderTitle(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts, now int64) error {
+	if o.checkIdentity && o.postgres {
+		if err := store.LockKey(ctx, store.Postgres, tx, "title-match:"+t.Key.String()); err != nil {
+			return err
+		}
+	}
 	_, manual, err := lockTitleRow(ctx, tx, t.Key, o.postgres)
 	if err != nil || manual != "" {
 		return err
+	}
+	if o.checkIdentity {
+		_, match, err := titleIdentityAt(ctx, tx, t.Key, t.Type, t.IDs)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if !match.compatible() {
+			return core.ErrMetadataIdentity
+		}
 	}
 	locks, err := readTitleLocks(ctx, tx, t.Key)
 	if err != nil {
@@ -332,13 +391,13 @@ func upsertProviderTitle(ctx context.Context, tx *sql.Tx, t core.Title, o upsert
 		if err := o.joins.flush(ctx, tx, now); err != nil {
 			return err
 		}
-		o.joins = &joinBatch{bulk: o.joins.bulk}
+		o.joins = &joinBatch{bulk: o.joins.bulk, postgres: o.postgres}
 	}
 	for _, lock := range locks {
 		if lock.field == "stillImage" {
 			continue
 		}
-		if err := applyLockedValue(ctx, tx, t.Key, lock.field, lock.source); err != nil {
+		if err := applyLockedValue(ctx, tx, t.Key, lock.field, lock.source, o.postgres); err != nil {
 			return err
 		}
 	}
@@ -361,7 +420,7 @@ func upsertProviderTitle(ctx context.Context, tx *sql.Tx, t core.Title, o upsert
 		if _, err := tx.ExecContext(ctx, `UPDATE catalog_title_overrides SET source_value=? WHERE key=? AND field=? AND source_value<>?`, source, t.Key, lock.field, source); err != nil {
 			return err
 		}
-		if err := applyLockedValue(ctx, tx, t.Key, lock.field, lock.value); err != nil {
+		if err := applyLockedValue(ctx, tx, t.Key, lock.field, lock.value, o.postgres); err != nil {
 			return err
 		}
 	}
@@ -370,7 +429,7 @@ func upsertProviderTitle(ctx context.Context, tx *sql.Tx, t core.Title, o upsert
 
 // reconcileTitleLocks carries owner edits over when providers establish that
 // two catalogue keys identify the same title. Reset targets the new source.
-func reconcileTitleLocks(ctx context.Context, tx *sql.Tx, from, to core.RatingKey, typ core.MediaType) error {
+func reconcileTitleLocks(ctx context.Context, tx *sql.Tx, from, to core.RatingKey, typ core.MediaType, postgres bool) error {
 	locks, err := readTitleLocks(ctx, tx, from)
 	if err != nil || len(locks) == 0 {
 		return err
@@ -389,7 +448,7 @@ func reconcileTitleLocks(ctx context.Context, tx *sql.Tx, from, to core.RatingKe
 			return err
 		}
 		if inserted > 0 {
-			if err := applyLockedValue(ctx, tx, to, lock.field, lock.value); err != nil {
+			if err := applyLockedValue(ctx, tx, to, lock.field, lock.value, postgres); err != nil {
 				return err
 			}
 		}

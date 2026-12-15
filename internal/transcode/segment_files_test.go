@@ -1,7 +1,6 @@
 package transcode
 
 import (
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,12 +31,12 @@ func TestMatroskaPrefetchKeepsEmptyCluster(t *testing.T) {
 	if err := os.WriteFile(alias, emptyCluster(s.segStart(621)+matroskaOrigin), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	paths, av := s.segmentFilesLocked(0, 621, http.MethodGet)
+	files, av, _, _ := s.segmentFilesLocked(0, 621)
 	if av != segmentReady {
 		t.Fatalf("availability %d", av)
 	}
-	if paths[0] != alias {
-		t.Fatalf("prefetch served %s, want empty cluster %s", paths[0], alias)
+	if files[0].path != alias {
+		t.Fatalf("prefetch served %s, want empty cluster %s", files[0].path, alias)
 	}
 }
 
@@ -62,12 +61,12 @@ func TestMatroskaResumeServesCoveringGOP(t *testing.T) {
 	if err := os.WriteFile(alias, emptyCluster(s.segStart(621)+matroskaOrigin), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	paths, av := s.segmentFilesLocked(0, 621, http.MethodGet)
+	files, av, _, _ := s.segmentFilesLocked(0, 621)
 	if av != segmentReady {
 		t.Fatalf("availability %d", av)
 	}
-	if paths[0] != gop {
-		t.Fatalf("resume served %s, want covering GOP %s", paths[0], gop)
+	if files[0].path != gop {
+		t.Fatalf("resume served %s, want covering GOP %s", files[0].path, gop)
 	}
 }
 

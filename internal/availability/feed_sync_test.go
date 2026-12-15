@@ -214,7 +214,8 @@ func TestLargeFreshBurstDoesNotDiscardOlderGap(t *testing.T) {
 		t.Fatal(err)
 	}
 	after, _ := x.s.checkpoint(t.Context(), f.sources[0])
-	if before != after {
+	if before.target != after.target || before.feedCursor != after.feedCursor ||
+		after.bridge != before.head || after.front.offset != 199 || after.head != "r1000" {
 		t.Fatalf("lost gap while fresh burst exceeded page cap: %+v -> %+v", before, after)
 	}
 	x.c.Availability.MaxPages = 5

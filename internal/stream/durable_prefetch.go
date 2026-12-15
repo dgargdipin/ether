@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"errors"
+
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -17,7 +18,7 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 	if err := e.Prefetch(ctx, id, payload, off, n); err != nil {
 		return err
 	}
-	rel, err := e.acquire(payload)
+	rel, err := e.acquire(payload, id)
 	if err != nil {
 		return err
 	}
@@ -29,9 +30,11 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 	for _, pc := range p.fetchPieces(off, n) {
 		pf := p.vols[pc.vol]
 		for _, i := range pf.slotsFor(pc.off, pc.n) {
-			if !hc.Has(id, pf.cacheSlot(i)) {
+			slot := pf.cacheSlot(i)
+			if !hc.Has(id, slot) {
 				return errors.New("stream: preload segment was not retained on disk")
 			}
+			core.ReportDurableSlot(ctx, core.DurableSlot{Index: slot})
 		}
 	}
 	return ctx.Err()

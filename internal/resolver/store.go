@@ -65,10 +65,12 @@ func (s *Service) loadPersisted(ctx context.Context) {
 	}
 	s.loadContentIdentityState(ctx)
 	s.loadRejections(ctx)
+	s.loadTitleBlocks(ctx)
 	s.loadPins(ctx)
 	s.loadSourceOverrides(ctx)
 	s.loadViewerChoices(ctx)
 	s.loadReleaseTitles(ctx)
+	s.loadSourceWait(ctx)
 	rrows, err := s.db.QueryContext(ctx, `SELECT indexer, successes, failures FROM resolver_reputation`)
 	if err == nil {
 		defer rrows.Close()
@@ -91,15 +93,20 @@ func (s *Service) persistBad(ctx context.Context, e BlockEntry) error {
 		return nil
 	}
 	if foreground, _ := ctx.Value(requestBookkeepingKey{}).(bool); foreground {
-		s.persistBookkeeping(ctx, func(ctx context.Context) {
-			if err := s.persistBad(ctx, e); err != nil {
-				s.log.Debug("resolver bad source not saved", "err", err)
-			}
-		})
+		s.persistWrite(ctx, func(ctx context.Context) error { return s.persistBad(ctx, e) })
 		return nil
 	}
-	now := s.now().Unix()
-	_, err := s.db.ExecContext(ctx,
+	err := writeBad(ctx, s.db, e, s.now().Unix())
+	if err == nil {
+		s.notify("bad:" + e.ReleaseID)
+	}
+	return err
+}
+
+func writeBad(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, e BlockEntry, now int64) error {
+	_, err := db.ExecContext(ctx,
 		`INSERT INTO resolver_bad(release_id, content_id, reason, created_at, name, indexer, rating_key, title_name, source, manual, updated_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(release_id) DO UPDATE SET
@@ -113,9 +120,6 @@ func (s *Service) persistBad(ctx context.Context, e BlockEntry) error {
 		   manual=CASE WHEN excluded.manual=1 THEN 1 ELSE resolver_bad.manual END,
 		   updated_at=excluded.updated_at`,
 		e.ReleaseID, e.ContentID, e.Reason, now, e.Name, e.Indexer, int64(e.TitleKey), e.TitleName, e.Source, store.BoolInt(e.Manual), now)
-	if err == nil {
-		s.notify("bad:" + e.ReleaseID)
-	}
 	return err
 }
 
@@ -135,18 +139,21 @@ func (s *Service) recordReputation(ctx context.Context, indexer string, success 
 	}
 	s.reps[indexer] = rep
 	s.mu.Unlock()
-	s.persistBookkeeping(ctx, func(ctx context.Context) {
+	s.persistWrite(ctx, func(ctx context.Context) error {
 		if s.db != nil {
 			col := "failures"
 			if success {
 				col = "successes"
 			}
-			if _, err := s.db.ExecContext(ctx,
+			_, err := s.db.ExecContext(ctx,
 				`INSERT INTO resolver_reputation(indexer, `+col+`) VALUES (?,1)
-			 ON CONFLICT(indexer) DO UPDATE SET `+col+`=resolver_reputation.`+col+`+1`, indexer); err == nil {
+			 ON CONFLICT(indexer) DO UPDATE SET `+col+`=resolver_reputation.`+col+`+1`, indexer)
+			if err == nil {
 				s.notify("reps")
 			}
+			return err
 		}
+		return nil
 	})
 }
 
@@ -161,6 +168,9 @@ func (s *Service) setAvailability(ctx context.Context, key int64, available bool
 	if backgroundNextEpisode(ctx) {
 		return // a preparation sample carries no foreground availability verdict
 	}
+	if route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting); !available && route != nil && !route.only && !route.fallback {
+		return
+	}
 	now := s.now()
 	policy := s.availabilityProfileKey(ctx, core.RatingKey(key))
 	exp := now.Add(ttl)
@@ -173,7 +183,7 @@ func (s *Service) setAvailability(ctx context.Context, key int64, available bool
 	}
 	s.trackAvailabilityLocked(key, exp)
 	s.mu.Unlock()
-	s.persistBookkeeping(ctx, func(ctx context.Context) {
+	s.persistWrite(ctx, func(ctx context.Context) error {
 		if s.db != nil {
 			// The write may run after a newer verdict or a forget. Persist only
 			// the verdict memory still holds, under the lock forget also takes.
@@ -183,19 +193,22 @@ func (s *Service) setAvailability(ctx context.Context, key int64, available bool
 			current, ok := s.avail[key]
 			s.mu.RUnlock()
 			if !ok || !current.checked.Equal(now) || current.available != available {
-				return
+				return nil
 			}
 			v := 0
 			if available {
 				v = 1
 			}
-			if _, err := s.db.ExecContext(ctx,
+			_, err := s.db.ExecContext(ctx,
 				`INSERT INTO resolver_availability(rating_key, available, checked_at, expires_at, profile_key) VALUES (?,?,?,?,?)
 			 ON CONFLICT(rating_key) DO UPDATE SET available=excluded.available, checked_at=excluded.checked_at, expires_at=excluded.expires_at, profile_key=excluded.profile_key`,
-				key, v, now.Unix(), exp.Unix(), policy); err == nil {
+				key, v, now.Unix(), exp.Unix(), policy)
+			if err == nil {
 				s.notify("avail:" + strconv.FormatInt(key, 10))
 			}
+			return err
 		}
+		return nil
 	})
 }
 

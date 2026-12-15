@@ -143,3 +143,10 @@ host load and use low CPU/IO priority. A 1,000,000-call sanity bound applies;
 viewer browse/search/resolve/playback calls retain tight time and compute budgets.
 Remote Python processes manage their own CPU/memory. See the TypeScript SDK
 README for route classification, policy APIs and complete job behavior.
+
+## Usenet category searches
+
+For a category search that supplies an NZB, use `ether.nzbXml` for inline XML,
+`ether.nzbRef` for a permanent vault reference, or `ether.nzb` for an ID your
+`source_nzb({"id": ...}, ctx)` handler serves as XML text. The result can also
+carry `ether.password` for its archive. See [the category search example](../../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).

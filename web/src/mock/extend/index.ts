@@ -62,5 +62,10 @@ export function createExtendMock() {
       stream.handle(method, seg, q, body)
     );
   };
-  return { handle, pluginEnabled: plugins.pluginEnabled, sourcePlugins: plugins.sourcePlugins };
+  return {
+    handle,
+    pluginEnabled: plugins.pluginEnabled,
+    sourcePlugins: plugins.sourcePlugins,
+    metadataSourcePlugins: plugins.metadataSourcePlugins,
+  };
 }

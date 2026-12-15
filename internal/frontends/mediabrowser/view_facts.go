@@ -76,6 +76,9 @@ func (i *instance) cachedLibraryCount(ctx context.Context, viewer *frontend.View
 			return fact.count, true
 		}
 	}
+	// A cold count uses the same published catalogue snapshot as list pages.
+	// Resolving a folder must not refresh its catalogue source inline.
+	ctx = frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(ctx))
 	count, err := countFn(ctx, viewer, viewID)
 	if err != nil {
 		return 0, false

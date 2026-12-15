@@ -14,6 +14,7 @@ import (
 //
 //	layout          reload the home layout
 //	owner_rows      clear cached owner collection rows
+//	owner_rows:<id> clear cached owner collection rows for one viewer
 //	overrides:<id>  rebuild that viewer's model if this node holds one
 
 // SetBus connects the cluster bus (nil disconnects). A standalone server
@@ -44,7 +45,11 @@ func (e *Engine) applyRemote(ctx context.Context, hints []string, all bool) {
 		case "layout":
 			layout = true
 		case "owner_rows":
-			ownerRows = true
+			if arg == "" {
+				ownerRows = true
+			} else if id, err := strconv.ParseInt(arg, 10, 64); err == nil && id > 0 {
+				e.clearViewerOwnerRows(id)
+			}
 		case "overrides":
 			if id, err := strconv.ParseInt(arg, 10, 64); err == nil {
 				rebuild = append(rebuild, id)
@@ -55,14 +60,7 @@ func (e *Engine) applyRemote(ctx context.Context, hints []string, all bool) {
 		e.clearOwnerRows()
 	}
 	if layout {
-		if pages, err := e.store.loadPages(ctx); err == nil {
-			e.mu.Lock()
-			e.pages = pages
-			e.layoutVer++
-			e.mu.Unlock()
-		} else {
-			e.log.Warn("personalize: reload recommendations pages", "err", err)
-		}
+		e.reloadPages(ctx)
 	}
 	e.mu.Lock()
 	if all {
@@ -89,4 +87,18 @@ func (e *Engine) applyRemote(ctx context.Context, hints []string, all bool) {
 func (e *Engine) FavoritesChanged(userID int64) {
 	e.scheduleRebuild(userID)
 	go e.notify("overrides:" + strconv.FormatInt(userID, 10))
+}
+
+func (e *Engine) reloadPages(ctx context.Context) {
+	e.saveMu.Lock()
+	defer e.saveMu.Unlock()
+	pages, err := e.store.loadPages(ctx)
+	if err != nil {
+		e.log.Warn("personalize: reload recommendations pages", "err", err)
+		return
+	}
+	e.mu.Lock()
+	e.pages = pages
+	e.layoutVer++
+	e.mu.Unlock()
 }

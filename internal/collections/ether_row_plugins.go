@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/extend"
@@ -40,6 +41,9 @@ func etherRowPlugin(src core.CollectionSource) (id string, fromPlugin bool) {
 }
 
 func (s *Service) etherStudioView(row *specRow, plugins map[string]EtherRowPlugin) (core.CollectionSpec, bool) {
+	if row.seasonal() {
+		return core.CollectionSpec{}, false
+	}
 	v := row.view()
 	src, dynamic := etherSource(v)
 	if !dynamic {
@@ -48,6 +52,8 @@ func (s *Service) etherStudioView(row *specRow, plugins map[string]EtherRowPlugi
 	v.Updates = "live"
 	if k, ok := s.kindRegistry().Lookup(src.Kind); ok {
 		if kind, ok := k.(etherRowKind); ok {
+			v.Sources = slices.Clone(v.Sources)
+			v.Sources[0].Params = kind.info.WithRequiredParamDefaults(src.Params)
 			if kind.info.Personal {
 				v.Updates = "viewer"
 			}

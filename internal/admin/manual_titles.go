@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/auditlog"
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -27,11 +28,11 @@ type manualArtwork interface {
 }
 
 func (h *Handler) manualTitleRoutes(api func(string, http.HandlerFunc)) {
-	api("POST /api/metadata/manual-titles", h.handleOwnerTitles)
-	api("POST /api/metadata/manual-titles/link-preview", h.handleManualTitleLink)
+	api("POST /api/metadata/manual-titles", withAuditOperation(auditlog.ConsoleMutation, h.handleOwnerTitles))
+	api("POST /api/metadata/manual-titles/link-preview", withAuditOperation(auditlog.ConsolePreview, h.handleManualTitleLink))
 	api("GET /api/metadata/manual-titles", h.handleOwnerTitles)
 	api("GET /api/metadata/manual-nfo", h.handleManualNFO)
-	api("POST /api/metadata/manual-episodes/preview", h.handleManualEpisodePreview)
+	api("POST /api/metadata/manual-episodes/preview", withAuditOperation(auditlog.ConsolePreview, h.handleManualEpisodePreview))
 	// Paging advances the directory handle stored for the cursor.
 	api("POST /api/metadata/manual-files", h.handleManualFiles)
 	api("GET /api/metadata/manual-files/matches", h.handleManualFileMatch)

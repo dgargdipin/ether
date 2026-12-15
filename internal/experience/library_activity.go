@@ -9,7 +9,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/state"
 )
 
 const activityScanLimit = 10000
@@ -29,6 +28,22 @@ func (s *Service) activityLibrary(v *core.User, viewID string) (*Library, error)
 		}
 	}
 	return nil, core.ErrNotFound
+}
+
+func (s *Service) activityRowEnabled(ctx context.Context, v *core.User, dev core.Device, libraryID int, rowID string) bool {
+	layout, ok := s.RecommenderSource().(interface {
+		PageRowEnabled(context.Context, *core.User, core.HubContext, string) bool
+	})
+	if !ok {
+		return true
+	}
+	now := time.Now()
+	if s.d.Now != nil {
+		now = s.d.Now()
+	}
+	hc := core.NewHubContext(now, dev.Product, dev.Platform, dev.DeviceName)
+	hc.SectionID, hc.ClientID = libraryID, dev.ID
+	return layout.PageRowEnabled(ctx, v, hc, rowID)
 }
 
 func activityLimit(limit int) int {
@@ -84,7 +99,7 @@ func isUnscopedBuiltinLibrary(lib core.Library, f core.Filter) bool {
 		!filterHasLibraryScope(f)
 }
 
-func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, _ core.Device, viewID string, limit int, group bool) ([]frontend.LatestItem, error) {
+func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID string, limit int, group bool) ([]frontend.LatestItem, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	v, err := s.viewer(ctx, viewer)
 	if err != nil {
@@ -97,7 +112,10 @@ func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, _ core.D
 			if err != nil {
 				return nil, err
 			}
-			items, err := s.latestFromLibrary(ctx, v, lib, mt, limit, group)
+			if !s.activityRowEnabled(ctx, v, dev, int(lib.ID), "library.recent."+viewID) {
+				return nil, nil
+			}
+			items, err := s.latestFromLibrary(ctx, v, lib, mt, limit, group, true)
 			if err != nil {
 				return nil, err
 			}
@@ -113,7 +131,7 @@ func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, _ core.D
 			if !ok || !v.AllowsLibrary(lib.ID) {
 				continue
 			}
-			found, err := s.latestFromLibrary(ctx, v, lib, mt, limit, group)
+			found, err := s.latestFromLibrary(ctx, v, lib, mt, limit, group, false)
 			if errors.Is(err, core.ErrNotFound) {
 				continue
 			}
@@ -127,6 +145,9 @@ func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, _ core.D
 	lib, err := s.activityLibrary(v, viewID)
 	if err != nil {
 		return nil, err
+	}
+	if lib != nil && !s.activityRowEnabled(ctx, v, dev, lib.ID, "library.recent."+viewID) {
+		return nil, nil
 	}
 	if s.d.Browse == nil || s.d.AddedTimes == nil {
 		return nil, core.ErrNotAvailable
@@ -167,6 +188,13 @@ func latestCatalogueType(q frontend.ItemQuery, mt core.MediaType, group bool) (a
 	if len(q.Types) == 0 && len(q.UnservedTypes) == 0 {
 		return true, group
 	}
+	if mt == "" {
+		movies := containsMediaType(q.Types, core.TypeMovie)
+		series := containsMediaType(q.Types, core.TypeShow)
+		episodes := containsMediaType(q.Types, core.TypeEpisode)
+		personal := wantsPersonalUnservedType(q.UnservedTypes)
+		return movies || series || episodes || personal, group && !episodes || (series && !episodes)
+	}
 	if mt == core.TypeShow {
 		series := containsMediaType(q.Types, core.TypeShow)
 		episodes := containsMediaType(q.Types, core.TypeEpisode)
@@ -175,24 +203,34 @@ func latestCatalogueType(q frontend.ItemQuery, mt core.MediaType, group bool) (a
 	return containsMediaType(q.Types, mt), group
 }
 
-func (s *Service) latestFromLibrary(ctx context.Context, v *core.User, lib core.Library, mt core.MediaType, limit int, group bool) ([]frontend.LatestItem, error) {
+func (s *Service) latestFromLibrary(ctx context.Context, v *core.User, lib core.Library, mt core.MediaType, limit int, group, scopedToLibrary bool) ([]frontend.LatestItem, error) {
 	if lib.Source == core.LibraryPlugin {
 		return s.latestFromPluginLibrary(ctx, v, lib, limit)
 	}
-	accept, group := latestCatalogueType(frontend.LatestTypes(ctx), mt, group)
+	qTypes := frontend.LatestTypes(ctx)
+	accept, group := latestCatalogueType(qTypes, mt, group)
 	if !accept {
 		return nil, nil
 	}
 	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
 		return nil, nil
 	}
-	if mt != core.TypeMovie && mt != core.TypeShow {
+	if mt != core.TypeMovie && mt != core.TypeShow && mt != "" {
 		return nil, nil
 	}
 	if s.d.Browse == nil {
 		return nil, core.ErrNotAvailable
 	}
-	baseFilter := s.libraryBrowseFilter(ctx, v, lib, core.Filter{KnownAddedDate: true})
+	baseFilter := s.libraryBrowseFilter(ctx, v, lib, core.Filter{
+		KnownAddedDate:  true,
+		SaferPlexRating: lib.Source == core.LibraryLocalFolders && core.PlexSaferRating(ctx),
+	})
+	if lib.ArrBacked() || lib.Source == core.LibraryLocalFolders {
+		ctx = core.WithLibraryVisibilityScope(ctx, baseFilter)
+	}
+	if mt == "" {
+		return s.latestFromMixedLibrary(ctx, v, lib, baseFilter, qTypes, limit, group, scopedToLibrary)
+	}
 	library := &Library{ID: int(lib.ID), Name: lib.Name, Type: mt, Virtual: true}
 	unscoped := isUnscopedBuiltinLibrary(lib, baseFilter)
 	baseFilter.Type = mt
@@ -226,6 +264,95 @@ func (s *Service) latestFromLibrary(ctx context.Context, v *core.User, lib core.
 		return s.latestItemsWithAdded(ctx, page.Items)
 	}
 	return s.latestFromBrowseScan(ctx, v, baseFilter, limit, true, false)
+}
+
+func (s *Service) latestFromMixedLibrary(ctx context.Context, v *core.User, lib core.Library, baseFilter core.Filter, qTypes frontend.ItemQuery, limit int, group, scopedToLibrary bool) ([]frontend.LatestItem, error) {
+	unrestricted := len(qTypes.Types) == 0 && len(qTypes.UnservedTypes) == 0
+	wantMovies := unrestricted || containsMediaType(qTypes.Types, core.TypeMovie)
+	wantShows := (unrestricted && group) || containsMediaType(qTypes.Types, core.TypeShow)
+	wantEpisodes := (unrestricted && !group) || containsMediaType(qTypes.Types, core.TypeEpisode)
+	wantPersonal := scopedToLibrary && lib.Source == core.LibraryLocalFolders && s.d.LocalPersonal != nil &&
+		(unrestricted || wantsPersonalUnservedType(qTypes.UnservedTypes) || (!qTypes.MediaBrowserTypes && containsMediaType(qTypes.Types, core.TypeMovie)))
+
+	var out []frontend.LatestItem
+	loadTyped := func(typ core.MediaType) error {
+		f := baseFilter
+		f.Type = typ
+		library := &Library{ID: int(lib.ID), Name: lib.Name, Type: typ, Virtual: true}
+		req := frontend.ItemQuery{
+			Filter:  f,
+			Sort:    core.SortAdded,
+			Desc:    true,
+			Limit:   limit,
+			NoTotal: true,
+		}
+		if playedOnly, filterPlayed := frontend.LatestPlayedFilter(ctx); filterPlayed {
+			req.Watched = &playedOnly
+		}
+		if page, ok, err := s.indexedLibraryPage(ctx, v, library, req); err != nil {
+			return err
+		} else if ok {
+			items, err := s.latestItemsWithAdded(ctx, page.Items)
+			if err != nil {
+				return err
+			}
+			out = append(out, items...)
+			return nil
+		}
+		items, err := s.latestFromBrowseScan(ctx, v, f, limit, true, false)
+		if err != nil {
+			return err
+		}
+		out = append(out, items...)
+		return nil
+	}
+	if wantMovies {
+		if err := loadTyped(core.TypeMovie); err != nil {
+			return nil, err
+		}
+	}
+	if wantShows {
+		if err := loadTyped(core.TypeShow); err != nil {
+			return nil, err
+		}
+	}
+	if wantEpisodes {
+		eps, err := s.latestScopedEpisodes(ctx, v, baseFilter, limit)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, eps...)
+	}
+	if wantPersonal {
+		pers, err := s.d.LocalPersonal.Recent(ctx, v, lib, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(pers) > 0 {
+			playedOnly, filterPlayed := frontend.LatestPlayedFilter(ctx)
+			var watched map[core.RatingKey]bool
+			if filterPlayed {
+				pTitles := make([]core.Title, len(pers))
+				for i := range pers {
+					pTitles[i] = pers[i].Title
+				}
+				watched, err = s.titlesWatched(ctx, v, pTitles)
+				if err != nil {
+					return nil, err
+				}
+			}
+			for _, item := range pers {
+				if !TitleAllowed(s.d.Visibility.Policy, v, &item.Title) {
+					continue
+				}
+				if filterPlayed && watched[item.Title.Key] != playedOnly {
+					continue
+				}
+				out = append(out, item)
+			}
+		}
+	}
+	return sortLatestItems(dedupeLatestItems(out), limit), nil
 }
 
 func (s *Service) latestScopedEpisodes(ctx context.Context, v *core.User, baseFilter core.Filter, limit int) ([]frontend.LatestItem, error) {
@@ -329,6 +456,7 @@ func (s *Service) latestItemsWithAdded(ctx context.Context, items []core.Title) 
 func (s *Service) latestFromBrowseScan(ctx context.Context, v *core.User, filter core.Filter, limit int, skipSectionCheck, useAiredEpisodes bool) ([]frontend.LatestItem, error) {
 	vis := s.d.Visibility
 	if skipSectionCheck {
+		ctx = core.WithLibraryVisibilityScope(ctx, filter)
 		vis = withoutSectionCheck(vis)
 	}
 	playedOnly, filterPlayed := frontend.LatestPlayedFilter(ctx)
@@ -374,28 +502,53 @@ func (s *Service) latestFromBrowseScan(ctx context.Context, v *core.User, filter
 				return nil, err
 			}
 		}
-		for i := range page.Items {
-			at := page.Items[i].AddedAt
+		candidates := page.Items
+		if skipSectionCheck {
+			// The browse query already applied this library's membership.
+			// Batch the remaining availability and inherited policy checks.
+			if s.d.ParentTitles != nil {
+				keys := make([]core.RatingKey, 0, len(candidates))
+				for _, title := range candidates {
+					if title.ShowKey != 0 {
+						keys = append(keys, title.ShowKey)
+					}
+				}
+				if len(keys) > 0 {
+					parents, err := s.d.ParentTitles(ctx, keys)
+					if err != nil {
+						return nil, err
+					}
+					vis.GetTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+						if title, ok := parents[key]; ok && title.Key == key {
+							return &title, nil
+						}
+						return nil, core.ErrNotFound
+					}
+				}
+			}
+			candidates = vis.Available(ctx, v, candidates)
+		} else {
+			candidates, err = s.allowTitles(ctx, v, candidates)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for i := range candidates {
+			at := candidates[i].AddedAt
 			if at.IsZero() {
-				at = times[page.Items[i].Key]
+				at = times[candidates[i].Key]
 			}
 			if at.IsZero() {
 				continue
 			}
-			var allowed bool
-			if skipSectionCheck {
-				allowed = vis.Visible(ctx, v, &page.Items[i])
-			} else {
-				allowed = s.visible(ctx, v, &page.Items[i])
-			}
-			if !allowed {
+			if skipSectionCheck && !vis.Playable(ctx, v, &candidates[i]) {
 				continue
 			}
-			if filterPlayed && watched[page.Items[i].Key] != playedOnly {
+			if filterPlayed && watched[candidates[i].Key] != playedOnly {
 				continue
 			}
 			value := at
-			result = append(result, frontend.LatestItem{Title: page.Items[i], AddedAt: &value})
+			result = append(result, frontend.LatestItem{Title: candidates[i], AddedAt: &value})
 			if len(result) == limit {
 				break
 			}
@@ -549,16 +702,38 @@ func (s *Service) latestFromRecent(ctx context.Context, v *core.User, library Li
 }
 
 // Resume reads only in-progress state, without next-up or Home Designer data.
-func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, _ core.Device, viewID string, types []core.MediaType, offset, limit int, requireExact bool) (frontend.ActivityPage, error) {
+func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID string, types []core.MediaType, offset, limit int, requireExact bool) (frontend.ActivityPage, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	var page frontend.ActivityPage
 	v, err := s.viewer(ctx, viewer)
 	if err != nil {
 		return page, err
 	}
-	lib, err := s.activityLibrary(v, viewID)
-	if err != nil {
-		return page, err
+	var lib *Library
+	if s.d.PluginLibraries != nil && viewID != "" {
+		storedLib, mt, lerr := s.resolveActivityLibrary(ctx, v, viewID)
+		if lerr != nil {
+			return page, lerr
+		}
+		if storedLib.Source == core.LibraryPlugin {
+			return frontend.ActivityPage{TotalExact: true}, nil
+		}
+		lib = &Library{ID: int(storedLib.ID), Name: storedLib.Name, Type: mt, Virtual: true}
+		if storedLib.ArrBacked() || storedLib.Source == core.LibraryLocalFolders {
+			ctx = core.WithLibraryVisibilityScope(ctx, s.libraryBrowseFilter(ctx, v, storedLib, core.Filter{}))
+		}
+	} else {
+		lib, err = s.activityLibrary(v, viewID)
+		if err != nil {
+			return page, err
+		}
+	}
+	libraryID := 0
+	if lib != nil {
+		libraryID = lib.ID
+	}
+	if !s.activityRowEnabled(ctx, v, dev, libraryID, "home.continue") {
+		return frontend.ActivityPage{TotalExact: true}, nil
 	}
 	if s.d.State == nil || s.d.CachedGet == nil {
 		return page, core.ErrNotAvailable
@@ -602,11 +777,12 @@ func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, _ core.Device
 				libMembers, libScoped = m, true
 			}
 		}
+		var batch []core.Title
 		for _, status := range states[processed:] {
 			if err = ctx.Err(); err != nil {
 				return page, err
 			}
-			if state.ContinueFinished(status) || (libScoped && !libMembers[status.Key]) {
+			if s.IsLocalPersonalKey(status.Key) || !resumeEligible(status) || (libScoped && !libMembers[status.Key]) {
 				continue
 			}
 			title, err := visibility.GetTitle(ctx, status.Key)
@@ -616,12 +792,17 @@ func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, _ core.Device
 			if err != nil {
 				return page, err
 			}
-			if title == nil || title.Key != status.Key || visibility.SectionFor == nil {
+			if title == nil || title.Key != status.Key || visibility.SectionFor == nil || !regularContinueTitle(*title) {
 				continue
 			}
-			section, ok := visibility.SectionFor(title.Type)
-			if !ok || !SectionAllowed(v, section) || (lib != nil && section != lib.ID) || !visibility.Visible(ctx, v, title) {
+			if !s.sectionOrFilterAllowed(ctx, v, title, visibility.SectionFor) || !withoutSectionCheck(visibility).Visible(ctx, v, title) {
 				continue
+			}
+			if lib != nil && !libScoped {
+				section, ok := visibility.SectionFor(title.Type)
+				if !ok || section != lib.ID {
+					continue
+				}
 			}
 			if len(types) > 0 {
 				matches := false
@@ -635,13 +816,24 @@ func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, _ core.Device
 					continue
 				}
 			}
-			if show := title.EpisodeShowKey(); show != 0 {
-				if seenShows[show] {
-					continue
-				}
-				seenShows[show] = true
+			batch = append(batch, *title)
+		}
+		if lib == nil && len(batch) > 0 {
+			var ok bool
+			batch, ok = (Continue{State: s.d.State}).filterHidden(ctx, v, batch)
+			if !ok {
+				return page, core.ErrNotAvailable
 			}
-			items = append(items, *title)
+			if s.d.Discovery != nil && s.d.Discovery.Personal != nil {
+				batch = s.d.Discovery.Personal.FilterContinue(ctx, v, batch)
+			}
+		}
+		for _, title := range batch {
+			candidate := continueCandidate(title, true)
+			if !takeContinueCandidate(seenShows, candidate) {
+				continue
+			}
+			items = append(items, candidate.Title)
 			if !requireExact && len(items) == target {
 				page.Items, page.Total, page.More = items[offset:offset+limit], len(items), true
 				return page, nil
@@ -709,19 +901,95 @@ func (s *Service) prefetchActivity(ctx context.Context, states []core.WatchStatu
 	return titles
 }
 
-// NextUp is a watch-state read, independent of discovery home rows.
-func (s *Service) NextUp(ctx context.Context, viewer *core.Viewer, _ core.Device, limit int) ([]core.Title, error) {
+// NextUp reads continuation episodes after checking Home or library visibility.
+func (s *Service) NextUp(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID string, limit int) ([]core.Title, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	v, err := s.viewer(ctx, viewer)
 	if err != nil {
 		return nil, err
 	}
-	if s.d.NextUp == nil {
+	libraryID := 0
+	var subset, childMembership bool
+	if viewID != "" {
+		if s.d.PluginLibraries != nil {
+			lib, typ, err := s.resolveActivityLibrary(ctx, v, viewID)
+			if err != nil {
+				return nil, err
+			}
+			if (typ != core.TypeShow && typ != "") || lib.Source == core.LibraryPlugin {
+				return nil, nil
+			}
+			libraryID = int(lib.ID)
+			subset = libraryIsRuleSubset(lib)
+			childMembership = lib.ArrBacked() || lib.Source == core.LibraryLocalFolders
+		} else {
+			lib, err := s.activityLibrary(v, viewID)
+			if err != nil {
+				return nil, err
+			}
+			if lib.Type != core.TypeShow && lib.Type != "" {
+				return nil, nil
+			}
+			libraryID = lib.ID
+		}
+	}
+	if !s.activityRowEnabled(ctx, v, dev, libraryID, "home.ondeck") {
+		return nil, nil
+	}
+	if s.d.ContinueCandidates == nil {
 		return nil, core.ErrNotAvailable
 	}
-	titles, err := s.d.NextUp(ctx, v, activityLimit(limit))
+	candidates, err := s.d.ContinueCandidates(ctx, v)
 	if err != nil {
 		return nil, err
+	}
+	includeResume := frontend.NextUpResumable(ctx)
+	// Membership uses the displayed series identity, matching library
+	// browsing for allocated episode keys as well as packed keys.
+	membershipKey := func(candidate ContinueCandidate) core.RatingKey {
+		if candidate.Show != 0 && !childMembership {
+			return candidate.Show
+		}
+		return candidate.Title.Key
+	}
+	var keys []core.RatingKey
+	if libraryID > 0 && s.d.LibraryMembers != nil {
+		for _, candidate := range candidates {
+			if includeResume || !candidate.Resume {
+				keys = append(keys, membershipKey(candidate))
+			}
+		}
+	}
+	var members map[core.RatingKey]bool
+	var scoped bool
+	if len(keys) > 0 {
+		members, _, scoped, err = s.d.LibraryMembers(ctx, core.LibraryID(libraryID), keys)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if subset && !scoped {
+		return nil, nil
+	}
+	var titles []core.Title
+	for _, candidate := range candidates {
+		if candidate.Resume && !includeResume {
+			continue
+		}
+		title := candidate.Title
+		if libraryID > 0 {
+			if s.IsLocalPersonalKey(title.Key) {
+				if !scoped || title.LibraryID != core.LibraryID(libraryID) {
+					continue
+				}
+			} else if (scoped && !members[membershipKey(candidate)]) || (!scoped && title.Key.IsPluginKey()) {
+				continue
+			}
+		}
+		titles = append(titles, title)
+	}
+	if limit > 0 {
+		titles = titles[:min(len(titles), activityLimit(limit))]
 	}
 	// The trusted activity source returns viewer-authorized episodes. Keep
 	// that request's verdict for the immediately following user-data batch.

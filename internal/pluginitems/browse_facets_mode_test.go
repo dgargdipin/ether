@@ -11,7 +11,7 @@ import (
 
 func TestBrowseFacetAllAndNoneModes(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	if _, err := s.UpsertKind(ctx, "community.books", 10, sampleBookDecl(), false); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestBrowseFacetAllAndNoneModes(t *testing.T) {
 
 func TestBrowseFacetAnyGroupsIntersection(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	if _, err := s.UpsertKind(ctx, "community.books", 10, sampleBookDecl(), false); err != nil {
 		t.Fatal(err)
 	}

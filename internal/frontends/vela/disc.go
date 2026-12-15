@@ -98,6 +98,21 @@ func (i *instance) newDiscSession(w http.ResponseWriter, r *http.Request) {
 	}
 	req.FormatHint = i.discSessionFormatHint(r.Context(), v, dev, item, req.VersionID, declared.Client)
 	s, err := i.discs.Create(r.Context(), owner, req, func(ctx, lifetime context.Context) (frontend.DiscBinding, error) {
+		if !slices.Contains(i.discs.Feature().Formats, frontend.DiscBDJ) {
+			if cache, ok := i.discSources.(interface {
+				CachedDiscStart(int64, frontend.RatingKey, string, string) (string, frontend.DiscFormat)
+			}); ok {
+				release := i.discVersionTarget(ctx, v, dev, item, req.VersionID, declared.Client)
+				if release != "" {
+					if _, engine := cache.CachedDiscStart(v.ID, item, release, req.Start); engine == frontend.DiscBDJ {
+						if err := i.authorizeDisc(ctx, v, dev, item, declared.Client); err != nil {
+							return frontend.DiscBinding{}, err
+						}
+						return frontend.DiscBinding{}, frontend.ErrDiscNeedsBDJ
+					}
+				}
+			}
+		}
 		intent := frontend.PlayIntent{ExactVersion: req.VersionID != "", DeclaredCaps: true,
 			Options: frontend.DecideOptions{
 				MaxWidth:         max(c.MaxWidth, 0),
@@ -109,10 +124,12 @@ func (i *instance) newDiscSession(w http.ResponseWriter, r *http.Request) {
 				AudioStream:      -1,
 				SubtitleStream:   -1,
 			}}
-		opened, err := i.discSources.OpenDisc(ctx, lifetime, frontend.PlanRequest{
-			Protocol: "vela", Viewer: v, Device: dev, Item: item, Version: req.VersionID, Caps: declared.Client,
-			Intent: intent,
-		}, req.Start)
+		opened, err := waitForDiscSource(ctx, func() (frontend.DiscSource, error) {
+			return i.discSources.OpenDisc(ctx, lifetime, frontend.PlanRequest{
+				Protocol: "vela", Viewer: v, Device: dev, Item: item, Version: req.VersionID, Caps: declared.Client,
+				Intent: intent,
+			}, req.Start)
+		})
 		if err != nil {
 			return opened.Binding, err
 		}
@@ -137,7 +154,9 @@ func (i *instance) newDiscSession(w http.ResponseWriter, r *http.Request) {
 			}
 			if retry := source.Retry; retry != nil {
 				source.Binding.Retry = func(retryCtx, retryLifetime context.Context) (frontend.DiscBinding, error) {
-					next, retryErr := retry(retryCtx, retryLifetime)
+					next, retryErr := waitForDiscSource(retryCtx, func() (frontend.DiscSource, error) {
+						return retry(retryCtx, retryLifetime)
+					})
 					if retryErr != nil {
 						return next.Binding, retryErr
 					}
@@ -153,54 +172,93 @@ func (i *instance) newDiscSession(w http.ResponseWriter, r *http.Request) {
 		i.discProblem(w, r, v, err)
 		return
 	}
+	i.watchDiscProfile(owner, dev, s.ID)
+	i.projectDiscPreparationError(r, v, &s)
 	send(w, http.StatusOK, s)
+}
+
+// Keep the preparing scene and admission while the provider prepares a copy.
+func waitForDiscSource(ctx context.Context, open func() (frontend.DiscSource, error)) (frontend.DiscSource, error) {
+	const maxWait = 20 * time.Minute
+	deadline := time.NewTimer(maxWait)
+	defer deadline.Stop()
+	var pending error
+	for {
+		source, err := open()
+		_, _, seconds := frontend.PlaybackPending(err)
+		if seconds == 0 && pending != nil && (errors.Is(err, frontend.ErrVersionUnavailable) || errors.Is(err, frontend.ErrSourceUnavailable)) {
+			// A rediscovery miss says nothing about the download already queued.
+			err = pending
+			_, _, seconds = frontend.PlaybackPending(err)
+		}
+		if seconds == 0 {
+			return source, err
+		}
+		pending = err
+		if source.Close != nil {
+			source.Close()
+		}
+		delay := time.NewTimer(time.Duration(min(seconds, 30)) * time.Second)
+		select {
+		case <-ctx.Done():
+			delay.Stop()
+			return frontend.DiscSource{}, ctx.Err()
+		case <-deadline.C:
+			delay.Stop()
+			return frontend.DiscSource{}, err
+		case <-delay.C:
+		}
+	}
+}
+
+func (i *instance) discVersionTarget(ctx context.Context, viewer *frontend.Viewer, dev frontend.Device, item frontend.RatingKey, version string, caps frontend.ClientCaps) string {
+	if viewer == nil || version == "" || i.host.VersionHandles == nil {
+		return ""
+	}
+	scope := frontend.VersionScope{Viewer: viewer, Device: dev, Protocol: "vela", Caps: caps}
+	lookup := i.host.VersionHandles.Resolve
+	if stored, ok := i.host.VersionHandles.(frontend.StoredVersionLookup); ok {
+		lookup = stored.LookupStoredVersion
+	}
+	target, err := lookup(ctx, scope, version)
+	if err != nil || target.Item != item {
+		return ""
+	}
+	return target.Release
 }
 
 func (i *instance) discSessionFormatHint(ctx context.Context, viewer *frontend.Viewer, dev frontend.Device, item frontend.RatingKey, version string, caps frontend.ClientCaps) frontend.DiscFormat {
 	cache, ok := i.discSources.(interface {
 		CachedDisc(int64, frontend.RatingKey) (string, frontend.DiscFormat)
 	})
-	if viewer != nil && version != "" && i.host.VersionHandles != nil {
-		scope := frontend.VersionScope{Viewer: viewer, Device: dev, Protocol: "vela", Caps: caps}
-		var target frontend.VersionTarget
-		var err error
-		if lookup, stored := i.host.VersionHandles.(frontend.StoredVersionLookup); stored {
-			target, err = lookup.LookupStoredVersion(ctx, scope, version)
-		} else {
-			target, err = i.host.VersionHandles.Resolve(ctx, scope, version)
-		}
-		if err == nil && target.Item == item && target.Release != "" {
-			if releaseCache, cached := i.discSources.(interface {
-				CachedDiscRelease(int64, frontend.RatingKey, string) (string, frontend.DiscFormat)
-			}); cached {
-				if format, engine := releaseCache.CachedDiscRelease(viewer.ID, item, target.Release); format != "" {
-					return discEngineFormat(format, engine)
-				}
+	if release := i.discVersionTarget(ctx, viewer, dev, item, version, caps); release != "" {
+		if releaseCache, cached := i.discSources.(interface {
+			CachedDiscRelease(int64, frontend.RatingKey, string) (string, frontend.DiscFormat)
+		}); cached {
+			if format, engine := releaseCache.CachedDiscRelease(viewer.ID, item, release); format != "" {
+				return discEngineFormat(format, engine)
 			}
-			// A freshly issued handle can precede layout discovery. Recover its
-			// declared disc format from the same bounded slots used to issue it,
-			// rather than inheriting an unrelated cached title-level offer.
-			if slots, available := i.host.Editions.(frontend.VersionSlots); available && i.host.Experience != nil {
-				if detail, detailErr := i.host.Experience.Item(frontend.WithColdDetail(ctx, item), frontend.ItemRequest{Viewer: viewer, Device: dev, Key: item}); detailErr == nil {
-					variants, slotErr := slots.VersionSlots(ctx, frontend.ResolveRequest{Title: &detail.Title, User: viewer, Client: caps}, frontend.MaxVariants, true)
-					if slotErr == nil {
-						for _, variant := range variants {
-							if variant.Release.ID != target.Release {
-								continue
-							}
-							if meta, menu := i.discVersionMeta(viewer.ID, item, variant); menu {
-								if meta.Menus == "stream" {
-									return frontend.DiscBDJ
-								}
-								return discEngineFormat(meta.Format, "")
-							}
+		}
+		// A freshly issued handle can precede layout discovery. Recover its
+		// declared disc format from the same bounded slots used to issue it,
+		// rather than inheriting an unrelated cached title-level offer.
+		if slots, available := i.host.Editions.(frontend.VersionSlots); available && i.host.Experience != nil {
+			if detail, detailErr := i.host.Experience.Item(frontend.WithColdDetail(ctx, item), frontend.ItemRequest{Viewer: viewer, Device: dev, Key: item}); detailErr == nil {
+				variants, slotErr := slots.VersionSlots(frontend.WithLocalResponse(ctx), frontend.ResolveRequest{Title: &detail.Title, User: viewer, Client: caps}, frontend.MaxVariants, true)
+				if slotErr == nil {
+					for _, variant := range variants {
+						if variant.Release.ID != release {
+							continue
+						}
+						if meta, menu := i.discVersionMeta(viewer.ID, item, variant); menu {
+							return discEngineFormat(meta.Format, meta.MenuFormat)
 						}
 					}
 				}
 			}
 		}
 	}
-	if ok && viewer != nil {
+	if ok && viewer != nil && version == "" {
 		if format, engine := cache.CachedDisc(viewer.ID, item); format != "" {
 			return discEngineFormat(format, engine)
 		}
@@ -371,9 +429,8 @@ func (i *instance) discState(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, s)
 }
 
-// projectDiscPreparationError preserves the exact Vela error envelope that a
-// synchronous create used to return, but nests it in the terminal session
-// state so an existing long-poll can deliver the failure.
+// Vela exits its long poll on an ended session. It retries most HTTP errors,
+// so project terminal preparation failures into the session's error envelope.
 func (i *instance) projectDiscPreparationError(r *http.Request, v *frontend.Viewer, s *frontend.DiscSession) {
 	if s == nil || s.State.PreparationError == nil {
 		return
@@ -387,6 +444,30 @@ func (i *instance) projectDiscPreparationError(r *http.Request, v *frontend.View
 		envelope.Error = map[string]any{
 			"class": "transient", "code": "service_unavailable", "message": "service unavailable",
 			"retry": map[string]any{"allowed": false},
+		}
+	}
+	detail, ok := envelope.Error["detail"].(map[string]any)
+	if !ok {
+		detail = make(map[string]any)
+		if message, ok := envelope.Error["detail"].(string); ok && message != "" {
+			detail["message"] = message
+		}
+		envelope.Error["detail"] = detail
+	}
+	if _, ok := detail["reason"]; !ok {
+		switch {
+		case errors.Is(s.State.PreparationError, context.DeadlineExceeded):
+			detail["reason"] = "preparation_timeout"
+		case errors.Is(s.State.PreparationError, frontend.ErrDiscBackgroundUnavailable):
+			detail["reason"] = "menu_background_unavailable"
+		case errors.Is(s.State.PreparationError, frontend.ErrVideoTranscodingDisabled):
+			detail["reason"] = "video_conversion_disabled"
+		case envelope.Error["reason"] != nil:
+			detail["reason"] = envelope.Error["reason"]
+		case envelope.Error["code"] != "service_unavailable":
+			detail["reason"] = envelope.Error["code"]
+		default:
+			detail["reason"] = "disc_preparation_failed"
 		}
 	}
 	s.State.Error = envelope.Error
@@ -441,6 +522,15 @@ func (i *instance) discProblem(w http.ResponseWriter, r *http.Request, v *fronte
 	var notReady frontend.DiscNavigationNotReady
 	var warmMenuUnavailable frontend.DiscWarmMenuUnavailable
 	var wireErr *discWireError
+	if code, message, seconds := frontend.PlaybackPending(err, requestDevice(r).Language); seconds > 0 {
+		seconds = min(seconds, 30)
+		frontend.SetPlaybackRetry(w, code, seconds)
+		send(w, http.StatusServiceUnavailable, object{"error": object{
+			"class": "source", "code": code, "message": message,
+			"retry": object{"allowed": true, "afterSeconds": seconds, "maxAttempts": 40},
+		}})
+		return
+	}
 	switch {
 	case errors.As(err, &stale):
 		send(w, 409, object{"error": object{"class": "conflict", "code": "stale_revision", "message": "stale disc revision", "detail": object{"session": stale.Session}}})
@@ -463,11 +553,15 @@ func (i *instance) discProblem(w http.ResponseWriter, r *http.Request, v *fronte
 			"detail": object{"reason": "menu_resources_missing"}, "retry": object{"allowed": false},
 		}})
 	case errors.Is(err, frontend.ErrDiscNeedsBDJ):
-		send(w, http.StatusForbidden, object{"error": object{
-			"class": "policy", "code": "feature_unavailable", "message": "this disc needs Blu-ray Java menus",
+		send(w, http.StatusUnprocessableEntity, object{"error": object{
+			"class": "source", "code": "feature_unavailable", "message": "this disc needs Blu-ray Java menus",
+			"detail": object{"reason": "bdj_runtime_missing"}, "retry": object{"allowed": false},
 		}})
 	case errors.Is(err, frontend.ErrDiscUnsupported):
-		i.unavailable(w, r)
+		send(w, http.StatusForbidden, object{"error": object{
+			"class": "policy", "code": "feature_unavailable", "message": "feature unavailable",
+			"detail": object{"reason": "disc_source_unsupported"}, "retry": object{"allowed": false},
+		}})
 	case errors.Is(err, frontend.ErrDiscInvalid):
 		problem(w, 400, "request", "invalid_request")
 	case errors.Is(err, frontend.ErrDiscViewerCapacity):
@@ -483,6 +577,8 @@ func (i *instance) discProblem(w http.ResponseWriter, r *http.Request, v *fronte
 		problem(w, 503, "capacity", "disc_session_capacity")
 	case errors.Is(err, context.Canceled):
 		return
+	case errors.Is(err, frontend.ErrVersionUnavailable):
+		i.failFor(w, v, frontend.ErrSourceUnavailable, r)
 	case errors.As(err, &wireErr) && wireErr.status >= 400 && len(wireErr.body) > 0:
 		if wireErr.retryAfter != "" {
 			w.Header().Set("Retry-After", wireErr.retryAfter)
@@ -611,37 +707,23 @@ func (i *instance) serveDiscMedia(w http.ResponseWriter, r *http.Request, id, gr
 	return clientID, true
 }
 
-func (i *instance) projectDisc(result object, viewer int64, item frontend.RatingKey) {
+func (i *instance) projectCachedDisc(r *http.Request, result object, viewer *frontend.Viewer, title frontend.Title) {
 	if !i.discMenusOn() {
 		return
 	}
-	cache, ok := i.discSources.(interface {
+	if cache, ok := i.discSources.(interface {
 		CachedDisc(int64, frontend.RatingKey) (string, frontend.DiscFormat)
-	})
-	if !ok {
-		return
-	}
-	format, engine := cache.CachedDisc(viewer, item)
-	if format == "" {
-		return
-	}
-	title := frontend.TitleDisc{Format: format, Menus: "none"}
-	for _, f := range i.discs.Feature().Formats {
-		if f == engine {
-			title.Menus = "scene"
-			if engine == frontend.DiscBDJ {
-				title.Menus = "stream"
-			}
-			break
+	}); ok {
+		if format, _ := cache.CachedDisc(viewer.ID, title.Key); format != "" {
+			i.projectDiscVersion(r, result, viewer, title, false)
 		}
 	}
-	result["disc"] = title
 }
 
 // projectDiscVersion consults the same cached offers as /versions. Selection
 // and validation of the actual disc layout happen when the client opens it.
-func (i *instance) projectDiscVersion(r *http.Request, result object, viewer *frontend.Viewer, title frontend.Title) {
-	if !i.discMenusOn() || i.discSources == nil || !i.versionsAvailable() || title.Key.IsPluginKey() ||
+func (i *instance) projectDiscVersion(r *http.Request, result object, viewer *frontend.Viewer, title frontend.Title, probe bool) {
+	if !i.discMenusOn() || i.discSources == nil || !i.versionsAvailable() || title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey() ||
 		(title.Type != frontend.TypeMovie && title.Type != frontend.TypeEpisode) {
 		return
 	}
@@ -659,51 +741,82 @@ func (i *instance) projectDiscVersion(r *http.Request, result object, viewer *fr
 	caps.Protocol = "vela"
 	caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
 	scope := frontend.VersionScope{Viewer: viewer, Device: dev, Protocol: "vela", Caps: caps}
-	variants, err := slots.VersionSlots(frontend.WithLocalResponse(r.Context()), frontend.ResolveRequest{Title: &title, User: viewer, Client: caps}, frontend.MaxVariants, true)
+	variants, err := slots.VersionSlots(frontend.WithLocalResponse(frontend.WithColdDetail(r.Context(), title.Key)), frontend.ResolveRequest{Title: &title, User: viewer, Client: caps}, frontend.MaxVariants, true)
 	if err != nil {
 		return
 	}
+	var selected frontend.TitleDisc
+	var selectedRelease string
+	var unverified []frontend.ReleaseVariant
 	for _, variant := range variants {
 		meta, ok := i.discVersionMeta(viewer.ID, title.Key, variant)
 		if !ok {
 			continue
 		}
-		selector := variantSelectorID(variant)
-		id := i.issueVersionHandles(r.Context(), scope, title.Key, []frontend.ReleaseVariant{variant})[selector]
-		if id == "" {
-			continue
+		if selectedRelease == "" || selected.Menus == "none" && meta.Menus != "none" {
+			selected, selectedRelease = meta, variant.Release.ID
 		}
-		meta.VersionID = id
-		result["disc"] = meta
-		return
+		if probe && meta.MenuFormat == "" && i.cachedDiscRelease(viewer.ID, title.Key, variant.Release.ID).Format == "" {
+			unverified = append(unverified, frontend.ReleaseVariant{ID: variant.Release.ID})
+		}
+		if !probe && selected.Menus != "none" {
+			break
+		}
+	}
+	// Issue concrete handles, including when a playback slot also refers to
+	// the same release. The menu and its engine facts belong to that copy.
+	copies := make([]frontend.ReleaseVariant, 0, len(unverified)+1)
+	if selectedRelease != "" {
+		copies = append(copies, frontend.ReleaseVariant{ID: selectedRelease})
+	}
+	copies = append(copies, unverified...)
+	handles := i.issueVersionHandles(r.Context(), scope, title.Key, copies)
+	if selected.VersionID = handles[selectedRelease]; selected.VersionID != "" {
+		result["disc"] = selected
+	}
+	if warmer, ok := i.discSources.(interface {
+		PrewarmDisc(frontend.PlanRequest, string)
+	}); ok {
+		for _, candidate := range unverified {
+			handle := handles[candidate.ID]
+			if handle == "" {
+				continue
+			}
+			warmer.PrewarmDisc(frontend.PlanRequest{
+				Protocol: "vela", Viewer: viewer, Device: dev, Item: title.Key, Version: handle, Caps: caps,
+				Intent: frontend.PlayIntent{ExactVersion: true, DeclaredCaps: true, Options: frontend.DecideOptions{
+					DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1,
+				}},
+			}, "topMenu")
+		}
 	}
 }
 
-func (i *instance) discVersionMeta(viewer int64, item frontend.RatingKey, variant frontend.ReleaseVariant) (frontend.TitleDisc, bool) {
-	if i.discs == nil || variant.DiscFormat == "" {
-		return frontend.TitleDisc{}, false
-	}
-	meta := frontend.TitleDisc{Format: variant.DiscFormat, Menus: "scene"}
-	engine := frontend.DiscHDMV
-	if variant.DiscFormat == "dvd" {
-		engine = frontend.DiscDVD
-	}
+func (i *instance) cachedDiscRelease(viewer int64, item frontend.RatingKey, release string) frontend.TitleDisc {
 	if cache, ok := i.discSources.(interface {
 		CachedDiscRelease(int64, frontend.RatingKey, string) (string, frontend.DiscFormat)
 	}); ok {
-		if format, confirmed := cache.CachedDiscRelease(viewer, item, variant.Release.ID); format != "" {
-			meta.Format, engine = format, confirmed
+		format, engine := cache.CachedDiscRelease(viewer, item, release)
+		return frontend.TitleDisc{Format: format, MenuFormat: engine}
+	}
+	return frontend.TitleDisc{}
+}
+
+func (i *instance) discVersionMeta(viewer int64, item frontend.RatingKey, variant frontend.ReleaseVariant) (frontend.TitleDisc, bool) {
+	if !i.discMenusOn() || variant.DiscFormat == "" || variant.Release.ID == "" || variant.Availability == frontend.VersionUnavailable {
+		return frontend.TitleDisc{}, false
+	}
+	meta := frontend.TitleDisc{Format: variant.DiscFormat, Menus: "none"}
+	if cached := i.cachedDiscRelease(viewer, item, variant.Release.ID); cached.Format != "" {
+		meta.Format, meta.MenuFormat = cached.Format, cached.MenuFormat
+	}
+	if slices.Contains(i.discs.Feature().Formats, meta.MenuFormat) {
+		meta.Menus = "scene"
+		if meta.MenuFormat == frontend.DiscBDJ {
+			meta.Menus = "stream"
 		}
 	}
-	if engine == frontend.DiscBDJ {
-		meta.Menus = "stream"
-	}
-	for _, f := range i.discs.Feature().Formats {
-		if engine == f {
-			return meta, true
-		}
-	}
-	return frontend.TitleDisc{}, false
+	return meta, true
 }
 
 type discWireError struct {

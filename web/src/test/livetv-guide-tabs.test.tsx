@@ -44,10 +44,8 @@ it("selects a playlist's provider groups and submits one batch with auto-add", a
   renderChannels();
   await openImport(user);
   const getDrawer = () => within(screen.getByRole("dialog", { name: "Add as guide tabs" }));
-  await user.selectOptions(
-    getDrawer().getByRole("combobox", { name: "Playlist source" }),
-    "demo-xtream",
-  );
+  await user.click(getDrawer().getByRole("button", { name: "Playlist source" }));
+  await user.click(await screen.findByRole("option", { name: "Demo Xtream panel" }));
   const drawer = getDrawer();
   const search = drawer.getByRole("searchbox", { name: "Find a group" });
   await user.type(search, "EVENTS |");
@@ -66,10 +64,8 @@ it("selects a playlist's provider groups and submits one batch with auto-add", a
   expect(await screen.findByText("2 added · 0 skipped")).toBeInTheDocument();
 
   await openImport(user);
-  await user.selectOptions(
-    getDrawer().getByRole("combobox", { name: "Playlist source" }),
-    "demo-xtream",
-  );
+  await user.click(getDrawer().getByRole("button", { name: "Playlist source" }));
+  await user.click(await screen.findByRole("option", { name: "Demo Xtream panel" }));
   const reopened = getDrawer();
   expect(reopened.getAllByText("Already added")).toHaveLength(2);
   expect(
@@ -86,7 +82,9 @@ it("puts discoveries first and remembers dismissal for just that playlist across
   const firstView = renderChannels();
   expect(screen.queryByRole("button", { name: "Add as guide tabs" })).not.toBeInTheDocument();
   const drawer = await openImport(user, 3);
-  expect(drawer.getByRole("combobox", { name: "Playlist source" })).toHaveValue("demo-xtream");
+  expect(drawer.getByRole("button", { name: "Playlist source" })).toHaveTextContent(
+    "Demo Xtream panel",
+  );
   const rows = within(drawer.getByRole("list", { name: "Provider groups" }));
   expect(
     rows
@@ -108,10 +106,8 @@ it("puts discoveries first and remembers dismissal for just that playlist across
   firstView.unmount();
   const secondView = renderChannels();
   const reopened = await openImport(user);
-  await user.selectOptions(
-    reopened.getByRole("combobox", { name: "Playlist source" }),
-    "demo-xtream",
-  );
+  await user.click(reopened.getByRole("button", { name: "Playlist source" }));
+  await user.click(await screen.findByRole("option", { name: "Demo Xtream panel" }));
   expect(reopened.queryByRole("button", { name: "Don't add these" })).not.toBeInTheDocument();
 
   await fake.fetch("/ether/api/livetv/sources/regional-epg/refresh", { method: "POST" });
@@ -119,7 +115,9 @@ it("puts discoveries first and remembers dismissal for just that playlist across
   secondView.unmount();
   renderChannels();
   const refreshed = await openImport(user, 3);
-  expect(refreshed.getByRole("combobox", { name: "Playlist source" })).toHaveValue("regional-epg");
+  expect(refreshed.getByRole("button", { name: "Playlist source" })).toHaveTextContent(
+    "Regional IPTV playlist",
+  );
   expect(refreshed.getByRole("checkbox", { name: /Live Concerts.*New/ })).toBeInTheDocument();
   expect(refreshed.getByRole("button", { name: "Don't add these" })).toBeVisible();
 });

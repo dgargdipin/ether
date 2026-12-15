@@ -118,7 +118,7 @@ func TestIndexerEmitsAllEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if warn.Metric != "hits" || warn.Limit != 10 || warn.PercentUsed < 80 {
+	if warn.Metric != "combined" || warn.Limit != 10 || warn.PercentUsed < 80 {
 		t.Fatalf("unexpected budget warning payload: %+v", warn)
 	}
 
@@ -132,7 +132,7 @@ func TestIndexerEmitsAllEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exhausted.Metric != "hits" || exhausted.Limit != 10 || exhausted.ResetsAt == nil {
+	if exhausted.Metric != "combined" || exhausted.Limit != 10 || exhausted.ResetsAt == nil {
 		t.Fatalf("unexpected budget exhausted payload: %+v", exhausted)
 	}
 

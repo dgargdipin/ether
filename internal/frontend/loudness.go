@@ -21,6 +21,11 @@ type LoudnessReader interface {
 	ForSource(ctx context.Context, key core.RatingKey, source string) (core.Loudness, bool)
 }
 
+// VideoLoudnessReader answers an already measured video audio stream.
+type VideoLoudnessReader interface {
+	VideoTrackLoudness(key core.RatingKey, source string, stream int) (core.Loudness, bool)
+}
+
 // Loudness re-exports core.Loudness for frontends.
 type Loudness = core.Loudness
 
@@ -34,11 +39,35 @@ const (
 // playing out (a crossfade) before the server retires its session.
 const QueuedHandover = 15 * time.Second
 
-// LoudnessSource keys a loudness measurement to one file of an item: its byte
-// size, known to both the opened media and the playback plan.
+// LoudnessSource is the byte-size key already used by video measurements.
 func LoudnessSource(size int64) string {
 	if size <= 0 {
 		return ""
 	}
 	return "size:" + strconv.FormatInt(size, 10)
+}
+
+// AudioSource identifies the copy opened for playback.
+type AudioSource struct {
+	Size      int64
+	ReleaseID string
+}
+
+// AudioSourceForMedia uses the opened byte size when a probe reports a
+// different size for the container.
+func AudioSourceForMedia(info MediaInfo, releaseID string) AudioSource {
+	size := info.FileSize
+	if size <= 0 {
+		size = info.Size
+	}
+	return AudioSource{Size: size, ReleaseID: releaseID}
+}
+
+// ID is the stored measurement key for this copy.
+func (s AudioSource) ID() string {
+	key := LoudnessSource(s.Size)
+	if key == "" {
+		return ""
+	}
+	return key + ":" + s.ReleaseID
 }

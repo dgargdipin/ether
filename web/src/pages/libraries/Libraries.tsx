@@ -9,21 +9,11 @@ import {
   toast,
   type ContextMenuEntry,
 } from "@braedonsaunders/appkit-ui";
-import {
-  ArrowLeft,
-  ArrowRight,
-  Clapperboard,
-  EyeOff,
-  Pencil,
-  Plus,
-  RefreshCw,
-  Trash2,
-} from "lucide-react";
+import { ArrowLeft, ArrowRight, Clapperboard, EyeOff, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ActionMenu } from "../../components/ActionMenu";
-import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { DomainPage } from "../../components/layout";
 import { DragHandle, SortableList, arrayMove } from "../../components/Sortable";
@@ -56,6 +46,7 @@ export default function Libraries() {
 
 function sourceBadge(lib: Library): string {
   if (lib.source === "builtin") return lib.mediaType === "show" ? t("TV shows") : t("Movies");
+  if (lib.source === "local-folders") return t("Local folders");
   if (lib.source === "catalogue") return t("Catalogue sources");
   if (lib.source === "collection") return t("Collection");
   return lib.pluginName || lib.pluginId || t("Plugin");
@@ -115,8 +106,6 @@ function LibrariesList() {
   const list = useAsync((signal) => librariesApi.list(signal), []);
   const registry = useAsync((signal) => librariesApi.catalogueSources(signal), []);
   const [creating, setCreating] = useState(false);
-  const [renaming, setRenaming] = useState<Library | null>(null);
-  const [nameDraft, setNameDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const catalogHealth = health.find((h) => h.id === "catalog");
   const libs = list.data ?? [];
@@ -167,9 +156,14 @@ function LibrariesList() {
   const confirmDelete = async (lib: Library) => {
     const ok = await confirmDialog({
       title: t("Delete {name}?", { name: lib.name }),
-      message: t("Delete the library “{name}”? Media and watch history are kept.", {
-        name: lib.name,
-      }),
+      message:
+        lib.source === "local-folders"
+          ? t("Delete the library “{name}”? Your files on disk and watch history are kept.", {
+              name: lib.name,
+            })
+          : t("Delete the library “{name}”? Media and watch history are kept.", {
+              name: lib.name,
+            }),
       confirmLabel: t("Delete"),
       tone: "danger",
     });
@@ -179,7 +173,6 @@ function LibrariesList() {
   return (
     <DomainPage
       title={t("Libraries")}
-      description={t("Everything your viewers can open, in one place.")}
       base="/libraries"
       actions={
         <Button size="sm" onClick={() => setCreating(true)}>
@@ -190,11 +183,7 @@ function LibrariesList() {
       {list.error ? <ErrorPanel error={list.error} onRetry={() => void list.reload()} /> : null}
       {list.loading && !list.data ? <LoadingRows /> : null}
       {!list.loading && libs.length === 0 && !list.error ? (
-        <EmptyState
-          icon={<Clapperboard size={22} aria-hidden />}
-          title={t("No libraries yet")}
-          description={t("Your movies and TV shows appear here once the catalog is ready.")}
-        />
+        <EmptyState icon={<Clapperboard size={22} aria-hidden />} title={t("No libraries yet")} />
       ) : (
         <SortableList
           items={libs}
@@ -207,30 +196,25 @@ function LibrariesList() {
             const sources =
               lib.source === "collection"
                 ? t("Collection")
-                : registry.data
-                    ?.filter(
-                      (source) =>
-                        lib.sources?.includes(source.id) ||
-                        source.libraries.some((item) => item.id === lib.id),
-                    )
-                    .map(sourceLabel)
-                    .join(", ");
+                : lib.source === "local-folders"
+                  ? t("Local folders")
+                  : registry.data
+                      ?.filter(
+                        (source) =>
+                          lib.sources?.includes(source.id) ||
+                          source.libraries.some((item) => item.id === lib.id),
+                      )
+                      .map(sourceLabel)
+                      .join(", ");
             const syncBad = lib.sync?.lastError;
             const syncGuard = lib.sync?.running ? null : resolveDeleteGuard(lib.sync);
             const pluginDisabled = isDisabledPluginError(syncBad);
             const removable =
-              lib.source === "catalogue" || lib.source === "collection" || lib.source === "plugin";
+              lib.source === "catalogue" ||
+              lib.source === "collection" ||
+              lib.source === "plugin" ||
+              lib.source === "local-folders";
             const menuItems: ContextMenuEntry[] = [
-              {
-                key: "rename",
-                label: t("Rename"),
-                icon: Pencil,
-                disabled: busy,
-                onSelect: () => {
-                  setRenaming(lib);
-                  setNameDraft(lib.name);
-                },
-              },
               ...(libs.length > 1
                 ? ([
                     {
@@ -264,7 +248,7 @@ function LibrariesList() {
                 : []),
             ];
             return (
-              <section className="library-card" aria-label={lib.name}>
+              <section data-card-actions className="library-card" aria-label={lib.name}>
                 <div className="library-card-head">
                   <span className="library-card-icon">
                     <LibrarySourceIcon library={lib} />
@@ -282,10 +266,21 @@ function LibrariesList() {
                       typeof (lib.storedItems ?? lib.itemCount) === "number"
                         ? ` · ${formatCatalogueHierarchy(lib) ?? formatItemStorageSummary(lib)}`
                         : typeof lib.itemCount === "number"
-                          ? ` · ${tn(lib.itemCount, "{count} item", "{count} items", {
-                              count: formatNumber(lib.itemCount, 0),
-                            })}`
+                          ? ` · ${
+                              lib.source === "local-folders"
+                                ? tn(lib.itemCount, "{count} title", "{count} titles", {
+                                    count: formatNumber(lib.itemCount, 0),
+                                  })
+                                : tn(lib.itemCount, "{count} item", "{count} items", {
+                                    count: formatNumber(lib.itemCount, 0),
+                                  })
+                            }`
                           : ""}
+                      {lib.source === "local-folders" && typeof lib.fileCount === "number"
+                        ? ` · ${tn(lib.fileCount, "{count} file", "{count} files", {
+                            count: formatNumber(lib.fileCount, 0),
+                          })}`
+                        : ""}
                     </p>
                   </div>
                   {lib.source === "builtin" && catalogHealth ? (
@@ -363,6 +358,7 @@ function LibrariesList() {
                     <DragHandle handle={handle} label={t("Reorder {name}", { name: lib.name })} />
                   ) : null}
                   <ActionMenu
+                    card
                     label={t("More actions for {name}", { name: lib.name })}
                     items={menuItems}
                   />
@@ -387,42 +383,6 @@ function LibrariesList() {
           }}
         />
       ) : null}
-      <Drawer
-        open={renaming !== null}
-        onClose={() => setRenaming(null)}
-        title={t("Rename library")}
-        footer={
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" onClick={() => setRenaming(null)}>
-              {t("Cancel")}
-            </Button>
-            <Button
-              disabled={busy || !nameDraft.trim()}
-              onClick={() => {
-                if (!renaming) return;
-                void act(async () => {
-                  await librariesApi.patch(renaming.id, { name: nameDraft.trim() });
-                  setRenaming(null);
-                }, t("Library renamed"));
-              }}
-            >
-              {t("Save")}
-            </Button>
-          </div>
-        }
-      >
-        <label className="library-field">
-          <span>{t("Library name")}</span>
-          <input
-            value={nameDraft}
-            onChange={(e) => setNameDraft(e.target.value)}
-            aria-label={t("Library name")}
-          />
-        </label>
-        <p className="text-sm text-fg-muted">
-          {t("This is the name viewers see in their apps. You can change it any time.")}
-        </p>
-      </Drawer>
     </DomainPage>
   );
 }

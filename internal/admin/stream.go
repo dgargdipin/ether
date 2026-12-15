@@ -2,6 +2,8 @@ package admin
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,6 +36,9 @@ const (
 	StreamFlowsChanged = "flows.changed"
 	// StreamFlowRun announces flow run lifecycle and step progress updates.
 	StreamFlowRun = "flows.run"
+	// StreamProblemsChanged says a problem opened, changed or resolved. It
+	// carries no data: the console refetches the list and the summary.
+	StreamProblemsChanged = "problems.changed"
 )
 
 // KnownStreamType reports whether typ is a console event type.
@@ -48,7 +54,8 @@ func KnownStreamType(typ string) bool {
 		StreamLiveTVChanged,
 		StreamSessions,
 		StreamFlowsChanged,
-		StreamFlowRun:
+		StreamFlowRun,
+		StreamProblemsChanged:
 		return true
 	}
 	return false
@@ -80,16 +87,25 @@ const streamHeartbeat = 25 * time.Second
 // concurrent use. In a cluster every node runs its own hub; the app runtime
 // forwards events between nodes over clusterbus (topic console:event).
 type StreamHub struct {
-	mu   sync.Mutex
-	ring []StreamEvent
-	next uint64
-	subs map[int]chan StreamEvent
-	seq  int
+	generation        string
+	dashboardRevision atomic.Uint64
+	mu                sync.Mutex
+	ring              []StreamEvent
+	next              uint64
+	subs              map[int]streamSubscriber
+	seq               int
+}
+
+type streamSubscriber struct {
+	ch     chan StreamEvent
+	accept func(StreamEvent) bool
 }
 
 // NewStreamHub returns an empty hub.
 func NewStreamHub() *StreamHub {
-	return &StreamHub{subs: map[int]chan StreamEvent{}}
+	var generation [16]byte
+	rand.Read(generation[:])
+	return &StreamHub{generation: hex.EncodeToString(generation[:]), subs: map[int]streamSubscriber{}}
 }
 
 // Publish appends typ/data to the ring and delivers to every subscriber.
@@ -109,12 +125,15 @@ func (h *StreamHub) Publish(typ string, data json.RawMessage) (StreamEvent, erro
 	if len(h.ring) > streamRing {
 		h.ring = append([]StreamEvent(nil), h.ring[len(h.ring)-streamRing:]...)
 	}
-	for id, ch := range h.subs {
+	for id, sub := range h.subs {
+		if sub.accept != nil && !sub.accept(ev) {
+			continue
+		}
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
 			delete(h.subs, id)
-			close(ch)
+			close(sub.ch)
 		}
 	}
 	h.mu.Unlock()
@@ -128,44 +147,84 @@ func (h *StreamHub) Subscribers() int {
 	return len(h.subs)
 }
 
-// Subscribe returns every event after lastID (0 delivers nothing old), then
-// live events until cancel runs. The channel is closed on cancel and when
-// the consumer falls behind and is evicted.
+// Subscribe replays up to the latest streamConnCap local events after lastID,
+// then delivers live events until cancellation or queue eviction.
 func (h *StreamHub) Subscribe(lastID uint64) (<-chan StreamEvent, func()) {
+	sub := h.subscribe(lastID, lastID != 0, false, nil, true)
+	return sub.ch, sub.cancel
+}
+
+type streamSubscription struct {
+	ch         chan StreamEvent
+	cancel     func()
+	replay     []StreamEvent
+	checkpoint uint64
+	gap        bool
+}
+
+// subscribe selects replay and installs the live subscriber under the same lock.
+// HTTP drains replay separately so a full replay leaves room for live traffic.
+func (h *StreamHub) subscribe(lastID uint64, resume, unknownGeneration bool, accept func(StreamEvent) bool, preload bool) streamSubscription {
 	h.mu.Lock()
-	ch := make(chan StreamEvent, streamConnCap)
-	if lastID != 0 {
-		for _, ev := range h.ring[max(0, len(h.ring)-streamConnCap):] {
-			if ev.ID > lastID {
-				ch <- ev
+	defer h.mu.Unlock()
+	sub := streamSubscription{ch: make(chan StreamEvent, streamConnCap), checkpoint: h.next, gap: unknownGeneration}
+	if resume && lastID <= h.next {
+		if len(h.ring) > 0 && lastID < h.ring[0].ID-1 {
+			// The evicted range could have included events matching this filter.
+			sub.gap = true
+		}
+		for _, ev := range h.ring {
+			if ev.ID > lastID && (accept == nil || accept(ev)) {
+				sub.replay = append(sub.replay, ev)
 			}
+		}
+		if excess := len(sub.replay) - streamConnCap; excess > 0 {
+			sub.gap = true
+			sub.replay = sub.replay[excess:]
+		}
+		if len(sub.replay) > 0 {
+			sub.checkpoint = sub.replay[0].ID - 1
+		}
+	} else if resume {
+		sub.gap = true
+	}
+	if preload {
+		for _, ev := range sub.replay {
+			sub.ch <- ev
 		}
 	}
 	id := h.seq
 	h.seq++
-	h.subs[id] = ch
-	h.mu.Unlock()
-	cancel := func() {
+	h.subs[id] = streamSubscriber{ch: sub.ch, accept: accept}
+	sub.cancel = func() {
 		h.mu.Lock()
+		defer h.mu.Unlock()
 		if _, ok := h.subs[id]; ok {
 			delete(h.subs, id)
-			close(ch)
+			close(sub.ch)
 		}
-		h.mu.Unlock()
 	}
-	return ch, cancel
+	return sub
 }
 
-// StreamHandler serves GET /api/stream as server-sent events. It sits behind
-// the Extensions mount, so the LAN, token and CSRF boundaries already apply.
-// The console authenticates with the X-Ether-Admin-Token header, which
-// EventSource cannot send, so the console connects with fetch() streaming;
-// the token stays out of the query string.
+func (h *StreamHub) cursor(id uint64) string {
+	return h.generation + ":" + strconv.FormatUint(id, 10)
+}
+
+// StreamHandler serves GET /api/stream behind console authentication.
 func StreamHandler(hub *StreamHub) http.Handler {
+	return streamHandler(hub, streamHeartbeat, nil)
+}
+
+func streamHandler(hub *StreamHub, heartbeat time.Duration, filter func(*http.Request) func(StreamEvent) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET")
+			return
+		}
+		if hub == nil {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "live stream is not configured")
 			return
 		}
 		fl, ok := w.(http.Flusher)
@@ -173,54 +232,72 @@ func StreamHandler(hub *StreamHub) http.Handler {
 			writeError(w, http.StatusInternalServerError, "streaming_unsupported", "this server cannot stream events")
 			return
 		}
-		var lastID uint64
-		if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
-			lastID, _ = strconv.ParseUint(raw, 10, 64)
-		} else if raw := strings.TrimSpace(r.URL.Query().Get("lastEventId")); raw != "" {
-			lastID, _ = strconv.ParseUint(raw, 10, 64)
+		var accept func(StreamEvent) bool
+		if filter != nil {
+			accept = filter(r)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
-		serveStreamEvents(w, r, hub, lastID, streamHeartbeat, fl)
+		serveStreamEvents(w, r, hub, heartbeat, fl, accept)
 	})
 }
 
-// serveStreamEvents runs the event loop for one connection: replayed then
-// live events until the client goes away, the consumer falls behind, or the
-// heartbeat fires. Heartbeat is a parameter so tests can use a short
-// interval; production passes streamHeartbeat.
-func serveStreamEvents(w http.ResponseWriter, r *http.Request, hub *StreamHub, lastID uint64, heartbeat time.Duration, fl http.Flusher) {
-	ch, cancel := hub.Subscribe(lastID)
-	defer cancel()
+func serveStreamEvents(w http.ResponseWriter, r *http.Request, hub *StreamHub, heartbeat time.Duration, fl http.Flusher, accept func(StreamEvent) bool) {
+	raw := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("lastEventId"))
+	}
+	generation, number, qualified := strings.Cut(raw, ":")
+	if !qualified {
+		number = raw
+	}
+	lastID, err := strconv.ParseUint(number, 10, 64)
+	resume := raw != "" && err == nil && (!qualified || generation == hub.generation)
+	sub := hub.subscribe(lastID, resume, raw != "" && (!resume || !qualified), accept, false)
+	defer sub.cancel()
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, "retry: 10000\n\n")
+	_, _ = fmt.Fprint(w, "retry: 10000\n\n")
+	// Even a quiet connection establishes a cursor. Send a reset before
+	// replay so the refresh signal cannot be skipped on the next reconnect.
+	typ := "stream.ready"
+	if sub.gap {
+		typ = "stream.reset"
+	}
+	writeStreamEvent(w, hub.cursor(sub.checkpoint), StreamEvent{Type: typ})
 	fl.Flush()
+	for _, ev := range sub.replay {
+		if r.Context().Err() != nil {
+			return
+		}
+		writeStreamEvent(w, hub.cursor(ev.ID), ev)
+		fl.Flush()
+	}
+	if heartbeat <= 0 {
+		heartbeat = streamHeartbeat
+	}
 	beat := time.NewTicker(heartbeat)
 	defer beat.Stop()
-	ctx := r.Context()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-r.Context().Done():
 			return
 		case <-beat.C:
 			_, _ = fmt.Fprintf(w, ": heartbeat %d\n\n", time.Now().Unix())
 			fl.Flush()
-		case ev, ok := <-ch:
+		case ev, ok := <-sub.ch:
 			if !ok {
-				// Evicted as a slow consumer: the console reconnects
-				// with its last ID and replays from the ring.
 				return
 			}
-			writeStreamEvent(w, ev)
+			writeStreamEvent(w, hub.cursor(ev.ID), ev)
 			fl.Flush()
 		}
 	}
 }
 
-func writeStreamEvent(w http.ResponseWriter, ev StreamEvent) {
-	_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\n", ev.ID, ev.Type)
+func writeStreamEvent(w http.ResponseWriter, cursor string, ev StreamEvent) {
+	_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\n", cursor, ev.Type)
 	data := string(ev.Data)
 	if data == "" {
 		data = "null"
@@ -234,9 +311,20 @@ func writeStreamEvent(w http.ResponseWriter, ev StreamEvent) {
 // dashboardBody builds the GET /api/dashboard body without serving HTTP, so
 // the console stream can push the same payload the dashboard route serves.
 func (h *Handler) dashboardBody(r *http.Request) map[string]any {
+	body := make(map[string]any)
+	if hub := h.deps.ConsoleStream; hub != nil {
+		// Stamp the snapshot before reading providers, so a slow read retains
+		// its original position even if a newer snapshot finishes first.
+		body["dashboardGeneration"] = hub.generation
+		body["dashboardRevision"] = hub.dashboardRevision.Add(1)
+	}
 	providers := h.statusProviders()
 	names := make([]string, 0, len(providers))
+	access, _ := RequestAccess(r.Context())
 	for n := range providers {
+		if access.Admins && !administratorStatus(access.AdminsRole, n) {
+			continue
+		}
 		names = append(names, n)
 	}
 	sort.Strings(names)
@@ -257,12 +345,17 @@ func (h *Handler) dashboardBody(r *http.Request) map[string]any {
 		}
 		names = kept
 	}
-	return map[string]any{
-		"sections": sections, "names": names,
-		"setupComplete": complete, "setupSteps": steps, "version": h.version,
-		"plexEnabled": plexEnabled, "serverName": cfg.Server.FriendlyName,
-		"configWarnings": h.savedConfigWarnings(cfg, nil),
+	body["sections"] = sections
+	body["names"] = names
+	body["setupComplete"] = complete
+	body["version"] = h.version
+	body["plexEnabled"] = plexEnabled
+	body["serverName"] = cfg.Server.FriendlyName
+	if !access.Admins {
+		body["setupSteps"] = steps
+		body["configWarnings"] = h.savedConfigWarnings(cfg, nil)
 	}
+	return body
 }
 
 // SnapshotDashboard returns the dashboard payload for contexts without an

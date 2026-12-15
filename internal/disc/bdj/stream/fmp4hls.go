@@ -98,7 +98,7 @@ func scanBoxes(b []byte) []boxSlice {
 		} else if sz == 0 {
 			sz = int64(len(b) - off)
 		}
-		if sz < int64(hdr) || off+int(sz) > len(b) {
+		if sz < int64(hdr) || sz > int64(len(b)-off) {
 			break
 		}
 		out = append(out, boxSlice{typ: typ, start: off, end: off + int(sz), hdr: hdr})
@@ -910,9 +910,10 @@ func (b *liveHLSBuffer) servePart(w http.ResponseWriter, r *http.Request, name s
 	// Support LL-HLS preload hint: if the client requests the next in-flight
 	// part, wait until it lands (bounded by blockReloadMax).
 	b.mu.Lock()
-	isFuture := msn > b.nextMSN || (msn == b.nextMSN && idx >= len(b.currentParts))
+	nextMSN := b.nextMSN
+	isFuture := msn > nextMSN || (msn == nextMSN && idx >= len(b.currentParts))
 	b.mu.Unlock()
-	if isFuture && msn <= b.nextMSN+1 {
+	if isFuture && msn <= nextMSN+1 {
 		_ = b.waitForTarget(r.Context(), msn, idx)
 	}
 

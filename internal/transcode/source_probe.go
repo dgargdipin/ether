@@ -74,6 +74,32 @@ func NewSourceProber(o SourceProbeOptions) (*SourceProber, error) {
 	return &SourceProber{life: life, cancel: cancel, path: path, runner: o.Runner, timeout: o.Timeout, slots: make(chan struct{}, o.Concurrency)}, nil
 }
 
+// FindFFprobe resolves the pinned ffprobe the same way the transcode
+// manager does: an explicitly configured path wins, then the ffmpeg
+// sibling directory, then the bundled locations, then PATH.
+func FindFFprobe(configured, ffmpegPath string) (string, error) {
+	sibling := ""
+	if ffmpegPath != "" {
+		sibling = filepath.Dir(ffmpegPath)
+		if st, err := os.Stat(ffmpegPath); err == nil && st.IsDir() {
+			sibling = ffmpegPath
+		}
+	}
+	return defaultFinder().find("ffprobe", configured, sibling)
+}
+
+// ProbeFile runs the standard Ether ffprobe pass over one local file
+// and returns the same MediaInfo a playback probe produces (streams,
+// HDR/Dolby Vision facts, chapters, duration). It is for background
+// import work (local-file ingest), never a client request path: the
+// caller owns timeout and concurrency policy through ctx.
+func ProbeFile(ctx context.Context, ffprobePath, path string) (*core.MediaInfo, error) {
+	if ffprobePath == "" || path == "" {
+		return nil, ErrSourceProbe
+	}
+	return probe(ctx, ExecRunner{}, ffprobePath, path)
+}
+
 func sourceProbeInput(input string) bool {
 	u, err := url.Parse(input)
 	if err != nil || u.Scheme != "http" || u.User != nil || u.Fragment != "" || u.Opaque != "" || u.RawPath != "" || len(input) > 8192 {

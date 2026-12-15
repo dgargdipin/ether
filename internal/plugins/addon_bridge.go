@@ -28,6 +28,9 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 	if !strings.HasPrefix(route, "/") || strings.Contains(route, "..") || len(route) > 4096 {
 		return Response{}, &ValidationError{[]FieldError{{"route", "must be an add-on path such as /catalog/movie/top.json"}}}
 	}
+	m.mu.Lock()
+	recordEpoch := m.runtimeEpoch[id]
+	m.mu.Unlock()
 	rec, err := m.store.record(ctx, id)
 	if err != nil {
 		return Response{}, err
@@ -46,7 +49,7 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 	if rec.SourceURL == "" {
 		return Response{}, ErrNoAddon
 	}
-	rt, err := m.addonRuntime(rec)
+	rt, err := m.addonRuntime(ctx, rec, recordEpoch)
 	if err != nil {
 		return Response{}, err
 	}
@@ -56,40 +59,52 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 }
 
 // addonRuntime is the add-on transport for a plugin that wraps one.
-func (m *Manager) addonRuntime(r Record) (Runtime, error) {
+func (m *Manager) addonRuntime(ctx context.Context, r Record, recordEpoch uint64) (Runtime, error) {
 	if m.settingsQuarantined(r.ID) {
 		return nil, ErrDisabled
 	}
 	key := r.ID + addonRuntimeSuffix
+	if !m.runtimeEpochMatches(r.ID, recordEpoch) {
+		return nil, ErrUnavailable
+	}
+	rt, epoch, err := m.runtimeAtRecord(ctx, r, key)
+	if err != nil || rt != nil {
+		return rt, err
+	}
 	m.mu.Lock()
-	rt, ok := m.runtimes[key]
 	f, hasFactory := m.fatories["remote"]
 	m.mu.Unlock()
-	if ok {
-		return rt, nil
-	}
 	if !hasFactory {
 		return nil, ErrNoRuntime
 	}
 	plain := r.Manifest
 	plain.Ether = nil // the add-on side is a plain Stremio add-on
-	rt, err := f(Installed{ID: r.ID, Manifest: plain, SourceURL: r.SourceURL, Host: m.HostFor(r.ID)})
+	rt, err = f(Installed{ID: r.ID, Manifest: plain, SourceURL: r.SourceURL, Host: m.HostFor(r.ID)})
 	if err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
+	if epoch != m.runtimeEpoch[r.ID] || m.runtimeReplacing[r.ID] {
+		m.mu.Unlock()
+		_ = rt.Close()
+		return nil, ErrUnavailable
+	}
 	if existing, ok := m.runtimes[key]; ok {
 		m.mu.Unlock()
 		_ = rt.Close()
 		return existing, nil
 	}
 	m.runtimes[key] = rt
+	m.runtimeRecords[key] = runtimeRecordFor(r)
 	m.mu.Unlock()
 	return rt, nil
 }
 
 // AddonGet implements ether.addon.get for hosted plugins.
 func (h *host) AddonGet(ctx context.Context, route string) (json.RawMessage, error) {
+	if err := h.requireToolNetwork(ctx); err != nil {
+		return nil, err
+	}
 	resp, err := h.m.AddonFetch(ctx, h.plugin, route)
 	if err != nil {
 		return nil, err

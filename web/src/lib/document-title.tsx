@@ -122,12 +122,15 @@ function resolveBuiltinSubparts(
           delivery: () => t("Delivery"),
           experience: () => t("Experience"),
           recommendations: () => t("Recommendations"),
+          "audit-log": () => t("Audit log"),
         },
         "now",
       );
       return label ? [label] : [];
     }
     case "viewers": {
+      if (tab === "admins")
+        return [t("Administrators"), section === "roles" ? t("Roles") : t("Members")];
       if (tab === "watchlists") return [t("Watchlists")];
       if (tab === "security") return [t("Security")];
       if (!tab || !/^[1-9]\d*$/.test(tab)) return [];
@@ -136,6 +139,7 @@ function resolveBuiltinSubparts(
         home: () => t("Home"),
         taste: () => t("Taste"),
         activity: () => t("Recent activity"),
+        import: () => t("Import & export"),
         playback: () => t("Audio & subtitles"),
         limits: () => t("Limits"),
         "sign-in": () => t("Sign-in & devices"),
@@ -144,6 +148,8 @@ function resolveBuiltinSubparts(
       if (subtab) parts.push(subtab);
       if (section === "sign-in" && query.get("signin") === "sync") {
         parts.push(t("Connected accounts"));
+      } else if (section === "sign-in" && query.get("signin") === "api-tokens") {
+        parts.push(t("API tokens"));
       } else if (section === "lists") {
         const listTab = query.get("list");
         if (listTab === "alerts") parts.push(t("Alerts"));
@@ -157,6 +163,7 @@ function resolveBuiltinSubparts(
       return tab ? [t("Edit collection")] : [];
     }
     case "livetv": {
+      if (tab === "recordings") return [t("Recordings")];
       if (tab === "library") return [t("Library")];
       if (tab === "looks") return [stylesLabel(query)];
       if (tab === "guide" || tab === "guide-data" || (!tab && query.has("guide"))) {
@@ -230,6 +237,7 @@ function resolveBuiltinSubparts(
         explorer: () => t("Explorer"),
         library: () => t("Library"),
         preloading: () => t("Preloading"),
+        artwork: () => t("Artwork"),
         libraries: () => t("Libraries"),
       });
       return label ? [label] : [];
@@ -313,7 +321,7 @@ function resolveBuiltinSubparts(
         trakt: () => "Trakt",
         simkl: () => "Simkl",
         mdblist: () => "MDBList",
-        plexservers: () => t("Plex Media Server Sync"),
+        plexservers: () => t("Media servers"),
         llm: () => t("Language model"),
         opensubtitles: () => "OpenSubtitles",
         subdl: () => "SubDL",
@@ -333,13 +341,15 @@ function resolveBuiltinSubparts(
     }
     case "maintenance": {
       if (tab === "schedule") return [t("Schedule")];
+      if (tab === "database") return [t("Database")];
       if (tab === "updates") return [t("Updates")];
-      if (tab === "health") return [t("Health")];
+      if (tab === "audit-log") return [t("Audit log")];
+      return [t("Backups")];
+    }
+    case "problems": {
+      if (tab === "resolved") return [t("Resolved")];
       if (tab === "logs") return [t("Logs")];
-      const parts = [t("Backups & import")];
-      if (section === "import") parts.push(t("Import & export"));
-      else if (section === "backups") parts.push(t("Backups"));
-      return parts;
+      return [t("Open")];
     }
     default:
       return resolveSectionFallback(rest, sections);
@@ -466,7 +476,7 @@ export function resolveRouteTitle(
 
   if (options.registryLoading) {
     if (descriptors.length === 0 && path === "/recommendations") {
-      return { matched: true, parts: [t("Home screens")] };
+      return { matched: true, parts: [t("Home Screens")] };
     }
     return { matched: false, parts: [] };
   }

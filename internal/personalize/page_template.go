@@ -15,9 +15,7 @@ type templateRow struct {
 	name   string
 }
 
-// Default rows per surface, in the order they're offered. Continue Watching
-// is pinned first; every other row is unpinned, so Ether chooses per viewer which
-// of them show and where. The console preview also lists rows waiting to show.
+// Legacy templates identify starter rows during upgrades and seed unsaved pages.
 var (
 	trendingWeek = templateRow{kind: KindTrending, params: map[string]string{"window": "week"}, name: "Trending This Week"}
 
@@ -91,4 +89,17 @@ func (e *Engine) editableDefaultPage(ctx context.Context, page core.RowPage) cor
 		return e.pluginDefaultPlan(e.compilePlan(ctx, page, false, 0), candidates).page
 	}
 	return page
+}
+
+// defaultListRows gives the built-in progress and library feed rows a place
+// alongside the recommendation slots. Upgrades use the saved order instead.
+func defaultListRows(key core.PageKey, template []templateRow) []core.Row {
+	page := core.RowPage{Key: key, Rows: starterRows(key, template)}
+	convertPageSlots(&page)
+	for i := range template {
+		if template[i].kind == KindRecentlyAdded {
+			page.Rows[i].Source = core.RowSource{Kind: KindRecentlyAdded}
+		}
+	}
+	return page.Rows
 }

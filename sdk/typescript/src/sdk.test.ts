@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { readFileSync } from "node:fs";
 import {
   assertValidViewSpec,
   createCatalogTemplate,
@@ -78,6 +79,20 @@ test("settings decode and lint follow SPEC §5.5", () => {
   assert.equal(valid.settings.apiKey, "tok_1234");
   assert.equal(valid.settings.maxResults, 50);
   assert.equal(valid.settings.includeAdult, true);
+
+  const { schema: sharedSchema, cases } = JSON.parse(
+    readFileSync(
+      new URL("../testdata/settings-normalization.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  for (const { input, settings, errors } of cases) {
+    assert.deepEqual(
+      decodeSettings(sharedSchema, input),
+      { settings, errors },
+      JSON.stringify(input),
+    );
+  }
 });
 
 test("i18n helper resolves locale strings and falls back to base language", () => {

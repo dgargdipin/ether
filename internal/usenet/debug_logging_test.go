@@ -107,6 +107,16 @@ func TestDebugLoggingObservabilityAndCredentialRedaction(t *testing.T) {
 			t.Errorf("expected debug log %q in output:\n%s", want, out)
 		}
 	}
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "usenet: body fetched") {
+			continue
+		}
+		for _, field := range []string{"provider=", "pool_wait="} {
+			if !strings.Contains(line, field) {
+				t.Errorf("body fetched log missing %s:\n%s", field, line)
+			}
+		}
+	}
 	for _, secret := range []string{secretUser, secretPass, "a1@example", "a2@example", "a3@example", p1.Host, p2.Host} {
 		if strings.Contains(out, secret) {
 			t.Fatalf("debug log leaked sensitive or source-identifying value %q:\n%s", secret, out)

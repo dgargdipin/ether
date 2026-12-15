@@ -94,14 +94,14 @@ func TestQueryCredentialsNeverReachPlugin(t *testing.T) {
 
 	// Subsonic clients may POST every parameter form-encoded instead.
 	mgr.calls = nil
-	post := httptest.NewRequest(http.MethodPost, "/subsonic/rest/star.view?f=json", strings.NewReader("u=alice01&p=abcde-fghjk-mnpqr&id=tr-1&id=tr-2"))
+	post := httptest.NewRequest(http.MethodPost, "/subsonic/rest/star.view?f=json", strings.NewReader("u=alice01&p=abcde-fghjk-mnpqr&id=tr-1&id=tr-2&api_key=private"))
 	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(rec, post)
 	if rec.Code != 200 || len(mgr.calls) != 1 {
 		t.Fatalf("form post: status %d calls %d", rec.Code, len(mgr.calls))
 	}
-	if got := mgr.calls[0]; got.Query["p"] != "" || len(got.RepeatedQuery["id"]) != 2 || got.BodyBase64 != "" {
+	if got := mgr.calls[0]; got.Query["p"] != "" || got.Query["api_key"] != "" || len(got.RepeatedQuery["id"]) != 2 || got.BodyBase64 != "" {
 		t.Fatalf("form post reached the plugin as %+v", got)
 	}
 	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
@@ -111,7 +111,7 @@ func TestQueryCredentialsNeverReachPlugin(t *testing.T) {
 	for _, query := range []string{"u=alice01&p=wrong&f=json", "f=json"} {
 		mgr.calls = nil
 		rec := httptest.NewRecorder()
-		inst.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/subsonic/rest/ping.view?"+query, nil))
+		inst.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/subsonic/rest/ping.view?"+query+"&x-pLeX-ToKeN=private&f=json", nil))
 		if len(mgr.calls) != 1 {
 			t.Fatalf("%s: calls %d, want one unauthenticated relay", query, len(mgr.calls))
 		}
@@ -124,7 +124,7 @@ func TestQueryCredentialsNeverReachPlugin(t *testing.T) {
 				t.Fatalf("%s: unauthenticated relay carried %s", query, name)
 			}
 		}
-		if _, ok := got.Query["p"]; ok {
+		if got.Query["p"] != "" || got.Query["x-pLeX-ToKeN"] != "" || got.Query["f"] != "json" {
 			t.Fatalf("%s: credential parameter reached the plugin", query)
 		}
 	}

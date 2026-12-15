@@ -4,7 +4,6 @@ package retryafter
 import (
 	"math"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -20,11 +19,8 @@ func Parse(v string, now time.Time, limit time.Duration) (time.Duration, bool) {
 		return 0, false
 	}
 	var d time.Duration
-	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-		if n < 0 {
-			return 0, false
-		}
-		d = time.Duration(min(n, int64(math.MaxInt64/time.Second))) * time.Second
+	if n, ok := delaySeconds(v); ok {
+		d = time.Duration(n) * time.Second
 	} else if t, err := http.ParseTime(v); err == nil && t.After(now) {
 		d = t.Sub(now)
 	} else {
@@ -34,4 +30,18 @@ func Parse(v string, now time.Time, limit time.Duration) (time.Duration, bool) {
 		d = min(d, limit)
 	}
 	return d, true
+}
+
+// delaySeconds saturates at the largest whole-second duration and checks
+// the entire token, including any characters after saturation.
+func delaySeconds(v string) (int64, bool) {
+	const ceiling = int64(math.MaxInt64 / time.Second)
+	var n int64
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return 0, false
+		}
+		n = min(ceiling, n*10+int64(v[i]-'0'))
+	}
+	return n, v != ""
 }

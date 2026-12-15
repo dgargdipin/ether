@@ -164,6 +164,7 @@ func (h *Handler) frontendHealth(w http.ResponseWriter, r *http.Request) {
 // FrontendAPIKeys manages Jellyfin/Emby API keys for the owner console.
 type FrontendAPIKeys interface {
 	List(ctx context.Context, surface string) ([]frontend.APIKeyInfo, error)
+	Create(ctx context.Context, surface, appName string) (frontend.APIKeyInfo, string, error)
 	RevokeByID(ctx context.Context, surface string, id int64) error
 }
 
@@ -172,6 +173,13 @@ type frontendAPIKeyItem struct {
 	AppName   string     `json:"appName"`
 	CreatedAt time.Time  `json:"createdAt"`
 	LastUsed  *time.Time `json:"lastUsed,omitempty"`
+}
+
+type frontendAPIKeyCreated struct {
+	ID        int64     `json:"id"`
+	AppName   string    `json:"appName"`
+	CreatedAt time.Time `json:"createdAt"`
+	Secret    string    `json:"secret"`
 }
 
 func (h *Handler) frontendAPIKeys(w http.ResponseWriter, r *http.Request) {
@@ -203,6 +211,59 @@ func (h *Handler) frontendAPIKeys(w http.ResponseWriter, r *http.Request) {
 		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) frontendAPIKeyCreate(w http.ResponseWriter, r *http.Request) {
+	access, ok := RequestAccess(r.Context())
+	if !ok || !access.Owner || !h.isOwner(r, tokenFromRequest(r)) {
+		writeError(w, http.StatusForbidden, "forbidden", "Owner access required")
+		return
+	}
+	if h.deps.FrontendAPIKeys == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "API key management is unavailable")
+		return
+	}
+	id := r.PathValue("id")
+	if id != "jellyfin" && id != "emby" {
+		writeError(w, http.StatusNotFound, "not_found", "API keys are not supported for this front end")
+		return
+	}
+	var body struct {
+		AppName string `json:"appName"`
+	}
+	if err := decodeOptionalJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "Invalid API key request")
+		return
+	}
+	appName := strings.TrimSpace(body.AppName)
+	if appName == "" {
+		appName = "Console"
+	}
+	if len(appName) > 128 || strings.ContainsAny(appName, "\x00\r\n") {
+		writeError(w, http.StatusBadRequest, "invalid_app_name", "Application name must be 128 characters or fewer")
+		return
+	}
+	info, secret, err := h.deps.FrontendAPIKeys.Create(r.Context(), id, appName)
+	if err != nil {
+		if errors.Is(err, core.ErrUnauthorized) {
+			writeError(w, http.StatusForbidden, "forbidden", "Owner access required")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "api_keys_error", "Could not create API key")
+		return
+	}
+	setAuditNote(r, info.AppName, map[string]any{
+		"id":       info.ID,
+		"frontend": id,
+		"appName":  info.AppName,
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, frontendAPIKeyCreated{
+		ID:        info.ID,
+		AppName:   info.AppName,
+		CreatedAt: info.CreatedAt,
+		Secret:    secret,
+	})
 }
 
 func (h *Handler) frontendAPIKeyRevoke(w http.ResponseWriter, r *http.Request) {

@@ -57,6 +57,7 @@ type slot struct {
 func newPostedFile(idx int, f *nzb.File, segBase int, defPart func() int64) *postedFile {
 	n := f.SegmentCount()
 	pf := &postedFile{idx: idx, file: f, groups: f.Groups, segBase: segBase, defPart: defPart, name: f.Name}
+	pf.misses.SetPostedAt(f.Date)
 	pf.slots = make([]slot, n)
 	for _, s := range f.Segments {
 		if s.Number >= 1 && s.Number <= n {
@@ -448,7 +449,7 @@ func (pf *postedFile) fitsSlot(i int, seg *segData) bool {
 	if !seg.rangeExact {
 		return len(pf.slots) == 1 && (!pf.known || int64(len(seg.data)) == pf.size)
 	}
-	if seg.total != len(pf.slots) || (pf.known && seg.fileSize != pf.size) {
+	if (seg.total != 0 && seg.total != len(pf.slots)) || (pf.known && seg.fileSize != pf.size) {
 		return false
 	}
 	if s := pf.slots[i]; s.known && (s.begin != seg.begin || s.end != seg.end()) {

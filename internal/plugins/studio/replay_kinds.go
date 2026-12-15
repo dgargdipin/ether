@@ -108,7 +108,8 @@ func (r *Runner) replayKinds(ctx context.Context, target *resolvedTarget, _ Repl
 // sampleKind browses roots and the first root's children, bounded.
 func (r *Runner) sampleKind(ctx context.Context, target *resolvedTarget, decl plugins.MediaKindMeta) ([]KindSampleItem, *core.KindItem) {
 	browse := func(parentID, level string) []core.KindItem {
-		body, _ := json.Marshal(core.KindBrowseRequest{ParentID: parentID, Level: level, Limit: 10})
+		req := core.KindBrowseRequest{ParentID: parentID, Level: level, Limit: 10}
+		body, _ := json.Marshal(req)
 		resp, _, err := target.call(ctx, plugins.Request{
 			Method: http.MethodPost, Path: "/ether/v1/kinds/" + decl.Key + "/browse", Body: body,
 		})
@@ -116,8 +117,11 @@ func (r *Runner) sampleKind(ctx context.Context, target *resolvedTarget, decl pl
 			return nil
 		}
 		var page core.KindPage
-		if json.Unmarshal(resp.Body, &page) != nil {
+		if plugins.DecodeKindResponse(resp.Body, &page) != nil {
 			return nil
+		}
+		for i := range page.Items {
+			plugins.NormalizeKindBrowseItem(req, &page.Items[i])
 		}
 		return page.Items
 	}
@@ -160,7 +164,7 @@ func (r *Runner) dryRunResolve(ctx context.Context, target *resolvedTarget, decl
 		return nil
 	}
 	var res core.KindResolveResponse
-	if json.Unmarshal(resp.Body, &res) != nil {
+	if plugins.DecodeKindResponse(resp.Body, &res) != nil {
 		return nil
 	}
 	out := &KindResolveDryRun{ItemID: item.ID, Title: item.Title}

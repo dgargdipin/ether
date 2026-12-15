@@ -26,7 +26,7 @@ export interface TimelineElement {
   blockId?: string;
   sourceId?: string;
   pinned?: boolean;
-  breakPoints?: { atMs: number; source: string; confidence: number }[];
+  breakPoints?: { atMs: number; source: string; confidence?: number }[];
   art?: string;
   rule: string;
 }
@@ -196,6 +196,15 @@ export function mergeTimelineElements(
             ...element,
             start: Math.min(previous.start, element.start),
             end: Math.max(previous.end, element.end),
+            breakPoints:
+              previous.breakPoints || element.breakPoints
+                ? [previous, element].flatMap((part) =>
+                    (part.breakPoints ?? []).map((point) => ({
+                      ...point,
+                      atMs: point.atMs + part.start - Math.min(previous.start, element.start),
+                    })),
+                  )
+                : undefined,
             children:
               previous.children || element.children
                 ? mergeTimelineElements(previous.children ?? [], element.children ?? [])

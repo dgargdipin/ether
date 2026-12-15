@@ -28,7 +28,7 @@ func (s *Service) CollectionPosterCandidates(ctx context.Context, user *core.Use
 	var batchKeys []core.RatingKey
 	plainViewer := s.plainMemberViewer(user)
 	for _, key := range keys {
-		base, section := key.CollectionSection()
+		base, section := s.collectionSection(ctx, key)
 		row := rows[base.TMDB()]
 		if key.IsEphemeral() || base.Kind() != core.KindSmart || row == nil || !visible(row, user) ||
 			row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed" ||
@@ -56,7 +56,7 @@ func (s *Service) CollectionPosterCandidates(ctx context.Context, user *core.Use
 		if err != nil {
 			return nil, err
 		}
-		valid, err := s.mirror.ValidKeys(ctx, uniqueMemberKeys(served), false)
+		valid, err := s.validMemberKeys(ctx, uniqueMemberKeys(served), false)
 		if err != nil {
 			return nil, err
 		}
@@ -65,9 +65,9 @@ func (s *Service) CollectionPosterCandidates(ctx context.Context, user *core.Use
 			validSet[key] = true
 		}
 		for i, key := range batchKeys {
-			_, section := key.CollectionSection()
+			_, section := s.collectionSection(ctx, key)
 			var prefix []core.RatingKey
-			for _, member := range sectionKeys(served[i], section) {
+			for _, member := range s.sectionKeysFor(ctx, served[i], section) {
 				if validSet[member] {
 					prefix = append(prefix, member)
 					if len(prefix) == limit {
@@ -82,7 +82,7 @@ func (s *Service) CollectionPosterCandidates(ctx context.Context, user *core.Use
 	for _, prefix := range perCollection {
 		prefixes = append(prefixes, prefix)
 	}
-	titles, err := s.mirror.Titles(ctx, uniqueMemberKeys(prefixes))
+	titles, err := s.memberTitles(ctx, uniqueMemberKeys(prefixes), false)
 	if err != nil {
 		return nil, err
 	}

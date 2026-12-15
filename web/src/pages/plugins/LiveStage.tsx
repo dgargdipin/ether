@@ -1,6 +1,6 @@
 import { Switch } from "@braedonsaunders/appkit-ui";
 import { Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 import { ScreenPreview, usesScreens } from "./ScreenPreview";
@@ -351,6 +351,7 @@ export function NativePreview({
   epoch,
   onLiveSearch,
   saving,
+  empty,
 }: {
   projectId: string;
   template: string;
@@ -358,6 +359,7 @@ export function NativePreview({
   epoch?: number;
   onLiveSearch: (enabled: boolean) => Promise<boolean>;
   saving: boolean;
+  empty?: ReactNode;
 }) {
   const [guide, setGuide] = useState<GuideChannel[] | null>(null);
   const [catalog, setCatalog] = useState<CatalogPreview | null>(null);
@@ -463,7 +465,7 @@ export function NativePreview({
       />
     );
   }
-  return null;
+  return empty ?? null;
 }
 
 /**

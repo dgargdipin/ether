@@ -22,19 +22,9 @@ CREATE TABLE IF NOT EXISTS plugins_catalogue_index (
   signature  TEXT NOT NULL DEFAULT '',
   fetched_at INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS plugins_catalogue_entries (
-  id         TEXT PRIMARY KEY,
-  name       TEXT NOT NULL,
-  summary    TEXT NOT NULL DEFAULT '',
-  kind       TEXT NOT NULL DEFAULT '',
-  category   TEXT NOT NULL DEFAULT '',
-  revoked    INTEGER NOT NULL DEFAULT 0,
-  reason     TEXT NOT NULL DEFAULT '',
-  entry_json TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
-);
 `)
 	store.Register("plugins_catalogue", 2, `ALTER TABLE plugins_catalogue_index ADD COLUMN source_hash TEXT NOT NULL DEFAULT '';`)
+	store.Register("plugins_catalogue", 3, `DROP TABLE IF EXISTS plugins_catalogue_entries;`)
 }
 
 type cacheStore struct {
@@ -73,7 +63,14 @@ func (s *cacheStore) save(ctx context.Context, idx Index, rawJSON []byte, sig st
 		return nil
 	}
 	unix := fetchedAt.Unix()
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Shutdown cancels the catalogue refresh and waits for it to return.
+	// Keep the connection checked out until any automatic rollback finishes.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -105,25 +102,6 @@ ON CONFLICT (id) DO UPDATE SET
   fetched_at = excluded.fetched_at,
   source_hash = excluded.source_hash`, string(rawJSON), sig, unix, sourceHash(source)); err != nil {
 		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM plugins_catalogue_entries`); err != nil {
-		return err
-	}
-	for _, e := range idx.Entries {
-		entryBytes, err := json.Marshal(e)
-		if err != nil {
-			return err
-		}
-		rev := 0
-		if e.Revoked {
-			rev = 1
-		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO plugins_catalogue_entries (id, name, summary, kind, category, revoked, reason, entry_json, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			e.ID, e.Name, e.Summary, e.Kind, e.Category, rev, e.Reason, string(entryBytes), unix); err != nil {
-			return err
-		}
 	}
 	return tx.Commit()
 }

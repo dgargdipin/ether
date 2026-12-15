@@ -2,6 +2,8 @@ package experience
 
 import (
 	"context"
+	"slices"
+
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -265,5 +267,56 @@ func TestRecursiveCustomLibraryCarriesScopeAndVirtualSectionAccess(t *testing.T)
 	})
 	if err != nil || len(favRec.Items) != 1 || favRec.Items[0].Key != animeEp.Key {
 		t.Fatalf("favorite recursive = %+v (%v)", favRec, err)
+	}
+}
+
+func TestCustomEpisodeListingReadsOnlyAPage(t *testing.T) {
+	v := &core.User{ID: 1, IsOwner: true}
+	show := core.Title{Key: core.ShowKey(9), Type: core.TypeShow, Title: "Series"}
+	episode := core.Title{Key: core.EpisodeKey(9, 1, 1), Type: core.TypeEpisode, ShowKey: show.Key, Title: "Episode"}
+	hidden := core.EpisodeKey(9, 0, 1)
+	const total = 120000
+	candidateBudget := 32
+	s := &Service{d: ServiceDeps{
+		Active:     func(context.Context, int64) (*core.User, error) { return v, nil },
+		Libraries:  []Library{{ID: 2, Type: core.TypeShow}},
+		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 2, true }},
+		Browse: func(_ context.Context, q core.BrowseQuery) (core.Page, error) {
+			candidateBudget -= q.Limit
+			if q.Limit <= 0 || candidateBudget < 0 || q.Filter.Type != core.TypeEpisode {
+				t.Fatalf("episode listing exceeded its candidate budget: %+v", q)
+			}
+			if !q.SortLastViewed || q.Filter.Group == nil || !slices.Contains(q.Filter.ExcludeKeys, hidden) {
+				t.Fatalf("episode query omitted watch order, watch filter or the layout exclusion: %+v", q)
+			}
+			return core.Page{Items: []core.Title{episode}, Total: total, TotalExact: true}, nil
+		},
+		PageExclusions: func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+			return LibraryPageExclusions{AvailabilityInSQL: true}
+		},
+		ParentTitles: func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			return map[core.RatingKey]core.Title{show.Key: show}, nil
+		},
+		Grandchildren: func(context.Context, *core.User, core.RatingKey) ([]core.Title, error) {
+			t.Fatal("episode listing expanded a series")
+			return nil, nil
+		},
+		StoredEpisodes: StoredEpisodeDeps{
+			Page:       func(context.Context, core.Filter, core.RatingKey, int) ([]core.Title, error) { return nil, nil },
+			Count:      func(context.Context, core.Filter) (int, error) { return 0, nil },
+			Unranked:   func(context.Context) (bool, error) { return true, nil },
+			Customized: func(context.Context, *core.User) (bool, error) { return true, nil },
+			HiddenSpecials: func(context.Context, *core.User) ([]core.RatingKey, error) {
+				return []core.RatingKey{hidden}, nil
+			},
+		},
+	}}
+	played := true
+	page, err := s.LibraryItems(context.Background(), v, core.Device{}, "", frontend.ItemQuery{
+		Types: []core.MediaType{core.TypeEpisode}, Recursive: true, Limit: 1,
+		Sort: core.SortPlayed, Desc: true, Watched: &played,
+	})
+	if err != nil || len(page.Items) != 1 || page.Items[0].Key != episode.Key || page.Total != total {
+		t.Fatalf("page=%+v err=%v", page, err)
 	}
 }

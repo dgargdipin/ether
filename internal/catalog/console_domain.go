@@ -51,10 +51,9 @@ func (c *Catalog) consoleYearEmpty(ctx context.Context, f core.Filter) (bool, er
 		query, args := c.consoleYearProbe(typ, 1, from, to)
 		var key int64
 		err := c.db.QueryRowContext(ctx, query, args...).Scan(&key)
-		if errors.Is(err, sql.ErrNoRows) && typ == core.TypeMovie && upcoming {
-			// Any non-adult, unmirrored movie in this range might qualify
-			// as upcoming. Keep release and popularity checks in the page
-			// query so this probe can stop at the first index entry.
+		if errors.Is(err, sql.ErrNoRows) && (ownedLibrarySource(f) || typ == core.TypeMovie && upcoming) {
+			// Owned titles can fall below the streamed catalogue's floor.
+			// An unmirrored movie can also qualify as upcoming.
 			query, args := c.consoleYearProbe(typ, 0, from, to)
 			err = c.db.QueryRowContext(ctx, query, args...).Scan(&key)
 		}

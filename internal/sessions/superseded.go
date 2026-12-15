@@ -16,6 +16,8 @@ import (
 // Caller holds b.mu. Keeping a bounded tombstone makes late progress and
 // duplicate stops harmless without retaining grants or upstream credentials.
 func (b *Broker) rememberRetiredLocked(s *brokerSession) {
+	s.uploadReservation.Release()
+	b.releaseIndependentPlayer(s)
 	now := b.deps.Now()
 	for id, r := range b.retired {
 		if !r.until.After(now) {
@@ -29,6 +31,15 @@ func (b *Broker) rememberRetiredLocked(s *brokerSession) {
 		}
 	}
 	b.retired[s.public.ID] = retiredSession{viewerID: s.public.ViewerID, protocol: s.public.Protocol, deviceID: s.public.Device.ID, item: s.public.Item, until: now.Add(2 * time.Hour)}
+}
+
+func (b *Broker) releaseIndependentPlayer(s *brokerSession) {
+	if s.playbackID != "" {
+		b.owners.releaseFor(s.ownerSurface(), s.public.ViewerID, s.clientID, s.public.Item, s.playbackID)
+		if b.policy(s.public.Protocol).ExternalAdmission {
+			b.owners.releaseFor("", s.public.ViewerID, s.clientID, s.public.Item, s.playbackID)
+		}
+	}
 }
 
 // collectSupersededLocked keeps one active playback for a viewer, surface and
@@ -54,6 +65,19 @@ func (b *Broker) collectSupersededLocked(replacement *brokerSession) []*brokerSe
 		if replacement.multiviewGroup != "" && s.multiviewGroup == replacement.multiviewGroup && s.multiviewTile != replacement.multiviewTile {
 			continue
 		}
+		if s.public.Item == replacement.public.Item && !s.live && !replacement.live {
+			if s.public.StaticRead || s.discAuthored || replacement.discAuthored {
+				continue
+			}
+			if s.confirmedPlayback && s.playbackID != "" && replacement.playbackID != "" &&
+				s.playbackID != replacement.playbackID && s.public.Protocol == replacement.public.Protocol {
+				b.owners.retainFor(s.ownerSurface(), s.public.ViewerID, s.clientID, s.public.Item, s.playbackID)
+				if b.policy(s.public.Protocol).ExternalAdmission {
+					b.owners.retainFor("", s.public.ViewerID, s.clientID, s.public.Item, s.playbackID)
+				}
+				continue
+			}
+		}
 		delete(b.sessions, id)
 		b.rememberRetiredLocked(s)
 		if r, ok := b.retired[id]; ok {
@@ -63,6 +87,42 @@ func (b *Broker) collectSupersededLocked(replacement *brokerSession) []*brokerSe
 		old = append(old, s)
 	}
 	return old
+}
+
+// retireAbandonedSources closes delivery attempts that have no remaining
+// broker binding. Plex can open these sources while selecting or retrying a
+// part. Serving a buffer (or inheriting a pause at the resume offset) does
+// not establish that a player ever played the source.
+// The caller holds the owner gate, which also serializes plan and session leases.
+func (b *Broker) retireAbandonedSources(current *brokerSession, opened time.Time) {
+	if current.clientID == "" || current.live || current.discAuthored || current.public.StaticRead || current.public.Protocol == "webdav" {
+		return
+	}
+	// These sessions may live outside the broker's lease table. Snapshot
+	// playback outside b.mu, then check leases before stopping a source.
+	for _, s := range b.deps.Playback.Sessions() {
+		if s == nil || s.ID == current.playID || s.UserID != current.public.ViewerID ||
+			s.ClientID != current.clientID || s.Key != current.public.Item || s.Client.Protocol != current.public.Protocol ||
+			s.IndependentRead || s.Client.StaticRead || s.PlaybackGroup != "" || s.LiveChannel != nil ||
+			(s.PreparedOnly && s.BytesServed == 0 && s.ViewerState == "") ||
+			s.StartedAt.After(opened) || s.Watched > 0 || s.ViewerState == "playing" {
+			continue
+		}
+		b.mu.Lock()
+		inUse := b.sourceLeases[s.ID] != nil
+		if !inUse {
+			for _, entry := range b.sessions {
+				if entry.playID == s.ID {
+					inUse = true
+					break
+				}
+			}
+		}
+		b.mu.Unlock()
+		if !inUse {
+			b.deps.Playback.Stop(s.ID)
+		}
+	}
 }
 
 func separatePlexPlayers(a, b *brokerSession) bool {
@@ -194,6 +254,9 @@ func (b *Broker) reuseDirectFileSession(v *core.Viewer, req frontend.OpenRequest
 		s.versionAdmission = p.versionAdmission
 		s.opts = p.request.Intent.Options
 		s.decision = p.decision
+		if p.request.Intent.PlaybackInfoPlay {
+			s.playbackInfoAt = b.deps.Now()
+		}
 		s.manualSubtitle = s.manualSubtitle || p.request.Intent.SubtitleSet || (p.request.Intent.Hints != nil && p.request.Intent.Hints.ManualSubtitle)
 		if entry, ok := b.bindings.Get(s.public.ID); ok {
 			entry.Requested, entry.Opts, entry.Decision, entry.UpdatedAt = p.request.Intent, s.opts, s.decision, b.deps.Now()

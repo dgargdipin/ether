@@ -2,10 +2,12 @@ package plex
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -95,5 +97,90 @@ func TestHistoryListMetadataIdentity(t *testing.T) {
 	rec := f.get(t, "/status/sessions/history/all?type=1&metadataItemID="+pl.Key.String(), "X-Plex-Token", friendToken)
 	if rec.Code != 404 {
 		t.Fatalf("private playlist visible: %d", rec.Code)
+	}
+}
+
+// pagedHistoryState answers QueryHistory the way the state store does:
+// newest first, then Offset and Limit applied to the stored rows.
+type pagedHistoryState struct{ historyState }
+
+func (p pagedHistoryState) QueryHistory(_ context.Context, q core.HistoryQuery) ([]core.HistoryEntry, error) {
+	rows := p.hist
+	if q.Offset >= len(rows) {
+		return nil, nil
+	}
+	rows = rows[q.Offset:]
+	if q.Limit > 0 && q.Limit < len(rows) {
+		rows = rows[:q.Limit]
+	}
+	return rows, nil
+}
+func (p pagedHistoryState) HistoryByID(context.Context, int64, int64) (core.HistoryEntry, error) {
+	return core.HistoryEntry{}, nil
+}
+func (p pagedHistoryState) DeleteHistory(context.Context, int64, int64) error { return nil }
+
+// A client paging by X-Plex-Container-Start gets consecutive pages and the
+// real total, not page one repeated with totalSize equal to the page size.
+func TestHistoryHonoursContainerPaging(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	const n = 5
+	var rows []core.HistoryEntry
+	for i := 0; i < n; i++ {
+		rows = append(rows, core.HistoryEntry{ID: int64(i + 1), UserID: ownerUser.ID, Key: fightClub.Key, ViewedAt: fixedNow.Add(-time.Duration(i) * time.Hour), ViewType: 1})
+	}
+	f.srv.setState(pagedHistoryState{historyState{fakeState: f.state, hist: rows}})
+	page := func(query string) (ids []string, total int, offset *int) {
+		t.Helper()
+		rec := f.get(t, "/status/sessions/history/all?type=1&"+query, jsonAccept...)
+		if rec.Code != 200 {
+			t.Fatalf("%s: status %d: %s", query, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			MediaContainer struct {
+				TotalSize int `json:"totalSize"`
+				Offset    *int
+				Metadata  []struct {
+					HistoryKey string `json:"historyKey"`
+				}
+			}
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range body.MediaContainer.Metadata {
+			ids = append(ids, m.HistoryKey)
+		}
+		return ids, body.MediaContainer.TotalSize, body.MediaContainer.Offset
+	}
+	var seen []string
+	for start := 0; start < n; start += 2 {
+		ids, total, offset := page(fmt.Sprintf("X-Plex-Container-Start=%d&X-Plex-Container-Size=2", start))
+		if total != n {
+			t.Errorf("start %d: totalSize = %d, want %d", start, total, n)
+		}
+		if offset == nil || *offset != start {
+			t.Errorf("start %d: offset = %v", start, offset)
+		}
+		if want := min(2, n-start); len(ids) != want {
+			t.Errorf("start %d: %d rows, want %d", start, len(ids), want)
+		}
+		seen = append(seen, ids...)
+	}
+	if len(seen) != n {
+		t.Fatalf("pages returned %v, want %d distinct rows", seen, n)
+	}
+	for i, id := range seen {
+		if want := fmt.Sprintf("/status/sessions/history/%d", i+1); id != want {
+			t.Errorf("row %d = %s, want %s", i, id, want)
+		}
+	}
+	// The legacy offset parameter still works, and no paging keeps every row.
+	if ids, _, _ := page("offset=3"); len(ids) != 2 || ids[0] != "/status/sessions/history/4" {
+		t.Errorf("offset=3: %v", ids)
+	}
+	if ids, total, offset := page(""); len(ids) != n || total != n || offset != nil {
+		t.Errorf("unpaged: %d rows, total %d, offset %v", len(ids), total, offset)
 	}
 }

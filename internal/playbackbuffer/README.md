@@ -36,11 +36,14 @@ H.264 Annex B, and ADTS AAC. It validates table CRCs, transport continuity,
 PES lengths, timestamp markers, and supported elementary framing. Each track
 reports raw 33-bit PES PTS/DTS in 90,000 Hz ticks. LastPTS is the maximum
 observed PES timestamp, not the final AAC frame inside that PES or its end time. Clock wrap, discontinuity, unsupported
-tracks, malformed structure and incomplete PES deny verified facts. Zero-length
-video PES is unsupported because packet-aligned truncation is otherwise
-ambiguous; recovery CPU output must use `-omit_video_pes_length 0`, and oversized
-video PES is likewise unsupported. fMP4 and init bytes can be retained and
-ordinarily published but never authorize a recovery transition.
+tracks, malformed structure and bounded PES length mismatches deny verified facts.
+Ordinary playback accepts H.264 PES with an omitted length. In this case
+`Facts.UnboundedPES` records that the enclosing transport cannot distinguish a
+whole video PES from one missing its final continuation. Buffered HTTP delivery
+independently checks the worker's expected response length and completed read.
+Store transitions require declared PES lengths at the boundary and throughout
+the staged batch. Recovery CPU output can use `-omit_video_pes_length 0`.
+fMP4 and init bytes can be retained and ordinarily published.
 
 `Facts.Verified` certifies these structural observations only. H.264 independence
 means that SPS/PPS precede the first VCL and that first VCL is IDR. It does not
@@ -49,8 +52,9 @@ Config hashes compare the actual observed SPS/PPS or ADTS configuration bytes.
 ADTS validation does not decode audio samples. Arbitrary codec corruption can be
 undetectable at this structural layer; these are not decoded-media certificates.
 
-A transition requires equal track identities/configurations, independent incoming
-tracks, and strictly advancing observed timestamps. It does **not** establish
+A transition requires matching declared PES lengths, equal track
+identities/configurations, independent incoming tracks, and strictly advancing
+observed timestamps. It does **not** establish
 sample-end duration, gap-free continuity, AV synchronization, a shared title
 clock, client receipt, client retention, decoded output, or seamless playback.
 Higher-level recovery acceptance must validate those separately. HTTP completion

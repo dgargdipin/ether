@@ -17,6 +17,13 @@ func TestPreviewNamesEtherRowsBySource(t *testing.T) {
 	h.users.users = []core.User{*viewer}
 	movie := core.Title{Key: core.MovieKey(77901), Title: "Movie", Type: core.TypeMovie}
 	episode := core.Title{Key: core.EpisodeKey(77902, 1, 1), Title: "Episode", Type: core.TypeEpisode}
+	// Give these independent sources distinct titles. This tests placement,
+	// while the composed dedupe test covers intentionally shared titles.
+	rediscover := core.Title{Key: core.MovieKey(77903), Type: core.TypeMovie}
+	review := core.Title{Key: core.MovieKey(77904), Type: core.TypeMovie}
+	channel := core.Title{Key: core.LocalKey(77905), Type: "live"}
+	coming := core.Title{Key: core.MovieKey(77906), Type: core.TypeMovie}
+	saved := core.Title{Key: core.ShowKey(77907), Type: core.TypeShow}
 	watchlist := prow(KindWatchlist, core.PlacementAuto, 0)
 	watchlist.Source.Params = map[string]string{core.WatchlistSplitParam: "true"}
 	shelves := []struct {
@@ -25,12 +32,12 @@ func TestPreviewNamesEtherRowsBySource(t *testing.T) {
 	}{
 		{core.Hub{ID: "availability.movies", Title: "Newly available movies", Items: []core.Title{movie}}, KindNewlyAvailMovies},
 		{core.Hub{ID: "availability.episodes", Title: "Newly available episodes", Items: []core.Title{episode}}, KindNewlyAvailEpisodes},
-		{core.Hub{ID: "discovery.rediscover", Title: "Rediscover", Items: []core.Title{movie}}, KindRediscover},
-		{core.Hub{ID: "discovery.review.2025", Title: "Your 2025 in Review", Items: []core.Title{movie}}, KindYearReview},
-		{core.Hub{ID: "live", Title: "On Now", Items: []core.Title{movie}}, KindLive},
-		{core.Hub{ID: "watchlist." + watchlist.ID + ".coming", Title: "Watchlist coming", Items: []core.Title{movie}}, KindWatchlist},
+		{core.Hub{ID: "discovery.rediscover", Title: "Rediscover", Items: []core.Title{rediscover}}, KindRediscover},
+		{core.Hub{ID: "discovery.review.2025", Title: "Your 2025 in Review", Items: []core.Title{review}}, KindYearReview},
+		{core.Hub{ID: "live", Title: "On Now", Items: []core.Title{channel}}, KindLive},
+		{core.Hub{ID: "watchlist." + watchlist.ID + ".coming", Title: "Watchlist coming", Items: []core.Title{coming}}, KindWatchlist},
 	}
-	available := core.Hub{ID: "watchlist." + watchlist.ID + ".available", Title: "Watchlist available", Items: []core.Title{episode}}
+	available := core.Hub{ID: "watchlist." + watchlist.ID + ".available", Title: "Watchlist available", Items: []core.Title{saved}}
 	includeAvailable := true
 	h.e.SetExtraHomeRows(func(context.Context, *core.User, core.HubContext, string, int) []core.Hub {
 		var hubs []core.Hub
@@ -47,7 +54,7 @@ func TestPreviewNamesEtherRowsBySource(t *testing.T) {
 		for _, shelf := range shelves[:len(shelves)-1] {
 			p.Rows = append(p.Rows, prow(shelf.kind, core.PlacementAuto, 0))
 		}
-		p.Length.Rows = 20
+
 		return p
 	}
 	preview := func(p core.RowPage, as *core.User) []core.HomeRow {
@@ -161,7 +168,7 @@ func TestPreviewSourceKindKeepsParamSources(t *testing.T) {
 	}
 }
 
-func TestContinuePreviewArtwork(t *testing.T) {
+func TestEpisodePreviewArtwork(t *testing.T) {
 	show := core.Title{Key: core.ShowKey(101), PosterPath: "/show.jpg"}
 	episode := core.Title{
 		Key: core.EpisodeKey(101, 1, 1), Type: core.TypeEpisode,
@@ -172,8 +179,13 @@ func TestContinuePreviewArtwork(t *testing.T) {
 	e := Engine{catalog: &fakeCatalog{
 		titles: map[core.RatingKey]core.Title{show.Key: show}, calls: map[string]int{},
 	}}
-	rows := []core.HomeRow{{Kind: KindContinue, Items: items}, {Kind: KindUpNext, Items: items}}
-	e.applyContinuePreviewArtwork(context.Background(), rows)
+	rows := []core.HomeRow{
+		{Kind: KindContinue, Items: items},
+		{Kind: KindUpNext, Items: items},
+		{Kind: KindNewlyAvailEpisodes, Items: items},
+		{Kind: KindNewlyAvailEpisodes, Items: items, Present: core.RowPresentation{Card: "landscape"}},
+	}
+	e.applyEpisodePreviewArtwork(context.Background(), rows)
 
 	if got := rows[0].Items[0]; got.PosterPath != show.PosterPath || got.BackdropPath != episode.StillPath || got.Key != episode.Key {
 		t.Fatalf("Continue Watching episode = %+v", got)
@@ -181,8 +193,16 @@ func TestContinuePreviewArtwork(t *testing.T) {
 	if got := rows[0].Items[1]; got.PosterPath != movie.PosterPath || got.BackdropPath != movie.BackdropPath {
 		t.Fatalf("Continue Watching movie = %+v", got)
 	}
-	if got := rows[1].Items[0]; got.PosterPath != episode.PosterPath || got.BackdropPath != episode.BackdropPath {
-		t.Fatalf("artwork changed elsewhere = %+v", got)
+	if got := rows[2].Items[0]; got.PosterPath != show.PosterPath || got.StillPath != episode.StillPath || got.Key != episode.Key {
+		t.Fatalf("portrait episode = %+v", got)
+	}
+	for _, i := range []int{1, 3} {
+		if got := rows[i].Items[0]; got.PosterPath != episode.PosterPath || got.BackdropPath != episode.BackdropPath {
+			t.Fatalf("landscape artwork changed = %+v", got)
+		}
+	}
+	if items[0].PosterPath != episode.PosterPath {
+		t.Fatalf("mutated original artwork: %+v", items[0])
 	}
 }
 

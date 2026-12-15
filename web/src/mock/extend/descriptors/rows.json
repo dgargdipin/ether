@@ -223,7 +223,7 @@
       "source": "Short on Time"
     },
     "hint": {
-      "source": "Shorter films and episodes, fitted to how long the viewer usually watches in this context."
+      "source": "Shorter titles that fit the time the viewer usually has to watch."
     },
     "group": "foryou",
     "order": 130,
@@ -277,7 +277,7 @@
       "source": "Fans of What You Watch Also Loved"
     },
     "hint": {
-      "source": "Titles popular with people who enjoyed the same films and shows as this viewer."
+      "source": "Titles popular with people who enjoyed the same titles as this viewer."
     },
     "group": "foryou",
     "order": 160,
@@ -313,7 +313,7 @@
       "source": "Trending"
     },
     "hint": {
-      "source": "Titles trending on TMDB in the time you choose."
+      "source": "Titles trending on TMDB today or this week."
     },
     "group": "trending",
     "order": 180,
@@ -403,7 +403,7 @@
       "source": "Airing"
     },
     "hint": {
-      "source": "Shows with an episode airing today or this week, if any match the time you choose."
+      "source": "Shows with an episode airing today or this week."
     },
     "group": "new",
     "order": 230,
@@ -457,7 +457,7 @@
       "source": "Recently Added"
     },
     "hint": {
-      "source": "The latest additions to your libraries, if there are any."
+      "source": "For catalog titles, movies use their release date. Shows use the latest aired episode’s date, or the show’s first air date if no episode date is known."
     },
     "group": "new",
     "order": 260,
@@ -601,7 +601,7 @@
       "source": "Top Rated in a Genre"
     },
     "hint": {
-      "source": "The best-rated titles in each of the viewer's favourite genres, films and series separately."
+      "source": "The best-rated titles in each of the viewer’s favourite genres."
     },
     "group": "top",
     "order": 340,
@@ -829,6 +829,24 @@
   },
   {
     "kind": "rowSource",
+    "id": "picked-by-ether",
+    "owner": "builtin",
+    "label": {
+      "source": "Picked by Ether"
+    },
+    "hint": {
+      "source": "Ether chooses a row here for each viewer"
+    },
+    "group": "picked-by-ether",
+    "order": 470,
+    "meta": {
+      "hubId": "picked-by-ether",
+      "rowKind": "picked-by-ether",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
     "id": "featured-banner",
     "owner": "builtin",
     "label": {
@@ -838,7 +856,7 @@
       "source": "Featured titles above the rows on Vela Home."
     },
     "group": "foryou",
-    "order": 470,
+    "order": 480,
     "meta": {
       "hubId": "featured-banner",
       "rowKind": "featured-banner",
@@ -856,7 +874,7 @@
       "source": "Movies coming to cinemas or streaming in the next few months, if any match your filters."
     },
     "group": "new",
-    "order": 480,
+    "order": 490,
     "meta": {
       "hubId": "upcoming",
       "rowKind": "upcoming",
@@ -874,7 +892,7 @@
       "source": "What's on your Live TV channels right now."
     },
     "group": "live",
-    "order": 490,
+    "order": 500,
     "meta": {
       "hubId": "live",
       "rowKind": "live",
@@ -892,7 +910,7 @@
       "source": "Titles on the viewer’s watchlist."
     },
     "group": "keep",
-    "order": 500,
+    "order": 510,
     "meta": {
       "hubId": "watchlist",
       "rowKind": "watchlist",
@@ -910,7 +928,7 @@
       "source": "Movies that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 510,
+    "order": 520,
     "meta": {
       "hubId": "newly-available-movies",
       "rowKind": "newly-available-movies",
@@ -928,7 +946,7 @@
       "source": "Episodes that became playable on this server in the time you choose, newest first, if any are still available."
     },
     "group": "new",
-    "order": 520,
+    "order": 530,
     "meta": {
       "hubId": "newly-available-episodes",
       "rowKind": "newly-available-episodes",
@@ -946,7 +964,7 @@
       "source": "Favourites the viewer hasn't returned to in a long while."
     },
     "group": "foryou",
-    "order": 530,
+    "order": 540,
     "meta": {
       "hubId": "rediscover",
       "rowKind": "rediscover",
@@ -964,7 +982,7 @@
       "source": "The viewer's year in titles."
     },
     "group": "foryou",
-    "order": 540,
+    "order": 550,
     "meta": {
       "hubId": "year-in-review",
       "rowKind": "year-in-review",
@@ -979,10 +997,10 @@
       "source": "Collection"
     },
     "hint": {
-      "source": "One of your collections."
+      "source": "A collection on this server."
     },
     "group": "collections",
-    "order": 550,
+    "order": 560,
     "meta": {
       "hubId": "collection",
       "rowKind": "collection",
@@ -1000,7 +1018,7 @@
       "source": "Show collections as clickable cards."
     },
     "group": "collections",
-    "order": 560,
+    "order": 570,
     "meta": {
       "hubId": "collection-cards",
       "rowKind": "collection-cards",
@@ -1018,7 +1036,7 @@
       "source": "A row a plugin draws in Vela (Sports Tonight). Only in Vela."
     },
     "group": "plugins",
-    "order": 570,
+    "order": 580,
     "meta": {
       "hubId": "surface",
       "rowKind": "surface",
@@ -1036,7 +1054,7 @@
       "source": "A shelf this library's plugin declares."
     },
     "group": "plugins",
-    "order": 580,
+    "order": 590,
     "meta": {
       "hubId": "shelf",
       "rowKind": "shelf",
@@ -1054,10 +1072,28 @@
       "source": "The library's playlists."
     },
     "group": "keep",
-    "order": 590,
+    "order": 600,
     "meta": {
       "hubId": "library-playlists",
       "rowKind": "library-playlists",
+      "source": "engine"
+    }
+  },
+  {
+    "kind": "rowSource",
+    "id": "seasonal",
+    "owner": "builtin",
+    "label": {
+      "source": "Seasonal"
+    },
+    "hint": {
+      "source": "Movies and shows for the current holiday."
+    },
+    "group": "collections",
+    "order": 610,
+    "meta": {
+      "hubId": "seasonal",
+      "rowKind": "seasonal",
       "source": "engine"
     }
   }

@@ -40,8 +40,43 @@ func RenderTemplate(tmpl string, ctx EvalContext) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return renderParsedTemplate(nodes, ctx, 0)
+}
+
+// TemplatePreview reports syntax errors separately from failed sample rendering.
+type TemplatePreview struct {
+	Text        *string `json:"text,omitempty"`
+	SyntaxError string  `json:"syntaxError,omitempty"`
+	Unavailable bool    `json:"unavailable,omitempty"`
+}
+
+// PreviewTemplate checks the same parsed template used at runtime, optionally
+// rendering it with sample data. Cap the preview without limiting live runs.
+func PreviewTemplate(tmpl string, ctx *EvalContext) TemplatePreview {
+	nodes, err := parseTemplate(tmpl)
+	if err != nil {
+		return TemplatePreview{SyntaxError: strings.TrimPrefix(err.Error(), "flows: ")}
+	}
+	if ctx == nil {
+		return TemplatePreview{}
+	}
+	text, err := renderParsedTemplate(nodes, *ctx, 64<<10)
+	if err != nil {
+		return TemplatePreview{Unavailable: true}
+	}
+	return TemplatePreview{Text: &text}
+}
+
+func renderParsedTemplate(nodes []tmplNode, ctx EvalContext, limit int) (string, error) {
 	var b strings.Builder
-	if err := renderTemplateNodes(&b, nodes, ctx); err != nil {
+	write := func(text string) error {
+		if limit > 0 && len(text) > limit-b.Len() {
+			return fmt.Errorf("flows: template preview is too long")
+		}
+		b.WriteString(text)
+		return nil
+	}
+	if err := renderTemplateNodes(write, nodes, ctx); err != nil {
 		return "", err
 	}
 	return b.String(), nil
@@ -333,11 +368,13 @@ func parseCondLiteral(raw string) (any, error) {
 	return nil, fmt.Errorf("flows: invalid template condition literal %q (quote strings with \"...\")", raw)
 }
 
-func renderTemplateNodes(b *strings.Builder, nodes []tmplNode, ctx EvalContext) error {
+func renderTemplateNodes(write func(string) error, nodes []tmplNode, ctx EvalContext) error {
 	for _, n := range nodes {
 		switch n.kind {
 		case tmplText:
-			b.WriteString(n.text)
+			if err := write(n.text); err != nil {
+				return err
+			}
 		case tmplExpr:
 			val, found := ResolvePath(n.path, ctx)
 			if !found {
@@ -350,7 +387,9 @@ func renderTemplateNodes(b *strings.Builder, nodes []tmplNode, ctx EvalContext) 
 					return err
 				}
 			}
-			b.WriteString(formatTemplateValue(val))
+			if err := write(formatTemplateValue(val)); err != nil {
+				return err
+			}
 		case tmplCond:
 			matched := evalCondExpr(n.cond, ctx)
 			if n.unless {
@@ -360,7 +399,7 @@ func renderTemplateNodes(b *strings.Builder, nodes []tmplNode, ctx EvalContext) 
 			if matched {
 				body = n.thenBody
 			}
-			if err := renderTemplateNodes(b, body, ctx); err != nil {
+			if err := renderTemplateNodes(write, body, ctx); err != nil {
 				return err
 			}
 		}

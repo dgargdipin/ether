@@ -193,7 +193,7 @@ func TestPinUpkeepMissingChangesNothingElse(t *testing.T) {
 	if entries, n, err := svc.Blocklist(ctx, BlockFilter{}); err != nil || n != 0 || len(entries) != 0 {
 		t.Fatalf("blocklist after upkeep: %d %v", n, err)
 	}
-	if !svc.preferenceEligible(p.TitleKey, r) || svc.recentlyFailedRelease(r) {
+	if svc.recentlyFailedRelease(r) {
 		t.Fatal("upkeep made the preference ineligible")
 	}
 	if id, ok := svc.PreferredRelease(core.ResolveRequest{Title: &core.Title{Key: p.TitleKey, Type: core.TypeMovie}}); id != "t1" || !ok {

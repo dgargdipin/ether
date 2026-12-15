@@ -62,6 +62,51 @@ func TestVideoTranscodingOffPrefersDirectlyPlayableRelease(t *testing.T) {
 	}
 }
 
+func TestVelaOriginalDecodersKeepUHDInSourceSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, codec, releaseName string
+		decoders                 []string
+		maxHeight                int
+		playable                 bool
+	}{
+		{"Chrome HEVC", "hevc", "x265", []string{"h264", "hevc", "av1"}, 0, true},
+		{"Chrome AV1", "av1", "AV1", []string{"h264", "hevc", "av1"}, 0, true},
+		{"Firefox AV1", "av1", "AV1", []string{"h264", "av1"}, 0, true},
+		{"Firefox HEVC", "hevc", "x265", []string{"h264", "av1"}, 0, false},
+		{"declared 1080p limit", "hevc", "x265", []string{"h264", "hevc"}, 1080, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testCfg()
+			cfg.Quality.Default = "4K"
+			cfg.Transcode.VideoTranscoding = "off"
+			source := rel("uhd", "The.Signal.1999.2160p.WEB-DL."+tc.releaseName+".AAC-GRP", 20000)
+			svc := New(&fakeIndexer{releases: []core.Release{source}}, nil, nil, cfg, Options{})
+			t.Cleanup(func() { _ = svc.Close() })
+			caps := core.ClientCaps{
+				Protocol: "vela", Product: "Vela", Platform: "web", MaxHeight: tc.maxHeight,
+				VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, Containers: []string{"mp4"},
+				OriginalPlayback: &core.OriginalPlaybackCapabilities{
+					Version: 1, Range: true, DemuxContainers: []string{"mkv", "mp4"},
+					VideoDecoders: tc.decoders, AudioDecoders: []string{"aac"},
+				},
+			}
+			ctx := core.WithSourceDecision(t.Context(), core.SourceDecision{
+				Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1},
+				// Native negotiation cannot confirm original-file delivery from estimates.
+				Compatibility: func(core.MediaInfo, *core.Resolution, core.ClientCaps) core.Decision { return core.Decision{} },
+			})
+			res, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: caps})
+			if tc.playable {
+				if err != nil || res == nil || res.Release.Info.Height != 2160 || res.Release.Info.VideoCodec != tc.codec {
+					t.Fatalf("Resolve() = %v, %v, want 2160p %s candidate", res, err, tc.codec)
+				}
+			} else if !errors.Is(err, core.ErrVideoTranscodingDisabled) {
+				t.Fatalf("Resolve() = %v, %v, want video transcoding disabled", res, err)
+			}
+		})
+	}
+}
+
 func TestVideoTranscodingOffFailsClearlyWhenNoReleaseCanPlay(t *testing.T) {
 	cfg := testCfg()
 	cfg.Transcode.VideoTranscoding = "off"
@@ -117,7 +162,7 @@ func TestVideoTranscodingOffFailsClearlyWhenNoReleaseCanPlay(t *testing.T) {
 	}
 }
 
-func TestVideoTranscodingOffRejectsBitrateAndPinnedIncompatible(t *testing.T) {
+func TestVideoTranscodingOffRejectsBitrateAndLetsPinReachDelivery(t *testing.T) {
 	cfg := config.Defaults(t.TempDir())
 	cfg.Transcode.VideoTranscoding = "off"
 	cfg.Transcode.RemoteMaxBitrateKbps = 6000
@@ -150,17 +195,17 @@ func TestVideoTranscodingOffRejectsBitrateAndPinnedIncompatible(t *testing.T) {
 		t.Fatalf("Resolve() = %v, %v; want light", res, err)
 	}
 
-	// Pinned release needing a video transcode is also rejected cleanly with ErrVideoTranscodingDisabled.
+	// A pin reaches delivery planning, where any actual conversion requirement is assessed.
 	hevcPin := withParsed(rel("pin-hevc", "The.Signal.1999.1080p.WEB-DL.HEVC-GRP", 3000))
 	if _, err := s.Pin(context.Background(), title.Key, "", hevcPin, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.Resolve(context.Background(), core.ResolveRequest{
+	res, err = s.Resolve(context.Background(), core.ResolveRequest{
 		Title:  title,
 		Client: caps,
 	})
-	if !errors.Is(err, core.ErrVideoTranscodingDisabled) {
-		t.Fatalf("with incompatible pin: Resolve() err = %v, want ErrVideoTranscodingDisabled", err)
+	if err != nil || res == nil || res.Release.ID != hevcPin.ID {
+		t.Fatalf("incompatible pin did not reach delivery planning: %+v %v", res, err)
 	}
 }
 
@@ -252,7 +297,7 @@ func TestPerViewerNoVideoTranscodeMirrorsServerSwitch(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects remote bitrate and incompatible pin per viewer", func(t *testing.T) {
+	t.Run("rejects remote bitrate and leaves pinned conversion to delivery", func(t *testing.T) {
 		cfg := config.Defaults(t.TempDir())
 		cfg.Transcode.VideoTranscoding = "on"
 		cfg.Transcode.RemoteMaxBitrateKbps = 6000
@@ -288,12 +333,12 @@ func TestPerViewerNoVideoTranscodeMirrorsServerSwitch(t *testing.T) {
 		if _, err := s.Pin(context.Background(), title.Key, "", hevcPin, ""); err != nil {
 			t.Fatal(err)
 		}
-		_, err = s.Resolve(context.Background(), core.ResolveRequest{
+		res, err = s.Resolve(context.Background(), core.ResolveRequest{
 			Title:  title,
 			Client: caps,
 		})
-		if !errors.Is(err, core.ErrVideoTranscodingDisabled) {
-			t.Fatalf("with incompatible pin: Resolve() err = %v, want ErrVideoTranscodingDisabled", err)
+		if err != nil || res == nil || res.Release.ID != hevcPin.ID {
+			t.Fatalf("incompatible pin did not reach delivery planning: %+v %v", res, err)
 		}
 	})
 }

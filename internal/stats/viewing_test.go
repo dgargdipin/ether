@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -104,13 +105,36 @@ func TestOnePlayIsOneHistoryRow(t *testing.T) {
 	}
 }
 
+func TestRepeatedPlaybackFailureKeepsTypedOutcome(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 11, 3, 20, 45, 45, 0, time.UTC)
+	svc := New(store.OpenTest(t), Options{Now: func() time.Time { return now }})
+	p := core.PlaySession{ID: "failed", UserID: 7, Key: core.MovieKey(99), StartedAt: now}
+	const problem = "Source failed"
+	// Repeated observations of the same reason keep its first typed outcome.
+	want := core.AttemptOutcome{State: core.AttemptFailed, Code: "source_failed"}
+	for _, code := range []string{want.Code, "", "upstream_failed"} {
+		p.AttemptOutcome = core.AttemptOutcome{}
+		if code != "" {
+			p.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Code: code}
+		}
+		if err := svc.Record(ctx, &p, false, problem); err != nil {
+			t.Fatal(err)
+		}
+		history, err := svc.History(ctx, now.Add(-time.Minute), now.Add(time.Minute), p.UserID, 10)
+		if err != nil || len(history) != 1 || !history[0].FailedStart || history[0].Error != problem || history[0].AttemptOutcome != want {
+			t.Fatalf("after outcome %q: history=%+v, err=%v, want one failure with outcome %+v", code, history, err, want)
+		}
+	}
+}
+
 func TestViewingStartUsesPauseFromFirstPicture(t *testing.T) {
 	var start viewingStart
 	at := time.Unix(100, 0)
-	start.observe(&core.PlayExperience{Requested: true, RequestedAt: at})
+	start.observe(&core.PlayExperience{Requested: true, RequestedAt: at}, core.AttemptOutcome{})
 	start.observe(&core.PlayExperience{Requested: true, RequestedAt: at.Add(time.Second),
-		Pictured: true, PicturedAt: at.Add(20*time.Minute + 3*time.Second), StartPaused: 20 * time.Minute})
-	start.observe(&core.PlayExperience{Requested: true, Pictured: true, PicturedAt: at.Add(21 * time.Minute)})
+		Pictured: true, PicturedAt: at.Add(20*time.Minute + 3*time.Second), StartPaused: 20 * time.Minute}, core.AttemptOutcome{})
+	start.observe(&core.PlayExperience{Requested: true, Pictured: true, PicturedAt: at.Add(21 * time.Minute)}, core.AttemptOutcome{})
 	if got := start.experience(viewingPart{}); got.StartTime != 3*time.Second {
 		t.Fatalf("viewing experience = %+v", got)
 	}
@@ -267,7 +291,94 @@ func TestStreamRefusalAppearsInActivityTimeline(t *testing.T) {
 		t.Fatalf("Activity rows=%+v, err=%v", rows, err)
 	}
 	timeline, err := svc.PlayTimeline(ctx, rows[0].ID)
-	if err != nil || !timeline.Failed || len(timeline.Entries) != 1 || timeline.Entries[0].Message != "Refused: "+reason {
+	if err != nil || !timeline.Failed || len(timeline.Entries) != 2 || timeline.Entries[1].Detail != reason {
 		t.Fatalf("Activity timeline=%+v, err=%v", timeline, err)
+	}
+}
+
+func TestAdmissionFailuresAppearInActivityWithoutAPlaybackSession(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 9, 22, 0, 0, 0, time.UTC)
+	ctx := t.Context()
+	svc := New(db, Options{Now: func() time.Time { return now }})
+	defer svc.Close(ctx)
+
+	bus := events.NewBus(events.BusOptions{Now: func() time.Time { return now }})
+	defer bus.Close()
+	sub := bus.Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventPlaybackSessionFailed}})
+	title := &core.Title{Key: core.MovieKey(1), Title: "Test film"}
+	for _, protocol := range []core.Protocol{"plex", "plex", "vela", "jellyfin", "silo"} {
+		bus.PublishPlaybackAttemptFailure(ctx, "open", &core.User{ID: 7}, title.Key, title,
+			core.ClientCaps{ClientID: "tv", Protocol: protocol}, &core.IndexerBudgetError{Names: []string{"Atlas"}, Cause: core.ErrBudgetExhausted}, "", now.Add(-800*time.Millisecond))
+		select {
+		case ev := <-sub.C():
+			svc.ObservePlaybackFailure(ctx, ev)
+		default:
+			t.Fatalf("%s failure did not publish", protocol)
+		}
+	}
+	rows, err := svc.History(ctx, now.Add(-time.Minute), now.Add(time.Minute), 7, 10)
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("Activity rows=%+v, err=%v", rows, err)
+	}
+	viewer, err := svc.ExperienceForViewer(ctx, 7, 7)
+	if err != nil || len(viewer.Plays) != len(rows) || viewer.Plays[0].Error != "Atlas daily limit reached" || !viewer.Plays[0].Failed {
+		t.Fatalf("viewer experience = %+v, err=%v", viewer, err)
+	}
+	for _, row := range rows {
+		timeline, err := svc.PlayTimeline(ctx, row.ID)
+		if err != nil || !timeline.Failed || len(timeline.Entries) != 2 || timeline.Entries[1].OffsetMS != 800 ||
+			timeline.Error != "Atlas daily limit reached" || !row.FailedStart || row.Title != title.Title || row.Key != int64(title.Key) || row.Bytes != 0 {
+			t.Fatalf("row=%+v, timeline=%+v, err=%v", row, timeline, err)
+		}
+	}
+}
+
+func TestRefusalAndFailedSessionShareHistoryEntry(t *testing.T) {
+	for _, refusalFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refusal-first-%t", refusalFirst), func(t *testing.T) {
+			db := store.OpenTest(t)
+			now := time.Date(2026, 12, 10, 20, 27, 50, 0, time.UTC)
+			ctx := t.Context()
+			svc := New(db, Options{Now: func() time.Time { return now }})
+			defer svc.Close(ctx)
+			const reason = "this device needs video conversion, which is turned off"
+			play := core.PlaySession{
+				ID: "failed-session", UserID: 7, Key: core.EpisodeKey(8892, 20, 38), TitleName: "Show - S20E38 - Ambag",
+				Client:     core.ClientCaps{ClientID: "browser", Protocol: "plex"},
+				StartedAt:  now,
+				Experience: &core.PlayExperience{Requested: true, RequestedAt: now, StartTime: -1, StartFailure: reason},
+			}
+			refusal := play
+			refusal.ID, refusal.TitleName = "refusal", "Ambag"
+			refusal.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Code: "video_conversion_off", Stage: "admission", Detail: reason}
+			refusal.StartedAt = now.Add(10 * time.Second)
+			at := now.Add(21 * time.Second)
+			elapsed := at.Sub(refusal.StartedAt).Milliseconds()
+			refusal.Experience = &core.PlayExperience{AttemptMS: &elapsed, StartFailure: reason}
+			recordRefusal := func() {
+				t.Helper()
+				if err := svc.recordRefusal(ctx, refusal, at, reason); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if refusalFirst {
+				recordRefusal()
+			}
+			now = now.Add(14 * time.Second)
+			if err := svc.Record(ctx, &play, true, reason); err != nil {
+				t.Fatal(err)
+			}
+			if !refusalFirst {
+				recordRefusal()
+			}
+			rows, err := svc.History(ctx, now.Add(-time.Minute), now.Add(time.Minute), 7, 10)
+			if err != nil || len(rows) != 1 || !rows[0].FailedStart || rows[0].Title != play.TitleName || rows[0].Error != reason {
+				t.Fatalf("history=%+v, err=%v", rows, err)
+			}
+			if got := rows[0].AttemptOutcome; got != refusal.AttemptOutcome {
+				t.Fatalf("attempt outcome = %+v, want %+v", got, refusal.AttemptOutcome)
+			}
+		})
 	}
 }

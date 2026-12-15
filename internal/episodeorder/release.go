@@ -47,7 +47,7 @@ func (s *Service) SaveReleasePreference(ctx context.Context, show core.RatingKey
 		if !valid {
 			return fmt.Errorf("episode group does not belong to show")
 		}
-		if _, err = s.group(ctx, p.GroupID); err != nil {
+		if _, err = s.group(ctx, p.GroupID, false); err != nil {
 			return err
 		}
 	default:

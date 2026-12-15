@@ -114,8 +114,8 @@ func TestAudioSearchKeepsOneReadyTorrentAndCleansRejectedTrials(t *testing.T) {
 	if opened := h.engine.openCount(); opened > 3 {
 		t.Fatalf("opened %d candidates, want at most 3", opened)
 	}
-	if !slices.Equal(account.added, []string{candidates[0].InfoHash, candidates[3].InfoHash, candidates[4].InfoHash}) {
-		t.Fatalf("added %v, want the first release followed by two language-tagged candidates", account.added)
+	if !slices.Equal(account.added, []string{candidates[0].InfoHash, candidates[4].InfoHash, candidates[3].InfoHash}) {
+		t.Fatalf("added %v, want the first release followed by Dublado and then DUAL", account.added)
 	}
 	if !maps.Equal(account.torrents, map[string]bool{unrelated: true, candidates[0].InfoHash: true}) {
 		t.Fatalf("remaining torrents: %v", account.torrents)

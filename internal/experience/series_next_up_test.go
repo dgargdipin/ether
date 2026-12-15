@@ -13,7 +13,12 @@ func TestSeriesNextUpNoHistoryReturnsFirstRegularEpisode(t *testing.T) {
 	special := core.Title{Key: core.EpisodeKey(10, 0, 1), Type: core.TypeEpisode, ShowKey: series, Season: 0, Episode: 1, Title: "Special"}
 	first := core.Title{Key: core.EpisodeKey(10, 1, 1), Type: core.TypeEpisode, ShowKey: series, Season: 1, Episode: 1, Title: "S1E1"}
 	second := core.Title{Key: core.EpisodeKey(10, 1, 2), Type: core.TypeEpisode, ShowKey: series, Season: 1, Episode: 2, Title: "S1E2"}
-	got := SeriesNextUp([]core.Title{special, first, second}, nil, series, true, nil)
+	eps := []core.Title{special, first, second}
+	state := map[core.RatingKey]core.WatchStatus{special.Key: {ViewOffset: 1}}
+	got := SeriesNextUp(eps, state, series, true, nil)
+	if deck := ShowOnDeck(eps, state, nil); deck == nil || deck.Key != first.Key {
+		t.Fatalf("show On Deck resumed a Special: %+v", deck)
+	}
 	if got == nil || got.Key != first.Key {
 		t.Fatalf("no history: %+v", got)
 	}

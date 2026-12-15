@@ -122,7 +122,7 @@ func TestSDRHEVCLadderRequiresClientAndHardwareSupport(t *testing.T) {
 		{"software only", []string{"hevc"}, core.HWAccel{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &Manager{hw: tc.hardware}
+			m := (&Manager{}).setTestState(hardwareState{hw: tc.hardware})
 			req.LadderVideoCodecs = tc.codecs
 			adapt := adaptiveSettings{
 				Ladder:        true,

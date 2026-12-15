@@ -198,9 +198,6 @@ function FlowsHome({ tab }: { tab: TabKey }) {
       >
         <DomainPage
           title={t("Flows")}
-          description={t(
-            "Automations for your whole server — when something happens, check a few things, then act. Flows react off to the side; they never sit in the way of playback.",
-          )}
           base="/flows"
           tabs={TABS}
           active={tab}
@@ -232,6 +229,7 @@ function useFlowsList(active: boolean, poll = active) {
   const state = useAsync(async () => (active ? flowsApi.listFlows() : undefined), [active]);
   useStreamEvent("flows.changed", () => void state.reload());
   useStreamEvent("flows.run", () => void state.reload());
+  useStreamEvent("stream.reset", () => void state.reload());
   useInterval(() => void state.reload(), active && poll ? 30_000 : null);
   return state;
 }
@@ -295,7 +293,6 @@ function FlowListTab({ flowsState }: { flowsState: ReturnType<typeof useFlowsLis
   return (
     <>
       <Section
-        title={t("Flows")}
         className="flex min-h-[360px] flex-1 flex-col"
         actions={
           <>
@@ -351,13 +348,6 @@ function FlowListTab({ flowsState }: { flowsState: ReturnType<typeof useFlowsLis
           <EmptyState
             icon={<Workflow />}
             title={flows.length ? t("No flows match") : t("No flows yet")}
-            description={
-              flows.length
-                ? t("Try a different search or filter.")
-                : t(
-                    "Describe what should happen, or start from a template — the first flow takes a minute.",
-                  )
-            }
             action={
               flows.length ? undefined : (
                 <div className="flex gap-2">
@@ -914,6 +904,7 @@ function RunsTab() {
     [status, flowId],
   );
   useStreamEvent("flows.run", () => void runsState.reload());
+  useStreamEvent("stream.reset", () => void runsState.reload());
   useInterval(() => void runsState.reload(), 15_000);
 
   const runs = runsState.data?.runs ?? [];
@@ -965,13 +956,7 @@ function RunsTab() {
             <LoadingRows rows={5} />
           </div>
         ) : runs.length === 0 ? (
-          <EmptyState
-            icon={<Activity />}
-            title={t("No runs yet")}
-            description={t(
-              "Runs appear here the moment a flow fires — test one from the editor to see a trace right away.",
-            )}
-          />
+          <EmptyState icon={<Activity />} title={t("No runs yet")} />
         ) : (
           runs.map((run) => (
             <button
@@ -1033,6 +1018,7 @@ function RunDetailDrawer({
     return { ...d, flow };
   }, [runId]);
   useStreamEvent("flows.run", () => void detail.reload());
+  useStreamEvent("stream.reset", () => void detail.reload());
   const run: Run | undefined = detail.data?.run;
   const canCancel =
     run && (run.status === "running" || run.status === "waiting" || run.status === "pending");
@@ -1074,6 +1060,7 @@ function RunDetailDrawer({
           run={detail.data.run}
           steps={detail.data.steps}
           graph={detail.data.flow?.graph}
+          graphVersion={detail.data.flow?.version}
           catalogue={catalogueState.data}
         />
       )}

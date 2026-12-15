@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -441,5 +442,82 @@ func TestPluginContentRatingRuleUsesPersistedLevel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestIntegerRuleBoundsAgreeWithSQL(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	title := &core.Title{Type: core.TypeMovie, Year: 2020, Runtime: 5430 * time.Second, VoteCount: 10}
+	for _, rule := range []core.CollectionRule{
+		textRule("year", "gte", `2020.5`),
+		textRule("year", "is", `2020.5`),
+		textRule("year", "lte", `2020.5`),
+		textRule("runtime", "gte", `90.51`),
+		textRule("runtime", "is", `90.5`),
+		textRule("runtime", "between", `[90.51,120]`),
+		textRule("votes", "gte", `10.5`),
+	} {
+		f := mustCompile(t, movieRule("all", rule))
+		predicate, args := f.SQLHidden()
+		var got bool
+		err := db.QueryRowContext(ctx, `SELECT (`+predicate+`) FROM
+			(SELECT 'movie' AS type, CAST(2020 AS BIGINT) AS year,
+			 CAST(5430 AS BIGINT) AS runtime_sec, CAST(10 AS BIGINT) AS vote_count) t`, args...).Scan(&got)
+		if err != nil || got != f.Hidden(title) {
+			t.Errorf("%s %s %s: SQL hidden=%v, Go hidden=%v, err=%v", rule.Field, rule.Op, rule.Value, got, f.Hidden(title), err)
+		}
+	}
+}
+
+func TestUnicodeRuleMatchingAndPostgresDialect(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	f := mustCompile(t, movieRule("all", textRule("studio", "in", `["Éditions Lumière"]`)))
+
+	pgSQL, pgArgs := f.ForDialect(store.Postgres).SQLHidden()
+	if strings.Contains(pgSQL, "unicode_lower") || strings.Contains(pgSQL, "GLOB") || !strings.Contains(pgSQL, "LOWER(lf.studio) IN (?)") || len(pgArgs) != 2 || pgArgs[1] != "éditions lumière" {
+		t.Fatalf("Postgres SQLHidden = (%q, %v), want plain LOWER()", pgSQL, pgArgs)
+	}
+
+	if store.DialectOf(db) == store.Postgres {
+		if _, err := db.ExecContext(ctx, `
+			CREATE TABLE IF NOT EXISTS catalog_studios(key BIGINT NOT NULL, studio TEXT NOT NULL);
+			DELETE FROM catalog_studios;
+			INSERT INTO catalog_studios(key, studio) VALUES (1, 'Éditions Lumière'), (2, 'Plain Studio');
+		`); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if _, err := db.ExecContext(ctx, `
+			CREATE TABLE IF NOT EXISTS catalog_studios(key INTEGER NOT NULL, studio TEXT NOT NULL, studio_fold TEXT);
+			DELETE FROM catalog_studios;
+			INSERT INTO catalog_studios(key, studio, studio_fold) VALUES
+				(1, 'Éditions Lumière', 'éditions lumière'),
+				(2, 'Plain Studio', NULL),
+				(3, 'Éditions Lumière', NULL);
+		`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pred, args := f.ForDialect(store.DialectOf(db)).SQLHidden()
+	var hit1, hit2 bool
+	if err := db.QueryRowContext(ctx, `SELECT (`+pred+`) FROM (SELECT 1 AS key, 'movie' AS type) t`, args...).Scan(&hit1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT (`+pred+`) FROM (SELECT 2 AS key, 'movie' AS type) t`, args...).Scan(&hit2); err != nil {
+		t.Fatal(err)
+	}
+	if !hit1 || hit2 {
+		t.Fatalf("Unicode studio rule: hit1=%v hit2=%v, want true/false", hit1, hit2)
+	}
+	if store.DialectOf(db) == store.SQLite {
+		var hit3 bool
+		if err := db.QueryRowContext(ctx, `SELECT (`+pred+`) FROM (SELECT 3 AS key, 'movie' AS type) t`, args...).Scan(&hit3); err != nil {
+			t.Fatal(err)
+		}
+		if !hit3 {
+			t.Fatalf("Unicode studio rule on unfolded row (studio_fold IS NULL): got false, want true")
+		}
 	}
 }

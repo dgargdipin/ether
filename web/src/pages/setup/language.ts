@@ -199,14 +199,28 @@ function initialHouseholdLanguage(input: {
   subtitleLanguages: readonly string[];
   preferOriginal: boolean;
 }): HouseholdLanguage {
-  const untouched =
-    !input.setupComplete &&
-    input.remembered == null &&
-    input.audioLanguages.length === 0 &&
-    input.subtitleLanguages.length === 0 &&
-    !input.preferOriginal;
-  if (untouched) return freshHouseholdLanguage(input.browserLanguages);
-  return savedHouseholdLanguage({ ...input, browserLanguages: input.browserLanguages });
+  const saved = savedHouseholdLanguage({ ...input, browserLanguages: input.browserLanguages });
+  if (input.setupComplete || input.remembered != null) return saved;
+
+  const fresh = freshHouseholdLanguage(input.browserLanguages);
+  const hasAudio = input.audioLanguages.length > 0 || input.preferOriginal;
+  const hasSubtitle = input.subtitleLanguages.length > 0;
+  const catalogConfigured =
+    hasAudio ||
+    hasSubtitle ||
+    Boolean(input.catalogLanguage && input.catalogLanguage !== "en-US") ||
+    Boolean(input.catalogRegion && input.catalogRegion !== "US");
+  const region = catalogConfigured && input.catalogRegion ? saved.region : fresh.region;
+  return {
+    ...saved,
+    region,
+    metadata:
+      catalogConfigured && input.catalogLanguage
+        ? saved.metadata
+        : metadataFor(fresh.console, region),
+    audio: hasAudio ? saved.audio : fresh.audio,
+    subtitle: hasSubtitle ? saved.subtitle : fresh.subtitle,
+  };
 }
 
 /** The simple picker: one language sets console, metadata, audio and subtitles. Region stays. */
@@ -241,16 +255,6 @@ export function householdLanguageFor(input: {
   });
 }
 
-export function sameHouseholdLanguage(a: HouseholdLanguage, b: HouseholdLanguage): boolean {
-  return (
-    a.console === b.console &&
-    a.metadata === b.metadata &&
-    a.region === b.region &&
-    a.audio === b.audio &&
-    a.subtitle === b.subtitle
-  );
-}
-
 /**
  * Household defaults the playback fallback reads: user 0 audioLanguages,
  * then subtitleLanguages. Subtitle mode is copied through unchanged.
@@ -260,20 +264,23 @@ export function sameHouseholdLanguage(a: HouseholdLanguage, b: HouseholdLanguage
 export function projectHouseholdRules<T extends StreamRules>(
   existing: T,
   choice: HouseholdLanguage,
+  fields = { audio: true, subtitle: true },
 ): T {
   const preferOriginal = choice.audio === ORIGINAL_AUDIO;
   const audio = normalizeTrackLanguage(choice.audio);
   const subtitle = normalizeTrackLanguage(choice.subtitle);
   return {
     ...existing,
-    preferOriginal,
-    audioLanguages: preferOriginal
-      ? existing.preferOriginal
-        ? existing.audioLanguages
-        : []
-      : audio.length >= 2
-        ? [audio]
-        : existing.audioLanguages,
-    subtitleLanguages: subtitle.length >= 2 ? [subtitle] : existing.subtitleLanguages,
+    ...(fields.audio && {
+      preferOriginal,
+      audioLanguages: preferOriginal
+        ? existing.preferOriginal
+          ? existing.audioLanguages
+          : []
+        : audio.length >= 2
+          ? [audio]
+          : existing.audioLanguages,
+    }),
+    ...(fields.subtitle && subtitle.length >= 2 && { subtitleLanguages: [subtitle] }),
   };
 }

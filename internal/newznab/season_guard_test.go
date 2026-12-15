@@ -50,7 +50,7 @@ func TestSeasonRequestRecordsItsRateLimitBeforeItEnds(t *testing.T) {
 	if !until.After(time.Now()) {
 		t.Fatal("the rate limit was not recorded when the season request ended")
 	}
-	if n := strings.Count(logs.String(), "indexer paused by service"); n != 1 {
+	if n := strings.Count(logs.String(), "indexer asked Ether to slow down"); n != 1 {
 		t.Fatalf("rate limit recorded %d times, want once", n)
 	}
 }

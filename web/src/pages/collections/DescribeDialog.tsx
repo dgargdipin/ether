@@ -1,10 +1,10 @@
 import { AgentPanel, type AgentMessage } from "@braedonsaunders/appkit-ai/react";
 import { Alert, AlertDescription, AlertTitle, Button, toast } from "@braedonsaunders/appkit-ui";
 import { Sparkles } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
-import { Segmented } from "../../components/fields";
+import { ContentScopePicker } from "./ContentScope";
 import {
   agentPanelLabels,
   cancelAgentTurn,
@@ -98,37 +98,49 @@ function toolCount(messages: AgentMessage[]): number {
  * The model's words and steps stream into the conversation, each draft
  * ticks off its filters on the stage and its posters flow into place. The
  * build runs on the server, so a reload or a closed drawer rejoins it.
- * Nothing is saved until the owner saves, opens the draft in the editor,
- * or discards it.
+ * The owner can name and save the collection from this panel.
  */
 export function DescribeDialog({
   open,
   onClose,
-  onApply,
-  applyLabel = t("Create a new collection"),
+  initialName,
+  nameField,
   initialPrompt,
   initialMedia = "movie",
+  initialScope,
   onSaved,
   prepareSave,
   secondary,
 }: {
   open: boolean;
   onClose: () => void;
-  onApply: (spec: CollectionSpec) => void;
-  applyLabel?: string;
+  initialName?: string;
+  nameField?: { value: string; onChange: (name: string) => void };
   initialPrompt?: string;
   initialMedia?: Media;
-  /** Offers one-click save; called with the stored collection. */
-  onSaved?: (saved: CollectionSpec) => void;
+  initialScope?: string[];
+  onSaved: (saved: CollectionSpec) => void;
   prepareSave?: (spec: CollectionSpec) => CollectionSpec;
-  /** A second way to use the draft, beside applyLabel. */
+  /** Apply rules to an existing editor draft. */
   secondary?: { label: string; onApply: (spec: CollectionSpec) => void };
 }) {
   const { locale } = useLocale();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
-  const [spec, setSpec] = useState<CollectionSpec | null>(null);
-  const [media, setMedia] = useState<Media>("movie");
+  const [name, setName] = useState<string | null>(null);
+  const [draft, setSpec] = useState<CollectionSpec | null>(null);
+  const [scope, setScope] = useState<Pick<CollectionSpec, "mediaType" | "contentScope">>({
+    mediaType: "movie",
+  });
+  const spec = draft && scope.contentScope ? { ...draft, ...scope } : draft;
+  const collectionName = nameField?.value ?? name ?? (initialName?.trim() || spec?.name || "");
+  const suggestedName = draft?.name;
+  const fillEmptyName = useEffectEvent((suggestion: string) => {
+    if (nameField && !nameField.value.trim()) nameField.onChange(suggestion);
+  });
+  useEffect(() => {
+    if (open && suggestedName) fillEmptyName(suggestedName);
+  }, [open, suggestedName]);
   const [streaming, setStreaming] = useState(false);
   const [stage, setStage] = useState<"read" | "find" | "check" | "build">("read");
   const [started, setStarted] = useState<number | null>(null);
@@ -155,6 +167,7 @@ export function DescribeDialog({
     sessionStorage.removeItem(THREAD_KEY);
     setMessages([]);
     setSpec(null);
+    setName(null);
     setRejoined(false);
     setStreaming(false);
     setStarted(null);
@@ -185,7 +198,7 @@ export function DescribeDialog({
   useEffect(() => {
     if (!open) return;
     closing.current = false;
-    setMedia(initialMedia);
+    setScope({ mediaType: initialMedia, contentScope: initialScope });
     let live = true;
     void fetchAgentStatus()
       .then((s) => live && setEnabled(s.enabled))
@@ -246,7 +259,7 @@ export function DescribeDialog({
       body: JSON.stringify({
         threadId: thread.current,
         prompt,
-        context: { route: ROUTE, mediaType: media },
+        context: { route: ROUTE, ...scope },
       }),
     }).catch((error) => {
       setStarted(null);
@@ -313,11 +326,12 @@ export function DescribeDialog({
   };
 
   const save = async () => {
-    if (!spec || !onSaved) return;
+    if (!spec || !collectionName.trim() || saving) return;
     setSaving(true);
     setError("");
     try {
-      const saved = await api.createCollection(prepareSave?.(spec) ?? spec);
+      const named = { ...spec, name: collectionName.trim() };
+      const saved = await api.createCollection(prepareSave?.(named) ?? named);
       toast.success(t("Saved “{name}”", { name: saved.name }));
       finish(false);
       onSaved(saved);
@@ -372,16 +386,27 @@ export function DescribeDialog({
               {t("Ether is building. You can close this and come back.")}
             </span>
           ) : null}
-          <Button variant="ghost" onClick={() => finish(true)}>
+          {spec ? (
+            <label className="mr-auto flex min-w-48 flex-1 flex-col gap-1 text-xs font-medium text-fg">
+              {t("Name your collection")}
+              <input
+                className="h-9 rounded-md border border-border bg-elevated px-3 text-sm"
+                value={collectionName}
+                onChange={(event) => (nameField?.onChange ?? setName)(event.currentTarget.value)}
+                disabled={saving}
+              />
+            </label>
+          ) : null}
+          <Button variant="ghost" disabled={saving} onClick={() => finish(true)}>
             {spec || busy ? t("Discard") : t("Cancel")}
           </Button>
           {secondary ? (
             <Button
               variant="outline"
-              disabled={!spec || busy}
+              disabled={!spec || busy || saving}
               onClick={() => {
                 if (!spec) return;
-                secondary.onApply(spec);
+                secondary.onApply({ ...spec, name: collectionName.trim() });
                 finish(false);
               }}
             >
@@ -389,21 +414,11 @@ export function DescribeDialog({
             </Button>
           ) : null}
           <Button
-            variant={onSaved ? "outline" : undefined}
-            disabled={!spec || busy}
-            onClick={() => {
-              if (!spec) return;
-              onApply(spec);
-              finish(false);
-            }}
+            disabled={!spec || !collectionName.trim() || busy || saving}
+            onClick={() => void save()}
           >
-            {applyLabel}
+            {saving ? t("Saving…") : t("Save collection")}
           </Button>
-          {onSaved ? (
-            <Button disabled={!spec || busy || saving} onClick={() => void save()}>
-              {saving ? t("Saving…") : t("Save collection")}
-            </Button>
-          ) : null}
         </div>
       }
       preview={
@@ -427,6 +442,7 @@ export function DescribeDialog({
           ) : (
             <DescribeWall
               spec={spec}
+              name={collectionName}
               building={busy}
               onOpenTitle={setOpenTitle}
               onShowMore={() => {
@@ -459,28 +475,13 @@ export function DescribeDialog({
             ) : null
           }
           suggestions={[...EXAMPLES]}
-          composerActions={
-            // The composer row aligns to its bottom; centre the switch on the input line.
-            <div className="flex h-10 shrink-0 items-center">
-              <Segmented
-                ariaLabel={t("Media type")}
-                size="sm"
-                value={media}
-                onChange={setMedia}
-                options={[
-                  { value: "movie", label: t("Movies") },
-                  { value: "show", label: t("TV") },
-                  { value: "mixed", label: t("Both") },
-                ]}
-              />
-            </div>
-          }
+          composerActions={<ContentScopePicker spec={scope} onChange={setScope} />}
         />
       </div>
       <Drawer
         open={browsing && spec !== null}
         onClose={() => setBrowsing(false)}
-        title={spec?.name || t("Untitled collection")}
+        title={collectionName || t("Untitled collection")}
         size="2xl"
         bodyClassName="flex min-h-0 flex-col overflow-hidden"
       >

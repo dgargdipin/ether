@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // EgressCheck is what the owner console shows next to the proxy address.
@@ -64,7 +65,7 @@ func safeErr(err error) string {
 	}
 	msg := err.Error()
 	if len(msg) > 200 {
-		msg = msg[:200]
+		msg = textclip.Bytes(msg, 200)
 	}
 	return msg
 }

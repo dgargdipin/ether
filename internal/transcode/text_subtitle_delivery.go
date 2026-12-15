@@ -1,9 +1,11 @@
 package transcode
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,13 +36,14 @@ func (s *Session) ServeTextSubtitlePlaylist(w http.ResponseWriter, r *http.Reque
 		http.NotFound(w, r)
 		return
 	}
-	if s.measuredMKV {
-		if err := s.awaitLiveTarget(r.Context(), 0); err != nil {
-			http.Error(w, "subtitle timeline unavailable", http.StatusServiceUnavailable)
-			return
-		}
-	}
+	w.Header().Set("Cache-Control", "no-store")
 	s.mu.Lock()
+	if (s.measuredMKV || s.liveInput && s.total == 0) && s.liveTarget == 0 {
+		s.mu.Unlock()
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "subtitle timeline unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	lines := strings.Split(string(s.renderPlaylistLocked(0)), "\n")
 	s.mu.Unlock()
 	var body strings.Builder
@@ -59,7 +62,6 @@ func (s *Session) ServeTextSubtitlePlaylist(w http.ResponseWriter, r *http.Reque
 		body.WriteString(line + "\n")
 	}
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodHead {
 		_, _ = w.Write([]byte(body.String()))
 	}
@@ -96,30 +98,39 @@ func (s *Session) demandSubtitleLocked(n int) {
 	s.throttleLocked()
 }
 
-// ServeTextSubtitleSegment waits for the matching video window. A subtitle
-// request never seeks the encoder: only video requests move playback. It
-// does keep the encoder going toward its window (demandSubtitleLocked).
-// Native HLS players buffer subtitles ahead of video, and AVPlayer stalls
-// playback when a subtitle fragment is not answered within about four
-// seconds, even one far past the video it has buffered.
+// ServeTextSubtitleSegment uses cues collected by playback when available.
+// Seekable sources can supply a missing window independently of video.
 func (s *Session) ServeTextSubtitleSegment(w http.ResponseWriter, r *http.Request, index, n int) {
 	if !s.HasTextSubtitle(index) || n < 0 {
 		http.NotFound(w, r)
 		return
 	}
-	timer := time.NewTimer(s.m.opts.segmentTimeout)
-	defer timer.Stop()
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
+	w.Header().Set("Cache-Control", "no-store")
+	ctx, cancel := context.WithTimeout(r.Context(), s.m.opts.segmentTimeout)
+	defer cancel()
+	type windowResult struct {
+		cues []subtitles.Cue
+		err  error
+	}
+	var extraction <-chan windowResult
+	var sourceDir string
 	var from, to time.Duration
+	var cues []subtitles.Cue
+	var extractErr error
+	var attempted, ass bool
+waitForWindow:
 	for {
 		s.mu.Lock()
-		if s.closed || (s.total > 0 && n >= s.total) {
+		if s.closed || !slices.Contains(s.textSubtitleStreams, index) || (s.total > 0 && n >= s.total) {
 			s.mu.Unlock()
 			http.NotFound(w, r)
 			return
 		}
-		from, to = s.segStart(n), s.segStart(n+1)
+		if attempted && s.textSubtitleDir(index) != sourceDir {
+			s.mu.Unlock()
+			http.NotFound(w, r)
+			return
+		}
 		ready := false
 		for _, track := range s.done {
 			if track[n] {
@@ -127,28 +138,120 @@ func (s *Session) ServeTextSubtitleSegment(w http.ResponseWriter, r *http.Reques
 				break
 			}
 		}
-		if !ready {
+		from, to = s.segStart(n), s.segStart(n+1)
+		if s.measuredMKV && n < len(s.measuredMKVCuts) {
+			cut := s.measuredMKVCuts[n]
+			from, to = cut.start, cut.end
+		} else if s.plan == nil && s.info.Duration > from {
+			to = min(to, s.info.Duration)
+		}
+		track := findStream(s.info, index, "subtitle")
+		if track == nil || from < 0 || to < from || to-from > 3*time.Minute {
+			s.mu.Unlock()
+			http.NotFound(w, r)
+			return
+		}
+		canExtract := s.seekableTextSubtitles && !s.liveInput && !s.archiveInput && s.info.Duration > from && to > from &&
+			(!s.measuredMKV || n < len(s.measuredMKVCuts))
+		ass = assCodec(track.Codec)
+		needsSilenceProof := ass || canExtract && canProbeSubRipWindow(s.info, track)
+		// Encoder progress is useful for inputs that cannot be read on demand.
+		// Seekable ASS windows use an independent bounded read for silence.
+		subtitleReady := false
+		if cur := s.cur; !canExtract && cur != nil && cur.startSeg <= n {
+			subtitleReady = cur.textSubtitleThrough[index] >= to ||
+				cur.finished && !cur.stopped && cur.err == nil && cur.textSubtitleEOF[index] && n <= cur.maxDone
+		}
+		changed := s.changed
+		if ready {
+			dir := s.textSubtitleDir(index)
+			s.mu.Unlock()
+			collected, err := s.TextSubtitleCues(index, from, to)
+			if err != nil && !errors.Is(err, errIncompleteTextCues) {
+				http.NotFound(w, r)
+				return
+			}
+			if errors.Is(err, errIncompleteTextCues) && !canExtract {
+				http.Error(w, "subtitle window unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			collected = cuesInSegment(collected, from, to)
+			if err == nil && (len(collected) > 0 || !needsSilenceProof || subtitleReady ||
+				!ass && attempted && extraction == nil) {
+				cues = collected
+				break
+			}
+			s.mu.Lock()
+			if s.closed || s.textSubtitleDir(index) != dir {
+				s.mu.Unlock()
+				http.NotFound(w, r)
+				return
+			}
+		}
+		if ctx.Err() == nil {
 			s.demandSubtitleLocked(n)
 		}
+		if !attempted && ctx.Err() == nil && canExtract {
+			input := runSpec{Input: s.input, InputHeaders: s.inputHeaders, Info: s.info}
+			lease, duration := s.inputLease, s.info.Duration
+			sourceDir = s.textSubtitleDir(index)
+			attempted = true
+			result := make(chan windowResult, 1)
+			extraction = result
+			// The encoder may publish the same window while this read is
+			// waiting for source bytes. Keep listening for encoder progress.
+			go func(from, to time.Duration) {
+				cues, err := s.readTextSubtitleWindow(ctx, input, lease, sourceDir, index, from, to, duration)
+				result <- windowResult{cues, err}
+			}(from, to)
+			defer func() {
+				cancel()
+				if extraction != nil {
+					<-extraction
+				}
+			}()
+		}
+		var closed <-chan struct{}
+		if s.encoder != nil {
+			closed = s.encoder.cancel
+		}
 		s.mu.Unlock()
-		if ready {
-			break
-		}
 		select {
-		case <-r.Context().Done():
+		case <-closed:
+			http.NotFound(w, r)
 			return
-		case <-timer.C:
-			http.Error(w, "subtitle window unavailable", 503)
+		case <-ctx.Done():
+			if r.Context().Err() == nil {
+				if extractErr != nil && !errors.Is(extractErr, context.DeadlineExceeded) {
+					http.Error(w, "subtitle track unavailable", http.StatusBadGateway)
+				} else {
+					http.Error(w, "subtitle window timed out", http.StatusGatewayTimeout)
+				}
+			}
 			return
-		case <-tick.C:
+		case <-changed:
+		case result := <-extraction:
+			extraction = nil
+			extractErr = result.err
+			if extractErr != nil {
+				continue
+			}
+			s.mu.Lock()
+			valid := !s.closed && (s.encoder == nil || !s.encoder.isSealed()) &&
+				slices.Contains(s.textSubtitleStreams, index) && s.textSubtitleDir(index) == sourceDir
+			s.mu.Unlock()
+			if !valid {
+				http.NotFound(w, r)
+				return
+			}
+			cues = result.cues
+			break waitForWindow
 		}
 	}
-	cues, err := s.TextSubtitleCues(index, from, to)
-	if err != nil {
-		http.NotFound(w, r)
-		return
+	cues = orderedTextCues(cues)
+	if ass {
+		cues = mergeRepeatedCues(cues)
 	}
-	sort.SliceStable(cues, func(i, j int) bool { return cues[i].Start < cues[j].Start })
 	// fMP4 timestamps and subtitle cues use the title clock. TS's child muxer
 	// adds 1.4 seconds to that clock (the usual HLS transport offset).
 	s.mu.Lock()
@@ -156,41 +259,41 @@ func (s *Session) ServeTextSubtitleSegment(w http.ResponseWriter, r *http.Reques
 	if s.container == ContainerMPEGTS {
 		offset = 126000
 	}
-	ass := false
-	if track := findStream(s.info, index, "subtitle"); track != nil {
-		ass = assCodec(track.Codec)
-	}
 	s.mu.Unlock()
-	if ass {
-		cues = mergeRepeatedCues(cues)
-	}
-	body := subtitles.RenderVTT(cues)
+	body := subtitles.RenderVTT(cuesInSegment(cues, from, to))
 	body = strings.Replace(body, "WEBVTT\n", "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:"+strconv.FormatInt(offset, 10)+"\n", 1)
 	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodHead {
 		_, _ = w.Write([]byte(body))
 	}
+}
+
+// HLS carries the complete cue in each segment it intersects. A cue touching
+// only an edge belongs to the adjacent segment.
+func cuesInSegment(cues []subtitles.Cue, from, to time.Duration) []subtitles.Cue {
+	return slices.DeleteFunc(cues, func(c subtitles.Cue) bool {
+		return c.Start >= to || c.End <= from
+	})
 }
 
 func assCodec(codec string) bool {
 	return codec == "ass" || codec == "ssa"
 }
 
-// mergeRepeatedCues joins cues with the same text that overlap or touch.
-// ASS karaoke and typesetting repeat one line as many timed events (one per
-// syllable or animation step); without their styling, WebVTT would stack the
-// same words several times. Only ASS and SSA tracks are merged: in SubRip or
-// WebVTT a repeated line is the author's. Cues must be sorted by start.
+// ASS karaoke and animated signs repeat a line across timed events. Merge
+// matching overlaps and touches so WebVTT displays one line. The input is
+// sorted by start, and Text includes the markup WebVTT can render.
 func mergeRepeatedCues(cues []subtitles.Cue) []subtitles.Cue {
+	type appearance struct{ text, style string }
 	out := make([]subtitles.Cue, 0, len(cues))
-	last := make(map[string]int, len(cues))
+	last := make(map[appearance]int, len(cues))
 	for _, cue := range cues {
-		if i, ok := last[cue.Text]; ok && cue.Start <= out[i].End {
+		key := appearance{text: cue.Text, style: cue.ASSStyle}
+		if i, ok := last[key]; ok && cue.Start <= out[i].End {
 			out[i].End = max(out[i].End, cue.End)
 			continue
 		}
-		last[cue.Text] = len(out)
+		last[key] = len(out)
 		out = append(out, cue)
 	}
 	return out

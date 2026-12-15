@@ -330,7 +330,7 @@ func (i *instance) catalogFilters(w http.ResponseWriter, r *http.Request) {
 }
 
 func catalogFacetMedia(view frontend.View, media string) bool {
-	switch media {
+	switch catalogMediaType(media) {
 	case "":
 		return true
 	case "video", "video_with_episodes":

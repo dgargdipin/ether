@@ -65,13 +65,23 @@ func TestBrokerEmbyMasterUsesSessionGuarantee(t *testing.T) {
 	}
 }
 
-type adaptiveTestLadder struct{ fakeLadderSession }
+type adaptiveTestLadder struct {
+	fakeLadderSession
+	withLow bool
+}
 
-func (*adaptiveTestLadder) AdaptiveRungs() []core.HLSRung {
-	return []core.HLSRung{
+func (l *adaptiveTestLadder) AdaptiveRungs() []core.HLSRung {
+	rungs := []core.HLSRung{
 		{ID: "base", Bandwidth: 34000000, AverageBandwidth: 25000000, Width: 1920, Height: 1080, FrameRate: 23.976, Codecs: "hvc1.2.4.L150.90,ec-3", DynamicRange: "hdr10"},
 		{ID: "720p", Bandwidth: 4600000, AverageBandwidth: 4000000, Width: 1280, Height: 720, FrameRate: 23.976, Codecs: "hvc1.2.4.L120.90,ec-3", DynamicRange: "hdr10"},
 	}
+	if l.withLow {
+		rungs = append(rungs,
+			core.HLSRung{ID: "720p6m", Bandwidth: 7_200_000, Width: 1280, Height: 720},
+			core.HLSRung{ID: "360p", Bandwidth: 1_000_000, Width: 640, Height: 360},
+			core.HLSRung{ID: "240p204k-hevc-hdr10", Bandwidth: 400_000, AverageBandwidth: 300_000, Width: 426, Height: 240, Codecs: "hvc1.2.4.L60.90,mp4a.40.2", DynamicRange: "hdr10"})
+	}
+	return rungs
 }
 
 func TestBrokerAdaptiveHLSMaster(t *testing.T) {
@@ -122,6 +132,28 @@ func TestBrokerAdaptiveHLSMaster(t *testing.T) {
 	if w.Code != http.StatusOK || strings.Count(w.Body.String(), "#EXT-X-STREAM-INF:") != 2 ||
 		strings.Index(w.Body.String(), "720p/index.m3u8") >= strings.Index(w.Body.String(), "base/index.m3u8") {
 		t.Fatalf("start-low master: %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	broker.serveMaster(w, httptest.NewRequest(http.MethodGet, "/?start=opening", nil), capped, &adaptiveTestLadder{withLow: true})
+	body := w.Body.String()
+	_, variants, _ := strings.Cut(body, "#EXT-X-STREAM-INF:")
+	if w.Code != http.StatusOK || strings.Count(body, "#EXT-X-STREAM-INF:") != 5 ||
+		!strings.HasPrefix(variants, "BANDWIDTH=4600000,AVERAGE-BANDWIDTH=4000000,RESOLUTION=1280x720,CODECS=\"hvc1.2.4.L120.90,ec-3\",FRAME-RATE=23.976,VIDEO-RANGE=PQ\n720p/index.m3u8\n") {
+		t.Fatalf("opening master: %d %s", w.Code, body)
+	}
+	w = httptest.NewRecorder()
+	broker.serveMaster(w, httptest.NewRequest(http.MethodGet, "/?start=low", nil), capped, &adaptiveTestLadder{withLow: true})
+	body = w.Body.String()
+	low, floor := strings.Index(body, "360p/index.m3u8"), strings.Index(body, "240p204k-hevc-hdr10/index.m3u8")
+	if w.Code != http.StatusOK || low < 0 || low >= floor {
+		t.Fatalf("low handoff master: %d %s", w.Code, body)
+	}
+	w = httptest.NewRecorder()
+	broker.serveMaster(w, httptest.NewRequest(http.MethodGet, "/?start=opening&maxBitrate=400000", nil), capped, &adaptiveTestLadder{withLow: true})
+	if w.Code != http.StatusOK || strings.Count(w.Body.String(), "#EXT-X-STREAM-INF:") != 1 ||
+		!strings.Contains(w.Body.String(), "BANDWIDTH=400000,AVERAGE-BANDWIDTH=300000,RESOLUTION=426x240") ||
+		!strings.Contains(w.Body.String(), "240p204k-hevc-hdr10/index.m3u8") {
+		t.Fatalf("floor-only master: %d %s", w.Code, w.Body.String())
 	}
 	s := &brokerSession{public: frontend.Session{ID: "s", Protocol: "vela"}, playID: "p"}
 	w = httptest.NewRecorder()

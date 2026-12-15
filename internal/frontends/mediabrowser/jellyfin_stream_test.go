@@ -51,7 +51,7 @@ func TestJellyfinStreamRangeAndAudioLabels(t *testing.T) {
 		t.Fatal(wide)
 	}
 	audio := i.mediaStreams([]frontend.StreamInfo{{Type: "audio", Language: "und", ChannelLayout: "5.1(side)", Title: "Atmos"}})[0].(map[string]any)
-	for key, want := range map[string]any{"AudioSpatialFormat": "DolbyAtmos", "VideoRange": "Unknown", "VideoRangeType": "Unknown", "LocalizedLanguage": "Undetermined", "LocalizedDefault": "Default", "LocalizedExternal": "External", "LocalizedOriginal": "Original"} {
+	for key, want := range map[string]any{"AudioSpatialFormat": "DolbyAtmos", "VideoRange": "Unknown", "VideoRangeType": "Unknown", "LocalizedLanguage": "Unknown language", "LocalizedDefault": "Default", "LocalizedExternal": "External", "LocalizedOriginal": "Original"} {
 		if audio[key] != want {
 			t.Errorf("%s: got %v", key, audio[key])
 		}

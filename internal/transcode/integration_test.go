@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,8 +58,12 @@ func newRealEnv(t *testing.T, opts ...Option) *realEnv {
 	e := &realEnv{ffmpeg: ff, ffprobe: fp, dir: t.TempDir()}
 	e.srv = httptest.NewServer(http.FileServer(http.Dir(e.dir)))
 	t.Cleanup(e.srv.Close)
-	all := append([]Option{WithSegmentTimeout(90 * time.Second), withPollInterval(50 * time.Millisecond)}, opts...)
-	m, err := New(config.Transcode{FFmpegPath: ff, FFprobePath: fp, HWAccel: "auto", TempDir: filepath.Join(e.dir, "hls")},
+	all := append([]Option{
+		withFinder(finder{goos: runtime.GOOS, exeDir: filepath.Dir(ff), lookPath: exec.LookPath, isExec: isExecutable}),
+		WithSegmentTimeout(90 * time.Second),
+		withPollInterval(50 * time.Millisecond),
+	}, opts...)
+	m, err := New(config.Transcode{HWAccel: "auto", TempDir: filepath.Join(e.dir, "hls")},
 		testLogger(t), all...)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -478,8 +483,9 @@ func TestIntegrationHWDetection(t *testing.T) {
 
 func TestIntegrationSDRAndHDRWithoutAssumingZscale(t *testing.T) {
 	e := newRealEnv(t)
-	t.Logf("ffmpeg features path=%s version=%s %s probe=%s", e.m.FFmpegPath(), e.m.Version(), featureLine(e.m.feat), probeState(e.m.feat))
-	if !e.m.feat.filtersProbed {
+	feat := e.m.hardware().feat
+	t.Logf("ffmpeg features path=%s version=%s %s probe=%s", e.m.FFmpegPath(), e.m.Version(), featureLine(feat), probeState(feat))
+	if !feat.filtersProbed {
 		t.Fatal("filter probe did not record a filter list")
 	}
 	e.gen(t, "dvd.mkv", 3, "-map", "0:v", "-map", "1:a",
@@ -506,13 +512,13 @@ func TestIntegrationSDRAndHDRWithoutAssumingZscale(t *testing.T) {
 	}
 	defer hs.Close()
 	graph := sessionGraph(hs.(*Session))
-	if !e.m.feat.hasFilter("zscale") && strings.Contains(graph, "zscale") {
+	if !feat.hasFilter("zscale") && strings.Contains(graph, "zscale") {
 		t.Fatalf("zscale-less ffmpeg used zscale: %s", graph)
 	}
-	if e.m.feat.hasFilter("zscale") && !strings.Contains(graph, "zscale") {
+	if feat.hasFilter("zscale") && !strings.Contains(graph, "zscale") {
 		t.Fatalf("zscale ffmpeg did not use it: %s", graph)
 	}
-	if !e.m.feat.hasFilter("zscale") && !strings.Contains(graph, "colorspace=") && !strings.Contains(graph, "out_color_matrix=") {
+	if !feat.hasFilter("zscale") && !strings.Contains(graph, "colorspace=") && !strings.Contains(graph, "out_color_matrix=") {
 		t.Fatalf("no SDR colour conversion: %s", graph)
 	}
 	saw := false
@@ -560,7 +566,7 @@ func TestIntegrationSDRAndHDRWithoutAssumingZscale(t *testing.T) {
 	}
 	defer hhs.Close()
 	hgraph := sessionGraph(hhs.(*Session))
-	if !e.m.feat.hasFilter("zscale") && strings.Contains(hgraph, "zscale") {
+	if !feat.hasFilter("zscale") && strings.Contains(hgraph, "zscale") {
 		t.Fatalf("HDR graph used zscale this ffmpeg does not have: %s", hgraph)
 	}
 	sawVideo := false
@@ -634,10 +640,11 @@ func TestIntegrationToneMap(t *testing.T) {
 				t.Fatalf("decision %+v", d)
 			}
 			accel := e.m.HWAccel()
-			if accel.Name == AccelVideoToolbox && e.m.feat.hasFilter("scale_vt") {
+			feat := e.m.hardware().feat
+			if accel.Name == AccelVideoToolbox && feat.hasFilter("scale_vt") {
 				// A race-instrumented encoder guardian adds exit overhead to
 				// the probe. Wait for its verdict independently of playback.
-				cache := e.m.feat.decode.(*decodeProbeCache)
+				cache := feat.decode.(*decodeProbeCache)
 				if !cache.supportsWithin(accel, info.Video(), 20*time.Second) {
 					t.Skip("VideoToolbox cannot decode the HDR fixture")
 				}
@@ -645,7 +652,7 @@ func TestIntegrationToneMap(t *testing.T) {
 			hs, err := e.m.StartHLS(ctx, core.HLSRequest{SessionID: "tm-" + name, InputURL: e.url("hdr.mkv"), Info: *info, Decision: d})
 			if err != nil {
 				var graphErr *GraphError
-				_, cpuToneMapAvailable := cpuToneMap(e.m.feat)
+				_, cpuToneMapAvailable := cpuToneMap(feat)
 				if !cpuToneMapAvailable && accel.Name == AccelNone && errors.As(err, &graphErr) && graphErr.Message == toneMapUnavailableMessage() {
 					t.Skip("installed FFmpeg lacks a usable HDR-to-SDR filter chain")
 				}
@@ -661,7 +668,7 @@ func TestIntegrationToneMap(t *testing.T) {
 			}
 			usedHW := hs.(*Session).HWAccelerated()
 			t.Logf("hw session=%v", usedHW)
-			if hw && e.m.HWAccel().Name == AccelVideoToolbox && e.m.feat.hasFilter("scale_vt") && !usedHW {
+			if hw && e.m.HWAccel().Name == AccelVideoToolbox && feat.hasFilter("scale_vt") && !usedHW {
 				t.Error("VideoToolbox tone-mapping fell back to CPU")
 			}
 		})

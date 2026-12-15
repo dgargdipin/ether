@@ -14,6 +14,10 @@ import (
 	"github.com/coder/websocket"
 )
 
+// displayMessageTimeoutMs is how long a DisplayMessage that is not a stop's
+// reason stays up, in apps that honour TimeoutMs.
+const displayMessageTimeoutMs = "10000"
+
 func (i *instance) socket(w http.ResponseWriter, r *http.Request) {
 	viewer, _, err := i.viewer(r)
 	if err != nil || viewer == nil {
@@ -210,6 +214,11 @@ func (i *instance) socket(w http.ResponseWriter, r *http.Request) {
 					name = "DisplayMessage"
 					arguments["Header"] = "Ether"
 					arguments["Text"] = event.Command.Message
+					if !event.Command.Sticky {
+						// With a timeout Jellyfin Web shows a toast; without
+						// one, a dialog over the picture that waits for a tap.
+						arguments["TimeoutMs"] = displayMessageTimeoutMs
+					}
 				}
 				if name != "" && write(map[string]any{"MessageType": "GeneralCommand", "Data": map[string]any{"Name": name, "ControllingUserId": actor, "Arguments": arguments}}) != nil {
 					return

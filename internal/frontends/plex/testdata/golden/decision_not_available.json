@@ -3,9 +3,9 @@
     "size": 1,
     "allowSync": "0",
     "directPlayDecisionCode": 3000,
-    "directPlayDecisionText": "Not available yet: no playable release of this title was found. Try again later.",
+    "directPlayDecisionText": "Not available yet.",
     "generalDecisionCode": 2000,
-    "generalDecisionText": "Not available yet: no playable release of this title was found. Try again later.",
+    "generalDecisionText": "Not available yet.",
     "identifier": "com.plexapp.plugins.library",
     "librarySectionID": "1",
     "librarySectionTitle": "Movies",
@@ -14,7 +14,7 @@
     "mediaTagVersion": "1720000000",
     "resourceSession": "client-1",
     "transcodeDecisionCode": 4000,
-    "transcodeDecisionText": "Not available yet: no playable release of this title was found. Try again later.",
+    "transcodeDecisionText": "Not available yet.",
     "Metadata": [
       {
         "addedAt": 939945600,

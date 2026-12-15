@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/speedtest"
 )
 
@@ -30,10 +31,10 @@ func (e *entry) rememberSpeedSample(at time.Time, id string, p Payload) {
 
 // SpeedTest reads one range from a previously played file through the
 // existing CDN transport and admission gate. It never adds a torrent.
-func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool) speedtest.Result {
+func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expected ...config.DebridProvider) speedtest.Result {
 	r := speedtest.Result{Status: "unavailable", SpareOnly: playback}
 	account := e.svc.entryByID(id)
-	if account == nil {
+	if account == nil || (len(expected) > 0 && account.config() != expected[0]) {
 		return r
 	}
 	if account.blocked(e.now()) != nil {
@@ -80,15 +81,19 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool) speedt
 			}
 			return r
 		}
-		p.URL, p.OnReplayEdge = dl.URL, false
+		p.URL, p.OnReplayEdge, p.Redirectable = dl.URL, false, dl.redirectable
 	}
 
-	test, cancel := context.WithTimeout(ctx, speedtest.Duration)
+	start := time.Now()
+	deadline := start.Add(speedtest.Duration)
+	test, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	var yielded atomic.Bool
+	// Finalization and playback preemption claim this flag once.
+	var stopped atomic.Bool
 	stopForPlayback := context.CancelFunc(func() {
-		yielded.Store(true)
-		cancel()
+		if !stopped.Swap(true) {
+			cancel()
+		}
 	})
 	if f != nil {
 		r.SpareOnly = r.SpareOnly || f.playback.Load() > 0 || len(f.conns) > 0
@@ -166,18 +171,21 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool) speedt
 	test = context.WithValue(test, speedDialKey{}, true)
 
 	var traceMu sync.Mutex
-	used := make(map[net.Conn]bool)
+	opened := make(map[net.Conn]struct{})
 	test = httptrace.WithClientTrace(test, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			traceMu.Lock()
-			used[info.Conn] = used[info.Conn] || !info.Reused
-			traceMu.Unlock()
+			if !info.Reused {
+				traceMu.Lock()
+				opened[info.Conn] = struct{}{}
+				traceMu.Unlock()
+			}
 		},
 	})
-	start := time.Now()
 	fileSize := p.streamSize()
 	from, to, size := p.wireRange(fileSize/8, fileSize-1)
 	resp, _, err := e.send(test, &client, p.URL, from, to, nil)
+	var bytes int64
+	var readers int
 	switch {
 	case err != nil:
 		if errors.Is(err, errSpeedDialBusy) {
@@ -186,7 +194,16 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool) speedt
 			r.Refused = 1
 		}
 	case resp.StatusCode == http.StatusPartialContent && checkContentRange(resp.Header.Get("Content-Range"), from, to, size) == nil:
-		r.Bytes, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, to-from+1))
+		want := to - from + 1
+		if resp.ContentLength < 0 || resp.ContentLength == want {
+			bytes, err = io.Copy(io.Discard, io.LimitReader(resp.Body, want+1))
+			if (err == nil && bytes == want) ||
+				(bytes <= want && speedtest.ReachedDeadline(test, deadline, err)) {
+				r.Status = "ok"
+				// Only the final range response can supply sample bytes.
+				readers = 1
+			}
+		}
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable:
 		wait := retryAfter(resp.Header.Get("Retry-After"))
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -194,7 +211,8 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool) speedt
 			e.reduceHostCap(resp.Request.URL.String())
 		}
 		if wait > 0 || resp.StatusCode == http.StatusTooManyRequests {
-			e.pauseMedia(id, resp.Request.URL.String(), resp.StatusCode, wait)
+			e.recordMediaPause(id, resp.Request.URL.String(), resp.StatusCode, wait)
+			r.Status = "paused"
 		}
 	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
 		r.Status = "no_recent_file"
@@ -202,20 +220,18 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool) speedt
 	if resp != nil {
 		resp.Body.Close()
 	}
+	elapsed := time.Since(start)
 	traceMu.Lock()
-	r.Connections = len(used)
-	for _, fresh := range used {
-		if fresh {
-			r.Opened++
-		}
-	}
+	r.Opened = len(opened)
 	traceMu.Unlock()
-	if resp != nil {
-		r.Connections = max(1, r.Connections)
-	}
-	if yielded.Load() {
+	if stopped.Swap(true) {
 		r.Status, r.SpareOnly = "busy", true
+		r.Seconds = elapsed.Seconds()
+		return r
 	}
-	r.Measure(start)
+	if ctx.Err() != nil && r.Status == "ok" {
+		r.Status = "unavailable"
+	}
+	r.FinishTransfer(r.Status, bytes, elapsed, readers)
 	return r
 }

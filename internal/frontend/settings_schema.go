@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/jellyfinweb"
 )
 
 // SettingsSchema describes a frontend's owner-console settings so the Apps
@@ -63,12 +65,16 @@ func MediaBrowserSchema(quickConnect bool) SettingsSchema {
 		find = append(find, SettingsField{Key: "quickConnect", Kind: "bool", More: true})
 	}
 	find = append(find, SettingsField{Key: "publicViewerPicker", Kind: "bool", More: true})
-	return SettingsSchema{
-		SignInHelp: true,
-		Sections: []SettingsSection{
-			{Key: "find", Fields: find},
-		},
+	sections := []SettingsSection{{Key: "find", Fields: find}}
+	if quickConnect {
+		// Jellyfin Web's look: a theme and the owner's own CSS, served
+		// through Branding. The frontend checks the theme id.
+		sections = append(sections, SettingsSection{Key: "look", Fields: []SettingsField{
+			{Key: "webTheme", Kind: "string", Max: intp(40)},
+			{Key: "customCss", Kind: "string", Max: intp(jellyfinweb.MaxCustomCSS)},
+		}})
 	}
+	return SettingsSchema{SignInHelp: true, Sections: sections}
 }
 
 // NamedServerSchema is a server apps find by name and port, with discovery

@@ -1,10 +1,10 @@
-import { Button, SearchSelect, SettingsSection } from "@braedonsaunders/appkit-ui";
+import { SearchSelect } from "@braedonsaunders/appkit-ui";
 import { X } from "lucide-react";
 import { useState } from "react";
-import { Link } from "react-router-dom";
-import { useDraft } from "../../components/SaveBar";
+import { SaveBar, useDraft } from "../../components/SaveBar";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
-import { t, tx } from "../../i18n";
+import { SettingsRow } from "../../components/SettingsRow";
+import { t } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { useLocale } from "../../i18n/react";
 import { api, apiFetch } from "../../lib/api";
@@ -22,7 +22,7 @@ export function ViewerRecommendationLanguages({ id }: { id: number }) {
   const [error, setError] = useState<unknown>(null);
   const { locale } = useLocale();
   const selected = draft.draft ?? [];
-  const label = t("Languages I'd like more of");
+  const label = t("Preferred original languages");
   const name = (code: string) => trackLanguageName(code === "cn" ? "yue" : code, locale);
   const options = [
     ...new Set([...LANGUAGE_TAGS.map(baseLanguage), ...(facets.data ?? []).map((f) => f.key)]),
@@ -44,69 +44,64 @@ export function ViewerRecommendationLanguages({ id }: { id: number }) {
     }
   };
   return (
-    <SettingsSection
-      title={label}
-      description={t(
-        "Titles originally made in these languages can appear higher in recommendations. Other languages still appear.",
-      )}
-    >
-      <div className="space-y-3 px-5 py-4">
-        <p className="text-sm text-fg-muted">
-          {tx("To limit what appears, use {collections} for a row or {rules} for this viewer.", {
-            collections: (
-              <Link className="text-primary underline" to="/collections">
-                {t("collection rules")}
-              </Link>
-            ),
-            rules: (
-              <Link className="text-primary underline" to={`/viewers/${id}/limits`}>
-                {t("Catalogue rules")}
-              </Link>
-            ),
-          })}
-        </p>
-        {saved.error ? (
-          <ErrorPanel error={saved.error} onRetry={() => void saved.reload()} />
-        ) : !saved.data ? (
-          <LoadingRows rows={1} />
-        ) : (
-          <div className="space-y-3">
-            {selected.length > 0 ? (
-              <ul aria-label={label} className="flex flex-wrap gap-2">
-                {selected.map((code) => (
-                  <li key={code}>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      aria-label={t("Remove {name}", { name: name(code) })}
-                      disabled={saving}
-                      onClick={() => draft.setDraft(selected.filter((item) => item !== code))}
-                    >
-                      {name(code)} <X size={14} />
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            <div className="flex flex-wrap items-center gap-2">
-              <SearchSelect
-                {...searchSelectLabels()}
-                ariaLabel={label}
-                placeholder={t("Add language…")}
-                options={options}
-                value=""
-                searchable
-                disabled={saving}
-                onChange={(code) => code && draft.setDraft([...selected, code])}
-              />
-              <Button disabled={saving || !draft.dirty} onClick={() => void save()}>
-                {t("Save changes")}
-              </Button>
-            </div>
+    <>
+      <SettingsRow
+        setting="viewer-recommendation-languages"
+        title={label}
+        control={
+          <div className="w-72 max-w-full space-y-2">
+            {saved.error ? (
+              <ErrorPanel error={saved.error} onRetry={() => void saved.reload()} />
+            ) : !saved.data ? (
+              <LoadingRows rows={1} />
+            ) : (
+              <>
+                {selected.length > 0 ? (
+                  <ul aria-label={label} className="flex flex-wrap gap-1.5">
+                    {selected.map((code) => (
+                      <li
+                        key={code}
+                        className="inline-flex items-center gap-1 rounded-full border border-border bg-bg-subtle py-0.5 pe-1.5 ps-2.5 text-xs text-fg"
+                      >
+                        <span className="font-medium">{name(code)}</span>
+                        <button
+                          type="button"
+                          className="rounded p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg disabled:opacity-35"
+                          aria-label={t("Remove {name}", { name: name(code) })}
+                          disabled={saving}
+                          onClick={() => draft.setDraft(selected.filter((item) => item !== code))}
+                        >
+                          <X size={12} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                <SearchSelect
+                  {...searchSelectLabels()}
+                  ariaLabel={label}
+                  placeholder={t("Add language…")}
+                  options={options}
+                  value=""
+                  searchable
+                  disabled={saving}
+                  onChange={(code) => code && draft.setDraft([...selected, code])}
+                />
+              </>
+            )}
           </div>
-        )}
-        {error ? <ErrorPanel error={error} /> : null}
-      </div>
-    </SettingsSection>
+        }
+      />
+      <SaveBar
+        dirty={draft.dirty}
+        saving={saving}
+        error={error}
+        onSave={save}
+        onDiscard={() => {
+          draft.reset();
+          setError(null);
+        }}
+      />
+    </>
   );
 }

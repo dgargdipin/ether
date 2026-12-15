@@ -75,21 +75,17 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 		}
 	}
 
-	var count int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM livetv_source_history`).Scan(&count); err != nil {
-		return total, err
-	}
-	if count > historyLimit {
-		var cutoffMS int64
-		if err := db.QueryRowContext(ctx, `SELECT updated_ms FROM livetv_source_history ORDER BY updated_ms DESC LIMIT 1 OFFSET ?`, historyLimit-1).Scan(&cutoffMS); err == nil {
-			n, err := store.PruneBatched(ctx, db,
-				`DELETE FROM livetv_source_history WHERE key IN (SELECT key FROM livetv_source_history WHERE updated_ms<? ORDER BY updated_ms LIMIT ?)`,
-				cutoffMS)
-			total += n
-			if err != nil {
-				return total, err
-			}
-		}
-	}
-	return total, nil
+	// Each batch finds the last row to keep. Match the selected timestamp
+	// on delete so a concurrent flush that advances the row can keep it.
+	n, err := store.PruneBatched(ctx, db, `
+DELETE FROM livetv_source_history
+WHERE (updated_ms, key) IN (
+	SELECT updated_ms, key FROM livetv_source_history
+	WHERE (updated_ms, key) < (
+		SELECT updated_ms, key FROM livetv_source_history
+		ORDER BY updated_ms DESC, key DESC LIMIT 1 OFFSET ?
+	)
+	ORDER BY updated_ms, key LIMIT ?
+)`, historyLimit-1)
+	return total + n, err
 }

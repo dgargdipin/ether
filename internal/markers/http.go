@@ -3,10 +3,12 @@ package markers
 import (
 	"context"
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/core"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type Coverage struct {
@@ -38,9 +40,9 @@ func (s *Service) Coverage(ctx context.Context, show int64) (Coverage, error) {
 		if err = rows.Scan(&key, &raw); err != nil {
 			return out, err
 		}
-		var ms []Marker
-		if err = json.Unmarshal([]byte(raw), &ms); err != nil {
-			return out, err
+		ms, decodeErr := decodeIntroDBCache(raw)
+		if decodeErr != nil && !errors.Is(decodeErr, errPartialIntroDB) {
+			return out, decodeErr
 		}
 		if keys[key] == nil {
 			keys[key] = map[string]bool{}

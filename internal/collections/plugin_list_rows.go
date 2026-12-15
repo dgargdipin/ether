@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,7 +19,7 @@ import (
 const (
 	// listRowLimit is how many titles a plugin list row keeps.
 	listRowLimit = 100
-	// listRowRetry is how long a failed read waits before the next try.
+	// listRowRetry is how long an incomplete or failed read waits before the next try.
 	listRowRetry = 5 * time.Minute
 	// listRowMax bounds the lists kept (distinct sources and parameters).
 	listRowMax = 256
@@ -96,11 +97,10 @@ func (s *Service) pluginListRow(ctx context.Context, user *core.User, id string)
 		c.entries[sig] = e
 	}
 	e.usedAt = now
-	stale := e.builtAt.IsZero() || now.Sub(e.builtAt) >= ttl
+	stale := !e.failedAt.IsZero() || e.builtAt.IsZero() || now.Sub(e.builtAt) >= ttl
 	if stale && !e.building && now.Sub(e.failedAt) >= listRowRetry {
-		e.building = true
 		sp := s.pluginListSpec(kind, kindID, params)
-		go s.readPluginList(sig, sp)
+		e.building = s.background.Start(func(ctx context.Context) { s.readPluginList(ctx, sig, sp) })
 	}
 	keys, media := e.keys, e.media
 	c.mu.Unlock()
@@ -121,9 +121,7 @@ func (s *Service) pluginListRow(ctx context.Context, user *core.User, id string)
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	count := len(keys)
-	page, dropped := rowPageKeys(keys, media)
-	items, err := s.mirror.Titles(ctx, page)
+	items, scoped, more, err := layoutRowTitles(ctx, keys, media, s.mirror.Titles)
 	if err != nil {
 		return nil, err
 	}
@@ -131,40 +129,59 @@ func (s *Service) pluginListRow(ctx context.Context, user *core.User, id string)
 	if title == "" {
 		title = kindID
 	}
-	hub := core.Hub{ID: sig, Title: title, Style: "shelf", Promoted: true, Items: items, More: dropped || count > len(items), Context: "hub.home.collection"}
+	hub := core.Hub{ID: sig, Title: title, Style: "shelf", Promoted: true, Items: items, More: more, Context: "hub.home.collection"}
 	switch media {
 	case MediaMovie:
 		hub.Type = core.TypeMovie
 	case MediaShow:
 		hub.Type = core.TypeShow
 	}
-	return &core.CollectionRow{Hub: hub, CollectionID: sig}, nil
+	return &core.CollectionRow{Hub: hub, CollectionID: sig, Scoped: scoped}, nil
 }
 
 // readPluginList reads one list in the background and keeps its titles.
-func (s *Service) readPluginList(sig string, sp core.CollectionSpec) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+func (s *Service) readPluginList(parent context.Context, sig string, sp core.CollectionSpec) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
 	res, err := s.evaluate(ctx, sp, evalOptions{seed: sig, persist: true})
+	var keys []core.RatingKey
+	if err == nil {
+		keys = res.keys[:min(len(res.keys), listRowLimit)]
+		if len(keys) > 0 {
+			s.promoteMembers(ctx, keys)
+		}
+	}
 	c := s.listRowCache()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	e := c.entries[sig]
 	if e == nil {
+		c.mu.Unlock()
 		return
 	}
 	e.building = false
-	if err != nil {
-		e.failedAt = s.now()
-		s.log.Warn("collections: plugin list row", "source", sig, "err", err)
+	kept := len(e.keys)
+	now := s.now()
+	if err != nil || res.incomplete || len(keys) == 0 && kept > 0 {
+		e.failedAt = now
+	} else {
+		e.failedAt = time.Time{}
+		e.builtAt = now
+	}
+	if err != nil || len(keys) == 0 && kept > 0 || res.incomplete && (len(keys) == 0 || !e.builtAt.IsZero()) {
+		c.mu.Unlock()
+		if err != nil {
+			s.log.Warn("collections: plugin list row", "source", sig, "err", err)
+		} else {
+			s.log.Warn("collections: plugin list row refresh did not replace previous titles", "source", sig, "incomplete", res.incomplete, "kept", kept)
+		}
 		return
 	}
-	keys := res.keys
-	if len(keys) > listRowLimit {
-		keys = keys[:listRowLimit]
+	changed := !slices.Equal(e.keys, keys) || (len(keys) > 0 && e.media != sp.MediaType)
+	e.keys, e.media = keys, sp.MediaType
+	c.mu.Unlock()
+	if changed {
+		s.notifyBuilt()
 	}
-	e.keys, e.media, e.builtAt = keys, sp.MediaType, s.now()
-	go s.notifyBuilt()
 }
 
 func (c *listRows) evictOldestLocked() {
@@ -206,7 +223,7 @@ func (s *Service) purgeSpecs(ctx context.Context, where string, args ...any) err
 	}
 	defer tx.Rollback()
 	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=?`, id); err != nil {
+		if err := s.clearStoredMembersTx(ctx, tx, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_specs WHERE id=?`, id); err != nil {

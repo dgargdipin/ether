@@ -10,15 +10,16 @@ import {
   cn,
 } from "@braedonsaunders/appkit-ui";
 import {
+  ArrowDownUp,
   ArrowRight,
   ChevronDown,
   ChevronRight,
   Copy,
   ListChecks,
   Folder,
+  Heart,
   Layers,
   LayoutGrid,
-  PanelLeft,
   LayoutTemplate,
   Pencil,
   Plus,
@@ -35,10 +36,11 @@ import { PluginActionMenu } from "../../viewspec/slots/Slots";
 import { BulkBar } from "../../components/BulkBar";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel } from "../../components/feedback";
+import { ChipGroup } from "../../components/fields";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { PanelHead, Workspace } from "../../components/workspace";
 import { api, errorMessage, type CollectionBulkAction } from "../../lib/api";
-import type { CollectionSpec } from "../../lib/contract";
+import type { CollectionOrder, CollectionSpec } from "../../lib/contract";
 import { t, tn } from "../../i18n";
 import { relativeTime } from "../../lib/format";
 import { clearDraft, draftKey, listDrafts } from "../../lib/history";
@@ -50,7 +52,34 @@ import { AddToPageButton } from "./UsedOn";
 import { DescribeDialog } from "./DescribeDialog";
 import { StremioImportDrawer } from "./StremioImportDrawer";
 import { isBlankCollectionSpec, newCollectionHref } from "./links";
-type Filter = "all" | "shown" | "hidden";
+import { DragHandle, SortableList, type DragHandleProps } from "../../components/Sortable";
+import { librariesApi, type Library } from "../libraries/api";
+
+// Use the declared scope, as the console's library tab preview does.
+function collectionMatchesLibrary(spec: CollectionSpec, library: Library) {
+  const kind =
+    library.pluginId && library.kindKey
+      ? `plugin:${library.pluginId}:${library.kindKey}`
+      : library.mediaType;
+  const typeMatches = !spec.mediaType || spec.mediaType === "mixed" || spec.mediaType === kind;
+  const scope = spec.contentScope;
+  if (!scope?.length) return typeMatches;
+  return (
+    scope.includes("all") ||
+    scope.includes(`library:${library.id}`) ||
+    (kind !== undefined && scope.includes(kind)) ||
+    (library.source === "builtin" &&
+      typeMatches &&
+      scope.some((value) => /^library:[1-9]\d*$/.test(value)))
+  );
+}
+
+type FavoriteControls = {
+  pending: ReadonlyMap<string, boolean>;
+  toggle: (collection: CollectionSpec) => void;
+};
+
+type Filter = "all" | "shown" | "hidden" | "favorites";
 
 type CardSelection = {
   checked: Set<string>;
@@ -98,6 +127,9 @@ export default function CollectionsGallery({
   const params = browseSearch === undefined ? routeParams : new URLSearchParams(browseSearch);
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
+  const [libraryFilter, setLibraryFilter] = useState(0);
+  const libraries = useAsync((signal) => librariesApi.list(signal), []);
+  const selectedLibrary = libraries.data?.find((library) => library.id === libraryFilter);
   const [describe, setDescribe] = useState(false);
   const [importDrawer, setImportDrawer] = useState<{ open: boolean; addonId?: string }>({
     open: false,
@@ -108,7 +140,36 @@ export default function CollectionsGallery({
   const selectionAnchor = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   const navigate = useNavigate();
-  const collections = useAsync(() => api.collections(), []);
+  const favoriteWrites = useRef(new Map<string, { favorite: boolean }>());
+  const collections = useAsync(async () => {
+    const writesAtStart = new Map(favoriteWrites.current);
+    const list = await api.collections();
+    // A list request that overlapped a save may still contain the old heart.
+    return list.map((c) => {
+      if (!c.id) return c;
+      const write = favoriteWrites.current.get(c.id);
+      return write && write !== writesAtStart.get(c.id) ? { ...c, ...write } : c;
+    });
+  }, []);
+  const order = useAsync(() => api.collectionOrder(), []);
+  const [savingOrder, setSavingOrder] = useState(false);
+  const mode = order.data?.mode ?? "existing";
+  const saveOrder = async (nextMode: CollectionOrder, ids?: string[]) => {
+    setSavingOrder(true);
+    if (selected?.id && !params.has("collection")) {
+      const next = new URLSearchParams(params);
+      next.set("collection", selected.id);
+      setParams(next, { replace: true });
+    }
+    try {
+      order.setData(await api.setCollectionOrder(nextMode, ids));
+      await collections.reload();
+    } catch (e) {
+      toast.error(t("That didn't work"), { description: errorMessage(e) });
+    } finally {
+      setSavingOrder(false);
+    }
+  };
   const viewers = useAsync(() => api.viewers(), []);
   const viewerNames = new Map(viewers.data?.map((v) => [v.id, v.title || v.username]));
   const viewerName = (id: number) => viewerNames.get(id) || t("Viewer {id}", { id });
@@ -131,60 +192,73 @@ export default function CollectionsGallery({
   useEffect(() => {
     if (active && !wasActive.current) {
       void collections.reload();
+      void libraries.reload();
+      void order.reload();
       setDrafts(loadUnsavedNewDrafts());
     }
     wasActive.current = active;
-  }, [active, collections.reload]);
-  const mine = collections.data ?? [];
+  }, [active, collections.reload, libraries.reload, order.reload]);
+  const [pendingFavorites, setPendingFavorites] = useState(new Map<string, boolean>());
+  const favorites: FavoriteControls = {
+    pending: pendingFavorites,
+    toggle: async (c) => {
+      const id = c.id!;
+      if (pendingFavorites.has(id)) return;
+      const favorite = !c.favorite;
+      setPendingFavorites((previous) => new Map(previous).set(id, favorite));
+      try {
+        await api.setCollectionFavorite(id, favorite);
+        favoriteWrites.current.set(id, { favorite });
+        collections.setData((list) =>
+          (list ?? []).map((item) => (item.id === id ? { ...item, favorite } : item)),
+        );
+      } catch (e) {
+        toast.error(t("That didn't work"), { description: errorMessage(e) });
+      } finally {
+        setPendingFavorites((previous) => {
+          const next = new Map(previous);
+          next.delete(id);
+          return next;
+        });
+      }
+    },
+  };
+  const mine = (collections.data ?? []).map((c) =>
+    c.id && pendingFavorites.has(c.id) ? { ...c, favorite: pendingFavorites.get(c.id) } : c,
+  );
   const needle = q.trim().toLowerCase();
   const match = (s: { name: string; description?: string; folder?: string }) =>
     !needle || `${s.name} ${s.description ?? ""} ${s.folder ?? ""}`.toLowerCase().includes(needle);
+  const inLibrary = (spec: CollectionSpec) =>
+    !selectedLibrary || collectionMatchesLibrary(spec, selectedLibrary);
   const items = mine.filter(
-    (c) => match(c) && (filter === "all" || c.browseInApps === (filter === "shown")),
+    (c) =>
+      match(c) &&
+      inLibrary(c) &&
+      (filter === "all" ||
+        (filter === "favorites" ? c.favorite : c.browseInApps === (filter === "shown"))),
   );
-  const byPlugin = new Map<string, CollectionSpec[]>();
-  for (const item of items) {
-    if (!item.rowPluginId) continue;
-    const group = byPlugin.get(item.rowPluginId) ?? [];
-    group.push(item);
-    byPlugin.set(item.rowPluginId, group);
-  }
-  const byName = (a: CollectionSpec, b: CollectionSpec) => a.name.localeCompare(b.name);
-  const collectionGroups = [
-    {
-      key: "shared",
-      label: t("Your library"),
-      collections: items.filter((c) => !c.builtIn && !c.ownerUserId),
-    },
-    {
-      key: "viewers",
-      label: t("Viewers’ own collections"),
-      collections: items.filter((c) => !c.builtIn && c.ownerUserId),
-    },
-    {
-      key: "built-in",
-      label: t("Built in"),
-      collections: items.filter((c) => c.builtIn && !c.rowPluginId).sort(byName),
-    },
-    ...Array.from(byPlugin, ([key, collections]) => ({
-      key,
-      label: t("From {plugin}", { plugin: collections[0]!.rowPluginName || key }),
-      collections: collections.sort(byName),
-    })).sort((a, b) => a.label.localeCompare(b.label)),
-  ];
-  const selected = mine.find((c) => c.id === params.get("collection")) ?? items[0];
-  const posterView = params.get("view") === "posters";
+  const ordered = items;
+  const reorder = (nextItems: CollectionSpec[]) => {
+    const visible = new Set(nextItems.map((c) => c.id));
+    let index = 0;
+    const ids = mine.map((c) => (visible.has(c.id) ? nextItems[index++]!.id! : c.id!));
+    void saveOrder("custom", ids);
+  };
+  const selected =
+    ordered.find((c) => c.id === params.get("collection")) ??
+    (needle ? ordered.find((c) => c.name.trim().toLowerCase() === needle) : undefined) ??
+    ordered[0];
   const selectMode = selecting;
-  const posters = items;
   const visibleDrafts =
     filter !== "all"
       ? []
-      : drafts.filter(({ draft }) =>
-          match({ ...draft.value, name: draft.value.name || t("Untitled collection") }),
+      : drafts.filter(
+          ({ draft }) =>
+            inLibrary(draft.value) &&
+            match({ ...draft.value, name: draft.value.name || t("Untitled collection") }),
         );
-  const matchedIds = collectionGroups.flatMap((group) =>
-    group.collections.flatMap((c) => (c.id ? [c.id] : [])),
-  );
+  const matchedIds = items.flatMap((c) => (c.id ? [c.id] : []));
   const selectedItems = items.filter((c) => c.id && checked.has(c.id));
   const deletableItems = selectedItems.filter((c) => !c.builtIn);
   const clearSelection = () => {
@@ -240,16 +314,10 @@ export default function CollectionsGallery({
     }
   };
   const previewLabel = t("Collection preview");
-  const setView = (posters: boolean) => {
-    const p = new URLSearchParams(params);
-    if (posters) p.set("view", "posters");
-    else p.delete("view");
-    setParams(p);
-  };
-  const select = (id: string, openPreview = false) => {
+  const select = (id: string) => {
     const p = new URLSearchParams(params);
     p.set("collection", id);
-    if (openPreview) p.delete("view");
+    p.delete("view");
     setParams(p);
     if (window.matchMedia("(max-width: 1023px)").matches)
       document
@@ -257,14 +325,10 @@ export default function CollectionsGallery({
         ?.scrollIntoView({ block: "start", behavior: "smooth" });
   };
   const collectionContext: Record<string, string> = {};
-  const fromLibrary = params.get("fromLibrary");
-  if (fromLibrary) collectionContext.fromLibrary = fromLibrary;
-  const returnParams = new URLSearchParams();
-  for (const key of ["page", "editing"]) {
+  for (const key of ["fromLibrary", "page", "editing"] as const) {
     const value = params.get(key);
-    if (value) returnParams.set(key, value);
+    if (value) collectionContext[key] = value;
   }
-  if (returnParams.size) collectionContext.returnTo = `/recommendations?${returnParams}`;
   const edit = (c: CollectionSpec, section?: "artwork") =>
     navigate(`/collections/${encodeURIComponent(c.id!)}${section ? `?section=${section}` : ""}`);
   const duplicate = (c: CollectionSpec) =>
@@ -286,7 +350,9 @@ export default function CollectionsGallery({
     try {
       const reset = await api.resetEtherCollection(c.id);
       collections.setData((list) =>
-        (list ?? []).map((item) => (item.id === reset.id ? reset : item)),
+        (list ?? []).map((item) =>
+          item.id === reset.id ? { ...reset, favorite: item.favorite } : item,
+        ),
       );
       toast.success(t("Ether’s default restored"));
     } catch (error) {
@@ -341,32 +407,6 @@ export default function CollectionsGallery({
             >
               <ListChecks size={14} /> {t("Select")}
             </Button>
-            <div
-              role="group"
-              aria-label={t("Collection layout")}
-              className="flex rounded-lg border border-border bg-bg-subtle p-0.5"
-            >
-              <Button
-                variant={posterView ? "ghost" : "secondary"}
-                size="icon"
-                className="size-7"
-                aria-label={t("Show collection preview")}
-                aria-pressed={!posterView}
-                onClick={() => setView(false)}
-              >
-                <PanelLeft size={14} />
-              </Button>
-              <Button
-                variant={posterView ? "secondary" : "ghost"}
-                size="icon"
-                className="size-7"
-                aria-label={t("Show poster gallery")}
-                aria-pressed={posterView}
-                onClick={() => setView(true)}
-              >
-                <LayoutGrid size={14} />
-              </Button>
-            </div>
             {!selectMode && (
               <>
                 <Button variant="outline" size="sm" asChild>
@@ -446,6 +486,11 @@ export default function CollectionsGallery({
                     onChange={(e) => {
                       resetSelection();
                       setQ(e.currentTarget.value);
+                      if (params.has("collection")) {
+                        const next = new URLSearchParams(params);
+                        next.delete("collection");
+                        setParams(next, { replace: true });
+                      }
                     }}
                     placeholder={t("Find a collection…")}
                     aria-label={t("Search collections")}
@@ -454,6 +499,7 @@ export default function CollectionsGallery({
                 </div>
                 <ToolbarPicker
                   ariaLabel={t("Collection visibility")}
+                  className="max-w-[38%] shrink-0 px-1.5"
                   value={filter}
                   disabled={selectMode && busy}
                   onChange={(value) => {
@@ -464,9 +510,53 @@ export default function CollectionsGallery({
                     { value: "all", label: t("All collections") },
                     { value: "shown", label: t("Shown in Collections") },
                     { value: "hidden", label: t("Hidden from Collections") },
+                    { value: "favorites", label: t("Favourites") },
+                  ]}
+                />
+                <ToolbarPicker<CollectionOrder>
+                  ariaLabel={t("Order")}
+                  iconOnly
+                  trigger={<ArrowDownUp size={15} className="shrink-0" aria-hidden />}
+                  className="shrink-0 gap-0.5 px-1"
+                  value={mode}
+                  disabled={savingOrder || !collections.data || (selectMode && busy)}
+                  onChange={(value) => {
+                    resetSelection();
+                    void saveOrder(value);
+                  }}
+                  options={[
+                    { value: "existing", label: t("Original order") },
+                    { value: "alphabetical", label: t("Alphabetical") },
+                    { value: "newest", label: t("Newest collections") },
+                    { value: "updated", label: t("Recently updated") },
+                    { value: "size", label: t("Most titles") },
+                    { value: "custom", label: t("Custom") },
                   ]}
                 />
               </div>
+              {!!libraries.data?.length && (
+                <fieldset
+                  disabled={selectMode && busy}
+                  className="app-scroll max-h-32 min-w-0 overflow-y-auto p-0.5"
+                >
+                  <ChipGroup
+                    ariaLabel={t("Library")}
+                    size="sm"
+                    value={[selectedLibrary?.id ?? 0]}
+                    options={[
+                      { value: 0, label: t("All libraries") },
+                      ...libraries.data.map((library) => ({
+                        value: library.id,
+                        label: library.name,
+                      })),
+                    ]}
+                    onChange={(next) => {
+                      resetSelection();
+                      setLibraryFilter(next.at(-1) ?? 0);
+                    }}
+                  />
+                </fieldset>
+              )}
               {selectMode && (
                 <label className="flex w-fit cursor-pointer items-center gap-2 pb-2 text-xs text-fg">
                   <Checkbox
@@ -489,7 +579,7 @@ export default function CollectionsGallery({
             <div
               className={cn(
                 "app-scroll min-h-0 flex-1 space-y-4 overflow-y-auto p-2 sm:p-3",
-                selectMode && (posterView ? "pb-28 max-lg:hidden" : "pb-28 max-lg:pb-3"),
+                selectMode && "pb-28 max-lg:pb-3",
               )}
             >
               {visibleDrafts.length ? (
@@ -539,40 +629,28 @@ export default function CollectionsGallery({
                 </div>
               ) : (
                 <>
-                  {collectionGroups
-                    .filter((group) => group.collections.length)
-                    .map((group) => (
-                      <section key={group.key} aria-label={group.label}>
-                        <div className="flex items-center justify-between px-2 text-[11px] text-fg-subtle">
-                          <span>{group.label}</span>
-                          <span>
-                            {tn(
-                              group.collections.length,
-                              "{count} collection",
-                              "{count} collections",
-                            )}
-                          </span>
-                        </div>
-                        <CollectionList
-                          items={group.collections}
-                          viewerName={viewerName}
-                          selectedId={selected?.id}
-                          selection={selection}
-                          onToggleChecked={toggleChecked}
-                          collapsedFolders={collapsedFolders}
-                          onToggleFolder={(folder) =>
-                            setCollapsedFolders((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(folder)) next.delete(folder);
-                              else next.add(folder);
-                              return next;
-                            })
-                          }
-                          onSelect={(id) => select(id)}
-                          onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
-                        />
-                      </section>
-                    ))}
+                  <CollectionList
+                    items={items}
+                    favorites={favorites}
+                    viewerName={viewerName}
+                    selectedId={selected?.id}
+                    selection={selection}
+                    onToggleChecked={toggleChecked}
+                    collapsedFolders={collapsedFolders}
+                    onToggleFolder={(folder) =>
+                      setCollapsedFolders((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(folder)) next.delete(folder);
+                        else next.add(folder);
+                        return next;
+                      })
+                    }
+                    onSelect={(id) => select(id)}
+                    onManageAddon={(addonId) => setImportDrawer({ open: true, addonId })}
+                    custom={mode === "custom"}
+                    canReorder={!savingOrder && !selectMode}
+                    onReorder={reorder}
+                  />
                   {!items.length && !visibleDrafts.length ? <ListEmpty /> : null}
                 </>
               )}
@@ -583,7 +661,7 @@ export default function CollectionsGallery({
                   to="/recommendations"
                   className="flex items-center justify-between gap-2 text-xs font-medium text-fg-muted hover:text-primary"
                 >
-                  <span>{t("Place rows on Home screens")}</span>
+                  <span>{t("Place rows on Home Screens")}</span>
                   <ArrowRight size={13} />
                 </Link>
               </div>
@@ -601,87 +679,11 @@ export default function CollectionsGallery({
               <Skeleton className="h-56 w-full rounded-xl" />
               <Skeleton className="h-60 w-full rounded-xl" />
             </div>
-          ) : posterView && posters.length ? (
-            <section className="p-5 sm:p-6" aria-label={t("Collection posters")}>
-              <div className="mb-5 flex flex-wrap items-baseline justify-between gap-2">
-                <h2 className="text-sm font-semibold text-fg">{t("Your collections")}</h2>
-                <span className="text-xs text-fg-muted">
-                  {tn(posters.length, "{count} collection", "{count} collections")}
-                </span>
-              </div>
-              <div
-                className={cn(
-                  "grid gap-x-4 gap-y-6",
-                  selectMode
-                    ? "grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))]"
-                    : "grid-cols-[repeat(auto-fill,minmax(9rem,1fr))]",
-                )}
-              >
-                {posters.map((c) => (
-                  <article key={c.id} className="group relative min-w-0">
-                    {selection && c.id && (
-                      <label className="absolute end-2 top-2 z-10 grid size-8 cursor-pointer place-items-center rounded-md bg-surface shadow-sm">
-                        <CollectionCheckbox collection={c} selection={selection} />
-                      </label>
-                    )}
-                    <button
-                      type="button"
-                      aria-label={
-                        selection
-                          ? t("Select {name}", { name: c.name })
-                          : t("Open {name} preview", { name: c.name })
-                      }
-                      aria-pressed={selection ? checked.has(c.id!) : undefined}
-                      tabIndex={selection ? -1 : undefined}
-                      disabled={selection && busy}
-                      onClick={(e) =>
-                        selection ? selection.toggle(c.id!, e.shiftKey) : select(c.id!, true)
-                      }
-                      className="block w-full rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
-                    >
-                      <div
-                        className={cn(
-                          "relative aspect-[2/3] overflow-hidden rounded-lg ring-1 ring-border transition group-hover:ring-primary/50",
-                          selection && checked.has(c.id!) && "ring-2 ring-primary",
-                        )}
-                      >
-                        <Artwork
-                          src={api.artworkUrl(
-                            c.id!,
-                            450,
-                            [c.updatedAt, c.lastBuiltAt].filter(Boolean).join("-"),
-                          )}
-                          alt={t("{name} collection poster", { name: c.name })}
-                          title={c.name}
-                          className="size-full"
-                        />
-                      </div>
-                      <span className="mt-2 block truncate text-sm font-medium text-fg">
-                        {c.name}
-                      </span>
-                      <span className="mt-0.5 block text-xs text-fg-muted">
-                        {collectionStatus(c)}
-                      </span>
-                    </button>
-                    {!selectMode && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="mt-1 h-7 px-0 text-xs text-fg-muted"
-                        aria-label={t("Customise {name} artwork", { name: c.name })}
-                        onClick={() => edit(c, "artwork")}
-                      >
-                        <Pencil size={12} /> {t("Customise artwork")}
-                      </Button>
-                    )}
-                  </article>
-                ))}
-              </div>
-            </section>
           ) : selected ? (
             <CollectionDetail
               key={selected.id}
               spec={selected}
+              onMembersChanged={selectMode ? undefined : () => void collections.reload()}
               actions={
                 selectMode ? undefined : (
                   <>
@@ -742,9 +744,6 @@ export default function CollectionsGallery({
             <EmptyState
               icon={<Layers />}
               title={t("Make room for a great collection")}
-              description={t(
-                "Start with a template, describe an idea, or build a collection from scratch.",
-              )}
               className="px-6 py-20"
               action={
                 <Button variant="outline" asChild>
@@ -760,9 +759,6 @@ export default function CollectionsGallery({
       <DescribeDialog
         open={describe}
         onClose={() => setDescribe(false)}
-        onApply={(spec) =>
-          navigate(newCollectionHref(collectionContext), { state: { spec, described: true } })
-        }
         onSaved={(saved) =>
           navigate(`/collections/${encodeURIComponent(saved.id!)}`, {
             state: { savedCollection: saved.id, described: true },
@@ -786,6 +782,7 @@ const INACTIVE = "text-fg hover:bg-surface-hover";
 
 function CollectionList({
   items,
+  favorites,
   viewerName,
   selectedId,
   selection,
@@ -794,8 +791,12 @@ function CollectionList({
   onToggleFolder,
   onSelect,
   onManageAddon,
+  custom,
+  canReorder,
+  onReorder,
 }: {
   items: CollectionSpec[];
+  favorites: FavoriteControls;
   viewerName: (id: number) => string;
   selectedId?: string;
   selection?: CardSelection;
@@ -804,157 +805,151 @@ function CollectionList({
   onToggleFolder: (folder: string) => void;
   onSelect: (id: string) => void;
   onManageAddon: (addonId: string) => void;
+  custom: boolean;
+  canReorder: boolean;
+  onReorder: (items: CollectionSpec[]) => void;
 }) {
-  const hasFolders = items.some((c) => Boolean(c.folder?.trim()));
-  if (!hasFolders) {
-    return (
-      <ul className="space-y-1">
-        {items.map((c) => (
-          <CollectionRow
-            key={c.id}
-            collection={c}
-            owner={c.ownerUserId ? viewerName(c.ownerUserId) : undefined}
-            selected={selectedId === c.id}
-            selection={selection}
-            onSelect={onSelect}
-          />
-        ))}
-      </ul>
-    );
-  }
-
-  // Group items by folder in first-appearance order while keeping ungrouped items inline.
-  type Group =
-    | { kind: "item"; item: CollectionSpec }
-    | { kind: "folder"; name: string; items: CollectionSpec[]; addonId?: string };
-  const groups: Group[] = [];
-  const folderMap = new Map<string, Extract<Group, { kind: "folder" }>>();
-  for (const c of items) {
-    const folder = c.folder?.trim();
-    if (!folder) {
-      groups.push({ kind: "item", item: c });
-      continue;
+  const category = (c: CollectionSpec) =>
+    c.rowPluginId
+      ? t("From {plugin}", { plugin: c.rowPluginName || c.rowPluginId })
+      : c.builtIn
+        ? t("Built in")
+        : c.ownerUserId
+          ? t("Viewers’ own collections")
+          : t("Your library");
+  const groups: { category: string; folder: string; start: number; items: CollectionSpec[] }[] = [];
+  for (const [index, c] of items.entries()) {
+    const label = category(c);
+    const folder = c.folder?.trim() ?? "";
+    const previous = groups.at(-1);
+    if (previous?.category === label && previous.folder.toLowerCase() === folder.toLowerCase()) {
+      previous.items.push(c);
+    } else {
+      groups.push({ category: label, folder, start: index, items: [c] });
     }
-    const key = folder.toLowerCase();
-    let group = folderMap.get(key);
-    if (!group) {
-      group = { kind: "folder", name: folder, items: [] };
-      folderMap.set(key, group);
-      groups.push(group);
-    }
-    group.items.push(c);
-    if (!group.addonId && c.addonSync?.addonId) group.addonId = c.addonSync.addonId;
   }
-
   const rowSelection = selection && {
     ...selection,
-    toggle: (id: string, range?: boolean) => {
-      const order = groups.flatMap((g) =>
-        g.kind === "item"
-          ? [g.item.id!]
-          : collapsedFolders.has(g.name)
-            ? []
-            : g.items.map((c) => c.id!),
-      );
-      onToggleChecked(id, order, range);
-    },
+    toggle: (id: string, range?: boolean) =>
+      onToggleChecked(
+        id,
+        groups.flatMap((g) => (collapsedFolders.has(g.folder) ? [] : g.items.map((c) => c.id!))),
+        range,
+      ),
   };
 
   return (
-    <div className="space-y-2">
-      {groups.map((g, idx) => {
-        if (g.kind === "item") {
+    <SortableList
+      items={items}
+      getId={(c) => c.id!}
+      canDrag={() => canReorder}
+      onReorder={onReorder}
+      className="space-y-2"
+      renderItem={(c, handle) => (
+        <ul>
+          <CollectionRow
+            collection={c}
+            favorites={favorites}
+            owner={c.ownerUserId ? viewerName(c.ownerUserId) : undefined}
+            selected={selectedId === c.id}
+            selection={rowSelection}
+            onSelect={onSelect}
+            handle={canReorder || custom ? handle : undefined}
+            custom={custom}
+          />
+        </ul>
+      )}
+      renderRows={(rows) =>
+        groups.map((g, index) => {
+          const collapsed = collapsedFolders.has(g.folder);
+          const label = groups[index - 1]?.category !== g.category;
+          const addonId = g.items.find((c) => c.addonSync?.addonId)?.addonSync?.addonId;
+          const removed = g.items.filter((c) => c.addonSync?.removed).length;
           return (
-            <ul key={g.item.id ?? `item-${idx}`} className="space-y-1">
-              <CollectionRow
-                collection={g.item}
-                selected={selectedId === g.item.id}
-                selection={rowSelection}
-                onSelect={onSelect}
-              />
-            </ul>
-          );
-        }
-        const collapsed = collapsedFolders.has(g.name);
-        const removedCount = g.items.filter((x) => x.addonSync?.removed).length;
-        return (
-          <section
-            key={`folder-${g.name}`}
-            aria-label={g.name}
-            className="rounded-lg border border-border/70 bg-bg-subtle/40 p-1"
-          >
-            <div className="flex items-center gap-1 px-1 py-1">
-              <button
-                type="button"
-                onClick={() => onToggleFolder(g.name)}
-                aria-expanded={!collapsed}
-                className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left text-xs font-semibold text-fg hover:bg-surface-hover"
+            <section key={g.items[0]?.id} aria-label={label ? g.category : undefined}>
+              {label && <h2 className="px-2 text-[11px] text-fg-subtle">{g.category}</h2>}
+              <div
+                className={cn(g.folder && "rounded-lg border border-border/70 bg-bg-subtle/40 p-1")}
               >
-                {collapsed ? (
-                  <ChevronRight size={13} aria-hidden className="shrink-0 text-fg-subtle" />
-                ) : (
-                  <ChevronDown size={13} aria-hidden className="shrink-0 text-fg-subtle" />
+                {g.folder && (
+                  <div className="flex items-center gap-1 px-1 py-1">
+                    <button
+                      type="button"
+                      onClick={() => onToggleFolder(g.folder)}
+                      aria-expanded={!collapsed}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left text-xs font-semibold text-fg hover:bg-surface-hover"
+                    >
+                      {collapsed ? (
+                        <ChevronRight size={13} aria-hidden />
+                      ) : (
+                        <ChevronDown size={13} aria-hidden />
+                      )}
+                      <Folder size={13} aria-hidden />
+                      <span className="truncate">{g.folder}</span>
+                      <span className="text-fg-subtle">{g.items.length}</span>
+                      {removed > 0 && (
+                        <Badge variant="warning" className="ml-auto shrink-0 text-[10px]">
+                          {tn(removed, "{count} removed", "{count} removed")}
+                        </Badge>
+                      )}
+                    </button>
+                    {addonId && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-6 shrink-0"
+                        aria-label={t("Manage {folder} import", { folder: g.folder })}
+                        onClick={() => onManageAddon(addonId)}
+                      >
+                        <RefreshCw size={12} />
+                      </Button>
+                    )}
+                  </div>
                 )}
-                <Folder size={13} aria-hidden className="shrink-0 text-fg-muted" />
-                <span className="truncate">{g.name}</span>
-                <span className="shrink-0 tabular-nums text-[11px] font-normal text-fg-subtle">
-                  {g.items.length}
-                </span>
-                {removedCount > 0 ? (
-                  <Badge variant="warning" className="ml-auto shrink-0 text-[10px]">
-                    {tn(removedCount, "{count} removed", "{count} removed")}
-                  </Badge>
-                ) : null}
-              </button>
-              {g.addonId ? (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-6 shrink-0"
-                  aria-label={t("Manage {folder} import", { folder: g.name })}
-                  onClick={() => onManageAddon(g.addonId!)}
-                >
-                  <RefreshCw size={12} />
-                </Button>
-              ) : null}
-            </div>
-            {!collapsed ? (
-              <ul className="mt-1 space-y-1">
-                {g.items.map((c) => (
-                  <CollectionRow
-                    key={c.id}
-                    collection={c}
-                    owner={c.ownerUserId ? viewerName(c.ownerUserId) : undefined}
-                    selected={selectedId === c.id}
-                    selection={rowSelection}
-                    onSelect={onSelect}
-                  />
-                ))}
-              </ul>
-            ) : null}
-          </section>
-        );
-      })}
-    </div>
+                {!collapsed && (
+                  <div className="space-y-1">{rows.slice(g.start, g.start + g.items.length)}</div>
+                )}
+              </div>
+            </section>
+          );
+        })
+      }
+    />
   );
 }
 
 function CollectionRow({
   collection: c,
+  favorites,
   owner,
   selected,
   selection,
   onSelect,
+  handle,
+  custom,
 }: {
   collection: CollectionSpec;
+  favorites: FavoriteControls;
   owner?: string;
   selected: boolean;
   selection?: CardSelection;
   onSelect: (id: string) => void;
+  handle?: DragHandleProps;
+  custom: boolean;
 }) {
   const removed = Boolean(c.addonSync?.removed);
   return (
-    <li className="relative">
+    <li className="group relative">
+      {!selection && handle && (
+        <DragHandle
+          handle={handle}
+          label={t("Move {name}", { name: c.name })}
+          className={cn(
+            "absolute start-1 top-1/2 z-10 -translate-y-1/2",
+            !custom && "opacity-0 group-hover:opacity-100 focus:opacity-100",
+          )}
+        />
+      )}
       {selection && c.id && (
         <label className="absolute inset-y-0 start-0 z-10 grid w-10 cursor-pointer place-items-center">
           <CollectionCheckbox collection={c} selection={selection} />
@@ -973,7 +968,8 @@ function CollectionRow({
         className={cn(
           ROW,
           (selection ? selection.checked.has(c.id!) : selected) ? ACTIVE : INACTIVE,
-          selection && "ps-10",
+          (selection || handle) && "ps-10",
+          c.id && "pe-11",
         )}
       >
         <Artwork
@@ -997,6 +993,21 @@ function CollectionRow({
         </span>
         {removed ? <span className="text-xs text-warning">{t("Removed from add-on")}</span> : null}
       </button>
+      {c.id && (
+        <Button
+          variant="ghost"
+          size="icon"
+          className={cn(
+            "absolute end-2 top-1/2 size-8 -translate-y-1/2",
+            c.favorite && "text-primary",
+          )}
+          aria-label={c.favorite ? t("Remove from favorites") : t("Add to favorites")}
+          aria-disabled={favorites.pending.has(c.id)}
+          onClick={() => favorites.toggle(c)}
+        >
+          <Heart size={16} className={c.favorite ? "fill-current" : undefined} aria-hidden />
+        </Button>
+      )}
     </li>
   );
 }

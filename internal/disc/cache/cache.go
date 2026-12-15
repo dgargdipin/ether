@@ -9,10 +9,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,16 +36,21 @@ const (
 type Store struct {
 	dir      string
 	maxBytes int64
+	files    [64]sync.Mutex
+	index    sync.Once
+	pruning  sync.Mutex
+
 	mu       sync.Mutex
 	sequence uint64
-	lastUsed map[string]uint64
+	total    int64
+	entries  map[string]entry
 }
 
 func New(dir string, maxBytes int64) *Store {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxBytes
 	}
-	return &Store{dir: dir, maxBytes: maxBytes, lastUsed: make(map[string]uint64)}
+	return &Store{dir: dir, maxBytes: maxBytes, entries: make(map[string]entry)}
 }
 
 func releaseKey(release string) string {
@@ -60,22 +67,44 @@ func (s *Store) path(release, kind, name string) string {
 	return filepath.Join(s.dir, releaseKey(release), kind+"-"+blobKey(name))
 }
 
+var fileHashSeed = maphash.MakeSeed()
+
+func (s *Store) lockFile(path string) func() {
+	lock := &s.files[maphash.String(fileHashSeed, path)%uint64(len(s.files))]
+	lock.Lock()
+	return lock.Unlock
+}
+
+func (s *Store) loadIndex() {
+	s.index.Do(func() {
+		_ = filepath.WalkDir(s.dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || strings.HasPrefix(d.Name(), ".disc-cache-") {
+				return nil
+			}
+			if info, err := d.Info(); err == nil {
+				s.total += info.Size()
+				s.entries[path] = entry{path: path, size: info.Size(), at: info.ModTime()}
+			}
+			return nil
+		})
+	})
+}
+
 func (s *Store) Get(release, kind, name string) ([]byte, bool) {
 	if s == nil || s.dir == "" || release == "" {
 		return nil, false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.loadIndex()
 	p := s.path(release, kind, name)
+	defer s.lockFile(p)()
 	b, ok := s.readBounded(p, s.entryLimit(kind))
 	if !ok {
 		// Close before removing: Windows refuses to delete an open file.
-		_ = os.Remove(p)
-		delete(s.lastUsed, p)
+		_ = s.deleteFile(p)
 		return nil, false
 	}
-	s.recordUseLocked(p)
 	now := time.Now()
+	s.recordUse(p, int64(len(b)), now)
 	_ = os.Chtimes(p, now, now)
 	return b, true
 }
@@ -118,23 +147,29 @@ func (s *Store) Delete(release, kind, name string) error {
 	if s == nil || s.dir == "" || release == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.loadIndex()
 	p := s.path(release, kind, name)
+	defer s.lockFile(p)()
+	return s.deleteFile(p)
+}
+
+func (s *Store) deleteFile(p string) error {
 	err := os.Remove(p)
-	if err == nil || errors.Is(err, fs.ErrNotExist) {
-		delete(s.lastUsed, p)
-		return nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	return err
+	s.mu.Lock()
+	s.total -= s.entries[p].size
+	delete(s.entries, p)
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Store) Put(release, kind, name string, data []byte) error {
 	if s == nil || s.dir == "" || release == "" || len(data) == 0 || int64(len(data)) > s.entryLimit(kind) {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.loadIndex()
 	p := s.path(release, kind, name)
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
@@ -151,19 +186,27 @@ func (s *Store) Put(release, kind, name string, data []byte) error {
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
-	if err == nil {
-		err = os.Rename(tmpName, p)
+	if err != nil {
+		return err
 	}
+	unlock := s.lockFile(p)
+	err = os.Rename(tmpName, p)
 	if err == nil {
-		s.recordUseLocked(p)
-		s.pruneLocked()
+		s.recordUse(p, int64(len(data)), time.Now())
+	}
+	unlock()
+	if err == nil {
+		s.prune()
 	}
 	return err
 }
 
-func (s *Store) recordUseLocked(path string) {
+func (s *Store) recordUse(path string, size int64, now time.Time) {
+	s.mu.Lock()
 	s.sequence++
-	s.lastUsed[path] = s.sequence
+	s.total += size - s.entries[path].size
+	s.entries[path] = entry{path: path, size: size, at: now, sequence: s.sequence}
+	s.mu.Unlock()
 }
 
 type entry struct {
@@ -184,33 +227,48 @@ func (e entry) olderThan(other entry) bool {
 	return e.path < other.path
 }
 
-func (s *Store) pruneLocked() {
-	var entries []entry
-	var total int64
-	_ = filepath.WalkDir(s.dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || strings.HasPrefix(d.Name(), ".disc-cache-") {
-			return nil
+func (s *Store) prune() {
+	s.pruning.Lock()
+	defer s.pruning.Unlock()
+	for {
+		s.mu.Lock()
+		if s.total <= s.maxBytes {
+			s.mu.Unlock()
+			return
 		}
-		info, err := d.Info()
-		if err == nil {
-			total += info.Size()
-			entries = append(entries, entry{path: path, size: info.Size(), at: info.ModTime(), sequence: s.lastUsed[path]})
+		entries := make([]entry, 0, len(s.entries))
+		for _, e := range s.entries {
+			entries = append(entries, e)
 		}
-		return nil
-	})
-	for total > s.maxBytes && len(entries) > 0 {
-		oldest := 0
-		for i := 1; i < len(entries); i++ {
-			if entries[i].olderThan(entries[oldest]) {
-				oldest = i
+		s.mu.Unlock()
+		slices.SortFunc(entries, func(a, b entry) int {
+			if a.olderThan(b) {
+				return -1
 			}
+			if b.olderThan(a) {
+				return 1
+			}
+			return 0
+		})
+		retry := false
+		for _, victim := range entries {
+			unlock := s.lockFile(victim.path)
+			s.mu.Lock()
+			cur, exists := s.entries[victim.path]
+			over := s.total > s.maxBytes
+			s.mu.Unlock()
+			if over && exists && cur.sequence == victim.sequence {
+				_ = s.deleteFile(victim.path)
+			}
+			unlock()
+			if !over {
+				return
+			}
+			retry = retry || (exists && cur.sequence != victim.sequence)
 		}
-		victim := entries[oldest]
-		if err := os.Remove(victim.path); err == nil || errors.Is(err, fs.ErrNotExist) {
-			delete(s.lastUsed, victim.path)
-			total -= victim.size
+		if !retry {
+			return // failed deletes can be retried on the next Put
 		}
-		entries = append(entries[:oldest], entries[oldest+1:]...)
 	}
 }
 

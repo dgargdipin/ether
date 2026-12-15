@@ -1,6 +1,5 @@
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
 import { Kpi, KpiRow } from "../../components/Kpi";
-import { EmptyState, PagedTable } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, Gauge, PlayCircle, Timer, Waves } from "lucide-react";
 import { useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -10,6 +9,8 @@ import { t, tn } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { apiFetch } from "../../lib/api";
 import { useAsync, useInterval } from "../../lib/hooks";
+import { ActivitySearch } from "./ActivitySearch";
+import { ActivityTable } from "./ActivityTable";
 import { ExperienceDrawer, MetricFacts, ToneValue } from "./ExperienceDrawer";
 import {
   BUFFER_GOOD_PER_HOUR,
@@ -36,6 +37,8 @@ type Row = ExperienceOverview["viewers"][number];
  */
 export function Experience() {
   const [params, setParams] = useSearchParams();
+  const search = params.get("q")?.trim() ?? "";
+  const query = search.toLocaleLowerCase();
   const days = params.get("days") === "30" ? "30" : "7";
   const viewerParam = params.get("viewer");
   const viewerId = viewerParam && /^\d+$/.test(viewerParam) ? Number(viewerParam) : null;
@@ -67,6 +70,13 @@ export function Experience() {
   const starts = h ? startupOutcomes(h) : 0;
   const direct = h ? directShare(h) : null;
   const viewerName = rows.find((r) => r.userId === viewerId)?.username;
+  const visibleRows = query
+    ? rows.filter(
+        (r) =>
+          r.username.toLocaleLowerCase().includes(query) ||
+          r.metrics.topDevice?.name.toLocaleLowerCase().includes(query),
+      )
+    : rows;
 
   return (
     <>
@@ -76,8 +86,9 @@ export function Experience() {
         <LoadingRows rows={4} />
       ) : (
         <>
-          <KpiRow>
+          <KpiRow className="lg:grid-cols-2 xl:grid-cols-4">
             <Kpi
+              wrap
               label={t("Median start time")}
               value={
                 <ToneValue
@@ -98,6 +109,7 @@ export function Experience() {
               tone={startTone(h.startMedianMs) ?? "primary"}
             />
             <Kpi
+              wrap
               label={t("Stalls")}
               value={
                 <ToneValue
@@ -118,6 +130,7 @@ export function Experience() {
               tone={bufferTone(h.bufferEventsPerHour) ?? "primary"}
             />
             <Kpi
+              wrap
               label={t("Failed starts")}
               value={
                 <ToneValue
@@ -135,6 +148,7 @@ export function Experience() {
               tone={failedTone(h.failedStarts, starts) ?? "primary"}
             />
             <Kpi
+              wrap
               label={t("Direct play")}
               value={pct(direct)}
               detail={t("Plays sent to the app as-is")}
@@ -147,117 +161,114 @@ export function Experience() {
             <MetricFacts m={h} wide />
           </DashboardPanel>
 
-          <PagedTable<Row>
-            rows={rows}
-            rowKey={(r) => String(r.userId)}
-            pageSize={20}
-            onRowClick={(r) => update("viewer", String(r.userId))}
-            labels={pagedTableLabels({
-              searchLabel: t("Search viewers"),
-              searchPlaceholder: t("Find a viewer…"),
-            })}
-            empty={
-              <EmptyState
-                icon={<Timer />}
-                title={t("No plays yet")}
-                description={t("Viewers appear here once they play something in this period.")}
-              />
-            }
-            columns={[
-              {
-                key: "viewer",
-                header: t("Viewer"),
-                search: (r) => r.username,
-                sortValue: (r) => r.username.toLowerCase(),
-                cell: (r) => (
-                  <>
-                    <p className="font-medium text-fg">{r.username || t("Unknown viewer")}</p>
-                    <p className="text-xs text-fg-muted">
-                      {tn(r.metrics.plays, "{count} play", "{count} plays")}
-                    </p>
-                  </>
-                ),
-              },
-              {
-                key: "start",
-                header: t("Start time"),
-                align: "right",
-                sortValue: (r) => r.metrics.startMedianMs ?? -1,
-                cell: (r) => (
-                  <ToneValue
-                    value={formatSeconds(r.metrics.startMedianMs)}
-                    tone={startTone(r.metrics.startMedianMs)}
-                  />
-                ),
-              },
-              {
-                key: "buffering",
-                header: t("Stalls"),
-                align: "right",
-                sortValue: (r) => r.metrics.bufferEventsPerHour ?? -1,
-                cell: (r) => (
-                  <ToneValue
-                    value={formatPerHour(r.metrics.bufferEventsPerHour)}
-                    tone={bufferTone(r.metrics.bufferEventsPerHour)}
-                  />
-                ),
-              },
-              {
-                key: "failed",
-                header: t("Failed starts"),
-                align: "right",
-                sortValue: (r) => (startupOutcomes(r.metrics) ? r.metrics.failedStarts : -1),
-                cell: (r) => (
-                  <ToneValue
-                    value={startupOutcomes(r.metrics) ? String(r.metrics.failedStarts) : "—"}
-                    tone={failedTone(r.metrics.failedStarts, startupOutcomes(r.metrics))}
-                  />
-                ),
-              },
-              {
-                key: "direct",
-                header: t("Direct play"),
-                align: "right",
-                sortValue: (r) => directShare(r.metrics) ?? -1,
-                cell: (r) => <span className="tabular-nums">{pct(directShare(r.metrics))}</span>,
-              },
-              {
-                key: "bitrate",
-                header: t("Avg bitrate"),
-                align: "right",
-                sortValue: (r) => r.metrics.deliveredKbps ?? -1,
-                cell: (r) => (
-                  <span className="tabular-nums">{formatMbps(r.metrics.deliveredKbps)}</span>
-                ),
-              },
-              {
-                key: "device",
-                header: t("Most-used device"),
-                search: (r) => r.metrics.topDevice?.name ?? "",
-                sortValue: (r) => r.metrics.topDevice?.name.toLowerCase() ?? "",
-                cell: (r) =>
-                  r.metrics.topDevice ? (
+          <div className="space-y-2 [&_th]:py-2 [&_th]:leading-tight [&_th]:whitespace-normal [&_th]:hyphens-auto [&_th]:wrap-normal [&_th_button]:[text-align:inherit] [&_th_button_svg]:shrink-0 [&_td]:hyphens-auto [&_td]:wrap-normal lg:[&_th]:px-2 lg:[&_td]:px-2">
+            <ActivitySearch
+              className="w-full max-w-72"
+              label={t("Search viewers")}
+              placeholder={t("Find a viewer…")}
+            />
+            <ActivityTable<Row>
+              key={query}
+              rows={visibleRows}
+              rowKey={(r) => String(r.userId)}
+              pageSize={20}
+              onRowClick={(r) => update("viewer", String(r.userId))}
+              labels={pagedTableLabels()}
+              empty={search ? t("No matches for “{query}”", { query: search }) : t("No plays yet")}
+              columns={[
+                {
+                  key: "viewer",
+                  header: t("Viewer"),
+                  sortValue: (r) => r.username.toLowerCase(),
+                  cell: (r) => (
                     <>
-                      <p className="max-w-48 truncate text-fg">{r.metrics.topDevice.name}</p>
+                      <p className="font-medium text-fg">{r.username || t("Unknown viewer")}</p>
                       <p className="text-xs text-fg-muted">
-                        {tn(r.metrics.topDevice.plays, "{count} play", "{count} plays")}
+                        {tn(r.metrics.plays, "{count} play", "{count} plays")}
                       </p>
                     </>
-                  ) : (
-                    "—"
                   ),
-              },
-              {
-                key: "hours",
-                header: t("Hours watched"),
-                align: "right",
-                sortValue: (r) => r.metrics.watchedMs,
-                cell: (r) => (
-                  <span className="tabular-nums">{formatHours(r.metrics.watchedMs)}</span>
-                ),
-              },
-            ]}
-          />
+                },
+                {
+                  key: "start",
+                  header: t("Start time"),
+                  align: "right",
+                  sortValue: (r) => r.metrics.startMedianMs ?? -1,
+                  cell: (r) => (
+                    <ToneValue
+                      value={formatSeconds(r.metrics.startMedianMs)}
+                      tone={startTone(r.metrics.startMedianMs)}
+                    />
+                  ),
+                },
+                {
+                  key: "buffering",
+                  header: t("Stalls"),
+                  align: "right",
+                  sortValue: (r) => r.metrics.bufferEventsPerHour ?? -1,
+                  cell: (r) => (
+                    <ToneValue
+                      value={formatPerHour(r.metrics.bufferEventsPerHour)}
+                      tone={bufferTone(r.metrics.bufferEventsPerHour)}
+                    />
+                  ),
+                },
+                {
+                  key: "failed",
+                  header: t("Failed starts"),
+                  align: "right",
+                  sortValue: (r) => (startupOutcomes(r.metrics) ? r.metrics.failedStarts : -1),
+                  cell: (r) => (
+                    <ToneValue
+                      value={startupOutcomes(r.metrics) ? String(r.metrics.failedStarts) : "—"}
+                      tone={failedTone(r.metrics.failedStarts, startupOutcomes(r.metrics))}
+                    />
+                  ),
+                },
+                {
+                  key: "direct",
+                  header: t("Direct play"),
+                  align: "right",
+                  sortValue: (r) => directShare(r.metrics) ?? -1,
+                  cell: (r) => <span className="tabular-nums">{pct(directShare(r.metrics))}</span>,
+                },
+                {
+                  key: "bitrate",
+                  header: t("Avg bitrate"),
+                  align: "right",
+                  sortValue: (r) => r.metrics.deliveredKbps ?? -1,
+                  cell: (r) => (
+                    <span className="tabular-nums">{formatMbps(r.metrics.deliveredKbps)}</span>
+                  ),
+                },
+                {
+                  key: "device",
+                  header: t("Most-used device"),
+                  sortValue: (r) => r.metrics.topDevice?.name.toLowerCase() ?? "",
+                  cell: (r) =>
+                    r.metrics.topDevice ? (
+                      <>
+                        <p className="max-w-48 text-fg">{r.metrics.topDevice.name}</p>
+                        <p className="text-xs text-fg-muted">
+                          {tn(r.metrics.topDevice.plays, "{count} play", "{count} plays")}
+                        </p>
+                      </>
+                    ) : (
+                      "—"
+                    ),
+                },
+                {
+                  key: "hours",
+                  header: t("Hours watched"),
+                  align: "right",
+                  sortValue: (r) => r.metrics.watchedMs,
+                  cell: (r) => (
+                    <span className="tabular-nums">{formatHours(r.metrics.watchedMs)}</span>
+                  ),
+                },
+              ]}
+            />
+          </div>
         </>
       )}
       <ExperienceDrawer

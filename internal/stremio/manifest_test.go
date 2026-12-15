@@ -17,7 +17,7 @@ func TestMetaPreviewRefAIOMetadataAliases(t *testing.T) {
 	}{
 		{"IMDb resource ID", `{"id":"tt16995302","_imdbId":"tt123","_tmdbId":"1137888","_tvdbId":362654}`, "tt16995302", 1137888, 362654},
 		{"MAL resource ID", `{"id":"mal:5114","_imdbId":"tt1355642","_tmdbId":31911,"_tvdbId":"85249"}`, "tt1355642", 31911, 85249},
-		{"existing fields take priority", `{"id":"tmdb:550","tmdb_id":123,"moviedb_id":44,"_tmdbId":888,"imdbId":"tt0137523","_imdbId":"tt456","tvdb_id":5,"_tvdbId":4}`, "tt0137523", 550, 5},
+		{"standard fields take priority over extension aliases", `{"id":"tmdb:550","tmdb_id":123,"moviedb_id":44,"_tmdbId":888,"imdbId":"tt0137523","_imdbId":"tt456","tvdb_id":5,"_tvdbId":4}`, "tt0137523", 0, 5},
 		{"MAL ID alone", `{"id":"mal:5114","_tmdbId":null,"_tvdbId":"not a number","_imdbId":"N/A"}`, "", 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

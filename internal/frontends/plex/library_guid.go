@@ -33,9 +33,6 @@ func (s *Server) libraryByGUID(w http.ResponseWriter, r *http.Request, sec *Sect
 		s.write(w, r, mc)
 		return
 	}
-	if sec != nil && typ == "" {
-		typ = sec.Type
-	}
 	var guids []string
 	for _, value := range q["guid"] {
 		for _, guid := range strings.Split(value, ",") {
@@ -49,7 +46,13 @@ func (s *Server) libraryByGUID(w http.ResponseWriter, r *http.Request, sec *Sect
 	var titles []frontend.Title
 	seen := map[frontend.RatingKey]bool{}
 	for _, guid := range guids {
-		keys, err := s.guidKeys(ctx, guid, typ)
+		matchType := typ
+		if sec != nil && matchType == "" && !strings.HasPrefix(guid, "plex://") {
+			// Legacy external IDs may name several media types. Section scope
+			// disambiguates them. A native Plex GUID carries its own type.
+			matchType = sec.Type
+		}
+		keys, err := s.guidKeys(ctx, guid, matchType)
 		if errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrAmbiguousLibraryGUID) {
 			continue
 		}
@@ -70,7 +73,8 @@ func (s *Server) libraryByGUID(w http.ResponseWriter, r *http.Request, sec *Sect
 				s.writeErr(w, r, err)
 				return
 			}
-			if title == nil || (typ != "" && title.Type != typ) || !validGUIDMediaType(title.Type) || title.IsFutureRelease(s.now()) || !s.visibleTitle(ctx, pr.User, title) {
+			if title == nil || (matchType != "" && title.Type != matchType) ||
+				!sectionAllowsGUIDType(sec, title.Type) || !validGUIDMediaType(title.Type) || s.futurePlaybackTitle(title) || !s.visibleTitle(ctx, pr.User, title) {
 				continue
 			}
 			titles = append(titles, *title)
@@ -80,7 +84,7 @@ func (s *Server) libraryByGUID(w http.ResponseWriter, r *http.Request, sec *Sect
 	total := len(titles)
 	start := min(offset, total)
 	titles = titles[start:min(start+size, total)]
-	mc.Metadata = s.renderTitles(ctx, pr, titles, renderOpts{media: true, inSection: sec != nil})
+	mc.Metadata = s.renderTitles(ctx, pr, titles, renderOpts{media: true, inSection: sec != nil, section: sec})
 	mc.Size = len(mc.Metadata)
 	mc.SetPage(offset, total)
 	s.write(w, r, mc)

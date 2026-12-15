@@ -64,21 +64,13 @@ func TestHeroCandidateSelection(t *testing.T) {
 	if err != nil || len(items) != 2 || items[0].Key != core.MovieKey(29) || items[1].Key != core.MovieKey(24) {
 		t.Fatal("chart provenance/order lost", items, err)
 	}
-	plan, err := db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT key FROM catalog_titles INDEXED BY catalog_hero_recent WHERE type='movie' AND backdrop<>'' AND browsable=1 AND adult=0 AND release_known=1 ORDER BY released_ts DESC,key ASC LIMIT 6`)
-	if err != nil {
-		t.Fatal(err)
+	plan := explainPlanLines(t, ctx, c, `SELECT key FROM catalog_titles`+c.indexHint("catalog_hero_recent")+
+		` WHERE type='movie' AND backdrop<>'' AND browsable=1 AND adult=0 AND release_known=1 ORDER BY released_ts DESC,key ASC LIMIT 6`)
+	seek, sort := "SEARCH", "TEMP B-TREE"
+	if store.DialectOf(db) == store.Postgres {
+		seek, sort = "Index Cond:", "Sort Key:"
 	}
-	defer plan.Close()
-	var detail string
-	for plan.Next() {
-		var a, b, d int
-		var text string
-		if err := plan.Scan(&a, &b, &d, &text); err != nil {
-			t.Fatal(err)
-		}
-		detail += text
-	}
-	if !strings.Contains(detail, "SEARCH") || !strings.Contains(detail, "catalog_hero_recent") || strings.Contains(detail, "TEMP B-TREE") {
-		t.Fatal("recent fill lost indexed order", detail)
+	if !strings.Contains(plan, seek) || !strings.Contains(plan, "catalog_hero_recent") || strings.Contains(plan, sort) {
+		t.Fatal("recent fill lost indexed order", plan)
 	}
 }

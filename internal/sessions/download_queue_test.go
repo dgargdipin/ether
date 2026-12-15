@@ -12,8 +12,8 @@ func TestDownloadQueueRestartIgnoresCancelledRun(t *testing.T) {
 	st := NewDownloadQueueStore()
 	u := &core.User{ID: 1}
 	q := st.QueueFor(u.ID, "client", true)
-	it := st.Add(q, u, core.Title{Key: core.MovieKey(1)}, core.ClientCaps{}, false, func() (bool, string) {
-		return true, ""
+	it := st.Add(q, u, core.Title{Key: core.MovieKey(1)}, core.ClientCaps{}, false, func() (core.DownloadBooking, string) {
+		return core.DownloadBooking{ID: "fixture"}, ""
 	})
 	start := func() DownloadStart {
 		t.Helper()
@@ -36,7 +36,8 @@ func TestDownloadQueueRestartIgnoresCancelledRun(t *testing.T) {
 	st.FinishRun(it)
 
 	restarted := start()
-	st.Restart(q, []int64{it.ID}, func(string) {})
+	st.BeginRestart(q, []int64{it.ID})
+	st.FinishRestart(it, core.DownloadBooking{ID: "restarted"}, "")
 	assertBusy()
 	if restarted.Context.Err() == nil {
 		t.Fatal("restart did not cancel the worker")
@@ -47,7 +48,7 @@ func TestDownloadQueueRestartIgnoresCancelledRun(t *testing.T) {
 	st.Fail(old.Context, it, "old error")
 	if st.Complete(old.Context, it, "old.mp4", 1, time.Now()) ||
 		old.Context.Err() == nil || old.Run == current.Run ||
-		it.Status != downloadDeciding || it.Progress != 0 || !it.LimitReserved {
+		it.Status != downloadDeciding || it.Progress != 0 || it.Booking.ID != "restarted" {
 		t.Fatalf("cancelled run changed the new run: %+v", it)
 	}
 	if !st.Complete(current.Context, it, "current.mp4", 1, time.Now()) {
@@ -61,15 +62,15 @@ func TestDownloadQueueAdmitsOnlyNewItems(t *testing.T) {
 	q := st.QueueFor(u.ID, "client", true)
 	title := core.Title{Key: core.MovieKey(1)}
 	caps := core.ClientCaps{}
-	first := st.Add(q, u, title, caps, false, func() (bool, string) { return true, "" })
-	duplicate := st.Add(q, u, title, caps, false, func() (bool, string) {
+	first := st.Add(q, u, title, caps, false, func() (core.DownloadBooking, string) { return core.DownloadBooking{ID: "fixture"}, "" })
+	duplicate := st.Add(q, u, title, caps, false, func() (core.DownloadBooking, string) {
 		t.Fatal("duplicate went through admission")
-		return false, ""
+		return core.DownloadBooking{}, ""
 	})
 	if duplicate != first {
 		t.Fatal("deduplicated item changed identity")
 	}
-	refused := st.Add(q, u, title, caps, true, func() (bool, string) { return false, "quota" })
+	refused := st.Add(q, u, title, caps, true, func() (core.DownloadBooking, string) { return core.DownloadBooking{}, "quota" })
 	t.Cleanup(st.StopForRestart)
 	jobs := st.StartReady(context.Background(), 2, func(*core.User) bool { return true })
 	if len(jobs) != 1 || jobs[0].Item != first || refused.Status != downloadError {

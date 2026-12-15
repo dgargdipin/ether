@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -225,6 +226,9 @@ func (s *Service) attemptSourceOverride(ctx context.Context, override sourceOver
 	}
 	if s.isBadRelease(override.Release) {
 		return nil, fmt.Errorf("source override is blocked: %w", core.ErrNotAvailable)
+	}
+	if slices.Contains(req.Exclude, rel.ID) || excludedByRelease(req.ExcludeReleases, rel) {
+		return nil, fmt.Errorf("source override excluded for this attempt: %w", core.ErrNotAvailable)
 	}
 	req.Prefer, req.PreferredOnly = rel.ID, true
 	// The owner named this exact file. Profile custom formats still describe

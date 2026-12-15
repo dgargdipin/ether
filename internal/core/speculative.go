@@ -16,6 +16,13 @@ func WithSpeculative(ctx context.Context) (context.Context, func()) {
 	return context.WithValue(ctx, speculativeKey{}, flag), func() { flag.Store(false) }
 }
 
+// SpeculativePromoted reports whether ctx was speculative work a Play has
+// since taken over, for the lane shadow's census.
+func SpeculativePromoted(ctx context.Context) bool {
+	flag, _ := ctx.Value(speculativeKey{}).(*atomic.Bool)
+	return flag != nil && !flag.Load()
+}
+
 // IsSpeculative reports whether ctx is still speculative work.
 func IsSpeculative(ctx context.Context) bool {
 	flag, _ := ctx.Value(speculativeKey{}).(*atomic.Bool)
@@ -65,4 +72,59 @@ func ExplicitPlay(ctx context.Context) bool {
 func playMarkFrom(ctx context.Context) *playMark {
 	m, _ := ctx.Value(explicitPlayKey{}).(*playMark)
 	return m
+}
+
+type suppressPlayCacheHintsKey struct{}
+
+// WithoutPlayCacheHints skips the extra cache-hint lookup for playback
+// negotiation that clients can also send for items they are about to queue.
+func WithoutPlayCacheHints(ctx context.Context) context.Context {
+	return context.WithValue(ctx, suppressPlayCacheHintsKey{}, true)
+}
+
+func PlayCacheHintsSuppressed(ctx context.Context) bool {
+	suppressed, _ := ctx.Value(suppressPlayCacheHintsKey{}).(bool)
+	return suppressed
+}
+
+// ClientQualityCap is the quality ceiling a client declared on the request
+// that opened a play (a Plex videoResolution or maxVideoBitrate limit, not a
+// server default). Zero fields mean no declared limit.
+type ClientQualityCap struct {
+	Height      int
+	BitrateKbps int
+}
+
+// Set reports whether the client declared any ceiling.
+func (c ClientQualityCap) Set() bool { return c.Height > 0 || c.BitrateKbps > 0 }
+
+type clientQualityCapKey struct{}
+
+// WithClientQualityCap records the client's declared quality ceiling on ctx.
+// A cap with no limits leaves ctx unchanged.
+func WithClientQualityCap(ctx context.Context, c ClientQualityCap) context.Context {
+	if !c.Set() {
+		return ctx
+	}
+	return context.WithValue(ctx, clientQualityCapKey{}, c)
+}
+
+// ClientQualityCapFrom returns the declared ceiling on ctx, or the zero value.
+func ClientQualityCapFrom(ctx context.Context) ClientQualityCap {
+	c, _ := ctx.Value(clientQualityCapKey{}).(ClientQualityCap)
+	return c
+}
+
+type viewerChoiceTitleOnlyKey struct{}
+
+// WithViewerChoiceTitleOnly asks RecordViewerChoice to save the title row
+// only, leaving the show-level profile preference alone.
+func WithViewerChoiceTitleOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, viewerChoiceTitleOnlyKey{}, true)
+}
+
+// ViewerChoiceTitleOnly reports whether ctx came from WithViewerChoiceTitleOnly.
+func ViewerChoiceTitleOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(viewerChoiceTitleOnlyKey{}).(bool)
+	return v
 }

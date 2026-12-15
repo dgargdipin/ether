@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -113,19 +114,56 @@ func (v Semver) Compare(o Semver) int {
 	return cmpUint(uint64(len(v.Pre)), uint64(len(o.Pre)))
 }
 
-func comparePreID(a, b string) int {
-	an, aerr := strconv.ParseUint(a, 10, 64)
-	bn, berr := strconv.ParseUint(b, 10, 64)
-	switch {
-	case aerr == nil && berr == nil:
-		return cmpUint(an, bn)
-	case aerr == nil:
-		return -1
-	case berr == nil:
-		return 1
-	default:
-		return strings.Compare(a, b)
+// ReleaseVersionKey identifies a release by semantic version precedence.
+// Use the original version for display and the artifact metadata for downloads.
+func ReleaseVersionKey(version string) string {
+	v, err := ParseVersion(version)
+	if err != nil {
+		return strings.TrimPrefix(strings.TrimSpace(version), "v")
 	}
+	key := fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
+	for i, id := range v.Pre {
+		if numericPreID(id) {
+			v.Pre[i] = significantDigits(id)
+		}
+	}
+	if len(v.Pre) > 0 {
+		key += "-" + strings.Join(v.Pre, ".")
+	}
+	return key
+}
+
+func numericPreID(id string) bool {
+	for i := range len(id) {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return id != ""
+}
+
+func significantDigits(id string) string {
+	trimmed := strings.TrimLeft(id, "0")
+	if trimmed == "" {
+		return "0"
+	}
+	return trimmed
+}
+
+func comparePreID(a, b string) int {
+	an, bn := numericPreID(a), numericPreID(b)
+	switch {
+	case an && bn:
+		a, b = significantDigits(a), significantDigits(b)
+		if c := cmp.Compare(len(a), len(b)); c != 0 {
+			return c
+		}
+	case an:
+		return -1
+	case bn:
+		return 1
+	}
+	return strings.Compare(a, b)
 }
 
 func cmpUint(a, b uint64) int {

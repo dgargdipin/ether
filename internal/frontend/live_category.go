@@ -39,3 +39,9 @@ func LiveCategory(genres []string, category, mediaType string) bool {
 	}
 	return false
 }
+
+// InCategory classifies both provider programmes and linked catalogue episodes.
+func (p LiveProgramme) InCategory(category string) bool {
+	return (category == "series" && (p.Episode > 0 || p.Season > 0)) ||
+		LiveCategory(p.Genres, category, p.MediaType)
+}

@@ -621,7 +621,9 @@ func TestDownloadRemuxerAdoptedOrphanExpiresAtRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.mu.Lock()
-	d.adopted[orphan] = old
+	record := d.files[orphan]
+	record.adoptedAt = old
+	d.files[orphan] = record
 	d.mu.Unlock()
 
 	path, size, err := d.RemuxDownload(context.Background(), core.DownloadRemuxRequest{

@@ -2,6 +2,9 @@ package core
 
 import "errors"
 
+// MaxPlaylistImportTracks bounds the number of tracks processed in one import.
+const MaxPlaylistImportTracks = 500
+
 // ImportTrack describes one track of a playlist being imported, as the link
 // or file gave it.
 type ImportTrack struct {

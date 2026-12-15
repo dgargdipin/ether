@@ -111,14 +111,19 @@ type Item struct {
 	Duration  int64          `json:"durationMs"`
 	Rating    float64        `json:"rating"`
 	ViewedAt  int64          `json:"viewedAt"`
+	WatchedAt *time.Time     `json:"watchedAt,omitempty"`
+	RatedAt   *time.Time     `json:"ratedAt,omitempty"`
+	HasRating bool           `json:"hasRating,omitempty"`
 	Watchlist bool           `json:"watchlist,omitempty"`
 }
 type List struct {
-	External string           `json:"external"`
-	Name     string           `json:"name"`
-	Kind     string           `json:"kind"`
-	Viewer   int64            `json:"viewer"`
-	Keys     []core.RatingKey `json:"keys"`
+	External  string           `json:"external"`
+	Name      string           `json:"name"`
+	Kind      string           `json:"kind"`
+	Viewer    int64            `json:"viewer"`
+	Keys      []core.RatingKey `json:"keys"`
+	Unmatched int              `json:"unmatched,omitempty"`
+	Clear     bool             `json:"clear,omitempty"`
 }
 type Plan struct {
 	ID       string   `json:"id"`
@@ -131,6 +136,8 @@ type Plan struct {
 	Imported bool     `json:"imported"`
 }
 type media struct {
+	XMLName   xml.Name
+	PathKey   string `xml:"key,attr"`
 	Key       string `xml:"ratingKey,attr"`
 	Type      string `xml:"type,attr"`
 	Title     string `xml:"title,attr"`
@@ -141,44 +148,99 @@ type media struct {
 	GUIDs     []struct {
 		ID string `xml:"id,attr"`
 	} `xml:"Guid"`
-	Views            int     `xml:"viewCount,attr"`
-	Offset           int64   `xml:"viewOffset,attr"`
-	Duration         int64   `xml:"duration,attr"`
-	Rating           float64 `xml:"userRating,attr"`
-	ViewedAt         int64   `xml:"lastViewedAt,attr"`
-	HistoryAt        int64   `xml:"viewedAt,attr"`
-	AccountID        int64   `xml:"accountID,attr"`
-	Grandparent      string  `xml:"grandparentRatingKey,attr"`
-	GrandparentKey   string  `xml:"grandparentKey,attr"`
-	GrandparentTitle string  `xml:"grandparentTitle,attr"`
-	ParentKey        string  `xml:"parentKey,attr"`
-	Season           int     `xml:"parentIndex,attr"`
-	Episode          int     `xml:"index,attr"`
+	Views                         int     `xml:"viewCount,attr"`
+	Offset                        int64   `xml:"viewOffset,attr"`
+	Duration                      int64   `xml:"duration,attr"`
+	Rating                        float64 `xml:"userRating,attr"`
+	ViewedAt                      int64   `xml:"lastViewedAt,attr"`
+	HistoryAt                     int64   `xml:"viewedAt,attr"`
+	AccountID                     int64   `xml:"accountID,attr"`
+	Grandparent                   string  `xml:"grandparentRatingKey,attr"`
+	GrandparentKey                string  `xml:"grandparentKey,attr"`
+	GrandparentTitle              string  `xml:"grandparentTitle,attr"`
+	ParentKey                     string  `xml:"parentKey,attr"`
+	Season                        int     `xml:"-"`
+	Episode                       int     `xml:"-"`
+	seasonPresent, episodePresent bool
 }
+
+// PMS can omit either index. Keep explicit zeroes, including season-zero specials.
+func (m *media) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	type Fields media
+	row := struct {
+		*Fields
+		Season  *int `xml:"parentIndex,attr"`
+		Episode *int `xml:"index,attr"`
+	}{Fields: (*Fields)(m)}
+	if err := d.DecodeElement(&row, &start); err != nil {
+		return err
+	}
+	m.XMLName = start.Name
+	if row.Season != nil {
+		m.Season, m.seasonPresent = *row.Season, true
+	}
+	if row.Episode != nil {
+		m.Episode, m.episodePresent = *row.Episode, true
+	}
+	return nil
+}
+
+func (m media) hasSeason() bool  { return m.seasonPresent || m.Season != 0 }
+func (m media) hasEpisode() bool { return m.episodePresent || m.Episode != 0 }
+
+func (m media) hasEpisodeCoordinates() bool {
+	return m.hasSeason() && m.hasEpisode() && episodeKeyFits(m.Season, m.Episode)
+}
+
+func (m media) episodeCoordinates(guidSeason, guidEpisode int) (int, int) {
+	if m.hasEpisodeCoordinates() {
+		return m.Season, m.Episode
+	}
+	return guidSeason, guidEpisode
+}
+
 type container struct {
+	XMLName  xml.Name `xml:"MediaContainer"`
 	Accounts []struct {
 		ID   int64  `xml:"id,attr"`
 		Name string `xml:"name,attr"`
 	} `xml:"Account"`
-	Machine     string `xml:"machineIdentifier,attr"`
-	Total       int    `xml:"totalSize,attr"`
-	Size        int    `xml:"size,attr"`
-	Directories []struct {
-		Key       string `xml:"key,attr"`
-		RatingKey string `xml:"ratingKey,attr"`
-		GUIDs     []struct {
-			ID string `xml:"id,attr"`
-		} `xml:"Guid"`
-		Type      string `xml:"type,attr"`
-		Title     string `xml:"title,attr"`
-		OrigTitle string `xml:"originalTitle,attr"`
-		Year      int    `xml:"year,attr"`
-		AirDate   string `xml:"originallyAvailableAt,attr"`
-		GUID      string `xml:"guid,attr"`
-	} `xml:"Directory"`
-	Videos    []media `xml:"Video"`
-	Playlists []media `xml:"Playlist"`
-	Metadata  []media `xml:"Metadata"`
+	Machine string  `xml:"machineIdentifier,attr"`
+	Total   *int    `xml:"totalSize,attr"`
+	Offset  *int    `xml:"offset,attr"`
+	Size    int     `xml:"size,attr"`
+	Items   []media `xml:",any"`
+}
+
+func (c *container) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	type wire container
+	if err := d.DecodeElement((*wire)(c), &start); err != nil {
+		return err
+	}
+	items := c.Items[:0]
+	for _, item := range c.Items {
+		switch item.XMLName.Local {
+		case "Directory":
+			if item.Key == "" {
+				item.Key = item.PathKey
+			}
+		case "Video", "Metadata", "Playlist", "Track", "Photo", "PhotoAlbum":
+		default:
+			continue
+		}
+		items = append(items, item)
+	}
+	c.Items = items
+	return nil
+}
+
+func (m media) isMetadata() bool {
+	switch m.XMLName.Local {
+	case "Directory", "Video", "Metadata":
+		return true
+	default:
+		return false
+	}
 }
 
 func (m media) effectiveYear() int {
@@ -237,10 +299,6 @@ func pmsEpisodeKey(show core.RatingKey, season, episode int) core.RatingKey {
 // the same TMDB ID bound to every identifier received from PMS.
 const pmsTMDBIDLimit = 100_000_000
 
-func validEpisodeNumbers(season, episode int) bool {
-	return season >= 0 && season < 1000 && episode > 0 && episode < 10_000
-}
-
 func (s *Service) get(ctx context.Context, base, token, path string) (container, error) {
 	load := func() (container, error) { return s.getOnce(ctx, base, token, path) }
 	if m := memoFrom(ctx); m != nil {
@@ -287,12 +345,14 @@ func (s *Service) getOnce(ctx context.Context, base, token, path string) (contai
 	if len(b) > 32<<20 {
 		return c, errors.New("PMS response too large")
 	}
-	e = xml.Unmarshal(b, &c)
-	return c, e
+	if err := xml.Unmarshal(b, &c); err != nil {
+		return c, errors.New("Plex returned an unreadable response")
+	}
+	return c, nil
 }
 
-func (s *Service) mapMedia(ctx context.Context, base, token string, m media) (core.RatingKey, error) {
-	if k, err := s.mapMediaGUIDs(ctx, base, token, m); err == nil && k != 0 {
+func (s *Service) mapMedia(ctx context.Context, m media) (core.RatingKey, error) {
+	if k, err := s.mapMediaGUIDs(ctx, m); err == nil && k != 0 {
 		return k, nil
 	} else if errors.Is(err, context.Canceled) {
 		return 0, err
@@ -300,7 +360,7 @@ func (s *Service) mapMedia(ctx context.Context, base, token string, m media) (co
 	return s.mapMediaSearch(ctx, m)
 }
 
-func (s *Service) mapMediaGUIDs(ctx context.Context, base, token string, m media) (core.RatingKey, error) {
+func (s *Service) mapMediaGUIDs(ctx context.Context, m media) (core.RatingKey, error) {
 	guids := []string{m.GUID}
 	for _, g := range m.GUIDs {
 		guids = append(guids, g.ID)
@@ -319,10 +379,7 @@ func (s *Service) mapMediaGUIDs(ctx context.Context, base, token string, m media
 					sNum, e2 := strconv.Atoi(parts[1])
 					eNum, e3 := strconv.Atoi(parts[2])
 					if e1 == nil && showID > 0 && showID < pmsTMDBIDLimit && e2 == nil && e3 == nil {
-						season, ep := m.Season, m.Episode
-						if !validEpisodeNumbers(season, ep) {
-							season, ep = sNum, eNum
-						}
+						season, ep := m.episodeCoordinates(sNum, eNum)
 						if episodeKeyFits(season, ep) {
 							showKey := core.ShowKey(showID)
 							if s.catalog != nil {
@@ -369,10 +426,7 @@ func (s *Service) mapMediaGUIDs(ctx context.Context, base, token string, m media
 					sNum, e1 := strconv.Atoi(parts[1])
 					eNum, e2 := strconv.Atoi(parts[2])
 					if e1 == nil && e2 == nil {
-						season, ep := m.Season, m.Episode
-						if !validEpisodeNumbers(season, ep) {
-							season, ep = sNum, eNum
-						}
+						season, ep := m.episodeCoordinates(sNum, eNum)
 						if episodeKeyFits(season, ep) {
 							t, e := s.externalTitleForType(ctx, "tvdb", parts[0], "show")
 							if errors.Is(e, context.Canceled) {
@@ -393,33 +447,6 @@ func (s *Service) mapMediaGUIDs(ctx context.Context, base, token string, m media
 				}
 				if e == nil && t != nil && string(t.Type) == m.Type {
 					return t.Key, nil
-				}
-			}
-		}
-	}
-	gp := m.grandparentID()
-	if m.Type == "episode" && gp != "" && base != "" && episodeKeyFits(m.Season, m.Episode) {
-		c, e := s.get(ctx, base, token, "/library/metadata/"+url.PathEscape(gp)+"?includeGuids=1")
-		if errors.Is(e, context.Canceled) {
-			return 0, e
-		}
-		if e == nil {
-			for _, d := range c.Directories {
-				show := media{Type: "show", Title: d.Title, OrigTitle: d.OrigTitle, Year: d.Year, AirDate: d.AirDate, GUID: d.GUID, GUIDs: d.GUIDs}
-				k, e := s.mapMedia(ctx, base, token, show)
-				if e == nil {
-					if key := pmsEpisodeKey(k, m.Season, m.Episode); key != 0 {
-						return key, nil
-					}
-				}
-			}
-			for _, item := range append(c.Videos, c.Metadata...) {
-				item.Type = "show"
-				k, e := s.mapMedia(ctx, base, token, item)
-				if e == nil {
-					if key := pmsEpisodeKey(k, m.Season, m.Episode); key != 0 {
-						return key, nil
-					}
 				}
 			}
 		}
@@ -446,43 +473,43 @@ func (s *Service) mapMediaSearch(ctx context.Context, m media) (core.RatingKey, 
 	switch m.Type {
 	case "movie":
 		if year > 0 {
-			if t, e := s.searchTitle(ctx, "movie", m.Title, year); e == nil && t != nil && t.Key != 0 {
+			if t, e := s.searchTitle(ctx, "movie", m.Title, year, tolerantTitleYear); e == nil && t != nil && t.Key != 0 {
 				return t.Key, nil
-			} else if errors.Is(e, context.Canceled) {
+			} else if errors.Is(e, context.Canceled) || errors.Is(e, errAmbiguousTitle) {
 				return 0, e
 			}
 			if m.OrigTitle != "" && !strings.EqualFold(m.OrigTitle, m.Title) {
-				if t, e := s.searchTitle(ctx, "movie", m.OrigTitle, year); e == nil && t != nil && t.Key != 0 {
+				if t, e := s.searchTitle(ctx, "movie", m.OrigTitle, year, tolerantTitleYear); e == nil && t != nil && t.Key != 0 {
 					return t.Key, nil
-				} else if errors.Is(e, context.Canceled) {
+				} else if errors.Is(e, context.Canceled) || errors.Is(e, errAmbiguousTitle) {
 					return 0, e
 				}
 			}
 		}
 	case "show":
 		if year > 0 {
-			if t, e := s.searchTitle(ctx, "show", m.Title, year); e == nil && t != nil && t.Key != 0 {
+			if t, e := s.searchTitle(ctx, "show", m.Title, year, tolerantTitleYear); e == nil && t != nil && t.Key != 0 {
 				return t.Key, nil
-			} else if errors.Is(e, context.Canceled) {
+			} else if errors.Is(e, context.Canceled) || errors.Is(e, errAmbiguousTitle) {
 				return 0, e
 			}
 			if m.OrigTitle != "" && !strings.EqualFold(m.OrigTitle, m.Title) {
-				if t, e := s.searchTitle(ctx, "show", m.OrigTitle, year); e == nil && t != nil && t.Key != 0 {
+				if t, e := s.searchTitle(ctx, "show", m.OrigTitle, year, tolerantTitleYear); e == nil && t != nil && t.Key != 0 {
 					return t.Key, nil
-				} else if errors.Is(e, context.Canceled) {
+				} else if errors.Is(e, context.Canceled) || errors.Is(e, errAmbiguousTitle) {
 					return 0, e
 				}
 			}
 		}
 		if t, e := s.searchShow(ctx, m.Title, year, 0); e == nil && t != nil && t.Key != 0 {
 			return t.Key, nil
-		} else if errors.Is(e, context.Canceled) {
+		} else if errors.Is(e, context.Canceled) || errors.Is(e, errAmbiguousTitle) {
 			return 0, e
 		}
 		if m.OrigTitle != "" && !strings.EqualFold(m.OrigTitle, m.Title) {
 			if t, e := s.searchShow(ctx, m.OrigTitle, year, 0); e == nil && t != nil && t.Key != 0 {
 				return t.Key, nil
-			} else if errors.Is(e, context.Canceled) {
+			} else if errors.Is(e, context.Canceled) || errors.Is(e, errAmbiguousTitle) {
 				return 0, e
 			}
 		}
@@ -491,33 +518,44 @@ func (s *Service) mapMediaSearch(ctx context.Context, m media) (core.RatingKey, 
 }
 
 func (s *Service) pages(ctx context.Context, base, token, path string) ([]media, error) {
+	const pageSize = 500
+	const itemLimit = 1000000
 	out := []media{}
-	for start := 0; start < 1000000; {
-		sep := "?"
-		if strings.Contains(path, "?") {
-			sep = "&"
+	total := -1
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	for len(out) < itemLimit {
+		start := len(out)
+		c, err := s.get(ctx, base, token, path+sep+"includeGuids=1&X-Plex-Container-Start="+strconv.Itoa(start)+"&X-Plex-Container-Size="+strconv.Itoa(pageSize))
+		if err != nil {
+			return nil, err
 		}
-		c, e := s.get(ctx, base, token, path+sep+"includeGuids=1&X-Plex-Container-Start="+strconv.Itoa(start)+"&X-Plex-Container-Size=500")
-		if e != nil {
-			return nil, e
+		if c.Offset != nil && *c.Offset != start {
+			return nil, errors.New("Plex returned items out of order")
 		}
-		items := append(c.Videos, c.Metadata...)
-		items = append(items, c.Playlists...)
-		for _, d := range c.Directories {
-			key := d.RatingKey
-			if key == "" {
-				key = d.Key
+		if c.Total != nil {
+			if *c.Total < 0 || (total >= 0 && *c.Total != total) {
+				return nil, errors.New("Plex changed the reported number of items")
 			}
-			items = append(items, media{Key: key, Title: d.Title, OrigTitle: d.OrigTitle, Year: d.Year, AirDate: d.AirDate, Type: d.Type, GUID: d.GUID, GUIDs: d.GUIDs})
+			total = *c.Total
 		}
-		out = append(out, items...)
+		n := len(c.Items)
+		end := start + n
+		if end > itemLimit {
+			break
+		}
+		if (total >= 0 && (end > total || (n == 0 && end < total))) || (n == 0 && c.Size > 0) {
+			return nil, errors.New("Plex returned an incomplete list of items")
+		}
+		out = append(out, c.Items...)
 		addProgress(ctx, func(pr *PreviewProgress) { pr.Pages++ })
-		if len(items) == 0 || c.Total == 0 || start+len(items) >= c.Total {
+		if end == total || (total < 0 && n < pageSize) {
 			return out, nil
 		}
-		start += len(items)
 	}
-	return nil, errors.New("PMS paging limit exceeded")
+	return nil, errors.New("Plex returned too many items")
 }
 func (s *Service) Preview(ctx context.Context, q Request) (Plan, error) {
 	ctx = withPreviewState(ctx)
@@ -565,11 +603,11 @@ func (s *Service) Preview(ctx context.Context, q Request) (Plan, error) {
 		v.SourceAccountID = accountID
 		p.Viewers = append(p.Viewers, v)
 		keyMap := map[string]core.RatingKey{}
-		mapper := sourceMapper{service: s, base: base, token: token, keys: keyMap, parents: map[string]core.RatingKey{}, missing: map[string]bool{}}
+		mapper := sourceMapper{service: s, base: base, token: token, keys: keyMap, parents: map[string]core.RatingKey{}}
 		itemIdxByKey := map[core.RatingKey]int{}
 		addProgress(ctx, func(pr *PreviewProgress) { pr.Phase = "library" })
-		for _, section := range sections.Directories {
-			if section.Type != "movie" && section.Type != "show" {
+		for _, section := range sections.Items {
+			if section.XMLName.Local != "Directory" || (section.Type != "movie" && section.Type != "show") {
 				continue
 			}
 			typ := "1"
@@ -627,11 +665,8 @@ func (s *Service) Preview(ctx context.Context, q Request) (Plan, error) {
 				p.Warnings = append(p.Warnings, "Collections unavailable for section "+section.Title)
 			} else {
 				for _, c := range cs {
-					list, e := s.readList(ctx, &mapper, c, "collection", v.LocalUserID)
-					if e != nil {
-						p.Warnings = append(p.Warnings, "Collection unavailable: "+c.Title)
-					} else if len(list.Keys) > 0 {
-						p.Lists = append(p.Lists, list)
+					if err := s.previewList(ctx, &p, &mapper, c, "collection", v.LocalUserID); err != nil {
+						return p, err
 					}
 				}
 			}
@@ -706,11 +741,8 @@ func (s *Service) Preview(ctx context.Context, q Request) (Plan, error) {
 			p.Warnings = append(p.Warnings, "Playlists unavailable for "+v.Name)
 		} else {
 			for _, pl := range pls {
-				l, e := s.readList(ctx, &mapper, pl, "playlist", v.LocalUserID)
-				if e != nil {
-					p.Warnings = append(p.Warnings, "Playlist unavailable: "+pl.Title)
-				} else if len(l.Keys) > 0 {
-					p.Lists = append(p.Lists, l)
+				if err := s.previewList(ctx, &p, &mapper, pl, "playlist", v.LocalUserID); err != nil {
+					return p, err
 				}
 			}
 		}
@@ -719,6 +751,37 @@ func (s *Service) Preview(ctx context.Context, q Request) (Plan, error) {
 	addProgress(ctx, func(pr *PreviewProgress) { pr.Phase = "saving" })
 	return s.savePlan(ctx, p)
 }
+
+const listMappingQuery = `SELECT local_id FROM migrate_objects WHERE source=? AND viewer=? AND kind=? AND external=?`
+
+func (s *Service) previewList(ctx context.Context, p *Plan, mapper *sourceMapper, m media, kind string, viewer int64) error {
+	list, err := s.readList(ctx, mapper, m, kind, viewer)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		label := "Playlist unavailable: "
+		if kind == "collection" {
+			label = "Collection unavailable: "
+		}
+		p.Warnings = append(p.Warnings, label+m.Title)
+		return nil
+	}
+	if len(list.Keys) == 0 && list.Unmatched == 0 {
+		var id int64
+		err := s.db.QueryRowContext(ctx, listMappingQuery, p.Source, viewer, kind, m.Key).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // A new empty list has nothing to import.
+		}
+		if err != nil {
+			return err
+		}
+		list.Clear = true
+	}
+	p.Lists = append(p.Lists, list)
+	return nil
+}
+
 func (s *Service) readList(ctx context.Context, mapper *sourceMapper, m media, kind string, viewer int64) (List, error) {
 	path := "/library/collections/" + url.PathEscape(m.Key) + "/children"
 	if kind == "playlist" {
@@ -731,12 +794,18 @@ func (s *Service) readList(ctx context.Context, mapper *sourceMapper, m media, k
 	}
 	for _, item := range items {
 		k := mapper.cached(item.Key)
+		var err error
 		if k == 0 {
-			k, _ = mapper.resolve(ctx, item, false)
+			k, err = mapper.resolve(ctx, item, false)
+			if ctx.Err() != nil {
+				return l, ctx.Err()
+			}
 		}
-		if k != 0 {
-			l.Keys = append(l.Keys, k)
+		if err != nil || k == 0 {
+			l.Unmatched++
+			continue
 		}
+		l.Keys = append(l.Keys, k)
 	}
 	return l, nil
 }
@@ -795,6 +864,7 @@ func (s *Service) Import(ctx context.Context, id string) (Plan, error) {
 		}
 		watchlistOnly := strings.HasPrefix(p.Source, "csv:") && strings.HasSuffix(p.Source, ":watchlist")
 		ratingsOnly := strings.HasPrefix(p.Source, "csv:") && strings.HasSuffix(p.Source, ":ratings")
+		csvHistory := strings.HasPrefix(p.Source, "csv:") && strings.HasSuffix(p.Source, ":history")
 		for _, it := range p.Items {
 			if watchlistOnly || it.Watchlist {
 				if err := watchlist.ImportTitleTx(ctx, tx, it.Viewer, titles[it.Key], time.Now().Unix()); err != nil {
@@ -803,8 +873,19 @@ func (s *Service) Import(ctx context.Context, id string) (Plan, error) {
 			}
 			if !watchlistOnly {
 				r := stateImportRecord(it)
-				r.RatingsOnly = ratingsOnly
-				batch.Records = append(batch.Records, r)
+				switch {
+				case csvHistory:
+					if !r.ViewedAt.IsZero() {
+						batch.History = append(batch.History, r)
+					}
+					if r.HasRating || r.Rating > 0 {
+						r.RatingsOnly = true
+						batch.Records = append(batch.Records, r)
+					}
+				case !ratingsOnly || r.HasRating || r.Rating > 0:
+					r.RatingsOnly = ratingsOnly
+					batch.Records = append(batch.Records, r)
+				}
 			}
 		}
 		for _, it := range p.History {
@@ -823,8 +904,13 @@ func (s *Service) Import(ctx context.Context, id string) (Plan, error) {
 }
 
 func stateImportRecord(it Item) state.ImportRecord {
-	r := state.ImportRecord{UserID: it.Viewer, Key: it.Key, Views: it.Views, Offset: time.Duration(it.Offset) * time.Millisecond, Duration: time.Duration(it.Duration) * time.Millisecond, Rating: it.Rating}
-	if it.ViewedAt > 0 {
+	r := state.ImportRecord{UserID: it.Viewer, Key: it.Key, Views: it.Views, Offset: time.Duration(it.Offset) * time.Millisecond, Duration: time.Duration(it.Duration) * time.Millisecond, Rating: it.Rating, HasRating: it.HasRating}
+	if it.RatedAt != nil {
+		r.RatedAt = *it.RatedAt
+	}
+	if it.WatchedAt != nil {
+		r.ViewedAt = *it.WatchedAt
+	} else if it.ViewedAt != 0 {
 		r.ViewedAt = time.Unix(it.ViewedAt, 0)
 	}
 	return r
@@ -834,12 +920,15 @@ func importList(ctx context.Context, tx *sql.Tx, source string, l List, now time
 	if l.Kind != "playlist" && l.Kind != "collection" {
 		return errors.New("invalid imported list kind")
 	}
+	if l.Unmatched > 0 || (len(l.Keys) == 0 && !l.Clear) {
+		return nil
+	}
 	var id int64
-	err := tx.QueryRowContext(ctx, `SELECT local_id FROM migrate_objects WHERE source=? AND viewer=? AND kind=? AND external=?`, source, l.Viewer, l.Kind, l.External).Scan(&id)
+	err := tx.QueryRowContext(ctx, listMappingQuery, source, l.Viewer, l.Kind, l.External).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if len(l.Keys) == 0 {
+	if id == 0 && l.Clear {
 		return nil
 	}
 	switch l.Kind {
@@ -847,8 +936,6 @@ func importList(ctx context.Context, tx *sql.Tx, source string, l List, now time
 		id, err = state.ImportPlaylistTx(ctx, tx, id, l.Viewer, l.Name, l.Keys, now)
 	case "collection":
 		id, err = collections.ImportTitlesTx(ctx, tx, id, l.Viewer, l.Name, l.Keys, now)
-	default:
-		return errors.New("invalid imported list kind")
 	}
 	if err != nil {
 		return err

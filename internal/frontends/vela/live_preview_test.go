@@ -271,8 +271,10 @@ func TestVelaLivePreviewCapabilitiesRevisionAndWatchLive(t *testing.T) {
 		if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != tc.wantCC {
 			t.Fatalf("static GET %s = %d cc=%q, want 200 %q", tc.path, rec.Code, rec.Header().Get("Cache-Control"), tc.wantCC)
 		}
-		if rec.Header().Get("ETag") == "" || rec.Header().Get("Last-Modified") == "" {
-			t.Fatalf("static GET %s missing ETag/Last-Modified: etag=%q lm=%q", tc.path, rec.Header().Get("ETag"), rec.Header().Get("Last-Modified"))
+		// Content-derived ETags identify every static response. Dates are
+		// optional because equal-size replacements can share a timestamp.
+		if rec.Header().Get("ETag") == "" {
+			t.Fatalf("static GET %s missing ETag", tc.path)
 		}
 	}
 

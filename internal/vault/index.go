@@ -48,16 +48,28 @@ CREATE INDEX vault_nzb_name_size ON vault_releases(name,size) WHERE kind='usenet
 CREATE INDEX vault_speed_sample ON vault_releases(added DESC, key) WHERE kind='usenet' AND dead=0 AND segments>0;
 `)
 	store.Register("vault", 6, `ALTER TABLE vault_releases ADD COLUMN owner_match INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("vault", 7, `
+CREATE TABLE vault_member_episodes(key TEXT NOT NULL, member INTEGER NOT NULL, season INTEGER NOT NULL, episode INTEGER NOT NULL, PRIMARY KEY(key,season,episode,member));
+`)
+	store.Register("vault", 8, `
+ALTER TABLE vault_releases ADD COLUMN catalog_key BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE vault_releases ADD COLUMN title_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE vault_releases ADD COLUMN tvdb BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE vault_releases ADD COLUMN imdb TEXT NOT NULL DEFAULT '';
+CREATE INDEX vault_catalog_key ON vault_releases(catalog_key);
+CREATE INDEX vault_tvdb ON vault_releases(tvdb);
+CREATE INDEX vault_imdb ON vault_releases(imdb);
+`)
 }
 
-const columns = "key,kind,name,title_key,tmdb,year,season,episode,size,segments,source,added,last_used,uses,health,health_at,private,profile_fp,info,cache_id,owner_match"
+const columns = "key,kind,name,title_key,tmdb,year,season,episode,size,segments,source,added,last_used,uses,health,health_at,private,profile_fp,info,cache_id,owner_match,catalog_key,title_type,tvdb,imdb"
 
 func scan(row interface{ Scan(...any) error }) (Entry, error) {
 	var x Entry
 	var added, used, health int64
 	var raw string
 	var private, ownerMatch int
-	e := row.Scan(&x.Key, &x.Kind, &x.Name, &x.TitleKey, &x.TMDB, &x.Year, &x.Season, &x.Episode, &x.Size, &x.Segments, &x.Source, &added, &used, &x.Uses, &x.Health, &health, &private, &x.ProfileFP, &raw, &x.CacheID, &ownerMatch)
+	e := row.Scan(&x.Key, &x.Kind, &x.Name, &x.TitleKey, &x.Binding.IDs.TMDB, &x.Year, &x.Season, &x.Episode, &x.Size, &x.Segments, &x.Source, &added, &used, &x.Uses, &x.Health, &health, &private, &x.ProfileFP, &raw, &x.CacheID, &ownerMatch, &x.Binding.Key, &x.Binding.Type, &x.Binding.IDs.TVDB, &x.Binding.IDs.IMDB)
 	x.OwnerMatch = ownerMatch != 0
 	if errors.Is(e, sql.ErrNoRows) {
 		return x, ErrNotFound
@@ -101,7 +113,7 @@ func (v *library) Entry(ctx context.Context, k Key) (Entry, error) {
 	return scan(v.DB.QueryRowContext(ctx, "SELECT "+columns+" FROM vault_releases WHERE key=? AND dead=0", k))
 }
 func (v *library) entries(ctx context.Context, where string, args ...any) ([]Entry, error) {
-	rows, e := v.DB.QueryContext(ctx, "SELECT "+columns+" FROM vault_releases r WHERE dead=0 AND "+where, args...)
+	rows, e := v.DB.QueryContext(ctx, "SELECT "+columns+" FROM vault_releases WHERE dead=0 AND "+where, args...)
 	if e != nil {
 		return nil, e
 	}
@@ -117,15 +129,14 @@ func (v *library) entries(ctx context.Context, where string, args ...any) ([]Ent
 	return out, rows.Err()
 }
 func (v *library) Search(ctx context.Context, r core.SearchRequest) ([]Entry, error) {
-	title := releaseparse.NormalizeTitle(r.Title)
-	q := "((tmdb=? AND tmdb<>0) OR (title_key=? AND title_key<>'' AND (tmdb=0 OR ?=0)))"
-	a := []any{r.IDs.TMDB, title, r.IDs.TMDB}
+	q, a := matchBinding(BindingForSearch(r), releaseparse.NormalizeTitle(r.Title), r.Year, false)
 	if r.Episode > 0 {
-		q += " AND ((season=? AND episode=?) OR EXISTS(SELECT 1 FROM vault_members m WHERE m.key=r.key AND m.season=? AND m.episode=?))"
-		a = append(a, r.Season, r.Episode, r.Season, r.Episode)
-	} else {
-		q += " AND season=0 AND episode=0 AND NOT EXISTS(SELECT 1 FROM vault_members m WHERE m.key=r.key AND m.episode>0) AND (?=0 OR year=? OR (tmdb<>0 AND tmdb=?))"
-		a = append(a, r.Year, r.Year, r.IDs.TMDB)
+		q += ` AND (
+			(season=? AND episode=?)
+			OR EXISTS(SELECT 1 FROM vault_members m WHERE m.key=vault_releases.key AND m.season=? AND m.episode=?)
+			OR EXISTS(SELECT 1 FROM vault_member_episodes m WHERE m.key=vault_releases.key AND m.season=? AND m.episode=?)
+		)`
+		a = append(a, r.Season, r.Episode, r.Season, r.Episode, r.Season, r.Episode)
 	}
 	return v.entries(ctx, q+" ORDER BY last_used DESC,key", a...)
 }
@@ -151,7 +162,7 @@ func (v *library) List(ctx context.Context, q string, k Kind, h *Health, limit i
 }
 func (v *library) ByAlias(ctx context.Context, i, id string) (Key, bool, error) {
 	var k Key
-	e := v.DB.QueryRowContext(ctx, `SELECT a.key FROM vault_aliases a JOIN vault_releases r ON a.key=r.key WHERE a.indexer_id=? AND a.release_id=? AND (r.dead=0 OR r.kind='usenet')`, i, id).Scan(&k)
+	e := v.DB.QueryRowContext(ctx, `SELECT a.key FROM vault_aliases a JOIN vault_releases r ON a.key=r.key WHERE a.indexer_id=? AND a.release_id=? AND (r.dead=0 OR (r.kind='usenet' AND r.dead<>?))`, i, id, quotaEvicted).Scan(&k)
 	if errors.Is(e, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -163,30 +174,44 @@ func (v *library) ByNZBName(ctx context.Context, name string, size int64) (Key, 
 	var key Key
 	var matches int
 	err := v.DB.QueryRowContext(ctx, `SELECT COALESCE(min(key),''),count(*) FROM
-		(SELECT key FROM vault_releases WHERE kind='usenet' AND name=? AND size=? LIMIT 2) matches`, name, size).Scan(&key, &matches)
+		(SELECT key FROM vault_releases WHERE kind='usenet' AND dead<>? AND name=? AND size=? LIMIT 2) matches`, quotaEvicted, name, size).Scan(&key, &matches)
 	return key, err == nil && matches == 1, err
 }
 
-func (v *library) Kept(ctx context.Context, rels []core.Release) (map[string]bool, error) {
-	keys, err := v.KeysFor(ctx, rels)
+func (v *library) Kept(ctx context.Context, rels []core.Release) ([]bool, error) {
+	keys, err := v.keysByPosition(ctx, rels)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]bool, len(keys))
-	for id := range keys {
-		out[id] = true
+	out := make([]bool, len(keys))
+	for i, key := range keys {
+		out[i] = key != ""
 	}
 	return out, nil
 }
 
 func (v *library) KeysFor(ctx context.Context, rels []core.Release) (map[string]Key, error) {
-	out := map[string]Key{}
+	keys, err := v.keysByPosition(ctx, rels)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]Key)
+	for i, key := range keys {
+		if key != "" {
+			out[rels[i].ID] = key
+		}
+	}
+	return out, nil
+}
+
+func (v *library) keysByPosition(ctx context.Context, rels []core.Release) ([]Key, error) {
+	out := make([]Key, len(rels))
 	if len(rels) == 0 {
 		return out, nil
 	}
 	var vals []string
 	var a []any
-	for _, r := range rels {
+	for pos, r := range rels {
 		i := r.IndexerID
 		if i == "" {
 			i = LegacyAliasIndexer
@@ -202,22 +227,22 @@ func (v *library) KeysFor(ctx context.Context, rels []core.Release) (map[string]
 		if k == "" && r.Protocol == core.ProtocolTorrent && strings.TrimSpace(r.InfoHash) != "" {
 			k = TorrentKey(r.InfoHash)
 		}
-		vals = append(vals, "(CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS TEXT))")
-		a = append(a, r.ID, i, k, base)
+		vals = append(vals, "(CAST(? AS INTEGER),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS TEXT))")
+		a = append(a, pos, r.ID, i, k, base)
 	}
-	rows, e := v.DB.QueryContext(ctx, "WITH candidates(id,idx,k,base) AS (VALUES "+strings.Join(vals, ",")+`) SELECT c.id, r.key FROM candidates c LEFT JOIN vault_aliases a ON a.indexer_id=c.idx AND (a.release_id=c.id OR (c.base<>'' AND a.release_id=c.base)) JOIN vault_releases r ON r.key=CASE WHEN c.k<>'' THEN c.k ELSE a.key END OR (c.idx='vault' AND c.k='' AND r.cache_id=c.base) WHERE r.dead=0`, a...)
+	rows, e := v.DB.QueryContext(ctx, "WITH candidates(pos,id,idx,k,base) AS (VALUES "+strings.Join(vals, ",")+`) SELECT c.pos, r.key FROM candidates c LEFT JOIN vault_aliases a ON a.indexer_id=c.idx AND (a.release_id=c.id OR (c.base<>'' AND a.release_id=c.base)) JOIN vault_releases r ON r.key=CASE WHEN c.k<>'' THEN c.k ELSE a.key END OR (c.idx='vault' AND c.k='' AND c.base<>'' AND r.cache_id=c.base) WHERE r.dead=0`, a...)
 	if e != nil {
 		return nil, e
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
+		var pos int
 		var k Key
-		if e = rows.Scan(&id, &k); e != nil {
+		if e = rows.Scan(&pos, &k); e != nil {
 			return nil, e
 		}
 		if k != "" {
-			out[id] = k
+			out[pos] = k
 		}
 	}
 	return out, rows.Err()
@@ -231,7 +256,7 @@ type vaultTracksRecord struct {
 func sanitizeVaultMedia(info core.MediaInfo) core.MediaInfo {
 	c := core.CloneMediaInfo(info)
 	c.Estimated = false
-	c.Keyframes = nil
+	c.Keyframes, c.KeyframesSource = nil, ""
 	if len(c.Streams) > 0 {
 		embedded := make([]core.StreamInfo, 0, len(c.Streams))
 		for _, st := range c.Streams {
@@ -259,58 +284,12 @@ func decodeVaultMedia(raw string) (core.MediaInfo, bool) {
 	return rec.Info, true
 }
 
-func (v *library) preloadTracks(ctx context.Context) {
-	if v.DB == nil {
-		return
-	}
-	rows, err := v.DB.QueryContext(ctx, `SELECT key, season, episode, info_json FROM vault_tracks ORDER BY updated_at DESC LIMIT ?`, maxVaultTrackCache+1)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	loaded := make(map[trackKey]core.MediaInfo)
-	count := 0
-	for rows.Next() {
-		var k Key
-		var season, episode int
-		var raw string
-		if err := rows.Scan(&k, &season, &episode, &raw); err != nil {
-			continue
-		}
-		count++
-		if count > maxVaultTrackCache {
-			break
-		}
-		if info, ok := decodeVaultMedia(raw); ok {
-			loaded[trackKey{key: k, season: season, episode: episode}] = info
-		}
-	}
-	if rows.Err() != nil {
-		return
-	}
-	v.trackMu.Lock()
-	v.tracks = loaded
-	v.tracksLoaded = count <= maxVaultTrackCache
-	v.trackMu.Unlock()
-}
-
 func (v *library) Tracks(ctx context.Context, key Key, season, episode int) (core.MediaInfo, bool, error) {
 	if key == "" {
 		return core.MediaInfo{}, false, nil
 	}
-	tk := trackKey{key: key, season: season, episode: episode}
-	v.trackMu.RLock()
-	if v.tracks != nil {
-		if info, ok := v.tracks[tk]; ok {
-			v.trackMu.RUnlock()
-			return core.CloneMediaInfo(info), true, nil
-		}
-	}
-	complete := v.tracksLoaded
-	v.trackMu.RUnlock()
-	if complete || v.DB == nil {
-		return core.MediaInfo{}, false, nil
-	}
+	// The database is shared by vault instances. Read the indexed row so
+	// another instance's inserts, updates and deletes are visible here.
 	var raw string
 	err := v.DB.QueryRowContext(ctx, `SELECT info_json FROM vault_tracks WHERE key=? AND season=? AND episode=?`, key, season, episode).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -320,18 +299,7 @@ func (v *library) Tracks(ctx context.Context, key Key, season, episode int) (cor
 		return core.MediaInfo{}, false, err
 	}
 	info, ok := decodeVaultMedia(raw)
-	if !ok {
-		return core.MediaInfo{}, false, nil
-	}
-	v.trackMu.Lock()
-	if v.tracks == nil {
-		v.tracks = make(map[trackKey]core.MediaInfo)
-	}
-	if len(v.tracks) < maxVaultTrackCache {
-		v.tracks[tk] = core.CloneMediaInfo(info)
-	}
-	v.trackMu.Unlock()
-	return info, true, nil
+	return info, ok, nil
 }
 
 func (v *library) SetTracks(ctx context.Context, key Key, season, episode int, info core.MediaInfo) error {
@@ -343,24 +311,12 @@ func (v *library) SetTracks(ctx context.Context, key Key, season, episode int, i
 	if err != nil {
 		return err
 	}
-	if _, err := v.DB.ExecContext(ctx, `INSERT INTO vault_tracks(key,season,episode,info_json,updated_at) VALUES(?,?,?,?,?)
+	_, err = v.DB.ExecContext(ctx, `INSERT INTO vault_tracks(key,season,episode,info_json,updated_at) VALUES(?,?,?,?,?)
 		ON CONFLICT(key,season,episode) DO UPDATE SET info_json=excluded.info_json,updated_at=excluded.updated_at`,
-		key, season, episode, string(raw), v.Now().Unix()); err != nil {
-		return err
-	}
-	tk := trackKey{key: key, season: season, episode: episode}
-	v.trackMu.Lock()
-	if v.tracks == nil {
-		v.tracks = make(map[trackKey]core.MediaInfo)
-	}
-	if _, exists := v.tracks[tk]; !exists && len(v.tracks) >= maxVaultTrackCache {
-		v.tracksLoaded = false
-	} else {
-		v.tracks[tk] = clean
-	}
-	v.trackMu.Unlock()
-	return nil
+		key, season, episode, string(raw), v.Now().Unix())
+	return err
 }
+
 func (v *library) update(ctx context.Context, k Key, set string, a ...any) error {
 	r, e := v.DB.ExecContext(ctx, "UPDATE vault_releases SET "+set+" WHERE key=? AND dead=0", append(a, k)...)
 	if e != nil {
@@ -415,17 +371,10 @@ func (v *library) Purge(ctx context.Context, k Key) error {
 		return err
 	}
 	_, _ = v.DB.ExecContext(ctx, `DELETE FROM vault_tracks WHERE key=?`, k)
-	v.trackMu.Lock()
-	for tk := range v.tracks {
-		if tk.key == k {
-			delete(v.tracks, tk)
-		}
-	}
-	v.trackMu.Unlock()
 	return nil
 }
 func (v *library) Stats(ctx context.Context) (Stats, error) {
-	s := Stats{CapBytes: v.capBytes.Load()}
+	s := Stats{CapBytes: v.capBytes()}
 	e := v.DB.QueryRowContext(ctx, `SELECT count(CASE WHEN dead=0 THEN 1 END),COALESCE(sum(CASE WHEN dead=0 THEN len ELSE 0 END),0),COALESCE(sum(avoided),0),COALESCE(sum(searches_avoided),0) FROM vault_releases`).Scan(&s.Releases, &s.Bytes, &s.GrabsAvoided, &s.SearchesAvoided)
 	return s, e
 }

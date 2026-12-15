@@ -41,6 +41,7 @@ type stubServices struct {
 	approvals      map[string]builtin.ApprovalInfo
 	quality        config.Quality
 	qualityUpdates int
+	favoriteWrites int
 }
 
 func (s *stubServices) ServerStatus(ctx context.Context) (builtin.ServerStatus, error) {
@@ -77,6 +78,16 @@ func (s *stubServices) Search(ctx context.Context, query string, types []core.Me
 }
 func (s *stubServices) Get(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 	return nil, core.ErrNotFound
+}
+func (s *stubServices) GetSpec(_ context.Context, id string) (*core.CollectionSpec, error) {
+	if id != "7" {
+		return nil, core.ErrNotFound
+	}
+	return &core.CollectionSpec{ID: id, Name: "Weekend Movies"}, nil
+}
+func (s *stubServices) SetCollectionFavorite(context.Context, int64, string, bool) error {
+	s.favoriteWrites++
+	return nil
 }
 func (s *stubServices) SnapshotList(ctx context.Context, offset, limit int) ([]core.Collection, error) {
 	return nil, nil
@@ -372,6 +383,7 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 	for _, name := range []string{
 		"look_draft", "channel_summary", "livetv_look_save", "livetv_channel_look", "livetv_channel_apply",
 		"quality_order_set", "quality_rule_add", "quality_rule_edit", "quality_rule_move", "quality_defaults_set",
+		"collection_favorite_set",
 	} {
 		if readNames[name] {
 			t.Fatalf("read scope exposes console-only or write tool %s", name)
@@ -380,6 +392,7 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 	for _, name := range []string{
 		"livetv_look_save", "livetv_channel_look", "livetv_channel_apply",
 		"quality_order_set", "quality_rule_add", "quality_rule_edit", "quality_rule_move", "quality_defaults_set",
+		"collection_favorite_set",
 	} {
 		_, denied := postRPC(t, h, "tok-read", "tools/call", map[string]any{"name": name, "arguments": map[string]any{}})
 		if denied["error"] == nil {
@@ -422,7 +435,7 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 	for _, raw := range fullTools {
 		fullNames[raw.(map[string]any)["name"].(string)] = true
 	}
-	for _, name := range []string{"livetv_channel_apply", "quality_rule_add", "quality_rule_edit", "quality_rule_move", "quality_defaults_set"} {
+	for _, name := range []string{"livetv_channel_apply", "quality_rule_add", "quality_rule_edit", "quality_rule_move", "quality_defaults_set", "collection_favorite_set"} {
 		if !fullNames[name] {
 			t.Fatalf("full scope must expose %s", name)
 		}
@@ -456,6 +469,16 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 	qrStructured := qrPropBody["result"].(map[string]any)["structuredContent"].(map[string]any)
 	if qrStructured["status"] != "pending_approval" || svc.qualityUpdates != 0 {
 		t.Fatalf("expected quality_rule_add pending_approval without mutation, got %v (updates=%d)", qrStructured, svc.qualityUpdates)
+	}
+
+	_, favoriteBody := postRPC(t, h, "tok-full", "tools/call", map[string]any{
+		"name":      "collection_favorite_set",
+		"arguments": map[string]any{"collectionKey": core.SmartKey(7).String(), "favorite": true},
+	})
+	favoriteResult, _ := favoriteBody["result"].(map[string]any)
+	favorite, _ := favoriteResult["structuredContent"].(map[string]any)
+	if favorite["status"] != "pending_approval" || svc.favoriteWrites != 0 {
+		t.Fatalf("favorite must wait for approval: %v, writes %d", favoriteBody, svc.favoriteWrites)
 	}
 
 	// Polling approval_status over MCP returns the pending approval.

@@ -141,6 +141,7 @@ func TestParseProbeGolden(t *testing.T) {
 			}
 			switch tt.file {
 			case "mkv_hevc_hdr10.json":
+				tt.want.FormatStartTime = durPtr(0)
 				v.CodedHeight = 2160
 				v.CodedWidth = 3840
 				v.ChromaLocation = "left"
@@ -148,6 +149,7 @@ func TestParseProbeGolden(t *testing.T) {
 				v.PixelFormat = "yuv420p10le"
 				v.TimeBase = "1/1000"
 				v.ReferenceFrames = integer(1)
+				v.VideoDelay = integer(2)
 				v.DisplayAspectRatio = "16:9"
 				v.FieldOrder = "progressive"
 				v.ProbedInterlaced = boolean(false)
@@ -361,5 +363,26 @@ func TestProbeFailure(t *testing.T) {
 	cancel()
 	if _, err := probe(ctx, fr, "ffprobe", "http://h/x"); err != context.Canceled {
 		t.Errorf("cancelled probe err = %v", err)
+	}
+}
+
+func TestProbeRetriesMissingRemuxTracks(t *testing.T) {
+	partial := `{"streams":[
+		{"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160},
+		{"index":1,"codec_type":"audio","codec_name":"dts","channels":6,"sample_rate":"48000","tags":{"language":"ger"}}
+	],"format":{"format_name":"matroska,webm","duration":"100","nb_streams":4}}`
+	for _, full := range []bool{false, true} {
+		fr := newFakeRunner()
+		fr.probeJSON = []string{partial}
+		if full {
+			fr.probeJSON = append(fr.probeJSON, string(loadGolden(t, "mkv_truehd_atmos.json")))
+		}
+		info, err := probe(t.Context(), fr, "ffprobe", "remux.mkv")
+		if err != nil || len(fr.probeCalls) != 2 || info.StreamListIncomplete == full {
+			t.Fatalf("full=%t: info=%+v calls=%d err=%v", full, info, len(fr.probeCalls), err)
+		}
+		if full && len(info.Streams) != 4 {
+			t.Fatalf("stream list = %+v", info.Streams)
+		}
 	}
 }

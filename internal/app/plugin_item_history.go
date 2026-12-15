@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plugins/clientlaunch"
 )
 
 type pluginItemActivity struct {
@@ -24,7 +26,11 @@ func (a *App) recentPluginActivity(ctx context.Context, viewer int64, pluginID s
 	}
 	launched, err := a.pluginsRT.launchResume.Activity(ctx, viewer, pluginID)
 	if err != nil {
-		return nil, err
+		var partial *clientlaunch.PartialResumeActivityError
+		if !errors.As(err, &partial) {
+			return nil, err
+		}
+		a.log.Warn("Could not read all resume activity", "viewer", viewer, "plugin", pluginID, "err", partial)
 	}
 	return orderPluginActivity(pluginID, watched, launched), nil
 }

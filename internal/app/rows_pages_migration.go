@@ -22,23 +22,35 @@ func (a *App) migrateRowsPages(ctx context.Context) error {
 	if err != nil || state == "done" {
 		return err
 	}
-	var placements []personalize.LegacyCollectionPlacement
-	if a.collections != nil {
-		legacy, err := a.collections.TakeLegacyPlacements(ctx)
+	const pagesSaved = "pages-saved"
+	if state != pagesSaved {
+		var placements []personalize.LegacyCollectionPlacement
+		if a.collections != nil {
+			legacy, err := a.collections.LegacyPlacements(ctx)
+			if err != nil {
+				return fmt.Errorf("collections: read old placements: %w", err)
+			}
+			for _, p := range legacy {
+				placements = append(placements, personalize.LegacyCollectionPlacement{ID: p.ID, MediaType: p.MediaType, Enabled: p.Enabled,
+					HomeRow: p.HomeRow, SectionRow: p.SectionRow, Viewers: p.Viewers, When: p.When})
+			}
+		}
+		n, err := a.personalize.MigrateRowsPages(ctx, placements)
 		if err != nil {
-			return fmt.Errorf("collections: read old placements: %w", err)
+			return err
 		}
-		for _, p := range legacy {
-			placements = append(placements, personalize.LegacyCollectionPlacement{ID: p.ID, MediaType: p.MediaType, Enabled: p.Enabled,
-				HomeRow: p.HomeRow, SectionRow: p.SectionRow, Viewers: p.Viewers, When: p.When, Devices: p.Devices})
+		// Keep the old targets until the pages are durable. On retry, leave
+		// the saved pages alone and resume the idempotent cleanup.
+		if err := a.personalize.SetMigrationState(ctx, personalize.RowsPagesMigration, pagesSaved); err != nil {
+			return err
 		}
-	}
-	n, err := a.personalize.MigrateRowsPages(ctx, placements)
-	if err != nil {
-		return err
+		a.log.Info("recommendations: moved Home layout and collection rows onto Recommendations pages", "pages", n, "collections", len(placements))
 	}
 	// The Ether-managed discovery collections are built-in sources now.
 	if a.collections != nil {
+		if err := a.collections.ClearLegacyPlacements(ctx); err != nil {
+			return fmt.Errorf("collections: clear old placements: %w", err)
+		}
 		if err := a.collections.DeleteRetired(ctx, personalize.RetiredDiscoveryIDs()); err != nil {
 			return fmt.Errorf("collections: delete discovery collections: %w", err)
 		}
@@ -58,9 +70,27 @@ func (a *App) migrateRowsPages(ctx context.Context) error {
 	}); err != nil {
 		return fmt.Errorf("config: drop Jellyfin/Emby home row settings: %w", err)
 	}
-	if err := a.personalize.SetMigrationState(ctx, personalize.RowsPagesMigration, "done"); err != nil {
+	return a.personalize.SetMigrationState(ctx, personalize.RowsPagesMigration, "done")
+}
+
+func (a *App) migrateFeaturedBannerSetting(ctx context.Context) error {
+	state, err := a.personalize.MigrationState(ctx, personalize.FeaturedBannerMigration)
+	if err != nil || state != "off" {
 		return err
 	}
-	a.log.Info("recommendations: moved Home layout and collection rows onto Recommendations pages", "pages", n, "collections", len(placements))
-	return nil
+	if err := a.cfg.Update(func(c *config.Config) error {
+		fe := ensureFrontendEntry(c, "vela")
+		if fe.Settings == nil {
+			fe.Settings = map[string]any{}
+		}
+		if _, set := fe.Settings["featuredBanner"]; !set {
+			fe.Settings["featuredBanner"] = false
+			fe.CapabilitiesRevision++
+			c.Frontends["vela"] = fe
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return a.personalize.SetMigrationState(ctx, personalize.FeaturedBannerMigration, "done")
 }

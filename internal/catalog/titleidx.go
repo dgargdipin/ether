@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -75,38 +76,49 @@ func (c *Catalog) swapTitleIndexes(ctx context.Context) error {
 	}
 	pg := store.DialectOf(c.db) == store.Postgres
 	started := time.Now()
-	for _, s := range titleIndexSwaps {
-		if s.replacement == "" {
-			continue
-		}
-		if pg {
-			var valid bool
-			err := c.db.QueryRowContext(ctx, `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relname=? AND n.nspname=current_schema()`, s.replacement).Scan(&valid)
-			if err == nil && !valid {
-				if _, err := c.db.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+s.replacement); err != nil {
+	if pg {
+		ready, err := store.TryPostgresIndexBuild(ctx, c.db, func(conn *sql.Conn) error {
+			for _, s := range titleIndexSwaps {
+				if s.replacement == "" {
+					continue
+				}
+				if err := store.BuildPostgresIndex(ctx, conn, s.replacement, `catalog_titles`+s.def); err != nil {
 					return err
 				}
 			}
-			if _, err := c.db.ExecContext(ctx, `CREATE INDEX CONCURRENTLY IF NOT EXISTS `+s.replacement+` ON catalog_titles`+s.def); err != nil {
+			for _, s := range titleIndexSwaps {
+				if _, err := conn.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+s.old); err != nil {
+					return fmt.Errorf("catalog: drop %s: %w", s.old, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return fmt.Errorf("catalog: title index swap deferred due to a database lock")
+		}
+	} else {
+		for _, s := range titleIndexSwaps {
+			if s.replacement == "" {
+				continue
+			}
+			// Publish the replacement and its statistics together so per-show
+			// queries do not pick a type-leading index without statistics.
+			if err := store.CreateIndexAnalyzed(ctx, c.db, s.replacement, `CREATE INDEX IF NOT EXISTS `+s.replacement+` ON catalog_titles`+s.def); err != nil {
 				return fmt.Errorf("catalog: build %s: %w", s.replacement, err)
 			}
-		} else if err := store.CreateIndexAnalyzed(ctx, c.db, s.replacement, `CREATE INDEX IF NOT EXISTS `+s.replacement+` ON catalog_titles`+s.def); err != nil {
-			// Built and analysed in one transaction: committed alone, a
-			// type-leading replacement without statistics drew every
-			// connection's per-show reads onto it until the swap finished.
-			return fmt.Errorf("catalog: build %s: %w", s.replacement, err)
 		}
 	}
 	// Queries name the replacements from here on.
 	c.titleIndexesSwapped.Store(true)
 	c.writeGen.Add(1)
-	drop := "DROP INDEX IF EXISTS "
-	if pg {
-		drop = "DROP INDEX CONCURRENTLY IF EXISTS "
-	}
-	for _, s := range titleIndexSwaps {
-		if _, err := c.db.ExecContext(ctx, drop+s.old); err != nil {
-			return fmt.Errorf("catalog: drop %s: %w", s.old, err)
+	if !pg {
+		for _, s := range titleIndexSwaps {
+			if _, err := c.db.ExecContext(ctx, `DROP INDEX IF EXISTS `+s.old); err != nil {
+				return fmt.Errorf("catalog: drop %s: %w", s.old, err)
+			}
 		}
 	}
 	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES('title_indexes_swapped',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, fmt.Sprint(c.now().Unix())); err != nil {

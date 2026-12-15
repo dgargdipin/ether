@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -25,8 +26,10 @@ type NewRelease struct {
 }
 
 func (s *Service) NewReleases(ctx context.Context) ([]NewRelease, error) {
-	cfg := s.cfg().Availability
-	movies, _, err := s.recent(ctx, hiddenMovies, s.snapshotFor(ctx))
+	ctx = WithDiscoveryMemo(ctx)
+	input := s.snapshotFor(ctx)
+	cfg := input.availability
+	movies, _, err := s.recent(ctx, hiddenMovies, input)
 	if err != nil || len(movies) == 0 {
 		if err != nil {
 			return nil, err
@@ -49,10 +52,20 @@ func (s *Service) NewReleases(ctx context.Context) ([]NewRelease, error) {
 	for _, t := range s.FilterDiscovery(ctx, movies) {
 		visible[t.Key] = true
 	}
+	var theatrical map[core.RatingKey]bool
+	if cfg.ModeFor(hiddenMovies) == config.ModeDigital {
+		var hidden []core.RatingKey
+		for _, t := range movies {
+			if !visible[t.Key] && homes[t.Key].IsZero() {
+				hidden = append(hidden, t.Key)
+			}
+		}
+		theatrical = s.theatricalOnlyMovies(ctx, hidden)
+	}
 	evidence := s.evidenceSources(ctx, movies)
 	out := make([]NewRelease, 0, len(movies))
 	for _, t := range movies {
-		if !evidenceWindow(t, s.now(), cfg) || !t.IsReleased(s.now()) {
+		if !evidenceWindow(t, input.now, cfg) || !t.IsReleased(input.now) {
 			continue
 		}
 		row := NewRelease{Key: t.Key.String(), Title: t.Title, Year: t.Year, Poster: posterURL(t.PosterPath), Theatrical: t.Released.Unix()}
@@ -61,24 +74,25 @@ func (s *Service) NewReleases(ctx context.Context) ([]NewRelease, error) {
 		}
 		check, _ := s.titleCheck(ctx, t.Key)
 		state := check.state
-		if !check.next.IsZero() && check.state != "" {
-			row.NextCheck = check.next.Unix()
-		}
 		row.Reason = check.reason
 		src := evidence[t.Key]
 		switch {
+		case visible[t.Key] && src == searchEvidenceSource:
+			row.Code = "search"
 		case visible[t.Key] && src != "":
 			row.Code = "playable"
 			row.Source = src
+		case visible[t.Key] && input.usesReleaseDate(t.Type):
+			row.Code = "release_date"
 		case visible[t.Key]:
 			row.Code = "playable"
 			row.Source = "date"
 		case state == "quality":
 			row.Code = "quality"
-		case homeIsTheatrical(homes, t.Key):
+		case theatrical[t.Key]:
 			row.Code = "theatrical"
 		default:
-			row.Code = "searching"
+			row.Code = "waiting"
 		}
 		out = append(out, row)
 	}
@@ -107,7 +121,7 @@ func (s *Service) evidenceSources(ctx context.Context, movies []core.Title) map[
 		}
 		if s.hasGateTable && gp != "" {
 			gateArgs := append([]any{gp}, args...)
-			if rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id FROM availability_gate WHERE policy=? AND rating_key IN (`+strings.Join(marks, ",")+`)`, gateArgs...); err == nil {
+			if rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id FROM availability_gate WHERE policy=? AND closed=0 AND rating_key IN (`+strings.Join(marks, ",")+`)`, gateArgs...); err == nil {
 				for rows.Next() {
 					var key int64
 					var source string
@@ -122,7 +136,7 @@ func (s *Service) evidenceSources(ctx context.Context, movies []core.Title) map[
 				rows.Close()
 			}
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id FROM availability_releases WHERE state NOT IN ('unavailable','policy') AND rating_key IN (`+strings.Join(marks, ",")+`)`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id FROM availability_releases WHERE state='verified' AND rating_key IN (`+strings.Join(marks, ",")+`)`, args...)
 		if err != nil {
 			continue
 		}
@@ -140,11 +154,6 @@ func (s *Service) evidenceSources(ctx context.Context, movies []core.Title) map[
 		rows.Close()
 	}
 	return out
-}
-
-func homeIsTheatrical(homes map[core.RatingKey]time.Time, key core.RatingKey) bool {
-	at, known := homes[key]
-	return known && at.IsZero()
 }
 
 func posterURL(path string) string {

@@ -146,6 +146,7 @@ func orderGroups(order []string, cs []Channel) []Channel {
 		cs[i] = entries[i].c
 		cs[i].Number = strconv.Itoa(i + 1)
 		cs[i].ProviderNumber = cs[i].Number
+		cs[i].NumberOrigin = numberGroup
 		cs[i].numberMissing = false
 	}
 	return cs

@@ -6,6 +6,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // ColdHomeRows fills a neutral Home that has no ranked shelves left after policy
@@ -37,7 +38,7 @@ func ColdHomeRows(ctx context.Context, viewer *core.User, libraries []Library, v
 		if len(items) == 0 {
 			continue
 		}
-		row := frontend.Row{ID: "library.recent." + strconv.Itoa(library.ID), Kind: "recentlyAdded", Purpose: frontend.RowRecentlyAdded, Title: "Recently Added " + library.Name, More: more}
+		row := frontend.Row{ID: "library.recent." + strconv.Itoa(library.ID), Kind: "recentlyAdded", Purpose: frontend.RowRecentlyAdded, Title: "Recently Added " + library.Name, TitleMessage: rowtext.Template("Recently Added {library}", "library", library.Name), More: more}
 		for i := range items {
 			item := items[i]
 			row.Entries = append(row.Entries, frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &item})

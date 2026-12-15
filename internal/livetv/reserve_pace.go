@@ -23,7 +23,7 @@ type reservePaceSource interface {
 }
 
 type pacedVideo struct {
-	video     []byte
+	picture   transcode.RawFrame
 	tags      []any
 	pts       time.Duration
 	valid     bool
@@ -91,6 +91,10 @@ func (p *reservePacer) reset(in *broadcastInput) {
 	p.baseIdx = 0
 	p.pcmIn = p.pcmIn[:0]
 	p.pcmOut = p.pcmOut[:0]
+	for i := range p.vidQueue {
+		p.vidQueue[i].picture.ReleaseVideo()
+	}
+	clear(p.vidQueue)
 	p.vidQueue = p.vidQueue[:0]
 }
 
@@ -213,11 +217,10 @@ func (p *reservePacer) bestCandidate(prefer, lo, hi int64) int64 {
 		return min(max(prefer, lo), hi)
 	}
 
-	scoreAt := func(cand int64) float64 {
+	scoreAt := func(cand int64, stride int) float64 {
 		base := int(cand-p.baseIdx) * ch
 		var dot, cEnergy int64
-		// Subsample every 2nd sample-frame for speed; full resolution on refinement.
-		for k := 0; k < hop; k += 2 {
+		for k := 0; k < hop; k += stride {
 			idx := base + k*ch
 			ovIdx := k * ch
 			for c := range ch {
@@ -230,17 +233,18 @@ func (p *reservePacer) bestCandidate(prefer, lo, hi int64) int64 {
 		if cEnergy == 0 {
 			return 0
 		}
-		if dot <= 0 {
-			return -float64(dot*dot) / float64(cEnergy)
-		}
-		return float64(dot) * float64(dot) / float64(cEnergy)
+		// Square in floating point. Loud PCM can overflow an int64 square
+		// and make an out-of-phase overlap look like a strong match.
+		d := float64(dot)
+		return d * math.Abs(d) / float64(cEnergy)
 	}
 
 	best := min(max(prefer, lo), hi)
-	bestScore := scoreAt(best)
-	// Coarse scan by 2 sample-frames, then 1-sample refinement around winner.
+	bestScore := scoreAt(best, 2)
+	// Coarse scan by two sample-frames, then compare the winner and its
+	// neighbours at full resolution. Keep the preferred phase on ties.
 	for cand := lo; cand <= hi; cand += 2 {
-		sc := scoreAt(cand)
+		sc := scoreAt(cand, 2)
 		if sc > bestScore {
 			bestScore = sc
 			best = cand
@@ -248,24 +252,10 @@ func (p *reservePacer) bestCandidate(prefer, lo, hi int64) int64 {
 	}
 	rLo := max(lo, best-2)
 	rHi := min(hi, best+2)
+	bestScore = scoreAt(best, 1)
 	for cand := rLo; cand <= rHi; cand++ {
-		base := int(cand-p.baseIdx) * ch
-		var dot, cEnergy int64
-		for i := range hop * ch {
-			a := int64(p.overlap[i])
-			b := int64(p.pcmIn[base+i])
-			dot += a * b
-			cEnergy += b * b
-		}
-		var sc float64
-		if cEnergy > 0 {
-			if dot >= 0 {
-				sc = float64(dot) * float64(dot) / float64(cEnergy)
-			} else {
-				sc = -float64(dot*dot) / float64(cEnergy)
-			}
-		}
-		if cand == rLo || sc > bestScore {
+		sc := scoreAt(cand, 1)
+		if sc > bestScore {
 			bestScore = sc
 			best = cand
 		}
@@ -379,6 +369,8 @@ func (p *reservePacer) next(in *broadcastInput, wantSamples int, tempo float64, 
 	emittedEnd := p.nextIdeal + float64(p.hop) - float64(remOut)*tempo
 	emittedMid := emittedEnd - 0.5*float64(wantSamples)*tempo
 	if len(p.vidQueue) > 1 && int64(math.Round(emittedMid)) >= p.vidQueue[0].endSample {
+		p.vidQueue[0].picture.ReleaseVideo()
+		p.vidQueue[0] = pacedVideo{}
 		p.vidQueue = p.vidQueue[1:]
 	}
 
@@ -394,19 +386,20 @@ func (p *reservePacer) next(in *broadcastInput, wantSamples int, tempo float64, 
 	freshVideo := !cur.emitted
 	cur.emitted = true
 	out := transcode.RawFrame{
-		Video:          cur.video,
 		PCM:            pcm,
 		SourcePTS:      cur.pts,
 		SourcePTSValid: cur.valid,
 		PolicyTags:     cur.tags,
 	}
+	out.SetVideoFrom(cur.picture)
 	return out, freshVideo, out.Video != nil
 }
 
 func (p *reservePacer) acceptFrame(f transcode.RawFrame) {
 	p.appendPCM(f.PCM)
+	f.PCM = nil
 	p.vidQueue = append(p.vidQueue, pacedVideo{
-		video:     f.Video,
+		picture:   f,
 		tags:      f.PolicyTags,
 		pts:       f.SourcePTS,
 		valid:     f.SourcePTSValid,

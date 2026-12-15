@@ -67,9 +67,7 @@ func TestReadyHedgeProceedsAtGraceInsteadOfWaitingForPreparation(t *testing.T) {
 	})
 }
 
-// With an explicit Usenet preference, preparation cannot promote any
-// torrent over the routed Usenet lead, so a lead already proven healthy
-// during discovery proceeds at once — no debrid-discovery grace at all.
+// A healthy Usenet lead should avoid debrid preparation entirely.
 func TestPreferUsenetHealthyLeadProceedsImmediately(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		prepStopped := make(chan struct{})
@@ -85,8 +83,8 @@ func TestPreferUsenetHealthyLeadProceedsImmediately(t *testing.T) {
 		}
 		select {
 		case <-prepStopped:
+			t.Fatal("debrid preparation ran before a healthy Usenet release")
 		default:
-			t.Fatal("abandoned preparation not cancelled and joined before Resolve returned")
 		}
 	})
 }

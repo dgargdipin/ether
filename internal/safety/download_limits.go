@@ -2,6 +2,7 @@ package safety
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"time"
@@ -11,9 +12,6 @@ import (
 )
 
 func init() {
-	// One row per title a viewer queued on a UTC day; bytes starts at the
-	// estimated size reserved at admit and is reconciled when prepared and
-	// completed. Limits are sums over a day or a month.
 	store.Register("safety", 3, `CREATE TABLE safety_download_usage(user_id INTEGER NOT NULL, day TEXT NOT NULL, item_key INTEGER NOT NULL, bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id, day, item_key));`)
 	store.RegisterViewerTable("safety", "safety_download_usage", "user_id", store.ViewerMergeDrop)
 	store.Register("safety", 4, `
@@ -36,6 +34,15 @@ func init() {
 		ALTER TABLE safety_offline_download_grants ADD COLUMN previous_release TEXT NOT NULL DEFAULT '';
 		ALTER TABLE safety_offline_download_grants ADD COLUMN handle_issued INTEGER NOT NULL DEFAULT 0;
 	`)
+	store.Register("safety", 7, `
+        CREATE TABLE safety_download_bookings (
+            user_id BIGINT NOT NULL, day TEXT NOT NULL, item_key BIGINT NOT NULL,
+            attempt TEXT NOT NULL, bytes BIGINT NOT NULL,
+            PRIMARY KEY(user_id, day, item_key, attempt)
+        );
+    `)
+	store.RegisterViewerTable("safety", "safety_download_bookings", "user_id", store.ViewerMergeDrop)
+
 }
 
 var _ core.DownloadLimitPolicy = (*Service)(nil)
@@ -104,11 +111,8 @@ func downloadPeriod(period string, now time.Time) (day, from, to string, resetAt
 	return day, day, next.Format("2006-01-02"), next
 }
 
-// AdmitDownload reserves estimatedBytes against u's download usage today and
-// reports whether u is within the limit. A title already counted today is
-// free, so queuing it again, resuming a range download, or restarting it is
-// not a new download. A storage error admits the download: a limit must not
-// turn a database hiccup into a refusal.
+// AdmitDownload books a single attempt. A repeated title counts once per UTC
+// day. Database failures preserve the existing fail-open limit behavior.
 func (s *Service) AdmitDownload(ctx context.Context, u *core.User, key core.RatingKey, estimatedBytes int64) core.DownloadLimitDecision {
 	if u == nil || u.IsOwner || s.db == nil {
 		return core.DownloadLimitDecision{Allowed: true}
@@ -120,10 +124,28 @@ func (s *Service) AdmitDownload(ctx context.Context, u *core.User, key core.Rati
 		return core.DownloadLimitDecision{Allowed: true}
 	}
 	defer tx.Rollback()
-	decision, err := s.admitDownload(ctx, tx, u, key, max(0, estimatedBytes), false, s.nowTime())
-	if err != nil || tx.Commit() != nil {
+	now := s.nowTime()
+	day, _, _, _ := downloadPeriod("", now)
+	bytes := max(0, estimatedBytes)
+	if existing, err := downloadTitleUsage(ctx, tx, u.ID, day, key); err == nil {
+		// A repeat is admitted using the amount already counted. Reconcile
+		// the actual output if it turns out to need more.
+		bytes = min(bytes, existing)
+	} else if err != sql.ErrNoRows {
 		return core.DownloadLimitDecision{Allowed: true}
 	}
+	decision, err := s.checkDownloadUsage(ctx, tx, u, key, day, bytes, now)
+	if err != nil {
+		return core.DownloadLimitDecision{Allowed: true}
+	}
+	if !decision.Allowed {
+		return decision
+	}
+	booking := core.DownloadBooking{Day: day, ID: rand.Text()}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO safety_download_bookings(user_id,day,item_key,attempt,bytes) VALUES(?,?,?,?,?)`, u.ID, day, int64(key), booking.ID, bytes); err != nil || tx.Commit() != nil {
+		return core.DownloadLimitDecision{Allowed: true}
+	}
+	decision.Booking = booking
 	return decision
 }
 
@@ -139,102 +161,109 @@ func (s *Service) beginDownload(ctx context.Context, user int64) (*sql.Tx, error
 	return tx, nil
 }
 
-func (s *Service) admitDownload(ctx context.Context, tx *sql.Tx, u *core.User, key core.RatingKey, bytes int64, offline bool, now time.Time) (core.DownloadLimitDecision, error) {
+func downloadTitleUsage(ctx context.Context, tx *sql.Tx, viewer int64, day string, key core.RatingKey) (int64, error) {
+	var bytes int64
+	err := tx.QueryRowContext(ctx, `SELECT MAX(bytes) FROM (
+        SELECT bytes FROM safety_download_usage WHERE user_id=? AND day=? AND item_key=?
+        UNION ALL
+        SELECT bytes FROM safety_download_bookings WHERE user_id=? AND day=? AND item_key=?
+        UNION ALL
+        SELECT bytes FROM safety_prepared_download_reservations WHERE user_id=? AND day=? AND item_key=?
+    ) AS entries HAVING COUNT(*)>0`, viewer, day, int64(key), viewer, day, int64(key), viewer, day, int64(key)).Scan(&bytes)
+	return bytes, err
+}
+
+func (s *Service) checkDownloadUsage(ctx context.Context, tx *sql.Tx, u *core.User, key core.RatingKey, day string, bytes int64, now time.Time) (core.DownloadLimitDecision, error) {
 	allowance := s.DownloadAllowance(u)
-	day, from, to, resetAt := downloadPeriod(allowance.LimitPeriod, now)
-	var existingBytes int64
-	err := tx.QueryRowContext(ctx, `SELECT bytes FROM safety_download_usage WHERE user_id=? AND day=? AND item_key=?`, u.ID, day, int64(key)).Scan(&existingBytes)
+	_, from, to, resetAt := downloadPeriod(allowance.LimitPeriod, now)
+	existing, err := downloadTitleUsage(ctx, tx, u.ID, day, key)
 	counted := err == nil
 	if err != nil && err != sql.ErrNoRows {
 		return core.DownloadLimitDecision{}, err
 	}
-	if counted && (!offline || bytes <= existingBytes) {
-		return core.DownloadLimitDecision{Allowed: true}, nil
+	decision := core.DownloadLimitDecision{Allowed: true, Reserved: !counted, Unit: allowance.LimitUnit, Period: allowance.LimitPeriod, ResetAt: resetAt}
+	if allowance.LimitUnit == "" || day < from || day >= to || (counted && bytes <= existing) {
+		return decision, nil
 	}
-	if allowance.LimitUnit != "" {
-		var titles, usedBytes int64
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(bytes),0) FROM safety_download_usage WHERE user_id=? AND day>=? AND day<?`, u.ID, from, to).Scan(&titles, &usedBytes); err != nil {
-			return core.DownloadLimitDecision{}, err
-		}
-		limitBytes := int64(allowance.LimitAmount) << 30
-		if (allowance.LimitUnit == "titles" && !counted && titles >= int64(allowance.LimitAmount)) ||
-			(allowance.LimitUnit == "gb" && (usedBytes >= limitBytes || bytes-existingBytes > limitBytes-usedBytes)) {
-			return core.DownloadLimitDecision{Unit: allowance.LimitUnit, Period: allowance.LimitPeriod, ResetAt: resetAt}, nil
-		}
+	titles, usedBytes, _, _, err := downloadQuotaUsage(ctx, tx, u.ID, from, to, day, key, "")
+	if err != nil {
+		return core.DownloadLimitDecision{}, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO safety_download_usage(user_id,day,item_key,bytes) VALUES(?,?,?,?)
-		ON CONFLICT(user_id,day,item_key) DO UPDATE SET bytes=excluded.bytes`, u.ID, day, int64(key), bytes)
-	return core.DownloadLimitDecision{Allowed: true, Reserved: !counted, Unit: allowance.LimitUnit, Period: allowance.LimitPeriod, ResetAt: resetAt}, err
+	limitBytes := int64(allowance.LimitAmount) << 30
+	if (allowance.LimitUnit == "titles" && !counted && titles >= int64(allowance.LimitAmount)) ||
+		(allowance.LimitUnit == "gb" && (usedBytes >= limitBytes || bytes-existing > limitBytes-usedBytes)) {
+		decision.Allowed, decision.Reserved = false, false
+	}
+	return decision, nil
 }
 
-// ReconcileDownloadBytes replaces the reserved estimate with the prepared
-// download's actual size and checks that it still fits within the viewer's GB
-// limit. When refused, the caller should abort the download and release the
-// reservation if AdmitDownload inserted it.
-func (s *Service) ReconcileDownloadBytes(ctx context.Context, u *core.User, key core.RatingKey, actualBytes int64) core.DownloadLimitDecision {
-	if u == nil || u.IsOwner || s.db == nil || actualBytes <= 0 {
-		return core.DownloadLimitDecision{Allowed: true}
+func (s *Service) ReconcileDownloadBytes(ctx context.Context, u *core.User, key core.RatingKey, booking core.DownloadBooking, actualBytes int64) core.DownloadLimitDecision {
+	allowed := core.DownloadLimitDecision{Allowed: true}
+	if u == nil || s.db == nil || booking.ID == "" || actualBytes <= 0 {
+		return allowed
 	}
 	s.downloadMu.Lock()
 	defer s.downloadMu.Unlock()
-
 	tx, err := s.beginDownload(ctx, u.ID)
 	if err != nil {
-		return core.DownloadLimitDecision{Allowed: true}
+		return allowed
 	}
 	defer tx.Rollback()
-	var rowDay string
-	var offlineBytes int64
-	if err := tx.QueryRowContext(ctx, `SELECT day, offline_bytes FROM safety_download_usage WHERE user_id=? AND item_key=? ORDER BY day DESC LIMIT 1`, u.ID, int64(key)).Scan(&rowDay, &offlineBytes); err != nil {
-		return core.DownloadLimitDecision{Allowed: true}
+	decision, err := s.checkDownloadUsage(ctx, tx, u, key, booking.Day, actualBytes, s.nowTime())
+	if err != nil {
+		return allowed
 	}
-	actualBytes = max(actualBytes, offlineBytes)
-	allowance := s.DownloadAllowance(u)
-	if allowance.LimitUnit == "gb" {
-		_, from, to, resetAt := downloadPeriod(allowance.LimitPeriod, s.nowTime())
-		if rowDay >= from && rowDay < to {
-			var otherBytes int64
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(bytes),0) FROM safety_download_usage WHERE user_id=? AND day>=? AND day<? AND NOT (day=? AND item_key=?)`, u.ID, from, to, rowDay, int64(key)).Scan(&otherBytes); err != nil {
-				return core.DownloadLimitDecision{Allowed: true}
-			}
-			limitBytes := int64(allowance.LimitAmount) << 30
-			if otherBytes+actualBytes > limitBytes {
-				return core.DownloadLimitDecision{
-					Allowed: false,
-					Unit:    "gb",
-					Period:  allowance.LimitPeriod,
-					ResetAt: resetAt,
-				}
-			}
-		}
+	if !decision.Allowed {
+		return decision
 	}
-	_, _ = tx.ExecContext(ctx, `UPDATE safety_download_usage SET bytes=CASE WHEN offline_bytes>? THEN offline_bytes ELSE ? END WHERE user_id=? AND day=? AND item_key=?`, actualBytes, actualBytes, u.ID, rowDay, int64(key))
-	_ = tx.Commit()
-	return core.DownloadLimitDecision{Allowed: true}
+	if _, err := tx.ExecContext(ctx, `UPDATE safety_download_bookings SET bytes=? WHERE user_id=? AND day=? AND item_key=? AND attempt=?`,
+		actualBytes, u.ID, booking.Day, int64(key), booking.ID); err == nil {
+		_ = tx.Commit()
+	}
+	return allowed
 }
 
-// RecordDownloadBytes stores the final size of a finished download against the
-// day it was queued, for the gigabyte limit.
-func (s *Service) RecordDownloadBytes(ctx context.Context, u *core.User, key core.RatingKey, bytes int64) {
-	if u == nil || u.IsOwner || s.db == nil || bytes <= 0 {
+const deleteDownloadBooking = `DELETE FROM safety_download_bookings WHERE user_id=? AND day=? AND item_key=? AND attempt=?`
+
+// RecordDownloadBytes settles only the originating attempt. Previously
+// completed sizes and offline grants remain charged if this copy is smaller.
+func (s *Service) RecordDownloadBytes(ctx context.Context, u *core.User, key core.RatingKey, booking core.DownloadBooking, bytes int64) {
+	if u == nil || s.db == nil || booking.ID == "" {
 		return
 	}
 	s.downloadMu.Lock()
 	defer s.downloadMu.Unlock()
-	// The newest row for the title: a download queued before midnight UTC and
-	// finished after it belongs to the day it was queued.
-	_, _ = s.db.ExecContext(ctx, `UPDATE safety_download_usage SET bytes=CASE WHEN offline_bytes>? THEN offline_bytes ELSE ? END WHERE user_id=? AND item_key=? AND day=(SELECT MAX(day) FROM safety_download_usage WHERE user_id=? AND item_key=?)`, bytes, bytes, u.ID, int64(key), u.ID, int64(key))
+	tx, err := s.beginDownload(ctx, u.ID)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	// Unknown final size retains the best admitted estimate.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO safety_download_usage(user_id,day,item_key,bytes)
+        SELECT user_id,day,item_key,CASE WHEN ?>0 THEN ? ELSE bytes END
+        FROM safety_download_bookings WHERE user_id=? AND day=? AND item_key=? AND attempt=?
+        ON CONFLICT(user_id,day,item_key) DO UPDATE SET bytes=CASE
+        WHEN safety_download_usage.bytes>excluded.bytes THEN safety_download_usage.bytes ELSE excluded.bytes END`,
+		bytes, bytes, u.ID, booking.Day, int64(key), booking.ID); err != nil {
+		return
+	}
+	if _, err := tx.ExecContext(ctx, deleteDownloadBooking, u.ID, booking.Day, int64(key), booking.ID); err == nil {
+		_ = tx.Commit()
+	}
 }
 
-// ReleaseDownloadReservation removes the newest usage row for an uncompleted
-// download that failed, was refused during reconciliation, or was canceled
-// before finishing. Callers invoke this only when AdmitDownload returned
-// Reserved=true so previously completed downloads today stay counted.
-func (s *Service) ReleaseDownloadReservation(ctx context.Context, u *core.User, key core.RatingKey) {
-	if u == nil || u.IsOwner || s.db == nil {
+func (s *Service) ReleaseDownloadReservation(ctx context.Context, u *core.User, key core.RatingKey, booking core.DownloadBooking) {
+	if u == nil || s.db == nil || booking.ID == "" {
 		return
 	}
 	s.downloadMu.Lock()
 	defer s.downloadMu.Unlock()
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM safety_download_usage WHERE user_id=? AND item_key=? AND offline_bytes=0 AND day=(SELECT MAX(day) FROM safety_download_usage WHERE user_id=? AND item_key=?)`, u.ID, int64(key), u.ID, int64(key))
+	tx, err := s.beginDownload(ctx, u.ID)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, deleteDownloadBooking, u.ID, booking.Day, int64(key), booking.ID); err == nil {
+		_ = tx.Commit()
+	}
 }

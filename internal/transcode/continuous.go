@@ -16,7 +16,7 @@ type RawFormat struct {
 	FPSNum, FPSDen int    // a broadcast rate: 24, 25, 30, 50 or 60 (and the /1001 NTSC forms)
 	SampleRate     int    // 48000
 	Channels       int    // 2
-	PixelFormat    string // "yuv420p" (I420, planar, tightly packed: Y then U then V, no row padding)
+	PixelFormat    string // "yuv420p" (I420 planar: Y, U, V) or "nv12" (semi-planar: Y, interleaved UV), tightly packed
 }
 
 // RawFrame is exactly one output tick: one video frame, plus the PCM for
@@ -39,6 +39,7 @@ type RawFrame struct {
 	RepeatVideo    bool   // encoder may repeat this picture at a lower input cadence
 	Video          []byte // len = W*H*3/2
 	PCM            []byte // len = samples*Channels*2
+	videoBuffer    *rawVideoBuffer
 }
 
 type DecoderRequest struct {
@@ -51,6 +52,9 @@ type DecoderRequest struct {
 	// Offset is then a small forward trim, without another demuxer seek.
 	Seeked bool
 	Live   bool // IPTV/live input: no seeking, no prewarm hold
+	// PoolVideo opts into explicit picture ownership. The caller must release
+	// each frame returned by Next and retain it for every independent holder.
+	PoolVideo bool
 	// PrimeLive reads four provider segments on the first open only. Callers
 	// with an aired source timestamp must leave it false on reconnect.
 	PrimeLive bool
@@ -60,7 +64,11 @@ type DecoderRequest struct {
 	// InputFormat is the probed live container ("hls" or "mpegts"; empty when
 	// unknown). Demuxer-private options are only valid for their own demuxer.
 	InputFormat string
-	Loop        bool // repeat a local cached master seamlessly; incompatible with Live and URLs
+	// InputVideo is the relay's existing source probe. LiveDecode shares
+	// hardware fallback with later opens of that same granted source.
+	InputVideo *core.StreamInfo
+	LiveDecode *LiveDecodeState
+	Loop       bool // repeat a local cached master seamlessly; incompatible with Live and URLs
 	// AudioIndex is the input's audio track to decode, counted among its
 	// audio streams (0 = first). Callers pick it by language.
 	AudioIndex int

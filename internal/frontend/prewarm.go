@@ -27,6 +27,11 @@ type WarmProber interface {
 	WarmProbeInfo(user *User, caps ClientCaps, key RatingKey) (MediaInfo, bool)
 }
 
+// WarmReleaseProber can pair a warmed probe with the release it describes.
+type WarmReleaseProber interface {
+	WarmProbeRelease(*User, ClientCaps, RatingKey) (MediaInfo, string, bool)
+}
+
 // WarmProbeWaiter waits up to a bounded budget for an already-scheduled
 // warm probe to finish.
 type WarmProbeWaiter interface {

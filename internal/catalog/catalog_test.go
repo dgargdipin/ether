@@ -316,7 +316,7 @@ func TestListSimilarCollectionByExternal(t *testing.T) {
 	if err != nil || len(all) != 2 {
 		t.Fatalf("list all: %v %v", all, err)
 	}
-	sim, err := c.Similar(ctx, core.MovieKey(550), 10)
+	sim, err := c.BuildSimilar(ctx, core.MovieKey(550), 10)
 	if err != nil || len(sim) != 2 { // Family Fun (both, deduped) + Saga Two
 		t.Fatalf("similar: %v %v", sim, err)
 	}

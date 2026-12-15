@@ -205,6 +205,9 @@ func TestAdditionalRowsMatchesLegacyCallsAndResults(t *testing.T) {
 			}
 			want, we, wc, wl, ws, wt := run(true)
 			got, ge, gc, gl, gs, gt := run(false)
+			for i := range got {
+				got[i].TitleMessage = nil // The legacy control predates catalogue metadata.
+			}
 			if (we == nil) != (ge == nil) || we != nil && we.Error() != ge.Error() || !reflect.DeepEqual(want, got) || !reflect.DeepEqual(wc, gc) || !reflect.DeepEqual(wl, gl) || !ws.Equal(gs) || !wt.Equal(gt) {
 				t.Fatalf("legacy=%+v %v %v %v %v %v; shared=%+v %v %v %v %v %v", want, we, wc, wl, ws, wt, got, ge, gc, gl, gs, gt)
 			}

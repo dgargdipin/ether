@@ -194,30 +194,61 @@ const iptv = (id: string, extra: Record<string, unknown> = {}) => ({
 });
 
 describe("Live TV studio", () => {
-  it("shows archive badges and saves zero rewind minutes from Live TV Settings", async () => {
+  it("shows archive badges and saves rewind and stability from Live TV Settings", async () => {
     const { fake } = renderAppWith("/livetv", () => undefined);
     const archived = await screen.findByRole("button", { name: "100 News 24" }, WAIT);
     expect(archived).toHaveAccessibleDescription("Catch-up: 7 days");
     expect(screen.getByRole("button", { name: "102 Retro TV" })).not.toHaveAccessibleDescription();
 
-    await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const toolbar = within(screen.getByRole("toolbar", { name: "Channels" }));
+    await userEvent.click(toolbar.getByRole("button", { name: "Settings" }));
     const drawer = await screen.findByRole("dialog", { name: "Live TV settings" });
     const slider = await within(drawer).findByRole("slider", {
       name: "Rewind live TV up to 60 minutes",
     });
     fireEvent.change(slider, { target: { value: "0" } });
     expect(slider).toHaveAccessibleName("Rewind live TV up to 0 minutes");
+    await userEvent.click(within(drawer).getByRole("radio", { name: /Rock solid/ }));
     await userEvent.click(within(drawer).getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(fakeCalls(fake, "PUT", "/config/livetv").at(-1)?.body).toEqual({
         timeshiftMinutes: 0,
+        stability: "rocksolid",
       });
       expect(fake.state.config.liveTV).toMatchObject({
         timeshiftMinutes: 0,
+        stability: "rocksolid",
         latencyProfile: "auto",
       });
     });
+  });
+  it("round trips no DVR reserve and shows the default for a stored zero", async () => {
+    const { fake } = renderAppWith("/livetv/recordings", () => undefined);
+    fake.state.config.liveTV!.dvr!.minFreeGb = 0;
+
+    await userEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    const drawer = () => within(screen.getByRole("dialog", { name: "Live TV settings" }));
+    const reserve = await drawer().findByRole("spinbutton", { name: /Always keep this much free/ });
+    expect(reserve).toHaveValue(10);
+    fireEvent.change(reserve, { target: { value: "0" } });
+    await userEvent.click(drawer().getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => {
+      expect(fakeCalls(fake, "PUT", "/config/livetv").at(-1)?.body).toMatchObject({
+        dvr: { minFreeGb: -1 },
+      });
+      expect(fake.state.config.liveTV?.dvr?.minFreeGb).toBe(-1);
+      expect(drawer().getByRole("button", { name: "Save changes" })).toBeDisabled();
+    });
+    await userEvent.click(drawer().getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Live TV settings" })).toBeNull(),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(
+      await drawer().findByRole("spinbutton", { name: /Always keep this much free/ }),
+    ).toHaveValue(0);
   });
   it("finds channels in the lineup and narrows to favourites", async () => {
     backend(
@@ -245,8 +276,9 @@ describe("Live TV studio", () => {
     fireEvent.change(screen.getByRole("searchbox", { name: "Search channels" }), {
       target: { value: "" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Show" }));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /Favourites/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Show" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /Favourites/ }));
     await waitFor(
       () => expect(within(lineup).queryByRole("button", { name: "1 Station 1" })).toBeNull(),
       WAIT,
@@ -1131,8 +1163,11 @@ it("bulk selects matching channels beyond the virtualised viewport without fetch
   renderLiveTV();
   await screen.findByRole("button", { name: "1 Paged 1" }, WAIT);
   expect(screen.getByText(/1 disabled/)).toBeInTheDocument();
-  const statusBar = screen.getByRole("radiogroup", { name: "Status" });
+  const filter = screen.getByRole("button", { name: "Filter" });
+  fireEvent.click(filter);
+  const statusBar = await screen.findByRole("radiogroup", { name: "Status" });
   fireEvent.click(within(statusBar).getByRole("radio", { name: /^Enabled/ }));
+  fireEvent.click(filter);
   fireEvent.click(screen.getByRole("checkbox", { name: "Select all matches" }));
   fireEvent.click(await screen.findByRole("button", { name: /^Favourite$/ }));
   await waitFor(() => expect(sent(calls, "PATCH", /\/livetv\/channels\/bulk$/)).toHaveLength(1));
@@ -1199,12 +1234,16 @@ it("organises per-app visibility, status filters and header guide-mapping link w
   );
   expect(within(topTabs).getByRole("tab", { name: "Guide" })).toBeInTheDocument();
 
-  const showingFor = screen.getByRole("toolbar", { name: "Showing for" });
-  expect(within(showingFor).getByRole("button", { name: /Vela/ })).toBeInTheDocument();
-  fireEvent.click(within(showingFor).getByRole("button", { name: /^Plex/ }));
+  const filter = screen.getByRole("button", { name: "Filter" });
+  fireEvent.click(filter);
+  fireEvent.click(await screen.findByRole("button", { name: "Showing for" }));
+  const showingFor = await screen.findByRole("menu", { name: "Showing for" });
+  expect(within(showingFor).getByRole("menuitemradio", { name: /Vela/ })).toBeInTheDocument();
+  fireEvent.click(within(showingFor).getByRole("menuitemradio", { name: /^Plex/ }));
 
   const statusBar = screen.getByRole("radiogroup", { name: "Status" });
   fireEvent.click(within(statusBar).getByRole("radio", { name: /^Hidden from Plex/ }));
+  fireEvent.click(filter);
   expect(within(list).getByRole("button", { name: "102 ITV1" })).toBeInTheDocument();
   expect(within(list).queryByRole("button", { name: "101 BBC One" })).toBeNull();
 
@@ -1894,7 +1933,8 @@ describe("Live TV channel drawers and responsive workspace polish", () => {
       // Inline groups rail is collapsed until requested.
       expect(screen.queryByRole("navigation", { name: "Channel groups" })).toBeNull();
 
-      fireEvent.click(within(list).getByRole("button", { name: "Channel groups" }));
+      const toolbar = within(screen.getByRole("toolbar", { name: "Channels" }));
+      fireEvent.click(toolbar.getByRole("button", { name: "Channel groups" }));
       const sheet = await screen.findByRole("dialog", { name: "Channel groups" }, WAIT);
       fireEvent.click(within(sheet).getByRole("button", { name: "Strong IPTV" }));
 
@@ -1960,4 +2000,152 @@ describe("Live TV channel drawers and responsive workspace polish", () => {
       { id: "playlist-xtream-2113", url: "https://a.example/2113.ts", priority: 0 },
     ]);
   });
+});
+
+it("opens a new recording rule from the recordings toolbar on every DVR subtab", async () => {
+  renderAppWith("/livetv/recordings", () => undefined);
+  const user = userEvent.setup();
+  const toolbar = within(await screen.findByRole("group", { name: "Recordings" }));
+  const tabs = within(toolbar.getByRole("tablist", { name: "Recordings" }));
+  const add = toolbar.getByRole("button", { name: "Add rule" });
+  expect(toolbar.getByRole("searchbox", { name: "Search recordings" })).toHaveAttribute(
+    "placeholder",
+    "Search",
+  );
+  for (const name of ["Upcoming", "Recording rules", "Recorded"]) {
+    await user.click(tabs.getByRole("tab", { name }));
+    expect(toolbar.getByRole("button", { name: "Add rule" })).toBe(add);
+    await user.click(add);
+    expect(await screen.findByRole("dialog", { name: "New recording rule" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "New recording rule" })).not.toBeInTheDocument(),
+    );
+  }
+});
+
+it("searches DVR tabs, edits a retention rule and protects a recording on the next page", async () => {
+  const { fake } = renderAppWith("/livetv/recordings", () => undefined);
+  const user = userEvent.setup();
+  const toolbar = within(await screen.findByRole("group", { name: "Recordings" }));
+  const tabs = within(toolbar.getByRole("tablist", { name: "Recordings" }));
+  expect(tabs.getByRole("tab", { name: "Upcoming", selected: true })).toBeVisible();
+  const search = toolbar.getByRole("searchbox", { name: "Search recordings" });
+  await user.type(search, "TCM");
+  const upcoming = within(screen.getByRole("region", { name: "Upcoming" }));
+  expect(await upcoming.findByText("The Third Man")).toBeVisible();
+  expect(upcoming.getAllByRole("listitem")).toHaveLength(1);
+  await user.clear(search);
+  await user.click(tabs.getByRole("tab", { name: "Recording rules" }));
+  await user.type(search, "classic thriller");
+  const rules = within(screen.getByRole("region", { name: "Recording rules" }));
+  const rule = await rules.findByText("Classic cinema");
+  expect(rules.getAllByRole("listitem")).toHaveLength(1);
+  await user.clear(search);
+  await user.click(rule);
+  const drawer = within(await screen.findByRole("dialog", { name: "Edit recording rule" }));
+  expect(drawer.getByRole("textbox", { name: "Word or phrase" })).toHaveValue("classic thriller");
+  const time = drawer.getByRole("textbox", { name: "Around this time" });
+  expect(time).toHaveAttribute("placeholder", "Any time");
+  fireEvent.change(time, { target: { value: "20:15" } });
+  await userEvent.click(drawer.getByRole("button", { name: "Clear" }));
+  expect(time).toHaveValue("");
+  fireEvent.change(time, { target: { value: "21:30" } });
+  await userEvent.click(drawer.getByRole("button", { name: "Keep" }));
+  await userEvent.click(screen.getByRole("menuitemradio", { name: "Keep N days" }));
+  fireEvent.change(drawer.getByRole("spinbutton", { name: "Days to keep" }), {
+    target: { value: "7" },
+  });
+  await userEvent.click(drawer.getByRole("button", { name: "Save rule" }));
+  await waitFor(() =>
+    expect(fakeCalls(fake, "PUT", "/livetv/dvr/rules/").at(-1)?.body).toMatchObject({
+      keep: { mode: "days", n: 7 },
+      slotMinute: 21 * 60 + 30,
+      prePad: 60_000_000_000,
+      postPad: 120_000_000_000,
+    }),
+  );
+  await user.click(tabs.getByRole("tab", { name: "Recorded" }));
+  const recorded = within(screen.getByRole("region", { name: "Recorded" }));
+  await user.type(search, "first snow");
+  expect(await recorded.findByText("First Snow")).toBeVisible();
+  expect(recorded.getAllByRole("listitem")).toHaveLength(1);
+  await user.clear(search);
+  await user.click(await recorded.findByRole("button", { name: "Next" }));
+  await waitFor(() => expect(recorded.getAllByRole("listitem")).toHaveLength(4));
+  const row = within(recorded.getAllByRole("listitem")[0]!);
+  expect(row.queryByRole("button", { name: "Protect" })).not.toBeInTheDocument();
+  await user.click(row.getByRole("button"));
+  const recordingDrawer = await screen.findByRole("dialog", { name: "Wild Canada" });
+  await user.click(within(recordingDrawer).getByRole("button", { name: "Protect" }));
+  expect(
+    await within(recordingDrawer).findByRole("button", { name: "Protected", pressed: true }),
+  ).toBeVisible();
+  const protectedDelete = within(recordingDrawer).getByRole("button", { name: "Delete" });
+  expect(protectedDelete).toBeDisabled();
+  fireEvent.focus(protectedDelete.parentElement!);
+  expect(await within(recordingDrawer).findByRole("tooltip")).toHaveTextContent(
+    "Remove protection to delete",
+  );
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(recordingDrawer).not.toBeInTheDocument());
+
+  const unprotected = within(recorded.getAllByRole("listitem")[1]!);
+  await user.click(unprotected.getByRole("button"));
+  const unprotectedDrawer = within(await screen.findByRole("dialog", { name: "Coastal Railways" }));
+  await user.click(unprotectedDrawer.getByRole("button", { name: "Delete" }));
+  const fileConfirm = within(await screen.findByRole("dialog", { name: /^Delete .+\?$/ }));
+  expect(fileConfirm.getByText("This deletes the recording file.")).toBeInTheDocument();
+  expect(fakeCalls(fake, "DELETE", "/livetv/dvr/recordings/")).toHaveLength(0);
+  await userEvent.click(fileConfirm.getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(fakeCalls(fake, "DELETE", "/livetv/dvr/recordings/")).toHaveLength(1));
+
+  await waitFor(() => expect(recorded.getAllByRole("listitem")).toHaveLength(3));
+
+  await user.click(tabs.getByRole("tab", { name: "Recording rules" }));
+  await user.click(screen.getByText("Classic cinema"));
+  const ruleEditor = within(await screen.findByRole("dialog", { name: "Edit recording rule" }));
+  await user.click(ruleEditor.getByRole("button", { name: "Delete" }));
+  const ruleConfirm = within(
+    await screen.findByRole("dialog", { name: "Delete this recording rule?" }),
+  );
+  expect(fakeCalls(fake, "DELETE", "/livetv/dvr/rules/")).toHaveLength(0);
+  await userEvent.click(ruleConfirm.getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(fakeCalls(fake, "DELETE", "/livetv/dvr/rules/")).toHaveLength(1));
+});
+
+it("leaves the active recording selected when cancelling scheduled recordings in bulk", async () => {
+  const { fake } = renderAppWith("/livetv/recordings", () => undefined);
+  const user = userEvent.setup();
+  const upcoming = within(await screen.findByRole("region", { name: "Upcoming" }));
+  const scheduled = await upcoming.findByText("The Third Man");
+  await user.click(scheduled);
+  const drawer = await screen.findByRole("dialog", { name: "The Third Man" });
+  await user.click(within(drawer).getByRole("button", { name: "Cancel recording" }));
+  const singleConfirm = await screen.findByRole("dialog", { name: "Cancel this recording?" });
+  expect(
+    await within(singleConfirm).findByRole("button", { name: "Cancel recording" }),
+  ).toBeInTheDocument();
+  await user.click(within(singleConfirm).getByRole("button", { name: "Keep recording" }));
+  await waitFor(() => expect(singleConfirm).not.toBeInTheDocument());
+  expect(fakeCalls(fake, "DELETE", "/livetv/dvr/jobs/")).toHaveLength(0);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(drawer).not.toBeInTheDocument());
+
+  await user.click(screen.getByRole("button", { name: "Select" }));
+  await user.click(screen.getByRole("button", { name: "0 selected" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Select all" }));
+  await user.click(screen.getByRole("button", { name: "4 selected" }));
+  expect(await screen.findByRole("menuitem", { name: "Stop recording (1)" })).toBeVisible();
+  await user.click(screen.getByRole("menuitem", { name: "Cancel recording (3)" }));
+  const confirm = within(
+    await screen.findByRole("dialog", { name: "Cancel selected recordings?" }),
+  );
+  expect(fakeCalls(fake, "DELETE", "/livetv/dvr/jobs/")).toHaveLength(0);
+  expect(await confirm.findByRole("button", { name: "Keep recordings" })).toBeInTheDocument();
+  await user.click(confirm.getByRole("button", { name: "Cancel recordings" }));
+  await waitFor(() => expect(upcoming.getAllByRole("listitem")).toHaveLength(1));
+  expect(upcoming.getByText("Recording")).toBeVisible();
+  expect(fakeCalls(fake, "DELETE", "/livetv/dvr/jobs/")).toHaveLength(3);
+  expect(screen.getByRole("button", { name: "1 selected" })).toBeVisible();
 });

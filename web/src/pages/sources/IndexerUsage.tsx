@@ -19,6 +19,7 @@ type UsageWindow = {
 };
 type UsageDay = { day: string; hits: number; grabs: number };
 export type IndexerUsage = {
+  health?: "ok" | "disabled" | "missing_definition" | "paused" | "rate_limited";
   id: string;
   name: string;
   enabled: boolean;

@@ -6,9 +6,10 @@ import {
   Switch,
   Textarea,
 } from "@braedonsaunders/appkit-ui";
-import { ChevronDown, Merge, Plus, RotateCcw, Split, Trash2 } from "lucide-react";
+import { ChevronRight, Merge, Plus, RotateCcw, Split, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
+import { Drawer } from "../../components/Drawer";
 import { MoreOptions } from "../../components/ConfigSection";
 import { ChipGroup, NumberInput, Segmented } from "../../components/fields";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -209,6 +210,7 @@ export function QualityOrderSection({ draft, patch }: { draft: QualityProfile; p
       </div>
       {gates.length ? (
         <SettingsRow
+          setting="profile-allowed-qualities"
           stacked
           title={t("Allowed qualities")}
           description={t(
@@ -285,6 +287,7 @@ export function LanguageSection({ draft, patch }: { draft: QualityProfile; patch
   return (
     <SettingsSection title={t("Language")}>
       <SettingsRow
+        setting="profile-audio-language"
         title={t("Audio language")}
         description={
           isSpecific ? (
@@ -486,6 +489,7 @@ export function CustomFormatsSection({
       description={t("Releases of the same quality rank by the total of their format scores.")}
     >
       <SettingsRow
+        setting="profile-minimum-score"
         title={t("Minimum score")}
         description={t(
           "Prefer releases that reach this score. When none do, Ether uses the best available release. Scores of -10000 or lower on a custom format block matching releases.",
@@ -683,7 +687,7 @@ function PluginScoreRow({ id, draft, patch }: { id: string; draft: QualityProfil
     delete next[id];
     patch({ pluginScores: next });
   };
-  const expandable = ["ordered_list", "choice", "range", "toggle"].includes(editorKind) && !!desc;
+  const configurable = ["ordered_list", "choice", "range", "toggle"].includes(editorKind) && !!desc;
   const num = (v: unknown) => (typeof v === "number" ? v : 0);
   const list = Array.isArray(config.value)
     ? config.value.filter((v): v is string => typeof v === "string")
@@ -696,22 +700,22 @@ function PluginScoreRow({ id, draft, patch }: { id: string; draft: QualityProfil
             {title}
             {desc ? <PluginBadge owner={descriptorOwnerName(desc)} /> : null}
           </p>
-          <p className="truncate text-xs text-fg-muted">
-            {desc
-              ? t("Adds the points the plugin gives each release.")
-              : t("This plugin is off or removed. It adds nothing.")}
-          </p>
+          {!desc && (
+            <p className="truncate text-xs text-fg-muted">
+              {t("This plugin is off or removed. It adds nothing.")}
+            </p>
+          )}
         </div>
-        {expandable ? (
+        {configurable ? (
           <Button
             variant="ghost"
             size="sm"
-            aria-expanded={open}
+            aria-haspopup="dialog"
             aria-label={t("Configure {name}", { name: title })}
-            onClick={() => setOpen(!open)}
+            onClick={() => setOpen(true)}
           >
             {t("Values")}
-            <ChevronDown size={13} />
+            <ChevronRight size={13} />
           </Button>
         ) : null}
         <Button
@@ -723,8 +727,8 @@ function PluginScoreRow({ id, draft, patch }: { id: string; draft: QualityProfil
           <Trash2 size={14} />
         </Button>
       </div>
-      {open && expandable ? (
-        <div className="space-y-3 border-t border-border pt-3">
+      {configurable ? (
+        <Drawer open={open} onClose={() => setOpen(false)} title={title} size="sm">
           {editorKind === "toggle" ? (
             <label className="flex items-center gap-2 text-sm">
               <Switch
@@ -792,7 +796,7 @@ function PluginScoreRow({ id, draft, patch }: { id: string; draft: QualityProfil
               </label>
             </div>
           ) : null}
-        </div>
+        </Drawer>
       ) : null}
     </div>
   );

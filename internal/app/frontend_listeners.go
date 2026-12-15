@@ -15,8 +15,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/go-chi/chi/v5/middleware"
+	"golang.org/x/sync/semaphore"
 
+	"github.com/braedonsaunders/ether/internal/builtinfrontends"
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/faillog"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/sockerr"
@@ -25,18 +30,19 @@ import (
 // frontendListeners owns listeners and announcers for independently mounted
 // protocol instances. A failed bind is retained as status, not a process error.
 type frontendListeners struct {
-	log               *slog.Logger
-	perf              *perfObserver
-	failures401       map[frontend.Protocol]*faillog.Tracker
-	observed          *observedAddresses
-	trustedProxies    func() []netip.Prefix
-	mu                sync.Mutex
-	opMu              sync.Mutex
-	registry          *frontend.Registry
-	running           map[frontend.Protocol]*runningFrontend
-	failures          map[frontend.Protocol]string
-	discovery         *sharedDiscovery
-	discoveryEndpoint func(context.Context, frontend.Protocol, netip.AddrPort) (string, error)
+	log                *slog.Logger
+	perf               *perfObserver
+	catalogueAdmission *semaphore.Weighted
+	failures401        map[frontend.Protocol]*faillog.Tracker
+	observed           *observedAddresses
+	trustedProxies     func() []netip.Prefix
+	mu                 sync.Mutex
+	opMu               sync.Mutex
+	registry           *frontend.Registry
+	running            map[frontend.Protocol]*runningFrontend
+	failures           map[frontend.Protocol]string
+	discovery          *sharedDiscovery
+	discoveryEndpoint  func(context.Context, frontend.Protocol, netip.AddrPort) (string, error)
 }
 type runningFrontend struct {
 	servers         []*http.Server
@@ -81,6 +87,11 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 		_ = m.registry.Unmount(context.Background(), id)
 	}
 	for _, spec := range inst.Listeners() {
+		if strings.HasPrefix(string(id), "plugin:") {
+			if err = builtinfrontends.ValidateAdapterPrefix(spec.PathPrefix); err != nil {
+				break
+			}
+		}
 		if spec.Shared {
 			if inst.Handler() == nil {
 				err = errors.New("frontend returned nil handler")
@@ -88,7 +99,7 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 			}
 			if id != "plex" {
 				prefix := strings.TrimSuffix(spec.PathPrefix, "/")
-				if prefix == "" || !strings.HasPrefix(prefix, "/") || prefix == "/ether" || strings.HasPrefix(prefix, "/ether/") {
+				if prefix == "" || !strings.HasPrefix(prefix, "/") || prefix == builtinfrontends.ConsolePath || strings.HasPrefix(prefix, builtinfrontends.ConsolePath+"/") {
 					err = errors.New("invalid shared listener path")
 					break
 				}
@@ -514,14 +525,106 @@ func (m *frontendListeners) observe(id frontend.Protocol, mountPrefix string, ne
 		return nil
 	}
 	next = m.observeTraffic(id, mountPrefix, next)
-	observed := m.perf.wrap(string(id), catalogueDeadline(string(id), next))
+	observed := m.perf.wrap(string(id), catalogueDeadline(string(id), next, m.catalogueAdmission))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			r = r.WithContext(context.WithValue(r.Context(), frontendQueryContextKey{}, true))
 		}
+		if scoped, progressive := playbackDiscoveryRoute(id, r); scoped {
+			ctx, finish := debrid.DeferVerdictWrites(catalog.WithEpisodeTitleReads(r.Context()))
+			defer finish()
+			r = r.WithContext(ctx)
+			if progressive {
+				// A progressive start can stream for hours after admission.
+				// Hand off its verdicts when the response starts.
+				w = &playbackDiscoveryWriter{ResponseWriter: w, finish: finish}
+			}
+		}
 		observed.ServeHTTP(w, r)
 	})
 }
+
+// playbackDiscoveryRoute selects requests that can prepare a source or check
+// offered versions. Segment reads do neither.
+func playbackDiscoveryRoute(id frontend.Protocol, r *http.Request) (scoped, progressive bool) {
+	path := r.URL.Path
+	switch id {
+	case "jellyfin", "emby":
+		path = strings.TrimPrefix(strings.ToLower(path), "/"+string(id)+"/")
+		item, found := strings.CutPrefix(strings.TrimPrefix(path, "/"), "items/")
+		_, action, _ := strings.Cut(item, "/")
+		return r.Method == http.MethodPost && found && action == "playbackinfo", false
+	case "vela":
+		session, found := strings.CutPrefix(path, "/vela/v0/sessions/")
+		_, action, _ := strings.Cut(session, "/")
+		return r.Method == http.MethodPost && (path == "/vela/v0/playback" || found && action == "commands"), false
+	case "plex":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			return false, false
+		}
+		if item, found := strings.CutPrefix(path, "/library/metadata/"); found && item != "" && !strings.Contains(item, "/") {
+			// A single item in an active play queue can start a foreground
+			// probe even when the request has no media flags.
+			if !strings.Contains(item, ",") {
+				return true, false
+			}
+			q := r.URL.Query()
+			for _, flag := range []string{"checkFiles", "asyncCheckFiles", "checkFileAvailability", "includeChapters", "includeMarkers", "includeStreams"} {
+				if n, err := strconv.Atoi(q.Get(flag)); err == nil && n == 1 {
+					return true, false
+				}
+			}
+			return false, false
+		}
+		kind, rest, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+		switch kind {
+		case "video", "music", "audio", "subtitles":
+			switch rest {
+			case ":/transcode/universal/decision", ":/transcode/universal/start.m3u8", ":/transcode/universal/start.mpd":
+				return true, false
+			case ":/transcode/universal/start", ":/transcode/universal/start.mkv", ":/transcode/universal/start.mp3",
+				":/transcode/universal/start.aac", ":/transcode/universal/start.m4a", ":/transcode/universal/start.flac",
+				":/transcode/universal/start.opus", ":/transcode/universal/start.ogg", ":/transcode/universal/start.wav", ":/transcode/universal/start.mp4":
+				return true, true
+			}
+		}
+	}
+	return false, false
+}
+
+type playbackDiscoveryWriter struct {
+	http.ResponseWriter
+	finish func()
+}
+
+func (w *playbackDiscoveryWriter) responseStarted() {
+	if w.finish != nil {
+		w.finish()
+		w.finish = nil
+	}
+}
+
+func (w *playbackDiscoveryWriter) WriteHeader(code int) {
+	w.ResponseWriter.WriteHeader(code)
+	if code >= 200 {
+		w.responseStarted()
+	}
+}
+
+func (w *playbackDiscoveryWriter) Write(p []byte) (int, error) {
+	w.responseStarted()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *playbackDiscoveryWriter) Flush() { _ = w.FlushError() }
+
+func (w *playbackDiscoveryWriter) FlushError() error {
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	w.responseStarted()
+	return err
+}
+
+func (w *playbackDiscoveryWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (m *frontendListeners) observeTraffic(id frontend.Protocol, mountPrefix string, next http.Handler) http.Handler {
 	var tracker *faillog.Tracker
@@ -547,8 +650,9 @@ func (m *frontendListeners) observeTraffic(id frontend.Protocol, mountPrefix str
 			if status == http.StatusUnauthorized {
 				tracker.Fail(errors.New("unauthorized"))
 			}
-			if (id == "jellyfin" || id == "emby") && status != 0 && status != http.StatusUnauthorized && (status < 200 || status >= 300) {
-				// Path only: query strings carry tokens. Infuse 503s were silent
+			if (id == "jellyfin" || id == "emby") && status >= http.StatusBadRequest && status != http.StatusUnauthorized {
+				// Errors only: 304 revalidations and redirects are normal. Path only:
+				// query strings carry tokens. Infuse 503s were silent
 				// because this wrapper used to count 401s and ignore the rest.
 				m.log.Warn("frontend response", "frontend", id, "method", r.Method, "route", r.URL.Path, "status", status, "reason", recorder.reason())
 			}
@@ -618,7 +722,7 @@ func (w *statusReasonWriter) reason() string {
 		s = s[:i]
 	}
 	if len(s) > 200 {
-		s = s[:200]
+		s = textclip.Bytes(s, 200)
 	}
 	if s == "" {
 		if status := w.Status(); status != 0 {

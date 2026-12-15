@@ -134,11 +134,22 @@ func liveChannelEntries(channels []livetv.Channel, programmes []livetv.Programme
 		ProgrammeImages(*core.User, livetv.Programme) []frontend.Image
 		ProgrammeCard(*core.User, livetv.Programme) frontend.Image
 	})
-	byChannel := make(map[string][]livetv.Programme)
-	for _, p := range programmes {
-		if p.End.After(now) && p.Start.Before(until) {
-			byChannel[p.ChannelID] = append(byChannel[p.ChannelID], p)
+	type nowNext struct{ current, next *livetv.Programme }
+	byChannel := make(map[string]nowNext)
+	for i := range programmes {
+		p := &programmes[i]
+		if !p.End.After(now) || !p.Start.Before(until) {
+			continue
 		}
+		pair := byChannel[p.ChannelID]
+		if p.Start.After(now) {
+			if pair.next == nil || p.Start.Before(pair.next.Start) {
+				pair.next = p
+			}
+		} else if pair.current == nil || p.Start.After(pair.current.Start) {
+			pair.current = p
+		}
+		byChannel[p.ChannelID] = pair
 	}
 	out := make([]frontend.RowEntry, 0, len(channels))
 	for _, c := range channels {
@@ -149,21 +160,19 @@ func liveChannelEntries(channels []livetv.Channel, programmes []livetv.Programme
 		if art != nil {
 			channel.Images = []frontend.Image{art.ChannelImage(viewer, c)}
 		}
-		ps := byChannel[c.ID]
-		sort.SliceStable(ps, func(i, j int) bool { return ps[i].Start.Before(ps[j].Start) })
-		for _, p := range ps {
+		pair := byChannel[c.ID]
+		if p := pair.current; p != nil {
 			item := &frontend.RowProgramme{ID: p.ID, Title: p.Item.Title, Rating: p.Item.Rating, Start: p.Start, End: p.End, Item: p.Item.Key}
-			if !p.Start.After(now) && p.End.After(now) && channel.Current == nil {
-				if art != nil {
-					item.Images = art.ProgrammeImages(viewer, p)
-					if len(item.Images) == 0 && c.Logo == "" && c.GuideID == "" && p.Item.Title != "" {
-						item.Images = []frontend.Image{art.ProgrammeCard(viewer, p)}
-					}
+			if art != nil {
+				item.Images = art.ProgrammeImages(viewer, *p)
+				if len(item.Images) == 0 && c.Logo == "" && c.GuideID == "" && p.Item.Title != "" {
+					item.Images = []frontend.Image{art.ProgrammeCard(viewer, *p)}
 				}
-				channel.Current = item
-			} else if p.Start.After(now) && channel.Next == nil {
-				channel.Next = item
 			}
+			channel.Current = item
+		}
+		if p := pair.next; p != nil {
+			channel.Next = &frontend.RowProgramme{ID: p.ID, Title: p.Item.Title, Rating: p.Item.Rating, Start: p.Start, End: p.End, Item: p.Item.Key}
 		}
 		out = append(out, frontend.RowEntry{Kind: frontend.RowEntryLiveChannel, LiveChannel: channel})
 	}

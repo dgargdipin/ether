@@ -1,0 +1,23 @@
+{
+  "protocol": "jellyfin",
+  "client": "Plezy",
+  "source": {
+    "issue": 1360,
+    "client": "Plezy for macOS",
+    "evidence": "Request reported by the client user"
+  },
+  "profile_status": "request-only",
+  "headers": {
+    "Accept": "application/json"
+  },
+  "flows": {
+    "search": [
+      {
+        "name": "series and episodes",
+        "method": "GET",
+        "path": "/Items?SearchTerm=loudermilk&IncludeItemTypes=Series,Episode&Limit=100&Recursive=true&Fields=RecursiveItemCount,ChildCount,OriginalTitle,SortName,Overview,DateCreated&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=3&EnableTotalRecordCount=false",
+        "expected_status": 200
+      }
+    ]
+  }
+}

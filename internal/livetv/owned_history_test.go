@@ -127,11 +127,11 @@ func TestHistoryStartsDamagedSourceReencoded(t *testing.T) {
 	ss := &session{info: SessionInfo{ID: "h", Channel: Channel{ID: "c", Kind: "iptv"}}, inputSource: src}
 	info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 1280, Height: 720}, {Index: 1, Type: "audio", Codec: "aac", Channels: 2, Default: true}}}
 	copyDec := core.Decision{Kind: core.DecisionRemux, Container: "mpegts", VideoCopy: true, AudioCopy: true}
-	if dec, ev := s.historyDecision(ss, info, copyDec); ev != "" || !dec.VideoCopy || s.learnedHealth("c", src) != nil {
+	if dec, ev := s.historyDecision(ss, info, copyDec, relaySegment); ev != "" || !dec.VideoCopy || s.learnedHealth("c", src) != nil {
 		t.Fatalf("clean source left copy: %q %+v", ev, dec)
 	}
 	s.noteSourceEvidence("c", src, SourceEvidence{Media: time.Minute, DamageEvents: 1})
-	dec, ev := s.historyDecision(ss, info, copyDec)
+	dec, ev := s.historyDecision(ss, info, copyDec, relaySegment)
 	if ev != "damage" || dec.VideoCopy {
 		t.Fatalf("damaged source: evidence %q, video copy %v", ev, dec.VideoCopy)
 	}
@@ -141,11 +141,33 @@ func TestHistoryStartsDamagedSourceReencoded(t *testing.T) {
 	gop := StreamSource{ID: "gop", URL: "http://127.0.0.1:1/gop.ts", Enabled: true}
 	ss.inputSource = gop
 	s.noteSourceEvidence("c", gop, SourceEvidence{Media: time.Minute, KeyframeGap: 10 * time.Second})
-	if _, ev := s.historyDecision(ss, info, copyDec); ev != "keyframe" {
+	if _, ev := s.historyDecision(ss, info, copyDec, relaySegment); ev != "keyframe" {
 		t.Fatalf("long-GOP source: evidence %q", ev)
 	}
 	if l := s.learnedHealth("c", gop); l == nil || !l.LongGOP || l.Damage {
 		t.Fatalf("owner status for the long-GOP source: %+v", l)
+	}
+}
+
+func TestVelaKeepsCopyForHealthyGOPAboveSegmentTarget(t *testing.T) {
+	s := testService(t, Options{Transcoder: &decisionTranscoder{}})
+	src := StreamSource{ID: "src", URL: "http://127.0.0.1:1/live.ts", Enabled: true}
+	ss := &session{
+		info: SessionInfo{Channel: Channel{ID: "c", Kind: "iptv"}},
+		caps: core.ClientCaps{Protocol: "vela"}, inputURL: src.URL, inputSource: src,
+	}
+	info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 3840, Height: 2160}}}
+	decision := core.Decision{Container: "fmp4", VideoCopy: true}
+	s.history.update("c", src, func(h *SourceHistory) {
+		h.TuneFacts = &tuneFacts{Key: tuneFactsKey(ss), Info: info, GOP: 2940 * time.Millisecond, At: s.o.Now()}
+	})
+	got, reason := s.historyDecision(ss, info, decision, relaySegment)
+	if !got.VideoCopy || got.Container != decision.Container || reason != "" {
+		t.Fatalf("healthy 2.94s GOP should stay in fMP4 copy: %+v (%q)", got, reason)
+	}
+	p := s.newRelayProducer(ss, info, ss.caps, got, relaySegment)
+	if p.tl.targetFloor != 11*time.Second {
+		t.Fatalf("opening target = %v, want 11s", p.tl.targetFloor)
 	}
 }
 

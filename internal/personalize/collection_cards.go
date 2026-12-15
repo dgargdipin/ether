@@ -5,11 +5,16 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 type collectionCardSource interface {
 	core.CollectionCardHeaders
 	FindCollectionCardKeys(context.Context, string, int) ([]core.RatingKey, error)
+}
+
+type collectionCardPrefixSource interface {
+	FindCollectionCards(context.Context, *core.User, string, int) ([]core.Collection, error)
 }
 
 // CollectionCardHubs resolves only rows requested by the effective Home layout.
@@ -27,13 +32,24 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 		return nil
 	}
 	type selection struct {
-		rule *rule
-		keys []core.RatingKey
+		rule  *rule
+		keys  []core.RatingKey
+		cards []core.Collection
 	}
 	var rows []selection
 	var keys []core.RatingKey
+	prefixSource, _ := source.(collectionCardPrefixSource)
 	for _, r := range pl.rules {
 		if r.Source != SourceCollectionCards || !r.active(user.ID, hc) {
+			continue
+		}
+		if match := collectionCardPrefix(r.row.Source); match != "" && prefixSource != nil {
+			cards, err := prefixSource.FindCollectionCards(ctx, user, match, core.MaxCollectionCards)
+			if err != nil {
+				e.log.WarnContext(ctx, "collection card row omitted", "row", r.RowID, "stage", "selection")
+				continue
+			}
+			rows = append(rows, selection{rule: r, cards: cards})
 			continue
 		}
 		rowKeys, err := collectionCardKeys(ctx, source, r.row.Source)
@@ -41,13 +57,14 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 			e.log.WarnContext(ctx, "collection card row omitted", "row", r.RowID, "stage", "selection")
 			continue
 		}
-		rows = append(rows, selection{r, rowKeys})
+		rows = append(rows, selection{rule: r, keys: rowKeys})
 		keys = append(keys, rowKeys...)
 	}
-	if len(keys) == 0 {
-		return nil
+	var collections map[core.RatingKey]*core.Collection
+	var err error
+	if len(keys) > 0 {
+		collections, err = source.CollectionCardHeaders(ctx, user, keys)
 	}
-	collections, err := source.CollectionCardHeaders(ctx, user, keys)
 	if limit <= 0 {
 		limit = 12
 	}
@@ -56,7 +73,7 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 	batchFailed := err != nil
 	for _, row := range rows {
 		headers := collections
-		if batchFailed {
+		if batchFailed && len(row.keys) > 0 {
 			var rowErr error
 			headers, rowErr = source.CollectionCardHeaders(ctx, user, row.keys)
 			if rowErr != nil {
@@ -64,19 +81,14 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 				continue
 			}
 		}
-		name := strings.TrimSpace(row.rule.Name)
-		if name == "" {
-			name = e.sourceTitle(SourceCollectionCards)
+		hub := core.Hub{ID: "home." + row.rule.RowID, Title: strings.TrimSpace(row.rule.Name), Type: "collection", Style: "shelf", Promoted: true}
+		if hub.Title == "" {
+			hub.Title = e.sourceTitle(SourceCollectionCards)
+			hub.TitleMessage = rowtext.Label(hub.Title)
 		}
-		hub := core.Hub{ID: "home." + row.rule.RowID, Title: name, Type: "collection", Style: "shelf", Promoted: true}
-		seen := map[core.RatingKey]bool{}
-		for _, key := range row.keys {
-			c := headers[key]
-			if c == nil || c.OwnerUserID != 0 || c.ChildCount == 0 || seen[key] {
-				continue
-			}
-			seen[key] = true
-			hub.Collections = append(hub.Collections, *c)
+		hub.Collections = row.cards
+		if len(row.keys) > 0 {
+			hub.Collections = orderedCollectionCards(row.keys, headers)
 		}
 		if len(hub.Collections) == 0 {
 			continue
@@ -91,7 +103,7 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 }
 
 func collectionCardKeys(ctx context.Context, source collectionCardSource, row core.RowSource) ([]core.RatingKey, error) {
-	if match := strings.TrimSpace(row.Param("match", "")); match != "" {
+	if match := collectionCardPrefix(row); match != "" {
 		return source.FindCollectionCardKeys(ctx, match, core.MaxCollectionCards)
 	}
 	var keys []core.RatingKey
@@ -101,4 +113,22 @@ func collectionCardKeys(ctx context.Context, source collectionCardSource, row co
 		}
 	}
 	return keys, nil
+}
+
+func collectionCardPrefix(row core.RowSource) string {
+	return strings.TrimSpace(row.Param("match", ""))
+}
+
+func orderedCollectionCards(keys []core.RatingKey, headers map[core.RatingKey]*core.Collection) []core.Collection {
+	var cards []core.Collection
+	seen := map[core.RatingKey]bool{}
+	for _, key := range keys {
+		c := headers[key]
+		if c == nil || c.OwnerUserID != 0 || c.ChildCount == 0 || seen[key] {
+			continue
+		}
+		seen[key] = true
+		cards = append(cards, *c)
+	}
+	return cards
 }

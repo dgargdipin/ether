@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// LogQuery selects log records for one confirmed capture.
+// LogQuery selects device-related records and server signals for a capture.
 type LogQuery struct {
 	From            time.Time
 	Until           time.Time
@@ -40,14 +40,14 @@ func Alias(scope, raw string) string {
 	return scope + ":" + hex.EncodeToString(sum[:8])
 }
 
-// LogCorrelated reports whether rec belongs to this capture by an exact
-// correlation field inside the capture window. A shorter id is not a match
-// for a longer one, and free text is not searched.
+// LogCorrelated reports whether to include a record by exact correlation or
+// as a server signal during the recording. Free text is never searched.
 func LogCorrelated(rec LogRecord, q LogQuery) bool {
 	if rec.Time.IsZero() || rec.Time.Before(q.From) || rec.Time.After(q.Until) {
 		return false
 	}
-	if q.IncludeWarnings && !rec.Time.Before(q.WarningFrom) && (strings.EqualFold(rec.Level, "WARN") || strings.EqualFold(rec.Level, "ERROR")) {
+	if q.IncludeWarnings && !rec.Time.Before(q.WarningFrom) &&
+		(serverLogSignal(rec.Message) || strings.EqualFold(rec.Level, "WARN") || strings.EqualFold(rec.Level, "ERROR")) {
 		return true
 	}
 	if exactAttr(rec.Attrs, deviceAttrNames, q.DeviceKey) {
@@ -177,6 +177,9 @@ type exportLog struct {
 	Attempt string    `json:"attempt,omitempty"`
 	Status  string    `json:"status,omitempty"`
 	Kind    string    `json:"kind,omitempty"`
+	Scope   string    `json:"scope,omitempty"`
+	Phase   string    `json:"phase,omitempty"`
+	Outcome string    `json:"outcome,omitempty"`
 	// Method, Route and Dur describe a request line: which endpoint the
 	// device asked for and how long it took, with identifying segments masked.
 	// Msg is the log line's message, a fixed string in Ether's code. Err
@@ -227,24 +230,23 @@ func projectLogs(records []LogRecord, q LogQuery, flags [3]bool, uses []secretUs
 			truncated = true
 			break
 		}
-		// Uncorrelated warnings have no device identity. Retain only a known
-		// performance or playback phrase and safe numeric fields, never their free text.
+		// Server-wide signals keep only their fixed message and safe measurements,
+		// including when a record also happens to have a matching correlation key.
 		onlyCorrelated := q
 		onlyCorrelated.IncludeWarnings = false
-		if !LogCorrelated(rec, onlyCorrelated) {
-			row := exportLog{At: rec.Time.UTC(), Level: boundToken(rec.Level), Msg: playbackWarningPhrase(rec.Message)}
-			if rec.Message == "request over performance budget" {
-				row.Msg = "request over performance budget"
-				row.Route = redactNetworkText(requestRoute(attrFold(rec.Attrs, "route")))
-				row.Method = boundToken(attrFold(rec.Attrs, "method"))
-				row.Dur = boundToken(attrFold(rec.Attrs, "duration"))
-			}
+		if serverLogSignal(rec.Message) || !LogCorrelated(rec, onlyCorrelated) {
+			row := projectServerLog(rec)
 			line, err := marshalChecked(row, uses)
-			if err == nil && b.Len()+len(line)+1 <= maxLogBytes {
-				b.Write(line)
-				b.WriteByte('\n')
-				n++
+			if err != nil {
+				continue
 			}
+			if b.Len()+len(line)+1 > maxLogBytes {
+				truncated = true
+				break
+			}
+			b.Write(line)
+			b.WriteByte('\n')
+			n++
 			continue
 		}
 		row := exportLog{At: rec.Time.UTC(), Level: boundToken(rec.Level)}
@@ -325,12 +327,55 @@ func projectLogs(records []LogRecord, q LogQuery, flags [3]bool, uses []secretUs
 	return []byte(b.String()), ident, truncated, gaps
 }
 
+func serverLogSignal(message string) bool {
+	switch message {
+	case "sqlite writer waited", "store: slow query", "store: slow tx begin", "stream release validation":
+		return true
+	}
+	return false
+}
+
+func projectServerLog(rec LogRecord) exportLog {
+	row := exportLog{At: rec.Time.UTC(), Level: boundToken(rec.Level), Scope: "server", Msg: playbackWarningPhrase(rec.Message)}
+	durationKey := "duration"
+	switch rec.Message {
+	case "request over performance budget":
+		row.Msg = rec.Message
+		row.Route = redactNetworkText(requestRoute(attrFold(rec.Attrs, "route")))
+		row.Method = boundToken(attrFold(rec.Attrs, "method"))
+	case "sqlite writer waited":
+		durationKey = "wait"
+		fallthrough
+	case "store: slow query", "store: slow tx begin":
+		row.Msg = rec.Message
+	case "stream release validation":
+		row.Msg = rec.Message
+		switch phase := attrFold(rec.Attrs, "phase"); phase {
+		case "verdict", "archive identification", "archive scan", "PAR2 and initial volume heads",
+			"article checks: volume heads", "article checks: volume tails":
+			row.Phase = phase
+		}
+		switch outcome := attrFold(rec.Attrs, "outcome"); outcome {
+		case "ok", "canceled", "timeout", "failed":
+			row.Outcome = outcome
+		}
+	default:
+		return row
+	}
+	if d, err := time.ParseDuration(attrFold(rec.Attrs, durationKey)); err == nil && d >= 0 {
+		row.Dur = d.String()
+	}
+	return row
+}
+
 // playbackWarningPhrase deliberately accepts only exact, code-owned messages.
 // Uncorrelated warnings may belong to another viewer: never export their
 // attributes, stderr, paths, or dynamically constructed error text.
 func playbackWarningPhrase(message string) string {
 	switch message {
-	case "ffmpeg failed",
+	case "playback decision failed",
+		"playback decision failed before admission",
+		"ffmpeg failed",
 		"unreadable DASH init segment",
 		"assemble DASH segment",
 		"DASH run output unusable",

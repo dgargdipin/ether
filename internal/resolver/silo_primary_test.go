@@ -56,7 +56,7 @@ func TestSiloPrimaryIndexerPlayback(t *testing.T) {
 		{name: "ready", height: "1080p", language: "en", owner: true, wantPrimary: true},
 		{name: "logical auto", height: "1080p", language: "en", selector: core.KindAutoVersionID, owner: true, wantPrimary: true},
 		{name: "too low", height: "720p", language: "en", owner: true, wantPrimary: true, wantFleet: true},
-		{name: "original audio unknown", height: "1080p", owner: true, wantPrimary: true, wantFleet: true},
+		{name: "original audio unknown", height: "1080p", owner: true, wantPrimary: true},
 		{name: "health failure", height: "1080p", language: "en", owner: true, unhealthy: true, wantPrimary: true, wantFleet: true},
 		{name: "expired budget", height: "1080p", language: "en", owner: true, timeout: true, wantPrimary: true, wantFleet: true},
 		{name: "explicit version", height: "1080p", language: "en", selector: "fleet", owner: true, wantFleet: true},

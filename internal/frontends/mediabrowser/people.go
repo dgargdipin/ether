@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -344,36 +343,19 @@ func (i *instance) peopleQuery(r *http.Request, v *frontend.Viewer, term string,
 	return q
 }
 
-func (i *instance) personSearchHints(r *http.Request, v *frontend.Viewer, term string, offset, limit int) ([]any, int, error) {
-	reader, ok := i.host.Experience.(frontend.PeopleReader)
-	if !ok {
-		return nil, 0, nil
-	}
-	term = strings.TrimSpace(term)
-	if term == "" || len([]rune(term)) > 200 {
-		return []any{}, 0, nil
-	}
-	offset = max(offset, 0)
-	if limit <= 0 {
-		limit = 50
-	}
-	people, err := reader.People(r.Context(), v, device(r), i.peopleQuery(r, v, term, min(offset+limit, 100)))
-	if err != nil {
-		return nil, 0, err
-	}
-	page := paging.Slice(people, offset, limit)
-	grants, _ := i.issuePersonGrants(r, page)
-	hints := make([]any, 0, len(page))
-	for n, person := range page {
-		// Jellyfin's Kotlin SDK decodes SearchHint.Id / ItemId as UUID.
-		if i.protocol == "jellyfin" && !guidLike(person.ID) {
+func (i *instance) renderSearchPeople(r *http.Request, people []frontend.PersonDetail, hints bool) []any {
+	grants, imgs := i.issuePersonGrants(r, people)
+	items := make([]any, 0, len(people))
+	for n, person := range people {
+		if !hints {
+			items = append(items, i.personItemDTO(person, grants[n], imgs[n], false))
 			continue
 		}
 		hint := map[string]any{"Id": person.ID, "ItemId": person.ID, "Name": person.Name, "Type": "Person", "IsFolder": false}
 		if grants[n] != "" {
 			hint["PrimaryImageTag"] = grants[n]
 		}
-		hints = append(hints, hint)
+		items = append(items, hint)
 	}
-	return hints, len(people), nil
+	return items
 }

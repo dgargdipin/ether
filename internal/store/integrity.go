@@ -100,6 +100,10 @@ func IsCorrupt(err error) bool {
 	if err == nil {
 		return false
 	}
+	var corruption *CorruptionError
+	if errors.As(err, &corruption) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "malformed") || strings.Contains(msg, "not a database") ||
 		strings.Contains(msg, "sqlite_corrupt") || strings.Contains(msg, "sqlite_notadb") ||
@@ -128,7 +132,11 @@ func integrityReader(ctx context.Context, db *sql.DB) (*sql.DB, func(), error) {
 
 // integrityReaderDSN is the read-only SQLite URI of a database file.
 func integrityReaderDSN(path string) string {
-	q := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "busy_timeout(3000)"}}
+	return sqliteReadDSN(path, "3000")
+}
+
+func sqliteReadDSN(path, busyMillis string) string {
+	q := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "busy_timeout(" + busyMillis + ")"}}
 	return sqliteFileURI(path) + "?" + q.Encode()
 }
 
@@ -141,5 +149,6 @@ func sqliteFileURI(path string) string {
 	if len(path) >= 2 && path[1] == ':' && 'a' <= path[0]|0x20 && path[0]|0x20 <= 'z' {
 		path = "/" + strings.ReplaceAll(path, `\`, "/")
 	}
-	return (&url.URL{Scheme: "file", Path: path}).String()
+	// A relative file URI must not acquire an authority from URL.String.
+	return (&url.URL{Scheme: "file", Path: path, OmitHost: !strings.HasPrefix(path, "/")}).String()
 }

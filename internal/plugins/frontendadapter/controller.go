@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -179,6 +180,13 @@ func (c *Controller) unregister(ctx context.Context, id frontend.Protocol) error
 	delete(c.live, id)
 	c.mu.Unlock()
 	return nil
+}
+
+// MountPath returns the path prefix of a registered adapter.
+func (c *Controller) MountPath(id frontend.Protocol) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.TrimSuffix(c.live[id].Meta.PathPrefix, "/")
 }
 
 // Live reports the currently registered adapter protocols, sorted.

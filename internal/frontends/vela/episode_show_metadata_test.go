@@ -60,6 +60,8 @@ func TestVelaEpisodeHomeAndRowPayloadsCarryShowNameAndShowID(t *testing.T) {
 	showB := core.Title{Key: core.ShowKey(202), Type: core.TypeShow, Title: "Andor"}
 	showC := core.Title{Key: core.ShowKey(303), Type: core.TypeShow, Title: "Slow Horses"}
 	showD := core.Title{Key: core.ShowKey(404), Type: core.TypeShow, Title: "Silo"}
+	seasonA := core.Title{Key: core.SeasonKey(101, 1), Type: core.TypeSeason, ParentKey: showA.Key}
+	seasonC := core.Title{Key: core.SeasonKey(303, 2), Type: core.TypeSeason, ParentKey: showC.Key}
 
 	// Episode 1 (Continue Watching): already carries ShowKey and ShowTitle.
 	epContinue := core.Title{
@@ -86,13 +88,14 @@ func TestVelaEpisodeHomeAndRowPayloadsCarryShowNameAndShowID(t *testing.T) {
 	}
 	// Episode 3 (non-continue/nextUp row purpose): ShowKey set, ShowTitle empty.
 	epRecent := core.Title{
-		Key:     core.EpisodeKey(303, 2, 1),
-		Type:    core.TypeEpisode,
-		Title:   "Last Stop",
-		ShowKey: showC.Key,
-		Season:  2,
-		Episode: 1,
-		Runtime: 46 * time.Minute,
+		Key:       core.EpisodeKey(303, 1, 1),
+		ParentKey: seasonC.Key,
+		Type:      core.TypeEpisode,
+		Title:     "Last Stop",
+		ShowKey:   showC.Key,
+		Season:    2,
+		Episode:   1,
+		Runtime:   46 * time.Minute,
 	}
 	// Episode 4 (recommendation row): ShowTitle empty, but showD is already a
 	// card on the same Home page so it should reuse showD without querying it.
@@ -186,8 +189,8 @@ func TestVelaEpisodeHomeAndRowPayloadsCarryShowNameAndShowID(t *testing.T) {
 		ctx:     context.Background(),
 		seal:    seal,
 		replays: make(map[string]*replay),
-		rowMeta: map[string]frontend.RowView{},
-		mux:     http.NewServeMux(),
+
+		mux: http.NewServeMux(),
 		host: frontend.Host{
 			Identity: frontendtest.Identity{
 				ResolveDeviceFunc: func(_ context.Context, token string, _ core.Device) (*core.Viewer, time.Time, error) {
@@ -265,6 +268,19 @@ func TestVelaEpisodeHomeAndRowPayloadsCarryShowNameAndShowID(t *testing.T) {
 	assertEpisode("bootstrap recentlyAdded", byRowID["home.recent"][0], showC.Key, "Slow Horses", 2, 1)
 	assertEpisode("bootstrap recommendation", byRowID["home.picks"][1], showD.Key, "Silo", 1, 2)
 	assertEpisode("bootstrap sibling", byRowID["home.recent"][1], showA.Key, "Severance", 1, 4)
+	seasonAWire, seasonCWire := titleWire(seasonA), titleWire(seasonC)
+	if got := byRowID["home.continue"][0]["seasonId"]; got != seasonAWire["id"] {
+		t.Fatalf("continue watching seasonId = %v, want season ID %v", got, seasonAWire["id"])
+	}
+	if got := byRowID["home.recent"][0]["seasonId"]; got != seasonCWire["id"] {
+		t.Fatalf("explicit parent seasonId = %v, want season ID %v", got, seasonCWire["id"])
+	}
+	if got, ok := byRowID["home.nextup"][0]["seasonId"]; ok {
+		t.Fatalf("allocated episode without a season parent emitted seasonId = %v", got)
+	}
+	if got, ok := seasonCWire["seasonId"]; ok {
+		t.Fatalf("season title emitted seasonId = %v", got)
+	}
 	trackWire := byRowID["home.recent"][2]
 	for _, forbidden := range []string{"showId", "showName", "seasonNumber", "episodeNumber"} {
 		if _, has := trackWire[forbidden]; has {

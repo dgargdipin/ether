@@ -32,6 +32,7 @@ export function StyleScreensEditor({
         allowError
       />
       <SettingsRow
+        setting="livetv-style-show-station-id"
         title={t("Show station ID")}
         control={
           <Switch

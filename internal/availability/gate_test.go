@@ -168,7 +168,8 @@ func TestStickyGateInvariants(t *testing.T) {
 	})
 	assertBoth("successful playback opened prePlay", prePlay, true)
 
-	// 4. Post-date unverified match opens immediately without spending a health check.
+	// 4. Post-date unverified match also stays hidden until verified.
+	x.now = x.now.Add(80 * time.Minute) // The next paced health-check slot is open.
 	checksBefore := x.v.calls
 	if err := x.s.remember(ctx, x.f.sources[0], postDate, core.Release{
 		ID: "rel-post-date", Name: "Delta.Echo.2026.1080p.WEB-DL", Indexer: "Fake", Size: 6 << 30,
@@ -176,9 +177,17 @@ func TestStickyGateInvariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	if x.v.calls != checksBefore {
-		t.Fatal("post-date unverified match spent a health check")
+		t.Fatal("remember spent a health check synchronously")
 	}
-	assertBoth("post-date unverified match opened postDate", postDate, true)
+	assertBoth("post-date unverified match stays hidden", postDate, false)
+	x.v.failure = nil
+	if err := x.s.Cycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if x.v.calls != checksBefore+1 {
+		t.Fatalf("expected 1 health check for postDate, got %d", x.v.calls-checksBefore)
+	}
+	assertBoth("verified post-date match opened postDate", postDate, true)
 	assertBoth("noEv still hidden", noEv, false)
 
 	// 5. Invalidate retracts the release's evidence for playback/search,
@@ -207,15 +216,242 @@ func TestStickyGateInvariants(t *testing.T) {
 		assertBoth("noEv still hidden after "+step.String(), noEv, false)
 	}
 
-	// 7. Only a policy/profile change starts a fresh gate row; restoring the
-	//    previous profile sees its still-open sticky gate row.
+	// 7. A policy/profile change carries the admission pending local review.
 	prevDefault := x.c.Quality.Default
 	x.c.Quality.Default = "strict-new-profile"
 	r.UpdateConfig(x.c)
-	assertBoth("new profile starts fresh gate for invalidated prePlay", prePlay, false)
+	assertBoth("new profile carries the existing admission pending review", prePlay, true)
 	x.c.Quality.Default = prevDefault
 	r.UpdateConfig(x.c)
 	assertBoth("restored profile preserves original sticky gate", prePlay, true)
+}
+
+func TestPlayableGateRequiresVerifiedEvidenceAcrossMoviesAndEpisodes(t *testing.T) {
+	// Shipped ModePlayable defaults: Monitor=true, Verify=false, TorBox debrid,
+	// Jackett private tracker + AIOStreams Stremio add-on (no Usenet initially).
+	x := setup(t)
+	ctx := context.Background()
+	x.c.Availability = config.DefaultAvailability()
+	x.c.Availability.CatchUp = false
+	x.c.Usenet.Providers = nil
+	x.c.Debrid.Providers = []config.DebridProvider{{Name: "torbox", Enabled: true, APIKey: "tb-key"}}
+
+	r := resolver.New(nil, nil, nil, x.c, resolver.Options{})
+	defer r.Close()
+	x.s.d.Validator = suitabilityValidator{x.v, r}
+
+	c, err := catalog.New(x.s.db, nil, config.Catalog{}, nil, catalog.WithNow(func() time.Time { return x.now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.s.d.Catalog = c
+
+	jackett := core.ReleaseFeed{ID: "jackett", Name: "Jackett", Generation: "g1", Protocol: core.ProtocolTorrent, Supported: true}
+	aiostreams := core.ReleaseFeed{ID: "aio", Name: "AIOStreams", Generation: "g1", Protocol: "", Supported: false}
+	feed := &movingFeed{sources: []core.ReleaseFeed{jackett, aiostreams}}
+	x.s.d.Feeds = feed
+
+	cachedHashes := map[string]bool{}
+	var cacheCheckCalls int
+	x.s.d.CacheCheck = func(cctx context.Context, hashes []string) (map[string]bool, bool) {
+		if cctx.Err() != nil {
+			return nil, false
+		}
+		cacheCheckCalls++
+		out := map[string]bool{}
+		for _, h := range hashes {
+			if cachedHashes[strings.ToLower(h)] {
+				out[strings.ToLower(h)] = true
+			}
+		}
+		return out, true
+	}
+
+	upsertEpisode := func(showID int64, showName string) core.Title {
+		t.Helper()
+		show := core.Title{
+			Key: core.ShowKey(showID), Type: core.TypeShow, IDs: core.IDs{TMDB: showID},
+			Title: showName, Year: 2026, Language: "en", Released: x.now.Add(-120 * 24 * time.Hour),
+		}
+		ep := core.Title{
+			Key: core.EpisodeKey(showID, 2, 5), ShowKey: show.Key, ShowIDs: show.IDs,
+			Type: core.TypeEpisode, Title: "Episode 5", ShowTitle: showName,
+			Season: 2, Episode: 5, Year: 2026, Language: "en", Released: x.now.Add(-2 * time.Hour),
+		}
+		if err := c.UpsertTitle(ctx, show, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.UpsertTitle(ctx, ep, true); err != nil {
+			t.Fatal(err)
+		}
+		return ep
+	}
+	upsertPostDateMovie := func(id int64, name string) core.Title {
+		t.Helper()
+		home := x.now.Add(-6 * time.Hour)
+		m := core.Title{
+			Key: core.MovieKey(id), Type: core.TypeMovie, IDs: core.IDs{TMDB: id},
+			Title: name, Year: 2026, Language: "en",
+			Released: x.now.Add(-20 * 24 * time.Hour), HomeReleaseChecked: true, HomeReleased: home,
+			Popularity: 90,
+		}
+		if err := c.UpsertTitle(ctx, m, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := x.s.db.ExecContext(ctx, `INSERT INTO catalog_home_release(key,checked,earliest_ts) VALUES(?,1,?)`, int64(m.Key), home.Unix()); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	assertGate := func(label string, item core.Title, want bool, wantCode string) {
+		t.Helper()
+		x.s.clearVisibility()
+		pf, err := x.s.PagingFilter(ctx, core.Filter{Type: item.Type})
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, err := c.Browse(ctx, core.BrowseQuery{Filter: pf, Limit: 50})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sqlVis := false
+		for _, got := range page.Items {
+			if got.Key == item.Key {
+				sqlVis = true
+			}
+		}
+		if sqlVis != want {
+			t.Fatalf("%s (%s): SQL Browse visible=%v want=%v", label, item.Title, sqlVis, want)
+		}
+		memVis := len(x.s.FilterDiscoveryCurrent(ctx, []core.Title{item})) == 1
+		if memVis != want {
+			t.Fatalf("%s (%s): FilterDiscovery visible=%v want=%v", label, item.Title, memVis, want)
+		}
+		if wantCode != "" {
+			ex, err := x.s.Explain(ctx, item.Key)
+			if err != nil || ex.Code != wantCode {
+				t.Fatalf("%s (%s): Explain=%+v err=%v, want code %q", label, item.Title, ex, err, wantCode)
+			}
+		}
+	}
+
+	epTor := upsertEpisode(701, "NCIS Origins")
+	movTor := upsertPostDateMovie(801, "Crimson Tideway")
+	epAddon := upsertEpisode(702, "Real Housewives")
+	movAddon := upsertPostDateMovie(802, "Velvet Horizon")
+
+	// 1. Uncached torrents (even with addon [TB+] DebridCached hint), unhashed
+	//    private-tracker torrents, and unresolved StreamOnDemand addon HTTP streams
+	//    across feed sync and foreground RecordSearch MUST NOT open the gate.
+	feed.items = []core.Release{
+		{ID: "jk-ep-uncached", Name: "NCIS.Origins.S02E05.1080p.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, InfoHash: "AAAA1111AAAA1111AAAA1111AAAA1111AAAA1111", PubDate: x.now},
+		{ID: "jk-ep-private", Name: "NCIS.Origins.S02E05.720p.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, NZBURL: "https://jackett.local/dl/1.torrent", PubDate: x.now},
+		{ID: "jk-mov-uncached", Name: "Crimson.Tideway.2026.1080p.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, InfoHash: "BBBB2222BBBB2222BBBB2222BBBB2222BBBB2222", PubDate: x.now},
+		{ID: "jk-mov-private", Name: "Crimson.Tideway.2026.720p.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, NZBURL: "https://jackett.local/dl/2.torrent", PubDate: x.now},
+	}
+	probeResults := map[string][]core.Release{
+		"NCIS Origins": {
+			{ID: "aio-ep-http", Name: "NCIS.Origins.S02E05.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolHTTP, StreamOnDemand: true, StreamURL: "https://aiostreams.local/resolve/ep"},
+			{ID: "aio-ep-hint", Name: "NCIS.Origins.S02E05.1080p.AMZN.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolTorrent, InfoHash: "CCCC3333CCCC3333CCCC3333CCCC3333CCCC3333", DebridCached: []string{"torbox"}},
+			{ID: "jk-ep-priv2", Name: "NCIS.Origins.S02E05.1080p.HULU.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, NZBURL: "https://jackett.local/dl/3.torrent"},
+		},
+		"Crimson Tideway": {
+			{ID: "aio-mov-http", Name: "Crimson.Tideway.2026.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolHTTP, StreamOnDemand: true, StreamURL: "https://aiostreams.local/resolve/mov"},
+			{ID: "aio-mov-hint", Name: "Crimson.Tideway.2026.1080p.AMZN.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolTorrent, InfoHash: "DDDD4444DDDD4444DDDD4444DDDD4444DDDD4444", DebridCached: []string{"torbox"}},
+		},
+		"Real Housewives": {
+			{ID: "rh-http", Name: "Real.Housewives.S02E05.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolHTTP, StreamOnDemand: true, StreamURL: "https://aiostreams.local/resolve/rh"},
+		},
+		"Velvet Horizon": {
+			{ID: "vh-http", Name: "Velvet.Horizon.2026.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolHTTP, StreamOnDemand: true, StreamURL: "https://aiostreams.local/resolve/vh"},
+		},
+	}
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
+		t.Fatal("release verification searched for a title")
+		return nil, nil
+	}
+
+	if err := x.s.Cycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cacheCheckCalls == 0 {
+		t.Fatal("ModePlayable with Verify=false did not check TorBox cache")
+	}
+	// Foreground RecordSearch with uncached / private-tracker / on-demand streams also stays gated.
+	x.s.RecordSearch(ctx, &epTor, probeResults["NCIS Origins"])
+	x.s.RecordSearch(ctx, &movTor, probeResults["Crimson Tideway"])
+
+	for _, item := range []core.Title{epTor, movTor, epAddon, movAddon} {
+		assertGate("unplayable releases stay gated", item, false, "waiting")
+	}
+
+	// 2. When a TorBox-cached torrent appears (even behind an unresolved StreamOnDemand
+	//    HTTP stream and an uncached torrent), the gate opens on the FIRST check for both episode and movie.
+	epCachedHash := "EEEE5555EEEE5555EEEE5555EEEE5555EEEE5555"
+	movCachedHash := "FFFF6666FFFF6666FFFF6666FFFF6666FFFF6666"
+	cachedHashes[strings.ToLower(epCachedHash)] = true
+	cachedHashes[strings.ToLower(movCachedHash)] = true
+
+	epFresh := upsertEpisode(703, "Prompt Episode")
+	movFresh := upsertPostDateMovie(803, "Prompt Movie")
+	probeResults["Prompt Episode"] = []core.Release{
+		{ID: "pe-http", Name: "Prompt.Episode.S02E05.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolHTTP, StreamOnDemand: true, StreamURL: "https://aiostreams.local/resolve/pe"},
+		{ID: "pe-uncached", Name: "Prompt.Episode.S02E05.1080p.HULU.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, InfoHash: "1234000012340000123400001234000012340000"},
+		{ID: "pe-cached", Name: "Prompt.Episode.S02E05.1080p.AMZN.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolTorrent, InfoHash: epCachedHash},
+	}
+	probeResults["Prompt Movie"] = []core.Release{
+		{ID: "pm-http", Name: "Prompt.Movie.2026.1080p.WEB-DL", Indexer: "AIOStreams", Protocol: core.ProtocolHTTP, StreamOnDemand: true, StreamURL: "https://aiostreams.local/resolve/pm"},
+		{ID: "pm-cached", Name: "Prompt.Movie.2026.1080p.AMZN.WEB-DL", Indexer: "Jackett", Protocol: core.ProtocolTorrent, InfoHash: movCachedHash},
+	}
+	x.s.RecordSearch(ctx, &epFresh, probeResults["Prompt Episode"])
+	x.s.RecordSearch(ctx, &movFresh, probeResults["Prompt Movie"])
+	if err := x.s.Cycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertGate("TorBox cached episode opens on first check", epFresh, true, "playable")
+	assertGate("TorBox cached movie opens on first check", movFresh, true, "playable")
+
+	// 3. Resolving/playing an on-demand add-on HTTP stream (Observe) opens the gate and stays sticky.
+	x.s.Observe(ctx, &epAddon, probeResults["Real Housewives"][0])
+	x.s.Observe(ctx, &movAddon, probeResults["Velvet Horizon"][0])
+	assertGate("resolved addon HTTP opened episode", epAddon, true, "playable")
+	assertGate("resolved addon HTTP opened movie", movAddon, true, "playable")
+	x.s.Invalidate(ctx, "rh-http")
+	x.s.Invalidate(ctx, "vh-http")
+	assertGate("resolved addon episode stays open after Invalidate", epAddon, true, "playable")
+	assertGate("resolved addon movie stays open after Invalidate", movAddon, true, "playable")
+
+	// 4. Health-verified Usenet release opens the gate (while failing Usenet health does not).
+	x.c.Usenet.Providers = []config.UsenetProvider{{Enabled: true, Host: "news.local"}}
+	r.UpdateConfig(x.c)
+	usenetFeed := core.ReleaseFeed{ID: "nzb", Name: "NZB", Generation: "g1", Protocol: core.ProtocolUsenet, Supported: true}
+	feed.sources = append(feed.sources, usenetFeed)
+	epUsenet := upsertEpisode(704, "Usenet Chronicle")
+	probeResults["Usenet Chronicle"] = []core.Release{
+		{ID: "uc-nzb", Name: "Usenet.Chronicle.S02E05.1080p.WEB-DL", Indexer: "NZB", Protocol: core.ProtocolUsenet, NZBURL: "https://nzb.local/get/1"},
+	}
+	x.s.RecordSearch(ctx, &epUsenet, probeResults[epUsenet.ShowTitle])
+	x.v.failure = core.ErrArticleMissing
+	if err := x.s.Cycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertGate("unhealthy Usenet release stays gated", epUsenet, false, "waiting")
+
+	x.v.failure = nil
+	x.now = x.now.Add(80 * time.Minute)
+	feed.items = append([]core.Release{
+		{ID: "uc-nzb-good", Name: "Usenet.Chronicle.S02E05.1080p.AMZN.WEB-DL", Indexer: "NZB", Protocol: core.ProtocolUsenet, NZBURL: "https://nzb.local/get/2", PubDate: x.now},
+	}, feed.items...)
+	if err := x.s.Cycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertGate("health-verified Usenet release opens episode", epUsenet, true, "playable")
+
+	x.now = x.now.Add(72 * time.Hour)
+	assertGate("an unverified episode remains gated after its first day", epTor, false, "")
+	x.s.Observe(ctx, &epTor, probeResults["NCIS Origins"][0])
+	assertGate("late playable evidence opens the episode immediately", epTor, true, "playable")
 }
 
 func TestEpisodeAirTime2000OpensWithin30mAfter2200Upload(t *testing.T) {
@@ -462,9 +698,9 @@ SELECT ?,?+i,?,'f',? FROM seq`,
 WITH RECURSIVE seq(i) AS (
   SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?
 )
-INSERT INTO availability_title_checks(rating_key,kind,checked_at,next_check,anchor_ts,window_end_ts,priority,state)
-SELECT ?+i,'movie',?,CASE WHEN i<=? THEN 0 ELSE ? END,?+(i%86400),?,CAST(i AS REAL),CASE WHEN i<=? THEN 'found' ELSE 'none' END FROM seq`,
-		totalN, movieKeyBase, nowTS, evidencedN, nextRetryFuture, relBase, windowEnd, evidencedN); err != nil {
+INSERT INTO availability_title_checks(rating_key,kind,checked_at,next_check,anchor_ts,window_end_ts,priority,state,gate_policy)
+SELECT ?+i,'movie',?,CASE WHEN i<=? THEN 0 ELSE ? END,?+(i%86400),?,CAST(i AS REAL),CASE WHEN i<=? THEN 'found' ELSE 'none' END,? FROM seq`,
+		totalN, movieKeyBase, nowTS, evidencedN, nextRetryFuture, relBase, windowEnd, evidencedN, gp); err != nil {
 		tx.Rollback()
 		t.Fatal(err)
 	}
@@ -535,13 +771,13 @@ SELECT ?+i,'movie',?,CASE WHEN i<=? THEN 0 ELSE ? END,?+(i%86400),?,CAST(i AS RE
 	if !strings.Contains(browsePlan, "SEARCH") || !strings.Contains(browsePlan, "USING INDEX catalog_titles_") {
 		t.Fatalf("browse query did not use catalog_titles_type_browse_pop index:\n%s", browsePlan)
 	}
-	if !strings.Contains(browsePlan, "availability_gate") || !strings.Contains(browsePlan, "USING COVERING INDEX sqlite_autoindex_availability_gate_1") {
-		t.Fatalf("browse query did not use availability_gate covering PK index:\n%s", browsePlan)
+	if !strings.Contains(browsePlan, "availability_gate_open_title") || !strings.Contains(browsePlan, "sqlite_autoindex_availability_gate_1") {
+		t.Fatalf("browse query did not use indexes for historical admissions and current closures:\n%s", browsePlan)
 	}
 
 	// Also verify due-retry query plan uses availability_title_checks_due partial index.
 	dueSQL := `SELECT rating_key,kind,anchor_ts,window_end_ts,priority FROM availability_title_checks WHERE next_check>0 AND next_check<=? ORDER BY priority DESC,next_check ASC LIMIT ?`
-	duePlan := queryPlanText(t, x, dueSQL, x.now.Unix(), probeBatch)
+	duePlan := queryPlanText(t, x, dueSQL, x.now.Unix(), 10)
 	t.Logf("Due-retry EXPLAIN QUERY PLAN:\n%s", duePlan)
 	if !strings.Contains(duePlan, "SEARCH") || !strings.Contains(duePlan, "availability_title_checks_due") {
 		t.Fatalf("due-retry query did not use availability_title_checks_due index:\n%s", duePlan)

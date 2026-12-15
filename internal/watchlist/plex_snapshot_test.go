@@ -65,8 +65,15 @@ func TestPlexSyncFollowsShortPagesWhenTotalIsKnown(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		// Both key orders occur: the scalar must never decode into Guid.
-		item := `{"guid":"plex://movie/example","type":"movie","Guid":[{"id":"tmdb://1"}]}`
+		if r.Header.Get("X-Plex-Token") != "fixture" {
+			t.Error("request did not use the viewer's account token")
+		}
+		const guid = "5d7768265af944001f1f6976"
+		if r.URL.Path == "/library/metadata/"+guid {
+			fmt.Fprintf(w, `{"MediaContainer":{"size":1,"Metadata":[{"guid":"plex://movie/%s","type":"movie","Guid":[{"id":"tmdb://1"}]}]}}`, guid)
+			return
+		}
+		item := `{"key":"/library/metadata/` + guid + `","type":"movie"}`
 		if r.URL.Query().Get("X-Plex-Container-Start") == "1" {
 			item = `{"Guid":[{"id":"tmdb://9"}],"type":"show","guid":"plex://show/example"}`
 		}
@@ -82,7 +89,11 @@ func TestPlexSyncFollowsShortPagesWhenTotalIsKnown(t *testing.T) {
 		t.Fatal(err)
 	}
 	items, err := s.Items(ctx, &core.User{ID: 1})
-	if err != nil || len(items) != 2 || calls != 2 {
+	if err != nil || len(items) != 2 || calls != 3 {
 		t.Fatalf("short page truncated watchlist: items=%d calls=%d err=%v", len(items), calls, err)
+	}
+	hubs, err := s.Hubs(ctx, &core.User{ID: 1}, 12, "en")
+	if err != nil || len(hubs) != 1 || len(hubs[0].Items) != 2 {
+		t.Fatalf("synced titles did not populate the Watchlist hub: %+v, %v", hubs, err)
 	}
 }

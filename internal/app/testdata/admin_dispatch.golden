@@ -14,6 +14,30 @@ GET /arr-integrations/test
 DELETE /arr-integrations/missing
   400 Content-Type="application/json" Cache-Control="no-store"
   body "{\"error\":\"This connection no longer exists\"}\n"
+GET /local-folders
+  404 Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
+  body "404 page not found\n"
+GET /local-folders/
+  404 Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
+  body "404 page not found\n"
+GET /local-folders/roots
+  200 Content-Type="application/json" Cache-Control="no-store"
+  body "{\"roots\":[]}\n"
+HEAD /local-folders/roots
+  200 Content-Type="application/json" Cache-Control="no-store"
+  body "{\"roots\":[]}\n"
+POST /local-folders/roots
+  400 Content-Type="application/json" Cache-Control="no-store"
+  body "{\"error\":\"Invalid request body\"}\n"
+PATCH /local-folders/roots
+  405 Allow="GET, HEAD, POST" Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
+  body "Method Not Allowed\n"
+POST /local-folders/roots/nope/edit
+  404 Content-Type="application/json" Cache-Control="no-store"
+  body "{\"error\":\"Not found\"}\n"
+GET /local-folders/nope
+  404 Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
+  body "404 page not found\n"
 GET /pages/collection
   404 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
   body "{\"error\":{\"code\":\"not_found\",\"message\":\"no such page\"}}\n"
@@ -252,8 +276,8 @@ POST /subtitle-sync/
   404 Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
   body "Not found\n"
 POST /subtitle-sync/nope
-  200 Content-Type="application/json" Cache-Control="no-store"
-  body "{\"externalUrl\":\"ether-subtitle:nope\"}\n"
+  404 Content-Type="application/json" Cache-Control="no-store"
+  body "{\"code\":\"subtitle_not_found\",\"error\":\"Subtitles not found.\"}\n"
 POST /subtitle-sync
   404 Content-Type="text/plain; charset=utf-8" Cache-Control="no-store"
   body "Not found\n"
@@ -397,7 +421,7 @@ GET /plugins/studio/
   body "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\"}}\n"
 GET /plugins/studio/templates
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=32987 sha256=c762354f4fcc9686 "{\"templates\":[{\"id\":\"content_kind\",\"label\":\"A new library\",\"summary\":\"Add a whole library of your own content — books, audio, photos, anything — beside Movi"...
+  body len=27791 sha256=6951eed3c8518810 "{\"templates\":[{\"id\":\"content_kind\",\"label\":\"A new library\",\"summary\":\"Add a whole library of your own content — books, audio, photos, anything — beside Movi"...
 GET /plugins/studio/templates/
   404 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
   body "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\"}}\n"
@@ -484,7 +508,7 @@ POST /plugins/studio/import
   body "{\"error\":{\"code\":\"bad_json\",\"message\":\"EOF\"}}\n"
 GET /plugins/api/plugins/studio/templates
   200 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
-  body len=32987 sha256=c762354f4fcc9686 "{\"templates\":[{\"id\":\"content_kind\",\"label\":\"A new library\",\"summary\":\"Add a whole library of your own content — books, audio, photos, anything — beside Movi"...
+  body len=27791 sha256=6951eed3c8518810 "{\"templates\":[{\"id\":\"content_kind\",\"label\":\"A new library\",\"summary\":\"Add a whole library of your own content — books, audio, photos, anything — beside Movi"...
 GET /plugins/api/pluginsstudio/templates
   404 Content-Type="application/json; charset=utf-8" Cache-Control="no-store"
   body "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\"}}\n"

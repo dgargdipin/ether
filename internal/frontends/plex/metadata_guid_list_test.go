@@ -58,7 +58,7 @@ func TestMetadataAndLibraryGUIDUpgradePreRule2AndCold(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`INSERT OR IGNORE INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?),(?,?,?,?,?)`,
+	if _, err := db.Exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?),(?,?,?,?,?) ON CONFLICT(key) DO NOTHING`,
 		int64(fightClub.Key), "movie", 550, "Fjord Harbor", 1999,
 		int64(alien.Key), "movie", 348, "Alien", 1979); err != nil {
 		t.Fatal(err)

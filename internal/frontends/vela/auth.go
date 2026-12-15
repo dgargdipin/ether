@@ -122,6 +122,10 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 			fail(w, err, r)
 			return
 		}
+		if !i.profileCredentialCanSignIn(r, access) {
+			profileProblem(w, r, frontend.ErrHouseholdProfileIneligible)
+			return
+		}
 		if d.ID != requestDevice(r).ID || !i.trustedSecureOrigin(r, b.TargetOrigin) {
 			problem(w, 400, "request", "invalid_target_origin")
 			return
@@ -146,6 +150,10 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a, e := i.host.Identity.SignIn(ctx, b.Username, b.Password, d)
+		if errors.Is(e, frontend.ErrIdentityUnavailable) {
+			problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			return
+		}
 		if e != nil {
 			fail(w, e, r)
 			return
@@ -174,6 +182,10 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 			fail(w, err, r)
 			return
 		}
+		if !i.profileCredentialCanSignIn(r, access) {
+			profileProblem(w, r, frontend.ErrHouseholdProfileIneligible)
+			return
+		}
 		if d.ID != requestDevice(r).ID {
 			problem(w, http.StatusBadRequest, "request", "invalid_device")
 			return
@@ -183,6 +195,10 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 		i.plexProfileChallenge(w, r, d)
 	case "refresh":
 		a, f, e := i.host.Identity.Refresh(ctx, b.RefreshToken, d)
+		if errors.Is(e, frontend.ErrIdentityUnavailable) {
+			problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			return
+		}
 		if e != nil {
 			fail(w, e, r)
 			return
@@ -269,6 +285,10 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 			send(w, 200, object{"status": "pending"})
 			return
 		}
+		if errors.Is(e, frontend.ErrIdentityUnavailable) {
+			problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			return
+		}
 		if e != nil {
 			fail(w, e, r)
 			return
@@ -284,12 +304,12 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(out.Body.Bytes(), &tokens)
 		send(w, 200, object{"status": "approved", "tokens": tokens})
 	case "device/approve", "quick-connect/approve":
-		v, _, e := i.viewer(r)
+		v, access, e := i.viewer(r)
 		if e != nil {
 			fail(w, e, r)
 			return
 		}
-		if v.ID <= 0 || v.Delegated {
+		if v.ID <= 0 || v.Delegated || !i.profileCredentialCanSignIn(r, access) {
 			problem(w, http.StatusForbidden, "policy", "approval_not_allowed")
 			return
 		}
@@ -345,6 +365,8 @@ func quickConnectApproveFail(w http.ResponseWriter, err error, r *http.Request) 
 				"retry":   object{"allowed": false},
 			},
 		})
+	case errors.Is(err, frontend.ErrIdentityUnavailable):
+		problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
 	case errors.Is(err, frontend.ErrRateLimited):
 		seconds := 1
 		var limited *frontend.IdentityRateLimitError

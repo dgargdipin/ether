@@ -2,16 +2,22 @@ package plex
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -42,6 +48,12 @@ func (s *issue94Source) Close() error      { return nil }
 type issue94Engine struct{}
 
 func (issue94Engine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
+	if issue94DeadRelease != "" && id == issue94DeadRelease {
+		if issue94DeadErr != nil {
+			return nil, issue94DeadErr
+		}
+		return nil, core.ErrNotFound
+	}
 	return &issue94Source{bytes.NewReader(bytes.Repeat([]byte("x"), 65536)), id}, nil
 }
 func (issue94Engine) Prefetch(context.Context, string, []byte, int64, int64) error { return nil }
@@ -58,10 +70,10 @@ func issue94Fixture(t *testing.T, with720 bool, profile string, opts ...func(*te
 	if profile != "default" {
 		cfg.Quality.Default = "test"
 		min := 0
-		if profile == "min1080" {
+		if profile == "min1080" || profile == "min1080fb" {
 			min = 1080
 		}
-		cfg.Quality.Profiles = []core.QualityProfile{{Name: "test", MinHeight: min, MaxHeight: 1080}}
+		cfg.Quality.Profiles = []core.QualityProfile{{Name: "test", MinHeight: min, MaxHeight: 1080, FallbackBelowMin: profile == "min1080fb"}}
 		cfg.Quality.Rules = nil
 		cfg.Quality.DefaultAway = ""
 	}
@@ -164,6 +176,158 @@ func TestIssue94PlezySequence(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A mobile client (Plezy on Android) that explicitly declares a height cap gets
+// a source copy at that height when one exists; the cap alone never forces it.
+func TestIssue94MobileCappedCopy(t *testing.T) {
+	mobile := []string{"X-Plex-Client-Identifier", "phone", "X-Plex-Session-Identifier", "play-id", "Accept", "application/json",
+		"X-Plex-Product", "Plezy", "X-Plex-Platform", "Android", "X-Plex-Device", "SM-S928B", "X-Plex-Device-Name", "S24 Ultra", "X-Plex-Version", "2.26.0"}
+	cases := []struct {
+		name    string
+		profile string
+		alt     bool
+		capped  bool
+		want    string
+	}{
+		{"cap720 with 720 copy, fallback profile", "min1080fb", true, true, "sd"},
+		{"cap720 without 720 copy", "min1080fb", false, true, "hd"},
+		{"cap720 with 720 copy, min1080 profile", "min1080", true, true, "sd"},
+		{"no explicit cap", "min1080fb", true, false, "hd"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, m := issue94Fixture(t, c.alt, c.profile)
+			q := issue94Query("trans-id", 2000)
+			if !c.capped {
+				v, _ := url.ParseQuery(q)
+				v.Del("videoResolution")
+				v.Del("X-Plex-Client-Profile-Extra")
+				q = v.Encode()
+			}
+			f.get(t, "/video/:/transcode/universal/decision?"+q, mobile...)
+			start := f.get(t, "/video/:/transcode/universal/start.m3u8?"+q, mobile...)
+			ps, ok := m.SessionFor(ownerUser.ID, "phone", fightClub.Key)
+			release := "none"
+			if ok && ps.Resolution != nil {
+				release = ps.Resolution.Release.ID
+			}
+			if start.Code != 200 || release != c.want {
+				t.Fatalf("want release %s: start=%d release=%s", c.want, start.Code, release)
+			}
+		})
+	}
+}
+
+// issue94DeadRelease makes the fixture engine fail to open that release.
+var issue94DeadRelease string
+
+// issue94DeadErr is the error that release's open fails with (default not found).
+var issue94DeadErr error
+
+// issue94MobileHeaders returns Plezy-on-Android request headers for a device.
+func issue94MobileHeaders(client string) []string {
+	return []string{"X-Plex-Client-Identifier", client, "X-Plex-Session-Identifier", "play-id", "Accept", "application/json",
+		"X-Plex-Product", "Plezy", "X-Plex-Platform", "Android", "X-Plex-Device", "SM-S928B", "X-Plex-Device-Name", "S24 Ultra", "X-Plex-Version", "2.26.0"}
+}
+
+// A mobile client that drops to a 720 cap in the middle of a 1080p play (new
+// start at offset > 0) keeps the 1080p copy it was playing, whether or not the
+// old transcode was stopped first; a fresh play, another device, an expired
+// window or a dead previous copy apply the declared height instead.
+func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
+	const stopRoute = "/video/:/transcode/universal/stop?session=trans-id"
+	const timelineStop = "/:/timeline?ratingKey=1000000000000550&state=stopped&time=600000&duration=8340000"
+	cases := []struct {
+		name    string
+		before  []string // requests sent between the 1080p play and the capped start
+		offset  string
+		client  string
+		wait    time.Duration
+		dead    bool
+		deadErr error
+		cancel  bool
+		want    string
+	}{
+		{name: "no stop", offset: "600", want: "hd"},
+		{name: "transcode stop first", before: []string{stopRoute}, offset: "600", want: "hd"},
+		{name: "timeline stopped first", before: []string{timelineStop}, offset: "600", want: "hd"},
+		{name: "timeline stopped and transcode stop", before: []string{timelineStop, stopRoute}, offset: "600", want: "hd"},
+		{name: "offset 0 is a fresh play", before: []string{stopRoute}, offset: "0", want: "sd"},
+		{name: "no offset is a fresh play", before: []string{stopRoute}, offset: "", want: "sd"},
+		{name: "another device", before: []string{stopRoute}, offset: "600", client: "phone2", want: "sd"},
+		{name: "after the window", before: []string{stopRoute}, offset: "600", wait: midStreamCapWindow + time.Minute, want: "sd"},
+		{name: "previous release dead", before: []string{stopRoute}, offset: "600", dead: true, want: "sd"},
+		{name: "reopen times out", before: []string{stopRoute}, offset: "600", dead: true, deadErr: fmt.Errorf("open: %w", context.DeadlineExceeded), want: "sd"},
+		{name: "reopen refused by the plugin", before: []string{stopRoute}, offset: "600", dead: true, deadErr: fmt.Errorf("open: %w", kindstream.ErrPluginAnswer), want: "sd"},
+		{name: "reopen stalls", before: []string{stopRoute}, offset: "600", dead: true, deadErr: errors.New("source stalled"), want: "sd"},
+		{name: "caller context cancelled", before: []string{stopRoute}, offset: "600", dead: true, deadErr: context.Canceled, cancel: true, want: "hd"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var mu sync.Mutex
+			now := time.Now()
+			clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+			f, m := issue94Fixture(t, true, "min1080fb", func(d *testServerDeps) { setDepsNow(d, clock) })
+			issue94DeadRelease = ""
+			t.Cleanup(func() { issue94DeadRelease, issue94DeadErr = "", nil })
+			hdr := issue94MobileHeaders("phone")
+			v, _ := url.ParseQuery(issue94Query("trans-id", 2000))
+			v.Del("videoResolution")
+			v.Del("X-Plex-Client-Profile-Extra")
+			uncapped := v.Encode()
+			f.get(t, "/video/:/transcode/universal/decision?"+uncapped, hdr...)
+			if r := f.get(t, "/video/:/transcode/universal/start.m3u8?"+uncapped, hdr...); r.Code != 200 {
+				t.Fatalf("first start %d", r.Code)
+			}
+			if ps, ok := m.SessionFor(ownerUser.ID, "phone", fightClub.Key); !ok || ps.Resolution == nil || ps.Resolution.Release.ID != "hd" {
+				t.Fatalf("expected 1080p copy playing first: %+v", ps)
+			}
+			for _, path := range c.before {
+				f.get(t, path, hdr...)
+			}
+			mu.Lock()
+			now = now.Add(c.wait + 5*time.Second)
+			mu.Unlock()
+			if c.dead {
+				issue94DeadRelease, issue94DeadErr = "hd", c.deadErr
+			}
+			client := cmp.Or(c.client, "phone")
+			q := issue94Query("trans-id-2", 2000)
+			if c.offset != "" {
+				q += "&offset=" + c.offset
+			}
+			hdr = issue94MobileHeaders(client)
+			if c.cancel {
+				// The caller gives up: the play must not switch to another copy.
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				req := httptest.NewRequest(http.MethodGet, "/video/:/transcode/universal/decision?"+q, nil).WithContext(ctx)
+				req.RemoteAddr = "192.168.1.50:51000"
+				req.Header.Set("X-Plex-Token", ownerToken)
+				for i := 0; i+1 < len(hdr); i += 2 {
+					req.Header.Set(hdr[i], hdr[i+1])
+				}
+				f.srv.ServeHTTP(httptest.NewRecorder(), req)
+				if ps, ok := m.SessionFor(ownerUser.ID, client, fightClub.Key); ok && ps.Resolution != nil && ps.Resolution.Release.ID == "sd" {
+					t.Fatal("a cancelled caller must not fall back to the 720p copy")
+				}
+				return
+			}
+			f.get(t, "/video/:/transcode/universal/decision?"+q, hdr...)
+			if r := f.get(t, "/video/:/transcode/universal/start.m3u8?"+q, hdr...); r.Code != 200 {
+				t.Fatalf("capped start %d", r.Code)
+			}
+			ps, ok := m.SessionFor(ownerUser.ID, client, fightClub.Key)
+			if !ok || ps.Resolution == nil || ps.Resolution.Release.ID != c.want {
+				got := "none"
+				if ok && ps.Resolution != nil {
+					got = ps.Resolution.Release.ID
+				}
+				t.Fatalf("want release %s, got %s", c.want, got)
+			}
+		})
 	}
 }
 

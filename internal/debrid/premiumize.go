@@ -53,9 +53,14 @@ type pmStatus struct {
 	Message string `json:"message"`
 }
 
-func (p *premiumize) do(ctx context.Context, r apiRequest, out any) error {
-	r.pace = p.api
-	if r.method == http.MethodGet {
+func (p *premiumize) do(ctx context.Context, r apiRequest, out any) (retErr error) {
+	defer scrubProviderError(ctx, &retErr, p.key)
+	var retryDelay time.Duration
+	r.pace, r.retryDelay = p.api, &retryDelay
+	var auth func(*http.Request)
+	if r.body != nil {
+		auth = func(req *http.Request) { req.Header.Set("Authorization", "Bearer "+p.key) }
+	} else if r.method == http.MethodGet {
 		if r.query == nil {
 			r.query = url.Values{}
 		}
@@ -66,7 +71,7 @@ func (p *premiumize) do(ctx context.Context, r apiRequest, out any) error {
 		}
 		r.form.Set("apikey", p.key)
 	}
-	status, body, err := call(ctx, p.opts.HTTPClient, p.opts.BaseURL, r, nil)
+	status, body, err := call(ctx, p.opts.HTTPClient, p.opts.BaseURL, r, auth)
 	if err != nil {
 		if status != 0 {
 			logProviderHTTPError(ctx, p.key, status, body)
@@ -90,6 +95,7 @@ func (p *premiumize) do(ctx context.Context, r apiRequest, out any) error {
 	case strings.Contains(lower, "not cached") || strings.Contains(lower, "no cached") || strings.Contains(lower, "content not in cache"):
 		return fmt.Errorf("premiumize: %s: %w", msg, core.ErrNotCached)
 	case strings.Contains(lower, "too many") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "rate-limit"):
+		p.api.pauseRefusal(retryDelay)
 		return fmt.Errorf("premiumize: %s: %w", msg, ErrRateLimited)
 	}
 	if status >= 200 && status < 300 {
@@ -103,14 +109,12 @@ func (p *premiumize) CheckCached(ctx context.Context, hashes []string) (map[stri
 	for start := 0; start < len(hashes); start += 50 {
 		batch := hashes[start:min(start+50, len(hashes))]
 		var resp struct {
-			Response []bool `json:"response"`
+			Response []*bool `json:"response"`
 		}
 		if err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cache/check", query: url.Values{"items[]": batch}}, &resp); err != nil {
 			return nil, err
 		}
-		for i, h := range batch {
-			out[strings.ToLower(h)] = i < len(resp.Response) && resp.Response[i]
-		}
+		recordPositionalCache(out, batch[:min(len(batch), len(resp.Response))], func(i int) *bool { return resp.Response[i] })
 	}
 	return out, nil
 }
@@ -144,6 +148,7 @@ func (p *premiumize) directdl(ctx context.Context, magnet string) ([]File, error
 }
 
 func (p *premiumize) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var perr error
 		req, perr = prepareAcquire(ctx, p, req, false)
@@ -155,10 +160,18 @@ func (p *premiumize) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 	if err != nil {
 		return nil, err
 	}
-	if !cached[strings.ToLower(req.InfoHash)] {
+	hit, known := cached[strings.ToLower(req.InfoHash)]
+	if !known && req.CachedOnly {
+		return nil, ErrTransient
+	}
+	if !hit {
 		if !req.CachedOnly {
 			// Queue a cloud download for later; playback never waits for it.
-			if err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/transfer/create", form: url.Values{"src": {req.Magnet}}}, nil); err != nil {
+			add := apiRequest{method: http.MethodPost, path: "/transfer/create", form: url.Values{"src": {req.Magnet}}}
+			if len(req.torrentData) > 0 {
+				add = torrentUpload("/transfer/create", "src", req.torrentData)
+			}
+			if err := p.do(ctx, add, nil); err != nil {
 				return nil, fmt.Errorf("premiumize: create transfer: %w", err)
 			}
 			return nil, &untrackedPending{err: fmt.Errorf("premiumize: %w", core.ErrNotCached)}
@@ -177,6 +190,7 @@ func (p *premiumize) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 }
 
 func (p *premiumize) Link(ctx context.Context, h Handle) (DirectLink, error) {
+	ctx = withTrackerRedaction(ctx, h.Magnet)
 	var herr error
 	h, herr = prepareHandle(h)
 	if herr != nil {

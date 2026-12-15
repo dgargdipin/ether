@@ -51,30 +51,38 @@ func (s *Service) SnapshotItems(ctx context.Context, key core.RatingKey, offset,
 	if limit < 1 || limit > 50 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT key FROM collections_members WHERE spec_id=? AND shared=1 ORDER BY pos LIMIT ? OFFSET ?`, row.id, limit, offset)
+	rows, err := s.db.QueryContext(ctx, `SELECT m.key,m.shared,COALESCE(p.token,'') FROM collections_members m
+		LEFT JOIN collections_plugin_members p ON p.spec_id=m.spec_id AND p.pos=m.pos
+		WHERE m.spec_id=? AND m.shared=1 ORDER BY m.pos LIMIT ? OFFSET ?`, row.id, limit, offset)
 	if err != nil {
 		return core.Page{}, err
 	}
-	var keys []core.RatingKey
+	var raw []storedMemberRow
 	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
+		var k core.RatingKey
+		var shared int
+		var itemRef string
+		if err := rows.Scan(&k, &shared, &itemRef); err != nil {
 			rows.Close()
 			return core.Page{}, err
 		}
-		keys = append(keys, key)
+		raw = append(raw, storedMemberRow{specID: row.id, key: k, shared: shared, itemRef: itemRef})
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return core.Page{}, err
 	}
-	var items []core.Title
-	if row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed" {
-		items, err = loadCollectionTitles(ctx, s.db, keys)
-	} else {
-		items, err = loadTitles(ctx, s.db, keys)
+	resolved, err := s.resolveStoredMemberRows(ctx, raw)
+	if err != nil {
+		return core.Page{}, err
 	}
+	keys := make([]core.RatingKey, 0, len(resolved))
+	for _, r := range resolved {
+		keys = append(keys, r.key)
+	}
+	includeFuture := row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed"
+	items, err := s.snapshotMemberTitles(ctx, keys, includeFuture)
 	if err != nil {
 		return core.Page{}, err
 	}

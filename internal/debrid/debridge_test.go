@@ -115,7 +115,7 @@ func TestDebridgeStreams(t *testing.T) {
 	if err != nil || refreshed.URL != p.URL || !refreshed.noCache || !refreshed.Expires.IsZero() || strings.Contains(string(refreshed.Encode()), p.URL) {
 		t.Fatalf("zero TTL refresh: %+v, %v", refreshed, err)
 	}
-	eng := NewEngine(s, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
+	eng := newFixtureEngine(s, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
 	defer eng.Close()
 	for i := range 2 {
 		source, err := eng.Open(ctx, rel.ID, refreshed.Encode())
@@ -236,7 +236,7 @@ func TestExcludedProviderCannotOpenSavedLink(t *testing.T) {
 	if s.Enabled() || len(s.Config().Providers) != 1 {
 		t.Fatal("saved provider should remain configured and inactive")
 	}
-	e := NewEngine(s, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
+	e := newFixtureEngine(s, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache()})
 	defer e.Close()
 	p := Payload{Provider: "old", Kind: config.DebridRealDebrid, InfoHash: testHash, Path: "movie.mkv", Size: 10, URL: "https://cdn.example/saved", Expires: time.Now().Add(time.Hour)}
 	src, err := e.Open(context.Background(), "movie", p.Encode())

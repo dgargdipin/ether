@@ -241,7 +241,7 @@ func (s *Service) browsePresenceCounts(ctx context.Context, q BrowseQuery, level
 		where += " AND is_root = 1"
 	}
 	args = append(args, int64(q.LibraryID))
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, `
 WITH counts AS (
 	SELECT field, SUM(n) AS n, SUM(text_n) AS text_n FROM plugin_item_field_presence
 	WHERE `+where+` GROUP BY field

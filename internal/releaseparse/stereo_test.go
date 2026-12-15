@@ -10,6 +10,7 @@ func TestStereoReleaseNames(t *testing.T) {
 	for name, want := range map[string]string{
 		"Film{3D}+1080p.mkv": "3D",
 		"The Hobbit The Desolation of Smaug (2013) 3D HSBS 1080p BR H264 DD 5.1+ nickarad": "HSBS",
+		"The.Avengers.2012.1080p.BluRay.3D.H-SBS.DTS.x264-PublicHD":                        "HSBS",
 		"Film.2020.3D.HSBS.1080p":             "HSBS",
 		"Film (2020) [3D-SBS] 1080p":          "SBS",
 		"Film.Half-SBS.1080p.mkv":             "HSBS",
@@ -17,6 +18,8 @@ func TestStereoReleaseNames(t *testing.T) {
 		"Film.2020.Half.OU.1080p":             "HOU",
 		"Film.2020.3D.BluRay":                 "3D",
 		"Film.2020.1080p.BD3D.ISO":            "MVC",
+		"Film.2020.1080p.MV-HEVC.mkv":         "MV-HEVC",
+		"Film.2020.1080p.MVHEVC.mkv":          "MV-HEVC",
 		"Film.2020.MVC.BDMV":                  "MVC",
 		"Film [2020] {FSBS} 1080p":            "FSBS",
 		"Film.2020.FOU.1080p":                 "FOU",
@@ -47,5 +50,29 @@ func TestStereoLayoutUsesProbeOverNames(t *testing.T) {
 	}
 	if layout := StereoLayout(core.Release{FileName: r.FileName}, "", core.MediaInfo{}); layout != "HSBS" {
 		t.Errorf("file hint layout = %q, want HSBS", layout)
+	}
+}
+
+func TestAutoStereoModes(t *testing.T) {
+	quest := core.ClientCaps{Product: "Plex for Meta Quest", Platform: "Android"}
+	tv := core.ClientCaps{Product: "Plex for Apple TV", Platform: "tvOS"}
+	for _, tc := range []struct {
+		name, layout, mode string
+		caps               core.ClientCaps
+		want               bool
+	}{
+		{"quest unset prefers HSBS", "HSBS", "", quest, true},
+		{"quest unset prefers HOU", "HOU", "", quest, true},
+		{"quest unset skips MVC", "MVC", "", quest, false},
+		{"quest explicit off skips HSBS", "HSBS", core.ThreeDOff, quest, false},
+		{"non-quest unset skips HSBS", "HSBS", "", tv, false},
+		{"non-quest prefer allows HSBS", "HSBS", core.ThreeDPrefer, tv, true},
+		{"non-quest explicit off skips HSBS", "HSBS", core.ThreeDOff, tv, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AutoStereo(tc.layout, tc.mode, tc.caps); got != tc.want {
+				t.Fatalf("AutoStereo(%q, %q) = %t, want %t", tc.layout, tc.mode, got, tc.want)
+			}
+		})
 	}
 }

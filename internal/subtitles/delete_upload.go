@@ -19,7 +19,7 @@ func (s *Service) DeleteUpload(key core.RatingKey, stream core.StreamInfo) error
 		return core.ErrNotFound
 	}
 	id := strings.TrimPrefix(stream.ExternalURL, URLPrefix)
-	if id == "" || filepath.Base(id) != id || strings.ContainsAny(id, `/\\`) {
+	if id == "" || id == "." || id == ".." || filepath.Base(id) != id || strings.ContainsAny(id, `/\\`) {
 		return core.ErrNotFound
 	}
 	s.pickMu.Lock()
@@ -33,7 +33,10 @@ func (s *Service) DeleteUpload(key core.RatingKey, stream core.StreamInfo) error
 	if json.Unmarshal(raw, &sel) != nil || sel.ID != id {
 		return core.ErrNotFound
 	}
-	if err := s.removeIndexFile(index); err != nil {
+	s.correctionMu.Lock()
+	defer s.correctionMu.Unlock()
+	// Corrections and all rendered formats are owned by this track's directory.
+	if err := os.RemoveAll(filepath.Join(s.dir, "correct", id)); err != nil {
 		return err
 	}
 	for _, ext := range []string{".srt", ".vtt", ".json"} {
@@ -41,5 +44,5 @@ func (s *Service) DeleteUpload(key core.RatingKey, stream core.StreamInfo) error
 			return err
 		}
 	}
-	return nil
+	return s.removeIndexFile(index)
 }

@@ -1,12 +1,11 @@
-import { conditionsFromBrowse } from "./browser/RuleCondition";
-import { compileQuery, readQuery } from "./browser/catalogQuery";
-import { isRuleComplete } from "../../lib/rules";
+import { isRuleComplete, isSourceComplete, newSourceFromDescriptor } from "../../lib/rules";
 import { sourceName, sourceLabel } from "./CatalogueSources";
 import { Button, Input, toast } from "@braedonsaunders/appkit-ui";
 import {
   ArrowLeft,
   Check,
   ChevronRight,
+  Folder,
   Layers,
   Link2,
   ListFilter,
@@ -19,19 +18,32 @@ import { Link, useNavigate } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Segmented } from "../../components/fields";
-import { t, tn } from "../../i18n";
+import { getLocale, t, tn } from "../../i18n";
 import { errorMessage } from "../../lib/api";
 import { useAsync } from "../../lib/hooks";
-import { librariesApi, type CatalogueSource, type CollectionSource, type Library } from "./api";
+import {
+  librariesApi,
+  libraryKindLabel,
+  type CatalogueSource,
+  type CollectionSource,
+  type Library,
+  type LibraryKind,
+} from "./api";
 import { RulesPanel, type VisibilityRule } from "./browser/LibraryVisibility";
-import { AddStremioCatalogue, SourceIcon, sourceOwner } from "./CatalogueSources";
+import { SourceIcon, sourceOwner } from "./CatalogueSources";
 import { useStreamEvent } from "../../lib/stream";
 import { LibraryMetadataSource } from "./LibraryMetadataSource";
+import { LocalFoldersDrawer } from "./LocalFoldersDrawer";
 import { TitlesComeFrom } from "./TitlesComeFrom";
 import { libraryListSourceID, LibraryListSourceFields } from "./LibraryListSource";
-import { isSourceComplete, newSourceFromDescriptor } from "../../lib/rules";
 import type { Source } from "../../lib/contract";
 import { textOf } from "../../lib/extend";
+
+const LEGACY_LOCAL_FOLDER_PLUGINS = new Set([
+  "community.local.folders",
+  "tv.ether.examples.local-folders",
+  "community.studio.localfiles",
+]);
 
 function LibrarySourceRow({
   icon,
@@ -119,8 +131,8 @@ function pickerDescription(source: CatalogueSource) {
 
 /**
  * Create a library from the Libraries page: first choose where titles come
- * from (TMDB catalogue or an installed content-kind plugin), then either
- * add visible rules or walk the plugin's setup wizard.
+ * from (TMDB catalogue, local folders, or an installed content-kind plugin),
+ * then either add visible rules, pick folders, or walk the plugin's setup wizard.
  */
 export function NewLibraryDrawer({
   onClose,
@@ -131,25 +143,29 @@ export function NewLibraryDrawer({
   onCreated: (lib: Library) => void;
   onPluginOpened: (libId?: number) => void;
 }) {
-  const [step, setStep] = useState<"source" | "narrow" | "tmdb" | "all" | "collection">("source");
+  const [step, setStep] = useState<
+    "source" | "narrow" | "tmdb" | "all" | "collection" | "local-folders" | "anime"
+  >("source");
   const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const [listSource, setListSource] = useState<CatalogueSource | null>(null);
   const [selected, setSelected] = useState<CatalogueSource | null>(null);
-  const [adding, setAdding] = useState(false);
   const [pluginChoice, setPluginChoice] = useState<{ library: Library; sources: string[] } | null>(
     null,
   );
   const [busy, setBusy] = useState(false);
   const registry = useAsync(
-    (signal) => librariesApi.catalogueSources(signal, { picker: true }),
+    (signal) => librariesApi.catalogueSourcesRegistry(signal, { picker: true }),
     [],
   );
   useStreamEvent("plugins.changed", () => {
     void registry.reload();
   });
   const query = search.trim().toLocaleLowerCase();
-  const sources = registry.data ?? [];
+  const sources = (registry.data?.sources ?? []).filter(
+    (s) => !(s.pluginId && LEGACY_LOCAL_FOLDER_PLUGINS.has(s.pluginId)),
+  );
+  const registeredKinds = registry.data?.kinds;
   if (pluginChoice) {
     const save = async () => {
       setBusy(true);
@@ -186,19 +202,21 @@ export function NewLibraryDrawer({
       </Drawer>
     );
   }
-  if (adding)
+  if (step === "local-folders")
     return (
-      <AddStremioCatalogue
-        onClose={() => setAdding(false)}
-        onAdded={() => void registry.reload()}
+      <LocalFoldersDrawer
+        onBack={() => setStep("source")}
+        onClose={onClose}
+        onCreated={onCreated}
       />
     );
   if (listSource)
     return (
       <LibraryEditor
         listSource={listSource}
+        kinds={registeredKinds}
         allTitles
-        seed={new URLSearchParams({ type: listSource.mediaTypes[0] ?? "movie" })}
+        mediaType={listSource.mediaTypes[0] ?? registeredKinds?.[0]?.key}
         onBack={() => setListSource(null)}
         onClose={onClose}
         onCreated={onCreated}
@@ -209,10 +227,47 @@ export function NewLibraryDrawer({
       <LibraryEditor
         sources={[selected.id]}
         sourceNames={[sourceLabel(selected)]}
+        kinds={registeredKinds}
         allTitles={step === "all"}
         initialName={selected.group === "arr" ? sourceName(selected) : undefined}
-        seed={new URLSearchParams({ type: selected.mediaTypes[0] ?? "movie" })}
+        mediaType={selected.mediaTypes[0] ?? registeredKinds?.[0]?.key}
         onBack={() => setStep(selected.group === "arr" ? "source" : "narrow")}
+        onClose={onClose}
+        onCreated={onCreated}
+      />
+    );
+  if (step === "anime")
+    return (
+      <LibraryEditor
+        kinds={registeredKinds?.filter((kind) => kind.key === "movie" || kind.key === "show")}
+        mediaType="show"
+        initialName={t("Anime")}
+        initialRules={[
+          {
+            name: t("Anime keyword"),
+            action: "show",
+            mediaType: "show",
+            match: "all",
+            rules: [{ field: "keyword", op: "in", value: ["anime"] }],
+          },
+          {
+            name: t("Japanese animation"),
+            action: "show",
+            mediaType: "show",
+            match: "all",
+            rules: [
+              {
+                field: "language",
+                op: "in",
+                value: ["ja"],
+                label: new Intl.DisplayNames([getLocale()], { type: "language" }).of("ja"),
+              },
+              { field: "genre", op: "in", value: ["Animation"] },
+            ],
+          },
+        ]}
+        initialFallback="hide"
+        onBack={() => setStep("source")}
         onClose={onClose}
         onCreated={onCreated}
       />
@@ -263,6 +318,12 @@ export function NewLibraryDrawer({
   };
   const card =
     "flex w-full items-center gap-3 rounded-xl border border-border p-4 text-left hover:bg-surface-hover";
+  const localFoldersTitle = t("Local folders");
+  const localFoldersDesc = t("Movies, TV shows, and home videos from folders on your drives");
+  const showLocalFolders = `${localFoldersTitle} ${localFoldersDesc}`
+    .toLocaleLowerCase()
+    .includes(query);
+
   return (
     <Drawer
       open
@@ -347,6 +408,11 @@ export function NewLibraryDrawer({
                   .toLocaleLowerCase()
                   .includes(query),
             );
+            const includeLocalRow = groups.includes("builtin") && showLocalFolders;
+            const includeAnime =
+              groups.includes("builtin") &&
+              sources.some((source) => source.id === "tmdb-tv" && source.enabled !== false) &&
+              t("Anime").toLocaleLowerCase().includes(query);
             const connectHint = t("Connect in Integrations");
             const missing = groups.includes("arr")
               ? [
@@ -360,10 +426,30 @@ export function NewLibraryDrawer({
                     ),
                 )
               : [];
-            if (!rows.length && !missing.length) return null;
+            if (!rows.length && !missing.length && !includeLocalRow && !includeAnime) return null;
             return (
               <section key={label} aria-label={label} className="space-y-2">
                 <h3 className="text-sm font-medium text-fg-muted">{label}</h3>
+                {includeAnime ? (
+                  <LibrarySourceRow
+                    icon={<Tv size={18} />}
+                    title={t("Anime")}
+                    description={t("Start with rules for anime movies or TV shows")}
+                    singleLine
+                    disabled={busy}
+                    onClick={() => setStep("anime")}
+                  />
+                ) : null}
+                {includeLocalRow ? (
+                  <LibrarySourceRow
+                    icon={<Folder size={18} />}
+                    title={localFoldersTitle}
+                    description={localFoldersDesc}
+                    singleLine
+                    disabled={busy}
+                    onClick={() => setStep("local-folders")}
+                  />
+                ) : null}
                 {rows.map((source) => {
                   const row = {
                     icon: <SourceIcon source={source} />,
@@ -404,9 +490,10 @@ export function NewLibraryDrawer({
           <LibrarySourceRow
             icon={<Link2 size={18} />}
             title={t("Stremio add-on")}
-            description={t("Paste an add-on's manifest link")}
+            description={t("Connect in Integrations")}
             singleLine
-            onClick={() => setAdding(true)}
+            to="/services/overview"
+            onClick={onClose}
           />
         </div>
       )}
@@ -418,10 +505,13 @@ export function NewLibraryDrawer({
 export function LibraryEditor({
   allTitles,
   listSource,
+  kinds,
   initialName,
+  initialRules,
+  initialFallback,
   sourceNames,
   sources,
-  seed,
+  mediaType,
   onBack,
   onClose,
   onCreated,
@@ -429,45 +519,38 @@ export function LibraryEditor({
   sourceNames?: string[];
   allTitles?: boolean;
   initialName?: string;
+  initialRules?: VisibilityRule[];
+  initialFallback?: string;
   listSource?: CatalogueSource;
+  kinds?: LibraryKind[];
   sources?: string[];
-  seed?: URLSearchParams;
+  mediaType?: string;
   onBack?: () => void;
   onClose: () => void;
   onCreated: (lib: Library) => void;
 }) {
-  const [seededRules] = useState<VisibilityRule[]>(() => {
-    const predicate = {
-      ...compileQuery(readQuery(seed?.get("filters") ?? null), seed?.get("viewer") ?? ""),
-      ...(seed?.get("genre") ? { genres: [seed.get("genre")] } : {}),
-      ...(seed?.get("decade")
-        ? { yearFrom: Number(seed.get("decade")), yearTo: Number(seed.get("decade")) + 9 }
-        : {}),
-      ...(seed?.get("q")?.trim() ? { query: seed.get("q")!.trim() } : {}),
-    };
-    // A type-only source choice is the full source pool. Only an actual
-    // saved browse predicate needs an initial Show rule and a Hide default.
-    const conditions = conditionsFromBrowse(predicate);
-    if (allTitles || conditions.length === 0) return [];
-    return [
-      {
-        name: "",
-        action: "show",
-        mediaType: seed?.get("type") === "show" ? "show" : "movie",
-        match: "all",
-        rules: conditions,
-      },
-    ];
-  });
-  const [rules, setRules] = useState(seededRules);
-  const [fallback, setFallback] = useState(seededRules.length ? "hide" : "show");
+  const loadedKinds = useAsync(
+    (signal) =>
+      kinds
+        ? Promise.resolve(kinds)
+        : librariesApi.catalogueSourcesRegistry(signal).then((r) => r.kinds),
+    [],
+  );
+  const availableKinds = kinds ?? loadedKinds.data ?? [];
+  const initialType = mediaType || availableKinds[0]?.key || "movie";
+  const [rules, setRules] = useState<VisibilityRule[]>(initialRules ?? []);
+  const [fallback, setFallback] = useState(initialFallback ?? "show");
   const [name, setName] = useState(initialName ?? "");
-  const [type, setType] = useState<"movie" | "show">(
-    seed?.get("type") === "show" ? "show" : "movie",
-  );
+  const [type, setType] = useState<string>(initialType);
   const [list, setList] = useState<Source | null>(() =>
-    listSource?.descriptor ? newSourceFromDescriptor(listSource.descriptor, type) : null,
+    listSource?.descriptor
+      ? newSourceFromDescriptor(listSource.descriptor, type === "show" ? "show" : "movie")
+      : null,
   );
+  const kindOptions = availableKinds.map((kind) => ({
+    value: kind.key,
+    label: libraryKindLabel(kind),
+  }));
   const [saving, setSaving] = useState(false);
   const [metadataSource, setMetadataSource] = useState("");
   const save = async () => {
@@ -504,9 +587,7 @@ export function LibraryEditor({
               <ArrowLeft size={14} /> {t("Back")}
             </Button>
           ) : (
-            <span className="text-xs text-fg-muted">
-              {t("Starts console-only. Turn on “Show in apps” in its Settings when ready.")}
-            </span>
+            <span />
           )}
           <span className="flex gap-2">
             <Button variant="ghost" onClick={onClose}>
@@ -531,6 +612,7 @@ export function LibraryEditor({
         {listSource && list ? (
           <LibraryListSourceFields
             choice={listSource}
+            kinds={availableKinds}
             source={list}
             onChange={setList}
             type={type}
@@ -581,15 +663,12 @@ export function LibraryEditor({
                       sources?.length
                         ? () => {}
                         : (next) => {
-                            setType(next === "show" ? "show" : "movie");
+                            setType(next);
                             setMetadataSource("");
                             setRules(rules.map((rule) => ({ ...rule, mediaType: next })));
                           }
                     }
-                    options={[
-                      { value: "movie", label: t("Movies") },
-                      { value: "show", label: t("TV shows") },
-                    ]}
+                    options={kindOptions}
                   />
                 </div>
               </>
@@ -638,35 +717,44 @@ export function CollectionLibraryEditor({
   onClose: () => void;
   onCreated: (lib: Library) => void;
 }) {
-  const sources = useAsync((signal) => librariesApi.listCollectionSources(signal), []);
+  const sources = useAsync((signal) => librariesApi.collectionSourcesRegistry(signal), []);
   const [name, setName] = useState("");
   const [collectionId, setCollectionId] = useState<number | null>(initialCollectionId ?? null);
   const [saving, setSaving] = useState(false);
   const [metadataSource, setMetadataSource] = useState("");
 
-  const collections: CollectionSource[] = sources.data ?? [];
+  const collections: CollectionSource[] = sources.data?.collections ?? [];
+  const registeredKinds: LibraryKind[] = sources.data?.kinds ?? [];
   const selected = collections.find((c) => c.id === collectionId) ?? null;
-  // A typed library shows one media type; a mixed collection is offered as
-  // movies (the catalogue browse keeps only movie members) but the owner
-  // may switch to shows.
-  const [type, setType] = useState<"movie" | "show">(
-    sourceType === "show" || selected?.mediaType === "show" ? "show" : "movie",
-  );
+  const collectionKindKeys = (c: CollectionSource | null) => {
+    const allKeys = registeredKinds.map((k) => k.key);
+    if (!c) return allKeys;
+    if (c.mediaTypes) return c.mediaTypes;
+    if (c.mediaType !== "mixed") return [c.mediaType];
+    return allKeys;
+  };
+  const allowedKeys = collectionKindKeys(selected);
+  const [type, setType] = useState<string>(sourceType ?? "");
+  const effectiveType = allowedKeys.includes(type) ? type : (allowedKeys[0] ?? "");
+  const kindOptions = registeredKinds
+    .filter((kind) => allowedKeys.includes(kind.key))
+    .map((kind) => ({ value: kind.key, label: libraryKindLabel(kind) }));
   const chooseCollection = (c: CollectionSource) => {
+    const keys = collectionKindKeys(c);
     setCollectionId(c.id);
     setMetadataSource("");
-    setType(sourceType === "show" || (!sourceType && c.mediaType === "show") ? "show" : "movie");
+    setType(sourceType && keys.includes(sourceType) ? sourceType : (keys[0] ?? ""));
     if (!name.trim()) setName(c.name);
   };
 
   const save = async () => {
-    if (collectionId === null) return;
+    if (collectionId === null || !effectiveType) return;
     setSaving(true);
     try {
       const lib = await librariesApi.createCollection(
         name.trim(),
         collectionId,
-        type,
+        effectiveType,
         undefined,
         sourceIds,
         metadataSource || undefined,
@@ -693,16 +781,14 @@ export function CollectionLibraryEditor({
               <ArrowLeft size={14} /> {t("Back")}
             </Button>
           ) : (
-            <span className="text-xs text-fg-muted">
-              {t("Starts console-only. Turn on “Show in apps” in its Settings when ready.")}
-            </span>
+            <span />
           )}
           <span className="flex gap-2">
             <Button variant="ghost" onClick={onClose}>
               {t("Cancel")}
             </Button>
             <Button
-              disabled={saving || collectionId === null || !name.trim()}
+              disabled={saving || collectionId === null || !effectiveType || !name.trim()}
               onClick={() => void save()}
             >
               {t("Create library")}
@@ -753,15 +839,20 @@ export function CollectionLibraryEditor({
             aria-label={t("Library name")}
           />
         </label>
-        <label className="library-field">
-          <span>{t("Details from")}</span>
-          <LibraryMetadataSource
-            mediaType={type}
-            value={metadataSource}
-            onChange={setMetadataSource}
-            disabled={saving}
-          />
-        </label>
+        {effectiveType && !effectiveType.startsWith("plugin:") ? (
+          <label className="library-field">
+            <span>{t("Details from")}</span>
+            <LibraryMetadataSource
+              mediaType={effectiveType}
+              value={metadataSource}
+              onChange={setMetadataSource}
+              disabled={saving}
+            />
+          </label>
+        ) : null}
+        {selected && !effectiveType ? (
+          <p className="text-sm text-fg-muted">{t("No titles yet")}</p>
+        ) : null}
         {sourceNames?.length ? (
           <p className="text-sm text-fg-muted">
             {t("Titles from: {sources}", { sources: sourceNames.join(", ") })}
@@ -769,29 +860,23 @@ export function CollectionLibraryEditor({
         ) : (
           <>
             {" "}
-            <div className="library-field">
-              <span>{t("What goes in it")}</span>
-              <Segmented
-                ariaLabel={t("What goes in it")}
-                value={type}
-                onChange={(value) => {
-                  if (sourceType) return;
-                  setType(value);
-                  setMetadataSource("");
-                }}
-                options={[
-                  { value: "movie", label: t("Movies") },
-                  { value: "show", label: t("TV shows") },
-                ]}
-              />
-            </div>
+            {kindOptions.length > 0 ? (
+              <div className="library-field">
+                <span>{t("What goes in it")}</span>
+                <Segmented
+                  ariaLabel={t("What goes in it")}
+                  value={effectiveType}
+                  onChange={(value) => {
+                    if (sourceType) return;
+                    setType(value);
+                    setMetadataSource("");
+                  }}
+                  options={kindOptions}
+                />
+              </div>
+            ) : null}
           </>
         )}
-        <p className="text-sm text-fg-muted">
-          {t(
-            "The library shows exactly this collection's titles and follows it as it changes. If the collection is deleted, the library simply shows nothing.",
-          )}
-        </p>
       </div>
     </Drawer>
   );

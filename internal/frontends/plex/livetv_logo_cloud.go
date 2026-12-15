@@ -44,18 +44,17 @@ func cloudGuideLogoClient(pr *Request) bool {
 	return cloud && (pr.Product == "" || strings.HasPrefix(strings.ToLower(pr.Product), "plex"))
 }
 
-// applyGuideChannelThumb rewrites an airing's channelThumb to the same
-// cloud-fetchable logo URL as the lineup when the client's guide fetches
-// channel logos through Plex's cloud.
-func (s *Server) applyGuideChannelThumb(r *http.Request, md *model.Metadata, c frontend.LiveTVChannel) {
-	if c.ID == "" || !cloudGuideLogoClient(FromContext(r.Context())) || len(md.Media) == 0 {
-		return
+func liveChannelImages(c frontend.LiveTVChannel, logo string) []model.Image {
+	return []model.Image{{Alt: c.Name, Type: "logo", URL: logo}}
+}
+
+// Airings with no programme artwork can use their own channel's logo as a tile.
+func applyLiveArtworkFallback(md *model.Metadata, logo string) {
+	if md.Thumb == "" && md.GrandparentThumb == "" {
+		md.Thumb = logo
 	}
-	logo := s.liveGuideLogo(r, c)
-	for i, a := range md.Media[0].Extra {
-		if a.Name == "channelThumb" {
-			md.Media[0].Extra[i].Value = logo
-		}
+	if md.Art == "" && md.GrandparentArt == "" {
+		md.Art = logo
 	}
 }
 
@@ -239,6 +238,10 @@ func (s *Server) servePublishedLiveLogo(w http.ResponseWriter, r *http.Request, 
 // liveLogoSignature authorizes signedLogoPrefix for one channel. The key is
 // derived per node and survives restarts, so cached guide URLs stay valid.
 func (s *Server) liveLogoSignature(id string) string {
+	return s.artworkSignature("ether-live-logo-v1", id)
+}
+
+func (s *Server) artworkSignature(scope, reference string) string {
 	var key []byte
 	if s.svc().liveTV != nil {
 		key = s.svc().liveTV.LogoKey()
@@ -251,7 +254,7 @@ func (s *Server) liveLogoSignature(id string) string {
 		key = s.liveLogoKey
 	}
 	m := hmac.New(sha256.New, key)
-	m.Write([]byte("ether-live-logo-v1\x00" + id))
+	m.Write([]byte(scope + "\x00" + reference))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:18])
 }
 

@@ -513,8 +513,8 @@ func callTool(t *testing.T, cat *tools.Catalogue, ctx context.Context, p tools.P
 func TestBuiltinCatalogueAndSchemaInvariants(t *testing.T) {
 	_, d := buildDeps()
 	all := builtin.All(d)
-	if len(all) != 50 {
-		t.Fatalf("expected 50 built-in tools, got %d", len(all))
+	if len(all) != 63 {
+		t.Fatalf("expected 63 built-in tools, got %d", len(all))
 	}
 
 	wantRead := []string{
@@ -525,14 +525,16 @@ func TestBuiltinCatalogueAndSchemaInvariants(t *testing.T) {
 		"plugins_list", "plugin_health", "approval_status", "navigate",
 		"web_search", "web_fetch", "look_draft", "livetv_look_draft", "channel_summary",
 		"flows_list", "flow_get", "flow_runs",
+		"viewers_list", "viewer_profile", "pages_list", "page_get", "page_sources", "page_preview",
 	}
 	wantWrite := []string{
 		"livetv_channel_apply", "livetv_guide_match",
-		"collection_create_from_prompt", "release_blocklist", "release_pin",
+		"collection_create_from_prompt", "collection_favorite_set", "release_blocklist", "release_pin",
 		"quality_order_set", "quality_rule_add", "quality_rule_edit", "quality_rule_move", "quality_defaults_set",
 		"format_scores_set", "rule_add", "source_add_stremio", "source_add_m3u",
 		"frontend_enable", "plugin_enable", "server_restart", "livetv_look_save", "livetv_channel_look",
 		"flow_create_from_template", "flow_enable", "flow_test_run",
+		"page_apply", "page_reset", "viewer_catalog_rules_set", "viewer_taste_set",
 	}
 
 	byName := map[string]tools.Tool{}

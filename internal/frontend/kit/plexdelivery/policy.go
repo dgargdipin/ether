@@ -34,7 +34,7 @@ func MediaSession(u *url.URL) (string, bool) {
 	return parts[0], true
 }
 
-var ForwardHeaders = []string{"Authorization", "Accept", "User-Agent", "X-Plex-Token", "X-Plex-Client-Identifier", "X-Plex-Client-Id", "X-Plex-Product", "X-Plex-Version", "X-Plex-Platform", "X-Plex-Platform-Version", "X-Plex-Device", "X-Plex-Device-Name", "X-Plex-Model", "X-Plex-Device-Vendor", "X-Plex-Language", "X-Plex-Features", "X-Plex-Client-Profile-Extra", "X-Plex-Client-Capabilities", "X-Plex-Session-Identifier", "X-Plex-Session-Id", "X-Plex-Container-Start", "X-Plex-Container-Size", "Range", "If-Range", "If-None-Match", "If-Modified-Since"}
+var ForwardHeaders = []string{"Authorization", "Accept", "User-Agent", "X-Plex-Token", "X-Plex-Client-Identifier", "X-Plex-Client-Id", "X-Plex-Product", "X-Plex-Version", "X-Plex-Platform", "X-Plex-Platform-Version", "X-Plex-Device", "X-Plex-Device-Name", "X-Plex-Model", "X-Plex-Device-Vendor", "X-Plex-Language", "X-Plex-Features", "X-Plex-Client-Profile-Extra", "X-Plex-Client-Capabilities", "X-Plex-Session-Identifier", "X-Plex-Session-Id", "X-Plex-Container-Start", "X-Plex-Container-Size"}
 
 const plexReadGrant = "X-Ether-Read-Token"
 

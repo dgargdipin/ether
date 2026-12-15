@@ -49,6 +49,12 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("console", http.MethodPost, "requires an active Plex account-link PIN issued by plex.tv",
 		"/ether/api/auth/pin/{handle}", "/ether/api/me/link/plex/{handle}", "/ether/api/me/pin/{handle}", "/ether/api/plex/pin/{id}")
 	add("console", http.MethodGet, "requires an external metadata provider configured for matching", "/ether/api/catalog/title/{key}/matches")
+	add("console", http.MethodGet, "requires a problem Ether detected from a failure during the run",
+		"/ether/api/problems/{id}", "/ether/api/problems/{id}/bundle")
+	add("console", http.MethodPost, "requires a problem Ether detected from a failure during the run",
+		"/ether/api/problems/{id}/resolve", "/ether/api/problems/{id}/reopen", "/ether/api/problems/{id}/mute",
+		"/ether/api/problems/{id}/actions/{action}")
+	add("console", http.MethodPost, "requires a problem Ether detected from a failure during the run", "/ether/api/problems/{id}/ask")
 	add("console", http.MethodGet, "requires a linked Plex Media Server with imported accounts",
 		"/ether/api/plex-servers/{id}/accounts/{account}/backfill",
 		"/ether/api/plex-servers/{id}/unmatched")
@@ -180,7 +186,7 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("vela", http.MethodPost, "requires a configured Plex account and working Plex Home upstream",
 		"/vela/v0/auth/plex", "/vela/v0/auth/plex/profile", "/vela/v0/auth/plex/profile/enroll", "/vela/v0/auth/plex/profiles/challenge")
 	add("vela", http.MethodPost, "requires a configured playlist import provider and an import job",
-		"/vela/v0/playlists/import", "/vela/v0/playlists/import/{id}/save")
+		"/vela/v0/playlists/import", "/vela/v0/playlists/import/{id}/save", "/vela/v0/playlists/import/{id}/retry")
 	add("vela", http.MethodPost, "requires a configured AI search provider and a running job",
 		"/vela/v0/search/ai", "/vela/v0/search/ai/{id}/cancel")
 	add("vela", http.MethodPost, "requires a resolvable media source and open playback session",
@@ -193,6 +199,10 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("vela", http.MethodPost, "requires a trailer provider and resolvable preview media", "/vela/v0/titles/{id}/trailer-preview")
 	add("vela", http.MethodPost, "requires at least two playable live streams to form a multiview group", "/vela/v0/multiview")
 	add("vela", http.MethodDelete, "requires an active multiview group", "/vela/v0/multiview/{groupId}")
+	add("vela", http.MethodGet, "requires the Live TV recorder and a viewer allowed to record", "/vela/v0/live/recordings")
+	add("vela", http.MethodPost, "requires the Live TV recorder and a guide programme to record", "/vela/v0/live/recordings")
+	add("vela", http.MethodDelete, "requires a scheduled Live TV recording or series rule",
+		"/vela/v0/live/recordings/{id}", "/vela/v0/live/recording-rules/{id}")
 	add("vela", http.MethodGet, "requires a playlist import job from a configured source", "/vela/v0/playlists/import/{id}")
 	add("vela", http.MethodGet, "requires a configured AI search provider and a started job", "/vela/v0/search/ai/{id}")
 	add("vela", http.MethodGet, "requires a playable source and an active live playback session", "/vela/v0/sessions/{id}", "/vela/v0/sessions/{id}/events")
@@ -297,6 +307,8 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 	add("plugin-host", http.MethodPost, "requires a configured AI completion provider", "/ether/plugin-host/ai/complete")
 	add("plugin-host", http.MethodPost, "requires a viewer-bound request made by a mounted frontend adapter",
 		"/ether/plugin-host/kinds/{kind}/browse", "/ether/plugin-host/kinds/{kind}/visible", "/ether/plugin-host/frontend/stream-url")
+	add("plugin-host", http.MethodPost, "requires an active credential-less pairing request to a mounted adapter",
+		"/ether/plugin-host/frontend/pairing/{operation}")
 	add("plugin-host", http.MethodPost, "requires a resolvable media source",
 		"/ether/plugin-host/media/probe", "/ether/plugin-host/sources/resolve")
 	add("plugin-host", http.MethodPost, "requires a plugin with a declared screen provider",

@@ -33,6 +33,8 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 type benchConfig struct {
@@ -703,7 +705,7 @@ func plexJSONStatusWithProfile(ctx context.Context, client *http.Client, cfg ben
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := strings.TrimSpace(string(body))
 		if len(snippet) > 160 {
-			snippet = snippet[:160]
+			snippet = textclip.Bytes(snippet, 160)
 		}
 		return resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
 	}
@@ -963,7 +965,7 @@ func printTable(w io.Writer, s summaryReport) {
 			title = st.RatingKey
 		}
 		if len(title) > 26 {
-			title = title[:23] + "..."
+			title = textclip.Bytes(title, 23) + "..."
 		}
 		mode := st.Mode
 		if mode == "" {

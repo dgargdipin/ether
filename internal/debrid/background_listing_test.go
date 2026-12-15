@@ -121,6 +121,12 @@ func TestBackgroundListingDoesNotBlockForeground(t *testing.T) {
 					}
 					done <- err
 				}()
+				if mode == "duplicate-fresh" {
+					if err := <-done; err != nil || lists.Load() != 1 || writes.Load() != 0 {
+						t.Fatalf("warm play lists=%d writes=%d err=%v", lists.Load(), writes.Load(), err)
+					}
+					return
+				}
 				select {
 				case <-added:
 				case <-ctx.Done():

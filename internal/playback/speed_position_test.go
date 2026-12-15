@@ -38,6 +38,8 @@ func TestDownFailoverUsesRequestedSegmentInsteadOfTailRead(t *testing.T) {
 	s.noteReadPos(79_999_000, 1000, h.clock.Now(), 0)
 	feedFetches(s, 10, 64<<10, 200*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
+	h.clock.Advance(time.Second)
+	feedFetches(s, 1, 64<<10, 200*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
 	select {
 	case swap := <-actual.swapC:

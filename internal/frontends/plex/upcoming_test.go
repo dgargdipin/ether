@@ -70,11 +70,11 @@ func TestUpcomingCollectionScopedDetailsAndViewerPolicy(t *testing.T) {
 	c := &scopedFakeCollections{&fakeCollections{cols: map[core.RatingKey]core.Collection{k: {Key: k, Title: "Look Ahead", Type: core.TypeMovie, Upcoming: true}}, items: map[core.RatingKey][]core.Title{k: {title}}}}
 	f.srv.setCollections(c)
 	base := "/library/metadata/" + title.Key.String()
-	if r := f.get(t, base); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "Scheduled release") {
+	if r := f.get(t, base); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "not playable yet") {
 		t.Fatalf("canonical: %d %s", r.Code, r.Body.String())
 	}
 	path := base + "?collection=" + k.String()
-	if r := f.get(t, path); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "Future Film") || !strings.Contains(r.Body.String(), "Scheduled release") {
+	if r := f.get(t, path); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "Future Film") || !strings.Contains(r.Body.String(), "not playable yet") {
 		t.Fatalf("scoped: %d %s", r.Code, r.Body.String())
 	}
 	if r := f.get(t, "/library/collections/"+k.String()+"/children"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "collection="+k.String()) {
@@ -84,7 +84,7 @@ func TestUpcomingCollectionScopedDetailsAndViewerPolicy(t *testing.T) {
 		t.Fatalf("unauthorized: %d %s", r.Code, r.Body.String())
 	}
 	decision := "/video/:/transcode/universal/decision?path=" + url.QueryEscape(path)
-	if r := f.get(t, decision); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "has not been released") {
+	if r := f.get(t, decision); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "out until") {
 		t.Fatalf("upcoming decision: %d %s", r.Code, r.Body.String())
 	}
 	if r := f.get(t, base+"?collection="+core.SmartKey(78).String()); r.Code != http.StatusNotFound {

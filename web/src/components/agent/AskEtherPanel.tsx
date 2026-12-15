@@ -8,12 +8,13 @@ import {
   type AgentPanelLabels,
   type AgentSecretRequestLabels,
 } from "@braedonsaunders/appkit-ai/react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@braedonsaunders/appkit-ui";
 import { t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { useRegistry } from "../../lib/extend";
 import { humanizeToolName, registrySuggestions, toolLabelsFromDescriptors } from "./agentApi";
+import "./ask-ether-panel.css";
 
 const KNOWN_TOOLS = [
   "server_status",
@@ -55,6 +56,19 @@ function defaultSuggestion(route: string): string {
   return t("What needs my attention?");
 }
 
+/** Types text into the panel's composer and presses Enter, as the owner would. */
+function submitComposer(root: HTMLElement | null, text: string): boolean {
+  const box = root?.querySelector("textarea");
+  if (!box) return false;
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(box, text);
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+  box.focus();
+  requestAnimationFrame(() =>
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
+  );
+  return true;
+}
+
 /**
  * The panel plus its registry-driven suggestions and tool titles. It only
  * mounts while the drawer is open (AppKit's Drawer unmounts its body on
@@ -72,6 +86,8 @@ export default function AskEtherPanel({
   onSubmitSecretRequest,
   hasOlderMessages,
   onLoadOlderMessages,
+  prefill,
+  onPrefilled,
 }: {
   route: string;
   messages: AgentMessage[];
@@ -87,8 +103,22 @@ export default function AskEtherPanel({
   onSubmitSecretRequest: (requestId: string, value: string) => Promise<void>;
   hasOlderMessages: boolean;
   onLoadOlderMessages: () => Promise<void>;
+  /** A question to send as soon as the composer is ready. */
+  prefill?: string;
+  onPrefilled?: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!prefill) return;
+    let tries = 0;
+    let timer = 0;
+    const attempt = () => {
+      if (submitComposer(panel.current, prefill) || ++tries > 40) onPrefilled?.();
+      else timer = window.setTimeout(attempt, 50);
+    };
+    attempt();
+    return () => window.clearTimeout(timer);
+  }, [prefill, onPrefilled]);
   const [retryPrompt, setRetryPrompt] = useState("");
   const sendWithRetry = async (prompt: string, signal: AbortSignal) => {
     setRetryPrompt("");
@@ -99,6 +129,7 @@ export default function AskEtherPanel({
         return response;
       }
       const decoder = new TextDecoder();
+      const encoder = new TextEncoder();
       let pending = "";
       const body = response.body.pipeThrough(
         new TransformStream<Uint8Array, Uint8Array>({
@@ -107,17 +138,28 @@ export default function AskEtherPanel({
             const lines = pending.split("\n");
             pending = lines.pop() ?? "";
             for (const line of lines) {
-              if (!line.startsWith("data: {")) continue;
-              try {
-                // The SDK may stop reading on an error chunk, so expose retry
-                // immediately instead of waiting for the stream to flush.
-                if (JSON.parse(line.slice(6)).type === "error" && !signal.aborted)
-                  setRetryPrompt(prompt);
-              } catch {
-                /* A non-JSON SSE line is not a turn error. */
+              let output = line;
+              if (line.startsWith("data: {")) {
+                try {
+                  const event = JSON.parse(line.slice(6));
+                  if (event.type === "error") {
+                    // The SDK may stop reading on an error chunk.
+                    if (!signal.aborted) setRetryPrompt(prompt);
+                    if (event.errorText === "Ether couldn't save this reply.") {
+                      event.errorText = t("Ether couldn't save this reply.");
+                      output = `data: ${JSON.stringify(event)}`;
+                    }
+                  }
+                } catch {
+                  /* Pass through a non-JSON SSE line. */
+                }
               }
+              controller.enqueue(encoder.encode(output + "\n"));
             }
-            controller.enqueue(chunk);
+          },
+          flush(controller) {
+            pending += decoder.decode();
+            if (pending) controller.enqueue(encoder.encode(pending));
           },
         }),
       );
@@ -157,7 +199,10 @@ export default function AskEtherPanel({
   // The Drawer already renders the 'Ask Ether' title bar and options menu,
   // and AppKit's AgentPanel has no prop to omit its own <header>.
   return (
-    <div ref={panel} className="flex min-h-0 flex-1 flex-col [&>div>header]:hidden">
+    <div
+      ref={panel}
+      className="ask-ether-panel flex min-h-0 flex-1 flex-col [&>div>header]:hidden [&_section[aria-label]_dl_dd]:whitespace-pre-line"
+    >
       <AgentPanel
         enabled
         initialMessages={messages}
@@ -172,19 +217,7 @@ export default function AskEtherPanel({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => {
-                const box = panel.current?.querySelector("textarea");
-                if (!box) return;
-                Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
-                  box,
-                  retryPrompt,
-                );
-                box.dispatchEvent(new Event("input", { bubbles: true }));
-                box.focus();
-                requestAnimationFrame(() =>
-                  box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
-                );
-              }}
+              onClick={() => void submitComposer(panel.current, retryPrompt)}
             >
               {t("Try again")}
             </Button>

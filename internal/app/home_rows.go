@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/personalize"
 )
 
@@ -52,8 +54,15 @@ func (a *App) newlyAvailableHomeHubs(ctx context.Context, viewer *core.User, lim
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	windows := a.homeAvailabilityWindows(ctx, viewer)
 	return experience.SelectAvailabilityRows(ctx, viewer, limit, func(ctx context.Context, fetch int) []core.Hub {
-		return a.availability.Hubs(ctx, fetch, windows)
+		return labelAvailabilityHubs(a.availability.Hubs(ctx, fetch, windows))
 	}, a.personalize.FilterRecommendations), nil
+}
+
+func labelAvailabilityHubs(hubs []core.Hub) []core.Hub {
+	for i := range hubs {
+		hubs[i].TitleMessage = rowtext.Label(hubs[i].Title)
+	}
+	return hubs
 }
 
 func (a *App) homeAvailabilityWindows(ctx context.Context, viewer *core.User) []availability.HomeWindow {
@@ -69,11 +78,18 @@ func (a *App) homeAvailabilityWindows(ctx context.Context, viewer *core.User) []
 			if row.Source.Kind != kind {
 				continue
 			}
-			window := availability.HomeWindow{Media: media, Window: row.Source.Param("window", "2-months")}
-			if !first {
-				window.RowID = row.ID
+			for _, scope := range a.personalize.HomeTitleScopes(ctx, viewer, row) {
+				window := availability.HomeWindow{
+					Media: media, Window: row.Source.Param("window", "2-months"), Filter: scope.Filter,
+				}
+				if !first || scope.Filter != nil {
+					window.RowID = row.ID
+				}
+				if scope.Library != 0 {
+					window.RowID += "@" + strconv.FormatInt(int64(scope.Library), 10)
+				}
+				windows = append(windows, window)
 			}
-			windows = append(windows, window)
 			first = false
 		}
 		if first {
@@ -128,9 +144,9 @@ func (a *App) tvDiscoveryRows(ctx context.Context, viewer *core.User, hc core.Hu
 	var hubs []core.Hub
 	if a.availability != nil && len(windows) != 0 {
 		hubs = experience.SelectAvailabilityRows(ctx, viewer, limit, func(ctx context.Context, fetch int) []core.Hub {
-			return a.availability.ScopedHubs(ctx, fetch, windows, func(items []core.Title) []core.Title {
+			return labelAvailabilityHubs(a.availability.ScopedHubs(ctx, fetch, windows, func(items []core.Title) []core.Title {
 				return scope(items, core.TypeEpisode)
-			})
+			}))
 		}, a.personalize.FilterRecommendations)
 	}
 	if a.watchlist != nil && len(watchlist) != 0 {

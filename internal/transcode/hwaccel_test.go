@@ -276,3 +276,47 @@ func TestDetectVAAPIRCModeProbe(t *testing.T) {
 		}
 	})
 }
+
+func TestDetectVAAPIMain10OnAMD(t *testing.T) {
+	sysfs := t.TempDir()
+	old := sysfsDRM
+	sysfsDRM = sysfs
+	t.Cleanup(func() { sysfsDRM = old })
+	deviceDir := filepath.Join(sysfs, "renderD128", "device")
+	vcnDir := filepath.Join(deviceDir, "ip_discovery", "die", "0", "12", "0")
+	if err := os.MkdirAll(vcnDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deviceDir, "vendor"), []byte("0x1002\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"", "3", "4"} {
+		if err := os.WriteFile(filepath.Join(vcnDir, "major"), []byte(version+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fr := &fakeRunner{}
+		d := detector(fr, "linux")
+		f := testFeatures()
+		f.encoders["hevc_vaapi"] = true
+		f.filters["scale_vaapi"] = true
+		hw := d.detectVAAPI(context.Background(), DefaultVAAPIDevice, accelCandidate{h264: "h264_vaapi", hevc: "hevc_vaapi"}, f)
+		if !contains(hw.Encoders, "h264_vaapi") || !contains(hw.Encoders, "hevc_vaapi") {
+			t.Fatalf("VCN %q: lost 8-bit hardware encoders: %v", version, hw.Encoders)
+		}
+		if got := hw.VAAPIQualityRC[vaapiMain10] != ""; got != (version == "4") {
+			t.Fatalf("VCN %q: hardware Main10 = %t", version, got)
+		}
+		if version == "4" {
+			continue
+		}
+		for _, args := range fr.runCalls {
+			mustNotContain(t, args, "p010le", "-profile:v main10")
+		}
+		info := core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, ColorTransfer: "smpte2084", ColorPrimaries: "bt2020"}}}
+		s := baseSpec(info, core.Decision{Kind: core.DecisionTranscode, VideoCodec: "hevc", MaxHeight: 1080})
+		s.Accel, s.Features = hw, f
+		args := buildArgs(s)
+		mustContain(t, args, "-c:v libx265", "format=yuv420p10le", "transfer=smpte2084")
+		mustNotContain(t, args, "-hwaccel vaapi", "hevc_vaapi", "scale_vaapi")
+	}
+}

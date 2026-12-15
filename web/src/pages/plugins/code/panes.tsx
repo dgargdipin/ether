@@ -7,10 +7,11 @@ interface Panes {
   left: number;
   right: number;
   collapsed: boolean;
+  toolsHidden: boolean;
 }
 
 const KEY = "ether-studio-panes";
-const DEFAULTS: Panes = { left: 224, right: 420, collapsed: false };
+const DEFAULTS: Panes = { left: 224, right: 420, collapsed: false, toolsHidden: false };
 const RAIL_WIDTH = 44;
 const LEFT = { min: 160, max: 480 };
 const RIGHT = { min: 300, max: 760 };
@@ -24,6 +25,7 @@ function load(): Panes {
       left: clamp(Number(raw.left) || DEFAULTS.left, LEFT.min, LEFT.max),
       right: clamp(Number(raw.right) || DEFAULTS.right, RIGHT.min, RIGHT.max),
       collapsed: Boolean(raw.collapsed),
+      toolsHidden: Boolean(raw.toolsHidden),
     };
   } catch {
     return DEFAULTS;
@@ -78,9 +80,10 @@ export function useStudioPanes() {
     (collapsed: boolean) => setPanes((p) => ({ ...p, collapsed })),
     [],
   );
+  const setToolsHidden = (toolsHidden: boolean) => setPanes((p) => ({ ...p, toolsHidden }));
 
   const style = {
-    "--studio-cols": `${panes.collapsed ? RAIL_WIDTH : panes.left}px minmax(0,1fr) ${panes.right}px`,
+    "--studio-cols": `${panes.collapsed ? RAIL_WIDTH : panes.left}px minmax(0,1fr)${panes.toolsHidden ? "" : ` ${panes.right}px`}`,
   } as CSSProperties;
   return {
     grid,
@@ -91,6 +94,7 @@ export function useStudioPanes() {
     setLeft,
     setRight,
     setCollapsed,
+    setToolsHidden,
     resetLeft: () => setLeft(DEFAULTS.left),
     resetRight: () => setRight(DEFAULTS.right),
     leftBounds: LEFT,

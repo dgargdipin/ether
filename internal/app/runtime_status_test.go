@@ -80,3 +80,84 @@ func TestSelfRuntimeSnapshotIdentityAbsenceAndRetainedSamples(t *testing.T) {
 		t.Fatal("retained quota sample overrode current admission failure")
 	}
 }
+
+// clockedCluster is a Postgres-mode member with a controllable clock sample.
+type clockedCluster struct {
+	cluster.Cluster
+	clock cluster.ClockStatus
+	beats int
+}
+
+func (c *clockedCluster) Mode() string                     { return cluster.ModePostgres }
+func (c *clockedCluster) ClockStatus() cluster.ClockStatus { return c.clock }
+func (c *clockedCluster) Beat()                            { c.beats++ }
+
+// A cluster node started without a deployment file (Docker, desktop, binary)
+// must still publish readiness, or the console shows "Playback readiness is
+// not reported" for every node.
+func TestFullServerClusterNodePublishesReadiness(t *testing.T) {
+	solo := cluster.NewSolo(cluster.Local{Identity: cluster.Identity{NodeID: "self"}}, nil)
+	if got := (&App{cluster: solo}).nodeDiagnostics(); got != nil {
+		t.Fatalf("standalone server published cluster diagnostics: %+v", got)
+	}
+
+	clockSampledAt := time.Unix(1, 0).UTC()
+	// Without a deployment file, buildCluster leaves ClockBoundKnown=false and
+	// Bound=0, so cluster.Postgres.ClockStatus() always reports Ready=false
+	// even with small skew.
+	member := &clockedCluster{
+		Cluster: solo,
+		clock:   cluster.ClockStatus{Ready: false, Reason: "clock_skew", ClockSkew: 12 * time.Millisecond, SampledAt: clockSampledAt},
+	}
+	a := &App{cluster: member}
+	d := a.nodeDiagnostics()
+	if d == nil {
+		t.Fatal("full-server cluster node published no diagnostics")
+	}
+	if d.ReadyExisting || d.AcceptingNew || d.Draining || d.SampledAt.IsZero() {
+		t.Fatalf("node reported ready before its listener opened: %+v", d)
+	}
+
+	a.markPublicReady()
+	if member.beats != 1 {
+		t.Fatalf("markPublicReady did not trigger immediate heartbeat: beats=%d", member.beats)
+	}
+	d = a.nodeDiagnostics()
+	if !d.ReadyExisting || !d.AcceptingNew || d.Draining || d.ReadinessReason != "" || d.Clock == nil || d.Clock.ClockSkew != 12*time.Millisecond {
+		t.Fatalf("serving node with normal skew not ready: %+v", d)
+	}
+	if !d.Clock.SampledAt.Equal(clockSampledAt) || d.SampledAt.IsZero() || d.SampledAt.Equal(clockSampledAt) {
+		t.Fatalf("diagnostics did not keep the observation and publication times separate: %+v", d)
+	}
+
+	// Unsampled clock omits d.Clock rather than emitting a zero timestamp.
+	member.clock = cluster.ClockStatus{Ready: false, Reason: "clock_skew"}
+	d = a.nodeDiagnostics()
+	if !d.ReadyExisting || !d.AcceptingNew || d.ReadinessReason != "" || d.Clock != nil {
+		t.Fatalf("unsampled clock produced stale/false skew: %+v", d)
+	}
+
+	a.draining.Store(true)
+	d = a.nodeDiagnostics()
+	if !d.ReadyExisting || d.AcceptingNew || !d.Draining {
+		t.Fatalf("drain confused reachability and admission: %+v", d)
+	}
+	a.draining.Store(false)
+
+	member.clock = cluster.ClockStatus{Ready: false, Reason: "clock_skew", ClockSkew: 5 * time.Second, SampledAt: clockSampledAt}
+	d = a.nodeDiagnostics()
+	if !d.ReadyExisting || d.AcceptingNew || d.ReadinessReason != "clock_skew" || d.Clock == nil || d.Clock.ClockSkew != 5*time.Second {
+		t.Fatalf("clock skew not reported: %+v", d)
+	}
+
+	member.clock = cluster.ClockStatus{Ready: false, Reason: "clock_skew", ClockSkew: -5 * time.Second, SampledAt: clockSampledAt}
+	d = a.nodeDiagnostics()
+	if !d.ReadyExisting || d.AcceptingNew || d.ReadinessReason != "clock_skew" {
+		t.Fatalf("negative clock skew not reported: %+v", d)
+	}
+
+	a.serving.Store(false)
+	if d = a.nodeDiagnostics(); d.ReadyExisting || d.AcceptingNew {
+		t.Fatalf("stopped listener still reported ready: %+v", d)
+	}
+}

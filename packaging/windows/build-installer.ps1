@@ -57,6 +57,7 @@ if ($Phase -in @("All", "Stage")) {
     if ($LASTEXITCODE -ne 0) { throw "FFmpeg staging failed" }
     Copy-Item "dist\ffmpeg\windows-$Arch\ffmpeg.exe" $Staging
     Copy-Item "dist\ffmpeg\windows-$Arch\ffprobe.exe" $Staging
+    Copy-Item "dist\ffmpeg\windows-$Arch\dovi_tool.exe" $Staging
     Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $Staging
   } finally {
     Pop-Location
@@ -72,7 +73,7 @@ if ($Phase -eq "All") {
   Write-Host "==> local/dev build: leaving staged binaries and installer unsigned (CI signs with Azure Artifact Signing)"
 }
 
-foreach ($Required in @("ether.exe", "ether-tray.exe", "ffmpeg.exe", "ffprobe.exe", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
+foreach ($Required in @("ether.exe", "ether-tray.exe", "ffmpeg.exe", "ffprobe.exe", "dovi_tool.exe", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
   $Item = Join-Path $Staging $Required
   if (-not (Test-Path -LiteralPath $Item)) {
     throw "Missing staged file required for installer: $Item"
@@ -82,7 +83,9 @@ foreach ($Required in @("ether.exe", "ether-tray.exe", "ffmpeg.exe", "ffprobe.ex
 New-Item -ItemType Directory -Force (Join-Path $Root "dist") | Out-Null
 Write-Host "==> makensis"
 $Out = Join-Path $Root "dist\EtherSetup-$Version.exe"
-makensis "/DVERSION=$Version" "/DSTAGING=$Staging" "/DOUTFILE=$Out" `
+# Version resources need four numbers; drop any prerelease suffix.
+$FileVersion = (($Version -split '[-+]')[0]) + ".0"
+makensis "/DVERSION=$Version" "/DFILEVERSION=$FileVersion" "/DSTAGING=$Staging" "/DOUTFILE=$Out" `
   (Join-Path $PSScriptRoot "ether.nsi")
 if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
 Write-Host "==> done: $Out"

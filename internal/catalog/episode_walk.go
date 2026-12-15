@@ -23,7 +23,7 @@ type episodeWalkCursor struct {
 // current gate, clock and viewer filters on every page.
 func storedEpisodeWalkKey(scope string, f core.Filter, offset int) episodeWalkKey {
 	if f.GateNow != 0 {
-		for _, bound := range []*int64{&f.MovieGateCutoff, &f.ShowGateCutoff, &f.EpisodeGateCutoff, &f.GateSeedCutoff} {
+		for _, bound := range []*int64{&f.MovieGateCutoff, &f.ShowGateCutoff, &f.GateSeedCutoff} {
 			if *bound != 0 {
 				*bound = f.GateNow - *bound
 			}

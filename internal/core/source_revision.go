@@ -18,7 +18,7 @@ type LocalFileSource interface{ LocalFile() *os.File }
 
 // localFileIdentity is change detection, not a content hash or a claim that
 // a file cannot be modified. Missing platform file IDs fail closed.
-func localFileIdentity(f *os.File) (any, bool) {
+func localFileIdentity(f *os.File, path string) (any, bool) {
 	if f == nil {
 		return nil, false
 	}
@@ -26,7 +26,10 @@ func localFileIdentity(f *os.File) (any, bool) {
 	if err != nil || !opened.Mode().IsRegular() {
 		return nil, false
 	}
-	current, err := os.Stat(f.Name())
+	if path == "" {
+		path = f.Name()
+	}
+	current, err := os.Stat(path)
 	if err != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) || opened.Size() != current.Size() || !opened.ModTime().Equal(current.ModTime()) {
 		return nil, false
 	}
@@ -58,7 +61,11 @@ func SourceRevision(s *PlaySession) string {
 		return ""
 	}
 	if local, ok := s.Source.(LocalFileSource); ok {
-		identity, valid := localFileIdentity(local.LocalFile())
+		var path string
+		if named, ok := s.Source.(interface{ LocalFilePath() string }); ok {
+			path = named.LocalFilePath()
+		}
+		identity, valid := localFileIdentity(local.LocalFile(), path)
 		if !valid {
 			return ""
 		}

@@ -40,7 +40,7 @@ func (c *Catalog) consoleGateConditions(f core.Filter) ([]string, []any) {
 		gf := (*gfFn)()
 		nowTS := c.now().Unix()
 		mc, ma := movieGateSQL("t", gf, nowTS)
-		sc, sa := showGateSQL("t", gf, nowTS)
+		sc, sa := c.showGateSQL("t", gf, nowTS)
 		movieKnown := mc != ""
 		showKnown := sc != ""
 		var knownConds []string

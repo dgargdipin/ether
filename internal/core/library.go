@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +24,22 @@ const (
 const ArrCatalogueSourcePrefix = "arr:"
 
 func IsArrCatalogueSource(id string) bool { return strings.HasPrefix(id, ArrCatalogueSourcePrefix) }
+
+// LocalCatalogueSourcePrefix identifies catalogue membership from native
+// local files, one source per Local folders library: "local:<library id>".
+// internal/localmedia maintains these rows in libraries_catalogue_members,
+// the same mechanism Arr-downloaded titles use to stay visible.
+const LocalCatalogueSourcePrefix = "local:"
+
+func IsLocalCatalogueSource(id string) bool {
+	return strings.HasPrefix(id, LocalCatalogueSourcePrefix)
+}
+
+// LocalCatalogueSource is the catalogue membership source id for one
+// Local folders library.
+func LocalCatalogueSource(id LibraryID) string {
+	return LocalCatalogueSourcePrefix + strconv.FormatInt(int64(id), 10)
+}
 
 // ArrBacked reports whether the library takes its membership from a named
 // Radarr or Sonarr connection.
@@ -52,6 +69,11 @@ const (
 	LibraryPlugin     LibrarySource = "plugin"     // items owned by one plugin MediaKind instance
 	LibraryCatalog    LibrarySource = "catalogue"  // owner-selected catalogue sources
 	LibraryCollection LibrarySource = "collection" // exactly the titles of one owner collection
+	// LibraryLocalFolders is a native local-files library (0.4): its items
+	// are the catalogue titles matched from the owner's folders (roots in
+	// internal/localmedia), plus personal items. MediaType is empty: a
+	// local library mixes movies, shows and personal video.
+	LibraryLocalFolders LibrarySource = "local-folders"
 )
 
 // Library card shapes.
@@ -346,6 +368,19 @@ func DefaultCatalogueTabs() []LibraryTab {
 	}
 }
 
+// DefaultLocalFoldersTabs returns the default tabs when a native local-files
+// library has no owner-configured tabs: Recommendations, Library, Folders, and Collections.
+func DefaultLocalFoldersTabs() []LibraryTab {
+	searchOff := false
+	searchOn := true
+	return []LibraryTab{
+		{Key: "recommended", Label: "Recommendations", Kind: TabRecommended, Search: &searchOff},
+		{Key: "library", Label: "Library", Kind: TabLibrary, Search: &searchOn},
+		{Key: "folders", Label: "Folders", Kind: TabView, Level: "folder", Layout: TabLayoutGrid, Search: &searchOff},
+		{Key: "collections", Label: "Collections", Kind: TabCollections, Search: &searchOn},
+	}
+}
+
 // NormalizeCatalogueTabFacet normalizes a catalogue library facet name to its
 // canonical singular key, returning ("", false) when unrecognized. For
 // collections, an empty facet means owner collections.
@@ -480,14 +515,15 @@ type Library struct {
 	Sources []string      `json:"sources"`
 	// Empty selects the first configured provider that supports MediaType.
 	MetadataSource string `json:"metadataSource,omitempty"`
-	// Builtin only: TypeMovie or TypeShow.
+	// Builtin, catalogue, or collection content type ("movie", "show", or
+	// "plugin:<plugin_id>:<kind_key>" when backed by a plugin kind).
 	MediaType MediaType `json:"mediaType,omitempty"`
-	// Plugin only.
+	// Plugin kind ownership (set on LibraryPlugin and on plugin-kind LibraryCollection).
 	PluginID string `json:"pluginId,omitempty"`
 	KindKey  string `json:"kindKey,omitempty"` // MediaKind.Key within that plugin
-	// Collection only: the owner collection whose titles this library
+	// Collection only: the owner collection whose items this library
 	// shows (an MDBList list, a Trakt list, a smart rule, a hand-made
-	// list…). MediaType pins movie|show. A deleted
+	// list…). MediaType/PluginID/KindKey pin one content kind. A deleted
 	// collection leaves the library empty, never an error.
 	CollectionID int64 `json:"collectionId,omitempty"`
 	// Visibility rules for this library. Built-in libraries 1 and 2
@@ -521,6 +557,23 @@ type Library struct {
 	Hidden         bool      `json:"hidden"` // owner hid it from all clients (still in console)
 	CreatedAt      time.Time `json:"createdAt"`
 	UpdatedAt      time.Time `json:"updatedAt"`
+}
+
+// IsPluginBacked reports whether l holds plugin-kind items (either a direct
+// plugin library or a collection library pinned to one plugin content kind).
+func (l Library) IsPluginBacked() bool {
+	return l.Source == LibraryPlugin || (l.Source == LibraryCollection && l.PluginID != "" && l.KindKey != "")
+}
+
+// ContentKind returns the canonical content kind of l ("movie", "show", or
+// "plugin:<plugin_id>:<kind_key>" when backed by a plugin kind).
+func (l Library) ContentKind() MediaType {
+	if l.PluginID != "" && l.KindKey != "" {
+		if mt := PluginMediaType(l.PluginID, l.KindKey); mt != "" {
+			return mt
+		}
+	}
+	return l.MediaType
 }
 
 // Library experiences name how an app presents a library: watch (films and
@@ -566,14 +619,14 @@ func EffectiveLibraryExperience(declared string, class MediaClass) string {
 }
 
 // EffectiveCardShape resolves the library's card shape: the owner's CardShape
-// choice first, then pluginDefault (for plugin libraries), falling back to
-// "poster".
+// choice first, then pluginDefault (for plugin-backed libraries), falling back
+// to "poster".
 func (l Library) EffectiveCardShape(pluginDefault string) string {
 	switch l.CardShape {
 	case CardPoster, CardLandscape, CardSquare:
 		return l.CardShape
 	}
-	if l.Source == LibraryPlugin {
+	if l.IsPluginBacked() {
 		switch pluginDefault {
 		case CardPoster, CardLandscape, CardSquare:
 			return pluginDefault
@@ -638,7 +691,7 @@ func ValidMediaRole(s string) bool {
 
 // VelaPresentation describes how Vela sees a library.
 type VelaPresentation struct {
-	Type    string `json:"type,omitempty"`    // movies|shows
+	Type    string `json:"type,omitempty"`    // movies|shows|mixed
 	Default *bool  `json:"default,omitempty"` // optional manifest default hint (true when omitted)
 }
 
@@ -650,8 +703,8 @@ type PlexPresentation struct {
 
 // MediaBrowserPresentation describes how Jellyfin and Emby see a library.
 type MediaBrowserPresentation struct {
-	CollectionType string            `json:"collectionType,omitempty"` // movies|tvshows|music|audiobooks|books|photos|homevideos
-	ItemTypes      map[string]string `json:"itemTypes,omitempty"`      // level -> Movie|Series|Season|Episode|Video|MusicArtist|MusicAlbum|Audio|AudioBook|Book|PhotoAlbum|Photo
+	CollectionType string            `json:"collectionType,omitempty"` // movies|tvshows|music|audiobooks|books|photos|homevideos|mixed
+	ItemTypes      map[string]string `json:"itemTypes,omitempty"`      // level -> Movie|Series|Season|Episode|Video|Folder|MusicArtist|MusicAlbum|Audio|AudioBook|Book|PhotoAlbum|Photo
 	Default        *bool             `json:"default,omitempty"`        // optional manifest default hint (true when omitted)
 }
 

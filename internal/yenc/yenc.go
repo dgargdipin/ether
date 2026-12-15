@@ -118,6 +118,15 @@ func fieldInt(f map[string]string, k string) (int64, bool, error) {
 	return n, true, nil
 }
 
+// Some posters emit empty optional fields instead of leaving them out.
+func optionalFieldInt(f map[string]string, k string) (int64, error) {
+	if f[k] == "" {
+		return 0, nil
+	}
+	n, _, err := fieldInt(f, k)
+	return n, err
+}
+
 func fieldCRC(f map[string]string, k string) (uint32, bool, error) {
 	v, ok := f[k]
 	if !ok {
@@ -157,17 +166,17 @@ func ParseBegin(line []byte) (Header, error) {
 		return h, fmt.Errorf("%w: =ybegin without size", ErrMalformed)
 	}
 	h.Size = size
-	if v, _, err := fieldInt(f, "line"); err != nil {
+	if v, err := optionalFieldInt(f, "line"); err != nil {
 		return h, err
 	} else {
 		h.Line = int(v)
 	}
-	if v, _, err := fieldInt(f, "part"); err != nil {
+	if v, err := optionalFieldInt(f, "part"); err != nil {
 		return h, err
 	} else {
 		h.Part = int(v)
 	}
-	if v, _, err := fieldInt(f, "total"); err != nil {
+	if v, err := optionalFieldInt(f, "total"); err != nil {
 		return h, err
 	} else {
 		h.Total = int(v)
@@ -222,7 +231,7 @@ func ParseEnd(line []byte) (Trailer, error) {
 		return t, fmt.Errorf("%w: =yend without size", ErrMalformed)
 	}
 	t.Size = size
-	if v, _, err := fieldInt(f, "part"); err != nil {
+	if v, err := optionalFieldInt(f, "part"); err != nil {
 		return t, err
 	} else {
 		t.Part = int(v)

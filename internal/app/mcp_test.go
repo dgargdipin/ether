@@ -56,12 +56,12 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	}
 	t.Cleanup(a.Close)
 
-	// 1. Verify all 56 built-in tools are registered in both the tool catalogue
+	// 1. Verify all 80 built-in tools are registered in both the tool catalogue
 	// and the descriptor registry (extend.KindTool). web_search and web_fetch
 	// are among them but stay invisible to MCP principals.
 	toolDescs := a.extendRT.registry.List(extend.KindTool)
-	if len(toolDescs) != 56 {
-		t.Fatalf("expected 56 extend.KindTool descriptors, got %d", len(toolDescs))
+	if len(toolDescs) != 80 {
+		t.Fatalf("expected 80 extend.KindTool descriptors, got %d", len(toolDescs))
 	}
 
 	owner := tools.Principal{IsOwner: true, Surface: "mcp", Scopes: []string{"full"}}
@@ -372,7 +372,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		}
 		b, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("POST /ether/api/agent/approvals/%s status = %d: %s", approvalID, resp.StatusCode, string(b))
 		}
 	}
@@ -438,7 +438,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer approveResp.Body.Close()
-	if approveResp.StatusCode != http.StatusOK {
+	if approveResp.StatusCode != http.StatusOK && approveResp.StatusCode != http.StatusAccepted {
 		b, _ := io.ReadAll(approveResp.Body)
 		t.Fatalf("POST /ether/api/agent/approvals/%s status = %d: %s", approvalID, approveResp.StatusCode, string(b))
 	}
@@ -607,7 +607,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	approveSecretResp.Body.Close()
-	if approveSecretResp.StatusCode != http.StatusOK {
+	if approveSecretResp.StatusCode != http.StatusOK && approveSecretResp.StatusCode != http.StatusAccepted {
 		t.Fatalf("secret approval: %d", approveSecretResp.StatusCode)
 	}
 	pendingSecretStatus := mcpCall("approval_status", map[string]any{"approvalId": secretApproval})

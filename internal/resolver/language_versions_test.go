@@ -102,7 +102,8 @@ func TestLanguageSlotsOnlyFillMissingAudio(t *testing.T) {
 		return core.MediaInfo{Streams: []core.StreamInfo{{Type: "audio", Language: "eng"}}}, r.ID == auto.ID
 	})
 	cold, err := svc.VersionSlots(t.Context(), req, core.MaxVariants, false)
-	if err != nil || len(cold) != 2 || core.VersionSlotLanguage(cold[1].ID) != "" {
+	if err != nil || len(cold) != 4 || core.VersionSlotLanguage(cold[1].ID) != "italian" ||
+		core.VersionSlotLanguage(cold[2].ID) != "french" || core.VersionSlotLanguage(cold[3].ID) != "" {
 		t.Fatalf("cold slots = %+v, %v", cold, err)
 	}
 	alt := langRel("ordinary-ita", "italian")

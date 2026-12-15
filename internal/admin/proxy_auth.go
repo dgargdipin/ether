@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/identity"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -103,6 +104,9 @@ func viewerConsolePath(p string) bool {
 }
 
 func (h *Handler) admitProxyConsole(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	if r.URL.Path == "/api/health" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		return r, true
+	}
 	p := h.deps.ProxyAuth
 	apiAfterSetup := strings.HasPrefix(r.URL.Path, "/api/") && h.deps.Config.Read().SetupComplete
 	required := apiAfterSetup && h.deps.Config.OperatorPolicy().ConsoleProxyKeyRequired()
@@ -124,6 +128,9 @@ func (h *Handler) admitProxyConsole(w http.ResponseWriter, r *http.Request) (*ht
 		}
 	}
 	if !required && p != nil && p.valid && apiAfterSetup {
+		if identity.IsOwnerAPICredential(tokenFromRequest(r)) {
+			return r, true // The owner API validates the credential before dispatch.
+		}
 		if owner, id := h.ownerAccess(r, tokenFromRequest(r)); owner {
 			return withAccess(r, Access{Owner: true, OwnerID: id, SetupComplete: true}), true
 		}

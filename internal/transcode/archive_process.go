@@ -8,10 +8,7 @@ import (
 	"time"
 )
 
-// Remux before segmenting so FFmpeg's H.264 parser derives fresh key flags
-// from the filtered bitstream. Filtering on the HLS output leaves the input
-// recovery-point key flags intact, allowing cuts on non-IDR pictures.
-func (m *Manager) startArchiveRun(ctx context.Context, spec runSpec, dir string, stdout, stderr *lineWriter) (Process, []string, error) {
+func (m *Manager) startArchiveRunFor(ctx context.Context, ffmpeg string, spec runSpec, dir string, stdout, stderr *lineWriter) (Process, []string, error) {
 	relay, err := newRawSocket()
 	if err != nil {
 		return nil, nil, err
@@ -24,7 +21,7 @@ func (m *Manager) startArchiveRun(ctx context.Context, spec runSpec, dir string,
 		"-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
 		"-hls_segment_options", fmt.Sprintf("pes_payload_size=0:mpegts_start_pid=%d", archiveVideoPID)}
 	args = append(args, hlsMuxArgs(spec)...)
-	muxer, err := m.runner.Start(Command{Path: m.ffmpeg, Args: args, Dir: dir, Stdout: stdout, Stderr: stderr, Background: true})
+	muxer, err := m.runner.Start(Command{Path: ffmpeg, Args: args, Dir: dir, Stdout: stdout, Stderr: stderr, Background: true})
 	if err != nil {
 		relay.close()
 		if muxer != nil {
@@ -42,11 +39,20 @@ func (m *Manager) startArchiveRun(ctx context.Context, spec runSpec, dir string,
 		return nil, args, err
 	}
 	filter := &archiveSEIWriter{dst: conn, from: archiveRecoveryPoint, to: archiveMaskedRecoveryPoint}
-	producerArgs := append(buildCodecArgs(spec),
-		"-bsf:v", "h264_mp4toannexb", "-streamid", fmt.Sprintf("0:%d", archiveVideoPID),
-		"-muxdelay", "0", "-f", "mpegts", "pipe:1")
-	producer, err := m.runner.Start(Command{Path: m.ffmpeg, Args: producerArgs, Dir: dir, Stdout: filter,
-		Stderr: &lineWriter{fn: stderr.fn}, Background: true})
+	startProducer := func(spec runSpec) (Process, []string, error) {
+		args := append(buildCodecArgs(spec),
+			"-bsf:v", "h264_mp4toannexb", "-streamid", fmt.Sprintf("0:%d", archiveVideoPID),
+			"-muxdelay", "0", "-f", "mpegts", "pipe:1")
+		proc, err := startHardwareCommand(ctx, m.runner, Command{Path: ffmpeg, Args: args, Dir: dir, Stdout: filter,
+			hardwareLoad: spec.hardwareLoad(), hardwareDevice: spec.Accel.Device, hardwareTry: true,
+			Stderr: &lineWriter{fn: stderr.fn}, Background: true})
+		return proc, args, err
+	}
+	producer, producerArgs, err := startProducer(spec)
+	if errors.Is(err, errVAAPIUHDDecodeBusy) {
+		spec.SoftwareDecode = true
+		producer, producerArgs, err = startProducer(spec)
+	}
 	if err != nil {
 		relay.close()
 		muxer.Stop()

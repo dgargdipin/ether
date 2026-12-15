@@ -65,7 +65,7 @@ func (i *instance) suggestions(w http.ResponseWriter, r *http.Request) {
 			i.pageWithCount(w, r, v, frontend.Page{Items: []frontend.Title{}, Total: 0}, offset, 0, "", &count)
 			return
 		}
-		rows, err = i.personalLibraryRows(r.Context(), v, device(r), viewID)
+		rows, _, err = i.personalLibraryRows(r.Context(), v, device(r), viewID)
 		if errors.Is(err, frontend.ErrNotFound) {
 			i.pageWithCount(w, r, v, frontend.Page{Items: []frontend.Title{}, Total: 0}, offset, 0, "", &count)
 			return
@@ -77,31 +77,40 @@ func (i *instance) suggestions(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	titles := []frontend.Title{}
-	seen := map[frontend.RatingKey]bool{}
-	wireTypes := map[frontend.MediaType]string{"movie": "movie", "show": "series", "season": "season", "episode": "episode"}
-	for _, row := range rows {
-		if !personalShelfCompatible(row) {
-			continue
+	collect := func(activity bool) ([]frontend.Title, bool) {
+		titles := []frontend.Title{}
+		seen := map[frontend.RatingKey]bool{}
+		hasTitles := false
+		for _, row := range rows {
+			if personalActivityRow(row) != activity || !personalShelfCompatible(row) {
+				continue
+			}
+			rowTitles := personalTitles(row)
+			hasTitles = hasTitles || len(rowTitles) > 0
+			for _, title := range rowTitles {
+				if seen[title.Key] {
+					continue
+				}
+				typ := strings.ToLower(mbItemType(title))
+				if typ == "" || len(types) > 0 && !types[typ] {
+					continue
+				}
+				mt, _ := mbMediaType(title)
+				if mt == "" {
+					mt = "unknown"
+				}
+				if len(media) > 0 && !media[strings.ToLower(mt)] {
+					continue
+				}
+				seen[title.Key] = true
+				titles = append(titles, title)
+			}
 		}
-		for _, title := range personalTitles(row) {
-			if seen[title.Key] {
-				continue
-			}
-			typ := wireTypes[title.Type]
-			if typ == "" || len(types) > 0 && !types[typ] {
-				continue
-			}
-			mt := "unknown"
-			if title.Type == "movie" || title.Type == "episode" {
-				mt = "video"
-			}
-			if len(media) > 0 && !media[mt] {
-				continue
-			}
-			seen[title.Key] = true
-			titles = append(titles, title)
-		}
+		return titles, hasTitles
+	}
+	titles, hasDiscovery := collect(false)
+	if !hasDiscovery {
+		titles, _ = collect(true)
 	}
 	total := 0
 	if count {

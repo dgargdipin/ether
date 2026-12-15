@@ -71,6 +71,9 @@ type User = core.User
 // LibraryID names one library (built-ins 1 = Movies, 2 = TV Shows).
 type LibraryID = core.LibraryID
 
+// MaxPageRows caps the number of rows on a Home or library page.
+const MaxPageRows = core.MaxPageRows
+
 // The built-in libraries.
 const (
 	LibraryMovies = core.LibraryMovies
@@ -151,29 +154,38 @@ func SourceLabel(s Source) string { return core.SourceLabel(s) }
 // queries and read results through these aliases.
 type BrowseQuery = core.BrowseQuery
 type CreditFilter = core.CreditFilter
+type RowPresentation = core.RowPresentation
 type Filter = core.Filter
 type FilterGroup = core.FilterGroup
 type StringFilter = core.StringFilter
 type SortOrder = core.SortOrder
 type SortSpec = core.SortSpec
+type BrowseSortTerm = core.BrowseSortTerm
 type HistoryEntry = core.HistoryEntry
 type HistoryQuery = core.HistoryQuery
+type HistoryCursor = core.HistoryCursor
 type HistoryCount = core.HistoryCount
 type WatchPage = core.WatchPage
 type TitleFacts = core.TitleFacts
 
 const (
-	SortAdded      = core.SortAdded
-	SortDuration   = core.SortDuration
-	SortPopularity = core.SortPopularity
-	SortPlayed     = core.SortPlayed
-	SortLastViewed = core.SortLastViewed
-	SortRating     = core.SortRating
-	SortReleased   = core.SortReleased
-	SortTitle      = core.SortTitle
-	SortIndex      = core.SortIndex
-	SortUpdated    = core.SortUpdated
-	SortYear       = core.SortYear
+	SortAdded              = core.SortAdded
+	SortDuration           = core.SortDuration
+	SortPopularity         = core.SortPopularity
+	SortKey                = core.SortKey
+	SortPlayed             = core.SortPlayed
+	SortLastViewed         = core.SortLastViewed
+	SortPlaylistMediaCount = core.SortPlaylistMediaCount
+	SortPlaylistViewCount  = core.SortPlaylistViewCount
+	SortRating             = core.SortRating
+	SortReleased           = core.SortReleased
+	SortTitle              = core.SortTitle
+	SortPlayCount          = core.SortPlayCount
+	SortAlbumCount         = core.SortAlbumCount
+	SortIndex              = core.SortIndex
+	SortRandom             = core.SortRandom
+	SortUpdated            = core.SortUpdated
+	SortYear               = core.SortYear
 )
 
 // Catalogue key kinds and constructors stay owned by core. Adapters compare
@@ -212,6 +224,12 @@ type RangeRepresentation = core.RangeRepresentation
 type DirectSourceLink = core.DirectSourceLink
 type DirectDeliverer = core.DirectDeliverer
 
+func NoteMediaRelay(playback Playback, sessionID, reason string) {
+	core.NoteMediaRelay(playback, sessionID, reason)
+}
+
+type MediaRedirector = core.MediaRedirector
+
 var WithRangeResponse = core.WithRangeResponse
 var IsGrantCredential = core.IsGrantCredential
 var IsAPIKeyCredential = core.IsAPIKeyCredential
@@ -248,3 +266,8 @@ type HLSPreparationEvent = core.HLSPreparationEvent
 
 // VersionIneligibleError reports a terminal client delivery refusal for a version.
 type VersionIneligibleError = core.VersionIneligibleError
+
+// OutputGeometry returns the encoded square-pixel size at the height cap.
+func OutputGeometry(video *StreamInfo, maxHeight int) (int, int) {
+	return core.VideoOutputGeometry(video, maxHeight)
+}

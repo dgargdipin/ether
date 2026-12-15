@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/stream"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -60,6 +61,56 @@ func TestArrDownloadCachedTorrentFiles(t *testing.T) {
 		if file.Release.InfoHash != hash || file.Release.Target.ExactFile != file.Name {
 			t.Fatalf("file not pinned to its original torrent member: %+v", file)
 		}
+	}
+}
+
+// TestArrDownloadAddIsUnmarkedPlay drives a Sonarr/Radarr grab through the
+// download client's Add down to the debrid add gate: the census must count
+// it as a Play no marker vouches for. If a marker is added upstream, this
+// fails: update the census notes (Keep step 1) with it.
+func TestArrDownloadAddIsUnmarkedPlay(t *testing.T) {
+	const hash = "1123456789012345678901234567890123456789"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/torrents/checkcached":
+			fmt.Fprintf(w, `{"success":true,"data":{"%s":{}}}`, hash)
+		case "/torrents/mylist":
+			if r.URL.Query().Get("id") == "" {
+				io.WriteString(w, `{"success":true,"data":[]}`)
+				return
+			}
+			fmt.Fprintf(w, `{"success":true,"data":{"id":92,"hash":"%s","name":"Example.2024.1080p","download_present":true,"download_finished":true,"files":[{"id":0,"name":"Example.2024.1080p.mkv","size":9999999,"mimetype":"video/x-matroska"}]}}`, hash)
+		case "/torrents/createtorrent":
+			io.WriteString(w, `{"success":true,"data":{"torrent_id":92}}`)
+		case "/torrents/requestdl":
+			fmt.Fprintf(w, `{"success":true,"data":"http://%s/media.mkv"}`, r.Host)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	svc := debrid.NewService(config.Debrid{CachedOnly: true, Providers: []config.DebridProvider{
+		{ID: "torbox", Kind: "torbox", Name: "Test TorBox", APIKey: "test-key", Enabled: true},
+	}}, debrid.Options{ProviderOptions: debrid.ProviderOptions{BaseURL: server.URL, HTTPClient: server.Client()}})
+	row := config.ArrIntegration{ID: "home", Kind: "radarr", Mode: "full",
+		DownloadClient: config.ArrDownloadClient{CompletedPath: t.TempDir(), RemotePath: "/downloads", EtherURL: "http://ether.test"}}
+	downloads := &arrdownload.Service{DB: store.OpenTest(t), Source: arrDownloadSource{app: &App{debrid: svc}},
+		Lookup: func(id string) (config.ArrIntegration, bool) { return row, id == row.ID }}
+	ctx := context.Background()
+	if _, err := downloads.Secret(ctx, row.ID); err != nil {
+		t.Fatal(err)
+	}
+	c, ok := downloads.Connection(ctx, row.ID)
+	if !ok {
+		t.Fatal("no download connection")
+	}
+	before := lane.Unmarked(lane.SiteAcquireAdd)
+	if _, err := downloads.Add(ctx, c, arrdownload.Grab{Protocol: core.ProtocolTorrent,
+		URL: "magnet:?xt=urn:btih:" + hash + "&dn=Example.2024.1080p"}); err != nil {
+		t.Fatal(err)
+	}
+	if lane.Unmarked(lane.SiteAcquireAdd) == before {
+		t.Fatal("the download client's add was not counted as unmarked Play at the add gate")
 	}
 }
 

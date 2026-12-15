@@ -83,11 +83,9 @@ function MDBListAccount({ viewerId }: { viewerId: number }) {
   const st = status.data;
   const connected = st.connected && !st.needsReconnect;
   return (
-    <SettingsSection
-      title="MDBList"
-      description={t("Imports this viewer's watched history and sends what they finish.")}
-    >
+    <SettingsSection title="MDBList">
       <SettingsRow
+        setting="viewer-mdblist-connection"
         title={t("Connection")}
         description={
           st.connected
@@ -115,6 +113,7 @@ function MDBListAccount({ viewerId }: { viewerId: number }) {
       />
       {!connected ? (
         <SettingsRow
+          setting="viewer-mdblist-api-key"
           title={t("API key")}
           description={t(
             "Paste this viewer's MDBList API key from MDBList Preferences. It is stored encrypted and sent only to MDBList.",
@@ -147,6 +146,7 @@ function MDBListAccount({ viewerId }: { viewerId: number }) {
       ) : null}
       {connected ? (
         <SettingsRow
+          setting="viewer-mdblist-sync-history"
           title={t("Sync history")}
           description={t(
             "Imports existing watched history once. Ongoing sync sends what this viewer finishes and never removes watched items.",

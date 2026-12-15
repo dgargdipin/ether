@@ -1,6 +1,7 @@
 package speech
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -12,8 +13,9 @@ import (
 )
 
 type wavChunk struct {
-	path   string
-	offset time.Duration
+	path     string
+	offset   time.Duration
+	duration time.Duration
 }
 
 // ExtractWAV writes 16 kHz mono PCM wav for input (a file or URL ffmpeg can read).
@@ -32,8 +34,10 @@ func ExtractWAV(ctx context.Context, ffmpegPath, input string) (path string, cle
 	cleanup = func() { _ = os.Remove(name) }
 	cmd := mediaproc.CommandContext(ctx, mediaproc.EncodeTimeout, ffmpegPath,
 		"-hide_banner", "-loglevel", "error",
+		// Rebase to the media's playback origin and keep that clock in PCM.
+		"-copyts", "-start_at_zero",
 		"-i", input,
-		"-vn", "-ac", "1", "-ar", "16000",
+		"-vn", "-ac", "1", "-af", "aresample=16000:async=1:first_pts=0",
 		"-f", "wav", "-y", name,
 	)
 	out, err := cmd.CombinedOutput()
@@ -79,7 +83,7 @@ func splitWAV(path string, span time.Duration) (chunks []wavChunk, cleanup func(
 		}
 	}
 	if len(data) <= spanBytes {
-		return []wavChunk{{path: path}}, cleanup, nil
+		return []wavChunk{{path: path, duration: pcmDuration(len(data), rate)}}, cleanup, nil
 	}
 	for off := 0; off < len(data); off += spanBytes {
 		end := off + spanBytes
@@ -96,20 +100,28 @@ func splitWAV(path string, span time.Duration) (chunks []wavChunk, cleanup func(
 			cleanup()
 			return nil, nil, err
 		}
-		if err := writePCM(tmp, data[off:end], rate); err != nil {
-			tmp.Close()
+		temps = append(temps, tmp.Name())
+		writeErr := writePCM(tmp, data[off:end], rate)
+		closeErr := tmp.Close()
+		if err := cmp.Or(writeErr, closeErr); err != nil {
 			cleanup()
 			return nil, nil, err
 		}
-		tmp.Close()
-		temps = append(temps, tmp.Name())
-		chunks = append(chunks, wavChunk{path: tmp.Name(), offset: time.Duration(off/bytesPerSec) * time.Second})
+		chunks = append(chunks, wavChunk{
+			path:     tmp.Name(),
+			offset:   pcmDuration(off, rate),
+			duration: pcmDuration(end-off, rate),
+		})
 	}
 	if len(chunks) == 0 {
 		cleanup()
 		return nil, nil, fmt.Errorf("speech wav was empty")
 	}
 	return chunks, cleanup, nil
+}
+
+func pcmDuration(size, rate int) time.Duration {
+	return time.Duration(size/2) * time.Second / time.Duration(rate)
 }
 
 func readPCM(r io.Reader) (pcm []byte, rate int, err error) {

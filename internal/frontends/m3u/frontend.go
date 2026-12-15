@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/liveguide"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/xmltv"
@@ -85,8 +86,10 @@ func (i *instance) Handler() http.Handler {
 		i.router.ServeHTTP(w, r)
 	})
 }
+func (Frontend) ReservedPaths() []string { return []string{"/m3u"} }
+
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: "/m3u"}}
+	return frontend.SharedListenerSpecs(Frontend{}.ReservedPaths())
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {
@@ -182,13 +185,13 @@ func orderExportGuide(channels []frontend.LiveChannel, rows []frontend.LiveProgr
 	}
 	position := func(index int) int { return positions[rows[index].ChannelID] }
 	result := make([]frontend.LiveProgramme, 0, len(rows))
-	seen := make(map[guideProgrammeKey]bool, len(rows))
+	seen := make(map[liveguide.AiringKey]bool, len(rows))
 	var collect func([]int, int, int, time.Time, time.Time) error
 	collect = func(indices []int, first, last int, from, until time.Time) error {
 		if len(indices) < q.Limit {
 			for _, index := range indices {
 				p := rows[index]
-				if key := programmeKey(p); !seen[key] {
+				if key := liveguide.Key(p); !seen[key] {
 					seen[key] = true
 					result = append(result, p)
 				}
@@ -232,59 +235,8 @@ func orderExportGuide(channels []frontend.LiveChannel, rows []frontend.LiveProgr
 	return result, err
 }
 
-type guideProgrammeKey struct {
-	channel, id, title string
-	start, end         int64
-}
-
-func programmeKey(p frontend.LiveProgramme) guideProgrammeKey {
-	return guideProgrammeKey{p.ChannelID, p.ID, p.Title, p.Start.UnixNano(), p.End.UnixNano()}
-}
-
-// collectGuide divides capped responses until each subquery is complete. A
-// programme crossing a time split is returned only once.
 func (i *instance) collectGuide(ctx context.Context, viewer *frontend.Viewer, query frontend.LiveGuideQuery) ([]frontend.LiveProgramme, error) {
-	if len(query.Channels) == 0 {
-		return nil, nil
-	}
-	seen := make(map[guideProgrammeKey]bool)
-	var result []frontend.LiveProgramme
-	var collect func(frontend.LiveGuideQuery) error
-	collect = func(q frontend.LiveGuideQuery) error {
-		page, err := i.host.LiveTV.Guide(ctx, viewer, q)
-		if err != nil {
-			return err
-		}
-		if len(page) >= q.Limit {
-			left, right := q, q
-			if len(q.Channels) > 1 {
-				middle := len(q.Channels) / 2
-				left.Channels, right.Channels = q.Channels[:middle], q.Channels[middle:]
-			} else {
-				if q.Until.Sub(q.From) <= time.Second {
-					return errors.New("guide result exceeds capacity")
-				}
-				middle := q.From.Add(q.Until.Sub(q.From) / 2)
-				left.Until, right.From = middle, middle
-			}
-			if err := collect(left); err != nil {
-				return err
-			}
-			return collect(right)
-		}
-		for _, p := range page {
-			key := programmeKey(p)
-			if !seen[key] {
-				seen[key] = true
-				result = append(result, p)
-			}
-		}
-		return nil
-	}
-	if err := collect(query); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return liveguide.Collect(ctx, viewer, query, i.host.LiveTV.Guide)
 }
 
 func (i *instance) image(w http.ResponseWriter, r *http.Request) {

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
@@ -40,12 +42,14 @@ func (a *App) buildLiveTV() error {
 	if a.tmdb != nil {
 		imageURL = a.tmdb.ImageURL
 	}
-	svc, err := livetv.New(livetv.Options{OperatorPolicy: a.cfg.OperatorPolicy(), ActivityChanged: a.onair.SetEnabled, SessionsChanged: a.notifySessionsChanged, SessionExpired: func(playID string) {
+	svc, err := livetv.New(livetv.Options{CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
+		return identity.CheckLivePIN(ctx, a.db, viewer, pin)
+	}, OperatorPolicy: a.cfg.OperatorPolicy(), ActivityChanged: a.onair.SetEnabled, SessionsChanged: a.notifySessionsChanged, SessionExpired: func(playID string) {
 		if playID == "" || a.frontends == nil || a.frontends.broker == nil {
 			return
 		}
 		broker := a.frontends.broker
-		a.background.start(func(parent context.Context) {
+		a.background.Start(func(parent context.Context) {
 			ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 			defer cancel()
 			broker.CleanupStoppedLive(ctx, playID)
@@ -56,7 +60,7 @@ func (a *App) buildLiveTV() error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if err := a.stats.Record(ctx, p, ended, problem); err != nil {
+		if err := a.stats.QueueRecord(ctx, p, ended, problem); err != nil {
 			a.log.Warn("record live tv stats", "err", err)
 		}
 	}, RemoteUploadCap: a.remoteUploadCap, SourcesChanged: func() {
@@ -105,6 +109,7 @@ func (a *App) buildLiveTV() error {
 	}, TimeshiftMinutes: func() int { return a.cfg.Read().LiveTV.EffectiveTimeshiftMinutes() },
 		TimeshiftBudgetBytes: func() int64 { return a.cfg.Read().EffectiveCache().BudgetBytes },
 		TimeshiftDir:         a.cfg.Read().Transcode.TempDir,
+		DVR:                  a.liveTVDVRSettings,
 	})
 	if err != nil {
 		return err
@@ -128,6 +133,34 @@ func (a *App) subscribeLiveTVConfig(svc *livetv.Service) {
 		}
 		svc.RequestGuideRefresh()
 	})
+}
+
+// liveTVDVRSettings maps the owner's recording settings onto the Live TV
+// service. Recordings default to a folder in the data directory.
+func (a *App) liveTVDVRSettings() livetv.DVRSettings {
+	c := a.cfg.Read().LiveTV.DVR
+	dir := c.Path
+	if dir == "" {
+		dir = filepath.Join(a.opts.DataDir, "recordings")
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	const gb = int64(1) << 30
+	minFree := int64(10) * gb
+	switch {
+	case c.MinFreeGB < 0:
+		minFree = 0
+	case c.MinFreeGB > 0:
+		minFree = int64(c.MinFreeGB) * gb
+	}
+	return livetv.DVRSettings{
+		Dir:          dir,
+		PrePad:       time.Duration(c.PrePadSeconds) * time.Second,
+		PostPad:      time.Duration(c.PostPadSeconds) * time.Second,
+		MaxBytes:     int64(c.MaxGB) * gb,
+		MinFreeBytes: minFree,
+	}
 }
 
 // liveTVInputUser supplies source identity only after admin auth has admitted

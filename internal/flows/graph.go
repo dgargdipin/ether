@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/jsonvalue"
 )
 
 // SchemaVersion is the current wire format version for Graph JSON.
@@ -208,7 +210,7 @@ func DecodeConfig[T any](n Node) (T, error) {
 	if len(n.Config) == 0 {
 		return cfg, nil
 	}
-	if err := json.Unmarshal(n.Config, &cfg); err != nil {
+	if err := jsonvalue.Unmarshal(n.Config, &cfg); err != nil {
 		return cfg, fmt.Errorf("flows: decode %s config for node %q: %w", n.Kind, n.ID, err)
 	}
 	return cfg, nil

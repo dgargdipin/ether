@@ -3,6 +3,7 @@ package plex
 import (
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/go-chi/chi/v5"
@@ -31,4 +32,20 @@ func RouteInventory() frontend.RouteInventory {
 		return routes[i].Pattern < routes[j].Pattern
 	})
 	return frontend.RouteInventory{Available: true, Routes: routes}
+}
+
+// ReservedPaths reports the root namespaces in the Plex registration tree.
+func (Frontend) ReservedPaths() []string {
+	var paths []string
+	for _, route := range RouteInventory().Routes {
+		root := frontend.RouteRoot(route.Pattern)
+		if root == transcodeRoot {
+			for _, kind := range strings.Split(transcodeTypes, "|") {
+				paths = append(paths, "/"+kind)
+			}
+			continue
+		}
+		paths = append(paths, root)
+	}
+	return paths
 }

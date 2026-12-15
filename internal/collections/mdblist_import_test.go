@@ -298,6 +298,17 @@ func TestMDBListRebuildReadsSavedOrderAndNewTitles(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Fatalf("collection keys = %v, want %v", got, want)
 		}
+		items, builtAt, err := svc.SavedBuild(ctx, saved.ID)
+		if err != nil || builtAt.IsZero() {
+			t.Fatalf("saved build time = %v, error = %v", builtAt, err)
+		}
+		got = got[:0]
+		for _, item := range items {
+			got = append(got, item.Key)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("saved build keys = %v, want %v", got, want)
+		}
 	}
 	if built := svc.RunDue(ctx); built != 1 {
 		t.Fatalf("initial scheduled build count = %d", built)
@@ -314,4 +325,8 @@ func TestMDBListRebuildReadsSavedOrderAndNewTitles(t *testing.T) {
 		t.Fatalf("rebuilt count = %d, warnings = %v", rebuilt.ItemCount, rebuilt.Warnings)
 	}
 	check(core.MovieKey(42565), core.MovieKey(28966), core.MovieKey(82474), core.MovieKey(102384))
+	preview, err := svc.PreviewBuild(ctx, sp, 1)
+	if err != nil || len(preview.Items) != 1 || len(preview.BuildItems) != 4 {
+		t.Fatalf("preview with a one-poster display limit = %+v, error = %v", preview, err)
+	}
 }

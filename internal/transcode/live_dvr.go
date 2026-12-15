@@ -13,7 +13,7 @@ import (
 // LiveDVREvict applies the continuous encoder's rolling retention rule.
 // The live suffix stays available independently of the disk history.
 func LiveDVREvict(count, liveCount int, oldestEnd, newestEnd, window time.Duration) bool {
-	return count > 1 && (window == 0 && count > liveCount || window > 0 && newestEnd-oldestEnd >= window)
+	return count > max(1, liveCount) && (window == 0 || window > 0 && newestEnd-oldestEnd >= window)
 }
 
 // LiveDVRCache shares a byte budget across active live outputs on this node.

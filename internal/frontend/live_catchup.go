@@ -29,6 +29,18 @@ type CatchUpInfo struct {
 	Decision                          Decision
 }
 
+type catchUpProgressSessionKey struct{}
+
+// WithCatchUpProgressSession binds a timeline report to the archive serving it.
+func WithCatchUpProgressSession(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, catchUpProgressSessionKey{}, id)
+}
+
+func CatchUpProgressSession(ctx context.Context) string {
+	id, _ := ctx.Value(catchUpProgressSessionKey{}).(string)
+	return id
+}
+
 var ErrInvalidCatchUpRange = errors.New("invalid catch-up range")
 
 type CatchUpError struct {
@@ -57,6 +69,17 @@ type LiveCatchUp interface {
 	ServeCatchUpTS(http.ResponseWriter, *http.Request, string, *User)
 }
 
+// CatchUpPlaybackFailureRecorder records an archive play that failed before a stream opened.
+type CatchUpPlaybackFailureRecorder interface {
+	RecordCatchUpPlaybackFailure(context.Context, *Viewer, ClientCaps, string, error)
+}
+
+func RecordCatchUpPlaybackFailure(ctx context.Context, live LiveTV, viewer *Viewer, caps ClientCaps, title string, err error) {
+	if recorder, ok := live.(CatchUpPlaybackFailureRecorder); ok {
+		recorder.RecordCatchUpPlaybackFailure(ctx, viewer, caps, title, err)
+	}
+}
+
 // LiveCatchUpCapability reads the authorized archive window without building channel wire metadata.
 type LiveCatchUpCapability interface {
 	LiveCatchUpMaxDays(context.Context, *Viewer) (int, error)
@@ -67,4 +90,14 @@ func ArchiveFlags(days int, start, end, now time.Time) (catchUp, startOver bool)
 		return false, false
 	}
 	return !end.After(now), end.After(now)
+}
+
+// CatchUpSampleWriter persists an airing sample and reports out-of-range
+// positions that legacy timelines intentionally ignore.
+type CatchUpSampleWriter interface {
+	WriteCatchUpSample(context.Context, *Viewer, string, time.Duration, string) error
+}
+
+func CatchUpProgressInRange(offset, duration time.Duration) bool {
+	return duration <= 0 || offset-duration <= 2*time.Second
 }

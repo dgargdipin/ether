@@ -5,6 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
+	"strings"
+
+	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -29,11 +33,20 @@ func (s *Studio) OpenStorage(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 		var p Project
-		if err = json.Unmarshal([]byte(raw), &p); err != nil {
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.UseNumber()
+		// Decode the full stored value and keep settings numbers exact.
+		if err = decoder.Decode(&p); err != nil {
 			return fmt.Errorf("restore Studio draft: %w", err)
+		}
+		if err = decoder.Decode(new(any)); err != io.EOF {
+			return fmt.Errorf("restore Studio draft: unexpected content after project")
 		}
 		if p.ID == "" || p.Files == nil {
 			return fmt.Errorf("restore Studio draft: missing identity or files")
+		}
+		if man, err := plugins.ParseManifest([]byte(p.Files["manifest.json"])); err == nil {
+			p.updatePageDefaults(man)
 		}
 		p.kv = map[string][]byte{}
 		p.collections = map[string]json.RawMessage{}

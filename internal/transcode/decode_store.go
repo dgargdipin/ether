@@ -27,7 +27,7 @@ type capabilityRetry struct {
 	attempts int
 }
 
-// Hash on first demand. Build bytes distinguish differently patched FFmpeg
+// Build bytes distinguish differently patched FFmpeg
 // binaries with the same version.
 func (c *decodeProbeCache) identifyBuild() {
 	if c.db == nil {
@@ -39,17 +39,24 @@ func (c *decodeProbeCache) identifyBuild() {
 			return // Never persist against an unverified device identity.
 		}
 	}
-	f, err := os.Open(c.ffmpeg)
+	if build := capabilityBinaryHash(c.ffmpeg); build != "" {
+		c.mu.Lock()
+		c.build = build
+		c.mu.Unlock()
+	}
+}
+
+func capabilityBinaryHash(path string) string {
+	f, err := os.Open(path)
 	if err != nil {
-		return
+		return ""
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err = io.Copy(h, f); err == nil {
-		c.mu.Lock()
-		c.build = hex.EncodeToString(h.Sum(nil))
-		c.mu.Unlock()
+	if _, err = io.Copy(h, f); err != nil {
+		return ""
 	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Version 4 retires all results written by the runtime-rejection logic.

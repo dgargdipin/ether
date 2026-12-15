@@ -192,3 +192,16 @@ func TestFormatRegexTimeoutRejectsOnlyThatRelease(t *testing.T) {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 }
+
+func TestBudgetRefusalFallsThroughToSD(t *testing.T) {
+	hd := movieReleases()[1]
+	sd := rel("sd", "The.Signal.1999.480p.WEB-DL.H264-GRP", 1400)
+	idx := flakyFetchIndexer{fakeIndexer: &fakeIndexer{releases: []core.Release{hd, sd}}, down: hd.ID}
+	s := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+	t.Cleanup(func() { _ = s.Close() })
+
+	res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
+	if err != nil || res == nil || res.Release.ID != sd.ID {
+		t.Fatalf("expected SD fallback after budget refusal, got %v, %v", res, err)
+	}
+}

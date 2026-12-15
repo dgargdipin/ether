@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,108 @@ func TestQueryTitlesDropPunctuationAndFoldAccents(t *testing.T) {
 			if r == ':' {
 				t.Fatalf("query %q keeps a colon", g)
 			}
+		}
+	}
+}
+
+func TestQueryTitlesKeepJapaneseVoicedMarks(t *testing.T) {
+	got := queryTitles(core.SearchRequest{Title: "Made in Abyss", OriginalTitle: "メイドインアビス"})
+	want := []string{"Made in Abyss", "メイドインアビス"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("queryTitles = %q, want %q", got, want)
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"メイドインアビス", "メイドインアビス"},
+		{"無職転生 ～異世界行ったら本気だす～", "無職転生 ～異世界行ったら本気だす～"},
+		{"Re:ゼロから始める異世界生活", "Re:ゼロから始める異世界生活"},
+		{"Anéis", "Aneis"},
+		{"Pokémon ポケモン", "Pokemon ポケモン"},
+		{"Ёлки", "Елки"},
+		{"Αθήνα", "Αθηνα"},
+		{"ガラス", "ガラス"},
+	} {
+		if got := foldSearchTitle(tc.in); got != tc.want {
+			t.Errorf("foldSearchTitle(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// Titles in other scripts clean and fold exactly as before; the expected
+// values are the output of the previous cleanSearchTitle and
+// foldSearchTitle.
+func TestSearchTitleOtherScriptsUnchanged(t *testing.T) {
+	for _, tc := range []struct{ in, clean, fold string }{
+		{"\u0938\u095c\u0915", "\u0938\u095c\u0915", "\u0938\u0921\u0915"},         // सड़क, precomposed ड़
+		{"\u0938\u0921\u093c\u0915", "\u0938\u0921 \u0915", "\u0938\u0921 \u0915"}, // सड़क, ड + nukta
+		{"सड़क", "सड क", "सड क"},
+		{"दिलवाले दुल्हनिया ले जाएँगे", "द लव ल द ल हन य ल ज ए ग", "द लव ल द ल हन य ल ज ए ग"},
+		{"ฉลาดเกมส์โกง", "ฉลาดเกมส โกง", "ฉลาดเกมส โกง"},
+		{"พี่มาก..พระโขนง", "พ มาก พระโขนง", "พ มาก พระโขนง"},
+		{"الرسالة", "الرسالة", "الرسالة"},
+		{"مُسَلْسَل", "م س ل س ل", "م س ل س ل"},
+		{"Ёлки", "Ёлки", "Елки"},
+		{"Брат 2", "Брат 2", "Брат 2"},
+		{"Αθήνα", "Αθήνα", "Αθηνα"},
+		{"Ζορμπάς ο Έλληνας", "Ζορμπάς ο Έλληνας", "Ζορμπας ο Ελληνας"},
+		{"Amélie", "Amélie", "Amelie"},
+		{"Crème de la Crème", "Crème de la Crème", "Creme de la Creme"},
+		{"Pokémon: Mewtwo Strikes Back", "Pokémon Mewtwo Strikes Back", "Pokemon Mewtwo Strikes Back"},
+		{"Spider-Man: No Way Home", "Spider-Man No Way Home", "Spider-Man No Way Home"},
+		{"Ocean's Eleven", "Oceans Eleven", "Oceans Eleven"},
+		{"Fast & Furious", "Fast & Furious", "Fast & Furious"},
+		{"Señor Ávila", "Señor Ávila", "Senor Avila"},
+		{"Ça", "Ça", "Ca"},
+		{"Đất Rừng Phương Nam", "Đất Rừng Phương Nam", "Đat Rung Phuong Nam"},
+		{"기생충", "기생충", "기생충"},
+		{"寄生獣", "寄生獣", "寄生獣"},
+	} {
+		c := cleanSearchTitle(tc.in)
+		if f := foldSearchTitle(c); c != tc.clean || f != tc.fold {
+			t.Errorf("%q: clean %q fold %q, want %q and %q", tc.in, c, f, tc.clean, tc.fold)
+		}
+	}
+	if got, want := queryTitles(core.SearchRequest{Title: "\u0938\u095c\u0915"}), []string{"\u0938\u095c\u0915", "\u0938\u0921\u0915"}; !slices.Equal(got, want) {
+		t.Errorf("queryTitles(सड़क) = %q, want %q", got, want)
+	}
+}
+
+// A decomposed kana title ("カ" + U+3099 for "ガ") is one word, not "カ ラス".
+// A title of hyphens only is still searched, as before.
+func TestQueryTitlesHyphenOnlyTitle(t *testing.T) {
+	for _, title := range []string{"-", "- -"} {
+		if got := queryTitles(core.SearchRequest{Title: title}); !slices.Equal(got, []string{title}) {
+			t.Errorf("queryTitles(%q) = %q, want [%q]", title, got, title)
+		}
+	}
+}
+
+func TestQueryTitlesComposeDecomposedKana(t *testing.T) {
+	if got := queryTitles(core.SearchRequest{Title: "\u30ab\u3099\u30e9\u30b9"}); !slices.Equal(got, []string{"ガラス"}) {
+		t.Fatalf("queryTitles = %q, want [ガラス]", got)
+	}
+}
+
+func TestQueryTitlesTrimHyphensAtWordEdges(t *testing.T) {
+	got := queryTitles(core.SearchRequest{Title: "Re:ZERO -Starting Life in Another World-"})
+	if len(got) == 0 || got[0] != "Re ZERO Starting Life in Another World" {
+		t.Fatalf("queryTitles = %q, want first %q", got, "Re ZERO Starting Life in Another World")
+	}
+	for _, g := range got {
+		for _, w := range strings.Fields(g) {
+			if strings.HasPrefix(w, "-") || strings.HasSuffix(w, "-") {
+				t.Fatalf("query %q has a word with an edge hyphen: %q", g, w)
+			}
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"Spider-Man: Into the Spider-Verse", "Spider-Man Into the Spider-Verse"},
+		{"Re-Zero - Shin Henshuu-ban", "Re-Zero Shin Henshuu-ban"},
+		{"-", "-"},
+		{"- -", "- -"},
+		{"Planet -196", "Planet 196"},
+	} {
+		if got := cleanSearchTitle(tc.in); got != tc.want {
+			t.Errorf("cleanSearchTitle(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
@@ -115,7 +218,7 @@ func TestUsenetEpisodeSearchFallsBackToSubtitleAliasSeasonPack(t *testing.T) {
 		Enabled:  true,
 	}, nil, Options{})
 
-	// Speculative search must still spend only 1 primary query.
+	// Detail discovery must still spend only 1 primary query.
 	req1 := core.SearchRequest{
 		Type:              core.TypeEpisode,
 		IDs:               core.IDs{TMDB: 85937, TVDB: 348545, IMDB: "tt9335498"},
@@ -128,16 +231,16 @@ func TestUsenetEpisodeSearchFallsBackToSubtitleAliasSeasonPack(t *testing.T) {
 		AbsoluteEpisode:   1,
 		Anime:             true,
 	}
-	warm := core.WithUnattendedSearch(core.WithIndexerPurpose(context.Background(), core.IndexerPurposeWarmup))
-	res, err := cl.Search(warm, req1)
+	detail := core.WithIndexerPurpose(t.Context(), core.IndexerPurposeDetail)
+	res, err := cl.Search(detail, req1)
 	if err != nil {
-		t.Fatalf("speculative Search error: %v", err)
+		t.Fatalf("detail Search error: %v", err)
 	}
 	if len(res) != 0 {
-		t.Fatalf("speculative Search got %d releases, want 0", len(res))
+		t.Fatalf("detail Search got %d releases, want 0", len(res))
 	}
 	if got := hits.Load(); got != 1 {
-		t.Fatalf("speculative Search made %d hits, want 1", got)
+		t.Fatalf("detail Search made %d hits, want 1", got)
 	}
 
 	// Active Play search falls back to validated subtitle alias + S01 season pack
@@ -221,7 +324,7 @@ func TestRescueAttemptsKeepAlternativeEpisodeQueriesBeforeSeasonPacks(t *testing
 			Episode:           674,
 			Released:          time.Date(2024, 11, 15, 0, 0, 0, 0, time.UTC),
 		}
-		attempts := cl.rescueAttempts(req, &Caps{})
+		attempts := cl.rescueAttempts(req, &Caps{}, false)
 		altIdx, packIdx := -1, -1
 		for i, a := range attempts {
 			if a.Get("q") == "I Live Alone S01E674" && altIdx < 0 {

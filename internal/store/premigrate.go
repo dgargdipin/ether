@@ -85,7 +85,8 @@ func removeOlderPreMigrate(dst string) {
 
 // sweepPreMigrate removes numbered .pre-migrate.bak.* leftovers from earlier
 // releases and retires the single .pre-migrate.bak snapshot once the migrated
-// database has run cleanly for PreMigrateMaxAge. Snapshots marked .incomplete
+// database has run cleanly for PreMigrateMaxAge. Call only after quick_check
+// passes. Snapshots marked .incomplete
 // or needed after rolling back to an older binary (SchemaAhead) are kept.
 func sweepPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time) {
 	if path == "" || path == ":memory:" {
@@ -97,7 +98,7 @@ func sweepPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time
 	if err != nil || now.Sub(st.ModTime()) <= PreMigrateMaxAge {
 		return
 	}
-	if _, err := os.Stat(dst + preMigrateIncomplete); err == nil {
+	if _, err := os.Stat(dst + preMigrateIncomplete); !errors.Is(err, fs.ErrNotExist) {
 		return
 	}
 	if db != nil {
@@ -166,7 +167,7 @@ const preMigrateIncomplete = ".incomplete"
 // hand. files are stored next to it. Everything is written to temporary
 // names first and renamed into place; all of it is owner-only like the
 // database. It reports whether a snapshot was written. Callers treat errors as
-// non-fatal and call finishPreMigrate once Migrate succeeds.
+// non-fatal and call verifyPreMigrate once Migrate succeeds.
 func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []migration, files []SnapshotFile, progress func(Progress)) (bool, error) {
 	pending, err := pendingMigrations(ctx, db, ms)
 	if err != nil || pending == 0 {
@@ -266,8 +267,57 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	return true, nil
 }
 
-// finishPreMigrate records that migrations for the database at path
-// completed, so the next upgrade takes a fresh snapshot.
+// reopenAfterMigrationCheckpoint checks the main file after writing back the
+// migration WAL. A check through SQLite before that point can see a healthy
+// page 1 in the WAL even if the main file has a damaged header. Close the
+// startup pool before reading the header so the raw file close cannot release
+// SQLite's POSIX locks. The server still holds the data directory lock.
+func reopenAfterMigrationCheckpoint(ctx context.Context, db *sql.DB, path, dsn string) (*sql.DB, error) {
+	marker := path + PreMigrateSuffix + preMigrateIncomplete
+	if _, err := os.Stat(marker); errors.Is(err, fs.ErrNotExist) {
+		return db, nil
+	} else if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("read migration recovery marker: %w", err)
+	}
+	if err := CheckpointFull(ctx, db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("finish writing the migrated database: %w", err)
+	}
+	if err := db.Close(); err != nil {
+		return nil, fmt.Errorf("close migrated database: %w", err)
+	}
+	newDB, err := checkSQLiteStartupFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if newDB {
+		return nil, fmt.Errorf("database file is not a database: %s is missing or empty after migration", path)
+	}
+	return sql.Open("sqlite-cached", dsn)
+}
+
+// verifyPreMigrate checks both a newly migrated database and a prior run
+// interrupted before verification, even when no migrations remain pending.
+func verifyPreMigrate(ctx context.Context, db *sql.DB, path string) error {
+	marker := path + PreMigrateSuffix + preMigrateIncomplete
+	if _, err := os.Stat(marker); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("read migration recovery marker: %w", err)
+	}
+	result, err := QuickCheck(ctx, db)
+	if err != nil {
+		return fmt.Errorf("check migrated database: %w", err)
+	}
+	if !result.OK {
+		return &CorruptionError{Integrity: result}
+	}
+	finishPreMigrate(path)
+	return nil
+}
+
+// finishPreMigrate clears the marker after a successful check.
 func finishPreMigrate(path string) {
 	_ = os.Remove(path + PreMigrateSuffix + preMigrateIncomplete)
 }

@@ -38,6 +38,14 @@ func (m *Manager) FeedSources() []core.ReleaseFeed {
 		}
 		c.capsMu.Unlock()
 		anime := animeOnly(cfg, caps)
+		movies, tv := recentMovieAndTVCategories(cfg)
+		var mediaTypes []core.MediaType
+		if len(supportedCategories(movies, caps)) > 0 {
+			mediaTypes = append(mediaTypes, core.TypeMovie)
+		}
+		if len(supportedCategories(tv, caps)) > 0 {
+			mediaTypes = append(mediaTypes, core.TypeEpisode)
+		}
 		categories := supportedCategories(recentCategories(cfg), caps)
 		feedLimit := maxDailyFeedHits
 		if cfg.UnlimitedDailyLimit {
@@ -45,7 +53,7 @@ func (m *Manager) FeedSources() []core.ReleaseFeed {
 		}
 		f := core.ReleaseFeed{
 			ID: c.indexerID(), Name: c.Name(), Generation: hex.EncodeToString(sum[:]), Protocol: cfg.Protocol,
-			Categories: categories, Supported: hasRecentFeed(cfg) && !anime && len(categories) > 0,
+			Categories: categories, MediaTypes: mediaTypes, Supported: hasRecentFeed(cfg) && caps.allowsMode("search") && !anime && len(categories) > 0,
 			DailyLimit: c.DailyAPILimit(), UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
 			PageMax: page, DailyFeedLimit: feedLimit,
 			SinglePage: cfg.UsesBackend(), AnimeOnly: anime,
@@ -89,14 +97,19 @@ func hasRecentFeed(cfg config.Indexer) bool {
 }
 
 func recentCategories(cfg config.Indexer) []int {
-	movies, tv := cfg.MovieCategories, cfg.TVCategories
+	movies, tv := recentMovieAndTVCategories(cfg)
+	return append(append([]int{}, movies...), tv...)
+}
+
+func recentMovieAndTVCategories(cfg config.Indexer) (movies, tv []int) {
+	movies, tv = cfg.MovieCategories, cfg.TVCategories
 	if len(movies) == 0 {
 		movies = []int{2000}
 	}
 	if len(tv) == 0 {
 		tv = []int{5000}
 	}
-	return append(append([]int{}, movies...), tv...)
+	return movies, tv
 }
 
 func (c *Client) recent(ctx context.Context, offset, limit int) ([]core.Release, error) {
@@ -108,10 +121,10 @@ func (c *Client) recent(ctx context.Context, offset, limit int) ([]core.Release,
 		return nil, err
 	}
 	cats := supportedCategories(recentCategories(cfg), caps)
-	if animeOnly(cfg, caps) || len(cats) == 0 {
+	if !caps.allowsMode("search") || animeOnly(cfg, caps) || len(cats) == 0 {
 		return nil, nil
 	}
-	q := url.Values{"t": {"search"}, "extended": {"1"}, "limit": {strconv.Itoa(min(100, max(1, limit)))}, "cat": {joinCats(cats)}, "offset": {strconv.Itoa(max(0, offset))}}
+	q := url.Values{"t": {"search"}, "extended": {"1"}, "limit": {strconv.Itoa(caps.maxResults(min(100, max(1, limit))))}, "cat": {joinCats(cats)}, "offset": {strconv.Itoa(max(0, offset))}}
 	rs, err := c.doSearch(ctx, q, c.clientIdentity(), config.IdentityMediaAny)
 	if err == nil && offset == 0 && len(rs) > 0 {
 		c.cachePut(ctx, c.indexerID()+"|feed|"+searchIdentity(cfg), rs)
@@ -125,28 +138,9 @@ func (c *Client) cachedCategoryListing(ctx context.Context, cats []int) ([]core.
 	if c.db == nil {
 		return nil, nil
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT results FROM newznab_cache WHERE indexer_id=? AND expires_at>? ORDER BY expires_at DESC LIMIT 16`, c.indexerID(), c.now().Unix())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []core.Release
 	seen := map[string]bool{}
-	identity := searchIdentity(c.Config())
-	for rows.Next() {
-		var raw string
-		var doc cachedResults
-		if err := rows.Scan(&raw); err != nil {
-			return nil, err
-		}
-		if json.Unmarshal([]byte(raw), &doc) != nil || doc.Identity != identity {
-			continue
-		}
-		rs, ok := c.decodeCached(raw)
-		if !ok {
-			continue
-		}
-		core.NotePrivateHashes(ctx, doc.PrivateHashes)
+	add := func(rs []core.Release) {
 		core.NotePrivate(ctx, rs)
 		for _, r := range rs {
 			inCategory := slices.ContainsFunc(cats, func(cat int) bool {
@@ -156,6 +150,32 @@ func (c *Client) cachedCategoryListing(ctx context.Context, cats []int) ([]core.
 				out = append(out, r)
 				seen[r.ID] = true
 			}
+		}
+	}
+	now := c.now()
+	hot := map[string]bool{}
+	for _, job := range c.cacheWriter.recentSearches(now, c.indexerID(), 16) {
+		if rs, ok := c.readSearchWrite(ctx, job); ok {
+			hot[job.key] = true
+			add(rs)
+		}
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT cache_key,`+searchCacheResultsSQL+` FROM newznab_cache WHERE indexer_id=? AND expires_at>? ORDER BY expires_at DESC LIMIT 16`, c.indexerID(), now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, raw string
+		if err := rows.Scan(&key, &raw); err != nil {
+			return nil, err
+		}
+		if hot[key] {
+			continue
+		}
+		if rs, private, ok := c.decodeCachedPrivate(raw); ok {
+			core.NotePrivateHashes(ctx, private)
+			add(rs)
 		}
 	}
 	slices.SortStableFunc(out, func(a, b core.Release) int { return b.PubDate.Compare(a.PubDate) })
@@ -174,41 +194,51 @@ func (m *Manager) CachedReleases(ctx context.Context) ([]core.Release, error) {
 			clients[c.indexerID()] = c
 		}
 	}
-	rows, err := m.db.QueryContext(ctx, `SELECT indexer_id,results FROM newznab_cache WHERE expires_at>? ORDER BY expires_at DESC LIMIT 100`, time.Now().Unix())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []core.Release
 	seen := map[string]bool{}
-	for rows.Next() {
-		var id, raw string
-		if err = rows.Scan(&id, &raw); err != nil {
-			return nil, err
-		}
-		c := clients[id]
-		if c == nil {
-			continue
-		}
-		// Bulk reuse must establish the same configuration binding as cacheKey.
-		// Older cache rows remain usable by exact Search, but cannot be bulk adopted.
-		var doc cachedResults
-		if json.Unmarshal([]byte(raw), &doc) != nil || doc.Identity != searchIdentity(c.Config()) {
-			continue
-		}
-		rs, ok := c.decodeCached(raw)
-		if !ok {
-			continue
-		}
-		core.NotePrivateHashes(ctx, doc.PrivateHashes)
+	add := func(rs []core.Release) bool {
 		core.NotePrivate(ctx, rs)
 		for _, r := range rs {
 			if !seen[r.ID] {
 				seen[r.ID] = true
 				out = append(out, r)
-				if len(out) >= 5000 {
+				if len(out) == 5000 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	now := time.Now()
+	hot := map[string]bool{}
+	for _, job := range m.opts.cacheWriter.recentSearches(now, "", 100) {
+		if c := clients[job.indexer]; c != nil {
+			if rs, ok := c.readSearchWrite(ctx, job); ok {
+				hot[job.key] = true
+				if add(rs) {
 					return out, nil
 				}
+			}
+		}
+	}
+	rows, err := m.db.QueryContext(ctx, `SELECT cache_key,indexer_id,`+searchCacheResultsSQL+` FROM newznab_cache WHERE expires_at>? ORDER BY expires_at DESC LIMIT 100`, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, id, raw string
+		if err = rows.Scan(&key, &id, &raw); err != nil {
+			return nil, err
+		}
+		c := clients[id]
+		if c == nil || hot[key] {
+			continue
+		}
+		if rs, private, ok := c.decodeCachedPrivate(raw); ok {
+			core.NotePrivateHashes(ctx, private)
+			if add(rs) {
+				return out, nil
 			}
 		}
 	}

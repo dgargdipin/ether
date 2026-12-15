@@ -117,6 +117,8 @@ type KindItem struct {
 	Unavailable *ItemUnavailable           `json:"unavailable,omitempty"`
 	Ref         ItemRef                    `json:"-" ` // assigned by Ether, never sent to the plugin
 	Key         RatingKey                  `json:"-" ` // allocated PluginKey(seq), populated on store reads
+	PartKey     RatingKey                  `json:"-"`  // set for a picked part projected from this source item
+	UpdatedAt   int64                      `json:"-"`  // store update time in Unix seconds
 	AddedAt     int64                      `json:"-"`  // store insertion unix seconds, populated on store reads
 	ID          string                     `json:"id"` // externalID
 	Level       string                     `json:"level"`
@@ -142,6 +144,22 @@ type KindItem struct {
 	// the kind), its children. Only on a level declared members: true.
 	Members []string `json:"members,omitempty"`
 	ETag    string   `json:"etag,omitempty"`
+
+	// LastViewedSortAt is the viewer-specific browse sort key in Unix nanoseconds.
+	LastViewedSortAt int64  `json:"-"`
+	TrackOrder       string `json:"-"`
+}
+
+// KindItemIdentity describes the member represented by an item row. A picked
+// part has its own key and retains the reference to its source item.
+type KindItemIdentity struct {
+	SourceRef ItemRef
+	MemberKey RatingKey
+	PartKey   RatingKey
+}
+
+func (item KindItem) Identity() KindItemIdentity {
+	return KindItemIdentity{SourceRef: item.Ref, MemberKey: item.Key, PartKey: item.PartKey}
 }
 
 // KindItemPart describes one declared or resolved file/part of a multi-file
@@ -551,6 +569,8 @@ type SourceQuery struct {
 	// probe still runs. The answer's ProbeSkipped says which happened.
 	// Older hosts ignore the field and probe as usual.
 	SkipProbe bool `json:"skipProbe,omitempty"`
+	// Detach starts or joins a Usenet release_files listing without waiting.
+	Detach bool `json:"detach,omitempty"`
 	// ArchiveFile asks release_files to list members of this exact outer file
 	// in a cached release. Large archives are read within the plugin's data
 	// grants. The default returns the provider's file list unchanged.
@@ -595,7 +615,8 @@ type SourceQuery struct {
 	// deadline. When TimeoutMS is shorter than the ceiling and expires while
 	// slow indexers keep filling the search cache, those indexers are reported
 	// as pending (and listed in top-level pending); indexers that hit the 30 s
-	// ceiling are reported as timed_out. Omit or 0 keeps the 30 s default.
+	// ceiling are reported as timed_out. On Usenet release_files and usenet_check,
+	// expiry returns Started while work continues. Omit or 0 uses the default wait.
 	TimeoutMS int `json:"timeoutMs,omitempty"`
 }
 
@@ -636,6 +657,9 @@ type IndexerSearchStatus struct {
 	MS             int64  `json:"ms"`
 	Reason         string `json:"reason,omitempty"` // populated on automatic skips (for example paused_backoff)
 	Error          string `json:"error,omitempty"`
+	// SourcePartial is set on an answered entry whose source said its answer
+	// is partial ("incomplete": true). Host-side only, never sent to plugins.
+	SourcePartial bool `json:"-"`
 	// Kind, MedianMS, LastMS and LastError are populated on kind:"indexers"
 	// responses (never carrying API keys, URLs with secrets, or cookies).
 	Kind      string `json:"kind,omitempty"` // newznab|torznab|builtin|stremio|zilean|addon
@@ -711,6 +735,8 @@ type SourceResolveResult struct {
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
 	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started means Usenet work is still running. Repeat the same query to collect it.
+	Started bool `json:"started,omitempty"`
 }
 
 // MarshalJSON emits the debrid policy by itself for the debrid query.
@@ -735,12 +761,14 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		SearchID     string                 `json:"searchId,omitempty"`
 		Done         *bool                  `json:"done,omitempty"`
 		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
 		Candidates:   cands,
 		CachedOnly:   r.CachedOnly,
 		SearchID:     r.SearchID,
 		Done:         r.Done,
 		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers
@@ -959,10 +987,19 @@ func libraryKeySlug(s string) string {
 	return b.String()
 }
 
+// HTTPBasicAuth references current plugin settings for an HTTPS range source.
+type HTTPBasicAuth struct {
+	AddressSetting  string `json:"addressSetting"`
+	UsernameSetting string `json:"usernameSetting"`
+	PasswordSecret  string `json:"passwordSecret"`
+}
+
 // PlayableSource is one candidate way to acquire bytes for a KindItem or one of
 // its parts (spec §4.1). Multiple sources are tried in order.
 type PlayableSource struct {
-	// Connections requests up to six parallel reads of a range source. Zero uses one.
+	HTTPBasicAuth *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
+	// Connections requests up to six parallel reads. Zero uses one for ordinary
+	// range sources. Authenticated shares default to two.
 	Connections int    `json:"connections,omitempty"`
 	Path        string `json:"path,omitempty"`
 	ID          string `json:"id"`
@@ -1002,12 +1039,14 @@ type PlayableSource struct {
 	KeepHeadersOnRedirect []string `json:"keepHeadersOnRedirect,omitempty"`
 	BlobRef               string   `json:"blobRef,omitempty"`
 	SHA256                string   `json:"sha256,omitempty"`
-	// SHA1 and CRC32 are the digests content catalogues actually publish
-	// (hex; CRC32 is the IEEE polynomial as 8 hex digits). Any declared
-	// digest — and Size, when set — is checked against the bytes actually
-	// served, including a release's selected file or container member.
-	SHA1      string         `json:"sha1,omitempty"`
-	CRC32     string         `json:"crc32,omitempty"`
+	SHA1                  string   `json:"sha1,omitempty"`
+	CRC32                 string   `json:"crc32,omitempty"`
+	// Digest lists accept up to 64 hex values each (64 digits for SHA-256,
+	// 40 for SHA-1, 8 for IEEE CRC32). Each declared kind must match one of
+	// its values. The scalar digest is also accepted for that kind.
+	SHA256s   []string       `json:"sha256s,omitempty"`
+	SHA1s     []string       `json:"sha1s,omitempty"`
+	CRC32s    []string       `json:"crc32s,omitempty"`
 	MaxBytes  int64          `json:"maxBytes,omitempty"`
 	ExpiresAt int64          `json:"expiresAt,omitempty"`
 	Container *ContainerRef  `json:"container,omitempty"`

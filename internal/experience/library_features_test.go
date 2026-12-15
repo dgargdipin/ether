@@ -33,6 +33,10 @@ func (p *storedPlaylists) Remove(_ context.Context, _ int64, _ core.RatingKey, i
 	p.removed = index
 	return nil
 }
+func (p *storedPlaylists) MutatePlaylist(_ context.Context, _ int64, _ core.RatingKey, edit core.PlaylistMutation) (*core.Playlist, int, error) {
+	p.removed = int(edit.ItemID)
+	return &p.list, 1, nil
+}
 func (p *storedPlaylists) Move(context.Context, int64, core.RatingKey, int, int) error { return nil }
 func (p *storedPlaylists) Delete(context.Context, int64, core.RatingKey) error         { return nil }
 func (p *storedPlaylists) MarkedPlaylist(context.Context, int64, string) (*core.Playlist, error) {
@@ -51,7 +55,7 @@ func TestPlaylistLibraryHidesTitlesAndKeepsVisibleIndexes(t *testing.T) {
 	visible := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Seen"}
 	hidden := core.Title{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Hidden", Adult: true}
 	pk := core.PlaylistKey(4)
-	store := &storedPlaylists{list: core.Playlist{Key: pk, UserID: 1, Title: "Mine", Items: []core.RatingKey{hidden.Key, visible.Key}}}
+	store := &storedPlaylists{list: core.Playlist{Key: pk, UserID: 1, Title: "Mine", Items: []core.RatingKey{hidden.Key, visible.Key}, ItemIDs: []int64{30, 40}}}
 	get := func(_ context.Context, _ *core.User, k core.RatingKey) (*core.Title, error) {
 		switch k {
 		case visible.Key:
@@ -67,8 +71,8 @@ func TestPlaylistLibraryHidesTitlesAndKeepsVisibleIndexes(t *testing.T) {
 	if err != nil || page.Total != 1 || len(page.Items[0].Items) != 1 || page.Items[0].Items[0] != visible.Key {
 		t.Fatalf("list %+v %v", page, err)
 	}
-	if err = s.RemovePlaylistItem(ctx, v, pk, 0); err != nil || store.removed != 1 {
-		t.Fatalf("remove visible index mapped to %d: %v", store.removed, err)
+	if err = s.RemovePlaylistItem(ctx, v, pk, 0); err != nil || store.removed != 40 {
+		t.Fatalf("remove visible index mapped to entry ID %d: %v", store.removed, err)
 	}
 	if _, err = s.CreatePlaylist(ctx, v, "Nope", []core.RatingKey{hidden.Key}); !errors.Is(err, core.ErrNotFound) {
 		t.Fatal(err)
@@ -145,16 +149,16 @@ func TestPluginPlaylistExpansionCountsAuthorizedChildrenAcrossPages(t *testing.T
 		LibraryPresentation: func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) { return mt, "video", true },
 	}}
 	v := &core.User{ID: 1, AllowedLibraries: []core.LibraryID{9}}
-	got, err := s.expandPlaylistKeys(ctx, v, []core.RatingKey{show.Key}, 2)
+	got, _, err := s.expandPlaylistKeys(ctx, v, []core.RatingKey{show.Key}, 2, 0)
 	if err != nil || !slices.Equal(got, []core.RatingKey{first.Key, second.Key}) {
 		t.Fatalf("expanded: %v, %v", got, err)
 	}
-	got, err = s.expandPlaylistKeys(ctx, v, []core.RatingKey{show.Key}, 1)
+	got, _, err = s.expandPlaylistKeys(ctx, v, []core.RatingKey{show.Key}, 1, 0)
 	if got != nil || !errors.Is(err, frontend.ErrPlaylistTooLarge) {
 		t.Fatalf("overflow: %v, %v", got, err)
 	}
 	libs.scanOverhead = frontend.PlaylistChildScanLimit / 2
-	got, err = s.expandPlaylistKeys(ctx, v, []core.RatingKey{show.Key, show.Key}, 4)
+	got, _, err = s.expandPlaylistKeys(ctx, v, []core.RatingKey{show.Key, show.Key}, 4, 0)
 	if got != nil || !errors.Is(err, frontend.ErrPlaylistTooLarge) {
 		t.Fatalf("shared scan overflow: %v, %v", got, err)
 	}

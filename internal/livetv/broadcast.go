@@ -15,6 +15,17 @@ import (
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
+func (b *broadcast) atSegmentBoundary() bool {
+	// The exact rational frame time is a segment multiple every
+	// divisor/gcd frames, even when that frame time has fractional nanos.
+	divisor := int64(b.segment) * int64(b.format.FPSNum)
+	a, c := divisor, int64(time.Second)*int64(b.format.FPSDen)
+	for c != 0 {
+		a, c = c, a%c
+	}
+	return b.tick%(divisor/a) == 0
+}
+
 const broadcastPrewarm = 20 * time.Second
 const programmePrewarm = 3 * time.Minute
 const broadcastStall = 1500 * time.Millisecond
@@ -23,13 +34,9 @@ const broadcastStall = 1500 * time.Millisecond
 // quarter of the client's margin at 2 s segments.
 const broadcastStallReport = 250 * time.Millisecond
 
-// A live output at least liveWaitLead ahead of the wall clock waits up to
-// liveWaitMax for a late picture before holding, absorbing the wait from
-// b.lead so entering a hold never triggers catch-up ticks faster than 1.0x.
-const (
-	liveWaitLead = time.Second
-	liveWaitMax  = 40 * time.Millisecond
-)
+// Bridge an isolated missed A/V pair with programme audio. A sustained gap
+// keeps the last picture and fades to silence before the outage screen.
+const liveAudioBridge = 120 * time.Millisecond
 
 // gcSummary is the Go runtime's recent collection cost, to tell a process
 // pause from an encoder stall.
@@ -56,6 +63,7 @@ const broadcastDVR = 30 * time.Minute
 // broadcastPlan is immutable. Open performs blocking resolution away from the
 // frame clock. Its release closes the playback/provider reservation exactly once.
 type broadcastPlan struct {
+	blockID                string
 	mediaKey               core.RatingKey
 	sourceOffset           time.Duration
 	interstitial, fallback bool
@@ -73,6 +81,7 @@ type broadcastPlanner interface {
 	plans(time.Time) (broadcastPlan, *broadcastPlan)
 }
 type broadcastRendition struct {
+	startSeq   int64
 	origin     time.Time
 	originErr  error
 	originDone chan struct{}
@@ -92,8 +101,11 @@ type broadcastMomentInput struct {
 }
 type broadcastInput struct {
 	policy                  *broadcastPolicyTag
+	source                  programmeTiming
+	decodedFrames           int64 // written before sending the terminal error
 	logger                  *slog.Logger
 	openedAt, outputOrigin  time.Time
+	readyAt                 time.Time // published with the first frame
 	wallStart               time.Time
 	parkedDuration          atomic.Int64
 	fpsNum, fpsDen          int
@@ -110,6 +122,10 @@ type broadcastInput struct {
 	errs                    chan error
 	activate                chan struct{}
 	activateOnce, closeOnce sync.Once
+	runMu                   sync.Mutex
+	closing                 bool
+	runDone                 chan struct{}
+	releaseLookahead        func()
 }
 
 func (i *broadcastInput) close() {
@@ -117,49 +133,89 @@ func (i *broadcastInput) close() {
 		return
 	}
 	i.closeOnce.Do(func() {
+		i.runMu.Lock()
+		i.closing = true
+		done := i.runDone
+		i.runMu.Unlock()
 		i.cancel()
 		i.decoder.Close()
+		if done != nil {
+			<-done
+		}
+		i.discardFrames()
+		if i.releaseLookahead != nil {
+			i.releaseLookahead()
+		}
 		if i.release != nil {
 			i.release()
 		}
 	})
 }
+func (i *broadcastInput) discardFrames() {
+	for {
+		select {
+		case frame, ok := <-i.frames:
+			if !ok {
+				return
+			}
+			frame.ReleaseVideo()
+		default:
+			return
+		}
+	}
+}
+
 func (i *broadcastInput) run(plan broadcastPlan) {
+	i.runMu.Lock()
+	if i.closing {
+		i.runMu.Unlock()
+		return
+	}
+	i.runDone = make(chan struct{})
+	i.runMu.Unlock()
+	defer close(i.runDone)
 	// The airing plan may be replaced on the frame clock while this reader runs.
 	// Decoder diagnostics use the immutable plan captured before launch.
-	defer close(i.frames)
+	defer func() {
+		close(i.frames)
+		if i.ctx.Err() != nil {
+			i.discardFrames()
+		}
+	}()
 	frameNo := int64(0)
-	ready := false
 	for {
 		frame, err := i.decoder.Next(i.ctx)
 		if err != nil {
+			i.decodedFrames = frameNo
 			select {
 			case i.errs <- err:
 			default:
 			}
 			return
 		}
+		frameNo++
 		if !i.wallStart.IsZero() {
 			now := time.Now()
 			frameDur := time.Second * time.Duration(i.fpsDen) / time.Duration(i.fpsNum)
-			at := i.wallStart.Add(time.Duration(i.parkedDuration.Load())).Add(time.Duration(frameNo) * frameDur)
-			frameNo++
+			at := i.wallStart.Add(time.Duration(i.parkedDuration.Load())).Add(time.Duration(frameNo-1) * frameDur)
 			// Admit the first picture even when opening/decoding took longer
 			// than one frame. Otherwise a reader below real time discards every
 			// picture forever, so playout never starts its running stall timer.
-			if ready && at.Add(frameDur).Before(now) {
+			if !i.readyAt.IsZero() && at.Add(frameDur).Before(now) {
+				frame.ReleaseVideo()
 				continue
 			}
 		}
-		if !ready {
-			ready = true
+		if i.readyAt.IsZero() {
+			i.readyAt = time.Now()
 			if i.logger != nil {
-				i.logger.Debug("broadcast decoder ready", "input", plan.id, "programme", plan.programme, "prepareLatency", time.Since(i.openedAt), "sinceOutputStart", time.Since(i.outputOrigin))
+				i.logger.Debug("broadcast decoder ready", "input", plan.id, "programme", plan.programme, "prepareLatency", i.readyAt.Sub(i.openedAt), "sinceOutputStart", i.readyAt.Sub(i.outputOrigin))
 			}
 		}
 		select {
 		case i.frames <- frame:
 		case <-i.ctx.Done():
+			frame.ReleaseVideo()
 			return
 		}
 		select {
@@ -182,7 +238,8 @@ type broadcastPrepared struct {
 }
 type broadcast struct {
 	startupUntil         time.Time
-	startupTarget, lead  time.Duration
+	startupTarget        time.Duration
+	lead                 time.Duration // media clock minus production clock
 	bursting, burstReady bool
 	waitingProgramme     bool
 	introShownAt         time.Time
@@ -230,13 +287,17 @@ type broadcast struct {
 	opening              map[string]bool
 	openingAt            map[string]time.Time
 	retry                map[string]time.Time
+	nextRetrySweep       time.Time
 	lastFrame            transcode.RawFrame
 	freshAt              time.Time
+	liveFreshAt          time.Time // wall time of the last live A/V tick
+	livePCM              []byte
+	liveConcealed        bool
 	fade                 pcmFade
 	fallback             *broadcastInput
 	momentCard           *broadcastInput
 	momentCardPlan       broadcastPlan
-	momentCardFrame      []byte
+	momentCardFrame      transcode.RawFrame
 	momentCardPending    transcode.RawFrame
 	introPending         transcode.RawFrame
 	screenPlan           broadcastPlan
@@ -257,9 +318,8 @@ type broadcast struct {
 	burstNoWait  bool
 	burstPicture time.Time // wall time of the last fresh picture
 	// segment is the published segment duration (the target duration).
-	segment       time.Duration
-	clockWarned   time.Time
-	liveWaitSince time.Time
+	segment     time.Duration
+	clockWarned time.Time
 	// steadyBitrate is a provider output's full-quality bitrate ceiling,
 	// shared by every viewer that joins it.
 	steadyBitrate int
@@ -268,7 +328,7 @@ type broadcast struct {
 	// than falling to the screen (whose styled card is the off-air scene).
 	airedProgramme bool
 	coldHoldUntil  time.Time
-	coldHoldFrame  []byte
+	coldHoldFrame  transcode.RawFrame
 	holdMode       string
 	holdSince      time.Time
 	pacer          *reservePacer
@@ -524,7 +584,7 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 		}
 		return nil, false, context.Canceled
 	}
-	r := &broadcastRendition{originDone: make(chan struct{}), height: decision.MaxHeight, id: id, encoder: encoder, queue: newBroadcastFrameQueue((b.format.FPSNum + b.format.FPSDen - 1) / b.format.FPSDen), cancel: cancel, viewers: 1}
+	r := &broadcastRendition{startSeq: startSeq, originDone: make(chan struct{}), height: decision.MaxHeight, id: id, encoder: encoder, queue: newBroadcastFrameQueue((b.format.FPSNum + b.format.FPSDen - 1) / b.format.FPSDen), cancel: cancel, viewers: 1}
 	b.mu.Lock()
 	if b.closed || b.ctx.Err() != nil {
 		b.mu.Unlock()
@@ -541,6 +601,7 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 	go func() {
 		defer b.wg.Done()
 		defer encoder.Close()
+		defer r.queue.close()
 		write := encoder.Write
 		if shared, ok := encoder.(interface {
 			WriteShared(context.Context, transcode.RawFrame) error
@@ -553,7 +614,9 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 				return
 			}
 			began := time.Now()
-			if err := write(lifetime, frame); err != nil {
+			err := write(lifetime, frame)
+			frame.ReleaseVideo()
+			if err != nil {
 				b.logger.Warn("broadcast rendition write stopped", "rendition", id, "reason", err)
 				b.dropRendition(id, r)
 				return
@@ -829,6 +892,10 @@ func (b *broadcast) noteFailure(p broadcastPlan, err error, now time.Time) {
 }
 func (b *broadcast) run() {
 	defer func() {
+		b.pacer.reset(nil)
+		for _, f := range []*transcode.RawFrame{&b.lastFrame, &b.lastPodFrame, &b.continuationFrame, &b.introFadeFrame, &b.introPending, &b.momentCardPending, &b.momentCardFrame, &b.coldHoldFrame} {
+			f.ReleaseVideo()
+		}
 		b.logger.Debug("broadcast stopped", "reason", context.Cause(b.ctx))
 		b.cancel()
 		if lifecycle, ok := b.planner.(interface{ closePlanner() }); ok {
@@ -876,7 +943,7 @@ func (b *broadcast) run() {
 		if b.idle(now) {
 			return
 		}
-		scheduled := b.origin.Add(time.Duration(b.tick) * time.Second * time.Duration(b.format.FPSDen) / time.Duration(b.format.FPSNum))
+		scheduled := b.origin.Add(b.format.FrameTime(b.tick))
 		// A live input's burst spends its provider backlog, the server
 		// reserve: it stops at its target lead, not at a published edge
 		// that trails the encoder. File inputs allow two encoder segments of
@@ -890,12 +957,15 @@ func (b *broadcast) run() {
 			b.lead = max(0, min(headroom, scheduled.Sub(now)))
 			b.startupUntil = time.Time{}
 			b.logger.Info("broadcast startup burst finished", "lead", b.lead, "elapsed", now.Sub(b.origin))
+			// The burst may have armed an immediate wake for a tick that
+			// is still ahead of the steady clock. Give the encoder that
+			// time to drain before consuming a picture without a reservation.
+			if due := scheduled.Add(-b.lead); due.After(now) {
+				timer.Reset(time.Until(due))
+				continue
+			}
 		}
-		// Feed a bounded amount ahead of the encoder. Startup must not turn a
-		// healthy fast encoder into a video-degradation event through queue growth.
-		// Due ticks still enter the continuous PCM queue: pacing those behind a
-		// slow encoder would prevent the queue's picture degradation from helping.
-		if b.bursting && scheduled.After(now) && (scheduled.After(now.Add(headroom)) || b.startupQueueFull()) {
+		if b.bursting && scheduled.After(now.Add(headroom)) {
 			timer.Reset(2 * time.Millisecond)
 			continue
 		}
@@ -920,7 +990,7 @@ func (b *broadcast) run() {
 			// spending reserve the provider input already holds.
 			b.lead += time.Second * time.Duration(b.format.FPSDen) / time.Duration(b.format.FPSNum) / 20
 		}
-		next := b.origin.Add(time.Duration(b.tick) * time.Second * time.Duration(b.format.FPSDen) / time.Duration(b.format.FPSNum)).Add(-b.lead)
+		next := b.origin.Add(b.format.FrameTime(b.tick)).Add(-b.lead)
 		delay := time.Until(next)
 		if b.bursting {
 			delay = 0
@@ -955,8 +1025,41 @@ func (b *broadcast) standbyContinuationPlan() (broadcastPlan, bool) {
 	return broadcastPlan{}, false
 }
 
+// acceptFrame drops ownership when a decoder returns an invalid tick.
+func (b *broadcast) acceptFrame(f *transcode.RawFrame, ok bool) bool {
+	if ok && validRawFrame(b.format, *f) {
+		return true
+	}
+	f.ReleaseVideo()
+	return false
+}
+
 func (b *broadcast) step(now time.Time) bool {
 	b.waitingProgramme = false
+	var startupPictures map[*broadcastFrameQueue]int64
+	if b.bursting && now.After(time.Now()) {
+		var ready bool
+		startupPictures, ready = b.reserveStartupPictures()
+		defer func() {
+			for _, charge := range startupPictures {
+				transcode.ReleaseRawLookahead(charge)
+			}
+		}()
+		if !ready {
+			return false
+		}
+	}
+	// Slot IDs change with each airing. Sweep expired backoffs on the
+	// playout clock without walking the map on every frame.
+	if len(b.retry) > 0 && !now.Before(b.nextRetrySweep) {
+		for id, deadline := range b.retry {
+			if !now.Before(deadline) {
+				delete(b.retry, id)
+			}
+		}
+		b.nextRetrySweep = now.Add(5 * time.Second)
+	}
+
 	b.burstReady = false
 	fresh := false
 	previousPCM := b.lastFrame.PCM
@@ -965,7 +1068,7 @@ func (b *broadcast) step(now time.Time) bool {
 		if current.programme {
 			b.coldHoldUntil = now.Add(broadcastColdProgrammeWait)
 			if b.airedProgramme {
-				b.coldHoldFrame = nil
+				b.coldHoldFrame.ReleaseVideo()
 			}
 		}
 		if current.programme && b.lastPodPlan.id != "" && b.plannedID != "" {
@@ -979,6 +1082,7 @@ func (b *broadcast) step(now time.Time) bool {
 				b.continuationPlan.failed = nil
 			}
 			b.continuationUntil = b.podExtensionUntil(now)
+			b.continuationFrame.ReleaseVideo()
 			b.continuationFrame = b.lastPodFrame
 			b.lastPodPlan = broadcastPlan{}
 			b.lastPodFrame = transcode.RawFrame{}
@@ -989,6 +1093,9 @@ func (b *broadcast) step(now time.Time) bool {
 		}
 		b.plannedID = current.id
 		b.freshAt = time.Time{}
+		b.liveFreshAt = time.Time{}
+		b.livePCM = nil
+		b.liveConcealed = false
 	}
 	clear(b.future)
 	if planner, ok := b.planner.(interface {
@@ -1032,7 +1139,8 @@ func (b *broadcast) step(now time.Time) bool {
 	if b.momentCard != nil && b.momentCard.plan.id != b.momentCardPlan.id {
 		b.closeInput(b.momentCard)
 		b.momentCard = nil
-		b.momentCardFrame = nil
+		b.momentCardFrame.ReleaseVideo()
+		b.momentCardPending.ReleaseVideo()
 		b.momentCardPending = transcode.RawFrame{}
 	}
 	if b.current.matchesProgramme(current) {
@@ -1092,6 +1200,7 @@ func (b *broadcast) step(now time.Time) bool {
 					b.next = nil
 				}
 				b.current.parkedDuration.Add(int64(plan.start.Sub(b.current.plan.end)))
+				b.current.source.sourceOffset += plan.sourceOffset - b.current.plan.sourceOffset
 				b.current.plan = plan
 				b.current.policy = plan.policy
 				b.later[id] = b.current
@@ -1113,7 +1222,8 @@ func (b *broadcast) step(now time.Time) bool {
 				retained = true
 			}
 			b.continuationUntil = b.podExtensionUntil(now)
-			b.continuationFrame = b.lastFrame
+			b.continuationFrame.ReleaseVideo()
+			b.continuationFrame = b.lastFrame.RetainVideo()
 		}
 		if !retained {
 			b.closeInput(b.current)
@@ -1155,7 +1265,12 @@ func (b *broadcast) step(now time.Time) bool {
 		}
 	}
 	if b.next != nil && (next == nil || b.next.plan.id != next.id) {
-		b.closeInput(b.next)
+		id := b.next.plan.id
+		if _, upcoming := b.future[id]; upcoming && b.later[id] == nil {
+			b.later[id] = b.next
+		} else {
+			b.closeInput(b.next)
+		}
 		b.next = nil
 	}
 	if b.current == nil || (b.current.stalledNoted && b.replacing == nil) {
@@ -1173,7 +1288,7 @@ func (b *broadcast) step(now time.Time) bool {
 	// a segment cut. Waiting here used to stop the already-playing playlist.
 	titleOpening := b.intro.element == "tonight" || b.intro.element == "upnext"
 	if titleOpening && !b.airedProgramme && current.programme && !now.Before(b.introUntil) {
-		boundary := (b.tick*int64(b.format.FPSDen)*int64(time.Second))%int64(b.segment*time.Duration(b.format.FPSNum)) == 0
+		boundary := b.atSegmentBoundary()
 		if (!b.intro.fill && !boundary) || b.current == nil || len(b.current.frames) == 0 {
 			// Pace title extensions at the live clock; only speculative ticks
 			// wait, never ticks needed to finish a published segment.
@@ -1186,7 +1301,8 @@ func (b *broadcast) step(now time.Time) bool {
 			// retains the prepared picture so it can splice immediately.
 			if !b.intro.fill && b.current != nil {
 				select {
-				case <-b.current.frames:
+				case f := <-b.current.frames:
+					f.ReleaseVideo()
 				default:
 				}
 			}
@@ -1228,10 +1344,12 @@ func (b *broadcast) step(now time.Time) bool {
 	momentFallback := b.momentInputs[current.id].fallback
 	samples := tickSamples(b.format, b.tick)
 	frame := transcode.RawFrame{}
+	defer frame.ReleaseVideo()
 	mode := "screen"
 	pulledSourceFrame := false
+	liveProgramme := b.burstNoWait && current.programme && current.mediaKey == 0
 	momentBoundary := !current.liveMoment || b.current == nil || !b.current.lastFrameAt.IsZero() ||
-		(b.tick*int64(b.format.FPSDen)*int64(time.Second))%int64(b.segment*time.Duration(b.format.FPSNum)) == 0
+		b.atSegmentBoundary()
 	if b.current != nil && momentBoundary && !momentFallback && (!introActive || b.intro.fill) {
 		paceSrc, canPace := b.planner.(reservePaceSource)
 		usePacer := canPace && b.pacer != nil && !b.bursting && !introActive && current.programme && current.mediaKey == 0 && !b.current.lastFrameAt.IsZero()
@@ -1242,7 +1360,7 @@ func (b *broadcast) step(now time.Time) bool {
 			}
 			select {
 			case f, ok := <-b.current.frames:
-				if ok && validRawFrame(b.format, f) {
+				if b.acceptFrame(&f, ok) {
 					b.burstReady = true
 					frame = f
 					if b.current.policy != nil {
@@ -1255,6 +1373,7 @@ func (b *broadcast) step(now time.Time) bool {
 						}
 					}
 					if introActive {
+						frame.ReleaseVideo()
 						frame = transcode.RawFrame{}
 						break
 					}
@@ -1262,8 +1381,14 @@ func (b *broadcast) step(now time.Time) bool {
 					if source, ok := b.current.decoder.(interface{ Aired(transcode.RawFrame) }); ok {
 						source.Aired(frame)
 					}
-					if b.current.lastFrameAt.IsZero() && current.programme {
-						b.logger.Debug("broadcast programme first aired", "input", current.id, "prepareLatency", time.Since(b.current.openedAt), "sinceOutputStart", time.Since(b.created), "mediaTime", now.Sub(b.origin))
+					firstPicture := b.current.lastFrameAt.IsZero()
+					if current.programme && (firstPicture || b.freshAt.IsZero()) {
+						if planner, ok := b.planner.(*scheduleBroadcastPlanner); ok {
+							planner.noteProgrammeDuration(current, b.current.source, now)
+						}
+					}
+					if firstPicture && current.programme {
+						b.logger.Debug("broadcast programme first aired", "input", current.id, "prepareLatency", b.current.readyAt.Sub(b.current.openedAt), "readyToAir", time.Since(b.current.readyAt), "sinceOutputStart", time.Since(b.created), "mediaTime", now.Sub(b.origin))
 						if handoff, ok := b.planner.(interface {
 							noteHandoff(core.RatingKey, time.Duration, time.Time)
 						}); ok {
@@ -1275,7 +1400,8 @@ func (b *broadcast) step(now time.Time) bool {
 					}
 					if current.interstitial && current.element != "offair" {
 						b.lastPodPlan = current
-						b.lastPodFrame = frame
+						b.lastPodFrame.ReleaseVideo()
+						b.lastPodFrame = frame.RetainVideo()
 					}
 					b.freshAt = now
 					b.current.lastFrameAt = now
@@ -1291,7 +1417,7 @@ func (b *broadcast) step(now time.Time) bool {
 			pullOne := func() (transcode.RawFrame, bool) {
 				select {
 				case f, ok := <-b.current.frames:
-					if !ok || !validRawFrame(b.format, f) {
+					if !b.acceptFrame(&f, ok) {
 						return transcode.RawFrame{}, false
 					}
 					if b.current.policy != nil {
@@ -1320,10 +1446,15 @@ func (b *broadcast) step(now time.Time) bool {
 		// Whenever that clock lags real playout the decoder runs dry while the
 		// reserve sits in the tap: reopen the pace whenever the decoded buffer
 		// runs low, so the decoder never starves while the ring has media.
-		if b.current != nil && !b.current.lastFrameAt.IsZero() && len(b.current.frames) < b.format.FPSNum/max(1, 2*b.format.FPSDen) && now.Sub(b.refillAt) >= 250*time.Millisecond {
+		if b.current != nil && !b.current.lastFrameAt.IsZero() && len(b.current.frames) < b.format.FPSNum/max(1, 2*b.format.FPSDen) && time.Since(b.refillAt) >= 250*time.Millisecond {
 			if source, ok := b.planner.(interface{ refillInput() }); ok {
-				b.refillAt = now
+				b.refillAt = time.Now()
 				source.refillInput()
+			}
+		}
+		if liveProgramme && !b.bursting && !introActive && !b.current.lastFrameAt.IsZero() {
+			if decoder, ok := b.current.decoder.(*providerBroadcastDecoder); ok {
+				decoder.observeDecodeRate(time.Now(), b.format.FrameTime(int64(len(b.current.frames))))
 			}
 		}
 		if fresh && b.current != nil && b.current.stalledNoted {
@@ -1343,7 +1474,9 @@ func (b *broadcast) step(now time.Time) bool {
 			select {
 			case err := <-b.current.errs:
 				if !b.current.stalledNoted {
-					if errors.Is(err, io.EOF) && current.interstitial && !current.end.After(now.Add(broadcastStall)) {
+					if errors.Is(err, io.EOF) && b.finishedProgramme(current, b.current, now) {
+						b.retry[current.id] = current.end
+					} else if errors.Is(err, io.EOF) && current.interstitial && !current.end.After(now.Add(broadcastStall)) {
 						// A finite clip that runs out within the stall bridge of its
 						// rounded slot ended normally: its last picture holds to the
 						// boundary rather than latching the live fallback.
@@ -1401,15 +1534,32 @@ func (b *broadcast) step(now time.Time) bool {
 	if fresh {
 		b.burstPicture = time.Now()
 	}
+	pictureAge := now.Sub(b.freshAt)
+	if liveProgramme {
+		wall := time.Now()
+		if fresh {
+			b.liveFreshAt = wall
+		}
+		if !b.liveFreshAt.IsZero() {
+			pictureAge = wall.Sub(b.liveFreshAt)
+		}
+	}
 	startupWait := broadcastStartup
 	if !b.airedProgramme && current.programme {
 		startupWait = broadcastColdProgrammeWait
 	}
 	startupExpired := b.current != nil && b.current.lastFrameAt.IsZero() && now.Sub(b.current.started) >= startupWait
-	stalled := b.current != nil && !b.current.lastFrameAt.IsZero() && now.Sub(b.current.lastFrameAt) >= broadcastStall
+	var stalledFor time.Duration
+	if b.current != nil && !b.current.lastFrameAt.IsZero() {
+		stalledFor = now.Sub(b.current.lastFrameAt)
+		if liveProgramme {
+			stalledFor = pictureAge
+		}
+	}
+	stalled := stalledFor >= broadcastStall
 	// An input whose own transport is reconnecting stays open behind the
 	// held picture or screen: its media resumes on the same timeline without a reopen.
-	if stalled && !startupExpired && b.keepStalled(now.Sub(b.current.lastFrameAt)) {
+	if stalled && !startupExpired && b.keepStalled(stalledFor) {
 		stalled = false
 	}
 	if frame.Video == nil && !introActive && b.current != nil && (startupExpired || stalled) {
@@ -1439,46 +1589,37 @@ func (b *broadcast) step(now time.Time) bool {
 	if b.bursting && now.After(time.Now()) && frame.Video == nil && !introActive && b.current != nil && !coldWaiting && !momentFallback {
 		return false
 	}
-	// A live output well ahead of the wall clock waits briefly for a picture
-	// that is merely late (decode jitter) rather than holding a tick, absorbing
-	// the wait into b.lead so subsequent ticks never fire faster than real time.
-	if fresh || b.current == nil {
-		if !b.liveWaitSince.IsZero() {
-			waited := time.Since(b.liveWaitSince)
-			if absorb := min(waited, max(0, b.lead-liveWaitLead)); absorb > 0 {
-				b.lead -= absorb
-			}
-			b.liveWaitSince = time.Time{}
-		}
-	} else if frame.Video == nil && b.burstNoWait && !b.bursting && !introActive && b.holdSince.IsZero() && !b.current.lastFrameAt.IsZero() && b.lead > liveWaitLead {
-		allow := min(liveWaitMax, b.lead-liveWaitLead)
-		if b.liveWaitSince.IsZero() {
-			b.liveWaitSince = time.Now()
-		}
-		waited := time.Since(b.liveWaitSince)
-		if waited < allow {
-			return false
-		}
-		if absorb := min(waited, max(0, b.lead-liveWaitLead)); absorb > 0 {
-			b.lead -= absorb
-		}
-		b.liveWaitSince = time.Time{}
-	}
-	if frame.Video == nil && !introActive && !b.freshAt.IsZero() && (now.Sub(b.freshAt) < b.holdStalled() || current.programme && current.mediaKey != 0) {
-		frame = transcode.RawFrame{Video: b.lastFrame.Video, PolicyTags: b.lastFrame.PolicyTags}
+	concealLive := false
+	havePicture := !b.freshAt.IsZero() || liveProgramme && !b.liveFreshAt.IsZero()
+	if frame.Video == nil && !introActive && havePicture && (pictureAge < b.holdStalled() || current.programme && current.mediaKey != 0) {
+		frame.SetVideoFrom(b.lastFrame)
+		frame.PolicyTags = b.lastFrame.PolicyTags
 		mode = "hold"
+		if liveProgramme && pictureAge <= liveAudioBridge && len(b.livePCM) > 0 {
+			// Keep the programme on air through a missed tick. Its real PCM
+			// stays queued in the decoder or pacer for the next tick.
+			frame.PCM = b.livePCM
+			mode = current.id
+			concealLive = true
+		} else if current.interstitial && b.mode == current.id {
+			// A late graphics frame repeats this moment's own picture.
+			// Keep the same element and audio transition across that tick.
+			mode = current.id
+		}
 	}
 	if fresh || !current.programme || !now.Before(b.continuationUntil) {
 		b.closeInput(b.continuation)
 		b.continuation = nil
 		b.continuationPlan = broadcastPlan{}
+		b.continuationFrame.ReleaseVideo()
 		b.continuationFrame = transcode.RawFrame{}
 	} else if frame.Video == nil && b.continuationPlan.id != "" {
 		if b.continuation != nil {
 			select {
 			case f, ok := <-b.continuation.frames:
-				if ok && validRawFrame(b.format, f) {
-					b.continuationFrame = f
+				if b.acceptFrame(&f, ok) {
+					b.continuationFrame.ReleaseVideo()
+					b.continuationFrame = f.RetainVideo()
 					frame = f
 				} else {
 					b.closeInput(b.continuation)
@@ -1491,12 +1632,12 @@ func (b *broadcast) step(now time.Time) bool {
 			b.open(b.continuationPlan, now)
 		}
 		if frame.Video == nil {
-			frame = transcode.RawFrame{Video: b.continuationFrame.Video}
+			frame.SetVideoFrom(b.continuationFrame)
 		}
 		mode = "pod-extension"
 	}
 	if frame.Video == nil && introActive && !b.introFallback && b.introInput != nil {
-		boundary := (b.tick*int64(b.format.FPSDen)*int64(time.Second))%int64(b.segment*time.Duration(b.format.FPSNum)) == 0
+		boundary := b.atSegmentBoundary()
 		if b.introPending.Video != nil {
 			if boundary {
 				frame = b.introPending
@@ -1505,7 +1646,7 @@ func (b *broadcast) step(now time.Time) bool {
 		} else {
 			select {
 			case f, ok := <-b.introInput.frames:
-				if ok && validRawFrame(b.format, f) {
+				if b.acceptFrame(&f, ok) {
 					if f.GraphicsTransition && !boundary {
 						b.introPending = f
 					} else {
@@ -1516,7 +1657,7 @@ func (b *broadcast) step(now time.Time) bool {
 			}
 		}
 		if frame.Video == nil && b.tick > 0 {
-			frame = transcode.RawFrame{Video: b.lastFrame.Video}
+			frame.SetVideoFrom(b.lastFrame)
 		}
 		if frame.Video != nil {
 			mode = "intro"
@@ -1532,35 +1673,35 @@ func (b *broadcast) step(now time.Time) bool {
 	// programme airs or the cold bound expires. A scheduled off-air
 	// element is not a programme, so it still airs as itself. Providers
 	// without an opening title use their prewarmed signal screen instead.
-	if frame.Video == nil && !introActive && current.programme && (b.momentCardPlan.id != "" || b.coldHoldFrame != nil) && now.Before(b.coldHoldUntil) {
+	if frame.Video == nil && !introActive && current.programme && (b.momentCardPlan.id != "" || b.coldHoldFrame.Video != nil) && now.Before(b.coldHoldUntil) {
 		if b.momentCard != nil {
-			boundary := (b.tick*int64(b.format.FPSDen)*int64(time.Second))%int64(b.segment*time.Duration(b.format.FPSNum)) == 0
+			boundary := b.atSegmentBoundary()
 			if b.momentCardPending.Video != nil {
 				if boundary {
 					frame = b.momentCardPending
 					b.momentCardPending = transcode.RawFrame{}
-					b.momentCardFrame = frame.Video
+					b.momentCardFrame.SetVideoFrom(frame)
 				}
 			} else {
 				select {
 				case f, ok := <-b.momentCard.frames:
-					if ok && validRawFrame(b.format, f) {
+					if b.acceptFrame(&f, ok) {
 						if f.GraphicsTransition && !boundary {
 							b.momentCardPending = f
 						} else {
 							frame = f
-							b.momentCardFrame = f.Video
+							b.momentCardFrame.SetVideoFrom(f)
 						}
 					}
 				default:
 				}
 			}
 		}
-		if frame.Video == nil && b.coldHoldFrame != nil {
-			frame = transcode.RawFrame{Video: b.coldHoldFrame}
+		if frame.Video == nil && b.coldHoldFrame.Video != nil {
+			frame.SetVideoFrom(b.coldHoldFrame)
 		}
-		if frame.Video == nil && b.momentCardFrame != nil {
-			frame = transcode.RawFrame{Video: b.momentCardFrame}
+		if frame.Video == nil && b.momentCardFrame.Video != nil {
+			frame.SetVideoFrom(b.momentCardFrame)
 		}
 		if frame.Video == nil && b.tick == 0 && time.Since(b.created) < b.openingHoldBudget() {
 			// Wait for the prepared opening title while inside the bounded
@@ -1577,13 +1718,16 @@ func (b *broadcast) step(now time.Time) bool {
 		// A cold tune may land inside a missing moment. Wait for its own
 		// prewarmed plate before the first picture instead of briefly airing
 		// a faster generic source-error screen.
-		frame = transcode.RawFrame{Video: b.momentCardFrame}
+		frame.ReleaseVideo()
+		frame = transcode.RawFrame{}
+		frame.SetVideoFrom(b.momentCardFrame)
 		if b.momentCard != nil {
 			select {
 			case f, ok := <-b.momentCard.frames:
-				if ok && validRawFrame(b.format, f) {
+				if b.acceptFrame(&f, ok) {
+					frame.ReleaseVideo()
 					frame = f
-					b.momentCardFrame = f.Video
+					b.momentCardFrame.SetVideoFrom(f)
 				}
 			default:
 			}
@@ -1592,9 +1736,29 @@ func (b *broadcast) step(now time.Time) bool {
 			if b.tick == 0 && time.Since(b.created) < b.openingHoldBudget() {
 				return false
 			}
-			frame.Video = b.black
+			frame.SetVideoFrom(b.lastFrame)
+			frame.PolicyTags = b.lastFrame.PolicyTags
+			if frame.Video == nil {
+				frame.Video = b.black
+			}
+		}
+		if current.liveMoment && !momentFallback {
+			mode = current.id
 		}
 		b.burstReady = true
+	}
+	if frame.Video == nil && !introActive && current.programme {
+		if provider, ok := b.planner.(interface{ canShowReconnect(time.Duration) bool }); ok && !provider.canShowReconnect(b.segment) {
+			if b.tick == 0 && b.lastFrame.Video == nil {
+				return false
+			}
+			frame.SetVideoFrom(b.lastFrame)
+			frame.PolicyTags = b.lastFrame.PolicyTags
+			if frame.Video == nil {
+				frame.Video = b.black
+			}
+			mode = "hold"
+		}
 	}
 	if frame.Video == nil {
 		// Give an already cached welcome a bounded chance to decode its first
@@ -1608,7 +1772,7 @@ func (b *broadcast) step(now time.Time) bool {
 		} else {
 			select {
 			case f, ok := <-b.fallback.frames:
-				if ok && validRawFrame(b.format, f) {
+				if b.acceptFrame(&f, ok) {
 					frame = f
 					if introActive {
 						b.introFallback = true
@@ -1633,7 +1797,8 @@ func (b *broadcast) step(now time.Time) bool {
 			if b.tick == 0 && time.Since(b.origin) < time.Second {
 				return false
 			}
-			frame = transcode.RawFrame{Video: b.lastFrame.Video, PolicyTags: b.lastFrame.PolicyTags}
+			frame.SetVideoFrom(b.lastFrame)
+			frame.PolicyTags = b.lastFrame.PolicyTags
 			if frame.Video == nil {
 				frame = transcode.RawFrame{Video: b.black}
 			}
@@ -1642,6 +1807,7 @@ func (b *broadcast) step(now time.Time) bool {
 	if momentFallback && !introActive {
 		mode = "fallback/" + current.id
 	}
+	liveHoldCut := liveProgramme && ((b.mode == current.id && mode == "hold") || (b.mode == "hold" && mode == current.id))
 	isHoldMode := mode == "hold" || mode == "pod-extension" || mode == "cold-hold" || (mode == "screen" && current.programme)
 	if isHoldMode {
 		if b.holdSince.IsZero() {
@@ -1670,7 +1836,15 @@ func (b *broadcast) step(now time.Time) bool {
 	// PCM follows the output tick, including fractional frame rates. Never let a
 	// malformed decoder chunk shift every subsequent audio timestamp.
 	pcm := make([]byte, samples*b.format.Channels*2)
-	copy(pcm, frame.PCM)
+	copied := copy(pcm, frame.PCM)
+	if concealLive {
+		// At fractional frame rates the previous tick can be one sample
+		// shorter. Extend its last stereo sample to fill the output tick.
+		width := b.format.Channels * 2
+		for at := copied; copied >= width && at < len(pcm); at += width {
+			copy(pcm[at:], pcm[copied-width:copied])
+		}
+	}
 	frame.PCM = pcm
 	cut := mode != b.mode
 	if cut {
@@ -1699,20 +1873,30 @@ func (b *broadcast) step(now time.Time) bool {
 			transition = "crossfade"
 		}
 		b.logger.Debug("broadcast output switched", "element", element, "fallback", momentFallback, "transition", transition, "from", b.mode, "input", mode, "tick", b.tick, "scheduledAt", now, "clockLag", time.Since(now))
-		if b.introFade == nil {
-			b.fade.start(previousPCM, b.format)
-		}
 		b.mode = mode
 	}
+	shortFade := concealLive || b.liveConcealed || liveHoldCut
+	if b.introFade == nil && (cut || shortFade) {
+		b.fade.start(previousPCM, b.format)
+		if shortFade {
+			// Smooth the joins of the repeat and the return to decoded PCM.
+			b.fade.total = b.format.SampleRate * 5 / 1000
+		}
+	}
+	b.liveConcealed = concealLive
 	b.fade.apply(frame.PCM, b.format.Channels)
 	// Next transfers an exclusively owned video buffer. Composite a fresh frame
 	// once in place, then publish it immutably to all renditions. A stalled input
 	// or stretched cadence tick reuses that completed picture without re-blending.
 	if pulledSourceFrame && b.current != nil && b.current.overlays != nil {
+		frame.MakeVideoWritable(false)
 		b.current.overlays.blend(frame.Video, b.format, now, current.start, current.end)
 	}
 	frame.PolicyTags = mergeBroadcastTags(frame.PolicyTags, []any{current.policy})
 	b.blendIntro(now, &frame, fresh)
+	if liveProgramme && fresh {
+		b.livePCM = frame.PCM
+	}
 	// Start rendering the first screen immediately while resolution is pending,
 	// while a quick decoder gets its first picture. If that cold preparation
 	// takes longer, the ready live screen must fill the playable cushion too;
@@ -1720,9 +1904,10 @@ func (b *broadcast) step(now time.Time) bool {
 	b.burstReady = b.burstReady || (introActive && (!b.intro.fill || titleOpening)) || (mode == "screen" && frame.Video != nil && time.Since(b.origin) >= 250*time.Millisecond)
 	frame.OutputTime = now
 	if !b.airedProgramme && mode != "screen" && frame.Video != nil {
-		b.coldHoldFrame = frame.Video
+		b.coldHoldFrame.SetVideoFrom(frame)
 	}
-	b.lastFrame = frame
+	b.lastFrame.ReleaseVideo()
+	b.lastFrame = frame.RetainVideo()
 	cycle := tickCycle(b.format)
 	b.mu.Lock()
 	for id, r := range b.renditions {
@@ -1749,7 +1934,9 @@ func (b *broadcast) step(now time.Time) bool {
 		if b.burstNoWait {
 			r.queue.setTolerance(int(max(0, b.lead-2*time.Second) * time.Duration(b.format.FPSNum) / time.Duration(b.format.FPSDen) / time.Second))
 		}
-		changed, repeating, pending := r.queue.push(frame, cut, slow)
+		charge := startupPictures[r.queue]
+		delete(startupPictures, r.queue)
+		changed, repeating, pending := r.queue.pushReserved(frame, cut, slow, charge)
 		if changed {
 			b.logger.Info("broadcast encoder video cadence changed", "rendition", id, "repeating", repeating, "pendingTicks", pending, "tick", b.tick)
 		}
@@ -1772,8 +1959,10 @@ func newBroadcastInput(parent context.Context, plan broadcastPlan, d transcode.D
 	if plan.programme {
 		capacity = max(capacity, 3*format.FPSNum/format.FPSDen)
 	}
-	input := &broadcastInput{ctx: ctx, cancel: cancel, decoder: d, release: release, plan: plan, frames: make(chan transcode.RawFrame, capacity), errs: make(chan error, 1), activate: make(chan struct{})}
+	depth, releaseLookahead := transcode.ReserveRawLookahead(format, 2, capacity)
+	input := &broadcastInput{ctx: ctx, cancel: cancel, decoder: d, release: release, plan: plan, frames: make(chan transcode.RawFrame, depth), errs: make(chan error, 1), activate: make(chan struct{}), releaseLookahead: releaseLookahead}
 	if decoder, ok := d.(*overlayDecoder); ok {
+		input.source = decoder.source
 		input.policy = decoder.policy
 		input.overlays = decoder.overlays
 		input.wallStart = decoder.wallStart
@@ -1834,24 +2023,37 @@ func (b *broadcast) latchMomentInput(plan broadcastPlan, now time.Time) {
 	}
 }
 
-func (b *broadcast) startupQueueFull() bool {
+// Reserve before consuming an input tick so speculative production waits for
+// the encoder when the shared picture budget fills. Due ticks keep their usual
+// cadence and audio under encoder pressure.
+func (b *broadcast) reserveStartupPictures() (map[*broadcastFrameQueue]int64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	var reservations map[*broadcastFrameQueue]int64
+	pictureBytes := int64(b.format.Width) * int64(b.format.Height) * 3 / 2
+	limit := max(1, b.format.FPSNum/b.format.FPSDen/2)
 	for _, r := range b.renditions {
 		r.queue.mu.Lock()
 		pending := len(r.queue.frames) - r.queue.head
 		r.queue.mu.Unlock()
-		fps := max(1, b.format.FPSNum/b.format.FPSDen)
-		limit := max(1, fps/2)
 		// A startup speed sample includes encoder priming and is not a
 		// sustainable throughput measurement. Pace the burst before queue
 		// pressure can reduce pictures; hosts without burst margin simply
 		// retain the smaller lead at the bounded startup deadline.
 		if pending >= limit {
-			return true
+			return reservations, false
+		}
+		if pending >= broadcastPictureHandoff {
+			if !transcode.TryRawLookahead(pictureBytes) {
+				return reservations, false
+			}
+			if reservations == nil {
+				reservations = make(map[*broadcastFrameQueue]int64)
+			}
+			reservations[r.queue] = pictureBytes
 		}
 	}
-	return false
+	return reservations, true
 }
 
 // The startup cushion is measured at the published edge, not at the producer

@@ -4,22 +4,28 @@ import "time"
 
 // Observation is one fact shown to the owner. It is not a diagnosis.
 type Observation struct {
-	At           time.Time `json:"at"`
-	Kind         Kind      `json:"kind"`
-	Count        int       `json:"count,omitempty"`
-	Status       int       `json:"status,omitempty"`
-	Route        string    `json:"route,omitempty"`
-	Bytes        int64     `json:"bytes,omitempty"`
-	Device       string    `json:"device,omitempty"`
-	Code         string    `json:"code,omitempty"`
-	Text         string    `json:"text,omitempty"`
-	JournalLines []int     `json:"journalLines,omitempty"`
+	At              time.Time `json:"at"`
+	Kind            Kind      `json:"kind"`
+	Count           int       `json:"count,omitempty"`
+	Status          int       `json:"status,omitempty"`
+	Route           string    `json:"route,omitempty"`
+	Bytes           int64     `json:"bytes,omitempty"`
+	Device          string    `json:"device,omitempty"`
+	Uncorrelated    bool      `json:"uncorrelated,omitempty"`
+	Code            string    `json:"code,omitempty"`
+	Text            string    `json:"text,omitempty"`
+	JournalLines    []int     `json:"journalLines,omitempty"`
+	BeforeRecording bool      `json:"beforeRecording,omitempty"`
+	DurationMS      int64     `json:"durationMs,omitempty"`
+	Phase           string    `json:"phase,omitempty"`
+	Outcome         string    `json:"outcome,omitempty"`
 }
 
 // Hypothesis is an inference kept separate from observations.
 type Hypothesis struct {
-	Code string `json:"code"`
-	Text string `json:"text"`
+	Code string     `json:"code"`
+	Text string     `json:"text"`
+	At   *time.Time `json:"at,omitempty"`
 }
 
 // Gap is something the package does not contain, and why.
@@ -56,6 +62,7 @@ type Preview struct {
 type CaptureView struct {
 	ID               string        `json:"id"`
 	State            string        `json:"state"`
+	AutoFinished     bool          `json:"autoFinished,omitempty"`
 	DeviceConfirmed  bool          `json:"deviceConfirmed"`
 	StartedAt        time.Time     `json:"startedAt"`
 	Deadline         time.Time     `json:"deadline"`

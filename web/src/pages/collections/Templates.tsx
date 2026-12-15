@@ -5,7 +5,6 @@ import {
   EmptyState,
   Input,
   Spinner,
-  Skeleton,
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { Check, ChevronLeft, LayoutTemplate, Plus, Search } from "lucide-react";
@@ -64,15 +63,19 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
     draftKey?: string;
     returnTo?: string;
     fromLibrary?: string;
+    page?: string;
+    editing?: string;
     mediaType?: string;
     addedCollection?: CollectionSpec;
   } | null;
   const templateContext: Record<string, string> = {};
   if (start?.returnTo) templateContext.returnTo = start.returnTo;
   if (start?.fromLibrary) templateContext.fromLibrary = start.fromLibrary;
+  if (start?.page) templateContext.page = start.page;
+  if (start?.editing) templateContext.editing = start.editing;
   const origin = new URLSearchParams(start?.returnTo?.split("?")[1]);
-  const originPage = origin.get("page");
-  const viewer = origin.get("editing");
+  const originPage = origin.get("page") ?? start?.page ?? null;
+  const viewer = origin.get("editing") ?? start?.editing ?? null;
   const viewerContext = Boolean(viewer && viewer !== "everyone");
   const placement = viewer ? { viewer } : undefined;
   const pages = useAsync(
@@ -83,6 +86,8 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
     originPage ? page.key === originPage : String(page.library) === start?.fromLibrary,
   )?.mediaType;
   const galleryParams = new URLSearchParams(origin);
+  if (start?.page && !galleryParams.has("page")) galleryParams.set("page", start.page);
+  if (start?.editing && !galleryParams.has("editing")) galleryParams.set("editing", start.editing);
   if (start?.fromLibrary) galleryParams.set("fromLibrary", start.fromLibrary);
   const [describePrompt, setDescribePrompt] = useState<string | null>(null);
   const abandonStart = () => {
@@ -727,17 +732,20 @@ export default function CollectionTemplates({ active = true }: { active?: boolea
         open={describePrompt !== null}
         initialPrompt={describePrompt ?? undefined}
         onClose={() => setDescribePrompt(null)}
-        onApply={(spec) => {
+        initialName={start?.name}
+        prepareSave={(spec) => ({ ...spec, browseInApps: !viewerContext })}
+        onSaved={(saved) => {
           abandonStart();
-          navigate(newCollectionHref(templateContext), {
-            state: {
-              spec: { ...spec, name: start?.name?.trim() || spec.name },
-              fromTemplates: true,
-              templateStart: start
-                ? { ...start, name: undefined, draftKey: undefined, addedCollection: undefined }
-                : null,
-            },
-          });
+          if (start?.returnTo?.startsWith("/recommendations?")) {
+            const query = new URLSearchParams(origin);
+            query.set("add", `collection:${saved.id}`);
+            navigate(`/recommendations?${query}`);
+          } else {
+            navigate("/collections/templates", {
+              replace: true,
+              state: { ...start, name: undefined, draftKey: undefined, addedCollection: saved },
+            });
+          }
         }}
       />
     </Workspace>
@@ -825,7 +833,7 @@ function TemplateArtwork({
   className: string;
 }) {
   const card = useRef<HTMLDivElement>(null);
-  const [items, setItems] = useState<TitleCard[] | null>(null);
+  const [items, setItems] = useState<TitleCard[]>([]);
   useEffect(() => {
     const node = card.current;
     if (!node) return;
@@ -861,23 +869,13 @@ function TemplateArtwork({
   const name = t(template.name);
   return (
     <div ref={card}>
-      {items === null ? (
-        <div
-          className={`grid grid-cols-3 grid-rows-2 gap-px overflow-hidden rounded-md bg-border ${className}`}
-        >
-          {Array.from({ length: 6 }, (_, index) => (
-            <Skeleton key={index} className="h-full w-full rounded-none" />
-          ))}
-        </div>
-      ) : (
-        <ArtworkPreview
-          spec={normalizeSpec({ ...template.spec, name })}
-          items={items}
-          size="sm"
-          showTitle={false}
-          className={className}
-        />
-      )}
+      <ArtworkPreview
+        spec={normalizeSpec({ ...template.spec, name })}
+        items={items.filter((item) => item.poster || item.backdrop)}
+        size="sm"
+        showTitle={false}
+        className={className}
+      />
     </div>
   );
 }

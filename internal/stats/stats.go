@@ -3,7 +3,7 @@
 package stats
 
 import (
-	"cmp"
+	"container/list"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -11,14 +11,17 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/braedonsaunders/ether/internal/catalog" // summary joins the catalogue
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/namematch"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/state"
@@ -27,6 +30,7 @@ import (
 )
 
 func init() {
+	store.Register("stats", 29, `ALTER TABLE stats_plays ADD COLUMN attempt_outcome TEXT NOT NULL DEFAULT '';`)
 	store.Register("stats", 1, `
 CREATE TABLE stats_plays (id TEXT PRIMARY KEY,user_id INTEGER NOT NULL,rating_key INTEGER NOT NULL,username TEXT NOT NULL,title TEXT NOT NULL,platform TEXT NOT NULL,device TEXT NOT NULL,decision TEXT NOT NULL,started INTEGER NOT NULL,updated INTEGER NOT NULL,ended INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,watched_ms INTEGER NOT NULL DEFAULT 0,duration_ms INTEGER NOT NULL DEFAULT 0,completed INTEGER NOT NULL DEFAULT 0,failovers INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',timeline INTEGER NOT NULL DEFAULT 0,timeline_state TEXT NOT NULL DEFAULT '');
 CREATE INDEX stats_plays_started ON stats_plays(started DESC);
@@ -78,11 +82,16 @@ CREATE INDEX stats_plays_history_started ON stats_plays(started DESC) WHERE atte
 CREATE INDEX stats_plays_history_user ON stats_plays(user_id,started DESC) WHERE attempt_ms IS NULL;
 CREATE INDEX stats_plays_attempt_started ON stats_plays(started DESC) WHERE attempt_ms IS NOT NULL;
 CREATE INDEX stats_plays_attempt_user ON stats_plays(user_id,started DESC) WHERE attempt_ms IS NOT NULL;`)
-	// watched_ms is the larger of two measures of one viewing: the playback
-	// sessions' own viewer reports (record) and the watch-state timeline
-	// matched by viewer and title (ObserveState). timeline_ms accumulates
-	// the latter on its own so neither is counted on top of the other.
+	// Keep watch-state time separate from session time so watched_ms can use the larger.
 	store.Register("stats", 22, `ALTER TABLE stats_plays ADD COLUMN timeline_ms INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("stats", 23, `ALTER TABLE stats_plays ADD COLUMN client_protocol TEXT NOT NULL DEFAULT '';`)
+	store.Register("stats", 24, `ALTER TABLE stats_plays ADD COLUMN release_id TEXT NOT NULL DEFAULT '';`)
+	// Older reports could accrue wall-clock time during a failed VOD start.
+	store.Register("stats", 26, `UPDATE stats_plays SET watched_ms=0 WHERE channel_id='' AND start_failed=1 AND pictured=0 AND watched_ms>0;`)
+	store.Register("stats", 27, `ALTER TABLE stats_plays ADD COLUMN timeline_position BIGINT NOT NULL DEFAULT -1;
+UPDATE stats_plays SET timeline=0 WHERE ended=0;`)
+	store.Register("stats", 28, `ALTER TABLE stats_plays ADD COLUMN screen_width INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stats_plays ADD COLUMN screen_height INTEGER NOT NULL DEFAULT 0;`)
 	store.RegisterAfter("stats_seen_devices", "stats")
 	store.Register("stats_seen_devices", 1, `ALTER TABLE stats_plays ADD COLUMN product TEXT NOT NULL DEFAULT '';
 ALTER TABLE stats_plays ADD COLUMN device_match TEXT NOT NULL DEFAULT '';
@@ -106,11 +115,16 @@ UPDATE stats_plays SET device_match=COALESCE((SELECT p2.device_match FROM stats_
 
 type Options struct {
 	// DeliveredVOD observes the first proven media delivery from apps that
-	// do not send a timeline. The callback must return without blocking.
+	// do not send a timeline. The callback must return without blocking and
+	// use the viewing ID as its idempotency key.
 	DeliveredVOD func(id string, viewerID int64, key core.RatingKey, app core.Protocol, started time.Time)
 
-	Newsletter     func(context.Context, string) error
-	StopSession    func(string) error
+	Newsletter  func(context.Context, NewsletterReport) error
+	StopSession func(string) error
+	// MessageSession shows an owner message on a stream's player, and with
+	// stop ends the stream with it as the reason. The result is sent back
+	// as the response body; ok is false when the stream is gone.
+	MessageSession func(ctx context.Context, id, message string, stop bool) (result any, ok bool, err error)
 	SessionExists  func(string) bool
 	Session        func(string) (*core.PlaySession, bool)
 	LiveSessions   func() []*core.PlaySession
@@ -128,7 +142,8 @@ type Options struct {
 	// database cannot take through an outage (the latest per play) and
 	// skips periodic provider snapshots while the database is down; their
 	// counters are cumulative, so nothing is lost. Nil writes synchronously.
-	Availability *store.Availability
+	Availability      *store.Availability
+	AsyncObservations bool
 	// MetadataType maps a rating key to a Plex metadata type number for
 	// Dashboard media rows. Zero or nil skips the play.
 	MetadataType func(core.RatingKey) int
@@ -144,24 +159,30 @@ type Service struct {
 	opts     Options
 	mu       sync.Mutex
 	previous map[string]usenet.ProviderStats
+	// Fold cache for labels first observed after the history dictionary migration.
+	historyLabelFolds atomic.Pointer[map[string]string]
 	// prevDebrid and prevStream are the last debrid samples (under mu).
 	prevDebrid map[string]DebridSample
 	prevStream StreamSample
 	// vmu serializes play records: viewings maps playback sessions onto
 	// history rows, and a row's writes must land in observation order.
-	vmu      sync.Mutex
-	viewings *viewings
+	vmu        sync.Mutex
+	viewings   *viewings
+	playWrites map[string]*list.List
 	// plays holds play records through a database outage (clustered).
-	plays *store.Outbox[string, playRecord]
-	dash  *Dashboard
+	plays            *store.Outbox[string, playSnapshot]
+	playObservations *store.Outbox[string, queuedPlay]
+	observations     *store.Outbox[uint64, func(context.Context) error]
+	observationID    atomic.Uint64
+	dash             *Dashboard
 
-	timelineMu       sync.Mutex
-	timelineOnce     sync.Once
-	timelineStopOnce sync.Once
-	timelineCh       chan timelineCmd
-	timelineStop     chan struct{}
-	timelineDone     chan struct{}
-	logSink          *SessionLogSink
+	timelineMu      sync.Mutex
+	timelineCh      chan timelineCmd
+	timelineCancel  context.CancelFunc
+	timelineClosed  bool
+	timelineDropped uint64
+	timelineDone    chan struct{}
+	logSink         *SessionLogSink
 }
 
 func (s *Service) liveSession(id string) (*core.PlaySession, bool) {
@@ -174,41 +195,55 @@ func (s *Service) liveSession(id string) (*core.PlaySession, bool) {
 	return nil, false
 }
 
-// playRecord is one observation of a play, captured when it was made.
-type playRecord struct {
-	p            core.PlaySession
-	at           time.Time
-	ended        bool
-	problem      string
-	release      string // release name, kept after Resolution is dropped
-	watchedMS    int64  // the viewing's watched time: live air time, or the VOD viewer's reported playback
-	completed    bool   // a VOD viewer played past the watched threshold
-	deliveredVOD bool
+// playSnapshot freezes the row's cumulative state at one observation.
+type playSnapshot struct {
+	p                                     core.PlaySession
+	at                                    time.Time
+	version                               uint64
+	live                                  bool
+	ended                                 bool
+	problem                               string
+	releaseID                             string
+	watchedMS                             int64
+	completed                             bool
+	measure                               playMeasure
+	chapters                              *int
+	channelID, channelName, channelNumber string
+	liveSourceName, liveLoginLabel        string
+	liveLoginNumber                       int
+	delivery                              *viewingDelivery
 }
 
-// mergePlay keeps the newest observation of a row but never forgets that
-// it failed. The newest record decides whether the row is open: a viewing
-// that a reopened session continues is live again.
-func mergePlay(old, nw playRecord) playRecord {
-	if nw.p.Experience != nil && nw.p.Experience.AttemptMS != nil {
-		// A diagnostic slot holds one coherent sample, including on replay.
-		if old.at.After(nw.at) {
-			return old
-		}
-		return nw
+type queuedPlay struct {
+	snapshot playSnapshot
+	viewing  *viewing
+}
+
+// Snapshots already contain cumulative counters and carry pending effects.
+// Diagnostic slots instead hold one coherent sample, ordered by its time.
+func newerPlay(old, next playSnapshot) playSnapshot {
+	if keepOldPlay(old, next) {
+		return old
 	}
-	if nw.problem == "" {
-		nw.problem = old.problem
+	return next
+}
+
+func keepOldPlay(old, next playSnapshot) bool {
+	if next.p.Experience != nil && next.p.Experience.AttemptMS != nil {
+		return old.at.After(next.at)
 	}
-	if nw.release == "" {
-		nw.release = old.release
-	}
-	nw.deliveredVOD = nw.deliveredVOD || old.deliveredVOD
-	nw.completed = nw.completed || old.completed
-	if old.watchedMS > nw.watchedMS {
-		nw.watchedMS = old.watchedMS
-	}
-	return nw
+	return old.version > next.version
+}
+
+// viewingDelivery is shared by snapshots of the same viewing. Its parameters
+// come from first delivery and its acknowledgement survives outbox replay.
+type viewingDelivery struct {
+	once     sync.Once
+	id       string
+	viewer   int64
+	key      core.RatingKey
+	protocol core.Protocol
+	started  time.Time
 }
 
 func New(db *sql.DB, opts Options) *Service {
@@ -223,6 +258,14 @@ func New(db *sql.DB, opts Options) *Service {
 	if devices, err := svc.dash.registry.load(); err != nil {
 		opts.Logger.Warn("load device registry", "err", err)
 	} else {
+		if opts.AsyncObservations && store.DialectOf(db) == store.SQLite {
+			next, err := svc.dash.registry.reserveLocalIDs()
+			if err != nil {
+				opts.Logger.Warn("reserve local playback device IDs", "err", err)
+			} else {
+				svc.dash.nextDev = next
+			}
+		}
 		for i := range devices {
 			device := devices[i]
 			if device.CreatedAt == 0 {
@@ -233,10 +276,36 @@ func New(db *sql.DB, opts Options) *Service {
 			svc.dash.byID[device.ID] = &device
 		}
 	}
+	if opts.AsyncObservations {
+		svc.playObservations = store.NewOutbox(store.OutboxOptions[string, queuedPlay]{
+			Name: "playback observations", Logger: opts.Logger, Cap: 2048, Timeout: time.Second,
+			MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
+			Merge: func(old, next queuedPlay) queuedPlay {
+				if keepOldPlay(old.snapshot, next.snapshot) {
+					return old
+				}
+				if next.snapshot.p.Client.Model == "" {
+					next.snapshot.p.Client.Model = old.snapshot.p.Client.Model
+				}
+				return next
+			},
+			Apply: func(ctx context.Context, rowID string, q queuedPlay) error {
+				svc.vmu.Lock()
+				turn := svc.enqueuePlayWrite(rowID)
+				svc.vmu.Unlock()
+				return svc.persistViewing(ctx, q.snapshot, rowID, q.viewing, turn)
+			},
+		})
+		svc.observations = store.NewOutbox(store.OutboxOptions[uint64, func(context.Context) error]{
+			Name: "playback and indexer stats", Logger: opts.Logger, Cap: 2048, Timeout: time.Second,
+			MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
+			Apply: func(ctx context.Context, _ uint64, write func(context.Context) error) error { return write(ctx) },
+		})
+	}
 	if opts.Availability != nil {
-		svc.plays = store.NewOutbox(store.OutboxOptions[string, playRecord]{
-			Name: "playback stats", Availability: opts.Availability, Logger: opts.Logger, Merge: mergePlay,
-			Apply: func(ctx context.Context, _ string, r playRecord) error { return svc.record(ctx, r) },
+		svc.plays = store.NewOutbox(store.OutboxOptions[string, playSnapshot]{
+			Name: "playback stats", Availability: opts.Availability, Logger: opts.Logger, Merge: newerPlay,
+			Apply: func(ctx context.Context, _ string, r playSnapshot) error { return svc.record(ctx, r) },
 		})
 	}
 	if _, err := db.Exec(`UPDATE stats_plays SET ended=updated WHERE ended=0 AND node_id=?`, opts.NodeID); err != nil {
@@ -253,6 +322,7 @@ func New(db *sql.DB, opts Options) *Service {
 func (s *Service) ObservePlayback(ev playback.Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	ctx = context.WithValue(ctx, queuePlayObservation{}, true)
 	if ev.Session == nil {
 		return
 	}
@@ -264,7 +334,7 @@ func (s *Service) ObservePlayback(ev playback.Event) {
 	}
 	var err error
 	if ev.Kind == "refusal" {
-		err = s.writeAttempt(ctx, ev.Session, ev.Error, true)
+		err = s.recordRefusal(ctx, *ev.Session, ev.At, ev.Error)
 	} else {
 		err = s.Record(ctx, ev.Session, ended, ev.Error)
 	}
@@ -273,13 +343,21 @@ func (s *Service) ObservePlayback(ev playback.Event) {
 	}
 }
 
+type queuePlayObservation struct{}
+type samplePlayObservation struct{}
+
+// QueueRecord captures a playback event without waiting for the database writer.
+func (s *Service) QueueRecord(ctx context.Context, p *core.PlaySession, ended bool, problem string) error {
+	return s.Record(context.WithValue(ctx, queuePlayObservation{}, true), p, ended, problem)
+}
+
 // Record observes a playback session and upserts the history row of the
 // viewing it belongs to (viewing.go): sessions of one viewer, client and
 // title within the play-session window share a row, and a row is written
 // only once media was delivered or the attempt failed. On a clustered node
 // a record the database cannot take is held and written when it is back.
 func (s *Service) Record(ctx context.Context, p *core.PlaySession, ended bool, problem string) error {
-	if p == nil || p.ID == "" {
+	if p == nil || p.ID == "" || (problem == "" && unreportedInfuseRead(p)) {
 		return nil
 	}
 	// Internal virtual-channel programme feeders belong to the channel's live
@@ -289,26 +367,123 @@ func (s *Service) Record(ctx context.Context, p *core.PlaySession, ended bool, p
 	}
 	problem = clampTimelineText(problem)
 	if p.Experience != nil && p.Experience.AttemptMS != nil {
-		return s.writeAttempt(ctx, p, problem, false)
+		return s.writeAttempt(ctx, p, problem)
 	}
-	release := ""
-	if p.Resolution != nil {
-		release = p.Resolution.Release.Name
-	}
+	return s.recordViewing(ctx, p, s.opts.Now().UTC(), ended, problem, false)
+}
+
+func (s *Service) recordViewing(ctx context.Context, p *core.PlaySession, at time.Time, ended bool, problem string, refusal bool) error {
 	s.vmu.Lock()
-	defer s.vmu.Unlock()
-	r, rowID, ok := s.viewings.observe(*p, s.opts.Now().UTC(), ended, problem)
+	r, rowID, v, ok := s.viewings.observe(*p, at, ended, problem, refusal)
 	if rowID != "" && rowID != p.ID {
 		s.aliasTimelineSession(p.ID, rowID)
 	}
 	if !ok {
+		s.vmu.Unlock()
 		return nil
 	}
-	r.release = release
-	return s.writePlayRecord(ctx, r)
+	if s.playObservations != nil && ctx.Value(queuePlayObservation{}) != nil {
+		err := s.enqueuePlayObservation(rowID, r, v)
+		s.vmu.Unlock()
+		return err
+	}
+	turn := s.enqueuePlayWrite(rowID)
+	s.vmu.Unlock()
+	err := s.persistViewing(ctx, r, rowID, v, turn)
+	if s.playObservations != nil && ctx.Value(samplePlayObservation{}) != nil && store.IsRetryableWrite(err) {
+		return s.enqueuePlayObservation(rowID, r, v)
+	}
+	return err
 }
 
-func (s *Service) writePlayRecord(ctx context.Context, r playRecord) error {
+func (s *Service) persistViewing(ctx context.Context, r playSnapshot, rowID string, v *viewing, turn *list.Element) error {
+	defer s.finishPlayWrite(rowID, turn)
+	select {
+	case <-turn.Value.(chan struct{}):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if v != nil {
+		s.vmu.Lock()
+		superseded := v.persistedVersion >= r.version
+		s.vmu.Unlock()
+		if superseded {
+			return nil
+		}
+	}
+	if err := s.writePlayRecord(ctx, r); err != nil {
+		return err
+	}
+	if v != nil {
+		s.vmu.Lock()
+		v.persistedVersion = r.version
+		s.viewings.acknowledge(v, r.version)
+		s.vmu.Unlock()
+	}
+	return nil
+}
+
+// enqueuePlayWrite reserves a turn in observation order. The caller holds vmu.
+func (s *Service) enqueuePlayWrite(rowID string) *list.Element {
+	if s.playWrites == nil {
+		s.playWrites = make(map[string]*list.List)
+	}
+	queue := s.playWrites[rowID]
+	if queue == nil {
+		queue = list.New()
+		s.playWrites[rowID] = queue
+	}
+	ready := make(chan struct{})
+	turn := queue.PushBack(ready)
+	if queue.Front() == turn {
+		close(ready)
+	}
+	return turn
+}
+
+func (s *Service) finishPlayWrite(rowID string, turn *list.Element) {
+	s.vmu.Lock()
+	defer s.vmu.Unlock()
+	queue := s.playWrites[rowID]
+	first := queue.Front() == turn
+	queue.Remove(turn)
+	if queue.Len() == 0 {
+		delete(s.playWrites, rowID)
+	} else if first {
+		// Removing a canceled waiter in the middle must leave the active
+		// writer in charge of handing off to the next surviving waiter.
+		close(queue.Front().Value.(chan struct{}))
+	}
+}
+
+// Infuse can read a Jellyfin file before posting /Sessions/Playing. The
+// captured client starts with byte ranges and omits PlaySessionId on those
+// reads. Activity requires a client timeline or a file GET on an explicitly
+// requested PlaybackInfo binding.
+func unreportedInfuseRead(p *core.PlaySession) bool {
+	// An archive has its own delivery evidence. Explicit failures also
+	// belong in History even if the client never sent a timeline.
+	if p.Origin == "Catch-up" || (p.Experience != nil && p.Experience.StartFailure != "") {
+		return false
+	}
+	return p.Client.Protocol == "jellyfin" && p.LiveChannel == nil && p.ViewOffset == nil &&
+		!p.PlaybackInfoRead && clientreg.InfuseJellyfin(p.Client.Product)
+}
+
+func (s *Service) queueObservation(write func(context.Context) error) error {
+	if !s.observations.Enqueue(s.observationID.Add(1), write) {
+		return errors.New("stats: observation queue closed")
+	}
+	return nil
+}
+
+func (s *Service) writePlayRecord(ctx context.Context, r playSnapshot) error {
+	if s.playObservations != nil && ctx.Value(queuePlayObservation{}) != nil {
+		return s.enqueuePlayObservation(r.p.ID, r, nil)
+	}
 	if s.plays != nil {
 		_, err := s.plays.Write(ctx, r.p.ID, r)
 		return err
@@ -316,12 +491,25 @@ func (s *Service) writePlayRecord(ctx context.Context, r playRecord) error {
 	return s.record(ctx, r)
 }
 
+func (s *Service) enqueuePlayObservation(rowID string, r playSnapshot, v *viewing) error {
+	if !s.playObservations.Enqueue(rowID, queuedPlay{snapshot: r, viewing: v}) {
+		return errors.New("stats: play observation queue closed")
+	}
+	return nil
+}
+
 // Close flushes device metadata, timeline writes, and play records held through a database outage.
 // The caller controls the shutdown budget with ctx.
 func (s *Service) Close(ctx context.Context) error {
 	var err error
+	if s.observations != nil {
+		err = s.observations.Close(ctx)
+	}
+	if s.playObservations != nil {
+		err = errors.Join(err, s.playObservations.Close(ctx))
+	}
 	if s.dash.registry != nil {
-		err = s.dash.registry.close(ctx)
+		err = errors.Join(err, s.dash.registry.close(ctx))
 	}
 	if s.plays != nil {
 		err = errors.Join(err, s.plays.Close(ctx))
@@ -335,6 +523,7 @@ func (s *Service) Close(ctx context.Context) error {
 func (s *Service) WaitForShutdown() {
 	if s.dash.registry != nil {
 		<-s.dash.registry.done
+		<-s.dash.registry.observerDone
 	}
 	if s.timelineDone != nil {
 		<-s.timelineDone
@@ -350,7 +539,7 @@ func (s *Service) OutboxStatus() (st store.OutboxStatus, ok bool) {
 	return s.plays.Status(), true
 }
 
-func (s *Service) record(ctx context.Context, r playRecord) error {
+func (s *Service) record(ctx context.Context, r playSnapshot) error {
 	p, now, ended, problem := &r.p, r.at, r.ended, clampTimelineText(r.problem)
 	start := p.StartedAt
 	if start.IsZero() {
@@ -375,30 +564,25 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 	if clientID == "" {
 		clientID = p.ClientID
 	}
+	var registered Device
 	if clientID != "" {
-		s.dash.SeeDevice(clientID, device, p.Client.Platform)
+		registered = s.dash.SeeDevice(clientID, device, p.Client.Platform)
 	}
-	q := measure(p, r.release)
-	if problem == "" {
-		problem = clampTimelineText(q.startFailure)
-	}
-	var channelID, channelName, channelNumber, liveSourceName, liveLoginLabel string
-	var liveLoginNumber int
-	if p.LiveChannel != nil {
-		channelID = cmp.Or(p.LiveChannel.ID, p.LiveChannel.Name)
-		channelName = cmp.Or(p.LiveChannel.Name, p.TitleName)
-		channelNumber = p.LiveChannel.Number
-		if provider := p.LiveChannel.Provider; provider != nil {
-			liveSourceName, liveLoginLabel, liveLoginNumber = provider.SourceName, provider.LoginLabel, provider.LoginNumber
-		}
+	q := r.measure
+	watchedMS := r.watchedMS
+	if !r.live && q.pictured == 0 {
+		watchedMS = 0
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO stats_plays(id,user_id,rating_key,username,title,platform,device,decision,started,updated,ended,bytes,watched_ms,completed,duration_ms,failovers,error,node_id,`+
-		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,chapter_count,model,source_indexer) `+
-		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=excluded.decision,updated=excluded.updated,`+
-		`ended=excluded.ended,product=CASE WHEN excluded.product='' THEN stats_plays.product ELSE excluded.product END,device_match=CASE WHEN excluded.device_match='' THEN stats_plays.device_match ELSE excluded.device_match END,`+
+		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,chapter_count,model,source_indexer,client_protocol,release_id,screen_width,screen_height,attempt_outcome) `+
+		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=COALESCE(NULLIF(excluded.decision,''),stats_plays.decision),updated=excluded.updated,`+
+		`ended=excluded.ended,started=CASE WHEN stats_plays.attempt_ms IS NULL THEN stats_plays.started ELSE excluded.started END,attempt_ms=NULL,product=CASE WHEN excluded.product='' THEN stats_plays.product ELSE excluded.product END,device_match=CASE WHEN excluded.device_match='' THEN stats_plays.device_match ELSE excluded.device_match END,`+
 		`model=CASE WHEN excluded.model='' THEN stats_plays.model ELSE excluded.model END,`+
+		`client_protocol=COALESCE(NULLIF(excluded.client_protocol,''),stats_plays.client_protocol),`+
 		`bytes=CASE WHEN excluded.bytes>stats_plays.bytes THEN excluded.bytes ELSE stats_plays.bytes END,`+
-		`watched_ms=CASE WHEN excluded.watched_ms>stats_plays.watched_ms THEN excluded.watched_ms ELSE stats_plays.watched_ms END,`+
+		`watched_ms=CASE WHEN excluded.channel_id='' AND excluded.pictured=0 THEN 0 WHEN excluded.watched_ms>stats_plays.watched_ms THEN excluded.watched_ms ELSE stats_plays.watched_ms END,`+
+		`timeline_ms=CASE WHEN excluded.channel_id='' AND excluded.pictured=0 THEN 0 ELSE stats_plays.timeline_ms END,`+
+		`timeline=CASE WHEN excluded.ended<>0 OR excluded.pictured=0 THEN 0 ELSE stats_plays.timeline END,`+
 		`completed=CASE WHEN excluded.completed>stats_plays.completed THEN excluded.completed ELSE stats_plays.completed END,`+
 		`duration_ms=CASE WHEN excluded.duration_ms>stats_plays.duration_ms THEN excluded.duration_ms ELSE stats_plays.duration_ms END,`+
 		`failovers=excluded.failovers,error=CASE WHEN excluded.error<>'' OR (stats_plays.start_failed=1 AND excluded.pictured=1 AND excluded.start_failed=0) THEN excluded.error ELSE stats_plays.error END,node_id=excluded.node_id,`+
@@ -409,10 +593,11 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 		`source_kbps=CASE WHEN excluded.source_kbps>0 THEN excluded.source_kbps ELSE stats_plays.source_kbps END,`+
 		`uhd=CASE WHEN excluded.source_kbps>0 THEN excluded.uhd ELSE stats_plays.uhd END,`+
 		`hdr=CASE WHEN excluded.source_kbps>0 THEN excluded.hdr ELSE stats_plays.hdr END,`+
-		`remote=excluded.remote,client_ip=COALESCE(excluded.client_ip,stats_plays.client_ip),audio_copy=COALESCE(excluded.audio_copy,stats_plays.audio_copy),`+
+		`remote=excluded.remote,client_ip=COALESCE(excluded.client_ip,stats_plays.client_ip),audio_copy=CASE WHEN excluded.decision='' THEN stats_plays.audio_copy ELSE excluded.audio_copy END,`+
 		`origin=CASE WHEN excluded.origin='' THEN stats_plays.origin ELSE excluded.origin END,`+
 		`source_indexer=CASE WHEN excluded.source_indexer='' THEN stats_plays.source_indexer ELSE excluded.source_indexer END,`+
 		`release_name=CASE WHEN excluded.release_name='' THEN stats_plays.release_name ELSE excluded.release_name END,`+
+		`release_id=CASE WHEN excluded.release_id='' THEN stats_plays.release_id ELSE excluded.release_id END,`+
 		`reason_kind=CASE WHEN excluded.decision='' THEN stats_plays.reason_kind ELSE excluded.reason_kind END,`+
 		`reason_detail=CASE WHEN excluded.decision='' THEN stats_plays.reason_detail ELSE excluded.reason_detail END,`+
 		`quality_fallback=CASE WHEN excluded.quality_fallback='' THEN stats_plays.quality_fallback ELSE excluded.quality_fallback END,`+
@@ -422,22 +607,36 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 		`live_source_name=CASE WHEN excluded.live_source_name='' THEN stats_plays.live_source_name ELSE excluded.live_source_name END,`+
 		`live_login_label=CASE WHEN excluded.live_source_name='' THEN stats_plays.live_login_label ELSE excluded.live_login_label END,`+
 		`live_login_number=CASE WHEN excluded.live_source_name='' THEN stats_plays.live_login_number ELSE excluded.live_login_number END,`+
-		`chapter_count=excluded.chapter_count`,
-		p.ID, p.UserID, int64(p.Key), p.Username, p.TitleName, p.Client.Platform, device, string(p.Decision), start.Unix(), now.Unix(), end, p.BytesServed, r.watchedMS, store.BoolInt(r.completed), p.Info.Duration.Milliseconds(), p.Failovers, problem, s.opts.NodeID,
-		1, q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, p.Origin, q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, channelID, channelName, channelNumber, liveSourceName, liveLoginLabel, liveLoginNumber, p.ProbedChapterCount(), p.Client.Model, p.SourceIndexer)
-	if err == nil && r.deliveredVOD && s.opts.DeliveredVOD != nil {
-		s.opts.DeliveredVOD(p.ID, p.UserID, p.Key, p.Client.Protocol, start)
+		`attempt_outcome=CASE WHEN excluded.error='' AND stats_plays.error<>'' AND NOT (stats_plays.start_failed=1 AND excluded.pictured=1 AND excluded.start_failed=0) THEN stats_plays.attempt_outcome WHEN excluded.error=stats_plays.error AND excluded.error<>'' AND ?=1 THEN stats_plays.attempt_outcome ELSE excluded.attempt_outcome END,`+
+		`screen_width=excluded.screen_width,screen_height=excluded.screen_height,chapter_count=excluded.chapter_count`,
+		p.ID, p.UserID, int64(p.Key), p.Username, p.TitleName, p.Client.Platform, device, string(p.Decision), start.Unix(), now.Unix(), end, p.BytesServed, watchedMS, store.BoolInt(r.completed), p.Info.Duration.Milliseconds(), p.Failovers, problem, s.opts.NodeID,
+		1, q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, p.Origin, q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, r.channelID, r.channelName, r.channelNumber, r.liveSourceName, r.liveLoginLabel, r.liveLoginNumber, r.chapters, p.Client.Model, p.SourceIndexer, p.Client.Protocol, r.releaseID, p.Screen.Width, p.Screen.Height, encodeAttemptOutcome(p.AttemptOutcome, problem, q.pictured != 0 || p.BytesServed > 0, ended), store.BoolInt(p.AttemptOutcome.IsZero()))
+	if err == nil && r.delivery != nil && s.opts.DeliveredVOD != nil {
+		d := r.delivery
+		d.once.Do(func() { s.opts.DeliveredVOD(d.id, d.viewer, d.key, d.protocol, d.started) })
 	}
 	if err == nil && clientID != "" {
-		_, err = s.db.ExecContext(ctx, `UPDATE stats_device_registry SET last_seen=?,latest_play_id=? WHERE client_identifier=? AND last_seen<=?`, now.Unix(), p.ID, clientID, now.Unix())
+		if s.dash.registry.localWrites != nil {
+			if registered.ID > 1 {
+				err = s.dash.registry.noteLocalPlay(ctx, registered, now.Unix(), p.ID)
+			}
+		} else {
+			_, err = s.db.ExecContext(ctx, `UPDATE stats_device_registry SET last_seen=?,latest_play_id=? WHERE client_identifier=? AND last_seen<=?`, now.Unix(), p.ID, clientID, now.Unix())
+		}
 	}
 	return err
 }
 
-// timelineDelta is the playing time a watch-state progress event adds to its
-// play: the wall-clock since the previous event while that one was playing,
-// at most a minute. Arguments: kind, at, at, at (milliseconds).
-const timelineDelta = `CASE WHEN CAST(? AS TEXT)='progress' AND timeline_state='playing' AND timeline>0 AND CAST(? AS BIGINT)>timeline AND CAST(? AS BIGINT)-timeline<=60000 THEN CAST(? AS BIGINT)-timeline ELSE 0 END`
+// timelineDelta credits consecutive playing reports after the first picture.
+// When the current report has a position, both positions must establish motion.
+const timelineDelta = `CASE WHEN pictured=1 AND timeline_state='playing' AND report.state='playing'
+	AND timeline>0 AND report.at>timeline AND report.at-timeline<=60000 THEN
+	CASE WHEN report.position<0 THEN report.at-timeline
+		WHEN timeline_position<0 OR report.position<=timeline_position THEN 0
+		WHEN report.position-timeline_position>report.at-timeline+2000 THEN 0
+		WHEN report.position-timeline_position<report.at-timeline THEN report.position-timeline_position
+		ELSE report.at-timeline END
+	ELSE 0 END`
 
 // ObserveState correlates timeline data only when exactly one active session
 // matches the user/title. Plex state events do not identify the client.
@@ -446,47 +645,19 @@ func (s *Service) ObserveState(ev state.Event) {
 	if ev.Imported {
 		return
 	}
-	if ev.Kind != state.EventProgress && ev.Kind != state.EventCompleted && ev.Kind != state.EventScrobble {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	now := ev.At
-	if now.IsZero() {
-		now = s.opts.Now()
-	}
-	t := now.UnixMilli()
-	completed := 0
-	var newlyCompletedID string
-	if ev.Completed {
-		completed = 1
-		var id string
-		var prevCompleted, count int
-		if err := s.db.QueryRowContext(ctx,
-			`SELECT id,completed,(SELECT COUNT(*) FROM stats_plays WHERE user_id=? AND rating_key=? AND ended=0 AND channel_id='') FROM stats_plays WHERE user_id=? AND rating_key=? AND ended=0 AND channel_id='' LIMIT 1`,
-			ev.UserID, int64(ev.Key), ev.UserID, int64(ev.Key),
-		).Scan(&id, &prevCompleted, &count); err == nil && count == 1 && prevCompleted == 0 {
-			newlyCompletedID = id
+	if !ev.Offline {
+		capture := func(ctx context.Context) error { return s.observeOnlineState(ctx, ev) }
+		var err error
+		if s.observations != nil {
+			err = s.queueObservation(capture)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			err = capture(ctx)
+			cancel()
 		}
-	}
-	var args []any
-	for range 3 { // timelineDelta appears three times below
-		args = append(args, string(ev.Kind), t, t, t)
-	}
-	args = append(args, t, ev.State, ev.Duration.Milliseconds(), ev.Duration.Milliseconds(), completed, completed, ev.UserID, int64(ev.Key), ev.UserID, int64(ev.Key))
-	_, err := s.db.ExecContext(ctx, `UPDATE stats_plays SET timeline_ms=timeline_ms+`+timelineDelta+`,`+
-		`watched_ms=CASE WHEN timeline_ms+`+timelineDelta+`>watched_ms THEN timeline_ms+`+timelineDelta+` ELSE watched_ms END,`+
-		`timeline=?,timeline_state=?,duration_ms=CASE WHEN CAST(? AS BIGINT)>duration_ms THEN CAST(? AS BIGINT) ELSE duration_ms END,completed=CASE WHEN CAST(? AS BIGINT)>completed THEN CAST(? AS BIGINT) ELSE completed END WHERE id=(SELECT id FROM stats_plays WHERE user_id=? AND rating_key=? AND ended=0 AND channel_id='') AND (SELECT COUNT(*) FROM stats_plays WHERE user_id=? AND rating_key=? AND ended=0 AND channel_id='')=1`, args...)
-	if err != nil {
-		s.opts.Logger.Warn("record timeline stats", "err", err)
-	} else if newlyCompletedID != "" {
-		s.ObserveTimeline(playback.TimelineEvent{
-			SessionID: newlyCompletedID,
-			At:        now,
-			Kind:      "completed",
-			Level:     "info",
-			Message:   "Playback completed",
-		})
+		if err != nil {
+			s.opts.Logger.Warn("record timeline stats", "err", err)
+		}
 	}
 	if ev.Kind == state.EventCompleted && s.dash != nil && s.opts.MetadataType != nil {
 		if typ := s.opts.MetadataType(ev.Key); typ > 0 {
@@ -497,6 +668,68 @@ func (s *Service) ObserveState(ev state.Event) {
 			s.dash.RecordPlay(ev.UserID, name, ev.Origin.ClientID, typ, int64(ev.Duration/time.Second))
 		}
 	}
+}
+
+func (s *Service) observeOnlineState(ctx context.Context, ev state.Event) error {
+	isTimeline := ev.Kind == state.EventProgress || ev.Kind == state.EventPlayback
+	if !isTimeline && ev.Kind != state.EventProgress && ev.Kind != state.EventCompleted && ev.Kind != state.EventScrobble {
+		return nil
+	}
+	now := ev.At
+	if now.IsZero() {
+		now = s.opts.Now()
+	}
+	// These reports can be replayed after a writer hold. A play created
+	// after the event or on another known surface cannot be its target.
+	const eligible = `user_id=? AND rating_key=? AND ended=0 AND channel_id='' AND started<=?
+AND (?='' OR client_protocol='' OR client_protocol=?)`
+	scope := []any{ev.UserID, int64(ev.Key), now.Unix(), string(ev.Origin.Surface), string(ev.Origin.Surface)}
+	completed := 0
+	var newlyCompletedID string
+	if ev.Completed && ev.Kind != state.EventPlayback {
+		completed = 1
+		var id string
+		var prevCompleted, count int
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT id,completed,(SELECT COUNT(*) FROM stats_plays WHERE `+eligible+`) FROM stats_plays WHERE `+eligible+` LIMIT 1`,
+			append(slices.Clone(scope), scope...)...,
+		).Scan(&id, &prevCompleted, &count); err == nil && count == 1 && prevCompleted == 0 {
+			newlyCompletedID = id
+		}
+	}
+	position := int64(-1)
+	if !ev.Origin.TimelinePositionOmitted && (ev.HasOffset || ev.Offset > 0) {
+		position = ev.Offset.Milliseconds()
+	}
+	var timelineAt int64
+	if isTimeline && ev.State != "" {
+		timelineAt = now.UnixMilli()
+	}
+	_, err := s.db.ExecContext(ctx, `WITH report(at,state,position) AS (VALUES (CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS BIGINT)))
+		UPDATE stats_plays SET timeline_ms=timeline_ms+`+timelineDelta+`,
+		watched_ms=CASE WHEN timeline_ms+`+timelineDelta+`>watched_ms THEN timeline_ms+`+timelineDelta+` ELSE watched_ms END,
+		timeline=CASE WHEN pictured=1 AND report.at>0 AND report.at>=timeline THEN report.at ELSE timeline END,
+		timeline_state=CASE WHEN pictured=1 AND report.at>0 AND report.at>=timeline THEN report.state ELSE timeline_state END,
+		timeline_position=CASE WHEN pictured=1 AND report.at>0 AND report.at>=timeline THEN report.position ELSE timeline_position END,
+		duration_ms=CASE WHEN CAST(? AS BIGINT)>duration_ms THEN CAST(? AS BIGINT) ELSE duration_ms END,
+		completed=CASE WHEN CAST(? AS BIGINT)>completed THEN CAST(? AS BIGINT) ELSE completed END
+		FROM report
+		WHERE id=(SELECT id FROM stats_plays WHERE `+eligible+`)
+		AND (SELECT COUNT(*) FROM stats_plays WHERE `+eligible+`)=1`,
+		append(append([]any{timelineAt, ev.State, position, ev.Duration.Milliseconds(), ev.Duration.Milliseconds(), completed, completed}, scope...), scope...)...)
+	if err != nil {
+		return err
+	}
+	if newlyCompletedID != "" {
+		s.ObserveTimeline(playback.TimelineEvent{
+			SessionID: newlyCompletedID,
+			At:        now,
+			Kind:      "completed",
+			Level:     "info",
+			Message:   "Playback completed",
+		})
+	}
+	return nil
 }
 
 // Dashboard is the in-memory Plex Dashboard store for this node.
@@ -520,6 +753,14 @@ func (s *Service) Sample(ctx context.Context) {
 	s.vmu.Lock()
 	s.viewings.prune(s.opts.Now().UTC())
 	s.vmu.Unlock()
+	if s.playObservations != nil && s.dash.registry.localWrites != nil {
+		// Take the cheap write when available so explicit samples remain
+		// visible immediately. A held writer must not discard the sampled
+		// bytes or delay sampling every device in turn.
+		bounded, cancel := context.WithTimeout(store.WithoutSQLiteWriterWait(ctx), 250*time.Millisecond)
+		defer cancel()
+		ctx = context.WithValue(bounded, samplePlayObservation{}, true)
+	}
 	if s.opts.Availability.Down() {
 		// Plays are held by Record; cumulative provider counters and
 		// snapshots simply wait for the next sample after the outage.
@@ -537,9 +778,6 @@ func (s *Service) Sample(ctx context.Context) {
 		}
 		return
 	}
-	if err := s.MaybeNewsletter(ctx); err != nil {
-		s.opts.Logger.Warn("weekly newsletter queue failed")
-	}
 	if s.opts.Playback != nil {
 		for _, p := range s.opts.Playback.Sessions() {
 			if err := s.Record(ctx, p, false, ""); err != nil {
@@ -556,6 +794,9 @@ func (s *Service) Sample(ctx context.Context) {
 				s.opts.Logger.Warn("sample live play stats", "err", err)
 			}
 		}
+	}
+	if err := s.MaybeNewsletter(ctx); err != nil {
+		s.opts.Logger.Warn("weekly newsletter queue failed")
 	}
 	if s.opts.Providers != nil {
 		if err := s.SnapshotProviders(ctx, s.opts.Providers()); err != nil {
@@ -631,46 +872,119 @@ func audioCopy(p *core.PlaySession) any {
 }
 
 type Play struct {
-	IP              *string `json:"ip"`
-	ID              string  `json:"id"`
-	UserID          int64   `json:"userId"`
-	Key             int64   `json:"ratingKey"`
-	Username        string  `json:"username"`
-	Title           string  `json:"title"`
-	ChannelID       string  `json:"channelId,omitempty"`
-	ChannelName     string  `json:"channelName,omitempty"`
-	ChannelNumber   string  `json:"channelNumber,omitempty"`
-	LiveSourceName  string  `json:"liveSourceName,omitempty"`
-	LiveLoginLabel  string  `json:"liveLoginLabel,omitempty"`
-	LiveLoginNumber int     `json:"liveLoginNumber,omitempty"`
-	Platform        string  `json:"platform"`
-	Device          string  `json:"device"`
-	Decision        string  `json:"decision"`
-	Started         int64   `json:"started"`
-	Updated         int64   `json:"updated"`
-	Ended           int64   `json:"ended"`
-	Bytes           int64   `json:"bytes"`
-	WatchedMS       int64   `json:"watchedMs"`
-	DurationMS      int64   `json:"durationMs"`
-	Completed       bool    `json:"completed"`
-	Failovers       int     `json:"failovers"`
-	Error           string  `json:"error"`
+	AttemptOutcome  core.AttemptOutcome `json:"attemptOutcome,omitzero"`
+	Screen          core.ScreenSize     `json:"screen,omitzero"`
+	IP              *string             `json:"ip"`
+	ID              string              `json:"id"`
+	UserID          int64               `json:"userId"`
+	Key             int64               `json:"ratingKey"`
+	Username        string              `json:"username"`
+	Title           string              `json:"title"`
+	ChannelID       string              `json:"channelId,omitempty"`
+	ChannelName     string              `json:"channelName,omitempty"`
+	ChannelNumber   string              `json:"channelNumber,omitempty"`
+	LiveSourceName  string              `json:"liveSourceName,omitempty"`
+	LiveLoginLabel  string              `json:"liveLoginLabel,omitempty"`
+	LiveLoginNumber int                 `json:"liveLoginNumber,omitempty"`
+	Platform        string              `json:"platform"`
+	Device          string              `json:"device"`
+	Decision        string              `json:"decision"`
+	ClientProtocol  core.Protocol       `json:"clientProtocol,omitempty"`
+	DeliveryKind    string              `json:"deliveryKind"`
+	Started         int64               `json:"started"`
+	Updated         int64               `json:"updated"`
+	Ended           int64               `json:"ended"`
+	Bytes           int64               `json:"bytes"`
+	WatchedMS       int64               `json:"watchedMs"`
+	StartMS         *int64              `json:"startMs"`
+	DurationMS      int64               `json:"durationMs"`
+	Completed       bool                `json:"completed"`
+	FailedStart     bool                `json:"failedStart,omitempty"`
+	Failovers       int                 `json:"failovers"`
+	Error           string              `json:"error"`
+	ReleaseID       string              `json:"releaseId,omitempty"`
+	ReleaseName     string              `json:"releaseName,omitempty"`
+	QualityFallback string              `json:"qualityFallback,omitempty"`
 }
 
 func (s *Service) History(ctx context.Context, since, until time.Time, user int64, limit int) ([]Play, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
+	where, args := historyWindow(since, until, user)
+	pending := s.pendingPlays()
+	rows, err := historyRows(ctx, s.db, where, args, limit)
+	if err != nil || len(pending) == 0 {
+		return rows, err
 	}
-	// A row with no delivered media, no viewing, no completion and no error
-	// is not a play (a source opened and abandoned before anything reached
-	// the viewer); refusals are listed as the attempts they are.
-	where := `((attempt_ms IS NULL AND (bytes>0 OR watched_ms>0 OR completed=1 OR error<>'')) OR (attempt_ms IS NOT NULL AND id LIKE '` + refusalRowPrefix + `%')) AND started>=? AND started<?`
+	return mergeHistory(rows, pendingHistoryRows(pending, since, until, user, ""), limit), nil
+}
+
+// History includes delivered plays, failed starts, and terminal refusals.
+const historyRecorded = `(attempt_ms IS NULL AND (` + confirmedDelivery + ` OR ` + advancedPlayback + ` OR ` + historyFailedStart + ` OR error<>''))`
+const historyRefused = `(attempt_ms IS NOT NULL AND id LIKE '` + refusalRowPrefix + `%')`
+const firstHistoryYear = 2000
+
+type historyYearRange struct {
+	CurrentYear int `json:"currentYear"`
+	OldestYear  int `json:"oldestYear,omitempty"`
+}
+
+func (s *Service) historyRange(ctx context.Context) (historyYearRange, error) {
+	span := historyYearRange{CurrentYear: s.opts.Now().UTC().Year()}
+	since := time.Date(firstHistoryYear, 1, 1, 0, 0, 0, 0, time.UTC)
+	until := time.Date(span.CurrentYear+1, 1, 1, 0, 0, 0, 0, time.UTC)
+	where, args := historyWindow(since, until, 0)
+	recordedTable, refusedTable := "stats_plays", "stats_plays"
+	if store.DialectOf(s.db) == store.SQLite {
+		recordedTable += " INDEXED BY stats_history_totals_by_start"
+		refusedTable += " INDEXED BY stats_history_refused_by_start"
+	}
+	// Seek to the first entry in each partial index. This is independent of the
+	// selected period, search and viewer, and never aggregates the play history.
+	const ordered = ` ORDER BY started ASC LIMIT 1`
+	var oldest sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT MIN(started) FROM (
+		SELECT started FROM (SELECT started FROM `+recordedTable+` WHERE `+historyRecorded+` AND `+where+ordered+`) AS recorded
+		UNION ALL
+		SELECT started FROM (SELECT started FROM `+refusedTable+` WHERE `+historyRefused+` AND `+where+ordered+`) AS refused
+	) AS first_plays`, append(args, args...)...).Scan(&oldest)
+	if oldest.Valid {
+		span.OldestYear = time.Unix(oldest.Int64, 0).UTC().Year()
+	}
+	return span, err
+}
+
+func historyWindow(since, until time.Time, user int64) (string, []any) {
+	where := `started>=? AND started<?`
 	args := []any{since.Unix(), until.Unix()}
 	if user != 0 {
 		where += ` AND user_id=?`
 		args = append(args, user)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip FROM stats_plays WHERE `+where+` ORDER BY started DESC LIMIT ?`, append(args, limit)...)
+	return where, args
+}
+
+type historyReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func historyRows(ctx context.Context, db historyReader, where string, args []any, limit int) ([]Play, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	const keys = `SELECT id,started FROM stats_plays WHERE `
+	const bound = ` ORDER BY started DESC LIMIT ?`
+	pageArgs := append(slices.Clone(args), limit)
+	pageArgs = append(pageArgs, args...)
+	pageArgs = append(pageArgs, limit, limit)
+	// Limit both populations before merging. The outer lookup only decodes
+	// the final page, and neither branch needs to sort an unfiltered window.
+	rows, err := db.QueryContext(ctx, `WITH page AS MATERIALIZED (
+		SELECT id,started FROM (`+keys+historyRecorded+` AND `+where+bound+`) recorded
+		UNION ALL
+		SELECT id,started FROM (`+keys+historyRefused+` AND `+where+bound+`) refused`+bound+`
+	) SELECT p.id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,client_protocol,p.started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip,
+		`+historyFailedStart+`,`+measuredStartMS+`,`+deliveryKind+`,
+		release_id,release_name,screen_width,screen_height,quality_fallback,attempt_outcome
+	FROM page CROSS JOIN stats_plays p WHERE p.id=page.id ORDER BY page.started DESC`, pageArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -678,13 +992,137 @@ func (s *Service) History(ctx context.Context, since, until time.Time, user int6
 	out := []Play{}
 	for rows.Next() {
 		var p Play
-		if err := rows.Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.LiveSourceName, &p.LiveLoginLabel, &p.LiveLoginNumber, &p.Platform, &p.Device, &p.Decision, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP); err != nil {
+		var outcome string
+		if err := rows.Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.LiveSourceName, &p.LiveLoginLabel, &p.LiveLoginNumber, &p.Platform, &p.Device, &p.Decision, &p.ClientProtocol, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP, &p.FailedStart, &p.StartMS, &p.DeliveryKind, &p.ReleaseID, &p.ReleaseName, &p.Screen.Width, &p.Screen.Height, &p.QualityFallback, &outcome); err != nil {
 			return nil, err
 		}
 		p.Error = clampTimelineText(p.Error)
+		p.AttemptOutcome = decodeAttemptOutcome(outcome)
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+type historyTotals struct {
+	Plays         int64 `json:"plays"`
+	UniqueViewers int64 `json:"uniqueViewers"`
+	WatchedMS     int64 `json:"watchedMs"`
+	Completed     int64 `json:"completed"`
+}
+
+type historyPage struct {
+	Rows   []Play        `json:"rows"`
+	Totals historyTotals `json:"totals"`
+}
+
+func (s *Service) readHistory(ctx context.Context, since, until time.Time, user int64, query string, withTotals bool) (historyPage, error) {
+	const limit = 500
+	where, args := historyWindow(since, until, user)
+	query = strings.TrimSpace(query)
+	var page historyPage
+	if query == "" && !withTotals {
+		rows, err := s.History(ctx, since, until, user, limit)
+		return historyPage{Rows: rows}, err
+	}
+	pending := s.pendingPlays()
+	// Resolving labels, reading rows, and counting totals must see the same
+	// plays, including concurrent writes and viewer renames.
+	d := store.DialectOf(s.db)
+	opts := &sql.TxOptions{ReadOnly: true}
+	if d == store.Postgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return page, err
+	}
+	defer tx.Rollback()
+	var filter historyFilter
+	var needle string
+	if query != "" {
+		needle = namematch.Fold(query)
+		if needle == "" || strings.ContainsRune(needle, 0) {
+			return historyPage{Rows: []Play{}}, nil
+		}
+		filter, err = s.historySearch(ctx, tx, d, needle)
+		if err != nil {
+			return page, err
+		}
+	}
+	listWhere, listArgs := where, args
+	if filter.clause != "" {
+		listWhere += ` AND ` + filter.listClause()
+		listArgs = append(slices.Clone(args), filter.args...)
+	}
+	page.Rows, err = historyRows(ctx, tx, listWhere, listArgs, limit)
+	if err != nil {
+		return page, err
+	}
+	visible := pendingHistoryRows(pending, since, until, user, needle)
+	if len(visible) > 0 {
+		page.Rows = mergeHistory(page.Rows, visible, limit)
+	}
+	if withTotals {
+		page.Totals, err = readHistoryTotals(ctx, tx, d, where, args, filter)
+		if err == nil && len(visible) > 0 {
+			err = addPendingHistoryTotals(ctx, tx, &page.Totals, listWhere, listArgs, visible)
+		}
+	}
+	return page, err
+}
+
+func readHistoryTotals(ctx context.Context, tx *sql.Tx, d store.Dialect, where string, args []any, filter historyFilter) (historyTotals, error) {
+	var totals historyTotals
+	filteredWhere, filteredArgs := where, args
+	if filter.clause != "" {
+		filteredWhere += ` AND ` + filter.clause
+		filteredArgs = append(slices.Clone(args), filter.args...)
+	}
+	var groups string
+	var groupArgs []any
+	if filter.complementDimension != "" {
+		// A viewer with no remaining matches must also leave the viewer count.
+		// Subtract counts before rolling per-viewer groups up into the totals.
+		groups = historyViewerGroups(d, where, "", true) + ` UNION ALL ` + historyViewerGroups(d, filteredWhere, filter.complementDimension, false)
+		groupArgs = append(slices.Clone(args), args...)
+		groupArgs = append(groupArgs, filteredArgs...)
+		groupArgs = append(groupArgs, filteredArgs...)
+	} else {
+		groups = historyViewerGroups(d, filteredWhere, "", filter.clause == "")
+		groupArgs = append(slices.Clone(filteredArgs), filteredArgs...)
+	}
+	prefix := ""
+	if d == store.SQLite && (filter.clause == "" || filter.complementDimension != "") {
+		prefix = store.SQLiteOnly
+	}
+	err := tx.QueryRowContext(ctx, prefix+`WITH grouped AS (`+groups+`
+	), viewers AS (
+		SELECT SUM(plays) AS plays, SUM(watched) AS watched, SUM(completed) AS completed
+		FROM grouped GROUP BY user_id HAVING SUM(plays)>0
+	) SELECT CAST(COALESCE(SUM(plays),0) AS BIGINT), COUNT(*), CAST(COALESCE(SUM(watched),0) AS BIGINT),
+		CAST(COALESCE(SUM(completed),0) AS BIGINT) FROM viewers`, groupArgs...).Scan(
+		&totals.Plays, &totals.UniqueViewers, &totals.WatchedMS, &totals.Completed)
+	return totals, err
+}
+
+func historyViewerGroups(d store.Dialect, where, complementDimension string, unfiltered bool) string {
+	const counts = `SELECT user_id, COUNT(*) AS plays, SUM(watched_ms) AS watched, SUM(completed) AS completed FROM stats_plays`
+	const subtract = `SELECT user_id, -COUNT(*) AS plays, -SUM(watched_ms) AS watched, -SUM(completed) AS completed FROM stats_plays`
+	selectGroup, recordedIndex, refusedIndex := counts, "", ""
+	if complementDimension != "" {
+		selectGroup = subtract
+		if d == store.SQLite {
+			// Drive the complement from the selective dimension before grouping.
+			recordedIndex = ` INDEXED BY stats_history_search_` + complementDimension
+			refusedIndex = recordedIndex + `_refused`
+		}
+	} else if d == store.SQLite && unfiltered {
+		// Stream each GROUP BY in index order instead of sorting all plays.
+		recordedIndex = ` INDEXED BY stats_history_totals_by_viewer`
+		refusedIndex = ` INDEXED BY stats_history_refused_by_viewer`
+	}
+	return selectGroup + recordedIndex + ` WHERE ` + historyRecorded + ` AND ` + where + ` GROUP BY user_id UNION ALL ` +
+		selectGroup + refusedIndex + ` WHERE ` + historyRefused + ` AND ` + where + ` GROUP BY user_id`
 }
 
 type Bucket struct {
@@ -700,6 +1138,7 @@ type Bucket struct {
 	Bytes     int64  `json:"bytes"`
 }
 type Summary struct {
+	ViewingReport
 	Heatmap        []HeatCell      `json:"heatmap"`
 	DailyKinds     []DailyKind     `json:"dailyKinds"`
 	DailyDelivery  []DailyDelivery `json:"dailyDelivery"`
@@ -712,17 +1151,10 @@ type Summary struct {
 	Shows          []Bucket        `json:"shows"`
 	Genres         []Bucket        `json:"genres"`
 	Kinds          []Bucket        `json:"kinds"`
-	Plays          int64           `json:"plays"`
-	WatchedMS      int64           `json:"watchedMs"`
-	Bytes          int64           `json:"bytes"`
-	Completed      int64           `json:"completed"`
 	Daily          []Bucket        `json:"daily"`
 	Hourly         []Bucket        `json:"hourly"`
 	Platforms      []Bucket        `json:"platforms"`
-	Titles         []Bucket        `json:"titles"`
 	Users          []Bucket        `json:"users"`
-	Since          time.Time       `json:"since"`
-	Until          time.Time       `json:"until"`
 }
 
 // friendlyPlatform normalises raw client platform slugs case-insensitively to
@@ -838,11 +1270,6 @@ func mergePlatformBuckets(raw []Bucket) []Bucket {
 	return out
 }
 
-// A play delivered media. A failed attempt stays in History, marked
-// with its error, but is not a play, and neither is a zero-byte row an
-// earlier version recorded for a probe or a duplicate open.
-const summaryPlayFilter = `(bytes>0 OR watched_ms>0)`
-
 func (s *Service) daysWindow(days int) (since, until time.Time) {
 	if days <= 0 {
 		days = 30
@@ -914,13 +1341,13 @@ func (s *Service) Activity(ctx context.Context, days int, tzMinutes ...int) ([]c
 }
 
 func (s *Service) Summary(ctx context.Context, since, until time.Time, user int64, tzMinutes ...int) (Summary, error) {
-	out := Summary{Since: since, Until: until}
-	where := ` FROM stats_plays WHERE started>=? AND started<? AND (?=0 OR user_id=?) AND ` + summaryPlayFilter
-	args := []any{since.Unix(), until.Unix(), user, user}
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),CAST(COALESCE(SUM(watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(bytes),0) AS BIGINT),CAST(COALESCE(SUM(completed),0) AS BIGINT)`+where, args...).Scan(&out.Plays, &out.WatchedMS, &out.Bytes, &out.Completed)
+	report, err := s.Report(ctx, since, until, user)
+	out := Summary{ViewingReport: report}
 	if err != nil {
 		return out, err
 	}
+	predicate, args := reportPredicate(since, until, user, "")
+	where := ` FROM stats_plays WHERE ` + predicate
 	var bitrateBytes, bitrateTime int64
 	err = s.db.QueryRowContext(ctx, `SELECT CAST(COALESCE(SUM(CASE WHEN watched_ms>0 THEN bytes ELSE 0 END),0) AS BIGINT),CAST(COALESCE(SUM(CASE WHEN watched_ms>0 THEN watched_ms ELSE 0 END),0) AS BIGINT)`+where, args...).Scan(&bitrateBytes, &bitrateTime)
 	if err != nil {
@@ -939,10 +1366,14 @@ func (s *Service) Summary(ctx context.Context, since, until time.Time, user int6
 		dst   *[]Bucket
 		order string
 		label func(int64) string // set when expr is numeric
-	}{{fmt.Sprintf(`(started+%d)/86400`, shift), &out.Daily, "1", day}, {fmt.Sprintf(`((started+%d)/3600)%%24`, shift), &out.Hourly, "1", hour}, {`CASE WHEN decision='directplay' THEN 'direct-play' WHEN decision='copy' AND (audio_copy=1 OR audio_copy IS NULL) THEN 'direct-stream' WHEN decision='copy' AND audio_copy=0 THEN 'audio-transcode' WHEN decision='transcode' THEN 'transcode' ELSE 'unknown' END`, &out.Decisions, "2 DESC", nil}, {`CASE WHEN origin='' THEN 'Other' ELSE origin END`, &out.Origins, "2 DESC", nil}, {`CASE WHEN uhd<>0 AND hdr<>0 THEN '4K HDR' WHEN uhd<>0 THEN '4K' WHEN hdr<>0 THEN 'HDR' ELSE 'HD/SD' END`, &out.Qualities, "2 DESC", nil}, {`CASE WHEN remote<>0 THEN 'away' ELSE 'home' END`, &out.Places, "2 DESC", nil}, {`CASE WHEN channel_id<>'' THEN 'live' WHEN rating_key/1000000000000000=1 THEN 'movie' WHEN rating_key/1000000000000000=4 THEN 'episode' ELSE 'unknown' END`, &out.Kinds, "2 DESC", nil}, {`platform`, &out.Platforms, "2 DESC", nil}, {`username || ' (' || user_id || ')'`, &out.Users, "2 DESC", nil}}
+	}{{fmt.Sprintf(`(started+%d)/86400`, shift), &out.Daily, "1", day}, {fmt.Sprintf(`((started+%d)/3600)%%24`, shift), &out.Hourly, "1", hour}, {deliveryKind, &out.Decisions, "2 DESC, 1", nil}, {`CASE WHEN origin='' THEN 'Other' ELSE origin END`, &out.Origins, "2 DESC, 1", nil}, {`CASE WHEN uhd<>0 AND hdr<>0 THEN '4K HDR' WHEN uhd<>0 THEN '4K' WHEN hdr<>0 THEN 'HDR' ELSE 'HD/SD' END`, &out.Qualities, "2 DESC, 1", nil}, {`CASE WHEN remote<>0 THEN 'away' ELSE 'home' END`, &out.Places, "2 DESC, 1", nil}, {`CASE WHEN channel_id<>'' OR origin='Catch-up' THEN 'live' WHEN rating_key/1000000000000000=1 THEN 'movie' WHEN rating_key/1000000000000000=4 THEN 'episode' ELSE 'unknown' END`, &out.Kinds, "2 DESC, 1", nil}, {`platform`, &out.Platforms, "2 DESC, 1", nil}}
 	for _, g := range groups {
 		*g.dst = []Bucket{}
-		rows, err := s.db.QueryContext(ctx, `SELECT `+g.expr+`,COUNT(*),CAST(COALESCE(SUM(watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(bytes),0) AS BIGINT)`+where+` GROUP BY 1 ORDER BY `+g.order+` LIMIT 366`, args...)
+		limit := " LIMIT 366"
+		if g.dst == &out.Daily {
+			limit = ""
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT `+g.expr+`,COUNT(*),CAST(COALESCE(SUM(watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(bytes),0) AS BIGINT)`+where+` GROUP BY 1 ORDER BY `+g.order+limit, args...)
 		if err != nil {
 			return out, err
 		}
@@ -972,19 +1403,20 @@ func (s *Service) Summary(ctx context.Context, since, until time.Time, user int6
 		}
 	}
 	out.Platforms = mergePlatformBuckets(out.Platforms)
-	if err := s.keyBuckets(ctx, &out, where, args); err != nil {
+	out.Users, err = s.viewerBuckets(ctx, where, args)
+	if err != nil {
 		return out, err
 	}
 	if err := s.dailyKinds(ctx, &out, where, args, shift, day); err != nil {
 		return out, err
 	}
-	if err := s.catalogSummary(ctx, &out, args); err != nil {
+	if err := s.catalogSummary(ctx, &out, user); err != nil {
 		return out, err
 	}
 	if err := s.activitySummary(ctx, &out, where, args, shift); err != nil {
 		return out, err
 	}
-	return out, nil
+	return out, s.peakStreams(ctx, &out, user)
 }
 
 type Cost struct {
@@ -1021,48 +1453,6 @@ type DailyKind struct {
 	LiveMS    int64  `json:"liveMs"`
 }
 
-// keyBuckets populates Top titles (grouping Live TV rows by channel with their
-// channel id, and VOD rows by title with their rating key) and splits viewer
-// buckets into plain name and user id.
-func (s *Service) keyBuckets(ctx context.Context, out *Summary, where string, args []any) error {
-	out.Titles = []Bucket{}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT CASE WHEN channel_id<>'' THEN COALESCE(NULLIF(channel_name,''),title) ELSE title END,`+
-			`channel_id,CAST(MAX(CASE WHEN channel_id='' THEN rating_key ELSE 0 END) AS BIGINT),`+
-			`COUNT(*),CAST(COALESCE(SUM(watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(bytes),0) AS BIGINT)`+
-			where+` GROUP BY channel_id,CASE WHEN channel_id<>'' THEN COALESCE(NULLIF(channel_name,''),title) ELSE title END ORDER BY 4 DESC,5 DESC,1 ASC LIMIT 366`, args...)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var b Bucket
-		var key int64
-		if err = rows.Scan(&b.Label, &b.ChannelID, &key, &b.Plays, &b.WatchedMS, &b.Bytes); err != nil {
-			rows.Close()
-			return err
-		}
-		if b.ChannelID == "" && key > 0 {
-			b.Key = strconv.FormatInt(key, 10)
-		}
-		out.Titles = append(out.Titles, b)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	// Viewer buckets are labelled "name (id)" so that two viewers sharing a
-	// name stay apart; split that into the name and the id.
-	for i := range out.Users {
-		l := out.Users[i].Label
-		if open := strings.LastIndex(l, " ("); open >= 0 && strings.HasSuffix(l, ")") {
-			out.Users[i].Key = l[open+2 : len(l)-1]
-			out.Users[i].Label = l[:open]
-		}
-	}
-	return nil
-}
-
 // dailyKinds splits each day's watch time into movies, episodes and Live TV, on
 // the same local-day buckets as Daily.
 func (s *Service) dailyKinds(ctx context.Context, out *Summary, where string, args []any, shift int, day func(int64) string) error {
@@ -1070,8 +1460,8 @@ func (s *Service) dailyKinds(ctx context.Context, out *Summary, where string, ar
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`SELECT (started+%d)/86400,`+
 		`CAST(COALESCE(SUM(CASE WHEN channel_id='' AND rating_key/1000000000000000=1 THEN watched_ms ELSE 0 END),0) AS BIGINT),`+
 		`CAST(COALESCE(SUM(CASE WHEN channel_id='' AND rating_key/1000000000000000=4 THEN watched_ms ELSE 0 END),0) AS BIGINT),`+
-		`CAST(COALESCE(SUM(CASE WHEN channel_id<>'' THEN watched_ms ELSE 0 END),0) AS BIGINT)`, shift)+
-		where+` GROUP BY 1 ORDER BY 1 LIMIT 366`, args...)
+		`CAST(COALESCE(SUM(CASE WHEN channel_id<>'' OR origin='Catch-up' THEN watched_ms ELSE 0 END),0) AS BIGINT)`, shift)+
+		where+` GROUP BY 1 ORDER BY 1`, args...)
 	if err != nil {
 		return err
 	}

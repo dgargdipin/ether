@@ -8,13 +8,14 @@ import (
 	"io"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/mpegts"
 	"github.com/braedonsaunders/ether/internal/playbackbuffer"
 )
 
 var testLimits = Limits{MaxBytes: 1 << 20, MaxPESBytes: 65536, MaxAccessUnits: 1024}
 
 func table(b []byte) []byte {
-	c := crc(b)
+	c := mpegts.CRC(b)
 	return append(b, byte(c>>24), byte(c>>16), byte(c>>8), byte(c))
 }
 func packetBytes(pid uint16, cc byte, start bool, payload []byte, pcr int64) []byte {

@@ -260,7 +260,6 @@ func seed(ctx context.Context, dir string) error {
 		}
 	}
 	page, _ := engine.Page(ctx, core.PageHome)
-	page.Length.Rows = 16
 	if _, err = engine.SavePage(ctx, page); err != nil {
 		return err
 	}

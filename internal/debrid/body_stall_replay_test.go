@@ -34,7 +34,7 @@ func TestPersistentBodyStallReplaysSameFileOnHealthyEdge(t *testing.T) {
 	}))
 	defer api.Close()
 	h.svc.entryByID(pl.Provider).p = fixtureTorBox(api.URL)
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	e.stall = 80 * time.Millisecond
 	e.recent.record(pl.Provider, urlHost(live.URL), e.now())
@@ -92,7 +92,7 @@ func TestRedirectedBodyStallRetainsAlternateProviderFallback(t *testing.T) {
 	}))
 	defer redirect.Close()
 	pl.URL = redirect.URL + "/file"
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	e.stall = 80 * time.Millisecond
 	src, err := e.Open(context.Background(), "redirected-stall", pl.Encode())

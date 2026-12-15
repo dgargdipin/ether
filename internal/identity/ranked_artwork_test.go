@@ -30,9 +30,13 @@ func TestRankedImageGrantPolicyAndRestart(t *testing.T) {
 	}
 	allowed := true
 	base := frontend.Image{Kind: frontend.ImagePoster, Path: "primary", Tag: "v1"}
-	exp := frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
+	missing := core.ShowKey(12)
+	exp := frontendtest.Experience{ItemFunc: func(_ context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
 		if !allowed {
 			return frontend.ItemDetail{}, core.ErrUnauthorized
+		}
+		if req.Key == missing {
+			return frontend.ItemDetail{ImagesAuthoritative: true}, nil
 		}
 		return frontend.ItemDetail{Images: []frontend.Image{base}, ImagesAuthoritative: true}, nil
 	}}
@@ -71,6 +75,20 @@ func TestRankedImageGrantPolicyAndRestart(t *testing.T) {
 	_, rank, wide, err = frontend.UnrankArtwork(art.image)
 	if err != nil || rank != 10 || !wide {
 		t.Fatal("wide thumb lost source membership", err)
+	}
+	plain := httptest.NewRecorder()
+	fresh().Serve(plain, req.WithContext(frontend.WithPlainRowArtwork(req.Context())), tag)
+	if plain.Code != 200 || !frontend.SameImage(art.image, base) {
+		t.Fatalf("previous rank tag should serve plain art: %d %+v", plain.Code, art.image)
+	}
+	incomplete, err := fresh().SignPage(ctx, frontend.ImagePageRequest{
+		Credential: credential,
+		Titles:     []core.Title{{Key: key, Type: core.TypeMovie}, {Key: missing, Type: core.TypeShow}},
+		Ranked:     map[core.RatingKey]int{key: 1, missing: 2},
+	})
+	if err != nil || len(incomplete) != 2 || len(incomplete[0].Images) != 1 ||
+		!frontend.SameImage(incomplete[0].Images[0].Image, base) {
+		t.Fatalf("missing poster should leave the whole page plain: %+v, %v", incomplete, err)
 	}
 	allowed = false
 	out = httptest.NewRecorder()

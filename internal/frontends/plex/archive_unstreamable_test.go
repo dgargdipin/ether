@@ -15,7 +15,7 @@ import (
 func TestArchiveUnstreamableErrorSurfacesPlainly(t *testing.T) {
 	wrapped := fmt.Errorf("open container: %w", frontend.ErrArchiveUnstreamable)
 
-	if got := playbackMessage(wrapped); got != "This archive format or compression method cannot be streamed." {
+	if got := playbackMessage(wrapped); got != msgPlayFailed {
 		t.Fatalf("playbackMessage = %q", got)
 	}
 
@@ -30,7 +30,7 @@ func TestArchiveUnstreamableErrorSurfacesPlainly(t *testing.T) {
 	if rec.Header().Get("Retry-After") != "" {
 		t.Fatalf("unexpected Retry-After header %q on permanent archive error", rec.Header().Get("Retry-After"))
 	}
-	if !strings.Contains(rec.Body.String(), "This archive format or compression method cannot be streamed.") {
+	if !strings.Contains(rec.Body.String(), msgPlayFailed) {
 		t.Fatalf("body = %q", rec.Body.String())
 	}
 }

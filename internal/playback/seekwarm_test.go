@@ -15,7 +15,7 @@ func TestWarmInputFetchesTheRunSpanFromKeyframes(t *testing.T) {
 	for i := int64(1); i < 10; i++ {
 		points = append(points, IndexPoint{Offset: i * (20 << 20), Time: time.Duration(i) * 10 * time.Second})
 	}
-	g.setIndex(points)
+	g.setIndex(points, "")
 	src := h.engine.sources[len(h.engine.sources)-1]
 	before := len(src.readSpans())
 

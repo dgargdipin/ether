@@ -48,7 +48,7 @@ describe("phone and tablet header", () => {
 
     // Inline search box and secondary actions are not crowded into the phone header.
     expect(within(header).queryByPlaceholderText("Search or jump to…")).toBeNull();
-    expect(within(header).queryByRole("button", { name: /Server health/ })).toBeNull();
+    expect(within(header).queryByRole("link", { name: /Server health/ })).toBeNull();
     expect(within(header).queryByRole("button", { name: "Open the web player" })).toBeNull();
     expect(within(header).queryByRole("button", { name: /Theme:/ })).toBeNull();
     expect(within(header).queryByRole("link", { name: "Your account" })).toBeNull();
@@ -70,7 +70,7 @@ describe("phone and tablet header", () => {
     fireEvent.click(within(bottomNav).getByRole("button", { name: "Menu" }));
     const menuSheet = await screen.findByRole("dialog");
     expect(
-      await within(menuSheet).findByRole("button", { name: /Server health:/ }),
+      await within(menuSheet).findByRole("link", { name: /Server health:/ }),
     ).toBeInTheDocument();
     expect(
       await within(menuSheet).findByRole("button", { name: "Open the web player" }),
@@ -124,12 +124,29 @@ describe("phone and tablet header", () => {
       expect(within(header).getByText("Ether On Air Lab")).toBeInTheDocument();
       expect(within(header).getByRole("button", { name: "Ask Ether" })).toBeInTheDocument();
     });
-    expect(within(header).queryByRole("button", { name: /Server health/ })).toBeNull();
+    expect(within(header).queryByRole("link", { name: /Server health/ })).toBeNull();
     expect(within(header).queryByRole("link", { name: "Your account" })).toBeNull();
     expect(within(header).queryByRole("button", { name: /Sign out/ })).toBeNull();
   });
 
-  it("leaves the desktop header unchanged at 1280px", async () => {
+  it("opens search from an icon in the desktop header at 1100px", async () => {
+    setViewportWidth(1100);
+    renderApp("/", { bootstrap: { serverName: "Ether On Air Lab With a Long Name" } });
+
+    const header = (await screen.findAllByRole("banner"))[0]!;
+    const trigger = within(header).getByRole("button", { name: "Search Ether" });
+    expect(within(header).queryByPlaceholderText("Search or jump to…")).toBeNull();
+    fireEvent.focus(within(header).getByText("Ether On Air Lab With a Long Name").parentElement!);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Ether On Air Lab With a Long Name",
+    );
+
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Search Ether" });
+    expect(within(dialog).getByPlaceholderText("Search or jump to…")).toBeInTheDocument();
+  });
+
+  it("keeps inline search in the wide desktop header at 1280px", async () => {
     setViewportWidth(1280);
     setToken("remote-owner-token");
     renderApp("/", {
@@ -140,7 +157,7 @@ describe("phone and tablet header", () => {
     await settleUi(() => {
       expect(within(header).getByPlaceholderText("Search or jump to…")).toBeInTheDocument();
       expect(within(header).getByText("Ether On Air Lab")).toBeInTheDocument();
-      expect(within(header).getByRole("button", { name: /Server health:/ })).toBeInTheDocument();
+      expect(within(header).getByRole("link", { name: /Server health:/ })).toBeInTheDocument();
       expect(
         within(header).getByRole("button", { name: "Open the web player" }),
       ).toBeInTheDocument();

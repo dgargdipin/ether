@@ -22,6 +22,7 @@ type Taste struct {
 	Confidence float64 // 0..1
 
 	Genre              map[string]float64 // -1..1
+	genreCorrections   map[string]float64
 	Keyword            map[string]float64
 	Person             map[int64]float64
 	People             map[int64]personInfo
@@ -39,16 +40,16 @@ type Taste struct {
 	// DaypartGenre is a learned genre lift per daypart (-0.5..0.5): what
 	// this viewer watches more of in the morning than at night.
 	DaypartGenre map[string]map[string]float64
-	// ContextGenre and DeviceGenre disentangle sub-personas across
-	// (weekday|weekend × daypart) and device class (TV vs mobile).
+	// ContextGenre captures differences across
+	// (weekday|weekend × daypart).
 	ContextGenre map[string]map[string]float64
-	DeviceGenre  map[string]map[string]float64
 	// MovieShare is the smoothed share of films (vs episodes) the viewer
 	// watches per "weekday|weekend/daypart" bucket.
 	MovieShare map[string]float64
 
 	Overrides []core.TasteOverride
 
+	playbackByKey map[core.RatingKey]*Evidence
 	evidenceByKey map[core.RatingKey]*Evidence
 }
 
@@ -116,24 +117,26 @@ func tasteKey(k core.RatingKey) core.RatingKey {
 // genreAliases splits TMDB's combined TV genres so film and TV taste share
 // one vocabulary.
 var genreAliases = map[string][]string{
-	"Sci-Fi & Fantasy":   {"Science Fiction", "Fantasy"},
-	"Action & Adventure": {"Action", "Adventure"},
-	"War & Politics":     {"War", "Politics"},
-	"Kids":               {"Family", "Kids"},
+	"sci-fi & fantasy":   {"Science Fiction", "Fantasy"},
+	"action & adventure": {"Action", "Adventure"},
+	"war & politics":     {"War", "Politics"},
+	"kids":               {"Family", "Kids"},
 }
+
+func genreKey(g string) string { return strings.ToLower(strings.TrimSpace(g)) }
 
 // normGenres expands combined genres and drops duplicates, keeping order.
 func normGenres(gs []string) []string {
 	out := make([]string, 0, len(gs)+2)
 	seen := map[string]bool{}
 	add := func(g string) {
-		if g != "" && !seen[g] {
-			seen[g] = true
+		if key := genreKey(g); key != "" && !seen[key] {
+			seen[key] = true
 			out = append(out, g)
 		}
 	}
 	for _, g := range gs {
-		if al, ok := genreAliases[g]; ok {
+		if al, ok := genreAliases[genreKey(g)]; ok {
 			for _, a := range al {
 				add(a)
 			}
@@ -166,16 +169,16 @@ type tasteInput struct {
 }
 
 type evAcc struct {
-	at             time.Time
-	completedEps   map[core.RatingKey]bool
-	completionDays map[int]bool
-	started        bool
-	maxViewCount   int
-	rating         float64
-	epRatings      []float64
-	progress       float64
-	progressAt     time.Time
-	abandons       int
+	at           time.Time
+	completedEps map[core.RatingKey]bool
+	completions  int
+	started      bool
+	maxViewCount int
+	rating       float64
+	epRatings    []float64
+	progress     float64
+	progressAt   time.Time
+	abandons     int
 }
 
 // buildTaste builds the model.
@@ -190,7 +193,7 @@ func buildTaste(in tasteInput) *Taste {
 	get := func(tk core.RatingKey) *evAcc {
 		a := accs[tk]
 		if a == nil {
-			a = &evAcc{completedEps: map[core.RatingKey]bool{}, completionDays: map[int]bool{}}
+			a = &evAcc{completedEps: map[core.RatingKey]bool{}}
 			accs[tk] = a
 		}
 		return a
@@ -200,18 +203,20 @@ func buildTaste(in tasteInput) *Taste {
 			a.at = t
 		}
 	}
-	for _, h := range in.history {
-		tk := tasteKey(h.Key)
-		a := get(tk)
-		bump(a, h.ViewedAt)
+	views := viewingsFrom(in)
+	for _, v := range views {
+		a := get(v.tk)
 		a.started = true
-		if h.Completed {
-			if h.Key.Kind() == core.KindEpisode {
-				a.completedEps[h.Key] = true
+		if v.completed {
+			if v.key.Kind() == core.KindEpisode {
+				a.completedEps[v.key] = true
 			} else {
-				a.completionDays[dayOf(h.ViewedAt, in.loc)] = true
+				a.completions++
 			}
 		}
+	}
+	for _, h := range in.history {
+		bump(get(tasteKey(h.Key)), h.ViewedAt)
 	}
 	// Statuses: view counts (scrobbles), progress and ratings.
 	skeys := make([]core.RatingKey, 0, len(in.statuses))
@@ -233,8 +238,9 @@ func buildTaste(in tasteInput) *Taste {
 			a.completedEps[k] = true
 		}
 		if ws.ViewOffset > 0 && ws.Duration > 0 {
-			if f := float64(ws.ViewOffset) / float64(ws.Duration); f > a.progress {
-				a.progress, a.progressAt = f, ws.LastViewedAt
+			a.progress = max(a.progress, float64(ws.ViewOffset)/float64(ws.Duration))
+			if ws.LastViewedAt.After(a.progressAt) {
+				a.progressAt = ws.LastViewedAt
 			}
 		}
 		if ws.UserRating > 0 {
@@ -262,10 +268,11 @@ func buildTaste(in tasteInput) *Taste {
 	}
 
 	var evs []Evidence
+	playback := make(map[core.RatingKey]*Evidence, len(accs))
 	for tk, a := range accs {
 		e := Evidence{Key: tk, At: a.at, Progress: a.progress}
 		isShow := tk.Kind() == core.KindShow
-		n := len(a.completionDays)
+		n := a.completions
 		if a.maxViewCount > n && !isShow {
 			n = a.maxViewCount
 		}
@@ -327,11 +334,14 @@ func buildTaste(in tasteInput) *Taste {
 			}
 		}
 		e.Weight = clamp(w, -2, 2)
+		e.Title = in.titles[tk]
+		playback[tk] = &e
 		if e.Weight == 0 {
 			continue
 		}
 		evs = append(evs, e)
 	}
+	reacted := map[core.RatingKey]bool{}
 	// Favorites are independent positive evidence with a slower decay than viewing.
 	for _, favorite := range in.favorites {
 		if favorite.Key == 0 {
@@ -341,12 +351,14 @@ func buildTaste(in tasteInput) *Taste {
 		if age := in.now.Sub(favorite.AddedAt); !favorite.AddedAt.IsZero() && age > 0 {
 			weight *= math.Pow(0.5, float64(age)/float64(2*in.halfLife))
 		}
+		reacted[tasteKey(favorite.Key)] = true
 		evs = append(evs, Evidence{Key: tasteKey(favorite.Key), At: favorite.AddedAt, Raw: 1.8, Weight: weight, Kind: "favorite"})
 	}
 	// Explicit rejection is strong negative evidence; unlike passive impressions
 	// it remains effective until the viewer removes it.
 	for _, signal := range in.notInterested {
 		if signal.Key != 0 {
+			reacted[tasteKey(signal.Key)] = true
 			evs = append(evs, Evidence{Key: tasteKey(signal.Key), At: signal.AddedAt, Raw: -1.8, Weight: -1.8, Kind: "notInterested"})
 		}
 	}
@@ -359,7 +371,7 @@ func buildTaste(in tasteInput) *Taste {
 		}
 	}
 	for tk, days := range ignored {
-		if _, ok := accs[tk]; ok || days < 3 {
+		if _, ok := accs[tk]; ok || reacted[tk] || days < 3 {
 			continue
 		}
 		w := -0.06 * math.Min(float64(days-2), 5)
@@ -380,8 +392,8 @@ func buildTaste(in tasteInput) *Taste {
 		People: map[int64]personInfo{}, Decade: map[int]float64{}, Language: map[string]float64{},
 		Franchise: map[int64]float64{}, Studio: map[string]float64{},
 		DaypartGenre: map[string]map[string]float64{}, ContextGenre: map[string]map[string]float64{},
-		DeviceGenre: map[string]map[string]float64{}, MovieShare: map[string]float64{},
-		evidenceByKey: map[core.RatingKey]*Evidence{},
+		MovieShare:    map[string]float64{},
+		evidenceByKey: map[core.RatingKey]*Evidence{}, playbackByKey: playback,
 	}
 	mass := 0.0
 	used := 0
@@ -419,9 +431,7 @@ func buildTaste(in tasteInput) *Taste {
 	}
 	for i := range ts.Evidence {
 		e := &ts.Evidence[i]
-		// A favorite adds taste but must not erase a separate playback or
-		// rating record used by watched-state and post-play decisions.
-		if old := ts.evidenceByKey[e.Key]; old == nil || e.Kind != "favorite" {
+		if old := ts.evidenceByKey[e.Key]; old == nil || e.Kind == "notInterested" {
 			ts.evidenceByKey[e.Key] = e
 		}
 	}
@@ -434,10 +444,8 @@ func buildTaste(in tasteInput) *Taste {
 	normalize(ts.Studio, floorStudio)
 	ts.Confidence = 1 - math.Exp(-mass/5)
 
-	views := viewingsFrom(in)
 	ts.Habits = habitsFrom(views, in, ts.Evidence)
 	ts.learnContext(views, in.titles)
-	ts.learnDeviceContext(in.plays, in.titles)
 	ts.preferredLanguages = preferredLanguageSet(in.overrides)
 	ts.applyOverrides(in.overrides)
 	return ts
@@ -544,14 +552,22 @@ func (ts *Taste) applyOverrides(os []core.TasteOverride) {
 		w := clamp(o.Weight, -1, 1)
 		switch o.Kind {
 		case "genre":
-			name := o.Value
-			for g := range ts.Genre {
-				if strings.EqualFold(g, o.Value) {
-					name = g
-				}
+			if ts.genreCorrections == nil {
+				ts.genreCorrections = map[string]float64{}
 			}
-			for _, g := range normGenres([]string{name}) {
-				ts.Genre[g] = w
+			for _, name := range normGenres([]string{o.Value}) {
+				key := genreKey(name)
+				ts.genreCorrections[key] = w
+				found := false
+				for g := range ts.Genre {
+					if genreKey(g) == key {
+						ts.Genre[g] = w
+						found = true
+					}
+				}
+				if !found {
+					ts.Genre[name] = w
+				}
 			}
 		case "keyword":
 			ts.Keyword[strings.ToLower(strings.TrimSpace(o.Value))] = w
@@ -575,12 +591,23 @@ func (ts *Taste) applyOverrides(os []core.TasteOverride) {
 	}
 }
 
+func (ts *Taste) genreWeight(g string) float64 {
+	if w, ok := ts.genreCorrections[genreKey(g)]; ok {
+		return w
+	}
+	return ts.Genre[g]
+}
+
 // evidenceFor returns the viewer's evidence for a title (by taste key).
 func (ts *Taste) evidenceFor(k core.RatingKey) *Evidence {
 	if ts == nil {
 		return nil
 	}
-	return ts.evidenceByKey[tasteKey(k)]
+	tk := tasteKey(k)
+	if playback, ok := ts.playbackByKey[tk]; ok {
+		return playback
+	}
+	return ts.evidenceByKey[tk]
 }
 
 // TopGenres returns the n strongest positive genres.
@@ -631,7 +658,7 @@ func (ts *Taste) Fit(t *core.Title) (float64, string) {
 	if gs := normGenres(t.Genres); len(gs) > 0 {
 		sum, minW, best, bestG := 0.0, 0.0, 0.0, ""
 		for _, g := range gs {
-			w := ts.Genre[g]
+			w := ts.genreWeight(g)
 			sum += w
 			minW = math.Min(minW, w)
 			if w > best {
@@ -732,7 +759,7 @@ func (ts *Taste) Fit(t *core.Title) (float64, string) {
 	}
 	if t.Language != "" {
 		parts = append(parts, fitPart{ts.languageFit(t.Language), ""})
-		if ts.preferredLanguages[strings.ToLower(t.Language)] {
+		if ts.preferredLanguages[preferredLanguageKey(t.Language)] {
 			parts = append(parts, fitPart{0.16, ""})
 		}
 	}

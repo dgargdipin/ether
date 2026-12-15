@@ -32,6 +32,7 @@ type DatedEpisode struct {
 	Manual        bool
 	Still         string
 	Rating        float64
+	LastEpisode   int
 }
 
 // SeasonSummary is one season of a show, announced or aired.
@@ -45,8 +46,9 @@ type SeasonSummary struct {
 	Poster        string
 	// Episodes is the mirrored episode count (TMDB lists announced
 	// episodes too); Aired counts those already released.
-	Episodes int
-	Aired    int
+	Episodes    int
+	Aired       int
+	LastEpisode int
 	// Unmirrored: Episodes is TMDB's count; Aired is unknown.
 	Unmirrored bool
 }
@@ -62,29 +64,122 @@ type ShowSchedule struct {
 	Last, Next *DatedEpisode
 }
 
-const scheduleEpisodeCols = `key,season,episode,title,summary,released_ts,release_known,runtime_sec,still,rating,manual_artwork`
+const scheduleEpisodeCols = `key,season,episode,title,summary,air_ts,runtime_sec,still,rating,manual_artwork,manual_type`
 
-func scanScheduleEpisodes(rows *sql.Rows) ([]DatedEpisode, error) {
+func scanScheduleEpisodes(rows *sql.Rows, seasonDetail bool) ([]DatedEpisode, error) {
 	defer rows.Close()
 	var out []DatedEpisode
 	for rows.Next() {
-		var key, released, runtime int64
-		var known int
+		var runtime int64
+		var released sql.NullInt64
 		var e DatedEpisode
 		var title, summary, still sql.NullString
 		var rating sql.NullFloat64
-		if err := rows.Scan(&key, &e.Season, &e.Episode, &title, &summary, &released, &known, &runtime, &still, &rating, &e.ManualArtwork); err != nil {
+		var manual string
+		dest := []any{&e.Key, &e.Season, &e.Episode, &title, &summary, &released, &runtime, &still, &rating, &e.ManualArtwork, &manual}
+		if seasonDetail {
+			dest = append(dest, &e.LastEpisode)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		e.Key = core.RatingKey(key)
 		e.Title, e.Summary, e.Still, e.Rating = title.String, summary.String, still.String, rating.Float64
-		if known == 1 {
-			e.Released = time.Unix(released, 0).UTC()
+		if released.Valid {
+			e.Released = time.Unix(released.Int64, 0).UTC()
 		}
+		e.Manual = manual == "episode"
 		e.Runtime = time.Duration(runtime) * time.Second
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+type drawerEpisodes struct {
+	scope string
+	args  []any
+}
+
+func (c *Catalog) canonicalDrawerEpisodes(show core.RatingKey) drawerEpisodes {
+	timestamp, _ := c.episodeDateSQL("''", "''", "1=1")
+	return drawerEpisodes{`WITH drawer_episodes AS (
+		SELECT t.key,t.season,t.episode,t.title,t.summary,` + timestamp + ` AS air_ts,
+			t.runtime_sec,t.still,t.rating,t.manual_artwork,t.manual_type
+		FROM catalog_titles t` + episodeDateLockJoin + `
+		LEFT JOIN catalog_episode_provider_air p ON p.key=t.key
+		WHERE t.show_key=? AND t.type='episode' AND t.adult=0
+	) `, []any{show}}
+}
+
+const drawerSeasonStats = `, season_stats AS (
+	SELECT season, COUNT(*) AS episodes, MAX(episode) AS last_episode,
+		COUNT(CASE WHEN air_ts<=? THEN 1 END) AS aired
+	FROM drawer_episodes GROUP BY season
+) `
+
+func (c *Catalog) drawerScheduleRows(ctx context.Context, episodes drawerEpisodes, query string, seasonDetail bool, args ...any) ([]DatedEpisode, error) {
+	bind := append(append([]any(nil), episodes.args...), args...)
+	rows, err := c.db.QueryContext(ctx, episodes.scope+query, bind...)
+	if err != nil {
+		return nil, err
+	}
+	return scanScheduleEpisodes(rows, seasonDetail)
+}
+
+func (c *Catalog) readDrawerWindow(ctx context.Context, out *ShowSchedule, episodes drawerEpisodes, since time.Time, limit int) error {
+	const selectEpisode = `SELECT ` + scheduleEpisodeCols + ` FROM drawer_episodes WHERE season>0 AND `
+	// Keep genuine manual entries. Suppress gaps in provider seasons older
+	// than the newest dated season across the whole show.
+	const recentAnnouncement = `air_ts IS NULL AND season >=
+		COALESCE((SELECT MAX(season) FROM drawer_episodes WHERE air_ts IS NOT NULL AND season>0),0)`
+
+	var err error
+	out.Window, err = c.drawerScheduleRows(ctx, episodes, selectEpisode+
+		`(air_ts>=? OR (air_ts IS NULL AND manual_type='episode') OR (`+recentAnnouncement+`))
+		ORDER BY CASE WHEN air_ts IS NULL THEN 1 ELSE 0 END,air_ts,season,episode LIMIT ?`, false, unixCeil(since), limit)
+	if err != nil {
+		return err
+	}
+	now := c.now().Unix()
+	last, err := c.drawerScheduleRows(ctx, episodes, selectEpisode+
+		`air_ts<=? ORDER BY air_ts DESC,season DESC,episode DESC LIMIT 1`, false, now)
+	if err != nil {
+		return err
+	}
+	lastSeason, lastEpisode := 0, 0
+	if len(last) > 0 {
+		out.Last = &last[0]
+		lastSeason, lastEpisode = out.Last.Season, out.Last.Episode
+	}
+	next, err := c.drawerScheduleRows(ctx, episodes, selectEpisode+
+		`air_ts>? ORDER BY air_ts,season,episode LIMIT 1`, false, now)
+	if err != nil {
+		return err
+	}
+	if len(next) == 0 {
+		next, err = c.drawerScheduleRows(ctx, episodes, selectEpisode+recentAnnouncement+
+			` AND manual_type<>'episode' AND (season,episode)>(?,?) ORDER BY season,episode LIMIT 1`,
+			false, lastSeason, lastEpisode)
+		if err != nil {
+			return err
+		}
+	}
+	if len(next) > 0 {
+		out.Next = &next[0]
+	}
+	return nil
+}
+
+func unixCeil(t time.Time) int64 {
+	sec := t.Unix()
+	if t.Nanosecond() != 0 {
+		sec++
+	}
+	return sec
+}
+
+func (c *Catalog) readDrawerSeason(ctx context.Context, episodes drawerEpisodes, season int) ([]DatedEpisode, error) {
+	return c.drawerScheduleRows(ctx, episodes, `SELECT `+scheduleEpisodeCols+`,MAX(episode) OVER ()
+		FROM drawer_episodes WHERE season=? ORDER BY episode LIMIT 1000`, true, season)
 }
 
 // TitleShowSchedule refreshes a show's newest seasons when stale (the same
@@ -130,67 +225,19 @@ func (c *Catalog) TitleShowSchedule(ctx context.Context, show core.RatingKey, si
 			return nil, ctx.Err()
 		}
 	}
-	now := c.now().Unix()
-	showKey := int64(show)
-	rows, err := c.db.QueryContext(ctx, `SELECT `+scheduleEpisodeCols+` FROM catalog_titles WHERE type='episode' AND show_key=? AND season>0 AND adult=0 AND (release_known=0 OR released_ts>=?) ORDER BY release_known DESC, released_ts, season, episode LIMIT ?`, showKey, since.Unix(), limit)
-	if err != nil {
+	if err := c.readDrawerWindow(ctx, out, c.canonicalDrawerEpisodes(show), since, limit); err != nil {
 		return nil, err
-	}
-	if out.Window, err = scanScheduleEpisodes(rows); err != nil {
-		return nil, err
-	}
-	// Undated episodes only matter in the newest seasons; older gaps in
-	// TMDB's data are noise, not announcements.
-	newest := 0
-	for _, e := range out.Window {
-		if !e.Released.IsZero() && e.Season > newest {
-			newest = e.Season
-		}
-	}
-	kept := out.Window[:0]
-	for _, e := range out.Window {
-		if e.Released.IsZero() && e.Season < newest {
-			continue
-		}
-		kept = append(kept, e)
-	}
-	out.Window = kept
-	if out.Last, err = c.scheduleOne(ctx, `SELECT `+scheduleEpisodeCols+` FROM catalog_titles WHERE type='episode' AND show_key=? AND season>0 AND adult=0 AND `+knownReleaseSQL+` AND released_ts<=? ORDER BY released_ts DESC, season DESC, episode DESC LIMIT 1`, showKey, now); err != nil {
-		return nil, err
-	}
-	if out.Next, err = c.scheduleOne(ctx, `SELECT `+scheduleEpisodeCols+` FROM catalog_titles WHERE type='episode' AND show_key=? AND season>0 AND adult=0 AND `+knownReleaseSQL+` AND released_ts>? ORDER BY released_ts, season, episode LIMIT 1`, showKey, now); err != nil {
-		return nil, err
-	}
-	if out.Next == nil {
-		// Announced, not yet dated: the episode right after the last aired.
-		for i := range out.Window {
-			e := out.Window[i]
-			if e.Released.IsZero() && (out.Last == nil || e.Season > out.Last.Season || (e.Season == out.Last.Season && e.Episode > out.Last.Episode)) {
-				out.Next = &e
-				break
-			}
-		}
 	}
 	return out, nil
 }
 
-func (c *Catalog) scheduleOne(ctx context.Context, q string, args ...any) (*DatedEpisode, error) {
-	rows, err := c.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	got, err := scanScheduleEpisodes(rows)
-	if err != nil || len(got) == 0 {
-		return nil, err
-	}
-	return &got[0], nil
-}
-
 func (c *Catalog) seasonSummaries(ctx context.Context, show core.RatingKey) ([]SeasonSummary, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT s.season,s.title,s.summary,s.released_ts,s.release_known,s.poster,s.child_count,
-		(SELECT COUNT(*) FROM catalog_titles e WHERE e.type='episode' AND e.show_key=s.show_key AND e.season=s.season AND e.adult=0),
-		(SELECT COUNT(*) FROM catalog_titles e WHERE e.type='episode' AND e.show_key=s.show_key AND e.season=s.season AND e.adult=0 AND e.release_known=1 AND e.released_ts<=?)
-		FROM catalog_titles s WHERE s.type='season' AND s.show_key=? AND s.adult=0 ORDER BY s.season`, c.now().Unix(), int64(show))
+	episodes := c.canonicalDrawerEpisodes(show)
+	rows, err := c.db.QueryContext(ctx, episodes.scope+drawerSeasonStats+`
+		SELECT s.key,s.manual_artwork,s.season,s.title,s.summary,s.released_ts,s.release_known,s.poster,s.child_count,
+			COALESCE(e.episodes,0),COALESCE(e.aired,0),COALESCE(e.last_episode,0)
+		FROM catalog_titles s LEFT JOIN season_stats e ON e.season=s.season
+		WHERE s.type='season' AND s.show_key=? AND s.adult=0 ORDER BY s.season`, episodes.args[0], c.now().Unix(), show)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +248,7 @@ func (c *Catalog) seasonSummaries(ctx context.Context, show core.RatingKey) ([]S
 		var title, summary, poster sql.NullString
 		var released int64
 		var known, listed int
-		if err := rows.Scan(&s.Season, &title, &summary, &released, &known, &poster, &listed, &s.Episodes, &s.Aired); err != nil {
+		if err := rows.Scan(&s.Key, &s.ManualArtwork, &s.Season, &title, &summary, &released, &known, &poster, &listed, &s.Episodes, &s.Aired, &s.LastEpisode); err != nil {
 			return nil, err
 		}
 		// A season nobody opened yet is not mirrored episode by episode;
@@ -260,11 +307,7 @@ func (c *Catalog) TitleSeasonSchedule(ctx context.Context, show core.RatingKey, 
 		}
 		// Serve whatever is mirrored when TMDB is unreachable.
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT `+scheduleEpisodeCols+` FROM catalog_titles WHERE type='episode' AND show_key=? AND season=? AND adult=0 ORDER BY episode LIMIT 1000`, int64(show), season)
-	if err != nil {
-		return nil, err
-	}
-	return scanScheduleEpisodes(rows)
+	return c.readDrawerSeason(ctx, c.canonicalDrawerEpisodes(show), season)
 }
 
 // ReleaseDate is one dated release of a movie in one country.

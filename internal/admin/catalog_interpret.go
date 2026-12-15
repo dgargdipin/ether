@@ -88,7 +88,7 @@ func (h *Handler) handleCatalogInterpret(w http.ResponseWriter, r *http.Request)
 		writeError(w, 400, "invalid_prompt", "Describe the titles you want in at most 1,000 characters")
 		return
 	}
-	client := llm.NewClient(llm.ClientOptions{Config: h.deps.Config.Get().LLM})
+	client := llm.NewClient(llm.ClientOptions{Config: h.deps.Config.Get().LLM, Health: h.deps.LLMHealth})
 	if !client.Enabled() {
 		writeError(w, 501, "not_configured", "AI filters are unavailable; use title search or filter chips")
 		return

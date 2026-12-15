@@ -1,4 +1,3 @@
-import type { AgentMessage } from "@braedonsaunders/appkit-ai/react";
 import { Button, Spinner } from "@braedonsaunders/appkit-ui";
 import { Radio, Sparkles } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -7,14 +6,14 @@ import AskEtherPanel from "../../components/agent/AskEtherPanel";
 import {
   agentPanelLabels,
   decideAgentApproval,
-  fetchAgentMessages,
   fetchAgentStatus,
   cancelAgentTurn,
 } from "../../components/agent/agentApi";
+import { useConversationPages } from "../../components/agent/conversationPages";
 import { approvalRequestLabels } from "../../components/agent/approvalLabels";
 import { DescribeSurface, fillComposer } from "../collections/DescribeSurface";
 import { readAgentStream } from "../plugins/LiveStage";
-import { t } from "../../i18n";
+import { getLocale, t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { apiStream, errorMessage } from "../../lib/api";
 import { ScenePoster, styleBindings } from "./onair/Stage";
@@ -146,9 +145,9 @@ export function ChannelDescribeDialog({
 }) {
   const { locale } = useLocale();
   const [enabled, setEnabled] = useState<boolean | null>(null);
-  const [messages, setMessages] = useState<AgentMessage[]>([]);
+  const { pages, current: currentPages, apply, loadOlder, refresh } = useConversationPages();
+  const { messages, hasOlder, running, panelEpoch } = pages;
   const [proposal, setProposal] = useState<Channel>(channel);
-  const [hasOlder, setHasOlder] = useState(false);
   const [style, setStyle] = useState<Look>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -172,19 +171,35 @@ export function ChannelDescribeDialog({
       });
     return () => {
       alive.current = false;
+      apply({ type: "invalidate" });
       active.current?.abort();
       if (turn.current) void cancelAgentTurn(turn.current).catch(() => {});
     };
-  }, []);
+  }, [apply]);
   const sync = useCallback(async () => {
-    if (!thread.current) return;
-    const page = await fetchAgentMessages(thread.current);
-    if (alive.current) {
-      setMessages(page.messages);
-      setHasOlder(page.hasOlder);
+    const id = thread.current;
+    if (!id || !alive.current) return false;
+    const generation = currentPages.current.generation;
+    const page = await refresh(id, generation);
+    if (page && alive.current && generation === currentPages.current.generation) {
       setTranscriptRevision((revision) => revision + 1);
+      return page.running;
     }
-  }, []);
+  }, [currentPages, refresh]);
+  useEffect(() => {
+    if (!running || !thread.current) return;
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      const stillRunning = await sync().catch(() => undefined);
+      if (active && stillRunning !== false) timer = window.setTimeout(poll, 1500);
+    };
+    timer = window.setTimeout(poll, 1500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [running, sync]);
   // AppKit adopts host messages in an effect. Wait for that render before
   // revealing the approval card, which arrives after the live stream ends.
   // History pagination deliberately does not increment this revision.
@@ -211,6 +226,7 @@ export function ChannelDescribeDialog({
     try {
       const res = await apiStream("/agent/turn", {
         method: "POST",
+        headers: { "Accept-Language": getLocale() },
         signal: ctl.signal,
         body: JSON.stringify({
           threadId: thread.current,
@@ -385,6 +401,7 @@ export function ChannelDescribeDialog({
               </div>
             )}
             <AskEtherPanel
+              key={panelEpoch}
               route={ROUTE}
               messages={messages}
               labels={labels}
@@ -397,10 +414,7 @@ export function ChannelDescribeDialog({
               send={send}
               hasOlderMessages={hasOlder}
               onLoadOlderMessages={async () => {
-                if (!thread.current) return;
-                const page = await fetchAgentMessages(thread.current, messages[0]?.id);
-                setMessages((previous) => [...page.messages, ...previous]);
-                setHasOlder(page.hasOlder);
+                if (thread.current) await loadOlder(thread.current);
               }}
               onSubmitSecretRequest={async () => {}}
               onDecideApprovalRequest={async (id, decision, note) => {

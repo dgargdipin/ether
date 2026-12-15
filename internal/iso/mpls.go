@@ -24,6 +24,7 @@ type MPLSPlayItem struct {
 	// ClipName is the 5-character clip_information_file_name (e.g. "00001").
 	// The corresponding stream lives at BDMV/STREAM/<ClipName>.M2TS.
 	ClipName string
+	STCID    uint8 // clip clock sequence referenced by the PlayItem
 	// InTime and OutTime are 45 kHz presentation timestamps. Duration in
 	// ticks is OutTime - InTime; convert to seconds by dividing by 45000.
 	InTime  uint32
@@ -126,6 +127,7 @@ func parseMPLS(data []byte, navigation bool) (*MPLSPlayList, error) {
 		body := plBody[itemStart:itemEnd]
 		items = append(items, MPLSPlayItem{
 			ClipName: string(body[0:5]),
+			STCID:    body[11],
 			InTime:   binary.BigEndian.Uint32(body[12:16]),
 			OutTime:  binary.BigEndian.Uint32(body[16:20]),
 		})

@@ -3,12 +3,65 @@ package plextv
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 )
+
+type avatarTransport func(*http.Request) (*http.Response, error)
+
+func (f avatarTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHomeUserAvatarGravatarPlexFallback(t *testing.T) {
+	const original = "https://plex.tv/users/viewer/avatar"
+	const fallback = "https://plex.tv/avatars/default/blue"
+	gravatar := "https://secure.gravatar.com/avatar/hash?d=" + url.QueryEscape(fallback)
+	for _, tc := range []struct {
+		name, redirect string
+		wantImage      bool
+	}{
+		{"Plex default", "https://i0.wp.com/plex.tv/avatars/default/blue?ssl=1", true},
+		{"Plex default on alternate CDN host", "https://i1.wp.com/plex.tv/avatars/default/blue?ssl=1", true},
+		{"different image", "https://i0.wp.com/plex.tv/avatars/default/red?ssl=1", false},
+		{"different origin", "https://i0.wp.com/example.com/avatars/default/blue?ssl=1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := New(Options{HTTPClient: &http.Client{Transport: avatarTransport(func(r *http.Request) (*http.Response, error) {
+				reply := &http.Response{StatusCode: http.StatusFound, Header: make(http.Header), Body: http.NoBody}
+				if r.URL.String() != original && r.Header.Get("X-Plex-Token") != "" {
+					t.Error("Plex token reached a redirect")
+				}
+				switch r.URL.String() {
+				case original:
+					reply.Header.Set("Location", gravatar)
+				case gravatar:
+					reply.Header.Set("Location", tc.redirect)
+				case fallback:
+					reply.StatusCode = http.StatusOK
+					reply.Header.Set("Content-Type", "image/png")
+					reply.Body = io.NopCloser(strings.NewReader("\x89PNG\r\n\x1a\n"))
+				default:
+					t.Fatal("avatar request reached an unapproved destination")
+				}
+				return reply, nil
+			})}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, ct, err := client.HomeUserAvatar(t.Context(), "test-token", original)
+			if tc.wantImage && (err != nil || ct != "image/png") {
+				t.Fatalf("expected Plex PNG, got %q and %v", ct, err)
+			}
+			if !tc.wantImage && !errors.Is(err, ErrAvatarUnavailable) {
+				t.Fatalf("expected rejected redirect, got %v", err)
+			}
+		})
+	}
+}
 
 func TestHomeUsersAndSwitchPIN(t *testing.T) {
 	const ownerToken = "owner-secret-token"

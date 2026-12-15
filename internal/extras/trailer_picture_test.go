@@ -98,8 +98,8 @@ func TestTrailerActivePictureFixtures(t *testing.T) {
 	}{
 		{"letterboxed", "scale=320:134,pad=320:180:0:22,drawbox=color=black:t=fill:enable='lt(t,3)'", false, &frontend.ActivePicture{Y: 22.0 / 180, Width: 1, Height: 134.0 / 180}},
 		{"pillarboxed", "scale=240:180,pad=320:180:40:0", false, &frontend.ActivePicture{X: 0.125, Width: 0.75, Height: 1}},
-		{"full", "", false, nil},
-		{"thin", "scale=316:176,pad=320:180:2:2", false, nil},
+		{"full", "", false, &frontend.ActivePicture{Width: 1, Height: 1}},
+		{"thin", "scale=316:176,pad=320:180:2:2", false, &frontend.ActivePicture{Width: 1, Height: 1}},
 		{"rotated-anamorphic", "scale=240:180,pad=320:180:40:0,setsar=4/3", true, &frontend.ActivePicture{Y: 0.125, Width: 1, Height: 0.75}},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {

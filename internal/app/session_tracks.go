@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"strconv"
+
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
@@ -37,9 +40,13 @@ func selectBrokerTracks(ctx context.Context, prefs experience.TrackPreferences, 
 	// Jellyfin: Streamyfin sends AudioStreamIndex 0 (the video stream) when
 	// the item it read had no default audio index. The viewer's preferences
 	// pick the track instead of failing the plan as NoCompatibleStream.
-	if audioSet && opts.AudioStream >= 0 {
-		var ok bool
-		if selection.Audio, ok = position("audio", opts.AudioStream); !ok {
+	if audioSet {
+		if opts.AudioStream < 0 {
+			selection.Audio, selection.AudioSet = -1, false
+			opts.AudioStream = -1
+		} else if pos, ok := position("audio", opts.AudioStream); ok {
+			selection.Audio = pos
+		} else {
 			selection.Audio, selection.AudioSet = -1, false
 			opts.AudioStream = -1
 		}
@@ -82,4 +89,48 @@ func selectBrokerTracks(ctx context.Context, prefs experience.TrackPreferences, 
 		opts.AudioFilters = filters
 	}
 	return opts, nil
+}
+
+// projectVersionAudio gives the detail serializers the same choice as the
+// broker, keeping the original container dispositions intact.
+func (a *App) projectVersionAudio(ctx context.Context, req core.ResolveRequest, versions []core.ReleaseVariant) {
+	if req.Title == nil || req.User == nil || (req.Client.Protocol != "vela" && req.Client.Protocol != "jellyfin" && req.Client.Protocol != "emby") {
+		return
+	}
+	for j := range versions {
+		v := &versions[j]
+		if v.Info.Estimated || len(v.Info.Streams) == 0 {
+			continue
+		}
+		selector := v.ID
+		if v.Auto && req.ResumePlayback && v.Release.ID == req.PlayedRelease {
+			selector = req.PlayedSelector
+		}
+		if index := releasepolicy.AudioStreamForLanguage(v.Info, core.VersionSlotLanguage(selector)); index >= 0 {
+			v.PreferredAudioStream = &index
+			continue
+		}
+		if a.trackprefs == nil {
+			continue
+		}
+		scope := playbackTrackScope(req.Client.ClientID, req.Title, brokerSectionFor(func(core.MediaType) (int, bool) { return 0, false }))
+		source := scopedTrackSource{Service: a.trackprefs, scope: scope}
+		if tracks, err := source.Select(ctx, req.User.ID, req.Title.Key, v.Info, req.Title.Language); err == nil && tracks.Audio >= 0 {
+			index := v.Info.Streams[tracks.Audio].Index
+			v.PreferredAudioStream = &index
+		}
+	}
+}
+
+func playbackTrackScope(deviceID string, title *core.Title, sectionFor func(core.MediaType) (int, bool)) trackprefs.Scope {
+	scope := trackprefs.Scope{Device: deviceID}
+	if title.ShowKey != 0 {
+		scope.Series = title.ShowKey.String()
+	} else if title.Key.Kind() == core.KindEpisode || title.Key.Kind() == core.KindSeason || title.Key.Kind() == core.KindShow {
+		scope.Series = core.ShowKey(title.Key.TMDB()).String()
+	}
+	if section, ok := sectionFor(title.Type); ok {
+		scope.Library = strconv.Itoa(section)
+	}
+	return scope
 }

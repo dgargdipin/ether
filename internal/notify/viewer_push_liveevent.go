@@ -2,12 +2,10 @@ package notify
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -86,12 +84,8 @@ func (p *ViewerPush) DeliverLiveEventAlert(ctx context.Context, viewerID int64, 
 	}
 
 	for _, d := range dests {
-		plain, _, err := config.OpenWith(p.Notifications.opts.Sealer, d.sealed, viewerPushContext(viewerID, d.hash)...)
-		if err != nil {
-			return err
-		}
-		var subscription PushSubscription
-		if json.Unmarshal([]byte(plain), &subscription) != nil || validateViewerPush(&subscription) != nil || pushHash(subscription.Endpoint) != d.hash {
+		subscription, ok := p.openSubscription(viewerID, d.hash, d.sealed)
+		if !ok {
 			continue
 		}
 		res, err := p.Preferences.DB.ExecContext(ctx,

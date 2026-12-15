@@ -10,7 +10,7 @@ import (
 )
 
 func (h *Handler) posterStatus(w http.ResponseWriter, r *http.Request) {
-	if !h.isOwner(r, tokenFromRequest(r)) {
+	if access, _ := RequestAccess(r.Context()); !access.Owner {
 		writeError(w, 403, "forbidden", "Owner access required")
 		return
 	}
@@ -51,7 +51,7 @@ func (h *Handler) posterStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) clearPosters(w http.ResponseWriter, r *http.Request) {
-	if !h.isOwner(r, tokenFromRequest(r)) {
+	if access, _ := RequestAccess(r.Context()); !access.Owner {
 		writeError(w, 403, "forbidden", "Owner access required")
 		return
 	}

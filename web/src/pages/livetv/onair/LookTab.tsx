@@ -171,6 +171,7 @@ export function LookTab({
           {t("On this channel")}
         </h3>
         <SettingsRow
+          setting="livetv-look-upcoming-shows"
           title={
             <span className="flex items-center gap-2">
               {t("Upcoming shows")}
@@ -186,6 +187,7 @@ export function LookTab({
           }
         />
         <SettingsRow
+          setting="livetv-look-up-next"
           title={t("Up next")}
           control={
             <Switch
@@ -196,6 +198,7 @@ export function LookTab({
           }
         />
         <SettingsRow
+          setting="livetv-look-off-air-screen"
           title={t("Off-air screen")}
           control={
             <Switch
@@ -206,6 +209,7 @@ export function LookTab({
           }
         />
         <SettingsRow
+          setting="livetv-look-corner-logo"
           title={
             <span className="flex items-center gap-2">
               {t("Corner logo and lower thirds")}

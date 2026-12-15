@@ -163,7 +163,8 @@ func (i *instance) serveUniversalAudio(w http.ResponseWriter, r *http.Request, v
 		opts.Protocol = frontend.ProtocolHTTP
 	}
 	ctx := r.Context()
-	if r.Method == http.MethodGet {
+	play := r.Method == http.MethodGet
+	if play {
 		ctx = frontend.WithPlaybackDelivery(ctx)
 	}
 	plan, err := i.host.Sessions.Plan(ctx, frontend.PlanRequest{
@@ -175,7 +176,7 @@ func (i *instance) serveUniversalAudio(w http.ResponseWriter, r *http.Request, v
 		DetailSource:       detailSource,
 		ExpectedSourceETag: expectedETag,
 		Caps:               capability.Client,
-		Intent:             frontend.PlayIntent{ExactVersion: version != "", DeclaredCaps: true, Options: opts, AllowTranscoding: &allowed, Position: startPos},
+		Intent:             frontend.PlayIntent{ViewerPlay: play, ExactVersion: version != "", DeclaredCaps: true, Options: opts, AllowTranscoding: &allowed, Position: startPos},
 	})
 	if err != nil {
 		streamError(i.protocol, w, err, r.Header.Get("Accept-Language"))

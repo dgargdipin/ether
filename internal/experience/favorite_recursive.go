@@ -112,7 +112,11 @@ func (s *Service) favoriteRecursivePage(ctx context.Context, v *core.User, libra
 				permitted = append(permitted, title)
 			}
 		}
-		if err := s.sortTitles(ctx, permitted, q); err != nil {
+		if isCrossLibraryBrowse(ctx) && q.Sort.IsLastViewed() {
+			s.sortTitlesByLastViewed(ctx, v, permitted, q.Desc)
+		} else if isCrossLibraryBrowse(ctx) && q.Sort == core.SortUpdated {
+			SortBrowseTimes(permitted, q)
+		} else if err := s.sortTitles(ctx, permitted, q); err != nil {
 			return core.Page{}, false, err
 		}
 	}

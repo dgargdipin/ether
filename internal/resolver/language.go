@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // catalogLanguage is the server's language: the catalogue metadata language.
@@ -40,11 +41,7 @@ func profileLanguageMode(profile core.QualityProfile) (specific string, anyLang 
 // names a specific Audio language in Required mode (the default when
 // AudioLanguageMode is unset on existing profiles).
 func profileRequiredLanguage(profile core.QualityProfile) string {
-	lang, _ := profileLanguageMode(profile)
-	if lang == "" || profile.EffectiveAudioLanguageMode() != core.AudioLanguageModeRequired {
-		return ""
-	}
-	return lang
+	return releasepolicy.RequiredProfileLanguage(profile)
 }
 
 // profilePreferredLanguage returns the canonical language name when the profile
@@ -546,22 +543,14 @@ func matchesAlternativeTitle(info core.ReleaseInfo, alts []string) bool {
 	return false
 }
 
-// wantedSubtitles is the canonical language names (releaseparse.LanguageName)
-// a release is credited for listing: the viewer's own, else the server
-// language. Normalized once per resolve so per-candidate checks stay
-// allocation-free.
-func wantedSubtitles(user *core.User, serverLang string) []string {
-	var raw []string
-	if user != nil && len(user.SubtitleLanguages) > 0 {
-		raw = user.SubtitleLanguages
-	} else if base, _, _ := strings.Cut(strings.TrimSpace(serverLang), "-"); base != "" {
-		raw = []string{base}
-	}
-	if len(raw) == 0 {
+// wantedSubtitles normalizes the viewer's configured subtitle languages for
+// release scoring.
+func wantedSubtitles(user *core.User) []string {
+	if user == nil || len(user.SubtitleLanguages) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(raw))
-	for _, lang := range raw {
+	out := make([]string, 0, len(user.SubtitleLanguages))
+	for _, lang := range user.SubtitleLanguages {
 		if name := releaseparse.LanguageName(lang); name != "" && !slices.Contains(out, name) {
 			out = append(out, name)
 		}
@@ -591,16 +580,47 @@ func originalAudioPreference(rel core.Release, t *core.Title, original string) i
 	if !audioAcceptable(rel.Info, rel.SourceLanguage, []string{original}, t) {
 		return 0
 	}
-	if len(rel.Info.Languages) > 0 && declaresConcreteLanguage(rel.Info, original, t) {
+	if (len(rel.Info.Languages) > 0 || dualSourceDubForOrig(rel.SourceLanguage, original) == "") &&
+		releasepolicy.DeclaresConcreteLanguage(rel.Info, original, t) {
 		return confirmedOriginalPreference
 	}
 	return assumedOriginalPreference
 }
 
-// prefersViewerSubtitles enables source priority only for a positively scored
-// format and an explicit subtitle language list.
-func prefersViewerSubtitles(profile core.QualityProfile, user *core.User) bool {
-	return user != nil && len(user.SubtitleLanguages) > 0 && profile.CustomFormatScores[core.FormatViewerSubtitles] > 0
+func candidateTrackPreference(
+	langRel core.Release,
+	probe core.MediaInfo,
+	probed bool,
+	probedLangs []string,
+	anyProbedAudio bool,
+	t *core.Title,
+	original string,
+	wanted []string,
+	prefLang string,
+	preferOriginal bool,
+	langActive bool,
+	inferAddonOrder bool,
+	langMatch viewerLanguageMatch,
+) int {
+	if preferOriginal {
+		return originalAudioPreference(langRel, t, original)
+	}
+	if langActive && !inferAddonOrder && len(wanted) > 0 &&
+		(prefLang != "" || anyProbedAudio && titleOriginalLanguage(t) != "") {
+		// Compatibility can break ties between releases carrying the same
+		// preferred audio. A codec or an unspecified MULTI tag is not
+		// evidence that the release carries that language.
+		matchesPreferred := langMatch.Matched && langMatch.Rank == 0 && langMatch.Language != releaseparse.LanguageMulti
+		if probed && slices.ContainsFunc(probe.Streams, func(stream core.StreamInfo) bool { return stream.Type == "audio" }) {
+			matchesPreferred = slices.ContainsFunc(probedLangs, func(lang string) bool {
+				return releaseparse.LanguageMatch(lang, wanted[0]) != releaseparse.LanguageNoMatch
+			})
+		}
+		if matchesPreferred {
+			return 1
+		}
+	}
+	return 0
 }
 
 // releaseHasWantedSubtitles uses container evidence before listing hints.

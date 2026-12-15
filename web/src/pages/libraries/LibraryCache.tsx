@@ -53,6 +53,7 @@ export function LibraryCacheCard({
   return (
     <SettingsSection title={title ?? t("Downloaded files")}>
       <SettingsRow
+        setting="library-cache-space-used"
         title={t("Space used")}
         description={tn(
           data.blobs,
@@ -64,6 +65,7 @@ export function LibraryCacheCard({
         }
       />
       <SettingsRow
+        setting="library-cache-keep-at-most"
         title={<label htmlFor={keepId}>{t("Keep at most")}</label>}
         description={t(
           "Zero uses the plugin’s default limit, or the media budget if the plugin sets none.",
@@ -84,6 +86,7 @@ export function LibraryCacheCard({
         }
       />
       <SettingsRow
+        setting="library-cache-forget-after"
         title={<label htmlFor={forgetId}>{t("Forget files after")}</label>}
         description={t(
           "Days before unused files are removed. Zero keeps files until space is needed.",
@@ -104,6 +107,7 @@ export function LibraryCacheCard({
         }
       />
       <SettingsRow
+        setting="library-cache-cached-files"
         title={t("Cached files")}
         control={
           <div className="flex flex-wrap gap-2">

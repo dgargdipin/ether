@@ -1,6 +1,7 @@
+import { screenLabel } from "../../lib/screen";
 import { configuredUploadBudgetLabel } from "./UploadBudget";
 import { formatBitrate } from "../../lib/format";
-import { Badge, Button, EmptyState, Select, toast } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, EmptyState, Select, cn, toast } from "@braedonsaunders/appkit-ui";
 import {
   Cpu,
   Gauge,
@@ -25,14 +26,18 @@ import { t, tn } from "../../i18n";
 import { formatNumber } from "../../lib/format";
 import {
   channelLabel,
+  playbackOriginLabel,
   decisionLabel,
   isPausedSession,
+  isPlayingSession,
+  reservationLabel,
   type NowPlaying as Stream,
 } from "../../lib/health";
 import type { AsyncState } from "../../lib/hooks";
-import { qualityFallback } from "../../lib/quality-fallback";
+import { qualityFallback, viewerConnectionFallback } from "../../lib/quality-fallback";
+import { useLiveSessionProgress } from "../../lib/sessions";
 import { useTitle } from "../../lib/titles";
-import { networkReasonLabel } from "./types";
+import { decisionReasonLabel, networkReasonLabel } from "./types";
 import { LiveProvider } from "./LiveProvider";
 import { clockOf, Flow, PlayDrawer, progressLabel, usePlayParam } from "./PlayDrawer";
 
@@ -47,13 +52,31 @@ const streamIdOf = (s: Stream) => s.id || s.key;
 const isNestedControl = (target: EventTarget | null) =>
   Boolean((target as Element | null)?.closest?.("button, a"));
 
+function streamTimeLabel(elapsed: number | null, duration: number) {
+  if (elapsed === null) return undefined;
+  return t("{elapsed} of {total}", {
+    elapsed: clockOf(elapsed),
+    total: clockOf(duration),
+  }).replaceAll(" ", "\u00a0");
+}
+
 /** One labelled fact on a stream card; hidden when there's nothing to say. */
-function Fact({ label, children }: { label: string; children: React.ReactNode }) {
+function Fact({
+  label,
+  wrap = false,
+  children,
+}: {
+  label: string;
+  wrap?: boolean;
+  children: React.ReactNode;
+}) {
   if (children === null || children === undefined || children === "") return null;
   return (
     <div className="min-w-0">
       <dt className="text-[11px] font-medium uppercase tracking-wider text-fg-subtle">{label}</dt>
-      <dd className="mt-0.5 line-clamp-2 break-words text-sm text-fg">{children}</dd>
+      <dd className={cn("mt-0.5 break-words text-sm text-fg", !wrap && "line-clamp-2")}>
+        {children}
+      </dd>
     </div>
   );
 }
@@ -94,7 +117,11 @@ function StreamCard({
 }) {
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
+  const networkLocation = s.remote ? t("Away") : t("Home");
   const networkReason = networkReasonLabel(s.networkReason);
+  const connection = viewerConnectionFallback(s.qualityFallback);
+  const decisionReason =
+    connection || (s.decision === "directplay" ? "" : decisionReasonLabel(s.decisionReason));
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
   const subtitle =
@@ -110,18 +137,20 @@ function StreamCard({
         if (isNestedControl(e.target)) return;
         onOpen();
       }}
-      className="cursor-pointer overflow-hidden rounded-2xl border border-border bg-surface shadow-xs transition hover:border-primary/40 has-[button[data-stream-open]:focus-visible]:ring-2 has-[button[data-stream-open]:focus-visible]:ring-ring/60"
+      className="min-w-0 cursor-pointer overflow-hidden rounded-2xl border border-border bg-surface shadow-xs transition hover:border-primary/40 has-[button[data-stream-open]:focus-visible]:ring-2 has-[button[data-stream-open]:focus-visible]:ring-ring/60 xl:row-span-2 xl:grid xl:grid-rows-subgrid xl:gap-y-0"
     >
-      <div className="relative isolate overflow-hidden sm:h-44">
-        <Artwork
-          src={title?.backdrop || title?.poster}
-          alt=""
-          title=""
-          className="absolute inset-0 -z-10 size-full scale-105"
-          imgClassName="size-full object-cover"
-        />
+      <div className="relative isolate bg-black">
+        {title?.backdrop ? (
+          <Artwork
+            src={title.backdrop}
+            alt=""
+            title=""
+            className="absolute inset-0 -z-10 bg-transparent"
+            imgClassName="size-full object-contain object-right"
+          />
+        ) : null}
         <div className="absolute inset-0 -z-10 bg-gradient-to-t from-black/90 via-black/55 to-black/20" />
-        <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] items-end gap-x-3.5 gap-y-3 p-4 sm:h-full sm:grid-cols-[5rem_minmax(0,1fr)_auto] sm:gap-x-4">
+        <div className="grid h-full grid-cols-[4.5rem_minmax(0,1fr)] grid-rows-[1fr_auto] items-end gap-x-3.5 gap-y-3 p-4 sm:grid-cols-[5rem_minmax(0,1fr)] sm:gap-x-4">
           <SessionArtwork
             s={s}
             poster={title?.poster}
@@ -135,7 +164,9 @@ function StreamCard({
                   {s.resourcesReleased ? t("Paused (resources released)") : t("Paused")}
                 </Badge>
               ) : null}
-              <Badge variant={converting ? "warning" : "success"}>{decisionLabel(s)}</Badge>
+              <Badge variant={converting ? "warning" : "success"}>
+                {reservationLabel(s) || decisionLabel(s)}
+              </Badge>
               {s.bitrateCapSource === "upload_budget" ? (
                 <Badge variant="info">{t("Upload budget")}</Badge>
               ) : null}
@@ -143,6 +174,11 @@ function StreamCard({
                 <Badge variant="warning">
                   {tn(s.failovers, "{count} failover", "{count} failovers")}
                 </Badge>
+              ) : null}
+              {decisionReason ? (
+                <span className="min-w-0 flex-1 basis-40 break-words text-xs text-on-scrim/85">
+                  {decisionReason}
+                </span>
               ) : null}
             </div>
             <div className="min-w-0">
@@ -169,21 +205,14 @@ function StreamCard({
                 onScrim
                 value={s.progress}
                 buffered={s.buffered}
-                label={
-                  elapsed !== null
-                    ? t("{elapsed} of {total}", {
-                        elapsed: clockOf(elapsed),
-                        total: clockOf(s.durationMs),
-                      })
-                    : undefined
-                }
+                label={streamTimeLabel(elapsed, s.durationMs)}
                 valueLabel={progressLabel(s.progress, s.buffered)}
               />
             ) : (
               <p className="text-xs text-on-scrim/75">{t("Waiting for playback position")}</p>
             )}
           </div>
-          <div className="col-span-full flex justify-end border-t border-white/15 pt-2.5 sm:col-span-1 sm:self-start sm:border-t-0 sm:pt-0">
+          <div className="col-span-full flex flex-wrap justify-end gap-2 border-t border-white/15 pt-2.5">
             <Button
               variant="outline"
               size="sm"
@@ -200,75 +229,74 @@ function StreamCard({
           </div>
         </div>
       </div>
-      <dl className="grid grid-cols-2 gap-x-4 gap-y-3 p-4 sm:grid-cols-3">
-        <Fact label={t("Viewer")}>
-          <span className="inline-flex min-w-0 items-center gap-2">
-            <span className="grid size-5 shrink-0 place-items-center rounded-full bg-primary-subtle text-[10px] font-semibold uppercase text-primary">
-              {s.user.slice(0, 1)}
+      <div className="flex min-w-0 flex-col">
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 p-4 sm:grid-cols-3">
+          <Fact label={t("Viewer")}>
+            <span className="inline-flex min-w-0 items-center gap-2">
+              <span className="grid size-5 shrink-0 place-items-center rounded-full bg-primary-subtle text-[10px] font-semibold uppercase text-primary">
+                {s.user.slice(0, 1)}
+              </span>
+              <span className="truncate">{s.user}</span>
             </span>
-            <span className="truncate">{s.user}</span>
-          </span>
-        </Fact>
-        <Fact label={t("Device")}>
-          {s.device}
-          {s.product && s.product !== s.device ? (
-            <span className="text-fg-muted"> · {s.product}</span>
-          ) : null}
-        </Fact>
-        <Fact label={t("Network")}>
-          <span
-            className="inline-flex min-w-0 items-center gap-1.5"
-            title={networkReason || undefined}
+          </Fact>
+          <Fact label={t("Device")}>
+            {s.device}
+            {s.product && s.product !== s.device ? (
+              <span className="text-fg-muted"> · {s.product}</span>
+            ) : null}
+          </Fact>
+          <Fact label={t("Network")}>
+            <span
+              className="flex min-w-0 items-center gap-1.5"
+              title={s.ip ? `${networkLocation} · ${s.ip}` : networkLocation}
+            >
+              {s.remote ? (
+                <Globe size={13} className="shrink-0 text-info" />
+              ) : (
+                <Home size={13} className="shrink-0 text-success" />
+              )}
+              <span className="min-w-0 truncate">
+                {networkLocation}
+                {s.ip ? <span className="font-mono text-xs text-fg-muted"> · {s.ip}</span> : null}
+              </span>
+            </span>
+            {networkReason ? (
+              <span className="block truncate text-xs text-fg-muted" title={networkReason}>
+                {networkReason}
+              </span>
+            ) : null}
+          </Fact>
+          <Fact label={t("Video")}>
+            <Flow from={s.sourceVideo} to={s.outputVideo} />
+          </Fact>
+          <Fact label={t("Audio")}>
+            <Flow from={s.sourceAudio} to={s.outputAudio} />
+          </Fact>
+          <Fact label={t("Bitrate")}>
+            <span className="tabular-nums">{rate}</span>
+            {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
+              <span className="block text-xs text-info">
+                {configuredUploadBudgetLabel(s.bitrateCapKbps)}
+              </span>
+            ) : null}
+          </Fact>
+          <Fact label={t("Subtitles")}>{s.subtitle || null}</Fact>
+          <Fact label={t("Source")}>{playbackOriginLabel(s.origin) || null}</Fact>
+          <Fact label={t("App")}>{s.protocol}</Fact>
+          <Fact label={t("Screen")}>
+            {s.screen ? `${s.screen.width}×${s.screen.height}` : null}
+          </Fact>
+        </dl>
+        <ClusterDetails s={s} />
+        {s.release ? (
+          <p
+            className="mt-auto truncate border-t border-border px-4 py-2 font-mono text-[11px] text-fg-subtle"
+            title={s.release}
           >
-            {s.remote ? (
-              <Globe size={13} className="shrink-0 text-info" />
-            ) : (
-              <Home size={13} className="shrink-0 text-success" />
-            )}
-            <span className="truncate">
-              {s.remote ? t("Away") : t("Home")}
-              {s.ip ? <span className="font-mono text-xs text-fg-muted"> · {s.ip}</span> : null}
-            </span>
-          </span>
-          {networkReason ? (
-            <span className="block truncate text-xs text-fg-muted" title={networkReason}>
-              {networkReason}
-            </span>
-          ) : null}
-        </Fact>
-        <Fact label={t("Video")}>
-          <Flow from={s.sourceVideo} to={s.outputVideo} />
-        </Fact>
-        <Fact label={t("Audio")}>
-          <Flow from={s.sourceAudio} to={s.outputAudio} />
-        </Fact>
-        <Fact label={t("Bitrate")}>
-          <span className="tabular-nums">{rate}</span>
-          {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
-            <span className="block text-xs text-info">
-              {configuredUploadBudgetLabel(s.bitrateCapKbps)}
-            </span>
-          ) : null}
-        </Fact>
-        <Fact label={t("Subtitles")}>{s.subtitle || null}</Fact>
-        <Fact label={t("Source")}>{s.origin || null}</Fact>
-        <Fact label={t("App")}>{s.protocol}</Fact>
-      </dl>
-      <ClusterDetails s={s} />
-      {converting && s.decisionReason ? (
-        <p className="border-t border-border px-4 py-2.5 text-xs text-fg-muted">
-          <Cpu size={12} className="mr-1.5 inline text-warning" aria-hidden />
-          {s.decisionReason}
-        </p>
-      ) : null}
-      {s.release ? (
-        <p
-          className="truncate border-t border-border px-4 py-2 font-mono text-[11px] text-fg-subtle"
-          title={s.release}
-        >
-          {s.release}
-        </p>
-      ) : null}
+            {s.release}
+          </p>
+        ) : null}
+      </div>
     </article>
   );
 }
@@ -289,6 +317,9 @@ function StreamRow({
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
   const networkReason = networkReasonLabel(s.networkReason);
+  const connection = viewerConnectionFallback(s.qualityFallback);
+  const decisionReason =
+    connection || (s.decision === "directplay" ? "" : decisionReasonLabel(s.decisionReason));
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
   const subtitle =
@@ -312,7 +343,7 @@ function StreamRow({
         className="absolute inset-y-0 left-0 -z-10 w-2/3 opacity-30 [mask-image:linear-gradient(to_right,black,transparent)]"
         imgClassName="size-full object-cover"
       />
-      <div className="grid grid-cols-[3.5rem_minmax(0,1fr)] items-center gap-x-5 gap-y-3 p-4 sm:grid-cols-[3.5rem_minmax(0,1fr)_auto] lg:grid-cols-[3.5rem_minmax(0,1.7fr)_minmax(0,1.25fr)_minmax(0,1fr)_13rem_auto]">
+      <div className="grid grid-cols-[3.5rem_minmax(0,1fr)] items-center gap-x-5 gap-y-3 p-4 sm:grid-cols-[3.5rem_minmax(0,1fr)_auto] lg:grid-cols-[3.5rem_minmax(9rem,1.7fr)_minmax(0,1.25fr)_minmax(0,1fr)_min(18%,13rem)_auto]">
         <SessionArtwork
           s={s}
           poster={title?.poster}
@@ -320,36 +351,37 @@ function StreamRow({
           className="aspect-[2/3] w-14 rounded-md shadow-md ring-1 ring-white/10"
         />
         <div className="min-w-0 space-y-1">
-          <div className="flex min-w-0 flex-col items-start gap-1 sm:flex-row sm:items-center sm:gap-2">
-            <p className="max-w-full truncate text-base font-semibold text-fg">
-              <button
-                type="button"
-                data-stream-open
-                onClick={onOpen}
-                className="max-w-full cursor-pointer truncate text-left hover:underline focus-visible:outline-none"
-              >
-                {displayTitle}
-              </button>
-            </p>
-            {isPausedSession(s) ? (
-              <Badge variant="warning" className="shrink-0">
-                {s.resourcesReleased ? t("Paused (resources released)") : t("Paused")}
-              </Badge>
-            ) : null}
-            <Badge variant={converting ? "warning" : "success"} className="shrink-0">
-              {decisionLabel(s)}
-            </Badge>
-            {s.bitrateCapSource === "upload_budget" ? (
-              <Badge variant="info" className="shrink-0">
-                {t("Upload budget")}
-              </Badge>
-            ) : null}
-          </div>
+          <p className="text-base font-semibold text-fg">
+            <button
+              type="button"
+              data-stream-open
+              onClick={onOpen}
+              title={displayTitle}
+              className="block max-w-full cursor-pointer truncate text-left hover:underline focus-visible:outline-none"
+            >
+              {displayTitle}
+            </button>
+          </p>
           {channelLabel(s) && channelLabel(s) !== displayTitle ? (
             <p className="truncate text-sm text-fg-muted">{channelLabel(s)}</p>
           ) : null}
           <LiveProvider provider={s.liveProvider} previous={s.previousLiveProvider} />
           {subtitle ? <p className="truncate text-sm text-fg-muted">{subtitle}</p> : null}
+          <div className="flex flex-wrap items-start gap-1 [overflow-wrap:anywhere]">
+            {isPausedSession(s) ? (
+              <Badge variant="warning" className="max-w-full">
+                {s.resourcesReleased ? t("Paused (resources released)") : t("Paused")}
+              </Badge>
+            ) : null}
+            <Badge variant={converting ? "warning" : "success"} className="max-w-full">
+              {reservationLabel(s) || decisionLabel(s)}
+            </Badge>
+            {s.bitrateCapSource === "upload_budget" ? (
+              <Badge variant="info" className="max-w-full">
+                {t("Upload budget")}
+              </Badge>
+            ) : null}
+          </div>
           <p className="flex min-w-0 items-center gap-1.5 text-xs text-fg-muted">
             <span className="grid size-4 shrink-0 place-items-center rounded-full bg-primary-subtle text-[9px] font-semibold uppercase text-primary">
               {(s.user || "?").slice(0, 1)}
@@ -361,9 +393,13 @@ function StreamRow({
                 .map((v) => ` · ${v}`)}
             </span>
           </p>
-          {s.qualityFallback ? (
+          {s.screen ? (
+            <p className="text-xs text-fg-muted lg:hidden">{screenLabel(s.screen)}</p>
+          ) : null}
+          {s.qualityFallback && !connection ? (
             <p className="truncate text-xs text-fg-muted">{qualityFallback(s.qualityFallback)}</p>
           ) : null}
+          {decisionReason ? <p className="text-xs text-fg-muted">{decisionReason}</p> : null}
           {s.release ? (
             <p className="truncate font-mono text-[11px] text-fg-subtle" title={s.release}>
               {s.release}
@@ -389,6 +425,14 @@ function StreamRow({
               <dd className="min-w-0 flex-1 truncate text-fg">{s.subtitle}</dd>
             </div>
           ) : null}
+          {s.screen ? (
+            <div className="flex min-w-0 gap-2">
+              <dt className="w-14 shrink-0 text-fg-subtle">{t("Screen")}</dt>
+              <dd className="min-w-0 flex-1 truncate text-fg">
+                {s.screen.width}×{s.screen.height}
+              </dd>
+            </div>
+          ) : null}
         </dl>
         <div className="hidden min-w-0 space-y-1 text-xs lg:block">
           <p
@@ -412,7 +456,7 @@ function StreamRow({
             <span className="font-medium tabular-nums text-fg">
               {mbpsOf((s.bitrateKbps ?? 0) * 1000)}
             </span>
-            {s.origin ? ` · ${s.origin}` : ""}
+            {s.origin ? ` · ${playbackOriginLabel(s.origin)}` : ""}
           </p>
           {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
             <p className="truncate text-info">{configuredUploadBudgetLabel(s.bitrateCapKbps)}</p>
@@ -425,21 +469,14 @@ function StreamRow({
             <Meter
               value={s.progress}
               buffered={s.buffered}
-              label={
-                elapsed !== null
-                  ? t("{elapsed} of {total}", {
-                      elapsed: clockOf(elapsed),
-                      total: clockOf(s.durationMs),
-                    })
-                  : undefined
-              }
+              label={streamTimeLabel(elapsed, s.durationMs)}
               valueLabel={progressLabel(s.progress, s.buffered)}
             />
           ) : (
             <p className="text-xs text-fg-muted">{t("Waiting for playback position")}</p>
           )}
         </div>
-        <div className="col-span-full flex justify-end border-t border-border/60 pt-3 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:border-t-0 sm:pt-0 lg:col-auto lg:row-auto">
+        <div className="col-span-full flex flex-wrap justify-end gap-2 border-t border-border/60 pt-3 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:border-t-0 sm:pt-0 lg:col-auto lg:row-auto">
           <Button
             variant="outline"
             size="sm"
@@ -549,10 +586,10 @@ export function NowPlaying({
 }) {
   const [stopping, setStopping] = useState<string | null>(null);
   const [playId, openPlay] = usePlayParam();
-  const streams = state.data ?? [];
+  const streams = useLiveSessionProgress(state.data ?? []);
   const filtered = protocol ? streams.filter((stream) => stream.protocol === protocol) : streams;
-  const active = filtered.filter((s) => !isPausedSession(s));
-  const pausedCount = filtered.length - active.length;
+  const active = filtered.filter(isPlayingSession);
+  const pausedCount = filtered.filter(isPausedSession).length;
   const converting = active.filter(isTranscoding).length;
   const throughput = active.reduce((sum, s) => sum + (s.speedBps || 0), 0);
   const activeStream = playId ? (streams.find((s) => streamIdOf(s) === playId) ?? null) : null;
@@ -643,11 +680,7 @@ export function NowPlaying({
       ) : streams.length ? (
         <p>{t("No streams match this protocol.")}</p>
       ) : (
-        <EmptyState
-          icon={<Radio />}
-          title={t("Nothing is playing")}
-          description={t("Streams appear here as soon as a viewer presses play.")}
-        />
+        <EmptyState icon={<Radio />} title={t("Nothing is playing")} />
       )}
       {drawer}
     </>

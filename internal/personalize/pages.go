@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -45,6 +46,18 @@ DROP TABLE personalize_home_layout;`)
 	store.RegisterApply("personalize", 12, migratePagePinOrder)
 	store.Register("personalize", 13, `SELECT 1;`)
 	store.RegisterApply("personalize", 13, migrateFeaturedBanner)
+	store.Register("personalize", 14, `SELECT 1;`)
+	store.RegisterApply("personalize", 14, migratePageSlots)
+	store.Register("personalize", 15, `SELECT 1;`)
+	store.RegisterApply("personalize", 15, migratePageRepeats)
+}
+
+// Both old keepWhole values now allow repeats. Rewriting the page drops the
+// retired field from shared rows and viewer overrides in the same transaction.
+func migratePageRepeats(ctx context.Context, tx *sql.Tx) error {
+	return migratePageDocuments(ctx, tx, func(_ context.Context, _ *sql.Tx, _ *core.RowPage, document string) (bool, error) {
+		return strings.Contains(document, `"keepWhole"`), nil
+	})
 }
 
 // MigrationState reads a one-time migration's state ("" not run).
@@ -106,6 +119,27 @@ ON CONFLICT(page) DO UPDATE SET document=excluded.document, revision=excluded.re
 	return err
 }
 
+func (s *sqlStore) savePageAtRevision(ctx context.Context, p core.RowPage, previous int64) error {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	var res sql.Result
+	if previous == 0 {
+		res, err = s.db.ExecContext(ctx, `INSERT INTO personalize_pages(page, document, revision) VALUES(?,?,?) ON CONFLICT(page) DO NOTHING`, string(p.Key), string(b), p.Revision)
+	} else {
+		res, err = s.db.ExecContext(ctx, `UPDATE personalize_pages SET document=?, revision=? WHERE page=? AND revision=?`, string(b), p.Revision, string(p.Key), previous)
+	}
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrPageConflict
+	}
+	return err
+}
+
 func (s *sqlStore) deletePage(ctx context.Context, key core.PageKey) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM personalize_pages WHERE page=?`, string(key))
 	return err
@@ -137,10 +171,9 @@ func NewRowID() string {
 
 // DefaultPage starts unsaved pages with suggested rows.
 func DefaultPage(key core.PageKey) core.RowPage {
-	p := core.RowPage{Key: key, Rows: []core.Row{}}
+	p := core.RowPage{Key: key, ListOrder: true, Rows: []core.Row{}}
 	if key == core.PageHome {
-		p.Rows = starterRows(key, homeTemplate)
-		addFeaturedBanner(&p)
+		p.Rows = defaultListRows(key, homeTemplate)
 	}
 	return p
 }
@@ -190,6 +223,9 @@ func (e *Engine) SavePageVariant(ctx context.Context, p core.RowPage, viewer int
 
 func (e *Engine) savePage(ctx context.Context, p core.RowPage, scope *int64) (core.RowPage, error) {
 	cur, saved := e.Page(ctx, p.Key)
+	if cur.ListOrder && !p.ListOrder && p.Revision == cur.Revision {
+		convertPageSlots(&p)
+	}
 	if scope == nil {
 		if cur.Revision != p.Revision {
 			return p, ErrPageConflict
@@ -233,12 +269,15 @@ func (e *Engine) savePage(ctx context.Context, p core.RowPage, scope *int64) (co
 			}
 		}
 	}
-	if _, err := e.bindEtherCollections(ctx, &p); err != nil {
+	if err := e.rebindEtherOptionEdits(ctx, &p, cur, false); err != nil {
 		return p, err
 	}
-	p.Revision++
+	if _, err := e.bindEtherCollections(reqmemo.With(ctx), &p); err != nil {
+		return p, err
+	}
+	p.Revision = cur.Revision + 1
 	p.UpdatedAt = e.now()
-	if err := e.store.savePage(ctx, p); err != nil {
+	if err := e.store.savePageAtRevision(ctx, p, cur.Revision); err != nil {
 		return p, err
 	}
 	e.mu.Lock()
@@ -321,7 +360,13 @@ func mergePageVariant(cur, draft core.RowPage, viewer int64) (core.RowPage, erro
 
 	p := cur
 	if viewer == 0 {
-		p.Length, p.Tuning, p.SkipHome, p.OnlyFixed = draft.Length, draft.Tuning, draft.SkipHome, draft.OnlyFixed
+		p.Tuning, p.SkipHome, p.OnlyFixed = draft.Tuning, draft.SkipHome, draft.OnlyFixed
+	}
+	p.ExcludedPicks = slices.DeleteFunc(slices.Clone(cur.ExcludedPicks), func(pick core.PagePickExclusion) bool { return pick.Viewer == viewer })
+	for _, pick := range draft.ExcludedPicks {
+		if pick.Viewer == viewer {
+			p.ExcludedPicks = append(p.ExcludedPicks, pick)
+		}
 	}
 	p.Rows = make([]core.Row, 0, len(cur.Rows)+len(draft.Rows))
 	incoming := make(map[string]core.Row, len(draft.Rows))
@@ -334,7 +379,30 @@ func mergePageVariant(cur, draft core.RowPage, viewer int64) (core.RowPage, erro
 	for _, row := range cur.Rows {
 		current[row.ID] = row
 	}
-	if viewer > 0 {
+	if viewer > 0 && p.ListOrder {
+		// Insert viewer-only rows relative to their shared neighbours. If a
+		// concurrent shared edit moved an anchor, retain its current position.
+		for _, row := range cur.Rows {
+			if pageRowScope(row) != viewer {
+				p.Rows = append(p.Rows, row)
+			}
+		}
+		for i := len(draft.Rows) - 1; i >= 0; i-- {
+			row := draft.Rows[i]
+			old, exists := current[row.ID]
+			if pageRowScope(row) != viewer || exists && pageRowScope(old) != viewer {
+				continue
+			}
+			at := len(p.Rows)
+			for _, following := range draft.Rows[i+1:] {
+				if j := slices.IndexFunc(p.Rows, func(r core.Row) bool { return r.ID == following.ID }); j >= 0 {
+					at = j
+					break
+				}
+			}
+			p.Rows = slices.Insert(p.Rows, at, row)
+		}
+	} else if viewer > 0 {
 		for _, row := range draft.Rows {
 			if pageRowScope(row) != viewer {
 				continue
@@ -405,8 +473,23 @@ func mergePageVariant(cur, draft core.RowPage, viewer int64) (core.RowPage, erro
 
 // ResetPage deletes a saved page; the seeded default applies again.
 func (e *Engine) ResetPage(ctx context.Context, key core.PageKey) error {
+	return e.resetPage(ctx, key, nil)
+}
+
+// ResetPageAt only clears the revision the owner reviewed.
+func (e *Engine) ResetPageAt(ctx context.Context, key core.PageKey, revision int64) error {
+	return e.resetPage(ctx, key, &revision)
+}
+
+func (e *Engine) resetPage(ctx context.Context, key core.PageKey, revision *int64) error {
 	e.saveMu.Lock()
 	defer e.saveMu.Unlock()
+	if revision != nil {
+		page, _ := e.Page(ctx, key)
+		if page.Revision != *revision {
+			return ErrPageConflict
+		}
+	}
 	if err := e.store.deletePage(ctx, key); err != nil {
 		return err
 	}
@@ -473,10 +556,31 @@ func (e *Engine) OfferOnce(ctx context.Context, key core.PageKey, offerID string
 	return err == nil, err
 }
 
+// PreparePageDraft validates the same viewer scope the console will save,
+// without saving rows or binding collections.
+func (e *Engine) PreparePageDraft(ctx context.Context, p core.RowPage, viewer int64) (core.RowPage, error) {
+	current, saved := e.Page(ctx, p.Key)
+	if viewer > 0 {
+		if !saved {
+			current = e.editableDefaultPage(ctx, current)
+		}
+		var err error
+		p, err = mergePageVariant(current, p, viewer)
+		if err != nil {
+			return p, err
+		}
+	}
+	hideNewSharedRows(current, &p)
+	return e.NormalizePage(ctx, p)
+}
+
 // NormalizePage validates a page against the row sources and assigns ids.
 func (e *Engine) NormalizePage(ctx context.Context, p core.RowPage) (core.RowPage, error) {
 	p = clonePage(p)
 	for i := range p.Rows {
+		if p.Rows[i].Source.Kind == core.RowSourceSeasonal && p.Rows[i].Source.Seasonal == nil {
+			p.Rows[i].Source.Seasonal = core.DefaultSeasonal(e.catalogRegion())
+		}
 		if p.Rows[i].ID == "" {
 			p.Rows[i].ID = NewRowID()
 		}
@@ -487,10 +591,26 @@ func (e *Engine) NormalizePage(ctx context.Context, p core.RowPage) (core.RowPag
 	if p.Rows == nil {
 		p.Rows = []core.Row{}
 	}
+	for i := range p.ExcludedPicks {
+		p.ExcludedPicks[i].Hub = core.RowPlacementHub(p.ExcludedPicks[i].Hub)
+	}
 	// No two rows that show together share a pinned position, however the
 	// page arrived (a stale draft, an import, an app over MCP).
 	p, _ = splitAvailabilityRows(p)
-	p.NormalizePins()
+	if p.ListOrder {
+		for i := range p.Rows {
+			clearPosition(&p.Rows[i].Placement)
+		}
+		for i := range p.Variants {
+			for j := range p.Variants[i].Rows {
+				if placement := p.Variants[i].Rows[j].Placement; placement != nil {
+					normalizeViewerListPlacement(placement)
+				}
+			}
+		}
+	} else {
+		p.NormalizePins()
+	}
 	if err := p.ValidateStructure(); err != nil {
 		return p, &ValidationError{Problems: []Problem{{"page", err.Error()}}}
 	}

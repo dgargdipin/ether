@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/jsonvalue"
 )
 
 const (
@@ -35,13 +37,18 @@ const (
 type Envelope struct {
 	ID          string          `json:"id"`
 	Type        string          `json:"type"`
-	Version     int             `json:"version"`
+	Version     int             `json:"version"` // Zero lets the publisher choose the registered version.
 	OccurredAt  time.Time       `json:"occurredAt"`
 	Node        string          `json:"node,omitempty"`
 	Source      string          `json:"source,omitempty"`
 	Correlation Correlation     `json:"correlation,omitempty"`
 	Meta        EnvelopeMeta    `json:"meta,omitempty"`
 	Payload     json.RawMessage `json:"payload"`
+}
+
+func (e Envelope) clone() Envelope {
+	e.Payload = bytes.Clone(e.Payload)
+	return e
 }
 
 // Correlation links related events across playback, Live TV, viewers, libraries
@@ -130,6 +137,10 @@ func (c Correlation) ToMap() map[string]any {
 
 // EnvelopeMeta carries runtime delivery hints and loop-protection metadata.
 type EnvelopeMeta struct {
+	// CatalogueAttemptID links catalogue lifecycle events to the jobs snapshot.
+	CatalogueAttemptID string `json:"catalogueAttemptId,omitempty"`
+	// PlaybackAttemptID groups terminal startup retries for owner diagnostics.
+	PlaybackAttemptID string `json:"playbackAttemptId,omitempty"`
 	// Durable hints that the event should be written to events_outbox even if
 	// no live local subscriber is attached.
 	Durable bool `json:"durable,omitempty"`
@@ -176,7 +187,8 @@ func NewID() string {
 	return "evt_" + hex.EncodeToString(b[:])
 }
 
-// NewEnvelope marshals payload into an Envelope for eventType.
+// NewEnvelope marshals payload into an Envelope for eventType. Without an
+// explicit version, the envelope takes its version from the bus on publication.
 func NewEnvelope(eventType string, payload any, opts ...EnvelopeOption) (Envelope, error) {
 	if err := ValidateType(eventType); err != nil {
 		return Envelope{}, err
@@ -209,7 +221,6 @@ func NewEnvelope(eventType string, payload any, opts ...EnvelopeOption) (Envelop
 	}
 	ev := Envelope{
 		Type:    eventType,
-		Version: 1,
 		Source:  SourceBuiltin,
 		Payload: raw,
 	}
@@ -219,6 +230,28 @@ func NewEnvelope(eventType string, payload any, opts ...EnvelopeOption) (Envelop
 		}
 	}
 	return ev, nil
+}
+
+// NewEnvelope marshals a payload and resolves its schema version for use
+// outside the bus. An explicitly supplied positive version takes precedence.
+func (r *Registry) NewEnvelope(eventType string, payload any, opts ...EnvelopeOption) (Envelope, error) {
+	ev, err := NewEnvelope(eventType, payload, opts...)
+	if err == nil && ev.Version <= 0 {
+		ev.Version = r.publicationVersion(ev.Type)
+	}
+	return ev, err
+}
+
+func (r *Registry) publicationVersion(eventType string) int {
+	if r != nil {
+		r.mu.RLock()
+		version := r.schemas[eventType].Version
+		r.mu.RUnlock()
+		if version > 0 {
+			return version
+		}
+	}
+	return 1
 }
 
 // DecodePayload unmarshals ev.Payload into T.
@@ -237,10 +270,8 @@ func (e Envelope) PayloadMap() (map[string]any, error) {
 	if len(bytes.TrimSpace(e.Payload)) == 0 {
 		return map[string]any{}, nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(e.Payload))
-	dec.UseNumber()
 	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
+	if err := jsonvalue.Unmarshal(e.Payload, &m); err != nil {
 		return nil, fmt.Errorf("events: decode payload: %w", err)
 	}
 	if m == nil {

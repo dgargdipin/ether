@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -38,6 +39,15 @@ func TestSourcesFileIndexerTimeoutSeconds(t *testing.T) {
 				t.Fatalf("indexers = %+v, want TimeoutSeconds %d", cfg.Indexers, tc.want)
 			}
 		})
+	}
+
+	cfg, err := read(t, `,"tvCategories":[5000],"movieCategories":[5070]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Indexers) != 1 || !slices.Equal(cfg.Indexers[0].TVCategories, []int{5000}) ||
+		!slices.Equal(cfg.Indexers[0].MovieCategories, []int{5070}) {
+		t.Fatalf("sources file category selections changed: %+v", cfg.Indexers)
 	}
 
 	for _, tc := range []struct{ name, row string }{

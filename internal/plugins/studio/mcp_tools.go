@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -909,6 +910,7 @@ func pluginInstallTool(deps ToolDeps) tools.Tool {
 	schema := json.RawMessage(`{
 		"type": "object",
 		"properties": {
+			"reviewFingerprint": {"type": "string", "description": "Filled in by Ether when the plugin is reviewed."},
 			"url": {
 				"type": "string",
 				"description": "Manifest or repository URL for remote or GitHub plugins."
@@ -958,6 +960,11 @@ func pluginInstallTool(deps ToolDeps) tools.Tool {
 			if deps.Manager == nil {
 				return tools.Result{}, tools.Userf("The plugin manager is not available.")
 			}
+			replaying := tools.IsApprovalReplay(ctx)
+			fingerprint, _ := input["reviewFingerprint"].(string)
+			if replaying && fingerprint == "" {
+				return tools.Result{}, tools.Userf("%s", plugins.InstallReviewMessage)
+			}
 			rawURL, err := optString(input, "url", 2048)
 			if err != nil {
 				return tools.Result{}, err
@@ -1001,6 +1008,12 @@ func pluginInstallTool(deps ToolDeps) tools.Tool {
 				return tools.Result{}, tools.Userf("Plugin preview failed: %s", err.Error())
 			}
 
+			if replaying && fingerprint != preview.ReviewFingerprint {
+				return tools.Result{}, tools.Userf("%s", plugins.InstallReviewMessage)
+			}
+			proposalInput := maps.Clone(input)
+			proposalInput["reviewFingerprint"] = preview.ReviewFingerprint
+
 			// Owner-facing copy: what it adds and what it can reach, in plain
 			// words. Identifiers and runtimes stay out of the approval card.
 			details := []tools.ProposalDetail{{Label: "What it adds", Value: plainContributions(preview.Manifest)}}
@@ -1022,7 +1035,7 @@ func pluginInstallTool(deps ToolDeps) tools.Tool {
 				Category:    "Install plugin",
 				Description: fmt.Sprintf("Add %s to Ether.", preview.Manifest.Name),
 				Details:     details,
-				Input:       input,
+				Input:       proposalInput,
 				Apply: func(applyCtx context.Context) (tools.Result, error) {
 					rec, err := deps.Manager.Install(applyCtx, preview, opts)
 					if err != nil {

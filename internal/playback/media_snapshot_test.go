@@ -34,7 +34,8 @@ func snapshotFacts(t *testing.T) core.MediaInfo {
 		}
 		f.Set(p)
 	}
-	return core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{stream}, Chapters: []core.Chapter{{ID: 1, Title: "original", Start: time.Second}}, Keyframes: []core.KeyframePoint{{Offset: 42, Time: time.Second}}}
+	startTime := 61 * time.Millisecond
+	return core.MediaInfo{Container: "mkv", FormatStartTime: &startTime, Streams: []core.StreamInfo{stream}, Chapters: []core.Chapter{{ID: 1, Title: "original", Start: time.Second}}, Keyframes: []core.KeyframePoint{{Offset: 42, Time: time.Second}}, KeyframesSource: core.KeyframeIndexMKVCues}
 }
 
 func mutateSnapshot(info core.MediaInfo) {
@@ -55,6 +56,9 @@ func mutateSnapshot(info core.MediaInfo) {
 		}
 	}
 	info.Chapters[0].Title = "mutated"
+	if info.FormatStartTime != nil {
+		*info.FormatStartTime = -1
+	}
 	if len(info.Keyframes) > 0 {
 		info.Keyframes[0].Offset = -1
 	}
@@ -120,7 +124,7 @@ func TestGenerationMediaSnapshotsConcurrentOwnedMutation(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 200; i++ {
-			g.setIndex([]IndexPoint{{Offset: int64(i), Time: time.Second}})
+			g.setIndex([]IndexPoint{{Offset: int64(i), Time: time.Second}}, core.KeyframeIndexMKVCues)
 		}
 	}()
 	for j := 0; j < 3; j++ {

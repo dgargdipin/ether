@@ -41,7 +41,7 @@ func (s PlaylistSelection) Expand(ctx context.Context, viewer *core.User, key co
 		}
 		out := make([]core.RatingKey, 0, len(titles))
 		for _, title := range titles {
-			if s.Visibility.TitleAllowed(viewer, &title) {
+			if s.Visibility.TitleAllowedContext(ctx, viewer, &title) {
 				out = append(out, title.Key)
 			}
 		}

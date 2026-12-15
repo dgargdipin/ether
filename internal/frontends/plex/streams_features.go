@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 
@@ -157,9 +158,6 @@ func (s *Server) applyStreamPreferences(ctx context.Context, pr *Request, p *pla
 	p.subSel, p.subSet = sel.subtitle, sel.subtitleSet
 	if s.svc().trackPrefs != nil && pr.User != nil {
 		prefs := s.trackPreferences()
-		if filters, err := prefs.AudioFilters(ctx, pr.User, info, frontend.TrackSelection{Audio: p.audioSel}); err == nil {
-			p.opts.AudioFilters = filters
-		}
 		scope := s.trackScope(ctx, p.key)
 		if pr.ClientID != "" {
 			scope.Device = pr.ClientID
@@ -169,6 +167,51 @@ func (s *Server) applyStreamPreferences(ctx context.Context, pr *Request, p *pla
 		}
 	}
 }
+func audioToggle(value string) *bool {
+	switch value {
+	case "0", "1":
+		on := value == "1"
+		return &on
+	default:
+		return nil
+	}
+}
+
+func parseAudioProcessing(q url.Values) frontend.AudioProcessing {
+	volume, err := strconv.ParseInt(q.Get("audioBoost"), 10, 32)
+	if err != nil {
+		volume = 0
+	}
+	return frontend.AudioProcessing{
+		Dialogue: audioToggle(q.Get("boostDialog")), Loudness: audioToggle(q.Get("normalizeLoudness")),
+		VolumePercent: int(max(0, volume)),
+	}
+}
+
+func (s *Server) applyAudioProcessing(ctx context.Context, pr *Request, p *playRequest, info frontend.MediaInfo) {
+	if s.svc().trackPrefs == nil && p.audioProcessing == (frontend.AudioProcessing{}) {
+		return
+	}
+	prefs := s.trackPreferences()
+	if prefs == nil || p.audioSel < 0 {
+		return
+	}
+	processing := p.audioProcessing
+	if processing.Loudness != nil && *processing.Loudness {
+		stream := info.Streams[p.audioSel]
+		measurement, ok := s.videoLoudness(info, p.key, stream)
+		processing.Loudness = &ok
+		if ok {
+			processing.Measurement = &measurement
+		}
+	}
+	filters, _ := prefs.AudioFilters(ctx, pr.User, info, frontend.TrackSelection{Audio: p.audioSel}, processing)
+	p.opts.AudioFilters = filters
+	p.opts.PreserveVideoForAudioFilters = (processing.Dialogue != nil && *processing.Dialogue) ||
+		(processing.Loudness != nil && *processing.Loudness) ||
+		(processing.VolumePercent > 0 && processing.VolumePercent != 100)
+}
+
 func (s *Server) rememberStreamRequest(r *http.Request, user *frontend.Viewer, key frontend.RatingKey) {
 	if s.svc().trackPrefs == nil || user == nil {
 		return
@@ -282,8 +325,9 @@ func addMediaChapters(key frontend.RatingKey, info frontend.MediaInfo, m *model.
 			break
 		}
 	}
-	for i, c := range info.Chapters {
-		if c.Start < 0 || c.End <= c.Start || c.End > info.Duration {
+	for i, chapter := range info.Chapters {
+		c, ok := chapter.OnTimeline(info.Duration)
+		if !ok {
 			continue
 		}
 		m.Chapter = append(m.Chapter, model.Chapter{ID: tagID("chapter", strconv.FormatInt(partID, 10)+"/"+strconv.Itoa(i)+"/"+strconv.FormatInt(c.Start.Milliseconds(), 10)+"/"+strconv.FormatInt(c.End.Milliseconds(), 10)), Index: i + 1, Title: c.Title, StartTimeOffset: c.Start.Milliseconds(), EndTimeOffset: c.End.Milliseconds()})

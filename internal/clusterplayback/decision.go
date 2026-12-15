@@ -2,7 +2,9 @@ package clusterplayback
 
 import (
 	"context"
+
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // DecisionTranscoder supplies server-only broker decisions without constructing
@@ -20,9 +22,23 @@ func (d decisionTranscoder) Probe(context.Context, string) (*core.MediaInfo, err
 	return nil, core.ErrNotAvailable
 }
 func (d decisionTranscoder) Decide(i core.MediaInfo, c core.ClientCaps, o core.DecideOptions) core.Decision {
-	return d.r.o.Decide(i, c, o)
+	decision := d.r.o.Decide(i, c, o)
+	if !o.DirectPlay && decision.Kind == core.DecisionDirectPlay {
+		// A file-only decision provider cannot choose a stream target.
+		// Plan the requested output without assuming encoder capabilities
+		// on this delivery node. Worker admission checks the actual encoder.
+		return transcode.Decide(i, c, o, transcode.Policy{})
+	}
+	return decision
 }
-func (d decisionTranscoder) HWAccel() core.HWAccel { return d.r.o.Hardware }
+func (r *Runtime) hardware() core.HWAccel {
+	if r.o.HardwareFunc != nil {
+		return r.o.HardwareFunc()
+	}
+	return r.o.Hardware
+}
+
+func (d decisionTranscoder) HWAccel() core.HWAccel { return d.r.hardware() }
 func (d decisionTranscoder) StartHLS(context.Context, core.HLSRequest) (core.HLSSession, error) {
 	return nil, core.ErrNotAvailable
 }

@@ -30,11 +30,12 @@ export function Deliveries({ data }: { data: NotificationsData }) {
     const c = data.channels.find((c) => c.id === d.channel);
     return c ? channelName(c, descriptors) : d.channel;
   };
+  const deliveryError = (d: Delivery) =>
+    d.error === "Invalid notification data"
+      ? t("Ether could not read this notification.")
+      : (d.error ?? "");
   return (
-    <Section
-      title={t("Delivery history")}
-      description={t("The last 100 deliveries, kept for 30 days.")}
-    >
+    <Section title={t("Delivery history")}>
       {data.deliveries.length ? (
         <PagedTable
           rows={data.deliveries}
@@ -69,9 +70,9 @@ export function Deliveries({ data }: { data: NotificationsData }) {
             {
               key: "error",
               header: t("Details"),
-              search: (d) => d.error ?? "",
+              search: deliveryError,
               cell: (d) =>
-                d.error ||
+                deliveryError(d) ||
                 (d.status === "pending" && d.due
                   ? t("Scheduled {time}", {
                       time: new Date(d.due * 1000).toLocaleString(getLocale()),
@@ -88,11 +89,7 @@ export function Deliveries({ data }: { data: NotificationsData }) {
           ]}
         />
       ) : (
-        <EmptyState
-          icon={<Inbox />}
-          title={t("No queued notifications")}
-          description={t("Deliveries appear here once a channel sends its first alert or test.")}
-        />
+        <EmptyState icon={<Inbox />} title={t("No queued notifications")} />
       )}
     </Section>
   );

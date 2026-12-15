@@ -78,6 +78,8 @@ export function ConnectionStatusRow({
   detail,
   address,
   label: stateLabel,
+  action,
+  checked,
 }: {
   state?: string;
   title: string;
@@ -85,6 +87,8 @@ export function ConnectionStatusRow({
   address?: string;
   /** Overrides the state word, e.g. a check that ran but could not confirm. */
   label?: string;
+  action?: ComponentProps<typeof SettingsRow>["control"];
+  checked?: string;
 }) {
   const label =
     stateLabel ??
@@ -99,11 +103,21 @@ export function ConnectionStatusRow({
       title={
         <span className="flex flex-wrap items-center gap-2">
           {title}
-          <span className="font-normal text-fg-muted">· {label}</span>
+          <span className="font-normal text-fg-muted" aria-live="polite">
+            · {label}
+          </span>
           <StatusHelp text={detail} />
         </span>
       }
-      control={address ? <AddressChip address={address} /> : undefined}
+      description={checked}
+      control={
+        address || action ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {address ? <AddressChip address={address} /> : null}
+            {action}
+          </div>
+        ) : undefined
+      }
     />
   );
 }

@@ -1,29 +1,37 @@
+import { ActionMenu } from "../../../components/ActionMenu";
 import { nameTemplateScenes } from "./editor/scene-names";
 import { useEffect, useState } from "react";
-import { Badge, Button, Popover } from "@braedonsaunders/appkit-ui";
-import { useLocation, useSearchParams } from "react-router-dom";
+import { Badge, Button } from "@braedonsaunders/appkit-ui";
+import { useSearchParams } from "react-router-dom";
 import { SubtabNav } from "../../../components/layout";
 import { Drawer } from "../../../components/Drawer";
 import { t, tn } from "../../../i18n";
-import { tv, type ChannelSummary } from "../model";
-import { onair, type Reel, type Bindings } from "./model";
+import { useAsync } from "../../../lib/hooks";
+import { tv } from "../model";
+import { onair, type Reel } from "./model";
 import { studio, type Style, type Template } from "./studio-model";
 import { StyleThumbnail } from "./editor/RemixPanel";
 import { LookDrawer } from "./LookDrawer";
 import { ReelDrawer } from "./ReelDrawer";
-import { MoreHorizontal, Copy, Download, Trash2, Play, ArrowUpRight } from "lucide-react";
+import { Copy, Download, Trash2, Play, ArrowUpRight } from "lucide-react";
 import { apiBlob, errorMessage, uuid } from "../../../lib/api";
-export function useLooks() {
-  const location = useLocation(),
-    [params] = useSearchParams();
-  const [looks, setLooks] = useState<Style[]>([]),
-    [reels, setReels] = useState<Reel[]>([]);
-  const reload = () => {
-    void studio.styles().then(setLooks);
-    void onair.reels().then(setReels);
+export function useLooks(showStyles: boolean, showReels: boolean) {
+  const styles = useAsync(
+    (signal) => (showStyles ? studio.styles(signal) : Promise.resolve([])),
+    [showStyles],
+  );
+  const reels = useAsync(
+    (signal) => (showReels ? onair.reels(signal) : Promise.resolve([])),
+    [showReels],
+  );
+  return {
+    looks: showStyles ? (styles.data ?? []) : [],
+    reels: showReels ? (reels.data ?? []) : [],
+    reload: () => {
+      if (showStyles) void styles.reload();
+      if (showReels) void reels.reload();
+    },
   };
-  useEffect(reload, [location.pathname, params.get("channel"), params.get("look")]);
-  return { looks, reels, reload };
 }
 function useTemplates() {
   const [templates, setTemplates] = useState<Template[]>([]);
@@ -31,32 +39,6 @@ function useTemplates() {
     void studio.templates().then(setTemplates);
   }, []);
   return templates;
-}
-function useSlots(channel?: string) {
-  const [b, setB] = useState<Bindings>({});
-  useEffect(() => {
-    let live = true;
-    void (async () => {
-      const channels = await tv.channelSummaries();
-      const selected = channels.find((c) => c.id === channel) ?? channels[0];
-      if (live && selected) setB({ channel: { name: selected.name } });
-      const bindings = await onair.bindings({ channel: selected?.id });
-      if (live) setB(bindings);
-    })().catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, [channel]);
-  const slots: Record<string, string> = {
-    "channel.name": b.channel?.name ?? "",
-    "next.title": b.next?.title ?? "",
-    "next.poster": b.next?.backdrop ?? "",
-    "next.backdrop": b.next?.backdrop ?? "",
-    "next.time": b.next?.time ?? "",
-    "now.title": b.now?.title ?? "",
-    "viewer.name": b.viewer?.name ?? "",
-  };
-  return Object.fromEntries(Object.entries(slots).filter(([, value]) => value.length > 0));
 }
 export function blankStyle(): Style {
   return {
@@ -164,25 +146,23 @@ export function LooksGallery({
   onSelect,
   query = "",
   inDrawer = false,
+  toolbarActions,
 }: {
   looks: Style[];
   /** The lineup panel's search text. */
   query?: string;
   inDrawer?: boolean;
+  toolbarActions?: React.ReactNode;
   onNew(): void;
   onSelect(id: string): void;
 }) {
   const templates = useTemplates(),
-    slots = useSlots(),
     [working, setWorking] = useState(false),
     [error, setError] = useState(""),
     [deleted, setDeleted] = useState<string[]>([]),
-    [deleting, setDeleting] = useState<Style | null>(null),
-    [channels, setChannels] = useState<ChannelSummary[]>([]),
-    [menu, setMenu] = useState<string | null>(null);
-  useEffect(() => {
-    void tv.channelSummaries().then(setChannels);
-  }, []);
+    [deleting, setDeleting] = useState<Style | null>(null);
+  const channels = useAsync((signal) => tv.channelSummaries(signal), []);
+  const preview = useAsync((signal) => onair.bindings({}, signal), []);
   const [params, setParams] = useSearchParams();
   const owned = looks.filter((l) => !deleted.includes(l.id));
   // Owners with styles land on their styles; a fresh install lands on templates.
@@ -219,7 +199,6 @@ export function LooksGallery({
     }
   };
   const exportPack = async (style: Style) => {
-    setMenu(null);
     try {
       const blob = await apiBlob(studio.exportPack(style.id));
       const url = URL.createObjectURL(blob),
@@ -262,11 +241,9 @@ export function LooksGallery({
         </div>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-lg font-semibold text-fg">{heading}</h2>
-            <p className="text-sm text-fg-muted">{subtitle}</p>
-          </div>
-          <Button disabled={working} onClick={() => void create(blankStyle())}>
+          <h2 className="text-lg font-semibold text-fg">{heading}</h2>
+          {toolbarActions}
+          <Button size="sm" disabled={working} onClick={() => void create(blankStyle())}>
             {t("Start from blank")}
           </Button>
         </div>
@@ -303,10 +280,15 @@ export function LooksGallery({
               .map((l) => (
                 <article
                   key={l.id}
+                  data-card-actions
                   className="overflow-hidden rounded-2xl border border-border bg-surface shadow-sm"
                 >
                   <button className="block w-full text-left" onClick={() => onSelect(l.id)}>
-                    <StyleThumbnail style={l} slots={{ ...slots, "channel.name": l.name }} />
+                    <StyleThumbnail
+                      style={l}
+                      bindings={preview.data}
+                      slots={{ "channel.name": l.name }}
+                    />
                   </button>
                   <div className="space-y-3 p-4">
                     <div className="flex items-start justify-between gap-4">
@@ -316,54 +298,35 @@ export function LooksGallery({
                       >
                         {l.name}
                       </button>
-                      <Popover
-                        open={menu === l.id}
-                        onOpenChange={(open) => setMenu(open ? l.id : null)}
-                        align="end"
-                        trigger={
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            aria-label={t("Actions for {name}", { name: l.name })}
-                            onClick={() => setMenu(menu === l.id ? null : l.id)}
-                          >
-                            <MoreHorizontal size={18} />
-                          </Button>
-                        }
-                        className="w-48 space-y-1 p-2"
-                      >
-                        <Button
-                          variant="ghost"
-                          className="w-full justify-start"
-                          disabled={working}
-                          onClick={() => {
-                            setMenu(null);
-                            void create({ ...l, name: t("{name} copy", { name: l.name }) });
-                          }}
-                        >
-                          <Copy size={16} />
-                          {t("Duplicate")}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          className="w-full justify-start"
-                          onClick={() => void exportPack(l)}
-                        >
-                          <Download size={16} />
-                          {t("Export as plugin")}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          className="w-full justify-start text-danger"
-                          onClick={() => {
-                            setMenu(null);
-                            setDeleting(l);
-                          }}
-                        >
-                          <Trash2 size={16} />
-                          {t("Delete")}
-                        </Button>
-                      </Popover>
+                      <ActionMenu
+                        card
+                        scrollable
+                        size="sm"
+                        label={t("Actions for {name}", { name: l.name })}
+                        items={[
+                          {
+                            key: "duplicate",
+                            label: t("Duplicate"),
+                            icon: Copy,
+                            disabled: working,
+                            onSelect: () =>
+                              void create({ ...l, name: t("{name} copy", { name: l.name }) }),
+                          },
+                          {
+                            key: "export",
+                            label: t("Export as plugin"),
+                            icon: Download,
+                            onSelect: () => void exportPack(l),
+                          },
+                          {
+                            key: "delete",
+                            label: t("Delete"),
+                            icon: Trash2,
+                            danger: true,
+                            onSelect: () => setDeleting(l),
+                          },
+                        ]}
+                      />
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs text-fg-muted">
@@ -373,7 +336,7 @@ export function LooksGallery({
                           "Used by {count} channels",
                         )}
                       </span>
-                      {channels.some(
+                      {channels.data?.some(
                         (c) =>
                           c.enabled && (c.look?.lookId === l.id || l.channelIds.includes(c.id)),
                       ) ? (
@@ -410,7 +373,8 @@ export function LooksGallery({
                   <div className="relative">
                     <StyleThumbnail
                       style={template.style}
-                      slots={{ ...slots, "channel.name": template.name }}
+                      bindings={preview.data}
+                      slots={{ "channel.name": template.name }}
                     />
                     <span
                       aria-hidden="true"

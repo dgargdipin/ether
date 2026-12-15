@@ -2,6 +2,8 @@ package experience
 
 import (
 	"context"
+	"reflect"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -50,10 +52,10 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 	}
 	var colKeys, plKeys, cardKeys []core.RatingKey
 	var channelIDs []string
-	var titles []core.Title
-	// A key can appear in two rows with different title facts. Only batch
-	// identical pointers or keys with a single representation in this pass.
-	byKey := map[core.RatingKey]*core.Title{}
+	// Rows often hold separate copies of the same title. Keep those copies
+	// together and place conflicting facts for a key in separate batch rounds.
+	byKey := map[core.RatingKey][][]*core.Title{}
+	var batches [][]core.Title
 	checkedCols := map[core.RatingKey]bool{}
 	checkedPls := map[core.RatingKey]bool{}
 	addCol := func(k core.RatingKey) {
@@ -67,14 +69,24 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		for _, e := range row.Entries {
 			switch e.Kind {
 			case frontend.RowEntryTitle:
-				if e.Title != nil && !e.Watchlist {
-					if old, found := byKey[e.Title.Key]; !found {
-						byKey[e.Title.Key] = e.Title
-						titles = append(titles, *e.Title)
-					} else if old != e.Title {
-						byKey[e.Title.Key] = nil
-					}
+				if e.Title == nil || e.Watchlist {
+					continue
 				}
+				key := e.Title.Key
+				versions := byKey[key]
+				batch := 0
+				for batch < len(versions) && !reflect.DeepEqual(versions[batch][0], e.Title) {
+					batch++
+				}
+				if batch == len(versions) {
+					if batch == len(batches) {
+						batches = append(batches, nil)
+					}
+					batches[batch] = append(batches[batch], *e.Title)
+					versions = append(versions, nil)
+				}
+				versions[batch] = append(versions[batch], e.Title)
+				byKey[key] = versions
 			case frontend.RowEntryCollection:
 				if e.Collection != nil {
 					cardKeys = append(cardKeys, e.Collection.Key)
@@ -92,17 +104,19 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		}
 	}
 	proof := rowEntryBatchProof{viewer: u}
-	if len(titles) > 0 {
-		batch := titles[:0]
-		proof.available = make(map[*core.Title]bool, len(titles))
-		for _, title := range titles {
-			if original := byKey[title.Key]; original != nil {
-				batch = append(batch, title)
-				proof.available[original] = false
+	if len(batches) > 0 {
+		proof.available = make(map[*core.Title]bool, len(byKey))
+		for batch, titles := range batches {
+			for _, title := range titles {
+				for _, original := range byKey[title.Key][batch] {
+					proof.available[original] = false
+				}
 			}
-		}
-		for _, title := range p.Visibility.Available(ctx, u, batch) {
-			proof.available[byKey[title.Key]] = true
+			for _, title := range p.Visibility.Available(ctx, u, titles) {
+				for _, original := range byKey[title.Key][batch] {
+					proof.available[original] = true
+				}
+			}
 		}
 	}
 	if p.ChannelPermissions != nil && len(channelIDs) > 0 {

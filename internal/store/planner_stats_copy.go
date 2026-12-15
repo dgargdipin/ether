@@ -59,7 +59,7 @@ func analyzeTable(ctx context.Context, conn *sql.Conn, name string) (time.Durati
 		return 0, 0, ctx.Err()
 	}
 	if !errors.Is(err, errNotCopyable) {
-		storeLog().Warn("store: planner statistics copy failed; analysing in place", "table", name, "err", err)
+		return 0, 0, fmt.Errorf("copy planner statistics for %s: %w", name, err)
 	}
 	return analyzeFull(ctx, conn, name)
 }
@@ -98,6 +98,10 @@ type statRows struct {
 // analyzeCopy analyses table in a scratch copy of its rows and installs the
 // statistics in one write on conn, returning how long that write took.
 func analyzeCopy(ctx context.Context, conn *sql.Conn, path, table string) (time.Duration, error) {
+	var schemaVersion int64
+	if err := conn.QueryRowContext(ctx, `PRAGMA schema_version`).Scan(&schemaVersion); err != nil {
+		return 0, err
+	}
 	schema, err := copySchema(ctx, conn, table)
 	if err != nil {
 		return 0, err
@@ -106,7 +110,7 @@ func analyzeCopy(ctx context.Context, conn *sql.Conn, path, table string) (time.
 	if err != nil {
 		return 0, err
 	}
-	return installStats(ctx, conn, table, stats)
+	return installStats(ctx, conn, table, stats, schemaVersion)
 }
 
 // tableSchema is what the scratch database needs to rebuild one table.
@@ -219,9 +223,38 @@ func scratchAnalyze(ctx context.Context, path, table string, s tableSchema) (sta
 		`PRAGMA ignore_check_constraints=1`,
 		`PRAGMA analysis_limit=0`,
 		s.create,
-		`INSERT INTO main.` + quoteIdent(table) + `(` + cols + `) SELECT ` + cols + ` FROM src.` + quoteIdent(table),
-		`DETACH src`,
 	}
+	for _, q := range steps {
+		if _, err := c.ExecContext(ctx, q); err != nil {
+			return out, fmt.Errorf("%.60s: %w", q, err)
+		}
+	}
+	copyRows := `INSERT INTO main.` + quoteIdent(table) + `(` + cols + `) SELECT ` + cols + ` FROM src.` + quoteIdent(table)
+	if table == "catalog_titles" {
+		// End the source read snapshot between batches so catalogue imports
+		// and PASSIVE checkpoints can recycle the WAL during the copy.
+		const batch = 4096
+		var after int64
+		for query, args := copyRows+` ORDER BY key LIMIT ?`, []any{batch}; ; query, args = copyRows+` WHERE key>? ORDER BY key LIMIT ?`, []any{after, batch} {
+			res, err := c.ExecContext(ctx, query, args...)
+			if err != nil {
+				return out, fmt.Errorf("copy catalogue for planner statistics: %w", err)
+			}
+			count, err := res.RowsAffected()
+			if err != nil {
+				return out, err
+			}
+			if count < batch {
+				break
+			}
+			if err := c.QueryRowContext(ctx, `SELECT MAX(key) FROM main.catalog_titles`).Scan(&after); err != nil {
+				return out, err
+			}
+		}
+	} else if _, err := c.ExecContext(ctx, copyRows); err != nil {
+		return out, fmt.Errorf("copy %s for planner statistics: %w", table, err)
+	}
+	steps = []string{`DETACH src`}
 	steps = append(steps, s.indexes...)
 	steps = append(steps, `ANALYZE main.`+quoteIdent(table))
 	for _, q := range steps {
@@ -277,13 +310,20 @@ func sweepAnalyzeScratch(dir, base string, now time.Time) {
 
 // installStats replaces table's statistics rows with stats in one write
 // transaction: a delete and a few dozen inserts.
-func installStats(ctx context.Context, conn *sql.Conn, table string, stats statRows) (time.Duration, error) {
+func installStats(ctx context.Context, conn *sql.Conn, table string, stats statRows, schemaVersion int64) (time.Duration, error) {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	began := time.Now()
 	defer tx.Rollback()
+	var current int64
+	if err := tx.QueryRowContext(ctx, `PRAGMA schema_version`).Scan(&current); err != nil {
+		return 0, err
+	}
+	if current != schemaVersion {
+		return 0, fmt.Errorf("schema changed while copying planner statistics for %s", table)
+	}
 	var has1, has4 int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE name='sqlite_stat1'), COUNT(*) FILTER (WHERE name='sqlite_stat4') FROM sqlite_schema WHERE name IN ('sqlite_stat1','sqlite_stat4')`).Scan(&has1, &has4); err != nil {
 		return 0, err

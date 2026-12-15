@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -22,10 +23,11 @@ import (
 const (
 	DefaultKindSearchLimit = 50
 	MaxKindSearchLimit     = 200
+	adapterExpandBudget    = 350 * time.Millisecond
 )
 
-// KindExpandResult answers kinds.expand. Pending means children are still
-// arriving after the wait an app's open gets; browse again shortly.
+// KindExpandResult answers kinds.expand. Pending means the viewer should retry
+// shortly while Ether prepares or reads the children.
 type KindExpandResult struct {
 	Pending bool `json:"pending"`
 }
@@ -50,10 +52,24 @@ func (h *host) adapterViewer(ctx context.Context, kindKey, op string) (int64, er
 // KindExpand fills a container's children for the adapter viewer, on the
 // interactive path an app's open uses. A container the viewer may not see
 // is not found.
-func (h *host) KindExpand(ctx context.Context, kindKey, parentID string) (KindExpandResult, error) {
+func (h *host) KindExpand(ctx context.Context, kindKey, parentID string) (result KindExpandResult, err error) {
 	if !ValidExternalID(parentID) {
 		return KindExpandResult{}, &ValidationError{Fields: []FieldError{{Field: "parentId", Message: "parentId must be a valid external id"}}}
 	}
+	// The adapter holds a runtime instance while calling the host. Bound
+	// both visibility reads and the first-page wait, leaving time for the
+	// adapter to receive Pending and complete its own response.
+	budget := adapterExpandBudget
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)/2)
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	defer func() {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			result, err = KindExpandResult{Pending: true}, nil
+		}
+	}()
 	viewerID, err := h.adapterViewer(ctx, kindKey, "kinds.expand")
 	if err != nil {
 		return KindExpandResult{}, err

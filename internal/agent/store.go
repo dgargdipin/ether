@@ -8,9 +8,11 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -43,6 +45,19 @@ CREATE TABLE agent_audit (
   error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
 CREATE INDEX agent_audit_created ON agent_audit(created_at);
 `)
+	// Older writers could allocate the same sequence. Keep their relative
+	// sequence order and break ties deterministically before enforcing it.
+	store.Register("agent", 2, `
+WITH ordered AS (
+  SELECT id, ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY seq, created_at, id) AS new_seq
+  FROM agent_messages
+)
+UPDATE agent_messages SET seq=ordered.new_seq FROM ordered
+WHERE agent_messages.id=ordered.id AND agent_messages.seq<>ordered.new_seq;
+DROP INDEX agent_messages_thread;
+CREATE UNIQUE INDEX agent_messages_thread ON agent_messages(thread_id, seq);
+`)
+	store.Register("agent", 3, `ALTER TABLE agent_approvals ADD COLUMN outcome TEXT NOT NULL DEFAULT '{}';`)
 }
 
 func newID(prefix string) string {
@@ -74,8 +89,9 @@ type Approval struct {
 	Details                           json.RawMessage
 	Status, DecisionNote              string
 	FailureReason                     string
-	// Result is returned to the editor after approval; it is not persisted.
+	// Result is returned to the editor, and persisted for reversible changes.
 	Result map[string]any
+	Undo   json.RawMessage
 }
 
 // SecretReq is one durable credential request (never the value).
@@ -139,10 +155,10 @@ func (s *Store) DeleteThread(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 	for _, q := range []string{
+		`DELETE FROM agent_threads WHERE id=?`,
 		`DELETE FROM agent_messages WHERE thread_id=?`,
 		`DELETE FROM agent_approvals WHERE thread_id=?`,
 		`DELETE FROM agent_secret_requests WHERE thread_id=?`,
-		`DELETE FROM agent_threads WHERE id=?`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, id); err != nil {
 			return err
@@ -151,33 +167,75 @@ func (s *Store) DeleteThread(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 
-func (s *Store) touchThread(ctx context.Context, id string) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE agent_threads SET updated_at=? WHERE id=?`, nowMs(), id)
-}
-
 // AppendMessage appends a message and returns it with its sequence.
 func (s *Store) AppendMessage(ctx context.Context, threadID, role string, parts json.RawMessage) (Message, error) {
 	m := Message{ID: newID("msg_"), Role: role, Parts: parts}
-	var seq sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(seq) FROM agent_messages WHERE thread_id=?`, threadID).Scan(&seq); err != nil {
-		return m, err
-	}
-	m.seq = seq.Int64 + 1
-	ms := nowMs()
-	m.CreatedAt = time.UnixMilli(ms).UTC().Format(time.RFC3339)
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO agent_messages(id,thread_id,seq,role,parts,created_at) VALUES(?,?,?,?,?,?)`,
-		m.ID, threadID, m.seq, role, string(parts), ms); err != nil {
-		return m, err
-	}
-	s.touchThread(ctx, threadID)
-	return m, nil
+	err := retryTranscriptWrite(ctx, func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		// Take the thread's write lock (SQLite's writer lock) before
+		// allocating the next number. Keep the timestamp in the same commit.
+		ms := nowMs()
+		if err := expectMessageWrite(tx.ExecContext(ctx,
+			`UPDATE agent_threads SET updated_at=CASE WHEN updated_at<? THEN ? ELSE updated_at END WHERE id=?`,
+			ms, ms, threadID)); err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `INSERT INTO agent_messages(id,thread_id,seq,role,parts,created_at)
+			SELECT ?,?,COALESCE(MAX(seq),0)+1,?,?,? FROM agent_messages WHERE thread_id=? RETURNING seq`,
+			m.ID, threadID, role, string(parts), ms, threadID).Scan(&m.seq)
+		if err != nil {
+			return err
+		}
+		m.CreatedAt = time.UnixMilli(ms).UTC().Format(time.RFC3339)
+		return tx.Commit()
+	})
+	return m, err
 }
 
 // UpdateParts replaces a message's parts (streaming assistant message).
 func (s *Store) UpdateParts(ctx context.Context, messageID string, parts json.RawMessage) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE agent_messages SET parts=? WHERE id=?`, string(parts), messageID)
+	return retryTranscriptWrite(ctx, func() error {
+		return expectMessageWrite(s.db.ExecContext(ctx, `UPDATE agent_messages SET parts=? WHERE id=?`, string(parts), messageID))
+	})
+}
+
+func expectMessageWrite(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
 	return err
 }
+
+func retryTranscriptWrite(ctx context.Context, write func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := write()
+		var state interface{ SQLState() string }
+		retry := store.IsWriteContention(err) ||
+			(errors.As(err, &state) && (state.SQLState() == "40001" || state.SQLState() == "40P01"))
+		if !retry || attempt == 2 || ctx.Err() != nil {
+			return err
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// ErrStaleHistoryCursor means the requested page boundary no longer exists.
+var ErrStaleHistoryCursor = errors.New("message history changed")
 
 // Messages returns up to limit messages of a thread, oldest first. When
 // before names a message id, only messages before it are considered (the
@@ -188,13 +246,12 @@ func (s *Store) Messages(ctx context.Context, threadID, before string, limit int
 	}
 	beforeSeq := int64(1) << 62
 	if before != "" {
-		var seq sql.NullInt64
-		err := s.db.QueryRowContext(ctx, `SELECT seq FROM agent_messages WHERE thread_id=? AND id=?`, threadID, before).Scan(&seq)
-		if err != nil && err != sql.ErrNoRows {
-			return nil, false, err
+		err := s.db.QueryRowContext(ctx, `SELECT seq FROM agent_messages WHERE thread_id=? AND id=?`, threadID, before).Scan(&beforeSeq)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, ErrStaleHistoryCursor
 		}
-		if seq.Valid {
-			beforeSeq = seq.Int64
+		if err != nil {
+			return nil, false, err
 		}
 	}
 	rows, err := s.db.QueryContext(ctx,
@@ -230,7 +287,13 @@ func (s *Store) Messages(ctx context.Context, threadID, before string, limit int
 	return out, hasOlder, nil
 }
 
-// AllMessages returns every message of a thread (loop history; capped by caller).
+func (s *Store) messageParts(ctx context.Context, threadID, id string) (json.RawMessage, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT parts FROM agent_messages WHERE thread_id=? AND id=?`, threadID, id).Scan(&raw)
+	return json.RawMessage(raw), err
+}
+
+// AllMessages returns the latest 200 messages of a thread, oldest first.
 func (s *Store) AllMessages(ctx context.Context, threadID string) ([]Message, error) {
 	msgs, _, err := s.Messages(ctx, threadID, "", 200)
 	return msgs, err
@@ -279,8 +342,16 @@ func (s *Store) ClaimApproval(ctx context.Context, id string) (bool, error) {
 }
 
 func (s *Store) UpdateApproval(ctx context.Context, a Approval) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE agent_approvals SET status=?,decision_note=?,failure_reason=?,decided_at=? WHERE id=?`,
-		a.Status, a.DecisionNote, a.FailureReason, nowMs(), a.ID)
+	outcome := "{}"
+	if len(a.Undo) > 0 || a.ToolName == "curation_undo" && a.Result != nil {
+		raw, err := json.Marshal(tools.ApprovalOutcome{Result: a.Result, Undo: a.Undo})
+		if err != nil {
+			return err
+		}
+		outcome = string(raw)
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE agent_approvals SET status=?,decision_note=?,failure_reason=?,decided_at=?,outcome=? WHERE id=?`,
+		a.Status, a.DecisionNote, a.FailureReason, nowMs(), outcome, a.ID)
 	return err
 }
 
@@ -294,6 +365,10 @@ func (s *Store) claimSecret(ctx context.Context, id string) (bool, error) {
 }
 
 func (s *Store) CreateSecret(ctx context.Context, r SecretReq) (SecretReq, error) {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM agent_secret_requests WHERE created_at<?`,
+		time.Now().Add(-secretRetention).UnixMilli()); err != nil {
+		return r, err
+	}
 	r.ID = newID("sec_")
 	r.Status = "pending"
 	_, err := s.db.ExecContext(ctx, `INSERT INTO agent_secret_requests(id,thread_id,message_id,provider_label,credential_label,purpose,help_url,status,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
@@ -309,6 +384,11 @@ func (s *Store) GetSecret(ctx context.Context, id string) (SecretReq, bool, erro
 		return r, false, nil
 	}
 	return r, err == nil, err
+}
+
+func (s *Store) linkSecretMessage(ctx context.Context, id, messageID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE agent_secret_requests SET message_id=? WHERE id=?`, messageID, id)
+	return err
 }
 
 func (s *Store) UpdateSecretStatus(ctx context.Context, id, status string) error {

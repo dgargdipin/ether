@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // Rows built for a page: a page row whose source the engine's own rows
@@ -28,6 +29,8 @@ type pageRowBase struct {
 	keepOrder           bool
 	source              string
 	hub                 *core.Hub
+	scoped              *core.ScopedCollectionItems
+	genre               string
 }
 
 // Rows that can only be built from an upstream chart. Rows with independent
@@ -59,7 +62,7 @@ func (e *Engine) metadataRowAvailable(kind string, typ core.MediaType) bool {
 
 // pageRows builds the page's derived rows for this viewer. owner holds the
 // placed collections and lists, m the viewer's model rows.
-func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner []*candRow, user *core.User, section core.MediaType) []*candRow {
+func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner []*candRow, user *core.User, section core.MediaType, scopedLibrary ...core.LibraryID) []*candRow {
 	if pl == nil || len(pl.derived) == 0 {
 		return nil
 	}
@@ -77,8 +80,25 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 			out = append(out, e.homeShelfRows(ctx, pl, r, user, plugin)...)
 			continue
 		}
-		base := e.pageRowBase(ctx, row, m, owner)
-		if base == nil || len(base.items) == 0 && len(base.typed) == 0 {
+		if pl.key == core.PageHome && row.Source.Kind == KindRecentlyAdded {
+			var library core.LibraryID
+			if len(scopedLibrary) > 0 {
+				library = scopedLibrary[0]
+			}
+			out = append(out, e.homeRecentlyAdded(ctx, pl, r, user, library, plugin)...)
+			continue
+		}
+		fill := row
+		if row.Source.Kind == core.RowSourceSeasonal {
+			if r.seasonalCollection == "" {
+				continue
+			}
+			resolved := *row
+			resolved.Source = core.RowSource{Kind: SourceCollection, Params: map[string]string{"collection": r.seasonalCollection}}
+			fill = &resolved
+		}
+		base := e.pageRowBase(ctx, fill, m, owner)
+		if base == nil {
 			continue
 		}
 		if pl.key != core.PageHome || len(row.Scope.Libraries) == 0 && !row.Scope.PerLibrary {
@@ -92,6 +112,9 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 			for i, lib := range libs {
 				if i >= core.MaxRowsPerLibraryRow {
 					break
+				}
+				if len(scopedLibrary) > 0 && scopedLibrary[0] != 0 && scopedLibrary[0] != lib.ID {
+					continue
 				}
 				items := e.libraryItems(ctx, base, lib, row.Source.Kind, plugin)
 				if len(items) == 0 {
@@ -111,11 +134,87 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 				}
 			}
 		}
+		if base.source == core.RowSourceOwner && base.keepOrder {
+			ordered := make([]candItem, 0, len(items))
+			if base.scoped != nil {
+				for _, title := range base.scoped.Titles {
+					if seen[title.Key] {
+						delete(seen, title.Key)
+						ordered = append(ordered, candItem{t: title})
+					}
+				}
+			}
+			for _, pool := range [][]candItem{base.items, items} {
+				for _, item := range pool {
+					if seen[item.t.Key] {
+						delete(seen, item.t.Key)
+						ordered = append(ordered, item)
+					}
+				}
+			}
+			items = ordered
+		}
 		if len(items) > 0 {
 			out = append(out, pageCandRow(r, base, items, "", row.ID, e.sourceTitle(row.Source.Kind)))
 		}
 	}
 	return out
+}
+
+// homeRecentlyAdded uses each eligible library's own newest titles.
+func (e *Engine) homeRecentlyAdded(ctx context.Context, pl *pagePlan, r *rule, user *core.User, library core.LibraryID, plugin func(context.Context, core.LibraryID) []core.HomeRow) []*candRow {
+	base := &pageRowBase{kind: KindRecentlyAdded, keepOrder: true}
+	title := e.sourceTitle(base.kind)
+	ctx = core.WithLocalResponse(core.WithCatalogViewer(ctx, user))
+	libs := pl.scopeLibraries(r.row, user, e.sourceNeeds(base.kind))
+	if r.row.Scope.PerLibrary {
+		libs = libs[:min(len(libs), core.MaxRowsPerLibraryRow)]
+	}
+	var rows []*candRow
+	var merged []candItem
+	seen := map[core.RatingKey]bool{}
+	for _, lib := range libs {
+		if library != 0 && library != lib.ID {
+			continue
+		}
+		var items []candItem
+		if lib.Plugin != "" {
+			items = e.libraryItems(ctx, base, lib, base.kind, plugin)
+		} else {
+			q := core.BrowseQuery{Filter: core.Filter{Type: lib.MediaType, KnownAddedDate: true, LocalOnly: true}, Sort: core.SortAdded, Desc: true, Limit: pageRowListLen, NoTotal: true}
+			var page core.Page
+			var err error
+			if e.opts.BrowsePageLibrary != nil {
+				page, err = e.opts.BrowsePageLibrary(ctx, lib.ID, q)
+			} else {
+				page, err = e.catalog.Browse(ctx, q)
+			}
+			if err == nil {
+				for _, item := range page.Items {
+					items = append(items, candItem{t: item})
+				}
+			}
+		}
+		if len(items) == 0 {
+			continue
+		}
+		if r.row.Scope.PerLibrary {
+			id := r.RowID + "@" + strconv.FormatInt(int64(lib.ID), 10)
+			rows = append(rows, pageCandRow(r, base, items, lib.Name, id, title))
+			continue
+		}
+		for _, item := range items {
+			if !seen[item.t.Key] {
+				seen[item.t.Key] = true
+				merged = append(merged, item)
+			}
+		}
+	}
+	if len(merged) > 0 {
+		slices.SortStableFunc(merged, func(a, b candItem) int { return b.t.AddedAt.Compare(a.t.AddedAt) })
+		rows = append(rows, pageCandRow(r, base, merged, "", r.RowID, title))
+	}
+	return rows
 }
 
 // pageCandRow makes the candidate row for a page row (or one library of it).
@@ -128,7 +227,7 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 	}
 	title := sourceTitle
 	if r.Name != "" {
-		title = fillLibraryName(r.Name, library)
+		title = core.FillRowLibraryName(r.Name, library)
 	} else if library != "" {
 		title = sourceTitle + " " + library
 	}
@@ -139,9 +238,31 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 	info := infoFor(base.kind)
 	c := &candRow{kind: base.kind, id: id, title: title, reason: base.reason, context: info.context, source: base.source,
 		items: items, minItems: 1, scale: 1, keepOrder: base.keepOrder}
+	if r.Name == "" && base.source != core.RowSourceOwner && base.kind != SourceShelf {
+		label := sourceTitle
+		if base.kind == KindTrending && r.row != nil {
+			label = "Trending This Week"
+			if r.row.Source.Param("window", "week") == "day" {
+				label = "Trending Today"
+			}
+		}
+		c.titleMessage = rowtext.Label(label)
+		if library != "" {
+			c.titleMessage = rowtext.Template("{row} {library}", "row", label, "library", library)
+		} else if base.kind == KindTopRated && r.row != nil {
+			if genre := r.row.Source.Param("genre", ""); genre != "" {
+				c.titleMessage = rowtext.Template("Top Rated {genre}", "genre", genre)
+			}
+		}
+	}
+	if r.Name == "" && r.Source == core.RowSourceSeasonal && strings.HasPrefix(r.seasonalCollection, seasonalTemplateRef) {
+		c.titleMessage = rowtext.Label(title)
+	}
 	if base.hub != nil {
-		c.collKey = base.hub.Key
-		if r.Status == "always" && strings.HasPrefix(base.kind, KindCollectionPrefix) {
+		if r.row == nil || !r.row.Scope.PerLibrary && len(r.row.Scope.Libraries) == 0 {
+			c.collKey = base.hub.Key
+		}
+		if r.Status == "always" && r.Source != core.RowSourceSeasonal && strings.HasPrefix(base.kind, KindCollectionPrefix) {
 			c.minItems = collectionMinItems
 		}
 	}
@@ -149,16 +270,6 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 		c.source = core.RowSourceEngine
 	}
 	return c
-}
-
-// fillLibraryName fills an owner's row name for one library: "{library}"
-// becomes the library's name. A row over several libraries (or none) drops
-// the placeholder and the space before it, as the designer shows it.
-func fillLibraryName(name, library string) string {
-	if library == "" {
-		name = strings.ReplaceAll(name, " {library}", "")
-	}
-	return strings.TrimSpace(strings.ReplaceAll(name, "{library}", library))
 }
 
 // scopeLibraries are the libraries a Home row draws from: the row's own
@@ -205,6 +316,21 @@ func (e *Engine) libraryItems(ctx context.Context, base *pageRowBase, lib core.P
 		}
 		return nil
 	}
+	if base.scoped != nil {
+		if keys, ok := base.scoped.Libraries[lib.ID]; ok {
+			members := make(map[core.RatingKey]bool, len(keys))
+			for _, key := range keys {
+				members[key] = true
+			}
+			items := make([]candItem, 0, len(keys))
+			for _, title := range base.scoped.Titles {
+				if members[title.Key] && (base.genre == "" || genreMatches(&title, base.genre)) {
+					items = append(items, candItem{t: title})
+				}
+			}
+			return items
+		}
+	}
 	var pool []candItem
 	if lib.MediaType != "" {
 		if typed := base.typed[lib.MediaType]; len(typed) > 0 {
@@ -219,25 +345,20 @@ func (e *Engine) libraryItems(ctx context.Context, base *pageRowBase, lib core.P
 	} else {
 		pool = base.items
 	}
-	if len(pool) == 0 || e.opts.LibraryMembers == nil {
-		return pool
+	keys := make([]core.RatingKey, 0, len(pool))
+	byKey := make(map[core.RatingKey]candItem, len(pool))
+	for _, item := range pool {
+		keys = append(keys, item.t.Key)
+		byKey[item.t.Key] = item
 	}
-	keys := make([]core.RatingKey, len(pool))
-	for i, it := range pool {
-		keys[i] = it.t.Key
-	}
-	members, _, scoped, err := e.opts.LibraryMembers(ctx, lib.ID, keys)
+	scope := e.rowLibraryScope(lib, 0, func(key core.RatingKey) core.MediaType { return baseType(byKey[key].t.Type) })
+	selected, err := core.WalkRowKeys(ctx, keys, []core.RowKeyScope{scope})
 	if err != nil {
 		return nil
 	}
-	if !scoped {
-		return pool
-	}
-	out := make([]candItem, 0, len(pool))
-	for _, it := range pool {
-		if members[it.t.Key] {
-			out = append(out, it)
-		}
+	out := make([]candItem, 0, len(selected.Keys))
+	for _, key := range selected.Keys {
+		out = append(out, byKey[key])
 	}
 	return out
 }
@@ -250,17 +371,31 @@ func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, o
 		if m == nil {
 			return nil
 		}
+		var base *pageRowBase
+		var seen map[core.RatingKey]bool
 		for _, c := range m.rows {
-			if c.kind == kind {
+			if c.kind == kind && (row.PickedHub == "" || hubStem(row.PickedHub) == c.id) {
 				items, typed := c.items, c.typed
 				if c.relaxed != nil {
 					// A row the owner placed: the language gate only re-ranks it.
 					items, typed = c.relaxed, c.relaxedTyped
 				}
-				return &pageRowBase{kind: kind, title: c.title, reason: c.reason, items: items, typed: typed, keepOrder: c.keepOrder, source: c.source}
+				if !row.Scope.PerLibrary || !infoFor(kind).dynamic || row.PickedHub != "" {
+					return &pageRowBase{kind: kind, title: c.title, reason: c.reason, items: items, typed: typed, keepOrder: c.keepOrder, source: c.source}
+				}
+				if base == nil {
+					base = &pageRowBase{kind: kind, reason: c.reason, keepOrder: c.keepOrder, source: c.source}
+					seen = make(map[core.RatingKey]bool)
+				}
+				for _, item := range items {
+					if !seen[item.t.Key] {
+						seen[item.t.Key] = true
+						base.items = append(base.items, item)
+					}
+				}
 			}
 		}
-		return nil
+		return base
 	}
 	fromList := func(kind, list, reason string, types ...core.MediaType) *pageRowBase {
 		b := &pageRowBase{kind: kind, reason: reason, typed: map[core.MediaType][]candItem{}, keepOrder: true}
@@ -303,6 +438,8 @@ func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, o
 		} else if base = fromModel(KindAiringToday); base == nil {
 			base = fromList(KindAiringToday, "airing_today", "New episode today", core.TypeShow)
 		}
+	case KindLibraryPlaylists:
+		base = &pageRowBase{kind: src.Kind, keepOrder: true}
 	case KindCountry:
 		base = e.originRow(ctx, src)
 	case KindWorld:
@@ -317,7 +454,7 @@ func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, o
 		want := KindCollectionPrefix + src.Param("collection", "")
 		for _, c := range owner {
 			if c.kind == want {
-				base = &pageRowBase{kind: c.kind, title: c.title, reason: c.reason, items: c.items, typed: splitTyped(c.items, 200), keepOrder: true, source: core.RowSourceOwner, hub: c.hub}
+				base = &pageRowBase{kind: c.kind, title: c.title, reason: c.reason, items: c.items, typed: splitTyped(c.items, 200), keepOrder: true, source: core.RowSourceOwner, hub: c.hub, scoped: c.scoped}
 			}
 		}
 	default:
@@ -325,7 +462,7 @@ func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, o
 			want := core.PluginListRowID(src.Kind, src.Params)
 			for _, c := range owner {
 				if c.kind == want {
-					base = &pageRowBase{kind: c.kind, title: c.title, reason: c.reason, items: c.items, typed: splitTyped(c.items, 200), keepOrder: true, source: core.RowSourceOwner}
+					base = &pageRowBase{kind: c.kind, title: c.title, reason: c.reason, items: c.items, typed: splitTyped(c.items, 200), keepOrder: true, source: core.RowSourceOwner, scoped: c.scoped}
 				}
 			}
 		} else {
@@ -344,7 +481,7 @@ func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, o
 		}
 		return out
 	}
-	filtered := &pageRowBase{kind: base.kind, title: base.title, reason: base.reason, items: keep(base.items), typed: map[core.MediaType][]candItem{}, keepOrder: base.keepOrder, source: base.source, hub: base.hub}
+	filtered := &pageRowBase{kind: base.kind, title: base.title, reason: base.reason, items: keep(base.items), typed: map[core.MediaType][]candItem{}, keepOrder: base.keepOrder, source: base.source, hub: base.hub, scoped: base.scoped, genre: genre}
 	for t, items := range base.typed {
 		filtered.typed[t] = keep(items)
 	}
@@ -415,7 +552,11 @@ func (e *Engine) homeShelfRows(ctx context.Context, pl *pagePlan, r *rule, user 
 	var merged []candItem
 	seen := map[core.RatingKey]bool{}
 	var title string
-	for _, lib := range pl.scopeLibraries(r.row, user, []string{core.CapShelves}) {
+	libs := pl.scopeLibraries(r.row, user, []string{core.CapShelves})
+	if r.row.Scope.PerLibrary {
+		libs = libs[:min(len(libs), core.MaxRowsPerLibraryRow)]
+	}
+	for _, lib := range libs {
 		for _, cand := range plugin(ctx, lib.ID) {
 			if src, param := sourceOf(cand.HubID, cand.Kind); src != SourceShelf || param != key {
 				continue
@@ -442,6 +583,56 @@ func (e *Engine) homeShelfRows(ctx context.Context, pl *pagePlan, r *rule, user 
 	}
 	if len(merged) > 0 {
 		out = append(out, pageCandRow(r, &pageRowBase{kind: SourceShelf, keepOrder: true, source: core.RowSourceOwner}, merged, "", r.RowID, title))
+	}
+	return out
+}
+
+// HomeTitleScope describes one output of a Home row supplied by an external
+// producer. A zero Library combines titles from the selected libraries.
+type HomeTitleScope struct {
+	Library core.LibraryID
+	Name    string
+	Filter  func([]core.Title) []core.Title
+}
+
+// HomeTitleScopes applies the same library choices and membership as model rows.
+func (e *Engine) HomeTitleScopes(ctx context.Context, viewer *core.User, row core.Row) []HomeTitleScope {
+	if !row.Scope.PerLibrary && len(row.Scope.Libraries) == 0 {
+		return []HomeTitleScope{{}}
+	}
+	ctx = core.WithCatalogViewer(ctx, viewer)
+	pl := e.planFor(ctx, userID(viewer), surfHome)
+	libs := pl.scopeLibraries(&row, viewer, e.sourceNeeds(row.Source.Kind))
+	if row.Scope.PerLibrary {
+		libs = libs[:min(len(libs), core.MaxRowsPerLibraryRow)]
+	}
+	filter := func(libs []core.PageLibrary) func([]core.Title) []core.Title {
+		return func(titles []core.Title) []core.Title {
+			base := pageRowBase{items: make([]candItem, 0, len(titles))}
+			for _, title := range titles {
+				base.items = append(base.items, candItem{t: title})
+			}
+			members := make(map[core.RatingKey]bool, len(titles))
+			for _, lib := range libs {
+				for _, item := range e.libraryItems(ctx, &base, lib, row.Source.Kind, e.pluginRowsMemo(viewer)) {
+					members[item.t.Key] = true
+				}
+			}
+			var out []core.Title
+			for _, title := range titles {
+				if members[title.Key] {
+					out = append(out, title)
+				}
+			}
+			return out
+		}
+	}
+	if !row.Scope.PerLibrary {
+		return []HomeTitleScope{{Filter: filter(libs)}}
+	}
+	out := make([]HomeTitleScope, 0, len(libs))
+	for _, lib := range libs {
+		out = append(out, HomeTitleScope{Library: lib.ID, Name: lib.Name, Filter: filter([]core.PageLibrary{lib})})
 	}
 	return out
 }

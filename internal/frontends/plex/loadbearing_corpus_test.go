@@ -49,6 +49,10 @@ var loadBearingSkips = func() []loadBearingSkip {
 		{"/MediaContainer/Hub/@type", "$/MediaContainer/Hub[]/type"},
 		{"/MediaContainer/Hub/@key", "$/MediaContainer/Hub[]/key"},
 	}
+	for _, ep := range []string{"/hubs", "/hubs/promoted", "/hubs/sections/{{section}}"} {
+		add(ep+"-hub-set-xml", ep, "/MediaContainer/Hub/#hubSet", "Ether supplies its own hub rows")
+		add(ep+"-hub-set-json", ep, "$/MediaContainer/Hub[]/#hubSet", "Ether supplies its own hub rows")
+	}
 	for _, ep := range []string{"/hubs", "/hubs/promoted"} {
 		reason := hubDashReason
 		for i, p := range hubPaths {
@@ -65,7 +69,6 @@ var loadBearingSkips = func() []loadBearingSkip {
 	sectionHubs := [][2]string{
 		{"/MediaContainer/Hub/@hubIdentifier", "$/MediaContainer/Hub[]/hubIdentifier"},
 		{"/MediaContainer/Hub/@context", "$/MediaContainer/Hub[]/context"},
-		{"/MediaContainer/Hub/@more", "$/MediaContainer/Hub[]/more"},
 		{"/MediaContainer/Hub/@key", "$/MediaContainer/Hub[]/key"},
 	}
 	for i, p := range sectionHubs {
@@ -101,6 +104,16 @@ func TestRecordedHubsSearchSectionsLoadBearing(t *testing.T) {
 					for _, title := range []core.Title{burbs, nineShow, nineS1, nineE1} {
 						f.catalog.titles[title.Key] = title
 					}
+					if probe.Path == "/hubs/sections/{{section}}" {
+						// The recording has another page in Recently Added.
+						// Give the fixture enough available movies to exercise that flag.
+						for id := int64(1); id <= 13; id++ {
+							title := burbs
+							title.IDs = core.IDs{TMDB: 900000 + id}
+							title.Key = core.MovieKey(title.IDs.TMDB)
+							f.catalog.titles[title.Key] = title
+						}
+					}
 					f.catalog.children[nineShow.Key] = []core.RatingKey{nineS1.Key}
 					f.catalog.children[nineS1.Key] = []core.RatingKey{nineE1.Key}
 					f.playback.info = burbsInfo
@@ -122,7 +135,7 @@ func TestRecordedHubsSearchSectionsLoadBearing(t *testing.T) {
 					ours := pmsconform.Response{Status: rec.Code, Headers: rec.Header(), Body: rec.Body.Bytes()}
 					checkCountConsistency(t, ours.Body)
 					for _, d := range conformplex.Compare(ref, ours).Differences {
-						if !d.Blocking || d.Kind != pmsconform.KindValue {
+						if !d.Blocking || (d.Kind != pmsconform.KindValue && !strings.Contains(d.Path, "/#hubFields/")) {
 							continue
 						}
 						if catalogCountField(d.Path) && !prefsExactSize(probe.Path, d.Path) {

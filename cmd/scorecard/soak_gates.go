@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/hoststat"
@@ -16,19 +18,22 @@ type SoakSample = hoststat.Telemetry
 
 // SoakOp is one offered client operation.
 type SoakOp struct {
+	Started         time.Time `json:"started,omitzero"`
 	At              time.Time `json:"at"`
 	Protocol        string    `json:"protocol"`
 	Kind            string    `json:"kind"`
 	Delivery        string    `json:"delivery,omitempty"`
+	Work            string    `json:"work,omitempty"` // Confirmed remux or video transcode.
 	Client          string    `json:"client"`
 	Success         bool      `json:"success"`
 	ExpectedFailure bool      `json:"expected_failure"`
-	Verified        bool      `json:"verified"`
+	Verified        bool      `json:"verified"` // Browse response or media payload checked.
 	Error           string    `json:"error,omitempty"`
 }
 
 // SoakFault records one injected fault.
 type SoakFault struct {
+	End      time.Time `json:"end,omitzero"`
 	Action   string    `json:"action"`
 	At       time.Time `json:"at"`
 	OK       bool      `json:"ok"`
@@ -37,17 +42,18 @@ type SoakFault struct {
 
 // SoakManifest is the evidence a soak run hands to the gates.
 type SoakManifest struct {
-	Profile     string       `json:"profile"`
-	Build       string       `json:"build"`
-	Started     time.Time    `json:"started"`
-	FaultEnd    time.Time    `json:"fault_end"`
-	FollowupEnd time.Time    `json:"followup_end"`
-	LoadStopped time.Time    `json:"load_stopped"`
-	Baseline    SoakSample   `json:"baseline"`
-	Samples     []SoakSample `json:"samples"`
-	Ops         []SoakOp     `json:"ops"`
-	Faults      []SoakFault  `json:"faults"`
-	GPU         string       `json:"gpu"`
+	FinalSampleError string       `json:"final_sample_error,omitempty"`
+	Profile          string       `json:"profile"`
+	Build            string       `json:"build"`
+	Started          time.Time    `json:"started"`
+	FaultEnd         time.Time    `json:"fault_end"`
+	FollowupEnd      time.Time    `json:"followup_end"`
+	LoadStopped      time.Time    `json:"load_stopped"`
+	Baseline         SoakSample   `json:"baseline"`
+	Samples          []SoakSample `json:"samples"`
+	Ops              []SoakOp     `json:"ops"`
+	Faults           []SoakFault  `json:"faults"`
+	GPU              string       `json:"gpu"`
 }
 
 // SoakGate is one executable pass, fail, inconclusive or not-run result.
@@ -113,16 +119,21 @@ func EvaluateSoak(m SoakManifest) SoakReport {
 			report.Failed++
 		}
 	}
+	windows := splitSoakSamples(m)
+	cleanup := soakCleanup(m.Baseline, m.LoadStopped, windows.cleanup)
 	gates := []SoakGate{
+		gateTimeline(m),
 		gateFaults(m),
 		gateMix(m),
 		gateFaultFree(m),
 		gateRecovery(m),
-		gateCleanup(m),
+		{Name: "cleanup", Status: cleanup.Status, Reason: cleanup.Reason},
 		gateTelemetry(m),
-		gateGoroutines(m),
-		gateLeak(m),
-		gateSustained(m),
+		gateGoroutines(m.Baseline, cleanup),
+		gateLeak(windows),
+		gateChildRSS(m.Samples),
+		gatePressure(m, windows.pressure),
+		gateSustained(m.Profile, windows.pressure),
 	}
 	requiredFail := false
 	requiredInconclusive := false
@@ -145,11 +156,58 @@ func EvaluateSoak(m SoakManifest) SoakReport {
 		report.Status = "inconclusive"
 	}
 	for _, gate := range report.Gates {
-		if gate.Name == "rss_sustained" && gate.Status == "pass" {
+		if report.Status == "pass" && gate.Name == "rss_sustained" && gate.Status == "pass" {
 			report.SustainedClaimed = true
 		}
 	}
 	return report
+}
+
+func (op SoakOp) start() time.Time {
+	if op.Started.IsZero() {
+		return op.At
+	}
+	return op.Started
+}
+
+func overlapsFault(op SoakOp, faults []SoakFault) bool {
+	for _, fault := range faults {
+		if fault.OK && fault.End.After(fault.At) && op.At.After(fault.At) && op.start().Before(fault.End) {
+			return true
+		}
+	}
+	return false
+}
+
+func gateTimeline(m SoakManifest) SoakGate {
+	gate := SoakGate{Name: "run_window", Status: "fail"}
+	if m.Started.IsZero() || !m.FaultEnd.After(m.Started) || !m.FollowupEnd.After(m.FaultEnd) || m.LoadStopped.Before(m.FollowupEnd) {
+		gate.Reason = "run boundaries are missing or out of order"
+		return gate
+	}
+	previous := m.Started
+	for _, fault := range m.Faults {
+		if fault.At.Before(previous) || !fault.At.Before(m.FaultEnd) ||
+			(!fault.End.IsZero() && (!fault.End.After(fault.At) || fault.End.After(m.FaultEnd))) {
+			gate.Reason = "fault was outside the fault window or had an invalid interval"
+			return gate
+		}
+		previous = fault.At
+		if !fault.End.IsZero() {
+			previous = fault.End
+		}
+	}
+	for _, op := range m.Ops {
+		if op.start().Before(m.Started) || op.At.Before(op.start()) || op.At.After(m.LoadStopped) {
+			gate.Reason = "operation was outside the load window"
+			return gate
+		}
+		if op.ExpectedFailure && (op.Success || !overlapsFault(op, m.Faults)) {
+			gate.Reason = "expected failure did not overlap a recorded fault"
+			return gate
+		}
+	}
+	return SoakGate{Name: gate.Name, Status: "pass"}
 }
 
 func gateFaults(m SoakManifest) SoakGate {
@@ -170,32 +228,53 @@ func gateFaults(m SoakManifest) SoakGate {
 	return SoakGate{Name: "faults_injected", Status: "pass"}
 }
 
+// coversRequest applies the same evidence requirements to live and saved runs.
+func (op SoakOp) coversRequest() bool {
+	if !op.Success || !op.Verified {
+		return false
+	}
+	switch op.Kind {
+	case "browse", "direct":
+		return op.Delivery == op.Kind
+	case "remux", "transcode":
+		return (op.Delivery == "hls" || op.Delivery == "http") && op.Work == op.Kind
+	}
+	return false
+}
+
 func gateMix(m SoakManifest) SoakGate {
-	ok := map[string]int{}
+	conforming := map[string]int{}
+	mismatched := map[string]int{}
 	protocols := map[string]int{}
-	remuxDelivery := ""
 	for _, op := range m.Ops {
 		if !op.Success {
 			continue
 		}
 		protocols[op.Protocol]++
-		ok[op.Kind]++
-		if op.Kind == "remux" {
-			remuxDelivery = op.Delivery
+		if op.coversRequest() {
+			conforming[op.Kind]++
+		} else {
+			mismatched[op.Kind]++
 		}
 	}
-	for _, kind := range []string{"browse", "direct", "remux", "transcode"} {
-		if ok[kind] < 1 {
-			return SoakGate{Name: "mix", Status: "fail", Reason: "no successful " + kind}
+	kinds := []string{"browse", "direct", "remux", "transcode"}
+	var mismatches []string
+	for _, kind := range kinds {
+		if conforming[kind] == 0 {
+			return SoakGate{Name: "mix", Status: "fail", Reason: fmt.Sprintf("no verified %s delivery (%d unmatched)", kind, mismatched[kind])}
 		}
-	}
-	if remuxDelivery != "hls" && remuxDelivery != "remux" {
-		return SoakGate{Name: "mix", Status: "fail", Reason: "remux request was served as " + remuxDelivery}
+		if mismatched[kind] > 0 {
+			mismatches = append(mismatches, fmt.Sprintf("%s: %d", kind, mismatched[kind]))
+		}
 	}
 	if protocols["plex"] <= protocols["jellyfin"]+protocols["emby"] {
 		return SoakGate{Name: "mix", Status: "fail", Reason: "plex was not the majority of successful operations"}
 	}
-	return SoakGate{Name: "mix", Status: "pass"}
+	gate := SoakGate{Name: "mix", Status: "pass"}
+	if len(mismatches) > 0 {
+		gate.Reason = "requests without matching evidence (" + strings.Join(mismatches, ", ") + ")"
+	}
+	return gate
 }
 
 func gateFaultFree(m SoakManifest) SoakGate {
@@ -229,29 +308,71 @@ func gateRecovery(m SoakManifest) SoakGate {
 	return SoakGate{Name: "recovery", Status: result.Status, Reason: result.Reason}
 }
 
-func gateCleanup(m SoakManifest) SoakGate {
-	if !m.Baseline.Valid || m.LoadStopped.IsZero() {
-		return SoakGate{Name: "cleanup", Status: "inconclusive", Reason: "cleanup baseline was not recorded"}
-	}
-	baseline := cleanupObservation{
-		At: m.Baseline.At, ActiveSessions: m.Baseline.Sessions, Children: m.Baseline.Children,
-		FDs: m.Baseline.FDs, SQLiteFDs: m.Baseline.SQLiteFDs, Encoders: m.Baseline.FFmpeg, RetryQueue: m.Baseline.RetryQueue, Valid: true,
-	}
-	var samples []cleanupObservation
-	for _, sample := range m.Samples {
-		if sample.At.Before(m.LoadStopped) {
-			continue
+type soakWindows struct {
+	preFault  SoakSample
+	pressure  []SoakSample
+	followup  []SoakSample
+	postFault []SoakSample
+	cleanup   []SoakSample
+}
+
+func splitSoakSamples(m SoakManifest) soakWindows {
+	start := m.Started.Add(15 * time.Minute)
+	firstFault := m.FaultEnd
+	for _, fault := range m.Faults {
+		if fault.At.Before(firstFault) {
+			firstFault = fault.At
 		}
-		samples = append(samples, cleanupObservation{
-			At: sample.At, ActiveSessions: sample.Sessions, Children: sample.Children,
-			FDs: sample.FDs, SQLiteFDs: sample.SQLiteFDs, Encoders: sample.FFmpeg, RetryQueue: sample.RetryQueue, Valid: sample.Valid,
-		})
 	}
-	result := evaluateCleanup(m.LoadStopped, baseline, samples)
-	return SoakGate{Name: "cleanup", Status: result.Status, Reason: result.Reason}
+	w := soakWindows{preFault: m.Baseline}
+	for _, sample := range m.Samples {
+		switch {
+		case sample.At.Before(m.FaultEnd):
+			if sample.At.Before(firstFault) && sample.At.After(w.preFault.At) {
+				w.preFault = sample
+			}
+			if !sample.At.Before(start) {
+				w.pressure = append(w.pressure, sample)
+			}
+		default:
+			w.postFault = append(w.postFault, sample)
+			if !sample.At.After(m.FollowupEnd) {
+				w.followup = append(w.followup, sample)
+			}
+			if !sample.At.Before(m.LoadStopped) {
+				w.cleanup = append(w.cleanup, sample)
+			}
+		}
+	}
+	return w
+}
+
+func cleanupSample(sample SoakSample) cleanupObservation {
+	// Older soak reports used retry_queue for active transcodes. Only an
+	// explicitly measured retry count can be compared to a baseline.
+	var retry *int
+	if sample.RetryQueueMeasured {
+		retry = &sample.RetryQueue
+	}
+	return cleanupObservation{
+		At: sample.At, ActiveSessions: sample.Sessions, Children: sample.Children,
+		FDs: sample.FDs, SQLiteFDs: sample.SQLiteFDs, Encoders: sample.FFmpeg,
+		Transcodes: sample.Transcodes, RetryQueue: retry, Goroutines: sample.Goroutines, Valid: sample.Valid,
+	}
+}
+
+func soakCleanup(baseline SoakSample, stop time.Time, samples []SoakSample) cleanupResult {
+	rows := make([]cleanupObservation, 0, len(samples))
+	for _, sample := range samples {
+		rows = append(rows, cleanupSample(sample))
+	}
+	return evaluateCleanup(stop, cleanupSample(baseline), rows)
 }
 
 func gateTelemetry(m SoakManifest) SoakGate {
+	if m.FinalSampleError != "" {
+		return SoakGate{Name: "telemetry", Status: "inconclusive", Reason: "final telemetry unavailable"}
+	}
 	switch m.GPU {
 	case "no_device", "dri_present", "nvidia_present", "sampled":
 	default:
@@ -263,7 +384,10 @@ func gateTelemetry(m SoakManifest) SoakGate {
 	var prev *SoakSample
 	for i := range m.Samples {
 		sample := &m.Samples[i]
-		if !sample.Valid || sample.Goroutines < 1 || sample.GPU == "" || sample.FDs < 0 {
+		if !sample.Valid || sample.At.IsZero() || sample.Goroutines < 1 || sample.GPU == "" || sample.FDs < 0 {
+			if sample.Error != "" {
+				return SoakGate{Name: "telemetry", Status: "inconclusive", Reason: sample.Error}
+			}
 			return SoakGate{Name: "telemetry", Status: "inconclusive", Reason: "telemetry sample incomplete"}
 		}
 		if sample.GPU != m.GPU {
@@ -282,118 +406,128 @@ func gateTelemetry(m SoakManifest) SoakGate {
 	return SoakGate{Name: "telemetry", Status: "pass"}
 }
 
-func gateGoroutines(m SoakManifest) SoakGate {
-	cleanup := gateCleanup(m)
+func gateGoroutines(baseline SoakSample, cleanup cleanupResult) SoakGate {
+	const name = "goroutine_cleanup"
 	if cleanup.Status != "pass" {
-		return SoakGate{Name: "goroutine_cleanup", Status: "inconclusive", Reason: "cleanup did not pass"}
+		return SoakGate{Name: name, Status: "inconclusive", Reason: "cleanup did not pass"}
 	}
-	if m.Baseline.Goroutines < 1 {
-		return SoakGate{Name: "goroutine_cleanup", Status: "inconclusive", Reason: "baseline goroutines missing"}
+	if baseline.Goroutines < 1 || cleanup.last.Goroutines < 1 {
+		return SoakGate{Name: name, Status: "inconclusive", Reason: "goroutine counts missing"}
 	}
-	var last *SoakSample
-	for i := range m.Samples {
-		sample := &m.Samples[i]
-		if !sample.At.Before(m.LoadStopped) && sample.Valid && sample.Sessions == m.Baseline.Sessions && sample.FFmpeg == m.Baseline.FFmpeg && sample.RetryQueue <= m.Baseline.RetryQueue {
-			last = sample
-		}
+	if cleanup.last.Goroutines > baseline.Goroutines+50 {
+		return SoakGate{Name: name, Status: "fail", Reason: "goroutines did not return to the baseline"}
 	}
-	if last == nil {
-		return SoakGate{Name: "goroutine_cleanup", Status: "inconclusive", Reason: "no stable cleanup sample"}
-	}
-	if last.Goroutines > m.Baseline.Goroutines+50 {
-		return SoakGate{Name: "goroutine_cleanup", Status: "fail", Reason: "goroutines did not return to the baseline"}
-	}
-	return SoakGate{Name: "goroutine_cleanup", Status: "pass"}
+	return SoakGate{Name: name, Status: "pass"}
 }
 
-func gateLeak(m SoakManifest) SoakGate {
-	if m.Profile == "sustained" {
-		return SoakGate{Name: "rss_leak", Status: "not_applicable", Reason: "covered by the two-hour gate"}
-	}
-	if m.FaultEnd.IsZero() || m.FollowupEnd.IsZero() {
-		return SoakGate{Name: "rss_leak", Status: "inconclusive", Reason: "follow-up window missing"}
-	}
-	var window []SoakSample
-	for _, sample := range m.Samples {
-		if !sample.At.Before(m.FaultEnd) && !sample.At.After(m.FollowupEnd) && sample.Valid {
-			window = append(window, sample)
-		}
-	}
+func usableRSS(sample SoakSample) bool {
+	return sample.Valid && sample.SelfRSS > 0 && sample.RSSBytes >= sample.SelfRSS
+}
+
+func gateLeak(w soakWindows) SoakGate {
+	const name = "rss_leak"
+	window := w.followup
 	if len(window) < 3 || window[len(window)-1].At.Sub(window[0].At) < 4*time.Minute {
-		return SoakGate{Name: "rss_leak", Status: "inconclusive", Reason: "follow-up RSS window is shorter than 4 minutes"}
+		return SoakGate{Name: name, Status: "inconclusive", Reason: "follow-up RSS window is shorter than 4 minutes"}
 	}
-	for i := 1; i < len(window); i++ {
-		if window[i].At.Sub(window[i-1].At) > 30*time.Second {
-			return SoakGate{Name: "rss_leak", Status: "inconclusive", Reason: "follow-up RSS sample gap"}
+	if !usableRSS(w.preFault) {
+		return SoakGate{Name: name, Status: "inconclusive", Reason: "pre-fault RSS unavailable"}
+	}
+	base := float64(w.preFault.SelfRSS)
+	limit := math.Max(32*1024*1024, 0.05*base)
+	for _, sample := range w.postFault {
+		if !usableRSS(sample) {
+			return SoakGate{Name: name, Status: "inconclusive", Reason: "post-fault RSS unavailable"}
+		}
+		if float64(sample.SelfRSS)-base > limit {
+			return SoakGate{Name: name, Status: "fail", Reason: "post-fault RSS exceeded the pre-fault baseline bound"}
 		}
 	}
-	drift, slope, ok := rssSlope(window)
+	rows, ok := selfRSSRows(window)
 	if !ok {
-		return SoakGate{Name: "rss_leak", Status: "inconclusive", Reason: "RSS slope is undefined"}
+		return SoakGate{Name: name, Status: "inconclusive", Reason: "follow-up RSS unavailable"}
 	}
-	limit := math.Max(32*1024*1024, 0.05*float64(window[0].SelfRSS))
-	if drift > limit || slope > 1024*1024 {
-		return SoakGate{Name: "rss_leak", Status: "fail", Reason: "follow-up RSS growth exceeds the declared bound"}
+	drift, slope, ok := rssTrend(rows)
+	if !ok {
+		return SoakGate{Name: name, Status: "inconclusive", Reason: "follow-up RSS trend unavailable"}
 	}
-	if child := encoderChildRSS(window); child > encoderRSSCap {
-		return SoakGate{Name: "rss_leak", Status: "fail", Reason: "encoder RSS exceeded the 256 MiB cap for 2 transcode slots"}
+	if float64(drift) > math.Max(32*1024*1024, 0.05*float64(window[0].SelfRSS)) || slope > 1024*1024 {
+		return SoakGate{Name: name, Status: "fail", Reason: "follow-up RSS growth exceeds the declared bound"}
 	}
-	return SoakGate{Name: "rss_leak", Status: "pass"}
+	return SoakGate{Name: name, Status: "pass"}
 }
 
-// encoderRSSCap is the plateau of ffmpeg plus its guardian, measured on the
-// lab file: about 105 MiB for one live transcode and about 210 MiB for the
-// two slots the manager allows. Tree RSS swings with those processes and is
-// not the leak signal. 128 MiB per slot is that plateau plus headroom; a
-// third encoder does not fit.
+// 128 MiB per slot includes the encoder, its guardian and headroom.
 const encoderRSSCap = 2 * 128 * 1024 * 1024
 
-func encoderChildRSS(window []SoakSample) uint64 {
-	var child uint64
-	for _, sample := range window {
-		if sample.RSSBytes > sample.SelfRSS && sample.RSSBytes-sample.SelfRSS > child {
-			child = sample.RSSBytes - sample.SelfRSS
+func gateChildRSS(samples []SoakSample) SoakGate {
+	const name = "rss_children"
+	complete := len(samples) > 0
+	for _, sample := range samples {
+		if !usableRSS(sample) {
+			complete = false
+			continue
+		}
+		if sample.RSSBytes-sample.SelfRSS > encoderRSSCap {
+			return SoakGate{Name: name, Status: "fail", Reason: "encoder RSS exceeded the 256 MiB cap for 2 transcode slots"}
 		}
 	}
-	return child
+	if !complete {
+		return SoakGate{Name: name, Status: "inconclusive", Reason: "child RSS unavailable"}
+	}
+	return SoakGate{Name: name, Status: "pass"}
 }
 
-func gateSustained(m SoakManifest) SoakGate {
+func gatePressure(m SoakManifest, window []SoakSample) SoakGate {
+	const name = "sustained_pressure"
 	if m.Profile != "sustained" {
-		return SoakGate{Name: "rss_sustained", Status: "not_run", Reason: "shakedown does not claim the two-hour gate"}
+		return SoakGate{Name: name, Status: "not_run"}
 	}
-	start := m.Started.Add(15 * time.Minute)
-	var rows []resourceSample
-	for _, sample := range m.Samples {
-		if sample.At.Before(start) || !sample.At.Before(m.FaultEnd) || !sample.Valid {
+	if len(window) < 2 {
+		return SoakGate{Name: name, Status: "inconclusive", Reason: "pressure measurement window missing"}
+	}
+	start, end := window[0].At, window[len(window)-1].At
+	ops := append([]SoakOp(nil), m.Ops...)
+	sort.Slice(ops, func(i, j int) bool { return ops[i].start().Before(ops[j].start()) })
+	covered := start
+	for _, op := range ops {
+		if op.At.Before(start) {
 			continue
+		}
+		if op.start().After(end) || op.start().Sub(covered) > 30*time.Second {
+			break
+		}
+		if op.At.After(covered) {
+			covered = op.At
+		}
+	}
+	if end.Sub(covered) > 30*time.Second {
+		return SoakGate{Name: name, Status: "fail", Reason: "offered work was missing during sustained measurement"}
+	}
+	return SoakGate{Name: name, Status: "pass"}
+}
+
+func selfRSSRows(window []SoakSample) ([]resourceSample, bool) {
+	rows := make([]resourceSample, 0, len(window))
+	for i, sample := range window {
+		if !usableRSS(sample) || sample.At.IsZero() ||
+			(i > 0 && (!sample.At.After(window[i-1].At) || sample.At.Sub(window[i-1].At) > 30*time.Second)) {
+			return nil, false
 		}
 		rows = append(rows, resourceSample{Time: sample.At, RSSSum: sample.SelfRSS, ProcessCount: 1})
 	}
-	result := evaluateGrowth(rows)
-	return SoakGate{Name: "rss_sustained", Status: result.Status, Reason: result.Reason}
+	return rows, true
 }
 
-func rssSlope(window []SoakSample) (drift, slope float64, ok bool) {
-	base := window[0].SelfRSS
-	last := window[len(window)-1].SelfRSS
-	if base > math.MaxInt64 || last > math.MaxInt64 {
-		return 0, 0, false
+func gateSustained(profile string, window []SoakSample) SoakGate {
+	const name = "rss_sustained"
+	if profile != "sustained" {
+		return SoakGate{Name: name, Status: "not_run", Reason: "shakedown does not claim the two-hour gate"}
 	}
-	drift = float64(int64(last) - int64(base))
-	var sx, sy, sxx, sxy float64
-	for _, sample := range window {
-		x := sample.At.Sub(window[0].At).Minutes()
-		y := float64(sample.SelfRSS)
-		sx += x
-		sy += y
-		sxx += x * x
-		sxy += x * y
+	rows, ok := selfRSSRows(window)
+	if !ok {
+		return SoakGate{Name: name, Status: "inconclusive", Reason: "sustained RSS samples unavailable"}
 	}
-	n := float64(len(window))
-	den := n*sxx - sx*sx
-	if den <= 0 {
-		return drift, 0, false
-	}
-	return drift, (n*sxy - sx*sy) / den, true
+	result := evaluateGrowth(rows)
+	return SoakGate{Name: name, Status: result.Status, Reason: result.Reason}
 }

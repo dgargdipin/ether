@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -31,6 +32,7 @@ type Discovery struct {
 	// viewer (safety.Service.TitleFacts). A light read loads only those;
 	// without it, every visibility fact.
 	AllowedFacts func(*core.User) core.TitleFacts
+	HomeLayout   *Engine
 }
 
 func NewDiscovery(db *sql.DB, cat core.Catalog, st core.State, allowed func(*core.User, *core.Title) bool) *Discovery {
@@ -164,7 +166,7 @@ func reviewTitle(year int) string {
 // after that many completed keys even if it holds fewer than limit titles
 // (a listing's card reads only the latest few).
 func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit int, recommendation bool, want core.MediaType, maxKeys int) (core.Hub, error) {
-	hub := core.Hub{ID: fmt.Sprintf("discovery.review.%d", year), Title: reviewTitle(year), Context: "hub.home.yearinreview", Promoted: true}
+	hub := core.Hub{ID: fmt.Sprintf("discovery.review.%d", year), Title: reviewTitle(year), TitleMessage: rowtext.Template("Your {year} in Review", "year", fmt.Sprint(year)), Context: "hub.home.yearinreview", Promoted: true}
 	if u == nil || d.state == nil {
 		return hub, nil
 	}
@@ -357,7 +359,7 @@ type visibilityRowSource interface {
 }
 
 func (d *Discovery) Rediscover(ctx context.Context, u *core.User, limit int) (core.Hub, error) {
-	hub := core.Hub{ID: "discovery.rediscover", Title: "Rediscover", Context: "hub.home.rediscover", Promoted: true}
+	hub := core.Hub{ID: "discovery.rediscover", Title: "Rediscover", TitleMessage: rowtext.Label("Rediscover"), Context: "hub.home.rediscover", Promoted: true}
 	if u == nil || d.state == nil {
 		return hub, nil
 	}
@@ -415,24 +417,67 @@ func (d *Discovery) Rediscover(ctx context.Context, u *core.User, limit int) (co
 	return hub, nil
 }
 func (d *Discovery) Hubs(ctx context.Context, u *core.User, limit int) ([]core.Hub, error) {
-	var out []core.Hub
-	rediscover, e := d.Rediscover(ctx, u, limit)
-	if e != nil {
-		return nil, e
-	}
-	if len(rediscover.Items) > 0 {
-		out = append(out, rediscover)
-	}
 	year := d.now().Year()
 	if d.now().Month() < time.December {
 		year--
 	}
-	review, e := d.yearInReview(ctx, u, year, limit, true, "", 0)
-	if e != nil {
-		return out, e
+	rediscover, err := d.homeHubs(ctx, u, KindRediscover, limit, d.Rediscover)
+	if err != nil {
+		return nil, err
 	}
-	if len(review.Items) > 0 {
-		out = append(out, review)
+	review, err := d.homeHubs(ctx, u, KindYearReview, limit, func(ctx context.Context, u *core.User, limit int) (core.Hub, error) {
+		return d.yearInReview(ctx, u, year, limit, true, "", 0)
+	})
+	return append(rediscover, review...), err
+}
+
+func (d *Discovery) homeHubs(ctx context.Context, viewer *core.User, kind string, limit int, load func(context.Context, *core.User, int) (core.Hub, error)) ([]core.Hub, error) {
+	var rules []*rule
+	fetch := limit
+	if d.HomeLayout != nil {
+		pl := d.HomeLayout.planFor(core.WithCatalogViewer(ctx, viewer), userID(viewer), surfHome)
+		for _, rule := range pl.rules {
+			if rule.Source != kind || rule.Gate == "audience" {
+				continue
+			}
+			rules = append(rules, rule)
+			if row := rule.row; row.Scope.PerLibrary || len(row.Scope.Libraries) != 0 {
+				fetch = max(fetch, pageRowListLen)
+			}
+		}
+	}
+	base, err := load(ctx, viewer, fetch)
+	if err != nil || len(base.Items) == 0 {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 12
+		if kind == KindYearReview {
+			limit = 20
+		}
+	}
+	if len(rules) == 0 {
+		return []core.Hub{base}, nil
+	}
+	var out []core.Hub
+	for i, rule := range rules {
+		for _, scope := range d.HomeLayout.HomeTitleScopes(ctx, viewer, *rule.row) {
+			hub := base
+			if i != 0 || scope.Filter != nil {
+				hub.ID += "." + rule.RowID
+			}
+			if scope.Library != 0 {
+				hub.ID += fmt.Sprintf("@%d", scope.Library)
+			}
+			if scope.Filter != nil {
+				hub.Items = scope.Filter(base.Items)
+			}
+			if len(hub.Items) > 0 {
+				hub.More = len(hub.Items) > limit
+				hub.Items = hub.Items[:min(len(hub.Items), limit)]
+				out = append(out, hub)
+			}
+		}
 	}
 	return out, nil
 }

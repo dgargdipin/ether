@@ -752,8 +752,8 @@ func subsourceMatchesEpisode(releases []string, files, season, episode int) bool
 	if !matchedTarget {
 		return false
 	}
-	// Multi-file archive referencing other episodes is a batch pack;
-	// unzipSubtitleCandidate does not filter archive members by episode.
+	// Keep rejecting provider-declared batch packs. Archive member matching
+	// also guards against individual offers with multiple episodes inside.
 	if files > 1 && hasOtherEpisode {
 		return false
 	}

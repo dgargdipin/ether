@@ -5,35 +5,26 @@ import (
 	"database/sql"
 	"strconv"
 
-	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// HomeRevision is the frontend host contract type; see
-// internal/frontend/host_sessions_experience.go.
+// HomeRevision is the frontend host contract type.
 type HomeRevision = frontend.HomeRevision
 
-// The (user_id, updated_at) index serves this lookup without walking watch rows.
-const watchRevisionSQL = `COALESCE((SELECT MAX(updated_at) FROM state_watch WHERE user_id=?),0)`
-
-// watchListingSQL is the watch clock without playhead-only writes (see
-// state/watch_listing.go): one index MAX and one primary-key read.
-const watchListingSQL = `COALESCE((SELECT CASE WHEN l.absorbed=w.updated THEN l.base ELSE w.updated END
-FROM (SELECT MAX(updated_at) AS updated FROM state_watch WHERE user_id=?) w
-LEFT JOIN state_watch_listing l ON l.user_id=?),0)`
-
-const watchlistRevisionSQL = `(SELECT COUNT(*) FROM watchlist_items WHERE user_id=?),
-COALESCE((SELECT MAX(added) FROM watchlist_items WHERE user_id=?),0),
-COALESCE((SELECT MAX(checked) FROM watchlist_items WHERE user_id=?),0)`
+const watchRevisionSQL = `COALESCE((SELECT committed FROM state_watch_listing WHERE user_id=?),0)`
+const watchlistRevisionSQL = `COALESCE((SELECT generation FROM watchlist_items_revision WHERE user_id=?),0)`
 
 type WatchlistRevision struct {
-	Count, Added, Checked int64
+	Generation, Revision, Count int64
 }
 
 func ReadWatchlistRevision(ctx context.Context, db *sql.DB, id int64) (WatchlistRevision, error) {
 	var rev WatchlistRevision
-	err := db.QueryRowContext(ctx, `SELECT `+watchlistRevisionSQL, id, id, id).Scan(&rev.Count, &rev.Added, &rev.Checked)
+	err := db.QueryRowContext(ctx, `SELECT `+watchlistRevisionSQL+`,
+COALESCE((SELECT revision FROM watchlist_revisions WHERE user_id=?),0),
+COALESCE((SELECT item_count FROM watchlist_revisions WHERE user_id=?),0)`, id, id, id).
+		Scan(&rev.Generation, &rev.Revision, &rev.Count)
 	return rev, err
 }
 
@@ -48,41 +39,55 @@ func ReadWatchRevision(ctx context.Context, db *sql.DB, id int64, pending uint64
 	return rev, err
 }
 
+// ViewerRevision holds all the viewer-level inputs to Home and row visits.
+// Membership is shared by both keys. Committed playheads only refresh cards.
+type ViewerRevision struct {
+	Watch      WatchRevision
+	Membership ViewerMembershipRevision
+	Policy     int64
+}
+
+type ViewerMembershipRevision struct {
+	Watch, Hidden, Playlists, Watchlist, Favorites, Exclusions, Rules int64
+	PendingWatch                                                      uint64
+}
+
+func ReadViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64) (ViewerRevision, error) {
+	rev := ViewerRevision{Watch: WatchRevision{Pending: pending}}
+	m := &rev.Membership
+	m.PendingWatch = pending
+	err := db.QueryRowContext(ctx, `SELECT
+`+watchRevisionSQL+`,
+COALESCE((SELECT membership FROM state_watch_listing WHERE user_id=?),0),
+COALESCE((SELECT generation FROM state_continue_hidden_revision WHERE user_id=?),0),
+COALESCE((SELECT generation FROM state_playlists_revision WHERE user_id=?),0),
+`+watchlistRevisionSQL+`,
+COALESCE((SELECT updated_at FROM favorites_mirror WHERE viewer_id=?),0),
+COALESCE((SELECT revision FROM notinterested_revisions WHERE viewer_id=?),0),
+COALESCE((SELECT revision FROM catalog_viewer_rules WHERE viewer_id=?),0),
+COALESCE((SELECT generation FROM viewer_policy_epoch WHERE id=1),0)`, id, id, id, id, id, id, id, id).
+		Scan(&rev.Watch.Persisted, &m.Watch, &m.Hidden, &m.Playlists, &m.Watchlist, &m.Favorites, &m.Exclusions, &m.Rules, &rev.Policy)
+	return rev, err
+}
+
 func ReadHomeRevision(ctx context.Context, db *sql.DB, user *core.User) (HomeRevision, error) {
 	if db == nil || user == nil {
 		return HomeRevision{}, sql.ErrNoRows
 	}
-	id := user.ID
-	var watch, listing, continueHidden, continueHiddenAt, playlists, playlistAt, watchlist, watchlistAt, watchlistChecked, favorites, exclusions, policy int64
-	err := db.QueryRowContext(ctx, `SELECT
-`+watchRevisionSQL+`,
-`+watchListingSQL+`,
-(SELECT COUNT(*) FROM state_continue_hidden WHERE user_id=?),
-COALESCE((SELECT MAX(hidden_at) FROM state_continue_hidden WHERE user_id=?),0),
-(SELECT COUNT(*) FROM state_playlists WHERE user_id=?),
-COALESCE((SELECT MAX(updated_at) FROM state_playlists WHERE user_id=?),0),
-`+watchlistRevisionSQL+`,
-COALESCE((SELECT updated_at FROM favorites_mirror WHERE viewer_id=?),0),
-COALESCE((SELECT revision FROM notinterested_revisions WHERE viewer_id=?),0),
-COALESCE((SELECT generation FROM viewer_policy_epoch WHERE id=1),0)`, id, id, id, id, id, id, id, id, id, id, id, id).
-		Scan(&watch, &listing, &continueHidden, &continueHiddenAt, &playlists, &playlistAt, &watchlist, &watchlistAt, &watchlistChecked, &favorites, &exclusions, &policy)
+	rev, err := ReadViewerRevision(ctx, db, user.ID, 0)
 	if err != nil {
 		return HomeRevision{}, err
 	}
-	rules, err := catalog.ReadViewerRulesRevision(ctx, db, id)
-	if err != nil {
-		return HomeRevision{}, err
-	}
-	rest := []int64{continueHidden, continueHiddenAt, playlists, playlistAt, watchlist, watchlistAt, watchlistChecked, favorites, exclusions, rules}
-	return HomeRevision{Viewer: joinRevision(watch, rest), Listing: joinRevision(listing, rest), Policy: policy}, nil
+	return rev.Home(), nil
 }
 
-func joinRevision(watch int64, rest []int64) string {
+func (r ViewerRevision) Home() HomeRevision {
+	m := r.Membership
 	b := make([]byte, 0, 112)
-	b = strconv.AppendInt(b, watch, 36)
-	for _, n := range rest {
-		b = append(b, '.')
+	for _, n := range []int64{m.Watch, m.Hidden, m.Playlists, m.Watchlist, m.Favorites, m.Exclusions, m.Rules} {
 		b = strconv.AppendInt(b, n, 36)
+		b = append(b, '.')
 	}
-	return string(b)
+	listing := string(strconv.AppendUint(b, m.PendingWatch, 36))
+	return HomeRevision{Viewer: listing + "." + strconv.FormatInt(r.Watch.Persisted, 36), Listing: listing, Policy: r.Policy}
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // assembly turns a precomputed userModel into the rows one request
@@ -26,7 +27,7 @@ type assembly struct {
 	cw          []candItem // live Continue Watching items (Home only)
 	user        core.User  // the requesting viewer
 	hc          core.HubContext
-	section     core.MediaType // "" = Home
+	section     core.MediaType // "" = Home or mixed library (when hc.SectionID > 0)
 	limit       int            // items per row during the draft
 	outputLimit int            // library card window requested by the caller
 	plan        *pagePlan      // the page, resolved for this viewer
@@ -45,7 +46,7 @@ type assembly struct {
 	// Surfaces, dials and cross-surface dedupe (surfaces.go, tuning.go,
 	// homelead.go).
 	tune *tuning // the page's resolved dials; nil = defaults
-	// pageLen is the page length the final layout pass will truncate to
+	// pageLen bounds the legacy automatic layout
 	// (0 = unknown: every selected row drafts titles as equals).
 	pageLen int
 	// lead is what the viewer's Home leads with (library pages with
@@ -61,15 +62,20 @@ type assembly struct {
 	minRow      int       // fewest titles an engine row may show (Options.MinRowItems)
 }
 
+func (a *assembly) inLibrary() bool {
+	return a.section != "" || a.hc.SectionID > 0
+}
+
 // rankedRow is a candidate row during assembly.
 type rankedRow struct {
-	c        *candRow
-	items    []candItem
-	tail     []candItem // full eligible pool when widening beyond the ranking window
-	hubID    string
-	score    float64
-	d        decision
-	strength float64
+	c            *candRow
+	items        []candItem
+	hubID        string
+	score        float64
+	d            decision
+	strength     float64
+	coldSlot     bool
+	slotFallback bool
 }
 
 // mmrLambda trades relevance against redundancy inside a row.
@@ -95,19 +101,35 @@ func (a *assembly) run() []core.HomeRow {
 	a.held = map[*candRow][]core.RatingKey{}
 	for _, c := range cands {
 		hubID := a.hubID(c)
+		if a.plan != nil && a.plan.seasonalOnly != "" &&
+			c.kind == KindCollectionPrefix+a.plan.seasonalOnly && !core.ValidRowID(c.id) {
+			continue // the collection is an input to the Seasonal slot only
+		}
+		identity := core.HomeRow{HubID: hubID, Kind: c.kind}
+		slot := a.plan != nil && a.plan.page.ListOrder && a.plan.match(identity) == nil
+		if slot && !a.plan.canFillSuggestion(identity, a.user.ID, a.hc) {
+			continue
+		}
 		if c.coldOnly && !newViewer && !a.ownerPlaced(c, hubID) && !a.ownerAlways(c, hubID) {
 			continue
 		}
-		if !smallPersonalRow(c.kind) && a.section != "" && a.lead != nil && a.lead.rows[c.id] && infoFor(c.kind).dynamic && !a.ownerPlaced(c, hubID) && !a.ownerAlways(c, hubID) {
+		if !a.dedupeExempt(c) && !smallPersonalRow(c.kind) && a.inLibrary() && a.lead != nil && a.lead.rows[c.id] && infoFor(c.kind).dynamic && !a.ownerPlaced(c, hubID) && !a.ownerAlways(c, hubID) {
 			continue // the Home already shows this very row (same seed)
 		}
 		w, ok := a.admit(c, hubID, newViewer)
-		if !ok {
+		coldSlot := slot && !a.inLibrary() && newViewer &&
+			(!isPersonalKind(c.kind) || hasColdStartFill(c.kind))
+		// A new viewer can use catalog rows normally offered on another
+		// tab when the usual Home suggestions run out.
+		if !ok && !(coldSlot && len(infoFor(c.kind).surfaces) > 0 && fitsSurface(c.kind, surfHome)) {
 			continue
+		}
+		if !ok {
+			w = 1
 		}
 		a.weights[c] = w
 		if c.kind == KindContinue {
-			if a.section != "" {
+			if a.inLibrary() {
 				continue
 			}
 			live := *c
@@ -115,9 +137,9 @@ func (a *assembly) run() []core.HomeRow {
 			c = &live
 			a.weights[c] = w
 		}
-		items, tail := a.contextItemWindows(c)
+		items := a.contextItems(c)
 		if sp := a.etherSpecs[hubID]; sp != nil {
-			items, tail = a.etherFilter(sp, items), nil
+			items = a.etherFilter(sp, items)
 			copy := *c
 			copy.minItems = 1
 			copy.keepOrder = sp.Sort != "source" || c.keepOrder
@@ -130,11 +152,13 @@ func (a *assembly) run() []core.HomeRow {
 		if len(items) == 0 && c.kind != KindContinue {
 			continue
 		}
-		rr := &rankedRow{c: c, items: items, tail: tail, hubID: hubID}
+		rr := &rankedRow{c: c, items: items, hubID: hubID, coldSlot: coldSlot, d: decision{repeats: true}}
+		// Retaining a sparse shelf must not promote it ahead of full shelves.
+		rr.slotFallback = coldSlot && (!ok || len(items) < a.editorialMinimum(rr))
 		if p := a.plan.match(core.HomeRow{HubID: rr.hubID, Kind: c.kind}); p != nil {
 			rr.d.hidden = !p.active(a.user.ID, a.hc)
 			rr.d.pinned = !rr.d.hidden && p.Status == "always"
-			rr.d.repeats = p.Look.KeepWhole
+			rr.d.repeats = !p.Look.SkipRepeats
 			if p.Slot > 0 {
 				rr.d.position = p.Slot - 1
 			}
@@ -172,7 +196,7 @@ func (a *assembly) run() []core.HomeRow {
 			headlines = append(headlines, core.HomeRow{HubID: r.hubID, Kind: r.c.kind, Hub: core.Hub{ItemCount: len(r.items)}})
 		}
 	}
-	defaults := leadDefaults(headlines, nil, a.maxRows)
+	defaults := leadDefaults(headlines, nil)
 	priority := func(r *rankedRow) int {
 		if p := defaults[r.hubID]; p != nil && p.Slot > 0 {
 			return p.Slot
@@ -182,7 +206,18 @@ func (a *assembly) run() []core.HomeRow {
 		}
 		return a.maxRows + 2
 	}
-	sort.SliceStable(visible, func(i, j int) bool { return priority(visible[i]) < priority(visible[j]) })
+	sort.SliceStable(visible, func(i, j int) bool {
+		if visible[i].slotFallback != visible[j].slotFallback {
+			return !visible[i].slotFallback
+		}
+		return priority(visible[i]) < priority(visible[j])
+	})
+	var catalogRows []*rankedRow
+	for _, row := range visible {
+		if row.coldSlot {
+			catalogRows = append(catalogRows, row)
+		}
+	}
 	var tooSmall []core.HomeRow
 	visible = slices.DeleteFunc(visible, func(r *rankedRow) bool {
 		minimum := a.minItemsFor(r)
@@ -194,8 +229,9 @@ func (a *assembly) run() []core.HomeRow {
 		}
 		return true
 	})
-	out := a.fill(visible, pinned, a.maxRows)
+	out := a.fill(visible, pinned)
 	a.countHeld(out)
+	out = a.appendColdSlotRows(out, catalogRows)
 	out = append(out, tooSmall...)
 	for _, r := range hidden {
 		items := r.items
@@ -209,6 +245,42 @@ func (a *assembly) run() []core.HomeRow {
 		out = append(out, hr)
 	}
 	return out
+}
+
+// Keep real catalog shelves in reserve for slots the regular draft cannot
+// fill. The final layout uses these only after the drafted rows, and still
+// applies the page's placement and title deduplication.
+func (a *assembly) appendColdSlotRows(rows []core.HomeRow, candidates []*rankedRow) []core.HomeRow {
+	if len(candidates) == 0 {
+		return rows
+	}
+	hubs := make(map[string]bool)
+	titles := make(map[string]bool)
+	for _, row := range rows {
+		if !row.Hidden && row.EmptyReason == "" {
+			hubs[row.HubID], titles[row.Title] = true, true
+		}
+	}
+	var reserve []core.HomeRow
+	recovered := make(map[string]bool)
+	for _, candidate := range candidates {
+		if hubs[candidate.hubID] || recovered[candidate.hubID] {
+			continue
+		}
+		count := min(a.rowCap(candidate.c), len(candidate.items))
+		if topTenRow(candidate.c.kind) && count < 10 {
+			continue
+		}
+		row := a.homeRow(candidate, candidate.items[:count], count < len(candidate.items))
+		if titles[row.Title] {
+			continue
+		}
+		titles[row.Title] = true
+		recovered[row.HubID] = true
+		reserve = append(reserve, row)
+	}
+	rows = slices.DeleteFunc(rows, func(row core.HomeRow) bool { return recovered[row.HubID] })
+	return append(rows, reserve...)
 }
 
 // applyRowCaps admits the best remaining rows under the variety caps. When a
@@ -271,11 +343,11 @@ func smallPersonalRow(kind string) bool {
 	}
 }
 
-func (a *assembly) minItemsFor(r *rankedRow) int {
+func (a *assembly) editorialMinimum(r *rankedRow) int {
 	minimum := r.c.minItems
 	if smallPersonalRow(r.c.kind) {
 		minimum = 1
-	} else if a.etherSpecs[r.hubID] == nil && r.c.source != core.RowSourceOwner && !a.ownerPlaced(r.c, r.hubID) {
+	} else if !r.slotFallback && a.etherSpecs[r.hubID] == nil && r.c.source != core.RowSourceOwner && !a.ownerPlaced(r.c, r.hubID) {
 		floor := a.minRow
 		if cap := a.rowCap(r.c); floor > cap {
 			floor = cap
@@ -292,6 +364,11 @@ func (a *assembly) minItemsFor(r *rankedRow) int {
 	if cap := a.rowCap(r.c); minimum > cap {
 		minimum = cap
 	}
+	return minimum
+}
+
+func (a *assembly) minItemsFor(r *rankedRow) int {
+	minimum := a.editorialMinimum(r)
 	// A shelf already shown in the active browsing presentation
 	// with a smaller card window (e.g. /hubs/promoted followed by
 	// /hubs/items with count=50) must not be dropped when higher
@@ -316,8 +393,41 @@ func draftsFirst(c *candRow) bool {
 	return anchored(c) || c.kind == KindTop10 || c.kind == KindTop10Today
 }
 
-// fill picks each row's items with cross-row dedupe, so a title appears
-// once per screen:
+// Keep the same cards during a browsing visit even when session intent
+// changes the personalized ranking. Exempt rows may retain overlapping cards.
+func (a *assembly) retainCardOrder(r *rankedRow) []candItem {
+	for _, previous := range a.previous {
+		if previous.id != r.hubID {
+			continue
+		}
+		positions := make(map[core.RatingKey]int, len(previous.keys))
+		for i, key := range previous.keys {
+			positions[key] = i + 1
+		}
+		items := slices.Clone(r.items)
+		sort.SliceStable(items, func(i, j int) bool {
+			p, q := positions[items[i].t.Key], positions[items[j].t.Key]
+			return p != 0 && (q == 0 || p < q)
+		})
+		return items
+	}
+	return r.items
+}
+
+func (a *assembly) dedupeExempt(c *candRow) bool {
+	switch c.kind {
+	case KindTop10Today, KindTop10, KindContinue, KindUpNext, KindFinishShow, KindFavorites:
+		return true
+	}
+	if p := a.plan.match(core.HomeRow{HubID: a.hubID(c), Kind: c.kind}); p != nil && p.Look.Numbered != nil {
+		return *p.Look.Numbered
+	}
+	return c.hub != nil && c.hub.RankedTop10
+}
+
+// fill picks each row's items. Rows that allow repeats keep their
+// titles and can claim them ahead of later rows that opt into deduplication.
+// Rows that skip repeats draft in these stages:
 //
 //  1. The front end's own rows keep their items.
 //  2. Anchored rows keep their titles (the first anchored row wins a
@@ -327,7 +437,7 @@ func draftsFirst(c *candRow) bool {
 //     Higher rows pick first, but no row is starved by a greedy one above
 //     it (Top 10 cannot swallow every Because-you-watched title).
 //
-// Only rows that will survive the page length (survivors: the same layout
+// Only rows that will render (survivors: the same layout
 // pass the front end runs, arrangeLayout) claim titles in steps 2–3; rows
 // the page will cut draft afterwards from what is left, so a row nobody
 // sees never takes a title from one they do.
@@ -336,8 +446,8 @@ func draftsFirst(c *candRow) bool {
 // draft is rerun without them, so their titles go back to the others and
 // the next row moves up. Pinned collections can repeat titles to reach their
 // minimum. Other pinned rows can reclaim one title to avoid going empty.
-// maxRows counts engine and owner rows.
-func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRow {
+// Legacy pages can also limit the pool of automatically selected rows.
+func (a *assembly) fill(visible, pinned []*rankedRow) []core.HomeRow {
 	excluded := map[*rankedRow]bool{}
 	reserved := map[*rankedRow]core.RatingKey{}
 	maxAttempts := (len(visible)+len(pinned))*2 + 8
@@ -356,7 +466,7 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 				continue
 			}
 			if behaviorForRowSource(r.c.source).countsInBudget {
-				if maxRows > 0 && counted >= maxRows && !r.d.pinned {
+				if a.maxRows > 0 && counted >= a.maxRows && !r.d.pinned && (a.plan == nil || !a.plan.page.ListOrder) {
 					continue
 				}
 				counted++
@@ -378,13 +488,17 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 				}
 			}
 		}
-		// Favorites are an explicit personal collection. Keep the full ordered
-		// shelf even when another visible row already contains those titles.
+		// Resume rows, ranked charts and favorites keep their full order
+		// even when another visible row already contains the same titles.
 		for _, r := range sel {
-			if r.c.kind != KindFavorites {
+			if !a.dedupeExempt(r.c) || behaviorForRowSource(r.c.source).claimsFirst {
 				continue
 			}
-			for _, it := range r.items {
+			items := r.items
+			if !r.c.keepOrder {
+				items = a.retainCardOrder(r)
+			}
+			for _, it := range items {
 				if len(picked[r]) >= a.rowCap(r.c) {
 					break
 				}
@@ -392,13 +506,16 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 				claimed[it.t.Key] = true
 			}
 		}
-		// Keep-whole rows can repeat titles. Later generic rows still give
-		// way to what these rows show.
+		// Rows that allow repeats claim their titles ahead of later rows
+		// that skip repeats.
 		for _, r := range sel {
-			if !r.d.repeats || r.c.kind == KindFavorites || behaviorForRowSource(r.c.source).claimsFirst {
+			if !r.d.repeats || a.dedupeExempt(r.c) || behaviorForRowSource(r.c.source).claimsFirst {
 				continue
 			}
 			items := r.items
+			if r.c.source == core.RowSourceEngine && !r.c.keepOrder {
+				items = a.retainCardOrder(r)
+			}
 			if n := a.rowCap(r.c); len(items) > n {
 				items = items[:n]
 			}
@@ -429,12 +546,25 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 		}
 		draftOrder := append([]*rankedRow(nil), sel...)
 		sort.SliceStable(draftOrder, func(i, j int) bool { return anchored(draftOrder[i].c) && !anchored(draftOrder[j].c) })
-		for _, phase := range []bool{true, false} {
-			inPhase := func(r *rankedRow) bool { return head == nil || (head[r] > 0) == phase }
+		// Draft the usual visible rows, then visible fallback rows, then
+		// the candidates the final layout might need if a producer is absent.
+		for phase := range 3 {
+			inPhase := func(r *rankedRow) bool {
+				switch {
+				case head == nil:
+					return phase == 0
+				case head[r] == 0:
+					return phase == 2
+				case r.slotFallback:
+					return phase == 1
+				default:
+					return phase == 0
+				}
+			}
 			// Ordered utility/collection rows retain their live order and priority.
 			if len(a.previous) > 0 {
 				for _, r := range sel {
-					if r.c.kind == KindFavorites || r.d.repeats || !behaviorForRowSource(r.c.source).participatesInDraft || (r.c.source == core.RowSourceEngine && !r.c.keepOrder) || !draftsFirst(r.c) || !inPhase(r) {
+					if a.dedupeExempt(r.c) || r.d.repeats || !behaviorForRowSource(r.c.source).participatesInDraft || (r.c.source == core.RowSourceEngine && !r.c.keepOrder) || !draftsFirst(r.c) || !inPhase(r) {
 						continue
 					}
 					for _, it := range r.items {
@@ -450,7 +580,7 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 				a.retainItems(sel, picked, claimed, blocked, inPhase)
 			}
 			for _, r := range draftOrder {
-				if r.c.kind == KindFavorites || r.d.repeats || !behaviorForRowSource(r.c.source).participatesInDraft || !draftsFirst(r.c) || !inPhase(r) {
+				if a.dedupeExempt(r.c) || r.d.repeats || !behaviorForRowSource(r.c.source).participatesInDraft || !draftsFirst(r.c) || !inPhase(r) {
 					continue
 				}
 				for _, it := range r.items {
@@ -511,7 +641,7 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 				var found bool
 				for _, it := range r.items {
 					owner := claimedBy[it.t.Key]
-					if owner != nil && !owner.d.pinned && !behaviorForRowSource(owner.c.source).claimsFirst && owner.c.kind != KindFavorites {
+					if owner != nil && !owner.d.pinned && !behaviorForRowSource(owner.c.source).claimsFirst && !a.dedupeExempt(owner.c) {
 						pickKey, found = it.t.Key, true
 						break
 					}
@@ -519,7 +649,7 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 				if !found {
 					for _, it := range r.items {
 						owner := claimedBy[it.t.Key]
-						if owner != nil && owner != r && owner.d.pinned && len(picked[owner]) > 1 && !behaviorForRowSource(owner.c.source).claimsFirst && owner.c.kind != KindFavorites {
+						if owner != nil && owner != r && owner.d.pinned && len(picked[owner]) > 1 && !behaviorForRowSource(owner.c.source).claimsFirst && !a.dedupeExempt(owner.c) {
 							pickKey, found = it.t.Key, true
 							break
 						}
@@ -594,7 +724,19 @@ func (a *assembly) fill(visible, pinned []*rankedRow, maxRows int) []core.HomeRo
 		out := make([]core.HomeRow, 0, len(kept))
 		for _, r := range kept {
 			items := picked[r]
-			row := a.homeRow(r, items, max(len(r.items), len(r.tail)) > len(items))
+			row := a.homeRow(r, items, len(r.items) > len(items))
+			if a.plan != nil && a.plan.page.ListOrder && !a.dedupeExempt(r.c) &&
+				a.etherSpecs[r.hubID] == nil && supportsPosterBackfill(row) && len(r.items) > len(items) {
+				used := make(map[core.RatingKey]bool, len(items))
+				for _, item := range items {
+					used[item.t.Key] = true
+				}
+				for _, item := range r.items {
+					if !used[item.t.Key] {
+						row.Hub.Backfill = append(row.Hub.Backfill, item.t)
+					}
+				}
+			}
 			row.KeptRepeats = keptRepeats[r]
 			out = append(out, row)
 		}
@@ -715,28 +857,24 @@ func (a *assembly) extendLibraryCards(rows []*rankedRow, picked map[*rankedRow][
 			if len(picked[r]) >= limit {
 				continue
 			}
-			canRepeat := r.d.repeats || r.c.kind == KindFavorites || behaviorForRowSource(r.c.source).claimsFirst
+			canRepeat := r.d.repeats || a.dedupeExempt(r.c) || behaviorForRowSource(r.c.source).claimsFirst
 			onRow := make(map[core.RatingKey]bool, len(picked[r]))
 			for _, item := range picked[r] {
 				onRow[item.t.Key] = true
 			}
-			// Preserve the ranked prefix and use the eligible tail only
-			// after the normal draft's candidates have been exhausted.
-		fill:
-			for _, window := range [][]candItem{r.items, r.tail} {
-				for _, item := range window {
-					if len(picked[r]) >= limit {
-						break fill
-					}
-					index, keptWhole := whole[item.t.Key]
-					if !onRow[item.t.Key] && (canRepeat || !claimed[item.t.Key] && (!keptWhole || index >= i)) {
-						picked[r] = append(picked[r], item)
-						onRow[item.t.Key] = true
-						if !r.d.repeats {
-							claimed[item.t.Key] = true
-						} else if whole != nil && (!keptWhole || i < index) {
-							whole[item.t.Key] = i
-						}
+			// Keep the displayed prefix while filling a wider request.
+			for _, item := range r.items {
+				if len(picked[r]) >= limit {
+					break
+				}
+				index, keptWhole := whole[item.t.Key]
+				if !onRow[item.t.Key] && (canRepeat || !claimed[item.t.Key] && (!keptWhole || index >= i)) {
+					picked[r] = append(picked[r], item)
+					onRow[item.t.Key] = true
+					if !r.d.repeats {
+						claimed[item.t.Key] = true
+					} else if whole != nil && (!keptWhole || i < index) {
+						whole[item.t.Key] = i
 					}
 				}
 			}
@@ -753,12 +891,18 @@ func (a *assembly) wholeRowClaims(rows []*rankedRow, picked map[*rankedRow][]can
 	}
 	claims := make(map[core.RatingKey]int)
 	order := make(map[*rankedRow]int, len(rows))
+	afterPlaced := a.pageLen
+	for _, pos := range positions {
+		if pos > afterPlaced {
+			afterPlaced = pos
+		}
+	}
 	for i, row := range rows {
 		position := i + 1
 		if positions != nil {
 			position = positions[row]
 			if position == 0 {
-				position = a.pageLen + i + 1
+				position = afterPlaced + i + 1
 			}
 		}
 		order[row] = position
@@ -779,11 +923,11 @@ func (a *assembly) wholeRowClaims(rows []*rankedRow, picked map[*rankedRow][]can
 // end's own rows above a section's (Continue Watching, Recently Added).
 // nil means unknown (every row is a survivor).
 func (a *assembly) survivors(sel []*rankedRow) map[*rankedRow]int {
-	if a.pageLen <= 0 {
+	if a.pageLen <= 0 && (a.plan == nil || !a.plan.page.ListOrder) {
 		return nil
 	}
 	rows := make([]core.HomeRow, 0, len(sel)+2)
-	if a.section != "" {
+	if a.inLibrary() && !a.hc.HomeScoped {
 		prefix := sectionPrefix(a.section)
 		sid := fmt.Sprint(a.hc.SectionID)
 		rows = append(rows,
@@ -837,7 +981,7 @@ func coldBoost(kind string) float64 {
 }
 
 // typeOK reports whether an item belongs on this screen.
-func (a *assembly) typeOK(t *core.Title) bool {
+func (a *assembly) typeOK(t *core.Title, libraryScoped bool) bool {
 	switch a.section {
 	case core.TypeMovie:
 		if t.Type != core.TypeMovie {
@@ -848,7 +992,7 @@ func (a *assembly) typeOK(t *core.Title) bool {
 			return false
 		}
 	}
-	if a.allowed != nil {
+	if a.allowed != nil && !libraryScoped {
 		typ := t.Type
 		if typ == core.TypeSeason || typ == core.TypeEpisode {
 			typ = core.TypeShow
@@ -864,13 +1008,8 @@ func (a *assembly) typeOK(t *core.Title) bool {
 // them for the context and orders them (MMR-diversified unless the row's
 // order is meaningful).
 func (a *assembly) contextItems(c *candRow) []candItem {
-	items, _ := a.contextItemWindows(c)
-	return items
-}
-
-func (a *assembly) contextItemWindows(c *candRow) ([]candItem, []candItem) {
 	if a.metadataRows != nil && !a.metadataRows(c.kind) {
-		return nil, nil
+		return nil
 	}
 	if c.relaxed != nil && a.ownerAlways(c, a.hubID(c)) {
 		// The owner placed this row: the language gate re-ranks it, never
@@ -895,9 +1034,12 @@ func (a *assembly) contextItemWindows(c *candRow) ([]candItem, []candItem) {
 		level := contentrating.LevelOf(a.user.MaxContentRating)
 		preferFamily = level >= contentrating.AllAges && level <= contentrating.Parental
 	}
+	// Home Recently Added already selected libraries authorized for the
+	// viewer, including plugin kinds absent from the video sections map.
+	libraryScoped := c.kind == KindRecentlyAdded && a.plan != nil && a.plan.key == core.PageHome
 	out := make([]candItem, 0, len(src))
 	for _, it := range src {
-		if a.hidden[it.t.Key] || !a.typeOK(&it.t) {
+		if a.hidden[it.t.Key] || !a.typeOK(&it.t, libraryScoped) {
 			if a.observe != nil {
 				a.observe(a.hubID(c), it.t, "restriction", "")
 			}
@@ -927,10 +1069,10 @@ func (a *assembly) contextItemWindows(c *candRow) ([]candItem, []candItem) {
 		// defines (a franchise, an owner collection) keep their titles.
 		if c.collKey == 0 && c.source == core.RowSourceEngine {
 			if kept, _, demoted := a.holdBackHomeLead(c, out); !demoted {
-				return kept, nil
+				return kept
 			}
 		}
-		return out, nil
+		return out
 	}
 	sortItems(out)
 	n := a.limit
@@ -959,11 +1101,22 @@ func (a *assembly) contextItemWindows(c *candRow) ([]candItem, []candItem) {
 	if a.section == "" && discoveryPriority(c.kind) < 5 {
 		out = mixDiscoveryTypes(out)
 	}
-	ranked := a.keepPreviouslyShown(c, eligible, out)
-	if a.outputLimit > a.limit && len(eligible) > len(ranked) {
-		return ranked, eligible
+	ranked := out
+	if !a.dedupeExempt(c) {
+		ranked = a.keepPreviouslyShown(c, eligible, out)
 	}
-	return ranked, nil
+	if len(ranked) < len(eligible) {
+		used := make(map[core.RatingKey]bool, len(ranked))
+		for _, item := range ranked {
+			used[item.t.Key] = true
+		}
+		for _, item := range eligible {
+			if !used[item.t.Key] {
+				ranked = append(ranked, item)
+			}
+		}
+	}
+	return ranked
 }
 
 // adjust is the context-dependent part of an item's score.
@@ -996,7 +1149,7 @@ func (a *assembly) adjust(c *candRow, it *candItem, target float64) float64 {
 		case c.kind == KindTop10:
 			adj += 0.08 * fitR
 			adj -= 0.04 * a.model.fatigue[t.Key]
-		case a.hc.Device == core.DeviceMobile || (!a.hc.Weekend && a.hc.Daypart == core.DaypartLate):
+		case !a.hc.Weekend && a.hc.Daypart == core.DaypartLate:
 			adj += 0.05 * fitR
 		}
 	}
@@ -1084,13 +1237,10 @@ func ctxMult(kind string, hc core.HubContext) float64 {
 		if weeknight {
 			m *= 1.3
 		}
-		if hc.Device == core.DeviceMobile {
-			m *= 1.4
-		}
 		if weeknight && hc.Daypart == core.DaypartLate {
 			m *= 1.15
 		}
-		if hc.Weekend && hc.Daypart == core.DaypartEvening && hc.Device == core.DeviceTV {
+		if hc.Weekend && hc.Daypart == core.DaypartEvening {
 			m *= 0.55
 		}
 	case KindComfort:
@@ -1119,20 +1269,13 @@ func ctxMult(kind string, hc core.HubContext) float64 {
 		if weeknight && (hc.Daypart == core.DaypartEvening || hc.Daypart == core.DaypartLate) {
 			m *= 1.15
 		}
-		if hc.Device == core.DeviceMobile {
-			m *= 1.1
-		}
-	case KindContinue:
-		if hc.Device == core.DeviceTV {
-			m *= 1.1
-		}
 	}
 	return m
 }
 
 // typeMix favours film-heavy rows where this viewer watches films in this
-// context (and on weekend-evening TVs), and episode-heavy rows on phones
-// and weeknights.
+// context, with extra weight for films on weekend evenings and episodes
+// on late weeknights.
 func (a *assembly) typeMix(items []candItem) float64 {
 	n := min(10, len(items))
 	if n == 0 {
@@ -1148,10 +1291,8 @@ func (a *assembly) typeMix(items []candItem) float64 {
 	s := a.model.taste.movieShareFor(a.hc)
 	m := 1 + 0.2*dm*(2*s-1)
 	switch {
-	case a.hc.Device == core.DeviceTV && a.hc.Weekend && a.hc.Daypart == core.DaypartEvening:
+	case a.hc.Weekend && a.hc.Daypart == core.DaypartEvening:
 		m *= 1 + 0.25*dm
-	case a.hc.Device == core.DeviceMobile:
-		m *= 1 - 0.2*dm
 	case !a.hc.Weekend && a.hc.Daypart == core.DaypartLate:
 		m *= 1 - 0.1*dm
 	}
@@ -1173,10 +1314,12 @@ func (a *assembly) homeRow(r *rankedRow, items []candItem, more bool) core.HomeR
 	c := r.c
 	prefix := sectionPrefix(a.section)
 	title := c.title
+	titleMessage := c.titleMessage
 	if st := c.sectionTitles[a.section]; st != "" && a.section != "" {
 		title = st
+		titleMessage = rowtext.Label(st)
 	}
-	h := core.Hub{ID: r.hubID, Title: title, Context: "hub." + prefix + "." + c.context, Style: "shelf", Promoted: true, More: more, Key: c.collKey}
+	h := core.Hub{ID: r.hubID, Title: title, TitleMessage: titleMessage, Context: "hub." + prefix + "." + c.context, Style: "shelf", Promoted: true, More: more, Key: c.collKey}
 	if c.hub != nil {
 		if c.hub.Context != "" {
 			h.Context = c.hub.Context
@@ -1188,6 +1331,11 @@ func (a *assembly) homeRow(r *rankedRow, items []candItem, more bool) core.HomeR
 			h.Key = c.hub.Key
 		}
 		h.More = h.More || c.hub.More
+	}
+	// Source limits define the row's membership. A smaller client window
+	// can continue up to that limit, but never into the reserve candidates.
+	if c.maxItems > 0 && len(items) >= c.maxItems {
+		h.More = false
 	}
 	titles := make([]core.Title, len(items))
 	reasons := make(map[core.RatingKey]string, len(items))

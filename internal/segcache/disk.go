@@ -79,19 +79,12 @@ func parseSegName(name string) (int, bool) {
 
 // writeSegmentTemp writes header+data to a new temp file in dir and returns
 // its path. The caller renames it into place.
-func writeSegmentTemp(dir string, seg int, data []byte) (string, error) {
+func writeSegmentTemp(dir string, seg int, head, data []byte) (string, error) {
 	f, err := os.CreateTemp(dir, segName(seg)+".*"+tmpExt)
 	if err != nil {
 		return "", err
 	}
-	var hdr [headerSize]byte
-	copy(hdr[:4], headerMagic[:])
-	binary.LittleEndian.PutUint32(hdr[4:8], crc32.Checksum(data, castagnoli))
-	binary.LittleEndian.PutUint64(hdr[8:16], uint64(len(data)))
-	_, err = f.Write(hdr[:])
-	if err == nil {
-		_, err = f.Write(data)
-	}
+	err = writeSegmentParts(f, head, data)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -102,23 +95,78 @@ func writeSegmentTemp(dir string, seg int, data []byte) (string, error) {
 	return f.Name(), nil
 }
 
+// writeSegmentParts writes the file header for a payload of head followed by
+// data, then the payload, without joining head and data. The header and head
+// go out in one write; a head of up to segmentHeadInline bytes needs no
+// allocation.
+func writeSegmentParts(f *os.File, head, data []byte) error {
+	var inline [headerSize + segmentHeadInline]byte
+	b := inline[:0]
+	if len(head) > segmentHeadInline {
+		b = make([]byte, 0, headerSize+len(head))
+	}
+	b = append(b, headerMagic[:]...)
+	b = binary.LittleEndian.AppendUint32(b, crc32.Update(crc32.Checksum(head, castagnoli), castagnoli, data))
+	b = binary.LittleEndian.AppendUint64(b, uint64(len(head))+uint64(len(data)))
+	b = append(b, head...)
+	if _, err := f.Write(b); err != nil {
+		return err
+	}
+	_, err := f.Write(data)
+	return err
+}
+
+// segmentHeadInline covers the stream engine's largest segment header (27
+// bytes and a name of at most 1,024).
+const segmentHeadInline = 27 + 1024
+
 // readSegment reads and verifies a segment file whose payload is expected to
 // be size bytes. It returns fs.ErrNotExist (wrapped) for missing files and
 // errCorrupt for anything that fails verification.
 func readSegment(path string, size int64) ([]byte, error) {
-	b, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(b) < headerSize || int64(len(b)) != size+headerSize || [4]byte(b[:4]) != headerMagic {
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	var header [headerSize]byte
+	if err := readSegmentBytes(f, header[:]); err != nil {
+		return nil, err
+	}
+	if size < 0 || int64(int(size)) != size || st.Size()-headerSize != size ||
+		[4]byte(header[:4]) != headerMagic || binary.LittleEndian.Uint64(header[8:]) != uint64(size) {
 		return nil, errCorrupt
 	}
-	payload := b[headerSize:]
-	if binary.LittleEndian.Uint64(b[8:16]) != uint64(len(payload)) ||
-		binary.LittleEndian.Uint32(b[4:8]) != crc32.Checksum(payload, castagnoli) {
+	// Playback caches and response views can hold the payload for different
+	// lifetimes. Give them a single owned buffer, sized to the verified record
+	// rather than retaining the header and any spare ReadFile capacity.
+	payload := make([]byte, int(size))
+	if err := readSegmentBytes(f, payload); err != nil {
+		return nil, err
+	}
+	var trailing [1]byte
+	if _, err := io.ReadFull(f, trailing[:]); err != io.EOF {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errCorrupt
+	}
+	if binary.LittleEndian.Uint32(header[4:8]) != crc32.Checksum(payload, castagnoli) {
 		return nil, errCorrupt
 	}
 	return payload, nil
+}
+
+func readSegmentBytes(f *os.File, b []byte) error {
+	_, err := io.ReadFull(f, b)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return errCorrupt
+	}
+	return err
 }
 
 // peekSegment reads a segment file's header and the first n payload bytes,
@@ -139,10 +187,7 @@ func peekSegment(path string, size int64, n int) ([]byte, error) {
 	}
 	want := headerSize + int(min(int64(n), size))
 	b := make([]byte, want)
-	if _, err := io.ReadFull(f, b); err != nil {
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			return nil, errCorrupt
-		}
+	if err := readSegmentBytes(f, b); err != nil {
 		return nil, err
 	}
 	if [4]byte(b[:4]) != headerMagic || binary.LittleEndian.Uint64(b[8:16]) != uint64(size) {

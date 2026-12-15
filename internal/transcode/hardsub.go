@@ -19,6 +19,7 @@ func (m *Manager) DetectHardSubs(ctx context.Context, input string, duration tim
 	defer m.subtitleMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	ffmpeg := m.hardware().ffmpeg
 	var frames [][]byte
 	for _, f := range []float64{.10, .30, .55, .80} {
 		at := min(duration.Seconds()*f, 300*f)
@@ -26,7 +27,7 @@ func (m *Manager) DetectHardSubs(ctx context.Context, input string, duration tim
 		args := []string{"-v", "error", "-nostdin", "-threads", "1", "-filter_threads", "1", "-ss", fmt.Sprintf("%.3f", at)}
 		args = append(args, inputSafetyArgs(input, false)...)
 		args = append(args, "-rw_timeout", "1500000", "-i", input, "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-vf", "scale=640:360,format=gray", "-f", "rawvideo", "pipe:1")
-		if err := m.runner.Run(ctx, Command{Path: m.ffmpeg, Args: args, Stdout: &out}); err != nil || out.Len() != subWidth*subHeight {
+		if err := m.runner.Run(ctx, Command{Path: ffmpeg, Args: args, Stdout: &out}); err != nil || out.Len() != subWidth*subHeight {
 			return false, false
 		}
 		frames = append(frames, out.Bytes())

@@ -10,6 +10,7 @@ import (
 
 var (
 	errPlaybackStart    = errors.New("playback could not start: no playable source")
+	errHardwareDevice   = errors.New("transcode: hardware device unavailable")
 	errInputExhausted   = errors.New("transcode: input failed after bounded retries")
 	errSessionExhausted = fmt.Errorf("transcode: session failure limit reached: %w", core.ErrEncoderExhausted)
 	errSegmentExhausted = fmt.Errorf("transcode: segment failure limit reached: %w", core.ErrEncoderExhausted)
@@ -49,6 +50,8 @@ func (s *Session) writeMediaStartError(w http.ResponseWriter, resource string, t
 func mediaStartErrorResponse(err error) (status int, message, retry string) {
 	var provider *core.ProviderConnectionCapError
 	switch {
+	case errors.Is(err, errNoContinuation):
+		return http.StatusConflict, errNoContinuation.Error(), ""
 	case errors.Is(err, errPlaybackStart):
 		return http.StatusBadGateway, errPlaybackStart.Error(), ""
 	case errors.Is(err, errStartInterrupted), errors.Is(err, errStartSuperseded):

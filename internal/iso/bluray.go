@@ -8,6 +8,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"path"
 	"sort"
 	"strings"
 )
@@ -17,6 +18,7 @@ import (
 // form the main feature; the slice is empty if no parseable playlist
 // was found.
 type MainFeaturePlaylist struct {
+	resolved        BluRayPlaylist
 	PlaylistName    string         // e.g. "00800.MPLS" — for logging only
 	SourceKind      string         // "m2ts" or "ssif" — selected source family
 	DurationTicks   int64          // sum of (OUT-IN) at 45 kHz — informational, not used for selection
@@ -153,26 +155,21 @@ func resolveMainFeature(ctx context.Context, rs io.ReadSeeker, files []isoFileEn
 			*ig = true
 		}
 
-		// Resolve every PlayItem against one source family. Do not mix M2TS
-		// and SSIF within one virtual file: Plex accepts the resulting stream
-		// list but can fail once byte ranges and timestamps cross families.
-		resolved, ok := resolvePlaylistStreams(ctx, pl, m2tsByClip, "m2ts")
-		if !ok && ctx.Err() == nil {
-			resolved, ok = resolvePlaylistStreams(ctx, pl, ssifByClip, "ssif")
-		}
+		resolved, ok := ResolveBluRayPlaylist(ctx, pe.path, pl.PlayItems, func(name string) (uint64, int) {
+			entry := playlistStreamEntry(name, m2tsByClip, ssifByClip)
+			return entry.size, len(entry.extents)
+		})
 		if !ok {
 			continue
 		}
-
 		cand := &MainFeaturePlaylist{
-			PlaylistName:    pe.path,
-			SourceKind:      resolved.sourceKind,
-			DurationTicks:   pl.DurationTicks(),
-			Streams:         resolved.streams,
-			UniqueClipBytes: resolved.uniqueClipBytes,
-			UniqueClipCount: resolved.uniqueClipCount,
-			ClipInTimes:     resolved.inTimes,
-			ClipDurations:   resolved.durations,
+			resolved: resolved, PlaylistName: resolved.Path, SourceKind: resolved.Family, DurationTicks: resolved.Ticks,
+			UniqueClipBytes: resolved.UniqueBytes, UniqueClipCount: resolved.UniqueClips,
+		}
+		for _, item := range resolved.Items {
+			cand.Streams = append(cand.Streams, playlistStreamEntry(item.Path, m2tsByClip, ssifByClip))
+			cand.ClipInTimes = append(cand.ClipInTimes, int64(item.InTime))
+			cand.ClipDurations = append(cand.ClipDurations, int64(item.OutTime-item.InTime))
 		}
 		slog.DebugContext(ctx, "Blu-ray playlist candidate",
 			"playlist", pe.path,
@@ -203,49 +200,12 @@ func resolveMainFeature(ctx context.Context, rs io.ReadSeeker, files []isoFileEn
 	return best
 }
 
-type resolvedPlaylistStreams struct {
-	sourceKind      string
-	streams         []isoFileEntry
-	inTimes         []int64
-	durations       []int64
-	uniqueClipBytes uint64
-	uniqueClipCount int
-}
-
-// resolvePlaylistStreams resolves a playlist only if every PlayItem exists in
-// one source family. It preserves playlist order, including legitimate repeats,
-// while deduping only the scoring metrics.
-func resolvePlaylistStreams(ctx context.Context, pl *MPLSPlayList, byClip map[string]isoFileEntry, sourceKind string) (resolvedPlaylistStreams, bool) {
-	if len(pl.PlayItems) == 0 || len(byClip) == 0 {
-		return resolvedPlaylistStreams{}, false
+func playlistStreamEntry(name string, m2ts, ssif map[string]isoFileEntry) isoFileEntry {
+	stem := path.Base(name)
+	if strings.HasSuffix(stem, ".SSIF") {
+		return ssif[strings.TrimSuffix(stem, ".SSIF")]
 	}
-	out := resolvedPlaylistStreams{sourceKind: sourceKind}
-	seenClips := make(map[string]struct{})
-	extentsLeft := MaxPlaybackExtents
-	for _, it := range pl.PlayItems {
-		if ctx.Err() != nil {
-			return resolvedPlaylistStreams{}, false
-		}
-		name := strings.ToUpper(it.ClipName)
-		entry, ok := byClip[name]
-		if !ok || len(entry.extents) > extentsLeft {
-			return resolvedPlaylistStreams{}, false
-		}
-		extentsLeft -= len(entry.extents)
-		out.streams = append(out.streams, entry)
-		var dur int64
-		if it.OutTime > it.InTime {
-			dur = int64(it.OutTime - it.InTime)
-		}
-		out.inTimes = append(out.inTimes, int64(it.InTime))
-		out.durations = append(out.durations, dur)
-		if _, dup := seenClips[name]; !dup {
-			seenClips[name] = struct{}{}
-			out.uniqueClipBytes += entry.size
-		}
-	}
-	out.uniqueClipCount = len(seenClips)
-	return out, true
+	return m2ts[strings.TrimSuffix(stem, ".M2TS")]
 }
 
 // isBetterPlaylist returns true when cand should replace best. Score by

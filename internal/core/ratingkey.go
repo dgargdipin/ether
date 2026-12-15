@@ -20,7 +20,7 @@ import (
 //	KindEpisode     payload = show*10^7 + season*10^4 + ep  (show < 10^8, season < 1000, ep < 10^4)
 //	KindCollection  payload = tmdb collection id (franchise)
 //	KindSmart       payload = local smart-collection / generated hub id;
-//	                payloads 701*10^12 through 703*10^12 are reserved
+//	                payloads 600*10^12 through EphemeralSmartBase are reserved
 //	                for section-specific persisted collections;
 //	                payloads in [EphemeralSmartBase, EphemeralSmartEnd)
 //	                are reserved for ephemeral (in-memory, per-viewer)
@@ -29,8 +29,9 @@ import (
 //	                collections; database ids stay far below both
 //	KindPlaylist    payload = local playlist id
 //	KindExtra       payload = compact extra id from the extras registry
-//	KindLocal       payload = local file id (spike / test library), or
-//	                PluginKeyBase + seq for plugin items (spec §2.2)
+//	KindLocal       payload = local file id (spike / personal local_files.id),
+//	                PluginKeyBase + seq for plugin items (spec §2.2), or
+//	                LocalFolderKeyBase + id for personal folders
 type RatingKey int64
 
 type KeyKind int
@@ -84,9 +85,8 @@ func (k RatingKey) Allocated() bool {
 // condition so compiled key IN (...) predicates stay bounded.
 const MaxTitleRuleKeys = 500
 
-// PluginKeyBase and PluginKeyMaxSeq carve out the KindLocal payload range
-// [PluginKeyBase+1, PluginKeyBase+PluginKeyMaxSeq) for plugin items while
-// keeping every RatingKey below 2^53 (spec §2.2).
+// PluginKeyBase and LocalFolderKeyBase carve out non-overlapping KindLocal
+// payload ranges while keeping every RatingKey below 2^53 (spec §2.2).
 const (
 	PluginKeyBase   int64 = 5_000_000_000_000
 	PluginKeyMaxSeq int64 = 2_000_000_000_000
@@ -100,6 +100,11 @@ const (
 	PluginPartKeyBase int64 = 7_000_000_000_000
 	PluginPartStride  int64 = 10_000
 	PluginPartMaxSeq  int64 = 19_900_000
+
+	// LocalFolderKeyBase carves out personal-folder container RatingKeys above
+	// AllocatedEpisodeBase+AllocatedKeyMaxSeq while remaining strictly < 2^53.
+	LocalFolderKeyBase int64 = PluginPartKeyBase + PluginPartMaxSeq*PluginPartStride + AllocatedKeyMaxSeq
+	LocalFolderMaxSeq  int64 = 4_740_000
 )
 
 // PluginPersonIDBase and PluginPersonIDSpan carve out deterministic positive
@@ -128,6 +133,30 @@ func IsPluginPersonID(id int64) bool {
 	return id > PluginPersonIDBase && id < PluginPersonIDBase+PluginPersonIDSpan
 }
 
+// TMDB collection IDs are 32-bit. Reserve the high payload range for Plex's
+// virtual artists, using the existing indexed plugin-person ID as identity.
+// Libraries beyond the packed range use the same artist across visible sections.
+const spokenArtistBase int64 = 10_000_000_000_000
+
+func PluginArtistKey(lib LibraryID, person int64) RatingKey {
+	if !IsPluginPersonID(person) {
+		return 0
+	}
+	if lib >= 990 || lib < 0 {
+		lib = 0
+	}
+	return CollectionKey(spokenArtistBase + int64(lib)*PluginPersonIDSpan + person - PluginPersonIDBase)
+}
+
+func (key RatingKey) PluginArtist() (LibraryID, int64, bool) {
+	if key.Kind() != KindCollection || key.TMDB() < spokenArtistBase {
+		return 0, 0, false
+	}
+	slot := key.TMDB() - spokenArtistBase
+	person := PluginPersonIDBase + slot%PluginPersonIDSpan
+	return LibraryID(slot / PluginPersonIDSpan), person, IsPluginPersonID(person)
+}
+
 func MovieKey(tmdb int64) RatingKey    { return RatingKey(int64(KindMovie)*keyBase + tmdb) }
 func ShowKey(tmdb int64) RatingKey     { return RatingKey(int64(KindShow)*keyBase + tmdb) }
 func CollectionKey(id int64) RatingKey { return RatingKey(int64(KindCollection)*keyBase + id) }
@@ -142,6 +171,57 @@ func LocalKey(id int64) RatingKey {
 	return RatingKey(int64(KindLocal)*keyBase + id)
 }
 
+// LocalFolderKey builds a RatingKey for a personal folder node in
+// [1, LocalFolderMaxSeq).
+func LocalFolderKey(id int64) RatingKey {
+	if id < 1 || id >= LocalFolderMaxSeq {
+		panic(fmt.Sprintf("core.LocalFolderKey: id %d out of range [1, %d)", id, LocalFolderMaxSeq))
+	}
+	return RatingKey(int64(KindLocal)*keyBase + LocalFolderKeyBase + id)
+}
+
+// LocalFileID returns the local file id of a non-folder, non-plugin KindLocal
+// RatingKey.
+func (k RatingKey) LocalFileID() (int64, bool) {
+	if k.Kind() != KindLocal {
+		return 0, false
+	}
+	p := k.payload()
+	if p < 1 || p >= PluginKeyBase || p >= pluginChapterBase && p < pluginChapterBase+PluginPartMaxSeq*PluginPartStride {
+		return 0, false
+	}
+	return p, true
+}
+
+// LocalFolderID returns the folder id of a personal folder RatingKey.
+func (k RatingKey) LocalFolderID() (int64, bool) {
+	if k.Kind() != KindLocal {
+		return 0, false
+	}
+	p := k.payload()
+	if p <= LocalFolderKeyBase || p >= LocalFolderKeyBase+LocalFolderMaxSeq {
+		return 0, false
+	}
+	return p - LocalFolderKeyBase, true
+}
+
+// IsLocalFileKey reports whether k is a non-folder, non-plugin KindLocal file key.
+func (k RatingKey) IsLocalFileKey() bool {
+	_, ok := k.LocalFileID()
+	return ok
+}
+
+// IsLocalFolderKey reports whether k is a personal folder container RatingKey.
+func (k RatingKey) IsLocalFolderKey() bool {
+	_, ok := k.LocalFolderID()
+	return ok
+}
+
+// IsLocalPersonalKey reports whether k is a personal local file or folder RatingKey.
+func (k RatingKey) IsLocalPersonalKey() bool {
+	return k.IsLocalFileKey() || k.IsLocalFolderKey()
+}
+
 // PluginKey builds a plugin item RatingKey from a stored sequence number in
 // [1, PluginKeyMaxSeq) (spec §2.2).
 func PluginKey(seq int64) RatingKey {
@@ -154,7 +234,8 @@ func PluginKey(seq int64) RatingKey {
 // IsPluginKey reports whether k is a plugin item RatingKey or a synthetic
 // per-part RatingKey derived from a multi-part plugin item (spec §2.2).
 func (k RatingKey) IsPluginKey() bool {
-	return k.IsPluginItemKey() || k.IsPluginPartKey()
+	_, _, chapter := k.PluginChapter()
+	return k.IsPluginItemKey() || k.IsPluginPartKey() || chapter
 }
 
 // IsPluginItemKey reports whether k is a stored plugin_items RatingKey.
@@ -164,6 +245,29 @@ func (k RatingKey) IsPluginItemKey() bool {
 	}
 	p := k.payload()
 	return p > PluginKeyBase && p < PluginKeyBase+PluginKeyMaxSeq
+}
+
+// Plugin chapters have their own playback keys because they address time
+// ranges inside a file, while PluginPart keys address separate files.
+const pluginChapterBase int64 = 1_000_000_000_000
+
+func PluginChapterKey(parent RatingKey, index int) (RatingKey, bool) {
+	seq := parent.PluginSeq()
+	if seq < 1 || seq >= PluginPartMaxSeq || index < 0 || int64(index) >= PluginPartStride {
+		return 0, false
+	}
+	return LocalKey(pluginChapterBase + seq*PluginPartStride + int64(index)), true
+}
+
+func (k RatingKey) PluginChapter() (RatingKey, int, bool) {
+	if k.Kind() != KindLocal {
+		return 0, 0, false
+	}
+	n := k.payload() - pluginChapterBase
+	if n < PluginPartStride || n >= PluginPartMaxSeq*PluginPartStride {
+		return 0, 0, false
+	}
+	return PluginKey(n / PluginPartStride), int(n % PluginPartStride), true
 }
 
 // PluginPartKey builds a deterministic synthetic RatingKey for zero-based
@@ -216,8 +320,13 @@ func (k RatingKey) PluginSeq() int64 {
 
 // SectionCollectionKey gives a persisted smart collection a distinct Plex
 // identity per library. The reserved range is below ephemeral smart keys.
-const sectionCollectionBase int64 = 700_000_000_000_000
-const sectionCollectionStride int64 = 1_000_000_000_000
+const (
+	sectionCollectionBase   int64 = 700_000_000_000_000
+	sectionCollectionStride int64 = 1_000_000_000_000
+	pluginCollectionBase    int64 = 600_000_000_000_000
+	legacyPluginSectionBase int64 = sectionCollectionBase + 3*sectionCollectionStride
+	pluginCollectionStride  int64 = 10_000_000
+)
 
 func SectionCollectionKey(k RatingKey, t MediaType) RatingKey {
 	if k.Kind() != KindSmart || k.payload() <= 0 || k.payload() >= sectionCollectionStride {
@@ -230,16 +339,68 @@ func SectionCollectionKey(k RatingKey, t MediaType) RatingKey {
 	case TypeShow:
 		n = 2
 	default:
+		// Plugin collection views use the canonical collection key. Their
+		// content kind comes from the library view, never a process-local ID.
 		return k
 	}
 	return SmartKey(sectionCollectionBase + n*sectionCollectionStride + k.payload())
 }
 
+// PluginSectionCollectionKey encodes the assigned library ID and collection ID
+// directly, so the key is independent of manifest registration and process state.
+func PluginSectionCollectionKey(k RatingKey, id LibraryID) RatingKey {
+	if k.Kind() != KindSmart || k.payload() <= 0 || k.payload() >= pluginCollectionStride ||
+		id <= 0 || int64(id) >= (sectionCollectionBase-pluginCollectionBase)/pluginCollectionStride {
+		return k
+	}
+	return SmartKey(pluginCollectionBase + int64(id)*pluginCollectionStride + k.payload())
+}
+
+// PluginCollectionSection identifies a stable library scope encoded in a key.
+func (k RatingKey) PluginCollectionSection() (RatingKey, LibraryID, bool) {
+	if k.Kind() == KindSmart && k.payload() >= pluginCollectionBase && k.payload() < sectionCollectionBase {
+		raw := k.payload() - pluginCollectionBase
+		library, id := raw/pluginCollectionStride, raw%pluginCollectionStride
+		if library > 0 && id > 0 {
+			return SmartKey(id), LibraryID(library), true
+		}
+	}
+	return k, 0, false
+}
+
+// LegacyPluginCollectionSection recognizes keys issued by the hash-slot encoder.
+func (k RatingKey) LegacyPluginCollectionSection() (RatingKey, int64, bool) {
+	if k.Kind() == KindSmart && k.payload() >= legacyPluginSectionBase && k.payload() < EphemeralSmartBase {
+		raw := k.payload() - legacyPluginSectionBase
+		if id := raw % pluginCollectionStride; id != 0 {
+			return SmartKey(id), raw / pluginCollectionStride, true
+		}
+	}
+	return k, 0, false
+}
+
+// LegacyPluginSectionSlots is the size of the historical linear-probing range.
+const LegacyPluginSectionSlots = (EphemeralSmartBase - legacyPluginSectionBase) / pluginCollectionStride
+
+// LegacyPluginSectionSlot is the initial slot assigned by the historical encoder.
+func LegacyPluginSectionSlot(kind MediaType) int64 {
+	sum := sha256.Sum256([]byte("plugin-section:" + string(kind)))
+	return int64(binary.BigEndian.Uint64(sum[:8]) % uint64(LegacyPluginSectionSlots))
+}
+
 func (k RatingKey) CollectionSection() (RatingKey, MediaType) {
+	if base, slot, ok := k.LegacyPluginCollectionSection(); ok {
+		return base, MediaType("legacy-plugin-slot:" + strconv.FormatInt(slot, 10))
+	}
+	if base, id, ok := k.PluginCollectionSection(); ok {
+		return base, MediaType("library:" + strconv.FormatInt(int64(id), 10))
+	}
 	if k.Kind() != KindSmart {
 		return k, ""
 	}
-	p := k.payload() - sectionCollectionBase
+	raw := k.payload()
+
+	p := raw - sectionCollectionBase
 	if p <= sectionCollectionStride || p >= 3*sectionCollectionStride {
 		return k, ""
 	}
@@ -284,6 +445,9 @@ func EpisodeKey(show int64, season, episode int) RatingKey {
 }
 
 func (k RatingKey) Kind() KeyKind {
+	if k.PrerollAttemptID() != 0 {
+		return KindExtra
+	}
 	if k > RatingKey(AllocatedEpisodeBase) && k < RatingKey(AllocatedEpisodeBase+AllocatedKeyMaxSeq) {
 		return KindEpisode
 	}
@@ -374,7 +538,8 @@ func (k RatingKey) IsTitleKey() bool {
 	case KindMovie, KindShow:
 		return true
 	case KindLocal:
-		return k.payload() > 0 && k.payload() < PluginKeyBase
+		_, ok := k.LocalFileID()
+		return ok
 	}
 	return false
 }

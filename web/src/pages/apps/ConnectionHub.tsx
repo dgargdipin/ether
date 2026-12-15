@@ -574,10 +574,7 @@ export function ServerAddressPanel({
   );
 
   return (
-    <SettingsSection
-      title={t("Server address")}
-      description={t("Ether's main address for this console and shared-port apps.")}
-    >
+    <SettingsSection title={t("Server address")}>
       {resolvedError ? (
         <ErrorPanel error={resolvedError} onRetry={() => void reloadConfig()} />
       ) : !resolvedConfig ? (
@@ -930,7 +927,7 @@ export function AppAddressCard({
                 to="/recommendations"
                 className="text-sm font-medium text-primary hover:underline"
               >
-                {t("Change what viewers see first → Home screens")}
+                {t("Change what viewers see first → Home Screens")}
               </Link>
             </>
           ) : null}
@@ -1042,7 +1039,7 @@ export function AppAddressCard({
 
       {editableDedicatedPort ? (
         <SettingsRow
-          setting="port"
+          setting="apps-app-port"
           title={<label htmlFor={`${id}-port`}>{t("Port")}</label>}
           description={t("Default port is {port}. Saving switches the listener right away.", {
             port: String(info.descriptor.defaultPort ?? ""),
@@ -1118,7 +1115,7 @@ export function AppAddressCard({
         </>
       ) : velaPort ? (
         <SettingsRow
-          setting="port"
+          setting="apps-app-port"
           title={t("Port")}
           description={
             velaPort.port && !velaPort.serveOnMainPort

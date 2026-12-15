@@ -20,6 +20,14 @@ import (
 	"time"
 )
 
+const (
+	discordTextLimit     = 1900
+	slackTextLimit       = 3900
+	telegramTextLimit    = 4000
+	pushoverMessageLimit = 1024
+	ntfyDigestBytes      = 4096
+)
+
 // pushoverEndpoint is the Pushover Messages API URL; overridable in tests.
 var pushoverEndpoint = "https://api.pushover.net/1/messages.json"
 
@@ -125,7 +133,7 @@ func cleanHeaderValue(s string) string {
 func deliverDiscord(ctx context.Context, s *Service, c Channel, e Event) error {
 	if !hasRichEmbed(e) {
 		return postJSON(ctx, s, c.Secret("endpoint"),
-			map[string]any{"content": clip(e.Title+"\n"+e.Message, 1900), "allowed_mentions": map[string]any{"parse": []string{}}},
+			map[string]any{"content": clip(e.Title+"\n"+e.Message, discordTextLimit), "allowed_mentions": map[string]any{"parse": []string{}}},
 			bearerHeaders(c))
 	}
 	embed := map[string]any{
@@ -179,7 +187,7 @@ func deliverDiscord(ctx context.Context, s *Service, c Channel, e Event) error {
 func deliverSlack(ctx context.Context, s *Service, c Channel, e Event) error {
 	if !hasRichEmbed(e) {
 		return postJSON(ctx, s, c.Secret("endpoint"),
-			map[string]string{"text": clip(e.Title+"\n"+e.Message, 3900)}, bearerHeaders(c))
+			map[string]string{"text": clip(e.Title+"\n"+e.Message, slackTextLimit)}, bearerHeaders(c))
 	}
 	att := map[string]any{
 		"title": clip(e.Title, 256),
@@ -223,7 +231,7 @@ func deliverSlack(ctx context.Context, s *Service, c Channel, e Event) error {
 	}
 	return postJSON(ctx, s, c.Secret("endpoint"),
 		map[string]any{
-			"text":        clip(e.Title+"\n"+e.Message, 3900),
+			"text":        clip(e.Title+"\n"+e.Message, slackTextLimit),
 			"attachments": []map[string]any{att},
 		}, bearerHeaders(c))
 }
@@ -235,7 +243,7 @@ func deliverTelegram(ctx context.Context, s *Service, c Channel, e Event) error 
 		text += "\n" + u
 	}
 	return postJSON(ctx, s, endpoint,
-		map[string]string{"chat_id": c.Setting("target"), "text": clip(text, 4000)}, nil)
+		map[string]string{"chat_id": c.Setting("target"), "text": clip(text, telegramTextLimit)}, nil)
 }
 
 func deliverGotify(ctx context.Context, s *Service, c Channel, e Event) error {
@@ -294,7 +302,7 @@ func deliverPushover(ctx context.Context, s *Service, c Channel, e Event) error 
 		"token":   c.Secret("token"),
 		"user":    c.Secret("user"),
 		"title":   clip(e.Title, 250),
-		"message": clip(e.Message, 1024),
+		"message": clip(e.Message, pushoverMessageLimit),
 	}
 	if dev := strings.TrimSpace(c.Setting("device")); dev != "" {
 		payload["device"] = dev

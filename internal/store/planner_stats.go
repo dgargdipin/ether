@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 )
 
 // Planner statistics.
@@ -152,19 +154,36 @@ func AnalyzeFull(ctx context.Context, db *sql.DB, names ...string) error {
 // writer that gives up here fails exactly as it did at 10 s before #407.
 const maintenanceHold = 10 * time.Minute
 
+var dbGates sync.Map // weak.Pointer[sql.DB] -> *writeGate
+
 // gateOfDB is db's write gate, or nil where writes are ungated
 // (PostgreSQL, in-memory). The gate outlives the connection used to
-// find it: gates are process-wide per database file.
+// find it: gates are process-wide per database file. The result is
+// cached per *sql.DB so hot callers (BackgroundWrite) do not check out
+// pooled connections or open extra SQLite connections during a burst.
 func gateOfDB(ctx context.Context, db *sql.DB) *writeGate {
 	if db == nil {
 		return nil
+	}
+	if _, ok := db.Driver().(*stmtDriver); !ok {
+		return nil
+	}
+	key := weak.Make(db)
+	if v, ok := dbGates.Load(key); ok {
+		return v.(*writeGate)
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil
 	}
-	defer conn.Close()
-	return connGate(conn)
+	gate := connGate(conn)
+	_ = conn.Close()
+	if _, loaded := dbGates.LoadOrStore(key, gate); !loaded {
+		runtime.AddCleanup(db, func(k weak.Pointer[sql.DB]) {
+			dbGates.Delete(k)
+		}, key)
+	}
+	return gate
 }
 
 // MaintenanceHold marks db as under startup or maintenance work that

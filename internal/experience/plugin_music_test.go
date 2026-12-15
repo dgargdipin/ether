@@ -316,3 +316,51 @@ func TestPluginListChildrenKeepListOrder(t *testing.T) {
 		}
 	}
 }
+
+type collectionPlaylistFixture struct {
+	spyMusicPluginLibraries
+	granted map[core.RatingKey]bool
+	probes  int
+}
+
+func (f *collectionPlaylistFixture) MembersOf(_ context.Context, _ core.Library, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	f.probes++
+	out := make(map[core.RatingKey]bool)
+	for _, key := range keys {
+		out[key] = f.granted[key]
+	}
+	return out, nil
+}
+
+func TestPluginCollectionPlaylistChildrenAndArtworkUseExactGrants(t *testing.T) {
+	home := core.Library{ID: 9, Source: core.LibraryPlugin, PluginID: "music", KindKey: "tracks"}
+	curated := core.Library{ID: 10, Source: core.LibraryCollection, PluginID: home.PluginID, KindKey: home.KindKey, CollectionID: 24}
+	playlist := core.Title{Key: core.PluginKey(1), MediaRole: core.MediaRolePlaylist}
+	one, two := core.Title{Key: core.PluginKey(2)}, core.Title{Key: core.PluginKey(3)}
+	fixture := &collectionPlaylistFixture{
+		spyMusicPluginLibraries: spyMusicPluginLibraries{
+			fakePluginLibraries: fakePluginLibraries{libs: []core.Library{home, curated}},
+			browsePage:          PluginBrowsePage{Items: []core.Title{playlist}},
+			children:            map[core.RatingKey][]core.Title{playlist.Key: {one, two}},
+		},
+		granted: map[core.RatingKey]bool{playlist.Key: true, one.Key: true},
+	}
+	viewer := &core.User{ID: 23, AllowedLibraries: []core.LibraryID{curated.ID}}
+	svc := &Service{d: ServiceDeps{
+		PluginLibraries: fixture,
+		LibraryPresentation: func(core.Presentations, core.MediaType) (core.MediaType, string, bool) {
+			return core.TypeMovie, "music", true
+		},
+	}}
+	page, err := svc.pluginChildren(t.Context(), viewer, playlist.Key, frontend.ItemQuery{Limit: 20})
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Key != one.Key {
+		t.Fatalf("playlist children = %+v, %v", page, err)
+	}
+	fixture.probes = 0
+	allowed := svc.allowedPluginViews(t.Context(), viewer, map[core.RatingKey]PluginItemView{
+		one.Key: {Title: one, Library: home}, two.Key: {Title: two, Library: home},
+	}, nil)
+	if fixture.probes != 1 || !allowed[one.Key] || allowed[two.Key] {
+		t.Fatalf("batched artwork grants = %v with %d probes", allowed, fixture.probes)
+	}
+}

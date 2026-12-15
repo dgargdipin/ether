@@ -74,6 +74,8 @@ type Bus struct {
 	nextID uint64
 	subs   map[uint64]*Subscription
 
+	playbackAttempts playbackAttempts
+
 	published atomic.Uint64
 	dropped   atomic.Uint64
 }
@@ -183,6 +185,8 @@ func (b *Bus) SubscribeFunc(ctx context.Context, opts SubscriptionOptions, fn fu
 
 // Publish dispatches ev to every matching subscriber without ever blocking.
 // Missing ID, OccurredAt, Node, Source, Version and Payload fields are defaulted.
+// Publish reads the caller's payload until it returns. Each delivery and drop
+// callback receives its own payload bytes.
 func (b *Bus) Publish(ev Envelope) {
 	if b == nil {
 		return
@@ -200,14 +204,7 @@ func (b *Bus) Publish(ev Envelope) {
 		ev.Source = SourceBuiltin
 	}
 	if ev.Version <= 0 {
-		if b.opts.Registry != nil {
-			if s, ok := b.opts.Registry.Get(ev.Type); ok {
-				ev.Version = s.Version
-			}
-		}
-		if ev.Version <= 0 {
-			ev.Version = 1
-		}
+		ev.Version = b.opts.Registry.publicationVersion(ev.Type)
 	}
 	if len(ev.Payload) == 0 {
 		ev.Payload = json.RawMessage(`{}`)
@@ -218,6 +215,7 @@ func (b *Bus) Publish(ev Envelope) {
 		b.mu.RUnlock()
 		return
 	}
+	b.markPlaybackAttempt(&ev)
 	b.published.Add(1)
 	targets := make([]*Subscription, 0, len(b.subs))
 	for _, sub := range b.subs {
@@ -243,7 +241,7 @@ func (b *Bus) Publish(ev Envelope) {
 				)
 			}
 			if b.opts.OnDrop != nil {
-				b.opts.OnDrop(sub.name, ev)
+				b.opts.OnDrop(sub.name, ev.clone())
 			}
 		}
 	}
@@ -251,11 +249,6 @@ func (b *Bus) Publish(ev Envelope) {
 
 // PublishTyped marshals payload into an Envelope and publishes it non-blockingly.
 func (b *Bus) PublishTyped(eventType string, payload any, opts ...EnvelopeOption) error {
-	if b != nil && b.opts.Registry != nil {
-		if s, ok := b.opts.Registry.Get(eventType); ok && s.Version > 0 {
-			opts = append([]EnvelopeOption{WithVersion(s.Version)}, opts...)
-		}
-	}
 	ev, err := NewEnvelope(eventType, payload, opts...)
 	if err != nil {
 		return err
@@ -354,7 +347,7 @@ func (s *Subscription) tryDeliver(ev Envelope) bool {
 		return true
 	}
 	select {
-	case s.ch <- ev:
+	case s.ch <- ev.clone():
 		s.delivered.Add(1)
 		return true
 	default:

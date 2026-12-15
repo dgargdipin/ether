@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 )
 
 // AllDebrid API v4 / v4.1 (https://api.alldebrid.com). Bearer API key plus
@@ -74,8 +75,9 @@ type adMagnet struct {
 	} `json:"error"`
 }
 
-func (p *allDebrid) do(ctx context.Context, r apiRequest) (json.RawMessage, error) {
-	return pacedCall(ctx, p.pace, r, r.path == "/v4/magnet/upload", func(ctx context.Context, r apiRequest) (json.RawMessage, error) {
+func (p *allDebrid) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retErr error) {
+	defer scrubProviderError(ctx, &retErr, p.key)
+	return pacedCall(ctx, p.pace, r, endpointClass(r) == "add", func(ctx context.Context, r apiRequest) (json.RawMessage, error) {
 		return p.request(ctx, r)
 	})
 }
@@ -96,12 +98,12 @@ func (p *allDebrid) request(ctx context.Context, r apiRequest) (json.RawMessage,
 	}
 	var env adEnvelope
 	derr := decodeJSON("alldebrid", body, &env)
-	if derr == nil && env.Status == "success" {
-		if r.path == "/v4/magnet/upload" {
+	if status >= 200 && status < 300 && derr == nil && env.Status == "success" {
+		if endpointClass(r) == "add" {
 			if ms := adMagnets(env.Data); len(ms) > 0 && ms[0].Error != nil {
 				e := ms[0].Error
 				logProviderResponse(ctx, p.key, status, e.Code, e.Message)
-				return nil, adRequestError(r.path, status, e.Code, cleanDiagnostic(e.Message, p.key))
+				return nil, adRequestError(r.path, status, e.Code, cleanProviderDiagnostic(ctx, e.Message, p.key))
 			}
 		}
 		return env.Data, nil
@@ -110,7 +112,7 @@ func (p *allDebrid) request(ctx context.Context, r apiRequest) (json.RawMessage,
 		return nil, derr
 	}
 	logProviderResponse(ctx, p.key, status, env.Error.Code, env.Error.Message)
-	return nil, adRequestError(r.path, status, env.Error.Code, cleanDiagnostic(env.Error.Message, p.key))
+	return nil, adRequestError(r.path, status, env.Error.Code, cleanProviderDiagnostic(ctx, env.Error.Message, p.key))
 }
 
 func adRequestError(path string, status int, code, msg string) error {
@@ -140,6 +142,10 @@ func adError(status int, code, msg string) error {
 	case code == "MAGNET_TOO_MANY_ACTIVE":
 		// The account's active-magnet slots are full: nothing new is added.
 		return fmt.Errorf("alldebrid: %s: %w", msg, ErrDownloadLimit)
+	case code == "MAGNET_TOO_MANY":
+		// AllDebrid's account-full error: the account holds as many magnets
+		// as it may. Nothing new is added, but the account still answers.
+		return fmt.Errorf("alldebrid: %s: %w", msg, ErrStoredLimit)
 	case strings.Contains(code, "TOO_MANY") || strings.Contains(code, "RATE") || code == "LINK_HOST_LIMIT_REACHED":
 		return fmt.Errorf("alldebrid: %s: %w", msg, ErrRateLimited)
 	case code == "MAGNET_TOO_LARGE" || code == "MAGNET_MAGNET_TOO_BIG":
@@ -163,11 +169,15 @@ func (p *allDebrid) CheckCached(context.Context, []string) (map[string]bool, err
 func adMagnets(data json.RawMessage) []adMagnet {
 	var wrap struct {
 		Magnets json.RawMessage `json:"magnets"`
+		Files   json.RawMessage `json:"files"` // torrent upload returns the same fields
 	}
 	if json.Unmarshal(data, &wrap) != nil {
 		return nil
 	}
 	t := bytes.TrimSpace(wrap.Magnets)
+	if len(t) == 0 {
+		t = bytes.TrimSpace(wrap.Files)
+	}
 	if len(t) == 0 {
 		return nil
 	}
@@ -239,22 +249,36 @@ func adMagnetList(data json.RawMessage) ([]adListed, error) {
 }
 
 func (p *allDebrid) Find(ctx context.Context, hash string) (string, error) {
-	if lowPriority(ctx) {
+	if !shadowed(ctx, lane.SiteADFind, lane.ListRead, lane.AddOnly, !lowPriority(ctx)) {
 		return p.list.known(p.opts.Now(), hash), nil
 	}
-	return p.list.find(ctx, p.opts.Now(), hash, func(ctx context.Context) (map[string]string, error) {
-		data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status"})
-		if err != nil {
-			return nil, err
+	return p.list.find(ctx, p.opts.Now(), hash, p.loadList)
+}
+
+func (p *allDebrid) findBackground(ctx context.Context, hash string) string {
+	return p.list.background(ctx, p.opts.Now(), hash, p.loadList)
+}
+
+func (p *allDebrid) loadList(ctx context.Context) (map[string]string, error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status"})
+	if err != nil {
+		return nil, err
+	}
+	magnets, err := adMagnetList(data)
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]string)
+	for _, mg := range magnets {
+		if mg.ID == "" || mg.StatusCode == nil || *mg.StatusCode > adStatusReady {
+			continue
 		}
-		m := map[string]string{}
-		for _, mg := range adMagnets(data) {
-			if mg.StatusCode == adStatusReady {
-				m[strings.ToLower(mg.Hash)] = mg.ID.String()
-			}
+		hash := strings.ToLower(mg.Hash)
+		if m[hash] == "" || *mg.StatusCode == adStatusReady {
+			m[hash] = mg.ID.String()
 		}
-		return m, nil
-	})
+	}
+	return m, nil
 }
 
 // findHeld looks the hash up on the account in any state, bypassing the
@@ -358,6 +382,7 @@ func (p *allDebrid) Acquire(ctx context.Context, req AcquireRequest) (*Acquired,
 }
 
 func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, err error) {
+	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var perr error
 		req, perr = prepareAcquire(ctx, p, req, false)
@@ -372,7 +397,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		// An upload of a hash the account already holds can answer with the
 		// existing magnet's id, indistinguishable from a fresh add. Look the
 		// hash up first so another app's live magnet is reused, not removed.
-		if !mayTrialAdd(ctx) {
+		if !addAllowed(ctx, lane.SiteADAcquire, lane.AddOnly) {
 			return nil, errBackgroundUndecided
 		}
 		if id, ready, failed, err = p.findHeld(ctx, req.InfoHash); err != nil {
@@ -380,7 +405,11 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		}
 	}
 	if id == "" {
-		data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/v4/magnet/upload", form: url.Values{"magnets[]": {req.Magnet}}})
+		add := apiRequest{method: http.MethodPost, path: "/v4/magnet/upload", form: url.Values{"magnets[]": {req.Magnet}}}
+		if len(req.torrentData) > 0 {
+			add = torrentUpload("/v4/magnet/upload/file", "files[]", req.torrentData)
+		}
+		data, err := p.do(ctx, add)
 		if errors.Is(err, errDuplicateTorrent) {
 			id, ready, _, err = p.findHeld(ctx, req.InfoHash)
 			if err == nil && id == "" {
@@ -401,19 +430,13 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			added = !slices.Contains(failed, id)
 		}
 	}
-	cleanup := func() bool {
-		if added && req.RemoveUncached {
-			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			if req.mayRemove(rctx, id) {
-				return p.Remove(rctx, id) == nil
-			}
-		}
-		return false
-	}
+	cleanup := func() bool { return req.cleanupAdded(ctx, added, id, p.Remove) }
 	for polls := 0; !ready && polls < p.opts.ReadyPolls; polls++ {
 		st, err := p.status(ctx, id)
 		if err != nil {
+			if errors.Is(err, ErrGone) {
+				p.list.forget(id)
+			}
 			return nil, err
 		}
 		if st.StatusCode == adStatusReady {
@@ -422,6 +445,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		}
 		if st.StatusCode > adStatusReady { // 5+ are errors
 			logProviderResponse(ctx, p.key, http.StatusOK, strconv.Itoa(st.StatusCode), "magnet failed")
+			p.list.forget(id)
 			cleanup()
 			var verdict error
 			switch st.StatusCode {
@@ -449,6 +473,9 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 	}
 	files, err := p.files(ctx, id)
 	if err != nil {
+		if errors.Is(err, ErrGone) {
+			p.list.forget(id)
+		}
 		return nil, err
 	}
 	chosen, err := req.Choose(files)
@@ -472,6 +499,9 @@ func (p *allDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 		}
 		files, err := p.files(ctx, h.TorrentID)
 		if err != nil {
+			if errors.Is(err, ErrGone) {
+				p.list.forget(h.TorrentID)
+			}
 			return DirectLink{}, err
 		}
 		f, err := sameFile(Payload{Path: h.Path, Size: h.Size})(files)

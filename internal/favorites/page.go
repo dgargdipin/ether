@@ -57,6 +57,66 @@ func roleOf(ctx context.Context, o Options, subject Subject) string {
 	return o.TitleRole(ctx, key)
 }
 
+// RepairTitleRoles fills missing roles for just the items whose metadata
+// was published. Blank rows are located through the title key index.
+func (s *Service) RepairTitleRoles(ctx context.Context, keys []core.RatingKey) error {
+	if s.o.TitleRole == nil || len(keys) == 0 {
+		return nil
+	}
+	for start := 0; start < len(keys); start += 200 {
+		chunk := keys[start:min(start+200, len(keys))]
+		args := make([]any, len(chunk))
+		for i, key := range chunk {
+			args[i] = key.String()
+		}
+		rows, err := s.o.DB.QueryContext(ctx, `SELECT DISTINCT subject_id FROM favorites_items
+			WHERE kind='title' AND role='' AND subject_id IN (`+store.Placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if err := s.repairRoles(ctx, ids); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) repairRoles(ctx context.Context, ids []string) error {
+	for _, id := range ids {
+		role := roleOf(ctx, s.o, Subject{Kind: KindTitle, ID: id})
+		if role == "" {
+			continue
+		}
+		res, err := s.o.DB.ExecContext(ctx, `UPDATE favorites_items SET role=?
+			WHERE kind='title' AND subject_id=? AND role=''`, role, id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			s.gen.Add(1)
+		}
+	}
+	return nil
+}
+
 // BackfillRoles assigns roles to title favorites written before roles were
 // recorded. It runs during startup, after stored media kinds are available.
 func (s *Service) BackfillRoles(ctx context.Context) error {
@@ -85,14 +145,8 @@ func (s *Service) BackfillRoles(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for _, id := range ids {
-			role := roleOf(ctx, s.o, Subject{Kind: KindTitle, ID: id})
-			if role == "" {
-				continue
-			}
-			if _, err := s.o.DB.ExecContext(ctx, `UPDATE favorites_items SET role=? WHERE kind='title' AND subject_id=? AND role=''`, role, id); err != nil {
-				return err
-			}
+		if err := s.repairRoles(ctx, ids); err != nil {
+			return err
 		}
 		if len(ids) < batch {
 			return nil

@@ -3,6 +3,7 @@ package liveevents
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -360,8 +361,8 @@ func TestHubDiffingUpdatedAtAndContentHash(t *testing.T) {
 		t.Fatalf("stale update emitted %d updates, want 0", len(changed))
 	}
 
-	// 4. Real score change even when plugin forgot to bump updatedAt -> emitted AND updatedAt advances.
-	evChanged := sampleEvent("g1", core.LiveEventStateIn, "21", "10", "2026-11-22T18:05:00Z")
+	// 4. A correction at the latest source timestamp emits a newer delivery revision.
+	evChanged := sampleEvent("g1", core.LiveEventStateIn, "21", "10", evSame.UpdatedAt)
 	if changed := hub.ingestEvents("plug.a", "scores", []core.LiveEvent{evChanged}, false); len(changed) != 1 {
 		t.Fatalf("score change emitted %d updates, want 1", len(changed))
 	}
@@ -553,7 +554,7 @@ func TestHubSpoilerFilteringAndPerViewerReveal(t *testing.T) {
 
 	// Subsequent detail fetch for Alice is unmasked; Bob is STILL masked!
 	detAlice, err := hub.GetDetail(ctx, alice, "plug.a:scores:g1")
-	if err != nil || detAlice.Spoiler || len(detAlice.Plays) != 1 || detAlice.Competitors[0].Score != "24" {
+	if err != nil || detAlice.Spoiler || len(detAlice.Plays) != 1 || detAlice.Competitors[0].Score != "31" {
 		t.Fatalf("Alice detail after reveal = %+v, err=%v", detAlice, err)
 	}
 	detBob, err := hub.GetDetail(ctx, bob, "plug.a:scores:g1")
@@ -995,5 +996,103 @@ func TestHubAlertsObserveOneBatchAfterFanout(t *testing.T) {
 	hub.ingestEvents("plug", "feed", batch, false)
 	if calls != 1 {
 		t.Fatalf("batch hook called %d times, want 1", calls)
+	}
+}
+
+func TestFetchEventsWaiterCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := newFakePluginSource(FeedInfo{PluginID: "example.sport", FeedID: "main", MinIntervalSec: 15})
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		src.handler = func(ctx context.Context, _ string, _ plugins.Request) (plugins.Response, error) {
+			close(entered)
+			select {
+			case <-ctx.Done():
+				return plugins.Response{}, ctx.Err()
+			case <-release:
+				return plugins.Response{Status: http.StatusOK, Body: []byte(`{"events":[]}`)}, nil
+			}
+		}
+		hub := NewHub(Options{Source: src})
+		defer hub.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { _, err := hub.FetchEvents(ctx, "example.sport", "main", EventQuery{}); first <- err }()
+		<-entered
+		go func() { _, err := hub.FetchEvents(t.Context(), "example.sport", "main", EventQuery{}); second <- err }()
+		synctest.Wait()
+		cancel()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Errorf("first result = %v", err)
+		}
+		synctest.Wait()
+		close(release)
+		if err := <-second; err != nil {
+			t.Errorf("healthy waiter got %v", err)
+		}
+	})
+}
+
+func TestSpoilerPreferenceReadFailureMasksScores(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,created_at,updated_at) VALUES(901,901,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	writer := NewHub(Options{DB: db})
+	defer writer.Close()
+	if err := writer.SetSpoilerFree(ctx, 901, true); err != nil {
+		t.Fatal(err)
+	}
+	reader := NewHub(Options{DB: db})
+	defer reader.Close()
+	viewer := &core.Viewer{ID: 901}
+	ev := sampleEvent("example.sport:main:game", core.LiveEventStatePost, "34", "29", "2026-12-08T12:00:00Z")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := reader.ApplySpoilers(ctx, viewer, []core.LiveEvent{ev})
+	if got[0].Competitors[0].Score != "" {
+		t.Errorf("cold policy read with failed database returned score %q", got[0].Competitors[0].Score)
+	}
+}
+
+func TestRevealPreservesEarlierRevealsOnColdCache(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,created_at,updated_at) VALUES(901,901,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	clock := newFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	old := NewSpoilerStore(db, clock, nil)
+	if err := old.Reveal(ctx, 901, "example.sport:main:first"); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewSpoilerStore(db, clock, nil)
+	if err := restarted.Reveal(ctx, 901, "example.sport:main:second"); err != nil {
+		t.Fatal(err)
+	}
+	revealed, err := restarted.IsRevealed(ctx, 901, "example.sport:main:first")
+	if err != nil || !revealed {
+		t.Fatalf("earlier reveal = %v, %v", revealed, err)
+	}
+}
+
+func TestChannelOnlyTieBreakUsesAlertEntityMatching(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	key := "example.sport:main:team:owls"
+	parsed, _ := ParseEntityKey(key)
+	for _, c := range []core.LiveEventCompetitor{{ID: "owls", EntityID: "team:owls"}, {ID: "owls"}, {ID: "owls", EntityID: "owls"}} {
+		first := sampleEvent("example.sport:main:a", core.LiveEventStateIn, "1", "0", now.Format(time.RFC3339))
+		first.Competitors[0] = c
+		first.MatchHints = &core.LiveEventMatchHints{Callsigns: []string{"ESPN"}}
+		second := first.Clone()
+		second.ID = "example.sport:main:b"
+		second.Competitors[0] = core.LiveEventCompetitor{ID: "cats", EntityID: "cats"}
+		ref := matchChannelOnlyToEvents(GuideCandidate{ChannelName: "ESPN"}, []core.LiveEvent{first, second}, []string{key}, now)
+		alert := EventMatchesEntityKey(first, parsed)
+		if !alert || ref == nil || ref.ID != first.ID {
+			t.Errorf("competitor %+v: alert match=%v, channel match=%v", c, alert, ref)
+		}
 	}
 }

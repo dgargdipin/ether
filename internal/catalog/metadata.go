@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -37,10 +36,6 @@ func (c *Catalog) RegisterMetadataProvider(id string, provider core.MetadataProv
 	c.metadataProviders[id] = &metadataRegistration{provider}
 }
 
-// MaterializeMetadata is called by collection/row builds, not by Get, Browse or
-// Search. Existing canonical titles are reused without replacing their data.
-// New records are available to the requesting collection but are not admitted
-// to the global browse library just because a provider returned them.
 // HasMetadataRef reports whether a provider metadata reference is already
 // cached locally in catalog_metadata_refs.
 func (c *Catalog) HasMetadataRef(ctx context.Context, provider string, typ core.MediaType, resourceID string) bool {
@@ -48,6 +43,40 @@ func (c *Catalog) HasMetadataRef(ctx context.Context, provider string, typ core.
 	return c.db.QueryRowContext(ctx, `SELECT key FROM catalog_metadata_refs WHERE provider=? AND type=? AND resource_id=?`, provider, string(typ), resourceID).Scan(&cached) == nil
 }
 
+// CachedMetadataMatch resolves the standard IDs in a list entry against
+// Ether's own catalogue before the list asks its add-on for title details.
+func (c *Catalog) CachedMetadataMatch(ctx context.Context, typ core.MediaType, ids core.IDs) core.RatingKey {
+	if typ != core.TypeMovie && typ != core.TypeShow {
+		return 0
+	}
+	var key core.RatingKey
+	if ids.TMDB > 0 {
+		key = core.MovieKey(ids.TMDB)
+		if typ == core.TypeShow {
+			key = core.ShowKey(ids.TMDB)
+		}
+	} else {
+		var match identityMatch
+		var err error
+		key, match, err = findTitleIdentity(ctx, c.db, typ, ids, 0)
+		if err != nil || !match.compatible() {
+			return 0
+		}
+	}
+	if key == 0 {
+		return 0
+	}
+	title, err := c.StoredTitle(ctx, key)
+	if err == nil && c.visibleTitle(title) && title.Type == typ && metadataMatches(title, ids) {
+		return key
+	}
+	return 0
+}
+
+// MaterializeMetadata is called by collection/row builds, not by Get, Browse or
+// Search. Existing canonical titles are reused without replacing their data.
+// New records are available to the requesting collection but are not admitted
+// to the global browse library just because a provider returned them.
 func (c *Catalog) MaterializeMetadata(ctx context.Context, provider string, req core.MetadataRequest) (*core.Title, error) {
 	if req.ID == "" || len(req.ID) > 2048 || (req.Type != core.TypeMovie && req.Type != core.TypeShow) {
 		return nil, fmt.Errorf("metadata: unsupported or missing identity")
@@ -106,7 +135,7 @@ func (c *Catalog) MaterializeMetadata(ctx context.Context, provider string, req 
 		if title.Type == core.TypeShow {
 			canonical = core.ShowKey(title.IDs.TMDB)
 		}
-		if canonical.TMDB() != title.IDs.TMDB {
+		if canonical.Kind() != sourceTitleKind(title.Type) || canonical.TMDB() != title.IDs.TMDB {
 			return nil, fmt.Errorf("metadata: canonical ID is out of range")
 		}
 		if title.Key != 0 && title.Key != canonical {
@@ -126,8 +155,8 @@ func (c *Catalog) MaterializeMetadata(ctx context.Context, provider string, req 
 		}
 		existing, err := c.StoredTitle(ctx, canonical)
 		if err == nil {
-			if (existing.IDs.IMDB != "" && record.IDs.IMDB != "" && existing.IDs.IMDB != record.IDs.IMDB) || (existing.IDs.TVDB > 0 && record.IDs.TVDB > 0 && existing.IDs.TVDB != record.IDs.TVDB) {
-				return nil, fmt.Errorf("metadata: provider conflicts with existing catalogue identity")
+			if !matchIdentity(existing.IDs, record.IDs).compatible() {
+				return nil, core.ErrMetadataIdentity
 			}
 			if (existing.Released.IsZero() && !record.Released.IsZero()) || (!existing.HomeReleaseChecked && releaseDates != nil) {
 				browsable := false
@@ -141,7 +170,7 @@ func (c *Catalog) MaterializeMetadata(ctx context.Context, provider string, req 
 						updated.Year = record.Year
 					}
 				}
-				if uerr := c.upsert(ctx, updated, upsertOpts{browsable: browsable, detail: true, releaseDates: releaseDates}); uerr == nil {
+				if uerr := c.upsert(ctx, updated, upsertOpts{browsable: browsable, detail: true, releaseDates: releaseDates, checkIdentity: true}); uerr == nil {
 					if reloaded, rerr := c.StoredTitle(ctx, canonical); rerr == nil {
 						existing = reloaded
 					}
@@ -152,14 +181,14 @@ func (c *Catalog) MaterializeMetadata(ctx context.Context, provider string, req 
 			if !errors.Is(err, core.ErrNotFound) && !errors.Is(err, sql.ErrNoRows) {
 				return nil, err
 			}
-			if err = c.upsert(ctx, record, upsertOpts{detail: true, releaseDates: releaseDates}); err != nil {
+			if err = c.upsert(ctx, record, upsertOpts{detail: true, releaseDates: releaseDates, checkIdentity: true}); err != nil {
 				return nil, err
 			}
 			if reloaded, rerr := c.StoredTitle(ctx, canonical); rerr == nil {
 				record = *reloaded
 			}
 		}
-		_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_metadata_refs(provider,type,resource_id,key) VALUES(?,?,?,?) ON CONFLICT(provider,type,resource_id) DO UPDATE SET key=excluded.key`, provider, string(req.Type), req.ID, int64(canonical))
+		err = c.saveMetadataRef(ctx, provider, req, canonical, title.IDs)
 		if err != nil {
 			return nil, err
 		}
@@ -174,6 +203,29 @@ func (c *Catalog) MaterializeMetadata(ctx context.Context, provider string, req 
 		return nil, fmt.Errorf("metadata: returned identity does not match the request")
 	}
 	return title, nil
+}
+
+func (c *Catalog) saveMetadataRef(ctx context.Context, provider string, req core.MetadataRequest, key core.RatingKey, ids core.IDs) error {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, _, err := lockTitleRow(ctx, tx, key, store.DialectOf(c.db) == store.Postgres); err != nil {
+		return err
+	}
+	_, match, err := titleIdentityAt(ctx, tx, key, req.Type, ids)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if !match.compatible() {
+		return core.ErrMetadataIdentity
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_metadata_refs(provider,type,resource_id,key) VALUES(?,?,?,?)
+ ON CONFLICT(provider,type,resource_id) DO UPDATE SET key=excluded.key`, provider, req.Type, req.ID, key); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (c *Catalog) needsMaterializedReleaseHydration(t *core.Title) bool {
@@ -237,7 +289,7 @@ func (c *Catalog) hydrateMaterializedRelease(ctx context.Context, key core.Ratin
 	if st, err := c.loadByKey(ctx, key); err == nil {
 		browsable = st.browsable
 	}
-	if err := c.upsert(ctx, updated, upsertOpts{browsable: browsable, detail: true, releaseDates: releaseDates}); err != nil {
+	if err := c.upsert(ctx, updated, upsertOpts{browsable: browsable, detail: true, releaseDates: releaseDates, checkIdentity: true}); err != nil {
 		return nil
 	}
 	reloaded, err := c.StoredTitle(ctx, key)
@@ -250,24 +302,57 @@ func (c *Catalog) hydrateMaterializedRelease(ctx context.Context, key core.Ratin
 // adoptCanonicalTMDB fills a provider title's TMDB ID from its IMDb or TVDB
 // ID through the catalogue's external-ID lookup (local first, then TMDB).
 func (c *Catalog) adoptCanonicalTMDB(ctx context.Context, title *core.Title) {
-	lookups := [][2]string{}
-	if title.IDs.IMDB != "" {
-		lookups = append(lookups, [2]string{"imdb", title.IDs.IMDB})
+	key, match, err := findTitleIdentity(ctx, c.db, title.Type, title.IDs, 0)
+	if err != nil || !match.compatible() {
+		return
 	}
-	if title.IDs.TVDB > 0 {
-		lookups = append(lookups, [2]string{"tvdb", strconv.FormatInt(title.IDs.TVDB, 10)})
-	}
-	for _, l := range lookups {
-		found, err := c.byExternalID(ctx, l[0], l[1], title.Type, true)
-		if err == nil && found != nil && found.Type == title.Type && found.IDs.TMDB > 0 {
-			title.IDs.TMDB = found.IDs.TMDB
+	if key != 0 {
+		ids, match, err := titleIdentityAt(ctx, c.db, key, title.Type, title.IDs)
+		if err != nil || !match.compatible() {
+			return
+		}
+		if ids.TMDB > 0 {
+			title.IDs.TMDB = ids.TMDB
 			return
 		}
 	}
+	var canonical int64
+	for _, source := range c.metadataSources.Configured() {
+		caps := source.Capabilities()
+		if title.Type == core.TypeMovie && !caps.Movies || title.Type == core.TypeShow && !caps.Shows {
+			continue
+		}
+		refs, err := source.FindByExternal(ctx, title.IDs, title.Type)
+		if err != nil || len(refs) == 0 {
+			continue
+		}
+		if len(refs) != 1 {
+			return
+		}
+		ref := refs[0]
+		if ref.Source != source.ID() || ref.Type != title.Type || ref.ID == "" {
+			continue
+		}
+		found, err := source.Lookup(ctx, ref)
+		if err != nil || found == nil || found.Adult || found.Type != title.Type {
+			continue
+		}
+		ids, err := sourceReferenceIDs(ref, found.IDs)
+		if err != nil || !matchIdentity(ids, title.IDs).compatible() {
+			return
+		}
+		if ids.TMDB > 0 {
+			if canonical != 0 && canonical != ids.TMDB {
+				return
+			}
+			canonical = ids.TMDB
+		}
+	}
+	title.IDs.TMDB = canonical
 }
 
 func metadataMatches(t *core.Title, ids core.IDs) bool {
-	return t != nil && (ids.TMDB == 0 || ids.TMDB == t.IDs.TMDB) && (ids.IMDB == "" || ids.IMDB == t.IDs.IMDB) && (ids.TVDB == 0 || ids.TVDB == t.IDs.TVDB)
+	return t != nil && matchIdentity(t.IDs, ids) == identityExact
 }
 func (c *Catalog) visibleMetadata(t *core.Title) (*core.Title, error) {
 	if !c.visibleTitle(t) {

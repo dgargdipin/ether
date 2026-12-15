@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -91,5 +92,53 @@ func TestEtherRowPluginCollections(t *testing.T) {
 	}
 	if s.EtherRowSpec(ctx, id) != nil || s.EtherRowSpec(ctx, "ether-row-shelf--legacy") != nil {
 		t.Fatal("orphaned generated shelf still stored")
+	}
+}
+
+func TestEnsureEtherRowRepairsLegacyPluginShelfScope(t *testing.T) {
+	ctx := t.Context()
+	s := &Service{db: stampsDB(t), now: time.Now}
+	const shelfID, genericID = "ether-row-shelf--example", "ether-row-trending"
+	src := core.CollectionSource{Kind: EtherRowSource("shelf"), List: "plugin.example", Params: map[string]string{"shelf": "featured"}}
+	seed := func() {
+		t.Helper()
+		if err := s.EnsureEtherRow(ctx, shelfID, "Featured", src, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed()
+	shelf := s.EtherRowSpec(ctx, shelfID)
+	if shelf == nil || !shelf.HasUnrestrictedRowContent() {
+		t.Fatalf("new plugin shelf scope: %+v", shelf)
+	}
+	legacy := *shelf
+	legacy.ContentScope = []string{MediaMovie, MediaShow}
+	oldDefault, err := specJSON(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Name, legacy.Limit = "My shelf", 7
+	oldSaved, err := specJSON(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE collections_specs SET spec_json=? WHERE slug=?", oldSaved, shelfID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE collections_meta SET v=? WHERE k=?", oldDefault, "default:"+shelfID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureEtherRow(ctx, genericID, "Trending", core.CollectionSource{Kind: EtherRowSource("trending")}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		seed()
+		shelf = s.EtherRowSpec(ctx, shelfID)
+		if shelf == nil || !shelf.HasUnrestrictedRowContent() || shelf.Name != legacy.Name || shelf.Limit != legacy.Limit {
+			t.Fatalf("repaired shelf scope and owner edits: %+v", shelf)
+		}
+	}
+	if generic := s.EtherRowSpec(ctx, genericID); generic == nil || !slices.Equal(generic.ContentScope, legacy.ContentScope) {
+		t.Fatalf("generic row scope: %+v", generic)
 	}
 }

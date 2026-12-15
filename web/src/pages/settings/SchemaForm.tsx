@@ -4,6 +4,7 @@ import { SubtabNav } from "../../components/layout";
 import { parseDuration, formatDuration, type DurationUnit } from "./duration";
 import { SettingAnchor } from "../../components/SettingFocus";
 import { SettingsRow } from "../../components/SettingsRow";
+import { explainEntry } from "../../lib/explain";
 import {
   Badge,
   Button,
@@ -26,12 +27,17 @@ import { api, errorMessage, isAbort } from "../../lib/api";
 import { textOf, useRegistry, type ExtendText } from "../../lib/extend";
 import { humanizeKey, isPlainObject } from "../../lib/format";
 import { useAsync, useDebouncedValue } from "../../lib/hooks";
+import { InsideMoreOptionsContext } from "../../lib/settings-view";
 import { REDACTED } from "../../lib/types";
 import { LANGUAGE_TAGS } from "../libraries/browser/CatalogPickers";
 
 type Obj = Record<string, unknown>;
 
-export type FieldDef = { environmentLock?: string } & (
+export type FieldVisibility = { key: string } & (
+  { equals: unknown; in?: never } | { in: unknown[]; equals?: never }
+);
+
+export type FieldDef = { environmentLock?: string; visibleWhen?: FieldVisibility } & (
   | { key: string; label: string; help?: ReactNode; kind: "group"; fields: FieldDef[] }
   | {
       key: string;
@@ -112,6 +118,27 @@ export type FieldDef = { environmentLock?: string } & (
       wide?: boolean;
     }
   | { key: string; label: string; help?: ReactNode; kind: "title" }
+  /** Multiline text; code is monospaced without spell check (CSS). */
+  | {
+      key: string;
+      label: string;
+      help?: ReactNode;
+      kind: "textarea";
+      placeholder?: string;
+      lines?: number;
+      code?: boolean;
+    }
+  /** A #rrggbb colour. */
+  | { key: string; label: string; help?: ReactNode; kind: "color" }
+  /** A list of rows, each an object with one value per column. */
+  | {
+      key: string;
+      label: string;
+      help?: ReactNode;
+      kind: "rows";
+      columns: FieldDef[];
+      addLabel?: string;
+    }
 );
 
 export interface FieldGroup {
@@ -359,6 +386,10 @@ export function hasFieldError(
   if (f.kind === "group") {
     return f.fields.some((child) => hasFieldError(child, errors, path));
   }
+  if (f.kind === "rows") {
+    const ptrPrefix = "/" + path.split(".").map(pointerKey).join("/") + "/";
+    return Object.keys(errors).some((k) => k.startsWith(`${path}.`) || k.startsWith(ptrPrefix));
+  }
   return false;
 }
 
@@ -372,9 +403,37 @@ export function environmentLockNote(variable: string) {
   return t("Set by the {variable} environment variable.", { variable });
 }
 
+function matchesSettingValue(actual: unknown, expected: unknown): boolean {
+  if (actual === expected) return true;
+  if (Array.isArray(expected)) {
+    return (
+      Array.isArray(actual) &&
+      actual.length === expected.length &&
+      expected.every((item, index) => matchesSettingValue(actual[index], item))
+    );
+  }
+  if (
+    actual === null ||
+    expected === null ||
+    typeof actual !== "object" ||
+    typeof expected !== "object" ||
+    Array.isArray(actual)
+  )
+    return false;
+  const entries = Object.entries(expected);
+  return (
+    entries.length === Object.keys(actual).length &&
+    entries.every(
+      ([key, value]) =>
+        Object.hasOwn(actual, key) && matchesSettingValue((actual as Obj)[key], value),
+    )
+  );
+}
+
 export function SchemaField(props: {
   def: FieldDef;
   value: unknown;
+  formValues?: Obj;
   onChange: (v: unknown) => void;
   error?: string;
   errors?: Record<string, string>;
@@ -397,8 +456,25 @@ export function SchemaField(props: {
     (external && boot?.capabilities?.["external-commands"] === false)
   )
     return null;
+  const condition = props.def.visibleWhen;
+  if (condition) {
+    const { formValues } = props;
+    if (!formValues || !Object.hasOwn(formValues, condition.key)) return null;
+    const actual = formValues[condition.key];
+    const matches = condition.in
+      ? condition.in.some((expected) => matchesSettingValue(actual, expected))
+      : matchesSettingValue(actual, condition.equals);
+    if (!matches)
+      return (
+        <span
+          hidden
+          data-setting-unavailable={props.def.key}
+          data-setting-controller={condition.key}
+        />
+      );
+  }
   return (
-    <SettingAnchor id={props.def.key}>
+    <SettingAnchor id={props.def.key} scope={scopeOfPath(props.path)}>
       {variable ? (
         <fieldset disabled aria-label={environmentLockNote(variable)}>
           <SchemaFieldBody
@@ -419,6 +495,11 @@ export function SchemaField(props: {
       )}
     </SettingAnchor>
   );
+}
+
+/** The config section a field edits: the first segment of its path ("server.port" -> "server"). */
+function scopeOfPath(path: string): string | undefined {
+  return path.split(".")[0] || undefined;
 }
 
 function SchemaFieldBody({
@@ -448,7 +529,7 @@ function SchemaFieldBody({
   const id = `f-${path.replace(/[^a-z0-9]+/gi, "-")}`;
   const description = (
     <>
-      {def.help}
+      {def.help ?? explainEntry(def.key, scopeOfPath(path))?.summary}
       {resolvedError ? (
         <span className="mt-1 block text-xs text-danger" role="alert">
           {resolvedError}
@@ -465,6 +546,7 @@ function SchemaFieldBody({
             <SchemaField
               key={field.key}
               def={field}
+              formValues={nested}
               value={nested[field.key]}
               path={`${path}.${field.key}`}
               errors={errors}
@@ -485,6 +567,59 @@ function SchemaFieldBody({
     }
     case "hidden":
       return null;
+    case "textarea":
+      return (
+        <SettingsRow
+          stacked
+          title={<label htmlFor={id}>{def.label}</label>}
+          description={description}
+        >
+          <Textarea
+            id={id}
+            className={def.code ? "w-full font-mono text-xs" : "w-full"}
+            rows={def.lines ?? 6}
+            spellCheck={def.code ? false : undefined}
+            aria-label={def.label}
+            aria-invalid={resolvedError ? true : undefined}
+            disabled={isDisabled}
+            placeholder={def.placeholder}
+            value={String(value ?? "")}
+            onChange={(e) => onChange(e.currentTarget.value)}
+          />
+        </SettingsRow>
+      );
+    case "color":
+      return (
+        <SettingsRow
+          className={rowClassName}
+          title={<label htmlFor={id}>{def.label}</label>}
+          description={description}
+          control={
+            <ColorControl
+              id={id}
+              label={def.label}
+              value={value}
+              onChange={onChange}
+              disabled={isDisabled}
+            />
+          }
+        />
+      );
+    case "rows":
+      return (
+        <SettingsRow stacked title={def.label} description={description}>
+          <RowsControl
+            def={def}
+            value={value}
+            onChange={onChange}
+            path={path}
+            errors={errors}
+            loadOptions={loadOptions}
+            searchOptions={searchOptions}
+            disabled={isDisabled}
+          />
+        </SettingsRow>
+      );
     case "json":
       return <JsonRow label={def.label} value={value} onChange={onChange} error={resolvedError} />;
     case "bool":
@@ -1474,7 +1609,11 @@ function MoreFields({
       >
         {t("More options")}
       </button>
-      {open ? children : null}
+      {open ? (
+        <InsideMoreOptionsContext.Provider value={true}>
+          {children}
+        </InsideMoreOptionsContext.Provider>
+      ) : null}
     </div>
   );
 }
@@ -1530,21 +1669,24 @@ export function CollapsibleGroup({
         />
       </button>
       {open ? (
-        <div className="divide-y divide-border border-t border-border">
-          {group.fields.map((f) => (
-            <SchemaField
-              key={f.key}
-              def={f}
-              value={value[f.key]}
-              path={`${prefix}.${f.key}`}
-              error={errorForPath(errors, `${prefix}.${f.key}`)}
-              errors={errors}
-              loadOptions={loadOptions}
-              searchOptions={searchOptions}
-              onChange={(v) => onChange({ ...value, [f.key]: v })}
-            />
-          ))}
-        </div>
+        <InsideMoreOptionsContext.Provider value={true}>
+          <div className="divide-y divide-border border-t border-border">
+            {group.fields.map((f) => (
+              <SchemaField
+                key={f.key}
+                def={f}
+                formValues={value}
+                value={value[f.key]}
+                path={`${prefix}.${f.key}`}
+                error={errorForPath(errors, `${prefix}.${f.key}`)}
+                errors={errors}
+                loadOptions={loadOptions}
+                searchOptions={searchOptions}
+                onChange={(v) => onChange({ ...value, [f.key]: v })}
+              />
+            ))}
+          </div>
+        </InsideMoreOptionsContext.Provider>
       ) : null}
     </section>
   );
@@ -1610,6 +1752,7 @@ export function SchemaGroups({
               <SchemaField
                 key={f.key}
                 def={f}
+                formValues={value}
                 value={value[f.key]}
                 path={`${prefix}.${f.key}`}
                 error={errorForPath(errors, `${prefix}.${f.key}`)}
@@ -1629,6 +1772,7 @@ export function SchemaGroups({
                   <SchemaField
                     key={`more-${f.key}`}
                     def={f}
+                    formValues={value}
                     value={value[f.key]}
                     path={`${prefix}.${f.key}`}
                     error={errors[`${prefix}.${f.key}`]}
@@ -1645,7 +1789,7 @@ export function SchemaGroups({
       {extra.length && (active === "advanced" || primaryGroups.length === 0) ? (
         <SettingsSection
           title={t("Advanced")}
-          description={t("Additional options this server supports.")}
+
           footer={sectionFooter}
         >
           <GenericFields
@@ -1793,6 +1937,183 @@ function JsonRow({
         }}
       />
     </SettingsRow>
+  );
+}
+
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+function ColorControl({
+  id,
+  label,
+  value,
+  onChange,
+  disabled,
+}: {
+  id: string;
+  label: string;
+  value: unknown;
+  onChange: (v: unknown) => void;
+  disabled?: boolean;
+}) {
+  const text = typeof value === "string" ? value : "";
+  const [draft, setDraft] = useState(text);
+  useEffect(() => setDraft(text), [text]);
+  return (
+    <span className="flex items-center gap-2">
+      <input
+        type="color"
+        aria-label={label}
+        disabled={disabled}
+        className="h-8 w-10 cursor-pointer rounded border border-border bg-transparent p-0.5 disabled:cursor-not-allowed disabled:opacity-50"
+        value={HEX_COLOR.test(text) ? text : "#000000"}
+        onChange={(e) => onChange(e.currentTarget.value)}
+      />
+      <Input
+        id={id}
+        className="w-28 font-mono"
+        aria-label={t("{label} hex code", { label })}
+        disabled={disabled}
+        placeholder="#e3424f"
+        value={draft}
+        onChange={(e) => {
+          const next = e.currentTarget.value.trim();
+          setDraft(next);
+          if (next === "" || HEX_COLOR.test(next)) onChange(next);
+        }}
+      />
+    </span>
+  );
+}
+
+function RowsControl({
+  def,
+  value,
+  onChange,
+  path,
+  errors,
+  loadOptions,
+  searchOptions,
+  disabled,
+}: {
+  def: Extract<FieldDef, { kind: "rows" }>;
+  value: unknown;
+  onChange: (v: unknown) => void;
+  path: string;
+  errors?: Record<string, string>;
+  loadOptions?: LoadOptions;
+  searchOptions?: SearchOptions;
+  disabled?: boolean;
+}) {
+  const rows = Array.isArray(value) ? value.map(asObj) : [];
+  const set = (next: Obj[]) => onChange(next);
+  // Rows open while new or when one has no name yet; saved ones fold to
+  // their name so long lists (and CSS boxes) stay easy to scan.
+  const [open, setOpen] = useState<Set<number>>(() => new Set());
+  // A row is titled by its first text or select column (a select shows its
+  // option's label, such as the occasion a row customizes).
+  const nameCol = def.columns.find((c) => c.kind === "text" || c.kind === "select");
+  const nameOf = (row: Obj): string => {
+    const v = nameCol ? row[nameCol.key] : undefined;
+    if (v === undefined || v === null || String(v).trim() === "") return "";
+    if (nameCol?.kind === "select") {
+      return nameCol.options.find((o) => String(o.value) === String(v))?.label ?? String(v);
+    }
+    return typeof v === "string" ? v.trim() : "";
+  };
+  const titleOf = (row: Obj, i: number) =>
+    nameOf(row) || t("{label} {number}", { label: def.label, number: i + 1 });
+  const hasError = (i: number) =>
+    def.columns.some((col) => Boolean(errorForPath(errors, `${path}.${i}.${col.key}`)));
+  return (
+    <div className="space-y-2">
+      {rows.map((row, i) => {
+        const named = nameOf(row) !== "";
+        const expanded = open.has(i) || !named || hasError(i);
+        const toggle = () =>
+          setOpen((prev) => {
+            const next = new Set(prev);
+            if (next.has(i)) next.delete(i);
+            else next.add(i);
+            return next;
+          });
+        return (
+          <div
+            key={i}
+            role="group"
+            aria-label={titleOf(row, i)}
+            className="rounded-lg border border-border bg-bg-subtle/40"
+          >
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+              <button
+                type="button"
+                className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium text-fg"
+                aria-expanded={expanded}
+                disabled={!named}
+                onClick={toggle}
+              >
+                <ChevronDown
+                  className={`h-4 w-4 shrink-0 text-fg-muted transition-transform ${expanded ? "" : "-rotate-90"}`}
+                  aria-hidden
+                />
+                <span className="truncate">{titleOf(row, i)}</span>
+              </button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={disabled}
+                aria-label={t("Remove {label}", { label: titleOf(row, i) })}
+                onClick={() => {
+                  setOpen(
+                    (prev) =>
+                      new Set(
+                        [...prev]
+                          .filter((j) => j < i)
+                          .concat([...prev].filter((j) => j > i).map((j) => j - 1)),
+                      ),
+                  );
+                  set(rows.filter((_, j) => j !== i));
+                }}
+              >
+                <X className="h-4 w-4" aria-hidden />
+              </Button>
+            </div>
+            {expanded
+              ? def.columns.map((col) => (
+                  <SchemaField
+                    key={col.key}
+                    def={col}
+                    formValues={row}
+                    value={row[col.key]}
+                    path={`${path}.${i}.${col.key}`}
+                    errors={errors}
+                    error={errorForPath(errors, `${path}.${i}.${col.key}`)}
+                    loadOptions={loadOptions}
+                    searchOptions={searchOptions}
+                    disabled={disabled}
+                    onChange={(v) =>
+                      set(rows.map((r, j) => (j === i ? { ...r, [col.key]: v } : r)))
+                    }
+                  />
+                ))
+              : null}
+          </div>
+        );
+      })}
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={disabled}
+        onClick={() => {
+          setOpen((prev) => new Set(prev).add(rows.length));
+          set([...rows, {}]);
+        }}
+      >
+        <Plus className="h-4 w-4" aria-hidden />
+        {def.addLabel ?? t("Add")}
+      </Button>
+    </div>
   );
 }
 

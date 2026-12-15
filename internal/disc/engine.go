@@ -87,6 +87,7 @@ type PlaybackTarget struct {
 
 type BluRayPlayItem struct {
 	Clip            string
+	STCID           uint8
 	InTime, OutTime uint32 // 45 kHz
 }
 

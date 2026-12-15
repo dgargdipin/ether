@@ -107,10 +107,12 @@ const (
 // plugin id is the only identity a call can act as, so a plugin can
 // never name another plugin in a request body and be believed.
 type HostHandler struct {
-	host Host
-	auth CredentialResolver
-	log  *slog.Logger
-	mux  *route.Mux
+	host                   Host
+	auth                   CredentialResolver
+	log                    *slog.Logger
+	mux                    *route.Mux
+	resolveCallbackContext func(context.Context, string, string) context.Context
+	pairing                func(context.Context, string, string, string, json.RawMessage) (any, error)
 }
 
 // HostOptions configures a HostHandler.
@@ -118,12 +120,16 @@ type HostOptions struct {
 	Host   Host
 	Auth   CredentialResolver
 	Logger *slog.Logger
+	// ResolveCallbackContext restores search state from an active kind resolve
+	// token for the authenticated plugin (Factory.ResolveCallbackContext).
+	ResolveCallbackContext func(ctx context.Context, pluginID, token string) context.Context
+	Pairing                func(context.Context, string, string, string, json.RawMessage) (any, error)
 }
 
 // NewHostHandler builds the plugin-host API. Mount the result at
 // HostPath (or use Mount to register it on a mux).
 func NewHostHandler(opts HostOptions) *HostHandler {
-	h := &HostHandler{host: opts.Host, auth: opts.Auth, log: opts.Logger}
+	h := &HostHandler{host: opts.Host, auth: opts.Auth, log: opts.Logger, resolveCallbackContext: opts.ResolveCallbackContext, pairing: opts.Pairing}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -160,6 +166,7 @@ func NewHostHandler(opts HostOptions) *HostHandler {
 	mux.HandleFunc("GET /ether/plugin-host/cache/{blobRef...}", h.cacheOpen)
 	mux.HandleFunc("DELETE /ether/plugin-host/cache/{blobRef...}", h.cacheDelete)
 	mux.HandleFunc("POST /ether/plugin-host/frontend/stream-url", h.frontendStreamURL)
+	mux.HandleFunc("POST /ether/plugin-host/frontend/pairing/{operation}", h.frontendPairing)
 	mux.HandleFunc("GET /ether/plugin-host/settings", h.settings)
 	mux.HandleFunc("GET /ether/plugin-host/limits", h.runtimeLimits)
 	mux.HandleFunc("POST /ether/plugin-host/events/publish", h.eventsPublish)
@@ -190,8 +197,28 @@ func (h *HostHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeHostError(w, http.StatusUnauthorized, "unauthorized", "Plugin credential rejected")
 		return
 	}
+	if r.Header.Get(plugins.HeaderPairingToken) != "" && !strings.HasPrefix(r.URL.Path, "/ether/plugin-host/frontend/pairing/") {
+		h.finishErr(w, plugins.ErrPermissionDenied)
+		return
+	}
 	r = r.WithContext(context.WithValue(r.Context(), pluginIDContextKey{}, pluginID))
 	h.mux.ServeHTTP(w, r)
+}
+
+func (h *HostHandler) frontendPairing(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.pairing == nil || r.Header.Get(plugins.HeaderPairingToken) == "" {
+		h.finishErr(w, plugins.ErrPermissionDenied)
+		return
+	}
+	var arg json.RawMessage
+	if !h.decode(w, r, 4096, &arg) {
+		return
+	}
+	result, err := h.pairing(r.Context(), pluginIDOf(r), r.Header.Get(plugins.HeaderPairingToken), r.PathValue("operation"), arg)
+	if h.finishErr(w, err) {
+		writeJSON(w, http.StatusOK, result)
+	}
 }
 
 type pluginIDContextKey struct{}
@@ -595,6 +622,10 @@ func (h *HostHandler) resolveSources(w http.ResponseWriter, r *http.Request) {
 	if !h.decode(w, r, maxHostBodyBytes, &q) {
 		return
 	}
+	ctx, pluginID := r.Context(), pluginIDOf(r)
+	if token := r.Header.Get(headerResolveToken); token != "" && h.resolveCallbackContext != nil {
+		ctx = h.resolveCallbackContext(ctx, pluginID, token)
+	}
 	var (
 		res core.SourceResolveResult
 		err error
@@ -602,9 +633,9 @@ func (h *HostHandler) resolveSources(w http.ResponseWriter, r *http.Request) {
 	if rh, ok := h.host.(interface {
 		ResolveSourcesWithResult(context.Context, string, core.SourceQuery) (core.SourceResolveResult, error)
 	}); ok {
-		res, err = rh.ResolveSourcesWithResult(r.Context(), pluginIDOf(r), q)
+		res, err = rh.ResolveSourcesWithResult(ctx, pluginID, q)
 	} else {
-		res.Candidates, err = h.host.ResolveSources(r.Context(), pluginIDOf(r), q)
+		res.Candidates, err = h.host.ResolveSources(ctx, pluginID, q)
 	}
 	if !h.finishErr(w, err) {
 		return
@@ -946,7 +977,7 @@ func (h *HostHandler) finishErr(w http.ResponseWriter, err error) bool {
 		writeHostError(w, http.StatusRequestEntityTooLarge, "quota_exceeded", msg)
 	case errors.Is(err, ErrTooLarge):
 		writeHostError(w, http.StatusRequestEntityTooLarge, "too_large", "Request body is too large")
-	case errors.Is(err, ErrInvalid):
+	case errors.Is(err, ErrInvalid), errors.Is(err, plugins.ErrInvalidPairingInput):
 		writeHostError(w, http.StatusBadRequest, "invalid", cleanMessage(err))
 	case errors.Is(err, ErrRateLimited):
 		var rl *plugins.RateLimitError

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"time"
 )
@@ -64,45 +65,22 @@ func MarshalBIF(frames []BIFFrame) ([]byte, error) {
 
 // WriteBIF is MarshalBIF into w.
 func WriteBIF(w io.Writer, frames []BIFFrame) error {
-	frames = normalizeBIFFrames(frames)
-	if len(frames) == 0 {
-		return errors.New("transcode: bif needs at least one frame")
-	}
 	for _, f := range frames {
 		if len(f.JPEG) == 0 {
 			return errors.New(errBIFFrameEmpty)
 		}
-		if f.Time < 0 {
-			return fmt.Errorf("transcode: bif frame at negative time %s", f.Time)
+		if f.Time < 0 || f.Time/time.Second >= bifTerminator {
+			return fmt.Errorf("transcode: bif frame time %s out of bounds", f.Time)
 		}
 	}
-	imageStart := bifHeaderSize + (len(frames)+1)*bifEntrySize
-	total := imageStart
-	for _, f := range frames {
-		total += len(f.JPEG)
-	}
-
-	hdr := make([]byte, bifHeaderSize)
-	copy(hdr, bifMagic)
-	binary.LittleEndian.PutUint32(hdr[8:], bifVersion)
-	binary.LittleEndian.PutUint32(hdr[12:], uint32(len(frames)))
-	binary.LittleEndian.PutUint32(hdr[16:], bifMultiplier)
-	if _, err := w.Write(hdr); err != nil {
+	frames = normalizeBIFFrames(frames)
+	index, _, err := buildBIFIndex(len(frames), func(i int) (time.Duration, int) {
+		return frames[i].Time, len(frames[i].JPEG)
+	})
+	if err != nil {
 		return err
 	}
-	entry := make([]byte, bifEntrySize)
-	off := imageStart
-	for _, f := range frames {
-		binary.LittleEndian.PutUint32(entry[0:], uint32(f.Time.Milliseconds()/bifMultiplier))
-		binary.LittleEndian.PutUint32(entry[4:], uint32(off))
-		if _, err := w.Write(entry); err != nil {
-			return err
-		}
-		off += len(f.JPEG)
-	}
-	binary.LittleEndian.PutUint32(entry[0:], bifTerminator)
-	binary.LittleEndian.PutUint32(entry[4:], uint32(total))
-	if _, err := w.Write(entry); err != nil {
+	if _, err := w.Write(index); err != nil {
 		return err
 	}
 	for _, f := range frames {
@@ -111,6 +89,55 @@ func WriteBIF(w io.Writer, frames []BIFFrame) error {
 		}
 	}
 	return nil
+}
+
+// PaddedBIFIndex builds a BIF table with fixed-size image records.
+func PaddedBIFIndex(count int, step time.Duration, recordBytes int) ([]byte, int64, error) {
+	if step < time.Second || count <= 0 || int64(count-1) > math.MaxInt64/int64(step) {
+		return nil, 0, errors.New("transcode: invalid padded bif grid")
+	}
+	return buildBIFIndex(count, func(i int) (time.Duration, int) {
+		return time.Duration(i) * step, recordBytes
+	})
+}
+
+func bifIndexSize(count int) int64 {
+	return bifHeaderSize + (int64(count)+1)*bifEntrySize
+}
+
+func buildBIFIndex(count int, record func(int) (time.Duration, int)) ([]byte, int64, error) {
+	if count <= 0 || count > (math.MaxUint32-bifHeaderSize)/bifEntrySize-1 {
+		return nil, 0, errors.New("transcode: bif frame count out of bounds")
+	}
+	offset := bifIndexSize(count)
+	if offset > math.MaxInt {
+		return nil, 0, errors.New("transcode: bif index too large")
+	}
+	index := make([]byte, int(offset))
+	copy(index, bifMagic)
+	binary.LittleEndian.PutUint32(index[8:], bifVersion)
+	binary.LittleEndian.PutUint32(index[12:], uint32(count))
+	binary.LittleEndian.PutUint32(index[16:], bifMultiplier)
+	var previous time.Duration
+	for i := range count {
+		at, size := record(i)
+		unit := at / time.Second
+		if at < 0 || unit >= bifTerminator || i > 0 && unit <= previous {
+			return nil, 0, fmt.Errorf("transcode: bif frame %d has invalid time %s", i, at)
+		}
+		if size <= 0 || int64(size) > math.MaxUint32-offset {
+			return nil, 0, fmt.Errorf("transcode: bif frame %d has invalid size %d", i, size)
+		}
+		entry := index[bifHeaderSize+i*bifEntrySize:]
+		binary.LittleEndian.PutUint32(entry, uint32(unit))
+		binary.LittleEndian.PutUint32(entry[4:], uint32(offset))
+		offset += int64(size)
+		previous = unit
+	}
+	entry := index[len(index)-bifEntrySize:]
+	binary.LittleEndian.PutUint32(entry, bifTerminator)
+	binary.LittleEndian.PutUint32(entry[4:], uint32(offset))
+	return index, offset, nil
 }
 
 // normalizeBIFFrames returns a sorted copy with duplicate timestamps
@@ -169,8 +196,8 @@ func ParseBIF(data []byte) (*BIF, error) {
 	if b.Multiplier == 0 {
 		b.Multiplier = bifMultiplier // per spec, 0 means 1000
 	}
-	indexEnd := bifHeaderSize + (count+1)*bifEntrySize
-	if count < 0 || indexEnd > len(data) {
+	indexEnd := bifIndexSize(count)
+	if count < 0 || indexEnd > int64(len(data)) {
 		return nil, fmt.Errorf("transcode: bif index of %d frames exceeds %d bytes", count, len(data))
 	}
 	b.times = make([]time.Duration, count)
@@ -179,21 +206,32 @@ func ParseBIF(data []byte) (*BIF, error) {
 		e := data[bifHeaderSize+i*bifEntrySize:]
 		ts := binary.LittleEndian.Uint32(e)
 		off := int(binary.LittleEndian.Uint32(e[4:]))
-		if off < indexEnd || off > len(data) {
+		if int64(off) < indexEnd || off > len(data) {
 			return nil, fmt.Errorf("transcode: bif frame %d offset %d out of bounds", i, off)
 		}
-		if i > 0 && off < b.offsets[i-1] {
-			return nil, fmt.Errorf("transcode: bif frame %d offset goes backwards", i)
+		if i > 0 && off <= b.offsets[i-1] {
+			return nil, fmt.Errorf("transcode: bif frame %d offset does not increase", i)
 		}
 		b.offsets[i] = off
 		if i < count {
 			if ts == bifTerminator {
 				return nil, fmt.Errorf("transcode: bif terminator at frame %d of %d", i, count)
 			}
-			b.times[i] = time.Duration(int64(ts)*int64(b.Multiplier)) * time.Millisecond
+			ms := uint64(ts) * uint64(b.Multiplier)
+			if ms > uint64(math.MaxInt64/int64(time.Millisecond)) {
+				return nil, fmt.Errorf("transcode: bif frame %d time out of bounds", i)
+			}
+			at := time.Duration(ms) * time.Millisecond
+			if i > 0 && at <= b.times[i-1] {
+				return nil, fmt.Errorf("transcode: bif frame %d time does not increase", i)
+			}
+			b.times[i] = at
 		} else if ts != bifTerminator {
 			return nil, errors.New("transcode: bif index has no terminator")
 		}
+	}
+	if b.offsets[count] != len(data) {
+		return nil, errors.New("transcode: bif final offset does not match file size")
 	}
 	return b, nil
 }

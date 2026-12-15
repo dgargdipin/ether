@@ -65,14 +65,13 @@ func TestDiscoverPassDeadlinePreservesRevocation(t *testing.T) {
 	})
 }
 
-func TestStepAsideStatusIncludesMaximumCappedRetryJitter(t *testing.T) {
-	now := time.Now()
+func TestStepAsideStatusReportsLastScanOutcome(t *testing.T) {
 	for _, tc := range []struct {
-		delay time.Duration
-		want  string
-	}{{94 * time.Second, StepAsideStateMatching}, {112 * time.Second, StepAsideStateMatching}, {5 * time.Minute, StepAsideStateComplete}} {
-		if got := stepAsideStateFrom(now.Unix(), now.Add(tc.delay).UnixNano(), 0, 0, "", now.UnixNano()); got != tc.want {
-			t.Fatalf("delay %v = %s, want %s", tc.delay, got, tc.want)
+		capped bool
+		want   string
+	}{{true, StepAsideStateMatching}, {false, StepAsideStateComplete}} {
+		if got := stepAsideStateFrom(1, tc.capped, 0, ""); got != tc.want {
+			t.Fatalf("capped=%v: state=%s, want %s", tc.capped, got, tc.want)
 		}
 	}
 }

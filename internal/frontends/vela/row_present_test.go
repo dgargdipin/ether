@@ -35,14 +35,14 @@ func TestRowPresentationWire(t *testing.T) {
 	if _, has := wire["style"]; has {
 		t.Fatal("style is retired on the Vela wire", wire)
 	}
-	want := map[string]any{"layout": "wide", "card": "landscape", "role": "movie", "personal": true, "library": "4", "experience": "watch", "presentation": "ranked", "continuation": "exhausted"}
+	want := map[string]any{"layout": "wide", "card": "landscape", "role": "movie", "personal": true, "library": "4", "experience": "watch", "presentation": "ranked", "continuation": "unknown"}
 	for k, v := range want {
 		if wire[k] != v {
 			t.Fatalf("%s = %v, want %v (%v)", k, wire[k], v, wire)
 		}
 	}
-	if n := len(wire["items"].([]object)); n != 10 {
-		t.Fatalf("numbered row kept %d items, want 10", n)
+	if n := len(wire["items"].([]object)); n != len(entries) {
+		t.Fatalf("numbered row kept %d items, want %d", n, len(entries))
 	}
 
 	album := core.TitleParent{Key: frontend.MovieKey(900), Title: "Album", Role: frontend.MediaRoleAlbum}

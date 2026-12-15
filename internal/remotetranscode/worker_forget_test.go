@@ -50,10 +50,22 @@ func TestForgetBoundsLifetimeStarts(t *testing.T) {
 		}
 	}
 	forget := func() int { return w.Forget(ctx, 64) + w.Forget(ctx, 64) } // mark, then forget
+	var previousNonce string
 	for i := 0; i < 10000; i++ {
 		s := start(fmt.Sprintf("s%d", i), 1)
 		if got := state(t, rpc(w, "start", s, true)); got != "running" {
 			t.Fatalf("start %d refused: %s", i, got)
+		}
+		if i < 2 {
+			handle, err := w.AcceptedStart(ctx, s.Identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := w.InspectAcceptedStart(ctx, handle)
+			if err != nil || snapshot.AttemptNonce == previousNonce {
+				t.Fatalf("forgotten start nonce was reused or unavailable: %q, %v", snapshot.AttemptNonce, err)
+			}
+			previousNonce = snapshot.AttemptNonce
 		}
 		retire(s)
 		mu.Lock()

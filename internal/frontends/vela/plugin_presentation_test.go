@@ -392,6 +392,12 @@ func TestVelaPluginLibraryPresentationFacetsCollectionsRowsAndScopedSearch(t *te
 		}
 		return frontend.Page{Items: []frontend.Title{game1, game2}}, nil
 	}
+	var searchTerm string
+	exp.SearchFunc = func(ctx context.Context, v *frontend.Viewer, d core.Device, term string, q frontend.ItemQuery) (frontend.SearchPage, error) {
+		searchTerm = term
+		page, err := exp.LibraryItemsFunc(ctx, v, d, q.SearchView, q)
+		return frontend.SearchPage{Page: page}, err
+	}
 	exp.RowsFunc = func(_ context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
 		exp.rowRequests = append(exp.rowRequests, req)
 		if req.Placement == frontend.PlacementLibrary && req.ViewID == "23" {
@@ -757,7 +763,7 @@ func TestVelaPluginLibraryPresentationFacetsCollectionsRowsAndScopedSearch(t *te
 		"direction":  "asc",
 		"generation": 1,
 	})
-	if code != 200 || exp.lastLibID != "77" || exp.lastQuery.Filter.Query != "chrono" || exp.lastQuery.Sort != frontend.SortIndex {
+	if code != 200 || exp.lastQuery.SearchView != "77" || searchTerm != "chrono" || exp.lastQuery.Filter.Query != "" || exp.lastQuery.Sort != frontend.SortIndex {
 		t.Fatalf("plugin library search = %d lib=%s q=%+v body=%v", code, exp.lastLibID, exp.lastQuery, sPlug)
 	}
 	sPlugArt := sPlug["items"].([]any)[0].(map[string]any)["artwork"].([]any)
@@ -774,7 +780,7 @@ func TestVelaPluginLibraryPresentationFacetsCollectionsRowsAndScopedSearch(t *te
 		"kind":       "movie",
 		"generation": 2,
 	})
-	if code != 200 || exp.lastLibID != "23" || exp.lastQuery.Filter.Query != "arrival" || !exp.lastQuery.Desc {
+	if code != 200 || exp.lastQuery.SearchView != "23" || searchTerm != "arrival" || exp.lastQuery.Filter.Query != "" || !exp.lastQuery.Desc {
 		t.Fatalf("catalogue library search = %d lib=%s q=%+v body=%v", code, exp.lastLibID, exp.lastQuery, sCat)
 	}
 

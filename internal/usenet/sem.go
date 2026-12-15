@@ -27,17 +27,19 @@ func clampPriority(p core.Priority) core.Priority {
 // never granted while a live or readahead request is waiting, so background
 // work yields to viewers as soon as a slot frees up.
 type prioSem struct {
-	mu          sync.Mutex
-	size        int
-	prefetchMax int
-	inUse       int
-	prefetching int
-	nonLive     int
-	reserveLive bool                     // connection pools reserve one slot against all speculative work
-	waiters     [numPriorities]list.List // of *semWaiter
-	closed      bool
-	speedTests  map[*context.CancelFunc]struct{}
-	onSaturated func(active, maxConns, waiting int)
+	mu             sync.Mutex
+	size           int
+	prefetchMax    int
+	inUse          int
+	prefetching    int
+	nonLive        int
+	reserveLive    bool                     // connection pools reserve one slot against all speculative work
+	waiters        [numPriorities]list.List // of *semWaiter
+	closed         bool
+	speedTests     map[*context.CancelFunc]struct{}
+	prefetchBodies map[*context.CancelCauseFunc]struct{}
+	onSaturated    func(active, maxConns, waiting int)
+	onPlaybackWait func(core.PlaybackRead, time.Duration, int, int, int)
 }
 
 type semWaiter struct {
@@ -220,6 +222,25 @@ func (s *prioSem) doneSpeedTest(cancel *context.CancelFunc) {
 	s.mu.Unlock()
 }
 
+func (s *prioSem) addPrefetchBody(cancel *context.CancelCauseFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waiters[core.PriorityLive].Len() > 0 && !s.grantableLocked(core.PriorityLive) {
+		(*cancel)(errPrefetchYield)
+		return
+	}
+	if s.prefetchBodies == nil {
+		s.prefetchBodies = make(map[*context.CancelCauseFunc]struct{})
+	}
+	s.prefetchBodies[cancel] = struct{}{}
+}
+
+func (s *prioSem) donePrefetchBody(cancel *context.CancelCauseFunc) {
+	s.mu.Lock()
+	delete(s.prefetchBodies, cancel)
+	s.mu.Unlock()
+}
+
 // Acquire waits for a slot. It returns ctx.Err() if ctx ends first (no slot
 // is held in that case) and ErrPoolClosed if the semaphore is closed.
 func (s *prioSem) Acquire(ctx context.Context, prio core.Priority) error {
@@ -241,10 +262,19 @@ func (s *prioSem) Acquire(ctx context.Context, prio core.Priority) error {
 	w := &semWaiter{prio: prio, burstUntil: burstUntil(ctx), ready: make(chan struct{})}
 	elem := s.waiters[prio].PushBack(w)
 	if prio == core.PriorityLive {
+		var yielding bool
 		for stop := range s.speedTests {
 			delete(s.speedTests, stop)
 			(*stop)()
+			yielding = true
 			break
+		}
+		if !yielding && !s.grantableLocked(prio) {
+			for stop := range s.prefetchBodies {
+				delete(s.prefetchBodies, stop)
+				(*stop)(errPrefetchYield)
+				break
+			}
 		}
 	}
 	var onSat func(active, maxConns, waiting int)
@@ -257,6 +287,14 @@ func (s *prioSem) Acquire(ctx context.Context, prio core.Priority) error {
 	s.mu.Unlock()
 	if onSat != nil {
 		onSat(active, maxConns, waiting)
+	}
+	if read := core.PlaybackReadFrom(ctx); prio == core.PriorityLive && read.PlayID != "" && onSat != nil && s.onPlaybackWait != nil {
+		started := time.Now()
+		defer func() {
+			if waited := time.Since(started); waited >= 5*time.Second {
+				s.onPlaybackWait(read, waited, active, maxConns, waiting)
+			}
+		}()
 	}
 
 	select {

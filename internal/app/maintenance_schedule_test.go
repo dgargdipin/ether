@@ -49,3 +49,21 @@ func TestMaintenanceOvernight(t *testing.T) {
 		t.Fatal("window end is exclusive")
 	}
 }
+
+func TestCollectionRefreshDueOutsideMaintenance(t *testing.T) {
+	cfg := config.Updates{MaintenanceStart: "03:00", MaintenanceEnd: "06:00"}
+	due := time.Date(2026, 12, 3, 6, 35, 0, 0, time.Local)
+	collections := maintenanceTask{id: collectionRefreshTask}
+	if collections.due(due.Add(-time.Minute), due, cfg, 1, 1) {
+		t.Fatal("collection refresh admitted before it was due")
+	}
+	if !collections.due(due, due, cfg, 1, 1) {
+		t.Fatal("collection refresh should run when due, even outside the window")
+	}
+	for _, id := range []string{"retention", "database", "backup"} {
+		task := maintenanceTask{id: id}
+		if task.due(due, due, cfg, 0, 0) {
+			t.Errorf("%s admitted outside the window", id)
+		}
+	}
+}

@@ -5,6 +5,38 @@ import (
 	"testing"
 )
 
+func TestDeviceSelectionReplacesUnattributedPlayback(t *testing.T) {
+	r, clk := newTestRecorder(t)
+	c, err := r.Start("owner", StartIn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, device := range []string{"first", "second"} {
+		r.Observe(Event{
+			Kind: KindRequest, Protocol: "silo", DeviceKey: device, ViewerID: 7,
+			Route: "/api/v2/stream/private-session/file", Username: "private-viewer",
+			Status: 206, Time: clk.t,
+		})
+	}
+	cap := r.captures[c.ID]
+	events := cap.evidenceCopy(cap.started, clk.t)
+	if len(events) != 2 {
+		t.Fatalf("playback before selection: %+v", events)
+	}
+	for _, e := range events {
+		if !e.Uncorrelated || e.DeviceKey != "" || e.ViewerID != 0 || e.Username != "" || e.Route != "/api/v2/stream/*" {
+			t.Fatalf("unattributed event included identifying data: %+v", e)
+		}
+	}
+	if _, err := r.SelectDevice("owner", c.ID, devicePublicID("first")); err != nil {
+		t.Fatal(err)
+	}
+	events = cap.evidenceCopy(cap.started, clk.t)
+	if len(events) != 1 || events[0].DeviceKey != "first" || events[0].Uncorrelated {
+		t.Fatalf("playback after selection: %+v", events)
+	}
+}
+
 func TestViewerPlaybackScopeAndPreRollIsolation(t *testing.T) {
 	r, clk := newTestRecorder(t)
 	r.Observe(Event{Kind: KindDevice, DeviceKey: "phone", ViewerID: 7})

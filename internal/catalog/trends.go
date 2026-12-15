@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"time"
@@ -44,24 +45,35 @@ type trendSnapshot struct {
 }
 
 func (c *Catalog) loadTrend(ctx context.Context, name string, typ core.MediaType) trendSnapshot {
+	s, err := c.readTrend(ctx, name, typ)
+	if err != nil {
+		return trendSnapshot{}
+	}
+	return s
+}
+
+func (c *Catalog) readTrend(ctx context.Context, name string, typ core.MediaType) (trendSnapshot, error) {
 	var raw string
 	var fetched, attempted int64
 	var failed int
-	if c.db.QueryRowContext(ctx, `SELECT items,fetched_at,attempted_at,failed FROM catalog_trends WHERE name=? AND media_type=?`, name, string(typ)).Scan(&raw, &fetched, &attempted, &failed) != nil {
-		return trendSnapshot{}
+	err := c.db.QueryRowContext(ctx, `SELECT items,fetched_at,attempted_at,failed FROM catalog_trends WHERE name=? AND media_type=?`, name, string(typ)).Scan(&raw, &fetched, &attempted, &failed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return trendSnapshot{}, nil
+	}
+	if err != nil {
+		return trendSnapshot{}, err
 	}
 	s := trendSnapshot{failed: failed != 0}
-	if json.Unmarshal([]byte(raw), &s.items) != nil {
-		return trendSnapshot{}
-	}
 	if fetched > 0 {
 		s.fetched = time.Unix(fetched, 0)
 	}
 	if attempted > 0 {
 		s.attempted = time.Unix(attempted, 0)
 	}
-	return s
+	err = json.Unmarshal([]byte(raw), &s.items)
+	return s, err
 }
+
 func (c *Catalog) trendDue(s trendSnapshot) bool {
 	if s.failed {
 		return schedule.Due(c.now(), s.attempted, trendRetry)
@@ -111,10 +123,10 @@ func (c *Catalog) refreshTrend(ctx context.Context, name string, typ core.MediaT
 		return trendSnapshot{items: items, fetched: at, attempted: at}, nil
 	})
 }
-func (c *Catalog) trendingList(ctx context.Context, name string, typ core.MediaType, limit int) ([]core.Title, error) {
+func (c *Catalog) readTrendingList(ctx context.Context, name string, typ core.MediaType, limit int, build bool) ([]core.Title, error) {
 	if typ == "" {
-		a, ea := c.trendingList(ctx, name, core.TypeMovie, limit)
-		b, eb := c.trendingList(ctx, name, core.TypeShow, limit)
+		a, ea := c.readTrendingList(ctx, name, core.TypeMovie, limit, build)
+		b, eb := c.readTrendingList(ctx, name, core.TypeShow, limit, build)
 		out := make([]core.Title, 0, len(a)+len(b))
 		for i := 0; i < len(a) || i < len(b); i++ {
 			if i < len(a) {
@@ -131,16 +143,54 @@ func (c *Catalog) trendingList(ctx context.Context, name string, typ core.MediaT
 	}
 	s := c.loadTrend(ctx, name, typ)
 	var err error
+	refreshKey := "chart:" + name + ":" + string(typ)
 	if s.fetched.IsZero() || c.now().Sub(s.fetched) > trendMaxAge {
-		s, err = c.refreshTrend(ctx, name, typ)
+		if build || noReadWait(ctx) {
+			if !c.refreshMissed(refreshKey) {
+				bgCtx := core.WithoutLocalResponse(WithReadWaitBudget(ctx, hydrateBudget))
+				var wait time.Duration
+				if build {
+					wait = hydrateBudget
+				}
+				value, refreshErr := c.hydrateValue(bgCtx, refreshKey, wait, func(ctx context.Context) (any, error) {
+					return c.refreshTrend(ctx, name, typ)
+				})
+				if build && refreshErr == nil {
+					s = value.(trendSnapshot)
+				} else if build {
+					return nil, refreshErr
+				}
+			}
+			if build && (s.fetched.IsZero() || c.now().Sub(s.fetched) > trendMaxAge) {
+				return nil, errHydrating
+			}
+		} else {
+			s, err = c.refreshTrend(ctx, name, typ)
+		}
 	} else if c.trendDue(s) {
-		_ = c.hydrate(ctx, "chart:"+name+":"+string(typ), 0, func(ctx context.Context) error {
-			_, err := c.refreshTrend(ctx, name, typ)
-			return err
+		bgCtx := core.WithoutLocalResponse(WithReadWaitBudget(ctx, hydrateBudget))
+		_, _ = c.hydrateValue(bgCtx, refreshKey, 0, func(ctx context.Context) (any, error) {
+			return c.refreshTrend(ctx, name, typ)
 		})
 	}
-	if s.fetched.IsZero() || c.now().Sub(s.fetched) > trendMaxAge {
+	if err != nil && (s.fetched.IsZero() || c.now().Sub(s.fetched) > trendMaxAge) {
 		return nil, err
+	}
+	return c.trendTitles(ctx, s, limit)
+}
+
+// CachedTrend returns the full stored chart without refreshing it. Callers
+// can apply library membership before taking their own slice of the chart.
+func (c *Catalog) CachedTrend(ctx context.Context, name string, typ core.MediaType) ([]core.Title, error) {
+	if !c.TMDBConfigured() {
+		return nil, nil
+	}
+	return c.trendTitles(ctx, c.loadTrend(ctx, name, typ), trendPoolSize)
+}
+
+func (c *Catalog) trendTitles(ctx context.Context, s trendSnapshot, limit int) ([]core.Title, error) {
+	if s.fetched.IsZero() || c.now().Sub(s.fetched) > trendMaxAge {
+		return nil, nil
 	}
 	// Availability and viewer policy are applied by the ordinary callers, never bypassed.
 	keys := make([]core.RatingKey, 0, len(s.items))

@@ -14,25 +14,25 @@ import (
 
 func TestPeopleSearchMigrationBackfillAndDiacritics(t *testing.T) {
 	ctx := context.Background()
-	db := store.OpenTest(t)
+	// Seed the previous schema, then run the real name index migration
+	// against the existing credits.
+	before := store.WithMigrationCeiling(ctx, map[string]int{
+		"catalog_bulk":         2,
+		"catalog_unicode_fold": 1, // Version 2 indexes the search_terms column added by catalog_bulk/3.
+	})
+	db, err := store.OpenMemory(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	c, err := New(db, nil, config.Catalog{}, nil, WithNow(func() time.Time { return now }))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Simulate pre-60 rows (remove_diacritics 0) on SQLite, then re-run migration 60's
-	// backfill in place so existing catalog_person_names rows are proven to upgrade cleanly.
-	if store.DialectOf(db) == store.SQLite {
-		for _, stmt := range []string{
-			`DROP TABLE IF EXISTS catalog_person_names_fts`,
-			`CREATE VIRTUAL TABLE catalog_person_names_fts USING fts5(name, content='catalog_person_names', content_rowid='person_tmdb', tokenize='unicode61 remove_diacritics 0', prefix='1 2 3')`,
-		} {
-			if _, err := db.ExecContext(ctx, stmt); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	// The old schema's credit triggers maintain its raw-name index.
+	c.personFold = false
 
 	titles := []core.Title{
 		{
@@ -74,16 +74,12 @@ func TestPeopleSearchMigrationBackfillAndDiacritics(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatalf("person index migration failed: %v", err)
+	}
 	if store.DialectOf(db) == store.SQLite {
-		for _, stmt := range []string{
-			`DROP TABLE IF EXISTS catalog_person_names_fts`,
-			`CREATE VIRTUAL TABLE catalog_person_names_fts USING fts5(name, content='catalog_person_names', content_rowid='person_tmdb', tokenize='unicode61 remove_diacritics 2', prefix='1 2 3', detail=none, columnsize=0)`,
-			`INSERT INTO catalog_person_names_fts(catalog_person_names_fts) VALUES('rebuild')`,
-			`INSERT INTO catalog_person_names_fts(catalog_person_names_fts) VALUES('integrity-check')`,
-		} {
-			if _, err := db.ExecContext(ctx, stmt); err != nil {
-				t.Fatalf("migration 60 rebuild failed: %v", err)
-			}
+		if _, err := db.ExecContext(ctx, `INSERT INTO catalog_person_names_fts(catalog_person_names_fts) VALUES('integrity-check')`); err != nil {
+			t.Fatalf("person index integrity check failed: %v", err)
 		}
 	}
 

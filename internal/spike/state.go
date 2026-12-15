@@ -177,10 +177,11 @@ func (s *memState) InProgressAny(context.Context) ([]core.RatingKey, error) {
 // Playlists
 
 type memPlaylists struct {
-	mu   sync.Mutex
-	next int64
-	pls  map[core.RatingKey]*core.Playlist
-	now  func() time.Time
+	nextEntryID int64
+	mu          sync.Mutex
+	next        int64
+	pls         map[core.RatingKey]*core.Playlist
+	now         func() time.Time
 }
 
 func newMemPlaylists() *memPlaylists {
@@ -190,6 +191,7 @@ func newMemPlaylists() *memPlaylists {
 func clonePlaylist(p *core.Playlist) *core.Playlist {
 	cp := *p
 	cp.Items = append([]core.RatingKey(nil), p.Items...)
+	cp.ItemIDs = append([]int64(nil), p.ItemIDs...)
 	return &cp
 }
 
@@ -228,21 +230,18 @@ func (m *memPlaylists) Create(_ context.Context, u int64, title string, items []
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := &core.Playlist{Key: core.PlaylistKey(m.next), UserID: u, Title: title, Items: append([]core.RatingKey(nil), items...), UpdatedAt: m.now()}
+	for range items {
+		m.nextEntryID++
+		p.ItemIDs = append(p.ItemIDs, m.nextEntryID)
+	}
 	m.next++
 	m.pls[p.Key] = p
 	return clonePlaylist(p), nil
 }
 
-func (m *memPlaylists) Add(_ context.Context, u int64, k core.RatingKey, items []core.RatingKey) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	p, err := m.owned(u, k)
-	if err != nil {
-		return err
-	}
-	p.Items = append(p.Items, items...)
-	p.UpdatedAt = m.now()
-	return nil
+func (m *memPlaylists) Add(ctx context.Context, u int64, k core.RatingKey, items []core.RatingKey) error {
+	_, _, err := m.MutatePlaylist(ctx, u, k, core.PlaylistMutation{Operation: "add", Items: items})
+	return err
 }
 
 func (m *memPlaylists) Remove(_ context.Context, u int64, k core.RatingKey, idx int) error {
@@ -255,9 +254,8 @@ func (m *memPlaylists) Remove(_ context.Context, u int64, k core.RatingKey, idx 
 	if idx < 0 || idx >= len(p.Items) {
 		return core.ErrNotFound
 	}
-	p.Items = append(p.Items[:idx:idx], p.Items[idx+1:]...)
-	p.UpdatedAt = m.now()
-	return nil
+	_, err = m.mutate(p, core.PlaylistMutation{Operation: "remove", ItemID: p.ItemIDs[idx]})
+	return err
 }
 
 func (m *memPlaylists) Move(_ context.Context, u int64, k core.RatingKey, from, to int) error {
@@ -270,11 +268,53 @@ func (m *memPlaylists) Move(_ context.Context, u int64, k core.RatingKey, from, 
 	if from < 0 || from >= len(p.Items) || to < 0 || to >= len(p.Items) {
 		return core.ErrNotFound
 	}
-	x := p.Items[from]
-	rest := append(append([]core.RatingKey(nil), p.Items[:from]...), p.Items[from+1:]...)
-	p.Items = append(rest[:to:to], append([]core.RatingKey{x}, rest[to:]...)...)
+	edit := core.PlaylistMutation{Operation: "move", ItemID: p.ItemIDs[from]}
+	if from > to {
+		edit.BeforeID = p.ItemIDs[to]
+	} else {
+		edit.AfterID = p.ItemIDs[to]
+	}
+	_, err = m.mutate(p, edit)
+	return err
+}
+
+func (m *memPlaylists) MutatePlaylist(_ context.Context, u int64, k core.RatingKey, edit core.PlaylistMutation) (*core.Playlist, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, err := m.owned(u, k)
+	if err != nil {
+		return nil, 0, err
+	}
+	changed, err := m.mutate(p, edit)
+	if err != nil {
+		return nil, 0, err
+	}
+	return clonePlaylist(p), changed, nil
+}
+
+func (m *memPlaylists) mutate(p *core.Playlist, edit core.PlaylistMutation) (int, error) {
+	type member struct {
+		key core.RatingKey
+		id  int64
+	}
+	entries := make([]member, len(p.Items))
+	for i, key := range p.Items {
+		entries[i] = member{key: key, id: p.ItemIDs[i]}
+	}
+	updated, changed, err := core.ApplyPlaylistMutation(entries, edit, func(e member) int64 { return e.id }, func(key core.RatingKey) member {
+		m.nextEntryID++
+		return member{key: key, id: m.nextEntryID}
+	})
+	if err != nil {
+		return 0, err
+	}
+	p.Items, p.ItemIDs = p.Items[:0], p.ItemIDs[:0]
+	for _, entry := range updated {
+		p.Items = append(p.Items, entry.key)
+		p.ItemIDs = append(p.ItemIDs, entry.id)
+	}
 	p.UpdatedAt = m.now()
-	return nil
+	return changed, nil
 }
 
 func (m *memPlaylists) Delete(_ context.Context, u int64, k core.RatingKey) error {

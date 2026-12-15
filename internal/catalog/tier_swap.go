@@ -74,6 +74,21 @@ const (
 var tierPinnedIndexes = func() map[string]bool {
 	indexes := map[string]bool{
 		keysetIndex:                                  true,
+		"catalog_season_air_cursor":                  true,
+		"catalog_season_added_asc":                   true,
+		"catalog_season_added_desc":                  true,
+		"catalog_season_premiere_asc":                true,
+		"catalog_season_premiere_desc":               true,
+		"catalog_episode_show_title_asc":             true,
+		"catalog_episode_show_title_desc":            true,
+		"catalog_episode_title_index":                true,
+		"catalog_season_title_index":                 true,
+		"catalog_episode_number_asc":                 true,
+		"catalog_episode_number_desc":                true,
+		"catalog_season_number_asc":                  true,
+		"catalog_season_number_desc":                 true,
+		"catalog_browse_mixed_year":                  true,
+		"catalog_titles_shuffle_order":               true,
 		"catalog_titles_console_pop_page":            true,
 		"catalog_titles_console_language_votes_page": true,
 		"catalog_titles_console_year_title_page":     true,
@@ -81,7 +96,14 @@ var tierPinnedIndexes = func() map[string]bool {
 		"catalog_titles_type_browse_sort":            true,
 		"catalog_titles_type_browse_count":           true,
 		"catalog_titles_show":                        true,
+		"catalog_titles_show_seasons":                true,
 		"catalog_titles_episode_aired":               true,
+		"catalog_titles_season_episode_aired":        true,
+		"catalog_titles_episode_counts":              true,
+		"catalog_titles_episode_name_asc":            true,
+		"catalog_titles_episode_name_desc":           true,
+		"catalog_titles_episode_date_asc":            true,
+		"catalog_titles_episode_date_desc":           true,
 		"catalog_titles_episode_recent":              true,
 		"catalog_titles_warm_stale":                  true,
 		"catalog_titles_warm_queue_movie":            true,
@@ -260,6 +282,32 @@ func (c *Catalog) tierCopy(ctx context.Context, touched *tierTouched, p *TierMig
 	return tx.Commit()
 }
 
+// tierCaptureSQL keeps the shadow titles in sync with the stored columns.
+func tierCaptureSQL(cols []string) []string {
+	list := strings.Join(cols, ",")
+	var set []string
+	for _, col := range cols[1:] {
+		set = append(set, col+"=excluded."+col)
+	}
+	insert := `INSERT INTO ` + tierKeepTable + `(` + list + `) SELECT ` + list + ` FROM catalog_titles WHERE key=new.key`
+	upsert := ` ON CONFLICT(key) DO UPDATE SET ` + strings.Join(set, ",") + `;`
+	return []string{
+		`DROP TRIGGER IF EXISTS catalog_tier_capture_insert`,
+		`DROP TRIGGER IF EXISTS catalog_tier_capture_update`,
+		`DROP TRIGGER IF EXISTS catalog_tier_capture_delete`,
+		// A new row behind the cursor is library tier (the sync, a
+		// promotion, a franchise part): it is copied.
+		`CREATE TRIGGER catalog_tier_capture_insert AFTER INSERT ON catalog_titles WHEN new.key<=` + tierCursorSQL + ` BEGIN ` + insert + upsert + ` END`,
+		// An update behind the cursor follows a copied row, and copies a
+		// row Get has just opened (detail=1): a touch while the job runs.
+		`CREATE TRIGGER catalog_tier_capture_update AFTER UPDATE ON catalog_titles WHEN new.key<=` + tierCursorSQL + ` OR old.key<=` + tierCursorSQL + ` BEGIN
+ DELETE FROM ` + tierKeepTable + ` WHERE key=old.key AND old.key<>new.key;
+ ` + insert + ` AND new.key<=` + tierCursorSQL + ` AND (new.detail=1 OR EXISTS (SELECT 1 FROM ` + tierKeepTable + ` k WHERE k.key=new.key))` + upsert + `
+END`,
+		`CREATE TRIGGER catalog_tier_capture_delete AFTER DELETE ON catalog_titles WHEN old.key<=` + tierCursorSQL + ` BEGIN DELETE FROM ` + tierKeepTable + ` WHERE key=old.key; END`,
+	}
+}
+
 // tierPrepareCopy creates catalog_titles_keep, its FTS table and triggers,
 // and the capture triggers on catalog_titles, in one transaction.
 func (c *Catalog) tierPrepareCopy(ctx context.Context) error {
@@ -322,28 +370,7 @@ func (c *Catalog) tierPrepareCopy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	list := strings.Join(cols, ",")
-	var set []string
-	for _, col := range cols[1:] {
-		set = append(set, col+"=excluded."+col)
-	}
-	insert := `INSERT INTO ` + tierKeepTable + `(` + list + `) SELECT ` + list + ` FROM catalog_titles WHERE key=new.key`
-	upsert := ` ON CONFLICT(key) DO UPDATE SET ` + strings.Join(set, ",") + `;`
-	stmts = append(stmts,
-		`DROP TRIGGER IF EXISTS catalog_tier_capture_insert`,
-		`DROP TRIGGER IF EXISTS catalog_tier_capture_update`,
-		`DROP TRIGGER IF EXISTS catalog_tier_capture_delete`,
-		// A new row behind the cursor is library tier (the sync, a
-		// promotion, a franchise part): it is copied.
-		`CREATE TRIGGER catalog_tier_capture_insert AFTER INSERT ON catalog_titles WHEN new.key<=`+tierCursorSQL+` BEGIN `+insert+upsert+` END`,
-		// An update behind the cursor follows a copied row, and copies a
-		// row Get has just opened (detail=1): a touch while the job runs.
-		`CREATE TRIGGER catalog_tier_capture_update AFTER UPDATE ON catalog_titles WHEN new.key<=`+tierCursorSQL+` OR old.key<=`+tierCursorSQL+` BEGIN
- DELETE FROM `+tierKeepTable+` WHERE key=old.key AND old.key<>new.key;
- `+insert+` AND new.key<=`+tierCursorSQL+` AND (new.detail=1 OR EXISTS (SELECT 1 FROM `+tierKeepTable+` k WHERE k.key=new.key))`+upsert+`
-END`,
-		`CREATE TRIGGER catalog_tier_capture_delete AFTER DELETE ON catalog_titles WHEN old.key<=`+tierCursorSQL+` BEGIN DELETE FROM `+tierKeepTable+` WHERE key=old.key; END`,
-	)
+	stmts = append(stmts, tierCaptureSQL(cols)...)
 	// Every index goes on the empty copy now, under a temporary name: the
 	// schema never changes again while the capture triggers run (a schema
 	// change under them failed concurrent writes with "no such table").

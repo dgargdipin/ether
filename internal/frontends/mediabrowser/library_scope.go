@@ -103,14 +103,19 @@ func (i *instance) libraryTitleFilter(r *http.Request, v *frontend.Viewer, viewI
 				return nil
 			}
 			if scoped {
-				return retainLibraryTitles(titles, func(t frontend.Title) bool { return members[libraryMembershipKey(t)] })
+				return retainLibraryTitles(titles, func(t frontend.Title) bool {
+					if t.Key.IsLocalPersonalKey() {
+						return t.LibraryID == frontend.LibraryID(libraryID)
+					}
+					return members[libraryMembershipKey(t)]
+				})
 			}
 		}
 		if view.Subset {
 			return nil
 		}
 		return retainLibraryTitles(titles, func(t frontend.Title) bool {
-			return !t.Key.IsPluginKey() && (t.Type == view.Type || view.Type == frontend.TypeShow && (t.Type == frontend.TypeEpisode || t.Type == frontend.TypeSeason))
+			return !t.Key.IsPluginKey() && !t.Key.IsLocalPersonalKey() && (t.Type == view.Type || view.Type == frontend.TypeShow && (t.Type == frontend.TypeEpisode || t.Type == frontend.TypeSeason))
 		})
 	}
 	return nil

@@ -26,6 +26,9 @@ type ArtworkRequest struct {
 	// Programme selects one airing on Channel. Its ID is carried by Image.Subject
 	// in a channel-bound programme image capability; it never grants a title.
 	Programme string
+	// PluginNetwork applies the plugin's network permissions to remote artwork
+	// redirects that leave the published URL's origin.
+	PluginNetwork bool
 }
 
 // ArtworkTransform describes the requested output. Zero dimensions preserve
@@ -68,4 +71,13 @@ type OwnerArtworkReader interface {
 // OwnerArtworkVersioner exposes a cheap cache identity for metadata image URLs.
 type OwnerArtworkVersioner interface {
 	OwnerArtworkVersion(*Title, string) string
+}
+
+// PlaylistPosterArtwork lists and selects durable poster candidates scoped
+// to the requesting playlist owner. An empty read tag uses the selection,
+// while an empty selection tag restores the generated playlist artwork.
+type PlaylistPosterArtwork interface {
+	PlaylistPosterTags(context.Context, ArtworkRequest) ([]string, error)
+	SelectPlaylistPoster(context.Context, ArtworkRequest, string) error
+	ReadPlaylistPoster(context.Context, ArtworkRequest, string) ([]byte, string, error)
 }

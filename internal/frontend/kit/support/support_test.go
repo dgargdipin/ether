@@ -78,3 +78,41 @@ func TestAuthenticatedJournalIsBoundedAndDeviceScoped(t *testing.T) {
 		t.Fatalf("events: %s", events)
 	}
 }
+
+func TestUnboundPlaybackReceiptIsVisibleBeforeTheResponse(t *testing.T) {
+	rec := diagnostics.New(diagnostics.Deps{})
+	capture, err := rec.Start("owner", diagnostics.StartIn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const route = "/api/v2/stream/*"
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		view, err := rec.Get("owner", capture.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(view.Observations) != 1 {
+			t.Fatalf("before response: %+v", view.Observations)
+		}
+		got := view.Observations[0]
+		if got.Kind != diagnostics.KindRequestStarted || got.Status != 0 || !got.Uncorrelated || got.Route != route {
+			t.Fatalf("receipt: %+v", got)
+		}
+		w.WriteHeader(http.StatusPartialContent)
+	})
+	handler := Wrap(rec, "silo", func(*http.Request) (*frontend.Viewer, frontend.Device) {
+		return &frontend.Viewer{ID: 7, Username: "viewer"}, frontend.Device{}
+	}, func(path string) string { return path }, next)
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/v2/stream/private-session/file?token=private-token", nil))
+	view, err := rec.Finish("owner", capture.ID, diagnostics.FinishIn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.DeviceConfirmed || len(view.Observations) != 2 {
+		t.Fatalf("finished: %+v", view)
+	}
+	got := view.Observations[1]
+	if got.Kind != diagnostics.KindRequest || got.Status != http.StatusPartialContent || !got.Uncorrelated || got.Route != route {
+		t.Fatalf("completion: %+v", got)
+	}
+}

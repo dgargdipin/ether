@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // ProviderMissDemote is how many more "no such article" answers than
@@ -23,6 +25,63 @@ const (
 type ProviderMissHint struct {
 	mu     sync.Mutex
 	misses map[string]uint8
+	// hits marks providers that delivered at least one of this file's
+	// articles; reported marks providers whose whole-file miss was already
+	// returned by WholeFileMiss.
+	hits     map[string]bool
+	reported map[string]bool
+	postedAt time.Time
+
+	// Retention routing (usenet): requests where a provider was asked after
+	// the others because the post is older than its learned retention, and
+	// how many of those providers were then never asked.
+	retentionRouted  atomic.Int64
+	retentionAvoided atomic.Int64
+}
+
+// SetPostedAt records when the file was posted (the NZB date).
+func (h *ProviderMissHint) SetPostedAt(t time.Time) {
+	h.mu.Lock()
+	h.postedAt = t
+	h.mu.Unlock()
+}
+
+// PostedAt returns the date set by SetPostedAt, or zero.
+func (h *ProviderMissHint) PostedAt() time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.postedAt
+}
+
+// WholeFileMiss reports, once per provider, that provider is demoted for
+// this file without ever having delivered one of its articles: it seems to
+// lack the whole post, not a few articles of it.
+func (h *ProviderMissHint) WholeFileMiss(provider string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.misses[provider] < ProviderMissDemote || h.hits[provider] || h.reported[provider] {
+		return false
+	}
+	if h.reported == nil {
+		h.reported = make(map[string]bool)
+	}
+	if len(h.reported) >= maxHintProviders {
+		return false
+	}
+	h.reported[provider] = true
+	return true
+}
+
+// NoteRetentionRouting records one request routed by post age, and how many
+// providers it then did not have to ask.
+func (h *ProviderMissHint) NoteRetentionRouting(avoided int) {
+	h.retentionRouted.Add(1)
+	h.retentionAvoided.Add(int64(avoided))
+}
+
+// RetentionRouting returns the totals recorded by NoteRetentionRouting.
+func (h *ProviderMissHint) RetentionRouting() (routed, avoided int64) {
+	return h.retentionRouted.Load(), h.retentionAvoided.Load()
 }
 
 // Miss records a "no such article" answer from provider.
@@ -42,6 +101,12 @@ func (h *ProviderMissHint) Miss(provider string) {
 // Hit records a delivery from provider, letting it work its way back up.
 func (h *ProviderMissHint) Hit(provider string) {
 	h.mu.Lock()
+	if !h.hits[provider] && len(h.hits) < maxHintProviders {
+		if h.hits == nil {
+			h.hits = make(map[string]bool)
+		}
+		h.hits[provider] = true
+	}
 	switch score := h.misses[provider]; score {
 	case 0:
 	case 1:

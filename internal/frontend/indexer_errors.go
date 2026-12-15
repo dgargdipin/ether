@@ -4,16 +4,17 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
-	"unicode"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"golang.org/x/text/language"
 )
 
 type IndexersPausedError = core.IndexersPausedError
+type NoProfileReleaseError = core.NoProfileReleaseError
 
-const IndexersPausedCode = "indexer_paused"
+const PlaybackCapacityCode = "playback_capacity"
 
 var playbackErrorLocaleMatcher = language.NewMatcher([]language.Tag{
 	language.English, language.German, language.Spanish, language.French, language.Italian,
@@ -23,149 +24,131 @@ var playbackErrorLocaleMatcher = language.NewMatcher([]language.Tag{
 	language.Danish, language.Finnish, language.Czech,
 })
 
-var indexersPausedText = [...]struct{ noSearch, paused, unnamed string }{
-	{"no indexer could be searched: %s", "%s paused (timing out)", "indexer"},
-	{"kein Indexer konnte durchsucht werden: %s", "%s pausiert (Zeitüberschreitungen)", "Indexer"},
-	{"no se pudo consultar ningún indexador: %s", "%s en pausa (tiempo de espera agotado)", "indexador"},
-	{"aucun indexeur n’a pu être interrogé : %s", "%s en pause (délais d’attente dépassés)", "indexeur"},
-	{"impossibile interrogare gli indicizzatori: %s", "%s in pausa (timeout)", "indicizzatore"},
-	{"インデクサーを検索できませんでした：%s", "%s は一時停止中（タイムアウト）", "インデクサー"},
-	{"인덱서를 검색할 수 없습니다: %s", "%s 일시 중지됨 (시간 초과)", "인덱서"},
-	{"geen indexer kon worden doorzocht: %s", "%s gepauzeerd (time-outs)", "indexer"},
-	{"ingen indekserere kunne søkes i: %s", "%s satt på pause (tidsavbrudd)", "indekserer"},
-	{"nie udało się przeszukać żadnego indeksatora: %s", "%s wstrzymany (przekroczono czas oczekiwania)", "indeksator"},
-	{"nenhum indexador pôde ser consultado: %s", "%s pausado (tempo limite excedido)", "indexador"},
-	{"не удалось выполнить поиск ни в одном индексаторе: %s", "%s приостановлен (превышено время ожидания)", "индексатор"},
-	{"ingen indexerare kunde sökas igenom: %s", "%s pausad (tidsgränsen överskrids)", "indexerare"},
-	{"hiçbir indeksleyicide arama yapılamadı: %s", "%s duraklatıldı (zaman aşımı)", "indeksleyici"},
-	{"не вдалося виконати пошук у жодному індексаторі: %s", "%s призупинено (перевищено час очікування)", "індексатор"},
-	{"无法搜索任何索引器：%s", "%s 已暂停（请求超时）", "索引器"},
-	{"無法搜尋任何索引器：%s", "%s 已暫停（要求逾時）", "索引器"},
-	{"ingen indekser blev søgt: %s", "%s sat på pause (tidsgrænsen overskrides)", "indekser"},
-	{"haku ei onnistunut yhdestäkään indeksoijasta: %s", "%s tauolla (aikakatkaisuja)", "indeksoija"},
-	{"v žádném indexeru se nepodařilo vyhledat: %s", "%s pozastaven (vypršel časový limit)", "indexer"},
+// The order matches playbackErrorLocaleMatcher.
+var viewerPlaybackText = [...]struct{ unavailable, version, streamLimit string }{
+	{"This title can't play right now. Try again in a few minutes.", "This version can't play right now. Pick another version.", "Too many streams are playing right now. Stop one to watch this."},
+	{"Dieser Titel kann gerade nicht abgespielt werden. Versuche es in ein paar Minuten erneut.", "Diese Version kann gerade nicht abgespielt werden. Wähle eine andere Version.", "Gerade laufen zu viele Streams. Beende einen, um diesen Titel anzusehen."},
+	{"Este título no se puede reproducir ahora. Inténtalo de nuevo en unos minutos.", "Esta versión no se puede reproducir ahora. Elige otra versión.", "Hay demasiadas reproducciones a la vez. Detén una para ver este título."},
+	{"Ce titre ne peut pas être lu pour le moment. Réessaie dans quelques minutes.", "Cette version ne peut pas être lue pour le moment. Choisis une autre version.", "Trop de lectures sont en cours. Arrête-en une pour regarder ce titre."},
+	{"Non è possibile riprodurre questo titolo al momento. Riprova tra qualche minuto.", "Non è possibile riprodurre questa versione al momento. Scegline un’altra.", "Ci sono troppe riproduzioni in corso. Interrompine una per guardare questo titolo."},
+	{"現在このタイトルを再生できません。数分後にもう一度お試しください。", "現在このバージョンを再生できません。別のバージョンを選んでください。", "同時に再生している番組が多すぎます。このタイトルを見るには、別の再生を停止してください。"},
+	{"지금은 이 제목을 재생할 수 없습니다. 잠시 후 다시 시도하세요.", "지금은 이 버전을 재생할 수 없습니다. 다른 버전을 선택하세요.", "동시에 재생 중인 영상이 너무 많습니다. 이 영상을 보려면 다른 재생을 하나 중지하세요."},
+	{"Deze titel kan nu niet worden afgespeeld. Probeer het over een paar minuten opnieuw.", "Deze versie kan nu niet worden afgespeeld. Kies een andere versie.", "Er worden te veel streams tegelijk afgespeeld. Stop er een om dit te bekijken."},
+	{"Denne tittelen kan ikke spilles av akkurat nå. Prøv igjen om noen minutter.", "Denne versjonen kan ikke spilles av akkurat nå. Velg en annen versjon.", "For mange strømmer spilles av samtidig. Stopp én for å se denne tittelen."},
+	{"Nie można teraz odtworzyć tego tytułu. Spróbuj ponownie za kilka minut.", "Nie można teraz odtworzyć tej wersji. Wybierz inną wersję.", "Za dużo materiałów jest odtwarzanych jednocześnie. Zatrzymaj jeden z nich, aby obejrzeć ten tytuł."},
+	{"Não é possível reproduzir este título agora. Tente novamente em alguns minutos.", "Não é possível reproduzir esta versão agora. Escolha outra versão.", "Há muitas reproduções ao mesmo tempo. Pare uma para assistir a este título."},
+	{"Сейчас это видео нельзя воспроизвести. Повторите попытку через несколько минут.", "Сейчас эту версию нельзя воспроизвести. Выберите другую версию.", "Сейчас одновременно воспроизводится слишком много видео. Остановите одно, чтобы посмотреть это."},
+	{"Den här titeln kan inte spelas just nu. Försök igen om några minuter.", "Den här versionen kan inte spelas just nu. Välj en annan version.", "För många strömmar spelas samtidigt. Stoppa en för att titta på den här titeln."},
+	{"Bu içerik şu anda oynatılamıyor. Birkaç dakika sonra tekrar deneyin.", "Bu sürüm şu anda oynatılamıyor. Başka bir sürüm seçin.", "Aynı anda çok fazla yayın oynatılıyor. Bunu izlemek için birini durdurun."},
+	{"Зараз цей матеріал не можна відтворити. Спробуйте ще раз за кілька хвилин.", "Зараз цю версію не можна відтворити. Виберіть іншу версію.", "Одночасно відтворюється забагато відео. Зупиніть одне, щоб переглянути це."},
+	{"此内容暂时无法播放。请几分钟后重试。", "此版本暂时无法播放。请选择其他版本。", "同时播放的内容太多。请停止其中一个，再观看此内容。"},
+	{"此內容暫時無法播放。請幾分鐘後再試。", "此版本暫時無法播放。請選擇其他版本。", "同時播放的內容太多。請停止其中一個，再觀看此內容。"},
+	{"Denne titel kan ikke afspilles lige nu. Prøv igen om et par minutter.", "Denne version kan ikke afspilles lige nu. Vælg en anden version.", "Der afspilles for mange streams samtidig. Stop én for at se denne titel."},
+	{"Tätä nimikettä ei voi toistaa juuri nyt. Yritä uudelleen muutaman minuutin kuluttua.", "Tätä versiota ei voi toistaa juuri nyt. Valitse toinen versio.", "Liian monta videota toistetaan samaan aikaan. Lopeta yksi toisto, niin voit katsoa tämän."},
+	{"Tento titul teď nelze přehrát. Zkuste to znovu za několik minut.", "Tuto verzi teď nelze přehrát. Vyberte jinou verzi.", "Přehrává se příliš mnoho videí najednou. Jedno zastavte, abyste mohli sledovat tento titul."},
 }
 
-// IndexersPausedMessage renders only the structured pause diagnostic. It
-// deliberately ignores all transport error text and connection details.
+func PlaybackUnavailableMessage(languages ...string) string {
+	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+	return viewerPlaybackText[locale].unavailable
+}
+
+// PlaybackStreamLimitMessage tells the viewer how to free a playback slot.
+func PlaybackStreamLimitMessage(languages ...string) string {
+	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+	return viewerPlaybackText[locale].streamLimit
+}
+
 func IndexersPausedMessage(err error, languages ...string) string {
 	var paused *core.IndexersPausedError
-	if !errors.As(err, &paused) {
-		return ""
-	}
-	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
-	t := indexersPausedText[locale]
-	reasons := make([]string, 0, len(paused.Names))
-	for _, name := range paused.Names {
-		name = strings.TrimSpace(strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, name))
-		if name == "" {
-			name = t.unnamed
-		}
-		reasons = append(reasons, fmt.Sprintf(t.paused, name))
-	}
-	return fmt.Sprintf(t.noSearch, strings.Join(reasons, ", "))
-}
-
-var sourceProblemText = [...]struct{ budget, rejected string }{
-	{"Indexer daily limit reached", "No release matched this title"},
-	{"Tageslimit des Indexers erreicht", "Kein Release passte zu diesem Titel"},
-	{"Se alcanzó el límite diario del indexador", "Ninguna versión coincidió con este título"},
-	{"Limite quotidienne de l’indexeur atteinte", "Aucune version ne correspondait à ce titre"},
-	{"Limite giornaliero dell’indicizzatore raggiunto", "Nessuna versione corrispondeva a questo titolo"},
-	{"インデクサーの1日の上限に達しました", "このタイトルに一致するリリースはありません"},
-	{"인덱서의 일일 한도에 도달했습니다", "이 제목과 일치하는 릴리스가 없습니다"},
-	{"Daglimiet van indexer bereikt", "Geen enkele release kwam overeen met deze titel"},
-	{"Dagsgrensen for indeksereren er nådd", "Ingen utgivelse samsvarte med denne tittelen"},
-	{"Osiągnięto dzienny limit indeksatora", "Żadne wydanie nie pasowało do tego tytułu"},
-	{"Limite diário do indexador atingido", "Nenhum lançamento correspondeu a este título"},
-	{"Достигнут дневной лимит индексатора", "Ни один релиз не соответствовал этому названию"},
-	{"Indexeraren har nått sin dagsgräns", "Ingen utgåva matchade den här titeln"},
-	{"Dizinleyicinin günlük sınırına ulaşıldı", "Bu başlıkla eşleşen bir sürüm bulunamadı"},
-	{"Досягнуто денного ліміту індексатора", "Жоден реліз не відповідав цій назві"},
-	{"已达到索引器的每日限额", "没有发行版本与此标题匹配"},
-	{"已達索引器的每日限額", "沒有發行版本與此標題相符"},
-	{"Indekserens daglige grænse er nået", "Ingen udgivelse matchede denne titel"},
-	{"Indeksoijan päivittäinen raja on saavutettu", "Yksikään julkaisu ei vastannut tätä nimikettä"},
-	{"Byl dosažen denní limit indexeru", "Žádné vydání neodpovídalo tomuto titulu"},
-}
-
-type playbackProblemReasoner interface {
-	PlaybackProblemReason() core.PlaybackRejectionReason
-}
-
-// PlaybackProblemDetail maps recognized rejection reasons to fixed client
-// text. Plugin-supplied strings belong in diagnostics, outside this response.
-func PlaybackProblemDetail(err error) string {
-	var reason playbackProblemReasoner
-	if errors.Is(err, core.ErrKindCandidatesRejected) && errors.As(err, &reason) {
-		switch reason.PlaybackProblemReason() {
-		case core.PlaybackRejectionSceneDateMismatch:
-			return "No indexed release matched this scene's date."
-		}
+	if errors.As(err, &paused) {
+		return PlaybackUnavailableMessage(languages...)
 	}
 	return ""
 }
 
-// PlaybackSourceProblemText adds safe structured detail for protocols whose
-// error field has room for more than the single localized summary line.
+// PlaybackSourceCoolingDown lets client adapters skip duplicate failure logs.
+func PlaybackSourceCoolingDown(err error) bool {
+	return !core.SourceRetryAt(err).IsZero()
+}
+
 func PlaybackSourceProblemText(err error, languages ...string) string {
 	_, _, message := PlaybackSourceProblem(err, languages...)
-	if message == "" {
-		return ""
-	}
-	if detail := PlaybackProblemDetail(err); detail != "" {
-		return message + ": " + detail
-	}
 	return message
 }
 
-var debridThrottledText = [...]string{
-	"%s asked Ether to slow down",
-	"%s hat Ether gebeten, weniger Anfragen zu senden",
-	"%s pidió a Ether que redujera el ritmo de solicitudes",
-	"%s a demandé à Ether de ralentir ses requêtes",
-	"%s ha chiesto a Ether di rallentare le richieste",
-	"%s が Ether にリクエストの頻度を下げるよう求めました",
-	"%s에서 Ether에 요청 빈도를 낮추라고 요청했습니다",
-	"%s heeft Ether gevraagd minder verzoeken te sturen",
-	"%s ba Ether om å sende færre forespørsler",
-	"%s prosi Ether o zmniejszenie częstotliwości żądań",
-	"%s pediu ao Ether para reduzir a frequência das requisições",
-	"%s попросил Ether снизить частоту запросов",
-	"%s bad Ether att skicka färre förfrågningar",
-	"%s, Ether’dan istek sıklığını azaltmasını istedi",
-	"%s попросив Ether зменшити частоту запитів",
-	"%s 要求 Ether 降低请求频率",
-	"%s 要求 Ether 降低請求頻率",
-	"%s bad Ether om at sende færre anmodninger",
-	"%s pyysi Etheriä vähentämään pyyntöjen määrää",
-	"%s požádal Ether o snížení počtu požadavků",
+// Retry wording is ordered by playbackErrorLocaleMatcher.
+var playbackRetryText = [...]string{
+	"This title can't play right now. Try again in about %d min.",
+	"Dieser Titel kann gerade nicht abgespielt werden. Versuche es in etwa %d Min. erneut.",
+	"Este título no se puede reproducir ahora. Inténtalo de nuevo en unos %d min.",
+	"Ce titre ne peut pas être lu pour le moment. Réessaie dans environ %d min.",
+	"Non è possibile riprodurre questo titolo al momento. Riprova tra circa %d min.",
+	"現在このタイトルを再生できません。約%d分後にもう一度お試しください。",
+	"지금은 이 제목을 재생할 수 없습니다. 약 %d분 후 다시 시도하세요.",
+	"Deze titel kan nu niet worden afgespeeld. Probeer het over ongeveer %d min. opnieuw.",
+	"Denne tittelen kan ikke spilles av akkurat nå. Prøv igjen om ca. %d min.",
+	"Nie można teraz odtworzyć tego tytułu. Spróbuj ponownie za około %d min.",
+	"Não é possível reproduzir este título agora. Tente novamente em cerca de %d min.",
+	"Сейчас это видео нельзя воспроизвести. Повторите попытку примерно через %d мин.",
+	"Den här titeln kan inte spelas just nu. Försök igen om ca %d min.",
+	"Bu içerik şu anda oynatılamıyor. Yaklaşık %d dk. sonra tekrar deneyin.",
+	"Зараз цей матеріал не можна відтворити. Спробуйте ще раз приблизно через %d хв.",
+	"此内容暂时无法播放。请约 %d 分钟后重试。",
+	"此內容暫時無法播放。請約 %d 分鐘後再試。",
+	"Denne titel kan ikke afspilles lige nu. Prøv igen om ca. %d min.",
+	"Tätä nimikettä ei voi toistaa juuri nyt. Yritä uudelleen noin %d min kuluttua.",
+	"Tento titul teď nelze přehrát. Zkuste to znovu asi za %d min.",
 }
 
-// PlaybackSourceProblem exposes only localised, credential-free diagnostics.
+// PlaybackSourceProblem maps internal causes to viewer messages and media response status.
 func PlaybackSourceProblem(err error, languages ...string) (code string, status int, message string) {
-	if msg := IndexersPausedMessage(err, languages...); msg != "" {
-		return IndexersPausedCode, http.StatusServiceUnavailable, msg
-	}
 	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+	text := viewerPlaybackText[locale]
+	if delay := time.Until(core.SourceRetryAt(err)); delay > 0 {
+		minutes := (delay + time.Minute - 1) / time.Minute
+		return "playback_unavailable", http.StatusServiceUnavailable, fmt.Sprintf(playbackRetryText[locale], minutes)
+	}
+	var pin *core.PinnedReleaseError
+	var noMatch *core.NoProfileReleaseError
+	var paused *core.IndexersPausedError
 	var throttled *core.DebridThrottleError
 	var picked *core.PickedVersionError
+	var limit *core.ServerStreamLimitError
+	var uncached *core.UncachedError
 	switch {
-	case errors.As(err, &picked):
-		return "version_unavailable", http.StatusConflict, picked.Error()
-	case errors.As(err, &throttled):
-		return "debrid_throttled", http.StatusTooManyRequests, fmt.Sprintf(debridThrottledText[locale], throttled.Provider)
-	case errors.Is(err, core.ErrBudgetExhausted):
-		return "indexer_budget_exhausted", http.StatusTooManyRequests, sourceProblemText[locale].budget
+	case errors.Is(err, core.ErrUnreleased):
+		return "title_unreleased", http.StatusConflict, unreleasedMessage(err, locale)
+	case errors.As(err, &pin):
+		return "version_unavailable", http.StatusUnprocessableEntity, text.version
+	case errors.As(err, &picked), errors.Is(err, core.ErrVersionUnavailable):
+		return "version_unavailable", http.StatusConflict, text.version
 	case errors.Is(err, core.ErrSourceOverrideUnavailable):
 		return "source_override_unavailable", http.StatusServiceUnavailable, "The configured source override could not play this title."
-	case errors.Is(err, core.ErrKindCandidatesRejected):
-		return "releases_rejected", http.StatusUnprocessableEntity, sourceProblemText[locale].rejected
+	case errors.As(err, &limit) && limit.UsenetConnectionsPerStream > 0:
+		return PlaybackCapacityCode, http.StatusTooManyRequests, text.streamLimit
+	case errors.As(err, &noMatch):
+		return "playback_unavailable", http.StatusNotFound, text.unavailable
+	case errors.As(err, &paused):
+		return "playback_unavailable", http.StatusServiceUnavailable, text.unavailable
+	case errors.As(err, &throttled), errors.Is(err, core.ErrBudgetExhausted):
+		return "playback_unavailable", http.StatusTooManyRequests, text.unavailable
+	case errors.Is(err, core.ErrTrackNotInRelease):
+		message := core.TrackNotInReleaseMessage
+		return "track_not_in_release", http.StatusUnprocessableEntity, rowtext.Template(message).Render(rowtext.Locale(languages...), message)
+	case errors.Is(err, core.ErrWrongContent):
+		message := core.CopyTitleMismatchMessage
+		return "version_unavailable", http.StatusUnprocessableEntity, rowtext.Label(message).Render(rowtext.Locale(languages...), message)
+	case errors.As(err, &uncached) && !errors.Is(err, core.ErrDownloadQueued) &&
+		!errors.Is(err, core.ErrDownloadRefused) && !errors.Is(err, core.ErrPreparing):
+		message := core.CopyNotReadyMessage
+		return "playback_unavailable", http.StatusNotFound, rowtext.Label(message).Render(rowtext.Locale(languages...), message)
+	case errors.Is(err, core.ErrDebridAddPaced):
+		message := core.CopyCheckTimeoutMessage
+		return "playback_unavailable", http.StatusServiceUnavailable, rowtext.Label(message).Render(rowtext.Locale(languages...), message)
+	case errors.Is(err, core.ErrKindCandidatesRejected), errors.Is(err, core.ErrArchiveUnstreamable),
+		errors.Is(err, core.ErrReleaseRejected), errors.Is(err, core.ErrArticleMissing), errors.Is(err, core.ErrArticleCorrupt):
+		return "playback_unavailable", http.StatusUnprocessableEntity, text.unavailable
 	}
 	return "", 0, ""
 }

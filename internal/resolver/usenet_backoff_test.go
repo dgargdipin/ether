@@ -30,19 +30,12 @@ func TestUsenetBackoffDemotesUsenetInResolveAndCandidateScoring(t *testing.T) {
 	}
 
 	// 2. While Usenet is in 481 simultaneous-IP backoff (UsenetServing=false),
-	// Resolve demotes Usenet behind TorBox/debrid even when Usenet was previously
-	// cached in svc.verified or SourcePreference explicitly prefers Usenet.
+	// Automatic routing demotes Usenet behind TorBox/debrid even when Usenet
+	// was previously verified.
 	usenetServing.Store(false)
-	for _, pref := range []string{PreferAuto, PreferUsenet} {
-		c := cfg
-		c.Resolver.SourcePreference = pref
-		svc.UpdateConfig(c)
-		got := resolveOrder(t, svc, title)
-		if len(got) < 2 || got[0] != "torrent" || got[1] != "usenet" {
-			t.Fatalf("backoff order (pref=%q) = %v, want [torrent usenet]", pref, got)
-		}
+	if got := resolveOrder(t, svc, title); len(got) < 2 || got[0] != "torrent" || got[1] != "usenet" {
+		t.Fatalf("automatic backoff order = %v, want [torrent usenet]", got)
 	}
-	svc.UpdateConfig(cfg)
 
 	// 3. ScoreSourceCandidates makes the 2m Usenet backoff visible in numeric
 	// candidate scores while preserving input slice order and keeping rejected

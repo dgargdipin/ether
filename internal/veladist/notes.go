@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/braedonsaunders/ether/internal/updater"
 )
 
@@ -32,77 +33,109 @@ func githubNotesURL(version string) string {
 	return "https://api.github.com/repos/braedonsaunders/vela/releases/tags/v" + version
 }
 
+// notesMetadataLocked resolves the version and publish date from current
+// release state. The release's original version is used for display.
+func (m *Manager) notesMetadataLocked(key string) Notes {
+	installed := m.installedVersion()
+	switch {
+	case installed != "" && key == updater.ReleaseVersionKey(installed):
+		notes := Notes{Version: installed}
+		var stored Release
+		if raw, err := os.ReadFile(filepath.Join(m.live(), ".ether-release.json")); err == nil &&
+			json.Unmarshal(raw, &stored) == nil && key == updater.ReleaseVersionKey(stored.Version) {
+			notes.Published = stored.PublishedAt
+		}
+		return notes
+	case m.release != nil && key == updater.ReleaseVersionKey(m.release.Version):
+		return Notes{Version: m.release.Version, Published: m.release.PublishedAt}
+	default:
+		return Notes{}
+	}
+}
+
+func (m *Manager) pruneNotesLocked(installed string) {
+	installedKey := updater.ReleaseVersionKey(installed)
+	var offeredKey string
+	if m.release != nil {
+		offeredKey = updater.ReleaseVersionKey(m.release.Version)
+	}
+	for key := range m.notes {
+		if key != installedKey && key != offeredKey {
+			delete(m.notes, key)
+		}
+	}
+}
+
+func (n Notes) withRemote(remote Notes) Notes {
+	n.Markdown = remote.Markdown
+	n.NotesURL = remote.NotesURL
+	if n.NotesURL == "" {
+		n.NotesURL = fmt.Sprintf("https://github.com/braedonsaunders/vela/releases/tag/v%s", notesTagVersion(n.Version))
+	}
+	if !remote.Published.IsZero() {
+		n.Published = remote.Published
+	}
+	return n
+}
+
+func notesTagVersion(version string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(version), "v"))
+}
+
 // Notes returns the GitHub release body for the installed or offered Vela
-// version. It runs only on an owner's request, caches per version, and is
-// bounded by the same notes limit as Ether's own release notes. A failed
-// fetch still returns the locally known version and publish date so the
-// console can say no notes are available instead of erroring.
+// version. Only successful fetches are cached. On failure the console still
+// receives locally known release metadata and can retry on its next request.
 func (m *Manager) Notes(ctx context.Context, version string) (Notes, error) {
-	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
-	if version == "" {
+	key := updater.ReleaseVersionKey(version)
+	if key == "" {
 		return Notes{}, ErrNotesNotFound
 	}
 	m.mu.Lock()
-	if n, ok := m.notes[version]; ok {
-		m.mu.Unlock()
-		return n, nil
-	}
-	offered := m.release
+	local := m.notesMetadataLocked(key)
+	cached, ok := m.notes[key]
 	m.mu.Unlock()
-
-	installed := m.installedVersion()
-	notes := Notes{Version: version}
-	switch {
-	case version == installed:
-		var stored Release
-		if raw, err := os.ReadFile(filepath.Join(m.live(), ".ether-release.json")); err == nil &&
-			json.Unmarshal(raw, &stored) == nil && stored.Version == version {
-			notes.Published = stored.PublishedAt
-		}
-	case offered != nil && version == offered.Version:
-		notes.Published = offered.PublishedAt
-	default:
+	if local.Version == "" {
 		return Notes{}, ErrNotesNotFound
 	}
+	if ok {
+		return local.withRemote(cached), nil
+	}
 
-	url := githubNotesURL(version)
+	tagVersion := notesTagVersion(local.Version)
+	url := githubNotesURL(tagVersion)
 	if m.notesURL != nil {
-		url = m.notesURL(version)
+		url = m.notesURL(tagVersion)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	raw, err := readSource(ctx, m.client, url, false, maxNotesResponse)
-	if err == nil {
-		var release struct {
-			Body        string    `json:"body"`
-			HTMLURL     string    `json:"html_url"`
-			PublishedAt time.Time `json:"published_at"`
-		}
-		if json.Unmarshal(raw, &release) == nil && utf8.ValidString(release.Body) {
-			markdown := release.Body
-			if len(markdown) > updater.MaxReleaseNotesBytes {
-				markdown = markdown[:updater.MaxReleaseNotesBytes]
-				for !utf8.ValidString(markdown) {
-					markdown = markdown[:len(markdown)-1]
-				}
-			}
-			notes.Markdown = markdown
-			if strings.HasPrefix(release.HTMLURL, "https://") {
-				notes.NotesURL = release.HTMLURL
-			}
-			if !release.PublishedAt.IsZero() {
-				notes.Published = release.PublishedAt
-			}
-		}
+	var release *struct {
+		Body        string    `json:"body"`
+		HTMLURL     string    `json:"html_url"`
+		PublishedAt time.Time `json:"published_at"`
 	}
-	if notes.NotesURL == "" {
-		notes.NotesURL = fmt.Sprintf("https://github.com/braedonsaunders/vela/releases/tag/v%s", version)
+	var remote Notes
+	fetched := err == nil && utf8.Valid(raw) && json.Unmarshal(raw, &release) == nil && release != nil
+	if fetched {
+		remote.Markdown = textclip.Bytes(release.Body, updater.MaxReleaseNotesBytes)
+		if strings.HasPrefix(release.HTMLURL, "https://") {
+			remote.NotesURL = release.HTMLURL
+		}
+		remote.Published = release.PublishedAt
 	}
+
 	m.mu.Lock()
-	if m.notes == nil {
-		m.notes = map[string]Notes{}
+	defer m.mu.Unlock()
+	// The offer or installed build may have changed while fetching the notes.
+	local = m.notesMetadataLocked(key)
+	if local.Version == "" {
+		return Notes{}, ErrNotesNotFound
 	}
-	m.notes[version] = notes
-	m.mu.Unlock()
-	return notes, nil
+	if fetched {
+		if m.notes == nil {
+			m.notes = make(map[string]Notes)
+		}
+		m.notes[key] = remote
+	}
+	return local.withRemote(remote), nil
 }

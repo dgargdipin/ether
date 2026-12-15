@@ -217,7 +217,9 @@ func TestAliensAutoSourceFollowsQualityWithinMobileCeiling(t *testing.T) {
 	android := iphone
 	android.Product, android.Platform, android.Device = "Plex for Android (Mobile)", "Android", "Pixel"
 	jellyfin := android
-	jellyfin.Protocol, jellyfin.Product, jellyfin.MaxBitrateKbps = "jellyfin", "Jellyfin Android", 2000
+	jellyfin.Protocol, jellyfin.Product, jellyfin.MaxBitrateKbps = "jellyfin", "Jellyfin Android", 8000
+	jellyfinLimited := jellyfin
+	jellyfinLimited.ExplicitMaxBitrate = true
 	for _, tc := range []struct {
 		caps core.ClientCaps
 		want string
@@ -227,6 +229,7 @@ func TestAliensAutoSourceFollowsQualityWithinMobileCeiling(t *testing.T) {
 		{limitedIPhone, "hd"},
 		{android, "uhd"},
 		{jellyfin, "uhd"},
+		{jellyfinLimited, "720"},
 		{appleTVCaps(), "uhd"},
 	} {
 		got, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: title, Client: tc.caps})

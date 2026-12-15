@@ -1,7 +1,7 @@
 import { Input, Popover, cn } from "@braedonsaunders/appkit-ui";
-import { Check, ChevronDown, Search } from "lucide-react";
+import { Check, ChevronDown, Filter, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { t } from "../i18n";
+import { getLocale, t } from "../i18n";
 
 export interface ToolbarOption<T extends string> {
   value: T;
@@ -53,7 +53,7 @@ export function ToolbarPicker<T extends string>({
   searchable?: boolean;
   className?: string;
   menuClassName?: string;
-  footer?: ReactNode;
+  footer?: ReactNode | ((close: () => void) => ReactNode);
   /** Open the menu above the trigger, e.g. in a sidebar footer. */
   side?: "top" | "bottom";
   /** Make the menu exactly as wide as a full-width trigger. */
@@ -192,7 +192,11 @@ export function ToolbarPicker<T extends string>({
                 aria-hidden
               />
               <Input
-                autoFocus
+                ref={(input) => {
+                  if (input && !input.closest("[role=menu]")?.contains(document.activeElement)) {
+                    input.focus({ preventScroll: true });
+                  }
+                }}
                 value={q}
                 onChange={(e) => setQ(e.currentTarget.value)}
                 placeholder={searchPlaceholder}
@@ -238,7 +242,155 @@ export function ToolbarPicker<T extends string>({
             </div>
           );
         })}
-        {footer ? <div className="border-t border-border p-1">{footer}</div> : null}
+        {footer ? (
+          <div className="border-t border-border p-1">
+            {typeof footer === "function"
+              ? footer(() => {
+                  setOpen(false);
+                  setQ("");
+                })
+              : footer}
+          </div>
+        ) : null}
+      </div>
+    </Popover>
+  );
+}
+
+/**
+ * The multi-choice twin of ToolbarPicker: the same chip-sized trigger, a menu
+ * of ticks that stays open while choosing. Nothing ticked keeps everything;
+ * the trigger then shows the filter's name.
+ */
+export function ToolbarMultiPicker<T extends string>({
+  value,
+  options,
+  onChange,
+  label,
+  className,
+}: {
+  value: T[];
+  options: ToolbarOption<T>[];
+  onChange: (v: T[]) => void;
+  /** The filter's name, shown in the trigger while nothing is ticked. */
+  label: string;
+  className?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const [align, setAlign] = useState<"start" | "end">("start");
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const showSearch = options.length > 8;
+  const shown = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    if (!needle) return options;
+    return options.filter((o) => `${o.label} ${o.hint ?? ""}`.toLowerCase().includes(needle));
+  }, [options, q]);
+  const picked = options.filter((o) => value.includes(o.value));
+  const toggle = (v: T) =>
+    onChange(value.includes(v) ? value.filter((x) => x !== v) : [...value, v]);
+  const summary =
+    picked.length === 0
+      ? label
+      : picked.length === 1
+        ? picked[0]!.label
+        : `${picked[0]!.label} +${(picked.length - 1).toLocaleString(getLocale())}`;
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(o) => {
+        setOpen(o);
+        if (!o) setQ("");
+      }}
+      align={align}
+      className="w-72 max-w-[calc(100vw-1rem)] p-1"
+      trigger={
+        <button
+          ref={triggerRef}
+          type="button"
+          aria-label={label}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={() => {
+            const rect = triggerRef.current?.getBoundingClientRect();
+            if (rect) setAlign(rect.left + 288 > window.innerWidth - 8 ? "end" : "start");
+            setOpen((o) => !o);
+          }}
+          className={cn(
+            "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-sm font-medium text-fg shadow-xs transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+            (open || picked.length > 0) && "border-primary/40 bg-primary-subtle",
+            className,
+          )}
+        >
+          <Filter size={13} className="shrink-0 text-fg-muted" aria-hidden />
+          <span className="min-w-0 truncate">{summary}</span>
+          <ChevronDown size={13} className="shrink-0 text-fg-subtle" aria-hidden />
+        </button>
+      }
+    >
+      <div role="menu" aria-label={label} className="max-h-[352px] overflow-y-auto">
+        {showSearch ? (
+          <div className="sticky top-0 z-10 bg-elevated p-1">
+            <div className="relative">
+              <Search
+                size={13}
+                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-subtle"
+                aria-hidden
+              />
+              <Input
+                value={q}
+                onChange={(e) => setQ(e.currentTarget.value)}
+                placeholder={t("Search…")}
+                aria-label={t("Search…")}
+                className="h-8 pl-7 text-sm"
+              />
+            </div>
+          </div>
+        ) : null}
+        {shown.length === 0 ? (
+          <p className="px-3 py-4 text-center text-xs text-fg-muted">{t("No matches")}</p>
+        ) : null}
+        {shown.map((o) => {
+          const on = value.includes(o.value);
+          return (
+            <button
+              key={o.value}
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={on}
+              onClick={() => toggle(o.value)}
+              className={cn(
+                "flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                on ? "bg-primary-subtle text-primary" : "text-fg hover:bg-surface-hover",
+              )}
+            >
+              <span
+                className={cn(
+                  "grid size-4 shrink-0 place-items-center rounded border",
+                  on ? "border-primary bg-primary text-primary-fg" : "border-border-strong",
+                )}
+                aria-hidden
+              >
+                {on ? <Check size={11} /> : null}
+              </span>
+              {o.icon ? <span className="grid shrink-0 place-items-center">{o.icon}</span> : null}
+              <span className="min-w-0 flex-1 truncate font-medium">{o.label}</span>
+              {o.meta}
+            </button>
+          );
+        })}
+        {picked.length > 0 ? (
+          <div className="border-t border-border p-1">
+            <button
+              type="button"
+              onClick={() => onChange([])}
+              className="w-full rounded-md px-2.5 py-1.5 text-left text-sm text-fg-muted hover:bg-surface-hover hover:text-fg"
+            >
+              {t("Clear")}
+            </button>
+          </div>
+        ) : null}
       </div>
     </Popover>
   );

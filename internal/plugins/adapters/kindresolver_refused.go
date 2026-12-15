@@ -162,11 +162,11 @@ func mergeExclude(base, extra []string) []string {
 
 // refusedAttemptIDs returns the exclude ids (release id and source id, the
 // two forms filterAndOrderCandidates matches) of every failed attempt whose
-// error is a plugin-answer refusal.
+// error is a plugin-answer refusal or an indexer budget refusal.
 func refusedAttemptIDs(attempts []kindstream.SourceFailure, defaultTitle string) []string {
 	var ids []string
 	for _, a := range attempts {
-		if !a.PluginAnswer() {
+		if !a.PluginAnswer() && !errors.Is(a.Err, core.ErrBudgetExhausted) {
 			continue
 		}
 		ids = mergeExclude(ids, []string{playableSourceRelease(a.Source, defaultTitle).ID, a.Source.ID})
@@ -192,7 +192,7 @@ func refusedReaskWait(remaining time.Duration, hasDeadline bool, elapsed time.Du
 }
 
 func (r *KindResolver) noteRefused(item core.KindItem, partIdx *int, src core.PlayableSource, err error) {
-	if errors.Is(err, kindstream.ErrPluginAnswer) {
+	if kindstream.IsPluginRefusal(err) {
 		r.refused.note(refusedKey(item.Ref, partIdx), []string{playableSourceRelease(src, item.Title).ID, src.ID}, r.refusedNow())
 	}
 }

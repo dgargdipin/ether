@@ -37,3 +37,7 @@ const (
 	MetadataTVDB = core.MetadataTVDB
 	OrderAired   = core.OrderAired
 )
+
+func PluginArtistKey(library LibraryID, person int64) RatingKey {
+	return core.PluginArtistKey(library, person)
+}

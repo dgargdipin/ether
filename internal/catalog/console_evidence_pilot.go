@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -22,8 +23,8 @@ func (c *Catalog) consoleEvidencePilot(ctx context.Context, typ core.MediaType, 
  WHERE t.type=? AND t.browsable=1 AND t.adult=0` + seek.predicate + `
  ORDER BY t.popularity DESC,t.key ASC LIMIT 4096
  ), console_matches AS MATERIALIZED (
- SELECT t.key,t.popularity FROM console_window w CROSS JOIN catalog_titles t ON t.key=w.key
- WHERE ` + where + ` ORDER BY t.popularity DESC,t.key ASC LIMIT ?
+ SELECT t.key,t.popularity FROM console_window w CROSS JOIN catalog_titles t
+ WHERE t.key=w.key AND (` + where + `) ORDER BY t.popularity DESC,t.key ASC LIMIT ?
  ) SELECT key,popularity,-1 FROM console_matches
  UNION ALL SELECT 0,0,COUNT(*) FROM console_window`
 	values := []any{string(typ)}

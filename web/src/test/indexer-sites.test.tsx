@@ -77,15 +77,16 @@ describe("Sources › Indexers sites", () => {
     // Newznab indexers keep their redacted keys.
     expect(body.slice(0, 3).map((ix) => ix.apiKey)).toEqual(["••••", "••••", "••••"]);
     const list = screen.getByRole("region", { name: "Indexers" });
-    expect(await within(list).findByText("Torrent site", {}, WAIT)).toBeVisible();
-    expect(within(list).getByText(/Priority 5 · example-private.invalid/)).toBeVisible();
+    expect(
+      await within(list).findByText(/Priority 5 · example-private.invalid/, {}, WAIT),
+    ).toBeVisible();
+    expect(within(list).getByText("Torrent site")).toBeVisible();
     // The definition now backs an indexer, so it leaves the unused list.
-    const unused = screen.getByRole("list", { name: "Unused definitions" });
+    fireEvent.click(screen.getByRole("tab", { name: "Site definitions" }));
+    const unused = await screen.findByRole("list", { name: "Unused definitions" });
     await waitFor(() => expect(within(unused).queryByText("Example Private")).toBeNull());
     expect(within(unused).getByText("Example Tracker")).toBeInTheDocument();
-    expect(
-      screen.getByText("2 definitions installed, 1 used by your indexers above."),
-    ).toBeInTheDocument();
+    expect(screen.getByText("2 definitions installed.")).toBeInTheDocument();
   });
 
   it("generates the settings form from the definition", async () => {
@@ -136,7 +137,7 @@ describe("Sources › Indexers sites", () => {
       secretSettings: { password: "••••" },
     });
     fireEvent.click(within(drawer).getByRole("button", { name: "More options" }));
-    fireEvent.change(within(drawer).getByLabelText("API requests per day"), {
+    fireEvent.change(within(drawer).getByLabelText("Requests per day (searches and downloads)"), {
       target: { value: "80" },
     });
     fireEvent.click(within(drawer).getByRole("button", { name: "Save indexer" }));
@@ -179,6 +180,7 @@ describe("Sources › Indexers sites", () => {
       f.state.config.indexerSites = { definitionsUrl: "https://defs.invalid/definitions/" };
     });
     const picker = await openAddSite();
+    fireEvent.click(within(picker).getByRole("tab", { name: "From your definitions source" }));
     const source = within(picker).getByRole("region", { name: "From your definitions source" });
     expect(await within(source).findByText("sample-usenet")).toBeInTheDocument();
     fireEvent.change(within(picker).getByLabelText("Search sites"), { target: { value: "anime" } });
@@ -197,7 +199,8 @@ describe("Sources › Indexers sites", () => {
   it("explains that browsing needs a definitions source", async () => {
     renderApp("/sources/indexers");
     const picker = await openAddSite();
-    expect(await within(picker).findByText(/No definitions source is set/)).toBeInTheDocument();
+    fireEvent.click(within(picker).getByRole("tab", { name: "From your definitions source" }));
+    expect(await within(picker).findByText("Not configured")).toBeVisible();
   });
 
   it("marks sites that are already indexers in the picker", async () => {
@@ -243,23 +246,15 @@ describe("Sources › Indexers sites", () => {
     expect(within(list).queryByText(/Prowlarr/)).toBeNull();
     expect(screen.queryByText(/ships none/)).toBeNull();
     expect(screen.queryByText(/ships no/)).toBeNull();
-    expect(
-      await screen.findByText(
-        "Add a definitions source under More options to search tracker sites",
-      ),
-    ).toBeInTheDocument();
   });
 });
 
 describe("Sources › Indexers definitions", () => {
-  it("edits the definitions source and FlareSolverr in place", async () => {
-    const { fake } = renderApp("/sources/indexers");
-    expect(screen.queryByLabelText("FlareSolverr")).toBeNull();
-    fireEvent.click(
-      await screen.findByRole("button", { name: "More options: Site definitions" }, WAIT),
-    );
+  it("edits the definitions source and FlareSolverr under Site definitions", async () => {
+    const { fake } = renderApp("/sources/indexers?section=definitions");
+    await screen.findByLabelText("FlareSolverr", {}, WAIT);
     const flare = screen.getByLabelText("FlareSolverr");
-    expect(screen.queryByRole("button", { name: /Save changes/ })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Save changes/ })).toBeNull());
     fireEvent.change(flare, { target: { value: "http://localhost:8191" } });
     fireEvent.change(screen.getByLabelText("Definitions source"), {
       target: { value: "https://defs.invalid/definitions/" },
@@ -273,7 +268,7 @@ describe("Sources › Indexers definitions", () => {
   });
 
   it("lists unused definitions with warnings and updates them from the source", async () => {
-    const { fake } = renderApp("/sources/indexers");
+    const { fake } = renderApp("/sources/indexers?section=definitions");
     const unused = await screen.findByRole("list", { name: "Unused definitions" }, WAIT);
     expect(within(unused).getByText("Example Tracker")).toBeInTheDocument();
     expect(within(unused).getByText(/filter "sparkle" is not supported/)).toBeInTheDocument();
@@ -284,7 +279,7 @@ describe("Sources › Indexers definitions", () => {
   });
 
   it("uploads a pasted definition and reports invalid ones", async () => {
-    const { fake } = renderApp("/sources/indexers");
+    const { fake } = renderApp("/sources/indexers?section=definitions");
     fireEvent.click(await screen.findByRole("button", { name: /Upload definition/ }, WAIT));
     const drawer = await screen.findByRole("dialog", { name: "Upload definition" });
     const install = within(drawer).getByRole("button", { name: /Install definition/ });
@@ -309,7 +304,7 @@ describe("Sources › Indexers definitions", () => {
   });
 
   it("adds an unused definition as an indexer", async () => {
-    renderApp("/sources/indexers");
+    renderApp("/sources/indexers?section=definitions");
     fireEvent.click(
       await screen.findByRole("button", { name: "Add Example Tracker as an indexer" }, WAIT),
     );
@@ -321,7 +316,7 @@ describe("Sources › Indexers definitions", () => {
   });
 
   it("removes an unused definition and keeps ones in use off the list", async () => {
-    const { fake } = renderApp("/sources/indexers", {}, (f) => {
+    const { fake } = renderApp("/sources/indexers?section=definitions", {}, (f) => {
       f.state.config.indexers = [...(f.state.config.indexers ?? []), builtinIndexer];
     });
     const installed = await screen.findByRole("list", { name: "Unused definitions" }, WAIT);
@@ -334,8 +329,6 @@ describe("Sources › Indexers definitions", () => {
     await waitFor(() =>
       expect(screen.queryByRole("list", { name: "Unused definitions" })).toBeNull(),
     );
-    expect(
-      screen.getByText("1 definition installed, all used by your indexers above."),
-    ).toBeInTheDocument();
+    expect(screen.getByText("1 definition installed.")).toBeInTheDocument();
   });
 });

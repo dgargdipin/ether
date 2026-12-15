@@ -3,6 +3,7 @@ package xtream
 import (
 	"bufio"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lineup"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/liveguide"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/xmltv"
 )
 
@@ -20,7 +22,7 @@ func xtreamOwnerGroupRef(id string) string {
 }
 
 func (i *instance) channels(r *http.Request, l login) ([]frontend.LiveChannel, error) {
-	cs, err := i.host.LiveTV.Channels(r.Context(), l.viewer)
+	cs, err := i.host.LiveTV.Channels(frontend.WithLiveApp(r.Context(), "xtream"), l.viewer)
 	if err != nil {
 		return nil, err
 	}
@@ -198,10 +200,9 @@ func (i *instance) live(w http.ResponseWriter, r *http.Request, l login, action 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write([]byte("["))
 	first := true
-	num := 0
 	catFilter := r.URL.Query().Get("category_id")
 	r = i.channelArtwork(r, l, channels, catFilter)
-	for _, c := range channels {
+	for pos, c := range channels {
 		if !liveChannelInCategory(l, c, catFilter) {
 			continue
 		}
@@ -209,24 +210,23 @@ func (i *instance) live(w http.ResponseWriter, r *http.Request, l login, action 
 			_, _ = w.Write([]byte(","))
 		}
 		first = false
-		num++
 		archive := 0
 		if c.ArchiveDays > 0 {
 			archive = 1
 		}
-		_ = jsonEncoder(w, map[string]any{"num": num, "name": c.Name, "stream_type": "live", "stream_id": l.channels[c.ID], "stream_icon": i.image(r, l, 0, c.ID, c.Images), "epg_channel_id": c.ID, "added": "0", "category_id": liveCategory(l, c), "category_ids": liveCategoryIDs(l, c), "custom_sid": "", "tv_archive": archive, "tv_archive_duration": c.ArchiveDays, "direct_source": ""})
+		_ = jsonEncoder(w, map[string]any{"num": pos + 1, "name": c.Name, "stream_type": "live", "stream_id": l.channels[c.ID], "stream_icon": i.image(r, l, 0, c.ID, c.Images), "epg_channel_id": c.ID, "added": "0", "category_id": liveCategory(l, c), "category_ids": liveCategoryIDs(l, c), "custom_sid": "", "tv_archive": archive, "tv_archive_duration": c.ArchiveDays, "direct_source": ""})
 	}
 	_, _ = w.Write([]byte("]"))
 }
 
-func (i *instance) findChannel(r *http.Request, l login, id string) (frontend.LiveChannel, bool) {
+func (i *instance) findChannel(r *http.Request, l login, id string) (frontend.LiveChannel, error) {
 	n, err := parseCompactID(id)
 	if err != nil {
-		return frontend.LiveChannel{}, false
+		return frontend.LiveChannel{}, frontend.ErrNotFound
 	}
 	ref, err := i.host.IDs.Resolve(r.Context(), "xtream", "channel", n)
 	if err != nil {
-		return frontend.LiveChannel{}, false
+		return frontend.LiveChannel{}, err
 	}
 	var channels []frontend.LiveChannel
 	if selectChannels, ok := i.host.LiveTV.(frontend.LiveChannelSelection); ok {
@@ -235,14 +235,22 @@ func (i *instance) findChannel(r *http.Request, l login, id string) (frontend.Li
 		channels, err = i.host.LiveTV.Channels(r.Context(), l.viewer)
 	}
 	if err != nil {
-		return frontend.LiveChannel{}, false
+		return frontend.LiveChannel{}, err
 	}
 	for _, c := range channels {
 		if c.ID == ref {
-			return c, true
+			return c, nil
 		}
 	}
-	return frontend.LiveChannel{}, false
+	return frontend.LiveChannel{}, frontend.ErrNotFound
+}
+
+func writeChannelLookupError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, frontend.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 }
 
 func (i *instance) liveNow() time.Time {
@@ -252,9 +260,7 @@ func (i *instance) liveNow() time.Time {
 	return time.Now().UTC()
 }
 
-func (i *instance) programmes(r *http.Request, l login, c frontend.LiveChannel, from, until time.Time) ([]frontend.LiveProgramme, error) {
-	return i.host.LiveTV.Guide(r.Context(), l.viewer, frontend.LiveGuideQuery{Device: l.device, Channels: []string{c.ID}, From: from, Until: until, Limit: 10000})
-}
+const epgLimit = 10000
 
 func (i *instance) programmeIcon(r *http.Request, l login, p frontend.LiveProgramme) string {
 	return frontend.ProgrammeIconURL(r.Context(), i.host.ImageGrants, i.base(r), p, l.credential, l.device)
@@ -262,23 +268,26 @@ func (i *instance) programmeIcon(r *http.Request, l login, p frontend.LiveProgra
 
 func (i *instance) epg(w http.ResponseWriter, r *http.Request, l login, action string) {
 	streamID := r.URL.Query().Get("stream_id")
-	c, ok := i.findChannel(r, l, streamID)
-	if !ok {
-		http.NotFound(w, r)
+	c, err := i.findChannel(r, l, streamID)
+	if err != nil {
+		writeChannelLookupError(w, r, err)
 		return
 	}
 	now := i.liveNow()
-	from := now.Add(-6 * time.Hour)
+	from := now
 	until := now.Add(48 * time.Hour)
-	if action == "get_simple_data_table" && c.ArchiveDays > 0 {
-		from = now.AddDate(0, 0, -min(c.ArchiveDays, 30))
+	if action == "get_simple_data_table" {
+		from = now.Add(-6 * time.Hour)
+		if c.ArchiveDays > 0 {
+			from = now.AddDate(0, 0, -min(c.ArchiveDays, 30))
+		}
 	}
-	ps, err := i.programmes(r, l, c, from, until)
+	ps, err := liveguide.WithHistory(r.Context(), l.viewer, l.device, c.ID, from, now, until, epgLimit, i.host.LiveTV.Guide)
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	limit := 10000
+	limit := epgLimit
 	if action == "get_short_epg" {
 		limit = 4
 		if n, e := strconv.Atoi(r.URL.Query().Get("limit")); e == nil && n > 0 {
@@ -287,9 +296,6 @@ func (i *instance) epg(w http.ResponseWriter, r *http.Request, l login, action s
 	}
 	out := []map[string]any{}
 	for _, p := range ps {
-		if p.ChannelID != c.ID || !p.End.After(p.Start) || action == "get_short_epg" && !p.End.After(now) {
-			continue
-		}
 		playing := 0
 		if !p.Start.After(now) && p.End.After(now) {
 			playing = 1
@@ -337,7 +343,7 @@ func (i *instance) xmltv(w http.ResponseWriter, r *http.Request, l login) {
 			}
 		}
 	} else {
-		cs, ps, err = i.readXMLTV(r, l, from, until)
+		cs, ps, err = liveguide.ReadLineup(r.Context(), i.host.LiveTV, l.viewer, l.device, from, until)
 	}
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -345,29 +351,6 @@ func (i *instance) xmltv(w http.ResponseWriter, r *http.Request, l login) {
 	}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	_ = xmltv.WriteXtream(w, cs, ps, iconURL)
-}
-
-func (i *instance) readXMLTV(r *http.Request, l login, from, until time.Time) ([]frontend.LiveChannel, []frontend.LiveProgramme, error) {
-	cs, err := i.host.LiveTV.Channels(r.Context(), l.viewer)
-	if err != nil {
-		return nil, nil, err
-	}
-	var ps []frontend.LiveProgramme
-	for start := 0; start < len(cs); start += frontend.MaxLiveGuideExportChannels {
-		batch := cs[start:min(start+frontend.MaxLiveGuideExportChannels, len(cs))]
-		ids := make([]string, len(batch))
-		for j, c := range batch {
-			ids[j] = c.ID
-		}
-		rows, err := i.host.LiveTV.Guide(r.Context(), l.viewer, frontend.LiveGuideQuery{
-			Device: l.device, Channels: ids, From: from, Until: until, Limit: 10000, PerChannelLimit: true,
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		ps = append(ps, rows...)
-	}
-	return cs, ps, nil
 }
 
 func (i *instance) playlist(w http.ResponseWriter, r *http.Request, l login) {

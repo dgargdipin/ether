@@ -1,12 +1,15 @@
 package sessions
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 func admissionPolicyName(err error, remote bool, lookupDenied bool) string {
@@ -77,4 +80,35 @@ func (b *Broker) emitAdmissionDenied(v *core.Viewer, key core.RatingKey, titleNa
 			DeviceID: device.ID,
 		}),
 	)
+}
+
+func (b *Broker) reportPlaybackFailure(ctx context.Context, stage string, req frontend.PlanRequest, title *core.Title, err error, requested time.Time) {
+	if b.deps.DomainEvents == nil || req.Intent.Estimate || req.Intent.Queued || errors.Is(err, frontend.ErrSessionBusy) || !events.ReportablePlaybackFailure(ctx, req.Caps, err) {
+		return
+	}
+	if req.Intent.AllowTranscoding != nil && !*req.Intent.AllowTranscoding {
+		err = frontend.ReportClientConversionRefusal(err, b.videoTranscodingOff())
+	}
+	caps := req.Caps
+	caps.Protocol = req.Protocol
+	caps.ClientID = cmp.Or(caps.ClientID, req.Device.ID)
+	caps.DeviceName = cmp.Or(caps.DeviceName, req.Device.DeviceName)
+	caps.Product = cmp.Or(caps.Product, req.Device.Product, req.Device.Client)
+	caps.Platform = cmp.Or(caps.Platform, req.Device.Platform)
+	if (title == nil || title.Key == 0) && req.Item != 0 && b.deps.StoredTitle != nil {
+		stored, _ := b.deps.StoredTitle(ctx, req.Item)
+		if stored != nil {
+			title = stored
+		}
+		if stored != nil && errors.Is(err, core.ErrNotFound) {
+			err = core.ErrPlaybackContentPolicy
+			if frontend.PlaybackRatingBlocked(ctx, req.Viewer, title, b.deps.StoredTitle) {
+				err = core.ErrContentRating
+			}
+		}
+	}
+	if title == nil && (req.Channel != "" || req.DirectLive != nil) {
+		title = liveAttemptTitle(req)
+	}
+	b.deps.DomainEvents.PublishPlaybackAttemptFailure(ctx, stage, req.Viewer, req.Item, title, caps, err, err.Error(), requested)
 }

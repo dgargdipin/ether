@@ -119,7 +119,7 @@ func TestFinalizeRenderedRowsUsesCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(hubIDsOf(got), []string{"movie.trending", "movie.top10", "movie.newreleases", "movie.era.1990"}) {
+	if !reflect.DeepEqual(hubIDsOf(got), []string{"movie.era.1990", "movie.newreleases", "movie.trending", "movie.top10"}) {
 		t.Fatal(hubIDsOf(got))
 	}
 }

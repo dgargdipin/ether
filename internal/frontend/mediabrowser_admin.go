@@ -59,6 +59,7 @@ type ViewerAdmin interface {
 	GetViewer(ctx context.Context, id int64) (*ManagedViewer, error)
 	CreateLocalViewer(ctx context.Context, username, password string) (*ManagedViewer, error)
 	UpdateViewerPolicy(ctx context.Context, id int64, update ViewerPolicyUpdate) error
+	ChangeOwnerPassword(ctx context.Context, id int64, current, password, credential string) error
 	SetViewerPassword(ctx context.Context, id int64, password string, reset bool) error
 	VerifyViewerPassword(ctx context.Context, id int64, password string) error
 	RemoveViewer(ctx context.Context, id int64) error

@@ -50,7 +50,7 @@ export function SourceEditor({
   descriptor?: SourceDescriptor;
   descriptors: readonly SourceDescriptor[];
   unavailable?: string;
-  mediaType?: "movie" | "show";
+  mediaType?: string;
   label?: string;
   pickedSort?: string;
   onUsePickedOrder?: () => void;
@@ -100,6 +100,7 @@ export function SourceEditor({
         <div className="mt-3">
           <MoreOptions label={t("Catalogue lookup options")} text={t("Catalogue lookup options")}>
             <SettingsRow
+              setting="collection-source-stored-metadata-only"
               title={t("Use stored metadata only")}
               description={
                 <Tooltip
@@ -167,7 +168,7 @@ function SourceBody({
   onChange: (s: Source) => void;
   region: string;
   label: string;
-  fixedMediaType?: "movie" | "show";
+  fixedMediaType?: string;
 }) {
   const set = (patch: Record<string, unknown>) => onChange({ ...source, ...patch } as Source);
   switch (descriptor?.meta?.editor) {
@@ -175,11 +176,16 @@ function SourceBody({
       return null;
     case "tmdbChart": {
       const all = paramOptions(paramField(descriptor, "list"));
-      const mediaType = fixedMediaType ?? (source.mediaType === "show" ? "show" : "movie");
+      const mediaType =
+        fixedMediaType === "movie" || fixedMediaType === "show"
+          ? fixedMediaType
+          : source.mediaType === "show"
+            ? "show"
+            : "movie";
       const lists = all.filter((l) => !l.media || l.media.includes(mediaType));
       return (
         <div className="flex flex-wrap items-center gap-2">
-          {!fixedMediaType ? (
+          {fixedMediaType !== "movie" && fixedMediaType !== "show" ? (
             <Segmented
               ariaLabel={t("{label} media", { label })}
               size="sm"
@@ -256,7 +262,7 @@ function SourceBody({
       return (
         <div className="space-y-1">
           <Input
-            type={source.kind === "tmdbUserList" ? "text" : "url"}
+            type={source.kind === "tmdbUserList" || source.kind === "mdblist" ? "text" : "url"}
             value={url}
             placeholder={field?.placeholder}
             aria-label={t("{label} URL", { label })}
@@ -281,13 +287,16 @@ function SourceBody({
             </p>
           ) : source.kind === "mdblist" ? (
             <p className="text-xs text-fg-muted">
-              {tx("Uses the MDBList account connected in {link}.", {
-                link: (
-                  <Link to="/services/ratings" className="text-primary underline">
-                    {t("Integrations")}
-                  </Link>
-                ),
-              })}
+              {tx(
+                "Open an Unlisted list with its share link. For Private lists, add your MDBList API key in {link}.",
+                {
+                  link: (
+                    <Link to="/services/ratings" className="text-primary underline">
+                      {t("Integrations")}
+                    </Link>
+                  ),
+                },
+              )}
             </p>
           ) : null}
         </div>
@@ -551,7 +560,7 @@ function HandPicked({
 }: {
   keys: string[];
   onChange: (k: string[]) => void;
-  mediaType?: "movie" | "show";
+  mediaType?: string;
 }) {
   const [known, setKnown] = useState<Record<string, TitleCard>>({});
   const move = (i: number, d: -1 | 1) => {
@@ -564,10 +573,12 @@ function HandPicked({
       <TitleSearch
         type={mediaType}
         showMediaType
+        useItemRef
         excludeKeys={new Set(keys)}
         onPick={(title) => {
-          setKnown((k) => ({ ...k, [title.key]: title }));
-          onChange([...keys, title.key]);
+          const id = title.itemRef || title.key;
+          setKnown((k) => ({ ...k, [id]: title }));
+          onChange([...keys, id]);
         }}
       />
       {keys.length === 0 ? (
@@ -593,11 +604,6 @@ function HandPicked({
           )}
         />
       )}
-      {keys.length > 1 ? (
-        <p className="text-[11px] text-fg-subtle">
-          {t("Drag the handle or use the arrows to reorder.")}
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -630,7 +636,13 @@ function PickedRow({
     <div className="flex items-center gap-2 rounded-md border border-border-subtle bg-bg-subtle p-1.5">
       <DragHandle handle={handle} label={t("Reorder {name}", { name })} />
       <span className="w-5 text-right text-xs tabular-nums text-fg-subtle">{index + 1}</span>
-      <Artwork src={card?.poster} alt="" title="" className="h-12 w-8 shrink-0 rounded" />
+      <Artwork
+        src={card?.poster}
+        mediaClass={card?.mediaClass}
+        alt=""
+        title=""
+        className="h-12 w-8 shrink-0 rounded"
+      />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm text-fg">{name}</span>
         {card ? (

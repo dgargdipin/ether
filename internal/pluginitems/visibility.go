@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // RuleFields exposes only rule facts backed by indexed storage.
@@ -34,6 +35,7 @@ func (s *Service) policySQLForViewer(ctx context.Context, libraryID core.Library
 	if len(rec.Decl.Levels) > 1 {
 		typ = core.TypeShow
 	}
+	policy = policy.ForDialect(store.DialectOf(s.db))
 	if hidden {
 		q, args := policy.PluginSQLHiddenForViewer(typ, RuleFields(rec.Decl), viewerID)
 		return q, args, nil
@@ -104,7 +106,7 @@ func (s *Service) PreviewVisibility(ctx context.Context, library core.Library, s
 	for i := range counts {
 		counts[i] = map[string]int{"movies": 0, "shows": 0}
 	}
-	if columns, args := policy.PluginCatchCountsSQLForViewer(typ, RuleFields(rec.Decl), core.CatalogViewerID(ctx)); columns != "" {
+	if columns, args := policy.ForDialect(store.DialectOf(s.db)).PluginCatchCountsSQLForViewer(typ, RuleFields(rec.Decl), core.CatalogViewerID(ctx)); columns != "" {
 		args = append(args, int64(lib), level)
 		values := make([]int, len(keptSpecs)*2)
 		dest := make([]any, len(values))
@@ -141,7 +143,11 @@ func (s *Service) ConsoleHasVisible(ctx context.Context, lib core.Library, level
 	args = append([]any{int64(lib.ID), level}, args...)
 	query := `SELECT EXISTS(SELECT 1 FROM plugin_items i WHERE i.library_id=? AND i.level=? AND (` + where + `))`
 	key := browseCountCacheKey("console-visible", query, args)
-	gen, minute := s.WriteGen(), s.countMinuteBucket()
+	rev, err := s.catalogueRevision(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	gen, minute := rev.data, s.countMinuteBucket()
 	if count, ok := s.countCacheGet(key, gen, minute); ok {
 		return count != 0, false, nil
 	}
@@ -164,8 +170,16 @@ func (s *Service) ConsoleHasVisible(ctx context.Context, lib core.Library, level
 		}()
 		ctx, cancel := context.WithTimeout(s.bgCtx, 10*time.Second)
 		defer cancel()
+		ctx, done, err := s.beginCatalogueRead(ctx)
+		if err != nil {
+			return
+		}
+		defer done()
+		if s.snapshot(ctx).revision != rev {
+			return
+		}
 		var exists bool
-		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&exists); err != nil {
+		if err := s.catalogueReader(ctx).QueryRowContext(ctx, query, args...).Scan(&exists); err != nil {
 			return
 		}
 		total := 0

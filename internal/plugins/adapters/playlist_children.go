@@ -48,7 +48,7 @@ func (c *KindCatalog) VisitPlaylistChildren(ctx context.Context, parent core.Rat
 			if limit == 0 {
 				return scanned, frontend.ErrPlaylistTooLarge
 			}
-			items, more, err := c.items.StoredChildrenAfter(ctx, libID, cur, after, limit)
+			items, more, err := c.items.StoredChildrenAfter(ctx, libID, cur, after, limit, kindMedia == core.MediaClassMusic)
 			if err != nil {
 				return scanned, err
 			}

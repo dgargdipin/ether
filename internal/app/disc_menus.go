@@ -53,6 +53,13 @@ func (a *App) discFactories() map[disc.DiscFormat]disc.Factory {
 			ffmpeg, _ = exec.LookPath(a.transcoder.FFmpegPath())
 		}
 		factories[disc.BDJ] = func() disc.Engine {
+			if !a.cfg.OperatorPolicy().Allows(operatorpolicy.DiscMenusJava) {
+				return nil
+			}
+			// An operator-provided runtime is a locked-on override of the owner setting.
+			if !a.cfg.Read().DiscMenus.Java && a.bdjRuntime.Status().LockReason != "host" {
+				return nil
+			}
 			return &bdjEngine{manager: a.bdjRuntime, ffmpeg: ffmpeg}
 		}
 	}

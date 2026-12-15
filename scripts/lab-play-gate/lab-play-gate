@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""Run the release playback check on the physical Ether lab clients."""
+import ast
+import fcntl
+import json
+import mmap
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import quote
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+LAB = "http://127.0.0.1:32550"
+OUTPUT = Path("/srv/ether-lab")
+PLEX = "com.plexapp.android"
+JELLYFIN = "org.jellyfin.androidtv"
+FINDROID = "dev.jdtech.jellyfin"
+TVS = ("googletv-streamer", "firetv-4k")
+JELLYFIN_DEVICES = ("firetv-4k", "googletv-streamer", "tx1-box", "tab-a11", "reno11-phone")
+LOCAL_TITLE = "Big Buck Bunny"
+COLD_DAYS = 7
+PLAY_SECONDS = 60
+INTRO_LIMIT_SECONDS = 360
+INTRO_ROUTE = re.compile(
+    rb"\bfrontend=jellyfin\b.*\bmethod=GET route=/[^ ]*/Intros status=200\b"
+)
+
+
+class Unavailable(Exception):
+    pass
+
+
+class Interrupted(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Ether:
+    def __init__(self, token):
+        if not token or any(ch.isspace() for ch in token):
+            raise Unavailable("Expected one owner token on stdin")
+        self.token = token
+        self.http = build_opener(ProxyHandler({}), NoRedirect())
+
+    def get(self, path, *, timeout=5, method="GET"):
+        request = Request(LAB + path, method=method, headers={
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/json",
+            "X-Ether-Request": "1",
+        })
+        try:
+            with self.http.open(request, timeout=timeout) as response:
+                return json.load(response)
+        except (OSError, URLError, ValueError) as exc:
+            raise Unavailable(f"Ether {path}: {type(exc).__name__} ({getattr(exc, 'code', 'no response')})") from None
+
+    def build(self):
+        status = self.get("/ether/api/status/updates")["value"]
+        version = status.get("current")
+        sha = status.get("currentCommit") or status.get("commit") or status.get("sha")
+        if not sha:
+            sha = running_revision()
+        if not version or not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+            raise Unavailable("Could not identify the running Ether version and full Git revision")
+        return sha, version
+
+    def sessions(self, timeout=5):
+        return self.get("/ether/api/status/sessions", timeout=timeout)["value"] or []
+
+    def history(self, days=1):
+        return self.get(f"/ether/api/stats/history?days={days}") or []
+
+
+def running_revision():
+    """Older updater responses lack a SHA. Read Go build info from the live executable."""
+    try:
+        pid = subprocess.check_output(
+            ["systemctl", "show", "-p", "MainPID", "--value", "ether-lab.service"],
+            text=True, timeout=5,
+        ).strip()
+        if not pid.isdecimal() or int(pid) <= 1:
+            raise Unavailable("Ether lab service has no running process")
+        with open(f"/proc/{pid}/exe", "rb") as executable, mmap.mmap(
+            executable.fileno(), 0, access=mmap.ACCESS_READ
+        ) as binary:
+            start = binary.find(b"\xff Go buildinf:")
+            if start >= 0:
+                info = binary[start:start + 65536]
+                match = re.search(rb"(?m)^build\s+vcs\.revision=([0-9a-f]{40})$", info)
+                if match and re.search(rb"(?m)^build\s+vcs\.modified=false$", info):
+                    return match[1].decode()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise Unavailable("The running Ether binary has no clean Git build revision")
+
+
+class Lab:
+    def __init__(self):
+        self.owner = f"lab-play-gate:{os.getpid()}"
+        self.claimed = set()
+        self.active = set()
+
+    def call(self, *args, timeout=25):
+        try:
+            result = subprocess.run(
+                ["lab", "--owner", self.owner, *map(str, args)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Unavailable(f"lab {args[0]}: {type(exc).__name__}") from None
+        if result.returncode:
+            raise Unavailable(result.stderr.strip() or f"lab {args[0]} exited {result.returncode}")
+        return result.stdout
+
+    def claim(self, device):
+        if device in self.claimed:
+            return True
+        # Register cleanup first so a signal immediately after claiming cannot leak it.
+        self.claimed.add(device)
+        try:
+            self.call("claim", device, "--ttl", 30)
+        except Unavailable as exc:
+            if "already claimed by" in str(exc):
+                self.claimed.discard(device)
+            else:
+                self.release(device)
+            print(f"{device}: {exc}", file=sys.stderr)
+            return False
+        return True
+
+    def release(self, device):
+        try:
+            self.call("release", device, timeout=7)
+        except Unavailable:
+            # A failed claim must never release another owner's lock.
+            return
+        self.claimed.discard(device)
+
+    def stop(self, device, package):
+        self.call("stop", device, package)
+        self.active.discard((device, package))
+
+    def cleanup(self):
+        for device, package in sorted(self.active):
+            try:
+                self.stop(device, package)
+            except Unavailable as exc:
+                print(exc, file=sys.stderr)
+        for device in sorted(self.claimed):
+            self.release(device)
+        return not self.active and not self.claimed
+
+    def tree(self, device):
+        return self.call("ui", device, "--max-nodes", 500)
+
+    def tap(self, device, point):
+        self.call("tap", device, *point)
+        time.sleep(0.65)
+
+    def press(self, device, *keys):
+        self.call("press", device, *keys)
+        time.sleep(0.65)
+
+    def mute(self, device):
+        audio = self.call("shell", device, "dumpsys audio")
+        music = audio.partition("- STREAM_MUSIC:")[2].split("\n-", 1)[0]
+        if not re.search(r"(?im)^\s*Muted:\s*true", music):
+            result = self.call("shell", device, "input keyevent 164")
+            if "[exit 0]" not in result:
+                raise Unavailable(f"{device}: Android rejected the mute key")
+
+
+LABEL = re.compile(r'''(?:text|desc)=("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')''')
+CENTER = re.compile(r" center=\((\d+),(\d+)\)")
+
+
+def nodes(tree):
+    for line in tree.splitlines():
+        center = CENTER.search(line)
+        if center and center.groups() != ("0", "0") and "disabled]" not in line:
+            labels = [ast.literal_eval(label) for label in LABEL.findall(line)]
+            yield line, labels, tuple(map(int, center.groups()))
+
+
+def locate(tree, *, label=None, marker=None):
+    for line, labels, point in nodes(tree):
+        if (label is None or label in labels) and (marker is None or marker in line):
+            return point
+    return None
+
+
+def normalization(title):
+    return re.sub(r"\s*\(\d{4}\)$", "", title).casefold().strip()
+
+
+def detail(client, title, kind, seconds, result, error=None):
+    return dict(client=client, title=title, kind=kind, seconds=seconds, result=result, error=error)
+
+
+def timeline(ether, ids, ip, title, started):
+    try:
+        for play in ether.history():
+            if (play.get("started", 0) >= int(started)
+                    and play.get("ip") == ip
+                    and normalization(play.get("title", "")) == normalization(title)):
+                ids.add(play["id"])
+    except Unavailable:
+        pass
+    lines = []
+    for play_id in sorted(ids):
+        try:
+            data = ether.get(f"/ether/api/activity/plays/{quote(play_id, safe='')}/timeline")
+        except Unavailable:
+            continue
+        lines.append(f"Play {play_id}")
+        if data.get("error"):
+            lines.append(data["error"])
+        for entry in data.get("entries") or []:
+            text = f'{entry["offsetMs"]:+}ms [{entry["level"]}] {entry["message"]}'
+            if entry.get("detail"):
+                text += f' | {entry["detail"]}'
+            lines.append(text)
+    return "\n".join(lines) or "Ether recorded no matching playback history timeline."
+
+
+class PlaybackClock:
+    """Account for the Jellyfin intro playlist before timing the requested title."""
+
+    def __init__(self, protocol):
+        self.log = None
+        self.intros = False
+        self.feature = None
+        if protocol == "jellyfin":
+            try:
+                self.log = (OUTPUT / "ether.out").open("rb")
+                self.log.seek(0, os.SEEK_END)
+            except OSError:
+                self.close()
+        self.wall = time.time()
+        self.start = time.monotonic()
+
+    def read_intros(self):
+        if self.log is None or self.intros:
+            return
+        # Take only the route marker from new lab log records. Raw requests
+        # and any credentials in them stay out of the report.
+        position = self.log.tell()
+        for line in self.log.readlines():
+            if not line.endswith(b"\n"):
+                self.log.seek(position)
+                break
+            if INTRO_ROUTE.search(line):
+                self.intros = True
+                break
+            position += len(line)
+
+    def request(self, session):
+        if self.feature is not None or session.get("preparedOnly"):
+            return
+        requested = (session.get("experience") or {}).get("requestedAt")
+        if requested:
+            wall = datetime.fromisoformat(requested.replace("Z", "+00:00")).timestamp()
+            self.feature = self.start + max(0, wall - self.wall)
+        else:
+            self.feature = time.monotonic()
+
+    def deadline(self):
+        if not self.intros:
+            return self.start + PLAY_SECONDS
+        if self.feature is not None:
+            return self.feature + PLAY_SECONDS
+        return self.start + INTRO_LIMIT_SECONDS
+
+    def elapsed(self):
+        now = time.monotonic()
+        if not self.intros:
+            return round(now - self.start, 2), None
+        if self.feature is None:
+            return 0, round(now - self.start, 2)
+        return round(max(0, now - self.feature), 2), round(self.feature - self.start, 2)
+
+    def close(self):
+        if self.log:
+            self.log.close()
+            self.log = None
+
+
+def play(ether, lab, client, device, ip, package, kind, title, button):
+    protocol = "plex" if package == PLEX else "jellyfin"
+    baseline = {session["ID"] for session in ether.sessions() if not session.get("preparedOnly")}
+    ids = set()
+    clock = PlaybackClock(protocol)
+    result = "failed"
+    error = "No matching session reached playing within 60 seconds"
+    lab.active.add((device, package))
+    try:
+        print(f"{client}: pressing Play on {title} ({kind})", file=sys.stderr, flush=True)
+        if button == "ok":
+            lab.press(device, "ok")
+        else:
+            lab.tap(device, button)
+        while True:
+            clock.read_intros()
+            remaining = clock.deadline() - time.monotonic()
+            if remaining <= 0:
+                if clock.intros and clock.feature is None:
+                    error = f"The feature was not requested within {INTRO_LIMIT_SECONDS} seconds of starting cinema intros"
+                break
+            done = False
+            for session in ether.sessions(timeout=min(remaining, 5)):
+                if (session["ID"] in baseline or session.get("ip") != ip
+                        or session.get("Client", {}).get("protocol") != protocol
+                        or session.get("independentRead")
+                        or normalization(session.get("TitleName", "")) != normalization(title)):
+                    continue
+                ids.add(session["ID"])
+                clock.request(session)
+                if (session.get("preparedOnly")
+                        or not (session.get("viewerState") == "playing"
+                                or (session.get("experience") or {}).get("pictured"))
+                        or time.monotonic() > clock.deadline()):
+                    continue
+                release = (session.get("Resolution") or {}).get("release") or {}
+                from_file = (release.get("guid", "").startswith("local-file:")
+                             or session.get("origin") == "Local files")
+                if from_file != (kind == "local"):
+                    error = f"Ether began {kind} playback from {session.get('origin') or 'an unidentified source'}"
+                else:
+                    result, error = "passed", None
+                    print(f"{client}: {title} is playing "
+                          f"({session.get('origin', 'unknown source')}, {session.get('Decision', 'unknown delivery')})",
+                          file=sys.stderr, flush=True)
+                done = True
+                break
+            if done:
+                break
+            time.sleep(min(0.5, max(0, clock.deadline() - time.monotonic())))
+    except Unavailable as exc:
+        error = str(exc)
+        result = "unavailable"
+    finally:
+        seconds, intro_seconds = clock.elapsed()
+        clock.close()
+        try:
+            lab.stop(device, package)
+        except Unavailable as exc:
+            error = f"{error + '. ' if error else ''}Could not stop playback: {exc}"
+            result = "unavailable"
+    entry = detail(client, title, kind, seconds, result, error)
+    if intro_seconds is not None:
+        entry["introSeconds"] = intro_seconds
+    if result != "passed":
+        entry["timeline"] = timeline(ether, ids, ip, title, clock.wall)
+    return entry
+
+
+def write_report(report, token):
+    payload = json.dumps(report, ensure_ascii=False)
+    if token:
+        # Redact timeline text as well as stdout and the durable files.
+        payload = payload.replace(json.dumps(token, ensure_ascii=False)[1:-1], "[REDACTED]")
+    with (OUTPUT / "play-gate.history.jsonl").open("a", encoding="utf-8") as history:
+        history.write(payload + "\n")
+        history.flush()
+        os.fsync(history.fileno())
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=OUTPUT, prefix=".play-gate-", delete=False
+    ) as latest:
+        try:
+            latest.write(json.dumps(json.loads(payload), ensure_ascii=False, indent=2) + "\n")
+            latest.flush()
+            os.fsync(latest.fileno())
+            os.replace(latest.name, OUTPUT / "play-gate.json")
+        finally:
+            Path(latest.name).unlink(missing_ok=True)
+    print(payload, flush=True)
+
+
+def open_app(lab, device, package, *, reset=False):
+    if reset:
+        lab.stop(device, package)
+    lab.call("launch", device, package)
+    time.sleep(1.5)
+    return lab.tree(device)
+
+
+def require(point, message):
+    if point is None:
+        raise Unavailable(message)
+    return point
+
+
+def plex_library(lab, device, tree, server, library, name):
+    prefix = f"libraries-{server}-source-{library}-"
+    # The TV drawer uses D-pad focus. Touches can reach the page behind it.
+    target_marker = f"id=primary-navigation-{prefix}"
+    more_marker = "id=primary-navigation-all-libraries "
+    for _ in range(8):
+        if locate(tree, marker=more_marker):
+            break
+        profile = locate(tree, marker="id=switch-user-item-0 ", label="Braedon Saunders")
+        if profile:
+            selected = next((line for line, _, _ in nodes(tree)
+                             if "id=switch-user-item-0 " in line and ",focused" in line), None)
+            if selected:
+                lab.press(device, "ok")
+                time.sleep(3)
+            else:
+                lab.press(device, "down")
+        else:
+            # Back opens the sidebar from a library. On Home, Left reaches the sidebar
+            # without dismissing the app while the profile is still loading.
+            lab.press(device, "left" if "id=screen-home " in tree else "back")
+        tree = lab.tree(device)
+    require(locate(tree, marker=more_marker), "Plex library drawer unavailable")
+
+    if locate(tree, marker=target_marker, label=name):
+        return plex_select(lab, device, tree, name, target_marker)
+    tree = plex_select(lab, device, tree, None, more_marker)
+    library_name = name.split(", ", 1)[0]
+    if library_name != "Local Test":
+        raise Unavailable(f"Plex lab library is absent: {name}")
+    for _ in range(5):
+        if locate(tree, label=f"Favorite {library_name} on Ether On Air Lab"):
+            target = require(locate(tree, label=f"Open {library_name} library"),
+                             f"Plex lab library is absent: {name}")
+            lab.tap(device, target)
+            return lab.tree(device)
+        bounds = re.search(r"id=screen-all-libraries bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", tree)
+        if not bounds:
+            break
+        x1, y1, x2, y2 = map(int, bounds.groups())
+        x = (x1 + x2) // 2
+        lab.call("swipe", device, x, y2 - 150, x, y1 + 150)
+        time.sleep(0.6)
+        tree = lab.tree(device)
+    raise Unavailable(f"Plex lab library is absent: {name}")
+
+
+def plex_select(lab, device, tree, label, marker):
+    for _ in range(12):
+        target = require(locate(tree, label=label, marker=marker), f"Plex menu item absent: {label}")
+        current = next(((line, labels, point) for line, labels, point in nodes(tree)
+                        if "[clickable,focusable,focused" in line), None)
+        if current and marker in current[0] and (label is None or label in current[1]):
+            lab.press(device, "ok")
+            return lab.tree(device)
+        direction = "up" if current and current[2][1] > target[1] else "down"
+        steps = 1
+        if current and "id=primary-navigation-" in current[0] and marker.startswith("id=primary-navigation-"):
+            positions = [point[1] for line, _, point in nodes(tree)
+                         if "id=primary-navigation-" in line and "[clickable," in line]
+            if current[2][1] in positions and target[1] in positions:
+                steps = max(1, abs(positions.index(target[1]) - positions.index(current[2][1])))
+        lab.press(device, direction if steps == 1 else f"{direction}*{steps}")
+        tree = lab.tree(device)
+    raise Unavailable(f"Could not focus Plex menu item: {label}")
+
+
+PLEX_CARD = re.compile(r"id=row-scroller-(\d+)-\d+-focusable ")
+
+
+def plex_cards(tree):
+    cards = []
+    focused_row = None
+    for line, labels, point in nodes(tree):
+        card = PLEX_CARD.search(line)
+        if card and labels:
+            focused = ",focused" in line
+            if focused:
+                focused_row = card[1]
+            cards.append((card[1], labels[0], point, focused))
+    return [(label, point, focused) for row, label, point, focused in cards
+            if row == (focused_row or "0")]
+
+
+def plex_cold(lab, device, tree, recent, local_titles):
+    for _ in range(6):
+        for _ in range(3):
+            for label, _, _ in plex_cards(tree):
+                year = re.search(r" \(((?:19|20)\d{2})\)$", label)
+                if (year and int(year[1]) < datetime.now().year
+                        and normalization(label) not in recent
+                        and normalization(label) not in local_titles):
+                    return label, tree
+            lab.press(device, "right*5")
+            tree = lab.tree(device)
+        lab.press(device, "down")
+        tree = lab.tree(device)
+    raise Unavailable("No cold catalogue movie was visible in Plex Movies recommendations")
+
+
+
+def plex_prepare(lab, device, server, kind, recent, local_movies):
+    tree = open_app(lab, device, PLEX, reset=True)
+    library, name = ("1", "Movies") if kind == "catalogue" else (local_movies[0], "Local Test")
+    tree = plex_library(lab, device, tree, server, library, name + ", Ether On Air Lab")
+    require(locate(tree, marker=f"id=primary-navigation-libraries-{server}-source-{library}-",
+                   label="Browse"), "Plex did not open the lab library")
+    if kind == "local":
+        # The unmatched sample is displayed in the actual Local Test recommendation row.
+        title = "Opening presents"
+        item = require(locate(tree, label=title, marker="row-scroller-"), "Local Test sample missing in Plex")
+    else:
+        title, tree = plex_cold(lab, device, tree, recent, local_movies[1])
+    if kind == "catalogue":
+        for _ in range(10):
+            cards = plex_cards(tree)
+            selected = next((i for i, (_, _, focused) in enumerate(cards) if focused), None)
+            wanted = next((i for i, (name, _, _) in enumerate(cards) if name == title), None)
+            if selected is None or wanted is None:
+                raise Unavailable(f"Plex could not focus {title} in the lab movie row")
+            if selected == wanted:
+                break
+            lab.press(device, "right" if wanted > selected else "left")
+            tree = lab.tree(device)
+        else:
+            raise Unavailable(f"Plex could not focus {title} in the lab movie row")
+        lab.press(device, "ok")
+    else:
+        lab.tap(device, item)
+    for _ in range(3):
+        tree = lab.tree(device)
+        if locate(tree, marker="id=action-button-watch "):
+            break
+        time.sleep(1)
+    detail_server = re.search(r"\bid=screen-libraries-([0-9a-f]{40})-", tree)
+    if detail_server and detail_server[1] != server:
+        raise Unavailable("Plex opened a title on a different server")
+    labels = [label for _, labels, _ in nodes(tree) for label in labels]
+    named = any(normalization(title) == normalization(label) for label in labels)
+    # Plex can replace the title with an artwork logo whose accessibility label
+    # is empty. The catalogue card was verified while focused, and Activity
+    # must still report its exact title before this play can pass.
+    logo_only = (kind == "catalogue" and title[-5:-1] in labels
+                 and "id=metadata-title " in tree)
+    if not named and not logo_only:
+        raise Unavailable(f"Plex did not open {title}")
+    button = require(locate(tree, marker="id=action-button-watch "), "Plex Watch button unavailable")
+    if any("id=action-button-watch " in line and ",focused" in line for line in tree.splitlines()):
+        button = "ok"
+    return title, button
+
+
+def jellyfin_cards(tree):
+    """Pair each visible Compose card with its title, excluding ratings and labels."""
+    for chunk in re.split(r"(?m)^\s*ComposeView ", tree)[1:]:
+        line, _, children = chunk.partition("\n")
+        point = locate(line)
+        title = next((labels[0] for _, labels, _ in nodes(children) if labels), None)
+        if point and title and "[clickable," in line:
+            yield title, point
+
+
+def jellyfin_library(lab, device, tree, library):
+    for _ in range(5):
+        if "GridView desc='My media'" in tree:
+            break
+        lab.press(device, "down*4")
+        tree = lab.tree(device)
+    if "GridView desc='My media'" not in tree:
+        raise Unavailable("Jellyfin My media row unavailable")
+    for _ in range(9):
+        row = tree.partition("GridView desc='My media'")[2]
+        row = row.split("id=lb_row_container_header_dock", 1)[0]
+        cards = list(jellyfin_cards(row))
+        focused = next((point for line, _, point in nodes(row)
+                        if "ComposeView" in line and ",focused" in line), None)
+        current = next((i for i, (_, point) in enumerate(cards) if point == focused), None)
+        wanted = next((i for i, (name, _) in enumerate(cards) if name == library), None)
+        if wanted is not None and current == wanted:
+            lab.press(device, "ok")
+            return lab.tree(device)
+        if current is None:
+            lab.press(device, "down")
+        elif wanted is None:
+            lab.press(device, "right*3")
+        else:
+            direction = "right" if wanted > current else "left"
+            lab.press(device, f"{direction}*{abs(wanted - current)}")
+        tree = lab.tree(device)
+    raise Unavailable(f"{library} library is absent from Jellyfin My media")
+
+
+def jellyfin_cold_grid(lab, device, tree, recent):
+    for _ in range(12):
+        if "Showing All items from 'Movies'" not in tree:
+            raise Unavailable("Jellyfin did not open the lab Movies library")
+        title = next((labels[0] for line, labels, _ in nodes(tree)
+                      if "id=title " in line and labels), None)
+        if title and normalization(title) not in recent:
+            return title
+        lab.press(device, "right")
+        tree = lab.tree(device)
+    raise Unavailable("No cold catalogue movie was visible in Jellyfin Movies")
+
+
+
+def jellyfin_prepare(lab, device, kind, recent, tree):
+    if kind == "local":
+        title = LOCAL_TITLE
+        tree = jellyfin_library(lab, device, tree, "Local Test")
+        if "Showing All items from 'Local Test'" not in tree:
+            raise Unavailable("Jellyfin did not open Local Test")
+        if locate(tree, label=title, marker="id=title "):
+            lab.press(device, "ok")
+        else:
+            item = next((point for name, point in jellyfin_cards(tree) if name == title), None)
+            lab.tap(device, require(item, f"{title} is missing from Jellyfin Local Test"))
+    else:
+        # The first row on the signed-in lab account is a movie-only fixture.
+        row = tree.partition("GridView desc='Recently added in Lab Repro - Fixed Movie Order'")[2]
+        row = row.split("id=lb_row_container_header_dock", 1)[0]
+        choice = next(((i, name) for i, (name, _) in enumerate(jellyfin_cards(row))
+                       if normalization(name) not in recent), None)
+        if choice is None:
+            tree = jellyfin_library(lab, device, tree, "Movies")
+            title = jellyfin_cold_grid(lab, device, tree, recent)
+        else:
+            index, title = choice
+            if index:
+                lab.press(device, f"right*{index}")
+        lab.press(device, "ok")
+    tree = lab.tree(device)
+    if not locate(tree, label=title, marker="id=fdTitle "):
+        raise Unavailable(f"Jellyfin did not open the detail page for {title}")
+    button = (locate(tree, label="Play", marker="id=imageButton ")
+              or locate(tree, label="Play") or locate(tree, label="Resume"))
+    require(button, f"Jellyfin Play button unavailable for {title}")
+    if any(",focused" in line and abs(point[0] - button[0]) < 10 and abs(point[1] - button[1]) < 60
+           for line, _, point in nodes(tree)):
+        button = "ok"
+    return title, button
+
+
+def findroid_prepare(lab, device, kind, recent, tree):
+    library = "Local Test" if kind == "local" else "Lab Repro - Fixed Movie Order"
+    lab.tap(device, require(locate(tree, label=library), f"Findroid lab library unavailable: {library}"))
+    tree = lab.tree(device)
+    titles = (LOCAL_TITLE,) if kind == "local" else (
+        "The Fast and the Furious", "2 Fast 2 Furious", "The Fast and the Furious: Tokyo Drift",
+        "Fast & Furious", "Fast Five", "Fast & Furious 6", "Furious 7", "The Fate of the Furious",
+    )
+    for title in titles:
+        if kind == "catalogue" and normalization(title) in recent:
+            continue
+        item = locate(tree, label=title)
+        if item:
+            lab.tap(device, item)
+            tree = lab.tree(device)
+            button = locate(tree, label="Play") or locate(tree, label="Resume")
+            return title, require(button, f"Findroid Play button unavailable for {title}")
+    raise Unavailable(f"No eligible movie is visible in Findroid {library}")
+
+
+
+def device_ip(lab, device):
+    route = lab.call("shell", device, "ip -4 route get 10.77.0.1")
+    match = re.search(r"\bsrc (\d+\.\d+\.\d+\.\d+)\b", route)
+    return match[1] if match else {"googletv-streamer": "10.77.0.149", "firetv-4k": "10.77.0.146"}.get(device)
+
+
+def run_pair(ether, lab, details, device, package, prepare, recent):
+    client = f"{'Plex' if package == PLEX else 'Findroid' if package == FINDROID else 'Jellyfin Android TV'} ({device})"
+    ip = device_ip(lab, device)
+    if not ip:
+        raise Unavailable(f"Could not determine {device}'s LAN IP")
+    lab.mute(device)
+    for kind in ("catalogue", "local"):
+        title = None
+        try:
+            title, button = prepare(kind)
+            result = play(ether, lab, client, device, ip, package, kind, title, button)
+            details.append(result)
+            if kind == "catalogue":
+                recent.add(normalization(title))
+        except Unavailable as exc:
+            print(f"{client} ({kind}): {exc}", file=sys.stderr, flush=True)
+            details.append(detail(client, title, kind, 0, "unavailable", str(exc)))
+
+
+def run_clients(ether, lab, details):
+    recent = {normalization(play["title"]) for play in ether.history(COLD_DAYS)}
+    history_file = OUTPUT / "play-gate.history.jsonl"
+    if history_file.exists():
+        with history_file.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    previous = json.loads(line)
+                    finished = datetime.fromisoformat(previous["finishedAt"].replace("Z", "+00:00"))
+                    if time.time() - finished.timestamp() > 86400 * COLD_DAYS:
+                        continue
+                    recent.update(normalization(item["title"]) for item in previous["details"]
+                                  if item.get("title") and item["kind"] == "catalogue")
+                except (KeyError, TypeError, ValueError):
+                    continue
+    identity = ether.get("/identity")["MediaContainer"]["machineIdentifier"]
+    libraries = ether.get("/ether/api/libraries/list", method="POST")["libraries"]
+    local = next((library["id"] for library in libraries
+                  if library["name"] == "Local Test" and library["source"] == "local-folders"), None)
+    if local is None:
+        raise Unavailable("Ether does not have a Local Test local-folders library")
+    local_items = ether.get(f"/ether/api/libraries/{local}/items", method="POST")["items"]
+    local_movies = str(local), {normalization(item["title"]) for item in local_items}
+    if normalization(LOCAL_TITLE) not in local_movies[1]:
+        raise Unavailable(f"{LOCAL_TITLE} is missing from Local Test")
+
+    plex = next((device for device in TVS if lab.claim(device)), None)
+    if plex is None:
+        raise Unavailable("Neither Plex TV could be claimed")
+    try:
+        run_pair(ether, lab, details, plex, PLEX,
+                 lambda kind: plex_prepare(lab, plex, identity, kind, recent, local_movies), recent)
+    finally:
+        if not any(device == plex for device, _ in lab.active):
+            lab.release(plex)
+
+    unknown = []
+    for device in JELLYFIN_DEVICES:
+        if not lab.claim(device):
+            unknown.append(f"{device} unavailable")
+            continue
+        try:
+            installed = lab.call("shell", device, "pm list packages").splitlines()
+            for package in (JELLYFIN, FINDROID):
+                if f"package:{package}" not in installed:
+                    continue
+                tree = open_app(lab, device, package, reset=True)
+                if ("Recently added in Lab Repro - Fixed Movie Order" in tree
+                        or "Recently added in Top 10 on Ether On Air Lab Today" in tree
+                        or (locate(tree, label="Lab Repro - Fixed Movie Order")
+                            and locate(tree, label="Local Test"))):
+                    prepare = findroid_prepare if package == FINDROID else jellyfin_prepare
+                    run_pair(ether, lab, details, device, package,
+                             lambda kind: prepare(lab, device, kind, recent | local_movies[1],
+                                                  open_app(lab, device, package, reset=True)), recent)
+                    return
+                if not any(marker.lower() in tree.lower() for marker in
+                           ("Welcome to Findroid", "Welcome to Jellyfin", "Add Server",
+                            "Connect to Server", "Sign In", "Select Server")):
+                    unknown.append(f"{device}/{package}: could not verify a lab account")
+        except Unavailable as exc:
+            unknown.append(str(exc))
+        finally:
+            if not any(active_device == device for active_device, _ in lab.active):
+                lab.release(device)
+    if unknown:
+        details.append(detail("Jellyfin", None, None, 0, "unavailable", "; ".join(unknown)))
+    else:
+        details.append(detail("Jellyfin", None, None, 0, "skipped", "No installed Jellyfin client is signed in to the lab"))
+
+
+def interrupt(signum, _frame):
+    raise Interrupted(f"Interrupted by signal {signum}")
+
+
+def main():
+    token = sys.stdin.read().strip()
+    with (OUTPUT / ".play-gate.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another playback gate is running", file=sys.stderr)
+            return 2
+        lab = Lab()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, interrupt)
+        report = dict(sha=None, version=None, passed=False, finishedAt=None, details=[])
+        details = report["details"]
+        try:
+            ether = Ether(token)
+            report["sha"], report["version"] = ether.build()
+            run_clients(ether, lab, details)
+            if ether.build() != (report["sha"], report["version"]):
+                raise Unavailable("The running lab build changed during the gate")
+        except (Unavailable, Interrupted, KeyError, TypeError, ValueError) as exc:
+            details.append(detail("gate", None, None, 0, "unavailable", str(exc)))
+        finally:
+            # Keep a second termination signal from interrupting device cleanup.
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_IGN)
+            if not lab.cleanup():
+                details.append(detail("gate", None, None, 0, "unavailable", "Device cleanup failed"))
+        results = {item["result"] for item in details}
+        report["passed"] = "passed" in results and results <= {"passed", "skipped"}
+        report["finishedAt"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        write_report(report, token)
+        if report["passed"]:
+            return 0
+        return 1 if "failed" in results else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as exc:
+        print(f"Could not write the lab gate report: {exc}", file=sys.stderr)
+        sys.exit(2)

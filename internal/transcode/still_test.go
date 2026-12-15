@@ -31,13 +31,12 @@ func TestManagerExtractStill(t *testing.T) {
 			_, err := cmd.Stdout.Write([]byte("\xff\xd8fake-jpeg\xff\xd9"))
 			return err
 		}
-		m := &Manager{
-			runner: r,
+		m := (&Manager{runner: r}).setTestState(hardwareState{
 			ffmpeg: "ffmpeg",
 			feat: features{
 				filters: map[string]bool{"tonemapx": true},
 			},
-		}
+		})
 
 		ct, data, err := m.ExtractStill(t.Context(), "http://127.0.0.1:12345/menu.m2ts", hdrInfo, 126208*time.Millisecond, 1280, 720)
 		if err != nil {
@@ -73,13 +72,12 @@ func TestManagerExtractStill(t *testing.T) {
 			_, err := cmd.Stdout.Write([]byte("\xff\xd8fallback-jpeg\xff\xd9"))
 			return err
 		}
-		m := &Manager{
-			runner: r,
+		m := (&Manager{runner: r}).setTestState(hardwareState{
 			ffmpeg: "ffmpeg",
 			feat: features{
 				filters: map[string]bool{"zscale": true, "tonemap": true},
 			},
-		}
+		})
 
 		ct, data, err := m.ExtractStill(t.Context(), "http://127.0.0.1:12345/menu.m2ts", hdrInfo, 10*time.Second, 3840, 2160)
 		if err != nil {
@@ -99,7 +97,7 @@ func TestManagerExtractStill(t *testing.T) {
 	})
 
 	t.Run("rejects sources without video", func(t *testing.T) {
-		m := &Manager{runner: newFakeRunner(), ffmpeg: "ffmpeg"}
+		m := (&Manager{runner: newFakeRunner()}).setTestState(hardwareState{ffmpeg: "ffmpeg"})
 		audioOnly := core.MediaInfo{Streams: []core.StreamInfo{{Index: 0, Type: "audio", Codec: "aac"}}}
 		if _, _, err := m.ExtractStill(t.Context(), "http://127.0.0.1:12345/audio.m2ts", audioOnly, 0, 1280, 720); err == nil {
 			t.Fatal("expected error for audio-only media info")

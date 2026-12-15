@@ -54,10 +54,15 @@ func normalizedRTX(c config.RTXVideo) (config.RTXVideo, string) {
 	return c, ""
 }
 
-func (m *Manager) detectRTX(ctx context.Context, goos string) {
-	path, support := probeRTX(ctx, m.runner, goos, m.cfg.RTXVideo.ExecutablePath)
+func (m *Manager) detectRTX(ctx context.Context, goos, configuredPath string) {
+	path, support := probeRTX(ctx, m.runner, goos, configuredPath)
+	if ctx.Err() != nil {
+		return
+	}
+	m.rtx.mu.Lock()
 	m.rtx.path, m.rtx.support = path, support
-	m.rtx.configuredPath = m.cfg.RTXVideo.ExecutablePath
+	m.rtx.configuredPath = configuredPath
+	m.rtx.mu.Unlock()
 }
 
 func probeRTX(ctx context.Context, runner Runner, goos, configured string) (path string, support core.VideoEnhancementSupport) {
@@ -157,7 +162,7 @@ func enhancementSelected(d core.Decision) bool {
 	return d.Enhancement.Backend == rtxBackend && (d.Enhancement.State == "selected" || d.Enhancement.State == "starting" || d.Enhancement.State == "running")
 }
 
-func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, d core.Decision) core.Decision {
+func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, d core.Decision, policy Policy) core.Decision {
 	m.mu.Lock()
 	cfg := m.cfg
 	m.mu.Unlock()
@@ -177,9 +182,8 @@ func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opt
 	if c.Mode == "off" {
 		return reject("off", "disabled by owner")
 	}
-	support := m.EnhancementStatus()
 	m.rtx.mu.Lock()
-	configured := m.rtx.configuredPath
+	support, active, configured := m.rtx.support, m.rtx.active, m.rtx.configuredPath
 	m.rtx.mu.Unlock()
 	if c.ExecutablePath != configured {
 		return reject("unavailable", "backend path changed; setup pending")
@@ -191,7 +195,7 @@ func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opt
 		}
 		return reject("unavailable", reason)
 	}
-	if support.Active >= c.MaxConcurrent {
+	if active >= c.MaxConcurrent {
 		return reject("fallback", "enhancement concurrency cap reached")
 	}
 	m.mu.Lock()
@@ -249,10 +253,10 @@ func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opt
 	forced := opts
 	forced.DirectPlay = false
 	forced.DirectStream = false
-	nd := Decide(info, caps, forced, m.Policy())
+	nd := Decide(info, caps, forced, policy)
 	nd.VideoCodec = "h264"
 	nd.ToneMap = false
-	nd.StripDolbyVision = false
+	nd.StripDolbyVision, nd.ConvertDolbyVision = false, false
 	nd.Container = HLSContainer(caps, "h264", nd.AudioCodec)
 	if nd.Container == ContainerMatroska {
 		return reject("ineligible", "RTX Video does not support segmented Matroska")

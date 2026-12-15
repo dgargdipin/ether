@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
@@ -23,7 +24,7 @@ func sample() MediaContainer {
 				Title:     "Fjord Harbor",
 				Summary:   "line1\nline2",
 				Year:      1999,
-				Rating:    8.4,
+				Rating:    Ptr(8.4),
 				Index:     Ptr(0),
 				Media:     []Media{{ID: 1, Duration: 8340000, Part: []Part{{ID: 1, Key: "/library/parts/1/0/file.mkv"}}}},
 				Genre:     []Tag{{Tag: "Drama"}},
@@ -210,4 +211,50 @@ func TestEncodeDoesNotWriteOnFailure(t *testing.T) {
 	if buf.Len() != 0 {
 		t.Fatalf("Encode wrote %d bytes before failing: %q", buf.Len(), buf.String())
 	}
+}
+
+// writeJSONString must write exactly what the standard encoder writes with
+// HTML escaping off, whichever path a string takes.
+func checkJSONString(t testing.TB, s string) {
+	t.Helper()
+	var got, want bytes.Buffer
+	w := bufio.NewWriterSize(&got, 16)
+	writeJSONString(w, s)
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	enc := json.NewEncoder(&want)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		t.Fatal(err)
+	}
+	if got.String()+"\n" != want.String() {
+		t.Fatalf("encoding %q: got %q, want %q", s, got.String(), want.String())
+	}
+}
+
+func TestWriteJSONString(t *testing.T) {
+	// Every one- and two-byte string, then every byte inside ASCII text.
+	for i := 0; i < 1<<16; i++ {
+		checkJSONString(t, string([]byte{byte(i >> 8), byte(i)}))
+	}
+	for i := 0; i < 256; i++ {
+		checkJSONString(t, string([]byte{byte(i)}))
+		checkJSONString(t, "ab"+string([]byte{byte(i)})+"cd")
+	}
+	for _, s := range []string{
+		"", " ", "<a>&", "a\u003cb", "\x7f", "Résumé 日本語\u2028\u2029", "\xff\xfe", "\xe2\x80", "x\xe2\x80\xa8y",
+		"tab\there\r\n", "\x00\x1f", strings.Repeat("x", 8192), strings.Repeat("x", 8192) + "\\", "\"" + strings.Repeat("x", 8192),
+	} {
+		checkJSONString(t, s)
+	}
+}
+
+func FuzzWriteJSONString(f *testing.F) {
+	for _, s := range []string{"", "plain", "a\"b\\c\n", "<&>", "é", "\u2028", "\xff", "\x7f\x00"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		checkJSONString(t, s)
+	})
 }

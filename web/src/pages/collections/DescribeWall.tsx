@@ -5,7 +5,7 @@ import { Artwork } from "../../components/Artwork";
 import { t } from "../../i18n";
 import { api } from "../../lib/api";
 import type { CollectionPreview, CollectionSpec } from "../../lib/contract";
-import { previewCount } from "./collectionStatus";
+import { previewCount, previewCountHelp } from "./collectionStatus";
 import "../plugins/stage.css";
 import "./describe.css";
 
@@ -45,11 +45,13 @@ function geometry({ width, height }: Size) {
  */
 export function DescribeWall({
   spec,
+  name,
   building,
   onOpenTitle,
   onShowMore,
 }: {
   spec: CollectionSpec | null;
+  name?: string;
   building: boolean;
   onOpenTitle: (key: string) => void;
   onShowMore: () => void;
@@ -110,9 +112,12 @@ export function DescribeWall({
         <div className="mx-auto flex flex-col" style={{ width: cols * w + GAP * (cols - 1) }}>
           <div className="flex shrink-0 items-center gap-3" style={{ height: HEAD }}>
             <h3 className="min-w-0 truncate text-base font-semibold text-fg">
-              {spec?.name || t("Untitled collection")}
+              {(name ?? spec?.name) || t("Untitled collection")}
             </h3>
-            <span className="shrink-0 text-sm tabular-nums text-fg-muted">
+            <span
+              className="shrink-0 text-sm tabular-nums text-fg-muted"
+              title={shown.key === specKey ? previewCountHelp() : undefined}
+            >
               {shown.key === specKey ? previewCount({ ...shown, items }) : t("Updating preview")}
             </span>
             <Button className="ml-auto shrink-0" variant="outline" size="sm" onClick={onShowMore}>

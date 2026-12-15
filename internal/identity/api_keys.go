@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,10 +55,12 @@ type APIKeyInfo = frontend.APIKeyInfo
 // APIKeys manages hashed MediaBrowser (Jellyfin/Emby) owner API keys.
 // Only SHA-256 hashes are stored; plaintext keys are returned once at creation.
 type APIKeys struct {
-	db    *sql.DB
-	owner OwnerSource
-	now   func() time.Time
-	gen   atomic.Uint64
+	db        *sql.DB
+	owner     OwnerSource
+	now       func() time.Time
+	gen       atomic.Uint64
+	touchOnce sync.Once
+	touches   atomic.Pointer[store.Outbox[int64, int64]]
 }
 
 // NewAPIKeys creates an API key store backed by the shared database.
@@ -231,8 +234,20 @@ func (k *APIKeys) Resolve(ctx context.Context, surface, credential string) (*cor
 		info.CreatedAt = time.UnixMilli(createdMs).UTC()
 	}
 	nowMs := k.now().UTC().UnixMilli()
+	if q := k.touches.Load(); q != nil {
+		pending, _ := q.Pending(info.ID)
+		lastUsedMs = max(lastUsedMs, pending)
+	}
 	if !frontend.QuietIdentity(ctx) && (lastUsedMs == 0 || nowMs-lastUsedMs >= apiKeyTouchWindow.Milliseconds()) {
-		if _, err := k.db.ExecContext(ctx, `UPDATE identity_api_keys SET last_used=? WHERE id=? AND revoked_at=0`, nowMs, info.ID); err == nil {
+		k.touchOnce.Do(func() {
+			q := newIdentityTouches("API key activity", func(ctx context.Context, id, at int64) error {
+				_, err := k.db.ExecContext(ctx, `UPDATE identity_api_keys SET last_used=? WHERE id=? AND revoked_at=0 AND last_used<?`, at, id, at)
+				return err
+			})
+			backgroundFor(k.db).trackQueue(q.Close)
+			k.touches.Store(q)
+		})
+		if k.touches.Load().Enqueue(info.ID, nowMs) {
 			lastUsedMs = nowMs
 		}
 	}

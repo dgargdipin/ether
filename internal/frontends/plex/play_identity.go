@@ -100,6 +100,8 @@ type issuedStream struct {
 	typ       int
 	lang      string
 	codec     string
+	title     string
+	partial   bool
 	channels  int
 	selected  bool
 	external  bool
@@ -328,7 +330,9 @@ func (p *playIdentities) releases(k playIdentityKey, now time.Time) ([]string, b
 	}
 	ids := make([]string, len(e.variants))
 	for i, v := range e.variants {
-		ids[i] = versionIdentity(v)
+		if !v.Auto {
+			ids[i] = versionIdentity(v)
+		}
 	}
 	return ids, true
 }
@@ -422,11 +426,23 @@ func (e *playIdentity) mediaLocked(id int64) *issuedMedia {
 	return im
 }
 
-// A real audio ID must keep its language when the source changes. A
-// missing language leaves the old ID usable as intent for a later restart.
-func audioAliasCompatible(old issuedStream, next model.Stream, estimated bool) bool {
-	return old.typ != 2 || old.estimated || (!estimated &&
-		(old.lang == next.LanguageCode || sameLanguage(old.lang, next.LanguageCode)))
+// Real track IDs keep their language. A full subtitle and a partial
+// subtitle are different choices even when their language and codec match.
+func streamAliasCompatible(old issuedStream, current model.Stream, language string, estimated bool) bool {
+	if old.typ != current.StreamType || old.external != isExternalStream(current) {
+		return false
+	}
+	if old.typ == 3 && (!old.estimated || old.partial || old.title != "") && old.partial != partialSubtitleRow(current) {
+		return false
+	}
+	if old.estimated || (old.typ != 2 && old.typ != 3) {
+		return true
+	}
+	return !estimated && (old.lang == language || sameLanguage(old.lang, language))
+}
+
+func partialSubtitleRow(st model.Stream) bool {
+	return frontend.IsPartialSubtitle(st.Title, st.Forced != nil && *st.Forced)
 }
 
 // issueStreams rewrites out's ids so every id this client was issued for
@@ -443,6 +459,13 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 		return
 	}
 	im := e.mediaLocked(mediaID)
+	// Match on the language in the source, without display defaults.
+	language := func(i int) string {
+		if pos := src[i]; pos >= 0 && pos < len(info.Streams) && info.Streams[pos].ImplicitLanguage != "" {
+			return languageCode3(info.Streams[pos].Language)
+		}
+		return out[i].LanguageCode
+	}
 	issued := make(map[int64]int, len(im.streams))
 	for i, is := range im.streams {
 		issued[is.id] = i
@@ -465,7 +488,7 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 		if !ok || a == 0 || used[a] {
 			continue
 		}
-		if j, ok := issued[a]; ok && !audioAliasCompatible(im.streams[j], out[i], info.Estimated) {
+		if j, ok := issued[a]; ok && !streamAliasCompatible(im.streams[j], out[i], language(i), info.Estimated) {
 			continue
 		}
 		if j, owned := owner[a]; owned && j != i {
@@ -495,16 +518,20 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 			continue
 		}
 		for i := range out {
-			if final[i] != 0 || natural[i] == 0 || out[i].StreamType != is.typ || isExternalStream(out[i]) ||
-				!audioAliasCompatible(is, out[i], info.Estimated) {
+			lang := language(i)
+			if final[i] != 0 || natural[i] == 0 ||
+				!streamAliasCompatible(is, out[i], lang, info.Estimated) {
 				continue
 			}
 			score := 1
-			if is.lang != "" && out[i].LanguageCode == is.lang {
+			if is.lang != "" && lang == is.lang {
 				score += 8
 			}
 			if is.codec != "" && out[i].Codec == is.codec {
 				score += 2
+			}
+			if is.typ == 3 && is.title != "" && is.title == out[i].Title {
+				score += 8
 			}
 			if is.channels > 0 && out[i].Channels == is.channels {
 				score++
@@ -541,7 +568,8 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 			delete(im.remap, final[i])
 		}
 		out[i].ID = final[i]
-		rec := issuedStream{id: final[i], typ: out[i].StreamType, lang: out[i].LanguageCode, codec: out[i].Codec,
+		rec := issuedStream{id: final[i], typ: out[i].StreamType, lang: language(i), codec: out[i].Codec,
+			title: out[i].Title, partial: out[i].StreamType == 3 && partialSubtitleRow(out[i]),
 			channels: out[i].Channels, selected: streamSelected(out[i]), external: isExternalStream(out[i]),
 			estimated: info.Estimated}
 		if j, ok := issued[final[i]]; ok {

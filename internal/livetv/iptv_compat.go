@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -17,9 +18,25 @@ import (
 func (s *Service) relayPlan(ss *session, info core.MediaInfo) (dec core.Decision, cut time.Duration, steady bool) {
 	caps := relayCaps(ss.caps)
 	videoEncode := s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode)
-	dec = s.transcoder().Decide(info, caps, core.DecideOptions{DirectStream: !ss.info.Channel.Transcode || !videoEncode, AudioStream: -1, SubtitleStream: -1})
-	canSteady := ss.steadyRefused == "" || ss.steadyRefused == steadyRefusedCopy
-	steady = videoEncode && canSteady && s.screenStyle(ss.info.Channel, false) != "error" && !dec.VideoCopy && s.canEscalateSteady(info)
+	tc := s.transcoder()
+	opts := core.DecideOptions{DirectStream: !ss.info.Channel.Transcode || !videoEncode, AudioStream: -1, SubtitleStream: -1, ForceAudioEncode: ss.caps.LiveRecoveryEncode}
+	dec = tc.Decide(info, caps, opts)
+	if videoEncode && !dec.VideoCopy && dec.VideoCodec == "hevc" && ss.caps.SupportsVideo("h264") &&
+		(len(caps.TranscodeVideoCodecs) == 0 || slices.Contains(caps.TranscodeVideoCodecs, "h264")) {
+		hw := tc.HWAccel()
+		captionRoute := transcode.PreferH264LiveRelay(hw, info, dec.ToneMap)
+		tryHD := dec.ToneMap && dec.MaxHeight < 1080 && hw.Name == transcode.AccelVAAPI && slices.Contains(hw.Encoders, "h264_vaapi")
+		if captionRoute || tryHD {
+			caps.TranscodeVideoCodecs = []string{"h264"}
+			opts.MaxHeight = 1080
+			alternate := tc.Decide(info, caps, opts)
+			if captionRoute || alternate.ToneMap && alternate.MaxHeight >= 1080 {
+				dec = alternate
+			}
+		}
+	}
+	canSteady := !ss.copyFirst && (ss.steadyRefused == "" || ss.steadyRefused == steadyRefusedCopy)
+	steady = videoEncode && !ss.caps.LiveRecoveryEncode && canSteady && s.screenStyle(ss.info.Channel, false) != "error" && !dec.VideoCopy && s.canEscalateSteady(info)
 	if relayTSOnly(ss.caps) {
 		dec.Container = "mpegts"
 	} else if broadcastUsesFMP4(ss.caps) {
@@ -79,6 +96,11 @@ func relayTSOnly(viewer core.ClientCaps) bool {
 
 func (s *Service) startIPTVRelay(ctx context.Context, ss *session, info core.MediaInfo) error {
 	dec, cut, steady := s.relayPlan(ss, info)
+	if ss.caps.LiveRecoveryEncode && (dec.Kind != core.DecisionTranscode || !dec.EncodesVideo(info) || dec.AudioCopy ||
+		!s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) || !slices.Contains(ss.caps.TranscodeVideoCodecs, dec.VideoCodec) ||
+		(dec.AudioStream >= 0 && !slices.Contains(ss.caps.TranscodeAudioCodecs, dec.AudioCodec))) {
+		return core.ErrNotAvailable
+	}
 	if steady {
 		prevTranscode := ss.info.Channel.Transcode
 		s.revokeInput(ss)
@@ -100,13 +122,13 @@ func (s *Service) startIPTVRelay(ctx context.Context, ss *session, info core.Med
 	}
 	started := time.Now()
 	attrs := []any{}
-	if next, evidence := s.historyDecision(ss, info, dec); evidence != "" {
+	if next, evidence := s.historyDecision(ss, info, dec, cut); evidence != "" {
 		// The source's history says copy would hand damage or stalled
 		// cuts to the player: start re-encoded instead of copy-then-switch.
 		dec = next
 		attrs = append(attrs, "reason", "history", "evidence", evidence)
 	}
-	s.sessionLog(ss).Info("live playback path selected", append([]any{"path", string(dec.Kind), "video_copy", dec.VideoCopy, "audio_copy", dec.AudioCopy, "container", dec.Container, "video_codec", dec.VideoCodec, "audio_codec", dec.AudioCodec}, attrs...)...)
+	s.sessionLog(ss).Info("live playback path selected", append([]any{"path", string(dec.Kind), "decision", dec.Reason, "video_copy", dec.VideoCopy, "audio_copy", dec.AudioCopy, "container", dec.Container, "video_codec", dec.VideoCodec, "audio_codec", dec.AudioCodec}, attrs...)...)
 	lease, err := s.startOwnedRelay(ctx, ss, info, relayCaps(ss.caps), dec, cut)
 	if err != nil {
 		return Diagnose("relay_start", err)

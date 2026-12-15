@@ -3,13 +3,22 @@ package plex
 import (
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestLibrarySectionTitlesFollowLibraryNames(t *testing.T) {
-	f := newFixture()
+	var locale atomic.Value
+	locale.Store("de-DE")
+	f := newFixture(func(d *testServerDeps) {
+		d.Deps.Host.MetadataLanguage = func() string { return locale.Load().(string) }
+		d.Deps.Sections = []Section{
+			{ID: 1, Type: core.TypeMovie},
+			{ID: 2, Type: core.TypeShow, Language: "es-MX"},
+		}
+	})
 	defer f.srv.Close()
 
 	f.srv.setLibraryTitles(func() (string, string) { return "Ether Films", "Ether Series" })
@@ -21,6 +30,26 @@ func TestLibrarySectionTitlesFollowLibraryNames(t *testing.T) {
 	}
 	if strings.Contains(body, `title="Movies"`) || strings.Contains(body, `title="TV Shows"`) {
 		t.Fatalf("default library names still present: %s", body)
+	}
+	if !strings.Contains(body, `language="de-DE"`) || !strings.Contains(body, `language="es-MX"`) {
+		t.Fatalf("section languages missing: %s", body)
+	}
+	assertLanguages := func(secs []Section, want string) {
+		t.Helper()
+		if len(secs) != 2 || secs[0].Language != want || secs[1].Language != "es-MX" {
+			t.Fatalf("section languages (want %s and es-MX): %+v", want, secs)
+		}
+	}
+	assertLanguages(f.srv.LibrarySections(), "de-DE")
+	locale.Store(" DE ")
+	assertLanguages(f.srv.LibrarySections(), "de")
+	rec = f.get(t, "/library/sections", jsonAccept...)
+	if movie := findDirectory(t, rec.Body.String(), "Ether Films"); movie["language"] != "de" {
+		t.Fatalf("movie section language after update: %v", movie)
+	}
+	providers := f.get(t, "/media/providers")
+	if !strings.Contains(providers.Body.String(), `language="de"`) || !strings.Contains(providers.Body.String(), `language="es-MX"`) {
+		t.Fatalf("provider section languages after update: %s", providers.Body.String())
 	}
 
 	movie := f.get(t, "/library/sections/1")

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // RowSource supplies neutral candidate rows for one viewer and device.
@@ -20,6 +22,8 @@ type RowServiceDeps struct {
 	Source     RowSource
 	Visibility Visibility
 	Active     func(context.Context, *core.User) bool
+	// RowOffered optionally applies app settings before rows claim layout slots.
+	RowOffered func(frontend.Row) bool
 	AllowRow   func(context.Context, *core.User, frontend.Row) bool
 	AllowEntry func(context.Context, *core.User, frontend.RowEntry) bool
 	Layout     func(context.Context, frontend.RowRequest, []frontend.Row) ([]frontend.Row, error)
@@ -151,7 +155,7 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 			}
 			row.Items = nil
 			row.Handle, row.ImpressionID = "", ""
-			if len(entries) > limit {
+			if len(entries) > limit && (s.d.Layout == nil || row.LayoutItemLimit == 0) {
 				entries, row.More = entries[:limit], true
 			}
 			row.Entries = entries
@@ -164,6 +168,7 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 		}
 		fetch = min(fetch*2, 1000)
 	}
+	out = filterOfferedRows(out, s.d.RowOffered)
 	if req.Purpose == "" {
 		out, err = s.appendHomeFallback(ctx, req, out, limit)
 		if err != nil {
@@ -212,11 +217,11 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 			row := original[indices[next]]
 			next++
 			if placement.Title != "" {
-				row.Title = placement.Title
+				row.Title, row.TitleMessage = placement.Title, placement.TitleMessage
 			}
 			// Preserve only entries already authorized in the source row. Layout
 			// may remove watched titles or trim a ranked selection.
-			if len(placement.Entries) != len(row.Entries) {
+			if row.LayoutItemLimit > 0 || len(placement.Entries) != len(row.Entries) {
 				allowed := make(map[core.NeutralEntryRef]frontend.RowEntry, len(row.Entries))
 				for _, entry := range row.Entries {
 					allowed[core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry)}] = entry
@@ -234,6 +239,7 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 				}
 				row.Entries = entries
 			}
+			row.LayoutItemLimit = 0
 			row.Layout, row.Style, row.Rank = placement.Layout, placement.Style, placement.Rank
 			row.PreviewOnFocus = placement.PreviewOnFocus
 			row.RankedTop10 = placement.RankedTop10
@@ -241,7 +247,13 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 		}
 	}
 
+	locale := rowtext.Locale(req.Device.Language)
 	for index := range out {
+		// MediaBrowser uses the source title to classify recommendation sections
+		// and persists folder identities independently of the requesting device.
+		if protocol != "jellyfin" && protocol != "emby" && protocol != "silo" {
+			out[index].Title = out[index].TitleMessage.Render(locale, out[index].Title)
+		}
 		out[index].Layout.PreviewOnFocus = out[index].PreviewOnFocus
 	}
 
@@ -267,10 +279,6 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 			continue
 		}
 		row.Layout.RankedTop10 = row.RankedTop10
-		if row.RankedTop10 {
-			row.Entries = row.Entries[:min(10, len(row.Entries))]
-			row.More = false
-		}
 		if !s.d.AllowRow(passCtx, req.Viewer, *row) {
 			if req.Placement == frontend.PlacementHome {
 				slog.WarnContext(ctx, "experience: dropping Home row", "row", row.ID, "reason", "row no longer authorized")
@@ -295,7 +303,7 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 		}
 		impression := &core.NeutralImpression{RowID: row.ID, Kind: row.Kind, Title: row.Title, Purpose: row.Purpose, Rank: row.Rank, Situation: situation, Collection: row.Collection, Item: req.Item, Placement: string(req.Placement), ViewID: req.ViewID}
 		for _, entry := range row.Entries {
-			impression.Entries = append(impression.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry)})
+			impression.Entries = append(impression.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist})
 			if entry.Kind == frontend.RowEntryTitle && entry.Title != nil {
 				impression.Items = append(impression.Items, entry.Title.Key)
 			}
@@ -364,7 +372,7 @@ func (s *RowsService) appendHomeFallback(ctx context.Context, req frontend.RowRe
 	if err != nil {
 		return nil, err
 	}
-	for _, row := range fallback {
+	for _, row := range filterOfferedRows(fallback, s.d.RowOffered) {
 		if !s.d.AllowRow(ctx, req.Viewer, row) {
 			continue
 		}
@@ -452,7 +460,8 @@ func (s *RowsService) IssueRowReceipts(ctx context.Context, req frontend.RowRequ
 	if len(rows) == 0 {
 		return nil, nil
 	}
-	if len(rows) > 12 || req.Placement != frontend.PlacementHome {
+	validPlacement := req.Placement == frontend.PlacementHome || req.Placement == frontend.PlacementLibrary && req.ViewID != ""
+	if len(rows) > core.MaxPageRows || !validPlacement {
 		return nil, ErrReceipt
 	}
 	out := append([]frontend.Row(nil), rows...)
@@ -462,9 +471,9 @@ func (s *RowsService) IssueRowReceipts(ctx context.Context, req frontend.RowRequ
 		if len(row.Entries) == 0 || len(row.Entries) > 50 {
 			return nil, ErrReceipt
 		}
-		imp := &core.NeutralImpression{RowID: row.ID, Kind: row.Kind, Title: row.Title, Purpose: row.Purpose, Rank: row.Rank, Collection: row.Collection, Placement: string(req.Placement), Situation: row.Situation}
+		imp := &core.NeutralImpression{RowID: row.ID, Kind: row.Kind, Title: row.Title, Purpose: row.Purpose, Rank: row.Rank, Collection: row.Collection, Placement: string(req.Placement), ViewID: req.ViewID, Situation: row.Situation}
 		for _, entry := range row.Entries {
-			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry)})
+			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist})
 			if entry.Kind == frontend.RowEntryTitle && entry.Title != nil {
 				imp.Items = append(imp.Items, entry.Title.Key)
 			}
@@ -479,4 +488,11 @@ func (s *RowsService) IssueRowReceipts(ctx context.Context, req frontend.RowRequ
 		out[n].Handle = tokens[n]
 	}
 	return out, nil
+}
+
+func filterOfferedRows(rows []frontend.Row, offered func(frontend.Row) bool) []frontend.Row {
+	if offered == nil {
+		return rows
+	}
+	return slices.DeleteFunc(rows, func(row frontend.Row) bool { return !offered(row) })
 }

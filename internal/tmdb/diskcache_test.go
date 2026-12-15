@@ -18,6 +18,39 @@ import (
 	"time"
 )
 
+func TestInvalidResponseIsNotCached(t *testing.T) {
+	var available atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if available.Load() {
+			fmt.Fprint(w, `{"results":[]}`)
+			return
+		}
+		fmt.Fprint(w, `{"results":{}}`)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	dir := t.TempDir()
+	c := testClient(t, srv, "key", WithCacheDir(dir))
+	var out struct{ Results []int }
+	if err := c.getJSON(ctx, "/test", nil, &out); err == nil {
+		t.Fatal("invalid response decoded")
+	}
+	available.Store(true)
+	if err := c.getJSON(ctx, "/test", nil, &out); err != nil {
+		t.Fatalf("memory cache held the invalid response: %v", err)
+	}
+	// A separate path isolates the disk cache check from the successful write above.
+	available.Store(false)
+	if err := c.getJSON(ctx, "/restart", nil, &out); err == nil {
+		t.Fatal("invalid response decoded before restart")
+	}
+	available.Store(true)
+	restarted := testClient(t, srv, "key", WithCacheDir(dir))
+	if err := restarted.getJSON(ctx, "/restart", nil, &out); err != nil {
+		t.Fatalf("disk cache held the invalid response: %v", err)
+	}
+}
+
 func TestDiskCachePersistsAcrossClientRestarts(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

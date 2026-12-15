@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"sync"
 	"time"
 )
@@ -19,67 +21,68 @@ var (
 )
 
 type Recorder struct {
-	mu       sync.Mutex
-	deps     Deps
-	ring     []Event
-	head     int
-	n        int
-	coalesce map[string]coalSlot
-	devices  map[string]*device
-	devOrder []string
-	sessions map[string]string
-	sesOrder []string
-	captures map[string]*capture
-	samples  int
+	mu          sync.Mutex
+	deps        Deps
+	ring        []Event
+	head        int
+	n           int
+	ringWritten uint64
+	coalesce    map[string]int
+	devices     map[string]*device
+	devOrder    []string
+	sessions    map[string]string
+	sesOrder    []string
+	captures    map[string]*capture
+	samples     int
+	history     requestHistory
 	// testArchiveLimit, when set, replaces the archive byte caps. Production
 	// leaves it zero. Tests use it to force a budget drop.
 	testArchiveLimit int
 }
 
-type coalSlot struct {
-	idx   int
-	first time.Time
-	last  time.Time
-}
-
 type device struct {
-	info     DeviceInfo
-	viewerID int64
-	lastFail Kind
+	info                                              DeviceInfo
+	viewerID                                          int64
+	viewerAt                                          time.Time
+	nameAt, modelAt, productAt, versionAt, platformAt time.Time
+	failureAt                                         time.Time
 }
 
 type capture struct {
-	id             string
-	owner          [32]byte
-	deviceKey      string
-	confirmed      bool
-	category       string
-	note           string
-	titles         bool
-	users          bool
-	addrs          bool
-	started        time.Time
-	deadline       time.Time
-	finished       time.Time
-	state          string
-	discover       []DeviceInfo
-	gaps           []Gap
-	uncorrelated   int
-	zip            []byte
-	gen            uint64
-	building       bool
-	deviceSnap     DeviceInfo
-	viewerID       int64
-	ev             []Event
-	evHead         int
-	evN            int
-	coal           map[string]coalSlot
-	dropped        int
-	droppedN       int
-	boundaryN      int
-	frozen         bool
-	sealedFiles    []string
-	sealedIdentity *IdentityPreview
+	id                 string
+	owner              [32]byte
+	deviceKey          string
+	confirmed          bool
+	category           string
+	note               string
+	titles             bool
+	users              bool
+	addrs              bool
+	started            time.Time
+	deadline           time.Time
+	finished           time.Time
+	state              string
+	discover           []DeviceInfo
+	discoveryRingStart uint64
+	discoveryTruncated bool
+	gaps               []Gap
+	uncorrelated       int
+	zip                []byte
+	autoFinished       bool
+	building           bool
+	deviceSnap         DeviceInfo
+	viewerID           int64
+	ev                 []Event
+	evHead             int
+	evN                int
+	coal               map[string]int
+	dropped            int
+	droppedN           int
+	boundaryN          int
+	frozen             bool
+	sealedFiles        []string
+	sealedIdentity     *IdentityPreview
+	history            []historyEntry
 }
 
 // New records observations in memory. A nil clock uses time.Now.
@@ -90,7 +93,7 @@ func New(deps Deps) *Recorder {
 	return &Recorder{
 		deps:     deps,
 		ring:     make([]Event, maxEvents),
-		coalesce: map[string]coalSlot{},
+		coalesce: map[string]int{},
 		devices:  map[string]*device{},
 		sessions: map[string]string{},
 		captures: map[string]*capture{},
@@ -104,8 +107,12 @@ func (r *Recorder) now() time.Time { return r.deps.Now().UTC() }
 func (r *Recorder) Recording() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.recordingLocked(r.now())
+}
+
+func (r *Recorder) recordingLocked(at time.Time) bool {
 	for _, c := range r.captures {
-		if c.state == "recording" && r.now().Before(c.deadline) {
+		if c.state == "recording" && at.Before(c.deadline) {
 			return true
 		}
 	}
@@ -143,18 +150,21 @@ func (r *Recorder) secretUses() []secretUse {
 // Observe retains one bounded event. Ordinary device sightings update the
 // device table and do not take a ring slot.
 func (r *Recorder) Observe(e Event) {
-	e = boundEvent(e, r.secretUses())
 	if e.Time.IsZero() {
 		e.Time = r.now()
 	}
+	h, hasHistory := playbackHistory(e)
+	e = boundEvent(e, r.secretUses())
+	e.hasHistory = hasHistory
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pruneDevicesLocked(r.now())
-	if e.DeviceKey != "" {
-		r.touchDeviceLocked(e)
+	if hasHistory {
+		r.history.append(h)
 	}
-	if e.SessionKey != "" && e.DeviceKey != "" {
-		r.rememberSessionLocked(e.SessionKey, e.DeviceKey)
+	now := r.now()
+	r.pruneDevicesLocked(now)
+	if e.DeviceKey != "" {
+		r.touchDeviceLocked(e, now)
 	}
 	if (e.Kind == KindEncoderStarted || e.Kind == KindEncoderFailed) && e.DeviceKey == "" && e.SessionKey != "" {
 		if dev, ok := r.sessions[e.SessionKey]; ok && r.devices[dev] != nil {
@@ -162,77 +172,133 @@ func (r *Recorder) Observe(e Event) {
 			e.Uncorrelated = false
 		}
 	}
-	r.noteDiscoveryLocked(e)
+	if e.SessionKey != "" && e.DeviceKey != "" {
+		r.rememberSessionLocked(e.SessionKey, e.DeviceKey, now)
+	}
+	r.noteDiscoveryLocked(e, now)
+	r.fanoutLocked(e)
 	if e.Kind == KindDevice {
 		return
 	}
-	r.fanoutLocked(e)
-	if r.coalesceLocked(&e) {
+	if mergeEvent(r.ring, r.coalesce, e) {
 		return
 	}
 	r.appendLocked(e)
 }
 
-func (r *Recorder) touchDeviceLocked(e Event) {
+// ObservePlayback keeps lightweight request evidence for playback that was
+// outside a recording when the middleware observed it.
+func (r *Recorder) ObservePlayback(e Event) {
+	if e.Time.IsZero() {
+		e.Time = r.now()
+	}
+	h, ok := playbackHistory(e)
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	r.history.append(h)
+	key, _ := boundKey(e.DeviceKey)
+	d := r.devices[key]
+	needSighting := key != "" && (d == nil || d.viewerID != e.ViewerID ||
+		!d.info.LastSeen.Add(deviceRecent).After(h.at))
+	// Record may have been pressed since the middleware checked. Deliver
+	// the same request facts to any capture that has already started.
+	if r.recordingLocked(h.at) {
+		fact := h.event()
+		fact.hasHistory = true
+		fact.DeviceKey = key
+		fact.playbackRoute = PlaybackTrafficRoute(fact.Protocol, fact.Route)
+		r.fanoutLocked(fact)
+		r.appendLocked(fact)
+	}
+	r.mu.Unlock()
+	if needSighting {
+		r.Observe(Event{
+			Time: e.Time, Kind: KindDevice, DeviceKey: e.DeviceKey, ViewerID: e.ViewerID,
+			DeviceName: e.DeviceName, Model: e.Model, Product: e.Product, Platform: e.Platform, AppVersion: e.AppVersion,
+		})
+	}
+}
+
+func (r *Recorder) touchDeviceLocked(e Event, now time.Time) {
 	d := r.devices[e.DeviceKey]
 	if d == nil {
-		if len(r.devices) >= maxDevices && len(r.devOrder) > 0 {
-			old := r.devOrder[0]
-			r.devOrder = r.devOrder[1:]
-			r.dropDeviceLocked(old)
+		if len(r.devices) >= maxDevices {
+			for i, key := range r.devOrder {
+				if !r.capturingDeviceLocked(key, now) {
+					r.devOrder = slices.Delete(r.devOrder, i, i+1)
+					r.dropDeviceLocked(key)
+					break
+				}
+			}
 		}
 		d = &device{info: DeviceInfo{ID: devicePublicID(e.DeviceKey)}}
 		r.devices[e.DeviceKey] = d
-		r.devOrder = append(r.devOrder, e.DeviceKey)
 	}
-	if e.ViewerID != 0 {
-		d.viewerID = e.ViewerID
-	}
-	if e.DeviceName != "" {
-		d.info.Name = e.DeviceName
-	}
-	if e.Model != "" {
-		d.info.Model = e.Model
-	}
-	if e.Product != "" {
-		d.info.Product = e.Product
-	}
-	if e.AppVersion != "" {
-		d.info.Version = e.AppVersion
-	}
-	if e.Platform != "" {
-		d.info.Platform = e.Platform
-	}
-	if e.Time.After(d.info.LastSeen) {
+	if !e.Time.Before(d.info.LastSeen) {
 		d.info.LastSeen = e.Time
+		r.devOrder = refreshRecency(r.devOrder, e.DeviceKey)
 	}
-	switch e.Kind {
-	case KindEncoderFailed, KindSourceRejected:
-		d.lastFail = e.Kind
-		d.info.SuggestedKind = string(e.Kind)
-	case KindMediaRequest:
-		if e.Status >= 400 {
-			d.lastFail = e.Kind
-			d.info.SuggestedKind = string(e.Kind)
+	updateDeviceField(&d.viewerID, &d.viewerAt, e.ViewerID, e.Time)
+	updateDeviceField(&d.info.Name, &d.nameAt, e.DeviceName, e.Time)
+	updateDeviceField(&d.info.Model, &d.modelAt, e.Model, e.Time)
+	updateDeviceField(&d.info.Product, &d.productAt, e.Product, e.Time)
+	updateDeviceField(&d.info.Version, &d.versionAt, e.AppVersion, e.Time)
+	updateDeviceField(&d.info.Platform, &d.platformAt, e.Platform, e.Time)
+
+	if e.Kind == KindEncoderFailed || e.Kind == KindSourceRejected || (e.Kind == KindMediaRequest && e.Status >= 400) {
+		updateDeviceField(&d.info.SuggestedKind, &d.failureAt, string(e.Kind), e.Time)
+	}
+}
+
+func updateDeviceField[T comparable](current *T, seen *time.Time, value T, at time.Time) {
+	var zero T
+	if value != zero && !at.Before(*seen) {
+		*current, *seen = value, at
+	}
+}
+
+// The number of selected devices is limited by maxCaptures, below maxDevices.
+func (r *Recorder) capturingDeviceLocked(key string, now time.Time) bool {
+	for _, c := range r.captures {
+		if c.confirmed && c.deviceKey == key && c.state == "recording" && inWindow(now, c.started, c.deadline) {
+			return true
 		}
 	}
+	return false
 }
 
-func (r *Recorder) rememberSessionLocked(session, device string) {
-	if _, ok := r.sessions[session]; ok {
-		r.sessions[session] = device
-		return
+func refreshRecency(order []string, key string) []string {
+	if i := slices.Index(order, key); i >= 0 {
+		order = slices.Delete(order, i, i+1)
 	}
-	if len(r.sessions) >= maxSessions && len(r.sesOrder) > 0 {
-		old := r.sesOrder[0]
-		r.sesOrder = r.sesOrder[1:]
-		delete(r.sessions, old)
+	return append(order, key)
+}
+
+func (r *Recorder) rememberSessionLocked(session, device string, now time.Time) {
+	if _, exists := r.sessions[session]; !exists && len(r.sessions) >= maxSessions {
+		// Prefer a session outside the active captures. If every session
+		// belongs to a selected device, replace the least recently used.
+		oldest := 0
+		for i, key := range r.sesOrder {
+			if !r.capturingDeviceLocked(r.sessions[key], now) {
+				oldest = i
+				break
+			}
+		}
+		delete(r.sessions, r.sesOrder[oldest])
+		r.sesOrder = slices.Delete(r.sesOrder, oldest, oldest+1)
 	}
 	r.sessions[session] = device
-	r.sesOrder = append(r.sesOrder, session)
+	r.sesOrder = refreshRecency(r.sesOrder, session)
 }
 
-func (r *Recorder) noteDiscoveryLocked(e Event) {
+func inWindow(at, from, until time.Time) bool {
+	return !at.Before(from) && at.Before(until)
+}
+
+func (r *Recorder) noteDiscoveryLocked(e Event, now time.Time) {
 	if e.DeviceKey == "" {
 		return
 	}
@@ -242,7 +308,7 @@ func (r *Recorder) noteDiscoveryLocked(e Event) {
 	}
 	info := d.info
 	for _, c := range r.captures {
-		if c.state != "recording" || c.confirmed || e.Time.Before(c.started) {
+		if c.state != "recording" || c.confirmed || !now.Before(c.deadline) || !inWindow(e.Time, c.started, c.deadline) {
 			continue
 		}
 		found := false
@@ -259,36 +325,33 @@ func (r *Recorder) noteDiscoveryLocked(e Event) {
 	}
 }
 
-func (r *Recorder) coalesceLocked(e *Event) bool {
-	key := coalesceKey(*e)
-	if key == "" || r.n == 0 {
+// Measure from the first sample so a series of frequent polls cannot
+// keep extending a single bucket. Older arrivals start their own bucket.
+func canMergeEvent(cur, e Event) bool {
+	delta := e.Time.Sub(cur.Time)
+	return delta >= 0 && delta <= coalesceWindow
+}
+
+func mergeEvent(events []Event, index map[string]int, e Event) bool {
+	key := coalesceKey(e)
+	idx, ok := index[key]
+	if !ok || !canMergeEvent(events[idx], e) {
 		return false
 	}
-	slot, ok := r.coalesce[key]
-	if !ok {
-		return false
-	}
-	cur := r.ring[slot.idx]
-	if cur.Kind != e.Kind || cur.DeviceKey != e.DeviceKey || coarseRoute(cur.Route) != coarseRoute(e.Route) || cur.Status != e.Status {
-		delete(r.coalesce, key)
-		return false
-	}
-	// The span is measured from the first arrival. Comparing with the
-	// previous arrival would let a 1s poll merge for the whole session
-	// and hide every sample behind that first timestamp.
-	if slot.first.IsZero() || e.Time.Sub(slot.first) > coalesceWindow {
-		delete(r.coalesce, key)
-		return false
-	}
+	cur := &events[idx]
 	cur.Repeat++
 	cur.Bytes += e.Bytes
 	if e.Time.After(cur.Until) {
 		cur.Until = e.Time
 	}
-	r.ring[slot.idx] = cur
-	slot.last = e.Time
-	r.coalesce[key] = slot
 	return true
+}
+
+func forgetEvent(index map[string]int, events []Event, idx int) {
+	key := coalesceKey(events[idx])
+	if current, ok := index[key]; ok && current == idx {
+		delete(index, key)
+	}
 }
 
 func (r *Recorder) appendLocked(e Event) {
@@ -296,16 +359,13 @@ func (r *Recorder) appendLocked(e Event) {
 		e.Until = e.Time
 	}
 	if r.n == maxEvents {
-		for k, slot := range r.coalesce {
-			if slot.idx == r.head {
-				delete(r.coalesce, k)
-			}
-		}
+		forgetEvent(r.coalesce, r.ring, r.head)
 	}
 	r.ring[r.head] = e
 	if key := coalesceKey(e); key != "" {
-		r.coalesce[key] = coalSlot{idx: r.head, first: e.Time, last: e.Until}
+		r.coalesce[key] = r.head
 	}
+	r.ringWritten++
 	r.head = (r.head + 1) % maxEvents
 	if r.n < maxEvents {
 		r.n++
@@ -329,10 +389,11 @@ func (r *Recorder) eachLocked(fn func(Event)) {
 func (r *Recorder) Devices() []DeviceInfo {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pruneDevicesLocked(r.now())
+	now := r.now()
+	r.pruneDevicesLocked(now)
 	out := make([]DeviceInfo, 0, len(r.devOrder))
 	for _, k := range r.devOrder {
-		if d := r.devices[k]; d != nil {
+		if d := r.devices[k]; d.info.LastSeen.Add(deviceRecent).After(now) {
 			out = append(out, d.info)
 		}
 	}
@@ -364,11 +425,8 @@ func (r *Recorder) Start(token string, in StartIn) (CaptureView, error) {
 	if recording >= maxCaptures {
 		return CaptureView{}, ErrTooMany
 	}
-	if active >= maxCaptures {
-		if oldestFinished == nil {
-			return CaptureView{}, ErrTooMany
-		}
-		delete(r.captures, oldestFinished.id)
+	if active >= maxCaptures && oldestFinished == nil {
+		return CaptureView{}, ErrTooMany
 	}
 	var deviceKey string
 	confirmed := false
@@ -391,12 +449,28 @@ func (r *Recorder) Start(token string, in StartIn) (CaptureView, error) {
 		note:     boundNote(in.Note, r.secretUses()),
 		titles:   in.IncludeTitles, users: in.IncludeUsernames, addrs: in.IncludeAddresses,
 		started: now, deadline: now.Add(maxDuration), state: "recording",
+		history: r.history.snapshot(now),
 	}
-	r.captures[id] = c
 	if confirmed {
 		r.rememberDeviceSnap(c)
 		r.seedLocked(c, now)
+	} else {
+		// Remember the first ring entry that could be used after selection.
+		// Entries already outside pre-roll cannot cause a coverage gap.
+		c.discoveryRingStart = r.ringWritten - uint64(r.n)
+		relevant := false
+		r.eachLocked(func(e Event) {
+			if !relevant && (e.Until.Before(c.started.Add(-preRoll)) || !e.Time.Before(c.deadline)) {
+				c.discoveryRingStart++
+			} else {
+				relevant = true
+			}
+		})
 	}
+	if active >= maxCaptures {
+		delete(r.captures, oldestFinished.id)
+	}
+	r.captures[id] = c
 	return r.viewLocked(c), nil
 }
 
@@ -422,6 +496,11 @@ func (r *Recorder) SelectDevice(token, id, deviceID string) (CaptureView, error)
 	c.deviceKey = key
 	c.confirmed = true
 	c.discover = nil
+	c.discoveryTruncated = r.ringWritten-uint64(r.n) > c.discoveryRingStart
+	// Rebuild using the device and viewer filters. The provisional buffer
+	// may contain unrelated playback and never carries device identities.
+	c.ev, c.coal = nil, nil
+	c.evHead, c.evN, c.dropped, c.droppedN = 0, 0, 0, 0
 	r.rememberDeviceSnap(c)
 	r.seedLocked(c, r.now())
 	return r.viewLocked(c), nil
@@ -433,6 +512,11 @@ func (r *Recorder) Get(token, id string) (CaptureView, error) {
 	c, err := r.ownedLocked(token, id)
 	if err != nil {
 		return CaptureView{}, err
+	}
+	if c.autoFinished && len(c.zip) == 0 && !c.building {
+		if err := r.sealLocked(c, captureFlags(c)); err != nil {
+			return CaptureView{}, err
+		}
 	}
 	return r.viewLocked(c), nil
 }
@@ -448,35 +532,35 @@ func (r *Recorder) Discard(token, id string) error {
 	return nil
 }
 
-// Expire drops finished captures past their retention and finishes recordings
-// past the deadline so a disconnected browser cannot leave one open.
+// Expire finishes and seals overdue recordings even when the drawer is closed.
 func (r *Recorder) Expire() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.expireLocked()
+	pending := make([]*capture, 0, maxCaptures)
+	for _, c := range r.captures {
+		if c.autoFinished && len(c.zip) == 0 && !c.building {
+			pending = append(pending, c)
+		}
+	}
+	for _, c := range pending {
+		// Sealing releases the lock while it collects evidence and builds the ZIP.
+		if r.captures[c.id] == c && c.autoFinished && len(c.zip) == 0 && !c.building {
+			_ = r.sealLocked(c, captureFlags(c))
+		}
+	}
 }
 
 func (r *Recorder) expireLocked() {
 	now := r.now()
-	r.pruneDevicesLocked(now)
-	for id, c := range r.captures {
+	r.history.expire(now)
+	for _, c := range r.captures {
 		if c.state == "recording" && !now.Before(c.deadline) {
 			r.finishLocked(c, c.deadline)
-		}
-		if c.state != "finished" {
-			continue
-		}
-		end := c.finished
-		if end.IsZero() {
-			end = c.deadline
-		}
-		// One pass finishes a recording that outlived its deadline and
-		// deletes it when retention has also elapsed, so it does not keep
-		// a maxCaptures slot until a later call.
-		if !now.Before(end.Add(retainFor)) {
-			delete(r.captures, id)
+			c.autoFinished = true
 		}
 	}
+	r.pruneDevicesLocked(now)
 }
 
 func (r *Recorder) finishLocked(c *capture, at time.Time) {
@@ -533,7 +617,7 @@ func (r *Recorder) pruneDevicesLocked(now time.Time) {
 	for i := 0; i < len(r.devOrder); {
 		k := r.devOrder[i]
 		d := r.devices[k]
-		if d == nil || !d.info.LastSeen.Add(deviceRecent).After(now) {
+		if !d.info.LastSeen.Add(deviceRecent).After(now) && !r.capturingDeviceLocked(k, now) {
 			r.dropDeviceLocked(k)
 			r.devOrder = append(r.devOrder[:i], r.devOrder[i+1:]...)
 			continue
@@ -557,13 +641,16 @@ func (r *Recorder) viewLocked(c *capture) CaptureView {
 	if c.state == "finished" && !c.finished.IsZero() {
 		end = c.finished
 	}
-	events := c.evidenceCopy(c.started.Add(-preRoll), end)
+	return r.viewWithEventsLocked(c, c.evidenceCopy(c.started.Add(-requestHistoryWindow), end))
+}
+
+func (r *Recorder) viewWithEventsLocked(c *capture, events []Event) CaptureView {
 	v := CaptureView{
-		ID: c.id, State: c.state, DeviceConfirmed: c.confirmed,
+		ID: c.id, State: c.state, AutoFinished: c.autoFinished, DeviceConfirmed: c.confirmed,
 		StartedAt: c.started, Deadline: c.deadline, Category: c.category, Note: c.note,
 		IncludeTitles: c.titles, IncludeUsernames: c.users, IncludeAddresses: c.addrs,
 		Observations: observations(events), Hypotheses: hypotheses(events, c.confirmed),
-		Coverage: r.coverageLocked(c),
+		Coverage: append(r.coverageLocked(c), c.gaps...),
 	}
 	if c.state == "finished" {
 		fin := c.finished
@@ -601,7 +688,7 @@ func (r *Recorder) coverageLocked(c *capture) []Gap {
 		{Collector: "compose", Status: "unavailable", Detail: "VPS host Compose mappings are not visible from this process."},
 		{Collector: "dns", Status: "unavailable", Detail: "Remote DNS vantage is not observed."},
 		{Collector: "cluster", Status: "unavailable", Detail: "Other cluster nodes' events are not included."},
-		{Collector: "protocols", Status: "partial", Detail: "Non-Plex requests require an authenticated, device-bound identity; unrecognized response shapes are not summarized."},
+		{Collector: "protocols", Status: "partial", Detail: "Playback details may be limited when Ether cannot identify the device."},
 		{Collector: "artwork", Status: "partial", Detail: "Image requests without device headers are included as unattributed traffic only for the selected viewer. Unauthenticated requests without a device identity cannot be associated. Absence of image requests does not prove the client made none."},
 		{Collector: "playback", Status: "partial", Detail: "Authenticated playback requests without device headers are retained as unattributed traffic for the selected viewer, not proof of a specific device. Request-start observations do not prove a response completed. Raw credentials and arbitrary profile directives are omitted; derived capabilities and header/query presence are recorded. Legacy resolver traces are title-wide, not proof of this request; request-bound admission capabilities are recorded separately."},
 		{Collector: "query", Status: "omitted", Detail: "Unknown query parameter names and values are masked because they may contain credentials or addresses."},
@@ -612,30 +699,63 @@ func (r *Recorder) coverageLocked(c *capture) []Gap {
 	if c.uncorrelated > 0 {
 		gaps = append(gaps, Gap{Collector: "encoder", Status: "omitted", Detail: "Encoder events without a device or a known session were omitted."})
 	}
+	if c.discoveryTruncated {
+		gaps = append(gaps, Gap{Collector: "events", Status: "partial", Detail: "Some earlier activity may be missing because the server received too many events before you chose a device."})
+	}
 	if c.dropped > 0 {
 		gaps = append(gaps, Gap{Collector: "events", Status: "truncated", Detail: fmt.Sprintf("Dropped %d retained events (%d samples) because the capture buffer was full.", c.dropped, c.droppedN)})
 	}
 	if c.boundaryN > 0 {
 		gaps = append(gaps, Gap{Collector: "events", Status: "omitted", Detail: fmt.Sprintf("Left out %d samples because their coalesced span crossed the capture window.", c.boundaryN)})
 	}
-	return append(gaps, c.gaps...)
+	return gaps
 }
 
 func (r *Recorder) fanoutLocked(e Event) {
 	for _, c := range r.captures {
-		if c.state != "recording" || c.frozen || !c.confirmed || c.deviceKey == "" {
+		if c.state != "recording" || c.frozen {
 			continue
 		}
-		r.acceptLocked(c, e)
+		if c.confirmed {
+			if e.Kind == KindDevice {
+				if e.DeviceKey == c.deviceKey {
+					r.rememberDeviceSnap(c)
+				}
+				continue
+			}
+			r.acceptLocked(c, e)
+		} else if inWindow(e.Time, c.started, c.deadline) {
+			c.retainUnattributedPlayback(e)
+		}
 	}
+}
+
+// Keep only request facts while the device is unknown. Discard identities,
+// path parameters, queries and response details even when export flags are on.
+func (c *capture) retainUnattributedPlayback(e Event) {
+	if e.Kind != KindRequestStarted && e.Kind != KindRequest {
+		return
+	}
+	if e.playbackRoute == "" {
+		return
+	}
+	c.appendEv(Event{
+		Time: e.Time, Kind: e.Kind, Protocol: e.Protocol, Method: e.Method, Route: e.playbackRoute,
+		Status: e.Status, Bytes: e.Bytes, Duration: e.Duration, Cancelled: e.Cancelled,
+		DBQueries: e.DBQueries, DBTime: e.DBTime, Uncorrelated: true,
+	})
 }
 
 func (r *Recorder) acceptLocked(c *capture, e Event) {
 	from := c.started.Add(-preRoll)
-	in := !e.Time.Before(from) && e.Time.Before(c.deadline)
+	in := inWindow(e.Time, from, c.deadline)
 	if r.subjectLocked(c, e) {
 		if e.Time.Before(from) {
 			return
+		}
+		c.markUnattributed(&e)
+		if e.Time.Before(c.started) {
+			e.beforeRecording = true
 		}
 		if !e.Time.Before(c.deadline) {
 			if c.extendsOpen(e) {
@@ -643,8 +763,7 @@ func (r *Recorder) acceptLocked(c *capture, e Event) {
 			}
 			return
 		}
-		c.markUnattributed(&e)
-		if c.coalesceEv(e) {
+		if mergeEvent(c.ev, c.coal, e) {
 			return
 		}
 		c.appendEv(e)
@@ -691,7 +810,7 @@ func (r *Recorder) subjectLocked(c *capture, e Event) bool {
 // capture's viewer. Successes from other clients stay out: only rejections
 // are retained across the viewer's clients, because a failure the capture
 // was started for may be issued by a companion process, not the device.
-// Playback requests are excluded: their completions correlate by attempt
+// Plex playback requests are excluded: their completions correlate by attempt
 // with a start and admission the capture scopes to the confirmed device
 // (or to device-less viewer traffic above), so retaining another device's
 // playback completion alone would export a completion with no matching
@@ -723,14 +842,17 @@ func (r *Recorder) seedLocked(c *capture, end time.Time) {
 		end = c.deadline
 	}
 	r.eachLocked(func(e Event) {
+		if e.Time.Before(c.started) && e.hasHistory {
+			return
+		}
 		until := e.Until
 		if until.IsZero() {
 			until = e.Time
 		}
-		if until.Before(from) || e.Time.After(end) {
+		if until.Before(from) || e.Time.After(end) || !e.Time.Before(c.deadline) {
 			return
 		}
-		if e.Time.Before(from) || until.After(end) {
+		if !inWindow(e.Time, from, c.deadline) || until.After(end) || !until.Before(c.deadline) {
 			if r.subjectLocked(c, e) || (e.DeviceKey == "" && (e.Kind == KindEncoderStarted || e.Kind == KindEncoderFailed)) {
 				c.boundaryN += e.Repeat + 1
 			}
@@ -738,6 +860,7 @@ func (r *Recorder) seedLocked(c *capture, end time.Time) {
 		}
 		if r.subjectLocked(c, e) {
 			c.markUnattributed(&e)
+			e.beforeRecording = e.Time.Before(c.started)
 			c.appendEv(e)
 			return
 		}
@@ -748,45 +871,8 @@ func (r *Recorder) seedLocked(c *capture, end time.Time) {
 }
 
 func (c *capture) extendsOpen(e Event) bool {
-	key := coalesceKey(e)
-	if key == "" || c.coal == nil {
-		return false
-	}
-	slot, ok := c.coal[key]
-	if !ok || slot.first.IsZero() || e.Time.Sub(slot.first) > coalesceWindow {
-		return false
-	}
-	cur := c.ev[slot.idx]
-	return cur.Kind == e.Kind && cur.DeviceKey == e.DeviceKey && coarseRoute(cur.Route) == coarseRoute(e.Route) && cur.Status == e.Status
-}
-
-func (c *capture) coalesceEv(e Event) bool {
-	key := coalesceKey(e)
-	if key == "" || c.evN == 0 || c.coal == nil {
-		return false
-	}
-	slot, ok := c.coal[key]
-	if !ok {
-		return false
-	}
-	cur := c.ev[slot.idx]
-	if cur.Kind != e.Kind || cur.DeviceKey != e.DeviceKey || coarseRoute(cur.Route) != coarseRoute(e.Route) || cur.Status != e.Status {
-		delete(c.coal, key)
-		return false
-	}
-	if slot.first.IsZero() || e.Time.Sub(slot.first) > coalesceWindow {
-		delete(c.coal, key)
-		return false
-	}
-	cur.Repeat++
-	cur.Bytes += e.Bytes
-	if e.Time.After(cur.Until) {
-		cur.Until = e.Time
-	}
-	c.ev[slot.idx] = cur
-	slot.last = e.Time
-	c.coal[key] = slot
-	return true
+	idx, ok := c.coal[coalesceKey(e)]
+	return ok && canMergeEvent(c.ev[idx], e)
 }
 
 func (c *capture) appendEv(e Event) {
@@ -796,21 +882,17 @@ func (c *capture) appendEv(e Event) {
 	}
 	if c.ev == nil {
 		c.ev = make([]Event, maxCaptureEvents)
-		c.coal = map[string]coalSlot{}
+		c.coal = map[string]int{}
 	}
 	if c.evN == maxCaptureEvents {
 		old := c.ev[c.evHead]
 		c.dropped++
 		c.droppedN += old.Repeat + 1
-		for k, slot := range c.coal {
-			if slot.idx == c.evHead {
-				delete(c.coal, k)
-			}
-		}
+		forgetEvent(c.coal, c.ev, c.evHead)
 	}
 	c.ev[c.evHead] = e
 	if key := coalesceKey(e); key != "" {
-		c.coal[key] = coalSlot{idx: c.evHead, first: e.Time, last: e.Until}
+		c.coal[key] = c.evHead
 	}
 	c.evHead = (c.evHead + 1) % maxCaptureEvents
 	if c.evN < maxCaptureEvents {
@@ -832,13 +914,18 @@ func (c *capture) eachEv(fn func(Event)) {
 }
 
 func (c *capture) evidenceCopy(from, end time.Time) []Event {
-	if c == nil || !c.confirmed {
+	if c == nil {
 		return nil
 	}
-	var out []Event
+	out := c.historyEvidence(nil, from, end)
 	c.eachEv(func(e Event) {
-		if e.Kind == KindRequest && e.Time.Before(c.started) {
+		if e.Kind == KindRequest && e.Status < 400 && e.Time.Before(c.started) {
 			return
+		}
+		if e.beforeRecording {
+			e.Username = ""
+			e.Peer = ""
+			e.Response = nil
 		}
 		until := e.Until
 		if until.IsZero() {
@@ -849,6 +936,7 @@ func (c *capture) evidenceCopy(from, end time.Time) []Event {
 		}
 		out = append(out, e)
 	})
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
 	return out
 }
 
@@ -887,44 +975,10 @@ func observations(events []Event) []Observation {
 	for _, e := range events {
 		out = append(out, Observation{
 			At: e.Time, Kind: e.Kind, Count: e.Repeat + 1, Status: e.Status,
-			Route: e.Route, Bytes: e.Bytes,
+			Route: e.Route, Bytes: e.Bytes, Uncorrelated: e.Uncorrelated,
+			BeforeRecording: e.beforeRecording, DurationMS: e.Duration.Milliseconds(),
+			Code: e.signal, Phase: e.signalPhase, Outcome: e.signalOutcome,
 		})
-	}
-	return out
-}
-
-func hypotheses(events []Event, confirmed bool) []Hypothesis {
-	var hasPlay, hasPoll, hasEncoderFail, hasBytes, hasEncoder, hasStream bool
-	for _, e := range events {
-		switch e.Kind {
-		case KindPlaybackRequested:
-			hasPlay = true
-		case KindPoll:
-			hasPoll = true
-		case KindEncoderFailed:
-			hasEncoderFail = true
-		case KindMediaBytes:
-			if e.Bytes > 0 {
-				hasBytes = true
-			}
-		case KindEncoderStarted:
-			hasEncoder = true
-		case KindStreamRequested:
-			hasStream = true
-		}
-	}
-	var out []Hypothesis
-	if !confirmed {
-		out = append(out, Hypothesis{Code: "device_unconfirmed", Text: "Device not identified. Device-specific playback evidence was omitted."})
-	}
-	if hasPoll && !hasPlay {
-		out = append(out, Hypothesis{Code: "companion_poll_only", Text: "No playback request was observed in this capture. Poll responses, including HTTP 404, are not a playback failure."})
-	}
-	if hasEncoderFail {
-		out = append(out, Hypothesis{Code: "encoder_failed", Text: "The encoder reported a startup failure."})
-	}
-	if hasStream && !hasEncoder && !hasBytes {
-		out = append(out, Hypothesis{Code: "playlist_without_delivery", Text: "A playlist was requested. No encoder start and no media bytes were observed, so this is not recorded as playback success."})
 	}
 	return out
 }

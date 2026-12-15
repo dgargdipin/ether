@@ -209,7 +209,8 @@ function where(sf, node) {
 
 /**
  * Collect messages: `t`, `tx` and `msg` take the English as their first
- * argument; `tn(count, one, other)` is keyed by `other`.
+ * argument; `tn(count, one, other)` is keyed by `other`; `tc(context, text)`
+ * by `context\u0004text`.
  * Returns { messages: Map<key, {one?: string, refs: string[]}>, dynamic: string[] }.
  */
 export function extract(files = [...sourceFiles(), ...goSourceFiles()]) {
@@ -236,6 +237,12 @@ export function extract(files = [...sourceFiles(), ...goSourceFiles()]) {
           const text = literal(node.arguments[0]);
           if (text !== null) add(text, where(sf, node));
           else if (name !== "msg") dynamic.push(where(sf, node));
+        } else if (name === "tc") {
+          // tc(context, source): keyed by "context\u0004source".
+          const context = literal(node.arguments[0]);
+          const text = literal(node.arguments[1]);
+          if (context !== null && text !== null) add(`${context}\u0004${text}`, where(sf, node));
+          else dynamic.push(where(sf, node));
         } else if (name === "tn") {
           const one = literal(node.arguments[1]);
           const other = literal(node.arguments[2]);
@@ -379,7 +386,7 @@ const TEXT_PROPS = new Set([
   "warning",
 ]);
 
-const WRAPPERS = new Set(["t", "tn", "tx", "msg", "textOf"]);
+const WRAPPERS = new Set(["t", "tc", "tn", "tx", "msg", "textOf"]);
 const EXTEND_TEXT_PROPS = new Set(["label", "hint", "title", "description", "help", "unit"]);
 const IGNORE_CALLS = new Set([
   "cn",
@@ -550,7 +557,7 @@ export function audit(files = [...sourceFiles(), ...goSourceFiles()]) {
 // ---------------------------------------------------------------------------
 // Memos that build translated copy must recompute when the language changes.
 
-const COPY_CALL = /\b(t|tn|tx|getLocale|searchTerms)\(/;
+const COPY_CALL = /\b(t|tc|tn|tx|getLocale|searchTerms)\(/;
 
 /**
  * `useMemo` calls whose result holds translated copy but whose dependencies

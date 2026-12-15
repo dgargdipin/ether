@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -22,10 +23,10 @@ import (
 // ImportLogical therefore suspends the target's own triggers for the
 // restore (ALTER TABLE ... DISABLE TRIGGER is transactional, needs only
 // table ownership, which migrations give the Ether role, and leaves
-// foreign-key checks on) and restores every table verbatim. Two things then
+// foreign-key checks on) and loads the transferred tables. Two things then
 // stand in for what the triggers would have done:
-//   - Components register RestoreHooks for state that must move because a
-//     restore happened (the policy epoch advances once, never per row).
+//   - Components register RestoreHooks to rebuild derived tables from the
+//     loaded rows or update state such as the policy epoch once per restore.
 //   - A trigger that writes a table the dump does not carry (a dump from a
 //     release before that table existed) is replayed over the restored
 //     rows, so derived tables the dump lacks are built as row-by-row writes
@@ -51,6 +52,7 @@ func RestoreDialect(ctx context.Context) Dialect {
 }
 
 type restoreMigrationsKey struct{}
+type restoreTriggersKey struct{}
 
 // RestoreSourceVersion reports the source backup's schema version for a
 // component inside a RestoreHook.
@@ -107,20 +109,20 @@ func beginRestoreHooks(ctx context.Context, tx *sql.Tx) (func(context.Context, *
 		hooks[i] = restoreHooks[name]
 	}
 	regMu.Unlock()
-	afters := make([]func(context.Context, *sql.Tx) error, 0, len(hooks))
+	afters := make([]func(context.Context, *sql.Tx) error, len(hooks))
 	for i, hook := range hooks {
 		after, err := hook(ctx, tx)
 		if err != nil {
 			return nil, fmt.Errorf("restore hook %s: %w", names[i], err)
 		}
-		if after != nil {
-			afters = append(afters, after)
-		}
+		afters[i] = after
 	}
 	return func(ctx context.Context, tx *sql.Tx) error {
-		for _, after := range afters {
-			if err := after(ctx, tx); err != nil {
-				return err
+		for i, after := range afters {
+			if after != nil {
+				if err := after(ctx, tx); err != nil {
+					return fmt.Errorf("restore hook %s: %w", names[i], err)
+				}
 			}
 		}
 		return nil
@@ -134,6 +136,62 @@ type suspendedTrigger struct {
 	enabled     string // PostgreSQL pg_trigger.tgenabled: O, A or R
 	onInsert    bool
 	writes      map[string]bool
+}
+
+func (t suspendedTrigger) disablePostgres(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, "ALTER TABLE "+t.qualified+" DISABLE TRIGGER "+quoteIdent(t.name)); err != nil {
+		return fmt.Errorf("suspend trigger %s on %s: %w", t.name, t.table, err)
+	}
+	return nil
+}
+
+func (t suspendedTrigger) resume(ctx context.Context, tx *sql.Tx, d Dialect) error {
+	stmt := t.def
+	if d == Postgres {
+		mode := ""
+		switch t.enabled {
+		case "A":
+			mode = "ALWAYS "
+		case "R":
+			mode = "REPLICA "
+		}
+		stmt = "ALTER TABLE " + t.qualified + " ENABLE " + mode + "TRIGGER " + quoteIdent(t.name)
+	}
+	if _, err := tx.ExecContext(ctx, stmt); err != nil {
+		return fmt.Errorf("resume trigger %s on %s: %w", t.name, t.table, err)
+	}
+	return nil
+}
+
+// RebuildPostgresRestoreTables runs a PostgreSQL restore hook's set-based
+// rebuild with user triggers suspended on the named output tables. Other
+// triggers, including FK checks, stay enabled. The restore transaction
+// rolls back the rebuild and trigger changes together if either fails.
+func RebuildPostgresRestoreTables(ctx context.Context, tx *sql.Tx, tables []string, statements ...string) error {
+	triggers, ok := ctx.Value(restoreTriggersKey{}).([]suspendedTrigger)
+	if !ok {
+		return fmt.Errorf("store: PostgreSQL bulk rebuild requires a restore transaction")
+	}
+	var disabled []suspendedTrigger
+	for _, t := range triggers {
+		if slices.Contains(tables, t.table) {
+			if err := t.disablePostgres(ctx, tx); err != nil {
+				return err
+			}
+			disabled = append(disabled, t)
+		}
+	}
+	for _, stmt := range statements {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	for _, t := range disabled {
+		if err := t.resume(ctx, tx, Postgres); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PostgreSQL pg_trigger.tgtype bit for INSERT.
@@ -196,8 +254,8 @@ func suspendTriggers(ctx context.Context, tx *sql.Tx, d Dialect) ([]suspendedTri
 		return nil, err
 	}
 	for _, t := range out {
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE `+quoteIdent(t.table)+` DISABLE TRIGGER `+quoteIdent(t.name)); err != nil {
-			return nil, fmt.Errorf("suspend trigger %s on %s: %w", t.name, t.table, err)
+		if err := t.disablePostgres(ctx, tx); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -301,28 +359,11 @@ func resumeTriggers(ctx context.Context, tx *sql.Tx, d Dialect, triggers []suspe
 			}
 		}
 	}
-	resume := func(t suspendedTrigger) error {
-		stmt := t.def
-		if d == Postgres {
-			mode := ""
-			switch t.enabled {
-			case "A":
-				mode = "ALWAYS "
-			case "R":
-				mode = "REPLICA "
-			}
-			stmt = `ALTER TABLE ` + quoteIdent(t.table) + ` ENABLE ` + mode + `TRIGGER ` + quoteIdent(t.name)
-		}
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("resume trigger %s on %s: %w", t.name, t.table, err)
-		}
-		return nil
-	}
 	// Rows a replay writes into a table the dump lacks are new writes, so
 	// that table's own triggers are live for them first.
 	for _, t := range triggers {
 		if absent[t.table] {
-			if err := resume(t); err != nil {
+			if err := t.resume(ctx, tx, d); err != nil {
 				return err
 			}
 		}
@@ -334,7 +375,7 @@ func resumeTriggers(ctx context.Context, tx *sql.Tx, d Dialect, triggers []suspe
 	}
 	for _, t := range triggers {
 		if !absent[t.table] {
-			if err := resume(t); err != nil {
+			if err := t.resume(ctx, tx, d); err != nil {
 				return err
 			}
 		}

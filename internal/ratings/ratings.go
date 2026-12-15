@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ratings"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -42,42 +43,7 @@ type Settings struct {
 	Missing        string `json:"missing"`
 	CacheHours     int    `json:"cacheHours"`
 }
-type Badge struct {
-	Source string  `json:"source"`
-	Value  float64 `json:"value"`
-	Scale  float64 `json:"scale"`
-	Votes  int64   `json:"votes,omitempty"`
-	// State preserves an explicit provider classification that cannot be
-	// derived from the score. Today MDBList uses it for Certified Fresh.
-	State string `json:"state,omitempty"`
-}
-
-func (b Badge) PlexValue() float64 {
-	if b.Scale <= 0 {
-		return 0
-	}
-	return math.Round(b.Value/b.Scale*100) / 10
-}
-
-// PlexImage returns only icons understood by official Plex clients. Other
-// providers remain explicitly named poster badges; they never impersonate IMDb.
-func (b Badge) PlexImage() string {
-	switch b.Source {
-	case "imdb":
-		return "imdb://image.rating"
-	case "tomatoes":
-		if b.Value/b.Scale >= .6 {
-			return "rottentomatoes://image.rating.ripe"
-		}
-		return "rottentomatoes://image.rating.rotten"
-	case "popcorn":
-		if b.Value/b.Scale >= .6 {
-			return "rottentomatoes://image.rating.upright"
-		}
-		return "rottentomatoes://image.rating.spilled"
-	}
-	return ""
-}
+type Badge = ratings.Badge
 
 type Options struct {
 	Client         *http.Client
@@ -97,29 +63,23 @@ type Options struct {
 	Unrated func(ctx context.Context, after core.RatingKey, limit int) ([]core.Title, error)
 }
 
-type refreshKey struct {
-	generation uint64
-	key        core.RatingKey
-	settings   Settings
-	imdb       string
-	tmdb       int64
-	titleType  core.MediaType
-}
-
 type Service struct {
-	db      *sql.DB
-	o       Options
-	flights flight.Group[refreshKey, []Badge]
-	queue   chan core.Title
-	qmu     sync.Mutex
-	queued  map[core.RatingKey]bool
-	retryAt map[core.RatingKey]time.Time
-	// retryGeneration prevents a pre-save lookup from restoring an obsolete delay.
-	retryGeneration uint64
-	// pausedUntil stops all lookups after the provider refuses the key or
-	// reports its quota spent, so a large library does not keep asking.
-	pausedUntil time.Time
-	// backfillAfter is Backfill's position in the catalogue (by key).
+	db *sql.DB
+	o  Options
+
+	flights flight.Group[refreshKey, lookupResult]
+	// Publication serializes cache and catalogue writes with settings saves.
+	// Queue admission uses only qmu and never waits on database or network I/O.
+	publication sync.Mutex
+	qmu         sync.Mutex
+	generation  uint64
+	active      map[core.RatingKey]*refreshState
+	cooldown    map[string]time.Time
+	queue       chan core.Title
+	queued      map[core.RatingKey]core.Title
+	retryAt     map[core.RatingKey]queueRetry
+
+	backfillMu    sync.Mutex
 	backfillAfter core.RatingKey
 }
 
@@ -137,18 +97,26 @@ func New(db *sql.DB, o Options) *Service {
 	if o.MDBListBaseURL == "" {
 		o.MDBListBaseURL = config.EffectiveMetadataBaseURL(config.MDBListBaseURLEnv, "https://api.mdblist.com")
 	}
-	return &Service{db: db, o: o, queue: make(chan core.Title, 128), queued: map[core.RatingKey]bool{}, retryAt: map[core.RatingKey]time.Time{}}
+	return &Service{
+		db: db, o: o, queue: make(chan core.Title, 128),
+		queued: make(map[core.RatingKey]core.Title), retryAt: make(map[core.RatingKey]queueRetry),
+		active: make(map[core.RatingKey]*refreshState), cooldown: make(map[string]time.Time),
+	}
 }
 func (s *Service) settings(ctx context.Context) (Settings, error) {
 	if snap, ok := ctx.Value(settingsSnapshotKey{s}).(settingsSnapshot); ok {
 		return snap.value, snap.err
 	}
-	v := Settings{Provider: "omdb", Critic: "tomatoes", Audience: "imdb", CacheHours: 168}
+	return readSettings(ctx, s.db, s.o.Sealer)
+}
+
+func readSettings(ctx context.Context, db *sql.DB, sealer config.FieldSealer) (Settings, error) {
+	v := Settings{Provider: "omdb", Critic: "tomatoes", Audience: "imdb", Missing: "tmdb", CacheHours: 168}
 	// Rendering a list asks for the settings once per item; read the row
 	// once per request.
-	row, e := reqmemo.Do(ctx, fmt.Sprintf("ratings:settings:%p", s), func() (storedSettings, error) {
+	row, e := reqmemo.Do(ctx, fmt.Sprintf("ratings:settings:%p", db), func() (storedSettings, error) {
 		var raw string
-		err := s.db.QueryRowContext(ctx, `SELECT value FROM ratings_settings WHERE id=1`).Scan(&raw)
+		err := db.QueryRowContext(ctx, `SELECT value FROM ratings_settings WHERE id=1`).Scan(&raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			return storedSettings{}, nil
 		}
@@ -164,10 +132,13 @@ func (s *Service) settings(ctx context.Context) (Settings, error) {
 	if e = json.Unmarshal([]byte(raw), &v); e != nil {
 		return v, e
 	}
-	if v.APIKey, _, e = config.OpenWith(s.o.Sealer, v.APIKey, apiKeyContext(v.Provider)...); e != nil {
+	if v.Missing == "" {
+		v.Missing = "tmdb"
+	}
+	if v.APIKey, _, e = config.OpenWith(sealer, v.APIKey, apiKeyContext(v.Provider)...); e != nil {
 		return v, fmt.Errorf("ratings: stored API key: %w", e)
 	}
-	if v.BackupAPIKey, _, e = config.OpenWith(s.o.Sealer, v.BackupAPIKey, backupKeyContext(v.BackupProvider)...); e != nil {
+	if v.BackupAPIKey, _, e = config.OpenWith(sealer, v.BackupAPIKey, backupKeyContext(v.BackupProvider)...); e != nil {
 		return v, fmt.Errorf("ratings: stored backup API key: %w", e)
 	}
 	return v, nil
@@ -255,6 +226,22 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 	}
 	return v, e
 }
+
+// MDBListAPIKey returns the configured MDBList credential for server-side list reads.
+func MDBListAPIKey(ctx context.Context, db *sql.DB, sealer config.FieldSealer) string {
+	cfg, err := readSettings(ctx, db, sealer)
+	if err != nil {
+		return ""
+	}
+	if cfg.Provider == "mdblist" {
+		return cfg.APIKey
+	}
+	if cfg.BackupProvider == "mdblist" {
+		return cfg.BackupAPIKey
+	}
+	return ""
+}
+
 func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 	if v.Provider != "omdb" && v.Provider != "mdblist" {
 		return errors.New("provider must be omdb or mdblist")
@@ -316,12 +303,14 @@ func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 	if e != nil {
 		return e
 	}
+	s.publication.Lock()
+	defer s.publication.Unlock()
 	_, e = s.db.ExecContext(ctx, `INSERT INTO ratings_settings(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value`, raw)
 	if e == nil {
 		s.qmu.Lock()
-		s.retryGeneration++
-		s.pausedUntil = time.Time{}
-		s.retryAt = map[core.RatingKey]time.Time{}
+		s.generation++
+		clear(s.cooldown)
+		clear(s.retryAt)
 		s.qmu.Unlock()
 	}
 	return e
@@ -340,27 +329,19 @@ func (s *Service) Cached(ctx context.Context, t *core.Title) ([]Badge, error) {
 	if e != nil || !cfg.Enabled || t == nil {
 		return nil, e
 	}
-	if snap, ok := ctx.Value(pageSnapshotKey{s}).(pageSnapshot); ok && snap.provider == cacheProvider(cfg) && snap.checked[t.Key] {
-		if bs, hit := snap.badges[t.Key]; hit {
-			return append([]Badge(nil), bs...), nil
+	if snap, ok := ctx.Value(pageSnapshotKey{s}).(pageSnapshot); ok && snap.provider == cacheProvider(cfg) {
+		if source, checked := snap.checked[t.Key]; checked && source == sourceOf(t) {
+			if bs, hit := snap.badges[t.Key]; hit {
+				return append([]Badge{}, bs...), nil
+			}
+			return nil, nil
 		}
-		return nil, nil
 	}
-	var raw string
-	var at int64
-	e = s.db.QueryRowContext(ctx, `SELECT value,updated FROM ratings_cache WHERE item_key=? AND provider=?`, t.Key, cacheProvider(cfg)).Scan(&raw, &at)
-	if errors.Is(e, sql.ErrNoRows) {
-		return nil, nil
+	row, err := s.readCache(ctx, t.Key, cacheProvider(cfg))
+	if err != nil || !row.fresh(cfg, sourceOf(t), s.o.Now()) {
+		return nil, err
 	}
-	if e != nil {
-		return nil, e
-	}
-	if s.o.Now().Sub(time.Unix(at, 0)) > time.Duration(cfg.CacheHours)*time.Hour {
-		return nil, nil
-	}
-	var out []Badge
-	e = json.Unmarshal([]byte(raw), &out)
-	return out, e
+	return row.entry.Badges, nil
 }
 
 // CachedMany is Cached for a page. Missing and expired titles are omitted.
@@ -375,16 +356,17 @@ func (s *Service) CachedMany(ctx context.Context, titles []core.Title) (map[core
 		return out, err
 	}
 	keys := make([]core.RatingKey, 0, len(titles))
-	seen := map[core.RatingKey]bool{}
+	seen := map[core.RatingKey]sourceFingerprint{}
 	for _, title := range titles {
-		if title.Key == 0 || seen[title.Key] {
+		if title.Key == 0 {
 			continue
 		}
-		seen[title.Key] = true
-		keys = append(keys, title.Key)
+		if _, exists := seen[title.Key]; !exists {
+			keys = append(keys, title.Key)
+		}
+		seen[title.Key] = sourceOf(&title)
 	}
 	now := s.o.Now()
-	maxAge := time.Duration(cfg.CacheHours) * time.Hour
 	if len(keys) > 0 {
 		numeric := make([]int64, len(keys))
 		for n, k := range keys {
@@ -409,14 +391,10 @@ func (s *Service) CachedMany(ctx context.Context, titles []core.Title) (map[core
 				rows.Close()
 				return nil, err
 			}
-			if now.Sub(time.Unix(updated, 0)) > maxAge {
-				continue
+			row := decodeCache(raw, updated)
+			if row.fresh(cfg, seen[core.RatingKey(key)], now) {
+				out[core.RatingKey(key)] = row.entry.Badges
 			}
-			var badges []Badge
-			if json.Unmarshal([]byte(raw), &badges) != nil {
-				continue
-			}
-			out[core.RatingKey(key)] = badges
 		}
 		err = rows.Err()
 		rows.Close()
@@ -425,77 +403,6 @@ func (s *Service) CachedMany(ctx context.Context, titles []core.Title) (map[core
 		}
 	}
 	return out, nil
-}
-
-// Refresh returns fresh-or-cached badges for t.
-//
-// Concurrent refreshes share work without inheriting another caller's cancellation.
-func (s *Service) Refresh(ctx context.Context, t *core.Title) ([]Badge, error) {
-	if t == nil {
-		return s.refresh(ctx, t)
-	}
-	// A successful save also separates identical settings from older flights.
-	s.qmu.Lock()
-	generation := s.retryGeneration
-	s.qmu.Unlock()
-	ctx = s.WithSettingsSnapshot(ctx)
-	cfg, err := s.settings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	key := refreshKey{generation: generation, key: t.Key, settings: cfg, imdb: t.IDs.IMDB, tmdb: t.IDs.TMDB, titleType: t.Type}
-	return s.flights.Do(ctx, key, func(ctx context.Context) ([]Badge, error) { return s.refresh(ctx, t) })
-}
-
-// refresh faz cache-check + HTTP + grava cache, sem segurar lock algum.
-func (s *Service) refresh(ctx context.Context, t *core.Title) ([]Badge, error) {
-	if cached, e := s.Cached(ctx, t); e != nil || cached != nil {
-		return cached, e
-	}
-	cfg, e := s.settings(ctx)
-	if e != nil || !cfg.Enabled || t == nil {
-		return nil, e
-	}
-	badges, certification, e := s.fetchProvider(ctx, t, cfg.Provider, cfg.APIKey)
-	if e != nil {
-		return nil, e
-	}
-	if cfg.BackupProvider != "" {
-		have := map[string]bool{}
-		for _, b := range badges {
-			have[b.Source] = true
-		}
-		needed := false
-		for _, source := range []string{cfg.Critic, cfg.Audience} {
-			if source != "" && source != "none" && !have[source] {
-				needed = true
-			}
-		}
-		if needed {
-			extra, _, err := s.fetchProvider(ctx, t, cfg.BackupProvider, cfg.BackupAPIKey)
-			if err != nil {
-				return nil, err
-			}
-			for _, b := range extra {
-				if !have[b.Source] {
-					badges = append(badges, b)
-					have[b.Source] = true
-				}
-			}
-		}
-	}
-	if badges == nil {
-		badges = []Badge{}
-	}
-	raw, e := json.Marshal(badges)
-	if e != nil {
-		return nil, e
-	}
-	_, e = s.db.ExecContext(ctx, `INSERT INTO ratings_cache(item_key,provider,value,updated) VALUES(?,?,?,?) ON CONFLICT(item_key,provider) DO UPDATE SET value=excluded.value,updated=excluded.updated`, t.Key, cacheProvider(cfg), string(raw), s.o.Now().Unix())
-	if e == nil && certification != "" && s.o.Certification != nil && (t.Type == core.TypeMovie || t.Type == core.TypeShow) {
-		e = s.o.Certification(ctx, t.Key, certification, cfg.Provider)
-	}
-	return badges, e
 }
 
 // parseOMDb returns the badges and OMDb's "Rated" (IMDb's US certificate;
@@ -524,6 +431,9 @@ func parseOMDb(data []byte) ([]Badge, string, error) {
 			return nil, "", fmt.Errorf("%w: %s", errProviderRefused, response.Error)
 		}
 		return nil, "", errors.New("OMDb lookup failed")
+	}
+	if response.Response != "True" || response.Error != "" {
+		return nil, "", errors.New("invalid OMDb response")
 	}
 	var out []Badge
 	for _, r := range response.Ratings {
@@ -583,167 +493,22 @@ func parseMDBList(data []byte) ([]Badge, string, error) {
 	}
 	var out []Badge
 	for _, r := range response.Ratings {
-		source := r.Source
-		scale := 100.
-		switch source {
-		case "imdb":
-			scale = 10
-		case "letterbox", "letterboxd":
-			source = "letterboxd"
-			scale = 5
-		case "popcorn", "tomatoesaudience":
-			source = "popcorn"
-		case "tomatoes", "metacritic", "tmdb", "trakt":
-		default:
+		source := ratings.CanonicalSource(r.Source)
+		desc, ok := scoreSources[source]
+		if !ok {
 			continue
 		}
+		scale := desc.scale
 		value, e := strconv.ParseFloat(strings.Trim(string(r.Value), "\""), 64)
 		if e == nil && valid(value, scale) {
-			badge := Badge{Source: source, Value: value, Scale: scale, Votes: r.Votes}
+			badge := Badge{Source: r.Source, Value: value, Scale: scale, Votes: r.Votes}
 			if source == "tomatoes" && certifiedFresh {
 				badge.State = "certified"
 			}
 			out = append(out, badge)
 		}
 	}
-	return out, response.Certification, nil
-}
-
-// Backfill pacing: a few unrated titles per cycle keeps the owner's
-// provider quota (OMDb and MDBList free tiers allow about 1,000 calls a
-// day) mostly for badges people look at: at most ~580 lookups a day.
-const (
-	backfillEvery = 10 * time.Minute
-	backfillBatch = 4
-)
-
-// Backfill queues the next few catalogue titles without a rating that the
-// provider has not answered within the cache interval, so their
-// certification (Options.Certification) reaches titles nobody opens, such
-// as ones a library rule hides. It walks the catalogue by key and wraps.
-func (s *Service) Backfill(ctx context.Context) {
-	s.backfill(ctx, s.Queue)
-}
-
-// RefreshMissing refreshes one batch within the caller's maintenance context.
-func (s *Service) RefreshMissing(ctx context.Context) error {
-	var refreshErr error
-	s.backfill(ctx, func(t core.Title) {
-		if refreshErr != nil || ctx.Err() != nil {
-			return
-		}
-		_, refreshErr = s.refresh(s.WithSettingsSnapshot(ctx), &t)
-	})
-	return errors.Join(ctx.Err(), refreshErr)
-}
-
-func (s *Service) backfill(ctx context.Context, refresh func(core.Title)) {
-	if s.o.Unrated == nil {
-		return
-	}
-	s.qmu.Lock()
-	paused := s.o.Now().Before(s.pausedUntil)
-	s.qmu.Unlock()
-	if paused {
-		return
-	}
-	cfg, err := s.settings(ctx)
-	if err != nil || !cfg.Enabled {
-		return
-	}
-	queued := 0
-	for scanned := 0; ctx.Err() == nil && queued < backfillBatch && scanned < 200; {
-		s.qmu.Lock()
-		after := s.backfillAfter
-		s.qmu.Unlock()
-		titles, err := s.o.Unrated(ctx, after, 50)
-		if err != nil {
-			return
-		}
-		if len(titles) == 0 {
-			s.qmu.Lock()
-			s.backfillAfter = 0
-			s.qmu.Unlock()
-			if after == 0 {
-				return
-			}
-			continue
-		}
-		for _, t := range titles {
-			scanned++
-			s.qmu.Lock()
-			s.backfillAfter = t.Key
-			s.qmu.Unlock()
-			if bs, e := s.Cached(ctx, &t); e != nil || bs != nil {
-				continue // answered within the cache interval
-			}
-			refresh(t)
-			if queued++; queued == backfillBatch {
-				return
-			}
-		}
-	}
-}
-
-// Queue is bounded, deduplicated and nonblocking; Run owns the network worker.
-func (s *Service) Queue(t core.Title) {
-	s.qmu.Lock()
-	defer s.qmu.Unlock()
-	if s.queued[t.Key] || s.o.Now().Before(s.retryAt[t.Key]) || s.o.Now().Before(s.pausedUntil) {
-		return
-	}
-	select {
-	case s.queue <- t:
-		s.queued[t.Key] = true
-	default:
-	}
-}
-func (s *Service) Run(ctx context.Context) {
-	backfill := time.NewTicker(backfillEvery)
-	defer backfill.Stop()
-	s.run(ctx, backfill.C)
-}
-
-// RunQueue serves title-specific requests. Bulk backfill is scheduled separately.
-func (s *Service) RunQueue(ctx context.Context) { s.run(ctx, nil) }
-
-func (s *Service) run(ctx context.Context, backfill <-chan time.Time) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-backfill:
-			s.Backfill(ctx)
-		case t := <-s.queue:
-			s.qmu.Lock()
-			generation := s.retryGeneration
-			paused := s.o.Now().Before(s.pausedUntil)
-			if paused {
-				delete(s.queued, t.Key)
-			}
-			s.qmu.Unlock()
-			if paused {
-				continue
-			}
-			job, cancel := context.WithTimeout(ctx, 20*time.Second)
-			_, err := s.Refresh(job, &t)
-			cancel()
-			s.qmu.Lock()
-			delete(s.queued, t.Key)
-			if errors.Is(err, errProviderRefused) && generation == s.retryGeneration {
-				s.pausedUntil = s.o.Now().Add(time.Hour)
-			}
-			if err != nil && generation == s.retryGeneration {
-				if len(s.retryAt) > 2048 {
-					s.retryAt = map[core.RatingKey]time.Time{}
-				}
-				s.retryAt[t.Key] = s.o.Now().Add(15 * time.Minute)
-			} else {
-				delete(s.retryAt, t.Key)
-			}
-			s.qmu.Unlock()
-		}
-	}
+	return CanonicalBadges(out), response.Certification, nil
 }
 
 // errProviderRefused is a rejected key or a spent quota: asking again for

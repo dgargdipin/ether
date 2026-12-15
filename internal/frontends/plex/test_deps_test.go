@@ -3,12 +3,16 @@ package plex
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/artwork"
+	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
@@ -241,7 +245,51 @@ func newTestServer(d testServerDeps) *Server {
 		d.Deps.Host.PageFreshness = pf
 	}
 	d.Deps = testDeps(d.Deps)
-	return NewServer(d.Deps)
+	server := NewServer(d.Deps)
+	if client := d.Host.MetadataHTTP; client != nil {
+		server.setImages(newFixtureArtworkCache(128<<20, client))
+	}
+	return server
+}
+
+// fixtureArtworkCache reads responses from the fixture client supplied by the
+// test. Runtime artwork requests use the guarded cache created by NewServer.
+type fixtureArtworkCache struct {
+	*artworkservice.RemoteCache
+	store  *artwork.Images
+	client *http.Client
+}
+
+func newFixtureArtworkCache(budget int64, client *http.Client) *fixtureArtworkCache {
+	store := artwork.NewImages(artwork.ImagesOptions{MemoryBytes: budget})
+	return &fixtureArtworkCache{RemoteCache: artworkservice.NewBackedRemoteCache(store), store: store, client: client}
+}
+
+func (c *fixtureArtworkCache) Get(ctx context.Context, rawURL string, now time.Time) (*frontend.ArtworkRemoteImage, error) {
+	data, ct, err := c.store.GetLoaded(ctx, rawURL, func(ctx context.Context) ([]byte, string, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, "", err
+		}
+		defer resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusNotFound:
+			return nil, "", artwork.ErrNotFound
+		case http.StatusOK:
+			data, err := io.ReadAll(io.LimitReader(resp.Body, artworkservice.MaxImageBytes))
+			return data, resp.Header.Get("Content-Type"), err
+		default:
+			return nil, "", fmt.Errorf("fixture image status %d", resp.StatusCode)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &frontend.ArtworkRemoteImage{URL: rawURL, Data: data, ContentType: ct, FetchedAt: now}, nil
 }
 
 // setPlayback replaces the playback implementation the server sees through its

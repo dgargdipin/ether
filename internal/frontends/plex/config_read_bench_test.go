@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -42,7 +43,7 @@ func BenchmarkTitleVisible(b *testing.B) {
 	t := &core.Title{Key: core.EpisodeKey(1399, 1, 1), Type: core.TypeEpisode}
 	b.ReportAllocs()
 	for b.Loop() {
-		if !s.titleVisible(u, t) {
+		if !s.titleVisible(context.Background(), u, t) {
 			b.Fatal("hidden")
 		}
 	}
@@ -75,7 +76,7 @@ func TestVisibilityReadsNoConfiguration(t *testing.T) {
 	restricted := &core.User{ID: 2, AllowedLibraries: []core.LibraryID{2}}
 	movie := &core.Title{Key: core.RatingKey(603), Type: core.TypeMovie}
 	episode := &core.Title{Key: core.EpisodeKey(1399, 1, 1), Type: core.TypeEpisode}
-	if s.titleVisible(restricted, movie) || !s.titleVisible(restricted, episode) {
+	if s.titleVisible(context.Background(), restricted, movie) || !s.titleVisible(context.Background(), restricted, episode) {
 		t.Fatal("section access changed")
 	}
 	if s.canSeeSection(restricted, 1) || !s.canSeeSection(restricted, 2) || !s.canSeeSection(nil, 1) || s.canSeeSection(nil, 9) {
@@ -103,7 +104,7 @@ func BenchmarkLeafCountVisibility(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if len(s.visibleTitles(u, eps)) != len(eps) {
+		if len(s.visibleTitles(context.Background(), u, eps)) != len(eps) {
 			b.Fatal("hidden")
 		}
 	}

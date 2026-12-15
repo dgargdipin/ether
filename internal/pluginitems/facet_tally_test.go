@@ -59,6 +59,109 @@ func singleLevelTallyDecl() plugins.MediaKindMeta {
 	}
 }
 
+func TestNumericFacetBatchCountsEachItemOnce(t *testing.T) {
+	s, db := openTestService(t, Options{})
+	ctx := context.Background()
+	decl := singleLevelTallyDecl()
+	decl.Fields = append(decl.Fields,
+		plugins.KindField{Key: "airdate", Type: "date", Label: "Air date", Indexed: true},
+		plugins.KindField{Key: "plays", Type: "int", Label: "Plays", Indexed: true})
+	if _, err := s.UpsertKind(ctx, "test.batch-facets", 99, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const insertItem = `INSERT INTO plugin_items(item_ref,seq,plugin_id,kind_key,library_id,external_id,level,title,sort_title,year,rating,added_at,updated_at,seen_at)
+VALUES(?, ?, 'test.batch-facets', 'clips', 99, ?, 'clip', 'Clip', 'clip', 2024, 8.5, 1, 1, 1)`
+	exec(insertItem, "old", 1, "old")
+	exec("INSERT INTO plugin_item_fields(item_ref,field,v_int) VALUES ('old','plays',1)")
+	if err := stageNumericFacetBatch(ctx, tx, []core.ItemRef{"old", "a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	exec(insertItem, "a", 2, "a")
+	exec(insertItem, "b", 3, "b")
+	// Multiple dates for one item contribute once to its year and decade.
+	exec(`INSERT INTO plugin_item_fields(item_ref,field,v_int) VALUES
+ ('a','airdate',1704067200),('a','airdate',1704153600),('b','airdate',1704067200),('a','plays',2),('b','plays',2)`)
+	exec("UPDATE plugin_item_fields SET v_int=2 WHERE item_ref='old' AND field='plays'")
+	isPG := store.DialectOf(db) == store.Postgres
+	if err := flushNumericFacetBatch(ctx, tx, isPG, 99); err != nil {
+		t.Fatal(err)
+	}
+	var reader queryer = tx
+	count := func(level, kind, field string, bucket int64, want int) {
+		t.Helper()
+		var got int
+		err := reader.QueryRowContext(ctx, `SELECT COALESCE(SUM(cnt),0) FROM plugin_facet_number_count
+ WHERE library_id=99 AND level=? AND kind=? AND field=? AND bucket=?`, level, kind, field, bucket).Scan(&got)
+		if err != nil || got != want {
+			t.Fatalf("%s/%s/%s bucket %d count = %d, want %d: %v", level, kind, field, bucket, got, want, err)
+		}
+	}
+	blocks := func(frequency, wantN, wantWeight int) {
+		t.Helper()
+		var n, weight int
+		err := reader.QueryRowContext(ctx, `SELECT COALESCE(SUM(n),0),COALESCE(SUM(weight),0)
+ FROM plugin_facet_number_block WHERE library_id=99 AND level='clip' AND kind='int' AND field='plays' AND frequency=?`, frequency).Scan(&n, &weight)
+		if err != nil || n != wantN || weight != wantWeight {
+			t.Fatalf("frequency %d block n=%d weight=%d, want %d/%d: %v", frequency, n, weight, wantN, wantWeight, err)
+		}
+	}
+	count("clip", "year", "", 2024, 3)
+	count("", "all-rating", "", facetFloatKey(8.5), 3)
+	count("clip", "date", "airdate", 2024, 2)
+	count("clip", "date-decade", "airdate", 2020, 2)
+	count("clip", "int", "plays", 1, 0)
+	count("clip", "int", "plays", 2, 3)
+	blocks(0, 1, 3)
+	blocks(1, 0, 0)
+	blocks(3, 1, 0)
+
+	exec("UPDATE plugin_items SET rating=9 WHERE item_ref='a'")
+	exec("UPDATE plugin_item_fields SET v_int=1 WHERE item_ref='b' AND field='plays'")
+	exec("DELETE FROM plugin_item_fields WHERE item_ref='a' AND field='airdate' AND v_int=1704067200")
+	// PostgreSQL folds unbatched edits together at commit. The explicit
+	// catalogue batch above also supports reading its aggregates before commit.
+	if isPG {
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		reader = db
+	}
+	count("clip", "rating", "", facetFloatKey(8.5), 2)
+	count("", "all-rating", "", facetFloatKey(9), 1)
+	count("clip", "date", "airdate", 2024, 2)
+	count("clip", "date-decade", "airdate", 2020, 2)
+	blocks(0, 2, 3)
+	blocks(1, 1, 0)
+	blocks(2, 1, 0)
+	blocks(3, 0, 0)
+	var storedEnvelopeLabels int
+	if err := reader.QueryRowContext(ctx, `
+SELECT (SELECT COUNT(*) FROM plugin_facet_number_member WHERE library_id=99 AND kind='rating' AND search_label<>'') +
+       (SELECT COUNT(*) FROM plugin_facet_number_count WHERE library_id=99 AND kind IN ('rating','all-rating') AND search_label<>'')`).
+		Scan(&storedEnvelopeLabels); err != nil {
+		t.Fatal(err)
+	}
+	if storedEnvelopeLabels != 0 {
+		t.Fatalf("batch inserts and later rating edits stored %d envelope labels", storedEnvelopeLabels)
+	}
+	if !isPG {
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func assertTalliesExact(t *testing.T, db *sql.DB, libID core.LibraryID, step string) {
 	t.Helper()
 	ctx := context.Background()
@@ -399,6 +502,16 @@ func TestMigration17BackfillFromPre17Schema(t *testing.T) {
 	}
 
 	// Restore the pre-17 schema used by this fixture.
+	if store.DialectOf(db) == store.Postgres {
+		if _, err := db.ExecContext(ctx, `
+DROP TRIGGER plugin_item_search_title ON plugin_items;
+ALTER TABLE plugin_items DROP COLUMN title_fold;
+DROP FUNCTION plugin_item_search_title();
+DROP FUNCTION plugin_search_vector(text, tsvector);
+`); err != nil {
+			t.Fatalf("rollback PostgreSQL Unicode search schema: %v", err)
+		}
+	}
 	for _, stmt := range []string{
 		`DROP TABLE IF EXISTS plugin_item_person_tally`,
 		`DROP INDEX IF EXISTS plugin_item_field_tally_count`,
@@ -414,8 +527,14 @@ func TestMigration17BackfillFromPre17Schema(t *testing.T) {
 		)`,
 		`CREATE INDEX plugin_item_field_tally_count ON plugin_item_field_tally(library_id, level, field, cnt DESC, v_text)`,
 		`DROP INDEX IF EXISTS plugin_items_recording`,
+		`DROP INDEX IF EXISTS plugin_item_fields_exact`,
 		`ALTER TABLE plugin_items DROP COLUMN recording`,
 		`ALTER TABLE plugin_facet_expansions DROP COLUMN decl_hash`,
+		`ALTER TABLE plugin_facet_expansions DROP COLUMN attempt_id`,
+		`ALTER TABLE plugin_facet_expansions DROP COLUMN kind_revision`,
+		`ALTER TABLE plugin_facet_expansions DROP COLUMN resume`,
+		`ALTER TABLE plugin_facet_expansions DROP COLUMN declared_children`,
+		`ALTER TABLE plugin_facet_expansions DROP COLUMN stored_children`,
 		`DROP INDEX plugin_items_presence_pending`,
 		`DROP TABLE plugin_item_field_presence`,
 		`ALTER TABLE plugin_items DROP COLUMN presence_counted`,
@@ -427,7 +546,7 @@ func TestMigration17BackfillFromPre17Schema(t *testing.T) {
 		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_level`,
 		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_field`,
 		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_id`,
-		`DELETE FROM schema_migrations WHERE component = 'pluginitems' AND version >= 17`,
+		fmt.Sprintf(`DELETE FROM schema_migrations WHERE component = 'pluginitems' AND version >= 17 AND version NOT IN (%d, %d, %d)`, numericFacetMigrationVersion, numericFacetBatchMigrationVersion, numericFacetGuardMigrationVersion),
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("rollback pre-17 (%s): %v", stmt, err)

@@ -14,8 +14,10 @@ func (b *broadcast) finishIntro(now time.Time) {
 	if b.introFade == nil && b.introInput != nil {
 		b.introFade = b.introInput
 		b.introInput = nil
-		b.introFadeFrame = b.lastFrame
+		b.introFadeFrame.ReleaseVideo()
+		b.introFadeFrame = b.lastFrame.RetainVideo()
 		if b.introPending.Video != nil {
+			b.introFadeFrame.ReleaseVideo()
 			b.introFadeFrame = b.introPending
 			b.introPending = transcode.RawFrame{}
 		}
@@ -31,13 +33,17 @@ func (b *broadcast) blendIntro(now time.Time, target *transcode.RawFrame, fresh 
 	if age >= duration {
 		b.closeInput(b.introFade)
 		b.introFade = nil
+		b.introFadeFrame.ReleaseVideo()
 		b.introFadeFrame = transcode.RawFrame{}
 		return
 	}
 	select {
 	case frame, ok := <-b.introFade.frames:
 		if ok && validRawFrame(b.format, frame) {
+			b.introFadeFrame.ReleaseVideo()
 			b.introFadeFrame = frame
+		} else {
+			frame.ReleaseVideo()
 		}
 	default:
 	}
@@ -45,9 +51,7 @@ func (b *broadcast) blendIntro(now time.Time, target *transcode.RawFrame, fresh 
 	if len(old.Video) != len(target.Video) {
 		return
 	}
-	if !fresh {
-		target.Video = append([]byte(nil), target.Video...)
-	}
+	target.MakeVideoWritable(!fresh)
 	gain := max(0, min(int64(65536), int64(age)*65536/int64(duration)))
 	for n, v := range target.Video {
 		target.Video[n] = byte((int64(old.Video[n])*(65536-gain) + int64(v)*gain + 32768) / 65536)

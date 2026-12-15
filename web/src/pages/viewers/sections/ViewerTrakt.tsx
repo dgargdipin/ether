@@ -73,6 +73,7 @@ function UnconfiguredTrakt() {
   return (
     <SettingsSection title="Trakt">
       <SettingsRow
+        setting="viewer-trakt-connection"
         title={t("Connection")}
         description={tx("Set up Trakt in {link} before connecting an account.", {
           link: (
@@ -283,11 +284,9 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
 
   return (
     <>
-      <SettingsSection
-        title="Trakt"
-        description={t("Syncs this viewer's watch history, ratings and watchlist with Trakt.")}
-      >
+      <SettingsSection title="Trakt">
         <SettingsRow
+          setting="viewer-trakt-connection"
           title={t("Connection")}
           description={
             st.connected
@@ -311,6 +310,7 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
         {st.connected && progress && (
           <>
             <SettingsRow
+              setting="viewer-trakt-sync"
               title={t("Sync")}
               description={t("Choose where this viewer's watched status and resume points sync.")}
               control={
@@ -328,6 +328,7 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
             />
             {progress.direction !== "send" && (
               <SettingsRow
+                setting="viewer-trakt-import"
                 title={t("Trakt import")}
                 description={
                   <div className="space-y-1">
@@ -386,12 +387,7 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
         )}
       </SettingsSection>
 
-      <Drawer
-        open={open}
-        onClose={() => setOpen(false)}
-        title={t("Connect Trakt")}
-        description={t("Link this viewer's Trakt account.")}
-      >
+      <Drawer open={open} onClose={() => setOpen(false)} title={t("Connect Trakt")}>
         <div className="space-y-5">
           {starting && !device ? (
             <div className="py-8 text-center">

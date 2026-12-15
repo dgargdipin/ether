@@ -25,9 +25,11 @@ func (s *Server) scheduledEpisodes(ctx context.Context, pr *Request, season fron
 	if err != nil {
 		return nil
 	}
+	ctx = s.withRatingBatch(ctx, pr.User, episodes)
+	vis := s.visibilityCtx(ctx)
 	out := make([]frontend.Title, 0, len(episodes))
 	for _, ep := range episodes {
-		if ep.Type == frontend.TypeEpisode && titleParent(&ep) == season && ep.Released.After(s.now()) && s.playableTitle(ctx, pr.User, &ep) {
+		if ep.Type == frontend.TypeEpisode && titleParent(&ep) == season && ep.Released.After(s.now()) && vis.Playable(ctx, pr.User, &ep) && s.plexMetaRatingAllowed(ctx, pr.User, &ep) {
 			out = append(out, ep)
 		}
 	}
@@ -73,8 +75,15 @@ func (s *Server) scheduledEpisode(ctx context.Context, pr *Request, key frontend
 func (s *Server) scheduledMetadata(ctx context.Context, pr *Request, t *frontend.Title) model.Metadata {
 	md := s.metadata(ctx, pr, t, renderOpts{})
 	md.Media = nil
-	md.Title += " (Unaired)"
-	md.Summary = "Scheduled air date: " + t.Released.Format("2006-01-02") + ". Not available to play yet. " + md.Summary
+	if !s.host.FutureRelease(ctx, *t, s.now()).IsZero() {
+		md.Title += " (" + frontend.UnreleasedLabel(pr.Language) + ")"
+	} else if t.IsReleased(s.now()) {
+		notice := frontend.UnconfirmedReleaseNotice(pr.Language)
+		if md.Summary != "" {
+			notice += "\n\n" + md.Summary
+		}
+		md.Summary = notice
+	}
 	// Base artwork uses the title-scoped handler, which repeats the schedule and
 	// viewer checks. Do not invoke overlays or a custom provider for placeholders.
 	md.Thumb = s.thumbURL(t)
@@ -83,11 +92,70 @@ func (s *Server) scheduledMetadata(ctx context.Context, pr *Request, t *frontend
 	return md
 }
 
-func appendScheduled(aired, future []frontend.Title) []frontend.Title {
-	if len(future) == 0 {
-		return aired
+func (s *Server) gatedSeasonEpisodes(ctx context.Context, pr *Request, parent *frontend.Title, items []frontend.Title) []frontend.Title {
+	catalog, ok := s.catalog().(frontend.GatedEpisodeCatalog)
+	if !ok || !s.cfg().Catalog.ShowUpcomingEpisodes || parent.Type != frontend.TypeSeason || parent.Season <= 0 ||
+		s.viewerGroupHidesSchedule(ctx, pr, parent) {
+		return nil
 	}
-	out := append(append([]frontend.Title(nil), aired...), future...)
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Episode < out[j].Episode })
+	var aired []frontend.Title
+	now := s.now()
+	for _, ep := range items {
+		if ep.Type == frontend.TypeEpisode && ep.Key.Kind() == frontend.KindEpisode && titleParent(&ep) == parent.Key && ep.IsReleased(now) {
+			aired = append(aired, ep)
+		}
+	}
+	waiting := catalog.GatedEpisodes(frontend.WithCatalogViewer(ctx, pr.User), aired)
+	if len(waiting) == 0 {
+		return nil
+	}
+	ctx = s.withRatingBatch(ctx, pr.User, waiting)
+	vis := s.visibilityCtx(ctx)
+	vis.FilterAvailable = nil
+	out := make([]frontend.Title, 0, len(waiting))
+	for _, ep := range vis.Available(ctx, pr.User, waiting) {
+		if vis.Playable(ctx, pr.User, &ep) && s.plexMetaRatingAllowed(ctx, pr.User, &ep) {
+			out = append(out, ep)
+		}
+	}
 	return out
+}
+
+func (s *Server) gatedEpisode(ctx context.Context, pr *Request, title *frontend.Title) *frontend.Title {
+	if title == nil || title.Type != frontend.TypeEpisode || title.Season <= 0 || !title.IsReleased(s.now()) ||
+		!s.cfg().Catalog.ShowUpcomingEpisodes {
+		return nil
+	}
+	ctx = withStoredPolicy(ctx)
+	parent, err := s.artworkTitle(ctx, titleParent(title))
+	if err != nil || parent == nil || titleShow(parent) != titleShow(title) || !s.visibleTitle(ctx, pr.User, parent) {
+		return nil
+	}
+	if waiting := s.gatedSeasonEpisodes(ctx, pr, parent, []frontend.Title{*title}); len(waiting) == 1 {
+		return &waiting[0]
+	}
+	return nil
+}
+
+func appendEpisodePlaceholders(playable, waiting, future []frontend.Title) ([]frontend.Title, map[frontend.RatingKey]bool) {
+	if len(waiting) == 0 && len(future) == 0 {
+		return playable, nil
+	}
+	seen := make(map[frontend.RatingKey]bool, len(playable)+len(waiting)+len(future))
+	for _, ep := range playable {
+		seen[ep.Key] = true
+	}
+	out := append([]frontend.Title(nil), playable...)
+	placeholders := make(map[frontend.RatingKey]bool, len(waiting)+len(future))
+	for _, episodes := range [][]frontend.Title{waiting, future} {
+		for _, ep := range episodes {
+			if !seen[ep.Key] {
+				seen[ep.Key] = true
+				placeholders[ep.Key] = true
+				out = append(out, ep)
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Episode < out[j].Episode })
+	return out, placeholders
 }

@@ -22,6 +22,8 @@ import (
 const payloadNamespace = "playback-source"
 const payloadWitnessSlots = 128
 const payloadRecoveryBatch = 40
+const payloadPerScope = 256
+const payloadPerShard = 4096
 
 // Unknown Close/commit responsibility must survive dropping the Manager itself.
 // Only confirmed retirement releases these process roots; OS death releases locks.
@@ -39,11 +41,12 @@ var errPayloadWitnessCapacity = errors.New("playback: all 128 payload ownership 
 var errPayloadFilesystem = errors.New("playback: payload ownership requires the filesystem checked at startup")
 
 type payloadAnchor struct {
-	owner      payloadOwner
-	refs       int
-	sourceRefs int // source-open refs; a resume share does not count
-	purpose    string
-	retiring   bool
+	owner       payloadOwner
+	refs        int
+	sourceRefs  int // source-open refs; a resume share does not count
+	purpose     string
+	retiring    bool
+	reservation *payloadReservation
 	// afterGone runs once the durable row is deleted. The last source ref
 	// registers here when a resume holder still shares the row. goneIDs are
 	// the releasedAfter keys for those callbacks so shutdown still sees them.
@@ -57,6 +60,10 @@ type payloadPark struct {
 }
 
 type payloadStore struct {
+	asyncReservations        bool
+	reservations             map[*payloadAnchor]*payloadReservation // protected by mu
+	reservationRunning       bool
+	anchorScopes             map[payloadScope]int // protected by gate
 	recoveryRunning          bool
 	recoveryCancel           context.CancelFunc
 	gate                     chan struct{}
@@ -150,6 +157,14 @@ func openPayloadStore(ctx context.Context, db *sql.DB, dir string) (*payloadStor
 	}
 	degraded := payloadTrust(info.Class, func() error { return datafs.Probe(dir) })
 	p := &payloadStore{gate: make(chan struct{}, 1), anchors: make(map[string]*payloadAnchor), parks: map[string]*payloadPark{}, releaseStop: make(chan struct{}), db: db, dir: dir, incarnation: randomID(32), fsKind: info.Kind, degraded: degraded}
+	if degraded == "" {
+		// Keep the durable protocol when readers cannot proceed alongside a
+		// writer, or this filesystem cannot prove lock ownership.
+		p.asyncReservations, err = store.SQLiteWAL(ctx, db)
+		if err != nil {
+			return nil, err
+		}
+	}
 	locks := filepath.Join(dir, ".owners")
 	if err := os.MkdirAll(locks, 0700); err != nil {
 		return nil, err
@@ -261,7 +276,7 @@ func (p *payloadStore) close() {
 		if park.timer != nil {
 			park.timer.Stop()
 		}
-		_ = p.release(context.Background(), park.owner)
+		p.releaseOrQueue(park.owner)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -297,17 +312,44 @@ func payloadLock(ctx context.Context, db *sql.DB, tx *sql.Tx, domain, hash strin
 	return store.LockKey(ctx, store.DialectOf(db), tx, "playback:payload:"+domain+":"+hash)
 }
 
-// reserve commits protection before any file creation/backend Open. A failed
-// commit is uncertain: its witness stays held until process death/reconciliation.
+// reserve claims a local reference before opening a source. A resume writer
+// waits for the durable claim before creating or replacing a payload file.
 func (p *payloadStore) reserve(ctx context.Context, user int64, surface, device, lifetime, hash, purpose string) (payloadOwner, error) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	if user <= 0 || !validPayloadID(hash) || lifetime == "" || purpose == "" {
+	if user <= 0 || !validPayloadID(hash) || lifetime == "" || purpose == "" || len(surface) > 128 || len(device) > 512 {
 		return payloadOwner{}, core.ErrNotAvailable
 	}
 	if surface == "" {
 		surface = "plex" // Historical persisted identity of an unscoped source lifetime.
 	}
+	if !p.asyncReservations {
+		if _, bounded := ctx.Deadline(); purpose != "source-open" || !bounded {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+		}
+	}
+	h := capability.Header{HeaderScope: capability.HeaderScope{Namespace: payloadNamespace, ViewerID: user, Surface: surface, DeviceID: device}, Digest: randomID(32), ExpiresMillis: time.Now().Add(time.Hour).UnixMilli()}
+	owner, err := p.reserveAnchor(ctx, payloadOwner{header: h, domain: p.domain, incarnation: p.incarnation, hash: hash}, lifetime, purpose)
+	if err != nil {
+		return payloadOwner{}, err
+	}
+	if pending := owner.state.anchor.reservation; pending != nil && purpose == "resume-write" {
+		select {
+		case <-pending.done:
+		case <-p.releaseStop:
+			err = core.ErrNotAvailable
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		if err != nil {
+			p.queueRelease(owner)
+			return payloadOwner{}, err
+		}
+	}
+	return owner, nil
+}
+
+func (p *payloadStore) reserveAnchor(ctx context.Context, owner payloadOwner, lifetime, purpose string) (payloadOwner, error) {
 	if err := p.enter(ctx); err != nil {
 		return payloadOwner{}, err
 	}
@@ -315,78 +357,109 @@ func (p *payloadStore) reserve(ctx context.Context, user int64, surface, device,
 	if err := p.begin(); err != nil {
 		return payloadOwner{}, err
 	}
-	if err := p.verifyProof(p.file, p.incarnation); err != nil {
-		p.finish()
-		return payloadOwner{}, err
-	}
-	if anchor := p.anchors[hash]; anchor != nil {
-		if anchor.retiring {
-			p.finish()
-			return payloadOwner{}, core.ErrNotAvailable
-		}
-		anchor.refs++
-		if purpose == "source-open" {
-			anchor.sourceRefs++
-		}
-		ref := anchor.owner
-		ref.state = &payloadOwnerState{id: randomID(32), anchor: anchor, purpose: purpose}
-		return ref, nil
-	}
-
-	release := true
+	keep := false
 	defer func() {
-		if release {
+		if !keep {
 			p.finish()
 		}
 	}()
-	h := capability.Header{HeaderScope: capability.HeaderScope{Namespace: payloadNamespace, ViewerID: user, Surface: surface, DeviceID: device}, Digest: randomID(32), ExpiresMillis: time.Now().Add(time.Hour).UnixMilli()}
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
+	if err := p.verifyProof(p.file, p.incarnation); err != nil {
 		return payloadOwner{}, err
 	}
-	defer tx.Rollback()
-	if err := capability.AdmitHeadersInTx(ctx, p.db, tx, []capability.Header{h}, capability.Limits{PerScope: 256, PerShard: 4096}); err != nil {
-		return payloadOwner{}, err
-	}
-	if err := payloadLock(ctx, p.db, tx, p.domain, hash); err != nil {
-		return payloadOwner{}, err
-	}
-	var deleting int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM playback_payload_deleting WHERE domain=? AND payload_hash=?`, p.domain, hash).Scan(&deleting); err != nil {
-		return payloadOwner{}, err
-	}
-	if deleting != 0 {
-		return payloadOwner{}, core.ErrNotAvailable
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO playback_payload_owners(namespace,digest,viewer_id,surface,device_id,domain,incarnation,source_lifetime,payload_hash,purpose) VALUES(?,?,?,?,?,?,?,?,?,?)`, payloadNamespace, h.Digest, user, surface, device, p.domain, p.incarnation, lifetime, hash, purpose); err != nil {
-		return payloadOwner{}, err
-	}
-	claimed, err := capability.ClaimHeaderInTx(ctx, p.db, tx, h, capability.RetirementOwnerClaim, time.Now().UnixMilli())
-	if err != nil {
-		return payloadOwner{}, err
-	}
-	if !claimed {
-		return payloadOwner{}, core.ErrNotAvailable
-	}
-	if err := tx.Commit(); err != nil {
-		release = false
-		return payloadOwner{}, fmt.Errorf("%w: %w", errPayloadCommitUnknown, err)
-	}
-	if p.afterOwnerCommit != nil {
-		if err := p.afterOwnerCommit(); err != nil {
-			release = false
-			return payloadOwner{}, fmt.Errorf("%w: %w", errPayloadCommitUnknown, err)
+	if anchor := p.anchors[owner.hash]; anchor != nil {
+		if !anchor.retiring {
+			anchor.refs++
+			if purpose == "source-open" {
+				anchor.sourceRefs++
+			}
+			ref := anchor.owner
+			ref.state = &payloadOwnerState{id: randomID(32), anchor: anchor, purpose: purpose}
+			keep = true
+			return ref, nil
+		}
+		if !p.asyncReservations {
+			return payloadOwner{}, core.ErrNotAvailable
 		}
 	}
-	release = false
-	owner := payloadOwner{header: h, domain: p.domain, incarnation: p.incarnation, hash: hash}
+
 	anchor := &payloadAnchor{owner: owner, refs: 1, purpose: purpose}
+	if p.asyncReservations {
+		if err := p.enqueueReservation(anchor, lifetime); err != nil {
+			return payloadOwner{}, err
+		}
+	} else if err := p.persistReservation(ctx, owner, lifetime, purpose); err != nil {
+		keep = errors.Is(err, errPayloadCommitUnknown)
+		return payloadOwner{}, err
+	}
 	if purpose == "source-open" {
 		anchor.sourceRefs = 1
 	}
 	owner.state = &payloadOwnerState{id: randomID(32), anchor: anchor, purpose: purpose}
-	p.anchors[hash] = anchor
+	p.anchors[owner.hash] = anchor
+	keep = true
 	return owner, nil
+}
+
+func (p *payloadStore) persistReservation(ctx context.Context, o payloadOwner, lifetime, purpose string) error {
+	h := o.header
+	h.ExpiresMillis = time.Now().Add(time.Hour).UnixMilli()
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if p.asyncReservations {
+		// A retry after an uncertain commit uses the same digest. The owner
+		// row proves its header and claim committed in the same transaction.
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM playback_payload_owners WHERE namespace=? AND digest=? AND domain=? AND incarnation=?`, payloadNamespace, h.Digest, o.domain, o.incarnation).Scan(&exists)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	if err := tagPayloadCapacity(capability.AdmitHeadersInTx(ctx, p.db, tx, []capability.Header{h}, capability.Limits{PerScope: payloadPerScope, PerShard: payloadPerShard})); err != nil {
+		return err
+	}
+	if err := payloadLock(ctx, p.db, tx, o.domain, o.hash); err != nil {
+		return err
+	}
+	if p.asyncReservations {
+		// The queued reservation still holds the shared file lock. It can
+		// cancel a deletion that has yet to acquire the exclusive lock.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM playback_payload_deleting WHERE domain=? AND payload_hash=?`, o.domain, o.hash); err != nil {
+			return err
+		}
+	} else {
+		var deleting int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM playback_payload_deleting WHERE domain=? AND payload_hash=?`, o.domain, o.hash).Scan(&deleting); err != nil {
+			return err
+		}
+		if deleting != 0 {
+			return core.ErrNotAvailable
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO playback_payload_owners(namespace,digest,viewer_id,surface,device_id,domain,incarnation,source_lifetime,payload_hash,purpose) VALUES(?,?,?,?,?,?,?,?,?,?)`, payloadNamespace, h.Digest, h.ViewerID, h.Surface, h.DeviceID, o.domain, o.incarnation, lifetime, o.hash, purpose); err != nil {
+		return err
+	}
+	claimed, err := capability.ClaimHeaderInTx(ctx, p.db, tx, h, capability.RetirementOwnerClaim, time.Now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		return core.ErrNotAvailable
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: %w", errPayloadCommitUnknown, err)
+	}
+	if p.afterOwnerCommit != nil {
+		if err := p.afterOwnerCommit(); err != nil {
+			return fmt.Errorf("%w: %w", errPayloadCommitUnknown, err)
+		}
+	}
+	return nil
 }
 
 // share adds an in-memory ref to a live anchor. The caller must release it.
@@ -422,13 +495,13 @@ func (p *payloadStore) releaseSourceLater(ctx context.Context, o payloadOwner, d
 
 func (p *payloadStore) releaseOwnedLater(ctx context.Context, o payloadOwner, delay time.Duration, forSource bool, onGone func()) error {
 	if delay <= 0 || o.state == nil {
-		return p.releaseOwned(ctx, o, forSource, onGone)
+		return p.releaseOwned(ctx, o, forSource, onGone, forSource)
 	}
 	hold, ok := p.share(ctx, o.hash)
 	if !ok {
-		return p.releaseOwned(ctx, o, forSource, onGone)
+		return p.releaseOwned(ctx, o, forSource, onGone, forSource)
 	}
-	if err := p.releaseOwned(ctx, o, forSource, onGone); err != nil {
+	if err := p.releaseOwned(ctx, o, forSource, onGone, forSource); err != nil {
 		p.releaseOrQueue(hold)
 		return err
 	}
@@ -518,10 +591,10 @@ func markPayloadDeletingTx(ctx context.Context, tx *sql.Tx, domain, hash, incarn
 }
 
 func (p *payloadStore) release(ctx context.Context, o payloadOwner) error {
-	return p.releaseOwned(ctx, o, false, nil)
+	return p.releaseOwned(ctx, o, false, nil, false)
 }
 
-func (p *payloadStore) releaseOwned(ctx context.Context, o payloadOwner, forSource bool, onGone func()) error {
+func (p *payloadStore) releaseOwned(ctx context.Context, o payloadOwner, forSource bool, onGone func(), deferWrite bool) error {
 	if o.state == nil {
 		return core.ErrNotAvailable
 	}
@@ -543,7 +616,7 @@ func (p *payloadStore) releaseOwned(ctx context.Context, o payloadOwner, forSour
 	}
 	defer p.leave()
 	anchor := o.state.anchor
-	if anchor == nil || p.anchors[o.hash] != anchor {
+	if anchor == nil || (!anchor.retiring && p.anchors[o.hash] != anchor) {
 		return core.ErrNotAvailable
 	}
 	if anchor.refs > 1 {
@@ -573,7 +646,49 @@ func (p *payloadStore) releaseOwned(ctx context.Context, o payloadOwner, forSour
 		return nil
 	}
 	anchor.retiring = true
+	if p.asyncReservations {
+		if job := anchor.reservation; !job.finished() && !job.writing {
+			p.completeReservation(anchor)
+		}
+		if deferWrite || !anchor.reservation.finished() {
+			return errPayloadQueued
+		}
+		// Retiring refs keep the witness alive. They no longer serialize with
+		// admission, and another open may install a fresh anchor for this hash.
+		p.leave()
+	}
+	err := p.retireOwner(ctx, o)
+	if p.asyncReservations {
+		_ = p.enter(context.Background())
+	}
+	if err != nil {
+		return err
+	}
+	if p.anchors[o.hash] == anchor {
+		delete(p.anchors, o.hash)
+	}
+	if p.asyncReservations {
+		scope := scopeOfPayload(o.header)
+		p.anchorScopes[scope]--
+		if p.anchorScopes[scope] == 0 {
+			delete(p.anchorScopes, scope)
+		}
+	}
+	anchor.refs = 0
+	o.state.released = true
+	notify = anchor.afterGone
+	p.mu.Lock()
+	for _, id := range anchor.goneIDs {
+		delete(p.releasedAfter, id)
+	}
+	p.mu.Unlock()
+	anchor.afterGone = nil
+	anchor.goneIDs = nil
+	p.finish()
+	return nil
+}
 
+func (p *payloadStore) retireOwner(ctx context.Context, o payloadOwner) error {
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -592,22 +707,8 @@ func (p *payloadStore) releaseOwned(ctx context.Context, o payloadOwner, forSour
 		}
 	}
 	if marker != "" {
-		if err := p.removeMarked(ctx, o.hash, o.incarnation, marker, p.file); err != nil {
-			return err
-		}
+		return p.removeMarked(ctx, o.hash, o.incarnation, marker, p.file)
 	}
-	delete(p.anchors, o.hash)
-	anchor.refs = 0
-	o.state.released = true
-	notify = anchor.afterGone
-	p.mu.Lock()
-	for _, id := range anchor.goneIDs {
-		delete(p.releasedAfter, id)
-	}
-	p.mu.Unlock()
-	anchor.afterGone = nil
-	anchor.goneIDs = nil
-	p.finish()
 	return nil
 }
 
@@ -737,7 +838,8 @@ func (p *payloadStore) removeMarked(ctx context.Context, hash, incarnation, mark
 	if err := p.verifyProof(witness, incarnation); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(p.dir, hash+".nzb")); err != nil && !errors.Is(err, os.ErrNotExist) {
+	removed, err := p.unlinkMarked(ctx, hash, incarnation, marker)
+	if err != nil || !removed {
 		return err
 	}
 	if p.afterRemove != nil {
@@ -745,7 +847,7 @@ func (p *payloadStore) removeMarked(ctx context.Context, hash, incarnation, mark
 			return err
 		}
 	}
-	_, err := p.db.ExecContext(ctx, `DELETE FROM playback_payload_deleting WHERE domain=? AND payload_hash=? AND digest=? AND incarnation=?`, p.domain, hash, marker, incarnation)
+	_, err = p.db.ExecContext(ctx, `DELETE FROM playback_payload_deleting WHERE domain=? AND payload_hash=? AND digest=? AND incarnation=?`, p.domain, hash, marker, incarnation)
 	return err
 }
 
@@ -753,10 +855,12 @@ func (p *payloadStore) gc(ctx context.Context, hash string) error {
 	if !validPayloadID(hash) {
 		return core.ErrNotAvailable
 	}
-	if err := p.enter(ctx); err != nil {
-		return err
+	if !p.asyncReservations {
+		if err := p.enter(ctx); err != nil {
+			return err
+		}
+		defer p.leave()
 	}
-	defer p.leave()
 	if err := p.begin(); err != nil {
 		return err
 	}
@@ -969,10 +1073,12 @@ func (p *payloadStore) reconcileSlots(ctx context.Context) error {
 // local gate serializes with ordinary GC and owner release; removeUnreferenced
 // rechecks references under the payload lock and verifies the live witness.
 func (p *payloadStore) retryLocalDeleting(ctx context.Context) error {
-	if err := p.enter(ctx); err != nil {
-		return err
+	if !p.asyncReservations {
+		if err := p.enter(ctx); err != nil {
+			return err
+		}
+		defer p.leave()
 	}
-	defer p.leave()
 	if err := p.begin(); err != nil {
 		return err
 	}
@@ -1013,4 +1119,17 @@ func (p *payloadStore) pendingError() error {
 		return fmt.Errorf("playback: %d payload ownership operations remain protected", p.active)
 	}
 	return nil
+}
+
+// tagPayloadCapacity names the payload quota that refused an admission, so a
+// log line no longer reads as a ticket refusal. Other errors, and nil, pass
+// through unchanged.
+func tagPayloadCapacity(err error) error {
+	var capacity *capability.CapacityError
+	if errors.As(err, &capacity) && capacity.Domain == "" {
+		tagged := *capacity
+		tagged.Domain = "payload-ownership"
+		return &tagged
+	}
+	return err
 }

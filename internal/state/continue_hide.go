@@ -18,6 +18,7 @@ func init() {
 	// told from a stale one.
 	store.Register("state_continue_hidden", 2, `ALTER TABLE state_continue_hidden ADD COLUMN hidden_at INTEGER NOT NULL DEFAULT 0;`)
 	store.RegisterViewerTable("state", "state_continue_hidden", "user_id", store.ViewerMergeMove, "item_key")
+	store.RegisterViewerRevision("state_continue_hidden", 3, "state_continue_hidden", "state_continue_hidden_revision", "")
 }
 func continueIdentity(ctx context.Context, db ancestryReader, key core.RatingKey) (core.RatingKey, error) {
 	if key.Kind() == core.KindEpisode || key.Kind() == core.KindSeason {
@@ -59,9 +60,6 @@ func (s *State) hideContinue(ctx context.Context, uid int64, key core.RatingKey,
 	now := s.now().UTC()
 	cur.ws.UpdatedAt = now
 	if err := saveTx(ctx, tx, uid, cur); err != nil {
-		return err
-	}
-	if err := clearListingTx(ctx, tx, uid); err != nil {
 		return err
 	}
 	identity, err := continueIdentity(ctx, tx, key)
@@ -124,11 +122,18 @@ func continueRemovals(ctx context.Context, tx *sql.Tx, uid int64, key core.Ratin
 }
 
 func (s *State) RestoreContinue(ctx context.Context, uid int64, key core.RatingKey) error {
-	identity, err := continueIdentity(ctx, s.db, key)
+	return restoreContinue(ctx, s.db, uid, key)
+}
+
+func restoreContinue(ctx context.Context, db interface {
+	ancestryReader
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, uid int64, key core.RatingKey) error {
+	identity, err := continueIdentity(ctx, db, key)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM state_continue_hidden WHERE user_id=? AND item_key=?`, uid, identity)
+	_, err = db.ExecContext(ctx, `DELETE FROM state_continue_hidden WHERE user_id=? AND item_key=?`, uid, identity)
 	return err
 }
 

@@ -116,8 +116,8 @@ func TestKindDirectPlayFailoverNonSpliceableSetsRequiresRemuxAnd409(t *testing.T
 	}
 }
 
-func TestKindFailoverSeamlessTSSpliceHLSInputSwapAndPinnedNoReplace(t *testing.T) {
-	t.Run("seamless splice on MPEG-TS kind direct play", func(t *testing.T) {
+func TestKindFailoverDirectRestartHLSInputSwapAndPinnedNoReplace(t *testing.T) {
+	t.Run("restart on MPEG-TS kind direct play", func(t *testing.T) {
 		const sizeA, sizeB = 188 * 1000, 188 * 2000
 		a := &fakeRelease{
 			ID:       "usenet-ts",
@@ -147,18 +147,14 @@ func TestKindFailoverSeamlessTSSpliceHLSInputSwapAndPinnedNoReplace(t *testing.T
 
 		srv := directPlayServer(t, h.m, ps.ID)
 		resp, body, err := get(t, srv.URL, nil)
-		if err != nil || resp.StatusCode != http.StatusOK || len(body) != sizeA {
-			t.Fatalf("TS splice = status %d err %v len %d, want complete 200 of %d bytes", resp.StatusCode, err, len(body), sizeA)
+		if err == nil || resp.StatusCode != http.StatusOK || int64(len(body)) != failAt {
+			t.Fatalf("TS transfer did not end at the read failure: status=%d err=%v len=%d", resp.StatusCode, err, len(body))
 		}
-		if !bytes.Equal(body[:failAt], expected("usenet-ts", 0, failAt)) {
+		if !bytes.Equal(body, expected("usenet-ts", 0, failAt)) {
 			t.Fatal("TS prefix mismatch")
 		}
-		newOff := alignPacket(failAt*sizeB/sizeA, tsPacket)
-		if !bytes.Equal(body[failAt:], expected("torbox-ts", newOff, sizeA-failAt)) {
-			t.Fatal("TS suffix not spliced from torbox-ts at aligned offset")
-		}
-		if h.m.RequiresRemux(ps.ID) {
-			t.Fatal("TS seamless splice unexpectedly flagged RequiresRemux")
+		if !h.m.RequiresRemux(ps.ID) {
+			t.Fatal("TS replacement did not require a fresh playback decision")
 		}
 	})
 

@@ -2,6 +2,8 @@ package availability
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -12,15 +14,18 @@ type consoleEvidenceCatalog interface {
 
 // All reads are keyed local rows. Only definitive provider answers enter cached;
 // addon-provided markers remain hints. Absence and stale evidence stay unknown.
-func (s *Service) publishConsoleEvidence(ctx context.Context, key core.RatingKey, r core.Release, source, policy string, cached int) {
+func (s *Service) publishConsoleEvidence(ctx context.Context, key core.RatingKey, r core.Release, source, policy string, cached int) error {
 	c, ok := s.d.Catalog.(consoleEvidenceCatalog)
 	if !ok {
-		return
+		return nil
 	}
 	var verified int64
 	var state, storedPolicy string
 	if err := s.db.QueryRowContext(ctx, `SELECT verified_at,state,policy FROM availability_releases WHERE id=? AND rating_key=? AND source_id=?`, r.ID, int64(key), source).Scan(&verified, &state, &storedPolicy); err != nil {
-		return
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
 	}
 	until := int64(0)
 	if state == "verified" && storedPolicy == policy && verified > 0 {
@@ -30,9 +35,7 @@ func (s *Service) publishConsoleEvidence(ctx context.Context, key core.RatingKey
 	if cached >= 0 {
 		cacheUntil = s.now().Unix() + 3600
 	}
-	if err := c.RecordConsoleReleaseEvidence(ctx, key, r, source, policy, until, cacheUntil, cached); err != nil {
-		s.log.Debug("catalogue evidence projection", "error", err)
-	}
+	return c.RecordConsoleReleaseEvidence(ctx, key, r, source, policy, until, cacheUntil, cached)
 }
 func (s *Service) invalidateConsoleEvidence(ctx context.Context, id string) {
 	c, ok := s.d.Catalog.(consoleEvidenceCatalog)

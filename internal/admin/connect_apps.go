@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/stremio"
+	"github.com/braedonsaunders/ether/internal/identity"
 	qrcode "github.com/skip2/go-qrcode"
 )
 
@@ -27,7 +28,9 @@ type connectAdapterMeta struct {
 	Logo string `json:"logo,omitempty"`
 	Auth string `json:"auth,omitempty"`
 	// ProtocolHint lets the chooser draw a known protocol's mark (Subsonic).
-	ProtocolHint string `json:"protocolHint,omitempty"`
+	ProtocolHint string                           `json:"protocolHint,omitempty"`
+	Pairing      bool                             `json:"pairing,omitempty"`
+	Pending      []identity.PendingAdapterPairing `json:"pending,omitempty"`
 }
 
 func isConnectablePluginAdapter(d frontend.Descriptor) bool {
@@ -65,6 +68,33 @@ func (h *Handler) portalConnectApps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.connectApps(w, r, viewer)
+}
+
+// A viewer can load a registered app's logo by ID. Only the owner console
+// accepts image addresses supplied by the browser.
+func (h *Handler) portalConnectAppLogo(w http.ResponseWriter, r *http.Request) {
+	viewer, err := h.portalViewer(r)
+	if err != nil || viewer == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in required")
+		return
+	}
+	if h.deps.Frontends != nil {
+		infos, err := h.deps.Frontends.List(r.Context())
+		if err == nil {
+			for _, info := range infos {
+				d := info.Descriptor
+				if info.Enabled && string(d.ID) == r.PathValue("surface") && isConnectablePluginAdapter(d) && isExternalAppLogo(d.Logo) {
+					h.serveRemoteImage(w, r, d.Logo)
+					return
+				}
+			}
+		}
+	}
+	writeError(w, http.StatusNotFound, "not_found", "app unavailable")
+}
+
+func isExternalAppLogo(raw string) bool {
+	return strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "http://")
 }
 
 func (h *Handler) ownerConnectApps(w http.ResponseWriter, r *http.Request) {
@@ -149,8 +179,14 @@ func (h *Handler) connectApps(w http.ResponseWriter, r *http.Request, viewer *co
 				// viewer's browser cannot load; the chooser's glyph stands in.
 				if strings.HasPrefix(logo, "/ether/api/plugins/") {
 					logo = ""
+				} else if isExternalAppLogo(logo) {
+					logo = "/ether/api/me/apps/" + url.PathEscape(id) + "/logo"
 				}
-				adapters[id] = connectAdapterMeta{Name: name, Logo: logo, Auth: auth, ProtocolHint: d.ProtocolHint}
+				meta := connectAdapterMeta{Name: name, Logo: logo, Auth: auth, ProtocolHint: d.ProtocolHint, Pairing: d.Pairing && h.deps.QuickConnect != nil}
+				if meta.Pairing {
+					meta.Pending, _ = h.deps.QuickConnect.PendingAdapterPairings(r.Context(), id)
+				}
+				adapters[id] = meta
 			}
 			resp["adapters"] = adapters
 		}
@@ -167,6 +203,63 @@ func (h *Handler) connectApps(w http.ResponseWriter, r *http.Request, viewer *co
 		return
 	}
 	pluginDesc, isPlugin := pluginAdapters[surface]
+	pairing := r.URL.Query().Get("pairing")
+	if pairing == "code" || pairing == "approve" || pairing == "deny" {
+		if !isPlugin || !pluginDesc.Pairing || h.deps.QuickConnect == nil || h.deps.IdentityLimiter == nil {
+			writeError(w, 404, "not_found", "app unavailable")
+			return
+		}
+		ip, _ := identity.ClientNet(r, h.proxyPrefixes()...)
+		if pairing != "code" {
+			var body struct {
+				Code string `json:"code"`
+			}
+			if decodeJSON(r, &body) != nil {
+				writeError(w, 400, "invalid", "invalid request")
+				return
+			}
+			app := "Ether viewer portal"
+			if r.PathValue("id") != "" {
+				app = "Ether console"
+			}
+			ok, err := h.deps.IdentityLimiter.Allow(identity.WithRateLimitApp(r.Context(), app), "quickconnect", ip)
+			if err != nil || !ok {
+				writeError(w, 429, "rate_limit", "try again later")
+				return
+			}
+			if pairing == "approve" {
+				err = h.deps.QuickConnect.ApproveSurface(r.Context(), surface, body.Code, viewer.ID)
+			} else {
+				err = h.deps.QuickConnect.DenyAdapterPairing(r.Context(), surface, body.Code)
+			}
+			if err != nil {
+				writeQuickConnectApproveError(w, err)
+				return
+			}
+			writeJSON(w, 200, map[string]bool{"ok": true})
+			return
+		}
+		ok, err := h.deps.IdentityLimiter.Allow(r.Context(), "adapter-pairing:"+strconv.FormatInt(viewer.ID, 10), ip)
+		if err != nil || !ok {
+			writeError(w, 429, "rate_limit", "try again later")
+			return
+		}
+		code, err := h.deps.QuickConnect.CreateAdapterCode(r.Context(), surface, viewer.ID, pluginDesc.Name, pluginDesc.PairingCodeLength)
+		if err != nil {
+			if errors.Is(err, frontend.ErrIdentityUnavailable) {
+				writeError(w, 503, "unavailable", "Sign-in is temporarily unavailable. Try again later.")
+				return
+			}
+			if errors.Is(err, core.ErrUnauthorized) {
+				writeError(w, 401, "unauthorized", "unauthorized")
+				return
+			}
+			writeError(w, 503, "unavailable", "code unavailable")
+			return
+		}
+		writeJSON(w, 200, code)
+		return
+	}
 	pathPrefix := "/" + surface
 	if isPlugin {
 		pathPrefix = pluginDesc.PathPrefix
@@ -198,6 +291,14 @@ func (h *Handler) connectApps(w http.ResponseWriter, r *http.Request, viewer *co
 		secret, err = h.deps.IdentityGrants.Issue(r.Context(), viewer.ID, nil, surface, device)
 	}
 	if err != nil {
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			writeError(w, 503, "unavailable", "Sign-in is temporarily unavailable. Try again later.")
+			return
+		}
+		if errors.Is(err, core.ErrUnauthorized) {
+			writeError(w, 401, "unauthorized", "unauthorized")
+			return
+		}
 		writeError(w, 404, "not_found", "viewer unavailable")
 		return
 	}

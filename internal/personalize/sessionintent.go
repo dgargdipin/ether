@@ -444,7 +444,7 @@ func genreVetoed(ts *Taste, t *core.Title) bool {
 		return false
 	}
 	for _, g := range normGenres(t.Genres) {
-		if ts.Genre[g] <= -0.6 {
+		if ts.genreWeight(g) <= -0.6 {
 			return true
 		}
 	}

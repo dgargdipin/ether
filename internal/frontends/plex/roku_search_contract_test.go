@@ -242,7 +242,9 @@ func TestRokuShortPrefixSearchFanoutAndContract(t *testing.T) {
 		raw, _ := json.Marshal(p)
 		body := strings.ToLower(p.Item.Title + " " + p.Item.Summary)
 		if _, err := tx.ExecContext(ctx,
-			`INSERT OR REPLACE INTO livetv_search_virtual(id, viewer_id, channel_id, start_ms, end_ms, data, body) VALUES(?, 0, ?, ?, ?, ?, ?)`,
+			`INSERT INTO livetv_search_virtual(id, viewer_id, channel_id, start_ms, end_ms, data, body) VALUES(?, 0, ?, ?, ?, ?, ?)
+			ON CONFLICT(id, viewer_id) DO UPDATE SET channel_id=excluded.channel_id, start_ms=excluded.start_ms,
+				end_ms=excluded.end_ms, data=excluded.data, body=excluded.body`,
 			p.ID, ch.ID, start.UnixMilli(), end.UnixMilli(), string(raw), body,
 		); err != nil {
 			tx.Rollback()

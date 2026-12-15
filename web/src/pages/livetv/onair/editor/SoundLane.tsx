@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Button, Input, Popover } from "@braedonsaunders/appkit-ui";
 import {
   Volume2,
@@ -12,6 +12,9 @@ import {
 import { ToolButton } from "./InsertBar";
 import { t } from "../../../../i18n";
 import { studio, type SceneSound } from "../studio-model";
+import { invalidSoundField, soundOffset } from "./studio-validation";
+const fields = ["at", "start", "end", "fadeIn", "fadeOut", "volume"] as const;
+type SoundField = (typeof fields)[number];
 export function SoundLane({
   sound,
   duration,
@@ -35,6 +38,8 @@ export function SoundLane({
     [name, setName] = useState("");
   const [peaks, setPeaks] = useState<number[]>([]),
     [length, setLength] = useState(duration);
+  const [invalid, setInvalid] = useState<{ field: SoundField; text?: string }>();
+  const errorId = useId();
   useEffect(() => {
     void studio
       .asset(sound.assetDigest)
@@ -48,8 +53,25 @@ export function SoundLane({
       })
       .catch(() => setPeaks([]));
   }, [sound.assetDigest]);
+  const edit = (field: SoundField, value: number, text?: string) => {
+    const candidate = { ...sound, [field]: value };
+    const issue = invalidSoundField(candidate, duration);
+    if (!issue) {
+      setInvalid(undefined);
+      onChange(candidate);
+    } else if (text !== undefined) {
+      if (Number.isFinite(value) && (issue === "at" || issue === "volume")) {
+        const valid =
+          issue === "at" ? soundOffset(value, duration) : Math.max(0, Math.min(1, value));
+        onChange({ ...candidate, [issue]: valid });
+        setInvalid({ field });
+      } else {
+        setInvalid({ field, text });
+      }
+    }
+  };
   const drag = (
-    e: React.PointerEvent,
+    e: React.PointerEvent<HTMLElement>,
     initial: number,
     field: "at" | "start" | "end" | "fadeIn" | "fadeOut",
   ) => {
@@ -61,23 +83,26 @@ export function SoundLane({
     const move = (event: PointerEvent) => {
       const value =
         initial + ((event.clientX - x) / width) * duration * (field === "fadeOut" ? -1 : 1);
-      onChange({
-        ...sound,
-        [field]: Math.max(
+      edit(
+        field,
+        Math.max(
           0,
           field === "start"
             ? Math.min(value, (sound.end ?? length) - 0.01)
             : field === "end"
               ? Math.min(length, Math.max(value, sound.start + 0.01))
               : field === "at"
-                ? Math.min(duration, value)
+                ? soundOffset(value, duration)
                 : Math.min(value, (sound.end ?? length) - sound.start),
         ),
-      });
+      );
     };
-    const end = () => node.removeEventListener("pointermove", move as EventListener);
+    const end = () => {
+      node.removeEventListener("pointermove", move);
+      node.removeEventListener("lostpointercapture", end);
+    };
     node.addEventListener("pointermove", move as EventListener);
-    node.addEventListener("pointerup", end, { once: true });
+    node.addEventListener("lostpointercapture", end, { once: true });
   };
   return (
     <section className="flex items-center gap-2 border-b border-border py-1 text-xs">
@@ -169,7 +194,7 @@ export function SoundLane({
       >
         <h4 className="mb-3 text-xs font-semibold">{name || t("Sound track")}</h4>
         <div className="grid grid-cols-2 gap-2">
-          {(["at", "start", "end", "fadeIn", "fadeOut", "volume"] as const).map((prop) => (
+          {fields.map((prop) => (
             <label key={prop} className="text-xs">
               {
                 {
@@ -184,18 +209,36 @@ export function SoundLane({
               <Input
                 className="h-8 text-xs"
                 type="number"
-                step={0.05}
+                step="any"
                 min={0}
-                max={prop === "volume" ? 2 : prop === "at" ? duration : length}
-                value={sound[prop] ?? length}
-                onChange={(e) => {
-                  const value = Number(e.target.value);
-                  onChange({ ...sound, [prop]: value });
-                }}
+                max={
+                  prop === "volume"
+                    ? 1
+                    : prop === "at"
+                      ? duration - (Number.EPSILON * duration) / 2
+                      : undefined
+                }
+                value={
+                  (invalid?.field === prop ? invalid.text : undefined) ?? sound[prop] ?? length
+                }
+                aria-invalid={invalid?.field === prop || undefined}
+                aria-describedby={invalid?.field === prop ? errorId : undefined}
+                onChange={(e) => edit(prop, e.target.valueAsNumber, e.target.value)}
               />
             </label>
           ))}
         </div>
+        {invalid && (
+          <p id={errorId} role="status" className="mt-2 text-xs text-danger">
+            {invalid.field === "volume"
+              ? t("Volume must be between 0 and 1.")
+              : invalid.field === "at"
+                ? t("Sound must start before the scene ends.")
+                : invalid.field === "end" || invalid.field === "start"
+                  ? t("Trim end must be after trim start. Both must be zero or more.")
+                  : t("Enter a number that is zero or more.")}
+          </p>
+        )}
         <Button
           size="sm"
           variant="ghost"

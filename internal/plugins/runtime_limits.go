@@ -254,7 +254,7 @@ func (m *Manager) handleRuntimeLimits(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		m.broadcast(r.Context())
+		m.broadcast(r.Context(), plugin)
 	}
 	cfg := m.runtimeConfig()
 	out := struct {

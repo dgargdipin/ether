@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 type blockingRow struct {
@@ -305,7 +307,7 @@ func cell(value string) string {
 	value = strings.ReplaceAll(value, "\n", " ")
 	value = strings.ReplaceAll(value, "|", "\\|")
 	if len(value) > 180 {
-		value = value[:177] + "..."
+		value = textclip.Bytes(value, 177) + "..."
 	}
 	return value
 }

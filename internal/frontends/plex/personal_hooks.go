@@ -33,7 +33,7 @@ func (s *Server) postPlayPicks(ctx context.Context, pr *Request, key frontend.Ra
 }
 
 func (s *Server) postPlaySelection(ctx context.Context, pr *Request, key frontend.RatingKey, unrestricted bool) frontend.PostPlaySelection {
-	opts := frontend.PostPlaySelectionOptions{Visibility: s.visibility(), Unrestricted: unrestricted, Picks: func(ctx context.Context, fetch int) []frontend.PostPlayPick {
+	opts := frontend.PostPlaySelectionOptions{Visibility: s.visibilityCtx(ctx), Unrestricted: unrestricted, Picks: func(ctx context.Context, fetch int) []frontend.PostPlayPick {
 		return s.postPlayPicks(ctx, pr, key, fetch)
 	}}
 	if s.recommender() != nil {

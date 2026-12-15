@@ -127,6 +127,7 @@ func TestLiveTVHistoryGroupingDurationAndSummary(t *testing.T) {
 		ID: "vod-1", UserID: 7, Username: "Sam", ClientID: client.ClientID, Client: client,
 		Key: core.MovieKey(99), TitleName: "Dune (2021)", StartedAt: movieStart, BytesServed: 50 << 20,
 		Decision: core.DecisionDirectPlay, Origin: "Usenet",
+		Experience: &core.PlayExperience{Requested: true, Pictured: true, PicturedAt: movieStart},
 	}
 	if err := svc.Record(ctx, movie, false, ""); err != nil {
 		t.Fatal(err)

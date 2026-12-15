@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reading"
 )
 
@@ -180,7 +181,7 @@ func (i *instance) embyItemDetailDTO(m map[string]any, d frontend.ItemDetail) {
 		}
 	}
 	if len(v.Media.Streams) > 0 {
-		m["MediaStreams"] = i.mediaStreams(v.Media.Streams)
+		m["MediaStreams"] = i.mediaStreams(publishedMediaStreams(v.Media))
 		m["HasSubtitles"] = mediaHasSubtitles(v.Media)
 	}
 }
@@ -292,6 +293,38 @@ var embyListEmptyFields = map[string]string{
 	"MediaSources":   "mediasources",
 }
 
+// Infuse describes a file from the item list before it asks for PlaybackInfo.
+// Supply the default item identity for uncached video without resolving a
+// release, starting a session, or exposing a source filesystem path.
+func (i *instance) embyInfuseListFile(r *http.Request, item map[string]any, title frontend.Title) {
+	if !jellyfinListFile(r) || !isInfuseRequest(r) || item["IsPlaceHolder"] == true ||
+		mbDeclaredNonVideo(title) || (title.Type != "movie" && title.Type != "episode") {
+		return
+	}
+	fields := fieldSet(r)
+	sources, _ := item["MediaSources"].([]any)
+	if fields["mediasources"] && len(sources) == 0 {
+		media := frontend.MediaInfo{Duration: title.Runtime, Estimated: true}
+		id := ids.RatingKeyGUID(title.Key)
+		source := i.mediaSourceDTO(id, media)
+		i.mediaSourceDialect(source)
+		i.embyMediaSourceDTO(source, id, media)
+		source["Name"] = title.Title
+		i.presentJellyfinFile(r, item, source, title)
+		item["MediaSources"] = []any{source}
+		return
+	}
+	if fields["path"] {
+		if len(sources) > 0 {
+			if source, ok := sources[0].(map[string]any); ok {
+				setMissing(item, "Path", source["Path"])
+			}
+		} else {
+			setMissing(item, "Path", staticSourcePath(r, title.Key, "", false))
+		}
+	}
+}
+
 // embyListFields trims an Emby list row to what the request's Fields asked
 // for. Detail responses keep the full DTO.
 func (i *instance) embyListFields(r *http.Request, item map[string]any) {
@@ -299,6 +332,11 @@ func (i *instance) embyListFields(r *http.Request, item map[string]any) {
 		return
 	}
 	fields := fieldSet(r)
+	if fields["etag"] {
+		if id, _ := item["Id"].(string); id != "" {
+			setMissing(item, "Etag", embyETag(id))
+		}
+	}
 	for key, field := range embyListGated {
 		if !fields[field] {
 			delete(item, key)

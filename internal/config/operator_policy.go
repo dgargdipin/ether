@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/jellyfinweb"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
@@ -128,6 +129,24 @@ func loadOperatorPolicy(dataDir string) (operatorpolicy.Policy, []settingLock, e
 
 func compileSettingLock(path string, raw json.RawMessage) (settingLock, error) {
 	lock := settingLock{path: path}
+	if path == "server.contact" {
+		var contact *OwnerContact
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if !json.Valid(raw) || decoder.Decode(&contact) != nil || contact == nil {
+			return lock, fmt.Errorf("expected an object with owner contact details")
+		}
+		if problems := ValidateOwner(*contact); len(problems) > 0 {
+			return lock, fmt.Errorf("%s: %s", problems[0].Field, problems[0].Message)
+		}
+		lock.value = NormalizeOwner(*contact)
+		lock.get = func(c Config) any { return c.Server.Contact }
+		lock.set = func(c *Config, value any) { c.Server.Contact = value.(OwnerContact) }
+		return lock, nil
+	}
+	if strings.HasPrefix(path, "server.contact.") {
+		return lock, fmt.Errorf("lock server.contact as a whole")
+	}
 	if host, ok := strings.CutPrefix(path, OutboundRuleLockPrefix); ok {
 		var proxy string
 		rule := OutboundRule{Host: host}
@@ -169,6 +188,40 @@ func compileSettingLock(path string, raw json.RawMessage) (settingLock, error) {
 		}
 		return lock, nil
 	}
+	if field, ok := strings.CutPrefix(path, "frontends.jellyfin.settings."); ok && (field == "webTheme" || field == "customCss") {
+		var value *string
+		if json.Unmarshal(raw, &value) != nil || value == nil {
+			return lock, fmt.Errorf("expected a string")
+		}
+		if field == "webTheme" && !jellyfinweb.ValidTheme(*value) {
+			return lock, fmt.Errorf("unknown Jellyfin Web theme")
+		}
+		if field == "customCss" && len(*value) > jellyfinweb.MaxCustomCSS {
+			return lock, fmt.Errorf("custom CSS exceeds 64 KiB")
+		}
+		lock.value = *value
+		lock.get = func(c Config) any { return c.Frontends["jellyfin"].Settings[field] }
+		lock.set = func(c *Config, value any) {
+			if c.Frontends == nil {
+				c.Frontends = map[string]Frontend{"plex": {Enabled: true}}
+			}
+			jellyfin := c.Frontends["jellyfin"]
+			if value == nil {
+				delete(jellyfin.Settings, field)
+				if len(jellyfin.Settings) == 0 {
+					jellyfin.Settings = nil // lets prepareUpdate drop a row only the lock created
+				}
+			} else {
+				if jellyfin.Settings == nil {
+					jellyfin.Settings = make(map[string]any)
+				}
+				jellyfin.Settings[field] = value
+			}
+			c.Frontends["jellyfin"] = jellyfin
+		}
+		return lock, nil
+	}
+
 	// These fields record internal state or are computed from other settings.
 	switch path {
 	case "catalog.releaseMode", "catalog.homeReleaseOffsetDays", "server.machineIdentifier",
@@ -232,9 +285,17 @@ func compileSettingLock(path string, raw json.RawMessage) (settingLock, error) {
 		if !slices.Contains([]string{"off", "prefer", "strong", "only"}, lock.value.(string)) {
 			return lock, fmt.Errorf("expected off, prefer, strong or only")
 		}
+	case "server.mediaDelivery":
+		if !slices.Contains([]string{DeliveryRelay, DeliveryAuto, DeliveryRedirect}, lock.value.(string)) {
+			return lock, fmt.Errorf("expected relay, auto or redirect")
+		}
 	case "transcode.videoTranscoding":
 		if !slices.Contains([]string{"on", "off"}, lock.value.(string)) {
 			return lock, fmt.Errorf("expected on or off")
+		}
+	case "debrid.realDebridSkipAddNames":
+		if problem := (Debrid{RealDebridSkipAddNames: lock.value.([]string)}).RealDebridSkipAddNamesProblem(); problem != "" {
+			return lock, fmt.Errorf("%s", problem)
 		}
 	}
 	// Existing environment overrides resolve at their consumers. Reject
@@ -249,7 +310,8 @@ func compileSettingLock(path string, raw json.RawMessage) (settingLock, error) {
 	if env != "" && strings.TrimSpace(os.Getenv(env)) != "" {
 		return lock, fmt.Errorf("conflicts with %s", env)
 	}
-	if parts[0] == "cache" && parts[1] != "storage" && parts[1] != "dir" {
+	// Fields SetCachePolicy keeps on this node stay out of the shared policy.
+	if parts[0] == "cache" && parts[1] != "storage" && parts[1] != "dir" && parts[1] != "memoryBytes" {
 		lock.sharedCacheField = indices[1:]
 	}
 	lock.get = func(c Config) any {
@@ -317,6 +379,11 @@ func (s *Store) prepareUpdate(raw Config, edit func(*Config) error) (Config, err
 	if err := edit(&next); err != nil {
 		return Config{}, err
 	}
+	// Revision is store-managed metadata. Compare operator locks against the
+	// connection settings, then advance the revision for an explicit save or
+	// a settings change through another config entry point.
+	advanceProwlarr := !next.Prowlarr.Equal(base.Prowlarr)
+	next.Prowlarr.Revision = base.Prowlarr.Revision
 	if _, set := EnvReleaseHealthHubURL(); set && next.Usenet.ReleaseHealth.HubURL != base.Usenet.ReleaseHealth.HubURL {
 		return Config{}, &OperatorLockError{Path: "usenet.releaseHealth.hubUrl"}
 	}
@@ -381,6 +448,10 @@ func (s *Store) prepareUpdate(raw Config, edit func(*Config) error) (Config, err
 	}
 	if raw.Frontends == nil && reflect.DeepEqual(next.Frontends, map[string]Frontend{"plex": {Enabled: true}}) {
 		next.Frontends = nil
+	}
+	next.Prowlarr.Revision = raw.Prowlarr.Revision
+	if advanceProwlarr {
+		next.Prowlarr.Revision++
 	}
 	DropFrontendServerNames(&next)
 	syncDerived(&next)

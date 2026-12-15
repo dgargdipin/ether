@@ -7,7 +7,7 @@
 /ether-patched
 /internal/admin/dist/*
 !/internal/admin/dist/.gitkeep
-node_modules/
+node_modules
 .pnpm-store/
 *.db
 *.db-*

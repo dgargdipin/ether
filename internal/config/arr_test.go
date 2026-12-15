@@ -49,7 +49,7 @@ func TestArrIntegrationProvisioning(t *testing.T) {
 	}
 	if file, env := cfg.ArrIntegrations[0], cfg.ArrIntegrations[1]; file.Mode != "full" ||
 		file.ArrPath != "/shows" || file.EtherPath != etherPath ||
-		file.ArrMountPath != "/debrid" || file.EtherMountPath != etherMountPath || env.Mode != "readonly" ||
+		!slices.Equal(file.MountPairs, []ArrMountPair{{ArrPath: "/debrid", EtherPath: etherMountPath}}) || env.Mode != "readonly" ||
 		!file.HandlesDownloads() || file.DownloadClient.RemotePath != "/downloads" || env.HandleDownloads == nil || *env.HandleDownloads ||
 		!slices.Equal(cfg.SourceFileLocks().ArrEnvironment, []string{"env"}) {
 		t.Fatalf("mount mapping or default mode was not normalized: %s, %s", file.Mode, env.Mode)

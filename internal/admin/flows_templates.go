@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/flows"
 	"github.com/braedonsaunders/ether/internal/notify"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // legacyNotifyToCanonical maps legacy internal/notify event kinds to their
@@ -1526,7 +1527,7 @@ func buildFlowFromNotification(
 			name = fmt.Sprintf("%s notifications", ch.Name)
 		}
 		if len(name) > 120 {
-			name = name[:120]
+			name = textclip.Bytes(name, 120)
 		}
 	}
 	desc := strings.TrimSpace(req.Description)

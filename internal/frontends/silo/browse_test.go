@@ -376,11 +376,17 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 		if v.ID != 5 {
 			t.Fatal("viewer")
 		}
+		if k != key {
+			return frontend.ErrNotFound
+		}
 		played = k
 		return nil
 	}, SetNotInterestedFunc: func(_ context.Context, v *frontend.Viewer, k frontend.RatingKey, on bool) error {
-		if v.ID != 5 || k != key {
-			t.Fatal("wrong exclusion owner or item")
+		if v.ID != 5 {
+			t.Fatal("wrong exclusion owner")
+		}
+		if k != key {
+			return frontend.ErrNotFound
 		}
 		excluded = on
 		return nil
@@ -490,7 +496,7 @@ func TestDetailWithEstimatedVersionSpec(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"audio_tracks"`) || !strings.Contains(w.Body.String(), `"language":"en"`) {
 		t.Fatalf("missing real audio tracks: %s", w.Body.String())
 	}
-	for _, fact := range []string{`"video_tracks"`, `"frame_rate":"24.000"`, `"interlaced":false`, `"pixel_format":"yuv420p"`, `"site_key":"clip"`, `"file_name":"real.mp4"`, `"total_duration":60`, `"overlay_summary"`, `"resolution":"1080p"`, `"hdr":"Dolby Vision"`, `"kind":"trailer"`} {
+	for _, fact := range []string{`"video_tracks"`, `"frame_rate":"24.000"`, `"interlaced":false`, `"pixel_format":"yuv420p"`, `"site_key":"clip"`, `"file_name":"Film - 1080p H.264 DV.mp4"`, `"total_duration":60`, `"overlay_summary"`, `"resolution":"1080p"`, `"hdr":"Dolby Vision"`, `"kind":"trailer"`} {
 		if !strings.Contains(w.Body.String(), fact) {
 			t.Errorf("missing known detail %s: %s", fact, w.Body.String())
 		}

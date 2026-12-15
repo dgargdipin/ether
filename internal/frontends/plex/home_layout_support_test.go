@@ -23,13 +23,13 @@ func (s *Server) finalizeHomeRows(ctx context.Context, pr *Request, hc core.HubC
 
 // saveCuratedPage saves a Curated Recommendations page holding rows, each
 // shown in list order.
-func saveCuratedPage(t testing.TB, e *personalize.Engine, key core.PageKey, length int, rows ...core.Row) {
+func saveCuratedPage(t testing.TB, e *personalize.Engine, key core.PageKey, rows ...core.Row) {
 	t.Helper()
 	cur, _ := e.Page(context.Background(), key)
 	for i := range rows {
 		rows[i].Placement.Mode, rows[i].Placement.Position = core.PlacementPinned, i+1
 	}
-	page := core.RowPage{Key: key, Length: core.PageLength{Rows: length}, Rows: rows, Revision: cur.Revision}
+	page := core.RowPage{Key: key, Rows: rows, Revision: cur.Revision}
 	if _, err := e.SavePage(context.Background(), page); err != nil {
 		t.Fatal(err)
 	}
@@ -41,21 +41,29 @@ type presentLayout struct {
 	*fakeRecommender
 	order   []string
 	present map[string]core.RowPresentation
+	stamp   string
 }
 
 func (p presentLayout) FinalizeNeutralHome(_ context.Context, _ *core.User, _ core.HomeSituation, _ string, rows []core.NeutralHomeRow) ([]core.NeutralHomeRow, error) {
-	byID := map[string]core.NeutralHomeRow{}
+	byID := map[string][]core.NeutralHomeRow{}
 	for _, r := range rows {
-		byID[r.ID] = r
+		id := r.ProducerID
+		if id == "" {
+			id = r.ID
+		}
+		byID[id] = append(byID[id], r)
 	}
 	var out []core.NeutralHomeRow
 	for _, id := range p.order {
-		if r, ok := byID[id]; ok {
+		for _, r := range byID[id] {
 			r.Present = p.present[id]
 			out = append(out, r)
-		} else if pr := p.present[id]; pr.Surface != nil {
+		}
+		if pr := p.present[id]; pr.Surface != nil && len(byID[id]) == 0 {
 			out = append(out, core.NeutralHomeRow{ID: id, Present: pr})
 		}
 	}
 	return out, nil
 }
+
+func (p presentLayout) ViewerHomeLayoutStamp() string { return p.stamp }

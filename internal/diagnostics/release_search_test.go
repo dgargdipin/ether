@@ -57,3 +57,10 @@ func TestReleaseSearchHidesIndexers(t *testing.T) {
 		}
 	}
 }
+
+func TestReplaceFoldWithVariableWidth(t *testing.T) {
+	got := replaceFold("Ⱥ abc K ABC", "abc", "X")
+	if got != "Ⱥ X K X" {
+		t.Fatalf("replaceFold = %q", got)
+	}
+}

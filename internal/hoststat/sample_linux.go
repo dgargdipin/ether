@@ -27,33 +27,11 @@ func (r *Resources) hostSample() (Sample, bool) {
 		return Sample{}, false
 	}
 	dt := float64(hostTotal - prev.total)
-	hostCPU := clampPct((1 - float64(hostIdle-prev.idle)/dt) * 100)
+	// Linux iowait can decrease, so guard the unsigned idle delta.
+	hostCPU := clampPct((1 - float64(max(hostIdle, prev.idle)-prev.idle)/dt) * 100)
 	// USER_HZ is 100 on Linux; process ticks over the same host total.
-	procCPU := clampPct(float64(proc-prev.proc) / dt * 100)
+	procCPU := clampPct(float64(max(proc, prev.proc)-prev.proc) / dt * 100)
 	return Sample{HostCPU: hostCPU, ProcessCPU: procCPU, HostMem: hostMem, ProcessMem: procMem}, true
-}
-
-func readHostCPU(path string) (total, idle uint64, ok bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0, 0, false
-	}
-	line, _, _ := strings.Cut(string(data), "\n")
-	fields := strings.Fields(line)
-	if len(fields) < 5 || fields[0] != "cpu" {
-		return 0, 0, false
-	}
-	for i, f := range fields[1:] {
-		n, err := strconv.ParseUint(f, 10, 64)
-		if err != nil {
-			return 0, 0, false
-		}
-		total += n
-		if i == 3 || i == 4 { // idle, iowait
-			idle += n
-		}
-	}
-	return total, idle, true
 }
 
 func readProcCPU(path string) (uint64, bool) {

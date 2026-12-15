@@ -1,4 +1,4 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeAll, expect, it } from "vitest";
 import { renderApp } from "./harness";
 
@@ -8,28 +8,38 @@ beforeAll(async () => {
 
 const WAIT = { timeout: 4000 };
 
-it("shows ETHER_PUBLIC_URL in place of the away-from-home address settings", async () => {
-  renderApp("/apps/overview", { envPublicUrl: "https://alice.example.com:443" });
+it("keeps saved custom addresses editable under ETHER_PUBLIC_URL", async () => {
+  const { fake } = renderApp(
+    "/apps/overview",
+    { envPublicUrl: "https://alice.example.com:443" },
+    (f) => {
+      f.state.config.plex.customUrls = ["http://192.168.7.129:3400/"];
+    },
+  );
   fireEvent.click(
     await screen.findByRole("button", { name: "More options: Away from home" }, WAIT),
   );
   expect(
     await screen.findByText(
-      "Set by the ETHER_PUBLIC_URL environment variable: https://alice.example.com:443. Ether publishes only this address. Unset the variable to change these settings here.",
+      "ETHER_PUBLIC_URL is set, so Ether publishes only https://alice.example.com:443.",
       {},
       WAIT,
     ),
   ).toBeVisible();
   expect(screen.queryByLabelText("Public host name")).toBeNull();
   expect(screen.queryByLabelText("Public port")).toBeNull();
-  expect(screen.queryByLabelText("Custom server URLs")).toBeNull();
+  const input = screen.getByLabelText("Custom server URLs");
+  expect(input).toHaveValue("http://192.168.7.129:3400/");
+  fireEvent.change(input, { target: { value: "http://192.168.7.129:3400/plex" } });
+  fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+  await waitFor(() =>
+    expect(fake.state.config.plex.customUrls).toEqual(["http://192.168.7.129:3400/plex"]),
+  );
 });
 
 it("shows the public URL lock on the Plex remote access tab", async () => {
   renderApp("/apps/plex/remote", { envPublicUrl: "https://alice.example.com:443" });
-  expect(
-    await screen.findByText(/Set by the ETHER_PUBLIC_URL environment variable/, {}, WAIT),
-  ).toBeVisible();
+  expect(await screen.findByText(/ETHER_PUBLIC_URL is set/, {}, WAIT)).toBeVisible();
   expect(screen.queryByLabelText("Allow remote access")).toBeNull();
 });
 

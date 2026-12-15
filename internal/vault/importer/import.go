@@ -35,13 +35,36 @@ func stem(name string) string {
 	}
 	return name
 }
-func history(ctx context.Context, path string) (map[string]historyRow, error) {
+
+type historyIndex struct {
+	files   map[string]historyRow
+	aliases map[string]historyAlias
+}
+
+type historyAlias struct {
+	file      string
+	row       historyRow
+	ambiguous bool
+}
+
+func (h historyIndex) lookup(name string) historyRow {
+	key := strings.ToLower(stem(name))
+	if row, ok := h.files[key]; ok {
+		return row
+	}
+	if alias := h.aliases[key]; !alias.ambiguous {
+		return alias.row
+	}
+	return historyRow{}
+}
+
+func history(ctx context.Context, path string) (historyIndex, error) {
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return historyIndex{}, nil
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, err
+		return historyIndex{}, err
 	}
 	p := filepath.ToSlash(abs)
 	if !strings.HasPrefix(p, "/") {
@@ -51,26 +74,36 @@ func history(ctx context.Context, path string) (map[string]historyRow, error) {
 	u := url.URL{Scheme: "file", Path: p, RawQuery: "mode=ro"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
-		return nil, err
+		return historyIndex{}, err
 	}
 	defer db.Close()
 	rows, err := db.QueryContext(ctx, "SELECT nzb_name,name,status FROM history ORDER BY completed")
 	if err != nil {
-		return nil, err
+		return historyIndex{}, err
 	}
 	defer rows.Close()
-	m := map[string]historyRow{}
+	index := historyIndex{files: map[string]historyRow{}, aliases: map[string]historyAlias{}}
 	for rows.Next() {
 		var file, name string
 		var status sql.NullString
 		if err := rows.Scan(&file, &name, &status); err != nil {
-			return nil, err
+			return historyIndex{}, err
 		}
 		row := historyRow{name, strings.EqualFold(status.String, "completed")}
-		m[strings.ToLower(stem(file))] = row
-		m[strings.ToLower(stem(name))] = row
+		fileKey := strings.ToLower(stem(file))
+		if fileKey != "" {
+			index.files[fileKey] = row
+		}
+		if aliasKey := strings.ToLower(stem(name)); aliasKey != "" {
+			previous, exists := index.aliases[aliasKey]
+			index.aliases[aliasKey] = historyAlias{
+				file:      fileKey,
+				row:       row,
+				ambiguous: previous.ambiguous || (exists && (fileKey == "" || previous.file != fileKey)),
+			}
+		}
 	}
-	return m, rows.Err()
+	return index, rows.Err()
 }
 func supported(name string) bool {
 	n := strings.TrimSuffix(strings.ToLower(name), ".queued")
@@ -147,7 +180,7 @@ func Run(ctx context.Context, s vault.Store, path string, check func() error, pr
 	}
 	roots := []string{path}
 	kind := "folder"
-	var meta map[string]historyRow
+	var meta historyIndex
 	backup := filepath.Join(path, "admin", "backup")
 	if filepath.Base(path) == "admin" {
 		backup = filepath.Join(path, "backup")
@@ -186,7 +219,7 @@ func Run(ctx context.Context, s vault.Store, path string, check func() error, pr
 			if !d.Type().IsRegular() || !supported(d.Name()) {
 				return nil
 			}
-			row := meta[strings.ToLower(stem(p))]
+			row := meta.lookup(p)
 			f, err := os.Open(p)
 			if err == nil {
 				err = put(ctx, s, kind, p, row, f, guard)

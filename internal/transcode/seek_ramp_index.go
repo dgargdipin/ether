@@ -12,12 +12,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// sampleCopyIndex samples packet headers, never decoded pictures, before the
+// sampleCopyIndexFor samples packet headers, never decoded pictures, before the
 // first playlist is emitted. A single sample serves peak estimates and seeks.
 // Only a sample proven to cover the known title is a full-file index.
 // A partial sample must not be used as a full-title peak bound.
-func (m *Manager) sampleCopyIndex(ctx context.Context, req core.HLSRequest, at time.Duration, life *encoderLifetime) copyPacketSample {
-	if m.ffprobe == "" || req.Info.Video() == nil {
+func (m *Manager) sampleCopyIndexFor(ctx context.Context, ffprobe string, req core.HLSRequest, at time.Duration, life *encoderLifetime) copyPacketSample {
+	if ffprobe == "" || req.Info.Video() == nil {
 		return copyPacketSample{}
 	}
 	headers, err := encoderScopeHeaders(req.InputLease, req.InputURL)
@@ -25,11 +25,8 @@ func (m *Manager) sampleCopyIndex(ctx context.Context, req core.HLSRequest, at t
 		return copyPacketSample{}
 	}
 	spec := runSpec{Input: req.InputURL, InputHeaders: req.InputHeaders, InputScopeHeaders: headers}
-	budget := m.opts.copySamplePackets
-	if budget <= 0 {
-		budget = copySamplePackets
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	budget := m.copySampleBudget()
+	ctx, cancel := context.WithTimeout(ctx, copySampleTimeout)
 	defer cancel()
 	args := []string{"-hide_banner", "-v", "error"}
 	args = append(args, inputSafetyArgs(spec.Input, false)...)
@@ -37,7 +34,7 @@ func (m *Manager) sampleCopyIndex(ctx context.Context, req core.HLSRequest, at t
 	args = appendInputHeaders(args, spec.commandHeaders())
 	args = append(args, "-select_streams", strconv.Itoa(req.Info.Video().Index), "-read_intervals", "+"+secs(at)+"%+#"+strconv.Itoa(budget), "-show_entries", "packet=pts_time,duration_time,size,pos,flags:format=start_time", "-of", "json=compact=1", "-i", spec.Input)
 	var out cappedProbeBuffer
-	if m.runEncoderPreflight(ctx, life, Command{Path: m.ffprobe, Args: args, Stdout: &out}) != nil || ctx.Err() != nil {
+	if m.runEncoderPreflight(ctx, life, Command{Path: ffprobe, Args: args, Stdout: &out}) != nil || ctx.Err() != nil {
 		return copyPacketSample{}
 	}
 	data := out.buf.Bytes()
@@ -138,6 +135,51 @@ func sampledCopyPeakKbps(points []core.KeyframePoint, slot time.Duration) int {
 // 24 fps video, so only short titles are indexed whole by it.
 const copySamplePackets = 1024
 
+// copySampleTimeout bounds the pre-publication copy sample. A sample that
+// does not finish inside it returns nothing.
+const copySampleTimeout = time.Second
+
+// copySampleUnreachableBytes is the container payload a copy sample cannot
+// read inside copySampleTimeout. In that second ffprobe must start, open the
+// loopback input, parse the container header and then read every byte its
+// packets span, interleaved audio included: 20 MB is 160 Mbit/s sustained
+// from a cold open, beyond what a remote (Usenet or debrid) source delivers
+// while its first articles or ranges are still arriving.
+const copySampleUnreachableBytes = 20 << 20
+
+func (m *Manager) copySampleBudget() int {
+	if m.opts.copySamplePackets > 0 {
+		return m.opts.copySamplePackets
+	}
+	return copySamplePackets
+}
+
+// copySampleCannotFinish reports a copy sample from at whose packet budget
+// spans more than copySampleUnreachableBytes of the container. It would
+// time out and return an empty sample, so skipping it publishes the same
+// result without the wait. Unknown or estimated rates keep sampling, and a
+// high frame rate (fewer seconds per packet budget) is preferred.
+func copySampleCannotFinish(info core.MediaInfo, at time.Duration, budget int) bool {
+	v := info.Video()
+	if v == nil || info.Estimated || info.BitrateKbps <= 0 || budget <= 0 {
+		return false
+	}
+	fps := v.FrameRate
+	for _, rate := range []*float64{v.AverageFrameRate, v.ReferenceFrameRate} {
+		if rate != nil && *rate > fps {
+			fps = *rate
+		}
+	}
+	if !(fps > 0) || math.IsInf(fps, 0) {
+		return false
+	}
+	span := float64(budget) / fps
+	if info.Duration > 0 {
+		span = min(span, (info.Duration - at).Seconds())
+	}
+	return span*float64(info.BitrateKbps)*1000/8 > copySampleUnreachableBytes
+}
+
 type copyPacketSample struct {
 	points     []core.KeyframePoint
 	peakPoints []core.KeyframePoint
@@ -209,4 +251,68 @@ func copySamplePeakPoints(data []byte, info core.MediaInfo) []core.KeyframePoint
 		points = append(points, core.KeyframePoint{Time: info.Duration, Offset: endOffset})
 	}
 	return points
+}
+
+// inputKeyframeWait bounds a join of the playback layer's container index
+// task for this exact input.
+const inputKeyframeWait = time.Second
+
+// copySourceIndexable reports a source whose container index (Matroska
+// Cues) the playback layer reads in the background.
+func copySourceIndexable(info core.MediaInfo) bool {
+	switch strings.ToLower(info.Container) {
+	case "mkv", "matroska", "matroska,webm":
+		return info.Video() != nil && len(info.Keyframes) == 0
+	}
+	return false
+}
+
+// landedInputKeyframes returns the input's container index when it already
+// landed, without waiting for one.
+func landedInputKeyframes(ctx context.Context, input core.IndexedEncoderInput, url string) []core.KeyframePoint {
+	now, cancel := context.WithCancel(ctx)
+	cancel()
+	return input.AwaitInputKeyframes(now, url)
+}
+
+type copyIndexRace struct {
+	points       []core.KeyframePoint // the container index, when it landed
+	beforeSample bool                 // it landed first and canceled the sample
+	wait         time.Duration        // how long the index join ran
+}
+
+// sampleCopyIndexOrAwait runs the bounded packet sample and the bounded
+// container index join together. An index that lands first cancels the
+// sample (a full-title index supersedes it); a sample that finishes first
+// ends the join, so the pair never waits longer than the sample alone.
+func (m *Manager) sampleCopyIndexOrAwait(ctx context.Context, ffprobe string, req core.HLSRequest, at time.Duration, life *encoderLifetime, input core.IndexedEncoderInput) (copyPacketSample, copyIndexRace) {
+	sampleCtx, cancelSample := context.WithCancel(ctx)
+	defer cancelSample()
+	indexCtx, cancelIndex := context.WithTimeout(ctx, inputKeyframeWait)
+	defer cancelIndex()
+	type joined struct {
+		points []core.KeyframePoint
+		wait   time.Duration
+	}
+	indexDone := make(chan joined, 1)
+	started := time.Now()
+	go func() {
+		points := input.AwaitInputKeyframes(indexCtx, req.InputURL)
+		indexDone <- joined{points, time.Since(started)}
+	}()
+	sampleDone := make(chan copyPacketSample, 1)
+	go func() { sampleDone <- m.sampleCopyIndexFor(sampleCtx, ffprobe, req, at, life) }()
+	select {
+	case index := <-indexDone:
+		if len(index.points) > 0 {
+			cancelSample()
+			<-sampleDone
+			return copyPacketSample{}, copyIndexRace{points: index.points, beforeSample: true, wait: index.wait}
+		}
+		return <-sampleDone, copyIndexRace{wait: index.wait}
+	case sample := <-sampleDone:
+		cancelIndex()
+		index := <-indexDone
+		return sample, copyIndexRace{points: index.points, wait: index.wait}
+	}
 }

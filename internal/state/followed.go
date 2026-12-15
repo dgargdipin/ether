@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // ShowActivity is a viewer's most recent watch activity on one show.
@@ -18,15 +19,21 @@ type ShowActivity struct {
 // FollowedShows lists, per viewer, the shows with an episode watched or in
 // progress since the given time, most recently viewed first.
 func (s *State) FollowedShows(ctx context.Context, since time.Time) ([]ShowActivity, error) {
-	const (
-		minEp = int64(core.KindEpisode) * 1_000_000_000_000_000
-		maxEp = int64(core.KindEpisode+1)*1_000_000_000_000_000 - 1
+	minPacked, maxPacked := core.EpisodeKey(1, 0, 0), core.EpisodeKey(100_000_000, 0, 0)
+	sinceNS := since.UnixNano()
+	rows, err := s.db.QueryContext(ctx, `WITH activity AS (
+		SELECT w.user_id, `+store.CatalogShowKeySQL("w.rating_key", "NULL")+` AS show_key, w.last_viewed_at
+		FROM state_watch w
+		WHERE w.rating_key>=? AND w.rating_key<? AND (w.view_count>0 OR w.view_offset_ns>0) AND w.last_viewed_at>=?
+		UNION ALL
+		SELECT w.user_id, a.show_key, w.last_viewed_at
+		FROM state_watch w JOIN catalog_allocated_child a ON a.key=w.rating_key
+		WHERE w.rating_key>? AND w.rating_key<? AND a.kind=? AND w.last_viewed_at>=?
+		AND (w.view_count>0 OR w.view_offset_ns>0)
 	)
-	// An episode key is 4e15 + show*1e7 + season*1e4 + episode.
-	rows, err := s.db.QueryContext(ctx, `SELECT user_id, (rating_key-4000000000000000)/10000000 AS show_id, MAX(last_viewed_at) AS last_at FROM state_watch
-		WHERE rating_key BETWEEN ? AND ? AND (view_count>0 OR view_offset_ns>0) AND last_viewed_at>=?
-		GROUP BY user_id, show_id ORDER BY last_at DESC`,
-		minEp, maxEp, since.UnixNano())
+	SELECT user_id, show_key, MAX(last_viewed_at) AS last_at FROM activity
+	GROUP BY user_id, show_key ORDER BY last_at DESC, user_id, show_key`,
+		minPacked, maxPacked, sinceNS, core.AllocatedEpisodeBase, core.AllocatedEpisodeBase+core.AllocatedKeyMaxSeq, core.KindEpisode, sinceNS)
 	if err != nil {
 		return nil, err
 	}
@@ -34,14 +41,10 @@ func (s *State) FollowedShows(ctx context.Context, since time.Time) ([]ShowActiv
 	var out []ShowActivity
 	for rows.Next() {
 		var a ShowActivity
-		var show, last int64
-		if err := rows.Scan(&a.UserID, &show, &last); err != nil {
+		var last int64
+		if err := rows.Scan(&a.UserID, &a.Show, &last); err != nil {
 			return nil, err
 		}
-		if show <= 0 {
-			continue
-		}
-		a.Show = core.ShowKey(show)
 		a.LastViewed = time.Unix(0, last).UTC()
 		out = append(out, a)
 	}
@@ -58,19 +61,25 @@ func (s *State) CalendarFollowed(ctx context.Context, userID int64, keys []core.
 		args := make([]any, 0, 3*len(batch)+1)
 		for i, key := range batch {
 			first, last := key, key
-			if key.Kind() == core.KindShow {
-				first = core.EpisodeKey(key.TMDB(), 1, 1) - 10_001
+			if key.Kind() == core.KindShow && !key.Allocated() {
+				first = core.EpisodeKey(key.TMDB(), 0, 0)
 				last = first + 9_999_999
+			} else if key.Kind() == core.KindShow {
+				first, last = 1, 0
 			}
 			values[i] = "(CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT))"
 			args = append(args, int64(key), int64(first), int64(last))
 		}
-		args = append(args, userID)
+		args = append(args, userID, core.KindEpisode, userID)
 		// Use one indexed existence check per candidate without compiling a
 		// separate SELECT and state_watch subquery for each range.
 		rows, err := s.db.QueryContext(ctx, `WITH candidate_ranges(key, first_key, last_key) AS (VALUES `+strings.Join(values, ",")+`)
 			SELECT c.key FROM candidate_ranges c WHERE EXISTS (
 				SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key BETWEEN c.first_key AND c.last_key
+				  AND (w.view_count>0 OR w.view_offset_ns>0) LIMIT 1 OFFSET 0
+			) OR EXISTS (
+				SELECT 1 FROM catalog_allocated_child a CROSS JOIN state_watch w
+				WHERE a.show_key=c.key AND a.kind=? AND w.user_id=? AND w.rating_key=a.key
 				  AND (w.view_count>0 OR w.view_offset_ns>0) LIMIT 1 OFFSET 0
 			)`, args...)
 		if err != nil {

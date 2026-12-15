@@ -62,6 +62,9 @@ func (e *engine) Input(ctx context.Context, input disc.DiscInput) (disc.DiscStat
 	if e.vm == nil {
 		return disc.DiscState{}, fmt.Errorf("dvd: session is closed")
 	}
+	if seconds, ok := input.PlaybackPosition(); ok {
+		e.setPosition(seconds)
+	}
 	var err error
 	switch input.Action {
 	case "select", "activate":
@@ -75,9 +78,6 @@ func (e *engine) Input(ctx context.Context, input disc.DiscInput) (disc.DiscStat
 			err = e.vm.Activate(n)
 		}
 	case "key":
-		if input.PositionSeconds != nil {
-			e.setPosition(*input.PositionSeconds)
-		}
 		if input.Key == "topMenu" {
 			err = e.vm.openTopMenu(e.probeMenu(ctx))
 		} else {
@@ -92,9 +92,6 @@ func (e *engine) Input(ctx context.Context, input disc.DiscInput) (disc.DiscStat
 			}
 		}
 	case "playback":
-		if input.PositionSeconds != nil {
-			e.setPosition(*input.PositionSeconds)
-		}
 		switch input.Event {
 		case "ended":
 			err = e.vm.PlaybackEnded()
@@ -109,7 +106,7 @@ func (e *engine) Input(ctx context.Context, input disc.DiscInput) (disc.DiscStat
 }
 
 func (e *engine) setPosition(seconds float64) {
-	if math.IsNaN(seconds) || seconds < 0 || seconds > float64(math.MaxInt64/int64(time.Second)) {
+	if seconds > float64(math.MaxInt64/int64(time.Second)) {
 		return
 	}
 	e.vm.SetPlaybackOffset(time.Duration(seconds * float64(time.Second)))

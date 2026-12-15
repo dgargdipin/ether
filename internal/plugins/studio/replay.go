@@ -572,8 +572,8 @@ func unwrapResponseBody(raw json.RawMessage) json.RawMessage {
 	var str string
 	if json.Unmarshal(raw, &str) == nil {
 		trimmed := strings.TrimSpace(str)
-		if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
-			(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+		if (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) &&
+			json.Valid([]byte(trimmed)) {
 			return json.RawMessage(trimmed)
 		}
 	}

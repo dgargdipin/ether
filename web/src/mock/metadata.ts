@@ -90,23 +90,27 @@ export function createMetadataMock() {
     }
     if (path === "/discovery/overlays/sample" || path.startsWith("/discovery/overlays/preview/")) {
       const s = normalizeOverlays(JSON.parse(query.get("settings") || "{}"));
+      const sample = path === "/discovery/overlays/sample";
+      const ratingSource = sample ? "IMDB" : "TMDB";
       const ratingLabel =
-        s.ratingStyle === "combined" ? "8.6" : s.hideDenominator ? "TMDB 8.6" : "TMDB 8.6/10";
+        s.ratingStyle === "combined"
+          ? "8.6"
+          : `${ratingSource} 8.6${s.hideDenominator ? "" : "/10"}`;
       const labels = s.enabled
         ? [
             s.status && "NEW SEASON",
-            s.quality && path === "/discovery/overlays/sample" && "4K HDR",
+            s.quality && sample && "PLAYED 4K · HDR",
             s.ratings && ratingLabel,
-            s.details && "2025 · 120m",
+            s.details && (sample ? "2025 · 48m · TV-14" : "2025 · 120m"),
           ].filter(Boolean)
         : [];
       const color = /^#[0-9a-f]{6}$/i.test(s.accent) ? s.accent : "#d4a574";
       const fontSize = s.size === "small" ? 15 : s.size === "large" ? 22 : 18;
-      const y = s.position === "top" ? 28 : 678;
+      const y = s.position === "top" ? 28 : 678 - (labels.length > 2 ? 47 : 0);
       const badges = labels
         .map(
           (label, i) =>
-            `<g transform="translate(${22 + i * 153},${y})"><rect width="145" height="39" rx="9" fill="#14202a" fill-opacity="${s.style === "solid" ? 1 : 0.8}"/><circle cx="14" cy="20" r="3" fill="${color}"/><text x="25" y="26" fill="#f6f5f1" font-size="${fontSize}" font-family="sans-serif">${label}</text></g>`,
+            `<g transform="translate(${22 + (i % 2) * 232},${y + Math.floor(i / 2) * 47})"><rect width="224" height="39" rx="9" fill="#14202a" fill-opacity="${s.style === "solid" ? 1 : 0.8}"/><circle cx="14" cy="20" r="3" fill="${color}"/><text x="25" y="26" fill="#f6f5f1" font-size="${fontSize}" font-family="sans-serif">${label}</text></g>`,
         )
         .join("");
       return new Response(

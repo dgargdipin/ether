@@ -247,29 +247,15 @@ export function ServerProgress({
   );
 }
 
-/** After a few failed attempts, what to check, and the last error. */
+/** After a few failed attempts, what to check. */
 function WaitingForDatabase({ status }: { status: StartupStatus }) {
-  if ((status.attempt ?? 0) < 3 && !status.failure?.detail) return null;
+  if ((status.attempt ?? 0) < 3) return null;
   return (
-    <div className="space-y-1.5 pt-1 text-xs text-fg-muted">
-      {(status.attempt ?? 0) >= 3 ? (
-        <p>
-          {t(
-            "Check that PostgreSQL is running and reachable from this machine, and that ETHER_DATABASE_URL is correct.",
-          )}
-        </p>
-      ) : null}
-      {status.failure?.detail ? (
-        <details>
-          <summary className="cursor-pointer select-none font-medium text-fg-muted">
-            {t("Last error")}
-          </summary>
-          <code className="mt-1 block whitespace-pre-wrap break-words text-fg-subtle">
-            {status.failure.detail}
-          </code>
-        </details>
-      ) : null}
-    </div>
+    <p className="pt-1 text-xs text-fg-muted">
+      {t(
+        "Check that PostgreSQL is running and reachable from this machine, and that ETHER_DATABASE_URL is correct.",
+      )}
+    </p>
   );
 }
 
@@ -321,8 +307,11 @@ export function DoneHero({ title, children }: { title: string; children?: ReactN
   );
 }
 
-/** A failed start: what happened, what to do, and the technical detail. */
-export function StartFailure({ status }: { status: StartupStatus }) {
+/**
+ * A failed start: what happened and what to do, and the technical detail
+ * once the owner has signed in on the startup page.
+ */
+export function StartFailure({ status, detail }: { status: StartupStatus; detail?: string }) {
   const now = useNow();
   const { title, body } = failureText(status);
   const retry = status.retryAt
@@ -338,14 +327,12 @@ export function StartFailure({ status }: { status: StartupStatus }) {
             {t("Ether tries again by itself in {time}.", { time: clock(retry) })}
           </span>
         ) : null}
-        {status.failure?.detail ? (
+        {detail ? (
           <details className="mt-2 text-xs">
             <summary className="cursor-pointer select-none font-medium">
               {t("Technical details")}
             </summary>
-            <code className="mt-1 block whitespace-pre-wrap break-words opacity-90">
-              {status.failure.detail}
-            </code>
+            <code className="mt-1 block whitespace-pre-wrap break-words opacity-90">{detail}</code>
           </details>
         ) : null}
       </AlertDescription>

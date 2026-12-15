@@ -2,6 +2,7 @@ package personalize
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"testing"
@@ -29,6 +30,116 @@ func pageVisibleIDs(rows []core.HomeRow) []string {
 		}
 	}
 	return out
+}
+
+func TestPickedSlotSkipsHiddenViewerHub(t *testing.T) {
+	first := prow(KindPickedByEther, core.PlacementAuto, 0)
+	first.ID = "rfirst"
+	second := first
+	second.ID = "rsecond"
+	rows := []core.HomeRow{
+		pageServedRow("home.top10.today", KindTop10Today, 10),
+		pageServedRow("home.popular", KindPopular, 5),
+		pageServedRow("home.trending", KindTrending, 5),
+	}
+	page := core.RowPage{
+		Key: core.PageHome, ListOrder: true, Rows: []core.Row{first, second},
+		Variants: []core.PageVariant{{Viewer: 1, Rows: []core.RowOverride{{
+			Hub: "home.top10.today", Placement: &core.RowPlacement{Mode: core.PlacementHide},
+		}}}},
+	}
+	for _, tt := range []struct {
+		viewer int64
+		want   []string
+	}{
+		{1, []string{"home.popular", "home.trending"}},
+		{2, []string{"home.top10.today", "home.popular"}},
+	} {
+		pl := compilePage(page, true, tt.viewer, nil)
+		got := arrangeListRows(rows, pl, tt.viewer, core.HubContext{}, nil, nil)
+		if ids := pageVisibleIDs(got); !slices.Equal(ids, tt.want) {
+			t.Fatalf("viewer %d: visible rows = %v, want %v", tt.viewer, ids, tt.want)
+		}
+		if got[0].RowID != first.ID || got[1].RowID != second.ID {
+			t.Fatalf("viewer %d: expected both Picked slots to stay filled", tt.viewer)
+		}
+	}
+}
+
+func TestRemovedPickStaysOutOfRemainingSlots(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	page := rpage(core.PageHome,
+		prow(KindPickedByEther, core.PlacementAuto, 0),
+		prow(KindPickedByEther, core.PlacementAuto, 0),
+		prow(KindPickedByEther, core.PlacementAuto, 0),
+	)
+	page.ListOrder = true
+	page = mustSavePage(t, h.e, page)
+	draft := clonePage(page)
+	draft.Rows = draft.Rows[1:]
+	draft.ExcludedPicks = []core.PagePickExclusion{
+		{Hub: "home.top10.today", Source: core.RowSource{Kind: KindTop10Today}},
+	}
+	rows := []core.HomeRow{
+		pageServedRow("home.trending", KindTrending, 5),
+		pageServedRow("home.popular", KindPopular, 5),
+		pageServedRow("home.top10.today", KindTop10Today, 10),
+	}
+	hubs := []core.Hub{rows[0].Hub, rows[1].Hub, rows[2].Hub}
+	h.e.SetExtraHomeRows(func(context.Context, *core.User, core.HubContext, string, int) []core.Hub {
+		return slices.Clone(hubs)
+	})
+	before, err := h.e.PreviewPage(ctx, nil, page.Key, core.PagePreviewRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := pageVisibleIDs(before.Rows); len(ids) != 3 || !slices.Contains(ids, "home.top10.today") {
+		t.Fatalf("expected the original three picks, including the chart: %v", ids)
+	}
+	saved, err := h.e.SavePageVariant(ctx, draft, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Rows) != 2 || len(saved.ExcludedPicks) != 1 {
+		t.Fatalf("save restored the removed slot or lost the exclusion: %+v", saved)
+	}
+	check := func(adapter string, got []string) {
+		t.Helper()
+		if len(got) != 2 || slices.Contains(got, "home.top10.today") {
+			t.Fatalf("%s served %v, want two picks without the removed chart", adapter, got)
+		}
+	}
+	preview, err := h.e.PreviewPage(ctx, nil, page.Key, core.PagePreviewRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("preview", pageVisibleIDs(preview.Rows))
+	user := &core.User{ID: 1}
+	plex, err := h.e.FinalizeHome(ctx, user, core.HubContext{}, "home", hubs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plexIDs []string
+	for _, hub := range plex {
+		plexIDs = append(plexIDs, hub.ID)
+	}
+	check("Plex", plexIDs)
+	var candidates []core.NeutralHomeRow
+	for _, row := range rows {
+		candidates = append(candidates, core.NeutralHomeRow{ID: row.HubID, Kind: row.Kind, Items: row.Items})
+	}
+	for _, protocol := range []core.Protocol{"jellyfin", "vela"} {
+		final, err := h.e.FinalizeNeutralHome(ctx, user, core.HomeSituation{Protocol: protocol}, "home", candidates)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, row := range final {
+			ids = append(ids, row.ID)
+		}
+		check(string(protocol), ids)
+	}
 }
 
 func TestMissingPinKeepsRoomForAutomaticRows(t *testing.T) {
@@ -87,7 +198,7 @@ func TestPinnedPageShowsListedRowsInOrder(t *testing.T) {
 	}
 }
 
-func TestPageLengthKeepsPinsAndExcludesUnlistedRows(t *testing.T) {
+func TestListOrderKeepsListedRowsBeyondLegacyBudget(t *testing.T) {
 	rows := []core.HomeRow{
 		pageServedRow("home.top10", KindTop10, 10),
 		pageServedRow("home.trending", KindTrending, 12),
@@ -95,17 +206,18 @@ func TestPageLengthKeepsPinsAndExcludesUnlistedRows(t *testing.T) {
 		pageServedRow("home.hiddengems", KindHiddenGems, 12),
 	}
 	p := rpage(core.PageHome, prow(KindPopular, core.PlacementPinned, 1), prow(KindTrending, core.PlacementAuto, 0))
+	p.ListOrder = true
 	got := arrangePage(rows, compilePage(p, true, 1, nil), 1, hubContext(testNow, core.DeviceTV), 3)
 	if ids := pageVisibleIDs(got); !slices.Equal(ids, []string{"home.popular", "home.trending"}) {
 		t.Fatalf("visible rows = %v", ids)
 	}
 	got = arrangePage(rows, compilePage(p, true, 1, nil), 1, hubContext(testNow, core.DeviceTV), 1)
-	if ids := pageVisibleIDs(got); !slices.Equal(ids, []string{"home.popular"}) || pageHiddenReason(got, "home.trending") != "page_full" {
+	if ids := pageVisibleIDs(got); !slices.Equal(ids, []string{"home.popular", "home.trending"}) {
 		t.Fatalf("short page = %+v", got)
 	}
 }
 
-func TestAudienceVariantsScheduleAndDevices(t *testing.T) {
+func TestAudienceVariantsAndSchedule(t *testing.T) {
 	rows := []core.HomeRow{pageServedRow("home.trending", KindTrending, 12), pageServedRow("home.popular", KindPopular, 12)}
 	kids := prow(KindPopular, core.PlacementAuto, 0)
 	kids.Placement.Audience = core.Audience{Mode: core.AudienceOnly, Viewers: []int64{5}}
@@ -121,9 +233,10 @@ func TestAudienceVariantsScheduleAndDevices(t *testing.T) {
 	if ids := pageVisibleIDs(got); len(ids) != 0 || pageHiddenReason(got, "home.trending") != "hidden_viewer" {
 		t.Fatalf("viewer 7 = %v %+v", ids, got)
 	}
-	// Weekend evenings on TV only.
-	tr.Placement.When = &core.Schedule{Days: []int{0, 6}}
-	tr.Placement.Devices = []string{core.DeviceTV}
+	// A saved device restriction is ignored while the schedule still applies.
+	if err := json.Unmarshal([]byte(`{"when":{"days":[0,6]},"devices":["tv"]}`), &tr.Placement); err != nil {
+		t.Fatal(err)
+	}
 	p2 := rpage(core.PageHome, tr)
 
 	weekday := time.Date(2026, 11, 24, 21, 0, 0, 0, time.UTC) // a Tuesday
@@ -131,11 +244,8 @@ func TestAudienceVariantsScheduleAndDevices(t *testing.T) {
 	if got := arrangePage(rows, compilePage(p2, true, 1, nil), 1, hubContext(weekday, core.DeviceTV), 8); pageHiddenReason(got, "home.trending") != "outside_schedule" {
 		t.Fatalf("weekday: %+v", got)
 	}
-	if got := arrangePage(rows, compilePage(p2, true, 1, nil), 1, hubContext(saturday, core.DeviceMobile), 8); pageHiddenReason(got, "home.trending") != "device" {
-		t.Fatalf("phone: %+v", got)
-	}
-	if ids := pageVisibleIDs(arrangePage(rows, compilePage(p2, true, 1, nil), 1, hubContext(saturday, core.DeviceTV), 8)); !slices.Contains(ids, "home.trending") {
-		t.Fatalf("Saturday TV: %v", ids)
+	if ids := pageVisibleIDs(arrangePage(rows, compilePage(p2, true, 1, nil), 1, hubContext(saturday, core.DeviceMobile), 8)); !slices.Contains(ids, "home.trending") {
+		t.Fatalf("Saturday: %v", ids)
 	}
 }
 
@@ -256,6 +366,33 @@ func TestPageRowsBuiltForThePageAndScope(t *testing.T) {
 	if len(got) != 1 || got[0].id != row.ID+"@1" {
 		t.Fatalf("library limits = %+v", got)
 	}
+
+	for _, kind := range []string{KindTop10, KindDifferent, KindCrowd} {
+		t.Run(kind, func(t *testing.T) {
+			src, ok := h.e.sourceInfo(kind)
+			if !ok || !src.Split {
+				t.Fatalf("%s does not allow rows per library", kind)
+			}
+			modelRow := *trending
+			modelRow.kind = kind
+			row := prow(kind, core.PlacementAuto, 0)
+			row.Name = "Picks {library}"
+			row.Scope.PerLibrary = true
+			pl := h.e.compilePlan(t.Context(), rpage(core.PageHome, row), true, 1)
+			built := h.e.pageRows(t.Context(), pl, emptyModel(&modelRow), nil, &core.User{ID: 1}, "")
+			if len(built) != 2 || built[0].title != "Picks Movies" || built[1].title != "Picks TV Shows" {
+				t.Fatalf("split %s: %+v", kind, built)
+			}
+			for i, want := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+				for _, item := range built[i].items {
+					if item.t.Type != want {
+						t.Fatalf("%s row contains %s, want %s", kind, item.t.Type, want)
+					}
+				}
+			}
+		})
+	}
+
 }
 
 func TestSuppressedEngineRowWhenThePageBuildsItsOwn(t *testing.T) {
@@ -370,7 +507,7 @@ func TestMigrateRowsPagesFromTheOldLayout(t *testing.T) {
 		t.Fatalf("migrated %d pages: %v", n, err)
 	}
 	home, ok := h.e.Page(ctx, core.PageHome)
-	if !ok || home.Length.Rows != 12 {
+	if !ok {
 		t.Fatalf("home = %+v", home)
 	}
 	find := func(p core.RowPage, kind, param string) *core.Row {
@@ -382,10 +519,10 @@ func TestMigrateRowsPagesFromTheOldLayout(t *testing.T) {
 		}
 		return nil
 	}
-	if r := find(home, KindContinue, ""); r == nil || r.Placement.Mode != core.PlacementPinned || r.Placement.Position != 1 {
+	if r := find(home, KindContinue, ""); r == nil || r.Placement.Mode != core.PlacementAuto || home.Rows[0].ID != r.ID {
 		t.Fatalf("continue = %+v", r)
 	}
-	if r := find(home, KindTrending, ""); r == nil || r.Placement.Position != 2 || r.Look.Style != core.RowStyleStandard || !r.Look.HideWatched {
+	if r := find(home, KindTrending, ""); r == nil || home.Rows[1].ID != r.ID || r.Look.Style != core.RowStyleStandard || !r.Look.HideWatched {
 		t.Fatalf("trending = %+v", r)
 	}
 	if r := find(home, KindTrending, "day"); r == nil || r.Placement.Mode != core.PlacementAuto || !slices.Equal(r.Scope.Libraries, []core.LibraryID{core.LibraryMovies}) {
@@ -394,14 +531,14 @@ func TestMigrateRowsPagesFromTheOldLayout(t *testing.T) {
 	if r := find(home, KindBecause, ""); r == nil || r.Source.Params["count"] != "2" || r.Placement.Mode != core.PlacementAuto {
 		t.Fatalf("because-you-watched = %+v", r)
 	}
-	if find(home, KindTop10, "") == nil {
-		t.Fatal("suggested Top 10 is missing")
+	if find(home, KindPickedByEther, "") == nil {
+		t.Fatal("suggestion placeholder is missing")
 	}
 	if r := find(home, KindTopRated, ""); r != nil {
 		t.Fatalf("top rated = %+v", r)
 	}
 	r42 := find(home, SourceCollection, "42")
-	if r42 == nil || r42.Placement.When == nil || !slices.Equal(r42.Placement.Devices, []string{"tv"}) ||
+	if r42 == nil || r42.Placement.When == nil ||
 		r42.Placement.Audience.Mode != core.AudienceOnly || !slices.Equal(r42.Placement.Audience.Viewers, []int64{3, 4}) {
 		t.Fatalf("collection 42 = %+v", r42)
 	}
@@ -418,9 +555,9 @@ func TestMigrateRowsPagesFromTheOldLayout(t *testing.T) {
 	if hg := find(home, KindHiddenGems, ""); hg == nil || hg.Placement.Audience.Mode != core.AudienceOnly || !slices.Equal(hg.Placement.Audience.Viewers, []int64{7}) {
 		t.Fatalf("a row only viewer 7 had = %+v", hg)
 	}
-	// Every row anchored and the length cut to them: an all-pinned page now.
+	// Every row anchored and the length cut to them: an list in pinned order now.
 	movies, ok := h.e.Page(ctx, libPage(1))
-	if !ok || len(movies.Rows) != 2 || movies.Rows[0].Source.Kind != KindEra || movies.Rows[0].Placement.Mode != core.PlacementPinned {
+	if !ok || len(movies.Rows) != 2 || movies.Rows[0].Source.Kind != KindEra || movies.Rows[0].Placement.Mode != core.PlacementAuto {
 		t.Fatalf("movies = %+v", movies)
 	}
 }
@@ -617,12 +754,13 @@ func TestViewerRowTitleUsesOnlySharedOrOwnedCollectionNames(t *testing.T) {
 	}
 }
 
-func TestPreviewListsServedRowsBeforeRowsCutByLength(t *testing.T) {
+func TestPreviewListsEveryServedRowInListOrder(t *testing.T) {
 	h := newHarness(t, nil)
 	first := prow(KindNewlyAvailMovies, core.PlacementAuto, 0)
 	last := prow(KindNewlyAvailEpisodes, core.PlacementPinned, 1)
 	page := rpage(core.PageHome, first, last)
-	page.Length.Rows = 1
+	page.ListOrder = true
+
 	h.e.SetExtraHomeRows(func(context.Context, *core.User, core.HubContext, string, int) []core.Hub {
 		return []core.Hub{
 			pageServedRow("availability.movies", KindNewlyAvailMovies, 1).Hub,
@@ -633,9 +771,8 @@ func TestPreviewListsServedRowsBeforeRowsCutByLength(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows := preview.Rows; len(rows) != 2 || rows[0].RowID != last.ID || rows[0].PageFull ||
-		rows[1].RowID != first.ID || !rows[1].PageFull || rows[1].Ghost ||
-		rows[1].HiddenReason != "May not show: the page is full" {
+	if rows := preview.Rows; len(rows) != 2 || rows[0].RowID != first.ID || rows[0].Ghost ||
+		rows[1].RowID != last.ID || rows[1].Ghost {
 		t.Fatalf("preview in served order = %+v", rows)
 	}
 }
@@ -729,7 +866,7 @@ func TestPageCuratedViewerKeepsNewSharedRowsHidden(t *testing.T) {
 	draft := clonePage(base)
 	added := prow(KindTrending, core.PlacementPinned, 2)
 	draft.Rows = append(draft.Rows, added)
-	impact, err := h.e.PageImpact(ctx, core.PageHome, draft, core.DeviceWeb, testNow)
+	impact, err := h.e.PageImpact(ctx, core.PageHome, draft)
 	if err != nil || len(impact.NotAddedRowViewers[added.ID]) != 1 || impact.NotAddedRowViewers[added.ID][0].ID != curated ||
 		len(impact.SharedRowViewers[added.ID]) != 1 || impact.SharedRowViewers[added.ID][0].ID != automatic {
 		t.Fatalf("new shared row impact = %+v, %v", impact, err)
@@ -738,7 +875,7 @@ func TestPageCuratedViewerKeepsNewSharedRowsHidden(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale := clonePage(base)
-	stale.VariantFor(curated).Length = &core.PageLength{Rows: 9}
+	stale.VariantFor(curated).Rows = []core.RowOverride{{Row: base.Rows[0].ID, Look: &core.RowLook{Style: core.RowStyleWide}}}
 	saved, err := h.e.SavePageVariant(ctx, stale, curated)
 	if err != nil {
 		t.Fatal(err)
@@ -749,11 +886,11 @@ func TestPageCuratedViewerKeepsNewSharedRowsHidden(t *testing.T) {
 	v := saved.VariantFor(curated)
 	for i := range v.Rows {
 		if v.Rows[i].Row == added.ID {
-			v.Rows[i].Placement = &core.RowPlacement{Mode: core.PlacementPinned, Position: 2}
+			v.Rows[i].Placement = &core.RowPlacement{Mode: core.PlacementAuto}
 		}
 	}
 	saved, err = h.e.SavePageVariant(ctx, saved, curated)
-	if err != nil || compilePage(saved, true, curated, nil).byRow[added.ID].Mode != core.PlacementPinned {
+	if err != nil || compilePage(saved, true, curated, nil).byRow[added.ID].Mode != core.PlacementAuto {
 		t.Fatalf("explicitly adding the shared row = %+v, %v", saved, err)
 	}
 }
@@ -769,14 +906,14 @@ func TestVelaColdPageKeepsFallbackForCurrentMinute(t *testing.T) {
 		users: map[int64]core.User{}, models: map[int64]*userModel{genericID: generic},
 		flights: map[int64]*flight{viewer.ID: {fresh: true}},
 	}
-	first := e.velaModelFor(viewer, at, "")
+	first, _ := e.pageModelFor(viewer, at, "")
 	e.models[viewer.ID] = personal
 	delete(e.flights, viewer.ID)
-	if preview := e.velaModelFor(viewer, at.Add(time.Second), ""); first != generic || preview != first {
+	if preview, _ := e.pageModelFor(viewer, at.Add(time.Second), ""); first != generic || preview != first {
 		t.Fatal("the first Vela visit and preview selected different models")
 	}
 	now = at.Add(time.Minute)
-	if next := e.velaModelFor(viewer, now, ""); next != personal {
+	if next, _ := e.pageModelFor(viewer, now, ""); next != personal {
 		t.Fatal("the personalized model did not take over in the next minute")
 	}
 }

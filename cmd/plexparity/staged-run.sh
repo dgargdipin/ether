@@ -268,7 +268,7 @@ docker run --rm "${runner_args[@]}" --network "$network" \
  -v prism-gomod:/go/pkg/mod -v prism-gobuild:/root/.cache/go-build \
  -v "$HOME/prism-test/.cache/ffmpeg":/ffmpeg:ro \
  -e ETHER_PARITY_ATTRIBUTION="$attribution" -e ETHER_PARITY_CROWD_DIAG="$crowd_diag" -e ETHER_PARITY_NOTIFICATIONS_ONLY="$notifications_only" -e ETHER_PARITY_LIVETV_ONLY="$livetv_only" -e ETHER_PARITY_DOWNLOADS_ONLY="$downloads_only" -e ETHER_PARITY_TRICKPLAY_ONLY="$trickplay_only" -e ETHER_PARITY_SUBTITLES_ONLY="$subtitles_only" -e ETHER_PARITY_IPTV_ONLY="$iptv_only" -e ETHER_PARITY_POLICY_COUNTERFACTUAL="$counterfactual" -e ETHER_PARITY_TRAIN_RANKER="$train_ranker" -e ETHER_PARITY_RANKER_TRAIN_ONLY="$ranker_train_only" -e ETHER_PARITY_BOTH_MODELS="$both_models" -e ETHER_PARITY_EXPIRY_ONLY="$expiry_only" -e ETHER_PARITY_CLUSTER_ONLY="$cluster_only" -e ETHER_PARITY_INFUSE_ONLY="$infuse_only" -e ETHER_PARITY_EXPECT_EARLY_RESUME="$expect_early_resume" -e ETHER_PARITY_LENIENT_BASELINE="${ETHER_PARITY_LENIENT_BASELINE:-0}" -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false -e PATH=/ffmpeg/linux-amd64:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
- prism-go:1.27.4 bash -c '
+ prism-go:1.27.5 bash -c '
  set -e
  if [ "$ETHER_PARITY_RANKER_TRAIN_ONLY" = 2 ]; then
   cd /driver

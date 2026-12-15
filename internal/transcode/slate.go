@@ -25,9 +25,7 @@ import (
 
 const slateCacheLimit = 32 << 20
 
-// slate caches a four-second loop, independent of slot length and join offset.
-// The caller keeps its own session copy so cache eviction cannot break seeks.
-func (m *Manager) slate(ctx context.Context, info core.MediaInfo, lines []string) ([]byte, error) {
+func (m *Manager) slateFor(ctx context.Context, ffmpeg string, info core.MediaInfo, lines []string) ([]byte, error) {
 	if m.videoEncodeBlocked() {
 		return nil, ErrVideoTranscodingDisabled
 	}
@@ -168,7 +166,7 @@ func (m *Manager) slate(ctx context.Context, info core.MediaInfo, lines []string
 		args = append(args[:len(args)-1], "-strict", "-2", output)
 	}
 	var stderr bytes.Buffer
-	if err := m.runner.Run(ctx, Command{Path: m.ffmpeg, Args: args, Stderr: &stderr}); err != nil {
+	if err := m.runner.Run(ctx, Command{Path: ffmpeg, Args: args, Stderr: &stderr}); err != nil {
 		return nil, fmt.Errorf("render off-air slate: %w: %.1024s", err, stderr.String())
 	}
 	data, err := os.ReadFile(output)

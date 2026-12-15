@@ -351,12 +351,41 @@ func (s *Server) liveDiscoveryToMetadata(r *http.Request, ps []frontend.LiveTVPr
 			out = append(out, s.liveChannelMetadata(r, c))
 			continue
 		}
-		md := s.liveProgrammeMetadata(c, p, liveProgrammeOnAir(p, now))
-		s.applyGuideChannelThumb(r, &md, c)
-		out = append(out, md)
+		out = append(out, s.liveProgrammeMetadata(c, p, liveProgrammeOnAir(p, now), s.liveGuideLogo(r, c)))
 	}
 	return out
 }
+
+// Discovery shelves need a tile image for each card. The guide and direct
+// listing routes can still expose listings that have no artwork.
+func (s *Server) liveDiscoveryHubCards(r *http.Request, items []frontend.LiveTVProgramme, channels map[string]frontend.LiveTVChannel) ([]frontend.LiveTVProgramme, []model.Metadata) {
+	kept := make([]frontend.LiveTVProgramme, 0, min(24, len(items)))
+	cards := make([]model.Metadata, 0, cap(kept))
+	for i, md := range s.liveDiscoveryToMetadata(r, items, channels) {
+		if !ensureLiveHubThumb(&md) {
+			continue
+		}
+		kept = append(kept, items[i])
+		cards = append(cards, md)
+		if len(cards) == cap(cards) {
+			break
+		}
+	}
+	return kept, cards
+}
+
+func ensureLiveHubThumb(md *model.Metadata) bool {
+	if md.Thumb == "" {
+		for _, image := range []string{md.GrandparentThumb, md.Art, md.GrandparentArt} {
+			if image != "" {
+				md.Thumb = image
+				break
+			}
+		}
+	}
+	return md.Thumb != ""
+}
+
 func (s *Server) liveDiscoveryMetadata(r *http.Request, captured *[]frontend.LiveTVProgramme) ([]model.Metadata, error) {
 	id := "all"
 	if strings.HasSuffix(r.URL.Path, "/tonight") {

@@ -24,6 +24,10 @@ type StoredEpisodeDeps struct {
 	// Customized reports that the viewer, or the owner's defaults, change
 	// some series' episode set (an episode group or hidden specials).
 	Customized func(context.Context, *core.User) (bool, error)
+	// Searchable reports that the stored episode names match the visible layout.
+	Searchable func() bool
+	// HiddenSpecials is the viewer layout’s membership exclusion for aired episodes.
+	HiddenSpecials func(context.Context, *core.User) ([]core.RatingKey, error)
 }
 
 func (d StoredEpisodeDeps) complete() bool {
@@ -100,11 +104,13 @@ func (s *Service) storedEpisodePage(ctx context.Context, v *core.User, library *
 		return core.Page{}, false, nil
 	}
 	show := core.Filter{Type: core.TypeShow, MaxContentRating: v.MaxContentRating}
+	var availabilityInSQL bool
 	if s.d.PageExclusions != nil {
 		ex := s.d.PageExclusions(ctx, v, core.TypeEpisode)
 		if ex.Err != nil {
 			return core.Page{}, false, ex.Err
 		}
+		availabilityInSQL = ex.AvailabilityInSQL || ex.Availability.HiddenShowSeq != 0
 		var fits, none bool
 		show, fits, none = viewerBrowseFilter(show, v, ex, core.TypeShow)
 		if !fits {
@@ -157,7 +163,7 @@ func (s *Service) storedEpisodePage(ctx context.Context, v *core.User, library *
 			break
 		}
 		after = batch[len(batch)-1].Key
-		kept, err := s.visibleEpisodes(ctx, v, batch, visq, show.HiddenShowSeq != 0, library.Virtual)
+		kept, err := s.visibleEpisodes(ctx, v, batch, visq, availabilityInSQL, library.Virtual)
 		if err != nil {
 			return core.Page{}, false, err
 		}
@@ -197,7 +203,9 @@ func (s *Service) visibleEpisodes(ctx context.Context, v *core.User, batch []cor
 	}
 	var parents map[core.RatingKey]core.Title
 	var err error
-	if core.LocalResponse(ctx) && len(q.Filter.ReleasedFilters) > 0 && s.d.VisibilityRows != nil {
+	scope, scoped := core.LibraryVisibilityScope(ctx)
+	local := scoped && len(scope.CatalogueSources) == 1 && core.IsLocalCatalogueSource(scope.CatalogueSources[0])
+	if !local && core.LocalResponse(ctx) && len(q.Filter.ReleasedFilters) > 0 && s.d.VisibilityRows != nil {
 		parents, err = s.d.VisibilityRows(ctx, keys, core.VisibilityFacts)
 	} else {
 		parents, err = s.d.ParentTitles(ctx, keys)

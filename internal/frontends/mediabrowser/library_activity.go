@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -37,12 +40,16 @@ func activityView(r *http.Request) (string, bool, error) {
 	if len(values) > 1 {
 		return "", false, errors.New("ambiguous parent")
 	}
-	if len(values) == 0 || values[0] == "" {
+	if len(values) == 0 {
 		return "", true, nil
 	}
-	n, err := ids.ParseGUID(ids.View, values[0])
+	raw := strings.TrimSpace(values[0])
+	if raw == "" || strings.EqualFold(raw, jellyfinRootID()) {
+		return "", true, nil
+	}
+	n, err := ids.ParseGUID(ids.View, raw)
 	if err != nil {
-		if _, keyErr := ids.ParseRatingKeyGUID(values[0]); keyErr == nil {
+		if _, keyErr := ids.ParseRatingKeyGUID(raw); keyErr == nil {
 			return "", false, nil
 		}
 		return "", false, err
@@ -75,13 +82,28 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 		return
 	}
 	view, isView, err := activityView(r)
+	jellyfinLatest := latest && i.protocol == "jellyfin"
+	if err != nil && jellyfinLatest {
+		parents := libraryParents(r)
+		if len(parents) == 1 {
+			if parent, parseErr := uuid.Parse(strings.TrimSpace(parents[0])); parseErr == nil {
+				// Jellyfin uses the zero GUID for an unscoped request.
+				// An unfamiliar ID identifies a shelf we cannot serve.
+				view, isView, err = "", parent == uuid.Nil, nil
+			}
+		}
+	}
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	if !isView {
-		// A parentId naming an item scopes a resume row to that series or
-		// season. Latest has no item-parent form here, so it stays a 404.
+		// Resume can scope to a series or season. Jellyfin Home can
+		// render a shelf whose parent has no Latest feed as an empty list.
+		if jellyfinLatest {
+			i.replyItems(w, r, []any{})
+			return
+		}
 		if latest {
 			http.NotFound(w, r)
 			return
@@ -121,6 +143,11 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 			played = false
 		}
 		ctx := frontend.WithLatestPlayed(r.Context(), played)
+		if i.host.Experience != nil {
+			// Keep Latest on stored titles. A stale parent can refresh in the
+			// background while the entire page uses its mirrored facts.
+			ctx = i.host.Experience.NoProviderWait(ctx)
+		}
 		query := frontend.ItemQuery{MediaBrowserTypes: true}
 		parseIncludedItemTypes(r, &query)
 		r = r.WithContext(frontend.WithLatestTypes(ctx, query))
@@ -148,7 +175,7 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 	// Infuse Direct requests a Latest shelf for each UserViews folder.
 	// Keep its library navigation intact and use the Designer folders for
 	// shelf content. The unscoped Latest endpoint still serves recent media.
-	if latest && view != "" && i.hasDesignerHome() && strings.EqualFold(device(r).Client, "Infuse-Direct") {
+	if latest && view != "" && i.hasDesignerHome() && strings.EqualFold(device(r).Client, "Infuse-Direct") && len(i.configurationShelves(r, viewer)) > 0 {
 		i.replyItems(w, r, []any{})
 		return
 	}
@@ -240,10 +267,10 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 		}
 	}
 	if err != nil {
-		if latest && errors.Is(err, frontend.ErrNotFound) && view != "" && i.viewerHasView(r, viewer, view) {
-			// A library the viewer sees but that has no latest feed (a
-			// plugin library) has nothing recently added; Jellyfin Web asks
-			// for every view on its home screen.
+		if latest && errors.Is(err, frontend.ErrNotFound) && view != "" && (jellyfinLatest || i.viewerHasView(r, viewer, view)) {
+			// Jellyfin Home can request a view that disappeared since it
+			// fetched the library list. Keep the empty result scoped to
+			// that view, including views the viewer cannot access.
 			i.replyItems(w, r, []any{})
 			return
 		}
@@ -339,7 +366,10 @@ func resumeUnderParentTypes(r *http.Request) []frontend.MediaType {
 
 func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, titles []frontend.Title, added map[frontend.RatingKey]any, total int, totalExact bool, offset int, latest bool) {
 	if latest {
-		r = i.noteUnplayedCounts(r, viewer, titles)
+		if i.protocol == "jellyfin" {
+			r = i.noteUnplayedCounts(r, viewer, titles)
+		}
+		r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, time.Now()))
 	}
 	keys := make([]frontend.RatingKey, 0, len(titles))
 	for _, title := range titles {
@@ -350,15 +380,29 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	images, paths := i.gridImagesFor(r, titles), i.virtualPaths(r, viewer, keys)
-	i.prefetchParentArtwork(r, titles)
+	r = i.withLibraryCardArtwork(r, viewer, "")
+	images, paths := i.gridListImages(r, titles), i.virtualPaths(r, viewer, keys)
+	if !latest {
+		i.prefetchParentArtwork(r, titles)
+	}
 	ratingFacts := i.pageRatingFacts(r, viewer, titles)
 	i.fillSeriesTitles(r, viewer, titles)
+	if latest && i.protocol == "jellyfin" {
+		i.prefetchSeriesFacts(r, viewer, titles)
+		i.prefetchGenreItems(r, viewer, titles)
+	}
 	r = i.pageEditions(r, viewer, keys)
+	if latest && i.protocol == "jellyfin" && fieldSet(r)["mediasources"] {
+		if batch, ok := i.host.Editions.(interface {
+			WithListedVersionPage(context.Context, []frontend.Title) context.Context
+		}); ok {
+			r = r.WithContext(batch.WithListedVersionPage(r.Context(), titles))
+		}
+	}
 	i.primeTitleLibraries(r, viewer, titles)
 	items := make([]any, 0, len(titles))
 	for _, title := range titles {
-		item := i.itemDTO(title, states[title.Key])
+		item := i.itemDTO(r, title, states[title.Key])
 		if at, ok := added[title.Key]; ok {
 			item["DateCreated"] = at
 		}
@@ -367,9 +411,8 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 			item["Path"] = path
 		}
 		if fieldSet(r)["mediasources"] {
-			editions := i.jellyfinEditions(r, viewer, title)
+			editions := i.jellyfinEditions(r, viewer, title, path)
 			if len(editions) == 1 {
-				setSourcePath(editions[0].source, path)
 				item["MediaSources"] = []any{editions[0].source}
 				applyJellyfinEditionFacts(item, editions[0].media)
 			}
@@ -377,14 +420,15 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		for key, value := range images[title.Key] {
 			item[key] = value
 		}
-		previewRowArtwork(r, item)
+		applyCardArtwork(r, item)
 		i.shapeJellyfinItem(r, viewer, item, title)
 		i.jellyfinListFacts(r, item, title)
 		i.jellyfinSeasonListFields(r, item, title)
 		if !latest {
-			i.jellyfinResumeFields(r, item)
+			i.jellyfinResumeFields(r, item, title)
 		}
 		i.applyListedRatings(item, ratingFacts, title.Key)
+		applyRowCounts(r, item, title)
 		items = append(items, item)
 	}
 	if latest {

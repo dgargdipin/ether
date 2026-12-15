@@ -1,54 +1,22 @@
 .catalogue-result-options {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
   min-height: 1.75rem;
+  margin-bottom: 8px;
   font-size: 0.8rem;
   color: var(--color-fg-muted);
 }
-.catalogue-result-options button {
-  height: 28px;
-  min-height: 28px;
-  padding-top: 0;
-  padding-bottom: 0;
-  font-size: 0.75rem;
-}
-.catalogue-columns {
-  margin-left: auto;
-  position: relative;
-}
-.catalogue-columns summary {
-  cursor: pointer;
-  padding: 0.2rem 0.6rem;
-  line-height: 20px;
-  border: 1px solid var(--color-border);
-  border-radius: 0.5rem;
-}
-.catalogue-columns > div {
-  position: absolute;
-  right: 0;
-  top: 100%;
-  z-index: 30;
-  display: grid;
-  gap: 0.5rem;
-  background: var(--color-bg);
-  padding: 1rem;
-  border: 1px solid var(--color-border);
-  border-radius: 0.5rem;
-  box-shadow: var(--shadow-lg);
-}
-.catalogue-columns label {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  white-space: nowrap;
+.catalogue-result-options:empty {
+  display: none;
 }
 .catalogue-list-header {
   display: flex;
   align-items: center;
   gap: 0.75rem;
   padding: 0.5rem 8px;
-  margin-top: 0.35rem;
+  margin-top: 0;
   border-bottom: 1px solid var(--color-border);
   font-size: 0.7rem;
   font-weight: 600;
@@ -157,32 +125,6 @@
   .catalogue-result-select {
   opacity: 0;
 }
-.catalogue-result-peek {
-  pointer-events: none;
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: 90px;
-  background: var(--color-bg);
-  border: 1px solid var(--color-border);
-  box-shadow: var(--shadow-lg);
-  padding: 0.8rem;
-  z-index: 8;
-  border-radius: 0.5rem;
-  font-size: 0.75rem;
-}
-.catalogue-result-peek strong {
-  display: block;
-  color: var(--color-fg);
-}
-.catalogue-result-peek p {
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  margin: 0.4rem 0;
-  color: var(--color-fg-muted);
-}
 .is-list .catalogue-result-card {
   display: flex;
   gap: 0.75rem;
@@ -240,11 +182,6 @@
   display: flex;
   justify-content: flex-end;
 }
-.is-list .catalogue-result-peek {
-  left: 64px;
-  bottom: 65px;
-  max-width: 420px;
-}
 @media (max-width: 640px) {
   .catalogue-result-options {
     flex-wrap: wrap;
@@ -266,9 +203,6 @@
   .is-list .catalogue-result-action {
     width: auto;
     max-width: 95px;
-  }
-  .catalogue-result-peek {
-    display: none;
   }
   .catalogue-result-action button svg {
     display: none;

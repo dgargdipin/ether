@@ -82,7 +82,7 @@ func (w *Worker) Terminal(ctx context.Context, id Identity, requestStop bool) (T
 	}
 	e := w.records[id]
 	if e == nil {
-		if !requestStop || w.closed || len(w.records) >= w.opts.Capacity {
+		if !requestStop || w.closed || !w.hasRecordCapacity() {
 			return TerminalSnapshot{}, ErrUncertain
 		}
 		e = &execution{id: id, stopped: true, origin: EvidenceStopBeforeStart, negativeBarrierGeneration: id.Generation}

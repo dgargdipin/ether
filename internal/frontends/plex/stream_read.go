@@ -20,6 +20,7 @@ type readCapability struct {
 	sessionID string
 	clientID  string
 	userID    int64
+	key       frontend.RatingKey
 }
 
 type readCapabilityStore struct {
@@ -32,13 +33,13 @@ func newReadCapabilityStore() *readCapabilityStore {
 	return &readCapabilityStore{byToken: map[string]readCapability{}, bySession: map[string]string{}}
 }
 
-func (c *readCapabilityStore) mint(sessionID, clientID string, userID int64) string {
+func (c *readCapabilityStore) mint(sessionID, clientID string, userID int64, key frontend.RatingKey) string {
 	if c == nil || sessionID == "" {
 		return ""
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	binding := readCapability{sessionID: sessionID, clientID: clientID, userID: userID}
+	binding := readCapability{sessionID: sessionID, clientID: clientID, userID: userID, key: key}
 	if old, ok := c.bySession[sessionID]; ok {
 		if c.byToken[old] == binding {
 			return old
@@ -63,13 +64,13 @@ func (c *readCapabilityStore) revoke(sessionID string) {
 	}
 }
 
-func (c *readCapabilityStore) restore(token, sessionID, clientID string, userID int64) {
+func (c *readCapabilityStore) restore(token, sessionID, clientID string, userID int64, key frontend.RatingKey) {
 	if c == nil || token == "" || sessionID == "" || userID == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	binding := readCapability{sessionID: sessionID, clientID: clientID, userID: userID}
+	binding := readCapability{sessionID: sessionID, clientID: clientID, userID: userID, key: key}
 	if existing, ok := c.byToken[token]; ok && existing != binding {
 		return
 	}
@@ -104,7 +105,7 @@ func (s *Server) bindTranscodeStarted(entry *transcodeEntry, dec frontend.Decisi
 	entry.requested.restartEncoder = false
 	if !entry.localOnly {
 		if token := s.transcodes.restoreRetryCredentials(entry, s.now()); token != "" {
-			s.readCaps.restore(token, entry.id, entry.clientID, entry.userID)
+			s.readCaps.restore(token, entry.id, entry.clientID, entry.userID, entry.key)
 		}
 	}
 	s.transcodes.put(entry)
@@ -169,7 +170,11 @@ func (s *Server) rebindSessionTranscode(entry *transcodeEntry) {
 }
 
 func (s *Server) mintReadCapability(sessionID, clientID string, userID int64) string {
-	return s.readCaps.mint(sessionID, clientID, userID)
+	binding, ok := s.transcodes.table.Get(sessionID)
+	if !ok {
+		return ""
+	}
+	return s.readCaps.mint(sessionID, clientID, userID, binding.Key)
 }
 
 func (s *Server) revokeReadCapability(sessionID string) {

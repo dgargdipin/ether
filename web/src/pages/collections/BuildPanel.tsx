@@ -1,3 +1,5 @@
+import { RemovedTitlesDrawer } from "./RemovedTitlesDrawer";
+import { ContentScopePicker, scopeForType } from "./ContentScope";
 import {
   Button,
   Input,
@@ -5,14 +7,7 @@ import {
   Textarea,
   type ContextMenuEntry,
 } from "@braedonsaunders/appkit-ui";
-import {
-  ArrowDownWideNarrow,
-  ArrowUpNarrowWide,
-  Filter,
-  FilterX,
-  ListPlus,
-  Plus,
-} from "lucide-react";
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, Filter, FilterX, ListPlus } from "lucide-react";
 import { useState } from "react";
 import { ActionMenu } from "../../components/ActionMenu";
 import { SectionHeading } from "../../components/feedback";
@@ -24,10 +19,12 @@ import { t, tn, tx } from "../../i18n";
 import { isPluginDescriptor, textOf, useRegistry } from "../../lib/extend";
 import {
   FIELDS,
+  fieldMeta,
   paramField,
   paramOptions,
   SORTS,
   newRule,
+  putRule,
   newSourceFromDescriptor,
   sourceDescriptor,
   type CollectionSourceMeta,
@@ -43,9 +40,11 @@ export type SpecUpdate = (patch: Partial<CollectionSpec>, coalesceKey?: string) 
 
 function FieldMenu({ onPick }: { onPick: (field: RuleField) => void }) {
   const [query, setQuery] = useState("");
+  const titleField = { ...fieldMeta("title")!, hint: t("Search titles") };
   const priority = ["rating", "votes", "popularity"];
   const fields = [
     ...priority.flatMap((key) => FIELDS.filter((field) => field.field === key)),
+    titleField,
     ...FIELDS.filter((field) => !priority.includes(field.field)),
   ].filter((field) => field.label.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   return (
@@ -89,7 +88,6 @@ export function BuildPanel({
   popularityRange,
   previewTotal,
   previewCurrent,
-  onIncludeEverything,
   kidContext: viewerForKids,
 }: {
   spec: CollectionSpec;
@@ -100,9 +98,9 @@ export function BuildPanel({
   popularityRange?: { low: number; high: number };
   previewTotal?: number;
   previewCurrent?: boolean;
-  onIncludeEverything?: () => void;
   kidContext?: boolean;
 }) {
+  const [showRemoved, setShowRemoved] = useState(false);
   const [ruleMenu, setRuleMenu] = useState<"rules" | "exclude" | null>(null);
   const hasFamilyGenre = spec.rules.some(
     (rule) =>
@@ -175,7 +173,11 @@ export function BuildPanel({
     update({
       sources: [...(loneCatalog ? [] : spec.sources), src],
       localOnly: false,
-      ...(loneCatalog && c.mediaType ? { mediaType: c.mediaType } : {}),
+      ...(loneCatalog &&
+      c.mediaType &&
+      !spec.contentScope?.some((scope) => scope.startsWith("library:"))
+        ? { mediaType: c.mediaType, contentScope: scopeForType(c.mediaType) }
+        : {}),
     });
   };
   const sourceItems: ContextMenuEntry[] = [
@@ -236,9 +238,63 @@ export function BuildPanel({
       )}
     </>
   );
+  const ruleMatch = (key: "rules" | "exclude") => (key === "rules" ? spec.match : "any");
+  const renderRule = (
+    key: "rules" | "exclude",
+    rule: Rule,
+    index: number,
+    onChange: (next: Rule) => void,
+    onRemove: () => void,
+    inGroup = false,
+  ): React.ReactNode => {
+    if (rule.field === "group" && Array.isArray(rule.value)) {
+      const children = rule.value as Rule[];
+      return (
+        <fieldset className="space-y-2 rounded-lg border border-border p-3">
+          <legend className="px-1 text-sm text-fg-muted">{t("All")}</legend>
+          {children.map((child, i) => (
+            <div key={i}>
+              {renderRule(
+                key,
+                child,
+                i,
+                (next) => onChange({ ...rule, value: putRule(children, i, next, "all") }),
+                () => {
+                  const remaining = children.filter((_, j) => j !== i);
+                  if (remaining.length) onChange({ ...rule, value: remaining });
+                  else onRemove();
+                },
+                true,
+              )}
+            </div>
+          ))}
+        </fieldset>
+      );
+    }
+    return (
+      <>
+        <RuleRow
+          index={index}
+          kind={key === "rules" ? "include" : "exclude"}
+          rule={rule}
+          mediaType={spec.mediaType}
+          region={region}
+          kidContext={kidContext}
+          personRoles={personRoles}
+          allowedFields={
+            inGroup ? ["rating", "votes"] : ["title", ...FIELDS.map((field) => field.field)]
+          }
+          collectionTitleRefs
+          onChange={onChange}
+          onRemove={onRemove}
+        />
+        {ruleHelp(rule.field)}
+      </>
+    );
+  };
   const addRule = (key: "rules" | "exclude", field: RuleField) => {
     setRuleMenu(null);
-    setRules(key, [...spec[key], newRule(field)]);
+    setRules(key, putRule(spec[key], spec[key].length, newRule(field), ruleMatch(key)));
   };
   const toggleRuleMenu = (key: "rules" | "exclude", button: HTMLButtonElement) => {
     if (ruleMenu !== key) button.closest("section")?.scrollIntoView?.({ block: "start" });
@@ -249,16 +305,7 @@ export function BuildPanel({
   return (
     <div className="space-y-7">
       <Field label={t("Contains")}>
-        <Segmented
-          ariaLabel={t("Media type")}
-          value={spec.mediaType}
-          onChange={(m) => update({ mediaType: m })}
-          options={[
-            { value: "movie", label: t("Movies") },
-            { value: "show", label: t("TV shows") },
-            { value: "mixed", label: t("Both") },
-          ]}
-        />
+        <ContentScopePicker spec={spec} onChange={update} />
       </Field>
       <section id="sources-section" className="scroll-mt-28" aria-labelledby="sources-h">
         <SectionHeading
@@ -340,8 +387,8 @@ export function BuildPanel({
       <section id="rules-section" className="scroll-mt-28" aria-labelledby="rules-h">
         <SectionHeading
           id="rules-h"
-          title={t("Rules")}
-          description={t("Keep only titles that match.")}
+          title={t("Include")}
+
           actions={
             <Button
               variant="outline"
@@ -349,7 +396,7 @@ export function BuildPanel({
               aria-expanded={ruleMenu === "rules"}
               onClick={(event) => toggleRuleMenu("rules", event.currentTarget)}
             >
-              <Filter size={14} /> {t("Add rule")}
+              <Filter size={14} /> {t("Add inclusion")}
             </Button>
           }
         />
@@ -373,56 +420,22 @@ export function BuildPanel({
           </div>
         ) : null}
         {spec.rules.length === 0 ? (
-          <EmptyHint
-            text={
-              onIncludeEverything
-                ? t("Add a rule to choose titles")
-                : t("No rules: every title from the sources is included.")
-            }
-            action={
-              <div className="flex flex-wrap gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setRules("rules", [...spec.rules, newRule("genre")])}
-                >
-                  <Plus size={14} /> {t("Add a genre rule")}
-                </Button>
-                {onIncludeEverything && (
-                  <Button type="button" variant="ghost" size="sm" onClick={onIncludeEverything}>
-                    {t("Include everything")}
-                  </Button>
-                )}
-              </div>
-            }
-          />
+          <EmptyHint text={t("Everything from the sources is included.")} />
         ) : (
           <div className="space-y-2">
-            {spec.rules.map((r, i) => (
+            {spec.rules.map((rule, i) => (
               <div key={i}>
-                <RuleRow
-                  index={i}
-                  kind="include"
-                  rule={r}
-                  mediaType={spec.mediaType}
-                  region={region}
-                  kidContext={kidContext}
-                  personRoles={personRoles}
-                  onChange={(next) =>
-                    setRules(
-                      "rules",
-                      spec.rules.map((x, j) => (j === i ? next : x)),
-                    )
-                  }
-                  onRemove={() =>
+                {renderRule(
+                  "rules",
+                  rule,
+                  i,
+                  (next) => setRules("rules", putRule(spec.rules, i, next, ruleMatch("rules"))),
+                  () =>
                     setRules(
                       "rules",
                       spec.rules.filter((_, j) => j !== i),
-                    )
-                  }
-                />
-                {ruleHelp(r.field)}
+                    ),
+                )}
               </div>
             ))}
           </div>
@@ -451,7 +464,7 @@ export function BuildPanel({
         <SectionHeading
           id="exclude-h"
           title={t("Exclude")}
-          description={t("Drop titles matching any of these, whatever the rules say.")}
+
           actions={
             <Button
               variant="outline"
@@ -468,46 +481,64 @@ export function BuildPanel({
           <EmptyHint text={t("Nothing excluded.")} />
         ) : (
           <div className="space-y-2">
-            {spec.exclude.map((r, i) => (
+            {spec.exclude.map((rule, i) => (
               <div key={i}>
-                <RuleRow
-                  index={i}
-                  kind="exclude"
-                  rule={r}
-                  mediaType={spec.mediaType}
-                  region={region}
-                  kidContext={kidContext}
-                  personRoles={personRoles}
-                  onChange={(next) =>
-                    setRules(
-                      "exclude",
-                      spec.exclude.map((x, j) => (j === i ? next : x)),
-                    )
-                  }
-                  onRemove={() =>
+                {renderRule(
+                  "exclude",
+                  rule,
+                  i,
+                  (next) =>
+                    setRules("exclude", putRule(spec.exclude, i, next, ruleMatch("exclude"))),
+                  () =>
                     setRules(
                       "exclude",
                       spec.exclude.filter((_, j) => j !== i),
-                    )
-                  }
-                />
-                {ruleHelp(r.field)}
+                    ),
+                )}
               </div>
             ))}
           </div>
         )}
       </section>
 
+      {spec.excludeKeys?.length ? (
+        <Button variant="outline" size="sm" onClick={() => setShowRemoved(true)}>
+          {t("Removed titles")}
+        </Button>
+      ) : null}
+      {showRemoved ? (
+        <RemovedTitlesDrawer
+          keys={spec.excludeKeys ?? []}
+          onClose={() => setShowRemoved(false)}
+          onRestore={(key) =>
+            update({ excludeKeys: spec.excludeKeys?.filter((item) => item !== key) })
+          }
+        />
+      ) : null}
+
       <section id="sort-section" aria-labelledby="sort-h" className="scroll-mt-28 space-y-4">
         <SectionHeading id="sort-h" title={t("Order and size")} />
-        <div className="flex flex-wrap items-end gap-3">
-          <Field label={t("Sort by")} className="min-w-52 flex-1">
+        <div className="flex items-end gap-2">
+          <Field label={t("Sort by")} className="min-w-0 flex-1">
             <SearchSelect
               value={spec.sort}
               onChange={(v) => {
                 if (!v) return;
                 onChooseSort?.();
-                update({ sort: v as CollectionSpec["sort"] });
+                const sort = v as CollectionSpec["sort"];
+                if (sort !== spec.sort)
+                  update({
+                    sort,
+                    sortDesc: [
+                      "rating",
+                      "popularity",
+                      "votes",
+                      "added",
+                      "released",
+                      "latestEpisode",
+                      "latestSeasonPremiere",
+                    ].includes(sort),
+                  });
               }}
               options={(etherRow
                 ? [
@@ -587,7 +618,7 @@ export function BuildPanel({
         <div className="mt-4 space-y-4">
           <Field
             label={t("Description")}
-            hint={t("Shown under the collection title.")}
+
             htmlFor="collection-description"
           >
             <Textarea
@@ -656,11 +687,10 @@ export function BuildPanel({
   );
 }
 
-function EmptyHint({ text, action }: { text: string; action?: React.ReactNode }) {
+function EmptyHint({ text }: { text: string }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border px-3 py-2.5 text-sm text-fg-muted">
       {text}
-      {action}
     </div>
   );
 }

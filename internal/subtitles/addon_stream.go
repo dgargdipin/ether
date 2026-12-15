@@ -21,22 +21,19 @@ const addonSubtitlePrefix = "addon-stream-"
 
 var addonSubtitleClient = (&safefetch.Guard{}).Client(egress.Client(egress.CapStremio, 5*time.Second))
 
-func appendAddonSubtitles(info *core.MediaInfo, tracks []core.AddonSubtitle) {
-	next := 0
-	for _, stream := range info.Streams {
-		next = max(next, stream.Index+1)
-	}
+func addonSidecarCandidates(tracks []core.AddonSubtitle) []core.StreamInfo {
+	var out []core.StreamInfo
 	for _, track := range tracks {
 		if !config.IsSealed(track.Reference) {
 			continue
 		}
 		id := addonSubtitlePrefix + base64.RawURLEncoding.EncodeToString([]byte(track.Reference))
-		info.Streams = append(info.Streams, core.StreamInfo{
-			Index: next, Type: "subtitle", Codec: "srt", Language: track.Language,
+		out = append(out, core.StreamInfo{
+			Type: "subtitle", Codec: "srt", Language: track.Language,
 			Forced: track.Forced, External: true, ExternalURL: URLPrefix + id,
 		})
-		next++
 	}
+	return out
 }
 
 // Listing a source's sidecars does not fetch their files. Resolve the sealed

@@ -17,7 +17,7 @@ import (
 // <dir>/<first two hex digits>/<sha256>. A file is written under a temporary
 // name, synced, checked against its digest and renamed into place, so a
 // file at its final name is always complete and self-validating. Files are
-// never rewritten; removing one is the only change.
+// replaced only when verification detects damage.
 type blobStore struct{ dir string }
 
 // blobTempPrefix starts every partly written file; sweeps remove old ones.
@@ -55,6 +55,21 @@ func (b blobStore) Open(d string) (*os.File, error) {
 	return os.Open(b.path(d))
 }
 
+// verifiedSize returns the size only when the file matches its digest.
+func (b blobStore) verifiedSize(d string) (int64, bool) {
+	if !b.Has(d, -1) {
+		return 0, false
+	}
+	f, err := b.Open(d)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	return n, err == nil && hex.EncodeToString(h.Sum(nil)) == d
+}
+
 // Put stores r's bytes, which must hash to d (d "" accepts any digest and
 // reports it). An existing file is kept: identical names hold identical
 // bytes. Its modification time is refreshed so an age-guarded sweep does not
@@ -63,8 +78,9 @@ func (b blobStore) Put(d string, r io.Reader) (string, int64, error) {
 	if d != "" && !validDigest(d) {
 		return "", 0, fmt.Errorf("invalid asset digest")
 	}
-	if d != "" && b.Has(d, -1) {
-		return d, b.touch(d), nil
+	if n, ok := b.verifiedSize(d); ok {
+		b.touch(d)
+		return d, n, nil
 	}
 	if e := os.MkdirAll(b.dir, 0o750); e != nil {
 		return "", 0, e
@@ -100,7 +116,7 @@ func (b blobStore) Put(d string, r io.Reader) (string, int64, error) {
 // the store, falling back to a copy across filesystems. src is consumed.
 func (b blobStore) PutFile(d, src string) error {
 	defer os.Remove(src)
-	if b.Has(d, -1) {
+	if _, ok := b.verifiedSize(d); ok {
 		b.touch(d)
 		return nil
 	}
@@ -137,13 +153,9 @@ func (b blobStore) install(temp, d string) error {
 	return nil
 }
 
-func (b blobStore) touch(d string) int64 {
+func (b blobStore) touch(d string) {
 	now := time.Now()
 	_ = os.Chtimes(b.path(d), now, now)
-	if st, e := os.Stat(b.path(d)); e == nil {
-		return st.Size()
-	}
-	return 0
 }
 
 // Remove deletes the asset's file; a missing file is not an error.

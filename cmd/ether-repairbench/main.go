@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"runtime/pprof"
 	"sort"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,11 +43,16 @@ type sample struct {
 	Files           int     `json:"files"`
 	Articles        int     `json:"articles"`
 	ListingGaps     int     `json:"listingGaps"`
+	PlannedReads    int     `json:"plannedReads"`
+	CompletedReads  int     `json:"completedReads"`
 	BodyOK          int     `json:"bodyOK"`
 	Missing         int     `json:"missing"`
 	Corrupt         int     `json:"corrupt"`
 	Transient       int     `json:"transient"`
 	DownloadedBytes int64   `json:"downloadedBytes"`
+	SampleBytes     int64   `json:"sampleBytes"`
+	MetadataBytes   int64   `json:"metadataBytes"`
+	MetadataStatus  string  `json:"metadataStatus"`
 	ParFiles        int     `json:"parFiles"`
 	SliceBytes      int64   `json:"sliceBytes"`
 	ProtectedFiles  int     `json:"protectedFiles"`
@@ -70,7 +77,7 @@ func run(ctx context.Context, args []string) error {
 	seed := fs.Int64("seed", 20261021, "reproducible random seed")
 	mode := fs.String("mode", "sample", "sample, exercise, download or sab-config")
 	sampleNo := fs.Int("sample", 0, "one saved sample number; 0 selects all for exercise")
-	maxBytes := fs.Int64("max-bytes", 8<<30, "maximum downloaded bytes per experiment")
+	maxBytes := fs.Int64("max-bytes", 8<<30, "maximum decoded article bytes per experiment")
 	timeout := fs.Duration("timeout", 30*time.Minute, "overall experiment deadline")
 	cpuProfile := fs.String("cpu-profile", "", "optional CPU profile output for download diagnosis")
 	if err := fs.Parse(args); err != nil {
@@ -146,16 +153,17 @@ func run(ctx context.Context, args []string) error {
 	idx := newznab.NewManager(db, indexers, newznab.Options{Logger: log, MaxParallel: 2})
 	client := tmdb.NewFromConfig(cfg.Catalog, log)
 	rng := rand.New(rand.NewSource(*seed))
-	var total int64
-	number := 0
+	ledger := &byteBudget{limit: *maxBytes}
+	number, err := lastSampleNumber(*dir)
+	if err != nil {
+		return err
+	}
 	report, err := os.OpenFile(filepath.Join(*dir, "samples.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return err
 	}
 	defer report.Close()
-	existing, _ := filepath.Glob(filepath.Join(*dir, "sample-*.nzb"))
-	number = len(existing)
-	for t := 0; t < *count && ctx.Err() == nil && total < *maxBytes; t++ {
+	for t := 0; t < *count && ctx.Err() == nil && ledger.remaining() > 0; t++ {
 		req := core.SearchRequest{}
 		kind := "movie"
 		page := 1 + rng.Intn(10)
@@ -192,7 +200,7 @@ func run(ctx context.Context, args []string) error {
 		rng.Shuffle(len(results), func(i, j int) { results[i], results[j] = results[j], results[i] })
 		used := 0
 		for _, rel := range results {
-			if used >= *perTitle || total >= *maxBytes || ctx.Err() != nil {
+			if used >= *perTitle || ledger.remaining() <= 0 || ctx.Err() != nil {
 				break
 			}
 			if rel.Size > 12<<30 || rel.Size <= 0 {
@@ -206,55 +214,105 @@ func run(ctx context.Context, args []string) error {
 			if err != nil {
 				continue
 			}
-			number++
-			used++
-			name := fmt.Sprintf("sample-%03d.nzb", number)
-			if err := os.WriteFile(filepath.Join(*dir, name), body, 0600); err != nil {
+			number, err = saveSample(*dir, number, body)
+			if err != nil {
 				return err
 			}
+			used++
 			hash := sha256.Sum256(body)
 			s := sample{Number: number, Title: req.Title, Kind: kind, Release: rel.Name, NZBSHA256: hex.EncodeToString(hash[:]), Bytes: rel.Size, Files: len(doc.Files)}
 			start := time.Now()
 			sampleCtx, c := context.WithTimeout(ctx, 90*time.Second)
-			inspect(sampleCtx, doc, fetch, rng, &s, *maxBytes-total)
+			inspectWithBudget(sampleCtx, doc, fetch, rng, &s, ledger)
 			c()
 			s.Seconds = time.Since(start).Seconds()
-			total += s.DownloadedBytes
 			if err := json.NewEncoder(report).Encode(s); err != nil {
 				return err
 			}
 			fmt.Printf("sample=%d kind=%s files=%d par=%d slice=%d body=%d missing=%d corrupt=%d transient=%d bytes=%d\n", number, kind, s.Files, s.ParFiles, s.SliceBytes, s.BodyOK, s.Missing, s.Corrupt, s.Transient, s.DownloadedBytes)
 		}
 	}
-	fmt.Printf("sample batch complete: downloaded=%d\n", total)
+	fmt.Printf("sample batch complete: downloaded=%d\n", *maxBytes-ledger.remaining())
 	return ctx.Err()
 }
-func inspect(ctx context.Context, doc *nzb.NZB, fetch core.ArticleFetcher, rng *rand.Rand, s *sample, budget int64) {
+func lastSampleNumber(dir string) (int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	var highest int
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), "sample-")
+		suffix, nzbName := strings.CutSuffix(suffix, ".nzb")
+		if ok && nzbName {
+			if n, err := strconv.Atoi(suffix); err == nil {
+				highest = max(highest, n)
+			}
+		}
+	}
+	return highest, nil
+}
+
+func saveSample(dir string, number int, body []byte) (int, error) {
+	for number < int(^uint(0)>>1) {
+		number++
+		path := filepath.Join(dir, fmt.Sprintf("sample-%03d.nzb", number))
+		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		_, writeErr := file.Write(body)
+		if err := errors.Join(writeErr, file.Close()); err != nil {
+			return 0, errors.Join(err, os.Remove(path))
+		}
+		return number, nil
+	}
+	return 0, errors.New("no sample numbers left")
+}
+
+func inspectWithBudget(ctx context.Context, doc *nzb.NZB, fetch core.ArticleFetcher, rng *rand.Rand, s *sample, ledger *byteBudget) {
+	const maxPAR2Listed = 4 << 20
+	const maxPAR2Decoded = 8 << 20
 	type article struct {
 		file *nzb.File
 		seg  nzb.Segment
 	}
 	var all []article
+	var parity []*nzb.File
 	for _, f := range doc.Files {
 		s.Articles += len(f.Segments)
 		s.ListingGaps += f.SegmentCount() - len(f.Segments)
 		if f.Info.Kind == nzb.KindPar2 {
 			s.ParFiles++
+			if f.Bytes() <= maxPAR2Listed {
+				parity = append(parity, f)
+			}
 		}
 		for _, a := range f.Segments {
 			all = append(all, article{f, a})
 		}
 	}
 	rng.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
-	for _, a := range all[:min(32, len(all))] {
-		if ctx.Err() != nil || s.DownloadedBytes >= budget {
+	s.PlannedReads = min(32, len(all))
+	reader := newBudgetFetcher(fetch, ledger, ledger.limit, doc)
+	type cachedPart struct {
+		data []byte
+		err  error
+	}
+	sampled := make(map[articleKey]cachedPart)
+	for _, a := range all[:s.PlannedReads] {
+		b, _, err := reader.BodyPart(ctx, a.seg.MessageID, a.file.Groups, core.PriorityPrefetch)
+		damaged := errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrArticleCorrupt)
+		if !damaged && experimentFailure(ctx, err, false) != "" {
 			break
 		}
-		b, _, err := fetch.BodyPart(ctx, a.seg.MessageID, a.file.Groups, core.PriorityPrefetch)
+		s.CompletedReads++
 		switch {
 		case err == nil:
 			s.BodyOK++
-			s.DownloadedBytes += int64(len(b))
 		case errors.Is(err, core.ErrArticleMissing):
 			s.Missing++
 		case errors.Is(err, core.ErrArticleCorrupt):
@@ -262,38 +320,66 @@ func inspect(ctx context.Context, doc *nzb.NZB, fetch core.ArticleFetcher, rng *
 		default:
 			s.Transient++
 		}
-	}
-	files := append([]*nzb.File(nil), doc.Files...)
-	sort.Slice(files, func(i, j int) bool { return files[i].Bytes() < files[j].Bytes() })
-	for _, f := range files {
-		if f.Info.Kind != nzb.KindPar2 || f.Bytes() > 4<<20 || s.DownloadedBytes >= budget {
-			continue
+		if a.file.Info.Kind == nzb.KindPar2 && a.file.Bytes() <= maxPAR2Listed {
+			sampled[articleKey{a.file, a.seg.Number}] = cachedPart{b, err}
 		}
+	}
+	s.SampleBytes = reader.bytes.Load()
+	if s.ParFiles == 0 {
+		s.MetadataStatus = "not-listed"
+	} else if len(parity) == 0 {
+		s.MetadataStatus = "skipped"
+	} else {
+		s.MetadataStatus = "unavailable"
+	}
+	sort.SliceStable(parity, func(i, j int) bool { return parity[i].Bytes() < parity[j].Bytes() })
+	for _, f := range parity {
 		var data []byte
+		incomplete := f.SegmentCount() != len(f.Segments)
 		for _, a := range f.Segments {
-			b, _, err := fetch.BodyPart(ctx, a.MessageID, f.Groups, core.PriorityPrefetch)
-			if err == nil {
-				data = append(data, b...)
-				s.DownloadedBytes += int64(len(b))
-			}
-			if len(data) > 8<<20 || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				incomplete = true
 				break
 			}
+			part, ok := sampled[articleKey{f, a.Number}]
+			if !ok {
+				part.data, _, part.err = reader.BodyPart(ctx, a.MessageID, f.Groups, core.PriorityPrefetch)
+			}
+			if part.err != nil {
+				incomplete = true
+				if experimentFailure(ctx, part.err, false) != "" {
+					break
+				}
+				continue
+			}
+			if len(part.data) > maxPAR2Decoded-len(data) {
+				incomplete = true
+				break
+			}
+			data = append(data, part.data...)
 		}
-		set, err := par2.Parse(data)
-		if err == nil {
-			for _, m := range set.Main {
+		if set, err := par2.ParseContext(ctx, data); err == nil {
+			if m, ok := set.FirstProtectedMain(); ok {
 				s.SliceBytes = m.SliceSize
 				s.ProtectedFiles = len(m.Files)
+				s.MetadataStatus = "available"
 				break
 			}
+			incomplete = true
+		}
+		if incomplete {
+			s.MetadataStatus = "incomplete"
+		}
+		if ctx.Err() != nil {
 			break
 		}
 	}
-	s.Status = "sampled-healthy"
-	if s.Missing+s.Corrupt+s.ListingGaps > 0 {
-		s.Status = "sampled-damaged"
-	} else if s.Transient > 0 {
-		s.Status = "inconclusive"
-	}
+	s.DownloadedBytes = reader.bytes.Load()
+	s.MetadataBytes = s.DownloadedBytes - s.SampleBytes
+	s.Status = core.ArticleSampleVerdict(ctx, s.PlannedReads, s.BodyOK+s.Missing+s.Corrupt, s.Missing+s.Corrupt+s.ListingGaps)
+}
+
+type articleKey struct {
+	file *nzb.File
+	part int
 }

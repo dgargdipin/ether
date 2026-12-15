@@ -46,8 +46,11 @@ type VariantIDs struct {
 	byID   map[int64]variantEntry
 	byPair map[VariantRef]int64
 	// pending holds ids whose last_seen write is queued for the flusher.
-	pending map[int64]VariantRef
-	now     func() time.Time
+	pending        map[int64]VariantRef
+	pendingFresh   map[VariantRef]int64
+	deferAdmission bool
+	flushMu        sync.Mutex
+	now            func() time.Time
 }
 
 func NewVariantIDs(db *sql.DB, now func() time.Time) *VariantIDs {
@@ -57,10 +60,27 @@ func NewVariantIDs(db *sql.DB, now func() time.Time) *VariantIDs {
 	return &VariantIDs{db: db, byID: map[int64]variantEntry{}, byPair: map[VariantRef]int64{}, pending: map[int64]VariantRef{}, now: now}
 }
 
+// Standalone SQLite has a single server owner. It can reserve a stable
+// mapping locally after checking durable and pending collisions.
+func newPlaybackVariantIDs(db *sql.DB, now func() time.Time) *VariantIDs {
+	r := NewVariantIDs(db, now)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	r.deferAdmission, _ = store.SQLiteWAL(ctx, db)
+	if r.deferAdmission {
+		r.pendingFresh = make(map[VariantRef]int64)
+	}
+	return r
+}
+
 // Persisted mappings are fetched by indexed key on demand. Browsing one
 // page must never load the registry for the entire library.
 func (r *VariantIDs) loadIDLocked(id int64) {
 	if _, ok := r.byID[id]; ok || r.db == nil {
+		return
+	}
+	if ref, ok := r.pending[id]; ok {
+		r.cacheLocked(id, variantEntry{ref: ref, seen: r.now().Unix()})
 		return
 	}
 	var rk, seen int64
@@ -112,7 +132,15 @@ func (r *VariantIDs) IDFor(key core.RatingKey, releaseID string) int64 {
 // Chunks stay below both databases' bind limits, and unique constraints
 // arbitrate collisions and allocations made concurrently on other nodes.
 func (r *VariantIDs) IDsFor(ctx context.Context, refs []VariantRef) (map[VariantRef]int64, error) {
-	r.mu.Lock()
+	if core.DetailEnrichment(ctx) {
+		// A different request can hold the allocation lock through a DB write.
+		// An optional shelf can be omitted when the registry is busy.
+		if !r.mu.TryLock() {
+			return nil, core.ErrNotAvailable
+		}
+	} else {
+		r.mu.Lock()
+	}
 	defer r.mu.Unlock()
 	out := make(map[VariantRef]int64, len(refs))
 	if r.db == nil {
@@ -140,6 +168,8 @@ func (r *VariantIDs) IDsFor(ctx context.Context, refs []VariantRef) (map[Variant
 		if id, ok := r.byPair[ref]; ok {
 			out[ref] = id
 			r.touchLocked(id)
+		} else if id, ok := r.pendingFresh[ref]; ok {
+			out[ref] = id
 		} else {
 			missing[ref] = VariantHash(ref.Key, ref.ReleaseID)
 		}
@@ -176,6 +206,40 @@ func (r *VariantIDs) IDsFor(ctx context.Context, refs []VariantRef) (map[Variant
 		if len(batch) == 0 {
 			continue
 		}
+		if r.deferAdmission {
+			occupied, err := r.variantIDOccupancy(ctx, batch, missing)
+			if err != nil {
+				return nil, err
+			}
+			for _, ref := range batch {
+				if len(r.pending) >= maxVariantTouches {
+					return nil, core.ErrPreparing
+				}
+				id := missing[ref]
+				for {
+					if _, pending := r.pending[id]; !pending {
+						used, known := occupied[id]
+						if !known {
+							err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM variants_ids WHERE media_id=?)`, id).Scan(&used)
+							if err != nil {
+								return nil, err
+							}
+							occupied[id] = used
+						}
+						if !used {
+							break
+						}
+					}
+					id = nextVariantID(id)
+				}
+				r.pending[id] = ref
+				r.pendingFresh[ref] = id
+				r.cacheLocked(id, variantEntry{ref: ref, seen: seen})
+				out[ref] = id
+				delete(missing, ref)
+			}
+			continue
+		}
 		values := strings.TrimSuffix(strings.Repeat("(?,?,?,?),", len(batch)), ",")
 		inserted, err := r.db.ExecContext(ctx, `INSERT INTO variants_ids(media_id,rating_key,release_id,last_seen) VALUES `+values+` ON CONFLICT DO NOTHING`, args...)
 		if err != nil {
@@ -202,6 +266,33 @@ func (r *VariantIDs) IDsFor(ctx context.Context, refs []VariantRef) (map[Variant
 		}
 	}
 	return out, nil
+}
+
+// variantIDOccupancy checks the first candidate for every new pair in one
+// indexed read. Only hash collisions need a lookup for a later candidate.
+func (r *VariantIDs) variantIDOccupancy(ctx context.Context, refs []VariantRef, missing map[VariantRef]int64) (map[int64]bool, error) {
+	occupied := make(map[int64]bool, len(refs))
+	args := make([]any, 0, len(refs))
+	for _, ref := range refs {
+		id := missing[ref]
+		if _, seen := occupied[id]; !seen {
+			occupied[id] = false
+			args = append(args, id)
+		}
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT media_id FROM variants_ids WHERE media_id IN (`+store.Placeholders(len(args))+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		occupied[id] = true
+	}
+	return occupied, rows.Err()
 }
 
 // readPairs joins a bounded VALUES list against the unique pair index.

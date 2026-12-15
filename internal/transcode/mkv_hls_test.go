@@ -314,3 +314,34 @@ func TestIntegrationAndroidMatroskaCopyClockAndRate(t *testing.T) {
 		hs.Close()
 	}
 }
+
+func TestIndexedMatroskaOpeningUsesKeyframeCuts(t *testing.T) {
+	e := newRealEnv(t, WithoutHWDetection())
+	e.gen(t, "opening.mkv", 16, "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "aac")
+	info, err := e.m.Probe(t.Context(), e.url("opening.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.Keyframes = nil
+	for sec := 0; sec < 16; sec += 2 {
+		info.Keyframes = append(info.Keyframes, core.KeyframePoint{Time: time.Duration(sec) * time.Second})
+	}
+	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioCopy: true, AudioStream: 1, SubtitleStream: -1, AndroidMatroskaHLS: true}
+	hs, err := e.m.StartHLS(t.Context(), core.HLSRequest{SessionID: "indexed-opening", InputURL: e.url("opening.mkv"), Info: *info, Decision: d, IndexedCopyOpening: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hs.Close()
+	session := hs.(*Session)
+	if session.startupSegments != 1 || session.segStart(3) != 6*time.Second || session.plan.Dur(3) != 4*time.Second {
+		t.Fatalf("opening/buffer: cuts %v, startup segments %d", session.plan.durs, session.startupSegments)
+	}
+	for n := 0; n < 3; n++ {
+		joined := append(fetch(t, hs, InitSegment), fetch(t, hs, n)...)
+		file := e.writeTemp(t, "opening-"+strconv.Itoa(n)+".mkv", joined)
+		out, err := mediaproc.CommandContext(t.Context(), time.Minute, e.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=flags", "-of", "csv=p=0", file).Output()
+		if err != nil || !strings.HasPrefix(string(out), "K") {
+			t.Fatalf("segment %d does not start with a keyframe: %q, %v", n, out, err)
+		}
+	}
+}

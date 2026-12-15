@@ -457,6 +457,7 @@ export function indexerUsage(
       id,
       name,
       enabled: opts?.enabled ?? true,
+      health: opts?.enabled === false ? "disabled" : name === "Indexer Two" ? "rate_limited" : "ok",
       torrent: opts?.torrent ?? (name !== "Indexer One" && name !== "Indexer Two"),
       dailyLimit: effectiveLimit,
       ...(opts?.unlimitedDailyLimit ? { unlimitedDailyLimit: true } : {}),

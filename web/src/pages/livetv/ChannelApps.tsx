@@ -82,16 +82,11 @@ export function ChannelApps({
   return (
     <fieldset className="space-y-2">
       <legend className="text-sm font-medium text-fg">{t("Show in apps")}</legend>
-      <p className="text-xs text-fg-muted">
-        {t(
-          "Turn an app off to leave this channel out of its lineup. Viewer access still applies in every app.",
-        )}
-      </p>
-      <div className="grid gap-2 pt-1 sm:grid-cols-2">
+      <div className="grid gap-x-6 pt-1 sm:grid-cols-2">
         {LIVE_APPS.map((app) => (
           <label
             key={app}
-            className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3 py-2.5 text-sm font-medium text-fg"
+            className="flex items-center justify-between gap-3 border-b border-border py-2.5 text-sm font-medium text-fg"
           >
             {liveAppName(app)}
             <Switch

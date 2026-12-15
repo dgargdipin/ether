@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // mountinfoPath is read to name the filesystem a data folder is on.
@@ -13,19 +16,58 @@ var mountinfoPath = "/proc/self/mountinfo"
 // mountType is the type (fuse.shfs, nfs4, ...) of the mount
 // holding dir, from the longest mount point that contains it; "" if unknown.
 func mountType(dir string) string {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return ""
+	return mountAt(dir, 0).Type
+}
+
+// Mount describes the backing filesystem and the part exposed by a bind mount.
+type Mount struct {
+	Type   string
+	Source string
+	Root   string
+}
+
+// InspectMount uses the open directory to identify the visible mount even
+// when several mounts are stacked at the same path.
+func InspectMount(dir *os.File) (Info, Mount, error) {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(int(dir.Fd()), &st); err != nil {
+		return Info{}, Mount{}, err
 	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = real
+	var mountID uint64
+	var sx unix.Statx_t
+	if err := unix.Statx(int(dir.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &sx); err == nil && sx.Mask&unix.STATX_MNT_ID != 0 {
+		mountID = sx.Mnt_id
+	}
+	mount := mountAt(dir.Name(), mountID)
+	magic := uint64(st.Type) & 0xffffffff
+	info := Info{Path: dir.Name(), Type: displayName(mount.Type, magic), Class: classify(mount.Type, magic),
+		Kind: "0x" + strconv.FormatUint(magic, 16)}
+	return info, mount, nil
+}
+
+func mountAt(dir string, id uint64) Mount {
+	var abs string
+	if id == 0 {
+		var err error
+		abs, err = filepath.Abs(dir)
+		if err != nil {
+			return Mount{}
+		}
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
+		}
+	}
+	var mountID string
+	if id != 0 {
+		mountID = strconv.FormatUint(id, 10)
 	}
 	f, err := os.Open(mountinfoPath)
 	if err != nil {
-		return ""
+		return Mount{}
 	}
 	defer f.Close()
-	best, fstype := -1, ""
+	best := -1
+	var mount Mount
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
@@ -33,7 +75,13 @@ func mountType(dir string) string {
 		pre, post, ok := strings.Cut(sc.Text(), " - ")
 		fields := strings.Fields(pre)
 		after := strings.Fields(post)
-		if !ok || len(fields) < 5 || len(after) < 1 {
+		if !ok || len(fields) < 5 || len(after) < 2 {
+			continue
+		}
+		if mountID != "" {
+			if fields[0] == mountID {
+				return Mount{after[0], unescapeMountinfo(after[1]), unescapeMountinfo(fields[3])}
+			}
 			continue
 		}
 		mnt := unescapeMountinfo(fields[4])
@@ -41,10 +89,11 @@ func mountType(dir string) string {
 			continue
 		}
 		if len(mnt) >= best {
-			best, fstype = len(mnt), after[0]
+			best = len(mnt)
+			mount = Mount{after[0], unescapeMountinfo(after[1]), unescapeMountinfo(fields[3])}
 		}
 	}
-	return fstype
+	return mount
 }
 
 // unescapeMountinfo decodes the octal escapes (\040 for a space) the kernel

@@ -10,6 +10,7 @@ export interface MetadataSource {
   keySource: "environment" | "owner" | "built-in" | "none";
   movies: boolean;
   shows: boolean;
+  mediaTypes?: string[];
 }
 
 export interface MetadataEndpointOverride {
@@ -74,6 +75,9 @@ export const metadataSources = (signal?: AbortSignal) =>
   metadataSourcesOverview(signal).then((r) => r.sources);
 
 export function supportsMetadata(source: MetadataSource, mediaType?: string) {
+  if (mediaType && source.mediaTypes) {
+    return source.mediaTypes.includes(mediaType);
+  }
   if (mediaType === "movie") return source.movies;
   if (mediaType === "show") return source.shows;
   return source.movies && source.shows;

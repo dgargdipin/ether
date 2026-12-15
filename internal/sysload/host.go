@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"regexp"
 	"runtime"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
@@ -26,10 +28,7 @@ func (hostSource) Counters(ctx context.Context) (Counters, error) {
 	if len(times) == 0 {
 		return c, errors.New("no CPU times reported")
 	}
-	t := times[0]
-	c.CPUTotal = t.User + t.System + t.Idle + t.Nice + t.Iowait + t.Irq +
-		t.Softirq + t.Steal + t.Guest + t.GuestNice
-	c.CPUBusy = c.CPUTotal - t.Idle - t.Iowait
+	c.CPUTotal, c.CPUBusy = cpuTotals(times[0], runtime.GOOS)
 
 	vm, err := mem.VirtualMemoryWithContext(ctx)
 	if err != nil {
@@ -44,18 +43,22 @@ func (hostSource) Counters(ctx context.Context) (Counters, error) {
 		c.SwapUsed, c.SwapTotal = sw.Used, sw.Total
 	}
 
+	c.NetworkMissing = true
 	if nics, err := net.IOCountersWithContext(ctx, true); err == nil {
+		c.NetworkMissing = false
+		c.Interfaces = make(map[string]InterfaceCounters, len(nics))
 		for _, n := range nics {
 			if physical(n.Name) {
-				c.NetRx += n.BytesRecv
-				c.NetTx += n.BytesSent
+				c.Interfaces[n.Name] = InterfaceCounters{Rx: n.BytesRecv, Tx: n.BytesSent}
 			}
 		}
 	}
 
+	c.ProcCPUMissing = true
 	if p, err := process.NewProcessWithContext(ctx, int32(os.Getpid())); err == nil {
 		if pt, err := p.TimesWithContext(ctx); err == nil {
 			c.ProcCPU = pt.User + pt.System
+			c.ProcCPUMissing = false
 		}
 		if mi, err := p.MemoryInfoWithContext(ctx); err == nil {
 			c.ProcRSS = mi.RSS
@@ -72,19 +75,36 @@ func (hostSource) Counters(ctx context.Context) (Counters, error) {
 	return c, nil
 }
 
+func cpuTotals(t cpu.TimesStat, goos string) (total, busy float64) {
+	if goos == "linux" {
+		total, idle := hoststat.LinuxCPUTotals([]float64{
+			t.User, t.Nice, t.System, t.Idle, t.Iowait, t.Irq, t.Softirq, t.Steal,
+		})
+		return total, total - idle
+	}
+	total = t.User + t.Nice + t.System + t.Idle + t.Iowait + t.Irq +
+		t.Softirq + t.Steal + t.Guest + t.GuestNice
+	return total, total - t.Idle - t.Iowait
+}
+
 func (hostSource) GPUs(ctx context.Context) ([]GPU, error) { return readGPUs(ctx) }
 
 // virtualNICs prefix interfaces whose traffic also crosses a physical one
 // (loopback, container bridges, VPN tunnels), so counting them would
 // double it.
 var virtualNICs = []string{
-	"lo", "veth", "docker", "br-", "virbr", "vmnet", "vboxnet", "bridge", "cni", "flannel",
+	"veth", "docker", "br-", "virbr", "vmnet", "vboxnet", "bridge", "cni", "flannel",
 	"cali", "kube", "tun", "tap", "utun", "wg", "tailscale", "zt", "awdl", "llw", "anpi", "gif", "stf",
 	"isatap", "teredo", "vethernet", "loopback",
 }
 
+var loopbackNIC = regexp.MustCompile(`^lo[0-9]*$`)
+
 func physical(name string) bool {
 	low := strings.ToLower(name)
+	if loopbackNIC.MatchString(low) {
+		return false
+	}
 	for _, p := range virtualNICs {
 		if strings.HasPrefix(low, p) {
 			return false

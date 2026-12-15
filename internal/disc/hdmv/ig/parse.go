@@ -225,6 +225,9 @@ func parseICS(data []byte) (*DisplaySet, error) {
 	d := &DisplaySet{PTS: -1, DTS: -1, CompositionTimeoutPTS: -1, SelectionTimeoutPTS: -1}
 	d.Width = int(r.u16())
 	d.Height = int(r.u16())
+	if d.Width > 4096 || d.Height > 2160 {
+		return nil, fmt.Errorf("ig: invalid video size %dx%d", d.Width, d.Height)
+	}
 	d.FrameRateCode = uint8(r.bits(4))
 	r.skip(4)
 	d.CompositionNumber = r.u16()

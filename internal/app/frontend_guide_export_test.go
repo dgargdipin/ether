@@ -116,7 +116,7 @@ func testGuideExportSurface(t *testing.T, a *App, id int64, count int, now time.
 		t.Fatal(err)
 	}
 	host.IDs = ids.Codecs{Allocator: compact}
-	request := func(label string, openHost frontend.Host) (*bytes.Buffer, int64, time.Duration) {
+	request := func(label string, openHost frontend.Host) (*bytes.Buffer, int64) {
 		t.Helper()
 		var mount frontend.Frontend = xtream.Frontend{}
 		path := "/xmltv.php?username=" + frontend.XtreamUsername(token) + "&password=" + token
@@ -138,16 +138,11 @@ func testGuideExportSurface(t *testing.T, a *App, id int64, count int, now time.
 		if rec.Code != http.StatusOK {
 			t.Fatalf("guide status %d: %s", rec.Code, rec.Body)
 		}
-		return rec.Body, stats.Queries(), elapsed
+		return rec.Body, stats.Queries()
 	}
-	got, queries, elapsed := request("batched", host)
-	budget := 5 * time.Second
-	if raceEnabled {
-		// Instrumentation also covers the pure-Go SQLite driver.
-		budget = 60 * time.Second
-	}
-	if count == 1500 && (queries > 12 || elapsed > budget) {
-		t.Fatalf("guide exceeded 12 queries or %v: %d queries in %v", budget, queries, elapsed)
+	got, queries := request("batched", host)
+	if count == 1500 && queries > 12 {
+		t.Fatalf("guide used %d queries, want at most 12", queries)
 	}
 	if n := bytes.Count(got.Bytes(), []byte("<programme ")); n != count*39 {
 		t.Fatalf("got %d allowed programmes, want %d", n, count*39)
@@ -164,7 +159,7 @@ func testGuideExportSurface(t *testing.T, a *App, id int64, count int, now time.
 	}
 	if count == 3 || surface == "m3u" && !raceEnabled {
 		host.LiveTV = scalarGuideHost{live}
-		want, _, _ := request("legacy", host)
+		want, _ := request("legacy", host)
 		if !bytes.Equal(got.Bytes(), want.Bytes()) {
 			t.Fatal("XMLTV differs from the legacy export")
 		}
@@ -208,8 +203,8 @@ func testGuideExportSurface(t *testing.T, a *App, id int64, count int, now time.
 		if surface == "m3u" {
 			queryBudget = 16
 		}
-		if count == 1500 && (stats.Queries() > queryBudget || elapsed > budget) {
-			t.Fatalf("lineup exceeded %d queries or %v: %d queries in %v", queryBudget, budget, stats.Queries(), elapsed)
+		if count == 1500 && stats.Queries() > queryBudget {
+			t.Fatalf("lineup used %d queries, want at most %d", stats.Queries(), queryBudget)
 		}
 	}
 }

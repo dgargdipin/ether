@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/jsonvalue"
 )
 
 type execMode uint8
@@ -25,17 +27,18 @@ const defaultActionTimeout = 30 * time.Second
 
 // runState is the durable execution state serialized into flows_runs.context_json.
 type runState struct {
-	Event       events.Envelope           `json:"event,omitempty"`
-	Trigger     map[string]any            `json:"trigger,omitempty"`
-	Vars        map[string]any            `json:"vars,omitempty"`
-	Steps       map[string]map[string]any `json:"steps,omitempty"`
-	Queue       []string                  `json:"queue,omitempty"`
-	Visited     map[string]bool           `json:"visited,omitempty"`
-	NextSeq     int                       `json:"nextSeq,omitempty"`
-	WaitingNode string                    `json:"waitingNode,omitempty"`
-	WaitKind    string                    `json:"waitKind,omitempty"` // "delay" | "wait_event"
-	WaitStepSeq int                       `json:"waitStepSeq,omitempty"`
-	WaitResult  *waitResumeResult         `json:"waitResult,omitempty"`
+	ConsumedWaitEvents map[string]bool           `json:"consumedWaitEvents,omitempty"`
+	Event              events.Envelope           `json:"event,omitempty"`
+	Trigger            map[string]any            `json:"trigger,omitempty"`
+	Vars               map[string]any            `json:"vars,omitempty"`
+	Steps              map[string]map[string]any `json:"steps,omitempty"`
+	Queue              []string                  `json:"queue,omitempty"`
+	Visited            map[string]bool           `json:"visited,omitempty"`
+	NextSeq            int                       `json:"nextSeq,omitempty"`
+	WaitingNode        string                    `json:"waitingNode,omitempty"`
+	WaitKind           string                    `json:"waitKind,omitempty"` // "delay" | "wait_event"
+	WaitStepSeq        int                       `json:"waitStepSeq,omitempty"`
+	WaitResult         *waitResumeResult         `json:"waitResult,omitempty"`
 }
 
 type waitResumeResult struct {
@@ -46,7 +49,7 @@ type waitResumeResult struct {
 func decodeRunState(raw json.RawMessage) (runState, error) {
 	var st runState
 	if len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &st); err != nil {
+		if err := jsonvalue.Unmarshal(raw, &st); err != nil {
 			return runState{}, fmt.Errorf("flows: decode run context: %w", err)
 		}
 	}
@@ -147,12 +150,31 @@ func redactActionParams(spec ActionSpec, params map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(params))
 	for k, v := range params {
-		if p, ok := spec.Param(k); ok && p.Secret {
+		if actionParamSecret(spec, k) {
 			if v == nil || v == "" {
 				continue
 			}
 			out[k] = events.RedactedValue
 			continue
+		}
+		if spec.Type == "http.webhook" && k == "headers" {
+			switch headers := v.(type) {
+			case map[string]any:
+				masked := make(map[string]any, len(headers))
+				for name := range headers {
+					masked[name] = events.RedactedValue
+				}
+				v = masked
+			case map[string]string:
+				masked := make(map[string]string, len(headers))
+				for name := range headers {
+					masked[name] = events.RedactedValue
+				}
+				v = masked
+			case nil:
+			default:
+				v = events.RedactedValue
+			}
 		}
 		out[k] = v
 	}
@@ -196,11 +218,11 @@ func cloneShallowMap(m map[string]any) map[string]any {
 }
 
 type checkpointStore interface {
-	CompleteStepAndAdvanceRun(ctx context.Context, step *RunStep, run Run, waiters []Waiter) error
+	CompleteStepAndAdvanceRun(ctx context.Context, step *RunStep, run Run, waiters []Waiter, owner string) error
 }
 
 type leaseRenewStore interface {
-	RenewRunLease(ctx context.Context, runID, owner string, until time.Time) (bool, error)
+	renewClaim(ctx context.Context, runID, owner string, attempt int, until time.Time) (bool, error)
 }
 
 // executeRun drives a single Run through the flow DAG until it completes,
@@ -211,10 +233,15 @@ func (e *Engine) executeRun(
 	flow Flow,
 	mode execMode,
 	persist bool,
+	admission *eventTriggerEvaluation,
 ) (Run, []RunStep, error) {
 	st, err := decodeRunState(run.Context)
 	if err != nil {
 		return e.failRun(ctx, run, flow, st, nil, nil, "", err.Error(), mode, persist)
+	}
+
+	if mode == modeDurable && flow.Version != run.FlowVersion {
+		return e.failRun(ctx, run, Flow{}, st, nil, nil, "", "This flow changed before the run could finish.", mode, persist)
 	}
 
 	nodesByID, edgesBySource := indexGraph(flow.Graph)
@@ -234,13 +261,20 @@ func (e *Engine) executeRun(
 		memSteps = append(memSteps, *step)
 	}
 
-	checkpoint := func(step *RunStep, r *Run, waiters []Waiter) error {
+	prepareCheckpoint := func(r *Run) error {
 		ctxRaw, encErr := encodeRunState(st)
 		if encErr != nil {
 			return encErr
 		}
 		r.Context = ctxRaw
 		r.UpdatedAt = e.now().UTC()
+		return nil
+	}
+
+	checkpoint := func(step *RunStep, r *Run, waiters []Waiter) error {
+		if err := prepareCheckpoint(r); err != nil {
+			return err
+		}
 		if !persist {
 			if step != nil {
 				recordStepLocal(step)
@@ -248,7 +282,7 @@ func (e *Engine) executeRun(
 			return nil
 		}
 		if cs, ok := e.store.(checkpointStore); ok {
-			if err := cs.CompleteStepAndAdvanceRun(ctx, step, *r, waiters); err != nil {
+			if err := cs.CompleteStepAndAdvanceRun(ctx, step, *r, waiters, e.nodeID); err != nil {
 				return err
 			}
 		} else {
@@ -276,24 +310,45 @@ func (e *Engine) executeRun(
 		return nil
 	}
 
-	// Enforce max wall-clock run duration for durable runs.
-	if mode == modeDurable && limits.MaxRunDurationSec > 0 && !run.StartedAt.IsZero() {
-		now := e.now().UTC()
-		if now.Sub(run.StartedAt) > time.Duration(limits.MaxRunDurationSec)*time.Second {
-			run.Status = RunCancelled
-			run.Error = "max run duration exceeded"
-			run.FinishedAt = now
-			run.WakeAt = time.Time{}
-			run.LeaseOwner = ""
-			run.LeaseUntil = time.Time{}
-			if err := checkpoint(nil, &run, nil); err != nil {
-				return run, memSteps, err
-			}
-			if cs, ok := e.store.(cancelRunStore); ok && persist {
-				_ = cs.CancelRun(ctx, run.ID, now)
-			}
-			return run, memSteps, nil
+	checkpointLogic := func(step *RunStep, mutation logicMutation, finish func(int, bool)) error {
+		if mode == modeTestDry || !persist {
+			finish(1, step.NodeKind == NodeLogicDedupe || mutation.limit <= 1)
+			return checkpoint(step, &run, nil)
 		}
+		err := e.store.completeLogicStep(ctx, step, run, e.nodeID, mutation, func(count int, passed bool) (Run, error) {
+			finish(count, passed)
+			err := prepareCheckpoint(&run)
+			return run, err
+		})
+		if err == nil {
+			e.emitRunUpdated(run)
+		}
+		return err
+	}
+
+	if mode == modeDurable && run.deadline.IsZero() && !run.StartedAt.IsZero() {
+		run.deadline = run.StartedAt.Add(time.Duration(limits.MaxRunDurationSec) * time.Second)
+	}
+	deadlineReached := func(now time.Time) bool {
+		return !run.deadline.IsZero() && !now.Before(run.deadline)
+	}
+	cancelExpired := func(now time.Time) (Run, []RunStep, error) {
+		run.Status = RunCancelled
+		run.Error = "max run duration exceeded"
+		run.FinishedAt = now
+		run.WakeAt = time.Time{}
+		run.LeaseOwner = ""
+		run.LeaseUntil = time.Time{}
+		if err := checkpoint(nil, &run, nil); err != nil {
+			return run, memSteps, err
+		}
+		if st.WaitKind == "wait_event" {
+			e.broadcastSubscriptions(ctx)
+		}
+		return run, memSteps, nil
+	}
+	if now := e.now().UTC(); deadlineReached(now) {
+		return cancelExpired(now)
 	}
 
 	var existingSteps []RunStep
@@ -470,6 +525,10 @@ func (e *Engine) executeRun(
 			return run, memSteps, nil
 		}
 
+		now := e.now().UTC()
+		if deadlineReached(now) {
+			return cancelExpired(now)
+		}
 		nodeID := st.Queue[0]
 		node, ok := nodesByID[nodeID]
 		if !ok {
@@ -487,7 +546,6 @@ func (e *Engine) executeRun(
 			return e.failRun(ctx, run, flow, st, nil, memSteps, nodeID, msg, mode, persist)
 		}
 
-		now := e.now().UTC()
 		var step RunStep
 		if resumeStep != nil && resumeStep.NodeID == nodeID {
 			step = *resumeStep
@@ -521,61 +579,65 @@ func (e *Engine) executeRun(
 			continue
 		}
 
-		evalCtx, err := st.evalContext()
-		if err != nil {
-			step.Status = StepFailed
-			step.Error = err.Error()
+		var evalCtx EvalContext
+		if node.Kind != NodeTriggerEvent || admission == nil || admission.matched {
+			var err error
+			evalCtx, err = st.evalContext()
+			if err != nil {
+				step.Status = StepFailed
+				step.Error = err.Error()
+				step.FinishedAt = e.now().UTC()
+				return e.failRun(ctx, run, flow, st, &step, memSteps, node.ID, err.Error(), mode, persist)
+			}
+		}
+
+		finishLogic := func(branch string, output, variables map[string]any) {
+			step.Status = StepCompleted
+			step.Branch = branch
+			step.Output = marshalJSONRaw(output)
 			step.FinishedAt = e.now().UTC()
-			return e.failRun(ctx, run, flow, st, &step, memSteps, node.ID, err.Error(), mode, persist)
+			step.DurationMS = max(0, step.FinishedAt.Sub(step.StartedAt).Milliseconds())
+			run.StepCount++
+			variables["output"] = output
+			st.Steps[node.ID] = variables
+			st.Visited[node.ID] = true
+			st.popNode(node.ID)
+			st.enqueue(outgoingTargets(edgesBySource, node.ID, branch))
 		}
 
 		switch node.Kind {
 		case NodeTriggerEvent:
-			cfg, err := DecodeConfig[EventTriggerConfig](node)
-			if err != nil {
-				return e.failStepOrRun(ctx, run, flow, st, &step, memSteps, node, err, mode, persist)
+			if admission != nil && admission.err != nil {
+				return e.failStepOrRun(ctx, run, flow, st, &step, memSteps, node, admission.err, mode, persist)
 			}
-			redactedEv := redactEventMap(e.opts.Events, st.Event)
+			// Durable runs have already passed admission. Tests also retain the
+			// admission trace for display and can stop at a skipped trigger.
+			matched := admission == nil || admission.matched
 			outMap := map[string]any{
 				"eventType": st.Event.Type,
 				"eventId":   st.Event.ID,
-				"matched":   true,
+				"matched":   matched,
 			}
-			step.Input = marshalJSONRaw(redactedEv)
-			if mode != modeDurable && cfg.Filter != nil && !cfg.Filter.IsEmpty() {
-				matched, trace, evalErr := EvalConditionGroup(*cfg.Filter, evalCtx)
-				if evalErr != nil {
-					return e.failStepOrRun(ctx, run, flow, st, &step, memSteps, node, evalErr, mode, persist)
-				}
-				outMap["matched"] = matched
-				outMap["filter"] = trace
-				step.Output = marshalJSONRaw(outMap)
+			step.Input = marshalJSONRaw(redactEventMap(e.opts.Events, st.Event))
+			step.Status = StepSkipped
+			if matched {
 				step.Status = StepCompleted
-				step.FinishedAt = e.now().UTC()
-				step.DurationMS = max(0, step.FinishedAt.Sub(step.StartedAt).Milliseconds())
-				run.StepCount++
-				st.Steps[node.ID] = map[string]any{"matched": matched, "output": outMap}
-				st.Visited[node.ID] = true
-				st.popNode(node.ID)
-				if matched {
-					step.Branch = HandleNext
-					st.enqueue(outgoingTargets(edgesBySource, node.ID, HandleNext))
-				}
-				if err := checkpoint(&step, &run, nil); err != nil {
-					return run, memSteps, err
-				}
-				continue
+				step.Branch = HandleNext
 			}
-			step.Status = StepCompleted
-			step.Branch = HandleNext
+			if admission != nil && admission.trace != nil {
+				outMap["filter"] = admission.trace
+			}
 			step.Output = marshalJSONRaw(outMap)
+			delete(outMap, "filter")
 			step.FinishedAt = e.now().UTC()
 			step.DurationMS = max(0, step.FinishedAt.Sub(step.StartedAt).Milliseconds())
 			run.StepCount++
 			st.Steps[node.ID] = map[string]any{"output": outMap}
 			st.Visited[node.ID] = true
 			st.popNode(node.ID)
-			st.enqueue(outgoingTargets(edgesBySource, node.ID, HandleNext))
+			if matched {
+				st.enqueue(outgoingTargets(edgesBySource, node.ID, HandleNext))
+			}
 			if err := checkpoint(&step, &run, nil); err != nil {
 				return run, memSteps, err
 			}
@@ -705,6 +767,9 @@ func (e *Engine) executeRun(
 			st.WaitStepSeq = step.Seq
 			run.Status = RunWaiting
 			run.WakeAt = wakeAt.UTC()
+			if !run.deadline.IsZero() && run.deadline.Before(run.WakeAt) {
+				run.WakeAt = run.deadline
+			}
 			run.LeaseOwner = ""
 			run.LeaseUntil = time.Time{}
 			if err := checkpoint(&step, &run, nil); err != nil {
@@ -746,7 +811,7 @@ func (e *Engine) executeRun(
 			}
 
 			var filterRaw json.RawMessage
-			if cfg.Filter != nil && !cfg.Filter.IsEmpty() {
+			if cfg.Filter != nil {
 				filterRaw, err = json.Marshal(cfg.Filter)
 				if err != nil {
 					return e.failStepOrRun(ctx, run, flow, st, &step, memSteps, node, err, mode, persist)
@@ -801,40 +866,15 @@ func (e *Engine) executeRun(
 				return e.failStepOrRun(ctx, run, flow, st, &step, memSteps, node, err, mode, persist)
 			}
 			step.Input = marshalJSONRaw(map[string]any{"key": groupKey, "threshold": cfg.Threshold, "window": cfg.Window})
-			var count int
-			var reached bool
-			if mode == modeTestDry || !persist {
-				count = 1
-				reached = count >= cfg.Threshold
-			} else {
-				resetAt := 0
-				if cfg.ResetOnReach {
-					resetAt = cfg.Threshold
+			mutation := logicMutation{key: groupKey, at: now, duration: winDur, limit: cfg.Threshold, reset: cfg.ResetOnReach}
+			if err := checkpointLogic(&step, mutation, func(count int, reached bool) {
+				branch := HandleBelow
+				if reached {
+					branch = HandleReached
 				}
-				count, reached, err = e.store.RecordWindowEvent(ctx, run.FlowID, node.ID, groupKey, now, winDur, resetAt)
-				if err != nil {
-					return e.failStepOrRun(ctx, run, flow, st, &step, memSteps, node, err, mode, persist)
-				}
-				if !cfg.ResetOnReach {
-					reached = count >= cfg.Threshold
-				}
-			}
-			branch := HandleBelow
-			if reached {
-				branch = HandleReached
-			}
-			outMap := map[string]any{"key": groupKey, "count": count, "threshold": cfg.Threshold, "reached": reached}
-			step.Status = StepCompleted
-			step.Branch = branch
-			step.Output = marshalJSONRaw(outMap)
-			step.FinishedAt = e.now().UTC()
-			step.DurationMS = max(0, step.FinishedAt.Sub(step.StartedAt).Milliseconds())
-			run.StepCount++
-			st.Steps[node.ID] = map[string]any{"count": count, "reached": reached, "output": outMap}
-			st.Visited[node.ID] = true
-			st.popNode(node.ID)
-			st.enqueue(outgoingTargets(edgesBySource, node.ID, branch))
-			if err := checkpoint(&step, &run, nil); err != nil {
+				out := map[string]any{"key": groupKey, "count": count, "threshold": cfg.Threshold, "reached": reached}
+				finishLogic(branch, out, map[string]any{"count": count, "reached": reached})
+			}); err != nil {
 				return run, memSteps, err
 			}
 
@@ -852,33 +892,15 @@ func (e *Engine) executeRun(
 				return e.failStepOrRun(ctx, run, flow, st, &step, memSteps, node, err, mode, persist)
 			}
 			step.Input = marshalJSONRaw(map[string]any{"key": dedupeKey, "cooldown": cfg.Cooldown, "maxPerWindow": cfg.MaxPerWindow})
-			var allowed bool
-			var hits int
-			if mode == modeTestDry || !persist {
-				allowed = true
-				hits = 1
-			} else {
-				allowed, hits, err = e.store.CheckDedupe(ctx, run.FlowID, node.ID, dedupeKey, now, coolDur, cfg.MaxPerWindow)
-				if err != nil {
-					return e.failStepOrRun(ctx, run, flow, st, &step, memSteps, node, err, mode, persist)
+			mutation := logicMutation{key: dedupeKey, at: now, duration: coolDur, limit: cfg.MaxPerWindow}
+			if err := checkpointLogic(&step, mutation, func(hits int, allowed bool) {
+				branch := HandleSuppressed
+				if allowed {
+					branch = HandlePass
 				}
-			}
-			branch := HandleSuppressed
-			if allowed {
-				branch = HandlePass
-			}
-			outMap := map[string]any{"key": dedupeKey, "allowed": allowed, "hits": hits}
-			step.Status = StepCompleted
-			step.Branch = branch
-			step.Output = marshalJSONRaw(outMap)
-			step.FinishedAt = e.now().UTC()
-			step.DurationMS = max(0, step.FinishedAt.Sub(step.StartedAt).Milliseconds())
-			run.StepCount++
-			st.Steps[node.ID] = map[string]any{"allowed": allowed, "hits": hits, "output": outMap}
-			st.Visited[node.ID] = true
-			st.popNode(node.ID)
-			st.enqueue(outgoingTargets(edgesBySource, node.ID, branch))
-			if err := checkpoint(&step, &run, nil); err != nil {
+				out := map[string]any{"key": dedupeKey, "allowed": allowed, "hits": hits}
+				finishLogic(branch, out, map[string]any{"allowed": allowed, "hits": hits})
+			}); err != nil {
 				return run, memSteps, err
 			}
 
@@ -918,12 +940,10 @@ func (e *Engine) executeRun(
 
 			// Checkpoint StepRunning BEFORE invoking the action so an ambiguous crash
 			// is detected on recovery and never blindly double-executes non-idempotent actions.
-			if persist && step.ID == 0 {
-				stepID, recErr := e.store.RecordStep(ctx, step)
-				if recErr != nil {
-					return run, memSteps, recErr
+			if persist {
+				if err := checkpoint(&step, &run, nil); err != nil {
+					return run, memSteps, err
 				}
-				step.ID = stepID
 			}
 
 			actTimeout := defaultActionTimeout
@@ -933,12 +953,22 @@ func (e *Engine) executeRun(
 				}
 			}
 
+			deadlineBound := false
+			if !run.deadline.IsZero() {
+				now := e.now().UTC()
+				remaining := run.deadline.Sub(now)
+				if remaining <= 0 {
+					return cancelExpired(now)
+				}
+				deadlineBound = remaining <= actTimeout
+				actTimeout = min(actTimeout, remaining)
+			}
 			runCtx, runCancel := e.withRunCancel(ctx, run.ID)
 			actCtx, actCancel := context.WithTimeout(runCtx, actTimeout)
 
 			var leaseStop chan struct{}
 			if mode == modeDurable && persist {
-				leaseStop = e.startLeaseRenewer(runCtx, run.ID)
+				leaseStop = e.startLeaseRenewer(runCtx, run, runCancel)
 			}
 
 			var varsMu sync.Mutex
@@ -959,11 +989,17 @@ func (e *Engine) executeRun(
 			}
 
 			res, actErr := invokeActionSafely(actCtx, handler, actx, renderedParams)
+			budgetExpired := deadlineBound && errors.Is(actCtx.Err(), context.DeadlineExceeded)
 			if leaseStop != nil {
 				close(leaseStop)
 			}
 			actCancel()
 			runCancel()
+
+			now = e.now().UTC()
+			if ctx.Err() == nil && (budgetExpired || (actErr != nil && deadlineReached(now))) {
+				return cancelExpired(now)
+			}
 
 			if actErr != nil {
 				if e.isCancelled(run.ID) {
@@ -1034,6 +1070,9 @@ func (e *Engine) executeRun(
 
 	// All queued work completed cleanly.
 	now := e.now().UTC()
+	if deadlineReached(now) {
+		return cancelExpired(now)
+	}
 	run.Status = RunCompleted
 	run.FinishedAt = now
 	run.WakeAt = time.Time{}
@@ -1104,7 +1143,9 @@ func (e *Engine) failRun(
 
 	if persist {
 		if cs, ok := e.store.(checkpointStore); ok {
-			_ = cs.CompleteStepAndAdvanceRun(ctx, step, run, nil)
+			if err := cs.CompleteStepAndAdvanceRun(ctx, step, run, nil, e.nodeID); err != nil {
+				return run, memSteps, err
+			}
 		} else {
 			if step != nil {
 				if step.ID == 0 {
@@ -1117,7 +1158,7 @@ func (e *Engine) failRun(
 			_ = e.store.UpdateRun(ctx, run)
 		}
 		e.emitRunUpdated(run)
-		if mode == modeDurable {
+		if mode == modeDurable && flow.ID != "" {
 			e.recordFlowOutcome(ctx, flow, run, failedNodeID)
 		}
 		steps, err := e.store.ListRunSteps(ctx, run.ID)
@@ -1206,10 +1247,13 @@ func computeDelayWakeAt(cfg DelayNodeConfig, ctx EvalContext, now time.Time) (ti
 			d = parsed
 		default:
 			ms, ok := asFloat(val)
-			if !ok {
+			if !ok || math.IsNaN(ms) {
 				return time.Time{}, 0, fmt.Errorf("flows: durationField %q must be a duration string or milliseconds", cfg.DurationField)
 			}
-			d = time.Duration(ms) * time.Millisecond
+			if ms > float64(MaxDelayDuration.Milliseconds()) {
+				return time.Time{}, 0, fmt.Errorf("flows: durationField exceeds maximum duration %s", MaxDelayDuration)
+			}
+			d = time.Duration(max(ms, 0)) * time.Millisecond
 		}
 		if d < 0 {
 			d = 0
@@ -1249,7 +1293,7 @@ func invokeActionSafely(ctx context.Context, h ActionHandler, actx ActionContext
 	return h.Execute(ctx, actx, params)
 }
 
-func (e *Engine) startLeaseRenewer(ctx context.Context, runID string) chan struct{} {
+func (e *Engine) startLeaseRenewer(ctx context.Context, run Run, cancel context.CancelFunc) chan struct{} {
 	stop := make(chan struct{})
 	renewer, ok := e.store.(leaseRenewStore)
 	if !ok {
@@ -1266,7 +1310,11 @@ func (e *Engine) startLeaseRenewer(ctx context.Context, runID string) chan struc
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_, _ = renewer.RenewRunLease(ctx, runID, e.nodeID, e.now().UTC().Add(e.opts.LeaseDuration))
+				ok, err := renewer.renewClaim(ctx, run.ID, run.LeaseOwner, run.Attempt, e.now().UTC().Add(e.opts.LeaseDuration))
+				if err == nil && !ok {
+					cancel()
+					return
+				}
 			}
 		}
 	}()

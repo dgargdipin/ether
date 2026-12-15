@@ -19,7 +19,7 @@ type pausedSharingValidator struct {
 func (v pausedSharingValidator) Account(context.Context, string) (*plextv.Account, error) {
 	return &plextv.Account{ID: 444}, nil
 }
-func (v pausedSharingValidator) HasServer(ctx context.Context, _ string) (bool, error) {
+func (v pausedSharingValidator) HasServer(ctx context.Context, _ string, _, _ int64) (bool, error) {
 	close(v.checking)
 	select {
 	case <-v.resume:

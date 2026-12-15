@@ -37,7 +37,7 @@ func (d PlayedEpisodeDeps) complete() bool {
 func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *Library, showKey core.RatingKey, q frontend.ItemQuery) (core.Page, bool, error) {
 	d := s.d.PlayedEpisodes
 	if !d.complete() || library == nil || library.Type != core.TypeShow || !q.Recursive ||
-		len(q.Types) != 1 || q.Types[0] != core.TypeEpisode ||
+		len(q.Types) != 1 || q.Types[0] != core.TypeEpisode || containsMediaType(q.ExcludedTypes, core.TypeEpisode) ||
 		q.Watched == nil || !*q.Watched || q.Favorite != nil || q.Season != nil ||
 		q.AdjacentTo != 0 || q.StartAt != 0 || q.Limit <= 0 || q.Filter.IncludeKeys != nil {
 		return core.Page{}, false, nil
@@ -56,11 +56,13 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 		}
 	}
 	show := scopedShowFilter(q.Filter, v)
+	var availabilityInSQL bool
 	if s.d.PageExclusions != nil {
 		ex := s.d.PageExclusions(ctx, v, core.TypeEpisode)
 		if ex.Err != nil {
 			return core.Page{}, false, ex.Err
 		}
+		availabilityInSQL = ex.AvailabilityInSQL || ex.Availability.HiddenShowSeq != 0
 		var fits, none bool
 		show, fits, none = viewerBrowseFilter(show, v, ex, core.TypeShow)
 		if !fits {
@@ -107,8 +109,17 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 	if visq.Filter.Type == library.Type {
 		visq.Filter.Type = ""
 	}
-	for reads, at := 0, 0; len(kept) < want && reads < maxPlayedEpisodeBatches; reads++ {
-		batch, err := d.Page(ctx, show, v.ID, showKey, desc, at, playedEpisodeBatch)
+	for reads, at := 0, 0; len(kept) < want && reads <= maxPlayedEpisodeBatches; reads++ {
+		size := playedEpisodeBatch
+		if reads == 0 && want < playedEpisodeBatch {
+			size = want
+		} else if reads == maxPlayedEpisodeBatches {
+			size = maxPlayedEpisodeBatches*playedEpisodeBatch - at
+			if size <= 0 {
+				break
+			}
+		}
+		batch, err := d.Page(ctx, show, v.ID, showKey, desc, at, size)
 		if err != nil {
 			return core.Page{}, false, err
 		}
@@ -116,12 +127,12 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 			break
 		}
 		at += len(batch)
-		visible, err := s.visibleEpisodes(ctx, v, batch, visq, show.HiddenShowSeq != 0, library.Virtual)
+		visible, err := s.visibleEpisodes(ctx, v, batch, visq, availabilityInSQL, library.Virtual)
 		if err != nil {
 			return core.Page{}, false, err
 		}
 		kept = append(kept, visible...)
-		if len(batch) < playedEpisodeBatch {
+		if len(batch) < size {
 			break
 		}
 	}

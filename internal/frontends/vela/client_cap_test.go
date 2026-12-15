@@ -107,6 +107,30 @@ func TestClientCapOriginalIsExplicitChoice(t *testing.T) {
 	}
 }
 
+func TestMeasuredOpeningOffersManualOriginalCopy(t *testing.T) {
+	h := newCapHarness()
+	h.plan = frontend.PlayPlan{ID: "plan", ETag: "src", HLS: true, Transcoding: true, Media: capMedia,
+		Decision: core.Decision{Kind: core.DecisionTranscode, AudioStream: 1, SubtitleStream: -1, ClientOpeningCopyKbps: 60_000}}
+	client := capClient(0)
+	client["features"] = object{"adaptiveHLS": true}
+	w := h.call(h.i.playback, object{"titleId": ids.RatingKeyGUID(core.MovieKey(1)), "positionSeconds": 0.0, "client": client})
+	if w.Code != 200 || len(h.starts) != 1 || !h.starts[0].AdaptiveHLS || h.starts[0].RestoreVideoCopy {
+		t.Fatalf("opening %d %s %+v", w.Code, w.Body.String(), h.starts)
+	}
+	plan := h.i.sessions["session"].plan
+	paths := plan["paths"].([]object)
+	choice := paths[len(paths)-1]
+	if plan["selectedPathId"] != "primary" || choice["id"] != openingCopyPathID ||
+		choice["original"] != true || choice["transport"] != "hls" || choice["readiness"] != "on-demand" || choice["url"] != nil {
+		t.Fatalf("original copy choice: %+v", choice)
+	}
+	w = h.call(h.i.command, object{"kind": "switch", "pathId": openingCopyPathID, "atSeconds": 30.0, "sourceGeneration": 1, "seekGeneration": 1})
+	if w.Code != 200 || len(h.starts) != 2 || !h.starts[1].RestoreVideoCopy || h.starts[1].AdaptiveHLS ||
+		h.starts[1].Position != 30*time.Second || plan["selectedPathId"] != openingCopyPathID {
+		t.Fatalf("manual copy %d %s %+v", w.Code, w.Body.String(), h.starts)
+	}
+}
+
 // Contract 1 when resolution box triggered conversion while bitrate was within
 // maxBitrate: exceedsClientCap is true, exceedsMaxBitrate is omitted.
 func TestClientCapResolutionOnlyOriginalChoice(t *testing.T) {

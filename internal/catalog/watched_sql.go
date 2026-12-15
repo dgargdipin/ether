@@ -180,29 +180,23 @@ func (c *Catalog) WatchedTitles(ctx context.Context, userID int64, keys []core.R
 		}
 	}
 	queryKeys := func(baseSQL string, baseArgs []any, filterKeys []any) error {
-		for part := range store.Chunks(filterKeys, 200) {
-			args := make([]any, 0, len(baseArgs)+len(part))
-			args = append(args, baseArgs...)
-			args = append(args, part...)
-			rows, err := c.db.QueryContext(ctx, `SELECT ws.key FROM (`+baseSQL+`) ws WHERE ws.key IN (`+placeholders(len(part))+`)`, args...)
-			if err != nil {
-				return err
-			}
-			for rows.Next() {
-				var key int64
-				if err := rows.Scan(&key); err != nil {
-					rows.Close()
-					return err
-				}
-				out[core.RatingKey(key)] = true
-			}
-			err = rows.Err()
-			rows.Close()
-			if err != nil {
-				return err
-			}
+		ph, keys := c.hydrationKeys(filterKeys)
+		args := make([]any, 0, len(baseArgs)+len(keys))
+		args = append(args, baseArgs...)
+		args = append(args, keys...)
+		rows, err := c.db.QueryContext(ctx, `SELECT ws.key FROM (`+baseSQL+`) ws WHERE ws.key IN (`+ph+`)`, args...)
+		if err != nil {
+			return err
 		}
-		return nil
+		defer rows.Close()
+		for rows.Next() {
+			var key core.RatingKey
+			if err := rows.Scan(&key); err != nil {
+				return err
+			}
+			out[key] = true
+		}
+		return rows.Err()
 	}
 	if len(leaves) > 0 {
 		if err := queryKeys(`SELECT w.rating_key AS key FROM state_watch w WHERE w.user_id=? AND w.view_count>0`, []any{userID}, leaves); err != nil {

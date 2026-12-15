@@ -15,14 +15,40 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func (s *Service) catchUpChannels(ctx context.Context, u *core.User, first bool) (context.Context, []Channel, error) {
+// Catch-up search can run before the lineup snapshot is built. Read archive
+// channels through a partial index so search does not wait for that snapshot.
+const (
+	sqliteArchiveChannel   = `json_extract(data,'$.kind')='iptv' AND json_extract(data,'$.archive.days')>0`
+	postgresArchiveChannel = `data::jsonb->>'kind'='iptv' AND (data::jsonb->'archive'->>'days')::integer>0`
+)
+
+func (s *Service) searchArchiveChannels(ctx context.Context) ([]Channel, error) {
+	predicate := sqliteArchiveChannel
+	if store.DialectOf(s.o.DB) == store.Postgres {
+		predicate = postgresArchiveChannel
+	}
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_channels WHERE `+predicate+` ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	channels, err := decodeChannelRows(rows)
+	sortChannels(channels)
+	return channels, err
+}
+
+func (s *Service) catchUpChannels(ctx context.Context, u *core.User, first, search bool) (context.Context, []Channel, error) {
 	ctx, pol, err := s.withPolicy(ctx, u)
 	if err != nil || pol.Disabled {
 		return ctx, nil, err
 	}
-	archived, err := s.archiveChannels(ctx)
+	read := s.archiveChannels
+	if search {
+		read = s.searchArchiveChannels
+	}
+	archived, err := read(ctx)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -69,7 +95,7 @@ func (s *Service) CatchUpMaxDays(ctx context.Context, u *core.User) (int, error)
 }
 
 func (h liveTVHost) CatchUpLibraryVisible(ctx context.Context, u *frontend.Viewer) (bool, error) {
-	_, channels, err := h.s.catchUpChannels(ctx, u, true)
+	_, channels, err := h.s.catchUpChannels(ctx, u, true, false)
 	return len(channels) > 0, err
 }
 
@@ -216,7 +242,7 @@ func (h liveTVHost) catchUpItems(ctx context.Context, u *core.User, q frontend.C
 			return out, nil, nil
 		}
 	}
-	ctx, view, err := h.catchUpViewOf(ctx, u)
+	ctx, view, err := h.catchUpView(ctx, u, search != "")
 	if err != nil || view == nil {
 		return out, nil, err
 	}
@@ -236,7 +262,7 @@ func (h liveTVHost) catchUpItems(ctx context.Context, u *core.User, q frontend.C
 		kind = frontend.TypeSeason
 	}
 	limit := min(q.Limit, 1000)
-	if limit <= 0 {
+	if limit < 1 && !(limit == -1 && kind == frontend.TypeEpisode && q.Parent != "") {
 		limit = 100
 	}
 	// Sort the entire matching archive window before taking a page. Keep
@@ -270,7 +296,7 @@ func (h liveTVHost) catchUpItems(ctx context.Context, u *core.User, q frontend.C
 				}
 				seen[item.ID] = true
 			}
-			if sortAll || out.Total >= offset && len(out.Items) < limit {
+			if sortAll || out.Total >= offset && (limit < 0 || len(out.Items) < limit) {
 				out.Items = append(out.Items, item)
 			}
 			out.Total++
@@ -301,7 +327,11 @@ type catchUpView struct {
 // catchUpViewOf reads the viewer's catch-up view; it is nil when they have no
 // archive channels.
 func (h liveTVHost) catchUpViewOf(ctx context.Context, u *core.User) (context.Context, *catchUpView, error) {
-	ctx, channels, err := h.s.catchUpChannels(ctx, u, false)
+	return h.catchUpView(ctx, u, false)
+}
+
+func (h liveTVHost) catchUpView(ctx context.Context, u *core.User, search bool) (context.Context, *catchUpView, error) {
+	ctx, channels, err := h.s.catchUpChannels(ctx, u, false, search)
 	if err != nil || len(channels) == 0 {
 		return ctx, nil, err
 	}
@@ -472,7 +502,9 @@ func (s *Service) catchUpTitleFacts(ctx context.Context, programmes []Programme)
 }
 
 func (h liveTVHost) FindCatchUp(ctx context.Context, viewer *frontend.Viewer, req CatchUpRequest, caps frontend.ClientCaps, clientSession string) (CatchUpInfo, bool) {
-	if viewer == nil || clientSession == "" {
+	// Explicit ranges can be clamped against the current archive window.
+	// StartCatchUp resolves that range and checks access to its programmes.
+	if viewer == nil || clientSession == "" || req.ProgrammeID == "" || req.StartOver {
 		return CatchUpInfo{}, false
 	}
 	h.s.mu.Lock()
@@ -515,7 +547,13 @@ func (h liveTVHost) LibraryCatchUpSession(access frontend.SessionAccess, id stri
 		(access.Device.ID != "" && ss.caps.ClientID != access.Device.ID) {
 		return CatchUpInfo{}, false
 	}
-	return ss.catchUp.info, true
+	info := ss.catchUp.info
+	if access.Protocol == "silo" && len(ss.catchUp.previous) > 0 {
+		// Silo's plan names the first range in the combined playlist.
+		info.MediaGeneration = ss.catchUp.previous[0].info.MediaGeneration
+		info.Origin = ss.catchUp.previous[0].info.Origin
+	}
+	return info, true
 }
 
 // catchUpSearchKey folds a title or query to lower-case letters and digits,

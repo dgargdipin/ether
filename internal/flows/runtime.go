@@ -61,8 +61,24 @@ const (
 	StepUncertain StepStatus = "uncertain"
 )
 
+// flowExecution is the private snapshot of the graph and limits used by a run.
+type flowExecution struct {
+	Graph  Graph      `json:"graph"`
+	Limits FlowLimits `json:"limits"`
+}
+
 // Run is one durable execution of a Flow.
+// eventAdmission carries the trigger/event disposition through the outbox
+// transaction, independently of whether a history row is sampled.
+type eventAdmission struct {
+	id       string
+	inserted bool
+}
+
 type Run struct {
+	admission      *eventAdmission
+	enqueueSeq     int64
+	deadline       time.Time
 	ID             string          `json:"id"`
 	FlowID         string          `json:"flowId"`
 	FlowName       string          `json:"flowName,omitempty"`
@@ -85,6 +101,7 @@ type Run struct {
 	WakeAt         time.Time       `json:"wakeAt,omitzero"`
 	LeaseOwner     string          `json:"-"`
 	LeaseUntil     time.Time       `json:"-"`
+	execution      *flowExecution  // May contain action secrets. Keep it out of the API and run context.
 }
 
 // RunStep is one recorded node execution inside a Run.
@@ -143,18 +160,21 @@ type RunFilter struct {
 
 // TestRunRequest configures POST /api/flows/{id}/test.
 type TestRunRequest struct {
-	FlowID  string          `json:"flowId,omitempty"`
-	Graph   *Graph          `json:"graph,omitempty"` // optional unsaved draft override
-	DryRun  bool            `json:"dryRun"`
-	Event   events.Envelope `json:"event,omitempty"`
-	Inputs  map[string]any  `json:"inputs,omitempty"`
-	Trigger NodeKind        `json:"trigger,omitempty"`
+	FlowID        string          `json:"flowId,omitempty"`
+	Graph         *Graph          `json:"graph,omitempty"`  // optional unsaved draft override
+	Limits        *FlowLimits     `json:"limits,omitempty"` // nil uses the saved or default limits
+	DryRun        bool            `json:"dryRun"`
+	Event         events.Envelope `json:"event,omitempty"`
+	Inputs        map[string]any  `json:"inputs,omitempty"`
+	Trigger       NodeKind        `json:"trigger,omitempty"`
+	TriggerNodeID string          `json:"triggerNodeId,omitempty"`
 }
 
 // TestRunResult returns the complete trace of a synchronous test run.
 type TestRunResult struct {
-	Run   Run       `json:"run"`
-	Steps []RunStep `json:"steps"`
+	Run     Run       `json:"run"`
+	Steps   []RunStep `json:"steps"`
+	NoMatch bool      `json:"noMatch,omitempty"`
 }
 
 // Store is the durable persistence contract shared by the Flow runtime and
@@ -186,6 +206,9 @@ type Store interface {
 	RecordWindowEvent(ctx context.Context, flowID, nodeID, groupKey string, at time.Time, window time.Duration, resetAt int) (count int, reached bool, err error)
 	// CheckDedupe records/checks logic.dedupe state and reports whether this key passes.
 	CheckDedupe(ctx context.Context, flowID, nodeID, dedupeKey string, at time.Time, cooldown time.Duration, maxPerWindow int) (allowed bool, hits int, err error)
+
+	loadRunFlow(ctx context.Context, run Run) (*Flow, error)
+	completeLogicStep(ctx context.Context, step *RunStep, run Run, owner string, mutation logicMutation, finish func(int, bool) (Run, error)) error
 
 	PruneHistory(ctx context.Context, olderThan time.Time, maxRuns int) (int64, error)
 }

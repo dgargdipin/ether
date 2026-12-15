@@ -306,3 +306,11 @@ func TestPaletteConversion(t *testing.T) {
 		t.Fatal("contrast 0 must be transparent")
 	}
 }
+
+func TestDecodeSPURejectsSizeShorterThanHeader(t *testing.T) {
+	for _, size := range []byte{1, 2, 3} {
+		if _, err := DecodeSPU([]byte{0, size, 0, 4}); err == nil {
+			t.Errorf("accepted SPU size %d", size)
+		}
+	}
+}

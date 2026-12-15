@@ -10,7 +10,7 @@ import (
 )
 
 func TestPluginSortTitleBackfillAndCheapTotal(t *testing.T) {
-	s, db := openTestService(t, Options{})
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 	ctx := context.Background()
 	decl := sampleBookDecl()
 	const libID core.LibraryID = 55

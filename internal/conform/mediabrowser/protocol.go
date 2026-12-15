@@ -113,6 +113,12 @@ func (p *Protocol) Clients() map[string]conform.Client {
 	}
 	return out
 }
+
+// RequestOnly identifies a replay supplied without a reference response.
+func (p *Protocol) RequestOnly(profile string) bool {
+	return p.profiles[profile].ProfileStatus == "request-only"
+}
+
 func (p *Protocol) Corpus(profile string) []conform.Request {
 	v, ok := p.profiles[profile]
 	if !ok {
@@ -360,10 +366,8 @@ func (p *Protocol) Fetch(ctx context.Context, c *http.Client, base, token string
 			if !boundedRange(rangeValue) {
 				return conform.Response{}, fmt.Errorf("captured range is not bounded to 65536 bytes")
 			}
-		case "start":
-			rangeValue = "bytes=0-65535"
-		case "suffix":
-			rangeValue = "bytes=-65536"
+		case "start", "suffix":
+			rangeValue = conform.BinaryProbeRange(r.RangeKind, 0)
 		case "middle":
 			preflight := req.Clone(ctx)
 			preflight.Header = preflight.Header.Clone()
@@ -372,18 +376,12 @@ func (p *Protocol) Fetch(ctx context.Context, c *http.Client, base, token string
 			if e != nil {
 				return conform.Response{}, fmt.Errorf("range preflight failed (%T)", e)
 			}
-			var first, last, total int64
-			_, parseErr := fmt.Sscanf(probe.Header.Get("Content-Range"), "bytes %d-%d/%d", &first, &last, &total)
+			first, last, total, parseErr := conform.ParseContentRange(probe.Header.Get("Content-Range"))
 			probe.Body.Close()
-			if probe.StatusCode != http.StatusPartialContent || parseErr != nil || first != 0 || last != 0 || total <= 0 {
+			if probe.StatusCode != http.StatusPartialContent || parseErr != nil || first != 0 || last != 0 {
 				return conform.Response{}, fmt.Errorf("range preflight returned invalid Content-Range")
 			}
-			start := total / 2
-			end := start + 65535
-			if end >= total {
-				end = total - 1
-			}
-			rangeValue = fmt.Sprintf("bytes=%d-%d", start, end)
+			rangeValue = conform.BinaryProbeRange(r.RangeKind, total)
 		default:
 			return conform.Response{}, fmt.Errorf("invalid range kind")
 		}
@@ -409,18 +407,17 @@ func (p *Protocol) Fetch(ctx context.Context, c *http.Client, base, token string
 		return conform.Response{}, err
 	}
 	if r.RangeKind != "" {
-		var defect *conform.ReferenceDefect
-		truncated := false
-		observedLength := len(body)
+		result := conform.Response{
+			Status: resp.StatusCode, Headers: resp.Header, Kind: "binary-range",
+			RangeKind: r.RangeKind, BodyLength: int64(len(body)), RequestRange: rangeValue,
+		}
 		if len(body) > 65536 {
-			var first, last, total int64
-			_, parseErr := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes %d-%d/%d", &first, &last, &total)
-			if p.Dialect != "emby" || r.RangeKind != "suffix" || resp.StatusCode != http.StatusPartialContent || len(body) != 65537 || resp.Header.Get("Content-Length") != "65537" || parseErr != nil || first != 0 || last != 65536 || total <= 65537 {
+			if p.Dialect != "emby" || !conform.IsEmbySuffixRangeDefect(result) {
 				return conform.Response{}, fmt.Errorf("range response exceeds 65536 bytes")
 			}
-			truncated = true
 			body = body[:65536]
-			defect = &conform.ReferenceDefect{ID: "emby-suffix-range-ignored", Detail: "bytes=-65536 was served as bytes 0-65536", Observed: "Emby 4.10.2"}
+			result.Truncated = true
+			result.ReferenceDefect = &conform.ReferenceDefect{ID: "emby-suffix-range-ignored", Detail: "bytes=-65536 was served as bytes 0-65536", Observed: "Emby 4.10.2"}
 		}
 		headers := http.Header{}
 		for _, k := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control"} {
@@ -433,7 +430,9 @@ func (p *Protocol) Fetch(ctx context.Context, c *http.Client, base, token string
 			}
 		}
 		sum := sha256.Sum256(body)
-		return conform.Response{Status: resp.StatusCode, Headers: headers, Kind: "binary-range", RangeKind: r.RangeKind, BodyLength: int64(observedLength), SHA256: hex.EncodeToString(sum[:]), Truncated: truncated, ReferenceDefect: defect, RequestRange: rangeValue}, nil
+		result.Headers = headers
+		result.SHA256 = hex.EncodeToString(sum[:])
+		return result, nil
 	}
 	if len(body) > 16<<20 {
 		return conform.Response{}, fmt.Errorf("response exceeds 16 MiB limit")
@@ -491,6 +490,9 @@ func (p *Protocol) CompareRequest(req conform.Request, reference, target conform
 	if reference.Status == target.Status && len(target.Body) > 0 {
 		p.specOnce.Do(func() {
 			data, err := openapi.CachedSpecManifest(specs.Manifest, p.Dialect, "")
+			if err == nil {
+				data, err = specs.Extend(p.Dialect, data)
+			}
 			if err == nil {
 				p.spec, _ = openapi.Parse(data)
 			}
@@ -733,8 +735,7 @@ func (p *Protocol) Redact(r conform.Response) conform.Response {
 			r.Headers.Del(k)
 		}
 	}
-	var v any
-	if json.Unmarshal(r.Body, &v) == nil {
+	if v, err := conform.DecodeJSON(r.Body); err == nil {
 		v = scrub(v)
 		if b, err := json.Marshal(v); err == nil {
 			r.Body = b

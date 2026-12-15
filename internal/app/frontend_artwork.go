@@ -42,7 +42,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		collectionArt = art
 	}
 	palettes := artworkservice.NewPaletteCache(paletteDB, queue.Submit, now, a.log, func(ctx context.Context, key core.RatingKey, path string) (artworkservice.Palette, error) {
-		return artworkservice.ComputeItemPalette(ctx, images, imageURL, key, path, now(), collectionArt)
+		return artworkservice.ComputeItemPalette(artwork.CachedArtworkOnly(ctx), images, imageURL, key, path, now(), collectionArt)
 	})
 	visibility := experienceVisibility(a.safety, a.catalog.StoredTitle, func(ctx context.Context, titles []core.Title) []core.Title {
 		if a.availability == nil {
@@ -55,7 +55,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		}
 		return a.playback.Sessions()
 	}, []experience.Library{{ID: 1, Type: core.TypeMovie}, {ID: 2, Type: core.TypeShow}})
-	source := &artworkservice.Source{ManualArtworkDB: a.db, ManualArtworkChanged: a.catalog.CatalogueSourcesChanged, OwnerEnabled: func() bool { enabled := a.cfg.Read().Posters.OwnerEnabled; return enabled == nil || *enabled }, PosterGen: func() uint64 { return a.cfg.Read().Posters.Generation }, Assets: &artwork.LocalAssets{}, AssetFolder: func() string { return a.cfg.Read().Posters.AssetFolder }, OwnerDir: filepath.Join(a.opts.DataDir, "artwork", "owner"), Catalog: pluginArtworkTitles{catalog: a.catalog, app: a}, Collections: collections, Playlists: a.playlists, Visibility: visibility, Discovery: a.discoveryFeatures.Frontend(), Images: images, ImageURL: imageURL, Palettes: palettes, Now: now, Raster: artwork.NewSVGRasterizer()}
+	source := &artworkservice.Source{Keep: a.keepArtwork, ManualArtworkDB: a.db, ManualArtworkChanged: a.catalog.CatalogueSourcesChanged, OwnerEnabled: func() bool { enabled := a.cfg.Read().Posters.OwnerEnabled; return enabled == nil || *enabled }, PosterGen: func() uint64 { return a.cfg.Read().Posters.Generation }, Assets: &artwork.LocalAssets{}, AssetFolder: func() string { return a.cfg.Read().Posters.AssetFolder }, OwnerDir: filepath.Join(a.opts.DataDir, "artwork", "owner"), Catalog: pluginArtworkTitles{catalog: a.catalog, app: a}, Collections: collections, Playlists: a.playlists, Visibility: visibility, Discovery: a.discoveryFeatures.Frontend(), Images: images, ImageURL: imageURL, Palettes: palettes, Now: now, Raster: artwork.NewSVGRasterizer()}
 	if a.collections != nil {
 		source.CollectionCards = a.collections.CollectionCardHeaders
 	}
@@ -67,6 +67,9 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		source.Collections = a.spikeLibrary.Collections()
 		source.Playlists = a.spikeLibrary.Playlists()
 		source.Visibility = experienceVisibility(a.safety, nil, nil, a.spikeLibrary.Playback().Sessions, serverLibraries(a.cfg.Read()))
+	} else {
+		source.PersonalItem = a.sharedPersonalArtworkItem
+		source.PersonalPoster = a.readPersonalPoster
 	}
 	if a.episodeorder != nil {
 		source.VirtualSeason = a.episodeorder.CachedVirtualSeason
@@ -81,7 +84,13 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		return surfaceLibraryLive{app: a}.AuthorizeLibraryLiveThumb(ctx, viewer, viewID, path)
 	}
 	source.PluginImage = pluginImages{app: a}.AuthorizePluginImage
+	source.PluginArtworkURL = a.readPluginArtworkURL
 	source.ViewerAvatar = func(ctx context.Context, viewer *core.Viewer) ([]byte, string, error) {
+		if viewer != nil && strings.HasPrefix(viewer.Thumb, "/ether/api/profile-photo/") {
+			_, tag, _ := strings.Cut(strings.TrimPrefix(viewer.Thumb, "/ether/api/profile-photo/"), "/")
+			data, err := a.users.ProfilePhoto(ctx, viewer.ID, tag)
+			return data, "image/png", err
+		}
 		if viewer == nil || viewer.ID <= 0 || viewer.PlexID <= 0 || strings.TrimSpace(viewer.Thumb) == "" {
 			return nil, "", core.ErrNotFound
 		}
@@ -107,12 +116,20 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 	source.Generated = a.titlePosters()
 	source.Collages = &artworkservice.LibraryCollageCache{Dir: filepath.Join(a.opts.DataDir, "cache", "library-collages")}
 	// source.Read binds a copy of source: everything Read uses is set above.
-	metadata := artworkservice.NewMetadataQueue(ctx, a.db, a.users.ActiveUser, source.Read)
+	metadata := artworkservice.NewMetadataQueue(ctx, a.db, a.users.ActiveUser, func(ctx context.Context, req frontend.ArtworkRequest, img frontend.Image, transform frontend.ArtworkTransform) ([]byte, string, error) {
+		if a.fixtureClock() == nil || a.isPersonalLocalKey(req.Item) {
+			ctx = artwork.CachedArtworkOnly(ctx)
+		}
+		return source.Read(ctx, req, img, transform)
+	})
+	if a.images != nil {
+		metadata.RememberHashes = a.images.RememberHashes
+	}
 	if a.spikeLibrary == nil {
 		// Search and list hits with no row keep their artwork facts in
 		// memory: a search page writes nothing.
 		persists := func(ctx context.Context, key core.RatingKey) bool {
-			if key.IsPluginKey() {
+			if key.IsPluginKey() || a.isPersonalLocalKey(key) {
 				return false
 			}
 			return a.catalog.PersistsArtwork(ctx, key)
@@ -122,7 +139,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 			out := make(map[core.RatingKey]bool, len(keys))
 			nonPlugin := make([]core.RatingKey, 0, len(keys))
 			for _, k := range keys {
-				if k.IsPluginKey() {
+				if k.IsPluginKey() || a.isPersonalLocalKey(k) {
 					out[k] = false
 				} else {
 					nonPlugin = append(nonPlugin, k)
@@ -159,19 +176,26 @@ func (a *App) sharedPluginArtworkItem(ctx context.Context, viewer *core.User, _ 
 	if err != nil {
 		return nil, nil, err
 	}
-	if piv.Library.Hidden || !a.pluginsRT.kindCatalog.IsPluginLibraryActive(ctx, piv.Library) {
-		return nil, nil, core.ErrNotFound
-	}
-	if app := core.LiveApp(ctx); app != "" {
-		if _, _, ok := presentLibraryForProtocol(piv.Library.Present, core.Protocol(app), a.pluginsRT.kindCatalog.RootMediaType(ctx, piv.Library)); !ok {
-			return nil, nil, core.ErrNotFound
-		}
-	}
-	if !experience.SectionAllowed(active, int(piv.Library.ID)) || !experience.TitleAllowed(a.safety, active, &piv.Title) {
+	if !a.pluginLibraryGrantsItem(ctx, a.pluginsRT.kindCatalog, active, piv) || !experience.TitleAllowed(a.safety, active, &piv.Title) {
 		return nil, nil, core.ErrNotFound
 	}
 	t := piv.Title
 	return &t, piv.Images, nil
+}
+
+func (a *App) readPluginArtworkURL(ctx context.Context, libraryID core.LibraryID, rawURL string) ([]byte, string, error) {
+	if a.images == nil || a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.mgr == nil {
+		return nil, "", core.ErrNotAvailable
+	}
+	library, err := a.libraries.Get(ctx, libraryID)
+	if err != nil || library.PluginID == "" {
+		return nil, "", core.ErrNotFound
+	}
+	scope, authorize, err := a.pluginsRT.mgr.ArtworkNetworkPolicy(ctx, library.PluginID, rawURL)
+	if err != nil {
+		return nil, "", err
+	}
+	return a.images.GetPluginArtworkURL(ctx, rawURL, scope, authorize)
 }
 
 // serverLibraries preserves the canonical section IDs/order without a Plex server.
@@ -217,6 +241,9 @@ func (p pluginArtworkTitles) StoredTitle(ctx context.Context, key core.RatingKey
 		}
 		t := piv.Title
 		return &t, nil
+	}
+	if p.app != nil && p.app.isPersonalLocalKey(key) {
+		return p.app.personalStoredTitle(ctx, key)
 	}
 	return p.catalog.StoredTitle(ctx, key)
 }

@@ -406,12 +406,12 @@ export function RuleEditor({
     title: string,
     options: { value: Mode; label: string }[],
     picker: React.ReactNode,
-  ) => (
-    <SettingsRow
-      stacked
-      title={title}
-      description={errors[key] ? <span className="text-danger">{errors[key]}</span> : undefined}
-      control={
+  ) => {
+    const props = {
+      stacked: true,
+      title,
+      description: errors[key] ? <span className="text-danger">{errors[key]}</span> : undefined,
+      control: (
         <div className="space-y-2">
           <Segmented
             ariaLabel={title}
@@ -422,9 +422,12 @@ export function RuleEditor({
           />
           {modes[key] === "any" ? null : picker}
         </div>
-      }
-    />
-  );
+      ),
+    };
+    if (key === "libraries") return <SettingsRow setting="rule-libraries" {...props} />;
+    if (key === "viewers") return <SettingsRow setting="rule-viewers" {...props} />;
+    return <SettingsRow setting="rule-devices" {...props} />;
+  };
 
   const preview = draft ? localizedRule(settled(draft)) : null;
   const standing =
@@ -569,8 +572,9 @@ export function RuleEditor({
                 />
                 {positionOptions.length ? (
                   <SettingsRow
+                    setting="rule-position"
                     title={t("Position")}
-                    description={t("Rules are checked from the top.")}
+
                     control={
                       <div className="w-72 max-w-full">
                         <SearchSelect
@@ -589,6 +593,7 @@ export function RuleEditor({
               <SettingsSection title={t("When")}>
                 {locked.library && target?.lockLibrary !== undefined ? (
                   <SettingsRow
+                    setting="rule-libraries"
                     title={t("Library")}
                     control={lockedChip(
                       t("Only {name}", { name: names.library(target.lockLibrary) }),
@@ -631,6 +636,7 @@ export function RuleEditor({
                 )}
                 {locked.viewer && target?.lockViewer !== undefined ? (
                   <SettingsRow
+                    setting="rule-viewers"
                     title={t("Who")}
                     control={lockedChip(
                       t("Only {name}", { name: names.viewer(target.lockViewer) }),
@@ -700,6 +706,7 @@ export function RuleEditor({
                   })(),
                 )}
                 <SettingsRow
+                  setting="rule-where"
                   title={t("Where")}
                   control={
                     <Segmented
@@ -720,6 +727,7 @@ export function RuleEditor({
                   }
                 />
                 <SettingsRow
+                  setting="rule-what"
                   title={t("What")}
                   control={
                     <Segmented
@@ -742,6 +750,7 @@ export function RuleEditor({
           <SettingsSection title={t("Then")}>
             {fallback === "away" ? (
               <SettingsRow
+                setting="rule-away-from-home"
                 stacked
                 title={t("Away from home")}
                 control={
@@ -777,6 +786,7 @@ export function RuleEditor({
             {fallback === "away" && sameAsHome ? null : (
               <>
                 <SettingsRow
+                  setting="rule-profile"
                   title={t("Profile")}
                   description={
                     errors.profile ? (
@@ -814,6 +824,7 @@ export function RuleEditor({
                   }
                 />
                 <SettingsRow
+                  setting="rule-max-resolution"
                   title={t("Max resolution")}
                   description={
                     errors.maxHeight ? (
@@ -831,6 +842,7 @@ export function RuleEditor({
                   }
                 />
                 <SettingsRow
+                  setting="rule-max-bitrate"
                   title={t("Max bitrate")}
                   description={
                     errors.maxBitrateKbps ? (
@@ -871,6 +883,7 @@ export function RuleEditor({
                   }
                 />
                 <SettingsRow
+                  setting="rule-audio"
                   title={t("Audio")}
                   control={
                     <Segmented

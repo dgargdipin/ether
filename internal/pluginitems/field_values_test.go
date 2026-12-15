@@ -16,7 +16,7 @@ import (
 
 func TestFieldValuesPagingFoldedSearchDeclaredAndPlans(t *testing.T) {
 	ctx := context.Background()
-	s, db := openTestService(t, Options{})
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 	const libID core.LibraryID = 91
 	decl := plugins.MediaKindMeta{
 		Key:     "book",

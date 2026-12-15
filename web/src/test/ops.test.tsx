@@ -262,6 +262,21 @@ describe("startup page", () => {
     expect(await screen.findByRole("link", { name: "Ether home" }, LONG)).toBeInTheDocument();
   }, 25_000);
 
+  it("shows why the start failed only after the owner signs in", async () => {
+    renderApp("/", { startup: "failed:migration_failed" });
+    expect(await screen.findByText("The database couldn't be updated")).toBeInTheDocument();
+    await screen.findByRole("tab", { name: "Password" });
+    expect(screen.queryByText("Technical details")).not.toBeInTheDocument();
+    expect(screen.queryByText(/no such column/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "correct horse battery" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByText("Technical details", {}, LONG)).toBeInTheDocument();
+    expect(screen.getByText("migration playback/9: no such column: resume_ms")).toBeInTheDocument();
+  }, 20_000);
+
   it("signs in with the one-time recovery code and offers to undo the last restore", async () => {
     const { fake } = renderApp("/", {
       startup: "failed:migration_failed",

@@ -58,6 +58,7 @@ type PlaybackStreamContext struct {
 
 // PlaybackViewerContext describes the viewer and their current concurrency state.
 type PlaybackViewerContext struct {
+	DisplayName       string   `json:"displayName,omitempty" event:"label=Viewer display name;pii;example=Sam"`
 	ID                int64    `json:"id,omitempty" event:"label=Viewer ID;example=42"`
 	Username          string   `json:"username,omitempty" event:"label=Viewer username;pii;example=alex"`
 	Role              string   `json:"role,omitempty" event:"label=Viewer role;enum=owner|viewer;example=viewer"`
@@ -171,12 +172,19 @@ type PlaybackSessionCompletedPayload struct {
 
 // PlaybackSessionFailedPayload is emitted when playback fails to start or continue.
 type PlaybackSessionFailedPayload struct {
-	SessionID string `json:"sessionId,omitempty" event:"label=Session ID;example=sess_01"`
-	PlayID    string `json:"playId,omitempty" event:"label=Play ID;example=play_01"`
-	Stage     string `json:"stage,omitempty" event:"label=Failure stage;example=open"`
-	Error     string `json:"error" event:"label=Error message;example=all releases failed verification"`
-	ReleaseID string `json:"releaseId,omitempty" event:"label=Release ID;example=rel_01"`
-	Indexer   string `json:"indexer,omitempty" event:"label=Indexer;example=NZBGeek"`
+	OtherCopiesTried bool   `json:"otherCopiesTried,omitempty" event:"label=Other copies tried"`
+	Pictured         bool   `json:"pictured,omitempty" event:"label=Playback showed a picture"`
+	QualityProfile   string `json:"qualityProfile,omitempty" event:"label=Quality profile"`
+	RequestedAtMS    int64  `json:"requestedAtMs,omitempty" event:"label=Playback requested at;unit=ms"`
+	ReasonCode       string `json:"reasonCode,omitempty" event:"label=Reason code;example=unreleased"`
+	Reason           string `json:"reason,omitempty" event:"label=Reason;example=not released until 12 Dec 2026"`
+	ReleaseDate      string `json:"releaseDate,omitempty" event:"label=Release date;example=2026-12-12"`
+	SessionID        string `json:"sessionId,omitempty" event:"label=Session ID;example=sess_01"`
+	PlayID           string `json:"playId,omitempty" event:"label=Play ID;example=play_01"`
+	Stage            string `json:"stage,omitempty" event:"label=Failure stage;example=open"`
+	Error            string `json:"error" event:"label=Error message;example=all releases failed verification"`
+	ReleaseID        string `json:"releaseId,omitempty" event:"label=Release ID;example=rel_01"`
+	Indexer          string `json:"indexer,omitempty" event:"label=Indexer;example=NZBGeek"`
 	PlaybackSessionContext
 }
 
@@ -294,12 +302,13 @@ type PlaybackAdmissionDeniedPayload struct {
 	Reason    string `json:"reason" event:"label=Denial reason;example=bedtime quiet hours active"`
 }
 
-// PlaybackTranscodeFallbackPayload is emitted when hardware transcoding falls back to software.
+// PlaybackTranscodeFallbackPayload is emitted when hardware transcoding changes devices or falls back to software.
 type PlaybackTranscodeFallbackPayload struct {
 	SessionID        string `json:"sessionId" event:"label=Session ID;example=sess_01"`
 	PlayID           string `json:"playId,omitempty" event:"label=Play ID;example=play_01"`
 	FromHWAccel      string `json:"fromHWAccel" event:"label=Previous hardware accelerator;example=videotoolbox"`
 	ToEncoder        string `json:"toEncoder" event:"label=Fallback encoder;example=libx264"`
+	ToHWAccel        string `json:"toHWAccel,omitempty" event:"label=Replacement hardware accelerator;example=NVIDIA NVENC"`
 	Reason           string `json:"reason" event:"label=Fallback reason;example=hardware encoder session init failed"`
 	ActiveTranscodes int    `json:"activeTranscodes,omitempty" event:"label=Active transcodes;example=2"`
 }
@@ -453,7 +462,7 @@ func RegisterPlaybackSchemas(r *Registry) {
 		Version:     1,
 		Domain:      "playback",
 		Label:       "Transcode hardware fallback",
-		Description: "Emitted when hardware-accelerated transcoding falls back to software encoding or decoding.",
+		Description: "Emitted when hardware-accelerated transcoding switches graphics devices or falls back to software encoding or decoding.",
 		Owner:       OwnerBuiltin,
 	})
 }

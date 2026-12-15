@@ -126,10 +126,6 @@ func SupportsDVProfile(c core.ClientCaps, profile int) bool {
 	return slices.Contains(ClientPolicyFor(c).DolbyVisionProfiles, profile)
 }
 
-func supportsSubtitle(c core.ClientCaps, codec string) bool {
-	return slices.Contains(ClientPolicyFor(c).SubtitleCodecs, codec)
-}
-
 // ApplyForcedOverrides applies device edits (including registry device rows)
 // and forced app edits over runtime declarations.
 func ApplyForcedOverrides(c core.ClientCaps, model string, overrides []core.ClientCapabilityOverride) core.ClientCaps {

@@ -48,7 +48,7 @@ func TestGateSeedPublishesAndResumesWithoutHidingRetainedEvidence(t *testing.T) 
 	}
 	newService := func(check func(context.Context, *core.Title) (string, error)) *Service {
 		t.Helper()
-		s, err := New(Deps{DB: db, Config: func() config.Config { return cfg }, Feeds: &fakeFeeds{},
+		s, err := New(Deps{DB: db, Config: func() config.Config { return cfg }, Feeds: &fakeFeeds{sources: []core.ReleaseFeed{{ID: "feed", Supported: true}}},
 			Catalog: c, Validator: &gateSeedValidator{check: check}, Now: func() time.Time { return now }, Async: true})
 		if err != nil {
 			t.Fatal(err)
@@ -107,5 +107,90 @@ func TestGateSeedPublishesAndResumesWithoutHidingRetainedEvidence(t *testing.T) 
 	browse(resumed, gateSeedBatch)
 	if len(resumed.FilterDiscovery(ctx, []core.Title{*lastTitle})) != 0 {
 		t.Fatal("detail retained provisional admission after seeding completed")
+	}
+}
+
+func TestGateUpgradeCarriesOldAdmissionsWithoutGrabs(t *testing.T) {
+	x := setup(t)
+	t.Cleanup(x.s.Close)
+	ctx := t.Context()
+	x.c.Availability.Monitor = false
+	x.c.Availability.Verify = true
+	x.c.Availability.MovieMode = config.ModePlayable
+
+	c, err := catalog.New(x.s.db, nil, x.c.Catalog, nil, catalog.WithNow(func() time.Time { return x.now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.s.d.Catalog = c
+
+	// Reproduce the configuration before the upgrade installed the default
+	// chapters ranking preference, which does not change which copies qualify.
+	x.c.Quality.FormatDefaults = 0
+	for _, profile := range x.c.Quality.Profiles {
+		delete(profile.CustomFormatScores, core.FormatChapters)
+	}
+	oldPolicy := x.s.currentGatePolicy()
+	movies := []core.Title{x.cat.titles[core.MovieKey(1)], {
+		Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Earlier admission", Released: x.now.Add(-time.Hour),
+	}}
+	for i, movie := range movies {
+		if err := c.UpsertTitle(ctx, movie, true); err != nil {
+			t.Fatal(err)
+		}
+		policy := oldPolicy
+		if i == 1 {
+			// A server already upgraded to 0.4.0 can have an admission only
+			// under an even older policy, absent from the immediately prior one.
+			policy = "pre-0.4.0"
+		}
+		if err := x.s.openGate(ctx, policy, movie.Key, x.f.sources[0].ID, x.now.Unix()); err != nil {
+			t.Fatal(err)
+		}
+		release := x.release(fmt.Sprint(i))
+		release.Name = movie.Title
+		if err := x.s.remember(ctx, x.f.sources[0], movie, release, x.s.policy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	x.c.Quality.FormatDefaults = 1
+	for i := range x.c.Quality.Profiles {
+		profile := &x.c.Quality.Profiles[i]
+		if profile.CustomFormatScores == nil {
+			profile.CustomFormatScores = make(map[string]int)
+		}
+		profile.CustomFormatScores[core.FormatChapters] = core.ChaptersScore
+	}
+	newPolicy := x.s.currentGatePolicy()
+	if newPolicy == oldPolicy {
+		t.Fatal("adding the default preference did not change the policy hash")
+	}
+	assertVisible := func() {
+		t.Helper()
+		f, err := x.s.PagingFilter(ctx, core.Filter{Type: core.TypeMovie})
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, err := c.Browse(ctx, core.BrowseQuery{Filter: f, Sort: core.SortTitle, Limit: 10})
+		if err != nil || page.Total != len(movies) {
+			t.Fatalf("browse total=%d want=%d error=%v", page.Total, len(movies), err)
+		}
+		if got := x.s.FilterDiscovery(ctx, movies); len(got) != len(movies) {
+			t.Fatalf("detail returned %d of %d carried admissions", len(got), len(movies))
+		}
+	}
+	assertVisible()
+	if err := x.s.Cycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertVisible()
+	for _, movie := range movies {
+		if x.s.isGateOpen(ctx, newPolicy, movie.Key) {
+			t.Fatalf("carried title %v was marked freshly verified", movie.Key)
+		}
+	}
+	if grabs := x.s.used(ctx, "grabs"); grabs != 0 || x.v.calls != 0 {
+		t.Fatalf("upgrade spent %d grabs and ran %d remote checks", grabs, x.v.calls)
 	}
 }

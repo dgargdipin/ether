@@ -12,7 +12,9 @@ import (
 )
 
 const delegationPrefix = "ether-cast-"
-const delegationTTL = 15 * time.Minute
+
+// Plex cast receivers reuse the transient token for the whole playback session.
+const delegationTTL = 48 * time.Hour
 
 func init() {
 	store.Register("auth", 3, `

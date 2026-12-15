@@ -73,10 +73,15 @@ func (s *Server) plexPlanRequest(pr *Request, p *playRequest) frontend.PlanReque
 	if caps.ClientID == "" {
 		caps.ClientID = pr.ClientID
 	}
+	var allowTranscoding *bool
+	if p.refuseConversion {
+		allowed := false
+		allowTranscoding = &allowed
+	}
 	return frontend.PlanRequest{
 		Viewer: pr.User, Device: device, Protocol: "plex", Item: p.key, Caps: caps,
 		Intent: frontend.PlayIntent{
-			Options: p.opts, PreferRemux: p.mde, PlaybackID: pr.SessionID, ClientSessionID: p.sessionID,
+			Options: p.opts, PlaybackID: pr.SessionID, ClientSessionID: p.sessionID, AllowTranscoding: allowTranscoding,
 			Hints: &frontend.PlayHints{
 				ManualSubtitle: p.manualSubtitle,
 				Collection:     p.collection, MediaIndex: p.mediaIndex, PartReleaseID: p.partReleaseID,
@@ -133,6 +138,17 @@ func (s *Server) openPlexPlan(ctx context.Context, pr *Request, p *playRequest, 
 	return plan.Decision, nil
 }
 
+// preferAndroidSurroundRemux preserves the audio fallback for unverified
+// sources when the Android streaming player cannot copy the selected surround
+// track. Verified files can use the device's original-file decoder.
+func (p *playRequest) preferAndroidSurroundRemux(pr *Request, ps *frontend.PlaySession) bool {
+	if !p.mde || !plexAndroidClient(pr) || !onDemandSession(ps) || ps.Resolution.HealthVerified {
+		return false
+	}
+	audio := selectedAudioStream(ps.Info, frontend.Decision{AudioStream: p.opts.AudioStream})
+	return audio != nil && frontend.IsSurroundAudioCodec(audio.Codec) && !frontend.SegmentedAudioCopyOK(p.caps, audio.Codec)
+}
+
 // publishBrokerPlayback plans a source that is already open.
 func (s *Server) publishBrokerPlayback(ctx context.Context, pr *Request, p *playRequest, ps *frontend.PlaySession) (frontend.Decision, error) {
 	if ps == nil {
@@ -140,7 +156,7 @@ func (s *Server) publishBrokerPlayback(ctx context.Context, pr *Request, p *play
 	}
 	return s.openPlexPlan(ctx, pr, p, func(context.Context) (frontend.PlanAdmission, error) {
 		return frontend.PlanAdmission{
-			Source: ps, Media: ps.Info, Caps: p.caps, Options: p.opts, PreferRemux: p.mde, Protocol: p.protocol,
+			Source: ps, Media: ps.Info, Caps: p.caps, Options: p.opts, PreferRemux: p.preferAndroidSurroundRemux(pr, ps), Protocol: p.protocol,
 			RemoteMaxBitrateKbps: 0,
 		}, nil
 	})
@@ -152,13 +168,13 @@ func (s *Server) notePlexEncoder(id string, format frontend.StreamFormat, dec fr
 	}
 }
 
-func (s *Server) reportBrokerTimeline(ctx context.Context, pr *Request, key frontend.RatingKey, offset, duration time.Duration, state, transcodeID string) bool {
+func (s *Server) reportBrokerTimeline(ctx context.Context, pr *Request, key frontend.RatingKey, offset, duration time.Duration, state, transcodeID string, startupStall ...bool) bool {
 	rt := s.brokerRuntime()
 	if rt == nil || pr == nil || pr.User == nil || key == 0 {
 		return false
 	}
 	access := s.plexAccess(pr)
-	timeline := frontend.Timeline{PlaybackID: pr.SessionID, Position: offset, Duration: duration, State: state}
+	timeline := frontend.Timeline{PlaybackID: pr.SessionID, Position: offset, Duration: duration, State: state, StartupStalled: len(startupStall) > 0 && startupStall[0]}
 	id, err := rt.PlexSessionForPlayback(ctx, access, key, pr.SessionID, transcodeID)
 	if (err != nil || id == "") && s.playback() != nil {
 		if ps, ok := s.playback().SessionFor(pr.User.ID, pr.ClientID, key); ok && ps != nil {

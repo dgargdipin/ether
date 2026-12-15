@@ -99,7 +99,7 @@ func (s Server) ValidateNodeSettings(database Database) error {
 	if err := ValidateInternalAddress(s.InternalAddress); err != nil {
 		return err
 	}
-	if !s.NodeRoles.FullServer() && !database.IsPostgres() {
+	if !s.NodeRoles.FullServer() && !database.Clustered() {
 		return errors.New("specialist node roles require PostgreSQL")
 	}
 	return nil

@@ -445,7 +445,7 @@ func (s *Store) restoreSources(next *Config, raw Config) error {
 		next.ArrIntegrations[i].normalizeTagIDs()
 	}
 	var err error
-	next.ArrIntegrations, err = restoreSourceRows(next.ArrIntegrations, raw.ArrIntegrations, s.sources.ArrIntegrations, arrSourceID, sourceLockError("arrIntegrations", "", nil))
+	next.ArrIntegrations, err = restoreSourceRows(next.ArrIntegrations, raw.ArrIntegrations, s.sources.ArrIntegrations, arrSourceID, sourceLockError("arrIntegrations", ArrIntegrationsEnv, locks.ArrEnvironment))
 	if err != nil {
 		return err
 	}

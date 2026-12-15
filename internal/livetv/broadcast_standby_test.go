@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -119,4 +121,74 @@ func TestSteadyStandbyAdoptedCloseWithFullBuffer(t *testing.T) {
 		}
 	}
 	t.Fatal("closed standby kept returning frames")
+}
+
+func TestWatchStandbyUsesReserveAndSocketHealth(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// The fake decoder never reads the relay URL. No listener or provider
+		// socket is needed to exercise opening and parking the standby.
+		s := &Service{
+			ctx: ctx, o: Options{Now: time.Now},
+			inputRelay: inputRelay{
+				host: "unused.test", grants: make(map[[32]byte]*inputGrant), bySess: make(map[*session]*inputGrant),
+			},
+		}
+		primary := StreamSource{ID: "primary", URL: "http://provider.test/primary.ts", Enabled: true}
+		backup := StreamSource{ID: "backup", URL: "http://provider.test/backup.ts", Enabled: true}
+		ss := &session{}
+		g := &inputGrant{ctx: ctx}
+		s.inputRelay.health.Store(ss, g)
+		decoder := &providerBroadcastDecoder{}
+		decoder.decodedAt.Store(time.Now().UnixNano())
+		var opens atomic.Int32
+		p := &providerBroadcastPlanner{
+			s: s, channel: Channel{ID: "channel", StreamSources: []StreamSource{primary, backup}},
+			ladder: &steadyLadder{}, format: transcode.RawFormat{FPSNum: 30, FPSDen: 1},
+			attempt: &steadyAttempt{src: primary, link: &steadyLink{ss: ss}, decoder: decoder},
+			runner: &broadcastFakeRunner{decoder: func(context.Context, transcode.DecoderRequest) (transcode.Decoder, error) {
+				opens.Add(1)
+				return &standbyTestDecoder{}, nil
+			}},
+		}
+		defer func() {
+			cancel()
+			synctest.Wait()
+			p.standby.close(s)
+		}()
+		h := UpstreamHealth{Kind: "ts", Connected: true, LiveSocket: true, StallAfter: 12 * time.Second, DataAge: 9 * time.Second, ReserveDepth: 17 * time.Second}
+		g.snap.Store(&healthSnap{h: h})
+		go p.watchStandby(ctx)
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		if opens.Load() != 0 {
+			t.Fatalf("opened %d standbys during a buffered burst pause", opens.Load())
+		}
+
+		h.Connected, h.Stalled, h.DataAge = false, true, 12*time.Second
+		g.snap.Store(&healthSnap{h: h})
+		decoder.decodedAt.Store(time.Now().UnixNano()) // still decoding the buffered reserve
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if opens.Load() != 0 {
+			t.Fatalf("opened %d standbys for a stalled socket with reserve", opens.Load())
+		}
+
+		h.LiveSocket, h.bufferedEOFReconnect = false, true
+		g.snap.Store(&healthSnap{h: h})
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if opens.Load() != 0 {
+			t.Fatalf("opened %d standbys during a buffered EOF reconnect", opens.Load())
+		}
+
+		h.bufferedEOFReconnect = false
+		g.snap.Store(&healthSnap{h: h})
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if opens.Load() != 1 {
+			t.Fatalf("opened %d standbys after the first EOF reconnect failed, want 1", opens.Load())
+		}
+	})
 }

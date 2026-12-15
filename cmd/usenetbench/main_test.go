@@ -72,16 +72,16 @@ func writeJSONFixture(t *testing.T, dir string, m manifest, nzb []byte) {
 
 func TestManifestRejectsGapsAndOversize(t *testing.T) {
 	m := manifest{Version: 1, Size: 4, SHA256: hex.EncodeToString(make([]byte, 32)), Providers: []config.UsenetProvider{{Host: "test"}}, Segments: []segment{{"a", 0, 4}}}
-	if err := validateManifest(m); err != nil {
+	if _, err := validateManifest(m); err != nil {
 		t.Fatal(err)
 	}
 	m.Segments[0].Offset = 1
-	if err := validateManifest(m); err == nil {
+	if _, err := validateManifest(m); err == nil {
 		t.Fatal("accepted gap")
 	}
 	m.Segments[0].Offset = 0
 	m.Segments[0].Size = 5
-	if err := validateManifest(m); err == nil {
+	if _, err := validateManifest(m); err == nil {
 		t.Fatal("accepted oversize part")
 	}
 }

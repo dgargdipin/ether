@@ -62,6 +62,7 @@ func (a *App) pruners() []pruner {
 	add("segcache", a.cache != nil, func(ctx context.Context) (int64, error) { return a.cache.Prune(ctx) })
 	add("watchlist", a.watchlist != nil, func(ctx context.Context) (int64, error) { return a.watchlist.Prune(ctx) })
 	add("notify", a.notifications != nil, func(ctx context.Context) (int64, error) { return a.notifications.Prune(ctx) })
+	add("artwork_cache", a.cfg != nil && a.opts.DataDir != "", a.pruneArtworkCache)
 	add("artwork", a.artwork != nil, func(ctx context.Context) (int64, error) { return a.artwork.Prune(ctx) })
 	add("plex", a.frontends != nil, func(ctx context.Context) (int64, error) { return a.frontends.prune(ctx, "plex") })
 	add("pre-rolls", a.prerolls != nil, func(ctx context.Context) (int64, error) { return 0, a.prerolls.Prune(ctx) })
@@ -89,7 +90,8 @@ func (a *App) runPruners(ctx context.Context) error {
 		n, err := p.prune(ctx)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", p.name, err))
-		} else if n > 0 {
+		}
+		if n > 0 {
 			a.log.Info("pruned stale rows", "component", p.name, "rows", n)
 		}
 	}

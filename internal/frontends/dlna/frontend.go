@@ -6,12 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -86,16 +87,24 @@ func (i *instance) registerRoutes() error {
 		handler      http.HandlerFunc
 	}{
 		{http.MethodGet, "/description.xml", i.description},
-		{http.MethodGet, "/ContentDirectory/description.xml", i.contentDescription},
-		{http.MethodGet, "/ConnectionManager/description.xml", i.connectionDescription},
-		{http.MethodPost, "/ContentDirectory/control", i.contentControl},
-		{http.MethodPost, "/ConnectionManager/control", i.connectionControl},
 		{http.MethodGet, "/sessions/lazy/{tail...}", i.serveLAN},
 		{http.MethodHead, "/sessions/lazy/{tail...}", i.serveLAN},
 		{http.MethodGet, "/images/{id}", i.serveImage},
 		{http.MethodHead, "/images/{id}", i.serveImage},
 	} {
 		if err := i.router.Handle(item.method, item.path, item.handler); err != nil {
+			return err
+		}
+	}
+	for _, svc := range services {
+		if err := i.router.Handle(http.MethodGet, svc.path()+"/description.xml", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeService(w, svc.description())
+		})); err != nil {
+			return err
+		}
+		if err := i.router.Handle(http.MethodPost, svc.path()+"/control", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			svc.control(i, w, r)
+		})); err != nil {
 			return err
 		}
 	}
@@ -112,10 +121,13 @@ func (i *instance) serveLAN(w http.ResponseWriter, r *http.Request) {
 }
 
 type instance struct {
-	host   frontend.Host
-	id     string
-	router *route.Router
-	ssdp   *ssdp
+	host      frontend.Host
+	id        string
+	router    *route.Router
+	ssdp      *ssdp
+	updateMu  sync.Mutex
+	freshness frontend.PageFreshness
+	updateID  uint32
 }
 
 func (i *instance) Handler() http.Handler {
@@ -129,8 +141,10 @@ func (i *instance) Handler() http.Handler {
 		i.router.ServeHTTP(w, r)
 	})
 }
+func (Frontend) ReservedPaths() []string { return []string{"/dlna"} }
+
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: "/dlna"}}
+	return frontend.SharedListenerSpecs(Frontend{}.ReservedPaths())
 }
 func (i *instance) Discovery() []frontend.Announcer { return []frontend.Announcer{i.ssdp} }
 func (i *instance) Status(context.Context) frontend.Status {

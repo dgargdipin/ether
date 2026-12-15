@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -45,20 +46,24 @@ func (a *App) syncSavedProwlarr(ctx context.Context) {
 	if a == nil || a.cfg == nil {
 		return
 	}
-	cfg := a.cfg.Get().Prowlarr
+	saved := a.cfg.Get().Prowlarr
+	cfg := saved
 	cfg.Tags = config.NormalizeProwlarrTags(cfg.Tags)
 	if cfg.Disabled || strings.TrimSpace(cfg.URL) == "" || cfg.APIKey == "" || len(cfg.Tags) == 0 {
 		return
 	}
-	_, _, _, _ = a.syncProwlarr(ctx, cfg, true)
+	_, _, _, _ = a.syncProwlarr(ctx, saved, cfg, true, false)
 }
 
 func (a *App) handleProwlarrStatus(w http.ResponseWriter, r *http.Request) {
+	a.prowlarrMu.Lock()
 	cfg := a.cfg.Get().Prowlarr
+	state, kept := a.prowlarrStatusFor(cfg)
+	a.prowlarrMu.Unlock()
+	cfg.Revision = 0
 	if cfg.APIKey != "" {
 		cfg.APIKey = admin.RedactedSecret
 	}
-	state, kept := a.prowlarrStatus()
 	writeProwlarrJSON(w, http.StatusOK, map[string]any{
 		"config": cfg,
 		"status": state,
@@ -73,7 +78,7 @@ func (a *App) handleProwlarrTags(w http.ResponseWriter, r *http.Request) {
 	if !decodeProwlarr(w, r, &in) {
 		return
 	}
-	cfg := a.resolveProwlarr(in.Config)
+	cfg := a.resolveProwlarr(in.Config, a.cfg.Get().Prowlarr)
 	tags, err := newznab.ListProwlarrTags(r.Context(), cfg, newznab.Options{Logger: a.log.With("component", "prowlarr")})
 	if err != nil {
 		a.writeProwlarrDiscoveryError(w, err)
@@ -93,13 +98,18 @@ func (a *App) handleProwlarrSync(w http.ResponseWriter, r *http.Request) {
 	if !decodeProwlarr(w, r, &in) {
 		return
 	}
-	cfg := a.resolveProwlarr(in.Config)
+	saved := a.cfg.Get().Prowlarr
+	cfg := a.resolveProwlarr(in.Config, saved)
 	if cfg.DailyLimit < 0 || cfg.DailyGrabs < 0 || (cfg.UnlimitedDailyLimit && cfg.DailyLimit > 0) {
 		http.Error(w, "invalid Prowlarr settings", http.StatusBadRequest)
 		return
 	}
-	report, stopped, kept, err := a.syncProwlarr(r.Context(), cfg, in.Import)
+	report, stopped, kept, err := a.syncProwlarr(r.Context(), saved, cfg, in.Import, in.Import)
 	if err != nil {
+		if errors.Is(err, errProwlarrChanged) {
+			http.Error(w, "Prowlarr settings changed. Please try again.", http.StatusConflict)
+			return
+		}
 		var lock *config.OperatorLockError
 		if errors.As(err, &lock) {
 			http.Error(w, lock.Error(), http.StatusForbidden)
@@ -113,7 +123,7 @@ func (a *App) handleProwlarrSync(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			writeProwlarrJSON(w, http.StatusOK, map[string]any{
-				"indexers": a.scopedProwlarrIndexers(cfg),
+				"indexers": report.Indexers,
 				"imported": false,
 				"status":   "unreachable",
 				"kept":     true,
@@ -127,8 +137,9 @@ func (a *App) handleProwlarrSync(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not save indexers", http.StatusInternalServerError)
 		return
 	}
-	if !in.Import && a.savedProwlarrMatches(cfg) {
-		a.noteProwlarrStatus("ok", false)
+	state := "ok"
+	if cfg.Disabled {
+		state = "disabled"
 	}
 	indexers := report.Indexers
 	if indexers == nil {
@@ -144,7 +155,7 @@ func (a *App) handleProwlarrSync(w http.ResponseWriter, r *http.Request) {
 		"imported":               in.Import,
 		"skippedUnknownProtocol": report.SkippedUnknownProtocol,
 		"warnings":               report.Warnings,
-		"status":                 "ok",
+		"status":                 state,
 	}
 	if stopped > 0 {
 		body["stopped"] = stopped
@@ -152,58 +163,83 @@ func (a *App) handleProwlarrSync(w http.ResponseWriter, r *http.Request) {
 	writeProwlarrJSON(w, http.StatusOK, body)
 }
 
-var errProwlarrSave = errors.New("prowlarr: save failed")
+var (
+	errProwlarrSave      = errors.New("prowlarr: save failed")
+	errProwlarrChanged   = errors.New("prowlarr: settings changed during discovery")
+	errProwlarrUnchanged = errors.New("prowlarr: indexers unchanged")
+)
 
-// syncProwlarr reads Prowlarr and, when commit is set, upserts the indexers.
-// With tags chosen, indexers from this Prowlarr that no longer carry one
-// are disabled (they stop being used) but are not deleted. With no tags the
-// update is additive, matching import before tag sync existed.
-// A failed read leaves the stored indexers alone. When a previous set exists,
-// kept is true and status is "unreachable".
-func (a *App) syncProwlarr(ctx context.Context, cfg config.Prowlarr, commit bool) (newznab.ProwlarrDiscovery, int, bool, error) {
-	if cfg.Disabled {
-		if commit {
-			err := a.cfg.Update(func(c *config.Config) error { c.Prowlarr = cfg; return nil })
-			if err != nil {
-				return newznab.ProwlarrDiscovery{}, 0, false, fmt.Errorf("%w: %w", errProwlarrSave, err)
-			}
-			return newznab.ProwlarrDiscovery{}, 0, true, nil
-		}
-		return newznab.ProwlarrDiscovery{}, 0, true, nil
+// syncProwlarr discovers outside the write path. The saved revision is
+// checked in the update itself, including each shared-store retry.
+func (a *App) syncProwlarr(ctx context.Context, expected, cfg config.Prowlarr, commit, ownerSave bool) (newznab.ProwlarrDiscovery, int, bool, error) {
+	var report newznab.ProwlarrDiscovery
+	var discoveryErr error
+	if !cfg.Disabled {
+		report, discoveryErr = newznab.DiscoverProwlarrReport(ctx, cfg, newznab.Options{Logger: a.log.With("component", "prowlarr")})
 	}
-	report, err := newznab.DiscoverProwlarrReport(ctx, cfg, newznab.Options{Logger: a.log.With("component", "prowlarr")})
-	if err != nil {
-		if commit && a.hasLastProwlarrSet(cfg) {
-			a.noteProwlarrStatus("unreachable", true)
-			if a.log != nil {
-				a.log.Warn("prowlarr sync failed; keeping the last indexers", "err", err)
-			}
-			return report, 0, true, err
-		}
-		if commit {
-			a.noteProwlarrStatus("unreachable", false)
-		}
-		return report, 0, false, err
+
+	a.prowlarrMu.Lock()
+	defer a.prowlarrMu.Unlock()
+	current := a.cfg.Read()
+	if !current.Prowlarr.Equal(expected) {
+		return report, 0, false, errProwlarrChanged
 	}
-	if !commit {
-		return report, 0, false, nil
+	sameConnection := expected.APIKey != "" && expected.APIKey == cfg.APIKey &&
+		sameProwlarrBase(expected.URL, cfg.URL)
+	if discoveryErr != nil {
+		if commit && sameConnection && !expected.Disabled {
+			report.Indexers = scopedProwlarrIndexers(current, cfg)
+			a.noteProwlarrStatus(expected, "unreachable", true)
+			a.log.Warn("prowlarr sync failed; keeping the last indexers", "err", discoveryErr)
+			return report, 0, true, discoveryErr
+		}
+		return report, 0, false, discoveryErr
 	}
+
+	cfg.Revision = expected.Revision
+	if ownerSave {
+		cfg.Revision++
+	}
+	var effective []config.Indexer
 	stopped := 0
-	err = a.cfg.Update(func(c *config.Config) error {
-		stopped = applyProwlarrSync(c, cfg, report.Indexers, a.cfg.EnvironmentLock("prowlarr.apiKey") != "")
-		return nil
-	})
-	if err != nil {
-		return report, 0, false, fmt.Errorf("%w: %w", errProwlarrSave, err)
+	linkKey := a.cfg.EnvironmentLock("prowlarr.apiKey") != ""
+	if commit {
+		err := a.cfg.Update(func(c *config.Config) error {
+			if !c.Prowlarr.Equal(expected) {
+				return errProwlarrChanged
+			}
+			if cfg.Disabled {
+				c.Prowlarr = cfg
+			} else {
+				previous := slices.Clone(c.Indexers)
+				effective, stopped = applyProwlarrSync(c, cfg, report.Indexers, linkKey)
+				if !ownerSave && reflect.DeepEqual(previous, c.Indexers) {
+					return errProwlarrUnchanged
+				}
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, errProwlarrUnchanged) {
+			return report, 0, false, fmt.Errorf("%w: %w", errProwlarrSave, err)
+		}
+		if !cfg.Disabled {
+			a.noteProwlarrStatus(cfg, "ok", false)
+		}
+	} else if !cfg.Disabled {
+		current.Indexers = slices.Clone(current.Indexers)
+		effective, stopped = applyProwlarrSync(&current, cfg, report.Indexers, linkKey)
+		if !expected.Disabled && sameConnection {
+			a.noteProwlarrStatus(expected, "ok", false)
+		}
 	}
-	a.noteProwlarrStatus("ok", false)
+	report.Indexers = effective
 	return report, stopped, false, nil
 }
 
 // applyProwlarrSync upserts found into c and records the connection.
 // Tags empty: leave every other indexer as it was.
 // Tags set: disable enabled indexers from this Prowlarr that are not in found.
-func applyProwlarrSync(c *config.Config, cfg config.Prowlarr, found []config.Indexer, linkKey bool) (stopped int) {
+func applyProwlarrSync(c *config.Config, cfg config.Prowlarr, found []config.Indexer, linkKey bool) (effective []config.Indexer, stopped int) {
 	cfg.Tags = config.NormalizeProwlarrTags(cfg.Tags)
 	prefix := newznab.ProwlarrIDPrefix(cfg)
 	byID := map[string]int{}
@@ -214,6 +250,9 @@ func applyProwlarrSync(c *config.Config, cfg config.Prowlarr, found []config.Ind
 	for _, x := range found {
 		kept[x.ID] = true
 		imported := config.IndexerImport{DailyLimit: x.DailyLimit, UnlimitedDailyLimit: x.UnlimitedDailyLimit, DailyGrabs: x.DailyGrabs, Priority: x.Priority, Enabled: x.Enabled, ConnectionKey: linkKey}
+		imported.CategoriesKnown = true
+		imported.MovieCategories = slices.Clone(x.MovieCategories)
+		imported.TVCategories = slices.Clone(x.TVCategories)
 		x.ProwlarrImport = &imported
 		if linkKey {
 			x.APIKey = ""
@@ -222,36 +261,33 @@ func applyProwlarrSync(c *config.Config, cfg config.Prowlarr, found []config.Ind
 			}
 		}
 		if i, ok := byID[x.ID]; ok {
-			c.Indexers[i] = mergeProwlarrIndexer(c.Indexers[i], x)
+			x = mergeProwlarrIndexer(c.Indexers[i], x)
+			c.Indexers[i] = x
 		} else {
 			byID[x.ID] = len(c.Indexers)
 			c.Indexers = append(c.Indexers, x)
 		}
+		effective = append(effective, x)
 	}
 	c.Prowlarr = cfg
 	if len(cfg.Tags) == 0 || prefix == "" {
-		return 0
+		return effective, 0
 	}
 	for i, x := range c.Indexers {
 		if !strings.HasPrefix(x.ID, prefix) || kept[x.ID] || !x.Enabled {
 			continue
 		}
-		// The sync's own stop: re-enabled when the tag comes back.
-		imported := config.IndexerImport{DailyLimit: x.DailyLimit, UnlimitedDailyLimit: x.UnlimitedDailyLimit, DailyGrabs: x.DailyGrabs, Priority: x.Priority}
-		if x.ProwlarrImport != nil {
-			imported = *x.ProwlarrImport
-		}
-		imported.Enabled = false
+		// Re-enable when the tag returns without inventing an import baseline.
 		c.Indexers[i].Enabled = false
-		c.Indexers[i].ProwlarrImport = &imported
+		c.Indexers[i].ProwlarrTagStopped = true
 		stopped++
 	}
-	return stopped
+	return effective, stopped
 }
 
 // mergeProwlarrIndexer updates a stored Prowlarr indexer from a sync's
 // fresh import. The owner's edits in Ether win: a daily limit, grab limit,
-// priority or enabled state that differs from what the previous sync wrote
+// priority, category list or enabled state that differs from what the previous sync wrote
 // (old.ProwlarrImport) is the owner's and is kept; a value the owner never
 // touched follows Prowlarr. With no record of the previous sync (an indexer
 // imported before it was kept), every stored value is kept. Request identity
@@ -268,16 +304,23 @@ func mergeProwlarrIndexer(old, fresh config.Indexer) config.Indexer {
 	if prev == nil || old.Priority != prev.Priority {
 		fresh.Priority = old.Priority
 	}
-	if prev == nil || old.Enabled != prev.Enabled {
+	if !old.ProwlarrTagStopped && (prev == nil || old.Enabled != prev.Enabled) {
 		fresh.Enabled = old.Enabled
 	}
+	if prev == nil || !prev.CategoriesKnown || !slices.Equal(old.MovieCategories, prev.MovieCategories) {
+		fresh.MovieCategories = old.MovieCategories
+	}
+	if prev == nil || !prev.CategoriesKnown || !slices.Equal(old.TVCategories, prev.TVCategories) {
+		fresh.TVCategories = old.TVCategories
+	}
+	fresh.Language = old.Language
+	fresh.KindCategories = old.KindCategories
 	fresh.TimeoutSeconds = old.TimeoutSeconds
 	return fresh
 }
 
-func (a *App) resolveProwlarr(in config.Prowlarr) config.Prowlarr {
+func (a *App) resolveProwlarr(in, stored config.Prowlarr) config.Prowlarr {
 	in.URL = strings.TrimSpace(in.URL)
-	stored := a.cfg.Get().Prowlarr
 	locked := a.cfg.LockedSettings()
 	if slices.Contains(locked, "prowlarr") {
 		return stored
@@ -317,35 +360,13 @@ func (a *App) resolveProwlarr(in config.Prowlarr) config.Prowlarr {
 	return in
 }
 
-func (a *App) savedProwlarrMatches(cfg config.Prowlarr) bool {
-	if a.cfg == nil {
-		return false
-	}
-	stored := a.cfg.Get().Prowlarr
-	return stored.URL != "" && sameProwlarrBase(stored.URL, cfg.URL)
-}
-
-func (a *App) hasLastProwlarrSet(cfg config.Prowlarr) bool {
-	prefix := newznab.ProwlarrIDPrefix(cfg)
-	if prefix == "" || a.cfg == nil {
-		return false
-	}
-	for _, x := range a.cfg.Get().Indexers {
-		if strings.HasPrefix(x.ID, prefix) {
-			return true
-		}
-	}
-	stored := a.cfg.Get().Prowlarr
-	return stored.APIKey != "" && sameProwlarrBase(stored.URL, cfg.URL)
-}
-
-func (a *App) scopedProwlarrIndexers(cfg config.Prowlarr) []config.Indexer {
+func scopedProwlarrIndexers(c config.Config, cfg config.Prowlarr) []config.Indexer {
 	prefix := newznab.ProwlarrIDPrefix(cfg)
 	out := []config.Indexer{}
-	if prefix == "" || a.cfg == nil {
+	if prefix == "" {
 		return out
 	}
-	for _, x := range a.cfg.Get().Indexers {
+	for _, x := range c.Indexers {
 		if !strings.HasPrefix(x.ID, prefix) {
 			continue
 		}
@@ -361,16 +382,27 @@ func sameProwlarrBase(a, b string) bool {
 	return strings.TrimRight(strings.TrimSpace(a), "/") == strings.TrimRight(strings.TrimSpace(b), "/")
 }
 
-func (a *App) noteProwlarrStatus(state string, kept bool) {
-	a.prowlarrMu.Lock()
+// Call with prowlarrMu held.
+func (a *App) noteProwlarrStatus(cfg config.Prowlarr, state string, kept bool) {
+	a.prowlarrHealth = cfg
 	a.prowlarrState = state
 	a.prowlarrKept = kept
-	a.prowlarrMu.Unlock()
 }
 
 func (a *App) prowlarrStatus() (state string, kept bool) {
 	a.prowlarrMu.Lock()
 	defer a.prowlarrMu.Unlock()
+	return a.prowlarrStatusFor(a.cfg.Get().Prowlarr)
+}
+
+// Call with prowlarrMu held, using the same snapshot returned to the caller.
+func (a *App) prowlarrStatusFor(cfg config.Prowlarr) (state string, kept bool) {
+	if cfg.Disabled {
+		return "disabled", false
+	}
+	if !cfg.Equal(a.prowlarrHealth) {
+		return "", false
+	}
 	return a.prowlarrState, a.prowlarrKept
 }
 

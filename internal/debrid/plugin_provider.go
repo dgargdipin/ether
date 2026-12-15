@@ -27,6 +27,8 @@ func (s *Service) RegisterPluginProvider(pluginID, name string, p Provider) {
 	if p != nil {
 		e := newEntry(config.DebridProvider{ID: id, Name: name, Kind: "plugin:" + pluginID, Enabled: true, Priority: 1000}, s.slotsFor(providerParallel))
 		e.p = p
+		e.api = &accountPacer{identity: id, kind: e.config().Kind, now: s.now, onPause: s.publishAccountPause}
+		e.api.setLabel(displayName(e.config()))
 		s.plugins[id] = e
 		next = append(next, e)
 	}

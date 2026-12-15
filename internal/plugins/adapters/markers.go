@@ -77,6 +77,9 @@ func AttachMarkers(ctx context.Context, mgr *plugins.Manager, svc *markers.Servi
 		done:     make(chan struct{}),
 	}
 	mgr.OnSync(b.sync)
+	mgr.OnUninstall(func(ctx context.Context, id string) {
+		_ = b.svc.DeletePlugin(ctx, extend.PluginID(id, "markers"))
+	})
 	go b.run(ctx)
 	return b
 }
@@ -106,7 +109,7 @@ func (b *MarkerBridge) sync(ctx context.Context, r plugins.Record) {
 		delete(b.active, r.ID)
 	}
 	enabled := b.active[r.ID]
-	if !enabled {
+	if !enabled && !r.Removed {
 		_ = b.svc.DeletePlugin(ctx, extend.PluginID(r.ID, "markers"))
 	}
 	b.mu.Unlock()

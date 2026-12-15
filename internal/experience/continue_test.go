@@ -46,6 +46,22 @@ func TestContinueAdvancesAndPreservesRecency(t *testing.T) {
 	}
 }
 
+func TestContinueIncludesPausedRewatch(t *testing.T) {
+	key := core.MovieKey(42)
+	status := core.WatchStatus{Key: key, ViewCount: 1, ViewOffset: 20 * time.Minute, Duration: time.Hour}
+	c := Continue{
+		State: continueState{statuses: []core.WatchStatus{status}},
+		GetTitles: func(context.Context, []core.RatingKey) []core.Title {
+			return []core.Title{{Key: key, Type: core.TypeMovie}}
+		},
+		Visible: func(context.Context, *core.User, *core.Title) bool { return true },
+	}
+	titles, watch := c.InProgress(context.Background(), &core.User{ID: 1}, core.TypeMovie, 1)
+	if len(titles) != 1 || titles[0].Key != key || watch[key] != status {
+		t.Fatalf("rewatch did not resume: %+v %+v", titles, watch)
+	}
+}
+
 func TestContinueFiltersBeforeDedupeAndLimit(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	hidden := core.EpisodeKey(42, 1, 1)
@@ -61,7 +77,7 @@ func TestContinueFiltersBeforeDedupeAndLimit(t *testing.T) {
 		}
 		return titles
 	}}
-	candidates := []core.Title{{Key: hidden, Type: core.TypeEpisode, Adult: true}, {Key: unavailable, Type: core.TypeEpisode}, {Key: visible, Type: core.TypeEpisode}}
+	candidates := []core.Title{{Key: hidden, Type: core.TypeEpisode, Season: 1, Adult: true}, {Key: unavailable, Type: core.TypeEpisode, Season: 1}, {Key: visible, Type: core.TypeEpisode, Season: 1}}
 	c := Continue{State: s, Now: func() time.Time { return now }, GetTitles: func(context.Context, []core.RatingKey) []core.Title { return candidates }, Visible: visibility.Visible, SectionAllowed: func(*core.User, core.MediaType) bool { return true }}
 	got, state := c.InProgress(context.Background(), &core.User{ID: 1}, core.TypeShow, 1)
 	if len(got) != 1 || got[0].Key != visible {
@@ -79,7 +95,7 @@ func TestContinueHiddenResumeDoesNotSuppressNext(t *testing.T) {
 	next := core.EpisodeKey(42, 1, 3)
 	s := continueState{statuses: []core.WatchStatus{{Key: hidden, LastViewedAt: now}}, history: []core.HistoryEntry{{Key: prior, Completed: true, ViewedAt: now}}, values: map[core.RatingKey]core.WatchStatus{prior: {ViewCount: 1}}}
 	c := Continue{State: s, Now: func() time.Time { return now }, GetTitles: func(context.Context, []core.RatingKey) []core.Title {
-		return []core.Title{{Key: hidden, Type: core.TypeEpisode}}
+		return []core.Title{{Key: hidden, Type: core.TypeEpisode, Season: 1}}
 	}, NextEpisode: func(context.Context, core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: next, Type: core.TypeEpisode, Season: 1}, nil
 	}, Visible: func(_ context.Context, _ *core.User, t *core.Title) bool { return t.Key != hidden }, SameDayUnavailable: func(context.Context, *core.Title) bool { return false }, SectionAllowed: func(*core.User, core.MediaType) bool { return true }}
@@ -99,7 +115,7 @@ func TestContinueHonorsInheritedPolicyAndActiveSource(t *testing.T) {
 	}, FilterAvailable: func(_ context.Context, titles []core.Title) []core.Title { return nil }, Sessions: func() []*core.PlaySession {
 		return []*core.PlaySession{{UserID: 1, Key: denied}, {UserID: 1, Key: active}}
 	}}
-	titles := []core.Title{{Key: denied, Type: core.TypeEpisode, ShowKey: core.ShowKey(42)}, {Key: active, Type: core.TypeEpisode, ShowKey: core.ShowKey(43)}}
+	titles := []core.Title{{Key: denied, Type: core.TypeEpisode, Season: 1, ShowKey: core.ShowKey(42)}, {Key: active, Type: core.TypeEpisode, Season: 1, ShowKey: core.ShowKey(43)}}
 	c := Continue{State: s, Now: func() time.Time { return now }, GetTitles: func(context.Context, []core.RatingKey) []core.Title { return titles }, Visible: v.Visible, SectionAllowed: func(*core.User, core.MediaType) bool { return true }}
 	got, state := c.InProgress(context.Background(), &core.User{ID: 1}, core.TypeShow, 10)
 	if len(got) != 1 || got[0].Key != active || len(state) != 1 {
@@ -159,7 +175,7 @@ func TestContinueBackfillStopsAtBound(t *testing.T) {
 
 func TestPrioritizeFavoriteShowsStableAndEmptyParity(t *testing.T) {
 	showA, showB := core.ShowKey(1), core.ShowKey(2)
-	titles := []core.Title{{Key: core.EpisodeKey(1, 1, 1), Type: core.TypeEpisode, ShowKey: showA}, {Key: core.MovieKey(3), Type: core.TypeMovie}, {Key: core.EpisodeKey(2, 1, 1), Type: core.TypeEpisode, ShowKey: showB}, {Key: core.EpisodeKey(2, 1, 2), Type: core.TypeEpisode, ShowKey: showB}}
+	titles := []core.Title{{Key: core.EpisodeKey(1, 1, 1), Type: core.TypeEpisode, Season: 1, ShowKey: showA}, {Key: core.MovieKey(3), Type: core.TypeMovie}, {Key: core.EpisodeKey(2, 1, 1), Type: core.TypeEpisode, Season: 1, ShowKey: showB}, {Key: core.EpisodeKey(2, 1, 2), Type: core.TypeEpisode, Season: 1, ShowKey: showB}}
 	original := append([]core.Title(nil), titles...)
 	PrioritizeFavoriteShows(titles, nil)
 	for i := range titles {
@@ -183,7 +199,7 @@ func TestContinueFavoriteShowPrecedesNewerProgressAndRetainsGroupOrder(t *testin
 	svc := Continue{State: continueState{statuses: statuses}, Now: func() time.Time { return now }, GetTitles: func(_ context.Context, keys []core.RatingKey) []core.Title {
 		out := make([]core.Title, 0, len(keys))
 		for _, k := range keys {
-			out = append(out, core.Title{Key: k, Type: core.TypeEpisode, ShowKey: core.ShowKey(k.TMDB())})
+			out = append(out, core.Title{Key: k, Type: core.TypeEpisode, Season: 1, ShowKey: core.ShowKey(k.TMDB())})
 		}
 		return out
 	}, Visible: func(context.Context, *core.User, *core.Title) bool { return true }, SectionAllowed: func(*core.User, core.MediaType) bool { return true }}
@@ -239,13 +255,13 @@ func TestContinueShelfFiltersBeforeOverflow(t *testing.T) {
 		t.Fatalf("items=%v state=%v more=%v", items, state, more)
 	}
 	c.Filter = func(_ context.Context, got *core.User, items []core.Title) []core.Title {
-		if got != viewer || len(items) != 2 {
+		if got != viewer || len(items) != 3 {
 			t.Fatalf("wrong preference input: %v %v", got, items)
 		}
 		return items[1:]
 	}
 	items, _, more = c.Shelf(context.Background(), viewer, core.TypeMovie, 1)
-	if len(items) != 1 || items[0].Key != keys[1] || more {
+	if len(items) != 1 || items[0].Key != keys[1] || !more {
 		t.Fatalf("filtered items=%v more=%v", items, more)
 	}
 }

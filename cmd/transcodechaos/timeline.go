@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/mediaproc"
 )
@@ -33,30 +32,6 @@ type timelineCheck struct {
 	offset          float64
 	hasOffset       bool
 	discontinuities map[int]bool
-}
-
-func discontinuities(playlist string) map[int]bool {
-	result := map[int]bool{}
-	pending := false
-	for _, line := range strings.Split(playlist, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "#EXT-X-DISCONTINUITY" {
-			pending = true
-			continue
-		}
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if pending {
-			base := line[strings.LastIndex(line, "/")+1:]
-			base = strings.SplitN(base, ".", 2)[0]
-			if n, err := strconv.Atoi(base); err == nil {
-				result[n] = true
-			}
-			pending = false
-		}
-	}
-	return result
 }
 
 func (c *timelineCheck) check(ctx context.Context, fp, path string, n int) error {

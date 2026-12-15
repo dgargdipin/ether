@@ -22,6 +22,9 @@ import (
 
 // fakeFlowStore is an in-memory flows.Store for API tests.
 type fakeFlowStore struct {
+	// Store supplies the engine-internal durable step method, which the
+	// admin handlers never reach.
+	flows.Store
 	mu     sync.Mutex
 	flows  map[string]*flows.Flow
 	hashes map[string]string // token hash -> flow ID

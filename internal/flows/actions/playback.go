@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"sort"
 	"strings"
 	"time"
@@ -64,9 +65,7 @@ func NewPlaybackStopSession(deps Deps) flows.ActionHandler {
 		sessionID := strings.TrimSpace(paramString(params, "sessionId", ""))
 		viewerID := strings.TrimSpace(paramString(params, "viewerId", correlationViewerID(actx)))
 		message := strings.TrimSpace(paramString(params, "message", defaultStopSessionMessage))
-		if len(message) > 500 {
-			message = string([]rune(message)[:500])
-		}
+		message = textclip.Runes(message, 500)
 		excludeSessionID := strings.TrimSpace(paramString(params, "excludeSessionId", ""))
 		excludeTags := paramStringList(params, "excludeViewerTags")
 		minPausedMs, _, err := paramInt64(params, "minPausedMs", 0)

@@ -3,7 +3,11 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"image"
+	"image/jpeg"
 	"os"
 	"path/filepath"
 	"slices"
@@ -608,6 +612,7 @@ func TestThumbnailsInspectorCoverageAndSeekIslands(t *testing.T) {
 
 type previewBatchRunner struct {
 	commands []Command
+	failCopy bool
 }
 
 func (r *previewBatchRunner) Start(Command) (Process, error) {
@@ -616,6 +621,9 @@ func (r *previewBatchRunner) Start(Command) (Process, error) {
 
 func (r *previewBatchRunner) Run(_ context.Context, cmd Command) error {
 	r.commands = append(r.commands, cmd)
+	if r.failCopy {
+		return errors.New("cannot read preview input")
+	}
 	for _, arg := range cmd.Args {
 		switch filepath.Ext(arg) {
 		case ".mkv":
@@ -625,12 +633,35 @@ func (r *previewBatchRunner) Run(_ context.Context, cmd Command) error {
 				}
 			}
 		case ".jpg":
-			if err := os.WriteFile(arg, fakeJPEG(77, 48), 0600); err != nil {
+			var frame bytes.Buffer
+			if err := jpeg.Encode(&frame, image.NewGray(image.Rect(0, 0, 8, 8)), nil); err != nil {
+				return err
+			}
+			if err := os.WriteFile(arg, frame.Bytes(), 0600); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func TestSequentialFindroidPrefetchRetainsFarWindow(t *testing.T) {
+	const interval = 10 * time.Second
+	source := core.TrickplaySource{InputURL: "fixture"}
+	request := func(index int) core.TrickplaySource {
+		src := source
+		src.Request = &core.TrickplayRequest{EarlyFrame: true, Start: time.Duration(index*10) * interval, Slots: 10}
+		return src
+	}
+	job := thumbJob{source: request(0)}
+	for index := 1; index <= 61; index++ {
+		job.enqueuePreview(request(index), interval)
+	}
+	job.enqueuePreview(request(42), interval)
+	last := job.pending[len(job.pending)-1].Request
+	if len(job.pending) != 1 || last.Start != 100*time.Second || last.Slots != 610 {
+		t.Fatalf("prefetch queue has %d windows and ends at %+v", len(job.pending), last)
+	}
 }
 
 func TestPreviewDemandPersistsOnlyRequestedWindow(t *testing.T) {
@@ -658,6 +689,8 @@ func TestPreviewDemandPersistsOnlyRequestedWindow(t *testing.T) {
 	if _, ok := store.TrickplayFrame(source.ReleaseID, 0); ok {
 		t.Fatal("unrequested minute has a JPEG")
 	}
+	store.SetTrickplayFallback(source.ReleaseID, fakeJPEG(10, 10))
+	store.persistPreview(source.ReleaseID, false)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -669,10 +702,79 @@ func TestPreviewDemandPersistsOnlyRequestedWindow(t *testing.T) {
 	if _, ok := reopened.TrickplayFrame(source.ReleaseID, time.Minute); !ok || len(runner.commands) != 2 {
 		t.Fatal("preview replay did not reuse the durable JPEG")
 	}
+	if _, ok := reopened.TrickplayFrame(source.ReleaseID, 0); ok {
+		t.Fatal("fallback still was restored as a generated preview")
+	}
 	reopened.SetPreviewEnabled(false)
 	reopened.RequestTrickplay(ctx, source)
 	reopened.wg.Wait()
 	if _, ok := reopened.TrickplayFrame(source.ReleaseID, time.Minute); ok || len(runner.commands) != 2 {
 		t.Fatal("disabled previews remained visible or started work")
+	}
+
+	reopened.SetPreviewEnabled(true)
+	runner.failCopy = true
+	source.ReleaseID = "unreadable"
+	source.Info.Duration = 64 * time.Minute
+	source.Request = &core.TrickplayRequest{Start: 2200 * time.Second, Slots: 10}
+	reopened.RequestTrickplay(ctx, source)
+	reopened.wg.Wait()
+	if !reopened.TrickplayFailed(source.ReleaseID, nil) || reopened.TrickplayAvailable(source.ReleaseID) {
+		t.Fatal("unreadable source still advertises previews")
+	}
+	runner.failCopy = false
+	reopened.RequestTrickplay(ctx, source)
+	reopened.wg.Wait()
+	if !reopened.TrickplayFailed(source.ReleaseID, source.Request) {
+		t.Fatal("repeat request revived failed previews")
+	}
+	reopened.CancelTrickplay(source.ReleaseID)
+	reopened.RequestTrickplay(ctx, source)
+	reopened.wg.Wait()
+	if _, ok := reopened.TrickplayFrame(source.ReleaseID, source.Request.Start); !ok {
+		t.Fatal("next playback could not make a late preview")
+	}
+}
+
+// A preview stored before the Matroska seek fix (named without the version
+// prefix) is not restored: the slot is extracted again.
+func TestPreviewDemandRebuildsPreviewsFromBeforeSeekFix(t *testing.T) {
+	ctx := context.Background()
+	runner := &previewBatchRunner{}
+	dir := t.TempDir()
+	options := ThumbOptions{Runner: runner, FFmpeg: "ffmpeg", CacheDir: dir, OnDemand: true}
+	source := core.TrickplaySource{
+		ReleaseID: "preview-key", InputURL: "http://example.test/video",
+		Info:    core.MediaInfo{Duration: 121 * time.Second},
+		Request: &core.TrickplayRequest{Start: time.Minute, Slots: 1},
+	}
+	store := NewThumbnails(options)
+	store.RequestTrickplay(ctx, source)
+	store.wg.Wait()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := filepath.Glob(filepath.Join(dir, "*.bif"))
+	if err != nil || len(stored) != 1 || len(runner.commands) != 2 {
+		t.Fatalf("stored %v (err %v) after %d invocations", stored, err, len(runner.commands))
+	}
+	// Give the stored file the name it had before.
+	key := source.ReleaseID
+	if store.previewFile(key, false) != stored[0] {
+		t.Fatal("stored preview not named after the release")
+	}
+	old := filepath.Join(dir, fmt.Sprintf("%x.bif", sha256.Sum256([]byte(key))))
+	if old == stored[0] {
+		t.Fatal("preview file name has no version")
+	}
+	if err := os.Rename(stored[0], old); err != nil {
+		t.Fatal(err)
+	}
+	reopened := NewThumbnails(options)
+	t.Cleanup(func() { _ = reopened.Close() })
+	reopened.RequestTrickplay(ctx, source)
+	reopened.wg.Wait()
+	if _, ok := reopened.TrickplayFrame(source.ReleaseID, time.Minute); !ok || len(runner.commands) != 4 {
+		t.Fatalf("old preview file restored instead of rebuilt: %d invocations", len(runner.commands))
 	}
 }

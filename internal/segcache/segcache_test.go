@@ -958,15 +958,21 @@ func TestConcurrentStress(t *testing.T) {
 	if n := corrupt.Load(); n != 0 {
 		t.Fatalf("%d Gets returned data that was never Put for that key", n)
 	}
-	checkInvariants(t, c)
-	// Unlinks the stress run queued can still be pending: finish them before
-	// comparing the disk with the index.
-	c.evictMu.Lock()
-	c.drainPendingUnlinks()
-	c.evictMu.Unlock()
-	if du, n := diskUsage(t, c); du != mustUsed(c) || n != c.segCountSafe() {
-		t.Fatalf("disk=%d,%d index=%d,%d", du, n, mustUsed(c), c.segCountSafe())
+	// A queued worker pass can still start after waitEvict has covered the
+	// requested sequence. Hold evictMu through each disk/index comparison.
+	checkDiskIndex := func() {
+		t.Helper()
+		c.drainPendingUnlinks()
+		checkInvariants(t, c)
+		if du, n := diskUsage(t, c); du != mustUsed(c) || n != c.segCountSafe() {
+			t.Fatalf("disk=%d,%d index=%d,%d", du, n, mustUsed(c), c.segCountSafe())
+		}
 	}
+	func() {
+		c.evictMu.Lock()
+		defer c.evictMu.Unlock()
+		checkDiskIndex()
+	}()
 
 	// Lift all protection: usage must come down to the budget.
 	for id, reasons := range c.Pins() {
@@ -980,15 +986,9 @@ func TestConcurrentStress(t *testing.T) {
 	if used, b := c.Usage(); used > b {
 		t.Fatalf("used=%d > budget=%d with nothing protected", used, b)
 	}
-	checkInvariants(t, c)
-	// Finish unlinks the stress run queued (or a drain still has in flight)
-	// before comparing the disk with the index.
 	c.evictMu.Lock()
-	c.drainPendingUnlinks()
-	c.evictMu.Unlock()
-	if du, n := diskUsage(t, c); du != mustUsed(c) || n != c.segCountSafe() {
-		t.Fatalf("disk=%d,%d index=%d,%d", du, n, mustUsed(c), c.segCountSafe())
-	}
+	defer c.evictMu.Unlock()
+	checkDiskIndex()
 	// Every indexed segment is still served intact.
 	for r := range releases {
 		id := fmt.Sprintf("rel-%d", r)
@@ -1080,7 +1080,7 @@ func TestOpenLargeCacheLazyValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 10000; i++ {
-		tmp, err := writeSegmentTemp(rel, i, []byte("payload"))
+		tmp, err := writeSegmentTemp(rel, i, nil, []byte("payload"))
 		if err != nil {
 			t.Fatal(err)
 		}

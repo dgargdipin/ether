@@ -33,8 +33,8 @@ func classifyAudioVerification(
 		required = append(required, langs...)
 		policyResult.Rejected = false
 	}
-	if specific := profileRequiredLanguage(profile); specific != "" {
-		if !declaresConcreteLanguage(rel.Info, specific, title) {
+	if specific := releasepolicy.RequiredProfileLanguage(profile); specific != "" {
+		if !releasepolicy.DeclaresConcreteLanguage(rel.Info, specific, title) {
 			if !slices.Contains(required, specific) {
 				required = append(required, specific)
 			}
@@ -51,22 +51,6 @@ func classifyAudioVerification(
 		}
 	}
 	return required, true
-}
-
-func declaresConcreteLanguage(info core.ReleaseInfo, want string, title *core.Title) bool {
-	if len(info.Languages) == 0 {
-		orig := originalLanguage(title)
-		return orig != "" && releaseparse.LanguageMatch(orig, want) != releaseparse.LanguageNoMatch
-	}
-	for _, l := range info.Languages {
-		if l == releaseparse.LanguageMulti || l == releaseparse.LanguageDual {
-			continue
-		}
-		if releaseparse.LanguageMatch(l, want) != releaseparse.LanguageNoMatch {
-			return true
-		}
-	}
-	return false
 }
 
 func hasWideAudioTag(info core.ReleaseInfo) bool {

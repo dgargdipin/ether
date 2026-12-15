@@ -5,9 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -84,48 +84,57 @@ func TestPendingHashContracts(t *testing.T) {
 		var reads atomic.Int32
 		release := make(chan struct{})
 		started := make(chan struct{}, 1)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const payload = "remote bytes"
+		env.m.client = &http.Client{Transport: dataRoundTripper(func(r *http.Request) (*http.Response, error) {
 			reads.Add(1)
-			if r.Header.Get("If-None-Match") == `"v1"` {
-				w.WriteHeader(304)
-				return
+			resp := &http.Response{
+				StatusCode: http.StatusNotModified,
+				Header:     http.Header{"Etag": []string{`"v1"`}},
+				Body:       http.NoBody,
+				Request:    r,
 			}
-			started <- struct{}{}
+			if r.Header.Get("If-None-Match") == `"v1"` {
+				return resp, nil
+			}
+			select {
+			case started <- struct{}{}:
+			default:
+			}
 			select {
 			case <-release:
 			case <-r.Context().Done():
-				return
+				return nil, r.Context().Err()
 			}
-			w.Header().Set("ETag", `"v1"`)
-			_, _ = w.Write([]byte("remote bytes"))
-		}))
-		defer srv.Close()
-		u, _ := url.Parse(srv.URL)
-		rec.Manifest.Ether.Permissions.Network = []string{u.Hostname()}
+			resp.StatusCode = http.StatusOK
+			resp.ContentLength = int64(len(payload))
+			resp.Body = io.NopCloser(strings.NewReader(payload))
+			return resp, nil
+		})}
+		rec.Manifest.Ether.Permissions.Network = []string{"example.org"}
 		rec.ManifestRaw, _ = json.Marshal(rec.Manifest)
 		if err := env.m.store.upsert(context.Background(), rec); err != nil {
 			t.Fatal(err)
 		}
-		env.m.client = srv.Client()
 		h := env.m.HostFor(rec.ID).(*host)
 		defer func() {
 			env.m.cancelRemoteHashes(rec.ID)
-			env.m.remoteHashMu.Lock()
-			w := env.m.remoteHashes[rec.ID]
-			env.m.remoteHashMu.Unlock()
-			if w != nil {
+			if w := hashWorkForTest(h); w != nil {
 				<-w.done
 			}
 		}()
-		req := HashRequest{URL: srv.URL, Algo: "sha256"}
+		req := HashRequest{URL: "https://example.org/file", Algo: "sha256"}
 		out, err := h.HTTPHash(context.Background(), req)
 		if err != nil || !out.Pending || out.RetryInMS < 250 {
 			t.Fatalf("first answer: %+v %v", out, err)
 		}
+		w := hashWorkForTest(h)
+		if w == nil {
+			t.Fatal("pending hash did not register a worker")
+		}
 		select {
 		case <-started:
-		case <-time.After(3 * time.Second):
-			t.Fatal("hash did not start")
+		case <-w.done:
+			t.Fatalf("hash exited before the response was released: %v", w.err)
 		}
 		for range 10 {
 			out, err = h.HTTPHash(context.Background(), req)
@@ -134,23 +143,10 @@ func TestPendingHashContracts(t *testing.T) {
 			}
 		}
 		close(release)
-		wait := func() {
-			env.m.remoteHashMu.Lock()
-			w := env.m.remoteHashes[rec.ID]
-			env.m.remoteHashMu.Unlock()
-			select {
-			case <-w.done:
-				if w.err != nil {
-					t.Fatal(w.err)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("hash did not finish")
-			}
-		}
-		wait()
+		waitForHashWork(t, h)
 		req.Algo = "md5"
 		out, err = h.HTTPHash(context.Background(), req)
-		if err != nil || out.Pending || out.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte("remote bytes"))) || out.MD5 == "" || reads.Load() != 1 {
+		if err != nil || out.Pending || out.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(payload))) || out.MD5 == "" || reads.Load() != 1 {
 			t.Fatalf("cache: %+v %v reads=%d", out, err, reads.Load())
 		}
 		if _, err = env.m.store.db.Exec(`UPDATE plugins_remote_hashes SET checked=0`); err != nil {
@@ -160,10 +156,28 @@ func TestPendingHashContracts(t *testing.T) {
 		if err != nil || !out.Pending {
 			t.Fatalf("revalidation: %+v %v", out, err)
 		}
-		wait()
+		waitForHashWork(t, h)
 		out, err = h.HTTPHash(context.Background(), req)
 		if err != nil || out.Pending || reads.Load() != 2 {
 			t.Fatalf("validator cache: %+v %v reads=%d", out, err, reads.Load())
 		}
 	})
+}
+
+func hashWorkForTest(h *host) *remoteHashWork {
+	h.m.remoteHashMu.Lock()
+	defer h.m.remoteHashMu.Unlock()
+	return h.m.remoteHashes[h.plugin]
+}
+
+func waitForHashWork(t *testing.T, h *host) {
+	t.Helper()
+	w := hashWorkForTest(h)
+	if w == nil {
+		t.Fatal("pending hash did not register a worker")
+	}
+	<-w.done
+	if w.err != nil {
+		t.Fatalf("hash worker failed: %v", w.err)
+	}
 }

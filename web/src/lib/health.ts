@@ -1,3 +1,4 @@
+import { readScreen, type ScreenSize } from "./screen";
 import { configFieldMessage, configFieldTarget } from "./config-fields";
 import { settingsIndex } from "./settings-index";
 import type { FieldError } from "./types";
@@ -5,6 +6,7 @@ import { t, tn } from "../i18n";
 import {
   formatBytes,
   formatDate,
+  formatDateTime,
   formatNumber,
   isPlainObject,
   parseTime,
@@ -36,6 +38,8 @@ export interface HealthItem {
   details: string[];
   /** Explain a known limitation without presenting it as a running check. */
   statusLabel?: string;
+  /** Distinguishes rows that share an id, such as one row per cluster node. */
+  key?: string;
   note?: string;
   /** Where the owner fixes this, for "Needs attention" and health links. */
   href: string;
@@ -621,8 +625,14 @@ export function remoteHealth(v: unknown): HealthItem {
   if (str(v.ownerUsername)) details.push(t("Claimed by {name}", { name: str(v.ownerUsername) }));
   if (str(v.publicAddress))
     details.push(t("Public address {address}", { address: str(v.publicAddress) }));
-  details.push(presence.connected ? t("Connected to plex.tv") : t("Not connected to plex.tv"));
-  if (v.listed === false) details.push(t("Not yet published to plex.tv"));
+  const clustered = typeof v.clusterStatus === "string";
+  const leaderReady = v.clusterStatus === "ready";
+  const presenceKnown =
+    !clustered || (leaderReady && Boolean(presence.connected || presence.lastError));
+  if (presenceKnown)
+    details.push(presence.connected ? t("Connected to plex.tv") : t("Not connected to plex.tv"));
+  if (v.listed === false && (!clustered || (leaderReady && parseTime(v.lastPublish))))
+    details.push(t("Not yet published to plex.tv"));
   if (v.serverTokenRequired === true) {
     const diagnostic = isPlainObject(v.tokenDiagnostics) ? v.tokenDiagnostics : {};
     const registrationDetails: string[] = [];
@@ -675,8 +685,32 @@ export function remoteHealth(v: unknown): HealthItem {
       summary: t("Shared users are not syncing"),
       details: [...details, str(v.friendSyncError)],
     };
-  if (presence.connected === false)
+  if (presenceKnown && presence.connected === false)
     return { ...base, level: "warn", summary: t("plex.tv connection lost"), details };
+  if (clustered) {
+    const node = isPlainObject(v.nodeWan) ? v.nodeWan : {};
+    const checked = parseTime(node.checkedAt);
+    if (checked) details.push(t("Last checked {when}", { when: formatDateTime(checked) }));
+    if (node.state === "unreachable")
+      return { ...base, level: "warn", summary: t("Not reachable away from home."), details };
+    if (!presenceKnown) return { ...base, level: "unknown", summary: t("Not reported"), details };
+    if (node.state === "reachable")
+      return {
+        ...base,
+        level: "ok",
+        summary:
+          node.reason === "self_check" ? t("Connected to plex.tv") : t("Reachable away from home."),
+        details,
+      };
+    if (v.remoteAccess === false && !str(node.address))
+      return { ...base, level: "off", summary: t("Local network only"), details };
+    return {
+      ...base,
+      level: "ok",
+      summary: t("Connected to plex.tv"),
+      details: node.reason === "self_check_failed" ? [...details, t("Not confirmed")] : details,
+    };
+  }
   // remoteAccess is the saved setting (registrar refreshConfigStatus), not a
   // reachability result. plexReachable is only plex.tv's last notifyConnectivity
   // verdict and is not tied to a particular published route.
@@ -892,12 +926,12 @@ export function transcodeHealth(v: unknown): HealthItem | null {
 
 /**
  * The database from the "database" status section: a SQLite file's
- * integrity (checked after start and daily) or, on a cluster, the shared
+ * integrity (checked during maintenance, on demand, or after a restore) or, on a cluster, the shared
  * database's reachability. Damage links to Backups to restore. Null until
  * there is something to report.
  */
 export function databaseHealth(v: unknown, now = new Date()): HealthItem | null {
-  const base = { id: "database" as const, label: t("Database"), href: "/maintenance/backups" };
+  const base = { id: "database" as const, label: t("Database"), href: "/maintenance/database" };
   if (!isPlainObject(v)) return null;
   if (v.clustered === true) {
     const held = num(v.held);
@@ -928,8 +962,16 @@ export function databaseHealth(v: unknown, now = new Date()): HealthItem | null 
       details: [],
     };
   }
-  // The first check runs a couple of minutes after start; until then there
-  // is nothing to report (and nothing to hold the overall status back).
+  if (v.engine === "postgres") {
+    const reachable = v.reachable === true;
+    return {
+      ...base,
+      level: !reachable ? "error" : v.state === "recovering" ? "warn" : "ok",
+      summary: !reachable ? t("Database unavailable") : t("PostgreSQL is reachable"),
+      details: [str(v.message)].filter(Boolean),
+    };
+  }
+  // Wait for an integrity observation before adding a health item.
   const integrity = isPlainObject(v.integrity) ? v.integrity : null;
   if (!integrity) return null;
   const checked = parseTime(integrity.checked);
@@ -1159,6 +1201,7 @@ export interface NowPlaying {
   decision: string;
   decisionReason: string;
   qualityFallback?: string;
+  screen?: ScreenSize;
   /** Whether the current decision copies each stream; a remux with audioCopy false is transcoding only the audio. */
   videoCopy: boolean;
   audioCopy: boolean;
@@ -1173,6 +1216,7 @@ export interface NowPlaying {
   /** 0..1 when the server reports a playback position, else null. */
   progress: number | null;
   release: string;
+  releaseId?: string;
   /** Where the release streams from: "Usenet" or a debrid service such as "Real-Debrid". */
   origin: string;
   failovers: number;
@@ -1206,6 +1250,10 @@ export interface NowPlaying {
   paused?: boolean;
   /** True when a long pause released conversion resources. */
   resourcesReleased?: boolean;
+  /** Active encoder lifecycle phase when transcoding (e.g. "starting", "running", "finished"). */
+  encoderPhase?: string;
+  /** True when the server reports a stalled or recovering transcode. */
+  transcodeStalled?: boolean;
   /** Viewer-experience accounting on the live session, when playback was requested. */
   startMs?: number | null;
   bufferEvents?: number | null;
@@ -1215,6 +1263,19 @@ export interface NowPlaying {
 function pick(o: Record<string, unknown>, ...keys: string[]): unknown {
   for (const k of keys) if (o[k] !== undefined && o[k] !== null) return o[k];
   return undefined;
+}
+
+export function playbackOriginLabel(origin: string): string {
+  switch (origin) {
+    case "Local file":
+      return t("Local file");
+    case "Usenet":
+      return t("Usenet");
+    case "Debrid":
+      return t("Debrid");
+    default:
+      return origin;
+  }
 }
 
 /** Sessions come from playback.Sessions() (Go field names, no JSON tags); accept camelCase too. */
@@ -1228,6 +1289,7 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
     const resolution = (pick(s, "Resolution", "resolution") ?? {}) as Record<string, unknown>;
     const releaseObj = pick(resolution, "release", "Release");
     const release = isPlainObject(releaseObj) ? releaseObj : {};
+    const source = isPlainObject(s.playbackSource) ? s.playbackSource : null;
     const expObj = pick(s, "experience", "Experience");
     const exp =
       isPlainObject(expObj) && pick(expObj, "requested", "Requested") === true ? expObj : null;
@@ -1269,6 +1331,25 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
     const liveness = str(pick(s, "liveness", "Liveness"));
     const viewerState = str(pick(s, "viewerState", "ViewerState"));
     const paused = liveness === "paused" || (!liveness && viewerState === "paused");
+    const encoder = isPlainObject(s.encoder) ? s.encoder : null;
+    const encoderPhase = encoder
+      ? str(pick(encoder, "phase", "Phase"))
+          .trim()
+          .toLowerCase()
+      : "";
+    const encoderRecoveryReason = encoder
+      ? str(pick(encoder, "recoveryReason", "RecoveryReason")).trim()
+      : "";
+    const encoderRunwayRaw = encoder ? pick(encoder, "runway", "Runway") : undefined;
+    const encoderRunway =
+      typeof encoderRunwayRaw === "number" && Number.isFinite(encoderRunwayRaw)
+        ? encoderRunwayRaw
+        : undefined;
+    const transcodeStalled = Boolean(
+      encoderRecoveryReason ||
+      (encoderPhase && encoderPhase !== "running" && encoderPhase !== "finished") ||
+      (encoderRunway !== undefined && encoderRunway <= 0 && encoderPhase !== "finished"),
+    );
     return {
       node: str(s.node),
       processor: isPlainObject(s.encoder) ? str(s.encoder.processor) : undefined,
@@ -1292,6 +1373,7 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       ...(platform ? { platform } : {}),
       decision: str(pick(s, "Decision", "decision")),
       decisionReason: str(pick(s, "decisionReason", "DecisionReason")),
+      screen: readScreen(s.screen),
       qualityFallback: str(pick(s, "qualityFallback", "QualityFallback")),
       videoCopy: pick(s, "decisionVideoCopy", "DecisionVideoCopy") === true,
       audioCopy: pick(s, "decisionAudioCopy", "DecisionAudioCopy") === true,
@@ -1303,8 +1385,11 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       startedAt: parseTime(pick(s, "StartedAt", "startedAt")),
       durationMs,
       progress,
-      release: str(pick(release, "name", "Name")) || str(pick(s, "release", "Release")),
-      origin: str(pick(s, "origin", "Origin")),
+      releaseId: str(source?.releaseId) || str(pick(release, "id", "ID")) || undefined,
+      release: source
+        ? str(source.releaseName)
+        : str(pick(release, "name", "Name")) || str(pick(s, "release", "Release")),
+      origin: source ? str(source.sourceOrigin) : str(pick(s, "origin", "Origin")),
       failovers: num(pick(s, "Failovers", "failovers")),
       ip:
         str(pick(s, "ip", "IP", "Ip")) ||
@@ -1330,9 +1415,9 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       ...(liveness ? { liveness } : {}),
       ...(viewerState ? { viewerState } : {}),
       ...(paused ? { paused } : {}),
-      ...(isPlainObject(s.encoder) && s.encoder.phase === "released"
-        ? { resourcesReleased: true }
-        : {}),
+      ...(encoderPhase === "released" ? { resourcesReleased: true } : {}),
+      ...(encoderPhase ? { encoderPhase } : {}),
+      ...(transcodeStalled ? { transcodeStalled: true } : {}),
       ...(exp ? { startMs, bufferEvents, bufferMs } : {}),
     };
   });
@@ -1345,6 +1430,18 @@ export function isPausedSession(
   return (
     s.paused === true || s.liveness === "paused" || (!s.liveness && s.viewerState === "paused")
   );
+}
+
+export function isPlayingSession(
+  s: Pick<NowPlaying, "paused" | "liveness" | "viewerState">,
+): boolean {
+  return s.liveness ? s.liveness === "playing" : !isPausedSession(s);
+}
+
+export function reservationLabel(s: Pick<NowPlaying, "liveness" | "protocol">): string {
+  if (s.liveness === "starting") return t("Starting");
+  if (s.liveness !== "open") return "";
+  return s.protocol === "webdav" ? t("Files (WebDAV)") : t("Open");
 }
 
 /** Selected channel, independent of the programme title. */

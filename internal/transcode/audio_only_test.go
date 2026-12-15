@@ -3,6 +3,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -482,5 +483,44 @@ func TestAudioSpoolBypassesOversizedPCM(t *testing.T) {
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/", nil))
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "audio/wav" || s.spool != nil {
 		t.Fatalf("oversized HEAD = %d %v, spool %v", rec.Code, rec.Header(), s.spool)
+	}
+}
+
+type failedAudioProcess struct {
+	Process
+	done <-chan struct{}
+}
+
+func (p failedAudioProcess) Done() <-chan struct{} { return p.done }
+func (p failedAudioProcess) Err() error            { return errors.New("encoder failed") }
+
+func TestAudioSpoolRejectsFailedPartialOutput(t *testing.T) {
+	s := &httpSession{
+		m: &Manager{runner: retirementRunner{start: func(cmd Command) (Process, error) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = cmd.Stdout.Write([]byte("partial audio"))
+			}()
+			return failedAudioProcess{done: done}, nil
+		}}},
+		dir:  t.TempDir(),
+		life: &encoderLifetime{},
+		req: core.HLSRequest{
+			Info:     core.MediaInfo{Duration: time.Minute, Streams: []core.StreamInfo{{Type: "audio", Codec: "flac", Channels: 2}}},
+			Decision: core.Decision{Kind: core.DecisionTranscode, AudioCodec: "aac", Container: "mp4"},
+		},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Range", "bytes=0-1")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway || w.Header().Get("Content-Range") != "" {
+		t.Fatalf("failed encode sent status %d and range %q", w.Code, w.Header().Get("Content-Range"))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.spool != nil {
+		t.Fatal("failed spool retained for retry")
 	}
 }

@@ -58,16 +58,7 @@ func Compile(files map[string]string, entry string) (js []byte, sourcemap []byte
 				if !ok {
 					return api.OnLoadResult{}, fmt.Errorf("missing source %q", args.Path)
 				}
-				loader := api.LoaderJS
-				switch {
-				case strings.HasSuffix(args.Path, ".ts"):
-					loader = api.LoaderTS
-				case strings.HasSuffix(args.Path, ".tsx"):
-					loader = api.LoaderTSX
-				case strings.HasSuffix(args.Path, ".json"):
-					loader = api.LoaderJSON
-				}
-				return api.OnLoadResult{Contents: &contents, Loader: loader}, nil
+				return api.OnLoadResult{Contents: &contents, Loader: sourceLoader(args.Path)}, nil
 			})
 		},
 	}
@@ -101,6 +92,25 @@ func Compile(files map[string]string, entry string) (js []byte, sourcemap []byte
 		}
 	}
 	return js, sourcemap, diagnostics
+}
+
+// IsTypeScript reports whether the compiler treats the source as TypeScript.
+func IsTypeScript(name string) bool {
+	loader := sourceLoader(name)
+	return loader == api.LoaderTS || loader == api.LoaderTSX
+}
+
+func sourceLoader(name string) api.Loader {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".ts", ".mts":
+		return api.LoaderTS
+	case ".tsx":
+		return api.LoaderTSX
+	case ".json":
+		return api.LoaderJSON
+	default:
+		return api.LoaderJS
+	}
 }
 
 // isPlainScript reports a .js entry that esbuild saw as a classic script:

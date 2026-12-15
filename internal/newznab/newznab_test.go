@@ -480,3 +480,22 @@ func TestSearchAnimeCourTVDBSeason(t *testing.T) {
 		t.Fatalf("sent TMDB season/ep to tvdbid tvsearch: %v", queries)
 	}
 }
+
+func TestResolveArrURLSelectsDownloadPathPrefix(t *testing.T) {
+	indexer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(fakeNZB))
+	}))
+	t.Cleanup(indexer.Close)
+	m := NewManager(nil, []config.Indexer{
+		{ID: "first", Name: "First", URL: indexer.URL + "/1", Enabled: true},
+		{ID: "second", Name: "Second", URL: indexer.URL + "/2/api", Enabled: true},
+	}, Options{})
+	t.Cleanup(m.Close)
+	release, _, err := m.ResolveArrURL(t.Context(), indexer.URL+"/2/download?id=release", "Movie.2020", core.ProtocolUsenet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if release.IndexerID != "second" {
+		t.Fatalf("download routed to %q, want second", release.IndexerID)
+	}
+}

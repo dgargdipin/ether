@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/langfeat"
+	"github.com/braedonsaunders/ether/internal/mdblist"
 	"github.com/braedonsaunders/ether/internal/overlays"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/plexguid"
@@ -44,13 +45,33 @@ func (a *App) buildDiscovery() {
 		Engine:   sourceEngine,
 		Cache:    sourceCache,
 		Trakt:    a.trakt,
-		Users:    a.users.Users,
-		User:     a.users.User,
+		MDBList: &mdblist.WatchlistSource{
+			Tokens:  a.mdblistService().Tokens,
+			Catalog: a.catalog,
+			OwnerKey: func(ctx context.Context, userID int64) string {
+				if viewer, err := a.users.User(ctx, userID); err == nil && viewer != nil && viewer.IsOwner {
+					return ratings.MDBListAPIKey(ctx, a.db, a.cfg)
+				}
+				return ""
+			},
+		},
+		Users: a.users.Users,
+		User:  a.users.User,
 		Rows: func(ctx context.Context, viewer *core.User) []core.Row {
 			if a.personalize == nil {
 				return nil
 			}
 			return a.personalize.WatchlistRows(ctx, viewer)
+		},
+		HomeScopes: func(ctx context.Context, viewer *core.User, row core.Row) []watchlist.RowScope {
+			if a.personalize == nil {
+				return nil
+			}
+			var out []watchlist.RowScope
+			for _, scope := range a.personalize.HomeTitleScopes(ctx, viewer, row) {
+				out = append(out, watchlist.RowScope(scope))
+			}
+			return out
 		},
 		Allowed:    a.safety.Allowed,
 		Notifier:   a.notifications,
@@ -75,20 +96,32 @@ func (a *App) buildDiscovery() {
 		ResumeSchedule: a.clustered(), // a new leader continues the schedule
 		OnAvailable: func(ctx context.Context, userID int64, key core.RatingKey) {
 			warmKey := key
-			if warmKey.Kind() == core.KindEpisode {
-				warmKey = core.ShowKey(warmKey.TMDB())
+			if key.Kind() == core.KindEpisode {
+				parents, err := a.catalog.ChildAncestry(ctx, []core.RatingKey{key})
+				if err != nil {
+					a.log.Warn("look up watchlist episode parent", "key", key, "err", err)
+				}
+				if parent := parents[key].ShowKey; parent != 0 {
+					warmKey = parent
+				}
 			}
-			_, err := a.db.ExecContext(ctx, `INSERT INTO watchlist_warm_intents(user_id,item_key,added) VALUES(?,?,?) ON CONFLICT(user_id,item_key) DO UPDATE SET added=excluded.added`, userID, warmKey, time.Now().Unix())
+			err := a.watchlist.RefreshWarmIntent(ctx, userID, warmKey, time.Now())
 			if err != nil {
 				a.log.Warn("queue watchlist warm intent", "err", err)
 			}
 			a.cachefill.Wake()
 			a.onWatchlistAvailable(ctx, userID, key)
-			a.publishWatchlistChange(ctx, userID, key)
+			if a.personalize != nil {
+				a.personalize.InvalidateViewerOwnerRows(userID)
+			}
+			a.publishWatchlistChange(ctx, userID, key, frontend.EventCauseAvailable)
 		},
 		OnUnavailable: func(ctx context.Context, userID int64, title core.Title, reason string) {
 			a.onWatchlistUnavailable(ctx, userID, title, reason)
-			a.publishWatchlistChange(ctx, userID, title.Key)
+			if a.personalize != nil {
+				a.personalize.InvalidateViewerOwnerRows(userID)
+			}
+			a.publishWatchlistChange(ctx, userID, title.Key, frontend.EventCauseUnavailable)
 		},
 		OnSynced: a.onWatchlistSynced,
 		OnFriendsRSSChanged: func(ctx context.Context) {
@@ -121,6 +154,7 @@ func (a *App) buildDiscovery() {
 		cancel()
 	}
 	a.discoveryPersonal = personalize.NewDiscovery(a.db, a.catalog, a.state, a.safety.Allowed)
+	a.discoveryPersonal.HomeLayout = a.personalize
 	a.discoveryPersonal.NotInterested = a.notInterestedSignals
 	a.discoveryPersonal.AllowedFacts = a.safety.TitleFacts
 	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.opts.DataDir, "cache", "overlays"), Images: a.images, Allowed: a.safety.Allowed, Ratings: a.ratings, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, Variants: a.artworkVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
@@ -148,23 +182,24 @@ func (a *App) buildDiscovery() {
 	}})
 	a.discoveryFeatures = &discovery.Features{Watchlist: a.watchlist, Ratings: a.ratings, Overlays: a.overlays, Personal: a.discoveryPersonal, LLM: a.llm, Localize: a.localizedMetadata}
 	a.lang = langfeat.New(langfeat.Options{
-		Dir:        filepath.Join(a.opts.DataDir, "cache", "langfeat"),
-		Gates:      a.languageGates,
-		Translate:  a.languageChat,
-		Transcribe: a.languageTranscribe,
-		Subtitles:  a.subtitles,
-		Audio:      a.languageAudio,
-		SourceText: a.languageSourceText,
+		Dir:           filepath.Join(a.opts.DataDir, "cache", "langfeat"),
+		Gates:         a.languageGates,
+		Translate:     a.languageChat,
+		Transcribe:    a.languageTranscribe,
+		Subtitles:     a.subtitles,
+		AudioSource:   a.languageAudioSource,
+		SourceRelease: a.languageSourceRelease,
+		SourceText:    a.languageSourceText,
 	})
 	a.closers = append(a.closers, a.lang.Close)
 	a.discoveryFeatures.OverviewTranslate = a.lang.Overview
 }
 
-func (a *App) publishWatchlistChange(ctx context.Context, userID int64, key core.RatingKey) {
+func (a *App) publishWatchlistChange(ctx context.Context, userID int64, key core.RatingKey, cause frontend.EventCause) {
 	if a.sessionEvents == nil {
 		return
 	}
-	event := frontend.Event{Type: "LibraryChanged", ViewerID: userID, Item: key}
+	event := frontend.Event{Type: "LibraryChanged", Cause: cause, ViewerID: userID, Item: key}
 	if userID > 0 {
 		if viewer, err := a.users.User(ctx, userID); err == nil && viewer != nil {
 			event.RowIDs = a.watchlist.HomeHubIDs(ctx, viewer)
@@ -183,6 +218,20 @@ type overlayPageFactsKey struct {
 type overlayShowStatus struct {
 	newEpisode bool
 	newSeason  bool
+}
+
+func recentEpisodeStatus(episodes []core.Title, watched map[core.RatingKey]core.WatchStatus) overlayShowStatus {
+	var status overlayShowStatus
+	for _, ep := range episodes {
+		if watched[ep.Key].ViewCount == 0 {
+			status.newEpisode = true
+			if ep.Season > 0 && ep.Episode == 1 {
+				status.newSeason = true
+				break
+			}
+		}
+	}
+	return status
 }
 
 type overlayPageFacts struct {
@@ -249,15 +298,7 @@ func (a *App) prepareOverlayPage(ctx context.Context, u *core.User, titles []cor
 				if err == nil {
 					for _, sk := range shows {
 						next.showChecked[sk] = true
-						var st overlayShowStatus
-						for _, ep := range epByShow[sk] {
-							if watched[ep.Key].ViewCount == 0 {
-								st.newEpisode = true
-								if ep.Episode == 1 {
-									st.newSeason = true
-								}
-							}
-						}
+						st := recentEpisodeStatus(epByShow[sk], watched)
 						if st.newEpisode || st.newSeason {
 							next.showStatus[sk] = st
 						}
@@ -334,14 +375,9 @@ func (a *App) overlayFacts(ctx context.Context, u *core.User, t *core.Title, sta
 					keys[i] = ep.Key
 				}
 				if watched, err := a.state.GetMany(ctx, u.ID, keys); err == nil {
-					for _, ep := range episodes {
-						if watched[ep.Key].ViewCount == 0 {
-							f.NewEpisode = true
-							if ep.Episode == 1 {
-								f.NewSeason = true
-							}
-						}
-					}
+					st := recentEpisodeStatus(episodes, watched)
+					f.NewEpisode = st.newEpisode
+					f.NewSeason = st.newSeason
 				}
 			}
 		}
@@ -372,7 +408,7 @@ func (a *App) overlayFacts(ctx context.Context, u *core.User, t *core.Title, sta
 	return f
 }
 func (a *App) discoveryHandlers(m map[string]http.Handler) {
-	discovery := route.NewSwitch(route.Segments, route.Opaque(a.watchlist.Router()))
+	discovery := route.NewSwitch(route.Segments, route.OpaqueChi(a.watchlist.Router()))
 	discovery.HandleFunc(http.MethodPost, "/translate", a.translateOverview)
 	m["discovery"] = discovery
 	m["discovery/ratings"] = a.ratings.Router(a.catalog)
@@ -426,31 +462,66 @@ func hasTMDBArtwork(t *core.Title) bool {
 	return false
 }
 
+func (a *App) sourceArtworkVariants(ctx context.Context, t *core.Title, source core.MetadataSource) *core.Artwork {
+	if t == nil || a.catalog == nil || source == nil || !source.Configured() || !source.Capabilities().Images {
+		return nil
+	}
+	ref, err := a.catalog.TitleSourceRef(ctx, t, source)
+	if err != nil {
+		return nil
+	}
+	got, err := source.Images(ctx, ref)
+	if err != nil || (len(got.Posters) == 0 && len(got.Backdrops) == 0) {
+		return nil
+	}
+	return &got
+}
+
 func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (overlays.Artwork, error) {
 	var images *core.Artwork
-	switch {
-	case a.catalog.TMDBConfigured() && hasTMDBArtwork(t):
-		var err error
-		images, err = a.tmdb.ArtworkVariants(ctx, t, lang)
-		if err != nil {
-			return overlays.Artwork{}, err
+	if t != nil && a.catalog != nil {
+		if sourceID, err := a.libraryMetadataSource(ctx, t); err == nil && sourceID != "" && sourceID != core.MetadataTMDB {
+			images = a.sourceArtworkVariants(ctx, t, a.catalog.MetadataSources().Get(sourceID))
 		}
-	case t != nil && t.IDs.TVDB > 0:
-		source := a.catalog.MetadataSources().Get(core.MetadataTVDB)
-		if source == nil || !source.Configured() || !source.Capabilities().Images {
-			return overlays.Artwork{}, nil
+	}
+	if images == nil {
+		switch {
+		case a.catalog.TMDBConfigured() && hasTMDBArtwork(t):
+			var err error
+			images, err = a.tmdb.ArtworkVariants(ctx, t, lang)
+			if err != nil {
+				return overlays.Artwork{}, err
+			}
+		case t != nil && t.IDs.TVDB > 0:
+			source := a.catalog.MetadataSources().Get(core.MetadataTVDB)
+			if source == nil || !source.Configured() || !source.Capabilities().Images {
+				return overlays.Artwork{}, nil
+			}
+			var err error
+			got, err := source.Images(ctx, core.ProviderRef{Source: source.ID(), ID: strconv.FormatInt(t.IDs.TVDB, 10), Type: t.Type})
+			if errors.Is(err, core.ErrUnsupported) || errors.Is(err, core.ErrNotFound) {
+				return overlays.Artwork{}, nil
+			}
+			if err != nil {
+				return overlays.Artwork{}, err
+			}
+			images = &got
+		default:
+			if t != nil && a.catalog != nil {
+				for _, source := range a.catalog.MetadataSources().Configured() {
+					if source.ID() == core.MetadataTMDB || source.ID() == core.MetadataTVDB {
+						continue
+					}
+					if got := a.sourceArtworkVariants(ctx, t, source); got != nil {
+						images = got
+						break
+					}
+				}
+			}
+			if images == nil {
+				return overlays.Artwork{}, nil
+			}
 		}
-		var err error
-		got, err := source.Images(ctx, core.ProviderRef{Source: source.ID(), ID: strconv.FormatInt(t.IDs.TVDB, 10), Type: t.Type})
-		if errors.Is(err, core.ErrUnsupported) || errors.Is(err, core.ErrNotFound) {
-			return overlays.Artwork{}, nil
-		}
-		if err != nil {
-			return overlays.Artwork{}, err
-		}
-		images = &got
-	default:
-		return overlays.Artwork{}, nil
 	}
 	out := overlays.Artwork{}
 	for _, img := range images.Posters {

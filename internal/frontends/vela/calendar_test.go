@@ -20,7 +20,7 @@ type velaCalendarMirror struct {
 	entries []catalog.ScheduleEntry
 }
 
-func (m velaCalendarMirror) CalendarWindow(_ context.Context, _, _ time.Time, _ int, _ bool, selectTitles func([]frontend.Title) ([]frontend.Title, error)) ([]catalog.ScheduleEntry, error) {
+func (m velaCalendarMirror) CalendarWindowSelected(_ context.Context, _, _ time.Time, _ int, _ bool, selectTitles func([]frontend.Title) ([]frontend.Title, error), selectEntries func([]catalog.ScheduleEntry) ([]catalog.ScheduleEntry, error)) ([]catalog.ScheduleEntry, error) {
 	titles := make([]frontend.Title, 0, len(m.entries))
 	byKey := map[frontend.RatingKey]catalog.ScheduleEntry{}
 	for _, e := range m.entries {
@@ -32,11 +32,14 @@ func (m velaCalendarMirror) CalendarWindow(_ context.Context, _, _ time.Time, _ 
 	for _, title := range selected {
 		entries = append(entries, byKey[title.Key])
 	}
-	return entries, err
+	if err != nil {
+		return nil, err
+	}
+	return selectEntries(entries)
 }
 
-func (velaCalendarMirror) CalendarTrendingKeys(context.Context) []frontend.RatingKey {
-	return nil
+func (velaCalendarMirror) CalendarTrendingKeys(context.Context) ([]frontend.RatingKey, error) {
+	return nil, nil
 }
 
 func TestVelaCalendar(t *testing.T) {

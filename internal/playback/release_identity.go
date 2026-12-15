@@ -9,13 +9,31 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 const debridPayloadPrefix = "ETHER-DEBRID/1\n"
+
+type skipSubtitleTitleScanKey struct{}
+
+func withSkipSubtitleTitleScan(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipSubtitleTitleScanKey{}, true)
+}
+
+func skipSubtitleTitleScan(ctx context.Context) bool {
+	v, _ := ctx.Value(skipSubtitleTitleScanKey{}).(bool)
+	return v
+}
+
+func seasonSplitOrderMatches(target *core.ReleaseTarget, order core.EpisodeOrder) bool {
+	return target == nil || !target.SeasonSplit || target.EpisodeOrder.Normalized() == order.Normalized()
+}
 
 // payloadMatchesTitle verifies that a cached or resumed debrid payload's
 // chosen file path matches the requested episode.
@@ -37,7 +55,7 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 		return p.ReleaseID == core.SourceOverrideReleaseID(p.InfoHash, title.Key, p.Target.ExactFile) &&
 			p.Target.MatchesExactFile(p.Path)
 	}
-	if p.Target != nil && p.Target.SeasonSplit && title.EpisodeOrder.Source == core.MetadataTVDB {
+	if !seasonSplitOrderMatches(p.Target, title.EpisodeOrder) {
 		return false
 	}
 	season, episode := title.Season, title.Episode
@@ -69,7 +87,7 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 	baseInfo := releaseparse.Parse(path.Base(normPath))
 	fullInfo := releaseparse.Parse(strings.ReplaceAll(normPath, "/", " "))
 	if p.OnDemand && !title.IsAnime() && len(baseInfo.Seasons) > 0 && len(baseInfo.Episodes) > 0 &&
-		addonEpisodeSeriesConflict(baseInfo.Title, title) {
+		addonEpisodeSeriesConflict(baseInfo.Title, title, p.Target) {
 		return false
 	}
 	// The file's own season, else the one its nearest season folder
@@ -123,15 +141,47 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 	return true
 }
 
-// releaseMatchesTitle applies the same episode identity constraints to fresh,
-// warmed, remembered and failover choices. Unknown filename metadata is not
-// proof of identity; it only permits the resolver/file selector to continue.
-func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
-	if title == nil {
+type identityRejectionLogs struct {
+	mu   sync.Mutex
+	last *lru.Cache[string, time.Time]
+}
+
+func (m *Manager) releaseMatchesTitle(ctx context.Context, rel core.Release, title *core.Title) bool {
+	reason := m.releaseIdentityRejection(ctx, rel, title)
+	if reason == "" {
 		return true
 	}
+	if m.log != nil && m.identityLogs.allow(rel.Name, time.Now()) {
+		m.log.Info("playback: release identity rejected", "reason", reason, "release", rel.Name, "season", title.Season, "episode", title.Episode)
+	}
+	return false
+}
+
+func (l *identityRejectionLogs) allow(release string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.last == nil {
+		l.last = lru.New(lru.Options[string, time.Time]{MaxEntries: 4096})
+	}
+	if last, ok := l.last.Get(release); ok && now.Sub(last) < time.Minute {
+		return false
+	}
+	l.last.Add(release, now)
+	return true
+}
+
+// releaseIdentityRejection applies the same identity constraints to fresh,
+// warmed, remembered and failover choices. Unknown filename metadata is not
+// proof of identity; it only permits the resolver/file selector to continue.
+func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release, title *core.Title) string {
+	if title == nil {
+		return ""
+	}
 	if rel.Target != nil && rel.Target.OwnerOverride && rel.Target.ExactFile != "" {
-		return rel.Protocol == core.ProtocolTorrent && rel.ID == core.SourceOverrideReleaseID(rel.InfoHash, title.Key, rel.Target.ExactFile)
+		if rel.Protocol == core.ProtocolTorrent && rel.ID == core.SourceOverrideReleaseID(rel.InfoHash, title.Key, rel.Target.ExactFile) {
+			return ""
+		}
+		return "owner_source_override"
 	}
 	expected := title.IDs
 	if title.Type == core.TypeEpisode {
@@ -139,13 +189,23 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 	}
 	idMatch, idConflict := releaseparse.CompareTitleIDs(rel.ReportedTitleIDs(), expected)
 	if idConflict {
-		return false
+		return "reported_title_id"
+	}
+	if title.Type == core.TypeMovie {
+		if checker, ok := m.deps.Resolver.(interface {
+			MovieReleaseTitleConflicts(context.Context, *core.Title, core.Release) bool
+		}); ok && checker.MovieReleaseTitleConflicts(ctx, title, rel) {
+			return "name_matches_another_movie"
+		}
 	}
 	if title.Type != core.TypeEpisode {
-		return true
+		return ""
 	}
-	if rel.Target != nil && rel.Target.SeasonSplit && title.EpisodeOrder.Source == core.MetadataTVDB {
-		return false
+	if !seasonSplitOrderMatches(rel.Target, title.EpisodeOrder) {
+		if title.EpisodeOrder.Source == core.MetadataTVDB {
+			return "tvdb_season_split"
+		}
+		return "season_split_order"
 	}
 	season, episode := title.Season, title.Episode
 	origSeason, origEpisode := season, episode
@@ -153,7 +213,7 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 	var valid bool
 	season, episode, valid = targetEpisodeNumbers(rel.Target, season, episode)
 	if !valid {
-		return false
+		return "invalid_target_numbering"
 	}
 	// Zero season denotes a special only when an episode number is known.
 	// Partially hydrated titles still carry usable series/year identity.
@@ -164,15 +224,28 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 			siblings = rel.Target.SpecialTitles
 		}
 		if !releaseparse.SpecialMatches(rel.Name, title.Title, siblings, shows) {
-			return false
+			return "special_title"
 		}
 	}
 	info := rel.Info
 	if len(info.Episodes) == 0 && !info.FullSeason && info.AirDate == "" {
 		info = releaseparse.Parse(rel.Name)
 	}
+	if rel.Target != nil && rel.Target.SeasonSplit {
+		if info.FullSeason {
+			return "season_pack_number"
+		}
+		if info.Cour > 0 || len(info.AbsoluteEpisodes) > 0 ||
+			len(info.Seasons) != 1 || info.Seasons[0] != season ||
+			len(info.Episodes) != 1 || info.Episodes[0] != episode {
+			return "episode_number"
+		}
+	}
 	if episode > 0 && (len(info.Episodes) > 0 || len(info.AbsoluteEpisodes) > 0 || info.FullSeason || info.AirDate != "") {
 		if info.FullSeason {
+			if rel.Target != nil && rel.Target.SeasonSplit {
+				return "season_pack_number"
+			}
 			if len(info.Seasons) > 0 {
 				found := false
 				for _, n := range info.Seasons {
@@ -186,7 +259,7 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 					}
 				}
 				if !found {
-					return false
+					return "season_pack_number"
 				}
 			}
 		} else {
@@ -207,21 +280,21 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 				}
 			}
 			if !matched {
-				return false
+				return "episode_number"
 			}
 		}
 	}
 	if rel.Target != nil && episode > 0 &&
 		(rel.Target.Episode != episode || rel.Target.Season != season) {
-		return false
+		return "target_number"
 	}
 	addonEpisode, lookupConflict := releaseparse.CompareTitleIDs(core.IDs{IMDB: rel.StremioEpisodeIMDb}, title.ShowIDs)
 	if lookupConflict {
-		return false
+		return "addon_lookup_id"
 	}
 	addonEpisode = addonEpisode && season > 0
-	if (rel.OpensOnDemand() || addonEpisode) && season > 0 && !title.IsAnime() && addonEpisodeSeriesConflict(info.Title, title) {
-		return false
+	if (rel.OpensOnDemand() || addonEpisode) && season > 0 && !title.IsAnime() && addonEpisodeSeriesConflict(info.Title, title, rel.Target) {
+		return "addon_series_title"
 	}
 	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
 	// A dated TVDB release can identify itself with a series name and
@@ -231,18 +304,46 @@ func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 	dailyMatch := daily && releaseparse.EpisodeMatchesAirDate(info, cmp.Or(title.EpisodeAirDate, title.Released)) &&
 		(releaseparse.TitleMatchesAny(info, title.ShowTitle, title.ShowAlternativeTitles) ||
 			releaseparse.TitleMatchesAny(info, title.ShowOriginalTitle, []string{title.ShowEnglishTitle}))
-	if (daily && !idMatch && !dailyMatch) || !releaseparse.SeriesYearMatches(year, title.ShowYear) ||
-		((season != 0 || episode <= 0) && year == 0 && !idMatch && !dailyMatch && !addonEpisode && !releaseparse.EpisodeTitleMatches(rel.Name, title.Title)) {
-		return false
+	if daily && !idMatch && !dailyMatch {
+		return "daily_episode_identity"
 	}
-	// A torrent descriptor embeds the expected identity for file selection.
-	// Older cached descriptors must be resolved again to acquire that target.
-	return rel.Protocol != core.ProtocolTorrent || title.ShowYear <= 0 ||
-		(rel.Target != nil && rel.Target.ShowYear == title.ShowYear && rel.Target.EpisodeTitle == title.Title)
+	if !releaseparse.SeriesYearMatches(year, title.ShowYear) {
+		return "series_year"
+	}
+	if releaseparse.ExactNumberedEpisode(rel.Name, info, season, episode) {
+		if !skipSubtitleTitleScan(ctx) && releaseparse.EpisodeSubtitleConflict(rel.Name, title, func() map[core.RatingKey][]string {
+			show := title.EpisodeShowKey()
+			catalog, ok := m.deps.Catalog.(interface {
+				StoredEpisodeTitles(context.Context, core.RatingKey) (map[core.RatingKey][]string, error)
+			})
+			if !ok || show == 0 {
+				return nil
+			}
+			titles, err := catalog.StoredEpisodeTitles(ctx, show)
+			if err != nil {
+				return nil
+			}
+			return titles
+		}) {
+			return "subtitle_names_another_episode"
+		}
+	} else if (season != 0 || episode <= 0) && year == 0 && !idMatch && !dailyMatch && !addonEpisode &&
+		!releaseparse.EpisodeTitleMatches(rel.Name, title.Title) {
+		return "episode_subtitle"
+	}
+	// Older torrent descriptors must be resolved again to acquire a current file target.
+	if rel.Protocol == core.ProtocolTorrent && title.ShowYear > 0 &&
+		(rel.Target == nil || rel.Target.ShowYear != title.ShowYear || rel.Target.EpisodeTitle != title.Title) {
+		return "torrent_target_identity"
+	}
+	return ""
 }
 
-func addonEpisodeSeriesConflict(name string, title *core.Title) bool {
+func addonEpisodeSeriesConflict(name string, title *core.Title, target *core.ReleaseTarget) bool {
 	aliases := append([]string{title.ShowOriginalTitle, title.ShowEnglishTitle}, title.ShowAlternativeTitles...)
+	if target != nil && len(target.ShowTitles) > 0 {
+		aliases = append(aliases, target.ShowTitles...)
+	}
 	return releaseparse.SeriesTitleConflicts(name, title.ShowTitle, title.Countries, aliases)
 }
 
@@ -254,7 +355,7 @@ func (m *Manager) rememberedReleaseMatchesTitle(ctx context.Context, rel core.Re
 	}); ok {
 		return checker.RememberedReleaseAllowed(ctx, title, rel)
 	}
-	return releaseMatchesTitle(rel, title)
+	return m.releaseMatchesTitle(ctx, rel, title)
 }
 
 // Use the same known absolute number as the resolver, including season one's
@@ -283,6 +384,30 @@ func (m *Manager) ownerPinAllowsRequest(req core.ResolveRequest, releaseID strin
 		return id == "" || id == releaseID
 	}
 	return true
+}
+
+// HasPlaybackPin reports the owner's release selection for title visibility.
+func (m *Manager) HasPlaybackPin(key core.RatingKey) bool {
+	pins, ok := m.deps.Resolver.(interface{ HasPlaybackPin(core.RatingKey) bool })
+	return ok && pins.HasPlaybackPin(key)
+}
+
+func pinnedOpenError(rel core.Release, err error) error {
+	reason := OwnerError(err)
+	if errors.Is(err, core.ErrNotAvailable) && reason == core.ErrNotAvailable.Error() {
+		reason = "the media file could not be opened"
+	}
+	return &core.PinnedReleaseError{Release: OwnerError(errors.New(rel.Name)), Reason: reason}
+}
+
+func (m *Manager) notePinnedFailure(ctx context.Context, s *session, rel core.Release, err error) bool {
+	pins, ok := m.deps.Resolver.(interface {
+		NotePinnedOpenFailure(context.Context, core.ResolveRequest, string, string)
+	})
+	if ok && ctx.Err() == nil && !core.IsBackgroundAnalysis(ctx) && core.IndexerPurpose(ctx) != core.IndexerPurposeDetail {
+		pins.NotePinnedOpenFailure(ctx, core.ResolveRequest{Title: s.title, Client: s.caps}, rel.ID, OwnerError(err))
+	}
+	return ok
 }
 
 // preferredRelease is the owner's preferred release (a pin with fallback)
@@ -407,12 +532,10 @@ func (m *Manager) preferenceAllows(s *session, releaseID string, tried []string)
 	return !m.preferenceGate(s, tried).blocks(releaseID)
 }
 
-// ownerChoiceCovers reports whether releaseID plays under an owner pin's
-// exemptions: any release while a strict pin applies (nothing else can open),
-// or the preferred release itself when it is the one being used.
+// ownerChoiceCovers reports whether this release plays under an owner pin.
 func (m *Manager) ownerChoiceCovers(s *session, releaseID string) bool {
 	if !m.ownerPinAllows(s, "") {
-		return true
+		return m.ownerPinAllows(s, releaseID)
 	}
 	id, _ := m.preferredRelease(s)
 	return id != "" && id == releaseID

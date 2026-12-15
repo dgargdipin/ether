@@ -29,14 +29,18 @@ func migratePagePinOrder(ctx context.Context, tx *sql.Tx) error {
 }
 
 func migratePageDocuments(ctx context.Context, tx *sql.Tx, convert func(context.Context, *sql.Tx, *core.RowPage, string) (bool, error)) error {
-	var docs []struct{ key, document string }
-	rows, err := tx.QueryContext(ctx, `SELECT page, document FROM personalize_pages`)
+	type pageDocument struct {
+		key, document string
+		revision      int64
+	}
+	var docs []pageDocument
+	rows, err := tx.QueryContext(ctx, `SELECT page, document, revision FROM personalize_pages`)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
-		var d struct{ key, document string }
-		if err := rows.Scan(&d.key, &d.document); err != nil {
+		var d pageDocument
+		if err := rows.Scan(&d.key, &d.document, &d.revision); err != nil {
 			rows.Close()
 			return err
 		}
@@ -55,7 +59,7 @@ func migratePageDocuments(ctx context.Context, tx *sql.Tx, convert func(context.
 		if err := json.Unmarshal([]byte(d.document), &page); err != nil {
 			return fmt.Errorf("personalize: migrate page %s: %w", d.key, err)
 		}
-		page.Key = core.PageKey(d.key)
+		page.Key, page.Revision = core.PageKey(d.key), d.revision
 		changed, err := convert(ctx, tx, &page, d.document)
 		if err != nil {
 			return err
@@ -63,12 +67,19 @@ func migratePageDocuments(ctx context.Context, tx *sql.Tx, convert func(context.
 		if !changed {
 			continue
 		}
+		page.Revision++
 		doc, err := json.Marshal(page)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE personalize_pages SET document=?, revision=revision+1 WHERE page=?`, string(doc), d.key); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE personalize_pages SET document=?, revision=? WHERE page=? AND revision=?`, string(doc), page.Revision, d.key, d.revision)
+		if err != nil {
 			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrPageConflict
 		}
 	}
 	return nil

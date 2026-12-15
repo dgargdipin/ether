@@ -3,8 +3,9 @@ package remotetranscode
 import (
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/core"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type gatewayFixture struct {
@@ -13,6 +14,27 @@ type gatewayFixture struct {
 	err    error
 	id     Identity
 	handle string
+}
+
+func TestDeniedGatewayReleasesStartCapacity(t *testing.T) {
+	w, encoder, start := fixture(t)
+	w.opts.Capacity = 1
+	resolve := w.opts.Resolve
+	w.opts.Resolve = func(context.Context, string, Start) (Source, error) {
+		var gateway *gatewayFixture
+		return Source{Gateway: gateway}, errors.New("admission denied")
+	}
+	if rpc(w, "start", start, true).Code != 409 || encoder.calls != 0 {
+		t.Fatal("denied input reached the encoder")
+	}
+	if got := state(t, rpc(w, "status", start, true)); got != "retired" {
+		t.Fatalf("denied start state = %s", got)
+	}
+	w.opts.Resolve = resolve
+	start.Identity.Session = "replacement"
+	if got := state(t, rpc(w, "start", start, true)); got != "running" {
+		t.Fatalf("new start state = %s", got)
+	}
 }
 
 func (g *gatewayFixture) GatewayInput(id Identity, handle string) (string, core.EncoderInputLease, error) {

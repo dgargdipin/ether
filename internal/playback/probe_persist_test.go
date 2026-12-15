@@ -76,7 +76,7 @@ func TestPersistedProbeReusedAfterRestart(t *testing.T) {
 	// The background index fill persists keyframes after playback starts;
 	// seed the row it would write.
 	points := []core.KeyframePoint{{Offset: 0, Time: 0}, {Offset: 1 << 20, Time: 5 * time.Minute}}
-	if err := h1.m.resume.saveIndex(ctx, owner.ID, movieKey, "rel1", points); err != nil {
+	if err := h1.m.resume.saveIndex(ctx, owner.ID, movieKey, "rel1", points, core.KeyframeIndexMKVCues); err != nil {
 		t.Fatal(err)
 	}
 	// The credential-bearing sidecar URL must never reach disk.
@@ -110,6 +110,9 @@ func TestPersistedProbeReusedAfterRestart(t *testing.T) {
 	}
 	if len(ps2.Info.Keyframes) != len(points) || ps2.Info.Keyframes[1] != points[1] {
 		t.Fatalf("post-restart keyframes = %+v, want %+v", ps2.Info.Keyframes, points)
+	}
+	if ps2.Info.KeyframesSource != core.KeyframeIndexMKVCues {
+		t.Fatalf("post-restart KeyframesSource = %q, want %q", ps2.Info.KeyframesSource, core.KeyframeIndexMKVCues)
 	}
 	// Enrichment ran again and its sidecar is live for this session only.
 	if augments.Load() != before+1 {
@@ -253,5 +256,247 @@ func TestPersistedProbeFactsSanitizedAndBounded(t *testing.T) {
 	}
 	if got, err := rs.loadProbe(ctx, 7, movieKey, "rel", nzb); err != nil || got != nil {
 		t.Fatalf("corrupt probe = %+v, %v, want nil miss", got, err)
+	}
+}
+
+// An MP4 remux with exact mp4_stss provenance and probed format.start_time must
+// keep both across a restart (including feature-length 1s-GOP remuxes with more
+// than 8192 keyframes) so far-seek fast paths stay enabled.
+func TestPersistedMP4STSSAndFormatStartTimeSurviveRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		startTime time.Duration
+	}{
+		{name: "zero_start", startTime: 0},
+		{name: "nonzero_start", startTime: 125 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := tc.startTime
+			rels := func() []*fakeRelease {
+				r := mkv("rel1", 75<<30, 155*time.Minute)
+				r.Name = "Dune.2021.2160p.mp4"
+				r.Height, r.Codec, r.BitrateKbps = 2160, "hevc", 65000
+				r.FormatStartTime = &start
+				return []*fakeRelease{r}
+			}
+			h1, h2, _, _ := restartHarnesses(t, rels, nil)
+			ctx := context.Background()
+
+			ps1 := h1.prepare(owner, movieKey, "client1")
+			if ps1.Info.FormatStartTime == nil || *ps1.Info.FormatStartTime != start {
+				t.Fatalf("first Prepare FormatStartTime = %v, want %v", ps1.Info.FormatStartTime, start)
+			}
+			// Simulate a 2h35m UHD Blu-ray remux (~9,300 1s-GOP stss sync samples).
+			points := make([]core.KeyframePoint, 9500)
+			for i := range points {
+				points[i] = core.KeyframePoint{
+					Offset: int64(i+1) * (4 << 20),
+					Time:   time.Duration(i) * time.Second,
+				}
+			}
+			if err := h1.m.resume.saveIndex(ctx, owner.ID, movieKey, "rel1", points, core.KeyframeIndexMP4STSS); err != nil {
+				t.Fatal(err)
+			}
+			if err := h1.m.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			ps2 := h2.prepare(owner, movieKey, "client1")
+			if got := h2.tr.probes; got != 0 {
+				t.Fatalf("post-restart probes = %d, want 0", got)
+			}
+			if ps2.Info.FormatStartTime == nil || *ps2.Info.FormatStartTime != start {
+				t.Fatalf("post-restart FormatStartTime = %v, want %v", ps2.Info.FormatStartTime, start)
+			}
+			if ps2.Info.KeyframesSource != core.KeyframeIndexMP4STSS {
+				t.Fatalf("post-restart KeyframesSource = %q, want %q", ps2.Info.KeyframesSource, core.KeyframeIndexMP4STSS)
+			}
+			if len(ps2.Info.Keyframes) != len(points) || ps2.Info.Keyframes[len(points)-1] != points[len(points)-1] {
+				t.Fatalf("post-restart keyframes len=%d last=%+v, want len=%d last=%+v", len(ps2.Info.Keyframes), ps2.Info.Keyframes[len(ps2.Info.Keyframes)-1], len(points), points[len(points)-1])
+			}
+		})
+	}
+}
+
+// A legacy or unproven playback_index row (empty source or non-stss source)
+// must reload with its exact stored provenance and never be upgraded to mp4_stss.
+func TestPersistedIndexNeverUpgradesUnprovenSource(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source core.KeyframeIndexSource
+	}{
+		{name: "unproven_empty", source: ""},
+		{name: "mp4_sidx", source: core.KeyframeIndexMP4SIDX},
+		{name: "mkv_cues", source: core.KeyframeIndexMKVCues},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Duration(0)
+			rels := func() []*fakeRelease {
+				r := mkv("rel1", 20<<20, 100*time.Minute)
+				r.Name = "movie.mp4"
+				r.FormatStartTime = &start
+				return []*fakeRelease{r}
+			}
+			h1, h2, _, _ := restartHarnesses(t, rels, nil)
+			ctx := context.Background()
+
+			h1.prepare(owner, movieKey, "client1")
+			points := []core.KeyframePoint{{Offset: 0, Time: 0}, {Offset: 1 << 20, Time: 5 * time.Minute}}
+			if err := h1.m.resume.saveIndex(ctx, owner.ID, movieKey, "rel1", points, tc.source); err != nil {
+				t.Fatal(err)
+			}
+			if err := h1.m.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			ps2 := h2.prepare(owner, movieKey, "client1")
+			if got := h2.tr.probes; got != 0 {
+				t.Fatalf("post-restart probes = %d, want 0", got)
+			}
+			if ps2.Info.KeyframesSource != tc.source {
+				t.Fatalf("post-restart KeyframesSource = %q, want %q", ps2.Info.KeyframesSource, tc.source)
+			}
+		})
+	}
+}
+
+// Rows persisted under an older ProbeFactsVersion (before format.start_time and
+// playback_index.source were guaranteed) must be treated as cache misses on
+// restart, re-probed once, and overwritten on disk so the next restart hits
+// cache with FormatStartTime populated.
+func TestPersistedProbeOldFactsVersionReprobesAndUpgrades(t *testing.T) {
+	start := 42 * time.Millisecond
+	rels := func() []*fakeRelease {
+		r := mkv("rel1", 20<<20, 100*time.Minute)
+		r.Name = "movie.mp4"
+		r.FormatStartTime = &start
+		return []*fakeRelease{r}
+	}
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	dir := t.TempDir()
+	shared := func(h *harness, o *Options) {
+		h.db = db
+		h.dataDir = dir
+		o.DataDir = dir
+	}
+	h1 := newHarness(t, rels(), []string{"rel1"}, shared)
+	h2 := newHarness(t, rels(), []string{"rel1"}, shared)
+	h3 := newHarness(t, rels(), []string{"rel1"}, shared)
+
+	h1.prepare(owner, movieKey, "client1")
+	if err := h1.m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Downgrade the persisted playback_probe row to the previous FactsVersion
+	// with FormatStartTime cleared, matching a pre-upgrade row.
+	var raw string
+	if err := db.QueryRowContext(ctx, `SELECT info_json FROM playback_probe WHERE release_id='rel1'`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var rec probeFactsRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		t.Fatal(err)
+	}
+	rec.FactsVersion = core.ProbeFactsVersion - 1
+	rec.Info.FormatStartTime = nil
+	oldRaw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE playback_probe SET info_json=? WHERE release_id='rel1'`, string(oldRaw)); err != nil {
+		t.Fatal(err)
+	}
+
+	ps2 := h2.prepare(owner, movieKey, "client1")
+	if got := h2.tr.probes; got != 1 {
+		t.Fatalf("post-upgrade probes = %d, want 1 (old FactsVersion miss)", got)
+	}
+	if ps2.Info.FormatStartTime == nil || *ps2.Info.FormatStartTime != start {
+		t.Fatalf("re-probed FormatStartTime = %v, want %v", ps2.Info.FormatStartTime, start)
+	}
+	if err := h2.m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A second restart must now reuse the upgraded v12 row without re-probing.
+	ps3 := h3.prepare(owner, movieKey, "client1")
+	if got := h3.tr.probes; got != 0 {
+		t.Fatalf("second-restart probes = %d, want 0 (upgraded probe persisted)", got)
+	}
+	if ps3.Info.FormatStartTime == nil || *ps3.Info.FormatStartTime != start {
+		t.Fatalf("second-restart FormatStartTime = %v, want %v", ps3.Info.FormatStartTime, start)
+	}
+}
+
+// Reusing a valid persisted probe that has 0 persisted keyframes must still
+// run startIndexFill in the background, populate KeyframesSource=mp4_stss on
+// the live generation and in SQLite, and survive a subsequent restart.
+func TestPersistedProbeZeroKeyframesRunsIndexFillAndPersistsSTSS(t *testing.T) {
+	mp4Bytes := indexedMP4(true)
+	start := 0 * time.Second
+	rels := func() []*fakeRelease {
+		r := mkv("rel1", int64(len(mp4Bytes)), 100*time.Minute)
+		r.Name = "Dune.2021.2160p.mp4"
+		r.Content = mp4Bytes
+		r.FormatStartTime = &start
+		return []*fakeRelease{r}
+	}
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	dir := t.TempDir()
+	shared := func(h *harness, o *Options) {
+		h.db = db
+		h.dataDir = dir
+		o.DataDir = dir
+	}
+	h1 := newHarness(t, rels(), []string{"rel1"}, shared)
+	h2 := newHarness(t, rels(), []string{"rel1"}, shared)
+	h3 := newHarness(t, rels(), []string{"rel1"}, shared)
+
+	ps1 := h1.prepare(owner, movieKey, "client1")
+	h1.m.lookup(ps1.ID).current().fills.Wait()
+	if err := h1.m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a persisted probe row with 0 playback_index rows (e.g., an
+	// earlier start whose index fill never completed).
+	if _, err := db.ExecContext(ctx, `DELETE FROM playback_index WHERE release_id='rel1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	ps2 := h2.prepare(owner, movieKey, "client1")
+	if got := h2.tr.probes; got != 0 {
+		t.Fatalf("reused probe probes = %d, want 0", got)
+	}
+	g2 := h2.m.lookup(ps2.ID).current()
+	<-g2.indexReady
+	snap2 := g2.infoSnapshot()
+	if snap2.KeyframesSource != core.KeyframeIndexMP4STSS || len(snap2.Keyframes) == 0 {
+		t.Fatalf("after startIndexFill: source=%q keyframes=%d, want %q and >0", snap2.KeyframesSource, len(snap2.Keyframes), core.KeyframeIndexMP4STSS)
+	}
+	// indexReady publishes the live index before its database write finishes.
+	g2.fills.Wait()
+	if err := h2.m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify SQLite persisted the filled index and source and survives restart.
+	ps3 := h3.prepare(owner, movieKey, "client1")
+	if got := h3.tr.probes; got != 0 {
+		t.Fatalf("post-restart probes = %d, want 0", got)
+	}
+	if ps3.Info.KeyframesSource != core.KeyframeIndexMP4STSS || len(ps3.Info.Keyframes) == 0 {
+		t.Fatalf("post-restart: source=%q keyframes=%d, want %q and >0", ps3.Info.KeyframesSource, len(ps3.Info.Keyframes), core.KeyframeIndexMP4STSS)
 	}
 }

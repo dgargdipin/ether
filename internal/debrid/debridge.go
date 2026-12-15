@@ -30,11 +30,9 @@ type debridge struct {
 	opts         ProviderOptions
 	streamClient *http.Client
 
-	mu           sync.Mutex
-	quotaUntil   time.Time
-	backoffUntil time.Time
-	backoffErr   error
-	noUpstream   bool
+	mu         sync.Mutex
+	quotaUntil time.Time
+	noUpstream bool
 }
 
 func newDebridge(key string, opts ProviderOptions) *debridge {
@@ -56,9 +54,6 @@ func (p *debridge) do(ctx context.Context, client *http.Client, method, endpoint
 	p.mu.Lock()
 	now := p.opts.Now()
 	var paused error
-	if now.Before(p.backoffUntil) {
-		paused = p.backoffErr
-	}
 	if endpoint == "/v1/streams" {
 		if now.Before(p.quotaUntil) {
 			paused = errDebridgeQuota
@@ -113,12 +108,12 @@ func (p *debridge) do(ctx context.Context, client *http.Client, method, endpoint
 		return errDebridgeQuota
 	case "not_cached":
 		if failure.Reason != "" {
-			return fmt.Errorf("debridge: %s: %w", cleanDiagnostic(failure.Reason, p.key), core.ErrNotCached)
+			return fmt.Errorf("debridge: %s: %w", cleanProviderDiagnostic(ctx, failure.Reason, p.key), core.ErrNotCached)
 		}
 		return core.ErrNotCached
 	case "upstream_error":
 		if failure.Reason != "" {
-			return fmt.Errorf("debridge: upstream error (%s); check the upstream account", cleanDiagnostic(failure.Reason, p.key))
+			return fmt.Errorf("debridge: upstream error (%s); check the upstream account", cleanProviderDiagnostic(ctx, failure.Reason, p.key))
 		}
 		return errors.New("debridge: upstream error; check the upstream account")
 	case "invalid_request", "too_many_items", "internal":
@@ -131,13 +126,8 @@ func (p *debridge) do(ctx context.Context, client *http.Client, method, endpoint
 }
 
 func (p *debridge) backoff(code string, delay time.Duration) error {
-	err := fmt.Errorf("debridge: %s; retry in %s: %w", code, delay, &rateLimitError{retryAfter: delay})
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if until := p.opts.Now().Add(delay); until.After(p.backoffUntil) {
-		p.backoffUntil, p.backoffErr = until, err
-	}
-	return p.backoffErr
+	p.api.pause(delay)
+	return fmt.Errorf("debridge: %s; retry in %s: %w", code, delay, &rateLimitError{retryAfter: delay})
 }
 
 type debridgeFile struct {
@@ -153,9 +143,11 @@ type debridgeCacheResult struct {
 	Files    []debridgeFile `json:"files"`
 }
 
+// state reads a missing "degraded" as false: Debridge omits it when false.
+// A missing "cached" is still no answer.
 func (r debridgeCacheResult) state() CacheState {
 	switch {
-	case r.Cached == nil || r.Degraded == nil || *r.Degraded:
+	case r.Cached == nil || r.Degraded != nil && *r.Degraded:
 		return CacheUnknown
 	case *r.Cached:
 		return CacheCached
@@ -296,37 +288,38 @@ func (e *debridgeSlateError) Error() string {
 }
 func (e *debridgeSlateError) Unwrap() error { return e.cause }
 
-func (p *debridge) streams(ctx context.Context, hash, src string) ([]File, time.Time, time.Time, error) {
+func (p *debridge) streams(ctx context.Context, hash, src string) ([]File, time.Time, time.Time, bool, error) {
 	if src == "" {
 		src = bareMagnet(hash)
 	} else if !strings.HasPrefix(strings.ToLower(src), "magnet:?") {
 		src = bareMagnet(src)
 	}
 	if src == "" || utf8.RuneCountInString(src) > 4096 {
-		return nil, time.Time{}, time.Time{}, errors.New("debridge: source must be a magnet of at most 4096 characters")
+		return nil, time.Time{}, time.Time{}, false, errors.New("debridge: source must be a magnet of at most 4096 characters")
 	}
 	body, _ := json.Marshal(struct {
 		Src      string `json:"src"`
 		Consumer string `json:"consumer"`
 	}{src, debridgeConsumer})
 	if len(body) > 16<<10 {
-		return nil, time.Time{}, time.Time{}, errors.New("debridge: streams body exceeds 16 KiB")
+		return nil, time.Time{}, time.Time{}, false, errors.New("debridge: streams body exceeds 16 KiB")
 	}
 	var reply struct {
 		Files           []debridgeFile `json:"files"`
 		TTLSeconds      int64          `json:"ttl_seconds"`
 		Transient       bool           `json:"transient"`
 		TransientReason string         `json:"transient_reason"`
+		Redirectable    bool           `json:"redirectable"`
 	}
-	// Direct delivery is restricted to approved provider kinds. Debridge
-	// always uses the relay, including when redirectable is false.
+	// A player may be handed these links directly only when Debridge says
+	// so (redirectable) and the answer is not a slate (transient).
 	ctx, cancel := context.WithTimeout(ctx, debridgeStreamTimeout)
 	defer cancel()
 	if err := p.do(ctx, p.streamClient, http.MethodPost, "/v1/streams", body, &reply); err != nil {
-		return nil, time.Time{}, time.Time{}, err
+		return nil, time.Time{}, time.Time{}, false, err
 	}
 	if reply.Transient {
-		reason := cleanDiagnostic(reply.TransientReason, p.key)
+		reason := cleanProviderDiagnostic(ctx, reply.TransientReason, p.key)
 		var cause error
 		switch {
 		case reason == "not_cached_slate":
@@ -338,7 +331,7 @@ func (p *debridge) streams(ctx context.Context, hash, src string) ([]File, time.
 		default:
 			cause = ErrTransient
 		}
-		return nil, time.Time{}, time.Time{}, &debridgeSlateError{reason, cause}
+		return nil, time.Time{}, time.Time{}, false, &debridgeSlateError{reason, cause}
 	}
 	var expires, refresh time.Time
 	if reply.TTLSeconds > 0 {
@@ -346,10 +339,11 @@ func (p *debridge) streams(ctx context.Context, hash, src string) ([]File, time.
 		expires = p.opts.Now().Add(ttl)
 		refresh = shortLinkRefresh(expires, ttl)
 	}
-	return debridgeFiles(reply.Files, true), expires, refresh, nil
+	return debridgeFiles(reply.Files, true), expires, refresh, reply.Redirectable, nil
 }
 
 func (p *debridge) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var err error
 		req, err = prepareAcquire(ctx, p, req, false)
@@ -358,7 +352,7 @@ func (p *debridge) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 		}
 	}
 	hash := normalizeBareHash(req.InfoHash)
-	files, expires, refresh, err := p.streams(ctx, hash, req.Magnet)
+	files, expires, refresh, redirectable, err := p.streams(ctx, hash, req.Magnet)
 	if err != nil {
 		return nil, err
 	}
@@ -369,12 +363,13 @@ func (p *debridge) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 	if err != nil {
 		return nil, err
 	}
-	dl := DirectLink{URL: chosen.Link, Size: chosen.Size, Expires: expires, refreshAt: refresh, noCache: expires.IsZero()}
+	dl := DirectLink{URL: chosen.Link, Size: chosen.Size, Expires: expires, refreshAt: refresh, noCache: expires.IsZero(), redirectable: redirectable}
 	chosen.Link = ""
 	return &Acquired{TorrentID: hash, File: chosen, direct: &dl}, nil
 }
 
 func (p *debridge) Link(ctx context.Context, h Handle) (DirectLink, error) {
+	ctx = withTrackerRedaction(ctx, h.Magnet)
 	h, err := prepareHandle(h)
 	if err != nil {
 		return DirectLink{}, err
@@ -383,13 +378,13 @@ func (p *debridge) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	if hash == "" {
 		hash = h.TorrentID
 	}
-	files, expires, refresh, err := p.streams(ctx, hash, h.Magnet)
+	files, expires, refresh, redirectable, err := p.streams(ctx, hash, h.Magnet)
 	if err != nil {
 		return DirectLink{}, err
 	}
 	for _, f := range files {
 		if f.Path == h.Path && (f.Size == h.Size || f.Size <= 0 || h.Size <= 0) {
-			return DirectLink{URL: f.Link, Size: max(f.Size, h.Size), Expires: expires, refreshAt: refresh, noCache: expires.IsZero()}, nil
+			return DirectLink{URL: f.Link, Size: max(f.Size, h.Size), Expires: expires, refreshAt: refresh, noCache: expires.IsZero(), redirectable: redirectable}, nil
 		}
 	}
 	return DirectLink{}, fmt.Errorf("debridge: %s: %w", h.Path, errFileMissing)

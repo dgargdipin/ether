@@ -8,15 +8,13 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/httprange"
 )
 
 // ServeExtra uses the growing MP4 for playback from the beginning. Requests
 // for explicit byte positions or validators use the finished representation.
 func ServeExtra(w http.ResponseWriter, r *http.Request, streams frontend.ProgressiveExtraStreams, key core.RatingKey, identityPrefix string) error {
-	rangeHeader := r.Header.Get("Range")
-	progressive := r.Method == http.MethodGet && (rangeHeader == "" || rangeHeader == "bytes=0-") &&
-		r.Header.Get("If-Range") == "" && r.Header.Get("If-Match") == "" && r.Header.Get("If-None-Match") == "" &&
-		r.Header.Get("If-Modified-Since") == "" && r.Header.Get("If-Unmodified-Since") == ""
+	progressive := httprange.Classify(r.Header).CanStream(r.Method)
 	file, live, err := streams.OpenExtraStream(r.Context(), key, progressive)
 	if err != nil {
 		return err
@@ -27,6 +25,11 @@ func ServeExtra(w http.ResponseWriter, r *http.Request, streams frontend.Progres
 		return ServeFile(w, r, "extra.mp4", identityPrefix+filepath.Base(file.Name()), time.Time{}, file)
 	}
 	defer live.Close()
+	if spool, ok := live.(io.ReadSeeker); ok {
+		w.Header().Set("Cache-Control", "private, no-store, no-transform")
+		ServeSeeker(w, r, "extra.mp4", "", time.Time{}, spool)
+		return nil
+	}
 	w.Header().Set("Accept-Ranges", "none")
 	w.Header().Set("Cache-Control", "private, no-store, no-transform")
 	out := flushingExtra{w: w, rc: http.NewResponseController(w)}

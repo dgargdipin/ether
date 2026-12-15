@@ -15,6 +15,9 @@ func (a *App) favoriteAllowed(ctx context.Context, u *core.User, subject favorit
 	if key, ok := pluginTitleSubject(subject); ok {
 		return a.pluginFavoriteAllowed(ctx, u, key)
 	}
+	if key, ok := a.localPersonalTitleSubject(subject); ok {
+		return a.localPersonalFavoriteAllowed(ctx, u, key)
+	}
 	var sources experience.FavoriteSources
 	if a.catalog != nil {
 		sources.Title = a.catalog.Get
@@ -40,6 +43,9 @@ func (a *App) favoriteAllowed(ctx context.Context, u *core.User, subject favorit
 func (a *App) favoriteAllowedStored(ctx context.Context, u *core.User, subject favorites.Subject, visibility experience.Visibility) bool {
 	if key, ok := pluginTitleSubject(subject); ok {
 		return a.pluginFavoriteAllowed(ctx, u, key)
+	}
+	if key, ok := a.localPersonalTitleSubject(subject); ok {
+		return a.localPersonalFavoriteAllowed(ctx, u, key)
 	}
 	var sources experience.FavoriteSources
 	if a.catalog != nil {
@@ -91,6 +97,12 @@ func (a *App) favoriteTitlesCached(ctx context.Context, u *core.User, keys []cor
 	}
 	catalogue := make([]core.RatingKey, 0, len(keys))
 	for _, key := range keys {
+		if a.isPersonalLocalKey(key) {
+			if !a.localPersonalFavoriteAllowed(ctx, u, key) {
+				return false, nil
+			}
+			continue
+		}
 		if !key.IsPluginKey() {
 			catalogue = append(catalogue, key)
 		} else if !a.pluginFavoriteAllowed(ctx, u, key) {
@@ -115,10 +127,23 @@ func pluginTitleSubject(subject favorites.Subject) (core.RatingKey, bool) {
 	return key, err == nil && key.IsPluginKey()
 }
 
+func (a *App) localPersonalTitleSubject(subject favorites.Subject) (core.RatingKey, bool) {
+	if subject.Kind != favorites.KindTitle {
+		return 0, false
+	}
+	key, err := core.ParseRatingKey(subject.ID)
+	return key, err == nil && a.isPersonalLocalKey(key)
+}
+
 // pluginFavoriteAllowed admits a plugin library's item the viewer may see. It
 // reads the stored plugin catalogue only, so it never waits on the plugin.
 func (a *App) pluginFavoriteAllowed(ctx context.Context, u *core.User, key core.RatingKey) bool {
 	_, _, err := a.sharedPluginArtworkItem(ctx, u, core.Device{}, key)
+	return err == nil
+}
+
+func (a *App) localPersonalFavoriteAllowed(ctx context.Context, u *core.User, key core.RatingKey) bool {
+	_, err := a.sharedPersonalArtworkItem(ctx, u, core.Device{}, key)
 	return err == nil
 }
 
@@ -136,14 +161,23 @@ func (a *App) favoriteTitleRole(ctx context.Context, key core.RatingKey) string 
 			return string(core.TypeSeason)
 		case core.KindEpisode:
 			return string(core.TypeEpisode)
+		case core.KindLocal:
+			if key.IsLocalFolderKey() {
+				return "folder"
+			}
+			if a.isPersonalLocalKey(key) {
+				return "video"
+			}
+			return string(core.TypeMovie)
 		}
 		return ""
 	}
 	if a == nil || a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil {
 		return ""
 	}
-	piv, err := a.pluginsRT.kindCatalog.Item(ctx, key)
-	if err != nil {
+	views, err := a.pluginsRT.kindCatalog.ItemsMany(ctx, []core.RatingKey{key})
+	piv, ok := views[key]
+	if err != nil || !ok {
 		return ""
 	}
 	if piv.Title.MediaRole != "" {

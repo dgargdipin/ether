@@ -72,10 +72,12 @@ func TestInteractiveEpisodeSearchRecoversRememberedMiss(t *testing.T) {
 					t.Fatalf("Play did not resolve the newly indexed release: %v", err)
 				}
 			case "detail":
-				waitRefill(t, svc.RefillSearchCache(title))
+				if done := svc.RefillSearchCache(title); done != nil {
+					waitRefill(t, done)
+				}
 				candidates, _ := svc.peekSearchCacheFor(searchRequestFor(title))
-				if len(candidates) == 0 || candidates[0].Name != release {
-					t.Fatal("detail did not discover the newly indexed release")
+				if len(candidates) != 0 {
+					t.Fatal("browsing spent a search on a newly indexed release")
 				}
 			case "console":
 				res, err := svc.SearchReleases(core.WithIndexerPurpose(ctx, core.IndexerPurposeConsole), title, SearchOptions{})

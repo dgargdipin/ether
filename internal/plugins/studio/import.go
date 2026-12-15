@@ -1,6 +1,7 @@
 package studio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,8 +27,8 @@ func (s *Studio) ImportPlugin(ctx context.Context, pluginID string) (*Project, e
 	if s.mgr == nil {
 		return nil, fmt.Errorf("studio: plugin manager is not configured")
 	}
-	if p := s.newestDraftFor(pluginID); p != nil {
-		return p, nil
+	if p, err := s.importDraft(pluginID); p != nil || err != nil {
+		return p, err
 	}
 	rec, err := s.mgr.Get(ctx, pluginID)
 	if err != nil {
@@ -56,19 +57,14 @@ func (s *Studio) ImportPlugin(ctx context.Context, pluginID string) (*Project, e
 	}
 }
 
-func (s *Studio) newestDraftFor(pluginID string) *Project {
+func (s *Studio) importDraft(pluginID string) (*Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var best *Project
-	for _, p := range s.projects {
-		if p.PluginID == pluginID && (best == nil || p.UpdatedAt.After(best.UpdatedAt)) {
-			best = p
-		}
+	p, err := s.draftForPluginLocked(pluginID)
+	if p == nil {
+		return nil, err
 	}
-	if best == nil {
-		return nil
-	}
-	return cloneProject(best)
+	return cloneProject(p), nil
 }
 
 func templateFor(m plugins.Manifest, addonOf string) string {
@@ -81,17 +77,34 @@ func templateFor(m plugins.Manifest, addonOf string) string {
 	return "plugin"
 }
 
-// sourceFiles keeps an installed package's editable text files, assets
-// such as its icon included, so the draft reinstalls. An
-// installed bundle (dist/) goes back to its source entry when the package
-// carries a source that compiles on its own; otherwise the draft keeps the
-// installed entry so it still compiles, previews and reinstalls. Shipped
-// SDK examples, whose source imports the SDK from outside the package,
-// take the second path.
+// sourceFiles keeps an installed package's editable text files and restores
+// the saved source entry. A legacy bundle stays active unless recompiling a
+// conventional source entry produces the same bundle.
 func sourceFiles(pkg map[string][]byte) map[string]string {
+	var doc map[string]any
+	manifest := pkg["manifest.json"]
+	dec := json.NewDecoder(bytes.NewReader(manifest))
+	dec.UseNumber()
+	if json.Valid(manifest) {
+		_ = dec.Decode(&doc)
+	}
+	ether, _ := doc["ether"].(map[string]any)
+	rt, _ := ether["runtime"].(map[string]any)
+	entry, _ := rt["entry"].(string)
+	source, _ := rt[studioSourceEntry].(string)
+
 	out := map[string]string{}
 	for name, b := range pkg {
-		if strings.HasPrefix(name, "dist/") || strings.HasSuffix(name, ".map") || !utf8.Valid(b) {
+		if !utf8.Valid(b) {
+			continue
+		}
+		if source != "" {
+			if name == source || (name != entry && name != entry+".map") {
+				out[name] = string(b)
+			}
+			continue
+		}
+		if strings.HasSuffix(name, ".map") || strings.HasPrefix(name, "dist/") {
 			continue
 		}
 		switch path.Ext(name) {
@@ -99,30 +112,32 @@ func sourceFiles(pkg map[string][]byte) map[string]string {
 			out[name] = string(b)
 		}
 	}
-	var doc map[string]any
-	if json.Unmarshal([]byte(out["manifest.json"]), &doc) != nil {
-		return out
-	}
-	ether, _ := doc["ether"].(map[string]any)
-	rt, _ := ether["runtime"].(map[string]any)
-	entry, _ := rt["entry"].(string)
 	if entry == "" {
 		return out
+	}
+	if source != "" {
+		delete(rt, studioSourceEntry)
+		rt["entry"] = source
+		out["manifest.json"] = prettyJSON(doc)
+		if js, _, _ := wasm.Compile(out, source); len(js) > 0 {
+			return out
+		}
+		rt["entry"] = entry
+		out["manifest.json"] = prettyJSON(doc)
 	}
 	if _, kept := out[entry]; kept {
 		return out
 	}
-	for _, src := range []string{"src/plugin.ts", "plugin.ts", "src/index.ts", "index.ts"} {
-		if _, ok := out[src]; !ok {
-			continue
-		}
-		if js, _, _ := wasm.Compile(out, src); len(js) > 0 {
-			rt["entry"] = src
-			out["manifest.json"] = prettyJSON(doc)
-			return out
-		}
-	}
 	if b, ok := pkg[entry]; ok && utf8.Valid(b) {
+		if source == "" {
+			for _, src := range []string{"src/plugin.ts", "plugin.ts", "src/index.ts", "index.ts"} {
+				if js, _, _ := wasm.Compile(out, src); len(js) > 0 && bytes.Equal(js, b) {
+					rt["entry"] = src
+					out["manifest.json"] = prettyJSON(doc)
+					return out
+				}
+			}
+		}
 		out[entry] = string(b)
 	}
 	return out
@@ -138,34 +153,10 @@ func (s *Studio) createFromFiles(ctx context.Context, name, pluginID, template, 
 		merged[k] = v
 	}
 	comp := s.CompileFiles(merged, "")
-	defaultPage := ""
-	if man, err := plugins.ParseManifest([]byte(merged["manifest.json"])); err == nil && man.Ether != nil {
-		if pages := man.Ether.Contributes.Pages; len(pages) > 0 {
-			defaultPage = pages[0].Key
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.seq++
-	projID := pluginID
-	for s.projects[projID] != nil {
-		s.seq++
-		projID = fmt.Sprintf("%s-%d", pluginID, s.seq)
-	}
-	now := s.now()
-	p := &Project{
-		ID: projID, Template: template, Name: name, PluginID: pluginID, AddonOf: addonOf,
-		Installed: installed, Files: merged, Shadow: true, Settings: map[string]any{},
-		Diagnostics: comp.Diagnostics, DefaultPage: defaultPage, CreatedAt: now, UpdatedAt: now,
-		kv: map[string][]byte{}, calls: []plugins.CallRecord{}, logs: []string{},
-		journal: []plugins.JournalEntry{}, collections: map[string]json.RawMessage{},
-		watchState: map[string]bool{},
-	}
-	if err := s.persistLocked(ctx, p); err != nil {
-		return nil, err
-	}
-	s.setProjectLocked(p)
-	return cloneProject(p), nil
+	return s.createDraft(ctx, &Project{
+		Template: template, Name: name, PluginID: pluginID, AddonOf: addonOf,
+		Installed: installed, Files: merged, Diagnostics: comp.Diagnostics,
+	})
 }
 
 // addonProjectFiles writes the native plugin equivalent of an add-on: its

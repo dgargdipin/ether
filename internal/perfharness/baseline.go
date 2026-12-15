@@ -5,6 +5,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // BaselineRow is one step's measurements against one server: its cold
@@ -16,11 +18,19 @@ type BaselineRow struct {
 	Client string `json:"client"`
 	Step   string `json:"step"`
 	Class  string `json:"class"`
-	// Status is the HTTP status of the warm requests (of the cold one when
-	// there were none); 0 when the step was skipped or failed to connect.
+	// Status, Skipped and Error summarize both phases for older readers.
+	// The phase outcomes carry the counts and reasons used by comparisons.
 	Status  int    `json:"status"`
 	Skipped string `json:"skipped,omitempty"`
 	Error   string `json:"error,omitempty"`
+
+	ColdOutcome  *BaselineOutcome `json:"coldOutcome,omitempty"`
+	WarmOutcome  *BaselineOutcome `json:"warmOutcome,omitempty"`
+	ColdCounters resourceCounters `json:"coldCounters,omitempty"`
+	WarmCPUN     int              `json:"warmCpuN,omitempty"`
+	WarmReadN    int              `json:"warmReadN,omitempty"`
+	WarmWriteN   int              `json:"warmWriteN,omitempty"`
+	QueryN       int              `json:"queryN,omitempty"`
 
 	Cold      time.Duration `json:"cold"`
 	ColdCPU   time.Duration `json:"coldCpu"`
@@ -45,6 +55,62 @@ type BaselineRow struct {
 	Queries int64 `json:"queries,omitempty"`
 }
 
+// BaselineOutcome records successes, failures and skips in one phase.
+type BaselineOutcome struct {
+	Succeeded  int    `json:"succeeded"`
+	Failed     int    `json:"failed"`
+	Skipped    int    `json:"skipped"`
+	Status     int    `json:"status"`
+	Error      string `json:"error,omitempty"`
+	SkipReason string `json:"skipReason,omitempty"`
+}
+
+func (p *BaselineOutcome) observe(res Result) bool {
+	verdict := res.outcome()
+	switch {
+	case !verdict.attempted:
+		p.Skipped++
+		p.SkipReason = firstReason(p.SkipReason, res.Skipped)
+	case !verdict.success():
+		p.Failed++
+		p.Error = firstReason(p.Error, verdict.failure)
+	default:
+		p.Succeeded++
+		if p.Status == 0 || res.Status < p.Status {
+			p.Status = res.Status
+		}
+		return true
+	}
+	return false
+}
+
+func firstReason(a, b string) string {
+	if a == "" || (b != "" && b < a) {
+		return b
+	}
+	return a
+}
+
+func (p *BaselineOutcome) describe(value string) string {
+	if p == nil {
+		return value // baseline written before per-phase outcomes
+	}
+	var parts []string
+	if p.Succeeded > 0 {
+		parts = append(parts, value)
+	}
+	if p.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed (%s)", p.Failed, oneLine(p.Error)))
+	}
+	if p.Skipped > 0 {
+		parts = append(parts, fmt.Sprintf("%d skipped (%s)", p.Skipped, oneLine(p.SkipReason)))
+	}
+	if len(parts) == 0 {
+		return "not run"
+	}
+	return strings.Join(parts, ", ")
+}
+
 // SummarizeBaseline groups a measured replay's results by client and step.
 // Only the cold and warm phases count; others (discovery, priming) do not.
 func SummarizeBaseline(results []Result, trace map[string]TraceRecord, order []Client) []BaselineRow {
@@ -54,7 +120,6 @@ func SummarizeBaseline(results []Result, trace map[string]TraceRecord, order []C
 		read, write     []int64
 		bytes, gz, wire []int64
 		queries         []int64
-		coldSeen        bool
 	}
 	byKey := map[string]*acc{}
 	var keys []string
@@ -62,7 +127,7 @@ func SummarizeBaseline(results []Result, trace map[string]TraceRecord, order []C
 		for _, st := range c.Steps {
 			k := c.Name + "\x00" + st.Name
 			if byKey[k] == nil {
-				byKey[k] = &acc{row: BaselineRow{Client: c.Name, Step: st.Name, Class: st.Class}}
+				byKey[k] = &acc{row: BaselineRow{Client: c.Name, Step: st.Name, Class: st.Class, ColdOutcome: &BaselineOutcome{}, WarmOutcome: &BaselineOutcome{}}}
 				keys = append(keys, k)
 			}
 		}
@@ -72,35 +137,34 @@ func SummarizeBaseline(results []Result, trace map[string]TraceRecord, order []C
 		if a == nil || (res.Phase != "cold" && res.Phase != "warm") {
 			continue
 		}
-		if res.Skipped != "" {
-			a.row.Skipped = res.Skipped
-			continue
+		phase := a.row.WarmOutcome
+		if res.Phase == "cold" {
+			phase = a.row.ColdOutcome
 		}
-		if res.Status == 0 {
-			a.row.Error = res.Err
+		if !phase.observe(res) {
 			continue
 		}
 		if tr, ok := trace[res.Tag]; ok {
 			a.queries = append(a.queries, tr.Queries)
 		}
+		counters := res.measuredCounters()
 		if res.Phase == "cold" {
-			if !a.coldSeen {
-				a.coldSeen = true
+			if phase.Succeeded == 1 {
 				a.row.Cold, a.row.ColdCPU, a.row.ColdRead, a.row.ColdWrite = res.Dur, res.CPU, res.ReadBytes, res.WriteBytes
-				if a.row.Status == 0 {
-					a.row.Status = res.Status
-				}
+				a.row.ColdCounters = counters
 			}
 			continue
 		}
-		a.row.Status = res.Status
-		if res.Err != "" && res.Status >= 400 {
-			a.row.Error = res.Err
-		}
 		a.warm = append(a.warm, res.Dur)
-		a.cpu = append(a.cpu, res.CPU)
-		a.read = append(a.read, res.ReadBytes)
-		a.write = append(a.write, res.WriteBytes)
+		if counters&counterCPU != 0 {
+			a.cpu = append(a.cpu, res.CPU)
+		}
+		if counters&counterRead != 0 {
+			a.read = append(a.read, res.ReadBytes)
+		}
+		if counters&counterWrite != 0 {
+			a.write = append(a.write, res.WriteBytes)
+		}
 		a.bytes = append(a.bytes, int64(res.Bytes))
 		a.gz = append(a.gz, int64(res.GzipBytes))
 		a.wire = append(a.wire, int64(res.WireBytes))
@@ -111,6 +175,14 @@ func SummarizeBaseline(results []Result, trace map[string]TraceRecord, order []C
 		a := byKey[k]
 		r := a.row
 		r.WarmN = len(a.warm)
+		r.Status = r.WarmOutcome.Status
+		if r.Status == 0 {
+			r.Status = r.ColdOutcome.Status
+		}
+		r.Error = firstReason(r.WarmOutcome.Error, r.ColdOutcome.Error)
+		r.Skipped = firstReason(r.WarmOutcome.SkipReason, r.ColdOutcome.SkipReason)
+		r.WarmCPUN, r.WarmReadN, r.WarmWriteN = len(a.cpu), len(a.read), len(a.write)
+		r.QueryN = len(a.queries)
 		r.WarmP50, r.WarmP95 = percentile(a.warm, 0.5), percentile(a.warm, 0.95)
 		r.WarmCPU = percentile(a.cpu, 0.5)
 		r.WarmRead, r.WarmWrite = median64(a.read), median64(a.write)
@@ -130,20 +202,37 @@ func WriteBaselineReport(w io.Writer, title string, meta []string, rows []Baseli
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Cold is the first request after a restart with the server's files evicted from the page cache. CPU is the server's whole cgroup (user + system) during the request; read and write are block-device bytes (page-cache hits are free; writes are charged at writeback). Bytes are the decompressed body; gzip is that body gzipped at the default level; wire is what the server sent to a client asking for gzip.")
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "| client | step | status | items | cold | cold CPU | cold read | warm p50 | warm p95 | warm CPU p50 | bytes | gzip | wire | queries |")
-	fmt.Fprintln(w, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+	fmt.Fprintln(w, "| client | step | cold outcome | warm outcome | items | cold | cold CPU | cold read | warm p50 | warm p95 | warm CPU p50 | bytes | gzip | wire | queries p50 |")
+	fmt.Fprintln(w, "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 	for _, r := range rows {
-		status := fmt.Sprint(r.Status)
-		switch {
-		case r.Skipped != "":
-			status = "skip " + r.Skipped
-		case r.Status == 0:
-			status = "error " + oneLine(r.Error)
-		}
-		fmt.Fprintf(w, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-			r.Client, strings.ReplaceAll(r.Step, "|", "/"), status, items(r), ms(r.Cold), cpuMS(r.ColdCPU, r.Cold), kb(r.ColdRead),
-			ms(r.WarmP50), ms(r.WarmP95), cpuMS(r.WarmCPU, r.WarmP50), kb(int64(r.Bytes)), kb(int64(r.GzipBytes)), kb(int64(r.WireBytes)), queries(r.Queries))
+		fmt.Fprintf(w, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			r.Client, strings.ReplaceAll(r.Step, "|", "/"), r.phaseLabel(r.ColdOutcome), r.phaseLabel(r.WarmOutcome),
+			r.warmSample(items(r)), r.coldSample(ms(r.Cold)), r.coldSample(r.coldCPU()), r.coldSample(r.coldRead()),
+			durationSample(r.WarmP50, r.WarmN), durationSample(r.WarmP95, r.WarmN), r.warmCPU(),
+			r.warmSample(kb(int64(r.Bytes))), r.warmSample(kb(int64(r.GzipBytes))), r.warmSample(kb(int64(r.WireBytes))),
+			fmt.Sprintf("%s (n=%d)", countSample(r.Queries, r.QueryN), r.QueryN))
 	}
+}
+
+func (r BaselineRow) phaseLabel(p *BaselineOutcome) string {
+	if p == nil {
+		return r.legacyMetric(fmt.Sprintf("HTTP %d", r.Status))
+	}
+	return p.describe(fmt.Sprintf("%d succeeded (HTTP %d)", p.Succeeded, p.Status))
+}
+
+func (r BaselineRow) warmSample(value string) string {
+	if r.WarmOutcome != nil && r.WarmOutcome.Succeeded == 0 {
+		return "–"
+	}
+	return value
+}
+
+func (r BaselineRow) coldSample(value string) string {
+	if r.ColdOutcome != nil && r.ColdOutcome.Succeeded == 0 {
+		return "–"
+	}
+	return value
 }
 
 // Target is one server's baseline rows under a label, for WriteComparison.
@@ -194,16 +283,9 @@ func WriteComparison(w io.Writer, targets []Target, client string) {
 			fmt.Fprintf(w, "| %s |", strings.ReplaceAll(name, "|", "/"))
 			for i := range targets {
 				r, ok := index[i][k]
-				switch {
-				case !ok:
+				if !ok {
 					fmt.Fprint(w, " – |")
-				case r.Skipped != "":
-					fmt.Fprint(w, " skipped |")
-				case r.Status == 0:
-					fmt.Fprint(w, " error |")
-				case r.Status >= 400:
-					fmt.Fprintf(w, " %d |", r.Status)
-				default:
+				} else {
 					fmt.Fprintf(w, " %s |", f(r))
 				}
 			}
@@ -211,13 +293,71 @@ func WriteComparison(w io.Writer, targets []Target, client string) {
 		}
 		fmt.Fprintln(w)
 	}
-	table("Warm latency, p50 / p95", func(r BaselineRow) string { return ms(r.WarmP50) + " / " + ms(r.WarmP95) })
-	table("Cold latency (first request after restart, page cache evicted)", func(r BaselineRow) string { return ms(r.Cold) })
-	table("Server CPU per request, warm median / cold", func(r BaselineRow) string { return cpuMS(r.WarmCPU, r.WarmP50) + " / " + cpuMS(r.ColdCPU, r.Cold) })
-	table("Cold block reads per request", func(r BaselineRow) string { return kb(r.ColdRead) })
-	table("Response: items (of total) · bytes · gzip", func(r BaselineRow) string {
-		return items(r) + " · " + kb(int64(r.Bytes)) + " · " + kb(int64(r.GzipBytes))
+	table("Warm latency, p50 / p95", func(r BaselineRow) string {
+		return r.warmMetric(durationSample(r.WarmP50, r.WarmN) + " / " + durationSample(r.WarmP95, r.WarmN))
 	})
+	table("Cold latency (first request after restart, page cache evicted)", func(r BaselineRow) string { return r.coldMetric(ms(r.Cold)) })
+	table("Server CPU per request, warm median / cold", func(r BaselineRow) string {
+		return r.warmMetric(r.warmCPU()) + " / " + r.coldMetric(r.coldCPU())
+	})
+	table("Cold block reads per request", func(r BaselineRow) string { return r.coldMetric(r.coldRead()) })
+	table("Response: items (of total) · bytes · gzip", func(r BaselineRow) string {
+		return r.warmMetric(items(r) + " · " + kb(int64(r.Bytes)) + " · " + kb(int64(r.GzipBytes)))
+	})
+}
+
+func (r BaselineRow) warmMetric(value string) string {
+	if r.WarmOutcome == nil {
+		return r.legacyMetric(value)
+	}
+	return r.WarmOutcome.describe(value)
+}
+
+func (r BaselineRow) coldMetric(value string) string {
+	if r.ColdOutcome == nil {
+		return r.legacyMetric(value)
+	}
+	return r.ColdOutcome.describe(value)
+}
+
+func (r BaselineRow) legacyMetric(value string) string {
+	switch {
+	case r.Error != "":
+		return "error " + oneLine(r.Error)
+	case r.Skipped != "":
+		return "skipped " + oneLine(r.Skipped)
+	case r.Status < 200 || r.Status >= 300:
+		return fmt.Sprintf("HTTP %d", r.Status)
+	default:
+		return value
+	}
+}
+
+func (r BaselineRow) warmCPU() string {
+	if r.WarmOutcome == nil {
+		if r.WarmCPU == 0 {
+			return "– (n unknown)"
+		}
+		return ms(r.WarmCPU) + " (n unknown)"
+	}
+	return durationSample(r.WarmCPU, r.WarmCPUN)
+}
+
+func (r BaselineRow) coldCPU() string {
+	if r.ColdCounters&counterCPU == 0 && (r.ColdOutcome != nil || r.ColdCPU == 0) {
+		return "–"
+	}
+	if r.ColdCPU == 0 {
+		return "0ms"
+	}
+	return ms(r.ColdCPU)
+}
+
+func (r BaselineRow) coldRead() string {
+	if r.ColdCounters&counterRead == 0 && (r.ColdOutcome != nil || r.ColdRead == 0) {
+		return "–"
+	}
+	return kb(r.ColdRead)
 }
 
 func items(r BaselineRow) string {
@@ -225,19 +365,6 @@ func items(r BaselineRow) string {
 		return fmt.Sprintf("%d/%d", r.Items, r.TotalSize)
 	}
 	return fmt.Sprint(r.Items)
-}
-
-// cpuMS prints a CPU time; "0" when the probe saw none while the request
-// itself took time (cgroup accounting is charged at scheduler ticks for
-// very short bursts).
-func cpuMS(d, wall time.Duration) string {
-	if d <= 0 {
-		if wall > 0 {
-			return "0"
-		}
-		return "–"
-	}
-	return ms(d)
 }
 
 func kb(n int64) string {
@@ -253,18 +380,11 @@ func kb(n int64) string {
 	}
 }
 
-func queries(n int64) string {
-	if n == 0 {
-		return "–"
-	}
-	return fmt.Sprint(n)
-}
-
 func oneLine(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
 	s = strings.ReplaceAll(s, "|", "/")
 	if len(s) > 60 {
-		s = s[:60] + "…"
+		s = textclip.Bytes(s, 60) + "…"
 	}
 	return s
 }

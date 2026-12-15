@@ -109,3 +109,19 @@ func TestWriteGateMaintenanceQueuesBackgroundWriter(t *testing.T) {
 		t.Fatalf("queue wait after maintenance = %v, want %v", wait, writeGateWait)
 	}
 }
+
+func TestBackgroundWriteHonorsContext(t *testing.T) {
+	g := &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, 1)}
+	if err := g.admitBackground(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := g.admitBackground(ctx); err == nil {
+		t.Fatal("want context error while background slots are taken")
+	}
+	g.endBackground()
+	if err := g.admitBackground(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

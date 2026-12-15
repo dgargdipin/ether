@@ -179,6 +179,9 @@ func (d Document) Validate() error {
 	if d.Audio != nil && !one(d.Audio.Generator, "static tone bed") {
 		return fmt.Errorf("unknown audio generator")
 	}
+	// Preserve existing short scenes that interpolate toward a key beyond
+	// the cut while allowing long plugin scenes to animate across their timeline.
+	keyframeLimit := max(30, d.Duration)
 	ids := map[string]bool{}
 	total := 0
 	particles := 0
@@ -211,7 +214,7 @@ func (d Document) Validate() error {
 				return fmt.Errorf("layer %q: invalid blend, fit, fill, stroke or line limit", l.ID)
 			}
 			for _, v := range []Value{l.X, l.Y, l.W, l.H, l.Scale, l.ScaleX, l.ScaleY, l.Rotate, l.Opacity, l.Fill, l.Stroke, l.StrokeWidth, l.Text, l.Font, l.Size, l.Track, l.Src, l.Tint} {
-				if err := validateValue(v); err != nil {
+				if err := validateValue(v, keyframeLimit); err != nil {
 					return fmt.Errorf("layer %q: %w", l.ID, err)
 				}
 			}
@@ -244,14 +247,21 @@ func (d Document) Validate() error {
 		if !one(p.Type, postEffectsAllowed) {
 			return fmt.Errorf("unknown post effect")
 		}
-		if err := validateValue(p.Amount); err != nil {
+		if err := validateValue(p.Amount, keyframeLimit); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-func one(s, allowed string) bool { return strings.Contains(" "+allowed+" ", " "+s+" ") }
-func validateValue(v any) error {
+func one(s, allowed string) bool {
+	for value := range strings.SplitSeq(allowed, " ") {
+		if s == value {
+			return true
+		}
+	}
+	return false
+}
+func validateValue(v any, keyframeLimit float64) error {
 	switch x := v.(type) {
 	case nil, string, int, uint32:
 		return nil
@@ -276,14 +286,14 @@ func validateValue(v any) error {
 					return fmt.Errorf("invalid key")
 				}
 				t, ok := a[0].(float64)
-				if !ok || t < prev || t < 0 || t > 30 {
+				if !ok || math.IsNaN(t) || t < prev || t < 0 || t > keyframeLimit {
 					return fmt.Errorf("unordered key times")
 				}
 				prev = t
 				if _, ok := a[1].(map[string]any); ok {
 					return fmt.Errorf("nested keyframes/paint are invalid key values")
 				}
-				if err := validateValue(a[1]); err != nil {
+				if err := validateValue(a[1], keyframeLimit); err != nil {
 					return err
 				}
 				if len(a) == 3 && !one(fmt.Sprint(a[2]), easingsAllowed) {
@@ -338,16 +348,20 @@ func validateValue(v any) error {
 	return fmt.Errorf("invalid property value")
 }
 func (b Bindings) Resolve(s string) string {
-	for i := 0; i < 16; i++ {
-		start := strings.Index(s, "{")
+	if !strings.ContainsRune(s, '{') {
+		return s
+	}
+	var out strings.Builder
+	for {
+		start := strings.IndexByte(s, '{')
 		if start < 0 {
 			break
 		}
-		end := strings.Index(s[start:], "}")
+		end := strings.IndexByte(s[start+1:], '}')
 		if end < 0 {
 			break
 		}
-		end += start
+		end += start + 1
 		key := s[start+1 : end]
 		v, ok := b.Slots[key]
 		if !ok {
@@ -356,9 +370,12 @@ func (b Bindings) Resolve(s string) string {
 				v = fmt.Sprint(a)
 			}
 		}
-		s = s[:start] + v + s[end+1:]
+		out.WriteString(s[:start])
+		out.WriteString(v)
+		s = s[end+1:]
 	}
-	return s
+	out.WriteString(s)
+	return out.String()
 }
 func lookup(m map[string]any, k string) any {
 	if v, ok := m[k]; ok {

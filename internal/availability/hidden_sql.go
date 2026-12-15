@@ -94,11 +94,11 @@ func (s *Service) publishHiddenMeasured(ctx context.Context, kind, policy string
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
 	sorted = slices.Compact(sorted)
 	started := time.Now()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 	if err != nil {
 		return HiddenPublish{}, err
 	}
-	defer tx.Rollback()
+	defer finish()
 	if err = store.LockKey(ctx, store.DialectOf(s.db), tx, "availability-hidden-"+kind); err != nil {
 		return HiddenPublish{}, err
 	}
@@ -205,7 +205,7 @@ func (s *Service) publishHiddenMeasured(ctx context.Context, kind, policy string
 // gates. Release observation, direct discovery and due checks admit evidence
 // for the titles they use.
 func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter, error) {
-	if f.IncludeKeys != nil {
+	if f.IncludeKeys != nil || (len(f.CatalogueSources) == 1 && (core.IsArrCatalogueSource(f.CatalogueSources[0]) || core.IsLocalCatalogueSource(f.CatalogueSources[0]))) {
 		return f, nil
 	}
 	input := s.snapshotFor(ctx)
@@ -213,7 +213,13 @@ func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter,
 		s.noteDiscoveryDemand()
 	}
 	movieMode := input.availability.ModeFor(hiddenMovies)
-	showMode := input.availability.ModeFor(hiddenShows)
+	movieGate := movieMode == config.ModePlayable && !input.availability.DisableMovieEvidenceGate && input.movieFeed
+	showGate := input.availability.ModeFor(hiddenShows) == config.ModePlayable
+	f.GateShowAired = showGate && !input.tvFeed
+	if showGate && (s.hasGateTable || f.GateShowAired) {
+		f.GateNow = input.now.Unix()
+		f.ShowGateCutoff = input.now.Add(-showEvidence).Unix()
+	}
 	f.DigitalDiscovery = movieMode == config.ModeDigital
 	f.DigitalDateEvidence = input.availability.DigitalDateEvidence
 	if f.DigitalDateEvidence {
@@ -227,22 +233,21 @@ func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter,
 		f.GateNow = input.now.Unix()
 		f.GateUpcomingMovies = input.showUpcomingMovies
 		f.GateRev = s.gateRev.Load()
-		if movieMode == config.ModePlayable && !input.availability.DisableMovieEvidenceGate {
+		if movieGate {
 			f.MovieGateCutoff = input.now.Add(-time.Duration(input.availability.EffectiveMovieEvidenceDays()) * 24 * time.Hour).Unix()
 		}
-		if showMode == config.ModePlayable {
-			f.EpisodeGateCutoff = input.now.Add(-episodeEvidence).Unix()
-			f.ShowGateCutoff = f.EpisodeGateCutoff
+		if showGate && input.tvFeed {
+			f.EpisodeGateCutoff = input.episodeGateCutoff.Unix()
 		}
 		return f, nil
 	}
 
 	// Legacy read-only database fallback.
 	for _, kind := range []string{hiddenMovies, hiddenShows, hiddenEpisodes} {
-		if kind == hiddenMovies && (!f.DigitalDiscovery && (movieMode == config.ModeImmediate || input.availability.DisableMovieEvidenceGate)) {
+		if kind == hiddenMovies && !f.DigitalDiscovery && !movieGate {
 			continue
 		}
-		if kind != hiddenMovies && showMode != config.ModePlayable {
+		if kind != hiddenMovies && (!showGate || !input.tvFeed) {
 			continue
 		}
 		var seq int64

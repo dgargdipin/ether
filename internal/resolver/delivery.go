@@ -101,6 +101,24 @@ func (s *Service) ObserveSourceStall(r core.Release, bytesPerSecond float64) {
 	s.delivery.samples[key] = old
 }
 
+// RecentPlaybackSourceRate reports recent measured delivery in bytes per second.
+// Prefer sustained stall evidence unless newer delivery samples show recovery.
+func (s *Service) RecentPlaybackSourceRate(r core.Release) float64 {
+	s.delivery.mu.Lock()
+	e := s.delivery.samples[deliveryKey(r)]
+	s.delivery.mu.Unlock()
+	now := s.now()
+	recentRate := e.count >= 3 && now.Sub(e.at) <= 2*time.Minute
+	if e.stallRate > 0 && now.Sub(e.stallAt) <= 2*time.Minute &&
+		(!recentRate || !e.at.After(e.stallAt) || e.rate <= e.stallRate) {
+		return e.stallRate
+	}
+	if recentRate {
+		return e.rate
+	}
+	return 0
+}
+
 func (s *Service) deliveryFit(r core.Release, caps core.ClientCaps, title *core.Title) int {
 	fit, _, _ := s.deliveryFitReason(r, caps, title)
 	return fit

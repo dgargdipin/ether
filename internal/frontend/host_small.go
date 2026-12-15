@@ -63,6 +63,17 @@ func RegisterMigration(component string, version int, sql string) {
 	store.Register(component, version, sql)
 }
 
+// DatabaseLockWait reports the write-lock wait recorded so far for the unit of
+// work ctx measures (one HTTP request in production), and false when ctx
+// carries no measurement. Callers log the difference between two readings.
+func DatabaseLockWait(ctx context.Context) (time.Duration, bool) {
+	stats := store.QueryStatsFrom(ctx)
+	if stats == nil {
+		return 0, false
+	}
+	return stats.LockWait(), true
+}
+
 func DetachQueryStats(ctx context.Context) context.Context {
 	return store.DetachQueryStats(ctx)
 }

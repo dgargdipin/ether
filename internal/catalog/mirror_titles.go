@@ -177,7 +177,7 @@ func (m *Mirror) titles(ctx context.Context, keys []core.RatingKey, includeFutur
 		ph := placeholders(len(part))
 		rows, err := m.db.QueryContext(ctx, `SELECT key,type,tmdb_id,imdb,tvdb,title,original_title,english_title,sort_title,tagline,summary,year,
 			released_ts,runtime_sec,status,language,content_rating,enforcement_rating,certifications,rating,vote_count,popularity,poster,backdrop,logo,
-			collection_id,collection_name,child_count,leaf_count,fetched_at,adult,last_air_ts,
+			collection_id,collection_name,child_count,leaf_count,fetched_at,adult,last_air_ts,added_at,
    COALESCE((SELECT h.checked FROM catalog_home_release h WHERE h.key=catalog_titles.key),0),
    COALESCE((SELECT h.earliest_ts FROM catalog_home_release h WHERE h.key=catalog_titles.key),0),
    COALESCE((SELECT h.fallback_admitted FROM catalog_home_release h WHERE h.key=catalog_titles.key),0),`+facets+`
@@ -195,7 +195,7 @@ func (m *Mirror) titles(ctx context.Context, keys []core.RatingKey, includeFutur
 			if err := rows.Scan(&key, &typ, &t.IDs.TMDB, &t.IDs.IMDB, &t.IDs.TVDB, &t.Title, &t.OriginalTitle, &t.EnglishTitle, &t.SortTitle,
 				&t.Tagline, &t.Summary, &t.Year, &released, &runtime, &t.Status, &t.Language, &t.ContentRating, &t.EnforcementRating, &certsRaw,
 				&t.Rating, &t.VoteCount, &t.Popularity, &t.PosterPath, &t.BackdropPath, &t.LogoPath,
-				&t.CollectionID, &t.CollectionName, &t.ChildCount, &t.LeafCount, &fetched, &adult, &lastAir, &checked, &home, &fallback, &genres, &keywords, &studios, &countries); err != nil {
+				&t.CollectionID, &t.CollectionName, &t.ChildCount, &t.LeafCount, &fetched, &adult, &lastAir, &t.CatalogAddedAt, &checked, &home, &fallback, &genres, &keywords, &studios, &countries); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -278,23 +278,24 @@ func (m *Mirror) titles(ctx context.Context, keys []core.RatingKey, includeFutur
 		sort.Strings(t.Studios)
 		sort.Strings(t.Countries)
 	}
+	now := m.now()
 	if full {
 		counted := make([]*core.Title, 0, len(byKey))
 		for _, t := range byKey {
 			counted = append(counted, t)
 		}
-		if err := applyAiredCounts(ctx, m.db, m.now(), counted); err != nil {
+		if err := applyAiredCounts(ctx, m.db, now, counted, nil, 0); err != nil {
 			return nil, err
 		}
 	}
 	out := make([]core.Title, 0, len(keys))
 	for _, k := range keys {
-		if t := byKey[k]; t != nil && !t.Adult && (t.IsReleased(m.now()) || includeFuture && !t.Released.IsZero()) {
+		if t := byKey[k]; t != nil && !t.Adult && (t.IsReleased(now) || includeFuture && !t.Released.IsZero()) {
 			out = append(out, *t)
 		}
 	}
-	if full {
-		if err := applyAirAddedTimes(ctx, m.db, out, m.now()); err != nil {
+	if full || publishedOnly {
+		if err := applyAirAddedTimes(ctx, m.db, out, now); err != nil {
 			return nil, err
 		}
 	}

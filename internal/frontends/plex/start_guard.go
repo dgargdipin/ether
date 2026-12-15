@@ -13,28 +13,35 @@ const (
 )
 
 // guardedStart reports whether stalled-start protection covers a session:
-// Dolby Vision sources on any client, Plex for iOS on any source, and Plex
-// for Android when Dolby/DTS audio was copied into its stream. Other clients
-// and sources keep their behaviour unchanged.
+// Non-AVC video, Dolby Vision sources, Plex for iOS, and Plex for Android
+// when its stream carries Dolby or DTS audio.
 func guardedStart(pr *Request, v *frontend.StreamInfo, d frontend.Decision) bool {
-	if v != nil && v.DolbyVision {
+	if v != nil && (v.DolbyVision || startupNonAVC(v, d)) {
 		return true
 	}
-	if surroundCopied(pr, d) {
+	if segmentedSurround(pr, d) {
 		return true
 	}
 	return pr != nil && frontend.HasQuirk(pr.Product, pr.Platform, pr.Device, pr.Model, pr.Version, "plex-ios-hdr10-base")
 }
 
-// surroundCopied reports a Plex for Android stream carrying copied Dolby or
-// DTS audio: the case an Android box without that decoder freezes on.
-func surroundCopied(pr *Request, d frontend.Decision) bool {
-	return plexAndroidClient(pr) && d.Kind != frontend.DecisionDirectPlay && d.AudioCopy && frontend.IsSurroundAudioCodec(d.AudioCodec)
+func startupNonAVC(v *frontend.StreamInfo, d frontend.Decision) bool {
+	codec := d.VideoCodec
+	if d.VideoCopy || d.Kind == frontend.DecisionDirectPlay {
+		codec = v.Codec
+	}
+	return codec != "" && codec != "h264"
+}
+
+// segmentedSurround checks the delivered codec. A player can stall on
+// surround audio regardless of whether Ether copied or encoded it.
+func segmentedSurround(pr *Request, d frontend.Decision) bool {
+	return plexAndroidClient(pr) && d.Kind != frontend.DecisionDirectPlay && frontend.IsSurroundAudioCodec(d.AudioCodec)
 }
 
 // checkStartStall feeds one timeline to the guard. It returns the
-// termination text when this client's start stalled, after remembering a
-// Dolby Vision HDR10-base fallback for the next start.
+// termination text when this client's start stalled and remembers an
+// applicable video or audio fallback for the next start.
 func (s *Server) checkStartStall(pr *Request, key frontend.RatingKey, state string, offset time.Duration, tids []string) string {
 	if s.transcoder() == nil || pr == nil || pr.User == nil {
 		return ""
@@ -72,7 +79,7 @@ func (s *Server) checkStartStall(pr *Request, key frontend.RatingKey, state stri
 			s.starts.Remember(frontend.StartHintKey{UserID: pr.User.ID, ClientID: pr.ClientID, Key: key}, now)
 			return stallTextDV
 		}
-		if surroundCopied(pr, d) && !e.caps.OwnerPlayback.SupportsAudio(d.AudioCodec) {
+		if pr.ClientID != "" && segmentedSurround(pr, d) && !e.caps.OwnerPlayback.SupportsAudio(d.AudioCodec) {
 			s.starts.Remember(surroundHintKey(pr), now)
 			return stallTextAudio
 		}
@@ -87,7 +94,7 @@ func (s *Server) dvBaseOnly(pr *Request, key frontend.RatingKey) bool {
 }
 
 // surroundHintKey is the client-wide hint (zero Key) that this viewer's
-// client stalled on copied surround audio.
+// client stalled on surround audio.
 func surroundHintKey(pr *Request) frontend.StartHintKey {
 	return frontend.StartHintKey{UserID: pr.User.ID, ClientID: pr.ClientID}
 }

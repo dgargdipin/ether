@@ -145,5 +145,5 @@ func (i *instance) preferredRatingRegions(r *http.Request) []string {
 }
 
 func varyLanguage(w http.ResponseWriter) {
-	w.Header().Set("Vary", "Authorization, X-Vela-Device-Id, Accept-Language")
+	w.Header().Set("Vary", "Authorization, X-Vela-Device-Id, X-Vela-Language, Accept-Language")
 }

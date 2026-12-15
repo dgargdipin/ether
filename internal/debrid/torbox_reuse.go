@@ -7,17 +7,25 @@ import (
 	"strings"
 )
 
-// Positive hints are validated by the normal per-id readiness request.
-// Separate from the short-lived account snapshot; normal per-id reads validate hints.
+// The normal per-ID readiness request validates both local hints and fresh inventory.
 func (p *torBox) findKnown(hash string) string {
+	if hash == "" {
+		return ""
+	}
 	p.knownMu.Lock()
-	defer p.knownMu.Unlock()
-	return p.known[strings.ToLower(hash)]
+	id := p.known[strings.ToLower(hash)]
+	p.knownMu.Unlock()
+	if id != "" {
+		return id
+	}
+	return p.list.known(p.opts.Now(), hash)
 }
 
 func (p *torBox) rememberKnown(hash, id string) {
+	if hash == "" || id == "" {
+		return
+	}
 	p.knownMu.Lock()
-	defer p.knownMu.Unlock()
 	if p.known == nil {
 		p.known = make(map[string]string)
 	}
@@ -29,6 +37,19 @@ func (p *torBox) rememberKnown(hash, id string) {
 		}
 	}
 	p.known[hash] = id
+	p.knownMu.Unlock()
+	p.list.remember(hash, id)
+}
+
+func (p *torBox) forgetKnown(id string) {
+	p.list.forget(id)
+	p.knownMu.Lock()
+	defer p.knownMu.Unlock()
+	for hash, known := range p.known {
+		if known == id {
+			delete(p.known, hash)
+		}
+	}
 }
 
 // findDuplicate is the recovery path for a documented DUPLICATE_ITEM.
@@ -44,6 +65,7 @@ func (p *torBox) findDuplicate(ctx context.Context, hash string) (string, int, e
 }
 
 func (p *torBox) findInMyList(ctx context.Context, hashes ...string) (string, int, error) {
+	at := p.opts.Now()
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: url.Values{"bypass_cache": {"true"}, "files": {"false"}}})
 	if err != nil {
 		return "", 0, err
@@ -52,6 +74,11 @@ func (p *torBox) findInMyList(ctx context.Context, hashes ...string) (string, in
 	if err != nil {
 		return "", 0, err
 	}
+	held := make([]string, 0, len(items))
+	for _, it := range items {
+		held = append(held, it.Hash)
+	}
+	p.list.noteListing(at, held)
 	var foundID string
 	active := 0
 	for _, it := range items {

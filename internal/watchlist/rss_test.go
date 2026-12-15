@@ -447,7 +447,7 @@ func TestPlexRSSFeedImportLifecycle(t *testing.T) {
 		t.Fatalf("OnAvailable after CheckHousehold = %v", gotAvail1)
 	}
 
-	// Poll 2: conditional request hits 304 Not Modified; items and counts remain intact, LastRead advances.
+	// Poll 2: the unmatched title forces a full refresh. Counts stay the same and LastRead advances.
 	now = now.Add(30 * time.Minute)
 	if err := s.SyncRSS(ctx); err != nil {
 		t.Fatal(err)
@@ -455,12 +455,12 @@ func TestPlexRSSFeedImportLifecycle(t *testing.T) {
 	mu.Lock()
 	gotHits, got304 := friendsHits, friends304
 	mu.Unlock()
-	if gotHits != 2 || got304 != 1 {
-		t.Fatalf("conditional request: hits=%d 304s=%d", gotHits, got304)
+	if gotHits != 2 || got304 != 0 {
+		t.Fatalf("full refresh with unmatched title: hits=%d 304s=%d", gotHits, got304)
 	}
 	gotCfg, _ = s.Settings(ctx)
 	if gotCfg.PlexFriendsRSSStatus.LastRead != now.Unix() || gotCfg.PlexFriendsRSSStatus.Imported != 4 || gotCfg.PlexFriendsRSSStatus.UnmatchedTitles != 1 {
-		t.Fatalf("status after 304 = %+v", gotCfg.PlexFriendsRSSStatus)
+		t.Fatalf("status after full refresh = %+v", gotCfg.PlexFriendsRSSStatus)
 	}
 
 	// Advance past upcomingMovie's release date (48h > CheckHours): CheckHousehold re-verifies movie1 & movie2

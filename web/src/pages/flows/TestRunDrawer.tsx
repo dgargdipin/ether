@@ -1,16 +1,25 @@
 import { Button, Select, toast } from "@braedonsaunders/appkit-ui";
 import { FlaskConical, RotateCcw } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Drawer } from "../../components/Drawer";
 import { Field } from "../../components/fields";
 import { LoadingRows, MutationError } from "../../components/feedback";
 import { t } from "../../i18n";
+import { useLocale } from "../../i18n/react";
 import { errorMessage } from "../../lib/api";
 import { flowsApi } from "../../lib/flowsApi";
 import { StepTrace } from "./RunTrace";
 import type { Catalogue } from "./shared";
 import { formatValue } from "./shared";
-import type { Graph, TestRunResult } from "./types";
+import type {
+  EventTriggerConfig,
+  FlowLimits,
+  Graph,
+  ManualTriggerConfig,
+  TestRunRequest,
+  TestRunResult,
+} from "./types";
+import { isTriggerKind, matchEventPattern, nodeKindLabel } from "./types";
 
 /** Flatten a sample payload into readable `a.b = value` rows for the preview. */
 function sampleRows(sample: Record<string, unknown>, prefix = ""): [string, unknown][] {
@@ -30,116 +39,180 @@ function sampleRows(sample: Record<string, unknown>, prefix = ""): [string, unkn
  * step-by-step trace — which branch each step took and how every condition
  * rule scored. Nothing is sent; side-effecting actions are simulated.
  */
+type TestRunDraft = {
+  flowId?: string;
+  graph: Graph;
+  limits?: FlowLimits;
+  catalogue: Catalogue;
+};
+
 export function TestRunDrawer({
   open,
   onClose,
-  flowId,
-  graph,
-  catalogue,
-}: {
+  ...draft
+}: TestRunDraft & {
   open: boolean;
   onClose: () => void;
-  flowId?: string;
-  graph: Graph;
-  catalogue: Catalogue;
 }) {
-  const triggerEvents = useMemo(() => {
-    const out = new Set<string>();
-    for (const n of graph.nodes) {
-      if (n.kind === "trigger.event")
-        for (const e of (n.config?.events as string[] | undefined) ?? [])
-          if (!e.endsWith(".*")) out.add(e);
-      if (n.kind === "trigger.manual" && n.config?.sampleEventType)
-        out.add(String(n.config.sampleEventType));
-    }
-    return [...out];
-  }, [graph]);
-  const [eventType, setEventType] = useState(triggerEvents[0] ?? "playback.session.started");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>(null);
-  const [result, setResult] = useState<TestRunResult | null>(null);
+  return (
+    <Drawer open={open} onClose={onClose} title={t("Test run")} size="xl">
+      {open ? <TestRunForm {...draft} /> : null}
+    </Drawer>
+  );
+}
 
-  useEffect(() => {
-    if (open) {
-      setEventType(triggerEvents[0] ?? "playback.session.started");
-      setResult(null);
-      setError(null);
+function TestRunForm({ flowId, graph, limits, catalogue }: TestRunDraft) {
+  const { locale } = useLocale();
+  const samples = useMemo(() => {
+    type Sample = {
+      key: string;
+      label: string;
+      nodeLabel: string;
+      request: Pick<TestRunRequest, "triggerNodeId" | "event">;
+      payload?: Record<string, unknown>;
+    };
+    const options: Sample[] = [];
+    for (const node of graph.nodes) {
+      if (node.disabled || !isTriggerKind(node.kind)) continue;
+      if (node.kind === "trigger.event") {
+        const patterns = (node.config as Partial<EventTriggerConfig> | undefined)?.events ?? [];
+        for (const schema of catalogue.events) {
+          if (!patterns.some((pattern) => matchEventPattern(pattern, schema.type))) continue;
+          options.push({
+            key: JSON.stringify([node.id, schema.type]),
+            label: schema.label,
+            nodeLabel: node.label || node.id,
+            request: {
+              triggerNodeId: node.id,
+              event: { type: schema.type, payload: schema.sample },
+            },
+            payload: schema.sample,
+          });
+        }
+        continue;
+      }
+      const inputs = (node.config as Partial<ManualTriggerConfig> | undefined)?.inputs ?? [];
+      const payload =
+        node.kind === "trigger.manual"
+          ? Object.fromEntries(
+              inputs
+                .filter((input) => input.default != null)
+                .map((input) => [input.key, input.default]),
+            )
+          : undefined;
+      options.push({
+        key: JSON.stringify([node.id]),
+        label: node.label || nodeKindLabel(node.kind),
+        nodeLabel: node.id,
+        request: { triggerNodeId: node.id },
+        payload,
+      });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+    const counts = new Map<string, number>();
+    for (const option of options) counts.set(option.label, (counts.get(option.label) ?? 0) + 1);
+    return options.map((option) => ({
+      ...option,
+      label:
+        counts.get(option.label) === 1 ? option.label : `${option.label} · ${option.nodeLabel}`,
+    }));
+  }, [graph, catalogue, locale]);
+  const [sampleKey, setSampleKey] = useState("");
+  const sample = samples.find((option) => option.key === sampleKey) ?? samples[0];
+  const scope = useMemo(() => ({ flowId, graph, limits, sample }), [flowId, graph, limits, sample]);
+  const request = useRef<AbortController | null>(null);
+  const [attempt, setAttempt] = useState<{
+    scope: typeof scope;
+    busy?: boolean;
+    error?: unknown;
+    result?: TestRunResult;
+  }>();
+  useLayoutEffect(() => () => request.current?.abort(), [scope]);
 
-  const schema = catalogue.eventsByType.get(eventType);
-  const rows = schema?.sample ? sampleRows(schema.sample).slice(0, 14) : [];
+  const current = attempt?.scope === scope ? attempt : undefined;
+  const rows = sample?.payload ? sampleRows(sample.payload).slice(0, 14) : [];
 
   const run = async () => {
-    setBusy(true);
-    setError(null);
+    if (!sample) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setAttempt({ scope, busy: true });
     try {
-      const req = { dryRun: true, graph, event: { type: eventType } };
-      const res = flowId ? await flowsApi.testRun(flowId, req) : await flowsApi.testDraft(req);
-      setResult(res);
+      const req = { dryRun: true, graph, limits, ...sample.request };
+      const result = flowId
+        ? await flowsApi.testRun(flowId, req, controller.signal)
+        : await flowsApi.testDraft(req, controller.signal);
+      if (!controller.signal.aborted) setAttempt({ scope, result });
     } catch (e) {
-      setError(e);
+      if (controller.signal.aborted) return;
+      setAttempt({ scope, error: e });
       toast.error(errorMessage(e));
-    } finally {
-      setBusy(false);
     }
   };
 
   return (
-    <Drawer open={open} onClose={onClose} title={t("Test run")} size="xl">
-      <div className="space-y-5">
-        <p className="text-sm text-fg-muted">
-          {t(
-            "Runs the flow against a realistic sample event. Messages aren't sent and streams aren't stopped — you just see exactly what would happen.",
-          )}
-        </p>
+    <div className="space-y-5">
+      <p className="text-sm text-fg-muted">
+        {t(
+          "Runs the flow against a realistic sample event. Messages aren't sent and streams aren't stopped — you just see exactly what would happen.",
+        )}
+      </p>
+      {sample ? (
         <Field label={t("Pretend this happened")}>
           <Select
             aria-label={t("Sample event")}
-            value={eventType}
-            onChange={(e) => {
-              setEventType(e.target.value);
-              setResult(null);
-            }}
+            value={sample.key}
+            onChange={(e) => setSampleKey(e.target.value)}
           >
-            {(triggerEvents.length > 0 ? triggerEvents : catalogue.events.map((e) => e.type)).map(
-              (type) => (
-                <option key={type} value={type}>
-                  {catalogue.eventsByType.get(type)?.label ?? type}
-                </option>
-              ),
-            )}
+            {samples.map((option) => (
+              <option key={option.key} value={option.key}>
+                {option.label}
+              </option>
+            ))}
           </Select>
         </Field>
-        {rows.length > 0 ? (
-          <div className="rounded-xl border border-border bg-bg-subtle/60 px-3.5 py-3">
-            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-fg-subtle">
-              {t("The sample moment")}
-            </p>
-            <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-              {rows.map(([k, v]) => (
-                <div key={k} className="contents">
-                  <dt className="font-mono text-fg-subtle">{k}</dt>
-                  <dd className="min-w-0 truncate text-fg" title={formatValue(v)}>
-                    {formatValue(v)}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          </div>
-        ) : null}
-        <Button onClick={() => void run()} disabled={busy}>
-          {result ? <RotateCcw size={15} /> : <FlaskConical size={15} />}
-          {result ? t("Run again") : t("Run the test")}
-        </Button>
-        <MutationError error={error} />
-        {busy ? (
-          <LoadingRows rows={3} />
-        ) : result ? (
-          <StepTrace run={result.run} steps={result.steps} graph={graph} catalogue={catalogue} />
-        ) : null}
-      </div>
-    </Drawer>
+      ) : (
+        <p className="text-sm text-fg-muted">
+          {t("No sample is available for the enabled triggers.")}
+        </p>
+      )}
+      {rows.length > 0 ? (
+        <div className="rounded-xl border border-border bg-bg-subtle/60 px-3.5 py-3">
+          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-fg-subtle">
+            {t("The sample moment")}
+          </p>
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+            {rows.map(([k, v]) => (
+              <div key={k} className="contents">
+                <dt className="font-mono text-fg-subtle">{k}</dt>
+                <dd className="min-w-0 truncate text-fg" title={formatValue(v)}>
+                  {formatValue(v)}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      ) : null}
+      <Button onClick={() => void run()} disabled={!sample || current?.busy}>
+        {current?.result ? <RotateCcw size={15} /> : <FlaskConical size={15} />}
+        {current?.result ? t("Run again") : t("Run the test")}
+      </Button>
+      <MutationError error={current?.error} />
+      {current?.busy ? (
+        <LoadingRows rows={3} />
+      ) : current?.result ? (
+        <>
+          {current.result.noMatch ? (
+            <p className="text-sm text-fg-muted">{t("This sample did not match the trigger.")}</p>
+          ) : null}
+          <StepTrace
+            run={current.result.run}
+            steps={current.result.steps}
+            graph={graph}
+            catalogue={catalogue}
+          />
+        </>
+      ) : null}
+    </div>
   );
 }

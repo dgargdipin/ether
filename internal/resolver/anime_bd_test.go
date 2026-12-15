@@ -218,3 +218,36 @@ func TestAnimeLongSeasonCourTVDBResolveAndPacks(t *testing.T) {
 		t.Fatalf("S02 pack accepted for S01E25: %q", reason)
 	}
 }
+
+func TestSearchCacheServesDifferentiatesAnimePadding(t *testing.T) {
+	base := core.SearchRequest{
+		Type:            core.TypeEpisode,
+		Title:           "Naruto Shippūden",
+		Season:          5,
+		Episode:         3,
+		AbsoluteEpisode: 91,
+		Anime:           true,
+	}
+	unknown := base
+	short := base
+	short.ShowEpisodeCount = 99
+	long := base
+	long.ShowEpisodeCount = 500
+
+	if (searchCacheEntry{req: short}).serves(long) {
+		t.Fatal("2-digit cached entry served 3-digit anime request")
+	}
+	if (searchCacheEntry{req: unknown}).serves(long) {
+		t.Fatal("unknown-total cached entry served known 500-episode anime request")
+	}
+	if (searchCacheEntry{req: long}).serves(unknown) {
+		t.Fatal("3-digit-only cached entry served unknown-total dual-token request")
+	}
+	if !(searchCacheEntry{req: long}).serves(long) {
+		t.Fatal("matching 500-episode entry rejected itself")
+	}
+	enriched := withSearchEnrichment(unknown, long)
+	if enriched.ShowEpisodeCount != 500 {
+		t.Fatalf("withSearchEnrichment ShowEpisodeCount = %d, want 500", enriched.ShowEpisodeCount)
+	}
+}

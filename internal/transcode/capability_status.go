@@ -17,13 +17,13 @@ type HardwareVerdict struct {
 	Reason      string `json:"reason,omitempty"`
 }
 
-func (m *Manager) decodeStatusCache() *decodeProbeCache {
-	if m == nil || m.videoEncodeBlocked() {
+func (m *Manager) decodeStatusCacheFor(st *hardwareState) *decodeProbeCache {
+	if m == nil || st == nil || m.videoEncodeBlocked() {
 		return nil
 	}
-	switch m.hw.Name {
+	switch st.hw.Name {
 	case AccelVAAPI, AccelQSV, AccelNVENC, AccelVideoToolbox, AccelAMF:
-		cache, _ := m.feat.decode.(*decodeProbeCache)
+		cache, _ := st.feat.decode.(*decodeProbeCache)
 		return cache
 	}
 	return nil
@@ -34,11 +34,12 @@ var main10DecodeSample = core.StreamInfo{Codec: "hevc", Profile: "Main 10", Pixe
 // HardwareVerdicts includes codecs encountered during playback and a baseline
 // Main10 verdict even on a server that has not yet played HDR.
 func (m *Manager) HardwareVerdicts() []HardwareVerdict {
-	c := m.decodeStatusCache()
+	st := m.hardware()
+	c := m.decodeStatusCacheFor(st)
 	if c == nil {
 		return nil
 	}
-	c.supports(m.hw, &main10DecodeSample)
+	c.supports(st.hw, &main10DecodeSample)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var statuses []HardwareVerdict
@@ -67,10 +68,16 @@ func (m *Manager) HardwareVerdicts() []HardwareVerdict {
 	return statuses
 }
 
-// RetestHardware queues controlled probes for this node's current verdicts.
+// RetestHardware re-runs full FFmpeg and hardware encoder detection using the
+// current settings and re-probes active hardware decode/tone-map verdicts.
 func (m *Manager) RetestHardware() {
-	if c := m.decodeStatusCache(); c != nil {
-		c.retest()
-		c.supports(m.hw, &main10DecodeSample)
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	scheduled := m.scheduleHWDetectLocked(true)
+	m.mu.Unlock()
+	if scheduled && m.opts.onChange != nil {
+		m.opts.onChange()
 	}
 }

@@ -13,7 +13,9 @@ func TestClassifyDevice(t *testing.T) {
 		{"Plex for Apple TV", "tvOS", "Apple TV", DeviceTV},
 		{"Plex for Android (TV)", "Android", "SHIELD Android TV", DeviceTV},
 		{"Plex for Android (TV)", "Android", "AFTMM", DeviceTV},
-		{"Plex", "Android", "AFTKA", DeviceTV}, // Fire TV model number
+		{"Plex", "Android", "AFTKA", DeviceTV},       // Fire TV model number
+		{"Plezy", "Android", "AFTMA08C15", DeviceTV}, // Fire TV Stick 4K Plus (2025)
+		{"Plex", "Android", "aftermath", DeviceMobile},
 		{"Plex for Roku", "Roku", "Roku Ultra", DeviceTV},
 		{"Plex for Samsung", "Tizen", "Samsung TV", DeviceTV},
 		{"Plex for LG", "webOS", "OLED65C1", DeviceTV},
@@ -70,11 +72,11 @@ func TestDaypartAndWeekend(t *testing.T) {
 	if hc.Device != DeviceTV || hc.Daypart != DaypartEvening || !hc.Weekend {
 		t.Fatalf("NewHubContext = %+v", hc)
 	}
-	if b := hc.Bucket(); b != "home/tv/evening/weekend" {
+	if b := hc.Bucket(); b != "home/evening/weekend" {
 		t.Fatalf("Bucket = %q", b)
 	}
 	hc.SectionID = 2
-	if b := hc.Bucket(); b != "s2/tv/evening/weekend" {
+	if b := hc.Bucket(); b != "s2/evening/weekend" {
 		t.Fatalf("section Bucket = %q", b)
 	}
 }

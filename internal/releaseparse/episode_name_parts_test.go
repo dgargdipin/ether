@@ -30,3 +30,29 @@ func TestEpisodeNameParts(t *testing.T) {
 		t.Fatal("name without a season marker has parts")
 	}
 }
+
+func TestEpisodeSubtitleBoundaries(t *testing.T) {
+	for _, tag := range []string{"ALL4", "iP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX", "PCOK", "HULU", "STAN", "CRAV"} {
+		name := "Chad.Powers.S02E01." + tag + ".1080p.WEB"
+		if !EpisodeTitleMatches(name, "Seventh Quarter") || EpisodeTitleEvidence(name, tag) {
+			t.Errorf("source tag %q was treated as a subtitle", tag)
+		}
+	}
+	for _, tc := range []struct {
+		name, title     string
+		match, evidence bool
+	}{
+		{"Chad.Powers.S02E03.0.21.1080p.WEB", "Ninth Quarter", true, false},
+		{"Chad.Powers.S02E01.Chad.Powers.Seventh.Quarter.1080p.WEB-playWEB", "Seventh Quarter", true, true},
+		{"Show.S01E02.Café.and.Friend.1080p.WEB", "CAFE & FRIEND!", true, true},
+		{"Show.S01E02.The.Longest.Journy.1080p.WEB", "The Longest Journey", true, true},
+		{"Show.S01E02.The.Longest.Journey.Part.2.1080p.WEB", "The Longest Journey, Part 1", false, false},
+	} {
+		if got := EpisodeTitleMatches(tc.name, tc.title); got != tc.match {
+			t.Errorf("%s match = %v, want %v", tc.name, got, tc.match)
+		}
+		if got := EpisodeTitleEvidence(tc.name, tc.title); got != tc.evidence {
+			t.Errorf("%s evidence = %v, want %v", tc.name, got, tc.evidence)
+		}
+	}
+}

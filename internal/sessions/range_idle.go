@@ -18,17 +18,38 @@ func (b *Broker) expireRangeSessions() {
 	}
 	now := b.deps.Now()
 	var idle []string
+	type redirectedCheck struct {
+		binding string
+		playID  string
+	}
+	var redirected []redirectedCheck
 	for binding, entry := range b.lazySessions {
-		if entry.idleSince.IsZero() {
+		s := b.sessions[entry.id]
+		if s == nil {
+			if !entry.idleSince.IsZero() || entry.redirected {
+				delete(b.lazySessions, binding)
+			}
 			continue
 		}
-		if b.sessions[entry.id] == nil {
-			delete(b.lazySessions, binding)
-		} else if len(b.lazyTransfers[entry.id]) == 0 && now.Sub(entry.idleSince) >= rangeIdleTimeout {
+		if len(b.lazyTransfers[entry.id]) != 0 {
+			continue
+		}
+		if entry.redirected {
+			redirected = append(redirected, redirectedCheck{binding: binding, playID: s.playID})
+			continue
+		}
+		if !entry.idleSince.IsZero() && now.Sub(entry.idleSince) >= rangeIdleTimeout {
 			idle = append(idle, binding)
 		}
 	}
 	b.mu.Unlock()
+	if b.deps.Playback != nil {
+		for _, item := range redirected {
+			if ps, ok := b.deps.Playback.Session(item.playID); !ok || ps == nil {
+				idle = append(idle, item.binding)
+			}
+		}
+	}
 	for _, binding := range idle {
 		b.expireRangeSession(binding)
 	}
@@ -45,12 +66,26 @@ func (b *Broker) expireRangeSession(binding string) {
 	b.mu.Lock()
 	entry := b.lazySessions[binding]
 	s := b.sessions[entry.id]
-	if b.closed || s == nil || entry.idleSince.IsZero() || len(b.lazyTransfers[entry.id]) != 0 || b.deps.Now().Sub(entry.idleSince) < rangeIdleTimeout {
+	if b.closed || s == nil || len(b.lazyTransfers[entry.id]) != 0 {
+		b.mu.Unlock()
+		return
+	}
+	redirected := entry.redirected
+	playID := s.playID
+	if !redirected && (entry.idleSince.IsZero() || b.deps.Now().Sub(entry.idleSince) < rangeIdleTimeout) {
 		b.mu.Unlock()
 		return
 	}
 	owner := ownerGateKey(s.public.ViewerID, s.clientID)
 	b.mu.Unlock()
+	if redirected {
+		if b.deps.Playback == nil {
+			return
+		}
+		if ps, ok := b.deps.Playback.Session(playID); ok && ps != nil {
+			return
+		}
+	}
 	unlockOwner, ok := b.gates.TryAcquire(owner)
 	if !ok {
 		return

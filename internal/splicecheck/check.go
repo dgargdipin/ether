@@ -32,6 +32,8 @@ type Boundary struct {
 	PreviousGeneration, Generation uint64
 }
 type Report struct {
+	IndependentValidation, ReferenceComparison, Operational   Result
+	AudioClockVsReference                                     Result
 	IDRStart, ClosedGOP, PTSContinuity, FrameCountVsReference Result
 	CleanDecode, AudioAUExact, AudioContinuity, GridDurations Result
 	PCMContinuous                                             Result

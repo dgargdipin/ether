@@ -242,3 +242,41 @@ func TestAndroidMDEKeepsRegistryAudioCapabilities(t *testing.T) {
 		t.Fatalf("Android MDE audio unexpectedly narrowed: %+v", p.caps)
 	}
 }
+
+func TestApplyDeviceProfileEvaluatesEstimatedAudio(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	info := core.MediaInfo{
+		Container: "mkv",
+		Estimated: true,
+		Streams: []core.StreamInfo{
+			{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+			{Index: 1, Type: "audio", Codec: "dts", Channels: 6, Language: "en"},
+		},
+	}
+	pr := &Request{
+		Product:      "Plex for iOS",
+		Platform:     "iOS",
+		Device:       "iPhone",
+		ClientID:     "iphone-est-dts",
+		User:         &ownerUser,
+		ProfileExtra: "add-direct-play-profile(type=videoProfile&container=mkv&videoCodec=h264&audioCodec=aac)",
+	}
+	p := playRequest{
+		key:      fightClub.Key,
+		protocol: core.ProtocolHLS,
+		audioSel: -1,
+		subSel:   -1,
+		caps:     core.ClientCaps{Containers: []string{"mkv"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+		opts:     core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1},
+	}
+	if err := f.srv.applyDeviceProfile(pr, &fightClub, &core.PlaySession{Info: info}, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.opts.DirectPlay || p.profileResult == nil || p.profileResult.reason == "" {
+		t.Fatalf("estimated DTS should fail direct-play profile check: directPlay=%v result=%+v", p.opts.DirectPlay, p.profileResult)
+	}
+	if p.caps.SupportsAudio("dts") {
+		t.Fatalf("estimated DTS must not be added to direct-play audio codecs: %+v", p.caps.AudioCodecs)
+	}
+}

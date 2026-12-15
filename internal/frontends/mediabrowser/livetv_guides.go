@@ -2,6 +2,7 @@ package mediabrowser
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -9,21 +10,17 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
-func liveProgrammeMatches(r *http.Request, p frontend.LiveProgramme) bool {
-	// Category selections are ORed, matching Jellyfin's Guide category picker.
-	selected, matched := false, false
-	for _, c := range []struct{ query, category string }{{"IsMovie", "movie"}, {"IsSeries", "series"}, {"IsSports", "sports"}, {"IsNews", "news"}, {"IsKids", "kids"}} {
-		values := route.Query(r.URL.Query(), c.query)
-		if len(values) > 0 && values[0] == "false" && frontend.LiveCategory(p.Genres, c.category, p.MediaType) {
-			return false
-		}
-		if len(values) > 0 && values[0] == "true" {
-			selected = true
-			matched = matched || frontend.LiveCategory(p.Genres, c.category, p.MediaType)
+func programmeCategories(r *http.Request) frontend.LiveGuideFilter {
+	var query programmeQuery
+	for _, field := range query.categoryFields() {
+		value, err := strconv.ParseBool(strings.ToLower(programmeSingleValue(r, field.name)))
+		if err == nil {
+			*field.flag = &value
 		}
 	}
-	return !selected || matched
+	return query.categoryFilter()
 }
+
 func (i *instance) filterLiveChannels(r *http.Request, v *frontend.Viewer, cs []frontend.LiveChannel) ([]frontend.LiveChannel, error) {
 	tags := route.Query(r.URL.Query(), "Tags")
 	favorite := favoriteFilter(r)
@@ -46,27 +43,22 @@ func (i *instance) filterLiveChannels(r *http.Request, v *frontend.Viewer, cs []
 			filtered = append(filtered, c)
 		}
 	}
-	selected := false
-	for _, name := range []string{"IsMovie", "IsSeries", "IsSports", "IsNews", "IsKids"} {
-		for _, v := range route.Query(r.URL.Query(), name) {
-			selected = selected || v == "true" || v == "false"
-		}
-	}
-	if !selected || len(filtered) == 0 {
+	filter := programmeCategories(r)
+	if len(filter.IncludeCategories)+len(filter.ExcludeCategories) == 0 || len(filtered) == 0 {
 		return filtered, nil
 	}
 	ids := make([]string, 0, len(filtered))
 	for _, c := range filtered {
 		ids = append(ids, c.ID)
 	}
-	now := time.Now().UTC()
+	now := i.currentTime()
 	ps, err := i.host.LiveTV.Guide(r.Context(), v, frontend.LiveGuideQuery{Channels: ids, From: now, Until: now.Add(2 * time.Hour)})
 	if err != nil {
 		return nil, err
 	}
 	found := map[string]bool{}
 	for _, p := range ps {
-		if liveProgrammeMatches(r, p) {
+		if filter.MatchesCategories(p) {
 			found[p.ChannelID] = true
 		}
 	}

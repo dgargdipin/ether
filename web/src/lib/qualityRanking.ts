@@ -76,6 +76,12 @@ export const BUILTIN_FORMATS: BuiltinFormat[] = localized(() => [
     label: "HDR10",
     help: t("An HDR10 layer the device and profile can show."),
   },
+  {
+    id: `${BUILTIN_PREFIX}3d`,
+    kind: "release",
+    label: t("3D video"),
+    help: t("Matches releases marked as 3D."),
+  },
   ...CODECS.map(([c, name]) => ({
     id: `${BUILTIN_PREFIX}codec-${c}`,
     kind: "release" as const,
@@ -94,6 +100,12 @@ export const BUILTIN_FORMATS: BuiltinFormat[] = localized(() => [
     kind: "release",
     label: "Repack/Proper",
     help: t("A fixed re-release of the same quality."),
+  },
+  {
+    id: `${BUILTIN_PREFIX}chapters`,
+    kind: "release",
+    label: t("Likely has chapters"),
+    help: "",
   },
   {
     id: `${BUILTIN_PREFIX}low-bitrate`,

@@ -1,4 +1,4 @@
-package vela
+package vela_test
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontends/vela"
 	"github.com/braedonsaunders/ether/internal/liveevents"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
@@ -174,7 +175,7 @@ func TestBootstrapViewerSpoilerFreeAndETag(t *testing.T) {
 		Capabilities: frontendtest.Capabilities{},
 		LiveEvents:   hubFrontendBridge{hub: hub},
 	}
-	inst, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(context.Background(), host)
+	inst, err := (vela.Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(context.Background(), host)
 	if err != nil {
 		t.Fatal(err)
 	}

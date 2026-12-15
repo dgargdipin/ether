@@ -158,7 +158,8 @@ func TestPreferredPinFallsBackWhenUnhealthy(t *testing.T) {
 	strict := New(&fakeIndexer{releases: movieReleases()}, fakeHealth{unhealthy: map[string]bool{"sd720": true}}, nil, testCfg(), Options{})
 	defer strict.Close()
 	preferRelease(t, strict, "sd720", false)
-	if res, err := strict.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}); !errors.Is(err, core.ErrNotAvailable) || res != nil {
+	var failure *core.PinnedReleaseError
+	if res, err := strict.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}); !errors.As(err, &failure) || res != nil {
 		t.Fatalf("strict pin fell back: %+v %v", res, err)
 	}
 }
@@ -184,19 +185,19 @@ func TestPreferredPinDoesNotKeepUnverifiedSample(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for range 2 {
+	for attempt := 1; attempt <= 2; attempt++ {
 		res, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), User: viewer})
 		if err != nil || res.Release.ID == "sd720" || res.PreferenceFailed != "sd720" {
 			t.Fatalf("unverified preference: %+v %v", res, err)
 		}
-		if got := checks.Load(); got != 1 {
-			t.Fatalf("timed-out preference checked %d times, want 1", got)
+		if got := int(checks.Load()); got != attempt {
+			t.Fatalf("timed-out preference checked %d times, want %d", got, attempt)
 		}
 	}
 }
 
-// A preference that a hard gate rejects (a passworded torrent) falls back too.
-func TestPreferredPinFallsBackWhenRejected(t *testing.T) {
+// A release flag alone does not prove the pinned file is unreadable.
+func TestPreferredPinIgnoresPasswordFlag(t *testing.T) {
 	ctx := context.Background()
 	releases := movieReleases()
 	pw := rel("pwd", "The.Signal.1999.1080p.BluRay.x264-PWD", 9000)
@@ -205,10 +206,10 @@ func TestPreferredPinFallsBackWhenRejected(t *testing.T) {
 	defer svc.Close()
 	preferRelease(t, svc, "pwd", true)
 	res, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
-	if err != nil || res.Release.ID != "hd" || res.PreferenceFailed != "pwd" {
-		t.Fatalf("rejected preference: %+v %v", res, err)
+	if err != nil || res.Release.ID != "pwd" || res.PreferenceUsed != "pwd" {
+		t.Fatalf("flagged preference: %+v %v", res, err)
 	}
-	if p, _ := svc.PinFor(matrixTitle().Key); p.LastStatus != PinRejected || p.LastReason != "passworded" {
+	if p, _ := svc.PinFor(matrixTitle().Key); p.LastStatus != PinHealthy {
 		t.Fatalf("pin outcome %+v", p)
 	}
 }
@@ -232,9 +233,8 @@ func TestPreferredPinSkippedOnceTried(t *testing.T) {
 	}
 }
 
-// The preference is retried on the next ordinary Auto once the existing
-// failed-health memory expires; the last status is never a latch.
-func TestPreferredPinRetriedAfterFailureMemory(t *testing.T) {
+// A new play retries the preferred release even when the old failure is recent.
+func TestPreferredPinRetriedOnNextPlay(t *testing.T) {
 	ctx := context.Background()
 	clock := &testClock{t: time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)}
 	health := &switchHealth{unhealthy: map[string]bool{"sd720": true}}
@@ -245,11 +245,7 @@ func TestPreferredPinRetriedAfterFailureMemory(t *testing.T) {
 	if res, err := svc.Resolve(ctx, req); err != nil || res.Release.ID != "hd" {
 		t.Fatalf("first: %+v %v", res, err)
 	}
-	if id, eligible := svc.PreferredRelease(req); id != "sd720" || eligible {
-		t.Fatalf("preference inside failure memory: %q eligible=%v", id, eligible)
-	}
 	health.set("sd720", false)
-	clock.Add(failedHealthTTL + time.Second)
 	if id, eligible := svc.PreferredRelease(req); id != "sd720" || !eligible {
 		t.Fatalf("preference after failure memory: %q eligible=%v", id, eligible)
 	}
@@ -382,22 +378,12 @@ func TestPreferredPinLabels(t *testing.T) {
 	}
 	svc.noteFailedHealth("sd720")
 	vs, err = svc.Variants(ctx, req, 4)
-	if err != nil || len(vs) == 0 || vs[0].ID == "sd720" {
-		t.Fatalf("failed preference stayed Auto: %+v %v", vs, err)
-	}
-	for _, v := range vs {
-		if v.Pinned {
-			t.Fatalf("failed preference badged: %+v", v)
-		}
+	if err != nil || len(vs) == 0 || vs[0].ID != "sd720" || !vs[0].Pinned || vs[0].Availability == core.VersionUnavailable {
+		t.Fatalf("old failure hid the preferred release: %+v %v", vs, err)
 	}
 	slots, err = svc.VersionSlots(ctx, req, 4, true)
-	if err != nil || len(slots) == 0 || slots[0].Release.ID == "sd720" {
-		t.Fatalf("failed preference stayed in the Auto slot: %+v %v", slots, err)
-	}
-	for _, v := range slots {
-		if v.Pinned {
-			t.Fatalf("failed preference slot badged: %+v", v)
-		}
+	if err != nil || len(slots) == 0 || slots[0].Release.ID != "sd720" || !slots[0].Pinned || slots[0].Availability == core.VersionUnavailable {
+		t.Fatalf("old failure hid the preferred Auto slot: %+v %v", slots, err)
 	}
 }
 
@@ -601,45 +587,6 @@ func TestPinUnhealthyEventIsStrictOnly(t *testing.T) {
 	}
 }
 
-// Inside a preference's failure window Auto neither validates it again nor
-// records a new failure, so the window is not extended; once it expires the
-// preference is tried again.
-func TestPreferenceFailureWindowNotRefreshed(t *testing.T) {
-	ctx := context.Background()
-	clock := &testClock{t: time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)}
-	health := &switchHealth{unhealthy: map[string]bool{"sd720": true}}
-	svc := New(&fakeIndexer{releases: movieReleases()}, health, nil, testCfg(), Options{Now: clock.Now})
-	defer svc.Close()
-	preferRelease(t, svc, "sd720", true)
-	req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}
-	if res, err := svc.Resolve(ctx, req); err != nil || res.Release.ID != "hd" {
-		t.Fatalf("first: %+v %v", res, err)
-	}
-	first, _ := svc.PinFor(matrixTitle().Key)
-	health.set("sd720", false)
-	clock.Add(failedHealthTTL / 2)
-	res, err := svc.Resolve(ctx, req)
-	if err != nil || res.Release.ID != "hd" || res.PreferenceFailed != "sd720" {
-		t.Fatalf("inside the window: %+v %v", res, err)
-	}
-	tr := svc.Traces()[0]
-	if tr.PinStatus != "skipped: preferred release failed recently" {
-		t.Fatalf("inside the window trace %q", tr.PinStatus)
-	}
-	for _, c := range tr.Candidates {
-		if c.ReleaseID == "sd720" {
-			t.Fatalf("preference validated inside its window: %+v", c)
-		}
-	}
-	if p, _ := svc.PinFor(matrixTitle().Key); !p.LastCheckedAt.Equal(first.LastCheckedAt) {
-		t.Fatalf("window outcome re-recorded: %v, first %v", p.LastCheckedAt, first.LastCheckedAt)
-	}
-	clock.Add(failedHealthTTL/2 + time.Second)
-	if res, err := svc.Resolve(ctx, req); err != nil || res.Release.ID != "sd720" || res.PreferenceFailed != "" {
-		t.Fatalf("after the original window: %+v %v", res, err)
-	}
-}
-
 type gatedHealth struct {
 	once    sync.Once
 	started chan struct{}
@@ -793,8 +740,8 @@ func TestPassingCheckClearsPreferenceFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rows int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM resolver_failed_grabs`).Scan(&rows); err != nil || rows == 0 {
-		t.Fatalf("fixture: no failed-grab rows after the failure: %d %v", rows, err)
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM resolver_failed_grabs`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("pinned failure wrote failed-grab rows: %d %v", rows, err)
 	}
 	health.set("sd720", false)
 	if hr, err := svc.CheckRelease(ctx, "sd720", matrixTitle().Key); err != nil || !hr.Healthy {

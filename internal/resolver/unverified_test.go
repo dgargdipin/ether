@@ -76,11 +76,19 @@ func TestAllHealthTimeoutsPlayBestRankedUnverified(t *testing.T) {
 		cfg := testCfg()
 		cfg.Resolver.HealthRace = race
 		s := New(&fakeIndexer{releases: continuationReleases(3)}, h, nil, cfg, Options{})
-		res, err := s.Resolve(context.Background(), core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
+		ctx := t.Context()
+		explicit := race == 2
+		if explicit {
+			ctx = core.WithExplicitPlay(ctx)
+		}
+		res, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
 		if err != nil {
 			t.Fatalf("race=%d: %v", race, err)
 		}
 		assertUnverifiedPlay(t, s, res, "source00")
+		if res.HealthVerified || res.DeferredPlaybackHealth != explicit {
+			t.Fatalf("explicit play %v produced the wrong health flags: %+v", explicit, res)
+		}
 		if got := alternateIDs(res); len(got) != 2 || got[0] != "source01" || got[1] != "source02" {
 			t.Fatalf("race=%d: alternates %v, want the other timed-out releases", race, got)
 		}

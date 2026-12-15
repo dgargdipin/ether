@@ -139,7 +139,7 @@ func (m *Manager) RejectReleaseID(ctx context.Context, id string) error {
 	if m.resume == nil {
 		return nil
 	}
-	records, err := m.resume.all(ctx)
+	records, err := m.resume.list(ctx, id)
 	if err != nil {
 		return err
 	}

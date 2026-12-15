@@ -71,6 +71,9 @@ func NewWebhookDelivery(
 	payload func(context.Context, string, events.PlaybackSessionContext) any,
 	log *slog.Logger,
 ) *WebhookDelivery {
+	if log == nil {
+		log = slog.Default()
+	}
 	hc := egress.Client(egress.CapDirect, 5*time.Second)
 	// Account destinations can be on the owner's LAN. Deliver only to the
 	// URLs the owner saved, even if a receiver answers with a redirect.
@@ -139,16 +142,18 @@ func (d *WebhookDelivery) destinations(ctx context.Context, token string, now ti
 	defer cancel()
 	urls, err := d.account.WebhookURLs(ctx, token)
 	status := WebhooksReady
+	ttl := webhookRefresh
 	switch {
 	case err != nil:
 		status = WebhooksUnavailable
+		ttl = time.Minute
 		urls = nil
 		d.log.Debug("Plex webhook list unavailable")
 	case len(urls) == 0:
 		status = WebhooksEmpty
 	}
 	d.mu.Lock()
-	d.cache = webhookCache{token: token, until: now.Add(webhookRefresh), urls: urls, status: status}
+	d.cache = webhookCache{token: token, until: now.Add(ttl), urls: urls, status: status}
 	d.mu.Unlock()
 	return urls
 }

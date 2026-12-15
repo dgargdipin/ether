@@ -41,16 +41,17 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	prevPos := s.viewerPosition
 	prevProgressAt := s.lastProgressAt
 	firstPos := s.viewerAt.IsZero() || s.viewerState != state
-	s.viewing.observe(now, position, state, true)
+	if !s.caps.NoPlaybackTelemetry {
+		s.exp.observe(now, !s.caps.InferBuffering && s.caps.Protocol != "jellyfin", position, state)
+	}
+	s.observeViewing(now, position, state, true)
+	m.confirmRedirect(s, position, state, now)
 	s.viewerPosition = position
 	s.viewerAt = now
 	s.lastProgressAt = now
 	s.setViewerStateLocked(state, now)
 	if state == "paused" || state == "stopped" {
 		s.invalidateDirectRetryLocked()
-	}
-	if !s.caps.NoPlaybackTelemetry {
-		s.exp.observe(now, !s.caps.InferBuffering, position, state)
 	}
 	s.lastActive = now
 	s.stopAt = time.Time{}
@@ -59,6 +60,9 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 		pausedRelease = s.cur.releaseID()
 	}
 	s.mu.Unlock()
+	if prevState == "playing" && state == "playing" && position > prevPos {
+		m.queueVideoLoudness(s, prevPos, position)
+	}
 	m.observeProgressDomainEvents(s, prevState, prevPausedAt, prevPos, prevProgressAt, state, position, now)
 	m.noteTimelineStall(s, now)
 	if firstPos {

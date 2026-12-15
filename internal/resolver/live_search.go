@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -16,18 +17,29 @@ type liveSearchContextKey struct{}
 // liveSearch tracks normalized search results arriving from an in-flight
 // indexer search for one searchCacheKey. It allows concurrent version-header
 // probing (and play-intent VersionSlots renders while a slow straggler indexer
-// is still finishing) to see each version's release as soon as its indexer
-// answers or debrid confirms cache status, without writing an incomplete fleet
-// answer into searchCache.
+// is still finishing) and concurrent plays to see releases as soon as their
+// indexer answers or debrid confirms cache status.
 type liveSearch struct {
-	mu      sync.Mutex
-	key     string
-	req     core.SearchRequest
-	all     []core.Release
-	byID    map[string]int
-	rev     uint64
-	done    bool
-	changed chan struct{}
+	mu          sync.Mutex
+	key         string
+	write       *searchWrite
+	req         core.SearchRequest
+	all         []core.Release
+	byID        map[string]int
+	rev         uint64
+	done        bool
+	changed     chan struct{}
+	sharePlay   bool
+	shareKey    string
+	explicit    bool
+	markPlay    func()
+	started     time.Time
+	followers   int
+	leaderLeft  bool
+	keepRunning bool
+	canceled    bool
+	cancel      context.CancelFunc
+	answer      *searchCacheEntry
 }
 
 func mergeLiveRelease(existing, incoming core.Release) core.Release {
@@ -92,12 +104,83 @@ func (ls *liveSearch) add(s *Service, batch []core.Release) {
 	ls.mu.Unlock()
 }
 
-// retarget sets the request arriving batches are normalized for, before
-// the search that feeds ls starts.
-func (ls *liveSearch) retarget(req core.SearchRequest) {
+func (ls *liveSearch) startedAt() time.Time {
 	ls.mu.Lock()
-	ls.req = req
+	started := ls.started
 	ls.mu.Unlock()
+	return started
+}
+
+func (ls *liveSearch) setCancel(cancel context.CancelFunc) {
+	ls.mu.Lock()
+	if !ls.done && !ls.canceled {
+		ls.cancel = cancel
+	}
+	ls.mu.Unlock()
+}
+
+func (ls *liveSearch) markKeepRunning() {
+	ls.mu.Lock()
+	ls.keepRunning = true
+	ls.mu.Unlock()
+}
+
+func (ls *liveSearch) isCanceled() bool {
+	ls.mu.Lock()
+	canceled := ls.canceled
+	ls.mu.Unlock()
+	return canceled
+}
+
+func (ls *liveSearch) withPlayPriority(ctx context.Context) context.Context {
+	ctx, mark := core.WithExplicitPlayLatch(ctx)
+	ls.mu.Lock()
+	ls.markPlay = mark
+	if ls.explicit {
+		mark()
+	}
+	ls.mu.Unlock()
+	return ctx
+}
+
+// detachLeader records that the leader stopped waiting. When no follower is
+// still waiting and no caller has handed off early, it cancels the underlying
+// search and returns true so the leader can join its worker synchronously.
+func (ls *liveSearch) detachLeader() bool {
+	ls.mu.Lock()
+	ls.leaderLeft = true
+	shouldCancel := ls.followers == 0 && !ls.keepRunning && !ls.done
+	var cancel context.CancelFunc
+	if shouldCancel {
+		ls.canceled = true
+		cancel = ls.cancel
+		ls.cancel = nil
+	}
+	ls.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return shouldCancel
+}
+
+// leaveFollower decrements the active follower count and cancels the search
+// if the leader already left and no early handoff asked it to keep running.
+func (ls *liveSearch) leaveFollower() {
+	ls.mu.Lock()
+	if ls.followers > 0 {
+		ls.followers--
+	}
+	shouldCancel := ls.leaderLeft && ls.followers == 0 && !ls.keepRunning && !ls.done
+	var cancel context.CancelFunc
+	if shouldCancel {
+		ls.canceled = true
+		cancel = ls.cancel
+		ls.cancel = nil
+	}
+	ls.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (ls *liveSearch) snapshot() (results []core.Release, rev uint64, done bool, changed <-chan struct{}) {
@@ -110,22 +193,50 @@ func (ls *liveSearch) snapshot() (results []core.Release, rev uint64, done bool,
 }
 
 func (s *Service) beginLiveSearch(req core.SearchRequest) *liveSearch {
+	ls, _ := s.startLiveSearch(req, false, "", false)
+	return ls
+}
+
+// startLiveSearch atomically joins or registers a search for ordinary Play.
+// Only callers with a matching shareKey join an in-flight Play search so a
+// leader's private profile fallback cutoff never truncates a stricter viewer.
+func (s *Service) startLiveSearch(req core.SearchRequest, sharePlay bool, shareKey string, explicit bool) (*liveSearch, bool) {
 	key := searchCacheKey(req)
 	ls := &liveSearch{
-		key:     key,
-		req:     req,
-		byID:    make(map[string]int),
-		changed: make(chan struct{}),
+		key:       key,
+		req:       req,
+		byID:      make(map[string]int),
+		changed:   make(chan struct{}),
+		sharePlay: sharePlay,
+		shareKey:  shareKey,
+		explicit:  explicit,
+		started:   s.now(),
 	}
+	s.mu.Lock()
 	s.liveMu.Lock()
-	prev := s.liveSearches[key]
-	s.liveMu.Unlock()
-	if prev != nil {
-		if seed, _, _, _ := prev.snapshot(); len(seed) > 0 {
-			ls.mergeLocked(seed)
+	if prev := s.liveSearches[key]; prev != nil && !prev.write.forgotten {
+		prev.mu.Lock()
+		compatible := (searchCacheEntry{req: prev.req}).serves(req)
+		done := prev.done
+		if sharePlay && prev.sharePlay && prev.shareKey == shareKey && compatible && !done && !prev.canceled {
+			prev.followers++
+			if explicit && !prev.explicit {
+				prev.explicit = true
+				if prev.markPlay != nil {
+					prev.markPlay()
+				}
+			}
+			prev.mu.Unlock()
+			s.liveMu.Unlock()
+			s.mu.Unlock()
+			return prev, true
 		}
+		if compatible && !done {
+			ls.mergeLocked(prev.all)
+		}
+		prev.mu.Unlock()
 	}
-	s.liveMu.Lock()
+	ls.write = s.beginSearchWriteLocked(req)
 	if s.liveSearches == nil {
 		s.liveSearches = make(map[string]*liveSearch)
 	}
@@ -133,10 +244,11 @@ func (s *Service) beginLiveSearch(req core.SearchRequest) *liveSearch {
 	waiters := s.liveWaiters[key]
 	delete(s.liveWaiters, key)
 	s.liveMu.Unlock()
+	s.mu.Unlock()
 	for _, w := range waiters {
 		close(w)
 	}
-	return ls
+	return ls, false
 }
 
 // finishLiveSearch marks ls complete and removes it from s.liveSearches.
@@ -147,15 +259,19 @@ func (s *Service) finishLiveSearch(ls *liveSearch, final []core.Release) {
 	if ls == nil {
 		return
 	}
+	s.mu.RLock()
+	forgotten := ls.write.forgotten
+	s.mu.RUnlock()
 	ls.mu.Lock()
 	if ls.done {
 		ls.mu.Unlock()
 		return
 	}
-	if len(final) > 0 {
+	if len(final) > 0 && !forgotten {
 		ls.mergeLocked(final)
 	}
 	ls.done = true
+	ls.cancel = nil
 	ls.rev++
 	close(ls.changed)
 	ls.mu.Unlock()
@@ -165,6 +281,7 @@ func (s *Service) finishLiveSearch(ls *liveSearch, final []core.Release) {
 		delete(s.liveSearches, ls.key)
 	}
 	s.liveMu.Unlock()
+	s.endSearchWrite(ls.write)
 }
 
 func (s *Service) activeLiveSearch(key string) *liveSearch {
@@ -249,50 +366,58 @@ func (s *Service) WatchVersionSlots(
 	if kind := req.Title.Key.Kind(); kind != core.KindMovie && kind != core.KindEpisode {
 		return nil
 	}
-	key := searchCacheKey(searchRequestFor(req.Title))
+	key := searchCacheKey(s.titleSearchRequest(req.Title))
 
-	emitSlots := func(results []core.Release, searchWarm bool) {
+	emitSlots := func(results []core.Release, searchWarm bool) error {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
-		if vs, err := s.versionSlotsWithResults(ctx, req, limit, true, results, searchWarm); err == nil && len(vs) > 0 {
+		vs, err := s.versionSlotsWithResults(ctx, req, limit, true, results, searchWarm)
+		if err == nil && len(vs) > 0 {
 			emit(vs)
 		}
+		return err
 	}
 
-	if results, ok := s.peekSearchCache(key); ok {
-		emitSlots(results, true)
-		return nil
+	emitComplete := func() (bool, error) {
+		if entry, ok := s.searchEntry(key); ok && entry.completeForVersionSlots() {
+			return true, emitSlots(slices.Clone(entry.results), true)
+		}
+		return false, nil
+	}
+	if complete, err := emitComplete(); complete {
+		return err
 	}
 
 	ls := s.activeLiveSearch(key)
+	emittedIncomplete := false
 	for ls == nil && waitForSearch != nil {
+		if !emittedIncomplete {
+			if entry, ok := s.searchEntry(key); ok && !entry.completeForVersionSlots() {
+				if err := emitSlots(slices.Clone(entry.results), false); err != nil {
+					return err
+				}
+				emittedIncomplete = true
+			}
+		}
 		var w chan struct{}
 		ls, w = s.registerLiveWaiter(key)
 		if ls != nil {
 			break
 		}
-		// Re-check searchCache after registering the waiter: storeSearchCache
-		// writes searchCache before calling notifyLiveWaiters, so this closes
-		// the wakeup race without nesting locks.
-		if results, ok := s.peekSearchCache(key); ok {
+		// Recheck after registering to close the cache publication race.
+		if complete, err := emitComplete(); complete {
 			s.removeLiveWaiter(key, w)
-			emitSlots(results, true)
-			return nil
+			return err
 		}
 		select {
 		case <-w:
-			if results, ok := s.peekSearchCache(key); ok {
-				emitSlots(results, true)
-				return nil
+			if complete, err := emitComplete(); complete {
+				return err
 			}
 			ls = s.activeLiveSearch(key)
 		case <-waitForSearch:
 			s.removeLiveWaiter(key, w)
-			if results, ok := s.peekSearchCache(key); ok {
-				emitSlots(results, true)
-				return nil
-			}
 			ls = s.activeLiveSearch(key)
 			waitForSearch = nil
 		case <-ctx.Done():
@@ -302,12 +427,13 @@ func (s *Service) WatchVersionSlots(
 	}
 
 	if ls == nil {
-		if results, ok := s.peekSearchCache(key); ok {
-			emitSlots(results, true)
+		if entry, ok := s.searchEntry(key); ok {
+			if complete := entry.completeForVersionSlots(); !emittedIncomplete || complete {
+				return emitSlots(slices.Clone(entry.results), complete)
+			}
 			return nil
 		}
-		emitSlots(nil, false)
-		return nil
+		return emitSlots(nil, false)
 	}
 
 	var lastRev uint64
@@ -315,24 +441,96 @@ func (s *Service) WatchVersionSlots(
 	for {
 		snap, rev, done, ch := ls.snapshot()
 		if done {
-			if cached, ok := s.peekSearchCache(key); ok {
-				emitSlots(cached, true)
-				return nil
+			if entry, ok := s.searchEntry(key); ok {
+				return emitSlots(slices.Clone(entry.results), entry.completeForVersionSlots())
 			}
 			if !emitted || rev != lastRev {
-				emitSlots(snap, false)
+				return emitSlots(snap, false)
 			}
 			return nil
 		}
 		if len(snap) > 0 && (!emitted || rev != lastRev) {
 			lastRev = rev
 			emitted = true
-			emitSlots(snap, false)
+			if err := emitSlots(snap, false); err != nil {
+				return err
+			}
 		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+}
+
+// searchWrite is shared by active searches for a title across source modes
+// and rescue paths. Forget retires it so their results cannot refill the cache.
+// The resolver mutex protects both its lifetime and cache publication.
+type searchWrite struct {
+	key       string
+	active    int
+	forgotten bool
+}
+
+func searchWriteKey(req core.SearchRequest) string {
+	req.UsenetOnly, req.ReleaseAliasesOnly = false, false
+	return searchCacheKey(req)
+}
+
+func (s *Service) beginSearchWrite(req core.SearchRequest) *searchWrite {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.beginSearchWriteLocked(req)
+}
+
+func (s *Service) beginSearchWriteLocked(req core.SearchRequest) *searchWrite {
+	key := searchWriteKey(req)
+	write := s.searchWrites[key]
+	if write == nil {
+		if s.searchWrites == nil {
+			s.searchWrites = make(map[string]*searchWrite)
+		}
+		write = &searchWrite{key: key}
+		s.searchWrites[key] = write
+	}
+	write.active++
+	return write
+}
+
+func (s *Service) endSearchWrite(write *searchWrite) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	write.active--
+	if write.active == 0 && s.searchWrites[write.key] == write {
+		delete(s.searchWrites, write.key)
+	}
+}
+
+// forgetSearchLocked holds bgMu and mu while retiring the cached and live
+// answers. Existing callers can finish, while new callers start fresh.
+func (s *Service) forgetSearchLocked(req core.SearchRequest) {
+	key := searchWriteKey(req)
+	if write := s.searchWrites[key]; write != nil {
+		write.forgotten = true
+		delete(s.searchWrites, key)
+	}
+	s.liveMu.Lock()
+	for _, usenetOnly := range []bool{false, true} {
+		for _, aliasesOnly := range []bool{false, true} {
+			req.UsenetOnly, req.ReleaseAliasesOnly = usenetOnly, aliasesOnly
+			base := searchCacheKey(req)
+			delete(s.liveSearches, base)
+			delete(s.refills, base)
+			delete(s.refillRetryAfter, base)
+			for _, suffix := range []string{"", "|rescue", "|season-packs", "|split-rescue"} {
+				delete(s.searchCache, base+suffix)
+			}
+		}
+	}
+	s.liveMu.Unlock()
+	if s.vault != nil {
+		boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !s.now().Before(e.expires) })
+		s.searchCache[key] = searchCacheEntry{forgotten: true}
 	}
 }

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -189,8 +190,8 @@ func TestRoutingOwnerPreferenceUsenet(t *testing.T) {
 		svc.noteStartup(core.Release{Protocol: core.ProtocolTorrent}, 100*time.Millisecond)
 		svc.noteStartup(core.Release{}, 3*time.Second)
 	}
-	if got := resolveOrder(t, svc, routingTitle(true)); got[0] != "usenet" || got[1] != "torrent" {
-		t.Fatalf("order %v, want usenet first with the torrent as hedge", got)
+	if got := resolveOrder(t, svc, routingTitle(true)); len(got) != 1 || got[0] != "usenet" {
+		t.Fatalf("order %v, want Usenet without a torrent hedge", got)
 	}
 }
 
@@ -277,4 +278,286 @@ func TestSourceAlwaysFirstBeatsQuality(t *testing.T) {
 	if got := svc.routeSources(cands(), routingTitle(false), nil); got[0].rel.ID != "usenet" {
 		t.Fatalf("tie-breaker only: %v", got[0].rel.ID)
 	}
+}
+
+func TestResolveUsenetSourceOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name                                            string
+		only, optimistic, failed, failover, speculative bool
+		want                                            string
+	}{
+		{name: "Usenet first", want: core.ProtocolUsenet},
+		{name: "Always Usenet", only: true, want: core.ProtocolUsenet},
+		{name: "optimistic start", optimistic: true, want: core.ProtocolUsenet},
+		{name: "failover stays on Usenet", failover: true, want: core.ProtocolUsenet},
+		{name: "prefetch stays on Usenet", speculative: true, want: core.ProtocolUsenet},
+		{name: "fall back to cached torrent", failed: true, want: core.ProtocolTorrent},
+		{name: "Always Usenet has no torrent fallback", only: true, failed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testCfg()
+			cfg.Resolver.SourcePreference = PreferUsenet
+			cfg.Resolver.SourceAlwaysFirst = tc.only
+			cfg.Resolver.OptimisticStart = tc.optimistic
+			cfg.Resolver.PreferDirectVersions = "only"
+			formats, err := ImportCustomFormats([]byte(`{"trash_id":"usenet-fixture","name":"Usenet fixture","specifications":[{"implementation":"ReleaseGroupSpecification","fields":{"value":"^(GRP|ALT|BACKUP)$"}}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Resolver.CustomFormats = formats
+			for i := range cfg.Quality.Profiles {
+				p := &cfg.Quality.Profiles[i]
+				if p.Name == cfg.Quality.Default {
+					p.CustomFormatScores["usenet-fixture"] = 20000
+				}
+			}
+			releases := routingReleases("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT")
+			for _, group := range []string{"ALT", "BACKUP"} {
+				r := rel("usenet-"+group, "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-"+group, 8100)
+				r.Grabs = 5000
+				releases = append(releases, r)
+			}
+			health := fakeHealth{}
+			if tc.failed {
+				health.unhealthy = map[string]bool{"usenet": true}
+			}
+			s := New(&fakeIndexer{releases: releases}, health, nil, cfg, Options{
+				ProbedMedia: func(r core.Release) (core.MediaInfo, bool) {
+					if r.Protocol != core.ProtocolTorrent {
+						return core.MediaInfo{}, false
+					}
+					return core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+						{Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+						{Type: "audio", Codec: "aac"},
+					}}, true
+				},
+			})
+			defer s.Close()
+			s.SetSourceSignals(cachedSet{hashA: true})
+			req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}
+			if tc.failover {
+				req.Exclude = []string{"usenet"}
+			}
+			ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+			if _, err := s.search(ctx, searchRequestFor(req.Title)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.speculative {
+				ctx, _ = core.WithSpeculative(ctx)
+				ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup)
+			}
+			res, err := s.Resolve(ctx, req)
+			if tc.only && tc.failed {
+				if res != nil || err == nil {
+					t.Fatalf("resolution = %v, error = %v, want no playable source", res, err)
+				}
+				return
+			}
+			if err != nil || res == nil {
+				t.Fatalf("no resolution: %v", err)
+			}
+			if res.Release.Protocol != tc.want {
+				t.Fatalf("source = %s, want %s", sourceName(res.Release.Protocol), sourceName(tc.want))
+			}
+		})
+	}
+}
+
+func TestUsenetFirstPreservesCooloffPinsChoicesAndLocal(t *testing.T) {
+	newService := func(releases []core.Release, health fakeHealth) (*Service, *fakeIndexer) {
+		cfg := testCfg()
+		cfg.Resolver.SourcePreference = PreferUsenet
+		cfg.Resolver.SourceAlwaysFirst = false
+		idx := &fakeIndexer{releases: releases}
+		s := New(idx, health, nil, cfg, Options{})
+		s.SetSourceSignals(cachedSet{hashA: true})
+		return s, idx
+	}
+
+	t.Run("passive resolve honors unavailable cooloff without Pass 2 search", func(t *testing.T) {
+		s, idx := newService(routingReleases("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT"), fakeHealth{})
+		defer s.Close()
+		title := matrixTitle()
+		s.setAvailability(t.Context(), int64(title.Key), false, time.Hour)
+		res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: webCaps()})
+		if res != nil || !errors.Is(err, core.ErrNotAvailable) {
+			t.Fatalf("got res=%v err=%v, want ErrNotAvailable", res, err)
+		}
+		if got := idx.searches.Load(); got != 0 {
+			t.Fatalf("indexer searches = %d, want 0 (cooloff bypassed on fallback pass)", got)
+		}
+	})
+
+	t.Run("strict Usenet pin failure does not fall back to torrent", func(t *testing.T) {
+		releases := routingReleases("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT")
+		s, _ := newService(releases, fakeHealth{unhealthy: map[string]bool{"usenet": true}})
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, releases[0], "strict usenet"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.Resolve(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), core.ResolveRequest{Title: title, Client: webCaps()})
+		var pinErr *core.PinnedReleaseError
+		if res != nil || !errors.As(err, &pinErr) {
+			t.Fatalf("got res=%v err=%v, want PinnedReleaseError", res, err)
+		}
+	})
+
+	t.Run("strict non-Usenet pin is honored under Usenet first", func(t *testing.T) {
+		releases := routingReleases("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT")
+		s, _ := newService(releases, fakeHealth{})
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, releases[1], "strict torrent"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.Resolve(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), core.ResolveRequest{Title: title, Client: webCaps()})
+		if err != nil || res == nil || res.Release.ID != "torrent" {
+			t.Fatalf("got res=%v err=%v, want pinned torrent", res, err)
+		}
+	})
+
+	t.Run("saved viewer version choice is honored under Usenet first", func(t *testing.T) {
+		releases := routingReleases("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT")
+		s, _ := newService(releases, fakeHealth{})
+		defer s.Close()
+		title := matrixTitle()
+		if err := s.RecordViewerChoice(t.Context(), 7, title, releases[1].ID, releases[1], nil); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.Resolve(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), core.ResolveRequest{
+			Title:  title,
+			User:   &core.User{ID: 7},
+			Client: webCaps(),
+		})
+		if err != nil || res == nil || res.Release.ID != "torrent" {
+			t.Fatalf("got res=%v err=%v, want viewer choice torrent", res, err)
+		}
+	})
+
+	t.Run("LocalFirst keeps local release ahead of Usenet", func(t *testing.T) {
+		releases := routingReleases("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT")
+		local := rel("local-file", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-LOCAL", 8000)
+		local.Protocol = "direct"
+		local.GUID = "local-file:1"
+		local.NZBURL = ""
+		releases = append(releases, local)
+		s, _ := newService(releases, fakeHealth{})
+		defer s.Close()
+		res, err := s.Resolve(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), core.ResolveRequest{
+			Title:  matrixTitle(),
+			Client: webCaps(),
+		})
+		if err != nil || res == nil || res.Release.ID != "local-file" {
+			t.Fatalf("got res=%v err=%v, want local release", res, err)
+		}
+	})
+}
+
+// Under "Always Usenet" routing drops every non-Usenet release, so a pin on one
+// must not bind playback either: the pin layer skips it, and the resolver and
+// playback (PinnedReleaseID) agree.
+func TestAlwaysUsenetSkipsPinsRoutingExcludes(t *testing.T) {
+	newService := func(releases []core.Release, always bool) *Service {
+		cfg := testCfg()
+		cfg.Resolver.SourcePreference = PreferUsenet
+		cfg.Resolver.SourceAlwaysFirst = always
+		s := New(&fakeIndexer{releases: releases}, fakeHealth{}, nil, cfg, Options{})
+		s.SetSourceSignals(cachedSet{hashA: true})
+		return s
+	}
+	play := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+	torrentName := "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT"
+
+	t.Run("strict torrent pin is skipped and playback agrees", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		s := newService(releases, true)
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, releases[1], "strict torrent"); err != nil {
+			t.Fatal(err)
+		}
+		req := core.ResolveRequest{Title: title, Client: webCaps()}
+		res, err := s.Resolve(play, req)
+		if err != nil || res == nil || res.Release.ID != "usenet" {
+			t.Fatalf("got res=%v err=%v, want usenet release", res, err)
+		}
+		if id := s.PinnedReleaseID(req); id != "" {
+			t.Fatalf("PinnedReleaseID = %q, want none (routing excludes the pin)", id)
+		}
+		if tr := s.Traces()[0]; !strings.Contains(tr.PinStatus, "Always Usenet") {
+			t.Fatalf("trace pin status %q, want the Always Usenet note", tr.PinStatus)
+		}
+		if p, _ := s.PinFor(title.Key); p.LastStatus != PinRejected || !strings.Contains(p.LastReason, "Always Usenet") {
+			t.Fatalf("pin list status %q %q, want rejected with the Always Usenet note", p.LastStatus, p.LastReason)
+		}
+	})
+
+	t.Run("strict Usenet pin still plays", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		s := newService(releases, true)
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, releases[0], "strict usenet"); err != nil {
+			t.Fatal(err)
+		}
+		req := core.ResolveRequest{Title: title, Client: webCaps()}
+		res, err := s.Resolve(play, req)
+		if err != nil || res == nil || res.Release.ID != "usenet" {
+			t.Fatalf("got res=%v err=%v, want pinned usenet", res, err)
+		}
+		if id := s.PinnedReleaseID(req); id != "usenet" {
+			t.Fatalf("PinnedReleaseID = %q, want usenet", id)
+		}
+	})
+
+	t.Run("preferred torrent pin is skipped", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		s := newService(releases, true)
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.PinWithFallback(t.Context(), title.Key, title.Title, releases[1], "preferred torrent", true); err != nil {
+			t.Fatal(err)
+		}
+		if id, ok := s.PreferredRelease(core.ResolveRequest{Title: title, Client: webCaps()}); ok || id != "" {
+			t.Fatalf("PreferredRelease = %q, %v, want none", id, ok)
+		}
+	})
+
+	t.Run("preferred torrent pin still applies under Usenet first", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		s := newService(releases, false)
+		defer s.Close()
+		title := matrixTitle()
+		if _, err := s.PinWithFallback(t.Context(), title.Key, title.Title, releases[1], "preferred torrent", true); err != nil {
+			t.Fatal(err)
+		}
+		if id, ok := s.PreferredRelease(core.ResolveRequest{Title: title, Client: webCaps()}); !ok || id != "torrent" {
+			t.Fatalf("PreferredRelease = %q, %v, want torrent", id, ok)
+		}
+	})
+
+	t.Run("strict source-plugin pin is excluded, untagged release stays pinned", func(t *testing.T) {
+		releases := routingReleases(torrentName)
+		plug := rel("plugin-file", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-PLUG", 8000)
+		plug.Protocol = "direct"
+		plug.GUID = "plugin:x:file:1"
+		plug.NZBURL = ""
+		s := newService(append(releases, plug), true)
+		defer s.Close()
+		title := matrixTitle()
+		req := core.ResolveRequest{Title: title, Client: webCaps()}
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, plug, "strict plugin"); err != nil {
+			t.Fatal(err)
+		}
+		if id := s.PinnedReleaseID(req); id != "" {
+			t.Fatalf("plugin pin PinnedReleaseID = %q, want none", id)
+		}
+		if _, err := s.Pin(t.Context(), title.Key, title.Title, releases[0], "strict untagged"); err != nil {
+			t.Fatal(err)
+		}
+		if id := s.PinnedReleaseID(req); id != "usenet" {
+			t.Fatalf("untagged pin PinnedReleaseID = %q, want usenet", id)
+		}
+	})
 }

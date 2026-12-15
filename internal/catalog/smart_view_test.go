@@ -26,7 +26,7 @@ func TestCatalogSmartViewViewerStateTabRulesAndIsolation(t *testing.T) {
 		)`,
 		`CREATE TABLE IF NOT EXISTS watchlist_items (
 			user_id INTEGER NOT NULL,
-			item_key INTEGER NOT NULL,
+			item_key BIGINT NOT NULL,
 			source TEXT NOT NULL,
 			title TEXT NOT NULL,
 			added INTEGER NOT NULL,
@@ -135,25 +135,11 @@ func TestCatalogSmartViewViewerStateTabRulesAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	shownSQL, shownArgs := pol.SQLShownForType(core.TypeMovie)
-	rows, err := c.db.QueryContext(ctx, "EXPLAIN QUERY PLAN SELECT t.key FROM catalog_titles t WHERE t.type='movie' AND ("+shownSQL+")", shownArgs...)
-	if err != nil {
-		t.Fatalf("EXPLAIN: %v", err)
-	}
-	defer rows.Close()
-	var planLines []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		planLines = append(planLines, detail)
-	}
-	plan := strings.Join(planLines, "\n")
+	plan := explainPlanLines(t, ctx, c, "SELECT t.key FROM catalog_titles t WHERE t.type='movie' AND ("+shownSQL+")", shownArgs...)
 	if !strings.Contains(plan, "favorites_items") {
 		t.Fatalf("expected favorites_items semi-join in plan:\n%s", plan)
 	}
-	if strings.Contains(plan, "SCAN t") {
+	if strings.Contains(plan, "SCAN t") || strings.Contains(plan, "Seq Scan on catalog_titles") {
 		t.Fatalf("favorite Smart View should not full-scan catalog_titles:\n%s", plan)
 	}
 }

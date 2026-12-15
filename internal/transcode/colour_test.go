@@ -134,11 +134,11 @@ func TestQSVHDRToneMapUsesHardwareDecodeAndTonemapx(t *testing.T) {
 	s.Features.filters["tonemapx"] = true
 
 	args := buildArgs(s)
-	mustContain(t, args, "-hwaccel qsv", "-filter_complex_threads", "-c:v h264_qsv")
-	mustNotContain(t, args, "-hwaccel_output_format", "vpp_qsv=", "zscale=", "gbrpf32le")
+	mustContain(t, args, "-hwaccel qsv -hwaccel_output_format qsv", "-filter_complex_threads", "-c:v h264_qsv")
+	mustNotContain(t, args, "vpp_qsv=", "zscale=", "gbrpf32le")
 
 	graph := argValue(args, "-filter_complex")
-	for _, want := range []string{"scale=1920:1080", "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p", "format=nv12[vout]"} {
+	for _, want := range []string{"[0:0]hwdownload,format=p010le,scale=1920:1080", "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p", "format=nv12[vout]"} {
 		if !strings.Contains(graph, want) {
 			t.Fatalf("graph %q missing %q", graph, want)
 		}
@@ -201,7 +201,7 @@ func TestProbeFeaturesDetectsInputThreadQueue(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := Manager{feat: f}
+		m := (&Manager{}).setTestState(hardwareState{feat: f})
 		if got := hasArg(m.appendContinuousInputQueue(nil, "8"), "-thread_queue_size"); got != supported {
 			t.Fatalf("input queue present = %v, want %v", got, supported)
 		}
@@ -264,8 +264,8 @@ func TestOperatorPolicySkipsHardwareProbes(t *testing.T) {
 	fr := newFakeRunner()
 	fr.filters = " ... scale_vt V->V\n ... vpp_qsv V->V"
 	m := newTestManager(t, fr, cfg)
-	if m.hw.Name != AccelNone || !strings.Contains(m.Capability().Notice, "Hardware acceleration probing was skipped") {
-		t.Fatalf("hardware status: %+v, notice %q", m.hw, m.Capability().Notice)
+	if m.HWAccel().Name != AccelNone || !strings.Contains(m.Capability().Notice, "Hardware acceleration probing was skipped") {
+		t.Fatalf("hardware status: %+v, notice %q", m.HWAccel(), m.Capability().Notice)
 	}
 	fr.mu.Lock()
 	defer fr.mu.Unlock()

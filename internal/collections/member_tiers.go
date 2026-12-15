@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type titlePromoter interface {
@@ -14,7 +15,8 @@ type titlePromoter interface {
 // to the library tier (browsable=1), even when they originally entered the
 // database as search-only / on-demand long-tail rows (browsable=0).
 func (s *Service) promoteMembers(ctx context.Context, keys []core.RatingKey) {
-	if len(keys) == 0 {
+	catKeys, _ := splitPluginKeys(keys)
+	if len(catKeys) == 0 {
 		return
 	}
 	var p titlePromoter
@@ -24,21 +26,21 @@ func (s *Service) promoteMembers(ctx context.Context, keys []core.RatingKey) {
 		p = tp
 	}
 	if p != nil {
-		if err := p.PromoteTitles(ctx, keys); err != nil {
+		if err := p.PromoteTitles(ctx, catKeys); err != nil {
 			s.log.Debug("collections: promote members", "err", err)
 			return
 		}
 	}
 	if snap := s.idx.current(); snap != nil {
 		var missing []core.RatingKey
-		for _, k := range keys {
+		for _, k := range catKeys {
 			if snap.entries[k] == nil {
 				missing = append(missing, k)
 			}
 		}
 		if len(missing) > 0 {
 			if ts, err := s.mirror.Titles(ctx, missing); err == nil && len(ts) > 0 {
-				s.idx.add(ts)
+				s.idx.add(ts, s.now())
 			}
 		}
 	}
@@ -64,7 +66,10 @@ func (s *Service) repairMemberTiers(ctx context.Context) {
 			rows.Close()
 			return
 		}
-		members = append(members, core.RatingKey(k))
+		rk := core.RatingKey(k)
+		if !rk.IsPluginKey() {
+			members = append(members, rk)
+		}
 	}
 	rows.Close()
 	if rows.Err() != nil {
@@ -137,7 +142,9 @@ func (s *Service) repairMemberTiers(ctx context.Context) {
 				}
 			}
 			if len(released) > 0 {
-				s.idx.add(released)
+				if titles, err := s.mirror.Titles(ctx, fetchedKeys); err == nil {
+					s.idx.add(titles, now)
+				}
 			}
 		}
 	}
@@ -148,8 +155,8 @@ func (s *Service) repairMemberTiers(ctx context.Context) {
 
 // snapshotForServe returns an index snapshot covering keys without blocking
 // built-collection serving on a full-catalogue index rebuild. When the
-// background index is still building (or lacks non-browsable/upcoming members),
-// only the collection's own missing keys are hydrated by primary key.
+// background index is still building (or lacks non-browsable/upcoming/plugin
+// members), only the collection's own missing keys are hydrated by primary key.
 func (s *Service) snapshotForServe(ctx context.Context, keys []core.RatingKey, includeFuture bool) (*snapshot, error) {
 	var snap *snapshot
 	if s.idx.checkTTL <= 0 && s.idx.current() != nil {
@@ -176,7 +183,7 @@ func (s *Service) snapshotForServe(ctx context.Context, keys []core.RatingKey, i
 	if len(missing) == 0 {
 		return snap, nil
 	}
-	titles, err := s.mirror.ServeTitles(ctx, missing, includeFuture)
+	titles, err := s.serveMemberTitles(ctx, missing, includeFuture)
 	if err != nil {
 		return nil, err
 	}
@@ -192,8 +199,21 @@ func (s *Service) snapshotForServe(ctx context.Context, keys []core.RatingKey, i
 			out.entries[key] = e
 		}
 	}
+	now := s.now()
 	for _, t := range titles {
-		out.entries[t.Key] = entryFromTitle(t, in)
+		out.entries[t.Key] = entryFromTitle(t, in, now)
 	}
 	return out, nil
+}
+
+func init() {
+	store.RegisterAfter("collections_member_lookup", "collections")
+	store.Register("collections_member_lookup", 1, `CREATE INDEX collections_members_title ON collections_members(key);`)
+}
+
+// HasStoredMember reports whether a title or its parent is stored in a collection.
+func (s *Service) HasStoredMember(ctx context.Context, key, parent core.RatingKey) bool {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM collections_members WHERE key IN (?,?))`, key, parent).Scan(&found)
+	return err == nil && found
 }

@@ -29,6 +29,7 @@ interface Thread {
   createdAt: string;
   updatedAt: string;
   messages: MockAgentMessage[];
+  running?: boolean;
 }
 
 interface ApprovalRecord {
@@ -122,6 +123,52 @@ function planTurn(prompt: string): PlannedTurn {
     input,
     output,
   });
+
+  if (lower.includes("home screen") && lower.includes("christmas")) {
+    const approvalId = nextId("approval");
+    return {
+      text: "The Christmas Favourites row is ready to review. It will appear on everyone's Home screen during Christmas.",
+      tools: [
+        tool("page_preview", { page: "home", at: "2026-12-24" }, { rowCount: 8 }),
+        tool("page_apply", { page: "home" }, { status: "pending_approval", approvalId }),
+      ],
+      approval: {
+        approvalId,
+        categoryLabel: "Update Home screen",
+        description: "Add Christmas Favourites to Home for everyone.",
+        details: [
+          { label: "Viewer", value: "Everyone" },
+          { label: "Added rows", value: "Christmas Favourites" },
+          { label: "Preview", value: "8 visible rows on December 24" },
+        ],
+      },
+    };
+  }
+
+  if (lower.includes("catalogue") && lower.includes("sam") && lower.includes("horror")) {
+    const approvalId = nextId("approval");
+    return {
+      text: "I found Sam's profile. The proposed rule hides horror from Sam's browsing and search.",
+      tools: [
+        tool("viewer_profile", { viewerId: 3 }, { viewer: { title: "Sam" } }),
+        tool(
+          "viewer_catalog_rules_set",
+          { viewerId: 3 },
+          { status: "pending_approval", approvalId },
+        ),
+      ],
+      approval: {
+        approvalId,
+        categoryLabel: "Change catalogue visibility",
+        description: "Hide horror from browsing and search for Sam.",
+        details: [
+          { label: "Viewer", value: "Sam" },
+          { label: "Default visibility", value: "Show titles unless a rule hides them" },
+          { label: "Rules", value: "Hide horror in browsing and search" },
+        ],
+      },
+    };
+  }
 
   if (lower.includes("create") && lower.includes("channel")) {
     const approvalId = nextId("approval");
@@ -378,7 +425,13 @@ function planDescribe(prompts: string[], mediaType: string): DescribeStep[] {
   });
   const steps: DescribeStep[] = [];
   if (spec.sort === "rating" && prompts.length === 1) {
-    const loose = { ...spec, rules: spec.rules.filter((r) => r.field !== "votes") };
+    const hasRating = spec.rules.some((rule) => rule.field === "rating");
+    const loose = {
+      ...spec,
+      rules: hasRating
+        ? spec.rules.map((rule) => (rule.field === "votes" ? { ...rule, value: 100 } : rule))
+        : spec.rules.filter((rule) => rule.field !== "votes"),
+    };
     steps.push({
       text: "I'll start from your whole catalogue and keep only what matches. ",
       draft: draft(loose),
@@ -578,7 +631,12 @@ export function createAgentMock(): { handle: ExtendHandler } {
       if (!thread) return err(404, "not_found", "Conversation not found.");
       const before = q.get("before");
       if (before) return json({ threadId: thread.id, messages: [], hasMore: false });
-      return json({ threadId: thread.id, messages: thread.messages, hasMore: false });
+      return json({
+        threadId: thread.id,
+        messages: thread.messages,
+        hasMore: false,
+        running: thread.running,
+      });
     }
 
     if (method === "DELETE" && seg[1] === "threads" && seg[2] && !seg[3]) {
@@ -725,27 +783,41 @@ export function createAgentMock(): { handle: ExtendHandler } {
         if (typeof input.note === "string" && input.note) part.decisionNote = input.note;
       }
       const thread = threads.get(record.threadId);
-      if (thread) {
-        thread.messages.push({
-          id: nextId("msg"),
-          role: "assistant",
-          parts: [
-            {
-              type: "text",
-              text:
-                record.toolName === "channel_draft" || record.toolName === "livetv_channel_apply"
-                  ? decision === "approved"
-                    ? "Channel draft approved."
-                    : "Channel draft declined."
-                  : decision === "approved"
-                    ? "Done. That release is blocklisted, so the next play uses the next best release."
-                    : "Okay, nothing changed. That release stays available.",
-              state: "done",
-            },
-          ],
-          createdAt: now(),
-        });
-        thread.updatedAt = now();
+      const continued = !!thread && record.toolName !== "livetv_channel_apply";
+      if (continued) {
+        thread.running = true;
+        window.setTimeout(() => {
+          thread.messages.push({
+            id: nextId("msg"),
+            role: "assistant",
+            parts: [
+              {
+                type: "text",
+                text:
+                  record.toolName === "page_apply"
+                    ? decision === "approved"
+                      ? "Christmas Favourites was added to Home for everyone. You can ask me to undo it."
+                      : "Christmas Favourites was not added."
+                    : record.toolName === "viewer_catalog_rules_set"
+                      ? decision === "approved"
+                        ? "Horror is hidden from Sam's browsing and search. You can ask me to undo it."
+                        : "Sam's catalogue stayed the same."
+                      : record.toolName === "channel_draft" ||
+                          record.toolName === "livetv_channel_apply"
+                        ? decision === "approved"
+                          ? "Channel draft approved."
+                          : "Channel draft declined."
+                        : decision === "approved"
+                          ? "Done. That release is blocklisted, so the next play uses the next best release."
+                          : "Okay, nothing changed. That release stays available.",
+                state: "done",
+              },
+            ],
+            createdAt: now(),
+          });
+          thread.updatedAt = now();
+          thread.running = false;
+        }, 700);
       }
       const proposal = thread?.messages
         .find((m) => m.id === record.messageId)
@@ -773,7 +845,7 @@ export function createAgentMock(): { handle: ExtendHandler } {
             };
           }
         }
-        return json({ status: decision, result });
+        return json({ status: decision, result, continued }, continued ? 202 : 200);
       })();
     }
 

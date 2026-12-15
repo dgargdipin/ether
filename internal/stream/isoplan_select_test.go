@@ -41,10 +41,10 @@ func TestIsoFeatureDVDPlaysTheWholeLargestTitleSet(t *testing.T) {
 }
 
 func TestJoinableDiscsDropsABonusDisc(t *testing.T) {
-	mk := func(ticks int64) *disc {
-		return &disc{an: &iso.Analysis{DurationTicks: ticks, MainFeature: []iso.Clip{{File: iso.File{Size: ticks}}}}}
+	mk := func(num int, ticks int64) *disc {
+		return &disc{num: num, an: &iso.Analysis{DurationTicks: ticks, MainFeature: []iso.Clip{{File: iso.File{Size: ticks}}}}}
 	}
-	film, tail, bonus := mk(45000*7000), mk(45000*5000), mk(45000*1200)
+	film, tail, bonus := mk(1, 45000*7000), mk(2, 45000*5000), mk(3, 45000*1200)
 	if got := joinableDiscs([]*disc{film, tail}); len(got) != 2 {
 		t.Fatalf("a film split across two discs must join, got %d", len(got))
 	}

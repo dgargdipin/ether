@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
@@ -367,5 +369,49 @@ func TestPlexRatingScale(t *testing.T) {
 		if got := plexRating(in); got != want {
 			t.Errorf("plexRating(%v) = %d, want %d", in, got, want)
 		}
+	}
+}
+
+func TestMergeViewerKeepsPlexWatchCredentials(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	sealer, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := sealer.SealField("account-token", plexWatchTokenContext(1)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := sealer.SealField("pin-code", plexWatchPINContext(1)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO plexwatch_account(user_id,plex_id,token) VALUES(1,99,?)`, token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO plexwatch_pin(user_id,pin_id,code,expires_at) VALUES(1,42,?,0)`, code); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO plexwatch_fence(user_id,generation) VALUES(2,10)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := store.MergeViewerWithSealer(ctx, tx, 1, 2, sealer); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	svc := Service{db: db, sealer: sealer}
+	if account, ok, err := svc.loadAccount(ctx, 2); err != nil || !ok || account.token != "account-token" || account.tokenGeneration != 11 {
+		t.Fatalf("could not load moved account: ok=%v, err=%v", ok, err)
+	}
+	if pin, ok, err := svc.loadPIN(ctx, 2); err != nil || !ok || pin.code != "pin-code" {
+		t.Fatalf("could not load moved PIN: ok=%v, err=%v", ok, err)
 	}
 }

@@ -94,6 +94,7 @@ func TestOriginatingIndexerIdentity(t *testing.T) {
 	}
 	// Simulate a persisted pre-binding row, still scoped by indexer_id and the
 	// exact configured search identity. Restart/rename must recover that owner.
+	waitSearchCache(t, m.opts.cacheWriter)
 	rows, err := db.Query(`SELECT cache_key,results FROM newznab_cache WHERE indexer_id='origin-a'`)
 	if err != nil {
 		t.Fatal(err)

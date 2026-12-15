@@ -475,16 +475,23 @@ func (s *sz7Buf) subStreamsInfo(st *sz7Streams) {
 	}
 }
 
+func (s *sz7Buf) nextStreamsInfoID(previous *byte) byte {
+	id := s.byte()
+	if id != sz7End && id <= *previous {
+		s.fail("duplicate or out-of-order StreamsInfo property %#x", id)
+	}
+	*previous = id
+	return id
+}
+
 func (s *sz7Buf) streamsInfo() *sz7Streams {
 	st := &sz7Streams{}
 	var previous byte
 	for s.err == nil {
-		id := s.byte()
-		if id != sz7End && id <= previous {
-			s.fail("duplicate or out-of-order StreamsInfo property %#x", id)
+		id := s.nextStreamsInfoID(&previous)
+		if s.err != nil {
 			break
 		}
-		previous = id
 		switch id {
 		case sz7End:
 			if st.subSizes == nil {

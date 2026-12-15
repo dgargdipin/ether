@@ -123,6 +123,44 @@ func TestLogProjectionDoesNotCutARecord(t *testing.T) {
 	}
 }
 
+func TestUnconfirmedCaptureKeepsServerSignalsWithoutLogIdentity(t *testing.T) {
+	now := time.Date(2026, 10, 30, 15, 0, 0, 0, time.UTC)
+	r := New(Deps{Now: func() time.Time { return now }, LogExtract: func(q LogQuery) ([]LogRecord, bool, error) {
+		if q.DeviceKey != "" || len(q.SessionKeys) != 0 || len(q.AttemptKeys) != 0 {
+			t.Fatalf("unconfirmed capture looked up identity: %+v", q)
+		}
+		return []LogRecord{
+			{Time: now.Add(-time.Second), Level: "DEBUG", Message: "store: slow query", Attrs: map[string]string{"duration": "17ms"}},
+			{Time: now, Level: "DEBUG", Message: "store: slow query", Attrs: map[string]string{"duration": "70ms", "sql": "private statement"}},
+			{Time: now, Level: "WARN", Message: "sqlite writer waited", Attrs: map[string]string{"wait": "2s", "holder_at_start": "private writer"}},
+			{Time: now, Level: "DEBUG", Message: "stream release validation", Attrs: map[string]string{
+				"phase": "archive scan", "outcome": "failed", "duration": "1s", "release_ref": "private release",
+			}},
+		}, false, nil
+	}})
+	v, err := r.Start("owner", StartIn{IncludeTitles: true, IncludeUsernames: true, IncludeAddresses: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Finish("owner", v.ID, FinishIn{}); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := r.Archive("owner", v.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := unzip(t, blob)
+	body := string(files["logs/capture.log"])
+	for _, want := range []string{"store: slow query", "70ms", "sqlite writer waited", "2s", "stream release validation", "archive scan", "failed", `"scope":"server"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %s", want, body)
+		}
+	}
+	if strings.Contains(body, "private") || strings.Contains(body, "17ms") {
+		t.Fatalf("exported an out-of-window signal or private field: %s", body)
+	}
+}
+
 func finishZIP(t *testing.T, now time.Time, client, sess1, sess2 string, records []LogRecord, flags [3]bool) (zipText, listed string) {
 	t.Helper()
 	r := New(Deps{Now: func() time.Time { return now }, LogExtract: func(LogQuery) ([]LogRecord, bool, error) {

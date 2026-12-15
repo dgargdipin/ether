@@ -20,7 +20,7 @@ func TestTimelineQueueRenewsSelectedItemPeriodically(t *testing.T) {
 	}
 	check := func(item int, wantUpdate time.Time) {
 		t.Helper()
-		if got := qs.TimelineQueue(1, "client", key, strconv.FormatInt(q.Items[item].ID, 10), true); got != q.Items[item].Key {
+		if got, _ := qs.TimelineQueue(1, "client", key, strconv.FormatInt(q.Items[item].ID, 10), true); got != q.Items[item].Key {
 			t.Fatalf("rating key = %v, want %v", got, q.Items[item].Key)
 		}
 		updated, ok := qs.Get(q.ID, 1)

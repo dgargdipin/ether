@@ -42,6 +42,9 @@ var errOnDemandForeground = fmt.Errorf("add-on streams open only for Play: %w", 
 
 // checkBudgetFor is one candidate check's deadline.
 func checkBudgetFor(ctx context.Context, rel core.Release, final bool) time.Duration {
+	if rel.GrantedLocalFile() {
+		return core.LocalFileProbeTimeout(ctx)
+	}
 	if rel.OpensOnDemand() {
 		return onDemandBudget
 	}

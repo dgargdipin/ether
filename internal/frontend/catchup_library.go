@@ -19,9 +19,11 @@ type CatchUpLibrary interface {
 }
 
 type CatchUpQuery struct {
-	Parent        string
-	Offset, Limit int
-	Recursive     bool
+	Parent string
+	Offset int
+	// Limit is zero for the default, or -1 for all matching episodes of a parent.
+	Limit     int
+	Recursive bool
 	// InProgress lists only playable airings with a resume point, newest viewed first.
 	InProgress bool
 	Sort       CatchUpSort

@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -33,6 +34,8 @@ type Manager struct {
 
 	mu             sync.RWMutex
 	clients        []*Client
+	retiringUsage  sync.WaitGroup
+	usageClosing   bool
 	searchTimingMu sync.RWMutex
 	searchTimings  []SearchTiming
 	timingHistory  map[string]*indexerTimingHistory
@@ -66,6 +69,21 @@ func (m *Manager) Close() {
 		cancel()
 	}
 	m.bgWG.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var usage sync.WaitGroup
+	m.mu.Lock()
+	m.usageClosing = true
+	clients := slices.Clone(m.clients)
+	m.mu.Unlock()
+	for _, client := range clients {
+		usage.Go(func() { client.closeUsage(ctx) })
+	}
+	usage.Wait()
+	m.retiringUsage.Wait()
+	cancel()
+	if m.opts.cacheWriter != nil {
+		m.opts.cacheWriter.close()
+	}
 }
 
 // SearchTiming records the most recent aggregate search's per-indexer cost.
@@ -113,10 +131,24 @@ func NewManager(db *sql.DB, cfgs []config.Indexer, opts Options) *Manager {
 	if opts.HostLimiter == nil {
 		opts.HostLimiter = NewHostLimiter(opts.MaxPerHost)
 	}
+	if db != nil {
+		opts.cacheWriter = &searchCacheWriter{db: db}
+	}
 	m := &Manager{db: db, opts: opts, par: opts.MaxParallel, hosts: opts.HostLimiter}
 	m.log = opts.Logger
 	if m.log == nil {
 		m.log = slog.Default()
+	}
+	if db != nil {
+		now := time.Now
+		if opts.Now != nil {
+			now = opts.Now
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := reapBudgetLeases(ctx, db, now()); err != nil {
+			m.log.Warn("could not clear expired indexer budget leases", "outcome", logredact.ErrorKind(err))
+		}
 	}
 	m.Reload(cfgs)
 	return m
@@ -137,6 +169,9 @@ func (m *Manager) Reload(cfgs []config.Indexer) {
 }
 
 func (m *Manager) reloadLocked(cfgs []config.Indexer) {
+	if m.usageClosing {
+		return
+	}
 	old := map[string]*Client{}
 	for _, cl := range m.clients {
 		old[cl.indexerID()] = cl
@@ -151,6 +186,7 @@ func (m *Manager) reloadLocked(cfgs []config.Indexer) {
 			id = cfg.Name
 		}
 		if cl, ok := old[id]; ok {
+			delete(old, id)
 			cl.setProwlarrURL(m.opts.ProwlarrURL)
 			cl.UpdateConfig(cfg)
 			cl.SetClientIdentity(m.opts.ClientIdentity)
@@ -164,9 +200,20 @@ func (m *Manager) reloadLocked(cfgs []config.Indexer) {
 		return next[i].Config().Priority < next[j].Config().Priority
 	})
 	m.clients = next
+	for _, client := range old {
+		m.retiringUsage.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client.closeUsage(ctx)
+		})
+	}
 	keep := make(map[string]struct{}, len(next))
+	keepPace := make(map[string]struct{}, len(next))
 	for _, cl := range next {
 		keep[cl.indexerID()] = struct{}{}
+		if pk := cl.paceKey(cl.Config().URL); pk != "" {
+			keepPace[pk] = struct{}{}
+		}
 	}
 	m.searchTimingMu.Lock()
 	for id := range m.timingHistory {
@@ -175,19 +222,14 @@ func (m *Manager) reloadLocked(cfgs []config.Indexer) {
 		}
 	}
 	m.searchTimingMu.Unlock()
+	if m.hosts != nil {
+		m.hosts.prunePacers(keepPace)
+	}
 }
 
 // ApplyConfig reloads indexers and the search-cache TTL from a full
 // config snapshot; subscribe it to config.Store changes.
 func (m *Manager) ApplyConfig(cfg config.Config) {
-	indexers := append([]config.Indexer(nil), cfg.Indexers...)
-	if cfg.Prowlarr.Disabled {
-		for i := range indexers {
-			if indexers[i].ProwlarrImport != nil {
-				indexers[i].Enabled = false
-			}
-		}
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.opts.ClientIdentity = cfg.ClientIdentity
@@ -198,7 +240,7 @@ func (m *Manager) ApplyConfig(cfg config.Config) {
 			cl.SetCacheTTL(d)
 		}
 	}
-	m.reloadLocked(indexers)
+	m.reloadLocked(cfg.EffectiveIndexers())
 }
 
 // Clients returns the enabled and disabled clients in priority order.
@@ -274,7 +316,7 @@ func (m *Manager) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 // Speculative work never fans out into one: under the rescue label it would
 // escape the speculative share, so it sends nothing.
 func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
-	if core.SpeculativeIndexerWork(ctx) {
+	if !rescueAllowed(ctx, lane.SiteRescueManager) {
 		return nil, nil
 	}
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeRescue)
@@ -292,7 +334,7 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 	var wg sync.WaitGroup
 	for i, cl := range clients {
 		cfg := cl.Config()
-		if !cfg.Enabled || core.IndexerSkipped(ctx, cl.indexerID()) || (core.TorrentOnlySearch(ctx) && !cfg.IsTorrent()) {
+		if !cfg.Enabled || skipIndexerForRequest(ctx, req, cfg, cl.indexerID()) {
 			continue
 		}
 		wg.Add(1)
@@ -306,6 +348,9 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 				return
 			}
 			res, err := cl.SearchRescue(ctx, req)
+			if !cl.Config().Enabled {
+				return
+			}
 			slots[i].results, slots[i].err = res, err
 			if arrived != nil && err == nil && len(res) > 0 {
 				arrived(res)
@@ -315,9 +360,12 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 	wg.Wait()
 	seen := map[string]int{}
 	var merged []core.Release
-	for _, s := range slots {
+	for i, s := range slots {
+		if !clients[i].Config().Enabled {
+			continue
+		}
 		if s.err != nil {
-			core.NoteSearchIncomplete(ctx)
+			noteSearchMiss(ctx, s.err)
 		}
 		for _, r := range s.results {
 			key := mergeDedupeKey(r)
@@ -336,15 +384,17 @@ type searchOutcome struct {
 	results []core.Release
 	err     error
 	skipped bool
+	name    string
 }
 
 // fleetSearchFailures classifies empty results from a completed fan-out.
 type fleetSearchFailures struct {
 	eligible, budgetErrors int
 	firstNonBudgetErr      error
+	budgetCauses           []error
 }
 
-func (f *fleetSearchFailures) add(err error) {
+func (f *fleetSearchFailures) add(err error, name string) {
 	// Category capability skips are ineligible for the fleet's budget and
 	// error totals. The raw outcome still feeds coverage tracking.
 	if errors.Is(err, ErrCategoryUnsupported) {
@@ -353,6 +403,7 @@ func (f *fleetSearchFailures) add(err error) {
 	f.eligible++
 	if errors.Is(err, core.ErrBudgetExhausted) {
 		f.budgetErrors++
+		f.budgetCauses = append(f.budgetCauses, namedBudgetError(err, name))
 	} else if err != nil && f.firstNonBudgetErr == nil {
 		f.firstNonBudgetErr = err
 	}
@@ -361,7 +412,22 @@ func (f *fleetSearchFailures) add(err error) {
 func (f fleetSearchFailures) err() error {
 	switch {
 	case f.eligible > 0 && f.budgetErrors == f.eligible:
-		return fmt.Errorf("all indexers: %w", core.ErrBudgetExhausted)
+		var earliest *core.SourceCooldownError
+		for _, cause := range f.budgetCauses {
+			var cooldown *core.SourceCooldownError
+			if !errors.As(cause, &cooldown) {
+				earliest = nil
+				break
+			}
+			if earliest == nil || cooldown.Until.Before(earliest.Until) {
+				earliest = cooldown
+			}
+		}
+		budget := core.PublicIndexerBudget(errors.Join(f.budgetCauses...))
+		if earliest != nil {
+			return &core.PlaybackCooldownError{SourceCooldownError: &core.SourceCooldownError{Account: earliest.Account, Until: earliest.Until, Cause: budget}}
+		}
+		return budget
 	case f.firstNonBudgetErr != nil:
 		return f.firstNonBudgetErr
 	case f.budgetErrors > 0:
@@ -379,9 +445,9 @@ func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]co
 		if s.skipped {
 			continue
 		}
-		failures.add(s.err)
+		failures.add(s.err, s.name)
 		if s.err != nil {
-			core.NoteSearchIncomplete(ctx)
+			noteSearchMiss(ctx, s.err)
 		}
 		for _, r := range s.results {
 			key := mergeDedupeKey(r)
@@ -399,13 +465,18 @@ func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]co
 	return merged, nil
 }
 
+func skipIndexerForRequest(ctx context.Context, req core.SearchRequest, cfg config.Indexer, id string) bool {
+	return core.IndexerSkipped(ctx, id) || (core.TorrentOnlySearch(ctx) && !cfg.IsTorrent()) ||
+		(req.UsenetOnly && cfg.IsTorrent() && !cfg.IsAddon() && !cfg.IsStremio())
+}
+
 // SearchWith is Search, also handing each indexer's results to arrived as
 // soon as that indexer answers (concurrently, from its own goroutine), so
 // callers can start follow-up work, such as debrid cache checks, before
 // the slowest indexer is done.
 func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	clients := m.Clients()
-	ctx = m.reuseWarmSearch(ctx, req, clients)
+	m.logSearchAdmission(ctx)
 	type slot struct {
 		results  []core.Release
 		err      error
@@ -428,7 +499,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		}
 		id := cl.indexerID()
 		name := cl.Name()
-		if core.IndexerSkipped(ctx, id) || (core.TorrentOnlySearch(ctx) && !cfg.IsTorrent()) {
+		if skipIndexerForRequest(ctx, req, cfg, id) {
 			slots[i].skipped = true
 			core.ObserveIndexerStatus(ctx, core.IndexerSearchStatus{
 				IndexerID: id,
@@ -453,18 +524,70 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 				return
 			}
 			started := time.Now()
-			res, err := m.searchClientCoalescedWith(ctx, cl, req, arrived)
+			var res []core.Release
+			var err error
+			ctx, partial := core.WithSourcePartial(ctx)
+			var slotArrived func([]core.Release)
+			flush := func() {}
+			if arrived != nil {
+				slotArrived = func(batch []core.Release) {
+					if cl.Config().Enabled {
+						arrived(batch)
+					}
+				}
+			}
+			if arrived != nil && cfg.IsAddon() && core.HasIndexerStatusObserver(ctx) {
+				// An add-on answers in one piece. Its rows follow its status,
+				// so a caller that stops on the first rows already knows
+				// whether the source called its answer partial.
+				var held [][]core.Release
+				var heldMu sync.Mutex
+				publish := slotArrived
+				slotArrived = func(batch []core.Release) {
+					heldMu.Lock()
+					held = append(held, batch)
+					heldMu.Unlock()
+				}
+				flush = func() {
+					heldMu.Lock()
+					defer heldMu.Unlock()
+					for _, batch := range held {
+						publish(batch)
+					}
+				}
+			}
+			fallbacks, _ := ctx.Value(searchFallbackKey{}).(searchFallbacks)
+			if fallbacks.appliesTo(cl) {
+				// A request with a private fallback cutoff must not lead or
+				// join a full source search. Exact wire queries still coalesce.
+				res, err = cl.SearchWith(ctx, req, slotArrived)
+				if errors.Is(err, context.Canceled) && ctx.Err() == nil && fallbacks.stop.Err() != nil {
+					core.SearchGatherFrom(ctx).MarkIncomplete()
+				}
+			} else {
+				res, err = m.searchClientCoalescedWith(ctx, cl, req, slotArrived)
+			}
+			if !cl.Config().Enabled {
+				slots[i].skipped = true
+				return
+			}
+			if fallbacks.stop != nil && err == nil {
+				fallbacks.answered(res)
+			}
 			dur := time.Since(started)
 			slots[i].duration = dur
 			slots[i].results, slots[i].err = res, err
-			core.ObserveIndexerStatus(ctx, buildIndexerStatus(ctx, id, name, cfg.Name, res, err, dur))
+			st := buildIndexerStatus(ctx, id, name, cfg.Name, res, err, dur)
+			st.SourcePartial = err == nil && partial.Load()
+			core.ObserveIndexerStatus(ctx, st)
+			flush()
 			m.recordIndexerTiming(id, dur, err)
 		}(i, cl, id, name)
 	}
 	wg.Wait()
 	timings := make([]SearchTiming, 0, len(clients))
 	for i, s := range slots {
-		if !s.skipped {
+		if !s.skipped && clients[i].Config().Enabled {
 			label := clients[i].Name()
 			e := ""
 			if s.err != nil {
@@ -481,7 +604,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	day := time.Now().UTC().Format("2006-01-02")
 	for i, s := range slots {
 		shareKey := clients[i].Name() + "|" + purpose
-		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped}
+		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped || !clients[i].Config().Enabled, name: clients[i].Config().Name}
 		if s.err != nil {
 			if !errors.Is(s.err, errSpeculativeShare) || m.shouldLogSpeculativeShare(shareKey, day) {
 				m.logSearchFailure(ctx, clients[i], req, s.err)
@@ -532,6 +655,42 @@ func mergeDedupeKey(r core.Release) string {
 	return key
 }
 
+// RefreshAddonStream bypasses the search cache and reselects only the
+// original stream from its originating add-on.
+func (m *Manager) RefreshAddonStream(ctx context.Context, ref core.AddonStreamRef) (core.Release, error) {
+	cl, err := m.releaseClient(core.Release{IndexerID: ref.IndexerID})
+	if err != nil {
+		return core.Release{}, err
+	}
+	if cfg := cl.Config(); !cfg.IsStremio() && !cfg.IsAddon() {
+		return core.Release{}, core.ErrSourceUnavailable
+	}
+	req := ref.Search
+	req.Fresh = true
+	results, err := cl.Search(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), req)
+	if err != nil {
+		return core.Release{}, err
+	}
+	var match core.Release
+	matches := 0
+	for _, rel := range results {
+		if rel.StreamURL == "" || rel.AddonStream == nil {
+			continue
+		}
+		if rel.AddonStream.GUIDHash == ref.GUIDHash {
+			return rel, nil
+		}
+		if ref.Identity != "" && rel.AddonStream.Identity == ref.Identity {
+			match = rel
+			matches++
+		}
+	}
+	if matches == 1 {
+		return match, nil
+	}
+	return core.Release{}, fmt.Errorf("the add-on did not provide a matching stream: %w", core.ErrSourceUnavailable)
+}
+
 // FetchNZB implements core.Indexer by routing to the originating client.
 // Events are emitted by the client at the point of cache hit, budget refusal
 // or HTTP download.
@@ -548,7 +707,7 @@ func (m *Manager) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 		if rec.Kind != vault.KindUsenet || len(rec.XML) == 0 {
 			return nil, vault.ErrPayloadMissing
 		}
-		_ = m.opts.Vault.Touch(ctx, key, true)
+		touchVaultForRead(ctx, m.opts.Vault, key)
 		return rec.XML, nil
 	}
 	cl, err := m.releaseClient(r)
@@ -563,5 +722,31 @@ func (m *Manager) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 		}
 	}
 	b, _, err := cl.fetchNZBReporting(ctx, r)
-	return b, err
+	return b, namedBudgetError(err, cl.Config().Name)
+}
+
+// SourceCooldown checks the originating account without fetching the NZB.
+func (m *Manager) SourceCooldown(ctx context.Context, r core.Release) error {
+	if r.Protocol != core.ProtocolUsenet || vault.KeyOf(r) != "" {
+		return nil
+	}
+	c, err := m.releaseClient(r)
+	if err != nil {
+		return nil
+	}
+	return c.activeCooldown()
+}
+
+func namedBudgetError(err error, name string) error {
+	var existing *core.IndexerBudgetError
+	if errors.Is(err, core.ErrBudgetExhausted) && !errors.As(err, &existing) {
+		var api *APIError
+		var rateLimit *RateLimitError
+		waiting := errors.As(err, &rateLimit)
+		if errors.As(err, &api) {
+			waiting = !quotaDescription(api.Description) && api.Code != 500 && api.Code != 501
+		}
+		return &core.IndexerBudgetError{Names: []string{name}, Waiting: waiting, Cause: err}
+	}
+	return err
 }

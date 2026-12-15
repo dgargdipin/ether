@@ -25,7 +25,9 @@ func TestOriginalBoundedRanges(t *testing.T) {
 	} {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.Header.Set("Range", tc.rangeHeader)
-		r.Header.Set("If-Range", tc.validator)
+		if tc.validator != "" {
+			r.Header.Set("If-Range", tc.validator)
+		}
 		r = r.WithContext(core.WithRangeResponse(r.Context(), core.RangeResponse{StrictRanges: true}))
 		out := httptest.NewRecorder()
 		read := int64(0)

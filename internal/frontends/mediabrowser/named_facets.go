@@ -89,13 +89,21 @@ func (i *instance) prefetchGenreItems(r *http.Request, viewer *frontend.Viewer, 
 	if !ok {
 		return
 	}
-	keys := make([]frontend.RatingKey, 0, len(titles))
+	var roots, children []frontend.RatingKey
 	for _, title := range titles {
-		if len(title.Genres) > 0 && (title.Key.Kind() == frontend.KindMovie || title.Key.Kind() == frontend.KindShow) {
-			keys = append(keys, title.Key)
+		if len(title.Genres) == 0 {
+			continue
+		}
+		switch title.Key.Kind() {
+		case frontend.KindMovie, frontend.KindShow:
+			roots = append(roots, title.Key)
+		case frontend.KindSeason, frontend.KindEpisode:
+			children = append(children, title.Key)
 		}
 	}
-	for start := 0; start < len(keys); start += 256 {
-		_ = facets.PrefetchNamedFacetIDs(r.Context(), viewer, keys[start:min(start+256, len(keys))], "genre")
+	for _, keys := range [][]frontend.RatingKey{roots, children} {
+		for start := 0; start < len(keys); start += 500 {
+			_ = facets.PrefetchNamedFacetIDs(r.Context(), viewer, keys[start:min(start+500, len(keys))], "genre")
+		}
 	}
 }

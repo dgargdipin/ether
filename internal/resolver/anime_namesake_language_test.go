@@ -173,7 +173,7 @@ func TestOnePieceAnimeNamesakeAndEnglishDubProfile(t *testing.T) {
 		SeriesNamesake: func(context.Context, core.RatingKey, string, int) (bool, error) {
 			return true, nil
 		},
-		EpisodeIdentity: func(_ context.Context, show core.RatingKey, season, episode int, _ []string) (core.EpisodeIdentity, error) {
+		EpisodeIdentity: func(_ context.Context, show core.RatingKey, _ core.EpisodeOrder, season, episode int, _ []string) (core.EpisodeIdentity, error) {
 			if show == anime.ShowKey && season == 1 && episode == 1 {
 				return core.EpisodeIdentity{
 					Genres:   []string{"Animation", "Action & Adventure"},
@@ -248,7 +248,7 @@ func TestReverseLiveActionNamesakeRejectsAnimeStyle(t *testing.T) {
 		SeriesNamesake: func(context.Context, core.RatingKey, string, int) (bool, error) {
 			return true, nil
 		},
-		EpisodeIdentity: func(_ context.Context, show core.RatingKey, _, _ int, _ []string) (core.EpisodeIdentity, error) {
+		EpisodeIdentity: func(_ context.Context, show core.RatingKey, _ core.EpisodeOrder, _, _ int, _ []string) (core.EpisodeIdentity, error) {
 			if show == live.ShowKey {
 				return core.EpisodeIdentity{
 					Genres: []string{"Action & Adventure", "Sci-Fi & Fantasy"},
@@ -304,7 +304,7 @@ func TestUnknownAudioRanksAfterConfirmedAndCapsAtFour(t *testing.T) {
 		cfg.Quality.Profiles[i].ReleaseRules = englishOnlyRule()
 	}
 	svc := New(&fakeIndexer{releases: all}, fakeHealth{}, nil, cfg, Options{
-		EpisodeIdentity: func(_ context.Context, _ core.RatingKey, _, _ int, _ []string) (core.EpisodeIdentity, error) {
+		EpisodeIdentity: func(_ context.Context, _ core.RatingKey, _ core.EpisodeOrder, _, _ int, _ []string) (core.EpisodeIdentity, error) {
 			return core.EpisodeIdentity{
 				Genres: []string{"Animation"},
 				OtherShows: map[string][]core.EpisodeNamesake{
@@ -427,7 +427,7 @@ func TestOnePiece750StremioAliasFixtureAndNamesakeIdentity(t *testing.T) {
 				SeriesNamesake: func(context.Context, core.RatingKey, string, int) (bool, error) {
 					return true, nil
 				},
-				EpisodeIdentity: func(_ context.Context, show core.RatingKey, season, episode int, _ []string) (core.EpisodeIdentity, error) {
+				EpisodeIdentity: func(_ context.Context, show core.RatingKey, _ core.EpisodeOrder, season, episode int, _ []string) (core.EpisodeIdentity, error) {
 					if show == ep.ShowKey && season == 1 && episode == 750 {
 						return core.EpisodeIdentity{
 							Genres:   []string{"Animation", "Action & Adventure"},

@@ -9,7 +9,10 @@ import (
 	"sync"
 )
 
-var preparingStills sync.Map
+var preparingStills = struct {
+	sync.Mutex
+	items map[[2]int][]byte
+}{items: make(map[[2]int][]byte)}
 
 func preparingState(viewport Viewport, still string) DiscState {
 	w, h := preparingDimensions(viewport)
@@ -48,8 +51,11 @@ func aspect(w, h int) string {
 func preparingStill(viewport Viewport) ([]byte, error) {
 	w, h := preparingDimensions(viewport)
 	key := [2]int{w, h}
-	if cached, ok := preparingStills.Load(key); ok {
-		return cached.([]byte), nil
+	preparingStills.Lock()
+	cached := preparingStills.items[key]
+	preparingStills.Unlock()
+	if cached != nil {
+		return cached, nil
 	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.Draw(img, img.Bounds(), image.NewUniform(color.RGBA{R: 12, G: 16, B: 24, A: 255}), image.Point{}, draw.Src)
@@ -63,6 +69,14 @@ func preparingStill(viewport Viewport) ([]byte, error) {
 		return nil, err
 	}
 	data := out.Bytes()
-	preparingStills.Store(key, data)
+	preparingStills.Lock()
+	if len(preparingStills.items) >= 32 {
+		for old := range preparingStills.items {
+			delete(preparingStills.items, old)
+			break
+		}
+	}
+	preparingStills.items[key] = data
+	preparingStills.Unlock()
 	return data, nil
 }

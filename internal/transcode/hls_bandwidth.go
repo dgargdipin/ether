@@ -29,7 +29,7 @@ const (
 // source video, for segments of segDur (0: the default). 0 when the source
 // bit rate is unknown.
 func HLSCopyPeakKbps(info core.MediaInfo, segDur time.Duration) int {
-	avg := info.BitrateKbps
+	avg := SourceBitrateKbps(info)
 	if avg <= 0 {
 		return 0
 	}

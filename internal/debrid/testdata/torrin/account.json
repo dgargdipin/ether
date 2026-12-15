@@ -1,0 +1,7 @@
+{
+  "user_id": "fixture-user",
+  "email": "owner@example.test",
+  "plan": {"id": "free", "name": "Free", "max_concurrent_jobs": 1},
+  "expires_at": "2030-01-07T00:00:00Z",
+  "paused": false
+}

@@ -12,7 +12,9 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -72,7 +74,7 @@ type File struct {
 	// subject, 0 when absent. Useful to order obfuscated volumes.
 	SubjectIndex int
 	SubjectCount int
-	// ExpectedSegments is the "(1/N)" segment count in the subject, or 0.
+	// ExpectedSegments is the part count after checking the subject against the NZB.
 	ExpectedSegments int
 	// Duplicates counts repeated segment numbers folded into an earlier
 	// segment (as Alternates when the message-ID differs).
@@ -95,9 +97,14 @@ type Segment struct {
 func (f *File) Bytes() int64 {
 	var n int64
 	for _, s := range f.Segments {
-		n += s.Bytes
+		n = addListedBytes(n, s.Bytes)
 	}
 	return n
+}
+
+func addListedBytes(total, size int64) int64 {
+	size = max(0, size)
+	return total + min(size, math.MaxInt64-total)
 }
 
 // OriginalName returns the original subject-derived file name before any
@@ -157,11 +164,7 @@ func (f *File) EstimatedDecodedBytes() int64 {
 	if n <= 0 {
 		return 0
 	}
-	est := n - (n*31)/1031
-	if est < 1 {
-		return 1
-	}
-	return est
+	return n - (n/1031)*31 - (n%1031)*31/1031
 }
 
 // SegmentCount is the number of part slots the file has: the highest
@@ -218,7 +221,7 @@ func (n *NZB) MetaValue(typ string) string {
 func (n *NZB) TotalBytes() int64 {
 	var t int64
 	for _, f := range n.Files {
-		t += f.Bytes()
+		t = addListedBytes(t, f.Bytes())
 	}
 	return t
 }
@@ -253,6 +256,20 @@ type xmlSegment struct {
 	ID     string `xml:",chardata"`
 }
 
+// UnmarshalXML takes the two string attributes directly from the token.
+// Keep the decoder's character data, entity and child-element handling.
+func (s *xmlSegment) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	for _, a := range start.Attr {
+		switch a.Name.Local {
+		case "number":
+			s.Number = a.Value
+		case "bytes":
+			s.Bytes = a.Value
+		}
+	}
+	return d.DecodeElement(&s.ID, &start)
+}
+
 // Parse parses an NZB document.
 func Parse(data []byte) (*NZB, error) {
 	return ParseReader(bytes.NewReader(data))
@@ -277,13 +294,26 @@ func ParseReader(r io.Reader) (*NZB, error) {
 		out.Meta[t] = append(out.Meta[t], strings.TrimSpace(m.Value))
 	}
 	for _, xf := range doc.Files {
-		f := buildFile(xf)
-		if f == nil {
+		if f, corrected := buildFile(xf); f != nil {
+			out.Files = append(out.Files, f)
+			if corrected {
+				out.Meta[MetaCorrectedSegmentNumbers] = []string{"1"}
+			}
+		}
+	}
+	out.NormalizeSubjectCounts()
+	kept := out.Files[:0]
+	for _, f := range out.Files {
+		// Reject a subject claiming far more parts than the file lists, before any consumer
+		// sizes a per-part table from it (checked once the counts above are settled).
+		if f.ExpectedSegments > len(f.Segments)*2+10 {
 			continue
 		}
-		f.Index = len(out.Files)
-		out.Files = append(out.Files, f)
+		f.Index = len(kept)
+		kept = append(kept, f)
 	}
+	clear(out.Files[len(kept):])
+	out.Files = kept
 	if len(out.Files) == 0 {
 		return nil, fmt.Errorf("%w: no files with segments", ErrInvalid)
 	}
@@ -299,11 +329,11 @@ func ParseReader(r io.Reader) (*NZB, error) {
 			}
 		}
 	}
-	mergeReposts(out.Files)
+	MergeReposts(out.Files, RepostRepresentatives(out.Files))
 	return out, nil
 }
 
-func buildFile(xf xmlFile) *File {
+func buildFile(xf xmlFile) (*File, bool) {
 	f := &File{
 		Poster:  strings.TrimSpace(xf.Poster),
 		Subject: strings.TrimSpace(xf.Subject),
@@ -320,6 +350,43 @@ func buildFile(xf xmlFile) *File {
 		}
 	}
 	segs := make([]Segment, 0, len(xf.Segments))
+	// Keep omitted numbers separate until the explicit neighbors can establish
+	// the numbering base. Positions are in XML order, including skipped IDs.
+	type omittedPart struct{ segment, position int }
+	var omitted []omittedPart
+	previousPosition, previousNumber := -1, 0
+	hasZero := false
+	corrected := false
+	fillOmitted := func(nextPosition, nextNumber int) {
+		// For an interior run, its explicit neighbors can locate the missing
+		// numbers even if earlier repost entries shifted the XML positions.
+		first := omitted[0].position
+		switch {
+		case !hasZero:
+			first = -1
+		case previousPosition >= 0 && nextPosition >= 0:
+			if previousNumber < 0 || nextNumber-previousNumber != len(omitted)+1 {
+				first = -1
+			} else {
+				first = previousNumber + 1
+			}
+		case previousPosition < 0 || previousNumber != previousPosition:
+			first = -1
+		}
+		if first >= 0 {
+			for i, part := range omitted {
+				number := first + i
+				if nextPosition < 0 {
+					number = part.position
+				}
+				if segs[part.segment].Number != number {
+					segs[part.segment].Number = number
+					corrected = true
+				}
+			}
+		}
+		omitted = omitted[:0]
+	}
 	for i, xs := range xf.Segments {
 		id := strings.TrimSpace(xs.ID)
 		id = strings.TrimPrefix(id, "<")
@@ -329,20 +396,30 @@ func buildFile(xf xmlFile) *File {
 		}
 		num, err := strconv.Atoi(strings.TrimSpace(xs.Number))
 		if err != nil {
-			// Some generators omit numbers; fall back to document order.
+			omitted = append(omitted, omittedPart{segment: len(segs), position: i})
 			num = i + 1
-		}
-		if num < -maxSegmentNumber || num > maxSegmentNumber {
-			continue
+		} else {
+			if num < -maxSegmentNumber || num > maxSegmentNumber {
+				continue
+			}
+			if num == 0 {
+				hasZero = true
+			}
+			if len(omitted) > 0 {
+				fillOmitted(i, num)
+			}
+			previousPosition, previousNumber = i, num
 		}
 		b, _ := strconv.ParseInt(strings.TrimSpace(xs.Bytes), 10, 64)
-		if b < 0 {
-			b = 0
-		}
+		// A valid file's maximum number of segments must fit in int64.
+		b = min(max(b, 0), math.MaxInt64/maxSegmentNumber)
 		segs = append(segs, Segment{Number: num, Bytes: b, MessageID: id})
 	}
+	if len(omitted) > 0 {
+		fillOmitted(-1, 0)
+	}
 	if len(segs) == 0 {
-		return nil
+		return nil, false
 	}
 	sort.SliceStable(segs, func(i, j int) bool { return segs[i].Number < segs[j].Number })
 	// A few posters number from 0; shift so parts are 1-based like yEnc.
@@ -368,7 +445,7 @@ func buildFile(xf xmlFile) *File {
 	// A small allowance preserves ordinary incomplete posts without permitting
 	// a single listed article to claim a million missing parts.
 	if len(dedup) == 0 || dedup[len(dedup)-1].Number > len(dedup)*2+10 {
-		return nil
+		return nil, false
 	}
 	f.Segments = dedup
 
@@ -376,12 +453,125 @@ func buildFile(xf xmlFile) *File {
 	f.SubjectName = f.Name
 	f.SubjectIndex, f.SubjectCount = subjectFileCounter(f.Subject)
 	f.ExpectedSegments = subjectSegmentCount(f.Subject)
-	if f.ExpectedSegments > len(dedup)*2+10 {
-		return nil
-	}
 	f.Info = Classify(f.Name)
 	f.Obfuscated = IsObfuscated(f.Name)
-	return f
+	return f, corrected
+}
+
+// MetaCorrectedSegmentNumbers separates cache slots from the old mixed-base
+// interpretation of omitted NZB segment numbers.
+const MetaCorrectedSegmentNumbers = "ether-corrected-segment-numbers"
+
+// MetaCorrectedPartCounts marks an NZB whose slot numbering can differ from
+// that of the original subject counts. Subsets preserve it for cache readers.
+const MetaCorrectedPartCounts = "ether-corrected-part-counts"
+
+// NormalizeSubjectCounts discounts inconsistent subject totals. It also
+// accepts the parsed files from older vault records, preserving their indexes.
+func (n *NZB) NormalizeSubjectCounts() {
+	if !slices.ContainsFunc(n.Files, func(f *File) bool { return f.ExpectedSegments > len(f.Segments) }) {
+		return
+	}
+	correct := func(f *File) {
+		f.ExpectedSegments = len(f.Segments)
+		if n.Meta == nil {
+			n.Meta = make(map[string][]string)
+		}
+		n.Meta[MetaCorrectedPartCounts] = []string{"1"}
+	}
+
+	type volumeShape struct {
+		set    setKey
+		poster string
+		parts  int
+		unit   int64
+	}
+	groups := make(map[volumeShape]map[int]*File)
+	for _, f := range n.Files {
+		if !f.Info.Kind.IsArchive() || f.Info.SetName == "" || len(f.Segments) < 2 ||
+			f.ExpectedSegments <= len(f.Segments) {
+			continue
+		}
+		unit, last := listedPartSizes(f)
+		if unit <= 0 || last != unit {
+			continue
+		}
+		key := volumeShape{setKey{f.Info.Kind, f.Info.SetName, f.Info.NewStyle}, f.Poster, len(f.Segments), unit}
+		volumes := groups[key]
+		if volumes == nil {
+			volumes = make(map[int]*File)
+			groups[key] = volumes
+		}
+		if _, seen := volumes[f.Info.Volume]; seen {
+			volumes[f.Info.Volume] = nil // a repost cannot corroborate this volume
+		} else {
+			volumes[f.Info.Volume] = f
+		}
+	}
+
+	// A single PAR2 article has no preceding part for comparison. Use a
+	// full part size only from a corroborated archive posted by the same
+	// uploader, and only when those sizes agree.
+	posterUnits := make(map[string]int64)
+	for shape, volumes := range groups {
+		for i, first := range volumes {
+			if first == nil || volumes[i-1] != nil {
+				continue
+			}
+			// Compare consecutive distinct volumes with the same listed shape.
+			end := i + 1
+			disagree := false
+			for next := volumes[end]; next != nil; next = volumes[end] {
+				disagree = disagree || next.ExpectedSegments != first.ExpectedSegments
+				end++
+			}
+			if !disagree {
+				continue
+			}
+			for volume := i; volume < end; volume++ {
+				correct(volumes[volume])
+			}
+			unit, seen := posterUnits[shape.poster]
+			if !seen {
+				posterUnits[shape.poster] = shape.unit
+			} else if unit != shape.unit {
+				posterUnits[shape.poster] = 0
+			}
+		}
+	}
+
+	for _, f := range n.Files {
+		if f.ExpectedSegments <= len(f.Segments) {
+			continue
+		}
+		unit, last := listedPartSizes(f)
+		if len(f.Segments) == 1 && f.Info.Kind == KindPar2 && f.Poster != "" {
+			unit = posterUnits[f.Poster]
+		}
+		// Article sizes are estimates. Require a material difference, and
+		// compare with this file's uniform prefix whenever one is available.
+		if last > 0 && last < unit-unit/10 {
+			correct(f)
+		}
+	}
+}
+
+// listedPartSizes returns a uniform, positive prefix size and the last size
+// for a gap-free listing. A single part has no prefix size.
+func listedPartSizes(f *File) (unit, last int64) {
+	if len(f.Segments) == 0 {
+		return 0, 0
+	}
+	if len(f.Segments) == 1 && f.Segments[0].Number == 1 {
+		return 0, f.Segments[0].Bytes
+	}
+	unit = f.Segments[0].Bytes
+	for i, s := range f.Segments {
+		if s.Number != i+1 || (i < len(f.Segments)-1 && s.Bytes != unit) {
+			return 0, 0
+		}
+	}
+	return unit, f.Segments[len(f.Segments)-1].Bytes
 }
 
 // addAlternate keeps id as a fallback for s unless it is already known.
@@ -392,32 +582,68 @@ func (s *Segment) addAlternate(id string) {
 	s.Alternates = append(s.Alternates, id)
 }
 
-// mergeReposts folds a reposted copy of a whole file into the first copy:
-// when two files carry the same (non-obfuscated) name and exactly the same
-// segment layout, every part of the later copy becomes an alternate of the
-// same part of the first. Both files stay listed (Sets reports the copy in
-// Duplicates). Layouts that differ in any part number or listed size are
-// left alone: their parts need not cover the same bytes. Obfuscated names
-// say nothing about identity, so those copies are not matched.
-func mergeReposts(files []*File) {
-	first := map[string]*File{}
-	for _, f := range files {
-		if f.Name == "" || f.Obfuscated {
+// RepostRepresentatives maps each file position to the first listing with
+// the same readable name and exact listed slot layout. These groups provide
+// playback fallbacks; the layout alone is not proof of content identity.
+func RepostRepresentatives(files []*File) []int {
+	type key struct {
+		name string
+		hash uint64
+	}
+	type partLayout struct {
+		number int
+		bytes  int64
+	}
+	seed := maphash.MakeSeed()
+	groups := make(map[key][]int)
+	reps := make([]int, len(files))
+	for i, f := range files {
+		reps[i] = i
+		if f.Name == "" || f.Obfuscated || len(f.Segments) == 0 ||
+			slices.ContainsFunc(f.Segments, func(s Segment) bool { return s.Bytes <= 0 }) {
 			continue
 		}
-		key := strings.ToLower(f.Name)
-		orig, ok := first[key]
-		if !ok {
-			first[key] = f
+		var hash maphash.Hash
+		hash.SetSeed(seed)
+		maphash.WriteComparable(&hash, f.SegmentCount())
+		for _, s := range f.Segments {
+			maphash.WriteComparable(&hash, partLayout{s.Number, s.Bytes})
+		}
+		k := key{strings.ToLower(f.Name), hash.Sum64()}
+		for _, rep := range groups[k] {
+			if sameLayout(files[rep], f) {
+				reps[i] = rep
+				break
+			}
+		}
+		if reps[i] == i {
+			groups[k] = append(groups[k], i)
+		}
+	}
+	return reps
+}
+
+// MergeReposts adds each later listing's IDs to the representative's slots.
+// All files stay listed at their original indexes. Copy slot data before
+// changing it because vault records can share the parsed segment slices.
+func MergeReposts(files []*File, reps []int) {
+	copied := make(map[int]bool)
+	for i, rep := range reps {
+		if i == rep {
 			continue
 		}
-		if !sameLayout(orig, f) {
-			continue
+		orig, f := files[rep], files[i]
+		if !copied[rep] {
+			orig.Segments = slices.Clone(orig.Segments)
+			for j := range orig.Segments {
+				orig.Segments[j].Alternates = slices.Clone(orig.Segments[j].Alternates)
+			}
+			copied[rep] = true
 		}
-		for i := range orig.Segments {
-			orig.Segments[i].addAlternate(f.Segments[i].MessageID)
-			for _, id := range f.Segments[i].Alternates {
-				orig.Segments[i].addAlternate(id)
+		for j := range orig.Segments {
+			orig.Segments[j].addAlternate(f.Segments[j].MessageID)
+			for _, id := range f.Segments[j].Alternates {
+				orig.Segments[j].addAlternate(id)
 			}
 		}
 	}

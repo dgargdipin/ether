@@ -206,7 +206,7 @@ func TestReadAMDSysfs(t *testing.T) {
 }
 
 func TestPhysicalInterfaces(t *testing.T) {
-	for _, n := range []string{"eth0", "en0", "enp3s0", "wlan0", "Ethernet", "Wi-Fi"} {
+	for _, n := range []string{"eth0", "en0", "enp3s0", "wlan0", "Ethernet", "Wi-Fi", "Local Area Connection"} {
 		if !physical(n) {
 			t.Errorf("%s should count", n)
 		}

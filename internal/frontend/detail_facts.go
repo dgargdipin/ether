@@ -34,3 +34,35 @@ type DetailFactsSource interface {
 	DetailFacts(context.Context, *core.Viewer, core.Title) DetailFacts
 	PageRatings(context.Context, *core.Viewer, []core.Title) map[core.RatingKey]DetailFacts
 }
+
+// TitleDetail is read-only, title-scoped enrichment supplied by an installed
+// plugin. It is requested only while rendering an item detail page; callers
+// supply categories and descriptions as structured client data without
+// changing the media server's stored metadata.
+type TitleDetail struct {
+	Key        string                `json:"key"`
+	Title      string                `json:"title"`
+	Summary    string                `json:"summary,omitempty"`
+	Source     string                `json:"source,omitempty"`
+	UpdatedAt  string                `json:"updatedAt,omitempty"`
+	Categories []TitleDetailCategory `json:"categories,omitempty"`
+}
+
+type TitleDetailCategory struct {
+	Key      string            `json:"key"`
+	Name     string            `json:"name"`
+	Severity string            `json:"severity,omitempty"`
+	Items    []TitleDetailItem `json:"items,omitempty"`
+}
+
+type TitleDetailItem struct {
+	Text    string `json:"text"`
+	Spoiler bool   `json:"spoiler,omitempty"`
+}
+
+// TitleDetailSource is optional and is consulted only for single-title detail
+// responses. Implementations must answer immediately from stored cache state
+// without waiting on plugin execution.
+type TitleDetailSource interface {
+	TitleDetails(context.Context, *core.Viewer, core.Title) []TitleDetail
+}

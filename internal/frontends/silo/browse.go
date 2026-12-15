@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/libpath"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 )
 
 func notFound(w http.ResponseWriter) {
@@ -54,6 +58,16 @@ func titleDTO(t frontend.Title, state frontend.WatchStatus) map[string]any {
 	}
 	if t.Type == "episode" {
 		out["episode_number"] = t.Episode
+	}
+	return out
+}
+
+func (i *instance) titleDTO(r *http.Request, t frontend.Title, state frontend.WatchStatus) map[string]any {
+	out := titleDTO(t, state)
+	summary, future := i.host.ReleaseSummary(r.Context(), t, time.Now(), r.Header.Get("Accept-Language"))
+	out["overview"] = summary
+	if !future.IsZero() {
+		out["release_date"] = future.Format("2006-01-02")
 	}
 	return out
 }
@@ -298,7 +312,12 @@ func (i *instance) views(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !published {
-		if _, name := i.nowAvailableTitles(r, v); name != "" {
+		name, err := i.nowAvailableName(r, v)
+		if err != nil {
+			sectionReadError(w, err)
+			return
+		}
+		if name != "" {
 			items = append([]any{map[string]any{"id": nowAvailableLibraryID, "name": name, "type": "mixed", "sort_order": 0}}, items...)
 		}
 	}
@@ -379,10 +398,9 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		i.catchUpSections(w, r, v, credential, layout, rowID, limit)
 		return
 	}
-	var configGen, layoutGen uint64
+	var freshness frontend.PageFreshness
 	if i.host.PageFreshness != nil {
-		freshness := i.host.PageFreshness()
-		configGen, layoutGen = freshness.Config, freshness.Layout
+		freshness = i.host.PageFreshness()
 	}
 	var policyGen int64
 	if source, ok := i.host.Experience.(interface {
@@ -400,7 +418,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		sectionReadError(w, err)
 		return
 	}
-	cacheKey := siloSectionKey(v, configGen, layoutGen, policyGen, device(r), i.pathPrefix(r), r.URL.RequestURI())
+	cacheKey := siloSectionKey(v, freshness, policyGen, device(r), i.pathPrefix(r), r.URL.RequestURI())
 	if !layout && rowID == "" {
 		if cached, ok := i.cachedSections(cacheKey); ok {
 			reply(w, 200, map[string]any{"sections": cached.sections})
@@ -413,19 +431,23 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 	if !layout && rowID == "" {
 		fetchLimit = limit
 	}
-	rows, partial, err := i.sectionRows(r, v, placement, native, fetchLimit)
+	projected, partial, err := i.readProjectedSections(r, v, placement, native, fetchLimit, rowID)
 	if err != nil {
 		i.logSectionError("rows", placement, native, "", err)
 		sectionReadError(w, err)
 		return
 	}
-	projected := projectSections(rows, native != "")
-	if rowID != "" {
-		projected = selectSection(projected, rowID)
-		if len(projected) == 0 {
+	projected, views, viewsFailed := i.filterProjectedSections(r.Context(), v, projected)
+	if viewsFailed {
+		partial = true
+	}
+	if rowID != "" && len(projected) == 0 {
+		if partial {
+			http.Error(w, "Unavailable", 503)
+		} else {
 			notFound(w)
-			return
 		}
+		return
 	}
 	var entries []any
 	if layout {
@@ -467,10 +489,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 	for _, projectedSection := range projected {
 		row := projectedSection.row
 		if projectedSection.collection {
-			views, e := i.host.Experience.Views(r.Context(), v)
-			if e != nil {
-				partial = true
-			} else if section := i.collectionSection(r, v, credential, row, views); section != nil {
+			if section := i.collectionSection(r, v, credential, row, views); section != nil {
 				for key, value := range projectedSection.metadata {
 					if key != "item_limit" {
 						section[key] = value
@@ -490,7 +509,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		} else {
-			items, e = i.sectionCards(r, v, credential, row)
+			items, e = i.sectionCards(r, v, credential, row, view == "")
 		}
 		if e != nil {
 			if r.Context().Err() != nil {
@@ -555,12 +574,77 @@ type siloSectionPage struct {
 	impressions []frontend.NeutralImpression
 }
 
-func siloSectionKey(v *frontend.Viewer, configGen, layoutGen uint64, policyGen int64, dev frontend.Device, prefix, uri string) string {
+func validLiveChannelEntry(entry frontend.RowEntry) bool {
+	if entry.Kind != frontend.RowEntryLiveChannel || entry.LiveChannel == nil {
+		return false
+	}
+	_, err := ids.StringGUID(ids.Channel, entry.LiveChannel.ID)
+	return err == nil
+}
+
+func liveChannelEntries(row frontend.Row) []frontend.RowEntry {
+	entries := make([]frontend.RowEntry, 0, len(row.Entries))
+	for _, entry := range row.Entries {
+		if validLiveChannelEntry(entry) {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+func countLiveChannelCards(row frontend.Row) int {
+	n := 0
+	for _, entry := range row.Entries {
+		if validLiveChannelEntry(entry) {
+			n++
+		}
+	}
+	return n
+}
+
+func (i *instance) filterProjectedSections(ctx context.Context, v *frontend.Viewer, sections []projectedSection) ([]projectedSection, []frontend.View, bool) {
+	var views []frontend.View
+	var viewsLoaded, viewsFailed bool
+	out := make([]projectedSection, 0, len(sections))
+	for _, section := range sections {
+		if section.collection {
+			if !viewsLoaded {
+				viewsLoaded = true
+				var err error
+				views, err = i.host.Experience.Views(ctx, v)
+				if err != nil {
+					viewsFailed = true
+				}
+			}
+			if viewsFailed {
+				continue
+			}
+			n := i.countCollectionCards(ctx, section.row, views)
+			if n == 0 {
+				continue
+			}
+			section.count = n
+			section.metadata["item_limit"] = n
+		} else if section.row.Purpose == frontend.RowLive {
+			n := countLiveChannelCards(section.row)
+			if n == 0 {
+				continue
+			}
+			section.count = n
+			section.metadata["item_limit"] = n
+		}
+		out = append(out, section)
+	}
+	return out, views, viewsFailed
+}
+
+func siloSectionKey(v *frontend.Viewer, fresh frontend.PageFreshness, policyGen int64, dev frontend.Device, prefix, uri string) string {
 	id := int64(0)
 	if v != nil {
 		id = v.ID
 	}
-	return strconv.FormatInt(id, 10) + "\n" + strconv.FormatUint(configGen, 10) + "\n" + strconv.FormatUint(layoutGen, 10) + "\n" + strconv.FormatInt(policyGen, 10) + "\n" + dev.ID + "\n" + prefix + "\n" + uri
+	return fmt.Sprintf("%d\n%v\n%d\n%s\n%s\n%s\n%s\n%s",
+		id, fresh, policyGen, dev.ID, dev.Language, dev.Platform, prefix, uri)
 }
 
 func (i *instance) cachedSections(key string) (siloSectionPage, bool) {
@@ -803,7 +887,7 @@ func (i *instance) liveChannelDetail(w http.ResponseWriter, r *http.Request, v *
 			}
 		}
 	}
-	i.finishDetailResponse(w, r, v, frontend.ItemDetail{}, map[string][]frontend.Marker{}, out)
+	i.finishDetailResponse(w, r, v, frontend.ItemDetail{}, nil, out)
 }
 
 func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
@@ -832,12 +916,16 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	}
 	watch := strings.HasPrefix(r.URL.Path, "/api/v2/watch/")
 	versionsOnly := strings.HasSuffix(r.URL.Path, "/versions")
-	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key, OmitArtwork: versionsOnly})
+	req := frontend.ItemRequest{Viewer: v, Device: device(r), Key: key, OmitArtwork: versionsOnly}
+	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), req)
 	if err != nil {
+		if detailOpensSource(r.URL.Path) && writePlaybackSourceProblem(w, i.host.UnreleasedPlaybackError(r.Context(), req, time.Now(), err), r.Header.Get("Accept-Language")) {
+			return
+		}
 		notFound(w)
 		return
 	}
-	out := titleDTO(d.Title, d.UserData)
+	out := i.titleDTO(r, d.Title, d.UserData)
 	if d.Title.OriginalTitle != "" {
 		out["original_title"] = d.Title.OriginalTitle
 	}
@@ -890,7 +978,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	}
 	i.applyDetailFacts(r, v, d.Title, out)
 	var playedSource *frontend.PlaybackSourceHistory
-	fileMarkers := map[string][]frontend.Marker{}
+	fileTimelines := map[string]fileTimeline{}
 	if d.Title.Type == "movie" || d.Title.Type == "episode" {
 		played := d.UserData.ViewCount > 0
 		watched, unplayed, inProgress := 0, 1, 0
@@ -926,6 +1014,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	out["versions"] = []any{}
 	if (d.Title.Type == "movie" || d.Title.Type == "episode") && i.host.Sessions != nil && i.host.Capabilities != nil {
 		dev := device(r)
+		frontend.RefillDetailSearch(i.host.Editions, v.ID, dev.ID, d.Title)
 		capability, e := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "silo", ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, Version: dev.Version, DeviceName: dev.DeviceName}, UserAgent: r.UserAgent()})
 		if warmer, ok := i.host.Sessions.(frontend.DetailWarmer); ok && e == nil {
 			// The broker warms with this device's last declared play caps,
@@ -934,21 +1023,49 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		}
 		if e == nil {
 			finishOffers := frontend.MeasureWait(r.Context(), "silo.detail.source_offers")
-			versions, offers, e := i.sourceVersions(r, frontend.VersionScope{Viewer: v, Device: dev, Protocol: "silo", Caps: capability.Client}, d)
+			scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: "silo", Caps: capability.Client}
+			listed, e := i.listedSourceVersions(r, scope, d)
+			var versions []frontend.Version
+			var offers []frontend.SourceOffer
+			if e == nil {
+				versions, offers, e = i.sourceVersions(r, scope, d, listed)
+			}
 			finishOffers()
 			if e != nil {
-				if writePlaybackSourceProblem(w, e, r.Header.Get("Accept-Language")) {
+				if detailOpensSource(r.URL.Path) {
+					if !writePlaybackSourceProblem(w, e, r.Header.Get("Accept-Language")) {
+						http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+					}
 					return
 				}
-				http.Error(w, "Unavailable", 503)
+				// Catalog metadata is already authorized. Only playback
+				// needs an offer, which the client can request separately.
+				if i.host.Log != nil {
+					i.host.Log.DebugContext(r.Context(), "silo catalog item offers unavailable", "item", key, "err", e)
+				}
+				i.finishDetailResponse(w, r, v, d, fileTimelines, out)
 				return
 			}
 			items := make([]any, 0, len(versions))
 			groups := make([]any, 0, len(versions))
 			langs, ordered := i.audioPreference(r.Context(), v, d.Title.Language)
+			listedProbedFiles := countProbedFiles(listed)
+			probedFiles := listedProbedFiles
+			if len(listed) == 0 {
+				probedFiles = countProbedFiles(versions)
+			}
+			usedFiles := make(map[string]bool, len(versions))
+			usedLabels := make(map[string]bool, len(versions))
 			for n, version := range versions {
 				id := offers[n].ID
-				fileMarkers[id] = version.Markers
+				if watch {
+					singleFile := probedFiles == 1
+					if offers[n].Target.DetailSource != "" {
+						// A probed fallback is a distinct file from any listed copies.
+						singleFile = listedProbedFiles == 0
+					}
+					fileTimelines[id] = newFileTimeline(version, d.Markers, singleFile)
+				}
 				resolution, video, audio := "", "", ""
 				hdr := false
 				audioTracks := []any{}
@@ -957,8 +1074,8 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				audioOrdinal, chosenAudio := 0, -1
 				chosenLanguage := ""
 				choseDefault := false
-				// An unresolved estimate is not a probed source. Required Silo
-				// numbers stay zero and strings stay empty until playback resolves it.
+				// Track details require a probe. Release facts can still
+				// describe the version before playback.
 				estimated := version.Media.Estimated
 				streams := version.Media.Streams
 				if estimated {
@@ -1144,12 +1261,21 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 						adTracks++
 					}
 				}
-				container, duration, size, bitrate := version.Media.Container, int64(version.Media.Duration.Seconds()), version.Media.Size, version.Media.BitrateKbps
+				container, duration, size, bitrate := version.Media.Container, int64(version.Media.Duration/time.Second), version.Media.Size, version.Media.BitrateKbps
 				if estimated {
 					container, duration, size, bitrate = "", 0, 0, 0
 					// Estimated is a property of the row, not of its facts: a
 					// cold slot with no filename evidence is still estimated.
+					if version.Display.Height > 0 {
+						resolution = strconv.Itoa(version.Display.Height) + "p"
+					}
+					audio, hdr = version.Display.AudioCodec, version.Display.HDR
 				}
+				if version.Display.Size > 0 {
+					size = version.Display.Size
+				}
+				// Silo’s Apple DTO decodes file_size as a required Int64.
+				// Zero remains the compatibility value for an unknown size.
 				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": d.Title.DateAdded(time.Now()).UTC().Format("2006-01-02T15:04:05.000Z")}
 				if !estimated {
 					// Subtitle/audio-description availability from the probed
@@ -1167,22 +1293,26 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 					// estimated rows as unknown).
 					facts := version.DisplayFacts
 					if facts.Height > 0 {
-						item["resolution"] = strconv.Itoa(facts.Height) + "p"
+						resolution = strconv.Itoa(facts.Height) + "p"
+						item["resolution"] = resolution
 					}
 					if facts.VideoCodec != "" {
 						item["codec_video"] = facts.VideoCodec
 					}
 					if facts.AudioCodec != "" {
-						item["codec_audio"] = facts.AudioCodec
+						audio = facts.AudioCodec
+						item["codec_audio"] = audio
 					}
 					if facts.HDR10 || facts.DolbyVision {
+						hdr = true
 						item["hdr"] = true
 					}
 					if facts.Container != "" {
 						item["container"] = facts.Container
 					}
 					if facts.Size > 0 {
-						item["file_size"] = facts.Size
+						size = facts.Size
+						item["file_size"] = size
 					}
 				}
 				if estimated {
@@ -1256,8 +1386,18 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
-				if version.FileName != "" {
-					item["file_name"] = version.FileName
+				if version.FileName != "" || version.Display.ReleaseName != "" ||
+					len(versions) > 1 && (version.Display.FileLabel != "" || !estimated) ||
+					estimated && resolution == "" && audio == "" && !hdr && version.Display.Label != "" {
+					ext := libpath.MediaExtension(version.Media.Container, version.Media.AudioOnly())
+					file := libpath.MediaFile(&d.Title, "", quality.VersionFileLabel(version), ext)
+					item["file_name"] = path.Base(libpath.DistinctMediaFile(file, usedFiles))
+				}
+				if version.Display.Label != "" {
+					item["quality_label"] = quality.DistinctVersionLabel(version.Display.Label, usedLabels)
+				}
+				if version.Display.ReleaseName != "" {
+					item["release_name"] = version.Display.ReleaseName
 				}
 				if playedSource != nil && playedSource.ReleaseDigest != "" {
 					// The digest names the concrete release that played. Match it
@@ -1308,7 +1448,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	i.finishDetailResponse(w, r, v, d, fileMarkers, out)
+	i.finishDetailResponse(w, r, v, d, fileTimelines, out)
 }
 
 func (i *instance) detailCredits(r *http.Request, v *frontend.Viewer, credential string, d frontend.ItemDetail, out map[string]any) {
@@ -1364,7 +1504,7 @@ func (i *instance) detailCredits(r *http.Request, v *frontend.Viewer, credential
 	out["crew"] = crew
 }
 
-func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, d frontend.ItemDetail, fileMarkers map[string][]frontend.Marker, out map[string]any) {
+func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, d frontend.ItemDetail, fileTimelines map[string]fileTimeline, out map[string]any) {
 	if strings.HasPrefix(r.URL.Path, "/api/v2/watch/") {
 		watch := map[string]any{"content_id": r.PathValue("id"), "type": out["type"], "title": out["title"], "versions": []any{}, "subtitles": []any{}}
 		for _, name := range []string{"overview", "year", "poster_url", "backdrop_url", "series_id", "series_title", "season_number", "episode_number"} {
@@ -1372,14 +1512,11 @@ func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, 
 				watch[name] = value
 			}
 		}
-		probedFiles := 0
-		for _, entry := range out["versions"].([]any) {
-			if sec, ok := entry.(map[string]any)["duration"].(int64); ok && sec > 0 {
-				probedFiles++
-			}
+		hideIntro := false
+		if len(fileTimelines) > 0 {
+			hideIntro = i.hideIntroMarker(r, v)
 		}
 		versions := []any{}
-		hideIntro := i.introSkipMode(r, v) == "never"
 		for _, entry := range out["versions"].([]any) {
 			source := entry.(map[string]any)
 			item := map[string]any{}
@@ -1393,19 +1530,8 @@ func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, 
 				item["bitrate"] = int64(kbps) * 1000
 			}
 			item["trickplay_available"] = false
-			// Each probed file carries the ranges for its own timeline.
-			// A single-file response can still use the detail marker set when
-			// that file has not been given its own ranges.
-			segments := []any{}
 			fileID, _ := source["file_id"].(string)
-			markers := fileMarkers[fileID]
-			if len(markers) == 0 && probedFiles == 1 {
-				markers = d.Markers
-			}
-			if sec, ok := source["duration"].(int64); ok && sec > 0 {
-				segments = fileMarkerSegments(markers, time.Duration(sec)*time.Second)
-			}
-			segments = withoutSkippedIntros(segments, hideIntro)
+			segments := fileTimelines[fileID].segments(hideIntro)
 			item["marker_segments"] = segments
 			attachWatchMarkers(item, segments)
 			versions = append(versions, item)
@@ -1469,22 +1595,6 @@ func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	reply(w, 200, out)
-}
-
-func fileMarkerSegments(markers []frontend.Marker, duration time.Duration) []any {
-	out := make([]any, 0, len(markers))
-	for _, marker := range markers {
-		switch marker.Type {
-		case "intro", "credits", "recap", "preview":
-		default:
-			continue
-		}
-		if marker.Start < 0 || marker.End <= marker.Start || marker.End > duration {
-			continue
-		}
-		out = append(out, map[string]any{"kind": marker.Type, "start_seconds": marker.Start.Seconds(), "end_seconds": marker.End.Seconds()})
-	}
-	return out
 }
 
 // addLastPlayedFacts only exposes facts measured on the opened source. Missing

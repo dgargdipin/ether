@@ -66,40 +66,15 @@ func saveGroupVisibility(ctx context.Context, tx *sql.Tx, gs []OwnerGroup) error
 // while ungrouped channels remain searchable.
 func (s *Service) searchVisibleGroupIDs(ctx context.Context, ids []string) (map[string]bool, error) {
 	visible := map[string]bool{}
+	if len(ids) == 0 {
+		return visible, nil
+	}
 	d := store.DialectOf(s.o.DB)
 	sourceExpr := `coalesce(` + store.JSONText(d, "c.data", "sourceId") + `,'')`
 	groupExpr := `coalesce(` + store.JSONText(d, "c.data", "group") + `,'')`
-	if idx, err := s.cachedOwnerGroupIndex(ctx); err == nil && idx != nil && idx.hasRules {
-		for start := 0; start < len(ids); start += 400 {
-			chunk := ids[start:min(start+400, len(ids))]
-			args := make([]any, len(chunk))
-			for i, id := range chunk {
-				args[i] = id
-			}
-			query := `SELECT c.id, ` + sourceExpr + `, ` + groupExpr + ` FROM livetv_channels c WHERE c.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + `)`
-			rows, err := s.o.DB.QueryContext(ctx, query, args...)
-			if err != nil {
-				return nil, err
-			}
-			for rows.Next() {
-				var id, srcID, grp string
-				if err = rows.Scan(&id, &srcID, &grp); err != nil {
-					break
-				}
-				if len(idx.memberships(srcID, grp, id)) > 0 || !idx.inHiddenGroup(srcID, grp, id) {
-					visible[id] = true
-				}
-			}
-			re := rows.Err()
-			rows.Close()
-			if err != nil {
-				return nil, err
-			}
-			if re != nil {
-				return nil, re
-			}
-		}
-		return visible, nil
+	idx, err := s.cachedOwnerGroupIndex(ctx)
+	if err != nil {
+		return nil, err
 	}
 	for start := 0; start < len(ids); start += 400 {
 		chunk := ids[start:min(start+400, len(ids))]
@@ -107,23 +82,19 @@ func (s *Service) searchVisibleGroupIDs(ctx context.Context, ids []string) (map[
 		for i, id := range chunk {
 			args[i] = id
 		}
-		query := `SELECT c.id FROM livetv_channels c WHERE c.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + `) AND (` +
-			`EXISTS(SELECT 1 FROM livetv_group_visibility WHERE kind='all')` +
-			` OR EXISTS(SELECT 1 FROM livetv_group_visibility WHERE kind='channel' AND a=c.id AND b='')` +
-			` OR EXISTS(SELECT 1 FROM livetv_group_visibility WHERE kind='group' AND a=` + sourceExpr + ` AND b=` + groupExpr + `)` +
-			` OR (NOT EXISTS(SELECT 1 FROM livetv_group_visibility WHERE kind='hidden_all')` +
-			` AND NOT EXISTS(SELECT 1 FROM livetv_group_visibility WHERE kind='hidden_channel' AND a=c.id AND b='')` +
-			` AND NOT EXISTS(SELECT 1 FROM livetv_group_visibility WHERE kind='hidden_group' AND a=` + sourceExpr + ` AND b=` + groupExpr + `)))`
+		query := `SELECT c.id, ` + sourceExpr + `, ` + groupExpr + ` FROM livetv_channels c WHERE c.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + `)`
 		rows, err := s.o.DB.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var id string
-			if err = rows.Scan(&id); err != nil {
+			var id, srcID, grp string
+			if err = rows.Scan(&id, &srcID, &grp); err != nil {
 				break
 			}
-			visible[id] = true
+			if len(idx.memberships(srcID, grp, id)) > 0 || !idx.inHiddenGroup(srcID, grp, id) {
+				visible[id] = true
+			}
 		}
 		re := rows.Err()
 		rows.Close()

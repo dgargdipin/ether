@@ -47,13 +47,15 @@ export function PublishedAddressesDrawer({
   const [saveError, setSaveError] = useState<unknown>();
   const [saving, setSaving] = useState(false);
 
+  // The app list can refresh with a new array containing the same addresses.
+  const savedAddresses = JSON.stringify(addresses);
   useEffect(() => {
     if (!open) return;
-    setDraft(addresses);
+    setDraft(JSON.parse(savedAddresses) as string[]);
     setInput("");
     setFieldError(undefined);
     setSaveError(undefined);
-  }, [open, addresses]);
+  }, [open, savedAddresses]);
 
   const slug = exampleSlug(appId);
   const subExample = `https://${slug}.example.com`;
@@ -152,9 +154,6 @@ export function PublishedAddressesDrawer({
           <div className="space-y-2 rounded-lg border border-border bg-bg-subtle/60 p-3.5">
             <div>
               <p className="text-xs font-medium text-fg">{t("Seen recently")}</p>
-              <p className="mt-0.5 text-xs text-fg-muted">
-                {t("Click an address to add it to your published list.")}
-              </p>
             </div>
             <div className="flex flex-wrap gap-2 pt-0.5">
               {suggestions.map((candidate) => (

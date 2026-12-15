@@ -411,7 +411,10 @@ func (p *pendingSearchIndexer) SearchWithOptions(ctx context.Context, req core.S
 				Protocol: core.ProtocolTorrent, InfoHash: strings.Repeat("a", 40),
 				Indexer: "Slow", IndexerID: "slow",
 			}},
-			Indexers: []core.IndexerSearchStatus{{IndexerID: "slow", Indexer: "Slow", Status: core.IndexerStatusAnswered, Results: 1}},
+			Indexers: []core.IndexerSearchStatus{
+				{IndexerID: "slow", Indexer: "Slow", Status: core.IndexerStatusAnswered, Results: 1},
+				{IndexerID: "budgeted", Indexer: "Budgeted", ConfiguredName: "Budgeted", Status: core.IndexerStatusError, Error: "budget_exhausted"},
+			},
 		}, nil
 	}
 	return core.IndexerSearchResult{
@@ -546,6 +549,7 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 		{ID: "slow-video-1", Level: "video", ParentID: "alb-1", Index: 6, Title: "Slow Video", Playable: true},
 		{ID: "reject-video-1", Level: "video", ParentID: "alb-1", Index: 7, Title: "Rejected Video", Playable: true},
 		{ID: "spec-1", Level: "track", ParentID: "alb-1", Index: 3, Title: "Speculative Miss Concert", Playable: true},
+		{ID: "partial-1", Level: "track", ParentID: "alb-1", Index: 8, Title: "Partial Search Concert", Playable: true},
 	}); err != nil {
 		t.Fatalf("KindUpsert: %v", err)
 	}
@@ -704,18 +708,39 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 	}
 	_ = media4.Closer.Close()
 
-	// Recognized plugin rejections show server-authored text. The
-	// arbitrary diagnostic, including unrecognized names and bare tokens, stays private.
+	// A completed but incomplete track search ends this play without
+	// recording a miss. A later play can still use a recovered source.
+	idx.pending.Store(false)
+	idx.timedOut.Store(true)
+	mode.Store(1)
+	partialItem, _, err := h.items.GetByExternal(ctx, pluginID, "recordings", "partial-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := waitKR.AwaitKindSource(playCtx, viewer, partialItem.Key, nil); !errors.Is(err, core.ErrSourceUnavailable) || errors.Is(err, core.ErrPreparing) {
+		t.Fatalf("settled partial track search = %v, want source unavailable", err)
+	}
+	if _, found, err := h.items.GetPartResolution(ctx, partialItem.Ref, nil); found || err != nil {
+		t.Fatalf("settled partial search cached a negative resolution: found=%v err=%v", found, err)
+	}
+	idx.timedOut.Store(false)
+	mode.Store(3)
+	if _, err := waitKR.AwaitKindSource(playCtx, viewer, partialItem.Key, nil); err != nil {
+		t.Fatalf("play after source recovery: %v", err)
+	}
+
+	// A rejection from a partial search remains retryable. The plugin's
+	// diagnostic stays private.
 	idx.pending.Store(false)
 	idx.found.Store(true)
 	mode.Store(5)
 	rejectedVideo, _, _ := h.items.GetByExternal(ctx, pluginID, "recordings", "reject-video-1")
 	_, err = kr.OpenKind(playCtx, viewer, rejectedVideo.Key, nil)
-	if !errors.Is(err, core.ErrKindCandidatesRejected) {
-		t.Fatalf("plugin rejection error = %v", err)
+	if !errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrBudgetExhausted) {
+		t.Fatalf("partial plugin rejection error = %v, want preparing", err)
 	}
-	if detail := frontend.PlaybackProblemDetail(err); detail != "No indexed release matched this scene's date." {
-		t.Fatalf("unsafe or missing plugin rejection detail: %q", detail)
+	if code, _, seconds := frontend.PlaybackPending(err); code != "preparing" || seconds <= 0 {
+		t.Fatalf("partial plugin rejection retry = %q, %d seconds", code, seconds)
 	}
 
 	// A playback version lookup surfaces the first miss. Another explicit

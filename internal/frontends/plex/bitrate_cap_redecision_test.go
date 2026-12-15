@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -220,6 +221,16 @@ func TestRedecisionWithBitrateCapSwitchesReleaseAndDirectStreams(t *testing.T) {
 					t.Fatalf("re-decision %d: %s", decResp.Code, decResp.Body.String())
 				}
 				startResp := w.f.get(t, "/video/:/transcode/universal/start.m3u8?"+reQ.Encode(), hdr...)
+				if mediaIndex == "1" {
+					if startResp.Code != http.StatusConflict || !strings.Contains(startResp.Body.String(), "Pick another version") {
+						t.Fatalf("unavailable version start = %d: %s", startResp.Code, startResp.Body.String())
+					}
+					playing, ok := w.mgr.SessionFor(ownerUser.ID, "04a814bdf7a4d41c-com-plexapp-android", fightClub.Key)
+					if !ok || playing.Resolution == nil || playing.Resolution.Release.ID != "fc68e004" {
+						t.Fatalf("failed pick changed active playback: %+v", playing)
+					}
+					return
+				}
 				if startResp.Code != http.StatusOK {
 					t.Fatalf("start.m3u8 %d: %s", startResp.Code, startResp.Body.String())
 				}
@@ -273,20 +284,6 @@ func TestRedecisionWithBitrateCapSwitchesReleaseAndDirectStreams(t *testing.T) {
 					t.Fatalf("decision response video stream decision = %q, want copy", videoDec)
 				}
 
-				// Question 2: when mediaIndex=1 timed out on 00326d40, stalePrefers must
-				// prevent re-checking 00326d40 on subsequent decisions in the session.
-				if mediaIndex == "1" {
-					if got := w.health.altChecks.Load(); got != 1 {
-						t.Fatalf("initial mediaIndex=1 health checks on 00326d40 = %d, want 1", got)
-					}
-					again := w.f.get(t, "/video/:/transcode/universal/decision?"+reQ.Encode(), hdr...)
-					if again.Code != 200 {
-						t.Fatalf("repeat decision %d", again.Code)
-					}
-					if got := w.health.altChecks.Load(); got != 1 {
-						t.Fatalf("repeat mediaIndex=1 re-checked unavailable preferred release: checks=%d, want 1", got)
-					}
-				}
 			})
 		})
 	}

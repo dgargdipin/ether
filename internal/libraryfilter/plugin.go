@@ -609,3 +609,83 @@ func ValidatePluginManifestPolicy(specs []core.LibraryExclusion, fallback string
 	}
 	return nil
 }
+
+// PluginScoreFloor returns a necessary catalogue score for a simple allow
+// policy. Callers still apply the original predicate, including its scope
+// and viewer-specific conditions.
+func (f *Filter) PluginScoreFloor() float64 {
+	if f == nil || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 {
+		return 0
+	}
+	r := f.rules[0]
+	if r.action != "show" || (r.match == "any" && len(r.rules) > 1) {
+		return 0
+	}
+	var floor float64
+	for _, c := range r.rules {
+		if c.field == "rating" && len(c.nums) > 0 && (c.op == "gte" || c.op == "is" || c.op == "between") {
+			floor = max(floor, c.nums[0])
+		}
+	}
+	return floor
+}
+
+// PluginOnlyScoreFloor identifies policies whose complete admission
+// predicate is a lower bound on the catalogue score.
+func (f *Filter) PluginOnlyScoreFloor() (float64, bool) {
+	if f.Passive() {
+		return 0, true
+	}
+	if f.pluginCatalogueSQL != "" || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 {
+		return 0, false
+	}
+	r := f.rules[0]
+	if r.action != "show" || r.typ != "mixed" || len(r.rules) != 1 {
+		return 0, false
+	}
+	c := r.rules[0]
+	if c.field != "rating" || c.op != "gte" || len(c.nums) != 1 || c.nums[0] <= 0 {
+		return 0, false
+	}
+	return c.nums[0], true
+}
+
+// PluginRequiredTextFacets returns necessary indexed equalities from a
+// conjunctive allow rule. The caller still evaluates the complete policy.
+func (f *Filter) PluginRequiredTextFacets() []core.KindBrowseFacetAlt {
+	if f == nil || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 {
+		return nil
+	}
+	r := f.rules[0]
+	if r.action != "show" || (r.match == "any" && len(r.rules) > 1) {
+		return nil
+	}
+	var facets []core.KindBrowseFacetAlt
+	var visit func(condition)
+	visit = func(c condition) {
+		if c.field == "group" && c.op == "is" {
+			for _, child := range c.children {
+				visit(child)
+			}
+			return
+		}
+		const prefix = "EXISTS (SELECT 1 FROM plugin_item_fields f WHERE f.item_ref = i.item_ref AND f.field = ? AND f.v_text IN ("
+		if c.op != "is" || !strings.HasPrefix(c.field, "browse:") || !strings.HasPrefix(c.predicateSQL, prefix) || len(c.predicateArgs) < 2 {
+			return
+		}
+		field := strings.TrimPrefix(c.field, "browse:")
+		alt := core.KindBrowseFacetAlt{Field: field}
+		for _, raw := range c.predicateArgs[1:] {
+			value, ok := raw.(string)
+			if !ok {
+				return
+			}
+			alt.Values = append(alt.Values, value)
+		}
+		facets = append(facets, alt)
+	}
+	for _, c := range r.rules {
+		visit(c)
+	}
+	return facets
+}

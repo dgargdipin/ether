@@ -9,10 +9,12 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"log/slog"
 	"net"
@@ -30,9 +32,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/flight"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/hostbackoff"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
 var (
@@ -92,15 +97,22 @@ func Size(w int) string {
 
 // ImagesOptions configure an image store.
 type ImagesOptions struct {
+	Database                 *sql.DB
+	PackDir, LegacyDir, Node string
+	DiskUsage                segcache.DiskUsageFunc
+	LockedBudget             *int64
+
 	// Posters returns the current owner settings; nil preserves TMDB.
-	Posters func() config.Posters
+	Posters        func() config.Posters
+	PosterVariants func(context.Context, *core.Title, string) (*core.ArtworkImages, error)
 
 	// Dir is the disk cache directory ("" = memory only).
 	Dir string
 	// MemoryBytes bounds the in-memory LRU (default 64 MiB).
 	MemoryBytes int64
 	// DiskBytes bounds the disk cache (default 512 MiB). Trimming runs in the
-	// background, so the cache may briefly exceed it.
+	// background. Writes reserve space for their temporary files and stop
+	// admitting files when the eviction headroom is full.
 	DiskBytes int64
 	// HTTPClient fetches images (default: 20 s timeout).
 	HTTPClient *http.Client
@@ -121,20 +133,22 @@ type ImagesOptions struct {
 	// for a failed unlink.
 	removeHook func(path string) error
 	chunkHook  func()
+	syncPack   func(*os.File) error
 }
 
 // Images is a caching TMDB and third-party image store. Concurrent requests
 // for the same image share one fetch. Safe for concurrent use.
 type Images struct {
+	vault         *packStore
 	o             ImagesOptions
 	log           *slog.Logger
 	guardedClient *http.Client
+	urlRaster     *SVGRasterizer
 
 	mu           sync.Mutex
 	items        *lru.Cache[string, *memImage]
 	negCache     *lru.Cache[string, *negEntry]
-	hostBackoff  *lru.Cache[string, *hostEntry]
-	hostSeq      uint64 // bumped on every recorded host pause
+	hostBackoff  *hostbackoff.Tracker
 	hostHealth   originHealth
 	revalidating map[string]bool
 	revalCond    *sync.Cond
@@ -151,10 +165,11 @@ type Images struct {
 	// diskMu guards the in-memory index of the disk cache (diskIdx, diskLRU,
 	// diskUsed) and every file replace or removal under o.Dir, so eviction
 	// and accounting never disagree with a concurrent write.
-	diskMu   sync.Mutex
-	diskIdx  map[string]*diskEntry
-	diskLRU  *list.List // *diskEntry, most recently used first
-	diskUsed int64
+	diskMu       sync.Mutex
+	diskIdx      map[string]*diskEntry
+	diskLRU      *list.List // *diskEntry, most recently used first
+	diskUsed     int64
+	diskReserved int64
 
 	// bg tracks admitted immutable fetches and the disk trimmer so Close can
 	// wait for them. trimRunning/trimAgain are guarded by mu.
@@ -185,6 +200,7 @@ type memImage struct {
 	expires      time.Time
 	hasMeta      bool
 	provider     *providerImage
+	dig          *kitimages.Digest // created on first use, under mu
 }
 
 type negEntry struct {
@@ -192,12 +208,6 @@ type negEntry struct {
 	until     time.Time
 	failures  int
 	revalOnly bool
-}
-
-type hostEntry struct {
-	until    time.Time
-	failures int
-	seq      uint64 // hostSeq when recorded; a later success must not clear it
 }
 
 type diskImageMeta struct {
@@ -240,11 +250,12 @@ func NewImages(o ImagesOptions) *Images {
 		o:              o,
 		log:            o.Logger,
 		guardedClient:  guard.Client(o.HTTPClient),
+		urlRaster:      NewSVGRasterizer(),
 		items: lru.New(lru.Options[string, *memImage]{MaxCost: o.MemoryBytes, Cost: func(_ string, img *memImage) int64 {
 			return int64(len(img.data))
 		}}),
 		negCache:     lru.New(lru.Options[string, *negEntry]{MaxEntries: maxNegEntries}),
-		hostBackoff:  lru.New(lru.Options[string, *hostEntry]{MaxEntries: maxHostEntries}),
+		hostBackoff:  hostbackoff.New(maxHostEntries, negInitialTTL, negMaxTTL, 6),
 		revalidating: make(map[string]bool),
 		diskIdx:      make(map[string]*diskEntry),
 		diskLRU:      list.New(),
@@ -252,7 +263,21 @@ func NewImages(o ImagesOptions) *Images {
 		bgCancel:     bgCancel,
 	}
 	im.revalCond = sync.NewCond(&im.mu)
-	if o.Dir != "" {
+	if o.Database != nil && o.PackDir != "" {
+		v := &packStore{db: o.Database, dir: o.PackDir, node: o.Node, log: o.Logger, diskUsage: o.DiskUsage,
+			files: make(map[string]*os.File), wake: make(chan struct{}, 1), touches: make(chan string, 2048), initialized: make(chan struct{}), syncPack: o.syncPack,
+			queue: packQueue{wake: make(chan struct{}, 1), pending: make(map[string]*packWrite)}}
+		if o.LockedBudget != nil {
+			v.locked = true
+			v.fixed.Store(*o.LockedBudget)
+		}
+		im.vault = v
+		im.bg.Add(1)
+		go func() {
+			defer im.bg.Done()
+			v.run(bgCtx, o.LegacyDir)
+		}()
+	} else if o.Dir != "" {
 		// Learn what an earlier run left behind, and bring it within budget.
 		im.bg.Add(1)
 		go im.reconcileDisk()
@@ -279,8 +304,8 @@ func (im *Images) Wait() {
 	im.mu.Unlock()
 }
 
-// Close cancels background revalidations, admitted fetches and the disk
-// trimmer, and waits for them to exit.
+// Close cancels background reads and maintenance, flushes queued pack
+// writes, and waits for all admitted background work to exit.
 func (im *Images) Close() {
 	if im == nil {
 		return
@@ -288,6 +313,9 @@ func (im *Images) Close() {
 	im.mu.Lock()
 	im.closed = true
 	im.mu.Unlock()
+	if im.vault != nil {
+		im.vault.queue.stop()
+	}
 	im.bgCancel()
 	im.Wait()
 	im.bg.Wait()
@@ -303,13 +331,13 @@ func (im *Images) Get(ctx context.Context, path string, w int) ([]byte, string, 
 		return nil, "", ErrInvalidPath
 	}
 	size := Size(w)
-	return im.getImmutableURL(ctx, size+path, im.o.HTTPClient, im.o.ImageURL(path, size))
+	return im.master(ctx, path, size)
 }
 
-// InvalidateTMDB removes cached renditions without fetching replacement bytes.
+// InvalidateTMDB removes cached sources and renditions without fetching replacements.
 func (im *Images) InvalidateTMDB(paths []string) {
 	seen := make(map[string]bool)
-	sizes := []string{"original", "h632"}
+	sizes := []string{tmdbMasterPrefix, "original", "h632"}
 	for _, width := range tmdbWidths {
 		sizes = append(sizes, Size(width))
 	}
@@ -324,14 +352,16 @@ func (im *Images) InvalidateTMDB(paths []string) {
 			im.items.Remove(key)
 			im.negCache.Remove(key)
 			im.mu.Unlock()
-			if im.o.Dir != "" {
+			if im.vault != nil {
+				im.removeVaultEntry(key)
+			} else if im.o.Dir != "" {
 				im.removeDisk(im.diskPath(key))
 			}
 		}
 	}
 }
 
-// GetCachedURL serves an already-authorized remote image URL through the disk
+// GetCachedURL serves a remote image URL through the disk
 // store. Immutable TMDB image URLs share the same key as Get and are never
 // revalidated; other HTTP(S) URLs follow third-party freshness and background
 // conditional revalidation.
@@ -340,9 +370,13 @@ func (im *Images) GetCachedURL(ctx context.Context, rawURL string) ([]byte, stri
 		return nil, "", ErrInvalidPath
 	}
 	if key, ok := im.tmdbKeyFromURL(rawURL); ok {
+		if im.vault != nil {
+			size, path, _ := strings.Cut(key, "/")
+			return im.master(ctx, "/"+path, size)
+		}
 		return im.getImmutableURL(ctx, key, im.o.HTTPClient, rawURL)
 	}
-	return im.GetURL(ctx, rawURL)
+	return im.GetUntrustedURL(ctx, rawURL)
 }
 
 // GetURL fetches an owner-supplied image URL (custom collection art). Only
@@ -351,19 +385,75 @@ func (im *Images) GetURL(ctx context.Context, rawURL string) ([]byte, string, er
 	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
 		return nil, "", ErrInvalidPath
 	}
+	if im.vault != nil && im.IsImmutableURL(rawURL) {
+		return im.GetCachedURL(ctx, rawURL)
+	}
 	sum := sha1.Sum([]byte(rawURL))
 	return im.getRevalidatingURL(ctx, "url/"+hex.EncodeToString(sum[:]), im.o.HTTPClient, rawURL)
 }
 
 // GetUntrustedURL fetches a URL supplied by a remote feed, preventing it from
-// reaching private addresses or rebinding across redirects. Owner-configured
-// collection URLs continue to use GetURL and retain their existing behavior.
+// reaching private addresses or rebinding across redirects. SVGs are returned
+// as PNG after validation and rendering, including on cache hits.
 func (im *Images) GetUntrustedURL(ctx context.Context, rawURL string) ([]byte, string, error) {
+	data, ct, err := im.getUntrustedURL(ctx, rawURL)
+	return im.rasterizeURLImage(ctx, data, ct, err)
+}
+
+func (im *Images) rasterizeURLImage(ctx context.Context, data []byte, ct string, err error) ([]byte, string, error) {
+	if err != nil || !strings.HasPrefix(ct, "image/svg+xml") {
+		return data, ct, err
+	}
+	return im.urlRaster.Rasterize(ctx, "", data, RasterOptions{Format: "png"})
+}
+
+// GetPluginArtworkURL checks the original URL even on a cache hit. The
+// guarded transport checks every redirect before making a request to it.
+func (im *Images) GetPluginArtworkURL(ctx context.Context, rawURL, scope string, authorize func(context.Context, *url.URL) (context.Context, error)) ([]byte, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || scope == "" || authorize == nil {
+		return nil, "", ErrInvalidPath
+	}
+	if _, err := authorize(ctx, u); err != nil {
+		return nil, "", err
+	}
+	client := *im.guardedClient
+	client.Transport = pluginArtworkTransport{base: client.Transport, authorize: authorize}
+	sum := sha1.Sum([]byte(scope + "\x00" + rawURL))
+	data, ct, err := im.getRevalidatingURL(ctx, "plugin-artwork/"+hex.EncodeToString(sum[:]), &client, rawURL)
+	return im.rasterizeURLImage(ctx, data, ct, err)
+}
+
+var errPluginArtworkDenied = errors.New("artwork: plugin artwork denied")
+
+type pluginArtworkTransport struct {
+	base      http.RoundTripper
+	authorize func(context.Context, *url.URL) (context.Context, error)
+}
+
+func (t pluginArtworkTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	ctx, err := t.authorize(r.Context(), r.URL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errPluginArtworkDenied, err)
+	}
+	r = r.Clone(ctx)
+	r.Header.Del("Referer")
+	return t.base.RoundTrip(r)
+}
+
+func (im *Images) getUntrustedURL(ctx context.Context, rawURL string) ([]byte, string, error) {
 	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
 		return nil, "", ErrInvalidPath
 	}
+	if im.vault != nil && im.IsImmutableURL(rawURL) {
+		return im.GetCachedURL(ctx, rawURL)
+	}
 	sum := sha1.Sum([]byte(rawURL))
-	return im.getRevalidatingURL(ctx, "untrusted-url/"+hex.EncodeToString(sum[:]), im.guardedClient, rawURL)
+	namespace := "untrusted-url/"
+	if _, trusted := safefetch.CopyTrustedOriginFor(context.Background(), ctx, rawURL); trusted {
+		namespace = "trusted-origin-url/"
+	}
+	return im.getRevalidatingURL(ctx, namespace+hex.EncodeToString(sum[:]), im.guardedClient, rawURL)
 }
 
 func (im *Images) tmdbKeyFromURL(rawURL string) (string, bool) {
@@ -409,12 +499,20 @@ func validTMDBSizeSegment(size string) bool {
 // GetLoaded caches caller-loaded image bytes (such as Plex viewer avatars) in
 // memory and on disk with single-flight coalescing. Load errors are not cached.
 func (im *Images) GetLoaded(ctx context.Context, key string, load func(context.Context) ([]byte, string, error)) ([]byte, string, error) {
+	defer im.recordVaultUse(ctx, key)
 	im.mu.Lock()
 	if img, ok := im.items.Get(key); ok {
 		im.mu.Unlock()
 		return img.data, img.ct, nil
 	}
 	im.mu.Unlock()
+	if im.cachedArtworkOnly(ctx) {
+		if img, ok := im.readDiskEntry(key); ok {
+			return img.data, img.ct, nil
+		}
+		return nil, "", ErrNotFound
+	}
+
 	img, err := im.inflight.Do(ctx, key, func(ctx context.Context) (*memImage, error) {
 		im.mu.Lock()
 		if img, ok := im.items.Get(key); ok {
@@ -444,7 +542,7 @@ func (im *Images) GetLoaded(ctx context.Context, key string, load func(context.C
 			ct = sniff(data)
 		}
 		entry := &memImage{key: key, data: data, ct: ct, hasMeta: true}
-		im.writeDiskEntry(key, entry)
+		im.writeDiskEntry(fctx, key, entry)
 		im.mu.Lock()
 		im.addLocked(entry)
 		im.mu.Unlock()
@@ -458,9 +556,11 @@ func (im *Images) GetLoaded(ctx context.Context, key string, load func(context.C
 
 // get caches local derived bytes (such as resized provider posters) in memory and on disk.
 func (im *Images) get(ctx context.Context, key string, load func(context.Context) ([]byte, string, error)) ([]byte, string, error) {
+	defer im.recordVaultUse(ctx, key)
 	im.mu.Lock()
 	if img, ok := im.items.Get(key); ok {
 		im.mu.Unlock()
+		im.noteDigest(ctx, img)
 		return img.data, img.ct, nil
 	}
 	im.mu.Unlock()
@@ -482,7 +582,24 @@ func (im *Images) get(ctx context.Context, key string, load func(context.Context
 	if err != nil {
 		return nil, "", err
 	}
+	im.noteDigest(ctx, img)
 	return img.data, img.ct, nil
+}
+
+// noteDigest hands img's Digest to the request (kitimages.NoteDigest), so the
+// variant keys and ETags of a cached image are hashed once per entry, not
+// once per request.
+func (im *Images) noteDigest(ctx context.Context, img *memImage) {
+	if img == nil || !kitimages.TracksDigests(ctx) {
+		return
+	}
+	im.mu.Lock()
+	if img.dig == nil {
+		img.dig = kitimages.NewDigest(img.data)
+	}
+	d := img.dig
+	im.mu.Unlock()
+	kitimages.NoteDigest(ctx, d)
 }
 
 func (im *Images) loadShared(ctx context.Context, key string, load func(context.Context) ([]byte, string, error)) (*memImage, error) {
@@ -498,14 +615,20 @@ func (im *Images) loadShared(ctx context.Context, key string, load func(context.
 	if err := fctx.Err(); err != nil {
 		return nil, err
 	}
-	im.writeDisk(key, data)
+	if im.vault != nil {
+		im.writeVaultEntry(fctx, key, data, ct)
+	} else {
+		im.writeDisk(key, data)
+	}
 	return &memImage{key: key, data: data, ct: ct}, nil
 }
 
 func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.Client, rawURL string) ([]byte, string, error) {
+	defer im.recordVaultUse(ctx, key)
 	im.mu.Lock()
 	if img, ok := im.items.Get(key); ok {
 		im.mu.Unlock()
+		im.noteDigest(ctx, img)
 		return img.data, img.ct, nil
 	}
 	if err, ok := im.negErrorLocked(key, im.now()); ok {
@@ -520,13 +643,34 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 
 	// A disk hit needs no download slot, even when the CDN queue is full.
 	if data, ct, ok := im.readDisk(key); ok {
+		img := &memImage{key: key, data: data, ct: ct}
 		im.mu.Lock()
-		im.addLocked(&memImage{key: key, data: data, ct: ct})
+		im.addLocked(img)
 		im.mu.Unlock()
+		im.noteDigest(ctx, img)
 		return data, ct, nil
 	}
 
-	img, err := im.inflight.DoDetachedLimit(ctx, key, maxImmutablePending, func(ctx context.Context) (*memImage, error) {
+	if im.cachedArtworkOnly(ctx) {
+		return nil, "", ErrNotFound
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+
+	// Detach the shared fetch from request-scoped context values (such as
+	// TrackCachePolicy's noted digests) so a slow upstream fetch cannot pin
+	// evicted artwork buffers after the leader request ends.
+	fetchCtx := WithRemoteSource(context.Background(), remoteSource(ctx))
+	if kept, _ := ctx.Value(keptArtworkKey{}).(bool); kept {
+		fetchCtx = WithKeptArtwork(fetchCtx)
+	}
+	waitCtx, cancelWait := context.WithCancel(fetchCtx)
+	defer cancelWait()
+	stopWatch := context.AfterFunc(ctx, cancelWait)
+	defer stopWatch()
+
+	img, err := im.inflight.DoDetachedLimit(waitCtx, key, maxImmutablePending, func(ctx context.Context) (*memImage, error) {
 		im.mu.Lock()
 		if im.closed {
 			im.mu.Unlock()
@@ -581,7 +725,7 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 		}
 		im.clearNeg(key)
 		img := &memImage{key: key, data: res.data, ct: res.ct}
-		im.writeDiskEntry(key, img)
+		im.writeDiskEntry(fctx, key, img)
 		im.mu.Lock()
 		im.addLocked(img)
 		im.mu.Unlock()
@@ -591,18 +735,23 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 		return nil, "", ErrBusy
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, context.Canceled) {
+			return nil, "", ctxErr
+		}
 		return nil, "", err
 	}
+	im.noteDigest(ctx, img)
 	return img.data, img.ct, nil
 }
 
 func (im *Images) getRevalidatingURL(ctx context.Context, key string, client *http.Client, rawURL string) ([]byte, string, error) {
+	defer im.recordVaultUse(ctx, key)
 	host := urlHost(rawURL)
 	im.mu.Lock()
 	now := im.now()
 	if img, ok := im.items.Get(key); ok {
 		if !now.Before(img.expires) && !im.backoffActiveLocked(key, host, now) {
-			im.startBackgroundRevalidateLocked(key, client, rawURL, img)
+			im.startBackgroundRevalidateLocked(ctx, key, client, rawURL, img)
 		}
 		im.mu.Unlock()
 		return img.data, img.ct, nil
@@ -613,12 +762,19 @@ func (im *Images) getRevalidatingURL(ctx context.Context, key string, client *ht
 	}
 	im.mu.Unlock()
 
+	if im.cachedArtworkOnly(ctx) {
+		if img, ok := im.readDiskEntry(key); ok {
+			return img.data, img.ct, nil
+		}
+		return nil, "", ErrNotFound
+	}
+
 	img, err := im.inflight.Do(ctx, key, func(ctx context.Context) (*memImage, error) {
 		im.mu.Lock()
 		now := im.now()
 		if img, ok := im.items.Get(key); ok {
 			if !now.Before(img.expires) && !im.backoffActiveLocked(key, host, now) {
-				im.startBackgroundRevalidateLocked(key, client, rawURL, img)
+				im.startBackgroundRevalidateLocked(ctx, key, client, rawURL, img)
 			}
 			im.mu.Unlock()
 			return img, nil
@@ -634,7 +790,7 @@ func (im *Images) getRevalidatingURL(ctx context.Context, key string, client *ht
 			im.addLocked(img)
 			now = im.now()
 			if !now.Before(img.expires) && !im.backoffActiveLocked(key, host, now) {
-				im.startBackgroundRevalidateLocked(key, client, rawURL, img)
+				im.startBackgroundRevalidateLocked(ctx, key, client, rawURL, img)
 			}
 			im.mu.Unlock()
 			return img, nil
@@ -660,7 +816,7 @@ func (im *Images) getRevalidatingURL(ctx context.Context, key string, client *ht
 			expires:      res.expires,
 			hasMeta:      true,
 		}
-		im.writeDiskEntry(key, img)
+		im.writeDiskEntry(fctx, key, img)
 		im.mu.Lock()
 		im.addLocked(img)
 		im.mu.Unlock()
@@ -672,13 +828,16 @@ func (im *Images) getRevalidatingURL(ctx context.Context, key string, client *ht
 	return img.data, img.ct, nil
 }
 
-func (im *Images) startBackgroundRevalidateLocked(key string, client *http.Client, rawURL string, old *memImage) {
-	if im.closed || im.revalidating[key] || len(im.revalidating) >= maxPosterFetches {
+func (im *Images) startBackgroundRevalidateLocked(ctx context.Context, key string, client *http.Client, rawURL string, old *memImage) {
+	if im.closed || im.cachedArtworkOnly(ctx) || im.revalidating[key] || len(im.revalidating) >= maxPosterFetches {
 		return
 	}
 	im.revalidating[key] = true
 	oldCopy := *old
-	bgCtx := im.bgCtx
+	bgCtx := WithRemoteSource(im.bgCtx, remoteSource(ctx))
+	if client == im.guardedClient {
+		bgCtx, _ = safefetch.CopyTrustedOriginFor(bgCtx, ctx, rawURL)
+	}
 	go func() {
 		defer func() {
 			im.mu.Lock()
@@ -710,7 +869,7 @@ func (im *Images) startBackgroundRevalidateLocked(key string, client *http.Clien
 			updated.data = res.data
 			updated.ct = res.ct
 		}
-		im.writeDiskEntry(key, updated)
+		im.writeDiskEntry(fctx, key, updated)
 		im.mu.Lock()
 		im.addLocked(updated)
 		im.mu.Unlock()
@@ -736,11 +895,11 @@ type fetchResult struct {
 func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL string, old *memImage, withValidators bool) fetchResult {
 	host := urlHost(rawURL)
 	now := im.now()
-	startSeq := im.hostSeqNow()
-	if until, paused := im.hostPausedUntil(host, now); paused {
+	startSeq, pausedUntil := im.hostBackoff.Admit(host, now)
+	if !pausedUntil.IsZero() {
 		return fetchResult{
 			hostPaused: true,
-			err:        fmt.Errorf("artwork: host %s paused until %s", host, until.Format(time.RFC3339)),
+			err:        fmt.Errorf("artwork: host %s paused until %s", host, pausedUntil.Format(time.RFC3339)),
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -779,28 +938,27 @@ func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL stri
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		retryUntil, hasRetry := parseRetryAfter(resp.Header, now, hostMaxBackoff)
-		if !withValidators && !hasRetry {
-			retryUntil = now.Add(immutableHostBackoffDefault)
-			hasRetry = true
+		retryDelay := parseRetryAfter(resp.Header, now, hostMaxBackoff)
+		if !withValidators && retryDelay == 0 {
+			retryDelay = immutableHostBackoffDefault
 		}
-		until := im.recordHostBackoff(host, retryUntil, hasRetry, now)
+		until := im.hostBackoff.Pause(host, now, retryDelay)
 		if resp.Request != nil && resp.Request.URL != nil {
 			if finalHost := urlHost(resp.Request.URL.String()); finalHost != "" && finalHost != host {
-				im.recordHostBackoff(finalHost, retryUntil, hasRetry, now)
+				im.hostBackoff.Pause(finalHost, now, retryDelay)
 			}
 		}
 		return fetchResult{
 			status:     resp.StatusCode,
-			hasRetry:   hasRetry,
+			hasRetry:   retryDelay > 0,
 			retryAfter: until,
 			err:        fmt.Errorf("artwork: fetch %s: %s", rawURL, resp.Status),
 		}
 	case resp.StatusCode == http.StatusNotModified && withValidators && old != nil:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		im.clearHostBackoff(host, startSeq)
+		im.hostBackoff.Success(host, startSeq)
 		etag, lastMod, cc, expires, _ := parseCacheHeaders(
-			resp.Header, http.StatusNotModified, old.etag, old.lastModified, old.cacheControl, now, thirdPartyURLPolicy,
+			resp.Header, http.StatusNotModified, old.etag, old.lastModified, old.cacheControl, now, im.urlCachePolicy(),
 		)
 		return fetchResult{
 			status:       http.StatusNotModified,
@@ -828,17 +986,34 @@ func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL stri
 		return fetchResult{status: http.StatusOK, permanent: true, err: fmt.Errorf("artwork: %s is too large", rawURL)}
 	}
 	ct := sniff(data)
+	if _, pluginArtwork := client.Transport.(pluginArtworkTransport); pluginArtwork && len(data) != 0 {
+		ct, err = validatedPluginArtworkType(data, ct)
+		if err != nil {
+			return fetchResult{status: http.StatusOK, err: err}
+		}
+	}
 	if len(data) == 0 || !strings.HasPrefix(ct, "image/") {
 		return fetchResult{status: http.StatusOK, permanent: true, err: fmt.Errorf("artwork: %s is not an image", rawURL)}
 	}
-	im.clearHostBackoff(host, startSeq)
+	im.hostBackoff.Success(host, startSeq)
 	res := fetchResult{status: http.StatusOK, data: data, ct: ct}
 	if withValidators {
 		res.etag, res.lastModified, res.cacheControl, res.expires, _ = parseCacheHeaders(
-			resp.Header, http.StatusOK, "", "", "", now, thirdPartyURLPolicy,
+			resp.Header, http.StatusOK, "", "", "", now, im.urlCachePolicy(),
 		)
 	}
 	return res
+}
+
+func validatedPluginArtworkType(data []byte, contentType string) (string, error) {
+	if contentType == "image/svg+xml" {
+		return contentType, validateSVG(data)
+	}
+	_, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	return "image/" + format, nil
 }
 
 func (im *Images) negErrorLocked(key string, now time.Time) (error, bool) {
@@ -851,7 +1026,7 @@ func (im *Images) negErrorLocked(key string, now time.Time) (error, bool) {
 }
 
 func (im *Images) backoffActiveLocked(key, host string, now time.Time) bool {
-	if _, paused := im.hostPausedLocked(host, now); paused {
+	if _, paused := im.hostPausedUntil(host, now); paused {
 		return true
 	}
 	if e, ok := im.negCache.Peek(key); ok && now.Before(e.until) {
@@ -864,7 +1039,7 @@ func (im *Images) recordNeg(key string, res fetchResult, now time.Time, revalOnl
 	// A URL may become allowed as soon as its owning source is identified.
 	// Keeping a public-only refusal here would hide that policy change for the
 	// normal 15 minute-to-6 hour transient backoff window.
-	if errors.Is(res.err, safefetch.ErrBlocked) {
+	if errors.Is(res.err, safefetch.ErrBlocked) || errors.Is(res.err, errPluginArtworkDenied) {
 		return
 	}
 	im.mu.Lock()
@@ -899,68 +1074,9 @@ func (im *Images) clearNeg(key string) {
 	im.mu.Unlock()
 }
 
-func (im *Images) hostPausedLocked(host string, now time.Time) (time.Time, bool) {
-	if host == "" {
-		return time.Time{}, false
-	}
-	e, ok := im.hostBackoff.Peek(host)
-	if !ok || !now.Before(e.until) {
-		return time.Time{}, false
-	}
-	im.hostBackoff.Get(host)
-	return e.until, true
-}
-
 func (im *Images) hostPausedUntil(host string, now time.Time) (time.Time, bool) {
-	im.mu.Lock()
-	defer im.mu.Unlock()
-	return im.hostPausedLocked(host, now)
-}
-
-func (im *Images) recordHostBackoff(host string, retryUntil time.Time, hasRetry bool, now time.Time) time.Time {
-	if host == "" {
-		return retryUntil
-	}
-	im.mu.Lock()
-	defer im.mu.Unlock()
-	failures := 1
-	var prevUntil time.Time
-	if prev, ok := im.hostBackoff.Peek(host); ok {
-		failures = prev.failures + 1
-		prevUntil = prev.until
-	}
-	until := retryUntil
-	if !hasRetry {
-		shift := min(failures-1, 6)
-		d := min(negInitialTTL<<shift, negMaxTTL)
-		until = now.Add(d)
-	}
-	if prevUntil.After(until) {
-		until = prevUntil
-	}
-	im.hostSeq++
-	im.hostBackoff.Add(host, &hostEntry{until: until, failures: failures, seq: im.hostSeq})
-	return until
-}
-
-func (im *Images) hostSeqNow() uint64 {
-	im.mu.Lock()
-	defer im.mu.Unlock()
-	return im.hostSeq
-}
-
-// clearHostBackoff lifts a host pause after a success of a request that began
-// at startSeq. A pause recorded since (a 429 that landed while this request
-// was slow) is newer than the success and stays.
-func (im *Images) clearHostBackoff(host string, startSeq uint64) {
-	if host == "" {
-		return
-	}
-	im.mu.Lock()
-	if e, ok := im.hostBackoff.Peek(host); ok && e.seq <= startSeq {
-		im.hostBackoff.Remove(host)
-	}
-	im.mu.Unlock()
+	_, until := im.hostBackoff.Admit(host, now)
+	return until, !until.IsZero()
 }
 
 func urlHost(rawURL string) string {
@@ -1006,6 +1122,10 @@ func (im *Images) diskPath(key string) string {
 }
 
 func (im *Images) readDiskRaw(key string) ([]byte, time.Time, bool) {
+	if im.vault != nil {
+		data, _, used, ok := im.vaultRead(key)
+		return data, used, ok
+	}
 	if im.o.Dir == "" {
 		return nil, time.Time{}, false
 	}
@@ -1028,6 +1148,10 @@ func (im *Images) readDiskRaw(key string) ([]byte, time.Time, bool) {
 }
 
 func (im *Images) readDisk(key string) ([]byte, string, bool) {
+	if im.vault != nil {
+		data, ct, _, ok := im.vaultRead(key)
+		return data, ct, ok
+	}
 	data, _, ok := im.readDiskRaw(key)
 	if !ok {
 		return nil, "", false
@@ -1073,11 +1197,15 @@ func (im *Images) readDiskEntry(key string) (*memImage, bool) {
 		key:     key,
 		data:    raw,
 		ct:      sniff(raw),
-		expires: mod.Add(thirdPartyURLPolicy.Floor),
+		expires: mod.Add(im.urlCachePolicy().Floor),
 	}, true
 }
 
-func (im *Images) writeDiskEntry(key string, img *memImage) {
+func (im *Images) writeDiskEntry(ctx context.Context, key string, img *memImage) {
+	if im.vault != nil && !img.hasMeta {
+		im.writeVaultEntry(ctx, key, img.data, img.ct)
+		return
+	}
 	if !img.hasMeta {
 		im.writeDisk(key, img.data)
 		return
@@ -1092,18 +1220,39 @@ func (im *Images) writeDiskEntry(key string, img *memImage) {
 	if err != nil {
 		return
 	}
-	buf := make([]byte, 0, len(diskMetaMagic)+len(metaBytes)+1+len(img.data))
-	buf = append(buf, diskMetaMagic...)
-	buf = append(buf, metaBytes...)
-	buf = append(buf, '\n')
-	buf = append(buf, img.data...)
-	im.writeDisk(key, buf)
+	buf := frameArtwork(metaBytes, img.data)
+	if im.vault != nil {
+		im.writeVaultEntry(ctx, key, buf, img.ct)
+	} else {
+		im.writeDisk(key, buf)
+	}
 }
 
 func (im *Images) writeDisk(key string, data []byte) {
 	if im.o.Dir == "" {
 		return
 	}
+	size := int64(len(data))
+	budget := im.o.DiskBytes
+	// Reserve staging space as well as published cache bytes. Allow one
+	// image worth of headroom so eviction can stay off the request path.
+	headroom := min(budget, int64(maxImageBytes)+64<<10)
+	im.diskMu.Lock()
+	over := im.diskUsed > budget
+	if size > budget || size > budget+headroom-im.diskUsed-im.diskReserved {
+		im.diskMu.Unlock()
+		if over {
+			im.scheduleTrim()
+		}
+		return
+	}
+	im.diskReserved += size
+	im.diskMu.Unlock()
+	defer func() {
+		im.diskMu.Lock()
+		im.diskReserved -= size
+		im.diskMu.Unlock()
+	}()
 	p := im.diskPath(key)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return
@@ -1128,8 +1277,8 @@ func (im *Images) writeDisk(key string, data []byte) {
 		_ = os.Remove(tmp)
 		return
 	}
-	im.diskPutLocked(p, int64(len(data)))
-	over := im.o.DiskBytes > 0 && im.diskUsed > im.o.DiskBytes
+	im.diskPutLocked(p, size)
+	over = im.diskUsed > budget
 	im.diskMu.Unlock()
 	if over {
 		im.scheduleTrim() // eviction never runs on the request path

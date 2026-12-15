@@ -87,7 +87,7 @@ func TestShareServerNewUser(t *testing.T) {
 	}
 }
 
-func TestShareServerExistingUserFallbackToPut(t *testing.T) {
+func TestShareServerLegacyCannotOverwriteRestrictions(t *testing.T) {
 	var putCalled atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -121,11 +121,8 @@ func TestShareServerExistingUserFallbackToPut(t *testing.T) {
 	}
 
 	err = c.ShareServer(context.Background(), "owner-token", "olduser", 0, []int64{101, 102})
-	if err != nil {
-		t.Fatalf("ShareServer fallback failed: %v", err)
-	}
-	if !putCalled.Load() {
-		t.Fatal("expected PUT /api/servers/test-mid/shared_servers/777 to be called")
+	if err == nil || putCalled.Load() {
+		t.Fatalf("legacy share update was not refused: %v", err)
 	}
 }
 
@@ -171,7 +168,7 @@ func TestShareServerV2AllLibraries(t *testing.T) {
 }
 
 func TestShareServerV2ExistingUserUpdate(t *testing.T) {
-	var updateCalled atomic.Bool
+	var updateCalled, failUpdate, legacyWrite atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/shared_servers":
@@ -182,6 +179,10 @@ func TestShareServerV2ExistingUserUpdate(t *testing.T) {
 			_, _ = w.Write([]byte(`[{"id":55555,"machineIdentifier":"test-mid","allLibraries":false,"librarySectionIds":[101],"settings":{"filterMovies":"contentRating=PG"},"invited":{"id":436647798,"username":"alessiodepoli"}}]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/shared_servers/55555":
 			updateCalled.Store(true)
+			if failUpdate.Load() {
+				http.NotFound(w, r)
+				return
+			}
 			var payload map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Fatalf("decode update payload: %v", err)
@@ -197,6 +198,9 @@ func TestShareServerV2ExistingUserUpdate(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":55555,"allLibraries":false,"accepted":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/servers/test-mid/shared_servers":
+			legacyWrite.Store(true)
+
 		default:
 			http.NotFound(w, r)
 		}
@@ -219,6 +223,11 @@ func TestShareServerV2ExistingUserUpdate(t *testing.T) {
 	if !updateCalled.Load() {
 		t.Fatal("expected POST /api/v2/shared_servers/55555 to be called")
 	}
+	failUpdate.Store(true)
+	if err := c.ShareServer(context.Background(), "owner-token", "alessiodepoli", 436647798, nil); err == nil || legacyWrite.Load() {
+		t.Fatalf("failed v2 update fell back to a legacy write: %v", err)
+	}
+
 }
 
 func TestShareServerResolvesNameWithSpacesOrRejects(t *testing.T) {
@@ -421,7 +430,7 @@ func TestSharedServerUsersAndPendingResolve(t *testing.T) {
 	}
 }
 
-func TestShareServerV2ZeroLibrariesUpgradeToAll(t *testing.T) {
+func TestShareServerV2PreservesEmptyLibraryGrant(t *testing.T) {
 	var updateCalled atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -440,11 +449,11 @@ func TestShareServerV2ZeroLibrariesUpgradeToAll(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Fatal(err)
 			}
-			if all, ok := payload["allLibraries"].(bool); !ok || !all {
-				t.Fatalf("expected allLibraries upgraded to true when existing share had 0 sections, got %v", payload["allLibraries"])
+			if all, ok := payload["allLibraries"].(bool); !ok || all {
+				t.Fatalf("expected allLibraries to remain false for an existing share with no sections, got %v", payload["allLibraries"])
 			}
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id":44310104,"allLibraries":true}`))
+			_, _ = w.Write([]byte(`{"id":44310104,"allLibraries":false}`))
 		default:
 			http.NotFound(w, r)
 		}

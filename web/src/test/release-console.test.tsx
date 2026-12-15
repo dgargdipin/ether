@@ -1,7 +1,10 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { buildCatalog } from "../mock/data";
+import { releaseTitleHref } from "../pages/libraries/browser/releaseTitleHref";
 import type { createFakeServer } from "../mock/server";
 import { calls, renderApp } from "./harness";
+import { renderAppWith } from "./routes";
 
 const WAIT = { timeout: 4000 };
 
@@ -10,28 +13,33 @@ async function choose(label: string, option: string | RegExp) {
   fireEvent.click(await screen.findByRole("option", { name: option }));
 }
 
-/** Open the release search for a catalogue title through the title picker. */
-async function pickTitle(title: string) {
-  fireEvent.change(await screen.findByLabelText("Search titles", {}, WAIT), {
-    target: { value: title },
+const catalog = buildCatalog();
+const movies = catalog.filter((title) => title.type === "movie");
+const show = catalog.find((title) => title.type === "show")!;
+
+function renderShow() {
+  return renderAppWith(`/libraries/2?title=${show.key}`, (method, path) => {
+    if (method === "POST" && path === `/catalog/title/${show.key}/schedule`) {
+      return { seasons: [{ season: 1, title: "Season 1", episodes: 8, aired: 8 }], episodes: [] };
+    }
   });
-  const results = await screen.findByRole("list", { name: "Search results" }, WAIT);
-  fireEvent.click(within(results).getAllByRole("button", { name: new RegExp(title) })[0]!);
+}
+
+async function openSeason() {
+  const drawer = await screen.findByRole("dialog", { name: show.title }, WAIT);
+  fireEvent.click(within(drawer).getByRole("tab", { name: "Episodes" }));
+  fireEvent.click(await within(drawer).findByRole("tab", { name: /^Season 1/ }, WAIT));
 }
 
 describe("Release search", () => {
   it("ranks a movie's releases as playback would and pins one with a note", async () => {
-    const { fake } = renderApp("/releases/pinned");
-    const movie = fake.catalog.filter((t) => t.type === "movie")[3]!;
-    await pickTitle(movie.title);
+    const movie = movies[3]!;
+    const { fake } = renderApp(releaseTitleHref(movie.key));
     expect(
-      await screen.findByRole(
-        "region",
-        { name: `Releases for ${movie.title} (${movie.year})` },
-        WAIT,
-      ),
+      await screen.findByRole("region", { name: "What Ether would play" }, WAIT),
     ).toBeInTheDocument();
     expect(await screen.findByText("above profile max resolution", {}, WAIT)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
     expect(screen.getByText("cam not allowed")).toBeInTheDocument();
     expect(screen.getByText("Choose this 3D copy in Play Version.")).toBeInTheDocument();
     expect(screen.getByText("Plays first")).toBeInTheDocument();
@@ -50,15 +58,12 @@ describe("Release search", () => {
       note: "best mix",
     });
     expect(await screen.findByText("Pinned release", {}, WAIT)).toBeInTheDocument();
-    // The note shows on the search result and in the pinned list below,
-    // which refreshes as soon as the pin is saved.
-    await waitFor(() => expect(screen.getAllByText("best mix")).toHaveLength(2));
+    expect(await screen.findByText("best mix", {}, WAIT)).toBeInTheDocument();
   });
 
   it("pins a release as a preference with fallback", async () => {
-    const { fake } = renderApp("/releases/pinned");
-    const movie = fake.catalog.filter((t) => t.type === "movie")[3]!;
-    await pickTitle(movie.title);
+    const movie = movies[3]!;
+    const { fake } = renderApp(releaseTitleHref(movie.key));
     await screen.findByText("Plays first", {}, WAIT);
     const menus = screen.getAllByRole("button", { name: /^Actions for / });
     fireEvent.click(menus[1]!);
@@ -77,17 +82,12 @@ describe("Release search", () => {
       releaseId: `${movie.key}-r2`,
       fallback: true,
     });
-    // The search result and the pinned list both show the mode.
-    await waitFor(
-      () => expect(screen.getAllByText("Prefer, with fallback").length).toBeGreaterThanOrEqual(2),
-      WAIT,
-    );
+    expect(await screen.findByText("Prefer, with fallback", {}, WAIT)).toBeInTheDocument();
   });
 
   it("pins a release by info hash and reports when a check cannot find it", async () => {
-    const { fake } = renderApp("/releases/pinned");
-    const movie = fake.catalog.filter((t) => t.type === "movie")[3]!;
-    await pickTitle(movie.title);
+    const movie = movies[3]!;
+    const { fake } = renderApp(releaseTitleHref(movie.key));
     await screen.findByText("Plays first", {}, WAIT);
 
     fireEvent.click(screen.getByRole("button", { name: "Pin by info hash" }));
@@ -117,22 +117,24 @@ describe("Release search", () => {
     });
     expect(await screen.findByText("Pinned release", {}, WAIT)).toBeInTheDocument();
 
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: `Check health of the pin for ${movie.title} (${movie.year})`,
-      }),
-    );
+    const pinRow = screen.getByText("Pinned release").closest(".catalog-release") as HTMLElement;
+    const check = within(pinRow).queryByRole("button", { name: "Check health" });
+    if (check) {
+      fireEvent.click(check);
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: /^Actions for Held[.]Movie/ }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Check health" }));
+    }
     await waitFor(() => expect(calls(fake, "POST", "/releases/health")).toHaveLength(1));
-    expect(await screen.findByText("Check failed", {}, WAIT)).toBeInTheDocument();
+    expect((await screen.findAllByText("Check failed", {}, WAIT)).length).toBeGreaterThan(0);
     expect((await screen.findAllByText(/release not available/, {}, WAIT)).length).toBeGreaterThan(
       0,
     );
   });
 
   it("blocks a release with a reason and searches again without the cache", async () => {
-    const { fake } = renderApp("/releases/pinned");
-    const movie = fake.catalog.filter((t) => t.type === "movie")[4]!;
-    await pickTitle(movie.title);
+    const movie = movies[4]!;
+    const { fake } = renderApp(releaseTitleHref(movie.key));
     await screen.findByText("Plays first", {}, WAIT);
     fireEvent.click(screen.getAllByRole("button", { name: /^Actions for / })[0]!);
     fireEvent.click(await screen.findByRole("menuitem", { name: "Block…" }));
@@ -157,9 +159,8 @@ describe("Release search", () => {
   });
 
   it("ranks with another profile and reports a failed health check", async () => {
-    const { fake } = renderApp("/releases/pinned");
-    const movie = fake.catalog.filter((t) => t.type === "movie")[5]!;
-    await pickTitle(movie.title);
+    const movie = movies[5]!;
+    const { fake } = renderApp(releaseTitleHref(movie.key));
     await screen.findByText("Plays first", {}, WAIT);
     await choose("Release profile", "No profile limits");
     await waitFor(() =>
@@ -168,6 +169,9 @@ describe("Release search", () => {
       ).toBe(true),
     );
     await waitFor(() => expect(screen.queryByText("above profile max resolution")).toBeNull());
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter releases" }), {
+      target: { value: "YTS" },
+    });
     const menus = screen.getAllByRole("button", { name: /^Actions for .*YTS/ });
     fireEvent.click(menus[0]!);
     fireEvent.click(await screen.findByRole("menuitem", { name: "Check health" }));
@@ -177,35 +181,20 @@ describe("Release search", () => {
     expect(screen.getAllByText("Blocked").length).toBeGreaterThan(0);
   });
 
-  it("finds an episode through its show and season", async () => {
-    const { fake } = renderApp("/releases/pinned");
-    const show = fake.catalog.find((t) => t.type === "show")!;
-    await pickTitle(show.title);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Season" })).toBeEnabled(), WAIT);
-    await choose("Season", "Season 1");
-    await waitFor(
-      () => expect(screen.getByRole("button", { name: "Episode" })).toBeEnabled(),
-      WAIT,
+  it("opens a linked episode in its show's Availability tab", async () => {
+    const key = `${show.key}.s1.e2`;
+    const { fake } = renderApp(releaseTitleHref(key));
+    const drawer = await screen.findByRole("dialog", { name: show.title }, WAIT);
+    expect(within(drawer).getByRole("tab", { name: "Availability" })).toHaveAttribute(
+      "aria-selected",
+      "true",
     );
-    await choose("Episode", /^E02 /);
-    await waitFor(() =>
-      expect(calls(fake, "POST", `/releases/search?key=${show.key}.s1.e2`)).toHaveLength(1),
-    );
-    expect(
-      await screen.findByRole(
-        "region",
-        { name: new RegExp(`Releases for ${show.title} S01E02`) },
-        WAIT,
-      ),
-    ).toBeInTheDocument();
+    await waitFor(() => expect(calls(fake, "POST", `/releases/search?key=${key}`)).toHaveLength(1));
   });
 
   it("pins a release for every episode in a season from best candidates or a season pack", async () => {
-    const { fake } = renderApp("/releases/pinned");
-    const show = fake.catalog.find((t) => t.type === "show")!;
-    await pickTitle(show.title);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Season" })).toBeEnabled(), WAIT);
-    await choose("Season", "Season 1");
+    const { fake } = renderShow();
+    await openSeason();
 
     const bulkBtn = await screen.findByRole(
       "button",
@@ -221,7 +210,8 @@ describe("Release search", () => {
       WAIT,
     );
     await within(drawer).findByText("E01 · Chapter 1", {}, WAIT);
-    expect(calls(fake, "POST", `/releases/season?key=${show.key}.s1`)).toHaveLength(1);
+    expect(within(drawer).getByRole("status")).toHaveTextContent("Some sources did not finish.");
+    expect(calls(fake, "POST", `/releases/season?show=${show.key}&season=1`)).toHaveLength(1);
 
     // Switch from per-episode best candidates to the discovered season pack.
     fireEvent.click(within(drawer).getByRole("button", { name: "Release source" }));
@@ -248,18 +238,10 @@ describe("Release search", () => {
       key: `${show.key}.s1.e2`,
       releaseId: `${show.key}.s1.e2-pack0`,
     });
-
-    // The pinned episodes appear immediately in the Pinned table below.
-    expect(
-      await screen.findByRole("link", { name: `${show.title} S01E01` }, WAIT),
-    ).toBeInTheDocument();
   });
   it("pins a season as preferences with fallback", async () => {
-    const { fake } = renderApp("/releases/pinned");
-    const show = fake.catalog.find((t) => t.type === "show")!;
-    await pickTitle(show.title);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Season" })).toBeEnabled(), WAIT);
-    await choose("Season", "Season 1");
+    const { fake } = renderShow();
+    await openSeason();
     const bulkBtn = await screen.findByRole(
       "button",
       { name: "Pin a release for every episode" },
@@ -289,7 +271,7 @@ describe("Pinned releases", () => {
     const name = `${movie.title} (${movie.year})`;
     expect(await screen.findByRole("link", { name }, WAIT)).toHaveAttribute(
       "href",
-      `/releases/pinned?key=${movie.key}&title=${encodeURIComponent(name)}`,
+      `/libraries/1?title=${movie.key}&inspector=availability`,
     );
     expect(screen.getByText("Playing")).toBeInTheDocument();
     expect(screen.getByText("The only encode with the original mix")).toBeInTheDocument();
@@ -364,8 +346,9 @@ describe("Blocklist", () => {
       expect(calls(fake, "GET", "/releases/blocklist?source=owner")).toHaveLength(1),
     );
     await waitFor(() => expect(screen.queryByText("health: missing articles")).toBeNull());
-    const unblock = screen.getByRole("button", { name: /^Unblock / });
-    fireEvent.click(unblock);
+    fireEvent.click(screen.getByText("Wrong audio language"));
+    const release = await screen.findByRole("dialog");
+    fireEvent.click(within(release).getByRole("button", { name: "Unblock" }));
     await waitFor(() => expect(calls(fake, "DELETE", "/releases/blocklist/")).toHaveLength(1));
     expect(await screen.findByText("Nothing matches", {}, WAIT)).toBeInTheDocument();
   });
@@ -382,28 +365,35 @@ describe("Release history", () => {
       await within(drawer).findByText("above profile max resolution", {}, WAIT),
     ).toBeInTheDocument();
     expect(within(drawer).getAllByText("Picked").length).toBeGreaterThan(0);
-    expect(within(drawer).getAllByText("Auto").length).toBeGreaterThan(0);
+    expect(
+      within(drawer).getByText("Viewer/client picked version 1080p Blu-ray · Original audio mix"),
+    ).toBeInTheDocument();
     expect(within(drawer).getAllByText("Pinned").length).toBeGreaterThan(0);
     expect(calls(fake, "GET", "/releases/history/1")).toHaveLength(1);
     expect(screen.getAllByText("Failover").length).toBeGreaterThan(0);
     const searchLink = within(drawer).getByRole("link", { name: "Search releases for this title" });
     expect(searchLink).toHaveAttribute(
       "href",
-      `/releases/pinned?key=${movies[0]!.key}&title=${encodeURIComponent(first)}`,
+      `/libraries/1?title=${movies[0]!.key}&inspector=availability`,
     );
     fireEvent.click(searchLink);
+    expect(await screen.findByRole("dialog", { name: movies[0]!.title }, WAIT)).toBeInTheDocument();
+  });
+
+  it("explains why Auto used a lower-ranked release in the decision drawer", async () => {
+    const { fake } = renderApp("/releases/history");
+    const movie = fake.catalog.filter((title) => title.type === "movie")[4]!;
+    fireEvent.click(await screen.findByText(`${movie.title} (${movie.year})`, {}, WAIT));
+    const drawer = await screen.findByRole("dialog");
     expect(
-      await screen.findByRole(
-        "region",
-        { name: new RegExp(`Releases for ${movies[0]!.title}`) },
-        WAIT,
-      ),
+      await within(drawer).findByText("Higher-ranked releases did not pass their playback checks."),
     ).toBeInTheDocument();
   });
 
-  it("does not keep a /releases/search page", async () => {
-    const { fake } = renderApp("/releases/search?key=1000000000000550&title=Fight%20Club%20(1999)");
-    expect(await screen.findByRole("tab", { name: "Profiles" }, WAIT)).toBeInTheDocument();
-    expect(calls(fake, "POST", "/releases/search?key=1000000000000550")).toHaveLength(0);
+  it("opens Pinned without searching releases", async () => {
+    const { fake } = renderApp("/releases/pinned");
+    expect(await screen.findByRole("tab", { name: "Pinned" }, WAIT)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Find a release" })).toBeNull();
+    expect(calls(fake, "POST", "/releases/search")).toHaveLength(0);
   });
 });

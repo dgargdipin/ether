@@ -35,9 +35,9 @@ type certTrust struct {
 
 // trustHandshakeConfirm is how many handshakes in a row must fail before the
 // console says the server did not accept a secure connection. One failure is
-// not proof: every restart checks before its listener serves, and a dial can
-// blip. Until it is confirmed, the earlier result stands and the registrar
-// looks again at its next tick.
+// not proof: a check can run before the listener serves, and a dial can blip.
+// Until it is confirmed, the earlier result stands and the registrar checks
+// again after a tick interval.
 const trustHandshakeConfirm = 2
 
 // pending reports a handshake failure that is not confirmed yet.
@@ -54,8 +54,13 @@ func (t certTrust) pending() bool {
 // (DNS rebinding protection) or a Docker host without hairpin NAT does not
 // make a working certificate look broken (#251).
 func (m *CertManager) VerifyTrust(ctx context.Context, identityHash, serverName string, dialAddrs ...string) (bool, string) {
+	// A probe timeout counts as a failed handshake. Caller cancellation
+	// leaves the last completed result in place.
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	m.mu.RLock()
 	pair := m.cert
+	generation := m.info.chainGeneration
 	roots := m.trustRoots
 	dial := m.trustDial
 	now := time.Now()
@@ -90,7 +95,10 @@ func (m *CertManager) VerifyTrust(ctx context.Context, identityHash, serverName 
 				continue
 			}
 			for attempt := 0; attempt < 2; attempt++ {
-				if dialErr = handshakePlexDirect(ctx, dial, roots, serverName, addr); dialErr == nil {
+				if dialCtx.Err() != nil {
+					break dial
+				}
+				if dialErr = handshakePlexDirect(dialCtx, dial, roots, serverName, addr); dialErr == nil {
 					break dial
 				}
 			}
@@ -108,6 +116,9 @@ func (m *CertManager) VerifyTrust(ctx context.Context, identityHash, serverName 
 	}()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if ctx.Err() != nil || generation != m.info.chainGeneration {
+		return m.trust.verified, m.trust.reason
+	}
 	prev := m.trust
 	next := certTrust{fingerprint: fp, verified: ok, reason: reason}
 	if reason == CertReasonHandshake {
@@ -129,7 +140,7 @@ func (m *CertManager) VerifyTrust(ctx context.Context, identityHash, serverName 
 
 // forgetHandshakeMisses drops handshake failures recorded before the
 // listener was up: they say nothing about the certificate, and the
-// registrar re-checks against the live listener on its next tick. A
+// registrar re-checks against the live listener once it is ready. A
 // confirmed pre-listen verdict reverts to "checking" until then.
 func (m *CertManager) forgetHandshakeMisses() {
 	m.mu.Lock()

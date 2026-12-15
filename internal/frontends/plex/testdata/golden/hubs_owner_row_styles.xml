@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MediaContainer size="2" allowSync="1" identifier="com.plexapp.plugins.library">
+<Hub hubKey="/library/metadata/1000000000000550?etherWide=1" key="/hubs/items/row.wide?etherWide=1" title="Wide films" type="movie" hubIdentifier="row.wide" context="hub.row.wide" size="1" more="0" style="shelf" promoted="1">
+<Meta>
+<DisplayImage type="movie" imageType="coverArt" />
+</Meta>
+<Video ratingKey="1000000000000550" key="/library/metadata/1000000000000550" guid="com.plexapp.agents.themoviedb://550?lang=en" studio="Northlight Pictures" type="movie" title="Fjord Harbor" librarySectionTitle="Movies" librarySectionID="1" librarySectionKey="/library/sections/1" contentRating="R" contentRatingAge="17" summary="An insomniac office worker..." audienceRating="8.4" year="1999" tagline="Quiet waters run deep." thumb="/library/metadata/1000000000000550/art/1790812800" art="/library/metadata/1000000000000550/art/1790812800" duration="8340000" originallyAvailableAt="1999-10-15" addedAt="939945600" updatedAt="1790812800" audienceRatingImage="themoviedb://image.rating">
+<Media id="1000000000000550" duration="8340000" container="mkv" hasVoiceActivity="0">
+<Part id="1000000000000550" key="/library/parts/1000000000000550/1790812800/file.mkv" duration="8340000" file="/Movies/Fjord Harbor (1999)/Fjord Harbor (1999).mkv" container="mkv" />
+</Media>
+<Image alt="Fjord Harbor" type="coverPoster" url="/library/metadata/1000000000000550/art/1790812800" />
+<Image alt="Fjord Harbor" type="background" url="/library/metadata/1000000000000550/art/1790812800" />
+<Image alt="Fjord Harbor" type="coverArt" url="/library/metadata/1000000000000550/art/1790812800" />
+<UltraBlurColors topLeft="8c000c" topRight="542400" bottomRight="600007" bottomLeft="538700" />
+<Genre tag="Drama" />
+<Genre tag="Thriller" />
+<Country tag="United States of America" />
+<Director tag="Mara Ellison" />
+<Writer tag="Sasha Petrov" />
+<Role tag="Theo Varga" />
+<Role tag="Lucas Brandt" />
+</Video>
+</Hub>
+<Hub hubKey="/library/metadata/1000000000000550" key="/hubs/items/row.hero" title="Hero films" type="movie" hubIdentifier="row.hero" context="hub.row.hero" size="1" more="0" style="hero" promoted="1">
+<Video ratingKey="1000000000000550" key="/library/metadata/1000000000000550" guid="com.plexapp.agents.themoviedb://550?lang=en" studio="Northlight Pictures" type="movie" title="Fjord Harbor" librarySectionTitle="Movies" librarySectionID="1" librarySectionKey="/library/sections/1" contentRating="R" contentRatingAge="17" summary="An insomniac office worker..." audienceRating="8.4" year="1999" tagline="Quiet waters run deep." thumb="/library/metadata/1000000000000550/thumb/1790812800" art="/library/metadata/1000000000000550/art/1790812800" duration="8340000" originallyAvailableAt="1999-10-15" addedAt="939945600" updatedAt="1790812800" audienceRatingImage="themoviedb://image.rating">
+<Media id="1000000000000550" duration="8340000" container="mkv" hasVoiceActivity="0">
+<Part id="1000000000000550" key="/library/parts/1000000000000550/1790812800/file.mkv" duration="8340000" file="/Movies/Fjord Harbor (1999)/Fjord Harbor (1999).mkv" container="mkv" />
+</Media>
+<Image alt="Fjord Harbor" type="coverPoster" url="/library/metadata/1000000000000550/thumb/1790812800" />
+<Image alt="Fjord Harbor" type="background" url="/library/metadata/1000000000000550/art/1790812800" />
+<UltraBlurColors topLeft="8c000c" topRight="542400" bottomRight="600007" bottomLeft="538700" />
+<Genre tag="Drama" />
+<Genre tag="Thriller" />
+<Country tag="United States of America" />
+<Director tag="Mara Ellison" />
+<Writer tag="Sasha Petrov" />
+<Role tag="Theo Varga" />
+<Role tag="Lucas Brandt" />
+</Video>
+</Hub>
+</MediaContainer>

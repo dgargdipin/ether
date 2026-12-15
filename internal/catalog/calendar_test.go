@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,40 +242,74 @@ func TestCalendarQueryPlansUseRangeIndexes(t *testing.T) {
 	if _, err := db.ExecContext(ctx, "ANALYZE"); err != nil {
 		t.Fatal(err)
 	}
+	isPostgres := store.DialectOf(db) == store.Postgres
 	check := func(name, q string, args ...any) string {
-		rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
+		explain := "EXPLAIN QUERY PLAN "
+		if isPostgres {
+			explain = "EXPLAIN "
+		}
+		rows, err := db.QueryContext(ctx, explain+q, args...)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		defer rows.Close()
-		var out string
+		var out strings.Builder
 		for rows.Next() {
 			var id, parent, notused int
 			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			dest := []any{&id, &parent, &notused, &detail}
+			if isPostgres {
+				dest = []any{&detail}
+			}
+			if err := rows.Scan(dest...); err != nil {
 				t.Fatal(err)
 			}
-			out += detail + "; "
+			out.WriteString(detail)
+			out.WriteByte('\n')
 		}
-		return out
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
 	}
 	epPlan := check("episodes",
 		`SELECT key FROM catalog_titles WHERE type='episode' AND release_known=1 AND season>0 AND adult=0 AND show_key IN (?) AND released_ts>=? AND released_ts<? ORDER BY released_ts, key LIMIT ?`,
 		int64(core.ShowKey(900)), day(1).Unix(), day(30).Unix(), 500)
-	if !containsSub(epPlan, "catalog_titles_episode_aired") {
-		t.Fatalf("ScheduledShows did not use catalog_titles_episode_aired: %s", epPlan)
+	episodeSeek := strings.Contains(epPlan, "catalog_titles_episode_aired")
+	if isPostgres {
+		episodeSeek = (episodeSeek || strings.Contains(epPlan, "catalog_titles_season_episode_aired")) &&
+			strings.Contains(epPlan, "Index Cond: ((show_key =") && strings.Contains(epPlan, "released_ts >=") && strings.Contains(epPlan, "released_ts <")
+	}
+	if !episodeSeek {
+		t.Fatalf("ScheduledShows did not seek episodes by show and date: %s", epPlan)
 	}
 	popPlan := check("popular_movies",
 		`SELECT key FROM catalog_titles WHERE type='movie' AND adult=0 AND released_ts>=? AND released_ts<? AND popularity>0 ORDER BY popularity DESC, key LIMIT ?`,
 		day(1).Unix(), day(30).Unix(), 168)
-	if !containsSub(popPlan, "catalog_plex_shelf_order") {
+	movieSeek := strings.Contains(popPlan, "catalog_plex_shelf_order")
+	if isPostgres {
+		movieSeek = postgresCalendarReleaseRange(popPlan)
+	}
+	if !movieSeek {
 		t.Fatalf("PopularScheduledMovies did not use released_ts range index: %s", popPlan)
 	}
 }
 
-func containsSub(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
+// PostgreSQL can use any index that applies the release bounds. A bitmap
+// heap scan may recheck them, so inspect the index node's own condition.
+func postgresCalendarReleaseRange(plan string) bool {
+	if strings.Contains(plan, "Seq Scan on catalog_titles") {
+		return false
+	}
+	lines := strings.Split(plan, "\n")
+	for i, line := range lines[:len(lines)-1] {
+		node := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "->"))
+		if !strings.HasPrefix(node, "Index Scan ") && !strings.HasPrefix(node, "Index Only Scan ") &&
+			!strings.HasPrefix(node, "Bitmap Index Scan ") {
+			continue
+		}
+		cond := strings.TrimSpace(lines[i+1])
+		if strings.HasPrefix(cond, "Index Cond: ") && strings.Contains(cond, "released_ts >=") && strings.Contains(cond, "released_ts <") {
 			return true
 		}
 	}
@@ -312,8 +347,8 @@ func TestClientCalendarWindowUsesHomeReleasesAndSeasonPlaceholders(t *testing.T)
 	if err != nil || len(got) != 3 {
 		t.Fatalf("date window: %+v, %v", got, err)
 	}
-	if got[0].Title.Key != episode || got[0].ShowPoster != "/poster.jpg" || got[1].Title.Key != second ||
-		got[2].Title.Key != film || !got[2].Title.HomeReleased.Equal(day(14)) || got[2].ReleaseKind != "digital" {
+	if got[0].Title.Key != episode || got[0].ShowPoster != "/poster.jpg" || got[2].Title.Key != second ||
+		got[1].Title.Key != film || !got[1].Title.HomeReleased.Equal(day(14)) || got[1].ReleaseKind != "digital" {
 		t.Fatalf("wrong calendar projection: %+v", got)
 	}
 }

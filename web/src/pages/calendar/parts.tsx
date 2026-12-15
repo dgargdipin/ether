@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../components/ConsoleImage";
 import { cn } from "@braedonsaunders/appkit-ui";
 import { Check, Clapperboard, Film, Sparkles, Tv } from "lucide-react";
 import type { ReactNode } from "react";
@@ -146,7 +147,11 @@ function Avatar({
       }
     >
       {viewer.thumb ? (
-        <img src={viewer.thumb} alt="" className="absolute inset-0 size-full object-cover" />
+        <ConsoleImage
+          src={viewer.thumb}
+          alt=""
+          className="absolute inset-0 size-full object-cover"
+        />
       ) : (
         initials(viewer.name)
       )}

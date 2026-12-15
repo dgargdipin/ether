@@ -152,6 +152,13 @@ export const flowsApi = {
     return send<ValidationResult>("POST", "/flows/validate", body, signal);
   },
 
+  previewTemplate(
+    body: { template: string; sample?: Record<string, unknown>; eventType?: string },
+    signal?: AbortSignal,
+  ): Promise<{ text?: string; syntaxError?: string; unavailable?: boolean }> {
+    return send("POST", "/flows/template-preview", body, signal);
+  },
+
   /** Test an unsaved draft graph (same payload as `/{id}/test`, no flow needed). */
   testDraft(req: TestRunRequest, signal?: AbortSignal): Promise<TestRunResult> {
     return send<TestRunResult>("POST", "/flows/test", req, signal);

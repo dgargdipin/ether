@@ -43,8 +43,8 @@ func TestSearchCacheHintsCanonicalReuseKeepsAliasPrivacy(t *testing.T) {
 	}
 }
 
-// A detail refill that saw a private copy, and was not cached because an
-// indexer did not answer, keeps that hash out of a later rescue's ask.
+// An incomplete detail refill keeps any private copies out of a later
+// rescue's ask.
 func TestSearchCacheHintsRefillPrivacyReachesRescue(t *testing.T) {
 	inner := &gapIndexer{aliasIndexer: &aliasIndexer{canonical: []core.Release{
 		hintTorrent("a", "Show.S01E28.1080p.WEB-DL-GRP", hintHashPublic, false),
@@ -57,11 +57,9 @@ func TestSearchCacheHintsRefillPrivacyReachesRescue(t *testing.T) {
 	}
 	<-done
 	hinter.calls()
-	svc.mu.RLock()
-	_, cached := svc.searchCache[searchCacheKey(searchRequestFor(hintSearchTitle()))]
-	svc.mu.RUnlock()
-	if cached {
-		t.Fatal("an incomplete refill was cached")
+	entry, cached := svc.searchEntryFor(searchRequestFor(hintSearchTitle()))
+	if !cached || !entry.incomplete || !slices.Contains(entry.private, hintHashShared) {
+		t.Fatal("the incomplete refill did not retain its private-copy evidence")
 	}
 	before := len(hinter.calls())
 	rescueAnswer(inner)

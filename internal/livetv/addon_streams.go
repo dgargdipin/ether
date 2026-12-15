@@ -60,7 +60,7 @@ func mergeAddonStreams(fresh, previous []StreamSource) []StreamSource {
 		out = append(out, input)
 	}
 	for _, input := range previous {
-		if !isAddonInput(input.ID) || input.AutoFrom != "" {
+		if !isAddonInput(input.ID) || input.AutoFrom != "" || input.MergedFrom != "" {
 			out = append(out, input)
 		}
 	}

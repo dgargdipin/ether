@@ -2,9 +2,12 @@ package watchlist
 
 import (
 	"context"
-	"strings"
+	"slices"
+	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 func (s *Service) Hubs(ctx context.Context, u *core.User, limit int, language string) ([]core.Hub, error) {
@@ -31,65 +34,84 @@ func (s *Service) ScopedHubs(ctx context.Context, u *core.User, limit int, langu
 		limit = 12
 	}
 
-	if scope != nil {
-		titles := make([]core.Title, 0, len(items))
-		for _, item := range items {
-			titles = append(titles, item.Title)
-		}
-		allowed := make(map[core.RatingKey]bool, len(items))
-		for _, title := range scope(titles) {
-			allowed[title.Key] = true
-		}
-		kept := items[:0]
-		for _, item := range items {
-			if allowed[item.Title.Key] {
-				kept = append(kept, item)
-			}
-		}
-		items = kept
-	}
-
-	if rows == nil {
+	home := rows == nil
+	if home {
 		rows = s.homeRows(ctx, u)
 	}
 	labels := watchlistLabels(language)
 	now := s.o.Now()
 	var out []core.Hub
 	for _, row := range rows {
-		name := strings.TrimSpace(row.Name)
-		if name == "" {
-			name = labels.name
+		scopes := []RowScope{{Filter: scope}}
+		if home {
+			scopes = s.homeScopes(ctx, u, row)
 		}
-		id := watchlistRowID(row)
-		unified := core.Hub{ID: id, Title: name, Context: "hub.home.watchlist", Promoted: true, ItemBadges: map[core.RatingKey]string{}}
-		waiting := core.Hub{ID: id + ".coming", Title: labels.split(name, labels.waiting), Context: unified.Context, Promoted: true}
-		ready := core.Hub{ID: id + ".available", Title: labels.split(name, labels.ready), Context: "hub.home.watchlist.available", Promoted: true}
-		split := splitByAvailability(row)
-		for _, item := range items {
-			hub := &unified
-			available := !item.AvailableAt.IsZero() && item.Title.IsReleased(now)
-			if split {
-				hub = &waiting
-				if available {
-					hub = &ready
+		for _, partition := range scopes {
+			kept := items
+			if partition.Filter != nil {
+				titles := make([]core.Title, 0, len(items))
+				for _, item := range items {
+					titles = append(titles, item.Title)
 				}
+				allowed := make(map[core.RatingKey]bool, len(items))
+				for _, title := range partition.Filter(titles) {
+					allowed[title.Key] = true
+				}
+				kept = slices.DeleteFunc(slices.Clone(items), func(item Item) bool { return !allowed[item.Title.Key] })
 			}
-			if len(hub.Items) == limit {
-				hub.More = true
-				continue
-			}
-			hub.Items = append(hub.Items, item.Title)
-			if !split && !available {
-				hub.ItemBadges[item.Title.Key] = labels.badge
-			}
-		}
-		for _, hub := range []core.Hub{unified, ready, waiting} {
-			if len(hub.Items) > 0 {
-				out = append(out, hub)
-			}
+			out = appendWatchlistHubs(out, row, partition, kept, limit, labels, now)
 		}
 	}
 	return out, nil
+}
+
+func appendWatchlistHubs(out []core.Hub, row core.Row, scope RowScope, items []Item, limit int, labels rowLabels, now time.Time) []core.Hub {
+	name := core.FillRowLibraryName(row.Name, scope.Name)
+	var nameMessage *rowtext.Message
+	if name == "" {
+		nameMessage = rowtext.Label("Watchlist")
+		name = labels.name
+		if scope.Name != "" {
+			name += " " + scope.Name
+			nameMessage = rowtext.Template("{row} {library}", "row", "Watchlist", "library", scope.Name)
+		}
+	}
+	id := watchlistRowID(row, scope.Library)
+	unified := core.Hub{ID: id, Title: name, TitleMessage: nameMessage, Context: "hub.home.watchlist", Promoted: true, ItemBadges: map[core.RatingKey]string{}}
+	waiting := core.Hub{ID: id + ".coming", Title: labels.split(name, labels.waiting), Context: unified.Context, Promoted: true}
+	ready := core.Hub{ID: id + ".available", Title: labels.split(name, labels.ready), Context: "hub.home.watchlist.available", Promoted: true}
+	arg := "name"
+	if nameMessage != nil && scope.Name == "" {
+		name = "Watchlist"
+		arg = "row"
+	}
+	waiting.TitleMessage = rowtext.Template("{"+arg+"}: Waiting for a stream", arg, name)
+	ready.TitleMessage = rowtext.Template("{"+arg+"}: Now available", arg, name)
+	split := splitByAvailability(row)
+	for _, item := range items {
+		hub := &unified
+		available := !item.AvailableAt.IsZero() && item.Title.IsReleased(now)
+		if split {
+			hub = &waiting
+			if available {
+				hub = &ready
+			}
+		}
+		if len(hub.Items) == limit {
+			hub.More = true
+			continue
+		}
+		hub.Items = append(hub.Items, item.Title)
+		if !split && !available {
+			hub.ItemBadges[item.Title.Key] = labels.badge
+		}
+	}
+	for _, hub := range []core.Hub{unified, ready, waiting} {
+		if len(hub.Items) > 0 {
+			out = append(out, hub)
+		}
+	}
+	return out
 }
 
 func (s *Service) homeRows(ctx context.Context, viewer *core.User) []core.Row {
@@ -101,7 +123,20 @@ func (s *Service) homeRows(ctx context.Context, viewer *core.User) []core.Row {
 	return []core.Row{{ID: "saved"}}
 }
 
-func watchlistRowID(row core.Row) string { return "watchlist." + row.ID }
+func (s *Service) homeScopes(ctx context.Context, viewer *core.User, row core.Row) []RowScope {
+	if s.o.HomeScopes != nil && (row.Scope.PerLibrary || len(row.Scope.Libraries) != 0) {
+		return s.o.HomeScopes(ctx, viewer, row)
+	}
+	return []RowScope{{}}
+}
+
+func watchlistRowID(row core.Row, library core.LibraryID) string {
+	id := "watchlist." + row.ID
+	if library != 0 {
+		id += "@" + strconv.FormatInt(int64(library), 10)
+	}
+	return id
+}
 func splitByAvailability(row core.Row) bool {
 	return row.Source.Param(core.WatchlistSplitParam, "false") == "true"
 }
@@ -110,11 +145,13 @@ func splitByAvailability(row core.Row) bool {
 func (s *Service) HomeHubIDs(ctx context.Context, viewer *core.User) []string {
 	var ids []string
 	for _, row := range s.homeRows(ctx, viewer) {
-		id := watchlistRowID(row)
-		if splitByAvailability(row) {
-			ids = append(ids, id+".available", id+".coming")
-		} else {
-			ids = append(ids, id)
+		for _, scope := range s.homeScopes(ctx, viewer, row) {
+			id := watchlistRowID(row, scope.Library)
+			if splitByAvailability(row) {
+				ids = append(ids, id+".available", id+".coming")
+			} else {
+				ids = append(ids, id)
+			}
 		}
 	}
 	return ids

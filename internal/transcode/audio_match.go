@@ -67,7 +67,8 @@ func (s *Session) prepareAudioMatch(ctx context.Context, input string, info core
 	if old != nil && (s.decision.AudioCopy || s.audioMatch.forcedCopy) {
 		eligible = eligible && (codec == "ac3" || codec == "aac" && old.Profile == "LC")
 	}
-	eligible = eligible && (codec == "aac" || codec == "ac3" || codec == "eac3") && s.m.feat.hasEncoder(codec) && s.m.feat.hasFilter("alimiter")
+	f := s.hardware().feat
+	eligible = eligible && (codec == "aac" || codec == "ac3" || codec == "eac3") && f.hasEncoder(codec) && f.hasFilter("alimiter")
 	s.mu.Unlock()
 	if !eligible || cached || !s.m.audioMatchBusy.CompareAndSwap(false, true) {
 		return
@@ -157,7 +158,7 @@ func (s *Session) sampleAudio(ctx context.Context, input string, track int, at t
 	// Allow encoder priming at the cut, but compare exactly six seconds.
 	const sampleBytes = audioMatchRate * 6 * 4
 	out := &pictureSample{limit: sampleBytes + audioMatchRate*4/10}
-	if s.encoderRun(ctx, Command{Path: s.m.ffmpeg, Args: args, Stdout: out, Stderr: io.Discard}) != nil || out.Len() < sampleBytes {
+	if s.encoderRun(ctx, Command{Path: s.hardware().ffmpeg, Args: args, Stdout: out, Stderr: io.Discard}) != nil || out.Len() < sampleBytes {
 		return nil
 	}
 	return out.Bytes()[:sampleBytes]

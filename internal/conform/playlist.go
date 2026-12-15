@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -26,17 +27,38 @@ func ComparePlaylist(a, b Response) Report {
 			return nil, fmt.Errorf("missing EXTM3U header")
 		}
 		tags := map[string]bool{}
+		waitingURI := false
 		for _, line := range lines[1:] {
 			line = strings.TrimSpace(line)
 			if line == "" {
 				continue
 			}
 			if strings.HasPrefix(line, "#EXT") {
-				tag := strings.SplitN(line, ":", 2)[0]
+				tag, value, _ := strings.Cut(line, ":")
+				switch tag {
+				case "#EXTINF", "#EXT-X-STREAM-INF":
+					if waitingURI {
+						return nil, fmt.Errorf("missing playlist URI")
+					}
+					waitingURI = true
+				}
+				if tag == "#EXTINF" {
+					duration, _, hasComma := strings.Cut(value, ",")
+					if _, err := strconv.ParseFloat(duration, 64); err != nil || !hasComma || strings.Trim(duration, "0123456789.") != "" {
+						return nil, fmt.Errorf("invalid segment duration")
+					}
+				}
 				tags[tag] = true
 			} else if !strings.HasPrefix(line, "#") {
+				if !waitingURI {
+					return nil, fmt.Errorf("playlist URI has no segment or variant")
+				}
+				waitingURI = false
 				tags["URI"] = true
 			}
+		}
+		if waitingURI {
+			return nil, fmt.Errorf("missing playlist URI")
 		}
 		return tags, nil
 	}

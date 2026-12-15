@@ -109,47 +109,51 @@ func (h Handler) qbMutation(w http.ResponseWriter, r *http.Request, c Connection
 }
 
 func (h Handler) qbJobs(w http.ResponseWriter, r *http.Request, c Connection, action string) {
-	jobs, err := h.Backend.List(r.Context(), c, core.ProtocolTorrent)
-	if err != nil {
-		clientError(w, err)
-		return
-	}
 	query := r.URL.Query()
-	out := []map[string]any{}
-	for _, job := range jobs {
-		if job.Failure != "" {
-			continue
+	filter := historyPage(query.Get("offset"), query.Get("limit"))
+	filter.CompletedOnly = true
+	if action == "torrents/info" {
+		filter.Category = query.Get("category")
+		if hashes := query.Get("hashes"); hashes != "" {
+			filter.IDs = strings.Split(strings.ToLower(hashes), "|")
 		}
-		if action != "torrents/info" {
-			if !strings.EqualFold(job.ID, query.Get("hash")) {
-				continue
-			}
-			if action == "torrents/properties" {
-				respond(w, map[string]any{"save_path": c.Path, "seeding_time": 0, "addition_date": time.Now().Unix()})
-				return
-			}
-			for i, file := range job.Files {
-				out = append(out, map[string]any{"index": i, "name": job.ID + "/" + job.Name + "/" + streamFilename(file.Name), "size": file.Size, "progress": 1, "priority": 1})
-			}
-			respond(w, out)
+	} else {
+		id := strings.ToLower(query.Get("hash"))
+		if !validID(id) {
+			http.NotFound(w, r)
 			return
 		}
-		if category := query.Get("category"); category != "" && category != job.Category {
-			continue
+		filter = HistoryFilter{IDs: []string{id}, Limit: 1, CompletedOnly: true}
+	}
+	jobs, err := h.Backend.History(r.Context(), c, core.ProtocolTorrent, filter)
+	if err != nil {
+		clientError(w, errDownloadHistory)
+		return
+	}
+	out := []map[string]any{}
+	if action != "torrents/info" {
+		if len(jobs) == 0 {
+			http.NotFound(w, r)
+			return
 		}
-		var size int64
-		for _, f := range job.Files {
-			size += f.Size
+		job := jobs[0]
+		if action == "torrents/properties" {
+			respond(w, map[string]any{"save_path": c.Path, "seeding_time": 0, "addition_date": time.Now().Unix()})
+			return
 		}
+		for i, file := range job.Files {
+			out = append(out, map[string]any{"index": i, "name": job.ID + "/" + job.Name + "/" + streamFilename(file.Name), "size": file.Size, "progress": 1, "priority": 1})
+		}
+		respond(w, out)
+		return
+	}
+	for _, job := range jobs {
+		size := job.byteSize()
 		out = append(out, map[string]any{
 			"hash": job.ID, "name": job.Name, "category": job.Category, "state": "pausedUP",
 			"save_path": c.Path, "content_path": job.Path, "size": size, "total_size": size,
 			"progress": 1, "amount_left": 0, "ratio": 0, "ratio_limit": 0, "eta": 0,
 		})
-	}
-	if action != "torrents/info" {
-		http.NotFound(w, r)
-		return
 	}
 	respond(w, out)
 }

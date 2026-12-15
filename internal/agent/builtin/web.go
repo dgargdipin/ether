@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // webClient reaches public web pages only. The SSRF guard refuses loopback,
@@ -114,14 +115,14 @@ func webFetch(ctx context.Context, raw string, limit int) (tools.Result, error) 
 	case strings.Contains(ctype, "html"):
 		text = htmlText(body)
 	case strings.HasPrefix(ctype, "text/"), strings.Contains(ctype, "json"), strings.Contains(ctype, "xml"),
-		strings.Contains(ctype, "mpegurl"), ctype == "" || ctype == "application/octet-stream" && isText(body):
+		strings.Contains(ctype, "mpegurl"), (ctype == "" || ctype == "application/octet-stream") && isText(body):
 		text = string(body)
 	default:
 		return tools.Result{}, tools.Userf("That address returned %s, which is not text.", ctype)
 	}
 	truncated := len(text) > limit
 	if truncated {
-		text = text[:limit]
+		text = textclip.Bytes(text, limit)
 	}
 	return tools.Result{Data: map[string]any{
 		"url": resp.Request.URL.String(), "status": resp.StatusCode, "contentType": ctype,

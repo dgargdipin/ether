@@ -51,7 +51,7 @@ func TestHardsubFixtures(t *testing.T) {
 		{"yellow", changing("h-30", "yellow"), true},
 	}
 	fp, fn, neg, pos := 0, 0, 0, 0
-	m := &Manager{runner: ExecRunner{}, ffmpeg: ff}
+	m := (&Manager{runner: ExecRunner{}}).setTestState(hardwareState{ffmpeg: ff})
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "fixture.mkv")

@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/homefilter"
 )
 
@@ -23,23 +25,152 @@ type arrangeCandidate struct {
 	explicitAlways bool
 }
 
-// arrangePage arranges rows under a page plan. def is the length when the
-// owner set none.
+// Legacy ranking can choose rows outside an explicit list.
+const (
+	legacyHomePicks    = 20
+	legacyLibraryPicks = 16
+)
+
+// arrangePage arranges rows under a page plan. def bounds legacy automatic picks.
 func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubContext, def int) []core.HomeRow {
-	return arrangePageWithSkips(rows, pl, user, hc, def, nil)
+	return dedupeComposedRows(arrangePageRows(rows, pl, user, hc, def), nil, true)
 }
 
-// arrangePageWithSkips arranges rows like arrangePage. Up Next keeps shows
-// that Continue Watching also lists: Vela reads the continuation from the
-// Next Up row, so the two rows overlap by design.
-func arrangePageWithSkips(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubContext, def int, _ core.RowPreviewObserver) []core.HomeRow {
-	return arrangePageRows(rows, pl, user, hc, def)
+// The engine drafts its own rows. Utility producers only meet after layout,
+// when we know which rows and titles the viewer can actually see.
+func dedupeComposedRows(rows []core.HomeRow, observe core.RowPreviewObserver, dedupeContinuation bool) []core.HomeRow {
+	return dedupeComposedRowsWithWindow(rows, observe, dedupeContinuation, 0)
+}
+
+func dedupeComposedRowsWithWindow(rows []core.HomeRow, observe core.RowPreviewObserver, dedupeContinuation bool, previewWindow int) []core.HomeRow {
+	resumeTitles := make(map[core.RatingKey]string)
+	resumeShows := make(map[core.RatingKey]string)
+	for _, row := range rows {
+		if !dedupeContinuation || row.Hidden || row.Kind != KindContinue {
+			continue
+		}
+		items := row.Items
+		if previewWindow > 0 {
+			items = items[:min(previewWindow, len(items))]
+		}
+		for _, title := range items {
+			resumeTitles[title.Key] = row.HubID
+			if key := title.EpisodeShowKey(); key != 0 && previewWindow == 0 {
+				resumeShows[key] = row.HubID
+			}
+		}
+	}
+
+	type claim struct {
+		hub          string
+		availability bool
+	}
+	earlier := make(map[core.RatingKey]claim)
+	for i := range rows {
+		row := &rows[i]
+		if row.Hidden || len(row.Items) == 0 {
+			continue
+		}
+		availability := isAvailabilityKind(row.Kind) || isAvailabilityHub(row.HubID)
+		// Ranked charts and personal progress retain their own item order.
+		ordinary := !row.Hub.RankedTop10 && !smallPersonalRow(row.Kind)
+		kept := withoutEarlierTitles(row, observe, func(title core.Title) string {
+			if row.Kind == KindUpNext && row.Look.SkipRepeats {
+				if duplicate := resumeTitles[title.Key]; duplicate != "" {
+					return duplicate
+				}
+				return resumeShows[title.EpisodeShowKey()]
+			}
+			if first, ok := earlier[title.Key]; ordinary && row.Look.SkipRepeats && ok && (availability || first.availability) {
+				return first.hub
+			}
+			return ""
+		})
+		visible := row.Items
+		if kept != nil {
+			visible = kept
+		}
+		for _, title := range visible {
+			if ordinary && (earlier[title.Key].hub == "" || availability && !earlier[title.Key].availability) {
+				earlier[title.Key] = claim{row.HubID, availability}
+			}
+		}
+		if kept == nil {
+			continue
+		}
+		row.Hub.ItemCount = max(len(kept), row.Hub.ItemCount-(len(row.Items)-len(kept)))
+		row.Items, row.Hub.Items, row.Hub.CollectionEdited = kept, kept, true
+		if len(kept) == 0 {
+			row.Hidden, row.HiddenCode, row.HiddenReason = true, "empty", duplicateRowReason
+			row.EmptyReason = "no-titles"
+		}
+	}
+	return rows
+}
+
+// Four posters make a useful shelf even when the row's full window is larger.
+const minDedupePosters = 4
+
+func supportsPosterBackfill(row core.HomeRow) bool {
+	if row.Personal || row.Hub.RankedTop10 || topTenRow(row.Kind) || smallPersonalRow(row.Kind) {
+		return false
+	}
+	switch row.Kind {
+	case KindWatchlist, KindTraktWatch, KindPlaylists, KindLive:
+		return false
+	}
+	return len(row.Items) > 0 && (row.Items[0].Type == core.TypeMovie || row.Items[0].Type == core.TypeShow)
+}
+
+// withoutEarlierTitles drafts from the visible row before trying its own
+// remaining candidates. A shelf that dedupe would make too thin keeps its
+// original titles. A nil result means the visible window did not change.
+func withoutEarlierTitles(row *core.HomeRow, observe core.RowPreviewObserver, earlier func(core.Title) string) []core.Title {
+	if !slices.ContainsFunc(row.Items, func(title core.Title) bool { return earlier(title) != "" }) {
+		return nil
+	}
+	limit := len(row.Items)
+	kept := make([]core.Title, 0, limit)
+	seen := make(map[core.RatingKey]bool, limit)
+	for _, items := range [][]core.Title{row.Items, row.Hub.Backfill} {
+		for _, title := range items {
+			if len(kept) == limit {
+				break
+			}
+			if !seen[title.Key] && earlier(title) == "" {
+				seen[title.Key] = true
+				kept = append(kept, title)
+			}
+		}
+	}
+	if limit >= minDedupePosters && len(kept) < minDedupePosters && supportsPosterBackfill(*row) {
+		return nil
+	}
+	if observe != nil {
+		for _, title := range row.Items {
+			if hub := earlier(title); hub != "" {
+				observe(row.HubID, title, "earlier_row", hub)
+			}
+		}
+	}
+	return kept
+}
+
+// Vela refreshes both progress purposes independently and uses Next Up to
+// choose episode actions. The console uses the same candidates for a preview
+// and can show the deduped shelves.
+func dedupeContinuationFor(ctx context.Context, protocol core.Protocol) bool {
+	_, preview := previewKey(ctx)
+	return preview || protocol != "vela"
 }
 
 func arrangePageRows(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubContext, def int) []core.HomeRow {
-	maxRows := pl.maxRows(hc.Device, def)
+	maxRows := def
 	if maxRows <= 0 {
 		maxRows = 14
+	}
+	if pl != nil && pl.page.ListOrder {
+		return arrangeListRows(rows, pl, user, hc, nil, nil)
 	}
 	var activeRows []core.HomeRow
 	for _, row := range rows {
@@ -102,10 +233,11 @@ func arrangePageRows(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubC
 			placements[c.r.HubID] = c.p
 		}
 	}
-	defaults := leadDefaults(eligible, placements, maxRows)
+	defaults := leadDefaults(eligible, placements)
 	for i := range pool {
 		c := &pool[i]
 		if fallback := defaults[c.r.HubID]; fallback != nil && pl.starterAuto(c.p) {
+			fallback.MinSlot = min(fallback.MinSlot, maxRows)
 			c.p = fallback
 			// Worded from its real neighbour once placed (etherPlacedWhy).
 			c.r.Why = whyFitLeads
@@ -254,14 +386,6 @@ func arrangePageRows(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubC
 		}
 	}
 	etherPlacedWhy(out)
-	for i, c := range pool {
-		if !used[i] {
-			c.r.Hidden = true
-			c.r.HiddenCode = "page_full"
-			c.r.HiddenReason = "May not show: the page is full"
-			hidden = append(hidden, c.r)
-		}
-	}
 	return append(out, hidden...)
 }
 
@@ -504,13 +628,21 @@ func applyRule(row *core.HomeRow, p *rule) {
 	if p.Look.Numbered != nil {
 		row.Hub.RankedTop10 = *p.Look.Numbered
 	}
-	if p.Name != "" {
+	if p.Name != "" && !(p.Source == KindWatchlist && row.Hub.TitleMessage != nil &&
+		(core.WatchlistHubAvailable(row.HubID) || core.WatchlistHubComing(row.HubID))) {
 		// A fan-out rule carries the name's template on each derived row;
 		// ordinary rows use the same owner-supplied name without expansion.
-		if name := fillLibraryName(p.Name, p.libraryName); name != "" {
+		if name := core.FillRowLibraryName(p.Name, p.libraryName); name != "" {
 			row.Title = name
 			row.Hub.Title = name
+			row.Hub.TitleMessage = nil
+			return
 		}
+	}
+	if p.libraryName != "" && isPreparedHomeTitleSource(p.Source) {
+		row.Title += " " + p.libraryName
+		row.Hub.Title = row.Title
+		row.Hub.TitleMessage = rowtext.Template("{row} {library}", "row", strings.TrimSuffix(row.Title, " "+p.libraryName), "library", p.libraryName)
 	}
 }
 
@@ -528,6 +660,11 @@ func hubKind(id string) string {
 		return KindRecentlyAdded
 	case id == "home.ondeck":
 		return KindUpNext
+	case isAvailabilityHub(id):
+		kind, _ := sourceOf(id, "")
+		return kind
+	case strings.HasPrefix(id, "recent.library.playlists."):
+		return KindLibraryPlaylists
 	case strings.Contains(id, "playlist"):
 		return KindPlaylists
 	}
@@ -560,7 +697,7 @@ func (e *Engine) FinalizeHome(ctx context.Context, user *core.User, hc core.HubC
 
 // finalizeHomeRows is shared by both wire-shaped and neutral adapters.
 func (e *Engine) finalizeHomeRows(ctx context.Context, user *core.User, hc core.HubContext, section string, rows []core.HomeRow) []core.HomeRow {
-	return e.finalizeHomeRowsWithDefault(ctx, user, hc, section, rows, 0)
+	return e.finalizeHomeRowsForSituation(ctx, user, hc, section, rows, core.HomeSituation{})
 }
 
 // pageSection resolves the section an app asks for: "" or "home", a
@@ -585,7 +722,7 @@ func (e *Engine) pageSection(section string, sectionID int) string {
 	return surfHome
 }
 
-func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.User, hc core.HubContext, section string, rows []core.HomeRow, defaultMaxRows int) []core.HomeRow {
+func (e *Engine) finalizeHomeRowsForSituation(ctx context.Context, user *core.User, hc core.HubContext, section string, rows []core.HomeRow, situation core.HomeSituation) []core.HomeRow {
 	ctx = core.WithCatalogViewer(ctx, user)
 	if user == nil {
 		user = &core.User{}
@@ -601,12 +738,12 @@ func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.Use
 		section = surfHome
 	}
 	pl := e.planFor(ctx, user.ID, section)
-	def := e.opts.MaxHomeRows
+	def := legacyHomePicks
 	if pl.key != core.PageHome {
-		def = e.opts.MaxSectionRows
+		def = legacyLibraryPicks
 	}
-	if defaultMaxRows > 0 {
-		def = defaultMaxRows
+	if lib, _, ok := pl.key.Library(); ok && !pl.saved && pl.libraries[lib].Plugin != "" {
+		def = 8 // Default automatic picks for plugin libraries without a saved list.
 	}
 	pl = e.pluginDefaultPlan(pl, rows)
 	for i := range rows {
@@ -621,14 +758,7 @@ func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.Use
 	// only titles this viewer could plausibly want (toppicks.go), unless the
 	// page pins it and so wants any available additions.
 	var taste *Taste
-	var model *userModel
-	if strings.EqualFold(hc.Product, "Vela") && user.ID > 0 {
-		if _, exclusions, err := e.exclusions(ctx, user); err == nil {
-			model = e.velaModelFor(user, hc.Now, exclusions)
-		}
-	} else {
-		model = e.modelFor(ctx, user, false)
-	}
+	model, _ := e.pageTasteModel(ctx, user, hc)
 	if model != nil {
 		taste = model.taste
 	}
@@ -640,7 +770,7 @@ func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.Use
 			curated := curateFeed(r, taste)
 			if curated.Hidden {
 				if !always && len(curated.Items) > 0 {
-					setMinimumDiagnostic(&curated, len(curated.Items), 3)
+					setMinimumDiagnostic(&curated, len(curated.Items), recentlyAddedMinItems)
 					kept = append(kept, curated)
 				}
 				if always {
@@ -663,8 +793,18 @@ func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.Use
 	}
 	rows = e.applyEtherCollections(ctx, pl, user, hc, kept)
 	rows = e.skipHomeUtilityTitles(ctx, user, hc, pl, rows)
+	var arranged []core.HomeRow
+	observe := core.ObserveSkippedRowTitles(ctx)
+	if pl.page.ListOrder {
+		unwatched := unwatchedRowCounts(ctx, user, hc, pl, rows, situation)
+		arranged = arrangeListRows(rows, pl, user.ID, hc, unwatched, observe)
+	} else {
+		arranged = arrangePageRows(rows, pl, user.ID, hc, def)
+	}
+	previewWindow, _ := ctx.Value(previewCardWindowKey{}).(int)
+	arranged = dedupeComposedRowsWithWindow(arranged, observe, dedupeContinuationFor(ctx, situation.Protocol), previewWindow)
 	out := []core.HomeRow{}
-	for _, row := range arrangePageWithSkips(rows, pl, user.ID, hc, def, core.ObserveSkippedRowTitles(ctx)) {
+	for _, row := range arranged {
 		if !row.Hidden {
 			out = append(out, row)
 		} else if diagnostics, ok := ctx.Value(pageDiagnosticsKey{}).(*[]core.HomeRow); ok && row.EmptyReason != "" {
@@ -672,6 +812,46 @@ func (e *Engine) finalizeHomeRowsWithDefault(ctx context.Context, user *core.Use
 		}
 	}
 	return out
+}
+
+// unwatchedRowCounts reports how many entries will survive Hide Watched.
+func unwatchedRowCounts(ctx context.Context, user *core.User, hc core.HubContext, pl *pagePlan, rows []core.HomeRow, situation core.HomeSituation) map[string]int {
+	counts := map[string]int{}
+	hideSuggestions := slices.ContainsFunc(pl.rules, func(r *rule) bool {
+		return r.Source == KindPickedByEther && r.Look.HideWatched && r.active(user.ID, hc)
+	})
+	var titles []core.Title
+	var filtered []core.HomeRow
+	for _, row := range rows {
+		p := pl.match(row)
+		if p != nil && (!p.Look.HideWatched || !p.active(user.ID, hc)) ||
+			p == nil && (!hideSuggestions || !pl.canFillSuggestion(row, user.ID, hc)) {
+			continue
+		}
+		if row.UnwatchedItemCount != nil {
+			counts[listRowIdentity(row)] = *row.UnwatchedItemCount
+		} else if len(row.Items) > 0 && situation.TitlesWatched != nil {
+			filtered = append(filtered, row)
+			titles = append(titles, row.Items...)
+		}
+	}
+	if len(titles) == 0 {
+		return counts
+	}
+	watched, err := situation.TitlesWatched(ctx, user, titles)
+	if err != nil {
+		return counts
+	}
+	for _, row := range filtered {
+		count := max(row.Hub.ItemCount, len(row.Items))
+		for _, title := range row.Items {
+			if watched[title.Key] {
+				count--
+			}
+		}
+		counts[listRowIdentity(row)] = count
+	}
+	return counts
 }
 
 // pluginDefaultPlan is a plugin library page the owner never saved: its
@@ -684,7 +864,7 @@ func (e *Engine) pluginDefaultPlan(pl *pagePlan, rows []core.HomeRow) *pagePlan 
 	if !isLibrary || pl.libraries[id].Plugin == "" {
 		return pl
 	}
-	page := core.RowPage{Key: pl.key, Rows: []core.Row{}}
+	page := core.RowPage{Key: pl.key, ListOrder: true, Rows: []core.Row{}}
 	for _, r := range rows {
 		src, param := sourceOf(r.HubID, r.Kind)
 		switch src {
@@ -719,35 +899,64 @@ func stableRowID(key core.PageKey, s string) string {
 	return string(out)
 }
 
-// HomeRowBudget returns the Home page length for a viewer and device.
-func (e *Engine) HomeRowBudget(ctx context.Context, user *core.User, hc core.HubContext) int {
-	ctx = core.WithCatalogViewer(ctx, user)
-	pl := e.planFor(ctx, userID(user), surfHome)
-	maxRows := pl.maxRows(hc.Device, e.opts.MaxHomeRows)
-	if maxRows <= 0 {
-		maxRows = 20
-	}
-	return maxRows
+// HomeRowEnabled checks whether Home shows an app-built row (Continue
+// Watching) for the viewer now.
+func (e *Engine) HomeRowEnabled(ctx context.Context, user *core.User, hc core.HubContext, id string) bool {
+	hc.SectionID = 0
+	return e.PageRowEnabled(ctx, user, hc, id)
 }
 
-// HomeRowEnabled checks whether Home shows an app-built row (Continue
-// Watching) for the viewer now, without slot or length constraints.
-func (e *Engine) HomeRowEnabled(ctx context.Context, user *core.User, hc core.HubContext, id string) bool {
+// HomeRowPinnedPosition returns a saved, active slot for the requesting viewer.
+func (e *Engine) HomeRowPinnedPosition(ctx context.Context, user *core.User, hc core.HubContext, id string) int {
 	ctx = core.WithCatalogViewer(ctx, user)
-	if user == nil {
-		user = &core.User{}
+	if hc.Now.IsZero() {
+		hc.Now = e.now()
+	}
+	hc.Now = hc.Now.In(e.loc)
+	viewer := userID(user)
+	plan := e.planFor(ctx, viewer, surfHome)
+	if !plan.saved {
+		return 0
+	}
+	row := plan.match(core.HomeRow{HubID: id, Kind: hubKind(id)})
+	if row == nil || row.Status != "always" || !row.active(viewer, hc) {
+		return 0
+	}
+	return row.Slot
+}
+
+// PageRowEnabled checks the configured visibility of a native activity row
+// without building the page or applying its row count.
+func (e *Engine) PageRowEnabled(ctx context.Context, user *core.User, hc core.HubContext, id string) bool {
+	ctx = core.WithCatalogViewer(ctx, user)
+	section := surfHome
+	if hc.SectionID > 0 {
+		section = librarySectionName(hc.SectionID)
 	}
 	if hc.Now.IsZero() {
 		hc.Now = e.now()
 	}
 	hc.Now = hc.Now.In(e.loc)
-	pl := e.planFor(ctx, user.ID, surfHome)
+	viewer := userID(user)
+	pl := e.planFor(ctx, viewer, section)
 	row := core.HomeRow{HubID: id, Kind: hubKind(id)}
+	pl = e.pluginDefaultPlan(pl, []core.HomeRow{row})
 	p := pl.match(row)
 	if p == nil {
-		return false
+		// On the default plugin page, the automatic Recently Added row
+		// can fill a suggestion slot even without an explicit rule.
+		libID, _, library := pl.key.Library()
+		return library && !pl.saved && pl.libraries[libID].Plugin != "" &&
+			strings.HasPrefix(id, "library.recent.")
 	}
-	return p.active(user.ID, hc)
+	return p.active(viewer, hc)
+}
+
+// PageUsesSuggestionSlots reports whether the renderer needs to pass title
+// membership for the shared layout to fill automatic slots.
+func (e *Engine) PageUsesSuggestionSlots(ctx context.Context, user *core.User, section string) bool {
+	plan := e.planFor(ctx, userID(user), section)
+	return plan.page.ListOrder && plan.listed[KindPickedByEther]
 }
 
 func (e *Engine) FinalizeNeutralHome(ctx context.Context, user *core.User, situation core.HomeSituation, section string, candidates []core.NeutralHomeRow) ([]core.NeutralHomeRow, error) {
@@ -762,16 +971,25 @@ func (e *Engine) FinalizeNeutralHomeFill(ctx context.Context, user *core.User, s
 
 func (e *Engine) finalizeNeutralHome(ctx context.Context, user *core.User, situation core.HomeSituation, section string, candidates []core.NeutralHomeRow, fill bool) ([]core.NeutralHomeRow, error) {
 	ctx = core.WithCatalogViewer(ctx, user)
-	hc := core.HubContext{Device: situation.Device, Daypart: situation.Daypart, Weekend: situation.Weekend, Now: situation.Now, SectionID: situation.LibraryID, Product: situation.Product, Platform: situation.Platform, SessionID: situation.SessionID, ClientID: situation.ClientID}
+	hc := core.HubContext{Daypart: situation.Daypart, Weekend: situation.Weekend, Now: situation.Now, SectionID: situation.LibraryID, Product: situation.Product, Platform: situation.Platform, SessionID: situation.SessionID, ClientID: situation.ClientID}
 	rows := make([]core.HomeRow, 0, len(candidates))
 	byID := make(map[string]core.NeutralHomeRow, len(candidates))
 	for _, candidate := range candidates {
+		id := candidate.ProducerID
+		if id == "" {
+			id = candidate.ID
+		}
 		kind := candidate.Kind
 		if kind == "" {
-			kind = hubKind(candidate.ID)
+			kind = hubKind(id)
 		}
-		h := core.Hub{ID: candidate.ID, CollectionEdited: candidate.CollectionEdited, Title: candidate.Title, Type: candidate.Type, Items: candidate.Items, ItemCount: candidate.ItemCount, PreviewOnFocus: candidate.PreviewOnFocus, RankedTop10: candidate.RankedTop10}
-		rows = append(rows, core.HomeRow{HubID: candidate.ID, Title: candidate.Title, Kind: kind, Source: core.RowSourcePrecomposed, Items: candidate.Items, Hub: h})
+		items := candidate.Items
+		h := core.Hub{ID: id, CollectionEdited: candidate.CollectionEdited, Title: candidate.Title, TitleMessage: candidate.TitleMessage, Type: candidate.Type, Items: items, ItemCount: candidate.ItemCount, PreviewOnFocus: candidate.PreviewOnFocus, RankedTop10: candidate.RankedTop10}
+		if candidate.ItemLimit > 0 && len(items) > candidate.ItemLimit {
+			h.Items, h.Backfill = items[:candidate.ItemLimit], items[candidate.ItemLimit:]
+			h.ItemCount = candidate.ItemLimit
+		}
+		rows = append(rows, core.HomeRow{HubID: id, ProjectionID: candidateProjectionID(candidate), UnwatchedItemCount: candidate.UnwatchedItemCount, Title: candidate.Title, Kind: kind, Source: core.RowSourcePrecomposed, Items: h.Items, Hub: h})
 		byID[candidate.ID] = candidate
 	}
 	var arranged []core.HomeRow
@@ -780,28 +998,34 @@ func (e *Engine) finalizeNeutralHome(ctx context.Context, user *core.User, situa
 			return nil, core.ErrUnauthorized
 		}
 		hc.Now = hc.Now.In(e.loc)
-		for _, row := range arrangePage(rows, e.planFor(ctx, user.ID, section), user.ID, hc, e.opts.MaxHomeRows) {
+		placed := arrangePageRows(rows, e.planFor(ctx, user.ID, section), user.ID, hc, legacyHomePicks)
+		for _, row := range dedupeComposedRows(placed, nil, dedupeContinuationFor(ctx, situation.Protocol)) {
 			if !row.Hidden {
 				arranged = append(arranged, row)
 			}
 		}
 	} else {
-		arranged = e.finalizeHomeRowsWithDefault(ctx, user, hc, section, rows, situation.DefaultMaxRows)
+		arranged = e.finalizeHomeRowsForSituation(ctx, user, hc, section, rows, situation)
 	}
 	libs := e.presentationLibraries(ctx)
+	_, tab, _ := e.pageKeyFor(ctx, section).Library()
 	if !fill && user != nil {
 		arranged = e.withSurfaceRows(ctx, arranged, e.planFor(ctx, user.ID, section), user.ID, hc, byID)
 	}
 	out := make([]core.NeutralHomeRow, 0, len(arranged))
 	for _, row := range arranged {
-		candidate, ok := byID[row.HubID]
+		id := row.HubID
+		if row.ProjectionID != "" {
+			id = row.ProjectionID
+		}
+		candidate, ok := byID[id]
 		if !ok {
 			if row.Kind != SourceSurface {
 				continue
 			}
 			candidate = core.NeutralHomeRow{ID: row.HubID, Title: row.Title, Kind: SourceSurface}
 		}
-		if row.Hub.CollectionEdited || (row.Kind == KindContinue || row.Kind == KindRecentlyAdded) && len(candidate.Items) != len(row.Items) {
+		if candidate.ItemLimit > 0 || row.Hub.CollectionEdited || (row.Kind == KindContinue || row.Kind == KindRecentlyAdded) && len(candidate.Items) != len(row.Items) {
 			candidate.Items, candidate.ItemCount = row.Items, row.Hub.ItemCount
 			candidate.CollectionEdited = true
 		}
@@ -811,9 +1035,9 @@ func (e *Engine) finalizeNeutralHome(ctx context.Context, user *core.User, situa
 		candidate.Always = row.Mode == core.PlacementPinned
 		candidate.Style = row.Look.Style
 		candidate.HideWatched = row.Look.HideWatched
-		candidate.Title = row.Title
+		candidate.Title, candidate.TitleMessage = row.Title, row.Hub.TitleMessage
 		own := candidate.Present
-		candidate.Present = presentationFor(row, libs, situation.LibraryID)
+		candidate.Present = presentationFor(row, libs, situation.LibraryID, tab)
 		// The row's own default look (a plugin shelf's declared layout)
 		// applies when the page leaves the look to the source.
 		if candidate.Present.Layout == "" {
@@ -827,10 +1051,16 @@ func (e *Engine) finalizeNeutralHome(ctx context.Context, user *core.User, situa
 	return out, nil
 }
 
+func candidateProjectionID(candidate core.NeutralHomeRow) string {
+	if candidate.ProducerID != "" {
+		return candidate.ID
+	}
+	return ""
+}
+
 // withSurfaceRows inserts the page's plugin surface rows (stubs Vela draws
-// from the plugin's document) at their page positions. They are not
-// counted toward the page length and nothing dedupes or filters them; the
-// apps drop the ones a viewer or app may not see.
+// from the plugin's document) at their page positions. Apps filter the
+// surfaces they cannot draw.
 func (e *Engine) withSurfaceRows(ctx context.Context, rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubContext, existing map[string]core.NeutralHomeRow) []core.HomeRow {
 	if pl == nil || e.opts.Surfaces == nil || !pl.listed[SourceSurface] {
 		return rows
@@ -840,7 +1070,8 @@ func (e *Engine) withSurfaceRows(ctx context.Context, rows []core.HomeRow, pl *p
 		byKey[s.Plugin+":"+s.ID] = s
 	}
 	for _, r := range pl.rules {
-		if r.Source != SourceSurface || r.row == nil || !r.active(user, hc) || pl.onlyFixed() && r.Mode != core.PlacementPinned {
+		// A list-order page has no pinned rows; a hidden row is already inactive.
+		if r.Source != SourceSurface || r.row == nil || !r.active(user, hc) || pl.onlyFixed() && !pl.page.ListOrder && r.Mode != core.PlacementPinned {
 			continue
 		}
 		key := r.row.Source.Param("surface", "")
@@ -869,6 +1100,20 @@ func (e *Engine) withSurfaceRows(ctx context.Context, rows []core.HomeRow, pl *p
 		rows = append(rows[:at], append([]core.HomeRow{row}, rows[at:]...)...)
 	}
 	// Pinned positions count the surface rows too.
+	if pl.page.ListOrder {
+		// The plan is read again after arranging; a row an owner save removed
+		// in between has no rule and keeps its place at the end.
+		order := func(row core.HomeRow) int {
+			if r := pl.byRow[row.RowID]; r != nil {
+				return r.Order
+			}
+			return math.MaxInt32
+		}
+		slices.SortStableFunc(rows, func(a, b core.HomeRow) int {
+			return order(a) - order(b)
+		})
+		return rows
+	}
 	return pinToPositions(rows, pl)
 }
 
@@ -881,12 +1126,13 @@ func (e *Engine) presentationLibraries(ctx context.Context) map[core.LibraryID]c
 }
 
 // presentationFor is how previews and apps should draw an arranged row.
-func presentationFor(row core.HomeRow, libs map[core.LibraryID]core.PageLibrary, pageLibrary int) core.RowPresentation {
+func presentationFor(row core.HomeRow, libs map[core.LibraryID]core.PageLibrary, pageLibrary int, pageTab string) core.RowPresentation {
 	if row.Present.Surface != nil {
 		return row.Present
 	}
 	p := core.RowPresentation{RowID: row.RowID, Layout: row.Look.Style, Card: row.Look.Card, Personal: row.Personal,
-		Library: row.Library, Numbered: row.Hub.RankedTop10, Trailer: row.Hub.PreviewOnFocus, HideWatched: row.Look.HideWatched}
+		Library: row.Library, Numbered: row.Hub.RankedTop10, Trailer: row.Hub.PreviewOnFocus, HideWatched: row.Look.HideWatched,
+		HideEpisodeCount: row.Look.EpisodeCount != nil && !*row.Look.EpisodeCount}
 	if p.Card == "" && (row.Kind == KindContinue || row.Kind == KindUpNext) &&
 		slices.ContainsFunc(row.Items, func(item core.Title) bool { return item.Type == core.TypeEpisode }) {
 		p.Card = "landscape"
@@ -894,6 +1140,14 @@ func presentationFor(row core.HomeRow, libs map[core.LibraryID]core.PageLibrary,
 	lib := row.Library
 	if lib == 0 {
 		lib = core.LibraryID(pageLibrary)
+	}
+	if p.Card == "" && pageTab != "" {
+		for _, tab := range libs[core.LibraryID(pageLibrary)].RowsTabs {
+			if tab.Key == pageTab {
+				p.Card = tab.Card
+				break
+			}
+		}
 	}
 	if l, ok := libs[lib]; ok {
 		p.Experience = l.Experience
@@ -949,16 +1203,10 @@ func (e *Engine) LibraryUtilityHubs(ctx context.Context, user *core.User, media 
 		return nil
 	}
 	var out []core.Hub
-	for _, row := range e.libraryUtilityRows(ctx, user, media, hc.SectionID, max(1, limit), allow) {
-		if p := pl.match(row); p != nil && p.active(user.ID, hc) {
-			out = append(out, row.Hub)
-		}
+	for _, row := range e.utilityRowsForPlan(ctx, user, media, hc, max(1, limit), allow, pl) {
+		out = append(out, row.Hub)
 	}
 	return out
-}
-
-func (e *Engine) LayoutDefaults() map[string]int {
-	return map[string]int{"home": e.opts.MaxHomeRows, "library": e.opts.MaxSectionRows}
 }
 
 // HubItemsFor resolves a specific hub by identifier from the viewer's warm
@@ -987,39 +1235,35 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 		section = core.TypeMovie
 	case strings.HasPrefix(id, "tv."):
 		section = core.TypeShow
+	case hc.SectionID > 0:
+		section, _ = e.sectionMediaType(ctx, hc.SectionID)
 	}
 	if section != "" && hc.SectionID == 0 {
 		hc.SectionID = e.firstSectionID(ctx, section)
 	}
 	pl := e.planFor(ctx, user.ID, e.sectionFor(section, hc))
-	var selected *userModel
-	if strings.EqualFold(hc.Product, "Vela") && user.ID > 0 {
-		selected = e.velaModelFor(&user, hc.Now, exclusionSig)
-	}
+	selected, shared := e.modelForPage(ctx, &user, hc, exclusionSig)
 	owner, _ := e.ownerRows(ctx, &user, hc, section, pl, false, selected)
-	e.mu.Lock()
-	m := e.models[user.ID]
-	gm := e.models[genericID]
-	e.mu.Unlock()
-	models := []*userModel{}
-	if m != nil {
-		models = append(models, m)
-	}
-	if gm != nil && gm != m {
-		models = append(models, gm)
-	}
-	if len(models) == 0 {
-		if fm := e.modelFor(ctx, &user, false); fm != nil {
-			models = append(models, fm)
-		}
+	models := []*userModel{selected}
+	if shared != nil && shared != selected {
+		models = append(models, shared)
 	}
 	day := dayOf(hc.Now, e.loc)
 	intent, _ := e.intentFor(user.ID, hc.Now)
 	tune := resolveTuning(pl)
 	allowed := e.allowedFor(&user)
+	var scopedLibrary core.LibraryID
+	if hc.HomeScoped {
+		scopedLibrary = core.LibraryID(hc.SectionID)
+	}
 	for _, mod := range models {
+		if mod == nil {
+			continue
+		}
+		mod, _ = withSharedChart(mod, shared)
+		mod, _, _ = e.libraryCandidates(ctx, &user, section, hc, mod)
 		a := &assembly{visit: int64(day), plan: pl, model: mod, user: user, hc: hc, section: section, limit: limit,
-			owner:   append(append([]*candRow{}, owner...), e.pageRows(ctx, pl, mod, owner, &user, section)...),
+			owner:   append(append([]*candRow{}, owner...), e.pageRows(ctx, pl, mod, owner, &user, section, scopedLibrary)...),
 			allowed: allowed, excluded: excluded, day: day, intent: intent, tune: &tune,
 			metadataRows: func(kind string) bool { return e.metadataRowAvailable(kind, section) }}
 		cands := append(append([]*candRow{}, mod.rows...), a.owner...)
@@ -1028,15 +1272,23 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 				continue
 			}
 			rule := pl.match(core.HomeRow{HubID: id, Kind: c.kind})
-			if rule == nil || !rule.active(user.ID, hc) {
+			if rule == nil && !pl.canFillSuggestion(core.HomeRow{HubID: id, Kind: c.kind}, user.ID, hc) || rule != nil && !rule.active(user.ID, hc) {
 				continue
 			}
-			a.hidden = e.hubHiddenTitles(ctx, &user, c)
+			var library core.LibraryID
+			if section != "" {
+				library = core.LibraryID(hc.SectionID)
+			}
+			hidden, err := e.hubHiddenTitles(ctx, &user, c, library)
+			if err != nil {
+				return core.Hub{}, false
+			}
+			a.hidden = hidden
 			items := a.contextItems(c)
 			if len(items) == 0 {
 				continue
 			}
-			if section != "" && hc.SectionID > 0 && e.opts.LibraryMembers != nil {
+			if hc.SectionID > 0 && e.opts.LibraryMembers != nil {
 				keys := make([]core.RatingKey, len(items))
 				for i, it := range items {
 					keys[i] = it.t.Key
@@ -1073,6 +1325,9 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 				items = items[:limitN]
 			}
 			hr := a.homeRow(&rankedRow{c: c, items: items, hubID: id}, items, more)
+			if rule := pl.match(hr); rule != nil {
+				applyRule(&hr, rule)
+			}
 			return hr.Hub, len(hr.Items) > 0
 		}
 	}
@@ -1104,33 +1359,39 @@ func (e *Engine) WatchlistRows(ctx context.Context, viewer *core.User) []core.Ro
 	return rows
 }
 
-// hubHiddenTitles applies availability and the viewer policy to the full
-// fallback row before contextItems ranks and limits it.
-func (e *Engine) hubHiddenTitles(ctx context.Context, viewer *core.User, row *candRow) map[core.RatingKey]bool {
-	if e.opts.FilterAvailable == nil && e.opts.Allowed == nil {
-		return nil
+// hubHiddenTitles applies library membership, availability and viewer policy
+// to the fallback row before contextItems ranks and limits it.
+func (e *Engine) hubHiddenTitles(ctx context.Context, viewer *core.User, row *candRow, library core.LibraryID) (map[core.RatingKey]bool, error) {
+	checkLibrary := library > 0 && e.opts.LibraryMembers != nil
+	if e.opts.FilterAvailable == nil && e.opts.Allowed == nil && !checkLibrary {
+		return nil, nil
 	}
-	var pool []core.Title
-	for _, item := range row.items {
-		pool = append(pool, item.t)
-	}
-	for _, items := range row.typed {
-		for _, item := range items {
-			pool = append(pool, item.t)
-		}
-	}
+	pool := row.candidateTitles(nil)
 	var available map[core.RatingKey]bool
 	if e.opts.FilterAvailable != nil {
 		available = homefilter.Allowed(ctx, pool, e.opts.FilterAvailable)
 	}
+	var members map[core.RatingKey]bool
+	var scoped bool
+	if checkLibrary {
+		keys := make([]core.RatingKey, 0, len(pool))
+		for _, title := range pool {
+			keys = append(keys, title.Key)
+		}
+		var err error
+		members, _, scoped, err = e.opts.LibraryMembers(ctx, library, keys)
+		if err != nil {
+			return nil, err
+		}
+	}
 	hidden := make(map[core.RatingKey]bool)
 	for i := range pool {
 		t := &pool[i]
-		if (e.opts.FilterAvailable != nil && !available[t.Key]) || (e.opts.Allowed != nil && !e.opts.Allowed(viewer, t)) {
+		if scoped && !members[t.Key] || (e.opts.FilterAvailable != nil && !available[t.Key]) || (e.opts.Allowed != nil && !e.opts.Allowed(viewer, t)) {
 			hidden[t.Key] = true
 		}
 	}
-	return hidden
+	return hidden, nil
 }
 
 // tvDiscoveryHubs loads only the rows configured on this exact TV library tab.

@@ -38,7 +38,7 @@ func largeFacetTestDecl() plugins.MediaKindMeta {
 
 func TestBrowseTallyTotalsAndCountCacheInvalidation(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	defer s.Close()
 
 	const libID core.LibraryID = 71
@@ -219,7 +219,7 @@ func TestBrowseTallyTotalsAndCountCacheInvalidation(t *testing.T) {
 
 func TestLargeFacetDrivesFromSortIndexAndMatchesFieldDrivenOrder(t *testing.T) {
 	ctx := context.Background()
-	s, db := openTestService(t, Options{})
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 	defer s.Close()
 
 	const libID core.LibraryID = 72

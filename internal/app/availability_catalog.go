@@ -14,9 +14,10 @@ import (
 type availabilityCatalog struct {
 	*catalog.Catalog
 	availability *availability.Service
-	// stepAside is set on the Plex surface only: its section pages read this
-	// catalogue directly, so held titles are excluded here in SQL.
+	// Section pages that read this catalogue directly exclude held titles in SQL.
 	stepAside *experience.StepAside
+	app       *App
+	protocol  core.Protocol
 }
 
 func (c *availabilityCatalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
@@ -34,20 +35,24 @@ func (c *availabilityCatalog) Browse(ctx context.Context, q core.BrowseQuery) (c
 		return core.Page{}, err
 	}
 	q.Filter = c.withStepAside(ctx, q.Filter)
+	if q.Filter.Type == core.TypeEpisode && c.app != nil && c.app.episodeorder != nil {
+		if uid := core.CatalogViewerID(ctx); uid > 0 {
+			hidden, err := c.app.episodeorder.HiddenSpecials(ctx, &core.User{ID: uid})
+			if err != nil {
+				return core.Page{}, err
+			}
+			q.Filter.ExcludeKeys = append(append([]core.RatingKey(nil), q.Filter.ExcludeKeys...), hidden...)
+		}
+		ctx = core.WithPublishedAvailability(ctx)
+	}
 	return c.Catalog.Browse(ctx, q)
 }
 
-// withStepAside excludes the titles a step-aside Plex Media Server holds
-// (Plex surface only), keeping what the viewer has in progress on Ether.
+// withStepAside excludes titles held on matching servers while keeping what
+// the viewer has in progress on Ether.
 func (c *availabilityCatalog) withStepAside(ctx context.Context, f core.Filter) core.Filter {
-	if c.stepAside == nil {
-		return f
-	}
-	switch f.Type {
-	case core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode:
-		if keys, active := c.stepAside.ExcludedKeys(ctx, nil, f.Type); active && len(keys) > 0 {
-			f.ExcludeKeys = append(append([]core.RatingKey(nil), f.ExcludeKeys...), keys...)
-		}
+	if c.app != nil {
+		return c.app.mediaServerFilter(ctx, f, c.stepAside, c.protocol)
 	}
 	return f
 }
@@ -73,14 +78,33 @@ func (c *availabilityCatalog) Children(ctx context.Context, k core.RatingKey) ([
 	if e != nil {
 		return nil, e
 	}
-	return c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts)), nil
+	return c.stepAside.FilterTV(ctx, c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts))), nil
 }
+
+func (c *availabilityCatalog) GatedEpisodes(ctx context.Context, episodes []core.Title) []core.Title {
+	available := c.availability.FilterDiscovery(core.WithPublishedAvailability(ctx), episodes)
+	if len(available) == len(episodes) {
+		return nil
+	}
+	seen := make(map[core.RatingKey]bool, len(available))
+	for _, ep := range available {
+		seen[ep.Key] = true
+	}
+	var waiting []core.Title
+	for _, ep := range episodes {
+		if !seen[ep.Key] {
+			waiting = append(waiting, ep)
+		}
+	}
+	return c.stepAside.FilterTV(ctx, c.Catalog.FilterVisibility(ctx, waiting))
+}
+
 func (c *availabilityCatalog) Grandchildren(ctx context.Context, k core.RatingKey) ([]core.Title, error) {
 	ts, e := c.Catalog.Grandchildren(ctx, k)
 	if e != nil {
 		return nil, e
 	}
-	return c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts)), nil
+	return c.stepAside.FilterTV(ctx, c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts))), nil
 }
 func (c *availabilityCatalog) Search(ctx context.Context, q string, types []core.MediaType, n int) ([]core.Title, error) {
 	gf, err := c.availability.PagingFilter(ctx, core.Filter{})
@@ -91,7 +115,7 @@ func (c *availabilityCatalog) Search(ctx context.Context, q string, types []core
 	if e != nil {
 		return nil, e
 	}
-	return c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts)), nil
+	return c.stepAside.FilterTV(ctx, c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts))), nil
 }
 func (c *availabilityCatalog) PeopleTitles(ctx context.Context, viewer *core.User, q string, n int) ([]core.Title, error) {
 	gf, err := c.availability.PagingFilter(ctx, core.Filter{})
@@ -102,5 +126,5 @@ func (c *availabilityCatalog) PeopleTitles(ctx context.Context, viewer *core.Use
 	if e != nil {
 		return nil, e
 	}
-	return c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts)), nil
+	return c.stepAside.FilterTV(ctx, c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts))), nil
 }

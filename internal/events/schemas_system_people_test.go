@@ -33,7 +33,7 @@ func TestSystemPeopleBuiltinSchemasComplete(t *testing.T) {
 		{EventLibraryWatchlistSynced, "library", false, nil, nil},
 		{EventLibraryMetadataFailed, "library", false, nil, nil},
 
-		// Viewer (12)
+		// Viewer (13)
 		{EventViewerAccountJoined, "viewer", false, []string{"viewer.added", "user.joined"}, []string{"username"}},
 		{EventViewerAccountDeactivated, "viewer", false, nil, []string{"username"}},
 		{EventViewerAccountMerged, "viewer", false, nil, nil},
@@ -46,6 +46,7 @@ func TestSystemPeopleBuiltinSchemasComplete(t *testing.T) {
 		{EventViewerWatchUnwatched, "viewer", false, nil, []string{"username"}},
 		{EventViewerWatchProgress, "viewer", false, nil, []string{"username"}},
 		{EventViewerRatingSubmitted, "viewer", false, nil, []string{"username"}},
+		{EventViewerReleaseReported, "viewer", false, []string{"viewer.reported"}, []string{"username", "note"}},
 
 		// Auth (9)
 		{EventAuthLoginSucceeded, "auth", false, nil, []string{"username", "remoteIP"}},
@@ -186,8 +187,8 @@ func TestSystemPeopleSchemasPublishThroughBus(t *testing.T) {
 			count++
 		}
 	}
-	if count != 62 {
-		t.Fatalf("published %d domain events, want 62", count)
+	if count != 65 {
+		t.Fatalf("published %d domain events, want 65", count)
 	}
 	for _, d := range domains {
 		for _, s := range reg.ListByDomain(d) {

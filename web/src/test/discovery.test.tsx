@@ -102,9 +102,9 @@ const puts = (fake: Parameters<typeof calls>[0], path: string) =>
     .map((c) => c.body);
 
 /** Extra endpoints for whole-app renders of the Metadata page. */
-function metadataRoutes() {
+function metadataRoutes(enabled = false) {
   let ratings = {
-    enabled: false,
+    enabled,
     provider: "omdb",
     apiKey: "",
     critic: "tomatoes",
@@ -208,7 +208,7 @@ describe("Watchlists (Viewers)", () => {
     ).toBeInTheDocument();
   });
 
-  it("summarizes Plex friends' watchlists in a collapsible panel and filters rate-limited friends", async () => {
+  it("summarizes Plex friends' watchlists in a drawer and filters rate-limited friends", async () => {
     const { fake } = renderAppWith(
       "/viewers/watchlists",
       discoveryRoutes({
@@ -248,6 +248,7 @@ describe("Watchlists (Viewers)", () => {
     await waitFor(() => expect(calls(fake, "POST", "/discovery/friends/sync")).toHaveLength(1));
 
     fireEvent.click(screen.getByRole("button", { name: /Show friends \(2\)/ }));
+    expect(screen.getByRole("dialog", { name: "Plex friends' watchlists" })).toBeInTheDocument();
     expect(screen.getByText("deharryson1")).toBeInTheDocument();
     expect(screen.getByText("ehr.jm")).toBeInTheDocument();
 
@@ -302,12 +303,7 @@ describe("Language model features (Integrations)", () => {
     const { fake } = renderAppWith("/services/llm", discoveryRoutes());
     const search = await screen.findByLabelText("Natural-language search", {}, WAIT);
     expect(search).not.toBeChecked();
-    expect(screen.getByText(/A viewer runs that search/)).toBeInTheDocument();
-    expect(screen.getAllByText("Uses your language model — connected ✓").length).toBeGreaterThan(0);
-    expect(screen.getByRole("link", { name: "Needs speech-to-text → Set up" })).toHaveAttribute(
-      "href",
-      "/services/llm#speech-to-text",
-    );
+    expect(screen.getByText("Needs speech-to-text")).toBeInTheDocument();
     expect(screen.queryByText(/Nothing here runs on a schedule/)).toBeNull();
     fireEvent.click(search);
     fireEvent.click(screen.getByLabelText("Translate subtitles"));
@@ -329,8 +325,8 @@ describe("Language model features (Integrations)", () => {
 
 describe("Metadata › Ratings", () => {
   it("edits rating sources in place and checks a title's badges", async () => {
-    const { fake } = renderAppWith("/metadata/ratings", metadataRoutes());
-    const toggle = await screen.findByLabelText("External ratings", {}, WAIT);
+    const { fake } = renderAppWith("/metadata/ratings", metadataRoutes(true));
+    await screen.findByRole("heading", { name: "Rating sources" }, WAIT);
     expect(screen.queryByRole("complementary", { name: "Metadata controls" })).toBeNull();
     const sources = screen.getByRole("heading", { name: "Rating sources" }).closest("section")!;
     const badges = screen.getByRole("region", { name: "Title badges" });
@@ -340,17 +336,9 @@ describe("Metadata › Ratings", () => {
     expect(screen.queryByRole("button", { name: /Edit rating sources/ })).toBeNull();
     expect(screen.queryByLabelText("Viewer")).toBeNull();
     expect(screen.queryByRole("region", { name: "Plex rating fields" })).toBeNull();
-    expect(screen.getByText("Off: apps show the catalogue rating.")).toBeInTheDocument();
-    fireEvent.click(toggle);
-    expect(screen.getByText("On: apps show the scores chosen below.")).toBeInTheDocument();
-    expect(screen.queryByText("Off: apps show the catalogue rating.")).toBeNull();
-    expect(screen.queryByLabelText("Provider")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
-    expect(
-      screen
-        .getAllByRole("link", { name: "Integrations" })
-        .map((link) => link.getAttribute("href")),
-    ).toContain("/services/ratings");
+    expect(screen.queryByLabelText("External ratings")).toBeNull();
+    expect(screen.queryByLabelText("Provider")).toBeNull();
+    expect(screen.queryByLabelText("API key")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Plex rating" }));
     fireEvent.click(await screen.findByRole("option", { name: "IMDb" }, WAIT));
     fireEvent.click(await screen.findByRole("button", { name: "Save changes" }));
@@ -361,11 +349,6 @@ describe("Metadata › Ratings", () => {
         apiKey: "",
       }),
     );
-    expect(await screen.findByRole("link", { name: /^(OMDb|MDBList) connected$/ })).toHaveAttribute(
-      "href",
-      "/services/ratings",
-    );
-
     const name = fake.catalog[0]!.title;
     fireEvent.change(within(badges).getByLabelText("Search titles"), {
       target: { value: name },

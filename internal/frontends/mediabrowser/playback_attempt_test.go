@@ -118,7 +118,7 @@ func TestPlaybackInfoCancellationReachesAttemptTelemetry(t *testing.T) {
 			select {
 			case ev := <-attempts:
 				if p := ev.Session; p == nil || p.Key != key || p.Client.Protocol != tc.protocol || p.ClientID != frontend.PlaybackClientID(tc.protocol, "test-device") ||
-					p.Experience == nil || p.Experience.AttemptMS == nil || ev.Error != context.Canceled.Error() {
+					p.Experience == nil || p.Experience.AttemptMS == nil || ev.Error != playback.OwnerError(context.Canceled) {
 					t.Fatalf("unexpected attempt: %+v", ev)
 				}
 			case <-ctx.Done():

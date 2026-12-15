@@ -5,14 +5,24 @@ import { Drawer } from "../../../components/Drawer";
 import { Field } from "../../../components/fields";
 import { getLocale, t } from "../../../i18n";
 import { apiFetch } from "../../../lib/api";
+import { useAsync } from "../../../lib/hooks";
 import {
   builtinMetadataSources,
+  metadataSources,
   type EpisodeOrder,
   type EpisodeOrderDetails,
   type EpisodeOrderProvenance,
+  type MetadataSource,
 } from "../../../lib/metadataSources";
 
-function orderLabel(order: EpisodeOrder) {
+function sourceNameFor(sourceId: string, sources?: MetadataSource[]) {
+  if (sourceId === "tmdb" || sourceId === "tvdb") {
+    return builtinMetadataSources[sourceId].name;
+  }
+  return sources?.find((entry) => entry.id === sourceId)?.name;
+}
+
+function orderLabel(order: EpisodeOrder, sources?: MetadataSource[]) {
   if (order.source === "tmdb") {
     if (order.kind === "aired") return t("TMDB aired order");
     if (order.kind.startsWith("group:")) {
@@ -26,28 +36,39 @@ function orderLabel(order: EpisodeOrder) {
     if (order.kind === "dvd") return t("TheTVDB DVD");
     if (order.kind === "absolute") return t("TheTVDB absolute");
   }
-  return order.label ?? order.source;
-}
-
-function sourceLabel(order: EpisodeOrder) {
-  if (order.source === "tmdb" || order.source === "tvdb") {
-    return builtinMetadataSources[order.source].name;
+  const name = sourceNameFor(order.source, sources);
+  if (name) {
+    const kindLabel =
+      order.label && order.label !== name
+        ? order.label
+        : order.kind === "aired" || order.kind === "official"
+          ? t("Aired order")
+          : order.kind === "dvd"
+            ? t("DVD")
+            : order.kind === "absolute"
+              ? t("Absolute")
+              : order.kind;
+    return [name, kindLabel].join(" · ");
   }
   return order.label ?? order.source;
 }
 
-function libraryReason(details: EpisodeOrderProvenance) {
-  const order = orderLabel(details.libraryDefault);
+function sourceLabel(order: EpisodeOrder, sources?: MetadataSource[]) {
+  return sourceNameFor(order.source, sources) ?? order.label ?? order.source;
+}
+
+function libraryReason(details: EpisodeOrderProvenance, sources?: MetadataSource[]) {
+  const order = orderLabel(details.libraryDefault, sources);
   if (!order) return t("No source configured");
   return details.libraryName
     ? t("{order}, from the {library} library", { order, library: details.libraryName })
     : t("Library default ({source})", { source: order });
 }
 
-export function episodeOrderReason(details: EpisodeOrderProvenance) {
+export function episodeOrderReason(details: EpisodeOrderProvenance, sources?: MetadataSource[]) {
   return details.override
-    ? t("{order}, set for this show", { order: orderLabel(details.effective) })
-    : libraryReason(details);
+    ? t("{order}, set for this show", { order: orderLabel(details.effective, sources) })
+    : libraryReason(details, sources);
 }
 
 function orderKey(order: EpisodeOrder | null | undefined) {
@@ -70,9 +91,10 @@ export function TitleEpisodeOrder({
   const [selection, setSelection] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
+  const sources = useAsync(metadataSources, []).data ?? undefined;
   const current = orderKey(details.override);
-  const defaultSource = sourceLabel(details.libraryDefault);
-  const reason = episodeOrderReason(details);
+  const defaultSource = sourceLabel(details.libraryDefault, sources);
+  const reason = episodeOrderReason(details, sources);
   const value = selection ?? current;
   const chosen = details.options.find((option) => orderKey(option) === value);
   const gap = details.gap && details.gap.count > 0 ? details.gap : null;
@@ -111,7 +133,7 @@ export function TitleEpisodeOrder({
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2">
           <p>
             {t("{source} lists more episodes ({count}). Use this order for this show?", {
-              source: sourceLabel(gap.order),
+              source: sourceLabel(gap.order, sources),
               count: new Intl.NumberFormat(getLocale()).format(gap.count),
             })}
           </p>
@@ -148,7 +170,7 @@ export function TitleEpisodeOrder({
           <div className="space-y-3">
             <Field
               label={t("Episode order")}
-              hint={details.override ? libraryReason(details) : undefined}
+              hint={details.override ? libraryReason(details, sources) : undefined}
             >
               <Select
                 searchable={false}
@@ -166,12 +188,12 @@ export function TitleEpisodeOrder({
                 {details.override &&
                 !details.options.some((option) => orderKey(option) === current) ? (
                   <option value={current} disabled>
-                    {t("{source} (unavailable)", { source: orderLabel(details.override) })}
+                    {t("{source} (unavailable)", { source: orderLabel(details.override, sources) })}
                   </option>
                 ) : null}
                 {details.options.map((option) => (
                   <option key={orderKey(option)} value={orderKey(option)}>
-                    {orderLabel(option)}
+                    {orderLabel(option, sources)}
                   </option>
                 ))}
               </Select>

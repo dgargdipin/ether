@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -189,16 +188,10 @@ func TestRedirectHeaderPolicyAcrossPluginHTTPHostFunctions(t *testing.T) {
 			t.Fatalf("http.hash start: %v", err)
 		}
 		if res.Pending {
-			deadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(deadline) {
-				res, err = h.HTTPHash(ctx, HashRequest{URL: "https://example.org/download/item/file", Algo: "sha256"})
-				if err != nil {
-					t.Fatalf("http.hash poll: %v", err)
-				}
-				if !res.Pending {
-					break
-				}
-				time.Sleep(15 * time.Millisecond)
+			waitForHashWork(t, h)
+			res, err = h.HTTPHash(ctx, HashRequest{URL: "https://example.org/download/item/file", Algo: "sha256"})
+			if err != nil {
+				t.Fatalf("http.hash result: %v", err)
 			}
 		}
 		if res.Pending || res.SHA256 == "" {

@@ -1,9 +1,11 @@
 import type { LoadPolicy, RetryConfig } from "hls.js";
+import { Button, Input, Label } from "@braedonsaunders/appkit-ui";
+import { Drawer } from "../../components/Drawer";
 import { cn } from "@braedonsaunders/appkit-ui";
 import { Loader2, Maximize2, RotateCcw, Volume2, VolumeX, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { API_BASE, errorMessage, sessionXhrSetup } from "../../lib/api";
+import { API_BASE, ApiError, errorMessage, sessionXhrSetup } from "../../lib/api";
 import { formatBitrate } from "../../lib/format";
 import { ChannelLogo } from "./ChannelLogo";
 import { tv, type Channel, type PreviewSession } from "./model";
@@ -40,6 +42,10 @@ export function LivePreview({
   const [muted, setMuted] = useState(false);
   const [quality, setQuality] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const [pinDialog, setPINDialog] = useState<"create" | "enter">();
+  const [pin, setPIN] = useState("");
+  const [pinError, setPINError] = useState("");
+  const nextPIN = useRef<{ pin: string; createPin: boolean } | undefined>(undefined);
 
   useEffect(() => {
     let hls: HlsLike | null = null;
@@ -71,7 +77,9 @@ export function LivePreview({
           typeof MediaSource !== "undefined" &&
           MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L153.B0"');
         const hevc10 = hevc && MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.L153.B0"');
-        tune = hevc ? tv.play(channel.id, viewer, true, hevc10) : tv.play(channel.id, viewer);
+        const request = nextPIN.current;
+        nextPIN.current = undefined;
+        tune = tv.play(channel.id, viewer, hevc, hevc10, request);
         const s = await tune;
         if (!live) return;
         setSession(s);
@@ -152,6 +160,30 @@ export function LivePreview({
           void el.play()?.catch(() => undefined);
         });
       } catch (e) {
+        if (!live) return;
+        if (e instanceof ApiError) {
+          switch (e.code) {
+            case "profile_pin_setup":
+              if (viewer) {
+                fail(t("This viewer needs to create a profile PIN."));
+              } else {
+                setPINDialog("create");
+              }
+              return;
+            case "profile_pin_required":
+            case "profile_pin_incorrect":
+            case "profile_pin_rate_limit":
+              setPINError(
+                e.code === "profile_pin_incorrect"
+                  ? t("That PIN is incorrect.")
+                  : e.code === "profile_pin_rate_limit"
+                    ? t("Too many attempts. Try again shortly.")
+                    : "",
+              );
+              setPINDialog("enter");
+              return;
+          }
+        }
         fail(errorMessage(e));
       }
     })();
@@ -182,6 +214,61 @@ export function LivePreview({
     el.muted = !el.muted;
     setMuted(el.muted);
   }, []);
+
+  if (pinDialog) {
+    const create = pinDialog === "create";
+    const submit = () => {
+      if (!/^\d{4,12}$/.test(pin)) return;
+      nextPIN.current = { pin, createPin: create };
+      setPIN("");
+      setPINError("");
+      setPINDialog(undefined);
+      setAttempt((n) => n + 1);
+    };
+    return (
+      <Drawer
+        open
+        title={create ? t("Create a profile PIN") : t("Enter your profile PIN")}
+        description={channel.name}
+        onClose={onClose}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={onClose}>
+              {t("Cancel")}
+            </Button>
+            <Button disabled={!/^\d{4,12}$/.test(pin)} onClick={submit}>
+              {create ? t("Create PIN and watch") : t("Unlock and watch")}
+            </Button>
+          </div>
+        }
+      >
+        <form
+          className="space-y-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
+          <Label htmlFor="live-profile-pin">{t("PIN")}</Label>
+          <Input
+            id="live-profile-pin"
+            type="password"
+            inputMode="numeric"
+            placeholder={t("4 to 12 digits")}
+            value={pin}
+            onChange={(e) => setPIN(e.target.value)}
+            maxLength={12}
+            autoFocus
+          />
+          {pinError && (
+            <p role="alert" className="text-danger">
+              {pinError}
+            </p>
+          )}
+        </form>
+      </Drawer>
+    );
+  }
 
   return (
     <div

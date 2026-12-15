@@ -55,6 +55,7 @@ type ActiveViewer interface {
 // passwords are also sealed for owner recovery. Each grant is scoped to one
 // surface and expires after a sliding period of inactivity.
 type Grants struct {
+	external       *SignInProviders
 	sealer         config.FieldSealer
 	db             *sql.DB
 	viewers        ActiveViewer
@@ -62,6 +63,8 @@ type Grants struct {
 	ttl            time.Duration
 	now            func() time.Time
 	gen            atomic.Uint64
+	profileWatchMu sync.Mutex
+	profileWatch   map[string]*profileRevocationWatch
 	touchMu        sync.Mutex
 	touchPending   map[grantTouchKey]grantTouch
 	touchGen       uint64
@@ -140,6 +143,9 @@ func grantHash(credential string) (string, bool) {
 		return "", false
 	}
 	encoded := strings.TrimPrefix(credential, grantPrefix)
+	if IsOwnerAPICredential(credential) {
+		encoded = strings.TrimPrefix(credential, ownerAPIPrefix)
+	}
 	b, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil || len(b) != 32 || base64.RawURLEncoding.EncodeToString(b) != encoded {
 		return "", false
@@ -173,6 +179,11 @@ func (g *Grants) issue(ctx context.Context, viewerID int64, identityID *int64, s
 	if surface == SurfaceOwnerAPI {
 		return "", core.ErrUnauthorized
 	}
+	if !ownerOnly {
+		if err := g.RecheckSignIn(ctx, viewerID); err != nil {
+			return "", err
+		}
+	}
 	if _, err := g.viewers.ActiveUser(ctx, viewerID); err != nil {
 		return "", err
 	}
@@ -190,13 +201,27 @@ func (g *Grants) issue(ctx context.Context, viewerID int64, identityID *int64, s
 	} = g.db
 	var tx *sql.Tx
 	var err error
-	if login {
+	if login || identityID != nil {
 		tx, err = g.db.BeginTx(ctx, nil)
 		if err != nil {
 			return "", err
 		}
 		defer tx.Rollback()
 		exec = tx
+	}
+	if identityID != nil {
+		if err := lockRefreshViewer(ctx, tx, viewerID); err != nil {
+			return "", err
+		}
+		var current bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM identity_links i JOIN auth_users u ON u.id=i.viewer_id
+			WHERE i.id=? AND u.id=? AND ((u.origin='sign_in' AND i.provider LIKE 'plugin:%') OR
+				(u.origin<>'sign_in' AND i.provider NOT LIKE 'plugin:%')))`, *identityID, viewerID).Scan(&current); err != nil {
+			return "", err
+		}
+		if !current {
+			return "", core.ErrUnauthorized
+		}
 	}
 	ownerFlag := 0
 	if ownerOnly {
@@ -220,6 +245,8 @@ func (g *Grants) issue(ctx context.Context, viewerID int64, identityID *int64, s
 		if err := recordLogin(ctx, tx, viewerID, now); err != nil {
 			return "", err
 		}
+	}
+	if tx != nil {
 		if err := tx.Commit(); err != nil {
 			return "", err
 		}
@@ -247,6 +274,9 @@ func (g *Grants) SignInWithGrant(ctx context.Context, surface, username, credent
 	}
 	if !g.viewerMatchesUsername(ctx, viewer, username) {
 		return "", core.ErrUnauthorized
+	}
+	if err := g.RecheckSignIn(ctx, viewer.ID); err != nil {
+		return "", err
 	}
 	var stored core.Device
 	err = g.db.QueryRowContext(ctx, `SELECT device_id,client,product,version FROM identity_grants WHERE hash=? AND surface=? AND revoked=0`, hash, surface).Scan(&stored.ID, &stored.Client, &stored.Product, &stored.Version)
@@ -310,10 +340,10 @@ func (g *Grants) Resolve(ctx context.Context, surface, credential string) (*core
 	if surface == SurfaceOwnerAPI {
 		return nil, core.ErrUnauthorized
 	}
-	return g.resolve(ctx, surface, credential, surface == "stremio" || surface == "xtream" || surface == "viewer-portal")
+	return g.resolve(ctx, surface, credential)
 }
 
-func (g *Grants) resolve(ctx context.Context, surface, credential string, asyncActivity bool) (*core.Viewer, error) {
+func (g *Grants) resolve(ctx context.Context, surface, credential string) (*core.Viewer, error) {
 	hash, ok := grantHash(credential)
 	if !ok || surface == "" || surface == SurfaceOwnerAPI {
 		return nil, core.ErrUnauthorized
@@ -367,11 +397,7 @@ func (g *Grants) resolve(ctx context.Context, surface, credential string, asyncA
 		)
 	}
 	if !frontend.QuietIdentity(ctx) {
-		if asyncActivity {
-			g.times.observeAsync(viewer.ID)
-		} else {
-			_ = g.times.Observe(ctx, viewer.ID)
-		}
+		_ = g.times.Observe(ctx, viewer.ID)
 	}
 	return viewer, nil
 }
@@ -475,6 +501,21 @@ func (g *Grants) revoke(ctx context.Context, viewerID int64, kind, reason, grant
 	if err = lockRefreshViewer(ctx, tx, viewerID); err != nil {
 		return 0, err
 	}
+	total, err := revokeGrants(ctx, tx, viewerID, grantFilter, familyFilter, filterArgs...)
+	if err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	if total > 0 {
+		g.gen.Add(1)
+		g.emitRevoked(viewerID, kind, reason)
+	}
+	return total, nil
+}
+
+func revokeGrants(ctx context.Context, tx *sql.Tx, viewerID int64, grantFilter, familyFilter string, filterArgs ...any) (int, error) {
 	args := append([]any{viewerID}, filterArgs...)
 	families, err := tx.ExecContext(ctx, `UPDATE identity_refresh_families SET revoked=1 WHERE viewer_id=? AND revoked=0 AND surface<>'`+SurfaceOwnerAPI+`' AND (`+familyFilter+`)`, args...)
 	if err != nil {
@@ -493,13 +534,5 @@ func (g *Grants) revoke(ctx context.Context, viewerID int64, kind, reason, grant
 	if err != nil {
 		return 0, err
 	}
-	if err = tx.Commit(); err != nil {
-		return 0, err
-	}
-	total := int(familyCount + grantCount)
-	if total > 0 {
-		g.gen.Add(1)
-		g.emitRevoked(viewerID, kind, reason)
-	}
-	return total, nil
+	return int(familyCount + grantCount), nil
 }

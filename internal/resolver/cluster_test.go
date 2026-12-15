@@ -40,7 +40,7 @@ func TestResolverCachesFollowOtherNode(t *testing.T) {
 	// B verified a release and cached availability; then A marks it bad
 	// and flips availability.
 	b.mu.Lock()
-	b.verified["rel-1"] = time.Now()
+	b.verified["rel-1"] = verificationEntry{scope: b.rememberVerificationScopeLocked("rel-1", 0), at: time.Now()}
 	b.mu.Unlock()
 	b.setAvailability(ctx, 42, true, time.Hour)
 	if err := a.MarkBad(ctx, "rel-1", "missing articles"); err != nil {

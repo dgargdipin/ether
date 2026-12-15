@@ -2,9 +2,12 @@ package plex
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 // Plex metadata type numbers.
@@ -39,6 +43,8 @@ func typeNumber(t frontend.MediaType) int {
 		return typeNumArtist
 	case frontend.MediaType(plexBaseTrack):
 		return typeNumTrack
+	case plexTypeClip:
+		return typeNumClip
 	case frontend.MediaType(plexBasePhoto):
 		return typeNumPhoto
 	}
@@ -140,7 +146,7 @@ func (s *Server) sectionPrefs(sec Section) []model.Setting {
 	if s.extrasEnabled() {
 		cinemaTrailers = "true"
 	}
-	return []model.Setting{
+	settings := []model.Setting{
 		visibility,
 		set("enableCinemaTrailers", "Enable Cinema Trailers", "Allow Cinema Trailers to play before items in this library.", "bool", "true", cinemaTrailers, ""),
 		original,
@@ -148,6 +154,13 @@ func (s *Server) sectionPrefs(sec Section) []model.Setting {
 		collections,
 		set("enableCreditsMarkerGeneration", "Enable credits detection", "Detect credits and allow credits skipping for items in this library when enabled in server settings.", "bool", "true", "false", ""),
 	}
+	if sec.SpokenAudio {
+		// Plex music clients inspect this server preference before resuming.
+		progress := set("storeTrackOffset", "", "", "bool", "true", "true", "")
+		progress.Hidden = true
+		settings = append(settings, progress)
+	}
+	return settings
 }
 
 func sectionTypeTitle(sec Section) (typeTitle, all string) {
@@ -175,6 +188,8 @@ func (s *Server) sectionContainer(sec Section) *model.MediaContainer {
 
 // sectionParam resolves {section} and checks the user's access.
 func (s *Server) sectionParam(w http.ResponseWriter, r *http.Request) (Section, bool) {
+	ctx := r.Context()
+	perftrace.CataloguePhase(ctx, "section")
 	id, err := strconv.Atoi(chi.URLParam(r, "section"))
 	if err != nil {
 		writeHTTPError(w, http.StatusNotFound)
@@ -187,9 +202,9 @@ func (s *Server) sectionParam(w http.ResponseWriter, r *http.Request) (Section, 
 		writeHTTPError(w, 404)
 		return Section{}, false
 	}
-	pr := FromContext(r.Context())
-	sec, ok := s.sectionByID(id)
-	if !ok || sec.hiddenFrom(pr) || !s.canSeeSection(pr.User, id) {
+	pr := FromContext(ctx)
+	sec, ok := s.sectionByIDCtx(ctx, id)
+	if !ok || sec.hiddenFrom(pr) || !frontend.SectionAllowed(pr.User, id) {
 		writeHTTPError(w, http.StatusNotFound)
 		return Section{}, false
 	}
@@ -235,6 +250,9 @@ func (s *Server) handleSections(w http.ResponseWriter, r *http.Request) {
 			Hidden:           model.Ptr(0),
 			Location:         []model.Location{{ID: sec.ID, Path: location}},
 		})
+		if sec.SpokenAudio {
+			mc.Directory[len(mc.Directory)-1].Extra = []model.Attr{model.A("storeTrackOffset", true)}
+		}
 	}
 	mc.Size = len(mc.Directory)
 	s.write(w, r, mc)
@@ -265,6 +283,17 @@ func (s *Server) handleSection(w http.ResponseWriter, r *http.Request) {
 		{"recentlyAdded", "Recently Added", false},
 		{"recentlyViewed", "Recently Viewed", false},
 		{"onDeck", "Continue Watching", false},
+	}
+	if slices.Contains(sec.ListLevels, "folder") {
+		sub = append(sub, struct {
+			key, title string
+			secondary  bool
+		}{"folder", "By Folder", false})
+	}
+	sub = append(sub, []struct {
+		key, title string
+		secondary  bool
+	}{
 		{"collection", "By Collection", true},
 		{"genre", "By Genre", true},
 		{"year", "By Year", true},
@@ -272,7 +301,7 @@ func (s *Server) handleSection(w http.ResponseWriter, r *http.Request) {
 		{"country", "By Country", true},
 		{"contentRating", "By Content Rating", true},
 		{"firstCharacter", "By First Letter", true},
-	}
+	}...)
 	if sec.TabKinds != nil {
 		for _, pivot := range sectionPivots(sec) {
 			switch pivot.ID {
@@ -453,6 +482,7 @@ type browseRequest struct {
 	sortLastViewed   bool
 	lastViewedDesc   bool
 	invalidSort      bool
+	invalidFilter    bool
 	lastViewedAfter  int64
 	lastViewedBefore int64
 	limit            int // "limit" param; 0 = none
@@ -478,6 +508,11 @@ func stripFieldTypePrefix(key string) string {
 // "title==Foo" parses as key "title", value "=Foo"; "title!==Foo" parses as
 // key "title!", value "=Foo").
 func parseFilterKeyOp(rawKey, rawVal string) (key, op, val string) {
+	key, op, val = decodeFilterKeyOp(rawKey, rawVal)
+	return stripFieldTypePrefix(key), op, val
+}
+
+func decodeFilterKeyOp(rawKey, rawVal string) (key, op, val string) {
 	if rawVal == "" {
 		for _, sep := range []string{"!==", "==", ">>=", "<<=", ">=", "<=", "!=", ">>", "<<", ">", "<"} {
 			if k, v, ok := strings.Cut(rawKey, sep); ok && k != "" && v != "" {
@@ -487,7 +522,7 @@ func parseFilterKeyOp(rawKey, rawVal string) (key, op, val string) {
 				case "<<=":
 					sep = "<<"
 				}
-				return stripFieldTypePrefix(k), sep, v
+				return k, sep, v
 			}
 		}
 	}
@@ -506,7 +541,7 @@ func parseFilterKeyOp(rawKey, rawVal string) (key, op, val string) {
 	case strings.HasSuffix(rawKey, "<="):
 		key, op = strings.TrimSuffix(rawKey, "<="), "<="
 	case strings.HasSuffix(rawKey, "!="):
-		key, op = strings.TrimSuffix(rawKey, "!="), "!="
+		key, op = strings.TrimSuffix(rawKey, "!="), "!=="
 	case strings.HasSuffix(rawKey, ">>"):
 		key, op = strings.TrimSuffix(rawKey, ">>"), ">>"
 	case strings.HasSuffix(rawKey, "<<"):
@@ -542,7 +577,7 @@ func parseFilterKeyOp(rawKey, rawVal string) (key, op, val string) {
 			}
 		}
 	}
-	return stripFieldTypePrefix(key), op, val
+	return key, op, val
 }
 
 func parseBoolFilter(op, val string) (bool, bool) {
@@ -642,6 +677,10 @@ func applyTimeFilter(op string, ts int64, dateOnly bool, after, before *int64) {
 // parseBrowse converts Plex filter/sort params into a catalogue query.
 func (s *Server) parseBrowse(ctx context.Context, sec Section, t frontend.MediaType, u *frontend.User, q url.Values, raw ...string) browseRequest {
 	br := browseRequest{}
+	defaultScope := typeFromParam(q.Get("sourceType"))
+	var filters []browseFilter
+	scoped := make(map[frontend.MediaType][]browseFilter)
+	var scopeOrder []frontend.MediaType
 	var group *frontend.FilterGroup
 	if len(raw) > 0 && (q.Has("push") || q.Has("or") || q.Has("pop") || q.Has("and")) {
 		tree := parseQueryTree(raw[0], typeNumber(t), nil)
@@ -652,8 +691,12 @@ func (s *Server) parseBrowse(ctx context.Context, sec Section, t frontend.MediaT
 			}
 			if rule.Type == "composite" {
 				g := &frontend.FilterGroup{Operator: rule.Operator}
-				for i := range rule.Rule {
-					if child := convert(&rule.Rule[i]); child != nil {
+				children := rule.Rule
+				if rule.Operator == "and" {
+					children = mergeBrowseDecadeRules(children, defaultScope)
+				}
+				for i := range children {
+					if child := convert(&children[i]); child != nil {
 						g.Children = append(g.Children, *child)
 					}
 				}
@@ -665,36 +708,141 @@ func (s *Server) parseBrowse(ctx context.Context, sec Section, t frontend.MediaT
 			if rule.Value == nil {
 				return nil
 			}
-			key := rule.Field + strings.TrimSuffix(rule.Operator, "=")
-			parsed := s.parseBrowse(ctx, sec, t, u, url.Values{key: []string{*rule.Value}})
-			if parsed.unwatched != nil || parsed.inProgress != nil || parsed.lastViewedAfter > 0 || parsed.lastViewedBefore > 0 {
-				var id int64
-				if u != nil && s.state() != nil {
-					id = u.ID
-				}
-				return &frontend.FilterGroup{Unwatched: parsed.unwatched, InProgress: parsed.inProgress, LastViewedAfter: parsed.lastViewedAfter, LastViewedBefore: parsed.lastViewedBefore, UserID: id}
+			op := rule.Operator
+			if op == ">>=" || op == "<<=" {
+				op = strings.TrimSuffix(op, "=")
 			}
-			return &frontend.FilterGroup{Filter: &parsed.q.Filter}
+			scope, field := browseFieldScope(rule.Field, defaultScope)
+			return s.browseFilterLeaf(ctx, t, scope, u, []browseFilter{{field, op, *rule.Value}}, &br)
 		}
 		group = convert(tree.Rule)
-		// Keep response-shaping arguments, but rules are represented by the tree.
-		reduced := url.Values{}
-		for k, v := range q {
-			if queryParamIgnored(k) || k == "type" || k == "sort" {
-				reduced[k] = v
+	} else {
+		rawKeys := make([]string, 0, len(q))
+		for k := range q {
+			rawKeys = append(rawKeys, k)
+		}
+		sort.Strings(rawKeys)
+		for _, rawKey := range rawKeys {
+			if rawKey == "type" || rawKey == "sort" || queryParamIgnored(rawKey) {
+				continue
+			}
+			for _, rawVal := range q[rawKey] {
+				key, op, value := decodeFilterKeyOp(rawKey, rawVal)
+				scope, field := browseFieldScope(key, defaultScope)
+				filter := browseFilter{field, op, value}
+				if scope == "" {
+					filters = append(filters, filter)
+					continue
+				}
+				if _, ok := scoped[scope]; !ok {
+					scopeOrder = append(scopeOrder, scope)
+				}
+				scoped[scope] = append(scoped[scope], filter)
 			}
 		}
-		q = reduced
+		for _, scope := range scopeOrder {
+			group = andBrowseGroup(group, s.browseFilterLeaf(ctx, t, scope, u, scoped[scope], &br))
+		}
 	}
-	f := frontend.Filter{Type: t, Group: group}
+	f := s.parseBrowseFilters(ctx, t, u, filters, &br)
+	f.Group = andBrowseGroup(group, f.Group)
 	if u != nil {
 		f.MaxContentRating = u.MaxContentRating
 	}
-
 	if blocks, ok := s.policy().(frontend.BrowseBlocksPolicy); ok {
-		f.ExcludeGenres, f.ExcludeKeywords = blocks.BrowseBlocks(u)
+		genres, keywords := blocks.BrowseBlocks(u)
+		f.ExcludeGenres = append(f.ExcludeGenres, genres...)
+		f.ExcludeKeywords = keywords
 	}
 	f.SaferPlexRating = s.plexMetaOn()
+	_, local := localLibraryScope(ctx)
+	// A mixed local library applies share restrictions per title type in
+	// LibraryItems. A typed listing or facet has a single share predicate.
+	mixedRoots := local && sec.Mixed && typeFromParam(q.Get("type")) == ""
+	if share, ok := s.policy().(frontend.BrowseShareFilterPolicy); ok && u != nil && !mixedRoots {
+		var empty bool
+		f, empty = s.exp().MergeShareFilter(f, share.BrowseShareFilter(u, t))
+		br.none = br.none || empty
+	}
+	br.q.Filter = f
+	br.limit, _ = strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	br.applySortParam(q.Get("sort"), t, false)
+	return br
+}
+
+type browseFilter struct {
+	field, op, value string
+}
+
+func browseFieldScope(key string, fallback frontend.MediaType) (frontend.MediaType, string) {
+	field := stripFieldTypePrefix(key)
+	if key == "firstCharacter" {
+		return "", field
+	}
+	if field != key {
+		fallback = typeFromParam(strings.TrimSuffix(key, "."+field))
+	}
+	switch fallback {
+	case frontend.TypeMovie, frontend.TypeShow, frontend.TypeSeason, frontend.TypeEpisode:
+		return fallback, field
+	default:
+		return "", field
+	}
+}
+
+func mergeBrowseDecadeRules(rules []queryRule, defaultScope frontend.MediaType) []queryRule {
+	out := make([]queryRule, 0, len(rules))
+	decades := make(map[frontend.MediaType]int)
+	for _, rule := range rules {
+		scope, field := browseFieldScope(rule.Field, defaultScope)
+		if field == "decade" && rule.Value != nil && (rule.Operator == "=" || rule.Operator == "==") {
+			if i, ok := decades[scope]; ok {
+				value := *out[i].Value + "," + *rule.Value
+				out[i].Value = &value
+				continue
+			}
+			decades[scope] = len(out)
+		}
+		out = append(out, rule)
+	}
+	return out
+}
+
+func andBrowseGroup(a, b *frontend.FilterGroup) *frontend.FilterGroup {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return &frontend.FilterGroup{Operator: "and", Children: []frontend.FilterGroup{*a, *b}}
+}
+
+func (s *Server) browseFilterLeaf(ctx context.Context, result, scope frontend.MediaType, u *frontend.User, filters []browseFilter, br *browseRequest) *frontend.FilterGroup {
+	typ := result
+	if scope != "" {
+		typ = scope
+	}
+	var leaf browseRequest
+	f := s.parseBrowseFilters(ctx, typ, u, filters, &leaf)
+	br.invalidFilter = br.invalidFilter || leaf.invalidFilter
+	if leaf.none {
+		return &frontend.FilterGroup{MatchNone: true}
+	}
+	state := s.browseState(u, leaf)
+	// Keep the entire predicate on one hierarchy row, including its state.
+	if state != nil && len(filters) == 1 {
+		state.Scope = scope
+		return state
+	}
+	child := andBrowseGroup(&frontend.FilterGroup{Filter: &f}, state)
+	child.Scope = scope
+	return child
+}
+
+func (s *Server) parseBrowseFilters(ctx context.Context, t frontend.MediaType, u *frontend.User, filters []browseFilter, br *browseRequest) frontend.Filter {
+	f := frontend.Filter{Type: t}
+	var decadeYears []int
 	splitVals := func(v string) []string {
 		var out []string
 		for _, p := range strings.Split(v, ",") {
@@ -712,386 +860,421 @@ func (s *Server) parseBrowse(ctx context.Context, sec Section, t frontend.MediaT
 		return cur
 	}
 	now := s.now()
-	rawKeys := make([]string, 0, len(q))
-	for k := range q {
-		rawKeys = append(rawKeys, k)
-	}
-	sort.Strings(rawKeys)
-	for _, rawKey := range rawKeys {
-		for _, rawVal := range q[rawKey] {
-			key, op, v := parseFilterKeyOp(rawKey, rawVal)
-			isNeg := op == "!=" || op == "!=="
-			switch key {
-			case "genre":
-				for _, g := range splitVals(v) {
-					name := s.facetTitle(ctx, t, "genre", g)
-					if isNeg {
-						f.ExcludeGenres = append(f.ExcludeGenres, name)
-					} else {
-						f.Genres = append(f.Genres, name)
-					}
-				}
-			case "country":
-				for _, c := range splitVals(v) {
-					name := s.facetTitle(ctx, t, "country", c)
-					if isNeg {
-						f.ExcludeCountries = append(f.ExcludeCountries, name)
-					} else {
-						f.Countries = append(f.Countries, name)
-					}
-				}
-			case "contentRating":
-				for _, c := range splitVals(v) {
-					name := s.facetTitle(ctx, t, "contentRating", c)
-					if isNeg {
-						f.ExcludeContentRatings = append(f.ExcludeContentRatings, name)
-					} else {
-						f.ContentRatings = append(f.ContentRatings, name)
-					}
-				}
-			case "studio":
-				name := s.facetTitle(ctx, t, "studio", v)
-				if op == "=" && f.Studio == "" && len(f.StudioFilters) == 0 {
-					f.Studio = name
-				}
-				f.StudioFilters = append(f.StudioFilters, frontend.StringFilter{Op: op, Value: name})
-			case "firstCharacter":
-				f.FirstCharacter = v
-			case "language":
-				f.Languages = append(f.Languages, splitVals(v)...)
-			case "year":
-				switch op {
-				case ">>", ">":
-					if n := atoi(v); n > 0 {
-						f.YearFrom = max(f.YearFrom, n+1)
-					}
-				case ">=":
-					if n := atoi(v); n > 0 {
-						f.YearFrom = max(f.YearFrom, n)
-					}
-				case "<<", "<":
-					if n := atoi(v); n > 1 {
-						f.YearTo = minPos(f.YearTo, n-1)
-					}
-				case "<=":
-					if n := atoi(v); n > 0 {
-						f.YearTo = minPos(f.YearTo, n)
-					}
-				case "!=", "!==":
-					for _, y := range splitVals(v) {
-						if n := atoi(y); n > 0 {
-							f.ExcludeYears = append(f.ExcludeYears, n)
-						}
-					}
-				default:
-					var ns []int
-					for _, y := range splitVals(v) {
-						if n := atoi(y); n > 0 {
-							ns = append(ns, n)
-						}
-					}
-					if len(ns) == 1 && len(f.Years) == 0 && f.YearFrom == 0 && f.YearTo == 0 {
-						f.YearFrom, f.YearTo = ns[0], ns[0]
-					} else if len(ns) > 0 {
-						if f.YearFrom > 0 && f.YearFrom == f.YearTo && len(f.Years) == 0 {
-							f.Years = append(f.Years, f.YearFrom)
-							f.YearFrom, f.YearTo = 0, 0
-						}
-						f.Years = append(f.Years, ns...)
-					}
-				}
-			case "decade":
-				if _, err := strconv.ParseInt(v, 10, 32); err != nil {
-					br.invalidSort = true
-					continue
-				}
-				switch op {
-				case ">>", ">":
-					if d := (atoi(v) / 10) * 10; d > 0 {
-						f.YearFrom = max(f.YearFrom, d+10)
-					}
-				case ">=":
-					if d := (atoi(v) / 10) * 10; d > 0 {
-						f.YearFrom = max(f.YearFrom, d)
-					}
-				case "<<", "<":
-					if d := (atoi(v) / 10) * 10; d > 0 {
-						f.YearTo = minPos(f.YearTo, d-1)
-					}
-				case "<=":
-					if d := (atoi(v) / 10) * 10; d > 0 {
-						f.YearTo = minPos(f.YearTo, d+9)
-					}
-				case "!=", "!==":
-					for _, p := range splitVals(v) {
-						if d := (atoi(p) / 10) * 10; d > 0 {
-							for y := d; y <= d+9; y++ {
-								f.ExcludeYears = append(f.ExcludeYears, y)
-							}
-						}
-					}
-				default:
-					var decs []int
-					for _, p := range splitVals(v) {
-						if d := (atoi(p) / 10) * 10; d > 0 {
-							decs = append(decs, d)
-						}
-					}
-					if len(decs) == 1 && len(f.Years) == 0 {
-						f.YearFrom = max(f.YearFrom, decs[0])
-						f.YearTo = minPos(f.YearTo, decs[0]+9)
-					} else if len(decs) > 1 {
-						for _, d := range decs {
-							for y := d; y <= d+9; y++ {
-								f.Years = append(f.Years, y)
-							}
-						}
-					}
-				}
-			case "originallyAvailableAt":
-				if df, ok := parseDateFilter(op, v, now); ok {
-					f.ReleasedFilters = append(f.ReleasedFilters, df)
-				}
-			case "addedAt":
-				if ts, dateOnly, ok := parseFilterTime(v, now); ok {
-					applyTimeFilter(op, ts, dateOnly, &f.AddedAfter, &f.AddedBefore)
-				}
-			case "updatedAt":
-				if ts, dateOnly, ok := parseFilterTime(v, now); ok {
-					applyTimeFilter(op, ts, dateOnly, &f.UpdatedAfter, &f.UpdatedBefore)
-				}
-			case "lastViewedAt", "lastRatedAt", "lastSkippedAt":
-				ts, _, ok := parseFilterTime(v, now)
-				if op == "=" {
-					n, err := strconv.ParseInt(v, 10, 32)
-					ok = err == nil
-					ts = n
-				}
-				if !ok {
-					br.invalidSort = true
-					continue
-				}
-				var id int64
-				if u != nil {
-					id = u.ID
-				}
-				state := frontend.FilterGroup{UserID: id, StateField: key, StateOperator: op, StateValue: ts}
-				if f.Group == nil {
-					f.Group = &state
+	for _, filter := range filters {
+		key, op, v := filter.field, filter.op, filter.value
+		isNeg := op == "!=" || op == "!=="
+		switch key {
+		case "genre":
+			for _, g := range splitVals(v) {
+				name := s.facetTitle(ctx, t, "genre", g)
+				if isNeg {
+					f.ExcludeGenres = append(f.ExcludeGenres, name)
 				} else {
-					f.Group = &frontend.FilterGroup{Operator: "and", Children: []frontend.FilterGroup{*f.Group, state}}
+					f.Genres = append(f.Genres, name)
 				}
-			case "collection":
-				var ids []int64
-				for _, p := range splitVals(v) {
-					if id, err := strconv.ParseInt(p, 10, 64); err == nil && id > 0 {
-						if rk := frontend.RatingKey(id); rk.Kind() == frontend.KindCollection {
-							id = rk.TMDB()
-						}
-						ids = append(ids, id)
-					}
-				}
-				if len(ids) > 0 {
-					if isNeg {
-						f.ExcludeCollections = append(f.ExcludeCollections, ids...)
-					} else {
-						if len(ids) == 1 && f.Collection == 0 && len(f.Collections) == 0 {
-							f.Collection = ids[0]
-						}
-						f.Collections = append(f.Collections, ids...)
-					}
-				}
-			case "actor", "director", "writer", "producer":
-				kind := "cast"
-				switch key {
-				case "director":
-					kind = "director"
-				case "writer":
-					kind = "writer"
-				case "producer":
-					kind = "crew"
-				}
-				var ids []int64
-				var names []string
-				for _, p := range splitVals(v) {
-					if id, err := strconv.ParseInt(p, 10, 64); err == nil && id > 0 {
-						ids = append(ids, id)
-					} else {
-						names = append(names, p)
-					}
-				}
-				if len(ids) > 0 || len(names) > 0 {
-					if isNeg {
-						f.Credits = append(f.Credits, frontend.CreditFilter{People: ids, Names: names, Kind: kind, Exclude: true})
-					} else {
-						if len(ids) == 1 && len(names) == 0 && f.Person == 0 {
-							f.Person = ids[0]
-						}
-						f.Credits = append(f.Credits, frontend.CreditFilter{People: ids, Names: names, Kind: kind})
-					}
-				}
-			case "title":
-				if op == "=" && f.Query == "" && len(f.TitleFilters) == 0 {
-					f.Query = v
+			}
+		case "country":
+			for _, c := range splitVals(v) {
+				name := s.facetTitle(ctx, t, "country", c)
+				if isNeg {
+					f.ExcludeCountries = append(f.ExcludeCountries, name)
 				} else {
-					f.TitleFilters = append(f.TitleFilters, frontend.StringFilter{Op: op, Value: v})
+					f.Countries = append(f.Countries, name)
 				}
-			case "audienceRating", "rating":
-				switch op {
-				case ">>", ">=", ">":
-					if x, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && x > 0 {
-						f.MinRating = max(f.MinRating, x)
-					}
-				case "<<", "<=", "<":
-					if x, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && x > 0 {
-						if f.MaxRating == 0 || x < f.MaxRating {
-							f.MaxRating = x
-						}
-					}
-				case "=", "==":
-					if x, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && x > 0 {
-						f.MinRating = max(f.MinRating, x)
-						if f.MaxRating == 0 || x < f.MaxRating {
-							f.MaxRating = x
-						}
-					}
-				case "!=", "!==":
-					for _, p := range splitVals(v) {
-						if x, err := strconv.ParseFloat(p, 64); err == nil && x > 0 {
-							f.ExcludeRatings = append(f.ExcludeRatings, x)
-						}
-					}
+			}
+		case "contentRating":
+			for _, c := range splitVals(v) {
+				name := s.facetTitle(ctx, t, "contentRating", c)
+				if isNeg {
+					f.ExcludeContentRatings = append(f.ExcludeContentRatings, name)
+				} else {
+					f.ContentRatings = append(f.ContentRatings, name)
 				}
-			case "duration":
-				switch op {
-				case "<<", "<=", "<":
-					if n := atoi(v); n > 0 {
-						d := time.Duration(n) * time.Millisecond
-						if f.MaxRuntime == 0 || d < f.MaxRuntime {
-							f.MaxRuntime = d
-						}
-					}
-				case ">>", ">=", ">":
-					if n := atoi(v); n > 0 {
-						d := time.Duration(n) * time.Millisecond
-						if d > f.MinRuntime {
-							f.MinRuntime = d
-						}
-					}
-				case "=", "==":
-					if n := atoi(v); n > 0 {
-						d := time.Duration(n) * time.Millisecond
-						f.MinRuntime, f.MaxRuntime = d, d
-					}
-				case "!=", "!==":
-					for _, p := range splitVals(v) {
-						if n := atoi(p); n > 0 {
-							f.ExcludeRuntimes = append(f.ExcludeRuntimes, time.Duration(n)*time.Millisecond)
-						}
+			}
+		case "studio":
+			name := s.facetTitle(ctx, t, "studio", v)
+			if op == "=" && f.Studio == "" && len(f.StudioFilters) == 0 {
+				f.Studio = name
+			}
+			f.StudioFilters = append(f.StudioFilters, frontend.StringFilter{Op: op, Value: name})
+		case "firstCharacter":
+			f.FirstCharacter = v
+		case "language":
+			f.Languages = append(f.Languages, splitVals(v)...)
+		case "year":
+			switch op {
+			case ">>", ">":
+				if n := atoi(v); n > 0 {
+					f.YearFrom = max(f.YearFrom, n+1)
+				}
+			case ">=":
+				if n := atoi(v); n > 0 {
+					f.YearFrom = max(f.YearFrom, n)
+				}
+			case "<<", "<":
+				if n := atoi(v); n > 1 {
+					f.YearTo = minPos(f.YearTo, n-1)
+				}
+			case "<=":
+				if n := atoi(v); n > 0 {
+					f.YearTo = minPos(f.YearTo, n)
+				}
+			case "!=", "!==":
+				for _, y := range splitVals(v) {
+					if n := atoi(y); n > 0 {
+						f.ExcludeYears = append(f.ExcludeYears, n)
 					}
 				}
-			case "unwatched":
-				if want, ok := parseBoolFilter(op, v); ok {
-					br.unwatched = &want
-				}
-			case "inProgress":
-				if want, ok := parseBoolFilter(op, v); ok {
-					br.inProgress = &want
-				}
-			case "viewCount", "viewOffset", "skipCount", "viewedLeafCount", "viewedOrInProgressLeafCount", "unviewedLeafCount", "unwatchedLeaves":
-				n, err := strconv.ParseInt(v, 10, 32)
-				if key == "unwatchedLeaves" {
-					n = 0
-					if op == "=" && v == "1" || op == "!=" && v == "0" {
-						n = 1
+			default:
+				for _, y := range splitVals(v) {
+					if n := atoi(y); n > 0 {
+						f.Years = append(f.Years, n)
 					}
-					err = nil
 				}
+			}
+		case "decade":
+			terms := splitVals(v)
+			if len(terms) == 0 {
+				br.invalidFilter = true
+			}
+			for _, term := range terms {
+				n, err := strconv.ParseInt(term, 10, 32)
 				if err != nil {
-					br.invalidSort = true
+					br.invalidFilter = true
 					continue
 				}
-				var id int64
-				if u != nil {
-					id = u.ID
+				d := int(n/10) * 10
+				if d <= 0 {
+					continue
 				}
-				state := frontend.FilterGroup{UserID: id, StateField: key, StateOperator: op, StateValue: n}
-				if f.Group == nil {
-					f.Group = &state
+				switch op {
+				case ">>", ">":
+					f.YearFrom = max(f.YearFrom, d+10)
+				case ">=":
+					f.YearFrom = max(f.YearFrom, d)
+				case "<<", "<":
+					f.YearTo = minPos(f.YearTo, d-1)
+				case "<=":
+					f.YearTo = minPos(f.YearTo, d+9)
+				default:
+					for y := d; y <= d+9; y++ {
+						if isNeg {
+							f.ExcludeYears = append(f.ExcludeYears, y)
+						} else {
+							decadeYears = append(decadeYears, y)
+						}
+					}
+				}
+			}
+		case "resolution", "videoResolution":
+			for _, term := range splitVals(v) {
+				tier, ok := browseResolution(term)
+				if !ok {
+					br.invalidFilter = true
+					continue
+				}
+				if isNeg {
+					f.ExcludePlayableResolutions = append(f.ExcludePlayableResolutions, tier)
 				} else {
-					f.Group = &frontend.FilterGroup{Operator: "and", Children: []frontend.FilterGroup{*f.Group, state}}
+					f.PlayableResolutions = append(f.PlayableResolutions, tier)
 				}
-			case "label":
-				if !isNeg && len(splitVals(v)) > 0 {
-					br.none = true
+			}
+		case "originallyAvailableAt":
+			if df, ok := parseDateFilter(op, v, now); ok {
+				f.ReleasedFilters = append(f.ReleasedFilters, df)
+			}
+		case "addedAt":
+			if ts, dateOnly, ok := parseFilterTime(v, now); ok {
+				applyTimeFilter(op, ts, dateOnly, &f.AddedAfter, &f.AddedBefore)
+			}
+		case "updatedAt":
+			if ts, dateOnly, ok := parseFilterTime(v, now); ok {
+				applyTimeFilter(op, ts, dateOnly, &f.UpdatedAfter, &f.UpdatedBefore)
+			}
+		case "lastViewedAt", "lastRatedAt", "lastSkippedAt":
+			ts, _, ok := parseFilterTime(v, now)
+			if op == "=" {
+				n, err := strconv.ParseInt(v, 10, 32)
+				ok = err == nil
+				ts = n
+			}
+			if !ok {
+				br.invalidFilter = true
+				continue
+			}
+			var id int64
+			if u != nil {
+				id = u.ID
+			}
+			state := frontend.FilterGroup{UserID: id, StateField: key, StateOperator: op, StateValue: ts}
+			if f.Group == nil {
+				f.Group = &state
+			} else {
+				f.Group = &frontend.FilterGroup{Operator: "and", Children: []frontend.FilterGroup{*f.Group, state}}
+			}
+		case "collection":
+			var ids []int64
+			for _, p := range splitVals(v) {
+				if id, err := strconv.ParseInt(p, 10, 64); err == nil && id > 0 {
+					if rk := frontend.RatingKey(id); rk.Kind() == frontend.KindCollection {
+						id = rk.TMDB()
+					}
+					ids = append(ids, id)
 				}
-			case "limit":
-				br.limit = atoi(v)
+			}
+			if len(ids) > 0 {
+				if isNeg {
+					f.ExcludeCollections = append(f.ExcludeCollections, ids...)
+				} else {
+					if len(ids) == 1 && f.Collection == 0 && len(f.Collections) == 0 {
+						f.Collection = ids[0]
+					}
+					f.Collections = append(f.Collections, ids...)
+				}
+			}
+		case "actor", "director", "writer", "producer":
+			kind := "cast"
+			switch key {
+			case "director":
+				kind = "director"
+			case "writer":
+				kind = "writer"
+			case "producer":
+				kind = "crew"
+			}
+			var ids []int64
+			var names []string
+			for _, p := range splitVals(v) {
+				if id, err := strconv.ParseInt(p, 10, 64); err == nil && id > 0 {
+					ids = append(ids, id)
+				} else {
+					names = append(names, p)
+				}
+			}
+			if len(ids) > 0 || len(names) > 0 {
+				if isNeg {
+					f.Credits = append(f.Credits, frontend.CreditFilter{People: ids, Names: names, Kind: kind, Exclude: true})
+				} else {
+					if len(ids) == 1 && len(names) == 0 && f.Person == 0 {
+						f.Person = ids[0]
+					}
+					f.Credits = append(f.Credits, frontend.CreditFilter{People: ids, Names: names, Kind: kind})
+				}
+			}
+		case "title":
+			if op == "=" && f.Query == "" && len(f.TitleFilters) == 0 {
+				f.Query = v
+			} else {
+				f.TitleFilters = append(f.TitleFilters, frontend.StringFilter{Op: op, Value: v})
+			}
+		case "audienceRating", "rating":
+			switch op {
+			case ">>", ">=", ">":
+				if x, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && x > 0 {
+					f.MinRating = max(f.MinRating, x)
+				}
+			case "<<", "<=", "<":
+				if x, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && x > 0 {
+					if f.MaxRating == 0 || x < f.MaxRating {
+						f.MaxRating = x
+					}
+				}
+			case "=", "==":
+				if x, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && x > 0 {
+					f.MinRating = max(f.MinRating, x)
+					if f.MaxRating == 0 || x < f.MaxRating {
+						f.MaxRating = x
+					}
+				}
+			case "!=", "!==":
+				for _, p := range splitVals(v) {
+					if x, err := strconv.ParseFloat(p, 64); err == nil && x > 0 {
+						f.ExcludeRatings = append(f.ExcludeRatings, x)
+					}
+				}
+			}
+		case "duration":
+			switch op {
+			case "<<", "<=", "<":
+				if n := atoi(v); n > 0 {
+					d := time.Duration(n) * time.Millisecond
+					if f.MaxRuntime == 0 || d < f.MaxRuntime {
+						f.MaxRuntime = d
+					}
+				}
+			case ">>", ">=", ">":
+				if n := atoi(v); n > 0 {
+					d := time.Duration(n) * time.Millisecond
+					if d > f.MinRuntime {
+						f.MinRuntime = d
+					}
+				}
+			case "=", "==":
+				if n := atoi(v); n > 0 {
+					d := time.Duration(n) * time.Millisecond
+					f.MinRuntime, f.MaxRuntime = d, d
+				}
+			case "!=", "!==":
+				for _, p := range splitVals(v) {
+					if n := atoi(p); n > 0 {
+						f.ExcludeRuntimes = append(f.ExcludeRuntimes, time.Duration(n)*time.Millisecond)
+					}
+				}
+			}
+		case "unwatched":
+			if want, ok := parseBoolFilter(op, v); ok {
+				br.unwatched = &want
+			}
+		case "inProgress":
+			if want, ok := parseBoolFilter(op, v); ok {
+				br.inProgress = &want
+			}
+		case "viewCount", "viewOffset", "skipCount", "viewedLeafCount", "viewedOrInProgressLeafCount", "unviewedLeafCount", "unwatchedLeaves":
+			n, err := strconv.ParseInt(v, 10, 32)
+			if key == "unwatchedLeaves" {
+				n = 0
+				if op == "=" && v == "1" || op == "!=" && v == "0" {
+					n = 1
+				}
+				err = nil
+			}
+			if err != nil {
+				br.invalidFilter = true
+				continue
+			}
+			var id int64
+			if u != nil {
+				id = u.ID
+			}
+			state := frontend.FilterGroup{UserID: id, StateField: key, StateOperator: op, StateValue: n}
+			if f.Group == nil {
+				f.Group = &state
+			} else {
+				f.Group = &frontend.FilterGroup{Operator: "and", Children: []frontend.FilterGroup{*f.Group, state}}
+			}
+		case "label":
+			if !isNeg && len(splitVals(v)) > 0 {
+				br.none = true
 			}
 		}
 	}
-	br.applySortParam(q.Get("sort"), t, false)
-	if share, ok := s.policy().(frontend.BrowseShareFilterPolicy); ok && u != nil {
-		// The plex.tv share predicate goes into the SQL, so pages fill
-		// and totals count only what this viewer may see.
-		f, br.none = s.exp().MergeShareFilter(f, share.BrowseShareFilter(u, t))
+	if len(decadeYears) > 0 {
+		if len(f.Years) == 0 {
+			f.Years = decadeYears
+		} else {
+			allowed := make(map[int]bool, len(decadeYears))
+			for _, year := range decadeYears {
+				allowed[year] = true
+			}
+			years := f.Years[:0]
+			for _, year := range f.Years {
+				if allowed[year] {
+					years = append(years, year)
+				}
+			}
+			f.Years = years
+			br.none = br.none || len(years) == 0
+		}
 	}
-	br.q.Filter = f
-	return br
+	if len(f.Years) == 1 && f.YearFrom == 0 && f.YearTo == 0 {
+		f.YearFrom, f.YearTo = f.Years[0], f.Years[0]
+		f.Years = nil
+	}
+	return f
 }
 
-func (br *browseRequest) applySortParam(raw string, t frontend.MediaType, childIndexes bool) {
-	if strings.TrimSpace(raw) == "" {
-		if t == frontend.TypeEpisode || t == frontend.TypeSeason {
-			br.q.Sort, br.q.Desc = "", false
-		} else {
-			br.q.Sort, br.q.Desc = frontend.SortTitle, false
-		}
-		return
+func browseResolution(raw string) (int, bool) {
+	switch strings.TrimSuffix(strings.ToLower(raw), "p") {
+	case "sd":
+		return 240, true
+	case "2k":
+		return 1440, true
+	case "4k", "2160":
+		return 2160, true
+	case "8k", "4320":
+		return 4320, true
+	case "480", "576", "720", "1080", "1440":
+		n, _ := strconv.Atoi(strings.TrimSuffix(strings.ToLower(raw), "p"))
+		return n, true
+	default:
+		return 0, false
 	}
-	terms := strings.Split(raw, ",")
-	for i, term := range terms {
-		term = strings.TrimSpace(term)
+}
+
+func (s *Server) browseState(u *frontend.User, br browseRequest) *frontend.FilterGroup {
+	if br.unwatched == nil && br.inProgress == nil && br.lastViewedAfter == 0 && br.lastViewedBefore == 0 {
+		return nil
+	}
+	var id int64
+	if u != nil && s.state() != nil {
+		id = u.ID
+	}
+	return &frontend.FilterGroup{UserID: id, Unwatched: br.unwatched, InProgress: br.inProgress, LastViewedAfter: br.lastViewedAfter, LastViewedBefore: br.lastViewedBefore}
+}
+
+func (br *browseRequest) applySortParam(raw string, t frontend.MediaType, _ bool) {
+	br.invalidSort = false
+	br.q.SortTerms = nil
+	br.q.SecondarySorts = nil
+	br.sortLastViewed = false
+	child := t == frontend.TypeEpisode || t == frontend.TypeSeason
+	br.q.Sort, br.q.Desc = frontend.SortTitle, false
+	if child {
+		br.q.Sort = ""
+	}
+	hasTitle := false
+	for _, rawTerm := range strings.Split(raw, ",") {
+		term := strings.TrimSpace(rawTerm)
 		if term == "" {
 			continue
 		}
+		rawKey, modifiers, _ := strings.Cut(term, ":")
 		key, dir := parseSortTerm(term)
-		so, desc, lastViewed, ok := sortSpecFor(key, dir)
-		if childIndexes && key == "index" && (t == frontend.TypeSeason || t == frontend.TypeEpisode) {
-			// Within a show/season, packed keys follow season/episode index.
-			so, desc, lastViewed, ok = frontend.SortOrder("key"), dir == "desc", false, true
+		scope := frontend.MediaType("")
+		if prefix, _, ok := strings.Cut(rawKey, "."); ok {
+			scope = typeFromParam(prefix)
+			if scope == t {
+				scope = ""
+			}
 		}
-		if !ok {
+		so, desc, lastViewed, valid := sortSpecFor(key, dir)
+		if key == "index" && child {
+			so, desc, valid = frontend.SortIndex, dir == "desc", true
+		}
+		if !valid {
 			br.invalidSort = true
 			return
 		}
-		if i == 0 {
-			if lastViewed {
-				br.sortLastViewed = true
-				br.lastViewedDesc = desc
-				if t == frontend.TypeEpisode || t == frontend.TypeSeason {
-					br.q.Sort, br.q.Desc = "", false
-				} else {
-					br.q.Sort, br.q.Desc = frontend.SortTitle, false
+		spec := frontend.BrowseSortTerm{Sort: so, Scope: scope, Desc: desc}
+		switch {
+		case lastViewed:
+			spec.Sort = frontend.SortLastViewed
+		case key == "random":
+			spec.Sort = frontend.SortRandom
+			for _, option := range strings.Split(modifiers, ":") {
+				if seed, err := strconv.ParseInt(option, 10, 64); err == nil {
+					spec.Seed, spec.Seeded = seed, true
 				}
+			}
+		}
+		spec.MissingLast = lastViewed || so == frontend.SortReleased
+		// Consumers of the legacy fields (including plugin listings) retain
+		// their existing primary-sort contract. Catalogue SQL uses SortTerms.
+		if len(br.q.SortTerms) == 0 {
+			if lastViewed {
+				br.sortLastViewed, br.lastViewedDesc = true, desc
 			} else {
 				br.q.Sort, br.q.Desc = so, desc
 			}
 		} else if !lastViewed {
 			br.q.SecondarySorts = append(br.q.SecondarySorts, frontend.SortSpec{Sort: so, Desc: desc})
 		}
+		br.q.SortTerms = append(br.q.SortTerms, spec)
+		hasTitle = hasTitle || spec.Sort == frontend.SortTitle && spec.Scope == ""
 	}
-	if len(br.q.SecondarySorts) > 0 && t != frontend.TypeEpisode && t != frontend.TypeSeason {
-		hasTitle := br.q.Sort == frontend.SortTitle
-		for _, s := range br.q.SecondarySorts {
-			if s.Sort == frontend.SortTitle {
-				hasTitle = true
-				break
-			}
-		}
-		if !hasTitle {
-			br.q.SecondarySorts = append(br.q.SecondarySorts, frontend.SortSpec{Sort: frontend.SortTitle, Desc: false})
-		}
+	if len(br.q.SortTerms) > 1 && !child && !hasTitle {
+		br.q.SortTerms = append(br.q.SortTerms, frontend.BrowseSortTerm{Sort: frontend.SortTitle})
+		br.q.SecondarySorts = append(br.q.SecondarySorts, frontend.SortSpec{Sort: frontend.SortTitle})
 	}
 }
 
@@ -1099,6 +1282,8 @@ func sortSpecFor(key, dir string) (so frontend.SortOrder, desc, lastViewed, vali
 	def := true // desc
 	valid = true
 	switch key {
+	case "id", "ratingKey", "ratingkey":
+		so, def = frontend.SortKey, false
 	case "titleSort", "title", "":
 		so, def = frontend.SortTitle, false
 	case "originallyAvailableAt", "releaseDate":
@@ -1156,9 +1341,8 @@ func titleSortKey(t frontend.Title) string {
 	return frontend.EffectiveSortTitle(t.Title, t.SortTitle)
 }
 
-// browse runs a catalogue query honouring paging and watch-state filters.
-func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]frontend.Title, int, int, error) {
-	offset, size := pr.pageOf(br.limit)
+// browseSelection completes the section predicate before any count or page.
+func (s *Server) browseSelection(pr *Request, br browseRequest) frontend.Filter {
 	if pr.User != nil && s.playback() != nil {
 		for _, session := range s.playback().Sessions() {
 			if session != nil && session.UserID == pr.User.ID {
@@ -1176,27 +1360,20 @@ func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]f
 		}
 		br.q.Filter.ChildVisibility = &policy
 	}
-	if br.invalidSort {
+	br.q.Filter.Group = andBrowseGroup(br.q.Filter.Group, s.browseState(pr.User, br))
+	return br.q.Filter
+}
+
+// browse runs a catalogue query honouring paging and watch-state filters.
+func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]frontend.Title, int, int, error) {
+	offset, size := pr.pageOf(br.limit)
+	if br.invalidSort || br.invalidFilter {
 		return nil, 0, offset, fmt.Errorf("plex: unknown sort")
 	}
 	if br.none {
 		return nil, 0, offset, nil
 	}
-	// Apply watch predicates before catalogue pagination and counting.
-	if br.unwatched != nil || br.inProgress != nil || br.lastViewedAfter > 0 || br.lastViewedBefore > 0 {
-		var id int64
-		if pr.User != nil && s.state() != nil {
-			id = pr.User.ID
-		}
-		state := frontend.FilterGroup{UserID: id, Unwatched: br.unwatched, InProgress: br.inProgress, LastViewedAfter: br.lastViewedAfter, LastViewedBefore: br.lastViewedBefore}
-		if br.q.Filter.Group == nil {
-			br.q.Filter.Group = &state
-		} else {
-			br.q.Filter.Group = &frontend.FilterGroup{Operator: "and", Children: []frontend.FilterGroup{*br.q.Filter.Group, state}}
-		}
-		br.unwatched, br.inProgress = nil, nil
-		br.lastViewedAfter, br.lastViewedBefore = 0, 0
-	}
+	br.q.Filter = s.browseSelection(pr, br)
 	if br.sortLastViewed {
 		br.q.SortLastViewed = true
 		br.q.Desc = br.lastViewedDesc
@@ -1242,8 +1419,10 @@ func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]f
 		if len(page.Items) == 0 {
 			break
 		}
+		pageCtx := s.withRatingBatch(ctx, pr.User, page.Items)
+		vis := s.visibilityCtx(ctx)
 		for _, t := range page.Items {
-			if needsPostPolicy && !s.visibleTitle(ctx, pr.User, &t) {
+			if !s.visibleTitleWith(pageCtx, vis, pr.User, &t) {
 				hidden++
 				continue
 			}
@@ -1300,6 +1479,12 @@ func (s *Server) handleSectionSub(w http.ResponseWriter, r *http.Request) {
 		s.sectionOnDeck(w, r, sec)
 	case "recentlyViewed":
 		s.sectionRecentlyViewed(w, r, sec)
+	case "folder":
+		if slices.Contains(sec.ListLevels, "folder") {
+			s.sectionFolder(w, r, sec)
+		} else {
+			s.handleUnknown(w, r)
+		}
 	case "collections", "collection":
 		s.sectionCollections(w, r, sec, sub)
 	case "genre", "year", "decade", "contentRating", "country", "studio", "firstCharacter", "categories", "label":
@@ -1323,6 +1508,96 @@ func (s *Server) handleSectionSub(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.handleUnknown(w, r)
 	}
+}
+
+func (s *Server) sectionFolder(w http.ResponseWriter, r *http.Request, sec Section) {
+	ctx := r.Context()
+	pr := FromContext(ctx)
+	if s.exp() == nil {
+		mc := s.sectionContainer(sec)
+		mc.ViewGroup = "folder"
+		mc.ViewMode = viewModeList
+		mc.Title2 = "By Folder"
+		mc.SetPage(0, 0)
+		s.write(w, r, mc)
+		return
+	}
+	offset, size := pr.pageOf(0)
+	limit := max(size, 1)
+	parent := strings.TrimSpace(r.URL.Query().Get("parent"))
+	title2 := "By Folder"
+	var (
+		page frontend.Page
+		err  error
+	)
+	if parent == "" {
+		page, err = s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), frontend.ItemQuery{
+			Level:  "folder",
+			Offset: offset,
+			Limit:  limit,
+		})
+	} else {
+		parentKey, perr := frontend.ParseRatingKey(parent)
+		if perr != nil || !parentKey.IsLocalFolderKey() {
+			writeHTTPError(w, http.StatusNotFound)
+			return
+		}
+		parentTitle, terr := s.kindItem(frontend.WithNoContainerExpand(ctx), pr, parentKey)
+		if terr != nil || parentTitle == nil || (sec.LibraryID != 0 && parentTitle.LibraryID != sec.LibraryID) {
+			writeHTTPError(w, http.StatusNotFound)
+			return
+		}
+		if parentTitle.Title != "" {
+			title2 = parentTitle.Title
+		}
+		page, err = s.exp().Children(ctx, pr.User, plexDevice(pr), parentKey, frontend.ItemQuery{
+			Offset: offset,
+			Limit:  limit,
+		})
+	}
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	items := page.Items
+	if size == 0 {
+		items = nil
+	}
+	byKey := make(map[string]frontend.Title, len(items))
+	for _, it := range items {
+		byKey[it.Key.String()] = it
+	}
+	vis := s.sectionVisibility(ctx, sec)
+	rendered := s.renderTitles(ctx, pr, items, renderOpts{
+		media:          true,
+		inSection:      true,
+		storedOnly:     true,
+		skipLeafCounts: true,
+		vis:            &vis,
+		section:        &sec,
+	})
+	for i := range rendered {
+		it, ok := byKey[rendered[i].RatingKey]
+		if !ok || !it.Key.IsLocalFolderKey() {
+			continue
+		}
+		folderURL := fmt.Sprintf("/library/sections/%d/folder?parent=%s", sec.ID, it.Key.String())
+		rendered[i].Key = folderURL
+		rendered[i].Type = ""
+		rendered[i].GUID = ""
+		rendered[i].LeafCount = nil
+		rendered[i].ViewedLeafCount = nil
+		rendered[i].ChildCount = nil
+		rendered[i].Extra = append(rendered[i].Extra, model.A("fastKey", folderURL))
+	}
+	mc := s.sectionContainer(sec)
+	mc.ViewGroup = "folder"
+	mc.ViewMode = viewModeList
+	mc.Title2 = title2
+	mc.Metadata = rendered
+	mc.Size = len(rendered)
+	mc.SetPage(offset, page.Total)
+	s.write(w, r, mc)
 }
 
 // handleSectionSubKey dispatches /library/sections/{id}/{sub}/{key} when a
@@ -1356,6 +1631,7 @@ func (s *Server) handleSectionSubKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section, sub string) {
+	perftrace.CataloguePhase(r.Context(), "listing")
 	if sub == "all" && r.URL.Query().Has("guid") {
 		s.libraryByGUID(w, r, &sec)
 		return
@@ -1429,12 +1705,17 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 		s.sectionSearch(w, r, sec, t, query, mc)
 		return
 	}
-	br.q.Filter, _ = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
+	var scoped bool
+	br.q.Filter, scoped = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
+	if scoped {
+		ctx = frontend.WithLibraryVisibilityScope(ctx, br.q.Filter)
+	}
 	items, total, offset, err := s.browse(ctx, pr, br)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
+	perftrace.CataloguePhase(ctx, "render")
 	sqlAvailability, _ := s.catalog().(frontend.SQLAvailabilityCatalog)
 	mc.Metadata = s.renderTitles(ctx, pr, items, renderOpts{
 		media:             true,
@@ -1442,6 +1723,7 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 		guids:             q.Get("includeGuids") == "1",
 		storedOnly:        true,
 		availabilityInSQL: sqlAvailability != nil && sqlAvailability.BrowseAvailabilityInSQL(),
+		section:           &sec,
 	})
 	if sub == "unwatched" {
 		for i := range mc.Metadata {
@@ -1465,29 +1747,33 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 // section endpoint that supplied it. The caller chooses the paging window.
 func (s *Server) sectionBrowseRequest(ctx context.Context, sec Section, t frontend.MediaType, u *frontend.User, q url.Values, raw, sub string) (browseRequest, string) {
 	br := s.parseBrowse(ctx, sec, t, u, q, raw)
+	if br.invalidSort {
+		s.log.DebugContext(ctx, "unsupported Plex section sort, using default", "section", sec.ID)
+		br.applySortParam("", t, false)
+	}
 	var title string
 	switch sub {
 	case "unwatched":
-		br.q.Sort, br.q.Desc = frontend.SortTitle, false
-		br.q.SecondarySorts = nil
+		br.q = frontend.BrowseQuery{Filter: br.q.Filter, Sort: frontend.SortTitle, Desc: false}
 		br.sortLastViewed = false
 		want := true
 		br.unwatched = &want
 		title = "Unplayed"
 	case "newest":
-		br.q.Sort, br.q.Desc = frontend.SortReleased, true
-		br.q.SecondarySorts = nil
+		br.q = frontend.BrowseQuery{Filter: br.q.Filter, Sort: frontend.SortReleased, Desc: true}
 		br.sortLastViewed = false
 		title = "Recently Released"
 	case "recentlyViewedShows":
+		br.q = frontend.BrowseQuery{Filter: br.q.Filter}
 		br.sortLastViewed = true
 		br.lastViewedDesc = true
 		br.lastViewedAfter = 1
 	case "recentlyAdded":
-		br.q.Sort, br.q.Desc = frontend.SortAdded, true
-		br.q.SecondarySorts = nil
+		br.q = frontend.BrowseQuery{Filter: br.q.Filter, Sort: frontend.SortAdded, Desc: true}
 		br.sortLastViewed = false
-		br.q.Filter.KnownAddedDate = true
+		// Local membership admits titles even without a catalogue release date.
+		_, local := localLibraryScope(ctx)
+		br.q.Filter.KnownAddedDate = !local
 		title = "Recently Added"
 	}
 	return br, title
@@ -1512,12 +1798,52 @@ func (s *Server) sectionBrowseScope(ctx context.Context, sec Section, u *fronten
 	if err != nil {
 		return f, false
 	}
+	if len(out.CatalogueSources) == 1 && frontend.IsLocalCatalogueSource(out.CatalogueSources[0]) {
+		out.Group = scopeResolutionGroup(out.Group, out.CatalogueSources)
+	}
 	return out, scoped
+}
+
+// Group leaves carry the local source so the version predicate is evaluated
+// inside the same library even when it addresses another hierarchy level.
+func scopeResolutionGroup(group *frontend.FilterGroup, sources []string) *frontend.FilterGroup {
+	if group == nil {
+		return nil
+	}
+	g := *group
+	if g.Filter != nil {
+		f := *g.Filter
+		if len(f.PlayableResolutions) > 0 || len(f.ExcludePlayableResolutions) > 0 {
+			f.CatalogueSources = sources
+		}
+		f.Group = scopeResolutionGroup(f.Group, sources)
+		g.Filter = &f
+	}
+	if len(g.Children) > 0 {
+		g.Children = append([]frontend.FilterGroup(nil), g.Children...)
+		for i := range g.Children {
+			g.Children[i] = *scopeResolutionGroup(&g.Children[i], sources)
+		}
+	}
+	return &g
 }
 
 func (s *Server) sectionHasLibraryScope(ctx context.Context, sec Section, u *frontend.User) bool {
 	_, scoped := s.sectionBrowseScope(ctx, sec, u, frontend.Filter{})
 	return scoped
+}
+
+func (s *Server) withSectionVisibilityScope(ctx context.Context, sec Section, u *frontend.User) context.Context {
+	scope, scoped := s.sectionBrowseScope(ctx, sec, u, frontend.Filter{Type: sec.Type})
+	if scoped && len(scope.CatalogueSources) == 1 && (frontend.IsArrCatalogueSource(scope.CatalogueSources[0]) || frontend.IsLocalCatalogueSource(scope.CatalogueSources[0])) {
+		return frontend.WithLibraryVisibilityScope(ctx, scope)
+	}
+	return ctx
+}
+
+func localLibraryScope(ctx context.Context) (frontend.Filter, bool) {
+	scope, ok := frontend.LibraryVisibilityScope(ctx)
+	return scope, ok && len(scope.CatalogueSources) == 1 && frontend.IsLocalCatalogueSource(scope.CatalogueSources[0])
 }
 
 func (s *Server) filterSectionMembers(ctx context.Context, sec Section, items []frontend.Title) []frontend.Title {
@@ -1558,7 +1884,7 @@ func (s *Server) scopedSectionMembers(ctx context.Context, sec Section, items []
 		if (items[i].Type == frontend.TypeSeason || items[i].Type == frontend.TypeEpisode) && items[i].ShowKey != 0 {
 			k = items[i].ShowKey
 		}
-		if members[k] {
+		if members[k] || (items[i].Key.IsLocalPersonalKey() && items[i].LibraryID == libID) {
 			out = append(out, items[i])
 		}
 	}
@@ -1577,11 +1903,12 @@ func (s *Server) sectionSearch(w http.ResponseWriter, r *http.Request, sec Secti
 			limit = min(n, 200)
 		}
 		fetch := limit
-		scoped := s.sectionHasLibraryScope(ctx, sec, pr.User)
+		scope, scoped := s.sectionBrowseScope(ctx, sec, pr.User, frontend.Filter{Type: t})
 		if scoped {
+			ctx = frontend.WithLibraryVisibilityScope(ctx, scope)
 			fetch = min(max(limit*4, 50), 200)
 		}
-		search := s.searchExperience()
+		search := s.searchExperience(ctx)
 		res, err := search.Keyword(ctx, pr.User, query, []frontend.MediaType{t}, fetch)
 		if err != nil {
 			mc.Title2 = "Search for '" + query + "'"
@@ -1597,18 +1924,19 @@ func (s *Server) sectionSearch(w http.ResponseWriter, r *http.Request, sec Secti
 		items = res
 	}
 	mc.Title2 = "Search for '" + query + "'"
-	mc.Metadata = s.renderTitles(ctx, pr, items, renderOpts{media: true, inSection: true})
+	mc.Metadata = s.renderTitles(ctx, pr, items, renderOpts{media: true, inSection: true, section: &sec})
 	mc.Size = len(mc.Metadata)
 	s.write(w, r, mc)
 }
 
 // filterAllowed drops titles in sections the user cannot see.
-func (s *Server) filterAllowed(u *frontend.User, ts []frontend.Title) []frontend.Title {
-	return s.visibleTitles(u, ts)
+func (s *Server) filterAllowed(ctx context.Context, u *frontend.User, ts []frontend.Title) []frontend.Title {
+	return s.visibleTitles(ctx, u, ts)
 }
 
 func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Section, sub string) {
 	ctx := r.Context()
+	perftrace.CataloguePhase(ctx, "facets")
 	t := typeFromParam(r.URL.Query().Get("type"))
 	if t == "" || t == "collection" {
 		t = sec.Type
@@ -1645,9 +1973,11 @@ func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Sectio
 		}
 	} else if sub == "firstCharacter" {
 		pr := FromContext(ctx)
-		br := s.parseBrowse(ctx, sec, t, pr.User, r.URL.Query())
-		br.q.Filter, _ = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
-		vals, err = s.firstCharacter(ctx, br.q.Filter)
+		vals, err = s.sectionFirstCharacters(ctx, pr, sec, t, r.URL.Query(), r.URL.RawQuery)
+		if errors.Is(err, errSectionFacetSort) {
+			s.writeErr(w, r, err)
+			return
+		}
 	} else {
 		pr := FromContext(ctx)
 		if sf, scoped := s.sectionBrowseScope(ctx, sec, pr.User, frontend.Filter{Type: t}); scoped {
@@ -1667,18 +1997,20 @@ func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Sectio
 		vals = nil
 	}
 	id := strconv.Itoa(sec.ID)
+	_, dir := parseSortParam(r.URL.Query().Get("sort"))
+	desc := dir == "desc"
 	for _, v := range vals {
-		// Titles that sort after Z stay in the library, but they are not a
-		// second jump-bar "#". Plex tvOS adds every directory titled "#" into
-		// the offset of A–Z, so a trailing bucket titled "#" lands that many
-		// titles past the letter. PMS lists one "#" (the prefix before "a").
+		// The post-Z bucket contributes to offsets only when it comes first.
 		if sub == "firstCharacter" && v.Key == "~" {
-			continue
+			if !desc {
+				continue
+			}
+			v.Title = v.Key
 		}
 		var d model.Directory
 		switch sub {
 		case "firstCharacter":
-			d = model.Directory{FastKey: "/library/sections/" + id + "/all?firstCharacter=" + url.QueryEscape(v.Key), Size: model.Ptr(v.Count), Key: url.PathEscape(v.Key), Title: v.Title}
+			d = model.Directory{FastKey: jumpFastKey(id, v.Key, r.URL.RawQuery), Size: model.Ptr(v.Count), Key: url.PathEscape(v.Key), Title: v.Title}
 		case "categories":
 			d = model.Directory{Type: "directory", Key: "/library/sections/" + id + "/all?genre=" + url.QueryEscape(v.Key), Title: v.Title}
 		default:
@@ -1686,11 +2018,9 @@ func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Sectio
 		}
 		mc.Directory = append(mc.Directory, d)
 	}
-	if sub == "firstCharacter" {
-		if _, dir := parseSortParam(r.URL.Query().Get("sort")); dir == "desc" {
-			for i, j := 0, len(mc.Directory)-1; i < j; i, j = i+1, j-1 {
-				mc.Directory[i], mc.Directory[j] = mc.Directory[j], mc.Directory[i]
-			}
+	if sub == "firstCharacter" && desc {
+		for i, j := 0, len(mc.Directory)-1; i < j; i, j = i+1, j-1 {
+			mc.Directory[i], mc.Directory[j] = mc.Directory[j], mc.Directory[i]
 		}
 	}
 	if sub == "categories" {
@@ -1701,6 +2031,80 @@ func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Sectio
 	}
 	mc.Size = len(mc.Directory)
 	s.write(w, r, mc)
+}
+
+var errSectionFacetSort = errors.New("plex: unknown sort")
+
+func (s *Server) sectionFirstCharacters(ctx context.Context, pr *Request, sec Section, typ frontend.MediaType, q url.Values, raw string) ([]frontend.FacetValue, error) {
+	ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
+	_, local := localLibraryScope(ctx)
+	types := []frontend.MediaType{typ}
+	if local && sec.Mixed && typeFromParam(q.Get("type")) == "" {
+		types = []frontend.MediaType{frontend.TypeMovie, frontend.TypeShow}
+		// The mixed listing applies each type's share rule to its own titles.
+		// Count the same two predicates and add the buckets together.
+		sec.Mixed = false
+	}
+	var vals []frontend.FacetValue
+	for _, typ := range types {
+		br, _ := s.sectionBrowseRequest(ctx, sec, typ, pr.User, q, raw, "all")
+		if br.invalidSort || br.invalidFilter {
+			return nil, errSectionFacetSort
+		}
+		if br.none {
+			continue
+		}
+		if local && strings.TrimSpace(q.Get("query")) != "" {
+			br.q.Filter.Query = strings.TrimSpace(q.Get("query"))
+		}
+		var scoped bool
+		br.q.Filter, scoped = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
+		facetCtx := ctx
+		if scoped {
+			facetCtx = frontend.WithLibraryVisibilityScope(ctx, br.q.Filter)
+		}
+		buckets, err := s.firstCharacter(facetCtx, s.browseSelection(pr, br))
+		if err != nil {
+			return nil, err
+		}
+		vals = append(vals, buckets...)
+	}
+	if len(types) == 1 {
+		return vals, nil
+	}
+	sort.Slice(vals, func(i, j int) bool { return vals[i].Key < vals[j].Key })
+	merged := vals[:0]
+	for _, val := range vals {
+		if n := len(merged); n > 0 && merged[n-1].Key == val.Key {
+			merged[n-1].Count += val.Count
+		} else {
+			merged = append(merged, val)
+		}
+	}
+	return merged, nil
+}
+
+// Retain raw parameter order because group operators apply to adjacent rules.
+func jumpFastKey(sectionID, bucket, raw string) string {
+	var params []string
+	grouped := false
+	for _, pair := range strings.Split(raw, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		key, _ = url.QueryUnescape(key)
+		switch strings.ToLower(key) {
+		case "", "firstcharacter", "x-plex-container-start", "x-plex-container-size", "x-plex-token":
+			continue
+		case "push", "pop", "or", "and":
+			grouped = true
+		}
+		params = append(params, pair)
+	}
+	if grouped {
+		params = append([]string{"push=1"}, params...)
+		params = append(params, "pop=1")
+	}
+	params = append(params, "firstCharacter="+url.QueryEscape(bucket))
+	return "/library/sections/" + sectionID + "/all?" + strings.Join(params, "&")
 }
 
 // ---------------------------------------------------------------------------
@@ -1766,7 +2170,7 @@ func (s *Server) getTitles(ctx context.Context, keys []frontend.RatingKey) []fro
 	}
 	var catalogKeys, pluginKeys []frontend.RatingKey
 	for _, k := range keys {
-		if k.IsPluginKey() {
+		if s.isExpKindKey(k) {
 			pluginKeys = append(pluginKeys, k)
 		} else {
 			catalogKeys = append(catalogKeys, k)
@@ -1778,14 +2182,7 @@ func (s *Server) getTitles(ctx context.Context, keys []frontend.RatingKey) []fro
 	}
 	if ctx != nil && ctx.Value(storedPolicyKey{}) != nil {
 		if cached, ok := s.catalog().(frontend.CachedTitleBatchReader); ok {
-			var got map[frontend.RatingKey]frontend.Title
-			if len(catalogKeys) > 0 {
-				var err error
-				got, err = cached.CachedGetMany(ctx, catalogKeys)
-				if err != nil {
-					got = nil
-				}
-			}
+			got := s.cachedListingTitles(ctx, cached, catalogKeys)
 			if len(got) == 0 && len(pluginGot) == 0 {
 				return nil
 			}
@@ -1796,7 +2193,7 @@ func (s *Server) getTitles(ctx context.Context, keys []frontend.RatingKey) []fro
 					continue
 				}
 				seen[k] = true
-				if k.IsPluginKey() {
+				if s.isExpKindKey(k) {
 					if t, ok := pluginGot[k]; ok {
 						out = append(out, t)
 					}
@@ -1832,7 +2229,7 @@ func (s *Server) getTitles(ctx context.Context, keys []frontend.RatingKey) []fro
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, k := range keys {
-		if k.IsPluginKey() {
+		if s.isExpKindKey(k) {
 			if t, ok := pluginGot[k]; ok {
 				cp := t
 				res[i] = &cp
@@ -1862,6 +2259,50 @@ func (s *Server) getTitles(ctx context.Context, keys []frontend.RatingKey) []fro
 	return out
 }
 
+type localLibraryTitleReader interface {
+	LocalLibraryTitles(context.Context, frontend.Filter, []frontend.RatingKey) (map[frontend.RatingKey]frontend.Title, error)
+}
+
+func (s *Server) cachedListingTitles(ctx context.Context, cached frontend.CachedTitleBatchReader, keys []frontend.RatingKey) map[frontend.RatingKey]frontend.Title {
+	scope, local := localLibraryScope(ctx)
+	reader, ok := s.catalog().(localLibraryTitleReader)
+	if local && ok {
+		var roots, children []frontend.RatingKey
+		for _, key := range keys {
+			switch key.Kind() {
+			case frontend.KindMovie, frontend.KindShow:
+				roots = append(roots, key)
+			default:
+				children = append(children, key)
+			}
+		}
+		out := make(map[frontend.RatingKey]frontend.Title, len(keys))
+		for start := 0; start < len(roots); start += 200 {
+			rows, err := reader.LocalLibraryTitles(ctx, frontend.Filter{CatalogueSources: scope.CatalogueSources}, roots[start:min(start+200, len(roots))])
+			if err != nil {
+				return nil
+			}
+			maps.Copy(out, rows)
+		}
+		if len(children) > 0 {
+			rows, err := cached.CachedGetMany(ctx, children)
+			if err != nil {
+				return nil
+			}
+			maps.Copy(out, rows)
+		}
+		return out
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	rows, err := cached.CachedGetMany(ctx, keys)
+	if err != nil {
+		return nil
+	}
+	return rows
+}
+
 func (s *Server) sectionOnDeck(w http.ResponseWriter, r *http.Request, sec Section) {
 	ctx := r.Context()
 	pr := FromContext(ctx)
@@ -1878,7 +2319,7 @@ func (s *Server) sectionOnDeck(w http.ResponseWriter, r *http.Request, sec Secti
 	mc := s.sectionContainer(sec)
 	mc.Title2 = "On Deck"
 	mc.Mixed = model.Ptr(true)
-	mc.Metadata = s.onDeckItems(ctx, pr, items, state)
+	mc.Metadata = s.onDeckItems(ctx, pr, items, state, false)
 	mc.Size = len(mc.Metadata)
 	s.write(w, r, mc)
 }
@@ -1961,15 +2402,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		}
 		mc := libraryContainer()
 		mc.Mixed = model.Ptr(true)
-		mc.Metadata = s.onDeckItems(ctx, pr, page.Items, state)
-		if r.URL.Path == "/hubs/home/onDeck" {
-			for i := range mc.Metadata {
-				if sec, ok := s.sectionForTitle(ctx, &page.Items[i]); ok {
-					mc.Metadata[i].LibrarySectionKey = "/library/sections/" + strconv.Itoa(sec.ID)
-					mc.Metadata[i].LibrarySectionUUID = ""
-				}
-			}
-		}
+		mc.Metadata = s.onDeckItems(ctx, pr, page.Items, state, r.URL.Path == "/hubs/home/onDeck")
 		if r.URL.Query().Get("includeMeta") == "1" {
 			mc.Meta = &model.Meta{}
 			for _, section := range s.userSections(pr.User) {
@@ -1996,7 +2429,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	// render applies, so the total and the page are what rendering the
 	// whole row and slicing it produced.
 	items = s.onDeckWindowed(items, state)
-	items = s.takeVisible(pr.User, items, len(items))
+	items = s.takeVisible(ctx, pr.User, items, len(items))
 	items = s.openableTitles(withStoredPolicy(ctx), pr.User, items, shelfContainsAll(ctx, items))
 	items = items[:min(len(items), plexOnDeckLimit)]
 	total := len(items)
@@ -2006,15 +2439,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	items = items[start:end]
 	mc := libraryContainer()
 	mc.Mixed = model.Ptr(true)
-	mc.Metadata = s.onDeckItems(ctx, pr, items, state)
-	if r.URL.Path == "/hubs/home/onDeck" {
-		for i := range mc.Metadata {
-			if sec, ok := s.sectionForTitle(ctx, &items[i]); ok {
-				mc.Metadata[i].LibrarySectionKey = "/library/sections/" + strconv.Itoa(sec.ID)
-				mc.Metadata[i].LibrarySectionUUID = ""
-			}
-		}
-	}
+	mc.Metadata = s.onDeckItems(ctx, pr, items, state, r.URL.Path == "/hubs/home/onDeck")
 	if r.URL.Query().Get("includeMeta") == "1" {
 		mc.Meta = &model.Meta{}
 		for _, section := range s.userSections(pr.User) {
@@ -2027,23 +2452,22 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 }
 
 // onDeckItems renders On Deck the way PMS does: movies as list items,
-// episodes in full (tag ids, Guid, Rating, streams), every item led by its
-// sync flag and section UUID.
-func (s *Server) onDeckItems(ctx context.Context, pr *Request, items []frontend.Title, state map[frontend.RatingKey]frontend.WatchStatus) []model.Metadata {
-	// Filter first: renderTitles drops hidden titles, and the loop below
-	// pairs its output with items by index.
-	items = s.takeVisible(pr.User, items, len(items))
+// episodes in full (tag ids, Guid, Rating, streams), with the section key on
+// the home route and the section UUID on the other routes.
+func (s *Server) onDeckItems(ctx context.Context, pr *Request, items []frontend.Title, state map[frontend.RatingKey]frontend.WatchStatus, home bool) []model.Metadata {
+	items = s.takeVisible(ctx, pr.User, items, len(items))
 	md := s.renderTitles(ctx, pr, items, renderOpts{detail: true, media: true, detailEpisodes: true, state: state})
 	for i := range md {
 		md[i].Guid = nil
 		md[i].GuidLead = nil
-		md[i].Rating_ = nil
 		md[i].Producer = nil
 		md[i].SetOnDeckOrder()
-		md[i].LibrarySectionKey = ""
-		md[i].AllowSync = model.Ptr(s.downloadsAllowed(pr.User) && isPlayable(items[i].Type))
-		if sec, ok := s.sectionForTitle(ctx, &items[i]); ok {
-			md[i].LibrarySectionUUID = sec.UUID
+		md[i].AllowSync = model.Ptr(s.downloadsAllowed(pr.User) && isPlayable(frontend.MediaType(md[i].Type)))
+		if !home {
+			md[i].LibrarySectionKey = ""
+			if sec, ok := s.sectionByIDCtx(ctx, md[i].LibrarySectionID); ok {
+				md[i].LibrarySectionUUID = sec.UUID
+			}
 		}
 	}
 	return md
@@ -2052,21 +2476,33 @@ func (s *Server) onDeckItems(ctx context.Context, pr *Request, items []frontend.
 func (s *Server) sectionRecentlyViewed(w http.ResponseWriter, r *http.Request, sec Section) {
 	ctx := r.Context()
 	pr := FromContext(ctx)
+	ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
+	_, local := localLibraryScope(ctx)
+	if local {
+		ctx = withStoredPolicy(ctx)
+	}
 	mc := s.sectionContainer(sec)
 	mc.Title2 = "Recently Viewed"
 	if s.state() != nil && pr.User != nil {
-		recent := s.exp().NewRecent(frontend.RecentOptions{Visibility: s.visibility(), Unrestricted: func(u *frontend.User) bool { return !s.viewerRestricted(u) }})
+		recent := s.exp().NewRecent(frontend.RecentOptions{Visibility: s.sectionVisibility(ctx, sec), Unrestricted: func(u *frontend.User) bool { return !s.viewerRestricted(u) }})
 		history := s.state().History
 		if settings, ok := s.state().(frontend.RecentlyViewedSettingsState); ok {
 			history = settings.RecentlyViewedSettings
 		}
 		items, err := recent.Viewed(ctx, pr.User, sec.ID, history, s.getTitles, func(t frontend.MediaType) (int, bool) {
-			section, ok := s.sectionFor(t)
-			return section.ID, ok
+			if titleInSectionType(t, sec.Type) {
+				return sec.ID, true
+			}
+			return 0, false
 		})
 		if err == nil {
 			items = s.filterSectionMembers(ctx, sec, items)
-			mc.Metadata = s.renderTitles(ctx, pr, items, renderOpts{media: true})
+			opts := renderOpts{media: true}
+			if local {
+				vis := s.sectionVisibility(ctx, sec)
+				opts.vis, opts.section = &vis, &sec
+			}
+			mc.Metadata = s.renderTitles(ctx, pr, items, opts)
 		}
 	}
 	mc.Size = len(mc.Metadata)
@@ -2119,7 +2555,8 @@ func (s *Server) handleRecentlyAdded(w http.ResponseWriter, r *http.Request) {
 	var selected []Section
 	hasKind := false
 	for _, sec := range s.browsableSections(pr) {
-		if wantSection > 0 && sec.ID != wantSection || wantType != "" && wantType != sec.Type {
+		mixedType := wantSection == sec.ID && sec.Mixed && (wantType == frontend.TypeMovie || wantType == frontend.TypeShow)
+		if wantSection > 0 && sec.ID != wantSection || wantType != "" && wantType != sec.Type && !mixedType {
 			continue
 		}
 		selected = append(selected, sec)
@@ -2137,6 +2574,8 @@ func (s *Server) handleRecentlyAdded(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(selected) == 1 && (hasKind || s.sectionHasLibraryScope(ctx, selected[0], pr.User)) && s.exp() != nil {
 		sec := selected[0]
+		ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
+		_, local := localLibraryScope(ctx)
 		_, pageSize := pr.pageOf(0)
 		if r.URL.Path != "/library/recentlyAdded" {
 			pageSize = size
@@ -2148,13 +2587,25 @@ func (s *Server) handleRecentlyAdded(w http.ResponseWriter, r *http.Request) {
 			Offset: max(pr.Start, 0),
 			Limit:  pageSize,
 		}
+		if local && pageSize == 0 {
+			req.Limit = 1
+		}
+		kind := sec.Type
+		if sec.Mixed && wantType != "" {
+			kind = wantType
+			req.Types = []frontend.MediaType{kind}
+		}
 		if unwatched {
 			w := false
 			req.Watched = &w
 		}
-		if r.URL.Path == "/library/recentlyAdded" && sec.Type == frontend.TypeShow && sec.PluginID == "" {
+		if r.URL.Path == "/library/recentlyAdded" && sec.PluginID == "" && kind == frontend.TypeShow {
 			req.Recursive = true
 			req.Types = []frontend.MediaType{frontend.TypeEpisode}
+		}
+		if local && !req.Recursive {
+			req.Filter.KnownAddedDate = false
+			req.Filter.LocalFileAdded = true
 		}
 		page, err := s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), req)
 		if err != nil {
@@ -2164,7 +2615,16 @@ func (s *Server) handleRecentlyAdded(w http.ResponseWriter, r *http.Request) {
 		mc := libraryContainer()
 		mc.Title1 = "Recently Added"
 		mc.Mixed = model.Ptr(true)
-		mc.Metadata = s.renderTitles(ctx, pr, page.Items, renderOpts{media: true, availabilityInSQL: true})
+		opts := renderOpts{media: true, availabilityInSQL: true}
+		if local {
+			vis := s.sectionVisibility(ctx, sec)
+			opts.vis, opts.section = &vis, &sec
+			opts.membershipChecked = !req.Recursive
+			if pageSize == 0 {
+				page.Items = nil
+			}
+		}
+		mc.Metadata = s.renderTitles(ctx, pr, page.Items, opts)
 		mc.Size = len(mc.Metadata)
 		mc.SetPage(max(pr.Start, 0), page.Total)
 		s.write(w, r, mc)

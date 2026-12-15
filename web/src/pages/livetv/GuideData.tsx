@@ -15,10 +15,9 @@ import {
   Wand2,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import { Segmented } from "../../components/fields";
-import { ToolbarPicker } from "../../components/ToolbarPicker";
-import { filterGuideChannels, groupGuideChannels } from "./guide-filter";
 import { errorMessage, isAbort } from "../../lib/api";
 import { t, tn, tx } from "../../i18n";
 import { formatNumber, relativeTime } from "../../lib/format";
@@ -26,7 +25,6 @@ import { useDebouncedValue } from "../../lib/hooks";
 import { ChannelLogo } from "./ChannelLogo";
 import {
   clock,
-  compileOwnerGroupMatcher,
   dayClock,
   progress,
   isGuideSource,
@@ -37,7 +35,6 @@ import {
   type Coverage,
   type GuideChannel,
   type MatchChange,
-  type OwnerGroup,
   type Programme,
   type Source,
 } from "./model";
@@ -334,10 +331,16 @@ export function GuideSourceList({
  * the channels using it, and the channels it could cover. Mapping a channel
  * opens its guide drawer.
  */
+export type MappingView = "missing" | "all" | "using";
+
 export function GuideWorkbench({
   channels,
   sources,
-  ownerGroups = [],
+  scopedChannels,
+  scopeKey,
+  mappingView,
+  onMappingViewChange,
+  toolbarTarget,
   coverage,
   source,
   onMapChannel,
@@ -352,7 +355,11 @@ export function GuideWorkbench({
 }: {
   channels: ChannelSummary[];
   sources: Source[];
-  ownerGroups?: OwnerGroup[];
+  scopedChannels: ChannelSummary[];
+  scopeKey: string;
+  mappingView?: MappingView;
+  onMappingViewChange: (view: MappingView) => void;
+  toolbarTarget: HTMLElement | null;
   coverage: Map<string, Coverage> | null;
   /** The selected guide source, or undefined for all guide sources. */
   source?: Source;
@@ -370,30 +377,15 @@ export function GuideWorkbench({
   onReload: () => Promise<void>;
   now: number;
 }) {
-  type Show = "missing" | "all" | "using";
-  const [show, setShow] = useState<Show>("missing");
-  const [group, setGroup] = useState("");
   const [limit, setLimit] = useState(ROW_PAGE);
   const [proposals, setProposals] = useState<MatchChange[] | null>(null);
   const [matchCounts, setMatchCounts] = useState({ ambiguous: 0, regionRejected: 0 });
   const [accepted, setAccepted] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const groups = useMemo(() => groupGuideChannels(channels), [channels]);
-  const sourceNames = useMemo(() => new Map(sources.map((s) => [s.id, sourceTitle(s)])), [sources]);
-  const scopedChannels = useMemo(() => {
-    if (!group) return channels;
-    if (group.startsWith("owner:")) {
-      const og = ownerGroups.find((x) => x.id === group.slice(6));
-      if (!og) return channels;
-      const matchesOwner = compileOwnerGroupMatcher(og, sourceNames);
-      return channels.filter(matchesOwner);
-    }
-    return filterGuideChannels(channels, { app: "all", group });
-  }, [channels, group, ownerGroups, sourceNames]);
   const scopedIds = useMemo(
-    () => (group ? new Set(scopedChannels.map((c) => c.id)) : null),
-    [group, scopedChannels],
+    () => (scopeKey ? new Set(scopedChannels.map((c) => c.id)) : null),
+    [scopeKey, scopedChannels],
   );
   const iptv = useMemo(() => scopedChannels.filter((c) => c.kind === "iptv"), [scopedChannels]);
   const live = useMemo(() => iptv.filter((c) => c.enabled), [iptv]);
@@ -425,7 +417,7 @@ export function GuideWorkbench({
   useEffect(() => {
     setLimit(ROW_PAGE);
     setProposals(null);
-  }, [needle, group]);
+  }, [needle, scopeKey, source?.id]);
   const byId = useMemo(() => new Map(channels.map((c) => [c.id, c])), [channels]);
   const sourceName = (id?: string) => {
     const s = sources.find((x) => x.id === id);
@@ -433,14 +425,11 @@ export function GuideWorkbench({
   };
   const sourceId = source?.id;
 
-  // A source opens on the channels it feeds, or on the gaps when it feeds none.
-  useEffect(() => {
-    setShow(source ? (iptv.some((c) => usesGuide(c, source)) ? "using" : "missing") : "missing");
-    setLimit(ROW_PAGE);
-    setProposals(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sourceId]);
-
+  const show =
+    mappingView ??
+    (source && channels.some((channel) => channel.kind === "iptv" && usesGuide(channel, source))
+      ? "using"
+      : "missing");
   const rows = shown[show];
   const pct = live.length ? (live.length - missing.length) / live.length : 1;
   const status = source ? guideSourceStatus(source, using.length, now) : { text: "", warn: false };
@@ -502,8 +491,63 @@ export function GuideWorkbench({
     }
   };
 
+  const mappingControls = (
+    <>
+      {showMatchActions ? (
+        <>
+          <Button
+            size="sm"
+            variant="outline"
+            className="shrink-0"
+            onClick={() => void propose()}
+            disabled={busy || coverage === null}
+          >
+            <Wand2 size={14} />
+            {t("Auto-match")}
+          </Button>
+          <GuideAIAction
+            channels={scopedChannels}
+            sources={sources}
+            coverage={coverage}
+            sourceId={sourceId}
+            onApplied={onReload}
+          />
+        </>
+      ) : null}
+      <Segmented
+        ariaLabel={t("Show channels")}
+        size="sm"
+        className="max-w-full sm:ml-auto"
+        value={show}
+        onChange={(v) => {
+          onMappingViewChange(v);
+          setLimit(ROW_PAGE);
+        }}
+        options={[
+          ...(source
+            ? [
+                {
+                  value: "using" as MappingView,
+                  label: t("Using this guide ({count})", { count: shown.using.length }),
+                },
+              ]
+            : []),
+          {
+            value: "missing" as MappingView,
+            label: t("Missing ({count})", { count: shown.missing.length }),
+          },
+          {
+            value: "all" as MappingView,
+            label: t("All IPTV ({count})", { count: shown.all.length }),
+          },
+        ]}
+      />
+    </>
+  );
+
   return (
-    <div className="min-w-0 w-full space-y-4 p-3 sm:p-4">
+    <div className="min-w-0 w-full space-y-4">
+      {toolbarTarget ? createPortal(mappingControls, toolbarTarget) : null}
       {source || showCoverageCard ? (
         <section
           className={cn(
@@ -683,106 +727,7 @@ export function GuideWorkbench({
         </section>
       ) : null}
 
-      <section
-        aria-label={t("Channel guide mapping")}
-        className="min-w-0 overflow-hidden rounded-xl border border-border bg-surface"
-      >
-        <div className="space-y-2.5 border-b border-border px-3 py-3 sm:px-4">
-          <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-            <h2 className="text-sm font-semibold text-fg">{t("Channel mapping")}</h2>
-            <p className="min-w-0 text-xs text-fg-muted">
-              {t("Map a channel from Missing or All IPTV, or run Auto-match.")}
-            </p>
-          </div>
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {showMatchActions ? (
-              <>
-                <Button
-                  size="sm"
-                  className="shrink-0"
-                  onClick={() => void propose()}
-                  disabled={busy || coverage === null}
-                >
-                  <Wand2 size={14} />
-                  {t("Auto-match")}
-                </Button>
-                <GuideAIAction
-                  channels={scopedChannels}
-                  sources={sources}
-                  coverage={coverage}
-                  sourceId={sourceId}
-                  onApplied={onReload}
-                />
-                {ownerGroups.length || groups.yours.length || groups.provider.length ? (
-                  <ToolbarPicker
-                    ariaLabel={t("Group")}
-                    value={group}
-                    onChange={setGroup}
-                    className="max-w-full sm:max-w-[12rem]"
-                    options={[
-                      { value: "", label: t("All groups") },
-                      ...ownerGroups.map((g) => ({
-                        value: `owner:${g.id}`,
-                        label: g.name,
-                        group: t("Your groups"),
-                      })),
-                      ...(groups.yours.length && !ownerGroups.length
-                        ? [{ value: "yours", label: t("Your groups"), group: t("Your groups") }]
-                        : []),
-                      ...groups.yours.map((g) => ({
-                        value: `name:${g}`,
-                        label: g,
-                        group: t("Your groups"),
-                      })),
-                      ...(groups.provider.length
-                        ? [
-                            {
-                              value: "provider",
-                              label: t("Provider groups"),
-                              group: t("Provider groups"),
-                            },
-                          ]
-                        : []),
-                      ...groups.provider.map((g) => ({
-                        value: `name:${g}`,
-                        label: g,
-                        group: t("Provider groups"),
-                      })),
-                    ]}
-                  />
-                ) : null}
-              </>
-            ) : null}
-            <Segmented
-              ariaLabel={t("Show channels")}
-              size="sm"
-              className="max-w-full sm:ml-auto"
-              value={show}
-              onChange={(v) => {
-                setShow(v);
-                setLimit(ROW_PAGE);
-              }}
-              options={[
-                ...(source
-                  ? [
-                      {
-                        value: "using" as Show,
-                        label: t("Using this guide ({count})", { count: shown.using.length }),
-                      },
-                    ]
-                  : []),
-                {
-                  value: "missing" as Show,
-                  label: t("Missing ({count})", { count: shown.missing.length }),
-                },
-                {
-                  value: "all" as Show,
-                  label: t("All IPTV ({count})", { count: shown.all.length }),
-                },
-              ]}
-            />
-          </div>
-        </div>
+      <section aria-label={t("Channel guide mapping")} className="min-w-0">
         {rows.length === 0 ? (
           <div className="p-8 text-center">
             <CheckCircle2 className="mx-auto text-success" size={26} />
@@ -794,15 +739,6 @@ export function GuideWorkbench({
                   : iptv.length
                     ? t("Nothing missing")
                     : t("No IPTV channels yet")}
-            </p>
-            <p className="text-xs text-fg-muted">
-              {needle
-                ? t("Try another name, number or group.")
-                : show === "using"
-                  ? t("Map a channel from Missing or All IPTV, or run Auto-match.")
-                  : iptv.length
-                    ? t("Every live channel is getting listings.")
-                    : t("Add an M3U source to bring in IPTV channels.")}
             </p>
             {!needle && show !== "using" && !iptv.length ? (
               <div className="mt-4">
@@ -835,10 +771,11 @@ export function GuideWorkbench({
               return (
                 <li
                   key={c.id}
-                  className="flex min-w-0 flex-col gap-2 px-3 py-2.5 sm:grid sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-center sm:gap-3 sm:px-4 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_auto_auto]"
+                  className="flex min-w-0 flex-col gap-2 px-3 py-2.5 sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:gap-3 sm:px-4 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_auto]"
                 >
                   <button
                     type="button"
+                    aria-label={t("Map guide for {channel}", { channel: c.name })}
                     onClick={() => onMapChannel(c.id)}
                     className="flex min-w-0 items-center gap-2.5 text-left"
                   >
@@ -897,15 +834,6 @@ export function GuideWorkbench({
                         </Badge>
                       )}
                     </span>
-                    <Button
-                      size="sm"
-                      variant={ok ? "ghost" : "outline"}
-                      className="shrink-0"
-                      aria-label={t("Map guide for {channel}", { channel: c.name })}
-                      onClick={() => onMapChannel(c.id)}
-                    >
-                      <Link2 size={13} /> {c.guideId ? t("Change") : t("Map")}
-                    </Button>
                   </div>
                 </li>
               );

@@ -33,13 +33,19 @@ export function stepLabel(step: ReconnectStep): string {
   }
 }
 
-function databaseName(s: StartupStatus): string {
-  return s.database?.host || t("the database server");
+function databaseName(): string {
+  return t("the database server");
+}
+
+/** A sentence that may begin with a placeholder. */
+function sentence(s: string): string {
+  return s.charAt(0).toLocaleUpperCase() + s.slice(1);
 }
 
 /** A starting server's phase as a headline and one line of detail. */
 export function phaseText(s: StartupStatus, now = Date.now()): { title: string; detail: string } {
-  if (s.task) {
+  // A database update is counted (Step of Steps), not named.
+  if (s.task && s.task !== "migration") {
     const title = workTitle(s.task);
     return {
       title,
@@ -71,11 +77,11 @@ export function phaseText(s: StartupStatus, now = Date.now()): { title: string; 
         detail:
           wait > 0
             ? t("Can't reach {host} yet. Trying again in {seconds}s (attempt {attempt}).", {
-                host: databaseName(s),
+                host: databaseName(),
                 seconds: wait,
                 attempt: s.attempt ?? 1,
               })
-            : t("Can't reach {host} yet. Trying again now…", { host: databaseName(s) }),
+            : t("Can't reach {host} yet. Trying again now…", { host: databaseName() }),
       };
     }
     case "waiting_cluster":
@@ -123,7 +129,7 @@ export function phaseText(s: StartupStatus, now = Date.now()): { title: string; 
 
 /** What went wrong in a failed start, and what to do about it. */
 export function failureText(s: StartupStatus): { title: string; body: string } {
-  const host = databaseName(s);
+  const host = databaseName();
   const code: StartupFailureCode = s.failure?.code ?? "unknown";
   switch (code) {
     case "database_unreachable":
@@ -137,9 +143,11 @@ export function failureText(s: StartupStatus): { title: string; body: string } {
     case "database_rejected":
       return {
         title: t("The database refused the connection"),
-        body: t(
-          "{host} turned Ether away. Check the user name, password and database name in ETHER_DATABASE_URL.",
-          { host },
+        body: sentence(
+          t(
+            "{host} turned Ether away. Check the user name, password and database name in ETHER_DATABASE_URL.",
+            { host },
+          ),
         ),
       };
     case "database_corrupt":
@@ -167,7 +175,7 @@ export function failureText(s: StartupStatus): { title: string; body: string } {
       return {
         title: t("The restore couldn't finish"),
         body: t(
-          "Ether couldn't put your original files back automatically. They are safe in the rollback folder named below.",
+          "Ether couldn't put your original files back automatically. They are safe in the rollbacks folder in Ether's data folder.",
         ),
       };
     case "config":
@@ -180,19 +188,24 @@ export function failureText(s: StartupStatus): { title: string; body: string } {
     default:
       return {
         title: t("Something went wrong while starting"),
-        body: t("Ether keeps trying by itself. The details below can help if it keeps failing."),
+        body: t("Ether keeps trying by itself."),
       };
   }
 }
 
 export function workTitle(task: string): string {
   switch (task) {
+    case "cluster_prepare":
+      return t("Preparing the PostgreSQL database…");
+    case "cluster_copy":
+      return t("Copying your data to PostgreSQL…");
+    case "cluster_settings":
+      return t("Saving the cluster settings…");
     case "sort_titles":
       return t("Normalizing catalogue titles…");
     case "snapshot":
       return t("Saving a safety copy");
     case "release_names":
-    case "catalog/32":
       return t("Indexing release names…");
     case "settings":
       return t("Securing saved settings…");

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"unicode/utf8"
 )
 
 // validateInput checks a model-supplied tool input against the tool's JSON
@@ -81,10 +82,11 @@ func validateValue(schema map[string]any, v any, path string) error {
 		if !ok {
 			return fmt.Errorf("%s must be a string", path)
 		}
-		if ml, ok := num(schema["maxLength"]); ok && float64(len(s)) > ml {
+		length := float64(utf8.RuneCountInString(s))
+		if ml, ok := num(schema["maxLength"]); ok && length > ml {
 			return fmt.Errorf("%s is too long", path)
 		}
-		if ml, ok := num(schema["minLength"]); ok && float64(len(s)) < ml {
+		if ml, ok := num(schema["minLength"]); ok && length < ml {
 			return fmt.Errorf("%s is too short", path)
 		}
 	case "number":

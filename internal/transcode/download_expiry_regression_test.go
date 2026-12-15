@@ -30,7 +30,9 @@ func TestAdoptedOrphanRemovalFailureRetainsBudgetAndRetries(t *testing.T) {
 	if err := os.Chtimes(file, old, old); err != nil {
 		t.Fatal(err)
 	}
-	d.adopted[file] = old
+	record := d.files[file]
+	record.adoptedAt = old
+	d.files[file] = record
 	if err := os.Chmod(downloads, 0500); err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +50,7 @@ func TestAdoptedOrphanRemovalFailureRetainsBudgetAndRetries(t *testing.T) {
 	if got := d.UsedBytes(); got != 16 {
 		t.Fatalf("failed unlink leaves 16 bytes on disk but UsedBytes=%d", got)
 	}
-	if _, ok := d.adopted[file]; !ok {
+	if !d.files[file].removePending {
 		t.Fatal("failed unlink forgot orphan; cannot retry")
 	}
 	if err := os.Chmod(downloads, 0700); err != nil {
@@ -61,7 +63,7 @@ func TestAdoptedOrphanRemovalFailureRetainsBudgetAndRetries(t *testing.T) {
 	if got := d.UsedBytes(); got != 0 {
 		t.Fatalf("successful retry retained %d budget bytes", got)
 	}
-	if _, ok := d.adopted[file]; ok {
+	if _, ok := d.files[file]; ok {
 		t.Fatal("successful retry kept orphan entry")
 	}
 }

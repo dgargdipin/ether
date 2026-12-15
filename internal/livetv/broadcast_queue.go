@@ -7,6 +7,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
+type broadcastQueuedFrame struct {
+	frame  transcode.RawFrame
+	charge int64
+}
+
+const broadcastPictureHandoff = 2
+
 // Encoder scheduling must not stop the output clock or discard PCM. Reserve
 // six seconds of ticks. Beyond a second of backlog, retain ten pictures per
 // second while preserving every audio tick. Pictures keep advancing during a
@@ -16,12 +23,13 @@ import (
 // Beyond six seconds, extra backlog retains PCM and cut pictures only.
 type broadcastFrameQueue struct {
 	mu         sync.Mutex
-	frames     []transcode.RawFrame
+	frames     []broadcastQueuedFrame
 	head       int
 	fps        int
 	tick       int64
 	repeating  bool
-	held       []byte
+	held       transcode.RawFrame
+	closed     bool
 	heldPolicy []any
 	ready      chan struct{}
 	// tolerance is the backlog (in ticks) the output's published lead can
@@ -30,11 +38,22 @@ type broadcastFrameQueue struct {
 }
 
 func newBroadcastFrameQueue(fps int) *broadcastFrameQueue {
-	return &broadcastFrameQueue{fps: fps, frames: make([]transcode.RawFrame, 0, fps*6), ready: make(chan struct{}, 1)}
+	return &broadcastFrameQueue{fps: fps, frames: make([]broadcastQueuedFrame, 0, fps*6), ready: make(chan struct{}, 1)}
 }
 
 func (q *broadcastFrameQueue) push(frame transcode.RawFrame, forcePicture, slowEncoder bool) (changed, repeating bool, pending int) {
+	return q.pushReserved(frame, forcePicture, slowEncoder, 0)
+}
+
+// pushReserved takes ownership of a startup picture reservation, if present.
+func (q *broadcastFrameQueue) pushReserved(frame transcode.RawFrame, forcePicture, slowEncoder bool, charge int64) (changed, repeating bool, pending int) {
 	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		transcode.ReleaseRawLookahead(charge)
+		return false, false, 0
+	}
+	frame = frame.RetainVideo()
 	pending = len(q.frames) - q.head
 	was := q.repeating
 	threshold, recovery := max(q.fps, q.tolerance), q.fps/4
@@ -46,16 +65,32 @@ func (q *broadcastFrameQueue) push(frame transcode.RawFrame, forcePicture, slowE
 	} else if pending <= recovery {
 		q.repeating = false
 	}
-	if q.repeating && (q.tick%3 != 0 || pending >= q.fps*6) && !forcePicture && q.held != nil {
-		frame.Video = q.held
+	// Preserve the output clock, exact cut pictures and every audio tick.
+	// Beyond the small handoff allowance, request room for each new picture.
+	repeat := q.repeating && (q.tick%3 != 0 || pending >= q.fps*6)
+	samePicture := len(frame.Video) > 0 && len(frame.Video) == len(q.held.Video) && &frame.Video[0] == &q.held.Video[0]
+	if pending < broadcastPictureHandoff || forcePicture || repeat || samePicture {
+		transcode.ReleaseRawLookahead(charge)
+		charge = 0
+	} else if charge == 0 && q.held.Video != nil {
+		size := int64(len(frame.Video))
+		if transcode.TryRawLookahead(size) {
+			charge = size
+		} else {
+			repeat = true
+			q.repeating = true
+		}
+	}
+	if repeat && !forcePicture && q.held.Video != nil {
+		frame.SetVideoFrom(q.held)
 		frame.RepeatVideo = true
 		frame.PolicyTags = mergeBroadcastTags(frame.PolicyTags, q.heldPolicy)
 	} else {
-		q.held = frame.Video
+		q.held.SetVideoFrom(frame)
 		q.heldPolicy = frame.PolicyTags
 	}
 	q.tick++
-	q.frames = append(q.frames, frame)
+	q.frames = append(q.frames, broadcastQueuedFrame{frame: frame, charge: charge})
 	changed, repeating = was != q.repeating, q.repeating
 	q.mu.Unlock()
 	select {
@@ -73,7 +108,8 @@ func (q *broadcastFrameQueue) pop(ctx context.Context) (transcode.RawFrame, bool
 		q.mu.Lock()
 		if q.head < len(q.frames) {
 			frame := q.frames[q.head]
-			q.frames[q.head] = transcode.RawFrame{}
+			q.frames[q.head] = broadcastQueuedFrame{}
+			transcode.ReleaseRawLookahead(frame.charge)
 			q.head++
 			if q.head == len(q.frames) {
 				q.frames = q.frames[:0]
@@ -85,7 +121,7 @@ func (q *broadcastFrameQueue) pop(ctx context.Context) (transcode.RawFrame, bool
 				q.head = 0
 			}
 			q.mu.Unlock()
-			return frame, true
+			return frame.frame, true
 		}
 		q.mu.Unlock()
 		select {
@@ -94,6 +130,20 @@ func (q *broadcastFrameQueue) pop(ctx context.Context) (transcode.RawFrame, bool
 		case <-q.ready:
 		}
 	}
+}
+
+func (q *broadcastFrameQueue) close() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	q.held.ReleaseVideo()
+	q.heldPolicy = nil
+	for i := q.head; i < len(q.frames); i++ {
+		q.frames[i].frame.ReleaseVideo()
+		transcode.ReleaseRawLookahead(q.frames[i].charge)
+	}
+	q.frames = nil
+	q.head = 0
 }
 
 func mergeBroadcastTags(a, b []any) []any {

@@ -72,13 +72,6 @@ func (i *instance) validateBootstrapRows(ctx context.Context, rows []frontend.Ro
 				return err
 			}
 		}
-		i.rowMu.Lock()
-		defer i.rowMu.Unlock()
-		for _, row := range rows {
-			if _, ok := i.rowMeta[row.ID]; !ok {
-				return frontend.ErrRowViewStale
-			}
-		}
 	}
 	if !time.Now().Before(expires) {
 		return frontend.ErrRowViewStale

@@ -17,11 +17,18 @@ func (a *App) buildPrivateEncoder(cfg config.Config) error {
 		return nil
 	}
 	tc := privateEncoderConfig(cfg, p.settings.Capacity)
-	manager, err := transcode.New(tc, a.log.With("component", "private-encoder"), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithRuntimeDir(filepath.Join(a.opts.DataDir, "tools")))
+	manager, err := transcode.New(tc, a.log.With("component", "private-encoder"), transcode.WithMemoryCache(a.memoryCache), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithRuntimeDir(filepath.Join(a.opts.DataDir, "tools")))
 	if err != nil {
 		return errors.New("private transcode role requires a working encoder")
 	}
 	p.encoder = manager
+	if a.cfg != nil {
+		capacity := p.settings.Capacity
+		a.cfg.Subscribe(func(c config.Config) {
+			manager.UpdateConfig(privateEncoderConfig(c, capacity))
+			manager.SetPauseRetention(c.Server.PausedStreamRetention())
+		})
+	}
 	a.closers = append(a.closers, func() { _ = manager.Close() })
 	return nil
 }

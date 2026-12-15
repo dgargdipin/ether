@@ -35,6 +35,11 @@ func LibrarySection(libraries []Library, kind core.MediaType) (int, bool) {
 			return library.ID, true
 		}
 	}
+	for _, library := range libraries {
+		if library.Type == "" {
+			return library.ID, true
+		}
+	}
 	return 0, false
 }
 

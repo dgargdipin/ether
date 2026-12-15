@@ -3,8 +3,8 @@ package plugins
 import (
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 )
 
 func TestContentIntegrationConfigurationVisibility(t *testing.T) {
@@ -21,6 +21,10 @@ func TestContentIntegrationConfigurationVisibility(t *testing.T) {
 		{Key: "public-list", Role: "catalog", Label: "Public list", Description: "Browse the public catalogue.", MediaKinds: []string{"records"}, DefaultEnabled: true},
 		{Key: "vendor", Role: "enrichment", Label: "Vendor", Description: "Add artwork to titles.", MediaKinds: []string{"records"}, RequiredFields: []string{"token"}},
 	}
+	man.Ether.Contributes.Setup = &SetupMeta{Steps: []SetupStep{
+		{Key: "connect", Label: "Connect", Fields: []string{"token"}},
+		{Key: "other", Label: "Other", Fields: []string{"personal"}},
+	}}
 	man.Ether.Settings = json.RawMessage(`{"fields":[{"key":"token","label":"API key","kind":"secret"},{"key":"personal","label":"Other","kind":"text"}]}`)
 	man.Ether.Permissions.Secrets = []string{"token"}
 	raw, _ := json.Marshal(man)
@@ -59,6 +63,22 @@ func TestContentIntegrationConfigurationVisibility(t *testing.T) {
 	if len(settings) != 1 || settings["personal"] != "visible" || strings.Contains(string(schema), `"token"`) {
 		t.Fatalf("plugin settings include integration fields: %v %s", settings, schema)
 	}
+	t.Setenv(name, "")
+	if _, err := env.m.ConfigureSetupStep(ctx, rec.ID, "connect", map[string]any{"token": "example-setup-token"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.m.ConfigureSetupStep(ctx, rec.ID, "other", map[string]any{"token": "should-not-replace"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = env.m.HostFor(rec.ID).SecretGet(ctx, "token")
+	if err != nil || got != "example-setup-token" {
+		t.Fatalf("the declared setup step did not persist its token, %v", err)
+	}
+	settings, _, err = env.m.GetSettings(ctx, rec.ID)
+	if err != nil || settings["token"] != savedSecret {
+		t.Fatalf("stored setup credential is not masked, %v", err)
+	}
+
 }
 
 func TestViewJobNameIsLocal(t *testing.T) {
@@ -75,7 +95,12 @@ func TestViewJobNameIsLocal(t *testing.T) {
 func TestViewJobRunsOnDemandWhilePlaybackIsBusy(t *testing.T) {
 	env := newTestEnv(t)
 	rec := env.installHello(t, "1.0.0")
-	env.m.deps.Busy = func() bool { return true }
+	waiting := make(chan struct{})
+	var atGate sync.Once
+	env.m.deps.Busy = func() bool {
+		atGate.Do(func() { close(waiting) })
+		return true
+	}
 	path := "/ether/job/prepare-catalogue"
 	env.fake.mu.Lock()
 	env.fake.routes[path] = func(req Request) (Response, error) {
@@ -90,13 +115,17 @@ func TestViewJobRunsOnDemandWhilePlaybackIsBusy(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatalf("schedule job: %v", err)
 	}
-	t.Cleanup(job.cancel)
-	env.m.QueueViewJob(rec.ID, raw)
+	t.Cleanup(func() {
+		job.cancel()
+		<-job.done
+	})
 	select {
+	case <-waiting:
 	case <-job.done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("catalogue job did not leave the background gate")
+		t.Fatalf("catalogue job finished before reaching the background gate: %+v", job.snapshot())
 	}
+	env.m.QueueViewJob(rec.ID, raw)
+	<-job.done
 	if status := job.snapshot(); status.State != "done" || status.Attempts != 1 {
 		t.Fatalf("unexpected promoted job: %+v", status)
 	}

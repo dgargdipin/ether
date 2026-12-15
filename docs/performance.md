@@ -35,6 +35,14 @@ requests, cold requests (the first after a start) and loaded requests
 | console | owner console pages | 250 ms | 1.5 s | 750 ms |
 | playback | playback setup (reported, not gated: it needs providers) | 1 s | 3 s | 3 s |
 
+Reports use the nearest-rank percentile for successful samples. Sort the
+samples and select index `ceil(n × p) − 1`, where `p` is the percentile as a
+fraction. For example, p95 over five samples is the slowest sample.
+The count beside each percentile is the number of samples used.
+
+Playback errors and over-budget samples are shown in the report. Strict mode
+gates the other budgeted classes and incomplete replay runs.
+
 In production, every request also carries a database budget. A request that
 spends more than 500 ms in the database, runs more than 300 statements, or
 takes more than 2 s of wall time (media and event streams excepted) is
@@ -305,6 +313,39 @@ prepare without parameter types, are listed as not checked.
 `go run ./cmd/etherperf fixture -scale large -out DIR` (also `quick`,
 `small`, `xsmall`, `xlarge`) writes a gate library as a data directory
 that `etherperf real -source DIR` replays.
+
+### Local files at a million files
+
+Native local files have their own scale gate, because their library is
+folders on disk, not catalogue rows:
+
+```sh
+go run ./cmd/etherperf localbench -out ~/.scratch/tmp/localbench
+```
+
+For each scale (1k, 100k and 1M files by default; `-scales` overrides)
+it writes a deterministic synthetic tree in Radarr and Sonarr naming —
+sparse videos with fake sizes, versions, extras, sidecar subtitles,
+anime absolute numbering, date-named dailies, home videos, an
+unsorted pile that lands in Needs a look, and NAS clutter — then runs
+the real scan engine, identifier (with a fake searcher, no network)
+and store over it. About a tenth of the files are Arr-managed and
+must match through the Arr path without a search. It measures the
+first scan's time and peak memory, a rescan of the unchanged tree, a
+targeted rescan after 100 new files land in one new folder, write
+latency while the scan runs, the database size, and the client paths
+(`LocalReleases`, `HasLocalFileForSearch`, personal browse page one,
+Needs a look page one, health) by rows, statements and database time
+from the store's query stats. Client paths run after the store's own
+planner-statistics refresh, as at server startup. Adjacent scales are
+compared with the library-scale gate's thresholds (rows ×2 + 200,
+statements ×1.5 + 20, database time ×5 + 10 ms, scan heap ×2 + 64
+MiB, writes during a scan ×4 + 50 ms against idle), so the verdict
+does not depend on the machine's speed; wall latencies are printed
+for the report and are skewed by other load on a shared Mac. The
+trees and databases are deleted at the end unless `-keep`; the
+report stays as `report.md` and `report.json` in `-out`. Exit code 1
+means the gate failed (`-strict=false` only reports).
 
 To work on one endpoint, narrow and keep the run:
 

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
 import { DomainPage, useRouteTab } from "../../components/layout";
 import { localized, t } from "../../i18n";
@@ -8,13 +9,14 @@ import type { UploadBudgetStatus } from "../../lib/types";
 import { uploadBudgetUsage } from "./UploadBudget";
 import { fetchLiveSessions, LIVE_SESSIONS_MS, useLiveSessionsRefresh } from "../../lib/sessions";
 import { clusterActivity } from "./cluster";
+import { ActivitySearch } from "./ActivitySearch";
 import { PlayHistory, ViewingFilters } from "./History";
 import { Experience, ExperiencePeriod } from "./Experience";
 import { NowPlaying, ProtocolFilter, useNowView, ViewSwitch } from "./NowPlaying";
 import { Recommendations, RecommendationPeriod } from "./Recommendations";
 import { Delivery } from "./Delivery";
 import { Viewing } from "./Viewing";
-import { viewingQuery, type Play, type Summary, type ViewingFilter } from "./types";
+import { viewingQuery, type HistoryPage, type Summary, type ViewingFilter } from "./types";
 
 const TABS = localized(
   () =>
@@ -47,16 +49,22 @@ function useInstallableDashboard() {
 }
 
 export default function Activity() {
-  const tab = useRouteTab(TABS);
-  const dashboard = useAppOptional()?.dashboard;
+  const app = useAppOptional();
+  const tabs = TABS;
+  const tab = useRouteTab(tabs);
+  const dashboard = app?.dashboard;
   const uploadBudget = dashboard?.sections["upload-budget"] as UploadBudgetStatus | undefined;
   const uploadUsage = uploadBudget?.budgetCappedStreams ? uploadBudgetUsage(uploadBudget) : "";
   useInstallableDashboard();
-  const [filter, setFilter] = useState<ViewingFilter>({ days: "30", user: "", year: "" });
+  const [days, setDays] = useState("30");
+  const [user, setUser] = useState("");
   const [protocol, setProtocol] = useState("");
   const [nowView, setNowView] = useNowView();
-  const query = viewingQuery(filter);
-  const viewingTab = tab === "history" || tab === "viewing" || tab === "delivery";
+  const [params, setParams] = useSearchParams();
+  const searchDraft = useRef<string>(null);
+  const viewingTab = tab === "viewing" || tab === "delivery";
+  const historyTab = tab === "history";
+  const showViewingFilters = historyTab || viewingTab;
 
   const [truncated, setTruncated] = useState(false);
   const sessions = useAsync(async (signal) => {
@@ -76,6 +84,24 @@ export default function Activity() {
     return body.value ?? {};
   }, []);
   const viewers = useAsync(() => api.users(), []);
+  const yearRange = useAsync(
+    async (signal) => {
+      if (!showViewingFilters) return undefined;
+      return apiFetch<{ currentYear: number; oldestYear?: number }>(
+        "/stats/history?include=year-range",
+        { signal },
+      );
+    },
+    [showViewingFilters],
+  );
+  const range = yearRange.data;
+  const yearParam = params.get("year") ?? "";
+  const yearNumber = /^\d{4}$/.test(yearParam) ? Number(yearParam) : 0;
+  const currentYear = range?.currentYear ?? new Date().getUTCFullYear();
+  // Match the calendar-year bounds used by the stats API, even with no plays in that year.
+  const year = yearNumber >= 2000 && yearNumber <= currentYear ? yearParam : "";
+  const filter = { days, user, year };
+  const query = viewingQuery(filter);
   const summary = useAsync(
     async (signal) => {
       if (!viewingTab) return undefined;
@@ -83,30 +109,81 @@ export default function Activity() {
     },
     [query, viewingTab],
   );
-  const historyTab = tab === "history";
+  const years = range?.oldestYear
+    ? Array.from({ length: range.currentYear - range.oldestYear + 1 }, (_, i) =>
+        String(range.currentYear - i),
+      )
+    : [];
+  const historySearch = params.get("q")?.trim() ?? "";
+  const historyQuery = historySearch
+    ? `${query}&${new URLSearchParams({ q: historySearch })}`
+    : query;
   const history = useAsync(
     async (signal) => {
       if (!historyTab) return undefined;
-      return (await apiFetch<Play[] | null>(`/stats/history${query}`, { signal })) ?? [];
+      return apiFetch<HistoryPage>(`/stats/history${historyQuery}&include=totals`, { signal });
     },
-    [query, historyTab],
+    [historyTab],
+    historyTab ? historyQuery : undefined,
   );
-  const reloadViewing = () => {
-    void summary.reload();
-    void history.reload();
-  };
-
   useLiveSessionsRefresh(sessions.reload, tab === "now" ? LIVE_SESSIONS_MS : 30_000);
-  useInterval(reloadViewing, viewingTab ? 30_000 : null);
+  useInterval(
+    historyTab ? history.reload : summary.reload,
+    historyTab || viewingTab ? 30_000 : null,
+  );
+
+  function changeFilter({ days, user, year: nextYear }: ViewingFilter) {
+    setDays(days);
+    setUser(user);
+    if (nextYear === year) return;
+
+    const next = new URLSearchParams(params);
+    if (nextYear) next.set("year", nextYear);
+    else next.delete("year");
+    // Include any edit still waiting for the search debounce in this URL update.
+    if (searchDraft.current !== null) {
+      if (searchDraft.current) next.set("q", searchDraft.current);
+      else next.delete("q");
+    }
+    setParams(next, { replace: true, preventScrollReset: true });
+  }
 
   const live = sessions.data?.length;
   return (
     <DomainPage
       title={t("Activity")}
       base="/activity"
-      tabs={TABS.map((tab) => (tab.key === "now" && live ? { ...tab, count: live } : tab))}
+      tabs={tabs.map((tab) => (tab.key === "now" && live ? { ...tab, count: live } : tab))}
       active={tab}
-      // Every tab keeps its filters here, so its four KPIs open the page at the same place.
+      tabHref={(key) => `/activity/${key}${year ? `?year=${year}` : ""}`}
+      status={
+        tab === "now" ? (
+          <div className="space-y-2 empty:hidden">
+            {transcoder.data?.playbackError || transcoder.data?.notice ? (
+              transcoder.data.noticeInformational && !transcoder.data.playbackError ? (
+                <p className="text-sm text-fg-muted">{transcoder.data.notice}</p>
+              ) : (
+                <p role="alert" className="text-sm text-danger">
+                  {transcoder.data.playbackError || transcoder.data.notice}
+                </p>
+              )
+            ) : null}
+            {Boolean(sessions.error) && sessions.data && (
+              <p role="alert" className="text-sm text-danger">
+                {t("Activity could not be refreshed. Showing the previous sessions.")}
+              </p>
+            )}
+            {truncated && (
+              <p className="text-sm text-fg-muted">{t("Showing the first 200 assignments.")}</p>
+            )}
+            {uploadUsage ? (
+              <p className="break-words text-sm text-info">
+                {t("Limited by upload budget")} · {uploadUsage}
+              </p>
+            ) : null}
+          </div>
+        ) : null
+      }
       tabActions={
         tab === "now" ? (
           <>
@@ -117,37 +194,18 @@ export default function Activity() {
           <ExperiencePeriod />
         ) : tab === "recommendations" ? (
           <RecommendationPeriod viewers={viewers.data ?? []} />
-        ) : (
-          <ViewingFilters value={filter} onChange={setFilter} viewers={viewers.data ?? []} />
-        )
+        ) : tab !== "history" ? (
+          <ViewingFilters
+            value={filter}
+            onChange={changeFilter}
+            viewers={viewers.data ?? []}
+            years={years}
+          />
+        ) : null
       }
     >
       {tab === "now" ? (
-        <>
-          {transcoder.data?.playbackError || transcoder.data?.notice ? (
-            transcoder.data.noticeInformational && !transcoder.data.playbackError ? (
-              <p className="text-sm text-fg-muted">{transcoder.data.notice}</p>
-            ) : (
-              <p role="alert" className="text-sm text-danger">
-                {transcoder.data.playbackError || transcoder.data.notice}
-              </p>
-            )
-          ) : null}
-          {sessions.error && sessions.data && (
-            <p role="alert" className="text-sm text-danger">
-              {t("Activity could not be refreshed. Showing the previous sessions.")}
-            </p>
-          )}
-          {truncated && (
-            <p className="text-sm text-fg-muted">{t("Showing the first 200 assignments.")}</p>
-          )}
-          {uploadUsage ? (
-            <p className="break-words text-sm text-info">
-              {t("Limited by upload budget")} · {uploadUsage}
-            </p>
-          ) : null}
-          <NowPlaying state={sessions} protocol={protocol} view={nowView} />
-        </>
+        <NowPlaying state={sessions} protocol={protocol} view={nowView} />
       ) : tab === "experience" ? (
         <Experience />
       ) : tab === "recommendations" ? (
@@ -156,20 +214,38 @@ export default function Activity() {
         <>
           {tab === "history" ? (
             <PlayHistory
-              history={history.data}
-              summary={summary.data}
+              toolbar={
+                <div className="-mx-1 flex flex-nowrap items-center gap-2 overflow-x-auto px-1 py-1">
+                  <ActivitySearch
+                    className="min-w-40 max-w-72 flex-[1_1_12rem]"
+                    label={t("Search play history")}
+                    placeholder={t("Search plays")}
+                    draftRef={searchDraft}
+                  />
+                  <ViewingFilters
+                    compact
+                    value={filter}
+                    onChange={changeFilter}
+                    viewers={viewers.data ?? []}
+                    years={years}
+                  />
+                </div>
+              }
+              history={history.data?.rows}
+              query={historySearch}
+              totals={history.data?.totals}
               error={history.error}
-              onRetry={reloadViewing}
+              onRetry={history.reload}
             />
           ) : tab === "viewing" ? (
             <Viewing
               summary={summary.data}
               viewers={viewers.data ?? []}
               error={summary.error}
-              onRetry={reloadViewing}
+              onRetry={summary.reload}
             />
           ) : (
-            <Delivery summary={summary.data} error={summary.error} onRetry={reloadViewing} />
+            <Delivery summary={summary.data} error={summary.error} onRetry={summary.reload} />
           )}
         </>
       )}

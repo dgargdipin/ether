@@ -91,10 +91,13 @@ func TestAbsoluteEpisodeIdentity(t *testing.T) {
 
 func TestSearchRequestCarriesAbsoluteEpisodeAndAnime(t *testing.T) {
 	ep := &core.Title{Key: core.EpisodeKey(37854, 21, 180), Type: core.TypeEpisode, ShowTitle: "One Piece", Title: "x",
-		Season: 21, Episode: 180, AbsoluteEpisode: 1071, Language: "ja", Genres: []string{"Animation", "Action"}}
+		Season: 21, Episode: 180, AbsoluteEpisode: 1071, ShowEpisodeCount: 1200, Language: "ja", Genres: []string{"Animation", "Action"}}
 	sreq := searchRequestFor(ep)
-	if sreq.AbsoluteEpisode != 1071 || !sreq.Anime {
-		t.Fatalf("got absolute %d anime %v", sreq.AbsoluteEpisode, sreq.Anime)
+	if sreq.ArrTitleKey != ep.Key.Parent().Parent() {
+		t.Fatalf("episode search lost Arr series key: %s", sreq.ArrTitleKey)
+	}
+	if sreq.AbsoluteEpisode != 1071 || sreq.ShowEpisodeCount != 1200 || !sreq.Anime {
+		t.Fatalf("got absolute %d, show episode count %d, anime %v", sreq.AbsoluteEpisode, sreq.ShowEpisodeCount, sreq.Anime)
 	}
 	western := &core.Title{Key: core.EpisodeKey(1, 2, 3), Type: core.TypeEpisode, ShowTitle: "Cartoon", Language: "en", Genres: []string{"Animation"}}
 	if searchRequestFor(western).Anime {
@@ -135,8 +138,12 @@ func TestHTTPStreamsRouteWithDebridPreference(t *testing.T) {
 		svc := New(&fakeIndexer{releases: httpRoutingReleases()}, fakeHealth{}, nil, cfg, Options{})
 		svc.SetSourceSignals(cachedSet{})
 		got := resolveOrder(t, svc, routingTitle(true))
-		if got[0] != tc.first || len(got) != 2 {
-			t.Errorf("%s: order %v, want %s first and both kept", tc.pref, got, tc.first)
+		wantCount := 2
+		if tc.pref == PreferUsenet {
+			wantCount = 1
+		}
+		if len(got) != wantCount || got[0] != tc.first {
+			t.Errorf("%s: order %v, want %s first with %d candidates", tc.pref, got, tc.first, wantCount)
 		}
 		svc.Close()
 	}
@@ -146,12 +153,12 @@ func TestHTTPAndTorrentShareDebridRouting(t *testing.T) {
 	rs := append(httpRoutingReleases(), routingReleases("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-OTHER")[1])
 	cfg := testCfg()
 	cfg.Resolver.SourcePreference = PreferUsenet
-	svc := New(&fakeIndexer{releases: rs}, fakeHealth{}, nil, cfg, Options{})
+	svc := New(&fakeIndexer{releases: rs}, fakeHealth{unhealthy: map[string]bool{"usenet": true}}, nil, cfg, Options{})
 	defer svc.Close()
 	svc.SetSourceSignals(cachedSet{hashA: true})
 	got := resolveOrder(t, svc, routingTitle(true))
-	if got[0] != "usenet" || len(got) != 3 {
-		t.Fatalf("order %v, want usenet first with both debrid-class sources kept", got)
+	if len(got) != 2 || got[0] == "usenet" || got[1] == "usenet" {
+		t.Fatalf("order %v, want both debrid-class sources after Usenet failed", got)
 	}
 	if !resumeSourceAllowedFor(PreferDebrid, core.ProtocolHTTP) || resumeSourceAllowedFor(PreferUsenet, core.ProtocolHTTP) {
 		t.Fatal("HTTP streams must resume under a debrid preference only")

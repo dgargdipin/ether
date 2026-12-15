@@ -15,6 +15,7 @@ import (
 // profileApps maps a conform profile's client field to the catalog app name.
 // A new profile file fails this test until it is mapped.
 var profileApps = map[string]string{
+	"Plezy":                                 "Plezy",
 	"silo-appletv":                          "Silo for Apple TV",
 	"Silo Apple":                            "Silo Apple",
 	"Silo Android":                          "Silo Android",

@@ -1,22 +1,22 @@
-import { useSlots, PluginActionMenu } from "../../viewspec/slots/Slots";
+import { ConsoleAvatar } from "../../components/ConsoleImage";
+import { useSlots } from "../../viewspec/slots/Slots";
 import { PluginView } from "../../viewspec/PluginView";
 import { SlotAnchor } from "../../components/SlotXray";
 import { textOf } from "../../lib/extend";
 import { usePageTitle } from "../../lib/document-title";
-import { SubtabNav } from "../../components/layout";
 import {
-  Avatar,
-  Badge,
-  DetailPageLayout,
-  EmptyState,
-  Spinner,
-  toast,
-} from "@braedonsaunders/appkit-ui";
-import { ArrowLeft, CheckCircle2, Gauge, History } from "lucide-react";
+  PageSubtabs,
+  PageTabBar,
+  SettingsViewBar,
+  SubtabNav,
+  SettingsViewProvider,
+} from "../../components/layout";
+import { Badge, Button, EmptyState, Spinner, toast } from "@braedonsaunders/appkit-ui";
+import { ArrowLeft, CheckCircle2, History } from "lucide-react";
 import { useCallback, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
-import { PageSubtabs } from "../../components/layout";
+import { Workspace } from "../../components/workspace";
 import { Artwork } from "../../components/Artwork";
 import { Meter } from "../../components/charts";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
@@ -36,20 +36,27 @@ import { useAsync } from "../../lib/hooks";
 import { titlePosterURL } from "../../lib/titles";
 import { PAGE_HOME } from "../../lib/pages";
 import { RowBody } from "../recommendations/RowVisuals";
+import type { HubFrontendInfo } from "../apps/ConnectionHub";
+import { XtreamLogins } from "../apps/XtreamLogins";
 import { ViewerWatchlist } from "./sections/ViewerWatchlist";
-import { ViewerRecommendationLanguages } from "./ViewerRecommendationLanguages";
 import { TasteView } from "./TasteView";
 import { ViewerDashboard } from "./ViewerDashboard";
+import { CreateOwnerAPITokenButton, OwnerAPITokens } from "./OwnerAPITokens";
 import { ViewerAccess, ViewerAccountSync } from "./ViewerAccess";
 import { ViewerActions, TvCodeForm } from "./ViewerActions";
+import { ViewerDetailsDrawer } from "./ViewerDetailsDrawer";
+import { ViewerProfilePIN } from "./ViewerProfilePIN";
 import { ViewerPlayback } from "./ViewerPlayback";
 import { ViewerStatus, viewerLifecycle, viewerStatus } from "./ViewerStatus";
+
+import { ViewerImports } from "./ViewerImports";
 
 const TABS = [
   "overview",
   "home",
   "taste",
   "activity",
+  "import",
   "playback",
   "limits",
   "sign-in",
@@ -61,6 +68,14 @@ function asTab(raw: string | undefined): Tab | undefined {
 }
 
 export default function ViewerProfile() {
+  return (
+    <SettingsViewProvider>
+      <ViewerProfileBody />
+    </SettingsViewProvider>
+  );
+}
+
+function ViewerProfileBody() {
   const { id: raw, tab: routeTab } = useParams();
   const id = Number(raw);
   const slots = useSlots("viewer.tab");
@@ -71,12 +86,38 @@ export default function ViewerProfile() {
   const listTab = ["alerts", "hidden"].includes(search.get("list") ?? "")
     ? search.get("list")!
     : "watchlist";
-  const signInTab = search.get("signin") === "sync" ? "sync" : "access";
+  const signIn = search.get("signin");
+  const signInOpen = tab === "sign-in";
+  const loginApps = useAsync(
+    (signal) =>
+      signInOpen ? apiFetch<HubFrontendInfo[]>("/frontends", { signal }) : Promise.resolve([]),
+    [signInOpen],
+  );
+  const loginTabs = (loginApps.data ?? [])
+    .filter(
+      ({ descriptor, enabled }) =>
+        enabled &&
+        (descriptor.id === "xtream" ||
+          (descriptor.id.startsWith("plugin:") && descriptor.auth === "query_credentials")),
+    )
+    .map(({ descriptor }) => ({
+      key: descriptor.id,
+      label: t("{app} logins", {
+        app: descriptor.id === "xtream" ? t("IPTV") : descriptor.name || descriptor.id,
+      }),
+    }));
+  const activeLogin = loginTabs.find(({ key }) => key === signIn);
 
   const viewer = useAsync<ViewerDetail | null>(() => api.viewer(id), [id]);
   const taste = useAsync(() => api.taste(id), [id]);
   const [refreshing, setRefreshing] = useState(false);
   const [settingsRev, setSettingsRev] = useState(0);
+  const [detailsViewer, setDetailsViewer] = useState<number>();
+  const setProfilePINRequired = (required: boolean) =>
+    viewer.setData((current) =>
+      current?.id === id ? { ...current, profilePinRequired: required } : (current ?? null),
+    );
+  const [tokenRevision, setTokenRevision] = useState(0);
   const loadFavorites = useCallback(
     () => apiFetch<{ enabled: boolean }>(`/viewers/${id}/favorites-mirror`),
     [id],
@@ -125,26 +166,40 @@ export default function ViewerProfile() {
 
   const v = viewer.data;
   const activeViewer = v && v.id === id ? v : null;
+  const boot = useAppOptional()?.boot;
+  const canManageTokens =
+    activeViewer?.isOwner && boot?.authenticated && boot.ownerApiTokens && !boot.admins;
+  const signInTab =
+    activeLogin?.key ??
+    (signIn === "sync" || (signIn === "api-tokens" && canManageTokens) ? signIn : "access");
+  const signInTabs = [
+    { key: "access", label: t("Access & devices") },
+    ...(canManageTokens ? [{ key: "api-tokens", label: t("API tokens") }] : []),
+    { key: "sync", label: t("Connected accounts") },
+    ...loginTabs,
+  ];
   const tabTitle = pluginTab
     ? textOf(pluginTab.label) || pluginTab.meta?.key || null
-    : tab === "home"
-      ? t("Home")
-      : tab === "taste"
-        ? t("Taste")
-        : tab === "activity"
-          ? t("Recent activity")
-          : tab === "playback"
-            ? t("Audio & subtitles")
-            : tab === "limits"
-              ? t("Limits")
-              : tab === "sign-in"
-                ? t("Sign-in & devices")
-                : tab === "lists"
-                  ? t("Lists & alerts")
-                  : null;
+    : tab === "import"
+      ? t("Import & export")
+      : tab === "home"
+        ? t("Home")
+        : tab === "taste"
+          ? t("Taste")
+          : tab === "activity"
+            ? t("Recent activity")
+            : tab === "playback"
+              ? t("Audio & subtitles")
+              : tab === "limits"
+                ? t("Limits")
+                : tab === "sign-in"
+                  ? t("Sign-in & devices")
+                  : tab === "lists"
+                    ? t("Lists & alerts")
+                    : null;
   const subTitle =
-    tab === "sign-in" && signInTab === "sync"
-      ? t("Connected accounts")
+    tab === "sign-in"
+      ? (signInTabs.find(({ key }) => key === signInTab && key !== "access")?.label ?? null)
       : tab === "lists" && listTab === "alerts"
         ? t("Alerts")
         : tab === "lists" && listTab === "hidden"
@@ -152,8 +207,7 @@ export default function ViewerProfile() {
           : null;
   usePageTitle(activeViewer ? [t("Viewers"), viewerName(activeViewer), tabTitle, subTitle] : null);
   const setTab = (next: string) => navigate(`/viewers/${id}/${next}`);
-  // Hooks run before the loading and error returns below.
-  const plexConnected = useAppOptional()?.boot.plexEnabled !== false;
+  const plexConnected = boot?.plexEnabled !== false;
 
   const refresh = async () => {
     setRefreshing(true);
@@ -191,80 +245,87 @@ export default function ViewerProfile() {
       viewerStatus(v) === "active");
 
   return (
-    <DetailPageLayout
-      header={
-        <div>
-          <BackLink />
-          <div className="mt-2 flex flex-wrap items-center gap-4">
-            <Avatar src={v.thumb} name={name} size={56} />
-            <div className="min-w-0 flex-1">
-              <h1 className="flex flex-wrap items-center gap-2 text-xl font-semibold text-fg">
-                {name}
-                {life.managedBy === "plex" && plexConnected ? (
-                  <>
-                    {life.paused ? <Badge variant="warning">{t("Paused by owner")}</Badge> : null}
-                    {life.plexShared === false ? (
-                      <Badge variant="outline">{t("Not shared on plex.tv")}</Badge>
-                    ) : (
-                      <>
-                        {!life.paused ? <ViewerStatus viewer={v} /> : null}
-                        <Badge variant="secondary">{t("Managed on plex.tv")}</Badge>
-                      </>
-                    )}
-                  </>
-                ) : life.paused ? (
-                  <Badge variant="warning">{t("Paused")}</Badge>
-                ) : (
-                  <ViewerStatus viewer={v} />
-                )}
-              </h1>
-              <p className="text-sm text-fg-muted">
-                {v.username} · {t("Active {time}", { time: relativeTime(v.lastActive) })}
-              </p>
-              <ExperienceLink viewer={v} />
-            </div>
-            <PluginActionMenu
-              slot="actionMenu.viewer"
-              recordId={String(id)}
-              onRefresh={() => void viewer.reload()}
-            />
-            <ViewerActions
-              viewer={v}
-              onChange={() => {
-                void viewer.reload();
-                setSettingsRev((n) => n + 1);
-              }}
-              onRebuild={() => void refresh()}
-              rebuilding={refreshing}
-              onPreviewHome={() => setTab("home")}
-            />
-          </div>
-        </div>
+    <Workspace
+      title={name}
+      leading={<BackLink />}
+      titleIcon={<ConsoleAvatar src={v.thumb} name={name} size={40} />}
+      subtitle={
+        <>
+          {v.username} · {t("Active {time}", { time: relativeTime(v.lastActive) })}
+        </>
       }
-      subtabs={
-        <SlotAnchor>
-          <SubtabNav
-            ariaLabel={t("Viewer sections")}
-            active={tab}
-            onSelect={setTab}
-            tabs={[
-              { key: "overview", label: t("Overview") },
-              { key: "home", label: t("Home") },
-              { key: "taste", label: t("Taste") },
-              { key: "activity", label: t("Recent activity") },
-              { key: "playback", label: t("Audio & subtitles") },
-              { key: "limits", label: t("Limits") },
-              { key: "sign-in", label: t("Sign-in & devices") },
-              ...(serverAccess ? [{ key: "lists", label: t("Lists & alerts") }] : []),
-              // Plugin tabs follow Ether's own sections.
-              ...slots.map((d) => ({
-                key: `plugin:${d.owner}:${d.meta!.key}`,
-                label: textOf(d.label),
-              })),
-            ]}
+      titleBadges={
+        <>
+          {life.managedBy === "plex" && plexConnected ? (
+            <>
+              {life.paused ? <Badge variant="warning">{t("Paused by owner")}</Badge> : null}
+              {life.plexShared === false ? (
+                <Badge variant="outline">{t("Not shared on plex.tv")}</Badge>
+              ) : (
+                <>
+                  {!life.paused ? <ViewerStatus viewer={v} /> : null}
+                  <Badge variant="secondary">{t("Managed on plex.tv")}</Badge>
+                </>
+              )}
+            </>
+          ) : life.paused ? (
+            <Badge variant="warning">{t("Paused")}</Badge>
+          ) : (
+            <ViewerStatus viewer={v} />
+          )}
+        </>
+      }
+      actions={
+        <>
+          {v.profilePinRequired !== undefined && (
+            <Button size="sm" variant="outline" onClick={() => setDetailsViewer(id)}>
+              {t("Details")}
+            </Button>
+          )}
+          <ViewerActions
+            key={v.id}
+            viewer={v}
+            onChange={() => {
+              void viewer.reload();
+              setSettingsRev((n) => n + 1);
+            }}
+            onPluginRefresh={() => void viewer.reload()}
+            onRebuild={() => void refresh()}
+            rebuilding={refreshing}
+            onPreviewHome={() => setTab("home")}
+            onOpenDetails={() => setDetailsViewer(id)}
           />
+        </>
+      }
+      tabs={
+        <SlotAnchor>
+          <>
+            <PageTabBar
+              ariaLabel={t("Viewer sections")}
+              active={tab}
+              onSelect={setTab}
+              tabs={[
+                { key: "overview", label: t("Overview") },
+                { key: "home", label: t("Home") },
+                { key: "taste", label: t("Taste") },
+                { key: "activity", label: t("Recent activity") },
+                { key: "import", label: t("Import & export") },
+                { key: "playback", label: t("Audio & subtitles") },
+                { key: "limits", label: t("Limits") },
+                { key: "sign-in", label: t("Sign-in & devices") },
+                ...(serverAccess ? [{ key: "lists", label: t("Lists & alerts") }] : []),
+                // Plugin tabs follow Ether's own sections.
+                ...slots.map((d) => ({
+                  key: `plugin:${d.owner}:${d.meta!.key}`,
+                  label: textOf(d.label),
+                })),
+              ]}
+            />
+            <SettingsViewBar inline />
+          </>
         </SlotAnchor>
       }
+      contentClassName={tab === "limits" ? "viewer-limits-content" : ""}
     >
       {pluginTab ? (
         <PluginView
@@ -280,7 +341,7 @@ export default function ViewerProfile() {
         <ViewerPlayback key={`${id}:${settingsRev}`} viewer={v} />
       ) : tab === "sign-in" ? (
         <div className="space-y-6">
-          <PageSubtabs
+          <SubtabNav
             ariaLabel={t("Sign-in and devices sections")}
             active={signInTab}
             onSelect={(next) =>
@@ -293,38 +354,68 @@ export default function ViewerProfile() {
                 { preventScrollReset: true },
               )
             }
-            tabs={[
-              { key: "access", label: t("Access & devices") },
-              { key: "sync", label: t("Connected accounts") },
-            ]}
+            tabs={signInTabs}
+            actions={
+              signInTab === "api-tokens" ? (
+                <CreateOwnerAPITokenButton
+                  key={id}
+                  onCreated={() => setTokenRevision((revision) => revision + 1)}
+                />
+              ) : null
+            }
           />
-          {signInTab === "sync" ? (
+          {loginApps.error && signInTab !== "api-tokens" ? (
+            <ErrorPanel error={loginApps.error} onRetry={() => void loginApps.reload()} />
+          ) : null}
+          {signInTab === "api-tokens" ? (
+            <OwnerAPITokens key={id} revision={tokenRevision} />
+          ) : signInTab === "sync" ? (
             <ViewerAccountSync key={id} viewer={v} />
-          ) : (
-            <SignInMethods
-              base={`/users/${id}`}
-              token={getToken()}
-              owner
-              self={v.isOwner}
-              quickConnect={
-                <section className="rounded-xl border border-border bg-surface p-5 space-y-4">
-                  <h2 className="font-semibold">{t("Approve a TV code")}</h2>
-                  <TvCodeForm key={id} viewer={v} />
-                </section>
-              }
-              beforeDevices={
-                serverAccess ? <ConnectApps base={`/viewers/${id}`} token={getToken()} /> : null
-              }
+          ) : activeLogin ? (
+            <XtreamLogins
+              key={`${id}:${activeLogin.key}`}
+              viewer={id}
+              surface={activeLogin.key}
+              title={activeLogin.label}
             />
+          ) : (
+            <>
+              <SignInMethods
+                base={`/users/${id}`}
+                token={getToken()}
+                owner
+                self={v.isOwner}
+                quickConnect={
+                  <section className="rounded-xl border border-border bg-surface p-5 space-y-4">
+                    <h2 className="font-semibold">{t("Approve a TV code")}</h2>
+                    <TvCodeForm key={id} viewer={v} />
+                  </section>
+                }
+                beforeDevices={
+                  serverAccess ? (
+                    <ConnectApps base={`/viewers/${id}`} token={getToken()} manageLogins />
+                  ) : null
+                }
+              />
+              {v.profilePinRequired !== undefined && (
+                <ViewerProfilePIN
+                  key={id}
+                  id={id}
+                  pinRequired={v.profilePinRequired}
+                  onChange={setProfilePINRequired}
+                />
+              )}
+            </>
           )}
         </div>
       ) : tab === "home" ? (
         <TheirHome key={v.id} viewer={v} />
+      ) : tab === "import" ? (
+        <ViewerImports viewer={id} username={v.username} />
       ) : tab === "activity" ? (
         <Activity viewer={v} />
       ) : tab === "taste" ? (
         <div className="space-y-8">
-          <ViewerRecommendationLanguages key={v.id} id={v.id} />
           {taste.error ? (
             <ErrorPanel error={taste.error} onRetry={() => void taste.reload()} />
           ) : !taste.data ? (
@@ -369,7 +460,24 @@ export default function ViewerProfile() {
           ) : null}
         </div>
       )}
-    </DetailPageLayout>
+      {detailsViewer === id && v.profilePinRequired !== undefined && (
+        <ViewerDetailsDrawer
+          key={id}
+          id={id}
+          name={name}
+          isOwner={v.isOwner}
+          photo={v.thumb}
+          rating={v.ageLimit ?? ""}
+          onChanged={async () => {
+            await viewer.reload();
+            setSettingsRev((n) => n + 1);
+          }}
+          pinRequired={v.profilePinRequired}
+          onPINChange={setProfilePINRequired}
+          onClose={() => setDetailsViewer(undefined)}
+        />
+      )}
+    </Workspace>
   );
 }
 
@@ -384,28 +492,10 @@ function BackLink() {
   );
 }
 
-/** Deep link to this viewer's drawer in Activity › Experience. */
-function ExperienceLink({ viewer }: { viewer: ViewerDetail }) {
-  return (
-    <Link
-      to={`/activity/experience?viewer=${viewer.id}`}
-      className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
-    >
-      <Gauge size={14} /> {t("See this viewer's experience")}
-    </Link>
-  );
-}
-
 function Activity({ viewer }: { viewer: ViewerDetail }) {
   const recent = viewer.recent ?? [];
   if (recent.length === 0)
-    return (
-      <EmptyState
-        icon={<History />}
-        title={t("Nothing watched recently")}
-        description={t("Plays, finishes and abandons appear here as they happen.")}
-      />
-    );
+    return <EmptyState icon={<History />} title={t("Nothing watched recently")} />;
   return (
     <div className="overflow-auto rounded-xl border border-border bg-surface">
       <table className="w-full text-left">
@@ -467,11 +557,7 @@ function Activity({ viewer }: { viewer: ViewerDetail }) {
 function TheirHome({ viewer }: { viewer: Viewer }) {
   const home = useAsync(
     (signal) =>
-      api.previewPage(
-        PAGE_HOME,
-        { viewer: viewer.id, device: "tv", at: new Date().toISOString() },
-        signal,
-      ),
+      api.previewPage(PAGE_HOME, { viewer: viewer.id, at: new Date().toISOString() }, signal),
     [viewer.id],
   );
   const current = home.data;
@@ -483,7 +569,7 @@ function TheirHome({ viewer }: { viewer: Viewer }) {
           to={`/recommendations?page=home&editing=${viewer.id}`}
           className="text-sm font-medium text-primary hover:underline"
         >
-          {t("Shape it in Home screens →")}
+          {t("Shape it in Home Screens →")}
         </Link>
       </div>
       {home.error ? (

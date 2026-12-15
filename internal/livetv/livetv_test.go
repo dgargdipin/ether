@@ -136,9 +136,6 @@ func TestM3UAndXMLTVFixtures(t *testing.T) {
 	if p.Start.Hour() != 13 || p.End.Sub(p.Start) != time.Hour || p.Item.Rating != "PG" || p.Item.Title != "Morning & News" {
 		t.Fatalf("XMLTV lost data: %+v", p)
 	}
-	if _, e := ParseXMLTV(strings.NewReader(`<tv><programme channel="one" start="bad" stop="bad"/></tv>`)); e == nil {
-		t.Fatal("invalid timestamps accepted")
-	}
 }
 func TestPersistenceImportsPoliciesAndAtomicFailure(t *testing.T) {
 	ctx := context.Background()
@@ -724,8 +721,8 @@ func TestAbandonedTunesReclaimedOnlyForSameViewerAndClient(t *testing.T) {
 // channel's next programme instead of failing the whole guide import.
 func TestXMLTVMissingStopAndCompactOffset(t *testing.T) {
 	guide := `<tv><channel id="one"><display-name>One</display-name></channel>` +
-		`<programme channel="one" start="20261019090000 +0000"><title>A</title></programme>` +
-		`<programme channel="one" start="20261019100000+0000" stop="20261019110000+0000"><title>B</title></programme>` +
+		`<programme channel="one" start="20261019143000 +05:30"><title>A</title></programme>` +
+		`<programme channel="one" start="202610191100 BST" stop="20261019110000Z"><title>B</title></programme>` +
 		`<programme channel="one" start="20261019110000 +0000"><title>Tail</title></programme></tv>`
 	g, err := ParseXMLTV(strings.NewReader(guide))
 	if err != nil {
@@ -739,18 +736,23 @@ func TestXMLTVMissingStopAndCompactOffset(t *testing.T) {
 		t.Fatalf("inferred stop wrong: %+v", a)
 	}
 	if b := g.Programmes[1]; b.Item.Title != "B" || b.Start.Hour() != 10 {
-		t.Fatalf("compact offset parse wrong: %+v", b)
+		t.Fatalf("named offset parse wrong: %+v", b)
+	}
+	filtered, _, err := parseXMLTV(strings.NewReader(guide), guideFilter{From: a.Start, Until: a.End})
+	if err != nil || len(filtered.Programmes) != 1 || !filtered.Programmes[0].End.Equal(a.End) {
+		t.Fatalf("successor outside the window: %+v, %v", filtered.Programmes, err)
 	}
 }
 
 // One zero-length or inverted programme (common in provider feeds) and one
-// without a channel are skipped instead of rejecting the whole guide.
+// with an invalid timestamp or without a channel are skipped.
 func TestXMLTVSkipsUnairableProgrammes(t *testing.T) {
 	guide := `<tv><channel id="one"><display-name>One</display-name></channel>` +
 		`<programme channel="one" start="20261019090000 +0000" stop="20261019100000 +0000"><title>A</title></programme>` +
 		`<programme channel="one" start="20261019100000 +0000" stop="20261019100000 +0000"><title>Marker</title></programme>` +
 		`<programme channel="one" start="20261019110000 +0000" stop="20261019103000 +0000"><title>Inverted</title></programme>` +
 		`<programme start="20261019100000 +0000" stop="20261019110000 +0000"><title>Orphan</title></programme>` +
+		`<programme channel="one" start="20261019100000 UNKNOWN"><title>Bad time</title></programme>` +
 		`<programme channel="one" start="20261019100000 +0000" stop="20261019110000 +0000"><title>B</title></programme></tv>`
 	g, err := ParseXMLTV(strings.NewReader(guide))
 	if err != nil {

@@ -44,12 +44,14 @@ it("creates an invite-only viewer and shows a shareable link", async () => {
   const updated = vi.fn();
   render(<AddViewerDrawer open onClose={() => {}} onCreated={updated} />);
   fireEvent.change(screen.getByLabelText("Their name"), { target: { value: "Guest" } });
-  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  const footer = within(drawer().querySelector("footer")!);
+  expect(footer.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+  fireEvent.click(footer.getByRole("button", { name: "Continue" }));
   fireEvent.click(await screen.findByRole("radio", { name: /Send an invite link/ }));
   expect(
     screen.getByText("They set their own password or link their Plex account at /ether/me."),
   ).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+  fireEvent.click(footer.getByRole("button", { name: "Create invite" }));
   expect(await screen.findByText(/\/ether\/me#invite=secret/)).toBeInTheDocument();
   expect(screen.getByText("How to connect")).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "Jellyfin" })).toBeInTheDocument();
@@ -61,6 +63,7 @@ it("creates an invite-only viewer and shows a shareable link", async () => {
   expect(url).toBe("/ether/api/users/invite");
   expect(JSON.parse(String(init.body))).toEqual({ display: "Guest" });
   expect(within(drawer()).getByRole("button", { name: /Copy as message/ })).toBeInTheDocument();
+  expect(footer.getByRole("button", { name: "Done" })).toBeInTheDocument();
 });
 
 it("explains Plex sharing without creating anything in Ether", async () => {

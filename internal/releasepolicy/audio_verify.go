@@ -178,6 +178,45 @@ func PrefersOriginalAudio(profile core.QualityProfile, user *core.User) bool {
 	}
 }
 
+// RequiredProfileLanguage returns the canonical language name when the profile
+// names a specific Audio language in Required mode (the default when
+// AudioLanguageMode is unset on existing profiles).
+func RequiredProfileLanguage(profile core.QualityProfile) string {
+	if profile.EffectiveAudioLanguageMode() != core.AudioLanguageModeRequired {
+		return ""
+	}
+	raw := strings.ToLower(strings.TrimSpace(profile.Language))
+	if raw == "" || raw == core.ProfileLanguageOriginal || raw == core.ProfileLanguageAny {
+		return ""
+	}
+	if releaseparse.KnownLanguage(profile.Language) {
+		return releaseparse.LanguageName(profile.Language)
+	}
+	return ""
+}
+
+// DeclaresConcreteLanguage reports whether a release declares want as one of
+// its audio languages. Dual and Multi name no language. A release with no
+// language tags is taken to carry the title's original language.
+func DeclaresConcreteLanguage(info core.ReleaseInfo, want string, title *core.Title) bool {
+	if len(info.Languages) == 0 {
+		if title == nil {
+			return false
+		}
+		orig := releaseparse.LanguageName(title.Language)
+		return orig != "" && releaseparse.LanguageMatch(orig, want) != releaseparse.LanguageNoMatch
+	}
+	for _, l := range info.Languages {
+		if l == releaseparse.LanguageMulti || l == releaseparse.LanguageDual {
+			continue
+		}
+		if releaseparse.LanguageMatch(l, want) != releaseparse.LanguageNoMatch {
+			return true
+		}
+	}
+	return false
+}
+
 // ProbedAudioLanguages extracts concrete audio track language tags from probed
 // media streams using container language codes and stream titles.
 func ProbedAudioLanguages(streams []core.StreamInfo) []string {

@@ -72,6 +72,10 @@ func uriPath(uri string) (string, error) {
 // expandKey expands containers (show, season, collection, playlist) into
 // playable items.
 func (s *Server) expandKey(ctx context.Context, pr *Request, k frontend.RatingKey) ([]frontend.RatingKey, error) {
+	return s.expandKeyForQueue(ctx, pr, k, nil)
+}
+
+func (s *Server) expandKeyForQueue(ctx context.Context, pr *Request, k frontend.RatingKey, start *frontend.RatingKey) ([]frontend.RatingKey, error) {
 	if k.Kind() == frontend.KindPlaylist {
 		pl, err := s.playlist(ctx, pr.User, k)
 		if err != nil {
@@ -79,25 +83,29 @@ func (s *Server) expandKey(ctx context.Context, pr *Request, k frontend.RatingKe
 		}
 		return s.expandPlaylist(ctx, pr, pl)
 	}
-	if k.IsPluginKey() {
+	if s.isExpKindKey(k) {
 		t, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, k)
 		if err != nil {
 			return nil, err
 		}
-		if t == nil || !s.canSeePluginTitle(pr.User, t) {
+		if t == nil || !s.canSeePluginTitle(ctx, pr.User, t) {
 			return nil, frontend.ErrNotFound
 		}
-		if s.plexTypeFor(t) == "playlist" {
+		if s.plexTypeFor(ctx, t) == "playlist" {
 			tracks, err := s.pluginPlaylistTracks(ctx, pr, k)
 			return titleKeys(tracks), err
 		}
-		base, _ := s.kindSectionBaseForTitle(t)
+		base, _ := s.kindSectionBaseForTitle(ctx, t)
 		excludeVideo := base == plexBaseArtist || (t.MediaClass != "" && t.MediaClass != frontend.MediaClassVideo)
 		var titles []frontend.Title
 		switch t.Type {
 		case frontend.TypeShow, frontend.TypeSeason:
 			titles, err = s.metadataGrandchildrenOf(ctx, pr, t)
 		default:
+			if s.isSpokenAlbum(ctx, t) {
+				titles, err = s.kindChildrenForParent(ctx, pr, t)
+				break
+			}
 			if !s.pluginAwarePlayable(ctx, pr.User, t) {
 				return nil, frontend.ErrNotFound
 			}
@@ -105,6 +113,9 @@ func (s *Server) expandKey(ctx context.Context, pr *Request, k frontend.RatingKe
 		}
 		if err != nil {
 			return nil, err
+		}
+		if start != nil && s.isTVShow(ctx, t) {
+			titles = s.filterShowQueue(ctx, pr, titles, *start)
 		}
 		out := make([]frontend.RatingKey, 0, len(titles))
 		for _, title := range titles {
@@ -114,16 +125,20 @@ func (s *Server) expandKey(ctx context.Context, pr *Request, k frontend.RatingKe
 			if excludeVideo && title.MediaClass == frontend.MediaClassVideo {
 				continue
 			}
-			if s.canSeePluginTitle(pr.User, &title) && s.pluginAwarePlayable(ctx, pr.User, &title) {
+			if s.canSeePluginTitle(ctx, pr.User, &title) && s.pluginAwarePlayable(ctx, pr.User, &title) {
 				out = append(out, title.Key)
 			}
 		}
 		return capKeys(out), nil
 	}
-	selection := s.exp().NewPlaylistSelection(frontend.PlaylistSelectionOptions{Playlists: s.playlists(), Collections: s.collections(), Visibility: s.visibility(), Children: func(ctx context.Context, key frontend.RatingKey) ([]frontend.Title, error) {
+	selection := s.exp().NewPlaylistSelection(frontend.PlaylistSelectionOptions{Playlists: s.playlists(), Collections: s.collections(), Visibility: s.visibilityCtx(ctx), Children: func(ctx context.Context, key frontend.RatingKey) ([]frontend.Title, error) {
 		return s.metadataChildren(ctx, pr, key)
 	}, Grandchildren: func(ctx context.Context, key frontend.RatingKey) ([]frontend.Title, error) {
-		return s.metadataGrandchildren(ctx, pr, key)
+		titles, err := s.metadataGrandchildren(ctx, pr, key)
+		if err == nil && start != nil && key.Kind() == frontend.KindShow {
+			titles = s.filterShowQueue(ctx, pr, titles, *start)
+		}
+		return titles, err
 	}})
 	if k.Kind() == frontend.KindShow || k.Kind() == frontend.KindSeason {
 		ctx = s.exp().NoProviderWait(ctx)
@@ -234,20 +249,9 @@ func (s *Server) smartPlaylistRequest(ctx context.Context, pr *Request, uri stri
 		// reinterpret show title/year/watch rules as episode rules or expand
 		// all matching shows in memory before paging.
 		show := br.q.Filter
-		if br.unwatched != nil || br.inProgress != nil || br.lastViewedAfter > 0 || br.lastViewedBefore > 0 {
-			var uid int64
-			if pr.User != nil && s.state() != nil {
-				uid = pr.User.ID
-			}
-			state := frontend.FilterGroup{UserID: uid, Unwatched: br.unwatched, InProgress: br.inProgress, LastViewedAfter: br.lastViewedAfter, LastViewedBefore: br.lastViewedBefore}
-			if show.Group == nil {
-				show.Group = &state
-			} else {
-				show.Group = &frontend.FilterGroup{Operator: "and", Children: []frontend.FilterGroup{*show.Group, state}}
-			}
-			br.unwatched, br.inProgress = nil, nil
-			br.lastViewedAfter, br.lastViewedBefore = 0, 0
-		}
+		show.Group = andBrowseGroup(show.Group, s.browseState(pr.User, br))
+		br.unwatched, br.inProgress = nil, nil
+		br.lastViewedAfter, br.lastViewedBefore = 0, 0
 		br.q.Filter = frontend.Filter{Type: frontend.TypeEpisode, Group: &frontend.FilterGroup{ParentOnly: true, Filter: &show}}
 	}
 	return br, nil
@@ -287,6 +291,12 @@ func (s *Server) resolveURI(ctx context.Context, pr *Request, uri string) ([]fro
 // expandURI turns a content URI into playable rating keys before play-queue
 // windowing or playlist capping.
 func (s *Server) expandURI(ctx context.Context, pr *Request, uri string) ([]frontend.RatingKey, error) {
+	return s.expandURIWith(ctx, pr, uri, func(ctx context.Context, k frontend.RatingKey) ([]frontend.RatingKey, error) {
+		return s.expandKey(ctx, pr, k)
+	})
+}
+
+func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, expand func(context.Context, frontend.RatingKey) ([]frontend.RatingKey, error)) ([]frontend.RatingKey, error) {
 	p, err := uriPath(uri)
 	if err != nil {
 		return nil, err
@@ -321,7 +331,7 @@ func (s *Server) expandURI(ctx context.Context, pr *Request, uri string) ([]fron
 			if err != nil {
 				continue
 			}
-			sub, err := s.expandKey(noExpandCtx, pr, k)
+			sub, err := expand(noExpandCtx, k)
 			if err == nil {
 				out = append(out, sub...)
 			}
@@ -354,7 +364,7 @@ func (s *Server) expandURI(ctx context.Context, pr *Request, uri string) ([]fron
 					return nil, frontend.ErrNotFound
 				}
 			}
-			sub, err := s.expandKey(expandCtx, pr, k)
+			sub, err := expand(expandCtx, k)
 			if err != nil {
 				return nil, err
 			}
@@ -370,7 +380,7 @@ func (s *Server) expandURI(ctx context.Context, pr *Request, uri string) ([]fron
 		if err != nil {
 			return nil, err
 		}
-		return s.expandKey(ctx, pr, k)
+		return expand(ctx, k)
 	case rePlaylistPath.MatchString(path):
 		m := rePlaylistPath.FindStringSubmatch(path)
 		k, err := frontend.ParseRatingKey(m[1])
@@ -387,7 +397,7 @@ func (s *Server) expandURI(ctx context.Context, pr *Request, uri string) ([]fron
 		if k.Kind() != frontend.KindPlaylist {
 			return nil, frontend.ErrNotFound
 		}
-		return s.expandKey(ctx, pr, k)
+		return expand(ctx, k)
 	case reSectionPath.MatchString(path):
 		m := reSectionPath.FindStringSubmatch(path)
 		id, _ := strconv.Atoi(m[1])
@@ -427,11 +437,11 @@ func (s *Server) expandURI(ctx context.Context, pr *Request, uri string) ([]fron
 					continue
 				}
 				if t.Type == frontend.TypeShow || t.Type == frontend.TypeSeason {
-					sub, err := s.expandKey(noExpandCtx, pr, t.Key)
+					sub, err := expand(noExpandCtx, t.Key)
 					if err == nil {
 						out = append(out, sub...)
 					}
-				} else if s.canSeePluginTitle(pr.User, &t) && s.pluginAwarePlayable(noExpandCtx, pr.User, &t) {
+				} else if s.canSeePluginTitle(ctx, pr.User, &t) && s.pluginAwarePlayable(noExpandCtx, pr.User, &t) {
 					out = append(out, t.Key)
 				}
 				if len(out) >= maxExpand {
@@ -459,7 +469,12 @@ func (s *Server) expandURI(ctx context.Context, pr *Request, uri string) ([]fron
 				br.q.Filter.Query = query
 			}
 		}
-		br.q.Filter, _ = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
+		ctx = withPreferredSections(ctx, sec.ID)
+		var scoped bool
+		br.q.Filter, scoped = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
+		if scoped {
+			ctx = frontend.WithLibraryVisibilityScope(ctx, br.q.Filter)
+		}
 		queueRequest := *pr
 		queueRequest.HasPage, queueRequest.Start, queueRequest.Size = true, 0, maxExpand
 		items, _, _, err := s.browse(ctx, &queueRequest, br)
@@ -468,7 +483,7 @@ func (s *Server) expandURI(ctx context.Context, pr *Request, uri string) ([]fron
 		}
 		var out []frontend.RatingKey
 		for _, t := range items {
-			sub, err := s.expandKey(ctx, pr, t.Key)
+			sub, err := expand(ctx, t.Key)
 			if err == nil {
 				out = append(out, sub...)
 			}
@@ -514,33 +529,41 @@ func (s *Server) playlist(ctx context.Context, u *frontend.User, k frontend.Rati
 }
 
 func (s *Server) playlistMetadata(ctx context.Context, pl *frontend.Playlist, omitState ...bool) model.Metadata {
-	return s.playlistMetadataOfType(ctx, pl, s.playlistType(ctx, pl), omitState...)
+	return s.playlistMetadataOfType(ctx, pl, s.playlistType(ctx, pl), s.playlistRuntimeRows(ctx, pl.Items), omitState...)
 }
 
-func (s *Server) playlistMetadataOfType(ctx context.Context, pl *frontend.Playlist, playlistType string, omitState ...bool) model.Metadata {
-	rk := pl.Key.String()
-	count := len(pl.Items)
-	if pl.SmartURI != "" {
-		pr := *FromContext(ctx)
-		pr.HasPage, pr.Start, pr.Size = true, 0, 0
-		if _, total, _, err := s.smartPlaylistBrowse(ctx, &pr, pl.SmartURI); err == nil {
-			count = total
-		}
-	}
+func playlistComposite(pl *frontend.Playlist) string {
 	stamp := unixOrZero(pl.UpdatedAt)
-	if stamp == 0 {
+	if pl.PosterTag != "" {
+		stamp = pl.UpdatedAt.UnixNano()
+	}
+	if stamp <= 0 {
 		stamp = 1
 	}
+	return "/playlists/" + pl.Key.String() + "/composite/" + strconv.FormatInt(stamp, 10)
+}
+
+func (s *Server) playlistMetadataOfType(ctx context.Context, pl *frontend.Playlist, playlistType string, known map[frontend.RatingKey]frontend.Title, omitState ...bool) model.Metadata {
+	rk := pl.Key.String()
+	count := len(pl.Items)
+	duration := s.playlistDurationFromRows(pl.Items, known)
+	if pl.SmartURI != "" {
+		if total, seconds, err := s.smartPlaylistSummary(ctx, FromContext(ctx), pl.SmartURI); err == nil {
+			count, duration = total, seconds*1000
+		}
+	}
+
 	m := model.Metadata{
 		RatingKey:    rk,
 		Key:          "/playlists/" + rk + "/items",
 		GUID:         "com.plexapp.agents.none://playlist-" + rk,
 		Type:         "playlist",
 		Title:        pl.Title,
+		TitleSort:    pl.TitleSort,
 		Summary:      pl.Summary,
 		Smart:        model.Ptr(pl.Smart),
 		PlaylistType: playlistType,
-		Composite:    "/playlists/" + rk + "/composite/" + strconv.FormatInt(stamp, 10),
+		Composite:    playlistComposite(pl),
 		LeafCount:    model.Ptr(count),
 		AddedAt:      unixOrZero(pl.AddedAt),
 		UpdatedAt:    unixOrZero(pl.UpdatedAt),
@@ -551,41 +574,70 @@ func (s *Server) playlistMetadataOfType(ctx context.Context, pl *frontend.Playli
 	if m.AddedAt == 0 {
 		m.AddedAt = unixOrZero(pl.UpdatedAt)
 	}
-	if count == 0 {
+	if pl.PosterTag != "" {
+		m.Thumb = playlistPosterPath(pl.Key, pl.PosterTag)
+	} else if count == 0 {
 		m.Composite = ""
 	}
 	if pl.Smart {
 		m.Icon = "playlist://image.smart"
 	}
-	m.Duration = s.playlistDuration(pl.Items)
+	m.Duration = duration
 	if len(omitState) > 0 && !omitState[0] {
 		s.applyListWatch(ctx, &m, pl.Key)
 	}
 	return m
 }
 
-// playlistDuration is the total runtime PMS reports on a playlist, from
-// the title-detail cache without blocking: it is omitted (0) until every
-// item's runtime is known, and unknown items are fetched in the background.
+// playlistRuntimeRows loads persisted runtimes in batches for the requested
+// membership. Missing runtimes are never fetched from a provider here.
+func (s *Server) playlistRuntimeRows(ctx context.Context, keys []frontend.RatingKey) map[frontend.RatingKey]frontend.Title {
+	cat, ok := s.catalog().(playlistTitleRowsCatalog)
+	if !ok || len(keys) == 0 {
+		return nil
+	}
+	pr := FromContext(ctx)
+	var storedKeys []frontend.RatingKey
+	for _, key := range keys {
+		if !s.isExpKindKey(key) {
+			storedKeys = append(storedKeys, key)
+		}
+	}
+	rows, _ := cat.PlaylistTitleRows(frontend.WithCatalogViewer(ctx, pr.User), storedKeys, 0)
+	return rows
+}
+
+func (s *Server) playlistDurationFromRows(items []frontend.RatingKey, known map[frontend.RatingKey]frontend.Title) int64 {
+	if len(known) == 0 {
+		return s.playlistDuration(items)
+	}
+	var seconds int64
+	var missing []frontend.RatingKey
+	for _, key := range items {
+		if runtime := known[key].Runtime; runtime > 0 {
+			seconds += runtime.Milliseconds() / 1000
+		} else {
+			missing = append(missing, key)
+		}
+	}
+	return seconds*1000 + s.playlistDuration(missing)
+}
+
+// playlistDuration sums the runtimes already in the title-detail cache.
 func (s *Server) playlistDuration(items []frontend.RatingKey) int64 {
 	titles := s.titleDetails()
 	if titles == nil {
 		return 0
 	}
 	var seconds int64
-	known := true
 	for _, key := range items {
 		title := titles.get(key)
 		if title == nil || title.Runtime <= 0 {
-			known = false
 			continue
 		}
 		// PMS truncates each member before summing; truncating the total
 		// instead incorrectly carries fractional seconds between members.
 		seconds += title.Runtime.Milliseconds() / 1000
-	}
-	if !known {
-		return 0
 	}
 	return seconds * 1000
 }
@@ -663,7 +715,7 @@ func (s *Server) handlePlaylistCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.notifyPlaylistLifecycle(pl, true)
-	mc := &model.MediaContainer{Size: 1, Metadata: []model.Metadata{s.playlistMetadataOfType(ctx, pl, playlistType, true)}}
+	mc := &model.MediaContainer{Size: 1, Metadata: []model.Metadata{s.playlistMetadataOfType(ctx, pl, playlistType, s.playlistRuntimeRows(ctx, pl.Items), true)}}
 	s.write(w, r, mc)
 }
 
@@ -713,7 +765,7 @@ func (s *Server) handlePlaylist(w http.ResponseWriter, r *http.Request) {
 	s.write(w, r, &model.MediaContainer{Size: 1, Metadata: []model.Metadata{md}})
 }
 
-// handlePlaylistEdit persists the user-facing playlist name and summary.
+// handlePlaylistEdit persists explicitly supplied playlist metadata.
 func (s *Server) handlePlaylistEdit(w http.ResponseWriter, r *http.Request) {
 	pl, ok := s.playlistFromParam(w, r)
 	if !ok {
@@ -724,7 +776,7 @@ func (s *Server) handlePlaylistEdit(w http.ResponseWriter, r *http.Request) {
 	for _, field := range []struct {
 		name   string
 		target **string
-	}{{"title", &edit.Title}, {"summary", &edit.Summary}} {
+	}{{"title", &edit.Title}, {"titleSort", &edit.TitleSort}, {"summary", &edit.Summary}} {
 		if q.Has(field.name + ".value") {
 			value := q.Get(field.name + ".value")
 			*field.target = &value
@@ -733,22 +785,20 @@ func (s *Server) handlePlaylistEdit(w http.ResponseWriter, r *http.Request) {
 			*field.target = &value
 		}
 	}
-	if edit.Title == nil && edit.Summary == nil {
+	if edit.Title == nil && edit.TitleSort == nil && edit.Summary == nil {
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}
-	if edit.Title != nil || edit.Summary != nil {
-		store, ok := s.playlists().(frontend.PlaylistEditor)
-		if !ok {
-			writeHTTPError(w, http.StatusBadRequest)
-			return
-		}
-		var err error
-		pl, err = store.EditPlaylist(r.Context(), FromContext(r.Context()).User.ID, pl.Key, edit)
-		if err != nil {
-			s.writeErr(w, r, err)
-			return
-		}
+	store, ok := s.playlists().(frontend.PlaylistEditor)
+	if !ok {
+		writeHTTPError(w, http.StatusBadRequest)
+		return
+	}
+	var err error
+	pl, err = store.EditPlaylist(r.Context(), FromContext(r.Context()).User.ID, pl.Key, edit)
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
 	}
 	s.write(w, r, &model.MediaContainer{Size: 1, Metadata: []model.Metadata{s.playlistMetadata(r.Context(), pl)}})
 }
@@ -781,42 +831,59 @@ func (s *Server) handlePlaylistItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	if status := playlistQueryStatus(q, true); status != 0 {
+	query, status := parsePlaylistQuery(q, true)
+	if status != 0 {
 		writeHTTPError(w, status)
 		return
 	}
 	ctx := r.Context()
 	pr := FromContext(ctx)
-	// Ordinary smart reads keep counting and pagination inside the catalogue.
-	// Parent projections need a bounded membership expansion below.
+	// The SQL path applies projections, predicates and pagination in the catalogue.
 	audioSmart := smartAudioSection(pl.SmartURI) != 0
-	if pl.SmartURI != "" && !audioSmart && s.smartPlaylistSQLAvailable() && (q.Get("type") != "" && q.Get("type") != "-1" || playlistHasItemFilters(q)) {
-		s.writeSmartPlaylistItems(w, r, pl)
+	if pl.SmartURI != "" && !audioSmart && s.smartPlaylistSQLAvailable(pr) {
+		s.writeSmartPlaylistItems(w, r, pl, query)
 		return
 	}
-	if audioSmart || pl.SmartURI != "" && (q.Get("type") == "" || q.Get("type") == "-1") && !playlistHasItemFilters(q) {
-		titles, total, offset, err := s.smartPlaylistBrowse(ctx, pr, pl.SmartURI)
+	if audioSmart || pl.SmartURI != "" && (q.Get("type") == "" || q.Get("type") == "-1") && !playlistHasItemFilters(q) && len(query.sorts) == 0 && query.limit == 0 {
+		var duration int64
+		browse := pr
+		if audioSmart {
+			all := *pr
+			all.HasPage, all.Start, all.Size = true, 0, maxExpand
+			browse = &all
+		}
+		titles, total, offset, err := s.smartPlaylistBrowse(ctx, browse, pl.SmartURI)
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
 		}
-		if audioSmart && q.Has("type") && q.Get("type") != "-1" && q.Get("type") != strconv.Itoa(typeNumTrack) {
-			titles, total = nil, 0
+		if audioSmart {
+			if q.Has("type") && q.Get("type") != "-1" && q.Get("type") != strconv.Itoa(typeNumTrack) {
+				titles, total = nil, 0
+			}
+			s.sortPlaylistTitles(ctx, pr, titles, query)
+			total = query.total(total)
+			titles = titles[:min(total, len(titles))]
+			duration = playlistRuntimeSeconds(titles)
+			startOffset, size := pr.pageOf(0)
+			offset = startOffset
+			start := min(offset, len(titles))
+			titles = titles[start:min(start+size, len(titles))]
+		} else {
+			_, duration, _ = s.smartPlaylistSummary(ctx, pr, pl.SmartURI)
 		}
 		mc := &model.MediaContainer{RatingKey: pl.Key.String(), Title1: pl.Title, PlaylistType: s.playlistType(ctx, pl), Smart: model.Ptr(true), LeafCount: model.Ptr(total)}
 		storedOnly := len(titles) > 0 && titles[0].Type == frontend.TypeEpisode
 		sqlAvailability, _ := s.catalog().(frontend.SQLAvailabilityCatalog)
 		mc.Metadata = s.renderTitles(ctx, pr, titles, renderOpts{media: true, storedOnly: storedOnly, availabilityInSQL: sqlAvailability != nil && sqlAvailability.BrowseAvailabilityInSQL()})
-		if total > 0 {
-			mc.Composite = "/playlists/" + pl.Key.String() + "/composite/" + strconv.FormatInt(unixOrZero(pl.UpdatedAt), 10)
+		if total > 0 || pl.PosterTag != "" {
+			mc.Composite = playlistComposite(pl)
 		}
-		for _, md := range mc.Metadata {
-			mc.Duration += md.Duration / 1000
-		}
+		mc.Duration = duration
 		if q.Get("includeMeta") == "1" {
 			types := map[frontend.MediaType]bool{}
 			for _, t := range titles {
-				typ := frontend.MediaType(s.plexTypeFor(&t))
+				typ := frontend.MediaType(s.plexTypeFor(ctx, &t))
 				types[typ] = true
 				if typ == frontend.TypeEpisode {
 					types[frontend.TypeShow] = true
@@ -832,15 +899,15 @@ func (s *Server) handlePlaylistItems(w http.ResponseWriter, r *http.Request) {
 		s.write(w, r, mc)
 		return
 	}
-	page, err := s.playlistItemRows(ctx, pr, pl, q)
+	page, err := s.playlistItemRows(ctx, pr, pl, q, query, r.URL.RawQuery)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
 	total := page.total
 	mc := &model.MediaContainer{RatingKey: pl.Key.String(), Key: "/playlists/" + pl.Key.String() + "/items", Title1: pl.Title, PlaylistType: page.playlistType, Smart: model.Ptr(pl.Smart), LeafCount: model.Ptr(total), Metadata: page.rows}
-	if total > 0 {
-		mc.Composite = "/playlists/" + pl.Key.String() + "/composite/" + strconv.FormatInt(unixOrZero(pl.UpdatedAt), 10)
+	if total > 0 || pl.PosterTag != "" {
+		mc.Composite = playlistComposite(pl)
 	}
 	mc.Duration = page.durationSec
 	if q.Get("includeMeta") == "1" {
@@ -889,19 +956,6 @@ func (s *Server) handlePlaylistAdd(w http.ResponseWriter, r *http.Request) {
 		s.write(w, r, &model.MediaContainer{Size: 1, Extra: []model.Attr{model.A("leafCountAdded", added), model.A("leafCountRequested", len(keys))}, Metadata: []model.Metadata{s.playlistMetadata(ctx, updated)}})
 		return
 	}
-	requested := len(keys)
-	seen := make(map[frontend.RatingKey]bool, len(pl.Items)+len(keys))
-	for _, key := range pl.Items {
-		seen[key] = true
-	}
-	additions := keys[:0]
-	for _, key := range keys {
-		if !seen[key] {
-			additions = append(additions, key)
-			seen[key] = true
-		}
-	}
-	keys = additions
 	if err := s.playlists().Add(ctx, pr.User.ID, pl.Key, keys); err != nil {
 		s.writeErr(w, r, err)
 		return
@@ -910,7 +964,7 @@ func (s *Server) handlePlaylistAdd(w http.ResponseWriter, r *http.Request) {
 		pl = updated
 	}
 	md := s.playlistMetadata(ctx, pl)
-	s.write(w, r, &model.MediaContainer{Size: 1, Extra: []model.Attr{model.A("leafCountAdded", len(keys)), model.A("leafCountRequested", requested)}, Metadata: []model.Metadata{md}})
+	s.write(w, r, &model.MediaContainer{Size: 1, Extra: []model.Attr{model.A("leafCountAdded", len(keys)), model.A("leafCountRequested", len(keys))}, Metadata: []model.Metadata{md}})
 }
 
 func itemIndexParam(r *http.Request, pl *frontend.Playlist) (int, bool) {
@@ -1008,7 +1062,15 @@ func (s *Server) handlePlaylistMove(w http.ResponseWriter, r *http.Request) {
 	}
 	if store, ok := s.playlists().(frontend.PlaylistMutator); ok {
 		item, _ := strconv.ParseInt(chi.URLParam(r, "item"), 10, 64)
-		after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+		var after int64
+		if raw := r.URL.Query().Get("after"); raw != "" {
+			var err error
+			after, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || after < 0 {
+				writeHTTPError(w, http.StatusBadRequest)
+				return
+			}
+		}
 		updated, _, err := store.MutatePlaylist(r.Context(), FromContext(r.Context()).User.ID, pl.Key, frontend.PlaylistMutation{Operation: "move", ItemID: item, AfterID: after})
 		if err != nil {
 			s.writeErr(w, r, err)

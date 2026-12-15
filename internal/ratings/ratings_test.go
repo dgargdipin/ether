@@ -75,6 +75,7 @@ func TestCacheTTLKeysAndRedaction(t *testing.T) {
 	for n := range titles {
 		titles[n] = core.Title{Key: core.MovieKey(int64(n + 1))}
 	}
+	titles[0] = *title
 	measured, stats := store.WithQueryStats(ctx)
 	page, e := s.CachedMany(measured, titles)
 	if e != nil || len(page[title.Key]) != 1 || stats.Queries() > 10 || calls != 1 {
@@ -204,10 +205,10 @@ func TestOMDbRefusalPausesBackfillWithoutAdvancingCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.qmu.Lock()
-	s.pausedUntil = now.Add(time.Hour)
+	s.cooldown["omdb"] = now.Add(time.Hour)
 	s.qmu.Unlock()
-	s.Backfill(ctx)
-	if scanned != 0 || s.backfillAfter != 0 {
-		t.Fatalf("paused Backfill scanned=%d cursor=%d, want 0/0", scanned, s.backfillAfter)
+	err = s.RefreshMissing(ctx)
+	if !errors.Is(err, errProviderRefused) || scanned != 1 || s.backfillAfter != 0 {
+		t.Fatalf("paused backfill err=%v scanned=%d cursor=%d, want provider refusal and 1/0", err, scanned, s.backfillAfter)
 	}
 }

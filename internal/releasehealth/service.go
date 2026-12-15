@@ -63,6 +63,8 @@ func PlaybackContext(ctx context.Context) bool {
 }
 
 const maxPendingNZBBytes = 64 << 20
+const maxCheckedProviders = 128
+const checkedProviderTTL = 5 * time.Minute
 
 type checkedProvider struct {
 	hosts []string
@@ -145,7 +147,7 @@ func (s *Service) Observing() bool {
 }
 
 func (s *Service) KeysForObservation(r core.Release) []string {
-	if !s.Observing() {
+	if !s.Observing() || selectedUsenetData(r) {
 		return nil
 	}
 	return searchKeys(r, false)
@@ -224,20 +226,26 @@ func (s *Service) CheckSearch(ctx context.Context, rel core.Release) error {
 
 // CheckNZB applies content-key verdicts after the descriptor becomes available.
 func (s *Service) CheckNZB(ctx context.Context, rel core.Release, data []byte) error {
-	return s.checkNZB(ctx, rel, data, true)
+	return s.checkNZB(ctx, &rel, data, true)
 }
 
 func (s *Service) CheckBlocklist(rel core.Release, data []byte) error {
-	return s.checkNZB(context.Background(), rel, data, false)
+	return s.checkNZB(context.Background(), &rel, data, false)
 }
 
-func (s *Service) checkNZB(ctx context.Context, rel core.Release, data []byte, lookup bool) error {
+// CheckSelectedNZB applies content policy to the selected descriptor after
+// the original descriptor and its search metadata have already been checked.
+func (s *Service) CheckSelectedNZB(ctx context.Context, data []byte) error {
+	return s.checkNZB(ctx, nil, data, true)
+}
+
+func (s *Service) checkNZB(ctx context.Context, rel *core.Release, data []byte, lookup bool) error {
 	cfg, providers := s.config()
 	lookup = lookup && lookupEnabled(ctx, cfg)
 	if len(cfg.BlocklistURLs) == 0 && !lookup {
 		return nil
 	}
-	if len(cfg.BlocklistURLs) > 0 && s.listed(cfg, providers, searchKeys(rel, false)) {
+	if rel != nil && len(cfg.BlocklistURLs) > 0 && s.listed(cfg, providers, searchKeys(*rel, false)) {
 		return ErrBlocked
 	}
 	if len(data) == 0 || (!lookup && !(*s.lists.Load()).hasContentKeys(cfg)) {
@@ -312,24 +320,25 @@ func (s *Service) lookup(ctx context.Context, cfg config.EffectiveReleaseHealth,
 			At     *int64 `json:"at"`
 		} `json:"results"`
 	}
-	if s.post(ctx, cfg.HubURL, "/api/v1/health/lookup", input, &response) {
-		for _, key := range keys {
-			status := response.Results[key].Status
-			if status == "unplayable" || (status == "dead" && response.Complete) {
-				if budget != nil {
-					budget.answers.Store(cacheKey, true)
-				}
-				return ErrBlocked
-			}
-		}
-		if budget != nil {
-			budget.answers.Store(cacheKey, false)
-		}
+	if !s.post(ctx, cfg.HubURL, "/api/v1/health/lookup", input, func(raw []byte) bool {
+		return json.Unmarshal(raw, &response) == nil && response.Results != nil
+	}) {
+		return nil
+	}
+	blocked := slices.ContainsFunc(keys, func(key string) bool {
+		status := response.Results[key].Status
+		return status == "unplayable" || (status == "dead" && response.Complete)
+	})
+	if budget != nil {
+		budget.answers.Store(cacheKey, blocked)
+	}
+	if blocked {
+		return ErrBlocked
 	}
 	return nil
 }
 
-func (s *Service) post(ctx context.Context, base, suffix string, input, output any) bool {
+func (s *Service) post(ctx context.Context, base, suffix string, input any, decode func([]byte) bool) bool {
 	if raw, ok := config.EnvReleaseHealthHubURL(); ok && strings.TrimSpace(raw) == base {
 		ctx = egress.WithOperatorCredential(ctx)
 	}
@@ -355,12 +364,12 @@ func (s *Service) post(ctx context.Context, base, suffix string, input, output a
 	if res.StatusCode/100 != 2 {
 		return false
 	}
-	if output == nil {
+	if decode == nil {
 		return true
 	}
 	const maxResponse = 64 << 10
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxResponse+1))
-	return err == nil && len(raw) <= maxResponse && json.Unmarshal(raw, output) == nil
+	return err == nil && len(raw) <= maxResponse && decode(raw)
 }
 
 type result struct {
@@ -373,33 +382,88 @@ type result struct {
 	at      time.Time
 	hub     string
 	emit    bool
+	reused  bool
+}
+
+func checkedProviderKey(rel core.Release) string {
+	if rel.SourceHash == "" {
+		return ""
+	}
+	return rel.ID + "\x00" + rel.ScopedContentID(rel.SourceHash)
+}
+
+func (s *Service) retireCheckedProvider(rel core.Release) {
+	key := checkedProviderKey(rel)
+	if key != "" {
+		s.checkedMu.Lock()
+		delete(s.checked, key)
+		s.checkedMu.Unlock()
+	}
 }
 
 func (s *Service) checkedHosts(rel core.Release, hosts, keys []string, opened bool) ([]string, []string) {
-	if rel.SourceHash == "" {
+	key := checkedProviderKey(rel)
+	if key == "" || (opened && len(hosts) > 0) || (!opened && len(hosts) == 0) {
 		return hosts, keys
 	}
-	key := rel.ID + "\x00" + rel.SourceHash
 	s.checkedMu.Lock()
 	defer s.checkedMu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-checkedProviderTTL)
 	if opened {
-		if checked := s.checked[key]; len(hosts) == 0 && time.Since(checked.at) < 5*time.Minute {
-			return checked.hosts, append(keys, checked.keys...)
+		if checked, found := s.checked[key]; found {
+			if checked.at.After(cutoff) {
+				return checked.hosts, append(keys, checked.keys...)
+			}
+			delete(s.checked, key)
 		}
 		return hosts, keys
 	}
-	if len(hosts) > 0 {
-		if len(s.checked) >= 128 {
-			clear(s.checked)
+	if _, found := s.checked[key]; !found && len(s.checked) >= maxCheckedProviders {
+		var oldestKey string
+		var oldest time.Time
+		for cachedKey, checked := range s.checked {
+			if !checked.at.After(cutoff) {
+				delete(s.checked, cachedKey)
+			} else if oldestKey == "" || checked.at.Before(oldest) {
+				oldestKey, oldest = cachedKey, checked.at
+			}
 		}
-		s.checked[key] = checkedProvider{hosts, keys, time.Now()}
+		if len(s.checked) >= maxCheckedProviders {
+			delete(s.checked, oldestKey)
+		}
 	}
+	s.checked[key] = checkedProvider{hosts, slices.Clone(keys), now}
 	return hosts, keys
+}
+
+// ObserveOpen joins a successful open to its staged check when one owns
+// this payload. Failures and independent opens use their own evidence.
+func (s *Service) ObserveOpen(ctx context.Context, rel core.Release, data []byte, evidence *core.ReleaseEvidence, err error, opened, verified bool, staged *core.StagedHealth) {
+	if eligibleObservation(ctx) && err == nil && opened && staged.Started() && staged.Opened != nil &&
+		staged.Opened(ctx, rel, data, evidence) {
+		return
+	}
+	s.Observe(ctx, rel, nil, data, evidence, err, opened, true, !verified || err != nil)
+}
+
+// ObserveStaged uses the evidence belonging to this particular attempt.
+func (s *Service) ObserveStaged(ctx context.Context, rel core.Release, keys []string, data []byte, evidence *core.ReleaseEvidence, err error, healthy, opened, reporting bool) {
+	s.observe(ctx, rel, keys, data, evidence, err, healthy, opened, reporting, true)
+}
+
+func eligibleObservation(ctx context.Context) bool {
+	return ctx.Err() == nil && !core.IsSpeculative(ctx) && !core.SpeculativeIndexerWork(ctx) &&
+		!core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx)
 }
 
 // Observe records a fresh health check or foreground source open.
 func (s *Service) Observe(ctx context.Context, rel core.Release, keys []string, data []byte, evidence *core.ReleaseEvidence, err error, healthy, opened, reporting bool) {
-	if evidence == nil || ctx.Err() != nil || core.IsSpeculative(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) {
+	s.observe(ctx, rel, keys, data, evidence, err, healthy, opened, reporting, false)
+}
+
+func (s *Service) observe(ctx context.Context, rel core.Release, keys []string, data []byte, evidence *core.ReleaseEvidence, err error, healthy, opened, reporting, staged bool) {
+	if evidence == nil || !eligibleObservation(ctx) {
 		return
 	}
 	if transientResult(err) {
@@ -415,12 +479,14 @@ func (s *Service) Observe(ctx context.Context, rel core.Release, keys []string, 
 	missing = configuredEvidence(missing, configured)
 	var outcome, reason string
 	var hosts []string
+	var reused bool
 	switch {
 	case healthy && err == nil:
 		outcome, hosts = "ok", success
-		if cfg.PlayEvents {
+		if !staged {
 			hosts, keys = s.checkedHosts(rel, hosts, keys, opened)
 			hosts = configuredEvidence(hosts, configured)
+			reused = opened && len(success) == 0 && len(hosts) > 0
 		}
 	case !rel.Info.FullSeason && !rel.HasFileOrEpisodeScope() &&
 		(errors.Is(err, stream.ErrEncrypted) || errors.Is(err, stream.ErrNoPlayableFile)):
@@ -433,6 +499,7 @@ func (s *Service) Observe(ctx context.Context, rel core.Release, keys []string, 
 		if errors.Is(err, stream.ErrIncomplete) || len(missing) == 0 || !slices.Equal(missing, configured) {
 			return
 		}
+		s.retireCheckedProvider(rel)
 		outcome, hosts = "missing", missing
 	case err != nil:
 		return
@@ -444,8 +511,6 @@ func (s *Service) Observe(ctx context.Context, rel core.Release, keys []string, 
 		return
 	}
 	var hub string
-	// A checked release can be reported before opening. A successful
-	// foreground open is reported only when validation did not already do so.
 	if reporting && cfg.Report && config.ReleaseHealthURL(cfg.HubURL) {
 		hub = cfg.HubURL
 	}
@@ -458,7 +523,7 @@ func (s *Service) Observe(ctx context.Context, rel core.Release, keys []string, 
 		s.pending.Add(-size)
 		return
 	}
-	job := result{rel: rel, keys: keys, data: data, hosts: hosts, outcome: outcome, reason: reason, at: time.Now(), hub: hub, emit: emit}
+	job := result{rel: rel, keys: keys, data: data, hosts: hosts, outcome: outcome, reason: reason, at: time.Now(), hub: hub, emit: emit, reused: reused}
 	select {
 	case s.queue <- job:
 	default:
@@ -499,15 +564,17 @@ func (s *Service) publish(ctx context.Context, job result) {
 	}
 	nh1 := contentKey(ids)
 	keys := []string{nh1}
-	if postDate(job.rel).IsZero() {
-		job.rel.UsenetDate = newest
-	}
-	keys = append(keys, searchKeys(job.rel, false)...)
-	// Preserve the search fingerprint when NZB metadata supplied a poster or
-	// date. Use the exact post day for the single name key.
-	for _, key := range job.keys {
-		if strings.HasPrefix(key, "wd1:") && releaseKey(key) && !slices.Contains(keys, key) {
-			keys = append(keys, key)
+	if !selectedUsenetData(job.rel) {
+		if postDate(job.rel).IsZero() {
+			job.rel.UsenetDate = newest
+		}
+		keys = append(keys, searchKeys(job.rel, false)...)
+		// Preserve the search fingerprint when NZB metadata supplied a poster or
+		// date. Use the exact post day for the single name key.
+		for _, key := range job.keys {
+			if strings.HasPrefix(key, "wd1:") && releaseKey(key) && !slices.Contains(keys, key) {
+				keys = append(keys, key)
+			}
 		}
 	}
 	if emit {
@@ -517,11 +584,17 @@ func (s *Service) publish(ctx context.Context, job result) {
 			}, events.WithOccurredAt(job.at))
 		}
 	}
-	if report && (job.outcome != "" || len(keys) > 1) {
+	outcome, hosts := job.outcome, job.hosts
+	if job.reused {
+		// An open can emit a play event using its recent check. The hub
+		// receives the release keys without counting that evidence again.
+		outcome, hosts = "", nil
+	}
+	if report && (outcome != "" || len(keys) > 1) {
 		// Send one observation per request.
 		input := struct {
 			Observations []observation `json:"observations"`
-		}{[]observation{{Keys: keys, Outcome: job.outcome, Reason: job.reason, Hosts: job.hosts, At: job.at.Unix()}}}
+		}{[]observation{{Keys: keys, Outcome: outcome, Reason: job.reason, Hosts: hosts, At: job.at.Unix()}}}
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		s.post(ctx, job.hub, "/api/v1/health/observations", input, nil)

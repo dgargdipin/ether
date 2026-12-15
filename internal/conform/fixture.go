@@ -12,6 +12,9 @@ import (
 	"strings"
 )
 
+// FixtureListLimit is the number of entries retained per repeated child list.
+const FixtureListLimit = 50
+
 // Response is a captured HTTP response.
 type Response struct {
 	Status          int              `json:"status"`
@@ -23,6 +26,7 @@ type Response struct {
 	SHA256          string           `json:"sha256,omitempty"`
 	Truncated       bool             `json:"truncated,omitempty"`
 	ReferenceDefect *ReferenceDefect `json:"reference_defect,omitempty"`
+	Sampled         bool             `json:"sampled,omitempty"`
 	RequestRange    string           `json:"requestRange,omitempty"`
 }
 
@@ -60,7 +64,9 @@ func SaveFixtureTrimmed(dir, name string, r Response) (int, error) {
 		return 0, err
 	}
 	var trimmed bool
-	r.Body, trimmed = TrimBody(r.Body)
+	if body, shortened := TrimBody(r.Body); shortened {
+		r.Body, r.Sampled, trimmed = body, true, true
+	}
 	r.Body = Redact(r.Body)
 	for k, values := range r.Headers {
 		if strings.EqualFold(k, "Set-Cookie") || strings.EqualFold(k, "Authorization") {
@@ -92,8 +98,8 @@ func TrimBody(body []byte) ([]byte, bool) {
 		return body, false
 	}
 	if t[0] == '{' || t[0] == '[' {
-		var v any
-		if json.Unmarshal(t, &v) != nil {
+		v, err := DecodeJSON(t)
+		if err != nil {
 			return body, false
 		}
 		n := trimJSON(v)
@@ -104,13 +110,15 @@ func TrimBody(body []byte) ([]byte, bool) {
 		return b, n.trimmed
 	}
 	dec := xml.NewDecoder(bytes.NewReader(body))
+	// Keep the original token bytes, including namespace declarations and prefixes.
 	var out bytes.Buffer
-	enc := xml.NewEncoder(&out)
+	var keepFrom int64
 	type frame struct{ counts map[string]int }
 	stack := []frame{}
 	skip := 0
 	trimmed := false
 	for {
+		start := dec.InputOffset()
 		tok, e := dec.Token()
 		if e == io.EOF {
 			break
@@ -124,6 +132,9 @@ func TrimBody(body []byte) ([]byte, bool) {
 				skip++
 			case xml.EndElement:
 				skip--
+				if skip == 0 {
+					keepFrom = dec.InputOffset()
+				}
 			}
 			continue
 		}
@@ -131,7 +142,8 @@ func TrimBody(body []byte) ([]byte, bool) {
 		case xml.StartElement:
 			if len(stack) > 0 {
 				p := &stack[len(stack)-1]
-				if p.counts[x.Name.Local] >= 50 {
+				if p.counts[x.Name.Local] >= FixtureListLimit {
+					out.Write(body[keepFrom:start])
 					skip = 1
 					trimmed = true
 					continue
@@ -144,14 +156,12 @@ func TrimBody(body []byte) ([]byte, bool) {
 				stack = stack[:len(stack)-1]
 			}
 		}
-		if enc.EncodeToken(tok) != nil {
-			return body, false
-		}
 	}
-	if enc.Flush() != nil {
+	if !trimmed {
 		return body, false
 	}
-	return out.Bytes(), trimmed
+	out.Write(body[keepFrom:])
+	return out.Bytes(), true
 }
 
 type trimResult struct {
@@ -172,9 +182,9 @@ func trimJSON(v any) trimResult {
 		}
 		return trimResult{x, was}
 	case []any:
-		was := len(x) > 50
+		was := len(x) > FixtureListLimit
 		if was {
-			x = x[:50]
+			x = x[:FixtureListLimit]
 		}
 		for i, val := range x {
 			r := trimJSON(val)

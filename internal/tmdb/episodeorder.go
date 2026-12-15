@@ -56,20 +56,22 @@ func GroupSeasonOffset(g *EpisodeGroup) int {
 		if group.Order != 0 {
 			continue
 		}
-		specials := strings.EqualFold(strings.TrimSpace(group.Name), "specials")
-		if !specials && len(group.Episodes) > 0 {
-			specials = true
-			for _, ep := range group.Episodes {
-				if ep.SeasonNumber != 0 {
-					specials = false
-					break
-				}
-			}
-		}
-		if !specials {
+		if !strings.EqualFold(strings.TrimSpace(group.Name), "specials") && !specialsSubgroup(group) {
 			seasonOffset = 1
 		}
 		break
 	}
 	return seasonOffset
+}
+
+func specialsSubgroup(sub EpisodeSubgroup) bool {
+	if len(sub.Episodes) == 0 {
+		return strings.EqualFold(strings.TrimSpace(sub.Name), "specials")
+	}
+	for _, ep := range sub.Episodes {
+		if ep.SeasonNumber != 0 {
+			return false
+		}
+	}
+	return true
 }

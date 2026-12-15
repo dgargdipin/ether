@@ -90,10 +90,7 @@ export function BrowserPush({
     }
   };
   return (
-    <Section
-      title={t("Browser push")}
-      description={t("Receive alerts on this device even when the dashboard is closed.")}
-    >
+    <Section title={t("Browser push")}>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex max-w-2xl gap-3 text-sm text-fg-muted">
           <BellRing size={20} className="shrink-0" />

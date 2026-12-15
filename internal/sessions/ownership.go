@@ -31,10 +31,11 @@ type playbackOwnerKey struct {
 	surface string
 }
 type playbackOwner struct {
-	current string
-	playID  string
-	prior   []string
-	updated time.Time
+	current  string
+	playID   string
+	prior    []string
+	retained map[string]bool
+	updated  time.Time
 }
 
 func newPlaybackOwners() *playbackOwners {
@@ -60,7 +61,7 @@ func (o *playbackOwners) bindFor(surface string, user int64, client string, key 
 		e = &playbackOwner{}
 		o.entries[k] = e
 	}
-	if !decision && e.playID == playID && e.current != id && slices.Contains(e.prior, id) {
+	if e.retained[id] || (!decision && e.playID == playID && e.current != id && slices.Contains(e.prior, id)) {
 		return
 	}
 	e.prior = slices.DeleteFunc(e.prior, func(v string) bool { return v == id || v == e.current })
@@ -84,7 +85,35 @@ func (o *playbackOwners) staleFor(surface string, user int64, client string, key
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	e := o.entries[playbackOwnerKey{user: user, client: client, key: key, surface: surface}]
-	return e != nil && e.current != "" && e.current != id && slices.Contains(e.prior, id)
+	return e != nil && e.current != "" && e.current != id && !e.retained[id] && slices.Contains(e.prior, id)
+}
+
+// A different explicit player can continue reporting after this device
+// opens another player for the same item.
+func (o *playbackOwners) retainFor(surface string, user int64, client string, key core.RatingKey, id string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if e := o.entries[playbackOwnerKey{user: user, client: client, key: key, surface: surface}]; e != nil {
+		if e.retained == nil {
+			e.retained = make(map[string]bool)
+		}
+		e.retained[id] = true
+	}
+}
+
+func (o *playbackOwners) releaseFor(surface string, user int64, client string, key core.RatingKey, id string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if e := o.entries[playbackOwnerKey{user: user, client: client, key: key, surface: surface}]; e != nil {
+		delete(e.retained, id)
+	}
+}
+
+func (o *playbackOwners) supersededSharesSource(s *brokerSession) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	e := o.entries[playbackOwnerKey{user: s.public.ViewerID, client: s.clientID, key: s.public.Item, surface: s.ownerSurface()}]
+	return e != nil && e.playID == s.playID && e.current != s.playbackID && slices.Contains(e.prior, s.playbackID)
 }
 func (o *playbackOwners) isCurrent(surface string, user int64, client string, key core.RatingKey, id, playID string) bool {
 	o.mu.Lock()

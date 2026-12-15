@@ -31,7 +31,7 @@ func TestRerouteReplayBypassesAPICooldown(t *testing.T) {
 	}))
 	defer api.Close()
 	h.svc.entryByID(pl.Provider).p = fixtureTorBox(api.URL)
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	src, err := e.Open(context.Background(), "independent-replay", raw)
 	if err != nil {
@@ -73,7 +73,7 @@ func TestRerouteOtherProvidersRetainRefreshWave(t *testing.T) {
 		t.Fatal(err)
 	}
 	pl, _ := DecodePayload(raw)
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	src, err := e.Open(context.Background(), "other-provider-wave", raw)
 	if err != nil {
@@ -108,7 +108,7 @@ func TestReroutePinnedDestinationDoesNotSuppressReplay(t *testing.T) {
 	h.svc.entryByID(pl.Provider).p = fixtureTorBox(api.URL)
 	var tick atomic.Int64
 	tick.Store(time.Now().UnixNano())
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log, Now: func() time.Time { return time.Unix(0, tick.Load()) }})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log, Now: func() time.Time { return time.Unix(0, tick.Load()) }})
 	defer e.Close()
 	src, err := e.Open(context.Background(), "sticky-wave", raw)
 	if err != nil {
@@ -159,7 +159,7 @@ func TestReplayFastFailuresDoNotStarveLaterCandidate(t *testing.T) {
 			h.svc.entryByID(pl.Provider).p = fixtureTorBox(api.URL)
 			var tick atomic.Int64
 			tick.Store(time.Now().UnixNano())
-			e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log, Now: func() time.Time { return time.Unix(0, tick.Load()) }})
+			e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log, Now: func() time.Time { return time.Unix(0, tick.Load()) }})
 			defer e.Close()
 			src, err := e.Open(context.Background(), "probe-rotation", raw)
 			if err != nil {

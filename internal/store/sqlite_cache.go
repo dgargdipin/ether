@@ -37,22 +37,6 @@ const (
 	sqliteMmapCap   = 16 << 30
 )
 
-// effectiveMemory returns the memory this process may use: the container
-// limit when there is one, physical RAM otherwise, the smaller when both
-// are known, and 0 when neither can be read.
-func effectiveMemory() uint64 {
-	cgroup, _ := hoststat.CgroupLimit("")
-	ram := hoststat.PhysicalMemory()
-	switch {
-	case cgroup > 0 && ram > 0:
-		return min(cgroup, ram)
-	case cgroup > 0:
-		return cgroup
-	default:
-		return ram
-	}
-}
-
 // sqliteCacheKiB is the per-connection cache_size magnitude in KiB (the
 // pragma takes a negative KiB count). Pure in effective memory: the
 // server-wide budget is one share of it, clamped, split across the warm
@@ -89,5 +73,6 @@ func sqliteCachePragmas(path string) (cacheKiB, mmapBytes int64) {
 	if st, err := os.Stat(path); err == nil {
 		dbBytes = st.Size()
 	}
-	return sqliteCacheKiB(effectiveMemory()), sqliteMmapBytes(dbBytes)
+	capacity := hoststat.ResolveMemoryCapacity("", hoststat.PhysicalMemory())
+	return sqliteCacheKiB(capacity.Effective()), sqliteMmapBytes(dbBytes)
 }

@@ -3,9 +3,13 @@ package debrid
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -110,5 +114,40 @@ func TestAcquireCachedOnlyNeverDownloads(t *testing.T) {
 	h.svc.CheckCached(t.Context(), []string{testHash})
 	if _, err := h.svc.Acquire(t.Context(), torrentRelease("r1")); !errors.Is(err, core.ErrNotCached) || errors.Is(err, core.ErrDownloadQueued) || tb.downloading != 0 {
 		t.Fatalf("cached-only: err=%v downloading=%d", err, tb.downloading)
+	}
+}
+
+func TestUnconfirmedMissKeepsProviderFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/streams":
+			fmt.Fprint(w, `{"transient":true,"transient_reason":"not_cached_slate"}`)
+		case "/torrents/createtorrent", "/v1/api/torrents/createtorrent":
+			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		default:
+			fmt.Fprint(w, `{"success":true,"data":[]}`)
+		}
+	}))
+	defer server.Close()
+	cfg := config.Debrid{Providers: []config.DebridProvider{
+		{ID: "bridge", Kind: "debridge", BaseURL: server.URL, APIKey: "bridge-key", Enabled: true, Priority: 1},
+		{ID: "box", Kind: "torbox", BaseURL: server.URL, APIKey: "box-key", Enabled: true, Priority: 2},
+	}}
+	rel := core.Release{ID: "fixture", Name: "Fixture.2020.1080p", InfoHash: testHash, Protocol: core.ProtocolTorrent}
+	opts := Options{NewProvider: func(provider config.DebridProvider, opts ProviderOptions) (Provider, error) {
+		opts.BaseURL = server.URL
+		opts.HTTPClient = server.Client()
+		if provider.Kind == "torbox" {
+			return newTorBox(provider.APIKey, opts), nil
+		}
+		return newDebridge(provider.APIKey, opts), nil
+	}}
+	svc := NewService(cfg, opts)
+	if _, err := svc.Acquire(t.Context(), rel); !errors.Is(err, ErrTransport) || errors.Is(err, core.ErrNotCached) {
+		t.Fatalf("Acquire with an unchecked provider = %v", err)
+	}
+	svc = NewService(cfg, opts)
+	if _, err := svc.QueueDownload(t.Context(), rel); !errors.Is(err, ErrTransport) || errors.Is(err, core.ErrDownloadQueued) {
+		t.Fatalf("QueueDownload without a confirmed download = %v", err)
 	}
 }

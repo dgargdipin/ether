@@ -27,7 +27,7 @@ var errPersonTalliesChanged = errors.New("person tally changed during repair")
 // library has been corrected.
 func (s *Service) requirePersonTallies(ctx context.Context, libraryID core.LibraryID) error {
 	var ready int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.catalogueReader(ctx).QueryRowContext(ctx, `
 SELECT person_tally_ready FROM plugin_kinds WHERE library_id=? LIMIT 1`, int64(libraryID)).Scan(&ready)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -106,7 +106,7 @@ func (s *Service) repairPersonTallyBatch(ctx context.Context, kind KindRecord, i
 	defer mu.Unlock()
 	var cursor personTallyKey
 	var ready int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.catalogueReader(ctx).QueryRowContext(ctx, `
 SELECT person_tally_ready, person_tally_level, person_tally_field, person_tally_id
 FROM plugin_kinds WHERE plugin_id=? AND kind_key=? AND library_id=?`,
 		kind.PluginID, kind.KindKey, int64(kind.LibraryID)).Scan(&ready, &cursor.level, &cursor.field, &cursor.vInt)
@@ -121,7 +121,7 @@ FROM plugin_kinds WHERE plugin_id=? AND kind_key=? AND library_id=?`,
 		return false, err
 	}
 	done := len(batch) == 0
-	_, err = s.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	_, err = s.runWriteChunk(ctx, len(batch) > 1, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockFieldPresence(ctx, tx, isPG, kind.LibraryID); err != nil {
 			return err
 		}

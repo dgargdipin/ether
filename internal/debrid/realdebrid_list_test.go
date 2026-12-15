@@ -258,8 +258,8 @@ func TestRealDebridListAllRejectsADuplicateAcrossPages(t *testing.T) {
 	if !errors.Is(err, ErrListIncomplete) || items != nil {
 		t.Fatalf("items=%d err=%v, want could not be read", len(items), err)
 	}
-	if got := f.calls(); len(got) != 3 {
-		t.Fatalf("requests = %v, want the two pages and the head check, once", got)
+	if got := f.calls(); len(got) != 2 {
+		t.Fatalf("requests = %v, want the two pages only", got)
 	}
 }
 
@@ -351,8 +351,8 @@ func TestRealDebridListAllCountProblems(t *testing.T) {
 		{"a null body with a count of 0", func(int, int, int) rdListReply {
 			return rdListReply{total: "0", null: true}
 		}, 1},
-		{"two counts in one reply", func(int, int, int) rdListReply {
-			return rdListReply{total: "3", moreTotals: []string{"3"}, ids: rdIDs(0, 3)}
+		{"conflicting counts in one reply", func(int, int, int) rdListReply {
+			return rdListReply{total: "3", moreTotals: []string{"4"}, ids: rdIDs(0, 3)}
 		}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

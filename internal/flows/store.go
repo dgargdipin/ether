@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strconv"
@@ -262,30 +263,30 @@ func (s *SQLStore) SaveFlow(ctx context.Context, f Flow) (*Flow, error) {
 
 	var (
 		existingVersion  int
+		existingEnabled  int
+		previousJSON     []byte
 		existingCreated  int64
 		existingFailures int
 		existingLastRun  int64
 		existingLastStat string
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT version, created_at_ms, consecutive_failures, last_run_at_ms, last_status FROM flows_definitions WHERE id=?`+store.ForUpdate(s.dialect),
+		`SELECT version, created_at_ms, consecutive_failures, last_run_at_ms, last_status, enabled, graph_json FROM flows_definitions WHERE id=?`+store.ForUpdate(s.dialect),
 		f.ID,
-	).Scan(&existingVersion, &existingCreated, &existingFailures, &existingLastRun, &existingLastStat)
+	).Scan(&existingVersion, &existingCreated, &existingFailures, &existingLastRun, &existingLastStat, &existingEnabled, &previousJSON)
 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	var previous Graph
+	if err == nil {
+		if decodeErr := json.Unmarshal(previousJSON, &previous); decodeErr != nil {
+			return nil, decodeErr
+		}
+	}
 	if markers := actionSecretMarkers(f.Graph, s.actions); len(markers) > 0 {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, errMissingActionSecret
-		}
-		var previousJSON []byte
-		if err := tx.QueryRowContext(ctx, "SELECT graph_json FROM flows_definitions WHERE id=?", f.ID).Scan(&previousJSON); err != nil {
-			return nil, err
-		}
-		var previous Graph
-		if err := json.Unmarshal(previousJSON, &previous); err != nil {
-			return nil, err
 		}
 		f.Graph, err = restoreActionSecrets(f.Graph, previous, markers)
 		if err != nil {
@@ -343,7 +344,7 @@ func (s *SQLStore) SaveFlow(ctx context.Context, f Flow) (*Flow, error) {
 		}
 	}
 
-	if err := syncFlowSchedulesTx(ctx, tx, f, now, true); err != nil {
+	if err := syncFlowSchedulesTx(ctx, tx, f, now, true, previousScheduleConfigs(existingEnabled != 0, previous)); err != nil {
 		return nil, err
 	}
 
@@ -411,7 +412,7 @@ func (s *SQLStore) SetFlowEnabled(ctx context.Context, id string, enabled bool, 
 		if err != nil {
 			return err
 		}
-		if err := syncFlowSchedulesTx(ctx, tx, f, now, true); err != nil {
+		if err := syncFlowSchedulesTx(ctx, tx, f, now, true, previousScheduleConfigs(true, f.Graph)); err != nil {
 			return err
 		}
 	}
@@ -543,7 +544,7 @@ func (s *SQLStore) RecordFlowOutcome(
 
 const runSelectCols = `r.id, r.flow_id, COALESCE(d.name, ''), r.flow_version, r.trigger_kind, r.event_id, r.event_type, r.correlation_key, r.status, r.attempt, r.dry_run, r.trigger_json, r.context_json, r.error, r.step_count, r.flow_depth, r.started_at_ms, r.updated_at_ms, r.finished_at_ms, r.wake_at_ms, r.lease_owner, r.lease_until_ms`
 
-func scanRun(scanner interface{ Scan(dest ...any) error }) (Run, error) {
+func scanRun(scanner interface{ Scan(dest ...any) error }, forClaim ...bool) (Run, error) {
 	var (
 		r          Run
 		trigKind   string
@@ -557,12 +558,17 @@ func scanRun(scanner interface{ Scan(dest ...any) error }) (Run, error) {
 		wakeMS     int64
 		leaseMS    int64
 	)
-	err := scanner.Scan(
+	dest := []any{
 		&r.ID, &r.FlowID, &r.FlowName, &r.FlowVersion, &trigKind,
 		&r.EventID, &r.EventType, &r.CorrelationKey, &status, &r.Attempt, &dryRun,
 		&trigJSON, &ctxJSON, &r.Error, &r.StepCount, &r.FlowDepth,
 		&startedMS, &updatedMS, &finishedMS, &wakeMS, &r.LeaseOwner, &leaseMS,
-	)
+	}
+	var deadlineMS int64
+	if len(forClaim) > 0 && forClaim[0] {
+		dest = append(dest, &r.enqueueSeq, &deadlineMS)
+	}
+	err := scanner.Scan(dest...)
 	if err != nil {
 		return Run{}, err
 	}
@@ -575,6 +581,7 @@ func scanRun(scanner interface{ Scan(dest ...any) error }) (Run, error) {
 	r.UpdatedAt = msToTime(updatedMS)
 	r.FinishedAt = msToTime(finishedMS)
 	r.WakeAt = msToTime(wakeMS)
+	r.deadline = msToTime(deadlineMS)
 	r.LeaseUntil = msToTime(leaseMS)
 	return r, nil
 }
@@ -603,29 +610,65 @@ func (s *SQLStore) prepareRunForInsert(run Run) Run {
 }
 
 func insertRunSQL(ignoreConflict bool) string {
-	q := `INSERT INTO flows_runs(id, flow_id, flow_version, trigger_kind, event_id, event_type, correlation_key, status, attempt, dry_run, trigger_json, context_json, error, step_count, flow_depth, started_at_ms, updated_at_ms, finished_at_ms, wake_at_ms, lease_owner, lease_until_ms)
-	VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	q := `INSERT INTO flows_runs(id, flow_id, flow_version, trigger_kind, event_id, event_type, correlation_key, status, attempt, dry_run, trigger_json, context_json, error, step_count, flow_depth, started_at_ms, updated_at_ms, finished_at_ms, wake_at_ms, lease_owner, lease_until_ms, execution_json)
+	VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	if ignoreConflict {
 		q += ` ON CONFLICT(id) DO NOTHING`
 	}
 	return q
 }
 
-func runInsertArgs(run Run) []any {
-	return []any{
+type runInserter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func insertRun(ctx context.Context, db runInserter, run Run, ignoreConflict bool) (sql.Result, error) {
+	var executionJSON string
+	if run.execution != nil {
+		raw, err := json.Marshal(run.execution)
+		if err != nil {
+			return nil, fmt.Errorf("flows: encode run graph and limits: %w", err)
+		}
+		executionJSON = string(raw)
+	}
+	return db.ExecContext(ctx, insertRunSQL(ignoreConflict),
 		run.ID, run.FlowID, run.FlowVersion, string(run.TriggerKind),
 		run.EventID, run.EventType, run.CorrelationKey, string(run.Status),
 		run.Attempt, store.BoolInt(run.DryRun),
 		defaultJSON(run.Trigger, "{}"), defaultJSON(run.Context, "{}"),
 		run.Error, run.StepCount, run.FlowDepth,
 		timeToMS(run.StartedAt), timeToMS(run.UpdatedAt), timeToMS(run.FinishedAt),
-		timeToMS(run.WakeAt), run.LeaseOwner, timeToMS(run.LeaseUntil),
+		timeToMS(run.WakeAt), run.LeaseOwner, timeToMS(run.LeaseUntil), executionJSON,
+	)
+}
+
+// loadRunFlow reads the snapshot separately so graph secrets never appear in
+// run history or updates. Legacy runs can only use a matching saved version.
+func (s *SQLStore) loadRunFlow(ctx context.Context, run Run) (*Flow, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT execution_json FROM flows_runs WHERE id=?`, run.ID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
 	}
+	if err != nil {
+		return nil, err
+	}
+	if raw == "" {
+		return s.GetFlow(ctx, run.FlowID)
+	}
+	var execution flowExecution
+	if err := json.Unmarshal([]byte(raw), &execution); err != nil {
+		return nil, fmt.Errorf("flows: decode run graph and limits: %w", err)
+	}
+	return &Flow{
+		ID: run.FlowID, Name: run.FlowName, Version: run.FlowVersion,
+		Graph: execution.Graph, Limits: execution.Limits,
+	}, nil
 }
 
 func (s *SQLStore) CreateRun(ctx context.Context, run Run) error {
 	run = s.prepareRunForInsert(run)
-	_, err := s.db.ExecContext(ctx, insertRunSQL(false), runInsertArgs(run)...)
+	_, err := insertRun(ctx, s.db, run, false)
 	return err
 }
 
@@ -633,7 +676,7 @@ func (s *SQLStore) CreateRun(ctx context.Context, run Run) error {
 // Duplicate run IDs (e.g. replayed events) return (false, nil).
 func (s *SQLStore) CreateRunIfAbsent(ctx context.Context, run Run) (bool, error) {
 	run = s.prepareRunForInsert(run)
-	res, err := s.db.ExecContext(ctx, insertRunSQL(true), runInsertArgs(run)...)
+	res, err := insertRun(ctx, s.db, run, true)
 	if err != nil {
 		return false, err
 	}
@@ -641,10 +684,10 @@ func (s *SQLStore) CreateRunIfAbsent(ctx context.Context, run Run) (bool, error)
 	return n > 0, err
 }
 
-// RunExists reports whether a flows_runs row with id already exists.
+// RunExists reports whether a run or its event disposition already exists.
 func (s *SQLStore) RunExists(ctx context.Context, runID string) (bool, error) {
 	var one int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM flows_runs WHERE id=? LIMIT 1`, runID).Scan(&one)
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM flows_runs WHERE id=? UNION ALL SELECT 1 FROM flows_event_dispositions WHERE id=? LIMIT 1`, runID, runID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -783,15 +826,19 @@ func (s *SQLStore) ListRuns(ctx context.Context, filter RunFilter) ([]Run, strin
 
 // RenewRunLease extends the lease of a running run owned by owner.
 func (s *SQLStore) RenewRunLease(ctx context.Context, runID, owner string, until time.Time) (bool, error) {
+	return s.renewClaim(ctx, runID, owner, 0, until)
+}
+
+func (s *SQLStore) renewClaim(ctx context.Context, runID, owner string, attempt int, until time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE flows_runs SET lease_until_ms=?, updated_at_ms=? WHERE id=? AND status='running' AND lease_owner=?`,
-		timeToMS(until), timeToMS(s.now()), runID, owner,
+		`UPDATE flows_runs SET lease_until_ms=?, updated_at_ms=? WHERE id=? AND status='running' AND lease_owner=? AND (?=0 OR attempt=?)`,
+		timeToMS(until), timeToMS(s.now()), runID, owner, attempt, attempt,
 	)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n > 0, err
+	return n != 0, err
 }
 
 // CancelRun transitions an active run to cancelled and cancels any waiting waiters.
@@ -896,42 +943,46 @@ func (s *SQLStore) ClaimDueRuns(ctx context.Context, owner string, now time.Time
 	}
 	defer tx.Rollback()
 
+	// Serialize capacity checks across concurrent claimers. SQLite already
+	// serializes writers at BEGIN IMMEDIATE.
+	if err := store.LockKey(ctx, s.dialect, tx, "flows:claim-runs"); err != nil {
+		return nil, err
+	}
 	lockSuffix := ""
 	if s.dialect == store.Postgres {
 		lockSuffix = " FOR UPDATE SKIP LOCKED"
 	}
 
-	// Single-table SELECT so PostgreSQL FOR UPDATE SKIP LOCKED never conflicts with a LEFT JOIN.
-	rows, err := tx.QueryContext(ctx,
-		`SELECT id, flow_id, '', flow_version, trigger_kind, event_id, event_type, correlation_key,
+	loadPage := func(after *Run) ([]Run, error) {
+		query := `SELECT id, flow_id, '', flow_version, trigger_kind, event_id, event_type, correlation_key,
 		        status, attempt, dry_run, trigger_json, context_json, error, step_count, flow_depth,
-		        started_at_ms, updated_at_ms, finished_at_ms, wake_at_ms, lease_owner, lease_until_ms
+		        started_at_ms, updated_at_ms, finished_at_ms, wake_at_ms, lease_owner, lease_until_ms, enqueue_seq, deadline_at_ms
 		 FROM flows_runs
-		 WHERE (status = 'pending' AND wake_at_ms <= ?)
-		    OR (status = 'waiting' AND wake_at_ms > 0 AND wake_at_ms <= ?)
+		 WHERE status IN ('pending', 'running', 'waiting') AND (
+		       (status = 'pending' AND wake_at_ms <= ?)
+		    OR (status = 'waiting' AND ((wake_at_ms > 0 AND wake_at_ms <= ?) OR (deadline_at_ms > 0 AND deadline_at_ms <= ?)))
 		    OR (status = 'running' AND lease_until_ms <= ?)
-		 ORDER BY started_at_ms ASC, id ASC
-		 LIMIT ?`+lockSuffix,
-		nowMS, nowMS, nowMS, scanLimit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	var candidates []Run
-	for rows.Next() {
-		r, err := scanRun(rows)
+		 )`
+		args := []any{nowMS, nowMS, nowMS, nowMS}
+		if after != nil {
+			query += ` AND (enqueue_seq, started_at_ms, id) > (?, ?, ?)`
+			args = append(args, after.enqueueSeq, timeToMS(after.StartedAt), after.ID)
+		}
+		query += ` ORDER BY enqueue_seq, started_at_ms, id LIMIT ?` + lockSuffix
+		rows, err := tx.QueryContext(ctx, query, append(args, scanLimit)...)
 		if err != nil {
-			rows.Close()
 			return nil, err
 		}
-		candidates = append(candidates, r)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(candidates) == 0 {
-		return nil, nil
+		defer rows.Close()
+		var page []Run
+		for rows.Next() {
+			r, err := scanRun(rows, true)
+			if err != nil {
+				return nil, err
+			}
+			page = append(page, r)
+		}
+		return page, rows.Err()
 	}
 
 	type flowMeta struct {
@@ -966,78 +1017,89 @@ func (s *SQLStore) ClaimDueRuns(ctx context.Context, owner string, now time.Time
 	}
 
 	claimedKeys := make(map[string]bool)
-	claimed := make([]Run, 0, min(limit, len(candidates)))
-	for _, r := range candidates {
-		if len(claimed) >= limit {
-			break
-		}
-		meta, err := getMeta(r.FlowID)
+	claimed := make([]Run, 0, limit)
+	var after *Run
+	for len(claimed) < limit {
+		candidates, err := loadPage(after)
 		if err != nil {
 			return nil, err
 		}
-		if meta.runningCount >= meta.limits.Concurrency {
-			continue
-		}
-		if meta.limits.OrderedByKey && r.CorrelationKey != "" {
-			key := r.FlowID + "\x00" + r.CorrelationKey
-			if claimedKeys[key] {
-				continue
+		for _, r := range candidates {
+			if len(claimed) >= limit {
+				break
 			}
-			var earlier int
-			err := tx.QueryRowContext(ctx,
-				`SELECT 1 FROM flows_runs
-				 WHERE flow_id=? AND correlation_key=? AND status IN ('pending', 'running', 'waiting')
-				   AND (started_at_ms < ? OR (started_at_ms = ? AND id < ?))
-				 LIMIT 1`,
-				r.FlowID, r.CorrelationKey, timeToMS(r.StartedAt), timeToMS(r.StartedAt), r.ID,
-			).Scan(&earlier)
-			if err == nil {
-				continue
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
+			meta, err := getMeta(r.FlowID)
+			if err != nil {
 				return nil, err
 			}
-		}
+			if meta.runningCount >= meta.limits.Concurrency {
+				continue
+			}
+			if meta.limits.OrderedByKey && r.CorrelationKey != "" {
+				key := r.FlowID + "\x00" + r.CorrelationKey
+				if claimedKeys[key] {
+					continue
+				}
+				var earlier int
+				err := tx.QueryRowContext(ctx,
+					`SELECT 1 FROM flows_runs
+				 WHERE flow_id=? AND correlation_key=? AND status IN ('pending', 'running', 'waiting')
+				   AND (enqueue_seq, started_at_ms, id) < (?, ?, ?)
+				 LIMIT 1`,
+					r.FlowID, r.CorrelationKey, r.enqueueSeq, timeToMS(r.StartedAt), r.ID,
+				).Scan(&earlier)
+				if err == nil {
+					continue
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
+			}
 
-		newAttempt := r.Attempt
-		if r.Status == RunRunning {
-			// Lease expired on a running run -> crash recovery increments attempt.
-			newAttempt++
-		}
+			newAttempt := r.Attempt
+			if r.Status == RunRunning {
+				// Lease expired on a running run -> crash recovery increments attempt.
+				newAttempt++
+			}
 
-		res, err := tx.ExecContext(ctx,
-			`UPDATE flows_runs
+			res, err := tx.ExecContext(ctx,
+				`UPDATE flows_runs
 			 SET status='running', attempt=?, lease_owner=?, lease_until_ms=?, wake_at_ms=0, updated_at_ms=?
 			 WHERE id=? AND (
 			       (status = 'pending' AND wake_at_ms <= ?)
-			    OR (status = 'waiting' AND wake_at_ms > 0 AND wake_at_ms <= ?)
+			    OR (status = 'waiting' AND ((wake_at_ms > 0 AND wake_at_ms <= ?) OR (deadline_at_ms > 0 AND deadline_at_ms <= ?)))
 			    OR (status = 'running' AND lease_until_ms <= ?)
 			 )`,
-			newAttempt, owner, leaseUntilMS, nowMS, r.ID, nowMS, nowMS, nowMS,
-		)
-		if err != nil {
-			return nil, err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		if n == 0 {
-			continue
-		}
+				newAttempt, owner, leaseUntilMS, nowMS, r.ID, nowMS, nowMS, nowMS, nowMS,
+			)
+			if err != nil {
+				return nil, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if n == 0 {
+				continue
+			}
 
-		r.FlowName = meta.name
-		r.Status = RunRunning
-		r.Attempt = newAttempt
-		r.LeaseOwner = owner
-		r.LeaseUntil = leaseUntil
-		r.WakeAt = time.Time{}
-		r.UpdatedAt = now.UTC()
-		meta.runningCount++
-		if meta.limits.OrderedByKey && r.CorrelationKey != "" {
-			claimedKeys[r.FlowID+"\x00"+r.CorrelationKey] = true
+			r.FlowName = meta.name
+			r.Status = RunRunning
+			r.Attempt = newAttempt
+			r.LeaseOwner = owner
+			r.LeaseUntil = leaseUntil
+			r.WakeAt = time.Time{}
+			r.UpdatedAt = now.UTC()
+			meta.runningCount++
+			if meta.limits.OrderedByKey && r.CorrelationKey != "" {
+				claimedKeys[r.FlowID+"\x00"+r.CorrelationKey] = true
+			}
+			claimed = append(claimed, r)
 		}
-		claimed = append(claimed, r)
+		if len(candidates) < scanLimit {
+			break
+		}
+		after = &candidates[len(candidates)-1]
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1147,12 +1209,51 @@ func (s *SQLStore) ListRunSteps(ctx context.Context, runID string) ([]RunStep, e
 
 // CompleteStepAndAdvanceRun updates (or inserts if step.ID == 0) a step row,
 // optionally inserts waiters, and updates the run row in one atomic transaction.
-func (s *SQLStore) CompleteStepAndAdvanceRun(ctx context.Context, step *RunStep, run Run, waiters []Waiter) error {
+func (s *SQLStore) CompleteStepAndAdvanceRun(ctx context.Context, step *RunStep, run Run, waiters []Waiter, owner string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+
+	if err := s.completeStepAndAdvanceRun(ctx, tx, step, run, waiters, owner); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLStore) completeStepAndAdvanceRun(ctx context.Context, tx *sql.Tx, step *RunStep, run Run, waiters []Waiter, owner string) error {
+	if run.UpdatedAt.IsZero() {
+		run.UpdatedAt = s.now().UTC()
+	}
+	if run.Status == RunCancelled {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE flows_waiters SET status='cancelled' WHERE run_id=? AND status='waiting'`, run.ID,
+		); err != nil {
+			return err
+		}
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE flows_runs
+		 SET status=?, attempt=?, trigger_json=?, context_json=?, error=?, step_count=?,
+		     updated_at_ms=?, finished_at_ms=?, wake_at_ms=?, deadline_at_ms=?, lease_owner=?, lease_until_ms=CASE WHEN ?='running' THEN lease_until_ms ELSE ? END
+		 WHERE id=? AND status='running' AND lease_owner=? AND attempt=?`,
+		string(run.Status), run.Attempt,
+		defaultJSON(run.Trigger, "{}"), defaultJSON(run.Context, "{}"),
+		run.Error, run.StepCount,
+		timeToMS(run.UpdatedAt), timeToMS(run.FinishedAt), timeToMS(run.WakeAt), timeToMS(run.deadline),
+		run.LeaseOwner, string(run.Status), timeToMS(run.LeaseUntil), run.ID, owner, run.Attempt,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrRunNotActive
+	}
 
 	if step != nil {
 		if step.StartedAt.IsZero() {
@@ -1204,31 +1305,7 @@ func (s *SQLStore) CompleteStepAndAdvanceRun(ctx context.Context, step *RunStep,
 		}
 	}
 
-	if run.UpdatedAt.IsZero() {
-		run.UpdatedAt = s.now().UTC()
-	}
-	res, err := tx.ExecContext(ctx,
-		`UPDATE flows_runs
-		 SET status=?, attempt=?, trigger_json=?, context_json=?, error=?, step_count=?,
-		     updated_at_ms=?, finished_at_ms=?, wake_at_ms=?, lease_owner=?, lease_until_ms=?
-		 WHERE id=?`,
-		string(run.Status), run.Attempt,
-		defaultJSON(run.Trigger, "{}"), defaultJSON(run.Context, "{}"),
-		run.Error, run.StepCount,
-		timeToMS(run.UpdatedAt), timeToMS(run.FinishedAt), timeToMS(run.WakeAt),
-		run.LeaseOwner, timeToMS(run.LeaseUntil), run.ID,
-	)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return tx.Commit()
+	return nil
 }
 
 // --- Waiters ---
@@ -1311,7 +1388,8 @@ func (s *SQLStore) MatchWaiters(ctx context.Context, eventType, correlationKey s
 
 // ExpireWaiters atomically marks up to limit timed-out waiters as timed_out
 // (cancelling sibling waiters for the same run/node so each wait_event times
-// out once) and returns the expired rows.
+// out once), wakes their runs, and returns the expired rows. It also repairs
+// timed-out waits left behind by earlier versions.
 func (s *SQLStore) ExpireWaiters(ctx context.Context, now time.Time, limit int) ([]Waiter, error) {
 	if now.IsZero() {
 		now = s.now().UTC()
@@ -1330,7 +1408,13 @@ func (s *SQLStore) ExpireWaiters(ctx context.Context, now time.Time, limit int) 
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id, run_id, flow_id, node_id, event_type, correlation_key, filter_json, timeout_at_ms, created_at_ms, status
 		 FROM flows_waiters
-		 WHERE status = 'waiting' AND timeout_at_ms <= ?
+		 WHERE (status = 'waiting' AND timeout_at_ms <= ?)
+		    OR id IN (
+		      SELECT (SELECT w.id FROM flows_waiters w WHERE w.run_id=r.id AND w.status='timed_out'
+		              ORDER BY w.timeout_at_ms DESC LIMIT 1)
+		      FROM flows_runs r WHERE r.status='waiting' AND r.wake_at_ms=0
+		        AND NOT EXISTS (SELECT 1 FROM flows_waiters w WHERE w.run_id=r.id AND w.status='waiting')
+		    )
 		 ORDER BY timeout_at_ms ASC, id ASC
 		 LIMIT ?`+store.ForUpdate(s.dialect),
 		nowMS, limit,
@@ -1362,22 +1446,34 @@ func (s *SQLStore) ExpireWaiters(ctx context.Context, now time.Time, limit int) 
 		if seenRunNode[key] {
 			continue
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE flows_waiters SET status='timed_out' WHERE id=? AND status='waiting'`, w.ID)
+		if w.Status == "waiting" {
+			res, err := tx.ExecContext(ctx, `UPDATE flows_waiters SET status='timed_out' WHERE id=? AND status='waiting'`, w.ID)
+			if err != nil {
+				return nil, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if n == 0 {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE flows_waiters SET status='cancelled' WHERE run_id=? AND node_id=? AND id<>? AND status='waiting'`,
+				w.RunID, w.NodeID, w.ID,
+			); err != nil {
+				return nil, err
+			}
+		}
+		repair := w.Status != "waiting"
+		woken, err := wakeWaitingRunInTx(ctx, tx, s.dialect, w.RunID, func(raw json.RawMessage) (json.RawMessage, error) {
+			return timeoutWaitResultForNode(raw, w.NodeID, repair)
+		}, now)
 		if err != nil {
 			return nil, err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		if n == 0 {
+		if w.Status != "waiting" && !woken {
 			continue
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE flows_waiters SET status='cancelled' WHERE run_id=? AND node_id=? AND id<>? AND status='waiting'`,
-			w.RunID, w.NodeID, w.ID,
-		); err != nil {
-			return nil, err
 		}
 		seenRunNode[key] = true
 		w.Status = "timed_out"
@@ -1422,6 +1518,22 @@ func (s *SQLStore) ResolveWaiterAndWakeRun(ctx context.Context, commit WaiterMat
 }
 
 func resolveWaiterInTx(ctx context.Context, tx *sql.Tx, dialect store.Dialect, commit WaiterMatchCommit, now time.Time) (bool, error) {
+	var active int
+	err := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM flows_waiters w WHERE id=? AND run_id=? AND node_id=? AND status='waiting' AND timeout_at_ms>?
+		 AND NOT EXISTS (SELECT 1 FROM flows_runs r WHERE r.id=w.run_id AND r.deadline_at_ms>0 AND r.deadline_at_ms<=?)`+store.ForUpdate(dialect),
+		commit.WaiterID, commit.RunID, commit.NodeID, timeToMS(now), timeToMS(now),
+	).Scan(&active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	woken, err := wakeWaitingRunInTx(ctx, tx, dialect, commit.RunID, commit.MutateContext, now)
+	if err != nil || !woken {
+		return false, err
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE flows_waiters SET status='matched' WHERE id=? AND status='waiting'`, commit.WaiterID)
 	if err != nil {
 		return false, err
@@ -1439,11 +1551,7 @@ func resolveWaiterInTx(ctx context.Context, tx *sql.Tx, dialect store.Dialect, c
 	); err != nil {
 		return false, err
 	}
-	woken, err := wakeWaitingRunInTx(ctx, tx, dialect, commit.RunID, commit.MutateContext, now)
-	if err != nil {
-		return false, err
-	}
-	return woken, nil
+	return true, nil
 }
 
 // WakeRunAfterTimeout transitions a waiting run to pending with a timeout wait result.
@@ -1482,6 +1590,9 @@ func wakeWaitingRunInTx(ctx context.Context, tx *sql.Tx, dialect store.Dialect, 
 	updatedCtx := json.RawMessage(ctxJSON)
 	if mutate != nil {
 		updatedCtx, err = mutate(updatedCtx)
+		if errors.Is(err, errSkipWake) {
+			return false, nil
+		}
 		if err != nil {
 			return false, err
 		}
@@ -1529,14 +1640,38 @@ func (s *SQLStore) CommitOutboxEvent(ctx context.Context, outboxID int64, ackedA
 	}
 	defer tx.Rollback()
 
+	var inserted []*eventAdmission
 	for _, run := range runs {
+		if run.admission != nil {
+			res, err := tx.ExecContext(ctx,
+				`INSERT INTO flows_event_dispositions(id, flow_id) VALUES(?, ?) ON CONFLICT(id) DO NOTHING`,
+				run.admission.id, run.FlowID,
+			)
+			if err != nil {
+				return 0, 0, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return 0, 0, err
+			}
+			if n == 0 || run.ID == "" {
+				continue
+			}
+		}
 		run = s.prepareRunForInsert(run)
-		res, err := tx.ExecContext(ctx, insertRunSQL(true), runInsertArgs(run)...)
+		res, err := insertRun(ctx, tx, run, true)
 		if err != nil {
 			return 0, 0, err
 		}
-		if n, err := res.RowsAffected(); err == nil && n > 0 && !run.Status.Terminal() {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, 0, err
+		}
+		if n > 0 && !run.Status.Terminal() {
 			runsCreated++
+			if run.admission != nil {
+				inserted = append(inserted, run.admission)
+			}
 		}
 	}
 
@@ -1562,23 +1697,85 @@ func (s *SQLStore) CommitOutboxEvent(ctx context.Context, outboxID int64, ackedA
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
+	for _, admission := range inserted {
+		admission.inserted = true
+	}
 	return runsCreated, waitersMatched, nil
+}
+
+// logicMutation describes one update to a window or dedupe key.
+type logicMutation struct {
+	key      string
+	at       time.Time
+	duration time.Duration
+	limit    int
+	reset    bool
+}
+
+// completeLogicStep commits the stateful mutation, its branch decision, and
+// the run checkpoint together. finish only builds the step and next run state.
+func (s *SQLStore) completeLogicStep(ctx context.Context, step *RunStep, run Run, owner string, mutation logicMutation, finish func(int, bool) (Run, error)) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var count int
+	var passed bool
+	switch step.NodeKind {
+	case NodeLogicWindow:
+		resetAt := 0
+		if mutation.reset {
+			resetAt = mutation.limit
+		}
+		count, _, err = s.recordWindowEvent(ctx, tx, run.FlowID, step.NodeID, mutation.key, mutation.at, mutation.duration, resetAt)
+		passed = count >= mutation.limit
+	case NodeLogicDedupe:
+		passed, count, err = s.checkDedupe(ctx, tx, run.FlowID, step.NodeID, mutation.key, mutation.at, mutation.duration, mutation.limit)
+	default:
+		return fmt.Errorf("flows: unsupported stateful step %q", step.NodeKind)
+	}
+	if err != nil {
+		return err
+	}
+	next, err := finish(count, passed)
+	if err != nil {
+		return err
+	}
+	if err := s.completeStepAndAdvanceRun(ctx, tx, step, next, nil, owner); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // --- Sliding window counters ---
 
 func (s *SQLStore) RecordWindowEvent(ctx context.Context, flowID, nodeID, groupKey string, at time.Time, window time.Duration, resetAt int) (count int, reached bool, err error) {
-	if at.IsZero() {
-		at = s.now().UTC()
-	}
-	atMS := timeToMS(at)
-	cutoffMS := timeToMS(at.UTC().Add(-window))
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, false, err
 	}
 	defer tx.Rollback()
+	count, reached, err = s.recordWindowEvent(ctx, tx, flowID, nodeID, groupKey, at, window, resetAt)
+	if err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return count, reached, nil
+}
+
+func (s *SQLStore) recordWindowEvent(ctx context.Context, tx *sql.Tx, flowID, nodeID, groupKey string, at time.Time, window time.Duration, resetAt int) (count int, reached bool, err error) {
+	if at.IsZero() {
+		at = s.now().UTC()
+	}
+	atMS := timeToMS(at)
+	cutoffMS := timeToMS(at.UTC().Add(-window))
+	if err := store.LockKey(ctx, s.dialect, tx, "flow-window:"+flowID+"\x00"+nodeID+"\x00"+groupKey); err != nil {
+		return 0, false, err
+	}
 
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM flows_counters WHERE flow_id=? AND node_id=? AND group_key=? AND at_ms < ?`,
@@ -1609,15 +1806,28 @@ func (s *SQLStore) RecordWindowEvent(ctx context.Context, flowID, nodeID, groupK
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return 0, false, err
-	}
 	return count, reached, nil
 }
 
 // --- Dedupe / throttle ---
 
 func (s *SQLStore) CheckDedupe(ctx context.Context, flowID, nodeID, dedupeKey string, at time.Time, cooldown time.Duration, maxPerWindow int) (allowed bool, hits int, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, 0, err
+	}
+	defer tx.Rollback()
+	allowed, hits, err = s.checkDedupe(ctx, tx, flowID, nodeID, dedupeKey, at, cooldown, maxPerWindow)
+	if err != nil {
+		return false, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, 0, err
+	}
+	return allowed, hits, nil
+}
+
+func (s *SQLStore) checkDedupe(ctx context.Context, tx *sql.Tx, flowID, nodeID, dedupeKey string, at time.Time, cooldown time.Duration, maxPerWindow int) (allowed bool, hits int, err error) {
 	if at.IsZero() {
 		at = s.now().UTC()
 	}
@@ -1626,12 +1836,9 @@ func (s *SQLStore) CheckDedupe(ctx context.Context, flowID, nodeID, dedupeKey st
 	}
 	atMS := timeToMS(at)
 	expiresMS := timeToMS(at.UTC().Add(cooldown))
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	if err := store.LockKey(ctx, s.dialect, tx, "flow-dedupe:"+flowID+"\x00"+nodeID+"\x00"+dedupeKey); err != nil {
 		return false, 0, err
 	}
-	defer tx.Rollback()
 
 	var curHits int
 	var curExpiresMS int64
@@ -1664,9 +1871,6 @@ func (s *SQLStore) CheckDedupe(ctx context.Context, flowID, nodeID, dedupeKey st
 	if err != nil {
 		return false, 0, err
 	}
-	if err := tx.Commit(); err != nil {
-		return false, 0, err
-	}
 	return allowed, hits, nil
 }
 
@@ -1682,27 +1886,69 @@ func (s *SQLStore) SyncFlowSchedules(ctx context.Context, f Flow, now time.Time)
 		return err
 	}
 	defer tx.Rollback()
-	if err := syncFlowSchedulesTx(ctx, tx, f, now, false); err != nil {
+	// A reload can race a save. Reconcile only the version that this
+	// transaction still sees, and serialize with saves on PostgreSQL.
+	query := `SELECT version, enabled FROM flows_definitions WHERE id=?`
+	if s.dialect == store.Postgres {
+		query += ` FOR UPDATE`
+	}
+	var version, enabled int
+	err = tx.QueryRowContext(ctx, query, f.ID).Scan(&version, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if version != f.Version || (enabled != 0) != f.Enabled {
+		return nil
+	}
+	if err := syncFlowSchedulesTx(ctx, tx, f, now, false, nil); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func syncFlowSchedulesTx(ctx context.Context, tx *sql.Tx, f Flow, now time.Time, rebase bool) error {
+func previousScheduleConfigs(enabled bool, graph Graph) map[string]ScheduleTriggerConfig {
+	if !enabled {
+		return nil
+	}
+	configs := make(map[string]ScheduleTriggerConfig)
+	for _, node := range graph.Nodes {
+		if node.Kind == NodeTriggerSchedule && !node.Disabled {
+			if cfg, err := DecodeConfig[ScheduleTriggerConfig](node); err == nil {
+				configs[node.ID] = cfg
+			}
+		}
+	}
+	return configs
+}
+
+func syncFlowSchedulesTx(ctx context.Context, tx *sql.Tx, f Flow, now time.Time, saving bool, previous map[string]ScheduleTriggerConfig) error {
 	if !f.Enabled {
 		_, err := tx.ExecContext(ctx, `DELETE FROM flows_schedules WHERE flow_id=?`, f.ID)
 		return err
 	}
-	desired := make(map[string]ScheduleTriggerConfig)
-	for _, n := range f.Graph.Nodes {
+	desired := make(map[string]time.Time)
+	invalid := make(map[string]ValidationResult)
+	changed := make(map[string]bool)
+	for i, n := range f.Graph.Nodes {
 		if n.Disabled || n.Kind != NodeTriggerSchedule {
 			continue
 		}
-		cfg, err := DecodeConfig[ScheduleTriggerConfig](n)
-		if err != nil {
-			continue
+		next, validation := scheduleNodeNext(n, i, now, false)
+		if !validation.Valid {
+			if saving {
+				return validation
+			}
+			invalid[n.ID] = validation
 		}
-		desired[n.ID] = cfg
+		desired[n.ID] = next
+		if saving {
+			cfg, _ := DecodeConfig[ScheduleTriggerConfig](n)
+			old, existed := previous[n.ID]
+			changed[n.ID] = !existed || old != cfg
+		}
 	}
 
 	// Read existing schedule rows for this flow first (close rows before writes for SQLite).
@@ -1735,13 +1981,20 @@ func syncFlowSchedulesTx(ctx context.Context, tx *sql.Tx, f Flow, now time.Time,
 	}
 
 	// Seed or rebase next_run_ms for each active schedule trigger node.
-	for nodeID, cfg := range desired {
-		nextTime, err := NextScheduleTime(cfg, now)
-		if err != nil {
+	for nodeID, nextTime := range desired {
+		cur, exists := existing[nodeID]
+		if nextTime.IsZero() {
+			if exists && !cur.NextRun.IsZero() {
+				// Zero keeps the last firing while excluding this row from
+				// due scans. A valid edit can seed the next firing again.
+				if _, err := tx.ExecContext(ctx, `UPDATE flows_schedules SET next_run_ms=0 WHERE flow_id=? AND node_id=?`, f.ID, nodeID); err != nil {
+					return err
+				}
+				slog.WarnContext(ctx, "flows: quarantined invalid schedule", "flowId", f.ID, "nodeId", nodeID, "err", invalid[nodeID])
+			}
 			continue
 		}
-		cur, exists := existing[nodeID]
-		if rebase || !exists || cur.NextRun.IsZero() || cur.LastRun.After(now) {
+		if changed[nodeID] || !exists || cur.NextRun.IsZero() || (!saving && cur.LastRun.After(now)) {
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO flows_schedules(flow_id, node_id, next_run_ms, last_run_ms)
 				 VALUES(?, ?, ?, ?)
@@ -1817,7 +2070,7 @@ func (s *SQLStore) AdvanceScheduleAndCreateRun(ctx context.Context, flowID, node
 	created := false
 	if run != nil {
 		r := s.prepareRunForInsert(*run)
-		rRes, err := tx.ExecContext(ctx, insertRunSQL(true), runInsertArgs(r)...)
+		rRes, err := insertRun(ctx, tx, r, true)
 		if err != nil {
 			return false, err
 		}

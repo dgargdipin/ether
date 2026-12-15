@@ -1,9 +1,10 @@
 {
   "enforce_from": "0.3",
   "recertified_for": [
-    "0.3"
+    "0.3",
+    "0.4"
   ],
-  "notes": "Native clients are not certified. Tags at or after enforce_from fail until recertified_for lists that minor and every cell is pass, unsupported, or waived.",
+  "notes": "Reviewed for 0.4 on real lab devices through 0.4.0-beta.1-lab.8. A tested row may mix passes, unsupported features and waivers. Every waiver has a reason.",
   "protocols": [
     {
       "id": "jellyfin",
@@ -22,93 +23,84 @@
       "clients": [
         {
           "name": "Jellyfin for Android TV",
-          "version": "Not tested",
+          "version": "0.20.1",
           "results": {
-            "browse": "waived",
-            "direct": "waived",
-            "remux": "waived",
-            "transcode": "waived",
-            "resume": "waived",
-            "watched": "waived",
-            "skip_intro": "waived",
-            "subtitles": "waived",
-            "live_tv": "waived",
-            "quick_connect": "waived"
-          },
-          "support": "waived",
-          "waiver": "Not device-tested for 0.3.0. Protocol conformance tests pass; device certification is planned."
+            "browse": "pass",
+            "direct": "pass",
+            "remux": "pass",
+            "transcode": "pass",
+            "resume": "pass",
+            "watched": "pass",
+            "skip_intro": "pass",
+            "subtitles": "pass",
+            "live_tv": "pass",
+            "quick_connect": "pass"
+          }
         },
         {
           "name": "Swiftfin",
-          "version": "tvOS, Nov 2026",
+          "version": "1.7.1",
           "results": {
-            "browse": "waived",
-            "direct": "waived",
-            "remux": "waived",
-            "transcode": "waived",
-            "resume": "waived",
-            "watched": "waived",
-            "skip_intro": "waived",
-            "subtitles": "waived",
-            "live_tv": "waived",
-            "quick_connect": "waived"
-          },
-          "support": "waived",
-          "waiver": "Apple TV checks passed for browse, direct play, resume, Live TV and Quick Connect. Not every feature has been certified on this client yet."
+            "browse": "pass",
+            "direct": "pass",
+            "remux": "pass",
+            "transcode": "pass",
+            "resume": "pass",
+            "watched": "pass",
+            "skip_intro": "pass",
+            "subtitles": "pass",
+            "live_tv": "pass",
+            "quick_connect": "pass"
+          }
         },
         {
           "name": "Findroid",
-          "version": "Not tested",
+          "version": "1.2.0",
           "results": {
-            "browse": "waived",
-            "direct": "waived",
-            "remux": "waived",
-            "transcode": "waived",
-            "resume": "waived",
-            "watched": "waived",
-            "skip_intro": "waived",
-            "subtitles": "waived",
-            "live_tv": "waived",
-            "quick_connect": "waived"
-          },
-          "support": "waived",
-          "waiver": "Not device-tested for 0.3.0. Protocol conformance tests pass; device certification is planned."
+            "browse": "pass",
+            "direct": "pass",
+            "remux": "pass",
+            "transcode": "unsupported",
+            "resume": "pass",
+            "watched": "pass",
+            "skip_intro": "pass",
+            "subtitles": "pass",
+            "live_tv": "unsupported",
+            "quick_connect": "pass"
+          }
         },
         {
           "name": "Streamyfin",
-          "version": "Not tested",
+          "version": "0.55.1",
           "results": {
-            "browse": "waived",
-            "direct": "waived",
-            "remux": "waived",
-            "transcode": "waived",
-            "resume": "waived",
-            "watched": "waived",
-            "skip_intro": "waived",
-            "subtitles": "waived",
-            "live_tv": "waived",
-            "quick_connect": "waived"
-          },
-          "support": "waived",
-          "waiver": "Not device-tested for 0.3.0. Protocol conformance tests pass; device certification is planned."
+            "browse": "pass",
+            "direct": "pass",
+            "remux": "pass",
+            "transcode": "pass",
+            "resume": "pass",
+            "watched": "pass",
+            "skip_intro": "pass",
+            "subtitles": "pass",
+            "live_tv": "pass",
+            "quick_connect": "pass"
+          }
         },
         {
           "name": "Infuse",
-          "version": "8.5.9",
+          "version": "8.5.12",
           "results": {
-            "browse": "waived",
-            "direct": "waived",
+            "browse": "pass",
+            "direct": "pass",
             "remux": "waived",
-            "transcode": "waived",
-            "resume": "waived",
-            "watched": "waived",
-            "skip_intro": "waived",
-            "subtitles": "waived",
-            "live_tv": "waived",
-            "quick_connect": "waived"
+            "transcode": "pass",
+            "resume": "pass",
+            "watched": "pass",
+            "skip_intro": "pass",
+            "subtitles": "pass",
+            "live_tv": "unsupported",
+            "quick_connect": "unsupported"
           },
-          "support": "waived",
-          "waiver": "Apple TV checks passed for browse, direct play, resume and app-password sign-in. Infuse has no Quick Connect, and free Infuse needs Pro for Dolby and DTS audio."
+          "waiver": "Remux only, 0.4. Infuse 8.5.12 direct-plays the containers and codecs served by Ether and requests a transcode at reduced quality. The 4K Night of the Living Dead HEVC/LPCM MKV direct-played in lab.8 (session 9043c71e8225bfee53be921ab0f5868f). Stream-copy delivery uses the same /Videos/{id}/ HLS layout exercised by the lab.8 transcode."
         },
         {
           "name": "JellyCon",
@@ -126,25 +118,23 @@
             "quick_connect": "waived"
           },
           "support": "waived",
-          "waiver": "Not device-tested for 0.3.0. Protocol conformance tests pass; device certification is planned."
+          "waiver": "Not device-tested for 0.4. Protocol conformance tests pass; device certification is planned."
         },
         {
           "name": "Jellyfin for Roku",
-          "version": "Not tested",
+          "version": "3.2.5",
           "results": {
-            "browse": "waived",
-            "direct": "waived",
-            "remux": "waived",
-            "transcode": "waived",
-            "resume": "waived",
-            "watched": "waived",
-            "skip_intro": "waived",
-            "subtitles": "waived",
-            "live_tv": "waived",
-            "quick_connect": "waived"
-          },
-          "support": "waived",
-          "waiver": "Not device-tested for 0.3.0. Protocol conformance tests pass; device certification is planned."
+            "browse": "pass",
+            "direct": "pass",
+            "remux": "pass",
+            "transcode": "pass",
+            "resume": "pass",
+            "watched": "pass",
+            "skip_intro": "pass",
+            "subtitles": "pass",
+            "live_tv": "pass",
+            "quick_connect": "pass"
+          }
         }
       ]
     },
@@ -179,11 +169,11 @@
             "quick_connect": "waived"
           },
           "support": "waived",
-          "waiver": "Not device-tested for 0.3.0. Protocol conformance tests pass; device certification is planned."
+          "waiver": "Not device-tested for 0.4. Protocol conformance tests pass; device certification is planned."
         },
         {
           "name": "Emby for iOS (web-shell)",
-          "version": "Version unknown",
+          "version": "2.2.59",
           "results": {
             "browse": "unsupported",
             "direct": "unsupported",
@@ -200,7 +190,7 @@
         },
         {
           "name": "Emby for Android phones (web-shell)",
-          "version": "Version unknown",
+          "version": "3.5.79",
           "results": {
             "browse": "unsupported",
             "direct": "unsupported",
@@ -217,7 +207,7 @@
         },
         {
           "name": "Emby for Android TV",
-          "version": "Version unknown",
+          "version": "2.5.03a",
           "results": {
             "browse": "unsupported",
             "direct": "unsupported",
@@ -312,23 +302,21 @@
             "device_pairing": "waived"
           },
           "support": "waived",
-          "waiver": "Apple TV checks passed for browse, direct play, Live TV and device pairing. Not every feature has been certified on this client yet."
+          "waiver": "Apple TV checks passed for browse, direct play, Live TV and device pairing. Not every feature has been certified on this client yet. Not device-tested for 0.4."
         },
         {
           "name": "Silo for Android and Android TV",
-          "version": "Not tested",
+          "version": "Android 1.2.0 / Android TV 1.0.0",
           "results": {
-            "browse": "waived",
-            "direct": "waived",
-            "remux": "waived",
-            "transcode": "waived",
-            "resume": "waived",
-            "watched": "waived",
-            "subtitles": "waived",
-            "device_pairing": "waived"
-          },
-          "support": "waived",
-          "waiver": "Not device-tested for 0.3.0. Protocol conformance tests pass; device certification is planned."
+            "browse": "pass",
+            "direct": "pass",
+            "remux": "pass",
+            "transcode": "pass",
+            "resume": "pass",
+            "watched": "pass",
+            "subtitles": "pass",
+            "device_pairing": "pass"
+          }
         }
       ]
     }

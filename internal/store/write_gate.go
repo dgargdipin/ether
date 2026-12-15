@@ -1,11 +1,18 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/url"
+	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +30,9 @@ import (
 // SQLite's busy_timeout.
 type writeGate struct {
 	slot chan struct{}
+	// bg is the admission slots for background chunk writers (see
+	// BackgroundWrite). Nil on a gate built without them: no limit.
+	bg chan struct{}
 	// pausedUntil, while a maintenance rewrite holds the gate (pause),
 	// is how long a writer waits for it instead of writeGateWait.
 	pausedUntil time.Time
@@ -31,11 +41,14 @@ type writeGate struct {
 	// While any hold is active, other writers queue until maintUntil
 	// instead of failing at writeGateWait. Unlike pausedUntil it is not
 	// cleared by a holder's release, only when the last hold ends.
-	maintRefs  int
-	maintUntil time.Time
-	mu         sync.Mutex
-	holder     string
-	started    time.Time
+	maintRefs   int
+	maintUntil  time.Time
+	mu          sync.Mutex
+	holder      string
+	started     time.Time
+	watchdog    *time.Timer
+	ioErrors    int64
+	lastIOError *sqliteIOError
 }
 
 // queueWaitLocked is how long a new writer waits for the gate: the plain
@@ -100,18 +113,47 @@ const writeGateWait = 10 * time.Second
 
 var errWriteGateTimeout = errors.New("database is locked (waited 10s for this process's other writer)")
 
-// IsWriteContention reports whether err means another writer held the
-// database (this process's write gate, SQLite's lock, or the caller's
-// deadline while waiting), so the same write may succeed when retried.
+// IsWriteContention recognises writer contention and deadlines for callers
+// whose operation is already scoped to a write.
 func IsWriteContention(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || IsDatabaseWriteContention(err)
+}
+
+var errWriterWait = errors.New("waiting for a database writer")
+
+// IsDatabaseWriteContention requires evidence from the database boundary.
+// A bare deadline may come from an unrelated operation, such as a provider read.
+func IsDatabaseWriteContention(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, errWriteGateTimeout) || errors.Is(err, context.DeadlineExceeded) {
+	if err == errWriterWait {
 		return true
 	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		// The gate attaches its original deadline as a second cause.
+		if slices.Contains(e.Unwrap(), errWriterWait) {
+			return true
+		}
+		for _, cause := range e.Unwrap() {
+			if !IsDatabaseWriteContention(cause) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return errors.Is(err, errWriterWait) || IsDatabaseWriteContention(e.Unwrap())
+	}
 	msg := err.Error()
-	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "SQLITE_BUSY")
+	return err == errWriteGateTimeout || strings.Contains(msg, "database is locked") || strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "SQLITE_LOCKED")
+}
+
+func writerWaitError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", errWriterWait, err)
+	}
+	return err
 }
 
 var (
@@ -123,21 +165,105 @@ var (
 // DSN names. In-memory databases are private to their connection and
 // ungated.
 func gateFor(dsn string) *writeGate {
-	if strings.Contains(dsn, ":memory:") || strings.Contains(dsn, "mode=memory") {
+	path, params, _ := strings.Cut(dsn, "?")
+	if uri, ok := strings.CutPrefix(path, "file:"); ok {
+		options, _ := url.ParseQuery(params)
+		if options.Get("mode") == "memory" {
+			return nil
+		}
+		// SQLite decodes the path in a file URI and accepts localhost.
+		if strings.HasPrefix(uri, "//localhost/") {
+			uri = strings.TrimPrefix(uri, "//localhost")
+		}
+		if decoded, err := url.PathUnescape(uri); err == nil {
+			uri = decoded
+		}
+		path = uri
+	}
+	if path == "" || path == ":memory:" {
 		return nil
 	}
-	path := strings.TrimPrefix(dsn, "file:")
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		path = path[:i]
+	if abs, err := filepath.Abs(filepath.FromSlash(path)); err == nil {
+		path = abs
 	}
 	gatesMu.Lock()
 	defer gatesMu.Unlock()
 	g := gates[path]
 	if g == nil {
-		g = &writeGate{slot: make(chan struct{}, 1)}
+		g = &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, backgroundWriters)}
 		gates[path] = g
 	}
 	return g
+}
+
+// backgroundWriters is how many background chunk writers may queue at the
+// write gate at once. The gate is first come, first served, so a foreground
+// write (playback progress, play queue) waits for every writer queued ahead
+// of it; with this limit at most this many background chunks, plus the one
+// running, are ever ahead of it.
+const backgroundWriters = 2
+
+// SQLiteWAL reports whether readers and a write transaction can run in parallel.
+func SQLiteWAL(ctx context.Context, db *sql.DB) (bool, error) {
+	if db == nil || DialectOf(db) != SQLite {
+		return false, nil
+	}
+	var mode string
+	err := db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode)
+	return strings.EqualFold(mode, "wal"), err
+}
+
+// BackgroundWrite admits a background batch writer (a chunked catalogue or
+// plugin-item transaction) to queue at db's write gate. Call it before
+// BeginTx and call the returned func once the transaction has ended.
+// Foreground writers do not call it. On PostgreSQL and in-memory databases
+// it admits at once.
+func BackgroundWrite(ctx context.Context, db *sql.DB) (release func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	g := gateOfDB(ctx, db)
+	if g == nil || g.bg == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return func() {}, nil
+	}
+	if err := g.admitBackground(ctx); err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func() { once.Do(g.endBackground) }, nil
+}
+
+func (g *writeGate) admitBackground(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case g.bg <- struct{}{}:
+		return nil
+	default:
+	}
+	if finish := trackQueryWait(ctx, backgroundAdmission); finish != nil {
+		defer finish()
+	}
+	select {
+	case g.bg <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return writerWaitError(ctx.Err())
+	}
+}
+
+func (g *writeGate) endBackground() { <-g.bg }
+
+type noSQLiteWriterWaitKey struct{}
+
+// WithoutSQLiteWriterWait makes this context fail immediately when this
+// process already holds the SQLite writer gate. PostgreSQL is unaffected.
+func WithoutSQLiteWriterWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noSQLiteWriterWaitKey{}, true)
 }
 
 func (g *writeGate) acquire(ctx context.Context) error {
@@ -147,6 +273,12 @@ func (g *writeGate) acquire(ctx context.Context) error {
 		g.held()
 		return nil
 	default:
+	}
+	if ctx.Value(noSQLiteWriterWaitKey{}) != nil {
+		return errWriterWait
+	}
+	if finish := trackQueryWait(ctx, writerGate); finish != nil {
+		defer finish()
 	}
 	g.mu.Lock()
 	prior, priorStart := g.holder, g.started
@@ -159,15 +291,23 @@ func (g *writeGate) acquire(ctx context.Context) error {
 		case g.slot <- struct{}{}:
 			g.held()
 			wait := time.Since(start)
+			args := []any{"wait", wait}
+			if prior != "" && !priorStart.IsZero() {
+				args = append(args, "holder_at_start", prior, "holder_age_at_start", max(0, start.Sub(priorStart)))
+			}
 			if wait >= time.Second {
-				storeLog().Warn("sqlite writer waited", "wait", wait, "holder_at_start", prior, "holder_age_at_start", start.Sub(priorStart))
-			} else if wait >= 20*time.Millisecond && debuggate.Enabled(ctx, slog.Default()) {
-				storeLog().Debug("sqlite writer waited", "wait", wait, "holder_at_start", prior, "holder_age_at_start", start.Sub(priorStart))
+				storeLog().Warn("sqlite writer waited", args...)
+			} else if wait >= 20*time.Millisecond {
+				if debuggate.Enabled(ctx, slog.Default()) {
+					storeLog().DebugContext(ctx, "sqlite writer waited", args...)
+				} else {
+					storeLog().DebugContext(ctx, "sqlite writer waited", "wait", wait)
+				}
 			}
 			return nil
 		case <-ctx.Done():
 			g.logHolder(time.Since(start))
-			return ctx.Err()
+			return writerWaitError(ctx.Err())
 		case <-t.C:
 			g.mu.Lock()
 			rem := g.queueRemainingLocked()
@@ -219,9 +359,54 @@ func (g *writeGate) held() {
 			break
 		}
 	}
+	// runtime.Stack identifies the acquiring goroutine. Keep its call
+	// frames as a fallback if database/sql hands rollback to another goroutine.
+	var header [128]byte
+	nHeader := runtime.Stack(header[:], false)
+	id, _, _ := bytes.Cut(header[:nHeader], []byte(" ["))
+	started := time.Now()
 	g.mu.Lock()
-	g.holder, g.started = label, time.Now()
+	g.holder, g.started = label, started
+	g.watchdog = time.AfterFunc(writerStallThreshold, func() {
+		g.logStall(label, started, string(id), pcs[:n])
+	})
 	g.mu.Unlock()
+}
+
+const writerStallThreshold = 30 * time.Second
+
+func (g *writeGate) logStall(holder string, started time.Time, goroutine string, callers []uintptr) {
+	g.mu.Lock()
+	active := !started.IsZero() && g.started == started
+	g.mu.Unlock()
+	if !active {
+		return
+	}
+	duration := time.Since(started)
+	var stack string
+	for size := 64 << 10; size <= 4<<20; size *= 2 {
+		buf := make([]byte, size)
+		n := runtime.Stack(buf, true)
+		for _, trace := range bytes.Split(buf[:n], []byte("\n\n")) {
+			if bytes.HasPrefix(trace, []byte(goroutine+" [")) {
+				stack = string(trace)
+				break
+			}
+		}
+		if stack != "" || n < size {
+			break
+		}
+	}
+	var acquired strings.Builder
+	frames := runtime.CallersFrames(callers)
+	for {
+		frame, more := frames.Next()
+		acquired.WriteString(frame.Function + "\n\t" + frame.File + ":" + strconv.Itoa(frame.Line) + "\n")
+		if !more {
+			break
+		}
+	}
+	storeLog().Warn("sqlite writer stalled", "holder", holder, "duration", duration, "stack", stack, "acquired_at", acquired.String())
 }
 
 func (g *writeGate) logHolder(wait time.Duration) {
@@ -254,20 +439,23 @@ func (g *writeGate) extendHeld(until time.Time) {
 func (g *writeGate) release() {
 	g.mu.Lock()
 	label, started := g.holder, g.started
+	if g.watchdog != nil {
+		g.watchdog.Stop()
+		g.watchdog = nil
+	}
 	g.holder, g.started = "", time.Time{}
 	g.pausedUntil = time.Time{}
 	g.mu.Unlock()
 	<-g.slot
-	elapsed := time.Since(started)
-	if !started.IsZero() {
-		writeGateHolds.add(elapsed)
+	if started.IsZero() {
+		return
 	}
-	if !started.IsZero() {
-		if elapsed >= time.Second {
-			storeLog().Warn("sqlite writer held", "holder", label, "duration", elapsed)
-		} else if elapsed >= 50*time.Millisecond && debuggate.Enabled(context.Background(), slog.Default()) {
-			storeLog().Debug("sqlite writer held", "holder", label, "duration", elapsed)
-		}
+	elapsed := time.Since(started)
+	writeGateHolds.add(elapsed)
+	if elapsed >= time.Second {
+		storeLog().Warn("sqlite writer held", "holder", label, "duration", elapsed)
+	} else if elapsed >= 50*time.Millisecond && debuggate.Enabled(context.Background(), slog.Default()) {
+		storeLog().Debug("sqlite writer held", "holder", label, "duration", elapsed)
 	}
 }
 
@@ -320,31 +508,9 @@ func ReadWriteGateHolds() WriteGateHolds {
 	return writeGateHolds.s
 }
 
-// writes reports whether a statement modifies the database (and so takes
-// SQLite's write lock outside a transaction). PASSIVE checkpoints run beside
-// writers. Our canonical TRUNCATE statement takes SQLite's writer lock, so it
-// must use the same admission as writers; otherwise a writer can hold the Go
-// gate while its underlying BEGIN fails behind an untracked checkpoint.
+// writes reports whether SQL takes SQLite's writer gate.
 func writes(query string) bool {
-	q := strings.TrimLeft(query, " \t\r\n(")
-	if len(q) < 6 {
-		return false
-	}
-	if strings.HasPrefix(strings.ToUpper(q[:5]), "DROP ") {
-		return true
-	}
-	switch strings.ToUpper(q[:6]) {
-	case "INSERT", "UPDATE", "DELETE", "REPLAC", "CREATE", "ANALYZ", "ALTER ":
-		return true
-	case "PRAGMA":
-		return strings.EqualFold(strings.TrimSuffix(strings.Join(strings.Fields(q), " "), ";"), "PRAGMA wal_checkpoint(TRUNCATE)")
-	}
-	// WITH ... INSERT/UPDATE/DELETE and the like.
-	if strings.EqualFold(q[:4], "WITH") {
-		u := strings.ToUpper(q)
-		return strings.Contains(u, "INSERT ") || strings.Contains(u, "UPDATE ") || strings.Contains(u, "DELETE ")
-	}
-	return false
+	return classifySQL(query, false)&sqliteWriter != 0
 }
 
 // gatedTx releases the gate when its transaction ends.
@@ -355,12 +521,12 @@ type gatedTx struct {
 
 func (t gatedTx) Commit() error {
 	defer t.conn.endTx()
-	return t.Tx.Commit()
+	return t.conn.gate.observeIO(t.Tx.Commit())
 }
 
 func (t gatedTx) Rollback() error {
 	defer t.conn.endTx()
-	return t.Tx.Rollback()
+	return t.conn.gate.observeIO(t.Tx.Rollback())
 }
 
 // gatedRows releases the gate when a writing query's rows are closed

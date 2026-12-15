@@ -105,7 +105,7 @@ func TestProviderArraysBesideScalarsDecode(t *testing.T) {
 	s.Schedule(core.MovieKey(550))
 	s.Wait()
 	got, ok := s.Cached(context.Background(), core.MovieKey(550))
-	if !ok || got.Summary != "Plex summary" || got.Studio != "Plex Studio" || got.Rating != 7.2 || got.Slug != "fight-club" {
+	if !ok || got.Summary != "Plex summary" || got.Studio != "Plex Studio" || got.Rating != 7.2 || got.Slug != "fight-club" || len(got.Ratings) != 1 || got.Ratings[0] != (Rating{Image: "imdb://image.rating", Type: "audience", Value: 8.8}) {
 		t.Fatalf("cached %+v ok=%v", got, ok)
 	}
 }
@@ -164,7 +164,12 @@ func TestBreakerOn429(t *testing.T) {
 func TestBreakerSuccessKeepsRetryAfter(t *testing.T) {
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	b := breaker{cooldown: time.Minute, threshold: 5, now: func() time.Time { return now }}
-	b.Failure(2 * time.Minute)
+	b.Failure(0, true)
+	if !b.Open() {
+		t.Fatal("headerless 429 did not open breaker")
+	}
+	b.Failure(2*time.Minute, true)
+	b.Failure(0, true)
 	if !b.Open() {
 		t.Fatal("expected open after 429")
 	}
@@ -172,7 +177,11 @@ func TestBreakerSuccessKeepsRetryAfter(t *testing.T) {
 	if !b.Open() {
 		t.Fatal("success cleared Retry-After")
 	}
-	now = now.Add(2 * time.Minute)
+	now = now.Add(time.Minute)
+	if !b.Open() {
+		t.Fatal("shorter 429 reduced cooldown")
+	}
+	now = now.Add(time.Minute)
 	if b.Open() {
 		t.Fatal("still open after Retry-After")
 	}
@@ -232,6 +241,13 @@ func TestApplyDisplayKeepsTMDBPeopleAndGenres(t *testing.T) {
 }
 
 func TestSaferRating(t *testing.T) {
+	for _, rating := range []string{"XXX", "unrecognized", "NC-17"} {
+		for _, got := range []string{SaferRating("PG", rating), SaferRating(rating, "PG")} {
+			if got != rating || !contentrating.EnforceExceeds(got, "PG") {
+				t.Fatalf("SaferRating downgraded %q to %q", rating, got)
+			}
+		}
+	}
 	if got := SaferRating("PG", "R"); got != "R" {
 		t.Fatal(got)
 	}

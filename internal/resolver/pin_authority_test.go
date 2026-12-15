@@ -56,7 +56,9 @@ func TestPinHealthTimeoutKeepsOwnerSource(t *testing.T) {
 					t.Fatalf("pin outcome: %+v", p)
 				}
 			} else {
-				if res != nil || err == nil || !strings.Contains(err.Error(), "pinned release "+pinned.ID+" cannot be played") {
+				var pinErr *core.PinnedReleaseError
+				if res != nil || (tc.cancel && !errors.Is(err, context.Canceled)) ||
+					(!tc.cancel && (!errors.As(err, &pinErr) || pinErr.Release != pinned.Name)) {
 					t.Fatalf("failed pin lost its clear failure: %+v %v", res, err)
 				}
 				if tc.health != nil && !tc.cancel && !strings.Contains(err.Error(), tc.health.Error()) {
@@ -102,8 +104,8 @@ func TestPinAuthoritativeSource(t *testing.T) {
 	}
 	req.Exclude = []string{pinned.ID}
 	got, err := svc.Resolve(ctx, req)
-	if got != nil || err == nil || !strings.Contains(err.Error(), "excluded (already tried)") {
-		t.Fatalf("pin failed over: %+v %v", got, err)
+	if err != nil || got == nil || got.Release.ID != pinned.ID {
+		t.Fatalf("pin lost to the exclusion list: %+v %v", got, err)
 	}
 	if idx.searches.Load() != searches {
 		t.Fatal("pin searched for replacement releases")

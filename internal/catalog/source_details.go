@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -43,6 +45,15 @@ func (c *Catalog) titleDetailsSource(ctx context.Context, t *core.Title) (core.M
 		return core.MetadataTVDB, nil
 	}
 	return "", nil
+}
+
+// TitleSourceRef resolves title's reference in source's namespace, consulting
+// stored identities before falling back to FindByExternal.
+func (c *Catalog) TitleSourceRef(ctx context.Context, title *core.Title, source core.MetadataSource) (core.ProviderRef, error) {
+	if title == nil || source == nil {
+		return core.ProviderRef{}, core.ErrNotFound
+	}
+	return c.titleSourceRef(ctx, title, source)
 }
 
 func (c *Catalog) titleSourceRef(ctx context.Context, title *core.Title, source core.MetadataSource) (core.ProviderRef, error) {
@@ -101,11 +112,34 @@ func (c *Catalog) sourceTitleDetails(ctx context.Context, t *core.Title, source 
 	}
 	ref, err := c.titleSourceRef(ctx, t, src)
 	if err != nil {
-		if !force && (errors.Is(err, core.ErrUnsupported) || errors.Is(err, core.ErrNotFound)) {
+		if !force && ctx.Err() == nil {
 			return t, nil
 		}
 		return nil, err
 	}
+	if !force && noReadWait(ctx) {
+		seed := cloneTitle(*t)
+		key := fmt.Sprintf("source-detail:%s:%s", source, t.Key)
+		var wait time.Duration
+		if stored != source && core.ColdDetail(ctx, t.Key) {
+			// A first open can still get the provider payload from the
+			// shared fill. Stored details never wait for a refresh.
+			wait = hydrateWait
+			ctx = WithReadWaitBudget(ctx, wait)
+		}
+		loaded, err := c.hydrateValue(ctx, key, wait, func(bg context.Context) (any, error) {
+			return c.fetchSourceTitleDetails(bg, &seed, src, ref, false)
+		})
+		if err != nil {
+			return t, nil
+		}
+		resolved := cloneTitle(*loaded.(*core.Title))
+		return &resolved, nil
+	}
+	return c.fetchSourceTitleDetails(ctx, t, src, ref, force)
+}
+
+func (c *Catalog) fetchSourceTitleDetails(ctx context.Context, t *core.Title, src core.MetadataSource, ref core.ProviderRef, force bool) (*core.Title, error) {
 	fresh, err := src.Lookup(ctx, ref)
 	if err != nil {
 		if !force {
@@ -114,13 +148,23 @@ func (c *Catalog) sourceTitleDetails(ctx context.Context, t *core.Title, source 
 		return nil, err
 	}
 	if fresh == nil || fresh.Adult || fresh.Type != t.Type {
+		if !force {
+			return t, nil
+		}
 		return nil, core.ErrNotFound
+	}
+	fresh.IDs, err = sourceReferenceIDs(ref, fresh.IDs)
+	if err != nil || !matchIdentity(t.IDs, fresh.IDs).compatible() {
+		if !force {
+			return t, nil
+		}
+		return nil, core.ErrMetadataIdentity
 	}
 	fresh.Key, fresh.IDs = t.Key, mergeSourceIDs(fresh.IDs, t.IDs)
 	if err := c.reconcileTitleIdentity(ctx, fresh); err != nil {
 		return nil, err
 	}
-	if err := c.storeSourceDetails(ctx, fresh, source, true); err != nil {
+	if err := c.storeSourceDetails(ctx, fresh, src.ID(), true); err != nil {
 		return nil, err
 	}
 	return c.storedTitle(ctx, fresh.Key)
@@ -148,27 +192,22 @@ func (c *Catalog) refreshSourceTree(ctx context.Context, t *core.Title, source c
 	if err != nil {
 		return nil, err
 	}
-	if err := c.storeOrderManifest(ctx, fresh, order.Order, rows); err != nil {
-		return nil, err
-	}
-	seasons, _, err := c.orderManifest(ctx, fresh.Key, order.Order)
-	if err != nil {
-		return nil, err
-	}
 	if order.Order.Source == core.MetadataTMDB && strings.HasPrefix(order.Order.Kind, "group:") {
 		// Seasons refreshed the shared group payload. Reuse it for all its
 		// coordinates instead of re-downloading the same group for each.
 		refreshCtx = ctx
 	}
 
-	for _, season := range seasons {
+	episodes := make(map[int][]core.EpisodeDetail, len(rows))
+	for _, season := range rows {
 		items, err := provider.Episodes(refreshCtx, ref, order.Order, season.Season)
 		if err != nil {
 			return nil, err
 		}
-		if err := c.storeOrderSeason(ctx, fresh, order.Order, season, items); err != nil {
-			return nil, err
-		}
+		episodes[season.Season] = items
+	}
+	if err := c.storeOrderTree(ctx, fresh, order.Order, rows, episodes); err != nil {
+		return nil, err
 	}
 	return fresh, nil
 }

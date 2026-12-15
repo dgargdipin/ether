@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"net/http"
 	"time"
 
@@ -114,8 +115,7 @@ func commitLeasedHistory(ctx context.Context, st *state.State, user int64, seale
 			return 0, errors.New("simkl: import viewer mismatch")
 		}
 	}
-	imported := 0
-	err := st.ImportTransaction(ctx, func(tx *sql.Tx) (state.ImportBatch, error) {
+	return st.ImportTransactionWithCount(ctx, func(tx *sql.Tx) (state.ImportBatch, error) {
 		res, err := tx.ExecContext(ctx, `UPDATE simkl_tokens SET snapshot=? WHERE user_id=? AND access_token=? AND snapshot=? AND lease_id=? AND lease_until>?`, next, user, sealed, previous, lease, time.Now().UnixMilli())
 		if err != nil {
 			return state.ImportBatch{}, err
@@ -133,19 +133,22 @@ func commitLeasedHistory(ctx context.Context, st *state.State, user int64, seale
 		// export, since that would also skip concurrent remote watches.
 		fresh := make([]state.ImportRecord, 0, len(records))
 		for _, record := range records {
-			second := record.ViewedAt.Truncate(time.Second)
+			epoch := record.ViewedAt.UnixNano()
+			offset := int64(record.ViewedAt.Nanosecond())
+			remaining := int64(time.Second) - 1 - offset
+			// At the limits of Unix nanoseconds, only part of the second fits.
+			first := max(epoch, math.MinInt64+offset) - offset
+			last := min(epoch, math.MaxInt64-remaining) + remaining
 			var echo int
-			err := tx.QueryRowContext(ctx, `SELECT 1 FROM state_history WHERE user_id=? AND rating_key=? AND viewed_at>=? AND viewed_at<? AND completed=1 AND imported=0 LIMIT 1`, user, record.Key, second.UnixNano(), second.Add(time.Second).UnixNano()).Scan(&echo)
+			err := tx.QueryRowContext(ctx, `SELECT 1 FROM state_history WHERE user_id=? AND rating_key=? AND viewed_at BETWEEN ? AND ? AND completed=1 AND imported=0 LIMIT 1`, user, record.Key, first, last).Scan(&echo)
 			if errors.Is(err, sql.ErrNoRows) {
 				fresh = append(fresh, record)
 			} else if err != nil {
 				return state.ImportBatch{}, err
 			}
 		}
-		imported = len(fresh)
 		return state.ImportBatch{Records: fresh}, nil
 	})
-	return imported, err
 }
 
 func (s Service) syncFailure(ctx context.Context, user int64, lease string, err error) error {

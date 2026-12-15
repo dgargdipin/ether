@@ -29,6 +29,7 @@ func (s *Session) releasePausedResources(now time.Time, after time.Duration) {
 	s.movedBy = s.reqSeq + 1
 	s.runSeq++
 	s.stopRunForLocked("long player pause")
+	s.releaseContinuationLocked()
 	s.broadcastLocked()
 	s.log.Info("releasing encoder after long player pause")
 }

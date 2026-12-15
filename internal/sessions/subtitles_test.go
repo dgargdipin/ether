@@ -33,10 +33,11 @@ func TestScopedSubtitleExtractionAndSidecars(t *testing.T) {
 		},
 		ExtractSubtitle: func(ctx context.Context, input string, index int, codec string, w io.Writer) error {
 			if index == 7 {
-				if _, ok := ctx.Deadline(); !ok {
-					t.Fatal("player-blocking subtitle extraction has no deadline")
+				if _, ok := ctx.Deadline(); ok {
+					return context.DeadlineExceeded
 				}
-				return context.DeadlineExceeded
+				_, err := io.WriteString(w, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nConverted ASS\n")
+				return err
 			}
 			if !strings.HasPrefix(input, "http://loopback/") || index != 3 || codec != "srt" {
 				t.Fatal("wrong extraction input")
@@ -60,7 +61,7 @@ func TestScopedSubtitleExtractionAndSidecars(t *testing.T) {
 	}
 	p.mu.Lock()
 	for _, ps := range p.sessions {
-		ps.Info.Streams = []core.StreamInfo{{Index: 3, Type: "subtitle", Codec: "srt"}, {Index: 4, Type: "subtitle", Codec: "srt", External: true, ExternalURL: "ether-subtitle:cached"}, {Index: 5, Type: "subtitle", Codec: "pgs"}, {Index: 6, Type: "subtitle", Codec: "srt", External: true, ExternalURL: "https://secret.invalid/?token=credential"}, {Index: 7, Type: "subtitle", Codec: "srt"}}
+		ps.Info.Streams = []core.StreamInfo{{Index: 3, Type: "subtitle", Codec: "srt"}, {Index: 4, Type: "subtitle", Codec: "srt", External: true, ExternalURL: "ether-subtitle:cached"}, {Index: 5, Type: "subtitle", Codec: "pgs"}, {Index: 6, Type: "subtitle", Codec: "srt", External: true, ExternalURL: "https://secret.invalid/?token=credential"}, {Index: 7, Type: "subtitle", Codec: "ass"}}
 	}
 	p.mu.Unlock()
 	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "jellyfin"}
@@ -72,6 +73,9 @@ func TestScopedSubtitleExtractionAndSidecars(t *testing.T) {
 		w := httptest.NewRecorder()
 		b.ServeMedia(w, httptest.NewRequest(http.MethodGet, path, nil))
 		return w
+	}
+	if !strings.HasSuffix(path, ".vtt?ether_full=1") {
+		t.Fatalf("embedded subtitle did not use complete delivery: %s", path)
 	}
 	if got := get(path); got.Code != 200 || !strings.Contains(got.Body.String(), "WEBVTT") {
 		t.Fatalf("embedded %d %q", got.Code, got.Body.String())
@@ -94,7 +98,11 @@ func TestScopedSubtitleExtractionAndSidecars(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := get(unavailable); got.Code != http.StatusNotFound || got.Header().Get("Cache-Control") != "no-store" {
+	if got := get(unavailable); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "Converted ASS") {
+		t.Fatalf("complete embedded subtitle = %d %q", got.Code, got.Body.String())
+	}
+	// The unmarked legacy URL still uses the short inline cap.
+	if got := get(strings.SplitN(unavailable, "?", 2)[0]); got.Code != http.StatusNotFound || got.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("unavailable subtitle = %d %q", got.Code, got.Header().Get("Cache-Control"))
 	}
 	for _, index := range []int{5, 6, 99} {

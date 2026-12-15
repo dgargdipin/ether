@@ -3,6 +3,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -15,11 +16,9 @@ import (
 // This optional capability leaves ordinary file probing unchanged.
 func (m *Manager) ProbeLive(ctx context.Context, inputURL string) (*core.MediaInfo, error) {
 	// Live URLs (Xtream, tokenized M3U) carry account credentials.
-	info, err := probeMode(ctx, redactingRunner{Runner: m.runner, input: inputURL}, m.ffprobe, inputURL, true)
-	if err != nil && ctx.Err() == nil {
-		err = fmt.Errorf("live probe: %s", strings.ReplaceAll(err.Error(), inputURL, "[source]"))
-	}
-	return info, err
+	r := redactingRunner{Runner: m.runner, input: inputURL}
+	info, err := probeMode(ctx, r, m.hardware().ffprobe, inputURL, true)
+	return info, r.liveProbeError(err)
 }
 
 // redactingRunner removes the input URL and secret header values from a
@@ -53,4 +52,17 @@ func (r redactingRunner) redact(s string) string {
 		}
 	}
 	return s
+}
+
+func (r redactingRunner) liveProbeError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	default:
+		return fmt.Errorf("live probe: %s", r.redact(err.Error()))
+	}
 }

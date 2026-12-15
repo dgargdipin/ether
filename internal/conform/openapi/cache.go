@@ -62,12 +62,6 @@ func CachedSpecManifest(b []byte, protocol, cacheDir string) ([]byte, error) {
 	}
 	if cacheDir == "" {
 		cacheDir = os.Getenv("XDG_CACHE_HOME")
-		if protocol == "jellyfin" && version != "" {
-			if strings.ContainsAny(version, "/\\") {
-				return nil, fmt.Errorf("invalid spec version")
-			}
-			name = "jellyfin-openapi-" + version + ".json"
-		}
 		if cacheDir == "" {
 			home, err := os.UserHomeDir()
 			if err != nil {

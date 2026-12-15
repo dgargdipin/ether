@@ -20,21 +20,23 @@ import (
 // resources list's accessToken) as X-Plex-Token when they talk to the
 // server, so the server can recognise friends without asking plex.tv.
 type Friend struct {
-	PlexID     int64    `json:"plexId"`
-	UUID       string   `json:"uuid,omitempty"`
-	Username   string   `json:"username"`
-	Title      string   `json:"title"`
-	Email      string   `json:"email,omitempty"`
-	Thumb      string   `json:"thumb,omitempty"`
-	Token      string   `json:"-"`
-	Owned      bool     `json:"owned"` // the owner's own access token
-	Home       bool     `json:"home"`
-	Restricted bool     `json:"restricted"` // managed user
-	Pending    bool     `json:"pending"`    // invite not accepted yet
-	AllLibs    bool     `json:"allLibraries"`
-	Sections   []string `json:"sections,omitempty"` // shared section keys
-	Track      TrackDefaults
-	Share      ShareDefaults
+	PlexID            int64    `json:"plexId"`
+	UUID              string   `json:"uuid,omitempty"`
+	Username          string   `json:"username"`
+	Title             string   `json:"title"`
+	Email             string   `json:"email,omitempty"`
+	Thumb             string   `json:"thumb,omitempty"`
+	Token             string   `json:"-"`
+	Owned             bool     `json:"owned"` // the owner's own access token
+	Home              bool     `json:"home"`
+	HomePINProtected  *bool    `json:"-"`
+	Restricted        bool     `json:"restricted"` // managed user
+	Pending           bool     `json:"pending"`    // invite not accepted yet
+	AllLibs           bool     `json:"allLibraries"`
+	Sections          []string `json:"sections,omitempty"` // shared section keys
+	Track             TrackDefaults
+	Share             ShareDefaults
+	libraryScopeKnown bool
 }
 
 // DisplayName prefers title over username.
@@ -71,17 +73,18 @@ func (c *Client) AccessTokens(ctx context.Context, serverToken string) ([]Friend
 			continue
 		}
 		f := Friend{
-			Token:      n.attr("token", "accessToken", "authToken"),
-			PlexID:     n.intAttr("id", "userID", "user_id", "userId", "invitedId"),
-			UUID:       n.attr("uuid"),
-			Username:   n.attr("username"),
-			Title:      n.attr("title"),
-			Email:      n.attr("email"),
-			Thumb:      n.attr("thumb"),
-			Owned:      n.boolAttr("owned"),
-			Home:       n.boolAttr("home"),
-			Restricted: n.boolAttr("restricted"),
-			AllLibs:    n.boolAttr("allLibraries", "all_libraries"),
+			Token:             n.attr("token", "accessToken", "authToken"),
+			PlexID:            n.intAttr("id", "userID", "user_id", "userId", "invitedId"),
+			UUID:              n.attr("uuid"),
+			Username:          n.attr("username"),
+			Title:             n.attr("title"),
+			Email:             n.attr("email"),
+			Thumb:             n.attr("thumb"),
+			Owned:             n.boolAttr("owned"),
+			Home:              n.boolAttr("home"),
+			Restricted:        n.boolAttr("restricted"),
+			AllLibs:           n.boolAttr("allLibraries", "all_libraries"),
+			libraryScopeKnown: n.attr("allLibraries", "all_libraries") != "",
 		}
 		// Observed v2 responses carry a friend's identity on an <invited>
 		// child (<token type="server"><invited id=… username=…/>), not on
@@ -160,7 +163,7 @@ func (c *Client) SharedServers(ctx context.Context, ownerToken string) ([]Friend
 			Token:    n.attr("accessToken", "token"),
 			PlexID:   n.intAttr("userID", "user_id"),
 			Username: n.attr("username"),
-			Title:    n.attr("username"),
+			Title:    n.attr("title"),
 			Email:    n.attr("email"),
 			Owned:    n.boolAttr("owned"),
 			AllLibs:  n.boolAttr("allLibraries"),
@@ -185,39 +188,6 @@ func (c *Client) SharedServers(ctx context.Context, ownerToken string) ([]Friend
 			continue
 		}
 		out = append(out, f)
-	}
-	return out, nil
-}
-
-type rawShare struct {
-	id       int64
-	username string
-	email    string
-	userID   int64
-}
-
-func (c *Client) listRawShares(ctx context.Context, ownerToken string) ([]rawShare, error) {
-	resp, err := c.do(ctx, request{
-		method: http.MethodGet,
-		path:   "/api/servers/" + url.PathEscape(c.id.ClientIdentifier) + "/shared_servers",
-		token:  ownerToken,
-		accept: "application/xml",
-	})
-	if err != nil {
-		return nil, err
-	}
-	root, err := parseXMLNode(resp.body)
-	if err != nil {
-		return nil, fmt.Errorf("plextv: decode shared servers: %w", err)
-	}
-	var out []rawShare
-	for _, n := range root.findAll("SharedServer") {
-		out = append(out, rawShare{
-			id:       n.intAttr("id"),
-			username: n.attr("username"),
-			email:    n.attr("email"),
-			userID:   n.intAttr("userID", "user_id"),
-		})
 	}
 	return out, nil
 }
@@ -1054,14 +1024,16 @@ func (c *Client) ShareServer(ctx context.Context, ownerToken, usernameOrEmail st
 	if findErr != nil {
 		return findErr
 	}
-	if existing != nil && existing.ID > 0 {
+	if existing != nil {
+		if existing.ID <= 0 {
+			return fmt.Errorf("Plex could not identify the existing share: %w", postV2Err)
+		}
 		targetAll := existing.AllLibraries
 		targetSections := existing.LibrarySectionIDs
 		if len(sectionIDs) > 0 {
 			targetAll = false
 			targetSections = sectionIDs
-		} else if !targetAll && len(targetSections) == 0 {
-			targetAll = true
+
 		}
 		if targetSections == nil {
 			targetSections = []int64{}
@@ -1073,36 +1045,19 @@ func (c *Client) ShareServer(ctx context.Context, ownerToken, usernameOrEmail st
 		}
 		if len(existing.Settings) > 0 {
 			updatePayload["settings"] = existing.Settings
-		} else {
-			updatePayload["settings"] = map[string]any{
-				"allowSync":         true,
-				"allowCameraUpload": false,
-				"allowChannels":     false,
-				"filterMovies":      "",
-				"filterTelevision":  "",
-				"filterMusic":       "",
-			}
 		}
 		updateBody, err := json.Marshal(updatePayload)
-		if err == nil {
-			_, postUpdateErr := c.do(ctx, request{
-				method:      http.MethodPost,
-				path:        "/api/v2/shared_servers/" + strconv.FormatInt(existing.ID, 10),
-				token:       ownerToken,
-				body:        updateBody,
-				contentType: "application/json",
-				accept:      "application/json",
-			})
-			if postUpdateErr == nil {
-				return nil
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if errors.Is(postUpdateErr, ErrRateLimited) {
-				return postUpdateErr
-			}
+		if err != nil {
+			return err
 		}
+		_, err = c.do(ctx, request{
+			method: http.MethodPost, path: "/api/v2/shared_servers/" + strconv.FormatInt(existing.ID, 10),
+			token: ownerToken, body: updateBody, contentType: "application/json", accept: "application/json",
+		})
+		if err != nil {
+			return fmt.Errorf("Plex could not update the existing share while keeping its restrictions: %w", err)
+		}
+		return nil
 	} else if userID > 0 {
 		var ae *APIError
 		isAPI := errors.As(postV2Err, &ae)
@@ -1141,9 +1096,13 @@ func (c *Client) ShareServer(ctx context.Context, ownerToken, usernameOrEmail st
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if errors.Is(secErr, ErrRateLimited) {
+		if secErr != nil {
 			return secErr
 		}
+	}
+
+	if len(v1SectionIDs) == 0 {
+		return errors.New("Plex returned no libraries to share.")
 	}
 
 	v1Target := usernameOrEmail
@@ -1179,64 +1138,8 @@ func (c *Client) ShareServer(ctx context.Context, ownerToken, usernameOrEmail st
 		contentType: "application/json",
 		accept:      "application/json, application/xml",
 	})
-	if postV1Err == nil {
-		return nil
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if errors.Is(postV1Err, ErrRateLimited) {
-		return postV1Err
-	}
-
-	// v1 PUT fallback
-	shares, listErr := c.listRawShares(ctx, ownerToken)
-	if listErr != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if errors.Is(listErr, ErrRateLimited) {
-			return listErr
-		}
-		return postV2Err
-	}
-	var v1ShareID int64
-	for _, s := range shares {
-		if userID > 0 {
-			if s.userID > 0 {
-				if s.userID == userID {
-					v1ShareID = s.id
-					break
-				}
-				continue
-			}
-			if IsEmailAddress(usernameOrEmail) && strings.EqualFold(s.email, usernameOrEmail) {
-				v1ShareID = s.id
-				break
-			}
-			continue
-		}
-		if usernameOrEmail != "" && (strings.EqualFold(s.username, usernameOrEmail) || strings.EqualFold(s.email, usernameOrEmail)) {
-			v1ShareID = s.id
-			break
-		}
-	}
-	if v1ShareID == 0 {
-		return postV2Err
-	}
-
-	_, putV1Err := c.do(ctx, request{
-		method:      http.MethodPut,
-		path:        "/api/servers/" + url.PathEscape(c.id.ClientIdentifier) + "/shared_servers/" + strconv.FormatInt(v1ShareID, 10),
-		token:       ownerToken,
-		body:        bodyV1,
-		contentType: "application/json",
-		accept:      "application/json, application/xml",
-	})
-	if putV1Err != nil {
-		return fmt.Errorf("plextv: update share %d: %w", v1ShareID, putV1Err)
-	}
-	return nil
+	// The legacy API only provides enough information to create a new share.
+	return postV1Err
 }
 
 // SharedUser is an entry of the owner's friends/home list (v2 server users).
@@ -1416,22 +1319,50 @@ func (c *Client) Friends(ctx context.Context, serverToken string) ([]Friend, err
 		// The current v2 response can contain server/device tokens without a
 		// Plex account id. Supplement those rows from the legacy share listing,
 		// which still carries userID/accessToken, without discarding v2 tokens.
-		needsProfiles := true
-		for _, f := range friends {
-			if f.PlexID != 0 {
-				needsProfiles = false
-				break
-			}
+		unresolved, hasProfiles := false, false
+		byToken := make(map[string]int, len(friends))
+		for i, f := range friends {
+			byToken[f.Token] = i
+			hasProfiles = hasProfiles || f.PlexID != 0
+			unresolved = unresolved || (!f.Owned && f.PlexID == 0)
 		}
-		if needsProfiles {
-			if legacy, lerr := c.SharedServers(ctx, serverToken); lerr == nil {
-				seen := map[string]bool{}
-				for _, f := range friends {
-					seen[f.Token] = true
-				}
-				for _, f := range legacy {
-					if !seen[f.Token] {
+		if unresolved || !hasProfiles {
+			legacy, err := c.SharedServers(ctx, serverToken)
+			if err != nil {
+				// Do not apply an incomplete membership snapshot. SyncFriends
+				// removes previously authorized viewers missing from its input.
+				return nil, err
+			}
+			for _, f := range legacy {
+				i, ok := byToken[f.Token]
+				if !ok {
+					if !hasProfiles {
+						byToken[f.Token] = len(friends)
 						friends = append(friends, f)
+					}
+					continue
+				}
+				current := &friends[i]
+				if !current.Owned && current.PlexID == 0 && f.PlexID > 0 {
+					current.PlexID = f.PlexID
+					fill := func(dst *string, src string) {
+						if *dst == "" {
+							*dst = src
+						}
+					}
+					fill(&current.UUID, f.UUID)
+					fill(&current.Username, f.Username)
+					fill(&current.Title, f.Title)
+					fill(&current.Email, f.Email)
+					fill(&current.Thumb, f.Thumb)
+					if !current.AllLibs && len(current.Sections) == 0 {
+						current.Sections = f.Sections
+						if !current.libraryScopeKnown && !f.Pending {
+							current.AllLibs = f.AllLibs
+						}
+					}
+					if !current.Share.HasSettings {
+						current.Share = f.Share
 					}
 				}
 			}

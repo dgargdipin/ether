@@ -3,15 +3,16 @@ package discovery
 
 import (
 	"context"
-	"fmt"
+	"sync"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/artwork/selection"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/overlays"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/ratings"
 	"github.com/braedonsaunders/ether/internal/watchlist"
-	"sync"
-	"time"
 )
 
 // Features is optional. Viewers use these features through ordinary
@@ -29,11 +30,11 @@ type Features struct {
 	once              sync.Once
 	mu                sync.Mutex
 	queue             chan discoveryJob
-	cache             map[string]discoveryEntry
-	pending           map[string]bool
+	cache             map[discoveryKey]discoveryEntry
+	pending           map[discoveryKey]bool
 }
 type discoveryJob struct {
-	key   string
+	key   discoveryKey
 	title core.Title
 	user  core.User
 	lang  string
@@ -41,16 +42,39 @@ type discoveryJob struct {
 	state core.State
 }
 type discoveryEntry struct {
-	title *core.Title
+	text  *localizedFields
 	recap string
 	at    time.Time
+}
+
+// Cache only presentation fields. Identity and other catalogue fields always
+// come from the current title.
+type localizedFields struct {
+	title, summary, tagline, poster, backdrop, logo string
+}
+
+func localizationFields(t *core.Title) localizedFields {
+	return localizedFields{t.Title, t.Summary, t.Tagline, t.PosterPath, t.BackdropPath, t.LogoPath}
+}
+
+type discoveryKey struct {
+	item, show       core.RatingKey
+	ids, showIDs     core.IDs
+	mediaType        core.MediaType
+	order            core.EpisodeOrder
+	updated          time.Time
+	locale, original string
+	season, episode  int
+	fields           localizedFields
+	recap            bool
+	user, hour       int64
 }
 
 func (d *Features) init() {
 	d.once.Do(func() {
 		d.queue = make(chan discoveryJob, 128)
-		d.cache = map[string]discoveryEntry{}
-		d.pending = map[string]bool{}
+		d.cache = map[discoveryKey]discoveryEntry{}
+		d.pending = map[discoveryKey]bool{}
 	})
 }
 func (d *Features) cached(job discoveryJob) discoveryEntry {
@@ -88,14 +112,19 @@ func (d *Features) Run(ctx context.Context) {
 			if job.recap {
 				v.recap, e = d.LLM.SeasonRecap(bounded, &job.user, job.title.Key, job.state)
 			} else {
-				v.title, e = d.Localize(bounded, &job.title, job.lang)
+				var t *core.Title
+				t, e = d.Localize(bounded, &job.title, job.lang)
+				if t != nil {
+					fields := localizationFields(t)
+					v.text = &fields
+				}
 			}
 			cancel()
 			d.mu.Lock()
 			delete(d.pending, job.key)
 			v.at = time.Now()
 			if e != nil {
-				v.title = nil
+				v.text = nil
 				v.recap = ""
 				v.at = time.Now().Add(-6*time.Hour + 5*time.Minute)
 			}
@@ -113,8 +142,27 @@ func (d *Features) Run(ctx context.Context) {
 
 // CachedLocalized queues localization without delaying catalogue enumeration.
 func (d *Features) CachedLocalized(t *core.Title, lang string) *core.Title {
-	return d.cached(discoveryJob{key: fmt.Sprintf("lang:%s:%s:%d", t.Key.String(), lang, t.UpdatedAt.Unix()), title: *t, lang: lang}).title
+	lang = selection.Locale(lang)
+	if lang == "" {
+		return nil
+	}
+	key := discoveryKey{
+		item: t.Key, show: t.ShowKey, ids: t.IDs, showIDs: t.ShowIDs,
+		mediaType: t.Type, order: t.EpisodeOrder, updated: t.UpdatedAt.UTC(),
+		locale: lang, original: t.Language, season: t.Season, episode: t.Episode,
+		fields: localizationFields(t),
+	}
+	fields := d.cached(discoveryJob{key: key, title: *t, lang: lang}).text
+	if fields == nil {
+		return nil
+	}
+	out := *t
+	out.Title, out.Summary, out.Tagline = fields.title, fields.summary, fields.tagline
+	out.PosterPath, out.BackdropPath, out.LogoPath = fields.poster, fields.backdrop, fields.logo
+	return &out
 }
+
 func (d *Features) CachedRecap(user *core.User, t *core.Title, state core.State, now time.Time) string {
-	return d.cached(discoveryJob{key: fmt.Sprintf("recap:%d:%d:%d", user.ID, t.Key, now.Unix()/3600), title: *t, user: *user, recap: true, state: state}).recap
+	key := discoveryKey{recap: true, user: user.ID, item: t.Key, hour: now.Unix() / 3600}
+	return d.cached(discoveryJob{key: key, title: *t, user: *user, recap: true, state: state}).recap
 }

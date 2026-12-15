@@ -43,7 +43,7 @@ func TestArtworkWithoutDeviceIsViewerScopedAndUnattributed(t *testing.T) {
 	}
 	rows, findings := analyzeJournal(body)
 	report := string(reportMarkdown(rows, findings, nil))
-	if !strings.Contains(report, "could not attribute 4 of 4 requests to the selected device") || strings.Count(report, "(device unknown)") != 4 {
+	if !strings.Contains(report, "could not link 4 of 4 requests to a device") || strings.Count(report, "(device unknown)") != 4 {
 		t.Fatalf("timeline omitted request attribution: %s", report)
 	}
 }

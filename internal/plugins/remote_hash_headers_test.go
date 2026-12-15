@@ -304,7 +304,12 @@ func TestHTTPHashHeadersSecretExpansionAndOriginConfinement(t *testing.T) {
 	}
 
 	// 6. Revoking secrets grant immediately blocks even a cached http.hash call that uses {secret:...}.
-	if err := env.m.SetGrants(ctx, rec.ID, Grants{Revoked: []string{"secrets"}}); err != nil {
+	grants, err := env.m.GrantsOf(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants.Revoked = []string{"secrets"}
+	if err := env.m.SetGrants(ctx, rec.ID, grants); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.HTTPHash(ctx, HashRequest{

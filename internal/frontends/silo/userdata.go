@@ -1,14 +1,11 @@
 package silo
 
 import (
-	"context"
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 )
 
 func (i *instance) mutation(w http.ResponseWriter, r *http.Request) {
@@ -30,30 +27,32 @@ func (i *instance) mutation(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	if _, err = i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key}); err != nil {
-		notFound(w)
-		return
-	}
+	dev := device(r)
+	ctx := frontend.WithWatchOrigin(r.Context(), frontend.WatchOrigin{Surface: "silo", ClientID: dev.ID})
 	switch r.PathValue("kind") {
 	case "not_interested":
-		err = i.host.Experience.SetNotInterested(r.Context(), v, key, r.Method == "PUT")
+		err = i.host.Experience.SetNotInterested(ctx, v, key, r.Method == "PUT")
 	case "watchlist":
-		err = i.host.Experience.SetWatchlist(r.Context(), v, key, r.Method == "PUT")
+		err = i.host.Experience.SetWatchlist(ctx, v, key, r.Method == "PUT")
+		if errors.Is(err, frontend.ErrWatchlistTraktPending) {
+			w.Header().Set("X-Ether-Trakt-Pending", "true")
+			err = nil
+		}
 	default:
 		if r.Method == "PUT" {
-			err = i.host.Experience.SetFavorite(r.Context(), v, key, true)
+			err = i.host.Experience.SetFavorite(ctx, v, key, true)
 		} else if r.Method == "DELETE" {
-			err = i.host.Experience.SetFavorite(r.Context(), v, key, false)
+			err = i.host.Experience.SetFavorite(ctx, v, key, false)
 		}
 	case "watched":
 		if r.Method == "POST" {
-			err = i.host.Experience.SetPlayed(r.Context(), v, key)
+			err = i.host.Experience.SetPlayed(ctx, v, key)
 		} else {
-			err = i.host.Experience.SetUnplayed(r.Context(), v, key)
+			err = i.host.Experience.SetUnplayed(ctx, v, key)
 		}
 	}
 	if err != nil {
-		http.Error(w, "Unavailable", 503)
+		personalItemError(w, err)
 		return
 	}
 	i.dropViewerSections(v.ID)
@@ -77,93 +76,16 @@ func (i *instance) mutationRoutes() error {
 			return err
 		}
 	}
-	for _, e := range []struct{ path, kind string }{{"/api/v2/favorites", "favorite"}, {"/api/v2/watchlist", "watchlist"}} {
+	for _, e := range []struct {
+		path string
+		kind frontend.PersonalList
+	}{{"/api/v2/favorites", frontend.FavoritesList}, {"/api/v2/watchlist", frontend.WatchlistList}} {
 		kind := e.kind
 		if err := i.router.Handle("GET", e.path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { i.personalList(w, r, kind) })); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-// personalList serves the profile's whole favorites or watchlist, paged by
-// cursor: the app's Favorites and Watchlist screens read it. It was missing,
-// so both screens failed.
-func (i *instance) personalList(w http.ResponseWriter, r *http.Request, kind string) {
-	v, credential, err := i.viewer(r)
-	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
-		return
-	}
-	if i.host.Experience == nil {
-		http.Error(w, "Unavailable", 503)
-		return
-	}
-	q := r.URL.Query()
-	limit := 50
-	if x := q.Get("limit"); x != "" {
-		if limit, err = paging.ParseLimit(x, limit, 200); err != nil {
-			http.Error(w, "Bad Request", 400)
-			return
-		}
-	}
-	offset := 0
-	if x := q.Get("cursor"); x != "" {
-		if offset, err = paging.ParseOffset(x, limit); err != nil || offset < 0 {
-			http.Error(w, "Bad Request", 400)
-			return
-		}
-	}
-	var titles []frontend.Title
-	more := false
-	if kind == "favorite" {
-		yes := true
-		page, e := i.host.Experience.LibraryItems(r.Context(), v, device(r), "", frontend.ItemQuery{Offset: offset, Limit: limit, Favorite: &yes})
-		if e != nil {
-			http.Error(w, "Unavailable", 503)
-			return
-		}
-		titles = page.Items
-		more = offset+len(page.Items) < page.Total
-	} else {
-		// Direct read of the viewer's watchlist store (same rows Remind
-		// writes), not the Home shelf: shelf/cfg policy must not hide
-		// titles the viewer explicitly listed.
-		lister, ok := i.host.Experience.(interface {
-			WatchlistPage(context.Context, *frontend.Viewer, frontend.Device, int, int) ([]frontend.Title, bool, error)
-		})
-		if !ok {
-			http.Error(w, "Unavailable", 503)
-			return
-		}
-		page, hasMore, e := lister.WatchlistPage(r.Context(), v, device(r), offset, limit)
-		if e != nil {
-			http.Error(w, "Unavailable", 503)
-			return
-		}
-		titles, more = page, hasMore
-	}
-	keys := make([]frontend.RatingKey, 0, len(titles))
-	for _, t := range titles {
-		keys = append(keys, t.Key)
-	}
-	states, err := i.host.Experience.UserData(r.Context(), v, keys)
-	if err != nil {
-		http.Error(w, "Unavailable", 503)
-		return
-	}
-	artwork := i.sectionArtwork(r, v, credential, titles)
-	items := make([]any, 0, len(titles))
-	for _, t := range titles {
-		item := titleDTO(t, states[t.Key])
-		i.paintCardArtwork(r, artwork[t.Key], item)
-		items = append(items, item)
-	}
-	var next any
-	if more {
-		next = strconv.Itoa(offset + len(titles))
-	}
-	reply(w, 200, map[string]any{"items": items, "page": map[string]any{"has_more": next != nil, "next_cursor": next}})
 }
 
 // membershipItem serves one favorite or watchlist entry. added_at is the stored
@@ -191,11 +113,15 @@ func (i *instance) membershipItem(w http.ResponseWriter, r *http.Request) {
 	} else {
 		got, err = reader.FavoriteItem(r.Context(), v, device(r), key)
 	}
-	if errors.Is(err, frontend.ErrNotFound) || (err == nil && !got.Present) {
+	if err != nil {
+		personalItemError(w, err)
+		return
+	}
+	if !got.Present {
 		notFound(w)
 		return
 	}
-	if err != nil || got.AddedAt == nil || got.AddedAt.IsZero() {
+	if got.AddedAt == nil || got.AddedAt.IsZero() {
 		http.Error(w, "Membership timestamp unavailable", 503)
 		return
 	}

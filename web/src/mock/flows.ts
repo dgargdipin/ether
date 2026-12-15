@@ -8,23 +8,27 @@
 import {
   autoLayoutGraph,
   FLOW_PICKER,
+  isTriggerKind,
   LEGACY_NOTIFY_TO_CANONICAL,
-  validateTemplateSyntax,
+  matchEventPattern,
   wouldCreateCycle,
   type ActionSpec,
   type ConditionGroup,
   type ConditionRule,
   type ConditionTrace,
   type EventSchema,
+  type EventTriggerConfig,
   type FieldSchema,
   type Flow,
   type FlowNode,
   type FlowSummary,
   type FlowTemplate,
   type Graph,
+  type ManualTriggerConfig,
   type Run,
   type RunStats,
   type RunStep,
+  type TestRunRequest,
   type ValidationIssue,
   type ValidationResult,
 } from "../pages/flows/types";
@@ -480,6 +484,26 @@ export const FLOW_EVENTS: EventSchema[] = [
       f("error", "string", "Error", { example: "TMDB timeout" }),
     ],
     { libraryName: "Movies", error: "TMDB timeout" },
+  ),
+  ev(
+    "viewer.release.reported",
+    "Viewer reported a problem",
+    "A viewer reported a bad version of something they played.",
+    [
+      f("viewerId", "int", "Viewer ID", { example: 1 }),
+      f("username", "string", "Viewer", { pii: true, example: "Sam Rivera" }),
+      f("titleName", "string", "Title", { example: "Arrival" }),
+      f("releaseId", "string", "Release ID", { example: "arrival-web" }),
+      f("reason", "string", "Reason", { example: "out_of_sync" }),
+      f("note", "string", "Note", { pii: true, example: "Sound is two seconds late" }),
+    ],
+    {
+      viewerId: 1,
+      username: "Sam Rivera",
+      titleName: "Arrival",
+      releaseId: "arrival-web",
+      reason: "out_of_sync",
+    },
   ),
   ev(
     "viewer.account.joined",
@@ -1369,7 +1393,8 @@ function simulate(
   payload: Record<string, unknown>,
   eventType: string,
   runId: string,
-): RunStep[] {
+  start?: { nodeId: string; maxSteps: number },
+): { steps: RunStep[]; hitLimit: boolean } {
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   const out = new Map<string, { handle: string; target: string }[]>();
   for (const e of graph.edges) {
@@ -1379,11 +1404,14 @@ function simulate(
   }
   const steps: RunStep[] = [];
   const visited = new Set<string>();
-  const queue = graph.nodes.filter((n) => n.kind.startsWith("trigger.")).map((n) => n.id);
+  const queue = start
+    ? [start.nodeId]
+    : graph.nodes.filter((n) => isTriggerKind(n.kind)).map((n) => n.id);
   let seq = 0;
-  while (queue.length > 0 && seq < 100) {
+  while (queue.length > 0) {
     const id = queue.shift()!;
     if (visited.has(id)) continue;
+    if (seq >= (start?.maxSteps ?? 100)) return { steps, hitLimit: true };
     visited.add(id);
     const n = byId.get(id)!;
     seq += 1;
@@ -1453,7 +1481,7 @@ function simulate(
       }
     }
   }
-  return steps;
+  return { steps, hitLimit: false };
 }
 
 // ---------- Validation (mirrors the checks the console surfaces inline) ----------
@@ -1515,11 +1543,6 @@ export function validateFlowGraph(graph: Graph): ValidationResult {
         for (const p of spec.params ?? []) {
           if (p.required && (params[p.key] === undefined || params[p.key] === ""))
             err("missing_param", `“${p.label}” is required.`, n.id);
-          const v = params[p.key];
-          if (p.template && typeof v === "string") {
-            const terr = validateTemplateSyntax(v);
-            if (terr) err("bad_template", `${p.label}: ${terr}`, n.id);
-          }
         }
       }
     }
@@ -1725,7 +1748,7 @@ export function createFlowsMock(opts: FlowsMockOptions = {}) {
     const id = `run_${runSeq.toString(16)}`;
     const schema = FLOW_EVENTS.find((e) => e.type === eventType);
     const payload = (schema?.sample ?? PLAYBACK_SAMPLE) as Record<string, unknown>;
-    const steps = simulate(graphOverride ?? flow.graph, payload, eventType, id);
+    const { steps } = simulate(graphOverride ?? flow.graph, payload, eventType, id);
     if (status === "failed" && steps.length > 0) {
       const last = steps[steps.length - 1]!;
       last.status = "failed";
@@ -1774,6 +1797,107 @@ export function createFlowsMock(opts: FlowsMockOptions = {}) {
   const notFound = () =>
     json({ error: { code: "not_found", message: "That flow no longer exists." } }, 404);
 
+  function testFlow(graph: Graph, req: TestRunRequest, flow?: Flow) {
+    const validation = validateFlowGraph(graph);
+    if (!validation.valid) {
+      return json(
+        { error: { code: "validation_failed", message: "flow definition is invalid" }, validation },
+        400,
+      );
+    }
+    const triggers = graph.nodes.filter(
+      (node) =>
+        isTriggerKind(node.kind) &&
+        !node.disabled &&
+        (!req.triggerNodeId || req.triggerNodeId === node.id) &&
+        (!req.trigger || req.trigger === node.kind),
+    );
+    const patterns = (node: FlowNode) =>
+      (node.config as Partial<EventTriggerConfig> | undefined)?.events ?? [];
+    const eventMatches = (node: FlowNode, type: string) =>
+      patterns(node).some((pattern) => matchEventPattern(pattern, type));
+    const eventTriggers = triggers.filter((node) => node.kind === "trigger.event");
+    const trigger =
+      (req.event?.type
+        ? (eventTriggers.find((node) => eventMatches(node, req.event!.type)) ?? eventTriggers[0])
+        : undefined) ?? triggers[0];
+    if (!trigger) {
+      return json(
+        { error: { code: "validation_failed", message: "flow definition is invalid" } },
+        400,
+      );
+    }
+
+    let eventType = req.event?.type;
+    let payload = req.event?.payload;
+    let noMatch = false;
+    if (trigger.kind === "trigger.event") {
+      eventType ??= FLOW_EVENTS.find((event) => eventMatches(trigger, event.type))?.type;
+      eventType ??= "flows.test.event";
+      payload ??= FLOW_EVENTS.find((event) => event.type === eventType)?.sample ?? {};
+      const filter = (trigger.config as Partial<EventTriggerConfig> | undefined)?.filter;
+      noMatch = !eventMatches(trigger, eventType) || !evalGroup(filter, payload, eventType).matched;
+    } else if (trigger.kind === "trigger.manual") {
+      const inputs = (trigger.config as Partial<ManualTriggerConfig> | undefined)?.inputs ?? [];
+      eventType ??= "flows.manual.triggered";
+      payload ??= {
+        ...Object.fromEntries(
+          inputs
+            .filter((input) => input.default != null)
+            .map((input) => [input.key, input.default]),
+        ),
+        ...req.inputs,
+      };
+    } else if (trigger.kind === "trigger.webhook") {
+      eventType ??= "flows.webhook.received";
+      payload ??= req.inputs ?? {};
+    } else {
+      eventType ??= "flows.schedule.fired";
+      payload ??= {};
+    }
+
+    runSeq += 1;
+    const id = `run_${runSeq.toString(16)}`;
+    const now = new Date().toISOString();
+    const maxSteps = (req.limits ?? flow?.limits)?.maxSteps || 100;
+    const { steps, hitLimit } = noMatch
+      ? {
+          steps: [
+            {
+              id: 1,
+              runId: id,
+              seq: 1,
+              nodeId: trigger.id,
+              nodeKind: trigger.kind,
+              status: "skipped",
+              output: { matched: false, eventType },
+              startedAt: now,
+              finishedAt: now,
+              durationMs: 0,
+            },
+          ],
+          hitLimit: false,
+        }
+      : simulate(graph, payload, eventType, id, { nodeId: trigger.id, maxSteps });
+    const run: Run = {
+      id,
+      flowId: flow?.id ?? "",
+      flowName: flow?.name ?? "Draft",
+      flowVersion: flow?.version ?? 1,
+      triggerKind: trigger.kind,
+      eventType,
+      status: hitLimit ? "failed" : "completed",
+      attempt: 1,
+      dryRun: req.dryRun !== false,
+      stepCount: steps.length,
+      startedAt: now,
+      updatedAt: now,
+      finishedAt: now,
+      error: hitLimit ? `step limit exceeded (max ${maxSteps})` : undefined,
+    };
+    return json({ run, steps, noMatch });
+  }
+
   function triggerSummaryOf(graph: Graph): string {
     const trig = graph.nodes.find((n) => n.kind.startsWith("trigger."));
     if (!trig) return "No trigger";
@@ -1821,10 +1945,37 @@ export function createFlowsMock(opts: FlowsMockOptions = {}) {
       if (method === "GET" && seg[1] === "catalogue" && seg[2] === "actions")
         return json({ actions: FLOW_ACTIONS });
       if (method === "GET" && seg[1] === "templates") return json({ templates });
-      if (method === "POST" && seg[1] === "validate")
-        return json(
-          validateFlowGraph((b.graph ?? { schemaVersion: 1, nodes: [], edges: [] }) as Graph),
-        );
+      if (method === "POST" && seg[1] === "validate") {
+        const graph = (b.graph ?? { schemaVersion: 1, nodes: [], edges: [] }) as Graph;
+        const result = validateFlowGraph(graph);
+        // A fixture for the daily UTC preset shown in the offline editor.
+        const scheduleNext: Record<string, string> = {};
+        for (const node of graph.nodes) {
+          const cfg = node.config as Record<string, unknown> | undefined;
+          if (
+            node.kind !== "trigger.schedule" ||
+            cfg?.cron !== "0 9 * * *" ||
+            (cfg.timezone && cfg.timezone !== "UTC")
+          )
+            continue;
+          const next = new Date();
+          next.setUTCHours(9, 0, 0, 0);
+          if (next.getTime() <= Date.now()) next.setUTCDate(next.getUTCDate() + 1);
+          scheduleNext[node.id] = next.toISOString();
+        }
+        return json({ ...result, scheduleNext });
+      }
+      if (method === "POST" && seg[1] === "template-preview") {
+        // Only direct sample fields are simulated offline. Real previews use Go.
+        const template = String(b.template ?? "");
+        const sample = b.sample as Record<string, unknown> | undefined;
+        if (!sample) return json({});
+        const text = template.replace(/\{\{\s*payload\.(\w+)\s*\}\}/g, (token, key: string) => {
+          const value = Object.hasOwn(sample, key) ? sample[key] : undefined;
+          return value == null ? "" : typeof value === "object" ? token : String(value);
+        });
+        return json(text.includes("{{") || text.includes("}}") ? { unavailable: true } : { text });
+      }
       if (method === "POST" && seg[1] === "describe") {
         const prompt = String(b.prompt ?? "").trim();
         if (!prompt || prompt.length > 2000) {
@@ -1855,49 +2006,7 @@ export function createFlowsMock(opts: FlowsMockOptions = {}) {
         if (!b.graph) {
           return json({ error: { code: "bad_request", message: "graph is required" } }, 400);
         }
-        const graph = b.graph as Graph;
-        const v = validateFlowGraph(graph);
-        if (!v.valid) {
-          return json(
-            {
-              error: { code: "validation_failed", message: "flow definition is invalid" },
-              validation: v,
-            },
-            400,
-          );
-        }
-        const dryRun = b.dryRun !== false;
-        const eventType = String(
-          (b.event as Record<string, unknown> | undefined)?.type ?? "playback.session.started",
-        );
-        const schema = FLOW_EVENTS.find((e) => e.type === eventType);
-        const payload = {
-          ...((schema?.sample ?? PLAYBACK_SAMPLE) as Record<string, unknown>),
-          ...(((b.event as Record<string, unknown> | undefined)?.payload ?? {}) as Record<
-            string,
-            unknown
-          >),
-        };
-        runSeq += 1;
-        const runId = `run_${runSeq.toString(16)}`;
-        const steps = simulate(graph, payload, eventType, runId);
-        const now = new Date().toISOString();
-        const run: Run = {
-          id: runId,
-          flowId: "",
-          flowName: "Draft",
-          flowVersion: 1,
-          triggerKind: "trigger.event",
-          eventType,
-          status: "completed",
-          attempt: 1,
-          dryRun,
-          stepCount: steps.length,
-          startedAt: now,
-          updatedAt: now,
-          finishedAt: now,
-        };
-        return json({ run, steps });
+        return testFlow(b.graph as Graph, b as unknown as TestRunRequest);
       }
       if (method === "POST" && seg[1] === "customize-notification") {
         const channelId = String(b.channelId ?? "").trim();
@@ -2251,25 +2360,11 @@ export function createFlowsMock(opts: FlowsMockOptions = {}) {
           webhookUrl: `/ether/api/flows/hooks/${flow.id}`,
         });
       if (method === "POST" && seg[2] === "test") {
-        const graph = (b.graph as Graph | undefined) ?? flow.graph;
-        const eventType = String(
-          (b.event as Record<string, unknown> | undefined)?.type ?? "playback.session.started",
+        return testFlow(
+          (b.graph as Graph | undefined) ?? flow.graph,
+          b as unknown as TestRunRequest,
+          flow,
         );
-        const schema = FLOW_EVENTS.find((e) => e.type === eventType);
-        const payload = {
-          ...((schema?.sample ?? PLAYBACK_SAMPLE) as Record<string, unknown>),
-          ...(((b.event as Record<string, unknown> | undefined)?.payload ?? {}) as Record<
-            string,
-            unknown
-          >),
-        };
-        const probe: Flow = { ...flow, graph };
-        const run = mkRun(probe, 0, "completed", eventType, true, graph);
-        // Re-simulate with the caller's payload for an honest trace.
-        const steps = simulate(graph, payload, eventType, run.id);
-        stepsByRun.set(run.id, steps);
-        run.stepCount = steps.length;
-        return json({ run, steps });
       }
       if (method === "POST" && seg[2] === "run") {
         const run = mkRun(flow, 0, "completed", "playback.session.started");

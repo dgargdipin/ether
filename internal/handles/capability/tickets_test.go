@@ -296,3 +296,15 @@ func TestTicketMultiBatchPreservesTypedScope(t *testing.T) {
 		t.Fatalf("header count=%d", count)
 	}
 }
+
+func TestCapacityErrorNamesItsDomain(t *testing.T) {
+	if got, want := (&capability.CapacityError{Scope: "viewer"}).Error(), "capability: ticket capacity reached (viewer)"; got != want {
+		t.Fatalf("default domain error = %q, want %q", got, want)
+	}
+	if got, want := (&capability.CapacityError{Scope: "viewer", Domain: "lazy-stream"}).Error(), "capability: lazy-stream capacity reached (viewer)"; got != want {
+		t.Fatalf("lazy-stream error = %q, want %q", got, want)
+	}
+	if got, want := (&capability.CapacityError{Scope: "shard", Domain: "transfer"}).Error(), "capability: transfer capacity reached (shard)"; got != want {
+		t.Fatalf("transfer error = %q, want %q", got, want)
+	}
+}

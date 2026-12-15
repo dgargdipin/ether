@@ -136,14 +136,19 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 		return
 	}
 	offset := 0
+	var cursorID string
 	if b.Cursor != "" {
-		id, rawOffset, ok := strings.Cut(b.Cursor, ".")
+		var rawOffset string
+		cursorID, rawOffset, _ = strings.Cut(b.Cursor, ".")
 		offset, _ = strconv.Atoi(rawOffset)
-		if !ok || turn == nil || id != turn.id || offset <= 0 || offset >= len(turn.ranked) {
-			state.mu.Unlock()
-			problem(w, 409, "conflict", "cursor_expired")
-			return
-		}
+	}
+	validCursor := func(t *typeAheadTurn) bool {
+		return b.Cursor == "" || (t != nil && cursorID == t.id && offset > 0 && offset < len(t.ranked))
+	}
+	if !validCursor(turn) {
+		state.mu.Unlock()
+		problem(w, 409, "conflict", "cursor_expired")
+		return
 	}
 	iq.SearchSupplements = b.Intent == "submitted" && offset == 0 && (turn == nil || (!turn.exact && !turn.submitted))
 	state.mu.Unlock()
@@ -155,18 +160,16 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 	var page frontend.TypeAheadPage
 	if turn == nil || iq.SearchSupplements {
 		var err error
-		page, err = source.SearchTypeAhead(r.Context(), v, requestDevice(r), b.Query, iq)
+		req := frontend.SearchRequest{Term: b.Query, Options: iq}
+		page, err = req.ReadTypeAhead(r.Context(), source, v, requestDevice(r))
 		if err != nil {
 			failForSearch(w, r, err)
 			return
 		}
 	}
-	keysAt := func(t *typeAheadTurn) []frontend.RatingKey {
-		return t.ranked[offset:min(len(t.ranked), offset+iq.Limit)]
-	}
 	state.mu.Lock()
 	known, current := state.find(client, b.Generation, i.serverNow())
-	if !current || (known != nil && known.scope != scope) || (b.Cursor != "" && known != turn) {
+	if !current || (known != nil && known.scope != scope) || !validCursor(known) {
 		state.mu.Unlock()
 		problem(w, 409, "conflict", "cursor_expired")
 		return
@@ -192,14 +195,27 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 	turn = known
 	if iq.SearchSupplements && !turn.exact && !turn.submitted {
 		turn.submitted = true
+		if !slices.Equal(turn.ranked, page.Ranked) {
+			// A submitted TMDB result can change the ranked window. Old
+			// cursors belong to the keystroke window and must not shift.
+			turn.id = rand.Text()
+			turn.ranked = page.Ranked
+			useFirstRead = true
+		}
+		turn.match, turn.exact = searchTypeAheadMatch(page), page.Exact
 		i.startTypeAheadSources(turn, page.Sources)
 	}
 	out := object{"query": b.Query, "generation": b.Generation, "match": turn.match}
 	if turn.handle != "" && offset == 0 && b.Intent == "submitted" {
 		out["updates"] = object{"handle": turn.handle, "sources": turn.sources}
 	}
-	if next := offset + iq.Limit; next < len(turn.ranked) {
-		out["nextCursor"] = turn.id + "." + strconv.Itoa(next)
+	end := min(len(turn.ranked), offset+iq.Limit)
+	var keys []frontend.RatingKey
+	if !useFirstRead {
+		keys = slices.Clone(turn.ranked[offset:end])
+	}
+	if end < len(turn.ranked) {
+		out["nextCursor"] = turn.id + "." + strconv.Itoa(end)
 	}
 	state.mu.Unlock()
 	localTime := time.Since(started)
@@ -207,7 +223,7 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 	titles := page.Page.Items
 	if !useFirstRead {
 		var err error
-		titles, err = visibleTypeAheadTitles(r.Context(), source, v, keysAt(turn))
+		titles, err = visibleTypeAheadTitles(r.Context(), source, v, keys)
 		if err != nil {
 			failForSearch(w, r, err)
 			return
@@ -274,21 +290,11 @@ func (i *instance) startTypeAheadSources(turn *typeAheadTurn, sources []frontend
 	seen := make(map[string]bool, len(sources))
 	var work context.Context
 	for _, source := range sources {
-		if turn.pending == typeAheadSources || source.Read == nil || seen[source.ID] {
+		if seen[source.ID] {
 			continue
 		}
-		select {
-		case state.workers <- struct{}{}:
-		default:
-			return
-		}
 		seen[source.ID] = true
-		if turn.handle == "" {
-			work, turn.cancel = context.WithDeadline(i.ctx, turn.expires)
-			turn.handle = rand.Text()
-			state.handles[turn.handle] = turn
-		}
-		id := strconv.Itoa(turn.pending + 1)
+		id := strconv.Itoa(len(turn.sources) + 1)
 		placement := "after"
 		if source.Lead {
 			placement = "lead"
@@ -297,8 +303,24 @@ func (i *instance) startTypeAheadSources(turn *typeAheadTurn, sources []frontend
 		runes := []rune(label)
 		label = string(runes[:min(len(runes), 48)])
 		turn.sources = append(turn.sources, object{"id": id, "kind": source.Kind, "label": label, "placement": placement})
-		turn.pending++
-		go i.runTypeAheadSource(work, turn, id, source.Read)
+		if turn.pending < typeAheadSources && source.Read != nil {
+			select {
+			case state.workers <- struct{}{}:
+				if work == nil {
+					work, turn.cancel = context.WithDeadline(i.ctx, turn.expires)
+				}
+				turn.pending++
+				go i.runTypeAheadSource(work, turn, id, source.Read)
+				continue
+			default:
+			}
+		}
+		// Keep the local results and report supplements that could not start.
+		turn.batches = append(turn.batches, typeAheadBatch{sourceID: id, state: "failed"})
+	}
+	if len(turn.sources) > 0 {
+		turn.handle = rand.Text()
+		state.handles[turn.handle] = turn
 	}
 }
 

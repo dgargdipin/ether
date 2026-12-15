@@ -136,6 +136,19 @@ func TestTrailerPreviewIsolation(t *testing.T) {
 	if w.Code != 200 || stopped != 1 || ended["purpose"] != "preview" || ended["state"] != "ended" || planned != 0 || reports != 0 {
 		t.Fatal("preview stop isolation lost", w.Code, ended)
 	}
+	broker.previewBaseSessions.ServeMediaFunc = func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=23809439-" {
+			t.Fatal("preview resume lost its range")
+		}
+		w.WriteHeader(http.StatusResetContent)
+	}
+	resume := httptest.NewRequest(http.MethodGet, broker.result.Grant.URL, nil)
+	resume.Header.Set("Range", "bytes=23809439-")
+	media := httptest.NewRecorder()
+	inst.serveMedia(media, resume)
+	if media.Code != http.StatusResetContent {
+		t.Fatal("late preview range did not reach the broker", media.Code)
+	}
 	broker.result = frontend.TrailerPreviewResult{State: "preparing", RetryAfterSeconds: 1}
 	if w := call(inst.trailerPreview, title, "device", request); w.Code != 200 || w.Header().Get("Retry-After") != "1" {
 		t.Fatal("preparing retry contract lost", w.Code)

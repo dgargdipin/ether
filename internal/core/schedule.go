@@ -9,8 +9,7 @@ import (
 // Schedule is the one "when" of a row: days, times of day, months, date
 // ranges (one-off or every year) and holidays, all in server local time.
 // Every set field must match; within a field, any value matches. The zero
-// schedule is "any time". Devices are not part of it: a row's devices are
-// a separate placement field (RowPlacement.Devices).
+// schedule is "any time".
 type Schedule struct {
 	// Days uses 0 = Sunday … 6 = Saturday.
 	Days []int `json:"days,omitempty"`
@@ -70,9 +69,10 @@ func (s *Schedule) Allows(now time.Time) bool {
 	if s.IsZero() {
 		return true
 	}
-	if len(s.Months) > 0 && !slices.Contains(s.Months, int(now.Month())) {
-		return false
-	}
+	return s.allowsWeekTime(now) && s.allowsDate(now)
+}
+
+func (s *Schedule) allowsWeekTime(now time.Time) bool {
 	// Late (10 PM–5 AM) belongs to the evening it started on, so a Friday
 	// late row still shows at 1 AM Saturday.
 	day := now
@@ -105,6 +105,13 @@ func (s *Schedule) Allows(now time.Time) bool {
 				return false
 			}
 		}
+	}
+	return true
+}
+
+func (s *Schedule) allowsDate(now time.Time) bool {
+	if len(s.Months) > 0 && !slices.Contains(s.Months, int(now.Month())) {
+		return false
 	}
 	if len(s.Dates) > 0 {
 		ok := false

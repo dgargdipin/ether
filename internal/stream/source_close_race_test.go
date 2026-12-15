@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/ramcache"
 )
 
 // TestCloseRacingReadAhead closes sources while sequential readers keep
@@ -95,32 +97,36 @@ func TestTrimDropsHotSegmentsBeforeReacquire(t *testing.T) {
 	}
 }
 
-// TestHotHitTeachesFreshReleaseIndex: a fetch that outlived its release
-// state (a reader's speculative fetch finishing after the release was
-// trimmed) leaves segments in the hot buffer under the NZB digest. A fresh
-// release state for the same NZB that is served those segments from memory
-// must learn their exact ranges, or a non-uniform post never locates the
-// offset and reads fail as corrupt.
+// TestHotHitTeachesFreshReleaseIndex checks that a rebuilt release learns
+// exact segment ranges from shared RAM that outlived the parsed NZB.
 func TestHotHitTeachesFreshReleaseIndex(t *testing.T) {
 	f := newFakeFetcher()
 	data := mkvBytes(43, 1_000_000)
 	sizes := []int{100_000, 37_000, 150_000, 99_999, 1, 200_000, 50_000, 150_000, 100_000, 113_000}
 	docA := post(t, f, 0, postFile{name: "lin.mkv", data: data, parts: sizes})
 	docB := post(t, f, 1000, postFile{name: "other.mkv", data: mkvBytes(44, 5000)})
-	e := newTestEngine(t, f, nil, Options{MaxReleases: 1})
+	memory := ramcache.New()
+	defer memory.Close()
+	memory.SetBudget(4 << 20)
+	e := newTestEngine(t, f, nil, Options{MaxReleases: 1, MemoryCache: memory})
 	srcA := openSource(t, e, "lin", docA)
 	old := srcA.(*source).rel
-	_ = srcA.Close()
-	_ = openSource(t, e, "other", docB) // trims the release state of A
 	ctx := context.Background()
-	for i := 1; i < len(sizes)-1; i++ { // the lingering fetches complete
+	for i := 1; i < len(sizes)-1; i++ {
 		if _, err := e.segment(ctx, old, old.files[0], i, 0, fetchOpts{}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	_ = srcA.Close()
+	e.wg.Wait()
+	_ = openSource(t, e, "other", docB) // trims the release state of A
+	hits := e.Stats().HotHits
 	src := openSource(t, e, "lin", docA)
 	if src.(*source).rel == old {
 		t.Fatal("release state was not rebuilt")
+	}
+	if e.Stats().HotHits <= hits {
+		t.Fatal("rebuilt release did not read from shared RAM")
 	}
 	checkRandomReads(t, src, data, 9, 100)
 }

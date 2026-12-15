@@ -3,3 +3,5 @@ node_modules
 pnpm-lock.yaml
 
 src/mock/extend/descriptors/*.json
+src/lib/problemText.ts
+src/test/fixtures/config-defaults.json

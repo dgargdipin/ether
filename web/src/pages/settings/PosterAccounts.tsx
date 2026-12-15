@@ -263,7 +263,6 @@ export function PosterAccounts({
         title={t("Set up {app}", {
           app: POSTER_SERVICES.find((s) => s.id === draft?.source)?.name ?? "",
         })}
-        description={t("Save and enable turns this on. Cancel leaves it off.")}
         footer={
           <IntegrationSetupFooter
             disabled={saving}

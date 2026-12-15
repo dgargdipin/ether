@@ -777,8 +777,6 @@ func TestKindResolveMixedPendingFallback(t *testing.T) {
 		{name: "unrelated failure", ownerOnly: true, alternate: "invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
 			tb := newFakeTorBoxServer(t)
 			uncachedHash, cachedHash := strings.Repeat("11", 20), strings.Repeat("33", 20)
 			tb.setFiles(uncachedHash, []fakeTorBoxFile{{ID: 1, Name: "Pack/Game1.rom"}}, false)
@@ -815,6 +813,7 @@ func TestKindResolveMixedPendingFallback(t *testing.T) {
 				}
 				return call(ctx, req)
 			}
+			ctx := t.Context()
 			const pluginID = "com.example.roms"
 			policy, err := kr.ResolveSourcesWithResult(ctx, pluginID, core.SourceQuery{Kind: "debrid"})
 			if err != nil || policy.Enabled == nil || !*policy.Enabled || policy.CachedOnly == nil || *policy.CachedOnly != tc.ownerOnly {
@@ -847,13 +846,9 @@ func TestKindResolveMixedPendingFallback(t *testing.T) {
 				if !errors.As(err, &pending) || pending.RetryAfter != 1700*time.Millisecond || errors.Is(err, core.ErrDownloadQueued) {
 					t.Fatalf("open = %v, want preparation with plugin retry hint", err)
 				}
-				select {
-				case req := <-prepared:
-					if req.Item.ID != "game-1" || (tc.open == "ticket" && req.Source != "torrent") {
-						t.Fatal("job did not receive the original resolve identity")
-					}
-				case <-ctx.Done():
-					t.Fatal("fallback job did not start")
+				req := <-prepared
+				if req.Item.ID != "game-1" || (tc.open == "ticket" && req.Source != "torrent") {
+					t.Fatal("job did not receive the original resolve identity")
 				}
 				media, err := kr.OpenKind(ctx, viewer, key, nil)
 				if err != nil {

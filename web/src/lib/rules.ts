@@ -8,7 +8,7 @@ import type {
   RuleOp,
   Source,
 } from "./contract";
-import { localized, t, tn } from "../i18n";
+import { getLocale, localized, t, tn } from "../i18n";
 import { canonicalRating, NOT_RATED, ratingLevelLabel } from "./contentRatings";
 import type { Descriptor, ExtendText } from "./extend";
 import { textOf } from "./extend";
@@ -24,7 +24,7 @@ import { textOf } from "./extend";
  * Title-backed rules carry `labels`: display names parallel to `value`.
  */
 
-type ValueKind = "facet" | "lookup" | "title" | "number" | "date" | "bool";
+type ValueKind = "text" | "facet" | "lookup" | "title" | "number" | "date" | "bool" | "library";
 
 export interface FieldMeta {
   field: RuleField;
@@ -49,7 +49,37 @@ const SET_OPS: RuleOp[] = ["in", "notIn"];
 const NUM_OPS: RuleOp[] = ["gte", "lte", "between", "is"];
 const DATE_OPS: RuleOp[] = ["within", "gte", "lte", "between"];
 
+const libraryField = (): FieldMeta => ({
+  field: "library",
+  label: t("In library"),
+  group: t("Content"),
+  kind: "library",
+  ops: ["is", "isNot"],
+  defaultOp: "is",
+  hint: "",
+});
+
+/** Library rules only: the owner's own tags on a title (an episode reads its show's). */
+const tagField = (): FieldMeta => ({
+  field: "tag",
+  label: t("Tag"),
+  group: t("Content"),
+  kind: "facet",
+  ops: ["in", "notIn", "known", "unknown"],
+  defaultOp: "in",
+  hint: "",
+});
+
 export const FIELDS = localized<FieldMeta[]>(() => [
+  {
+    field: "titleText",
+    label: t("Title search"),
+    group: t("Content"),
+    kind: "text",
+    ops: ["is"],
+    defaultOp: "is",
+    hint: "",
+  },
   {
     field: "genre",
     label: t("Genre"),
@@ -248,7 +278,16 @@ export const FIELDS = localized<FieldMeta[]>(() => [
     hint: t("Most recent regular episode air date (TV shows)"),
   },
   {
-    field: "addedAt",
+    field: "displayAddedAt",
+    label: t("Date added"),
+    group: t("Dates"),
+    kind: "date",
+    ops: DATE_OPS,
+    defaultOp: "within",
+    hint: t("Movie release date or latest episode air date"),
+  },
+  {
+    field: "etherAdded",
     label: t("Added to Ether"),
     group: t("Dates"),
     kind: "date",
@@ -295,7 +334,13 @@ export const FIELD_BY_NAME: Record<RuleField, FieldMeta> = localized(
 );
 
 export function fieldMeta(field: string): FieldMeta | undefined {
-  return (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
+  return field === "addedAt"
+    ? FIELD_BY_NAME.etherAdded
+    : field === "library"
+      ? libraryField()
+      : field === "tag"
+        ? tagField()
+        : (FIELD_BY_NAME as Record<string, FieldMeta | undefined>)[field];
 }
 
 const OP_LABELS = localized<Record<RuleOp, string>>(() => ({
@@ -400,6 +445,10 @@ export function valueFor(meta: FieldMeta, op: RuleOp, prev?: unknown): unknown {
       ? []
       : [prev];
   switch (meta.kind) {
+    case "text":
+      return typeof prev === "string" ? prev : "";
+    case "library":
+      return typeof prev === "number" ? prev : null;
     case "bool":
       return typeof prev === "boolean" ? prev : true;
     case "title":
@@ -458,6 +507,38 @@ export function newRule(field: RuleField): Rule {
   return { field, op: meta.defaultOp, value: valueFor(meta, meta.defaultOp) };
 }
 
+/** Insert or replace a condition as an editor action. Existing rating edits
+ * and votes removal take the ordinary update path. */
+export function putRule(rules: Rule[], index: number, next: Rule, match: string): Rule[] {
+  const updated = rules.slice();
+  const isRating = (rule?: Rule) =>
+    rule &&
+    [
+      "rating",
+      "browse:rating",
+      "browse:minRating",
+      "browse:maxRating",
+      "browse:excludeRatings",
+    ].includes(rule.field);
+  const isVotes = (rule: Rule) =>
+    ["votes", "browse:votes", "browse:minVotes", "browse:maxVotes"].includes(rule.field);
+  const addVotes =
+    isRating(next) &&
+    !isRating(rules[index]) &&
+    !rules.some((rule, i) => i !== index && isVotes(rule));
+  const votes: Rule = { field: "votes", op: "gte", value: 100 };
+  updated.splice(
+    index,
+    1,
+    ...(addVotes
+      ? match === "all"
+        ? [next, votes]
+        : [{ field: "group", op: "is", value: [next, votes] } satisfies Rule]
+      : [next]),
+  );
+  return updated;
+}
+
 export function withOp(rule: Rule, op: RuleOp): Rule {
   const meta = fieldMeta(rule.field);
   if (!meta) return { ...rule, op };
@@ -478,6 +559,8 @@ const isNonEmptyScalar = (x: unknown): boolean =>
 
 /** Incomplete rules (no values picked yet) are left out of previews. */
 export function isRuleComplete(rule: Rule): boolean {
+  if (rule.field === "library")
+    return typeof rule.value === "number" && Number.isSafeInteger(rule.value) && rule.value > 0;
   if (rule.field === "group")
     return (
       Array.isArray(rule.value) &&
@@ -509,6 +592,8 @@ export function isRuleComplete(rule: Rule): boolean {
     if (typeof v === "object" && v !== null) return Object.keys(v).length > 0;
     return isNonEmptyScalar(v);
   }
+  if (meta.kind === "text")
+    return typeof v === "string" && v.trim() !== "" && [...v].length >= 3 && !/[%_\\]/.test(v);
   if (meta.kind === "title") return pickedTitlesOf(rule).length > 0;
   if (meta.kind === "bool") return typeof v === "boolean";
   if (Array.isArray(v)) {
@@ -518,9 +603,14 @@ export function isRuleComplete(rule: Rule): boolean {
   return isNonEmptyScalar(v);
 }
 
+function decadeLabel(value: string): string {
+  return /^\d{4}$/.test(value) ? t("{decade}s", { decade: value }) : value;
+}
+
 function listText(rule: Rule, values: unknown[], all: boolean): string {
   const labels = rule.label ? rule.label.split(", ").filter(Boolean) : [];
-  const shown = labels.length === values.length ? labels : values.map(String);
+  const names = labels.length === values.length ? labels : values.map(String);
+  const shown = rule.field === "decade" ? names.map(decadeLabel) : names;
   if (all || shown.length <= 3) return shown.join(", ");
   return tn(shown.length - 2, "{names} and {count} more", "{names} and {count} more", {
     names: shown.slice(0, 2).join(", "),
@@ -559,6 +649,10 @@ export function excludesUnrated(spec: CollectionSpec): boolean {
 /** One-line human description, e.g. "Genre is any of Horror, Thriller". */
 export function describeRule(rule: Rule, allValues = false): string {
   const meta = fieldMeta(rule.field);
+  if (rule.field === "group" && Array.isArray(rule.value)) {
+    const children = rule.value.map((child: Rule) => describeRule(child, allValues));
+    return `(${new Intl.ListFormat(getLocale(), { type: "conjunction" }).format(children)})`;
+  }
   const label = meta?.label ?? rule.field;
   const v = rule.value;
   if (meta?.kind === "bool")
@@ -572,6 +666,7 @@ export function describeRule(rule: Rule, allValues = false): string {
     return t("{field} in the last {window}", { field: label, window: formatWithin(v) });
   if (rule.op === "unknown") return t("{field} is not set", { field: label });
   if (rule.op === "known") return t("{field} is set", { field: label });
+  if (rule.field === "titleText") return t("Title contains {value}", { value: String(v || "…") });
   if (meta?.field === "title") {
     const names = pickedTitlesOf(rule).map((p) => p.title || `#${p.key}`);
     const shown =
@@ -585,6 +680,35 @@ export function describeRule(rule: Rule, allValues = false): string {
             });
     const op: RuleOp = rule.op === "notIn" || rule.op === "isNot" ? "isNot" : "is";
     return opPhrase(op, meta.kind, label, shown);
+  }
+  if (meta?.field === "person" && Array.isArray(v)) {
+    const credits = v.map((value, index) => {
+      const ref =
+        value != null && typeof value === "object"
+          ? (value as { id?: number; name?: string; role?: string })
+          : undefined;
+      const name = ref?.name || rule.label?.split(", ")[index] || String(ref?.id ?? value);
+      switch (ref?.role) {
+        case "director":
+          return { name, credit: t("Directed by {name}", { name }) };
+        case "writer":
+          return { name, credit: t("Written by {name}", { name }) };
+        case "cast":
+          return { name, credit: t("Starring {name}", { name }) };
+        case "crew":
+          return { name, credit: t("Crew includes {name}", { name }) };
+        default:
+          return { name, credit: "" };
+      }
+    });
+    if (credits.some(({ credit }) => credit)) {
+      const descriptions = credits.map(
+        ({ name, credit }) => credit || t("Credits include {name}", { name }),
+      );
+      return rule.op === "notIn" || rule.op === "isNot"
+        ? t("Exclude titles with these credits: {credits}", { credits: descriptions.join(" · ") })
+        : descriptions.join(" · ");
+    }
   }
   if (meta?.field === "contentRating") {
     const values = (Array.isArray(v) ? v : [v]).filter((x) => x !== "" && x != null);
@@ -600,7 +724,12 @@ export function describeRule(rule: Rule, allValues = false): string {
   if (Array.isArray(v))
     return opPhrase(rule.op, meta?.kind, label, listText(rule, v, allValues) || "…");
   const text = rule.label || (v === "" || v === undefined || v === null ? "…" : String(v));
-  return opPhrase(rule.op, meta?.kind, label, `${text}${typeof v === "number" ? unit : ""}`);
+  return opPhrase(
+    rule.op,
+    meta?.kind,
+    label,
+    `${rule.field === "decade" ? decadeLabel(text) : text}${typeof v === "number" ? unit : ""}`,
+  );
 }
 
 /** "{field} {operator} {value}" as one translatable phrase per operator. */
@@ -718,6 +847,7 @@ export function isSourceComplete(s: Source): boolean {
         v.url.trim(),
       )
     );
+  if (s.kind === "mdblist") return typeof v.url === "string" && Boolean(v.url.trim());
   if (typeof v.url === "string") return v.url === "••••" || /^https?:\/\/\S+$/.test(v.url.trim());
   if (Array.isArray(v.keys)) return v.keys.length > 0;
   if (v.params && typeof v.params === "object")
@@ -790,7 +920,11 @@ export const SORTS = localized<{ value: CollectionSort; label: string; hint: str
     label: t("Latest season premiere"),
     hint: t("Premiere of the latest aired regular season; unknown dates last"),
   },
-  { value: "added", label: t("Date added"), hint: t("When titles entered Ether") },
+  {
+    value: "added",
+    label: t("Date added"),
+    hint: t("Movie release date or latest episode air date"),
+  },
   { value: "title", label: t("Title"), hint: t("Alphabetical") },
   {
     value: "personal",
@@ -810,7 +944,7 @@ export const REFRESH_OPTIONS = localized<
 >(() => [
   { value: "live", label: t("Always up to date"), hint: t("Always up to date") },
   { value: "hourly", label: t("Hourly"), hint: t("Rebuilt every hour") },
-  { value: "daily", label: t("Daily"), hint: t("Rebuilt overnight") },
+  { value: "daily", label: t("Daily"), hint: t("Rebuilt once a day") },
   { value: "weekly", label: t("Weekly"), hint: t("Rebuilt once a week") },
 ]);
 
@@ -836,12 +970,14 @@ export function blankSpec(mediaType: CollectionSpec["mediaType"] = "movie"): Col
 /** Fill in anything a server or template omitted so the editor never meets undefined. */
 export function normalizeSpec(spec: Partial<CollectionSpec>): CollectionSpec {
   const base = blankSpec(spec.mediaType ?? "movie");
+  const dateField = (rule: Rule): Rule =>
+    rule.field === "addedAt" ? { ...rule, field: "etherAdded" } : rule;
   return {
     ...base,
     ...spec,
     sources: Array.isArray(spec.sources) && spec.sources.length ? spec.sources : base.sources,
-    rules: Array.isArray(spec.rules) ? spec.rules : [],
-    exclude: Array.isArray(spec.exclude) ? spec.exclude : [],
+    rules: Array.isArray(spec.rules) ? spec.rules.map(dateField) : [],
+    exclude: Array.isArray(spec.exclude) ? spec.exclude.map(dateField) : [],
     artwork: { ...base.artwork, ...(spec.artwork ?? {}) },
     browseInApps: spec.browseInApps ?? base.browseInApps,
   };
@@ -874,7 +1010,8 @@ export function specProblems(spec: CollectionSpec): string[] {
   if (!spec.name.trim()) out.push(t("Give the collection a name."));
   if (spec.sources.length === 0) out.push(t("Add at least one source."));
   const badSources = spec.sources.filter((s) => !isSourceComplete(s));
-  if (badSources.length)
+  if (badSources.length && spec.watchOrder) out.push(t("Add at least one title."));
+  else if (badSources.length)
     out.push(
       tn(
         badSources.length,

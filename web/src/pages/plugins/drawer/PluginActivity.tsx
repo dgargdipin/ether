@@ -1,8 +1,9 @@
+import { Drawer } from "../../../components/Drawer";
 import { PluginFailureTechnical, pluginFailureSentence } from "../../../components/PluginFailure";
 import { copyText } from "../../../components/CopyButton";
 import { Badge, Button, Switch, cn, confirmDialog, toast } from "@braedonsaunders/appkit-ui";
 import { Check, ChevronRight, Copy, RefreshCw, Undo2 } from "lucide-react";
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Segmented } from "../../../components/fields";
 import { Section } from "../../../components/layout";
 import { t, tn } from "../../../i18n";
@@ -108,6 +109,8 @@ function CallsTable({
   const slow = all.filter((c) => c.ms >= SLOW_CALL_MS);
   const shown = (filter === "errors" ? errors : filter === "slow" ? slow : all).slice(0, 100);
 
+  const call = all.find((entry) => entry.id === open);
+
   return (
     <Section
       title={t("Recent calls")}
@@ -166,99 +169,92 @@ function CallsTable({
             {shown.map((c) => {
               const failed = isFailed(c);
               const n = resultCount(c);
-              const expanded = open === c.id;
               return (
-                <Fragment key={c.id}>
-                  <tr className="border-b border-border-subtle last:border-b-0 hover:bg-surface-hover">
-                    <td
-                      className="hidden truncate whitespace-nowrap px-5 py-2.5 text-xs text-fg-muted sm:table-cell"
-                      title={formatDateTime(c.created)}
+                <tr
+                  key={c.id}
+                  className="border-b border-border-subtle last:border-b-0 hover:bg-surface-hover"
+                >
+                  <td
+                    className="hidden truncate whitespace-nowrap px-5 py-2.5 text-xs text-fg-muted sm:table-cell"
+                    title={formatDateTime(c.created)}
+                  >
+                    {relativeTime(c.created)}
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setOpen(c.id)}
+                      aria-haspopup="dialog"
+                      className="flex w-full min-w-0 cursor-pointer items-start gap-1.5 text-left"
                     >
-                      {relativeTime(c.created)}
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <button
-                        type="button"
-                        onClick={() => setOpen(expanded ? null : c.id)}
-                        aria-expanded={expanded}
-                        className="flex w-full min-w-0 cursor-pointer items-start gap-1.5 text-left"
-                      >
-                        <ChevronRight
-                          size={13}
-                          className={cn(
-                            "shrink-0 text-fg-subtle transition-transform",
-                            expanded && "rotate-90",
-                          )}
-                          aria-hidden
-                        />
-                        <span className="min-w-0 break-words text-fg">
-                          {describeCall(c.route, detail, titles)}
-                        </span>
-                      </button>
-                      {c.failure ? (
-                        <p className="mt-1 break-words pl-5 text-xs text-danger">
-                          {pluginFailureSentence(c.failure)}
-                        </p>
-                      ) : null}
-                    </td>
-                    <td className="px-2 py-2.5">
-                      {failed ? (
-                        <Badge variant="destructive">{t("Failed")}</Badge>
-                      ) : n !== undefined ? (
-                        <Badge variant={n ? "success" : "secondary"}>
-                          {tn(n, "{count} result", "{count} results")}
-                        </Badge>
-                      ) : (
-                        <Badge variant="success">{t("OK")}</Badge>
-                      )}
-                    </td>
-                    <td
-                      className={cn(
-                        "hidden whitespace-nowrap px-5 py-2.5 text-right text-xs tabular-nums sm:table-cell",
-                        c.ms >= SLOW_CALL_MS ? "font-medium text-warning" : "text-fg-muted",
-                      )}
-                    >
-                      {t("{ms} ms", { ms: formatNumber(c.ms, 0) })}
-                    </td>
-                  </tr>
-                  {expanded ? (
-                    <tr className="border-b border-border-subtle bg-bg-subtle">
-                      <td colSpan={4} className="px-5 py-3">
-                        <p className="mb-2 text-xs text-fg-muted sm:hidden">
-                          {formatDateTime(c.created)} ·{" "}
-                          {t("{ms} ms", { ms: formatNumber(c.ms, 0) })}
-                        </p>
-                        {c.failure ? (
-                          <div className="text-xs text-fg-muted">
-                            <PluginFailureTechnical failure={c.failure} />
-                          </div>
-                        ) : (
-                          <p className="mb-2 break-all font-mono text-xs text-fg-muted">
-                            {c.method} {c.route}
-                            {failed && c.status
-                              ? ` · ${t("HTTP {status}", { status: c.status })}`
-                              : ""}
-                          </p>
-                        )}
-                        {!c.failure && c.error ? (
-                          <p className="mb-2 break-words font-mono text-xs text-danger">
-                            {c.error}
-                          </p>
-                        ) : null}
-                        {c.response ? (
-                          <pre className="max-h-64 overflow-auto rounded-lg border border-border bg-surface p-3 font-mono text-[11px] leading-relaxed text-fg">
-                            {pretty(c.response)}
-                          </pre>
-                        ) : null}
-                      </td>
-                    </tr>
-                  ) : null}
-                </Fragment>
+                      <ChevronRight size={13} className="shrink-0 text-fg-subtle" aria-hidden />
+                      <span className="min-w-0 break-words text-fg">
+                        {describeCall(c.route, detail, titles)}
+                      </span>
+                    </button>
+                    {c.failure ? (
+                      <p className="mt-1 break-words pl-5 text-xs text-danger">
+                        {pluginFailureSentence(c.failure)}
+                      </p>
+                    ) : null}
+                  </td>
+                  <td className="px-2 py-2.5">
+                    {failed ? (
+                      <Badge variant="destructive">{t("Failed")}</Badge>
+                    ) : n !== undefined ? (
+                      <Badge variant={n ? "success" : "secondary"}>
+                        {tn(n, "{count} result", "{count} results")}
+                      </Badge>
+                    ) : (
+                      <Badge variant="success">{t("OK")}</Badge>
+                    )}
+                  </td>
+                  <td
+                    className={cn(
+                      "hidden whitespace-nowrap px-5 py-2.5 text-right text-xs tabular-nums sm:table-cell",
+                      c.ms >= SLOW_CALL_MS ? "font-medium text-warning" : "text-fg-muted",
+                    )}
+                  >
+                    {t("{ms} ms", { ms: formatNumber(c.ms, 0) })}
+                  </td>
+                </tr>
               );
             })}
           </tbody>
         </table>
       )}
+      {call ? (
+        <Drawer
+          open
+          stacked
+          onClose={() => setOpen(null)}
+          title={describeCall(call.route, detail, titles)}
+        >
+          <p className="mb-2 text-xs text-fg-muted ">
+            {formatDateTime(call.created)} · {t("{ms} ms", { ms: formatNumber(call.ms, 0) })}
+          </p>
+          {call.failure ? (
+            <div className="text-xs text-fg-muted">
+              <PluginFailureTechnical failure={call.failure} />
+            </div>
+          ) : (
+            <p className="mb-2 break-all font-mono text-xs text-fg-muted">
+              {call.method} {call.route}
+              {isFailed(call) && call.status
+                ? ` · ${t("HTTP {status}", { status: call.status })}`
+                : ""}
+            </p>
+          )}
+          {!call.failure && call.error ? (
+            <p className="mb-2 break-words font-mono text-xs text-danger">{call.error}</p>
+          ) : null}
+          {call.response ? (
+            <pre className="max-h-64 overflow-auto rounded-lg border border-border bg-surface p-3 font-mono text-[11px] leading-relaxed text-fg">
+              {pretty(call.response)}
+            </pre>
+          ) : null}
+        </Drawer>
+      ) : null}
     </Section>
   );
 }

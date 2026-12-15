@@ -95,6 +95,9 @@ func TestFlushMovieAndSkipAnime(t *testing.T) {
 	if _, err := db.Exec(`UPDATE simkl_tokens SET next_post=0 WHERE user_id=1`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`UPDATE simkl_post_pacing SET next_post=0 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.FlushOne(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +124,7 @@ func TestStateCompletionFeedsOutboxWithoutImportEcho(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := state.New(db, state.Options{})
+	defer func() { _ = st.Close(ctx) }()
 	var enqueueErr error
 	unsub := st.Subscribe(func(ev state.Event) {
 		if err := Enqueue(ctx, db, ev); err != nil {
@@ -131,6 +135,9 @@ func TestStateCompletionFeedsOutboxWithoutImportEcho(t *testing.T) {
 	if err := st.Scrobble(ctx, 1, core.MovieKey(123)); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if enqueueErr != nil {
 		t.Fatal(enqueueErr)
 	}
@@ -139,6 +146,9 @@ func TestStateCompletionFeedsOutboxWithoutImportEcho(t *testing.T) {
 		return state.ImportBatch{Records: []state.ImportRecord{{UserID: 1, Key: core.MovieKey(456), Views: 1, ViewedAt: at}}}, nil
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var count int

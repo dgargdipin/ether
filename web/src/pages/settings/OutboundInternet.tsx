@@ -166,12 +166,7 @@ export function OutboundInternet({ hidden = false }: { hidden?: boolean }) {
   };
 
   return (
-    <SettingsSection
-      title={t("How Ether reaches the internet")}
-      description={t(
-        "Choose a proxy for source traffic and Plex account services, or set a connection for an individual host.",
-      )}
-    >
+    <SettingsSection title={t("How Ether reaches the internet")}>
       {Array.from(sources, (variable) => (
         <p key={variable} className="border-b border-border px-4 py-2 text-xs text-fg-muted">
           {variable === "ETHER_OUTBOUND_PROXY_FILE"
@@ -291,48 +286,56 @@ export function OutboundInternet({ hidden = false }: { hidden?: boolean }) {
           }
         />
         <RouteSwitch
+          setting="proxy-route-indexers"
           label={t("Indexers and built-in sites")}
           checked={draft.indexers}
           disabled={fixed("indexers")}
           onChange={(indexers) => patch({ indexers })}
         />
         <RouteSwitch
+          setting="proxy-route-addons"
           label={t("Stremio addons and plugins")}
           checked={draft.stremio}
           disabled={fixed("stremio")}
           onChange={(stremio) => patch({ stremio })}
         />
         <RouteSwitch
+          setting="proxy-route-live-tv"
           label={t("Live TV and IPTV channels")}
           checked={draft.liveTV}
           disabled={fixed("liveTV")}
           onChange={(liveTV) => patch({ liveTV })}
         />
         <RouteSwitch
+          setting="proxy-route-debrid"
           label={t("Debrid services and streams")}
           checked={draft.debrid}
           disabled={fixed("debrid")}
           onChange={(debrid) => patch({ debrid })}
         />
         <RouteSwitch
+          setting="proxy-route-usenet"
           label={t("Usenet")}
           checked={draft.usenet}
           disabled={fixed("usenet")}
           onChange={(usenet) => patch({ usenet })}
         />
         <RouteSwitch
+          setting="proxy-route-metadata"
           label={t("Metadata, artwork, subtitles and the language model")}
           checked={draft.metadata}
           disabled={fixed("metadata")}
           onChange={(metadata) => patch({ metadata })}
         />
         <RouteSwitch
+          setting="proxy-route-plex-tv"
           label={t("Plex account services (plex.tv)")}
           checked={draft.plextv}
           disabled={fixed("plextv")}
           onChange={(plextv) => patch({ plextv })}
         />
         <RouteSwitch
+          setting="proxy-route-extras"
           label={t("Trailers and extras")}
           checked={draft.extras}
           disabled={fixed("extras")}
@@ -359,11 +362,13 @@ export function OutboundInternet({ hidden = false }: { hidden?: boolean }) {
 }
 
 function RouteSwitch({
+  setting,
   label,
   checked,
   disabled,
   onChange,
 }: {
+  setting: string;
   label: string;
   checked: boolean;
   disabled?: boolean;
@@ -371,6 +376,7 @@ function RouteSwitch({
 }) {
   return (
     <SettingsRow
+      setting={setting}
       title={label}
       control={
         <Switch

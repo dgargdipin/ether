@@ -7,8 +7,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// The Home template puts the banner above the shelves and pins Continue
-// Watching in the first shelf position.
 func templateHarness(t *testing.T) *harness {
 	caps := []string{core.CapCharts, core.CapTaste, core.CapProgress, core.CapAdded, core.CapReleased, core.CapPopularity, core.CapCatalogue}
 	return newHarness(t, func(o *Options) {
@@ -32,28 +30,22 @@ func TestTemplatePageHome(t *testing.T) {
 	if len(p.Rows) < 8 {
 		t.Fatalf("only %d default rows: %+v", len(p.Rows), p.Rows)
 	}
-	banner := p.Rows[0]
-	if banner.Source.Kind != KindFeaturedBanner || banner.Placement.Mode != core.PlacementAuto || banner.Placement.Position != 0 {
-		t.Fatalf("banner = %+v, want Featured banner above the shelves", banner)
+	if !p.ListOrder || p.Rows[0].Source.Kind != KindContinue {
+		t.Fatalf("want Continue Watching at the start of the list: %+v", p)
 	}
-	first := p.Rows[1]
-	if first.Source.Kind != KindContinue || first.Placement.Mode != core.PlacementPinned || first.Placement.Position != 1 {
-		t.Fatalf("first shelf = %+v, want Continue Watching pinned #1", first)
-	}
-	names := map[string]bool{}
-	ids := map[string]bool{banner.ID: true, first.ID: true}
-	for _, r := range p.Rows[2:] {
-		if r.Placement.Mode != core.PlacementAuto && r.Source.Kind != SourceSurface {
-			t.Errorf("%s is %s, want auto", r.Source.Kind, r.Placement.Mode)
+	ids := map[string]bool{}
+	slots := 0
+	for _, row := range p.Rows {
+		if row.Placement.Mode != core.PlacementAuto || row.Placement.Position != 0 || row.Source.Kind == KindFeaturedBanner || ids[row.ID] {
+			t.Fatalf("unexpected row: %+v", row)
 		}
-		if ids[r.ID] {
-			t.Errorf("duplicate row id %s", r.ID)
+		ids[row.ID] = true
+		if row.Source.Kind == KindPickedByEther {
+			slots++
 		}
-		ids[r.ID] = true
-		names[r.Name] = true
 	}
-	if !names["Trending This Week"] {
-		t.Fatalf("Trending This Week missing: %v", names)
+	if slots < 4 {
+		t.Fatalf("expected several suggestions, got %d", slots)
 	}
 	// The template is a valid page: it saves as is.
 	if _, err := h.e.SavePage(context.Background(), p); err != nil {
@@ -77,11 +69,11 @@ func TestTemplatePageLibraries(t *testing.T) {
 		return out
 	}
 	movies := kinds(core.LibraryPage(1, "recommended"))
-	if !movies[KindPerson] || !movies[KindTopRated] || movies[KindNewSeasons] {
+	if !movies[KindPickedByEther] || !movies[KindRecentlyAdded] || movies[KindUpNext] {
 		t.Fatalf("movies template = %v", movies)
 	}
 	shows := kinds(core.LibraryPage(2, "recommended"))
-	if !shows[KindNewSeasons] || !shows[KindBinge] || shows[KindEra] {
+	if !shows[KindPickedByEther] || !shows[KindUpNext] || !shows[KindRecentlyAdded] {
 		t.Fatalf("shows template = %v", shows)
 	}
 }

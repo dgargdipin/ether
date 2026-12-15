@@ -517,7 +517,7 @@ func TestWatchCandidatesHealthSignalsAndRevisionInvalidation(t *testing.T) {
 }
 
 func TestWatchCandidatesIndexedOnLargeLineup(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	db, err := store.Open(ctx, t.TempDir())
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -574,11 +574,14 @@ func TestWatchCandidatesIndexedOnLargeLineup(t *testing.T) {
 	if err := svc.demandSearchIndex(ctx); err != nil {
 		t.Fatalf("demandSearchIndex: %v", err)
 	}
-	for deadline := time.Now().Add(10 * time.Second); !svc.isSearchReady(); {
-		if time.Now().After(deadline) {
-			t.Fatalf("search index did not finish backfilling 10k channels in time")
-		}
-		time.Sleep(15 * time.Millisecond)
+	svc.searchMu.Lock()
+	done := svc.searchDone
+	svc.searchMu.Unlock()
+	if done != nil {
+		<-done
+	}
+	if !svc.isSearchReady() {
+		t.Fatal("search index backfill did not succeed")
 	}
 
 	revBefore, err := svc.GuideRevision(ctx, viewer)

@@ -312,6 +312,10 @@ func (i *instance) plexProfileChallenge(w http.ResponseWriter, r *http.Request, 
 		fail(w, err, r)
 		return
 	}
+	if !i.profileCredentialCanSignIn(r, access) {
+		profileProblem(w, r, frontend.ErrHouseholdProfileIneligible)
+		return
+	}
 	if d.ID != requestDevice(r).ID {
 		problem(w, http.StatusBadRequest, "request", "invalid_device")
 		return

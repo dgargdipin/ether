@@ -2,7 +2,7 @@
 // Home or one rows tab of a library; a row is a source, a scope (libraries),
 // a look and a placement. These types mirror internal/core/pages.go.
 import { t } from "../i18n";
-import type { Device, TitleCard } from "./contract";
+import type { TitleCard } from "./contract";
 
 export type PageKey = string;
 export type PlacementMode = "pinned" | "auto" | "hide";
@@ -11,15 +11,13 @@ export type RowStyle = "" | "standard" | "hero" | "wide" | "tiles" | "tracks";
 export type RowCard = "" | "poster" | "landscape" | "square" | "round";
 export type Daypart = "morning" | "afternoon" | "evening" | "late";
 
+export const SEASONAL = "seasonal";
+export const MAX_SEASONAL_OFFSET = 365;
 export const FEATURED_BANNER = "featured-banner";
 export const PAGE_HOME: PageKey = "home";
 /** At most this many rows come from one "one row per library" row. */
 export const MAX_ROWS_PER_LIBRARY_ROW = 6;
 
-export interface PageLength {
-  rows?: number;
-  byDevice?: Partial<Record<Device, number>>;
-}
 export interface PageTuning {
   discovery?: number;
   freshness?: number;
@@ -27,7 +25,27 @@ export interface PageTuning {
 }
 export type TuningDial = keyof PageTuning;
 
+export interface SeasonalHoliday {
+  id: string;
+  enabled: boolean;
+  daysBefore?: number;
+  daysAfter?: number;
+  collectionId?: string;
+}
+export interface SeasonalOption {
+  id: string;
+  hasDefault: boolean;
+  enabledByDefault: boolean;
+}
+
+export function defaultSeasonal(options: SeasonalOption[] = []) {
+  return {
+    holidays: options.map((h) => ({ id: h.id, enabled: h.enabledByDefault })),
+  };
+}
+
 export interface RowSource {
+  seasonal?: { holidays: SeasonalHoliday[] };
   collectionId?: string;
   kind: string;
   params?: Record<string, string>;
@@ -42,7 +60,8 @@ export interface RowLook {
   hideWatched?: boolean;
   numbered?: boolean | null;
   trailer?: boolean | null;
-  keepWhole?: boolean;
+  episodeCount?: boolean | null;
+  skipRepeats?: boolean;
   bannerSource?: "visible-rows" | "first-row";
 }
 export interface DateRange {
@@ -67,7 +86,6 @@ export interface RowPlacement {
   mode: PlacementMode;
   position?: number;
   when?: Schedule | null;
-  devices?: Device[];
   audience: Audience;
   notAbove?: number;
   notBelow?: number;
@@ -87,6 +105,7 @@ export interface PageRow {
   id: string;
   source: RowSource;
   scope: RowScope;
+  pickedHub?: string;
   name?: string;
   look: RowLook;
   placement: RowPlacement;
@@ -100,17 +119,22 @@ export interface RowOverride {
 export interface PageVariant {
   onlyFixed?: boolean;
   viewer: number;
-  length?: PageLength;
   rows: RowOverride[];
 }
+export interface PagePickExclusion {
+  hub: string;
+  source: RowSource;
+  viewer?: number;
+}
 export interface RowPage {
+  listOrder?: boolean;
   onlyFixed?: boolean;
   key: PageKey;
-  length: PageLength;
   tuning?: PageTuning;
   skipHome?: boolean | null;
   rows: PageRow[];
   variants?: PageVariant[];
+  excludedPicks?: PagePickExclusion[];
   offered?: string[];
   revision: number;
   updatedAt?: string;
@@ -150,7 +174,6 @@ export interface PageDoc {
   library?: PageLibrary;
   libraries?: PageLibrary[];
   viewersWithChanges?: { id: number; name: string; changes: number }[] | null;
-  defaultLength: number;
 }
 
 export interface ParamOption {
@@ -173,6 +196,7 @@ export interface RowSourceInfo {
   kind: string;
   title: string;
   description: string;
+  keywords?: string[];
   /** keep, trending, new, foryou, top, browse, collections, plugins or live. */
   group: string;
   personal: boolean;
@@ -201,9 +225,16 @@ export interface PageSource extends RowSourceInfo {
   refs?: ParamOption[];
 }
 export interface SourcesDoc {
+  seasonalOptions?: SeasonalOption[];
   sources: PageSource[];
   libraries: PageLibrary[];
-  collections?: { id: string; name: string; count: number; mediaType?: string }[];
+  collections?: {
+    id: string;
+    name: string;
+    count: number;
+    mediaType?: string;
+    contentScope?: string[];
+  }[];
 }
 
 export interface RowPresentation {
@@ -218,6 +249,7 @@ export interface RowPresentation {
   trailer?: boolean;
   hideWatched?: boolean;
   surface?: { plugin: string; pluginName?: string; surface: string };
+  hideEpisodeCount?: boolean;
 }
 
 /** A served row in a preview. */
@@ -240,7 +272,6 @@ export interface PreviewRow {
   flags?: string[] | null;
   /** A row drawn faintly where it would sit. */
   ghost?: boolean;
-  pageFull?: boolean;
   hiddenReason?: string;
   hiddenCode?: string;
   duplicateOf?: string;
@@ -281,10 +312,9 @@ export interface ViewerAccess {
 }
 export interface PreviewSummary {
   rows: number;
-  length: number;
   pinned: number;
   auto: number;
-  /** Rows only some apps draw (plugin rows in Vela): not in rows, not counted toward the length. */
+  /** Rows only some apps draw (plugin rows in Vela): reported separately. */
   appOnly?: number;
 }
 export interface PagePreview {
@@ -296,7 +326,6 @@ export interface PagePreview {
 export interface PreviewRequest {
   page?: RowPage;
   viewer?: number;
-  device: Device;
   at: string;
   count?: number;
 }
@@ -356,10 +385,6 @@ export function effectiveRow(page: RowPage, row: PageRow, viewer: number | null)
   return { ...row, look: o.look ?? row.look, placement: o.placement ?? row.placement };
 }
 
-export function effectiveLength(page: RowPage, viewer: number | null): PageLength {
-  return variantFor(page, viewer)?.length ?? page.length;
-}
-
 /** Writes a Look or Placement change for one viewer ("Changes just for Luca"). */
 export function setOverride(
   page: RowPage,
@@ -387,9 +412,7 @@ export function setOverride(
 export function clearOverride(page: RowPage, viewer: number, rowId: string): RowPage {
   const variants = (page.variants ?? [])
     .map((v) => (v.viewer === viewer ? { ...v, rows: v.rows.filter((r) => r.row !== rowId) } : v))
-    .filter(
-      (v) => v.viewer !== viewer || v.rows.length > 0 || v.length || v.onlyFixed !== undefined,
-    );
+    .filter((v) => v.viewer !== viewer || v.rows.length > 0 || v.onlyFixed !== undefined);
   return { ...page, variants };
 }
 
@@ -400,7 +423,7 @@ export function hasOverride(page: RowPage, viewer: number | null, rowId: string)
 export function changeCount(page: RowPage, viewer: number): number {
   const v = variantFor(page, viewer);
   if (!v) return 0;
-  return v.rows.length + (v.length ? 1 : 0);
+  return v.rows.length;
 }
 
 // ---------------------------------------------------------------- draft helpers
@@ -422,7 +445,7 @@ function draftKey(key: PageKey, revision: number): string {
   return `${DRAFT_PREFIX}${key}@${revision}`;
 }
 
-/** The kept draft of a page at this revision, if any. Older revisions are stale and dropped. */
+/** The kept draft of a page at this revision, if any. */
 export function loadDraft(key: PageKey, revision: number): RowPage | null {
   try {
     const mine = draftKey(key, revision);
@@ -436,21 +459,21 @@ export function loadDraft(key: PageKey, revision: number): RowPage | null {
 }
 
 /** Any kept draft of a page (whatever its revision), for the page picker's counts. */
-export function peekDraft(key: PageKey): RowPage | null {
+export function peekDraft(key: PageKey, beforeRevision = Infinity): RowPage | null {
   try {
     let found: RowPage | null = null;
+    let foundRevision = -Infinity;
     const prefix = `${DRAFT_PREFIX}${key}@`;
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k || !k.startsWith(prefix)) continue;
+      const revision = Number(k.slice(prefix.length));
+      if (!(revision < beforeRevision && revision > foundRevision)) continue;
       const page = JSON.parse(localStorage.getItem(k) ?? "null") as RowPage | null;
-      if (
-        page &&
-        page.key === key &&
-        Array.isArray(page.rows) &&
-        (!found || page.revision > found.revision)
-      )
+      if (page && page.key === key && Array.isArray(page.rows)) {
         found = page;
+        foundRevision = revision;
+      }
     }
     return found;
   } catch {
@@ -537,7 +560,6 @@ export function normalizePins(page: RowPage, prefer?: string): RowPage {
         a.mode || "everyone",
         a.viewers?.length ? a.viewers : null,
         x.pl.when ?? null,
-        x.pl.devices?.length ? x.pl.devices : null,
       ]);
       groups.set(sig, [...(groups.get(sig) ?? []), x]);
     }
@@ -617,7 +639,7 @@ export function removeRow(page: RowPage, rowId: string): RowPage {
     rows: page.rows.filter((r) => r.id !== rowId),
     variants: page.variants
       ?.map((v) => ({ ...v, rows: v.rows.filter((o) => o.row !== rowId) }))
-      .filter((v) => v.rows.length > 0 || v.length || v.onlyFixed !== undefined),
+      .filter((v) => v.rows.length > 0 || v.onlyFixed !== undefined),
   };
 }
 
@@ -845,9 +867,6 @@ export function holidayGroupLabel(g: HolidayInfo["group"]): string {
   }
 }
 
-function dayNames(): string[] {
-  return [t("Sun"), t("Mon"), t("Tue"), t("Wed"), t("Thu"), t("Fri"), t("Sat")];
-}
 export function monthNames(): string[] {
   return [
     t("Jan"),
@@ -876,53 +895,6 @@ export function daypartLabel(d: Daypart): string {
       return t("Late (10 PM–5 AM)");
   }
 }
-export function deviceLabel(d: Device): string {
-  switch (d) {
-    case "tv":
-      return t("TV");
-    case "mobile":
-      return t("Phone & tablet");
-    case "desktop":
-      return t("Computer");
-    default:
-      return t("Web");
-  }
-}
-
-function dayRun(days: number[]): string {
-  const names = dayNames();
-  const sorted = [...days].sort((a, b) => a - b);
-  const contiguous = sorted.every((d, i) => i === 0 || d === sorted[i - 1]! + 1);
-  if (contiguous && sorted.length > 2) return `${names[sorted[0]!]}–${names[sorted.at(-1)!]}`;
-  return sorted.map((d) => names[d]).join(", ");
-}
-
-/** A short chip for a row's schedule and devices: "Fri–Sat evenings · TV". */
-export function scheduleSummary(s: Schedule | null | undefined, devices?: Device[]): string {
-  const parts: string[] = [];
-  if (s && !isEmptySchedule(s)) {
-    const preset = presetOf(s);
-    if (preset === "evenings") parts.push(t("Evenings"));
-    else if (preset === "weeknights") parts.push(t("Weeknights"));
-    else if (preset === "weekends") parts.push(t("Weekends"));
-    else if (preset === "weekend-nights") parts.push(t("Fri–Sat evenings"));
-    else if (preset === "mornings") parts.push(t("Mornings"));
-    else {
-      if (s.holidays?.length) {
-        const byId = new Map(holidays().map((h) => [h.id, h.label]));
-        parts.push(s.holidays.map((h) => byId.get(h) ?? h).join(", "));
-      }
-      if (s.days?.length) parts.push(dayRun(s.days));
-      if (s.dayparts?.length) parts.push(s.dayparts.map(daypartLabel).join(", ").toLowerCase());
-      if (s.months?.length) parts.push(s.months.map((m) => monthNames()[m - 1]).join(", "));
-      if (s.dates?.length)
-        parts.push(s.dates.map((d) => `${d.from}–${d.to}${d.yearly ? "" : ""}`).join(", "));
-    }
-  }
-  if (devices?.length) parts.push(devices.map(deviceLabel).join(", "));
-  return parts.join(" · ");
-}
-
 export function experienceLabel(e: Experience): string {
   switch (e) {
     case "watch":
@@ -961,7 +933,7 @@ export function sourceGroupLabel(g: string): string {
     case "browse":
       return t("Browse");
     case "collections":
-      return t("Your collections");
+      return t("Collections on this server");
     case "plugins":
       return t("From plugins");
     case "live":
@@ -984,8 +956,20 @@ export const SOURCE_GROUP_ORDER = [
 ];
 
 /** "Trending {library}" → "Trending Movies". */
-export function fillLibrary(name: string, library: string): string {
-  return name.replaceAll("{library}", library);
+export function fillLibrary(name: string, library = ""): string {
+  return (library ? name : name.replaceAll(" {library}", ""))
+    .replaceAll("{library}", library)
+    .trim();
+}
+
+/** Libraries eligible for a row, in the order picked in the drawer. */
+export function rowScopeLibraries(scope: RowScope, libraries: PageLibrary[], source?: PageSource) {
+  const supported = libraries.filter(
+    (library) => !source?.libraries || source.libraries.includes(library.id),
+  );
+  return scope.libraries?.length
+    ? scope.libraries.flatMap((id) => supported.filter((library) => library.id === id))
+    : supported;
 }
 
 /** "Fri 28 Nov · 9 PM" for the preview's date and time. */

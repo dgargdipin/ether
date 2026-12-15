@@ -2,9 +2,12 @@ package migrate
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // Handler is intentionally unauthenticated: mount inside the owner's authenticated router.
@@ -73,7 +76,8 @@ func (s *Service) Handler() http.Handler {
 	})
 	m.HandleFunc("POST /csv/preview", func(w http.ResponseWriter, r *http.Request) {
 		viewer, _ := strconv.ParseInt(r.URL.Query().Get("viewer"), 10, 64)
-		p, e := s.PreviewCSV(r.Context(), viewer, r.URL.Query().Get("format"), r.URL.Query().Get("kind"), http.MaxBytesReader(w, r.Body, 16<<20))
+		ctx := context.WithValue(r.Context(), csvLocaleKey{}, rowtext.Locale(r.Header.Get("Accept-Language")))
+		p, e := s.PreviewCSV(ctx, viewer, r.URL.Query().Get("format"), r.URL.Query().Get("kind"), http.MaxBytesReader(w, r.Body, 16<<20))
 		reply(w, p, e)
 	})
 	m.HandleFunc("GET /csv/export", func(w http.ResponseWriter, r *http.Request) {

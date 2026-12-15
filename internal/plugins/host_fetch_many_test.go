@@ -148,9 +148,16 @@ function handle(req) {
 		t.Fatalf("item[1].bodyBase64=%q decoded=%x err=%v, want %x", got[1].BodyBase64, decoded, err, binaryBytes)
 	}
 
+	if err := env.m.store.putHealth(ctx, rec.ID, Health{Status: "attention", Reason: "simulated health change"}); err != nil {
+		t.Fatal(err)
+	}
+	env.m.flushFetchTraffic(ctx)
 	hh, err := env.m.store.health(ctx, rec.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if hh.Status != "attention" || hh.Reason != "simulated health change" {
+		t.Fatalf("traffic accounting changed health: %+v", hh)
 	}
 	if hh.Observed["a.example.test"] != 1 || hh.Observed["b.example.test"] != 1 {
 		t.Fatalf("observed hosts = %+v, want a=1 b=1", hh.Observed)

@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 )
 
-// StatusPath is the public, read-only startup status endpoint.
+// StatusPath is the public, read-only startup status endpoint (Status.Public).
 const StatusPath = "/ether/api/startup-status"
 
 // RecoveryPrefix is where a failed start's recovery API is mounted.
@@ -124,7 +124,7 @@ func (g *Gate) serveStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	_ = json.NewEncoder(w).Encode(g.Tracker.Snapshot())
+	_ = json.NewEncoder(w).Encode(g.Tracker.Snapshot().Public())
 }
 
 // serveStarting answers a request the server is not ready for.

@@ -1,3 +1,4 @@
+import type { ScreenSize } from "./screen";
 import { localized, t } from "../i18n";
 import { apiFetch } from "./api";
 import type { QualityProfile, ResolverTrace, ReleasePreferenceResult } from "./types";
@@ -5,6 +6,9 @@ import type { QualityProfile, ResolverTrace, ReleasePreferenceResult } from "./t
 /** Release console API (/ether/api/releases): search, pins, blocklist, history. */
 
 export function releaseReasonLabel(reason: string): string {
+  if (reason === "skipped: Always Usenet only uses Usenet") {
+    return t("skipped: Always Usenet only uses Usenet");
+  }
   if (
     reason === "3D copies require Play Version" ||
     reason === "skipped: 3D copies require Play Version"
@@ -12,6 +16,11 @@ export function releaseReasonLabel(reason: string): string {
     return t("Choose this 3D copy in Play Version.");
   }
   return reason;
+}
+
+export function guideImportWarning(warning: string): string {
+  const rule = /^Language rule left out \((.*)\)\.$/s.exec(warning)?.[1];
+  return rule ? t("Language rule left out ({rule}).", { rule }) : warning;
 }
 
 export interface ReleaseInfo {
@@ -37,6 +46,7 @@ export interface ReleaseInfo {
 }
 
 export interface Release {
+  indexerId?: string;
   id: string;
   guid?: string;
   indexer: string;
@@ -74,6 +84,7 @@ export interface HealthResult {
 }
 
 export interface ConsoleRelease {
+  titleBlocked?: boolean;
   preferences?: ReleasePreferenceResult;
   release: Release;
   score: number;
@@ -106,6 +117,7 @@ export interface Pin {
   // Preferred, with fallback: normal ranking takes over when it cannot play.
   fallback?: boolean;
   pinnedAt: string;
+  blocklistRemoved?: boolean;
   lastStatus?: PinStatus;
   lastReason?: string;
   lastCheckedAt?: string;
@@ -124,6 +136,7 @@ export interface ConsoleSearch {
   titleName: string;
   profile: string;
   cached: boolean;
+  indexerStatus?: "failed" | "partial";
   searchedAt: string;
   duration: number;
   winner?: string;
@@ -162,6 +175,7 @@ export interface ConsoleSeasonSearch {
   profile: string;
   searchedAt: string;
   duration: number;
+  partial?: boolean;
   packs: ConsoleSeasonPack[] | null;
   episodes: ConsoleSeasonEpisode[] | null;
 }
@@ -175,11 +189,13 @@ export interface BlockEntry {
   reason: string;
   source: "auto" | "owner";
   manual: boolean;
+  health?: HealthResult;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface HistoryRecord {
+  screen?: ScreenSize;
   played?: boolean;
   playbackDevice?: string;
   playbackReason?: string;
@@ -519,6 +535,13 @@ export const releaseConsole = {
     indexer?: string;
   }) => post<BlockEntry>("/blocklist", body),
   unblock: (releaseId: string) => del(`/blocklist/${encodeURIComponent(releaseId)}`),
+  blockBadRelease: (body: { key: string; releaseId: string; name?: string }) =>
+    apiFetch<unknown>(`${base}/bad-release`, { method: "POST", body: JSON.stringify(body) }),
+  setTitleBlock: (key: string, body: { releaseId: string; name?: string; blocked: boolean }) =>
+    apiFetch<null>(`${base}/title-blocks/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
   history: async (
     params: { key?: string; limit?: number; offset?: number },
     signal?: AbortSignal,

@@ -8,28 +8,51 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
-	xdraw "golang.org/x/image/draw"
-	"golang.org/x/image/font"
-	"golang.org/x/image/font/opentype"
-	"golang.org/x/image/math/fixed"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"math"
 	"strconv"
+
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	xdraw "golang.org/x/image/draw"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
 )
 
 //go:embed anton.ttf
 var rankDisplayFont []byte
 
+type rankedLayout uint8
+
+const (
+	rankedPortrait rankedLayout = iota
+	rankedWide
+	rankedInsetPoster
+)
+
 // Ranked shares the existing bounded, coalescing durable overlay cache. It is
 // invoked only on an authorized image request, never during row construction.
 func (s *Service) Ranked(ctx context.Context, source []byte, rank int, wide bool, widths ...int) ([]byte, string, error) {
+	layout := rankedPortrait
+	if wide {
+		layout = rankedWide
+	}
+	return s.ranked(ctx, source, rank, layout, widths...)
+}
+
+// RankedPoster keeps the full-bleed portrait and draws the number inside it.
+func (s *Service) RankedPoster(ctx context.Context, source []byte, rank, width int) ([]byte, string, error) {
+	return s.ranked(ctx, source, rank, rankedInsetPoster, width)
+}
+
+func (s *Service) ranked(ctx context.Context, source []byte, rank int, layout rankedLayout, widths ...int) ([]byte, string, error) {
 	if rank < 1 || rank > 10 {
 		return nil, "", errors.New("invalid rank")
 	}
+	wide := layout == rankedWide
 	baseWidth := 500
 	if wide {
 		baseWidth = 960
@@ -53,7 +76,7 @@ func (s *Service) Ranked(ctx context.Context, source []byte, rank int, wide bool
 		if err != nil {
 			return nil, err
 		}
-		dst := rankedComposite(img, rank, wide, width)
+		dst := rankedComposite(img, rank, layout, width)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -67,12 +90,17 @@ func (s *Service) Ranked(ctx context.Context, source []byte, rank int, wide bool
 	}
 	hash := sha256.New()
 	_, _ = hash.Write(source)
-	_, _ = fmt.Fprintf(hash, "ranked-v5:anton:%d:%t:%d:jpeg88", rank, wide, width)
+	if layout == rankedInsetPoster {
+		_, _ = fmt.Fprintf(hash, "ranked-inset-v1:anton:%d:%d:jpeg88", rank, width)
+	} else {
+		_, _ = fmt.Fprintf(hash, "ranked-v5:anton:%d:%t:%d:jpeg88", rank, wide, width)
+	}
 	data, err := s.generated.get(ctx, hex.EncodeToString(hash.Sum(nil)), render)
 	return data, "image/jpeg", err
 }
 
-func rankedComposite(poster image.Image, rank int, wide bool, w int) *image.RGBA {
+func rankedComposite(poster image.Image, rank int, layout rankedLayout, w int) *image.RGBA {
+	wide := layout == rankedWide
 	baseWidth, h := 500, w*3/2
 	if wide {
 		baseWidth, h = 960, w*9/16
@@ -82,21 +110,18 @@ func rankedComposite(poster image.Image, rank int, wide bool, w int) *image.RGBA
 		return image.Rect(scale(x0), scale(y0), scale(x1), scale(y1))
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	if layout == rankedInsetPoster {
+		scaleRankedCover(dst, poster)
+		// Leave room for rounded corners, a modest center crop and the upper
+		// right badge. Paint over the poster so both digits stay visible.
+		rankedNumber(dst, rank, area(36, 468, 208, 620))
+		return dst
+	}
 	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.RGBA{14, 15, 19, 255}), image.Point{}, draw.Src)
 	var rect image.Rectangle
 	if wide && poster.Bounds().Dx() > poster.Bounds().Dy() {
 		// Fill the card from the backdrop and keep a dark rank area legible.
-		bounds := poster.Bounds()
-		cropW := bounds.Dy() * w / h
-		cropH := bounds.Dx() * h / w
-		if cropW < bounds.Dx() {
-			bounds.Min.X += (bounds.Dx() - cropW) / 2
-			bounds.Max.X = bounds.Min.X + cropW
-		} else {
-			bounds.Min.Y += (bounds.Dy() - cropH) / 2
-			bounds.Max.Y = bounds.Min.Y + cropH
-		}
-		xdraw.CatmullRom.Scale(dst, dst.Bounds(), poster, bounds, draw.Src, nil)
+		scaleRankedCover(dst, poster)
 		for x := 0; x < w; x++ {
 			alpha := uint8(190 * (1 - float64(x)/float64(w)))
 			draw.Draw(dst, image.Rect(x, 0, x+1, h), image.NewUniform(color.NRGBA{A: alpha}), image.Point{}, draw.Over)
@@ -139,8 +164,22 @@ func rankedComposite(poster image.Image, rank int, wide bool, w int) *image.RGBA
 	return dst
 }
 
-// Heavy display numerals, unslashed zero, thick outer stroke and shaded fill.
-// Right alignment makes the poster occlude roughly 10% of the numeral edge.
+func scaleRankedCover(dst *image.RGBA, source image.Image) {
+	w, h := dst.Bounds().Dx(), dst.Bounds().Dy()
+	bounds := source.Bounds()
+	cropW := max(1, bounds.Dy()*w/h)
+	cropH := max(1, bounds.Dx()*h/w)
+	if cropW < bounds.Dx() {
+		bounds.Min.X += (bounds.Dx() - cropW) / 2
+		bounds.Max.X = bounds.Min.X + cropW
+	} else {
+		bounds.Min.Y += (bounds.Dy() - cropH) / 2
+		bounds.Max.Y = bounds.Min.Y + cropH
+	}
+	xdraw.CatmullRom.Scale(dst, dst.Bounds(), source, bounds, draw.Src, nil)
+}
+
+// Heavy, right-aligned display numerals with an outer stroke and shaded fill.
 func rankedNumber(dst *image.RGBA, rank int, area image.Rectangle) {
 	parsed, err := opentype.Parse(rankDisplayFont)
 	if err != nil {

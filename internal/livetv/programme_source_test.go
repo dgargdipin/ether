@@ -243,3 +243,44 @@ func TestProgrammeSourceRecovery(t *testing.T) {
 		})
 	})
 }
+
+func TestProgrammeAcquisitionTimeoutAdvancesToColdStandIn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		f := smallBroadcastFormat()
+		c := testChannel()
+		first, next := c.Items[0].Key, c.Items[1].Key
+		pb := &programmeSourcePlayback{
+			ready:  map[core.RatingKey]string{},
+			delays: map[core.RatingKey]time.Duration{first: programmeSourceDeadline + time.Second},
+		}
+		s := testService(t, Options{Playback: pb})
+		if _, err := s.SaveChannel(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+		c.Fallback = []Item{c.Items[1]}
+		runner := &broadcastFakeRunner{decoder: func(context.Context, transcode.DecoderRequest) (transcode.Decoder, error) {
+			return &broadcastFakeDecoder{format: f, closed: make(chan struct{}), value: 90}, nil
+		}}
+		p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: f, runner: runner}
+		prog := Programme{ID: "scheduled", ChannelID: c.ID, Start: now.Add(-18 * time.Minute), End: now.Add(time.Hour), Item: c.Items[0]}
+		plan := p.programme(prog)
+		if _, _, err := plan.open(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("first acquisition returned %v", err)
+		} else {
+			plan.failed(err)
+		}
+		d, release, err := plan.open(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		defer release()
+		if got := d.(*overlayDecoder).policy.programme.Item.Key; got != next {
+			t.Fatalf("prepared %d, want %d", got, next)
+		}
+		if len(pb.caps) != 2 || pb.caps[1].BroadcastReadyRelease != "" {
+			t.Fatalf("expected one cold attempt for each item, got %+v", pb.caps)
+		}
+	})
+}

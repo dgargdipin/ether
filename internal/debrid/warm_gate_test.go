@@ -107,7 +107,7 @@ func TestWarmReadAttributionPreservesLowWaterDial(t *testing.T) {
 			ContentLength: end - start + 1, Request: req,
 			Body: io.NopCloser(bytes.NewReader(make([]byte, end-start+1)))}, nil
 	})}
-	s.readAhead(context.Background(), 0)
+	s.readAhead(context.Background(), s.raCtx, 0)
 	select {
 	case urgent := <-seen:
 		if !urgent {

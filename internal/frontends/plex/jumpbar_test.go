@@ -143,7 +143,8 @@ func TestFirstCharacterJumpbarOffsetsMatchTitleSortEveryLetter(t *testing.T) {
 		t.Fatalf("jump bar should end on Z, got %+v", last)
 	}
 	reversed := decode(t, f.get(t, "/library/sections/1/firstCharacter?sort=titleSort:desc", jsonAccept...)).Directory
-	if len(reversed) != len(dirs) || reversed[0].Key != last.Key || reversed[len(reversed)-1].Key != dirs[0].Key {
+	if len(reversed) != len(dirs)+1 || reversed[0].Key != "~" || reversed[0].Size == nil || *reversed[0].Size != 1 ||
+		reversed[1].Key != last.Key || reversed[len(reversed)-1].Key != dirs[0].Key {
 		t.Fatalf("descending jumpbar did not reverse the letter order")
 	}
 

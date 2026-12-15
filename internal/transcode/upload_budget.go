@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"os"
+	"reflect"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -94,21 +95,42 @@ func (m *Manager) SessionBudgetStatus(sessionID string) (capKbps int, active boo
 // AdaptiveBudgetInfo reports ladder rung bitrates (descending) and whether
 // this session can step down/up mid-stream for the shared upload budget.
 func (s *Session) AdaptiveBudgetInfo() (rungsKbps []int, currentCapKbps int, adaptive bool) {
+	rungsKbps, currentCapKbps, _, adaptive = s.BudgetRateOptions()
+	return rungsKbps, currentCapKbps, adaptive
+}
+
+// BudgetRateOptions includes whether an encoded track can be held above a
+// quality floor when the next discrete rung falls below it.
+func (s *Session) BudgetRateOptions() (rungsKbps []int, currentCapKbps int, canClamp, adaptive bool) {
 	if s == nil {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.supportsBudgetSteppingLocked() {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
-	rungs := make([]int, 0, len(s.rungs))
-	for _, r := range s.rungs {
+	tracks := s.rungs
+	if s.container == ContainerFMP4 {
+		activeTrack := s.budgetTrackLocked()
+		tracks = tracks[activeTrack : activeTrack+1]
+	}
+	rungs := make([]int, 0, len(tracks))
+	for _, r := range tracks {
 		if r.avgKbps > 0 {
 			rungs = append(rungs, r.avgKbps)
 		}
+		canClamp = canClamp || r.decision.EncodesVideo(s.info)
 	}
-	return rungs, s.budgetCapKbps, true
+	plan := s.trackRatePlanLocked(s.wantTrack, s.decision, s.budgetCapKbps, s.budgetRung, steadyTrackPlan)
+	return rungs, plan.capKbps, canClamp, true
+}
+
+func (s *Session) budgetTrackLocked() int {
+	if s.wantTrack >= 0 && s.wantTrack < len(s.rungs) {
+		return s.wantTrack
+	}
+	return 0
 }
 
 // BudgetStatus reports the session's active shared upload budget cap.
@@ -121,10 +143,11 @@ func (s *Session) BudgetStatus() (capKbps int, active bool, rungID string) {
 	if s.budgetCapKbps <= 0 {
 		return 0, false, ""
 	}
-	if s.budgetRung > 0 && s.budgetRung < len(s.rungs) {
-		rungID = s.rungs[s.budgetRung].id
+	plan := s.trackRatePlanLocked(s.wantTrack, s.decision, s.budgetCapKbps, s.budgetRung, steadyTrackPlan)
+	if plan.track > 0 {
+		rungID = s.budgetTrackIDLocked(plan.track)
 	}
-	return s.budgetCapKbps, true, rungID
+	return plan.capKbps, true, rungID
 }
 
 func (s *Session) supportsBudgetSteppingLocked() bool {
@@ -142,11 +165,7 @@ func (s *Session) supportsBudgetSteppingLocked() bool {
 	case ContainerFMP4:
 		// For fMP4, init.mp4 fixes the codec/resolution; only already-encoded
 		// tracks can smoothly vary their bitrate without invalidating init.mp4.
-		activeTrack := s.wantTrack
-		if activeTrack < 0 || activeTrack >= len(s.rungs) {
-			activeTrack = 0
-		}
-		return s.rungs[activeTrack].decision.EncodesVideo(s.info)
+		return s.rungs[s.budgetTrackLocked()].decision.EncodesVideo(s.info)
 	default:
 		return false
 	}
@@ -154,94 +173,141 @@ func (s *Session) supportsBudgetSteppingLocked() bool {
 
 // SetBudgetCapKbps steps a running adaptive HLS session down when capKbps > 0
 // tightens its allowance and back up when capKbps widens or clears (0).
-// Unserved future segments are discarded and the current encoder is stopped so
-// the next segment request seamlessly encodes at the new bitrate/rung.
+// Cached media is invalidated and the encoder stops until the next request
+// needs media at the new bitrate or rung.
 func (s *Session) SetBudgetCapKbps(capKbps int) (applied bool, rungID string) {
+	_, applied, rungID = s.setBudgetCap(capKbps, 0)
+	return applied, rungID
+}
+
+// SetBudgetCapWithFloor acknowledges a valid cap even when the encoder can
+// keep its current run. An encoded track can be clamped across a rung gap.
+func (s *Session) SetBudgetCapWithFloor(capKbps, floorKbps int) (accepted bool, rungID string) {
+	accepted, _, rungID = s.setBudgetCap(capKbps, floorKbps)
+	return accepted, rungID
+}
+
+func (s *Session) setBudgetCap(capKbps, floorKbps int) (accepted, changed bool, rungID string) {
 	if s == nil {
-		return false, ""
+		return false, false, ""
 	}
-	if capKbps < 0 {
+	if capKbps > 0 {
+		capKbps = max(capKbps, core.MinUploadBudgetKbps)
+	} else {
 		capKbps = 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.supportsBudgetSteppingLocked() {
-		return false, ""
+		return false, false, ""
 	}
 
-	baseAvg := s.rungs[0].avgKbps
+	baseTrack := 0
+	if s.container == ContainerFMP4 {
+		baseTrack = s.budgetTrackLocked()
+	}
+	baseAvg := s.rungs[baseTrack].avgKbps
 	newCap := capKbps
 	if newCap > 0 && baseAvg > 0 && newCap >= baseAvg {
 		newCap = 0
 	}
 
-	targetRung := 0
-	if newCap > 0 && s.container == ContainerMPEGTS && len(s.rungs) > 1 {
-		targetRung = len(s.rungs) - 1
-		for i, r := range s.rungs {
-			if r.avgKbps > 0 && r.avgKbps <= newCap {
-				targetRung = i
+	targetRung, feasible := s.budgetRungForCapLocked(newCap, floorKbps)
+	if !feasible {
+		return false, false, ""
+	}
+
+	oldCap, oldRung := s.budgetCapKbps, s.budgetRung
+	next := s.trackRatePlanLocked(s.wantTrack, s.decision, newCap, targetRung, steadyTrackPlan)
+	rungID = s.budgetTrackIDLocked(next.track)
+	if oldCap == newCap && oldRung == targetRung {
+		return true, false, rungID
+	}
+
+	plansDiffer := func(track, seg int) bool {
+		before := s.trackRatePlanLocked(track, s.decision, oldCap, oldRung, seg)
+		after := s.trackRatePlanLocked(track, s.decision, newCap, targetRung, seg)
+		s.boundHLSRateLocked(track, &before.runPlan)
+		s.boundHLSRateLocked(track, &after.runPlan)
+		before.budgeted, after.budgeted = false, false
+		before.decision.Reason, after.decision.Reason = "", ""
+		return before.track != after.track || !reflect.DeepEqual(before.runPlan, after.runPlan)
+	}
+	for track := range s.rungs {
+		if plansDiffer(track, steadyTrackPlan) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		changed = plansDiffer(0, 0)
+	}
+	if !changed && s.plan != nil {
+		for seg := range s.plan.clamps {
+			if plansDiffer(0, seg) {
+				changed = true
 				break
 			}
 		}
 	}
 
-	if s.budgetCapKbps == newCap && s.budgetRung == targetRung {
-		return false, ""
+	s.budgetCapKbps, s.budgetRung = newCap, targetRung
+	if !changed {
+		return true, false, rungID
 	}
+	if s.pendingStart {
+		// A launch outside the lock may already hold the old plan.
+		s.runSeq++
+		s.pendingStart = false
+	}
+	s.stopRunForLocked("upload budget")
+	s.resumeAt = -1
 
-	s.budgetCapKbps = newCap
-	s.budgetRung = targetRung
-	if targetRung > 0 && targetRung < len(s.rungs) {
-		rungID = s.rungs[targetRung].id
-	} else if len(s.rungs) > 0 {
-		rungID = s.rungs[0].id
-	}
-
-	// Discard not-yet-served ahead segments so the updated bitrate/rung takes
-	// effect on the very next segment fetched by the player.
-	cutAfter := s.lastReq
-	if cutAfter < 0 {
-		cutAfter = 0
-	}
-	for t := range s.done {
-		if t != 0 && t != s.wantTrack {
-			continue
+	// Retire every rendition's cached media so seeks and late writes
+	// cannot reuse paths from the previous encoder plan.
+	for track, done := range s.done {
+		for seg := range done {
+			_ = os.Remove(s.trackSegPath(track, seg))
 		}
-		for produced := range s.done[t] {
-			if produced > cutAfter {
-				delete(s.done[t], produced)
-				_ = os.Remove(s.trackSegPath(t, produced))
-			}
-		}
+		clear(done)
 	}
-	if s.cur != nil && !s.cur.finished && !s.cur.stopped {
-		s.stopRunForLocked("upload budget")
-		s.resumeAt = cutAfter + 1
+	s.budgetGeneration++
+	s.segSizes = nil
+	s.replayKey, s.replaySegments = [32]byte{}, nil
+	if s.changed != nil {
+		s.broadcastLocked()
 	}
-	return true, rungID
+	return true, true, rungID
 }
 
-// applyBudgetDecisionLocked overlays the active shared upload budget cap onto
-// track t's decision while preserving container decoder invariants.
-func (s *Session) applyBudgetDecisionLocked(t int, d core.Decision) core.Decision {
-	if s.budgetCapKbps <= 0 || s.isDASH() {
-		return d
+// budgetRungForCapLocked finds a floor-safe MPEG-TS rung. If the ladder
+// has a gap, hold the lowest higher encoded track and clamp its bitrate.
+func (s *Session) budgetRungForCapLocked(capKbps, floorKbps int) (int, bool) {
+	if capKbps == 0 || s.container != ContainerMPEGTS || len(s.rungs) == 1 {
+		return 0, true
 	}
-	stepped := s.container == ContainerMPEGTS && s.budgetRung > t && s.budgetRung < len(s.rungs)
-	if stepped {
-		d = s.rungs[s.budgetRung].decision
-	}
-	if d.EncodesVideo(s.info) && (d.BitrateKbps == 0 || s.budgetCapKbps < d.BitrateKbps) {
-		capVal := s.budgetCapKbps
-		if capVal < 300 {
-			capVal = 300
+	clamp := -1
+	for i, r := range s.rungs {
+		if r.avgKbps <= 0 || r.avgKbps < floorKbps {
+			continue
 		}
-		d.BitrateKbps = capVal
-		stepped = true
+		if r.avgKbps <= capKbps {
+			return i, true
+		}
+		if r.decision.EncodesVideo(s.info) {
+			clamp = i
+		}
 	}
-	if stepped {
-		d.Reason = core.UploadBudgetReason(s.budgetCapKbps)
+	if floorKbps == 0 {
+		return len(s.rungs) - 1, true
 	}
-	return d
+	// Copy-only tracks cannot honor the requested rate across a rung gap.
+	return clamp, clamp >= 0
+}
+
+func (s *Session) budgetTrackIDLocked(track int) string {
+	if track >= 0 && track < len(s.rungs) {
+		return s.rungs[track].id
+	}
+	return ""
 }

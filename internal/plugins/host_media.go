@@ -162,6 +162,9 @@ func (m *Manager) mediaProbePerMin() int {
 // grants), is restricted to jobs, actions, sync, and other non-viewer routes,
 // is rate-limited per plugin, and is hard-bounded at MediaProbeTimeout (10 s).
 func (h *host) MediaProbe(ctx context.Context, src core.PlayableSource) (core.MediaProbeResult, error) {
+	if err := h.requireToolNetwork(ctx); err != nil {
+		return core.MediaProbeResult{}, err
+	}
 	r, g, err := h.record(ctx)
 	if err != nil {
 		return core.MediaProbeResult{}, err

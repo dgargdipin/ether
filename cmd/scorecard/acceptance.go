@@ -43,25 +43,21 @@ func evaluateRecovery(t recoveryTrial) recoveryResult {
 	}
 	rows := append([]recoveryObservation(nil), t.Observations...)
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].At.Before(rows[j].At) })
-	streak := map[string]bool{}
+	var older, previous string
 	var recovered time.Time
 	for _, o := range rows {
 		if o.At.Before(t.FaultEnd) || o.At.After(t.ObservedUntil) {
 			continue
 		}
 		if !o.Success || !o.Verified || o.Client == "" {
-			streak = map[string]bool{}
+			older, previous = "", ""
 			continue
 		}
-		if streak[o.Client] {
-			streak = map[string]bool{o.Client: true}
-		} else {
-			streak[o.Client] = true
-		}
-		if len(streak) == 3 {
+		if older != "" && older != previous && older != o.Client && previous != o.Client {
 			recovered = o.At
 			break
 		}
+		older, previous = previous, o.Client
 	}
 	if recovered.IsZero() {
 		return recoveryResult{Status: "fail", Reason: "no three consecutive verified successes"}
@@ -181,7 +177,7 @@ func evaluateGrowth(samples []resourceSample) growthResult {
 		return growthResult{Status: "inconclusive", Reason: "less than two hours observed"}
 	}
 	for i, s := range rows {
-		if s.ProcessReadErrors > 0 || s.ProcessCount < 1 {
+		if s.ProcessReadErrors > 0 || s.ProcessCount < 1 || s.RSSSum == 0 {
 			return growthResult{Status: "inconclusive", Reason: "incomplete or empty process snapshot"}
 		}
 		if i > 0 && (s.Time.Sub(rows[i-1].Time) > 30*time.Second || !s.Time.After(rows[i-1].Time)) {
@@ -199,35 +195,11 @@ func evaluateGrowth(samples []resourceSample) growthResult {
 	if len(window) < 3 || window[0].Time.After(start.Add(30*time.Second)) {
 		return growthResult{Status: "inconclusive", Reason: "final 30-minute window incomplete"}
 	}
-	for i, s := range window {
-		if s.ProcessReadErrors > 0 {
-			return growthResult{Status: "inconclusive", Reason: "incomplete process snapshot"}
-		}
-		if i > 0 && (s.Time.Sub(window[i-1].Time) > 30*time.Second || !s.Time.After(window[i-1].Time)) {
-			return growthResult{Status: "inconclusive", Reason: "resource sampling gap or duplicate time"}
-		}
-	}
 	base := window[0].RSSSum
-	last := window[len(window)-1].RSSSum
-	if base > math.MaxInt64 || last > math.MaxInt64 {
-		return growthResult{Status: "inconclusive", Reason: "RSS value out of range"}
+	drift, slope, ok := rssTrend(window)
+	if !ok {
+		return growthResult{Status: "inconclusive", Reason: "RSS trend unavailable"}
 	}
-	drift := int64(last) - int64(base)
-	var sx, sy, sxx, sxy float64
-	for _, s := range window {
-		x := s.Time.Sub(window[0].Time).Minutes()
-		y := float64(s.RSSSum)
-		sx += x
-		sy += y
-		sxx += x * x
-		sxy += x * y
-	}
-	n := float64(len(window))
-	den := n*sxx - sx*sx
-	if den <= 0 {
-		return growthResult{Status: "inconclusive", Reason: "invalid sample times"}
-	}
-	slope := (n*sxy - sx*sy) / den
 	limit := math.Max(32*1024*1024, .05*float64(base))
 	status := "pass"
 	reason := ""
@@ -238,6 +210,32 @@ func evaluateGrowth(samples []resourceSample) growthResult {
 	return growthResult{Status: status, DriftBytes: drift, SlopeBytesPerMinute: slope, Reason: reason}
 }
 
+// rssTrend uses centered values so a large RSS baseline does not affect precision.
+func rssTrend(window []resourceSample) (drift int64, slope float64, ok bool) {
+	if len(window) < 2 {
+		return 0, 0, false
+	}
+	base := window[0]
+	var sx, sy, sxx, sxy float64
+	for _, row := range window {
+		if row.RSSSum == 0 || row.RSSSum > math.MaxInt64 {
+			return 0, 0, false
+		}
+		x := row.Time.Sub(base.Time).Minutes()
+		y := float64(int64(row.RSSSum) - int64(base.RSSSum))
+		sx += x
+		sy += y
+		sxx += x * x
+		sxy += x * y
+	}
+	n := float64(len(window))
+	den := n*sxx - sx*sx
+	if den <= 0 {
+		return 0, 0, false
+	}
+	return int64(window[len(window)-1].RSSSum) - int64(base.RSSSum), (n*sxy - sx*sy) / den, true
+}
+
 type cleanupObservation struct {
 	At             time.Time `json:"at"`
 	ActiveSessions int       `json:"active_sessions"`
@@ -245,7 +243,9 @@ type cleanupObservation struct {
 	FDs            int       `json:"fds"`
 	SQLiteFDs      int       `json:"sqlite_fds"`
 	Encoders       int       `json:"encoders"`
-	RetryQueue     int       `json:"retry_queue"`
+	RetryQueue     *int      `json:"retry_queue"`
+	Transcodes     int       `json:"transcodes"`
+	Goroutines     int       `json:"-"`
 	Valid          bool      `json:"valid"`
 }
 
@@ -258,13 +258,28 @@ type cleanupObservation struct {
 const sqliteFDCap = 19
 
 type cleanupResult struct {
+	last       cleanupObservation
 	Status     string  `json:"status"`
 	RecoveryMS float64 `json:"recovery_ms,omitempty"`
 	Reason     string  `json:"reason,omitempty"`
 }
 
+func (row cleanupObservation) usable() bool {
+	return row.Valid && row.ActiveSessions >= 0 && row.Children >= 0 &&
+		row.FDs >= 0 && row.SQLiteFDs >= 0 && row.SQLiteFDs <= row.FDs &&
+		row.Encoders >= 0 && row.Transcodes >= 0 && (row.RetryQueue == nil || *row.RetryQueue >= 0)
+}
+
+func (row cleanupObservation) atBaseline(baseline cleanupObservation) bool {
+	// The +5 allowance applies only to descriptors outside the SQLite pool.
+	other := absInt((row.FDs - row.SQLiteFDs) - (baseline.FDs - baseline.SQLiteFDs))
+	return row.ActiveSessions == baseline.ActiveSessions && row.Children == baseline.Children &&
+		other <= 5 && row.Encoders == 0 && row.Transcodes == 0 &&
+		(baseline.RetryQueue == nil || (row.RetryQueue != nil && *row.RetryQueue <= *baseline.RetryQueue))
+}
+
 func evaluateCleanup(stop time.Time, baseline cleanupObservation, samples []cleanupObservation) cleanupResult {
-	if stop.IsZero() || !baseline.Valid || baseline.ActiveSessions < 0 || baseline.Children < 0 || baseline.FDs < 0 || baseline.SQLiteFDs < 0 || baseline.SQLiteFDs > baseline.FDs || baseline.Encoders != 0 || baseline.RetryQueue < 0 || len(samples) < 2 {
+	if stop.IsZero() || !baseline.usable() || baseline.Encoders != 0 || baseline.Transcodes != 0 || len(samples) < 2 {
 		return cleanupResult{Status: "inconclusive", Reason: "missing cleanup baseline or samples"}
 	}
 	if baseline.SQLiteFDs > sqliteFDCap {
@@ -273,51 +288,39 @@ func evaluateCleanup(stop time.Time, baseline cleanupObservation, samples []clea
 	rows := append([]cleanupObservation(nil), samples...)
 	sort.Slice(rows, func(i, j int) bool { return rows[i].At.Before(rows[j].At) })
 	deadline := stop.Add(5 * time.Minute)
-	if rows[0].At.After(stop.Add(30*time.Second)) || rows[len(rows)-1].At.Before(deadline) {
-		return cleanupResult{Status: "inconclusive", Reason: "cleanup observation window incomplete"}
-	}
 	var stable time.Time
-	lastRetry := -1
-	lastAt := stop
-	covered := false
+	var last cleanupObservation
 	for _, sample := range rows {
 		if sample.At.Before(stop) {
 			continue
 		}
-		if sample.At.Sub(lastAt) > 30*time.Second || !sample.Valid || sample.ActiveSessions < 0 || sample.Children < 0 || sample.FDs < 0 || sample.SQLiteFDs < 0 || sample.SQLiteFDs > sample.FDs || sample.Encoders < 0 || sample.RetryQueue < 0 {
+		prev := stop
+		if !last.At.IsZero() {
+			prev = last.At
+		}
+		if !sample.usable() || sample.At.Sub(prev) > 30*time.Second ||
+			(!last.At.IsZero() && !sample.At.After(prev)) || (baseline.RetryQueue != nil && sample.RetryQueue == nil) {
 			return cleanupResult{Status: "inconclusive", Reason: "invalid or sparse cleanup samples"}
 		}
-		lastAt = sample.At
 		if sample.SQLiteFDs > sqliteFDCap {
 			return cleanupResult{Status: "fail", Reason: "sqlite file descriptors exceeded the warm-pool cap"}
 		}
-		// The +5 allowance is for descriptors other than the named SQLite
-		// pool. The pool has its own cap above and is not folded into +5.
-		other := absInt((sample.FDs - sample.SQLiteFDs) - (baseline.FDs - baseline.SQLiteFDs))
-		good := sample.ActiveSessions == baseline.ActiveSessions && sample.Children == baseline.Children && other <= 5 && sample.Encoders == 0 && (lastRetry < 0 || sample.RetryQueue <= lastRetry)
-		if good {
+		if sample.atBaseline(baseline) {
 			if stable.IsZero() {
 				stable = sample.At
 			}
 		} else {
 			stable = time.Time{}
 		}
-		lastRetry = sample.RetryQueue
-		if !sample.At.Before(deadline) {
-			covered = true
-			break
-		}
+		last = sample
 	}
-	if !covered {
+	if last.At.Before(deadline) {
 		return cleanupResult{Status: "inconclusive", Reason: "cleanup observation window incomplete"}
 	}
-	if stable.IsZero() {
+	if stable.IsZero() || stable.After(deadline) {
 		return cleanupResult{Status: "fail", Reason: "cleanup did not reach stable baseline in five minutes"}
 	}
-	if stable.After(deadline) {
-		return cleanupResult{Status: "fail", Reason: "cleanup exceeded five minutes"}
-	}
-	return cleanupResult{Status: "pass", RecoveryMS: float64(stable.Sub(stop)) / float64(time.Millisecond)}
+	return cleanupResult{Status: "pass", RecoveryMS: float64(stable.Sub(stop)) / float64(time.Millisecond), last: last}
 }
 func absInt(v int) int {
 	if v < 0 {

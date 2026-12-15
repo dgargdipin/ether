@@ -120,6 +120,9 @@ func (a *App) pluginCollectionUpsert(ctx context.Context, raw json.RawMessage) (
 				return nil, err
 			}
 			doc.ID = serverID
+			if doc.SortTitle == "" {
+				doc.SortTitle = previous.SortTitle
+			}
 			_, err = a.collections.UpdateSpec(ctx, serverID, doc.CollectionSpec)
 			return inverse, collectionServiceError(err)
 		}

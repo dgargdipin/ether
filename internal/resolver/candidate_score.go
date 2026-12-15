@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -109,25 +110,24 @@ func ScoreSourceCandidates(ctx context.Context, s *Service, profileName string, 
 	usenetBackoff := s != nil && s.usenetBackingOff()
 	out := make([]core.SourceCandidate, len(rels))
 
+	const (
+		rejectedTier = iota
+		backoffTier
+		fallbackTier
+		acceptedTier
+	)
 	type videoSlot struct {
-		idx int
-		rel core.Release
-		cf  int
-		rej bool
-		fb  bool
-		pol releasepolicy.Result
+		idx  int
+		tier int
+		rank candidate
 	}
 	var videos []videoSlot
 
 	for i, rel := range rels {
-		infoHash := strings.ToLower(strings.TrimSpace(rel.InfoHash))
-		magnet := strings.TrimSpace(rel.MagnetURL)
-		dlURL := strings.TrimSpace(rel.NZBURL)
-		isTorrent := rel.Protocol == core.ProtocolTorrent ||
-			(rel.Protocol == "" && (infoHash != "" || magnet != ""))
+		rel = normalizeSourceRelease(rel)
 		cand := core.SourceCandidate{
-			InfoHash:  infoHash,
-			Magnet:    magnet,
+			InfoHash:  rel.InfoHash,
+			Magnet:    rel.MagnetURL,
 			Title:     rel.Name,
 			Size:      rel.Size,
 			Seeders:   rel.Seeders,
@@ -136,22 +136,11 @@ func ScoreSourceCandidates(ctx context.Context, s *Service, profileName string, 
 			IndexerID: rel.IndexerID,
 			Category:  rel.Category,
 		}
-		if isTorrent {
-			if strings.HasPrefix(strings.ToLower(dlURL), "magnet:") {
-				if cand.Magnet == "" {
-					cand.Magnet = dlURL
-				}
-				if cand.InfoHash == "" {
-					cand.InfoHash = newznab.InfoHashFromMagnet(dlURL)
-				}
-			} else if dlURL != "" {
-				cand.TorrentURL = dlURL
-			}
-			if cand.InfoHash == "" && cand.Magnet != "" {
-				cand.InfoHash = newznab.InfoHashFromMagnet(cand.Magnet)
-			}
-		} else if rel.Protocol == core.ProtocolUsenet || rel.Protocol == "" {
-			cand.NZBURL = dlURL
+		switch rel.Protocol {
+		case core.ProtocolTorrent:
+			cand.TorrentURL = rel.NZBURL
+		case core.ProtocolUsenet:
+			cand.NZBURL = rel.NZBURL
 		}
 		if !releaseparse.IsVideoRelease(rel.Name) {
 			out[i] = cand
@@ -182,7 +171,7 @@ func ScoreSourceCandidates(ctx context.Context, s *Service, profileName string, 
 
 		rejected := isRejectedSourceRelease(s, rel, profile, rcfg, policyResult, hardSubbed)
 		pastRet := s != nil && s.pastRetention(rel, now)
-		sc, serr := scoreSourceRelease(s, scorer, rel, profile, policyResult, formatFacts{pastRetention: pastRet})
+		sc, serr := scoreReleaseWith(scorer, rel, profile, core.ClientCaps{}, nil, policyResult, formatFacts{pastRetention: pastRet})
 		if serr != nil {
 			if errors.Is(serr, errFormatTimeout) {
 				rejected = true
@@ -199,14 +188,36 @@ func ScoreSourceCandidates(ctx context.Context, s *Service, profileName string, 
 
 		belowScore := profile.MinCustomFormatScore != nil && sc.counted < *profile.MinCustomFormatScore
 		belowQuality := belowPreferredQuality(info, profile)
+		tier := acceptedTier
+		switch {
+		case rejected:
+			tier = rejectedTier
+		case usenetBackoff && rel.Protocol == core.ProtocolUsenet:
+			tier = backoffTier
+		case belowScore || belowQuality || policyResult.Fallback > 0:
+			tier = fallbackTier
+		}
+		keys := rankKeys{
+			height:   info.Height,
+			position: core.QualityPosition(profile.QualityOrder, info, info.Height),
+		}
+		if preferRevision {
+			keys.revision = revisionRank(info)
+		}
 		out[i] = cand
 		videos = append(videos, videoSlot{
-			idx: i,
-			rel: rel,
-			cf:  sc.total,
-			rej: rejected,
-			fb:  belowScore || belowQuality || policyResult.Fallback > 0,
-			pol: policyResult,
+			idx:  i,
+			tier: tier,
+			rank: candidate{
+				rel:             rel,
+				keys:            keys,
+				cf:              sc.total,
+				counted:         sc.counted,
+				belowScore:      belowScore,
+				fallback:        belowQuality,
+				policy:          policyResult,
+				preferredStereo: releaseparse.IsStereo(info.Stereo3D) && (profile.ThreeDMode == core.ThreeDPrefer || profile.ThreeDMode == core.ThreeDRequire),
+			},
 		})
 	}
 
@@ -214,7 +225,7 @@ func ScoreSourceCandidates(ctx context.Context, s *Service, profileName string, 
 		videoRels := make([]core.Release, len(videos))
 		verified := make([]bool, len(videos))
 		for i, v := range videos {
-			videoRels[i] = v.rel
+			videoRels[i] = v.rank.rel
 		}
 		if s != nil {
 			vmap := s.verifiedReleases(ctx, videoRels)
@@ -236,73 +247,68 @@ func ScoreSourceCandidates(ctx context.Context, s *Service, profileName string, 
 			}
 			for i, key := range keys {
 				points := int(max(min(key, maxPluginPoints), -maxPluginPoints))
-				videos[i].cf += points
+				videos[i].rank.cf += points
 			}
 		}
 	}
 
-	for _, v := range videos {
-		backingOff := usenetBackoff && isUsenetSourceRelease(v.rel)
-		score := combineSourceCandidateScore(v.rel.Info, profile, preferRevision, v.cf, v.rej, v.fb, v.pol.Fallback, backingOff)
+	compare := func(a, b videoSlot) int {
+		if a.tier != b.tier {
+			return cmp.Compare(b.tier, a.tier)
+		}
+		if order := compareFallbackRanks(a.rank, b.rank); order != 0 {
+			return order
+		}
+		return compareQualityRanks(a.rank, b.rank)
+	}
+	// Assign an ordinal to each distinct rank, from lowest to highest.
+	// Keep rejected and fallback scores negative and write into the original rows.
+	slices.SortFunc(videos, func(a, b videoSlot) int { return compare(b, a) })
+	ordinal := 1
+	for i, v := range videos {
+		if i > 0 && compare(videos[i-1], v) != 0 {
+			ordinal++
+		}
+		score := ordinal
+		if v.tier != acceptedTier {
+			score -= len(videos) + 1
+		}
 		out[v.idx].Score = &score
 	}
 	return out, nil
 }
 
-func isUsenetSourceRelease(rel core.Release) bool {
-	if rel.Protocol == core.ProtocolUsenet {
-		return true
+// normalizeSourceRelease gives rules and candidate output the same transport.
+func normalizeSourceRelease(rel core.Release) core.Release {
+	rel.InfoHash = strings.ToLower(strings.TrimSpace(rel.InfoHash))
+	rel.MagnetURL = strings.TrimSpace(rel.MagnetURL)
+	rel.NZBURL = strings.TrimSpace(rel.NZBURL)
+	magnetLink := newznab.IsMagnetLink(rel.NZBURL)
+	if rel.Protocol == "" && (rel.InfoHash != "" || rel.MagnetURL != "" || magnetLink) {
+		rel.Protocol = core.ProtocolTorrent
 	}
-	return rel.Protocol == "" && strings.TrimSpace(rel.NZBURL) != "" && strings.TrimSpace(rel.InfoHash) == "" && strings.TrimSpace(rel.MagnetURL) == ""
-}
-
-func scoreSourceRelease(s *Service, scorer *FormatScorer, rel core.Release, profile core.QualityProfile, policy releasepolicy.Result, facts formatFacts) (releaseScore, error) {
-	if s != nil {
-		return s.scoreRelease(rel, profile, core.ClientCaps{}, nil, policy, facts)
-	}
-	formatRel := sizedForEpisode(rel)
-	counted, matches, err := scorer.ScoreForProfile(formatRel, profile.CustomFormatScores, nil)
-	if err != nil {
-		return releaseScore{}, err
-	}
-	total := counted
-	revisionScored := false
-	for _, m := range matches {
-		revisionScored = revisionScored || (m.revision && m.Score != 0)
-	}
-	for _, id := range builtinFormatMatches(formatRel, profile, core.ClientCaps{}, facts) {
-		if id == core.FormatRepackProper && revisionScored {
-			continue
+	if rel.Protocol == core.ProtocolTorrent {
+		if magnetLink {
+			if rel.MagnetURL == "" {
+				rel.MagnetURL = rel.NZBURL
+			}
+			if rel.InfoHash == "" {
+				rel.InfoHash = newznab.InfoHashFromMagnet(rel.NZBURL)
+			}
+			rel.NZBURL = ""
 		}
-		score, scored := profile.CustomFormatScores[id]
-		if id == core.FormatViewerLanguage && facts.viewerLanguage.ProfilePreferred != "" && (!scored || score == 0) {
-			score, scored = defaultPreferredLanguageScore, true
+		if rel.InfoHash == "" && rel.MagnetURL != "" {
+			rel.InfoHash = newznab.InfoHashFromMagnet(rel.MagnetURL)
 		}
-		if !scored || score == 0 {
-			continue
-		}
-		name := BuiltinFormatName(id)
-		if id == core.FormatViewerLanguage {
-			score = viewerLanguageScore(score, facts.viewerLanguage.Rank)
-			name = viewerLanguageFormatName(facts.viewerLanguage)
-		}
-		total += score
-		matches = append(matches, FormatMatch{ID: id, Name: name, Score: score})
 	}
-	for _, r := range profile.ReleaseRules {
-		if r.Action != "prefer" || r.Disabled || policy.PreferRule(r.ID) <= 0 {
-			continue
-		}
-		id := core.RuleFormatPrefix + r.ID
-		score := profile.CustomFormatScores[id]
-		total += score
-		matches = append(matches, FormatMatch{ID: id, Name: r.Name, Score: score})
-	}
-	return releaseScore{total: total, counted: counted, matches: matches}, nil
+	return rel
 }
 
 func isRejectedSourceRelease(s *Service, rel core.Release, profile core.QualityProfile, rcfg config.Resolver, policyResult releasepolicy.Result, hardSubbed bool) bool {
-	if s.stereoRelease(rel) || rcfg.HardSubtitles == "exclude" && hardSubbed {
+	stereo := releaseparse.IsStereo(rel.Info.Stereo3D)
+	if stereo && (profile.ThreeDMode == "" || profile.ThreeDMode == core.ThreeDOff) ||
+		!stereo && profile.ThreeDMode == core.ThreeDRequire ||
+		rcfg.HardSubtitles == "exclude" && hardSubbed {
 		return true
 	}
 	if rel.Password && rel.Protocol == core.ProtocolTorrent {
@@ -336,37 +342,4 @@ func isRejectedSourceRelease(s *Service, rel core.Release, profile core.QualityP
 		}
 	}
 	return rejectPolicy(rel, &core.Title{}, profile, core.ClientCaps{}, false, false) != ""
-}
-
-func combineSourceCandidateScore(info core.ReleaseInfo, profile core.QualityProfile, preferRevision bool, cf int, rejected, fallback bool, policyFallback int, providerBackoff bool) int {
-	if rejected {
-		return -1_000_000 + clampCandidatePoints(cf, -40_000, 40_000)
-	}
-	pos := core.QualityPosition(profile.QualityOrder, info, info.Height)
-	rev := 0
-	if preferRevision {
-		rev = revisionRank(info)
-	}
-	if providerBackoff {
-		order := pos*100 + rev*50 + clampCandidatePoints(cf/100, -100, 100)
-		if fallback {
-			order -= 5_000
-		}
-		return -930_000 + clampCandidatePoints(order, -15_000, 15_000)
-	}
-	if fallback {
-		tier := min(max(policyFallback, 0), 8)
-		return -500_000 - tier*50_000 + fallbackHeight(info)*10 + clampCandidatePoints(cf, -10_000, 10_000)
-	}
-	return pos*100_000 + rev*50_000 + clampCandidatePoints(cf, -20_000, 20_000)
-}
-
-func clampCandidatePoints(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

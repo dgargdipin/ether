@@ -77,7 +77,7 @@ func TestServeVelaBrandCacheHeadersAndRevalidation(t *testing.T) {
 		wantCT      string
 		wantSWScope string
 	}{
-		// Stable shell files -> no-cache + ETag + Last-Modified.
+		// Stable shell files -> no-cache + ETag.
 		{urlPath: "/vela", wantCC: veladist.CacheControlRevalidate, wantCT: "text/html"},
 		{urlPath: "/vela/index.html", wantCC: veladist.CacheControlRevalidate, wantCT: "text/html"},
 		{urlPath: "/vela/live", wantCC: veladist.CacheControlRevalidate, wantCT: "text/html"},
@@ -90,7 +90,7 @@ func TestServeVelaBrandCacheHeadersAndRevalidation(t *testing.T) {
 		{urlPath: "/vela/vela-icon-maskable-512.png", wantCC: veladist.CacheControlRevalidate},
 		{urlPath: "/vela/favicon-32.png", wantCC: veladist.CacheControlRevalidate},
 		{urlPath: "/vela/skins/catalog.json", wantCC: veladist.CacheControlRevalidate},
-		{urlPath: "/vela/install", wantCC: veladist.CacheControlRevalidate, wantCT: "text/html"},
+		{urlPath: "/vela/install/", wantCC: veladist.CacheControlRevalidate, wantCT: "text/html"},
 		{urlPath: "/vela/install/index.html", wantCC: veladist.CacheControlRevalidate, wantCT: "text/html"},
 		{urlPath: "/vela/index-a1b2c3d4e5f60718293a4b5c6d7e8f90.html", wantCC: veladist.CacheControlRevalidate, wantCT: "text/html"},
 		{urlPath: "/vela/app-a1b2c3d4e5f60718293a4b5c6d7e8f90.webmanifest", wantCC: veladist.CacheControlRevalidate, wantCT: "application/manifest+json"},
@@ -135,8 +135,8 @@ func TestServeVelaBrandCacheHeadersAndRevalidation(t *testing.T) {
 			}
 			etag := rec.Header().Get("ETag")
 			lastMod := rec.Header().Get("Last-Modified")
-			if etag == "" || lastMod == "" {
-				t.Fatalf("GET %s missing validators: ETag=%q Last-Modified=%q", tc.urlPath, etag, lastMod)
+			if etag == "" || lastMod != "" {
+				t.Fatalf("GET %s unexpected validators: ETag=%q Last-Modified=%q", tc.urlPath, etag, lastMod)
 			}
 
 			// Matching If-None-Match revalidates cleanly with 304 Not Modified.

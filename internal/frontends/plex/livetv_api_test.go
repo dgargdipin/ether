@@ -555,6 +555,9 @@ func TestNativeTuneReturnsRollingSubscription(t *testing.T) {
 				if sub["type"] != float64(4) || sub["channelIdentifier"] != c.ID || op["status"] != "inprogress" || video["genuineMediaAnalysis"] != true {
 					t.Fatal(body)
 				}
+				if logo, _ := media["channelThumb"].(string); !strings.Contains(logo, signedLogoPrefix+c.ID+"/") || media["channelArt"] != logo {
+					t.Fatalf("native playback missing channel artwork: %v", media)
+				}
 				subID, ok := op["mediaSubscriptionID"].(float64)
 				if !ok || subID <= 0 || sub["key"] != fmt.Sprintf("%.0f", subID) || op["Video"] != nil || mc["Metadata"] != nil || op["provider"] != f.srv.identity().MachineIdentifier {
 					t.Fatal(body)
@@ -972,5 +975,16 @@ func TestLiveTVDisabledSourceHidesAndRefusesChannels(t *testing.T) {
 	setDisabled(channel.SourceID, false)
 	if ok, code := listed(), tune(); !ok || code != http.StatusOK {
 		t.Fatalf("re-enabled source not restored: listed=%v tune=%d", ok, code)
+	}
+}
+
+func TestMatchedChannelLogoUsesArtworkProxy(t *testing.T) {
+	c := livetv.ToFrontendChannel(livetv.Channel{ID: "channel", Logo: "https://example.test/logo.png", LogoMatched: true})
+	if got := liveLogo(c); got != "/livetv/channels/channel/logo.png" {
+		t.Fatalf("matched logo path = %q", got)
+	}
+	c.LogoMatched = false
+	if got := liveLogo(c); got != "/livetv/channels/channel/logo.png" {
+		t.Fatalf("original logo path changed: %q", got)
 	}
 }

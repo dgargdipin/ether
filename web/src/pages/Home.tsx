@@ -1,3 +1,4 @@
+import { Workspace } from "../components/workspace";
 import { PanelSlots } from "../viewspec/slots/Slots";
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
 import {
@@ -47,12 +48,25 @@ import { getLocale, localized, t, tn } from "../i18n";
 import { api } from "../lib/api";
 import type { ActivityDay, RowInsight, Viewer } from "../lib/contract";
 import { fixed, formatNumber, formatPercent, formatRate, relativeTime } from "../lib/format";
-import { channelLabel, isPausedSession, type HealthItem, type NowPlaying } from "../lib/health";
+import {
+  channelLabel,
+  isPausedSession,
+  isPlayingSession,
+  reservationLabel,
+  type HealthItem,
+  type NowPlaying,
+} from "../lib/health";
 import { useAsync, useInterval } from "../lib/hooks";
-import { fetchLiveSessions, useLiveSessionsRefresh, useSessionsChanged } from "../lib/sessions";
+import {
+  fetchLiveSessions,
+  useLiveSessionProgress,
+  useLiveSessionsRefresh,
+  useSessionsChanged,
+} from "../lib/sessions";
 import { useTitle } from "../lib/titles";
 import type { EtherConfig } from "../lib/types";
 import { useLocale } from "../i18n/react";
+import { streamNodeName } from "./activity/cluster";
 import { PlayDrawer, usePlayParam } from "./activity/PlayDrawer";
 import { hoursOf } from "./activity/types";
 import { connectDevicePath } from "./setup/connect-path";
@@ -185,55 +199,66 @@ export default function Home() {
   // Now playing reads the same live list as Activity, under the same rule.
   const live = useAsync((signal) => fetchLiveSessions(signal), [locale]);
   useLiveSessionsRefresh(live.reload);
+  // Cluster membership names the node each stream plays from; unused when standalone.
+  const cluster = useAsync((signal) => api.clusterStatus(signal), []);
   const reloadSlow = () => {
     void activity.reload();
     void rows.reload();
+    if (cluster.data?.mode !== "solo") void cluster.reload();
   };
   useSessionsChanged(reloadSlow);
   useInterval(reloadSlow, OVERVIEW_POLL_MS);
   const [playId, openPlay] = usePlayParam();
-  const sessions = live.data ?? [];
+  const sessions = useLiveSessionProgress(live.data ?? []);
   const activeSession = playId ? (sessions.find((s) => (s.id || s.key) === playId) ?? null) : null;
   const hw = dashboard?.sections.hwaccel as
     { hwaccel?: { name?: string }; ffmpeg?: string; error?: string } | undefined;
 
   return (
-    <div className="@container flex min-h-0 flex-1 flex-col">
-      <div className="app-scroll min-h-0 flex-1 overflow-y-auto">
-        <div className="reveal mx-auto flex w-full max-w-(--breakpoint-2xl) flex-col gap-4 p-4 sm:p-6 @5xl:h-full @5xl:min-h-[41rem] @5xl:max-w-none">
-          <h1 className="sr-only">{t("Overview")}</h1>
-          {!boot.setupComplete ? <SetupNotice /> : <GettingStarted sessions={sessions} />}
-          {dashboardError && !dashboard ? (
-            <div className="shrink-0">
-              <ErrorPanel error={dashboardError} onRetry={() => void refreshDashboard()} />
-            </div>
-          ) : null}
+    <Workspace title={t("Overview")} hideHeader>
+      <div className="@container-size flex min-h-0 flex-1 flex-col">
+        <div className="app-scroll min-h-0 flex-1 overflow-y-auto">
+          <div className="reveal mx-auto flex w-full max-w-(--breakpoint-2xl) flex-col gap-4 p-4 sm:p-6 @5xl:max-w-none">
+            {!boot.setupComplete ? <SetupNotice /> : <GettingStarted sessions={sessions} />}
+            {dashboardError && !dashboard ? (
+              <div className="shrink-0">
+                <ErrorPanel error={dashboardError} onRetry={() => void refreshDashboard()} />
+              </div>
+            ) : null}
 
-          <div className="grid items-start gap-4 @3xl:grid-cols-2 @5xl:min-h-0 @5xl:flex-1 @5xl:grid-cols-12 @5xl:grid-rows-[minmax(0,1fr)] @5xl:items-stretch">
-            <div className="flex min-h-0 min-w-0 flex-col gap-4 @3xl:col-span-2 @5xl:col-span-5">
-              <NowPlayingPanel
-                loading={!live.data && !live.error}
-                error={live.data ? null : live.error}
-                onRetry={() => void live.reload()}
-                sessions={sessions}
-                onSelect={openPlay}
+            {/* Size the grid from the scroll viewport minus the page padding.
+                The setup steps above can change when playback starts or stops. */}
+            <div className="grid items-start gap-4 @3xl:grid-cols-2 @3xl:items-stretch @5xl:h-[calc(100cqh-3rem)] @5xl:min-h-[38rem] @5xl:grid-cols-12 @5xl:grid-rows-[minmax(0,max-content)_minmax(18rem,1fr)]">
+              <div className="flex min-h-0 min-w-0 flex-col gap-4 @3xl:col-span-2 @5xl:col-span-5 @5xl:row-span-2 @5xl:grid @5xl:grid-rows-subgrid">
+                {/* Health sizes the shared row. Now playing scrolls within it. */}
+                <NowPlayingPanel
+                  loading={!live.data && !live.error}
+                  error={live.data ? null : live.error}
+                  onRetry={() => void live.reload()}
+                  sessions={sessions}
+                  nodeName={(s) => streamNodeName(s, cluster.data)}
+                  onSelect={openPlay}
+                />
+                <ActivityPanel state={activity} />
+              </div>
+              <ServerPanel
+                hwaccel={hw?.hwaccel?.name}
+                className="@5xl:col-span-4 @5xl:row-span-2"
               />
-              <ActivityPanel state={activity} className="@5xl:min-h-72 @5xl:flex-1 @5xl:basis-0" />
-            </div>
-            <ServerPanel hwaccel={hw?.hwaccel?.name} className="@5xl:col-span-4" />
-            <div className="flex min-h-0 min-w-0 flex-col gap-4 @5xl:col-span-3">
-              <HealthPanel loading={!dashboard} items={health} verdict={verdict} />
-              <RowsPanel state={rows} className="@5xl:min-h-56 @5xl:flex-1 @5xl:basis-0" />
+              <div className="flex min-h-0 min-w-0 flex-col gap-4 @5xl:col-span-3 @5xl:row-span-2 @5xl:grid @5xl:grid-rows-subgrid">
+                <HealthPanel loading={!dashboard} items={health} verdict={verdict} />
+                <RowsPanel state={rows} />
+              </div>
             </div>
           </div>
+          {/* Plugin panels sit below the fold so the built-in view always fits. */}
+          <div className="mx-auto w-full max-w-(--breakpoint-2xl) px-4 pb-4 empty:hidden sm:px-6 sm:pb-6 @5xl:max-w-none">
+            <PanelSlots slot="dashboard.panel" />
+          </div>
         </div>
-        {/* Plugin panels sit below the fold so the built-in view always fits. */}
-        <div className="mx-auto w-full max-w-(--breakpoint-2xl) px-4 pb-4 empty:hidden sm:px-6 sm:pb-6 @5xl:max-w-none">
-          <PanelSlots slot="dashboard.panel" />
-        </div>
+        <PlayDrawer id={playId} session={activeSession} onClose={() => openPlay(null)} />
       </div>
-      <PlayDrawer id={playId} session={activeSession} onClose={() => openPlay(null)} />
-    </div>
+    </Workspace>
   );
 }
 
@@ -242,27 +267,28 @@ function NowPlayingPanel({
   error,
   onRetry,
   sessions,
+  nodeName,
   onSelect,
-  className,
 }: {
   loading: boolean;
   error: unknown;
   onRetry: () => void;
   sessions: NowPlaying[];
+  /** The cluster node a stream plays from; undefined on a standalone server. */
+  nodeName?: (s: NowPlaying) => string | undefined;
   onSelect: (id: string) => void;
-  className?: string;
 }) {
-  const activeSessions = sessions.filter((s) => !isPausedSession(s));
-  const pausedCount = sessions.length - activeSessions.length;
+  const activeSessions = sessions.filter(isPlayingSession);
+  const pausedCount = sessions.filter(isPausedSession).length;
   const total = activeSessions.reduce((n, s) => n + s.speedBps, 0);
   return (
     <DashboardPanel
       title={t("Now playing")}
       icon={<PlayCircle size={16} />}
-      className={className}
-      bodyClassName="@5xl:overflow-y-auto"
+      className="max-h-[min(24rem,65dvh)] @5xl:h-full @5xl:max-h-none @5xl:[contain:size] [&>header]:flex-wrap [&>header]:gap-y-1 [&>header]:py-2"
+      bodyClassName="app-scroll overflow-y-auto [scrollbar-gutter:stable]"
       actions={
-        <span className="flex items-center gap-2">
+        <span className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
           {activeSessions.length ? (
             <Badge variant="info">
               {tn(activeSessions.length, "{count} stream", "{count} streams")}
@@ -286,13 +312,17 @@ function NowPlayingPanel({
         <EmptyState
           icon={<MonitorPlay />}
           title={t("Nothing playing")}
-          description={t("Streams appear here when someone presses play.")}
-          className="py-6"
+          className="min-h-full rounded-none border-0 bg-transparent px-0 py-6"
         />
       ) : (
         <ul className="space-y-3">
           {sessions.map((s) => (
-            <SessionCard key={s.id || s.key} s={s} onOpen={() => onSelect(s.id || s.key)} />
+            <SessionCard
+              key={s.id || s.key}
+              s={s}
+              node={nodeName?.(s)}
+              onOpen={() => onSelect(s.id || s.key)}
+            />
           ))}
         </ul>
       )}
@@ -300,60 +330,88 @@ function NowPlayingPanel({
   );
 }
 
-function SessionCard({ s, onOpen }: { s: NowPlaying; onOpen: () => void }) {
+function SessionCard({ s, node, onOpen }: { s: NowPlaying; node?: string; onOpen: () => void }) {
   const title = useTitle(s.key);
   const displayTitle = title?.title ?? s.title;
+  const channel = channelLabel(s);
+  const playbackLabel = s.isLive
+    ? t("Live")
+    : s.progress === null
+      ? t("Waiting for playback position")
+      : t("Started {time}", { time: relativeTime(s.startedAt) });
+  const progressLabel =
+    s.isLive || s.progress === null
+      ? undefined
+      : s.buffered > s.progress
+        ? t("{watched} watched · {buffered} buffered", {
+            watched: formatPercent(s.progress),
+            buffered: formatPercent(s.buffered),
+          })
+        : t("{percent}% watched", { percent: Math.round(s.progress * 100) });
   return (
     <li
       onClick={(e) => {
         if ((e.target as Element | null)?.closest?.("button, a")) return;
         onOpen();
       }}
-      className="relative cursor-pointer overflow-hidden rounded-lg border border-border transition hover:border-primary/40 has-[button[data-stream-open]:focus-visible]:ring-2 has-[button[data-stream-open]:focus-visible]:ring-ring/60"
+      className="relative h-40 cursor-pointer overflow-hidden rounded-lg border border-border transition hover:border-primary/40 has-[button[data-stream-open]:focus-visible]:ring-2 has-[button[data-stream-open]:focus-visible]:ring-ring/60"
     >
       <Artwork src={title?.backdrop} alt="" title="" className="absolute inset-0" icon={<span />} />
       <div className="scrim-left absolute inset-0" />
-      <div className="relative flex gap-3 p-3">
+      <div className="relative flex items-start gap-3 px-3 py-2.5">
         <SessionArtwork
           s={s}
           poster={title?.poster}
           posterTitle={s.title}
-          className="aspect-[2/3] w-14 shrink-0 rounded-md shadow-md sm:w-16"
+          className="aspect-[2/3] w-14 shrink-0 rounded-md shadow-md sm:w-16 [&>img]:object-contain"
         />
-        <div className="min-w-0 flex-1 text-on-scrim">
-          <p className="truncate font-semibold">
-            <button
-              type="button"
-              data-stream-open
-              onClick={onOpen}
-              className="max-w-full cursor-pointer truncate text-left hover:underline focus-visible:outline-none"
-            >
-              {displayTitle}
-            </button>
-          </p>
-          {channelLabel(s) && channelLabel(s) !== displayTitle ? (
-            <p className="truncate text-sm opacity-80">{channelLabel(s)}</p>
-          ) : null}
-          <p className="truncate text-sm opacity-80">
-            {s.user} · {s.device}
-            {s.product && s.product !== s.device ? ` (${s.product})` : ""}
-          </p>
-          <div className="mt-1.5 flex flex-wrap gap-1.5">
+        <div className="min-w-0 flex-1 space-y-1 text-on-scrim">
+          <div>
+            <p className="truncate font-semibold">
+              <button
+                type="button"
+                data-stream-open
+                onClick={onOpen}
+                className="block max-w-full cursor-pointer truncate text-left hover:underline focus-visible:outline-none"
+              >
+                {displayTitle}
+              </button>
+            </p>
+            {channel && channel !== displayTitle ? (
+              <p className="truncate text-sm opacity-80">{channel}</p>
+            ) : null}
+            <p className="truncate text-sm opacity-80">
+              {s.user} · {s.device}
+              {s.product && s.product !== s.device ? ` (${s.product})` : ""}
+            </p>
+          </div>
+          <div
+            role="group"
+            aria-label={t("Playback")}
+            tabIndex={0}
+            className="flex gap-1 overflow-x-auto whitespace-nowrap rounded-sm [scrollbar-width:none] focus-visible:outline-1 [&>*]:shrink-0 [&>*]:px-2"
+          >
             {isPausedSession(s) ? <Badge variant="warning">{t("Paused")}</Badge> : null}
             <Badge
               variant={s.decision === "transcode" ? "warning" : "success"}
               title={s.decisionReason || undefined}
             >
-              {s.decision === "transcode"
-                ? t("Transcoding")
-                : s.decision === "copy"
-                  ? t("Direct stream")
-                  : s.decision
-                    ? t("Direct play")
-                    : t("Starting")}
+              {reservationLabel(s) ||
+                (s.decision === "transcode"
+                  ? t("Transcoding")
+                  : s.decision === "copy"
+                    ? t("Direct stream")
+                    : s.decision
+                      ? t("Direct play")
+                      : t("Starting"))}
             </Badge>
             {s.origin ? <Badge variant="secondary">{s.origin}</Badge> : null}
             {s.remote ? <Badge variant="info">{t("Remote")}</Badge> : null}
+            {node ? (
+              <Badge variant="secondary" title={t("Node")}>
+                {node}
+              </Badge>
+            ) : null}
             {s.failovers ? (
               <Badge variant="warning">
                 {tn(s.failovers, "{count} failover", "{count} failovers")}
@@ -361,30 +419,24 @@ function SessionCard({ s, onOpen }: { s: NowPlaying; onOpen: () => void }) {
             ) : null}
             {s.speedBps ? <Badge variant="secondary">{formatRate(s.speedBps)}</Badge> : null}
           </div>
-          <div className="mt-2 max-w-md">
-            {s.isLive ? (
-              <p className="text-xs opacity-80">{t("Live")}</p>
-            ) : s.progress !== null ? (
+          <div
+            className="max-w-md [&_span]:truncate"
+            title={progressLabel ? `${playbackLabel} · ${progressLabel}` : playbackLabel}
+          >
+            {s.isLive || s.progress === null ? (
+              <p className="truncate text-xs opacity-80">{playbackLabel}</p>
+            ) : (
               <Meter
                 onScrim
                 value={s.progress}
                 buffered={s.buffered}
-                label={t("Started {time}", { time: relativeTime(s.startedAt) })}
-                valueLabel={
-                  s.buffered > s.progress
-                    ? t("{watched} watched · {buffered} buffered", {
-                        watched: formatPercent(s.progress),
-                        buffered: formatPercent(s.buffered),
-                      })
-                    : t("{percent}% watched", { percent: Math.round(s.progress * 100) })
-                }
+                label={playbackLabel}
+                valueLabel={progressLabel}
               />
-            ) : (
-              <p className="text-xs opacity-80">{t("Waiting for playback position")}</p>
             )}
           </div>
           {s.release ? (
-            <p className="mt-1.5 truncate font-mono text-[11px] opacity-70" title={s.release}>
+            <p className="truncate font-mono text-[11px] opacity-70" title={s.release}>
               {s.release}
             </p>
           ) : null}
@@ -439,14 +491,14 @@ export function HealthPanel({
             >
               <ul className="space-y-0.5">
                 {problems.map((h) => (
-                  <HealthRow key={h.id} h={h} fix />
+                  <HealthRow key={h.key ?? h.id} h={h} fix />
                 ))}
               </ul>
             </section>
           ) : null}
           <ul>
             {rest.map((h) => (
-              <HealthRow key={h.id} h={h} />
+              <HealthRow key={h.key ?? h.id} h={h} />
             ))}
           </ul>
         </>
@@ -543,13 +595,7 @@ function Readout({ label, value, detail }: { label: string; value: ReactNode; de
   );
 }
 
-function ActivityPanel({
-  state,
-  className,
-}: {
-  state: ReturnType<typeof useAsync<ActivityDay[]>>;
-  className?: string;
-}) {
+function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDay[]>> }) {
   const [metric, setMetric] = useState<"plays" | "hours">("plays");
   const [asTable, setAsTable] = useState(false);
   const days = state.data ?? [];
@@ -584,14 +630,14 @@ function ActivityPanel({
     <DashboardPanel
       title={t("Activity · last 30 days")}
       icon={<BarChart3 size={16} />}
-      className={cn(asTable && "overflow-clip", className)}
-      bodyClassName="flex flex-col gap-3"
+      className={asTable ? "overflow-clip" : undefined}
+      bodyClassName="flex flex-col gap-3 @5xl:overflow-y-auto"
       actions={
         <div className="flex items-center gap-1">
           <div
             role="radiogroup"
             aria-label={t("Metric")}
-            className="inline-flex rounded-md border border-border bg-bg-subtle p-0.5"
+            className="inline-flex gap-1 rounded-md border border-border bg-bg-subtle p-0.5"
           >
             {(["plays", "hours"] as const).map((m) => (
               <button
@@ -650,12 +696,7 @@ function ActivityPanel({
           {error ? (
             <ErrorPanel error={error} onRetry={() => void state.reload()} />
           ) : days.length === 0 ? (
-            <EmptyState
-              icon={<Activity />}
-              title={t("No plays yet")}
-              description={t("Activity appears after the first title is watched.")}
-              className="py-6"
-            />
+            <EmptyState icon={<Activity />} title={t("No plays yet")} className="py-6" />
           ) : asTable ? (
             <Table containerClassName="overflow-visible rounded-none border-0 shadow-none @5xl:min-h-0 @5xl:flex-1 @5xl:overflow-y-auto">
               <TableHeader className="sticky top-0 z-10 bg-surface">
@@ -699,27 +740,21 @@ function ActivityPanel({
   );
 }
 
-/** The most Best rows the fitted layout can show; a stacked page stops at six. */
+/** The fitted layout can scroll through twelve rows; a stacked page stops at six. */
 const ROWS_SHOWN_FITTED = 12;
 
-function RowsPanel({
-  state,
-  className,
-}: {
-  state: ReturnType<typeof useAsync<RowInsight[]>>;
-  className?: string;
-}) {
+function RowsPanel({ state }: { state: ReturnType<typeof useAsync<RowInsight[]>> }) {
   const rows = (state.data ?? []).slice(0, ROWS_SHOWN_FITTED);
   const maxRate = Math.max(0.0001, ...rows.map((r) => (r.lowSample ? 0 : r.playRate)));
   return (
     <DashboardPanel
       title={t("Best rows")}
       icon={<TrendingUp size={16} />}
-      className={className}
-      bodyClassName="flex flex-col"
+      className="@3xl:flex-1"
+      bodyClassName="app-scroll @5xl:overflow-y-auto"
       actions={
         <Link to="/recommendations" className="text-xs font-medium text-primary hover:underline">
-          {t("Open Home screens")}
+          {t("Open Home Screens")}
         </Link>
       }
     >
@@ -728,21 +763,9 @@ function RowsPanel({
       ) : state.loading && !state.data ? (
         <LoadingRows rows={4} />
       ) : rows.length === 0 ? (
-        <EmptyState
-          icon={<Film />}
-          title={t("No row data yet")}
-          description={t("Play a title to see it here.")}
-          className="py-6"
-        />
+        <EmptyState icon={<Film />} title={t("No row data yet")} className="py-6" />
       ) : (
-        // Fitted to the window, the list shows as many whole rows as there is
-        // room for: a row that would be cut off wraps out of sight instead.
-        <ol
-          className={cn(
-            "flex flex-col gap-y-2.5 @max-5xl:[&>li:nth-child(n+7)]:hidden",
-            "@5xl:min-h-0 @5xl:flex-1 @5xl:flex-wrap @5xl:content-start @5xl:gap-x-8 @5xl:overflow-hidden",
-          )}
-        >
+        <ol className="flex flex-col gap-y-2.5 @max-5xl:[&>li:nth-child(n+7)]:hidden">
           {rows.map((r, i) => {
             const rate = r.lowSample ? null : r.playRate;
             return (
@@ -756,14 +779,16 @@ function RowsPanel({
                   { impressions: formatNumber(r.impressions7d, 0) },
                 )}
               >
-                <div className="mb-1 flex items-baseline justify-between gap-2 text-sm">
-                  <span className="min-w-0 truncate text-fg">
-                    <span className="mr-1.5 tabular-nums text-fg-subtle">{i + 1}</span>
+                <div className="mb-1 flex items-baseline gap-2 text-sm">
+                  <span className="shrink-0 tabular-nums text-fg-subtle">{i + 1}</span>
+                  <span className="min-w-0 flex-1 text-fg [overflow-wrap:anywhere]">
                     {r.title === "other" ? t("Other") : r.title}
                   </span>
-                  <span className="shrink-0 tabular-nums text-fg-muted">
-                    {rate !== null ? formatPercent(rate, 1) : t("Not enough data yet")}
-                  </span>
+                  {rate !== null ? (
+                    <span className="shrink-0 tabular-nums text-fg-muted">
+                      {formatPercent(rate, 1)}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="h-1.5 rounded-full bg-bg-subtle">
                   <div
@@ -771,9 +796,12 @@ function RowsPanel({
                     style={{ width: `${rate !== null ? (rate / maxRate) * 100 : 0}%` }}
                   />
                 </div>
-                <p className="mt-0.5 text-[11px] text-fg-subtle">
-                  {tn(r.plays7d, "{count} play", "{count} plays")} ·{" "}
-                  {tn(r.impressions7d, "{count} impression", "{count} impressions")}
+                <p className="mt-0.5 flex flex-wrap gap-x-2 text-[11px] text-fg-subtle">
+                  <span>
+                    {tn(r.plays7d, "{count} play", "{count} plays")} ·{" "}
+                    {tn(r.impressions7d, "{count} impression", "{count} impressions")}
+                  </span>
+                  {rate === null ? <span>{t("Not enough data yet")}</span> : null}
                 </p>
               </li>
             );

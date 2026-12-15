@@ -130,6 +130,12 @@ export const MOCK_QUALITY_DEVICES: QualityDevices = {
     { id: "computer", name: "Computers & browsers" },
   ],
   types: [
+    {
+      id: "Meta Quest",
+      name: "Meta Quest",
+      group: "",
+      aliases: ["Quest", "Oculus Quest", "Horizon OS"],
+    },
     { id: "Apple TV", name: "Apple TV", group: "tv" },
     { id: "NVIDIA Shield", name: "NVIDIA Shield", group: "tv" },
     { id: "Roku", name: "Roku", group: "tv" },
@@ -140,6 +146,12 @@ export const MOCK_QUALITY_DEVICES: QualityDevices = {
     { id: "Web Browser", name: "Web Browser", group: "computer" },
   ],
   apps: [
+    {
+      id: "plex:Plex for Meta Quest",
+      name: "Plex for Meta Quest",
+      protocol: "plex",
+      devices: ["Meta Quest"],
+    },
     {
       id: "plex:Plex for Apple TV",
       name: "Plex for Apple TV",

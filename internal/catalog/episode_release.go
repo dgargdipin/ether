@@ -97,9 +97,8 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 		if _, err := tx.ExecContext(ctx, sb.String(), insertArgs...); err != nil {
 			return err
 		}
-		// release_known is a generated column (released_ts <> 0), so updating
-		// released_ts automatically marks previously undated rows as known.
-		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release e WHERE e.key=catalog_titles.key),browsable=1 WHERE key IN (`+placeholders(len(chunk))+`) AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.released_ts=0 OR catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, updateArgs...); err != nil {
+		// The evidence row supplies a known release date, including Unix zero.
+		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release e WHERE e.key=catalog_titles.key),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key IN (`+placeholders(len(chunk))+`) AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, updateArgs...); err != nil {
 			return err
 		}
 	}
@@ -112,7 +111,7 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 }
 
 func applyEpisodeRelease(ctx context.Context, tx *sql.Tx, key core.RatingKey) error {
-	_, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release WHERE key=?),browsable=1 WHERE key=? AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.released_ts=0 OR catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, int64(key), int64(key))
+	_, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release WHERE key=?),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key=? AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, int64(key), int64(key))
 	return err
 }
 
@@ -169,6 +168,16 @@ func (c *Catalog) releaseTitlesForCoordinates(ctx context.Context, layout Episod
 	for _, t := range rows {
 		index[t.Key] = t
 	}
+	layoutRegular, layoutMaxAbs := 0, 0
+	for _, ep := range layout.Episodes {
+		if ep.Season > 0 {
+			layoutRegular++
+			if ep.Absolute > layoutMaxAbs {
+				layoutMaxAbs = ep.Absolute
+			}
+		}
+	}
+	layoutTotal := max(layoutRegular, layoutMaxAbs)
 	var out []core.Title
 	for _, ep := range coords {
 		t, ok := index[ep.Key]
@@ -179,6 +188,9 @@ func (c *Catalog) releaseTitlesForCoordinates(ctx context.Context, layout Episod
 		t.ParentKey, t.Season, t.Episode = ep.ParentKey, ep.Season, ep.Episode
 		if ep.Absolute > 0 {
 			t.AbsoluteEpisode = ep.Absolute
+		}
+		if layoutTotal > t.ShowEpisodeCount {
+			t.ShowEpisodeCount = layoutTotal
 		}
 		if !ep.AirDate.IsZero() {
 			t.Released = ep.AirDate

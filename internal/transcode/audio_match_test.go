@@ -72,7 +72,8 @@ func TestSourceAudioMatchingEvidence(t *testing.T) {
 func audioMatchFixture(t *testing.T, runner Runner) (*Session, core.MediaInfo) {
 	t.Helper()
 	info := core.MediaInfo{Duration: time.Minute, Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 640, Height: 360}, {Index: 1, Type: "audio", Codec: "aac", Profile: "LC", Channels: 2, SampleRate: 48000, Language: "eng", ChannelLayout: "stereo"}}}
-	s := &Session{m: &Manager{runner: runner, feat: features{encoders: map[string]bool{"aac": true}, filters: map[string]bool{"alimiter": true}}}, log: testLogger(t), container: ContainerMatroska, segDur: 4 * time.Second, total: 15}
+	m := (&Manager{runner: runner}).setTestState(hardwareState{feat: features{encoders: map[string]bool{"aac": true}, filters: map[string]bool{"alimiter": true}}})
+	s := &Session{m: m, log: testLogger(t), container: ContainerMatroska, segDur: 4 * time.Second, total: 15}
 	s.input = "http://127.0.0.1:1234/src/session/old"
 	s.info = info
 	s.decision = core.Decision{Container: ContainerMatroska, Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, AudioStream: 1, SubtitleStream: -1}
@@ -153,7 +154,7 @@ func TestAudioPreparationSkipsUnsafeOrUnbuffered(t *testing.T) {
 				s.info.Streams[1].Profile = "HE-AAC"
 			case "EAC3-copy":
 				s.info.Streams[1].Codec = "eac3"
-				s.m.feat.encoders["eac3"] = true
+				s.m.hardware().feat.encoders["eac3"] = true
 			}
 			s.prepareAudioMatch(context.Background(), "http://127.0.0.1/new", info, 16*time.Second)
 		})

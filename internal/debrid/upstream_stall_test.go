@@ -43,6 +43,39 @@ type readAtContexter interface {
 	ReadAtContext(context.Context, []byte, int64) (int, error)
 }
 
+func TestDemandReplacesStalledWarmRange(t *testing.T) {
+	r := newEngineRig(t, 32*testBlock, -1)
+	cfg := r.svc.Config()
+	cfg.ReadAheadChunks = -1
+	r.svc.UpdateConfig(cfg)
+	off := int64(8 * testBlock)
+	warmRange := fmt.Sprintf("bytes=%d-%d", off, off+testBlock-1)
+	r.media.mu.Lock()
+	r.media.stallAfter["realdebrid-1|"+warmRange] = 123
+	r.media.mu.Unlock()
+
+	src, err := r.eng.Open(t.Context(), r.rel.ID, r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	f := src.(*httpSource).f
+	warm, started := f.startRun(core.WithWarmReadWindow(t.Context(), &core.WarmReadWindow{}), off/testBlock, 1, fetchPrefetch, false)
+	if !started {
+		t.Fatal("warm range did not start")
+	}
+	got := make([]byte, testBlock)
+	if n, err := src.(readAtContexter).ReadAtContext(t.Context(), got, off); err != nil || n != len(got) ||
+		!bytes.Equal(got, r.media.data[off:off+testBlock]) {
+		t.Fatalf("demand read n=%d err=%v", n, err)
+	}
+	<-warm.done
+	if !errors.Is(warm.err, errRunCancelled) {
+		t.Fatalf("warm flight should give way to demand, got %v", warm.err)
+	}
+	waitNoInflight(t, r.media)
+}
+
 // A seek-like ReadAt jump starts a fresh run of freshRunBlocks blocks.
 // When that run stalls mid-body two blocks in, recovery must keep the
 // completed blocks, resume the same file at the first incomplete block

@@ -43,13 +43,120 @@ type AppSwitchPatch struct {
 }
 
 const (
-	reasonPlexBook      = "Plex does not have a book library type."
-	reasonPlexAudiobook = "Plex does not have an audiobook library type."
-	reasonPlexPodcast   = "Plex does not have a podcast library type."
-	reasonStremioVideo  = "Stremio only supports movies, shows, and channels."
-	reasonXtreamVideo   = "Xtream only supports movies, series, and live TV."
-	reasonSiloVideo     = "Silo only supports movie and TV show libraries."
+	reasonPlexBook     = "Plex does not have a book library type."
+	reasonStremioVideo = "Stremio only supports movies, shows, and channels."
+	reasonXtreamVideo  = "Xtream only supports movies, series, and live TV."
+	reasonSiloVideo    = "Silo only supports movie and TV show libraries."
 )
+
+// DefaultLocalFoldersPresentations returns the default client presentations for
+// a native local-files library: published to Vela (mixed), Plex (movie base),
+// and Jellyfin/Emby (mixed).
+func DefaultLocalFoldersPresentations() core.Presentations {
+	return core.Presentations{
+		Vela:         &core.VelaPresentation{Type: "mixed"},
+		Plex:         &core.PlexPresentation{Base: "movie"},
+		MediaBrowser: &core.MediaBrowserPresentation{CollectionType: "mixed"},
+	}
+}
+
+// ResolveLocalFoldersPresentations builds the ResolvedPresentations view for a
+// native local-files library (mixed movies, shows and personal video folders).
+func ResolveLocalFoldersPresentations(stored core.Presentations, overrides core.PresentationOverrides) core.ResolvedPresentations {
+	velaType := "mixed"
+	if stored.Vela != nil && strings.TrimSpace(stored.Vela.Type) != "" {
+		velaType = strings.TrimSpace(stored.Vela.Type)
+	}
+	plexBase := "movie"
+	if stored.Plex != nil && strings.TrimSpace(stored.Plex.Base) != "" {
+		plexBase = strings.TrimSpace(stored.Plex.Base)
+	}
+	mbType := "mixed"
+	var mbItems map[string]string
+	if stored.MediaBrowser != nil {
+		if strings.TrimSpace(stored.MediaBrowser.CollectionType) != "" {
+			mbType = strings.TrimSpace(stored.MediaBrowser.CollectionType)
+		}
+		if len(stored.MediaBrowser.ItemTypes) > 0 {
+			mbItems = maps.Clone(stored.MediaBrowser.ItemTypes)
+		}
+	}
+	stremioType := "movie"
+	if stored.Stremio != nil && strings.TrimSpace(stored.Stremio.Type) != "" {
+		stremioType = strings.TrimSpace(stored.Stremio.Type)
+	}
+	xtreamCat := "movie"
+	if stored.Xtream != nil && strings.TrimSpace(stored.Xtream.Category) != "" {
+		xtreamCat = strings.TrimSpace(stored.Xtream.Category)
+	}
+	siloType := "movies"
+	if stored.Silo != nil && strings.TrimSpace(stored.Silo.Type) != "" {
+		siloType = strings.TrimSpace(stored.Silo.Type)
+	}
+
+	avail := core.Presentations{
+		Vela:         &core.VelaPresentation{Type: velaType},
+		Plex:         &core.PlexPresentation{Base: plexBase},
+		MediaBrowser: &core.MediaBrowserPresentation{CollectionType: mbType, ItemTypes: mbItems},
+		Stremio:      &core.StremioPresentation{Type: stremioType},
+		Xtream:       &core.XtreamPresentation{Category: xtreamCat},
+		Silo:         &core.SiloPresentation{Type: siloType},
+	}
+
+	type spec struct {
+		app       string
+		hint      string
+		hasOn     bool
+		defaultOn bool
+	}
+	specs := []spec{
+		{"vela", velaType, stored.Vela != nil, true},
+		{"plex", plexBase, stored.Plex != nil, true},
+		{"mediaBrowser", mbType, stored.MediaBrowser != nil, true},
+		{"stremio", stremioType, stored.Stremio != nil, false},
+		{"xtream", xtreamCat, stored.Xtream != nil, false},
+		{"silo", siloType, stored.Silo != nil, false},
+	}
+
+	adapterOnly := stored.AdapterOnly
+	if overrides.AdapterOnly != nil {
+		adapterOnly = *overrides.AdapterOnly
+	}
+
+	var eff core.Presentations
+	if adapterOnly {
+		eff.AdapterOnly = true
+	}
+	apps := make([]core.ResolvedAppPresentation, 0, len(specs))
+	for _, sp := range specs {
+		ov := overrides.Get(sp.app)
+		enabled := sp.hasOn
+		if adapterOnly {
+			enabled = false
+		} else if ov != nil {
+			enabled = *ov
+		}
+		if enabled {
+			copyAppPresentation(&eff, avail, sp.app)
+		}
+		apps = append(apps, core.ResolvedAppPresentation{
+			App:        sp.app,
+			Available:  true,
+			Enabled:    enabled,
+			DefaultOn:  sp.defaultOn,
+			Overridden: ov != nil,
+			Source:     core.PresentationSourceInferred,
+			HintValue:  sp.hint,
+		})
+	}
+	return core.ResolvedPresentations{
+		MediaClass:  core.MediaClassVideo,
+		AdapterOnly: adapterOnly,
+		Effective:   eff,
+		Available:   avail,
+		Apps:        apps,
+	}
+}
 
 // ResolveKindPresentations computes the complete presentation picture for a
 // plugin content kind:
@@ -95,13 +202,13 @@ func ResolveKindPresentations(in KindPresentationInput, overrides core.Presentat
 		apps = append(apps, app)
 	}
 
-	// 2. Plex — supports video (movie|show), music (artist), photo (photo).
+	// 2. Plex — supports video, audio (artist), and photos.
 	{
 		app := core.ResolvedAppPresentation{
 			App:       "plex",
 			DefaultOn: defaultFlag(in.Present.Plex != nil && in.Present.Plex.Default != nil, ptrBoolVal(plexDefault(in.Present.Plex))),
 		}
-		if in.Present.Plex != nil && strings.TrimSpace(in.Present.Plex.Base) != "" {
+		if class != core.MediaClassBook && in.Present.Plex != nil && strings.TrimSpace(in.Present.Plex.Base) != "" {
 			base := strings.TrimSpace(in.Present.Plex.Base)
 			avail.Plex = &core.PlexPresentation{Base: base}
 			app.Available = true
@@ -535,7 +642,7 @@ func mediaClassFromMBCollection(ct string, fallback core.MediaClass) core.MediaC
 		return core.MediaClassBook
 	case "photos":
 		return core.MediaClassPhoto
-	case "movies", "tvshows", "homevideos":
+	case "movies", "tvshows", "homevideos", "mixed":
 		return core.MediaClassVideo
 	default:
 		return fallback
@@ -553,7 +660,7 @@ func mediaClassFromMBItemTypes(itemTypes map[string]string) core.MediaClass {
 			return core.MediaClassBook
 		case "Photo", "PhotoAlbum":
 			return core.MediaClassPhoto
-		case "Movie", "Series", "Season", "Episode":
+		case "Movie", "Series", "Season", "Episode", "Folder":
 			return core.MediaClassVideo
 		}
 	}
@@ -667,7 +774,7 @@ func roleFromMBItemType(mb string) core.MediaRole {
 		return core.MediaRoleAudiobook
 	case "Book":
 		return core.MediaRoleBook
-	case "PhotoAlbum", "Season":
+	case "PhotoAlbum", "Season", "Folder":
 		return core.MediaRoleCollection
 	case "Series":
 		return core.MediaRoleShow
@@ -705,7 +812,7 @@ func roleFromLevelKey(key string, class core.MediaClass) core.MediaRole {
 		return core.MediaRoleShow
 	case "episode", "episodes":
 		return core.MediaRoleEpisode
-	case "season", "seasons", "collection", "collections", "photo-album", "photo_album", "photoalbum":
+	case "season", "seasons", "collection", "collections", "photo-album", "photo_album", "photoalbum", "folder", "folders":
 		return core.MediaRoleCollection
 	}
 	return ""
@@ -801,16 +908,12 @@ func inferPlexBase(class core.MediaClass, multiLevel bool) (base, reason string)
 			return "show", ""
 		}
 		return "movie", ""
-	case core.MediaClassMusic:
+	case core.MediaClassMusic, core.MediaClassAudiobook, core.MediaClassPodcast:
 		return "artist", ""
 	case core.MediaClassPhoto:
 		return "photo", ""
 	case core.MediaClassBook:
 		return "", reasonPlexBook
-	case core.MediaClassAudiobook:
-		return "", reasonPlexAudiobook
-	case core.MediaClassPodcast:
-		return "", reasonPlexPodcast
 	default:
 		return "movie", ""
 	}
@@ -845,7 +948,14 @@ func inferMediaBrowserItemTypes(class core.MediaClass, levels []KindPresentation
 	depths, isLeaf, maxDepth := levelTreeShape(levels)
 	treeHeight := maxDepth + 1
 	for i, lv := range levels {
-		if lv.Key == "" || out[lv.Key] != "" {
+		if lv.Key == "" {
+			continue
+		}
+		if class == core.MediaClassMusic && lv.Playable && lv.Media == string(core.MediaClassVideo) &&
+			(out[lv.Key] == "" || out[lv.Key] == "Video") {
+			out[lv.Key] = "MusicVideo"
+		}
+		if out[lv.Key] != "" {
 			continue
 		}
 		var role core.MediaRole

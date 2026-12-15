@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
@@ -127,7 +128,7 @@ func TestRuntimeSourceKindRegistration(t *testing.T) {
 	if err := s.validate(&sp); err != nil {
 		t.Fatalf("valid fake kind: %v", err)
 	}
-	res := s.gather(context.Background(), &sp, sp.Sources[0], nil)
+	res := s.gather(context.Background(), &sp, sp.Sources[0], nil, time.Time{})
 	if !res.all {
 		t.Fatal("fake kind did not gather")
 	}

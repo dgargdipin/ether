@@ -67,7 +67,7 @@ func TestVibeTopicBoundedCandidates(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT t.key FROM catalog_titles t`+c.topicIndexHint(core.Filter{Topic: "space exploration"})+` WHERE `+match+` ORDER BY t.popularity DESC LIMIT 50`, args...)
+		rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT t.key FROM catalog_titles t`+c.browseIndexHint(core.Filter{Topic: "space exploration"})+` WHERE `+match+` ORDER BY t.popularity DESC LIMIT 50`, args...)
 		if err != nil {
 			t.Fatal(err)
 		}

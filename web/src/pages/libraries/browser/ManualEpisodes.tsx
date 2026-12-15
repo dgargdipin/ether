@@ -9,6 +9,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { PageTabBar } from "../../../components/layout";
 import { t } from "../../../i18n";
 import { apiFetch } from "../../../lib/api";
 import type { AttachedSource } from "./CreateTitleDrawer";
@@ -154,41 +155,46 @@ export function ManualEpisodes({
       return;
     }
     onChange(next);
+    setGenerating(false);
     setPreview(undefined);
     setError("");
   }
 
   return (
     <div className="grid gap-4">
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          onClick={() =>
-            onChange([
-              ...seasons,
-              { id: nextID(), number: numberAfter(seasons), title: "", episodes: [] },
-            ])
-          }
-        >
-          <Plus size={15} />
-          {t("Add season")}
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={() => {
-            setGenerating(!generating);
-            setPreview(undefined);
-            setError("");
-          }}
-        >
-          {generating ? t("Close file picker") : t("Generate from files")}
-        </Button>
-      </div>
+      <PageTabBar
+        ariaLabel={t("Episodes")}
+        active={generating ? "files" : "episodes"}
+        tabs={[
+          { key: "episodes", label: t("Episodes") },
+          { key: "files", label: t("Generate from files") },
+        ]}
+        onSelect={(key) => {
+          const files = key === "files";
+          if (files === generating || busy) return;
+          setGenerating(files);
+          setPreview(undefined);
+          setError("");
+        }}
+        actions={
+          !generating ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() =>
+                onChange([
+                  ...seasons,
+                  { id: nextID(), number: numberAfter(seasons), title: "", episodes: [] },
+                ])
+              }
+            >
+              <Plus size={15} />
+              {t("Add season")}
+            </Button>
+          ) : null
+        }
+      />
       {error ? (
         <p role="alert" className="text-sm text-danger">
           {error}
@@ -196,12 +202,8 @@ export function ManualEpisodes({
       ) : null}
       {generating ? (
         <section className="grid gap-3 rounded-lg border border-border bg-surface p-3">
-          <h2 className="text-sm font-semibold">{t("Generate from files")}</h2>
           {preview ? (
             <>
-              <p className="text-sm text-fg-muted">
-                {t("Review the proposed episode numbers and titles before adding them.")}
-              </p>
               <Table aria-label={t("Preview episodes")}>
                 <TableBody>
                   {preview.map((row, i) => {
@@ -342,7 +344,9 @@ export function ManualEpisodes({
         return (
           <section
             key={row.id}
-            className="grid gap-3 rounded-lg border border-border bg-surface p-3"
+            className={
+              generating ? "hidden" : "grid gap-3 rounded-lg border border-border bg-surface p-3"
+            }
           >
             <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] items-end gap-2 sm:grid-cols-[5rem_minmax(0,1fr)_auto]">
               <EpisodeNumber

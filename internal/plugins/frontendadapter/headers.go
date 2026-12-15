@@ -73,16 +73,21 @@ func isCredentialHeader(name string) bool {
 	}
 }
 
-// outboundHeaders builds the header set the plugin receives: the allowlist
-// plus the injected viewer identity and trusted client-visible origin. Inbound
-// X-Ether-* (including X-Ether-Origin) and credential headers are never copied.
-func outboundHeaders(r *http.Request, auth authenticated, origin string) map[string]string {
+func allowedRequestHeaders(r *http.Request) map[string]string {
 	headers := make(map[string]string, len(forwardedRequestHeaders)+5)
 	for _, name := range forwardedRequestHeaders {
 		if v := r.Header.Get(name); v != "" {
 			headers[name] = v
 		}
 	}
+	return headers
+}
+
+// outboundHeaders builds the header set the plugin receives: the allowlist
+// plus the injected viewer identity and trusted client-visible origin. Inbound
+// X-Ether-* (including X-Ether-Origin) and credential headers are never copied.
+func outboundHeaders(r *http.Request, auth authenticated, origin string) map[string]string {
+	headers := allowedRequestHeaders(r)
 	if rng := r.Header.Get("Range"); rng != "" && validRange(rng) {
 		headers["Range"] = rng
 	}

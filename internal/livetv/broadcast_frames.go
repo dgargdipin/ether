@@ -8,11 +8,36 @@ import (
 )
 
 func validateRawFormat(f transcode.RawFormat) error {
-	if f.Width < 2 || f.Height < 2 || f.Width%2 != 0 || f.Height%2 != 0 || f.Width > 3840 || f.Height > 2160 || f.FPSNum < 1 || f.FPSDen < 1 || f.FPSNum > 120000 || f.FPSDen > 1001 || f.SampleRate != 48000 || f.Channels != 2 || f.PixelFormat != "yuv420p" {
+	if f.Width < 2 || f.Height < 2 || f.Width%2 != 0 || f.Height%2 != 0 || f.Width > 3840 || f.Height > 2160 || f.FPSNum < 1 || f.FPSDen < 1 || f.FPSNum > 120000 || f.FPSDen > 1001 || f.SampleRate != 48000 || f.Channels != 2 || (f.PixelFormat != "yuv420p" && f.PixelFormat != "nv12") {
 		return fmt.Errorf("invalid broadcast working format")
 	}
 	return nil
 }
+
+// i420ToNV12InPlace converts a tightly packed planar I420 frame to semi-planar
+// NV12 in place, reusing *scratch for the interleaved chroma plane. The caller
+// must hold exclusive ownership of frame.
+func i420ToNV12InPlace(frame []byte, width, height int, scratch *[]byte) {
+	ySize := width * height
+	uvSize := ySize / 4
+	chromaSize := uvSize * 2
+	if ySize <= 0 || len(frame) < ySize+chromaSize {
+		return
+	}
+	if cap(*scratch) < chromaSize {
+		*scratch = make([]byte, chromaSize)
+	}
+	dst := (*scratch)[:chromaSize]
+	u := frame[ySize : ySize+uvSize]
+	v := frame[ySize+uvSize : ySize+chromaSize]
+	v = v[:len(u)]
+	for i, ub := range u {
+		dst[i*2] = ub
+		dst[i*2+1] = v[i]
+	}
+	copy(frame[ySize:ySize+chromaSize], dst)
+}
+
 func tickSamples(f transcode.RawFormat, n int64) int {
 	rate := int64(f.SampleRate) * int64(f.FPSDen)
 	fps := int64(f.FPSNum)

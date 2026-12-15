@@ -54,7 +54,7 @@ func TestThemeCachePolicy(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatal("negative cooldown ignored")
 	}
-	path := s.resolverThemePath(show.Key)
+	path := s.resolverThemePath(show.Key, s.cfg())
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func (f themeTransport) RoundTrip(r *http.Request) (*http.Response, error) { ret
 // Plex has no theme, and a bot check pauses YouTube for every show instead of
 // being retried per show. A cached YouTube guess is upgraded to the Plex theme.
 func TestThemeSourceSelection(t *testing.T) {
-	mp3 := "ID3\x04\x00\x00\x00\x00\x00\x00theme"
+	mp3 := "ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x00" + strings.Repeat("\x00", 413)
 	var mu sync.Mutex
 	hits := map[string]int{}
 	client := &http.Client{Transport: themeTransport(func(r *http.Request) (*http.Response, error) {
@@ -132,7 +132,7 @@ func TestThemeSourceSelection(t *testing.T) {
 	if got := open(breaking); got != ThemeMP3 || resolverCalls.Load() != 0 {
 		t.Fatalf("plex theme = %q, resolver calls %d", got, resolverCalls.Load())
 	}
-	season := core.Title{Key: core.SeasonKey(1, 1), ShowKey: breaking.Key, ShowTitle: breaking.Title}
+	season := core.Title{Key: core.SeasonKey(1, 1), ShowKey: breaking.Key, ShowTitle: breaking.Title, ShowIDs: breaking.IDs}
 	rec := httptest.NewRecorder()
 	s.ServeTheme(rec, httptest.NewRequest("GET", "/theme", nil), season)
 	if rec.Code != 200 || rec.Body.String() != mp3 || rec.Header().Get("Content-Type") != "audio/mpeg" {
@@ -158,7 +158,7 @@ func TestThemeSourceSelection(t *testing.T) {
 
 	// A cached YouTube guess plays now and is replaced by the Plex theme.
 	guessed := core.Title{Key: core.ShowKey(5), Title: "Guessed", IDs: core.IDs{TVDB: 81189}}
-	legacy := s.resolverThemePath(guessed.Key)
+	legacy := s.resolverThemePath(guessed.Key, s.cfg())
 	if err := os.WriteFile(legacy, []byte("m4a"), 0600); err != nil {
 		t.Fatal(err)
 	}

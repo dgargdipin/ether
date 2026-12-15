@@ -239,7 +239,7 @@ export function PrerollDrawer({
       onClose={onClose}
       size="lg"
       title={title}
-      description={t("The video, when it plays, and who sees it.")}
+
       footer={
         <div className="flex w-full flex-wrap items-center gap-2">
           {entry ? (
@@ -317,7 +317,7 @@ export function PrerollDrawer({
 
         <PlaysBeforeSection draft={draft} rules={rules} collections={collections} />
 
-        <Section title={t("Who")} description={t("Which viewers see it, where, and on what.")}>
+        <Section title={t("Who")}>
           <Segmented
             ariaLabel={t("Who sees it")}
             value={draft.rules.audience.mode}
@@ -420,10 +420,7 @@ export function PrerollDrawer({
                 onChange={(n) => set({ priority: Math.max(0, Math.round(n)) })}
               />
             </Field>
-            <Field
-              label={t("Cinema trailers")}
-              hint={t("Whether it plays before or after any cinema trailers.")}
-            >
+            <Field label={t("Cinema trailers")}>
               <Segmented
                 ariaLabel={t("Cinema trailers")}
                 value={draft.order}
@@ -1007,9 +1004,5 @@ function ActivitySection({ id, locale }: { id?: string; locale: string }) {
       </ul>
     );
   }, [id, plays, error, locale]);
-  return (
-    <Section title={t("Activity")} description={t("The latest plays, newest first.")}>
-      {body}
-    </Section>
-  );
+  return <Section title={t("Activity")}>{body}</Section>;
 }

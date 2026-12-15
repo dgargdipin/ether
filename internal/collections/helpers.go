@@ -47,16 +47,32 @@ func (s *Service) BrowseTitles(ctx context.Context, q core.BrowseQuery) (core.Pa
 	return s.cat.Browse(ctx, q)
 }
 
-// SearchTitles searches the catalogue (reaching all of TMDB).
+// SearchTitles searches the catalogue (reaching all of TMDB and active plugin libraries).
 func (s *Service) SearchTitles(ctx context.Context, q string, t core.MediaType, limit int) ([]core.Title, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
+	}
+	if canonical, ok := canonicalPluginMediaType(string(t)); ok {
+		if pc := s.pluginCatalog(); pc != nil {
+			return pc.SearchTitles(ctx, q, core.MediaType(canonical), limit)
+		}
+		return []core.Title{}, nil
 	}
 	var types []core.MediaType
 	if t == core.TypeMovie || t == core.TypeShow {
 		types = []core.MediaType{t}
 	}
-	return s.cat.Search(ctx, q, types, limit)
+	catItems, err := s.cat.Search(ctx, q, types, limit)
+	if err != nil {
+		return nil, err
+	}
+	if t == "" {
+		if pc := s.pluginCatalog(); pc != nil {
+			plugItems, _ := pc.SearchTitles(ctx, q, "", limit)
+			return mergeSearchResults(catItems, plugItems, limit), nil
+		}
+	}
+	return catItems, nil
 }
 
 // Facets lists filter values over the browsable catalogue: genre, decade,
@@ -187,6 +203,23 @@ func (s *Service) Lookup(ctx context.Context, kind, q, region string) ([]core.Lo
 		return res, nil
 	}
 	return nil, &ValidationError{Fields: map[string]string{"kind": fmt.Sprintf("unknown lookup kind %q", kind)}}
+}
+
+// ResolvePluginTitle maps a durable console title reference to its current key.
+func (s *Service) ResolvePluginTitle(ctx context.Context, ref core.ItemRef) (core.RatingKey, error) {
+	pc := s.pluginCatalog()
+	if pc == nil {
+		return 0, core.ErrNotFound
+	}
+	keys, err := pc.ResolveTokens(ctx, []string{string(ref)})
+	if err != nil {
+		return 0, err
+	}
+	key := keys[string(ref)]
+	if !key.IsPluginKey() {
+		return 0, core.ErrNotFound
+	}
+	return key, nil
 }
 
 // TitleDetail returns a title with credits and keywords (fetching details

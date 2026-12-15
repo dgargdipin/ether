@@ -22,6 +22,26 @@ func (admissionTranscoder) ProbeLive(context.Context, string) (*core.MediaInfo, 
 	return &core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1280, Height: 720}, {Type: "audio", Codec: "aac", Channels: 2, SampleRate: 48000}}}, nil
 }
 
+func TestAutomaticUHDChannelPrefersDirectVerification(t *testing.T) {
+	s := testService(t, Options{})
+	src := StreamSource{ID: "primary", URL: "http://fixture.invalid/sky.ts", Enabled: true}
+	c := Channel{ID: "sky", Kind: "iptv", StreamSources: []StreamSource{src}}
+	s.history.update(c.ID, src, func(h *SourceHistory) {
+		h.Stalls = 1
+		h.TuneFacts = &tuneFacts{At: s.o.Now(), Info: core.MediaInfo{
+			Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Width: 3840, Height: 2160},
+				{Type: "audio", Codec: "aac", Channels: 2}},
+		}}
+	})
+	if s.preferSteadyAtTune(c, broadcastKey{channelID: c.ID}) {
+		t.Fatal("fresh UHD facts should skip automatic Steady admission")
+	}
+	c.Transcode = true
+	if !s.preferSteadyAtTune(c, broadcastKey{channelID: c.ID}) {
+		t.Fatal("explicit Steady selection must still be evaluated against current input")
+	}
+}
+
 // Admission must exhaust failed inputs before returning a typed failure, while
 // a working backup remains playable on the same tune and provider reservation.
 func TestLiveStartupAdmission(t *testing.T) {

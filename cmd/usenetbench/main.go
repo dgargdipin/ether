@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -74,6 +75,7 @@ type result struct {
 	Providers        []usenet.ProviderStats `json:"providers"`
 	Engine           *stream.Stats          `json:"engine,omitempty"`
 	HotMiB           int64                  `json:"hotMiB,omitempty"`
+	ReadAheadMinMiB  int64                  `json:"readAheadMinMiB,omitempty"`
 	ReadAheadMiB     int64                  `json:"readAheadMiB,omitempty"`
 	ReadAheadWorkers int                    `json:"readAheadWorkers,omitempty"`
 	Streams          *streamsReport         `json:"streams,omitempty"`
@@ -291,7 +293,8 @@ func download(ctx context.Context, args []string, out, errout io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *streams < 0 || *streams > 64 || math.IsNaN(*streamMbit) || math.IsInf(*streamMbit, 0) || *streamMbit < 0 || *streamBuffer < 0 || *playbackReadAhead < 0 || *readKiB < 1 || *readKiB > 65536 {
+	pace := *streamMbit * (1e6 / 8)
+	if *streams < 0 || *streams > 64 || math.IsNaN(pace) || math.IsInf(pace, 0) || pace < 0 || *streamBuffer < 0 || *playbackReadAhead < 0 || *readKiB < 1 || *readKiB > 65536 {
 		return errors.New("invalid streams/stream-mbit/stream-buffer/playback-read-ahead/read-kib")
 	}
 	if *streams > 0 && *output == "" {
@@ -308,8 +311,14 @@ func download(ctx context.Context, args []string, out, errout io.Writer) error {
 	if err = json.Unmarshal(raw, &m); err != nil {
 		return err
 	}
-	if err = validateManifest(m); err != nil {
+	expected, err := validateManifest(m)
+	if err != nil {
 		return err
+	}
+	if *streams == 0 {
+		if _, err := verifyStreamFixtures(m, expected, 0); err != nil {
+			return err
+		}
 	}
 	for i := range m.Providers {
 		m.Providers[i].Connections = *connections
@@ -318,18 +327,30 @@ func download(ctx context.Context, args []string, out, errout io.Writer) error {
 	logger := slog.New(slog.NewTextHandler(errout, &slog.HandlerOptions{Level: slog.LevelError}))
 	fetcher := usenet.New(m.Providers, usenet.Options{Logger: logger, MinIdle: -1, KeepAlive: -1, BodyPipelineDepth: *depth})
 	defer fetcher.Close()
+	options := stream.Options{
+		ReadParallel: *workers, ReadAheadParallel: *readAheadWorkers, HotBufferBytes: *hotMiB << 20,
+		ReadAheadMin: min(*readAheadMiB, 4) << 20, ReadAheadMax: *readAheadMiB << 20, ReadTimeout: *timeout,
+	}
+	report := result{Mode: "fetcher", Depth: *depth, Connections: *connections, Workers: *workers, Size: m.Size}
+	if *streams > 0 || *engineMode {
+		report.HotMiB = options.HotBufferBytes >> 20
+		report.ReadAheadMinMiB = options.ReadAheadMin >> 20
+		report.ReadAheadMiB = options.ReadAheadMax >> 20
+		report.ReadAheadWorkers = options.ReadAheadParallel
+	}
 	if *streams > 0 {
+		options.PlaybackReadAhead = *playbackReadAhead
 		cfg := streamsConfig{
-			Streams: *streams, PaceBytesPerSecond: *streamMbit * 1e6 / 8, Buffer: *streamBuffer, ReadSize: *readKiB << 10,
-			Options: stream.Options{ReadParallel: *workers, ReadAheadParallel: *readAheadWorkers, HotBufferBytes: *hotMiB << 20, ReadAheadMax: *readAheadMiB << 20, PlaybackReadAhead: *playbackReadAhead, ReadTimeout: *timeout},
+			Streams: *streams, PaceBytesPerSecond: pace, Buffer: *streamBuffer, ReadSize: *readKiB << 10,
+			Options: options,
 		}
 		ctx, cancel := context.WithTimeout(ctx, *timeout)
 		defer cancel()
-		rep, runErr := runStreams(ctx, m, fetcher, logger, cfg)
+		rep, runErr := runStreams(ctx, m, expected, fetcher, logger, cfg)
 		if runErr != nil {
 			return runErr
 		}
-		report := result{Mode: "streams", Depth: *depth, Connections: *connections, Workers: *workers, Size: rep.Bytes, HotMiB: *hotMiB, ReadAheadMiB: *readAheadMiB, ReadAheadWorkers: *readAheadWorkers, Streams: rep}
+		report.Mode, report.Size, report.Streams = "streams", rep.Bytes, rep
 		report.FullSeconds = rep.WallSeconds
 		report.FirstPartSeconds = rep.MaxTTFBSeconds
 		report.MiBPerSecond = float64(rep.Bytes) / (1 << 20) / rep.WallSeconds
@@ -344,40 +365,46 @@ func download(ctx context.Context, args []string, out, errout io.Writer) error {
 		}
 		return nil
 	}
-	file, err := os.OpenFile(*output, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	if err = file.Truncate(m.Size); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 	start := time.Now()
 	var first atomic.Int64
 	markFirst := func() { first.CompareAndSwap(0, max(1, time.Since(start).Nanoseconds())) }
-	report := result{Mode: "fetcher", Depth: *depth, Connections: *connections, Workers: *workers, Size: m.Size}
+	var engine *stream.Engine
+	var source core.MediaSource
 	if *engineMode {
 		report.Mode = "engine"
-		report.HotMiB, report.ReadAheadMiB = *hotMiB, *readAheadMiB
-		report.ReadAheadWorkers = *readAheadWorkers
-		engine := stream.New(fetcher, nil, stream.Options{ReadParallel: *workers, ReadAheadParallel: *readAheadWorkers, HotBufferBytes: *hotMiB << 20, ReadAheadMax: *readAheadMiB << 20, ReadTimeout: *timeout}, logger)
-		defer engine.Close()
-		stop := context.AfterFunc(ctx, func() { engine.Close() })
-		defer stop()
 		nzb, readErr := os.ReadFile(m.NZB)
 		if readErr != nil {
 			return readErr
 		}
-		source, openErr := engine.Open(ctx, "benchmark-fixture", nzb)
-		if openErr != nil {
-			return openErr
+		engine = stream.New(fetcher, nil, options, logger)
+		defer engine.Close()
+		stop := context.AfterFunc(ctx, func() { engine.Close() })
+		defer stop()
+		source, err = engine.Open(ctx, "benchmark-fixture", nzb)
+		if err != nil {
+			return err
 		}
 		defer source.Close()
 		if source.Size() != m.Size {
 			return fmt.Errorf("engine size %d, expected %d", source.Size(), m.Size)
 		}
+	}
+	destination, err := downloadDestination(*output)
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(destination), ".usenetbench-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if err = file.Truncate(m.Size); err != nil {
+		return err
+	}
+	if *engineMode {
 		buf := make([]byte, 4<<20)
 		for offset := int64(0); offset < m.Size; {
 			if err = ctx.Err(); err != nil {
@@ -462,10 +489,22 @@ func download(ctx context.Context, args []string, out, errout io.Writer) error {
 		return err
 	}
 	report.HashSeconds = time.Since(hashStart).Seconds()
-	report.SHA256 = hex.EncodeToString(hash.Sum(nil))
-	report.Verified = report.SHA256 == m.SHA256
+	actual := hash.Sum(nil)
+	report.SHA256 = hex.EncodeToString(actual)
+	report.Verified = bytes.Equal(actual, expected[:])
 	report.MiBPerSecond = float64(m.Size) / (1 << 20) / report.FullSeconds
 	report.Providers = fetcher.Stats()
+	if report.Verified {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = file.Close(); err != nil {
+			return err
+		}
+		if err = os.Rename(file.Name(), destination); err != nil {
+			return err
+		}
+	}
 	if err = json.NewEncoder(out).Encode(report); err != nil {
 		return err
 	}
@@ -475,27 +514,57 @@ func download(ctx context.Context, args []string, out, errout io.Writer) error {
 	return nil
 }
 
-func validateManifest(m manifest) error {
-	for _, f := range m.Streams {
-		if digest, err := hex.DecodeString(f.SHA256); err != nil || len(digest) != 32 || f.NZB == "" || f.Size <= 0 {
-			return errors.New("invalid fixture stream entry")
+// Resolve an existing output symlink so publishing replaces the file it points to.
+func downloadDestination(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return "", err
+		}
+		info, err = os.Stat(path)
+		if err != nil {
+			return "", err
 		}
 	}
-	if m.Version != 1 || m.Size <= 0 || m.Size > 1<<30 || len(m.Providers) == 0 || len(m.Segments) == 0 {
-		return errors.New("invalid fixture manifest")
+	if !info.Mode().IsRegular() {
+		return "", errors.New("output must be a regular file")
 	}
-	if digest, err := hex.DecodeString(m.SHA256); err != nil || len(digest) != 32 {
-		return errors.New("invalid fixture SHA256")
+	return path, nil
+}
+
+func parseFixtureDigest(encoded string) ([sha256.Size]byte, bool) {
+	var digest [sha256.Size]byte
+	if len(encoded) != hex.EncodedLen(len(digest)) {
+		return digest, false
+	}
+	_, err := hex.Decode(digest[:], []byte(encoded))
+	return digest, err == nil
+}
+
+func validateManifest(m manifest) ([sha256.Size]byte, error) {
+	if m.Version != 1 || m.Size <= 0 || m.Size > 1<<30 || len(m.Providers) == 0 || len(m.Segments) == 0 {
+		return [sha256.Size]byte{}, errors.New("invalid fixture manifest")
+	}
+	digest, ok := parseFixtureDigest(m.SHA256)
+	if !ok {
+		return digest, errors.New("invalid fixture SHA256")
 	}
 	var offset int64
 	for _, part := range m.Segments {
 		if part.ID == "" || part.Offset != offset || part.Size <= 0 || part.Size > 32<<20 || part.Size > m.Size-offset {
-			return errors.New("invalid/noncontiguous fixture segment")
+			return digest, errors.New("invalid/noncontiguous fixture segment")
 		}
 		offset += part.Size
 	}
 	if offset != m.Size {
-		return errors.New("fixture segments do not cover expected file")
+		return digest, errors.New("fixture segments do not cover expected file")
 	}
-	return nil
+	return digest, nil
 }

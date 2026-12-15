@@ -38,10 +38,14 @@ func TestPlaybackRefusalsSkipHeadProbes(t *testing.T) {
 		t.Fatalf("GET returned %d with %d recorded attempts", rec.Code, len(attempts))
 	}
 	got := attempts[0]
+	wantError := http.StatusText(http.StatusForbidden) + ": " + core.ErrUnauthorized.Error()
 	if got.Session == nil || got.Session.Experience == nil || got.Session.Key != fightClub.Key || got.Session.UserID != ownerUser.ID ||
-		got.Error != http.StatusText(http.StatusForbidden) || got.Session.Experience.AttemptMS == nil ||
+		got.Error != wantError || got.Session.Experience.AttemptMS == nil ||
 		got.Session.ClientID == "" || got.Session.Client.Platform != "Tizen" || got.Session.Client.DeviceName != "Living room" {
 		t.Fatalf("unexpected refusal event: %+v", got)
+	}
+	if outcome := got.Session.AttemptOutcome; outcome.State != core.AttemptRejected || outcome.Code != "access_denied" {
+		t.Fatalf("unexpected refusal outcome: %+v", outcome)
 	}
 	policy.denyPlay = true
 	for _, route := range []string{"decision", "start", "start.mkv", "start.mpd", "start.m3u8"} {

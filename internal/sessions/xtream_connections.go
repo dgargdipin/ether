@@ -90,6 +90,19 @@ func (s *lazyStreams) AppConnections(ctx context.Context, credential string) (in
 	if err != nil || viewer == nil {
 		return 0, fmt.Errorf("unauthorized")
 	}
+	if s.broker.xtreamWrites != nil {
+		s.broker.xtreamWriteMu.Lock()
+		defer s.broker.xtreamWriteMu.Unlock()
+		now := s.broker.deps.Now().UnixMilli()
+		rows, err := s.localXtreamLeases(ctx, viewer.ID, now)
+		count := 0
+		for _, row := range rows {
+			if row.ref == ref && row.expires > now {
+				count++
+			}
+		}
+		return count, err
+	}
 	var count int
 	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_xtream_connections WHERE grant_reference=? AND viewer_id=? AND expires>?`, ref, viewer.ID, s.broker.deps.Now().UnixMilli()).Scan(&count)
 	return count, err
@@ -178,6 +191,13 @@ func (s *lazyStreams) xtreamLimits(ctx context.Context, q xtreamQuerier, ref str
 	return viewerLimit, deviceLimit, nil
 }
 func (s *lazyStreams) admitXtream(ctx context.Context, ref string, id int64, peer, target, deviceID string, ttl time.Duration, primary bool) error {
+	if s.broker.xtreamWrites != nil && s.db == s.broker.deps.DB {
+		displaced, err := s.admitLocalXtream(ctx, ref, id, peer, target, deviceID, ttl, primary)
+		if err != nil {
+			return err
+		}
+		return s.stopDisplacedXtream(ctx, id, displaced)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -244,6 +264,10 @@ func (s *lazyStreams) admitXtream(ctx context.Context, ref string, id int64, pee
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	return s.stopDisplacedXtream(ctx, id, displacedDevice)
+}
+
+func (s *lazyStreams) stopDisplacedXtream(ctx context.Context, id int64, displacedDevice string) error {
 	if displacedDevice == "" {
 		return nil
 	}

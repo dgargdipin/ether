@@ -3,8 +3,10 @@ package sessions
 import (
 	"context"
 	"database/sql"
+	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -38,6 +40,37 @@ func (s *SubtitleIntents) Record(ctx context.Context, viewer int64, key core.Rat
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions_subtitle_intent(viewer_id,rating_key,revision,manual) VALUES(?,?,1,?) ON CONFLICT(viewer_id,rating_key) DO UPDATE SET revision=sessions_subtitle_intent.revision+1,manual=excluded.manual`, viewer, int64(key), value)
 	return err
+}
+
+// BeginDownload invalidates earlier publication snapshots while preserving the
+// last committed choice. A failed or abandoned download has nothing to undo.
+func (s *SubtitleIntents) BeginDownload(ctx context.Context, viewer int64, key core.RatingKey) (frontend.CommitSubtitleDownload, error) {
+	if s == nil || s.db == nil || viewer <= 0 || !key.Valid() {
+		return nil, core.ErrNotAvailable
+	}
+	var revision int64
+	err := s.db.QueryRowContext(ctx, `INSERT INTO sessions_subtitle_intent(viewer_id,rating_key,revision,manual) VALUES(?,?,1,0) ON CONFLICT(viewer_id,rating_key) DO UPDATE SET revision=sessions_subtitle_intent.revision+1 RETURNING revision`, viewer, int64(key)).Scan(&revision)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) error {
+		result, err := s.db.ExecContext(ctx, `UPDATE sessions_subtitle_intent SET revision=revision+1,manual=1 WHERE viewer_id=? AND rating_key=? AND revision=?`, viewer, int64(key), revision)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err == nil && n != 1 {
+			return core.ErrSourceChanged
+		}
+		return err
+	}, nil
+}
+
+func (b *Broker) BeginAuthorizedSubtitleDownload(ctx context.Context, viewer int64, key core.RatingKey) (frontend.CommitSubtitleDownload, error) {
+	if b == nil || b.deps.DB == nil {
+		return func(context.Context) error { return nil }, nil
+	}
+	return NewSubtitleIntents(b.deps.DB).BeginDownload(ctx, viewer, key)
 }
 
 func (s *SubtitleIntents) Snapshot(ctx context.Context, viewer int64, key core.RatingKey) (SubtitleIntent, error) {
@@ -98,4 +131,51 @@ func (b *Broker) RecordAuthorizedSubtitleIntent(ctx context.Context, viewer int6
 		return nil
 	}
 	return NewSubtitleIntents(b.deps.DB).Record(ctx, viewer, key, manual)
+}
+
+func (b *Broker) recordStartSubtitleIntent(ctx context.Context, viewer int64, key core.RatingKey) error {
+	if b == nil || b.deps.DB == nil {
+		return nil
+	}
+	if b.deliveryWrites == nil {
+		return b.RecordAuthorizedSubtitleIntent(ctx, viewer, key, true)
+	}
+	if viewer <= 0 || !key.Valid() {
+		return core.ErrNotAvailable
+	}
+	b.subtitleIntentMu.Lock()
+	defer b.subtitleIntentMu.Unlock()
+	var revision int64
+	err := b.deps.DB.QueryRowContext(ctx, `SELECT COALESCE((SELECT revision FROM sessions_subtitle_intent WHERE viewer_id=? AND rating_key=?),0)`, viewer, int64(key)).Scan(&revision)
+	if err != nil {
+		return err
+	}
+	if !b.deliveryWrites.Enqueue(subtitleIntentKey(viewer, key), func(ctx context.Context) error {
+		// A later explicit track choice takes precedence over a pending start.
+		_, err := b.deps.DB.ExecContext(ctx, `INSERT INTO sessions_subtitle_intent(viewer_id,rating_key,revision,manual)
+SELECT ?,?,1,1 WHERE COALESCE((SELECT revision FROM sessions_subtitle_intent WHERE viewer_id=? AND rating_key=?),0)=?
+ON CONFLICT(viewer_id,rating_key) DO UPDATE SET revision=sessions_subtitle_intent.revision+1,manual=1
+WHERE sessions_subtitle_intent.revision=?`, viewer, int64(key), viewer, int64(key), revision, revision)
+		return err
+	}) {
+		return core.ErrNotAvailable
+	}
+	return nil
+}
+
+func subtitleIntentKey(viewer int64, key core.RatingKey) string {
+	return "subtitle-intent/" + strconv.FormatInt(viewer, 10) + "/" + key.String()
+}
+
+// WithSubtitlePublication fences the same-node queued intent while the
+// existing database lock fences committed changes and changes from peers.
+func (b *Broker) WithSubtitlePublication(viewer int64, key core.RatingKey, publish func() error) error {
+	b.subtitleIntentMu.Lock()
+	defer b.subtitleIntentMu.Unlock()
+	if b.deliveryWrites != nil {
+		if _, pending := b.deliveryWrites.Pending(subtitleIntentKey(viewer, key)); pending {
+			return core.ErrSourceChanged
+		}
+	}
+	return publish()
 }

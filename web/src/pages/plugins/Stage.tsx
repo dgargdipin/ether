@@ -5,9 +5,10 @@
  */
 import { Badge, cn } from "@braedonsaunders/appkit-ui";
 import { Check, TriangleAlert, Sparkles, Wrench } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
 import { t } from "../../i18n";
+import { StudioNotice } from "./StudioDismiss";
 import "./stage.css";
 
 export type Moment =
@@ -133,16 +134,7 @@ export function MomentView({ moment }: { moment: Moment }) {
             ))}
           </ul>
           {moment.issues?.length ? (
-            <div
-              role="status"
-              className="mt-3 space-y-1 border-t border-border pt-3 text-sm text-warning"
-            >
-              {moment.issues.map((issue, i) => (
-                <p key={i} className="whitespace-pre-wrap break-words">
-                  {issue}
-                </p>
-              ))}
-            </div>
+            <Issues key={JSON.stringify(moment.issues)} issues={moment.issues} />
           ) : null}
         </Panel>
       );
@@ -197,16 +189,7 @@ export function MomentView({ moment }: { moment: Moment }) {
             </div>
           ) : null}
           {moment.issues?.length ? (
-            <div
-              role="status"
-              className="mt-3 space-y-1 border-t border-border pt-3 text-sm text-warning"
-            >
-              {moment.issues.map((issue, i) => (
-                <p key={i} className="whitespace-pre-wrap break-words">
-                  {issue}
-                </p>
-              ))}
-            </div>
+            <Issues key={JSON.stringify(moment.issues)} issues={moment.issues} />
           ) : null}
         </Panel>
       );
@@ -220,6 +203,26 @@ export function MomentView({ moment }: { moment: Moment }) {
         </div>
       );
   }
+}
+
+function Issues({ issues }: { issues: string[] }) {
+  const [dismissed, setDismissed] = useState(false);
+  if (dismissed) return null;
+  return (
+    <StudioNotice
+      status
+      className="mt-3 border-t border-border pt-3"
+      onDismiss={() => setDismissed(true)}
+    >
+      <div className="space-y-1 text-warning">
+        {issues.map((issue, i) => (
+          <p key={i} className="whitespace-pre-wrap break-words">
+            {issue}
+          </p>
+        ))}
+      </div>
+    </StudioNotice>
+  );
 }
 
 function Panel({ title, children }: { title: string; tool?: string; children: ReactNode }) {

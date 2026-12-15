@@ -72,21 +72,22 @@ func serveProvisionalRequest(t *testing.T, src *provisionalSource, rangeHeader, 
 // revision does not.
 func TestServeRangeEarlyReadOnlyOnTheAdoptedSource(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		setup func(*session) func(context.Context) context.Context
-		want  int32
+		name   string
+		setup  func(*session) func(context.Context) context.Context
+		status int
+		want   int32
 	}{
 		{"strict original direct play", func(*session) func(context.Context) context.Context {
 			return func(c context.Context) context.Context {
 				return core.WithRangeResponse(c, core.RangeResponse{StrictRanges: true})
 			}
-		}, 1},
+		}, http.StatusPartialContent, 1},
 		{"replaced generation", func(s *session) func(context.Context) context.Context {
 			s.mu.Lock()
 			s.virtualGen = &generation{res: s.cur.res}
 			s.mu.Unlock()
 			return nil
-		}, 0},
+		}, http.StatusConflict, 0},
 		{"recovered revision", func(s *session) func(context.Context) context.Context {
 			s.mu.Lock()
 			s.originalRevision = "rev"
@@ -94,14 +95,17 @@ func TestServeRangeEarlyReadOnlyOnTheAdoptedSource(t *testing.T) {
 			return func(c context.Context) context.Context {
 				return core.WithOriginalRange(c, core.OriginalRange{Revision: "rev"})
 			}
-		}, 0},
+		}, http.StatusPartialContent, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &provisionalSource{early: 100, release: make(chan struct{})}
 			close(src.release)
 			rec, aborted := serveProvisionalSetup(t, src, "bytes=1000-9999", tc.setup)
-			if aborted != nil || rec.Code != http.StatusPartialContent || rec.Body.Len() != 9000 {
+			if aborted != nil || rec.Code != tc.status || (tc.status == http.StatusPartialContent && rec.Body.Len() != 9000) {
 				t.Fatalf("%d, %d bytes, panic %v", rec.Code, rec.Body.Len(), aborted)
+			}
+			if tc.status == http.StatusConflict && rec.Header().Get("Content-Range") != "" {
+				t.Fatal("stale response advertised replacement range bytes")
 			}
 			if n := src.calls.Load(); n != tc.want {
 				t.Fatalf("%d early reads, want %d", n, tc.want)
@@ -288,7 +292,7 @@ func shortRangeFailsOver(t *testing.T, fail error) {
 	s := h.m.lookup(ps.ID)
 	g := s.current()
 	w := &recordWriter{}
-	err := h.m.streamClientRange(context.Background(), w, s, 1000, 50, nil, false, newProvisionalGrant(s.current()))
+	err := h.m.streamClientRange(context.Background(), w, s, g, 1000, 50, false, true, newProvisionalGrant(g))
 	// The failover is the ordinary one: this harness's other release
 	// needs a new playback decision, so the range then ends for it.
 	if errors.Is(err, errUnconfirmed) || len(w.bytes()) != 0 || s.current() == g || src.calls.Load() != 1 {

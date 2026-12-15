@@ -496,22 +496,31 @@ func (i *instance) updateUserPassword(w http.ResponseWriter, r *http.Request) {
 		currentPw = body.CurrentPassword
 	}
 	isOwner := !p.viewer.Delegated && p.viewer.IsOwner
-	if !isOwner {
-		if targetID != p.viewer.ID || body.ResetPassword {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		if currentPw == "" || i.host.ViewerAdmin.VerifyViewerPassword(r.Context(), targetID, currentPw) != nil {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
+	ownerSelf := isOwner && targetID == p.viewer.ID
+	if ownerSelf && (p.apiKey || (body.ResetPassword && body.NewPw == "")) ||
+		!isOwner && (targetID != p.viewer.ID || body.ResetPassword) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if targetID == p.viewer.ID && (currentPw == "" ||
+		!ownerSelf && i.host.ViewerAdmin.VerifyViewerPassword(r.Context(), targetID, currentPw) != nil) {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
 	}
 	if !body.ResetPassword && body.NewPw == "" {
 		mediaBrowserProblem(w, r, http.StatusBadRequest, "NewPw is required.")
 		return
 	}
-	if err := i.host.ViewerAdmin.SetViewerPassword(r.Context(), targetID, body.NewPw, body.ResetPassword); err != nil {
+	var err error
+	if ownerSelf {
+		err = i.host.ViewerAdmin.ChangeOwnerPassword(r.Context(), targetID, currentPw, body.NewPw, p.token)
+	} else {
+		err = i.host.ViewerAdmin.SetViewerPassword(r.Context(), targetID, body.NewPw, body.ResetPassword)
+	}
+	if err != nil {
 		switch {
+		case errors.Is(err, frontend.ErrUnauthorized):
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		case errors.Is(err, frontend.ErrNotFound):
 			mediaBrowserProblem(w, r, http.StatusNotFound, "User not found.")
 		case errors.Is(err, frontend.ErrPasswordTooShort):

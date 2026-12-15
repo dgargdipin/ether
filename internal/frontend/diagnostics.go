@@ -12,6 +12,7 @@ type DiagnosticRecorder interface {
 	BeginSample(string) bool
 	EndSample()
 	Observe(DiagnosticEvent)
+	ObservePlayback(DiagnosticEvent)
 }
 type DiagnosticClientFacts = diagnostics.ClientFacts
 type DiagnosticClientInput = diagnostics.ClientInput

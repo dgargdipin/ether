@@ -11,7 +11,7 @@ import (
 
 func TestSavePartsStableSeqAndDeleteCleanup(t *testing.T) {
 	ctx := context.Background()
-	svc, _ := openTestService(t, Options{})
+	svc, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	decl := plugins.MediaKindMeta{
 		Key:   "audiobooks",
 		Label: "Audiobooks",

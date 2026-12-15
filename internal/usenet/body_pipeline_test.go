@@ -1086,7 +1086,7 @@ func TestBodyWorkerLeavesQueuedFlightsForPendingSiblings(t *testing.T) {
 					t.Fatal("admission")
 				}
 				key := bodyKey{id: id, prio: core.PriorityLive}
-				fctx, cancel := context.WithCancel(context.Background())
+				fctx, cancel := context.WithCancelCause(context.Background())
 				fl := &bodyFlight{key: key, ctx: fctx, cancel: cancel, done: make(chan struct{}), waiters: 1}
 				p.bodyFlights[key] = fl
 				p.bodyQueue[core.PriorityLive] = append(p.bodyQueue[core.PriorityLive], fl)

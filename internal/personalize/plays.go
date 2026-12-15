@@ -23,9 +23,37 @@ const (
 )
 
 type playKey struct {
-	user int64
-	key  core.RatingKey
-	app  core.Protocol
+	user            int64
+	key             core.RatingKey
+	app             core.Protocol
+	session, client string
+	device          int64
+	offline         bool
+}
+
+func (k playKey) origin() state.Origin {
+	return state.Origin{Surface: k.app, SessionID: k.session, ClientID: k.client, DeviceID: k.device}
+}
+
+func matchingPlayKey[V any](plays map[playKey]V, key playKey) playKey {
+	if _, ok := plays[key]; ok {
+		return key
+	}
+	match := key
+	for k := range plays {
+		if k.user == key.user && k.key == key.key && k.offline == key.offline && state.SameViewing(k.origin(), key.origin()) {
+			if match != key {
+				return key // ambiguous when the incoming report omits an identifier
+			}
+			match = k
+		}
+	}
+	return match
+}
+
+type closedPlay struct {
+	at        time.Time
+	completed bool
 }
 
 type activePlay struct {
@@ -75,6 +103,11 @@ func (e *Engine) eventLoop(ctx context.Context) {
 
 // syncEvents returns once every event queued so far has been handled.
 func (e *Engine) syncEvents(ctx context.Context) {
+	if flusher, ok := e.opts.Events.(interface{ Flush(context.Context) error }); ok {
+		if err := flusher.Flush(ctx); err != nil {
+			return
+		}
+	}
 	done := make(chan struct{})
 	select {
 	case e.evSync <- done:
@@ -94,9 +127,9 @@ func (e *Engine) handleEvent(ctx context.Context, ev state.Event) {
 		ev.At = e.now()
 	}
 	switch ev.Kind {
-	case state.EventProgress:
+	case state.EventProgress, state.EventPlayback, state.EventCompleted:
 		e.trackProgress(ctx, ev)
-		if ev.Completed || ev.State == "stopped" {
+		if ev.Completed || ev.Kind == state.EventCompleted || ev.State == "stopped" || ev.Imported || ev.Account || ev.Offline {
 			e.scheduleRebuild(ev.UserID)
 		}
 	case state.EventScrobble, state.EventUnscrobble, state.EventRated:
@@ -105,48 +138,106 @@ func (e *Engine) handleEvent(ctx context.Context, ev state.Event) {
 }
 
 func (e *Engine) trackProgress(ctx context.Context, ev state.Event) {
-	pk := playKey{ev.UserID, ev.Key, ev.Origin.Surface}
+	completed, stopped, observed := ev.PlaybackOutcome()
+	if !observed {
+		return
+	}
+	fraction := ev.Fraction
+	if ev.HasOffset && ev.Duration > 0 && !completed {
+		fraction = float64(ev.Offset) / float64(ev.Duration)
+	}
+	fraction = clamp(fraction, 0, 1)
+	if completed && fraction == 0 {
+		fraction = 1
+	}
+	o := ev.Origin
+	pk := playKey{user: ev.UserID, key: ev.Key, app: o.Surface, session: o.SessionID, client: o.ClientID, device: o.DeviceID, offline: ev.Offline}
 	e.playMu.Lock()
 	defer e.playMu.Unlock()
-	// Forget plays that went quiet without a "stopped".
+	// Expire quiet sessions relative to the report being reduced, capped
+	// at the local clock. A delayed delivery can still join its own play.
+	now := ev.At
+	if wall := e.now(); wall.Before(now) {
+		now = wall
+	}
 	for k, ap := range e.active {
-		if ev.At.Sub(ap.last) > playGap {
+		if now.Sub(ap.last) > playGap {
 			delete(e.active, k)
 		}
 	}
-	ap := e.active[pk]
+	for k, p := range e.closedPlays {
+		if now.Sub(p.at) > playGap {
+			delete(e.closedPlays, k)
+		}
+	}
+	previousKey := matchingPlayKey(e.active, pk)
+	ap := e.active[previousKey]
+	if ap != nil && (ev.At.Before(ap.last) || ev.At.Sub(ap.last) > playGap) {
+		if ev.At.Before(ap.last) {
+			return
+		}
+		delete(e.active, previousKey)
+		ap = nil
+	}
+	if ap != nil && previousKey != pk {
+		// Keep identifiers learned from subsequent reports. A second
+		// session from the same client must then open its own play.
+		if pk.app == "" {
+			pk.app = previousKey.app
+		}
+		if pk.session == "" {
+			pk.session = previousKey.session
+		}
+		if pk.client == "" {
+			pk.client = previousKey.client
+		}
+		if pk.device == 0 {
+			pk.device = previousKey.device
+		}
+		delete(e.active, previousKey)
+		e.active[pk] = ap
+	}
 	if ap == nil {
+		closedKey := matchingPlayKey(e.closedPlays, pk)
+		if p, ok := e.closedPlays[closedKey]; ok && ev.At.Sub(p.at) <= playGap {
+			// State publishes both a playback sample and a durable completion
+			// at the same instant. Also ignore a follow-up stop or end beat.
+			if !ev.At.After(p.at) || !completed && (stopped || p.completed && fraction >= 0.9) {
+				return
+			}
+			delete(e.closedPlays, closedKey)
+		}
+		if stopped && !completed && ev.Kind == state.EventPlayback {
+			return // a stop observation can close a play but cannot start one
+		}
 		rec := playRecord{
 			userID: ev.UserID, key: ev.Key, tasteKey: tasteKey(ev.Key),
 			started: ev.At, updated: ev.At, duration: ev.Duration,
-			startFraction: ev.Fraction, maxFraction: ev.Fraction,
+			startFraction: fraction, maxFraction: fraction,
 		}
-		if ev.Completed {
+		if completed {
 			rec.startFraction = 0
 		}
-		keys := attributionKeys(ev.Key)
-		e.flushAttribution(ctx)
-		if a, ok, err := e.store.attribute(ctx, ev.UserID, keys, ev.At.Add(-attributionWindow), ev.At); err == nil && ok {
-			rec.hubID, rec.kind = a.hubID, a.kind
-		} else if err != nil {
-			e.log.Debug("personalize: attribution failed", "err", err)
+		var keys []core.RatingKey
+		if !ev.Offline && o.Surface != "stremio" && o.Surface != "xtream" {
+			keys = attributionKeys(ev.Key)
+			e.flushAttribution(ctx)
 		}
 		e.mu.Lock()
 		hc, ok := e.lastCtx[ev.UserID]
 		e.mu.Unlock()
-		if ok && ev.At.Sub(hc.Now) <= contextWindow && ev.At.Sub(hc.Now) >= -time.Minute {
+		if !ev.Offline && ok && ev.At.Sub(hc.Now) <= contextWindow && ev.At.Sub(hc.Now) >= -time.Minute {
 			rec.device = hc.Device
 		}
 		local := ev.At.In(e.loc)
 		rec.daypart, rec.weekend = core.DaypartAt(local), core.IsWeekend(local)
-		if ev.Imported || ev.Offline || ev.Origin.Surface == "stremio" || ev.Origin.Surface == "xtream" {
-			keys = nil
-		}
 		if err := e.store.insertPlay(ctx, &rec, keys, ev.Origin.Surface); err != nil {
 			e.log.Warn("personalize: recording play failed", "err", err)
 			return
 		}
-		e.rankerLabelPlay(ctx, &rec) // label the serve it came from (servelog.go)
+		if len(keys) > 0 {
+			e.rankerLabelPlay(ctx, &rec) // label the serve it came from (servelog.go)
+		}
 		ap = &activePlay{rec: rec}
 		e.active[pk] = ap
 	}
@@ -155,22 +246,24 @@ func (e *Engine) trackProgress(ctx context.Context, ev state.Event) {
 	if ev.Duration > 0 {
 		ap.rec.duration = ev.Duration
 	}
-	if ev.Fraction > ap.rec.maxFraction {
-		ap.rec.maxFraction = ev.Fraction
-	}
-	if ev.Completed {
+	ap.rec.maxFraction = max(ap.rec.maxFraction, fraction)
+	if completed {
 		ap.rec.completed = true
 		ap.rec.abandoned = false
 	}
-	if ev.State == "stopped" {
+	if stopped && !ev.Offline {
 		ap.rec.abandoned = !ap.rec.completed && ap.rec.maxFraction < abandonFraction
-		delete(e.active, pk)
-		if ap.rec.abandoned {
-			e.recordAbandonBounce(ctx, ev.UserID, ap.rec.tasteKey, ev.At)
-		}
 	}
 	if err := e.store.updatePlay(ctx, &ap.rec); err != nil {
 		e.log.Warn("personalize: updating play failed", "err", err)
+		return
+	}
+	if completed || stopped {
+		delete(e.active, pk)
+		e.closedPlays[pk] = closedPlay{at: ev.At, completed: completed}
+		if ap.rec.abandoned {
+			e.recordAbandonBounce(ctx, ev.UserID, ap.rec.tasteKey, ev.At)
+		}
 	}
 }
 

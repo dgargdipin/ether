@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../components/ConsoleImage";
 import { cn } from "@braedonsaunders/appkit-ui";
 import { useCallback, useState } from "react";
 import { Artwork } from "../../components/Artwork";
@@ -74,12 +75,13 @@ export function ChannelLogo({
           onImageResponse={onImageResponse}
         />
       ) : showImg ? (
-        <img
+        <ConsoleImage
           src={logo}
           alt=""
           loading="lazy"
           className="size-full object-contain p-[12%]"
           onError={() => setFailed(logo)}
+          onUnavailable={() => setFailed(logo)}
         />
       ) : (
         monogram

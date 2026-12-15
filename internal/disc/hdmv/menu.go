@@ -243,7 +243,8 @@ func (e *Engine) menuInput(ctx context.Context, input disc.DiscInput) (bool, err
 		if e.scene == nil || input.X == nil || input.Y == nil {
 			return false, nil
 		}
-		x, y := *input.X*float64(e.scene.Width), *input.Y*float64(e.scene.Height)
+		x := min(*input.X*float64(e.scene.Width), float64(e.scene.Width-1))
+		y := min(*input.Y*float64(e.scene.Height), float64(e.scene.Height-1))
 		for i := len(e.scene.Buttons) - 1; i >= 0; i-- {
 			button := e.scene.Buttons[i]
 			r := button.Rect

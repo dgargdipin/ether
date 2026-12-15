@@ -171,6 +171,9 @@ func canLookupReleaseTitle(parsed string, t *core.Title, sreq core.SearchRequest
 }
 
 func (s *Service) titleMismatchIdentityOnly(rel core.Release, t *core.Title, sreq core.SearchRequest, catalogLang string) bool {
+	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
+		return false
+	}
 	if !canLookupReleaseTitle(rel.Info.Title, t, sreq) {
 		return false
 	}
@@ -200,6 +203,9 @@ func (s *Service) prepareReleaseTitlesLastResort(ctx context.Context, t *core.Ti
 }
 
 func (s *Service) prepareReleaseTitlesBound(ctx context.Context, t *core.Title, req core.SearchRequest, results []core.Release, stopOnMatch bool) bool {
+	if req.AnimeEpisode() && req.AnimeNames() != nil {
+		return false
+	}
 	if s.releaseTitleIDs == nil || t == nil || req.IDs == (core.IDs{}) || (req.Type != core.TypeEpisode && req.Type != core.TypeMovie) {
 		return false
 	}
@@ -336,14 +342,14 @@ func (s *Service) persistReleaseTitle(ctx context.Context, key releaseTitleKey, 
 	if s.db == nil || ids == (core.IDs{}) {
 		return
 	}
-	s.persistBookkeeping(ctx, func(ctx context.Context) {
-		s.saveReleaseTitleDB(ctx, key, ids, now, expires)
+	s.persistWrite(ctx, func(ctx context.Context) error {
+		return s.saveReleaseTitleDB(ctx, key, ids, now, expires)
 	})
 }
 
-func (s *Service) saveReleaseTitleDB(ctx context.Context, key releaseTitleKey, ids core.IDs, now, expires time.Time) {
+func (s *Service) saveReleaseTitleDB(ctx context.Context, key releaseTitleKey, ids core.IDs, now, expires time.Time) error {
 	if s.db == nil || ids == (core.IDs{}) || key.title == "" || releaseparse.TitleTooGeneric(key.title) || releaseparse.IsObfuscated(key.title) {
-		return
+		return nil
 	}
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -358,11 +364,11 @@ func (s *Service) saveReleaseTitleDB(ctx context.Context, key releaseTitleKey, i
 		   expires_at=excluded.expires_at`,
 		string(key.kind), key.language, key.title, ids.TMDB, ids.IMDB, ids.TVDB, now.Unix(), expires.Unix())
 	if err != nil {
-		s.log.Debug("resolver release title alias not saved", "title", key.title, "err", err)
-		return
+		return err
 	}
 	s.trimReleaseTitlesDB(wctx, now, s.releaseTitleCap())
 	s.notify("reltitle")
+	return nil
 }
 
 func (s *Service) trimReleaseTitlesDB(ctx context.Context, now time.Time, limit int) {
@@ -522,6 +528,9 @@ func (s *Service) noteReleaseTitleWarmError(key releaseTitleKey) {
 // warmReleaseTitlesForSearch queues async verification for releases from a
 // background/detail search that fail identity only on title mismatch.
 func (s *Service) warmReleaseTitlesForSearch(t *core.Title, req core.SearchRequest, results []core.Release) {
+	if req.AnimeEpisode() && req.AnimeNames() != nil {
+		return
+	}
 	if s.releaseTitleIDs == nil || t == nil || req.IDs == (core.IDs{}) || (req.Type != core.TypeEpisode && req.Type != core.TypeMovie) {
 		return
 	}
@@ -544,6 +553,9 @@ func (s *Service) warmReleaseTitlesForSearch(t *core.Title, req core.SearchReque
 // verification for releases rejected only on title mismatch so future searches
 // can accept verified aliases from the local durable table without TMDB waits.
 func (s *Service) queueReleaseTitleWarm(t *core.Title, req core.SearchRequest, results []core.Release) {
+	if req.AnimeEpisode() && req.AnimeNames() != nil {
+		return
+	}
 	if s.releaseTitleIDs == nil || t == nil || req.IDs == (core.IDs{}) || (req.Type != core.TypeEpisode && req.Type != core.TypeMovie) {
 		return
 	}
@@ -662,11 +674,7 @@ func (s *Service) runReleaseTitleWarmJob(job releaseTitleWarmJob) {
 	if releaseTitleMatchesExpected(ids, job.expectedIDs) {
 		// Drop short-lived detail variant snapshots so the next detail read
 		// sees the newly verified localized alias immediately.
-		s.bgMu.Lock()
-		if len(s.detailVariants) > 0 {
-			clear(s.detailVariants)
-		}
-		s.bgMu.Unlock()
+		s.InvalidateDetailVariants()
 	}
 }
 
@@ -731,6 +739,9 @@ func (s *Service) flushReleaseTitleWarm(ctx context.Context) error {
 }
 
 func (s *Service) metadataTitleMatches(rel core.Release, req core.SearchRequest) bool {
+	if req.AnimeEpisode() && req.AnimeNames() != nil {
+		return false
+	}
 	if !canLookupReleaseTitle(rel.Info.Title, nil, req) {
 		return false
 	}

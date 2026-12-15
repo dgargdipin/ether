@@ -42,39 +42,36 @@ func boundEvent(e Event, uses []secretUse) Event {
 	if devDrop || (e.DeviceKey == "" && sesDrop) {
 		e.Uncorrelated = true
 	}
+	e.playbackRoute = PlaybackTrafficRoute(e.Protocol, e.Route)
 	e.Route = clipFree(stripQuery(e.Route), maxString, uses)
 	if e.Kind == KindRequest || e.Kind == KindRequestStarted {
 		e.Route = redactNetworkText(requestRoute(e.Route))
 	}
 	e.Query = clipFree(e.Query, 4096, uses)
 	if e.Response != nil {
-		v := *e.Response
-		if v.TotalSize != nil {
-			n := *v.TotalSize
-			v.TotalSize = &n
-		}
+		v := e.Response.LimitSamples()
+		v.Size = copyCount(v.Size)
+		v.ItemCount = copyCount(v.ItemCount)
+		v.HubCount = copyCount(v.HubCount)
+		v.ChapterCount = copyCount(v.ChapterCount)
+		v.TotalSize = copyCount(v.TotalSize)
 		if v.More != nil {
-			more := *v.More
-			v.More = &more
+			v.More = new(*v.More)
 		}
 		v.Manifest = boundManifestFacts(v.Manifest, uses)
 		v.Decision = clipNetwork(v.Decision, 80, uses)
 		v.ErrorCode = clipNetwork(v.ErrorCode, 80, uses)
 		v.Error = clipNetwork(v.Error, maxExcerpt, uses)
-		remaining := 64
-		v.Items = boundTitles(v.Items, uses, &remaining, &v.Truncated)
-		if len(v.Hubs) > 64 {
-			v.Hubs = v.Hubs[:64]
-			v.Truncated = true
-		}
-		v.Hubs = append([]HubSummary(nil), v.Hubs...)
+		v.Items = boundTitles(v.Items, uses)
 		for i := range v.Hubs {
 			h := &v.Hubs[i]
+			h.Size = copyCount(h.Size)
+			h.ItemCount = copyCount(h.ItemCount)
 			h.Identifier = clipFree(redactHubID(networkInput(h.Identifier)), maxString, uses)
 			h.Title = clipNetwork(h.Title, maxString, uses)
 			h.Style = clipNetwork(h.Style, 80, uses)
 			h.Type = clipNetwork(h.Type, 80, uses)
-			h.Items = boundTitles(h.Items, uses, &remaining, &v.Truncated)
+			h.Items = boundTitles(h.Items, uses)
 		}
 		e.Response = &v
 	}
@@ -138,12 +135,48 @@ func boundEvent(e Event, uses []secretUse) Event {
 	return e
 }
 
-func boundTitles(in []string, uses []secretUse, remaining *int, truncated *bool) []string {
+// LimitSamples keeps the original counts while limiting the rows and example
+// titles sent to the recorder. It also accepts summaries constructed directly
+// by recorder callers.
+func (r ResponseSummary) LimitSamples() ResponseSummary {
+	const limit = 64
+	r.BodyIncomplete = r.incompleteBody()
+	if r.HubCount == nil && r.Hubs != nil {
+		r.HubCount = new(len(r.Hubs))
+	}
+	if len(r.Hubs) > limit {
+		r.Hubs = r.Hubs[:limit]
+		r.HubsTruncated = true
+	}
+	r.Hubs = append([]HubSummary(nil), r.Hubs...)
+	remaining := limit
+	r.Items = limitTitles(r.Items, &remaining, &r.TitlesTruncated)
+	for i := range r.Hubs {
+		h := &r.Hubs[i]
+		h.Items = limitTitles(h.Items, &remaining, &h.TitlesTruncated)
+		r.TitlesTruncated = r.TitlesTruncated || h.TitlesTruncated
+	}
+	r.Truncated = r.BodyIncomplete || r.HubsTruncated || r.TitlesTruncated
+	return r
+}
+
+func copyCount(n *int) *int {
+	if n == nil {
+		return nil
+	}
+	return new(*n)
+}
+
+func limitTitles(in []string, remaining *int, truncated *bool) []string {
 	if len(in) > *remaining {
 		in = in[:*remaining]
 		*truncated = true
 	}
 	*remaining -= len(in)
+	return in
+}
+
+func boundTitles(in []string, uses []secretUse) []string {
 	out := make([]string, 0, len(in))
 	for _, s := range in {
 		out = append(out, clipNetwork(s, maxString, uses))

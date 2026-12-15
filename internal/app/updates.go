@@ -172,18 +172,7 @@ func (a *App) activeSessionCount() int {
 	if a == nil {
 		return 0
 	}
-	n := len((ownerPlayback{Playback: a.playback, app: a}).activeLocalSessions())
-	// Standalone encoder-only specialist nodes have no local playback manager;
-	// count only transcode sessions with recent media delivery.
-	if a.playback == nil && a.brokerPlayback == nil && a.spikeLibrary == nil && a.transcoder != nil {
-		now := time.Now()
-		for _, hs := range a.transcoder.Sessions() {
-			if la := hs.LastMediaAccess(); !la.IsZero() && now.Sub(la) <= core.PlayingEvidenceWindowHLS {
-				n++
-			}
-		}
-	}
-	return n
+	return len((ownerPlayback{Playback: a.playback, app: a}).activeLocalSessions())
 }
 
 // runUpdates drives the manager for the lifetime of Run; an installed

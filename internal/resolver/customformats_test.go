@@ -7,9 +7,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/localmedia"
 )
 
 func TestNativeCustomFormatLookaroundsAndGrouping(t *testing.T) {
@@ -36,6 +38,57 @@ func TestNativeCustomFormatLookaroundsAndGrouping(t *testing.T) {
 	}
 	if _, err := ImportCustomFormats([]byte(`{"name":"unknown","specifications":[{"implementation":"ImaginarySpecification"}]}`)); err == nil {
 		t.Fatal("unknown spec silently imported")
+	}
+}
+
+func TestCroppedWidescreenResolutionMatching(t *testing.T) {
+	for _, tt := range []struct {
+		width, height, tier, heightOnly int
+	}{
+		{3840, 1746, 2160, 2000},
+		{3840, 1600, 2160, 2000},
+		{1920, 800, 1080, 1040},
+	} {
+		t.Run(strconv.Itoa(tt.width)+"x"+strconv.Itoa(tt.height), func(t *testing.T) {
+			probe := localmedia.NewProbe(core.MediaInfo{Streams: []core.StreamInfo{
+				{Type: "video", Width: tt.width, Height: tt.height, Codec: "hevc"},
+			}})
+			rel := core.Release{Info: core.ReleaseInfo{Height: 720, Source: core.SourceWEBDL}}
+			probe.ApplyTo(&rel.Info)
+			if rel.Info.Height != tt.tier {
+				t.Fatalf("probed release height = %d, want %d", rel.Info.Height, tt.tier)
+			}
+			if video := probe.Info.Video(); video.Width != tt.width || video.Height != tt.height {
+				t.Fatalf("probed dimensions = %dx%d, want %dx%d", video.Width, video.Height, tt.width, tt.height)
+			}
+
+			resolution := core.FormatSpecification{
+				Implementation: "ResolutionSpecification",
+				Fields:         map[string]json.RawMessage{"value": json.RawMessage(strconv.Itoa(tt.tier))},
+			}
+			otherResolution := resolution
+			otherResolution.Negate = true
+			scorer, err := NewFormatScorer([]core.CustomFormat{
+				{ID: "matching-resolution", Name: "Matching resolution", Specifications: []core.FormatSpecification{resolution}},
+				{ID: "blocked-resolution", Name: "Blocked resolution", Specifications: []core.FormatSpecification{otherResolution}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			scores := map[string]int{"matching-resolution": 100, "blocked-resolution": -999999}
+			quality := "webdl-" + strconv.Itoa(tt.tier)
+			order := []core.QualityItem{{Qualities: []string{quality}}}
+			for _, height := range []int{rel.Info.Height, tt.heightOnly} {
+				rel.Info.Height = height
+				score, _, err := scorer.ScoreForProfile(rel, scores, nil)
+				if err != nil || score != 100 {
+					t.Fatalf("height %d: score = %d, err = %v, want 100", height, score, err)
+				}
+				if !qualityGateMatch(quality, rel.Info) || core.QualityPosition(order, rel.Info, height) != 1 {
+					t.Fatalf("height %d did not match quality %s", height, quality)
+				}
+			}
+		})
 	}
 }
 
@@ -81,7 +134,10 @@ func TestHealthRaceCancelsSlowPreferredCandidate(t *testing.T) {
 	cfg := testCfg()
 	cfg.Resolver.HealthRace = 2
 	h := controlledHealth{make(chan struct{}), make(chan struct{})}
-	svc := New(&fakeIndexer{releases: movieReleases()}, h, nil, cfg, Options{})
+	releases := movieReleases()
+	releases[1].Name = "The.Signal.1999.2160p.UHD.BluRay.REMUX.DV.HEVC.TrueHD.7.1-ALT"
+	releases[1].Size = 35000 << 20
+	svc := New(&fakeIndexer{releases: releases}, h, nil, cfg, Options{})
 	defer svc.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -95,6 +151,69 @@ func TestHealthRaceCancelsSlowPreferredCandidate(t *testing.T) {
 		t.Fatal("slow loser not joined")
 	}
 }
+func TestHealthRaceLetsHigherTierFinish(t *testing.T) {
+	for _, healthy := range []bool{true, false} {
+		t.Run(strconv.FormatBool(healthy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testCfg()
+				cfg.Resolver.HealthRace = 4
+				cfg.Resolver.SourcePreference = PreferUsenet
+				finish := make(chan struct{})
+				hdChecked := make(chan struct{})
+				health := windowHealth(func(ctx context.Context, id string) (bool, error) {
+					if id == "uhd" {
+						select {
+						case <-finish:
+							return healthy, nil
+						case <-ctx.Done():
+							return false, ctx.Err()
+						}
+					}
+					if id == "hd" {
+						close(hdChecked)
+					}
+					return true, nil
+				})
+				releases := movieReleases()
+				releases[1].Name = "The.Signal.1999.1080p.BluRay.REMUX.AVC.TrueHD.7.1-ALT"
+				svc := New(&fakeIndexer{releases: releases}, health, nil, cfg, Options{})
+				defer svc.Close()
+				ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+				done := make(chan struct{})
+				var res *core.Resolution
+				var err error
+				go func() {
+					defer close(done)
+					res, err = svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()})
+				}()
+				synctest.Wait()
+				select {
+				case <-hdChecked:
+				default:
+					t.Error("the bounded race did not sample HD alongside UHD")
+				}
+				select {
+				case <-done:
+					t.Error("Auto picked a lower tier while UHD was being checked")
+				default:
+				}
+				close(finish)
+				<-done
+				want := "uhd"
+				if !healthy {
+					want = "hd"
+				}
+				if err != nil || res == nil || res.Release.ID != want {
+					t.Fatalf("Auto = %+v, %v, want %s", res, err, want)
+				}
+				if !healthy && svc.Traces()[0].PlaybackReason != "Higher-ranked releases did not pass their playback checks." {
+					t.Fatalf("missing fallback reason: %+v", svc.Traces()[0])
+				}
+			})
+		})
+	}
+}
+
 func TestFlightKeyIncludesBandwidthAndCodecs(t *testing.T) {
 	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
 	p := defaultProfile()

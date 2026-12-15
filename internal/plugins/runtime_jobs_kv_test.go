@@ -37,7 +37,8 @@ func fetchPluginJobs(t *testing.T, m *Manager, pluginID string) []ActionJobStatu
 
 func TestScheduleStartsContinuationJobAndNeverBlocksPass(t *testing.T) {
 	env := newTestEnv(t)
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	var nowMu sync.Mutex
 	env.m.now = func() time.Time {
@@ -53,7 +54,7 @@ func TestScheduleStartsContinuationJobAndNeverBlocksPass(t *testing.T) {
 		nowMu.Unlock()
 	}
 
-	// Plugin A has a slow scheduled route that blocks until released, then returns {job: "/ether/job/import"}.
+	// Plugin A has a slow scheduled route that blocks until released, then returns a continuation job.
 	manA := []byte(`{
 		"id": "community.example.games-sync",
 		"version": "1.0.0",
@@ -81,10 +82,13 @@ func TestScheduleStartsContinuationJobAndNeverBlocksPass(t *testing.T) {
 
 	callEntered := make(chan struct{})
 	releaseCall := make(chan struct{})
+	unblockCall := sync.OnceFunc(func() { close(releaseCall) })
 	var syncCalls atomic.Int32
 
-	jobStepEntered := make(chan struct{}, 4)
+	jobStepEntered := make(chan struct{})
 	releaseJobStep := make(chan struct{})
+	unblockJobStep := sync.OnceFunc(func() { close(releaseJobStep) })
+	defer unblockJobStep()
 	var jobCalls atomic.Int32
 
 	env.fake.routes["/ether/sync"] = func(Request) (Response, error) {
@@ -96,14 +100,9 @@ func TestScheduleStartsContinuationJobAndNeverBlocksPass(t *testing.T) {
 		return Response{Status: 200, Body: json.RawMessage(`{"job":"import-platforms"}`)}, nil
 	}
 	env.fake.routes["/ether/job/import-platforms"] = func(req Request) (Response, error) {
-		step := jobCalls.Add(1)
-		select {
-		case jobStepEntered <- struct{}{}:
-		default:
-		}
-		if step == 1 {
+		if jobCalls.Add(1) == 1 {
+			close(jobStepEntered)
 			<-releaseJobStep
-			return Response{Status: 200, Body: json.RawMessage(`{"continueInMs":0,"continuation":{"page":2},"progress":"Platform 1 of 2"}`)}, nil
 		}
 		var payload struct {
 			Continuation struct {
@@ -111,6 +110,9 @@ func TestScheduleStartsContinuationJobAndNeverBlocksPass(t *testing.T) {
 			} `json:"continuation"`
 		}
 		_ = json.Unmarshal(req.Body, &payload)
+		if payload.Continuation.Page == 0 {
+			return Response{Status: 200, Body: json.RawMessage(`{"continueInMs":0,"continuation":{"page":2},"progress":"Platform 1 of 2"}`)}, nil
+		}
 		if payload.Continuation.Page != 2 {
 			return Response{Status: 500, Body: json.RawMessage(`{"failed":"missing continuation"}`)}, nil
 		}
@@ -124,16 +126,14 @@ func TestScheduleStartsContinuationJobAndNeverBlocksPass(t *testing.T) {
 		env.m.runOnce(ctx, lastHealth)
 		close(donePass)
 	}()
-	select {
-	case <-callEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("scheduled call did not start")
-	}
-	select {
-	case <-donePass:
-	case <-time.After(2 * time.Second):
-		t.Fatal("runOnce blocked on slow scheduled call")
-	}
+	// Unblock the fake even if a regression makes runOnce execute it inline.
+	defer func() {
+		cancel()
+		unblockCall()
+		<-donePass
+	}()
+	waitForPluginJobSignal(t, callEntered, "scheduled call did not start")
+	waitForPluginJobSignal(t, donePass, "runOnce blocked on slow scheduled call")
 	if rem, _, err := env.m.store.outboxBatch(ctx, recB.ID, 10); err != nil || len(rem) != 0 {
 		t.Fatalf("neighbour outbox not delivered during slow scheduled call: rem=%d err=%v", len(rem), err)
 	}
@@ -141,18 +141,19 @@ func TestScheduleStartsContinuationJobAndNeverBlocksPass(t *testing.T) {
 	// 2. Next tick (even after 15m) must NOT overlap while the first /ether/sync call is still in flight.
 	advance(16 * time.Minute)
 	env.m.runOnce(ctx, lastHealth)
+
+	// 3. Release /ether/sync and wait for the schedule to register the job.
+	unblockCall()
+	env.m.waitSchedule()
 	if got := syncCalls.Load(); got != 1 {
 		t.Fatalf("overlapping schedule call started while first call in flight: got %d", got)
 	}
-
-	// 3. Release /ether/sync: it returns {job: "import-platforms"}, starting a continuation job.
-	close(releaseCall)
-	env.m.waitSchedule()
-	select {
-	case <-jobStepEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("continuation job from scheduled call did not start")
+	scheduleKey := recA.ID + "|/ether/sync"
+	job := env.m.scheduleJobs[scheduleKey]
+	if job == nil {
+		t.Fatal("scheduled call did not register a continuation job")
 	}
+	waitForPluginJobSignal(t, jobStepEntered, "continuation job from scheduled call did not enter its route")
 
 	// 4. While the continuation job is still running, another 15m tick must NOT start another call or job.
 	advance(16 * time.Minute)
@@ -161,35 +162,39 @@ func TestScheduleStartsContinuationJobAndNeverBlocksPass(t *testing.T) {
 	if got := syncCalls.Load(); got != 1 {
 		t.Fatalf("schedule fired again while continuation job was still running: got %d", got)
 	}
-
-	// 5. Release step 1 of the continuation job and wait for completion + progress snapshot.
-	close(releaseJobStep)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		jobs := fetchPluginJobs(t, env.m, recA.ID)
-		if len(jobs) == 1 && jobs[0].State == "done" {
-			if jobs[0].Path != "/ether/job/import-platforms" || jobs[0].Progress != "Imported 2 platforms" || jobs[0].Attempts != 2 {
-				t.Fatalf("unexpected completed scheduled job snapshot: %+v", jobs[0])
-			}
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if jobs := fetchPluginJobs(t, env.m, recA.ID); len(jobs) != 1 || jobs[0].State != "done" {
-		t.Fatalf("scheduled continuation job did not finish cleanly: %+v", jobs)
+	if status := job.snapshot(); status.State != "running" || status.Attempts != 1 {
+		t.Fatalf("expected only the first continuation step in flight: %+v", status)
 	}
 
-	// 6. Once the continuation job has finished, the next due tick runs the schedule entry again
-	// and Cancel stops a running scheduled job cleanly.
+	// 5. Release step 1 and wait for the runner to publish its terminal state.
+	unblockJobStep()
+	waitForPluginJobSignal(t, job.done, "scheduled continuation job did not finish")
+	jobs := fetchPluginJobs(t, env.m, recA.ID)
+	if len(jobs) != 1 || jobs[0].State != "done" || jobs[0].Path != "/ether/job/import-platforms" ||
+		jobs[0].Progress != "Imported 2 platforms" || jobs[0].Attempts != 2 {
+		t.Fatalf("unexpected completed scheduled job snapshot: %+v", jobs)
+	}
+
+	// 6. The next due tick resumes the schedule after the continuation finishes.
 	advance(16 * time.Minute)
 	env.m.runOnce(ctx, lastHealth)
 	env.m.waitSchedule()
 	if got := syncCalls.Load(); got != 2 {
 		t.Fatalf("schedule did not resume on due tick after job completion: got %d, want 2", got)
 	}
+	resumed := env.m.scheduleJobs[scheduleKey]
+	if resumed == nil || resumed == job {
+		t.Fatal("resumed schedule did not register a new continuation job")
+	}
+	waitForPluginJobSignal(t, resumed.done, "resumed continuation job did not finish")
+	if status := resumed.snapshot(); status.State != "done" || status.Attempts != 2 {
+		t.Fatalf("unexpected resumed continuation job snapshot: %+v", status)
+	}
 
-	// Verify explicit job cancellation via POST /{id}/jobs/cancel works on scheduled jobs too.
+	// Verify explicit cancellation of a running job via POST /{id}/jobs/cancel.
 	blockCancelJob := make(chan struct{})
+	unblockCancelJob := sync.OnceFunc(func() { close(blockCancelJob) })
+	defer unblockCancelJob()
 	cancelEntered := make(chan struct{})
 	env.fake.mu.Lock()
 	env.fake.routes["/ether/job/cancellable"] = func(req Request) (Response, error) {
@@ -198,16 +203,21 @@ func TestScheduleStartsContinuationJobAndNeverBlocksPass(t *testing.T) {
 		return Response{Status: 200, Body: json.RawMessage(`{"continueInMs":1000}`)}, nil
 	}
 	env.fake.mu.Unlock()
-	if _, err := env.m.startResolverJob(recA.ID, json.RawMessage(`{"job":"/ether/job/cancellable"}`), nil, ""); err != nil {
+	cancellable, err := env.m.startResolverJob(recA.ID, json.RawMessage(`{"job":"/ether/job/cancellable"}`), nil, "")
+	if err != nil || cancellable == nil {
 		t.Fatalf("start cancellable job: %v", err)
 	}
-	<-cancelEntered
+	waitForPluginJobSignal(t, cancelEntered, "cancellable job did not enter its route")
 	cancelReq := httptest.NewRequest(http.MethodPost, "/"+recA.ID+"/jobs/cancel", bytes.NewBufferString(`{"path":"/ether/job/cancellable"}`))
 	cancelRec := httptest.NewRecorder()
 	env.m.Handler().ServeHTTP(cancelRec, cancelReq)
-	close(blockCancelJob)
+	unblockCancelJob()
 	if cancelRec.Code != http.StatusOK {
 		t.Fatalf("cancel job status = %d", cancelRec.Code)
+	}
+	waitForPluginJobSignal(t, cancellable.done, "canceled job did not finish")
+	if status := cancellable.snapshot(); status.State != "canceled" || status.Attempts != 1 {
+		t.Fatalf("unexpected canceled job snapshot: %+v", status)
 	}
 }
 

@@ -57,6 +57,9 @@ const tsMuxDelay = 1400 * time.Millisecond
 
 // maxChunkParseRetries bounds consecutive live polls that fail to parse the
 // same listed chunk before failing the run so normal retry/failover runs.
+// The run also gets maxChunkParseRetries-1 regular poll intervals from the
+// first error (600 ms at the default 150 ms; see retryParseErr), so polling
+// faster does not shorten the window.
 const maxChunkParseRetries = 5
 
 // maxReinitChunks bounds consecutive fMP4 re-init chunks (moov without moof)
@@ -99,6 +102,8 @@ type chunkRun struct {
 	parseErrAt   int  // playlist index of consecutive live parse errors
 	parseErrs    int  // consecutive live parse errors at parseErrAt
 	failed       bool // output that cannot be published: see failChunkRun
+	// parseErrFrom is when the first of parseErrs happened.
+	parseErrFrom time.Time
 	tsBoundary   *tsDiscontinuity
 }
 
@@ -732,13 +737,27 @@ func copyMP4Boxes(w io.Writer, path string, keepStyp bool) error {
 	return nil
 }
 
-func (cr *chunkRun) noteParseErr() int {
-	if cr.parseErrAt != cr.next {
+// retryParseErr notes a live parse error of the listed chunk at cr.next and
+// reports whether to poll it again. The run fails only after
+// maxChunkParseRetries consecutive errors spanning at least window.
+func (cr *chunkRun) retryParseErr(now time.Time, window time.Duration) bool {
+	if cr.parseErrAt != cr.next || cr.parseErrs == 0 {
 		cr.parseErrAt = cr.next
 		cr.parseErrs = 0
+		cr.parseErrFrom = now
 	}
 	cr.parseErrs++
-	return cr.parseErrs
+	return cr.parseErrs < maxChunkParseRetries || now.Sub(cr.parseErrFrom) < window
+}
+
+// chunkParseRetryWindow is the time a listed chunk may keep failing to
+// parse: maxChunkParseRetries polls at the regular interval, from the first
+// error to the last.
+func (s *Session) chunkParseRetryWindow() time.Duration {
+	if s.m == nil {
+		return 0
+	}
+	return time.Duration(maxChunkParseRetries-1) * s.m.opts.pollInterval
 }
 
 func (cr *chunkRun) fmp4InitPath(r *run) string {
@@ -1197,6 +1216,12 @@ func (s *Session) isPreroll(r *run, cr *chunkRun, c fmp4Chunk) (preroll bool, he
 	if t < 0 || t >= len(s.done) {
 		t = 0
 	}
+	if (r.edits != nil && r.edits.newClock) || s.fmp4Inits[clockScope{t, r.startSeg}].reset {
+		s.mu.Unlock()
+		// The new init needs its own opening GOP. An alias pointing into the
+		// previous clock cannot provide that GOP.
+		return c.end <= cr.startAt+cr.sl.tol, -1
+	}
 	held = -1
 	if slot < r.startSeg && s.done[t][slot] && (s.emptyAliasSize() == 0 || s.coveringSegLocked(t, slot) >= 0) {
 		held = slot
@@ -1335,7 +1360,8 @@ func (s *Session) collectChunks(r *run, exited bool) {
 		return
 	}
 	var outs []slotOut
-	p, err := readFFmpegPlaylist(filepath.Join(r.spec.Dir, r.spec.Playlist), exited)
+	p, err := r.readPlaylist(filepath.Join(r.spec.Dir, r.spec.Playlist), exited)
+	s.collectTextSubtitles(r)
 	if err == nil {
 		for ; cr.next < len(p.entries); cr.next++ {
 			e := p.entries[cr.next]
@@ -1357,7 +1383,7 @@ func (s *Session) collectChunks(r *run, exited bool) {
 			if cr.container == ContainerFMP4 {
 				skipChunk, err := cr.prepareFMP4Chunk(path, r)
 				if err != nil {
-					if !exited && cr.noteParseErr() < maxChunkParseRetries {
+					if !exited && cr.retryParseErr(s.m.now(), s.chunkParseRetryWindow()) {
 						break
 					}
 					s.failChunkRun(r, cr, path, fmt.Errorf("transcode: read chunk %s: %w", e.name, err))
@@ -1387,7 +1413,7 @@ func (s *Session) collectChunks(r *run, exited bool) {
 				// silently remove a GOP. Retry a bounded number of times
 				// while the producer is alive; persistent parse errors and
 				// unusable post-exit media take the normal failover path.
-				if !exited && cr.noteParseErr() < maxChunkParseRetries {
+				if !exited && cr.retryParseErr(s.m.now(), s.chunkParseRetryWindow()) {
 					break
 				}
 				s.failChunkRun(r, cr, path, fmt.Errorf("transcode: read chunk %s: %w", e.name, err))
@@ -1487,6 +1513,12 @@ func (s *Session) collectChunks(r *run, exited bool) {
 			s.log.Warn("assemble HLS segment", "run", r.seq, "segment", o.n, "err", err)
 			continue
 		}
+		if r.spec.Decision.VideoCopy && r.spec.Decision.ConvertDolbyVision {
+			if err := s.convertDVSegment(r, file); err != nil {
+				s.failChunkRun(r, cr, file, err)
+				return
+			}
+		}
 		if cr.tsBoundary != nil {
 			s.mu.Lock()
 			track := r.track
@@ -1548,8 +1580,8 @@ func (s *Session) collectChunks(r *run, exited bool) {
 			// repeated GOP would run its clock backwards. An empty Cluster
 			// keeps the segment and the stream valid; a request that does
 			// not continue the stream (a seek) is served the GOP instead
-			// (Session.decodableMKVLocked).
-			if os.WriteFile(dst, s.emptyFragmentLocked(n), 0o644) != nil {
+			// (Session.segmentFilesLocked).
+			if os.WriteFile(dst, s.emptyFragmentLocked(t, n), 0o644) != nil {
 				continue
 			}
 		case sg.alias >= 0 && s.container == ContainerFMP4 && !s.isDASH():
@@ -1557,8 +1589,8 @@ func (s *Session) collectChunks(r *run, exited bool) {
 			// feed fragments into one continuous ISO BMFF stream: repeating
 			// the covering GOP's backward tfdt stalls playback in a resync
 			// loop. Serve an empty fragment in order and the covering GOP
-			// on a seek (Session.decodableMKVLocked).
-			if os.WriteFile(dst, s.emptyFragmentLocked(n), 0o644) != nil {
+			// on a seek (Session.segmentFilesLocked).
+			if os.WriteFile(dst, s.emptyFragmentLocked(t, n), 0o644) != nil {
 				continue
 			}
 		case sg.alias >= 0:
@@ -1578,6 +1610,9 @@ func (s *Session) collectChunks(r *run, exited bool) {
 				}
 				s.mkvSources[dst] = mkvSource(r)
 			}
+		}
+		if sg.alias < 0 && !done[n] {
+			s.noteFirstFragmentLocked(r, t, n, dst)
 		}
 		done[n] = true
 		r.produced++

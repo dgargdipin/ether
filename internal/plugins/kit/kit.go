@@ -202,26 +202,19 @@ func LoadDir(dir string) (*Package, error) {
 		return &Package{ManifestRaw: manRaw, Files: files, Dir: dir}, err
 	}
 	pkg := &Package{ManifestRaw: manRaw, Manifest: man, Files: files, Dir: dir}
-	if man.Ether != nil && man.Ether.Runtime.Kind == "hosted" && isTSPath(man.Ether.Runtime.Entry) {
-		entry := man.Ether.Runtime.Entry
-		if isUnsafePath(entry) {
-			return nil, fmt.Errorf("kit: unsafe entry %q", entry)
-		}
-		result := api.Build(api.BuildOptions{AbsWorkingDir: mustAbs(dir), EntryPoints: []string{entry}, Bundle: true, Write: false, Format: api.FormatIIFE, GlobalName: "__plugin", Platform: api.PlatformNeutral, Target: api.ES2020, LogLevel: api.LogLevelSilent})
-		if len(result.Errors) != 0 {
-			return nil, fmt.Errorf("kit: bundle: %s", result.Errors[0].Text)
-		}
-		manRaw, err = withEntry(manRaw, bundleEntry)
+	if man.Ether != nil && man.Ether.Runtime.Kind == "hosted" && wasm.IsTypeScript(man.Ether.Runtime.Entry) {
+		plan, err := planHostedBuild(man.Ether.Runtime.Entry, files, dir)
 		if err != nil {
 			return nil, err
 		}
-		man, err = plugins.ParseManifest(manRaw)
+		if err := plan.writeBundle(manRaw, files, files, dir); err != nil {
+			return nil, err
+		}
+		pkg.ManifestRaw = files["manifest.json"]
+		pkg.Manifest, err = plugins.ParseManifest(pkg.ManifestRaw)
 		if err != nil {
 			return nil, err
 		}
-		files[bundleEntry] = result.OutputFiles[0].Contents
-		files["manifest.json"] = manRaw
-		pkg.ManifestRaw, pkg.Manifest = manRaw, man
 	}
 	return pkg, nil
 }
@@ -288,52 +281,56 @@ func Pack(pkg *Package) ([]byte, error) {
 	if err := man.Validate(); err != nil {
 		return nil, err
 	}
+	required := map[string]bool{}
+	if man.Ether != nil {
+		required[man.Ether.Runtime.Entry] = true
+		required[man.Ether.Runtime.Module] = true
+		for _, raw := range man.Ether.Strings {
+			if name := stringsFilePath(raw); name != "" {
+				required[name] = true
+			}
+		}
+	}
+
 	outFiles := map[string][]byte{}
-	for k, v := range pkg.Files {
-		if k == "digest" || strings.HasPrefix(k, "tests/") || strings.HasSuffix(k, ".test.js") || strings.HasSuffix(k, ".test.ts") {
+	for name, data := range pkg.Files {
+		if name == "digest" {
 			continue
 		}
-		outFiles[k] = v
+		if !required[name] && (strings.HasPrefix(name, "tests/") || strings.HasSuffix(name, ".test.js") || strings.HasSuffix(name, ".test.ts")) {
+			continue
+		}
+		outFiles[name] = data
 	}
 	outFiles["manifest.json"] = pkg.ManifestRaw
 
-	if man.Ether != nil && man.Ether.Runtime.Kind == "hosted" && man.Ether.Runtime.Entry != "" {
-		entry := man.Ether.Runtime.Entry
-		if _, hasEntry := outFiles[entry]; !hasEntry {
-			// Look for a TypeScript source that compiles to entry (e.g. src/index.ts -> dist/plugin.js).
-			tsEntry := findTSEntry(pkg.Files, entry)
-			if tsEntry == "" {
-				return nil, fmt.Errorf("kit: pack: entry %q not found and no TypeScript source found", entry)
+	if man.Ether != nil {
+		decl := man.Ether.Runtime
+		if decl.Kind == "hosted" {
+			switch {
+			case decl.Module != "":
+				if _, ok := outFiles[decl.Module]; !ok {
+					return nil, fmt.Errorf("kit: pack: ether.runtime.module: missing WASM module %q", decl.Module)
+				}
+			case decl.Entry != "":
+				plan, err := planHostedBuild(decl.Entry, pkg.Files, "")
+				if err != nil {
+					return nil, fmt.Errorf("kit: pack: ether.runtime.entry: %w", err)
+				}
+				if plan.source != "" {
+					if err := plan.writeBundle(pkg.ManifestRaw, pkg.Files, outFiles, ""); err != nil {
+						return nil, err
+					}
+				}
+				if _, ok := outFiles[plan.output]; !ok {
+					return nil, fmt.Errorf("kit: pack: ether.runtime.entry: missing entry file %q", plan.output)
+				}
 			}
-			srcMap := collectSources(pkg.Files)
-			js, smap, diags := wasm.Compile(srcMap, tsEntry)
-			if err := compileDiagsError(diags); err != nil {
-				return nil, err
-			}
-			outFiles[entry] = js
-			if len(smap) > 0 {
-				outFiles[entry+".map"] = smap
-			}
-		} else if isTSPath(entry) {
-			// The bundle goes to a .js entry and the manifest follows it,
-			// keeping the source beside it. Left at the .ts path, the host
-			// would compile the bundle again and its exports would vanish
-			// inside the second wrapper.
-			srcMap := collectSources(pkg.Files)
-			js, smap, diags := wasm.Compile(srcMap, entry)
-			if err := compileDiagsError(diags); err != nil {
-				return nil, err
-			}
-			manRaw, err := withEntry(pkg.ManifestRaw, bundleEntry)
-			if err != nil {
-				return nil, err
-			}
-			outFiles["manifest.json"] = manRaw
-			outFiles[bundleEntry] = js
-			delete(outFiles, bundleEntry+".map")
-			if len(smap) > 0 {
-				outFiles[bundleEntry+".map"] = smap
-			}
+		}
+		var report Report
+		checkPackageFiles(context.Background(), &report, man, outFiles)
+		if len(report.Errors) > 0 {
+			return nil, fmt.Errorf("kit: pack: %s", report.Errors[0].String())
 		}
 	}
 
@@ -383,9 +380,71 @@ func withEntry(manRaw []byte, entry string) ([]byte, error) {
 	return json.Marshal(doc)
 }
 
-func isTSPath(p string) bool {
-	ext := strings.ToLower(path.Ext(p))
-	return ext == ".ts" || ext == ".tsx" || ext == ".mts"
+type hostedBuildPlan struct {
+	entry  string // The manifest entry before bundling.
+	source string // Empty when the entry is already runnable.
+	output string // The entry the host will load after bundling.
+}
+
+func planHostedBuild(entry string, files map[string][]byte, dir string) (hostedBuildPlan, error) {
+	plan := hostedBuildPlan{entry: entry, output: entry}
+	if isUnsafePath(entry) {
+		return plan, fmt.Errorf("unsafe entry %q", entry)
+	}
+	// Let esbuild resolve explicitly named directory entries just as it does
+	// their imports. Only in-memory packages need to find the source in Files.
+	if _, exists := files[entry]; exists || dir != "" {
+		if wasm.IsTypeScript(entry) {
+			plan.source = entry
+		}
+	} else {
+		plan.source = findTSEntry(files, entry)
+		if plan.source == "" {
+			return plan, fmt.Errorf("missing entry file %q and no TypeScript source found", entry)
+		}
+	}
+	// The host compiles TypeScript entries. Give it a JavaScript path for
+	// an already compiled bundle, including when the source was a fallback.
+	if wasm.IsTypeScript(entry) {
+		plan.output = bundleEntry
+	}
+	return plan, nil
+}
+
+func (plan hostedBuildPlan) compile(files map[string][]byte, dir string) ([]byte, []byte, error) {
+	if plan.source == "" {
+		return files[plan.entry], nil, nil
+	}
+	if dir != "" {
+		// Directory projects can use local esbuild resolution and tsconfig.
+		result := api.Build(api.BuildOptions{AbsWorkingDir: mustAbs(dir), EntryPoints: []string{plan.source}, Bundle: true, Write: false, Format: api.FormatIIFE, GlobalName: "__plugin", Platform: api.PlatformNeutral, Target: api.ES2020, LogLevel: api.LogLevelSilent})
+		if len(result.Errors) != 0 {
+			return nil, nil, fmt.Errorf("kit: bundle: %s", result.Errors[0].Text)
+		}
+		return result.OutputFiles[0].Contents, nil, nil
+	}
+	js, sourceMap, diagnostics := wasm.Compile(collectSources(files), plan.source)
+	return js, sourceMap, compileDiagsError(diagnostics)
+}
+
+func (plan hostedBuildPlan) writeBundle(manRaw []byte, files, outFiles map[string][]byte, dir string) error {
+	js, sourceMap, err := plan.compile(files, dir)
+	if err != nil {
+		return err
+	}
+	if plan.output != plan.entry {
+		manRaw, err = withEntry(manRaw, plan.output)
+		if err != nil {
+			return err
+		}
+	}
+	outFiles["manifest.json"] = manRaw
+	outFiles[plan.output] = js
+	delete(outFiles, plan.output+".map")
+	if len(sourceMap) > 0 {
+		outFiles[plan.output+".map"] = sourceMap
+	}
+	return nil
 }
 
 func findTSEntry(files map[string][]byte, entry string) string {
@@ -408,7 +467,7 @@ func collectSources(files map[string][]byte) map[string]string {
 	out := map[string]string{}
 	for k, v := range files {
 		ext := strings.ToLower(path.Ext(k))
-		if ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".js" || ext == ".json" {
+		if wasm.IsTypeScript(k) || ext == ".js" || ext == ".json" {
 			out[k] = string(v)
 		}
 	}

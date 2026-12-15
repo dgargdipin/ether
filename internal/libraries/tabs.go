@@ -216,22 +216,28 @@ func (s *Service) ValidateTabs(ctx context.Context, lib core.Library, tabs []cor
 			}
 		}
 
-		// Level validation (plugin library, view, collections, and people tabs).
+		// Level validation (plugin library, local folders library, view, collections, and people tabs).
 		t.Level = strings.TrimSpace(t.Level)
 		if t.Level != "" {
-			if lib.Source != core.LibraryPlugin {
-				return nil, fmt.Errorf("%w: tab %q cannot set level on a non-plugin library", ErrInvalid, t.Key)
-			}
-			switch t.Kind {
-			case core.TabLibrary, core.TabView, core.TabCollections, core.TabPeople:
-				if !validIdent(t.Level) {
-					return nil, fmt.Errorf("%w: tab %q has invalid level %q", ErrInvalid, t.Key, t.Level)
+			switch lib.Source {
+			case core.LibraryPlugin:
+				switch t.Kind {
+				case core.TabLibrary, core.TabView, core.TabCollections, core.TabPeople:
+					if !validIdent(t.Level) {
+						return nil, fmt.Errorf("%w: tab %q has invalid level %q", ErrInvalid, t.Key, t.Level)
+					}
+					if pluginSchema != nil && len(pluginSchema.Levels) > 0 && !pluginSchema.Levels[t.Level] {
+						return nil, fmt.Errorf("%w: tab %q uses undeclared level %q", ErrInvalid, t.Key, t.Level)
+					}
+				default:
+					return nil, fmt.Errorf("%w: tab %q of kind %s cannot set level", ErrInvalid, t.Key, t.Kind)
 				}
-				if pluginSchema != nil && len(pluginSchema.Levels) > 0 && !pluginSchema.Levels[t.Level] {
-					return nil, fmt.Errorf("%w: tab %q uses undeclared level %q", ErrInvalid, t.Key, t.Level)
+			case core.LibraryLocalFolders:
+				if (t.Level != "folder" && t.Level != "video") || (t.Kind != core.TabView && t.Kind != core.TabLibrary) {
+					return nil, fmt.Errorf("%w: tab %q on a local folders library may only set level folder or video", ErrInvalid, t.Key)
 				}
 			default:
-				return nil, fmt.Errorf("%w: tab %q of kind %s cannot set level", ErrInvalid, t.Key, t.Kind)
+				return nil, fmt.Errorf("%w: tab %q cannot set level on a non-plugin library", ErrInvalid, t.Key)
 			}
 		}
 

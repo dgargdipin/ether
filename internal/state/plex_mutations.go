@@ -76,15 +76,13 @@ func (s *State) ScrobbleTree(ctx context.Context, user int64, key core.RatingKey
 			cur.watchAt = now
 			return false, false, nil
 		}
-		cur.ws.ViewOffset = 0
 		cur.ws.UpdatedAt = now
 		cur.watchAt = now
-		cur.counted = watched
 		if watched {
-			cur.ws.ViewCount++
+			applyWatchTransition(cur, completeWatch, 0, cur.ws.ViewCount+1)
 			cur.ws.LastViewedAt = now
 		} else {
-			cur.ws.ViewCount = 0
+			applyWatchTransition(cur, unwatch, 0, 0)
 			cur.ws.LastViewedAt = time.Time{}
 		}
 		kind := EventScrobble

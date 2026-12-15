@@ -194,15 +194,36 @@ func HolidayWindows(id string, y int) []DateWindow {
 
 // HolidayActive reports whether the local day of now falls in the holiday.
 func HolidayActive(id string, now time.Time) bool {
-	day := civil(now)
-	for _, y := range []int{day.y - 1, day.y} {
-		for _, w := range HolidayWindows(id, y) {
-			if w.contains(day) {
-				return true
+	return holidayStart(id, civil(now), 0, 0) != (civilDate{})
+}
+
+// holidayStart returns the latest start of a window covering day. Offsets
+// extend the existing inclusive calendar dates, including across New Year.
+func holidayStart(id string, day civilDate, before, after int) civilDate {
+	var latest civilDate
+	// Inspect the prior year for windows spanning January, and start
+	// earlier/later when offsets can move a window across a year boundary.
+	first, last := day.y-1, day.y
+	if after != 0 {
+		first = day.add(-after).y - 1
+	}
+	if before != 0 {
+		last = day.add(before).y
+	}
+	for year := first; year <= last; year++ {
+		for _, w := range HolidayWindows(id, year) {
+			if before != 0 {
+				w.From = w.From.add(-before)
+			}
+			if after != 0 {
+				w.To = w.To.add(after)
+			}
+			if latest.before(w.From) && w.contains(day) {
+				latest = w.From
 			}
 		}
 	}
-	return false
+	return latest
 }
 
 func nthWeekday(y, m int, wd time.Weekday, n int) civilDate {

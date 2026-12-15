@@ -481,13 +481,11 @@ func firstPacket(p []srcPacket) srcPacket {
 	return p[0]
 }
 
-// A failover inside one init scope to a release whose output video
-// counts in another timescale: every fragment time it writes means
-// something else under init0, so its output must never be served.
-func TestIntegrationFMP4FailoverChangedTimescaleRefused(t *testing.T) {
+func TestIntegrationFMP4FailoverChangedTimescale(t *testing.T) {
 	e := newRealEnv(t, WithoutHWDetection(), WithBuffering(4*time.Second, 0, 0))
 	e.gen(t, "ts16k.mkv", 24, "-c:v", "libx265", "-preset", "ultrafast",
 		"-x265-params", "log-level=error:keyint=24:min-keyint=24:scenecut=0:open-gop=1:repeat-headers=1", "-c:a", "aac", "-ac", "2")
+	e.gen(t, "reencode.mkv", 24, "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "flac", "-ar", "44100")
 	for _, fx := range []struct{ name, scale string }{{"ts16k.mp4", "16000"}, {"ts90k.mp4", "90000"}} {
 		if out, err := mediaproc.CommandContext(t.Context(), 2*time.Minute, e.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", filepath.Join(e.dir, "ts16k.mkv"),
 			"-map", "0", "-c", "copy", "-tag:v", "hvc1", "-video_track_timescale", fx.scale, filepath.Join(e.dir, fx.name)).CombinedOutput(); err != nil {
@@ -499,84 +497,71 @@ func TestIntegrationFMP4FailoverChangedTimescaleRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	info.Keyframes = e.keyframeIndex(t, "ts16k.mp4")
-	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerFMP4, VideoCopy: true, AudioCopy: true, AudioStream: 1}
-	hs, err := e.m.StartHLS(context.Background(), core.HLSRequest{SessionID: "timescale", InputURL: e.url("ts16k.mp4"), Info: *info, Decision: d})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hs.Close()
-	s := hs.(*Session)
-	starts := planStarts(t, hs, 0)
-	init0 := fetch(t, hs, InitSegment)
-	srcV, srcA := e.packets(t, filepath.Join(e.dir, "ts16k.mp4"), "v"), e.packets(t, filepath.Join(e.dir, "ts16k.mp4"), "a")
-	e.checkOnClock(t, hs, init0, starts, 0, srcV, srcA, 0.00005, false, "before")
-	tracks, err := parseInitTracks(init0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	toInfo, err := e.m.Probe(t.Context(), e.url("ts90k.mp4"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	toInfo.Keyframes = e.keyframeIndex(t, "ts90k.mp4")
-	mid := (len(starts) - 1) / 2
-	if err := hs.SwapInput(context.Background(), e.url("ts90k.mp4"), *toInfo, time.Duration(starts[mid]*float64(time.Second))); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	rec := httptest.NewRecorder()
-	// A slow segment commits padding early and then aborts the response
-	// (http.ErrAbortHandler) when it can't be produced; that is a refusal too.
-	aborted := func() (aborted bool) {
-		defer func() {
-			if r := recover(); r != nil {
-				if r != http.ErrAbortHandler {
-					panic(r)
-				}
-				aborted = true
+	for _, tc := range []struct {
+		input      string
+		videoScale uint32
+	}{
+		{"reencode.mkv", 16000},
+		{"ts90k.mp4", 90000},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			d := core.Decision{Kind: core.DecisionRemux, Container: ContainerFMP4, VideoCopy: true, AudioCopy: true, AudioStream: 1}
+			hs, err := e.m.StartHLS(t.Context(), core.HLSRequest{SessionID: tc.input, InputURL: e.url("ts16k.mp4"), Info: *info, Decision: d})
+			if err != nil {
+				t.Fatal(err)
 			}
-		}()
-		hs.ServeSegment(rec, mediaRequest(hs, httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx), mid), mid)
-		return false
-	}()
-	if rec.Code == http.StatusOK && !aborted {
-		t.Errorf("segment %d of the 90000 timescale run served: %d bytes", mid, rec.Body.Len())
-	}
-	s.mu.Lock()
-	for n := mid; n < len(starts)-1; n++ {
-		if s.done[0][n] {
-			t.Errorf("segment %d of the refused run published", n)
-		}
-	}
-	initRel := s.initFileLocked(0)
-	s.mu.Unlock()
-	served, err := os.ReadFile(filepath.Join(s.dir, initRel))
-	if err != nil || !bytes.Equal(served, init0) {
-		t.Errorf("served init changed from init0 (%v)", err)
-	}
-	// Not vacuous: the refused run's own init counts video in 90000.
-	refused := false
-	_ = filepath.WalkDir(s.dir, func(p string, de os.DirEntry, err error) error {
-		if err != nil || de.IsDir() || filepath.Ext(p) != ".mp4" {
-			return nil
-		}
-		if b, err := os.ReadFile(p); err == nil {
-			if ts, err := parseInitTracks(b); err == nil {
-				for _, tr := range ts {
-					if tr.Handler == "vide" && tr.Timescale == 90000 {
-						refused = true
-					}
-				}
+			defer hs.Close()
+			starts := planStarts(t, hs, 0)
+			init0 := fetch(t, hs, InitSegment)
+			toInfo, err := e.m.Probe(t.Context(), e.url(tc.input))
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		return nil
-	})
-	if !refused || tracks[0].Timescale == 90000 {
-		t.Errorf("replacement init at 90000 not found (init0 tracks %+v)", tracks)
-	}
-	if rec.Code != http.StatusOK {
-		t.Logf("segment %d after the refused failover: HTTP %d %s", mid, rec.Code, strings.TrimSpace(rec.Body.String()))
+			toInfo.Keyframes = e.keyframeIndex(t, tc.input)
+			mid := (len(starts) - 1) / 2
+			if err := hs.SwapInput(t.Context(), e.url(tc.input), *toInfo, time.Duration(starts[mid]*float64(time.Second))); err != nil {
+				t.Fatal(err)
+			}
+			s := hs.(*Session)
+			s.mu.Lock()
+			replacement := s.cur
+			s.mu.Unlock()
+			fetch(t, hs, mid)
+			s.mu.Lock()
+			active := s.cur
+			scope, edits := s.clockLocked(mid, 0)
+			saved := s.fmp4Inits[scope]
+			retained := s.fmp4Edits[clockScope{}]
+			s.mu.Unlock()
+			if active != replacement || edits["vide"].scale != tc.videoScale || edits["soun"].scale != retained["soun"].scale {
+				t.Fatalf("replacement did not publish on the expected clock: video/audio edits %v", edits)
+			}
+			rec := httptest.NewRecorder()
+			hs.ServePlaylist(rec, httptest.NewRequest(http.MethodGet, "/index.m3u8", nil))
+			body := rec.Body.String()
+			if tc.videoScale == 16000 {
+				if strings.Contains(body, "#EXT-X-DISCONTINUITY") || saved.reset {
+					t.Fatalf("matched encode started a new clock:\n%s", body)
+				}
+				return
+			}
+			name := s.scopeMediaName(fmt.Sprintf("init-%d.mp4", saved.seq))
+			if !strings.Contains(body, "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="+strconv.Quote(name)) {
+				t.Fatalf("replacement map missing:\n%s", body)
+			}
+			if !bytes.Equal(fetch(t, hs, InitSegment), init0) {
+				t.Fatal("original map no longer serves the original init")
+			}
+			n, ok := ParseSegmentName(name)
+			if !ok || n != InitSegment {
+				t.Fatalf("invalid replacement init URI %q", name)
+			}
+			rec = httptest.NewRecorder()
+			hs.ServeSegment(rec, httptest.NewRequest(http.MethodGet, "/"+name, nil), n)
+			tracks, _, err := initEdits(rec.Body.Bytes())
+			if rec.Code != http.StatusOK || err != nil || tracks["vide"].scale != tc.videoScale {
+				t.Fatalf("replacement map HTTP %d, edits %v, error %v", rec.Code, tracks, err)
+			}
+		})
 	}
 }

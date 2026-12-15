@@ -190,6 +190,7 @@ func (l *encoderLifetime) advance() {
 				s.resumeWarm.encoder.seal()
 			}
 			s.stopRunForLocked("session close")
+			s.releaseContinuationLocked()
 			s.broadcastLocked()
 			s.mu.Unlock()
 		}
@@ -236,6 +237,7 @@ func (l *encoderLifetime) advance() {
 		l.proof = core.ErrEncoderInputUnverified
 	}
 	l.terminal = true
+	removed := false
 	if err == nil {
 		l.m.mu.Lock()
 		delete(l.m.encoders, l)
@@ -245,9 +247,13 @@ func (l *encoderLifetime) advance() {
 		l.m.notifySlotsLocked()
 		l.m.mu.Unlock()
 		<-encoderCleanup.slots
+		removed = true
 	}
 	close(l.done)
 	l.mu.Unlock()
+	if removed {
+		l.m.closeRetiredHardwareIfIdle()
+	}
 }
 func (l *encoderLifetime) EncoderDone() <-chan struct{} { return l.done }
 func (l *encoderLifetime) EncoderErr() error {

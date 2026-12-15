@@ -318,6 +318,10 @@ func (f *fakeTMDB) serve(w http.ResponseWriter, r *http.Request) {
 			m["media_type"], m["job"], m["department"] = "movie", "Director", "Directing"
 			crew = append(crew, m)
 		}
+		produced, _ := fixtureByID(105, false)
+		producerCredit := f.item(produced)
+		producerCredit["media_type"], producerCredit["job"], producerCredit["department"] = "movie", "Executive Producer", "Production"
+		crew = append(crew, producerCredit)
 		writeJSONResp(w, map[string]any{"cast": cast, "crew": crew})
 	case len(parts) == 2 && parts[0] == "collection":
 		id := idAt(1)

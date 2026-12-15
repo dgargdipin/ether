@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"sync/atomic"
@@ -311,7 +312,7 @@ func (s *ctxReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	return next, nil
 }
 
-func probeViaLoopback(ctx context.Context, bs ByteSource, size int64, name string, probeStream func(ctx context.Context, inputURL string) (*core.MediaInfo, error)) (*core.MediaInfo, error) {
+func probeViaLoopback[T any](ctx context.Context, bs ByteSource, size int64, name string, run func(context.Context, string) (*T, error)) (*T, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", transcode.ErrProbeIncomplete, err)
@@ -340,7 +341,7 @@ func probeViaLoopback(ctx context.Context, bs ByteSource, size int64, name strin
 		_ = ln.Close()
 	}()
 
-	info, err := probeStream(ctx, "http://"+ln.Addr().String()+"/"+serveName)
+	info, err := run(ctx, "http://"+ln.Addr().String()+"/"+url.PathEscape(serveName))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

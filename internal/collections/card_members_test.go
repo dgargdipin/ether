@@ -71,7 +71,7 @@ func TestEtherRowCardsRespectBrowseVisibility(t *testing.T) {
 	kind := core.RowSourceInfo{Kind: "trending", Title: "Trending"}
 	viewer := &core.User{ID: 7}
 	keys := []core.RatingKey{core.MovieKey(10), core.ShowKey(20)}
-	if err := e.svc.RegisterEtherRow(kind, func(_ context.Context, got *core.User, _ core.RowSource, _ string) ([][]core.Title, error) {
+	if err := e.svc.RegisterEtherRow(kind, func(_ context.Context, got *core.User, _ core.RowSource, _ string, _ core.CollectionSpec) ([][]core.Title, error) {
 		if got.ID != viewer.ID {
 			t.Fatalf("row evaluated for viewer %d, want %d", got.ID, viewer.ID)
 		}

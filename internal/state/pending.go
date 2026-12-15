@@ -2,10 +2,8 @@ package state
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,10 +18,19 @@ const pendingCapacity = 4096
 
 type pendingWrite struct {
 	progress progressWrite
-	kind     string // progress, scrobble or unscrobble
+	received time.Time
+	kind     watchActionKind
 	seq      uint64
 }
+type pendingFence struct {
+	done      chan struct{}
+	remaining int
+	err       error
+}
+
 type pendingWrites struct {
+	fences  map[int64]*pendingFence
+	retired map[int64]struct{}
 	mu      sync.Mutex
 	entries map[progressKey]pendingWrite
 	seq     uint64
@@ -41,37 +48,37 @@ func newPendingWrites(s *State) *pendingWrites {
 	go p.run()
 	return p
 }
-func (p *pendingWrites) put(k progressKey, w pendingWrite) error {
+func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if _, retired := p.retired[k.user]; retired {
+		return false, core.ErrUnauthorized
+	}
+	if p.fences[k.user] != nil {
+		return false, core.ErrNotAvailable
+	}
 	if p.closed {
-		return errors.New("state: pending writes closed")
+		return false, errors.New("state: pending writes closed")
 	}
 	old, ok := p.entries[k]
 	if !ok && len(p.entries) >= pendingCapacity {
 		p.s.log.Warn("state: pending watch writes full", "capacity", pendingCapacity)
-		return errors.New("state: pending watch writes full")
+		return false, errors.New("state: pending watch writes full")
 	}
-	// A stale progress report cannot undo an outstanding terminal report.
-	if ok && w.kind == "progress" {
-		if old.kind != "progress" {
-			return nil
-		}
-		if strings.HasPrefix(w.progress.state, "explicit-") && strings.HasPrefix(old.progress.state, "explicit-") {
-			// Preserve committed intentions when a new play starts before the
-			// held completion reaches SQLite. Ordinary progress still coalesces.
-			w.progress = mergeProgress(old.progress, w.progress)
-		} else if old.progress.completes() && !w.progress.completes() {
-			return nil
-		}
-		if old.progress.state == "stopped" && w.progress.state != "stopped" && !w.progress.completes() {
-			return nil
-		}
+	if w.progress.at.IsZero() {
+		w.progress.at = p.s.now().UTC()
 	}
-	if ok && w.kind != "progress" && old.kind == "progress" {
-		before := old.progress
-		before.before = nil
-		w.progress.before = &before
+	w.progress.kind = w.kind
+	w.received = w.progress.at
+	if ok {
+		if w.received.Before(old.received) {
+			return false, nil
+		}
+		var keep bool
+		w.progress, keep = mergePendingWatch(old.progress, w.progress, p.s.ResumeAfter())
+		if !keep {
+			return false, nil
+		}
 	}
 	p.seq++
 	w.seq = p.seq
@@ -81,12 +88,73 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) error {
 	case p.wake <- struct{}{}:
 	default:
 	}
-	return nil
+	return true, nil
 }
-func (p *pendingWrites) latestAt(k progressKey) time.Time {
+
+// FenceViewerWrites closes admission for both viewers and waits for the queue
+// worker to persist their accepted writes. An aborted change reopens admission.
+func (s *State) FenceViewerWrites(ctx context.Context, from, into int64) (func(bool), error) {
+	if s.pending == nil {
+		return func(bool) {}, nil
+	}
+	p := s.pending
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.entries[k].progress.at
+	if p.fences[from] != nil || into != 0 && p.fences[into] != nil {
+		p.mu.Unlock()
+		return nil, core.ErrNotAvailable
+	}
+	if p.fences == nil {
+		p.fences = make(map[int64]*pendingFence)
+	}
+	fence := &pendingFence{done: make(chan struct{})}
+	p.fences[from] = fence
+	if into != 0 {
+		p.fences[into] = fence
+	}
+	for k := range p.entries {
+		if p.fences[k.user] == fence {
+			fence.remaining++
+		}
+	}
+	if fence.remaining == 0 {
+		close(fence.done)
+	}
+	p.mu.Unlock()
+	release := func(committed bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		delete(p.fences, from)
+		delete(p.fences, into)
+		if committed {
+			if p.retired == nil {
+				p.retired = make(map[int64]struct{})
+			}
+			p.retired[from] = struct{}{}
+		}
+	}
+	select {
+	case <-fence.done:
+		if fence.err == nil {
+			return release, nil
+		}
+		release(false)
+		return nil, fence.err
+	case <-ctx.Done():
+		release(false)
+		return nil, ctx.Err()
+	case <-p.stop:
+		release(false)
+		return nil, core.ErrNotAvailable
+	}
+}
+
+func (p *pendingWrites) acknowledgeFenceLocked(user int64) {
+	if fence := p.fences[user]; fence != nil {
+		fence.remaining--
+		if fence.remaining == 0 && fence.err == nil {
+			close(fence.done)
+		}
+	}
 }
 
 func (p *pendingWrites) snapshot(user int64, keys []core.RatingKey) map[core.RatingKey]pendingWrite {
@@ -125,35 +193,42 @@ func (p *pendingWrites) next() (progressKey, pendingWrite, bool) {
 	return key, w, found
 }
 func (p *pendingWrites) apply(ctx context.Context, k progressKey, w pendingWrite) error {
-	ctx = WithOrigin(ctx, w.progress.origin)
-	if w.progress.before != nil {
-		var watchAt int64
-		err := p.s.db.QueryRowContext(ctx, `SELECT watch_at FROM state_watch WHERE user_id=? AND rating_key=?`, k.user, int64(k.key)).Scan(&watchAt)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if errors.Is(err, sql.ErrNoRows) || unixTime(watchAt).Before(w.progress.before.at) {
-			if err := p.s.applyProgressChain(ctx, k, *w.progress.before); err != nil {
-				return err
-			}
-		}
-	}
-	switch w.kind {
-	case "scrobble":
-		return p.s.scrobbleAt(ctx, k.user, k.key, w.progress.at)
-	case "unscrobble":
-		return p.s.unscrobbleAt(ctx, k.user, k.key, w.progress.at)
-	default:
-		return p.s.progressAt(ctx, k.user, k.key, w.progress)
-	}
+	return p.s.applyWatchChain(ctx, k, w.progress, true)
 }
 func (p *pendingWrites) remove(k progressKey, seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if w, ok := p.entries[k]; ok && w.seq == seq {
 		delete(p.entries, k)
+		p.acknowledgeFenceLocked(k.user)
 	}
 }
+
+// A producer can extend the chain while its former head is flushing.
+// Keep only the newer actions in the queue, leaving read snapshots intact.
+func (p *pendingWrites) acknowledge(k progressKey, applied pendingWrite) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	w, ok := p.entries[k]
+	if !ok {
+		return
+	}
+	if w.seq == applied.seq {
+		delete(p.entries, k)
+		p.acknowledgeFenceLocked(k.user)
+		return
+	}
+	actions := watchActions(w.progress.before, applied.progress.at)
+	var before *progressWrite
+	for i := len(actions) - 1; i >= 0; i-- {
+		action := *actions[i]
+		action.before = before
+		before = &action
+	}
+	w.progress.before = before
+	p.entries[k] = w
+}
+
 func (p *pendingWrites) run() {
 	defer close(p.done)
 	for {
@@ -170,15 +245,31 @@ func (p *pendingWrites) run() {
 		err := p.apply(ctx, k, w)
 		cancel()
 		if err == nil {
-			p.remove(k, w.seq)
+			p.acknowledge(k, w)
 			continue
 		}
 		if !store.IsWriteContention(err) {
-			// Only a busy writer is worth waiting for; any other failure would
-			// hold every later watch write behind this one forever.
-			p.s.log.Warn("state: dropping watch write that cannot be applied", "user", k.user, "key", k.key, "kind", w.kind, "err", err)
-			p.remove(k, w.seq)
-			continue
+			p.mu.Lock()
+			current, queued := p.entries[k]
+			if !queued {
+				// A synchronous write already folded this queued action.
+				p.mu.Unlock()
+				continue
+			}
+			fence := p.fences[k.user]
+			if fence != nil {
+				if fence.err == nil {
+					fence.err = err
+					close(fence.done)
+				}
+			} else if current.seq == w.seq {
+				delete(p.entries, k)
+			}
+			p.mu.Unlock()
+			if fence == nil {
+				p.s.log.Warn("state: dropping watch write that cannot be applied", "user", k.user, "key", k.key, "kind", w.kind, "err", err)
+				continue
+			}
 		}
 		timer := time.NewTimer(100 * time.Millisecond)
 		select {
@@ -216,82 +307,6 @@ func (p *pendingWrites) close(ctx context.Context) error {
 		}
 		p.remove(k, w.seq)
 	}
-}
-func overlayPending(ws core.WatchStatus, w pendingWrite, counted bool, watchAt time.Time, resumeAfter time.Duration) core.WatchStatus {
-	// A read racing a just-committed entry must not apply it twice.
-	if !watchAt.Before(w.progress.at) {
-		return ws
-	}
-	if w.progress.before != nil {
-		ws = overlayPending(ws, pendingWrite{kind: "progress", progress: *w.progress.before}, counted, watchAt, resumeAfter)
-	}
-	switch w.kind {
-	case "scrobble":
-		ws.ViewCount++
-		ws.ViewOffset = 0
-	case "unscrobble":
-		ws.ViewCount = 0
-		ws.ViewOffset = 0
-		ws.Reading = nil
-	default:
-		if strings.HasPrefix(w.progress.state, "explicit-") {
-			if w.progress.duration > 0 {
-				ws.Duration = w.progress.duration
-			}
-			switch w.progress.state {
-			case "explicit-resume":
-				if w.progress.skipResume {
-					ws.ViewOffset = 0
-				} else {
-					ws.ViewOffset = w.progress.offset
-				}
-				ws.LastViewedAt = w.progress.at
-			case "explicit-complete":
-				ws.ViewOffset = 0
-				ws.ViewCount++
-				ws.LastViewedAt = w.progress.at
-			case "explicit-clear":
-				ws.ViewOffset = 0
-			case "explicit-offline-clear":
-				ws.ViewOffset = 0
-				ws.ViewCount = 0
-			}
-			ws.UpdatedAt = w.progress.at
-			return ws
-		}
-		if w.progress.state == "progress" {
-			if (resumeAfter > 0 && w.progress.offset < resumeAfter) || (resumeAfter == 0 && w.progress.offset <= time.Minute) {
-				return ws
-			}
-			if w.progress.skipResume {
-				ws.ViewOffset = 0
-			} else {
-				ws.ViewOffset = w.progress.offset
-			}
-			break
-		}
-		if w.progress.duration > 0 {
-			ws.Duration = w.progress.duration
-		}
-		offset := max(w.progress.offset, 0)
-		switch {
-		case ws.Duration > 0 && offset >= time.Duration(WatchedThreshold*float64(ws.Duration)):
-			if !counted {
-				ws.ViewCount++
-			}
-			ws.ViewOffset = 0
-		case !w.progress.skipResume && w.progress.keepsEarlyResume(offset, ws.Duration, resumeAfter):
-		case w.progress.skipResume || notStartedWith(offset, ws.Duration, resumeAfter):
-			ws.ViewOffset = 0
-		default:
-			ws.ViewOffset = offset
-		}
-	}
-	ws.UpdatedAt = w.progress.at
-	if w.kind != "unscrobble" {
-		ws.LastViewedAt = w.progress.at
-	}
-	return ws
 }
 func sortPendingStatuses(statuses []core.WatchStatus) {
 	sort.SliceStable(statuses, func(i, j int) bool {

@@ -17,10 +17,7 @@ func seekableBrowse(q core.BrowseQuery) bool { return core.BrowseSeekable(q) }
 
 // seekColumn is the column Browse orders q by.
 func seekColumn(q core.BrowseQuery) string {
-	if q.Sort == core.SortAdded && q.Filter.Type == core.TypeShow {
-		return "t.show_added_ts"
-	}
-	return sortColumn("t", q.Sort)
+	return browseSortColumn("t", q.Filter.Type, q.Sort)
 }
 
 // seekPage reads the page that starts offset rows after AfterKey in the
@@ -48,8 +45,11 @@ func (c *Catalog) seekPage(ctx context.Context, q core.BrowseQuery, where string
 	}
 	want := offset + limit
 	ranges := []seekRange{
-		{" AND " + col + "=? AND t.key>?", []any{value, int64(q.AfterKey)}},
-		{" AND " + col + past + "?", []any{value}},
+		{pred: " AND " + col + "=? AND t.key>?", args: []any{value, int64(q.AfterKey)}},
+		{pred: " AND " + col + past + "?", args: []any{value}},
+	}
+	if q.Sort == core.SortReleased {
+		return c.releasePage(ctx, q, "t", where, args, []any{value}, offset, limit)
 	}
 	if years, ok := pageYears(q.Filter); ok && q.Sort == core.SortTitle && walkableFilter(q.Filter) && want <= mergedPageMax {
 		// A year range has no index in title order; each year's does.
@@ -68,7 +68,7 @@ func (c *Catalog) seekPage(ctx context.Context, q core.BrowseQuery, where string
 		if len(items) >= want {
 			break
 		}
-		page, err := c.queryPagedTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE `+where+r.pred+` ORDER BY `+order+` LIMIT ?`, append(append(append([]any{}, args...), r.args...), want-len(items))...)
+		page, err := c.queryPagedTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t`+c.browseIndexHint(q.Filter)+` WHERE `+where+r.pred+` ORDER BY `+order+` LIMIT ?`, append(append(append([]any{}, args...), r.args...), want-len(items))...)
 		if err != nil {
 			return nil, err
 		}
@@ -79,7 +79,7 @@ func (c *Catalog) seekPage(ctx context.Context, q core.BrowseQuery, where string
 	}
 	items = items[offset:min(want, len(items))]
 	if q.Sort == core.SortAdded {
-		if err := applyAirAddedTimes(ctx, c.db, items, c.now()); err != nil {
+		if err := c.applyAirAddedTimes(ctx, items, c.now()); err != nil {
 			return nil, err
 		}
 	}

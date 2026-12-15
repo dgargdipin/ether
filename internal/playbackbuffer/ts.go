@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"sort"
+
+	"github.com/braedonsaunders/ether/internal/mpegts"
 )
 
 // Facts describe container observations, not a decoder verdict or sample-end
@@ -16,8 +18,11 @@ import (
 // rejected, never silently normalized against an unrelated generation.
 type Facts struct {
 	Verified bool
-	Reason   string
-	Tracks   []TrackFacts
+	// UnboundedPES means at least one video PES lacked a declared length.
+	// Packet framing alone cannot establish whether all its bytes arrived.
+	UnboundedPES bool
+	Reason       string
+	Tracks       []TrackFacts
 }
 
 // TrackFacts timestamps are the first and maximum observed PES PTS and first/last
@@ -35,14 +40,14 @@ func inspect(f Format, k Kind, b []byte) Facts {
 	if f != MPEGTS || k != Segment {
 		return Facts{Reason: "unsupported format or init"}
 	}
-	tracks, ok := parseTS(b)
+	tracks, unbounded, ok := parseTS(b)
 	if !ok {
 		return Facts{Reason: "unsupported, incomplete, discontinuous, or corrupt TS"}
 	}
-	return Facts{Verified: true, Tracks: tracks}
+	return Facts{Verified: true, UnboundedPES: unbounded, Tracks: tracks}
 }
 func follows(a, b Facts) bool {
-	if !a.Verified || !b.Verified || len(a.Tracks) == 0 || len(a.Tracks) != len(b.Tracks) {
+	if !a.Verified || !b.Verified || a.UnboundedPES || b.UnboundedPES || len(a.Tracks) == 0 || len(a.Tracks) != len(b.Tracks) {
 		return false
 	}
 	for i, x := range a.Tracks {
@@ -53,131 +58,61 @@ func follows(a, b Facts) bool {
 	}
 	return true
 }
-func crc(b []byte) uint32 {
-	c := uint32(0xffffffff)
-	for _, v := range b {
-		c ^= uint32(v) << 24
-		for i := 0; i < 8; i++ {
-			if c&0x80000000 != 0 {
-				c = c<<1 ^ 0x04c11db7
-			} else {
-				c <<= 1
-			}
-		}
-	}
-	return c
-}
-
-// Conservative one-packet PSI support matches the fixed CPU acceptance stream.
-// Multi-packet tables, multi-program streams and unknown elementary streams are
-// retained but produce no verified facts.
-func section(p []byte, id byte) ([]byte, bool) {
-	if len(p) < 1 {
-		return nil, false
-	}
-	n := int(p[0]) + 1
-	if n+3 > len(p) {
-		return nil, false
-	}
-	b := p[n:]
-	size := 3 + int(binary.BigEndian.Uint16(b[1:3])&0xfff)
-	if size < 12 || size > len(b) || b[0] != id || b[1]&0x80 == 0 {
-		return nil, false
-	}
-	b = b[:size]
-	if b[5]&1 == 0 || b[6] != 0 || b[7] != 0 || crc(b) != 0 {
-		return nil, false
-	}
-	return b, true
-}
 
 type tsTrack struct {
-	fact     TrackFacts
-	pes      []byte
-	count    int
-	config   []byte
-	sps, pps bool
-	firstVCL bool
+	fact         TrackFacts
+	pes          []byte
+	count        int
+	config       []byte
+	sps, pps     bool
+	firstVCL     bool
+	unboundedPES bool
 }
 
-func parseTS(b []byte) ([]TrackFacts, bool) {
-	if len(b) == 0 || len(b)%188 != 0 {
-		return nil, false
+func parseTS(b []byte) ([]TrackFacts, bool, bool) {
+	if len(b) == 0 || len(b)%mpegts.PacketSize != 0 {
+		return nil, false, false
 	}
+	var program uint16
 	pmt := -1
 	tracks := map[uint16]*tsTrack{}
-	cc := map[uint16]byte{}
-	seen := map[uint16]bool{}
+	continuity := map[uint16]mpegts.Continuity{}
 	var patBytes, pmtBytes []byte
-	for off := 0; off < len(b); off += 188 {
-		p := b[off : off+188]
-		if p[0] != 0x47 || p[1]&0x80 != 0 || p[3]&0xc0 != 0 {
-			return nil, false
+	for off := 0; off < len(b); off += mpegts.PacketSize {
+		p, ok := mpegts.DecodePacket(b[off:off+mpegts.PacketSize], 0xff)
+		if !ok {
+			return nil, false, false
 		}
-		pid := uint16(p[1]&31)<<8 | uint16(p[2])
-		first := !seen[pid]
-		seen[pid] = true
-		afc := (p[3] >> 4) & 3
-		if afc == 0 {
-			return nil, false
-		}
-		o := 4
-		if afc&2 != 0 {
-			n := int(p[4])
-			if n > 183 || 5+n > 188 {
-				return nil, false
-			}
-			// A restarted child muxer marks its first packet on each PID.
-			// Later resets still invalidate this complete segment.
-			if n > 0 && p[5]&0x80 != 0 && !first {
-				return nil, false
-			}
-			o += 1 + n
-		}
-		if afc&1 == 0 {
-			continue
-		}
-		if o >= 188 {
-			return nil, false
-		}
+		pid := p.PID
 		if pid == 8191 {
 			continue
 		}
-		if prev, ok := cc[pid]; ok && p[3]&15 != (prev+1)&15 {
-			return nil, false
+		state := continuity[pid]
+		if !state.Observe(p, true) {
+			return nil, false, false
 		}
-		cc[pid] = p[3] & 15
-		payload := p[o:]
-		start := p[1]&0x40 != 0
+		continuity[pid] = state
+		payload, start := p.Payload, p.Start
+		if len(payload) == 0 {
+			continue
+		}
 		if pid == 0 {
-			if !start {
-				return nil, false
+			v, ok := mpegts.Section(p, 0, true)
+			selected, pmtPID, patOK := mpegts.PAT(v)
+			if !ok || !patOK || (patBytes != nil && !bytes.Equal(patBytes, v)) {
+				return nil, false, false
 			}
-			v, ok := section(payload, 0)
-			if !ok || len(v) != 16 {
-				return nil, false
-			}
-			if binary.BigEndian.Uint16(v[8:10]) == 0 {
-				return nil, false
-			}
-			if patBytes != nil && !bytes.Equal(patBytes, v) {
-				return nil, false
-			}
-			patBytes = v
-			pmt = int(binary.BigEndian.Uint16(v[10:12]) & 8191)
+			patBytes, program, pmt = v, selected, int(pmtPID)
 			continue
 		}
 		if int(pid) == pmt {
-			if !start {
-				return nil, false
-			}
-			v, ok := section(payload, 2)
-			if !ok || len(v) < 16 {
-				return nil, false
+			v, ok := mpegts.Section(p, 2, true)
+			if !ok || !mpegts.PMTMatches(v, program) {
+				return nil, false, false
 			}
 			if pmtBytes != nil {
 				if !bytes.Equal(pmtBytes, v) {
-					return nil, false
+					return nil, false, false
 				}
 				continue
 			}
@@ -186,13 +121,13 @@ func parseTS(b []byte) ([]TrackFacts, bool) {
 			end := len(v) - 4
 			for i < end {
 				if i+5 > end {
-					return nil, false
+					return nil, false, false
 				}
 				typ := v[i]
 				id := binary.BigEndian.Uint16(v[i+1:i+3]) & 8191
 				n := int(binary.BigEndian.Uint16(v[i+3:i+5]) & 4095)
-				if (typ != 0x1b && typ != 0x0f) || tracks[id] != nil || i+5+n > end || id == 0 || int(id) == pmt {
-					return nil, false
+				if (typ != tsH264 && typ != tsAAC) || tracks[id] != nil || i+5+n > end || id == 0 || int(id) == pmt {
+					return nil, false, false
 				}
 				tracks[id] = &tsTrack{fact: TrackFacts{PID: id, StreamType: typ}}
 				i += 5 + n
@@ -204,68 +139,45 @@ func parseTS(b []byte) ([]TrackFacts, bool) {
 			if pid == 17 {
 				continue
 			}
-			return nil, false
+			return nil, false, false
 		}
 		if start {
 			if len(t.pes) > 0 && !finishPES(t) {
-				return nil, false
+				return nil, false, false
 			}
 			t.pes = t.pes[:0]
 		} else if len(t.pes) == 0 {
-			return nil, false
+			return nil, false, false
 		}
 		t.pes = append(t.pes, payload...)
 	}
 	if pmtBytes == nil || len(tracks) == 0 {
-		return nil, false
+		return nil, false, false
 	}
+	unbounded := false
 	out := make([]TrackFacts, 0, len(tracks))
 	for _, t := range tracks {
 		if !finishPES(t) || t.count == 0 {
-			return nil, false
+			return nil, false, false
 		}
+		unbounded = unbounded || t.unboundedPES
 		t.fact.Config = sha256.Sum256(t.config)
 		out = append(out, t.fact)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
-	return out, true
-}
-func timestamp(b []byte, prefix byte) (int64, bool) {
-	if len(b) < 5 || b[0]>>4 != prefix || b[0]&1 == 0 || b[2]&1 == 0 || b[4]&1 == 0 {
-		return 0, false
-	}
-	return int64(b[0]>>1&7)<<30 | int64(b[1])<<22 | int64(b[2]>>1)<<15 | int64(b[3])<<7 | int64(b[4]>>1), true
+	return out, unbounded, true
 }
 func finishPES(t *tsTrack) bool {
-	b := t.pes
-	if len(b) < 14 || b[0] != 0 || b[1] != 0 || b[2] != 1 || b[6]&0xc0 != 0x80 || b[6]&0x30 != 0 {
-		return false
-	}
-	n := int(binary.BigEndian.Uint16(b[4:6]))
-	// H.264 PES commonly omits packet length. The enclosing TS payload-unit
-	// starts (or segment end) already delimit the assembled video packet.
-	if (n == 0 && t.fact.StreamType != 0x1b) || (n != 0 && n+6 != len(b)) {
-		return false
-	}
-	flags := b[7] >> 6
-	h := int(b[8])
-	if (flags != 2 && flags != 3) || 9+h >= len(b) || h < 5 {
-		return false
-	}
-	pts, ok := timestamp(b[9:], flags)
+	video := t.fact.StreamType == 0x1b
+	p, ok := mpegts.DecodePES(t.pes, mpegts.PESProfile{
+		AllowUnbounded:      video,
+		AllowOptionalHeader: true,
+	})
 	if !ok {
 		return false
 	}
-	dts := pts
-	if flags == 3 {
-		if h < 10 {
-			return false
-		}
-		dts, ok = timestamp(b[14:], 1)
-		if !ok {
-			return false
-		}
-	}
+	t.unboundedPES = t.unboundedPES || p.Unbounded
+	pts, dts := p.PTS, p.DTS
 	if t.count == 0 {
 		t.fact.FirstPTS = pts
 		t.fact.FirstDTS = dts
@@ -276,13 +188,12 @@ func finishPES(t *tsTrack) bool {
 		t.fact.LastPTS = pts
 	}
 	t.fact.LastDTS = dts
-	payload := b[9+h:]
-	if t.fact.StreamType == 0x1b {
-		if b[3] < 0xe0 || b[3] > 0xef || !h264(t, payload) {
+	if video {
+		if p.StreamID < 0xe0 || p.StreamID > 0xef || !h264(t, p.Payload) {
 			return false
 		}
 	} else {
-		if b[3] < 0xc0 || b[3] > 0xdf || !adts(t, payload) {
+		if p.StreamID < 0xc0 || p.StreamID > 0xdf || !adts(t, p.Payload) {
 			return false
 		}
 	}
@@ -290,46 +201,18 @@ func finishPES(t *tsTrack) bool {
 	return true
 }
 
-// Annex B observations follow the owned transcode PES clock concepts, but do
-// not reuse its first-timestamp-only helper as a continuity certificate.
+// Accept repeated SPS/PPS when their bytes match the initial configuration.
+// Independence remains a property of the first picture.
 func h264(t *tsTrack, b []byte) bool {
-	nalStart := func(i int) int {
-		if i+3 <= len(b) && b[i] == 0 && b[i+1] == 0 {
-			if b[i+2] == 1 {
-				return 3
-			}
-			if i+4 <= len(b) && b[i+2] == 0 && b[i+3] == 1 {
-				return 4
-			}
-		}
-		return 0
-	}
-	i := 0
 	vcl := false
-	for i < len(b) {
-		prefix := nalStart(i)
-		if prefix == 0 {
+	for len(b) > 0 {
+		nal, rest, ok := mpegts.AnnexBNAL(b, true)
+		if !ok {
 			return false
 		}
-		a := i + prefix
-		j := a
-		for j < len(b) && nalStart(j) == 0 {
-			j++
-		}
-		end := j
-		for end > a && b[end-1] == 0 {
-			end--
-		}
-		if end <= a || b[a]&0x80 != 0 {
-			return false
-		}
-		typ := b[a] & 31
-		nal := b[a:end]
+		typ := nal[0] & 31
 		switch typ {
 		case 7, 8:
-			if len(nal) < 4 {
-				return false
-			}
 			if t.count == 0 && !t.firstVCL {
 				t.config = append(t.config, byte(typ), byte(len(nal)>>8), byte(len(nal)))
 				t.config = append(t.config, nal...)
@@ -338,53 +221,50 @@ func h264(t *tsTrack, b []byte) bool {
 				} else {
 					t.pps = true
 				}
-			} else {
+			} else if !hasH264ParameterSet(t.config, nal) {
 				return false
 			}
 		case 1, 5:
-			if len(nal) < 2 {
-				return false
-			}
 			if !t.firstVCL {
 				t.fact.Independent = typ == 5 && t.sps && t.pps
 				t.firstVCL = true
 			}
 			vcl = true
-		case 6, 9, 10, 11, 12:
-		default:
-			return false
 		}
-		i = j
+		b = rest
 	}
 	return vcl
 }
+
+// Repeated SPS/PPS at later IDRs are normal. Match each against the
+// initial configuration without changing the first picture's independence or
+// the configuration fingerprint used across generations.
+func hasH264ParameterSet(config, nal []byte) bool {
+	for len(config) > 0 {
+		n := int(binary.BigEndian.Uint16(config[1:3]))
+		if bytes.Equal(config[3:3+n], nal) {
+			return true
+		}
+		config = config[3+n:]
+	}
+	return false
+}
+
 func adts(t *tsTrack, b []byte) bool {
 	frames := 0
 	for len(b) > 0 {
-		if len(b) < 7 || b[0] != 0xff || b[1]&0xf6 != 0xf0 || b[6]&3 != 0 {
+		f, ok := mpegts.ADTS(b)
+		if !ok {
 			return false
 		}
-		freq := (b[2] >> 2) & 15
-		channels := (b[2]&1)<<2 | b[3]>>6
-		if freq >= 13 || channels == 0 {
-			return false
-		}
-		header := 7
-		if b[1]&1 == 0 {
-			header = 9
-		}
-		n := int(b[3]&3)<<11 | int(b[4])<<3 | int(b[5]>>5)
-		if n <= header || n > len(b) {
-			return false
-		}
-		config := []byte{b[1] & 8, b[2] >> 6, freq, channels}
+		config := []byte{f.MPEGVersion, f.Profile, f.RateIndex, f.Channels}
 		if t.config == nil {
 			t.config = config
 		} else if !bytes.Equal(t.config, config) {
 			return false
 		}
 		frames++
-		b = b[n:]
+		b = b[f.Size:]
 	}
 	if frames == 0 {
 		return false

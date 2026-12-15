@@ -1,5 +1,6 @@
+import type { DatabaseWork } from "./database";
 import { t } from "../i18n";
-import { API_BASE, ApiError, apiFetch, getToken, SESSION_HEADER } from "./api";
+import { API_BASE, API_CALL_HEADERS, ApiError, apiFetch, getToken, SESSION_HEADER } from "./api";
 
 // ---- Startup status ---------------------------------------------------------
 
@@ -29,6 +30,7 @@ export type StartupFailureCode =
   | "unknown";
 
 export interface StartupStatus {
+  databaseMove?: DatabaseWork;
   phase: StartupPhase;
   ready: boolean;
   message: string;
@@ -43,8 +45,9 @@ export interface StartupStatus {
   elapsedSeconds: number;
   attempt?: number;
   retryAt?: string;
-  database?: { kind: "sqlite" | "postgres"; host?: string };
-  failure?: { code: StartupFailureCode; detail?: string; recoverable?: boolean };
+  database?: { kind: "sqlite" | "postgres" };
+  /** The error itself is the owner's: recoveryApi.details after signing in. */
+  failure?: { code: StartupFailureCode; recoverable?: boolean };
   restoring?: string;
   version?: string;
 }
@@ -53,7 +56,12 @@ export interface StartupStatus {
 export async function startupStatus(signal?: AbortSignal): Promise<StartupStatus> {
   let res: Response;
   try {
-    res = await fetch(API_BASE + "/startup-status", { cache: "no-store", signal });
+    res = await fetch(API_BASE + "/startup-status", {
+      cache: "no-store",
+      headers: API_CALL_HEADERS,
+      redirect: "manual",
+      signal,
+    });
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") throw e;
     throw new ApiError(0, "network", t("Can't reach Ether"));
@@ -91,7 +99,12 @@ export const restartApi = {
 // ---- Guided restore ----------------------------------------------------------
 
 /** A validated backup waiting in a staging folder. */
-export interface StagedBackup {
+export interface BackupMediaCoverage {
+  onairSkipped?: boolean;
+  onairMissing?: number;
+}
+
+export interface StagedBackup extends BackupMediaCoverage {
   id: string;
   kind: "snapshot" | "upload" | "undo";
   source: string;
@@ -103,7 +116,7 @@ export interface StagedBackup {
   path: string;
 }
 
-export interface RestoreReport {
+export interface RestoreReport extends BackupMediaCoverage {
   status: "restored" | "failed";
   /** The backup was in place but couldn't start, so the original data was put back. */
   rolledBack?: boolean;
@@ -124,6 +137,9 @@ export interface RestoreState {
   /** False on a cluster node: its shared database is restored by a guided procedure. */
   oneClick: boolean;
   report: RestoreReport | null;
+  undoable: boolean;
+  undoRestoredAt?: string;
+  pendingUnreadable?: boolean;
   pending?: { staged: string; kind: string; source: string; requested: string } | null;
 }
 
@@ -291,6 +307,8 @@ export const recoveryApi = {
     recoveryFetch<{ done: boolean; token?: string }>(`/pin/${encodeURIComponent(handle)}`, "", {
       method: "POST",
     }),
+  /** Why the start failed, for the signed-in owner. */
+  details: (token: string) => recoveryFetch<{ detail: string }>("/details", token),
   backups: (token: string) =>
     recoveryFetch<RecoveryBackups>("/backups", token).then((r) => ({
       snapshots: r.snapshots ?? [],

@@ -10,7 +10,7 @@ import { Badge, Button, toast } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { getLocale, t } from "../i18n";
-import { apiFetch, errorMessage } from "../lib/api";
+import { ApiError, apiFetch, errorMessage } from "../lib/api";
 import { Drawer } from "../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../components/feedback";
 import {
@@ -20,7 +20,7 @@ import {
   type PluginProposal,
   type PluginViewContextValue,
 } from "./context";
-import { ViewSpecPage } from "./Render";
+import { firstPageHeader, ViewSpecPage } from "./Render";
 import { validatePluginSpec } from "./validate";
 import type { PageSpec } from "@braedonsaunders/appkit-viewspec";
 
@@ -116,21 +116,39 @@ export function ProposalCard({
   );
 }
 
-export function PluginView({
-  plugin,
-  page,
-  params,
-  onDoc,
-  liftPageHeader = false,
-}: {
+type PluginViewProps = {
   plugin: string;
   page: string;
   params?: Record<string, string | number | undefined>;
   /** Called with each loaded document, so a page chrome can show its title. */
   onDoc?: (doc: PluginViewDoc) => void;
-  /** The page chrome shows the plugin's page header, so skip it in the body. */
+  /** The page chrome shows the first visible header's title and description. */
   liftPageHeader?: boolean;
-}) {
+};
+
+export function pluginViewIdentity(
+  plugin: string,
+  page: string,
+  params: PluginViewProps["params"],
+) {
+  const query = new URLSearchParams(toParams(params));
+  query.sort();
+  return pluginViewPath(plugin, page, Object.fromEntries(query));
+}
+
+export function PluginView(props: PluginViewProps) {
+  return (
+    <LoadedPluginView key={pluginViewIdentity(props.plugin, props.page, props.params)} {...props} />
+  );
+}
+
+function LoadedPluginView({
+  plugin,
+  page,
+  params,
+  onDoc,
+  liftPageHeader = false,
+}: PluginViewProps) {
   const navigate = useNavigate();
   const [viewParams, setViewParams] = useState<Record<string, string>>(() => toParams(params));
   const [tick, setTick] = useState(0);
@@ -142,31 +160,34 @@ export function PluginView({
   const onDocRef = useRef(onDoc);
   onDocRef.current = onDoc;
 
-  // Slot params from the host replace the view's base parameters (a title
-  // panel re-points at another title); parameters the owner set inside the
-  // view (page, tab) reset with them.
-  const paramsKey = JSON.stringify(toParams(params));
-  useEffect(() => {
-    setViewParams((prev) =>
-      JSON.stringify(prev) === paramsKey ? prev : (JSON.parse(paramsKey) as Record<string, string>),
-    );
-  }, [paramsKey]);
-
+  const poll = useRef<{ path: string; delay: number; retries: number } | null>(null);
   const refresh = useCallback(() => setTick((n) => n + 1), []);
+  const retry = useCallback(() => {
+    if (poll.current) poll.current.retries = 0;
+    setError(null);
+    refresh();
+  }, [refresh]);
+  const path = pluginViewPath(plugin, page, viewParams);
 
   useEffect(() => {
     const ctl = new AbortController();
-    setError(null);
+    if (poll.current?.path !== path) {
+      poll.current = null;
+      setError(null);
+    }
     let nextRefresh: ReturnType<typeof setTimeout> | undefined;
-    apiFetch<ViewResponse>(pluginViewPath(plugin, page, viewParams), {
+    apiFetch<ViewResponse>(path, {
       method: "POST",
       signal: ctl.signal,
     })
       .then((res) => {
+        if (ctl.signal.aborted) return;
         const checked = validatePluginSpec(res.spec);
         if (!checked.ok) {
+          poll.current = null;
           console.warn("Ether plugin view refused:", checked.errors.join("; "));
-          throw new Error(t("This plugin sent a page Ether cannot show."));
+          setError(new Error(t("This plugin sent a page Ether cannot show.")));
+          return;
         }
         const loaded: PluginViewDoc = {
           spec: checked.spec,
@@ -175,24 +196,39 @@ export function PluginView({
           icon: res.icon,
         };
         setDoc(loaded);
+        setError(null);
         onDocRef.current?.(loaded);
+        poll.current = null;
         if (
           typeof res.nextRefreshSec === "number" &&
           Number.isFinite(res.nextRefreshSec) &&
           res.nextRefreshSec > 0
         ) {
-          nextRefresh = setTimeout(refresh, Math.min(60, Math.max(5, res.nextRefreshSec)) * 1000);
+          const delay = Math.min(60, Math.max(5, res.nextRefreshSec)) * 1000;
+          poll.current = { path, delay, retries: 0 };
+          nextRefresh = setTimeout(refresh, delay);
         }
       })
       .catch((e: unknown) => {
         if (ctl.signal.aborted) return;
         setError(e);
+        const cadence = poll.current;
+        const transient =
+          !(e instanceof ApiError) ||
+          e.status === 0 ||
+          e.status === 408 ||
+          e.status === 429 ||
+          e.status >= 500;
+        if (transient && cadence && cadence.retries < 3) {
+          cadence.retries++;
+          nextRefresh = setTimeout(refresh, cadence.delay);
+        }
       });
     return () => {
       ctl.abort();
       clearTimeout(nextRefresh);
     };
-  }, [plugin, page, viewParams, tick, refresh]);
+  }, [path, tick, refresh]);
 
   const open = useCallback(
     (target: PluginOpen) => {
@@ -239,10 +275,13 @@ export function PluginView({
       actionParams: Record<string, unknown> = {},
     ): Promise<PluginActionResult | null> => {
       try {
-        const result = await apiFetch<PluginActionResult>(pluginActionPath(plugin, action), {
-          method: "POST",
-          body: JSON.stringify({ params: actionParams }),
-        });
+        const result = await apiFetch<PluginActionResult>(
+          `${pluginActionPath(plugin, action)}?locale=${encodeURIComponent(getLocale())}`,
+          {
+            method: "POST",
+            body: JSON.stringify({ params: actionParams }),
+          },
+        );
         applyResult(result);
         return result;
       } catch (e) {
@@ -304,20 +343,13 @@ export function PluginView({
             onDecision={(decision) => void decideProposal(decision)}
           />
         ) : null}
-        {error ? (
-          <ErrorPanel error={error} onRetry={refresh} />
-        ) : !doc ? (
-          <LoadingRows rows={3} />
-        ) : (
-          <ViewSpecPage
-            spec={
-              liftPageHeader
-                ? { ...doc.spec, header: doc.spec.header.filter((b) => b.kind !== "page-header") }
-                : doc.spec
-            }
-            data={doc.data}
-          />
-        )}
+        {error ? <ErrorPanel error={error} onRetry={retry} /> : null}
+        {!doc && !error ? <LoadingRows rows={3} /> : null}
+        {doc ? (
+          <div hidden={!!error}>
+            <ViewSpecPage spec={doc.spec} data={doc.data} liftPageHeader={liftPageHeader} />
+          </div>
+        ) : null}
       </div>
       <Drawer
         open={drawer !== null}
@@ -334,19 +366,6 @@ export function PluginView({
 
 /** The plain title and description of a document's page header, if any. */
 export function pageHeaderText(doc: PluginViewDoc): { title?: string; description?: string } {
-  const header = doc.spec.header.find((b) => b.kind === "page-header") as
-    { title?: unknown; description?: unknown } | undefined;
-  if (!header) return {};
-  const read = (v: unknown): string | undefined => {
-    if (typeof v === "string") return v;
-    if (v && typeof v === "object" && typeof (v as { $?: unknown }).$ === "string") {
-      let cur: unknown = doc.data;
-      for (const part of (v as { $: string }).$.split(".")) {
-        cur = cur && typeof cur === "object" ? (cur as Record<string, unknown>)[part] : undefined;
-      }
-      return typeof cur === "string" || typeof cur === "number" ? String(cur) : undefined;
-    }
-    return undefined;
-  };
-  return { title: read(header.title), description: read(header.description) };
+  const header = firstPageHeader(doc.spec, doc.data);
+  return { title: header?.title, description: header?.description };
 }

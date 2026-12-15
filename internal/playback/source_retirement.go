@@ -120,18 +120,27 @@ func (t *sourceOpenTicket) settle(err error) {
 }
 
 func (m *Manager) openSource(ctx context.Context, s *sourceLifetime, res *core.Resolution) (core.MediaSource, func(error), error) {
+	start := time.Now()
+	var admission, ownership, backend time.Duration
+	defer func() {
+		m.log.DebugContext(ctx, "playback source open timings", "lifetime", s.id, "release", res.Release.ID,
+			"admission", admission, "ownership", ownership, "backend", backend, "took", time.Since(start))
+	}()
 	if m.deps.CheckResolution != nil {
 		if err := m.deps.CheckResolution(ctx, res); err != nil {
 			return nil, nil, err
 		}
 	}
 	ticket, err := m.reserveSourceOpen(s)
+	admission = time.Since(start)
 	if err != nil {
 		return nil, nil, err
 	}
 	var owner payloadOwner
 	if m.resume != nil {
+		phase := time.Now()
 		owner, err = m.resume.payload.reserve(ctx, s.user, s.surface, s.device, s.id, nzbHash(res.NZB), "source-open")
+		ownership = time.Since(phase)
 		if err != nil {
 			ticket.physical(nil) // no Engine.Open was called
 			if errors.Is(err, errPayloadCommitUnknown) {
@@ -142,6 +151,7 @@ func (m *Manager) openSource(ctx context.Context, s *sourceLifetime, res *core.R
 			return nil, nil, err
 		}
 	}
+	grace := m.opts.PayloadReplayGrace
 	var once sync.Once
 	finish := func(closeErr error) {
 		once.Do(func() {
@@ -155,7 +165,7 @@ func (m *Manager) openSource(ctx context.Context, s *sourceLifetime, res *core.R
 			if m.resume != nil {
 				// onGone settles only after the durable row is deleted. A resume
 				// share of that row is not settlement.
-				err := m.resume.payload.releaseSourceLater(context.Background(), owner, m.opts.PayloadReplayGrace, func() { ticket.settle(nil) })
+				err := m.resume.payload.releaseSourceLater(context.Background(), owner, grace, func() { ticket.settle(nil) })
 				if errors.Is(err, errPayloadRetained) {
 					return
 				}
@@ -169,8 +179,13 @@ func (m *Manager) openSource(ctx context.Context, s *sourceLifetime, res *core.R
 			ticket.settle(nil)
 		})
 	}
+	phase := time.Now()
 	src, err := m.openShared(ctx, res)
+	backend = time.Since(phase)
 	if err != nil || src == nil {
+		if !core.SourceRetryAt(err).IsZero() {
+			grace = 0
+		}
 		if src != nil {
 			finish(src.Close())
 		} else {

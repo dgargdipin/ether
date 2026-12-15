@@ -246,7 +246,7 @@ func (s *source) ReadAtProvisional(parent context.Context, p []byte, off int64) 
 		// would join the article's fetch and keep it running for the
 		// source after this response is gone.
 		var c *cursor
-		if !core.IsPlaybackProbe(parent) {
+		if !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent) {
 			c, _ = s.readAheadPast(off, int64(len(p)), headEnd)
 		}
 		return got, func(cctx context.Context) ([]byte, error) {

@@ -15,36 +15,7 @@ import (
 const maxUnknownAudioProbes = releasepolicy.MaxUnknownAudioProbes
 
 func normalizedProfileLanguage(profile core.QualityProfile) string {
-	if profile.EffectiveAudioLanguageMode() != core.AudioLanguageModeRequired {
-		return ""
-	}
-	raw := strings.ToLower(strings.TrimSpace(profile.Language))
-	if raw == "" || raw == core.ProfileLanguageOriginal || raw == core.ProfileLanguageAny {
-		return ""
-	}
-	if releaseparse.KnownLanguage(profile.Language) {
-		return releaseparse.LanguageName(profile.Language)
-	}
-	return ""
-}
-
-func playbackDeclaresConcreteLanguage(info core.ReleaseInfo, want string, title *core.Title) bool {
-	if len(info.Languages) == 0 {
-		if title == nil {
-			return false
-		}
-		orig := strings.TrimSpace(title.Language)
-		return orig != "" && releaseparse.LanguageMatch(orig, want) != releaseparse.LanguageNoMatch
-	}
-	for _, l := range info.Languages {
-		if l == releaseparse.LanguageMulti || l == releaseparse.LanguageDual {
-			continue
-		}
-		if releaseparse.LanguageMatch(l, want) != releaseparse.LanguageNoMatch {
-			return true
-		}
-	}
-	return false
+	return releasepolicy.RequiredProfileLanguage(profile)
 }
 
 // candidateNeedsAudioVerification reports whether rel requires a media probe to
@@ -68,7 +39,7 @@ func candidateNeedsAudioVerification(profile core.QualityProfile, title *core.Ti
 		}
 	}
 	if specific := normalizedProfileLanguage(profile); specific != "" {
-		if !playbackDeclaresConcreteLanguage(rel.Info, specific, title) {
+		if !releasepolicy.DeclaresConcreteLanguage(rel.Info, specific, title) {
 			found := false
 			for _, existing := range required {
 				if existing == specific {
@@ -97,6 +68,9 @@ func probedRequiredAudioRejection(profile core.QualityProfile, title *core.Title
 }
 
 func probedRequiredAudioLanguage(profile core.QualityProfile, title *core.Title, rel core.Release, info core.MediaInfo, fromResume bool) string {
+	if info.StreamListIncomplete {
+		return ""
+	}
 	langs, needsVerify := candidateNeedsAudioVerification(profile, title, rel)
 	probed := releasepolicy.ProbedAudioLanguages(info.Streams)
 	// Honor a declaration when an incomplete probe cannot contradict it.
@@ -127,30 +101,48 @@ func probedRequiredAudioLanguage(profile core.QualityProfile, title *core.Title,
 	return ""
 }
 
+func audioLanguageEvidenceFor(rel core.Release, info core.MediaInfo, wanted []string, original string) core.AudioEvidence {
+	matches := func(tag string) bool {
+		return slices.ContainsFunc(wanted, func(want string) bool {
+			return releaseparse.LanguageMatch(tag, want) != releaseparse.LanguageNoMatch
+		})
+	}
+	if langs := releasepolicy.ProbedAudioLanguages(info.Streams); !info.Estimated && !info.StreamListIncomplete && len(langs) > 0 {
+		if slices.ContainsFunc(langs, matches) {
+			return core.AudioConfirmed
+		}
+		return core.AudioUnknown
+	}
+	langs := append(slices.Clone(rel.Info.Languages), releaseparse.Parse(rel.Name).Languages...)
+	if slices.ContainsFunc(langs, matches) {
+		return core.AudioNamed
+	}
+	if slices.Contains(langs, releaseparse.LanguageDual) || slices.Contains(langs, releaseparse.LanguageMulti) {
+		return core.AudioMultilingual
+	}
+	if len(langs) == 0 && original != "" && matches(original) {
+		src := releaseparse.LanguageName(rel.SourceLanguage)
+		if src == "" || src == releaseparse.LanguageMulti || src == releaseparse.LanguageDual ||
+			releaseparse.LanguageMatch(src, original) != releaseparse.LanguageNoMatch {
+			return core.AudioNamed
+		}
+	}
+	return core.AudioUnknown
+}
+
 // audioSearchAlternates preserves resolver rank within each language tier.
-func (m *Manager) audioSearchAlternates(search *core.AudioSearch, wanted []string, missing string, alternates []core.Release) []core.Release {
-	var confirmed, hinted, unknown []core.Release
+func (m *Manager) audioSearchAlternates(search *core.AudioSearch, wanted []string, missing, original string, alternates []core.Release) []core.Release {
+	wanted = append(slices.Clone(wanted), missing)
+	var tiers [core.AudioConfirmed + 1][]core.Release
 	for _, rel := range alternates {
 		if search.KnownWrong(rel) {
 			continue
 		}
-		if info, ok := m.CachedReleaseProbe(rel); ok && len(releasepolicy.ProbedAudioLanguages(info.Streams)) > 0 {
-			confirmed = append(confirmed, rel)
-			continue
-		}
-		langs := append(slices.Clone(rel.Info.Languages), releaseparse.Parse(rel.Name).Languages...)
-		if slices.ContainsFunc(langs, func(lang string) bool {
-			return lang == releaseparse.LanguageDual || lang == releaseparse.LanguageMulti || releaseparse.LanguageMatch(lang, missing) != releaseparse.LanguageNoMatch ||
-				slices.ContainsFunc(wanted, func(want string) bool {
-					return releaseparse.LanguageMatch(lang, want) != releaseparse.LanguageNoMatch
-				})
-		}) {
-			hinted = append(hinted, rel)
-		} else {
-			unknown = append(unknown, rel)
-		}
+		info, _ := m.CachedReleaseProbe(rel)
+		tier := audioLanguageEvidenceFor(rel, info, wanted, original)
+		tiers[tier] = append(tiers[tier], rel)
 	}
-	return append(append(confirmed, hinted...), unknown...)
+	return slices.Concat(tiers[core.AudioConfirmed], tiers[core.AudioNamed], tiers[core.AudioMultilingual], tiers[core.AudioUnknown])
 }
 
 func (m *Manager) selectAudioFallback(ctx context.Context, s *session, g *generation, wanted string) {

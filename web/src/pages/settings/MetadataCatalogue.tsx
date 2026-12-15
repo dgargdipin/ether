@@ -1,5 +1,5 @@
 import { useAppOptional } from "../../app-context";
-import { Badge } from "@braedonsaunders/appkit-ui";
+import { Badge, SettingsSection } from "@braedonsaunders/appkit-ui";
 import { useState } from "react";
 import { Drawer } from "../../components/Drawer";
 import { secretConfigured } from "../../components/IntegrationAccount";
@@ -123,25 +123,36 @@ export function MetadataCatalogue({
     </p>
   ) : null;
 
+  const keyDescription = fromEnvironment
+    ? t("Set by the {name} environment variable, which takes precedence over a key saved here.", {
+        name: provider.environment,
+      })
+    : keyFixed
+      ? t("Fixed by operator policy")
+      : bundled
+        ? t("Ether includes a key. You can use your own.")
+        : t("Use your own key");
+  const emptyKeyDisconnects =
+    source === "tvdb" && enabled && !fromEnvironment && !hasDefault && !effectiveKey.trim();
   const fields = (
     <>
-      {fromEnvironment ? (
-        <p className="mb-3 text-sm text-fg-muted">
-          {t(
-            "Set by the {name} environment variable, which takes precedence over a key saved here.",
-            { name: provider.environment },
-          )}
-        </p>
-      ) : keyFixed ? (
-        <p className="mb-3 text-sm text-fg-muted">{t("Fixed by operator policy")}</p>
-      ) : bundled ? (
-        <div className="mb-3 flex flex-wrap items-center gap-2">
-          <Badge variant="secondary">{t("Built in")}</Badge>
-          <p className="text-sm text-fg-muted">{t("Use your own key")}</p>
-        </div>
-      ) : null}
-      {customEndpoint ? <div className="mb-3">{endpointNote}</div> : null}
+      {!manage && <p className="mb-3 text-sm text-fg-muted">{keyDescription}</p>}
+      {!manage && endpointNote && <div className="mb-3">{endpointNote}</div>}
       <MetadataKeyFields
+        rowDescription={
+          manage ? (
+            <div className="space-y-1">
+              <p>{keyDescription}</p>
+              {endpointNote}
+              {emptyKeyDisconnects && <p>{t("Saving an empty key disconnects this source.")}</p>}
+              {saveFailed && (
+                <p role="alert" className="text-danger">
+                  {t("Couldn't save the change")}
+                </p>
+              )}
+            </div>
+          ) : undefined
+        }
         source={source}
         value={effectiveKey}
         test={test}
@@ -154,12 +165,12 @@ export function MetadataCatalogue({
         }}
         onTest={() => void runTest()}
       />
-      {source === "tvdb" && enabled && !fromEnvironment && !hasDefault && !effectiveKey.trim() ? (
+      {!manage && emptyKeyDisconnects ? (
         <p className="mt-3 text-sm text-fg-muted">
           {t("Saving an empty key disconnects this source.")}
         </p>
       ) : null}
-      {saveFailed ? (
+      {!manage && saveFailed ? (
         <p role="alert" className="mt-3 text-danger">
           {t("Couldn't save the change")}
         </p>
@@ -177,17 +188,21 @@ export function MetadataCatalogue({
         onToggle={(next) => void toggle(next)}
         disabled={switchLocked || busy}
       >
-        <div className="rounded-xl border border-border bg-surface p-5">
+        <SettingsSection
+          title={t("API key")}
+          footer={
+            key !== null && key !== storedKey && !keyFixed && !fromEnvironment ? (
+              <IntegrationSetupFooter
+                disabled={locked || busy}
+                saveLabel={t("Save")}
+                onCancel={() => setKey(null)}
+                onSave={() => void save()}
+              />
+            ) : null
+          }
+        >
           {fields}
-          {key !== null && key !== storedKey && !keyFixed && !fromEnvironment ? (
-            <IntegrationSetupFooter
-              disabled={locked || busy}
-              saveLabel={t("Save")}
-              onCancel={() => setKey(null)}
-              onSave={() => void save()}
-            />
-          ) : null}
-        </div>
+        </SettingsSection>
       </IntegrationTab>
     );
   }
@@ -233,9 +248,6 @@ export function MetadataCatalogue({
         <Drawer
           open
           title={actionLabel}
-          description={
-            !enabled ? t("Save and enable turns this on. Cancel leaves it off.") : undefined
-          }
           onClose={() => {
             if (!busy) setKey(null);
           }}

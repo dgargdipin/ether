@@ -41,11 +41,20 @@ func TestFrontendImports(t *testing.T) {
 			prefix + "contentrating": true,
 			// Shared credential sanitizer: stdlib only, no domain services.
 			prefix + "logredact": true,
+			// UTF-8-safe text clipping: stdlib only, no services.
+			prefix + "textclip": true,
+			// Request trace labels carried on the context: stdlib only, no services.
+			prefix + "perftrace": true,
 			// Plex wire XML/JSON DTOs and encoders owned by the Plex frontend subpackage.
 			prefix + "frontends/plex/model": true,
 			// Downloaded third-party client builds (the official Jellyfin Web
 			// artifact the native apps load). Stdlib + xz only, no services.
 			prefix + "webclient": true,
+			// Person-name folding shared with catalogue search and ranking:
+			// stdlib + x/text only, no services.
+			prefix + "namematch": true,
+			// Guide-listing classification shared with DVR rules: stdlib only.
+			prefix + "programmekind": true,
 		}
 		for _, imp := range f.Imports {
 			name, err := strconv.Unquote(imp.Path.Value)

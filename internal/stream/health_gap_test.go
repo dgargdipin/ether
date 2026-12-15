@@ -63,6 +63,29 @@ func TestHealthCheckCatchesEarlyGapOverNNTP(t *testing.T) {
 	}
 }
 
+// A 4K RAR can cover the opening segment and still be missing an article
+// in the first volume, before the player has filled its startup buffer.
+func TestHealthSampleCoversEarlyGapInLargeArchive(t *testing.T) {
+	e := newTestEngine(t, newFakeFetcher(), nil, Options{})
+	const slotsPerVolume, volumeCount, gapSlot = 700, 100, 107
+	files := make([]*postedFile, volumeCount)
+	for i := range files {
+		f := &nzb.File{ExpectedSegments: slotsPerVolume}
+		f.Segments = make([]nzb.Segment, slotsPerVolume)
+		for j := range f.Segments {
+			f.Segments[j] = nzb.Segment{Number: j + 1, Bytes: 750 * 1024, MessageID: "article"}
+		}
+		files[i] = newPostedFile(i, f, 0, nil)
+	}
+	refs, _ := e.selectHealthSamples(files, 0)
+	for _, ref := range refs {
+		if ref.pf == files[0] && ref.slot == gapSlot {
+			return
+		}
+	}
+	t.Fatalf("health sample missed part %d in the first volume", gapSlot+1)
+}
+
 // TestHealthCheckFalsePassRate measures the exact false-pass rate of the
 // default health sample selection for a single contiguous gap of size G placed
 // at every possible starting offset in releases of realistic sizes.

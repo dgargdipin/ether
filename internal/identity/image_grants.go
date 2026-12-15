@@ -235,7 +235,7 @@ func (s *ImageGrantService) resolveCredential(ctx context.Context, credential st
 	memoKey := "image-grant:" + string(s.surface) + ":" + source + ":" + strconv.FormatUint(s.grants.Generation(), 10)
 	viewer, err := reqmemo.Do(ctx, memoKey, func() (*core.Viewer, error) {
 		// Artwork is on read paths, including portrait signing on people detail.
-		return s.grants.resolve(ctx, string(s.surface), credential, true)
+		return s.grants.Resolve(ctx, string(s.surface), credential)
 	})
 	if err != nil || viewer == nil {
 		if err == nil {
@@ -449,6 +449,18 @@ func (s *ImageGrantService) Serve(w http.ResponseWriter, r *http.Request, secret
 	}
 	device := core.Device{Language: claims.Language}
 	img := frontend.Image{Kind: claims.Kind, Path: claims.Path, Tag: claims.Tag, Subject: claims.Subject}
+	if frontend.PlainRowArtwork(r.Context()) {
+		base, rank, _, err := frontend.UnrankArtwork(img)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if rank > 0 {
+			// Old tags can outlive the row that issued them. Keep the grant's
+			// authorization and deliver the ordinary poster to this client.
+			img = base
+		}
+	}
 	r = artworkRowsRequest(r, img)
 	if err = s.authorized(r.Context(), viewer, device, core.RatingKey(claims.Item), claims.Channel, img); err != nil {
 		http.NotFound(w, r)
@@ -498,13 +510,20 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 	if mediaBrowser && height == 0 {
 		for _, name := range []string{"fillHeight", "maxHeight"} {
 			if n, _ := strconv.Atoi(r.URL.Query().Get(name)); n > 0 {
-				height = n
+				height = min(n, 4000)
 				break
 			}
 		}
 	}
-	if mediaBrowser && width == 0 && height == 0 && img.Kind != frontend.ImageBackdrop && img.Kind != frontend.ImageThumb && img.Kind != frontend.ImageLogo {
-		width = 500
+	if mediaBrowser && width == 0 && height == 0 {
+		switch img.Kind {
+		case frontend.ImageBackdrop:
+			width = 1920
+		case frontend.ImageThumb, frontend.ImageLogo:
+			// Preserve the source for logos and secondary thumbnails.
+		default:
+			width = 500
+		}
 	}
 	format := r.URL.Query().Get("format")
 	if mediaBrowser {
@@ -544,7 +563,7 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 	// after a provider refresh. Collage grants must revalidate because their
 	// selection can become unauthorized when the viewer's policy changes.
 	immutable := (s.artwork == nil && !strings.HasPrefix(img.Path, frontend.LibraryLiveThumbPrefix) &&
-		!strings.HasPrefix(img.Path, frontend.PluginImagePrefix) && !strings.HasPrefix(img.Path, frontend.LibraryCollagePrefix)) ||
+		!strings.HasPrefix(img.Path, frontend.PluginImagePrefix) && !strings.HasPrefix(img.Path, frontend.PersonalPosterPrefix) && !strings.HasPrefix(img.Path, frontend.LibraryCollagePrefix)) ||
 		strings.HasPrefix(img.Path, frontend.ImmutableArtworkPrefix)
 	var etag string
 	if immutable {
@@ -582,6 +601,17 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 		}
 	}
 	if err != nil {
+		// Vela falls back to initials for missing viewer avatars and can
+		// render live screens without logos or thumbnails. Keep failures
+		// out of the browser cache so the same grant can recover.
+		if s.surface == "vela" && (channel != "" ||
+			strings.HasPrefix(img.Path, frontend.ViewerAvatarPrefix) ||
+			strings.HasPrefix(img.Path, frontend.PluginImagePrefix) ||
+			strings.HasPrefix(img.Path, frontend.LibraryLiveThumbPrefix)) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			http.NotFound(w, r)
+			return
+		}
 		// A missing image is a 404, never a gateway error: clients treat
 		// 502 as a server fault and retry in a loop (#614). Only a
 		// failure that is not "the image does not exist" stays 502.
@@ -618,8 +648,7 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 	}
 	h := w.Header()
 	h.Set("Content-Type", contentType)
-	h.Set("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox")
-	h.Set("X-Content-Type-Options", "nosniff")
+	kitimages.SetSandboxHeaders(h)
 	if kitimages.NoStore(ctx) {
 		h.Set("Cache-Control", "private, no-store")
 	} else {

@@ -1,10 +1,12 @@
+import { ConsoleImage } from "../../components/ConsoleImage";
 import { JellyfinWebClient } from "./JellyfinWebClient";
+import { JellyfinWebLook, customCssTooLong } from "./JellyfinWebLook";
 import { VelaDistribution } from "./VelaDistribution";
 import { VelaSkins } from "./VelaSkins";
 import { Button, Input, SettingsSection, SearchSelect, Switch } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, FileUp, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { MoreOptions } from "../../components/ConfigSection";
@@ -18,7 +20,6 @@ import { usePageTitle } from "../../lib/document-title";
 import { isPlainObject } from "../../lib/format";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { LANViewer } from "./LANViewer";
-import { XtreamLogins } from "./XtreamLogins";
 import { APIKeysSection } from "./APIKeysSection";
 import { AwayFromHome } from "./AwayFromHome";
 import { PlexApp } from "./PlexApp";
@@ -61,6 +62,8 @@ type Settings = {
   passwordSignIn?: boolean;
   plexSignIn?: boolean;
   publicViewerPicker?: boolean;
+  webTheme?: string;
+  customCss?: string;
   viewerId?: number;
   defaultSkinId?: string;
   force?: boolean;
@@ -69,6 +72,7 @@ type Settings = {
   livePreview?: VelaLivePreviewMode;
   trailerPlayback?: "server" | "clientWhenPossible";
   appIcon?: VelaAppIcon | null;
+  featuredBanner?: boolean;
   offerPlaylists?: boolean;
   offerFavorites?: boolean;
   offerCalendar?: boolean;
@@ -146,7 +150,9 @@ function WordmarkImage({
   }, [needsFetch, src]);
   const resolved = needsFetch ? blobUrl : src;
   if (!resolved) return null;
-  return <img src={resolved} alt={alt} width={width} height={height} className={className} />;
+  return (
+    <ConsoleImage src={resolved} alt={alt} width={width} height={height} className={className} />
+  );
 }
 
 function VelaSurfacePreview({
@@ -335,6 +341,7 @@ function VelaBranding({
   return (
     <SettingsSection title={t("Branding")}>
       <SettingsRow
+        setting="vela-app-name"
         title={<label htmlFor="vela-app-name">{t("App name")}</label>}
         description={t(
           "Shown instead of Vela in the app, browser tab, and installed web app. Up to 40 characters.",
@@ -353,6 +360,7 @@ function VelaBranding({
         }
       />
       <SettingsRow
+        setting="vela-wordmark"
         stacked
         title={t("Wordmark")}
         description={t(
@@ -511,6 +519,7 @@ function VelaBranding({
         }
       />
       <SettingsRow
+        setting="vela-app-icon"
         stacked
         title={t("App icon")}
         description={t(
@@ -590,7 +599,7 @@ function VelaBranding({
       <SettingsRow
         stacked
         title={t("Live preview")}
-        description={t("How your name and wordmark appear on light and dark Vela surfaces.")}
+
         control={
           <div data-testid="vela-branding-preview" className="grid gap-3 pt-1 sm:grid-cols-2">
             <VelaSurfacePreview
@@ -632,12 +641,7 @@ function VelaSignIn({
   const allOff = !passwordSignIn && !plexSignIn && !quickConnect;
 
   return (
-    <SettingsSection
-      title={t("Sign in")}
-      description={t(
-        "Choose how viewers can sign in to Vela. Your Ether console sign-in is always available.",
-      )}
-    >
+    <SettingsSection title={t("Sign in")}>
       {allOff ? (
         <div
           role="alert"
@@ -652,8 +656,9 @@ function VelaSignIn({
         </div>
       ) : null}
       <SettingsRow
+        setting="vela-password-sign-in"
         title={t("Password")}
-        description={t("Sign in with an Ether username and password.")}
+
         control={
           <Switch
             checked={passwordSignIn}
@@ -663,8 +668,9 @@ function VelaSignIn({
         }
       />
       <SettingsRow
+        setting="vela-plex-sign-in"
         title={t("Plex")}
-        description={t("Sign in with a shared Plex account when Plex is connected.")}
+
         control={
           <Switch
             checked={plexSignIn}
@@ -674,6 +680,7 @@ function VelaSignIn({
         }
       />
       <SettingsRow
+        setting="vela-code-sign-in"
         title={t("Code")}
         description={t(
           "Approve a short code from the viewer portal or another signed-in Vela device.",
@@ -710,20 +717,37 @@ function ProtocolSettings({
   onReloadFrontends: () => Promise<unknown>;
 }) {
   const state = useAsync(() => apiFetch<Settings>(`/frontends/${id}/settings`), [id]);
-  const { draft, setDraft, dirty, reset } = useDraft(state.data);
+  // The drawers save independently. Keep their fields in the saved settings
+  // so reloading them does not replace edits in the page form.
+  const savedAddresses = state.data?.publishedAddresses;
+  const pageSettings = useMemo(() => {
+    if (!state.data) return undefined;
+    const { publishedAddresses: _addresses, ...fields } = state.data;
+    if (id === "vela") {
+      delete fields.port;
+      delete fields.serveOnMainPort;
+    }
+    return fields;
+  }, [id, state.data]);
+  const { draft, setDraft, dirty, reset } = useDraft(pageSettings);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>();
   const [publishedDrawerOpen, setPublishedDrawerOpen] = useState(false);
   const [velaPortDrawerOpen, setVelaPortDrawerOpen] = useState(false);
   const editablePort = DEDICATED_PORT_APPS.has(id);
-  const publishedAddressLock =
-    useApp().boot?.environmentLocks?.[`frontends.${id}.publishedAddresses`];
+  const { boot } = useApp();
+  const publishedAddressLock = boot?.environmentLocks?.[`frontends.${id}.publishedAddresses`];
+  function appearanceLock(field: "webTheme" | "customCss") {
+    const path = `frontends.jellyfin.settings.${field}`;
+    if (boot?.environmentLocks?.[path]) return t("Set by the environment");
+    if (boot?.locked?.includes(path)) return t("Fixed by operator policy");
+  }
   const canPublishAddresses =
     id !== "plex" && id !== "dlna" && info?.descriptor.auth !== "none_lan";
-  const publishedAddresses = draft?.publishedAddresses ?? info?.status.publishedAddresses ?? [];
+  const publishedAddresses = savedAddresses ?? info?.status.publishedAddresses ?? [];
 
   async function savePublishedAddresses(next: string[]) {
-    const base = state.data ?? draft ?? {};
+    const base = state.data ?? {};
     const { serverName: _serverName, port: rawPort, ...body } = base;
     const payload: Settings = { ...body, publishedAddresses: next };
     if (editablePort) {
@@ -740,7 +764,7 @@ function ProtocolSettings({
   }
 
   async function saveVelaPort(next: { port?: number; serveOnMainPort: boolean }) {
-    const base = state.data ?? draft ?? {};
+    const base = state.data ?? {};
     const { serverName: _serverName, port: _oldPort, serveOnMainPort: _oldMain, ...body } = base;
     const payload: Settings = { ...body };
     if (next.port && next.port > 0) {
@@ -756,16 +780,19 @@ function ProtocolSettings({
 
   async function save() {
     if (!draft) return;
-    const { serverName: _serverName, port: rawPort, ...body } = draft;
+    const { serverName: _serverName, port: rawPort, ...fields } = draft;
+    const body: Settings = fields;
+    if (savedAddresses !== undefined) body.publishedAddresses = savedAddresses;
     if (editablePort) {
       const nextPort = rawPort ?? info?.descriptor.defaultPort;
       if (nextPort == null || !Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
         setError(new Error(t("Enter a port between 1 and 65535.")));
         return;
       }
-      (body as Settings).port = nextPort;
-    } else if (id === "vela" && typeof rawPort === "number" && rawPort > 0) {
-      (body as Settings).port = rawPort;
+      body.port = nextPort;
+    } else if (id === "vela" && state.data?.port && state.data.port > 0) {
+      body.port = state.data.port;
+      body.serveOnMainPort = state.data.serveOnMainPort;
     }
     if (id === "vela") {
       const trimmedName = (body.appName ?? "").trim();
@@ -777,6 +804,10 @@ function ProtocolSettings({
       else delete body.appName;
       if (!body.wordmark) delete body.wordmark;
       if (!body.appIcon) delete body.appIcon;
+    }
+    if (id === "jellyfin" && customCssTooLong(body.customCss ?? "")) {
+      setError(new Error(t("Custom CSS is over 64 KB.")));
+      return;
     }
     setSaving(true);
     setError(undefined);
@@ -790,9 +821,8 @@ function ProtocolSettings({
     }
   }
 
-  const velaSavedPort = id === "vela" ? (state.data?.port ?? draft?.port) : undefined;
-  const velaServeOnMain =
-    id === "vela" ? (state.data?.serveOnMainPort ?? draft?.serveOnMainPort) !== false : true;
+  const velaSavedPort = id === "vela" ? state.data?.port : undefined;
+  const velaServeOnMain = id !== "vela" || state.data?.serveOnMainPort !== false;
 
   const connectionCards =
     !hidden && info ? (
@@ -829,6 +859,7 @@ function ProtocolSettings({
           }
           serverName={serverName}
         />
+        {(id === "jellyfin" || id === "emby") && <APIKeysSection id={id} />}
         {id === "vela" ? (
           <VelaPortDrawer
             open={velaPortDrawerOpen}
@@ -947,6 +978,21 @@ function ProtocolSettings({
             />
             <SettingsSection title={t("Viewer features")}>
               <SettingsRow
+                setting="vela-featured-banner"
+                title={t("Featured banner")}
+                description={t("Show featured titles from the viewer’s Home rows.")}
+                control={
+                  <Switch
+                    aria-label={t("Featured banner")}
+                    checked={draft.featuredBanner !== false}
+                    onChange={(e) =>
+                      setDraft({ ...draft, featuredBanner: e.currentTarget.checked })
+                    }
+                  />
+                }
+              />
+              <SettingsRow
+                setting="vela-offer-playlists"
                 title={t("Offer Playlists")}
                 description={t(
                   "Turning this off keeps viewers’ saved playlists for when you turn it back on.",
@@ -962,6 +1008,7 @@ function ProtocolSettings({
                 }
               />
               <SettingsRow
+                setting="vela-offer-favorites"
                 title={t("Offer Favorites")}
                 description={t("Saved favorites still shape recommendations when this is off.")}
                 control={
@@ -975,6 +1022,7 @@ function ProtocolSettings({
                 }
               />
               <SettingsRow
+                setting="vela-offer-calendar"
                 title={t("Offer Calendar")}
                 description={t("Show the Calendar tab in Vela.")}
                 control={
@@ -994,6 +1042,7 @@ function ProtocolSettings({
             />
             <SettingsSection title={t("Trailers")}>
               <SettingsRow
+                setting="vela-trailer-playback"
                 title={t("Trailer playback")}
                 description={t(
                   "When enabled, apps can load trailers directly from YouTube (youtube-nocookie.com), so the viewer’s device contacts YouTube. This helps when the server cannot reach YouTube, for example on some cloud hosts.",
@@ -1022,6 +1071,7 @@ function ProtocolSettings({
             </SettingsSection>
             <SettingsSection title={t("Live TV")}>
               <SettingsRow
+                setting="vela-channel-preview"
                 title={t("Channel preview")}
                 description={t(
                   "Choose when Vela starts a live preview stream while browsing Live TV.",
@@ -1061,20 +1111,17 @@ function ProtocolSettings({
             }
           />
         ) : null}
-        {id === "jellyfin" && !hidden ? <JellyfinWebClient /> : null}
-        {(id === "jellyfin" || id === "emby") && !hidden ? <APIKeysSection id={id} /> : null}
-        {id === "xtream" && info?.enabled ? <XtreamLogins /> : null}
-        {id.startsWith("plugin:") &&
-        info?.enabled &&
-        info.descriptor.auth === "query_credentials" ? (
-          <XtreamLogins
-            surface={id}
-            title={t("App logins")}
-            description={t("Each viewer signs in to {app} apps with their own app login.", {
-              app: info.descriptor.name || id,
-            })}
+        {id === "jellyfin" && !hidden ? (
+          <JellyfinWebLook
+            theme={draft.webTheme ?? ""}
+            customCss={draft.customCss ?? ""}
+            themeLock={appearanceLock("webTheme")}
+            cssLock={appearanceLock("customCss")}
+            onThemeChange={(webTheme) => setDraft({ ...draft, webTheme })}
+            onCustomCssChange={(customCss) => setDraft({ ...draft, customCss })}
           />
         ) : null}
+        {id === "jellyfin" && !hidden ? <JellyfinWebClient /> : null}
         {lanViewer && id !== "dlna" ? (
           <SettingsSection title={t("Browse as")}>
             <LANViewer
@@ -1160,7 +1207,7 @@ function SignInSection({
     <SettingsSection title={t("How people sign in")}>
       <SettingsRow
         title={t("Viewer accounts")}
-        description={t("People sign in with their Ether viewer account.")}
+
         control={
           <Button asChild variant="outline" size="sm">
             <Link to="/viewers">{t("Viewers")}</Link>
@@ -1168,6 +1215,7 @@ function SignInSection({
         }
       />
       <SettingsRow
+        setting="apps-quick-connect"
         title={t("Quick Connect")}
         description={t("Approve the code in the viewer portal.")}
         control={
@@ -1212,7 +1260,6 @@ export default function Apps() {
   const state = useAsync((signal) => apiFetch<FrontendInfo[]>("/frontends", { signal }), []);
   const configState = useAsync(() => fetchEtherConfig(), []);
   const { tab: routeTab, section: routeSection } = useParams();
-  const navigate = useNavigate();
   const apps = [...(state.data ?? [])].sort(
     (a, b) => appRank(a.descriptor.id) - appRank(b.descriptor.id),
   );
@@ -1238,7 +1285,9 @@ export default function Apps() {
     ...apps
       .filter(
         (info) =>
-          info.enabled || info.descriptor.id === "vela" || pathFor(info.descriptor.id) === routeTab,
+          info.enabled ||
+          ["vela", "jellyfin", "emby"].includes(info.descriptor.id) ||
+          info === matchedApp,
       )
       .map((info) => ({ key: pathFor(info.descriptor.id), label: nameFor(info) })),
   ];
@@ -1248,11 +1297,6 @@ export default function Apps() {
   useEffect(() => {
     setVisited((old) => (old.has(tab) ? old : new Set([...old, tab])));
   }, [tab]);
-  useEffect(() => {
-    if (!state.data || !routeTab || routeTab === "overview") return;
-    const known = state.data.some((info) => pathFor(info.descriptor.id) === routeTab);
-    if (!known) navigate("/apps/overview", { replace: true });
-  }, [state.data, routeTab, navigate]);
   useInterval(() => void state.reload(), 10_000);
   const [error, setError] = useState<unknown>();
   const [busy, setBusy] = useState<string>();
@@ -1275,19 +1319,24 @@ export default function Apps() {
 
   const serverPort = configState.data?.server?.port ?? 32400;
   const serverName = configState.data?.server?.friendlyName || boot?.serverName || "Ether";
+  const unknownTab = Boolean(state.data && routeTab && routeTab !== "overview" && !matchedApp);
 
   return (
     <DomainPage
       title={t("Apps")}
       base="/apps"
       tabs={tabs}
-      active={tab}
+      active={unknownTab ? (routeTab ?? tab) : tab}
       actions={
-        tab === "overview" && state.data ? <OverviewPortConflictChip apps={apps} /> : undefined
+        tab === "overview" && state.data && !unknownTab ? (
+          <OverviewPortConflictChip apps={apps} />
+        ) : undefined
       }
     >
       {tab === "overview" &&
-        (state.error ? (
+        (unknownTab ? (
+          <ErrorPanel error={new Error(t("Not found"))} />
+        ) : state.error ? (
           <ErrorPanel error={state.error} onRetry={() => void state.reload()} />
         ) : !state.data ? (
           <LoadingRows />
@@ -1302,12 +1351,7 @@ export default function Apps() {
                 </Link>
               </p>
             ) : null}
-            <SettingsSection
-              title={t("Apps")}
-              description={t(
-                "Turn apps on or off, copy their address, or open an app to set up devices and ports.",
-              )}
-            >
+            <SettingsSection>
               <div className="divide-y divide-border">
                 {apps.map((info) => (
                   <AppOverviewRow

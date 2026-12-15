@@ -34,7 +34,7 @@ func TestFeedMatchesAreLocalUnambiguousAndRespectIdentity(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(got["good"]) != 1 || len(got["id"]) != 1 || len(got["conflict"]) != 0 || len(got["noyear"]) != 0 {
+	if len(got[0]) != 1 || len(got[3]) != 1 || len(got[1]) != 0 || len(got[2]) != 0 {
 		t.Fatalf("bad matches: %+v", got)
 	}
 	// Same title/year with no IDs must become ambiguous, never guess.
@@ -44,7 +44,7 @@ func TestFeedMatchesAreLocalUnambiguousAndRespectIdentity(t *testing.T) {
 		t.Fatal(e)
 	}
 	got, e = c.ReleaseMatches(ctx, releases)
-	if e != nil || len(got["good"]) != 0 || len(got["id"]) != 1 {
+	if e != nil || len(got[0]) != 0 || len(got[3]) != 1 {
 		t.Fatal(got, e)
 	}
 }
@@ -87,6 +87,10 @@ func TestFeedMatchesFollowEffectiveEpisodeIdentity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	facts, err := cat.EpisodeIdentity(ctx, show.Key, core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}, 2026, 123, nil)
+	if err != nil || facts.Seasons[2026] != "2026" {
+		t.Fatalf("ordered season identity = %v, err = %v", facts.Seasons, err)
+	}
 	matches, err := cat.ReleaseMatches(ctx, []core.Release{
 		{ID: "number", Info: releaseparse.Parse("Evening.Ledger.S2026E123.1080p.WEB-DL")},
 		{ID: "broadcast", Info: releaseparse.Parse("Evening.Ledger.2026.03.09.1080p.WEB-DL")},
@@ -96,14 +100,14 @@ func TestFeedMatchesFollowEffectiveEpisodeIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"number", "broadcast"} {
-		found := matches[id]
+	for i, id := range []string{"number", "broadcast"} {
+		found := matches[i]
 		if len(found) != 1 || found[0].Key != episode.Key || found[0].ParentKey != season ||
 			found[0].Season != 2026 || found[0].Episode != 123 || found[0].EpisodeOrder.Source != core.MetadataTVDB {
 			t.Fatalf("effective episode for %s: %+v", id, found)
 		}
 	}
-	if len(matches["old-number"]) != 0 || len(matches["old-date"]) != 0 {
+	if len(matches[2]) != 0 || len(matches[3]) != 0 {
 		t.Fatalf("old coordinates matched: %+v", matches)
 	}
 }

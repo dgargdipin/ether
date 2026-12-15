@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
@@ -35,6 +36,7 @@ type query struct {
 	season          int
 	ep              int
 	year            int
+	matchIDs        core.IDs
 	imdb            string // "tt0133093"
 	tmdb            int64
 	tvdb            int64
@@ -89,6 +91,8 @@ func (r *Runner) attempts(req core.SearchRequest, movieCats, tvCats []int) []que
 	if isTV {
 		base = query{wanted: tvCats, year: req.Year, mode: "tv-search", season: req.Season, ep: req.Episode}
 	}
+	base.matchIDs = req.IDs
+	base.matchIDs.IMDB = normalizeIMDb(base.matchIDs.IMDB)
 	if len(base.wanted) == 0 {
 		base.wanted = []int{2000}
 		if isTV {
@@ -104,7 +108,7 @@ func (r *Runner) attempts(req core.SearchRequest, movieCats, tvCats []int) []que
 		params, _ = r.modeParams("search")
 	}
 	epString := ""
-	if isTV && req.Season > 0 {
+	if isTV && (req.Season > 0 || (req.Season == 0 && req.Episode > 0)) {
 		epString = fmt.Sprintf("S%02d", req.Season)
 		if req.Episode > 0 {
 			epString += fmt.Sprintf("E%02d", req.Episode)
@@ -113,11 +117,8 @@ func (r *Runner) attempts(req core.SearchRequest, movieCats, tvCats []int) []que
 	var out []query
 	idq := base
 	idq.idSearch = true
-	if imdb := strings.TrimSpace(req.IDs.IMDB); imdb != "" && hasParam(params, "imdbid") {
-		if !strings.HasPrefix(imdb, "tt") {
-			imdb = "tt" + imdb
-		}
-		idq.imdb = imdb
+	if hasParam(params, "imdbid") {
+		idq.imdb = base.matchIDs.IMDB
 	}
 	if req.IDs.TMDB > 0 && hasParam(params, "tmdbid") {
 		idq.tmdb = req.IDs.TMDB
@@ -189,8 +190,12 @@ func (r *Runner) searchVars(q query, cats []string) (vars, error) {
 	case "tv-search":
 		qtype = "tvsearch"
 	}
+	season := itoa(q.season)
+	if q.season == 0 && q.ep > 0 {
+		season = "0"
+	}
 	qm := map[string]string{
-		"Type": qtype, "Q": q.q, "Keywords": q.keywords, "Season": itoa(q.season), "Ep": itoa(q.ep),
+		"Type": qtype, "Q": q.q, "Keywords": q.keywords, "Season": season, "Ep": itoa(q.ep),
 		"Episode": itoa(q.ep), "Year": itoa(q.year), "IMDBID": q.imdb, "IMDBIDShort": strings.TrimPrefix(q.imdb, "tt"),
 		"TMDBID": i64(q.tmdb), "TVDBID": i64(q.tvdb), "Limit": "100", "Offset": "0", "Extended": "1",
 		"Categories": strings.Join(cats, ","),
@@ -243,6 +248,8 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 	if isTV {
 		base = query{wanted: tvCats, year: req.Year, mode: "tv-search", season: req.Season, ep: req.Episode}
 	}
+	base.matchIDs = req.IDs
+	base.matchIDs.IMDB = normalizeIMDb(base.matchIDs.IMDB)
 	if len(base.wanted) == 0 {
 		base.wanted = []int{2000}
 		if isTV {
@@ -253,7 +260,7 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 		base.mode = "search"
 	}
 	epString := ""
-	if isTV && req.Season > 0 {
+	if isTV && (req.Season > 0 || (req.Season == 0 && req.Episode > 0)) {
 		epString = fmt.Sprintf("S%02d", req.Season)
 		if req.Episode > 0 {
 			epString += fmt.Sprintf("E%02d", req.Episode)
@@ -262,7 +269,7 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 	primarySanitized := strings.ToLower(sanitizeTitle(req.Title))
 	seenTitle := map[string]bool{primarySanitized: true}
 	var altTitles []string
-	addTitle := func(raw string) {
+	addOne := func(raw string) {
 		s := sanitizeTitle(raw)
 		k := strings.ToLower(s)
 		if s == "" || seenTitle[k] {
@@ -270,6 +277,15 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 		}
 		seenTitle[k] = true
 		altTitles = append(altTitles, s)
+	}
+	addTitle := func(raw string) {
+		addOne(raw)
+		if folded := newznab.FoldSearchTitle(raw); folded != raw {
+			addOne(folded)
+		}
+	}
+	if folded := newznab.FoldSearchTitle(req.Title); folded != req.Title {
+		addOne(folded)
 	}
 	if req.OriginalTitle != "" {
 		addTitle(req.OriginalTitle)
@@ -314,17 +330,20 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 		out = append(out, kq)
 	}
 	// Anime releases are numbered from the series start ("Show - 1071").
-	if abs := releaseparse.AnimeSearchEpisode(req); abs > 0 && isTV {
-		allTitles := []string{}
+	if tokens := releaseparse.AnimeSearchEpisodeTokens(req); len(tokens) > 0 && isTV {
+		var allTitles []string
 		if primary := sanitizeTitle(req.Title); primary != "" {
 			allTitles = append(allTitles, primary)
 		}
-		for _, t := range append(allTitles, altTitles...) {
-			aq := base
-			aq.season, aq.ep = 0, 0
-			aq.q = t
-			aq.keywords = fmt.Sprintf("%s %02d", t, abs)
-			out = append(out, aq)
+		allTitles = append(allTitles, altTitles...)
+		for _, token := range tokens {
+			for _, t := range allTitles {
+				aq := base
+				aq.season, aq.ep = 0, 0
+				aq.q = t
+				aq.keywords = t + " " + token
+				out = append(out, aq)
+			}
 		}
 	}
 	// Season-pack rescue when an episode search returned 0 single-episode rows.
@@ -385,98 +404,64 @@ func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, 
 		}
 		return res
 	}
-	var firstErr error
-	for _, q := range attempts {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		res, err := r.search(ctx, q, reserve)
-		if err != nil {
-			if errors.Is(err, core.ErrBudgetExhausted) {
-				return nil, err
-			}
-			if firstErr == nil {
-				firstErr = err
-			}
-			r.log.Debug("cardigann search attempt failed", "indexer", r.id, "mode", q.mode, "err", err)
-			continue
-		}
-		if len(res) > 0 {
-			return stampMissing(res), nil
-		}
-	}
-	if firstErr == nil {
-		fallbacks := r.fallbackAttempts(req, movieCats, tvCats)
-		// Bursts are for a viewer waiting on Play; a search nobody waits on
-		// asks the site one query at a time.
-		if len(fallbacks) > 0 && r.def.RequestDelay <= 0 && !core.IsUnattendedSearch(ctx) && !core.IsBackgroundCheck(ctx) {
-			const burstWidth = 4
-			for base := 0; base < len(fallbacks); base += burstWidth {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				batch := fallbacks[base:min(base+burstWidth, len(fallbacks))]
-				type slot struct {
-					res []core.Release
-					err error
-				}
-				slots := make([]slot, len(batch))
+	out := newznab.AttemptResult{}
+	run := func(queries []query, width int) {
+		for base := 0; base < len(queries) && ctx.Err() == nil; base += width {
+			batch := queries[base:min(base+width, len(queries))]
+			results := make([]newznab.AttemptResult, len(batch))
+			if len(batch) == 1 {
+				results[0] = r.search(ctx, batch[0], reserve)
+			} else {
 				var wg sync.WaitGroup
 				for i, q := range batch {
-					wg.Add(1)
-					go func(i int, q query) {
-						defer wg.Done()
-						slots[i].res, slots[i].err = r.search(ctx, q, reserve)
-					}(i, q)
+					wg.Go(func() {
+						results[i] = r.search(ctx, q, reserve)
+					})
 				}
 				wg.Wait()
-				var merged []core.Release
-				seen := map[string]bool{}
-				var budgetErr error
-				for _, s := range slots {
-					if s.err != nil {
-						if errors.Is(s.err, core.ErrBudgetExhausted) && budgetErr == nil {
-							budgetErr = s.err
-						}
-						continue
+			}
+			seen := map[string]bool{}
+			stop := false
+			for i, result := range results {
+				if result.Err != nil {
+					if out.Err == nil {
+						out.Err = result.Err
 					}
-					for _, rel := range s.res {
-						k := rel.GUID
-						if rel.InfoHash != "" {
-							k = rel.InfoHash
-						}
-						if !seen[k] {
-							seen[k] = true
-							merged = append(merged, rel)
-						}
+					stop = stop || stopsAttempts(result.Err)
+					r.log.Debug("cardigann search attempt failed", "indexer", r.id, "mode", batch[i].mode, "err", result.Err)
+				}
+				for _, rel := range result.Releases {
+					key := rel.GUID
+					if rel.InfoHash != "" {
+						key = rel.InfoHash
 					}
-				}
-				if len(merged) > 0 {
-					return stampMissing(merged), nil
-				}
-				if budgetErr != nil {
-					return nil, budgetErr
+					if !seen[key] {
+						seen[key] = true
+						out.Releases = append(out.Releases, rel)
+					}
 				}
 			}
-		} else {
-			for _, q := range fallbacks {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				res, err := r.search(ctx, q, reserve)
-				if err != nil {
-					if errors.Is(err, core.ErrBudgetExhausted) {
-						return nil, err
-					}
-					continue
-				}
-				if len(res) > 0 {
-					return stampMissing(res), nil
-				}
+			if stop || len(out.Releases) > 0 {
+				return
 			}
 		}
 	}
-	return nil, firstErr
+	run(attempts, 1)
+	if out.Err == nil && len(out.Releases) == 0 && ctx.Err() == nil {
+		fallbacks := r.fallbackAttempts(req, movieCats, tvCats)
+		width := 1
+		// Only a viewer waiting for results can burst the fallback queries.
+		if len(fallbacks) > 0 && r.def.RequestDelay <= 0 && burstAllowed(ctx) {
+			width = 4
+		}
+		run(fallbacks, width)
+	}
+	out.Releases = stampMissing(out.Releases)
+	return out.Finish(ctx)
+}
+
+func stopsAttempts(err error) bool {
+	return errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy)
 }
 
 // Recent lists the site's latest releases in the movie and TV categories:
@@ -493,7 +478,7 @@ func (r *Runner) Recent(ctx context.Context, movieCats, tvCats []int, reserve Re
 		tvCats = []int{5000}
 	}
 	wanted := append(append([]int{}, movieCats...), tvCats...)
-	return r.search(ctx, query{mode: "search", wanted: wanted}, reserve)
+	return r.search(ctx, query{mode: "search", wanted: wanted}, reserve).Finish(ctx)
 }
 
 // found is one parsed row before conversion.
@@ -505,7 +490,7 @@ type found struct {
 	tvdb int64
 }
 
-func (r *Runner) search(ctx context.Context, q query, reserve Reserver) ([]core.Release, error) {
+func (r *Runner) search(ctx context.Context, q query, reserve Reserver) newznab.AttemptResult {
 	var cats []string
 	if q.test {
 		for _, m := range r.def.Caps.CategoryMappings {
@@ -517,26 +502,38 @@ func (r *Runner) search(ctx context.Context, q query, reserve Reserver) ([]core.
 		cats = r.def.trackerCategories(q.wanted)
 		if len(cats) == 0 {
 			// The site carries nothing in the wanted categories.
-			return nil, nil
+			return newznab.AttemptResult{}
 		}
 	}
 	if err := r.ensureLogin(ctx); err != nil {
-		return nil, err
+		return newznab.AttemptResult{Err: err}
 	}
 	v, err := r.searchVars(q, cats)
 	if err != nil {
-		return nil, err
+		return newznab.AttemptResult{Err: err}
 	}
 	var rows []found
-	ran := false
+	var firstErr error
 	for _, p := range r.def.Search.Paths {
+		if err := ctx.Err(); err != nil {
+			break
+		}
 		if !pathApplies(p.Categories, cats) {
 			continue
 		}
-		ran = true
 		got, err := r.searchPath(ctx, p, v, reserve)
 		if err != nil {
-			return nil, err
+			if firstErr == nil {
+				firstErr = err
+			}
+			var rateLimit *newznab.RateLimitError
+			if errors.As(err, &rateLimit) {
+				newznab.NoteBackendRateLimit(ctx, rateLimit)
+				break
+			}
+			if stopsAttempts(err) {
+				break
+			}
 		}
 		// Every private row counts before the filters below drop any.
 		for _, f := range got {
@@ -544,10 +541,10 @@ func (r *Runner) search(ctx context.Context, q query, reserve Reserver) ([]core.
 		}
 		rows = append(rows, got...)
 	}
-	if !ran {
-		return nil, nil
+	if firstErr == nil {
+		firstErr = ctx.Err()
 	}
-	return r.finish(rows, q), nil
+	return newznab.AttemptResult{Releases: r.finish(rows, q), Err: firstErr}
 }
 
 // finish applies row filters and request matching, de-duplicating.
@@ -582,13 +579,13 @@ func (r *Runner) finish(rows []found, q query) []core.Release {
 				continue
 			}
 		}
-		if q.imdb != "" && f.imdb != "" && !strings.EqualFold(q.imdb, f.imdb) {
+		if q.matchIDs.IMDB != "" && f.imdb != "" && q.matchIDs.IMDB != f.imdb {
 			continue
 		}
-		if q.tmdb > 0 && f.tmdb > 0 && q.mode == "movie-search" && q.tmdb != f.tmdb {
+		if q.matchIDs.TMDB > 0 && f.tmdb > 0 && q.matchIDs.TMDB != f.tmdb {
 			continue
 		}
-		if q.tvdb > 0 && f.tvdb > 0 && q.tvdb != f.tvdb {
+		if q.matchIDs.TVDB > 0 && f.tvdb > 0 && q.matchIDs.TVDB != f.tvdb {
 			continue
 		}
 		key := f.rel.GUID
@@ -1022,7 +1019,22 @@ func hasMod(mods []string, m string) bool {
 }
 
 var digitsRE = regexp.MustCompile(`\d+`)
-var imdbRE = regexp.MustCompile(`(?i)(?:tt)?(\d{5,10})`)
+var imdbRE = regexp.MustCompile(`(?i)tt([0-9]+)|([0-9]{5,})`)
+
+func normalizeIMDb(value string) string {
+	digits := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "tt")
+	if strings.Trim(digits, "0123456789") != "" {
+		m := imdbRE.FindStringSubmatch(value)
+		if m == nil {
+			return ""
+		}
+		digits = m[1] + m[2]
+	}
+	if id, err := strconv.ParseInt(digits, 10, 64); err == nil && id > 0 && len(digits) <= 10 {
+		return fmt.Sprintf("tt%07d", id)
+	}
+	return ""
+}
 
 func (r *Runner) applyField(d *rowData, f Field, val string, base *url.URL) (string, error) {
 	switch f.Name {
@@ -1087,12 +1099,8 @@ func (r *Runner) applyField(d *rowData, f Field, val string, base *url.URL) (str
 			d.date = t
 		}
 	case "imdb", "imdbid":
-		if m := imdbRE.FindStringSubmatch(val); m != nil {
-			id := m[1]
-			for len(id) < 7 {
-				id = "0" + id
-			}
-			d.imdb = "tt" + id
+		if imdb := normalizeIMDb(val); imdb != "" {
+			d.imdb = imdb
 		}
 	case "tmdbid":
 		if m := digitsRE.FindString(val); m != "" {
@@ -1144,12 +1152,18 @@ func (r *Runner) toFound(d rowData) (found, error) {
 		rel.Seeders, rel.Peers = d.seeders, d.seeders+d.leechers
 		rel.NZBURL = d.download
 		rel.MagnetURL = d.magnet
+		if strings.HasPrefix(strings.ToLower(rel.NZBURL), "magnet:") {
+			if rel.MagnetURL == "" {
+				rel.MagnetURL = rel.NZBURL
+			}
+			rel.NZBURL = ""
+		}
 		rel.InfoHash = newznab.NormalizeInfoHash(d.infohash)
-		if rel.InfoHash == "" && d.magnet != "" {
-			rel.InfoHash = newznab.InfoHashFromMagnet(d.magnet)
+		if rel.InfoHash == "" && rel.MagnetURL != "" {
+			rel.InfoHash = newznab.InfoHashFromMagnet(rel.MagnetURL)
 		}
 		if rel.Private {
-			rel.MagnetURL = newznab.BareMagnet(rel.InfoHash)
+			rel.SetTorrentSource(rel.MagnetURL, nil)
 		} else if rel.MagnetURL == "" && rel.InfoHash != "" {
 			rel.MagnetURL = newznab.MagnetFor(rel.InfoHash, title, nil)
 		}
@@ -1160,12 +1174,20 @@ func (r *Runner) toFound(d rowData) (found, error) {
 	switch {
 	case d.details != "":
 		rel.GUID = d.details
-	case d.download != "":
-		rel.GUID = d.download
+	case rel.NZBURL != "":
+		rel.GUID = rel.NZBURL
 	case rel.InfoHash != "":
 		rel.GUID = rel.InfoHash
 	default:
 		rel.GUID = rel.MagnetURL
 	}
 	return found{rel: rel, cats: d.cats, imdb: d.imdb, tmdb: d.tmdb, tvdb: d.tvdb}, nil
+}
+
+// burstAllowed is whether someone waits on the search, reported to the
+// lane shadow.
+func burstAllowed(ctx context.Context) bool {
+	allowed := !core.IsUnattendedSearch(ctx) && !core.IsBackgroundCheck(ctx)
+	lane.Shadow(lane.SiteBurst, lane.Of(ctx), lane.Burst, lane.Indexer, lane.Bool(allowed))
+	return allowed
 }

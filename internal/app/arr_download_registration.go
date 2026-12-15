@@ -91,10 +91,7 @@ func (a *App) refreshArrDownloadClients(ctx context.Context) {
 	a.arrMu.Lock()
 	defer a.arrMu.Unlock()
 	cfg := a.cfg.Read()
-	useUsenet := false
-	for _, p := range cfg.Usenet.Providers {
-		useUsenet = useUsenet || p.Enabled && p.Host != ""
-	}
+	useUsenet := arrUsesUsenet(cfg)
 	for _, row := range cfg.ArrIntegrations {
 		effective, ok := a.downloadConnection(row.ID)
 		if !ok || ctx.Err() != nil {
@@ -106,79 +103,122 @@ func (a *App) refreshArrDownloadClients(ctx context.Context) {
 	}
 }
 
+func arrUsesUsenet(cfg config.Config) bool {
+	for _, provider := range cfg.Usenet.Providers {
+		if provider.Enabled && provider.Host != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) syncArrDownloadClient(ctx context.Context, row config.ArrIntegration, useUsenet, removing bool) error {
 	if a.arrDownloads == nil {
 		return nil
 	}
 	enabled := row.HandlesDownloads() && !row.Disabled && !removing
-	var target, current, etherURL, folderPath, folderState string
+	var target, current, etherURL, folderPath, folderState, lastError string
 	var lastAttempt int64
 	var ids [2]int
-	err := a.db.QueryRowContext(ctx, `SELECT target,registration_fingerprint,registration_at,torrent_client,usenet_client,setup_address,setup_path,folder_state FROM arr_download_connections WHERE connection_id=?`, row.ID).Scan(&target, &current, &lastAttempt, &ids[0], &ids[1], &etherURL, &folderPath, &folderState)
+	err := a.db.QueryRowContext(ctx, `SELECT target,registration_fingerprint,registration_at,torrent_client,usenet_client,setup_address,setup_path,folder_state,registration_error FROM arr_download_connections WHERE connection_id=?`, row.ID).Scan(&target, &current, &lastAttempt, &ids[0], &ids[1], &etherURL, &folderPath, &folderState, &lastError)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if !enabled && target == "" {
+	if !enabled && errors.Is(err, sql.ErrNoRows) && (!removing || !row.HandlesDownloads()) {
 		return nil
+	}
+	addresses := a.arrDownloadAddresses(row)
+	fingerprint := arrRegistrationFingerprint(row, addresses, enabled, useUsenet)
+	if !removing && current == fingerprint && lastAttempt != 0 {
+		cleanedUp := !enabled && target == "" && ids == [2]int{} && lastError == ""
+		if cleanedUp || time.Since(time.Unix(lastAttempt, 0)) < 5*time.Minute {
+			return nil
+		}
 	}
 	secret, err := a.arrDownloads.Secret(ctx, row.ID)
 	if err != nil {
 		return err
 	}
-	addresses := a.arrDownloadAddresses(row)
-	fingerprint := arrRegistrationFingerprint(row, addresses, enabled, useUsenet)
-	if !removing && current == fingerprint && time.Since(time.Unix(lastAttempt, 0)) < 5*time.Minute {
-		return nil
-	}
 
-	switch {
-	case target != "" && target != row.URL:
-		err = errors.New("Restore the previous Radarr or Sonarr URL before changing the download client")
-	default:
-		if enabled {
-			folderPath, err = probeArrDownloadFolder(ctx, row, folderPath)
-			folderState = "visible"
-			if err != nil || folderPath == "" {
-				folderState = "missing"
-			}
-			if err != nil {
-				break
-			}
-			// The arr's test calls back into Ether and should see the confirmed mount.
+	if enabled {
+		folderPath, err = probeArrDownloadFolder(ctx, row, folderPath)
+		folderState = "visible"
+		if err != nil || folderPath == "" {
+			folderState = "missing"
+		}
+		if err == nil {
+			// The Arr's test calls back into Ether and should see the confirmed mount.
 			if _, writeErr := a.db.ExecContext(ctx, `UPDATE arr_download_connections SET setup_path=?,folder_state=? WHERE connection_id=?`, folderPath, folderState, row.ID); writeErr != nil {
 				return writeErr
 			}
-			verified, verifyErr := verifyArrDownloadAddress(ctx, row, secret, addresses, useUsenet && folderState == "visible")
-			if verifyErr != nil {
-				err = verifyErr
-				break
+			var verified string
+			verified, err = verifyArrDownloadAddress(ctx, row, secret, addresses, useUsenet && folderState == "visible", ids[:]...)
+			if err == nil {
+				etherURL = verified
 			}
-			etherURL = verified
-			if folderState == "missing" {
-				break
-			}
-			row.DownloadClient.EtherURL = etherURL
-		} else if etherURL != "" {
-			row.DownloadClient.EtherURL = etherURL
 		}
-		// Record the destination before talking to the arr. A lost create
+	}
+	if err == nil && (!enabled || folderState == "visible") {
+		retired, retiredErr := a.retiredArrDownloadClients(ctx, row)
+		if retiredErr != nil {
+			return retiredErr
+		}
+		row.DownloadClient.EtherURL = etherURL
+		// Record the destination before talking to the Arr. A lost create
 		// response can then be reconciled even when the switch was turned off.
 		target = row.URL
 		if _, writeErr := a.db.ExecContext(ctx, `UPDATE arr_download_connections SET target=? WHERE connection_id=?`, target, row.ID); writeErr != nil {
 			return writeErr
 		}
-		err = collections.SyncArrDownloadClients(ctx, row, arrDownloadDefinitions(row, secret), &ids, enabled, useUsenet)
+		err = collections.SyncArrDownloadClients(ctx, row, arrDownloadDefinitions(row, secret), &ids, enabled, useUsenet, retired)
 		if err == nil && !enabled {
-			target = ""
+			target, folderState = "", ""
 		}
 	}
+
 	message := ""
 	if err != nil {
 		message = err.Error()
 	}
-	_, writeErr := a.db.ExecContext(ctx, `UPDATE arr_download_connections SET target=?,registered=?,registration_error=?,registration_at=?,registration_fingerprint=?,torrent_client=?,usenet_client=?,setup_address=?,setup_path=?,folder_state=? WHERE connection_id=?`,
+	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, writeErr := a.db.ExecContext(storeCtx, `UPDATE arr_download_connections SET target=?,registered=?,registration_error=?,registration_at=?,registration_fingerprint=?,torrent_client=?,usenet_client=?,setup_address=?,setup_path=?,folder_state=? WHERE connection_id=?`,
 		target, store.BoolInt(err == nil && enabled && folderState == "visible"), message, time.Now().Unix(), fingerprint, ids[0], ids[1], etherURL, folderPath, folderState, row.ID)
 	return errors.Join(err, writeErr)
+}
+
+// Keep the registration records after removal. They prove which older clients
+// belong to this Ether, even when the old registration never recorded an ID.
+func (a *App) retiredArrDownloadClients(ctx context.Context, row config.ArrIntegration) ([]collections.ArrDownloadClient, error) {
+	active := map[string]bool{row.ID: true}
+	if a.cfg != nil {
+		for _, connection := range a.cfg.Read().ArrIntegrations {
+			active[connection.ID] = true
+		}
+	}
+	rows, err := a.db.QueryContext(ctx, `SELECT connection_id,secret,target,torrent_client,usenet_client FROM arr_download_connections`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var retired []collections.ArrDownloadClient
+	for rows.Next() {
+		var id, secret, target string
+		var torrentID, usenetID int
+		if err := rows.Scan(&id, &secret, &target, &torrentID, &usenetID); err != nil {
+			return nil, err
+		}
+		if active[id] {
+			continue
+		}
+		old := config.ArrIntegration{ID: id, Kind: row.Kind}
+		clients := arrDownloadDefinitions(old, secret)
+		if target == row.URL {
+			clients[0].ID, clients[1].ID = torrentID, usenetID
+		}
+		retired = append(retired, clients...)
+	}
+	return retired, rows.Err()
 }
 
 func arrRegistrationFingerprint(row config.ArrIntegration, addresses []string, enabled, useUsenet bool) string {
@@ -248,7 +288,7 @@ func (a *App) arrDownloadAddresses(row config.ArrIntegration) []string {
 	return addresses
 }
 
-func verifyArrDownloadAddress(ctx context.Context, row config.ArrIntegration, secret string, candidates []string, useUsenet bool) (string, error) {
+func verifyArrDownloadAddress(ctx context.Context, row config.ArrIntegration, secret string, candidates []string, useUsenet bool, trackedIDs ...int) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	for _, candidate := range candidates {
@@ -257,7 +297,7 @@ func verifyArrDownloadAddress(ctx context.Context, row config.ArrIntegration, se
 		}
 		row.DownloadClient.EtherURL = candidate
 		attempt, stop := context.WithTimeout(ctx, 6*time.Second)
-		err := collections.TestArrDownloadClients(attempt, row, arrDownloadDefinitions(row, secret), useUsenet)
+		err := collections.TestArrDownloadClients(attempt, row, arrDownloadDefinitions(row, secret), useUsenet, trackedIDs...)
 		stop()
 		if err == nil {
 			return candidate, nil

@@ -15,7 +15,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+const maxSlotRevisionBytes = 64 << 10
+
+// Older writers accepted compatibility values up to the HTTP header limit.
+// Allow for six bytes of JSON escaping per input byte, plus the other fields.
+const maxLegacySlotRevisionBytes = 8 << 20
 
 type revision struct {
 	Slot          int       `json:"slot,omitempty"`
@@ -28,11 +35,21 @@ type revision struct {
 func readRevision(f *os.File) (revision, *bufio.Reader, error) {
 	var rev revision
 	reader := bufio.NewReader(f)
-	line, err := reader.ReadSlice('\n')
-	if err == nil {
-		err = json.Unmarshal(line, &rev)
+	var line []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(line)+len(chunk) > maxLegacySlotRevisionBytes {
+			return rev, reader, errors.New("save revision is too large")
+		}
+		if err == nil {
+			err = json.Unmarshal(append(line, chunk...), &rev)
+			return rev, reader, err
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return rev, reader, err
+		}
+		line = append(line, chunk...)
 	}
-	return rev, reader, err
 }
 
 func (s *Service) serveStorage(w http.ResponseWriter, r *http.Request, grant ticket, spec StorageSpec, resource string) {
@@ -62,6 +79,10 @@ func (s *Service) serveStorage(w http.ResponseWriter, r *http.Request, grant tic
 			}
 			entries = append(entries, rev)
 		}
+		if status := slotPrecondition(r, "", true); status != 0 {
+			w.WriteHeader(status)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string][]revision{spec.Path: entries})
 		return
@@ -81,6 +102,10 @@ func (s *Service) serveStorage(w http.ResponseWriter, r *http.Request, grant tic
 	case http.MethodGet, http.MethodHead:
 		f, err := os.Open(filename)
 		if errors.Is(err, os.ErrNotExist) {
+			if status := slotPrecondition(r, "", false); status != 0 {
+				w.WriteHeader(status)
+				return
+			}
 			http.NotFound(w, r)
 			return
 		}
@@ -99,6 +124,10 @@ func (s *Service) serveStorage(w http.ResponseWriter, r *http.Request, grant tic
 			return
 		}
 		w.Header().Set("ETag", rev.ETag)
+		if status := slotPrecondition(r, rev.ETag, true); status != 0 {
+			w.WriteHeader(status)
+			return
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Length", strconv.FormatInt(rev.Size, 10))
 		if r.Method == http.MethodGet {
@@ -121,7 +150,7 @@ func (s *Service) mutate(w http.ResponseWriter, r *http.Request, dir, filename s
 			w.WriteHeader(http.StatusUnsupportedMediaType)
 			return
 		}
-		if spec.Compatibility != "" && r.Header.Get("X-Ether-State-Compatibility") != spec.Compatibility {
+		if spec.Compatibility != "" && (!utf8.ValidString(spec.Compatibility) || r.Header.Get("X-Ether-State-Compatibility") != spec.Compatibility) {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
@@ -139,6 +168,16 @@ func (s *Service) mutate(w http.ResponseWriter, r *http.Request, dir, filename s
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		rev = revision{slot, fmt.Sprintf(`"%x"`, randomBytes()), spec.Compatibility, s.now().UTC(), int64(len(body))}
+		header, err := json.Marshal(rev)
+		if err != nil {
+			w.WriteHeader(500)
+			return
+		}
+		if len(header)+1 > maxSlotRevisionBytes {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
 		if err = os.MkdirAll(dir, 0700); err != nil {
 			w.WriteHeader(500)
 			return
@@ -150,8 +189,7 @@ func (s *Service) mutate(w http.ResponseWriter, r *http.Request, dir, filename s
 		}
 		temp = f.Name()
 		defer os.Remove(temp)
-		rev = revision{slot, fmt.Sprintf("\"%x\"", randomBytes()), spec.Compatibility, s.now().UTC(), int64(len(body))}
-		if err = json.NewEncoder(f).Encode(rev); err == nil {
+		if _, err = f.Write(append(header, '\n')); err == nil {
 			_, err = f.Write(body)
 		}
 		if err == nil {
@@ -166,24 +204,17 @@ func (s *Service) mutate(w http.ResponseWriter, r *http.Request, dir, filename s
 	defer s.writes.Unlock()
 	old, err := os.Open(filename)
 	exists := err == nil
+	var current revision
 	if exists {
-		var current revision
 		current, _, err = readRevision(old)
 		old.Close()
-		if err != nil {
-			w.WriteHeader(500)
-			return
-		}
-		if match := r.Header.Get("If-Match"); match != "" && match != "*" && match != current.ETag {
-			w.WriteHeader(http.StatusPreconditionFailed)
-			return
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		w.WriteHeader(500)
 		return
 	}
-	if !exists && r.Header.Get("If-Match") != "" || exists && r.Header.Get("If-None-Match") == "*" {
-		w.WriteHeader(http.StatusPreconditionFailed)
+	if status := slotPrecondition(r, current.ETag, exists); status != 0 {
+		w.WriteHeader(status)
 		return
 	}
 	if r.Method == http.MethodDelete {

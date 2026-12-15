@@ -16,9 +16,8 @@ type SearchCacheRefiller interface {
 	RefillSearchCache(*Title) <-chan struct{}
 }
 
-// WarmupSearchCacheRefiller requests the same bounded search recovery as
-// SearchCacheRefiller for unattended work. Its requests spend the warm-up
-// allowance rather than the viewer detail allowance.
+// WarmupSearchCacheRefiller recovers picker candidates for unattended work
+// from caches and retained evidence.
 type WarmupSearchCacheRefiller interface {
 	RefillWarmupSearchCache(*Title) <-chan struct{}
 }

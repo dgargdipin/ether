@@ -7,7 +7,15 @@ import { mediaUrl, type Preroll } from "./prerolls-api";
 import { videoState, type PlainError } from "./prerolls-copy";
 
 /** A collapsed group of rarely needed controls. */
-export function Disclosure({ label, children }: { label: string; children: ReactNode }) {
+export function Disclosure({
+  label,
+  children,
+  flush = false,
+}: {
+  label: string;
+  children: ReactNode;
+  flush?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const id = useId();
   return (
@@ -29,7 +37,10 @@ export function Disclosure({ label, children }: { label: string; children: React
       {open ? (
         <div
           id={id}
-          className="mt-3 space-y-4 rounded-lg border border-border-subtle bg-bg-subtle p-3"
+          className={cn(
+            "mt-3 space-y-4",
+            !flush && "rounded-lg border border-border-subtle bg-bg-subtle p-3",
+          )}
         >
           {children}
         </div>

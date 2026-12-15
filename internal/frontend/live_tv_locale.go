@@ -33,3 +33,40 @@ func LiveTVNetworkDeniedMessage(host string, languages ...string) string {
 	}
 	return liveTVNetworkDeniedText[locale]
 }
+
+// In playbackErrorLocaleMatcher order.
+var liveTVPlaybackText = [...]struct{ startTimeout, missing string }{
+	{"This channel took too long to start. Try again.", "The provider couldn't find this channel."},
+	{"Dieser Sender hat zu lange zum Starten gebraucht. Versuche es erneut.", "Der Anbieter konnte diesen Sender nicht finden."},
+	{"Este canal tardó demasiado en empezar. Inténtalo de nuevo.", "El proveedor no encontró este canal."},
+	{"Cette chaîne a mis trop de temps à démarrer. Réessayez.", "Le fournisseur n’a pas trouvé cette chaîne."},
+	{"Questo canale ha impiegato troppo tempo ad avviarsi. Riprova.", "Il provider non ha trovato questo canale."},
+	{"このチャンネルの再生開始に時間がかかりすぎました。もう一度お試しください。", "配信元でこのチャンネルが見つかりませんでした。"},
+	{"이 채널을 시작하는 데 시간이 너무 오래 걸렸습니다. 다시 시도하세요.", "제공업체에서 이 채널을 찾을 수 없습니다."},
+	{"Het duurde te lang om dit kanaal te starten. Probeer het opnieuw.", "De aanbieder kon dit kanaal niet vinden."},
+	{"Det tok for lang tid å starte denne kanalen. Prøv igjen.", "Leverandøren fant ikke denne kanalen."},
+	{"Uruchomienie tego kanału trwało zbyt długo. Spróbuj ponownie.", "Dostawca nie znalazł tego kanału."},
+	{"Este canal demorou muito para começar. Tente novamente.", "O provedor não encontrou este canal."},
+	{"Запуск этого канала занял слишком много времени. Попробуйте снова.", "Поставщик не нашёл этот канал."},
+	{"Det tog för lång tid att starta den här kanalen. Försök igen.", "Leverantören kunde inte hitta den här kanalen."},
+	{"Bu kanalın açılması çok uzun sürdü. Tekrar deneyin.", "Sağlayıcı bu kanalı bulamadı."},
+	{"Запуск цього каналу зайняв надто багато часу. Спробуйте ще раз.", "Постачальник не знайшов цей канал."},
+	{"此频道启动时间过长。请重试。", "提供商找不到此频道。"},
+	{"此頻道啟動時間過長。請再試一次。", "供應商找不到此頻道。"},
+	{"Det tog for lang tid at starte denne kanal. Prøv igen.", "Udbyderen kunne ikke finde denne kanal."},
+	{"Tämän kanavan käynnistyminen kesti liian kauan. Yritä uudelleen.", "Palveluntarjoaja ei löytänyt tätä kanavaa."},
+	{"Spuštění tohoto kanálu trvalo příliš dlouho. Zkuste to znovu.", "Poskytovatel tento kanál nenašel."},
+}
+
+func LiveTVPlaybackMessage(code, stage string, languages ...string) string {
+	switch {
+	case code == "timeout" && stage == "owned_start":
+		_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+		return liveTVPlaybackText[locale].startTimeout
+	case code == "provider_channel_missing":
+		_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+		return liveTVPlaybackText[locale].missing
+	default:
+		return ""
+	}
+}

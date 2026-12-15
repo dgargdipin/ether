@@ -11,6 +11,8 @@ import (
 type DiscoveryArtworkSelection struct {
 	Title                                       *core.Title
 	Enabled                                     bool
+	BackdropPath                                string
+	BackdropPinned                              bool
 	PosterVersion, BackdropVersion, LogoVersion string
 }
 
@@ -30,6 +32,8 @@ type DiscoveryRatingsSettings struct {
 
 type DiscoveryWatchlist interface {
 	Hubs(ctx context.Context, viewer *core.User, limit int, language string) ([]core.Hub, error)
+	Contains(ctx context.Context, userID int64, key core.RatingKey) (bool, error)
+	ContainsMany(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]bool, error)
 	RecapsEnabled(ctx context.Context) bool
 	NaturalSearchEnabled(ctx context.Context) bool
 }
@@ -46,6 +50,7 @@ type DiscoveryOverlays interface {
 	CustomPostersEnabled() bool
 	// Ranked decorates already authorized source bytes with a Top 10 rank.
 	Ranked(ctx context.Context, source []byte, rank int, wide bool, widths ...int) ([]byte, string, error)
+	RankedPoster(ctx context.Context, source []byte, rank, width int) ([]byte, string, error)
 	Paths(ctx context.Context, viewer *core.User, t *core.Title, lang string) (string, string)
 	WithSettingsSnapshot(ctx context.Context) context.Context
 	WithArtworkPage(ctx context.Context, keys []core.RatingKey) (context.Context, error)

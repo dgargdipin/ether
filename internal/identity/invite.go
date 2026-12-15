@@ -3,19 +3,28 @@ package identity
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func init() {
 	store.RegisterAfter("identity_invites", "auth")
 	store.Register("identity_invites", 1, `CREATE TABLE identity_invites (hash TEXT PRIMARY KEY, viewer_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);`)
+	store.Register("identity_invites", 2, `CREATE TABLE identity_invite_requests (
+		request_hash TEXT PRIMARY KEY,
+		invite_hash TEXT NOT NULL,
+		viewer_id INTEGER REFERENCES auth_users(id) ON DELETE SET NULL
+	);
+	CREATE INDEX identity_invite_requests_viewer ON identity_invite_requests(viewer_id);`)
 }
 
 // InviteEvent describes an invite lifecycle event. InviteID is a non-secret
@@ -82,7 +91,7 @@ func (i *Invite) Create(ctx context.Context, viewerID int64) (string, error) {
 	secret := base64.RawURLEncoding.EncodeToString(raw[:])
 	hash, _ := secretHash(secret)
 	expires := i.now().Add(i.ttl)
-	res, err := i.db.ExecContext(ctx, `INSERT INTO identity_invites(hash,viewer_id,expires) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM auth_users WHERE id=? AND active=1 AND is_owner=0 AND origin<>'dlna_guest')`, hash, viewerID, expires.UnixMilli(), viewerID)
+	res, err := i.db.ExecContext(ctx, `INSERT INTO identity_invites(hash,viewer_id,expires) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM auth_users WHERE id=? AND active=1 AND is_owner=0 AND origin NOT IN ('dlna_guest','sign_in'))`, hash, viewerID, expires.UnixMilli(), viewerID)
 	if err != nil {
 		return "", err
 	}
@@ -111,7 +120,7 @@ func (i *Invite) Redeem(ctx context.Context, secret string) (string, error) {
 	defer tx.Rollback()
 	now := i.now().UnixMilli()
 	var viewer int64
-	err = tx.QueryRowContext(ctx, `UPDATE identity_invites SET used=1 WHERE hash=? AND used=0 AND expires>? AND EXISTS(SELECT 1 FROM auth_users WHERE id=identity_invites.viewer_id AND active=1 AND is_owner=0 AND origin<>'dlna_guest') RETURNING viewer_id`, hash, now).Scan(&viewer)
+	err = tx.QueryRowContext(ctx, `UPDATE identity_invites SET used=1 WHERE hash=? AND used=0 AND expires>? AND EXISTS(SELECT 1 FROM auth_users WHERE id=identity_invites.viewer_id AND active=1 AND is_owner=0 AND origin NOT IN ('dlna_guest','sign_in')) RETURNING viewer_id`, hash, now).Scan(&viewer)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", core.ErrUnauthorized
 	}
@@ -147,12 +156,36 @@ func (i *Invite) Redeem(ctx context.Context, secret string) (string, error) {
 // CreateViewer creates an owner-managed passwordless viewer and its first
 // invite atomically, so a failed invite cannot leave an unreachable account.
 func (i *Invite) CreateViewer(ctx context.Context, display string) (int64, string, error) {
+	return i.CreateViewerForRequest(ctx, display, "")
+}
+
+var (
+	ErrInvalidInviteRequest  = errors.New("identity: invalid invite request")
+	ErrInviteRequestConflict = errors.New("identity: invite request no longer available")
+)
+
+// CreateViewerForRequest accepts an optional, random 32-byte key encoded as
+// hex. Retrying the same request recovers its result without storing the link
+// secret. Keep the request record even if the invite or viewer is removed.
+func (i *Invite) CreateViewerForRequest(ctx context.Context, display, key string) (int64, string, error) {
 	if len(display) == 0 || len(display) > 128 || strings.TrimSpace(display) != display {
-		return 0, "", errors.New("identity: invalid display")
+		return 0, "", ErrInvalidInviteRequest
 	}
 	var raw [32]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return 0, "", err
+	var requestHash string
+	if key == "" {
+		if _, err := rand.Read(raw[:]); err != nil {
+			return 0, "", err
+		}
+	} else {
+		keyBytes, err := hex.DecodeString(key)
+		if err != nil || len(keyBytes) != len(raw) {
+			return 0, "", ErrInvalidInviteRequest
+		}
+		seed := string(keyBytes)
+		requestID := sha256.Sum256([]byte("ether invite request:" + seed))
+		requestHash = hex.EncodeToString(requestID[:])
+		raw = sha256.Sum256([]byte("ether invite secret:" + seed + display))
 	}
 	secret := base64.RawURLEncoding.EncodeToString(raw[:])
 	hash, _ := secretHash(secret)
@@ -161,6 +194,30 @@ func (i *Invite) CreateViewer(ctx context.Context, display string) (int64, strin
 		return 0, "", err
 	}
 	defer tx.Rollback()
+	if requestHash != "" {
+		result, err := tx.ExecContext(ctx, `INSERT INTO identity_invite_requests(request_hash,invite_hash)
+			VALUES(?,?) ON CONFLICT(request_hash) DO NOTHING`, requestHash, hash)
+		if err != nil {
+			return 0, "", err
+		}
+		inserted, err := result.RowsAffected()
+		if err != nil {
+			return 0, "", err
+		}
+		if inserted == 0 {
+			var existingID int64
+			err := tx.QueryRowContext(ctx, `SELECT r.viewer_id FROM identity_invite_requests r
+				JOIN identity_invites i ON i.hash=r.invite_hash AND i.viewer_id=r.viewer_id
+				WHERE r.request_hash=? AND r.invite_hash=? AND i.expires>?`, requestHash, hash, i.now().UnixMilli()).Scan(&existingID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, "", ErrInviteRequestConflict
+			}
+			if err != nil {
+				return 0, "", err
+			}
+			return existingID, secret, nil
+		}
+	}
 	now := i.now().Unix()
 	expires := i.now().Add(i.ttl)
 	var id int64
@@ -171,6 +228,11 @@ func (i *Invite) CreateViewer(ctx context.Context, display string) (int64, strin
 	_, err = tx.ExecContext(ctx, `INSERT INTO identity_invites(hash,viewer_id,expires) VALUES(?,?,?)`, hash, id, expires.UnixMilli())
 	if err != nil {
 		return 0, "", err
+	}
+	if requestHash != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE identity_invite_requests SET viewer_id=? WHERE request_hash=?`, id, requestHash); err != nil {
+			return 0, "", err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return 0, "", err

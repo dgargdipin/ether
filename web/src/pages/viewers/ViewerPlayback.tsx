@@ -1,15 +1,15 @@
-import { Badge, Button, EmptyState, toast } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, EmptyState, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
 import { History, RotateCcw } from "lucide-react";
 import { useState } from "react";
-import { Link } from "react-router-dom";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { Section } from "../../components/layout";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { viewerName } from "../../components/pickers";
-import { t, tx } from "../../i18n";
+import { t } from "../../i18n";
 import { apiFetch, errorMessage } from "../../lib/api";
 import type { Viewer } from "../../lib/contract";
 import { useAsync } from "../../lib/hooks";
+import { ViewerRecommendationLanguages } from "./ViewerRecommendationLanguages";
 import { FromPlexDefaults } from "./FromPlexDefaults";
 import {
   normalizeRules,
@@ -58,7 +58,15 @@ export function ViewerPlayback({ viewer }: { viewer: Viewer }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
-  if (data.error) return <ErrorPanel error={data.error} onRetry={() => void data.reload()} />;
+  if (data.error)
+    return (
+      <div className="space-y-6">
+        <ErrorPanel error={data.error} onRetry={() => void data.reload()} />
+        <SettingsSection title={t("Languages")}>
+          <ViewerRecommendationLanguages id={id} />
+        </SettingsSection>
+      </div>
+    );
   if (!data.data || !draft) return <LoadingRows rows={4} />;
   const { defaults, rules, memory } = data.data;
   const custom = !sameRules(rules, defaults);
@@ -114,18 +122,6 @@ export function ViewerPlayback({ viewer }: { viewer: Viewer }) {
               {custom ? t("Custom for this viewer") : t("Uses default")}
             </Badge>
           </div>
-          <p className="mt-0.5 text-sm text-fg-muted">
-            {custom
-              ? t("These choices replace the defaults for this viewer.")
-              : tx("Follows {link}. Change anything below to give {name} their own.", {
-                  link: (
-                    <Link to="/playback/audio" className="font-medium text-primary hover:underline">
-                      {t("Playback")}
-                    </Link>
-                  ),
-                  name,
-                })}
-          </p>
         </div>
         {custom ? (
           <Button variant="outline" size="sm" disabled={busy} onClick={() => void restoreDefault()}>
@@ -136,21 +132,16 @@ export function ViewerPlayback({ viewer }: { viewer: Viewer }) {
 
       <FromPlexDefaults viewerId={id} show="tracks" />
 
-      <StreamRulesFields value={draft} onChange={setDraft} disabled={busy} />
+      <StreamRulesFields
+        value={draft}
+        onChange={setDraft}
+        disabled={busy}
+        additionalLanguageRow={<ViewerRecommendationLanguages id={id} />}
+      />
 
-      <Section
-        title={t("Show memory")}
-        description={t(
-          "When this viewer changes tracks, later episodes of that show use the same choice.",
-        )}
-      >
+      <Section title={t("Show memory")}>
         {memory.length === 0 ? (
-          <EmptyState
-            icon={<History />}
-            title={t("No remembered choices")}
-            description={t("Show-specific audio and subtitle picks appear here.")}
-            className="py-6"
-          />
+          <EmptyState icon={<History />} title={t("No remembered choices")} className="py-6" />
         ) : (
           <ul className="divide-y divide-border">
             {memory.map((m) => (

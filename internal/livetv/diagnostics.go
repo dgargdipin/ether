@@ -41,10 +41,21 @@ type TuneError struct {
 	UpstreamStatus int
 	RetryAfter     time.Duration
 	cause          error
+	ownerCause     error
+}
+
+func ownedStartError(code string, err, first error) *TuneError {
+	if first != nil {
+		err = errors.Join(err, first)
+	}
+	return &TuneError{Code: code, Stage: "owned_start", cause: err, ownerCause: first}
 }
 
 func (e *TuneError) Unwrap() error { return e.cause }
 func (e *TuneError) Error() string {
+	if message := frontend.LiveTVPlaybackMessage(e.Code, e.Stage); message != "" {
+		return message
+	}
 	if e.UpstreamStatus > 0 {
 		return fmt.Sprintf("The channel source isn't responding (HTTP %d from the provider).", e.UpstreamStatus)
 	}
@@ -61,8 +72,6 @@ func (e *TuneError) Error() string {
 		return "This Live TV source is cooling down after a failed connection."
 	case "provider_auth":
 		return "The Live TV provider rejected the stream credentials or access."
-	case "provider_channel_missing":
-		return "The Live TV provider could not find this channel."
 	case "provider_rate_limited":
 		return "The Live TV provider is limiting stream requests."
 	case "provider_http":
@@ -173,7 +182,11 @@ func providerResponseError(status int) *TuneError {
 }
 
 func (e *TuneError) LogAttrs() []any {
-	return []any{"failure_code", e.Code, "stage", e.Stage, "upstream_status", e.UpstreamStatus, "retry_after", e.RetryAfter, "inputs", e.Inputs, "blocked_host", e.BlockedHost}
+	attrs := []any{"failure_code", e.Code, "stage", e.Stage, "upstream_status", e.UpstreamStatus, "retry_after", e.RetryAfter, "inputs", e.Inputs, "blocked_host", e.BlockedHost}
+	if e.ownerCause != nil {
+		attrs = append(attrs, "opening_error", e.ownerCause)
+	}
+	return attrs
 }
 
 func (s *Service) logger() *slog.Logger {

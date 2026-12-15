@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -274,5 +276,49 @@ func TestFailedPlanNeverStopsPreexistingSource(t *testing.T) {
 	h.b.Close(ctx)
 	if _, ok := h.playback.Session(source.ID); !ok {
 		t.Fatal("broker shutdown stopped an unowned source")
+	}
+}
+
+func TestFutureReleaseAdmissionSurvivesOpenAndMedia(t *testing.T) {
+	for _, mode := range []string{"pinned", "downloaded", "home release", "unreleased"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newLeaseHarness(t)
+			ctx := t.Context()
+			now := h.b.deps.Now()
+			title := core.Title{Key: h.req.Item, Type: core.TypeMovie, Title: "Future movie", Released: now.Add(24 * time.Hour)}
+			switch mode {
+			case "pinned":
+				h.b.deps.HasPlaybackPin = func(k core.RatingKey) bool { return k == title.Key }
+			case "downloaded":
+				h.b.deps.ArrLibraryDownloaded = func(_ context.Context, k core.RatingKey) bool { return k == title.Key }
+			case "home release":
+				title.HomeReleaseChecked = true
+				title.HomeReleased = now.Add(-time.Hour)
+			}
+			h.b.deps.Lookup = func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+				return &title, nil
+			}
+			plan, err := h.b.Plan(ctx, h.req)
+			if mode == "unreleased" {
+				var unreleased *core.UnreleasedError
+				if !errors.As(err, &unreleased) {
+					t.Fatalf("Plan error = %v, want unreleased", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := h.open(t, plan)
+			path, err := h.b.StartStream(ctx, h.access(), session.ID, frontend.StreamRequest{Format: frontend.StreamDirect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			h.b.ServeMedia(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
+			if rec.Code != http.StatusOK || rec.Body.String() != "source bytes" {
+				t.Fatalf("media returned %d %q", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

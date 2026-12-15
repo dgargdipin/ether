@@ -24,11 +24,12 @@ var ErrForbidden = errors.New("notinterested: viewer or title unavailable")
 // Options supplies the shared database and current authorization checks.
 // Changed is called once after each successful change and never for a no-op.
 type Options struct {
-	DB      *sql.DB
-	Active  func(context.Context, int64) (*core.User, error)
-	Allowed func(context.Context, *core.User, core.RatingKey) bool
-	Changed func(context.Context, int64, core.RatingKey)
-	Now     func() time.Time
+	DB            *sql.DB
+	Active        func(context.Context, int64) (*core.User, error)
+	Allowed       func(context.Context, *core.User, core.RatingKey) bool
+	AllowedTitles func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
+	Changed       func(context.Context, int64, core.RatingKey)
+	Now           func() time.Time
 }
 
 type Service struct {
@@ -189,47 +190,82 @@ func (s *Service) HasMany(ctx context.Context, v *core.User, keys []core.RatingK
 	return out, nil
 }
 
+// EntriesPage reads saved identities for callers that apply current title policy.
+func (s *Service) EntriesPage(ctx context.Context, viewer *core.User, offset, limit int) ([]Entry, bool, error) {
+	active, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return nil, false, err
+	}
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT title_key,added_at FROM notinterested_titles WHERE viewer_id=? ORDER BY added_at DESC,title_key ASC LIMIT ? OFFSET ?`, active.ID, limit+1, offset)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var entries []Entry
+	for rows.Next() {
+		entry, err := scanEntry(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(entries) > limit {
+		return entries[:limit], true, nil
+	}
+	return entries, false, nil
+}
+
+// Entry reads one saved identity for a caller that has authorized the title.
+func (s *Service) Entry(ctx context.Context, viewer *core.User, key core.RatingKey) (Entry, error) {
+	active, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return Entry{}, err
+	}
+	entry, err := scanEntry(s.o.DB.QueryRowContext(ctx, `SELECT title_key,added_at FROM notinterested_titles WHERE viewer_id=? AND title_key=?`, active.ID, key.String()))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Entry{}, core.ErrNotFound
+	}
+	return entry, err
+}
+
+func scanEntry(row interface{ Scan(...any) error }) (Entry, error) {
+	var raw string
+	var added int64
+	if err := row.Scan(&raw, &added); err != nil {
+		return Entry{}, err
+	}
+	key, err := core.ParseRatingKey(raw)
+	if err != nil {
+		return Entry{}, err
+	}
+	return Entry{Key: key, AddedAt: time.Unix(0, added).UTC()}, nil
+}
+
 // List filters before applying limit; hidden titles never appear in the undo UI.
 // A nonpositive limit returns all permitted entries.
 func (s *Service) List(ctx context.Context, v *core.User, limit int) ([]Entry, error) {
-	active, err := s.viewer(ctx, v)
-	if err != nil {
-		return nil, err
+	entries, _, err := s.Snapshot(ctx, v)
+	if limit > 0 && limit < len(entries) {
+		entries = entries[:limit]
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT title_key,added_at FROM notinterested_titles WHERE viewer_id=? ORDER BY added_at DESC,title_key ASC`, active.ID)
-	if err != nil {
-		return nil, err
+	return entries, err
+}
+
+func (s *Service) allowedKeys(ctx context.Context, v *core.User, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	if len(keys) == 0 {
+		return nil, nil
 	}
-	type row struct {
-		key string
-		at  int64
+	if s.o.AllowedTitles != nil {
+		return s.o.AllowedTitles(ctx, v, keys)
 	}
-	var candidates []row
-	for rows.Next() {
-		var candidate row
-		if err := rows.Scan(&candidate.key, &candidate.at); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		candidates = append(candidates, candidate)
+	allowed := make(map[core.RatingKey]bool, len(keys))
+	for _, key := range keys {
+		allowed[key] = s.o.Allowed(ctx, v, key)
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	var entries []Entry
-	for _, candidate := range candidates {
-		key, err := core.ParseRatingKey(candidate.key)
-		if err != nil || !valid(key) || !s.o.Allowed(ctx, active, key) {
-			continue
-		}
-		entries = append(entries, Entry{Key: key, AddedAt: time.Unix(0, candidate.at).UTC()})
-		if limit > 0 && len(entries) >= limit {
-			break
-		}
-	}
-	return entries, nil
+	return allowed, nil
 }
 
 // UndoEntry exposes no title key or metadata when the title is no longer
@@ -266,13 +302,24 @@ func (s *Service) ListUndo(ctx context.Context, v *core.User) ([]UndoEntry, erro
 		return nil, err
 	}
 	result := make([]UndoEntry, 0, len(candidates))
+	keys := make([]core.RatingKey, 0, len(candidates))
 	for _, candidate := range candidates {
 		entry := UndoEntry{Handle: candidate.handle}
-		key, e := core.ParseRatingKey(candidate.key)
-		if e == nil && valid(key) && s.o.Allowed(ctx, active, key) {
+		key, err := core.ParseRatingKey(candidate.key)
+		if err == nil && valid(key) {
 			entry.Key = key
+			keys = append(keys, key)
 		}
 		result = append(result, entry)
+	}
+	allowed, err := s.allowedKeys(ctx, active, keys)
+	if err != nil {
+		return nil, err
+	}
+	for i := range result {
+		if !allowed[result[i].Key] {
+			result[i].Key = 0
+		}
 	}
 	return result, nil
 }

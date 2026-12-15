@@ -124,12 +124,9 @@ func TestBrokerMarksOnlyAViewersPlay(t *testing.T) {
 	}
 }
 
-// Through the Jellyfin routes and the real broker: an informational
-// PlaybackInfo, the lazy stream it hands out (GET and the cold HEAD file
-// probe), the authenticated static stream (the path a WebDAV copy takes
-// too) and a PlaybackInfo that says IsPlayback true all prepare unmarked:
-// Jellyfin/Emby never mark a Play.
-func TestMediaBrowserRoutesNeverMarkAPlay(t *testing.T) {
+// PlaybackInfo starts and media GETs carry Play into preparation through
+// the real broker. Informational requests and HEAD probes stay unmarked.
+func TestMediaBrowserRoutesMarkPlaybackStarts(t *testing.T) {
 	pb := &playMarkPlayback{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 8}}
 	call := mountJellyfin(t, pb)
 	const base = "https://ether.example"
@@ -151,26 +148,26 @@ func TestMediaBrowserRoutesNeverMarkAPlay(t *testing.T) {
 	if w := call("GET", "/Videos/"+ids.RatingKeyGUID(static)+"/stream?Static=true", ""); w.Code != 200 {
 		t.Fatalf("static stream %d %s", w.Code, w.Body.String())
 	}
-	for name, key := range map[string]core.RatingKey{"lazy GET": fetched, "cold HEAD": probed, "static stream": static} {
-		marks := pb.seenFor(key)
-		if len(marks) == 0 {
-			t.Fatalf("%s prepared nothing", name)
-		}
-		for _, m := range marks {
-			if m {
-				t.Fatalf("%s prepared as a viewer's Play: %v", name, marks)
-			}
-		}
-	}
 	if w := call("POST", "/Items/"+ids.RatingKeyGUID(played)+"/PlaybackInfo", `{"IsPlayback":true}`); w.Code != 200 {
 		t.Fatalf("playback PlaybackInfo %d %s", w.Code, w.Body.String())
 	}
-	if marks := pb.seenFor(played); len(marks) == 0 {
-		t.Fatal("playback PlaybackInfo prepared nothing")
-	} else {
-		for _, m := range marks {
-			if m {
-				t.Fatalf("playback PlaybackInfo prepared as a viewer's Play: %v", marks)
+	for _, tc := range []struct {
+		name string
+		key  core.RatingKey
+		want bool
+	}{
+		{"lazy GET", fetched, true},
+		{"cold HEAD", probed, false},
+		{"static stream", static, true},
+		{"playback PlaybackInfo", played, true},
+	} {
+		marks := pb.seenFor(tc.key)
+		if len(marks) == 0 {
+			t.Fatalf("%s prepared nothing", tc.name)
+		}
+		for _, mark := range marks {
+			if mark != tc.want {
+				t.Fatalf("%s prepared with explicit Play %v, want %t", tc.name, marks, tc.want)
 			}
 		}
 	}

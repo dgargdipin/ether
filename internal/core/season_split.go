@@ -9,4 +9,7 @@ type SeasonSplit struct {
 	Length int // catalogue episodes in the part
 	// Titles names the season's episodes by catalogue episode number.
 	Titles map[int]string
+	// RequireTitle is set when broadcast dates suggest a split and the release
+	// must name the episode to confirm that it uses the split.
+	RequireTitle bool
 }

@@ -1,9 +1,6 @@
-import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
-import { cn, toast } from "@braedonsaunders/appkit-ui";
+import { cn } from "@braedonsaunders/appkit-ui";
 import { Scale, ShieldCheck, Zap } from "lucide-react";
-import { useEffect, useState } from "react";
 import { t } from "../../i18n";
-import { api, errorMessage } from "../../lib/api";
 import type { Stability } from "./model";
 
 /** The stability presets, in the order owners choose between them. */
@@ -45,53 +42,25 @@ export function stabilityTitle(value: Stability): string {
 }
 
 /** The server-wide stability choice; each channel can override it. */
-export function StabilityPanel() {
-  const [value, setValue] = useState<Stability | null>(null);
-  const [saving, setSaving] = useState(false);
-  useEffect(() => {
-    const ctl = new AbortController();
-    api
-      .getSection<{ stability?: Stability | "" }>("livetv")
-      .then((r) => {
-        if (!ctl.signal.aborted) setValue(r.value?.stability || "balanced");
-      })
-      .catch(() => {
-        if (!ctl.signal.aborted) setValue("balanced");
-      });
-    return () => ctl.abort();
-  }, []);
-
-  const choose = async (next: Stability) => {
-    if (next === value || saving) return;
-    const previous = value;
-    setValue(next);
-    setSaving(true);
-    try {
-      await api.putSection("livetv", { stability: next });
-      toast.success(t("Stream stability set to {name}", { name: stabilityTitle(next) }), {
-        description: t("Applies the next time a channel starts."),
-      });
-    } catch (e) {
-      setValue(previous);
-      toast.error(t("Couldn't change stream stability"), { description: errorMessage(e) });
-    } finally {
-      setSaving(false);
-    }
-  };
-
+export function StabilityPanel({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: Stability;
+  onChange: (value: Stability) => void;
+  disabled: boolean;
+}) {
   return (
-    <DashboardPanel title={t("Stream stability")} icon={<ShieldCheck size={16} />}>
-      <p className="mb-3 text-xs text-fg-muted">
+    <section className="space-y-3 rounded-xl border border-border bg-surface p-4">
+      <h2 className="text-sm font-semibold">{t("Stream stability")}</h2>
+      <p className="text-sm text-fg-muted">
         {t(
           "How much of each channel Ether keeps in hand, so provider hiccups don't reach the TV. Channels can choose their own.",
-        )}
+        )}{" "}
+        {t("Applies the next time a channel starts.")}
       </p>
-      <div
-        role="radiogroup"
-        aria-label={t("Stream stability")}
-        aria-busy={value === null || saving}
-        className="grid gap-3 lg:grid-cols-3"
-      >
+      <div role="radiogroup" aria-label={t("Stream stability")} className="grid gap-2">
         {STABILITY.map((item) => {
           const selected = value === item.value;
           const Icon = item.icon;
@@ -101,8 +70,8 @@ export function StabilityPanel() {
               type="button"
               role="radio"
               aria-checked={selected}
-              disabled={value === null}
-              onClick={() => void choose(item.value)}
+              disabled={disabled}
+              onClick={() => onChange(item.value)}
               className={cn(
                 "flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors",
                 "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50",
@@ -127,6 +96,6 @@ export function StabilityPanel() {
           );
         })}
       </div>
-    </DashboardPanel>
+    </section>
   );
 }

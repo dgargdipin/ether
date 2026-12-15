@@ -546,6 +546,7 @@ func (m *Manager) Run(ctx context.Context) {
 	defer func() {
 		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		m.flushFetchTraffic(flushCtx)
 		m.flushAdapterCalls(flushCtx)
 	}()
 	defer m.cancelActionJobs("")
@@ -566,6 +567,7 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-inspectorTick.C:
+			m.flushFetchTraffic(ctx)
 			m.flushAdapterCalls(ctx)
 		case <-tick.C:
 			m.runOnce(ctx, lastHealth)
@@ -610,7 +612,9 @@ func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) 
 	for i, r := range recs {
 		if migrated, ok := m.retryPluginSettings(retryCtx, r.ID, true); ok {
 			r = migrated
-			m.syncDescriptors(ctx, r)
+			if err := m.reconcileInstalled(ctx, refreshInstalled(false, []string{r.ID})); err != nil {
+				m.log.Warn("plugins: refresh recovered plugin", "plugin", r.ID, "err", err)
+			}
 		}
 		recs[i] = m.effectiveRecord(r)
 	}

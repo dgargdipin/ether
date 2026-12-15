@@ -36,6 +36,44 @@ func sampleStudioClipDecl() plugins.MediaKindMeta {
 	}
 }
 
+func TestPostgresUnicodePluginTitleAndFilteredPeopleSearch(t *testing.T) {
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
+	if store.DialectOf(db) != store.Postgres {
+		t.Skip("PostgreSQL Unicode search keys")
+	}
+	ctx := t.Context()
+	decl := sampleStudioClipDecl()
+	if _, err := s.UpsertKind(ctx, "generic.clips", 77, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertItems(ctx, "generic.clips", "clip", []core.KindItem{
+		{ID: "root", Level: "channel", Title: "Studio Feed"},
+		{ID: "exact", ParentID: "root", Level: "clip", Title: "ÉTÉ", SortTitle: "Z", Rating: 1,
+			Fields: map[string]json.RawMessage{"cast": json.RawMessage(`[{"name":"ΆΝΝΑ ΟΡΦΑΝΟΥ"}]`)}},
+		{ID: "prefix", ParentID: "root", Level: "clip", Title: "ÉTÉ EN DIRECT", SortTitle: "A", Rating: 8},
+		{ID: "istanbul", ParentID: "root", Level: "clip", Title: "İSTANBUL"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Search(ctx, SearchQuery{LibraryID: 77, Query: "été", Limit: 10})
+	if err != nil || len(page.Items) != 2 || page.Items[0].ID != "exact" {
+		t.Fatalf("title search = %+v, %v, want the exact match first", page, err)
+	}
+	page, err = s.Search(ctx, SearchQuery{LibraryID: 77, Query: "istanbul", Limit: 10})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "istanbul" {
+		t.Fatalf("ASCII-folding title search = %+v, %v, want İSTANBUL", page, err)
+	}
+	policy, err := s.CompilePolicy(ctx, 77, []core.LibraryExclusion{{Action: "hide", MediaType: "mixed", Match: "all",
+		Rules: []core.CollectionRule{{Field: "rating", Op: "gte", Value: json.RawMessage(`9`)}}}}, "show")
+	if err != nil {
+		t.Fatal(err)
+	}
+	people, err := s.SearchPeople(ctx, 77, policy, "άννα", 10, 10)
+	if err != nil || len(people) != 1 || people[0].Name != "ΆΝΝΑ ΟΡΦΑΝΟΥ" {
+		t.Fatalf("filtered people search = %+v, %v", people, err)
+	}
+}
+
 func TestPeopleMigrationAndReindex(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
@@ -193,7 +231,7 @@ func TestPeopleMigrationAndReindex(t *testing.T) {
 
 func TestPeopleSearchTitleFirstRanking(t *testing.T) {
 	ctx := context.Background()
-	svc, _ := openTestService(t, Options{})
+	svc, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 
 	decl := sampleStudioClipDecl()
 	if _, err := svc.UpsertKind(ctx, "generic.clips", 77, decl, false); err != nil {
@@ -264,7 +302,7 @@ func TestPeopleSearchTitleFirstRanking(t *testing.T) {
 
 func TestPersonThumbValidationAndProjection(t *testing.T) {
 	ctx := context.Background()
-	svc, _ := openTestService(t, Options{})
+	svc, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 
 	decl := sampleStudioClipDecl()
 	if _, err := svc.UpsertKind(ctx, "generic.clips", 88, decl, false); err != nil {
@@ -344,7 +382,7 @@ func TestPersonThumbValidationAndProjection(t *testing.T) {
 
 func TestSearchExactTitleRanksHighRatingOverSparseStubs(t *testing.T) {
 	ctx := context.Background()
-	svc, _ := openTestService(t, Options{})
+	svc, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 
 	decl := sampleStudioClipDecl()
 	if _, err := svc.UpsertKind(ctx, "generic.clips", 99, decl, false); err != nil {

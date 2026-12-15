@@ -26,10 +26,14 @@ type ClassInfo struct {
 // Classes lists the device classes in display order.
 func Classes() []ClassInfo {
 	return []ClassInfo{
-		{ID: ClassTV, Name: "TVs & streaming boxes", Aliases: []string{"TV", "Streaming box", "Smart TV", "Apple TV", "Android TV", "Google TV", "Shield", "Fire TV", "Roku", "Chromecast", "Console"}},
+		{ID: ClassTV, Name: "TVs & streaming boxes", Aliases: []string{"TV", "Streaming box", "Smart TV", "Apple TV", "Android TV", "Google TV", "Shield", "Fire TV", "Roku", "Chromecast", "Console", "VR headset", "Meta Quest"}},
 		{ID: ClassMobile, Name: "Phones & tablets", Aliases: []string{"Phone", "Tablet", "Mobile", "iPhone", "iPad", "Android phone", "Android tablet", "Findroid", "Swiftfin", "Streamyfin"}},
 		{ID: ClassComputer, Name: "Computers & browsers", Aliases: []string{"Computer", "Browser", "Desktop", "Laptop", "Mac", "Windows", "Linux", "HTPC", "Kodi", "Web"}},
 	}
+}
+
+func isFireTVIdentity(id Identity) bool {
+	return core.IsFireTV(id.Product, id.Device) || core.IsFireTV("", id.Model)
 }
 
 // Class is the device class of a client: the registry's class record (apps
@@ -41,17 +45,24 @@ func Class(id Identity) string {
 		return c
 	}
 	if c := first("playback", id).Class; c != "" {
+		// Fire TV apps that report plain Android (such as Plezy or Plex for
+		// Android with an AFT* model code) match the generic Android playback
+		// record, but the hardware is a TV box rather than a phone or tablet.
+		if c == ClassMobile && isFireTVIdentity(id) {
+			return ClassTV
+		}
 		return c
 	}
 	switch strings.ToLower(strings.TrimSpace(id.Platform)) {
-	case "tvos", "roku", "webos", "tizen", "xbox", "playstation":
+	case "tvos", "roku", "webos", "tizen", "xbox", "playstation",
+		"android tv", "androidtv", "android-tv", "google tv", "googletv", "google-tv", "fire tv", "firetv", "fire-tv":
 		return ClassTV
 	case "ios", "ipados":
 		return ClassMobile
 	case "macos", "windows", "linux", "desktop":
 		return ClassComputer
 	}
-	if core.IsFireTV(id.Product, id.Device) {
+	if isFireTVIdentity(id) {
 		return ClassTV
 	}
 	return first("policy", id).Class
@@ -126,7 +137,7 @@ func DeviceAliases(name string) []string {
 // record and class, or "" when none fits. Fire TV is recognised by its
 // model codes, which no catalogue identity carries.
 func DeviceType(id Identity) string {
-	if core.IsFireTV(id.Product, id.Device) {
+	if isFireTVIdentity(id) {
 		return "Fire TV"
 	}
 	policy, class := first("policy", id).ID, Class(id)
@@ -147,6 +158,11 @@ func DeviceType(id Identity) string {
 		}
 	}
 	return found
+}
+
+// MetaQuest reports whether the client identity matches the Quest playback profile.
+func MetaQuest(caps core.ClientCaps) bool {
+	return first("playback", Identity{Product: caps.Product, Platform: caps.Platform, Device: caps.Device, DeviceName: caps.DeviceName, Model: caps.Model, Version: caps.Version}).ID == "meta-quest"
 }
 
 // DeviceTypeMatches reports whether a client of device type have fits a
@@ -175,6 +191,17 @@ func DeviceTypeMatches(have, want string) bool {
 // AppID is the opaque id a quality rule uses for a registry app:
 // "<protocol>:<name>".
 func AppID(a App) string { return a.Protocol + ":" + a.Name }
+
+// InfuseJellyfin identifies the products Firecore documents for Jellyfin,
+// including the recorded conformance client.
+func InfuseJellyfin(product string) bool {
+	switch strings.ToLower(strings.TrimSpace(product)) {
+	case "infuse", "infuse-direct", "infuse-library", "infuse-download", "infuse-jellyfin":
+		return true
+	default:
+		return false
+	}
+}
 
 // AppFor is the registry app a client is, by protocol and product, or ""
 // when the registry does not list it.

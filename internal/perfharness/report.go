@@ -3,10 +3,12 @@ package perfharness
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -60,6 +62,33 @@ type statementStat struct {
 	Time  time.Duration `json:"time"`
 }
 
+// IncompleteTraceError describes problems found while reading a trace.
+type IncompleteTraceError struct {
+	Diagnostics []error
+}
+
+func (e *IncompleteTraceError) Error() string {
+	return "incomplete trace: " + errors.Join(e.Diagnostics...).Error()
+}
+
+// MissingTrace checks coverage against the replay, which has the list of
+// requests that received a response. Standalone audits have only the trace.
+func MissingTrace(results []Result, trace map[string]TraceRecord) error {
+	var missing []error
+	for _, result := range results {
+		if result.Tag == "" || result.Skipped != "" || result.Status == 0 {
+			continue
+		}
+		if _, ok := trace[result.Tag]; !ok {
+			missing = append(missing, fmt.Errorf("no trace record for request %q", result.Tag))
+		}
+	}
+	if len(missing) > 0 {
+		return &IncompleteTraceError{Diagnostics: missing}
+	}
+	return nil
+}
+
 func ReadTrace(path string) (map[string]TraceRecord, []TraceRecord, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -70,18 +99,38 @@ func ReadTrace(path string) (map[string]TraceRecord, []TraceRecord, error) {
 	var untagged []TraceRecord
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	var diagnostics []error
+	firstLine := map[string]int{}
+	line := 0
 	for sc.Scan() {
-		var rec TraceRecord
-		if json.Unmarshal(sc.Bytes(), &rec) != nil {
+		line++
+		var rec *TraceRecord
+		if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
+			diagnostics = append(diagnostics, fmt.Errorf("line %d: malformed trace record: %w", line, err))
+			continue
+		}
+		if rec == nil {
+			diagnostics = append(diagnostics, fmt.Errorf("line %d: expected a trace record", line))
 			continue
 		}
 		if rec.Tag == "" {
-			untagged = append(untagged, rec)
+			untagged = append(untagged, *rec)
 			continue
 		}
-		byTag[rec.Tag] = rec
+		if first, ok := firstLine[rec.Tag]; ok {
+			diagnostics = append(diagnostics, fmt.Errorf("line %d: duplicate tag %q (first seen on line %d)", line, rec.Tag, first))
+			continue
+		}
+		firstLine[rec.Tag] = line
+		byTag[rec.Tag] = *rec
 	}
-	return byTag, untagged, sc.Err()
+	if err := sc.Err(); err != nil {
+		diagnostics = append(diagnostics, fmt.Errorf("line %d: cannot read trace: %w", line+1, err))
+	}
+	if len(diagnostics) > 0 {
+		return byTag, untagged, &IncompleteTraceError{Diagnostics: diagnostics}
+	}
+	return byTag, untagged, nil
 }
 
 // row is one endpoint's line in the report.
@@ -114,6 +163,7 @@ type Row struct {
 	Status                    string
 	Fails                     []string
 	Skipped                   string
+	SkipCount                 int
 	Errors                    []string
 	samples                   map[string][]time.Duration
 	queries, writes, rowsRead []int64
@@ -125,30 +175,51 @@ type Row struct {
 // Work is the database work of one request.
 type Work struct {
 	Queries, Rows int64
+	Samples       int
 	DBTime        time.Duration
 }
 
 func (w *Work) max(tr TraceRecord) {
+	w.Samples++
 	w.Queries, w.Rows, w.DBTime = max(w.Queries, tr.Queries), max(w.Rows, tr.Rows), max(w.DBTime, tr.DBTime)
 }
 
-func percentile(ds []time.Duration, p float64) time.Duration {
-	if len(ds) == 0 {
-		return 0
+// Percentile uses nearest rank. See docs/performance.md for the estimator.
+func Percentile[T ~int64](samples []T, p float64) (value T, count int) {
+	if len(samples) == 0 {
+		return 0, 0
 	}
-	s := append([]time.Duration(nil), ds...)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-	i := int(float64(len(s)-1) * p)
-	return s[i]
+	sorted := slices.Clone(samples)
+	slices.Sort(sorted)
+	rank := int(math.Ceil(float64(len(sorted)) * p))
+	return sorted[max(1, rank)-1], len(sorted)
 }
 
-func median64(xs []int64) int64 {
-	if len(xs) == 0 {
-		return 0
+func percentile(samples []time.Duration, p float64) time.Duration {
+	value, _ := Percentile(samples, p)
+	return value
+}
+
+func median64(samples []int64) int64 {
+	value, _ := Percentile(samples, 0.5)
+	return value
+}
+
+func durationSample(d time.Duration, n int) string {
+	if n == 0 {
+		return "– (n=0)"
 	}
-	s := append([]int64(nil), xs...)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-	return s[len(s)/2]
+	if d == 0 {
+		return fmt.Sprintf("0ms (n=%d)", n)
+	}
+	return fmt.Sprintf("%s (n=%d)", ms(d), n)
+}
+
+func countSample(v int64, n int) string {
+	if n == 0 {
+		return "–"
+	}
+	return fmt.Sprint(v)
 }
 
 // summarize groups results by client and step and checks each against its
@@ -174,13 +245,15 @@ func Summarize(results []Result, trace map[string]TraceRecord, order []Client) [
 		if r == nil {
 			continue
 		}
-		if res.Skipped != "" {
+		verdict := res.outcome()
+		if !verdict.attempted {
+			r.SkipCount++
 			r.Skipped = res.Skipped
 			continue
 		}
-		if res.Err != "" {
+		if !verdict.success() {
 			if len(r.Errors) < 3 {
-				r.Errors = append(r.Errors, fmt.Sprintf("%s %d %s", res.Phase, res.Status, res.Err))
+				r.Errors = append(r.Errors, fmt.Sprintf("%s %d %s", res.Phase, res.Status, verdict.failure))
 			}
 			continue
 		}
@@ -233,16 +306,18 @@ func Summarize(results []Result, trace map[string]TraceRecord, order []Client) [
 		check("conc", r.ConcP95, b.Loaded, len(r.samples["concurrent"]))
 		check("bg", r.BgP95, b.Loaded, len(r.samples["background"]))
 		switch {
-		case r.Skipped != "" && len(r.samples) == 0:
-			r.Status = "SKIP"
-		case len(r.Errors) > 0 && len(r.samples) == 0:
+		case len(r.Errors) > 0 && b.Gated:
 			r.Status = "ERROR"
+		case len(r.Errors) > 0:
+			r.Status = "info"
+		case len(r.samples) == 0 && r.SkipCount > 0:
+			r.Status = "SKIP"
+		case len(r.samples) == 0:
+			r.Status = "INCOMPLETE"
 		case !b.Gated:
 			r.Status = "info"
 		case len(r.Fails) > 0:
 			r.Status = "FAIL"
-		case len(r.Errors) > 0:
-			r.Status = "ERROR"
 		default:
 			r.Status = "ok"
 		}
@@ -269,25 +344,39 @@ func WriteReport(w io.Writer, title string, meta []string, rows []*Row) (failed 
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Allocation counts and bytes are process-wide deltas during each request; concurrent background activity may contribute.")
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "| client | step | class | cold | warm p50 | warm p95 | concurrent p95 | busy-writer p95 | queries | writes | rows read | db time | lock wait | allocs | alloc bytes | result |")
-	fmt.Fprintln(w, "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+	fmt.Fprintln(w, "| client | step | class | cold | warm p50 | warm p95 | concurrent p95 | busy-writer p95 | queries | writes | rows read | db time p50 | lock wait max | allocs | alloc bytes | first viewer max | result |")
+	fmt.Fprintln(w, "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
+	if len(rows) == 0 {
+		fmt.Fprintln(w, "Incomplete replay: no steps selected.")
+		failed++
+	}
 	for _, r := range rows {
 		status := r.Status
 		if len(r.Fails) > 0 {
 			status += " " + strings.Join(r.Fails, ", ")
 		}
-		if r.Status == "SKIP" {
-			status += " " + r.Skipped
+		if r.SkipCount > 0 {
+			status += fmt.Sprintf(" (%d skipped: %s)", r.SkipCount, oneLine(r.Skipped))
 		}
 		if len(r.Errors) > 0 {
 			status += " " + strings.ReplaceAll(strings.Join(r.Errors, "; "), "|", "/")
 		}
-		if r.Status == "FAIL" || r.Status == "ERROR" {
+		if r.Status == "FAIL" || r.Status == "ERROR" || r.Status == "INCOMPLETE" {
 			failed++
 		}
-		fmt.Fprintf(w, "| %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %d | %s | %s | %d | %d | %s |\n",
-			r.Client, strings.ReplaceAll(r.Step, "|", "/"), r.Class, ms(r.Cold), ms(r.WarmP50), ms(r.WarmP95), ms(r.ConcP95), ms(r.BgP95),
-			r.Queries, r.Writes, r.Rows, ms(r.DBTime), ms(r.LockWait), r.Allocs, r.AllocBytes, status)
+		workN := len(r.queries)
+		first := durationSample(percentile(r.samples["first"], 1), len(r.samples["first"]))
+		if r.FirstWork.Samples > 0 {
+			first += fmt.Sprintf(", %d queries, %d rows, %s DB", r.FirstWork.Queries, r.FirstWork.Rows,
+				durationSample(r.FirstWork.DBTime, r.FirstWork.Samples))
+		}
+		fmt.Fprintf(w, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			r.Client, strings.ReplaceAll(r.Step, "|", "/"), r.Class,
+			durationSample(r.Cold, len(r.samples["cold"])), durationSample(r.WarmP50, len(r.samples["warm"])),
+			durationSample(r.WarmP95, len(r.samples["warm"])), durationSample(r.ConcP95, len(r.samples["concurrent"])),
+			durationSample(r.BgP95, len(r.samples["background"])),
+			countSample(r.Queries, workN), countSample(r.Writes, workN), countSample(r.Rows, workN),
+			durationSample(r.DBTime, workN), durationSample(r.LockWait, workN), countSample(r.Allocs, workN), countSample(r.AllocBytes, workN), first, status)
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Budgets (p95): ")

@@ -134,7 +134,7 @@ func (r *KindResolver) completeCachedUsenetCheck(pluginID string, probe bool, ca
 	return hit
 }
 
-func (r *KindResolver) checkUsenetCandidate(ctx context.Context, pluginID string, cand core.SourceCandidate, probe bool) (core.UsenetCheckResult, error) {
+func (r *KindResolver) checkUsenetCandidate(ctx context.Context, pluginID string, cand core.SourceCandidate, probe bool, timeoutMS int) (core.UsenetCheckResult, error) {
 	releaseKey := candidateNZBKey(cand)
 	if releaseKey == "" {
 		return core.UsenetCheckResult{}, fmt.Errorf("kindresolver: usenet_check requires an nzbUrl")
@@ -190,7 +190,12 @@ func (r *KindResolver) checkUsenetCandidate(ctx context.Context, pluginID string
 	endWork := beginResolveSourceWork(ctx, workKey)
 	defer endWork()
 
-	raw, joined, err := r.runDetachedSourceFlight(baseCtx, workKey, timeout, func(workCtx context.Context) (any, error) {
+	raw, joined, err := r.runSourceFlight(baseCtx, workKey, timeout, sourceFlightWait{timeoutMS: timeoutMS}, func(workCtx context.Context) (any, error) {
+		// Another flight may have finished between the first cache lookup
+		// and registering this one.
+		if verdict, ok := r.lookupSelectedUsenetCheck(releaseKey, "", "", selector); ok && r.completeCachedUsenetCheck(pluginID, probe, cand, &verdict) {
+			return verdict, nil
+		}
 		checkCtx, cancel := context.WithTimeout(workCtx, usenetCheckTimeout)
 		defer cancel()
 		data, err := r.fetchPluginNZB(checkCtx, rel)
@@ -545,6 +550,11 @@ func (s *usenetObservedSource) MediaCapWaitKnown() bool {
 		return mc.MediaCapWaitKnown()
 	}
 	return false
+}
+
+func (s *usenetObservedSource) UsesUsenetReadCallback() bool {
+	src, ok := s.MediaSource.(core.UsenetArticleSource)
+	return ok && src.UsesUsenetReadCallback()
 }
 
 func (s *usenetObservedSource) Origin() string {

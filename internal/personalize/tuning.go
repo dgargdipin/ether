@@ -113,7 +113,7 @@ func novelty(ts *Taste, t *core.Title) float64 {
 	}
 	best := 0.0
 	for _, g := range normGenres(t.Genres) {
-		best = math.Max(best, ts.Genre[g])
+		best = math.Max(best, ts.genreWeight(g))
 	}
 	return 1 - clamp(best, 0, 1)
 }
@@ -216,10 +216,10 @@ func occasionMult(id string, hc core.HubContext) float64 {
 			return 0.6
 		}
 	case occasionShort:
-		if !hc.Weekend && (hc.Daypart == core.DaypartEvening || hc.Daypart == core.DaypartLate) || hc.Device == core.DeviceMobile {
+		if !hc.Weekend && (hc.Daypart == core.DaypartEvening || hc.Daypart == core.DaypartLate) {
 			return 1.15
 		}
-		if hc.Weekend && hc.Daypart == core.DaypartEvening && hc.Device == core.DeviceTV {
+		if hc.Weekend && hc.Daypart == core.DaypartEvening {
 			return 0.7
 		}
 	}

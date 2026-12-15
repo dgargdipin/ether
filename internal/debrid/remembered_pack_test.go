@@ -103,6 +103,7 @@ func TestRealDebridAmbiguousPackAcquisitionSurvivesRestart(t *testing.T) {
 	// Drop playback payloads and hide the pack from the account's recent
 	// list to exercise the independently persisted account answer.
 	emptyList.Store(true)
+	service.verdictWriter.wg.Wait()
 	if _, err := db.ExecContext(t.Context(), "DELETE FROM debrid_payloads"); err != nil {
 		t.Fatal(err)
 	}
@@ -113,6 +114,7 @@ func TestRealDebridAmbiguousPackAcquisitionSurvivesRestart(t *testing.T) {
 	if err := play(reopened, 3); !errors.Is(err, ErrBlockedFile) || errors.Is(err, ErrBlockedHash) {
 		t.Fatalf("bare 451 classified as %v", err)
 	}
+	reopened.verdictWriter.wg.Wait()
 	if _, err := db.ExecContext(t.Context(), "DELETE FROM debrid_payloads"); err != nil {
 		t.Fatal(err)
 	}

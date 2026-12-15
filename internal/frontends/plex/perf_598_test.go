@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,55 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func explainPlexPlan(t *testing.T, ctx context.Context, db *sql.DB, query string, args ...any) string {
+	t.Helper()
+	if store.DialectOf(db) == store.Postgres {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := tx.QueryContext(ctx, "EXPLAIN "+query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, line)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(lines, "\n")
+	}
+	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(details, " | ")
+}
 
 func TestArtworkPolicyLookupIndexPlanAndParity(t *testing.T) {
 	ctx := context.Background()
@@ -42,52 +92,9 @@ func TestArtworkPolicyLookupIndexPlanAndParity(t *testing.T) {
 
 	// Plan assertion (both SQLite and PostgreSQL): all four partial artwork
 	// indexes are used and catalog_titles is never scanned whole.
-	var plan string
-	if store.DialectOf(db) == store.Postgres {
-		conn, err := db.Conn(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		if _, err := conn.ExecContext(ctx, `SET enable_seqscan = off`); err != nil {
-			t.Fatal(err)
-		}
-		rows, err := conn.QueryContext(ctx, "EXPLAIN "+artworkPolicyLookupSQL, "/p901.jpg", "/p901.jpg", "/p901.jpg", "/p901.jpg")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rows.Close()
-		var lines []string
-		for rows.Next() {
-			var line string
-			if err := rows.Scan(&line); err != nil {
-				t.Fatal(err)
-			}
-			lines = append(lines, line)
-		}
-		plan = strings.Join(lines, "\n")
-		if strings.Contains(plan, "Seq Scan on catalog_titles") {
-			t.Fatalf("unexpected Seq Scan on catalog_titles:\n%s", plan)
-		}
-	} else {
-		rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+artworkPolicyLookupSQL, "/p901.jpg", "/p901.jpg", "/p901.jpg", "/p901.jpg")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rows.Close()
-		var details []string
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				t.Fatal(err)
-			}
-			details = append(details, detail)
-		}
-		plan = strings.Join(details, " | ")
-		if strings.Contains(plan, "SCAN catalog_titles ") {
-			t.Fatalf("unexpected full scan on catalog_titles: %s", plan)
-		}
+	plan := explainPlexPlan(t, ctx, db, artworkPolicyLookupSQL, "/p901.jpg", "/p901.jpg", "/p901.jpg", "/p901.jpg")
+	if strings.Contains(plan, "Seq Scan on catalog_titles") || strings.Contains(plan, "SCAN catalog_titles ") {
+		t.Fatalf("unexpected full scan on catalog_titles:\n%s", plan)
 	}
 	for _, wantIdx := range []string{
 		"catalog_titles_artwork_poster",

@@ -19,7 +19,7 @@ func BenchmarkPagePreviewViewerSwitch(b *testing.B) {
 		b.Fatal(err)
 	}
 	key := core.LibraryPage(2, "recommended")
-	req := core.PagePreviewRequest{Device: core.DeviceWeb, At: testNow}
+	req := core.PagePreviewRequest{At: testNow}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {

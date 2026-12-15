@@ -86,7 +86,7 @@ func TestRepairParityDuplicateDoesNotHideFinalEquation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.release(r)
-	packets := e.recoveryPackets(context.Background(), r, r.repair, core.PriorityReadahead, fetchOpts{noRepair: true}, 4<<20, e.fetchedBytes.Load(), 4)
+	packets := e.recoveryPackets(context.Background(), r, r.repair, core.PriorityReadahead, fetchOpts{noRepair: true, allowance: newRepairAllowance(4 << 20)}, 4)
 	if len(packets) != 4 {
 		t.Fatalf("duplicate hid an available equation: got %d, want 4", len(packets))
 	}
@@ -538,7 +538,7 @@ func TestRepairedGrownTailDoesNotOverlapNextFile(t *testing.T) {
 	if got, err := e2.segmentRaw(ctx, rel, file, 25, core.PriorityLive, fo); err != nil || !bytes.Equal(got.data, video[24*5120:]) {
 		t.Fatalf("reopened cache lost the repaired tail (error: %v)", err)
 	}
-	if got, ok := e2.cachedSegment(cacheID, 25, next, 0); !ok || !bytes.Equal(got.data, nextHead.data) {
+	if got, ok := e2.cachedSegment(context.Background(), cacheID, 25, next, 0); !ok || !bytes.Equal(got.data, nextHead.data) {
 		t.Fatal("repair changed the next file's original disk key")
 	}
 }

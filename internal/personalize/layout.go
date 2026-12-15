@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-
-	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // ValidationError lists problems with an owner-supplied document (Home
@@ -49,11 +47,9 @@ func (e *ValidationError) orNil() error {
 	return e
 }
 
-var validDevices = map[string]bool{core.DeviceTV: true, core.DeviceMobile: true, core.DeviceWeb: true, core.DeviceDesktop: true}
-
 type decision struct {
 	hidden, pinned bool
-	// repeats: the row keeps titles other rows show (RowPolicy.ShowRepeats).
+	// repeats: the row keeps titles other rows show (the default).
 	repeats  bool
 	position int
 }

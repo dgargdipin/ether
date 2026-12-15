@@ -38,7 +38,7 @@ func (v *blockedValidator) Account(ctx context.Context, _ string) (*plextv.Accou
 	return &plextv.Account{ID: 100, Username: "viewer"}, nil
 }
 
-func (v *blockedValidator) HasServer(ctx context.Context, _ string) (bool, error) {
+func (v *blockedValidator) HasServer(ctx context.Context, _ string, _, _ int64) (bool, error) {
 	return true, v.wait(ctx, "resources")
 }
 
@@ -134,7 +134,9 @@ func (v *acceptingValidator) Account(context.Context, string) (*plextv.Account, 
 	v.calls++
 	return &plextv.Account{ID: 100}, nil
 }
-func (v *acceptingValidator) HasServer(context.Context, string) (bool, error) { return true, nil }
+func (v *acceptingValidator) HasServer(context.Context, string, int64, int64) (bool, error) {
+	return true, nil
+}
 func TestPlexRejectsSurfaceGrantBeforeValidation(t *testing.T) {
 	s, _, _ := setup(t)
 	v := &acceptingValidator{}

@@ -34,9 +34,15 @@ type goneRig struct {
 
 	mu          sync.Mutex
 	openStatus  map[string]int
+	streamState map[string]int // HTTP status of a release's stream URL (200 when absent)
 	excludes    [][]string
 	hostRefused [][]string
 	answer      func(exclude []string) []string // release ids offered, given client.exclude
+
+	// Optional overrides, set by a rig option before the plugin is built.
+	mkSource func(id string) core.PlayableSource // default goneSource
+	engine   core.Engine                         // default kindFailoverEngine
+	indexer  core.Indexer                        // default none
 }
 
 func goneSource(id string) core.PlayableSource {
@@ -49,10 +55,20 @@ func goneSource(id string) core.PlayableSource {
 	}
 }
 
-func newGoneRig(t *testing.T) *goneRig {
+func newGoneRig(t *testing.T, opts ...func(*goneRig)) *goneRig {
 	t.Helper()
-	g := &goneRig{openStatus: map[string]int{}, viewer: &core.Viewer{ID: 1, IsOwner: true}}
+	g := &goneRig{openStatus: map[string]int{}, streamState: map[string]int{}, viewer: &core.Viewer{ID: 1, IsOwner: true}, mkSource: goneSource, engine: kindFailoverEngine{}}
+	for _, o := range opts {
+		o(g)
+	}
 	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		st := g.streamState[strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), ".flac")]
+		g.mu.Unlock()
+		if st != 0 {
+			http.Error(w, "stream status", st)
+			return
+		}
 		w.Header().Set("Content-Type", "audio/flac")
 		_, _ = w.Write([]byte("audio:" + r.URL.Path))
 	}))
@@ -84,7 +100,7 @@ func newGoneRig(t *testing.T) *goneRig {
 			g.mu.Unlock()
 			var resp core.KindResolveResponse
 			for _, id := range ids {
-				resp.Sources = append(resp.Sources, goneSource(id))
+				resp.Sources = append(resp.Sources, g.mkSource(id))
 			}
 			resp.TTLSec = 600
 			raw, _ := json.Marshal(resp)
@@ -145,8 +161,8 @@ func newGoneRig(t *testing.T) *goneRig {
 	}
 	g.kr = adapters.NewKindResolver(adapters.KindResolverDeps{
 		Manager: g.h.mgr, Libraries: g.h.libs, Items: g.h.items, Blobs: g.h.blobs, Catalog: g.h.catalog,
-		Engine: kindFailoverEngine{},
-		HTTP:   httpClient, Now: func() time.Time { return time.Unix(1_800_000_000, 0) }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Engine: g.engine, Indexer: g.indexer,
+		HTTP: httpClient, Now: func() time.Time { return time.Unix(1_800_000_000, 0) }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	t.Cleanup(g.kr.Close)
 	item, _, err := g.h.items.GetByExternal(ctx, pluginID, "recordings", "t1")
@@ -155,6 +171,12 @@ func newGoneRig(t *testing.T) *goneRig {
 	}
 	g.item = item
 	return g
+}
+
+func (g *goneRig) setStreamStatus(id string, st int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.streamState[id] = st
 }
 
 func (g *goneRig) setStatus(id string, st int) {
@@ -334,5 +356,67 @@ func TestSavedWinnerTransientFailureIsNotRefused(t *testing.T) {
 	}
 	if len(g.excludes[0]) != 0 || len(g.hostRefused[0]) != 0 {
 		t.Fatalf("resolve exclude %v host_refused %v, want none", g.excludes[0], g.hostRefused[0])
+	}
+}
+
+// A stream URL that answers 410 or 404 during the open probe is the plugin's
+// refusal: the release is excluded and the plugin re-asked in the same press.
+func TestPluginStreamGoneIsRefusedAndReasked(t *testing.T) {
+	for _, status := range []int{410, 404} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			g := newGoneRig(t)
+			g.answer = answerUnlessExcluded
+			g.setStreamStatus("A", status)
+			if got := g.press(t); got != "audio:/B.flac" {
+				t.Fatalf("served %q, want B", got)
+			}
+			if n := g.resolveCalls(); n != 2 {
+				t.Fatalf("resolve calls = %d, want 2", n)
+			}
+			if !slices.Contains(g.excludes[1], "A") || !slices.Contains(g.hostRefused[1], "A") {
+				t.Fatalf("re-ask exclude %v host_refused %v, want A in both", g.excludes[1], g.hostRefused[1])
+			}
+		})
+	}
+}
+
+// A stream URL that answers 503 is transient: no refusal, no re-ask.
+func TestPluginStreamUnavailableIsNotRefused(t *testing.T) {
+	g := newGoneRig(t)
+	g.answer = func([]string) []string { return []string{"A"} }
+	g.setStreamStatus("A", 503)
+	if m, err := g.kr.OpenKindExcluding(context.Background(), g.viewer, g.item.Key, nil, nil); err == nil {
+		m.Closer.Close()
+		t.Fatal("open succeeded, want failure")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.excludes) != 1 || len(g.excludes[0]) != 0 || len(g.hostRefused[0]) != 0 {
+		t.Fatalf("resolve calls %v host_refused %v, want one call with none", g.excludes, g.hostRefused)
+	}
+}
+
+// A Part id issued for release A reaches the resolver after the decision of the
+// same press opened B (A refused, forgotten). Preferring A fails again again (here the plugin's 404 on A, in the traced case ErrNotAvailable); the automatic open serves the saved winner B with no new
+// /resolve.
+func TestStaleIssuedReleaseNeedsAutomaticOpen(t *testing.T) {
+	g := newGoneRig(t)
+	g.answer = answerUnlessExcluded
+	g.setStatus("A", 404)
+	if got := g.press(t); got != "audio:/B.flac" {
+		t.Fatalf("decision served %q, want B", got)
+	}
+	if g.savedID(t) != "B" {
+		t.Fatalf("saved winner = %q, want B", g.savedID(t))
+	}
+	if _, err := g.kr.OpenKindSource(context.Background(), g.viewer, g.item.Key, "A", nil); err == nil {
+		t.Fatal("open stale A succeeded, want a failure")
+	}
+	before := g.resolveCalls()
+	if got := g.press(t); got != "audio:/B.flac" {
+		t.Fatalf("automatic open served %q, want B", got)
+	}
+	if n := g.resolveCalls(); n != before {
+		t.Fatalf("automatic open ran %d new /resolve calls, want 0", n-before)
 	}
 }

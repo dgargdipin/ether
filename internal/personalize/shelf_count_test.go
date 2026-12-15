@@ -35,10 +35,44 @@ func TestShelfIdentitySurvivesSmallCardWindows(t *testing.T) {
 				})
 			}
 			// A genuine shortage still suppresses the row at the normal window.
+			full := row.items
 			row.items = row.items[:3]
 			rows := run(emptyModel(row), func(a *assembly) { a.limit = 12; a.minRow = 12 })
 			if len(rows) != 1 || !rows[0].Hidden || rows[0].EmptyReason != "minimum-size" || rows[0].EmptyCount != 3 || rows[0].MinimumCount != 12 {
 				t.Fatalf("expected a hidden shelf with its actual and minimum counts: %+v", rows)
+			}
+			row.items = full[:spec.minimum]
+			row.coldHome = false
+			slot := prow(KindPickedByEther, core.PlacementAuto, 0)
+			page := rpage(core.PageHome, slot)
+			page.ListOrder = true
+			candidates := []*candRow{row}
+			for n := 1; n < 5; n++ {
+				extra := prow(KindPickedByEther, core.PlacementAuto, 0)
+				extra.ID = fmt.Sprintf("rslot%d", n)
+				page.Rows = append(page.Rows, extra)
+				// All of these real genre rows share titles and the usual
+				// showcase cap. Spare slots can still use different shelves.
+				showcase := testRow(KindShowcase, fmt.Sprintf("showcase.genre%d", n), row.items)
+				showcase.group = "0"
+				candidates = append(candidates, showcase)
+			}
+			for _, viewer := range []int64{0, 1} {
+				pl := compilePage(page, true, viewer, nil)
+				rows := run(emptyModel(candidates...), func(a *assembly) {
+					a.user.ID, a.plan, a.limit, a.minRow = viewer, pl, 12, 12
+				})
+				got := arrangePage(rows, pl, viewer, core.HubContext{}, 20)
+				if len(got) != len(page.Rows) {
+					t.Fatalf("viewer %d: expected all slots to fill, got %v", viewer, pageVisibleIDs(got))
+				}
+				titles := make(map[string]bool)
+				for i, row := range got {
+					if row.Hidden || row.RowID != page.Rows[i].ID || titles[row.Title] || len(row.Items) != spec.minimum {
+						t.Fatalf("viewer %d: expected a distinct shelf in slot %d, got %+v", viewer, i+1, row)
+					}
+					titles[row.Title] = true
+				}
 			}
 		})
 	}
@@ -170,6 +204,8 @@ func TestLibraryRecommendationDraftInvalidatesRememberedRows(t *testing.T) {
 		}
 	}
 	install(2, discovery, top10, trending)
+	// All clients share the first warm model for a minute.
+	hc.Now = hc.Now.Add(time.Minute)
 	if got := e.RecommendationRevision(viewer.ID); got != 2 {
 		t.Fatalf("installed revision = %d", got)
 	}
@@ -186,7 +222,7 @@ func TestLibraryRecommendationDraftInvalidatesRememberedRows(t *testing.T) {
 			t.Fatalf("wide request returned %d cards for %s, want 50", len(got[2].Items), got[2].ID)
 		}
 	}
-	preview, err := e.PreviewPage(ctx, viewer, core.LibraryPage(1, "recommended"), core.PagePreviewRequest{Device: core.DeviceWeb, At: testNow})
+	preview, err := e.PreviewPage(ctx, viewer, core.LibraryPage(1, "recommended"), core.PagePreviewRequest{At: hc.Now})
 	if err != nil {
 		t.Fatal(err)
 	}

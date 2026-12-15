@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/state"
@@ -282,6 +283,9 @@ func (c *pluginCursorCache) dropOffset(key pluginCursorKey) {
 }
 
 func filterMediaType(lib core.Library) core.MediaType {
+	if lib.Source == core.LibraryLocalFolders {
+		return lib.MediaType
+	}
 	if lib.MediaType != "" {
 		return lib.MediaType
 	}
@@ -312,9 +316,16 @@ func (s *Service) publishedLibrary(ctx context.Context, lib core.Library) (core.
 		return s.presentLibrary(lib.Present, mt)
 	case core.LibraryCatalog:
 		return s.presentLibrary(lib.Present, filterMediaType(lib))
-	case core.LibraryCollection:
-		return s.presentLibrary(lib.Present, filterMediaType(lib))
-	case core.LibraryPlugin:
+	case core.LibraryLocalFolders:
+		mt, native, ok := s.presentLibrary(lib.Present, lib.MediaType)
+		if ok && lib.MediaType == "" {
+			mt = ""
+		}
+		return mt, native, ok
+	case core.LibraryCollection, core.LibraryPlugin:
+		if !lib.IsPluginBacked() {
+			return s.presentLibrary(lib.Present, filterMediaType(lib))
+		}
 		if s.d.PluginLibraries == nil || !s.d.PluginLibraries.IsPluginLibraryActive(ctx, lib) {
 			return "", "", false
 		}
@@ -423,6 +434,15 @@ func (s *Service) storedViews(ctx context.Context, v *core.User) ([]frontend.Vie
 		if !ok {
 			continue
 		}
+		if v != nil && v.MaxContentRating != "" {
+			present, err := s.libraryHasRatedItems(ctx, v, lib, mt)
+			if err != nil {
+				return nil, err
+			}
+			if !present {
+				continue
+			}
+		}
 		revision := ""
 		if !lib.UpdatedAt.IsZero() {
 			revision = lib.UpdatedAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00")
@@ -441,7 +461,7 @@ func (s *Service) storedViews(ctx context.Context, v *core.User) ([]frontend.Vie
 			Subset:             libraryIsRuleSubset(lib),
 			TabsCustomized:     lib.TabsCustomized,
 		}
-		if lib.Source == core.LibraryPlugin {
+		if lib.IsPluginBacked() {
 			if pres, hasPres := s.d.PluginLibraries.(PluginPresentationLibraries); hasPres {
 				if p, ok := pres.Presentation(ctx, lib); ok {
 					view.Media = p.Media
@@ -471,9 +491,20 @@ func (s *Service) storedViews(ctx context.Context, v *core.User) ([]frontend.Vie
 			view.Card = lib.EffectiveCardShape("")
 			srcTabs := lib.Tabs
 			if !lib.TabsCustomized {
-				srcTabs = core.DefaultCatalogueTabs()
+				if lib.Source == core.LibraryLocalFolders {
+					srcTabs = core.DefaultLocalFoldersTabs()
+				} else {
+					srcTabs = core.DefaultCatalogueTabs()
+				}
 			}
 			view.Tabs = libraryTabsToViewTabs(srcTabs, defaultCatalogueSortIDs, true)
+			if lib.Source == core.LibraryLocalFolders {
+				view.ListLevels = []string{"folder"}
+				view.KindLevels = []core.KindLevelView{
+					{Key: "folder", Label: "Folders", Media: core.MediaClassVideo, Role: string(core.MediaRoleCollection)},
+					{Key: "video", Label: "Videos", Parent: "folder", Media: core.MediaClassVideo, Role: string(core.MediaRoleItem)},
+				}
+			}
 		}
 		for _, tab := range lib.Tabs {
 			if tab.Hidden && tab.Kind == core.TabLibrary {
@@ -485,13 +516,42 @@ func (s *Service) storedViews(ctx context.Context, v *core.User) ([]frontend.Vie
 	return out, nil
 }
 
+func (s *Service) libraryHasRatedItems(ctx context.Context, v *core.User, lib core.Library, mt core.MediaType) (bool, error) {
+	if lib.IsPluginBacked() {
+		if reader, ok := s.d.PluginLibraries.(interface {
+			HasRatedItems(context.Context, core.Library, string) (bool, error)
+		}); ok {
+			return reader.HasRatedItems(core.WithCatalogViewer(ctx, v), lib, v.MaxContentRating)
+		}
+		return true, nil
+	}
+	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
+		return false, nil
+	}
+	if s.d.HasBrowsable == nil {
+		return true, nil
+	}
+	f := s.libraryBrowseFilter(ctx, v, lib, core.Filter{Type: mt, MaxContentRating: v.MaxContentRating})
+	present, err := s.d.HasBrowsable(ctx, f)
+	if err != nil || present {
+		return present, err
+	}
+	if lib.Source == core.LibraryLocalFolders && s.d.LocalPersonal != nil && (v.MaxContentRating == "" || !contentrating.EnforceExceeds(contentrating.EffectiveEnforcement("", "", false, nil), v.MaxContentRating)) {
+		n, perr := s.d.LocalPersonal.Count(ctx, v, lib)
+		if perr == nil && n > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // libraryIsRuleSubset reports whether lib narrows a broader canonical catalogue
 // with rules, a hide default, narrower sources, or a collection.
 func libraryIsRuleSubset(lib core.Library) bool {
 	if core.IsBuiltinLibrary(lib.ID) || lib.Source == core.LibraryPlugin {
 		return false
 	}
-	if lib.Source == core.LibraryCollection {
+	if lib.Source == core.LibraryCollection || lib.Source == core.LibraryLocalFolders {
 		return true
 	}
 	if lib.Source != core.LibraryCatalog {
@@ -513,17 +573,22 @@ func libraryIsRuleSubset(lib core.Library) bool {
 }
 
 func (s *Service) allowedFilterLibraries(ctx context.Context, v *core.User) []core.Library {
+	libs, _ := s.readFilterLibraries(ctx, v)
+	return libs
+}
+
+func (s *Service) readFilterLibraries(ctx context.Context, v *core.User) ([]core.Library, error) {
 	if s.d.PluginLibraries == nil || v == nil {
-		return nil
+		return nil, nil
 	}
-	libs, err := reqmemo.Do(ctx, "experience:filterlibs:"+strconv.FormatInt(v.ID, 10), func() ([]core.Library, error) {
+	return reqmemo.Do(ctx, "experience:filterlibs:"+strconv.FormatInt(v.ID, 10), func() ([]core.Library, error) {
 		all, err := s.d.PluginLibraries.Libraries(ctx)
 		if err != nil {
 			return nil, err
 		}
 		var out []core.Library
 		for _, lib := range all {
-			if !lib.Hidden && (lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection && lib.CollectionID > 0) && v.AllowsLibrary(lib.ID) {
+			if !lib.Hidden && (lib.Source == core.LibraryCatalog || lib.Source == core.LibraryLocalFolders || lib.Source == core.LibraryCollection && lib.CollectionID > 0) && v.AllowsLibrary(lib.ID) {
 				if _, _, ok := s.publishedLibrary(ctx, lib); ok {
 					out = append(out, lib)
 				}
@@ -531,10 +596,6 @@ func (s *Service) allowedFilterLibraries(ctx context.Context, v *core.User) []co
 		}
 		return out, nil
 	})
-	if err != nil {
-		return nil
-	}
-	return libs
 }
 
 func withoutSectionCheck(vis Visibility) Visibility {
@@ -546,25 +607,38 @@ func withoutSectionCheck(vis Visibility) Visibility {
 // its canonical built-in library or an allowed, published filter library whose
 // saved predicate matches the title (or its parent show for seasons/episodes).
 func (s *Service) sectionOrFilterAllowed(ctx context.Context, v *core.User, title *core.Title, sectionFor func(core.MediaType) (int, bool)) bool {
+	ok, _ := s.readSectionOrFilterAllowed(ctx, v, title, sectionFor)
+	return ok
+}
+
+func (s *Service) readSectionOrFilterAllowed(ctx context.Context, v *core.User, title *core.Title, sectionFor func(core.MediaType) (int, bool)) (bool, error) {
 	if title == nil || sectionFor == nil {
-		return false
+		return false, nil
 	}
+	var readErr error
 	id, ok := sectionFor(title.Type)
 	if ok && SectionAllowed(v, id) {
 		if s.d.PluginLibraries == nil {
-			return true
+			return true, nil
 		}
 		// Ensure the canonical built-in library itself has not been hidden on this protocol.
-		if lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id)); err == nil {
+		lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id))
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			readErr = err
+		}
+		if err == nil {
 			_, _, pub := s.publishedLibrary(ctx, lib)
 			if pub && lib.Source == core.LibraryBuiltin {
-				return true
+				return true, nil
 			}
 		}
 	}
-	filterLibs := s.allowedFilterLibraries(ctx, v)
+	filterLibs, err := s.readFilterLibraries(ctx, v)
+	if err != nil {
+		return false, err
+	}
 	if len(filterLibs) == 0 {
-		return false
+		return false, readErr
 	}
 	// A published, unrestricted TMDB source includes remote search summaries
 	// as well as stored rows. Requiring a row here both hides those summaries
@@ -583,47 +657,57 @@ func (s *Service) sectionOrFilterAllowed(ctx context.Context, v *core.User, titl
 			continue
 		}
 		if len(lib.Sources) == 0 {
-			return true
+			return true, nil
 		}
 		for _, source := range lib.Sources {
 			if kind == core.TypeMovie && source == "tmdb-movies" || kind == core.TypeShow && source == "tmdb-tv" {
-				return true
+				return true, nil
 			}
 		}
 	}
 	target := title
 	if (title.Type == core.TypeSeason || title.Type == core.TypeEpisode) && title.ShowKey != 0 && s.d.CachedGet != nil {
-		if show, err := s.d.CachedGet(ctx, title.ShowKey); err == nil && show != nil {
-			target = show
-		} else {
-			return false
+		show, err := s.d.CachedGet(ctx, title.ShowKey)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return false, err
 		}
+		if err != nil || show == nil {
+			return false, readErr
+		}
+		target = show
 	}
 	for _, lib := range filterLibs {
 		wantType := filterMediaType(lib)
-		if target.Type != wantType {
+		if wantType != "" && target.Type != wantType {
 			continue
 		}
 		if lib.Source == core.LibraryCollection {
 			// A collection's shared membership is a semi-join, one indexed
 			// read per collection library for the title's key.
 			ok, err := s.d.PluginLibraries.MemberOf(ctx, lib, target.Key)
-			if err != nil {
-				continue
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
+				readErr = err
 			}
-			if ok {
-				return true
+			if err == nil && ok {
+				return true, nil
 			}
 			continue
 		}
 		// Membership includes sources and the visible policy in one indexed read.
-		member, err := s.d.PluginLibraries.MemberOf(ctx, lib, target.Key)
+		membershipKey := target.Key
+		if lib.ArrBacked() || lib.Source == core.LibraryLocalFolders {
+			membershipKey = title.Key
+		}
+		member, err := s.d.PluginLibraries.MemberOf(ctx, lib, membershipKey)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			readErr = err
+		}
 		if err == nil && member {
-			return true
+			return true, nil
 		}
 
 	}
-	return false
+	return false, readErr
 }
 
 // sectionOrFilterAllowedBatch is sectionOrFilterAllowed evaluated across a
@@ -634,9 +718,20 @@ func (s *Service) sectionOrFilterAllowedBatch(ctx context.Context, v *core.User,
 }
 
 func (s *Service) sectionOrFilterAllowedBatchWithParents(ctx context.Context, v *core.User, titles []core.Title, sectionFor func(core.MediaType) (int, bool), readParents parentTitleReader) map[core.RatingKey]bool {
+	allowed, _ := s.readSectionOrFilterAllowedBatch(ctx, v, titles, sectionFor, readParents)
+	return allowed
+}
+
+func (s *Service) readSectionOrFilterAllowedBatch(ctx context.Context, v *core.User, titles []core.Title, sectionFor func(core.MediaType) (int, bool), readParents parentTitleReader) (map[core.RatingKey]bool, error) {
 	allowed := make(map[core.RatingKey]bool, len(titles))
+	var readErr error
+	recordError := func(err error) {
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			readErr = err
+		}
+	}
 	if sectionFor == nil || len(titles) == 0 {
-		return allowed
+		return allowed, readErr
 	}
 	builtinOK := map[core.MediaType]bool{}
 	builtinChecked := map[core.MediaType]bool{}
@@ -653,7 +748,9 @@ func (s *Service) sectionOrFilterAllowedBatchWithParents(ctx context.Context, v 
 			builtinOK[typ] = true
 			return true
 		}
-		if lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id)); err == nil {
+		lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id))
+		recordError(err)
+		if err == nil {
 			_, _, pub := s.publishedLibrary(ctx, lib)
 			if pub && lib.Source == core.LibraryBuiltin {
 				builtinOK[typ] = true
@@ -665,7 +762,7 @@ func (s *Service) sectionOrFilterAllowedBatchWithParents(ctx context.Context, v 
 
 	var remaining []int
 	for i := range titles {
-		if titles[i].Key.IsPluginKey() {
+		if titles[i].Key.IsPluginKey() || s.IsLocalPersonalKey(titles[i].Key) {
 			continue
 		}
 		if checkBuiltin(titles[i].Type) {
@@ -675,11 +772,12 @@ func (s *Service) sectionOrFilterAllowedBatchWithParents(ctx context.Context, v 
 		}
 	}
 	if len(remaining) == 0 {
-		return allowed
+		return allowed, readErr
 	}
-	filterLibs := s.allowedFilterLibraries(ctx, v)
+	filterLibs, err := s.readFilterLibraries(ctx, v)
+	recordError(err)
 	if len(filterLibs) == 0 {
-		return allowed
+		return allowed, readErr
 	}
 	unrestrictedKind := map[core.MediaType]bool{}
 	for _, lib := range filterLibs {
@@ -723,23 +821,23 @@ func (s *Service) sectionOrFilterAllowedBatchWithParents(ctx context.Context, v 
 		}
 	}
 	if len(needMember) == 0 {
-		return allowed
+		return allowed, readErr
 	}
 
 	shows := map[core.RatingKey]core.Title{}
 	if len(parentKeys) > 0 {
 		switch {
 		case readParents != nil:
-			if m, err := readParents(ctx, parentKeys); err == nil {
-				shows = m
-			}
+			shows, err = readParents(ctx, parentKeys)
+			recordError(err)
 		case s.d.CachedGetMany != nil:
-			if m, err := s.d.CachedGetMany(ctx, parentKeys); err == nil {
-				shows = m
-			}
+			shows, err = s.d.CachedGetMany(ctx, parentKeys)
+			recordError(err)
 		case s.d.CachedGet != nil:
 			for _, pk := range parentKeys {
-				if show, err := s.d.CachedGet(ctx, pk); err == nil && show != nil {
+				show, err := s.d.CachedGet(ctx, pk)
+				recordError(err)
+				if err == nil && show != nil {
 					shows[pk] = *show
 				}
 			}
@@ -770,43 +868,60 @@ func (s *Service) sectionOrFilterAllowedBatchWithParents(ctx context.Context, v 
 	})
 	for _, lib := range filterLibs {
 		wantType := filterMediaType(lib)
+		perChild := lib.ArrBacked() || lib.Source == core.LibraryLocalFolders
 		var unchecked []core.RatingKey
 		seenTarget := map[core.RatingKey]bool{}
 		for _, ref := range refs {
-			if allowed[ref.titleKey] || ref.targetType != wantType || seenTarget[ref.targetKey] {
+			if allowed[ref.titleKey] || (wantType != "" && ref.targetType != wantType) {
 				continue
 			}
-			seenTarget[ref.targetKey] = true
-			unchecked = append(unchecked, ref.targetKey)
+			mKey := ref.targetKey
+			if perChild {
+				mKey = ref.titleKey
+			}
+			if seenTarget[mKey] {
+				continue
+			}
+			seenTarget[mKey] = true
+			unchecked = append(unchecked, mKey)
 		}
 		if len(unchecked) == 0 {
 			continue
 		}
 		var members map[core.RatingKey]bool
+		var membershipErr error
 		if hasBatcher {
-			if m, err := batcher.MembersOf(ctx, lib, unchecked); err == nil {
-				members = m
-			}
+			members, membershipErr = batcher.MembersOf(ctx, lib, unchecked)
 		} else if !core.IsBuiltinLibrary(lib.ID) && s.d.LibraryMembers != nil {
-			if m, _, ok, err := s.d.LibraryMembers(ctx, lib.ID, unchecked); err == nil && ok {
+			m, _, ok, err := s.d.LibraryMembers(ctx, lib.ID, unchecked)
+			membershipErr = err
+			if err == nil && ok {
 				members = m
 			}
 		}
-		if members == nil && s.d.PluginLibraries != nil {
+		if (members == nil || membershipErr != nil) && s.d.PluginLibraries != nil {
+			membershipErr = nil
 			members = make(map[core.RatingKey]bool, len(unchecked))
 			for _, k := range unchecked {
-				if ok, err := s.d.PluginLibraries.MemberOf(ctx, lib, k); err == nil && ok {
+				ok, err := s.d.PluginLibraries.MemberOf(ctx, lib, k)
+				recordError(err)
+				if err == nil && ok {
 					members[k] = true
 				}
 			}
 		}
+		recordError(membershipErr)
 		for _, ref := range refs {
-			if !allowed[ref.titleKey] && ref.targetType == wantType && members[ref.targetKey] {
+			mKey := ref.targetKey
+			if perChild {
+				mKey = ref.titleKey
+			}
+			if !allowed[ref.titleKey] && (wantType == "" || ref.targetType == wantType) && members[mKey] {
 				allowed[ref.titleKey] = true
 			}
 		}
 	}
-	return allowed
+	return allowed, readErr
 }
 
 // movieSectionLibraries classifies how v may access movies via built-in or
@@ -827,7 +942,7 @@ func (s *Service) movieSectionLibraries(ctx context.Context, v *core.User) (unre
 		}
 	}
 	for _, lib := range s.allowedFilterLibraries(ctx, v) {
-		if filterMediaType(lib) != core.TypeMovie {
+		if mt := filterMediaType(lib); mt != "" && mt != core.TypeMovie {
 			continue
 		}
 		rules := lib.Rules
@@ -855,7 +970,7 @@ func (s *Service) pluginItem(ctx context.Context, v *core.User, key core.RatingK
 	}
 	piv, err := s.d.PluginLibraries.Item(ctx, key)
 	if err != nil {
-		return PluginItemView{}, core.ErrNotFound
+		return PluginItemView{}, err
 	}
 	if !s.pluginItemAllowed(ctx, v, piv) {
 		return PluginItemView{}, core.ErrNotFound
@@ -868,30 +983,88 @@ func (s *Service) pluginItemAllowed(ctx context.Context, v *core.User, piv Plugi
 }
 
 func (s *Service) pluginItemAllowedCached(ctx context.Context, v *core.User, piv PluginItemView, pubCache map[core.LibraryID]bool) bool {
-	if v == nil || piv.Title.Key == 0 || !v.AllowsLibrary(piv.Library.ID) {
-		return false
+	return s.allowedPluginViews(ctx, v, map[core.RatingKey]PluginItemView{piv.Title.Key: piv}, pubCache)[piv.Title.Key]
+}
+
+// allowedPluginViews resolves collection grants once per matching library for
+// the whole page, after the ordinary viewer and publication checks.
+func (s *Service) allowedPluginViews(ctx context.Context, v *core.User, views map[core.RatingKey]PluginItemView, pubCache map[core.LibraryID]bool) map[core.RatingKey]bool {
+	allowed := make(map[core.RatingKey]bool, len(views))
+	if v == nil {
+		return allowed
 	}
-	if pubCache != nil {
-		ok, seen := pubCache[piv.Library.ID]
-		if !seen {
-			_, _, ok = s.publishedLibrary(ctx, piv.Library)
-			pubCache[piv.Library.ID] = ok
+	if pubCache == nil {
+		pubCache = make(map[core.LibraryID]bool)
+	}
+	type kind struct{ plugin, key string }
+	pending := make(map[kind][]core.RatingKey)
+	for key, piv := range views {
+		if piv.Title.Key == 0 || !TitleAllowed(s.d.Visibility.Policy, v, &piv.Title) {
+			continue
 		}
-		if !ok {
-			return false
+		if v.MaxContentRating != "" && contentrating.EnforceExceeds(contentrating.EffectiveEnforcement(piv.Title.EnforcementRating, piv.Title.ContentRating, piv.Title.Adult, piv.Title.Keywords), v.MaxContentRating) {
+			continue
 		}
-	} else if _, _, ok := s.publishedLibrary(ctx, piv.Library); !ok {
-		return false
+		home := piv.Library
+		if v.AllowsLibrary(home.ID) {
+			ok, seen := pubCache[home.ID]
+			if !seen {
+				_, _, ok = s.publishedLibrary(ctx, home)
+				pubCache[home.ID] = ok
+			}
+			if ok {
+				allowed[key] = true
+				continue
+			}
+		}
+		if !home.Hidden && s.d.PluginLibraries.IsPluginLibraryActive(ctx, home) {
+			label := kind{home.PluginID, home.KindKey}
+			pending[label] = append(pending[label], key)
+		}
 	}
-	if v.MaxContentRating != "" && contentrating.EnforceExceeds(contentrating.EffectiveEnforcement(piv.Title.EnforcementRating, piv.Title.ContentRating, piv.Title.Adult, piv.Title.Keywords), v.MaxContentRating) {
-		return false
+	if len(pending) == 0 {
+		return allowed
 	}
-	return TitleAllowed(s.d.Visibility.Policy, v, &piv.Title)
+	batcher, ok := s.d.PluginLibraries.(interface {
+		MembersOf(context.Context, core.Library, []core.RatingKey) (map[core.RatingKey]bool, error)
+	})
+	if !ok {
+		return allowed
+	}
+	libs, err := s.d.PluginLibraries.Libraries(ctx)
+	if err != nil {
+		return allowed
+	}
+	ctx = core.WithCatalogViewer(ctx, v)
+	for _, lib := range libs {
+		keys := pending[kind{lib.PluginID, lib.KindKey}]
+		if len(keys) == 0 || lib.Source != core.LibraryCollection || lib.CollectionID <= 0 || !v.AllowsLibrary(lib.ID) {
+			continue
+		}
+		if _, _, ok := s.publishedLibrary(ctx, lib); !ok {
+			continue
+		}
+		members, err := batcher.MembersOf(ctx, lib, keys)
+		if err != nil {
+			continue
+		}
+		for key, ok := range members {
+			if ok {
+				allowed[key] = true
+			}
+		}
+	}
+	return allowed
 }
 
 // sanitizePluginLibraryQuery removes sorts and filters a plugin library has
 // not declared so undeclared caller parameters are ignored gracefully instead
 // of returning empty pages or errors.
+func musicArtistListing(q frontend.ItemQuery) bool {
+	return len(q.Types) == 0 && len(q.UnservedTypes) == 1 && q.UnservedTypes[0] == "musicartist" &&
+		(q.Sort == core.SortTitle || q.Sort == core.SortPlayCount || q.Sort == core.SortAlbumCount)
+}
+
 func (s *Service) sanitizePluginLibraryQuery(ctx context.Context, lib core.Library, q frontend.ItemQuery) frontend.ItemQuery {
 	pres, ok := s.d.PluginLibraries.(PluginPresentationLibraries)
 	if !ok {
@@ -901,7 +1074,7 @@ func (s *Service) sanitizePluginLibraryQuery(ctx context.Context, lib core.Libra
 	if !ok {
 		return q
 	}
-	if q.Sort != "" && !q.Sort.IsLastViewed() && !slices.Contains(p.Sorts, string(q.Sort)) {
+	if !musicArtistListing(q) && q.Sort != "" && !q.Sort.IsLastViewed() && q.Sort != core.SortKey && q.Sort != core.SortUpdated && !slices.Contains(p.Sorts, string(q.Sort)) {
 		q.Sort, q.Desc = "", false
 	}
 	declared := make(map[string]bool, len(p.Facets))
@@ -954,7 +1127,7 @@ func (s *Service) sanitizePluginLibraryQuery(ctx context.Context, lib core.Libra
 // predicates are handled separately by pluginBrowseQuery, which folds them
 // into the query that reaches the store.
 func pluginQuerySQLReady(q frontend.ItemQuery) bool {
-	if q.AdjacentTo != 0 || q.StartAt != 0 || q.Season != nil {
+	if q.AdjacentTo != 0 || q.StartAt != 0 || q.Season != nil || q.RegularEpisodesOnly {
 		return false
 	}
 	if q.Favorite != nil && *q.Favorite {
@@ -1031,11 +1204,50 @@ func (s *Service) pluginCursorScope(ctx context.Context, scope string) string {
 // catalogue revision. When a write crosses the walk, discard the result
 // and restart inside the same request. Bound recovery under sustained writes
 // so a reader never spins while holding the frontend request.
-func (s *Service) readCommittedPluginPage(ctx context.Context, scope string, q frontend.ItemQuery, read func(string, func(int, string)) (core.Page, error)) (core.Page, error) {
+func (s *Service) readCommittedPluginPage(ctx context.Context, scope string, lib *core.Library, q frontend.ItemQuery, read func(string, func(int, string)) (core.Page, error), extra ...core.Library) (core.Page, error) {
+	if lib != nil && lib.Source == core.LibraryCollection {
+		if _, ok := s.d.PluginLibraries.(interface {
+			CollectionBrowseRevision(context.Context, core.Library) (string, error)
+		}); !ok {
+			return read("", func(int, string) {})
+		}
+	}
+	revision := func() (string, error) {
+		rev := s.pluginCursorScope(ctx, scope)
+		if rev == "" {
+			return "", nil
+		}
+		members := extra
+		if lib != nil && lib.Source == core.LibraryCollection {
+			members = append(members, *lib)
+		}
+		if len(members) == 0 {
+			return rev, nil
+		}
+		source, ok := s.d.PluginLibraries.(interface {
+			CollectionBrowseRevision(context.Context, core.Library) (string, error)
+		})
+		if !ok {
+			return "", nil
+		}
+		for _, library := range members {
+			memberRev, err := source.CollectionBrowseRevision(ctx, library)
+			if err != nil {
+				return "", err
+			}
+			rev += fmt.Sprintf(":members:%d:%s", library.ID, memberRev)
+		}
+		return rev, nil
+	}
 	for range 3 {
-		revisionScope := s.pluginCursorScope(ctx, scope)
+		revisionScope, err := revision()
+		if err != nil {
+			return core.Page{}, err
+		}
 		prefix := ""
-		if revisionScope != "" {
+		// Collection ranks already account for live watch state. A saved
+		// offset from an earlier watch state may identify a different row.
+		if revisionScope != "" && !q.Sort.IsLastViewed() && !(lib != nil && lib.Source == core.LibraryCollection && q.Watched != nil) {
 			prefix = pluginCursorPrefix(revisionScope, q)
 		}
 		type checkpointEntry struct {
@@ -1052,7 +1264,11 @@ func (s *Service) readCommittedPluginPage(ctx context.Context, scope string, q f
 		if err != nil {
 			return core.Page{}, err
 		}
-		if revisionScope != "" && s.pluginCursorScope(ctx, scope) == revisionScope {
+		current, err := revision()
+		if err != nil {
+			return core.Page{}, err
+		}
+		if revisionScope != "" && current == revisionScope {
 			s.pluginCursors.put(prefix, older.offset, older.cursor)
 			s.pluginCursors.put(prefix, latest.offset, latest.cursor)
 			return page, nil
@@ -1107,8 +1323,12 @@ func (s *Service) pluginPolicyPassiveFor(ctx context.Context, v *core.User, lib 
 // television caps agree (one library page can hold either projected type).
 func pluginShareCap(movie, television core.Filter) (string, bool) {
 	for _, f := range []core.Filter{movie, television} {
+		// Plugin titles carry no owner tags: an allow-only tag list (or a
+		// strict share label) hides them all, which only the in-process
+		// walk decides. An excluded tag never matches them.
 		if len(f.ContentRatings) > 0 || len(f.ExcludeContentRatings) > 0 || f.MinContentRating != "" ||
-			len(f.IncludeCollectionNames) > 0 || len(f.ExcludeCollectionNames) > 0 {
+			len(f.IncludeCollectionNames) > 0 || len(f.ExcludeCollectionNames) > 0 ||
+			len(f.RequireViewerTags) > 0 || f.AnyOwnerTag {
 			return "", false
 		}
 	}
@@ -1174,13 +1394,20 @@ func pluginCursorPrefix(scope string, q frontend.ItemQuery) string {
 			watched = "unplayed"
 		}
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s|%v|%v|%v|%v|%v|%t|%s|%+v", scope, q.Level, q.Role, q.Sort, q.Desc, q.Recursive, q.Types, q.UnservedTypes, q.ExcludedTypes, q.MediaBrowserTypes, watched, q.Filter)))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s|%v|%v|%v|%v|%v|%t|%t|%s|%+v", scope, q.Level, q.Role, q.Sort, q.Desc, q.Recursive, q.Types, q.UnservedTypes, q.ExcludedTypes, q.MediaBrowserTypes, q.RegularEpisodesOnly, watched, q.Filter)))
 	return hex.EncodeToString(sum[:16]) + "|"
+}
+
+// pluginTitlesHidden is true when the viewer requires owner tags. Plugin
+// items carry no owner tags, so there is no catalogue to walk in that case.
+func (s *Service) pluginTitlesHidden(v *core.User) bool {
+	policy, ok := s.d.Visibility.Policy.(interface{ PluginTitlesHidden(*core.User) bool })
+	return ok && policy.PluginTitlesHidden(v)
 }
 
 func (s *Service) pluginLibraryItems(ctx context.Context, v *core.User, lib core.Library, q frontend.ItemQuery) (core.Page, error) {
 	// filterPluginTitles admits no plugin titles for this predicate.
-	if q.Favorite != nil && *q.Favorite {
+	if (q.Favorite != nil && *q.Favorite) || (lib.IsPluginBacked() && s.pluginTitlesHidden(v)) {
 		return core.Page{Items: []core.Title{}, TotalExact: true}, nil
 	}
 	// A studio or performer opened for the first time fills its catalogue
@@ -1201,7 +1428,7 @@ func (s *Service) pluginLibraryItems(ctx context.Context, v *core.User, lib core
 }
 
 func (s *Service) sortTitlesByLastViewed(ctx context.Context, v *core.User, items []core.Title, desc bool) {
-	if len(items) < 2 || v == nil || s.d.State == nil {
+	if len(items) == 0 || v == nil || s.d.State == nil {
 		return
 	}
 	keys := make([]core.RatingKey, len(items))
@@ -1212,20 +1439,12 @@ func (s *Service) sortTitlesByLastViewed(ctx context.Context, v *core.User, item
 	if err != nil {
 		return
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		ti := states[items[i].Key].LastViewedAt
-		tj := states[items[j].Key].LastViewedAt
-		if ti.IsZero() != tj.IsZero() {
-			return !ti.IsZero()
+	for i := range items {
+		if t := states[items[i].Key].LastViewedAt; !t.IsZero() {
+			items[i].LastViewedSortAt = t.UnixNano()
 		}
-		if !ti.IsZero() && !ti.Equal(tj) {
-			if desc {
-				return ti.After(tj)
-			}
-			return ti.Before(tj)
-		}
-		return false
-	})
+	}
+	SortBrowseTimes(items, frontend.ItemQuery{Sort: core.SortLastViewed, Desc: desc})
 }
 
 // pluginSearchWindow is how many ranked search hits a library search pages
@@ -1233,57 +1452,70 @@ func (s *Service) sortTitlesByLastViewed(ctx context.Context, v *core.User, item
 const pluginSearchWindow = 500
 
 func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib core.Library, q frontend.ItemQuery, shelfScanContext func() context.Context) (core.Page, error) {
+
+	return s.readPluginLibraryIndexedItems(ctx, v, lib, q, shelfScanContext)
+}
+
+func (s *Service) readPluginLibraryIndexedItems(ctx context.Context, v *core.User, lib core.Library, q frontend.ItemQuery, shelfScanContext func() context.Context) (core.Page, error) {
+	if lib.IsPluginBacked() && s.pluginTitlesHidden(v) {
+		return core.Page{Items: []core.Title{}, TotalExact: true}, nil
+	}
 	if v != nil && core.CatalogViewerID(ctx) == 0 {
 		ctx = core.WithCatalogViewer(ctx, v)
 	}
+	if lib.Source == core.LibraryPlugin && musicArtistListing(q) {
+		if reader, ok := s.d.PluginLibraries.(interface {
+			BrowseMusicArtists(context.Context, core.Library, frontend.ItemQuery) (core.Page, error)
+		}); ok {
+			shape := q
+			shape.Filter.Query = ""
+			if sqlQ, ready := s.pluginBrowseQuery(ctx, v, lib, shape); ready {
+				sqlQ.Filter.Query = q.Filter.Query
+				return reader.BrowseMusicArtists(ctx, lib, sqlQ)
+			}
+		}
+	}
 	if query := strings.TrimSpace(q.Filter.Query); query != "" {
-		// One fixed candidate window for every page: a window that grew with
-		// the offset ranked a different set per page, so pages repeated and
-		// skipped titles. Searches deeper than the window end with it.
-		window := pluginSearchWindow
-		subQ := q
-		subQ.Filter.Query = ""
-		hits, err := s.d.PluginLibraries.Search(ctx, lib, query, subQ, window)
-		if err != nil {
-			return core.Page{}, err
-		}
-		filtered, err := s.filterPluginTitles(ctx, v, hits, subQ)
-		if err != nil {
-			return core.Page{}, err
-		}
-		if ppl, ok := s.d.PluginLibraries.(PluginPeopleLibraries); ok && len(subQ.Filter.Facets) == 0 && len(subQ.Filter.TabRules) == 0 && subQ.Filter.TabFallback == "" {
-			_, peopleTitles, pErr := s.searchPluginPeopleInLibraries(ctx, v, []core.Library{lib}, ppl, query, subQ, 20)
-			if pErr != nil && errors.Is(pErr, context.Canceled) {
-				return core.Page{}, pErr
-			}
-			if len(peopleTitles) > 0 {
-				seen := make(map[core.RatingKey]bool, len(filtered)+len(peopleTitles))
-				for _, item := range filtered {
-					seen[item.Key] = true
+		if lib.Source == core.LibraryCollection {
+			if reader, ok := s.d.PluginLibraries.(interface {
+				SearchCollectionPage(context.Context, core.Library, string, frontend.ItemQuery, string, int) (PluginBrowsePage, error)
+			}); ok {
+				queryShape := q
+				queryShape.Filter.Query = ""
+				if sqlQ, ok := s.pluginBrowseQuery(ctx, v, lib, queryShape); ok {
+					queryShape = sqlQ
 				}
-				for _, item := range peopleTitles {
-					if !seen[item.Key] {
-						seen[item.Key] = true
-						filtered = append(filtered, item)
+				want := q.Limit
+				if want <= 0 {
+					want = 200
+				}
+				out := make([]core.Title, 0, want)
+				var admitted int
+				var cursor string
+				for {
+					page, err := reader.SearchCollectionPage(ctx, lib, query, queryShape, cursor, min(200, max(1, max(q.Offset, 0)-admitted+want-len(out))))
+					if err != nil {
+						return core.Page{}, err
 					}
+					items, err := s.filterPluginTitles(ctx, v, page.Items, queryShape)
+					if err != nil {
+						return core.Page{}, err
+					}
+					for _, item := range items {
+						if admitted >= max(q.Offset, 0) && len(out) < want {
+							out = append(out, item)
+						}
+						admitted++
+					}
+					if page.NextCursor == "" || len(out) == want {
+						return core.Page{Items: out, Total: admitted, TotalExact: page.NextCursor == ""}, nil
+					}
+					cursor = page.NextCursor
 				}
 			}
 		}
-		if q.Sort.IsLastViewed() {
-			s.sortTitlesByLastViewed(ctx, v, filtered, q.Desc)
-		} else if q.Sort != "" {
-			if err := s.sortTitles(ctx, filtered, q); err != nil {
-				return core.Page{}, err
-			}
-		} else {
-			sort.SliceStable(filtered, func(i, j int) bool {
-				if filtered[i].SearchScore != filtered[j].SearchScore {
-					return filtered[i].SearchScore > filtered[j].SearchScore
-				}
-				return filtered[i].Key < filtered[j].Key
-			})
-		}
-		return slicePluginTitles(filtered, subQ)
+		page, _, err := s.searchPluginLibraryPage(ctx, v, lib, query, q)
+		return page.Page, err
 	}
 
 	offset := max(q.Offset, 0)
@@ -1301,7 +1533,7 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 			viewerID = v.ID
 		}
 		scope := fmt.Sprintf("lib:%d:u:%d", lib.ID, viewerID)
-		return s.readCommittedPluginPage(ctx, scope, q, func(prefix string, checkpoint func(int, string)) (core.Page, error) {
+		return s.readCommittedPluginPage(ctx, scope, &lib, q, func(prefix string, checkpoint func(int, string)) (core.Page, error) {
 			cursor := ""
 			curOffset := 0
 			if offset > 0 {
@@ -1322,7 +1554,7 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 				}
 				if ok {
 					if next == "" {
-						return core.Page{Items: []core.Title{}, Total: curOffset + skipped, TotalExact: true}, nil
+						return core.Page{Items: []core.Title{}, Total: curOffset + skipped, TotalExact: lib.Source != core.LibraryCollection || skipped > 0}, nil
 					}
 					curOffset += skipped
 					cursor = next
@@ -1336,7 +1568,7 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 					return core.Page{}, err
 				}
 				if len(page.Items) == 0 || page.NextCursor == "" {
-					return core.Page{Items: []core.Title{}, Total: curOffset + len(page.Items), TotalExact: true}, nil
+					return core.Page{Items: []core.Title{}, Total: curOffset + len(page.Items), TotalExact: page.TotalExact || lib.Source != core.LibraryCollection}, nil
 				}
 				curOffset += len(page.Items)
 				cursor = page.NextCursor
@@ -1346,11 +1578,20 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 			if err != nil {
 				return core.Page{}, err
 			}
+			for q.Sort == core.SortKey && len(page.Items) < limit && page.NextCursor != "" && page.NextCursor != cursor {
+				cursor = page.NextCursor
+				next, err := s.d.PluginLibraries.Browse(ctx, lib, q, cursor, limit-len(page.Items))
+				if err != nil {
+					return core.Page{}, err
+				}
+				page.Items = append(page.Items, next.Items...)
+				page.NextCursor = next.NextCursor
+			}
 			checkpoint(offset+len(page.Items), page.NextCursor)
 			if page.Items == nil {
 				page.Items = []core.Title{}
 			}
-			return core.Page{Items: page.Items, Total: page.Total, TotalExact: page.TotalExact}, nil
+			return core.Page{Items: page.Items, Total: page.Total, TotalExact: page.TotalExact, ScanTruncated: lib.Source == core.LibraryCollection && len(page.Items) < limit && page.NextCursor != ""}, nil
 		})
 	}
 
@@ -1414,7 +1655,7 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 			scanTruncated = len(permitted) < limit
 			break
 		}
-		if !needAll && len(permitted) >= limit && q.NoTotal {
+		if !needAll && len(permitted) >= limit && (q.NoTotal || lib.Source == core.LibraryCollection) {
 			break
 		}
 		cursor = page.NextCursor
@@ -1428,11 +1669,35 @@ func (s *Service) readPluginLibraryItems(ctx context.Context, v *core.User, lib 
 	return slicePluginTitles(permitted, q)
 }
 
+type pluginPlaylistPageKey struct{}
+
+// SkipPluginPlaylistCounts reports whether this projection is needed only
+// to authorize paging. The page itself will establish its continuation.
+func SkipPluginPlaylistCounts(ctx context.Context) bool {
+	skip, _ := ctx.Value(pluginPlaylistPageKey{}).(bool)
+	return skip
+}
+
 func (s *Service) pluginChildren(ctx context.Context, v *core.User, parent core.RatingKey, q frontend.ItemQuery) (core.Page, error) {
-	piv, err := s.pluginItem(core.WithNoContainerExpand(ctx), v, parent)
+	parentCtx := context.WithValue(core.WithNoContainerExpand(ctx), pluginPlaylistPageKey{}, true)
+	piv, err := s.pluginItem(parentCtx, v, parent)
 	if err != nil {
 		return core.Page{}, err
 	}
+	_, _, homePublished := s.publishedLibrary(ctx, piv.Library)
+	needsCollectionGrant := !homePublished || !v.AllowsLibrary(piv.Library.ID)
+	allowedChildren := func(items []core.Title) []core.Title {
+		if !needsCollectionGrant {
+			return items
+		}
+		views := make(map[core.RatingKey]PluginItemView, len(items))
+		for _, item := range items {
+			views[item.Key] = PluginItemView{Title: item, Library: piv.Library}
+		}
+		allowed := s.allowedPluginViews(ctx, v, views, nil)
+		return slices.DeleteFunc(items, func(item core.Title) bool { return !allowed[item.Key] })
+	}
+
 	if q.SuppressExpand {
 		ctx = core.WithNoContainerExpand(ctx)
 	}
@@ -1456,6 +1721,100 @@ func (s *Service) pluginChildren(ctx context.Context, v *core.User, parent core.
 		limit = 200
 	}
 
+	if reader, ok := s.d.PluginLibraries.(interface {
+		GrantedPlaylistChildren(context.Context, core.RatingKey, []core.Library, frontend.ItemQuery, string, int) (PluginBrowsePage, bool, error)
+	}); ok && needsCollectionGrant {
+		libs, err := s.d.PluginLibraries.Libraries(ctx)
+		if err != nil {
+			return core.Page{}, err
+		}
+		var grants []core.Library
+		for _, lib := range libs {
+			if lib.Source == core.LibraryCollection && lib.CollectionID > 0 && lib.PluginID == piv.Library.PluginID &&
+				lib.KindKey == piv.Library.KindKey && v.AllowsLibrary(lib.ID) {
+				if _, _, published := s.publishedLibrary(ctx, lib); published {
+					grants = append(grants, lib)
+				}
+			}
+		}
+		query := q
+		query.Filter.MaxContentRating = tightenRating(q.Filter.MaxContentRating, v.MaxContentRating)
+		viewerCtx := core.WithCatalogViewer(core.WithDiscoverabilityRules(ctx), v)
+		viewerCtx = context.WithValue(viewerCtx, pluginPlaylistPageKey{}, true)
+		batchSize := min(max(limit, 1), 200)
+		if q.ChildScanLimit > 0 {
+			batchSize = min(q.ChildScanLimit, 200)
+		}
+		fetch := func(cursor string, lim int) (PluginBrowsePage, bool, error) {
+			return reader.GrantedPlaylistChildren(viewerCtx, parent, grants, query, cursor, lim)
+		}
+		first, handled, err := fetch("", batchSize)
+		if err != nil {
+			return core.Page{}, err
+		}
+		if handled {
+			read := func(prefix string, checkpoint func(int, string)) (core.Page, error) {
+				page := first
+				matched, scanned := 0, 0
+				out := []core.Title{}
+				needAll := q.Limit <= 0 || q.AdjacentTo != 0 || q.StartAt != 0
+				if prefix != "" {
+					cursor := ""
+					if offset > 0 {
+						if cached, at, ok := s.pluginCursors.floor(prefix, offset); ok {
+							cursor, matched = cached, at
+						}
+					}
+					step := min(batchSize, max(1, offset-matched+limit))
+					if page, _, err = fetch(cursor, step); err != nil {
+						return core.Page{}, err
+					}
+				}
+				for {
+					scanned += len(page.Items)
+					batch, err := s.filterPluginTitles(ctx, v, allowedChildren(page.Items), q)
+					if err != nil {
+						return core.Page{}, err
+					}
+					for _, title := range batch {
+						if needAll || (matched >= offset && len(out) < limit) {
+							out = append(out, title)
+						}
+						matched++
+					}
+					if page.NextCursor == "" {
+						if needAll {
+							return slicePluginTitles(out, q)
+						}
+						return core.Page{Items: out, Total: matched, TotalExact: true}, nil
+					}
+					checkpoint(matched, page.NextCursor)
+					if !needAll && len(out) == limit {
+						return core.Page{Items: out, Total: matched + 1}, nil
+					}
+					if q.ChildScanLimit > 0 && scanned >= q.ChildScanLimit {
+						return core.Page{Items: out, Total: matched, ScanTruncated: true}, nil
+					}
+					step := batchSize
+					if !needAll {
+						step = min(step, max(1, offset-matched+limit-len(out)))
+					}
+					if q.ChildScanLimit > 0 {
+						step = min(step, q.ChildScanLimit-scanned)
+					}
+					page, _, err = fetch(page.NextCursor, step)
+					if err != nil {
+						return core.Page{}, err
+					}
+				}
+			}
+			if q.ChildScanLimit == 0 && q.Limit > 0 && q.AdjacentTo == 0 && q.StartAt == 0 && s.pluginPolicyPassive(v) {
+				return s.readCommittedPluginPage(viewerCtx, fmt.Sprintf("granted-list:%d:%d", parent, v.ID), nil, query, read, grants...)
+			}
+			return read("", func(int, string) {})
+		}
+	}
+
 	// Children carries no ItemQuery to the store, so its SQL page can only
 	// be trusted when no viewer predicate or type/level filter would filter it in process.
 	queryReader, hasQueryChildren := s.d.PluginLibraries.(PluginQueryChildrenLibraries)
@@ -1470,18 +1829,15 @@ func (s *Service) pluginChildren(ctx context.Context, v *core.User, parent core.
 		return s.d.PluginLibraries.Children(ctx, parent, q.Recursive, cur, lim)
 	}
 	levelRoleSQLReady := (q.Level == "" && q.Role == "") || hasQueryChildren || hasFilteredChildren
-	if v != nil && pluginQuerySQLReady(q) && levelRoleSQLReady && len(q.Types) == 0 && len(q.UnservedTypes) == 0 && len(q.ExcludedTypes) == 0 &&
+	timeSort := q.Sort.IsLastViewed() || q.Sort == core.SortUpdated
+	indexedTime := hasQueryChildren && timeSort && !q.Recursive && !piv.Title.OrderedList
+	indexedAlbum := hasQueryChildren && q.Sort == core.SortIndex && !q.Recursive &&
+		(piv.Title.MediaRole == core.MediaRoleAlbum || piv.Title.MBItemType == "MusicAlbum")
+	if !needsCollectionGrant && v != nil && q.ChildScanLimit == 0 && pluginQuerySQLReady(q) && levelRoleSQLReady && len(q.Types) == 0 && len(q.UnservedTypes) == 0 && len(q.ExcludedTypes) == 0 &&
 		q.Watched == nil && v.MaxContentRating == "" && q.Filter.MaxContentRating == "" &&
-		len(q.Filter.ExcludeKeys) == 0 && len(q.Filter.ExcludeGenres) == 0 && s.pluginPolicyPassive(v) && q.Sort == "" && q.Limit > 0 {
-		return s.readCommittedPluginPage(ctx, "child:"+parent.String(), q, func(prefix string, checkpoint func(int, string)) (core.Page, error) {
-			cursor := ""
-			curOffset := 0
-			if offset > 0 {
-				if cached, at, ok := s.pluginCursors.floor(prefix, offset); ok {
-					cursor = cached
-					curOffset = at
-				}
-			}
+		len(q.Filter.ExcludeKeys) == 0 && len(q.Filter.ExcludeGenres) == 0 && s.pluginPolicyPassive(v) && (q.Sort == "" || indexedTime || indexedAlbum) && q.Limit > 0 {
+		return s.readCommittedPluginPage(ctx, "child:"+parent.String(), nil, q, func(prefix string, checkpoint func(int, string)) (core.Page, error) {
+			cursor, curOffset, _ := s.pluginCursors.floor(prefix, offset)
 			if skipper, ok := s.d.PluginLibraries.(PluginChildrenSkipper); ok && curOffset < offset {
 				next, skipped, supported, err := skipper.SkipChildren(ctx, parent, q, cursor, offset-curOffset)
 				if err != nil {
@@ -1489,35 +1845,42 @@ func (s *Service) pluginChildren(ctx context.Context, v *core.User, parent core.
 				}
 				if supported {
 					if next == "" {
-						return core.Page{Items: []core.Title{}, Total: curOffset + skipped}, nil
+						return core.Page{Items: []core.Title{}, Total: curOffset + skipped, TotalExact: true}, nil
 					}
 					curOffset += skipped
 					cursor = next
 					checkpoint(curOffset, cursor)
 				}
 			}
-			for curOffset < offset {
-				step := min(offset-curOffset, 500)
-				page, err := fetchChildren(cursor, step)
+
+			out := core.Page{Items: []core.Title{}}
+			const maxChildPages = 16
+			for range maxChildPages {
+				remaining := limit - len(out.Items)
+				skipping := curOffset < offset
+				if skipping {
+					remaining = offset - curOffset
+				}
+				page, err := fetchChildren(cursor, min(remaining, 500))
 				if err != nil {
 					return core.Page{}, err
 				}
-				if len(page.Items) == 0 || page.NextCursor == "" {
-					return core.Page{Items: []core.Title{}, Total: page.Total}, nil
-				}
 				curOffset += len(page.Items)
+				if !skipping {
+					out.Items = append(out.Items, page.Items...)
+				}
+				out.Total, out.TotalExact = page.Total, page.TotalExact
+				if page.NextCursor == "" || page.NextCursor == cursor {
+					return out, nil
+				}
 				cursor = page.NextCursor
 				checkpoint(curOffset, cursor)
+				if len(out.Items) == limit {
+					return out, nil
+				}
 			}
-			page, err := fetchChildren(cursor, limit)
-			if err != nil {
-				return core.Page{}, err
-			}
-			checkpoint(offset+len(page.Items), page.NextCursor)
-			if page.Items == nil {
-				page.Items = []core.Title{}
-			}
-			return core.Page{Items: page.Items, Total: page.Total}, nil
+			out.ScanTruncated = true
+			return out, nil
 		})
 	}
 
@@ -1529,7 +1892,7 @@ func (s *Service) pluginChildren(ctx context.Context, v *core.User, parent core.
 		if err != nil || page.NextCursor != "" {
 			return core.Page{}, err
 		}
-		items, err := s.filterPluginTitles(ctx, v, page.Items, q)
+		items, err := s.filterPluginTitles(ctx, v, allowedChildren(page.Items), q)
 		if err != nil {
 			return core.Page{}, err
 		}
@@ -1549,22 +1912,68 @@ func (s *Service) pluginChildren(ctx context.Context, v *core.User, parent core.
 		if err != nil {
 			return core.Page{}, err
 		}
-		batch, err := s.filterPluginTitles(ctx, v, page.Items, filterQ)
+		batch, err := s.filterPluginTitles(ctx, v, allowedChildren(page.Items), filterQ)
 		if err != nil {
 			return core.Page{}, err
 		}
 		all = append(all, batch...)
-		if page.NextCursor == "" || len(page.Items) == 0 || page.NextCursor == cursor {
+		if page.NextCursor == "" || page.NextCursor == cursor {
 			break
 		}
 		cursor = page.NextCursor
 	}
-	if q.Sort != "" {
+	if q.Sort.IsLastViewed() && !hasQueryChildren {
+		s.sortTitlesByLastViewed(ctx, v, all, q.Desc)
+	} else if timeSort {
+		SortBrowseTimes(all, q)
+	} else if q.Sort != "" {
 		if err := s.sortTitles(ctx, all, q); err != nil {
 			return core.Page{}, err
 		}
 	}
 	return slicePluginTitles(all, q)
+}
+
+func (s *Service) searchPluginLibraryPage(ctx context.Context, v *core.User, lib core.Library, query string, q frontend.ItemQuery) (frontend.SearchPage, bool, error) {
+	if s.pluginTitlesHidden(v) {
+		return searchWindowPage(query, nil, q, false, true), false, nil
+	}
+	ctx, pending := core.WithSearchPending(ctx)
+	subQ := q
+	subQ.Filter.Query = ""
+	subQ.Offset, subQ.Limit = 0, pluginSearchWindow
+	subQ.StartAt, subQ.AdjacentTo = 0, 0
+	hits, err := s.d.PluginLibraries.Search(ctx, lib, query, subQ, pluginSearchWindow)
+	if err != nil {
+		return frontend.SearchPage{}, false, err
+	}
+	filtered, err := s.filterPluginTitles(ctx, v, hits, subQ)
+	if err != nil {
+		return frontend.SearchPage{}, false, err
+	}
+	var peopleTitles []core.Title
+	if ppl, ok := s.d.PluginLibraries.(PluginPeopleLibraries); ok && lib.Source != core.LibraryCollection && len(subQ.Filter.Facets) == 0 && len(subQ.Filter.TabRules) == 0 && subQ.Filter.TabFallback == "" {
+		var pErr error
+		_, peopleTitles, pErr = s.searchPluginPeopleInLibraries(ctx, v, []core.Library{lib}, ppl, query, subQ, 20)
+		if errors.Is(pErr, context.Canceled) {
+			return frontend.SearchPage{}, false, pErr
+		}
+	}
+	filtered = mergeRankedSearchTitles(filtered, peopleTitles)
+	confident := namesTitle(query, filtered) || (len(filtered) > 0 && filtered[0].SearchScore >= pluginNamedScore)
+	if q.Sort.IsLastViewed() {
+		s.sortTitlesByLastViewed(ctx, v, filtered, q.Desc)
+	} else if err := s.sortTitles(ctx, filtered, q); err != nil {
+		return frontend.SearchPage{}, false, err
+	}
+	if q.Limit <= 0 {
+		q.Limit = -1
+	}
+	page := searchWindowPage(query, filtered, q, pending.Pending(), false)
+	if q.AdjacentTo != 0 || q.StartAt != 0 {
+		page.Page, err = slicePluginTitles(filtered, q)
+	}
+	return page, confident, err
 }
 
 func (s *Service) filterPluginTitles(ctx context.Context, v *core.User, items []core.Title, q frontend.ItemQuery) ([]core.Title, error) {
@@ -1671,6 +2080,9 @@ func (s *Service) pluginLibraryFacetsAtLevel(ctx context.Context, viewer *core.V
 	}
 	if _, _, ok := s.publishedLibrary(ctx, lib); !ok {
 		return nil, core.ErrNotFound
+	}
+	if lib.IsPluginBacked() && s.pluginTitlesHidden(v) {
+		return []core.FacetValue{}, nil
 	}
 	if level != "" {
 		if lf, ok := s.d.PluginLibraries.(PluginLevelFacetLibraries); ok {
@@ -1780,7 +2192,7 @@ func globalSearchMemo(ctx context.Context) context.Context {
 // before that, on the plugin's own scale.
 func (s *Service) pluginSearchItems(ctx context.Context, v *core.User, query string, q frontend.ItemQuery, window int) (items []core.Title, best float64, err error) {
 	defer core.MeasureSearch(ctx, "plugins")()
-	if s.d.PluginLibraries == nil || strings.TrimSpace(query) == "" || q.CatalogueOnly {
+	if s.d.PluginLibraries == nil || strings.TrimSpace(query) == "" || q.CatalogueOnly || s.pluginTitlesHidden(v) {
 		return nil, 0, nil
 	}
 	libs, err := s.d.PluginLibraries.Libraries(ctx)
@@ -1789,9 +2201,11 @@ func (s *Service) pluginSearchItems(ctx context.Context, v *core.User, query str
 	}
 	subQ := q
 	subQ.Filter.Query = ""
+	subQ.Offset, subQ.Limit = 0, window
+	subQ.StartAt, subQ.AdjacentTo = 0, 0
 	var targets []core.Library
 	for _, lib := range libs {
-		if lib.Source != core.LibraryPlugin || !v.AllowsLibrary(lib.ID) || !s.PluginInGlobalSearch(ctx, lib.PluginID) {
+		if !lib.IsPluginBacked() || !v.AllowsLibrary(lib.ID) || !s.PluginInGlobalSearch(ctx, lib.PluginID) {
 			continue
 		}
 		if _, _, ok := s.publishedLibrary(ctx, lib); !ok {
@@ -1834,29 +2248,14 @@ func (s *Service) pluginSearchItems(ctx context.Context, v *core.User, query str
 			return nil, 0, err
 		}
 	}
-	var out []core.Title
-	at := make(map[core.RatingKey]int)
-	for _, group := range hits {
-		for _, item := range group {
-			best = max(best, item.SearchScore)
-			item.SearchScore = unscopedPluginScore(item.SearchScore)
-			if idx, seen := at[item.Key]; seen {
-				out[idx].SearchScore = max(out[idx].SearchScore, item.SearchScore)
-				continue
-			}
-			at[item.Key] = len(out)
-			out = append(out, item)
-		}
+	items = mergeRankedSearchTitles(hits...)
+	if len(items) > 0 {
+		best = items[0].SearchScore
 	}
-	if len(out) > 1 {
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].SearchScore != out[j].SearchScore {
-				return out[i].SearchScore > out[j].SearchScore
-			}
-			return out[i].Popularity > out[j].Popularity
-		})
+	for i := range items {
+		items[i].SearchScore = unscopedPluginScore(items[i].SearchScore)
 	}
-	return out, best, nil
+	return items, best, nil
 }
 
 // unscopedPluginScore places a plugin library's relevance (1.0 for its
@@ -1908,7 +2307,7 @@ func (s *Service) publishedLibraryByViewID(ctx context.Context, v *core.User, vi
 
 func (s *Service) pluginLibraryByViewID(ctx context.Context, v *core.User, viewID string) (core.Library, PluginPresentationLibraries, PluginPresentation, error) {
 	lib, _, err := s.publishedLibraryByViewID(ctx, v, viewID)
-	if err != nil || lib.Source != core.LibraryPlugin {
+	if err != nil || !lib.IsPluginBacked() {
 		return core.Library{}, nil, PluginPresentation{}, core.ErrNotFound
 	}
 	pres, ok := s.d.PluginLibraries.(PluginPresentationLibraries)
@@ -2350,6 +2749,9 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 	if err != nil {
 		return frontend.PluginShelfRows{}, false, false, err
 	}
+	if lib.IsPluginBacked() && s.pluginTitlesHidden(v) {
+		return frontend.PluginShelfRows{}, false, false, nil
+	}
 	const (
 		maxCandidates = 16
 		rowLimit      = 20
@@ -2410,6 +2812,10 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 			Items:         copied,
 			ScanTruncated: page.ScanTruncated,
 		}
+		switch kind {
+		case "recentlyReleased", "recentlyAdded", "playlists", "topRated":
+			row.TitleMessage = rowtext.Label(title)
+		}
 		// A shelf's declared look is its default; a page's look wins.
 		row.Layout.Present.Layout = layout
 		// Continue, Jump back in and Liked are this viewer's own titles.
@@ -2430,7 +2836,7 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 		if len(sts) > 0 {
 			var keys []core.RatingKey
 			for _, st := range sts {
-				if st.Key.IsPluginKey() && state.IsInProgress(st) && (!watching || !state.ContinueFinished(st)) {
+				if st.Key.IsPluginKey() && state.IsInProgress(st) && (!watching || !core.ReachedWatchedThreshold(st.ViewOffset, st.Duration)) {
 					keys = append(keys, st.Key)
 				}
 			}
@@ -2712,7 +3118,7 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 // PluginLibraryRows implements frontend.PluginLibraryRowsReader: the plugin
 // library's candidate shelves for tab, arranged by the Recommendations page
 // "library:<id>/<tab>" exactly like a catalogue library's page, with
-// placement, length, devices, Look and the page's Hide watched
+// placement, length, Look and the page's Hide watched
 // applied. tab "" is the first rows tab.
 func (s *Service) PluginLibraryRows(ctx context.Context, viewer *core.Viewer, dev core.Device, viewID, tab string) (frontend.PluginShelfRows, error) {
 	return s.PluginLibraryRowsAt(ctx, viewer, dev, viewID, tab, time.Time{})
@@ -2742,10 +3148,11 @@ func (s *Service) PluginLibraryRowsAt(ctx context.Context, viewer *core.Viewer, 
 	if err != nil {
 		return frontend.PluginShelfRows{}, err
 	}
-	result, declaredShelves, isDefaultTab, err := s.pluginLibraryCandidateRowsForTab(ctx, v, dev, viewID, tab)
+	result, _, isDefaultTab, err := s.pluginLibraryCandidateRowsForTab(ctx, v, dev, viewID, tab)
 	if err != nil {
 		return frontend.PluginShelfRows{}, err
 	}
+	result.Rows = filterOfferedRows(result.Rows, s.d.RowOffered)
 	if s.d.Layout == nil {
 		return result, nil
 	}
@@ -2772,17 +3179,12 @@ func (s *Service) PluginLibraryRowsAt(ctx context.Context, viewer *core.Viewer, 
 		Platform:  dev.Platform,
 		ClientID:  dev.ID,
 	}
-	// The page's own length applies; an unsaved page shows its declared
-	// shelves or up to eight suggested rows.
-	sit.DefaultMaxRows = 8
-	if declaredShelves && len(result.Rows) > 0 {
-		sit.DefaultMaxRows = len(result.Rows)
-	}
+	sit.TitlesWatched = s.titlesWatched
 	arranged, err := LayoutRows(ctx, s.d.Layout, nil, req, sit, result.Rows)
 	if err != nil {
 		return frontend.PluginShelfRows{}, err
 	}
-	result.Rows = DropWatched(ctx, v, arranged, s.titlesWatched)
+	result.Rows = arranged
 	return result, nil
 }
 

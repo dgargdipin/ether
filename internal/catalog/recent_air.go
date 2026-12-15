@@ -132,7 +132,7 @@ func (c *Catalog) recentShowKeys(ctx context.Context, now int64, exclude []core.
 	hidden := ""
 	showGate := ""
 	args := []any{now}
-	if sc, sa := showGateSQL("s", f, now); sc != "" {
+	if sc, sa := c.showGateSQL("s", f, now); sc != "" {
 		showGate = ` AND ` + sc
 		args = append(args, sa...)
 	}

@@ -53,6 +53,7 @@
               "debrid_provider",
               "list_source",
               "metadata",
+              "sign_in",
               "plugin_directory",
               "livetv_channels",
               "subtitles",
@@ -468,11 +469,36 @@
                     },
                     "type": "array"
                   },
+                  "pairingCodeLength": {
+                    "default": 10,
+                    "description": "One-time code length in Connect apps when pairing paths are declared.",
+                    "maximum": 10,
+                    "minimum": 6,
+                    "type": "integer"
+                  },
+                  "pairingPaths": {
+                    "description": "Exact adapter subpaths accepting credential-less POSTs for pairing on token or Basic adapters.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 16,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
                   "pathPrefix": {
                     "type": "string"
                   },
                   "protocolHint": {
                     "type": "string"
+                  },
+                  "publicPaths": {
+                    "description": "Exact adapter subpaths accepting GET without Authorization on token or Basic adapters.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 16,
+                    "type": "array",
+                    "uniqueItems": true
                   },
                   "searchPaths": {
                     "items": {
@@ -543,6 +569,74 @@
                 "connect"
               ],
               "type": "object"
+            },
+            "integrations": {
+              "items": {
+                "properties": {
+                  "defaultEnabled": {
+                    "type": "boolean"
+                  },
+                  "description": {
+                    "maxLength": 160,
+                    "type": "string"
+                  },
+                  "key": {
+                    "pattern": "^[a-z][a-z0-9-]{0,31}$",
+                    "type": "string"
+                  },
+                  "label": {
+                    "maxLength": 40,
+                    "type": "string"
+                  },
+                  "local": {
+                    "type": "boolean"
+                  },
+                  "logo": {
+                    "type": "string"
+                  },
+                  "mediaKinds": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "requiredFields": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 24,
+                    "type": "array"
+                  },
+                  "role": {
+                    "enum": [
+                      "catalog",
+                      "enrichment",
+                      "source"
+                    ]
+                  },
+                  "settings": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 24,
+                    "type": "array"
+                  },
+                  "testRoute": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "key",
+                  "role",
+                  "label",
+                  "description",
+                  "mediaKinds"
+                ],
+                "type": "object"
+              },
+              "maxItems": 32,
+              "type": "array"
             },
             "listSources": {
               "items": {
@@ -622,35 +716,9 @@
               ],
               "type": "object"
             },
-            "integrations": {
-              "type": "array",
-              "maxItems": 32,
-              "items": {
-                "type": "object",
-                "required": ["key", "role", "label", "description", "mediaKinds"],
-                "properties": {
-                  "key": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
-                  "role": {"enum": ["catalog", "enrichment"]},
-                  "label": {"type": "string", "maxLength": 40},
-                  "description": {"type": "string", "maxLength": 160},
-                  "logo": {"type": "string"},
-                  "mediaKinds": {"type": "array", "minItems": 1, "items": {"type": "string"}},
-                  "requiredFields": {"type": "array", "maxItems": 24, "items": {"type": "string"}},
-                  "settings": {"type": "array", "maxItems": 24, "items": {"type": "string"}},
-                  "testRoute": {"type": "string"},
-                  "defaultEnabled": {"type": "boolean"},
-                  "local": {"type": "boolean"}
-                }
-              }
-            },
             "mediaKinds": {
               "items": {
                 "properties": {
-                  "searchCategories": {
-                    "type": "array",
-                    "maxItems": 16,
-                    "items": {"type": "integer", "minimum": 1000, "maximum": 8999}
-                  },
                   "art": {
                     "items": {
                       "properties": {
@@ -1528,6 +1596,71 @@
                           "type": "object"
                         },
                         "type": "array"
+                      },
+                      "when": {
+                        "properties": {
+                          "dates": {
+                            "items": {
+                              "properties": {
+                                "from": {
+                                  "type": "string"
+                                },
+                                "to": {
+                                  "type": "string"
+                                },
+                                "yearly": {
+                                  "type": "boolean"
+                                }
+                              },
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "dayparts": {
+                            "items": {
+                              "enum": [
+                                "morning",
+                                "afternoon",
+                                "evening",
+                                "late"
+                              ]
+                            },
+                            "type": "array"
+                          },
+                          "days": {
+                            "items": {
+                              "maximum": 6,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "type": "array"
+                          },
+                          "fromHour": {
+                            "maximum": 24,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "holidays": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "months": {
+                            "items": {
+                              "maximum": 12,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "type": "array"
+                          },
+                          "toHour": {
+                            "maximum": 24,
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
                       }
                     },
                     "type": "object"
@@ -1644,6 +1777,15 @@
                     },
                     "type": "object"
                   },
+                  "searchCategories": {
+                    "items": {
+                      "maximum": 8999,
+                      "minimum": 1000,
+                      "type": "integer"
+                    },
+                    "maxItems": 16,
+                    "type": "array"
+                  },
                   "sync": {
                     "properties": {
                       "mode": {
@@ -1665,6 +1807,42 @@
                 "type": "object"
               },
               "type": "array"
+            },
+            "metadata": {
+              "properties": {
+                "episodeOrders": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "images": {
+                  "type": "boolean"
+                },
+                "lists": {
+                  "type": "boolean"
+                },
+                "people": {
+                  "type": "boolean"
+                },
+                "search": {
+                  "type": "boolean"
+                },
+                "source": {
+                  "type": "boolean"
+                },
+                "types": {
+                  "items": {
+                    "enum": [
+                      "movie",
+                      "show"
+                    ]
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "type": "object"
             },
             "notification": {
               "properties": {
@@ -1950,6 +2128,52 @@
                 "type": "object"
               },
               "type": "array"
+            },
+            "setup": {
+              "properties": {
+                "closing": {
+                  "description": "Markdown shown after all steps pass or are skipped. Supports $t: strings.",
+                  "maxLength": 300,
+                  "type": "string"
+                },
+                "intro": {
+                  "description": "Markdown shown before the steps. Supports $t: strings.",
+                  "maxLength": 300,
+                  "type": "string"
+                },
+                "steps": {
+                  "items": {
+                    "properties": {
+                      "pairing": {
+                        "additionalProperties": false,
+                        "description": "Shows a code and QR code and polls until the device pairs. Both routes belong to this setup step.",
+                        "properties": {
+                          "poll": {
+                            "pattern": "^/ether/v1/setup/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                            "type": "string"
+                          },
+                          "start": {
+                            "pattern": "^/ether/v1/setup/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "start",
+                          "poll"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "steps"
+              ],
+              "type": "object"
             },
             "slots": {
               "items": {
@@ -2361,20 +2585,35 @@
           ]
         },
         "search": {
-          "description": "Global search participation. The default is enabled.",
-          "type": "object",
           "additionalProperties": false,
-          "properties": {
-            "global": {"type": "boolean", "description": "Include the plugin catalogue in global search."},
-            "globalSetting": {"type": "string", "minLength": 1, "description": "Key of a plugin boolean setting that controls global search participation."}
-          },
+          "description": "Global search participation. The default is enabled.",
           "oneOf": [
-            {"required": ["global"]},
-            {"required": ["globalSetting"]}
-          ]
+            {
+              "required": [
+                "global"
+              ]
+            },
+            {
+              "required": [
+                "globalSetting"
+              ]
+            }
+          ],
+          "properties": {
+            "global": {
+              "description": "Include the plugin catalogue in global search.",
+              "type": "boolean"
+            },
+            "globalSetting": {
+              "description": "Key of a plugin boolean setting that controls global search participation.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
         },
         "settings": {
-          "description": "Settings schema, {} or {\"$ref\":\"file\"}."
+          "description": "Settings schema, {} or {\"$ref\":\"file\"}. A field can declare visibleWhen with key naming another field in the same form and either equals (a JSON value) or in (an array of JSON values). The console hides the field when the value does not match and keeps its saved value."
         },
         "strings": {
           "description": "Locale to file path or inline key map. en is required when $t: keys are used.",

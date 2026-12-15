@@ -2,6 +2,24 @@ import { t } from "../../i18n";
 import { normalizeSessions, type NowPlaying } from "../../lib/health";
 import type { ClusterConsole, ClusterStatus } from "../../lib/types";
 
+/**
+ * The name of the cluster node a stream plays from, or undefined on a
+ * standalone server. A stream without a node is this server's own.
+ */
+export function streamNodeName(
+  s: Pick<NowPlaying, "node">,
+  status: ClusterStatus | null | undefined,
+): string | undefined {
+  if (status?.mode !== "postgres") return undefined;
+  const id = s.node || status.self?.id;
+  if (!id) return undefined;
+  const match = status.nodes?.find((n) => n.id === id);
+  if (match) return match.name || t("Unnamed node");
+  if (id === status.self?.id) return status.self?.name || t("Unnamed node");
+  if (status.error) return undefined;
+  return t("Previous node");
+}
+
 /** Join durable assignments to the existing cluster-wide observations by exact ID. */
 export function clusterActivity(
   streams: NowPlaying[],
@@ -15,18 +33,20 @@ export function clusterActivity(
     let stream = result.find((s) => s.id === a.sessionId || (a.playId && s.id === a.playId));
     if (!stream) {
       const p = a.playback;
+      // Assignments describe execution and can exist before the owner publishes a play.
+      if (!p?.title?.trim() || !p.viewer?.trim()) continue;
       stream = normalizeSessions([
         {
           ID: a.sessionId,
-          Key: p?.titleKey,
-          TitleName: p?.title,
-          Username: p?.viewer,
-          Client: { deviceName: p?.device, product: p?.app, protocol: p?.protocol },
-          Decision: p?.decision,
-          decisionVideoCopy: p?.videoCopy,
-          decisionAudioCopy: p?.audioCopy,
-          outputVideo: p?.video,
-          bitrateKbps: p?.bitrateKbps,
+          Key: p.titleKey,
+          TitleName: p.title,
+          Username: p.viewer,
+          Client: { deviceName: p.device, product: p.app, protocol: p.protocol },
+          Decision: p.decision,
+          decisionVideoCopy: p.videoCopy,
+          decisionAudioCopy: p.audioCopy,
+          outputVideo: p.video,
+          bitrateKbps: p.bitrateKbps,
         },
       ])[0]!;
       result.push(stream);

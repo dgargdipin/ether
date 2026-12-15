@@ -11,6 +11,10 @@ import (
 	"image/jpeg"
 	"math"
 	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/ratings"
 
 	"golang.org/x/image/font"
 
@@ -151,13 +155,7 @@ func (s *Service) paintBadges(dst *image.RGBA, labels []string, cfg Settings) er
 	}
 	var badges []badge
 	x, row := margin, 0
-	for _, label := range labels[:min(len(labels), 6)] {
-		label = strings.Map(func(r rune) rune {
-			if r < 32 {
-				return -1
-			}
-			return r
-		}, label)
+	for _, label := range labels {
 		runes := []rune(label)
 		for len(runes) > 0 && font.MeasureString(face, string(runes)).Ceil() > maxWidth-2*padding-markerWidth {
 			runes = runes[:len(runes)-1]
@@ -264,23 +262,14 @@ func (s *Service) SampleContext(ctx context.Context, cfg Settings) ([]byte, stri
 	if s.sampleErr != nil {
 		return nil, "", s.sampleErr
 	}
-	var labels []string
-	if cfg.Enabled {
-		if cfg.Status {
-			labels = append(labels, "NEW SEASON")
-		}
-		if cfg.Quality {
-			labels = append(labels, "4K HDR")
-		}
-		if cfg.Ratings {
-			if cfg.RatingStyle == "combined" {
-				labels = append(labels, "8.6")
-			} else {
-				labels = append(labels, "IMDb 8.6")
-			}
-		}
+	fixture := core.Title{Type: core.TypeShow, Year: 2025, Runtime: 48 * time.Minute, ContentRating: "TV-14"}
+	facts := Facts{NewSeason: true, Width: 3840, Height: 2160, HDR: true}
+	scores := []ratings.Badge{{Source: "imdb", Value: 8.6, Scale: 10}}
+	plan := posterPlan(&fixture, cfg, time.Time{}, facts, scores, nil, nil)
+	if len(plan.Labels) == 0 {
+		return s.sampleData, "image/jpeg", nil
 	}
-	return s.compositeContext(ctx, s.sampleData, labels, cfg)
+	return s.compositeContext(ctx, s.sampleData, plan.Labels, cfg)
 }
 
 func (s *Service) sampleOriginal() ([]byte, error) {

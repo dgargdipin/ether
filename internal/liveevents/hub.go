@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
 const (
@@ -70,6 +70,9 @@ type cachedEvent struct {
 	feedID    string
 	feedKey   string
 	hash      string
+	sourceAt  time.Time
+	replicaAt time.Time
+	revision  int64
 	fetchedAt time.Time
 	touchSeq  int64
 }
@@ -77,6 +80,8 @@ type cachedEvent struct {
 // eventTombstone keeps enough of an evicted event to suppress replayed updates.
 type eventTombstone struct {
 	feedKey, hash, updatedAt string
+	sourceAt, replicaAt      time.Time
+	revision                 int64
 	touchSeq                 int64
 }
 
@@ -126,8 +131,13 @@ type Subscription struct {
 
 	sendMu       sync.Mutex
 	closed       bool
-	lastSentHash map[string]string
+	lastSentHash map[string]sentEvent
 	closeOnce    sync.Once
+}
+
+type sentEvent struct {
+	hash     string
+	revision int64
 }
 
 // Updates returns a channel delivering batches of changed live events.
@@ -169,13 +179,10 @@ func (s *Subscription) matches(feedKey, eventID string) bool {
 	return ok
 }
 
-func (s *Subscription) enqueueUpdates(batch []core.LiveEvent) {
-	if len(batch) == 0 {
-		return
-	}
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	if s.closed {
+// enqueueUpdatesLocked queues an ordered batch without blocking the hub.
+// When the channel fills, keep the last accepted update for each pending ID.
+func (s *Subscription) enqueueUpdatesLocked(batch []core.LiveEvent) {
+	if s.closed || len(batch) == 0 {
 		return
 	}
 	select {
@@ -183,37 +190,40 @@ func (s *Subscription) enqueueUpdates(batch []core.LiveEvent) {
 		return
 	default:
 	}
-	// Channel full: coalesce oldest pending batch with the newest batch so the
-	// subscriber never stalls the hub and never drops the latest event state.
-	var merged []core.LiveEvent
-	select {
-	case prev := <-s.updates:
-		merged = mergeEventBatches(prev, batch)
-	default:
-		merged = batch
+	var pending eventBatch
+	pending.drain(s.updates)
+	pending.add(batch)
+	s.updates <- pending.events
+}
+
+type eventBatch struct {
+	events []core.LiveEvent
+	index  map[string]int
+}
+
+func (b *eventBatch) add(events []core.LiveEvent) {
+	if b.index == nil {
+		b.index = make(map[string]int, len(events))
 	}
-	select {
-	case s.updates <- merged:
-	default:
+	for _, ev := range events {
+		if idx, ok := b.index[ev.ID]; ok {
+			b.events[idx] = ev
+		} else {
+			b.index[ev.ID] = len(b.events)
+			b.events = append(b.events, ev)
+		}
 	}
 }
 
-func mergeEventBatches(older, newer []core.LiveEvent) []core.LiveEvent {
-	index := make(map[string]int, len(older)+len(newer))
-	out := make([]core.LiveEvent, 0, len(older)+len(newer))
-	for _, ev := range older {
-		index[ev.ID] = len(out)
-		out = append(out, ev)
-	}
-	for _, ev := range newer {
-		if idx, ok := index[ev.ID]; ok {
-			out[idx] = ev
-		} else {
-			index[ev.ID] = len(out)
-			out = append(out, ev)
+func (b *eventBatch) drain(updates <-chan []core.LiveEvent) {
+	for {
+		select {
+		case pending := <-updates:
+			b.add(pending)
+		default:
+			return
 		}
 	}
-	return out
 }
 
 // Hub caches live events from plugins, polls active feeds only while subscribed,
@@ -238,7 +248,7 @@ type Hub struct {
 	runCancel context.CancelFunc
 	wg        sync.WaitGroup
 
-	sfEvents    singleflight[core.LiveEventsResponse]
+	sfEvents    singleflight[cachedQuery]
 	sfDetail    singleflight[core.LiveEventDetail]
 	sfEntities  singleflight[core.LiveEventEntitiesResponse]
 	sfStandings singleflight[core.LiveEventStandingsResponse]
@@ -248,6 +258,7 @@ type Hub struct {
 	leading             bool
 	clusterBusReady     bool
 	feedsLoaded         bool
+	feedGeneration      uint64
 	feeds               map[string]FeedInfo // "pluginID:feedID" -> info
 	events              map[string]*cachedEvent
 	eventTombstones     map[string]eventTombstone
@@ -271,6 +282,7 @@ type Hub struct {
 	batchHooks          map[int64]func([]core.LiveEvent)
 	nextPollHookID      int64
 	pollHooks           map[int64]FeedPollHandler
+	publications        map[string][]func()
 	watchEnricher       WatchEnricher
 	detailWatchEnricher DetailWatchEnricher
 }
@@ -333,6 +345,7 @@ func NewHub(opts Options) *Hub {
 		runCancel:           runCancel,
 		leading:             opts.Cluster == nil,
 		feeds:               make(map[string]FeedInfo),
+		publications:        make(map[string][]func()),
 		events:              make(map[string]*cachedEvent),
 		eventTombstones:     make(map[string]eventTombstone),
 		feedEventCounts:     make(map[string]int),
@@ -356,6 +369,17 @@ func NewHub(opts Options) *Hub {
 		h.publishClusterSpoiler(viewerID)
 	})
 	return h
+}
+
+// InvalidateViewerSpoilers drops cached preferences and reveals after a
+// committed viewer change, or all viewer entries on cluster resync.
+func (h *Hub) InvalidateViewerSpoilers(from, into int64) {
+	if from == 0 {
+		h.spoilers.InvalidateAll()
+		return
+	}
+	h.spoilers.InvalidateViewer(from)
+	h.spoilers.InvalidateViewer(into)
 }
 
 // Start runs clusterbus subscriptions and (when clustered) the leader polling
@@ -562,6 +586,15 @@ func (h *Hub) SyncFeeds(ctx context.Context) {
 		next[f.Key()] = f
 	}
 	h.mu.Lock()
+	for key, info := range next {
+		if previous, ok := h.feeds[key]; ok {
+			info.generation = previous.generation
+		} else {
+			h.feedGeneration++
+			info.generation = h.feedGeneration
+		}
+		next[key] = info
+	}
 	h.feeds = next
 	h.feedsLoaded = true
 	// Drop cached events/queries/details for removed or disabled feeds.
@@ -725,55 +758,126 @@ func (h *Hub) resolveFeedSpecs(ctx context.Context, specs []string) []FeedRef {
 // short bounded TTL cache, updating the hub's event cache and fanning out any
 // detected changes.
 func (h *Hub) FetchEvents(ctx context.Context, pluginID, feedID string, q EventQuery) (core.LiveEventsResponse, error) {
+	result, _, err := h.fetchEvents(ctx, pluginID, feedID, q, false)
+	return result, err
+}
+
+// FetchEventsForPoll includes the query's expiry or the feed's failure cooldown
+// so a polling caller can schedule the next request using the same policy.
+func (h *Hub) FetchEventsForPoll(ctx context.Context, pluginID, feedID string, q EventQuery) (FeedPollResult, error) {
+	resp, next, err := h.fetchEvents(ctx, pluginID, feedID, q, false)
+	return FeedPollResult{Events: resp.Events, NextPollSec: resp.NextPollSec, NextPollAt: next}, err
+}
+
+func (h *Hub) fetchEvents(ctx context.Context, pluginID, feedID string, q EventQuery, polling bool) (core.LiveEventsResponse, time.Time, error) {
 	if h == nil || h.source == nil {
-		return core.LiveEventsResponse{}, ErrUnavailable
+		return core.LiveEventsResponse{}, time.Time{}, ErrUnavailable
 	}
 	info, ok := h.lookupFeed(ctx, pluginID, feedID)
 	if !ok {
-		return core.LiveEventsResponse{}, ErrNotFound
+		return core.LiveEventsResponse{}, time.Time{}, ErrNotFound
 	}
-	cacheKey := q.canonicalKey(pluginID, feedID)
-	now := h.clock.Now()
-
+	key := q.canonicalKey(pluginID, feedID)
 	h.mu.Lock()
-	if cq, ok := h.queryCache[cacheKey]; ok && now.Before(cq.expiresAt) {
-		h.cacheSeq++
-		cq.touchSeq = h.cacheSeq
-		resp := cloneEventsResponse(cq.resp)
-		h.mu.Unlock()
-		return resp, nil
+	cached, ok := h.freshQueryLocked(info, key)
+	if ok {
+		cached.resp = h.reconcileQueryLocked(cached.resp)
 	}
 	h.mu.Unlock()
+	if ok {
+		return cached.resp, cached.expiresAt, nil
+	}
 
-	callCtx, cancel := context.WithTimeout(h.runCtx, defaultCallTimeout)
-	defer cancel()
-	fullQuery := q.From == "" && q.To == "" && q.League == "" && len(q.IDs) == 0
-	resp, err := h.sfEvents.Do(ctx, callCtx, cacheKey, func(runCtx context.Context) (core.LiveEventsResponse, error) {
-		// A caller that missed the cache just before an earlier flight
-		// stored its answer must not start a second plugin call.
+	fullQuery := (EventQuery{}).canonicalKey(pluginID, feedID) == key
+	result, err := h.sfEvents.Do(ctx, h.runCtx, defaultCallTimeout, info.flightKey(key), func(runCtx context.Context) (cachedQuery, error) {
 		h.mu.Lock()
-		if cq, ok := h.queryCache[cacheKey]; ok && h.clock.Now().Before(cq.expiresAt) {
-			res := cloneEventsResponse(cq.resp)
+		if cached, ok := h.freshQueryLocked(info, key); ok {
 			h.mu.Unlock()
-			return res, nil
+			return cached, nil
 		}
+		err := h.checkFeedCallLocked(info)
 		h.mu.Unlock()
+		if err != nil {
+			return cachedQuery{}, err
+		}
+
 		res, retryAfter, err := h.callFeedEvents(runCtx, info, q)
 		if err != nil {
 			if runCtx.Err() == nil {
-				h.recordFeedPoll(info, retryAfter, 0, fullQuery, err)
+				h.recordFeedFailure(info, retryAfter, err)
 			}
-			return core.LiveEventsResponse{}, err
+			return cachedQuery{}, err
 		}
-		ttl := h.recordFeedPoll(info, 0, res.NextPollSec, fullQuery, nil)
-		h.ingestEvents(pluginID, feedID, res.Events, h.IsLeading())
-		h.storeQueryCache(cacheKey, res, ttl)
-		return res, nil
+
+		var result cachedQuery
+		var hooks []FeedPollHandler
+		_, active := h.commitEvents(pluginID, feedID, res.Events, nil, h.IsLeading(), info.generation, func(accepted []core.LiveEvent) {
+			res.Events = accepted
+			now := h.clock.Now()
+			ttl := effectivePollInterval(info, res.NextPollSec)
+			res.NextPollSec = int(ttl / time.Second)
+			// A successful query covers its own membership, independently of
+			// whatever the most recent event revision came from.
+			result = h.storeQueryCacheLocked(key, res, now.Add(ttl))
+			hooks = h.recordFeedPollLocked(info, now, ttl, 0, fullQuery || polling, nil)
+		})
+		if !active {
+			return cachedQuery{}, ErrNotFound
+		}
+		notifyFeedPoll(info, hooks)
+		return result, nil
 	})
-	if err != nil {
-		return core.LiveEventsResponse{}, err
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.activeGenerationLocked(info) {
+		return core.LiveEventsResponse{}, time.Time{}, ErrNotFound
 	}
-	return cloneEventsResponse(resp), nil
+	if err != nil {
+		var next time.Time
+		if health := h.feedHealth[info.Key()]; health != nil {
+			next = health.cooldownUntil
+		}
+		return core.LiveEventsResponse{}, next, err
+	}
+	return h.reconcileQueryLocked(result.resp), result.expiresAt, nil
+}
+
+func (h *Hub) freshQueryLocked(info FeedInfo, key string) (cachedQuery, bool) {
+	if cached := h.queryCache[key]; h.activeGenerationLocked(info) && cached != nil && h.clock.Now().Before(cached.expiresAt) {
+		h.cacheSeq++
+		cached.touchSeq = h.cacheSeq
+		return *cached, true
+	}
+	return cachedQuery{}, false
+}
+
+func (h *Hub) reconcileQueryLocked(resp core.LiveEventsResponse) core.LiveEventsResponse {
+	events := make([]core.LiveEvent, 0, len(resp.Events))
+	for _, event := range resp.Events {
+		if current := h.events[event.ID]; current != nil {
+			event = current.event
+		} else if tombstone, evicted := h.eventTombstones[event.ID]; evicted && IsStaleUpdate(tombstone.updatedAt, event.UpdatedAt) {
+			continue
+		}
+		events = append(events, event.Clone())
+	}
+	return core.LiveEventsResponse{Events: events, NextPollSec: resp.NextPollSec}
+}
+
+func (h *Hub) activeGenerationLocked(info FeedInfo) bool {
+	current, ok := h.feeds[info.Key()]
+	return ok && current.generation == info.generation
+}
+
+func (h *Hub) checkFeedCallLocked(info FeedInfo) error {
+	if !h.activeGenerationLocked(info) {
+		return ErrNotFound
+	}
+	if health := h.feedHealth[info.Key()]; health != nil && h.clock.Now().Before(health.cooldownUntil) {
+		return health.cooldownErr
+	}
+	return nil
 }
 
 // GetEvents returns a viewer-scoped, spoiler-filtered, watch-enriched snapshot
@@ -783,8 +887,12 @@ func (h *Hub) GetEvents(ctx context.Context, viewer *core.Viewer, ids []string) 
 	if h == nil || h.source == nil {
 		return nil, ErrUnavailable
 	}
+	return h.prepareEventsForViewer(ctx, viewer, h.getRawEvents(ctx, ids)), nil
+}
+
+func (h *Hub) getRawEvents(ctx context.Context, ids []string) []core.LiveEvent {
 	if len(ids) == 0 {
-		return []core.LiveEvent{}, nil
+		return []core.LiveEvent{}
 	}
 	h.ensureFeedsLoaded(ctx)
 
@@ -863,7 +971,7 @@ func (h *Hub) GetEvents(ctx context.Context, viewer *core.Viewer, ids []string) 
 			out = append(out, ev)
 		}
 	}
-	return h.prepareEventsForViewer(ctx, viewer, out), nil
+	return out
 }
 
 // GetDetail returns the viewer-scoped, spoiler-filtered, watch-enriched detail
@@ -881,34 +989,77 @@ func (h *Hub) GetDetail(ctx context.Context, viewer *core.Viewer, eventID string
 		return nil, ErrNotFound
 	}
 	fullID := core.NamespaceLiveEventID(pluginID, feedID, localID)
-	now := h.clock.Now()
 
 	h.mu.Lock()
-	if cd, ok := h.detailCache[fullID]; ok && now.Before(cd.expiresAt) {
+	detail, hit := h.freshDetailLocked(info, fullID)
+	h.mu.Unlock()
+	if !hit {
+		var err error
+		detail, err = h.sfDetail.Do(ctx, h.runCtx, defaultCallTimeout, info.flightKey(fullID), func(runCtx context.Context) (core.LiveEventDetail, error) {
+			h.mu.Lock()
+			cached, hit := h.freshDetailLocked(info, fullID)
+			err := h.checkFeedCallLocked(info)
+			h.mu.Unlock()
+			if hit {
+				return cached, nil
+			}
+			if err != nil {
+				return core.LiveEventDetail{}, err
+			}
+
+			res, retryAfter, err := h.callEventDetail(runCtx, info, localID)
+			if err != nil {
+				if runCtx.Err() == nil && (retryAfter > 0 || errors.Is(err, ErrRateLimited)) {
+					h.recordFeedFailure(info, retryAfter, err)
+				}
+				return core.LiveEventDetail{}, err
+			}
+			if res.ID != fullID {
+				return core.LiveEventDetail{}, ErrUnavailable
+			}
+			ttl := effectivePollInterval(info, 0)
+			_, active := h.commitEvents(pluginID, feedID, []core.LiveEvent{res.LiveEvent}, nil, h.IsLeading(), info.generation, func(accepted []core.LiveEvent) {
+				if len(accepted) == 0 {
+					res = core.LiveEventDetail{}
+					return
+				}
+				res.LiveEvent = accepted[0]
+				h.storeDetailCacheLocked(fullID, res, ttl)
+			})
+			if !active || res.ID == "" {
+				return core.LiveEventDetail{}, ErrNotFound
+			}
+			return res, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		h.mu.Lock()
+		if !h.activeGenerationLocked(info) {
+			h.mu.Unlock()
+			return nil, ErrNotFound
+		}
+		h.reconcileDetailLocked(&detail)
+		h.mu.Unlock()
+	}
+	return h.prepareDetailForViewer(ctx, viewer, detail.Clone()), nil
+}
+
+func (h *Hub) freshDetailLocked(info FeedInfo, id string) (core.LiveEventDetail, bool) {
+	if cd := h.detailCache[id]; h.activeGenerationLocked(info) && cd != nil && h.clock.Now().Before(cd.expiresAt) {
 		h.cacheSeq++
 		cd.touchSeq = h.cacheSeq
 		detail := cd.detail.Clone()
-		h.mu.Unlock()
-		return h.prepareDetailForViewer(ctx, viewer, detail), nil
+		h.reconcileDetailLocked(&detail)
+		return detail, true
 	}
-	h.mu.Unlock()
+	return core.LiveEventDetail{}, false
+}
 
-	callCtx, cancel := context.WithTimeout(h.runCtx, defaultCallTimeout)
-	defer cancel()
-	detail, err := h.sfDetail.Do(ctx, callCtx, fullID, func(runCtx context.Context) (core.LiveEventDetail, error) {
-		res, err := h.callEventDetail(runCtx, info, localID)
-		if err != nil {
-			return core.LiveEventDetail{}, err
-		}
-		ttl := time.Duration(max(info.MinIntervalSec, plugins.MinLiveFeedIntervalSec)) * time.Second
-		h.storeDetailCache(fullID, res, ttl)
-		h.ingestEvents(pluginID, feedID, []core.LiveEvent{res.LiveEvent}, h.IsLeading())
-		return res, nil
-	})
-	if err != nil {
-		return nil, err
+func (h *Hub) reconcileDetailLocked(detail *core.LiveEventDetail) {
+	if current := h.events[detail.ID]; current != nil {
+		detail.LiveEvent = current.event.Clone()
 	}
-	return h.prepareDetailForViewer(ctx, viewer, detail), nil
 }
 
 // GetEntities fetches followable entities from a plugin feed via single-flight
@@ -956,7 +1107,7 @@ func (h *Hub) getEntities(ctx context.Context, pluginID, feedID, kind, league, q
 	now := h.clock.Now()
 
 	h.mu.Lock()
-	if ce, ok := h.entitiesCache[cacheKey]; ok && now.Before(ce.expiresAt) {
+	if ce, ok := h.entitiesCache[cacheKey]; ok && h.activeGenerationLocked(info) && now.Before(ce.expiresAt) {
 		h.cacheSeq++
 		ce.touchSeq = h.cacheSeq
 		resp := cloneEntitiesResponse(ce.resp)
@@ -965,9 +1116,7 @@ func (h *Hub) getEntities(ctx context.Context, pluginID, feedID, kind, league, q
 	}
 	h.mu.Unlock()
 
-	callCtx, cancel := context.WithTimeout(h.runCtx, defaultCallTimeout)
-	defer cancel()
-	resp, err := h.sfEntities.Do(ctx, callCtx, cacheKey, func(runCtx context.Context) (core.LiveEventEntitiesResponse, error) {
+	resp, err := h.sfEntities.Do(ctx, h.runCtx, defaultCallTimeout, info.flightKey(cacheKey), func(runCtx context.Context) (core.LiveEventEntitiesResponse, error) {
 		query := map[string]string{}
 		if v := strings.TrimSpace(kind); v != "" {
 			query["kind"] = v
@@ -985,13 +1134,13 @@ func (h *Hub) getEntities(ctx context.Context, pluginID, feedID, kind, league, q
 			query = nil
 		}
 		path := "/ether/v1/live/" + url.PathEscape(info.FeedID) + "/entities"
-		pr, err := h.source.Call(runCtx, info.PluginID, plugins.Request{
+		pr, err := h.callFeedMetadata(runCtx, info, plugins.Request{
 			Method: http.MethodGet,
 			Path:   path,
 			Query:  query,
 		})
 		if err != nil {
-			return core.LiveEventEntitiesResponse{}, classifyPluginError(err, pr)
+			return core.LiveEventEntitiesResponse{}, err
 		}
 		if pr.Status == http.StatusNotFound {
 			return core.LiveEventEntitiesResponse{}, ErrNotFound
@@ -1027,7 +1176,9 @@ func (h *Hub) getEntities(ctx context.Context, pluginID, feedID, kind, league, q
 			}
 			e.Favorite = false
 		}
-		h.storeEntitiesCache(cacheKey, out, entitiesCacheTTL)
+		if !h.storeEntitiesCache(info, cacheKey, out, entitiesCacheTTL) {
+			return core.LiveEventEntitiesResponse{}, ErrNotFound
+		}
 		return out, nil
 	})
 	if err != nil {
@@ -1050,7 +1201,7 @@ func (h *Hub) GetStandings(ctx context.Context, pluginID, feedID, league string)
 	now := h.clock.Now()
 
 	h.mu.Lock()
-	if cs, ok := h.standingsCache[cacheKey]; ok && now.Before(cs.expiresAt) {
+	if cs, ok := h.standingsCache[cacheKey]; ok && h.activeGenerationLocked(info) && now.Before(cs.expiresAt) {
 		h.cacheSeq++
 		cs.touchSeq = h.cacheSeq
 		resp := cloneStandingsResponse(cs.resp)
@@ -1059,21 +1210,19 @@ func (h *Hub) GetStandings(ctx context.Context, pluginID, feedID, league string)
 	}
 	h.mu.Unlock()
 
-	callCtx, cancel := context.WithTimeout(h.runCtx, defaultCallTimeout)
-	defer cancel()
-	resp, err := h.sfStandings.Do(ctx, callCtx, cacheKey, func(runCtx context.Context) (core.LiveEventStandingsResponse, error) {
+	resp, err := h.sfStandings.Do(ctx, h.runCtx, defaultCallTimeout, info.flightKey(cacheKey), func(runCtx context.Context) (core.LiveEventStandingsResponse, error) {
 		var query map[string]string
 		if v := strings.TrimSpace(league); v != "" {
 			query = map[string]string{"league": v}
 		}
 		path := "/ether/v1/live/" + url.PathEscape(info.FeedID) + "/standings"
-		pr, err := h.source.Call(runCtx, info.PluginID, plugins.Request{
+		pr, err := h.callFeedMetadata(runCtx, info, plugins.Request{
 			Method: http.MethodGet,
 			Path:   path,
 			Query:  query,
 		})
 		if err != nil {
-			return core.LiveEventStandingsResponse{}, classifyPluginError(err, pr)
+			return core.LiveEventStandingsResponse{}, err
 		}
 		if pr.Status == http.StatusNotFound {
 			return core.LiveEventStandingsResponse{}, ErrNotFound
@@ -1093,7 +1242,9 @@ func (h *Hub) GetStandings(ctx context.Context, pluginID, feedID, league string)
 		if out.Tables == nil {
 			out.Tables = []core.LiveEventTable{}
 		}
-		h.storeStandingsCache(cacheKey, out, standingsCacheTTL)
+		if !h.storeStandingsCache(info, cacheKey, out, standingsCacheTTL) {
+			return core.LiveEventStandingsResponse{}, ErrNotFound
+		}
 		return out, nil
 	})
 	if err != nil {
@@ -1138,7 +1289,7 @@ func (h *Hub) Subscribe(ctx context.Context, req SubscribeRequest) (*Subscriptio
 		feeds:          feeds,
 		eventIDs:       eventIDs,
 		updates:        make(chan []core.LiveEvent, defaultSubBuffer),
-		lastSentHash:   make(map[string]string),
+		lastSentHash:   make(map[string]sentEvent),
 	}
 
 	h.mu.Lock()
@@ -1192,97 +1343,70 @@ func (h *Hub) SubscriptionSnapshot(ctx context.Context, sub *Subscription) ([]co
 	}
 	sort.Strings(eventIDs)
 
-	seen := make(map[string]struct{})
-	var raw []core.LiveEvent
-
+	var raw eventBatch
 	for _, ref := range feedRefs {
-		fk := ref.String()
-		cached := h.cachedEventsForFeed(fk)
-		if len(cached) == 0 && h.source != nil {
-			if resp, err := h.FetchEvents(ctx, ref.PluginID, ref.FeedID, EventQuery{}); err == nil {
-				cached = resp.Events
-			}
+		resp, err := h.FetchEvents(ctx, ref.PluginID, ref.FeedID, EventQuery{})
+		if err != nil {
+			resp.Events = h.cachedEventsForFeed(ref.String())
 		}
-		for _, ev := range cached {
-			if _, dup := seen[ev.ID]; dup {
-				continue
-			}
-			seen[ev.ID] = struct{}{}
-			raw = append(raw, ev.Clone())
-		}
+		raw.add(resp.Events)
 	}
 
-	if len(eventIDs) > 0 {
-		var missing []string
-		h.mu.Lock()
-		for _, eid := range eventIDs {
-			if _, dup := seen[eid]; dup {
-				continue
-			}
-			if ce, ok := h.events[eid]; ok {
-				seen[eid] = struct{}{}
-				raw = append(raw, ce.event.Clone())
-			} else {
-				missing = append(missing, eid)
-			}
-		}
-		h.mu.Unlock()
-
-		if len(missing) > 0 && h.source != nil {
-			byFeed := make(map[FeedRef][]string)
-			for _, eid := range missing {
-				if p, f, lid, ok := core.ParseLiveEventID(eid); ok {
-					ref := FeedRef{PluginID: p, FeedID: f}
-					byFeed[ref] = append(byFeed[ref], lid)
-				}
-			}
-			for ref, lids := range byFeed {
-				if resp, err := h.FetchEvents(ctx, ref.PluginID, ref.FeedID, EventQuery{IDs: lids}); err == nil {
-					for _, ev := range resp.Events {
-						if _, dup := seen[ev.ID]; !dup {
-							seen[ev.ID] = struct{}{}
-							raw = append(raw, ev.Clone())
-						}
-					}
-				}
-			}
+	missing := make([]string, 0, len(eventIDs))
+	for _, id := range eventIDs {
+		if _, covered := raw.index[id]; !covered {
+			missing = append(missing, id)
 		}
 	}
+	raw.add(h.getRawEvents(ctx, missing))
 
-	sort.Slice(raw, func(i, j int) bool { return raw[i].ID < raw[j].ID })
-	if len(raw) == 0 {
-		return []core.LiveEvent{}, nil
+	revisions := make(map[string]int64, len(raw.events))
+	h.mu.Lock()
+	for i, ev := range raw.events {
+		if current := h.events[ev.ID]; current != nil {
+			raw.events[i] = current.event.Clone()
+			revisions[ev.ID] = current.revision
+		}
 	}
+	h.mu.Unlock()
 
-	var out []core.LiveEvent
+	out := raw.events
 	if sub.filterSpoilers && sub.invalidateOnly {
-		out = h.ApplySpoilers(ctx, sub.viewerWithID(), raw)
+		out = h.ApplySpoilers(ctx, sub.viewerWithID(), out)
 	} else if sub.filterSpoilers {
-		out = h.prepareEventsForViewer(ctx, sub.viewerWithID(), raw)
-	} else {
-		out = raw
+		out = h.prepareEventsForViewer(ctx, sub.viewerWithID(), out)
 	}
 
 	sub.sendMu.Lock()
-	// Merge any concurrent updates that raced with snapshot collection so the
-	// initial update frame carries the newest state without duplicate frames.
-	for {
-		select {
-		case pending := <-sub.updates:
-			out = mergeEventBatches(out, pending)
-		default:
-			goto drained
+	// A snapshot can see a committed revision before its queued publication.
+	// Preserve it when draining pending updates from before that commit.
+	var pending, merged eventBatch
+	pending.drain(sub.updates)
+	merged.add(out)
+	for _, ev := range pending.events {
+		sent := sub.lastSentHash[ev.ID]
+		if idx, included := merged.index[ev.ID]; included {
+			revision := revisions[ev.ID]
+			if revision != 0 && sent.revision != 0 {
+				if sent.revision < revision {
+					continue
+				}
+			} else if IsStaleUpdate(merged.events[idx].UpdatedAt, ev.UpdatedAt) {
+				continue
+			}
 		}
+		merged.add([]core.LiveEvent{ev})
+		revisions[ev.ID] = sent.revision
 	}
-drained:
+	out = merged.events
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	for _, ev := range out {
-		if len(sub.lastSentHash) >= maxSubSentHashes {
-			sub.lastSentHash = make(map[string]string)
-		}
-		sub.lastSentHash[ev.ID] = VisibleHash(ev)
+		sub.recordSentLocked(ev.ID, VisibleHash(ev), revisions[ev.ID])
 	}
 	sub.sendMu.Unlock()
+	if out == nil {
+		out = []core.LiveEvent{}
+	}
 	return out, nil
 }
 
@@ -1348,15 +1472,10 @@ func (h *Hub) deliverAlertLocal(ctx context.Context, viewerID int64, alert core.
 	if h == nil || h.alertHub == nil || h.alertHub.SubscriberCount(viewerID) == 0 {
 		return 0
 	}
-	spoilerFree, _ := h.spoilers.SpoilerFree(ctx, viewerID)
-	if spoilerFree {
-		revealed := false
-		if alert.EventID != "" {
-			revealed, _ = h.spoilers.IsRevealed(ctx, viewerID, alert.EventID)
-		}
-		if !revealed && !AllowAlertWhenSpoilerFree(alert.Kind) {
-			return 0
-		}
+	// An alert about no event (a server message to the viewer) has no
+	// score to spoil.
+	if alert.EventID != "" && !AllowAlertWhenSpoilerFree(alert.Kind) && h.spoilers.maskEvent(ctx, viewerID, alert.EventID) {
+		return 0
 	}
 	return h.alertHub.PublishAlert(viewerID, alert)
 }
@@ -1411,8 +1530,10 @@ func (h *Hub) RevealEvent(ctx context.Context, viewer *core.Viewer, eventID stri
 	feedKey := p + ":" + f
 
 	var cached *core.LiveEvent
+	var revision int64
 	h.mu.Lock()
 	if ce, exists := h.events[eventID]; exists {
+		revision = ce.revision
 		cp := ce.event.Clone()
 		// Advance updatedAt on the viewer's revealed copy so clients merging by
 		// updatedAt replace the previously spoiler-masked event immediately.
@@ -1435,17 +1556,8 @@ func (h *Hub) RevealEvent(ctx context.Context, viewer *core.Viewer, eventID stri
 		return nil, nil
 	}
 	ev := prepared[0]
-	visHash := VisibleHash(ev)
 	for _, sub := range targets {
-		sub.sendMu.Lock()
-		alreadySent := sub.lastSentHash[ev.ID] == visHash
-		if !alreadySent {
-			sub.lastSentHash[ev.ID] = visHash
-		}
-		sub.sendMu.Unlock()
-		if !alreadySent {
-			sub.enqueueUpdates([]core.LiveEvent{ev.Clone()})
-		}
+		h.deliverSubscription(sub, []core.LiveEvent{ev}, map[string]int64{ev.ID: revision})
 	}
 	return &ev, nil
 }
@@ -1461,7 +1573,7 @@ func (h *Hub) clearViewerSentHashes(viewerID int64) {
 	h.mu.Unlock()
 	for _, sub := range targets {
 		sub.sendMu.Lock()
-		sub.lastSentHash = make(map[string]string)
+		sub.lastSentHash = make(map[string]sentEvent)
 		sub.sendMu.Unlock()
 	}
 }
@@ -1477,20 +1589,23 @@ func (h *Hub) ApplySpoilers(ctx context.Context, viewer *core.Viewer, events []c
 	for i, ev := range events {
 		out[i] = ev.Clone()
 	}
+	h.maskEvents(ctx, viewer, out)
+	return out
+}
+
+func (h *Hub) maskEvents(ctx context.Context, viewer *core.Viewer, events []core.LiveEvent) {
 	if h == nil || viewer == nil || viewer.ID <= 0 {
-		return out
+		return
 	}
 	spoilerFree, err := h.spoilers.SpoilerFree(ctx, viewer.ID)
-	if err != nil || !spoilerFree {
-		return out
+	if err == nil && !spoilerFree {
+		return
 	}
-	for i := range out {
-		revealed, _ := h.spoilers.IsRevealed(ctx, viewer.ID, out[i].ID)
-		if !revealed {
-			out[i] = MaskEvent(out[i])
+	for i := range events {
+		if err != nil || !h.spoilers.revealed(ctx, viewer.ID, events[i].ID) {
+			events[i] = MaskEvent(events[i])
 		}
 	}
-	return out
 }
 
 func (h *Hub) prepareEventsForViewer(ctx context.Context, viewer *core.Viewer, events []core.LiveEvent) []core.LiveEvent {
@@ -1507,19 +1622,7 @@ func (h *Hub) prepareEventsForViewer(ctx context.Context, viewer *core.Viewer, e
 	if enricher != nil && viewer != nil {
 		enricher(ctx, viewer, out)
 	}
-	if viewer == nil || viewer.ID <= 0 {
-		return out
-	}
-	spoilerFree, err := h.spoilers.SpoilerFree(ctx, viewer.ID)
-	if err != nil || !spoilerFree {
-		return out
-	}
-	for i := range out {
-		revealed, _ := h.spoilers.IsRevealed(ctx, viewer.ID, out[i].ID)
-		if !revealed {
-			out[i] = MaskEvent(out[i])
-		}
-	}
+	h.maskEvents(ctx, viewer, out)
 	return out
 }
 
@@ -1541,12 +1644,7 @@ func (h *Hub) prepareDetailForViewer(ctx context.Context, viewer *core.Viewer, d
 	if viewer == nil || viewer.ID <= 0 {
 		return &out
 	}
-	spoilerFree, err := h.spoilers.SpoilerFree(ctx, viewer.ID)
-	if err != nil || !spoilerFree {
-		return &out
-	}
-	revealed, _ := h.spoilers.IsRevealed(ctx, viewer.ID, out.ID)
-	if !revealed {
+	if h.spoilers.maskEvent(ctx, viewer.ID, out.ID) {
 		out = MaskDetail(out)
 	}
 	return &out
@@ -1721,54 +1819,16 @@ func (h *Hub) runFeedPoller(ctx context.Context, feedKey string) {
 		if !active {
 			return
 		}
-		baseInterval := time.Duration(max(info.MinIntervalSec, plugins.MinLiveFeedIntervalSec)) * time.Second
-
-		h.mu.Lock()
-		h.feedLastPolled[feedKey] = h.clock.Now()
-		h.mu.Unlock()
-
-		callCtx, cancel := context.WithTimeout(ctx, defaultCallTimeout)
-		cacheKey := q.canonicalKey(info.PluginID, info.FeedID)
-		var retryAfter time.Duration
-		var pollDelay time.Duration
-		resp, err := h.sfEvents.Do(ctx, callCtx, cacheKey, func(runCtx context.Context) (core.LiveEventsResponse, error) {
-			res, ra, callErr := h.callFeedEvents(runCtx, info, q)
-			retryAfter = ra
-			if callErr != nil {
-				if runCtx.Err() == nil {
-					pollDelay = h.recordFeedPoll(info, ra, 0, true, callErr)
-				}
-				return core.LiveEventsResponse{}, callErr
-			}
-			ttl := h.recordFeedPoll(info, 0, res.NextPollSec, true, nil)
-			pollDelay = ttl
-			h.ingestEvents(info.PluginID, info.FeedID, res.Events, true)
-			h.storeQueryCache(cacheKey, res, ttl)
-			return res, nil
-		})
-		cancel()
-
-		var delay time.Duration
+		_, next, err := h.fetchEvents(ctx, info.PluginID, info.FeedID, q, true)
+		if ctx.Err() != nil {
+			return
+		}
+		delay := next.Sub(h.clock.Now())
+		if delay <= 0 {
+			delay = effectivePollInterval(info, 0)
+		}
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			delay = pollDelay
-			if delay <= 0 {
-				h.mu.Lock()
-				errs := 1
-				if fh := h.feedHealth[feedKey]; fh != nil && fh.ConsecutiveErrors > 0 {
-					errs = fh.ConsecutiveErrors
-				}
-				h.mu.Unlock()
-				delay = errorBackoff(baseInterval, errs, retryAfter)
-			}
 			h.log.Debug("liveevents: feed poll failed", "feed", feedKey, "err", err, "backoff", delay)
-		} else {
-			delay = pollDelay
-			if delay <= 0 {
-				delay = effectivePollInterval(info, resp.NextPollSec)
-			}
 		}
 
 		if timer == nil {
@@ -1784,50 +1844,61 @@ func (h *Hub) runFeedPoller(ctx context.Context, feedKey string) {
 	}
 }
 
-func (h *Hub) recordFeedPoll(info FeedInfo, retryAfter time.Duration, nextPollSec int, updateThrottle bool, pollErr error) time.Duration {
-	baseInterval := time.Duration(max(info.MinIntervalSec, plugins.MinLiveFeedIntervalSec)) * time.Second
-	now := h.clock.Now()
-	fk := info.Key()
-
+func (h *Hub) recordFeedFailure(info FeedInfo, retryAfter time.Duration, pollErr error) {
 	h.mu.Lock()
-	if updateThrottle {
-		h.feedLastPolled[fk] = now
+	if !h.activeGenerationLocked(info) {
+		h.mu.Unlock()
+		return
 	}
+	hooks := h.recordFeedPollLocked(info, h.clock.Now(), 0, retryAfter, false, pollErr)
+	h.mu.Unlock()
+	notifyFeedPoll(info, hooks)
+}
+
+func (h *Hub) recordFeedPollLocked(info FeedInfo, now time.Time, delay, retryAfter time.Duration, updateThrottle bool, pollErr error) []FeedPollHandler {
+	fk := info.Key()
 	st := h.feedHealth[fk]
 	if st == nil {
 		st = &FeedHealth{}
 		h.feedHealth[fk] = st
 	}
 	st.LastPollAt = now
-	var delay time.Duration
 	if pollErr == nil {
-		delay = effectivePollInterval(info, nextPollSec)
 		st.LastOkAt = now
-		st.LastError = ""
-		st.ConsecutiveErrors = 0
-		st.NextPollSec = int(delay / time.Second)
 		if updateThrottle {
+			h.feedLastPolled[fk] = now
 			st.NextPollAt = now.Add(delay)
-		} else if st.NextPollAt.Before(now) {
-			st.NextPollAt = time.Time{}
+		}
+		// A success that was already in flight cannot clear a newer cooldown.
+		if !now.Before(st.cooldownUntil) {
+			st.LastError = ""
+			st.ConsecutiveErrors = 0
+			st.NextPollSec = int(delay / time.Second)
+		} else if st.cooldownUntil.After(st.NextPollAt) {
+			st.NextPollAt = st.cooldownUntil
 		}
 	} else {
 		st.ConsecutiveErrors++
-		delay = errorBackoff(baseInterval, st.ConsecutiveErrors, retryAfter)
+		delay = errorBackoff(effectivePollInterval(info, 0), st.ConsecutiveErrors, retryAfter)
 		st.LastError = pollErr.Error()
-		st.NextPollSec = int(delay / time.Second)
-		st.NextPollAt = now.Add(delay)
+		if until := now.Add(delay); !until.Before(st.cooldownUntil) {
+			st.cooldownUntil = until
+			st.cooldownErr = pollErr
+		}
+		st.NextPollSec = int(st.cooldownUntil.Sub(now) / time.Second)
+		st.NextPollAt = st.cooldownUntil
 	}
 	hooks := make([]FeedPollHandler, 0, len(h.pollHooks))
 	for _, fn := range h.pollHooks {
 		hooks = append(hooks, fn)
 	}
-	h.mu.Unlock()
+	return hooks
+}
 
+func notifyFeedPoll(info FeedInfo, hooks []FeedPollHandler) {
 	for _, fn := range hooks {
 		fn(info.PluginID, info.FeedID)
 	}
-	return delay
 }
 
 // PluginCachedSnapshot returns cached feed overviews (health, leagues, entity
@@ -2018,11 +2089,7 @@ func (h *Hub) PluginCachedSnapshot(ctx context.Context, pluginID string) ([]Feed
 
 func effectivePollInterval(info FeedInfo, nextPollSec int) time.Duration {
 	sec := max(info.MinIntervalSec, nextPollSec, plugins.MinLiveFeedIntervalSec)
-	d := time.Duration(sec) * time.Second
-	if d > maxPollInterval {
-		return maxPollInterval
-	}
-	return d
+	return time.Duration(min(sec, int(maxPollInterval/time.Second))) * time.Second
 }
 
 func errorBackoff(base time.Duration, consecutiveErrors int, retryAfter time.Duration) time.Duration {
@@ -2073,15 +2140,20 @@ func (h *Hub) callFeedEvents(ctx context.Context, info FeedInfo, q EventQuery) (
 			return core.LiveEventsResponse{}, 0, fmt.Errorf("%w: invalid events payload: %v", ErrUnavailable, err)
 		}
 	}
+	wanted := make(map[string]struct{}, len(q.IDs))
+	for _, id := range q.IDs {
+		if id = strings.TrimSpace(id); id != "" {
+			wanted[core.NamespaceLiveEventID(info.PluginID, info.FeedID, id)] = struct{}{}
+		}
+	}
 	normalized := make([]core.LiveEvent, 0, len(out.Events))
-	now := h.clock.Now().UTC().Format(time.RFC3339)
 	for _, ev := range out.Events {
 		if strings.TrimSpace(ev.ID) == "" {
 			continue
 		}
 		ev = NormalizeEvent(info.PluginID, info.FeedID, ev)
-		if ev.UpdatedAt == "" {
-			ev.UpdatedAt = now
+		if _, match := wanted[ev.ID]; len(wanted) > 0 && !match {
+			continue
 		}
 		normalized = append(normalized, ev)
 	}
@@ -2089,39 +2161,58 @@ func (h *Hub) callFeedEvents(ctx context.Context, info FeedInfo, q EventQuery) (
 	return out, 0, nil
 }
 
-func (h *Hub) callEventDetail(ctx context.Context, info FeedInfo, localID string) (core.LiveEventDetail, error) {
+func (h *Hub) callEventDetail(ctx context.Context, info FeedInfo, localID string) (core.LiveEventDetail, time.Duration, error) {
 	path := "/ether/v1/live/" + url.PathEscape(info.FeedID) + "/events/" + url.PathEscape(localID)
 	pr, err := h.source.Call(ctx, info.PluginID, plugins.Request{
 		Method: http.MethodGet,
 		Path:   path,
 	})
 	if err != nil {
-		return core.LiveEventDetail{}, classifyPluginError(err, pr)
+		return core.LiveEventDetail{}, parseRetryAfter(pr.Headers, h.clock.Now()), classifyPluginError(err, pr)
 	}
 	if pr.Status == http.StatusNotFound {
-		return core.LiveEventDetail{}, ErrNotFound
+		return core.LiveEventDetail{}, 0, ErrNotFound
 	}
 	if pr.Status == http.StatusTooManyRequests {
-		return core.LiveEventDetail{}, ErrRateLimited
+		return core.LiveEventDetail{}, parseRetryAfter(pr.Headers, h.clock.Now()), ErrRateLimited
 	}
 	if pr.Status < 200 || pr.Status >= 300 {
-		return core.LiveEventDetail{}, fmt.Errorf("%w: plugin %s returned %d", ErrUnavailable, info.PluginID, pr.Status)
+		return core.LiveEventDetail{}, parseRetryAfter(pr.Headers, h.clock.Now()), fmt.Errorf("%w: plugin %s returned %d", ErrUnavailable, info.PluginID, pr.Status)
 	}
 	var out core.LiveEventDetail
 	if len(pr.Body) == 0 {
-		return core.LiveEventDetail{}, ErrNotFound
+		return core.LiveEventDetail{}, 0, ErrNotFound
 	}
 	if err := json.Unmarshal(pr.Body, &out); err != nil {
-		return core.LiveEventDetail{}, fmt.Errorf("%w: invalid detail payload: %v", ErrUnavailable, err)
+		return core.LiveEventDetail{}, 0, fmt.Errorf("%w: invalid detail payload: %v", ErrUnavailable, err)
 	}
 	if strings.TrimSpace(out.ID) == "" {
 		out.ID = localID
 	}
 	out = NormalizeDetail(info.PluginID, info.FeedID, out)
-	if out.UpdatedAt == "" {
-		out.UpdatedAt = h.clock.Now().UTC().Format(time.RFC3339)
+	return out, 0, nil
+}
+
+func (h *Hub) callFeedMetadata(ctx context.Context, info FeedInfo, req plugins.Request) (plugins.Response, error) {
+	h.mu.Lock()
+	err := h.checkFeedCallLocked(info)
+	h.mu.Unlock()
+	if err != nil {
+		return plugins.Response{}, err
 	}
-	return out, nil
+	resp, err := h.source.Call(ctx, info.PluginID, req)
+	retryAfter := parseRetryAfter(resp.Headers, h.clock.Now())
+	if err != nil {
+		err = classifyPluginError(err, resp)
+	} else if resp.Status == http.StatusTooManyRequests {
+		err = ErrRateLimited
+	} else if resp.Status >= 300 && retryAfter > 0 {
+		err = ErrUnavailable
+	}
+	if ctx.Err() == nil && err != nil && (retryAfter > 0 || errors.Is(err, ErrRateLimited)) {
+		h.recordFeedFailure(info, retryAfter, err)
+	}
+	return resp, err
 }
 
 func classifyPluginError(err error, pr plugins.Response) error {
@@ -2135,25 +2226,11 @@ func classifyPluginError(err error, pr plugins.Response) error {
 }
 
 func parseRetryAfter(headers map[string]string, now time.Time) time.Duration {
-	if len(headers) == 0 {
-		return 0
-	}
-	var raw string
 	for k, v := range headers {
 		if strings.EqualFold(k, "Retry-After") {
-			raw = strings.TrimSpace(v)
-			break
-		}
-	}
-	if raw == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		if d := t.Sub(now); d > 0 {
-			return d
+			// A zero hint leaves the feed's normal error backoff in place.
+			delay, _ := retryafter.Parse(v, now, maxRetryAfter)
+			return delay
 		}
 	}
 	return 0
@@ -2167,83 +2244,135 @@ type eventDelta struct {
 }
 
 func (h *Hub) ingestEvents(pluginID, feedID string, events []core.LiveEvent, broadcastCluster bool) []core.LiveEvent {
-	if len(events) == 0 {
-		return nil
-	}
+	changed, _ := h.commitEvents(pluginID, feedID, events, nil, broadcastCluster, 0, nil)
+	return changed
+}
+
+// commitEvents selects the accepted revisions and commits response coverage
+// under the same lock before publishing semantic changes.
+func (h *Hub) commitEvents(pluginID, feedID string, events []core.LiveEvent, sourceTimes []time.Time, broadcastCluster bool, generation uint64, commit func([]core.LiveEvent)) ([]core.LiveEvent, bool) {
 	feedKey := pluginID + ":" + feedID
 	now := h.clock.Now()
 
+	winners := make(map[string]core.LiveEvent, len(events))
+	ids := make([]string, 0, len(events))
 	var changed []core.LiveEvent
+	var clusterChanges []clusterEvent
+	revisions := make(map[string]int64)
 	var deltas []eventDelta
 	var hooks []ChangeHandler
 	var batchHooks []func([]core.LiveEvent)
 	var matchingSubs []*Subscription
 
 	h.mu.Lock()
+	if generation != 0 && h.feeds[feedKey].generation != generation {
+		h.mu.Unlock()
+		return nil, false
+	}
 	batchStart := h.cacheSeq
-	for _, ev := range events {
+	for i, ev := range events {
 		if strings.TrimSpace(ev.ID) == "" {
 			continue
 		}
 		ev = NormalizeEvent(pluginID, feedID, ev)
-		if ev.UpdatedAt == "" {
-			ev.UpdatedAt = now.UTC().Format(time.RFC3339)
+		if _, seen := winners[ev.ID]; !seen {
+			ids = append(ids, ev.ID)
+			winners[ev.ID] = core.LiveEvent{}
+		}
+
+		revision := parseEventTime(ev.UpdatedAt)
+		sourceAt := revision
+		var replicaAt time.Time
+		if sourceTimes != nil {
+			sourceAt = sourceTimes[i]
+			replicaAt = revision
+		}
+		if revision.IsZero() {
+			revision = now.UTC().Truncate(time.Second)
+		}
+
+		prev := h.events[ev.ID]
+		previous := h.eventTombstones[ev.ID]
+		if prev != nil {
+			previous = eventTombstone{
+				hash: prev.hash, updatedAt: prev.event.UpdatedAt, sourceAt: prev.sourceAt, replicaAt: prev.replicaAt, revision: prev.revision,
+			}
+			winners[ev.ID] = prev.event
+		}
+		if !sourceAt.IsZero() && sourceAt.Before(previous.sourceAt) {
+			continue
+		}
+		if sourceAt.IsZero() {
+			sourceAt = previous.sourceAt
+		}
+		if sourceAt.Equal(previous.sourceAt) {
+			// Order replicated corrections by the sender's revision. Local
+			// delivery revisions may have advanced independently.
+			if !replicaAt.IsZero() && !replicaAt.After(previous.replicaAt) {
+				continue
+			}
+			if replicaAt.IsZero() {
+				replicaAt = previous.replicaAt
+			}
 		}
 		nextHash := ContentHash(ev)
+		unchanged := previous.hash == nextHash
 		h.cacheSeq++
-
-		prev, exists := h.events[ev.ID]
-		if exists {
-			if IsStaleUpdate(prev.event.UpdatedAt, ev.UpdatedAt) {
-				continue
-			}
+		if prev != nil && unchanged {
+			prev.sourceAt = sourceAt
+			prev.replicaAt = replicaAt
 			prev.fetchedAt = now
 			prev.touchSeq = h.cacheSeq
-			if prev.hash == nextHash {
-				continue
-			}
-			// Content changed: guarantee strictly advancing updatedAt so clients
-			// merging by updatedAt never discard a real score/status change.
-			if ev.UpdatedAt == prev.event.UpdatedAt {
-				ev.UpdatedAt = bumpUpdatedAt(prev.event.UpdatedAt, now)
-			}
-			if len(h.changeHooks) != 0 {
-				prevCopy := prev.event.Clone()
-				deltas = append(deltas, eventDelta{prev: &prevCopy, next: ev})
-			}
-			prev.event = ev.Clone()
-			prev.hash = nextHash
-			changed = append(changed, ev.Clone())
-		} else {
-			tombstone, evicted := h.eventTombstones[ev.ID]
-			if evicted && IsStaleUpdate(tombstone.updatedAt, ev.UpdatedAt) {
-				continue
-			}
-			unchanged := evicted && tombstone.hash == nextHash
-			if evicted && !unchanged && ev.UpdatedAt == tombstone.updatedAt {
-				ev.UpdatedAt = bumpUpdatedAt(tombstone.updatedAt, now)
-			}
+			continue
+		}
+
+		previousRevision := parseEventTime(previous.updatedAt)
+		if unchanged {
+			revision = previousRevision
+		} else if !revision.After(previousRevision) {
+			revision = previousRevision.Add(time.Second)
+		}
+		ev.UpdatedAt = revision.UTC().Format(time.RFC3339Nano)
+		sequence := previous.revision
+		if !unchanged {
+			sequence = h.cacheSeq
+		}
+		if prev == nil {
 			delete(h.eventTombstones, ev.ID)
-			h.events[ev.ID] = &cachedEvent{
-				event:     ev.Clone(),
-				pluginID:  pluginID,
-				feedID:    feedID,
-				feedKey:   feedKey,
-				hash:      nextHash,
-				fetchedAt: now,
-				touchSeq:  h.cacheSeq,
-			}
 			h.feedEventCounts[feedKey]++
-			if unchanged {
-				continue
+		}
+		h.events[ev.ID] = &cachedEvent{
+			event: ev, pluginID: pluginID, feedID: feedID, feedKey: feedKey,
+			hash: nextHash, sourceAt: sourceAt, replicaAt: replicaAt, revision: sequence, fetchedAt: now, touchSeq: h.cacheSeq,
+		}
+		winners[ev.ID] = ev
+		if unchanged {
+			continue
+		}
+		revisions[ev.ID] = sequence
+		changed = append(changed, ev.Clone())
+		if broadcastCluster && h.cbus != nil {
+			clusterChanges = append(clusterChanges, clusterEvent{event: ev, sourceAt: sourceAt})
+		}
+		if len(h.changeHooks) != 0 {
+			delta := eventDelta{next: ev}
+			if prev != nil {
+				prevCopy := prev.event.Clone()
+				delta.prev = &prevCopy
 			}
-			changed = append(changed, ev.Clone())
-			if len(h.changeHooks) != 0 {
-				deltas = append(deltas, eventDelta{next: ev})
-			}
+			deltas = append(deltas, delta)
+		}
+	}
+	accepted := make([]core.LiveEvent, 0, len(ids))
+	for _, id := range ids {
+		if ev := winners[id]; ev.ID != "" {
+			accepted = append(accepted, ev.Clone())
 		}
 	}
 
+	if commit != nil {
+		commit(accepted)
+	}
 	h.evictEventsLocked(feedKey, batchStart)
 	if len(changed) > 0 {
 		if len(h.changeHooks) > 0 {
@@ -2263,11 +2392,46 @@ func (h *Hub) ingestEvents(pluginID, feedID string, events []core.LiveEvent, bro
 				}
 			}
 		}
+		pending, publishing := h.publications[feedKey]
+		h.publications[feedKey] = append(pending, func() {
+			h.publishEvents(pluginID, feedID, generation, clusterChanges, changed, revisions, deltas, hooks, batchHooks, matchingSubs)
+		})
+		h.mu.Unlock()
+		if !publishing {
+			h.drainPublications(feedKey)
+		}
+	} else {
+		h.mu.Unlock()
 	}
-	h.mu.Unlock()
+	return changed, true
+}
 
-	if len(changed) == 0 {
-		return nil
+// Drain each feed in commit order without holding the cache lock across
+// callbacks. Ingestion can proceed even when an observer is still running.
+func (h *Hub) drainPublications(feedKey string) {
+	for {
+		h.mu.Lock()
+		pending := h.publications[feedKey]
+		if len(pending) == 0 {
+			delete(h.publications, feedKey)
+			h.mu.Unlock()
+			return
+		}
+		publish := pending[0]
+		pending[0] = nil
+		h.publications[feedKey] = pending[1:]
+		h.mu.Unlock()
+		publish()
+	}
+}
+
+func (h *Hub) publishEvents(pluginID, feedID string, generation uint64, clusterChanges []clusterEvent, changed []core.LiveEvent, revisions map[string]int64, deltas []eventDelta, hooks []ChangeHandler, batchHooks []func([]core.LiveEvent), matchingSubs []*Subscription) {
+	feedKey := pluginID + ":" + feedID
+	h.mu.Lock()
+	obsolete := generation != 0 && h.feeds[feedKey].generation != generation
+	h.mu.Unlock()
+	if obsolete {
+		return
 	}
 
 	// Notify raw transition observers.
@@ -2293,30 +2457,10 @@ func (h *Hub) ingestEvents(pluginID, feedID string, events []core.LiveEvent, bro
 		} else if sub.filterSpoilers {
 			matched = h.prepareEventsForViewer(h.runCtx, sub.viewerWithID(), matched)
 		}
-		// Deduplicate against what this subscriber already saw (suppresses
-		// hidden-only changes for spoiler-free viewers).
-		var visible []core.LiveEvent
-		sub.sendMu.Lock()
-		for _, ev := range matched {
-			vh := VisibleHash(ev)
-			if prevHash, ok := sub.lastSentHash[ev.ID]; ok && prevHash == vh {
-				continue
-			}
-			if len(sub.lastSentHash) >= maxSubSentHashes {
-				sub.lastSentHash = make(map[string]string)
-			}
-			sub.lastSentHash[ev.ID] = vh
-			visible = append(visible, ev)
-		}
-		sub.sendMu.Unlock()
-		if len(visible) > 0 {
-			sub.enqueueUpdates(visible)
-		}
+		h.deliverSubscription(sub, matched, revisions)
 	}
 
-	if broadcastCluster {
-		h.publishClusterUpdates(pluginID, feedID, changed, "")
-	}
+	h.publishClusterUpdates(pluginID, feedID, clusterChanges, "")
 	for _, fn := range batchHooks {
 		batch := make([]core.LiveEvent, len(changed))
 		for i, ev := range changed {
@@ -2324,7 +2468,43 @@ func (h *Hub) ingestEvents(pluginID, feedID string, events []core.LiveEvent, bro
 		}
 		fn(batch)
 	}
-	return changed
+}
+
+func (h *Hub) deliverSubscription(sub *Subscription, events []core.LiveEvent, revisions map[string]int64) {
+	hashes := make([]string, len(events))
+	for i, ev := range events {
+		hashes[i] = VisibleHash(ev)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sub.sendMu.Lock()
+	defer sub.sendMu.Unlock()
+	if sub.closed {
+		return
+	}
+	var visible []core.LiveEvent
+	for i, ev := range events {
+		// An observer or viewer enrichment can finish after a newer commit.
+		// Reject the superseded payload before mutating the subscriber's hashes.
+		if current := h.events[ev.ID]; current != nil && current.revision > revisions[ev.ID] {
+			continue
+		}
+		sent := sub.lastSentHash[ev.ID]
+		revision := revisions[ev.ID]
+		if sent.revision > revision || sent.hash == hashes[i] {
+			continue
+		}
+		sub.recordSentLocked(ev.ID, hashes[i], revision)
+		visible = append(visible, ev)
+	}
+	sub.enqueueUpdatesLocked(visible)
+}
+
+func (s *Subscription) recordSentLocked(id, hash string, revision int64) {
+	if s.lastSentHash == nil || len(s.lastSentHash) >= maxSubSentHashes {
+		s.lastSentHash = make(map[string]sentEvent)
+	}
+	s.lastSentHash[id] = sentEvent{hash: hash, revision: revision}
 }
 
 func (h *Hub) cachedEventsForFeed(feedKey string) []core.LiveEvent {
@@ -2367,7 +2547,7 @@ func (h *Hub) evictEventsLocked(feedKey string, batchStart int64) {
 		for _, ce := range candidates[:excess] {
 			id := ce.event.ID
 			delete(h.events, id)
-			h.eventTombstones[id] = eventTombstone{ce.feedKey, ce.hash, ce.event.UpdatedAt, ce.touchSeq}
+			h.eventTombstones[id] = eventTombstone{ce.feedKey, ce.hash, ce.event.UpdatedAt, ce.sourceAt, ce.replicaAt, ce.revision, ce.touchSeq}
 			h.feedEventCounts[ce.feedKey]--
 			if h.feedEventCounts[ce.feedKey] == 0 {
 				delete(h.feedEventCounts, ce.feedKey)
@@ -2393,16 +2573,15 @@ func (h *Hub) evictEventsLocked(feedKey string, batchStart int64) {
 	}
 }
 
-func (h *Hub) storeQueryCache(key string, resp core.LiveEventsResponse, ttl time.Duration) {
+func (h *Hub) storeQueryCacheLocked(key string, resp core.LiveEventsResponse, expiresAt time.Time) cachedQuery {
 	now := h.clock.Now()
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.cacheSeq++
-	h.queryCache[key] = &cachedQuery{
-		resp:      cloneEventsResponse(resp),
-		expiresAt: now.Add(ttl),
+	entry := &cachedQuery{
+		resp:      resp,
+		expiresAt: expiresAt,
 		touchSeq:  h.cacheSeq,
 	}
+	h.queryCache[key] = entry
 	if len(h.queryCache) > h.maxCachedQueries {
 		for k, v := range h.queryCache {
 			if !now.Before(v.expiresAt) {
@@ -2426,12 +2605,11 @@ func (h *Hub) storeQueryCache(key string, resp core.LiveEventsResponse, ttl time
 			delete(h.queryCache, oldestKey)
 		}
 	}
+	return *entry
 }
 
-func (h *Hub) storeDetailCache(key string, detail core.LiveEventDetail, ttl time.Duration) {
+func (h *Hub) storeDetailCacheLocked(key string, detail core.LiveEventDetail, ttl time.Duration) {
 	now := h.clock.Now()
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.cacheSeq++
 	h.detailCache[key] = &cachedDetail{
 		detail:    detail.Clone(),
@@ -2463,10 +2641,13 @@ func (h *Hub) storeDetailCache(key string, detail core.LiveEventDetail, ttl time
 	}
 }
 
-func (h *Hub) storeEntitiesCache(key string, resp core.LiveEventEntitiesResponse, ttl time.Duration) {
+func (h *Hub) storeEntitiesCache(info FeedInfo, key string, resp core.LiveEventEntitiesResponse, ttl time.Duration) bool {
 	now := h.clock.Now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.activeGenerationLocked(info) {
+		return false
+	}
 	h.cacheSeq++
 	h.entitiesCache[key] = &cachedEntities{
 		resp:      cloneEntitiesResponse(resp),
@@ -2496,12 +2677,16 @@ func (h *Hub) storeEntitiesCache(key string, resp core.LiveEventEntitiesResponse
 			delete(h.entitiesCache, oldestKey)
 		}
 	}
+	return true
 }
 
-func (h *Hub) storeStandingsCache(key string, resp core.LiveEventStandingsResponse, ttl time.Duration) {
+func (h *Hub) storeStandingsCache(info FeedInfo, key string, resp core.LiveEventStandingsResponse, ttl time.Duration) bool {
 	now := h.clock.Now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.activeGenerationLocked(info) {
+		return false
+	}
 	h.cacheSeq++
 	h.standingsCache[key] = &cachedStandings{
 		resp:      cloneStandingsResponse(resp),
@@ -2531,17 +2716,7 @@ func (h *Hub) storeStandingsCache(key string, resp core.LiveEventStandingsRespon
 			delete(h.standingsCache, oldestKey)
 		}
 	}
-}
-
-func cloneEventsResponse(r core.LiveEventsResponse) core.LiveEventsResponse {
-	out := core.LiveEventsResponse{NextPollSec: r.NextPollSec}
-	if r.Events != nil {
-		out.Events = make([]core.LiveEvent, len(r.Events))
-		for i, ev := range r.Events {
-			out.Events[i] = ev.Clone()
-		}
-	}
-	return out
+	return true
 }
 
 func cloneEntitiesResponse(r core.LiveEventEntitiesResponse) core.LiveEventEntitiesResponse {

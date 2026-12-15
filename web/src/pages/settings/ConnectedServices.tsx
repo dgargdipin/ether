@@ -8,14 +8,23 @@ import { ArrIntegrations, useArrIntegrations } from "./ArrIntegrations";
 import { SubtitleCheck } from "./SubtitleCheck";
 import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter";
 import { Badge, Button, SettingsSection, Spinner, Switch, toast } from "@braedonsaunders/appkit-ui";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { IntegrationTab } from "../../components/IntegrationTab";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, MutationError } from "../../components/feedback";
 import { TestButton, type TestState } from "../../components/fields";
 import { IntegrationGroup } from "../../components/IntegrationGroup";
+import { IntegrationFilter } from "../../components/integrationFilter";
 import { IntegrationAppCard } from "../../components/IntegrationAppCard";
 import { secretConfigured } from "../../components/IntegrationAccount";
 import { IntegrationMark } from "../../components/integration-brands";
@@ -26,7 +35,7 @@ import { SaveBar } from "../../components/SaveBar";
 import { localized, t, tn } from "../../i18n";
 import { api, apiFetch, ApiError, errorMessage, type TestFn } from "../../lib/api";
 import { useAsync, useInterval } from "../../lib/hooks";
-import type { EtherConfig } from "../../lib/types";
+import type { EtherConfig, LLMHealth } from "../../lib/types";
 import { MetadataCatalogue } from "./MetadataCatalogue";
 import {
   builtinMetadataSources,
@@ -41,15 +50,18 @@ import { PosterAccounts } from "./PosterAccounts";
 import { RatingSources, type RatingSettings } from "../metadata/Ratings";
 import { SimklSettings } from "./SimklIntegration";
 import { MDBListSettings } from "./MDBListIntegration";
+import { MediaServers, serverTypes, type ServerType } from "./MediaServers";
 import { PlexServersManager, PlexServersCard, usePlexServers } from "./PlexServers";
 import {
   ContentIntegrationCards,
   ContentIntegrationPanel,
   contentServiceTab,
+  groupContentIntegrations,
   type ContentService,
 } from "./ContentIntegrations";
 import { LanguageFeatures } from "./LanguageFeatures";
-import { LanguageModelSettings } from "./LanguageModel";
+import { LanguageModelHealth, languageModelStatus } from "./LanguageModelHealth";
+import { languageModelReady, LanguageModelSettings } from "./LanguageModel";
 import {
   asObj,
   CollapsibleGroup,
@@ -133,7 +145,7 @@ export function integrationTabs(
     trakt: "Trakt",
     simkl: "Simkl",
     mdblist: "MDBList",
-    plexservers: t("Plex Media Server Sync"),
+    plexservers: t("Media servers"),
     llm: t("Language model"),
     opensubtitles: "OpenSubtitles",
     subdl: "SubDL",
@@ -142,13 +154,16 @@ export function integrationTabs(
     introdb: "TheIntroDB",
     remuxdb: "RemuxDB",
   };
-  return [
-    ...TAB_ORDER.filter((key) => key === "overview" || enabled[key]).map((key) => ({
-      key,
-      label: labels[key],
-    })),
+  const rest = [
+    ...TAB_ORDER.filter((key) => key !== "overview" && (key === "plexservers" || enabled[key])).map(
+      (key) => ({
+        key,
+        label: labels[key],
+      }),
+    ),
     ...plugins,
-  ];
+  ].sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
+  return [{ key: "overview", label: labels.overview }, ...rest];
 }
 
 interface Service {
@@ -375,17 +390,6 @@ function textField(section: Obj, key: string, fallback: string): string {
   return typeof value === "string" ? value : fallback;
 }
 
-/** A saved language model can translate and answer search. */
-function languageModelReady(section: Obj | undefined): boolean {
-  if (!section || section.enabled !== true) return false;
-  if (section.builtIn === true) return true;
-  const model = textField(section, "model", "").trim();
-  if (!model) return false;
-  const provider = textField(section, "provider", "");
-  const base = textField(section, "baseUrl", "").trim();
-  return base !== "" || (provider !== "" && provider !== "custom");
-}
-
 /** Speech-to-text is a separate endpoint from the chat model. */
 function speechToTextReady(section: Obj | undefined): boolean {
   if (!section) return false;
@@ -546,8 +550,11 @@ function switchStatus(enabled: boolean, ready: boolean, missing: string) {
 export function ConnectedServices({
   tab,
   onEnabled,
+  query = "",
 }: {
   tab: string;
+  /** Live filter for the Overview cards. */
+  query?: string;
   /** Enabled flags only. The page derives translated labels while rendering. */
   onEnabled: (tabs: ReturnType<typeof integrationTabs>) => void;
 }) {
@@ -555,9 +562,28 @@ export function ConnectedServices({
   const navigate = useNavigate();
   const ownerPath = useOwnerViewerPath();
   const { tab: requested } = useParams();
+  const [serverSearch, setServerSearch] = useSearchParams();
+  const requestedServer = serverSearch.get("type");
+  const serverType =
+    requestedServer && Object.hasOwn(serverTypes, requestedServer)
+      ? (requestedServer as ServerType)
+      : "plex";
   const config = useAsync(() => api.getConfig(), []);
   const ratings = useAsync(() => apiFetch<RatingSettings>("/discovery/ratings/settings"), []);
   const cfg = config.data;
+  const showLLMHealth = Boolean(cfg?.llm?.enabled && (tab === "llm" || tab === "overview"));
+  const llmHealth = useAsync(
+    async (signal) =>
+      showLLMHealth
+        ? { config: cfg?.llm, health: await apiFetch<LLMHealth>("/llm/health", { signal }) }
+        : undefined,
+    [cfg?.llm, showLLMHealth, tab],
+  );
+  const reloadLLMHealth = llmHealth.reload;
+  useInterval(() => void reloadLLMHealth(), showLLMHealth ? 15000 : null);
+  const modelHealth =
+    !llmHealth.error && llmHealth.data?.config === cfg?.llm ? llmHealth.data?.health : undefined;
+  const aiStatus = languageModelStatus(cfg?.llm, modelHealth, Boolean(llmHealth.error));
   const sources = useAsync(metadataSourcesOverview, []);
   const metadataList = sources.data?.sources;
   const metadataEndpoints = sources.data?.endpoints;
@@ -634,19 +660,10 @@ export function ConnectedServices({
     () => void catalogue.reload(),
     contentServices.some((source) => source.enabled && source.health === "loading") ? 5000 : null,
   );
-  const enrichmentByProvider = new Map<string, ContentService>();
-  for (const source of contentServices) {
-    if (source.service.role !== "enrichment") continue;
-    const key = `${source.pluginId}:${source.service.key}`;
-    if (!enrichmentByProvider.has(key)) enrichmentByProvider.set(key, source);
-  }
-  const displayedContentServices = [
-    ...contentServices.filter((source) => source.service.role === "catalog"),
-    ...enrichmentByProvider.values(),
-  ];
-  const cataloguePlugins = catalogueGroups(
-    (catalogue.data ?? []).filter((source) => source.pluginId && !source.service),
+  const { displayedContentServices, plainPluginSources } = groupContentIntegrations(
+    catalogue.data ?? [],
   );
+  const cataloguePlugins = catalogueGroups(plainPluginSources);
   const descriptors = registry.descriptors.filter(isPluginDescriptor);
   const subtitlePlugins = (installed.data?.plugins ?? []).flatMap((plugin) => {
     const descriptor = descriptors.find((provider) => provider.owner === plugin.id);
@@ -776,24 +793,31 @@ export function ConnectedServices({
     }
   }
 
-  const runTest = useCallback((s: Service, value: Obj) => {
-    if (!s.test) return;
-    setTests((prev) => ({ ...prev, [s.configKey]: { status: "running" } }));
-    s.test(value).then(
-      (r) =>
-        setTests((prev) => ({
-          ...prev,
-          [s.configKey]: r.ok
-            ? { status: "ok", durationMs: r.durationMs }
-            : { status: "fail", message: r.error ?? t("failed") },
-        })),
-      (e) =>
-        setTests((prev) => ({
-          ...prev,
-          [s.configKey]: { status: "fail", message: (e as Error).message },
-        })),
-    );
-  }, []);
+  const runTest = useCallback(
+    (s: Service, value: Obj) => {
+      if (!s.test) return;
+      setTests((prev) => ({ ...prev, [s.configKey]: { status: "running" } }));
+      s.test(value)
+        .then(
+          (r) =>
+            setTests((prev) => ({
+              ...prev,
+              [s.configKey]: r.ok
+                ? { status: "ok", durationMs: r.durationMs }
+                : { status: "fail", message: r.error ?? t("failed") },
+            })),
+          (e) =>
+            setTests((prev) => ({
+              ...prev,
+              [s.configKey]: { status: "fail", message: (e as Error).message },
+            })),
+        )
+        .finally(() => {
+          if (s.tab === "llm") void reloadLLMHealth();
+        });
+    },
+    [reloadLLMHealth],
+  );
 
   const applySection = (
     key: Service["configKey"] | "catalog" | "availability",
@@ -1030,6 +1054,24 @@ export function ConnectedServices({
       toast.error(t("Couldn't save the change"), { description: errorMessage(error) });
     });
   };
+  const serverToolbar = (addServer: ReactNode) => (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <nav className="flex flex-wrap gap-2" aria-label={t("Media servers")}>
+        {(["plex", "jellyfin", "emby", "silo"] as const).map((type) => (
+          <Button
+            key={type}
+            size="sm"
+            variant={type === serverType ? "outline" : "ghost"}
+            aria-pressed={type === serverType}
+            onClick={() => setServerSearch(type === "plex" ? {} : { type })}
+          >
+            {type === "plex" ? "Plex" : serverTypes[type]}
+          </Button>
+        ))}
+      </nav>
+      <div className="ms-auto shrink-0">{addServer}</div>
+    </div>
+  );
   const toggleRatings = (next: boolean) => {
     if (next && !secretConfigured(model.current.ratings?.apiKey)) {
       setRatingsSetup(true);
@@ -1110,7 +1152,6 @@ export function ConnectedServices({
         open={ratingsSetup}
         onClose={() => setRatingsSetup(false)}
         title={t("Set up {app}", { app: t("OMDb and MDBList") })}
-        description={t("Save and enable turns this on. Cancel leaves it off.")}
         footer={
           <IntegrationSetupFooter
             disabled={locked}
@@ -1140,7 +1181,6 @@ export function ConnectedServices({
           setSectionSetup(null);
         }}
         title={t("Set up {app}", { app: setupService?.label ?? "" })}
-        description={t("Save and enable turns this on. Cancel leaves it off.")}
         footer={
           <IntegrationSetupFooter
             disabled={busyId !== null || locked}
@@ -1224,7 +1264,7 @@ export function ConnectedServices({
         {(ownerPosters) => (
           <PosterAccounts locked={locked} tab={tab} onEnabled={setPosterFlags}>
             {(posterCards, posterSavedNote) => (
-              <div hidden={tab !== "overview"}>
+              <OverviewFilter hidden={tab !== "overview"} query={query}>
                 <ServiceOverview
                   catalogue={catalogue}
                   cataloguePlugins={cataloguePlugins}
@@ -1234,7 +1274,18 @@ export function ConnectedServices({
                   builtinSubtitles={builtinSubtitles}
                   pluginBusy={pluginBusy}
                   togglePlugin={togglePlugin}
-                  arrCards={<ArrIntegrations tab="overview" {...arr} />}
+                  arrCards={
+                    <ArrIntegrations
+                      tab="overview"
+                      {...arr}
+                      playbackSources={{
+                        services: displayedContentServices.filter(
+                          (source) => source.service.role === "source",
+                        ),
+                        reload: () => void catalogue.reload(),
+                      }}
+                    />
+                  }
                   ownerPosters={ownerPosters}
                   posterCards={posterCards}
                   posterSavedNote={posterSavedNote}
@@ -1244,6 +1295,7 @@ export function ConnectedServices({
                   onPlexSetup={setupPlex}
                   plexServers={plexServers}
                   stored={stored}
+                  aiStatus={aiStatus}
                   ratings={ratings.data}
                   busyId={busyId}
                   locked={locked}
@@ -1252,7 +1304,7 @@ export function ConnectedServices({
                     openSectionSetup(service, model.current.draft?.[service.configKey] ?? {})
                   }
                 />
-              </div>
+              </OverviewFilter>
             )}
           </PosterAccounts>
         )}
@@ -1280,12 +1332,9 @@ export function ConnectedServices({
               enabled={flagOf(stored?.[s.configKey], s.flag)}
               ready={!s.blockEnable?.(stored?.[s.configKey] ?? {})}
               statusLabel={
-                s.tab === "remuxdb"
-                  ? t("On")
-                  : s.tab === "llm" && stored?.llm?.builtIn === true
-                    ? t("Built in")
-                    : undefined
+                s.tab === "remuxdb" ? t("On") : s.tab === "llm" ? aiStatus.label : undefined
               }
+              statusVariant={s.tab === "llm" ? aiStatus.variant : undefined}
               onToggle={(next) => void toggleService(s, next)}
               disabled={locked || !!flagEnv || !!flagLocked}
               toggleHelp={
@@ -1327,6 +1376,9 @@ export function ConnectedServices({
                           : t("Connect viewer accounts to sync watch history.")
               }
             >
+              {s.tab === "llm" && modelHealth?.configured && stored?.llm?.enabled ? (
+                <LanguageModelHealth health={modelHealth} />
+              ) : null}
               {s.form ? (
                 <s.form
                   value={value}
@@ -1362,21 +1414,34 @@ export function ConnectedServices({
           }}
         />
       ) : null}
-      {tab === "plexservers" ? (
-        <IntegrationTab
-          id="plexservers"
-          name={t("Plex Media Server Sync")}
-          enabled={!!enabled.plexservers}
-          onToggle={(next) => void toggleService(plexService, next)}
-          disabled={
-            locked ||
-            !!boot.environmentLocks?.["plexServers.enabled"] ||
-            boot.locked?.includes("plexServers.enabled")
-          }
-        >
-          <PlexServersManager inline enabled={!!enabled.plexservers} servers={plexServers} />
-        </IntegrationTab>
-      ) : null}
+      {tab === "plexservers" &&
+        (serverType === "plex" ? (
+          <PlexServersManager
+            inline
+            enabled={!!enabled.plexservers}
+            servers={plexServers}
+            layout={(addServer, content) => (
+              <div className="space-y-5">
+                {serverToolbar(addServer)}
+                <IntegrationTab
+                  id="plexservers"
+                  name={t("Plex Media Server Sync")}
+                  enabled={!!enabled.plexservers}
+                  onToggle={(next) => void toggleService(plexService, next)}
+                  disabled={
+                    locked ||
+                    !!boot.environmentLocks?.["plexServers.enabled"] ||
+                    boot.locked?.includes("plexServers.enabled")
+                  }
+                >
+                  {content}
+                </IntegrationTab>
+              </div>
+            )}
+          />
+        ) : (
+          <MediaServers key={serverType} protocol={serverType} toolbar={serverToolbar} />
+        ))}
       {tab === "radarr" || tab === "sonarr" ? <ArrIntegrations tab={tab} {...arr} /> : null}
       {activeContent ? (
         <ContentIntegrationPanel
@@ -1563,6 +1628,39 @@ function serviceConfigured(service: Service, saved: Obj) {
   }
 }
 
+function OverviewFilter({
+  hidden,
+  query,
+  children,
+}: {
+  hidden: boolean;
+  query: string;
+  children: ReactNode;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const [empty, setEmpty] = useState(false);
+  // Cards that do not match render nothing, so the DOM is the truth here.
+  useLayoutEffect(() => {
+    const next = !!query.trim() && !root.current?.querySelector("li:not(:empty)");
+    if (next !== empty) setEmpty(next);
+  });
+  return (
+    <div
+      ref={root}
+      hidden={hidden}
+      // Groups hidden by the filter must not leave their spacing behind.
+      className={query.trim() ? "flex flex-col gap-6 [&>section]:pt-0" : undefined}
+    >
+      <IntegrationFilter.Provider value={{ query: query.trim() }}>
+        {children}
+      </IntegrationFilter.Provider>
+      {empty ? (
+        <p className="text-sm text-fg-muted">{t("No integration matches your search.")}</p>
+      ) : null}
+    </div>
+  );
+}
+
 function ServiceOverview({
   catalogue,
   cataloguePlugins,
@@ -1575,6 +1673,7 @@ function ServiceOverview({
   arrCards,
   ownerPosters,
   stored,
+  aiStatus,
   ratings,
   busyId,
   locked,
@@ -1606,6 +1705,7 @@ function ServiceOverview({
   posterCards: ReactNode;
   posterSavedNote?: ReactNode;
   stored: Record<string, Obj> | null;
+  aiStatus: ReturnType<typeof languageModelStatus>;
   ratings: RatingSettings | undefined;
   busyId: string | null;
   locked: boolean;
@@ -1796,15 +1896,7 @@ function ServiceOverview({
           />
         </ContentIntegrationCards>
       </>
-      <IntegrationGroup
-        title={t("Subtitle providers")}
-        setting="subtitle-providers"
-        footer={
-          <p className="text-sm text-fg-muted">
-            {t("Every provider that is on is searched, and the best match for the file is used.")}
-          </p>
-        }
-      >
+      <IntegrationGroup title={t("Subtitle providers")} setting="subtitle-providers">
         {builtinSubtitles.includes("opensubtitles") ? (
           <IntegrationAppCard
             identity={{ id: "opensubtitles", name: "OpenSubtitles" }}
@@ -1899,18 +1991,13 @@ function ServiceOverview({
           description={t(
             "Describe-it collections, themed Home rows, natural-language search and recaps.",
           )}
-          status={llmStatus(on("llm"), saved("llm"))}
+          status={<Badge variant={aiStatus.variant}>{aiStatus.label}</Badge>}
+          sourceLabel={saved("llm").builtIn === true ? t("Built in") : undefined}
           {...controls("llm")}
         />
       </IntegrationGroup>
     </>
   );
-}
-
-function llmStatus(enabled: boolean, saved: Obj) {
-  if (!enabled) return <Badge variant="secondary">{t("Off")}</Badge>;
-  if (saved.builtIn === true) return <Badge variant="success">{t("Built in")}</Badge>;
-  return switchStatus(enabled, Boolean(saved.model), t("Needs a model"));
 }
 
 function introStatus(enabled: boolean, apiKey: unknown) {

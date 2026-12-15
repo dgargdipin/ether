@@ -149,7 +149,35 @@ func toolsRefusal(status int, body []byte) error {
 		isToolRefusal(msg) {
 		return fmt.Errorf("%w: %s", ErrToolsUnsupported, msg)
 	}
-	return fmt.Errorf("llm stream: %s", msg)
+	return &providerHTTPError{code: status, message: "llm stream: " + msg}
+}
+
+// normalizeToolRequest collects system instructions before provider encoding.
+func normalizeToolRequest(req ToolRequest) ToolRequest {
+	for i, message := range req.Messages {
+		if message.Role != "system" {
+			continue
+		}
+		var system strings.Builder
+		system.WriteString(req.System)
+		messages := append([]StreamMessage(nil), req.Messages[:i]...)
+		for _, message := range req.Messages[i:] {
+			if message.Role != "system" {
+				messages = append(messages, message)
+			} else if message.Content != "" {
+				if system.Len() > 0 {
+					system.WriteString("\n\n")
+				}
+				system.WriteString(message.Content)
+			}
+		}
+		req.System, req.Messages = system.String(), messages
+		break
+	}
+	if req.MaxTokens < 0 {
+		req.MaxTokens = 0
+	}
+	return req
 }
 
 // StreamTools streams a tool-calling chat. The channel closes after a done
@@ -166,6 +194,8 @@ func (c *Client) StreamTools(ctx context.Context, req ToolRequest) (<-chan Event
 		return nil, fmt.Errorf("%w: %s", ErrToolsUnsupported, reason)
 	}
 	p, base := cfg.Endpoint()
+	req = normalizeToolRequest(req)
+	generation := c.health.begin(cfg)
 	out := make(chan Event, 32)
 	go func() {
 		defer close(out)
@@ -184,10 +214,15 @@ func (c *Client) StreamTools(ctx context.Context, req ToolRequest) (<-chan Event
 		default:
 			err = c.streamOpenAI(ctx, base, cfg, req, out)
 		}
-		if err != nil {
-			if ctx.Err() != nil {
-				err = ctx.Err()
+		healthErr := err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			healthErr = ctxErr
+			if err != nil {
+				err = ctxErr
 			}
+		}
+		c.health.finish(generation, healthErr)
+		if err != nil {
 			sendEvent(ctx, out, Event{Kind: EventError, Err: err})
 			return
 		}
@@ -279,41 +314,46 @@ func (b *idleBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// scanSSE calls fn for each data: payload ([DONE] skipped).
-func scanSSE(ctx context.Context, r io.Reader, fn func([]byte) bool) error {
+// scanSSE dispatches each data frame and reports whether it saw [DONE].
+func scanSSE(ctx context.Context, r io.Reader, fn func([]byte) bool) (bool, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	var data strings.Builder
+	done := false
 	flush := func() bool {
 		if data.Len() == 0 {
 			return true
 		}
-		s := data.String()
+		payload := data.String()
 		data.Reset()
-		if s == "[DONE]" {
-			return true
+		if strings.TrimSpace(payload) == "[DONE]" {
+			done = true
+			return false
 		}
-		return fn([]byte(s))
+		return fn([]byte(payload))
 	}
 	for sc.Scan() {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		line := sc.Text()
 		switch {
 		case strings.HasPrefix(line, "data:"):
+			if data.Len() > 0 {
+				data.WriteByte('\n')
+			}
 			data.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
 		case line == "":
 			if !flush() {
-				return nil
+				return done, nil
 			}
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return err
+		return false, err
 	}
 	flush()
-	return nil
+	return done, nil
 }
 
 func schemaOrEmpty(raw json.RawMessage) json.RawMessage {
@@ -426,24 +466,8 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 		return err
 	}
 	defer rc.Close()
-	type acc struct {
-		id, name string
-		args     strings.Builder
-		started  bool
-	}
-	calls := map[int]*acc{}
-	order := []int{}
-	flushCalls := func() {
-		for _, i := range order {
-			a := calls[i]
-			in := json.RawMessage(a.args.String())
-			if !json.Valid(in) {
-				in = json.RawMessage(`{}`)
-			}
-			sendEvent(ctx, out, Event{Kind: EventToolCall, ToolCallID: a.id, ToolName: a.name, Input: in})
-		}
-	}
-	err = scanSSE(ctx, rc, func(data []byte) bool {
+	stream := toolStream{ctx: ctx, out: out}
+	done, err := scanSSE(ctx, rc, func(data []byte) bool {
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
@@ -471,7 +495,7 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 			return true
 		}
 		if chunk.Error != nil {
-			sendEvent(ctx, out, Event{Kind: EventError, Err: toolsRefusal(400, data)})
+			stream.err = toolsRefusal(http.StatusBadRequest, data)
 			return false
 		}
 		if chunk.Usage != nil {
@@ -482,38 +506,18 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 				sendEvent(ctx, out, Event{Kind: EventTextDelta, Text: ch.Delta.Content})
 			}
 			for _, d := range ch.Delta.ToolCalls {
-				a, ok := calls[d.Index]
-				if !ok {
-					a = &acc{}
-					calls[d.Index] = a
-					order = append(order, d.Index)
-				}
-				if d.ID != "" {
-					a.id = d.ID
-				}
-				if d.Function.Name != "" {
-					a.name = d.Function.Name
-				}
-				if !a.started && a.name != "" {
-					a.started = true
-					if a.id == "" {
-						a.id = fmt.Sprintf("call_%d", d.Index)
-					}
-					sendEvent(ctx, out, Event{Kind: EventToolCallStart, ToolCallID: a.id, ToolName: a.name})
-				}
-				if d.Function.Arguments != "" {
-					a.args.WriteString(d.Function.Arguments)
-					sendEvent(ctx, out, Event{Kind: EventToolCallDelta, ToolCallID: a.id, ToolName: a.name, InputDelta: d.Function.Arguments})
-				}
+				stream.input(stream.call(d.Index), d.ID, d.Function.Name, d.Function.Arguments)
+			}
+			stream.finishReason(ch.FinishReason)
+			if stream.err != nil {
+				return false
 			}
 		}
 		return true
 	})
-	if err != nil {
-		return err
-	}
-	flushCalls()
-	return nil
+	// Compatible servers may use [DONE] without a choice finish reason.
+	stream.done = stream.done || done
+	return stream.finish(err)
 }
 
 func schemaOrEmptyInput(raw json.RawMessage) json.RawMessage {
@@ -596,28 +600,37 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, base string, cfg con
 		return "", err
 	}
 	defer rc.Close()
-	type acc struct {
-		id, name string
-		args     strings.Builder
+	stream := toolStream{ctx: ctx, out: out}
+	type outputItem struct {
+		Type      string `json:"type"`
+		ID        string `json:"id"`
+		CallID    string `json:"call_id"`
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
 	}
-	calls := map[int]*acc{}
-	order := []int{}
-	anyCall := false
-	var failed error
-	err = scanSSE(ctx, rc, func(data []byte) bool {
+	finalItem := func(index int, item outputItem) {
+		if item.Type == "function_call" {
+			call := stream.call(index)
+			if item.ID != "" {
+				call.fallbackID = item.ID
+			}
+			stream.input(call, item.CallID, item.Name, "")
+			stream.err = call.setSnapshot(item.Arguments)
+		}
+	}
+	_, err = scanSSE(ctx, rc, func(data []byte) bool {
 		var ev struct {
-			Type   string `json:"type"`
-			Delta  string `json:"delta"`
-			ItemID string `json:"item_id"`
-			Item   struct {
-				Type      string `json:"type"`
-				ID        string `json:"id"`
-				CallID    string `json:"call_id"`
-				Name      string `json:"name"`
-				Arguments string `json:"arguments"`
-			} `json:"item"`
-			OutputIndex int `json:"output_index"`
+			Type        string     `json:"type"`
+			Delta       string     `json:"delta"`
+			Arguments   string     `json:"arguments"`
+			ItemID      string     `json:"item_id"`
+			Item        outputItem `json:"item"`
+			OutputIndex int        `json:"output_index"`
 			Response    struct {
+				Output            []outputItem `json:"output"`
+				IncompleteDetails struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
 				Usage *struct {
 					InputTokens  int `json:"input_tokens"`
 					OutputTokens int `json:"output_tokens"`
@@ -640,57 +653,38 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, base string, cfg con
 			}
 		case "response.output_item.added":
 			if ev.Item.Type == "function_call" {
-				id := ev.Item.CallID
-				if id == "" {
-					id = ev.Item.ID
-				}
-				a, ok := calls[ev.OutputIndex]
-				if !ok {
-					a = &acc{}
-					calls[ev.OutputIndex] = a
-					order = append(order, ev.OutputIndex)
-				}
-				a.id, a.name = id, ev.Item.Name
-				anyCall = true
-				sendEvent(ctx, out, Event{Kind: EventToolCallStart, ToolCallID: a.id, ToolName: a.name})
+				call := stream.call(ev.OutputIndex)
+				call.fallbackID, call.initial = ev.Item.ID, ev.Item.Arguments
+				stream.input(call, ev.Item.CallID, ev.Item.Name, "")
 			}
 		case "response.function_call_arguments.delta":
-			a := calls[ev.OutputIndex]
-			if a == nil {
-				a = &acc{id: ev.ItemID}
-				calls[ev.OutputIndex] = a
-				order = append(order, ev.OutputIndex)
+			call := stream.call(ev.OutputIndex)
+			if ev.ItemID != "" {
+				call.fallbackID = ev.ItemID
 			}
-			if ev.Delta != "" {
-				a.args.WriteString(ev.Delta)
-				sendEvent(ctx, out, Event{Kind: EventToolCallDelta, ToolCallID: a.id, ToolName: a.name, InputDelta: ev.Delta})
-			}
+			stream.input(call, "", "", ev.Delta)
+		case "response.function_call_arguments.done":
+			stream.err = stream.call(ev.OutputIndex).setSnapshot(ev.Arguments)
 		case "response.output_item.done":
-			if ev.Item.Type == "function_call" {
-				a := calls[ev.OutputIndex]
-				if a == nil {
-					a = &acc{}
-					calls[ev.OutputIndex] = a
-					order = append(order, ev.OutputIndex)
-				}
-				if a.id == "" {
-					a.id = ev.Item.CallID
-					if a.id == "" {
-						a.id = ev.Item.ID
-					}
-				}
-				if a.name == "" {
-					a.name = ev.Item.Name
-				}
-				if a.args.Len() == 0 && ev.Item.Arguments != "" {
-					a.args.WriteString(ev.Item.Arguments)
-				}
-				anyCall = true
-			}
+			finalItem(ev.OutputIndex, ev.Item)
 		case "response.completed":
-			if u := ev.Response.Usage; u != nil && (u.InputTokens > 0 || u.OutputTokens > 0) {
-				sendEvent(ctx, out, Event{Kind: EventUsage, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens})
+			for index, item := range ev.Response.Output {
+				finalItem(index, item)
+				if stream.err != nil {
+					return false
+				}
 			}
+			if u := ev.Response.Usage; u != nil && (u.InputTokens > 0 || u.OutputTokens > 0) {
+				stream.emit(Event{Kind: EventUsage, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens})
+			}
+			stream.done = true
+			return false
+		case "response.incomplete":
+			stream.err = errStreamIncomplete
+			if streamTokenLimit(ev.Response.IncompleteDetails.Reason) {
+				stream.err = errTruncated
+			}
+			return false
 		case "response.failed", "error":
 			msg := data
 			if ev.Error != nil && ev.Error.Message != "" {
@@ -699,26 +693,14 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, base string, cfg con
 				msg = []byte(ev.Response.Error.Message)
 			}
 			// StreamTools reports the returned error as the one EventError.
-			failed = toolsRefusal(400, msg)
-			return false
+			stream.err = toolsRefusal(http.StatusBadRequest, msg)
 		}
-		return true
+		return stream.err == nil
 	})
-	if err != nil {
+	if err := stream.finish(err); err != nil {
 		return "", err
 	}
-	if failed != nil {
-		return "", failed
-	}
-	for _, i := range order {
-		a := calls[i]
-		in := json.RawMessage(a.args.String())
-		if !json.Valid(in) {
-			in = json.RawMessage(`{}`)
-		}
-		sendEvent(ctx, out, Event{Kind: EventToolCall, ToolCallID: a.id, ToolName: a.name, Input: in})
-	}
-	if anyCall {
+	if len(stream.order) > 0 {
 		return "tool-calls", nil
 	}
 	return "stop", nil
@@ -759,8 +741,6 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 				blocks = append(blocks, block{Type: "tool_use", ID: tc.ID, Name: tc.Name, Input: schemaOrEmptyInput(tc.Input)})
 			}
 			msgs = append(msgs, msg{Role: "assistant", Content: blocks})
-		case "system":
-			// folded into top-level system by caller convention; append to req.System handling below is not possible, keep as user preamble is wrong: skip (agent passes System separately)
 		default:
 			msgs = append(msgs, msg{Role: "user", Content: []block{{Type: "text", Text: m.Content}}})
 		}
@@ -792,13 +772,8 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 		return err
 	}
 	defer rc.Close()
-	type acc struct {
-		id, name string
-		args     strings.Builder
-		tool     bool
-	}
-	blocks := map[int]*acc{}
-	return scanSSE(ctx, rc, func(data []byte) bool {
+	stream := toolStream{ctx: ctx, out: out}
+	_, err = scanSSE(ctx, rc, func(data []byte) bool {
 		var ev struct {
 			Type    string `json:"type"`
 			Index   int    `json:"index"`
@@ -809,9 +784,10 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 				} `json:"usage"`
 			} `json:"message"`
 			ContentBlock struct {
-				Type string `json:"type"`
-				ID   string `json:"id"`
-				Name string `json:"name"`
+				Type  string          `json:"type"`
+				ID    string          `json:"id"`
+				Name  string          `json:"name"`
+				Input json.RawMessage `json:"input"`
 			} `json:"content_block"`
 			Delta struct {
 				Type        string `json:"type"`
@@ -832,7 +808,7 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 		switch ev.Type {
 		case "error":
 			if ev.Error != nil {
-				sendEvent(ctx, out, Event{Kind: EventError, Err: toolsRefusal(400, data)})
+				stream.err = toolsRefusal(http.StatusBadRequest, data)
 				return false
 			}
 		case "message_start":
@@ -840,35 +816,33 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 				sendEvent(ctx, out, Event{Kind: EventUsage, InputTokens: ev.Message.Usage.InputTokens, OutputTokens: ev.Message.Usage.OutputTokens})
 			}
 		case "content_block_start":
-			a := &acc{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name, tool: ev.ContentBlock.Type == "tool_use"}
-			blocks[ev.Index] = a
-			if a.tool {
-				sendEvent(ctx, out, Event{Kind: EventToolCallStart, ToolCallID: a.id, ToolName: a.name})
+			if ev.ContentBlock.Type == "tool_use" {
+				call := stream.call(ev.Index)
+				call.initial = string(ev.ContentBlock.Input)
+				stream.input(call, ev.ContentBlock.ID, ev.ContentBlock.Name, "")
 			}
 		case "content_block_delta":
-			a := blocks[ev.Index]
 			if ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
-				sendEvent(ctx, out, Event{Kind: EventTextDelta, Text: ev.Delta.Text})
+				stream.emit(Event{Kind: EventTextDelta, Text: ev.Delta.Text})
 			}
-			if ev.Delta.Type == "input_json_delta" && a != nil {
-				a.args.WriteString(ev.Delta.PartialJSON)
-				sendEvent(ctx, out, Event{Kind: EventToolCallDelta, ToolCallID: a.id, ToolName: a.name, InputDelta: ev.Delta.PartialJSON})
-			}
-		case "content_block_stop":
-			if a := blocks[ev.Index]; a != nil && a.tool {
-				in := json.RawMessage(a.args.String())
-				if !json.Valid(in) {
-					in = json.RawMessage(`{}`)
-				}
-				sendEvent(ctx, out, Event{Kind: EventToolCall, ToolCallID: a.id, ToolName: a.name, Input: in})
+			if ev.Delta.Type == "input_json_delta" {
+				stream.input(stream.call(ev.Index), "", "", ev.Delta.PartialJSON)
 			}
 		case "message_delta":
 			if ev.Usage.OutputTokens > 0 {
-				sendEvent(ctx, out, Event{Kind: EventUsage, OutputTokens: ev.Usage.OutputTokens})
+				stream.emit(Event{Kind: EventUsage, OutputTokens: ev.Usage.OutputTokens})
 			}
+			if streamTokenLimit(ev.Delta.StopReason) {
+				stream.err = errTruncated
+				return false
+			}
+		case "message_stop":
+			stream.done = true
+			return false
 		}
 		return true
 	})
+	return stream.finish(err)
 }
 
 // --- Google Gemini (native) ---
@@ -922,12 +896,14 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 		case "tool":
 			parts := []part{}
 			for _, r := range m.ToolResults {
-				var parsed any
-				if json.Unmarshal([]byte(r.Content), &parsed) != nil {
-					parsed = map[string]any{"content": r.Content}
-				} else if _, isObj := parsed.(map[string]any); !isObj {
+				raw := json.RawMessage(strings.TrimSpace(r.Content))
+				var parsed any = raw
+				switch {
+				case !json.Valid(raw):
+					parsed = map[string]string{"content": r.Content}
+				case raw[0] != '{':
 					// Gemini functionResponse.response must be an object.
-					parsed = map[string]any{"content": parsed}
+					parsed = map[string]json.RawMessage{"content": raw}
 				}
 				parts = append(parts, part{FunctionResponse: map[string]any{"name": r.Name, "response": parsed}})
 			}
@@ -938,12 +914,13 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 				parts = append(parts, part{Text: m.Content})
 			}
 			for _, tc := range m.ToolCalls {
-				var args any
-				_ = json.Unmarshal(schemaOrEmptyInput(tc.Input), &args)
+				args := schemaOrEmptyInput(tc.Input)
+				if !json.Valid(args) {
+					args = nil
+				}
 				parts = append(parts, part{FunctionCall: map[string]any{"name": tc.Name, "args": args}, ThoughtSignature: tc.Signature})
 			}
 			contents = append(contents, content{Role: "model", Parts: parts})
-		case "system":
 		default:
 			contents = append(contents, content{Role: "user", Parts: []part{{Text: m.Content}}})
 		}
@@ -966,8 +943,15 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 		}
 		body["toolConfig"] = map[string]any{"functionCallingConfig": choice}
 	}
+	generation := map[string]any{}
 	if req.Temperature != 0 {
-		body["generationConfig"] = map[string]any{"temperature": req.Temperature}
+		generation["temperature"] = req.Temperature
+	}
+	if req.MaxTokens > 0 {
+		generation["maxOutputTokens"] = req.MaxTokens
+	}
+	if len(generation) > 0 {
+		body["generationConfig"] = generation
 	}
 	h := http.Header{}
 	h.Set("x-goog-api-key", cfg.APIKey)
@@ -977,11 +961,12 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 		return err
 	}
 	defer rc.Close()
-	callN := 0
-	return scanSSE(ctx, rc, func(data []byte) bool {
+	stream := toolStream{ctx: ctx, out: out}
+	_, err = scanSSE(ctx, rc, func(data []byte) bool {
 		var chunk struct {
 			Candidates []struct {
-				Content struct {
+				FinishReason string `json:"finishReason"`
+				Content      struct {
 					Parts []struct {
 						Text         string `json:"text"`
 						FunctionCall *struct {
@@ -1004,7 +989,7 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 			return true
 		}
 		if chunk.Error != nil {
-			sendEvent(ctx, out, Event{Kind: EventError, Err: toolsRefusal(400, data)})
+			stream.err = toolsRefusal(http.StatusBadRequest, data)
 			return false
 		}
 		if chunk.UsageMetadata != nil {
@@ -1016,18 +1001,18 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 					sendEvent(ctx, out, Event{Kind: EventTextDelta, Text: p.Text})
 				}
 				if p.FunctionCall != nil {
-					callN++
-					id := fmt.Sprintf("call_%d", callN)
-					args := p.FunctionCall.Args
-					if len(args) == 0 {
-						args = json.RawMessage(`{}`)
-					}
-					sendEvent(ctx, out, Event{Kind: EventToolCallStart, ToolCallID: id, ToolName: p.FunctionCall.Name})
-					sendEvent(ctx, out, Event{Kind: EventToolCallDelta, ToolCallID: id, ToolName: p.FunctionCall.Name, InputDelta: string(args)})
-					sendEvent(ctx, out, Event{Kind: EventToolCall, ToolCallID: id, ToolName: p.FunctionCall.Name, Input: args, Signature: p.ThoughtSignature})
+					index := len(stream.order) + 1
+					call := stream.call(index)
+					call.signature = p.ThoughtSignature
+					stream.input(call, fmt.Sprintf("call_%d", index), p.FunctionCall.Name, string(schemaOrEmptyInput(p.FunctionCall.Args)))
 				}
+			}
+			stream.finishReason(cand.FinishReason)
+			if stream.err != nil {
+				return false
 			}
 		}
 		return true
 	})
+	return stream.finish(err)
 }

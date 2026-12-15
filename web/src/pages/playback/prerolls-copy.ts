@@ -207,6 +207,10 @@ export function problemSentence(problem: VideoProblem): string {
   switch (problem) {
     case "too_long":
       return t("This video is longer than 3 minutes. Choose a shorter clip.");
+    case "storage_full":
+      return t("The pre-roll folder is full. Delete a pre-roll to make room.");
+    case "converter_unavailable":
+      return t("This server can't prepare pre-roll videos right now. Try again later.");
     case "convert_failed":
       return t("Ether couldn't convert this video. Try another file, or export it again as MP4.");
     default:
@@ -267,6 +271,8 @@ export function reasonSentence(code: string, ok: boolean): string {
         : t("It doesn't play on this kind of device.");
     case "frequency":
       return ok ? t("The viewer is due to see it.") : t("The viewer saw it too recently.");
+    case "history_unavailable":
+      return t("Ether couldn’t check what the viewer has played, so it skipped this pre-roll.");
     case "lower_priority":
       return t("Another matching pre-roll has a higher priority.");
     case "shuffled_out":
@@ -298,6 +304,8 @@ export function plainError(e: unknown, what: string): PlainError {
     return {
       message: t("That pre-roll no longer exists. Reload the page to see the current list."),
     };
+  if (e.code === "storage_full" || e.code === "converter_unavailable")
+    return { message: what, detail: problemSentence(e.code) };
   const detail = e.fields?.length ? e.fields.map((f) => f.message).join(" ") : e.message;
   return { message: what, detail: detail?.trim() || undefined };
 }

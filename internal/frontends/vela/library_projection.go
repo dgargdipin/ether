@@ -21,6 +21,8 @@ func ProjectLibrary(p frontend.Presentations, fallback frontend.MediaType) (fron
 		return frontend.TypeMovie, "movies", true
 	case "shows":
 		return frontend.TypeShow, "shows", true
+	case "mixed":
+		return "", "mixed", true
 	}
 	return "", "", false
 }

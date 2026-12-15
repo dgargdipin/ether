@@ -136,6 +136,7 @@ func nextGDMBackoff(d time.Duration) time.Duration {
 // GDMResponder answers GDM discovery on the LAN.
 type GDMResponder struct {
 	o      GDMOptions
+	stopMu sync.Mutex
 	mu     sync.Mutex
 	conns  []*net.UDPConn
 	cancel context.CancelFunc
@@ -218,10 +219,12 @@ func (g *GDMResponder) Start(ctx context.Context) error {
 		g.wg.Add(1)
 		go g.announce(ctx)
 	}
+	g.wg.Add(1)
 	go func() {
+		defer g.wg.Done()
 		<-ctx.Done()
 		g.mu.Lock()
-		for _, c := range g.conns {
+		for _, c := range conns {
 			_ = c.Close()
 		}
 		g.mu.Unlock()
@@ -315,6 +318,8 @@ func (g *GDMResponder) Addrs() []net.Addr {
 
 // Stop closes the sockets and waits for the serve loops.
 func (g *GDMResponder) Stop() {
+	g.stopMu.Lock()
+	defer g.stopMu.Unlock()
 	g.mu.Lock()
 	cancel := g.cancel
 	g.mu.Unlock()
@@ -322,11 +327,6 @@ func (g *GDMResponder) Stop() {
 		return
 	}
 	cancel()
-	g.mu.Lock()
-	for _, c := range g.conns {
-		_ = c.Close()
-	}
-	g.mu.Unlock()
 	g.wg.Wait()
 	g.mu.Lock()
 	g.cancel = nil

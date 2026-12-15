@@ -21,7 +21,7 @@ type FacetPeopleQuery struct {
 	Level     string
 	Policy    *libraryfilter.Filter
 	FieldKey  string
-	Order     string // "name" (default) | "count"
+	Order     string // name, count, or plays, optionally followed by :asc or :desc
 	Query     string
 	Offset    int
 	Limit     int
@@ -170,7 +170,31 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 		limit = 200
 	}
 	offset := max(q.Offset, 0)
-	orderByCount := strings.EqualFold(strings.TrimSpace(q.Order), "count")
+	order, direction, _ := strings.Cut(strings.ToLower(strings.TrimSpace(q.Order)), ":")
+	nameDir := "ASC"
+	if order == "name" && direction == "desc" {
+		nameDir = "DESC"
+	}
+	metricDir := "DESC"
+	if direction == "asc" {
+		metricDir = "ASC"
+	}
+	var playCTE, playJoin string
+	var playArgs []any
+	if order == "plays" {
+		playCTE, playArgs = artistWatchAncestors(q.LibraryID, core.CatalogViewerID(ctx))
+		playCTE += `, artist_plays AS (
+			SELECT person_id, SUM(plays) AS plays
+			FROM (
+				SELECT DISTINCT f.v_int AS person_id, w.played_ref, w.plays
+				FROM watched_ancestors w
+				JOIN plugin_item_fields f ON f.item_ref = w.ref
+				WHERE f.field = ? AND f.v_int > 0
+			) played
+			GROUP BY person_id
+		) `
+		playArgs = append(playArgs, fieldKey)
+	}
 	targetLevel := effectiveRootLevel(rec, q.Level)
 
 	var (
@@ -200,20 +224,21 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 		tallyArgs := []any{int64(rec.LibraryID), targetLevel, fieldKey}
 		appendFoldedWordPrefixCol(&tallyWhere, &tallyArgs, "label_fold", terms)
 		isPG := store.DialectOf(s.db) == store.Postgres
-		orderBy := `label_lower ASC, label ASC, v_int ASC`
+		orderBy := "label_lower " + nameDir + ", label " + nameDir + ", v_int ASC"
 		if isPG {
-			orderBy = `left(label_lower, 256) ASC, label_lower ASC, label ASC, v_int ASC`
+			orderBy = "left(label_lower, 256) " + nameDir + ", " + orderBy
 		}
-		if orderByCount {
-			orderBy = `cnt DESC, label_lower ASC, label ASC, v_int ASC`
-			if isPG {
-				orderBy = `cnt DESC, left(label_lower, 256) ASC, label_lower ASC, label ASC, v_int ASC`
-			}
+		switch order {
+		case "count":
+			orderBy = "cnt " + metricDir + ", " + orderBy
+		case "plays":
+			orderBy = "COALESCE(p.plays, 0) " + metricDir + ", " + orderBy
+			playJoin = " LEFT JOIN artist_plays p ON p.person_id = t.v_int "
 		}
-		pageArgs := append(append([]any(nil), tallyArgs...), limit+1, offset)
-		rows, err := s.db.QueryContext(ctx,
+		pageArgs := append(append(append([]any(nil), playArgs...), tallyArgs...), limit+1, offset)
+		rows, err := s.db.QueryContext(ctx, playCTE+
 			`SELECT v_int, label, cnt, rep_ref, thumb_ref
-			 FROM plugin_item_person_tally
+			 FROM plugin_item_person_tally t `+playJoin+`
 			 WHERE `+tallyWhere.String()+`
 			 ORDER BY `+orderBy+`
 			 LIMIT ? OFFSET ?`, pageArgs...)
@@ -252,14 +277,15 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 			more = true
 		}
 		total = offset + len(out)
-		if more {
+		if more || len(out) == 0 {
 			var cnt int
 			if err := s.db.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM plugin_item_person_tally WHERE `+tallyWhere.String(),
 				tallyArgs...,
-			).Scan(&cnt); err == nil && cnt >= total {
-				total = cnt
+			).Scan(&cnt); err != nil {
+				return FacetPeoplePage{}, err
 			}
+			total = cnt
 		}
 		if len(out) == 0 {
 			return FacetPeoplePage{Items: []FacetPerson{}, Total: total}, nil
@@ -320,9 +346,13 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 		}
 
 		if !(q.Policy.Passive() && libTally.active) {
-			orderBy := `LOWER(MIN(f.v_text)) ASC, MIN(f.v_text) ASC, f.v_int ASC`
-			if orderByCount {
-				orderBy = `cnt DESC, LOWER(MIN(f.v_text)) ASC, MIN(f.v_text) ASC, f.v_int ASC`
+			orderBy := "LOWER(MIN(f.v_text)) " + nameDir + ", MIN(f.v_text) " + nameDir + ", f.v_int ASC"
+			switch order {
+			case "count":
+				orderBy = "cnt " + metricDir + ", " + orderBy
+			case "plays":
+				orderBy = "COALESCE(MAX(p.plays), 0) " + metricDir + ", " + orderBy
+				playJoin = " LEFT JOIN artist_plays p ON p.person_id = f.v_int "
 			}
 
 			minPersonID := core.PluginPersonIDBase
@@ -345,14 +375,14 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 				qArgs = append(qArgs, fieldKey, minPersonID, maxPersonID)
 			}
 			qArgs = append(qArgs, limit+1, offset)
-			rows, err := s.db.QueryContext(ctx,
+			rows, err := s.db.QueryContext(ctx, playCTE+
 				`SELECT f.v_int, MIN(f.v_text) AS label, COUNT(DISTINCT f.item_ref) AS cnt
 				 FROM plugin_item_fields f
-				 JOIN plugin_items i ON i.item_ref = f.item_ref
+				 JOIN plugin_items i ON i.item_ref = f.item_ref `+playJoin+`
 				 WHERE `+where.String()+`
 				 GROUP BY f.v_int
 				 ORDER BY `+orderBy+`
-				 LIMIT ? OFFSET ?`, qArgs...)
+				 LIMIT ? OFFSET ?`, append(append([]any(nil), playArgs...), qArgs...)...)
 			if err != nil {
 				return FacetPeoplePage{}, err
 			}
@@ -384,7 +414,7 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 				more = true
 			}
 			total = offset + len(out)
-			if more {
+			if more || len(out) == 0 {
 				countArgs := qArgs[:len(qArgs)-2]
 				var cnt int
 				if err := s.db.QueryRowContext(ctx,
@@ -392,9 +422,10 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 					 FROM plugin_item_fields f
 					 JOIN plugin_items i ON i.item_ref = f.item_ref
 					 WHERE `+where.String(), countArgs...,
-				).Scan(&cnt); err == nil && cnt >= total {
-					total = cnt
+				).Scan(&cnt); err != nil {
+					return FacetPeoplePage{}, err
 				}
+				total = cnt
 			}
 			if len(out) == 0 {
 				return FacetPeoplePage{Items: []FacetPerson{}, Total: total}, nil
@@ -583,7 +614,7 @@ func (s *Service) resolveItemsByRefs(ctx context.Context, refs []string, hydrate
 			placeholders[i] = "?"
 			args[i] = r
 		}
-		rows, err := s.db.QueryContext(ctx,
+		rows, err := s.catalogueReader(ctx).QueryContext(ctx,
 			`SELECT `+itemCols+` FROM plugin_items WHERE item_ref IN (`+strings.Join(placeholders, ",")+`)`,
 			args...)
 		if err != nil {
@@ -671,7 +702,7 @@ FROM ranked r
 JOIN plugin_items i ON i.item_ref = r.item_ref
 WHERE r.rn = 1`
 
-		rows, err := s.db.QueryContext(ctx, querySQL, args...)
+		rows, err := s.catalogueReader(ctx).QueryContext(ctx, querySQL, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -719,7 +750,7 @@ SELECT w.bucket_id, ` + prefixedItemCols("i.") + `
 FROM winners w
 JOIN plugin_items i ON i.item_ref = w.item_ref`
 
-			rows, err := s.db.QueryContext(ctx, querySQL, args...)
+			rows, err := s.catalogueReader(ctx).QueryContext(ctx, querySQL, args...)
 			if err != nil {
 				return nil, err
 			}
@@ -857,7 +888,7 @@ JOIN plugin_items i ON i.item_ref = r.item_ref
 WHERE r.rn = 1`
 	}
 
-	rows, err := s.db.QueryContext(ctx, querySQL, args...)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, querySQL, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -936,7 +967,7 @@ FROM ranked r
 JOIN plugin_items i ON i.item_ref = r.item_ref
 WHERE r.rn = 1`
 
-	rows, err := s.db.QueryContext(ctx, querySQL, args...)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, querySQL, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1026,7 +1057,7 @@ FROM ranked r
 JOIN plugin_items i ON i.item_ref = r.item_ref
 WHERE r.rn = 1`
 
-		rows, err := s.db.QueryContext(ctx, querySQL, args...)
+		rows, err := s.catalogueReader(ctx).QueryContext(ctx, querySQL, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -1067,7 +1098,7 @@ SELECT w.bucket_pid, ` + prefixedItemCols("i.") + `
 FROM winners w
 JOIN plugin_items i ON i.item_ref = w.item_ref`
 
-			rows, err := s.db.QueryContext(ctx, querySQL, args...)
+			rows, err := s.catalogueReader(ctx).QueryContext(ctx, querySQL, args...)
 			if err != nil {
 				return nil, err
 			}
@@ -1131,7 +1162,7 @@ SELECT w.bucket_idx, ` + prefixedItemCols("i.") + `
 FROM winners w
 JOIN plugin_items i ON i.item_ref = w.item_ref`
 
-	rows, err := s.db.QueryContext(ctx, querySQL, args...)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, querySQL, args...)
 	if err != nil {
 		return nil, err
 	}

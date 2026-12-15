@@ -546,7 +546,7 @@ func TestPlaylistLifecycleShowSeasonExpansionAndSharing(t *testing.T) {
 		}
 	}
 
-	// 8. GET /vela/v0/titles/{id}/playlists returns every playlist with entryIds (including duplicates & empty).
+	// 8. GET /vela/v0/titles/{id}/playlists returns playlists with stored entries (including duplicates & empty).
 	smart, err := h.rawBase.(core.SmartPlaylists).CreateSmartPlaylist(context.Background(), 1, "Recent Smart", "/library/sections/1/all")
 	if err != nil {
 		t.Fatal(err)
@@ -556,8 +556,8 @@ func TestPlaylistLifecycleShowSeasonExpansionAndSharing(t *testing.T) {
 		t.Fatalf("title playlists: %d %s", w.Code, w.Body.String())
 	}
 	tpItems := tp["items"].([]any)
-	if len(tpItems) != 4 {
-		t.Fatalf("expected 4 viewer playlists in title lookup, got %d: %#v", len(tpItems), tpItems)
+	if len(tpItems) != 3 {
+		t.Fatalf("expected 3 viewer playlists in title lookup, got %d: %#v", len(tpItems), tpItems)
 	}
 	byID := map[string]map[string]any{}
 	for _, raw := range tpItems {
@@ -572,8 +572,8 @@ func TestPlaylistLifecycleShowSeasonExpansionAndSharing(t *testing.T) {
 		t.Fatalf("plex playlist should have empty entryIds for ep1, got %#v", eids)
 	}
 	smartID := ids.RatingKeyGUID(smart.Key)
-	if byID[smartID]["smart"] != true || len(byID[smartID]["entryIds"].([]any)) != 0 {
-		t.Fatalf("smart playlist membership = %#v", byID[smartID])
+	if _, found := byID[smartID]; found {
+		t.Fatalf("rule-based playlist appeared in title lookup: %#v", byID[smartID])
 	}
 	// A show's membership is the entries of its episodes (a show is added as its episodes).
 	w, tpShow := h.do("tok-1", http.MethodGet, "/vela/v0/titles/"+ids.RatingKeyGUID(showS)+"/playlists", "")
@@ -982,7 +982,7 @@ func TestViewerFeatureOffersPreserveSavedItems(t *testing.T) {
 	check(http.MethodGet, mirrorPath, "", http.StatusOK)
 	check(http.MethodGet, "/playlists/"+ids.RatingKeyGUID(normal.Key), "", http.StatusOK)
 
-	for _, key := range []string{"offerPlaylists", "offerFavorites", "offerCalendar"} {
+	for _, key := range []string{"offerPlaylists", "offerFavorites", "offerCalendar", "featuredBanner"} {
 		if !(CapabilitiesChanged(nil, frontend.Settings{key: false})) || CapabilitiesChanged(nil, frontend.Settings{key: true}) {
 			t.Fatalf("effective %s changes should advance capabilities", key)
 		}

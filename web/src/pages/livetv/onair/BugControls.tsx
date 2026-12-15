@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../../components/ConsoleImage";
 import { studio } from "./studio-model";
 import type { Brand } from "./studio-model";
 import { useMediaURL } from "./useMediaURL";
@@ -53,7 +54,11 @@ export function BugControls({
             }}
           >
             {b.source === "logo" && logo ? (
-              <img src={logo} className="h-[2em] max-w-24 object-contain" alt={t("Logo")} />
+              <ConsoleImage
+                src={logo}
+                className="h-[2em] max-w-24 object-contain"
+                alt={t("Logo")}
+              />
             ) : (
               <span
                 className="font-bold text-white drop-shadow"

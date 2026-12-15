@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -16,9 +17,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
-// plex.delivery = "redirect": what an authorised direct-play part read is answered
+// server.mediaDelivery = "redirect": what an authorised direct-play part read is answered
 // with, what an unauthorised or mixed-credential one is NOT answered with, and what
 // the log is allowed to contain. A URL-authenticated read takes two hops because a
 // redirected request names the URL that redirected it (delivery_grant.go); a
@@ -77,7 +79,7 @@ func deliveryFixture(t *testing.T, delivery string) (*fixture, *deliveryEngine, 
 	cfg.Quality.Profiles = []core.QualityProfile{{Name: "test", MaxHeight: 1080}}
 	cfg.Quality.Rules = nil
 	cfg.Quality.DefaultAway = ""
-	cfg.Plex.Delivery = delivery
+	cfg.Server.MediaDelivery = delivery
 	releases := []core.Release{{ID: "hd", GUID: "hd", Indexer: "offline", Name: "Fjord.Harbor.1999.1080p.WEB-DL.H264-GRP", Size: 8000 << 20, PubDate: time.Now().Add(-24 * time.Hour), NZBURL: "offline"}}
 	rs := resolver.New(&issue94Indexer{releases}, nil, nil, cfg, resolver.Options{})
 	t.Cleanup(func() { rs.Close() })
@@ -99,7 +101,12 @@ func deliveryFixture(t *testing.T, delivery string) (*fixture, *deliveryEngine, 
 			return ""
 		}
 		return surface
-	}, DataDir: t.TempDir()})
+	}, DataDir: t.TempDir(), ValidatePublicURL: (&safefetch.Guard{LookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == deliveryEdgeHost {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+		return nil, safefetch.ErrBlocked
+	}}).ValidatePublicURL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +143,13 @@ func firstHop(t *testing.T, f *fixture, query string) string {
 
 func TestPartDeliveryRedirectsURLAuthenticatedRead(t *testing.T) {
 	f, _, logs := deliveryFixture(t, config.DeliveryRedirect)
-	location := firstHop(t, f, "?X-Plex-Token="+ownerToken)
+	const ua = "Mozilla/5.0 (Linux; Android 14; Google TV Streamer; wv)PlexTV/2026.24.0"
+	first := nativeGet(t, f, deliveryPartPath+"?X-Plex-Token="+ownerToken,
+		"User-Agent", ua, "Accept-Encoding", "gzip", "Connection", "Keep-Alive", "Icy-Metadata", "1")
+	if first.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("Android TV part read status = %d, want 307", first.Code)
+	}
+	location := first.Header().Get("Location")
 	if !strings.HasPrefix(location, deliveryPartPath+"?") {
 		t.Fatalf("the first hop must stay on the part route, got %q", location)
 	}
@@ -150,7 +163,7 @@ func TestPartDeliveryRedirectsURLAuthenticatedRead(t *testing.T) {
 		t.Fatalf("the first hop must not name the provider yet: %q", location)
 	}
 
-	second := nativeGet(t, f, location, "Range", "bytes=0-9")
+	second := nativeGet(t, f, location, "User-Agent", ua, "Range", "bytes=0-9")
 	if second.Code != http.StatusTemporaryRedirect {
 		t.Fatalf("grant hop status = %d, want 307 (body %q)", second.Code, second.Body.String())
 	}
@@ -399,6 +412,26 @@ func TestPartDeliveryPreservesPlexRangeSemantics(t *testing.T) {
 			rec := nativeGet(t, f, target, headers...)
 			if rec.Code != http.StatusPartialContent || rec.Header().Get("Location") != "" || rec.Body.Len() != tc.wantBytes {
 				t.Fatalf("got status %d, %d body bytes, redirected=%v", rec.Code, rec.Body.Len(), rec.Header().Get("Location") != "")
+			}
+		})
+	}
+}
+
+func TestPartDeliveryRelaysSameOriginBrowserRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		query  string
+		header []string
+	}{
+		{"cors fetch mode", "?X-Plex-Token=" + ownerToken, []string{"Sec-Fetch-Mode", "cors", "Range", "bytes=0-9"}},
+		{"plex web query product", "?X-Plex-Token=" + ownerToken + "&X-Plex-Product=Plex+Web", []string{"Range", "bytes=0-9"}},
+		{"plex web header product", "?X-Plex-Token=" + ownerToken, []string{"X-Plex-Product", "Plex Web", "Range", "bytes=0-9"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, _ := deliveryFixture(t, config.DeliveryRedirect)
+			rec := nativeGet(t, f, deliveryPartPath+tc.query, tc.header...)
+			if rec.Code != http.StatusPartialContent || rec.Header().Get("Location") != "" {
+				t.Fatalf("got status %d and Location %q, want 206 relay", rec.Code, rec.Header().Get("Location"))
 			}
 		})
 	}

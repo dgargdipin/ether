@@ -51,7 +51,17 @@ func TestOwnedHTTPRetirementFencesLazyStartAndWriter(t *testing.T) {
 				w = &ownedHTTPBlockedWriter{httptest.NewRecorder(), entered, release}
 			}
 			served := make(chan struct{})
-			go func() { defer close(served); stream.ServeHTTP(w, httptest.NewRequest("GET", "/", nil)) }()
+			go func() {
+				defer close(served)
+				// net/http recovers ErrAbortHandler, which a retired
+				// producer uses to end a response whose headers are out.
+				defer func() {
+					if v := recover(); v != nil && v != http.ErrAbortHandler {
+						panic(v)
+					}
+				}()
+				stream.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+			}()
 			encoderSignal(t, entered)
 			retired := make(chan struct{})
 			go func() { _ = stream.RetireEncoder(); close(retired) }()

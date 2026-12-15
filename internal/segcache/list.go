@@ -11,6 +11,7 @@ type entry struct {
 	size             int64 // payload bytes (file size minus header)
 	lastUsed         int64 // unix nanos; drives LRU order
 	touched          int64 // unix nanos of the last mtime update on disk
+	unverified       bool  // startup accounting has only checked the file size
 	parked           bool  // true while in Cache.parked instead of Cache.lru
 }
 

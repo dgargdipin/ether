@@ -1,4 +1,4 @@
-import { Input, Switch, cn, toast } from "@braedonsaunders/appkit-ui";
+import { Input, Select, Switch, cn, toast } from "@braedonsaunders/appkit-ui";
 import {
   Check,
   Clapperboard,
@@ -12,13 +12,12 @@ import { useMemo, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
 import { Field, NumberInput } from "../../components/fields";
 import { TitleSearch } from "../../components/pickers";
-import type { ArtworkMode, CollectionSpec, CollectionUse, TitleCard } from "../../lib/contract";
-import type { AsyncState } from "../../lib/hooks";
+import type { ArtworkMode, CollectionSpec, TitleCard } from "../../lib/contract";
 import { localized, t } from "../../i18n";
 import { REFRESH_OPTIONS } from "../../lib/rules";
 import type { SpecUpdate } from "./BuildPanel";
 import { artworkPreviewURL, artworkSource } from "./artwork";
-import { UsedOn } from "./UsedOn";
+import { UsedOn, originUseLabel, type OriginUse, type useCollectionUsage } from "./UsedOn";
 
 // ---- Refresh ----------------------------------------------------------------------
 
@@ -28,8 +27,10 @@ export function SchedulePanel({ spec, update }: { spec: CollectionSpec; update: 
     <div className="space-y-3 border-t border-border pt-4 text-sm">
       <label className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-medium">{t("Updates")}</span>
-        <select
-          className="rounded-md border border-border bg-surface px-2 py-1"
+        <Select
+          sheetTitle={t("Updates")}
+          aria-label={t("Updates")}
+          className="w-auto max-w-full"
           value={spec.refresh}
           onChange={(e) => update({ refresh: e.currentTarget.value as CollectionSpec["refresh"] })}
         >
@@ -38,7 +39,7 @@ export function SchedulePanel({ spec, update }: { spec: CollectionSpec; update: 
               {r.label}
             </option>
           ))}
-        </select>
+        </Select>
       </label>
       <label className="flex items-center justify-between gap-2">
         <span className="font-medium">{t("Show a fresh set")}</span>
@@ -67,9 +68,10 @@ export function SchedulePanel({ spec, update }: { spec: CollectionSpec; update: 
               }
             />
           </label>
-          <select
+          <Select
+            sheetTitle={t("How often")}
+            className="w-auto max-w-full"
             aria-label={t("How often")}
-            className="rounded-md border border-border bg-surface px-2 py-1"
             value={rotate.every}
             onChange={(e) =>
               update({ rotate: { ...rotate, every: e.currentTarget.value as "daily" | "weekly" } })
@@ -77,7 +79,7 @@ export function SchedulePanel({ spec, update }: { spec: CollectionSpec; update: 
           >
             <option value="daily">{t("Daily")}</option>
             <option value="weekly">{t("Weekly")}</option>
-          </select>
+          </Select>
         </div>
       ) : null}
     </div>
@@ -276,9 +278,6 @@ export function ArtworkPanel({
       >
         <div>
           <h3 className="text-sm font-semibold text-fg">{t("Use a title’s poster")}</h3>
-          <p className="mt-1 text-xs text-fg-muted">
-            {t("Choose an existing poster without changing the collection’s members.")}
-          </p>
         </div>
         <TitleSearch
           placeholder={t("Find a film or show for its poster…")}
@@ -423,6 +422,8 @@ export function ArtworkPreview({
   showTitle?: boolean;
 }) {
   const posters = items.filter((i) => i.poster);
+  const singlePoster =
+    spec.artwork.mode === "auto" && items.length === 1 ? items[0]?.poster : undefined;
   const mode =
     spec.artwork.mode === "auto" || (spec.artwork.mode === "collage" && posters.length < 4)
       ? posters.length >= 4
@@ -440,7 +441,9 @@ export function ArtworkPreview({
       aria-label={t("Artwork preview")}
       role="img"
     >
-      {mode === "collage" ? (
+      {singlePoster ? (
+        <Artwork src={singlePoster} alt="" title="" className="size-full" eager />
+      ) : mode === "collage" ? (
         <div
           className={cn(
             "grid size-full grid-rows-2 gap-px bg-border",
@@ -477,7 +480,7 @@ export function ArtworkPreview({
           eager
         />
       )}
-      {(showTitle || !items.length) && mode !== "tmdb" && mode !== "custom" ? (
+      {!singlePoster && (showTitle || !items.length) && mode !== "tmdb" && mode !== "custom" ? (
         <div
           className={cn(
             "scrim-bottom absolute inset-x-0 bottom-0",
@@ -522,10 +525,12 @@ export function UsedOnPanel({
   update,
   usage,
   action,
+  originUse,
 }: {
   spec: CollectionSpec;
+  originUse?: OriginUse;
   update: SpecUpdate;
-  usage: AsyncState<CollectionUse[]>;
+  usage: ReturnType<typeof useCollectionUsage>;
   action?: React.ReactNode;
 }) {
   return (
@@ -540,8 +545,21 @@ export function UsedOnPanel({
         <h3 id="used-on-h" className="text-sm font-semibold text-fg">
           {t("Pages")}
         </h3>
-        {action ?? (
-          <UsedOn collectionId={spec.id} collectionName={spec.name} spec={spec} usage={usage} />
+        {action ? (
+          <>
+            {originUse ? (
+              <p className="text-sm text-fg-muted">{originUseLabel(originUse)}</p>
+            ) : null}
+            {action}
+          </>
+        ) : (
+          <UsedOn
+            collectionId={spec.id}
+            collectionName={spec.name}
+            spec={spec}
+            usage={usage}
+            originUse={originUse}
+          />
         )}
       </section>
     </div>

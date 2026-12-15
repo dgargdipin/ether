@@ -67,7 +67,7 @@ describe("flows mock", () => {
 
   it("simulator respects a false branch", () => {
     const t = flowTemplates().find((x) => x.id === "stop-remote-4k-transcodes")!;
-    const steps = _simulateForTests(
+    const { steps } = _simulateForTests(
       t.graph,
       {
         stream: { videoDecision: "copy" },

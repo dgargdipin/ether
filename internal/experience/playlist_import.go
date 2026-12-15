@@ -34,21 +34,21 @@ const (
 )
 
 type importJob struct {
-	mu        sync.Mutex
-	id        string
-	viewer    int64
-	library   core.Library
-	created   time.Time
-	state     string
-	name      string
-	desc      string
-	tracks    []core.ImportTrack
-	done      int
-	matches   map[int]core.ImportMatch
-	answered  map[int]bool
-	errorCode string
-	truncated bool
-	total     int
+	mu         sync.Mutex
+	id         string
+	viewer     int64
+	library    core.Library
+	created    time.Time
+	state      string
+	name       string
+	desc       string
+	tracks     []core.ImportTrack
+	done       int
+	matches    map[int]core.ImportMatch
+	unresolved map[int]string
+	errorCode  string
+	truncated  bool
+	total      int
 }
 
 type importJobs struct {
@@ -67,35 +67,56 @@ func (s *Service) importRegistry() *importJobs {
 	return s.imports
 }
 
-func (r *importJobs) put(j *importJob) {
+// terminal is read under the job lock.
+func (j *importJob) terminal() bool {
+	return j.state == "done" || j.state == "failed"
+}
+
+func (r *importJobs) put(j *importJob) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
+	var oldest string
+	var at time.Time
 	for id, old := range r.jobs {
+		old.mu.Lock()
+		terminal := old.terminal()
+		old.mu.Unlock()
+		if !terminal {
+			continue
+		}
 		if now.Sub(old.created) > importKeep {
 			delete(r.jobs, id)
+		} else if oldest == "" || old.created.Before(at) {
+			oldest, at = id, old.created
 		}
 	}
 	if len(r.jobs) >= maxImportJobs {
-		var oldest string
-		var at time.Time
-		for id, old := range r.jobs {
-			if oldest == "" || old.created.Before(at) {
-				oldest, at = id, old.created
-			}
+		if oldest == "" {
+			return false
 		}
 		delete(r.jobs, oldest)
 	}
 	r.jobs[j.id] = j
+	return true
 }
 
 func (r *importJobs) get(id string) (*importJob, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.getLocked(id)
+}
+
+func (r *importJobs) getLocked(id string) (*importJob, bool) {
 	j, ok := r.jobs[id]
-	if ok && time.Since(j.created) > importKeep {
-		delete(r.jobs, id)
-		return nil, false
+	if ok {
+		j.mu.Lock()
+		expired := j.terminal() && time.Since(j.created) > importKeep
+		j.mu.Unlock()
+		if expired {
+			delete(r.jobs, id)
+			return nil, false
+		}
 	}
 	return j, ok
 }
@@ -153,7 +174,7 @@ func (s *Service) StartPlaylistImport(ctx context.Context, viewer *core.Viewer, 
 	if !identify {
 		return "", core.ErrUnsupportedImport
 	}
-	j := &importJob{id: newImportID(), viewer: v.ID, library: lib, created: time.Now(), matches: map[int]core.ImportMatch{}, answered: map[int]bool{}}
+	j := &importJob{id: newImportID(), viewer: v.ID, library: lib, created: time.Now(), matches: map[int]core.ImportMatch{}, unresolved: map[int]string{}}
 	switch {
 	case strings.TrimSpace(req.URL) != "":
 		if !linkFromSites(req.URL, links) {
@@ -161,22 +182,63 @@ func (s *Service) StartPlaylistImport(ctx context.Context, viewer *core.Viewer, 
 		}
 		j.state = "reading"
 	default:
-		name, tracks, err := playlistimport.Parse(req.FileFormat, req.FileText)
+		source, err := playlistimport.ParseSource(req.FileFormat, req.FileText)
 		if err != nil {
 			return "", core.ErrUnsupportedImport
 		}
-		j.state, j.tracks, j.name = "matching", tracks, name
+		j.setSource(source)
 		if j.name == "" {
 			j.name = strings.TrimSuffix(req.FileName, fileExt(req.FileName))
 		}
 	}
-	s.importRegistry().put(j)
+	if !s.importRegistry().put(j) {
+		return "", frontend.ErrPlaylistImportCapacity
+	}
+	s.launchImport(ctx, imp, j, strings.TrimSpace(req.URL))
+	return j.id, nil
+}
+
+func (j *importJob) setSource(source playlistimport.Source) {
+	j.state, j.name, j.tracks = "matching", source.Name, source.Tracks
+	j.truncated, j.total = source.Truncated, source.Total
+}
+
+// RetryPlaylistImport resumes identification for tracks still without answers.
+func (s *Service) RetryPlaylistImport(ctx context.Context, viewer *core.Viewer, id string) error {
+	imp, ok := s.importer()
+	if !ok {
+		return core.ErrNotAvailable
+	}
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return err
+	}
+	r := s.importRegistry()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	j, ok := r.getLocked(id)
+	if !ok || j.viewer != v.ID || !v.AllowsLibrary(j.library.ID) {
+		return core.ErrNotFound
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if !j.terminal() || len(j.unresolved) == 0 {
+		return core.ErrNotAvailable
+	}
+	j.state, j.errorCode = "matching", ""
+	j.created = time.Now()
+	j.done = len(j.matches)
+	clear(j.unresolved)
+	s.launchImport(ctx, imp, j, "")
+	return nil
+}
+
+func (s *Service) launchImport(ctx context.Context, imp PluginImporter, j *importJob, url string) {
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importRunTimeout)
 	go func() {
 		defer cancel()
-		s.runImport(runCtx, imp, j, strings.TrimSpace(req.URL))
+		s.runImport(runCtx, imp, j, url)
 	}()
-	return j.id, nil
 }
 
 func fileExt(name string) string {
@@ -208,26 +270,26 @@ func (s *Service) runImport(ctx context.Context, imp PluginImporter, j *importJo
 			}
 			return
 		}
-		tracks := page.Tracks
-		total, truncated := page.Total, page.Truncated
-		if len(tracks) > playlistimport.MaxTracks {
-			total = max(total, len(tracks))
-			tracks, truncated = tracks[:playlistimport.MaxTracks], true
-		}
-		if len(tracks) == 0 {
+		source := playlistimport.FromLink(page)
+		if len(source.Tracks) == 0 {
 			fail("empty")
 			return
 		}
 		j.mu.Lock()
-		j.state, j.name, j.desc, j.tracks = "matching", page.Name, page.Description, tracks
-		j.truncated, j.total = truncated || (total > len(tracks)), total
+		j.setSource(source)
+		j.desc = page.Description
 		j.mu.Unlock()
 	}
-	asks := map[int]int{}
+	asks := make([]int, len(j.tracks))
 	var pending []int
+	j.mu.Lock()
 	for i := range j.tracks {
-		pending = append(pending, i)
+		if _, ok := j.matches[i]; !ok {
+			pending = append(pending, i)
+		}
 	}
+	j.mu.Unlock()
+	transportFailed := false
 	for len(pending) > 0 && ctx.Err() == nil {
 		batch := pending[:min(importBatch, len(pending))]
 		tracks := make([]core.ImportTrack, len(batch))
@@ -239,17 +301,25 @@ func (s *Service) runImport(ctx context.Context, imp PluginImporter, j *importJo
 		answered := map[int]core.ImportMatch{}
 		if err == nil {
 			for _, m := range matches {
-				answered[batch[m.Index]] = core.ImportMatch{Index: batch[m.Index], Key: m.Key, By: m.By, Candidates: m.Candidates}
+				if m.Index >= 0 && m.Index < len(batch) {
+					m.Index = batch[m.Index]
+					answered[m.Index] = m
+				}
 			}
 		}
 		var next []int
 		j.mu.Lock()
 		for _, idx := range batch {
 			if m, ok := answered[idx]; ok {
-				j.matches[idx], j.answered[idx] = m, true
+				j.matches[idx] = m
 				j.done++
 			} else if asks[idx] >= importMaxAsks {
-				j.answered[idx] = true
+				reason := "unresolved"
+				if err != nil {
+					reason = "unavailable"
+					transportFailed = true
+				}
+				j.unresolved[idx] = reason
 				j.done++
 			} else {
 				next = append(next, idx)
@@ -259,9 +329,15 @@ func (s *Service) runImport(ctx context.Context, imp PluginImporter, j *importJo
 		pending = append(next, pending[len(batch):]...)
 	}
 	j.mu.Lock()
-	if ctx.Err() != nil && len(pending) > 0 {
+	switch {
+	case ctx.Err() != nil && (len(pending) > 0 || transportFailed):
 		j.state, j.errorCode = "failed", "timeout"
-	} else {
+		for _, idx := range pending {
+			j.unresolved[idx] = "timeout"
+		}
+	case transportFailed:
+		j.state, j.errorCode = "failed", "unavailable"
+	default:
 		j.state = "done"
 	}
 	j.mu.Unlock()
@@ -285,10 +361,13 @@ func (s *Service) PlaylistImport(ctx context.Context, viewer *core.Viewer, id st
 	for k, m := range j.matches {
 		matches[k] = m
 	}
-	answered := make(map[int]bool, len(j.answered))
-	for k := range j.answered {
-		answered[k] = true
+	for idx, track := range tracks {
+		if reason, ok := j.unresolved[idx]; ok {
+			out.Unresolved = append(out.Unresolved, frontend.ImportUnresolved{Index: idx, Source: track, Reason: reason})
+		}
 	}
+	out.CanRetry = j.terminal() && len(out.Unresolved) > 0
+	out.Retryable = out.CanRetry
 	j.mu.Unlock()
 
 	var keys []core.RatingKey
@@ -317,10 +396,10 @@ func (s *Service) PlaylistImport(ctx context.Context, viewer *core.Viewer, id st
 		}
 	}
 	for idx := range tracks {
-		if !answered[idx] {
+		m, ok := matches[idx]
+		if !ok {
 			continue
 		}
-		m := matches[idx]
 		if t, ok := visible[m.Key]; ok && m.Key != 0 {
 			out.Matched = append(out.Matched, frontend.ImportMatched{Index: idx, Source: tracks[idx], Title: t, By: m.By})
 			continue

@@ -247,7 +247,7 @@ func TestEnglishTitleForNonEnglishCatalog(t *testing.T) {
 	if found, err := c.SeriesNamesake(ctx, core.ShowKey(9001), "Dream Kingdom", 2021); err != nil || !found {
 		t.Fatalf("SeriesNamesake(Dream Kingdom) = %v, %v; want true", found, err)
 	}
-	id, err := c.EpisodeIdentity(ctx, core.ShowKey(9001), 1, 1, []string{"Drømmenes rike", "夢の国", "Dream Kingdom"})
+	id, err := c.EpisodeIdentity(ctx, core.ShowKey(9001), core.EpisodeOrder{}, 1, 1, []string{"Drømmenes rike", "夢の国", "Dream Kingdom"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -61,7 +61,7 @@ an account's remembered answer.
 ```
 
 The request lists at most the 12 torrents preparation looks at. For each hash,
-`providerKinds` names the enabled debrid services (`realdebrid`, `torbox`,
+`providerKinds` names the enabled debrid services (`realdebrid`, `torbox`, `torrin`,
 `alldebrid`, `premiumize`, `debridlink`, `offcloud`, or `plugin:<id>` for a
 plugin provider) with an account that has no answer of its own for that hash,
 neither a recent check nor an answer the account remembers from an add;

@@ -2,11 +2,15 @@ package debrid
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // verdictFake answers bulk checks with per-hash verdicts.
@@ -144,4 +148,78 @@ func TestServiceVerdictTTLCapsMemory(t *testing.T) {
 	if _, ok, _ := svc.knownFor(ctx, "db-1", hashCached); ok {
 		t.Fatal("verdict remembered past its provider TTL")
 	}
+}
+
+func TestDiscoveryVerdictsPersistAfterResponse(t *testing.T) {
+	db := store.OpenTest(t)
+	f := &verdictFake{verdicts: make(map[string]CacheVerdict)}
+	svc := verdictService(f)
+	svc.db = db
+	defer svc.Close()
+	var hashes []string
+	for i := range 260 {
+		hash := fmt.Sprintf("%040x", i)
+		hashes = append(hashes, hash)
+		f.verdicts[hash] = CacheVerdict{State: CacheCached, TTL: -1}
+	}
+	request, finish := DeferVerdictWrites(t.Context())
+	ctx, stats := store.WithQueryStats(CarryVerdictWrites(t.Context(), request))
+	if hits, definitive := svc.CheckCached(ctx, hashes); !definitive || len(hits) != len(hashes) {
+		t.Fatalf("discovery returned %d verdicts, definitive=%t", len(hits), definitive)
+	}
+	var persisted int
+	if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM debrid_torrents").Scan(&persisted); err != nil || persisted != 0 || stats.Writes() != 0 {
+		t.Fatalf("before response: %d persisted rows, %d writes, %v", persisted, stats.Writes(), err)
+	}
+	finish()
+	svc.Close()
+	if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM debrid_torrents WHERE cached=1").Scan(&persisted); err != nil || persisted != len(hashes) {
+		t.Fatalf("after response: %d persisted rows, want %d, %v", persisted, len(hashes), err)
+	}
+}
+
+type heldVerdictProvider struct {
+	*verdictFake
+	entered chan struct{}
+}
+
+func (p heldVerdictProvider) checkCachedVerdicts(ctx context.Context, _ []string) (map[string]CacheVerdict, error) {
+	close(p.entered)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestStreamingCacheDiscoveryPublishesWhileEarlierProviderWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config.Debrid{Providers: []config.DebridProvider{
+			{ID: "slow", Kind: config.DebridDebridge, APIKey: "slow-key", BaseURL: "https://slow.example", Enabled: true},
+			{ID: "fast", Kind: config.DebridDebridge, APIKey: "fast-key", BaseURL: "https://fast.example", Enabled: true},
+		}}
+		slow := heldVerdictProvider{verdictFake: &verdictFake{}, entered: make(chan struct{})}
+		fast := &verdictFake{verdicts: map[string]CacheVerdict{hashCached: {State: CacheCached, TTL: -1}}}
+		svc := NewService(cfg, Options{NewProvider: func(p config.DebridProvider, _ ProviderOptions) (Provider, error) {
+			if p.ID == "slow" {
+				return slow, nil
+			}
+			return fast, nil
+		}})
+		defer svc.Close()
+		published := make(chan []core.Release, 1)
+		checks := NewIndexer(nil, svc).earlyCacheChecks(t.Context(), func(batch []core.Release) { published <- batch })
+		defer func() {
+			checks.cancel()
+			checks.wg.Wait()
+		}()
+		checks.add([]core.Release{{ID: "cached", Protocol: core.ProtocolTorrent, InfoHash: hashCached}})
+		<-slow.entered
+		synctest.Wait()
+		select {
+		case got := <-published:
+			if len(got) != 1 || got[0].ID != "cached" {
+				t.Fatalf("published releases = %+v", got)
+			}
+		default:
+			t.Fatal("cached release was withheld while the earlier provider was waiting")
+		}
+	})
 }

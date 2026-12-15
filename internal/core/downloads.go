@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"math"
 )
 
 // Offline downloads (Plex Downloads / the Download Queue API): a title is
@@ -49,4 +50,34 @@ type DownloadRemuxer interface {
 	// ReleaseDownload deletes a remuxed file and frees its budget.
 	// Releasing an unknown path is a no-op.
 	ReleaseDownload(path string)
+}
+
+// DownloadSizeMode selects whether the estimate describes the source or an
+// output with a planned bitrate. A zero estimate means the size is unknown.
+type DownloadSizeMode int
+
+const (
+	DownloadSourceSize DownloadSizeMode = iota
+	DownloadOutputSize
+)
+
+func EstimateDownloadBytes(info MediaInfo, mode DownloadSizeMode, outputKbps int) int64 {
+	if mode == DownloadOutputSize && outputKbps > 0 && info.Duration > 0 {
+		return downloadBitrateBytes(outputKbps, info.Duration.Seconds())
+	}
+	if info.Size > 0 {
+		return info.Size
+	}
+	if info.BitrateKbps > 0 && info.Duration > 0 {
+		return downloadBitrateBytes(info.BitrateKbps, info.Duration.Seconds())
+	}
+	return 0
+}
+
+func downloadBitrateBytes(kbps int, seconds float64) int64 {
+	bytes := float64(kbps) * 125 * seconds
+	if bytes >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return max(1, int64(bytes))
 }

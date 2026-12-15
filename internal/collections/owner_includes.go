@@ -51,19 +51,38 @@ func (s *Service) RemoveInclude(ctx context.Context, key core.RatingKey) (catalo
 	return c.RemoveInclude(ctx, key)
 }
 
-// SearchAllTitles searches TMDB and the local mirror without hiding titles
-// excluded by catalogue visibility or release gates, so the owner console can
-// inspect any non-adult title and see why it is not in the library.
+// SearchAllTitles searches TMDB, the local mirror, and active plugin libraries
+// without hiding titles excluded by catalogue visibility or release gates, so
+// the owner console can inspect any non-adult title and pick plugin items.
 func (s *Service) SearchAllTitles(ctx context.Context, q string, t core.MediaType, limit int) ([]core.Title, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
+	}
+	if canonical, ok := canonicalPluginMediaType(string(t)); ok {
+		if pc := s.pluginCatalog(); pc != nil {
+			return pc.SearchTitles(ctx, q, core.MediaType(canonical), limit)
+		}
+		return []core.Title{}, nil
 	}
 	var types []core.MediaType
 	if t == core.TypeMovie || t == core.TypeShow {
 		types = []core.MediaType{t}
 	}
+	var catItems []core.Title
+	var err error
 	if all, ok := s.cat.(catalogSearchAll); ok {
-		return all.SearchAll(ctx, q, types, limit)
+		catItems, err = all.SearchAll(ctx, q, types, limit)
+	} else {
+		catItems, err = s.cat.Search(ctx, q, types, limit)
 	}
-	return s.cat.Search(ctx, q, types, limit)
+	if err != nil {
+		return nil, err
+	}
+	if t == "" {
+		if pc := s.pluginCatalog(); pc != nil {
+			plugItems, _ := pc.SearchTitles(ctx, q, "", limit)
+			return mergeSearchResults(catItems, plugItems, limit), nil
+		}
+	}
+	return catItems, nil
 }

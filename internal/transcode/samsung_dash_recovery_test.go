@@ -41,8 +41,10 @@ func TestSamsungDASHRecoveryAndMain10Copy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			e.m.hw = core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi"}, Device: DefaultVAAPIDevice, NoGPUScale: true}
-			e.m.feat.encoders["h264_vaapi"] = true
+			e.m.editTestState(func(st *hardwareState) {
+				st.hw = core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi"}, Device: DefaultVAAPIDevice, NoGPUScale: true}
+				st.feat.encoders["h264_vaapi"] = true
+			})
 			ds := startDASH(t, e.m, core.HLSRequest{SessionID: "hw-recovery", InputURL: e.url("source.mkv"), Info: *info, Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", AudioCodec: "aac", AudioStream: 1, AudioCopy: true}})
 			for rep, want := range []string{"h264", "aac"} {
 				st, _ := e.probeDASH(t, "recovery.mp4", dashGet(t, ds, rep, InitSegment), dashGet(t, ds, rep, 0))

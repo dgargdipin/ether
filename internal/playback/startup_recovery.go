@@ -16,6 +16,7 @@ const (
 )
 
 var errStartupSourceUnavailable = errors.New("playback could not start: no playable source")
+var errChosenSourceTooSlow = errors.New("the source is too slow to play the version you chose")
 
 // checkStartupStarvation gives a blocked startup read a recovery window.
 // Once armed, the deadline belongs to the playback session: encoder retries,
@@ -61,7 +62,7 @@ func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.Recov
 		})
 		if err != nil && !errors.Is(err, errRequireRemux) {
 			if !m.startupHasOutput(s) {
-				m.failStarvedStartup(s, s.current())
+				m.failStarvedStartup(s, s.current(), errStartupSourceUnavailable)
 			}
 		}
 	}()
@@ -82,7 +83,7 @@ func (m *Manager) startupHasOutput(s *session) bool {
 	return ready
 }
 
-func (m *Manager) failStarvedStartup(s *session, observed *generation) {
+func (m *Manager) failStarvedStartup(s *session, observed *generation, err error) {
 	s.mu.Lock()
 	if s.closed || s.cur != observed || s.startupFailed {
 		s.mu.Unlock()
@@ -95,8 +96,8 @@ func (m *Manager) failStarvedStartup(s *session, observed *generation) {
 			sink.FailPlaybackStart()
 		}
 	}
-	m.NoteFailedStart(s.id, errStartupSourceUnavailable.Error())
-	m.emitEvent("error", s, errStartupSourceUnavailable)
+	m.NoteFailedStart(s.id, err.Error())
+	m.emitEvent("error", s, err)
 	m.Stop(s.id)
 }
 

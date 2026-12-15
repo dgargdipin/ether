@@ -2,6 +2,7 @@ package pluginitems
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"strings"
@@ -9,27 +10,41 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 const (
 	ExpansionStateRunning = "running"
 	ExpansionStateDone    = "done"
 	ExpansionStateError   = "error"
+	ExpansionStateCapped  = "capped"
 )
+
+func init() {
+	store.Register("pluginitems", 59, `
+ALTER TABLE plugin_facet_expansions ADD COLUMN attempt_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE plugin_facet_expansions ADD COLUMN kind_revision BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE plugin_facet_expansions ADD COLUMN resume TEXT NOT NULL DEFAULT '';
+ALTER TABLE plugin_facet_expansions ADD COLUMN declared_children BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE plugin_facet_expansions ADD COLUMN stored_children BIGINT NOT NULL DEFAULT 0;
+`)
+}
 
 // FacetExpansion is one durable row in plugin_facet_expansions recording the
 // latest on-demand expansion of a (plugin, kind, facet, value) slice.
 type FacetExpansion struct {
-	PluginID   string
-	KindKey    string
-	LibraryID  core.LibraryID
-	Facet      string
-	ValueKey   string
-	State      string
-	StartedAt  time.Time
-	FinishedAt time.Time
-	ItemsAdded int64
-	Error      string
+	PluginID         string
+	KindKey          string
+	LibraryID        core.LibraryID
+	Facet            string
+	ValueKey         string
+	State            string
+	StartedAt        time.Time
+	FinishedAt       time.Time
+	ItemsAdded       int64
+	Error            string
+	DeclaredChildren int
+	StoredChildren   int
 	// Outdated: the expansion ran under an earlier declaration of the kind
 	// (an older plugin), so it no longer counts as fresh.
 	Outdated bool
@@ -48,7 +63,7 @@ func (e FacetExpansion) IsFresh(now time.Time, ttl time.Duration) bool {
 // now, suppressing immediate re-launch and repeated first-open stalls for a
 // slice whose upstream expand route is failing.
 func (e FacetExpansion) IsInErrorCooldown(now time.Time, cooldown time.Duration) bool {
-	if e.State != ExpansionStateError || e.FinishedAt.IsZero() || cooldown <= 0 {
+	if e.State != ExpansionStateError || e.FinishedAt.IsZero() || cooldown <= 0 || e.Outdated {
 		return false
 	}
 	return now.Sub(e.FinishedAt) < cooldown
@@ -75,12 +90,12 @@ func (s *Service) GetFacetExpansion(ctx context.Context, pluginID, kindKey, face
 		current    int
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT e.plugin_id, e.kind_key, e.library_id, e.facet, e.value_key, e.state, e.started_at, e.finished_at, e.items_added, e.error,
-	CASE WHEN e.decl_hash = COALESCE((SELECT k.decl_hash FROM plugin_kinds k WHERE k.plugin_id = e.plugin_id AND k.kind_key = e.kind_key), '') THEN 1 ELSE 0 END
+SELECT e.plugin_id, e.kind_key, e.library_id, e.facet, e.value_key, e.state, e.started_at, e.finished_at, e.items_added, e.error, e.declared_children, e.stored_children,
+	CASE WHEN `+currentExpansionKind+` THEN 1 ELSE 0 END
 FROM plugin_facet_expansions e
 WHERE e.plugin_id = ? AND e.kind_key = ? AND e.facet = ? AND e.value_key = ?`,
 		pluginID, kindKey, facet, valueKey,
-	).Scan(&out.PluginID, &out.KindKey, &libID, &out.Facet, &out.ValueKey, &out.State, &startedAt, &finishedAt, &out.ItemsAdded, &out.Error, &current)
+	).Scan(&out.PluginID, &out.KindKey, &libID, &out.Facet, &out.ValueKey, &out.State, &startedAt, &finishedAt, &out.ItemsAdded, &out.Error, &out.DeclaredChildren, &out.StoredChildren, &current)
 	out.Outdated = current == 0
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -98,50 +113,80 @@ WHERE e.plugin_id = ? AND e.kind_key = ? AND e.facet = ? AND e.value_key = ?`,
 	return out, true, nil
 }
 
-// MarkFacetExpansionRunning upserts a running expansion record for
-// (pluginID, kindKey, facet, valueKey).
-func (s *Service) MarkFacetExpansionRunning(ctx context.Context, pluginID, kindKey string, libraryID core.LibraryID, facet, valueKey string) error {
-	if s == nil || s.db == nil {
-		return nil
-	}
-	nowUnix := s.Now().Unix()
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO plugin_facet_expansions(plugin_id, kind_key, library_id, facet, value_key, state, started_at, finished_at, items_added, error, decl_hash)
-VALUES(?, ?, ?, ?, ?, ?, ?, 0, 0, '', COALESCE((SELECT decl_hash FROM plugin_kinds WHERE plugin_id = ? AND kind_key = ?), ''))
-ON CONFLICT(plugin_id, kind_key, facet, value_key) DO UPDATE SET
-	library_id  = excluded.library_id,
-	state       = excluded.state,
-	started_at  = excluded.started_at,
-	finished_at = 0,
-	items_added = 0,
-	error       = '',
-	decl_hash   = excluded.decl_hash`,
-		pluginID, kindKey, int64(libraryID), facet, valueKey, ExpansionStateRunning, nowUnix, pluginID, kindKey,
-	)
-	return err
+const currentExpansionKind = `EXISTS (
+	SELECT 1 FROM plugin_kinds k WHERE k.plugin_id = e.plugin_id AND k.kind_key = e.kind_key
+	AND k.library_id = e.library_id AND k.decl_hash = e.decl_hash AND k.schema_version = e.kind_revision
+)`
+
+// ExpansionAttempt identifies one admitted run and carries forward a saved
+// position and item total when the previous run reached its work limit.
+type ExpansionAttempt struct {
+	id         string
+	kind       KindRecord
+	facet      string
+	valueKey   string
+	Resume     string
+	ItemsAdded int
 }
 
-// FinishFacetExpansion records completion or failure of a background facet
-// expansion in plugin_facet_expansions.
-func (s *Service) FinishFacetExpansion(ctx context.Context, pluginID, kindKey string, libraryID core.LibraryID, facet, valueKey, state string, itemsAdded int, errMsg string) error {
-	if s == nil || s.db == nil {
+// MarkFacetExpansionRunning begins an attempt only for the kind revision
+// captured by the scheduler. A missing or replaced kind cannot start a run.
+func (s *Service) MarkFacetExpansionRunning(ctx context.Context, kind KindRecord, facet, valueKey string) (ExpansionAttempt, error) {
+	attempt := ExpansionAttempt{id: rand.Text(), kind: kind, facet: facet, valueKey: valueKey}
+	mu := s.kindLock(kind.PluginID, kind.KindKey)
+	mu.Lock()
+	defer mu.Unlock()
+
+	err := s.db.QueryRowContext(ctx, `
+INSERT INTO plugin_facet_expansions AS e
+	(plugin_id, kind_key, library_id, facet, value_key, state, started_at, finished_at, items_added, error, decl_hash, kind_revision, attempt_id, resume)
+SELECT plugin_id, kind_key, library_id, ?, ?, ?, ?, 0, 0, '', decl_hash, schema_version, ?, ''
+FROM plugin_kinds WHERE plugin_id = ? AND kind_key = ? AND library_id = ? AND decl_hash = ? AND schema_version = ?
+ON CONFLICT(plugin_id, kind_key, facet, value_key) DO UPDATE SET
+	library_id = excluded.library_id,
+	state = excluded.state,
+	started_at = excluded.started_at,
+	finished_at = 0,
+	items_added = CASE WHEN e.resume <> '' AND `+currentExpansionKind+` THEN e.items_added ELSE 0 END,
+	error = '',
+	decl_hash = excluded.decl_hash,
+	kind_revision = excluded.kind_revision,
+	attempt_id = excluded.attempt_id,
+	resume = CASE WHEN `+currentExpansionKind+` THEN e.resume ELSE '' END
+RETURNING resume, items_added`,
+		facet, valueKey, ExpansionStateRunning, s.Now().Unix(), attempt.id,
+		kind.PluginID, kind.KindKey, int64(kind.LibraryID), kind.DeclHash, kind.SchemaVersion,
+	).Scan(&attempt.Resume, &attempt.ItemsAdded)
+	return attempt, err
+}
+
+// ExpansionChildCoverage describes what a terminal container expand covered.
+// Providers sometimes report total descendants rather than direct children.
+type ExpansionChildCoverage struct {
+	ParentRef        core.ItemRef
+	DeclaredChildren int
+}
+
+// FinishFacetExpansion records a result only for the still-current attempt.
+func (s *Service) FinishFacetExpansion(ctx context.Context, attempt ExpansionAttempt, state string, itemsAdded int, errMsg, resume string, children ExpansionChildCoverage) error {
+	if attempt.id == "" {
 		return nil
 	}
-	if len(errMsg) > 1024 {
-		errMsg = errMsg[:1024]
-	}
-	nowUnix := s.Now().Unix()
+	errMsg = textclip.Bytes(errMsg, 1024)
+	kind := attempt.kind
+	mu := s.kindLock(kind.PluginID, kind.KindKey)
+	mu.Lock()
+	defer mu.Unlock()
+
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO plugin_facet_expansions(plugin_id, kind_key, library_id, facet, value_key, state, started_at, finished_at, items_added, error, decl_hash)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT decl_hash FROM plugin_kinds WHERE plugin_id = ? AND kind_key = ?), ''))
-ON CONFLICT(plugin_id, kind_key, facet, value_key) DO UPDATE SET
-	library_id  = excluded.library_id,
-	state       = excluded.state,
-	finished_at = excluded.finished_at,
-	items_added = excluded.items_added,
-	error       = excluded.error`,
-		pluginID, kindKey, int64(libraryID), facet, valueKey, state, nowUnix, nowUnix, int64(itemsAdded), errMsg, pluginID, kindKey,
-	)
+UPDATE plugin_facet_expansions AS e
+SET state = ?, finished_at = ?, items_added = ?, error = ?, resume = ?, declared_children = ?,
+	stored_children = (SELECT COALESCE(SUM(t.child_count), 0) FROM plugin_item_parent_tally t
+		WHERE t.library_id = e.library_id AND t.parent_ref = ?)
+WHERE plugin_id = ? AND kind_key = ? AND facet = ? AND value_key = ?
+AND attempt_id = ? AND state = ? AND `+currentExpansionKind,
+		state, s.Now().Unix(), itemsAdded, errMsg, resume, children.DeclaredChildren, string(children.ParentRef),
+		kind.PluginID, kind.KindKey, attempt.facet, attempt.valueKey, attempt.id, ExpansionStateRunning)
 	return err
 }
 

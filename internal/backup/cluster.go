@@ -2,8 +2,6 @@ package backup
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,8 +18,10 @@ import (
 // Either way every bundle is recorded in backup_files with the node that
 // wrote it, so the listing on any node shows the whole cluster's backups
 // and where each one is. A node reconciles the records of the locations it
-// can see (its own directory, and the shared one) with the files there
-// whenever it creates or lists backups. Retention applies per location:
+// can see (its own directory, and the current shared one) with the files there
+// whenever it creates or lists backups. Backups in retired shared directories
+// stay available on nodes that can still reach the recorded files.
+// Retention applies per location:
 // each node keeps Retain bundles of its own, the shared directory keeps
 // Retain in total.
 
@@ -51,9 +51,9 @@ func (s *Service) record(ctx context.Context, node Node, dir string, shared bool
 	for _, sn := range snaps {
 		present[sn.Name] = sn
 	}
-	q, args := `SELECT node_id, name FROM backup_files WHERE node_id=? AND shared=0`, []any{node.ID}
+	q, args := `SELECT node_id, name, size FROM backup_files WHERE node_id=? AND shared=0`, []any{node.ID}
 	if shared {
-		q, args = `SELECT node_id, name FROM backup_files WHERE shared=1 AND dir=?`, []any{dir}
+		q, args = `SELECT node_id, name, size FROM backup_files WHERE shared=1 AND dir=?`, []any{dir}
 	}
 	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -61,15 +61,24 @@ func (s *Service) record(ctx context.Context, node Node, dir string, shared bool
 	}
 	type key struct{ node, name string }
 	var stale []key
+	type sizeUpdate struct {
+		key
+		size int64
+	}
+	var sizes []sizeUpdate
 	known := map[string]bool{}
 	for rows.Next() {
 		var k key
-		if err := rows.Scan(&k.node, &k.name); err != nil {
+		var size int64
+		if err := rows.Scan(&k.node, &k.name, &size); err != nil {
 			rows.Close()
 			return err
 		}
-		if _, ok := present[k.name]; ok {
+		if sn, ok := present[k.name]; ok {
 			known[k.name] = true
+			if size != sn.Size {
+				sizes = append(sizes, sizeUpdate{key: k, size: sn.Size})
+			}
 		} else {
 			stale = append(stale, k)
 		}
@@ -80,6 +89,11 @@ func (s *Service) record(ctx context.Context, node Node, dir string, shared bool
 	}
 	for _, k := range stale {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM backup_files WHERE node_id=? AND name=?`, k.node, k.name); err != nil {
+			return err
+		}
+	}
+	for _, update := range sizes {
+		if _, err := tx.ExecContext(ctx, `UPDATE backup_files SET size=? WHERE node_id=? AND name=?`, update.size, update.node, update.name); err != nil {
 			return err
 		}
 	}
@@ -138,13 +152,24 @@ func (s *Service) Snapshots(ctx context.Context) ([]Snapshot, error) {
 		sn.Created = time.UnixMilli(created).UTC()
 		sn.Shared = isShared != 0
 		if sn.Shared {
-			sn.Remote = dir != shared // not reachable from this node
+			sn.Remote = dir != shared && recordedSharedPath(dir, sn.Name) == ""
 		} else {
 			sn.Remote = sn.NodeID != node.ID
 		}
 		out = append(out, sn)
 	}
 	return out, rows.Err()
+}
+
+func recordedSharedPath(dir, name string) string {
+	if !filepath.IsAbs(dir) || filepath.Base(name) != name {
+		return ""
+	}
+	path := filepath.Join(dir, name)
+	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+		return path
+	}
+	return ""
 }
 
 // errElsewhere is returned by locate for a bundle held by another node.
@@ -154,8 +179,8 @@ func (e errElsewhere) Error() string {
 	return fmt.Sprintf("this backup is stored on node %q; download it from that node", e.node)
 }
 
-// locate finds a bundle by name in this node's directory or the shared
-// one; for a bundle another node holds it returns errElsewhere.
+// locate finds a bundle by name on this node or in a reachable shared
+// directory. For a bundle another node holds it returns errElsewhere.
 func (s *Service) locate(ctx context.Context, name string) (string, error) {
 	path := filepath.Join(s.dir, name)
 	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
@@ -170,12 +195,25 @@ func (s *Service) locate(ctx context.Context, name string) (string, error) {
 			return path, nil
 		}
 	}
-	var holder string
-	err := s.db.QueryRowContext(ctx, `SELECT node_name FROM backup_files WHERE name=? AND shared=0 ORDER BY created DESC`, name).Scan(&holder)
-	if err == nil {
-		return "", errElsewhere{node: holder}
+	rows, err := s.db.QueryContext(ctx, `SELECT node_name,dir,shared FROM backup_files WHERE name=? ORDER BY shared DESC, created DESC`, name)
+	if err != nil {
+		return "", err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	defer rows.Close()
+	for rows.Next() {
+		var holder, dir string
+		var shared int
+		if err := rows.Scan(&holder, &dir, &shared); err != nil {
+			return "", err
+		}
+		if shared == 0 {
+			return "", errElsewhere{node: holder}
+		}
+		if path := recordedSharedPath(dir, name); path != "" {
+			return path, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return "", err
 	}
 	return "", os.ErrNotExist

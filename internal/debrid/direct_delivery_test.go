@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -9,7 +10,7 @@ import (
 )
 
 // TestHTTPSourceDirectURL covers the source-layer half of direct delivery
-// (plex.delivery = "redirect"): which route a player may be sent to in
+// (server.mediaDelivery = "redirect"): which route a player may be sent to in
 // Ether's place, and what it is handed. A link Ether itself would refuse to
 // follow, or one the engine is about to regenerate, must not leave the
 // process — a player has no way to ask for a new one.
@@ -34,8 +35,9 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 		name string
 		pl   Payload
 		// closed is the file's released flag, read under f.mu like pl is.
-		closed bool
-		want   bool
+		closed  bool
+		expired bool
+		want    bool
 		// edge is the expected Edge host of an accepted link.
 		edge string
 	}{
@@ -67,6 +69,20 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 			pl:   Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: time.Now().Add(-time.Hour)},
 		},
 		{
+			name:    "host rejected the link before its signed expiry",
+			pl:      Payload{Kind: config.DebridTorBox, Provider: providerID, URL: signedURL, Expires: fresh},
+			expired: true,
+		},
+		{
+			name: "debridge link it marked redirectable",
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", URL: "https://cdn.example/Movie.mkv?sig=1", Expires: fresh, Redirectable: true},
+			want: true, edge: "cdn.example",
+		},
+		{
+			name: "debridge link it did not mark redirectable",
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", URL: "https://cdn.example/Movie.mkv?sig=1", Expires: fresh},
+		},
+		{
 			// Ether reads a replay edge with redirects refused; a player sent
 			// there reaches a host Ether itself would not follow.
 			name: "link stood on a replay edge",
@@ -81,6 +97,14 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 			// addon's own request headers.
 			name: "addon HTTP stream",
 			pl:   Payload{Kind: KindHTTP, Provider: providerID, URL: signedURL, Expires: fresh},
+		},
+		{
+			name: "plain addon stream with trailing empty fragment",
+			pl:   Payload{Kind: KindHTTP, PlainAddonStream: true, Link: "https://addon.example/play", URL: "https://cdn.example/movie.mkv#"},
+		},
+		{
+			name: "plain addon stream whose redirect chain crossed an unsafe hop",
+			pl:   Payload{Kind: KindHTTP, PlainAddonStream: true, Link: "https://addon.example/play", URL: "https://cdn.example/movie.mkv", DirectRedirectUnsafe: true},
 		},
 		{
 			name: "plugin provider",
@@ -124,7 +148,10 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &remoteFile{e: eng, pl: tc.pl, closed: tc.closed}
+			f := &remoteFile{e: eng, pl: tc.pl, closed: tc.closed, expiredGen: -1}
+			if tc.expired {
+				f.markLinkExpired(0)
+			}
 			got, ok := (&httpSource{f: f}).DirectURL()
 			if ok != tc.want {
 				t.Fatalf("DirectURL() ok = %v, want %v (link %+v)", ok, tc.want, got)
@@ -135,10 +162,78 @@ func TestHTTPSourceDirectURL(t *testing.T) {
 				}
 				return
 			}
-			want := core.DirectSourceLink{URL: tc.pl.URL, Provider: "TorBox", Edge: tc.edge, Expires: tc.pl.Expires}
+			provider := "TorBox"
+			if tc.pl.Kind == config.DebridDebridge {
+				provider = "Debridge"
+			}
+			want := core.DirectSourceLink{URL: tc.pl.URL, Provider: provider, Edge: tc.edge, Expires: tc.pl.Expires}
 			if got != want {
 				t.Errorf("DirectURL() = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+func TestDirectURLRefusesUnresolvedAddonAfterForcedRefresh(t *testing.T) {
+	h := newHarness(t, 1<<20, config.DebridTorBox)
+	eng := NewEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: 0, BlockSize: testBlock, Logger: h.svc.log})
+	t.Cleanup(func() { eng.Close() })
+
+	pl := Payload{
+		Kind:             KindHTTP,
+		PlainAddonStream: true,
+		Link:             "https://addon.example/resolve/item",
+		URL:              "https://cdn.example/movie.mkv",
+	}
+	f := &remoteFile{e: eng, pl: pl, expiredGen: -1}
+	if _, ok := (&httpSource{f: f}).DirectURL(); !ok {
+		t.Fatal("resolved plain addon stream should be eligible before refresh")
+	}
+
+	refreshed, err := h.svc.Refresh(context.Background(), pl, true)
+	if err != nil {
+		t.Fatalf("Refresh(force): %v", err)
+	}
+	if refreshed.URL != pl.Link {
+		t.Fatalf("refreshed.URL = %q, want %q", refreshed.URL, pl.Link)
+	}
+	f.mu.Lock()
+	f.pl = refreshed
+	f.gen++
+	f.mu.Unlock()
+	if link, ok := (&httpSource{f: f}).DirectURL(); ok {
+		t.Fatalf("DirectURL() returned unresolved redirector %+v after forced refresh", link)
+	}
+}
+
+func TestAdoptReplacesDebridgeRedirectableFlag(t *testing.T) {
+	h := newHarness(t, 1<<20, config.DebridTorBox)
+	eng := NewEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: 0, BlockSize: testBlock, Logger: h.svc.log})
+	t.Cleanup(func() { eng.Close() })
+
+	now := time.Now()
+	f := &remoteFile{
+		e:          eng,
+		expiredGen: -1,
+		pl: Payload{
+			Kind:         config.DebridDebridge,
+			Provider:     "debridge-0",
+			URL:          "https://cdn1.example/movie.mkv?sig=1",
+			Expires:      now.Add(time.Hour),
+			Redirectable: true,
+		},
+	}
+	if _, ok := (&httpSource{f: f}).DirectURL(); !ok {
+		t.Fatal("initial redirectable Debridge payload should be eligible")
+	}
+	f.adopt(Payload{
+		Kind:         config.DebridDebridge,
+		Provider:     "debridge-0",
+		URL:          "https://cdn2.example/movie.mkv?sig=2",
+		Expires:      now.Add(2 * time.Hour),
+		Redirectable: false,
+	})
+	if link, ok := (&httpSource{f: f}).DirectURL(); ok {
+		t.Fatalf("DirectURL() = %+v after adopting non-redirectable payload, want false", link)
 	}
 }

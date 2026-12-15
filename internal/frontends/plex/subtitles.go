@@ -18,6 +18,7 @@ import (
 	"crypto/rand"
 	"golang.org/x/text/language"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -86,17 +87,29 @@ func ensureSelectedSidecar(ps *frontend.PlaySession, want *frontend.StreamInfo) 
 
 // withCachedSidecars appends the viewer's cached sidecars that info does not
 // already list. It never touches the network.
-func (s *Server) withCachedSidecars(ctx context.Context, u *frontend.User, t *frontend.Title, info frontend.MediaInfo) frontend.MediaInfo {
+func (s *Server) withCachedSidecars(ctx context.Context, u *frontend.User, t *frontend.Title, info frontend.MediaInfo, release *frontend.Release) frontend.MediaInfo {
 	if s.svc().subtitles == nil || t == nil {
 		return info
 	}
-	extra := s.svc().subtitles.CachedSidecars(ctx, t, u, info.Streams)
+	var extra []frontend.StreamInfo
+	if bound, ok := s.svc().subtitles.(frontend.CachedReleaseSidecarCatalog); ok && release != nil && release.ID != "" && !frontend.IsAutoVersionSelector(release.ID) && !strings.HasPrefix(release.ID, frontend.VersionSelectorPrefix) {
+		extra = bound.CachedReleaseSidecars(ctx, t, u, info, *release)
+	} else {
+		extra = s.svc().subtitles.CachedSidecars(ctx, t, u, info.Streams)
+	}
 	if len(extra) == 0 {
 		return info
 	}
 	out := info
 	out.Streams = append(append(make([]frontend.StreamInfo, 0, len(info.Streams)+len(extra)), info.Streams...), extra...)
 	return out
+}
+
+func sidecarRelease(ps *frontend.PlaySession) *frontend.Release {
+	if ps == nil || ps.Resolution == nil {
+		return nil
+	}
+	return &ps.Resolution.Release
 }
 
 // subtitleInfoForPart publishes a manual download on the Part it was picked
@@ -198,6 +211,7 @@ func (s *Server) burnOnlyShownSubtitle(pr *Request, p *playRequest, info fronten
 		return
 	}
 	shown, _ := s.playIDs.shownSubtitles(ik, s.now())
+	effective := frontend.DescribeTrack(st)
 	for i := range shown {
 		want := shown[i]
 		if want.External == st.External && frontend.IsImageSubtitle(want.Codec) == frontend.IsImageSubtitle(st.Codec) {
@@ -214,14 +228,36 @@ func (s *Server) burnOnlyShownSubtitle(pr *Request, p *playRequest, info fronten
 		// the probe found the same language embedded (cached sidecars omit
 		// it then). Burning that track is what the client shows: English
 		// selected, not None.
-		if want.External && !slices.ContainsFunc(info.Streams, func(x frontend.StreamInfo) bool { return x.External && x.ExternalURL == want.ExternalURL }) &&
-			sameLanguage(want.Language, st.Language) && want.Forced == st.Forced {
-			return
+		if want.External && !slices.ContainsFunc(info.Streams, func(x frontend.StreamInfo) bool { return x.External && x.ExternalURL == want.ExternalURL }) {
+			shownTrack := frontend.DescribeTrack(want)
+			if effective.LanguageRank(shownTrack.Language()) > 0 && shownTrack.Partial == effective.Partial && shownTrack.SDH == effective.SDH {
+				return
+			}
 		}
 	}
-	s.log.Info("subtitle not burned: the client was not shown it selected", "key", p.key, "client", pr.ClientID, "codec", st.Codec, "language", st.Language)
+	s.log.Debug("subtitle not burned: the client was not shown it selected", "key", p.key, "client", pr.ClientID,
+		"session", p.sessionID, "streamIndex", st.Index, "codec", st.Codec, "language", st.Language, "title", st.Title, "forced", st.Forced)
 	p.subSel, p.subSet, p.subStream = -1, true, nil
 	p.opts.SubtitleStream = -1
+}
+
+func (s *Server) logSubtitlePlan(pr *Request, p *playRequest, ps *frontend.PlaySession, dec frontend.Decision, pos int, reason string) {
+	if !s.log.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	release := ""
+	if ps.Resolution != nil {
+		release = ps.Resolution.Release.ID
+	}
+	fields := []any{"key", p.key, "client", pr.ClientID, "session", p.sessionID, "playID", ps.ID, "release", release, "estimated", ps.Info.Estimated,
+		"reason", reason, "clientRequest", p.subtitles, "container", dec.Container, "protocol", p.protocol,
+		"decision", dec.Kind, "encoderStreamIndex", dec.SubtitleStream, "burn", dec.BurnSubtitles}
+	if pos >= 0 {
+		st := ps.Info.Streams[pos]
+		fields = append(fields, "streamIndex", st.Index, "codec", st.Codec, "language", st.Language, "title", st.Title,
+			"forced", st.Forced, "external", st.External)
+	}
+	s.log.Debug("Plex subtitle plan", fields...)
 }
 
 // resolvePlaySelection is resolveSelection for a play request.
@@ -275,7 +311,7 @@ func (s *Server) subtitleTitle(r *http.Request) (*frontend.Title, bool) {
 		return nil, false
 	}
 	t, err := s.catalog().Get(r.Context(), keys[0])
-	if err != nil || t == nil || !s.visibleTitle(r.Context(), FromContext(r.Context()).User, t) {
+	if err != nil || t == nil || !s.visibleOrWatchlistTitle(r.Context(), FromContext(r.Context()), t) {
 		return nil, false
 	}
 	return t, true
@@ -570,13 +606,27 @@ func (s *Server) handleSubtitlePick(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
-	if s.Closed() {
+	s.subtitleAdmissionMu.Lock()
+	if s.subtitleAdmissionClosed || s.Closed() {
+		s.subtitleAdmissionMu.Unlock()
 		writeHTTPError(w, http.StatusServiceUnavailable)
 		return
 	}
-	if err := s.recordManualSubtitle(r.Context(), pr.User.ID, t.Key, true); err != nil {
-		writeHTTPError(w, http.StatusServiceUnavailable)
-		return
+	s.wg.Add(1)
+	s.subtitleAdmissionMu.Unlock()
+	defer s.wg.Done()
+	var commit frontend.CommitSubtitleDownload
+	if rt := s.brokerRuntime(); rt != nil {
+		intent, ok := rt.(frontend.SubtitleDownloadIntent)
+		if !ok {
+			writeHTTPError(w, http.StatusServiceUnavailable)
+			return
+		}
+		commit, err = intent.BeginAuthorizedSubtitleDownload(ctx, pr.User.ID, t.Key)
+		if err != nil {
+			writeHTTPError(w, http.StatusServiceUnavailable)
+			return
+		}
 	}
 	// Capture the playing Part before the async work: a stop/restart while
 	// downloading must not attach the result to another version.
@@ -585,11 +635,16 @@ func (s *Server) handleSubtitlePick(w http.ResponseWriter, r *http.Request) {
 		partID = pin.selected
 	}
 	activity := rand.Text()
-	// Register the pick before answering, so a metadata re-read racing
-	// this response waits for the download instead of missing the track.
-	finishPick := sync.OnceFunc(s.subtitlePicks.begin(subtitlePickKey{
-		user: pr.User.ID, key: t.Key, client: pr.ClientID, session: pr.SessionID, part: partID,
-	}))
+	jobs, supportsBackgroundPick := searcher.(frontend.BackgroundSubtitlePick)
+	background := supportsBackgroundPick && jobs.BackgroundSubtitlePick(providerID)
+	finishPick := func() {}
+	if !background {
+		// Join regular downloads on a racing metadata read. Model-backed
+		// picks publish through the activity when their track is ready.
+		finishPick = sync.OnceFunc(s.subtitlePicks.begin(subtitlePickKey{
+			user: pr.User.ID, key: t.Key, client: pr.ClientID, session: pr.SessionID, part: partID,
+		}))
+	}
 	w.Header().Set("X-Plex-Activity", activity)
 	w.WriteHeader(http.StatusOK)
 	accountID := s.plexAccountIDFor(ctx, pr.User)
@@ -601,7 +656,7 @@ func (s *Server) handleSubtitlePick(w http.ResponseWriter, r *http.Request) {
 		// find this playback session, while surviving the PUT disconnect.
 		ctx := context.WithoutCancel(ctx)
 		var cancel context.CancelFunc
-		if jobs, ok := searcher.(frontend.BackgroundSubtitlePick); ok && jobs.BackgroundSubtitlePick(providerID) {
+		if background {
 			ctx, cancel = context.WithCancel(ctx)
 		} else {
 			ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
@@ -612,6 +667,9 @@ func (s *Server) handleSubtitlePick(w http.ResponseWriter, r *http.Request) {
 		s.publishNotification(model.NotificationContainer{Type: "activity", Size: 1, ActivityNotification: []model.ActivityNotification{{Event: "started", UUID: activity, Activity: &model.Activity{UUID: activity, Type: "subtitle.download", Title: "Downloading subtitles", UserID: accountID}}}}, pr.User.ID)
 		s.log.Info("subtitle pick downloading", "key", t.Key, "part", partID, "offer", providerID)
 		st, err := searcher.DownloadSubtitle(ctx, t, pr.User, providerID)
+		if err == nil && commit != nil {
+			err = commit(ctx)
+		}
 		if err != nil {
 			s.log.Warn("subtitle download failed", "key", t.Key, "offer", providerID, "err", err)
 			s.finishSubtitleActivity(activity, pr.User.ID, accountID)
@@ -848,7 +906,7 @@ func (s *Server) handleTranscodeSubtitles(w http.ResponseWriter, r *http.Request
 		return
 	}
 	title, err := s.catalog().Get(r.Context(), entry.key)
-	if err != nil || !s.visibleTitle(r.Context(), pr.User, title) {
+	if err != nil || !s.visibleOrWatchlistTitle(r.Context(), pr, title) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -1450,6 +1508,8 @@ func (s *Server) writeEmbeddedSubtitle(w http.ResponseWriter, r *http.Request, p
 		if ps, ok := s.playback().Session(playID); ok && ps != nil && ps.ViewOffset != nil {
 			from = time.Duration(*ps.ViewOffset) * time.Millisecond
 		}
+		s.log.Debug("Plex embedded subtitle served from playback cues", "playID", playID, "streamIndex", st.Index,
+			"codec", st.Codec, "format", format, "offset", from)
 		s.serveCueSubtitle(w, r, source, st.Index, playID, from, format, matroska)
 		return true
 	}
@@ -1461,6 +1521,8 @@ func (s *Server) writeEmbeddedSubtitle(w http.ResponseWriter, r *http.Request, p
 	done := make(chan extracted, 1)
 	go func() {
 		body, actual, ok := s.extractEmbeddedSubtitle(r.Context(), playID, st, format)
+		s.log.Debug("Plex embedded subtitle extraction finished", "playID", playID, "streamIndex", st.Index,
+			"codec", st.Codec, "format", format, "bytes", len(body), "success", ok, "cancelled", r.Context().Err() != nil)
 		done <- extracted{body, actual, ok}
 	}()
 	finish := func(got extracted) []byte {

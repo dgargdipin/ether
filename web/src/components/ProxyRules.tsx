@@ -52,12 +52,14 @@ function ProxyRuleForm({
   rule,
   fixedHost,
   startWithProxy,
+  className = "px-3 py-3",
   onSave,
   onCancel,
 }: {
   rule: ProxyRule;
   fixedHost?: boolean;
   startWithProxy?: boolean;
+  className?: string;
   onSave: (edit: ProxyRuleEdit) => Promise<void>;
   onCancel: () => void;
 }) {
@@ -74,7 +76,7 @@ function ProxyRuleForm({
 
   return (
     <form
-      className="space-y-3 px-3 py-3"
+      className={`space-y-3 ${className}`}
       onSubmit={async (event) => {
         event.preventDefault();
         if (saving) return;
@@ -311,7 +313,10 @@ function sourceTarget(address?: string) {
   let target: URL;
   try {
     if (!address) return null;
-    const raw = address.replace(/^stremio:\/\//i, "https://");
+    const raw = address
+      .trim()
+      .replace(/ \(saved\)$/, "")
+      .replace(/^stremio:\/\//i, "https://");
     target = new URL(raw.includes("://") ? raw : `https://${raw}`);
   } catch {
     return null;
@@ -329,10 +334,12 @@ export function SourceConnection({
   address,
   route,
   showHost,
+  flat,
 }: {
   address?: string;
   route: string;
   showHost?: boolean;
+  flat?: boolean;
 }) {
   const target = sourceTarget(address);
   return (
@@ -342,6 +349,7 @@ export function SourceConnection({
         {...target}
         route={route}
         showHost={showHost}
+        flat={flat}
       />
     )
   );
@@ -350,9 +358,11 @@ export function SourceConnection({
 export function PluginConnections({
   pluginId,
   detail,
+  flat,
 }: {
   pluginId: string;
   detail?: PluginDetail;
+  flat?: boolean;
 }) {
   const info = useAsync(
     (signal) =>
@@ -379,10 +389,17 @@ export function PluginConnections({
           address={endpoint}
           route={plugin.stremioOnly ? "remoteStremio" : "remotePlugin"}
           showHost={showHost}
+          flat={flat}
         />
       )}
       {otherHosts.map((host) => (
-        <SourceConnection key={host} address={host} route="plugins" showHost={showHost} />
+        <SourceConnection
+          key={host}
+          address={host}
+          route="plugins"
+          showHost={showHost}
+          flat={flat}
+        />
       ))}
     </>
   );
@@ -390,6 +407,7 @@ export function PluginConnections({
 
 function Connection({
   showHost,
+  flat,
   ...target
 }: {
   host: string;
@@ -397,6 +415,7 @@ function Connection({
   scheme: string;
   port: string;
   showHost?: boolean;
+  flat?: boolean;
 }) {
   const info = useAsync(async (signal) => {
     const [connection, config] = await Promise.all([
@@ -426,16 +445,16 @@ function Connection({
     }
   };
 
-  if (info.error)
+  const sectionClass = flat ? "overflow-visible rounded-none border-0 bg-transparent" : undefined;
+  const rowClass = flat ? "px-0 py-2" : undefined;
+  if (info.error || !info.data)
     return (
-      <SettingsSection>
-        <SettingsRow title={t("Connection")} description={t("Could not load the connection.")} />
-      </SettingsSection>
-    );
-  if (!info.data)
-    return (
-      <SettingsSection>
-        <SettingsRow title={t("Connection")} description={t("Loading…")} />
+      <SettingsSection className={sectionClass}>
+        <SettingsRow
+          className={rowClass}
+          title={t("Connection")}
+          description={info.error ? t("Could not load the connection.") : t("Loading…")}
+        />
       </SettingsSection>
     );
   const { connection, outbound } = info.data;
@@ -467,8 +486,9 @@ function Connection({
     { value: "new", label: t("New proxy URL…") },
   ];
   return (
-    <SettingsSection>
+    <SettingsSection className={sectionClass}>
       <SettingsRow
+        className={rowClass}
         title={title}
         description={
           <span className="block break-words max-sm:text-xs">
@@ -518,12 +538,13 @@ function Connection({
           rule={{ host: target.host, proxy: "" }}
           fixedHost
           startWithProxy
+          className={flat ? "py-3" : undefined}
           onSave={save}
           onCancel={() => setCustom(false)}
         />
       )}
       {error && (
-        <p role="alert" className="px-5 py-2 text-xs text-danger">
+        <p role="alert" className={`py-2 text-xs text-danger ${flat ? "" : "px-5"}`}>
           {error}
         </p>
       )}

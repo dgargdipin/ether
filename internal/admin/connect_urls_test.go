@@ -142,9 +142,15 @@ func TestConsoleConnectURLsPreferLANOverLoopback(t *testing.T) {
 	}
 }
 
-func TestValidateCustomURLsRejectsJunkAndKeepsCGNAT(t *testing.T) {
+func TestValidateCustomURLsRejectsJunkAndAcceptsPrivateAddresses(t *testing.T) {
 	base := config.Defaults(os.TempDir())
 	base.Plex.CustomURLs = []string{
+		"http://192.168.7.129:3400/",
+		"http://192.168.7.129:3400",
+		"http://192.168.7.129/",
+		"https://192.168.7.129:3400/",
+		"http://example.com:3400/",
+		"http://plex.example.com:32400/web",
 		"http://100.100.1.2:32400",
 		"https://plex.example.com:8443",
 	}
@@ -155,7 +161,6 @@ func TestValidateCustomURLsRejectsJunkAndKeepsCGNAT(t *testing.T) {
 	for _, junk := range []string{
 		"[http://192.168.1.50:32450](http://192.168.1.50:32450/)",
 		"plex.example.com:32400",
-		"http://plex.example.com:32400/web",
 	} {
 		cfg := base
 		cfg.Plex.CustomURLs = []string{junk}

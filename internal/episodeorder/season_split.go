@@ -44,11 +44,11 @@ func (s *Service) SeasonSplits(ctx context.Context, show core.RatingKey, layout 
 			return nil, nil
 		}
 		read[summary.ID] = true
-		g, err := s.group(ctx, summary.ID)
+		g, err := s.group(ctx, summary.ID, false)
 		if err != nil {
 			return nil, err
 		}
-		parts := splitParts(g, count)
+		parts := splitParts(g.mapping, count)
 		if len(parts) == 0 {
 			continue
 		}
@@ -85,51 +85,39 @@ func soleSeasonEpisodes(layout core.EpisodeLayout) int {
 // splitParts reads a group as a division of season 1 (episodes 1..count) into
 // seasons 1..n, each named for its number and aired after a break, and returns
 // the later parts. Specials subgroups are ignored.
-func splitParts(g *tmdb.EpisodeGroup, count int) []core.SeasonSplit {
+func splitParts(g *tmdb.GroupMapping, count int) []core.SeasonSplit {
 	var parts []core.SeasonSplit
-	if g == nil || len(g.Groups) > maxSplitSeasons {
-		return nil
-	}
-	offset := tmdb.GroupSeasonOffset(g)
-	seasons := map[int][]tmdb.OrderedEpisode{}
-	for _, sub := range g.Groups {
-		if !slices.ContainsFunc(sub.Episodes, func(e tmdb.OrderedEpisode) bool { return e.SeasonNumber != 0 }) {
-			continue
-		}
-		number := sub.Order + offset
-		named := reSplitSeasonName.FindStringSubmatch(sub.Name)
-		if named == nil || named[1] != strconv.Itoa(number) || seasons[number] != nil {
-			return nil
-		}
-		seasons[number] = sub.Episodes
-	}
-	if len(seasons) < 2 {
-		return nil
-	}
-	next := 1
+	next, number, total := 1, 0, 0
 	var aired time.Time
 	titles := map[int]string{}
-	for number := 1; number <= len(seasons); number++ {
-		episodes := slices.Clone(seasons[number])
-		if len(episodes) == 0 {
+	for season := range g.Seasons() {
+		total++
+		if total > maxSplitSeasons {
 			return nil
 		}
-		slices.SortStableFunc(episodes, func(a, b tmdb.OrderedEpisode) int { return a.Order - b.Order })
-		first := next
-		if number > 1 {
-			resumed, err := time.Parse(time.DateOnly, episodes[0].AirDate)
-			if err != nil || aired.IsZero() || resumed.Sub(aired) < minSplitBreak {
-				return nil
-			}
+		if season.Specials || season.EpisodeCount() == 0 {
+			continue
 		}
-		for _, e := range episodes {
-			if e.SeasonNumber != 1 || e.EpisodeNumber != next {
+		number++
+		named := reSplitSeasonName.FindStringSubmatch(season.Name)
+		if season.Number != number || named == nil || named[1] != strconv.Itoa(number) {
+			return nil
+		}
+		first := next
+		for e := range season.Episodes() {
+			if next == first && number > 1 {
+				resumed, err := time.Parse(time.DateOnly, e.AirDate)
+				if err != nil || aired.IsZero() || resumed.Sub(aired) < minSplitBreak {
+					return nil
+				}
+			}
+			if e.Aired.Season != 1 || e.Aired.Episode != next {
 				return nil
 			}
 			titles[next] = e.Name
 			next++
+			aired, _ = time.Parse(time.DateOnly, e.AirDate)
 		}
-		aired, _ = time.Parse(time.DateOnly, episodes[len(episodes)-1].AirDate)
 		if number > 1 {
 			parts = append(parts, core.SeasonSplit{Season: number, Offset: first - 1, Length: next - first, Titles: titles})
 		}

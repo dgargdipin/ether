@@ -213,3 +213,16 @@ func Query(values url.Values, name string) []string {
 	}
 	return result
 }
+
+// SingleQuery returns the only value for name, or a valid empty result when it
+// is absent. A present empty value is left for the caller to validate.
+func SingleQuery(values url.Values, name string) (value string, present, valid bool) {
+	switch matches := Query(values, name); len(matches) {
+	case 0:
+		return "", false, true
+	case 1:
+		return matches[0], true, true
+	default:
+		return "", true, false
+	}
+}

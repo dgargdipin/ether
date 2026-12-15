@@ -57,6 +57,13 @@ var publicRoutesAllowlist = map[route.Route]bool{
 	{Method: "HEAD", Pattern: "/sessions/lazy/{path...}"}:                   true,
 	{Method: "GET", Pattern: "/sessions/media/{path...}"}:                   true,
 	{Method: "HEAD", Pattern: "/sessions/media/{path...}"}:                  true,
+	// These media routes redeem a broker grant rather than an account token.
+	{Method: "GET", Pattern: videoHLSSegments}:  true,
+	{Method: "HEAD", Pattern: videoHLSSegments}: true,
+	{Method: "GET", Pattern: videoHLSLegacy}:    true,
+	{Method: "HEAD", Pattern: videoHLSLegacy}:   true,
+	{Method: "GET", Pattern: videoHLSJoined}:    true,
+	{Method: "HEAD", Pattern: videoHLSJoined}:   true,
 }
 
 // anonymousStreamRoutes are the media stream aliases a client may request
@@ -70,6 +77,8 @@ var publicRoutesAllowlist = map[route.Route]bool{
 var anonymousStreamRoutes = map[route.Route]bool{
 	{Method: "GET", Pattern: "/Videos/{id}/{name}"}:  true,
 	{Method: "HEAD", Pattern: "/Videos/{id}/{name}"}: true,
+	{Method: "GET", Pattern: hlsRenditionAlias}:      true,
+	{Method: "HEAD", Pattern: hlsRenditionAlias}:     true,
 	{Method: "GET", Pattern: "/Audio/{id}/{name}"}:   true,
 	{Method: "HEAD", Pattern: "/Audio/{id}/{name}"}:  true,
 }
@@ -77,7 +86,7 @@ var anonymousStreamRoutes = map[route.Route]bool{
 func validStreamAlias(id, name string) bool {
 	name = strings.ToLower(name)
 	if themeParentID(id) != "" {
-		return name == "stream" || name == "stream.m4a" || name == "stream.mp3"
+		return name == "stream" || name == "stream.m4a" || name == "stream.mp3" || name == "universal"
 	}
 	switch {
 	case name == "stream", strings.HasPrefix(name, "stream."), name == "universal", name == "master.m3u8", name == "main.m3u8":
@@ -87,7 +96,7 @@ func validStreamAlias(id, name string) bool {
 	}
 }
 
-// requestLog records only registered templates: concrete paths can contain
+// requestLog records registered templates and parsed sheet numbers. Concrete paths can contain
 // scoped media grants, and query strings and headers can contain account tokens.
 func (i *instance) requestLog(rt route.Route, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -102,9 +111,16 @@ func (i *instance) requestLog(rt route.Route, next http.Handler) http.Handler {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			i.host.Log.DebugContext(r.Context(), "request", "frontend", i.protocol,
-				"method", safeHTTPMethod(r.Method), "route", rt.Pattern,
-				"status", status, "duration", time.Since(start))
+			attrs := []slog.Attr{
+				slog.String("frontend", string(i.protocol)), slog.String("method", safeHTTPMethod(r.Method)),
+				slog.String("route", rt.Pattern), slog.Int("status", status), slog.Duration("duration", time.Since(start)),
+			}
+			if rt.Pattern == trickplaySheetRoute {
+				if index, ok := trickplaySheetIndex(r.PathValue("name")); ok {
+					attrs = append(attrs, slog.Int("sheet_index", index))
+				}
+			}
+			i.host.Log.LogAttrs(r.Context(), slog.LevelDebug, "request", attrs...)
 		}()
 		next.ServeHTTP(recorder, r)
 	})
@@ -123,13 +139,21 @@ func (i *instance) routeMiddleware(rt route.Route, next http.Handler) http.Handl
 			if !anonymousStreamRoutes[rt] && !strings.HasPrefix(rt.Pattern, "/sessions/") {
 				ctx = frontend.WithQuietIdentity(ctx)
 			}
-			if !reqmemo.Active(ctx) {
-				ctx = reqmemo.With(ctx)
-			}
 			if frontend.RequestMemoFrom(ctx) == nil {
 				ctx = frontend.WithRequestMemo(ctx)
 			}
 			r = r.WithContext(ctx)
+		} else if rt.Pattern == "/Items/{id}/PlaybackInfo" && frontend.RequestMemoFrom(r.Context()) == nil {
+			// PlaybackInfo reads the same viewer and item visibility from
+			// authorization, the plan and the version list: read them once.
+			// The viewer's policy is then fixed for this one request.
+			r = r.WithContext(frontend.WithRequestMemo(r.Context()))
+		}
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead || rt.Pattern == "/Items/{id}/PlaybackInfo") && !reqmemo.Active(r.Context()) {
+			r = r.WithContext(reqmemo.With(r.Context()))
+		}
+		if trace := playbackRequestTrace(rt, r); trace != "" {
+			r = r.WithContext(frontend.WithPlaybackRequestTrace(r.Context(), trace))
 		}
 		inner.ServeHTTP(w, r)
 	}))
@@ -137,7 +161,7 @@ func (i *instance) routeMiddleware(rt route.Route, next http.Handler) http.Handl
 
 func isSensitiveAuthRoute(pattern string) bool {
 	switch pattern {
-	case "/Auth/Keys", "/Auth/Keys/{key}", "/Auth/Keys/{key}/Delete",
+	case "/Ether/WebExtras", "/Auth/Keys", "/Auth/Keys/{key}", "/Auth/Keys/{key}/Delete",
 		"/Users/New", "/Users/{userId}/Password", "/Users/Password":
 		return true
 	}
@@ -152,8 +176,19 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 	sensitive := isSensitiveAuthRoute(rt.Pattern)
 	if !sensitive && i.pages != nil && i.host.PageFreshness != nil {
 		original := next
-		cached := i.pages.wrap(next, i.host.PageFreshness)
+		cached := i.pages.wrap(next, i.host.PageFreshness, i.warmCachedDetail)
 		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if i.protocol == "jellyfin" {
+				if _, ok := i.host.SkipMarkers.(frontend.RemoteMarkerWarmer); ok {
+					detail := rt.Pattern == "/Items/{id}" || rt.Pattern == "/Users/{userId}/Items/{id}"
+					preroll := rt.Pattern == "/Items/{id}/Intros" || rt.Pattern == "/Users/{userId}/Items/{id}/Intros"
+					if (detail && rokuSegmentDetail(r)) || (preroll && isJellyfinRoku(device(r))) {
+						// These requests must stage the current source or mark a fresh play.
+						original.ServeHTTP(w, r)
+						return
+					}
+				}
+			}
 			if !publicRoutesAllowlist[rt] {
 				if _, _, err := i.viewer(r); err != nil {
 					original.ServeHTTP(w, r)
@@ -163,23 +198,38 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 			cached.ServeHTTP(w, r)
 		})
 	}
+	var grantHLS http.Handler
 	if !sensitive {
-		next = support.Wrap(i.host.Support, string(i.protocol), func(r *http.Request) (*frontend.Viewer, frontend.Device) {
-			if _, ok := i.host.Identity.(frontend.GrantDeviceIdentity); !ok {
-				return nil, frontend.Device{}
-			}
-			v, _, err := i.viewer(r)
-			if err != nil {
-				return nil, frontend.Device{}
-			}
-			return v, device(r)
-		}, func(path string) string { return path }, next)
+		wrapSupport := func(h http.Handler) http.Handler {
+			return support.Wrap(i.host.Support, string(i.protocol), func(r *http.Request) (*frontend.Viewer, frontend.Device) {
+				if _, ok := i.host.Identity.(frontend.GrantDeviceIdentity); !ok {
+					return nil, frontend.Device{}
+				}
+				v, _, err := i.viewer(r)
+				if err != nil {
+					return nil, frontend.Device{}
+				}
+				return v, device(r)
+			}, func(path string) string { return path }, h)
+		}
+		next = wrapSupport(next)
+		if rt.Pattern == "/Videos/{id}/{name}" {
+			grantHLS = wrapSupport(http.HandlerFunc(i.serveVideoHLS))
+		}
 	}
 	if publicRoutesAllowlist[rt] {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if anonymousStreamRoutes[rt] && !validStreamAlias(r.PathValue("id"), r.PathValue("name")) {
+		if grantHLS != nil && len(route.Query(r.URL.Query(), videoHLSGrant)) != 0 {
+			switch strings.ToLower(r.PathValue("name")) {
+			case "master.m3u8", "main.m3u8":
+				grantHLS.ServeHTTP(w, r)
+				return
+			}
+		}
+		if rt.Pattern == hlsRenditionAlias && hlsRenditionResource(r) == "" ||
+			anonymousStreamRoutes[rt] && rt.Pattern != hlsRenditionAlias && !validStreamAlias(r.PathValue("id"), r.PathValue("name")) {
 			mediaBrowserError(w, r, http.StatusNotFound)
 			return
 		}
@@ -188,6 +238,11 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 			return
 		}
 		v, token, err := i.authenticate(r)
+		if temporaryIdentityFailure(err) {
+			w.Header().Set("Retry-After", "2")
+			identityError(w, frontend.ErrIdentityUnavailable)
+			return
+		}
 		if err != nil || v == nil {
 			// A stream alias with no credential at all is answered by the
 			// handler against a just-opened session; anything carrying a bad

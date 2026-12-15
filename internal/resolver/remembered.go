@@ -30,10 +30,26 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 	if rel.Info.Title == "" {
 		rel.Info = releaseparse.Parse(rel.Name)
 	}
+	var anime *animeReleaseIdentity
+	if req.AnimeNames() != nil {
+		identified := identifyAnimeRelease(ctx, rel, req)
+		anime = &identified
+		rel.Info = anime.info
+	}
 	if req.Type == core.TypeEpisode {
 		season, episode := releaseNumbers(rel.Info, req)
-		if rel.Target != nil && !seasonSplitTarget(rel, req) && (rel.Target.Season != season || rel.Target.Episode != episode) {
-			return false
+		if anime != nil && anime.fileEpisode > 0 {
+			season, episode = req.Season, anime.fileEpisode
+		}
+		if rel.Target != nil {
+			if rel.Target.SeasonSplit {
+				if !seasonSplitTarget(rel, req) {
+					return false
+				}
+			} else if rel.Target.Season != season || rel.Target.Episode != episode ||
+				(rel.Target.CanonicalEpisode > 0 && (rel.Target.CanonicalSeason != req.Season || rel.Target.CanonicalEpisode != req.Episode)) {
+				return false
+			}
 		}
 		// Cached torrent descriptors must carry today's file-selection target.
 		if rel.Protocol == core.ProtocolTorrent && t.ShowYear > 0 && (rel.Target == nil || rel.Target.ShowYear != t.ShowYear || rel.Target.EpisodeTitle != t.Title) {
@@ -41,20 +57,27 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 		}
 	}
 	identity := s.localEpisodeIdentity(ctx, t, req, []core.Release{rel})
-	if identity.reject(rel, t, req) != "" {
+	candidateReq, _, _ := identity.seasonRequest(rel, t, req)
+	if identity.reject(rel, t, candidateReq) != "" {
 		return false
 	}
-	s.prepareSeriesYears(ctx, t, req, []core.Release{rel})
-	s.prepareTitleIDVerifications(ctx, t, req, s.catalogLanguage(), []core.Release{rel})
+	if !core.LocalResponse(ctx) {
+		s.prepareSeriesYears(ctx, t, req, []core.Release{rel})
+		s.prepareTitleIDVerifications(ctx, t, req, s.catalogLanguage(), []core.Release{rel})
+	}
 	rel = s.applyVerifiedTitleIDs(rel, t, req)
-	if rejectIdentityMetadata(rel, t, req, s.catalogLanguage(), func(y int) bool { return s.seriesYearAccepted(t.ShowKey, y) }, s.metadataTitleMatches(rel, req)) != "" {
+	// An ID-only copy must compete with the current pool before it can play.
+	if checkIdentityMetadata(rel, t, candidateReq, s.catalogLanguage(), func(y int) bool { return s.seriesYearAccepted(t.ShowKey, y) }, s.metadataTitleMatches(rel, req), nil, anime) != "" {
+		return false
+	}
+	if check := s.movieTitleCheck(ctx, t, candidateReq); check != nil && check(rel) {
 		return false
 	}
 	if req.Type == core.TypeEpisode && (identity.shared(req) || s.hasSeriesNamesake(ctx, t, req)) {
-		evidence := identity.evidence(rel, t, req)
+		evidence := identity.evidence(rel, t, candidateReq)
 		// Old indexer IDs may have been copied from the query. Contradictory
 		// regional evidence needs positive identity evidence before reuse.
-		if evidence == "" && episodeNamesakeConflict(rel, t, req) {
+		if evidence == "" && episodeNamesakeConflict(rel, t, candidateReq) {
 			return false
 		}
 		return evidence != ""

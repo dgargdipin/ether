@@ -98,9 +98,10 @@ describe("New release modes", () => {
 
   it("lives on the TMDB integration with separate movie and TV controls", async () => {
     renderApp("/services/tmdb");
-    await settleUi(() => {
-      expect(screen.getAllByRole("radio", { name: /When they can play/ })[0]!).toBeVisible();
-    });
+    const modes = await screen.findAllByRole("radio", { name: /When they can play/ });
+    expect(modes).toHaveLength(2);
+    expect(screen.queryByText(/^Follows Radarr:/)).toBeNull();
+    expect(screen.queryByText(/^Follows Sonarr:/)).toBeNull();
     expect(screen.getAllByText("Recommended")[0]).toBeVisible();
     expect(screen.getAllByRole("radio", { name: /When they can play/ })[0]).toHaveTextContent(
       "Ether watches for new releases that match your settings.",
@@ -191,8 +192,8 @@ describe("New release modes", () => {
     });
   });
 
-  it("turns on the preferred-pin upkeep check beside the daily budgets", async () => {
-    const { fake } = renderApp("/sources/indexers");
+  it("turns on the preferred-pin upkeep check on Pinned", async () => {
+    const { fake } = renderApp("/releases/pinned?section=settings");
     const toggle = await screen.findByRole("switch", { name: "Check preferred pins" });
     expect(toggle).not.toBeChecked();
     fireEvent.click(toggle);

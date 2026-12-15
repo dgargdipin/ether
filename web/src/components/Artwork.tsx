@@ -1,14 +1,14 @@
 import { cn } from "@braedonsaunders/appkit-ui";
-import { Film } from "lucide-react";
+import { BookOpen, Film, Headphones, Music, Podcast } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiImage, imageNeedsFetch } from "../lib/api";
+import { consoleImage, consoleImageNeedsFetch } from "../lib/api";
 import { initials } from "../lib/format";
 
 /**
  * Artwork that loads lazily and works for remote owners too: images under
  * /ether/api need the owner token, which an <img> can't send, so when a
  * token is in use those are fetched with the header and shown from a blob.
- * Everything else (TMDB CDN, plex.tv avatars) is a plain lazy <img>.
+ * Other providers go through the guarded Ether image cache.
  */
 export function Artwork({
   src: preferredSrc,
@@ -19,6 +19,7 @@ export function Artwork({
   imgClassName,
   eager,
   icon,
+  mediaClass,
   onImageResponse,
 }: {
   src?: string | null;
@@ -30,6 +31,7 @@ export function Artwork({
   imgClassName?: string;
   eager?: boolean;
   icon?: React.ReactNode;
+  mediaClass?: string;
   /**
    * Runs once when an authenticated image is fetched, before its blob is
    * shown. Only images that go through fetch() carry response headers; a plain
@@ -37,11 +39,21 @@ export function Artwork({
    */
   onImageResponse?: (response: Response) => void;
 }) {
+  const PlaceholderIcon =
+    mediaClass === "book"
+      ? BookOpen
+      : mediaClass === "audiobook"
+        ? Headphones
+        : mediaClass === "music"
+          ? Music
+          : mediaClass === "podcast"
+            ? Podcast
+            : Film;
   const [failedPreferred, setFailedPreferred] = useState<string | null>(null);
   const src =
     !preferredSrc || (failedPreferred === preferredSrc && fallbackSrc) ? fallbackSrc : preferredSrc;
   const needsFetch =
-    imageNeedsFetch(src) || Boolean(src?.startsWith("/ether/api/") && onImageResponse);
+    consoleImageNeedsFetch(src) || Boolean(src?.startsWith("/ether/api/") && onImageResponse);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   // Load/fail state is keyed by URL so a new src never inherits the old state,
   // and an image that finished loading before React attached its handler
@@ -59,10 +71,12 @@ export function Artwork({
     let url: string | null = null;
     const ctl = new AbortController();
     const load = () => {
-      apiImage(src, ctl.signal)
+      consoleImage(src, ctl.signal)
         .then(async (response) => {
           onImageResponse?.(response);
-          url = URL.createObjectURL(await response.blob());
+          const blob = await response.blob();
+          if (ctl.signal.aborted) return;
+          url = URL.createObjectURL(blob);
           setBlobUrl(url);
         })
         .catch(() => {
@@ -125,7 +139,7 @@ export function Artwork({
           aria-hidden={Boolean(alt) || undefined}
         >
           <div className="flex flex-col items-center gap-1.5 text-fg-subtle">
-            {icon ?? <Film size={18} />}
+            {icon ?? <PlaceholderIcon size={18} />}
             {label ? (
               <span className="line-clamp-3 text-xs font-medium text-fg-muted">{label}</span>
             ) : null}

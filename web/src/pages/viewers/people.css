@@ -1,0 +1,62 @@
+.people-table {
+  container-type: inline-size;
+}
+
+.people-actions {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+@container (width < 58rem) {
+  .people-actions {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .paged-table-results > div > input[type="search"] {
+    grid-column: 1 / -1;
+  }
+}
+
+.provider-access {
+  border: 0;
+  padding: 1.25rem;
+  margin: 0;
+  min-width: 0;
+  font-size: 0.875rem;
+  display: grid;
+  gap: 0.85rem;
+  justify-items: start;
+}
+
+.provider-access label {
+  display: grid;
+  gap: 0.375rem;
+  min-width: 0;
+}
+
+.provider-access label.provider-access-check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.provider-access-list {
+  width: 100%;
+  padding: 0;
+  list-style: none;
+  margin: 0;
+}
+
+.provider-access-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+  padding: 0.75rem 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.provider-access-list li > label {
+  width: min(100%, 13rem);
+}

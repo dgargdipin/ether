@@ -1,6 +1,7 @@
 package newznab
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -29,7 +30,7 @@ func samplePrivateTorrent(priv int) ([]byte, string) {
 	return []byte(doc), hex.EncodeToString(sum[:])
 }
 
-func TestParsePrivateTorrentAndResolveWithoutTrackers(t *testing.T) {
+func TestPrivateTorrentDescriptorPreservesTrackersInternally(t *testing.T) {
 	docPriv, wantHash := samplePrivateTorrent(1)
 	meta, err := ParseTorrent(docPriv)
 	if err != nil {
@@ -82,7 +83,7 @@ func TestParsePrivateTorrentAndResolveWithoutTrackers(t *testing.T) {
 		t.Fatalf("passkey leaked in magnet: %q", got.MagnetURL)
 	}
 
-	// Descriptor cache preserves Private=true and bare magnet without re-downloading.
+	// The descriptor cache preserves the provider input without another grab.
 	cached, err := m.ResolveTorrent(ctx, core.Release{
 		ID:       "r1",
 		GUID:     "g1",
@@ -93,5 +94,8 @@ func TestParsePrivateTorrentAndResolveWithoutTrackers(t *testing.T) {
 	})
 	if err != nil || hits != 1 || !cached.Private || cached.MagnetURL != "magnet:?xt=urn:btih:"+wantHash {
 		t.Fatalf("cached resolve hits=%d cached=%+v err=%v", hits, cached, err)
+	}
+	if MagnetValues(cached.TorrentMagnet()).Get("tr") != meta.Trackers[0] || !bytes.Equal(cached.TorrentData(), docPriv) {
+		t.Fatal("cached descriptor lost the original torrent or its tracker")
 	}
 }

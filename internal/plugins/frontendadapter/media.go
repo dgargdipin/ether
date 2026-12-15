@@ -21,9 +21,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
-// KindMediaPath is the Ether-owned endpoint a plugin embeds in an adapter
-// response (spec §6.5). The path segment after it is the opaque ticket.
+// KindMediaPath is the server-wide media ticket endpoint.
 const KindMediaPath = "/ether/v1/kind-media/"
+
+// AdapterMediaPath is the reserved ticket path relative to an adapter mount.
+const AdapterMediaPath = "/.ether-media/"
 
 // MediaDeps are the seams the kind-media endpoint needs. The app fills them
 // from pluginitems + the kind resolver; the endpoint never touches tables.
@@ -46,11 +48,20 @@ type MediaDeps struct {
 	OpenSource func(ctx context.Context, viewer *core.Viewer, itemRef string, partIndex *int, source string, fallback bool, accept []string) (*frontend.KindMedia, error)
 	// PrepareTicket prepares shared range playback for a redeemed ticket.
 	// A nil handler and nil error leave the ticket on the raw byte path.
-	PrepareTicket func(ctx context.Context, viewer *core.Viewer, grant StreamGrant, token string, accept []string) (http.Handler, error)
+	PrepareTicket func(ctx context.Context, viewer *core.Viewer, grant StreamGrant, token string, accept []string) (*PreparedTicket, error)
 	// TrackWait adds an active preparation wait to plugin diagnostics.
 	TrackWait func(pluginID string, budget time.Duration, cancel context.CancelFunc) func()
+	// ReportOpenFailure records terminal raw playback failures outside shared sessions.
+	ReportOpenFailure func(context.Context, *core.Viewer, StreamGrant, error)
 	// Log records refusals and stream read failures (optional).
 	Log *slog.Logger
+}
+
+// PreparedTicket serves a prepared play. Live reports whether the ticket
+// still has a live play, including any part and Accept variants.
+type PreparedTicket struct {
+	http.Handler
+	Live func() bool
 }
 
 // MediaHandler serves /ether/v1/kind-media/{ticket}: it redeems the ticket,
@@ -71,12 +82,20 @@ func NewMediaHandler(deps MediaDeps) *MediaHandler {
 }
 
 func (h *MediaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	token := strings.TrimPrefix(r.URL.Path, KindMediaPath)
-	if token == "" || strings.Contains(token, "/") {
+	h.ServeTicket(w, r, KindMediaPath, "", "")
+}
+
+// ServeTicket validates a ticket and optionally restricts it to its issuing adapter.
+func (h *MediaHandler) ServeTicket(w http.ResponseWriter, r *http.Request, prefix, pluginID, adapterKey string) {
+	token, ok := strings.CutPrefix(r.URL.Path, prefix)
+	if !ok || token == "" || strings.Contains(token, "/") {
 		h.refuse(w, http.StatusNotFound, "ticket_invalid", "The media ticket is missing or malformed.", nil, "")
 		return
 	}
 	grant, err := h.deps.Tickets.Redeem(token)
+	if err == nil && pluginID != "" && (grant.Adapter != pluginID || grant.AdapterKey != adapterKey) {
+		err = ErrTicketInvalid
+	}
 	if err != nil {
 		h.refuse(w, http.StatusNotFound, "ticket_invalid", "The media ticket is unknown, expired or out of scope.", err, "")
 		return
@@ -138,7 +157,10 @@ func (h *MediaHandler) serveGrant(w http.ResponseWriter, r *http.Request, grant 
 			policy := core.RangeResponse{FilterContentType: func(ct string) string {
 				return safeMediaType(w.Header(), ct)
 			}}
-			play.ServeHTTP(w, r.WithContext(core.WithRangeResponse(r.Context(), policy)))
+			response := &ticketResponse{ResponseWriter: w, served: func() {
+				h.deps.Tickets.renew(token, play.Live)
+			}}
+			play.ServeHTTP(response, r.WithContext(core.WithRangeResponse(r.Context(), policy)))
 			return
 		}
 	}
@@ -184,12 +206,44 @@ func (h *MediaHandler) serveGrant(w http.ResponseWriter, r *http.Request, grant 
 		return
 	}
 	if err != nil || media == nil {
+		if r.Method == http.MethodGet && grant.Wait == 0 && h.deps.ReportOpenFailure != nil {
+			if err == nil {
+				err = core.ErrNotAvailable
+			}
+			h.deps.ReportOpenFailure(r.Context(), viewer, grant, err)
+		}
 		h.refuseOpen(w, r, err, grant.ItemID)
 		return
 	}
 	defer media.Closer.Close()
 	h.serve(w, r, media, grant.ItemID)
 }
+
+// Refresh when successful headers are committed so a concurrent seek can
+// redeem the ticket while the response body is still streaming.
+type ticketResponse struct {
+	http.ResponseWriter
+	served func()
+}
+
+func (w *ticketResponse) WriteHeader(status int) {
+	if status >= 200 && w.served != nil {
+		if status < 300 {
+			w.served()
+		}
+		w.served = nil
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *ticketResponse) Write(p []byte) (int, error) {
+	if w.served != nil {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *ticketResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (h *MediaHandler) refuseOpen(w http.ResponseWriter, r *http.Request, err error, item string) {
 	if frontend.WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) {
@@ -200,7 +254,7 @@ func (h *MediaHandler) refuseOpen(w http.ResponseWriter, r *http.Request, err er
 	} else if errors.Is(err, plugins.ErrBusy) {
 		w.Header().Set("Retry-After", "5")
 	}
-	status, code, message := openFailure(err)
+	status, code, message := openFailure(err, r.Header.Get("Accept-Language"))
 	h.refuse(w, status, code, message, err, item)
 }
 
@@ -226,10 +280,13 @@ func (h *MediaHandler) refuse(w http.ResponseWriter, status int, code, message s
 }
 
 // openFailure classifies why an authorized item could not be opened.
-func openFailure(err error) (int, string, string) {
+func openFailure(err error, languages ...string) (int, string, string) {
+	if code, status, message := frontend.PlaybackSourceProblem(err, languages...); message != "" {
+		return status, code, message
+	}
 	switch {
 	case errors.Is(err, core.ErrStreamLimit):
-		return http.StatusTooManyRequests, "stream_limit", "The viewer has reached their simultaneous stream limit."
+		return http.StatusTooManyRequests, "stream_limit", frontend.PlaybackUnavailableMessage(languages...)
 	case errors.Is(err, core.ErrJobsBusy):
 		return http.StatusServiceUnavailable, "jobs_busy", core.JobsBusyMessage(err)
 	case err == nil, errors.Is(err, core.ErrNotAvailable):

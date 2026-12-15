@@ -106,7 +106,7 @@ func TestServeShowsWaitingForTheDatabase(t *testing.T) {
 	t.Setenv(config.DatabaseURLEnv, fmt.Sprintf("postgres://ether:sup3r-secret-pw@127.0.0.1:%d/ether?sslmode=disable", dbPort))
 	base, stop := serveInBackground(t, t.TempDir(), freePort(t))
 	st, raw := waitPhase(t, base, startup.PhaseWaitingDatabase)
-	if st.Database == nil || st.Database.Kind != "postgres" || st.Database.Host != fmt.Sprintf("127.0.0.1:%d", dbPort) ||
+	if st.Database == nil || st.Database.Kind != "postgres" || st.Database.Host != "" ||
 		st.Attempt < 1 || st.RetryAt == nil || st.Ready || st.Version != "9.9.9" {
 		t.Fatalf("status = %s", raw)
 	}
@@ -217,6 +217,21 @@ func TestServeHoldsAFailedStartAndRestoresFromItsPage(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 || !strings.Contains(string(body), name) {
 		t.Fatalf("recovery backups: %d %s", resp.StatusCode, body)
+	}
+	// The error is the owner's: not in the public status, but here.
+	if st.Failure.Detail != "" {
+		t.Fatalf("public status carries the error: %s", raw)
+	}
+	resp, err = http.Get(base + startup.RecoveryPrefix + "details")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var details struct{ Detail string }
+	_ = json.Unmarshal(body, &details)
+	if resp.StatusCode != 200 || details.Detail == "" {
+		t.Fatalf("recovery details: %d %s", resp.StatusCode, body)
 	}
 	req, _ := http.NewRequest("POST", base+startup.RecoveryPrefix+"restore/snapshot/"+name, nil)
 	req.Header.Set("X-Ether-Request", "1")

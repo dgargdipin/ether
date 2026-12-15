@@ -4,10 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -59,6 +59,7 @@ func (c *Client) SearchWith(ctx context.Context, req core.SearchRequest, arrived
 }
 
 func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([]core.Release), id config.Identity) ([]core.Release, error) {
+	ctx = c.withQuotaEndpoint(ctx)
 	forward := emit
 	emit = func(rs []core.Release) {
 		// Each parsed batch counts before it is filtered or forwarded,
@@ -78,15 +79,15 @@ func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([
 		return nil, redactURLError(err)
 	}
 	c.applyIdentity(req, id)
-	resp, route, err := c.send(c.searchClient(hctx), req, id)
-	defer c.recordIdentityRequest(hctx, id, identityRequestType(hctx), route)
+	resp, _, err := c.send(c.searchClient(hctx), req, id, "hit")
 	if err != nil {
 		return nil, redactURLError(err)
 	}
 	defer resp.Body.Close()
 	recordHTTPStatus(hctx, resp.StatusCode)
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, c.recordRateLimit(hctx, resp.Header.Get("Retry-After"), rateLimitResponse(resp, c.now()))
+	retryAfter, applyHint := c.responseRateHeaders(hctx, resp)
+	if rateLimitedHTTP(resp, c.now()) {
+		return nil, c.throttleResponse(hctx, resp, retryAfter)
 	}
 	const limit = 20 << 20
 	decoded, derr := decodeBody(resp)
@@ -94,7 +95,7 @@ func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([
 		return nil, derr
 	}
 	lr := &io.LimitedReader{R: decoded, N: limit + 1}
-	head := &headCapture{r: lr, max: 8192}
+	head := &headCapture{r: lr, max: limitObservationBytes}
 	if resp.StatusCode != http.StatusOK {
 		body, rerr := io.ReadAll(head)
 		if rerr != nil {
@@ -103,17 +104,9 @@ func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([
 		if lr.N <= 0 {
 			return nil, fmt.Errorf("newznab: response exceeds %d bytes", limit)
 		}
-		c.noteAPILimit(hctx, head.buf)
-		if _, perr := parseFeed(body, c.Name()); perr != nil {
-			var ae *APIError
-			if errors.As(perr, &ae) {
-				if ae.Budget {
-					return nil, c.recordRateLimit(hctx, resp.Header.Get("Retry-After"), perr)
-				}
-				return nil, perr
-			}
-		}
-		return nil, apiError(resp.StatusCode, resp.Status)
+		c.noteResponseLimits(hctx, req, resp, head.buf)
+		_, parseErr := parseFeed(body, c.Name())
+		return nil, c.responseRefusal(hctx, resp, retryAfter, parseErr)
 	}
 	br := bufio.NewReader(head)
 	// Sniff without waiting for EOF (XML is the usual Newznab format).
@@ -140,21 +133,18 @@ func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([
 			rs, err = parseFeed(body, c.Name())
 		}
 	}
-	c.noteAPILimit(hctx, head.buf)
 	if lr.N <= 0 {
 		return nil, fmt.Errorf("newznab: response exceeds %d bytes", limit)
 	}
+	c.noteResponseLimits(hctx, req, resp, head.buf)
 	if err != nil {
-		var ae *APIError
-		if errors.As(err, &ae) && ae.Budget {
-			return nil, c.recordRateLimit(hctx, resp.Header.Get("Retry-After"), err)
-		}
-		return nil, err
+		return nil, c.responseRefusal(hctx, resp, retryAfter, err)
 	}
+	applyHint()
 	return rs, nil
 }
 
-// headCapture records up to max bytes of a streamed body so noteAPILimit can
+// headCapture records up to max bytes of a streamed body so quota learning can
 // inspect <newznab:apilimits> without buffering the whole response.
 type headCapture struct {
 	r   io.Reader
@@ -171,99 +161,218 @@ func (h *headCapture) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Decode complete JSON objects as they arrive, including nested RSS/channel
-// envelopes. Final parsing retains the existing error-document semantics.
+// The same decoder builds the final slice and publishes each recognized
+// item. The RSS envelope can stream while the body is still arriving.
 func parseJSONStream(r io.Reader, indexer string, emit func([]core.Release)) ([]core.Release, error) {
 	dec := json.NewDecoder(r)
 	dec.UseNumber()
 	type position uint8
 	const (
-		container position = iota
-		listElement
-		namedItem
-		itemField
+		root position = iota
+		rss
+		channel
+		items
+		item
+		arrayEntry
+		list
+		wrapper
 	)
-	var walk func(int, position) (any, error)
-	walk = func(depth int, pos position) (any, error) {
+	var out []core.Release
+	published := 0
+	publish := func() {
+		if emit != nil && published < len(out) {
+			// Callers may stamp categories or filter the batch in place.
+			emit(append([]core.Release(nil), out[published:]...))
+			published = len(out)
+		}
+	}
+	skipValue := func() error {
+		var ignored json.RawMessage
+		return dec.Decode(&ignored)
+	}
+	// An envelope object takes precedence over sibling result lists when
+	// deciding whether the response explicitly represents an empty feed.
+	type shape uint8
+	const (
+		other shape = iota
+		object
+		emptyFeed
+		emptyObject
+	)
+	var walk func(position, int, bool) (shape, error)
+	walk = func(pos position, depth int, early bool) (shape, error) {
 		if depth > 64 {
-			return nil, fmt.Errorf("newznab: JSON nesting exceeds limit")
+			return other, fmt.Errorf("JSON nesting exceeds limit")
 		}
 		tok, err := dec.Token()
 		if err != nil {
-			return nil, err
+			return other, err
 		}
 		switch tok {
+		case json.Delim('['):
+			child := arrayEntry
+			if pos == items || pos == item {
+				child = item
+			}
+			empty := true
+			for dec.More() {
+				if pos == rss || pos == channel {
+					if err := skipValue(); err != nil {
+						return other, err
+					}
+					continue
+				}
+				childShape, err := walk(child, depth+1, early || pos == root)
+				if err != nil {
+					return other, err
+				}
+				empty = empty && (pos == root || pos == arrayEntry) && (childShape == emptyFeed || childShape == emptyObject)
+			}
+			_, err := dec.Token()
+			if empty && (pos == root || pos == arrayEntry || pos == items || pos == list) {
+				return emptyFeed, err
+			}
+			return other, err
 		case json.Delim('{'):
-			obj := map[string]any{}
+			var fields map[string]any
+			if pos == items || pos == item || pos == arrayEntry {
+				fields = make(map[string]any)
+			}
+			var hasKeys, hasItems, emptyList bool
+			var itemShape, channelShape, rssShape shape
 			for dec.More() {
 				k, err := dec.Token()
 				if err != nil {
-					return nil, err
+					return other, err
 				}
-				key, ok := k.(string)
-				if !ok {
-					return nil, fmt.Errorf("newznab: invalid JSON key")
-				}
-				child := itemField
-				if pos == container {
-					child = container
-					if key == "item" {
-						child = namedItem
+				hasKeys = true
+				key := k.(string)
+				if pos != items && pos != item {
+					switch key {
+					case "error":
+						var value any
+						if err := dec.Decode(&value); err != nil {
+							return other, err
+						}
+						return other, jsonFeedError(value)
+					case "rss":
+						if pos == root || pos == arrayEntry {
+							rssShape, err = walk(rss, depth+1, true)
+							if err != nil {
+								return other, err
+							}
+							continue
+						}
+					case "channel":
+						if pos == root || pos == rss || pos == arrayEntry || pos == wrapper || pos == list {
+							channelShape, err = walk(channel, depth+1, early)
+							if err != nil {
+								return other, err
+							}
+							continue
+						}
+					case "item":
+						hasItems = true
+						itemShape, err = walk(items, depth+1, early)
+						if err != nil {
+							return other, err
+						}
+						continue
+					case "items", "releases", "results", "data":
+						if pos != channel {
+							child := list
+							if key == "data" {
+								child = wrapper
+							}
+							childShape, err := walk(child, depth+1, early)
+							if err != nil {
+								return other, err
+							}
+							emptyList = emptyList || childShape == emptyFeed
+							continue
+						}
 					}
 				}
-				v, err := walk(depth+1, child)
-				if err != nil {
-					return nil, err
-				}
-				obj[key] = v
-			}
-			if _, err := dec.Token(); err != nil {
-				return nil, err
-			}
-			if emit != nil && (pos == listElement || pos == namedItem) {
-				if _, hasTitle := obj["title"]; hasTitle {
-					emit(jsonItemReleases([]map[string]any{obj}, indexer))
-				} else if pos == listElement {
-					if items := findItems(obj); len(items) > 0 {
-						emit(jsonItemReleases(items, indexer))
+				if fields == nil {
+					if err := skipValue(); err != nil {
+						return other, err
 					}
+					continue
 				}
-			}
-			return obj, nil
-		case json.Delim('['):
-			var values []any
-			child := listElement
-			if pos == itemField {
-				child = itemField
-			}
-			for dec.More() {
-				v, err := walk(depth+1, child)
-				if err != nil {
-					return nil, err
+				var value any
+				if err := dec.Decode(&value); err != nil {
+					return other, err
 				}
-				values = append(values, v)
+				fields[key] = value
 			}
 			if _, err := dec.Token(); err != nil {
-				return nil, err
+				return other, err
 			}
-			return values, nil
-		default:
-			return tok, nil
+			if _, hasTitle := fields["title"]; pos == items || hasTitle {
+				out = append(out, decodeJSONItem(fields, indexer))
+				if early {
+					publish()
+				}
+				return object, nil
+			}
+			switch {
+			case hasItems:
+				if pos != wrapper && pos != list && itemShape == emptyFeed {
+					return emptyObject, nil
+				}
+			case pos == channel:
+				// XML-to-JSON converters may omit item on an empty channel.
+				return emptyObject, nil
+			case pos == rss && !hasKeys:
+				return emptyObject, nil
+			case pos == root || pos == rss || pos == arrayEntry:
+				if channelShape != other {
+					return channelShape, nil
+				}
+				if rssShape != other {
+					return rssShape, nil
+				}
+				if emptyList {
+					return emptyObject, nil
+				}
+			}
+			return object, nil
+		case nil:
+			if pos == items {
+				return emptyFeed, nil
+			}
 		}
+		return other, nil
 	}
-	root, err := walk(0, container)
+
+	// Flat JSON objects can mix item arrays and a top-level error. Hold their
+	// callbacks until that object is complete.
+	rootShape, err := walk(root, 0, false)
 	if err != nil {
+		if apiErr, ok := err.(*APIError); ok {
+			return nil, apiErr
+		}
 		return nil, fmt.Errorf("newznab: parse JSON response: %w", err)
 	}
-	if _, err = dec.Token(); err != io.EOF {
-		if err == nil {
-			err = fmt.Errorf("trailing JSON data")
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("newznab: unexpected data after JSON response")
+	}
+	if len(out) == 0 && rootShape != emptyFeed && rootShape != emptyObject {
+		return nil, fmt.Errorf("newznab: invalid search response")
+	}
+	publish()
+	return out, nil
+}
+
+func jsonFeedError(value any) error {
+	switch v := value.(type) {
+	case map[string]any:
+		if attrs, ok := v["@attributes"].(map[string]any); ok {
+			v = attrs
 		}
-		return nil, err
+		code, _ := strconv.Atoi(asString(v["code"]))
+		return documentError(code, asString(v["description"]))
+	default:
+		return documentError(0, "indexer returned an error")
 	}
-	data, err := json.Marshal(root)
-	if err != nil {
-		return nil, err
-	}
-	return parseJSONFeed(data, indexer)
 }

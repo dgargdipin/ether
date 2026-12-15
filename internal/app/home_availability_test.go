@@ -132,7 +132,7 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 	}
 
 	t.Run("Designer", func(t *testing.T) {
-		w := doAdminAPI(t, a, http.MethodPost, "/api/pages/home/preview", fmt.Sprintf(`{"viewer":%d,"device":"tv"}`, viewer.ID))
+		w := doAdminAPI(t, a, http.MethodPost, "/api/pages/home/preview", fmt.Sprintf(`{"viewer":%d}`, viewer.ID))
 		var body struct {
 			Rows []struct {
 				Title string
@@ -152,7 +152,7 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 		check(names, items)
 
 		page.Rows[1].Source.Params = map[string]string{"window": "2-months"}
-		draft, err := json.Marshal(core.PagePreviewRequest{Page: &page, Viewer: viewer.ID, Device: "tv"})
+		draft, err := json.Marshal(core.PagePreviewRequest{Page: &page, Viewer: viewer.ID})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -147,11 +147,18 @@ func TestReceiptRelayLegacyAuthorityGate(t *testing.T) {
 		if err = mirrored.Report(ctx, event); err != nil || calls != 2 {
 			t.Fatalf("restored policy: calls=%d err=%v", calls, err)
 		}
+		event.Kind = frontend.RowPlay
+		if err = plain.Report(ctx, event); err != nil || calls != 3 {
+			t.Fatalf("play: calls=%d err=%v", calls, err)
+		}
+		if err = mirrored.Report(ctx, event); err != nil || calls != 3 {
+			t.Fatalf("play retry: calls=%d err=%v", calls, err)
+		}
 		if _, err = db.ExecContext(ctx, `DELETE FROM experience_receipts WHERE hash=?`, digest); err != nil {
 			t.Fatal(err)
 		}
 		event.Kind = frontend.RowPlay
-		if !errors.Is(mirrored.Report(ctx, event), ErrReceipt) || calls != 2 {
+		if !errors.Is(mirrored.Report(ctx, event), ErrReceipt) || calls != 3 {
 			t.Fatal("header authorized a missing receipt")
 		}
 		var headers int

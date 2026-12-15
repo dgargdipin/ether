@@ -2,55 +2,101 @@ package diagnostics
 
 import "strings"
 
-// ClassifyRequest maps a request to an observation.
-//
-// A poll, including HTTP 404, is only KindPoll. A playlist request is only
-// KindStreamRequested. KindMediaBytes requires a successful media response,
-// not merely bytes written: a 404 or 500 body is KindMediaRequest.
-// /:/timeline is KindTimelineReceived until the handler records
-// KindPlaybackReported itself. This function never returns
-// KindPlaybackReported, KindSourceRejected, KindSourceChosen,
-// KindEncoderStarted, or KindEncoderFailed.
+type playbackRoute uint8
+
+const (
+	otherRoute playbackRoute = iota
+	decisionRoute
+	manifestStartRoute
+	httpStartRoute
+	documentRoute
+	mediaRoute
+	initRoute
+)
+
+// playbackRouteFor describes the playback routes registered by Plex. Manifest
+// routes take precedence over the content type, including for older clients
+// served documents with a generic content type.
+func playbackRouteFor(p string) playbackRoute {
+	if strings.HasPrefix(p, "/library/parts/") {
+		if strings.Contains(p, "/indexes/") {
+			return otherRoute
+		}
+		return mediaRoute
+	}
+	root, rest, ok := strings.Cut(p, "/:/transcode/universal/")
+	if !ok {
+		return otherRoute
+	}
+	switch root {
+	case "/video", "/music", "/audio", "/subtitles":
+	default:
+		return otherRoute
+	}
+	switch rest {
+	case "decision":
+		return decisionRoute
+	case "start.m3u8", "start.mpd":
+		return manifestStartRoute
+	case "start", "start.mkv", "start.mp3", "start.aac", "start.m4a", "start.flac", "start.opus", "start.ogg", "start.wav", "start.mp4":
+		return httpStartRoute
+	}
+	if strings.HasPrefix(rest, "session/") {
+		switch {
+		case strings.HasSuffix(rest, ".m3u8"), strings.HasSuffix(rest, ".mpd"):
+			return documentRoute
+		case strings.HasSuffix(rest, "/header"), strings.HasSuffix(rest, "/init.mp4"):
+			return initRoute
+		default:
+			return mediaRoute
+		}
+	}
+	return otherRoute
+}
+
+// ClassifyRequest maps a request to an observation. Media delivery requires a
+// successful response with payload bytes and a media content type.
 func ClassifyRequest(path string, status int, contentType string, bytesWritten int64) Kind {
 	p := strings.ToLower(stripQuery(path))
 	switch {
 	case strings.Contains(p, "/player/proxy") || strings.HasSuffix(p, "/poll"):
 		return KindPoll
-	case strings.Contains(p, "/transcode/universal/decision"):
-		return KindPlaybackRequested
-	case strings.Contains(p, "/transcode/universal/start."):
-		return KindStreamRequested
-	case strings.Contains(p, "/transcode/universal/session/") || strings.Contains(p, "/library/parts/"):
-		if mediaDelivered(status, contentType, bytesWritten) {
-			return KindMediaBytes
-		}
-		return KindMediaRequest
 	case strings.Contains(p, "/:/timeline") || strings.Contains(p, "/:/progress"):
 		return KindTimelineReceived
+	}
+	switch route := playbackRouteFor(p); route {
+	case decisionRoute:
+		return KindPlaybackRequested
+	case manifestStartRoute, documentRoute, httpStartRoute, mediaRoute, initRoute:
+		if status != 200 && status != 206 {
+			return KindMediaRequest
+		}
+		ct, _, _ := strings.Cut(contentType, ";")
+		ct = strings.ToLower(strings.TrimSpace(ct))
+		switch {
+		case route == manifestStartRoute || route == documentRoute || manifestContentType(ct):
+			return KindStreamRequested
+		case route != initRoute && bytesWritten > 0 && mediaContentType(ct):
+			return KindMediaBytes
+		default:
+			return KindMediaRequest
+		}
 	default:
 		return KindDevice
 	}
 }
 
-// mediaDelivered reports whether the response is media bytes rather than an
-// error or document body that happened to be written on a media path.
-func mediaDelivered(status int, contentType string, bytesWritten int64) bool {
-	if bytesWritten <= 0 || (status != 200 && status != 206) {
-		return false
-	}
-	ct := strings.ToLower(strings.TrimSpace(contentType))
-	if i := strings.IndexByte(ct, ';'); i >= 0 {
-		ct = strings.TrimSpace(ct[:i])
-	}
+func manifestContentType(ct string) bool {
 	switch ct {
-	case "", "application/json", "text/html", "text/plain", "text/xml", "application/xml", "application/problem+json":
-		return false
-	default:
-		return strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") ||
-			ct == "application/octet-stream" || ct == "application/mp4" ||
-			ct == "application/vnd.apple.mpegurl" || ct == "application/x-mpegurl" ||
-			ct == "application/dash+xml"
+	case "application/vnd.apple.mpegurl", "application/x-mpegurl", "application/mpegurl", "audio/mpegurl", "audio/x-mpegurl", "application/dash+xml":
+		return true
 	}
+	return false
+}
+
+func mediaContentType(ct string) bool {
+	return strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") ||
+		ct == "application/octet-stream" || ct == "application/mp4"
 }
 
 // ArtworkRequestPath recognizes Plex image endpoints without inspecting nested
@@ -84,5 +130,54 @@ func PlaybackRequestPath(route string) bool {
 	p := strings.ToLower(stripQuery(route))
 	return strings.HasPrefix(p, "/library/parts/") ||
 		strings.HasPrefix(p, "/video/:/transcode/universal/") ||
-		strings.HasPrefix(p, "/music/:/transcode/universal/")
+		strings.HasPrefix(p, "/music/:/transcode/universal/") ||
+		strings.HasPrefix(p, "/audio/:/transcode/universal/") ||
+		strings.HasPrefix(p, "/subtitles/:/transcode/universal/")
+}
+
+// PlaybackTrafficRoute projects playback paths onto fixed shapes safe to keep
+// before the owner has identified a device. It never returns a path parameter.
+func PlaybackTrafficRoute(protocol, route string) string {
+	p := strings.ToLower(stripQuery(route))
+	switch protocol {
+	case "", "plex":
+		if playbackRouteFor(p) != otherRoute && strings.HasPrefix(p, "/library/parts/") {
+			return "/library/parts/*"
+		}
+		if PlaybackRequestPath(p) && !strings.HasPrefix(p, "/library/parts/") {
+			root, _, _ := strings.Cut(p, "/:/transcode/universal/")
+			return root + "/:/transcode/universal/*"
+		}
+	case "silo":
+		if strings.HasPrefix(p, "/api/v2/playback/") {
+			return "/api/v2/playback/*"
+		}
+		if strings.HasPrefix(p, "/api/v2/stream/") {
+			return "/api/v2/stream/*"
+		}
+	case "jellyfin", "emby":
+		if strings.HasPrefix(p, "/items/") && strings.HasSuffix(p, "/playbackinfo") {
+			return "/Items/*/PlaybackInfo"
+		}
+		if p == "/livestreams/open" {
+			return "/LiveStreams/Open"
+		}
+		if strings.HasPrefix(p, "/videos/") {
+			return "/Videos/*"
+		}
+		if strings.HasPrefix(p, "/audio/") {
+			return "/Audio/*"
+		}
+		if p == "/sessions/playing" || strings.HasPrefix(p, "/sessions/playing/") {
+			return "/Sessions/Playing"
+		}
+	case "stremio":
+		if strings.HasPrefix(p, "/sessions/lazy/") {
+			return "/sessions/lazy/*"
+		}
+		if _, rest, ok := strings.Cut(strings.TrimPrefix(p, "/"), "/"); ok && strings.HasPrefix(rest, "stream/") {
+			return "/*/stream/*"
+		}
+	}
+	return ""
 }

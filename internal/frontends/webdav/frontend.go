@@ -6,13 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -26,7 +26,9 @@ func (Frontend) Mount(_ context.Context, host frontend.Host) (frontend.Instance,
 		return nil, errors.New("webdav requires identity, experience and sessions")
 	}
 	i := &instance{host: host}
+	i.directories.ctx, i.directories.cancel = context.WithCancel(context.Background())
 	if err := i.registerRoutes(); err != nil {
+		i.directories.cancel()
 		return nil, err
 	}
 	return i, nil
@@ -52,8 +54,9 @@ func (i *instance) registerRoutes() error {
 }
 
 type instance struct {
-	host   frontend.Host
-	router *route.Router
+	host        frontend.Host
+	router      *route.Router
+	directories directoryCache
 }
 
 func (i *instance) Handler() http.Handler {
@@ -76,15 +79,23 @@ func (i *instance) Handler() http.Handler {
 		i.router.ServeHTTP(w, r)
 	})
 }
+func (Frontend) ReservedPaths() []string { return []string{"/webdav"} }
+
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: "/webdav"}}
+	return frontend.SharedListenerSpecs(Frontend{}.ReservedPaths())
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {
 	return frontend.Status{TargetVersion: "RFC 4918", Conformance: "partial"}
 }
-func (*instance) Close(context.Context) error { return nil }
-func (i *instance) Routes() []route.Route     { return i.router.Routes() }
+func (i *instance) Close(context.Context) error {
+	i.directories.mu.Lock()
+	i.directories.cancel()
+	i.directories.mu.Unlock()
+	i.directories.work.Wait()
+	return nil
+}
+func (i *instance) Routes() []route.Route { return i.router.Routes() }
 
 func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, frontend.Device, string, error) {
 	username, token, ok := r.BasicAuth()

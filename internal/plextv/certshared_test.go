@@ -2,7 +2,9 @@ package plextv
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"os"
 	"sync"
@@ -259,5 +261,98 @@ func TestCertManagerCloseStopsBusSyncs(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 0 {
 		t.Fatalf("certificate directory not empty: %v", entries)
+	}
+}
+
+// A chain-only update pushed through the shared cluster store (same leaf
+// fingerprint, changed intermediate chain) must be installed by followers and
+// replace their shared TLS config so returning clients get the new chain.
+func TestCertManagerSharedChainOnlyUpdateRotatesTLSConfig(t *testing.T) {
+	f := newFakePlexTV(t, testMachineID)
+	f.addUser("server-token-42", owner())
+	c := newServerClient(t, f)
+	blobs := &memBlobs{}
+	ctx := context.Background()
+
+	leader, err := NewCertManager(CertManagerOptions{
+		Dir: t.TempDir(), Client: c, Shared: blobs,
+		Request: CertRequest{PollInterval: time.Millisecond, Timeout: time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(leader.Close)
+	info, err := leader.Ensure(ctx, "server-token-42", nil, false)
+	if err != nil || info.SelfSigned {
+		t.Fatalf("leader Ensure: %+v %v", info, err)
+	}
+
+	follower, err := NewCertManager(CertManagerOptions{Dir: t.TempDir(), Shared: blobs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(follower.Close)
+	beforeCert, err := follower.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgBefore := follower.TLSConfig()
+
+	// State-only updates with the same chain must keep the follower's TLS config.
+	if err := leader.RequireReissue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := follower.SyncShared(ctx); err != nil || changed {
+		t.Fatalf("state-only sync: changed=%v err=%v", changed, err)
+	}
+	if follower.TLSConfig() != cfgBefore {
+		t.Fatal("state-only sync replaced the follower TLS config")
+	}
+
+	// Update the certificate chain without changing the leaf.
+	certPEM, err := os.ReadFile(leader.certPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM, err := os.ReadFile(leader.keyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, err := GenerateSelfSigned([]string{"intermediate.example"}, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		t.Fatal("missing leaf PEM block")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := &CertBundle{
+		CertPEM: append(append([]byte(nil), certPEM...), extra.CertPEM...),
+		KeyPEM:  keyPEM,
+		Leaf:    leaf,
+		Subject: leaf.Subject.CommonName,
+		Hash:    info.Hash,
+	}
+	if err := leader.Install(updated); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := follower.SyncShared(ctx)
+	if err != nil || !changed {
+		t.Fatalf("chain-only sync: changed=%v err=%v", changed, err)
+	}
+	afterCert, err := follower.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterCert.Certificate) != len(beforeCert.Certificate)+1 {
+		t.Fatalf("follower chain length = %d, want %d", len(afterCert.Certificate), len(beforeCert.Certificate)+1)
+	}
+	if follower.TLSConfig() == cfgBefore {
+		t.Fatal("chain-only sync kept the follower TLS config")
 	}
 }

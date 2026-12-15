@@ -75,6 +75,8 @@ func gpuPipeline(s runSpec, accel string, w, h int, toneMap, tenBit, burn bool) 
 			hw := s.Accel
 			if encoder, hardware := s.videoEncoder(); hardware {
 				hw.Encoders = []string{encoder}
+			} else if s.startupAVCHybrid() {
+				hw.Encoders = []string{"h264_qsv"}
 			}
 			method := s.Features.qsvToneMap.method(hw, s.Features, s.waitDecode)
 			if d := s.vaapiToneDecision; d != nil && d.Route == "gpu" && qsvToneMapMethod(d.method) != method {

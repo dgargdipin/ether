@@ -2,14 +2,47 @@ import { cn, useElementSize } from "@braedonsaunders/appkit-ui";
 import { useId, useState, type PointerEvent } from "react";
 import { t } from "../i18n";
 
-export interface LiveSeries {
+interface SeriesStyle {
   key: string;
   label: string;
-  values: number[];
   /** Tailwind stroke/fill/background classes for this series' identity. */
   stroke: string;
   fill: string;
   swatch: string;
+}
+
+export interface LiveSeries extends SeriesStyle {
+  /** Null marks a missing observation at the corresponding time. */
+  values: (number | null)[];
+}
+
+export interface LivePoint {
+  at: number;
+  values: Record<string, number | null>;
+}
+
+const WINDOW_MS = 5 * 60_000;
+
+function visiblePoints(points: LivePoint[], end: number) {
+  return points.filter(({ at }) => at >= end - WINDOW_MS && at <= end);
+}
+
+function lineSegments(points: LivePoint[], key: string, gapMs: number) {
+  const segments: { at: number; value: number }[][] = [];
+  let segment: (typeof segments)[number] | undefined;
+  for (const { at, values } of points) {
+    const value = values[key];
+    if (value == null) {
+      segment = undefined;
+      continue;
+    }
+    if (!segment || at - segment.at(-1)!.at > gapMs) {
+      segment = [];
+      segments.push(segment);
+    }
+    segment.push({ at, value });
+  }
+  return segments;
 }
 
 function niceMax(v: number): number {
@@ -19,9 +52,8 @@ function niceMax(v: number): number {
   return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
 }
 
-function ago(iso: string | undefined, now: number): string {
-  if (!iso) return "";
-  const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
+function ago(at: number, now: number): string {
+  const s = Math.max(0, Math.round((now - at) / 1000));
   if (s < 5) return t("now");
   if (s < 60) return t("{seconds} s ago", { seconds: s });
   const m = Math.floor(s / 60);
@@ -36,18 +68,18 @@ function ago(iso: string | undefined, now: number): string {
  * y-scale, an optional soft area for a single series, a recessive scale
  * line, and a crosshair tooltip with every series' value at that moment.
  */
+type ChartData =
+  | { series: LiveSeries[]; times: string[] }
+  | { series: SeriesStyle[]; points: LivePoint[]; end: number; intervalSeconds: number };
+
 export function LiveChart({
-  series,
-  times,
   max,
   format,
   area = false,
   ariaLabel,
   className,
-}: {
-  series: LiveSeries[];
-  /** ISO timestamps, one per value. */
-  times: string[];
+  ...data
+}: ChartData & {
   /** Fixed top of scale (100 for percentages); otherwise a nice max of the data. */
   max?: number;
   format: (v: number) => string;
@@ -58,29 +90,55 @@ export function LiveChart({
   const [ref, size] = useElementSize<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const clip = useId();
-  const n = Math.max(...series.map((s) => s.values.length), 0);
+  const { series } = data;
+  const count =
+    "times" in data ? Math.max(data.times.length, ...data.series.map((s) => s.values.length)) : 0;
+  // Plugin widgets also accept indexed data with optional timestamp labels.
+  const visible =
+    "times" in data
+      ? Array.from({ length: count }, (_, at) => ({
+          at,
+          values: Object.fromEntries(data.series.map((s) => [s.key, s.values[at] ?? null])),
+        }))
+      : visiblePoints(data.points, data.end);
   const w = Math.max(1, Math.round(size.width));
   const h = Math.max(1, Math.round(size.height));
-  const top = max ?? niceMax(Math.max(0, ...series.flatMap((s) => s.values)) * 1.1);
+  const top =
+    max ??
+    niceMax(
+      visible.reduce(
+        (peak, point) =>
+          series.reduce((highest, s) => Math.max(highest, point.values[s.key] ?? 0), peak),
+        0,
+      ) * 1.1,
+    );
   const padT = 14;
   const plotH = Math.max(1, h - padT - 1);
-  const x = (i: number) => (n <= 1 ? w : (i / (n - 1)) * w);
+  const x = (at: number) =>
+    ("times" in data ? at / Math.max(1, count - 1) : (at - (data.end - WINDOW_MS)) / WINDOW_MS) * w;
   const y = (v: number) => padT + plotH - (Math.min(v, top) / top) * plotH;
-  const path = (vals: number[]) =>
-    vals.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join("");
+  // Allow sampling jitter while leaving a break for a missed interval.
+  const gapMs = "times" in data ? Infinity : data.intervalSeconds * 1_500;
 
   const onMove = (e: PointerEvent<SVGSVGElement>) => {
-    if (n < 2) return;
     const r = e.currentTarget.getBoundingClientRect();
-    const i = Math.round(((e.clientX - r.left) / r.width) * (n - 1));
-    setHover(Math.max(0, Math.min(n - 1, i)));
+    const pointerX = e.clientX - r.left;
+    const nearest = visible.reduce((best, point) =>
+      Math.abs(x(point.at) - pointerX) < Math.abs(x(best.at) - pointerX) ? point : best,
+    );
+    setHover(nearest.at);
   };
-  const hx = hover !== null ? x(hover) : 0;
-  const now = Date.now();
+  const selected = visible.find((point) => point.at === hover);
+  const hx = selected ? x(selected.at) : 0;
+  const tooltipAt = selected
+    ? "times" in data
+      ? Date.parse(data.times[selected.at] ?? "")
+      : selected.at
+    : NaN;
 
   return (
     <div ref={ref} role="img" aria-label={ariaLabel} className={cn("relative min-h-0", className)}>
-      {n >= 2 && size.width > 0 ? (
+      {visible.length >= ("times" in data ? 2 : 1) && size.width > 0 ? (
         <svg
           width={w}
           height={h}
@@ -108,25 +166,41 @@ export function LiveChart({
           </text>
           <line x1={0} x2={w} y1={h - 0.5} y2={h - 0.5} className="stroke-border" strokeWidth={1} />
           <g clipPath={`url(#${clip})`}>
-            {area && series.length === 1 ? (
-              <path
-                d={`${path(series[0]!.values)}L${x(n - 1)},${h}L${x(0)},${h}Z`}
-                className={cn(series[0]!.fill, "opacity-15")}
-              />
-            ) : null}
-            {series.map((s) => (
-              <path
-                key={s.key}
-                d={path(s.values)}
-                fill="none"
-                strokeWidth={2}
-                strokeLinejoin="round"
-                strokeLinecap="round"
-                className={s.stroke}
-              />
-            ))}
+            {series.map((s) =>
+              lineSegments(visible, s.key, gapMs).map((segment) => {
+                const first = segment[0]!;
+                const last = segment.at(-1)!;
+                const path = segment
+                  .map(({ at, value }, i) => `${i ? "L" : "M"}${x(at)},${y(value)}`)
+                  .join("");
+                return (
+                  <g key={`${s.key}-${first.at}`}>
+                    {segment.length === 1 ? (
+                      <circle cx={x(first.at)} cy={y(first.value)} r={2} className={s.fill} />
+                    ) : (
+                      <>
+                        {area && series.length === 1 ? (
+                          <path
+                            d={`${path}L${x(last.at)},${h}L${x(first.at)},${h}Z`}
+                            className={cn(s.fill, "opacity-15")}
+                          />
+                        ) : null}
+                        <path
+                          d={path}
+                          fill="none"
+                          strokeWidth={2}
+                          strokeLinejoin="round"
+                          strokeLinecap="round"
+                          className={s.stroke}
+                        />
+                      </>
+                    )}
+                  </g>
+                );
+              }),
+            )}
           </g>
-          {hover !== null ? (
+          {selected ? (
             <g className="pointer-events-none">
               <line
                 x1={hx}
@@ -136,21 +210,24 @@ export function LiveChart({
                 className="stroke-border-strong"
                 strokeWidth={1}
               />
-              {series.map((s) => (
-                <circle
-                  key={s.key}
-                  cx={hx}
-                  cy={y(s.values[hover] ?? 0)}
-                  r={4}
-                  strokeWidth={2}
-                  className={cn(s.fill, "stroke-surface")}
-                />
-              ))}
+              {series.map((s) => {
+                const value = selected.values[s.key];
+                return value == null ? null : (
+                  <circle
+                    key={s.key}
+                    cx={hx}
+                    cy={y(value)}
+                    r={4}
+                    strokeWidth={2}
+                    className={cn(s.fill, "stroke-surface")}
+                  />
+                );
+              })}
             </g>
           ) : null}
         </svg>
       ) : null}
-      {hover !== null ? (
+      {selected ? (
         <div
           role="tooltip"
           className="pointer-events-none absolute z-10 min-w-28 rounded-md border border-border bg-elevated px-2.5 py-1.5 text-xs shadow-md"
@@ -159,14 +236,20 @@ export function LiveChart({
             left: Math.min(Math.max(0, hx - 56), Math.max(0, w - 120)),
           }}
         >
-          <p className="text-fg-subtle">{ago(times[hover], now)}</p>
+          <p className="text-fg-subtle">
+            {Number.isFinite(tooltipAt) ? ago(tooltipAt, Date.now()) : null}
+          </p>
           {series.map((s) => (
             <p key={s.key} className="flex items-center justify-between gap-3 text-fg">
               <span className="flex items-center gap-1.5 text-fg-muted">
                 <span className={cn("size-2 rounded-full", s.swatch)} />
                 {s.label}
               </span>
-              <span className="font-medium tabular-nums">{format(s.values[hover] ?? 0)}</span>
+              <span className="font-medium tabular-nums">
+                {selected.values[s.key] == null
+                  ? t("Unavailable")
+                  : format(selected.values[s.key]!)}
+              </span>
             </p>
           ))}
         </div>

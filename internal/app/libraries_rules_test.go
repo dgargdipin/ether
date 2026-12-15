@@ -26,7 +26,7 @@ func TestLibrariesConsoleRulesPreviewAndPluginsSetup(t *testing.T) {
 		{Key: core.MovieKey(201), Type: core.TypeMovie, Title: "US Action", Language: "en", Genres: []string{"Action"}, Released: rel, HomeReleased: rel},
 		{Key: core.MovieKey(202), Type: core.TypeMovie, Title: "FR Action", Language: "fr", Genres: []string{"Action"}, Released: rel, HomeReleased: rel},
 		{Key: core.MovieKey(203), Type: core.TypeMovie, Title: "JP Action", Language: "ja", Genres: []string{"Action"}, Released: rel, HomeReleased: rel},
-		{Key: core.ShowKey(301), Type: core.TypeShow, Title: "FR Drama Show", Language: "fr", Genres: []string{"Drama"}, Released: rel},
+		{Key: core.ShowKey(301), Type: core.TypeShow, Title: "FR Drama Show", Language: "fr", Genres: []string{"Drama"}, Released: rel, LastAirDate: rel.AddDate(0, 0, 63), LeafCount: 10},
 	} {
 		if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
 			t.Fatal(err)

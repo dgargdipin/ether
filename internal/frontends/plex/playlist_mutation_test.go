@@ -62,8 +62,8 @@ func TestPlaylistPersistedMemberIdentity(t *testing.T) {
 	source := "server://" + f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library/library/metadata/" + alien.Key.String() + "," + alien.Key.String()
 	rec = f.request(t, http.MethodPut, path+"/items?uri="+url.QueryEscape(source), map[string]string{"Accept": "application/json"})
 	mc := decodeJSON(t, rec)
-	if mc["leafCountAdded"] != float64(0) || mc["leafCountRequested"] != float64(2) {
-		t.Fatalf("dedup counts: %v", mc)
+	if mc["leafCountAdded"] != float64(2) || mc["leafCountRequested"] != float64(2) {
+		t.Fatalf("add counts: %v", mc)
 	}
 	rec = f.request(t, http.MethodDelete, path+"/items", nil)
 	if rec.Code != 200 {

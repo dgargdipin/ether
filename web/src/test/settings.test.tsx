@@ -294,7 +294,9 @@ describe("Settings", () => {
       expect(within(item).getByRole("switch")).toBeInTheDocument();
     }
     expect(within(posters).getByRole("switch")).toBeInTheDocument();
-    expect(within(screen.getByRole("listitem", { name: "Language model" })).getByText("On"));
+    expect(
+      within(screen.getByRole("listitem", { name: "Language model" })).getByText("No calls yet"),
+    ).toBeVisible();
     expect(screen.queryByRole("button", { name: "Test Trakt" })).toBeNull();
     expect(screen.getByRole("listitem", { name: "TheIntroDB" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save Simkl settings" })).toBeNull();
@@ -451,7 +453,7 @@ describe("Settings", () => {
   });
 
   it("gives each service its own tab with its connection test", async () => {
-    renderApp("/services/trakt", {}, (f) => {
+    const { fake } = renderApp("/services/trakt", { llmHealth: "failing" }, (f) => {
       f.state.config.llm.enabled = true;
       f.state.config.trakt = {
         enabled: true,
@@ -464,6 +466,11 @@ describe("Settings", () => {
     fireEvent.click(await screen.findByRole("tab", { name: "Language model" }, WAIT));
     expect(await screen.findByRole("button", { name: "Test endpoint" }, WAIT)).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Language features" }, WAIT)).toBeVisible();
+    expect(
+      (await screen.findAllByText("Calls failing")).some((badge) => !badge.closest("[hidden]")),
+    ).toBe(true);
+    expect(screen.getByText("The provider is unavailable.")).toBeVisible();
+    expect(calls(fake, "POST", "/test/llm")).toHaveLength(0);
   });
 
   it("picks a language-model provider and a model from its live list", async () => {
@@ -634,7 +641,7 @@ describe("Settings", () => {
       } as never;
     });
     expect(await screen.findByLabelText("Server name", {}, WAIT)).toBeInTheDocument();
-    expect(screen.getByText("Living Room Ether is ready for viewers.")).toBeInTheDocument();
+    expect(screen.queryByText(/ready for viewers/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "How apps connect" })).not.toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Experiments" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Listen address")).not.toBeInTheDocument();
@@ -689,13 +696,13 @@ describe("Settings", () => {
     expect(live().personalize.postPlay).toBe(!upNext);
   });
 
-  it("keeps personal touches on Viewers › Watchlists for everyone, not for one viewer", async () => {
-    renderApp("/viewers/watchlists");
+  it("opens title detail settings from the old Personal touches link", async () => {
+    renderApp("/viewers/personal-touches");
     expect(
       await screen.findByLabelText("Match and finish time on details", {}, WAIT),
     ).toBeVisible();
-    expect(screen.getByLabelText("Adapt Home to tonight's browsing")).toBeVisible();
-    expect(screen.queryByLabelText("Finish time format")).toBeNull();
+    expect(screen.getByLabelText("Finish time format")).toBeVisible();
+    expect(screen.queryByLabelText("Adapt Home to tonight's browsing")).toBeNull();
   });
 
   it("keeps Plex account and connection settings inside its enabled app tab", async () => {
@@ -743,6 +750,42 @@ describe("Settings", () => {
     }, WAIT);
   });
 
+  it("saves the custom address while keeping a rejected Home networks edit for correction", async () => {
+    const { fake } = renderApp("/apps/overview");
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      if (init?.method === "PUT" && String(input).endsWith("/config/server")) {
+        return Promise.resolve(
+          Response.json(
+            {
+              error: {
+                code: "validation",
+                fields: [
+                  {
+                    field: "server.homeNetworks",
+                    message:
+                      "Enter a specific address, such as 192.168.7.129, 192.168.7.0/24, or home.example.com.",
+                  },
+                ],
+              },
+            },
+            { status: 400 },
+          ),
+        );
+      }
+      return fake.fetch(input, init);
+    });
+    const home = await screen.findByLabelText("Home networks", {}, WAIT);
+    const custom = await screen.findByLabelText("Custom server URLs", {}, WAIT);
+    fireEvent.change(home, { target: { value: "::/0" } });
+    fireEvent.change(custom, { target: { value: "http://192.168.7.129:3400/" } });
+    fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+    await waitFor(() => {
+      expect(fake.state.config.plex.customUrls).toEqual(["http://192.168.7.129:3400/"]);
+      expect(home).toHaveValue("::/0");
+      expect(home).toHaveAttribute("aria-invalid", "true");
+    }, WAIT);
+  });
+
   it("rejects non-URL junk in Custom server URLs with a translated message while accepting Tailscale CGNAT URLs", async () => {
     const { fake } = renderApp("/apps/overview");
     fireEvent.click(
@@ -778,7 +821,10 @@ describe("Settings", () => {
     ).toBeGreaterThan(0);
 
     fireEvent.change(await screen.findByLabelText(german("Custom server URLs"), {}, WAIT), {
-      target: { value: "http://100.100.1.2:32400, https://plex.example.com:8443" },
+      target: {
+        value:
+          "http://192.168.7.129:3400/, http://192.168.7.129:3400, http://192.168.7.129/, https://192.168.7.129:3400/, http://example.com:3400/, http://100.100.1.2:32400, https://plex.example.com:8443",
+      },
     });
     expect(
       screen.queryByText(
@@ -788,7 +834,15 @@ describe("Settings", () => {
     fireEvent.click(screen.getByRole("button", { name: new RegExp(german("Save changes")) }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/plex")).toHaveLength(1), WAIT);
     expect(calls(fake, "PUT", "/config/plex")[0]!.body).toMatchObject({
-      customUrls: ["http://100.100.1.2:32400", "https://plex.example.com:8443"],
+      customUrls: [
+        "http://192.168.7.129:3400/",
+        "http://192.168.7.129:3400",
+        "http://192.168.7.129/",
+        "https://192.168.7.129:3400/",
+        "http://example.com:3400/",
+        "http://100.100.1.2:32400",
+        "https://plex.example.com:8443",
+      ],
     });
     // Only the away-from-home keys, so a Plex tab edit is never undone.
     expect(calls(fake, "PUT", "/config/plex")[0]!.body).not.toHaveProperty("remoteAccess");
@@ -859,7 +913,7 @@ describe("Settings", () => {
 
   it("does not keep the old Connectivity URL", async () => {
     renderApp("/remote-access/secure");
-    expect(await screen.findByRole("link", { name: "Home screens" }, WAIT)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Home Screens" }, WAIT)).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Apps" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Connectivity" })).not.toBeInTheDocument();
   });
@@ -870,7 +924,7 @@ describe("Settings", () => {
     const sidebar = (name: string) => screen.queryAllByRole("link", { name });
     for (const name of ["General", "Apps", "Integrations", "Notifications", "Maintenance"])
       expect(sidebar(name).length).toBeGreaterThan(0);
-    for (const name of ["Backups & import", "Updates", "Troubleshooting", "Logs"])
+    for (const name of ["Backups", "Updates", "Troubleshooting", "Logs"])
       expect(sidebar(name)).toHaveLength(0);
     expect(sidebar("Settings")).toHaveLength(0);
     // Config keys owned by other pages never show up as extra sections here.
@@ -942,10 +996,6 @@ describe("Settings", () => {
     });
     expect(screen.queryByRole("switch", { name: "External ratings" })).toBeNull();
     expect(screen.queryByLabelText("Plex rating")).toBeNull();
-    expect(screen.getByRole("link", { name: "Choose which scores apps show" })).toHaveAttribute(
-      "href",
-      "/metadata/ratings",
-    );
     expect(screen.queryByRole("link", { name: /Metadata › Ratings/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
     await waitFor(
@@ -1139,8 +1189,8 @@ describe("Settings", () => {
     expect(fake.state.config.setupComplete).toBe(true);
   });
 
-  it("keeps local file playback and crash watching on Maintenance › Health", async () => {
-    renderApp("/maintenance/health");
+  it("keeps local file playback and crash watching in Problems › Server checks", async () => {
+    renderApp("/problems?checks=1");
     expect(await screen.findByRole("heading", { name: "Crash watcher" }, WAIT)).toBeVisible();
     expect(
       await screen.findByRole("heading", { name: "Test playback with a local file" }, WAIT),

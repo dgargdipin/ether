@@ -82,7 +82,7 @@ func TestGatePhasesAndProgress(t *testing.T) {
 	*now = now.Add(2 * time.Second)
 	tr.Waiting(PhaseWaitingDatabase, 3, 8*time.Second, errors.New("dial tcp: connect: connection refused"))
 	s := status(t, g)
-	if s.Phase != PhaseWaitingDatabase || s.Attempt != 3 || s.RetryAt == nil || s.Database.Host != "db.lan:5432" ||
+	if s.Phase != PhaseWaitingDatabase || s.Attempt != 3 || s.RetryAt == nil || s.Database.Kind != "postgres" ||
 		s.Failure == nil || s.Failure.Code != FailDatabaseUnreachable || s.Elapsed != 2 {
 		t.Fatalf("waiting = %+v", s)
 	}
@@ -110,8 +110,11 @@ func TestStatusNeverCarriesCredentials(t *testing.T) {
 	if strings.Contains(w.Body.String(), "hunter2secret") {
 		t.Fatalf("status leaks a password: %s", w.Body)
 	}
+	if s := g.Tracker.Snapshot(); strings.Contains(s.Failure.Detail, "hunter2secret") {
+		t.Fatalf("detail keeps a password: %s", s.Failure.Detail)
+	}
 	g.Tracker.Fail(Failure{Code: FailUnknown, Detail: strings.Repeat("x", 5000)}, 1, 0)
-	if s := status(t, g); len(s.Failure.Detail) > maxDetail+4 || s.RetryAt != nil {
+	if s := g.Tracker.Snapshot(); len(s.Failure.Detail) > maxDetail+4 || s.RetryAt != nil {
 		t.Fatalf("detail not bounded: %d", len(s.Failure.Detail))
 	}
 }
@@ -206,16 +209,47 @@ func TestGateOpenAndCloseDrains(t *testing.T) {
 func TestStatusDetailHidesPathsAndUsers(t *testing.T) {
 	g, _ := newGate(t)
 	g.Tracker.Fail(Failure{Code: FailDatabaseCorrupt, Detail: `database: open /home/alice/.config/ether/ether.db: file is not a database (26)`}, 1, time.Minute)
-	s := status(t, g)
+	s := g.Tracker.Snapshot()
 	if strings.Contains(s.Failure.Detail, "/home/alice") || !strings.Contains(s.Failure.Detail, "ether.db") {
 		t.Fatalf("path detail = %q", s.Failure.Detail)
 	}
 	g.Tracker.Fail(Failure{Code: FailDatabaseRejected, Detail: `failed to connect to user=ether_admin database=ether: password authentication failed for user "ether_admin"`}, 1, time.Minute)
-	if s := status(t, g); strings.Contains(s.Failure.Detail, "ether_admin") {
+	if s := g.Tracker.Snapshot(); strings.Contains(s.Failure.Detail, "ether_admin") {
 		t.Fatalf("user detail = %q", s.Failure.Detail)
 	}
 	g.Tracker.Fail(Failure{Code: FailConfig, Detail: `config: open C:\ProgramData\Ether\config.json: access denied`}, 1, time.Minute)
-	if s := status(t, g); strings.Contains(s.Failure.Detail, "ProgramData") || !strings.Contains(s.Failure.Detail, "config.json") {
+	if s := g.Tracker.Snapshot(); strings.Contains(s.Failure.Detail, "ProgramData") || !strings.Contains(s.Failure.Detail, "config.json") {
 		t.Fatalf("windows path detail = %q", s.Failure.Detail)
+	}
+}
+
+// Anyone who reaches the server reads the status: what it is doing and the
+// failure's code, never the error, the database's address or an update's
+// name (the owner reads the error after signing in, see app.recovery).
+func TestPublicStatusOmitsInternals(t *testing.T) {
+	g, _ := newGate(t)
+	g.Tracker.SetDatabase(Database{Kind: "postgres", Host: "10.0.0.5:5432"})
+	g.Tracker.Set(PhaseMigrating)
+	g.Tracker.Progress(4, 12)
+	g.Tracker.Work("problems/3", 0, 0)
+	w := get(g, "GET", StatusPath)
+	s := status(t, g)
+	if strings.Contains(w.Body.String(), "problems/3") || strings.Contains(w.Body.String(), "10.0.0.5") ||
+		s.Task != MigrationTask || s.Step != 4 || s.Steps != 12 || s.Database.Kind != "postgres" {
+		t.Fatalf("migrating = %s", w.Body)
+	}
+	g.Tracker.Work("release_names", 10, 20)
+	if s := status(t, g); s.Task != "release_names" || s.Completed != 10 || s.Total != 20 {
+		t.Fatalf("named work = %+v", s)
+	}
+	g.Tracker.Fail(Failure{Code: FailMigration, Detail: "database: migration problems/3: SQL logic error: no such table: problems (1)", Recoverable: true}, 2, time.Minute)
+	w = get(g, "GET", StatusPath)
+	s = status(t, g)
+	if strings.Contains(w.Body.String(), "no such table") || strings.Contains(w.Body.String(), "detail") ||
+		s.Failure == nil || s.Failure.Code != FailMigration || !s.Failure.Recoverable || s.RetryAt == nil || s.Attempt != 2 {
+		t.Fatalf("failed = %s", w.Body)
+	}
+	if d := g.Tracker.Snapshot().Failure.Detail; !strings.Contains(d, "no such table") {
+		t.Fatalf("tracked detail = %q", d)
 	}
 }

@@ -1,0 +1,1559 @@
+{
+  "device": {
+    "id": "ether-win",
+    "model": "HP EliteDesk",
+    "os": "Windows 11"
+  },
+  "app": {
+    "name": "Vela",
+    "version": "0.3.3"
+  },
+  "protocol": "vela",
+  "playbackDeclaration": {
+    "client": {
+      "audioCodecs": [
+        "aac",
+        "ac3",
+        "eac3",
+        "flac",
+        "opus",
+        "mp3"
+      ],
+      "audioOutput": {
+        "immersive": [],
+        "lossless": true,
+        "maxChannels": 2,
+        "maxSampleRate": 48000,
+        "passthrough": []
+      },
+      "containers": [
+        "mp4"
+      ],
+      "dolbyVisionReshape": [
+        "5",
+        "7",
+        "8.1",
+        "8.2",
+        "8.4"
+      ],
+      "hdr": [
+        "hdr10",
+        "hdr10+",
+        "hlg"
+      ],
+      "hls": true,
+      "mse": false,
+      "originalPlayback": {
+        "audioDecoders": [
+          "aac",
+          "ac3",
+          "eac3",
+          "dts",
+          "truehd",
+          "mlp",
+          "flac",
+          "alac",
+          "opus",
+          "vorbis",
+          "mp3",
+          "mp2",
+          "mp1",
+          "pcm_s16le",
+          "pcm_s16be",
+          "pcm_s24le",
+          "pcm_s24be",
+          "pcm_s32le",
+          "pcm_f32le",
+          "pcm_u8",
+          "pcm_bluray",
+          "pcm_dvd",
+          "wavpack",
+          "ape",
+          "tta",
+          "wmav2",
+          "wmapro",
+          "wmalossless",
+          "cook",
+          "atrac3",
+          "aac_latm",
+          "dsd_lsbf",
+          "dsd_msbf"
+        ],
+        "demuxContainers": [
+          "mkv",
+          "webm",
+          "mp4",
+          "mov",
+          "avi",
+          "ogg",
+          "flv",
+          "asf",
+          "rm",
+          "mpegps"
+        ],
+        "range": true,
+        "version": 1,
+        "videoDecoders": [
+          "h264",
+          "hevc",
+          "av1",
+          "vp9",
+          "vp8",
+          "mpeg2video",
+          "mpeg4",
+          "vc1",
+          "wmv3",
+          "mpeg1video",
+          "msmpeg4v3",
+          "h263",
+          "theora",
+          "prores",
+          "dnxhd",
+          "mjpeg"
+        ],
+        "webgpu": false
+      },
+      "subtitleFormats": [
+        "webvtt",
+        "srt",
+        "ass",
+        "ssa",
+        "pgs",
+        "vobsub",
+        "dvbsub",
+        "tx3g"
+      ],
+      "videoCodecs": [
+        "h264",
+        "hevc",
+        "av1",
+        "vp9"
+      ]
+    },
+    "device": {
+      "appVersion": "0.3.3",
+      "platform": "windows"
+    },
+    "path": "/vela/v0/playback",
+    "titleId": "0000000000000001001ff973cafa800e"
+  },
+  "observations": [
+    {
+      "clip": "Audio - AAC.mkv",
+      "observedAt": "2026-12-10T22:31:47.744-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Windows volume was lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Vela displayed advancing numbered frames. The capture is cropped to the Vela window.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-aac-a.png and capability-evidence/ether-win-vela-audio-aac-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800e",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "AV1 10-bit in MKV.mkv",
+      "observedAt": "2026-12-10T22:33:41.062-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered. Windows volume was lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The Vela timer advanced from 0:08 to 0:11, and the source pattern changed.",
+        "Thread storage: capability-evidence/ether-win-vela-av1-10-bit-in-mkv-a.png and capability-evidence/ether-win-vela-av1-10-bit-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "AV1 HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T22:34:56.705-05:00",
+      "state": "plays",
+      "picture": "Source picture and timer advanced between captures. HDR output mode unverified.",
+      "audio": "Original AAC track delivered. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ether-win-vela-av1-hdr10-in-mp4-a.png and capability-evidence/ether-win-vela-av1-hdr10-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 5 in MP4.mp4",
+      "observedAt": "2026-12-10T22:35:16.253-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "Vela displayed the disabled video-conversion message before a stream was admitted. Thread storage: capability-evidence/ether-win-vela-dolby-vision-profile-5-in-mp4-a.png."
+      ]
+    },
+    {
+      "clip": "Audio - TrueHD Atmos.mkv",
+      "observedAt": "2026-12-10T22:39:24.653-05:00",
+      "state": "plays",
+      "picture": "Advancing H.264 SDR source picture",
+      "audio": "Original TrueHD Atmos delivered. The app reported 7.1 PCM at 48 kHz via the speaker output. Windows volume was lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The overlay reported hardware video and Original direct.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-truehd-atmos-a.png, capability-evidence/ether-win-vela-audio-truehd-atmos-b.png, capability-evidence/ether-win-vela-audio-truehd-atmos-info.png."
+      ]
+    },
+    {
+      "clip": "VP9 Profile 2 HDR in MKV.mkv",
+      "observedAt": "2026-12-10T22:40:00.414-05:00",
+      "state": "plays",
+      "picture": "Advancing HDR10 source picture. Playback info reported 10-bit VP9 Profile 2 software decoding and output tone-mapped to SDR.",
+      "audio": "Original AAC delivered. Windows volume was lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The overlay reported Original direct.",
+        "Thread storage: capability-evidence/ether-win-vela-vp9-profile-2-hdr-in-mkv-a.png, capability-evidence/ether-win-vela-vp9-profile-2-hdr-in-mkv-b.png, capability-evidence/ether-win-vela-vp9-profile-2-hdr-in-mkv-info.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 4K in TS.ts",
+      "observedAt": "2026-12-10T22:40:17.660-05:00",
+      "state": "remux_only",
+      "picture": "Vela rendered the copied H.264 picture from an HLS remux. Original MPEG-TS playback remains unverified.",
+      "audio": "Ether copied AAC into the remux. Windows volume was lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS"
+      },
+      "evidence": [
+        "Ether logged remux to HLS fMP4 because the declared original playback containers omit MPEG-TS.",
+        "Thread storage: capability-evidence/ether-win-vela-h-264-high-4k-in-ts-info.png."
+      ]
+    },
+    {
+      "clip": "AV1 10-bit in MP4.mp4",
+      "observedAt": "2026-12-10T22:42:46.871-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR source picture. Vela reported software AV1 playback.",
+      "audio": "Original AAC track delivered. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ether-win-vela-av1-10-bit-in-mp4-a.png, capability-evidence/ether-win-vela-av1-10-bit-in-mp4-b.png, capability-evidence/ether-win-vela-av1-10-bit-in-mp4-info.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8009",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "AV1 8-bit in MKV.mkv",
+      "observedAt": "2026-12-10T22:43:04.205-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR source picture. Vela reported software AV1 playback.",
+      "audio": "Original AAC track delivered. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ether-win-vela-av1-8-bit-in-mkv-a.png, capability-evidence/ether-win-vela-av1-8-bit-in-mkv-b.png, capability-evidence/ether-win-vela-av1-8-bit-in-mkv-info.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800a",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "AV1 8-bit in MP4.mp4",
+      "observedAt": "2026-12-10T22:43:21.628-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR source picture. Vela reported software AV1 playback.",
+      "audio": "Original AAC track delivered. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ether-win-vela-av1-8-bit-in-mp4-a.png, capability-evidence/ether-win-vela-av1-8-bit-in-mp4-b.png, capability-evidence/ether-win-vela-av1-8-bit-in-mp4-info.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800b",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "AV1 HDR10 in MKV.mkv",
+      "observedAt": "2026-12-10T22:44:00.115-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR output mode unverified",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-av1-hdr10-in-mkv-a.png, capability-evidence/ether-win-vela-av1-hdr10-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800c",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Audio - AC3.mkv",
+      "observedAt": "2026-12-10T22:44:17.335-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AC3 track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-ac3-a.png, capability-evidence/ether-win-vela-audio-ac3-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800f",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Audio - DTS.mkv",
+      "observedAt": "2026-12-10T22:44:33.948-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "DTS track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-dts-a.png, capability-evidence/ether-win-vela-audio-dts-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8010",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Audio - DTS-HD MA.mkv",
+      "observedAt": "2026-12-10T22:44:50.375-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "DTS-HD MA track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-dts-hd-ma-a.png, capability-evidence/ether-win-vela-audio-dts-hd-ma-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8038",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Audio - EAC3.mkv",
+      "observedAt": "2026-12-10T22:45:07.808-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "EAC3 track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-eac3-a.png, capability-evidence/ether-win-vela-audio-eac3-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8011",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Audio - EAC3 Atmos.mkv",
+      "observedAt": "2026-12-10T22:45:24.207-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "EAC3 Atmos track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-eac3-atmos-a.png, capability-evidence/ether-win-vela-audio-eac3-atmos-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8039",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Audio - FLAC.mkv",
+      "observedAt": "2026-12-10T22:45:40.848-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "FLAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-flac-a.png, capability-evidence/ether-win-vela-audio-flac-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8012",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Audio - Opus.mkv",
+      "observedAt": "2026-12-10T22:45:57.180-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Opus track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-opus-a.png, capability-evidence/ether-win-vela-audio-opus-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8013",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Audio - TrueHD.mkv",
+      "observedAt": "2026-12-10T22:46:13.578-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "TrueHD track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-audio-truehd-a.png, capability-evidence/ether-win-vela-audio-truehd-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8014",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Dolby Vision Profile 8.1 in MP4.mp4",
+      "observedAt": "2026-12-10T22:47:04.884-05:00",
+      "state": "remux_only",
+      "picture": "The HDR10 base picture from the HLS remux advanced. Dolby Vision playback remains unverified.",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS",
+        "videoRange": "HDR10 base layer"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-dolby-vision-profile-8-1-in-mp4-a.png, capability-evidence/ether-win-vela-dolby-vision-profile-8-1-in-mp4-b.png.",
+        "Ether logged that Dolby Vision was disabled for this client and chose the compatible HDR10 base layer."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8016",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Dolby Vision Profile 8.4 in MP4.mp4",
+      "observedAt": "2026-12-10T22:47:22.529-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "Ether refused the original with conversion disabled. No stream was admitted.",
+        "Thread storage: capability-evidence/ether-win-vela-dolby-vision-profile-8-4-in-mp4-a.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8017",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Dolby Vision Profile 7 FEL in MKV.mkv",
+      "observedAt": "2026-12-10T22:46:30.137-05:00",
+      "state": "remux_only",
+      "picture": "The timer advanced on the HDR10 base picture. The Profile 7 sample repeats one source frame.",
+      "audio": "AAC track copied into the remux; Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS",
+        "videoRange": "HDR10 base layer"
+      },
+      "evidence": [
+        "Ether logged a copy from the compatible HDR10 base layer with Dolby Vision disabled. Thread storage: capability-evidence/ether-win-vela-dolby-vision-profile-7-fel-in-mkv-a.png, capability-evidence/ether-win-vela-dolby-vision-profile-7-fel-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa803b",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Dolby Vision Profile 7 MEL in MKV.mkv",
+      "observedAt": "2026-12-10T22:46:47.483-05:00",
+      "state": "remux_only",
+      "picture": "The timer advanced on the HDR10 base picture. The Profile 7 sample repeats one source frame.",
+      "audio": "AAC track copied into the remux; Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS",
+        "videoRange": "HDR10 base layer"
+      },
+      "evidence": [
+        "Ether logged a copy from the compatible HDR10 base layer with Dolby Vision disabled. Thread storage: capability-evidence/ether-win-vela-dolby-vision-profile-7-mel-in-mkv-a.png, capability-evidence/ether-win-vela-dolby-vision-profile-7-mel-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa803c",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "H.264 High 1080p in MKV.mkv",
+      "observedAt": "2026-12-10T22:47:40.092-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-h-264-high-1080p-in-mkv-a.png, capability-evidence/ether-win-vela-h-264-high-1080p-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8018",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "H.264 High 1080p in MP4.mp4",
+      "observedAt": "2026-12-10T22:47:57.367-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-h-264-high-1080p-in-mp4-a.png, capability-evidence/ether-win-vela-h-264-high-1080p-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8019",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "H.264 High 1080p in TS.ts",
+      "observedAt": "2026-12-10T22:48:13.688-05:00",
+      "state": "remux_only",
+      "picture": "Advancing picture after Ether remuxed the file. Original container playback remains unverified.",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-h-264-high-1080p-in-ts-a.png, capability-evidence/ether-win-vela-h-264-high-1080p-in-ts-b.png.",
+        "Ether chose HLS fMP4 because Vela omitted MPEG-TS from its original container declaration."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa801a",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "H.264 High 4K in MKV.mkv",
+      "observedAt": "2026-12-10T22:48:31.374-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-h-264-high-4k-in-mkv-a.png, capability-evidence/ether-win-vela-h-264-high-4k-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa801b",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "H.264 High 4K in MP4.mp4",
+      "observedAt": "2026-12-10T22:48:49.666-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-h-264-high-4k-in-mp4-a.png, capability-evidence/ether-win-vela-h-264-high-4k-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa801c",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC HDR10 in MKV.mkv",
+      "observedAt": "2026-12-10T22:49:07.055-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR output mode unverified",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-hdr10-in-mkv-a.png, capability-evidence/ether-win-vela-hevc-hdr10-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa801e",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T22:49:23.958-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR output mode unverified",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-hdr10-in-mp4-a.png, capability-evidence/ether-win-vela-hevc-hdr10-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa801f",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC HLG in MKV.mkv",
+      "observedAt": "2026-12-10T22:49:58.326-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR output mode unverified",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-hlg-in-mkv-a.png, capability-evidence/ether-win-vela-hevc-hlg-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8021",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC HLG in MP4.mp4",
+      "observedAt": "2026-12-10T22:50:15.322-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR output mode unverified",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-hlg-in-mp4-a.png, capability-evidence/ether-win-vela-hevc-hlg-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8022",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC HDR10 in TS.ts",
+      "observedAt": "2026-12-10T22:49:40.912-05:00",
+      "state": "remux_render_unverified",
+      "picture": "The player was still loading when captured. Original MPEG-TS playback and display mode remain unverified.",
+      "audio": "Ether chose to copy the original AAC stream into fMP4 HLS. Audio rendering remains unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ether-win-vela-hevc-hdr10-in-ts-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8020",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC HLG in TS.ts",
+      "observedAt": "2026-12-10T22:50:33.116-05:00",
+      "state": "remux_render_unverified",
+      "picture": "The player was still loading when captured. Original MPEG-TS playback and display mode remain unverified.",
+      "audio": "Ether chose to copy the original AAC stream into fMP4 HLS. Audio rendering remains unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ether-win-vela-hevc-hlg-in-ts-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8023",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main 1080p in MKV.mkv",
+      "observedAt": "2026-12-10T22:50:50.637-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main-1080p-in-mkv-a.png, capability-evidence/ether-win-vela-hevc-main-1080p-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8024",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main 1080p in MP4.mp4",
+      "observedAt": "2026-12-10T22:51:09.941-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main-1080p-in-mp4-a.png, capability-evidence/ether-win-vela-hevc-main-1080p-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8025",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main 1080p in TS.ts",
+      "observedAt": "2026-12-10T22:51:27.789-05:00",
+      "state": "remux_only",
+      "picture": "Advancing picture after Ether remuxed the file. Original container playback remains unverified.",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main-1080p-in-ts-a.png, capability-evidence/ether-win-vela-hevc-main-1080p-in-ts-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8026",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main 4K in MKV.mkv",
+      "observedAt": "2026-12-10T22:51:45.402-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main-4k-in-mkv-a.png, capability-evidence/ether-win-vela-hevc-main-4k-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8027",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main 4K in MP4.mp4",
+      "observedAt": "2026-12-10T22:52:03.283-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main-4k-in-mp4-a.png, capability-evidence/ether-win-vela-hevc-main-4k-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8028",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main 4K in TS.ts",
+      "observedAt": "2026-12-10T22:52:21.152-05:00",
+      "state": "remux_only",
+      "picture": "Advancing picture after Ether remuxed the file. Original container playback remains unverified.",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main-4k-in-ts-a.png, capability-evidence/ether-win-vela-hevc-main-4k-in-ts-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8029",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main10 1080p in MKV.mkv",
+      "observedAt": "2026-12-10T22:52:39.142-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main10-1080p-in-mkv-a.png, capability-evidence/ether-win-vela-hevc-main10-1080p-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa802a",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main10 1080p in MP4.mp4",
+      "observedAt": "2026-12-10T22:52:58.121-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main10-1080p-in-mp4-a.png, capability-evidence/ether-win-vela-hevc-main10-1080p-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa802b",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main10 4K in MKV.mkv",
+      "observedAt": "2026-12-10T22:53:35.697-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main10-4k-in-mkv-a.png, capability-evidence/ether-win-vela-hevc-main10-4k-in-mkv-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa802d",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main10 4K in MP4.mp4",
+      "observedAt": "2026-12-10T22:53:54.344-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main10-4k-in-mp4-a.png, capability-evidence/ether-win-vela-hevc-main10-4k-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa802e",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main10 1080p in TS.ts",
+      "observedAt": "2026-12-10T22:53:17.455-05:00",
+      "state": "remux_render_unverified",
+      "picture": "The player was still loading when captured. Original MPEG-TS playback remains unverified.",
+      "audio": "Ether chose to copy AAC into the fMP4 HLS remux. Audio rendering remains unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main10-1080p-in-ts-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa802c",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "HEVC Main10 4K in TS.ts",
+      "observedAt": "2026-12-10T22:54:12.988-05:00",
+      "state": "remux_render_unverified",
+      "picture": "The player was still loading when captured. Original MPEG-TS playback remains unverified.",
+      "audio": "Ether chose to copy AAC into the fMP4 HLS remux. Audio rendering remains unverified.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "copy",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "fmp4",
+        "transport": "HLS"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ether-win-vela-hevc-main10-4k-in-ts-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa802f",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    },
+    {
+      "clip": "Subtitles - ASS.mkv",
+      "observedAt": "2026-12-10T22:54:31.194-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "The subtitle cue rendered after track selection moved playback to a remux. Embedded rendering with the original file remains unverified.",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-subtitles-ass-a.png, capability-evidence/ether-win-vela-subtitles-ass-b.png.",
+        "Thread storage: capability-evidence/ether-win-vela-subtitles-ass-cue-c.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8030",
+        "capabilities": "Identical to the captured playback declaration"
+      },
+      "serverReplay": {
+        "status": 200,
+        "paths": [
+          {
+            "kind": "direct",
+            "original": true,
+            "transport": "file"
+          },
+          {
+            "kind": "remux",
+            "transport": "hls"
+          }
+        ],
+        "subtitles": [
+          {
+            "codec": "ass",
+            "language": "eng",
+            "delivery": "embedded"
+          }
+        ],
+        "stopStatus": 200,
+        "selection": {
+          "status": 200,
+          "error": null
+        }
+      }
+    },
+    {
+      "clip": "Subtitles - PGS.mkv",
+      "observedAt": "2026-12-10T22:54:49.452-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "Ether offered the embedded PGS track. Selecting it in Vela failed with video conversion disabled. Original picture playback continued with subtitles off.",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-subtitles-pgs-a.png, capability-evidence/ether-win-vela-subtitles-pgs-b.png.",
+        "Thread storage: capability-evidence/ether-win-vela-subtitles-pgs-selected.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8036",
+        "capabilities": "Identical to the captured playback declaration"
+      },
+      "serverReplay": {
+        "status": 200,
+        "paths": [
+          {
+            "kind": "direct",
+            "original": true,
+            "transport": "file"
+          },
+          {
+            "kind": "remux",
+            "transport": "hls"
+          }
+        ],
+        "subtitles": [
+          {
+            "codec": "pgs",
+            "language": "",
+            "delivery": "embedded"
+          }
+        ],
+        "stopStatus": 200,
+        "selection": {
+          "status": 422,
+          "error": {
+            "class": "playback",
+            "code": "no_compatible_path",
+            "message": "This title would need converting to play on this device, and converting video is turned off for your account. Try another version or device, or ask the server owner."
+          }
+        }
+      },
+      "trackChangeRequest": {
+        "method": "POST",
+        "path": "/vela/v0/sessions/[lab-session-id]/commands",
+        "body": {
+          "kind": "tracks",
+          "subtitleTrackId": "2",
+          "sourceGeneration": 1,
+          "seekGeneration": 1
+        },
+        "status": 422
+      },
+      "lab24Retest": {
+        "observedAt": "2026-12-10T23:41:30.185-05:00",
+        "state": "renders",
+        "subtitles": "Selected during playback and rendered over the original advancing source picture.",
+        "delivery": {
+          "decision": "directplay",
+          "videoCopy": true,
+          "audioCopy": true,
+          "container": "mkv"
+        },
+        "evidence": "Thread storage: capability-evidence/ether-win-vela-lab24-pgs-rendered.png.",
+        "serverReplay": {
+          "status": 200,
+          "paths": [
+            {
+              "kind": "direct",
+              "original": true,
+              "transport": "file"
+            },
+            {
+              "kind": "remux",
+              "transport": "hls"
+            }
+          ],
+          "subtitles": [
+            {
+              "codec": "pgs",
+              "language": "",
+              "delivery": "embedded"
+            }
+          ],
+          "selection": {
+            "status": 200,
+            "error": null,
+            "trackSelected": true,
+            "originalURLRetained": true,
+            "sourceGenerationRetained": true,
+            "selectedPathRetained": true
+          },
+          "stopStatus": 200
+        }
+      }
+    },
+    {
+      "clip": "Subtitles - SRT.mkv",
+      "observedAt": "2026-12-10T22:55:07.256-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "The live Subtitles menu offered Off only. The replayed original plan omitted the embedded SubRip track.",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-subtitles-srt-a.png, capability-evidence/ether-win-vela-subtitles-srt-b.png.",
+        "The captured Vela profile declares srt and ffprobe reports subrip. A Go regression test covers the alias."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8031",
+        "capabilities": "Identical to the captured playback declaration"
+      },
+      "serverReplay": {
+        "status": 200,
+        "paths": [
+          {
+            "kind": "direct",
+            "original": true,
+            "transport": "file"
+          },
+          {
+            "kind": "remux",
+            "transport": "hls"
+          }
+        ],
+        "subtitles": [],
+        "stopStatus": 200
+      },
+      "lab24Retest": {
+        "observedAt": "2026-12-10T23:42:11.488-05:00",
+        "state": "renders",
+        "subtitles": "Selected during playback and rendered over the original advancing source picture.",
+        "delivery": {
+          "decision": "directplay",
+          "videoCopy": true,
+          "audioCopy": true,
+          "container": "mkv"
+        },
+        "evidence": "Thread storage: capability-evidence/ether-win-vela-lab24-srt-rendered.png.",
+        "serverReplay": {
+          "status": 200,
+          "paths": [
+            {
+              "kind": "direct",
+              "original": true,
+              "transport": "file"
+            },
+            {
+              "kind": "remux",
+              "transport": "hls"
+            }
+          ],
+          "subtitles": [
+            {
+              "codec": "subrip",
+              "language": "eng",
+              "delivery": "embedded"
+            }
+          ],
+          "selection": {
+            "status": 200,
+            "error": null,
+            "trackSelected": true,
+            "originalURLRetained": true,
+            "sourceGenerationRetained": true,
+            "selectedPathRetained": true
+          },
+          "stopStatus": 200
+        }
+      }
+    },
+    {
+      "clip": "Subtitles - VobSub.mkv",
+      "observedAt": "2026-12-10T22:55:26.265-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "Ether offered the embedded VobSub track. Selecting it in Vela failed with video conversion disabled. Original picture playback continued with subtitles off.",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-subtitles-vobsub-a.png, capability-evidence/ether-win-vela-subtitles-vobsub-b.png.",
+        "Thread storage: capability-evidence/ether-win-vela-subtitles-vobsub-selected.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8037",
+        "capabilities": "Identical to the captured playback declaration"
+      },
+      "serverReplay": {
+        "status": 200,
+        "paths": [
+          {
+            "kind": "direct",
+            "original": true,
+            "transport": "file"
+          },
+          {
+            "kind": "remux",
+            "transport": "hls"
+          }
+        ],
+        "subtitles": [
+          {
+            "codec": "vobsub",
+            "language": "en",
+            "delivery": "embedded"
+          }
+        ],
+        "stopStatus": 200,
+        "selection": {
+          "status": 422,
+          "error": {
+            "class": "playback",
+            "code": "no_compatible_path",
+            "message": "This title would need converting to play on this device, and converting video is turned off for your account. Try another version or device, or ask the server owner."
+          }
+        }
+      },
+      "lab24Retest": {
+        "observedAt": "2026-12-10T23:42:42.442-05:00",
+        "state": "renders",
+        "subtitles": "Selected during playback and rendered over the original advancing source picture.",
+        "delivery": {
+          "decision": "directplay",
+          "videoCopy": true,
+          "audioCopy": true,
+          "container": "mkv"
+        },
+        "evidence": "Thread storage: capability-evidence/ether-win-vela-lab24-vobsub-rendered.png.",
+        "serverReplay": {
+          "status": 200,
+          "paths": [
+            {
+              "kind": "direct",
+              "original": true,
+              "transport": "file"
+            },
+            {
+              "kind": "remux",
+              "transport": "hls"
+            }
+          ],
+          "subtitles": [
+            {
+              "codec": "vobsub",
+              "language": "en",
+              "delivery": "embedded"
+            }
+          ],
+          "selection": {
+            "status": 200,
+            "error": null,
+            "trackSelected": true,
+            "originalURLRetained": true,
+            "sourceGenerationRetained": true,
+            "selectedPathRetained": true
+          },
+          "stopStatus": 200
+        }
+      }
+    },
+    {
+      "clip": "VP9 Profile 2 HDR in MP4.mp4",
+      "observedAt": "2026-12-10T22:55:44.670-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR output mode unverified",
+      "audio": "AAC track delivered without re-encoding. Windows volume lowered to zero.",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Both captures show different source frames.",
+        "Thread storage: capability-evidence/ether-win-vela-vp9-profile-2-hdr-in-mp4-a.png, capability-evidence/ether-win-vela-vp9-profile-2-hdr-in-mp4-b.png."
+      ],
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa8033",
+        "capabilities": "Identical to the captured playback declaration"
+      }
+    }
+  ],
+  "interruption": {
+    "evidence": "A follow-up attempt displayed that the native player stopped responding. Vela resumed original playback after restarting the Windows app. Thread storage: capability-evidence/ether-win-vela-native-player-interrupted.png.",
+    "hevcHdr10": "A follow-up from a fresh player confirmed advancing HEVC HDR10 picture in both MKV and MP4. The display output mode remains unverified."
+  },
+  "labBuild": "0.4.0-beta.1-lab.23",
+  "negotiation": {
+    "path": "/vela/v0/negotiate",
+    "device": {
+      "appVersion": "0.3.3",
+      "platform": "windows"
+    },
+    "capabilities": "Identical to the captured playback declaration"
+  },
+  "playbackCaptureCoverage": {
+    "negotiationRequests": 54,
+    "distinctPlaybackTitles": 45
+  },
+  "lab24SubtitleRetest": {
+    "labBuild": "0.4.0-beta.1-lab.24",
+    "revision": "dd59531be",
+    "liveTrackChangeCapture": {
+      "method": "POST",
+      "path": "/vela/v0/sessions/[lab-session-id]/commands",
+      "body": {
+        "kind": "tracks",
+        "subtitleTrackId": "2",
+        "sourceGeneration": 1,
+        "seekGeneration": 1
+      },
+      "status": 200
+    }
+  }
+}

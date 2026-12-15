@@ -1,6 +1,7 @@
 package veladist
 
 import (
+	"encoding/hex"
 	"path"
 	"strings"
 
@@ -35,49 +36,37 @@ func IsImmutableStaticAsset(rel string) bool {
 	if !ok {
 		return false
 	}
-	base := path.Base(cleaned)
-	if strings.HasPrefix(base, ".") {
-		return false
-	}
-	baseLower := strings.ToLower(base)
+	return classifyStaticAsset(cleaned) == immutableAsset
+}
+
+type staticAssetRole uint8
+
+const (
+	unversionedAsset staticAssetRole = iota
+	mutableReleaseFile
+	immutableAsset
+)
+
+func classifyStaticAsset(rel string) staticAssetRole {
+	base := path.Base(rel)
 	ext := strings.ToLower(path.Ext(base))
-
-	// HTML documents and web manifests are never immutable, even if fingerprinted.
-	if ext == ".html" || ext == ".htm" || ext == ".webmanifest" {
-		return false
-	}
-	if baseLower == "manifest.json" || strings.HasSuffix(baseLower, ".manifest.json") {
-		return false
-	}
-	if ext == ".json" && (strings.HasPrefix(baseLower, "manifest-") || strings.HasPrefix(baseLower, "manifest.")) {
-		return false
-	}
-	// Service workers are always revalidated.
-	if baseLower == "sw.js" || baseLower == "service-worker.js" {
-		return false
-	}
-
-	parts := strings.Split(cleaned, "/")
-	// Stable root shell scripts and release metadata files change in place.
-	if len(parts) == 1 {
-		switch baseLower {
-		case "pwa.js", "boot-handoff.js", "routes.json", "app.version.json", "engines.json", "player-assets-manifest.json":
-			return false
-		}
+	parts := strings.Split(rel, "/")
+	if isMutableReleaseFile(base, ext, len(parts) == 1) {
+		return mutableReleaseFile
 	}
 
 	// Digest- and semver-addressed subtrees shipped by Vela releases.
 	if len(parts) >= 3 && parts[0] == "player" && hexID(parts[1], 64) {
-		return true
+		return immutableAsset
 	}
 	if len(parts) >= 4 && parts[0] == "skins" {
 		if _, err := updater.ParseVersion(parts[2]); err == nil {
-			return true
+			return immutableAsset
 		}
 	}
 
 	if ext == "" {
-		return false
+		return unversionedAsset
 	}
 	stem := strings.TrimSuffix(base, path.Ext(base))
 	if ext == ".map" {
@@ -89,6 +78,37 @@ func IsImmutableStaticAsset(rel string) bool {
 		return r == '-' || r == '.' || r == '_' || r == '@'
 	}) {
 		if isContentDigestToken(token) {
+			return immutableAsset
+		}
+	}
+	return unversionedAsset
+}
+
+func isMutableReleaseFile(base, ext string, root bool) bool {
+	if strings.HasPrefix(base, ".") {
+		return true
+	}
+	baseLower := strings.ToLower(base)
+
+	// HTML documents and web manifests are never immutable, even if fingerprinted.
+	if ext == ".html" || ext == ".htm" || ext == ".webmanifest" {
+		return true
+	}
+	if baseLower == "manifest.json" || strings.HasSuffix(baseLower, ".manifest.json") {
+		return true
+	}
+	if ext == ".json" && (strings.HasPrefix(baseLower, "manifest-") || strings.HasPrefix(baseLower, "manifest.")) {
+		return true
+	}
+	// Service workers are always revalidated.
+	if baseLower == "sw.js" || baseLower == "service-worker.js" {
+		return true
+	}
+
+	// Stable root shell scripts and release metadata files change in place.
+	if root {
+		switch baseLower {
+		case "pwa.js", "boot-handoff.js", "routes.json", "app.version.json", "engines.json", "player-assets-manifest.json":
 			return true
 		}
 	}
@@ -143,4 +163,12 @@ func isContentDigestToken(token string) bool {
 		}
 	}
 	return hasDigit && hasHexLetter
+}
+
+func hexID(s string, minimum int) bool {
+	if len(s) < minimum || len(s) > 64 || len(s)%2 != 0 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }

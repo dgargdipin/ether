@@ -24,6 +24,12 @@ var localMagic = map[uint64]string{
 	0x3434:     "nilfs2",
 }
 
+// Shared filesystems by statfs magic. virtiofs uses the FUSE magic on Linux.
+var sharedMagic = map[uint64]string{
+	0x65735546: "fuse",
+	0x01021997: "9p",
+}
+
 // Network filesystems by statfs magic, for when mountinfo is unreadable.
 var networkMagic = map[uint64]string{
 	0x6969:     "nfs",
@@ -84,6 +90,9 @@ func displayName(name string, magic uint64) string {
 		return n
 	}
 	if n, ok := networkMagic[magic]; ok {
+		return n
+	}
+	if n, ok := sharedMagic[magic]; ok {
 		return n
 	}
 	return fmt.Sprintf("unrecognised filesystem 0x%x", magic)

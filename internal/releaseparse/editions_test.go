@@ -27,7 +27,6 @@ func TestParseEdition(t *testing.T) {
 		{"Movie.1990.International.Cut.1080p.BluRay-GRP", "International Cut"},
 		{"Movie.2011.10th.Anniversary.Edition.BluRay-GRP", "Anniversary Edition"},
 		{"The.Signal.1999.1080p.BluRay.x264-GRP", ""},
-		{"Extended.Family.2020.1080p.WEB-DL-GRP", "Extended"}, // title word; accepted heuristic
 		{"DC.League.of.Super.Pets.2022.1080p.WEB-DL-GRP", ""}, // leading DC is the brand, not a cut
 		{"Show.S01E01.720p.HDTV.x264-GRP", ""},
 	}
@@ -38,6 +37,9 @@ func TestParseEdition(t *testing.T) {
 		if got := Parse(c.name).Edition; got != c.want {
 			t.Errorf("Parse(%q).Edition = %q, want %q", c.name, got, c.want)
 		}
+	}
+	if got := Parse("Extended.Family.2020.1080p.WEB-DL-GRP").Edition; got != "" {
+		t.Errorf("title word used as edition: %q", got)
 	}
 }
 

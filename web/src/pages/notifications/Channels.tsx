@@ -1,6 +1,6 @@
 import { t } from "../../i18n";
 import { Badge, Button, EmptyState, confirmDialog, toast } from "@braedonsaunders/appkit-ui";
-import { BellRing, Pencil, Plus, Send, Smartphone, Trash2, Workflow } from "lucide-react";
+import { BellRing, Pencil, Plus, Send, Trash2, Workflow } from "lucide-react";
 import { useState } from "react";
 import { Section } from "../../components/layout";
 import { apiFetch, errorMessage } from "../../lib/api";
@@ -137,7 +137,6 @@ export function Channels({
     <>
       <Section
         title={t("Channels")}
-        description={t("Alerts for playback, sources and the server.")}
         actions={
           <Button size="sm" onClick={() => edit(blankChannel(descriptors), true)}>
             <Plus size={14} /> {t("New channel")}
@@ -222,26 +221,11 @@ export function Channels({
             );
           })
         ) : (
-          <EmptyState
-            icon={<BellRing />}
-            title={t("No channels yet")}
-            description={t(
-              "Add a webhook, Discord, Slack, Telegram, email, ntfy or Gotify channel to get alerts.",
-            )}
-          />
+          <EmptyState icon={<BellRing />} title={t("No channels yet")} />
         )}
       </Section>
 
       <BrowserPush data={data} descriptors={descriptors} onChanged={onChanged} />
-      <Section
-        title={t("Alerts on your phone")}
-        description={t("Choose where you want to receive background alerts.")}
-      >
-        <div className="flex items-start gap-3 text-sm text-fg-muted">
-          <Smartphone size={18} className="mt-0.5 shrink-0" />
-          <p>{t("Use browser push, or an ntfy, Gotify, Telegram or email channel.")}</p>
-        </div>
-      </Section>
 
       {editing ? (
         <ChannelDrawer

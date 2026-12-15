@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
@@ -53,7 +54,35 @@ var (
 	errBotCheck    = errors.New("YouTube asked the resolver to sign in (bot check)")
 )
 
-type themeFlight struct{ done chan struct{} }
+type themeInputs struct {
+	show            core.RatingKey
+	name            string
+	tvdb            int64
+	resolverPath    string
+	resolverTimeout time.Duration
+}
+
+type themeFlight struct {
+	inputs   themeInputs
+	done     chan struct{}
+	obsolete bool // guarded by themeMu
+}
+
+func (s *Service) themeInputs(t core.Title, c config.Extras) themeInputs {
+	id, name := themeShow(t)
+	return themeInputs{id, name, themeTVDB(t), s.resolverThemePath(id, c), c.ResolverTimeoutOr(20 * time.Second)}
+}
+
+// observeThemeInputs invalidates in-flight work when an open sees new metadata.
+// Keep obsolete flights in the set until they finish so the concurrency limit
+// still includes work that has been superseded.
+func (s *Service) observeThemeInputs(inputs themeInputs) {
+	for f := range s.themeFlights {
+		if f.inputs.show == inputs.show && f.inputs != inputs {
+			f.obsolete = true
+		}
+	}
+}
 
 // Theme reports the cached theme container ("" when none) for a show, or the
 // show of a season/episode. With schedule (detail opens only) a miss starts or
@@ -63,23 +92,22 @@ func (s *Service) Theme(t core.Title, schedule bool) string {
 	if !s.ThemeEnabled() {
 		return ""
 	}
-	id, name := themeShow(t)
-	if id == 0 || name == "" {
+	c := s.cfg()
+	inputs := s.themeInputs(t, c)
+	if inputs.show == 0 || inputs.name == "" {
 		return ""
 	}
-	cached := s.cachedTheme(id)
-	if cached == ThemeMP3 || !schedule {
+	s.themeMu.Lock()
+	s.observeThemeInputs(inputs)
+	cached := s.cachedTheme(inputs)
+	var f *themeFlight
+	if schedule && (cached == "" || (cached == ThemeM4A && inputs.tvdb > 0)) {
+		f = s.startThemeLocked(inputs, c, cached == ThemeM4A)
+	}
+	s.themeMu.Unlock()
+	if cached != "" {
 		return cached
 	}
-	if cached == ThemeM4A {
-		// A YouTube guess is cached; replace it with the canonical Plex theme
-		// when the series has a TVDB id. The guess keeps playing meanwhile.
-		if themeTVDB(t) > 0 {
-			s.startTheme(t, true)
-		}
-		return cached
-	}
-	f := s.startTheme(t, false)
 	if f == nil || s.themeWait <= 0 {
 		return ""
 	}
@@ -96,48 +124,47 @@ func (s *Service) Theme(t core.Title, schedule bool) string {
 	case <-timer.C:
 	case <-s.themeCtx.Done():
 	}
-	return s.cachedTheme(id)
+	return s.cachedTheme(inputs)
 }
 
-// startTheme starts (or joins) the fetch for t's show. It returns nil when the
-// show is cooling down after a failure, or the concurrency bound is reached.
-func (s *Service) startTheme(t core.Title, plexOnly bool) *themeFlight {
-	id, _ := themeShow(t)
-	s.themeMu.Lock()
-	defer s.themeMu.Unlock()
-	if f := s.themeFlights[id]; f != nil {
-		return f
+// startThemeLocked starts or joins a fetch unless it is cooling down or all
+// workers are busy. The caller holds themeMu.
+func (s *Service) startThemeLocked(inputs themeInputs, c config.Extras, plexOnly bool) *themeFlight {
+	for f := range s.themeFlights {
+		if f.inputs == inputs && !f.obsolete {
+			return f
+		}
 	}
-	if s.themeCtx.Err() != nil || s.now().Before(s.themeRetry[id]) || len(s.themeFlights) >= themeMaxFlights {
+	if s.themeCtx.Err() != nil || s.now().Before(s.themeRetry[inputs]) || len(s.themeFlights) >= themeMaxFlights {
 		return nil
 	}
 	if s.themeFlights == nil {
-		s.themeFlights = map[core.RatingKey]*themeFlight{}
+		s.themeFlights = map[*themeFlight]struct{}{}
 	}
-	f := &themeFlight{done: make(chan struct{})}
-	s.themeFlights[id] = f
+	f := &themeFlight{inputs: inputs, done: make(chan struct{})}
+	s.themeFlights[f] = struct{}{}
 	s.themeWG.Add(1)
 	go func() {
 		defer s.themeWG.Done()
 		ctx, cancel := context.WithTimeout(s.themeCtx, 90*time.Second)
-		retry, err := s.fetchTheme(ctx, t, plexOnly)
+		retry, err := s.fetchTheme(ctx, f, c, plexOnly)
 		cancel()
 		s.themeMu.Lock()
-		delete(s.themeFlights, id)
-		if retry > 0 {
+		delete(s.themeFlights, f)
+		if retry > 0 && !f.obsolete && !errors.Is(err, context.Canceled) {
 			if s.themeRetry == nil || len(s.themeRetry) >= themeRetryEntries {
-				s.themeRetry = map[core.RatingKey]time.Time{}
+				s.themeRetry = map[themeInputs]time.Time{}
 			}
-			s.themeRetry[id] = s.now().Add(retry)
+			s.themeRetry[inputs] = s.now().Add(retry)
 		}
 		s.themeMu.Unlock()
 		close(f.done)
 		switch {
 		case err == nil, errors.Is(err, context.Canceled), errors.Is(err, errBotCheck):
 		case errors.Is(err, errPlexNoTheme):
-			s.log.Debug("no theme for show", "show", id, "tvdb", themeTVDB(t), "reason", err)
+			s.log.Debug("no theme for show", "show", inputs.show, "tvdb", inputs.tvdb, "reason", err)
 		default:
-			s.log.Info("theme fetch failed", "show", id, "tvdb", themeTVDB(t), "retryIn", retry.Round(time.Minute).String(), "error", err)
+			s.log.Info("theme fetch failed", "show", inputs.show, "tvdb", inputs.tvdb, "retryIn", retry.Round(time.Minute).String(), "error", err)
 		}
 	}()
 	return f
@@ -173,16 +200,14 @@ func (s *Service) ThemeEnabled() bool {
 
 func (s *Service) themeDir() string { return filepath.Join(s.cacheDir, "themes") }
 
-// plexThemePath depends only on the show, so a cached Plex theme survives
-// resolver changes.
-func (s *Service) plexThemePath(id core.RatingKey) string {
-	hash := sha256.Sum256([]byte("plex-tvthemes:" + id.String()))
+// Plex themes follow the TVDB match and survive resolver changes.
+func (s *Service) plexThemePath(inputs themeInputs) string {
+	hash := sha256.Sum256(fmt.Appendf(nil, "plex-tvthemes:%s:%d", inputs.show, inputs.tvdb))
 	return filepath.Join(s.themeDir(), hex.EncodeToString(hash[:])+".mp3")
 }
 
 // resolverThemePath is keyed by the resolver, so changing it refetches.
-func (s *Service) resolverThemePath(id core.RatingKey) string {
-	c := s.cfg()
+func (s *Service) resolverThemePath(id core.RatingKey, c config.Extras) string {
 	b, _ := json.Marshal([]any{id, c.ResolverCommand, c.ResolverArgs})
 	hash := sha256.Sum256(b)
 	return filepath.Join(s.themeDir(), hex.EncodeToString(hash[:])+".m4a")
@@ -194,29 +219,35 @@ func themeFileOK(path string) bool {
 }
 
 // cachedTheme is at most two stats; the Plex theme wins over a YouTube guess.
-func (s *Service) cachedTheme(id core.RatingKey) string {
-	if themeFileOK(s.plexThemePath(id)) {
+func (s *Service) cachedTheme(inputs themeInputs) string {
+	if inputs.tvdb > 0 && themeFileOK(s.plexThemePath(inputs)) {
 		return ThemeMP3
 	}
-	if themeFileOK(s.resolverThemePath(id)) {
+	if themeFileOK(inputs.resolverPath) {
 		return ThemeM4A
 	}
 	return ""
 }
 
 func (s *Service) ServeTheme(w http.ResponseWriter, r *http.Request, t core.Title) {
-	id, _ := themeShow(t)
-	container := s.Theme(t, false)
-	path, contentType := s.plexThemePath(id), "audio/mpeg"
-	switch container {
-	case ThemeMP3:
-	case ThemeM4A:
-		path, contentType = s.resolverThemePath(id), "audio/mp4"
-	default:
+	inputs := s.themeInputs(t, s.cfg())
+	if !s.ThemeEnabled() || inputs.show == 0 || inputs.name == "" {
 		http.NotFound(w, r)
 		return
 	}
 	s.themeMu.Lock()
+	s.observeThemeInputs(inputs)
+	container := s.cachedTheme(inputs)
+	path, contentType := s.plexThemePath(inputs), "audio/mpeg"
+	switch container {
+	case ThemeMP3:
+	case ThemeM4A:
+		path, contentType = inputs.resolverPath, "audio/mp4"
+	default:
+		s.themeMu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
 	f, err := os.Open(path)
 	s.themeMu.Unlock()
 	if err != nil {
@@ -231,22 +262,22 @@ func (s *Service) ServeTheme(w http.ResponseWriter, r *http.Request, t core.Titl
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "private, no-store")
-	http.ServeContent(w, r, "theme."+container, info.ModTime(), f)
+	// The cache path identifies the provider generation. The file attributes
+	// distinguish subsequent fills of that generation. A date alone cannot
+	// distinguish sources published within the same second.
+	etag := sha256.Sum256(fmt.Appendf(nil, "%s:%d:%d", filepath.Base(path), info.Size(), info.ModTime().UnixNano()))
+	w.Header().Set("ETag", `"`+hex.EncodeToString(etag[:])+`"`)
+	http.ServeContent(w, r, "theme."+container, time.Time{}, f)
 }
 
 // fetchTheme tries Plex's theme service by TVDB id, then (only when Plex has
 // no theme, or the series has no TVDB id) the owner's YouTube resolver. It
 // returns how long to wait before trying this show again (0 on success).
-func (s *Service) fetchTheme(ctx context.Context, t core.Title, plexOnly bool) (time.Duration, error) {
-	id, name := themeShow(t)
-	if tvdb := themeTVDB(t); tvdb > 0 {
-		err := s.fetchPlexTheme(ctx, id, tvdb)
+func (s *Service) fetchTheme(ctx context.Context, f *themeFlight, c config.Extras, plexOnly bool) (time.Duration, error) {
+	if f.inputs.tvdb > 0 {
+		err := s.fetchPlexTheme(ctx, f)
 		switch {
 		case err == nil:
-			// The canonical theme replaces any cached YouTube guess.
-			s.themeMu.Lock()
-			_ = os.Remove(s.resolverThemePath(id))
-			s.themeMu.Unlock()
 			return 0, nil
 		case !errors.Is(err, errPlexNoTheme):
 			return themeRetryTransient, err
@@ -255,7 +286,8 @@ func (s *Service) fetchTheme(ctx context.Context, t core.Title, plexOnly bool) (
 			return themeRetryAbsent, err
 		}
 	}
-	if _, ok := s.effectiveCommand(s.cfg()); !ok {
+	cmd, ok := s.effectiveCommand(c)
+	if !ok {
 		return themeRetryAbsent, errPlexNoTheme
 	}
 	s.themeMu.Lock()
@@ -264,7 +296,7 @@ func (s *Service) fetchTheme(ctx context.Context, t core.Title, plexOnly bool) (
 	if s.now().Before(paused) {
 		return paused.Sub(s.now()), errBotCheck
 	}
-	err := s.fetchResolverTheme(ctx, t, name)
+	err := s.fetchResolverTheme(ctx, f, c, cmd)
 	switch {
 	case err == nil:
 		s.themeMu.Lock()
@@ -301,9 +333,8 @@ func isBotCheck(err error) bool {
 	return strings.Contains(msg, "not a bot") || strings.Contains(msg, "confirm you're not") || strings.Contains(msg, "confirm you’re not")
 }
 
-func (s *Service) fetchPlexTheme(ctx context.Context, id core.RatingKey, tvdb int64) error {
-	target := s.plexThemePath(id)
-	src := fmt.Sprintf("%s/%d.mp3", plexThemeBase, tvdb)
+func (s *Service) fetchPlexTheme(ctx context.Context, f *themeFlight) error {
+	src := fmt.Sprintf("%s/%d.mp3", plexThemeBase, f.inputs.tvdb)
 	if _, _, _, err := extrasProxyFor(src); err != nil {
 		return err
 	}
@@ -346,55 +377,106 @@ func (s *Service) fetchPlexTheme(ctx context.Context, id core.RatingKey, tvdb in
 	if n == 0 || n > themeEntryLimit {
 		return errors.New("plex theme exceeds bound")
 	}
-	if !looksLikeMP3(tmp.Name()) {
+	if !looksLikeMP3(tmp.Name(), n) {
 		return errPlexNoTheme
 	}
-	if !s.ThemeEnabled() {
-		return errors.New("theme settings changed")
-	}
-	return os.Rename(tmp.Name(), target)
+	return s.publishTheme(ctx, f, tmp.Name(), ThemeMP3)
 }
 
-// looksLikeMP3 accepts an ID3 tag or an MPEG audio frame sync.
-func looksLikeMP3(path string) bool {
+// looksLikeMP3 checks for a complete MPEG Layer III frame at the start of
+// the audio, skipping an optional ID3v2 tag.
+func looksLikeMP3(path string, size int64) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	var b [3]byte
-	if _, err = io.ReadFull(f, b[:]); err != nil {
+
+	var header [10]byte
+	var offset int64
+	if _, err := f.ReadAt(header[:4], 0); err != nil {
 		return false
 	}
-	return bytes.Equal(b[:], []byte("ID3")) || (b[0] == 0xFF && b[1]&0xE0 == 0xE0)
+	if bytes.Equal(header[:3], []byte("ID3")) {
+		if _, err := f.ReadAt(header[:], 0); err != nil || header[3] < 2 || header[3] > 4 || header[4] == 0xff {
+			return false
+		}
+		var tagSize int64
+		for _, b := range header[6:] {
+			if b >= 0x80 {
+				return false
+			}
+			tagSize = (tagSize << 7) | int64(b)
+		}
+		offset = int64(len(header)) + tagSize
+		if header[3] == 4 && header[5]&0x10 != 0 {
+			var footer [10]byte
+			if _, err := f.ReadAt(footer[:], offset); err != nil || string(footer[:3]) != "3DI" || !bytes.Equal(footer[3:], header[3:]) {
+				return false
+			}
+			offset += int64(len(footer))
+		}
+		if _, err := f.ReadAt(header[:4], offset); err != nil {
+			return false
+		}
+	}
+
+	version := (header[1] >> 3) & 3
+	layer := (header[1] >> 1) & 3
+	bitrate := header[2] >> 4
+	sampleRate := (header[2] >> 2) & 3
+	if header[0] != 0xff || header[1]&0xe0 != 0xe0 || version == 1 || layer != 1 ||
+		bitrate == 0 || bitrate == 15 || sampleRate == 3 || header[3]&3 == 2 {
+		return false
+	}
+
+	rate := [...]int64{44100, 48000, 32000}[sampleRate]
+	frameFactor := int64(144000)
+	kbps := [...]int64{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320}[bitrate]
+	if version != 3 {
+		frameFactor = 72000
+		kbps = [...]int64{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160}[bitrate]
+		rate /= 2
+		if version == 0 {
+			rate /= 2
+		}
+	}
+	padding := int64((header[2] >> 1) & 1)
+	return size-offset >= frameFactor*kbps/rate+padding
 }
 
-// prepareThemeDir keeps the cache within 64 MiB / 256 entries before a
-// download. Fetches run concurrently, so eviction is serialised and only
-// abandoned staging files (older than any live fetch) are swept.
 func (s *Service) prepareThemeDir() (string, error) {
 	dir := s.themeDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
+	return dir, os.MkdirAll(dir, 0700)
+}
+
+// makeThemeRoom budgets for the staged file before the atomic rename.
+// The caller holds themeEvictMu through both eviction and publication.
+func (s *Service) makeThemeRoom(staged, target string) error {
+	incoming, err := os.Stat(staged)
+	if err != nil {
+		return err
 	}
-	s.themeEvictMu.Lock()
-	defer s.themeEvictMu.Unlock()
+	dir := s.themeDir()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return err
 	}
 	var files []os.FileInfo
 	var used int64
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
+		if !entry.Type().IsRegular() || entry.Name() == filepath.Base(target) {
 			continue
 		}
 		info, e := entry.Info()
-		if e != nil {
+		if errors.Is(e, os.ErrNotExist) {
 			continue
 		}
+		if e != nil {
+			return e
+		}
 		if strings.HasSuffix(entry.Name(), ".part") {
-			if s.now().Sub(info.ModTime()) > 10*time.Minute {
+			if filepath.Join(dir, entry.Name()) != staged && time.Since(info.ModTime()) > 10*time.Minute {
 				_ = os.Remove(filepath.Join(dir, entry.Name()))
 			}
 			continue
@@ -403,35 +485,26 @@ func (s *Service) prepareThemeDir() (string, error) {
 		used += info.Size()
 	}
 	sort.Slice(files, func(a, b int) bool { return files[a].ModTime().Before(files[b].ModTime()) })
-	for len(files) > 0 && (used > (64<<20)-2*themeEntryLimit || len(files) >= 256) {
+	for len(files) > 0 && (used+incoming.Size() > 64<<20 || len(files)+1 > 256) {
 		f := files[0]
 		files = files[1:]
-		s.themeMu.Lock()
 		err = os.Remove(filepath.Join(dir, f.Name()))
-		s.themeMu.Unlock()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", err
+			return err
 		}
 		used -= f.Size()
 	}
-	return dir, nil
+	return nil
 }
 
-func (s *Service) fetchResolverTheme(ctx context.Context, t core.Title, name string) error {
-	id, _ := themeShow(t)
-	target := s.resolverThemePath(id)
-	c := s.cfg()
-	cmd, ok := s.effectiveCommand(c)
-	if !ok {
-		return errors.New("theme resolver unavailable")
-	}
+func (s *Service) fetchResolverTheme(ctx context.Context, f *themeFlight, c config.Extras, cmd string) error {
 	proxy, policyEnabled, bypass, err := extrasProxyFor("https://www.youtube.com")
 	if err != nil {
 		return err
 	}
 	// Use the owner's yt-dlp-compatible resolver and arguments, including its
 	// account/network settings. Ether supplies only a bounded search query.
-	query := "ytsearch1:" + name + " opening theme song"
+	query := "ytsearch1:" + f.inputs.name + " opening theme song"
 	args := c.ResolverArgs
 	customArgs := len(args) > 0
 	if !customArgs {
@@ -512,10 +585,49 @@ func (s *Service) fetchResolverTheme(ctx context.Context, t core.Title, name str
 	if !themeFileOK(output) {
 		return errors.New("invalid theme output")
 	}
-	if !s.ThemeEnabled() || s.resolverThemePath(id) != target {
-		return errors.New("theme settings changed")
+	return s.publishTheme(ctx, f, output, ThemeM4A)
+}
+
+func (s *Service) publishTheme(ctx context.Context, f *themeFlight, staged, container string) error {
+	inputs := f.inputs
+	target := inputs.resolverPath
+	if container == ThemeMP3 {
+		target = s.plexThemePath(inputs)
 	}
-	return os.Rename(output, target)
+	s.themeEvictMu.Lock()
+	defer s.themeEvictMu.Unlock()
+	if s.themeCurrentShow != nil {
+		show, err := s.themeCurrentShow(ctx, inputs.show)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+		if show != nil && (themeTVDB(*show) != inputs.tvdb || (container == ThemeM4A && show.Title != inputs.name)) {
+			return context.Canceled
+		}
+	}
+
+	if err := s.makeThemeRoom(staged, target); err != nil {
+		return err
+	}
+
+	s.themeMu.Lock()
+	defer s.themeMu.Unlock()
+	if f.obsolete || ctx.Err() != nil || !s.ThemeEnabled() {
+		return context.Canceled
+	}
+	if container == ThemeM4A {
+		c := s.cfg()
+		if s.resolverThemePath(inputs.show, c) != inputs.resolverPath || c.ResolverTimeoutOr(20*time.Second) != inputs.resolverTimeout {
+			return context.Canceled
+		}
+	}
+	if err := os.Rename(staged, target); err != nil {
+		return err
+	}
+	if container == ThemeMP3 {
+		_ = os.Remove(inputs.resolverPath)
+	}
+	return nil
 }
 
 // Close cancels and joins background extras work and its media subprocesses.

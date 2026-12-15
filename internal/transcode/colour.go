@@ -141,7 +141,7 @@ func toneMapPaths(f features, hw core.HWAccel) []string {
 	if f.hasFilter("tonemapx") {
 		out = append(out, "tonemapx")
 	}
-	if f.hasFilter("tonemap_opencl") {
+	if f.canOpenCLToneMap() {
 		out = append(out, "opencl")
 	}
 	if hw.Name == AccelVideoToolbox && (f.hasFilter("tonemap_videotoolbox") || f.hasFilter("scale_vt")) {

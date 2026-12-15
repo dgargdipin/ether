@@ -181,8 +181,42 @@ func TestAcclaimedAndTopGenreRows(t *testing.T) {
 		return x.Type == core.TypeMovie && anyShared(normGenres(x.Genres), []string{"Science Fiction"})
 	}, "top-rated sci-fi")
 	_, m = lensModel(t, func(*harness, int64) {})
-	if shown(m, KindAcclaimed)+shown(m, KindTopGenre) != 0 {
-		t.Fatal("personal lenses without history")
+	if shown(m, KindAcclaimed) == 0 || shown(m, KindTopGenre) == 0 {
+		t.Fatal("acclaimed and top-rated genre rows should fill without history")
+	}
+}
+
+func TestEveryonePreviewAcclaimedWithNoVoteCounts(t *testing.T) {
+	h := newHarness(t, func(opts *Options) {
+		cat := opts.Catalog.(*fakeCatalog)
+		for key, title := range cat.titles {
+			title.VoteCount = 0
+			cat.titles[key] = title
+		}
+	})
+	<-h.e.request(genericID).done
+	for _, kind := range []string{KindAcclaimed, KindShowcase, KindTopGenre} {
+		t.Run(kind, func(t *testing.T) {
+			row := prow(kind, core.PlacementPinned, 1)
+			result, err := h.e.PreviewPageRow(t.Context(), nil, core.PageHome, core.RowPreviewRequest{Row: row})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Total == 0 {
+				t.Fatalf("Everyone preview should contain titles: %+v", result.Rows)
+			}
+			collectionRows, err := h.e.rawEtherTitles(t.Context(), nil, row.Source, "", core.CollectionSpec{})
+			if err != nil || len(collectionRows) == 0 {
+				t.Fatalf("built-in collection preview returned %d rows: %v", len(collectionRows), err)
+			}
+			for _, r := range result.Rows {
+				for _, title := range r.Items {
+					if title.Rating < 7 || title.VoteCount != 0 {
+						t.Fatalf("unexpected title in preview: %+v", title)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -308,8 +342,8 @@ func TestSeriesLensRows(t *testing.T) {
 	}
 	_, m = lensModel(t, func(*harness, int64) {})
 	for _, kind := range []string{KindStartNew, KindBinge, KindLimited, KindAiringTaste} {
-		if len(rowsOfKind(m, kind)) != 0 {
-			t.Fatalf("%s for a viewer with no history", kind)
+		if shown(m, kind) == 0 {
+			t.Fatalf("%s should fill for a viewer with no history", kind)
 		}
 	}
 }

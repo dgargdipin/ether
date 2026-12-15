@@ -28,7 +28,7 @@ import {
   TestButton,
   type TestState,
 } from "../../components/fields";
-import { Section } from "../../components/layout";
+import { Section, SubtabNav } from "../../components/layout";
 import { SortableList } from "../../components/Sortable";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -40,6 +40,7 @@ import type {
   ClientIdentityConfig,
   Indexer,
   IndexerProtocol,
+  IndexerStatus,
   PluginIndexerRow,
   SiteDefinition,
   SiteTestResult,
@@ -144,16 +145,29 @@ function IndexerRequestSummary({
                 time: relativeTime(new Date(reset * 1000)),
               })
             : cap > 0
-              ? tn(cap, "{count} API request a day", "{count} API requests a day")
+              ? formatDailyLimitLabel(cap)
               : t("Automatic limits")}
         {sourceNote ? ` · ${sourceNote}` : ""}
-        {usage.retryAt
+        {usage.enabled && usage.retryAt
           ? ` · ${t("Retries {time}", { time: relativeTime(new Date(usage.retryAt * 1000)) })}`
           : ""}
       </p>
     </div>
   );
 }
+
+type LiveIndexerStatus = Partial<
+  Pick<
+    IndexerStatus,
+    | "id"
+    | "indexer"
+    | "pausedUntil"
+    | "retryAt"
+    | "hitsRemaining"
+    | "grabsRemaining"
+    | "missingDefinition"
+  >
+>;
 
 /** A row's live search status from the dashboard: paused, waiting or capped. */
 function LiveStatusBadge({
@@ -162,7 +176,7 @@ function LiveStatusBadge({
   unlimitedDailyLimit,
   dailyGrabs,
 }: {
-  s: Record<string, unknown> | undefined;
+  s: LiveIndexerStatus | undefined;
   dailyLimit: number;
   unlimitedDailyLimit?: boolean;
   dailyGrabs: number;
@@ -395,6 +409,7 @@ export function IndexerList({
   } | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [params, setParams] = useSearchParams();
+  const definitionsTab = params.get("section") === "definitions";
   const rulesLinked = params.get("identity") === "1";
   function closeRules() {
     setRulesOpen(false);
@@ -435,10 +450,6 @@ export function IndexerList({
     () => new Set(indexers.filter(isBuiltin).map((ix) => ix.definition ?? "")),
     [indexers],
   );
-  const status = dashboard?.sections?.indexers;
-  const live = Array.isArray(status) ? status.filter(isPlainObject) : [];
-  const statFor = (ix: { id: string; name: string }) =>
-    live.find((s) => s.indexer === ix.name || s.id === ix.id);
   const usageFor = (ix: { id: string }) =>
     requestUsage.data?.indexers?.find((row) => row.id === ix.id);
   const notifyDefinitionsChanged = () => {
@@ -448,6 +459,26 @@ export function IndexerList({
 
   const order = searchOrder.data;
   const rows = useMemo(() => mergeIndexerRows(indexers, order), [indexers, order]);
+  const status = dashboard?.sections?.indexers;
+  const live: LiveIndexerStatus[] = Array.isArray(status) ? status.filter(isPlainObject) : [];
+  const liveByID = new Map<string, LiveIndexerStatus>();
+  const liveByName = new Map<string, LiveIndexerStatus | undefined>();
+  for (const entry of live) {
+    if (entry.id) liveByID.set(entry.id, entry);
+    if (entry.indexer) {
+      liveByName.set(entry.indexer, liveByName.has(entry.indexer) ? undefined : entry);
+    }
+  }
+  const nameCounts = new Map<string, number>();
+  for (const { name } of [...indexers, ...(order?.plugins ?? [])]) {
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+  const statFor = (ix: { id: string; name: string }) => {
+    const byID = liveByID.get(ix.id);
+    if (byID) return byID;
+    const legacy = liveByName.get(ix.name);
+    if (legacy && !legacy.id && nameCounts.get(ix.name) === 1) return legacy;
+  };
   const pluginsById = useMemo(() => {
     const raw = pluginsQuery.data;
     const list = Array.isArray(raw) ? raw : (raw?.plugins ?? []);
@@ -495,6 +526,7 @@ export function IndexerList({
     if (!saving) setEditing(null);
   };
   const addSite = (def: SiteDefinition) => {
+    if (definitionsTab) setParams({});
     setInstalled(def);
     open(indexers.length, blankSiteIndexer(def, newPriority()));
   };
@@ -653,228 +685,240 @@ export function IndexerList({
 
   return (
     <>
-      {needsDebrid ? (
-        <Alert variant="info" role="status">
-          <AlertDescription>
-            {t("Torrent indexers need a debrid account to stream from.")}{" "}
-            <Link to="/sources/debrid" className="font-medium underline underline-offset-2">
-              {t("Add a debrid provider")}
-            </Link>
-          </AlertDescription>
-        </Alert>
-      ) : null}
-      <IdentityRulesCard
-        rules={identityRules}
-        defaultUserAgent={defaultUserAgent}
-        onOpen={() => setRulesOpen(true)}
+      <SubtabNav
+        ariaLabel={t("Indexers")}
+        active={definitionsTab ? "definitions" : "indexers"}
+        onSelect={(key) => setParams(key === "definitions" ? { section: key } : {})}
+        tabs={[
+          { key: "indexers", label: t("Indexers") },
+          { key: "definitions", label: t("Site definitions") },
+        ]}
       />
-      <Section
-        id="sources-indexers"
-        title={t("Indexers")}
-        description={t(
-          "Searched in order when someone presses Play. Ether follows each service's limits automatically.",
-        )}
-        actions={
-          <ActionMenu
-            label={t("Add indexer")}
-            variant="default"
-            size="sm"
-            items={[
-              {
-                key: "site",
-                label: t("Site…"),
-                icon: Globe,
-                onSelect: () => {
-                  setEditing(null);
-                  setPicking(true);
-                },
-              },
-              {
-                key: "newznab",
-                label: t("Newznab or Torznab URL…"),
-                icon: Link2,
-                onSelect: () => open(indexers.length, blankIndexer(indexers.length)),
-              },
-              {
-                key: "stremio",
-                label: t("Stremio addon URL…"),
-                icon: Puzzle,
-                onSelect: () => open(indexers.length, blankStremioIndexer(indexers.length)),
-              },
-              {
-                key: "zilean",
-                label: t("Zilean instance…"),
-                icon: Server,
-                onSelect: () => open(indexers.length, blankZileanIndexer(indexers.length)),
-              },
-            ]}
-          >
-            <Plus size={14} /> {t("Add indexer")}
-          </ActionMenu>
-        }
-        bodyClassName="space-y-3 p-4"
-      >
-        {rows.length === 0 ? (
-          <EmptyState
-            icon={<Search />}
-            title={t("No indexers")}
-            description={t(
-              "Add a site, a Newznab or Torznab indexer, a Stremio addon or a Zilean instance so Ether can find releases.",
-            )}
+      {!definitionsTab ? (
+        <>
+          {needsDebrid ? (
+            <Alert variant="info" role="status">
+              <AlertDescription>
+                {t("Torrent indexers need a debrid account to stream from.")}{" "}
+                <Link to="/sources/debrid" className="font-medium underline underline-offset-2">
+                  {t("Add a debrid provider")}
+                </Link>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+          <IdentityRulesCard
+            rules={identityRules}
+            defaultUserAgent={defaultUserAgent}
+            onOpen={() => setRulesOpen(true)}
           />
-        ) : (
-          <SortableList
-            items={rows}
-            getId={(row) => row.id}
-            className="space-y-3"
-            onReorder={(next) => void saveOrder(next)}
-            canDrag={(row) => !isFileSource(row.id)}
-            renderItem={(row, handle, i) => {
-              const order = (
-                <OrderButtons
-                  label={row.kind === "plugin" ? row.source.name : indexerName(row.ix, i)}
-                  i={i}
-                  n={rows.length}
-                  onMove={(d) => void move(i, d)}
-                  disabled={isFileSource(row.id)}
-                />
-              );
-              if (row.kind === "plugin") {
-                const source = row.source;
-                const usage = usageFor(source);
-                const test = tests[source.id];
-                return (
-                  <PluginIndexerCard
-                    source={source}
-                    position={i + 1}
-                    plugin={pluginsById.get(source.plugin)}
-                    details={usage ? <IndexerRequestSummary usage={usage} /> : null}
-                    status={<LiveStatusBadge s={statFor(source)} dailyLimit={0} dailyGrabs={0} />}
-                    tested={
-                      test?.status === "ok"
-                        ? { ok: true, message: test.message }
-                        : test?.status === "fail"
-                          ? { ok: false, message: test.message }
-                          : undefined
-                    }
-                    order={order}
-                    handle={handle}
-                    onEdit={() => {
-                      setError(null);
-                      setPluginEditing({ source, enabled: source.enabled });
-                    }}
-                  />
-                );
-              }
-              const ix = row.ix;
-              const s = statFor(ix);
-              const label = indexerName(ix, i);
-              const usage = usageFor(ix);
-              const site = isBuiltin(ix);
-              const def = site ? defFor(ix) : undefined;
-              const tested = site ? statusFor(ix) : undefined;
-              return (
-                <SourceCard
-                  name={label}
-                  position={i + 1}
-                  logo={isStremio(ix) ? <StremioMark /> : undefined}
-                  description={
-                    <div className="space-y-1">
-                      <p>
-                        {[
-                          i === 0 ? t("Searched first") : t("Priority {number}", { number: i + 1 }),
-                          site && ix.url ? hostOf(ix.url) : "",
-                          site && def && def.name !== label
-                            ? t("{name} definition", { name: def.name })
-                            : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </p>
-                      {usage?.last24Hours ? (
-                        <IndexerRequestSummary usage={usage} prowlarrImport={ix.prowlarrImport} />
-                      ) : ix.prowlarrImport ? (
-                        <p className="text-xs text-fg-subtle">
-                          {formatDailyLimitLabel(ix.dailyLimit, ix.unlimitedDailyLimit)}
-                          {" · "}
-                          {prowlarrLimitMatches(
-                            ix.dailyLimit,
-                            ix.unlimitedDailyLimit,
-                            ix.prowlarrImport,
-                          )
-                            ? t("Synced from Prowlarr")
-                            : t("Set on this indexer")}
-                        </p>
-                      ) : null}
-                    </div>
-                  }
-                  meta={
-                    <>
-                      {site ? (
-                        <>
-                          <Badge variant="outline">{siteKindLabel(ix.protocol)}</Badge>
-                          {(definitions && !def) || s?.missingDefinition === true ? (
-                            <Badge variant="destructive">{t("Definition missing")}</Badge>
-                          ) : null}
-                          {tested ? (
-                            <Badge
-                              variant={tested.ok ? "success" : "destructive"}
-                              title={tested.message}
-                            >
-                              {tested.ok ? t("Test passed") : t("Test failed")}
-                            </Badge>
-                          ) : null}
-                        </>
-                      ) : isStremio(ix) ? (
-                        <>
-                          <Badge variant="outline">{t("Stremio addon")}</Badge>
-                          {ix.useAddonOrder ? (
-                            <Badge variant="outline">{t("Add-on order")}</Badge>
-                          ) : null}
-                        </>
-                      ) : isZilean(ix) ? (
-                        <Badge variant="outline">{t("Zilean")}</Badge>
-                      ) : (
-                        <Badge variant="outline">{protocolLabel(ix)}</Badge>
-                      )}
-                      {isFileSource(ix.id) ? (
-                        <Badge variant="outline">{t("From the sources file")}</Badge>
-                      ) : null}
-                      {!ix.enabled ? <Badge variant="secondary">{t("Disabled")}</Badge> : null}
-                      <LiveStatusBadge
-                        s={s}
-                        dailyLimit={ix.dailyLimit}
-                        unlimitedDailyLimit={ix.unlimitedDailyLimit}
-                        dailyGrabs={ix.dailyGrabs}
-                      />
-                    </>
-                  }
-                  order={order}
-                  handle={isFileSource(ix.id) ? undefined : handle}
-                  fileLocked={isFileSource(ix.id)}
-                  editLabel={
-                    isFileSource(ix.id)
-                      ? t("View {name}", { name: label })
-                      : t("Edit {name}", { name: label })
-                  }
-                  onEdit={() => open(row.index, ix)}
-                />
-              );
-            }}
-          />
-        )}
-      </Section>
+          <Section
+            id="sources-indexers"
+            title={t("Indexers")}
 
-      <SiteDefinitions
-        cfg={cfg}
-        definitions={definitions}
-        definitionsError={sites.error}
-        inUse={inUse}
-        onAdd={addSite}
-        onUpload={() => setUploading("install")}
-        onConfigSaved={() => config.reload()}
-        onDefinitionsChanged={notifyDefinitionsChanged}
-      />
+            actions={
+              <ActionMenu
+                label={t("Add indexer")}
+                variant="default"
+                size="sm"
+                items={[
+                  {
+                    key: "site",
+                    label: t("Site…"),
+                    icon: Globe,
+                    onSelect: () => {
+                      setEditing(null);
+                      setPicking(true);
+                    },
+                  },
+                  {
+                    key: "newznab",
+                    label: t("Newznab or Torznab URL…"),
+                    icon: Link2,
+                    onSelect: () => open(indexers.length, blankIndexer(indexers.length)),
+                  },
+                  {
+                    key: "stremio",
+                    label: t("Stremio addon URL…"),
+                    icon: Puzzle,
+                    onSelect: () => open(indexers.length, blankStremioIndexer(indexers.length)),
+                  },
+                  {
+                    key: "zilean",
+                    label: t("Zilean instance…"),
+                    icon: Server,
+                    onSelect: () => open(indexers.length, blankZileanIndexer(indexers.length)),
+                  },
+                ]}
+              >
+                <Plus size={14} /> {t("Add indexer")}
+              </ActionMenu>
+            }
+            bodyClassName="space-y-3 p-4"
+          >
+            {rows.length === 0 ? (
+              <EmptyState icon={<Search />} title={t("No indexers")} />
+            ) : (
+              <SortableList
+                items={rows}
+                getId={(row) => row.id}
+                className="space-y-3"
+                onReorder={(next) => void saveOrder(next)}
+                canDrag={(row) => !isFileSource(row.id)}
+                renderItem={(row, handle, i) => {
+                  const order = (
+                    <OrderButtons
+                      label={row.kind === "plugin" ? row.source.name : indexerName(row.ix, i)}
+                      i={i}
+                      n={rows.length}
+                      onMove={(d) => void move(i, d)}
+                      disabled={isFileSource(row.id)}
+                    />
+                  );
+                  if (row.kind === "plugin") {
+                    const source = row.source;
+                    const usage = usageFor(source);
+                    const test = tests[source.id];
+                    return (
+                      <PluginIndexerCard
+                        source={source}
+                        position={i + 1}
+                        plugin={pluginsById.get(source.plugin)}
+                        details={usage ? <IndexerRequestSummary usage={usage} /> : null}
+                        status={
+                          <LiveStatusBadge s={statFor(source)} dailyLimit={0} dailyGrabs={0} />
+                        }
+                        tested={
+                          test?.status === "ok"
+                            ? { ok: true, message: test.message }
+                            : test?.status === "fail"
+                              ? { ok: false, message: test.message }
+                              : undefined
+                        }
+                        order={order}
+                        handle={handle}
+                        onEdit={() => {
+                          setError(null);
+                          setPluginEditing({ source, enabled: source.enabled });
+                        }}
+                      />
+                    );
+                  }
+                  const ix = row.ix;
+                  const s = statFor(ix);
+                  const label = indexerName(ix, i);
+                  const usage = usageFor(ix);
+                  const site = isBuiltin(ix);
+                  const def = site ? defFor(ix) : undefined;
+                  const tested = site ? statusFor(ix) : undefined;
+                  return (
+                    <SourceCard
+                      name={label}
+                      position={i + 1}
+                      logo={isStremio(ix) ? <StremioMark /> : undefined}
+                      description={
+                        <div className="space-y-1">
+                          <p>
+                            {[
+                              i === 0
+                                ? t("Searched first")
+                                : t("Priority {number}", { number: i + 1 }),
+                              site && ix.url ? hostOf(ix.url) : "",
+                              site && def && def.name !== label
+                                ? t("{name} definition", { name: def.name })
+                                : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </p>
+                          {usage?.last24Hours ? (
+                            <IndexerRequestSummary
+                              usage={usage}
+                              prowlarrImport={ix.prowlarrImport}
+                            />
+                          ) : ix.prowlarrImport ? (
+                            <p className="text-xs text-fg-subtle">
+                              {formatDailyLimitLabel(ix.dailyLimit, ix.unlimitedDailyLimit)}
+                              {" · "}
+                              {prowlarrLimitMatches(
+                                ix.dailyLimit,
+                                ix.unlimitedDailyLimit,
+                                ix.prowlarrImport,
+                              )
+                                ? t("Synced from Prowlarr")
+                                : t("Set on this indexer")}
+                            </p>
+                          ) : null}
+                        </div>
+                      }
+                      meta={
+                        <>
+                          {site ? (
+                            <>
+                              <Badge variant="outline">{siteKindLabel(ix.protocol)}</Badge>
+                              {(definitions && !def) || s?.missingDefinition === true ? (
+                                <Badge variant="destructive">{t("Definition missing")}</Badge>
+                              ) : null}
+                              {tested ? (
+                                <Badge
+                                  variant={tested.ok ? "success" : "destructive"}
+                                  title={tested.message}
+                                >
+                                  {tested.ok ? t("Test passed") : t("Test failed")}
+                                </Badge>
+                              ) : null}
+                            </>
+                          ) : isStremio(ix) ? (
+                            <>
+                              <Badge variant="outline">{t("Stremio addon")}</Badge>
+                              {ix.useAddonOrder ? (
+                                <Badge variant="outline">{t("Add-on order")}</Badge>
+                              ) : null}
+                            </>
+                          ) : isZilean(ix) ? (
+                            <Badge variant="outline">{t("Zilean")}</Badge>
+                          ) : (
+                            <Badge variant="outline">{protocolLabel(ix)}</Badge>
+                          )}
+                          {isFileSource(ix.id) ? (
+                            <Badge variant="outline">{t("From the sources file")}</Badge>
+                          ) : null}
+                          {!ix.enabled ? <Badge variant="secondary">{t("Disabled")}</Badge> : null}
+                          {ix.enabled ? (
+                            <LiveStatusBadge
+                              s={s}
+                              dailyLimit={ix.dailyLimit}
+                              unlimitedDailyLimit={ix.unlimitedDailyLimit}
+                              dailyGrabs={ix.dailyGrabs}
+                            />
+                          ) : null}
+                        </>
+                      }
+                      order={order}
+                      handle={isFileSource(ix.id) ? undefined : handle}
+                      fileLocked={isFileSource(ix.id)}
+                      editLabel={
+                        isFileSource(ix.id)
+                          ? t("View {name}", { name: label })
+                          : t("Edit {name}", { name: label })
+                      }
+                      onEdit={() => open(row.index, ix)}
+                    />
+                  );
+                }}
+              />
+            )}
+          </Section>
+        </>
+      ) : (
+        <SiteDefinitions
+          definitions={definitions}
+          definitionsError={sites.error}
+          inUse={inUse}
+          onAdd={addSite}
+          onUpload={() => setUploading("install")}
+          onDefinitionsChanged={notifyDefinitionsChanged}
+        />
+      )}
 
       <UploadDrawer
         open={uploading !== null}
@@ -891,7 +935,7 @@ export function IndexerList({
         open={picking}
         onClose={() => setPicking(false)}
         title={t("Add a site")}
-        description={t("Pick the site's definition. Its settings come next.")}
+
         size="lg"
       >
         {sites.error ? (
@@ -968,6 +1012,7 @@ export function IndexerList({
                         ? { ...draft, url: normalizeAddonUrl(draft.url), protocol: "torrent" }
                         : draft,
                     );
+                    void requestUsage.reload();
                     return { ...res, detail: formatIndexerTestDiagnostic(res) };
                   })
                 }
@@ -988,8 +1033,14 @@ export function IndexerList({
             {builtin && siteTest.result ? <SiteTestResults result={siteTest.result} /> : null}
             {builtin ? (
               <SettingsSection title={t("Site")}>
-                <TextRow label={t("Name")} value={draft.name} onChange={(v) => set({ name: v })} />
                 <TextRow
+                  setting="indexer-name"
+                  label={t("Name")}
+                  value={draft.name}
+                  onChange={(v) => set({ name: v })}
+                />
+                <TextRow
+                  setting="indexer-site-address"
                   label={t("Site address")}
                   type="url"
                   value={draft.url}
@@ -1004,6 +1055,7 @@ export function IndexerList({
                 />
                 {draftDef ? <SiteDefinitionRow def={draftDef} /> : null}
                 <SettingsRow
+                  setting="indexer-protocol"
                   title={t("Protocol")}
                   description={
                     isTorrent(draft)
@@ -1015,8 +1067,14 @@ export function IndexerList({
               </SettingsSection>
             ) : stremio ? (
               <SettingsSection title={t("Addon")}>
-                <TextRow label={t("Name")} value={draft.name} onChange={(v) => set({ name: v })} />
                 <TextRow
+                  setting="indexer-name"
+                  label={t("Name")}
+                  value={draft.name}
+                  onChange={(v) => set({ name: v })}
+                />
+                <TextRow
+                  setting="indexer-addon-url"
                   label={t("Addon URL")}
                   type="url"
                   value={draft.url}
@@ -1028,6 +1086,7 @@ export function IndexerList({
                   onChange={(v) => set({ url: v })}
                 />
                 <BoolRow
+                  setting="indexer-addon-order"
                   label={t("Use the add-on's order")}
                   help={t(
                     "Keep this add-on's result order instead of re-ranking with the quality profile. Compatibility, language, reject and health rules still apply, and indexer order places this source among other indexers.",
@@ -1054,8 +1113,14 @@ export function IndexerList({
               </SettingsSection>
             ) : zilean ? (
               <SettingsSection title={t("Instance")}>
-                <TextRow label={t("Name")} value={draft.name} onChange={(v) => set({ name: v })} />
                 <TextRow
+                  setting="indexer-name"
+                  label={t("Name")}
+                  value={draft.name}
+                  onChange={(v) => set({ name: v })}
+                />
+                <TextRow
+                  setting="indexer-instance-url"
                   label={t("Instance URL")}
                   type="url"
                   value={draft.url}
@@ -1070,6 +1135,7 @@ export function IndexerList({
             ) : (
               <SettingsSection title={t("Connection")}>
                 <SettingsRow
+                  setting="indexer-protocol"
                   title={t("Protocol")}
                   description={
                     isTorrent(draft)
@@ -1086,8 +1152,14 @@ export function IndexerList({
                     />
                   }
                 />
-                <TextRow label={t("Name")} value={draft.name} onChange={(v) => set({ name: v })} />
                 <TextRow
+                  setting="indexer-name"
+                  label={t("Name")}
+                  value={draft.name}
+                  onChange={(v) => set({ name: v })}
+                />
+                <TextRow
+                  setting="indexer-url"
                   label={t("URL")}
                   type="url"
                   value={draft.url}
@@ -1096,7 +1168,7 @@ export function IndexerList({
                   error={errors.url}
                   onChange={(v) => set({ url: v })}
                 />
-                <SettingsRow stacked title={t("API key")}>
+                <SettingsRow setting="indexer-api-key" stacked title={t("API key")}>
                   <SecretInput
                     ariaLabel={t("API key")}
                     value={draft.apiKey}
@@ -1126,6 +1198,7 @@ export function IndexerList({
               reveal={fileLocked || Boolean(errors.id) || Boolean(errors.dailyLimit)}
             >
               <TextRow
+                setting="indexer-source-id"
                 label={t("Source ID")}
                 value={draft.id}
                 readOnly={!isNew}
@@ -1133,6 +1206,7 @@ export function IndexerList({
                 error={errors.id}
               />
               <NumRow
+                setting="indexer-priority"
                 label={t("Priority")}
                 value={draft.priority}
                 onChange={(priority) => set({ priority })}
@@ -1146,6 +1220,7 @@ export function IndexerList({
                   )}
                 >
                   <SettingsRow
+                    setting="indexer-language"
                     title={t("Language")}
                     description={t("Automatic uses the site's own language, when it declares one.")}
                     control={
@@ -1176,6 +1251,9 @@ export function IndexerList({
                 <DailyLimitField
                   dailyLimit={draft.dailyLimit}
                   unlimitedDailyLimit={draft.unlimitedDailyLimit}
+                  usedToday={
+                    draftUsage ? draftUsage.today.hits + draftUsage.today.grabs : undefined
+                  }
                   prowlarrImport={draft.prowlarrImport}
                   error={errors.dailyLimit}
                   disabled={fileLocked}
@@ -1191,6 +1269,7 @@ export function IndexerList({
                 />
                 {stremio ? null : (
                   <NumRow
+                    setting="indexer-daily-grabs"
                     label={
                       isTorrent(draft) ? t("Torrent downloads per day") : t("NZB downloads per day")
                     }
@@ -1207,6 +1286,7 @@ export function IndexerList({
               {builtin || stremio ? null : (
                 <SettingsSection title={t("Timeouts")}>
                   <SettingsRow
+                    setting="indexer-request-timeout"
                     title={t("Request timeout (seconds)")}
                     description={
                       errors.timeoutSeconds ? (
@@ -1247,7 +1327,13 @@ export function IndexerList({
               )}
               {builtin || stremio ? null : (
                 <SettingsSection title={t("Categories")}>
+                  {order?.animeOnly?.includes(draft.id) ? (
+                    <p className="px-4 py-2 text-sm text-fg-muted">
+                      {t("Anime only: Ether skips this source for other titles")}
+                    </p>
+                  ) : null}
                   <SettingsRow
+                    setting="indexer-movie-categories"
                     stacked
                     title={t("Movie categories")}
                     description={t(
@@ -1264,6 +1350,7 @@ export function IndexerList({
                     />
                   </SettingsRow>
                   <SettingsRow
+                    setting="indexer-tv-categories"
                     stacked
                     title={t("TV categories")}
                     description={t("Empty uses the standard TV categories.")}
@@ -1384,6 +1471,7 @@ export function AddonStreamsSection() {
   return (
     <SettingsSection title={t("Add-on streams")}>
       <BoolRow
+        setting="addon-streams-open-links"
         label={t("Let availability checks open add-on streams")}
         value={draft}
         help={t(

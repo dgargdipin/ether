@@ -46,6 +46,13 @@ func (e *Engine) segment(ctx context.Context, r *release, pf *postedFile, i int,
 		prio = core.PriorityPrefetch
 	}
 	seg, err := e.segmentRaw(ctx, r, pf, i, prio, fo)
+	if fo.onMissing != nil && isMissing(err) && ctx.Err() == nil && fo.onMissing() && fo.repairProgress != nil {
+		report := fo.repairProgress
+		fo.repairProgress = func(pf *postedFile, slot int, event core.RepairEvent) core.RepairWindow {
+			event.PreparingAhead = true
+			return report(pf, slot, event)
+		}
+	}
 	if fo.noRepair || !e.repairOptions().Enabled {
 		return seg, err
 	}
@@ -68,7 +75,9 @@ func (e *Engine) repairFailedSegment(ctx context.Context, r *release, pf *posted
 	return nil, err
 }
 func repairErasure(err error) bool {
-	return errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrArticleCorrupt) || errors.Is(err, ErrCorrupt)
+	var alternateErr alternateUnavailable
+	return errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrArticleCorrupt) ||
+		errors.Is(err, ErrCorrupt) || errors.As(err, &alternateErr)
 }
 
 func (r *release) repairParity(pf *postedFile) bool {
@@ -102,96 +111,28 @@ func (e *Engine) warmRepair(r *release, releaseID string) {
 		defer r.repairMu.Unlock()
 		ctx, cancel := context.WithTimeout(e.ctx, 2*time.Second)
 		defer cancel()
-		e.prepareRepair(ctx, r, core.PriorityReadahead, fetchOpts{cacheID: releaseID, noRepair: true})
+		e.prepareRepair(ctx, r, core.PriorityReadahead, fetchOpts{cacheID: releaseID, noRepair: true}, nil, true)
 	})
 }
 
 // prepareRepair reads bounded metadata. Small recovery probes may choose
 // summary equations in advance. Caller holds r.repairMu.
-func (e *Engine) prepareRepair(ctx context.Context, r *release, prio core.Priority, fo fetchOpts) *repairSession {
-	if r.repair != nil {
-		return r.repair
+func (e *Engine) prepareRepair(ctx context.Context, r *release, prio core.Priority, fo fetchOpts, target *postedFile, warm bool) *repairSession {
+	old := r.repair
+	if old != nil {
+		if _, covers := old.blocksByFile[target]; target == nil || covers {
+			return old
+		}
 	}
 	fo.noRepair = true
-	set := r.loadPar2(ctx, prio, fo, r.par2IndexFile())
-	if set == nil {
-		return nil
+	metadataBytes := int64(repairMetadataBytes)
+	if warm {
+		metadataBytes = 4 << 20
 	}
-	var layout *par2.Layout
-	for id := range set.Main {
-		l, err := set.RecoveryLayout(id, repairMaxSlice)
-		if err == nil {
-			if layout != nil {
-				return nil
-			}
-			layout = l
-		}
-	}
+	fo.allowance = newRepairAllowance(metadataBytes)
+	layout, files, aliases := e.findRepairLayout(ctx, r, prio, fo, target, warm)
 	if layout == nil {
 		return nil
-	}
-	files := map[par2.ID]*postedFile{}
-	usedFiles := map[*postedFile]bool{}
-	probed := map[*postedFile]bool{}
-	identified := map[*postedFile]*par2.File{}
-	for _, b := range layout.Blocks {
-		if files[b.File.ID] != nil {
-			continue
-		}
-		var match *postedFile
-		for _, pf := range r.files {
-			if pf.Name() == b.File.BaseName() {
-				if match != nil {
-					return nil
-				}
-				match = pf
-			}
-		}
-		if match == nil {
-			// Resolve unmatched obfuscated files in one bounded parallel batch.
-			// Serial per-file header requests leave most NNTP connections idle.
-			var candidates []*postedFile
-			for _, pf := range r.files {
-				if probed[pf] || usedFiles[pf] || r.repairParity(pf) || (pf.SizeKnown() && pf.Size() != b.File.Length) {
-					continue
-				}
-				if len(probed) >= max(1, e.opts.MaxProbes) {
-					break
-				}
-				probed[pf] = true
-				candidates = append(candidates, pf)
-			}
-			ids := make([]*par2.File, len(candidates))
-			builder := &builder{e: e, rel: r}
-			if err := builder.parallel(ctx, len(candidates), func(ctx context.Context, i int) error {
-				head, err := e.segmentRaw(ctx, r, candidates[i], 0, prio, fo)
-				if err == nil {
-					ids[i] = identifyByPar2(set, candidates[i], head)
-				}
-				return nil
-			}); err != nil {
-				return nil
-			}
-			for i, id := range ids {
-				if id != nil {
-					identified[candidates[i]] = id
-					builder.nameFromPar2(candidates[i], id)
-				}
-			}
-			for pf, id := range identified {
-				if id.ID == b.File.ID {
-					if match != nil {
-						return nil
-					}
-					match = pf
-				}
-			}
-		}
-		if match == nil || usedFiles[match] {
-			return nil
-		}
-		usedFiles[match] = true
-		files[b.File.ID] = match
 	}
 	rows := min(16, int((64<<20)/layout.SliceSize), max(0, e.repairOptions().SummaryRows))
 	if e.repairOptions().AdaptiveSummaries {
@@ -208,15 +149,19 @@ func (e *Engine) prepareRepair(ctx context.Context, r *release, prio core.Priori
 		fixedLimit = int((32 << 20) / layout.SliceSize)
 		reserve += 32 << 20
 	}
-	if e.repairMemory.Load()+reserve > repairMemoryBudget {
+	delta := reserve
+	if old != nil {
+		delta -= old.reserved
+	}
+	if e.repairMemory.Load()+delta > repairMemoryBudget {
 		e.pruneIdleRepair(r)
 	}
 	for {
 		old := e.repairMemory.Load()
-		if old+reserve > repairMemoryBudget {
+		if old+delta > repairMemoryBudget {
 			return nil
 		}
-		if e.repairMemory.CompareAndSwap(old, old+reserve) {
+		if e.repairMemory.CompareAndSwap(old, old+delta) {
 			break
 		}
 	}
@@ -232,6 +177,9 @@ func (e *Engine) prepareRepair(ctx context.Context, r *release, prio core.Priori
 		bounds[1] = i + 1
 		s.blocksByFile[pf] = bounds
 	}
+	for alias, original := range aliases {
+		s.blocksByFile[alias] = s.blocksByFile[original]
+	}
 	if rows > 0 && !e.repairOptions().AdaptiveSummaries {
 		exps := make([]uint32, rows)
 		for i := range exps {
@@ -240,7 +188,9 @@ func (e *Engine) prepareRepair(ctx context.Context, r *release, prio core.Priori
 		// Small posted slices often fit multiple recovery packets per article.
 		// Prefer equations actually observed available, within a 4 MiB probe.
 		if layout.SliceSize <= 1<<20 {
-			packets := e.recoveryPackets(ctx, r, s, prio, fo, 4<<20, e.fetchedBytes.Load(), rows)
+			probe := fo
+			probe.allowance = newRepairAllowance(4 << 20)
+			packets := e.recoveryPackets(ctx, r, s, prio, probe, rows)
 			if len(packets) > 0 {
 				exps = nil
 				for _, p := range packets {
@@ -325,6 +275,15 @@ func (e *Engine) observeRepair(r *release, pf *postedFile, seg *segData) {
 }
 
 func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFile, slot int, prio core.Priority, fo fetchOpts) (result *segData, repaired bool) {
+	e.mu.Lock()
+	if r.refs <= 0 {
+		e.mu.Unlock()
+		return nil, false
+	}
+	r.refs++
+	e.mu.Unlock()
+	defer e.release(r)
+
 	ctx, planned, progress, finish := e.watchRepair(parent, pf, slot, prio, fo)
 	defer func() { finish(repaired) }()
 	ctx, cancel := context.WithCancel(ctx)
@@ -378,7 +337,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 	if fo.repairValid != nil && !fo.repairValid() {
 		return nil, false
 	}
-	s := e.prepareRepair(ctx, r, prio, fo)
+	s := e.prepareRepair(ctx, r, prio, fo, pf, false)
 	if s == nil {
 		return nil, false
 	}
@@ -405,6 +364,11 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		}
 	}()
 	fo.noRepair = true
+	maxBytes := e.repairOptions().MaxDownloadBytes
+	if maxBytes <= 0 {
+		maxBytes = 512 << 20
+	}
+	fo.allowance = newRepairAllowance(maxBytes)
 	// Establish exact boundaries from real neighbours; guessed offsets never
 	// authorize publishing synthetic source bytes, even if slice hashes match.
 	var begin, end int64
@@ -443,10 +407,9 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 	}
 	var holes []par2.Hole
 	var file *par2.File
-	for j, b := range s.layout.Blocks {
-		if s.files[b.File.ID] != pf {
-			continue
-		}
+	bounds := s.blocksByFile[pf]
+	for j := bounds[0]; j < bounds[1]; j++ {
+		b := s.layout.Blocks[j]
 		file = b.File
 		lo, hi := max(begin, b.Offset), min(end, b.Offset+b.Length)
 		if hi > lo {
@@ -463,18 +426,10 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		}
 	}
 	if len(fixed) != len(holes) {
-		maxBytes := e.repairOptions().MaxDownloadBytes
-		if maxBytes <= 0 {
-			maxBytes = 512 << 20
-		}
-		startBytes := e.fetchedBytes.Load()
 		bulk := &bulkReader{e: e, r: r, prio: prio, fo: fo}
 		read := func(ctx context.Context, index int, off int64, dst []byte) error {
 			if !e.repairOptions().Enabled || (fo.repairValid != nil && !fo.repairValid()) {
 				return context.Canceled
-			}
-			if e.fetchedBytes.Load()-startBytes >= maxBytes {
-				return errors.New("repair download budget exhausted")
 			}
 			if d := s.fixed[index]; d != nil {
 				copy(dst, d[off:off+int64(len(dst))])
@@ -508,7 +463,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		}
 		whole := e.repairOptions().WholeSlices || end-begin >= s.layout.SliceSize || pf.learnedPartSize() >= s.layout.SliceSize
 		planned(e.estimateRepair(r, s, holes, whole, wanted, fo))
-		parity := e.recoveryPackets(ctx, r, s, prio, fo, maxBytes, startBytes, wanted)
+		parity := e.recoveryPackets(ctx, r, s, prio, fo, wanted)
 		if len(parity) == 0 {
 			return nil, false
 		}
@@ -570,7 +525,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 			limit := min(64, int((64<<20)/s.layout.SliceSize))
 			if len(parity) < limit {
 				previous := len(parity)
-				parity = e.recoveryPackets(ctx, r, s, prio, fo, maxBytes, startBytes, min(limit, max(previous+1, previous*2)))
+				parity = e.recoveryPackets(ctx, r, s, prio, fo, min(limit, max(previous+1, previous*2)))
 				if len(parity) <= previous {
 					break
 				}
@@ -615,7 +570,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		pf.learn(slot, begin, end, file.Length, pf.numSlots())
 	}
 	for j := first; j <= last; j++ {
-		e.hot.put(segKey{r.digest, pf.cacheSlot(j)}, seg)
+		e.putHot(r, segKey{r.digest, pf.cacheSlot(j)}, seg)
 	}
 
 	e.persistRepair(fo.cacheID, pf, first, last, seg)
@@ -662,13 +617,22 @@ func (e *Engine) persistRepair(cacheID string, pf *postedFile, first, last int, 
 		return
 	}
 	e.wg.Add(1)
+	e.cacheWriters[cacheID]++
 	e.mu.Unlock()
 	go func() {
 		defer e.wg.Done()
-		defer func() { <-e.repairPersist }()
+		defer func() {
+			<-e.repairPersist
+			e.mu.Lock()
+			e.cacheWriters[cacheID]--
+			if e.cacheWriters[cacheID] == 0 {
+				delete(e.cacheWriters, cacheID)
+			}
+			e.mu.Unlock()
+		}()
 		// Store the span once; the other slots it covers reference it.
 		target := pf.cacheSlot(first)
-		if err := e.cache.Put(cacheID, target, encodeSegment(seg)); err != nil {
+		if err := e.putSegment(cacheID, target, seg); err != nil {
 			if debuggate.Enabled(context.Background(), e.log) {
 				e.log.Debug("repair cache write failed", "outcome", logredact.ErrorKind(err))
 			}
@@ -684,7 +648,7 @@ func (e *Engine) persistRepair(cacheID string, pf *postedFile, first, last int, 
 	}()
 }
 
-func (e *Engine) recoveryPackets(ctx context.Context, r *release, s *repairSession, prio core.Priority, fo fetchOpts, maxBytes, start int64, limit int) []par2.Recovery {
+func (e *Engine) recoveryPackets(ctx context.Context, r *release, s *repairSession, prio core.Priority, fo fetchOpts, limit int) []par2.Recovery {
 	var files []*postedFile
 	for _, pf := range r.files {
 		if r.repairParity(pf) {
@@ -698,45 +662,51 @@ func (e *Engine) recoveryPackets(ctx context.Context, r *release, s *repairSessi
 	// loses only packets crossing that gap, not every earlier valid packet.
 	scan := par2.RecoveryScanner{ID: s.layout.ID, SliceSize: s.layout.SliceSize}
 	bulk := &bulkReader{e: e, r: r, prio: prio, fo: fo}
+	collect := func(packets []par2.Recovery) bool {
+		for _, p := range packets {
+			if !seen[p.Exponent%65535] {
+				seen[p.Exponent%65535] = true
+				out = append(out, p)
+				if len(out) >= limit {
+					return false
+				}
+			}
+		}
+		return true
+	}
 	for _, pf := range files {
-		scan.Reset()
 		var nextOffset int64
 		stop := false
 		bulk.articles(ctx, pf, func(seg *segData, err error) bool {
-			if ctx.Err() != nil || !e.repairOptions().Enabled || (fo.repairValid != nil && !fo.repairValid()) || e.fetchedBytes.Load()-start >= maxBytes {
+			if ctx.Err() != nil || !e.repairOptions().Enabled || (fo.repairValid != nil && !fo.repairValid()) {
 				stop = true
 				return false
 			}
+			if err != nil || !seg.rangeExact || (nextOffset >= 0 && seg.begin != nextOffset) {
+				// Finish returns distinct equations. Allow room for ones we
+				// already collected, so they cannot hide new ones.
+				if !collect(scan.Finish(limit)) {
+					stop = true
+					return false
+				}
+			}
 			if err != nil || !seg.rangeExact {
-				scan.Reset()
 				nextOffset = -1
 				return true
 			}
-			if nextOffset >= 0 && seg.begin != nextOffset {
-				scan.Reset()
-			}
 			nextOffset = seg.end()
-			// Duplicate equations consume scanner output slots, not useful
-			// parity slots. Drain buffered packets even at the final article.
 			for data := seg.data; ; data = nil {
 				packets := scan.Push(data, limit-len(out))
 				if len(packets) == 0 {
-					break
+					return true
 				}
-				for _, p := range packets {
-					if !seen[p.Exponent%65535] {
-						seen[p.Exponent%65535] = true
-						out = append(out, p)
-						if len(out) >= limit {
-							stop = true
-							return false
-						}
-					}
+				if !collect(packets) {
+					stop = true
+					return false
 				}
 			}
-			return true
 		})
-		if stop {
+		if stop || ctx.Err() != nil || !collect(scan.Finish(limit)) {
 			return out
 		}
 	}
@@ -754,14 +724,14 @@ func (e *Engine) InitRepair(ctx context.Context, releaseID string, nzbData []byt
 	if !e.repairOptions().Enabled {
 		return nil
 	}
-	r, err := e.acquire(nzbData)
+	r, err := e.acquire(nzbData, releaseID)
 	if err != nil {
 		return err
 	}
 	defer e.release(r)
 	r.repairMu.Lock()
 	defer r.repairMu.Unlock()
-	if e.prepareRepair(ctx, r, core.PriorityReadahead, fetchOpts{cacheID: releaseID, noRepair: true}) == nil {
+	if e.prepareRepair(ctx, r, core.PriorityReadahead, fetchOpts{cacheID: releaseID, noRepair: true}, nil, false) == nil {
 		return fmt.Errorf("repair metadata unavailable")
 	}
 	return nil
@@ -774,7 +744,7 @@ func (e *Engine) ReadPostedFile(ctx context.Context, releaseID string, nzbData [
 	if e.ctx.Err() != nil {
 		return 0, ErrClosed
 	}
-	r, err := e.acquire(nzbData)
+	r, err := e.acquire(nzbData, releaseID)
 	if err != nil {
 		return 0, err
 	}

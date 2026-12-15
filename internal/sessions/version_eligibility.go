@@ -16,6 +16,10 @@ func (b *Broker) CheckVersionDelivery(req frontend.PlanRequest, variant core.Rel
 }
 
 func (b *Broker) checkVersionDelivery(req frontend.PlanRequest, variant core.ReleaseVariant, cap clientCapPolicy) (bool, *core.VersionIneligibleError) {
+	return b.checkReplacementVersionDelivery(req, variant, cap, "")
+}
+
+func (b *Broker) checkReplacementVersionDelivery(req frontend.PlanRequest, variant core.ReleaseVariant, cap clientCapPolicy, replacing string) (bool, *core.VersionIneligibleError) {
 	info := variant.Info
 	if info.Estimated || !info.HasPlayableMedia() || variant.DiscFormat != "" {
 		return false, nil
@@ -40,7 +44,9 @@ func (b *Broker) checkVersionDelivery(req frontend.PlanRequest, variant core.Rel
 			HealthVerified: variant.Availability == core.VersionInstant || variant.Availability == core.VersionCached,
 		},
 	}
-	_, _, err := b.admitWithClientCap(source, &req, cap, b.admitPlanDecision)
+	_, _, err := b.admitWithClientCap(source, &req, cap, func(source *core.PlaySession, request *frontend.PlanRequest) (core.Decision, error) {
+		return b.admitPlanReplacement(source, request, replacing)
+	})
 	return err == nil, versionIneligibility(err)
 }
 

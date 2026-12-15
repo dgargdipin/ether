@@ -3,6 +3,7 @@ package caps
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"strconv"
 	"strings"
 )
@@ -125,6 +126,12 @@ func (f *FlexBool) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (f *FlexBool) UnmarshalXMLAttr(attr xml.Attr) error {
+	b, _ := strconv.ParseBool(strings.TrimSpace(attr.Value))
+	*f = FlexBool(b)
+	return nil
+}
+
 func (f FlexBool) MarshalJSON() ([]byte, error) { return json.Marshal(bool(f)) }
 
 // The profile structs keep their plain Go types for every other caller;
@@ -242,6 +249,7 @@ func (p *CodecProfile) UnmarshalJSON(data []byte) error {
 
 func (p *DeviceProfile) UnmarshalJSON(data []byte) error {
 	var raw struct {
+		Name                                      FlexString           `json:"Name"`
 		DirectPlayProfiles                        []DirectPlayProfile  `json:"DirectPlayProfiles"`
 		TranscodingProfiles                       []TranscodingProfile `json:"TranscodingProfiles"`
 		SubtitleProfiles                          []SubtitleProfile    `json:"SubtitleProfiles"`
@@ -257,16 +265,17 @@ func (p *DeviceProfile) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*p = DeviceProfile{
-		DirectPlayProfiles:                        raw.DirectPlayProfiles,
-		TranscodingProfiles:                       raw.TranscodingProfiles,
-		SubtitleProfiles:                          raw.SubtitleProfiles,
-		ContainerProfiles:                         raw.ContainerProfiles,
-		CodecProfiles:                             raw.CodecProfiles,
-		MaxStreamingBitrate:                       int(raw.MaxStreamingBitrate),
+		Name:                string(raw.Name),
+		DirectPlayProfiles:  raw.DirectPlayProfiles,
+		TranscodingProfiles: raw.TranscodingProfiles,
+		SubtitleProfiles:    raw.SubtitleProfiles,
+		ContainerProfiles:   raw.ContainerProfiles,
+		CodecProfiles:       raw.CodecProfiles,
+		MaxStreamingBitrate: int(raw.MaxStreamingBitrate),
 		AlwaysUseMostCompatibleTranscodingProfile: bool(raw.AlwaysUseMostCompatibleTranscodingProfile),
-		MaxStaticBitrate:                          int(raw.MaxStaticBitrate),
-		MusicStreamingTranscodingBitrate:          int(raw.MusicStreamingTranscodingBitrate),
-		MaxStaticMusicBitrate:                     int(raw.MaxStaticMusicBitrate),
+		MaxStaticBitrate:                 int(raw.MaxStaticBitrate),
+		MusicStreamingTranscodingBitrate: int(raw.MusicStreamingTranscodingBitrate),
+		MaxStaticMusicBitrate:            int(raw.MaxStaticMusicBitrate),
 	}
 	return nil
 }

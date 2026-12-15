@@ -12,6 +12,9 @@ import (
 )
 
 func init() {
+	store.Register("state", 22, `
+ALTER TABLE state_watch ADD COLUMN reading_action_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE state_watch ADD COLUMN reading_client_observed_at INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("state", 12, `
 ALTER TABLE state_watch ADD COLUMN reading_locator TEXT NOT NULL DEFAULT '';
 ALTER TABLE state_watch ADD COLUMN reading_fraction REAL NOT NULL DEFAULT 0;
@@ -23,7 +26,7 @@ CREATE INDEX state_watch_reading_inprogress ON state_watch(user_id, last_viewed_
 
 const (
 	// ReadingCompletedThreshold is the fraction at which a book is marked read.
-	ReadingCompletedThreshold = 0.98
+	ReadingCompletedThreshold = core.ReadingCompletedThreshold
 	// ReadingObservedMaxSkew clamps client-supplied observedAt timestamps so a
 	// skewed clock cannot pin future reading progress.
 	ReadingObservedMaxSkew = 5 * time.Minute
@@ -58,13 +61,58 @@ func readingColumns(r *core.ReadingProgress) (locator string, fraction float64, 
 	return r.Locator, r.Fraction, r.Label, unixNano(r.ObservedAt), unixNano(r.UpdatedAt)
 }
 
+// Explicit watch actions set a cutoff independent of the saved position.
+func (r *row) recordReadingAction(at time.Time) {
+	if at.After(r.readingActionAt) {
+		r.readingActionAt = at
+	}
+	r.readingClientObservedAt = 0
+}
+
+func readingObservation(obs time.Time) time.Time {
+	// Legacy rows store signed Unix nanoseconds, with zero meaning unset.
+	// Clamp out-of-range dates before storing them so an old clock stays old.
+	if ns := obs.UnixNano(); !time.Unix(0, ns).Equal(obs) {
+		if obs.Before(time.Unix(0, 0)) {
+			return time.Unix(0, math.MinInt64).UTC()
+		}
+		return time.Unix(0, math.MaxInt64).UTC()
+	} else if ns == 0 {
+		return time.Unix(0, -1).UTC()
+	}
+	return obs.UTC()
+}
+
+// ignoresReadingObservation orders timestamped writes. Different payloads at
+// the same time can be page turns from a low-resolution clock and win on arrival.
+func (r row) ignoresReadingObservation(obs time.Time, clientNS int64, locator string, fraction float64, label string) bool {
+	if !r.readingActionAt.IsZero() && !obs.After(r.readingActionAt) {
+		return true
+	}
+	current := r.ws.Reading
+	if current == nil {
+		return false
+	}
+	// Before timestamps were checked, old dates could wrap beyond the maximum
+	// permitted at save time. Let a valid report replace that position.
+	if !current.UpdatedAt.IsZero() && current.ObservedAt.After(current.UpdatedAt.Add(ReadingObservedMaxSkew)) {
+		return false
+	}
+	if obs.Before(current.ObservedAt) {
+		return true
+	}
+	sameObservation := clientNS == r.readingClientObservedAt ||
+		(r.readingClientObservedAt == 0 && obs.Equal(current.ObservedAt))
+	return sameObservation && locator == current.Locator && fraction == current.Fraction && label == current.Label
+}
+
 // SetReadingProgress stores per-user reading progress for a book item on
 // state_watch.
 //
 // Ordering:
 //   - When ObservedAt is non-zero, it is clamped to now + 5 min; updates whose
-//     clamped ObservedAt is earlier than the stored reading_observed_at are
-//     ignored (newest-observed-wins).
+//     clamped ObservedAt is earlier than the saved observation or at or before
+//     the last manual watch action are ignored. Exact retries are no-ops.
 //   - When ObservedAt is zero, the update wins on arrival (reading_observed_at
 //     is stamped with server now).
 //
@@ -77,25 +125,26 @@ func (s *State) SetReadingProgress(ctx context.Context, userID int64, key core.R
 		return ErrInvalidReadingProgress
 	}
 	label := strings.TrimSpace(progress.Label)
-	var applied bool
-	var restoreContinue bool
-	err := s.update(ctx, userID, []core.RatingKey{key}, func(cur *row, now time.Time) (bool, bool, []Event) {
-		applied = false
-		restoreContinue = false
-
+	if err := s.applyPendingReadingActions(ctx, userID, key); err != nil {
+		return err
+	}
+	return s.update(ctx, userID, []core.RatingKey{key}, func(cur *row, now time.Time) (bool, bool, []Event) {
 		effectiveObserved := now
+		var clientNS int64
 		if !progress.ObservedAt.IsZero() {
-			obs := progress.ObservedAt.UTC()
+			obs := readingObservation(progress.ObservedAt)
+			clientNS = obs.UnixNano()
+			effectiveObserved = obs
 			if maxObs := now.Add(ReadingObservedMaxSkew); obs.After(maxObs) {
-				obs = maxObs
+				effectiveObserved = maxObs
 			}
-			if cur.ws.Reading != nil && !cur.ws.Reading.ObservedAt.IsZero() && obs.Before(cur.ws.Reading.ObservedAt) {
+			if cur.ignoresReadingObservation(effectiveObserved, clientNS, locator, progress.Fraction, label) {
+				cur.skipSave = true
 				return false, false, nil
 			}
-			effectiveObserved = obs
 		}
 
-		applied = true
+		cur.readingClientObservedAt = clientNS
 		cur.ws.Reading = &core.ReadingProgress{
 			Locator:    locator,
 			Fraction:   progress.Fraction,
@@ -119,7 +168,7 @@ func (s *State) SetReadingProgress(ctx context.Context, userID int64, key core.R
 			}
 			cur.counted = true
 		} else if progress.Fraction > 0 {
-			restoreContinue = true
+			cur.restoreReadingContinue = true
 		}
 
 		ev := Event{
@@ -138,11 +187,27 @@ func (s *State) SetReadingProgress(ctx context.Context, userID int64, key core.R
 		}
 		return completed, completed, evs
 	})
-	if err != nil {
-		return err
+}
+
+// Standalone manual watch actions may still be queued when the next page
+// arrives. Apply the retained chain for this key before ordering that page.
+func (s *State) applyPendingReadingActions(ctx context.Context, uid int64, key core.RatingKey) error {
+	if s.pending == nil {
+		return nil
 	}
-	if applied && restoreContinue {
-		_ = s.RestoreContinue(ctx, userID, key)
+	k := progressKey{uid, key}
+	w, ok := s.pending.snapshot(uid, []core.RatingKey{key})[key]
+	if !ok {
+		return nil
+	}
+	for action := &w.progress; action != nil; action = action.before {
+		if action.kind == watchScrobble || action.kind == watchUnscrobble {
+			if err := s.pending.apply(ctx, k, w); err != nil {
+				return err
+			}
+			s.pending.acknowledge(k, w)
+			break
+		}
 	}
 	return nil
 }

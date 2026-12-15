@@ -30,6 +30,7 @@ type HubContext struct {
 	Weekend   bool      `json:"weekend"`
 	Now       time.Time `json:"now"`
 	SectionID int       `json:"sectionId,omitempty"`
+	Tab       string    `json:"-"`
 	// HomeScoped marks a library-scoped Home request (such as Plex
 	// /hubs/promoted?contentDirectoryID=N): rows remain scoped to the
 	// section's media type and library membership, while layout policies and
@@ -71,9 +72,21 @@ type ImpressionSink interface {
 // personal rules, order and rotation applied. Where it shows is a row on a
 // Recommendations page.
 type CollectionRow struct {
-	Hub          Hub    `json:"hub"`
-	CollectionID string `json:"collectionId"`
+	Hub          Hub                    `json:"hub"`
+	CollectionID string                 `json:"collectionId"`
+	Scoped       *ScopedCollectionItems `json:"-"`
+	Refresh      RowRefreshOutcome      `json:"-"`
 }
+
+// RowRefreshOutcome describes the latest read independently of the data served.
+type RowRefreshOutcome uint8
+
+const (
+	RowRefreshComplete RowRefreshOutcome = iota + 1
+	RowRefreshPartial
+	RowRefreshEmpty
+	RowRefreshError
+)
 
 // PersonalScorer scores titles for a user (higher = better fit). The
 // collection engine uses it for the "personal" sort.

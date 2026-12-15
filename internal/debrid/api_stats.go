@@ -30,13 +30,13 @@ type apiPlayCalls struct {
 
 func endpointClass(r apiRequest) string {
 	switch r.path {
-	case "/torrents/addMagnet", "/v4/magnet/upload", "/seedbox/add", "/torrents/createtorrent", "/transfer/create", "/cloud":
+	case "/torrents/addMagnet", "/torrents/addTorrent", "/v4/magnet/upload", "/v4/magnet/upload/file", "/seedbox/add", "/torrents/createtorrent", "/transfer/create", "/cloud":
 		return "add"
 	case "/unrestrict/link", "/v4/link/unlock", "/torrents/requestdl", "/transfer/directdl":
 		return "link"
-	case "/torrents/checkcached", "/cache/check", "/cache/info":
+	case "/torrents/checkcached", "/cache/check", "/cache/info", torrinAvailabilityPath:
 		return "availability"
-	case "/user", "/v4/user", "/user/me", "/account/info", "/account/infos":
+	case "/user", "/v4/user", "/user/me", "/account/info", "/account/infos", "/api/me":
 		return "account"
 	case "/torrents", "/cloud/history":
 		return "list"
@@ -49,6 +49,13 @@ func endpointClass(r apiRequest) string {
 		return "info"
 	case "/v4/magnet/delete", "/cloud/remove", "/torrents/controltorrent":
 		return "delete"
+	case torrinJobsPath:
+		if r.method == http.MethodPost {
+			return "add"
+		}
+		return "list"
+	case torrinUploadPath:
+		return "add"
 	}
 	switch {
 	case strings.HasPrefix(r.path, "/torrents/selectFiles/"):
@@ -57,6 +64,8 @@ func endpointClass(r apiRequest) string {
 		return "info"
 	case r.method == http.MethodDelete:
 		return "delete"
+	case strings.HasPrefix(r.path, torrinJobsPath+"/"):
+		return "info" // Torrin signs the links in the job response.
 	default:
 		return "other"
 	}

@@ -3,7 +3,9 @@ package perfharness
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,16 +13,53 @@ import (
 	"time"
 )
 
+type resourceCounters uint8
+
+const (
+	counterCPU resourceCounters = 1 << iota
+	counterRead
+	counterWrite
+	allCounters = counterCPU | counterRead | counterWrite
+)
+
 // Usage is a server's cumulative resource counters at one instant.
 type Usage struct {
 	CPU        time.Duration // user + system CPU time
 	ReadBytes  int64         // bytes read from block devices
 	WriteBytes int64         // bytes written to block devices
+	// When a probe reports individual validity, an error can still leave
+	// some counters usable. Older probes supply all counters on success.
+	known bool
+	valid resourceCounters
 }
 
 // Sub is u minus an earlier sample.
 func (u Usage) Sub(earlier Usage) Usage {
-	return Usage{CPU: u.CPU - earlier.CPU, ReadBytes: u.ReadBytes - earlier.ReadBytes, WriteBytes: u.WriteBytes - earlier.WriteBytes}
+	d := Usage{
+		CPU: u.CPU - earlier.CPU, ReadBytes: u.ReadBytes - earlier.ReadBytes,
+		WriteBytes: u.WriteBytes - earlier.WriteBytes,
+		known:      true, valid: u.counters(nil) & earlier.counters(nil),
+	}
+	if d.CPU < 0 {
+		d.valid &^= counterCPU
+	}
+	if d.ReadBytes < 0 {
+		d.valid &^= counterRead
+	}
+	if d.WriteBytes < 0 {
+		d.valid &^= counterWrite
+	}
+	return d
+}
+
+func (u Usage) counters(err error) resourceCounters {
+	if u.known {
+		return u.valid
+	}
+	if err != nil {
+		return 0
+	}
+	return allCounters
 }
 
 // Probe samples a measured server's resource counters, so a sequential
@@ -38,42 +77,78 @@ type Probe interface {
 type CgroupProbe struct{ Dir string }
 
 func (p CgroupProbe) Sample() (Usage, error) {
-	var u Usage
+	u := Usage{known: true}
+	var sampleErr error
 	cpu, err := os.ReadFile(filepath.Join(p.Dir, "cpu.stat"))
 	if err != nil {
-		return u, err
-	}
-	for line := range strings.SplitSeq(string(cpu), "\n") {
-		if v, ok := strings.CutPrefix(line, "usage_usec "); ok {
-			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			if err != nil {
-				return u, fmt.Errorf("cpu.stat: %w", err)
-			}
-			u.CPU = time.Duration(n) * time.Microsecond
-		}
-	}
-	io, err := os.ReadFile(filepath.Join(p.Dir, "io.stat"))
-	if err != nil {
-		// The io controller is not always enabled; CPU alone still counts.
-		return u, nil
-	}
-	sc := bufio.NewScanner(bytes.NewReader(io))
-	for sc.Scan() {
-		for _, f := range strings.Fields(sc.Text())[1:] {
-			k, v, ok := strings.Cut(f, "=")
-			if !ok {
+		sampleErr = err
+	} else {
+		sampleErr = errors.New("cpu.stat: missing usage_usec")
+		for line := range strings.SplitSeq(string(cpu), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 || fields[0] != "usage_usec" {
 				continue
 			}
-			n, _ := strconv.ParseInt(v, 10, 64)
-			switch k {
-			case "rbytes":
-				u.ReadBytes += n
-			case "wbytes":
-				u.WriteBytes += n
+			sampleErr = errors.New("cpu.stat: invalid usage_usec")
+			if len(fields) == 2 {
+				n, err := strconv.ParseInt(fields[1], 10, 64)
+				if err == nil && n >= 0 && n <= math.MaxInt64/int64(time.Microsecond) {
+					u.CPU = time.Duration(n) * time.Microsecond
+					u.valid |= counterCPU
+					sampleErr = nil
+				}
 			}
+			break
 		}
 	}
-	return u, nil
+
+	data, err := os.ReadFile(filepath.Join(p.Dir, "io.stat"))
+	if errors.Is(err, os.ErrNotExist) {
+		return u, sampleErr // controller unavailable
+	}
+	if err != nil {
+		return u, errors.Join(sampleErr, err)
+	}
+	// An empty io.stat is a valid observation of zero block-device work.
+	u.valid |= counterRead | counterWrite
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) == 0 {
+			continue
+		}
+		var seen resourceCounters
+		for _, field := range fields[1:] {
+			key, value, _ := strings.Cut(field, "=")
+			var counter resourceCounters
+			var total *int64
+			switch key {
+			case "rbytes":
+				counter, total = counterRead, &u.ReadBytes
+			case "wbytes":
+				counter, total = counterWrite, &u.WriteBytes
+			default:
+				continue
+			}
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || n < 0 || n > math.MaxInt64-*total || seen&counter != 0 {
+				u.valid &^= counter
+				sampleErr = errors.Join(sampleErr, fmt.Errorf("io.stat: invalid %s", key))
+			} else {
+				*total += n
+			}
+			seen |= counter
+		}
+		if missing := (counterRead | counterWrite) &^ seen; missing != 0 {
+			u.valid &^= missing
+			sampleErr = errors.Join(sampleErr, errors.New("io.stat: missing byte counter"))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		u.valid &^= counterRead | counterWrite
+		sampleErr = errors.Join(sampleErr, err)
+	}
+	return u, sampleErr
 }
 
 // CgroupMemory reads a cgroup's memory.current and memory.peak (0 when

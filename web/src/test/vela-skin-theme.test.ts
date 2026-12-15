@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   chooseSkin,
+  skinAssetBase,
   skinSwatches,
   skinTokens,
   storedVelaSkin,
   viewerGuid,
 } from "../lib/vela-skin-theme";
+import { parsePortalArt } from "../components/SkinPortalArt";
 
 describe("vela skin theme for the viewer portal", () => {
   afterEach(() => localStorage.clear());
@@ -73,5 +75,71 @@ describe("vela skin theme for the viewer portal", () => {
     // Text on the pink accent is the skin's dark background, which reads better than white.
     expect(tokens["--ch-primary-fg"]).toBe("27 21 36");
     expect(skinTokens(["#ffffff", "#111111", "#2563eb"]).dark).toBe(false);
+    expect(skinTokens(["#ffffff", "#111111", "#2563eb"]).tokens["--ch-primary-fg"]).toBe(
+      "255 255 255",
+    );
+  });
+
+  it("puts a light skin's dark text on a bright accent neither its background nor white reads on", () => {
+    const { tokens, dark } = skinTokens(["#FFF8EE", "#1B2550", "#FFC93C"]);
+    expect(dark).toBe(false);
+    expect(tokens["--ch-primary-fg"]).toBe("27 37 80");
+  });
+
+  it("finds an installed skin's asset folder, and none for a built-in", () => {
+    const appearance = {
+      documents: [
+        { id: "kids-chalk", url: "/vela/v0/appearance/skins/kids-chalk/1.0.2.json" },
+        { id: "odd", url: "https://example.com/skins/odd/1.json" },
+      ],
+    };
+    expect(skinAssetBase("kids-chalk", appearance)).toBe(
+      "/vela/v0/appearance/skins/kids-chalk/1.0.2/",
+    );
+    expect(skinAssetBase("odd", appearance)).toBe("");
+    expect(skinAssetBase("kids", appearance)).toBe("");
+    expect(skinAssetBase("kids-chalk", null)).toBe("");
+  });
+
+  it("keeps only safe portal art from a skin's portal.json", () => {
+    const art = parsePortalArt({
+      background: "paper.svg",
+      art: [
+        { src: "teddy.svg", left: "3%", top: "40%", width: 120, rotate: -6, motion: "sway" },
+        { src: "../secret.svg", left: "1%", width: 40 },
+        { src: "https://example.com/x.svg", width: 40 },
+        { src: "star.svg", width: "url(x)" },
+        {
+          src: "star.svg",
+          width: "40px",
+          top: "expression(alert(1))",
+          rotate: 900,
+          opacity: 4,
+          motion: "spin",
+          small: true,
+        },
+      ],
+    });
+    expect(art).toEqual({
+      background: "paper.svg",
+      art: [
+        {
+          src: "teddy.svg",
+          left: "3%",
+          top: "40%",
+          width: "120px",
+          rotate: -6,
+          opacity: 1,
+          motion: "sway",
+          small: false,
+        },
+        { src: "star.svg", width: "40px", rotate: 180, opacity: 1, small: true },
+      ],
+    });
+    expect(parsePortalArt({ background: "javascript:alert(1)" })).toBeNull();
+    expect(parsePortalArt([])).toBeNull();
+    expect(
+      parsePortalArt({ art: Array.from({ length: 40 }, () => ({ src: "a.svg", width: 10 })) })?.art,
+    ).toHaveLength(24);
   });
 });

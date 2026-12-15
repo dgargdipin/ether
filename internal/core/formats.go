@@ -38,6 +38,7 @@ const (
 	FormatHDR10                   = "ether:hdr10"
 	FormatAtmos                   = "ether:atmos"
 	FormatRepackProper            = "ether:repack-proper"
+	FormatChapters                = "ether:chapters"
 	FormatLowBitrate              = "ether:low-bitrate"
 	FormatPreferredLanguage       = "ether:preferred-language"
 	FormatPreferredLanguageRegion = "ether:preferred-language-region"
@@ -52,6 +53,7 @@ const (
 	FormatAudioTranscode    = "ether:audio-transcode"
 	FormatAtmosPassthrough  = "ether:atmos-passthrough"
 	FormatToneMapping       = "ether:tone-mapping"
+	Format3D                = "ether:3d"
 	FormatPastRetention     = "ether:past-retention"
 )
 
@@ -86,7 +88,7 @@ func BuiltinFormats() []BuiltinFormat {
 	for _, s := range FormatSources {
 		out = append(out, BuiltinFormat{ID: SourceFormat(s), Kind: FormatKindRelease, Family: FamilySource})
 	}
-	for _, id := range []string{FormatDolbyVision, FormatHDR, FormatHDR10} {
+	for _, id := range []string{FormatDolbyVision, FormatHDR, FormatHDR10, Format3D} {
 		out = append(out, BuiltinFormat{ID: id, Kind: FormatKindRelease})
 	}
 	for _, c := range FormatCodecs {
@@ -95,7 +97,7 @@ func BuiltinFormats() []BuiltinFormat {
 	for _, a := range FormatAudioCodecs {
 		out = append(out, BuiltinFormat{ID: AudioFormat(a), Kind: FormatKindRelease, Family: FamilyAudio})
 	}
-	for _, id := range []string{FormatAtmos, FormatRepackProper, FormatLowBitrate, FormatPreferredLanguage, FormatPreferredLanguageRegion, FormatOtherLanguage, FormatPreferredSubtitles} {
+	for _, id := range []string{FormatAtmos, FormatRepackProper, FormatChapters, FormatLowBitrate, FormatPreferredLanguage, FormatPreferredLanguageRegion, FormatOtherLanguage, FormatPreferredSubtitles} {
 		out = append(out, BuiltinFormat{ID: id, Kind: FormatKindRelease})
 	}
 	for _, id := range []string{FormatViewerLanguage, FormatViewerSubtitles, FormatSeriesYearDiffers, FormatVideoTranscode, FormatAudioDirect, FormatAudioTranscode, FormatAtmosPassthrough, FormatToneMapping, FormatPastRetention} {
@@ -129,6 +131,8 @@ func IsBuiltinFormat(id string) bool {
 // (-20), low-bitrate encodes (-60) or overriding imported pack tiers.
 const ViewerSubtitlesScore = 15
 
+const ChaptersScore = 3
+
 func StreamingFormatScores() map[string]int {
 	return map[string]int{
 		FormatViewerSubtitles:   ViewerSubtitlesScore,
@@ -139,6 +143,7 @@ func StreamingFormatScores() map[string]int {
 		FormatAtmosPassthrough:  5,
 		FormatToneMapping:       -15,
 		FormatPastRetention:     -20,
+		FormatChapters:          ChaptersScore,
 	}
 }
 

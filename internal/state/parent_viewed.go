@@ -70,3 +70,15 @@ func (s *State) fillParentViewed(ctx context.Context, user int64, status map[cor
 	}
 	return nil
 }
+
+func init() {
+	store.RegisterAfter("state_watch_activity", "state")
+	store.Register("state_watch_activity", 1, `CREATE INDEX state_watch_activity_title ON state_watch(rating_key) WHERE view_count>0 OR view_offset_ns>0;`)
+}
+
+// HasViewingActivity reports whether any viewer has watched or started either title.
+func (s *State) HasViewingActivity(ctx context.Context, key, parent core.RatingKey) bool {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM state_watch WHERE rating_key IN (?,?) AND (view_count>0 OR view_offset_ns>0))`, key, parent).Scan(&found)
+	return err == nil && found
+}

@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -147,4 +149,51 @@ func (s surfaceTrackPreferences) PreloadChoices(ctx context.Context, user int64,
 		return nil
 	}
 	return s.app.trackprefs.PreloadChoices(ctx, user, keys)
+}
+
+func (s surfaceTrackPreferences) PrepareTrackEdit(ctx context.Context, v *frontend.Viewer, scope, id string, edit frontend.TrackPreferenceEdit) (func(*sql.Tx) (func(), error), error) {
+	if err := s.active(ctx, v); err != nil {
+		return nil, err
+	}
+	switch scope {
+	case "profile", "device", "library", "series":
+	default:
+		return nil, frontend.ErrInvalidPreferences
+	}
+	// Scoped edits read only their own rows inside the transaction. The profile
+	// rules supply the fallback when there is no override at the target scope.
+	fallback, err := s.app.trackprefs.GetRules(ctx, v.ID)
+	if err != nil {
+		return nil, err
+	}
+	return func(tx *sql.Tx) (func(), error) {
+		rules, err := s.app.trackprefs.WriteTrackEdit(ctx, tx, v.ID, scope, id, trackprefs.TrackEdit{
+			Patch: trackprefs.ScopedRules(edit.Patch), PreserveLanguages: edit.PreserveLanguages,
+			PreserveMode: edit.PreserveMode, PreserveQuality: edit.PreserveQuality, ClearField: edit.ClearField,
+		}, fallback)
+		if errors.Is(err, trackprefs.ErrTrackEditConflict) {
+			return nil, frontend.ErrPreferenceWriteConflict
+		}
+		if errors.Is(err, trackprefs.ErrInvalidTrackEdit) {
+			return nil, frontend.ErrInvalidPreferences
+		}
+		if err != nil {
+			return nil, err
+		}
+		var changed bool
+		if scope == "profile" && (edit.Patch.AudioLanguages != nil || edit.Patch.SubtitleLanguages != nil) {
+			changed, err = s.app.users.WriteTrackLanguages(ctx, tx, v.ID, rules.AudioLanguages, rules.SubtitleLanguages)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return func() {
+			s.app.trackprefs.InvalidateTrackEdit(ctx)
+			if changed {
+				if err := s.app.users.TrackLanguagesCommitted(context.WithoutCancel(ctx)); err != nil {
+					s.app.log.Warn("Refresh viewer languages", "viewer", v.ID, "error", err)
+				}
+			}
+		}, nil
+	}, nil
 }

@@ -21,6 +21,8 @@ func ProjectLibrary(p frontend.Presentations, fallback frontend.MediaType) (fron
 		mt = frontend.TypeMovie
 	case "tvshows":
 		mt = frontend.TypeShow
+	case "mixed":
+		mt = ""
 	}
 	return mt, p.MediaBrowser.CollectionType, true
 

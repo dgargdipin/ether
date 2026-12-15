@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -118,7 +117,7 @@ func TestDurableQuotaAndUsage(t *testing.T) {
 	if err != nil || len(paths) != 2 {
 		t.Fatalf("saved paths: %d, %v", len(paths), err)
 	}
-	if err := os.Truncate(paths[0], blobcache.DurableDefaultBytes); err != nil {
+	if err := extendSparseFixture(paths[0], blobcache.DurableDefaultBytes); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := blobcache.OpenDurableStore(root, func() (int64, int64, error) {

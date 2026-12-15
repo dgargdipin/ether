@@ -342,6 +342,7 @@ func (s *Service) insertShippedReel(ctx context.Context, key string, sr shippedS
 			ID:           sc.ID,
 			Name:         sc.Name,
 			DurationMS:   sc.DurationMS,
+			DurationHint: &sc.DurationMS,
 			SourceDigest: srcDigest,
 			Status:       "ready",
 			Preview:      "/ether/api/onair/reels/" + sr.ID + "/clips/" + sc.ID + "/preview",

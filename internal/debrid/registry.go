@@ -125,6 +125,14 @@ func init() {
 		factory:      simpleFactory(func(key string, opts ProviderOptions) Provider { return newTorBox(key, opts) }),
 	})
 	RegisterKind(KindInfo{
+		DefaultBaseURL: torrinBase,
+		Kind:           config.DebridTorrin, Label: "Torrin",
+		TokenURL:     "https://torrin.app/app/settings",
+		Blurb:        "Stream torrents Torrin already has.",
+		Capabilities: Capabilities{BulkCacheCheck: true, TorrentList: true},
+		factory:      simpleFactory(func(key string, opts ProviderOptions) Provider { return newTorrin(key, opts) }),
+	})
+	RegisterKind(KindInfo{
 		DefaultBaseURL: allDebridBase,
 		Kind:           config.DebridAllDebrid, Label: "AllDebrid",
 		TokenURL:     "https://alldebrid.com/apikeys",

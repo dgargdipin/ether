@@ -760,7 +760,7 @@ function RuleEditorDrawer({
         if (!saving) onClose();
       }}
       title={isNew ? t("Add identity rule") : t("Edit identity rule")}
-      description={t("Choose what this rule applies to and how Ether identifies itself.")}
+
       size="lg"
       footer={
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -805,6 +805,7 @@ function RuleEditorDrawer({
             description={t("More specific targets take priority over broader ones.")}
           >
             <SettingsRow
+              setting="identity-rule-applies-to"
               title={t("Applies to")}
               description={
                 draft.target === "nzb_downloads"
@@ -845,6 +846,7 @@ function RuleEditorDrawer({
 
             {draft.target === "indexer" ? (
               <SettingsRow
+                setting="identity-rule-indexer"
                 title={t("Indexer")}
                 description={
                   indexerOptions.length === 0
@@ -871,6 +873,7 @@ function RuleEditorDrawer({
 
             {draft.target === "host" ? (
               <SettingsRow
+                setting="identity-rule-host"
                 title={t("Host pattern")}
                 description={t(
                   "Exact host (api.nzbgeek.info) or wildcard subdomain (*.nzbgeek.info).",
@@ -892,6 +895,7 @@ function RuleEditorDrawer({
             ) : null}
 
             <SettingsRow
+              setting="identity-rule-media-type"
               title={t("Media type")}
               description={t(
                 "Optionally limit this rule to one media type for searches and downloads. Music and Books apply to plugin kinds when known.",
@@ -917,6 +921,7 @@ function RuleEditorDrawer({
             )}
           >
             <SettingsRow
+              setting="identity-rule-identify-as"
               title={t("Identify as")}
               control={
                 <div className="w-full sm:w-72">
@@ -933,6 +938,7 @@ function RuleEditorDrawer({
 
             {draft.profile === "custom" ? (
               <SettingsRow
+                setting="identity-rule-user-agent"
                 title={t("User-Agent")}
                 description={t("Leave empty to keep Ether's default user agent.")}
                 control={
@@ -1051,11 +1057,6 @@ export function IdentityRulesCard({
                 : tn(rules.length, "{count} rule", "{count} rules")}
             </Badge>
           </div>
-          <p className="text-sm text-fg-muted">
-            {t(
-              "Ether identifies honestly by default. Add compatibility rules for indexers that only accept specific apps.",
-            )}
-          </p>
           {defaultUserAgent ? (
             <p className="truncate font-mono text-xs text-fg-subtle" title={defaultUserAgent}>
               {defaultUserAgent}
@@ -1157,6 +1158,7 @@ export function IndexerIdentityRow({
   return (
     <SettingsSection title={t("Request identity")}>
       <SettingsRow
+        setting="indexer-request-identity"
         title={title}
         description={description}
         control={
@@ -1289,9 +1291,11 @@ export function IdentityRulesDrawer({
           ? {
               status: "ok",
               durationMs: res.durationMs,
-              message: t("Capabilities answered using {identity}.", {
-                identity: identityShortLabel(res.profile ?? "ether"),
-              }),
+              message:
+                res.message ??
+                t("Capabilities answered using {identity}.", {
+                  identity: identityShortLabel(res.profile ?? "ether"),
+                }),
               detail: routeDetail,
             }
           : {
@@ -1518,7 +1522,11 @@ export function IdentityRulesDrawer({
                 "Runs a capabilities request (t=caps) through the resolved identity for a chosen indexer.",
               )}
             >
-              <SettingsRow stacked title={t("Choose an indexer")}>
+              <SettingsRow
+                setting="identity-rule-choose-indexer"
+                stacked
+                title={t("Choose an indexer")}
+              >
                 <div className="flex flex-wrap items-center gap-2.5">
                   <div className="w-full shrink-0 sm:w-56">
                     <SearchSelect

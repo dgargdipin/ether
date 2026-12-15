@@ -92,7 +92,7 @@ func (e *WALBlockedError) Error() string {
 	if e.Reader != "" {
 		by = e.Reader
 	}
-	return fmt.Sprintf("sqlite: bulk writes paused for %s: the WAL checkpoint is blocked by %s (%d pending frames)", e.Waited.Round(time.Second), by, e.Pending)
+	return fmt.Sprintf("sqlite: bulk writes paused for %s: the WAL cannot be recycled while held by %s (%d frames)", e.Waited.Round(time.Second), by, e.Pending)
 }
 
 // walWaitMax bounds how long a bulk writer waits for the checkpoint; past
@@ -104,8 +104,8 @@ var walWaitMax = 15 * time.Minute
 const walWaitPoll = time.Second
 
 // WaitWALBudget is the bulk writers' back-pressure: it returns once no long
-// read is running and uncheckpointed frames are within journalSizeLimit, waiting (and
-// checkpointing) as needed. It is not a failure to wait. A long read this
+// read is running and both the uncheckpointed and active frames are within
+// budget, waiting and checkpointing as needed. A long read this
 // process announced is waited out however long it runs: it ends on its own,
 // and an integrity check of a large database on a slow disk can take more
 // than walWaitMax. Only time held back by a reader we do not know of

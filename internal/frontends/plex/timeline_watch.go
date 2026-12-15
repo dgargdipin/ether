@@ -11,7 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
-func (s *Server) timelineWatch(ctx context.Context, pr *Request, key frontend.RatingKey, offset, duration time.Duration, status string, r *http.Request) (context.Context, *frontend.TimelinePersistenceResult, error) {
+func (s *Server) timelineWatch(ctx context.Context, pr *Request, key frontend.RatingKey, offset, duration time.Duration, status string, queueItem int64, title *frontend.Title, r *http.Request) (context.Context, *frontend.TimelinePersistenceResult, error) {
 	if suppressTimelineWatch(ctx) {
 		return frontend.WithTimelineStored(ctx), nil, nil
 	}
@@ -32,7 +32,33 @@ func (s *Server) timelineWatch(ctx context.Context, pr *Request, key frontend.Ra
 	if d := s.discovery(); d != nil && d.Personal != nil {
 		restoreContinue = d.Personal.RestoreContinue
 	}
-	return frontend.StoreTimeline(ctx, writer, s.now, restoreContinue, pr.User.ID, key, offset, duration, status, r.URL.Query().Get("playQueueItemID"), offline)
+	queue := strconv.FormatInt(queueItem, 10)
+	if title != nil && spokenAudioClass(title.MediaClass) {
+		if frontend.WatchOriginFrom(ctx).TimelinePositionOmitted {
+			return frontend.WithTimelineStored(ctx), nil, nil
+		}
+		writer.SpokenAudio = true
+		if duration <= 0 {
+			duration = title.Runtime
+		}
+		if book, span, ok := s.spokenPartState(ctx, pr, title); ok {
+			// Session messages still use the track identity and its playhead.
+			// Only the watch write is translated to the shared book timeline.
+			if status == "stopped" && offset == 0 {
+				return frontend.WithTimelineStored(ctx), nil, nil
+			}
+			key, queue = book.book.Key, book.book.Key.String()
+			offset, duration = span.start+min(offset, span.end-span.start), span.total
+			writer.SuppressCompletion, writer.TrackEnd = !span.last, span.end
+			ctx = frontend.WithHistoryTitle(ctx, book.book)
+			storedCtx, result, err := frontend.StoreTimeline(ctx, writer, s.now, restoreContinue, pr.User.ID, key, offset, duration, status, queue, offline)
+			if result != nil {
+				result.ViewOffset = span.trackOffset(result.ViewOffset)
+			}
+			return storedCtx, result, err
+		}
+	}
+	return frontend.StoreTimeline(ctx, writer, s.now, restoreContinue, pr.User.ID, key, offset, duration, status, queue, offline)
 }
 func timelineWatchAttrs(mc *model.MediaContainer, result *frontend.TimelinePersistenceResult) {
 	if result == nil {
@@ -68,17 +94,33 @@ func (s *Server) storeOfflineTimeline(w http.ResponseWriter, r *http.Request, pr
 		s.writeEmpty(w, r)
 		return
 	}
+	offset := msParam(q.Get("time"))
+	var span spokenTrackSpan
+	ctx := r.Context()
+	if book, part, ok := s.spokenPartState(ctx, pr, title); ok {
+		span = part
+		ctx = frontend.WithHistoryTitle(ctx, book.book)
+		key, duration = book.book.Key, span.total
+		offset = span.start + min(offset, span.end-span.start)
+		if count > 0 && !span.last {
+			offset, count = span.end, 0
+		}
+	}
 	observed := received
 	if updated <= received.Unix() {
 		observed = time.Unix(updated, 0)
 	}
-	result, err := st.ApplyOfflineProgress(r.Context(), pr.User.ID, key, frontend.OfflineProgress{
-		Position: msParam(q.Get("time")), Duration: duration, Played: count > 0,
-		ObservedAt: observed, ReceivedAt: received,
+	result, err := st.ApplyOfflineProgress(ctx, pr.User.ID, key, frontend.OfflineProgress{
+		Position: offset, Duration: duration, Played: count > 0,
+		ExplicitCompletion: title != nil && spokenAudioClass(title.MediaClass),
+		ObservedAt:         observed, ReceivedAt: received,
 	})
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
+	}
+	if span.total > 0 {
+		result.ViewOffset = span.trackOffset(result.ViewOffset)
 	}
 	mc := &model.MediaContainer{}
 	timelineWatchAttrs(mc, &result)

@@ -219,7 +219,7 @@ func (c *Catalog) ArtworkRows(ctx context.Context, keys []core.RatingKey, facts 
 			other = append(other, key)
 			continue
 		}
-		if t, ok := c.cachedStored(key, gen, minute); ok {
+		if t, ok := c.snapshotTitle(ctx, key, gen, minute); ok {
 			if c.cachedListVisible(&t) {
 				out[key] = t
 			}

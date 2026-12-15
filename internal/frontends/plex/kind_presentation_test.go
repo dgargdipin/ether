@@ -130,7 +130,10 @@ func serveSections(t *testing.T, srv *Server, user *frontend.User) string {
 }
 
 func TestKindSectionPresentation(t *testing.T) {
-	srv := newTestServer(testServerDeps{Experience: newKindExperience()})
+	d := testServerDeps{Experience: newKindExperience()}
+	setDepsConfig(&d, func() config.Config { return config.Config{Catalog: config.Catalog{Language: " de_de "}} })
+	srv := newTestServer(d)
+	defer srv.Close()
 	body := serveSections(t, srv, &ownerUser)
 
 	music := findDirectory(t, body, "Field Recordings")
@@ -146,6 +149,9 @@ func TestKindSectionPresentation(t *testing.T) {
 	}
 	if photo["type"] != plexBasePhoto {
 		t.Errorf("photo section type = %v, want %s", photo["type"], plexBasePhoto)
+	}
+	if music["language"] != "de-DE" || photo["language"] != "de-DE" {
+		t.Errorf("kind section languages = %v and %v, want de-DE", music["language"], photo["language"])
 	}
 	if movies := findDirectory(t, body, "Movies"); movies != nil {
 		t.Errorf("unpublished Movies section was invented: %v", movies)

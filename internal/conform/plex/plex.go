@@ -150,9 +150,13 @@ func parsePlexXML(b []byte) (xmlNode, error) { var n xmlNode; e := xml.Unmarshal
 // matching item GUIDs from that server are preferred; absent matches use the first item.
 func Discover(ctx context.Context, client *http.Client, base, token, profile string, align *DiscoveredIDs) DiscoveredIDs {
 	out := DiscoveredIDs{Values: map[string]string{}}
+	c, ok := Clients()[profile]
+	if !ok {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("unknown Plex client profile %q", profile))
+		return out
+	}
 	get := func(path string) (xmlNode, error) {
 		req := Request{Method: http.MethodGet, Path: path, Headers: map[string]http.Header{}}
-		c := Clients()[profile]
 		h := c.Headers.Clone()
 		h.Set("Accept", "application/xml")
 		req.Headers[profile] = h

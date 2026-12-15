@@ -191,7 +191,10 @@ func (c *Catalog) runExportPass(ctx context.Context, tv bool) (*exportPass, erro
 		info, err := c.exports.Each(ctx, kind, func(row tmdb.ExportRow) error {
 			res.rows++
 			if res.rows%progressRows == 0 {
-				c.setProgress(func(p *SyncProgress) { p.TitlesSeen += progressRows })
+				c.setProgress(func(p *SyncProgress) {
+					p.TitlesSeen += progressRows
+					p.ExportRows += progressRows
+				})
 			}
 			if row.Video && !includeVideoReleases {
 				res.video++
@@ -237,13 +240,17 @@ func (c *Catalog) runExportPass(ctx context.Context, tv bool) (*exportPass, erro
 			c.log.Info("catalog: TMDB export lines skipped", "kind", kind, "malformed", info.Malformed, "rows", info.Rows)
 		}
 	}
-	c.setProgress(func(p *SyncProgress) { p.TitlesSeen += res.rows % progressRows })
+	c.setProgress(func(p *SyncProgress) {
+		p.TitlesSeen += res.rows % progressRows
+		p.ExportRows += res.rows % progressRows
+	})
 	if err := pw.flush(ctx); err != nil {
 		return nil, err
 	}
 	res.popRows = pw.written
 	if len(crossed) > 0 {
 		n, err := c.promoteKeys(ctx, crossed)
+		c.setProgress(func(p *SyncProgress) { p.TitlesPromoted += n })
 		if err != nil {
 			return nil, err
 		}

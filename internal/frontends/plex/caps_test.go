@@ -497,3 +497,23 @@ func TestAndroidMobileDecoderDeclarations(t *testing.T) {
 		})
 	}
 }
+
+func TestQuestCapsFromPlexHeaders(t *testing.T) {
+	for _, headers := range [][3]string{
+		{"Plex for Meta Quest", "Android", ""},
+		{"Plex", "Meta Horizon", ""},
+		{"Plex", "Android", "Oculus Quest 2"},
+	} {
+		r := httptest.NewRequest("GET", "/identity", nil)
+		r.Header.Set("X-Plex-Product", headers[0])
+		r.Header.Set("X-Plex-Platform", headers[1])
+		r.Header.Set("X-Plex-Device", headers[2])
+		pr := ParseRequest(r)
+		c := pr.ClientCaps(0)
+		if c.MaxHeight != 2160 || c.HDR10 || c.DolbyVision ||
+			!slices.Equal(c.VideoCodecs, []string{"h264", "hevc"}) ||
+			!slices.Equal(c.AudioCodecs, []string{"aac"}) {
+			t.Errorf("Quest headers %v gave caps %+v", headers, c)
+		}
+	}
+}

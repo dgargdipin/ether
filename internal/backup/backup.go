@@ -58,6 +58,7 @@ CREATE INDEX backup_files_created ON backup_files(created);`)
 }
 
 const maxBundleFile int64 = 8 << 30
+const maxBundleMetadata int64 = 16 << 20
 
 // LogicalDumpFile is the PostgreSQL bundle's database entry. Left in a data
 // directory by a restore, it is imported into the (empty) database at start.
@@ -164,7 +165,8 @@ func New(db *sql.DB, configPath, dir string, retain int) *Service {
 }
 
 type Snapshot struct {
-	Name    string    `json:"name"`
+	Name string `json:"name"`
+	// Size is the archive plus the companions referenced by this backup.
 	Size    int64     `json:"size"`
 	Created time.Time `json:"created"`
 	// Clustered servers only: the node that wrote the bundle and holds it
@@ -245,6 +247,12 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 	var v Settings
 	var skip, skipVault int
 	e := s.db.QueryRowContext(ctx, `SELECT interval_hours,retain,last_run,shared_dir,skip_onair_media,skip_vault FROM backup_settings WHERE id=1`).Scan(&v.IntervalHours, &v.Retain, &v.LastRun, &v.SharedDir, &skip, &skipVault)
+	if errors.Is(e, sql.ErrNoRows) {
+		e = errMissingSettings
+	}
+	if s.clusterNode() == nil {
+		v.SharedDir = ""
+	}
 	v.SkipVault = skipVault != 0
 	v.SkipOnAirMedia = skip != 0
 	return v, e
@@ -256,31 +264,70 @@ func boolInt(v bool) int {
 	return 0
 }
 func (s *Service) Configure(ctx context.Context, v Settings) error {
+	return s.configure(ctx, v, &v.SharedDir, &v.SkipVault)
+}
+
+func (s *Service) configure(ctx context.Context, v Settings, sharedDir *string, skipVault *bool) error {
 	if v.IntervalHours < 0 || v.IntervalHours > 8760 || v.Retain < 1 || v.Retain > 365 {
 		return errors.New("intervalHours must be 0..8760 and retain 1..365")
 	}
-	v.SharedDir = strings.TrimSpace(v.SharedDir)
-	if v.SharedDir != "" && (!filepath.IsAbs(v.SharedDir) || len(v.SharedDir) > 4096) {
-		return errors.New("sharedDir must be an absolute path")
+	if sharedDir != nil {
+		dir := strings.TrimSpace(*sharedDir)
+		if dir != "" {
+			if !filepath.IsAbs(dir) || len(dir) > 4096 {
+				return errors.New("sharedDir must be an absolute path")
+			}
+			if s.clusterNode() == nil {
+				return errors.New("a shared backup directory applies only to clustered servers")
+			}
+			dir = filepath.Clean(dir)
+		}
+		sharedDir = &dir
+	} else if s.clusterNode() == nil {
+		// A restored cluster directory is inactive on a standalone server.
+		dir := ""
+		sharedDir = &dir
 	}
-	if v.SharedDir != "" && s.clusterNode() == nil {
-		return errors.New("a shared backup directory applies only to clustered servers")
+	var vaultSetting *int
+	if skipVault != nil {
+		skip := boolInt(*skipVault)
+		vaultSetting = &skip
 	}
-	if v.SharedDir != "" {
-		v.SharedDir = filepath.Clean(v.SharedDir)
+	res, err := s.db.ExecContext(ctx, `UPDATE backup_settings SET interval_hours=?,retain=?,shared_dir=COALESCE(?,shared_dir),skip_onair_media=?,skip_vault=COALESCE(?,skip_vault) WHERE id=1`,
+		v.IntervalHours, v.Retain, sharedDir, boolInt(v.SkipOnAirMedia), vaultSetting)
+	return checkSettingsUpdate(res, err)
+}
+
+var errMissingSettings = errors.New("backup settings are missing")
+
+func checkSettingsUpdate(res sql.Result, err error) error {
+	if err != nil {
+		return err
 	}
-	skip := 0
-	if v.SkipOnAirMedia {
-		skip = 1
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return errMissingSettings
 	}
-	_, e := s.db.ExecContext(ctx, `UPDATE backup_settings SET interval_hours=?,retain=?,shared_dir=?,skip_onair_media=?,skip_vault=? WHERE id=1`, v.IntervalHours, v.Retain, v.SharedDir, skip, boolInt(v.SkipVault))
-	return e
+	return err
 }
 
 // List is this node's own bundles (its data directory's backups).
 func (s *Service) List() ([]Snapshot, error) { return listDir(s.dir) }
 
 func listDir(dir string) ([]Snapshot, error) {
+	snaps, err := listArchives(dir)
+	if err != nil {
+		return nil, err
+	}
+	for i := range snaps {
+		if err := snaps[i].includeCompanionSize(dir); err != nil {
+			return nil, err
+		}
+	}
+	return snaps, nil
+}
+
+func listArchives(dir string) ([]Snapshot, error) {
 	entries, e := os.ReadDir(dir)
 	if os.IsNotExist(e) {
 		return []Snapshot{}, nil
@@ -373,8 +420,12 @@ func hashFile(path string) (string, error) {
 		return "", e
 	}
 	defer f.Close()
+	return hashReader(f)
+}
+
+func hashReader(r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, e = io.Copy(h, f); e != nil {
+	if _, e := io.Copy(h, r); e != nil {
 		return "", e
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -409,17 +460,24 @@ func (s *Service) Create(ctx context.Context) (Snapshot, error) {
 func (s *Service) createDetailed(ctx context.Context, withMedia bool) (Snapshot, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	settings, se := s.Settings(ctx)
+	settings, err := s.Settings(ctx)
+	if err != nil {
+		return Snapshot{}, "", false, err
+	}
+	return s.createDetailedLocked(ctx, withMedia, settings)
+}
+
+func (s *Service) createDetailedLocked(ctx context.Context, withMedia bool, settings Settings) (Snapshot, string, bool, error) {
 	dir, shared := s.dir, false
 	node := s.clusterNode()
-	if node != nil && se == nil && settings.SharedDir != "" {
+	if node != nil && settings.SharedDir != "" {
 		dir, shared = settings.SharedDir, true
 	}
 	encrypted := false
 	if _, keyErr := os.Stat(filepath.Join(filepath.Dir(s.configPath), config.CredentialKeyFile)); keyErr == nil {
 		encrypted = true
 	}
-	snap, err := s.createLocked(ctx, withMedia, settings, se, dir, shared, node)
+	snap, err := s.createLocked(ctx, withMedia, settings, dir, shared, node)
 	dest := dir
 	if err == nil && snap.Name != "" {
 		dest = filepath.Join(dir, snap.Name)
@@ -427,7 +485,7 @@ func (s *Service) createDetailed(ctx context.Context, withMedia bool) (Snapshot,
 	return snap, dest, encrypted, err
 }
 
-func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Settings, se error, dir string, shared bool, node *Node) (Snapshot, error) {
+func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Settings, dir string, shared bool, node *Node) (Snapshot, error) {
 	var out Snapshot
 	if e := os.MkdirAll(dir, 0700); e != nil {
 		return out, e
@@ -444,6 +502,9 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	conf, e := os.ReadFile(s.configPath)
 	if e != nil {
 		return out, e
+	}
+	if int64(len(conf)) > maxBundleMetadata {
+		return out, errors.New("backup settings are too large")
 	}
 	if e = validateConfig(conf); e != nil {
 		return out, e
@@ -518,8 +579,19 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	if e != nil {
 		return out, e
 	}
+	defer closeMedia(media)
 	for _, name := range names {
-		h, e := hashFile(filepath.Join(stage, name))
+		path := filepath.Join(stage, name)
+		if name == dbEntry(dialect) {
+			st, e := os.Stat(path)
+			if e != nil {
+				return out, e
+			}
+			if st.Size() > maxBundleFile {
+				return out, errors.New("backup database is too large")
+			}
+		}
+		h, e := hashFile(path)
 		if e != nil {
 			return out, e
 		}
@@ -552,6 +624,9 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	b, e := json.Marshal(manifest)
 	if e != nil {
 		return out, e
+	}
+	if int64(len(b)) > maxBundleMetadata {
+		return out, errors.New("backup has too many files to list")
 	}
 	if e = space.check(int64(len(b))); e != nil {
 		return out, e
@@ -614,28 +689,39 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 		}
 		return out, e
 	}
-	retain := s.retain
-	if se == nil {
-		retain = settings.Retain
+	retain := settings.Retain
+	if retain < 1 {
+		retain = s.retain
 	}
-	snaps, e := listDir(dir)
+	snaps, e := listArchives(dir)
 	if e != nil {
 		return out, e
 	}
-	for i, snap := range snaps {
+	if len(snaps) > 0 && snaps[0].Name > name {
+		slog.Warn("backup: an older snapshot has a later timestamp than the new snapshot", "snapshot", snaps[0].Name)
+	}
+	remaining := max(retain-1, 0)
+	for _, snap := range snaps {
 		if snap.Name == name {
 			out = snap
+			if e := out.includeCompanionSize(dir); e != nil {
+				return out, e
+			}
+			continue
 		}
-		if i >= retain {
-			if e = os.Remove(filepath.Join(dir, snap.Name)); e != nil {
-				return out, e
-			}
-			if e = os.RemoveAll(filepath.Join(dir, snap.Name+".packs")); e != nil {
-				return out, e
-			}
+		if remaining > 0 {
+			remaining--
+			continue
+		}
+		if e = os.Remove(filepath.Join(dir, snap.Name)); e != nil {
+			return out, e
+		}
+		if e = os.RemoveAll(filepath.Join(dir, snap.Name+".packs")); e != nil {
+			return out, e
 		}
 	}
-	if _, e = s.db.ExecContext(ctx, `UPDATE backup_settings SET last_run=? WHERE id=1`, manifest.Created.Unix()); e != nil {
+	res, e := s.db.ExecContext(ctx, `UPDATE backup_settings SET last_run=? WHERE id=1`, manifest.Created.Unix())
+	if e = checkSettingsUpdate(res, e); e != nil {
 		return out, e
 	}
 	if node != nil {
@@ -681,18 +767,30 @@ func (s *Service) onairMedia(ctx context.Context, dbPath, dialect string, withMe
 		return nil, fmt.Errorf("list On Air media: %w", e)
 	}
 	var out []mediaFile
+	seen := make(map[string]bool, len(digests))
 	for _, d := range digests {
-		f, e := os.Open(src.Path(d))
-		var st os.FileInfo
-		if e == nil {
-			st, e = f.Stat()
+		if !validDigest(d) || seen[d] {
+			closeMedia(out)
+			return nil, errors.New("invalid On Air media list")
 		}
-		if e != nil {
-			if f != nil {
-				f.Close()
-			}
+		seen[d] = true
+		path := src.Path(d)
+		st, e := os.Stat(path)
+		if e == nil && !st.Mode().IsRegular() {
+			e = errors.New("expected a regular file")
+		}
+		var f *os.File
+		if e == nil {
+			f, e = os.Open(path)
+		}
+		if errors.Is(e, os.ErrNotExist) {
 			m.OnAirMissing++
 			continue
+		}
+		if e != nil {
+			closeMedia(out)
+			slog.Warn("backup: could not read On Air media", "error", e)
+			return nil, errors.New("could not read an On Air media file")
 		}
 		out = append(out, mediaFile{digest: d, f: f, size: st.Size()})
 		m.OnAirAssets = append(m.OnAirAssets, d)
@@ -703,17 +801,30 @@ func (s *Service) onairMedia(ctx context.Context, dbPath, dialect string, withMe
 	return out, nil
 }
 
-func writeMedia(tw *tar.Writer, media []mediaFile, created time.Time) error {
-	var e error
+func closeMedia(media []mediaFile) {
 	for _, m := range media {
-		if e == nil {
-			if e = tw.WriteHeader(&tar.Header{Name: onairEntryPrefix + m.digest, Mode: 0600, Size: m.size, ModTime: created}); e == nil {
-				_, e = io.CopyN(tw, m.f, m.size)
-			}
-		}
 		m.f.Close()
 	}
-	return e
+}
+
+func writeMedia(tw *tar.Writer, media []mediaFile, created time.Time) error {
+	for _, m := range media {
+		if m.size > maxBundleFile {
+			return errors.New("an On Air media file is too large to back up")
+		}
+		if e := tw.WriteHeader(&tar.Header{Name: onairEntryPrefix + m.digest, Mode: 0600, Size: m.size, ModTime: created}); e != nil {
+			return e
+		}
+		h := sha256.New()
+		if _, e := io.CopyN(io.MultiWriter(tw, h), m.f, m.size); e != nil {
+			slog.Warn("backup: could not copy On Air media", "error", e)
+			return errors.New("could not copy an On Air media file")
+		}
+		if hex.EncodeToString(h.Sum(nil)) != m.digest {
+			return errors.New("an On Air media file is damaged")
+		}
+	}
+	return nil
 }
 
 func openReadOnly(path string) (*sql.DB, error) {
@@ -863,7 +974,7 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 		if h.Typeflag != tar.TypeReg || (h.Name != "manifest.json" && h.Name != "config.json" && !isDB && h.Name != config.CredentialKeyFile) || seen[h.Name] || h.Size < 0 || h.Size > maxBundleFile {
 			return errors.New("invalid or unsafe bundle entry")
 		}
-		if !isDB && h.Size > 16<<20 {
+		if !isDB && h.Size > maxBundleMetadata {
 			return errors.New("bundle metadata too large")
 		}
 		seen[h.Name] = true
@@ -943,7 +1054,7 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 		if !hasKey {
 			return errors.New("bundle has encrypted settings but no credential key")
 		}
-		if _, e = config.Open(stage); e != nil {
+		if _, e = config.Read(stage); e != nil {
 			return e
 		}
 	}
@@ -1057,26 +1168,32 @@ type retryState struct {
 
 const firstBackupRetry = 15 * time.Minute
 
+// tryScheduled checks the current policy under the same lock as creation.
+// A zero interval means no attempt was needed.
+func (s *Service) tryScheduled(ctx context.Context, now time.Time) (Snapshot, string, bool, time.Duration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, err := s.Settings(ctx)
+	if err != nil {
+		return Snapshot{}, "", false, 24 * time.Hour, err
+	}
+	interval := time.Duration(v.IntervalHours) * time.Hour
+	if v.IntervalHours <= 0 || !schedule.Due(now, time.Unix(v.LastRun, 0), interval) {
+		return Snapshot{}, "", false, 0, nil
+	}
+	snap, dest, encrypted, err := s.createDetailedLocked(ctx, !v.SkipOnAirMedia, v)
+	return snap, dest, encrypted, interval, err
+}
+
 // runScheduled takes a backup if one is due and reports whether it tried.
 func (s *Service) runScheduled(ctx context.Context, now time.Time, r *retryState) (bool, error) {
 	if now.Before(r.next) {
 		return false, nil
 	}
-	limit := 24 * time.Hour
 	started := time.Now()
-	var (
-		snap      Snapshot
-		dest      string
-		encrypted bool
-	)
-	v, e := s.Settings(ctx)
-	if e == nil {
-		interval := time.Duration(v.IntervalHours) * time.Hour
-		if v.IntervalHours <= 0 || !schedule.Due(now, time.Unix(v.LastRun, 0), interval) {
-			return false, nil
-		}
-		limit = interval
-		snap, dest, encrypted, e = s.createDetailed(ctx, !v.SkipOnAirMedia)
+	snap, dest, encrypted, limit, e := s.tryScheduled(ctx, now)
+	if limit == 0 {
+		return false, nil
 	}
 	if ctx.Err() != nil {
 		return true, ctx.Err()
@@ -1152,7 +1269,8 @@ func FilesystemWarning(ctx context.Context, dataDir string) string {
 
 // ImportPending imports a restored logical dump (LogicalDumpFile in
 // dataDir) into db, which must be freshly migrated and empty, then renames
-// the dump so it is imported only once. It reports whether it imported.
+// the dump. If renaming fails after commit, retry only retires the dump.
+// It reports whether the dump was committed.
 func ImportPending(ctx context.Context, db *sql.DB, dataDir string) (bool, error) {
 	path := filepath.Join(dataDir, LogicalDumpFile)
 	f, e := os.Open(path)
@@ -1162,7 +1280,13 @@ func ImportPending(ctx context.Context, db *sql.DB, dataDir string) (bool, error
 	if e != nil {
 		return false, e
 	}
-	e = store.ImportLogical(store.WithBackupRestore(ctx), db, f)
+	digest, e := hashReader(f)
+	if e == nil {
+		_, e = f.Seek(0, io.SeekStart)
+	}
+	if e == nil {
+		e = store.ImportLogicalOnce(store.WithBackupRestore(ctx), db, f, digest)
+	}
 	f.Close()
 	if e != nil {
 		if errors.Is(e, store.ErrNotEmpty) {
@@ -1173,5 +1297,6 @@ func ImportPending(ctx context.Context, db *sql.DB, dataDir string) (bool, error
 	if e = os.Rename(path, path+".imported"); e != nil {
 		return true, e
 	}
+	syncDir(dataDir)
 	return true, nil
 }

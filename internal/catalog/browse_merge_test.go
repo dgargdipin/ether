@@ -54,7 +54,7 @@ func TestMixedBrowseMergeMatchesSortedQuery(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					rows, err := c.db.QueryContext(ctx, `SELECT t.key FROM catalog_titles t WHERE `+where+` ORDER BY `+browseOrder(q)+`, t.key ASC LIMIT ? OFFSET ?`, append(append([]any{}, args...), page[1], page[0])...)
+					rows, err := c.db.QueryContext(ctx, `SELECT t.key FROM catalog_titles t WHERE `+where+` ORDER BY `+browseOrder(q)+browseKeyOrder("t", q)+` LIMIT ? OFFSET ?`, append(append([]any{}, args...), page[1], page[0])...)
 					if err != nil {
 						t.Fatal(err)
 					}

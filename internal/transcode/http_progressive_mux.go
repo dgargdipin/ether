@@ -185,6 +185,12 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 			s.mu.Unlock()
 			return false
 		}
+		if failed && start > written {
+			p.mu.Unlock()
+			s.mu.Unlock()
+			s.rejectProgressiveRange(w, start, written, done)
+			return true
+		}
 		replay = failed || start < written-progressiveWindow
 		if replay {
 			active := len(p.readers) > 0
@@ -257,7 +263,14 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 		want, demand = end, end
 	}
 	written, done, err = p.wait(r.Context(), want, demand)
-	if r.Context().Err() != nil || p.ctx.Err() != nil {
+	if r.Context().Err() != nil {
+		return true
+	}
+	if p.ctx.Err() != nil {
+		// Retrying lets the player open the new representation without
+		// carrying over headers or bytes from the retired mux.
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "video stream interrupted; try again", http.StatusServiceUnavailable)
 		return true
 	}
 	if done && err != nil {
@@ -288,11 +301,11 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%s", start, end-1, length))
 		h.Set("Content-Length", strconv.FormatInt(end-start, 10))
 		w.WriteHeader(http.StatusPartialContent)
-		s.writeProgressiveMux(w, r, p, &cursor, end)
+		s.writeProgressiveMux(w, r, p, &cursor, end, http.StatusPartialContent)
 		return true
 	}
 	w.WriteHeader(http.StatusOK)
-	s.writeProgressiveMux(w, r, p, &cursor, 0)
+	s.writeProgressiveMux(w, r, p, &cursor, 0, http.StatusOK)
 	return true
 }
 
@@ -304,8 +317,8 @@ func (s *httpSession) rejectProgressiveRange(w http.ResponseWriter, start, writt
 	http.Error(w, "progressive byte range unavailable", http.StatusRequestedRangeNotSatisfiable)
 }
 
-func (s *httpSession) writeProgressiveMux(w http.ResponseWriter, r *http.Request, p *progressiveMux, cursor *int64, end int64) {
-	fw := flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout}
+func (s *httpSession) writeProgressiveMux(w http.ResponseWriter, r *http.Request, p *progressiveMux, cursor *int64, end int64, status int) {
+	fw := flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout, method: r.Method, status: status}
 	buf := make([]byte, progressiveReadSize)
 	for off := *cursor; end == 0 || off < end; {
 		index, offset := progressivePage(off)
@@ -314,8 +327,12 @@ func (s *httpSession) writeProgressiveMux(w http.ResponseWriter, r *http.Request
 			demand = min(demand, end)
 		}
 		written, done, err := p.wait(r.Context(), off+1, demand)
-		if r.Context().Err() != nil || p.ctx.Err() != nil {
+		if r.Context().Err() != nil {
 			return
+		}
+		if p.ctx.Err() != nil {
+			// Headers are committed. A clean EOF would look like the end of playback.
+			panic(http.ErrAbortHandler)
 		}
 		if err != nil && off >= written {
 			panic(http.ErrAbortHandler)
@@ -368,13 +385,14 @@ func (s *httpSession) runProgressiveMux(p *progressiveMux, req core.HLSRequest) 
 	if err != nil {
 		return err
 	}
+	hw := s.hardware()
 	spec := runSpec{
 		Input: req.InputURL, InputHeaders: req.InputHeaders, InputScopeHeaders: scope,
 		CopyTimestamps: req.CopyTimestamps, Info: req.Info, Decision: req.Decision,
-		Start: req.StartOffset, Features: s.m.feat, Protocol: core.ProtocolHTTP, InputTimeout: s.m.opts.stallTimeout,
+		Start: req.StartOffset, Features: hw.feat, Protocol: core.ProtocolHTTP, InputTimeout: s.m.opts.stallTimeout,
 	}
 	if needsCopyKeyframe(spec) {
-		spec.SeekFrom, spec.HasSeekFrom = s.m.copyKeyframeBefore(p.ctx, spec)
+		spec.SeekFrom, spec.HasSeekFrom = s.m.copyKeyframeBeforeFor(p.ctx, hw.ffprobe, spec)
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		err = s.runProgressiveMuxAttempt(p, spec)
@@ -413,8 +431,8 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 	defer work[1].finish()
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
-	proc, err := s.m.runner.Start(Command{
-		Path: s.m.ffmpeg, Args: buildArgs(spec), Stdout: progressiveMuxWriter{p, ctx}, Background: true,
+	proc, err := startHardwareCommand(ctx, s.m.runner, Command{
+		Path: s.hardware().ffmpeg, Args: buildArgs(spec), hardwareLoad: spec.hardwareLoad(), hardwareDevice: spec.Accel.Device, Stdout: progressiveMuxWriter{p, ctx}, Background: true,
 	})
 	if err != nil {
 		work[2].finish()
@@ -442,6 +460,7 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 			empty := p.written == 0
 			p.mu.Unlock()
 			if empty {
+				coolDownHardwareProcess(proc)
 				cancel()
 				proc.Stop()
 				return errors.New("transcode: HTTP startup stalled")

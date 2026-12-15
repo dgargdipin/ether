@@ -16,7 +16,7 @@ func (i *instance) virtualPaths(r *http.Request, viewer *frontend.Viewer, keys [
 		return result
 	}
 	resolve := i.host.VirtualPaths.Paths
-	if i.protocol == "jellyfin" && jellyfinListFile(r) {
+	if jellyfinListFile(r) {
 		cached, ok := i.host.VirtualPaths.(frontend.CachedVirtualPaths)
 		if !ok {
 			return result

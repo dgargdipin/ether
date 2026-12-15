@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sort"
@@ -31,7 +32,7 @@ func devicePlaybackCaps(caps core.ClientCaps, remoteCap int, requireCopy bool) (
 }
 
 func releaseVideoPenalty(rel core.Release, title *core.Title, caps core.ClientCaps, remoteCap int, probe core.MediaInfo, probed bool) int {
-	video, _ := releaseDevicePenalties(rel, title, caps, remoteCap, probe, probed, false, nil)
+	video, _, _ := releaseDevicePenalties(rel, title, caps, remoteCap, probe, probed, false, nil, nil)
 	return video
 }
 
@@ -84,30 +85,34 @@ const (
 	audioConverts
 )
 
-func releaseDevicePenalties(rel core.Release, title *core.Title, caps core.ClientCaps, remoteCap int, probe core.MediaInfo, probed, weighAudio bool, wanted []string) (videoPenalty int, audio audioFit) {
+func releaseDevicePenalties(rel core.Release, title *core.Title, caps core.ClientCaps, remoteCap int, probe core.MediaInfo, probed, weighAudio bool, wanted []string, playback *core.DecideOptions) (videoPenalty int, audio audioFit, native bool) {
 	if caps.Download || caps.BroadcastBitrateKbps > 0 {
-		return 0, audioUnknown
+		return 0, audioUnknown, false
 	}
 	weighAudio = weighAudio && (len(caps.AudioCodecs) > 0 || len(caps.TranscodeAudioCodecs) > 0 || len(caps.AudioLimits) > 0 || caps.ConvertSurroundAudio)
 	checkVideo := len(caps.VideoCodecs) > 0 || caps.MaxHeight > 0 || caps.MaxBitrateKbps > 0 ||
-		caps.Product != "" || caps.Platform != "" || caps.Protocol != ""
+		len(caps.VideoMaxHeights) > 0 || len(caps.VideoLevels) > 0 ||
+		caps.Product != "" || caps.Platform != "" || caps.Protocol != "" || playback != nil
 	if !checkVideo && !weighAudio {
-		return 0, audioUnknown
+		return 0, audioUnknown, false
 	}
 	info := probe
 	estimated := !probed || probe.Estimated
+	original := false
 	if estimated {
-		if checkVideo && releaseNeedsVideoTranscode(rel, title, caps, remoteCap) {
-			videoPenalty = 2 + oversizedVideo(rel.Info.Height, caps.MaxHeight, bitrateForRelease(rel, title), caps.MaxBitrateKbps)
+		fit := releaseVideoFit(rel, title, caps, remoteCap)
+		if checkVideo && fit.kind != videoCopy {
+			videoPenalty = 2 + oversizedVideo(rel.Info.Height, caps.MaxHeight, int(fit.averageKbps), caps.MaxBitrateKbps)
 		}
 		// Missing video facts leave the release eligible for probing.
 		checkVideo = checkVideo && videoPenalty == 0 && (rel.Info.VideoCodec != "" || rel.Info.DolbyVision || rel.Info.HDR10) &&
-			(rel.Info.Container != "" || caps.Protocol == "vela")
+			(rel.Info.Container != "" || caps.Protocol == "vela" || playback != nil)
 		if !checkVideo && (!weighAudio || rel.Info.AudioCodec == "") {
-			return videoPenalty, audioUnknown
+			return videoPenalty, audioUnknown, false
 		}
+		original = videoPenalty == 0 && caps.OriginalSourceVideoCandidate(rel.Info.Container, rel.Info.VideoCodec)
 		info = estimateVariantInfo(title, sizedForEpisode(rel), wanted)
-		if bitrateForRelease(rel, title) <= 0 {
+		if fit.averageKbps <= 0 {
 			info.BitrateKbps = 0
 			for i := range info.Streams {
 				info.Streams[i].BitrateKbps = 0
@@ -121,19 +126,29 @@ func releaseDevicePenalties(rel core.Release, title *core.Title, caps core.Clien
 				info.Streams[i].BitrateKbps = 0
 			}
 		}
+	} else if v := info.Video(); v != nil {
+		original = caps.OriginalSourceVideoCandidate(info.Container, v.Codec) && caps.OriginalPlayback.SupportsVideo(info)
 	}
 	opts := core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1}
 	if caps.Protocol == "stremio" {
 		opts.Protocol = core.ProtocolHTTP
 	}
+	if playback != nil {
+		opts = *playback
+		// Stream indices are specific to a file. Use the candidate's
+		// default or preferred audio track when comparing sources.
+		opts.AudioStream, opts.SubtitleStream = -1, -1
+	}
 	var audioKnown bool
+	var selectedAudio *core.StreamInfo
 	if weighAudio {
 		pos := trackprefs.DefaultAudio(info, wanted, titleOriginalLanguage(title))
 		if pos >= 0 && info.Streams[pos].Codec != "" {
-			a := info.Streams[pos]
+			a := &info.Streams[pos]
+			selectedAudio = a
 			opts.AudioStream = a.Index
 			if estimated && rel.Info.Container == "" {
-				if transcode.AudioNeedsConversion(a, caps) {
+				if transcode.AudioNeedsConversion(*a, caps) {
 					audio = audioConverts
 				} else if caps.SupportsAudio(a.Codec) {
 					audio = audioCopies
@@ -144,11 +159,33 @@ func releaseDevicePenalties(rel core.Release, title *core.Title, caps core.Clien
 		}
 	}
 	if !checkVideo && !audioKnown {
-		return videoPenalty, audio
+		return videoPenalty, audio, false
+	}
+	if original && opts.DirectPlay {
+		originalOpts := opts
+		if caps.MaxHeight > 0 && (opts.MaxHeight == 0 || caps.MaxHeight < opts.MaxHeight) {
+			originalOpts.MaxHeight = caps.MaxHeight
+		}
+		originalInfo := info
+		if estimated {
+			originalInfo.Container = rel.Info.Container
+		}
+		if len(transcode.OriginalPlaybackBudgetRejection(originalInfo, caps, originalOpts, remoteCap)) == 0 {
+			if a := selectedAudio; a != nil {
+				audio = audioConverts
+				if caps.OriginalPlayback.SupportsAudio(a.Codec) {
+					audio = audioCopies
+				}
+			}
+			return 0, audio, caps.OriginalPlayback.Supports(info, opts.AudioStream)
+		}
 	}
 	d := transcode.Decide(info, caps, opts, transcode.Policy{RemoteMaxBitrateKbps: remoteCap})
 	if d.Kind == "" {
-		return videoPenalty, audio
+		if playback != nil && checkVideo && info.Video() != nil {
+			videoPenalty = 2 + oversizedVideo(info.Video().Height, caps.MaxHeight, info.BitrateKbps, caps.MaxBitrateKbps)
+		}
+		return videoPenalty, audio, false
 	}
 	if audioKnown {
 		audio = audioCopies
@@ -159,14 +196,7 @@ func releaseDevicePenalties(rel core.Release, title *core.Title, caps core.Clien
 	if checkVideo && d.Kind != core.DecisionDirectPlay && d.EncodesVideo(info) {
 		videoPenalty = 2 + oversizedVideo(info.Video().Height, caps.MaxHeight, info.BitrateKbps, caps.MaxBitrateKbps)
 	}
-	return videoPenalty, audio
-}
-
-func bitrateForRelease(rel core.Release, title *core.Title) int {
-	if title == nil || title.Runtime <= 0 || rel.Info.FullSeason {
-		return 0
-	}
-	return int(float64(rel.Size) * 8 / title.Runtime.Seconds() / 1000)
+	return videoPenalty, audio, d.Kind == core.DecisionDirectPlay
 }
 
 func oversizedVideo(height, maxHeight, bitrate, maxBitrate int) int {
@@ -174,6 +204,57 @@ func oversizedVideo(height, maxHeight, bitrate, maxBitrate int) int {
 		return 1
 	}
 	return 0
+}
+
+type autoVideoFit uint8
+
+const (
+	autoVideoUnranked autoVideoFit = iota
+	autoVideoCopy
+	autoVideoUnknown
+	autoVideoEncode
+)
+
+func foregroundVideoCopy(ctx context.Context, req core.ResolveRequest, mode string) bool {
+	if mode != "only" || !playbackSearch(ctx) || !core.IsAutoVersionSelector(req.Prefer) ||
+		req.PreferredOnly || req.Client.Download || req.Client.BroadcastBitrateKbps > 0 ||
+		core.DiscNavigation(ctx) || channelAvailabilityCheck(ctx) {
+		return false
+	}
+	selection, ok := core.PlaybackSourceDecision(ctx)
+	return !ok || ((selection.Options.DirectPlay || selection.Options.DirectStream) &&
+		!(selection.Options.BurnSubtitles && selection.Options.SubtitleStream >= 0))
+}
+
+// rankAutoVideoCopy retains every eligible release for health and open
+// failover. Within a compatibility tier the owner's ranking leads, with
+// native playback breaking ties between comparable video-copy releases.
+func rankAutoVideoCopy(cands []candidate) {
+	if len(cands) < 2 || cands[0].autoVideo == autoVideoUnranked {
+		return
+	}
+	slices.SortStableFunc(cands, func(a, b candidate) int {
+		return cmp.Compare(a.autoVideo, b.autoVideo)
+	})
+	for start := 0; start < len(cands) && cands[start].autoVideo == autoVideoCopy; {
+		lead := cands[start]
+		end := start + 1
+		for end < len(cands) && cands[end].autoVideo == autoVideoCopy &&
+			cands[end].cf == lead.cf && cands[end].keys.sourceBand == lead.keys.sourceBand &&
+			cands[end].keys.revision == lead.keys.revision && sameQuality(lead, cands[end]) {
+			end++
+		}
+		slices.SortStableFunc(cands[start:end], func(a, b candidate) int {
+			if a.nativePlayback == b.nativePlayback {
+				return 0
+			}
+			if a.nativePlayback {
+				return -1
+			}
+			return 1
+		})
+		start = end
+	}
 }
 
 // rankDevicePlayback shifts an encode down the existing ranking by a bounded
@@ -193,7 +274,7 @@ func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, tr
 		if hasVideoCopy && !menu {
 			kept := cands[:0]
 			for _, c := range cands {
-				if c.rel.ID == preferred || c.videoPenalty == 0 {
+				if c.rel.ID == preferred || c.localFirst || c.videoPenalty == 0 {
 					kept = append(kept, c)
 				} else if trace != nil {
 					trace.Candidates[c.trace].Reason = "video encode skipped because a video-copy version exists"
@@ -245,16 +326,43 @@ func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, tr
 	return cands
 }
 
+// preferMobileAudioCopy is the foreground Auto tie-break. Preserve the
+// ranked picture quality and the owner's release and language preferences.
+func preferMobileAudioCopy(cands []candidate) {
+	lead := cands[0]
+	if lead.audio != audioConverts || lead.videoPenalty != 0 || lead.rel.Info.Height <= 0 {
+		return
+	}
+	for i := 1; i < len(cands); i++ {
+		c := cands[i]
+		a, b := lead.rel.Info, c.rel.Info
+		if !sameDevicePreferenceBand(lead, c, false) || !samePreferenceTier(lead, c) ||
+			lead.keys.position != c.keys.position || lead.keys.height != c.keys.height ||
+			lead.keys.revision != c.keys.revision || lead.cf != c.cf ||
+			a.Height != b.Height || a.Source != b.Source || a.VideoCodec != b.VideoCodec ||
+			a.HDR10 != b.HDR10 || a.DolbyVision != b.DolbyVision || a.Stereo3D != b.Stereo3D {
+			return
+		}
+		if c.audio == audioCopies {
+			copy(cands[1:i+1], cands[:i])
+			cands[0] = c
+			return
+		}
+	}
+}
+
 func sameDevicePreferenceBand(a, b candidate, only bool) bool {
-	return a.identityWeak == b.identityWeak && a.audioUnverified == b.audioUnverified && a.trackPreference == b.trackPreference &&
+	return a.preferredStereo == b.preferredStereo && a.localFirst == b.localFirst && a.identityWeak == b.identityWeak && a.audioUnverified == b.audioUnverified && a.audioEvidence == b.audioEvidence && a.trackPreference == b.trackPreference &&
 		(only || a.policy.Fallback == b.policy.Fallback && a.langOK == b.langOK && a.bandwidth == b.bandwidth)
 }
 
-func (s *Service) autoVersionCandidates(caps core.ClientCaps, candidates []candidate) []candidate {
+func (s *Service) autoVersionCandidates(caps core.ClientCaps, profile core.QualityProfile, candidates []candidate) []candidate {
 	videoOff, _ := s.transcodeSettingsFor(caps)
+	effective := releaseparse.EffectiveThreeDMode(profile.ThreeDMode, caps)
 	var eligible []candidate
 	for _, c := range candidates {
-		if !releaseparse.IsStereo(c.rel.Info.Stereo3D) && (!videoOff || c.videoPenalty == 0) {
+		if preferredStereo(c, profile, caps) ||
+			(!releaseparse.IsStereo(c.rel.Info.Stereo3D) && effective != core.ThreeDRequire && (!videoOff || c.videoPenalty == 0)) {
 			eligible = append(eligible, c)
 		}
 	}
@@ -291,6 +399,9 @@ func (s *Service) includeVideoCopyVersion(ctx context.Context, req core.ResolveR
 				v.AvailabilityNote = "This device needs video transcoding to play this version."
 			}
 		}
+	}
+	if versions[0].FixedLabel {
+		return versions
 	}
 	if !hasCopy {
 		if limit <= 0 || limit > core.MaxVariants {
@@ -346,10 +457,10 @@ func (s *Service) preferReadyVelaVideoCopy(ctx context.Context, req core.Resolve
 	var rest []candidate
 	for _, c := range cands {
 		if c.knownVideoCopy() && c.rel.Info.Edition == lead.rel.Info.Edition && c.bandwidth >= lead.bandwidth &&
-			(c.rel.Info.Height >= 720 || c.rel.Info.Height == lead.rel.Info.Height) &&
-			(videoOff || c.rel.Info.Height >= lead.rel.Info.Height) &&
+			(c.rel.Info.ResolutionTier() >= 720 || c.rel.Info.ResolutionTier() == lead.rel.Info.ResolutionTier()) &&
+			(videoOff || c.rel.Info.ResolutionTier() >= lead.rel.Info.ResolutionTier()) &&
 			sameDevicePreferenceBand(c, lead, true) && c.policy.Fallback <= lead.policy.Fallback &&
-			(!lead.localFirst || c.localFirst) && (!lead.subtitlePriority || c.subtitlePriority) &&
+			(!lead.localFirst || c.localFirst) &&
 			c.keys.sourceBand <= lead.keys.sourceBand &&
 			(!lead.langOK || c.langOK) && !c.identityConflict && !c.belowScore && !c.fallback && !c.starved &&
 			c.keys.addonOrder == 0 && !c.rel.OpensOnDemand() && (c.localFirst || c.verified || s.candidateKnownCached(c) || vault.KeyOf(c.rel) != "") {

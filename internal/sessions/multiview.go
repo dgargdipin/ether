@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	multiviewGroupTTL  = 30 * time.Minute
-	maxMultiviewGroups = 4096
+	multiviewGroupTTL           = 30 * time.Minute
+	maxMultiviewGroups          = 4096
+	maxMultiviewGroupsPerViewer = 64
 )
 
 type multiviewGroup struct {
@@ -58,6 +59,15 @@ func (b *Broker) CreateMultiviewGroup(ctx context.Context, a frontend.SessionAcc
 	b.pruneExpiredMultiviewLocked(now)
 	if len(b.multiviewGroups) >= maxMultiviewGroups {
 		return frontend.MultiviewGroup{}, core.ErrStreamLimit
+	}
+	owned := 0
+	for _, group := range b.multiviewGroups {
+		if group.viewerID == v.ID {
+			owned++
+			if owned >= maxMultiviewGroupsPerViewer {
+				return frontend.MultiviewGroup{}, core.ErrStreamLimit
+			}
+		}
 	}
 	if b.multiviewGroups == nil {
 		b.multiviewGroups = make(map[string]*multiviewGroup)
@@ -128,6 +138,7 @@ func (b *Broker) DeleteMultiviewGroup(ctx context.Context, a frontend.SessionAcc
 	b.pruneNonGroupEpochsLocked()
 	for planID, p := range b.plans {
 		if p.request.Multiview != nil && p.request.Multiview.GroupID == groupID {
+			p.uploadReservation.Release()
 			delete(b.plans, planID)
 		}
 	}
@@ -263,15 +274,16 @@ func multiviewTileMaxHeight(deviceMaxHeight, tileCount, declaredTileHeight int) 
 	return hint
 }
 
-// replanLive re-tunes an active live session (such as upgrading a focused
-// multiview tile) with a revised MaxHeight cap while preserving the broker
-// session identity and sibling multiview tiles. The old output continues
-// playing until the replacement is ready, and if the source cannot go higher
-// the existing output and URL are kept unchanged. Caller holds the tile or
-// owner gate.
-func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brokerSession, requestedMaxHeight int) (string, error) {
+// replanLive changes the quality cap or replaces a failed copy route with
+// encoded output while preserving the broker session and sibling tiles. The
+// caller holds the tile or owner gate throughout the handover.
+func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brokerSession, requestedHeight *int, recoverVideo bool) (string, error) {
 	if b.deps.Live == nil || snap == nil || !snap.live || snap.directLive != nil || snap.public.Channel == "" {
 		return "", core.ErrNotAvailable
+	}
+	requestedMaxHeight := snap.caps.MaxHeight
+	if requestedHeight != nil {
+		requestedMaxHeight = *requestedHeight
 	}
 	if requestedMaxHeight < 0 || requestedMaxHeight > 16384 {
 		return "", frontend.ErrInvalidMultiview
@@ -289,7 +301,7 @@ func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brok
 	}
 	oldPath := "/sessions/media/" + snap.public.ID + "/" + snap.grant + "/live/index.m3u8"
 	upgrading := requestedMaxHeight == 0 || (snap.caps.MaxHeight > 0 && (nextHeight == 0 || nextHeight > snap.caps.MaxHeight))
-	if nextHeight == snap.caps.MaxHeight || (upgrading && snap.knownVideoHeight > 0 && snap.caps.MaxHeight > 0 && snap.knownVideoHeight < snap.caps.MaxHeight) {
+	if !recoverVideo && (nextHeight == snap.caps.MaxHeight || (upgrading && snap.knownVideoHeight > 0 && snap.caps.MaxHeight > 0 && snap.knownVideoHeight < snap.caps.MaxHeight)) {
 		b.mu.Lock()
 		b.touchMultiviewLocked(snap.multiviewGroup, b.deps.Now())
 		b.mu.Unlock()
@@ -299,6 +311,18 @@ func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brok
 	nextCaps := snap.caps
 	nextCaps.MaxHeight = nextHeight
 	nextCaps.ExplicitMaxHeight = nextHeight > 0
+	if recoverVideo {
+		if snap.caps.LiveRecoveryEncode {
+			return oldPath, nil
+		}
+		video, audio := nextCaps.LiveRecoveryCodecs()
+		if video == "" || audio == "" {
+			return "", core.ErrNotAvailable
+		}
+		nextCaps.LiveRecoveryEncode = true
+		nextCaps.TranscodeVideoCodecs = []string{video}
+		nextCaps.TranscodeAudioCodecs = []string{audio}
+	}
 
 	liveCtx := core.WithLiveHandover(core.WithLiveApp(ctx, string(snap.public.Protocol)))
 	if err := b.deps.Live.Allowed(liveCtx, viewer, snap.public.Channel); err != nil {
@@ -317,7 +341,7 @@ func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brok
 	}
 
 	newHeight := liveVideoHeight(tunedMedia)
-	if snap.knownVideoHeight > 0 && newHeight > 0 {
+	if !recoverVideo && snap.knownVideoHeight > 0 && newHeight > 0 {
 		noUpgrade := upgrading && newHeight <= snap.knownVideoHeight
 		noDowngrade := !upgrading && nextHeight > 0 && (snap.caps.MaxHeight == 0 || nextHeight < snap.caps.MaxHeight) && newHeight >= snap.knownVideoHeight
 		if noUpgrade || noDowngrade {
@@ -330,6 +354,9 @@ func (b *Broker) replanLive(ctx context.Context, viewer *core.Viewer, snap *brok
 	}
 
 	liveMedia := normalizeLiveMedia(tunedMedia, livePlanContainer(nextCaps))
+	if snap.public.Protocol == "silo" {
+		liveMedia = siloMeasuredLiveMedia(tunedMedia)
+	}
 	newGrant := rand.Text()
 	newMediaPath := "/sessions/media/" + snap.public.ID + "/" + newGrant + "/live/index.m3u8"
 	now := b.deps.Now()

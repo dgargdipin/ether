@@ -3,7 +3,7 @@ import { Check } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { t, tn } from "../../i18n";
 import { EntryArt, StateDot, entryLabel } from "./parts";
-import { addDays, episodeCode, formatDay, stateOn, type CalendarEntry } from "./model";
+import { STATE_META, addDays, episodeCode, formatDay, stateOn, type CalendarEntry } from "./model";
 
 /** Chip height plus the gap above it, and the day header with padding. */
 const CHIP = 28;
@@ -254,18 +254,6 @@ function Chip({
 
 function StateBar({ state }: { state: ReturnType<typeof stateOn> }) {
   return (
-    <span
-      className={cn(
-        "absolute inset-y-0 left-0 w-[3px]",
-        state === "available"
-          ? "bg-success"
-          : state === "today"
-            ? "bg-primary"
-            : state === "upcoming"
-              ? "bg-info"
-              : "bg-warning",
-      )}
-      aria-hidden
-    />
+    <span className={cn("absolute inset-y-0 left-0 w-[3px]", STATE_META[state].bar)} aria-hidden />
   );
 }

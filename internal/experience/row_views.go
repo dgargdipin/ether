@@ -16,6 +16,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
@@ -61,10 +62,12 @@ var ErrRowViewStale = frontend.ErrRowViewStale
 // RowViewSnapshot is produced by the trusted row ranker after policy and
 // layout. Entries are identities only; ResolveEntry must rehydrate them.
 type RowViewSnapshot struct {
+	Locale    string `json:"locale,omitempty"`
 	Row       frontend.Row
 	Situation core.HomeSituation
 	Placement frontend.Placement
 	ViewID    string
+	Tab       string
 	Item      core.RatingKey
 	Entries   []core.NeutralEntryRef
 	Truncated bool
@@ -91,16 +94,34 @@ type RowViewOptions struct {
 	ResolveEntry     func(context.Context, *core.User, core.Device, core.Protocol, core.NeutralEntryRef) (frontend.RowEntry, error)
 	// ResolveEntries may batch rehydration; every call must perform fresh policy checks.
 	ResolveEntries func(context.Context, *core.User, core.Device, core.Protocol, []core.NeutralEntryRef) ([]frontend.RowEntry, error)
+	ScopePlacement func(context.Context, *core.User, frontend.Placement, string) context.Context
 	Receipts       *Receipts
 }
 
 func (s *RowViewService) resolveAll(ctx context.Context, u *core.User, device core.Device, protocol core.Protocol, refs []core.NeutralEntryRef) ([]frontend.RowEntry, error) {
 	var entries []frontend.RowEntry
 	if s.o.ResolveEntries != nil {
-		var err error
-		entries, err = s.o.ResolveEntries(ctx, u, device, protocol, refs)
-		if err != nil || len(entries) != len(refs) {
+		// A title can appear on many shelves in one visit. Resolve it once
+		// per policy pass. Keep distinct watchlist and badge references.
+		unique := make([]core.NeutralEntryRef, 0, len(refs))
+		index := make(map[core.NeutralEntryRef]int, len(refs))
+		order := make([]int, len(refs))
+		for i, ref := range refs {
+			n, ok := index[ref]
+			if !ok {
+				n = len(unique)
+				index[ref] = n
+				unique = append(unique, ref)
+			}
+			order[i] = n
+		}
+		resolved, err := s.o.ResolveEntries(ctx, u, device, protocol, unique)
+		if err != nil || len(resolved) != len(unique) {
 			return nil, ErrRowViewStale
+		}
+		entries = make([]frontend.RowEntry, len(refs))
+		for i, n := range order {
+			entries[i] = resolved[n]
 		}
 	} else {
 		entries = make([]frontend.RowEntry, 0, len(refs))
@@ -188,7 +209,10 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		return nil, err
 	}
 	req.Viewer = u
-	scopeBytes, err := json.Marshal([]any{u.ID, req.Device.ID, req.Device.Language, req.Device.Platform, req.Device.Product, req.Device.DeviceName, req.Protocol, req.Placement, req.ViewID, req.Item})
+	if s.o.ScopePlacement != nil {
+		ctx = s.o.ScopePlacement(ctx, u, req.Placement, req.ViewID)
+	}
+	scopeBytes, err := json.Marshal([]any{u.ID, req.Device.ID, req.Device.Language, req.Device.Platform, req.Device.Product, req.Device.DeviceName, req.Protocol, req.Placement, req.ViewID, req.Tab, req.Item})
 	if err != nil {
 		return nil, err
 	}
@@ -239,17 +263,28 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 			continue
 		}
 		seen[snap.Row.ID] = true
-		if snap.Placement != req.Placement || snap.ViewID != req.ViewID || snap.Item != req.Item {
+		if snap.Placement != req.Placement || snap.ViewID != req.ViewID || snap.Tab != req.Tab || snap.Item != req.Item {
 			slog.Warn("experience: dropping row view", "row", snap.Row.ID, "kind", snap.Row.Kind, "reason", "placement mismatch")
 			continue
 		}
 		entries := make([]core.NeutralEntryRef, 0, len(snap.Entries))
-		seenEntries := map[core.NeutralEntryRef]bool{}
+		type entryIdentity struct{ kind, id string }
+		seenEntries := make(map[entryIdentity]int, len(snap.Entries))
 		for _, ref := range snap.Entries {
-			if ref.ID == "" || seenEntries[ref] {
+			if ref.ID == "" {
 				continue
 			}
-			seenEntries[ref] = true
+			identity := entryIdentity{ref.Kind, ref.ID}
+			if index, seen := seenEntries[identity]; seen {
+				// Keep the first position and first supplied badge.
+				entry := &entries[index]
+				if entry.Badge == "" {
+					entry.Badge = ref.Badge
+				}
+				entry.Watchlist = entry.Watchlist || ref.Watchlist
+				continue
+			}
+			seenEntries[identity] = len(entries)
 			entries = append(entries, ref)
 		}
 		snap.Entries = entries[:min(len(entries), 1000)]
@@ -296,6 +331,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 	type candidate struct{ scope, payload string }
 	candidates := make([]candidate, 0, len(valid))
 	for _, snap := range valid {
+		snap.Locale = rowtext.Locale(req.Device.Language)
 		snap.Row.Entries, snap.Row.Items = nil, nil
 		snap.Row.Handle, snap.Row.ImpressionID = "", ""
 		payload, err := json.Marshal(snap)
@@ -303,7 +339,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 			slog.Warn("experience: dropping row view", "row", snap.Row.ID, "kind", snap.Row.Kind, "reason", "snapshot too large")
 			continue
 		}
-		scope, err := json.Marshal([]any{u.ID, req.Device.ID, req.Device.Language, req.Device.Platform, req.Device.Product, req.Device.DeviceName, req.Protocol, req.Placement, req.ViewID, req.Item, snap.Row.ID})
+		scope, err := json.Marshal([]any{u.ID, req.Device.ID, req.Device.Language, req.Device.Platform, req.Device.Product, req.Device.DeviceName, req.Protocol, req.Placement, req.ViewID, req.Tab, req.Item, snap.Row.ID})
 		if err != nil {
 			return nil, err
 		}
@@ -544,7 +580,7 @@ func (s *RowViewService) loadManifest(ctx context.Context, req frontend.RowViewR
 			return nil, false, ErrRowViewStale
 		}
 		var snap RowViewSnapshot
-		if json.Unmarshal([]byte(row.payload), &snap) != nil || snap.Placement != req.Placement || snap.ViewID != req.ViewID || snap.Item != req.Item {
+		if json.Unmarshal([]byte(row.payload), &snap) != nil || snap.Placement != req.Placement || snap.ViewID != req.ViewID || snap.Tab != req.Tab || snap.Item != req.Item {
 			return nil, false, ErrRowViewStale
 		}
 		allRefs = append(allRefs, snap.Entries...)
@@ -643,6 +679,12 @@ func (s *RowViewService) ResolveRowView(ctx context.Context, req frontend.RowVie
 	if err = json.Unmarshal([]byte(payload), &snap); err != nil {
 		return page, err
 	}
+	if rowtext.Locale(snap.Locale) != rowtext.Locale(req.Device.Language) {
+		return page, ErrRowViewStale
+	}
+	if s.o.ScopePlacement != nil {
+		ctx = s.o.ScopePlacement(ctx, u, snap.Placement, snap.ViewID)
+	}
 	if !s.o.ValidRow(ctx, u, req.Device, req.Protocol, snap) {
 		return page, ErrRowViewStale
 	}
@@ -692,7 +734,7 @@ func (s *RowViewService) ResolveRowView(ctx context.Context, req frontend.RowVie
 	}
 	imp := &core.NeutralImpression{RowID: snap.Row.ID, Kind: snap.Row.Kind, Title: snap.Row.Title, Purpose: snap.Row.Purpose, Rank: snap.Row.Rank, Situation: snap.Situation, Collection: snap.Row.Collection, Placement: string(snap.Placement), ViewID: snap.ViewID, Item: snap.Item}
 	for _, e := range page.Entries {
-		imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(e.Kind), ID: entryIdentity(e)})
+		imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(e.Kind), ID: entryIdentity(e), Watchlist: e.Watchlist})
 		if e.Title != nil {
 			imp.Items = append(imp.Items, e.Title.Key)
 		}

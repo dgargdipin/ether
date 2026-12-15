@@ -1,13 +1,150 @@
 package plex
 
 import (
-	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"context"
+	"errors"
 	"net/http"
+	"net/url"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
+const artworkChoicePrefix = "ether-choice-"
+
+func artworkChoiceContext(ctx context.Context, kind string) context.Context {
+	return frontend.WithArtworkKinds(frontend.WithoutArtworkMetadata(ctx), map[string]bool{kind: true})
+}
+
+func ownerArtworkRequest(r *http.Request, key frontend.RatingKey) frontend.ArtworkRequest {
+	pr := FromContext(r.Context())
+	return frontend.ArtworkRequest{Viewer: pr.User, Item: key, Device: frontend.Device{Product: pr.Product, Platform: pr.Platform}}
+}
+
+func artworkChoiceBase(key frontend.RatingKey, kind string) string {
+	element := "thumb"
+	if kind == frontend.ImageBackdrop {
+		element = "art"
+	}
+	return "/library/metadata/" + key.String() + "/" + element
+}
+
+func (s *Server) selectOwnerArtwork(w http.ResponseWriter, r *http.Request, req frontend.ArtworkRequest, kind, ref string) {
+	art := s.getHost().Artwork
+	uploader, ok := art.(frontend.ArtworkUploader)
+	ctx := artworkChoiceContext(r.Context(), kind)
+	images, _, err := art.List(ctx, req)
+	if err != nil {
+		writeHTTPError(w, http.StatusNotFound)
+		return
+	}
+	first := true
+	for _, img := range images {
+		if img.Kind != kind {
+			continue
+		}
+		if ref == artworkChoicePrefix+img.Tag || ref == img.Tag || (first && ref == "") || ref == img.Path {
+			if first && (ref == "" || ref == img.Tag) {
+				s.writeEmpty(w, r)
+				return
+			}
+			if !ok {
+				writeHTTPError(w, http.StatusNotFound)
+				return
+			}
+			data, contentType, err := art.Read(ctx, req, img, frontend.ArtworkTransform{})
+			if err != nil || uploader.Upload(r.Context(), req, kind, data, contentType) != nil {
+				writeHTTPError(w, http.StatusBadRequest)
+				return
+			}
+			s.writeEmpty(w, r)
+			return
+		}
+		first = false
+	}
+	if ref == "" {
+		s.writeEmpty(w, r)
+		return
+	}
+	writeHTTPError(w, http.StatusBadRequest)
+}
+
+const playlistPosterPreviewPrefix = "playlist-poster-"
+const playlistDefaultPosterStamp = "playlist-default"
+
+func playlistPosterPath(key frontend.RatingKey, tag string) string {
+	return "/library/metadata/" + key.String() + "/thumb/" + playlistPosterPreviewPrefix + tag
+}
+
+func (s *Server) handlePosterArtwork(w http.ResponseWriter, r *http.Request) {
+	key, err := keyParam(r)
+	if err != nil || key.Kind() != frontend.KindPlaylist {
+		s.ownerOnly(s.handleOwnerArtwork)(w, r)
+		return
+	}
+	viewer := FromContext(r.Context()).User
+	if viewer == nil || viewer.Delegated {
+		writeHTTPError(w, http.StatusForbidden)
+		return
+	}
+	req := frontend.ArtworkRequest{Viewer: viewer, Item: key}
+	art := s.getHost().Artwork
+	if selected := r.URL.Query().Get("url"); r.Method == http.MethodPut && selected != "" {
+		base := "/library/metadata/" + key.String() + "/thumb"
+		path, _, _ := strings.Cut(selected, "?")
+		tag, candidate := strings.CutPrefix(path, base+"/"+playlistPosterPreviewPrefix)
+		switch {
+		case candidate, selected == "default://", path == base+"/"+playlistDefaultPosterStamp:
+			store, ok := art.(frontend.PlaylistPosterArtwork)
+			if !ok {
+				s.handlePlaylistMetadataRefusal(w, r)
+				return
+			}
+			if candidate && tag == "" {
+				writeHTTPError(w, http.StatusBadRequest)
+				return
+			}
+			if !candidate {
+				tag = ""
+			}
+			if err := store.SelectPlaylistPoster(r.Context(), req, tag); err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			s.writeEmpty(w, r)
+			return
+		}
+		// Selection URLs issued by this server are handled above. External
+		// image URLs use the same checked fetch as the upload endpoint.
+		u, err := url.Parse(selected)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			writeHTTPError(w, http.StatusBadRequest)
+			return
+		}
+	}
+	uploader, ok := art.(frontend.ArtworkUploadHandler)
+	if !ok {
+		s.handlePlaylistMetadataRefusal(w, r)
+		return
+	}
+	if err := uploader.UploadRequest(w, r, req, frontend.ImagePoster, false); err != nil {
+		if errors.Is(err, frontend.ErrNotFound) {
+			writeHTTPError(w, http.StatusNotFound)
+		} else {
+			writeHTTPError(w, http.StatusBadRequest)
+		}
+		return
+	}
+	s.writeEmpty(w, r)
+}
+
 func (s *Server) handleOwnerArtwork(w http.ResponseWriter, r *http.Request) {
+	if FromContext(r.Context()).User.Delegated {
+		writeHTTPError(w, http.StatusForbidden)
+		return
+	}
 	key, err := keyParam(r)
 	if err == nil && key.Kind() == frontend.KindPlaylist {
 		s.handlePlaylistMetadataRefusal(w, r)
@@ -26,33 +163,25 @@ func (s *Server) handleOwnerArtwork(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, 404)
 		return
 	}
-	req := frontend.ArtworkRequest{Viewer: FromContext(r.Context()).User, Item: key}
-	if r.Method == http.MethodPut && r.URL.Query().Get("url") != "" {
-		element := "thumb"
-		if kind == frontend.ImageBackdrop {
-			element = "art"
-		}
-		selectedURL := r.URL.Query().Get("url")
-		base := "/library/metadata/" + key.String() + "/" + element
-		if selectedURL == base || strings.HasPrefix(selectedURL, base+"/") {
-			images, _, e := s.getHost().Artwork.List(r.Context(), req)
-			if e != nil {
-				writeHTTPError(w, 404)
-				return
-			}
-			valid := selectedURL == base
-			for _, img := range images {
-				if img.Kind == kind && selectedURL == base+"/"+img.Tag {
-					valid = true
-					break
+	req := ownerArtworkRequest(r, key)
+	if selectedURL := r.URL.Query().Get("url"); selectedURL != "" {
+		base := artworkChoiceBase(key, kind)
+		if parsed, err := url.Parse(selectedURL); err == nil && parsed.User == nil {
+			local := parsed.Scheme == "" && parsed.Host == ""
+			if local || (parsed.Scheme == "http" || parsed.Scheme == "https") && strings.EqualFold(parsed.Host, r.Host) {
+				if parsed.Path == base {
+					s.selectOwnerArtwork(w, r, req, kind, "")
+					return
+				}
+				if ref, ok := strings.CutPrefix(parsed.Path, base+"/"); ok {
+					s.selectOwnerArtwork(w, r, req, kind, ref)
+					return
+				}
+				if local {
+					s.selectOwnerArtwork(w, r, req, kind, selectedURL)
+					return
 				}
 			}
-			if !valid {
-				writeHTTPError(w, 400)
-				return
-			}
-			s.writeEmpty(w, r)
-			return
 		}
 	}
 	if err := uploader.UploadRequest(w, r, req, kind, false); err != nil {
@@ -73,26 +202,63 @@ func (s *Server) ownerArtworkCandidates(w http.ResponseWriter, r *http.Request) 
 		writeHTTPError(w, 404)
 		return
 	}
-	images, _, err := art.List(r.Context(), frontend.ArtworkRequest{Viewer: FromContext(r.Context()).User, Item: key})
+	kind := frontend.ImagePoster
+	if strings.HasSuffix(r.URL.Path, "/arts") {
+		kind = frontend.ImageBackdrop
+	}
+	req := ownerArtworkRequest(r, key)
+	images, _, err := art.List(artworkChoiceContext(r.Context(), kind), req)
 	if err != nil {
 		writeHTTPError(w, 404)
 		return
-	}
-	kind, element := frontend.ImagePoster, "thumb"
-	if strings.HasSuffix(r.URL.Path, "/arts") {
-		kind, element = frontend.ImageBackdrop, "art"
 	}
 	mc := libraryContainer()
 	for _, img := range images {
 		if img.Kind != kind {
 			continue
 		}
-		path := "/library/metadata/" + key.String() + "/" + element + "/" + img.Tag
-		mc.Metadata = append(mc.Metadata, model.Metadata{RatingKey: img.Path, Key: path, Thumb: path, Extra: []model.Attr{model.A("selected", true)}})
-		break
+		selected := len(mc.Metadata) == 0
+		path := artworkChoiceBase(key, kind) + "/" + artworkChoicePrefix + img.Tag
+		candidate := model.Metadata{RatingKey: path, Key: path, Thumb: path, Extra: []model.Attr{model.A("selected", selected)}}
+		candidate.SetElement("Photo")
+		mc.Metadata = append(mc.Metadata, candidate)
+		if req.Viewer == nil || !req.Viewer.IsOwner || req.Viewer.Delegated {
+			break
+		}
 	}
 	mc.Size = len(mc.Metadata)
 	s.write(w, r, mc)
+}
+
+func (s *Server) serveArtworkChoice(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element, tag string) {
+	kind := frontend.ImagePoster
+	if element == "art" {
+		kind = frontend.ImageBackdrop
+	}
+	art := s.getHost().Artwork
+	req := ownerArtworkRequest(r, key)
+	ctx := artworkChoiceContext(r.Context(), kind)
+	if art != nil {
+		images, _, err := art.List(ctx, req)
+		if err == nil {
+			for _, img := range images {
+				if img.Kind != kind || img.Tag != tag {
+					continue
+				}
+				data, ct, err := art.Read(ctx, req, img, frontend.ArtworkTransform{})
+				if err == nil {
+					data, ct, err = s.transformPhoto(r, data, ct)
+				}
+				if err == nil {
+					w.Header().Add("Vary", "X-Plex-Token")
+					writeArtworkBytes(w, r, data, ct, kitimages.Revalidate)
+					return
+				}
+				break
+			}
+		}
+	}
+	writeHTTPError(w, http.StatusNotFound)
 }
 
 func (s *Server) ownerArtworkVersion(t *frontend.Title, kind string) string {

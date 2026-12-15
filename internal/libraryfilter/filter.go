@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/store"
+	"math"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
@@ -21,6 +23,7 @@ import (
 
 type condition struct {
 	predicateMatch func(*core.Title) bool
+	libraryID      core.LibraryID
 
 	children      []condition
 	predicate     *core.Filter
@@ -48,9 +51,21 @@ type Filter struct {
 	pluginCatalogueSQL     string
 	pluginCatalogueArgs    []any
 	pluginCataloguePreview bool
+	dialect                store.Dialect
 	rules                  []rule
 	movieFallback          string // show or hide
 	showFallback           string // show or hide
+}
+
+// ForDialect returns a shallow copy of f that emits SQL for d (PostgreSQL uses
+// built-in Unicode LOWER(); SQLite guards non-ASCII needles with unicode_lower).
+func (f *Filter) ForDialect(d store.Dialect) *Filter {
+	if f == nil || f.dialect == d {
+		return f
+	}
+	out := *f
+	out.dialect = d
+	return &out
 }
 
 // CompilePolicy compiles ordered rules. fallback is "show" or "hide" for
@@ -205,6 +220,13 @@ func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompil
 		}
 		return c, nil
 	}
+	if r.Field == core.RuleFieldLibrary && !plugin {
+		var id core.LibraryID
+		if (r.Op != "is" && r.Op != "isNot") || json.Unmarshal(r.Value, &id) != nil || id <= 0 {
+			return condition{}, fmt.Errorf("choose a library and either is or is not")
+		}
+		return condition{field: r.Field, op: r.Op, libraryID: id}, nil
+	}
 	if strings.HasPrefix(r.Field, "browse:") || r.Field == "viewer" {
 		if r.Op != "is" && r.Op != "isNot" {
 			return condition{}, fmt.Errorf("invalid browse comparison")
@@ -273,6 +295,9 @@ func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompil
 			return condition{}, fmt.Errorf("unsupported media type %q", f.Type)
 		}
 		return condition{field: r.Field, op: r.Op, predicate: &f}, nil
+	}
+	if r.Field == core.RuleFieldTag {
+		return compileTag(r, plugin)
 	}
 	field := r.Field
 	if field == "network" {
@@ -353,6 +378,49 @@ func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompil
 	default:
 		return condition{}, fmt.Errorf("unsupported catalogue field %q", r.Field)
 	}
+	return c, nil
+}
+
+// compileTag compiles an owner-tag condition (catalog_owner_tags) into a
+// catalogue predicate, so SQL and single-title checks read the same tag
+// rows. in/is match a title carrying any of the values; notIn/isNot match a
+// title carrying none; known and unknown ask whether it has any tag. An
+// episode or season reads its show's tags.
+func compileTag(r core.CollectionRule, plugin bool) (condition, error) {
+	if plugin {
+		return condition{}, fmt.Errorf("tags apply only to catalogue titles")
+	}
+	c := condition{field: r.Field, op: "is"}
+	switch r.Op {
+	case "known", "unknown":
+		if r.Op == "unknown" {
+			c.op = "isNot"
+		}
+		c.predicate = &core.Filter{AnyOwnerTag: true}
+		return c, nil
+	case "in", "is", "notIn", "isNot":
+	default:
+		return condition{}, fmt.Errorf("unsupported tag comparison")
+	}
+	if r.Op == "notIn" || r.Op == "isNot" {
+		c.op = "isNot"
+	}
+	vals, err := textValues(r.Value)
+	if err != nil {
+		return condition{}, fmt.Errorf("tag needs text values")
+	}
+	if len(vals) == 0 || len(vals) > 100 {
+		return condition{}, fmt.Errorf("tag needs 1–100 values")
+	}
+	var tags []string
+	for _, v := range vals {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v == "" || strings.ContainsRune(v, 0) || len([]rune(v)) > 64 {
+			return condition{}, fmt.Errorf("invalid tag value")
+		}
+		tags = append(tags, v)
+	}
+	c.predicate = &core.Filter{RequireAnyTags: tags}
 	return c, nil
 }
 
@@ -529,6 +597,7 @@ func (f *Filter) ForSearch() *Filter {
 	out := &Filter{
 		movieFallback:          f.movieFallback,
 		showFallback:           f.showFallback,
+		dialect:                f.dialect,
 		rules:                  make([]rule, 0, len(f.rules)),
 		pluginCatalogueSQL:     f.pluginCatalogueSQL,
 		pluginCatalogueArgs:    f.pluginCatalogueArgs,
@@ -540,6 +609,112 @@ func (f *Filter) ForSearch() *Filter {
 		}
 	}
 	return out
+}
+
+// ForArrLibrary strips library-membership conditions from hide rules. The
+// caller has already limited the rows to the Arr library's own downloads.
+// Conjunctions ("all" rules, "is" groups) that depend on library membership
+// are dropped so a combined hide rule never widens to its remaining clauses;
+// disjunctions ("any" rules, "in" groups) drop only the membership branch and
+// keep their other hide clauses. Negated groups ("isNot") containing library
+// membership are dropped rather than inverted.
+// If any rule was removed or rewritten, a new Filter is returned and indices
+// maps each retained rule to its original position for per-rule preview counts.
+func (f *Filter) ForArrLibrary() (policy *Filter, indices []int) {
+	if f == nil {
+		return nil, nil
+	}
+	changed := false
+	outRules := make([]rule, 0, len(f.rules))
+	indices = make([]int, 0, len(f.rules))
+	for i, r := range f.rules {
+		next, keep, ruleChanged := forArrRule(r)
+		if ruleChanged {
+			changed = true
+		}
+		if keep {
+			outRules = append(outRules, next)
+			indices = append(indices, i)
+		}
+	}
+	if !changed {
+		return f, nil
+	}
+	out := *f
+	out.rules = outRules
+	return &out, indices
+}
+
+func forArrRule(r rule) (next rule, keep, changed bool) {
+	if r.action != "hide" {
+		return r, true, false
+	}
+	conds := make([]condition, 0, len(r.rules))
+	for _, c := range r.rules {
+		nc, cKeep, cChanged := forArrCondition(c)
+		if cChanged {
+			changed = true
+		}
+		if !cKeep {
+			if r.match == "all" {
+				return rule{}, false, true
+			}
+			continue
+		}
+		conds = append(conds, nc)
+	}
+	if len(conds) == 0 {
+		return rule{}, false, true
+	}
+	if !changed {
+		return r, true, false
+	}
+	r.rules = conds
+	return r, true, true
+}
+
+func forArrCondition(c condition) (next condition, keep, changed bool) {
+	if c.libraryID != 0 {
+		return condition{}, false, true
+	}
+	if c.field != "group" {
+		return c, true, false
+	}
+	if c.op == "isNot" {
+		if usesLibraryMembership(c) {
+			return condition{}, false, true
+		}
+		return c, true, false
+	}
+	children := make([]condition, 0, len(c.children))
+	for _, child := range c.children {
+		nc, cKeep, cChanged := forArrCondition(child)
+		if cChanged {
+			changed = true
+		}
+		if !cKeep {
+			if c.op != "in" {
+				return condition{}, false, true
+			}
+			continue
+		}
+		children = append(children, nc)
+	}
+	if len(children) == 0 {
+		if len(c.children) == 0 {
+			return c, true, false
+		}
+		return condition{}, false, true
+	}
+	if !changed {
+		return c, true, false
+	}
+	c.children = children
+	return c, true, true
+}
+
+func usesLibraryMembership(c condition) bool {
+	return c.libraryID != 0 || slices.ContainsFunc(c.children, usesLibraryMembership)
 }
 
 // Facts reports the facts outside a title's row that the rules read
@@ -736,7 +911,7 @@ func (c condition) matches(t *core.Title) bool {
 		}
 		return yes
 	}
-	if c.predicate != nil {
+	if c.predicate != nil || c.libraryID != 0 {
 		if c.predicateMatch == nil {
 			return false
 		}
@@ -828,9 +1003,10 @@ func (c condition) matches(t *core.Title) bool {
 	}
 	yes := false
 	for _, v := range values {
+		v = strings.ToLower(v)
 		matched := false
 		for _, w := range c.values {
-			if strings.EqualFold(v, w) {
+			if v == w {
 				matched = true
 				break
 			}
@@ -847,7 +1023,7 @@ func (c condition) matches(t *core.Title) bool {
 }
 
 func (c condition) known(t *core.Title) bool {
-	if c.predicate != nil {
+	if c.predicate != nil || c.libraryID != 0 {
 		return t != nil && t.Key != 0
 	}
 	if c.field == "group" {
@@ -887,6 +1063,23 @@ func (c condition) known(t *core.Title) bool {
 	return false
 }
 
+// runtimeRuleSeconds locates a minutes bound relative to whole seconds,
+// using the same conversion as time.Duration.Minutes for exact boundaries.
+func runtimeRuleSeconds(minutes float64) float64 {
+	seconds := minutes * 60
+	nearest := math.Round(seconds)
+	n := int64(nearest)
+	converted := float64(n/60) + float64(n%60)/60
+	switch {
+	case minutes < converted:
+		return min(seconds, math.Nextafter(nearest, math.Inf(-1)))
+	case minutes > converted:
+		return max(seconds, math.Nextafter(nearest, math.Inf(1)))
+	default:
+		return nearest
+	}
+}
+
 // SQLHidden returns a parameterized predicate for catalog_titles AS t.
 // Hide-only rules with a show default stay an OR, which is the same predicate
 // as first-match. A show rule or a hide default compiles to a CASE so the
@@ -912,7 +1105,7 @@ func (f *Filter) SQLHidden() (string, []any) {
 	var args []any
 	b.WriteString("CASE")
 	for _, g := range f.rules {
-		q, a := g.sql()
+		q, a := g.sql(f.dialect)
 		args = append(args, a...)
 		bit := "0"
 		if g.action == "hide" {
@@ -956,7 +1149,7 @@ func (f *Filter) SQLShownForType(typ core.MediaType) (string, []any) {
 
 func (f *Filter) specializeForType(typ core.MediaType) *Filter {
 	fb := f.FallbackForType(typ)
-	cp := &Filter{movieFallback: fb, showFallback: fb}
+	cp := &Filter{movieFallback: fb, showFallback: fb, dialect: f.dialect}
 	for _, r := range f.rules {
 		if r.typ == "mixed" || r.typ == string(typ) {
 			r.typ = "mixed"
@@ -982,18 +1175,18 @@ func (f *Filter) sqlOr() (string, []any) {
 	var groups []string
 	var args []any
 	for _, g := range f.rules {
-		q, a := g.sql()
+		q, a := g.sql(f.dialect)
 		args = append(args, a...)
 		groups = append(groups, "("+q+")")
 	}
 	return strings.Join(groups, " OR "), args
 }
 
-func (g rule) sql() (string, []any) {
+func (g rule) sql(d store.Dialect) (string, []any) {
 	var rules []string
 	var args []any
 	for _, c := range g.rules {
-		q, a := c.sql()
+		q, a := c.sql(d)
 		args = append(args, a...)
 		rules = append(rules, "("+q+")")
 	}
@@ -1012,12 +1205,12 @@ func (g rule) sql() (string, []any) {
 	return q, args
 }
 
-func (c condition) sql() (string, []any) {
+func (c condition) sql(d store.Dialect) (string, []any) {
 	if c.field == "group" {
 		parts := []string{}
 		args := []any{}
 		for _, child := range c.children {
-			q, a := child.sql()
+			q, a := child.sql(d)
 			parts = append(parts, "("+q+")")
 			args = append(args, a...)
 		}
@@ -1038,7 +1231,7 @@ func (c condition) sql() (string, []any) {
 		return q, args
 	}
 
-	if c.predicate != nil {
+	if c.predicate != nil || c.libraryID != 0 {
 		if c.predicateSQL == "" {
 			return "0=1", nil
 		}
@@ -1103,30 +1296,47 @@ func (c condition) sql() (string, []any) {
 		if c.field != "votes" { // 0 is unknown except for votes (see matches)
 			q = col + ">0 AND " + q
 		}
-		v := c.nums[0]
+		lower := c.nums[0]
 		if c.field == "runtime" {
-			v *= 60
+			lower = runtimeRuleSeconds(lower)
 		}
-		args := []any{v}
+		integer := c.field == "year" || c.field == "runtime" || c.field == "votes"
+		var bound any = lower
+		if integer {
+			// pgx encodes a parameter inferred as an integer by truncating it.
+			// Apply the comparison's rounding explicitly on both backends.
+			switch c.op {
+			case "gte", "between":
+				bound = int64(math.Ceil(lower))
+			case "lte":
+				bound = int64(math.Floor(lower))
+			case "is":
+				if math.Trunc(lower) != lower {
+					return "0=1", nil
+				}
+				bound = int64(lower)
+			}
+		}
+		args := []any{bound}
 		if c.op == "between" {
 			q += " AND " + col + "<=?"
-			v = c.nums[1]
+			upper := c.nums[1]
 			if c.field == "runtime" {
-				v *= 60
+				upper = runtimeRuleSeconds(upper)
 			}
-			args = append(args, v)
+			if integer {
+				args = append(args, int64(math.Floor(upper)))
+			} else {
+				args = append(args, upper)
+			}
 		}
 		return q, args
-	}
-	ph := store.Placeholders(len(c.values))
-	args := make([]any, len(c.values))
-	for i, v := range c.values {
-		args[i] = v
 	}
 	switch c.field {
 	case "country", "genre", "studio", "keyword":
 		if c.allCountries {
-			return "EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key) AND NOT EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND LOWER(co.country) NOT IN (" + ph + "))", args
+			pred, args := store.FoldShadowInSQL(d, "co.country", "co.country_fold", c.values)
+			return "EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key) AND NOT EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND NOT (" + pred + "))", args
 		}
 		table, col := "catalog_countries", "country"
 		switch c.field {
@@ -1137,14 +1347,15 @@ func (c condition) sql() (string, []any) {
 		case "keyword":
 			table, col = "catalog_keywords", "keyword"
 		}
-		match := "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key AND LOWER(lf." + col + ") IN (" + ph + "))"
+		pred, args := store.FoldShadowInSQL(d, "lf."+col, "lf."+col+"_fold", c.values)
+		match := "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key AND " + pred + ")"
 		if c.op == "notIn" || c.op == "isNot" {
 			// Known values only: a title with none of this facet is not hidden.
 			return "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key) AND NOT (" + match + ")", args
 		}
 		return match, args
 	default:
-		q := "LOWER(t.language) IN (" + ph + ")"
+		q, args := store.FoldInSQL(d, "t.language", c.values)
 		if c.op == "notIn" || c.op == "isNot" {
 			q = "NOT (" + q + ")"
 		}
@@ -1153,7 +1364,7 @@ func (c condition) sql() (string, []any) {
 }
 
 func (c condition) knownSQL() string {
-	if c.predicate != nil {
+	if c.predicate != nil || c.libraryID != 0 {
 		return "1=1"
 	}
 	if c.field == "group" {
@@ -1211,7 +1422,7 @@ func (f *Filter) CatchCountsSQL() (string, []any) {
 				if j > 0 {
 					b.WriteString(" AND ")
 				}
-				pq, pa := f.rules[j].sql()
+				pq, pa := f.rules[j].sql(f.dialect)
 				b.WriteString("NOT (")
 				b.WriteString(pq)
 				b.WriteString(")")
@@ -1220,7 +1431,7 @@ func (f *Filter) CatchCountsSQL() (string, []any) {
 			if i > 0 {
 				b.WriteString(" AND ")
 			}
-			q, a := f.rules[i].sql()
+			q, a := f.rules[i].sql(f.dialect)
 			b.WriteString(q)
 			b.WriteString(" AND t.type=?)")
 			args = append(args, a...)
@@ -1233,7 +1444,7 @@ func (f *Filter) CatchCountsSQL() (string, []any) {
 
 // BindCatalogue compiles compound conditions using the catalogue's indexed
 // browse compiler. It returns a copy; shared policies remain immutable.
-func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error), evaluate func(string, []any, *core.Title) bool) (*Filter, error) {
+func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error), evaluate func(string, []any, *core.Title) bool, bindLibrary func(core.LibraryID, string) (string, []any, func(*core.Title) bool)) (*Filter, error) {
 	if f == nil {
 		return f, nil
 	}
@@ -1241,6 +1452,12 @@ func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error),
 	out.rules = append([]rule(nil), f.rules...)
 	var bind func(condition) (condition, error)
 	bind = func(c condition) (condition, error) {
+		if c.libraryID != 0 {
+			c.predicateSQL, c.predicateArgs, c.predicateMatch = bindLibrary(c.libraryID, c.op)
+			// The binder handles both operators so a removed library
+			// never matches, even for a negative comparison.
+			c.op = "is"
+		}
 		if c.predicate != nil {
 			q, a, err := compile(*c.predicate)
 			if err != nil {
@@ -1318,7 +1535,7 @@ func (f *Filter) SQLHiddenKeys(typ core.MediaType) (string, []any, bool) {
 		if typ != "" && g.typ != "mixed" && g.typ != string(typ) {
 			continue
 		}
-		q, a, ok := g.hiddenKeysSQL()
+		q, a, ok := g.hiddenKeysSQL(f.dialect)
 		if !ok {
 			return "", nil, false
 		}
@@ -1334,7 +1551,7 @@ func (f *Filter) SQLHiddenKeys(typ core.MediaType) (string, []any, bool) {
 	return strings.Join(parts, " UNION "), args, true
 }
 
-func (g rule) hiddenKeysSQL() (string, []any, bool) {
+func (g rule) hiddenKeysSQL(d store.Dialect) (string, []any, bool) {
 	if len(g.rules) == 0 {
 		return "", nil, false
 	}
@@ -1342,7 +1559,7 @@ func (g rule) hiddenKeysSQL() (string, []any, bool) {
 		var parts []string
 		var args []any
 		for _, c := range g.rules {
-			q, a, ok := c.indexedKeysSQL()
+			q, a, ok := c.indexedKeysSQL(d)
 			if !ok {
 				return "", nil, false
 			}
@@ -1354,14 +1571,26 @@ func (g rule) hiddenKeysSQL() (string, []any, bool) {
 		return strings.Join(parts, " UNION "), args, true
 	}
 	for _, c := range g.rules {
-		if q, a, ok := c.indexedKeysSQL(); ok {
+		if q, a, ok := c.indexedKeysSQL(d); ok {
 			return q, a, true
 		}
 	}
 	return "", nil, false
 }
 
-func (c condition) indexedKeysSQL() (string, []any, bool) {
+func (c condition) indexedKeysSQL(d store.Dialect) (string, []any, bool) {
+	if c.field == core.RuleFieldTag && c.op == "is" && c.predicate != nil && len(c.predicate.RequireAnyTags) > 0 {
+		tags := c.predicate.RequireAnyTags
+		args := make([]any, 0, 2*len(tags))
+		for range 2 {
+			for _, tag := range tags {
+				args = append(args, tag)
+			}
+		}
+		match := "ot.tag IN (" + store.Placeholders(len(tags)) + ")"
+		return "SELECT ot.key FROM catalog_owner_tags ot WHERE " + match +
+			" UNION SELECT child.key FROM catalog_owner_tags ot JOIN catalog_titles child ON child.show_key=ot.key WHERE " + match, args, true
+	}
 	if c.predicate != nil || c.op == "unknown" || c.op == "known" {
 		return "", nil, false
 	}
@@ -1374,7 +1603,7 @@ func (c condition) indexedKeysSQL() (string, []any, bool) {
 			var parts []string
 			var args []any
 			for _, child := range c.children {
-				q, a, ok := child.indexedKeysSQL()
+				q, a, ok := child.indexedKeysSQL(d)
 				if !ok {
 					return "", nil, false
 				}
@@ -1386,7 +1615,7 @@ func (c condition) indexedKeysSQL() (string, []any, bool) {
 			return strings.Join(parts, " UNION "), args, true
 		}
 		for _, child := range c.children {
-			if q, a, ok := child.indexedKeysSQL(); ok {
+			if q, a, ok := child.indexedKeysSQL(d); ok {
 				return q, a, true
 			}
 		}
@@ -1407,20 +1636,14 @@ func (c condition) indexedKeysSQL() (string, []any, bool) {
 		if (c.op != "in" && c.op != "is") || len(c.values) == 0 {
 			return "", nil, false
 		}
-		args := make([]any, len(c.values))
-		for i, v := range c.values {
-			args[i] = v
-		}
-		return "SELECT key FROM catalog_keywords WHERE LOWER(keyword) IN (" + store.Placeholders(len(c.values)) + ")", args, true
+		pred, args := store.FoldShadowInSQL(d, "keyword", "keyword_fold", c.values)
+		return "SELECT key FROM catalog_keywords WHERE " + pred, args, true
 	case "country":
 		if (c.op != "in" && c.op != "is") || len(c.values) == 0 {
 			return "", nil, false
 		}
-		args := make([]any, len(c.values))
-		for i, v := range c.values {
-			args[i] = v
-		}
-		return "SELECT key FROM catalog_countries WHERE LOWER(country) IN (" + store.Placeholders(len(c.values)) + ")", args, true
+		pred, args := store.FoldShadowInSQL(d, "country", "country_fold", c.values)
+		return "SELECT key FROM catalog_countries WHERE " + pred, args, true
 	default:
 		return "", nil, false
 	}

@@ -20,7 +20,7 @@ func TestSkipResumePreservesHistoryAndCompletion(t *testing.T) {
 	})
 
 	var events []Event
-	unsub := s.Subscribe(func(ev Event) { events = append(events, ev) })
+	flush, unsub := subscribeTest(t, s, func(ev Event) { events = append(events, ev) })
 	defer unsub()
 
 	// Mid-track progress: must NOT persist ViewOffset, MUST persist LastViewedAt.
@@ -40,6 +40,7 @@ func TestSkipResumePreservesHistoryAndCompletion(t *testing.T) {
 	if st.ViewCount != 0 {
 		t.Fatalf("mid-track ViewCount = %d, want 0", st.ViewCount)
 	}
+	flush()
 	if len(events) != 1 || events[0].ResumeSet {
 		t.Fatalf("mid-track event = %+v, want ResumeSet=false", events)
 	}

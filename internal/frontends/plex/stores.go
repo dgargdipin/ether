@@ -99,6 +99,7 @@ const decisionFailureTTL = 15 * time.Second
 const stoppedTranscodeTTL = 2 * time.Minute
 
 type stoppedTranscode struct {
+	key         frontend.RatingKey
 	userID      int64
 	clientID    string
 	streamToken string
@@ -194,6 +195,7 @@ func (t *transcodeTable) retire(id, readToken string, now time.Time) {
 			}
 		}
 		t.stopped[id] = stoppedTranscode{
+			key:    b.Key,
 			userID: b.UserID, clientID: b.ClientID,
 			streamToken: b.StreamToken, readToken: readToken, at: now,
 		}
@@ -211,7 +213,7 @@ func (t *transcodeTable) restoreRetryCredentials(e *transcodeEntry, now time.Tim
 	}
 	t.stoppedMu.Lock()
 	st, ok := t.stopped[e.id]
-	if ok && (now.Sub(st.at) >= stoppedTranscodeTTL || st.userID != e.userID || st.clientID != e.clientID) {
+	if ok && (now.Sub(st.at) >= stoppedTranscodeTTL || st.userID != e.userID || st.clientID != e.clientID || st.key != e.key) {
 		ok = false
 	}
 	if ok {

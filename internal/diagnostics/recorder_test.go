@@ -507,7 +507,7 @@ func TestFinishStopsAtDeadline(t *testing.T) {
 	r.Observe(Event{Time: clk.t, Kind: KindPlaybackRequested, DeviceKey: "tv", Route: "/decision/in"})
 	clk.t = started.Add(maxDuration + time.Minute)
 	r.Observe(Event{Time: clk.t, Kind: KindPlaybackRequested, DeviceKey: "tv", Route: "/decision/late"})
-	clk.t = started.Add(10 * time.Minute)
+	clk.t = started.Add(maxDuration)
 	fin, err := r.Finish("owner", v.ID, FinishIn{})
 	if err != nil {
 		t.Fatal(err)
@@ -520,18 +520,18 @@ func TestFinishStopsAtDeadline(t *testing.T) {
 	}
 }
 
-func TestAbandonedCaptureExpiresInOnePass(t *testing.T) {
+func TestAbandonedCaptureSealsInOnePass(t *testing.T) {
 	r, clk := newTestRecorder(t)
 	v, err := r.Start("owner", StartIn{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	clk.t = v.StartedAt.Add(maxDuration + retainFor)
+	clk.t = v.StartedAt.Add(maxDuration + 15*time.Minute)
 	r.Expire()
-	if _, ok := r.captures[v.ID]; ok {
-		t.Fatal("capture still held a slot")
+	if _, ok := r.captures[v.ID]; !ok {
+		t.Fatal("capture did not keep its slot")
 	}
-	if _, err := r.Get("owner", v.ID); !errors.Is(err, ErrNotFound) {
+	if _, err := r.Get("owner", v.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Start("owner", StartIn{}); err != nil {
@@ -546,17 +546,17 @@ func TestAbandonedCaptureExpiresInOnePass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clk2.t = w.StartedAt.Add(maxDuration + retainFor)
-	if _, err := late.Finish("owner", w.ID, FinishIn{}); !errors.Is(err, ErrNotFound) {
+	clk2.t = w.StartedAt.Add(maxDuration + 15*time.Minute)
+	if _, err := late.Finish("owner", w.ID, FinishIn{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := late.Archive("owner", w.ID); !errors.Is(err, ErrNotFound) {
+	if _, err := late.Archive("owner", w.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := late.SelectDevice("owner", w.ID, "dead"); !errors.Is(err, ErrNotFound) {
+	if _, err := late.SelectDevice("owner", w.ID, "dead"); !errors.Is(err, ErrNotRecording) {
 		t.Fatal(err)
 	}
-	if len(late.captures) != 0 {
+	if len(late.captures) != 1 {
 		t.Fatal(len(late.captures))
 	}
 	if _, err := late.Start("owner", StartIn{}); err != nil {

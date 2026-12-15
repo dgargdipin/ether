@@ -1,5 +1,5 @@
 import { configuredUploadBudgetLabel } from "./UploadBudget";
-import { Badge, Switch } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Switch } from "@braedonsaunders/appkit-ui";
 import {
   AlertCircle,
   AlertTriangle,
@@ -31,6 +31,7 @@ import {
 } from "../../lib/format";
 import {
   channelLabel,
+  playbackOriginLabel,
   decisionLabel as liveDecisionLabel,
   type NowPlaying as Stream,
 } from "../../lib/health";
@@ -39,7 +40,7 @@ import { qualityFallback } from "../../lib/quality-fallback";
 import { useTitle } from "../../lib/titles";
 import { trackLanguageName } from "../viewers/shared";
 import { ToneValue } from "./ExperienceDrawer";
-import { networkReasonLabel } from "./types";
+import { decisionReasonLabel, networkReasonLabel } from "./types";
 import {
   DASH,
   decisionLabel as historyDecisionLabel,
@@ -50,6 +51,8 @@ import {
   startTone,
 } from "./experience-format";
 import { LiveProvider } from "./LiveProvider";
+import { BadRelease, useCanBlockRelease } from "./BadRelease";
+import { PlayerMessageDrawer, sendPlayerMessage } from "./PlayerMessage";
 import type { PlayDetail, PlayTimeline, TimelineEntry, TimelineLevel } from "./types";
 
 type PlayDrawerTab = "overview" | "timeline";
@@ -107,6 +110,27 @@ function levelTag(level: TimelineLevel): string {
 }
 
 function timelineMessage(entry: TimelineEntry) {
+  if (entry.kind === "request" && entry.message === "Playback requested") {
+    return t("Playback requested");
+  }
+  if (entry.kind === "error" && entry.message === "Playback failed") {
+    return t("Playback failed");
+  }
+  if (entry.kind === "media_request") {
+    return t("Media request");
+  }
+  if (entry.kind === "version_copy") {
+    return t("Picked copy unavailable; playing another copy of the same version");
+  }
+  if (entry.kind === "read_ahead_gap") {
+    return t("Found a gap ahead. Looking for another copy.");
+  }
+  if (entry.kind === "read_ahead_backup") {
+    return t("Found another copy to try if playback needs it.");
+  }
+  if (entry.kind === "read_ahead_no_backup") {
+    return t("Could not prepare another copy in advance.");
+  }
   if (entry.kind === "audio_language_fallback") {
     const [wanted, subtitle] = (entry.detail ?? "").split("|");
     const audio = trackLanguageName(wanted ?? "");
@@ -123,6 +147,13 @@ function timelineMessage(entry: TimelineEntry) {
   return entry.kind === "damage_concealed" ? t("Usenet data gap concealed") : entry.message;
 }
 
+function timelineDetail(entry: TimelineEntry) {
+  if (!entry.detail || entry.kind === "audio_language_fallback") return "";
+  return entry.kind === "read_ahead_gap"
+    ? t("Around {position} in the video", { position: entry.detail })
+    : qualityFallback(entry.detail);
+}
+
 function formatTimelineCopy(
   title: string,
   startedAt: Date | null,
@@ -137,11 +168,11 @@ function formatTimelineCopy(
     lines.push(`${t("Playback failed")}: ${failureCause}`);
   }
   lines.push("");
-  for (const e of timeline.entries) {
+  for (const e of timeline.entries ?? []) {
     const kind = e.type === "log" ? " (log)" : "";
-    const detail = e.detail && e.kind !== "audio_language_fallback" ? ` — ${e.detail}` : "";
+    const detail = timelineDetail(e);
     lines.push(
-      `${formatTimelineOffset(e.offsetMs)} [${levelTag(e.level)}]${kind} ${timelineMessage(e)}${detail}`,
+      `${formatTimelineOffset(e.offsetMs)} [${levelTag(e.level)}]${kind} ${timelineMessage(e)}${detail ? ` — ${detail}` : ""}`,
     );
   }
   return lines.join("\n");
@@ -200,31 +231,20 @@ const isStreamConverting = (s: Stream) =>
   s.decision === "transcode" || (s.decision === "copy" && !s.audioCopy);
 
 function TimelinePanel({
-  id,
-  live,
-  play,
-  displayTitle,
-  startedAt,
+  timeline,
+  tl,
+  showAll,
+  hasFailure,
+  failureRaw,
+  failureCause,
 }: {
-  id: string;
-  live: Stream | null;
-  play: PlayDetail | null;
-  displayTitle: string;
-  startedAt: Date | null;
+  timeline: ReturnType<typeof useAsync<PlayTimeline | null>>;
+  tl: PlayTimeline | null;
+  showAll: boolean;
+  hasFailure: boolean;
+  failureRaw: string;
+  failureCause: string;
 }) {
-  const [showAll, setShowAll] = useState(false);
-  useEffect(() => {
-    setShowAll(false);
-  }, [id]);
-
-  const timeline = useAsync(
-    (signal) =>
-      apiFetch<PlayTimeline>(`/activity/plays/${encodeURIComponent(id)}/timeline`, { signal }),
-    [id],
-  );
-  useInterval(() => void timeline.reload(), live ? 5_000 : null);
-
-  const tl = timeline.data && timeline.data.playId === id ? timeline.data : null;
   if (timeline.error && !tl) {
     return <ErrorPanel error={timeline.error} onRetry={() => void timeline.reload()} />;
   }
@@ -232,8 +252,6 @@ function TimelinePanel({
     return <LoadingRows rows={4} />;
   }
 
-  const hasFailure = Boolean(tl.failed || play?.failed || tl.error || play?.error);
-  const failureCause = tl.error || play?.error || (hasFailure ? failedReason("") : "");
   const entries = tl.entries ?? [];
   const visibleEntries = entries.filter(
     (entry) =>
@@ -251,7 +269,9 @@ function TimelinePanel({
           <AlertCircle size={16} className="mt-0.5 shrink-0 text-danger" aria-hidden="true" />
           <div className="min-w-0 space-y-0.5">
             <p className="font-medium text-danger">{t("Playback failed")}</p>
-            <p className="break-words text-fg">{failureCause}</p>
+            <p className="break-words text-fg" title={failureRaw || undefined}>
+              {failureCause}
+            </p>
           </div>
         </div>
       ) : null}
@@ -261,42 +281,22 @@ function TimelinePanel({
           {t("No timeline was recorded for this play.")}
         </div>
       ) : (
-        <section
-          aria-label={t("Events and session logs")}
-          className="overflow-hidden rounded-xl border border-border bg-surface"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
-            <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-fg">{t("Events and session logs")}</h3>
-              {!showAll && hiddenCount > 0 ? (
-                <p className="text-xs text-fg-muted">
-                  {tn(
-                    hiddenCount,
-                    "{count} routine log line hidden",
-                    "{count} routine log lines hidden",
-                  )}
-                </p>
-              ) : tl.capped ? (
-                <p className="text-xs text-fg-muted">{t("Showing opening and final entries")}</p>
-              ) : null}
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-fg">
-                <Switch
-                  aria-label={t("Show all")}
-                  checked={showAll}
-                  onChange={(e) => setShowAll(e.currentTarget.checked)}
-                />
-                <span>{t("Show all")}</span>
-              </label>
-              <CopyButton
-                value={formatTimelineCopy(displayTitle, startedAt, failureCause, tl)}
-                label={t("Copy timeline")}
-              />
-            </div>
+        <section aria-label={t("Events and session logs")} className="space-y-4">
+          <div>
+            <h3 className="text-sm font-semibold text-fg">{t("Events and session logs")}</h3>
+            {!showAll && hiddenCount > 0 ? (
+              <p className="text-xs text-fg-muted">
+                {tn(
+                  hiddenCount,
+                  "{count} routine log line hidden",
+                  "{count} routine log lines hidden",
+                )}
+              </p>
+            ) : tl.capped ? (
+              <p className="text-xs text-fg-muted">{t("Showing opening and final entries")}</p>
+            ) : null}
           </div>
-
-          <div className="px-4 py-4">
+          <div>
             {visibleEntries.length === 0 ? (
               <p className="text-sm text-fg-muted">
                 {t("No warnings or errors were logged. Turn on Show all to inspect session logs.")}
@@ -308,6 +308,7 @@ function TimelinePanel({
               >
                 {visibleEntries.map((entry) => {
                   const isLog = entry.type === "log";
+                  const detail = timelineDetail(entry);
                   return (
                     <li key={entry.seq} className="relative text-sm">
                       <span
@@ -333,10 +334,8 @@ function TimelinePanel({
                               {timelineMessage(entry)}
                             </span>
                           </div>
-                          {entry.detail && entry.kind !== "audio_language_fallback" ? (
-                            <p className="break-words font-mono text-xs text-fg-muted">
-                              {entry.detail}
-                            </p>
+                          {detail ? (
+                            <p className="break-words font-mono text-xs text-fg-muted">{detail}</p>
                           ) : null}
                         </div>
                       </div>
@@ -365,10 +364,28 @@ export function PlayDrawer({
   session?: Stream | null;
   onClose: () => void;
 }) {
+  const [messageOpen, setMessageOpen] = useState(false);
   const [tab, setTab] = useState<PlayDrawerTab>("overview");
+  const [showAll, setShowAll] = useState(false);
   useEffect(() => {
     setTab("overview");
+    setShowAll(false);
+    setMessageOpen(false);
   }, [id]);
+
+  const timelineId = tab === "timeline" ? id : null;
+  const timeline = useAsync(
+    (signal) =>
+      timelineId
+        ? apiFetch<PlayTimeline>(`/activity/plays/${encodeURIComponent(timelineId)}/timeline`, {
+            signal,
+          })
+        : Promise.resolve(null),
+    [],
+    timelineId ?? "",
+  );
+  useInterval(() => void timeline.reload(), timelineId && session ? 5_000 : null);
+  const tl = timeline.data && timeline.data.playId === timelineId ? timeline.data : null;
 
   const play = useAsync(
     (signal) =>
@@ -380,6 +397,13 @@ export function PlayDrawer({
   useInterval(() => void play.reload(), id && session ? 10_000 : null);
 
   const p = play.data && play.data.id === id ? play.data : null;
+  const hasFailure = Boolean(tl?.failed || p?.failed || tl?.error || p?.error);
+  const failureRaw = tl?.error || p?.error || "";
+  const reason =
+    p?.error && /^(?:context canceled|the app stopped waiting)$/i.test(failureRaw)
+      ? p.error
+      : failureRaw;
+  const failureCause = hasFailure ? failedReason(reason, p?.attemptOutcome) : "";
   const live = id && session ? session : null;
   const isLivePlay = Boolean(live?.isLive || p?.channelId || p?.channelName);
   const ratingKey = live?.ratingKey || p?.ratingKey;
@@ -390,6 +414,8 @@ export function PlayDrawer({
         ? live.key
         : undefined;
   const media = useTitle(id ? titleKey : undefined);
+  const releaseId = live?.releaseId || p?.releaseId;
+  const canBlockRelease = useCanBlockRelease();
 
   const displayTitle =
     (live ? media?.title : undefined) ||
@@ -428,8 +454,8 @@ export function PlayDrawer({
   const remote = live ? live.remote : Boolean(p?.remote);
   const ip = live?.ip || p?.ip || "";
   const networkReason = networkReasonLabel(live?.networkReason || p?.networkReason);
-  const origin = live?.origin || p?.origin || "";
-  const release = live?.release || p?.release || "";
+  const origin = live?.origin ?? p?.origin ?? "";
+  const release = live?.release ?? p?.release ?? "";
   const fallback = live?.qualityFallback || p?.qualityFallback;
   const bytes = Math.max(live?.bytesServed ?? 0, p?.bytes ?? 0);
   const switches = Math.max(live?.failovers ?? 0, p?.switches ?? p?.failovers ?? 0);
@@ -466,6 +492,22 @@ export function PlayDrawer({
       ? new Date(p.started * 1000).toLocaleString(getLocale())
       : undefined;
 
+  const hasTimelineActions = tab === "timeline" && tl && Boolean(tl.entries?.length);
+  const canReportRelease = canBlockRelease && titleKey && releaseId;
+  const canMessagePlayer =
+    live && ["plex", "jellyfin", "emby", "vela", "silo"].includes(live.protocol);
+  if (live && messageOpen) {
+    return (
+      <PlayerMessageDrawer
+        open
+        viewer={viewer}
+        stopOnly={live.protocol === "plex"}
+        onClose={() => setMessageOpen(false)}
+        onSend={(message, stop) => sendPlayerMessage(live.id, message, stop)}
+      />
+    );
+  }
+
   return (
     <Drawer
       open={id != null}
@@ -474,13 +516,60 @@ export function PlayDrawer({
       title={displayTitle}
       documentTitle={displayTitle}
       description={description}
+      footer={
+        hasTimelineActions || canReportRelease || canMessagePlayer ? (
+          <div className="flex w-full flex-wrap items-center justify-end gap-3">
+            {hasTimelineActions && tl ? (
+              <>
+                {tl.entries.some(
+                  (entry) =>
+                    entry.type !== "event" && entry.level !== "warn" && entry.level !== "error",
+                ) ? (
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-fg">
+                    <Switch
+                      aria-label={t("Show all")}
+                      checked={showAll}
+                      onChange={(e) => setShowAll(e.currentTarget.checked)}
+                    />
+                    <span>{t("Show all")}</span>
+                  </label>
+                ) : null}
+                <CopyButton
+                  value={formatTimelineCopy(
+                    displayTitle,
+                    startedAt,
+                    failureRaw || failureCause,
+                    tl,
+                  )}
+                  label={t("Copy timeline")}
+                />
+              </>
+            ) : null}
+            {canReportRelease ? (
+              <BadRelease
+                titleKey={titleKey}
+                releaseId={releaseId}
+                releaseName={live?.release || p?.releaseName}
+              />
+            ) : null}
+            {canMessagePlayer ? (
+              <Button variant="outline" onClick={() => setMessageOpen(true)}>
+                {live.protocol === "plex" ? t("Stop with this message") : t("Send message")}
+              </Button>
+            ) : null}
+          </div>
+        ) : undefined
+      }
       subtabs={
         id ? (
           <div className="[&>div]:mb-0">
             <SubtabNav
               ariaLabel={t("Play sections")}
               active={tab}
-              onSelect={(k) => setTab(k as PlayDrawerTab)}
+              onSelect={(k) => {
+                setShowAll(false);
+                setTab(k as PlayDrawerTab);
+              }}
               tabs={[
                 { key: "overview", label: t("Overview") },
                 { key: "timeline", label: t("Timeline") },
@@ -492,11 +581,12 @@ export function PlayDrawer({
     >
       {tab === "timeline" && id ? (
         <TimelinePanel
-          id={id}
-          live={live}
-          play={p}
-          displayTitle={displayTitle}
-          startedAt={startedAt}
+          timeline={timeline}
+          tl={tl}
+          showAll={showAll}
+          hasFailure={hasFailure}
+          failureRaw={failureRaw}
+          failureCause={failureCause}
         />
       ) : !live && play.error && !p ? (
         <ErrorPanel error={play.error} onRetry={() => void play.reload()} />
@@ -683,7 +773,13 @@ export function PlayDrawer({
                     DASH
                   )
                 }
-                detail={p.failed ? failedReason(p.error) : undefined}
+                detail={
+                  p.failed ? (
+                    <span title={p.error || undefined}>
+                      {failedReason(p.error, p.attemptOutcome)}
+                    </span>
+                  ) : undefined
+                }
               />
             </div>
           ) : null}
@@ -735,7 +831,9 @@ export function PlayDrawer({
                   </span>
                 ) : null}
                 {live && live.decision !== "directplay" && live.decisionReason ? (
-                  <span className="block text-xs text-fg-muted">{live.decisionReason}</span>
+                  <span className="block text-xs text-fg-muted">
+                    {decisionReasonLabel(live.decisionReason)}
+                  </span>
                 ) : null}
               </Detail>
               {live?.bitrateCapSource === "upload_budget" && live.bitrateCapKbps ? (
@@ -774,7 +872,7 @@ export function PlayDrawer({
               </Detail>
               <Detail label={t("Source switches")}>{String(switches)}</Detail>
               <Detail label={t("Source")}>
-                {origin || DASH}
+                {playbackOriginLabel(origin) || DASH}
                 {release ? (
                   <span className="block break-all font-mono text-xs text-fg-muted">{release}</span>
                 ) : null}
@@ -817,7 +915,9 @@ export function PlayDrawer({
               ) : null}
               {p?.error && !p.failed ? (
                 <Detail label={t("Error")}>
-                  <span className="text-danger">{p.error}</span>
+                  <span className="text-danger" title={p.error}>
+                    {failedReason(p.error, p.attemptOutcome)}
+                  </span>
                 </Detail>
               ) : null}
             </dl>

@@ -49,6 +49,8 @@ function renderWorkspace(opts?: {
       sources={[]}
       coverage={new Map()}
       ownerGroups={[]}
+      scope={{ kind: "every" }}
+      onScopeChange={vi.fn()}
       query={opts?.query ?? ""}
       filter={opts?.filter ?? "all"}
       onFilterChange={vi.fn()}
@@ -200,6 +202,8 @@ describe("ChannelsWorkspace reordering", () => {
         sources={[]}
         coverage={new Map()}
         ownerGroups={[]}
+        scope={{ kind: "every" }}
+        onScopeChange={vi.fn()}
         query=""
         filter="all"
         onFilterChange={vi.fn()}

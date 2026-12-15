@@ -9,11 +9,12 @@ import (
 )
 
 func TestOpenMigratesFrontendPublicURLToPublishedAddresses(t *testing.T) {
+	t.Setenv(PublicURLEnv, "https://override.example.com")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	raw := `{
   "plex": {
-    "customUrls": ["https://dashboard.example.com/"]
+    "customUrls": ["http://192.168.7.129:3400/"]
   },
   "frontends": {
     "jellyfin": {
@@ -44,7 +45,20 @@ func TestOpenMigratesFrontendPublicURLToPublishedAddresses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(store.Close)
 	cfg := store.Get()
+	wantCustom := []string{"http://192.168.7.129:3400/"}
+	if !reflect.DeepEqual(cfg.Plex.CustomURLs, wantCustom) {
+		t.Fatalf("saved Plex custom URLs after upgrade = %v", cfg.Plex.CustomURLs)
+	}
+	t.Setenv(PublicURLEnv, "")
+	onDisk, err := Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := onDisk.Plex.EffectiveCustomURLs(); !reflect.DeepEqual(got, wantCustom) {
+		t.Fatalf("effective Plex custom URLs after rewrite and removing override = %v", got)
+	}
 	if got := cfg.Frontends["jellyfin"].PublishedAddresses; !reflect.DeepEqual(got, []string{"https://jellyfin.example.com"}) {
 		t.Fatalf("jellyfin publishedAddresses = %v, want [https://jellyfin.example.com]", got)
 	}

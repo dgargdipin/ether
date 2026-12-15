@@ -29,6 +29,17 @@ func (f *typeAheadFake) SearchTypeAhead(_ context.Context, _ *frontend.Viewer, _
 			SearchPage: frontend.SearchPage{Page: frontend.Page{Items: []frontend.Title{t}}},
 		}, nil
 	}
+	if query == "Dalimb" {
+		if q.SearchSupplements {
+			t := f.titles[15]
+			t.Title = query
+			return frontend.TypeAheadPage{
+				Exact: true, Confident: true, Ranked: []frontend.RatingKey{t.Key},
+				SearchPage: frontend.SearchPage{Page: frontend.Page{Items: []frontend.Title{t}}},
+			}, nil
+		}
+		return frontend.TypeAheadPage{}, nil
+	}
 	out := frontend.TypeAheadPage{}
 	for k := frontend.RatingKey(1); k <= 14; k++ {
 		out.Ranked = append(out.Ranked, k)
@@ -141,6 +152,14 @@ func TestTypeAheadSearchCursorAndSourceDelivery(t *testing.T) {
 	w, _ = post("Next query", "typing", "", 4)
 	if w.Code != 200 {
 		t.Fatalf("next generation response: %d", w.Code)
+	}
+	w, typing := post("Dalimb", "typing", "", 5)
+	if w.Code != 200 || len(typing["items"].([]any)) != 0 {
+		t.Fatalf("cold typing response: %d %v", w.Code, typing)
+	}
+	w, cold := post("Dalimb", "submitted", "", 5)
+	if w.Code != 200 || cold["match"] != "title" || len(cold["items"].([]any)) != 1 || cold["items"].([]any)[0].(map[string]any)["name"] != "Dalimb" {
+		t.Fatalf("cold submitted response: %d %v", w.Code, cold)
 	}
 	w, expired := post(q, "submitted", cursor, 3)
 	if w.Code != 409 || expired["error"].(map[string]any)["code"] != "cursor_expired" {

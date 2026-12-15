@@ -39,7 +39,7 @@ func (c *Catalog) dateSeasonSummaries(ctx context.Context, show core.Title, deta
 	}
 	now := c.now()
 	stored := map[int]time.Time{}
-	rows, err := c.db.QueryContext(ctx, `SELECT season,MIN(released_ts) FROM catalog_titles WHERE show_key=? AND `+airedTypeColumn(c.db)+`='episode' AND release_known=1 AND released_ts<=? AND adult=0 GROUP BY season`, int64(show.Key), now.Unix())
+	rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT season,MIN(released_ts) FROM catalog_titles`+c.indexedBy("catalog_titles_season_episode_aired")+` WHERE show_key=? AND type='episode' AND release_known=1 AND released_ts<=? AND adult=0 GROUP BY season`, int64(show.Key), now.Unix())
 	if err != nil {
 		return err
 	}

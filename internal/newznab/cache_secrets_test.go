@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -15,6 +16,21 @@ import (
 )
 
 const cacheTestKey = "cache-test-api-key"
+
+func waitSearchCache(t *testing.T, w *searchCacheWriter) {
+	t.Helper()
+	w.mu.Lock()
+	idle := w.idle
+	w.mu.Unlock()
+	if idle == nil {
+		return
+	}
+	select {
+	case <-idle:
+	case <-time.After(5 * time.Second):
+		t.Fatal("search cache did not drain")
+	}
+}
 
 func TestCachedResultsHoldNoAPIKeyAndStillDownload(t *testing.T) {
 	ctx := context.Background()
@@ -59,6 +75,7 @@ func TestCachedResultsHoldNoAPIKeyAndStillDownload(t *testing.T) {
 	if err != nil || len(first) == 0 || !strings.Contains(first[0].NZBURL, cacheTestKey) {
 		t.Fatalf("search: %v %+v", err, first)
 	}
+	waitSearchCache(t, m.opts.cacheWriter)
 	var rows int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM newznab_cache`).Scan(&rows); err != nil || rows == 0 {
 		t.Fatalf("nothing cached: %v", err)
@@ -116,6 +133,7 @@ func TestLegacyCacheRowsPurged(t *testing.T) {
 	}
 	c := New(config.Indexer{ID: "idx1", URL: "https://x", APIKey: "legacy-key"}, db, Options{})
 	c.cachePut(ctx, "new", []core.Release{{ID: "2", NZBURL: "https://x/api?t=get&apikey=legacy-key"}})
+	waitSearchCache(t, c.cacheWriter)
 	// Bare arrays must never be returned to callers, even before startup purge.
 	if _, ok := c.decodeCached(`[{"id":"1","nzbUrl":"https://x/api?t=get&apikey=legacy-key"}]`); ok {
 		t.Fatal("legacy cache row accepted")
@@ -168,6 +186,7 @@ func TestCachedAddonStreamLinksDropAddonSecrets(t *testing.T) {
 		StreamHeaders: map[string]string{"Authorization": "Bearer " + key},
 		NZBURL:        "https://addon.example/nzb/" + key + "/x.nzb"}
 	c.cachePut(ctx, "k", []core.Release{rel})
+	waitSearchCache(t, c.cacheWriter)
 	var stored string
 	if err := db.QueryRow(`SELECT results FROM newznab_cache WHERE cache_key='k'`).Scan(&stored); err != nil {
 		t.Fatal(err)

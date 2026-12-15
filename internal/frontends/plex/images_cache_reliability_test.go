@@ -185,7 +185,7 @@ func TestStampedArtworkFreshnessAndOwnerFallback(t *testing.T) {
 	}
 }
 
-// originalImages serves a w500 PNG for every URL except the TMDB original,
+// originalImages serves a cached PNG for every URL except the TMDB original,
 // which fails unless larger is set.
 type originalImages struct {
 	immutableImages
@@ -213,14 +213,19 @@ func TestStampedArtworkSmallerFallbackRevalidates(t *testing.T) {
 		}
 		return buf.Bytes()
 	}
-	small, large := enc(500, 600), enc(1000, 1500)
+	// The selected w500 URL may be backed by a smaller cached rendition.
+	small, large := enc(420, 600), enc(1000, 1500)
 	cases := []struct {
-		name string
-		imgs originalImages
-		want string
+		name, fit string
+		imgs      originalImages
+		wantCache string
+		wantSize  image.Point
 	}{
-		{"original fetched", originalImages{immutableImages{png: small}, large}, stampedArtworkCacheControl},
-		{"original fetch fails", originalImages{immutableImages{png: small}, nil}, "private, no-cache"},
+		{"original fetched for cover", "width=500&height=700&minSize=1&upscale=1", originalImages{immutableImages{png: small}, large}, stampedArtworkCacheControl, image.Pt(500, 750)},
+		{"original fetched for fit", "width=500&height=700&minSize=0&upscale=0", originalImages{immutableImages{png: small}, large}, stampedArtworkCacheControl, image.Pt(466, 700)},
+		{"original is smaller", "width=500&height=700&minSize=1&upscale=0", originalImages{immutableImages{png: small}, enc(300, 450)}, stampedArtworkCacheControl, image.Pt(420, 600)},
+		{"original fetch fails", "width=500&height=700&minSize=1&upscale=1", originalImages{immutableImages{png: small}, nil}, "private, no-cache", image.Pt(500, 714)},
+		{"small cover skips original", "width=120&height=180&minSize=1&upscale=1", originalImages{immutableImages{png: small}, nil}, stampedArtworkCacheControl, image.Pt(126, 180)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -228,12 +233,16 @@ func TestStampedArtworkSmallerFallbackRevalidates(t *testing.T) {
 			defer f.srv.Close()
 			f.srv.setImages(tc.imgs)
 			title := fightClub
-			rec := f.get(t, f.srv.thumbURL(&title)+"?width=500&height=700&minSize=1&upscale=1")
+			rec := f.get(t, f.srv.thumbURL(&title)+"?"+tc.fit, "X-Plex-Product", "Plex for Android (TV)")
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d", rec.Code)
 			}
-			if got := rec.Header().Get("Cache-Control"); got != tc.want {
-				t.Fatalf("Cache-Control = %q, want %q", got, tc.want)
+			if got := rec.Header().Get("Cache-Control"); got != tc.wantCache {
+				t.Fatalf("Cache-Control = %q, want %q", got, tc.wantCache)
+			}
+			cfg, _, err := image.DecodeConfig(bytes.NewReader(rec.Body.Bytes()))
+			if err != nil || image.Pt(cfg.Width, cfg.Height) != tc.wantSize {
+				t.Fatalf("image = %d×%d, %v; want %v", cfg.Width, cfg.Height, err, tc.wantSize)
 			}
 		})
 	}

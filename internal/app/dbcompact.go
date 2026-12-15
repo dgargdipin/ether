@@ -88,7 +88,7 @@ func (a *App) startCompaction(ctx context.Context) (any, error) {
 	c.running, c.started = true, time.Now()
 	c.mu.Unlock()
 	a.publishDashboard()
-	if !a.background.start(func(ctx context.Context) {
+	if !a.background.Start(func(ctx context.Context) {
 		res := &compactResult{BeforeBytes: st.DatabaseBytes}
 		after, err := store.Compact(ctx, a.db)
 		res.Finished, res.TookSeconds, res.AfterBytes = time.Now(), time.Since(c.started).Seconds(), after.DatabaseBytes

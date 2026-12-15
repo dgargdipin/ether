@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 )
 
 // Experience implements frontend.Experience with optional function hooks.
@@ -687,6 +688,7 @@ type Preferences struct {
 	GetFunc    func(context.Context, *core.Viewer, string, string) (json.RawMessage, error)
 	PutFunc    func(context.Context, *core.Viewer, string, string, json.RawMessage) error
 	DeleteFunc func(context.Context, *core.Viewer, string, string) error
+	UpdateFunc func(context.Context, *core.Viewer, string, string, frontend.PreferenceUpdate) error
 }
 
 func (f Preferences) Get(ctx context.Context, v *core.Viewer, client, key string) (json.RawMessage, error) {
@@ -700,6 +702,23 @@ func (f Preferences) Put(ctx context.Context, v *core.Viewer, client, key string
 		return f.PutFunc(ctx, v, client, key, data)
 	}
 	return nil
+}
+
+// Update defaults to a sequential read and write for simple fixtures.
+// Concurrent fixtures can supply their own transactional implementation.
+func (f Preferences) Update(ctx context.Context, v *core.Viewer, client, key string, update frontend.PreferenceUpdate) error {
+	if f.UpdateFunc != nil {
+		return f.UpdateFunc(ctx, v, client, key, update)
+	}
+	current, err := f.Get(ctx, v, client, key)
+	if err != nil && err != frontend.ErrPreferencesNotFound {
+		return err
+	}
+	next, err := update(current)
+	if err != nil {
+		return err
+	}
+	return f.Put(ctx, v, client, key, next)
 }
 func (f Preferences) Delete(ctx context.Context, v *core.Viewer, client, key string) error {
 	if f.DeleteFunc != nil {
@@ -717,6 +736,7 @@ type LiveTV struct {
 	ChannelsFunc         func(context.Context, *core.Viewer) ([]frontend.LiveChannel, error)
 	GroupsFunc           func(context.Context, *core.Viewer) ([]frontend.LiveGroup, error)
 	GroupChannelsFunc    func(context.Context, *core.Viewer, string) ([]frontend.LiveChannel, error)
+	GuidePageFunc        func(context.Context, *core.Viewer, frontend.LiveGuidePageQuery) (frontend.LiveGuidePage, error)
 	GuideFunc            func(context.Context, *core.Viewer, frontend.LiveGuideQuery) ([]frontend.LiveProgramme, error)
 	ResolveChannelFunc   func(context.Context, *core.Viewer, string) (frontend.LiveChannel, error)
 	ResolveProgrammeFunc func(context.Context, *core.Viewer, string, frontend.LiveGuideQuery) (frontend.LiveProgramme, error)
@@ -752,6 +772,41 @@ func (f LiveTV) Guide(ctx context.Context, v *core.Viewer, q frontend.LiveGuideQ
 		return f.GuideFunc(ctx, v, q)
 	}
 	return nil, nil
+}
+func (f LiveTV) GuidePage(ctx context.Context, v *core.Viewer, q frontend.LiveGuidePageQuery) (frontend.LiveGuidePage, error) {
+	if f.GuidePageFunc != nil {
+		return f.GuidePageFunc(ctx, v, q)
+	}
+	if !q.Until.After(q.From) || q.Until.Sub(q.From) > frontend.MaxLiveGuideSpan {
+		return frontend.LiveGuidePage{}, frontend.ErrLiveGuideQuery
+	}
+	query := q.LiveGuideQuery
+	query.Limit = 0
+	rows, err := f.Guide(ctx, v, query)
+	if err != nil {
+		return frontend.LiveGuidePage{}, err
+	}
+	matches := make([]frontend.LiveProgramme, 0, len(rows))
+	for _, p := range rows {
+		if q.Filter.MatchesDates(p.Start, p.End) && q.Filter.MatchesGenres(p.Genres) && q.Filter.MatchesCategories(p) {
+			matches = append(matches, p)
+		}
+	}
+	page := frontend.LiveGuidePage{Total: len(matches), Snapshot: "fixture"}
+	if q.CountOnly {
+		return page, nil
+	}
+	start, end := paging.Bounds(len(matches), q.Offset, q.Limit)
+	page.Items = matches[start:end]
+	page.More = end < len(matches)
+	channels, err := f.Channels(ctx, v)
+	if err == nil {
+		page.Channels = make(map[string]frontend.LiveChannel, len(channels))
+		for _, c := range channels {
+			page.Channels[c.ID] = c
+		}
+	}
+	return page, nil
 }
 func (f LiveTV) ResolveChannelGUID(ctx context.Context, v *core.Viewer, id string) (frontend.LiveChannel, error) {
 	if f.ResolveChannelFunc != nil {

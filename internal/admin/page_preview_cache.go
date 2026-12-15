@@ -20,6 +20,11 @@ type pagePreviewCache struct {
 // Only live previews share a minute. Explicit past and future moments
 // retain their exact schedule and availability behavior.
 func pagePreviewKey(ctx context.Context, e RecommendationPages, viewer *core.User, key core.PageKey, req core.PagePreviewRequest, now time.Time) ([32]byte, bool) {
+	// A named viewer needs the current app assembly. Its browsing state and
+	// collection edits can change within the same minute.
+	if viewer != nil && viewer.ID > 0 {
+		return [32]byte{}, false
+	}
 	source, ok := e.(interface {
 		PreviewRevision(context.Context, *core.User, time.Time) (string, error)
 	})

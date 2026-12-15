@@ -71,6 +71,12 @@ func TestValidationOnOtherNodeDoesNotReactivateRevokedUser(t *testing.T) {
 	}
 	a, b := twoNodes(t, v)
 	ctx := context.Background()
+	if err := a.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "server-token"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.reload(ctx); err != nil {
+		t.Fatal(err)
+	}
 	// Node A learns about bob through validation; node B never has.
 	if _, err := a.Authenticate(ctx, "bob-device"); err != nil {
 		t.Fatal(err)
@@ -154,6 +160,12 @@ func TestPerUserSettingsAndCachedValidationsFollowOtherNode(t *testing.T) {
 	}
 	a, b, _ := busNodes(t, v)
 	ctx := context.Background()
+	if err := a.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "server-token"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.reload(ctx); err != nil {
+		t.Fatal(err)
+	}
 	u, err := b.Authenticate(ctx, "carol-device")
 	if err != nil {
 		t.Fatal(err)

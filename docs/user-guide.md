@@ -13,36 +13,34 @@ Start here: [libraries and the catalogue](#libraries-catalogue-and-home),
 
 ## Jellyfin and Emby apps
 
-Jellyfin, Emby and Silo support ships in 0.3.0 without per-app certification.
-The 0.3.0 certification waivers cover partial or pending device checks. Swiftfin,
-Infuse and Silo passed Apple TV checks for browsing, direct play, resume and
-sign-in. The reason for each waiver is in
+These tables record the 0.4 Jellyfin, Emby and Silo device review.
+The reason for each waiver is in
 `docs/certification/matrix.json`. Direct, remux, and transcode are separate
 results. A release tag does not publish until this matrix is reviewed for that
 minor (`scripts/certification-gate`). `unsupported` means the review is finished
-and the app cannot work with Ether.
+and the app cannot use that feature with Ether.
 
 Downloads: not supported.
 
 <!-- certification-matrix:jellyfin -->
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Skip intro | Subtitles | Live TV | Quick Connect |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Jellyfin for Android TV | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Swiftfin | tvOS, Nov 2026 | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Findroid | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Streamyfin | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Infuse | 8.5.9 | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
+| Jellyfin for Android TV | 0.20.1 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| Swiftfin | 1.7.1 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| Findroid | 1.2.0 | pass | pass | pass | unsupported | pass | pass | pass | pass | unsupported | pass |
+| Streamyfin | 0.55.1 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| Infuse | 8.5.12 | pass | pass | waived | pass | pass | pass | pass | pass | unsupported | unsupported |
 | JellyCon | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Jellyfin for Roku | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
+| Jellyfin for Roku | 3.2.5 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
 <!-- /certification-matrix:jellyfin -->
 
 <!-- certification-matrix:emby -->
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Skip intro | Subtitles | Live TV | Quick Connect |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Emby Web (externally hosted) | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Emby for iOS (web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
-| Emby for Android phones (web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
-| Emby for Android TV | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for iOS (web-shell) | 2.2.59 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Android phones (web-shell) | 3.5.79 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Android TV | 2.5.03a | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | Emby for Windows (Microsoft Store web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | Emby TV app (reported web-shell) | Model and version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | Emby for TV (Apple TV, 2.x web-shell) | 2.0.9 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
@@ -155,7 +153,7 @@ seek; this has not yet been verified on the physical devices.
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Subtitles | Device pairing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Silo for Apple TV, iOS and macOS | tvOS, Nov 2026 | waived | waived | waived | waived | waived | waived | waived | waived |
-| Silo for Android and Android TV | Not tested | waived | waived | waived | waived | waived | waived | waived | waived |
+| Silo for Android and Android TV | Android 1.2.0 / Android TV 1.0.0 | pass | pass | pass | pass | pass | pass | pass | pass |
 <!-- /certification-matrix:silo -->
 
 ## Apps and client support
@@ -252,6 +250,10 @@ provider API key.
    need it.
 2. Under **Sources › Debrid**, add your debrid account with its API key and use
    **Test** to check it. Lower priority numbers are tried first.
+
+For **Torrin**, copy the key from [Torrin settings](https://torrin.app/app/settings).
+It starts with `tr_`. Choose **Torrin** in the add drawer and paste it into
+**API key**.
 
 The list of services comes from the server, so it always matches the build
 you run. **Debridge** (a debrid aggregator that serves your own underlying
@@ -516,7 +518,11 @@ request a refresh. To play files from either mode, enter the path to the
 shared folder as seen by the Arr and by Ether. For example, map `/movies` to
 `/mnt/media/movies`. Ether follows library symlinks, including links made by
 Decypharr or RDTClient that point into a debrid mount such as zurg with rclone.
-If their mount path and Ether's mount path differ, fill in both mount fields.
+In the connection settings, fill in both mount fields to allow links into the
+debrid mount. If the mount has the same path on both sides, enter it in both
+fields. For example, if a Decypharr link points under `T:\__all__` and Ether
+can read that same mount at `T:\`, enter `T:\` in both fields. After saving,
+rescan the Local folders library.
 Ether checks each file as it looks for playback sources. For `.strm`
 files from other tools it opens the HTTP or HTTPS link with byte ranges.
 Links Ether created point directly back to the grabbed release. The subtab shows how many recently checked files it could open and
@@ -586,8 +592,7 @@ Sync keeps existing history and skips anime episodes without a verified mapping.
 Home and each library’s Recommended page start with suggested rows you can
 edit. These include Continue Watching and discovery rows such as Trending.
 A page only shows rows on its list. The console keeps the list in your order
-and dims rows that are empty, unavailable for the preview viewer, or cut by
-the page length.
+and dims rows that are empty or unavailable for the preview viewer.
 
 Open **Recommendations** and choose **Home** to edit what apps show first.
 This also controls the rows Plex shows on its main screen for each library.
@@ -662,10 +667,7 @@ the rows Ether actually serves in order for that viewer.
    **Picked for each viewer** to give Ether a selection of rows to fill the
    remaining spaces. Dragging reorders the list. A dragged pin also moves
    to its new position. **Page settings** can pin or unpin every row at once.
-4. Edit the page length at the bottom of the list or set different lengths
-   by device in **Page settings**. Pinned rows with content stay visible
-   even when the length is shorter. The row’s audience, schedule, and device
-   settings still apply.
+4. Set a row’s audience and schedule in its settings.
 5. Choose **Save page** and reload your app. Find the server-wide
    **Personal touches** under **Viewers › Watchlists**.
 
@@ -697,6 +699,12 @@ Plex watchlist access covers the owner and supported Plex Home members.
 Sharing a server with a friend does not grant access to that friend's Plex
 Watchlist. Trakt watchlist monitoring is a separate option and requires that
 viewer's linked account.
+
+When **Watchlist monitoring** is on, Ether also syncs MDBList watchlists for
+linked viewers. Turn on MDBList in **Integrations**, then link each viewer's
+key under their **Connected accounts**. If the owner hasn't linked a
+personal MDBList key, Ether uses the MDBList key from **Ratings** for the
+owner's watchlist only.
 
 For a hand-picked list, create a collection and add it to Home from
 **Where it shows** in the collection editor.
@@ -739,7 +747,7 @@ high-compatibility 1080p release or an extended cut. Right after the automatic
 choice, other releases of the same cut, resolution and HDR type are listed,
 named by quality, audio, size and release group, so you can switch if one
 fails. **Releases › Profiles › Version menu › Same-quality versions to offer** sets
-how many (0 to 3; 1 by default, 0 turns the extra versions off). Choose one with Plex's **Play Version**; otherwise Ether picks the
+how many (0 to 5; 1 by default, 0 turns the extra versions off). Choose one with Plex's **Play Version**; otherwise Ether picks the
 best version for the device. Turn on **Offer alternatives at every resolution**
 to distribute that count across the available resolutions instead. With one
 alternative, the menu can list a 4K, a 1080p and a 720p release, then one more
@@ -753,6 +761,13 @@ come first when they do not all fit: on a 4K profile that is Auto plus the 4K
 and 1080p choices. Auto is unchanged and still follows your profile. **Offer
 higher versions** remains a separate opt-in for choices above the profile's
 resolution ceiling. These modes are off by default.
+
+For **Auto → 4K UHD → 1080p → 720p → SD**, open **Releases › Profiles ›
+Version menu**, turn on **One version per resolution**, and save. Ether shows
+one copy at each resolution with an eligible release, in that order. Choose a
+profile and device that allow 4K to see all five when those copies are available.
+The setting is off by default. It takes precedence over extra copies while on.
+You can also set `ETHER_ONE_VERSION_PER_RESOLUTION=true` on the server.
 
 For finer control, `resolver.sourceVersions` in `config.json` sets each source
 at each resolution to `"offer"`, `"required"` or `"off"` (an omitted cell is
@@ -818,6 +833,15 @@ fallback. Version lookup itself remains cache-only.
 Search also accepts descriptions such as "90s thrillers under 100 mins" and offers a
 matching collection; rate it to keep it as a personal collection.
 
+Plex can Direct Play a compatible Usenet file after its source passes the
+health check. For a source that has not passed a complete check, Ether can use
+Direct Stream when it can keep the original picture and sound. This lets Ether
+switch to another copy if the source fails during playback. Direct Stream can
+also be needed after Ether switches sources and the original file's byte ranges
+are no longer available. On an unverified source, Plex for Android can also
+convert a surround track that its streaming player cannot use. Activity shows
+the reason for these sessions.
+
 These settings have no dedicated pages yet. The owner UI lists them alongside
 the server's general settings; they are stored in the server's configuration
 file under these names:
@@ -846,6 +870,16 @@ file under these names:
   CRC is checked. The rest of the response and the cache wait for the check;
   if the checked article differs from what was sent, the response ends.
   `ETHER_USENET_SERVE_ARTICLE_PREFIX` sets and locks it.
+
+- **Start playback before the Usenet check finishes** is off by default.
+  When enabled, a video transcode can start once Ether confirms the opening
+  and checks the first part of its usual sample. Ether checks the rest in
+  the background and tries another release if it finds missing data. This
+  also applies to picked version slots that allow another matching release.
+  Direct play, remuxing, exact file picks, owner pins, downloads, and Live TV
+  wait for the full verdict. A recent full pass can shorten the first stage
+  when its six-hour trust expires. To set and lock this option through the
+  environment, use `ETHER_USENET_STAGED_HEALTH=true` or `false`.
 
 Preview thumbnails appear while a title plays and fill in as playback
 progresses.
@@ -1586,8 +1620,9 @@ stops applying that subscription immediately.
 
 A `dead` row without scopes applies to every provider. A scoped row applies
 only if it covers all enabled providers, including backfill. A scope can be a
-host name, domain suffix, or the configured Backbone name. Other verdicts
-describe the release itself. Search digests are matched before grabbing the
+host name, domain suffix, or backbone name. If you leave Backbone blank,
+Ether can match a backbone scope using a recognised provider domain. Other
+verdicts describe the release itself. Search digests are matched before grabbing the
 NZB. The content digest is matched as soon as the NZB is available.
 
 Set **Release health hub URL** to the base address of a trusted service. The

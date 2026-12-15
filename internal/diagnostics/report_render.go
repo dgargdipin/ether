@@ -114,41 +114,79 @@ func reportResponse(e exportEvent) string {
 	if len(r.Manifest) > 0 {
 		return "DASH: " + strings.Join(r.Manifest, "; ")
 	}
-	if len(r.Hubs) > 0 {
+	if r.Decision != "" {
+		parts = append(parts, r.Decision)
+	}
+	if r.HubCount != nil || len(r.Hubs) > 0 {
+		rows := len(r.Hubs)
+		if r.HubCount != nil {
+			rows = *r.HubCount
+		}
+		label := "rows"
+		if rows == 1 {
+			label = "row"
+		}
+		if e.Route == "/hubs/promoted" {
+			label = "promoted " + label
+		}
+		parts = append(parts, fmt.Sprintf("%d %s", rows, label))
 		heroes := 0
 		for _, h := range r.Hubs {
 			if strings.EqualFold(h.Style, "hero") {
 				heroes++
 			}
 		}
-		label := "rows"
-		if len(r.Hubs) == 1 {
-			label = "row"
-		}
-		if e.Route == "/hubs/promoted" {
-			label = "promoted " + label
-		}
 		heroLabel := "heroes"
 		if heroes == 1 {
 			heroLabel = "hero"
 		}
-		parts = append(parts, fmt.Sprintf("%d %s, %d %s", len(r.Hubs), label, heroes, heroLabel))
-	} else if r.Decision != "" {
-		parts = append(parts, r.Decision)
-	} else {
-		itemLabel := "items"
-		if r.ItemCount == 1 {
-			itemLabel = "item"
+		qualifier := ""
+		if r.HubsTruncated {
+			qualifier = " in the sample"
 		}
-		parts = append(parts, fmt.Sprintf("container size %d, %d direct %s", r.Size, r.ItemCount, itemLabel))
+		parts = append(parts, fmt.Sprintf("%d %s%s", heroes, heroLabel, qualifier))
 	}
+	parts = append(parts, reportResponseCounts(r)...)
 	if r.ErrorCode != "" {
 		parts = append(parts, "error "+r.ErrorCode)
 	}
-	if r.Truncated {
-		parts = append(parts, "summary truncated")
+	parts = append(parts, reportSampleLimits(r)...)
+	if len(parts) == 0 {
+		return "No response counts were recorded"
 	}
 	return strings.Join(parts, "; ")
+}
+
+func appendReportCount(parts []string, count *int, format string) []string {
+	if count != nil {
+		parts = append(parts, fmt.Sprintf(format, *count))
+	}
+	return parts
+}
+
+func reportResponseCounts(r *ResponseSummary) []string {
+	parts := appendReportCount(nil, r.Size, "container size %d")
+	parts = appendReportCount(parts, r.ItemCount, "%d direct items")
+	parts = appendReportCount(parts, r.ChapterCount, "%d chapters")
+	parts = appendReportCount(parts, r.TotalSize, "total %d")
+	if r.More != nil {
+		parts = append(parts, fmt.Sprintf("more %t", *r.More))
+	}
+	return parts
+}
+
+func reportSampleLimits(r *ResponseSummary) []string {
+	var parts []string
+	if r.incompleteBody() {
+		parts = append(parts, "response body was incomplete")
+	}
+	if r.HubsTruncated {
+		parts = append(parts, "some rows were omitted")
+	}
+	if r.TitlesTruncated {
+		parts = append(parts, "some item titles were omitted")
+	}
+	return parts
 }
 
 func reportBudget(e exportEvent) string {
@@ -196,32 +234,8 @@ func reportOverview(rows []reportRow, findings []Finding) []string {
 		}
 		sentences = append(sentences, fmt.Sprintf("Plex requested Home separately for libraries or playlists, and Ether repeated %s%d row identifiers across those responses (%s); this could lead to duplicate or blank rows in the app.", qualifier, duplicateCount, reportRefs(lines)))
 	}
-	foundContinue := false
-	sawHome := false
-	for _, row := range rows {
-		if row.event.Kind == KindRequest && strings.HasPrefix(strings.ToLower(row.event.Route), "/hubs") {
-			sawHome = true
-		}
-		if row.event.Kind != KindRequest || row.event.Response == nil {
-			continue
-		}
-		for _, hub := range row.event.Response.Hubs {
-			if strings.Contains(strings.ToLower(hub.Identifier), "continue") {
-				if row.event.Response.Truncated {
-					sentences = append(sentences, fmt.Sprintf("Continue Watching appeared in request #%d, but its response summary was truncated.", row.line))
-				} else {
-					sentences = append(sentences, fmt.Sprintf("Continue Watching returned %d items in request #%d.", hub.ItemCount, row.line))
-				}
-				foundContinue = true
-				break
-			}
-		}
-		if foundContinue {
-			break
-		}
-	}
-	if !foundContinue && sawHome {
-		sentences = append(sentences, "No Continue Watching hub was captured, so its contents are unknown.")
+	if overview := reportContinueWatching(rows); overview != "" {
+		sentences = append(sentences, overview)
 	}
 	if has["slow_request"] {
 		sentences = append(sentences, "Some requests exceeded the server's performance budgets; the amounts are listed below.")
@@ -232,32 +246,94 @@ func reportOverview(rows []reportRow, findings []Finding) []string {
 	if len(sentences) > 5 {
 		sentences = sentences[:5]
 	}
-	count, unattributed := 0, 0
+	count, unattributed, starts := 0, 0, 0
 	for _, row := range rows {
 		if row.event.Kind == KindRequest {
 			count++
 			if row.event.Uncorrelated {
 				unattributed++
 			}
+		} else if row.event.Kind == KindRequestStarted {
+			starts++
 		}
 	}
-	if len(sentences) == 0 {
-		sentences = append(sentences, fmt.Sprintf("The recording retained %d requests.", count))
+	requestSummary := fmt.Sprintf("The recording retained %d requests.", count)
+	if starts > 0 {
+		requestSummary = fmt.Sprintf("The recording kept %d playback request starts and %d requests with a recorded result.", starts, count)
+	}
+	if len(sentences) == 0 || starts > 0 {
+		sentences = append(sentences, requestSummary)
 	}
 	if unattributed > 0 {
-		sentences = append(sentences, fmt.Sprintf("Ether could not attribute %d of %d requests to the selected device.", unattributed, count))
+		sentences = append(sentences, fmt.Sprintf("Ether could not link %d of %d requests to a device.", unattributed, count))
 	}
 	if len(sentences) < 2 {
 		if len(findings) == 0 {
 			sentences = append(sentences, "No automated finding identified a problem.")
-		} else {
-			sentences = append(sentences, fmt.Sprintf("The recording retained %d requests.", count))
+		} else if sentences[0] != requestSummary {
+			sentences = append(sentences, requestSummary)
 		}
 	}
-	if len(sentences) < 3 {
+	if len(sentences) < 3 && starts == 0 {
 		sentences = append(sentences, "The timeline shows what the server returned for each retained request.")
 	}
 	return sentences
+}
+
+func reportContinueWatching(rows []reportRow) string {
+	type observation struct {
+		count     int
+		directory string
+	}
+	sawHome := false
+	firstUnknown := 0
+	seen := map[observation]bool{}
+	var examples []string
+	sawEmpty := false
+	for _, row := range rows {
+		sawHome = sawHome || row.home
+		for _, h := range row.hubs {
+			if !h.continueWatching {
+				continue
+			}
+			if h.itemCount == nil {
+				if firstUnknown == 0 {
+					firstUnknown = row.line
+				}
+				continue
+			}
+			obs := observation{*h.itemCount, row.directory}
+			if seen[obs] {
+				continue
+			}
+			seen[obs] = true
+			context := fmt.Sprintf("request #%d", row.line)
+			if row.directory != "" {
+				context += fmt.Sprintf(" for content directory %q", row.directory)
+			}
+			example := fmt.Sprintf("%d items in %s", obs.count, context)
+			if len(examples) < 8 {
+				examples = append(examples, example)
+			} else if obs.count == 0 && !sawEmpty {
+				examples[len(examples)-1] = example
+			}
+			sawEmpty = sawEmpty || obs.count == 0
+		}
+	}
+	if len(examples) > 0 {
+		sentence := "Continue Watching returned " + strings.Join(examples, ", ") + "."
+		if len(seen) > len(examples) {
+			sentence += " See the timeline for more responses."
+		}
+		return sentence
+	}
+	if firstUnknown != 0 {
+		return fmt.Sprintf("Continue Watching appeared in request #%d, but its item count was unavailable.", firstUnknown)
+	}
+	if sawHome {
+		return "No Continue Watching hub was captured in the Home requests."
+	}
+	return ""
 }
 
 func reportClient(e exportEvent) string {

@@ -13,7 +13,7 @@ import (
 const (
 	virtualPathLibraryPage  = 250
 	virtualPathChildrenPage = 500
-	virtualPathScanLimit    = 100000
+	virtualPathScanLimit    = libpath.ScanLimit
 	virtualPathMaxInput     = 256
 	virtualPathMaxDistinct  = 50
 )
@@ -26,10 +26,7 @@ type VirtualPathView struct {
 }
 
 // VirtualPathPage is one authorized page of catalogue titles.
-type VirtualPathPage struct {
-	Items []core.Title
-	Total int
-}
+type VirtualPathPage = core.Page
 
 // VirtualPathCatalog is the authorized browse port for virtual library paths.
 // Views, LibraryItems and Children must already enforce viewer policy. A nil
@@ -173,10 +170,10 @@ func assembleVirtualPaths(ctx context.Context, catalog VirtualPathCatalog, viewe
 						filteredEpisodes = append(filteredEpisodes, episode)
 					}
 				}
-				episodeNames := virtualPathSiblingNames(filteredEpisodes, func(t core.Title) string { return strings.TrimSuffix(path.Base(libpath.Episode(t)), ".mkv") })
+				episodeNames := virtualPathSiblingNames(filteredEpisodes, func(t core.Title) string { return strings.TrimSuffix(path.Base(libpath.Episode(t)), ".mkv") }, ".mkv")
 				for _, episode := range filteredEpisodes {
 					if all || requested[episode.Key] {
-						result[episode.Key] = path.Join(seasonBase, episodeNames[episode.Key]+".mkv")
+						result[episode.Key] = path.Join(seasonBase, episodeNames[episode.Key])
 					}
 				}
 			}
@@ -255,9 +252,9 @@ func VirtualPath(ctx context.Context, catalog VirtualPathCatalog, viewer *core.V
 				episodes = append(episodes, episode)
 			}
 		}
-		names := virtualPathSiblingNames(episodes, func(t core.Title) string { return strings.TrimSuffix(path.Base(libpath.Episode(t)), ".mkv") })
+		names := virtualPathSiblingNames(episodes, func(t core.Title) string { return strings.TrimSuffix(path.Base(libpath.Episode(t)), ".mkv") }, ".mkv")
 		if name := names[title.Key]; name != "" {
-			return path.Join(base, seasonName, name+".mkv"), nil
+			return path.Join(base, seasonName, name), nil
 		}
 	}
 	return "", core.ErrNotFound
@@ -276,22 +273,15 @@ func virtualPathLibrary(ctx context.Context, catalog VirtualPathCatalog, viewer 
 		if view.Type != typ {
 			continue
 		}
-		for offset := 0; offset < virtualPathScanLimit; {
-			page, err := catalog.LibraryItems(ctx, viewer, device, view.ID, offset, virtualPathLibraryPage)
-			if err != nil {
-				return nil, err
-			}
-			for _, title := range page.Items {
-				if title.Type == typ {
-					titles = append(titles, title)
-				}
-			}
-			offset += len(page.Items)
-			if offset >= page.Total {
-				break
-			}
-			if len(page.Items) == 0 || offset >= virtualPathScanLimit {
-				return nil, core.ErrNotAvailable
+		items, err := libpath.WalkTitles(ctx, virtualPathLibraryPage, func(offset, limit int) (core.Page, error) {
+			return catalog.LibraryItems(ctx, viewer, device, view.ID, offset, limit)
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, title := range items {
+			if title.Type == typ {
+				titles = append(titles, title)
 			}
 		}
 	}
@@ -302,28 +292,19 @@ func virtualPathChildren(ctx context.Context, catalog VirtualPathCatalog, viewer
 	if catalog.Children == nil {
 		return nil, core.ErrNotAvailable
 	}
-	var titles []core.Title
-	for offset := 0; offset < virtualPathScanLimit; {
-		page, err := catalog.Children(ctx, viewer, device, key, offset, virtualPathChildrenPage)
-		if err != nil {
-			return nil, err
-		}
-		titles = append(titles, page.Items...)
-		offset += len(page.Items)
-		if offset >= page.Total {
-			return titles, nil
-		}
-		if len(page.Items) == 0 {
-			return nil, core.ErrNotAvailable
-		}
-	}
-	return nil, core.ErrNotAvailable
+	return libpath.WalkTitles(ctx, virtualPathChildrenPage, func(offset, limit int) (core.Page, error) {
+		return catalog.Children(ctx, viewer, device, key, offset, limit)
+	})
 }
 
-func virtualPathSiblingNames(titles []core.Title, name func(core.Title) string) map[core.RatingKey]string {
+func virtualPathSiblingNames(titles []core.Title, name func(core.Title) string, extension ...string) map[core.RatingKey]string {
 	items := make([]libpath.NamedKey, 0, len(titles))
+	ext := ""
+	if len(extension) > 0 {
+		ext = extension[0]
+	}
 	for _, title := range titles {
-		items = append(items, libpath.NamedKey{Name: name(title), Key: title.Key})
+		items = append(items, libpath.NamedKey{Name: name(title), Key: title.Key, Extension: ext})
 	}
 	return libpath.Disambiguate(items)
 }

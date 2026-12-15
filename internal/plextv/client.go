@@ -168,8 +168,29 @@ func New(o Options) (*Client, error) {
 	if o.RetryBackoff <= 0 {
 		o.RetryBackoff = 500 * time.Millisecond
 	}
-	return &Client{diagnosticShapes: &sync.Map{}, base: base, authApp: o.AuthAppURL, hc: o.HTTPClient, id: o.Identity,
+	return &Client{diagnosticShapes: &sync.Map{}, base: base, authApp: o.AuthAppURL, hc: plexTokenRedirectClient(o.HTTPClient), id: o.Identity,
 		log: o.Logger.With("component", "plextv"), backoff: o.RetryBackoff, versionSource: o.VersionSource}, nil
+}
+
+// plexTokenRedirectClient preserves the caller's transport and redirect
+// policy while removing the Plex token on a change of origin.
+func plexTokenRedirectClient(client *http.Client) *http.Client {
+	copyClient := *client
+	originalRedirect := client.CheckRedirect
+	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		var redirectErr error
+		if originalRedirect != nil {
+			redirectErr = originalRedirect(req, via)
+		} else if len(via) >= 10 {
+			redirectErr = http.ErrUseLastResponse
+		}
+		origin := via[0].URL
+		if !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
+			req.Header.Del("X-Plex-Token")
+		}
+		return redirectErr
+	}
+	return &copyClient
 }
 
 // WithIdentity returns a copy of c that sends id.

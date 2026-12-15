@@ -85,6 +85,41 @@ func TestBlocklistFormatsAndScope(t *testing.T) {
 	}
 }
 
+func TestWardenBackboneScopes(t *testing.T) {
+	newshosting := config.UsenetProvider{Host: "news.newshosting.com", Enabled: true}
+	eweka := config.UsenetProvider{Host: "news.eweka.nl", Backbone: " Eweka:NL ", Enabled: true, Backfill: true}
+	override := config.UsenetProvider{Host: newshosting.Host, Backbone: "Base IP", Enabled: true}
+	for _, tt := range []struct {
+		name      string
+		scopes    string
+		providers []config.UsenetProvider
+		want      bool
+	}{
+		{"inferred", `"omicron"`, []config.UsenetProvider{newshosting}, true},
+		{"region suffix", `"Omicron:US_NL"`, []config.UsenetProvider{newshosting}, true},
+		{"mixed backfill", `"omicron"`, []config.UsenetProvider{newshosting, eweka}, false},
+		{"both backbones", `"omicron","eweka-internet-services"`, []config.UsenetProvider{newshosting, eweka}, true},
+		{"short alias", `"Eweka"`, []config.UsenetProvider{{Host: eweka.Host, Enabled: true}}, true},
+		{"host scope", `"host:NEWS.NEWSHOSTING.COM."`, []config.UsenetProvider{override}, true},
+		{"host scope is host only", `"host:omicron"`, []config.UsenetProvider{newshosting}, false},
+		{"explicit backbone wins", `"omicron"`, []config.UsenetProvider{override}, false},
+		{"punctuation", `"base-ip"`, []config.UsenetProvider{override}, true},
+		{"domain boundary", `"omicron"`, []config.UsenetProvider{{Host: "news.notnewshosting.com", Enabled: true}}, false},
+		{"unknown bonus backbone", `"netnews"`, []config.UsenetProvider{{Host: "bonus.frugalusenet.com", Enabled: true}}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			input := fmt.Sprintf("{\"warden\":1}\n{\"fp\":%q,\"bk\":[%s]}\n", wdVector, tt.scopes)
+			got, err := parseList(strings.NewReader(input))
+			if err != nil || len(got[wdVector]) != 1 {
+				t.Fatalf("parse = %v, %v", got, err)
+			}
+			if covered := got[wdVector][0].covers(tt.providers); covered != tt.want {
+				t.Errorf("covers() = %t, want %t", covered, tt.want)
+			}
+		})
+	}
+}
+
 func TestNativeGzipBlocksExactNZB(t *testing.T) {
 	var zipped bytes.Buffer
 	zip := gzip.NewWriter(&zipped)

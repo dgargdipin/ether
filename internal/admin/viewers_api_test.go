@@ -184,7 +184,7 @@ func (*untrainedEngine) RankerInsight(context.Context) (core.RankerInsight, erro
 func TestRankerInsightUntrained(t *testing.T) {
 	h := personalizationHandler(t, &untrainedEngine{})
 	rec := serve(h, req(http.MethodGet, "/ether/api/insights/ranker", ""))
-	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"examples":0,"positives":0,"auc":0,"baselineAuc":0,"active":false,"features":[]}` {
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"examples":0,"positives":0,"currentOutcomes":0,"auc":0,"baselineAuc":0,"active":false,"features":[]}` {
 		t.Fatalf("untrained ranker: %d %s", rec.Code, rec.Body)
 	}
 	h = personalizationHandler(t, &fakeEngine{fail: fmt.Errorf("boom")})

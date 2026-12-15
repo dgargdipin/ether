@@ -76,6 +76,24 @@ type MediaInfo struct {
 		Codec string `json:"codec_name"`
 	} `json:"audio"`
 }
+
+// UnmarshalJSON accepts both date spellings used by panels.
+func (m *MediaInfo) UnmarshalJSON(b []byte) error {
+	type mediaInfo MediaInfo
+	wire := struct {
+		*mediaInfo
+		AlternateDate string `json:"release_date"`
+	}{mediaInfo: (*mediaInfo)(m)}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		return err
+	}
+	if strings.TrimSpace(m.ReleaseDate) == "" {
+		m.ReleaseDate = wire.AlternateDate
+	}
+	m.ReleaseDate = strings.TrimSpace(m.ReleaseDate)
+	return nil
+}
+
 type VODInfo struct {
 	Info      MediaInfo `json:"info"`
 	MovieData Item      `json:"movie_data"`
@@ -117,13 +135,20 @@ func (c Client) StreamURL(kind, id, ext string) (string, error) {
 	if _, err := strconv.ParseUint(id, 10, 64); err != nil {
 		return "", errors.New("invalid Xtream stream id")
 	}
-	switch strings.ToLower(ext) {
-	case "mkv", "mp4", "m4v", "avi", "ts", "webm", "mov":
-	default:
+	if !PlayableContainer(ext) {
 		return "", errors.New("unsupported Xtream container")
 	}
 	return strings.TrimRight(c.Base, "/") + "/" + kind + "/" + url.PathEscape(c.Username) + "/" + url.PathEscape(c.Password) + "/" + id + "." + ext, nil
 }
+func PlayableContainer(ext string) bool {
+	switch strings.ToLower(ext) {
+	case "mkv", "mp4", "m4v", "avi", "ts", "webm", "mov":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c Client) read(ctx context.Context, action string, p url.Values, fn func(*json.Decoder) error) error {
 	rc, err := c.Open(ctx, c.URL(action, p))
 	if err != nil {

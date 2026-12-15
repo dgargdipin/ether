@@ -30,6 +30,12 @@ func (l sessionLive) Allowed(ctx context.Context, viewer *core.Viewer, id string
 	}
 	return l.service.AllowedChannelCached(ctx, viewer, id, l.cached)
 }
+func (l sessionLive) AllowedSession(ctx context.Context, viewer *core.Viewer, id, sessionID string) error {
+	if l.app != nil && !l.app.cfg.Read().LiveTV.AppsOffered() {
+		return core.ErrNotAvailable
+	}
+	return l.service.AllowedSessionChannelCached(ctx, viewer, id, sessionID, l.cached)
+}
 func (l sessionLive) DirectAllowed(ctx context.Context, viewer *core.Viewer, target *frontend.DirectLiveTarget) error {
 	if target == nil || target.LibraryID <= 0 || l.app == nil {
 		return core.ErrNotAvailable
@@ -97,6 +103,10 @@ func (l sessionLive) TuneMedia(ctx context.Context, viewer *core.Viewer, id stri
 	info, err := l.service.TuneWithSession(ctx, viewer, id, liveTVClientCaps(caps), clientSession)
 	return info.ID, info.MediaInfo, err
 }
+func (l sessionLive) LiveVideoEncoded(id string) (bool, error) {
+	return l.service.LiveVideoEncoded(id)
+}
+
 func (l sessionLive) Stop(ctx context.Context, viewer *core.Viewer, id string) error {
 	return l.service.Stop(ctx, id, viewer)
 }
@@ -118,10 +128,14 @@ func (l sessionLive) Serve(w http.ResponseWriter, r *http.Request, viewer *core.
 	clean := r.Clone(r.Context())
 	clean.Header = r.Header.Clone()
 	clean.Header.Del("X-Plex-Token")
-	clean.URL.RawQuery = ""
+	query := url.Values{}
 	if offset := r.URL.Query().Get("offset"); offset != "" {
-		clean.URL.RawQuery = url.Values{"offset": []string{offset}}.Encode()
+		query.Set("offset", offset)
 	}
+	if r.URL.Query().Get(livetv.LiveCaptionMediaParam) == "1" {
+		query.Set(livetv.LiveCaptionMediaParam, "1")
+	}
+	clean.URL.RawQuery = query.Encode()
 	if normalizeLiveTail(tail) == "stream.ts" {
 		// Continuous MPEG-TS for IPTV apps that ask for ".ts". Timelines that
 		// are not MPEG-TS fall back to the HLS playlist beside it without
@@ -142,7 +156,7 @@ func (l sessionLive) Serve(w http.ResponseWriter, r *http.Request, viewer *core.
 		ResponseWriter: w,
 		from:           []byte(sessionPrefix),
 		to:             []byte(base),
-		flatSegments:   strings.HasSuffix(base, "/segment/"),
+		flatSegments:   strings.HasSuffix(base, "/segment/") || strings.HasSuffix(base, "/"+frontend.SiloLiveRecoveryPrefix),
 		sessionPrefix:  sessionPrefix,
 		base:           base,
 	}

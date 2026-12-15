@@ -66,10 +66,6 @@ func (a *atlasBuilder) build() ([]byte, []image.Rectangle, error) {
 	rects := make([]image.Rectangle, len(a.placements))
 	for i, p := range a.placements {
 		w, h := p.img.Bounds().Dx(), p.img.Bounds().Dy()
-		if w > maxW {
-			x, rowH = 0, 0
-			y += rowH
-		}
 		if x+w > maxW && x > 0 {
 			x = 0
 			y += rowH + pad

@@ -156,49 +156,19 @@ func decodeUTF16(b []byte, littleEndian bool) string {
 var (
 	tagRe     = regexp.MustCompile(`\{\\[^}]*\}`)
 	htmlTagRe = regexp.MustCompile(`</?([a-zA-Z]+)[^>]*>`)
-	// assDrawRe finds an ASS drawing mode tag: \p1 and up start drawing,
-	// \p0 ends it. \pos and \pbo do not match.
-	assDrawRe = regexp.MustCompile(`\\p(\d+)`)
 )
 
-// stripASSDrawings removes the text an ASS line draws in drawing mode
-// (typeset sign backgrounds, masks): from an override block with \p1 or
-// higher up to one with \p0, the text is vector path commands such as
-// "m 0 0 l 100 0", never words. Text before and after a drawing in the same
-// line is kept, and override blocks are left for tagRe.
-func stripASSDrawings(body string) string {
-	if !strings.Contains(body, `\p`) {
-		return body
-	}
-	var out strings.Builder
-	drawing := false
-	for body != "" {
-		open := strings.IndexByte(body, '{')
-		if open < 0 {
-			if !drawing {
-				out.WriteString(body)
-			}
-			break
-		}
-		if !drawing {
-			out.WriteString(body[:open])
-		}
-		end := strings.IndexByte(body[open:], '}')
-		if end < 0 {
-			if !drawing {
-				out.WriteString(body[open:])
-			}
-			break
-		}
-		block := body[open : open+end+1]
-		for _, m := range assDrawRe.FindAllStringSubmatch(block, -1) {
-			drawing = strings.TrimLeft(m[1], "0") != ""
-		}
-		out.WriteString(block)
-		body = body[open+end+1:]
-	}
-	return out.String()
+// ASSDialogueText converts an ASS event's text field to cue text.
+func ASSDialogueText(body string, keepStyles bool) string {
+	return subtext.ASSDialogueText(body, keepStyles)
 }
+
+func stripASSDrawings(body string) string { return subtext.StripASSDrawings(body) }
+
+// ParseASS converts ASS Dialogue events into text cues.
+func ParseASS(text string) ([]Cue, error) { return subtext.ParseASS(text) }
+
+func assTime(raw string) time.Duration { return subtext.ParseASSTimestamp(raw) }
 
 // ParseCues parses SRT or WebVTT text (already UTF-8) into cues.
 func ParseCues(text string) ([]Cue, error) { return subtext.ParseCues(text) }
@@ -233,11 +203,11 @@ func assTS(d time.Duration) string { return subtext.FormatASSTimestamp(d) }
 // NormalizeLang is Normalize with the subtitle's language, which picks the
 // legacy code page for non-UTF files (Windows-1251 for Russian, …).
 func NormalizeLang(raw []byte, lang string) (srt, vtt string, err error) {
-	text := toUTF8Lang(raw, lang)
-	cues, err := ParseCues(text)
-	if err != nil && strings.Contains(strings.ToLower(text), "[events]") {
-		cues, err = ParseASS(text)
-	}
+	return normalizeFormat(raw, lang, "")
+}
+
+func normalizeFormat(raw []byte, lang, format string) (srt, vtt string, err error) {
+	cues, err := subtext.Decode(toUTF8Lang(raw, lang), format)
 	if err != nil {
 		return "", "", err
 	}

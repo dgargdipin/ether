@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -39,6 +40,10 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 		}
 	}
 	if ok {
+		// Windows QSV D3D11/OpenCL-upload tone-map chains already end with
+		// hwdownload,format=nv12; keep them on software overlay instead of
+		// feeding system-memory frames to overlay_qsv or downloading twice.
+		alreadyDownloaded := accel == AccelQSV && slices.Contains(chain, "hwdownload")
 		switch {
 		case accel == AccelNVENC && f.hasFilter("overlay_cuda") && f.hasFilter("hwupload_cuda"):
 			// NV12 overlay_cuda cannot carry subtitle alpha. Convert the main
@@ -64,15 +69,17 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 			return input, chain,
 				"overlay_vulkan=eof_action=pass:repeatlast=0,hwmap=derive_device=vaapi,format=vaapi,scale_vaapi=format=nv12",
 				",format=bgra,hwupload=derive_device=vulkan", true
-		case accel == AccelQSV && s.Accel.BitmapOverlay == "overlay_qsv":
+		case accel == AccelQSV && !alreadyDownloaded && s.Accel.BitmapOverlay == "overlay_qsv":
 			return input, chain, "overlay_qsv=eof_action=pass:repeatlast=0", ",format=bgra,hwupload=derive_device=qsv:extra_hw_frames=64", true
 		case accel == AccelAMF && s.Accel.AMFOverlay == "overlay_d3d11":
 			return input, chain, "overlay_d3d11=eof_action=pass:repeatlast=0", ",format=bgra,hwupload=derive_device=d3d11va:extra_hw_frames=16", true
 		}
-		if !f.hasFilter("hwdownload") || !f.hasFilter("overlay") {
+		if (!alreadyDownloaded && !f.hasFilter("hwdownload")) || !f.hasFilter("overlay") {
 			return nil, nil, "", "", false
 		}
-		chain = append(chain, "hwdownload", "format=nv12")
+		if !alreadyDownloaded {
+			chain = append(chain, "hwdownload", "format=nv12")
+		}
 		if accel == AccelVAAPI {
 			upload := "hwupload"
 			if contains(input, vaapiVulkanDevice) {
@@ -86,10 +93,11 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 	// QSV's VPP HDR mapper is intentionally not enabled by the non-burn
 	// pipeline: its driver support has not been validated. OpenCL can map
 	// downloaded decoder frames when that device and filter are available.
-	if !pic.tonemap || accel == AccelVAAPI || !f.hwaccels["opencl"] || !f.hasFilter("tonemap_opencl") || !f.hasFilter("hwupload") || !f.hasFilter("hwdownload") || !f.hasFilter("overlay") {
+	if !pic.tonemap || accel == AccelVAAPI || !f.hasFilter("hwupload") || !f.hasFilter("hwdownload") || !f.hasFilter("overlay") || !f.canOpenCLToneMap() {
 		return nil, nil, "", "", false
 	}
-	input = []string{"-init_hw_device", "opencl=ocl", "-filter_hw_device", "ocl"}
+	input = []string{"-init_hw_device", openCLDevice, "-filter_hw_device", "ocl"}
+	var download []string
 	switch accel {
 	case AccelVideoToolbox:
 		input = append(input, "-hwaccel", "videotoolbox")
@@ -99,8 +107,14 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 		}
 		input = append(input, "-hwaccel", "cuda")
 	case AccelQSV:
-		if f.hwaccels["qsv"] && !(v.Codec == "h264" && v.BitDepth > 8) {
-			input = append(input, "-hwaccel", "qsv")
+		if f.hwaccels["qsv"] && s.canGPUDecode() {
+			route := s.gpuDecodeRoute(v)
+			if s.Accel.Device != "" && route != "d3d11va" {
+				input = append([]string{"-qsv_device", s.Accel.Device}, input...)
+			}
+			var qsvInput []string
+			qsvInput, download = qsvSoftwareFilterInput(route, hwDownloadFormat(sourceDecodeKey(s.Accel, v)))
+			input = append(input, qsvInput...)
 		}
 	case AccelAMF:
 		if s.gpuDecodeRoute(v) == "d3d11va" {
@@ -108,5 +122,11 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 		}
 	}
 	chain = []string{"format=p010le", "hwupload", "tonemap_opencl=tonemap=hable:desat=0:format=nv12:t=bt709:m=bt709:p=bt709", "hwdownload", "format=nv12", fmt.Sprintf("scale=%d:%d", pic.w, pic.h)}
+	if len(download) > 0 {
+		if download[len(download)-1] == chain[0] {
+			chain = chain[1:]
+		}
+		chain = append(download, chain...)
+	}
 	return input, chain, "overlay=eof_action=pass,format=" + swFmt, "", true
 }

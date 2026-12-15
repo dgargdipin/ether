@@ -149,33 +149,35 @@ func TestRememberedFailureIsPerViewerAndTitle(t *testing.T) {
 	}
 }
 
-func TestPlaybackMessageNamesTheCause(t *testing.T) {
+func TestPlaybackMessageKeepsTheCausePrivate(t *testing.T) {
 	notCached := func(name string) error { return fmt.Errorf("%q: %w", name, core.ErrNotCached) }
 	cases := []struct {
 		name string
 		err  error
 		want string
 	}{
-		{"no indexers", fmt.Errorf("resolve: %w", core.ErrNoSources), msgNoSources},
-		{"debrid without torrent indexer", core.ErrNoTorrentSources, msgNoTorrentSources},
+		{"no indexers", fmt.Errorf("resolve: %w", core.ErrNoSources), msgPlayFailed},
+		{"debrid without torrent indexer", core.ErrNoTorrentSources, msgPlayFailed},
 		{"debrid key rejected through failover",
-			fmt.Errorf("%w: 3 releases failed (last: real-debrid: bad_token): %w", core.ErrNotAvailable, core.ErrDebridAuth), msgDebridAuth},
-		{"debrid key rejected in validation", errors.Join(fmt.Errorf("Real-Debrid: %w", core.ErrDebridAuth)), msgDebridAuth},
-		{"every candidate uncached", errors.Join(errors.Join(notCached("a")), notCached("b")), msgNotCached},
-		{"uncached after failover", fmt.Errorf("%w: 2 releases failed (last: x)", core.ErrNotCached), msgNotCached},
+			fmt.Errorf("%w: 3 releases failed (last: real-debrid: bad_token): %w", core.ErrNotAvailable, core.ErrDebridAuth), msgPlayFailed},
+		{"debrid key rejected in validation", errors.Join(fmt.Errorf("Real-Debrid: %w", core.ErrDebridAuth)), msgPlayFailed},
+		{"every candidate uncached", errors.Join(errors.Join(notCached("a")), notCached("b")), msgPlayFailed},
+		{"uncached after failover", fmt.Errorf("%w: 2 releases failed (last: x)", core.ErrNotCached), msgPlayFailed},
 		{"uncached and a timeout", errors.Join(notCached("a"), errors.New("timeout")), msgNotAvailable},
 		{"uncached among not-available", errors.Join(notCached("a"), fmt.Errorf("x: %w", core.ErrNotAvailable)), msgNotAvailable},
 		{"plain not available", fmt.Errorf("%q: %w", "x", core.ErrNotAvailable), msgNotAvailable},
-		{"sent to download", errors.Join(notCached("a"), fmt.Errorf("%q: %w", "b", core.ErrDownloadQueued)), "Waiting for the download service…"},
-		{"queued at TorBox behind active downloads", &core.UncachedError{Err: &core.DownloadQueuedError{Provider: "TorBox", ActiveDownloads: 3, Err: core.ErrDownloadQueued}}, "Waiting for the download service (queued at TorBox behind 3 active downloads)…"},
-		{"preparing queued plugin release", &core.PreparingError{RetryAfter: 5 * time.Second, Err: &core.UncachedError{Err: core.ErrDownloadQueued}}, "Waiting for the download service…"},
-		{"stream limit", core.ErrStreamLimit, msgStreamLimit},
-		{"cached-only", &core.UncachedError{Err: notCached("a"), CachedOnly: true}, msgNotCachedOnly},
-		{"cached-only, Usenet found nothing", &core.UncachedError{Err: notCached("a"), CachedOnly: true, Usenet: core.UsenetNone}, msgNotCachedOnlyNoNZB},
-		{"cached-only, Usenet releases broken", fmt.Errorf("%w (last failure: x)", &core.UncachedError{Err: notCached("a"), CachedOnly: true, Usenet: core.UsenetFailed}), msgNotCachedOnlyBadNZB},
-		{"warm-up with cached-only off", &core.UncachedError{Err: notCached("a"), Usenet: core.UsenetNone}, msgNotCachedNoNZB},
-		{"download limit", &core.UncachedError{Err: fmt.Errorf("%q: %w", "a", core.ErrDownloadLimit)}, msgDownloadLimit},
-		{"download refused after a transient add failure", &core.UncachedError{Err: fmt.Errorf("%w: %w", core.ErrDownloadRefused, errors.New("HTTP 503"))}, msgDownloadRefused},
+		{"sent to download", errors.Join(notCached("a"), fmt.Errorf("%q: %w", "b", core.ErrDownloadQueued)), "Getting playback ready…"},
+		{"queued at TorBox behind active downloads", &core.UncachedError{Err: &core.DownloadQueuedError{Provider: "TorBox", ActiveDownloads: 3, Err: core.ErrDownloadQueued}}, "Getting playback ready…"},
+		{"preparing queued plugin release", &core.PreparingError{RetryAfter: 5 * time.Second, Err: &core.UncachedError{Err: core.ErrDownloadQueued}}, "Getting playback ready…"},
+		{"stream limit", core.ErrStreamLimit, "Too many streams are playing right now. Stop one to watch this."},
+		{"cached-only", &core.UncachedError{Err: notCached("a"), CachedOnly: true}, core.CopyNotReadyMessage},
+		{"cached-only, Usenet found nothing", &core.UncachedError{Err: notCached("a"), CachedOnly: true, Usenet: core.UsenetNone}, core.CopyNotReadyMessage},
+		{"cached-only, Usenet releases broken", fmt.Errorf("%w (last failure: x)", &core.UncachedError{Err: notCached("a"), CachedOnly: true, Usenet: core.UsenetFailed}), core.CopyNotReadyMessage},
+		{"warm-up with cached-only off", &core.UncachedError{Err: notCached("a"), Usenet: core.UsenetNone}, core.CopyNotReadyMessage},
+		{"download limit", &core.UncachedError{Err: fmt.Errorf("%q: %w", "a", core.ErrDownloadLimit)}, msgPlayFailed},
+		{"download refused after a transient add failure", &core.UncachedError{Err: fmt.Errorf("%w: %w", core.ErrDownloadRefused, errors.New("HTTP 503"))}, msgPlayFailed},
+		{"wrong title", core.ErrReleaseIdentity, core.CopyTitleMismatchMessage},
+		{"copy check deferred", core.ErrDebridAddPaced, core.CopyCheckTimeoutMessage},
 	}
 	for _, c := range cases {
 		if got := playbackMessage(c.err); got != c.want {
@@ -192,9 +194,9 @@ func (e *detailedPluginRejection) PlaybackProblemReason() core.PlaybackRejection
 	return e.reason
 }
 
-func TestPlaybackMessageIncludesSafePluginRejectionDetail(t *testing.T) {
+func TestPlaybackMessageOmitsPluginRejectionDetail(t *testing.T) {
 	err := &detailedPluginRejection{reason: core.PlaybackRejectionSceneDateMismatch}
-	want := "No release matched this title: No indexed release matched this scene's date."
+	want := "This title can't play right now. Try again in a few minutes."
 	if got := playbackMessage(err); got != want {
 		t.Fatalf("playbackMessage(plugin rejection) = %q, want %q", got, want)
 	}
@@ -205,7 +207,7 @@ func TestDecisionExplainsMissingSources(t *testing.T) {
 	defer f.srv.Close()
 	f.playback.failures[fightClub.Key] = fmt.Errorf("resolve: %w", core.ErrNoTorrentSources)
 	mc := decodeJSON(t, f.get(t, "/video/:/transcode/universal/decision?path=/library/metadata/1000000000000550", jsonAccept...))
-	if mc["generalDecisionText"] != msgNoTorrentSources || mc["transcodeDecisionText"] != msgNoTorrentSources {
+	if mc["generalDecisionText"] != msgPlayFailed || mc["transcodeDecisionText"] != msgPlayFailed {
 		t.Fatalf("decision: %v", mc)
 	}
 }
@@ -312,7 +314,11 @@ func TestPlaybackFailureClientContract(t *testing.T) {
 							if tc.partGateway && strings.HasPrefix(path, "/library/parts/") {
 								badStatus = r.Code != http.StatusBadGateway
 							}
-							if badStatus || r.Header().Get("Retry-After") != "" || r.Body.Len() != 0 {
+							unexpectedBody := r.Body.Len() != 0
+							if client.name == "lg" && webOSUnavailable(&Request{Platform: client.platform}, failure) && strings.Contains(path, "/transcode/universal/start") {
+								unexpectedBody = containerAttrs(t, r.Body.Bytes())["generalDecisionText"] != want
+							}
+							if badStatus || r.Header().Get("Retry-After") != "" || unexpectedBody {
 								t.Fatalf("%s: %d %v %s", path, r.Code, r.Header(), r.Body.String())
 							}
 							checkTimeline()
@@ -339,5 +345,60 @@ func TestPlaybackFailureClientContract(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestWebOSUnavailableDecisionAndStart(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.playback.failures[fightClub.Key] = core.ErrNotAvailable
+	h := map[string]string{
+		"X-Plex-Product": "Plex for LG", "X-Plex-Platform": "webOS",
+		"X-Plex-Client-Identifier": "lg", "Accept": "application/json",
+	}
+	const base = "?path=/library/metadata/1000000000000550&protocol=hls&session="
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"decision" + base + "lg1", http.StatusOK},
+		{"start.m3u8" + base + "lg1", http.StatusNotFound},
+		{"start.mpd" + base + "lg2", http.StatusNotFound},
+	} {
+		rec := f.request(t, http.MethodGet, "/video/:/transcode/universal/"+tc.path, h)
+		attrs := containerAttrs(t, rec.Body.Bytes())
+		if rec.Code != tc.status || rec.Header().Get("Retry-After") != "" ||
+			attrs["size"] != "0" || attrs["generalDecisionCode"] != "2000" ||
+			attrs["directPlayDecisionCode"] != "3000" || attrs["mdeDecisionCode"] != "2000" ||
+			attrs["generalDecisionText"] != msgNotAvailable || attrs["mdeDecisionText"] != msgNotAvailable {
+			t.Fatalf("%s: status=%d body=%s", tc.path, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestPlexWebProfileMissUsesDecisionResponse(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.playback.failures[fightClub.Key] = &core.NoProfileReleaseError{Profile: "Owner HD"}
+	h := map[string]string{
+		"X-Plex-Product": "Plex Web", "X-Plex-Platform": "Chrome",
+		"X-Plex-Client-Identifier": "browser", "Accept": "application/json",
+	}
+	const base = "?path=/library/metadata/1000000000000550&protocol=hls&session=web1"
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/video/:/transcode/universal/decision" + base, http.StatusOK},
+		{"/video/:/transcode/universal/start.m3u8" + base, http.StatusNotFound},
+		{"/library/parts/1000000000000550/1/file.mkv", http.StatusNotFound},
+	} {
+		rec := f.request(t, http.MethodGet, tc.path, h)
+		attrs := containerAttrs(t, rec.Body.Bytes())
+		if rec.Code != tc.status || attrs["mdeDecisionText"] != msgPlayFailed ||
+			attrs["generalDecisionText"] != msgPlayFailed || attrs["size"] != "0" ||
+			strings.Contains(rec.Body.String(), "Owner HD") {
+			t.Fatalf("%s: status=%d body=%s", tc.path, rec.Code, rec.Body)
+		}
 	}
 }

@@ -169,14 +169,14 @@ func (s surface) OriginalPlaybackState(ctx context.Context, a frontend.SessionAc
 	return frontend.OriginalPlaybackState{}, core.ErrNotAvailable
 }
 
-func (s surface) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (core.Release, core.MediaInfo, error) {
+func (s surface) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (frontend.PlayingReleaseState, error) {
 	if a.Protocol != s.protocol {
-		return core.Release{}, core.MediaInfo{}, core.ErrUnauthorized
+		return frontend.PlayingReleaseState{}, core.ErrUnauthorized
 	}
 	if reader, ok := s.broker.(frontend.PlayingReleaseReader); ok {
 		return reader.PlayingRelease(ctx, a, id)
 	}
-	return core.Release{}, core.MediaInfo{}, core.ErrNotAvailable
+	return frontend.PlayingReleaseState{}, core.ErrNotAvailable
 }
 
 func (s surface) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
@@ -186,6 +186,15 @@ func (s surface) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 		}
 	}
 	return core.StreamInfo{}, false
+}
+
+func (s surface) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, requested time.Time) bool {
+	if a.Protocol == s.protocol {
+		if starter, ok := s.broker.(frontend.StartupSubtitleStarter); ok {
+			return starter.StartPreferredSubtitle(ctx, a, id, revision, requested)
+		}
+	}
+	return false
 }
 
 func (s surface) SubtitleURL(ctx context.Context, a frontend.SessionAccess, id string, index int, format string) (string, error) {
@@ -584,6 +593,13 @@ func (s surface) ReportSample(ctx context.Context, a frontend.SessionAccess, id 
 	return reporter.ReportSample(ctx, a, id, sample)
 }
 
+func (s surface) BeginAuthorizedSubtitleDownload(ctx context.Context, viewer int64, key core.RatingKey) (frontend.CommitSubtitleDownload, error) {
+	if rt, ok := s.broker.(frontend.SubtitleDownloadIntent); ok {
+		return rt.BeginAuthorizedSubtitleDownload(ctx, viewer, key)
+	}
+	return nil, core.ErrNotAvailable
+}
+
 // RecordAuthorizedSubtitleIntent forwards to the underlying broker.
 func (s surface) RecordAuthorizedSubtitleIntent(ctx context.Context, viewer int64, key core.RatingKey, manual bool) error {
 	if rt := s.runtime(); rt != nil {
@@ -953,6 +969,16 @@ func (s surface) QualityLimitations(ctx context.Context, a frontend.SessionAcces
 		return nil, core.ErrNotAvailable
 	}
 	return q.QualityLimitations(ctx, a, id)
+}
+
+func (s surface) AdaptiveHLSUnavailable(ctx context.Context, a frontend.SessionAccess, id string) (string, error) {
+	q, ok := s.broker.(interface {
+		AdaptiveHLSUnavailable(context.Context, frontend.SessionAccess, string) (string, error)
+	})
+	if !ok || a.Protocol != s.protocol {
+		return "", core.ErrNotAvailable
+	}
+	return q.AdaptiveHLSUnavailable(ctx, a, id)
 }
 
 func (s surface) LiveWindow(ctx context.Context, id string) (frontend.LiveWindow, error) {

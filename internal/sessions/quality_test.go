@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -35,8 +36,9 @@ func TestAdaptiveVideoKeepsNegotiatedHEVCToneMap(t *testing.T) {
 
 type toneMapQualityTranscoder struct {
 	qualityTranscoder
-	hevc  bool
-	admit func(core.MediaInfo, core.Decision) error
+	hevc             bool
+	admit            func(core.MediaInfo, core.Decision) error
+	admitReplacement func(core.MediaInfo, core.Decision, string) error
 }
 
 func (t *toneMapQualityTranscoder) QualitySupport() transcode.QualitySupport {
@@ -52,6 +54,13 @@ func (t *toneMapQualityTranscoder) AdmitDecision(info core.MediaInfo, d core.Dec
 		return t.admit(info, d)
 	}
 	return nil
+}
+
+func (t *toneMapQualityTranscoder) AdmitReplacementDecision(info core.MediaInfo, d core.Decision, replacing string) error {
+	if t.admitReplacement != nil {
+		return t.admitReplacement(info, d, replacing)
+	}
+	return t.AdmitDecision(info, d)
 }
 
 func TestQualityPolicyInvariants(t *testing.T) {
@@ -250,7 +259,7 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 		opts:     core.DecideOptions{MaxHeight: 2160, DirectPlay: true, DirectStream: true},
 		decision: dec,
 	}
-	variants, _ := b.qualityVariants(info, dec, s, caps, 0, true)
+	variants, _ := b.qualityVariants(info, dec, s, caps, 0, adaptiveQuality)
 	if len(variants) == 0 {
 		t.Fatal("expected adaptive tone-map variants up to 1080p")
 	}
@@ -282,7 +291,7 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 			opts:     core.DecideOptions{DirectPlay: true, DirectStream: true},
 			decision: copyDec,
 		}
-		uncapped, _ := bHEVC.qualityVariants(info, copyDec, uncappedSess, hdrCaps, 0, false)
+		uncapped, _ := bHEVC.qualityVariants(info, copyDec, uncappedSess, hdrCaps, 0, fixedQuality)
 		var had2160SDR bool
 		for _, v := range uncapped {
 			if v.Decision.ToneMap && v.Rung.Height == 2160 {
@@ -300,7 +309,7 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 			opts:     core.DecideOptions{ToneMapMaxHeight: 720, DirectPlay: true, DirectStream: true},
 			decision: copyDec,
 		}
-		variants, _ := bHEVC.qualityVariants(info, copyDec, sess, hdrCaps, 0, false)
+		variants, _ := bHEVC.qualityVariants(info, copyDec, sess, hdrCaps, 0, fixedQuality)
 		if len(variants) == 0 {
 			t.Fatal("expected non-empty HDR quality variants")
 		}
@@ -320,11 +329,129 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 				return nil
 			},
 		}}}
-		pruned, _ := bReject.qualityVariants(info, dec, s, caps, 0, true)
+		pruned, _ := bReject.qualityVariants(info, dec, s, caps, 0, adaptiveQuality)
 		for _, v := range pruned {
 			if v.Decision.ToneMap {
 				t.Fatalf("unadmitted tone-map variant was not pruned: %+v", v.Rung)
 			}
+		}
+	})
+
+	t.Run("fixed Vela qualities above tone-map capacity are withheld with encoder_tonemap_capacity and credit active session", func(t *testing.T) {
+		scopeDV := core.MediaInfo{
+			Container:   "mkv",
+			Duration:    time.Hour,
+			BitrateKbps: 60000,
+			Streams: []core.StreamInfo{
+				{
+					Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 1600,
+					DolbyVision: true, DolbyVisionProfile: 8,
+					ColorTransfer: "smpte2084", ColorPrimaries: "bt2020", ColorSpace: "bt2020nc",
+				},
+				{Index: 1, Type: "audio", Codec: "aac", Channels: 2, BitrateKbps: 192},
+			},
+		}
+		sdrCaps := core.ClientCaps{
+			VideoCodecs:   []string{"hevc", "h264"},
+			AudioCodecs:   []string{"aac"},
+			HLSContainers: []string{"fmp4"},
+			ExplicitNoHDR: true,
+		}
+		autoDec := core.Decision{
+			Kind:       core.DecisionTranscode,
+			Container:  "fmp4",
+			VideoCodec: "hevc",
+			MaxHeight:  532,
+			ToneMap:    true,
+			AudioCodec: "aac",
+			ReasonCode: transcode.ReasonEncoderToneMapCapacity,
+		}
+		tx := &toneMapQualityTranscoder{
+			hevc: true,
+			admitReplacement: func(_ core.MediaInfo, d core.Decision, replacing string) error {
+				if !d.ToneMap {
+					return nil
+				}
+				if d.MaxHeight > 720 {
+					return &transcode.GraphError{Message: "above tone-map capacity", Code: transcode.ReasonEncoderToneMapCapacity}
+				}
+				if replacing != "active-sess" {
+					return transcode.ErrVAAPIToneCapacity
+				}
+				return nil
+			},
+		}
+		playback := &fakePlayback{sessions: map[string]*core.PlaySession{"source": {ID: "source", Info: scopeDV}}}
+		viewer := &core.Viewer{ID: 1}
+		dev := core.Device{ID: "gtv-1"}
+		bCap := &Broker{
+			deps: BrokerDeps{
+				Playback:     playback,
+				Transcoder:   tx,
+				Now:          time.Now,
+				ActiveViewer: func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil },
+				Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
+					return &core.Title{Key: k, Type: core.TypeMovie}, nil
+				},
+			},
+			sessions: map[string]*brokerSession{},
+		}
+		active := &brokerSession{
+			public:   frontend.Session{ID: "active-sess", Protocol: "vela", ViewerID: viewer.ID, Device: dev, Item: core.MovieKey(1)},
+			playID:   "source",
+			caps:     sdrCaps,
+			opts:     core.DecideOptions{DirectPlay: true, DirectStream: true},
+			decision: autoDec,
+		}
+		bCap.sessions[active.public.ID] = active
+
+		variants, limits, err := bCap.qualityPlan(context.Background(), active, viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(variants) == 0 {
+			t.Fatalf("expected 720p and below variants to remain available, limits=%+v", limits)
+		}
+		for _, v := range variants {
+			if v.StepHeight > 720 || v.Rung.ID == "2160p24000k-hevc-sdr" {
+				t.Fatalf("variant above tone-map capacity remained offered: %+v", v.Rung)
+			}
+		}
+		var saw2160, saw1080 bool
+		for _, l := range limits {
+			if l.Reason == transcode.ReasonEncoderToneMapCapacity {
+				saw2160 = saw2160 || l.Height == 2160
+				saw1080 = saw1080 || l.Height == 1080
+			}
+		}
+		if !saw2160 || !saw1080 {
+			t.Fatalf("expected 2160p and 1080p encoder_tonemap_capacity limitations, got %+v", limits)
+		}
+		access := frontend.SessionAccess{Viewer: viewer, Device: dev, Protocol: "vela"}
+		if _, _, err := bCap.PrepareQuality(context.Background(), access, active.public.ID, "2160p24000k-hevc-sdr", 0); !errors.Is(err, core.ErrNotAvailable) {
+			t.Fatalf("PrepareQuality(2160p24000k-hevc-sdr) = %v, want ErrNotAvailable", err)
+		}
+
+		// Another session contended by active-sess's slot gets encoder_tonemap_capacity on 720p too.
+		other := &brokerSession{
+			public:   frontend.Session{ID: "other-sess", Protocol: "vela", ViewerID: viewer.ID, Device: dev, Item: core.MovieKey(1)},
+			playID:   "source",
+			caps:     sdrCaps,
+			opts:     core.DecideOptions{DirectPlay: true, DirectStream: true},
+			decision: autoDec,
+		}
+		_, otherLimits, err := bCap.qualityPlan(context.Background(), other, viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saw720Contended bool
+		for _, l := range otherLimits {
+			if l.Height == 720 && l.Reason == transcode.ReasonEncoderToneMapCapacity {
+				saw720Contended = true
+			}
+		}
+		if !saw720Contended {
+			t.Fatalf("expected contended 720p limitation with encoder_tonemap_capacity, got %+v", otherLimits)
 		}
 	})
 }

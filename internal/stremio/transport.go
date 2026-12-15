@@ -56,7 +56,7 @@ func BaseURL(raw string) (*url.URL, error) {
 
 // FetchManifest reads and checks the manifest of the addon at rawURL.
 func FetchManifest(ctx context.Context, client *http.Client, rawURL string) (Manifest, error) {
-	base, err := BaseURL(rawURL)
+	base, err := NormalizeURL(rawURL)
 	if err != nil {
 		return Manifest{}, err
 	}

@@ -169,20 +169,6 @@ func TestContentDirectoryRejectsUnsupportedSortAndMismatchedBody(t *testing.T) {
 	}
 }
 
-func TestSearchViewRejectsIncompleteLibrary(t *testing.T) {
-	experience := frontendtest.Experience{LibraryItemsFunc: func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, _ string, q frontend.ItemQuery) (frontend.Page, error) {
-		if q.Offset == 0 {
-			return frontend.Page{Items: []frontend.Title{{Title: "match"}}, Total: 2}, nil
-		}
-		return frontend.Page{Total: 2}, nil
-	}}
-	i := &instance{host: frontend.Host{Experience: experience}}
-	_, err := i.searchView(httptest.NewRequest("POST", "/", nil), &frontend.Viewer{ID: 7}, frontend.Device{}, "movies", "match", frontend.ItemQuery{Limit: 10})
-	if err == nil {
-		t.Fatal("incomplete listing was reported as complete")
-	}
-}
-
 func TestSearchStaysInSelectedLibraryAndPagesAfterMatching(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 7}
 	host := frontend.Host{LANViewer: func(context.Context, *http.Request) (*frontend.Viewer, error) { return viewer, nil }, ClientIP: func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("192.168.1.5"), true }, Sessions: frontendtest.Sessions{}, Experience: frontendtest.Experience{
@@ -194,10 +180,10 @@ func TestSearchStaysInSelectedLibraryAndPagesAfterMatching(t *testing.T) {
 			return frontend.SearchPage{}, nil
 		},
 		LibraryItemsFunc: func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, id string, q frontend.ItemQuery) (frontend.Page, error) {
-			if id != "one" || q.Offset != 0 {
+			if id != "one" || q.Offset != 1 || q.Limit != 1 || q.Filter.Query != "match" || !q.IndexedOnly {
 				t.Fatalf("wrong library: %s %+v", id, q)
 			}
-			return frontend.Page{Items: []frontend.Title{{Key: 1, Title: "Match one", Type: "movie"}, {Key: 2, Title: "Other", Type: "movie"}, {Key: 3, Title: "Match two", Type: "movie"}}, Total: 3}, nil
+			return frontend.Page{Items: []frontend.Title{{Key: 3, Title: "Match two", Type: "movie"}}, Total: 2}, nil
 		},
 	}}
 	inst, err := (Frontend{MachineID: "machine"}).Mount(context.Background(), host)

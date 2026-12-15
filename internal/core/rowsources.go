@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -14,6 +15,8 @@ type RowSourceInfo struct {
 	Kind        string `json:"kind"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
+	// Keywords are additional picker search aliases.
+	Keywords []string `json:"keywords,omitempty"`
 	// Group is the picker section: keep, trending, new, foryou, top,
 	// browse, collections, plugins or live.
 	Group string `json:"group"`
@@ -134,6 +137,25 @@ func (s RowSourceInfo) ValidateParams(params map[string]string) error {
 		}
 	}
 	return nil
+}
+
+// WithRequiredParamDefaults restores required defaults omitted by older generated rows.
+func (s RowSourceInfo) WithRequiredParamDefaults(params map[string]string) map[string]string {
+	var filled map[string]string
+	for _, p := range s.Params {
+		if !p.Required || p.Default == "" || params[p.Key] != "" {
+			continue
+		}
+		if filled == nil {
+			filled = make(map[string]string, len(params))
+			maps.Copy(filled, params)
+		}
+		filled[p.Key] = p.Default
+	}
+	if filled != nil {
+		return filled
+	}
+	return params
 }
 
 // Library capabilities (RowSourceInfo.Needs). A library advertises what it

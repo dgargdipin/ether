@@ -10,7 +10,7 @@ import (
 
 // collectionMemberReleasedSQL mirrors Title.IsReleased for the catalog_titles
 // alias t. Pass the current Unix second twice to the two cutoffs.
-const collectionMemberReleasedSQL = `((t.released_ts <> 0 AND t.released_ts <= ?)
+const collectionMemberReleasedSQL = `((t.release_known=1 AND t.released_ts <= ?)
 				    OR (t.type = 'movie' AND EXISTS (
 				      SELECT 1 FROM catalog_home_release h WHERE h.key = t.key
 				        AND h.checked <> 0 AND h.earliest_ts <> 0 AND h.earliest_ts <= ? LIMIT 1 OFFSET 0

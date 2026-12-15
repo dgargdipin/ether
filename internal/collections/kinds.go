@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -69,6 +70,7 @@ type Gather struct {
 	Want   int
 	Kinds  []string
 	Res    sourceResult
+	now    time.Time
 	// Listed and Limit are how many items a paged list source read and
 	// the most it was allowed to read; Listed reaching Limit means the
 	// list may hold more than was synced.
@@ -81,9 +83,20 @@ func (g *Gather) Paged(listed, limit int) { g.Listed, g.Limit = listed, limit }
 // Fail ends a preview when a source cannot be evaluated.
 func (g *Gather) Fail(err error) { g.Res.err = err }
 
+// Incomplete marks a source whose preview cannot confirm build membership.
+func (g *Gather) Incomplete() { g.Res.incomplete = true }
+
+// PartialList reports a bounded read that must not replace an existing build.
+func (g *Gather) PartialList(message string) {
+	g.Incomplete()
+	g.Res.partialList = message
+	g.Warn("%s", message)
+}
+
 // SourceError preserves the previous snapshot on catalogue sync failures
 // while collection builds report the same failure as a warning.
 func (g *Gather) SourceError(format string, args ...any) {
+	g.Incomplete()
 	if g.Strict {
 		g.Fail(fmt.Errorf(format, args...))
 	}
@@ -151,6 +164,7 @@ func (g *Gather) ResolveExternal(sourceLabel string, refs []ExternalRef, unident
 		g.Warn("%s: %s", sourceLabel, detail)
 	}
 	if pending > 0 {
+		g.Incomplete()
 		g.Warn("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceLabel)
 	}
 	return titles, unresolved + unidentified + pending
@@ -176,7 +190,7 @@ func (g *Gather) NeedTMDB() bool {
 
 // Discover runs a discover-backed query for one TMDB kind into the result.
 func (g *Gather) Discover(kind string, q url.Values, what string) {
-	g.Svc.discoverInto(g.Ctx, g.Spec, kind, q, g.Rules, g.Want, &g.Res, what)
+	g.Svc.discoverInto(g.Ctx, g.Spec, kind, q, g.Rules, g.Want, &g.Res, what, g.now)
 	if g.Strict && len(g.Res.warnings) > 0 {
 		g.Fail(errors.New(g.Res.warnings[0]))
 	}
@@ -345,7 +359,7 @@ func builtinSourceKinds() []SourceKind {
 			fetch: func(s *Service, ctx context.Context, src core.CollectionSource) ([]extRef, error) {
 				return s.fetchLetterboxd(ctx, src.URL)
 			}},
-		externalKind{id: "mdblist", order: 130, label: extend.T("MDBList"), hint: extend.T("A public MDBList URL"), icon: "list-video", placeholder: "https://mdblist.com/lists/…",
+		externalKind{id: "mdblist", order: 130, label: extend.T("MDBList"), hint: extend.T("A public or shared MDBList link"), icon: "list-video", placeholder: "https://mdblist.com/lists/…",
 			validateURL: func(u string) error { _, _, err := parseMDBListURL(u); return err },
 			fetch: func(s *Service, ctx context.Context, src core.CollectionSource) ([]extRef, error) {
 				return s.fetchMDBList(ctx, src.URL)
@@ -422,7 +436,15 @@ func (catalogKind) Gather(g *Gather) {
 		return
 	}
 	g.Res.all = true
-	if g.Spec.ReleaseMode != "upcoming" && g.Spec.ReleaseMode != "mixed" {
+	if pc := g.Svc.pluginCatalog(); pc != nil && g.Svc.specIncludesPluginContent(g.Ctx, *g.Spec) {
+		titles, err := pc.CandidateTitles(g.Ctx, g.Svc.effectiveScopes(*g.Spec))
+		if err != nil {
+			g.Fail(err)
+			return
+		}
+		g.Res.titles = append(g.Res.titles, titles...)
+	}
+	if g.Spec.ReleaseMode != "upcoming" && g.Spec.ReleaseMode != "mixed" || len(g.Kinds) == 0 {
 		return
 	}
 	if !g.NeedTMDB() {
@@ -507,16 +529,45 @@ func (titlesKind) Validate(ve *ValidationError, path string, src core.Collection
 		ve.add(path+".keys", fmt.Sprintf("at most %d titles", maxMembers))
 	}
 	for _, k := range src.Keys {
-		rk, err := core.ParseRatingKey(k)
-		if err != nil || (rk.Kind() != core.KindMovie && rk.Kind() != core.KindShow) {
-			ve.add(path+".keys", "only movies and shows can be hand-picked ("+k+")")
+		if !isValidHandPickToken(k) {
+			ve.add(path+".keys", "invalid title key ("+k+")")
 			break
 		}
 	}
 }
 func (titlesKind) Gather(g *Gather) {
+	var plugTokens []string
+	seenToken := make(map[string]bool)
 	for _, k := range g.Src.Keys {
-		if rk, err := core.ParseRatingKey(k); err == nil {
+		tok := strings.TrimSpace(k)
+		if isPluginHandPickToken(tok) && !seenToken[tok] {
+			seenToken[tok] = true
+			plugTokens = append(plugTokens, tok)
+		}
+	}
+	var resolved map[string]core.RatingKey
+	pc := g.Svc.pluginCatalog()
+	if len(plugTokens) > 0 && pc != nil {
+		var err error
+		resolved, err = pc.ResolveTokens(g.Ctx, plugTokens)
+		if err != nil {
+			g.Fail(err)
+			return
+		}
+	}
+	for _, k := range g.Src.Keys {
+		tok := strings.TrimSpace(k)
+		if isPluginHandPickToken(tok) {
+			if pc != nil {
+				if rk := resolved[tok]; rk != 0 {
+					g.Res.keys = append(g.Res.keys, rk)
+				}
+			} else if rk, err := core.ParseRatingKey(tok); err == nil {
+				g.Res.keys = append(g.Res.keys, rk)
+			}
+			continue
+		}
+		if rk, err := core.ParseRatingKey(tok); err == nil {
 			g.Res.keys = append(g.Res.keys, rk)
 		}
 	}
@@ -726,12 +777,17 @@ func (k externalKind) Gather(g *Gather) {
 	}
 	var partial *partialListError
 	if !g.Strict && errors.As(err, &partial) && len(refs) > 0 {
+		g.Incomplete()
 		g.Warn("%v", err)
 	} else if err != nil {
 		g.SourceError("%v", err)
 		return
 	}
 	if len(refs) == 0 {
+		if k.id == "mdblist" {
+			g.Warn("%s", extend.T("Couldn't read any titles from this MDBList link. The list is empty.").Source)
+			return
+		}
 		g.Warn("%s is empty", sourceName(g.Src))
 		return
 	}
@@ -741,6 +797,7 @@ func (k externalKind) Gather(g *Gather) {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
 	}
 	if pending > 0 {
+		g.Incomplete()
 		g.Warn("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
 	}
 }
@@ -773,6 +830,7 @@ func (stevenLuKind) Gather(g *Gather) {
 	refs, err := g.Svc.fetchStevenLu(g.Ctx, g.Src.List)
 	var partial *partialListError
 	if !g.Strict && errors.As(err, &partial) && len(refs) > 0 {
+		g.Incomplete()
 		g.Warn("%v", err)
 	} else if err != nil {
 		g.SourceError("%v", err)
@@ -788,6 +846,7 @@ func (stevenLuKind) Gather(g *Gather) {
 		g.Warn("%d of %d items in %s could not be matched to TMDB", unresolved, len(refs), sourceName(g.Src))
 	}
 	if pending > 0 {
+		g.Incomplete()
 		g.Warn("%d items in %s are still being matched; they will appear after the next refresh", pending, sourceName(g.Src))
 	}
 }

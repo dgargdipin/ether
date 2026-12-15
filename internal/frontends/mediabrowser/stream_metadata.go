@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/text/language"
+
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
@@ -51,7 +53,9 @@ func mediaStreamDisplayTitle(s frontend.StreamInfo) string {
 
 func audioDisplayAttributes(s frontend.StreamInfo) []string {
 	var attributes []string
-	if label, ok := displayLanguage(s.Language); ok && !specialLanguage(s.Language) {
+	if strings.EqualFold(s.Language, "und") {
+		attributes = append(attributes, englishLanguages().Name(language.Und))
+	} else if label, ok := displayLanguage(s.Language); ok && !specialLanguage(s.Language) {
 		attributes = append(attributes, label)
 	}
 	if s.Profile != "" && !strings.EqualFold(s.Profile, "lc") {
@@ -83,7 +87,7 @@ func subtitleDisplayAttributes(s frontend.StreamInfo) []string {
 	} else {
 		attributes = append(attributes, "Undefined")
 	}
-	if s.HearingImpaired != nil && *s.HearingImpaired {
+	if frontend.DescribeTrack(s).SDH {
 		attributes = append(attributes, "Hearing Impaired")
 	}
 	if streamFlag(s.Default, s.DefaultDisposition) {

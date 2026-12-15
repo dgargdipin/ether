@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -9,6 +10,9 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+// Longer provider cooldowns should promptly reach source failover.
+const maxDemandMediaPause = 3 * time.Second
 
 type mediaPause struct {
 	until  time.Time
@@ -27,14 +31,38 @@ func mediaPauseKey(provider, raw string) string {
 	return provider + "\x00" + strings.ToLower(u.Host)
 }
 
+type mediaPauseError struct {
+	until time.Time
+	err   error
+}
+
+func (e *mediaPauseError) Error() string { return e.err.Error() }
+func (e *mediaPauseError) Unwrap() error { return e.err }
+
 func mediaPausedError(p mediaPause, now time.Time) error {
-	if p.status == http.StatusTooManyRequests || p.status >= 500 {
-		return fmt.Errorf("debrid: media HTTP %d; retry in %s: %w: %w", p.status, p.until.Sub(now).Round(time.Millisecond), core.ErrSourceUnavailable, ErrRateLimited)
+	retryIn := p.until.Sub(now).Round(time.Millisecond)
+	var err error
+	if p.status == http.StatusNoContent || p.status == http.StatusTooManyRequests || p.status >= 500 {
+		err = fmt.Errorf("debrid: media HTTP %d; retry in %s: %w: %w", p.status, retryIn, core.ErrSourceUnavailable, ErrRateLimited)
+	} else {
+		err = fmt.Errorf("debrid: media HTTP %d; retry in %s: %w", p.status, retryIn, core.ErrSourceUnavailable)
 	}
-	return fmt.Errorf("debrid: media HTTP %d; retry in %s: %w", p.status, p.until.Sub(now).Round(time.Millisecond), core.ErrSourceUnavailable)
+	return &mediaPauseError{until: p.until, err: err}
+}
+
+func (e *Engine) accountCooldown(provider string) error {
+	if e.svc != nil && provider != "" {
+		if account := e.svc.entryByID(provider); account != nil && account.api != nil {
+			return account.api.cooldown()
+		}
+	}
+	return nil
 }
 
 func (e *Engine) checkMediaPause(provider, raw string) error {
+	if err := e.accountCooldown(provider); err != nil {
+		return fmt.Errorf("%w: %w: %w", err, core.ErrSourceUnavailable, ErrRateLimited)
+	}
 	now := e.now()
 	keys := [...]string{mediaPauseKey(provider, raw), mediaPauseKey(provider, "")}
 	e.mediaPauseMu.Lock()
@@ -50,10 +78,17 @@ func (e *Engine) checkMediaPause(provider, raw string) error {
 	return nil
 }
 
-func (e *Engine) pauseMedia(provider, raw string, status int, after time.Duration) error {
+const mediaPauseLimit = 5 * time.Minute
+
+func mediaPauseDelay(after time.Duration) time.Duration {
 	if after <= 0 {
-		after = 2 * time.Second
+		return 2 * time.Second
 	}
+	return min(after, mediaPauseLimit)
+}
+
+func (e *Engine) pauseMedia(provider, raw string, status int, after time.Duration) error {
+	after = mediaPauseDelay(after)
 	now := e.now()
 	p := mediaPause{until: now.Add(after), status: status}
 	if key := mediaPauseKey(provider, raw); key != "" {
@@ -105,11 +140,12 @@ func (f *remoteFile) checkMediaPause(provider, raw string) error {
 }
 
 func (f *remoteFile) pauseMedia(provider, raw string, status int, after time.Duration) error {
-	if after <= 0 {
-		after = 2 * time.Second
+	delay := mediaPauseDelay(after)
+	if after > 0 && (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) {
+		delay = min(after, maxAccountPause)
 	}
 	key := mediaPauseKey(provider, raw)
-	pause := mediaPause{until: f.e.now().Add(after), status: status}
+	pause := mediaPause{until: f.e.now().Add(delay), status: status}
 	f.mu.Lock()
 	if f.mediaPauseKey != key || pause.until.After(f.mediaPause.until) {
 		f.mediaPauseKey, f.mediaPause = key, pause
@@ -121,8 +157,27 @@ func (f *remoteFile) pauseMedia(provider, raw string, status int, after time.Dur
 // A known provider account can hand out links on many CDN hosts. Gate its
 // acquisition before asking it for another link during the same cooldown.
 func (e *Engine) recordMediaPause(provider, raw string, status int, after time.Duration) error {
-	if e.svc != nil && e.svc.entryByID(provider) != nil {
-		e.pauseMedia(provider, "", status, after)
+	if e.svc != nil {
+		if account := e.svc.entryByID(provider); account != nil {
+			if account.api != nil && (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable && after > 0) {
+				delay := mediaPauseDelay(after)
+				if after > 0 {
+					delay = min(after, maxAccountPause)
+				}
+				account.api.pause(delay)
+				return fmt.Errorf("%w: %w: %w", account.api.throttleErrorAt(account.api.retryAt()), core.ErrSourceUnavailable, ErrRateLimited)
+			}
+			e.pauseMedia(provider, "", status, after)
+		}
 	}
 	return e.pauseMedia(provider, raw, status, after)
+}
+
+// A subtitle scan respects shared cooldowns even on an established link.
+// Video reads may keep using that link unless it has its own media pause.
+func (f *remoteFile) checkRangePause(ctx context.Context, provider, raw string) error {
+	if core.IsSubtitleRead(ctx) {
+		return f.e.checkMediaPause(provider, raw)
+	}
+	return f.checkMediaPause(provider, raw)
 }

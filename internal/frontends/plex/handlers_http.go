@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -108,7 +107,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	if ok && entry.key == p.key && entry.userID == pr.User.ID {
 		ps, ok = s.playback().Session(entry.playID)
 		if ok && ps != nil {
-			if entry.info.Estimated && !ps.Info.Estimated {
+			if !entry.matchesSource(ps) || olderStreamList(entry.info, ps.Info) {
 				ok = false
 			} else {
 				ps = sessionWithInfo(ps, entry.info)
@@ -135,6 +134,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 			s.writeStartErr(w, r, pr, err)
 			return
 		}
+		entry.requested.restartEncoder = entry.requested.restartEncoder || dec.StartupAVC != entry.decision.StartupAVC
 		entry.decision = dec
 	}
 	cancel()
@@ -144,9 +144,10 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	entry.localOnly = entry.localOnly || frontend.LocalPlayback(ctx)
 	s.transcodes.put(entry)
 
-	dec := frontend.HLSDecision(entry.decision, p.opts.DirectPlay, func() frontend.Decision {
+	dec := frontend.OutputDecision(entry.decision, func() frontend.Decision {
 		opts := entry.opts
 		opts.DirectPlay = false
+		opts.DirectStream = opts.DirectStream || p.opts.DirectPlay
 		opts.Protocol = frontend.ProtocolHTTP
 		caps := entry.caps
 		if s.cfg().Transcode.VideoTranscodingOff() {
@@ -159,37 +160,9 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return s.transcoder().Decide(ps.Info, caps, opts)
-	}, func(dec frontend.Decision) frontend.Decision {
-		caps := entry.caps
-		if ps.Info.Video() == nil {
-			if audioExt != "" && audioExt != "mkv" {
-				caps.HLSContainers = []string{audioExt}
-				if len(p.caps.TranscodeAudioCodecs) > 0 {
-					caps.TranscodeAudioCodecs = p.caps.TranscodeAudioCodecs
-				}
-			}
-			opts := entry.opts
-			opts.DirectPlay = false
-			opts.DirectStream = true
-			opts.Protocol = frontend.ProtocolHTTP
-			return s.transcoder().Decide(ps.Info, caps, opts)
-		}
-		if s.cfg().Transcode.VideoTranscodingOff() {
-			caps.NoVideoTranscode = true
-		}
-		videoBlocked := ps.Info.Video() != nil && caps.EffectiveAlwaysEncodeVideo()
-		audioBlocked := len(caps.TranscodeAudioCodecs) > 0 && dec.AudioCodec != "" && !slices.Contains(caps.TranscodeAudioCodecs, dec.AudioCodec)
-		if videoBlocked || audioBlocked {
-			opts := entry.opts
-			opts.DirectPlay = false
-			opts.DirectStream = !videoBlocked
-			opts.Protocol = frontend.ProtocolHTTP
-			return s.transcoder().Decide(ps.Info, caps, opts)
-		}
-		return dec
 	})
 	if existing, ok := s.plexHLSSession(p.sessionID); ok && existing != nil {
-		if entry.started && entry.offset == p.offset {
+		if entry.started && !entry.requested.restartEncoder && entry.offset == p.offset {
 			if hs, ok := existing.(frontend.HTTPSession); ok {
 				if failed, ok := hs.(frontend.ProgressiveFailureSession); ok && failed.ProgressiveFailed() && r.Header.Get("Range") == "" {
 					http.Error(w, "progressive transcode failed; start a new session", http.StatusBadGateway)
@@ -207,6 +180,10 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.stopPlexHLS(p.sessionID)
 	}
+	startAt := ps.SourcePosition(p.offset)
+	if restartAt := directRestartOffset(ps, p, entry, priorEntry); restartAt > 0 {
+		startAt = restartAt
+	}
 	hs, err := s.startPlexHLS(ctx, pr.User, ps.ID, p.sessionID, frontend.HLSRequest{
 		SessionID:        p.sessionID,
 		ReleaseID:        ps.SourceReleaseID(),
@@ -214,7 +191,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		NoVideoTranscode: entry.caps.NoVideoTranscode,
 		Info:             ps.Info,
 		Decision:         dec,
-		StartOffset:      ps.SourcePosition(p.offset),
+		StartOffset:      startAt,
 		Protocol:         frontend.ProtocolHTTP,
 		CopyTimestamps:   p.copyTimestamps,
 	})

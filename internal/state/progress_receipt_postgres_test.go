@@ -67,7 +67,7 @@ func TestPostgresOverlappingSeasonAndEpisodeWatchUpdates(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO state_watch(user_id, rating_key) VALUES(1,?)`, second); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO state_watch_listing(user_id) VALUES(1)`); err != nil {
+	if _, err := db.Exec(`INSERT INTO state_watch_listing(user_id) VALUES(1) ON CONFLICT(user_id) DO NOTHING`); err != nil {
 		t.Fatal(err)
 	}
 	ready := make(chan struct{})

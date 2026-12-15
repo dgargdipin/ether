@@ -43,7 +43,6 @@ type CreateProjectOptions struct {
 func Templates() []Template {
 	return []Template{
 		templateContentKind(),
-		templateLocalFiles(),
 		templateList(),
 		templateNotification(),
 		templateRanking(),
@@ -68,180 +67,6 @@ func prettyJSON(v any) string {
 		return "{}"
 	}
 	return string(b) + "\n"
-}
-
-func templateLocalFiles() Template {
-	manifest := map[string]any{
-		"id":          "community.studio.localfiles",
-		"version":     "0.1.0",
-		"name":        "Local folders",
-		"description": "Scans owner-picked folders and attaches local media files to catalogue titles.",
-		"types":       []string{"movie", "series"},
-		"resources":   []string{"stream"},
-		"ether": map[string]any{
-			"protocol":     1,
-			"kind":         "source",
-			"capabilities": []string{"stream_source", "ui"},
-			"summary":      "$t:summary",
-			"author":       map[string]any{"name": "Server owner"},
-			"license":      "MIT",
-			"runtime":      map[string]any{"kind": "hosted", "entry": "src/plugin.ts"},
-			"permissions": map[string]any{
-				"folders": "read",
-				"catalog": "read",
-			},
-			"settings": map[string]any{"$ref": "settings.schema.json"},
-			"strings":  map[string]any{"en": "i18n/en.json"},
-			"contributes": map[string]any{
-				"source": map[string]any{
-					"class":     "direct",
-					"abilities": []string{"movies", "series"},
-				},
-				"pages": []map[string]any{
-					{
-						"key":   "folders",
-						"label": "$t:folders_label",
-						"route": "/ether/view/folders",
-					},
-				},
-			},
-		},
-	}
-	settings := map[string]any{
-		"fields": []map[string]any{
-			{
-				"key":   "rootFolder",
-				"kind":  "folder",
-				"label": "Media folder",
-				"hint":  "Choose a local folder on this server to scan for video files.",
-			},
-		},
-	}
-	stringsEN := map[string]string{
-		"summary":            "Attaches files in folders you choose as direct releases on catalogue titles.",
-		"folders_label":      "Unmatched folders",
-		"matched_files":      "Matched files",
-		"match_folder_title": "Match a folder to a title",
-		"match_folder":       "Match folder",
-		"search_title":       "Search for a movie or show",
-	}
-	code := `// Local files source plugin (SPEC D6 / WS11a Local files template).
-type Request = {
-  method: string;
-  path: string;
-  query?: Record<string, string[]>;
-  headers?: Record<string, string>;
-  body?: unknown;
-};
-
-export function handle(req: Request) {
-  if (req.path === "/ether/configure") { return { status: 200, body: { errors: {} } }; }
-  if (req.path === "/ether/health") {
-    return { status: 200, body: { status: "ok", reason: "" } };
-  }
-  if (req.path === "/ether/test") {
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        message: "Scanned picked folders.",
-        details: ["2 local video files matched to TMDB titles."],
-      },
-    };
-  }
-  if (req.path.startsWith("/stream/")) {
-    return {
-      status: 200,
-      body: {
-        streams: [
-          {
-            name: "Local folder",
-            title: "Movie.2024.2160p.REMUX.mkv",
-            ether: {
-              id: "local-1",
-              releaseName: "Movie.2024.2160p.UHD.BluRay.REMUX.HEVC.TrueHD.7.1",
-              size: 42949672960,
-              languages: ["en"],
-              file: "movies/Movie (2024)/Movie.2024.2160p.REMUX.mkv",
-            },
-          },
-        ],
-      },
-    };
-  }
-  if (req.path === "/ether/view/folders") {
-    return {
-      status: 200,
-      body: {
-        title: "Unmatched folders",
-        spec: {
-          specVersion: 1,
-          layout: "detail",
-          header: [
-            {
-              kind: "page-header",
-              title: { $: "title" },
-              description: { $: "subtitle" },
-            },
-          ],
-          body: [
-            {
-              kind: "stat-tile",
-              iconKey: "folder",
-              accent: "primary",
-              label: "$t:matched_files",
-              value: { $: "matchedCount" },
-            },
-            {
-              kind: "panel",
-              title: "$t:match_folder_title",
-              blocks: [
-                {
-                  kind: "widget",
-                  widget: "ether.titleMatch",
-                  props: {
-                    action: "matchFolder",
-                    label: "$t:match_folder",
-                    placeholder: "$t:search_title",
-                  },
-                },
-              ],
-            },
-          ],
-        },
-        data: {
-          title: "Unmatched folders",
-          subtitle: "Files attach directly to catalogue titles as local releases.",
-          matchedCount: "2",
-        },
-      },
-    };
-  }
-  if (req.path === "/ether/action/matchFolder") {
-    return { status: 200, body: { toast: "Folder matched to catalogue title.", refresh: true } };
-  }
-  return { status: 404, body: { error: { code: "not_found", message: "Route not found." } } };
-}
-
-(globalThis as any).handle = handle;
-`
-	return Template{
-		ID:              "local_files",
-		Label:           "Local files",
-		Summary:         "Attach files from owner-picked folders to catalogue titles as direct releases.",
-		Kind:            plugins.KindSource,
-		Capabilities:    []plugins.Capability{plugins.CapStreamSource, plugins.CapUI},
-		DefaultPluginID: "community.studio.localfiles",
-		DefaultName:     "Local folders",
-		DefaultRoute:    "/stream/movie/tt0133093.json",
-		DefaultPage:     "folders",
-		Files: map[string]string{
-			"manifest.json":        prettyJSON(manifest),
-			"settings.schema.json": prettyJSON(settings),
-			"i18n/en.json":         prettyJSON(stringsEN),
-			"src/plugin.ts":        code,
-		},
-	}
 }
 
 func templateList() Template {
@@ -864,11 +689,8 @@ func applyProjectOptions(tpl Template, opts CreateProjectOptions) (pluginID, nam
 			entry := map[string]any{"slot": slot, "key": "custom_slot", "label": "$t:slot_label"}
 			if strings.HasPrefix(slot, "actionMenu.") {
 				action := "createHighlight"
-				switch tpl.ID {
-				case "list":
+				if tpl.ID == "list" {
 					action = "syncShelf"
-				case "local_files":
-					action = "matchFolder"
 				}
 				entry["action"] = action
 			} else {

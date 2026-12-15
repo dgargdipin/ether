@@ -74,6 +74,7 @@ const (
 	// playCacheShare: all playing sources together hold at most
 	// 1/playCacheShare of the cache limit ahead of their readers.
 	playCacheShare = 4
+	playMaxBytes   = 512 << 20
 	// playBackoff pauses a loop after a fetch error other than a missing
 	// article, so a broken provider is not hammered.
 	playBackoff = 10 * time.Second
@@ -206,7 +207,7 @@ func (s *source) playAheadBatch() (again bool, err error) {
 			}
 		}
 	}()
-	err = s.e.prefetchRangeN(batchCtx, s.rel, s.plan, s.fo.cacheID, from, to-from, rangeOpts{parallel: parallel, meter: &s.meter, drain: true})
+	err = s.e.prefetchRangeN(batchCtx, s.rel, s.plan, s.fo.cacheID, from, to-from, s.playAheadFetchOpts(batchCtx, c, parallel))
 	cancel()
 	<-watched
 	if s.ctx.Err() != nil {
@@ -350,7 +351,7 @@ func (s *source) playAheadRun() (again bool, err error) {
 				defer cancel()
 				// failFast: a failure ends the chunk (and the run) at once,
 				// even with a stalled article after it in the chunk.
-				ferr := s.e.prefetchRangeN(chunkCtx, s.rel, s.plan, s.fo.cacheID, sp.from, sp.to-sp.from, rangeOpts{parallel: 1, meter: &s.meter, drain: true, failFast: true})
+				ferr := s.e.prefetchRangeN(chunkCtx, s.rel, s.plan, s.fo.cacheID, sp.from, sp.to-sp.from, s.playAheadFetchOpts(chunkCtx, c, 1))
 				mu.Lock()
 				inflight--
 				switch {
@@ -386,6 +387,13 @@ func (s *source) playAheadRun() (again bool, err error) {
 	}
 }
 
+func (s *source) playAheadFetchOpts(ctx context.Context, c *cursor, parallel int) rangeOpts {
+	return rangeOpts{
+		parallel: parallel, meter: &s.meter, drain: true, failFast: true,
+		missing: func(begin, end int64) bool { return s.reportReadAheadGap(ctx, c, begin, end) },
+	}
+}
+
 // playAheadBytes is the byte depth for one source: the configured media time
 // at the source's bitrate, within its share of the cache limit.
 func (s *source) playAheadBytes() int64 {
@@ -393,7 +401,7 @@ func (s *source) playAheadBytes() int64 {
 	if d <= 0 || rate <= 0 || s.e.cache == nil {
 		return 0
 	}
-	want := int64(d.Seconds() * float64(rate))
+	want := int64(min(d.Seconds()*float64(rate), playMaxBytes))
 	if l, ok := s.e.cache.(core.SegmentCacheLimit); ok {
 		switch limit := l.UsageLimit(); {
 		case limit == 0:

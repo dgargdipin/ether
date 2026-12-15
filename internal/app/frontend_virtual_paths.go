@@ -17,7 +17,7 @@ type surfaceVirtualPaths struct {
 	base       func(context.Context, *http.Request) (string, error)
 	enabled    func() bool
 	// stamp changes when the catalogue or the viewer's restrictions change.
-	// A nil stamp keeps every request on the live walk, which tests rely on.
+	// A nil stamp is used by the standalone catalogue adapter.
 	stamp func(*core.Viewer) string
 	index *pathIndex
 }
@@ -33,49 +33,39 @@ func (s surfaceVirtualPaths) Paths(ctx context.Context, viewer *core.Viewer, dev
 	if s.experience == nil || (s.enabled != nil && !s.enabled()) {
 		return nil, core.ErrNotAvailable
 	}
-	if s.index != nil && s.stamp != nil && viewer != nil {
-		stamp := s.stamp(viewer)
-		if stamp == "" {
-			return experience.VirtualPaths(ctx, s.virtualPathCatalog(), viewer, device, keys)
-		}
-		s.index.mu.Lock()
-		if s.index.paths != nil && s.index.stamp == stamp {
-			out := pathLookup(s.index.paths, keys)
-			s.index.mu.Unlock()
-			return out, nil
-		}
-		s.index.mu.Unlock()
-		// The full walk is the viewer's one-off cost. This page resolves only
-		// the keys it was asked for, and the walk continues in the background.
-		s.scheduleIndex(viewer, device, stamp)
+	if s.index == nil || s.stamp == nil {
 		return experience.VirtualPaths(ctx, s.virtualPathCatalog(), viewer, device, keys)
 	}
-	return experience.VirtualPaths(ctx, s.virtualPathCatalog(), viewer, device, keys)
-}
-
-// Warm starts the viewer's virtual-path walk without waiting for it. Sign-in
-// calls this so the first library page can find the index already built.
-func (s surfaceVirtualPaths) Warm(_ context.Context, viewer *core.Viewer, device core.Device) {
-	if s.index == nil || s.stamp == nil || viewer == nil || (s.enabled != nil && !s.enabled()) {
-		return
+	if viewer == nil {
+		return nil, core.ErrNotAvailable
 	}
 	stamp := s.stamp(viewer)
-	if stamp == "" {
-		return
+	if stamp == "" || len(keys) == 0 {
+		return nil, nil
 	}
+	s.index.mu.Lock()
+	if s.index.paths != nil && s.index.stamp == stamp {
+		out := pathLookup(s.index.paths, keys)
+		s.index.mu.Unlock()
+		return out, nil
+	}
+	s.index.mu.Unlock()
+	// An explicit path lookup may start an index build. The caller can
+	// stream immediately while the bounded background walk fills the cache.
 	s.scheduleIndex(viewer, device, stamp)
+	return nil, nil
 }
 
 func (s surfaceVirtualPaths) scheduleIndex(viewer *core.Viewer, device core.Device, stamp string) {
 	s.index.mu.Lock()
 	ready := s.index.paths != nil && s.index.stamp == stamp
-	if ready || s.index.filling == stamp {
+	if ready || s.index.filling != "" {
 		s.index.mu.Unlock()
 		return
 	}
 	s.index.filling = stamp
 	copied := *viewer
-	if !s.background.start(func(ctx context.Context) { s.fillIndex(ctx, &copied, device, stamp) }) {
+	if !s.background.Start(func(ctx context.Context) { s.fillIndex(ctx, &copied, device, stamp) }) {
 		s.index.filling = ""
 	}
 	s.index.mu.Unlock()
@@ -85,13 +75,14 @@ func (s surfaceVirtualPaths) fillIndex(parent context.Context, viewer *core.View
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	full, err := experience.IndexVirtualPaths(ctx, s.virtualPathCatalog(), viewer, device)
+	current := s.stamp(viewer)
 	s.index.mu.Lock()
 	defer s.index.mu.Unlock()
 	if s.index.filling != stamp {
 		return
 	}
 	s.index.filling = ""
-	if err != nil {
+	if err != nil || ctx.Err() != nil || current != stamp {
 		return
 	}
 	s.index.stamp = stamp
@@ -120,6 +111,16 @@ func (s surfaceVirtualPaths) Path(ctx context.Context, viewer *core.Viewer, devi
 		return "", core.ErrNotAvailable
 	}
 	if s.enabled != nil && !s.enabled() {
+		return "", core.ErrNotAvailable
+	}
+	if s.index != nil && s.stamp != nil {
+		paths, err := s.Paths(ctx, viewer, device, []core.RatingKey{key})
+		if err != nil {
+			return "", err
+		}
+		if path := paths[key]; path != "" {
+			return path, nil
+		}
 		return "", core.ErrNotAvailable
 	}
 	detail, err := s.experience.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: key})
@@ -160,14 +161,14 @@ func (s surfaceVirtualPaths) virtualPathCatalog() experience.VirtualPathCatalog 
 			if err != nil {
 				return experience.VirtualPathPage{}, err
 			}
-			return experience.VirtualPathPage{Items: page.Items, Total: page.Total}, nil
+			return page, nil
 		},
 		Children: func(ctx context.Context, viewer *core.Viewer, device core.Device, key core.RatingKey, offset, limit int) (experience.VirtualPathPage, error) {
 			page, err := exp.Children(ctx, viewer, device, key, frontend.ItemQuery{Offset: offset, Limit: limit})
 			if err != nil {
 				return experience.VirtualPathPage{}, err
 			}
-			return experience.VirtualPathPage{Items: page.Items, Total: page.Total}, nil
+			return page, nil
 		},
 	}
 }

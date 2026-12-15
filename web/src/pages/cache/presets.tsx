@@ -196,7 +196,7 @@ export function CachePresetCards({
         onClick={() =>
           onSelect({
             key: "pass-through",
-            name: t("Pass-through"),
+            name: t("No disk cache"),
             values: {
               mode: "off",
               budgetBytes: 0,
@@ -213,9 +213,9 @@ export function CachePresetCards({
       >
         <Leaf size={18} className="text-primary" />
         <span className="flex-1">
-          <span className="block text-sm font-semibold">{t("Pass-through")}</span>
+          <span className="block text-sm font-semibold">{t("No disk cache")}</span>
           <span className="block text-xs text-fg-muted">
-            {t("No persistent media. Stream and move on.")}
+            {t("Streams without keeping playback data in the disk cache.")}
           </span>
         </span>
         <span className="text-xs text-primary">0 B</span>

@@ -103,6 +103,9 @@ func (p *torBox) acquireFromZip(
 ) (*Acquired, error) {
 	zipErr := func(detail string, cause error) error {
 		cleanup()
+		if errors.Is(cause, ErrTransport) || errors.Is(cause, ErrRateLimited) || errors.Is(cause, ErrTransient) || errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, context.Canceled) {
+			return cause
+		}
 		if cause != nil {
 			return fmt.Errorf("torbox: torrent cached as zipped archive (%s): %s (%v): %w", torrentFileSummary(outerFiles), detail, cause, errProviderZipped)
 		}
@@ -124,7 +127,7 @@ func (p *torBox) acquireFromZip(
 		return nil, zipErr("could not link zip", err)
 	}
 
-	zr, err := newHTTPZipReaderAt(inspectCtx, p.opts.HTTPClient, dl.URL, outer.Size)
+	zr, err := newHTTPZipReaderAt(withMediaOrigin(inspectCtx, p.mediaOrigin, dl.URL), p.opts.MediaHTTPClient, dl.URL, outer.Size)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -147,10 +150,8 @@ func (p *torBox) acquireFromZip(
 
 	chooseEntry := func(all []archive.ZIPEntry) (archive.ZIPEntry, File, error) {
 		nonDirs := make([]archive.ZIPEntry, 0, len(all))
-		for _, e := range all {
-			if !e.Dir {
-				nonDirs = append(nonDirs, e)
-			}
+		for _, e := range archive.FileEntries(all) {
+			nonDirs = append(nonDirs, e)
 		}
 		if len(nonDirs) == 0 {
 			return archive.ZIPEntry{}, File{}, zipErr("zip has no files", nil)
@@ -297,12 +298,9 @@ func newHTTPZipReaderAt(ctx context.Context, hc *http.Client, rawURL string, dec
 		if status != http.StatusPartialContent {
 			return fmt.Errorf("HTTP %d (range requests required)", status)
 		}
-		gotTotal := contentRangeTotal(cr)
-		if gotTotal != total {
-			return fmt.Errorf("unexpected Content-Range %q (want total %d)", cr, total)
-		}
-		if err := checkContentRange(cr, start, total-1, total); err != nil {
-			return err
+		interval, ok := parseContentRange(cr)
+		if !ok || !interval.satisfies(start, total-1, total) {
+			return fmt.Errorf("unexpected Content-Range %q (want bytes %d-%d/%d)", cr, start, total-1, total)
 		}
 		if int64(len(body)) != tailLen {
 			return fmt.Errorf("short tail read: got %d, want %d", len(body), tailLen)
@@ -322,26 +320,26 @@ func newHTTPZipReaderAt(ctx context.Context, hc *http.Client, rawURL string, dec
 		}
 		switch status {
 		case http.StatusPartialContent:
-			total := contentRangeTotal(cr)
-			if total <= 0 {
-				return nil, fmt.Errorf("missing Content-Range total in %q", cr)
+			interval, ok := parseContentRange(cr)
+			if !ok || interval.first < 0 || interval.total <= 0 || interval.last >= interval.total {
+				return nil, fmt.Errorf("invalid archive range %q", cr)
 			}
-			if total == declaredSize && checkContentRange(cr, start, total-1, total) == nil && int64(len(body)) == tailLen {
-				r.size = total
+			if interval.satisfies(start, declaredSize-1, declaredSize) && int64(len(body)) == tailLen {
+				r.size = declaredSize
 				r.tailOff = start
 				r.tail = body
 				return r, nil
 			}
-			if err := fetchTail(total); err != nil {
+			if err := fetchTail(interval.total); err != nil {
 				return nil, err
 			}
 			return r, nil
 		case http.StatusRequestedRangeNotSatisfiable:
-			total := contentRangeTotal(cr)
-			if total <= 0 {
+			interval, ok := parseContentRange(cr)
+			if !ok || interval.first != -1 || interval.total <= 0 {
 				return nil, fmt.Errorf("HTTP 416 with Content-Range %q", cr)
 			}
-			if err := fetchTail(total); err != nil {
+			if err := fetchTail(interval.total); err != nil {
 				return nil, err
 			}
 			return r, nil
@@ -357,11 +355,11 @@ func newHTTPZipReaderAt(ctx context.Context, hc *http.Client, rawURL string, dec
 	if status != http.StatusPartialContent {
 		return nil, fmt.Errorf("HTTP %d (range requests required)", status)
 	}
-	total := contentRangeTotal(cr)
-	if total <= 0 {
-		return nil, fmt.Errorf("missing Content-Range total in %q", cr)
+	interval, ok := parseContentRange(cr)
+	if !ok || interval.first != 0 || interval.total <= 0 || interval.last >= interval.total {
+		return nil, fmt.Errorf("invalid archive range %q", cr)
 	}
-	if err := fetchTail(total); err != nil {
+	if err := fetchTail(interval.total); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -379,9 +377,12 @@ func (r *httpZipReaderAt) fetchRange(start, end int64) (int, string, []byte, err
 	req.Header.Set("User-Agent", httpclient.UserAgent())
 	resp, err := r.hc.Do(req)
 	if err != nil {
-		return 0, "", nil, err
+		return 0, "", nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return resp.StatusCode, "", nil, statusError("torbox", resp.StatusCode, "")
+	}
 	cr := resp.Header.Get("Content-Range")
 	if resp.StatusCode != http.StatusPartialContent {
 		return resp.StatusCode, cr, nil, nil
@@ -396,7 +397,7 @@ func (r *httpZipReaderAt) fetchRange(start, end int64) (int, string, []byte, err
 	want := end - start + 1
 	body, err := io.ReadAll(io.LimitReader(resp.Body, want+1))
 	if err != nil {
-		return resp.StatusCode, cr, nil, err
+		return resp.StatusCode, cr, nil, fmt.Errorf("%w: %w", ErrTransport, err)
 	}
 	if int64(len(body)) > want {
 		body = body[:want]
@@ -429,7 +430,11 @@ func (r *httpZipReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if status != http.StatusPartialContent {
 		return 0, fmt.Errorf("debrid: zip range read HTTP %d", status)
 	}
-	if err := checkContentRange(cr, off, off+want-1, r.size); err != nil {
+	interval, ok := parseContentRange(cr)
+	if !ok || interval.first < 0 {
+		return 0, fmt.Errorf("invalid archive range %q", cr)
+	}
+	if err := checkMediaInterval(interval, off, off+want-1, r.size); err != nil {
 		return 0, err
 	}
 	n := copy(p[:want], body)

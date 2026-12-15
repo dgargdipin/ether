@@ -14,7 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// ContentIntegration contributes a catalogue or a service that enriches one.
+// ContentIntegration contributes a catalogue, an enrichment provider, or a playback source.
 type ContentIntegration struct {
 	Key            string   `json:"key"`
 	Role           string   `json:"role"`
@@ -52,8 +52,8 @@ func validateContentIntegrations(c Contributes, add func(string, string), label 
 		used[d.Key] = true
 		label(at+".label", d.Label, 40)
 		label(at+".description", d.Description, 160)
-		if d.Role != "catalog" && d.Role != "enrichment" {
-			add(at+".role", "must be catalog or enrichment")
+		if d.Role != "catalog" && d.Role != "enrichment" && d.Role != "source" {
+			add(at+".role", "must be catalog, enrichment, or source")
 		}
 		if len(d.MediaKinds) == 0 || slices.ContainsFunc(d.MediaKinds, func(kind string) bool { return !kinds[kind] }) {
 			add(at+".mediaKinds", "must name this plugin's declared media kinds")
@@ -99,7 +99,7 @@ func validateContentIntegrations(c Contributes, add func(string, string), label 
 
 }
 
-func validateIntegrationFiles(man Manifest, schema json.RawMessage, files map[string][]byte) error {
+func validateIntegrationFiles(man Manifest, schema json.RawMessage, read packageFileReader) error {
 	integrations := contentIntegrations(man)
 	if len(integrations) == 0 {
 		return nil
@@ -110,8 +110,10 @@ func validateIntegrationFiles(man Manifest, schema json.RawMessage, files map[st
 	visitSettingsFields(doc, func(key string, _ map[string]any) { fields[key] = true })
 	for i, d := range integrations {
 		at := fmt.Sprintf("ether.contributes.integrations[%d]", i)
-		if d.Logo != "" && len(files[d.Logo]) == 0 {
-			return &ValidationError{Fields: []FieldError{{Field: at + ".logo", Message: "must exist in the package"}}}
+		if d.Logo != "" {
+			if data, _ := read(d.Logo); len(data) == 0 {
+				return &ValidationError{Fields: []FieldError{{Field: at + ".logo", Message: "must exist in the package"}}}
+			}
 		}
 		for _, field := range d.Fields() {
 			if !fields[field] {
@@ -261,6 +263,10 @@ func (m *Manager) contentIntegrationStatus(ctx context.Context, rec Record, row 
 			}
 		}
 		status.Values[key] = value
+	})
+	// Schema properties are a JSON object, so keep the manifest's field order.
+	slices.SortStableFunc(status.Fields, func(a, b map[string]any) int {
+		return slices.Index(fields, a["key"].(string)) - slices.Index(fields, b["key"].(string))
 	})
 	for _, key := range d.RequiredFields {
 		value := status.Values[key]
@@ -439,7 +445,7 @@ func (m *Manager) handleContentIntegration(w http.ResponseWriter, r *http.Reques
 		}
 		values[d.enabledKey()] = *patch.Enabled
 	}
-	fieldErrors, err := m.configure(ctx, rec.ID, values, true)
+	fieldErrors, err := m.configure(ctx, rec.ID, values, true, "")
 	if err != nil {
 		m.fail(w, err)
 		return
@@ -448,7 +454,7 @@ func (m *Manager) handleContentIntegration(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "invalid", "The plugin did not accept the integration settings.", nil)
 		return
 	}
-	m.broadcast(ctx)
+	m.broadcast(ctx, rec.ID)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
 }
 

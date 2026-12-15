@@ -9,7 +9,7 @@ import (
 
 // newLibraryPageExclusionsFor captures SQL availability generations alongside
 // the viewer's policy, so the same decision is used for count and page reads.
-func newLibraryPageExclusionsFor(a *App, stepAside *experience.StepAside) func(context.Context, *core.User, core.MediaType) experience.LibraryPageExclusions {
+func newLibraryPageExclusionsFor(a *App, stepAside *experience.StepAside, protocol core.Protocol) func(context.Context, *core.User, core.MediaType) experience.LibraryPageExclusions {
 	return func(ctx context.Context, viewer *core.User, typ core.MediaType) experience.LibraryPageExclusions {
 		var out experience.LibraryPageExclusions
 		if a != nil && a.availability != nil {
@@ -23,10 +23,9 @@ func newLibraryPageExclusionsFor(a *App, stepAside *experience.StepAside) func(c
 				}
 			}
 		}
-		if stepAside != nil {
-			if keys, active := stepAside.ExcludedKeys(ctx, viewer, typ); active {
-				out.Keys = append(out.Keys, keys...)
-			}
+		if stepAside != nil && a != nil {
+			filterCtx := core.WithCatalogViewer(ctx, viewer)
+			out.Availability = a.mediaServerFilter(filterCtx, out.Availability, stepAside, protocol)
 		}
 		if a != nil && a.state != nil && viewer != nil {
 			if hidden, err := a.state.HiddenRecordingCopies(ctx, viewer.ID); err == nil {

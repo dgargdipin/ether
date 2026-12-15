@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
@@ -35,7 +36,13 @@ func DefaultAutostart() *Autostart {
 			if err != nil {
 				return "", false
 			}
-			return string(out), true
+			for _, line := range strings.Split(string(out), "\n") {
+				name, command, found := strings.Cut(line, "REG_SZ")
+				if found && strings.EqualFold(strings.TrimSpace(name), "EtherTray") {
+					return strings.TrimSpace(command), true
+				}
+			}
+			return "", false
 		},
 	}
 }
@@ -97,30 +104,82 @@ func xmlEscape(s string) string {
 	return r.Replace(s)
 }
 
-// Enabled reports whether launch-at-login is currently set.
+// Enabled reports whether the login entry points at this copy. An old
+// entry is unchecked so turning the option on replaces it.
 func (a *Autostart) Enabled() bool {
-	switch a.GOOS {
-	case "darwin":
-		_, err := os.Stat(a.launchAgentPath())
-		return err == nil
-	case "linux":
-		_, err := os.Stat(a.desktopPath())
-		return err == nil
-	case "windows":
-		if a.QueryRunValue == nil {
-			return false
-		}
-		_, ok := a.QueryRunValue()
-		return ok
-	default:
+	if !a.stableExecutable() {
 		return false
 	}
+	switch a.GOOS {
+	case "darwin":
+		return launchAgentExecutable(a.launchAgentPath()) == a.ExecPath
+	case "linux":
+		data, err := os.ReadFile(a.desktopPath())
+		if err != nil {
+			return false
+		}
+		want := "Exec=" + desktopExecArg(a.ExecPath)
+		inEntry := false
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "[") {
+				inEntry = line == "[Desktop Entry]"
+			}
+			if inEntry && strings.HasPrefix(line, "Exec=") {
+				return line == want
+			}
+		}
+	case "windows":
+		if a.QueryRunValue != nil {
+			command, ok := a.QueryRunValue()
+			return ok && (strings.EqualFold(command, a.ExecPath) || strings.EqualFold(command, `"`+a.ExecPath+`"`))
+		}
+	}
+	return false
+}
+
+func launchAgentExecutable(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	d := xml.NewDecoder(f)
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return ""
+		}
+		key, ok := token.(xml.StartElement)
+		if !ok || key.Name.Local != "key" {
+			continue
+		}
+		var name string
+		if err := d.DecodeElement(&name, &key); err != nil {
+			return ""
+		}
+		if name != "ProgramArguments" {
+			continue
+		}
+		var args struct {
+			XMLName xml.Name `xml:"array"`
+			Values  []string `xml:"string"`
+		}
+		if err := d.Decode(&args); err != nil || len(args.Values) == 0 {
+			return ""
+		}
+		return args.Values[0]
+	}
+}
+
+func (a *Autostart) stableExecutable() bool {
+	return a.ExecPath != "" && (a.GOOS != "darwin" || !appTranslocated(a.ExecPath))
 }
 
 // Enable installs launch-at-login.
 func (a *Autostart) Enable() error {
-	if a.ExecPath == "" {
-		return fmt.Errorf("autostart: no executable path")
+	if !a.stableExecutable() {
+		return fmt.Errorf("autostart: open Ether from its installed location to launch it at login")
 	}
 	switch a.GOOS {
 	case "darwin":

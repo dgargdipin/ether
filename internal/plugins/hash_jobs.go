@@ -61,11 +61,17 @@ func (h *host) FoldersHashStart(ctx context.Context, root, path string, options 
 		return FolderHashJob{}, fmt.Errorf("folders.hash: global job limit reached; retry later")
 	}
 	// The job intentionally survives the initiating host call, but has a finite lifetime.
-	jobCtx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
+	parent, done, admitted := m.deps.Background.Enter(context.Background())
+	if !admitted {
+		<-folderHashSlots
+		return FolderHashJob{}, context.Canceled
+	}
+	jobCtx, cancel := context.WithTimeout(parent, 24*time.Hour)
 	m.hashSequence++
 	w := &folderHashWork{plugin: h.plugin, root: root, path: path, algorithms: algos, cancel: cancel, status: FolderHashJob{ID: fmt.Sprintf("hash-%d", m.hashSequence), State: "running"}}
 	m.hashJobs[w.status.ID] = w
 	go func() {
+		defer done()
 		defer func() { cancel(); <-folderHashSlots }()
 		result, err := h.hashFile(jobCtx, root, path, algos, true, func(n int64) { w.mu.Lock(); w.status.Bytes = n; w.mu.Unlock() })
 		w.mu.Lock()

@@ -489,7 +489,7 @@ func (s *Service) people(ctx context.Context, viewer *core.Viewer, device core.D
 		// A query with no name lists the most credited people the viewer can
 		// see, from the same index, instead of walking every credited title.
 		result, err = s.indexedPeople(ctx, viewer, q, terms, exact)
-	} else {
+	} else if !q.IndexedOnly {
 		// Keep only the requested best people while scanning authorized credits.
 		// No persistent/global mapping or unbounded result set is accumulated here.
 		best := make(map[string]visiblePerson, q.Limit)

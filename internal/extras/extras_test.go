@@ -79,7 +79,7 @@ func TestListOrderingFilteringCap(t *testing.T) {
 			t.Errorf("lookup %v", got[i].Key)
 		}
 	}
-	if got[0].Subtype != "trailer" || got[0].ExtraType != 1 || got[4].Subtype != "featurette" || got[4].ExtraType != 6 {
+	if got[0].Subtype != "trailer" || got[0].ExtraType != 1 || got[4].Subtype != "featurette" || got[4].ExtraType != 10 {
 		t.Errorf("subtypes %+v %+v", got[0], got[4])
 	}
 	// Deterministic keys across listings.

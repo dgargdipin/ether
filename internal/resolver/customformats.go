@@ -4,15 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"sort"
-	"strconv"
+	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/dlclark/regexp2"
 )
@@ -25,41 +21,34 @@ type FormatMatch struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Score int    `json:"score"`
-	// revision marks a format that recognises Repack/Proper release titles;
-	// the ranking then skips Ether's own built-in revision bonus.
+	// revision marks a scored match that depends on this release's revision
+	// tag. The ranking then skips Ether's built-in revision bonus.
 	revision bool
 }
 
 type compiledSpec struct {
-	def core.FormatSpecification
-	re  *regexp2.Regexp
+	implementation string
+	required       bool
+	negate         bool
+	re             *regexp2.Regexp
+	value          int
+	minGiB         float64
+	maxGiB         float64
+	language       string
+	exceptLanguage bool
 	// sonarr reads SourceSpecification values in Sonarr's enum.
 	sonarr bool
 }
 type compiledFormat struct {
 	def      core.CustomFormat
-	groups   []compiledSpecGroup
+	specs    []compiledSpec
 	revision bool
-}
-
-type compiledSpecGroup struct {
-	required []compiledSpec
-	optional []compiledSpec
-	regex    bool
 }
 type FormatScorer struct {
 	formats []compiledFormat
-	matchMu sync.Mutex
-	matches *lru.Cache[formatMatchKey, []FormatMatch]
-}
-
-// Matches depend on release facts and original language. Profile points are
-// applied to a copy, so the same matches can serve different client profiles.
-type formatMatchKey struct {
-	name, title, group, edition, original, languages string
-	height                                           int
-	source                                           core.Source
-	size                                             int64
+	// The compiled formats are immutable. Config reload replaces the scorer
+	// and its memo together.
+	memo formatMemo
 }
 
 // maxFormatSpecs bounds one format's specifications.
@@ -71,14 +60,7 @@ func NewFormatScorer(defs []core.CustomFormat) (*FormatScorer, error) {
 	if len(defs) > 1000 {
 		return nil, fmt.Errorf("custom formats: maximum 1000 definitions")
 	}
-	s := &FormatScorer{matches: lru.New(lru.Options[formatMatchKey, []FormatMatch]{
-		MaxEntries: 2048,
-		MaxCost:    2 << 20,
-		Cost: func(key formatMatchKey, matches []FormatMatch) int64 {
-			return int64(len(key.name) + len(key.title) + len(key.group) + len(key.edition) +
-				len(key.original) + len(key.languages) + 48*cap(matches) + 192)
-		},
-	})}
+	s := &FormatScorer{}
 	seen := map[string]bool{}
 	for _, d := range defs {
 		if d.ID == "" {
@@ -106,10 +88,13 @@ func NewFormatScorer(defs []core.CustomFormat) (*FormatScorer, error) {
 			maxSource = 7 // Sonarr's BlurayRaw
 		}
 		f := compiledFormat{def: d}
-		groupIndex := make(map[string]int)
-		var specs []compiledSpec
 		for _, spec := range d.Specifications {
-			c := compiledSpec{def: spec, sonarr: d.App == AppSonarr}
+			c := compiledSpec{
+				implementation: spec.Implementation,
+				required:       spec.Required,
+				negate:         spec.Negate,
+				sonarr:         d.App == AppSonarr,
+			}
 			switch spec.Implementation {
 			case "ReleaseTitleSpecification", "ReleaseGroupSpecification", "EditionSpecification":
 				var pattern string
@@ -122,47 +107,67 @@ func NewFormatScorer(defs []core.CustomFormat) (*FormatScorer, error) {
 					return nil, fmt.Errorf("custom format %q: %w", d.Name, err)
 				}
 				c.re.MatchTimeout = 25 * time.Millisecond
-			case "ResolutionSpecification", "SourceSpecification", "QualityModifierSpecification", "SizeSpecification", "LanguageSpecification":
-				if spec.Implementation == "SizeSpecification" {
-					for _, key := range []string{"min", "max"} {
-						if raw, ok := spec.Fields[key]; ok {
-							var value float64
-							if json.Unmarshal(raw, &value) != nil || value < 0 {
-								return nil, fmt.Errorf("custom format %q: invalid size bound", d.Name)
-							}
+			case "SizeSpecification":
+				if len(spec.Fields) == 0 {
+					return nil, fmt.Errorf("custom format %q: a minimum or maximum size is required", d.Name)
+				}
+				for key, raw := range spec.Fields {
+					if key != "min" && key != "max" {
+						return nil, fmt.Errorf("custom format %q: size accepts minimum and maximum bounds", d.Name)
+					}
+					var bound *float64
+					if json.Unmarshal(raw, &bound) != nil || bound == nil || *bound < 0 {
+						return nil, fmt.Errorf("custom format %q: invalid size bound", d.Name)
+					}
+					if key == "min" {
+						c.minGiB = *bound
+					} else {
+						c.maxGiB = *bound
+					}
+				}
+				if c.maxGiB != 0 && c.minGiB > c.maxGiB {
+					return nil, fmt.Errorf("custom format %q: minimum size exceeds maximum size", d.Name)
+				}
+			case "ResolutionSpecification", "SourceSpecification", "QualityModifierSpecification", "LanguageSpecification":
+				var value *int
+				if json.Unmarshal(spec.Fields["value"], &value) != nil || value == nil {
+					return nil, fmt.Errorf("custom format %q: a numeric value is required", d.Name)
+				}
+				c.value = *value
+				switch spec.Implementation {
+				case "ResolutionSpecification":
+					switch c.value {
+					case 360, 480, 576, 720, 1080, 2160:
+					default:
+						return nil, fmt.Errorf("custom format %q: unsupported resolution %d", d.Name, c.value)
+					}
+				case "SourceSpecification":
+					if c.value < 0 || c.value > maxSource {
+						return nil, fmt.Errorf("custom format %q: unsupported source value %d", d.Name, c.value)
+					}
+				case "QualityModifierSpecification":
+					if c.value < 0 || c.value > 5 {
+						return nil, fmt.Errorf("custom format %q: unsupported quality modifier %d", d.Name, c.value)
+					}
+				case "LanguageSpecification":
+					if !knownLanguageValue(c.value) {
+						return nil, fmt.Errorf("custom format %q: unsupported language value %d", d.Name, c.value)
+					}
+					c.language = formatLanguageName(starrLanguages[c.value])
+					if raw, ok := spec.Fields["exceptLanguage"]; ok {
+						var except *bool
+						if json.Unmarshal(raw, &except) != nil || except == nil {
+							return nil, fmt.Errorf("custom format %q: language exception must be true or false", d.Name)
 						}
-					}
-				} else {
-					var value int
-					if json.Unmarshal(spec.Fields["value"], &value) != nil {
-						return nil, fmt.Errorf("custom format %q: numeric native specification value required", d.Name)
-					}
-					if (spec.Implementation == "LanguageSpecification" && !knownLanguageValue(value)) || (spec.Implementation == "SourceSpecification" && (value < 0 || value > maxSource)) || (spec.Implementation == "QualityModifierSpecification" && (value < 0 || value > 5)) {
-						return nil, fmt.Errorf("custom format %q: unsupported native enum value %d", d.Name, value)
+						c.exceptLanguage = *except
 					}
 				}
 			default:
 				return nil, fmt.Errorf("custom format %q: unsupported specification %q", d.Name, spec.Implementation)
 			}
-			specs = append(specs, c)
-			index, ok := groupIndex[spec.Implementation]
-			if !ok {
-				index = len(f.groups)
-				groupIndex[spec.Implementation] = index
-				f.groups = append(f.groups, compiledSpecGroup{regex: c.re != nil})
-			}
-			g := &f.groups[index]
-			if spec.Required {
-				g.required = append(g.required, c)
-			} else {
-				g.optional = append(g.optional, c)
-			}
+			f.specs = append(f.specs, c)
 		}
-		// Native facts can disqualify a format before it needs any regex.
-		sort.SliceStable(f.groups, func(i, j int) bool {
-			return !f.groups[i].regex && f.groups[j].regex
-		})
-		f.revision = recognisesRevision(specs)
+		f.revision = recognisesRevision(f.specs)
 		s.formats = append(s.formats, f)
 	}
 	return s, nil
@@ -186,35 +191,48 @@ func originalLanguage(t *core.Title) string {
 	return releaseparse.LanguageName(t.Language)
 }
 
-func fieldNumber(s core.FormatSpecification, k string) float64 {
-	var v float64
-	_ = json.Unmarshal(s.Fields[k], &v)
-	return v
+var sonarrSourceValues = map[core.Source]int{
+	core.SourceHDTV: 1, core.SourceWEBDL: 3, core.SourceWEBRip: 4,
+	core.SourceDVD: 5, core.SourceBluRay: 6, core.SourceRemux: 7,
 }
+
+var radarrSourceValues = map[core.Source]int{
+	core.SourceCam: 1, core.SourceScreener: 5, core.SourceDVD: 5,
+	core.SourceHDTV: 6, core.SourceWEBDL: 7, core.SourceWEBRip: 8,
+	core.SourceBluRay: 9, core.SourceRemux: 9,
+}
+
+func nativeSourceValue(info core.ReleaseInfo, sonarr bool) int {
+	if sonarr {
+		if info.NativeSource == core.NativeSourceRawTV {
+			return 2
+		}
+		return sonarrSourceValues[info.Source]
+	}
+	switch info.NativeSource {
+	case core.NativeSourceTelesync:
+		return 2
+	case core.NativeSourceTelecine:
+		return 3
+	case core.NativeSourceWorkprint:
+		return 4
+	default:
+		return radarrSourceValues[info.Source]
+	}
+}
+
 func specMatch(s compiledSpec, r core.Release, original string) (bool, error) {
-	switch s.def.Implementation {
+	switch s.implementation {
 	case "ReleaseTitleSpecification":
 		return s.re.MatchString(r.Name)
 	case "ReleaseGroupSpecification":
 		return s.re.MatchString(r.Info.Group)
 	case "EditionSpecification":
 		return s.re.MatchString(r.Info.Edition)
-	}
-	value := fieldNumber(s.def, "value")
-	switch s.def.Implementation {
 	case "ResolutionSpecification":
-		return r.Info.Height == int(value), nil
+		return r.Info.MatchesResolution(s.value), nil
 	case "SourceSpecification":
-		if s.sonarr {
-			// Sonarr's source enum: Unknown=0, Television=1, TelevisionRaw=2,
-			// Web=3, WebRip=4, DVD=5, Bluray=6, BlurayRaw=7 (remuxes).
-			source := map[core.Source]int{core.SourceHDTV: 1, core.SourceWEBDL: 3, core.SourceWEBRip: 4, core.SourceDVD: 5, core.SourceBluRay: 6, core.SourceRemux: 7}[r.Info.Source]
-			return source == int(value), nil
-		}
-		// Radarr's source enum: Unknown=0, CAM=1, TS=2, TC=3, WORKPRINT=4, DVD=5,
-		// TV=6, WEB-DL=7, WEBRip=8, BluRay=9.
-		source := map[core.Source]int{core.SourceCam: 1, core.SourceScreener: 5, core.SourceDVD: 5, core.SourceHDTV: 6, core.SourceWEBDL: 7, core.SourceWEBRip: 8, core.SourceBluRay: 9, core.SourceRemux: 9}[r.Info.Source]
-		return source == int(value), nil
+		return nativeSourceValue(r.Info, s.sonarr) == s.value, nil
 	case "QualityModifierSpecification":
 		// Radarr's modifier enum: NONE=0, REGIONAL=1, SCREENER=2, RAWHD=3,
 		// BRDISK=4, REMUX=5 (TRaSH's remux formats use 5).
@@ -225,35 +243,24 @@ func specMatch(s compiledSpec, r core.Release, original string) (bool, error) {
 		case core.SourceScreener:
 			modifier = 2
 		}
-		return modifier == int(value), nil
+		return modifier == s.value, nil
 	case "SizeSpecification":
 		if r.Size <= 0 {
 			return false, nil
 		}
 		gib := float64(r.Size) / (1 << 30)
-		min, max := fieldNumber(s.def, "min"), fieldNumber(s.def, "max")
-		return gib >= min && (max == 0 || gib <= max), nil
+		return gib >= s.minGiB && (s.maxGiB == 0 || gib <= s.maxGiB), nil
 	case "LanguageSpecification":
-		var name string
-		_ = json.Unmarshal(s.def.Fields["value"], &name)
-		if name == "" {
-			name = starrLanguages[int(value)]
-			if int(value) == languageOriginal {
-				// Like Radarr, Original compares against the title's original
-				// language when known; otherwise it matches no language.
-				name = original
-			}
+		name := s.language
+		if s.value == languageOriginal {
+			name = formatLanguageName(original)
 		}
-		var except bool
-		_ = json.Unmarshal(s.def.Fields["exceptLanguage"], &except)
-		name = formatLanguageName(name)
 		for _, l := range r.Info.Languages {
 			same := name != "" && strings.EqualFold(formatLanguageName(l), name)
-			if same != except {
+			if same != s.exceptLanguage {
 				return true, nil
 			}
 		}
-		return false, nil
 	}
 	return false, nil
 }
@@ -313,87 +320,113 @@ func (s *FormatScorer) ScoreForProfile(r core.Release, scores map[string]int, t 
 	return s.scoreFormats(r, scores, originalLanguage(t))
 }
 
+// scoreFormats memoizes matching formats and their revision candidates for r,
+// then applies the current profile's scores.
 func (s *FormatScorer) scoreFormats(r core.Release, scores map[string]int, original string) (int, []FormatMatch, error) {
 	if len(s.formats) == 0 {
 		return 0, nil, nil
 	}
-	var languages []byte
-	for _, language := range r.Info.Languages {
-		languages = strconv.AppendQuote(languages, language)
-	}
-	key := formatMatchKey{
-		name: r.Name, title: r.Info.Title, group: r.Info.Group, edition: r.Info.Edition,
-		original: original, languages: string(languages),
-		height: r.Info.Height, source: r.Info.Source, size: r.Size,
-	}
-	s.matchMu.Lock()
-	matches, ok := s.matches.Get(key)
-	s.matchMu.Unlock()
+	key := formatMemoKey(r, original)
+	matched, ok := s.memo.get(key)
 	if !ok {
+		var cacheable bool
 		var err error
-		matches, err = s.matchFormats(r, original)
+		matched, cacheable, err = s.matchFormats(r, original)
 		if err != nil {
 			return 0, nil, err
 		}
-		s.matchMu.Lock()
-		s.matches.Add(key, matches)
-		s.matchMu.Unlock()
+		if cacheable {
+			s.memo.put(key, matched)
+		}
 	}
-
-	total := 0
-	scored := slices.Clone(matches)
-	for i := range scored {
-		scored[i].Score = scores[scored[i].ID]
-		total += scored[i].Score
-	}
-	return total, scored, nil
+	total, matches := s.applyScores(matched, scores)
+	return total, matches, nil
 }
 
-func (s *FormatScorer) matchFormats(r core.Release, original string) ([]FormatMatch, error) {
-	var matches []FormatMatch
+func (s *FormatScorer) applyScores(matched []formatMemoMatch, scores map[string]int) (int, []FormatMatch) {
+	if len(matched) == 0 {
+		return 0, nil
+	}
+	total := 0
+	matches := make([]FormatMatch, len(matched))
+	for i, m := range matched {
+		f := s.formats[m.index]
+		score := scores[f.def.ID]
+		total += score
+		matches[i] = FormatMatch{
+			ID:       f.def.ID,
+			Name:     f.def.Name,
+			Score:    score,
+			revision: score != 0 && m.revisionCandidate,
+		}
+	}
+	return total, matches
+}
+
+// matchFormats returns the matches and whether every regex completed.
+func (s *FormatScorer) matchFormats(r core.Release, original string) ([]formatMemoMatch, bool, error) {
+	var matched []formatMemoMatch
+	cacheable := true
 	// Each app's release-title form, built once per app.
 	byApp := map[string]*core.Release{}
-formats:
-	for _, f := range s.formats {
+	withoutRevision := map[string]string{}
+	for fi, f := range s.formats {
 		in := byApp[f.def.App]
 		if in == nil {
 			rel := titleInput(f.def.App, r)
 			in = &rel
 			byApp[f.def.App] = in
 		}
-		for _, group := range f.groups {
-			match, err := group.matches(*in, original)
+		type group struct {
+			requiredOK bool
+			anyOK      bool
+		}
+		groups := map[string]*group{}
+		for _, spec := range f.specs {
+			g := groups[spec.implementation]
+			if g == nil {
+				g = &group{requiredOK: true}
+				groups[spec.implementation] = g
+			}
+			match, err := specMatch(spec, *in, original)
 			if err != nil {
-				return nil, fmt.Errorf("custom format %q: %w", f.def.Name, errFormatTimeout)
+				return nil, false, fmt.Errorf("custom format %q: %w", f.def.Name, errFormatTimeout)
 			}
-			if !match {
-				continue formats
+			if spec.negate {
+				match = !match
 			}
-		}
-		matches = append(matches, FormatMatch{ID: f.def.ID, Name: f.def.Name, revision: f.revision})
-	}
-	return matches, nil
-}
-
-func (g compiledSpecGroup) matches(r core.Release, original string) (bool, error) {
-	// All required specs must match. When there are no required specs, one
-	// optional match is enough for the group.
-	if len(g.required) > 0 {
-		for _, spec := range g.required {
-			match, err := specMatch(spec, r, original)
-			if err != nil || match == spec.def.Negate {
-				return false, err
+			g.anyOK = g.anyOK || match
+			if spec.required {
+				g.requiredOK = g.requiredOK && match
 			}
 		}
-		return true, nil
-	}
-	for _, spec := range g.optional {
-		match, err := specMatch(spec, r, original)
-		if err != nil || match != spec.def.Negate {
-			return err == nil, err
+		ok := true
+		for _, g := range groups {
+			if !g.requiredOK || !g.anyOK {
+				ok = false
+			}
 		}
+		if !ok {
+			continue
+		}
+		m := formatMemoMatch{index: fi}
+		if (in.Info.Proper || in.Info.Repack) && groups["ReleaseTitleSpecification"] != nil {
+			plain, cached := withoutRevision[f.def.App]
+			if !cached {
+				plain = stripRevisionTags(in.Name)
+				withoutRevision[f.def.App] = plain
+			}
+			if plain != in.Name {
+				match, err := matchTitleSpecs(f.specs, plain)
+				// A failed revision check leaves the format match intact.
+				// Skip memoizing it so the next score can retry the check.
+				m.revisionCandidate = err == nil && !match
+				cacheable = cacheable && err == nil
+			}
+		}
+		matched = append(matched, m)
 	}
-	return false, nil
+	return matched, cacheable, nil
 }
 
 // scoresRevision reports whether a profile scores a format that recognises
@@ -416,19 +449,73 @@ func (s *FormatScorer) scoresRevision(scores map[string]int) bool {
 	return false
 }
 
-// recognisesRevision reports whether a format has a non-negated release-title
-// rule that matches a Repack or Proper tag (TRaSH's "Repack/Proper",
-// "Repack2", "Repack3").
+// recognisesRevision detects title rules that distinguish revision releases
+// from otherwise identical originals. Imported custom formats have no
+// revision flag, so compare representative titles at compilation.
 func recognisesRevision(specs []compiledSpec) bool {
+	hasTitleRule := false
 	for _, c := range specs {
-		if c.def.Implementation != "ReleaseTitleSpecification" || c.def.Negate || c.re == nil {
+		hasTitleRule = hasTitleRule || (c.implementation == "ReleaseTitleSpecification" && !c.negate)
+	}
+	if !hasTitleRule {
+		return false
+	}
+	for _, suffix := range []string{"1080p", "1080p.BluRay.x264-GRP", "2160p.WEB-DL.x265-GRP", "720p.HDTV.x264-GRP"} {
+		prefix := "Movie.2020."
+		control, err := matchTitleSpecs(specs, prefix+suffix)
+		if err != nil || control {
 			continue
 		}
-		for _, probe := range []string{"Movie.2020.REPACK.1080p", "Movie.2020.PROPER.1080p", "Movie.2020.REPACK2.1080p", "Movie.2020.REPACK3.1080p"} {
-			if ok, _ := c.re.MatchString(probe); ok {
+		for _, tag := range []string{"REPACK", "PROPER", "RERIP", "REPACK2", "REPACK3", "REAL.PROPER"} {
+			if ok, err := matchTitleSpecs(specs, prefix+tag+"."+suffix); err == nil && ok {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// matchTitleSpecs applies the same required/any semantics as the scoring
+// loop to the release-title group alone. Other specification inputs are
+// unchanged when comparing a release with its revision-free title.
+func matchTitleSpecs(specs []compiledSpec, title string) (bool, error) {
+	any := false
+	for _, c := range specs {
+		if c.implementation != "ReleaseTitleSpecification" {
+			continue
+		}
+		match, err := c.re.MatchString(title)
+		if err != nil {
+			return false, err
+		}
+		match = match != c.negate
+		if c.required && !match {
+			return false, nil
+		}
+		any = any || match
+	}
+	return any, nil
+}
+
+var revisionTitleTag = regexp.MustCompile(`(?i)\b(?:real[ ._-]+)*(?:proper|rerip|repack[0-9]*)\b[ .-]?`)
+
+func stripRevisionTags(title string) string {
+	// Underscore is a scene separator. Keep offsets and preserve the
+	// original title's separators outside the removed tags.
+	locs := revisionTitleTag.FindAllStringIndex(strings.ReplaceAll(title, "_", "."), -1)
+	if len(locs) == 0 {
+		return title
+	}
+	var plain strings.Builder
+	end := 0
+	for _, loc := range locs {
+		start := loc[0]
+		if loc[1] == len(title) && start > end && strings.ContainsRune(" ._-", rune(title[start-1])) {
+			start--
+		}
+		plain.WriteString(title[end:start])
+		end = loc[1]
+	}
+	plain.WriteString(title[end:])
+	return plain.String()
 }

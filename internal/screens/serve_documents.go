@@ -2,8 +2,6 @@ package screens
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/url"
 	"strconv"
 	"strings"
@@ -90,14 +88,20 @@ func (e *docPlugin) localise(locale, s string) string {
 	return key
 }
 
-func docVersion(e *docPlugin, d *screendoc.Compiled) string {
-	sum := sha256.Sum256([]byte(e.version + "\x00" + d.Hash))
-	return hex.EncodeToString(sum[:8])
+func pagePresentation(page string) string {
+	if page == "index" {
+		return screendoc.PresentSection
+	}
+	return screendoc.PresentPage
 }
 
-func documentHref(base string, e *docPlugin, d *screendoc.Compiled, locale string) string {
+func docVersion(e *docPlugin, d *screendoc.Compiled, wireID, locale string) string {
+	return digest([]string{e.identities[d], wireID, locale})
+}
+
+func documentHref(base string, e *docPlugin, d *screendoc.Compiled, wireID, locale string) string {
 	q := url.Values{}
-	q.Set("v", docVersion(e, d))
+	q.Set("v", docVersion(e, d, wireID, locale))
 	q.Set("r", strconv.Itoa(d.Renderer))
 	if locale != "" {
 		q.Set("l", locale)
@@ -123,6 +127,9 @@ func (r *DocRegistry) Navigation(ctx context.Context, viewer *core.User, c Clien
 		var library string
 		if c.Frontend == "vela" && t.Meta.LibraryKind != "" && r.opts.NavigationLibrary != nil {
 			library = r.opts.NavigationLibrary(ctx, viewer, t.PluginID, t.Meta.LibraryKind)
+			if library == "" && viewer != nil && viewer.MaxContentRating != "" {
+				continue
+			}
 		}
 		out = append(out, NavigationEntry{
 			Kind:    "screen",
@@ -132,7 +139,7 @@ func (r *DocRegistry) Navigation(ctx context.Context, viewer *core.User, c Clien
 			Library: library,
 			Page:    "index",
 			Document: DocumentRef{
-				Href:     documentHref("/vela/v0/screens/"+url.PathEscape(t.WireID)+"/pages/index/document", t.plugin, d, c.Locale),
+				Href:     documentHref("/vela/v0/screens/"+url.PathEscape(t.WireID)+"/pages/index/document", t.plugin, d, t.WireID, c.Locale),
 				Renderer: d.Renderer,
 			},
 		})
@@ -160,7 +167,7 @@ func (r *DocRegistry) SurfaceEntries(ctx context.Context, viewer *core.User, c C
 			Visibility:   m.Visibility,
 			TTL:          m.TTL,
 			Document: DocumentRef{
-				Href:     documentHref("/vela/v0/surfaces/"+url.PathEscape(t.WireID)+"/document", t.plugin, d, c.Locale),
+				Href:     documentHref("/vela/v0/surfaces/"+url.PathEscape(t.WireID)+"/document", t.plugin, d, t.WireID, c.Locale),
 				Renderer: d.Renderer,
 			},
 		}
@@ -233,10 +240,7 @@ func (r *DocRegistry) Document(ctx context.Context, viewer *core.User, req Docum
 			return nil, "", ErrNoVariant
 		}
 		e, screenID, page, title, actions = t.plugin, t.WireID, req.Page, t.Meta.Title, t.Meta.Actions
-		presentation = screendoc.PresentPage
-		if page == "index" {
-			presentation = screendoc.PresentSection
-		}
+		presentation = pagePresentation(page)
 	case "surface":
 		t, ok := r.FindSurface(ctx, viewer, req.Frontend, req.ID)
 		if !ok {
@@ -249,7 +253,7 @@ func (r *DocRegistry) Document(ctx context.Context, viewer *core.User, req Docum
 	default:
 		return nil, "", core.ErrNotFound
 	}
-	tag := docVersion(e, d)
+	tag := docVersion(e, d, screenID, req.Locale)
 	key := strings.Join([]string{e.pluginID, req.Kind, screenID, page, strconv.Itoa(d.Renderer), req.Locale, tag}, "\x00")
 	if !e.draft {
 		r.servedMu.Lock()
@@ -275,7 +279,7 @@ func (r *DocRegistry) Document(ctx context.Context, viewer *core.User, req Docum
 		Presentation: presentation,
 		Actions:      acts,
 		AssetURL: func(p string) string {
-			return "/vela/v0/screen-assets/" + url.PathEscape(e.pluginID) + "/" + url.PathEscape(e.version) + "/" + p
+			return "/vela/v0/screen-assets/" + url.PathEscape(e.pluginID) + "/" + url.PathEscape(e.version) + "/" + p + "?v=" + e.assetDigests[p]
 		},
 		Text: func(k string) (string, bool) {
 			if e.text == nil {

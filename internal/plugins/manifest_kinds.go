@@ -14,7 +14,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/builtinfrontends"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
@@ -189,6 +191,9 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 		}
 		if k.Library.DateDisplay != "" && !kindLibraryDateDisplays[k.Library.DateDisplay] {
 			add(base+".library.dateDisplay", "must be year or date")
+		}
+		if err := k.Library.When.Validate(); err != nil {
+			add(base+".library.when", err.Error())
 		}
 		if k.Import != nil {
 			if len(k.Import.Links) > 8 {
@@ -860,8 +865,8 @@ func validateFrontendAdapters(m Manifest, add func(string, string), label func(s
 		if !map[string]bool{"opds": true, "subsonic": true, "custom": true}[a.ProtocolHint] {
 			add(base+".protocolHint", "must be opds, subsonic or custom")
 		}
-		if !strings.HasPrefix(a.PathPrefix, "/") || a.PathPrefix == "/" {
-			add(base+".pathPrefix", "must be a path below the shared listener root, such as /opds")
+		if err := builtinfrontends.ValidateAdapterPrefix(a.PathPrefix); err != nil {
+			add(base+".pathPrefix", err.Error())
 		}
 		if a.DefaultPort < 0 || a.DefaultPort > 65535 {
 			add(base+".defaultPort", "must be a port number")
@@ -894,6 +899,29 @@ func validateFrontendAdapters(m Manifest, add func(string, string), label func(s
 				continue
 			}
 			seenSearch[norm] = true
+		}
+		for _, routes := range []struct {
+			key   string
+			paths []string
+		}{
+			{"pairingPaths", a.PairingPaths},
+			{"publicPaths", a.PublicPaths},
+		} {
+			field := base + "." + routes.key
+			if len(routes.paths) > 0 && (!a.SupportsAnonymousPaths() || len(routes.paths) > 16) {
+				add(field, "declare up to 16 paths on a token or Basic adapter")
+			}
+			seen := map[string]bool{}
+			for index, route := range routes.paths {
+				norm, ok := normalizeAdapterSearchPath(route)
+				if !ok || norm != route || path.Clean(route) != route || route == "/" || strings.ContainsAny(route, "%*[]{}") || strings.HasPrefix(route, "/.") || seen[route] {
+					add(fmt.Sprintf("%s[%d]", field, index), "must be a unique exact subpath, such as /api/heartbeat")
+				}
+				seen[route] = true
+			}
+		}
+		if n := a.PairingCodeLength; n != nil && (!a.SupportsPairing() || *n < identity.MinAdapterCodeLength || *n > identity.MaxAdapterCodeLength) {
+			add(base+".pairingCodeLength", fmt.Sprintf("use a length from %d to %d with pairing paths", identity.MinAdapterCodeLength, identity.MaxAdapterCodeLength))
 		}
 		if len(a.UploadPaths) > maxAdapterUploadPaths {
 			add(base+".uploadPaths", fmt.Sprintf("must declare at most %d upload paths", maxAdapterUploadPaths))

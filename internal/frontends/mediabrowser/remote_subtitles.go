@@ -6,8 +6,11 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/text/language"
+
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	wirelanguage "github.com/braedonsaunders/ether/internal/frontend/kit/language"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -178,7 +181,15 @@ func (i *instance) remoteSubtitleDTO(requested, normalized string, offer fronten
 	if name == "" {
 		name = "Subtitle"
 	}
-	iso3 := threeLetterLanguage(requested, normalized)
+	tag := wirelanguage.Canonical(offer.Language)
+	if tag == "" {
+		tag = wirelanguage.Canonical(requested)
+	}
+	if tag == "" {
+		tag = wirelanguage.Canonical(normalized)
+	}
+	base, _ := language.Make(tag).Base()
+	iso3 := base.ISO3()
 	if i.protocol == "jellyfin" {
 		item := map[string]any{
 			"Id": offer.ID, "ProviderName": offer.Provider, "Name": name, "Format": offer.Format,
@@ -199,7 +210,7 @@ func (i *instance) remoteSubtitleDTO(requested, normalized string, offer fronten
 	}
 	item := map[string]any{
 		"Id": offer.ID, "ProviderName": offer.Provider, "Name": name, "Format": offer.Format,
-		"Language": normalized, "ThreeLetterISOLanguageName": iso3,
+		"Language": tag, "ThreeLetterISOLanguageName": iso3,
 		"IsHashMatch": offer.HashMatch, "IsForced": offer.Forced, "IsHearingImpaired": offer.HearingImpaired,
 	}
 	if offer.Author != "" {
@@ -224,26 +235,4 @@ func queryOptionalBool(r *http.Request, name string) *bool {
 		return nil
 	}
 	return &value
-}
-
-func threeLetterLanguage(requested, normalized string) string {
-	requested = strings.ToLower(strings.TrimSpace(requested))
-	if len(requested) == 3 {
-		return requested
-	}
-	if code, ok := iso6392[normalized]; ok {
-		return code
-	}
-	if len(normalized) == 3 {
-		return normalized
-	}
-	return normalized
-}
-
-var iso6392 = map[string]string{
-	"en": "eng", "fr": "fra", "de": "deu", "es": "spa", "it": "ita", "pt": "por",
-	"nl": "nld", "sv": "swe", "no": "nor", "da": "dan", "fi": "fin", "pl": "pol",
-	"ru": "rus", "ja": "jpn", "ko": "kor", "zh": "zho", "ar": "ara", "hi": "hin",
-	"tr": "tur", "cs": "ces", "el": "ell", "he": "heb", "hu": "hun", "ro": "ron",
-	"uk": "ukr", "th": "tha", "vi": "vie", "id": "ind",
 }

@@ -65,16 +65,17 @@ playback/search move on to alternative releases, and time passing never re-hides
 the title. Only a policy, profile, or source-generation change starts a fresh
 gate policy fingerprint.
 
-Because opening is irreversible, opening is strict against pre-release fakes:
+Because opening is irreversible, movies and episodes share one strict rule:
 
-- **Verified evidence** opens the gate immediately: a successful background
-  health check that read real video (`VerifyFeedCandidate`), a definitive cached
-  debrid copy (`CacheCheck`), or successful ordinary playback (`Observe`).
-- **Unverified feed/search matches** open the gate immediately **only after** the
-  title's official date has passed (movie digital/physical release date, episode
-  air date). Before that date, an unverified profile-accepted match leaves the
-  gate shut and queues the candidate in `availability_releases` for background
-  verification within the validation allowance.
+- **Only verified playable evidence** opens `availability_gate`: a health-checked
+  Usenet or direct release (`VerifyFeedCandidate`), a torrent confirmed cached on
+  a configured debrid account (`CacheCheck`), or a stream resolved and verified
+  during playback (`Observe`).
+- **Unverified feed or search listings** — uncached torrents, private-tracker
+  results without debrid cache confirmation, unresolved add-on links, or a
+  `FeedCandidate` profile pass without verification — never open the gate.
+  Profile-accepted candidates are queued in `availability_releases` for bounded
+  background verification within the existing check allowances.
 
 Matching scans local title identities and resolves episodes locally; it does not
 call TMDB for every feed item. Conflicting identifiers and ambiguous title matches

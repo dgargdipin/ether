@@ -85,13 +85,7 @@ type MatrixRouteKey struct {
 }
 
 func (result Result) matrixSuccess(trace TraceRecord) bool {
-	if result.Err != "" || trace.Status != result.Status {
-		return false
-	}
-	if result.ExpectedStatus != 0 {
-		return result.Status == result.ExpectedStatus
-	}
-	return result.Status >= 200 && result.Status < 300
+	return result.outcome().success() && trace.Status == result.Status
 }
 
 func (r *MatrixReport) CheckRoutes(configuration string, inventory MatrixRoutes, results []Result, trace map[string]TraceRecord, allowed map[MatrixRouteKey]string) {

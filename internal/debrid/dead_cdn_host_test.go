@@ -36,7 +36,7 @@ func TestDeadCDNHostReroutesToFreshLinkOnLiveNode(t *testing.T) {
 	}))
 	defer api.Close()
 	h.svc.entryByID("torbox-0").p = newTorBox(testKey, fastOpts(api.URL))
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	source, err := e.Open(context.Background(), "dead-node", payload)
 	if err != nil {

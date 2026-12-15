@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -24,6 +26,34 @@ func NewMirror(db *sql.DB, now func() time.Time) *Mirror {
 		now = time.Now
 	}
 	return &Mirror{db: db, now: now}
+}
+
+// CanSaveTitleSearch restricts smart title searches to terms the catalogue's
+// trigram indexes can use. Short terms and LIKE escapes need a catalogue scan.
+func CanSaveTitleSearch(query string) bool {
+	return strings.TrimSpace(query) != "" && utf8.RuneCountInString(query) <= 256 && sqliteTrigramMatch(query)
+}
+
+// TitleSearchKeys uses the same title, original title and alternate title
+// predicate as Browse.
+func (m *Mirror) TitleSearchKeys(ctx context.Context, query string) (map[core.RatingKey]bool, error) {
+	d := store.DialectOf(m.db)
+	folded := d == store.Postgres && !store.IsASCII(query) && postgresTitleFoldReady(ctx, m.db)
+	predicate, args := titleMatchForDialect(d, "t.", query, folded)
+	rows, err := m.db.QueryContext(ctx, "SELECT t.key FROM catalog_titles t WHERE "+predicate, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make(map[core.RatingKey]bool)
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys[key] = true
+	}
+	return keys, rows.Err()
 }
 
 type MirrorFingerprint struct {
@@ -70,6 +100,11 @@ func titleChunkEnd(ctx context.Context, db *sql.DB, lo int64) (hi int64, done bo
 // point in time; the index that consumes it rebuilds when the fingerprint
 // moves.
 func (m *Mirror) Snapshot(ctx context.Context) ([]MirrorItem, error) {
+	return m.SnapshotAt(ctx, m.now())
+}
+
+// SnapshotAt evaluates release and air dates at the caller's snapshot time.
+func (m *Mirror) SnapshotAt(ctx context.Context, now time.Time) ([]MirrorItem, error) {
 	var items []*MirrorItem
 	byKey := map[core.RatingKey]*MirrorItem{}
 	for lo := int64(core.MovieKey(0)) - 1; ; {
@@ -99,7 +134,7 @@ func (m *Mirror) Snapshot(ctx context.Context) ([]MirrorItem, error) {
 	for i := range out {
 		titles[i] = out[i].Title
 	}
-	if err := applyAirAddedTimes(ctx, m.db, titles, m.now()); err != nil {
+	if err := applyAirAddedTimes(ctx, m.db, titles, now); err != nil {
 		return nil, err
 	}
 	for i := range out {
@@ -126,6 +161,7 @@ func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*Mirr
 		if released != 0 {
 			t.Released = time.Unix(released, 0).UTC()
 		}
+		t.CatalogAddedAt = e.AddedAt
 		t.Runtime = time.Duration(runtime) * time.Second
 		byKey[t.Key] = e
 		*items = append(*items, e)

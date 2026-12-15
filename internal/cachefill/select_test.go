@@ -341,7 +341,7 @@ func TestWarmPriorityUnderTightBudget(t *testing.T) {
 		}
 		return nil
 	}
-	plan, err = m.selectCandidates(context.Background(), *c, 10)
+	plan, err = m.selectCandidates(context.Background(), *c, 10, intents...)
 	watchNext := core.EpisodeKey(20, 1, 3)
 	if err != nil || len(plan.Candidates) < 5 || plan.Candidates[0].Key != next || plan.Candidates[1].Key != pinned.Key || plan.Candidates[2].Key != watchNext || plan.Candidates[3].Key != older.Key {
 		t.Fatalf("watchlist priority/continuation: %+v %v", plan, err)
@@ -364,8 +364,8 @@ func TestWarmPriorityUnderTightBudget(t *testing.T) {
 	cold := series(cat, 30, 1, now)
 	w.history = map[int64][]core.HistoryEntry{1: {{Key: core.MovieKey(999), ViewedAt: now}}}
 	coldEvents := []WarmIntent{{User: core.User{ID: 1}, Key: cold.Key, Added: now}}
-	coldCandidates, err := m.watchlistCandidates(context.Background(), *c, coldEvents)
-	if err != nil || len(coldCandidates) != 1 || coldCandidates[0].Key != core.EpisodeKey(30, 1, 1) {
+	coldCandidates, ackErr, err := m.watchlistCandidates(context.Background(), *c, coldEvents)
+	if err != nil || ackErr != nil || len(coldCandidates) != 1 || coldCandidates[0].Key != core.EpisodeKey(30, 1, 1) {
 		t.Fatalf("cold watchlist show: %+v %v", coldCandidates, err)
 	}
 	m.deps.WatchlistIntents = nil

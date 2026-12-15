@@ -27,13 +27,7 @@ export function SimklSettings({
   footer?: ReactNode;
 }) {
   return (
-    <SettingsSection
-      title={undefined}
-      description={t(
-        "Each viewer connects their own Simkl account from their Sign-in & devices tab.",
-      )}
-      footer={footer ?? undefined}
-    >
+    <SettingsSection footer={footer ?? undefined}>
       {FIELDS.map((f) => (
         <SchemaField
           key={f.key}

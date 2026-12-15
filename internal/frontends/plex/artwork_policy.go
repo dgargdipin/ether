@@ -55,7 +55,7 @@ func (s *Server) remoteArtworkAllowed(r *http.Request, u *url.URL) bool {
 	}
 	for _, key := range keys {
 		title, err := s.catalog().Get(r.Context(), key)
-		if err == nil && s.visibleTitle(r.Context(), viewer, title) {
+		if err == nil && s.visibleOrWatchlistTitle(r.Context(), FromContext(r.Context()), title) {
 			return true
 		}
 	}

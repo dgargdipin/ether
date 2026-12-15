@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -239,24 +237,10 @@ func (e *Engine) probeLink(ctx context.Context, raw string, off, size int64) pro
 	}
 }
 
-// probeRangeAnswers reports whether header v promises exactly bytes
-// off-end of a file of size ("bytes off-end/size"). Where
-// checkContentRange tolerates a missing header for a real read, a probe is
-// the evidence a route will be taken on: it takes no chances.
+// probeRangeAnswers requires an exact interval and a known file size.
 func probeRangeAnswers(v string, off, end, size int64) bool {
-	v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "bytes"))
-	rng, total, ok := strings.Cut(v, "/")
-	if !ok {
-		return false
-	}
-	startS, endS, ok := strings.Cut(strings.TrimSpace(rng), "-")
-	if !ok {
-		return false
-	}
-	a, err1 := strconv.ParseInt(strings.TrimSpace(startS), 10, 64)
-	b, err2 := strconv.ParseInt(strings.TrimSpace(endS), 10, 64)
-	t, err3 := strconv.ParseInt(strings.TrimSpace(total), 10, 64)
-	return err1 == nil && err2 == nil && err3 == nil && a == off && b == end && t == size
+	r, ok := parseContentRange(v)
+	return ok && r.satisfies(off, end, size)
 }
 
 // providerImpl returns the running provider implementation behind a
@@ -397,7 +381,7 @@ func (f *remoteFile) rerouteWave(ctx context.Context, failed string, usable func
 			f.mu.Unlock()
 			pctx, cancel := context.WithTimeout(ctx, edgeProbeBudget)
 			wireOff, _, wireSize := p.wireRange(off, off)
-			verdict := f.e.probeLink(pctx, u, wireOff, wireSize)
+			verdict := f.e.probeLink(f.e.providerMediaContext(pctx, p.Provider, u), u, wireOff, wireSize)
 			timedOut := pctx.Err() != nil && ctx.Err() == nil
 			cancel()
 			f.mu.Lock()

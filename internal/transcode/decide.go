@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // HLS segment containers reported in core.Decision.Container.
@@ -27,6 +28,8 @@ type Policy struct {
 	// HEVCHardware is true when HEVC encoding is hardware accelerated, which
 	// makes HEVC a good target for 4K transcodes.
 	HEVCHardware bool
+	// DolbyVisionConversion is set when dovi_tool is available.
+	DolbyVisionConversion bool
 }
 
 // Dynamic range of a video stream.
@@ -54,25 +57,10 @@ func dynamicRange(v *core.StreamInfo) string {
 	return rangeSDR
 }
 
-// dvBaseLayer is the dynamic range a non-DV client sees when it plays a DV
-// stream's base layer: profile 7/8 carry an HDR10/HLG/SDR compatible base;
-// profile 5 (IPTPQc2) has none. ok is false when no usable base exists.
+// dvBaseLayer reports the picture a non-DV decoder can render.
 func dvBaseLayer(v *core.StreamInfo) (string, bool) {
-	if v.DolbyVisionProfile == 5 {
-		return "", false
-	}
-	switch v.ColorTransfer {
-	case "smpte2084":
-		return rangeHDR10, true
-	case "arib-std-b67":
-		return rangeHLG, true
-	case "bt709", "bt470bg", "smpte170m", "bt2020-10", "bt2020-12", "iec61966-2-1", "gamma22", "gamma28":
-		return rangeSDR, true
-	}
-	if v.DolbyVisionProfile == 7 || v.DolbyVisionProfile == 8 {
-		return rangeHDR10, true // most common: 7.6 / 8.1 with HDR10 base
-	}
-	return "", false
+	base := core.DolbyVisionBaseRange(v)
+	return base, base != ""
 }
 
 // isHDR reports whether the stream needs an HDR display (or tone mapping).
@@ -101,7 +89,7 @@ func keepsHDR(v *core.StreamInfo) bool {
 
 // rangeOK checks the video's dynamic range against the client. It returns
 // "" when it can be shown as is, else the reason it cannot.
-func rangeOK(v *core.StreamInfo, caps core.ClientCaps) string {
+func rangeOK(v *core.StreamInfo, caps core.ClientCaps, original bool) string {
 	switch dynamicRange(v) {
 	case rangeSDR:
 		return ""
@@ -111,7 +99,7 @@ func rangeOK(v *core.StreamInfo, caps core.ClientCaps) string {
 		}
 		return fmt.Sprintf("client lacks HDR (%s source)", hdrLabel(v))
 	case rangeDV:
-		if supportsDVStream(caps, v) {
+		if supportsDVStream(caps, v, original) {
 			return ""
 		}
 		base, ok := dvBaseLayer(v)
@@ -193,7 +181,7 @@ func segmentContainer(videoCodec, audioCodec string) string {
 }
 
 // pickAudio returns the selected audio stream: the requested index when it
-// is an audio stream, else the default-flagged one, else the first.
+// is an audio stream, else the profile language, file default, or first track.
 func pickAudio(info core.MediaInfo, idx int) *core.StreamInfo {
 	var first, def *core.StreamInfo
 	for i := range info.Streams {
@@ -210,6 +198,9 @@ func pickAudio(info core.MediaInfo, idx int) *core.StreamInfo {
 		if s.Default && def == nil {
 			def = s
 		}
+	}
+	if pos := releasepolicy.AudioPositionForLanguage(info, info.PreferredAudioLanguage); pos >= 0 {
+		return &info.Streams[pos]
 	}
 	if def != nil {
 		return def
@@ -269,6 +260,37 @@ func audioTarget(caps core.ClientCaps, src *core.StreamInfo) string {
 		return "flac"
 	}
 	return "aac"
+}
+
+func losslessAudio(a *core.StreamInfo) bool {
+	if a == nil {
+		return false
+	}
+	switch a.Codec {
+	case "flac", "truehd", "mlp", "dtshd", "dts-hd", "dtshd_ma", "dca-ma", "alac", "wavpack", "ape", "tta", "als", "wmalossless":
+		return true
+	case "dts", "dca":
+		return strings.HasPrefix(strings.ToLower(a.Profile), "dts-hd ma")
+	}
+	return a.Codec == "pcm" || strings.HasPrefix(a.Codec, "pcm_")
+}
+
+// lossyAudioTarget uses the streaming decoder list, including its channel limits.
+func lossyAudioTarget(caps core.ClientCaps, src *core.StreamInfo) string {
+	if len(caps.AudioCodecs) == 0 {
+		return "aac"
+	}
+	var codecs []string
+	for _, codec := range []string{"eac3", "ac3", "aac", "opus", "mp3"} {
+		if caps.SupportsAudio(codec) {
+			codecs = append(codecs, codec)
+		}
+	}
+	if len(codecs) == 0 {
+		return ""
+	}
+	caps.AudioCodecs = codecs
+	return audioTarget(caps, src)
 }
 
 // audioOnlyTarget picks the target codec for an audio-only transcode. When the
@@ -403,6 +425,18 @@ func ProfileVideoKbps(height int) int { return bitrateCeiling(height, "h264") }
 
 const clientToneMapLimitReason = "tone-map output limited by client processing budget"
 
+// PreferH264LiveRelay keeps A/53 captions when converting a UHD broadcast to
+// SDR and avoids HEVC VAAPI's caption SEI bottleneck on UHD60 broadcasts.
+// An invalid initial HEVC header can conceal the caption flag in a short probe.
+func PreferH264LiveRelay(hw core.HWAccel, info core.MediaInfo, toneMap bool) bool {
+	v := info.Video()
+	if hw.Name != AccelVAAPI || !slices.Contains(hw.Encoders, "h264_vaapi") ||
+		info.Container != "mpegts" || v == nil || v.Codec != "hevc" || (v.Width < 3840 && v.Height < 2160) {
+		return false
+	}
+	return toneMap && v.A53Captions || (v.A53Captions || v.MalformedHEVC) && v.FrameRate >= 59 && encodedRange(v) == rangeSDR
+}
+
 func bitrateCeiling(height int, codec string) int {
 	var k int
 	switch {
@@ -451,13 +485,14 @@ type issueContext struct {
 	caps         core.ClientCaps
 	heightCap    int
 	bitrateCap   int
+	sourceKbps   int
 	burn         bool
 	audioFilters []string
 }
 
 // collectIssues lists, in order, what blocks keeping the video, the audio
 // and the stream as they are.
-func collectIssues(info core.MediaInfo, v, a, sub *core.StreamInfo, ctx issueContext, original bool) (videoIssues, audioIssues, otherIssues []string) {
+func collectIssues(v, a, sub *core.StreamInfo, ctx issueContext, original bool) (videoIssues, audioIssues, otherIssues []string) {
 	caps := ctx.caps
 	if v != nil {
 		identity := strings.ToLower(caps.Platform + " " + caps.Product + " " + caps.Device)
@@ -477,7 +512,8 @@ func collectIssues(info core.MediaInfo, v, a, sub *core.StreamInfo, ctx issueCon
 		if len(caps.VideoCodecs) > 0 && !caps.SupportsVideo(v.Codec) {
 			videoIssues = append(videoIssues, fmt.Sprintf("video codec %s not supported", v.Codec))
 		}
-		if profiles := caps.VideoProfiles[v.Codec]; len(profiles) > 0 {
+		ownerDecoder := original && caps.OwnerPlayback.Video && caps.SupportsVideo(v.Codec)
+		if profiles := caps.VideoProfiles[v.Codec]; len(profiles) > 0 && !ownerDecoder {
 			supported := false
 			for _, p := range profiles {
 				if strings.EqualFold(p, v.Profile) {
@@ -488,7 +524,7 @@ func collectIssues(info core.MediaInfo, v, a, sub *core.StreamInfo, ctx issueCon
 				videoIssues = append(videoIssues, fmt.Sprintf("video profile %s not supported", v.Profile))
 			}
 		}
-		if level := caps.VideoLevels[v.Codec]; level > 0 && v.Level > level {
+		if level := caps.VideoLevels[v.Codec]; level > 0 && v.Level > level && !ownerDecoder {
 			videoIssues = append(videoIssues, fmt.Sprintf("video level %d exceeds %d", v.Level, level))
 		}
 		if ctx.heightCap > 0 && v.Height > ctx.heightCap {
@@ -496,7 +532,7 @@ func collectIssues(info core.MediaInfo, v, a, sub *core.StreamInfo, ctx issueCon
 		} else if h := caps.VideoMaxHeights[v.Codec]; h > 0 && v.Height > h {
 			videoIssues = append(videoIssues, fmt.Sprintf("%dp exceeds the client's %dp %s decoder", v.Height, h, v.Codec))
 		}
-		if r := rangeOK(v, caps); r != "" {
+		if r := rangeOK(v, caps, original); r != "" {
 			videoIssues = append(videoIssues, r)
 		}
 	}
@@ -504,8 +540,8 @@ func collectIssues(info core.MediaInfo, v, a, sub *core.StreamInfo, ctx issueCon
 	if a != nil && len(ctx.audioFilters) > 0 {
 		audioIssues = append(audioIssues, "audio processing requested")
 	}
-	if ctx.bitrateCap > 0 && info.BitrateKbps > ctx.bitrateCap {
-		otherIssues = append(otherIssues, ctx.caps.BitrateLimitReason(info.BitrateKbps, ctx.bitrateCap))
+	if ctx.bitrateCap > 0 && ctx.sourceKbps > ctx.bitrateCap {
+		otherIssues = append(otherIssues, ctx.caps.BitrateLimitReason(ctx.sourceKbps, ctx.bitrateCap))
 	}
 	if ctx.burn {
 		otherIssues = append(otherIssues, fmt.Sprintf("%s subtitles must be burned in", sub.Codec))
@@ -564,21 +600,20 @@ func encodeAudioPlan(codec string, a *core.StreamInfo, caps core.ClientCaps, cha
 	d := core.Decision{AudioCodec: codec, AudioChannels: channels}
 	applyAudioLimits(&d, a, caps)
 	ch := decisionAudioChannels(d, a)
-	kbps := audioBitrateKbps(codec, ch)
-	if d.AudioBitrateKbps > 0 {
-		kbps = min(kbps, d.AudioBitrateKbps)
-	}
+	kbps := encodedAudioKbps(d, a)
 	return audioPlan{codec: codec, channels: ch, kbps: kbps,
 		note: fmt.Sprintf("audio %s %s -> %s %dch", a.Codec, channelLabel(a), codec, ch)}
 }
 
 // planAudio is shared by remux and transcode.
-func planAudio(a *core.StreamInfo, caps core.ClientCaps, audioIssues []string, bitrateCap int, matroskaOut, segmented bool) audioPlan {
+func planAudio(a *core.StreamInfo, caps core.ClientCaps, audioIssues []string, bitrateCap int, matroskaOut, segmented bool, lossyTarget string) audioPlan {
 	if a == nil {
 		return audioPlan{copy: true}
 	}
 	var plan audioPlan
-	if len(audioIssues) == 0 && (hlsAudioOK(a.Codec) || matroskaOut && matroskaAudioOK(a.Codec, segmented)) {
+	if lossyTarget != "" {
+		plan = encodeAudioPlan(lossyTarget, a, caps, 0)
+	} else if len(audioIssues) == 0 && (hlsAudioOK(a.Codec) || matroskaOut && matroskaAudioOK(a.Codec, segmented)) {
 		plan = audioPlan{copy: true, codec: a.Codec, kbps: copiedAudioKbps(a)}
 	} else {
 		plan = encodeAudioPlan(audioTarget(caps, a), a, caps, 0)
@@ -608,6 +643,20 @@ func planAudio(a *core.StreamInfo, caps core.ClientCaps, audioIssues []string, b
 
 // segmentedAudioPlan applies audio constraints of the selected output container.
 func segmentedAudioPlan(a *core.StreamInfo, caps core.ClientCaps, opts core.DecideOptions, sourceContainer, video string, plan audioPlan) audioPlan {
+	if a != nil && caps.SegmentedSurroundOff && !caps.Download && opts.Protocol != core.ProtocolHTTP {
+		// A converted track can still end up in the codec that stalled.
+		// Keep affirmative owner codec overrides and retry with stereo AAC
+		// when the selected output would otherwise repeat that surround path.
+		refusedSurround := func(codec string) bool {
+			return core.IsSurroundAudioCodec(codec) && !caps.OwnerPlayback.SupportsAudio(codec)
+		}
+		if refusedSurround(plan.codec) || (!plan.copy && plan.codec == "aac" && refusedSurround(a.Codec)) {
+			return encodeAudioPlan("aac", a, caps, min(a.Channels, 2))
+		}
+	}
+	if opts.Protocol == core.ProtocolDASH && a != nil && !dashAudioOK(plan.codec) {
+		return encodeAudioPlan(audioTarget(dashAudioCaps(caps), a), a, caps, 0)
+	}
 	out := outputContainer(caps, opts, video, plan.codec)
 	if a != nil && plan.codec == "mp3" && out == ContainerFMP4 && caps.SupportsAudio("aac") && !caps.Download &&
 		(opts.Protocol == "" || opts.Protocol == core.ProtocolHLS) {
@@ -626,6 +675,13 @@ func segmentedAudioPlan(a *core.StreamInfo, caps core.ClientCaps, opts core.Deci
 	return plan
 }
 
+func dashAudioCaps(caps core.ClientCaps) core.ClientCaps {
+	caps.AudioCodecs = slices.DeleteFunc(slices.Clone(caps.AudioCodecs), func(codec string) bool {
+		return !dashAudioOK(codec)
+	})
+	return caps
+}
+
 func applyAudioLimits(d *core.Decision, a *core.StreamInfo, caps core.ClientCaps) {
 	if d.AudioCopy || a == nil {
 		return
@@ -640,21 +696,22 @@ func applyAudioLimits(d *core.Decision, a *core.StreamInfo, caps core.ClientCaps
 		if limit.Codec != "" && limit.Codec != "*" && limit.Codec != d.AudioCodec {
 			continue
 		}
-		switch {
-		case limit.Name == "audio.channels" && limit.Type == "upperBound":
-			if limit.Value < decisionAudioChannels(*d, a) {
-				d.AudioChannels = limit.Value
-			}
-		case limit.Name == "audio.bitrate" && limit.Type == "upperBound":
-			if d.AudioBitrateKbps == 0 || limit.Value < d.AudioBitrateKbps {
-				d.AudioBitrateKbps = limit.Value
-			}
-		case limit.Name == "audio.samplingRate" && limit.Type == "lowerBound":
-			if limit.Value > 48000 {
-				d.AudioSampleRate = limit.Value
-			}
+		if limit.Name == "audio.channels" && limit.Type == "upperBound" && limit.Value < decisionAudioChannels(*d, a) {
+			d.AudioChannels = limit.Value
 		}
 	}
+	d.AudioBitrateKbps = constrainedAudioBitrate(d.AudioCodec, d.AudioBitrateKbps, caps.AudioLimits)
+	d.AudioSampleRate = constrainedAudioRate(d.AudioCodec, d.AudioSampleRate, caps.AudioLimits)
+}
+
+func constrainedAudioBitrate(codec string, kbps int, limits []core.AudioLimit) int {
+	for _, limit := range limits {
+		if limit.Name == "audio.bitrate" && limit.Type == "upperBound" &&
+			(limit.Codec == "" || limit.Codec == "*" || limit.Codec == codec) && (kbps == 0 || limit.Value < kbps) {
+			kbps = limit.Value
+		}
+	}
+	return kbps
 }
 
 // BurnsSubtitle reports whether Decide burns sub into the video. Text
@@ -662,10 +719,20 @@ func applyAudioLimits(d *core.Decision, a *core.StreamInfo, caps core.ClientCaps
 // client cannot draw a soft text track here (BurnTextSubtitles); an image
 // subtitle is burned when asked or when the client cannot draw it.
 func BurnsSubtitle(sub core.StreamInfo, caps core.ClientCaps, opts core.DecideOptions) bool {
-	if IsImageSubtitle(sub.Codec) {
-		return opts.BurnSubtitles || !supportsSubtitle(caps, sub.Codec)
-	}
-	return opts.BurnSubtitles && opts.BurnTextSubtitles && IsTextSubtitle(sub.Codec)
+	// Legacy callers ask whether an original-file player needs burn-in
+	// before the output is negotiated.
+	return ResolveSubtitleDelivery(sub, caps, SubtitleTarget{
+		Original: opts.DirectPlay || !UsesVelaImageSubtitleDelivery(caps, sub.Codec),
+		Burn:     opts.BurnSubtitles, BurnText: opts.BurnTextSubtitles,
+	}) == SubtitleBurn
+}
+
+// UsesVelaImageSubtitleDelivery identifies bitmap formats that need a Vela
+// delivery decision. Older clients negotiate embedded playback for any bitmap
+// format, while window-aware clients use this decision for PGS and VobSub.
+func UsesVelaImageSubtitleDelivery(caps core.ClientCaps, codec string) bool {
+	return caps.Protocol == "vela" && IsImageSubtitle(codec) &&
+		(!caps.ImageSubtitleWindowsExplicit || core.ImageSubtitleWindowFormat(codec) != "")
 }
 
 // httpAudioContainer chooses an audio-only progressive HTTP container that
@@ -769,6 +836,9 @@ func httpVideoContainer(target string) string {
 }
 
 func outputContainer(caps core.ClientCaps, opts core.DecideOptions, videoCodec, audioCodec string) string {
+	if opts.Protocol == core.ProtocolDASH {
+		return ContainerFMP4
+	}
 	if opts.Protocol == core.ProtocolHTTP {
 		if videoCodec == "" {
 			return httpAudioContainer(caps, audioCodec)
@@ -781,8 +851,14 @@ func outputContainer(caps core.ClientCaps, opts core.DecideOptions, videoCodec, 
 // Decide chooses direct play, remux into HLS, or full transcode, in that
 // order of preference, and explains why in Decision.Reason.
 func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, pol Policy) core.Decision {
+	if sub := pickSubtitle(info, opts.SubtitleStream); sub != nil &&
+		ResolveSubtitleDelivery(*sub, caps, subtitleTarget(info, opts, "", true)) == SubtitleImageWindow {
+		opts.SubtitleStream = -1
+	}
+	sourceCaps := caps
 	v := info.Video()
 	a := pickAudio(info, opts.AudioStream)
+	sourceKbps, sourceVideo := sourceRates(info, v)
 	sub := pickSubtitle(info, opts.SubtitleStream)
 
 	d := core.Decision{AudioStream: -1, SubtitleStream: -1, AndroidMatroskaHLS: clientreg.HasQuirk(identityOf(caps), "plex-android-matroska-hls")}
@@ -802,18 +878,23 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		caps.QualityRuleMaxBitrateKbps = remoteCap
 	}
 	heightCap := minPositive(caps.MaxHeight, opts.MaxHeight)
-	if opts.MaxWidth > 0 && v != nil && v.Width > opts.MaxWidth && v.Height > 0 {
-		heightCap = minPositive(heightCap, max(2, (v.Height*opts.MaxWidth/v.Width)/2*2))
+	if w, h := displaySize(v); opts.MaxWidth > 0 && even(w) > opts.MaxWidth && h > 0 {
+		heightCap = minPositive(heightCap, even(h*even(opts.MaxWidth)/w))
 	}
-	burn := sub != nil && BurnsSubtitle(*sub, caps, opts)
+	burn := sub != nil && ResolveSubtitleDelivery(*sub, caps, subtitleTarget(info, opts, "", true)) == SubtitleBurn
 	if a != nil && len(opts.AudioFilters) > 0 {
 		d.AudioFilters = append([]string(nil), opts.AudioFilters...)
 	}
 
 	// What blocks keeping the video and audio as they are.
-	videoIssues, audioIssues, otherIssues := collectIssues(info, v, a, sub, issueContext{
-		caps: caps, heightCap: heightCap, bitrateCap: bitrateCap, burn: burn, audioFilters: d.AudioFilters,
+	videoIssues, audioIssues, otherIssues := collectIssues(v, a, sub, issueContext{
+		caps: caps, heightCap: heightCap, bitrateCap: bitrateCap, sourceKbps: sourceKbps, burn: burn, audioFilters: d.AudioFilters,
 	}, opts.DirectPlay)
+	widthIssue := ""
+	if v != nil && opts.MaxWidth > 0 && v.Width > opts.MaxWidth {
+		widthIssue = fmt.Sprintf("video width exceeds the %d pixel limit", opts.MaxWidth)
+		videoIssues = append(videoIssues, widthIssue)
+	}
 	containerOK := len(caps.Containers) == 0 || caps.SupportsContainer(info.Container)
 	name := clientName(caps)
 
@@ -825,13 +906,17 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	// resolution through a copy-only mux.
 	hdr10BaseWhy := hdr10BaseReason(v, caps, opts)
 	hdr10Base := hdr10BaseWhy != ""
+	convertDV := pol.DolbyVisionConversion && !opts.DisableDolbyVisionConversion && canConvertDV81(v, caps, opts)
 
-	// 1. Direct play.
-	if opts.DirectPlay && !(a != nil && opts.ForceAudioEncode) && !hdr10Base && containerOK && len(videoIssues) == 0 && len(audioIssues) == 0 && len(otherIssues) == 0 {
+	// 1. Direct play. Hold a compatible base-layer original in reserve
+	// while trying an 8.1 remux. A segmented decoder or transport limit
+	// can rule out the remux after the original has passed its own checks.
+	directOK := opts.DirectPlay && !(a != nil && opts.ForceAudioEncode) && !hdr10Base && containerOK && len(videoIssues) == 0 && len(audioIssues) == 0 && len(otherIssues) == 0
+	direct := func() core.Decision {
 		d.Kind = core.DecisionDirectPlay
 		d.VideoCopy, d.AudioCopy = !info.AudioOnly(), true
 		d.Container = info.Container
-		d.BitrateKbps = info.BitrateKbps
+		d.BitrateKbps = sourceKbps
 		if v != nil {
 			d.VideoCodec = v.Codec
 			d.MaxHeight = v.Height
@@ -840,7 +925,7 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 			d.AudioCodec = a.Codec
 		}
 		d.Reason = fmt.Sprintf("direct play: %s supports %s", name, describeSource(info, v, a))
-		if v != nil && v.DolbyVision && !supportsDVStream(caps, v) {
+		if v != nil && v.DolbyVision && !supportsDVStream(caps, v, true) {
 			if base, ok := dvBaseLayer(v); ok {
 				d.Reason += "; using compatible " + base + " base layer"
 			}
@@ -850,27 +935,45 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		}
 		return d
 	}
+	if directOK && !convertDV {
+		return direct()
+	}
 
 	// File decoding support is not necessarily the segmented player's output
 	// contract. Apply an explicit output target only after direct play was
 	// ruled out, so a valid direct-play video or soundtrack is never converted for it.
 	if len(caps.TranscodeVideoCodecs) > 0 {
 		caps.VideoCodecs = caps.TranscodeVideoCodecs
-		videoIssues, _, _ = collectIssues(info, v, a, sub, issueContext{
-			caps: caps, heightCap: heightCap, bitrateCap: bitrateCap, burn: burn, audioFilters: d.AudioFilters,
+	}
+	if convertDV || len(caps.TranscodeVideoCodecs) > 0 || (opts.DirectPlay && v != nil && v.DolbyVisionProfile == 7 && velaAndroidTVDeclaresDV7(caps)) {
+		video, videoCaps := v, caps
+		if convertDV {
+			output := OutputDV81(v)
+			video = &output
+			videoCaps.DVProfiles = []int{8}
+		}
+		videoIssues, _, _ = collectIssues(video, a, sub, issueContext{
+			caps: videoCaps, heightCap: heightCap, bitrateCap: bitrateCap, sourceKbps: sourceKbps, burn: burn, audioFilters: d.AudioFilters,
 		}, false)
+		if widthIssue != "" {
+			videoIssues = append(videoIssues, widthIssue)
+		}
 	}
 	if len(caps.TranscodeAudioCodecs) > 0 {
 		caps.AudioCodecs = caps.TranscodeAudioCodecs
 	}
 	if len(caps.TranscodeAudioCodecs) > 0 || (opts.DirectPlay && a != nil && caps.OwnerPlayback.SupportsAudio(a.Codec)) {
-		_, audioIssues, _ = collectIssues(info, v, a, sub, issueContext{
-			caps: caps, heightCap: heightCap, bitrateCap: bitrateCap, burn: burn, audioFilters: d.AudioFilters,
+		_, audioIssues, _ = collectIssues(v, a, sub, issueContext{
+			caps: caps, heightCap: heightCap, bitrateCap: bitrateCap, sourceKbps: sourceKbps, burn: burn, audioFilters: d.AudioFilters,
 		}, false)
 	}
 	if a != nil && opts.ForceAudioEncode {
 		audioIssues = append(audioIssues, "audio must be encoded to match the output profile")
 	}
+	hls := opts.Protocol == "" || opts.Protocol == core.ProtocolHLS
+	// Vela prefers lossy audio for streaming. Other clients can copy a
+	// compatible track when their decoder and output container support it.
+	preferLossy := caps.Protocol == "vela" && !caps.Download && !opts.PreserveLosslessAudio && losslessAudio(a)
 
 	// Audio-only items (music tracks, audiobooks, podcasts): never invent a
 	// video codec, resolution, or video bitrate. Respect bitrate caps, audio
@@ -886,16 +989,19 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		why = append(why, audioIssues...)
 		why = append(why, otherIssues...)
 
-		srcKbps := info.BitrateKbps
-		if srcKbps <= 0 {
-			srcKbps = a.BitrateKbps
+		var audioCodec string
+		if hls && preferLossy {
+			audioCodec = lossyAudioTarget(caps, a)
 		}
-		canCopy := opts.DirectStream && len(audioIssues) == 0 && (bitrateCap == 0 || srcKbps <= bitrateCap)
+		srcKbps := deliveryRates(info, core.Decision{AudioStream: a.Index, AudioCopy: true}).total
+		canCopy := audioCodec == "" && opts.DirectStream && len(audioIssues) == 0 && (bitrateCap == 0 || srcKbps <= bitrateCap)
 		if canCopy {
 			candContainer := outputContainer(caps, opts, "", a.Codec)
 			if opts.Protocol == core.ProtocolHTTP {
 				canCopy = audioCodecFitsHTTPContainer(candContainer, a.Codec) &&
 					!(candContainer == ContainerMatroska && a.Codec == "aac" && (info.Container == "mpegts" || info.Container == "hls" || info.Container == "aac"))
+			} else if opts.Protocol == core.ProtocolDASH {
+				canCopy = dashAudioOK(a.Codec)
 			} else {
 				canCopy = hlsAudioOK(a.Codec) || (candContainer == ContainerMatroska && matroskaAudioOK(a.Codec, !caps.Download))
 			}
@@ -906,9 +1012,6 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 				d.AudioCodec = a.Codec
 				d.Container = candContainer
 				d.BitrateKbps = srcKbps
-				if d.BitrateKbps <= 0 {
-					d.BitrateKbps = copiedAudioKbps(a)
-				}
 				parts := []string{fmt.Sprintf("audio remux (%s)", d.Container)}
 				if len(why) > 0 {
 					parts = append(parts, strings.Join(why, ", "))
@@ -919,9 +1022,14 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 			}
 		}
 
-		audioCodec := audioOnlyTarget(caps, opts, a)
+		if audioCodec == "" {
+			audioCodec = audioOnlyTarget(caps, opts, a)
+		}
 		audio := encodeAudioPlan(audioCodec, a, caps, 0)
-		ch, audioKbps := audio.channels, audio.kbps
+		if opts.Protocol == core.ProtocolDASH {
+			audio = segmentedAudioPlan(a, caps, opts, info.Container, "", audio)
+		}
+		ch := audio.channels
 		d.Kind = core.DecisionTranscode
 		d.VideoCopy = false
 		audio.apply(&d, a, caps)
@@ -932,9 +1040,7 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 			}
 			d.AudioBitrateKbps = capKbps
 		}
-		if d.AudioBitrateKbps > 0 && d.AudioBitrateKbps < audioKbps {
-			audioKbps = d.AudioBitrateKbps
-		}
+		audioKbps := encodedAudioKbps(d, a)
 		d.Container = outputContainer(caps, opts, "", d.AudioCodec)
 		d.BitrateKbps = audioKbps
 		parts := []string{fmt.Sprintf("audio transcode (%s)", d.Container)}
@@ -946,11 +1052,12 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		return d
 	}
 	// Roku supports AV1 files and DASH, but its HLS player cannot copy AV1.
-	if v != nil && opts.Protocol == core.ProtocolHLS && rokuRejectsHLSVideo(caps, v.Codec) {
+	if v != nil && (opts.Protocol == "" || opts.Protocol == core.ProtocolHLS) && rokuRejectsHLSVideo(caps, v.Codec) {
 		videoIssues = append(videoIssues, "Roku HLS does not support AV1")
 	}
-	// Segmented Matroska cannot copy TrueHD/MLP. Some players also stall
-	// on other audio their streaming target lists:
+	// Segmented Matroska cannot copy TrueHD/MLP. A streaming target can
+	// advertise DTS without a playable decoder or passthrough path. Some
+	// players also stall on other audio their streaming target lists:
 	// Plex for Android phones on copied E-AC-3, Google TV sticks on DTS
 	// (clientreg segmented-audio), or any client after a remembered stall.
 	// Progressive Matroska and downloads keep the file's audio.
@@ -977,7 +1084,7 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	}
 
 	var why []string
-	if hdr10Base {
+	if hdr10Base && !convertDV {
 		why = append(why, hdr10BaseWhy)
 	}
 	if !opts.DirectPlay {
@@ -990,30 +1097,40 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	why = append(why, audioIssues...)
 	why = append(why, otherIssues...)
 
-	// Audio plan, shared by remux and transcode.
-	// Matroska carries DTS and PCM beyond TS/fMP4 HLS. TrueHD/MLP
-	// requires file output; the client's declared target codecs still
-	// decide which supported audio can be copied (audioIssues).
-	matroskaOut := a != nil && outputContainer(caps, opts, "h264", a.Codec) == ContainerMatroska
-	audio := planAudio(a, caps, audioIssues, bitrateCap, matroskaOut, opts.Protocol != core.ProtocolHTTP && !caps.Download)
-
-	// 2. Remux: copy video into HLS.
+	// Run the same audio planner against the mux selected by each
+	// candidate: copying the source video and encoding it can select
+	// different containers.
+	planOutputAudio := func(videoCodec string, encodeVideo bool) audioPlan {
+		matroskaOut := a != nil && outputContainer(caps, opts, videoCodec, a.Codec) == ContainerMatroska
+		var lossyTarget string
+		if preferLossy && (encodeVideo || hls) {
+			lossyTarget = lossyAudioTarget(caps, a)
+		}
+		plan := planAudio(a, caps, audioIssues, bitrateCap, matroskaOut, opts.Protocol != core.ProtocolHTTP && !caps.Download, lossyTarget)
+		return segmentedAudioPlan(a, caps, opts, info.Container, videoCodec, plan)
+	}
 	videoCopyable := v == nil || (!caps.EffectiveAlwaysEncodeVideo() && len(videoIssues) == 0 && hlsVideoOK(v.Codec))
 	copyVideo := ""
 	if v != nil {
 		copyVideo = v.Codec
 	}
-	remuxAudio := segmentedAudioPlan(a, caps, opts, info.Container, copyVideo, audio)
-	if opts.DirectStream && videoCopyable && !burn && (bitrateCap == 0 || info.BitrateKbps <= bitrateCap ||
-		// only the audio pushes it over: transcoding audio may fix that
-		(!remuxAudio.copy && info.BitrateKbps-copiedAudioKbps(a)+remuxAudio.kbps <= bitrateCap)) {
+	remuxAudio := planOutputAudio(copyVideo, false)
+	copyContainer := outputContainer(caps, opts, copyVideo, remuxAudio.codec)
+	burn = sub != nil && ResolveSubtitleDelivery(*sub, caps, subtitleTarget(info, opts, copyContainer, false)) == SubtitleBurn
+	remux := d
+	remux.VideoCopy = true
+	remuxAudio.apply(&remux, a, caps)
+	remuxKbps := deliveryRates(info, remux).total
+	if opts.DirectStream && videoCopyable && !burn && (bitrateCap == 0 || remuxKbps <= bitrateCap) {
 		d.Kind = core.DecisionRemux
 		d.VideoCopy = true
 		// A client without this profile direct-plays the compatible base
 		// layer (above). Once Ether copies the stream anyway, deliver a real
 		// base-only stream: keeping the configuration and RPUs makes some
 		// players pick a Dolby Vision decoder for an HDR10 fallback (#328).
-		d.StripDolbyVision = hdr10Base || (hasHDR10Base(v, caps) && (!supportsDVStream(caps, v) || (androidClient(caps) && v.DolbyVisionProfile == 7)))
+		d.Container = copyContainer
+		d.ConvertDolbyVision = convertDV && d.Container == ContainerFMP4
+		d.StripDolbyVision = !d.ConvertDolbyVision && (hdr10Base || (hasHDR10Base(v, caps) && (!supportsDVStream(caps, v, false) || (androidClient(caps) && v.DolbyVisionProfile == 7))))
 		if d.StripDolbyVision && !hdr10Base {
 			why = append([]string{fmt.Sprintf("client lacks Dolby Vision profile %d: delivering its HDR10 base layer", v.DolbyVisionProfile)}, why...)
 		}
@@ -1022,13 +1139,9 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 			d.VideoCodec = v.Codec
 			d.MaxHeight = v.Height
 		}
-		d.Container = outputContainer(caps, opts, d.VideoCodec, remuxAudio.codec)
-		d.BitrateKbps = info.BitrateKbps
-		if !remuxAudio.copy && a != nil {
-			d.BitrateKbps = info.BitrateKbps - copiedAudioKbps(a) + remuxAudio.kbps
-		}
+		d.BitrateKbps = remuxKbps
 		parts := []string{fmt.Sprintf("remux to HLS (%s)", d.Container)}
-		if v != nil && v.DolbyVision && !supportsDVStream(caps, v) {
+		if !d.ConvertDolbyVision && v != nil && v.DolbyVision && !supportsDVStream(caps, v, false) {
 			if base, ok := dvBaseLayer(v); ok {
 				parts = append(parts, "using compatible "+base+" base layer")
 			}
@@ -1047,17 +1160,32 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		d.Reason = strings.Join(parts, "; ")
 		return d
 	}
+	if directOK {
+		return direct()
+	}
 	if !opts.DirectStream {
 		why = append(why, "direct stream not allowed by client")
 	} else if v != nil && caps.EffectiveAlwaysEncodeVideo() {
 		why = append(why, "app compatibility override requires video encoding")
+	} else if videoCopyable && !burn && bitrateCap > 0 && sourceKbps <= bitrateCap && remuxKbps > bitrateCap {
+		why = append(why, caps.BitrateLimitReason(remuxKbps, bitrateCap))
 	} else if v != nil && len(videoIssues) == 0 && !hlsVideoOK(v.Codec) {
 		why = append(why, fmt.Sprintf("video codec %s cannot be carried in HLS", v.Codec))
 	}
 
+	// Optional audio processing can move playback to a container with more
+	// restrictive video support. Keep the original path if only the filter
+	// would require video encoding.
+	if v != nil && opts.PreserveVideoForAudioFilters && len(d.AudioFilters) > 0 {
+		original := opts
+		original.AudioFilters = nil
+		if withoutFilters := Decide(info, sourceCaps, original, pol); !withoutFilters.EncodesVideo(info) {
+			return withoutFilters
+		}
+	}
+
 	// 3. Full transcode.
 	d.Kind = core.DecisionTranscode
-	d.BurnSubtitles = burn
 
 	srcH := 1080
 	srcRange := rangeSDR
@@ -1079,6 +1207,7 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		}
 	}
 	d.ToneMap = v != nil && encodedRange(v) != rangeSDR && !keepHDR
+	heightCap = minPositive(heightCap, opts.ScreenMaxHeight)
 	codecHeight := minPositive(heightCap, srcH)
 	if d.ToneMap {
 		heightCap = minPositive(heightCap, opts.ToneMapMaxHeight)
@@ -1110,9 +1239,17 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	// A per-decoder bound limits only the output codec it names.
 	heightCap = minPositive(heightCap, caps.VideoMaxHeights[codec])
 
-	audio = segmentedAudioPlan(a, caps, opts, info.Container, codec, audio)
+	audio := planOutputAudio(codec, true)
+	if a != nil && bitrateCap > 0 && audio.kbps > bitrateCap-minRungVideoKbps && audio.copy {
+		audio = encodeAudioPlan(audioTarget(caps, a), a, caps, 0)
+		audio = segmentedAudioPlan(a, caps, opts, info.Container, codec, audio)
+	}
 	audio.apply(&d, a, caps)
-	audioKbps := audio.kbps
+	if !d.AudioCopy && bitrateCap > 0 && audio.kbps > bitrateCap-minRungVideoKbps &&
+		(d.AudioCodec == "aac" || d.AudioCodec == "opus" || d.AudioCodec == "mp3") {
+		d.AudioBitrateKbps = min(audio.kbps, max(32, bitrateCap-minRungVideoKbps))
+	}
+	audioKbps := decisionAudioKbps(info, d)
 
 	videoBudget := 0
 	if bitrateCap > 0 {
@@ -1134,8 +1271,8 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	// When the source exceeds the cap, the output budget already reduces its
 	// total bitrate. A low track bitrate (e.g. stale Matroska statistics)
 	// must not shrink the target after the budget has selected a height.
-	if height == srcH && (bitrateCap == 0 || info.BitrateKbps <= bitrateCap) {
-		if src := sourceVideoKbps(info, v, a); src > 0 {
+	if height == srcH && (bitrateCap == 0 || sourceKbps <= bitrateCap) {
+		if src := sourceVideo; src > 0 {
 			if v != nil && v.Codec != codec {
 				src = src * 3 / 2
 			}
@@ -1145,12 +1282,11 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	d.VideoCodec = codec
 	d.MaxHeight = height
 	d.BitrateKbps = videoKbps + audioKbps
-	d.Container = outputContainer(caps, opts, codec, audio.codec)
-	// An encode must burn the selected bitmap track if its output cannot
-	// carry it. Progressive and segmented Matroska both map embedded tracks.
-	if opts.Protocol == core.ProtocolDASH || d.Container != ContainerMatroska {
-		d.BurnSubtitles = burn || sub != nil && IsImageSubtitle(sub.Codec)
+	if bitrateCap > 0 && d.BitrateKbps > bitrateCap {
+		why = append(why, minimumBitrateReason(d.BitrateKbps))
 	}
+	d.Container = outputContainer(caps, opts, codec, audio.codec)
+	d.BurnSubtitles = sub != nil && ResolveSubtitleDelivery(*sub, caps, subtitleTarget(info, opts, d.Container, false)) == SubtitleBurn
 
 	parts := []string{"transcode"}
 	if len(why) > 0 {
@@ -1175,26 +1311,6 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	}
 	d.Reason = strings.Join(parts, "; ")
 	return d
-}
-
-// sourceVideoKbps is the video stream's bitrate, or the total minus audio.
-func sourceVideoKbps(info core.MediaInfo, v, a *core.StreamInfo) int {
-	if v != nil && v.BitrateKbps > 0 {
-		return v.BitrateKbps
-	}
-	if info.BitrateKbps <= 0 {
-		return 0
-	}
-	n := info.BitrateKbps
-	for _, s := range info.Streams {
-		if s.Type == "audio" {
-			n -= copiedAudioKbps(&s)
-		}
-	}
-	if n <= 0 {
-		return info.BitrateKbps
-	}
-	return n
 }
 
 func channelLabel(a *core.StreamInfo) string {
@@ -1241,12 +1357,12 @@ func hdr10BaseReason(v *core.StreamInfo, caps core.ClientCaps, opts core.DecideO
 		return "Dolby Vision profile 8 carries Blu-ray signaling: delivering its HDR10 base layer"
 	}
 	if opts.DirectPlay && caps.DolbyVision && !caps.DolbyVisionBaseOnly &&
-		(caps.OwnerPlayback.DV || caps.OwnerPlayback.DVProfiles) && supportsDVStream(caps, v) {
+		(caps.OwnerPlayback.DV || caps.OwnerPlayback.DVProfiles) && supportsDVStream(caps, v, true) {
 		return ""
 	}
 	id := clientreg.Identity{Product: caps.Product, Platform: caps.Platform, Device: caps.Device, Version: caps.Version}
 	switch {
-	case !supportsDVStream(caps, v) && (androidClient(caps) || len(caps.DVProfileVariants) > 0):
+	case !supportsDVStream(caps, v, opts.DirectPlay) && (androidClient(caps) || len(caps.DVProfileVariants) > 0):
 		// Android may select an unsupported decoder (#328). A Vela
 		// declaration also limits which exact variants we can send intact.
 		return fmt.Sprintf("client lacks Dolby Vision profile %d: delivering its HDR10 base layer", v.DolbyVisionProfile)
@@ -1273,17 +1389,15 @@ func DirectPlayDolbyVisionRejection(v *core.StreamInfo, caps core.ClientCaps, op
 	if reason := hdr10BaseReason(v, caps, opts); reason != "" {
 		return reason
 	}
-	return rangeOK(v, caps)
+	return rangeOK(v, caps, opts.DirectPlay)
 }
 
 // hasHDR10Base reports a Dolby Vision HEVC stream whose compatible HDR10
 // base layer an HDR10 client can show unchanged. Profile 5 has no HDR10 base
 // and must not be stripped.
 func hasHDR10Base(v *core.StreamInfo, caps core.ClientCaps) bool {
-	if v == nil || v.Codec != "hevc" || !v.DolbyVision || v.ColorTransfer != "smpte2084" || !caps.HDR10 {
-		return false
-	}
-	if v.DolbyVisionBLPresent != nil && !*v.DolbyVisionBLPresent {
+	if v == nil || v.Codec != "hevc" || !v.DolbyVision || !caps.HDR10 ||
+		core.DolbyVisionBaseRange(v) != rangeHDR10 || v.ColorTransfer != "smpte2084" {
 		return false
 	}
 	switch v.DolbyVisionProfile {
@@ -1325,6 +1439,36 @@ func HLSVideoCopyOK(caps core.ClientCaps, codec string) bool {
 	return SegmentedVideoCopyOK(caps, codec) && !rokuRejectsHLSVideo(caps, codec)
 }
 
+// HLSOutputCodecs resolves the codecs emitted by the base HLS mux. Copied
+// tracks use their source codecs, and an absent track has an empty codec.
+func HLSOutputCodecs(q core.HLSRequest) (video, audio string) {
+	d := q.Decision
+	if v := q.Info.Video(); v != nil {
+		video = d.VideoCodec
+		if d.VideoCopy {
+			video = v.Codec
+		} else if video == "" {
+			video = "h264"
+		}
+	}
+	a := findStream(q.Info, d.AudioStream, "audio")
+	if d.AudioStream < 0 {
+		a = pickAudio(q.Info, -1)
+	}
+	if a != nil {
+		audio = d.AudioCodec
+		if d.AudioCopy {
+			audio = a.Codec
+		} else if audio == "" {
+			audio = "aac"
+		}
+	}
+	if len(q.Info.Streams) == 0 {
+		return d.VideoCodec, d.AudioCodec
+	}
+	return video, audio
+}
+
 // SegmentedAudioCopyOK reports whether codec may be copied into this
 // client's segmented output: its streaming target lists it, when it declares
 // one, the muxer supports it, and neither the client registry nor a
@@ -1339,6 +1483,12 @@ func SegmentedAudioCopyOK(caps core.ClientCaps, codec string) bool {
 func segmentedAudioRefused(caps core.ClientCaps, codec string) bool {
 	if codec == "truehd" || codec == "mlp" {
 		return true
+	}
+	if caps.SegmentedDTSOff && !caps.OwnerPlayback.SupportsAudio(codec) {
+		switch codec {
+		case "dts", "dca", "dtshd", "dts-hd", "dca-ma", "dtshd_ma":
+			return true
+		}
 	}
 	if HLSContainer(caps, "", codec) == ContainerMatroska && !matroskaAudioOK(codec, true) {
 		return true
@@ -1356,10 +1506,21 @@ func androidClient(caps core.ClientCaps) bool {
 	return strings.Contains(identity, "android") || strings.Contains(identity, "shield") || strings.Contains(identity, "google tv")
 }
 
+// Vela's Android TV player handles profile 7 before it reaches the decoder.
+// Exact variants come from the player only if the registry and owner leave
+// the profile list unset.
+func velaAndroidTVDeclaresDV7(caps core.ClientCaps) bool {
+	switch strings.ToLower(strings.TrimSpace(caps.Platform)) {
+	case "androidtv", "android-tv", "android tv":
+		return caps.Protocol == "vela" && !caps.DolbyVisionBaseOnly && slices.Contains(caps.DVProfileVariants, "7")
+	}
+	return false
+}
+
 // A profile number alone does not describe an Android decoder's input. In
 // particular profile 8.4 is HLG, unlike the HDR10-compatible 8.1 supported by
 // Shield. Unknown variants must be converted rather than copied with DV tags.
-func supportsDVStream(caps core.ClientCaps, v *core.StreamInfo) bool {
+func supportsDVStream(caps core.ClientCaps, v *core.StreamInfo, original bool) bool {
 	if !SupportsDVProfile(caps, v.DolbyVisionProfile) {
 		return false
 	}
@@ -1384,7 +1545,7 @@ func supportsDVStream(caps core.ClientCaps, v *core.StreamInfo) bool {
 	case 5:
 		return v.DolbyVisionELPresent == nil || !*v.DolbyVisionELPresent
 	case 7:
-		return caps.DVProfilesForced &&
+		return (caps.DVProfilesForced || (original && velaAndroidTVDeclaresDV7(caps))) &&
 			v.DolbyVisionCompatibilityID == 6 &&
 			(v.DolbyVisionBLPresent == nil || *v.DolbyVisionBLPresent)
 	case 8:

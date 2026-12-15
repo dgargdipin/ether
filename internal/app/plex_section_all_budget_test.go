@@ -151,7 +151,8 @@ FROM seq`,
 		mk := int64(core.MovieKey(i))
 		sk := int64(core.ShowKey(i))
 		if _, err := tx.ExecContext(ctx, `INSERT INTO ratings_cache(item_key,provider,value,updated) VALUES(?,'mdblist',?,?),(?,'mdblist',?,?)`,
-			mk, badgesJSON, now.Unix(), sk, badgesJSON, now.Unix()); err != nil {
+			mk, fmt.Sprintf(`{"source":{"tmdb":%d,"type":"movie"},"badges":%s}`, i, badgesJSON), now.Unix(),
+			sk, fmt.Sprintf(`{"source":{"tmdb":%d,"type":"show"},"badges":%s}`, i, badgesJSON), now.Unix()); err != nil {
 			tx.Rollback()
 			t.Fatal(err)
 		}

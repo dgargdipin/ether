@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // byteRange is one satisfiable range of a representation.
@@ -68,33 +69,30 @@ func parseRange(h string, size int64) ([]byteRange, error) {
 		first, last = strings.TrimSpace(first), strings.TrimSpace(last)
 		if first == "" {
 			// Suffix range: the last N bytes.
-			n, err := parseDigits(last)
+			suffix, err := rangeDigits(last)
 			if err != nil {
 				return nil, errRangeInvalid
 			}
-			if n == 0 || size == 0 {
+			n := min(rangeOffset(suffix), size)
+			if n == 0 {
 				continue // unsatisfiable on its own
-			}
-			if n > size {
-				n = size
 			}
 			out = append(out, byteRange{size - n, n})
 			continue
 		}
-		start, err := parseDigits(first)
+		first, err := rangeDigits(first)
 		if err != nil {
 			return nil, errRangeInvalid
 		}
 		end := size - 1
 		if last != "" {
-			e, err := parseDigits(last)
-			if err != nil || e < start {
+			last, err = rangeDigits(last)
+			if err != nil || decimalLess(last, first) {
 				return nil, errRangeInvalid
 			}
-			if e < end {
-				end = e
-			}
+			end = min(end, rangeOffset(last))
 		}
+		start := rangeOffset(first)
 		if start >= size {
 			continue // unsatisfiable on its own
 		}
@@ -109,25 +107,48 @@ func parseRange(h string, size int64) ([]byteRange, error) {
 	return out, nil
 }
 
-func parseDigits(s string) (int64, error) {
+// Normalize decimal offsets before comparing them. They can be larger than
+// int64, and even two out-of-bounds offsets must still be in ascending order.
+func rangeDigits(s string) (string, error) {
 	if s == "" {
-		return 0, errRangeInvalid
+		return "", errRangeInvalid
 	}
 	for _, c := range s {
 		if c < '0' || c > '9' {
-			return 0, errRangeInvalid
+			return "", errRangeInvalid
 		}
 	}
-	return strconv.ParseInt(s, 10, 64)
+	return strings.TrimLeft(s, "0"), nil
 }
 
-// ifRangeMatches evaluates an If-Range precondition (RFC 9110 13.1.5). An
-// entity tag must match strongly; a date must equal Last-Modified exactly.
-func ifRangeMatches(v, etag string, modTime time.Time) bool {
-	v = strings.TrimSpace(v)
-	switch {
-	case v == "":
+func decimalLess(a, b string) bool {
+	if len(a) != len(b) {
+		return len(a) < len(b)
+	}
+	return a < b
+}
+
+// Saturating past MaxInt64 is enough for sizing a range. Even a
+// MaxInt64-sized representation ends at byte MaxInt64-1.
+func rangeOffset(digits string) int64 {
+	if digits == "" {
+		return 0
+	}
+	offset, _ := strconv.ParseInt(digits, 10, 64)
+	return offset
+}
+
+// An absent If-Range allows Range. A present validator must be a single
+// strong tag or a date that exactly matches Last-Modified.
+func ifRangeMatches(values []string, etag string, modTime time.Time) bool {
+	if len(values) == 0 {
 		return true
+	}
+	if len(values) != 1 {
+		return false
+	}
+	v := strings.TrimSpace(values[0])
+	switch {
 	case strings.HasPrefix(v, "W/"):
 		return false // weak tags never match for ranges
 	case strings.HasPrefix(v, `"`):
@@ -158,7 +179,18 @@ type lazyHeaderWriter struct {
 	wrote  bool
 }
 
+// Flush forwards copyRange's flush after its first write. Before any
+// write it does nothing: a zero-byte failure may still change the status.
+func (l *lazyHeaderWriter) Flush() {
+	if f, ok := l.w.(http.Flusher); ok && l.wrote {
+		f.Flush()
+	}
+}
+
 func (l *lazyHeaderWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if !l.wrote {
 		l.wrote = true
 		l.w.WriteHeader(l.status)
@@ -177,49 +209,82 @@ func serveSingleRangeBody(w http.ResponseWriter, r *http.Request, status int, st
 	}
 	lw := &lazyHeaderWriter{w: w, status: status}
 	err := body(lw, start, length)
-	if !lw.wrote {
-		if err == nil {
+	if lw.wrote || err == nil || errors.Is(err, context.Canceled) && r.Context().Err() == nil {
+		if !lw.wrote {
+			// A superseded single read ends the advertised representation early.
 			w.WriteHeader(status)
-			return nil
 		}
-		if r.Context().Err() != nil {
-			if r.Header.Get("Range") != "" {
-				h := w.Header()
-				h.Del("Content-Range")
-				h.Del("Content-Length")
-				h.Set("Cache-Control", "no-store")
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}
-			return err
-		}
-		if errors.Is(err, context.Canceled) {
-			// A superseded read ends its already-advertised representation
-			// early without reporting that the source itself failed.
-			w.WriteHeader(status)
-			return err
-		}
-		h := w.Header()
-		h.Del("Content-Range")
-		h.Del("Content-Length")
-		h.Set("Cache-Control", "no-store")
-		if errors.Is(err, errStartupSourceUnavailable) {
-			http.Error(w, errStartupSourceUnavailable.Error(), http.StatusBadGateway)
-			return err
-		}
-		if errors.Is(err, errEndResponse) {
-			http.Error(w, "source changed; restart playback", http.StatusConflict)
-			return err
-		}
-		if errors.Is(err, core.ErrOriginalLost) {
-			h.Set("X-Ether-Playback-Error", "original_lost")
-			w.WriteHeader(http.StatusConflict)
-			return err
-		}
-		h.Set("Retry-After", "2")
-		http.Error(w, "media source temporarily unavailable", http.StatusServiceUnavailable)
 		return err
 	}
+	writeUncommittedRangeError(w, r, err)
 	return err
+}
+
+func writeUncommittedRangeError(w http.ResponseWriter, r *http.Request, err error) {
+	h := w.Header()
+	h.Del("Content-Range")
+	h.Del("Content-Length")
+	h.Del("Content-Type")
+	h.Set("Cache-Control", "no-store")
+	if r.Context().Err() != nil {
+		if r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		return
+	}
+	language := r.Header.Get("Accept-Language")
+	if code, status, message := frontend.PlaybackSourceProblem(err, language); code == frontend.PlaybackCapacityCode {
+		h.Set("X-Ether-Media-Error", code)
+		h.Set("Retry-After", "5")
+		http.Error(w, message, status)
+		return
+	}
+	if until := core.SourceRetryAt(err); until.After(time.Now()) {
+		seconds := (time.Until(until) + time.Second - 1) / time.Second
+		h.Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+		if !frontend.WritePlaybackSourceProblem(w, err, language) {
+			http.Error(w, frontend.PlaybackUnavailableMessage(language), http.StatusServiceUnavailable)
+		}
+		return
+	}
+	switch {
+	case errors.Is(err, errStartupSourceUnavailable):
+		http.Error(w, errStartupSourceUnavailable.Error(), http.StatusBadGateway)
+	case errors.Is(err, errEndResponse):
+		h.Del("ETag")
+		h.Del("Last-Modified")
+		http.Error(w, "source changed; restart playback", http.StatusConflict)
+	case errors.Is(err, core.ErrOriginalLost):
+		h.Set("X-Ether-Playback-Error", "original_lost")
+		w.WriteHeader(http.StatusConflict)
+	default:
+		h.Set("Retry-After", "2")
+		http.Error(w, "media source temporarily unavailable", http.StatusServiceUnavailable)
+	}
+}
+
+// multipartRangeWriter starts a MIME part only when media is ready to write.
+type multipartRangeWriter struct {
+	multipart *multipart.Writer
+	header    textproto.MIMEHeader
+	part      io.Writer
+	remaining int64
+}
+
+func (p *multipartRangeWriter) Write(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if p.part == nil {
+		part, err := p.multipart.CreatePart(p.header)
+		if err != nil {
+			return 0, err
+		}
+		p.part = part
+	}
+	n, err := p.part.Write(b)
+	p.remaining -= int64(n)
+	return n, err
 }
 
 // serveRepresentation answers GET and HEAD with full Range and If-Range
@@ -245,12 +310,13 @@ func serveRepresentation(w http.ResponseWriter, r *http.Request, rep representat
 	}
 
 	policy, _ := core.RangeResponseFrom(r.Context())
-	if policy.StrictRanges && r.Header.Get("Range") != "" && !ifRangeMatches(r.Header.Get("If-Range"), rep.etag, rep.modTime) {
-		http.Error(w, "source validator changed", http.StatusPreconditionFailed)
-		return nil
-	}
 	var ranges []byteRange
-	if rh := r.Header.Get("Range"); rh != "" && ifRangeMatches(r.Header.Get("If-Range"), rep.etag, rep.modTime) {
+	if rh := r.Header.Get("Range"); rh != "" && !ifRangeMatches(r.Header.Values("If-Range"), rep.etag, rep.modTime) {
+		if policy.StrictRanges {
+			http.Error(w, "source validator changed", http.StatusPreconditionFailed)
+			return nil
+		}
+	} else if rh != "" {
 		rs, err := parseRange(rh, rep.size)
 		switch {
 		case errors.Is(err, errRangeUnsatisfiable) || (policy.StrictRanges && err != nil):
@@ -276,26 +342,39 @@ func serveRepresentation(w http.ResponseWriter, r *http.Request, rep representat
 		return serveSingleRangeBody(w, r, http.StatusPartialContent, br.start, br.length, rep.deferStatusOnZeroRead, rep.body)
 	}
 
-	mw := multipart.NewWriter(w)
+	lw := &lazyHeaderWriter{w: w, status: http.StatusPartialContent}
+	mw := multipart.NewWriter(lw)
 	h.Set("Content-Type", "multipart/byteranges; boundary="+mw.Boundary())
 	h.Del("Content-Length")
-	w.WriteHeader(http.StatusPartialContent)
 	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusPartialContent)
 		return nil
 	}
 	for _, br := range ranges {
-		pw, err := mw.CreatePart(textproto.MIMEHeader{
-			"Content-Type":  {ctype},
-			"Content-Range": {br.contentRange(rep.size)},
-		})
-		if err != nil {
-			return err
+		part := &multipartRangeWriter{
+			multipart: mw,
+			header: textproto.MIMEHeader{
+				"Content-Type":  {ctype},
+				"Content-Range": {br.contentRange(rep.size)},
+			},
+			remaining: br.length,
 		}
-		if err := rep.body(pw, br.start, br.length); err != nil {
+		err := rep.body(part, br.start, br.length)
+		if err == nil && part.remaining != 0 {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			if lw.wrote {
+				panic(http.ErrAbortHandler)
+			}
+			writeUncommittedRangeError(w, r, err)
 			return err
 		}
 	}
-	return mw.Close()
+	if err := mw.Close(); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	return nil
 }
 
 // sourceMIME returns a MediaSource's declared MIME type when it implements
@@ -484,12 +563,8 @@ func isNonAVDocumentSource(src core.MediaSource) bool {
 	return false
 }
 
-// spliceable reports whether a container tolerates a byte stream switching
-// to a different file mid-response. Only MPEG-TS does: it is a sequence of
-// self-contained 188-byte packets with in-band codec parameters, so a
-// demuxer resynchronises on the next sync byte. Matroska, MP4 and AVI carry
-// codec setup and seek tables in headers the client already parsed.
-func spliceable(container, name string) bool {
+// isTransportStream recognizes MPEG-TS containers and their BDAV variants.
+func isTransportStream(container, name string) bool {
 	switch strings.ToLower(container) {
 	case "mpegts", "ts", "m2ts":
 		return true

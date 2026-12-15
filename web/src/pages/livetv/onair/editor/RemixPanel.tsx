@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../../../components/ConsoleImage";
 import { useEffect, useRef, useState } from "react";
 import { Button, Input, Popover, Switch } from "@braedonsaunders/appkit-ui";
 import {
@@ -429,7 +430,7 @@ function RemixControl({
       <div className="space-y-2">
         <p className="text-sm">{t(c.label)}</p>
         {c.value ? (
-          <img
+          <ConsoleImage
             className="h-20 object-contain"
             alt={t(c.label)}
             src={studio.thumb(String(c.value))}
@@ -525,7 +526,11 @@ function LogoPreview({ logo }: { logo: string }) {
   return (
     <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border bg-bg-subtle p-2">
       {asset && src ? (
-        <img src={src} alt={t("Current logo")} className="max-h-full max-w-full object-contain" />
+        <ConsoleImage
+          src={src}
+          alt={t("Current logo")}
+          className="max-h-full max-w-full object-contain"
+        />
       ) : (
         <span className="text-2xl font-semibold tracking-wide" aria-label={t("Monogram preview")}>
           {logo || <Sparkles size={24} className="text-fg-subtle" />}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -28,6 +29,8 @@ const (
 type QualityImport struct {
 	Profile   core.QualityProfile `json:"profile"`
 	FormatIDs map[string]string   `json:"formatIds"`
+	// formatScores holds the guide profile's own scores, keyed by format ID.
+	formatScores map[string]int
 	// TrashID is the profile's TRaSH ID, which its default format groups
 	// are keyed by.
 	TrashID string `json:"trashId,omitempty"`
@@ -117,14 +120,14 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	}
 	seenQuality := map[string]bool{}
 	skipped := map[string]bool{}
-	add := func(name string) (core.Source, bool) {
-		q, source, height, ok := parseImportedQuality(name)
+	add := func(name string) string {
+		q, _, height, ok := parseImportedQuality(name)
 		if !ok {
 			if !skipped[name] {
 				skipped[name] = true
 				imp.Skipped = append(imp.Skipped, name)
 			}
-			return "", false
+			return ""
 		}
 		if imp.App == "" {
 			if strings.HasPrefix(name, "Remux-") {
@@ -133,50 +136,60 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 				imp.App = AppSonarr
 			}
 		}
-		if !seenQuality[q] {
-			seenQuality[q] = true
-			p.AllowedQualities = append(p.AllowedQualities, q)
+		if seenQuality[q] {
+			return ""
 		}
+		seenQuality[q] = true
+		p.AllowedQualities = append(p.AllowedQualities, q)
 		p.MaxHeight = max(p.MaxHeight, height)
 		if p.MinHeight == 0 || height < p.MinHeight {
 			p.MinHeight = height
 		}
-		return source, true
+		return q
 	}
 	// Starr ranks the top item highest; qualities grouped together rank
 	// equally.
-	for _, raw := range native.Items {
+	for i, raw := range native.Items {
 		var item struct {
 			Name    string            `json:"name"`
 			Allowed bool              `json:"allowed"`
 			Items   []json.RawMessage `json:"items"`
 		}
-		if json.Unmarshal(raw, &item) != nil || !item.Allowed {
+		if err := json.Unmarshal(raw, &item); err != nil || (strings.TrimSpace(item.Name) == "" && len(item.Items) == 0) {
+			return QualityImport{}, qualityEntryError{entry: i + 1}
+		}
+		if !item.Allowed {
 			continue
 		}
 		names := []string{item.Name}
 		if len(item.Items) > 0 {
 			names = names[:0]
-			for _, child := range item.Items {
+			for j, child := range item.Items {
 				var name string
 				if json.Unmarshal(child, &name) != nil {
 					var obj struct {
-						Name string `json:"name"`
+						Name    string `json:"name"`
+						Allowed *bool  `json:"allowed"`
 					}
-					if json.Unmarshal(child, &obj) != nil {
+					if err := json.Unmarshal(child, &obj); err != nil {
+						return QualityImport{}, qualityEntryError{entry: i + 1, member: j + 1}
+					}
+					if obj.Allowed != nil && !*obj.Allowed {
 						continue
 					}
 					name = obj.Name
+				}
+				if strings.TrimSpace(name) == "" {
+					return QualityImport{}, qualityEntryError{entry: i + 1, member: j + 1}
 				}
 				names = append(names, name)
 			}
 		}
 		var order []string
 		for _, name := range names {
-			if q, _, _, ok := parseImportedQuality(name); ok && !slices.Contains(order, q) {
+			if q := add(name); q != "" {
 				order = append(order, q)
 			}
-			add(name)
 		}
 		if len(order) > 0 {
 			p.QualityOrder = append(p.QualityOrder, core.QualityItem{Name: strings.TrimSpace(item.Name), Qualities: order})
@@ -194,8 +207,7 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 		p.AllowHDR, p.AllowDolbyVision = true, true
 	}
 	if len(imp.Skipped) > 0 {
-		imp.Warnings = append(imp.Warnings, fmt.Sprintf("Left out %s: Ether has no equivalent for %s.",
-			strings.Join(imp.Skipped, ", "), plural(len(imp.Skipped), "this quality", "these qualities")))
+		imp.Warnings = append(imp.Warnings, skippedQualitiesWarning(imp.Skipped))
 	}
 	if native.UpgradeAllowed || len(bytes.TrimSpace(native.Cutoff)) > 0 || native.CutoffFormatScore != 0 || native.MinUpgradeFormatScore != 0 {
 		imp.Warnings = append(imp.Warnings, "Upgrade and cutoff settings are left out: Ether picks the best release each time a title plays, so there is nothing to upgrade.")
@@ -218,6 +230,34 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	}
 	imp.Profile = p
 	return imp, nil
+}
+
+// qualityEntryError identifies the bad entry using the order in the guide.
+type qualityEntryError struct {
+	entry  int
+	member int
+}
+
+func (e qualityEntryError) message() (string, []string) {
+	args := []string{"entry", strconv.Itoa(e.entry)}
+	if e.member == 0 {
+		return extend.T("Could not read quality entry {entry}.").Source, args
+	}
+	return extend.T("Could not read member {member} in quality entry {entry}.").Source,
+		append(args, "member", strconv.Itoa(e.member))
+}
+
+func (e qualityEntryError) Error() string {
+	source, args := e.message()
+	for i := 0; i < len(args); i += 2 {
+		source = strings.ReplaceAll(source, "{"+args[i]+"}", args[i+1])
+	}
+	return source
+}
+
+func skippedQualitiesWarning(skipped []string) string {
+	return fmt.Sprintf("Left out %s: Ether has no equivalent for %s.",
+		strings.Join(skipped, ", "), plural(len(skipped), "this quality", "these qualities"))
 }
 
 // parseImportedQuality maps a Starr quality name ("WEBDL-1080p", Radarr's
@@ -257,7 +297,7 @@ func parseImportedQuality(name string) (q string, source core.Source, height int
 }
 
 func releaseQuality(info core.ReleaseInfo) string {
-	height := info.Height
+	height := info.ResolutionTier()
 	if height == 0 && info.Source == core.SourceDVD {
 		height = 480 // a DVD rip names no resolution; Starr's DVD quality is 480
 	}
@@ -277,7 +317,7 @@ func qualityGateMatch(gate string, info core.ReleaseInfo) bool {
 	if err != nil {
 		return false
 	}
-	return info.Height == 0 || info.Height == height
+	return info.Height == 0 || info.MatchesResolution(height)
 }
 
 func knownLanguageName(name string) bool {
@@ -380,7 +420,7 @@ func formatScore(f core.CustomFormat, set string) int {
 // make the scoring configuration invalid.
 func PlanQualityImport(imp QualityImport, app string, found map[string]core.CustomFormat, cfg config.Config) QualityImportPlan {
 	plan := QualityImportPlan{Source: imp.Source, App: app, ProfileID: imp.ProfileID, TrashID: imp.TrashID,
-		Profile: imp.Profile, ScoreSet: imp.ScoreSet, Skipped: imp.Skipped,
+		Profile: cloneImportedProfile(imp.Profile), ScoreSet: imp.ScoreSet, Skipped: imp.Skipped,
 		Formats: []ImportFormat{}, Warnings: append([]string{}, imp.Warnings...)}
 	if plan.Skipped == nil {
 		plan.Skipped = []string{}
@@ -428,7 +468,9 @@ func PlanQualityImport(imp QualityImport, app string, found map[string]core.Cust
 			f.Status, f.Reason = FormatMissing, "Not found in TRaSH Guides"
 		}
 		if f.Status == FormatPresent || f.Status == FormatAdd || fetched {
-			if fetched {
+			if score, ok := imp.formatScores[id]; ok {
+				f.Score = score
+			} else if fetched {
 				f.Score = formatScore(def, imp.ScoreSet)
 			} else {
 				f.Score = formatScore(have, imp.ScoreSet)
@@ -442,7 +484,7 @@ func PlanQualityImport(imp QualityImport, app string, found map[string]core.Cust
 		}
 		plan.Formats = append(plan.Formats, f)
 	}
-	if len(existing)+len(plan.Definitions) > 1000 {
+	if len(existing)+plan.Added() > 1000 {
 		plan.Warnings = append(plan.Warnings, "Ether keeps at most 1,000 custom formats; remove some under a quality profile's custom format definitions before importing this profile.")
 	}
 	slices.SortStableFunc(plan.Formats, func(a, b ImportFormat) int {
@@ -479,6 +521,9 @@ func PlanQualityImport(imp QualityImport, app string, found map[string]core.Cust
 	}
 	if len(imp.FormatIDs) > 0 && len(scores) == 0 {
 		plan.Unusable = "None of this profile's custom formats can be imported."
+	}
+	if core.QualityOrderError(plan.Profile.QualityOrder) != "" {
+		plan.Unusable = extend.T("This profile has a quality order Ether can't use.").Source
 	}
 	if min := plan.Profile.MinCustomFormatScore; min != nil && *min > bestPossible {
 		plan.MinimumWarning = fmt.Sprintf("This profile prefers a custom format score of at least %d, but its importable formats can score at most %d. Ether will use the best available release while keeping hard rules.", *min, bestPossible)
@@ -557,7 +602,7 @@ func (p QualityImportPlan) Apply(c *config.Config, name string) error {
 	for _, f := range c.Resolver.CustomFormats {
 		have[formatID(f)] = true
 	}
-	prof := p.Profile
+	prof := cloneImportedProfile(p.Profile)
 	prof.Name = name
 	if p.Source != "" {
 		prof.Import = &core.ProfileImport{
@@ -573,16 +618,6 @@ func (p QualityImportPlan) Apply(c *config.Config, name string) error {
 	} else {
 		prof.Import = nil
 	}
-	prof.AllowedQualities = slices.Clone(prof.AllowedQualities)
-	prof.QualityOrder = config.CloneQualityOrder(prof.QualityOrder)
-	prof.PreferredLanguages = slices.Clone(prof.PreferredLanguages)
-	if prof.MinCustomFormatScore != nil {
-		v := *prof.MinCustomFormatScore
-		prof.MinCustomFormatScore = &v
-	}
-	// A format a profile does not list scores 0 for it, as in Radarr and
-	// Sonarr, so adding the pack's formats changes no other profile.
-	scores := maps.Clone(prof.CustomFormatScores)
 	for _, f := range p.Definitions {
 		id := formatID(f)
 		if id == "" || have[id] {
@@ -594,9 +629,7 @@ func (p QualityImportPlan) Apply(c *config.Config, name string) error {
 		}
 		c.Resolver.CustomFormats = append(c.Resolver.CustomFormats, f)
 	}
-	if len(scores) > 0 {
-		prof.CustomFormatScores = scores
-	} else {
+	if len(prof.CustomFormatScores) == 0 {
 		prof.CustomFormatScores = nil
 	}
 	c.Quality.Profiles = append(c.Quality.Profiles, prof)

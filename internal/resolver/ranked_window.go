@@ -38,6 +38,21 @@ type RankedWindowOutcome[R any] struct {
 	Result R
 	// Err is non-nil when ctx was cancelled before any candidate won.
 	Err error
+
+	// LeadAge is how long the lead's grace had run when the window decided,
+	// counted from its grace origin (GraceStart, or its start).
+	LeadAge time.Duration
+	// Waited is how long the winner waited after it was healthy, or, when
+	// the lead won, how long the first healthy backup waited for it.
+	Waited time.Duration
+	// Immediate is set when ImmediateOvertake let the winner pass the lead.
+	Immediate bool
+	// Early is set when an equivalent backup won before the lead's grace,
+	// counted from its own start, would have let it: through GraceStart or
+	// ReadyCap.
+	Early bool
+	// Capped is set when ReadyCap, not the grace, ended the lead's wait.
+	Capped bool
 }
 
 // RankedWindowConfig configures RunRankedWindow.
@@ -53,6 +68,10 @@ type RankedWindowConfig[R any] struct {
 	// backup overtakes it or a stalled lead yields an extra slot (defaults to
 	// RankedSourceGrace).
 	Grace time.Duration
+	// GraceFor, when non-nil and returning a positive duration, replaces Grace
+	// for the pair (lead, other): how long lead may stay in flight before
+	// other overtakes it. Used to hold a better-quality lead longer.
+	GraceFor func(lead, other int) time.Duration
 
 	// Run executes candidate i in its own goroutine. finalWave is true when
 	// i >= Count-Width.
@@ -84,6 +103,20 @@ type RankedWindowConfig[R any] struct {
 	// AdjustStart, when non-nil, may backdate candidate i's start time (for
 	// example when descriptor preparation already consumed part of its grace).
 	AdjustStart func(i int, now time.Time) time.Time
+	// GraceStart, when non-nil, may return an earlier origin for candidate
+	// i's overtake grace than its start (for example when the Play's source
+	// discovery began), so a lead that starts late gets no fresh grace. It
+	// only decides when an already healthy equivalent backup may win; slot
+	// capacity and grab hedges still count from the start.
+	GraceStart func(i int) time.Time
+	// ReadyCap, when non-nil and positive, caps how long lead may still hold
+	// a healthy equivalent backup: the backup wins at the earlier of the
+	// lead's grace end and its own ready time plus ReadyCap(lead).
+	ReadyCap func(lead int) time.Duration
+	// EarlyEquivalent, when non-nil, must also hold for a backup to use
+	// GraceStart or ReadyCap; any other equivalent backup waits the grace
+	// counted from the lead's start, as without them.
+	EarlyEquivalent func(lead, other int) bool
 	// BeforeLaunch, when non-nil, runs in the coordinator goroutine before
 	// capacity and grab-hedge checks for candidate next.
 	BeforeLaunch func(lead, next, inflight int, leadStarted time.Time, leadDone bool) (action LaunchAction, holdUntil time.Time)
@@ -93,6 +126,11 @@ type RankedWindowConfig[R any] struct {
 	// OnResult, when non-nil, runs in the coordinator goroutine when candidate
 	// i finishes while ctx is still live.
 	OnResult func(i int, r R)
+	// OnReadyWaiting, when non-nil, runs in the coordinator goroutine once
+	// for each candidate that succeeded while the window still waits on the
+	// better-ranked lead. It must not block, and it cannot change which
+	// candidate wins.
+	OnReadyWaiting func(lead, ready int, r R)
 	// OnDrop, when non-nil, runs during teardown (after cancelling in-flight
 	// workers and joining all worker goroutines) once for every completed
 	// non-winning result. recorded is true if OnResult was already called for
@@ -141,8 +179,11 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 	var wg sync.WaitGroup
 	results := make(chan rankedItem[R], limit)
 	startedAt := make([]time.Time, limit)
+	graceFrom := make([]time.Time, limit)
+	readyAt := make([]time.Time, limit)
 	done := make([]*R, limit)
 	skipped := make([]bool, limit)
+	readyNoted := make([]bool, limit)
 	var dropped []rankedItem[R]
 	winner := -1
 
@@ -188,6 +229,12 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 			now = cfg.AdjustStart(i, now)
 		}
 		startedAt[i] = now
+		graceFrom[i] = now
+		if cfg.GraceStart != nil {
+			if gs := cfg.GraceStart(i); !gs.IsZero() && gs.Before(now) {
+				graceFrom[i] = gs
+			}
+		}
 		if cfg.OnLaunch != nil {
 			cfg.OnLaunch(i)
 		}
@@ -197,6 +244,14 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 			defer wg.Done()
 			results <- rankedItem[R]{index: i, res: cfg.Run(workCtx, i, finalWave)}
 		}()
+	}
+	graceOf := func(lead, other int) time.Duration {
+		if cfg.GraceFor != nil {
+			if g := cfg.GraceFor(lead, other); g > 0 {
+				return g
+			}
+		}
+		return grace
 	}
 	// stalled reports whether the lead is still running past its grace, so that
 	// a healthy equivalent backup would already be allowed to win.
@@ -295,6 +350,7 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 			cfg.OnResult(item.index, res)
 		}
 		if cfg.Succeeded(res) {
+			readyAt[item.index] = time.Now()
 			return
 		}
 		if cfg.IgnoreFailure != nil && cfg.IgnoreFailure(res) {
@@ -336,7 +392,13 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 		for lead < limit && (skipped[lead] || done[lead] != nil) {
 			if !skipped[lead] && cfg.Succeeded(*done[lead]) {
 				winner = lead
-				return RankedWindowOutcome[R]{Winner: lead, Lead: lead, Result: *done[lead]}
+				out := RankedWindowOutcome[R]{Winner: lead, Lead: lead, Result: *done[lead], LeadAge: time.Since(graceFrom[lead])}
+				for k := lead + 1; k < limit; k++ {
+					if !readyAt[k].IsZero() {
+						out.Waited = max(out.Waited, time.Since(readyAt[k]))
+					}
+				}
+				return out
 			}
 			lead++
 		}
@@ -352,6 +414,13 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 		}
 		// A healthy later candidate may overtake a lead still running.
 		age := time.Since(startedAt[lead])
+		// The overtake grace may count from an earlier origin (GraceStart),
+		// and a healthy equivalent backup may cap what is left (ReadyCap).
+		graceAge := time.Since(graceFrom[lead])
+		readyCap := time.Duration(0)
+		if cfg.ReadyCap != nil {
+			readyCap = cfg.ReadyCap(lead)
+		}
 		var wait time.Duration = -1
 		for k := lead + 1; k < limit; k++ {
 			r := done[k]
@@ -361,15 +430,32 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 			switch {
 			case cfg.ImmediateOvertake != nil && cfg.ImmediateOvertake(lead, k):
 				winner = k
-				return RankedWindowOutcome[R]{Winner: k, Lead: lead, Result: *r}
+				return RankedWindowOutcome[R]{Winner: k, Lead: lead, Result: *r, LeadAge: graceAge, Waited: time.Since(readyAt[k]), Immediate: true}
 			case equiv(lead, k):
-				if age >= grace {
-					winner = k
-					return RankedWindowOutcome[R]{Winner: k, Lead: lead, Result: *r}
+				pairAge, pairCap := graceAge, readyCap
+				if cfg.EarlyEquivalent != nil && !cfg.EarlyEquivalent(lead, k) {
+					pairAge, pairCap = age, 0
 				}
-				if left := grace - age; wait < 0 || left < wait {
+				pairGrace := graceOf(lead, k)
+				left := pairGrace - pairAge
+				capped := false
+				if pairCap > 0 {
+					if capLeft := pairCap - time.Since(readyAt[k]); capLeft < left {
+						left, capped = capLeft, true
+					}
+				}
+				if left <= 0 {
+					winner = k
+					return RankedWindowOutcome[R]{Winner: k, Lead: lead, Result: *r, LeadAge: pairAge, Waited: time.Since(readyAt[k]),
+						Early: age < pairGrace, Capped: capped}
+				}
+				if wait < 0 || left < wait {
 					wait = left
 				}
+			}
+			if cfg.OnReadyWaiting != nil && !readyNoted[k] {
+				readyNoted[k] = true
+				cfg.OnReadyWaiting(lead, k, *r)
 			}
 		}
 		// Wake when the lead's grace ends if an equivalent backup could then
@@ -425,24 +511,49 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 		margin = defaultSourceScoreMargin
 	}
 	const width, wideWidth = 2, 4
-	limit := min(len(cands), maxHealthAttempts)
+	limit := len(cands)
+	if core.IsSpeculative(ctx) {
+		limit = min(limit, maxHealthAttempts)
+	}
 	budgetHit := false
 	var transient error
 	// An unattended search stops at the first on-demand candidate.
 	foregroundOnly := false
 
 	pending := false
+	// Opening prefetches of healthy backups held behind the lead's grace; a
+	// backup that does not win has its prefetch cancelled.
+	readyWarm := map[int]context.CancelFunc{}
+
+	// On a viewer's Auto Play a healthy equivalent backup waits less: see
+	// equivalentGraceKey. Anything else keeps the grace from the lead's start.
+	graceOrigin, shortGrace := equivalentGraceFrom(ctx)
+	var graceStart func(int) time.Time
+	var readyCap func(int) time.Duration
+	var early func(lead, other int) bool
+	if shortGrace {
+		graceStart = func(int) time.Time { return graceOrigin }
+		readyCap = func(lead int) time.Duration { return s.healthHedgeDelay(cands[lead].rel) }
+		early = func(lead, other int) bool { return earlyEquivalent(cands[lead], cands[other]) }
+	}
+	windowStart := time.Now()
 
 	isBudgetSkip := func(v validation) bool {
 		return errors.Is(v.err, errHealthBudget) && !v.healthChecked && len(v.nzb) == 0 && v.promoted == nil && len(v.fallbacks) == 0
 	}
 
+	// Reserve lead checks in rank order before their goroutines begin.
+	claimed := make([]bool, limit)
 	outcome := RunRankedWindow(ctx, RankedWindowConfig[validation]{
 		Count:     limit,
 		Width:     width,
 		WideWidth: wideWidth,
 		Grace:     rankedSourceGrace,
+		OnLaunch:  func(i int) { claimed[i] = claimHealthAttempt(ctx) },
 		Run: func(workCtx context.Context, i int, finalWave bool) validation {
+			if !claimed[i] {
+				return validation{index: i, err: errHealthBudget, budgetExhausted: true}
+			}
 			return s.runValidation(workCtx, cands[i], i, finalWave)
 		},
 		Succeeded: func(v validation) bool {
@@ -450,17 +561,13 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 		},
 		IgnoreFailure: isBudgetSkip,
 		ConfirmedFailure: func(v validation) bool {
-			return v.err == nil || permanentFailure(v.err)
+			return v.err == nil || permanentFailure(v.err) || errors.Is(v.err, core.ErrBudgetExhausted)
 		},
 		Equivalent: func(lead, other int) bool {
 			return equivalentHedge(cands[lead], cands[other], margin)
 		},
 		ImmediateOvertake: func(lead, other int) bool {
-			leadUncachedTorrent := cands[lead].keys.addonOrder == 0 && protocolOf(cands[lead].rel) == core.ProtocolTorrent && !s.knownCached(cands[lead].rel)
-			return leadUncachedTorrent &&
-				cands[other].keys.sourceBand == cands[lead].keys.sourceBand &&
-				s.knownCached(cands[other].rel) &&
-				cands[other].policy.Fallback <= cands[lead].policy.Fallback
+			return s.immediateCachedHedge(cands[lead], cands[other], margin)
 		},
 		SpendsGrab: func(i int) bool {
 			return spendsGrab(cands[i].rel)
@@ -481,6 +588,9 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			}
 			return now
 		},
+		GraceStart:      graceStart,
+		ReadyCap:        readyCap,
+		EarlyEquivalent: early,
 		BeforeLaunch: func(lead, next, inflight int, leadStarted time.Time, leadDone bool) (LaunchAction, time.Time) {
 			// A verified or on-demand lead runs alone: reusing a known working
 			// release must not start speculative downloads, and each on-demand
@@ -505,6 +615,9 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 				return LaunchHold, time.Time{}
 			}
 			if attempts.Load() >= int64(maxHealthAttempts) {
+				if inflight > 0 {
+					return LaunchHold, time.Time{}
+				}
 				budgetHit = true
 				return LaunchHold, time.Time{}
 			}
@@ -526,7 +639,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			if v.promoted != nil {
 				lct := &tr.Candidates[origLeader.trace]
 				lct.Attempted = true
-				lct.Rejected = true
+				lct.Rejected = rejectsCandidate(lct.err)
 				if lct.Reason == "" {
 					lct.Reason = "health: unhealthy"
 				}
@@ -545,12 +658,13 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			ct.Attempted = true
 			ct.FetchDuration = v.fetchDuration
 			ct.HealthDuration = v.healthDuration
+			ct.stagedHealth = v.stagedHealth
 			ct.HealthChecked = v.healthChecked
 			ct.Healthy = v.healthy && v.err == nil
 			if ct.Healthy {
 				return
 			}
-			ct.Rejected = true
+			ct.Rejected = rejectsCandidate(v.err)
 			ct.err = v.err
 			if v.err != nil {
 				ct.Reason = candidateErrorReason(v.err)
@@ -566,6 +680,14 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 				s.recordReputation(ctx, origLeader.rel.Indexer, false)
 			}
 		},
+		OnReadyWaiting: func(_, ready int, v validation) {
+			if !playbackSearch(ctx) {
+				return
+			}
+			if cancel := s.prefetchReadyBackup(cands[ready].rel, v.nzb); cancel != nil {
+				readyWarm[ready] = cancel
+			}
+		},
 		OnDrop: func(_ int, v validation, recorded bool) {
 			if !recorded {
 				// Checks cut off by the budget or cancellation may have fetched
@@ -575,6 +697,12 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			}
 		},
 	})
+	for i, cancel := range readyWarm {
+		if i != outcome.Winner {
+			cancel()
+		}
+	}
+	s.logRankedDecision(ctx, cands, outcome, shortGrace, time.Since(windowStart))
 
 	if outcome.Err != nil {
 		return -1, nil, outcome.Err
@@ -586,7 +714,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			ct.Route = strings.TrimPrefix(strings.TrimSpace(ct.Route+"; healthy equivalent after preferred source exceeded grace"), "; ")
 			tr.Candidates[cands[outcome.Lead].trace].Attempted = true
 		}
-		if v.healthChecked && !v.healthCached {
+		if v.healthChecked && !v.healthCached && v.stagedHealth == nil {
 			s.markVerifiedKeys(ctx, s.allVerificationKeys(cands[v.index].rel, v.extraContentKeys...))
 			s.noteStartup(cands[v.index].rel, max(v.fetchDuration+v.healthDuration, time.Microsecond))
 		}
@@ -600,4 +728,39 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 		return -1, nil, errHealthBudget
 	}
 	return -1, nil, transient
+}
+
+// logRankedDecision logs how the ranked window decided, with its timing:
+// no titles, names or links, only ranks, scores, protocols and durations.
+func (s *Service) logRankedDecision(ctx context.Context, cands []candidate, out RankedWindowOutcome[validation], shortGrace bool, elapsed time.Duration) {
+	if s.log == nil || ctx.Err() != nil && out.Winner < 0 {
+		return
+	}
+	attrs := []any{
+		"winner_rank", out.Winner, "lead_rank", out.Lead,
+		"elapsed_ms", elapsed.Milliseconds(),
+		"short_grace", shortGrace,
+	}
+	if out.Winner >= 0 && out.Lead >= 0 && out.Lead < len(cands) && out.Winner < len(cands) {
+		lead, win := cands[out.Lead], cands[out.Winner]
+		capMS := int64(0)
+		if shortGrace {
+			capMS = s.healthHedgeDelay(lead.rel).Milliseconds()
+		}
+		attrs = append(attrs,
+			"backup_won", out.Winner != out.Lead,
+			"backup_won_early", out.Early,
+			"immediate", out.Immediate,
+			"capped", out.Capped,
+			"grace_ms", out.Waited.Milliseconds(),
+			"lead_grace_age_ms", out.LeadAge.Milliseconds(),
+			"grace_full_ms", rankedSourceGrace.Milliseconds(),
+			"cap_ms", capMS,
+			"rank_gap", out.Winner-out.Lead,
+			"score_gap", lead.rel.Score-win.rel.Score,
+			"lead_protocol", protocolOf(lead.rel),
+			"winner_protocol", protocolOf(win.rel),
+		)
+	}
+	s.log.Info("resolver: ranked source decision", attrs...)
 }

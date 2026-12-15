@@ -7,13 +7,18 @@ starts no encoder. Requesting a rendition's init/segment selects that rung.
 The path URL is the ABR master; qualities[].url allows manual rendition selection.
 The on-demand original-file fallback has no URL or prepared rungs before switch.
 
-Track.delivery follows Vela protocol/v0: external (webvtt or webvtt-window plus
-URL), embedded, or burn-in. Track IDs/streamIndex are actual full source stream
+Track.delivery follows Vela protocol/v0: external (webvtt, webvtt-window,
+pgs or vobsub plus URL), embedded, or burn-in. Track IDs/streamIndex are actual full source stream
 indices and remain stable across audio, subtitle and quality changes. PGS,
 VobSub and DVB retain their image codec. They are never advertised as WebVTT.
-Image subtitle selection and off use tracks commands, restart output at the last
-accepted observed title position, and advance source and seek generations.
-Audio selection follows that same command path. The source revision stays pinned.
+A client declaring `pgs`, `vobsub` or `dvdsub` can render bitmap subtitles from
+the [window listing](../../../docs/protocols/vela-sessions.md#bitmap-subtitle-windows).
+The track command selects the bitmap track without restarting video when the
+current output has no burned subtitles. Each window carries bitmap bytes and,
+when needed, links to earlier decoder state or a following window with its
+clear. Explicit burn-in and audio changes use the output restart path at the
+last observed title position. These restarts advance source and seek generations.
+The source revision stays pinned.
 
 WebVTT windows reuse the playback demux cue tee; no separate source scan or
 subtitle encoder is launched. delivery.url and legacy track.url carry the scoped

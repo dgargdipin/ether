@@ -325,10 +325,11 @@ function nzbVaultKey(segments: string[]): string {
   return `nzb:${h1}${h2}${h1}${h2}${h1}${h2}${h1}${h2}`;
 }
 
-export function createReleaseConsoleMock(catalog: FakeTitle[]) {
+export function createReleaseConsoleMock(catalog: FakeTitle[], screenFitDemo = false) {
   const byKey = new Map(catalog.map((t) => [t.key, t]));
   const pins = new Map<string, Pin>();
   const blocks = new Map<string, BlockEntry>();
+  const titleBlocks = new Map<string, Set<string>>();
   const checks = new Map<string, HealthResult>();
   const releases = new Map<string, { rel: Release; key: string; title: string }>();
   const vaultEntries = new Map<string, { rel: Release; key: string }>();
@@ -456,6 +457,21 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
     return { score };
   }
 
+  function releaseHealth(id: string): HealthResult | undefined {
+    const check = checks.get(id);
+    if (check) return check;
+    const blocked = blocks.get(id);
+    if (blocked) {
+      return {
+        releaseId: id,
+        checkedAt: "",
+        healthy: false,
+        source: "blocked",
+        reason: blocked.reason,
+      };
+    }
+  }
+
   function search(key: string, profile: string): Reply {
     const p = playable(key);
     if (!p) return fail(404, "not_found", "no such title");
@@ -463,29 +479,30 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
     if (![...PROFILES, "none", "download"].includes(name))
       return fail(400, "invalid", `no such quality profile: "${name}"`);
     const pin = pins.get(key) ?? null;
-    const pinUsable = pin && !blocks.has(pin.release.id) ? pin.release.id : "";
+    const scoped = titleBlocks.get(key);
+    const pinUsable = !scoped?.has(pin?.release.id ?? "") ? (pin?.release.id ?? "") : "";
     const candidates = releasesFor(p);
     if (pin && !candidates.some((r) => r.id === pin.release.id)) {
       candidates.push(pin.release);
     }
     const rows: ConsoleRelease[] = candidates.map((rel) => {
       const j = judge(rel, name === "download" ? "1080p" : name);
-      const pinned = rel.id === pin?.release.id;
-      const rejected = pinned ? blocks.has(rel.id) : Boolean(j.reason);
-      const check = checks.get(rel.id);
+      const pinned = rel.id === pinUsable;
+      const titleBlocked = scoped?.has(rel.id);
+      const rejected =
+        Boolean(titleBlocked) || (!pinned && Boolean(j.reason || blocks.has(rel.id)));
       return {
         release: { ...rel, score: j.score },
         score: j.score,
         formatScore: rel.info.atmos ? 25 : 0,
         customFormats: rel.info.atmos ? [{ id: "atmos", name: "Atmos", score: 25 }] : [],
         rejected,
-        reason: rejected ? (pinned ? "marked bad" : j.reason) : undefined,
+        reason: rejected ? j.reason : undefined,
         pinned,
         blocked: blocks.has(rel.id),
+        titleBlocked,
         blockReason: blocks.get(rel.id)?.reason,
-        health: blocks.has(rel.id)
-          ? { releaseId: rel.id, checkedAt: "", healthy: false, source: "blocked" as const }
-          : (check ?? null),
+        health: releaseHealth(rel.id) ?? null,
       };
     });
     const accepted = rows
@@ -508,7 +525,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       duration: 1.2e9,
       winner: accepted[0]?.release.id,
       pin,
-      pinNote: pin && !pinUsable ? "skipped: pinned release is blocklisted" : undefined,
+
       releases: rows.sort((a, b) => (a.rank || 99) - (b.rank || 99) || b.score - a.score),
     });
   }
@@ -560,7 +577,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       releases.set(packEpId, { rel: packRel, key: epKey, title: p.name });
 
       const pin = pins.get(epKey) ?? null;
-      const pinUsable = pin && !blocks.has(pin.release.id) ? pin.release.id : "";
+      const pinUsable = pin?.release.id ?? "";
       const allRels = [...releasesFor(p), packRel];
       if (pin && !allRels.some((r) => r.id === pin.release.id)) {
         allRels.push(pin.release);
@@ -569,7 +586,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       for (const rel of allRels) {
         const j = judge(rel, name === "download" ? "1080p" : name);
         const pinned = rel.id === pin?.release.id;
-        const rejected = pinned ? blocks.has(rel.id) : Boolean(j.reason);
+        const rejected = !pinned && Boolean(j.reason);
         if (rejected && !pinned) continue;
         rows.push({
           release: { ...rel, score: j.score },
@@ -579,6 +596,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
           reason: rejected ? "marked bad" : undefined,
           pinned,
           blocked: blocks.has(rel.id),
+          health: releaseHealth(rel.id) ?? null,
         });
       }
       rows.sort(
@@ -628,6 +646,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       profile: name === "download" ? "1080p+download" : name,
       searchedAt: new Date().toISOString(),
       duration: 9e8,
+      partial: true,
       packs,
       episodes,
     });
@@ -736,6 +755,9 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       createdAt: prev?.createdAt ?? now,
       updatedAt: now,
     };
+    if (manual && pins.get(e.titleKey)?.release.id === releaseId) {
+      pins.delete(e.titleKey);
+    }
     blocks.set(releaseId, e);
     return e;
   }
@@ -757,22 +779,55 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
         });
       }
       if (i === 1) block(rels[1]!.id, "health: missing articles", false);
-      if (i === 2) block(rels[2]!.id, "Wrong audio language", true);
+      if (i === 2) {
+        const releaseId = rels[2]!.id;
+        checks.set(releaseId, {
+          releaseId,
+          checkedAt: new Date(Date.now() - 3600000).toISOString(),
+          healthy: true,
+          source: "check",
+        });
+        block(releaseId, "Wrong audio language", true);
+      }
       const winner = i === 0 ? rels[2]! : rels[1]!;
+      const qualityFallback = i === 4;
+      const reused = i === 2;
+      const screenFit = screenFitDemo && i === 1;
+      const profile = qualityFallback || screenFit ? "4K" : "1080p";
       const trace: ResolverTrace = {
         titleKey: m.key,
         titleName: p.name,
-        profile: "1080p",
+        profile,
+        ...(screenFit
+          ? {
+              screen: { width: 2560, height: 1440 },
+              limits: {
+                profileMinHeight: 720,
+                profileMaxHeight: 2160,
+                profileConfiguredMaxHeight: 2160,
+                clientMaxHeight: 2160,
+                clientMaxBitrateKbps: 0,
+              },
+            }
+          : {}),
         at: new Date(Date.now() - (i * 47 + 11) * 60000).toISOString(),
         searchDuration: 1.8e9,
+        routing: i === 1 ? "Usenet first" : undefined,
         winner: i === 3 ? undefined : winner.id,
         err: i === 3 ? "no healthy candidates" : undefined,
         failover: i === 4,
+        playbackReason: qualityFallback
+          ? "Higher-ranked releases did not pass their playback checks."
+          : reused
+            ? "Ether reused this release because it passed an earlier playback check."
+            : undefined,
         pinned: i === 0 ? rels[2]!.id : undefined,
         pinStatus: i === 0 ? "used" : undefined,
-        chooser: i === 3 ? undefined : "auto",
+        chooser: i === 3 ? undefined : i === 0 ? "viewer" : "auto",
+        chosenVersion: i === 0 ? "1080p Blu-ray · Original audio mix" : undefined,
         candidates: rels.map((r) => {
-          const j = judge(r, "1080p");
+          const j = judge(r, profile);
+          const failed = qualityFallback && r.id === rels[0]!.id;
           const won = i !== 3 && r.id === winner.id;
           return {
             releaseId: r.id,
@@ -780,12 +835,12 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
             indexer: r.indexer,
             score: j.score,
             size: r.size,
-            rejected: i === 3 ? true : !won && Boolean(j.reason),
-            reason: i === 3 && !j.reason ? "health: unhealthy" : j.reason,
-            healthChecked: won || (i === 3 && !j.reason),
+            rejected: failed || i === 3 || (!won && Boolean(j.reason)),
+            reason: failed || (i === 3 && !j.reason) ? "health: unhealthy" : j.reason,
+            healthChecked: won || failed || (i === 3 && !j.reason),
             healthy: won,
-            fetchDuration: won ? 3.1e8 : 0,
-            healthDuration: won ? 6.4e8 : 0,
+            fetchDuration: won && !reused ? 3.1e8 : 0,
+            healthDuration: won && !reused ? 6.4e8 : 0,
             pinned: i === 0 && r.id === rels[2]!.id,
           };
         }),
@@ -802,6 +857,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       titleKey: trace.titleKey,
       titleName: trace.titleName,
       profile: trace.profile,
+      screen: trace.screen,
       releaseId: trace.winner,
       releaseName: won?.name,
       indexer: won?.indexer,
@@ -960,8 +1016,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
           targetTitle = p.name;
           rel = built;
         }
-        if (blocks.has(rel.id))
-          return fail(409, "blocked", "release is blocklisted; unblock it before pinning");
+
         const pin: Pin = {
           titleKey: targetKey,
           titleName: targetTitle,
@@ -971,8 +1026,11 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
           pinnedAt: new Date().toISOString(),
           lastCheckedAt: "0001-01-01T00:00:00Z",
         };
+        const blocklistRemoved = blocks.get(rel.id)?.manual;
+        blocks.delete(rel.id);
+        checks.delete(rel.id);
         pins.set(pin.titleKey, pin);
-        return ok(pin);
+        return ok({ ...pin, blocklistRemoved });
       }
       case "POST /pins/batch": {
         const batch = (body ?? {}) as {
@@ -995,8 +1053,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
                 "unknown_release",
                 "release is not among recent search results; search again",
               );
-            if (blocks.has(known.rel.id))
-              return fail(409, "blocked", "release is blocklisted; unblock it before pinning");
+
             prepared.push({ key: item.key ?? known.key, title: known.title, rel: known.rel });
           } else {
             const k = item.key ?? "";
@@ -1009,8 +1066,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
                 "invalid",
                 "infoHash must be a 40-character hex or 32-character base32 info hash",
               );
-            if (blocks.has(built.id))
-              return fail(409, "blocked", "release is blocklisted; unblock it before pinning");
+
             prepared.push({ key: k, title: p.name, rel: built });
           }
         }
@@ -1025,8 +1081,11 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
             pinnedAt: now,
             lastCheckedAt: "0001-01-01T00:00:00Z",
           };
+          const blocklistRemoved = blocks.get(item.rel.id)?.manual;
+          blocks.delete(item.rel.id);
+          checks.delete(item.rel.id);
           pins.set(pin.titleKey, pin);
-          return pin;
+          return { ...pin, blocklistRemoved };
         });
         return ok({ pins: saved });
       }
@@ -1039,9 +1098,11 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
               (!q.get("key") || e.titleKey === q.get("key")) &&
               (!needle || `${e.name ?? ""} ${e.titleName ?? ""}`.toLowerCase().includes(needle)),
           )
-          .sort((a, b2) => b2.updatedAt.localeCompare(a.updatedAt));
+          .sort((a, b2) => b2.updatedAt.localeCompare(a.updatedAt))
+          .map((entry) => ({ ...entry, health: releaseHealth(entry.releaseId) }));
         return ok({ items, total: items.length });
       }
+      case "POST /bad-release":
       case "POST /blocklist":
         if (!b.releaseId) return fail(400, "invalid", "releaseId is required");
         return ok(block(b.releaseId, b.reason || "blocked by owner", true, b.key));
@@ -1061,6 +1122,15 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       checks.delete(seg[2]);
       return blocks.delete(seg[2]) ? ok(null, 204) : fail(404, "not_found", "not found");
     }
+    if (method === "PUT" && seg[1] === "title-blocks" && seg[2]) {
+      const key = seg[2];
+      const input = body as { releaseId: string; blocked: boolean };
+      const scoped = titleBlocks.get(key) ?? new Set<string>();
+      if (input.blocked) scoped.add(input.releaseId);
+      else scoped.delete(input.releaseId);
+      titleBlocks.set(key, scoped);
+      return ok(null, 204);
+    }
     if (method === "GET" && seg[1] === "history" && seg[2]) {
       const h = history.find((x) => x.id === Number(seg[2]));
       return h ? ok(h) : fail(404, "not_found", "not found");
@@ -1071,5 +1141,20 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
     return fail(404, "not_found", "no such release console endpoint");
   }
 
-  return { handle, pins, blocks, history, vaultEntries };
+  function samplePlay() {
+    const movie = catalog.find((entry) => entry.type === "movie");
+    const item = movie && playable(movie.key);
+    if (!item) return undefined;
+    const release = releasesFor(item)[0];
+    return release
+      ? {
+          title: item.name,
+          ratingKey: Number(item.key),
+          releaseId: release.id,
+          releaseName: release.name,
+        }
+      : undefined;
+  }
+
+  return { handle, pins, blocks, history, vaultEntries, samplePlay };
 }

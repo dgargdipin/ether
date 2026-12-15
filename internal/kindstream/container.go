@@ -41,10 +41,10 @@ func wrapArchiveUnstreamable(err error) error {
 // Encrypted non-stored members and unsupported archive formats/methods fail with
 // ErrMemberUndecodable (wrapping core.ErrArchiveUnstreamable).
 func OpenContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, deps Deps) (ByteSource, error) {
-	return openContainer(ctx, c, declaredMIME, maxBytes, deps, nil)
+	return openContainer(ctx, c, declaredMIME, maxBytes, expectedDigests{}, deps)
 }
 
-func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, deps Deps, memberKey *string) (ByteSource, error) {
+func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, digests expectedDigests, deps Deps) (ByteSource, error) {
 	if len(c.Volumes) == 0 {
 		return nil, errors.New("kindstream: container has no volumes")
 	}
@@ -61,26 +61,12 @@ func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string
 		password = pw
 	}
 
-	vols := make([]archive.Volume, 0, len(c.Volumes))
-	var closers []io.Closer
-	closeAll := func() {
-		for _, cl := range closers {
-			_ = cl.Close()
-		}
+	rawVols, closers, origin, err := openContainerVolumes(ctx, c.Volumes, deps)
+	if err != nil {
+		return nil, err
 	}
-
-	for i, vref := range c.Volumes {
-		volSrc, err := openVolumeRef(ctx, vref, maxBytes, deps)
-		if err != nil {
-			closeAll()
-			return nil, fmt.Errorf("kindstream: open container volume %d: %w", i, err)
-		}
-		closers = append(closers, volSrc)
-		vols = append(vols, archive.Volume{
-			R:    newSeqBufferedReaderAt(ctx, volSrc, volSrc.Size()),
-			Size: volSrc.Size(),
-		})
-	}
+	vols := bufferArchiveVolumes(ctx, rawVols)
+	closeAll := func() { closeArchiveVolumes(closers) }
 
 	format, err := detectContainerFormat(vols[0], c.Format)
 	if err != nil {
@@ -94,83 +80,110 @@ func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string
 		return nil, wrapArchiveUnstreamable(err)
 	}
 
-	selected, nonDirIdx, err := selectArchiveMember(members, c.Member, c.MemberIndex)
+	selected, nonDirIdx, err := selectArchiveMember(members, zipEntries, c.Member, c.MemberIndex)
 	if err != nil {
 		closeAll()
 		return nil, err
 	}
 
-	if memberKey != nil {
-		*memberKey = containerExtractCacheKey(c, selected.Name, nonDirIdx, deps.ItemIndex)
+	record, err := selectedArchiveRecord(format, selected, nonDirIdx, zipEntries)
+	if err != nil {
+		closeAll()
+		return nil, err
 	}
-	streamErr := selected.Streamable()
-	if streamErr == nil {
-		if format == archive.FormatZIP && len(selected.Extents) == 0 && selected.Size > 0 {
-			resolved, rerr := resolveZIPMemberAt(vols, zipEntries, nonDirIdx)
-			if rerr != nil {
-				closeAll()
-				return nil, wrapArchiveUnstreamable(rerr)
-			}
-			selected = resolved
-		}
-		// Rebind direct extent reads to raw volume readers so random seeks into
-		// store-mode members do not share sequential buffer state across callers.
-		rawVols := make([]archive.Volume, len(vols))
-		for i, cl := range closers {
-			if ra, ok := cl.(io.ReaderAt); ok {
-				rawVols[i] = archive.Volume{R: ra, Size: vols[i].Size}
-			} else {
-				rawVols[i] = vols[i]
-			}
-		}
-		mr, err := archive.NewMemberReader(selected, rawVols)
-		if err != nil {
+	if format == archive.Format7z && !selected.Stored && !selected.Encrypted && !origin.immutable && deps.Cache != nil {
+		if err := checkMemberSize(selected, maxBytes, digests); err != nil {
 			closeAll()
-			return nil, wrapArchiveUnstreamable(err)
+			return nil, err
 		}
-		headLen := min(selected.Size, int64(probeHeadBytes))
-		var head []byte
-		if headLen > 0 {
-			head = make([]byte, headLen)
-			n, rerr := mr.ReadAt(head, 0)
-			if rerr != nil && !errors.Is(rerr, io.EOF) {
-				closeAll()
-				return nil, fmt.Errorf("kindstream: read member head: %w", rerr)
-			}
-			head = head[:n]
-		}
-		resolvedMIME, err := verifyAndResolveMIME(head, declaredMIME, selected.Name)
+		solid, err := inspectSolidMember(ctx, vols, record, maxBytes, deps)
 		if err != nil {
 			closeAll()
 			return nil, err
 		}
-		return &containerMemberSource{
-			r:       mr,
-			size:    selected.Size,
-			name:    memberDisplayName(selected.Name),
-			mime:    resolvedMIME,
-			closers: closers,
-		}, nil
+		if solid {
+			closeAll()
+			staged, pins, err := cacheSolidContainer(ctx, c, deps)
+			if err != nil {
+				return nil, err
+			}
+			defer closeArchiveVolumes(pins)
+			return openContainer(ctx, staged, declaredMIME, maxBytes, digests, deps)
+		}
 	}
-
-	if errors.Is(streamErr, archive.ErrCompressed) || errors.Is(streamErr, archive.ErrSolid) {
-		defer closeAll()
-		return ExtractMember(ctx, c, format, selected, nonDirIdx, declaredMIME, maxBytes, deps)
-	}
-
-	closeAll()
-	return nil, wrapArchiveUnstreamable(streamErr)
+	return openResolvedMember(ctx, rawVols, vols, closers, record, origin, declaredMIME, maxBytes, digests, deps)
 }
 
-// ExtractMember sequentially decodes the target member from a compressed or
-// solid archive into deps.Cache and returns a random-access ByteSource over the
-// extracted file.
-//
-// Compressed ZIP, non-solid 7z, RAR4, and RAR5 volumes are decoded directly
-// over ranged volume readers without caching whole volumes first. Solid 7z
-// archives over remote URL volumes cache the volume first via ensureVolumeCached,
-// honouring ctx and the library cache quota. Encrypted non-stored members and
-// unsupported archive formats/methods fail with ErrMemberUndecodable.
+// openResolvedMember takes ownership of the volumes. Only direct member reads
+// transfer that ownership to the returned source.
+func openResolvedMember(
+	ctx context.Context,
+	rawVols, bufferedVols []archive.Volume,
+	closers []io.Closer,
+	record extractionRecord,
+	origin extractionOrigin,
+	declaredMIME string,
+	maxBytes int64,
+	digests expectedDigests,
+	deps Deps,
+) (ByteSource, error) {
+	defer func() { closeArchiveVolumes(closers) }()
+	selected := record.member
+	if err := checkMemberSize(selected, maxBytes, digests); err != nil {
+		return nil, err
+	}
+	if err := selected.Streamable(); err != nil {
+		if errors.Is(err, archive.ErrCompressed) || errors.Is(err, archive.ErrSolid) {
+			return extractResolvedMember(ctx, bufferedVols, origin, record, declaredMIME, maxBytes, digests, deps)
+		}
+		return nil, wrapArchiveUnstreamable(err)
+	}
+	if record.zip != nil && len(selected.Extents) == 0 {
+		resolved, _, err := archive.ResolveZIPEntry(bufferedVols, *record.zip)
+		if err != nil {
+			return nil, wrapArchiveUnstreamable(err)
+		}
+		resolved.Extents, err = archive.SplitExtents(rawVols, resolved.Extents)
+		if err != nil {
+			return nil, err
+		}
+		selected = resolved
+	}
+
+	// Random reads should use the raw readers, independent of the sequential
+	// buffer used to read the directory and local headers.
+	mr, err := archive.NewMemberReader(selected, rawVols)
+	if err != nil {
+		return nil, wrapArchiveUnstreamable(err)
+	}
+	head, err := readMemberHead(mr, selected.Size)
+	if err != nil {
+		return nil, err
+	}
+	resolvedMIME, err := verifyAndResolveMIME(head, declaredMIME, selected.Name)
+	if err != nil {
+		return nil, err
+	}
+	bs := &containerMemberSource{
+		r: mr, size: selected.Size, name: memberDisplayName(selected.Name),
+		mime: resolvedMIME, closers: closers,
+	}
+	closers = nil
+	return applyDigests(ctx, bs, digests, maxBytes, record.cacheKey(origin, deps.ItemIndex, digests), deps)
+}
+
+func checkMemberSize(m archive.Member, maxBytes int64, digests expectedDigests) error {
+	if m.Size <= 0 {
+		return fmt.Errorf("kindstream: archive member %q is empty: %w", m.Name, core.ErrNoUsableFile)
+	}
+	if maxBytes > 0 && m.Size > maxBytes {
+		return fmt.Errorf("%w: member %q unpacked size %d exceeds limit %d", ErrSizeLimitExceeded, m.Name, m.Size, maxBytes)
+	}
+	return digests.checkSize(m.Size)
+}
+
+// ExtractMember decodes the selected record from a newly opened container.
+// Revalidate the caller's selection against the live directory first.
 func ExtractMember(
 	ctx context.Context,
 	c core.ContainerRef,
@@ -181,140 +194,119 @@ func ExtractMember(
 	maxBytes int64,
 	deps Deps,
 ) (ByteSource, error) {
-	if selected.Encrypted {
-		return nil, fmt.Errorf("%w: encrypted %s member %q", ErrMemberUndecodable, format, selected.Name)
-	}
-	switch format {
-	case archive.FormatZIP, archive.Format7z, archive.FormatRAR4, archive.FormatRAR5:
-	default:
-		return nil, fmt.Errorf("%w: %s member %q (method %s)", ErrMemberUndecodable, format, selected.Name, selected.Method)
-	}
-	if format == archive.FormatZIP && selected.Method != "deflate" && selected.Method != "store" {
-		return nil, fmt.Errorf("%w: %s member %q (method %s)", ErrMemberUndecodable, format, selected.Name, selected.Method)
-	}
-	if deps.Cache == nil {
-		return nil, fmt.Errorf("%w: blobcache namespace required to extract compressed member %q", ErrMemberUndecodable, selected.Name)
-	}
-	limit := effectiveMemberMaxBytes(maxBytes, deps)
-	if limit > 0 && selected.Size > limit {
-		return nil, fmt.Errorf("%w: member %q unpacked size %d exceeds limit %d", ErrSizeLimitExceeded, selected.Name, selected.Size, limit)
-	}
-
-	matchFn := makeMemberMatchFn(c.Member, selected.Name, nonDirIdx)
-	extractKey := containerExtractCacheKey(c, selected.Name, nonDirIdx, deps.ItemIndex)
-	ref, err := deps.Cache.SingleFlightPut(ctx, extractKey, func(ctx context.Context) (blobcache.Ref, error) {
-		var closers []io.Closer
-		closeVols := func() {
-			for _, cl := range closers {
-				_ = cl.Close()
-			}
-			closers = nil
-		}
-		defer closeVols()
-
-		vols := make([]archive.Volume, 0, len(c.Volumes))
-		for i, vref := range c.Volumes {
-			volSrc, err := openVolumeRef(ctx, vref, maxBytes, deps)
-			if err != nil {
-				return "", fmt.Errorf("kindstream: open container volume %d: %w", i, err)
-			}
-			closers = append(closers, volSrc)
-			vols = append(vols, archive.Volume{
-				R:    newSeqBufferedReaderAt(ctx, volSrc, volSrc.Size()),
-				Size: volSrc.Size(),
-			})
-		}
-
-		if format == archive.Format7z {
-			solid, err := archive.Inspect7zMember(ctx, vols, matchFn, maxArchiveDictBytes, limit)
-			if err != nil {
-				return "", wrapExtractErr(err)
-			}
-			if solid && hasRemoteVolume(c.Volumes) {
-				closeVols()
-				vols = vols[:0]
-				for i, vref := range c.Volumes {
-					localSrc, err := ensureVolumeCached(ctx, vref, maxBytes, deps)
-					if err != nil {
-						return "", fmt.Errorf("kindstream: cache solid 7z volume %d: %w", i, err)
-					}
-					closers = append(closers, localSrc)
-					vols = append(vols, archive.Volume{
-						R:    localSrc,
-						Size: localSrc.Size(),
-					})
-				}
-			}
-		}
-
-		rc, m, err := openCompressedArchiveMember(ctx, format, vols, matchFn, limit)
-		if err != nil {
-			return "", wrapExtractErr(err)
-		}
-		defer rc.Close()
-
-		var reader io.Reader = rc
-		if limit > 0 {
-			reader = &limitEnforcingReader{r: rc, max: limit}
-		}
-		ref, err := deps.Cache.PutWithExpectedSHA256(ctx, extractKey, reader, m.Size, "", declaredMIME)
-		if err != nil {
-			if errors.Is(err, blobcache.ErrTooLarge) {
-				return "", fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
-			}
-			return "", err
-		}
-		return ref, nil
-	})
+	rawVols, closers, origin, err := openContainerVolumes(ctx, c.Volumes, deps)
 	if err != nil {
 		return nil, err
 	}
-
-	return finalizeExtractedMember(ref, selected.Name, declaredMIME, deps)
+	defer closeArchiveVolumes(closers)
+	vols := bufferArchiveVolumes(ctx, rawVols)
+	members, entries, err := listContainerMembers(ctx, format, vols, "")
+	if err != nil {
+		return nil, wrapExtractErr(err)
+	}
+	live, _, err := selectArchiveMember(members, entries, "", &nonDirIdx)
+	if err != nil {
+		return nil, err
+	}
+	record, err := selectedArchiveRecord(format, live, nonDirIdx, entries)
+	if err != nil {
+		return nil, err
+	}
+	if !record.matches(nonDirIdx, selected) || live.Method != selected.Method {
+		return nil, fmt.Errorf("archive member changed: %w", archive.ErrCorrupt)
+	}
+	if format == archive.Format7z && !live.Encrypted && !origin.immutable && deps.Cache != nil {
+		if err := checkMemberSize(live, maxBytes, expectedDigests{}); err != nil {
+			return nil, err
+		}
+		solid, err := inspectSolidMember(ctx, vols, record, maxBytes, deps)
+		if err != nil {
+			return nil, err
+		}
+		if solid {
+			staged, pins, err := cacheSolidContainer(ctx, c, deps)
+			if err != nil {
+				return nil, err
+			}
+			defer closeArchiveVolumes(pins)
+			return ExtractMember(ctx, staged, format, selected, nonDirIdx, declaredMIME, maxBytes, deps)
+		}
+	}
+	return extractResolvedMember(ctx, vols, origin, record, declaredMIME, maxBytes, expectedDigests{}, deps)
 }
 
-func extractFromOpenVolumes(
+type extractionOrigin struct {
+	key       string
+	immutable bool
+}
+
+type extractionRecord struct {
+	format  archive.Format
+	member  archive.Member
+	ordinal int
+	zip     *archive.ZIPEntry
+}
+
+func selectedArchiveRecord(format archive.Format, member archive.Member, ordinal int, entries []archive.ZIPEntry) (extractionRecord, error) {
+	record := extractionRecord{format: format, member: member, ordinal: ordinal}
+	if format != archive.FormatZIP {
+		return record, nil
+	}
+	if ordinal < 0 || ordinal >= len(entries) {
+		return extractionRecord{}, fmt.Errorf("archive member not found: %w", archive.ErrCorrupt)
+	}
+	record.zip = &entries[ordinal]
+	return record, nil
+}
+
+func (r extractionRecord) matches(ordinal int, member archive.Member) bool {
+	return ordinal == r.ordinal && member.Name == r.member.Name && member.Size == r.member.Size &&
+		(r.format != archive.Format7z || member.Method == r.member.Method)
+}
+
+func (r extractionRecord) cacheKey(origin extractionOrigin, itemIndex int, digests expectedDigests) string {
+	// Mutable origins without a payload fingerprint may materialize a blob
+	// by content hash, but cannot reuse an extraction via a cache alias.
+	if r.zip == nil && !origin.immutable && !digests.hasHash() {
+		return ""
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "archive-member-v2|%q|%q|%q|%d|%d|%q|%d",
+		origin.key, r.format, r.member.Name, r.ordinal, r.member.Size, r.member.Method, itemIndex)
+	if z := r.zip; z != nil {
+		_, _ = fmt.Fprintf(h, "|%q|%d|%d|%08x|%d|%d", z.RawName, z.MethodCode, z.CompSize, z.CRC32, z.Flags, z.LocalOffset)
+	}
+	return "extract-" + hex.EncodeToString(h.Sum(nil)[:12]) + "-" + memberDisplayName(r.member.Name)
+}
+
+func extractResolvedMember(
 	ctx context.Context,
 	vols []archive.Volume,
-	cacheSeed string,
-	format archive.Format,
-	wantMember string,
-	selected archive.Member,
-	nonDirIdx int,
+	origin extractionOrigin,
+	record extractionRecord,
 	declaredMIME string,
 	maxBytes int64,
 	digests expectedDigests,
 	deps Deps,
 ) (ByteSource, error) {
-	if selected.Encrypted {
-		return nil, fmt.Errorf("%w: encrypted %s member %q", ErrMemberUndecodable, format, selected.Name)
+	selected := record.member
+	if err := checkMemberSize(selected, maxBytes, digests); err != nil {
+		return nil, err
 	}
-	switch format {
-	case archive.FormatZIP, archive.Format7z, archive.FormatRAR4, archive.FormatRAR5:
-	default:
-		return nil, fmt.Errorf("%w: %s member %q (method %s)", ErrMemberUndecodable, format, selected.Name, selected.Method)
+	if selected.Encrypted || deps.Cache == nil {
+		return nil, fmt.Errorf("%w: cannot extract archive member %q", ErrMemberUndecodable, selected.Name)
 	}
-	if deps.Cache == nil {
-		return nil, fmt.Errorf("%w: blobcache namespace required to extract compressed member %q", ErrMemberUndecodable, selected.Name)
-	}
-	limit := effectiveMemberMaxBytes(maxBytes, deps)
-	if limit > 0 && selected.Size > limit {
-		return nil, fmt.Errorf("%w: member %q unpacked size %d exceeds limit %d", ErrSizeLimitExceeded, selected.Name, selected.Size, limit)
+	limit, err := memberExtractionLimit(selected, maxBytes, deps)
+	if err != nil {
+		return nil, err
 	}
 
-	matchFn := makeMemberMatchFn(wantMember, selected.Name, nonDirIdx)
-	h := sha256.Sum256([]byte(fmt.Sprintf("%s|member=%s|idx=%d|item=%d", cacheSeed, normalizeArchivePath(selected.Name), nonDirIdx, deps.ItemIndex)))
-	extractKey := "extract-" + hex.EncodeToString(h[:12]) + "-" + memberDisplayName(selected.Name)
-
-	ref, err := deps.Cache.SingleFlightPut(ctx, extractKey, func(ctx context.Context) (blobcache.Ref, error) {
-		bufVols := make([]archive.Volume, len(vols))
-		for i, v := range vols {
-			bufVols[i] = archive.Volume{
-				R:    newSeqBufferedReaderAt(ctx, v.R, v.Size),
-				Size: v.Size,
-			}
-		}
-		rc, m, err := openCompressedArchiveMember(ctx, format, bufVols, matchFn, limit)
+	key := record.cacheKey(origin, deps.ItemIndex, digests)
+	if key != "" {
+		key = digests.cacheKey(key)
+	}
+	write := func(ctx context.Context) (blobcache.Ref, error) {
+		rc, err := record.open(ctx, vols, limit)
 		if err != nil {
 			return "", wrapExtractErr(err)
 		}
@@ -324,86 +316,146 @@ func extractFromOpenVolumes(
 		if limit > 0 {
 			reader = &limitEnforcingReader{r: rc, max: limit}
 		}
-		ref, err := deps.Cache.PutWithExpectedSHA256(ctx, extractKey, newDigestVerifyReader(reader, digests), m.Size, digests.sha256, declaredMIME)
-		if err != nil {
-			if errors.Is(err, blobcache.ErrTooLarge) {
-				return "", fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
-			}
-			return "", err
+		ref, err := digests.put(ctx, deps.Cache, key, reader, selected.Size, declaredMIME)
+		if errors.Is(err, blobcache.ErrTooLarge) {
+			return "", fmt.Errorf("%w: %v", ErrSizeLimitExceeded, err)
 		}
-		return ref, nil
-	})
+		return ref, err
+	}
+	var ref blobcache.Ref
+	if key == "" {
+		ref, err = write(ctx)
+	} else {
+		ref, err = deps.Cache.SingleFlightPut(ctx, key, write)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return finalizeExtractedMember(ref, selected.Name, declaredMIME, deps)
+	return finalizeExtractedMember(ref, selected.Name, selected.Size, declaredMIME, deps)
 }
 
-func finalizeExtractedMember(ref blobcache.Ref, memberName, declaredMIME string, deps Deps) (ByteSource, error) {
+func memberExtractionLimit(m archive.Member, maxBytes int64, deps Deps) (int64, error) {
+	limit := effectiveMemberMaxBytes(maxBytes, deps)
+	if limit > 0 && m.Size > limit {
+		return 0, fmt.Errorf("%w: member %q unpacked size %d exceeds limit %d", ErrSizeLimitExceeded, m.Name, m.Size, limit)
+	}
+	return limit, nil
+}
+
+func inspectSolidMember(ctx context.Context, vols []archive.Volume, record extractionRecord, maxBytes int64, deps Deps) (bool, error) {
+	limit, err := memberExtractionLimit(record.member, maxBytes, deps)
+	if err != nil {
+		return false, err
+	}
+	solid, err := archive.Inspect7zMember(ctx, vols, record.matches, maxArchiveDictBytes, limit)
+	return solid, wrapExtractErr(err)
+}
+
+func (r extractionRecord) open(ctx context.Context, vols []archive.Volume, limit int64) (io.ReadCloser, error) {
+	if z := r.zip; z != nil {
+		_, off, err := archive.ResolveZIPEntry(vols, *z)
+		if err != nil {
+			return nil, err
+		}
+		data := io.NewSectionReader(archive.NewMultiReader(vols), off, z.CompSize)
+		return archive.OpenZIPDataReader(data, z.Name, z.MethodCode, z.Size, z.CRC32)
+	}
+	switch r.format {
+	case archive.Format7z:
+		rc, _, err := archive.Open7zMember(ctx, vols, r.matches, maxArchiveDictBytes, limit)
+		return rc, err
+	case archive.FormatRAR4, archive.FormatRAR5:
+		rc, _, err := archive.OpenRARMember(ctx, vols, r.matches, maxArchiveDictBytes, limit)
+		return rc, err
+	default:
+		return nil, fmt.Errorf("%w: unsupported archive format %s", ErrMemberUndecodable, r.format)
+	}
+}
+
+func closeArchiveVolumes(closers []io.Closer) {
+	for _, cl := range closers {
+		_ = cl.Close()
+	}
+}
+
+func bufferArchiveVolumes(ctx context.Context, vols []archive.Volume) []archive.Volume {
+	buffered := make([]archive.Volume, len(vols))
+	for i, v := range vols {
+		buffered[i] = archive.Volume{R: newSeqBufferedReaderAt(ctx, v.R, v.Size), Size: v.Size}
+	}
+	return buffered
+}
+
+func openContainerVolumes(ctx context.Context, refs []core.VolumeRef, deps Deps) ([]archive.Volume, []io.Closer, extractionOrigin, error) {
+	vols := make([]archive.Volume, 0, len(refs))
+	closers := make([]io.Closer, 0, len(refs))
+	origin := extractionOrigin{immutable: true}
+	h := sha256.New()
+	for i, ref := range refs {
+		src, err := openVolumeRef(ctx, ref, deps)
+		if err != nil {
+			closeArchiveVolumes(closers)
+			return nil, nil, extractionOrigin{}, fmt.Errorf("kindstream: open container volume %d: %w", i, err)
+		}
+		closers = append(closers, src)
+		vols = append(vols, archive.Volume{R: src, Size: src.Size()})
+		blobRef := strings.TrimSpace(ref.BlobRef)
+		origin.immutable = origin.immutable && blobRef != ""
+		_, _ = fmt.Fprintf(h, "%q|%q|%d\n", blobRef, ref.URL, src.Size())
+	}
+	origin.key = hex.EncodeToString(h.Sum(nil))
+	return vols, closers, origin, nil
+}
+
+// Solid remote 7z needs local volumes. Download fresh copies so callers can
+// run selection against the immutable snapshots they will decode.
+func cacheSolidContainer(ctx context.Context, c core.ContainerRef, deps Deps) (core.ContainerRef, []io.Closer, error) {
+	refs := append([]core.VolumeRef(nil), c.Volumes...)
+	var pins []io.Closer
+	for i, ref := range refs {
+		if strings.TrimSpace(ref.BlobRef) != "" {
+			continue
+		}
+		src, blobRef, err := cacheSolidVolume(ctx, ref, deps)
+		if err != nil {
+			closeArchiveVolumes(pins)
+			return core.ContainerRef{}, nil, fmt.Errorf("kindstream: cache solid 7z volume %d: %w", i, err)
+		}
+		pins = append(pins, src)
+		refs[i] = core.VolumeRef{BlobRef: string(blobRef), Size: src.Size()}
+	}
+	c.Volumes = refs
+	return c, pins, nil
+}
+
+func readMemberHead(r io.ReaderAt, size int64) ([]byte, error) {
+	if size <= 0 {
+		return nil, nil
+	}
+	head := make([]byte, min(size, probeHeadBytes))
+	n, err := r.ReadAt(head, 0)
+	if err != nil && (!errors.Is(err, io.EOF) || n != len(head)) {
+		return nil, fmt.Errorf("kindstream: read member head: %w", err)
+	}
+	if n != len(head) {
+		return nil, fmt.Errorf("kindstream: read member head: %w", io.ErrUnexpectedEOF)
+	}
+	return head, nil
+}
+
+func finalizeExtractedMember(ref blobcache.Ref, memberName string, memberSize int64, declaredMIME string, deps Deps) (ByteSource, error) {
 	cachedSrc, err := deps.Cache.Open(ref)
 	if err != nil {
 		return nil, err
 	}
-	headLen := min(cachedSrc.Size(), int64(probeHeadBytes))
-	var head []byte
-	if headLen > 0 {
-		head = make([]byte, headLen)
-		n, rerr := cachedSrc.ReadAt(head, 0)
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			_ = cachedSrc.Close()
-			return nil, rerr
-		}
-		head = head[:n]
-	}
-	resolvedMIME, err := verifyAndResolveMIME(head, declaredMIME, memberName)
-	if err != nil {
+	if cachedSrc.Size() != memberSize {
 		_ = cachedSrc.Close()
-		return nil, err
+		return nil, fmt.Errorf("archive member size changed: %w", archive.ErrCorrupt)
 	}
-	return &renamedByteSource{
+	return finalizeSourceMIME(&renamedByteSource{
 		ByteSource: cachedSrc,
 		name:       memberDisplayName(memberName),
-		mime:       resolvedMIME,
-	}, nil
-}
-
-func makeMemberMatchFn(wantMember, selectedName string, nonDirIdx int) func(int, archive.Member) bool {
-	normSelected := normalizeArchivePath(selectedName)
-	hasExplicit := strings.TrimSpace(wantMember) != ""
-	return func(idx int, cand archive.Member) bool {
-		if hasExplicit {
-			return normalizeArchivePath(cand.Name) == normSelected
-		}
-		return idx == nonDirIdx
-	}
-}
-
-func hasRemoteVolume(vols []core.VolumeRef) bool {
-	for _, v := range vols {
-		if strings.TrimSpace(v.BlobRef) == "" {
-			return true
-		}
-	}
-	return false
-}
-
-func openCompressedArchiveMember(
-	ctx context.Context,
-	format archive.Format,
-	vols []archive.Volume,
-	matchFn func(int, archive.Member) bool,
-	maxExpandedBytes int64,
-) (io.ReadCloser, archive.Member, error) {
-	switch format {
-	case archive.FormatZIP:
-		return archive.OpenZIPMember(vols, matchFn)
-	case archive.Format7z:
-		return archive.Open7zMember(ctx, vols, matchFn, maxArchiveDictBytes, maxExpandedBytes)
-	case archive.FormatRAR4, archive.FormatRAR5:
-		return archive.OpenRARMember(ctx, vols, matchFn, maxArchiveDictBytes, maxExpandedBytes)
-	default:
-		return nil, archive.Member{}, fmt.Errorf("%w: unsupported archive format %s", ErrMemberUndecodable, format)
-	}
+	}, declaredMIME, memberDisplayName(memberName))
 }
 
 func wrapExtractErr(err error) error {
@@ -422,7 +474,7 @@ func wrapExtractErr(err error) error {
 	return err
 }
 
-func openVolumeRef(ctx context.Context, v core.VolumeRef, maxBytes int64, deps Deps) (ByteSource, error) {
+func openVolumeRef(ctx context.Context, v core.VolumeRef, deps Deps) (ByteSource, error) {
 	if strings.TrimSpace(v.BlobRef) != "" {
 		if deps.Cache == nil {
 			return nil, errors.New("kindstream: volume references blobRef but Cache is nil")
@@ -474,25 +526,18 @@ func openVolumeRef(ctx context.Context, v core.VolumeRef, maxBytes int64, deps D
 		if deps.Cache == nil {
 			return nil, err
 		}
-		return downloadFromNoRangeResponse(ctx, v.URL, noRange, expectedDigests{}, "application/octet-stream", maxBytes, deps)
+		return downloadFromNoRangeResponse(ctx, v.URL, noRange, expectedDigests{}, "application/octet-stream", 0, deps)
 	}
 	return nil, err
 }
 
-func ensureVolumeCached(ctx context.Context, v core.VolumeRef, maxBytes int64, deps Deps) (ByteSource, error) {
-	if strings.TrimSpace(v.BlobRef) != "" {
-		return deps.Cache.Open(blobcache.Ref(strings.TrimSpace(v.BlobRef)))
-	}
+func cacheSolidVolume(ctx context.Context, v core.VolumeRef, deps Deps) (ByteSource, blobcache.Ref, error) {
 	ps := core.PlayableSource{
-		Pattern:               PatternDownload,
-		URL:                   v.URL,
-		Headers:               v.Headers,
-		KeepHeadersOnRedirect: v.KeepHeadersOnRedirect,
-		Size:                  v.Size,
-		MaxBytes:              maxBytes,
-		MIME:                  "application/octet-stream",
+		Pattern: PatternDownload, URL: v.URL, Headers: v.Headers,
+		KeepHeadersOnRedirect: v.KeepHeadersOnRedirect, Size: v.Size,
+		MIME: "application/octet-stream",
 	}
-	return openDownloadSource(ctx, ps, deps)
+	return materializeDownload(ctx, ps, expectedDigests{size: ps.Size}, deps, true)
 }
 
 func detectContainerFormat(vol0 archive.Volume, hint string) (archive.Format, error) {
@@ -585,40 +630,17 @@ func listContainerMembers(ctx context.Context, format archive.Format, vols []arc
 		if err != nil {
 			return nil, nil, wrapArchiveUnstreamable(err)
 		}
-		members := make([]archive.Member, len(entries))
-		for i, e := range entries {
-			members[i] = e.Member
+		members := make([]archive.Member, 0, len(entries))
+		files := entries[:0]
+		for _, entry := range archive.FileEntries(entries) {
+			members = append(members, entry.Member)
+			files = append(files, entry)
 		}
-		return members, entries, nil
+		return members, files, nil
 
 	default:
 		return nil, nil, archive.ErrNotArchive
 	}
-}
-
-func resolveZIPMemberAt(vols []archive.Volume, entries []archive.ZIPEntry, nonDirIdx int) (archive.Member, error) {
-	idx := 0
-	for _, e := range entries {
-		if e.Dir {
-			continue
-		}
-		if idx == nonDirIdx {
-			m, _, err := archive.ResolveZIPEntry(vols, e)
-			if err != nil {
-				return archive.Member{}, err
-			}
-			if len(m.Extents) > 0 {
-				exts, err := archive.SplitExtents(vols, m.Extents)
-				if err != nil {
-					return archive.Member{}, err
-				}
-				m.Extents = exts
-			}
-			return m, nil
-		}
-		idx++
-	}
-	return archive.Member{}, fmt.Errorf("kindstream: zip member index %d not found: %w", nonDirIdx, archive.ErrCorrupt)
 }
 
 type cachedMediaSource struct {
@@ -655,9 +677,15 @@ func extractCompressedZipMember(
 	if limit > 0 && uncompSize > limit {
 		return nil, fmt.Errorf("%w: member %q unpacked size %d exceeds limit %d", ErrSizeLimitExceeded, memberName, uncompSize, limit)
 	}
-	h := sha256.Sum256([]byte(fmt.Sprintf("%s|provider-zip|member=%s|method=%d|size=%d|crc=%08x|item=%d",
-		ms.ReleaseID(), normalizeArchivePath(memberName), method, uncompSize, wantCRC, deps.ItemIndex)))
-	extractKey := "extract-" + hex.EncodeToString(h[:12]) + "-" + memberDisplayName(memberName)
+	record := extractionRecord{
+		format: archive.FormatZIP,
+		member: archive.Member{Name: memberName, Size: uncompSize},
+		zip:    &archive.ZIPEntry{CompSize: ms.Size(), CRC32: wantCRC, MethodCode: method},
+	}
+	if err := checkMemberSize(record.member, maxBytes, expectedDigests{}); err != nil {
+		return nil, err
+	}
+	extractKey := record.cacheKey(extractionOrigin{key: "provider-zip|" + ms.ReleaseID()}, deps.ItemIndex, expectedDigests{})
 
 	ref, err := deps.Cache.SingleFlightPut(ctx, extractKey, func(ctx context.Context) (blobcache.Ref, error) {
 		seq := newSeqBufferedReaderAt(ctx, ms, ms.Size())
@@ -688,6 +716,11 @@ func extractCompressedZipMember(
 	if err != nil {
 		return nil, err
 	}
+	if cachedSrc.Size() != uncompSize {
+		_ = cachedSrc.Close()
+		return nil, fmt.Errorf("archive member size changed: %w", archive.ErrCorrupt)
+	}
+
 	return &cachedMediaSource{
 		src:       cachedSrc,
 		name:      memberDisplayName(memberName),
@@ -695,32 +728,47 @@ func extractCompressedZipMember(
 	}, nil
 }
 
-func selectArchiveMember(members []archive.Member, wantName string, wantIndex *int) (archive.Member, int, error) {
+func selectArchiveMember(members []archive.Member, entries []archive.ZIPEntry, wantName string, wantIndex *int) (archive.Member, int, error) {
 	var nonDir []archive.Member
-	for _, m := range members {
-		if !m.Dir {
-			nonDir = append(nonDir, m)
-		}
+	for _, m := range archive.FileEntries(members) {
+		nonDir = append(nonDir, m)
 	}
 	if len(nonDir) == 0 {
 		return archive.Member{}, -1, fmt.Errorf("kindstream: archive contains no non-directory members: %w", archive.ErrCorrupt)
 	}
 
-	wantName = normalizeArchivePath(wantName)
 	if wantName != "" {
+		for ordinal, entry := range entries {
+			if entry.RawName == wantName {
+				return entry.Member, ordinal, nil
+			}
+		}
 		for idx, m := range nonDir {
-			if normalizeArchivePath(m.Name) == wantName {
+			if m.Name == wantName {
 				return m, idx, nil
 			}
 		}
-		// Fallback to unique basename match when wantName has no directory separator.
+	}
+	wantName = normalizeArchivePath(wantName)
+	if wantName != "" {
+		matchIdx := -1
+		for idx, m := range nonDir {
+			if normalizeArchivePath(m.Name) == wantName {
+				if matchIdx >= 0 {
+					return archive.Member{}, -1, fmt.Errorf("kindstream: archive member %q matches multiple files: %w", wantName, ErrPluginAnswer)
+				}
+				matchIdx = idx
+			}
+		}
+		if matchIdx >= 0 {
+			return nonDir[matchIdx], matchIdx, nil
+		}
+		// Fallback to a unique basename when no directory was specified.
 		if !strings.Contains(wantName, "/") {
-			matchIdx := -1
 			for idx, m := range nonDir {
 				if path.Base(normalizeArchivePath(m.Name)) == wantName {
 					if matchIdx >= 0 {
-						matchIdx = -2
-						break
+						return archive.Member{}, -1, fmt.Errorf("kindstream: archive member %q matches multiple files: %w", wantName, ErrPluginAnswer)
 					}
 					matchIdx = idx
 				}
@@ -740,7 +788,12 @@ func selectArchiveMember(members []archive.Member, wantName string, wantIndex *i
 		return nonDir[idx], idx, nil
 	}
 
-	return nonDir[0], 0, nil
+	for idx, m := range nonDir {
+		if m.Size > 0 {
+			return m, idx, nil
+		}
+	}
+	return archive.Member{}, -1, fmt.Errorf("kindstream: archive contains no non-empty members: %w", core.ErrNoUsableFile)
 }
 
 // selectArchiveMemberForMIME extends selectArchiveMember for release archives:
@@ -748,19 +801,17 @@ func selectArchiveMember(members []archive.Member, wantName string, wantIndex *i
 // first (failing on ambiguity), else selects the best matching non-empty member
 // for declaredMIME (highest MIME rank, then largest size) instead of blindly
 // returning nonDir[0] (such as cover.jpg).
-func selectArchiveMemberForMIME(members []archive.Member, wantName string, wantIndex *int, track *core.TrackHint, declaredMIME string) (archive.Member, int, error) {
-	if strings.TrimSpace(wantName) != "" || wantIndex != nil {
-		m, idx, err := selectArchiveMember(members, wantName, wantIndex)
+func selectArchiveMemberForMIME(members []archive.Member, entries []archive.ZIPEntry, wantName string, wantIndex *int, track *core.TrackHint, declaredMIME string) (archive.Member, int, error) {
+	if wantName != "" || wantIndex != nil {
+		m, idx, err := selectArchiveMember(members, entries, wantName, wantIndex)
 		if err == nil || wantIndex != nil {
 			return m, idx, err
 		}
 		var nonDir []archive.Member
 		var names []string
-		for _, mm := range members {
-			if !mm.Dir {
-				nonDir = append(nonDir, mm)
-				names = append(names, mm.Name)
-			}
+		for _, mm := range archive.FileEntries(members) {
+			nonDir = append(nonDir, mm)
+			names = append(names, mm.Name)
 		}
 		if idx, ok, _ := nzb.MatchPathIndex(names, wantName); ok {
 			return nonDir[idx], idx, nil
@@ -770,11 +821,13 @@ func selectArchiveMemberForMIME(members []archive.Member, wantName string, wantI
 	if track != nil && (track.Number > 0 || strings.TrimSpace(track.Title) != "") {
 		var nonDir []archive.Member
 		var names []string
-		for _, mm := range members {
-			if !mm.Dir {
-				nonDir = append(nonDir, mm)
+		var ordinals []int
+		for ordinal, mm := range archive.FileEntries(members) {
+			if mm.Size > 0 {
 				names = append(names, mm.Name)
+				ordinals = append(ordinals, ordinal)
 			}
+			nonDir = append(nonDir, mm)
 		}
 		if len(nonDir) == 0 {
 			return archive.Member{}, -1, fmt.Errorf("kindstream: archive contains no non-directory members: %w", core.ErrNoUsableFile)
@@ -785,21 +838,17 @@ func selectArchiveMemberForMIME(members []archive.Member, wantName string, wantI
 			return archive.Member{}, -1, fmt.Errorf("kindstream: track hint (disc=%d number=%d title=%q) matched multiple members: %w", nt.Disc, nt.Number, nt.Title, core.ErrWrongContent)
 		}
 		if !ok {
-			return archive.Member{}, -1, fmt.Errorf("kindstream: archive holds no track matching (disc=%d number=%d title=%q): %w: %w", nt.Disc, nt.Number, nt.Title, core.ErrNoUsableFile, core.ErrWrongContent)
+			return archive.Member{}, -1, fmt.Errorf("kindstream: archive holds no track matching (disc=%d number=%d title=%q): %w: %w", nt.Disc, nt.Number, nt.Title, core.ErrNoUsableFile, core.ErrTrackNotInRelease)
 		}
-		if nonDir[idx].Size <= 0 {
-			return archive.Member{}, -1, fmt.Errorf("kindstream: archive member %q is empty: %w", nonDir[idx].Name, core.ErrNoUsableFile)
-		}
-		return nonDir[idx], idx, nil
+		ordinal := ordinals[idx]
+		return nonDir[ordinal], ordinal, nil
 	}
 	if !nzb.IsNonVideoMIME(declaredMIME) {
-		return selectArchiveMember(members, "", nil)
+		return selectArchiveMember(members, entries, "", nil)
 	}
 	var nonDir []archive.Member
-	for _, m := range members {
-		if !m.Dir {
-			nonDir = append(nonDir, m)
-		}
+	for _, m := range archive.FileEntries(members) {
+		nonDir = append(nonDir, m)
 	}
 	if len(nonDir) == 0 {
 		return archive.Member{}, -1, fmt.Errorf("kindstream: archive contains no non-directory members: %w", core.ErrNoUsableFile)
@@ -839,18 +888,6 @@ func memberDisplayName(p string) string {
 		return "member"
 	}
 	return base
-}
-
-func containerExtractCacheKey(c core.ContainerRef, memberName string, nonDirIdx, itemIdx int) string {
-	h := sha256.New()
-	for _, v := range c.Volumes {
-		_, _ = io.WriteString(h, v.BlobRef)
-		_, _ = io.WriteString(h, "|")
-		_, _ = io.WriteString(h, v.URL)
-		_, _ = io.WriteString(h, "\n")
-	}
-	_, _ = fmt.Fprintf(h, "member=%s|idx=%d|item=%d", normalizeArchivePath(memberName), nonDirIdx, itemIdx)
-	return "extract-" + hex.EncodeToString(h.Sum(nil))[:24] + "-" + memberDisplayName(memberName)
 }
 
 type containerMemberSource struct {

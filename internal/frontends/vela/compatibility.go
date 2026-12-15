@@ -5,8 +5,9 @@ import (
 	"strings"
 )
 
-// The supported interval is >=0.1.0 <0.3.0: 0.1.x is the web client and
-// 0.2.x the React Native client, both on /vela/v0. Validate full semver syntax before
+// The supported interval is >=0.1.0 <0.4.0: 0.1.x is the web client, and
+// 0.2.x and 0.3.x the React Native client, all on /vela/v0. Prereleases of
+// the next minor are admitted so its builds can be tested before release. Validate full semver syntax before
 // comparing its relevant components; build metadata never changes precedence.
 var buildVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$`)
 
@@ -32,8 +33,8 @@ func compatibleBuild(version string) bool {
 	switch parts[2] {
 	case "1":
 		return parts[3] != "0" || prerelease == ""
-	case "2":
+	case "2", "3":
 		return true
 	}
-	return parts[2] == "3" && parts[3] == "0" && prerelease != ""
+	return parts[2] == "4" && parts[3] == "0" && prerelease != ""
 }

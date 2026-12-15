@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Modes reported by Cluster.Mode.
@@ -69,7 +70,8 @@ type Caps struct {
 	VideoTranscoding string `json:"videoTranscoding,omitempty"`
 	// HWAccel names the hardware transcoder ("videotoolbox", "nvenc", …);
 	// empty or "none" for software only.
-	HWAccel string `json:"hwAccel,omitempty"`
+	HWAccel         string         `json:"hwAccel,omitempty"`
+	HardwareDevices []core.HWAccel `json:"hardwareDevices,omitempty"`
 	// Weight is the node's share weight for account-wide budgets such as
 	// Usenet connections (config server.clusterWeight; 0 means 1).
 	Weight int `json:"weight,omitempty"`

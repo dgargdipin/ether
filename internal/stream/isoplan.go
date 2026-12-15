@@ -2,8 +2,10 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"math"
 	"path"
@@ -167,9 +169,9 @@ func (b *builder) expandISO(ctx context.Context, first *plan, siblings func(cont
 		return b.expandDVD(ctx, d0)
 	}
 	group := []*disc{d0}
-	if len(d0.an.MainFeature) > 0 && siblings != nil {
+	if d0.num > 0 && len(d0.an.MainFeature) > 0 && siblings != nil {
 		// One budget for finding and reading every further disc: past it,
-		// the discs read so far play.
+		// only a consecutive sequence of the discs read so far can join.
 		sctx, cancel := context.WithTimeout(ctx, isoAnalyzeTimeout)
 		defer cancel()
 		for _, sp := range siblings(sctx) {
@@ -180,7 +182,7 @@ func (b *builder) expandISO(ctx context.Context, first *plan, siblings func(cont
 				}
 				continue
 			}
-			if ds.key == d0.key && len(ds.an.MainFeature) > 0 {
+			if ds.num > 0 && ds.key == d0.key && len(ds.an.MainFeature) > 0 {
 				group = append(group, ds)
 			}
 		}
@@ -210,7 +212,7 @@ func (b *builder) discFeaturePlan(d *disc, group []*disc, name string, files []i
 			}
 			durationTicks += part.an.DurationTicks
 		}
-		p.authoredDuration = time.Duration(durationTicks/45000)*time.Second + time.Duration(durationTicks%45000)*time.Second/45000
+		p.authoredDuration = iso.BluRayDuration(durationTicks)
 	}
 	return p, err
 }
@@ -221,32 +223,57 @@ func (b *builder) discFeaturePlan(d *disc, group []*disc, name string, files []i
 // nested in an archive.
 func (b *builder) expandDVD(ctx context.Context, d *disc) (*plan, error) {
 	media := &discImage{ctx: ctx, e: b.e, rel: b.rel, d: d, files: indexDiscFiles(d.an.Files)}
-	ifo, err := dvd.LoadFiles(ctx, func(ctx context.Context, name string) (io.ReadCloser, error) {
-		return media.Open(ctx, name)
-	})
+	name, files, duration, err := media.dvdFeatureFiles(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("stream: reading DVD IFOs: %w", err)
-	}
-	feature, ok := dvd.ResolveMainFeature(ifo)
-	if !ok {
-		return nil, fmt.Errorf("%w: DVD has no authored main title", ErrNoPlayableFile)
-	}
-	var files []discSelectionFile
-	for i := range feature.Targets {
-		_, selected, err := media.dvdFiles(ctx, &feature.Targets[i])
-		if err != nil {
-			return nil, err
-		}
-		files = append(files, selected...)
+		return nil, err
 	}
 	group, mapped := mapDiscSelection(files)
-	p, err := b.isoPlan(group, fmt.Sprintf("dvd-title-%d.vob", feature.Title), mapped)
+	p, err := b.isoPlan(group, name, mapped)
 	if err != nil {
 		return nil, err
 	}
 	p.disc = d
-	p.authoredDuration = feature.Duration
+	p.authoredDuration = duration
 	return p, nil
+}
+
+// dvdFeatureFiles resolves and maps the same authored cells for posted and
+// backend images, using the same sector mapping as interactive playback.
+func (d *discImage) dvdFeatureFiles(ctx context.Context) (string, []discSelectionFile, time.Duration, error) {
+	ifo, err := dvd.LoadFiles(ctx, func(ctx context.Context, name string) (io.ReadCloser, error) {
+		return d.Open(ctx, name)
+	})
+	if ctx.Err() != nil {
+		return "", nil, 0, ctx.Err()
+	}
+	if err != nil && (d.d.folder != nil || (!errors.Is(err, fs.ErrNotExist) && !errors.Is(err, dvd.ErrInvalidIFO))) {
+		return "", nil, 0, fmt.Errorf("stream: reading DVD IFOs: %w", err)
+	}
+	feature, ok := dvd.ResolveMainFeature(ifo)
+	if !ok {
+		if d.d.folder == nil {
+			// Images with unavailable authored data can still play their
+			// largest contiguous title VOB set (or a standalone video).
+			files, name := isoFeature(d.d.an, d.d.p.name)
+			if len(files) > 0 {
+				selected := make([]discSelectionFile, 0, len(files))
+				for _, file := range discFiles(0, files, d.d.an) {
+					selected = append(selected, discSelectionFile{isoFile: file, plan: d.d.p})
+				}
+				return name, selected, 0, nil
+			}
+		}
+		return "", nil, 0, fmt.Errorf("%w: DVD has no authored main title", ErrNoPlayableFile)
+	}
+	var files []discSelectionFile
+	for i := range feature.Targets {
+		_, selected, err := d.dvdFiles(ctx, &feature.Targets[i])
+		if err != nil {
+			return "", nil, 0, err
+		}
+		files = append(files, selected...)
+	}
+	return fmt.Sprintf("dvd-title-%d.vob", feature.Title), files, feature.Duration, nil
 }
 
 // minDiscFeaturePercent is how large, as a percentage of the first disc's
@@ -258,17 +285,27 @@ func (b *builder) expandDVD(ctx context.Context, d *disc) (*plan, error) {
 // keeps the splits and drops most bonus discs; tune it with real releases.
 const minDiscFeaturePercent = 65
 
-// joinableDiscs keeps the discs, in order, whose feature is a real part of the
-// first disc's feature, so a bonus disc is not appended to the film.
+// joinableDiscs accepts one image per consecutive ordinal starting at disc 1.
+// Equal ordinals are alternate copies. Stable sorting puts the user's
+// selected image first among its copies. If a feature-sized disc follows a
+// missing or unsuitable part, the caller plays the original image separately.
 func joinableDiscs(group []*disc) []*disc {
 	if len(group) < 2 {
 		return group
 	}
+	if group[0].num != 1 {
+		return nil
+	}
 	out := group[:1:1]
 	for _, d := range group[1:] {
-		if sameFeature(group[0], d) {
-			out = append(out, d)
+		last := out[len(out)-1].num
+		if d.num == last || !sameFeature(group[0], d) {
+			continue
 		}
+		if d.num != last+1 {
+			return nil
+		}
+		out = append(out, d)
 	}
 	return out
 }
@@ -292,10 +329,6 @@ func featureBytes(an *iso.Analysis) int64 {
 }
 
 // isoFile is one file to play, with the disc it is on and its playlist timing.
-// Limitation: a clip plays whole. A PlayItem whose IN/OUT covers only part of
-// its clip still contributes every packet of it, and inTicks only sets the
-// delta, so packets outside IN/OUT get overlapping timestamps (rare for main
-// features).
 type isoFile struct {
 	iso.File
 	disc                   int

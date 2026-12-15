@@ -3,23 +3,36 @@ package core
 import (
 	"context"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
-// HomeSituation describes the viewer's device and local time for row ranking.
+// HomeSituation carries local time for row ranking and client context for impressions.
 type HomeSituation struct {
-	Device, Daypart                        string
-	Weekend                                bool
-	Now                                    time.Time
-	LibraryID                              int
-	DefaultMaxRows                         int
+	Device        string   // Device class recorded with impressions.
+	Protocol      Protocol `json:"-"` // Delivery protocol, independent of the client product.
+	Daypart       string
+	Weekend       bool
+	Now           time.Time
+	LibraryID     int
+	Tab           string
+	TitlesWatched func(context.Context, *User, []Title) (map[RatingKey]bool, error) `json:"-"`
+
 	Product, Platform, SessionID, ClientID string
 }
 
 // NeutralHomeRow carries a stable producer identity and semantic row type.
 // Kind is the owner-layout identity (for example a collection rule), not a wire context.
 type NeutralHomeRow struct {
-	CollectionEdited     bool
-	ID, Title, Kind      string
+	TitleMessage     *rowtext.Message `json:"-"`
+	CollectionEdited bool
+	ItemLimit        int // Visible title count when Items includes dedupe alternatives.
+	ID, Title, Kind  string
+	// ProducerID identifies the source of a library projection whose ID is
+	// unique to the projection.
+	ProducerID string
+	// UnwatchedItemCount is supplied by renderers with painted watch state.
+	UnwatchedItemCount   *int
 	Purpose              RowPurpose
 	Type                 MediaType
 	Items                []Title

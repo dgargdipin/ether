@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/dburl"
 	"io"
 	"log/slog"
 	"os"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/dburl"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -26,11 +26,11 @@ func discard(l *slog.Logger) *slog.Logger {
 }
 
 // openPostgres opens (and migrates) the cluster database.
-func openPostgres(ctx context.Context, url string, log *slog.Logger) (*sql.DB, error) {
+func openPostgres(ctx context.Context, url string, log *slog.Logger, progress func(store.Progress)) (*sql.DB, error) {
 	if !dburl.IsPostgres(url) {
 		return nil, errors.New("clusterconfig: the cluster database URL must start with postgres:// or postgresql://")
 	}
-	db, _, err := store.OpenWith(ctx, store.Options{Driver: store.Postgres.String(), URL: url, Logger: log})
+	db, _, err := store.OpenWith(ctx, store.Options{Driver: store.Postgres.String(), URL: url, Logger: log, Progress: progress})
 	return db, err
 }
 
@@ -48,8 +48,14 @@ type InitOptions struct {
 	// .credentials-key and ether.db).
 	DataDir string
 	// DatabaseURL is the empty PostgreSQL database the cluster will use.
-	DatabaseURL string
-	Logger      *slog.Logger
+	DatabaseURL  string
+	Logger       *slog.Logger
+	Progress     func(store.Progress)
+	RequireEmpty bool
+	CopyProgress func(store.CopyProgress)
+	Standalone   bool
+	Stage        func(string) error
+	BeforeSwitch func() error
 }
 
 // Init turns a stopped standalone server into the first node of a cluster:
@@ -61,66 +67,185 @@ func Init(ctx context.Context, o InitOptions) error {
 	log := discard(o.Logger)
 	cfgStore, err := config.Open(o.DataDir)
 	if err != nil {
-		return fmt.Errorf("open settings: %w", err)
+		return setupStage(ErrSetupLocalRead, err)
 	}
+	defer cfgStore.Close()
 	if cfgStore.Get().Database.IsPostgres() {
 		return errors.New("this server already uses PostgreSQL; add further nodes with `ether cluster join`")
 	}
 	if !dburl.IsPostgres(o.DatabaseURL) {
 		return errors.New("a postgres:// database URL is required (--database-url or ETHER_DATABASE_URL)")
 	}
-	pg, err := openPostgres(ctx, o.DatabaseURL, log)
+	// Serialize initializers for the same schema from the final check until
+	// the copy commits. The legacy CLI can also use a prepared empty schema.
+	check, err := sql.Open(store.PostgresDriverName, o.DatabaseURL)
 	if err != nil {
-		return err
+		return errSetupConnect
+	}
+	defer check.Close()
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var schema string
+	if err := check.QueryRowContext(checkCtx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		return setupPostgresError(err, errSetupConnect)
+	}
+	unlock, acquired, err := store.TrySessionLock(checkCtx, check, "database-setup:"+schema)
+	if err != nil {
+		return setupPostgresError(err, errSetupConnect)
+	}
+	if !acquired {
+		return errSetupBusy
+	}
+	defer unlock()
+	if o.RequireEmpty {
+		if err := checkDestination(checkCtx, check); err != nil {
+			return err
+		}
+	}
+	cancel()
+	pg, err := openPostgres(ctx, o.DatabaseURL, log, o.Progress)
+	if err != nil {
+		return setupPostgresError(err, errSetupMigration)
 	}
 	defer pg.Close()
 	if v, err := NewShared(pg).SharedVersion(ctx); err != nil {
-		return err
+		return setupPostgresError(err, errSetupSettings)
 	} else if v != 0 {
 		return errors.New("the PostgreSQL database already holds an Ether cluster; add this server with `ether cluster join <token>` instead")
 	}
 	if _, err := os.Stat(filepath.Join(o.DataDir, "ether.db")); err == nil {
 		lite, err := store.Open(ctx, o.DataDir)
 		if err != nil {
-			return fmt.Errorf("open local database: %w", err)
+			return setupStage(errSetupSource, err)
 		}
-		err = copyDatabase(ctx, lite, pg)
+		if o.Stage != nil {
+			if err := o.Stage("copy"); err != nil {
+				_ = lite.Close()
+				return setupStage(errSetupSave, err)
+			}
+		}
+		store.WorkProgress(ctx, "cluster_copy", 0, 0)
+		verifying := false
+		if o.CopyProgress == nil {
+			err = copyDatabase(ctx, lite, pg)
+		} else {
+			copyCtx, cancel := context.WithCancel(ctx)
+			var stageErr error
+			err = store.CopyLogical(copyCtx, lite, pg, func(p store.CopyProgress) {
+				verifying = p.Verifying
+				if p.Verifying && o.Stage != nil {
+					stageErr = o.Stage("verify")
+					if stageErr != nil {
+						cancel()
+					}
+				}
+				o.CopyProgress(p)
+			})
+			cancel()
+			if stageErr != nil {
+				err = setupStage(errSetupSave, stageErr)
+			}
+		}
 		lite.Close()
 		if err != nil {
+			if verifying || errors.Is(err, store.ErrCopyTableMismatch) {
+				return setupStage(errSetupVerify, err)
+			}
 			if errors.Is(err, store.ErrNotEmpty) {
 				return fmt.Errorf("the PostgreSQL database is not empty (%w); create a new, empty database for the cluster", err)
 			}
-			return fmt.Errorf("copy local database to PostgreSQL: %w", err)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return setupStage(errSetupCopyTimeout, err)
+			}
+			if store.IsUnavailable(err) {
+				return setupStage(errSetupCopyConnection, err)
+			}
+			return setupPostgresError(err, errSetupCopy)
 		}
 		log.Info("cluster init: copied the local database to PostgreSQL")
-	} else if !os.IsNotExist(err) {
-		return err
+	} else if o.Standalone || !os.IsNotExist(err) {
+		return setupStage(errSetupSource, err)
 	}
-	if err := Attach(ctx, cfgStore, pg, config.SharedOptions{PollInterval: -1, Logger: log}); err != nil {
-		return fmt.Errorf("seed shared settings: %w", err)
+	if o.Standalone {
+		applied, err := store.AppliedMigrations(ctx, pg)
+		if err != nil {
+			return setupStage(errSetupVerify, err)
+		}
+		for component, version := range store.KnownMigrations() {
+			if applied[component] != version {
+				return setupStage(errSetupVerify, fmt.Errorf("migration %s: got %d, expected %d", component, applied[component], version))
+			}
+		}
 	}
-	return cfgStore.Update(func(c *config.Config) error {
-		c.Database = config.Database{Driver: config.DatabasePostgres, URL: o.DatabaseURL}
+	mode := config.DatabaseModeCluster
+	if o.Standalone {
+		mode = config.DatabaseModeStandalone
+	} else {
+		store.WorkProgress(ctx, "cluster_settings", 0, 0)
+		if err := Attach(ctx, cfgStore, pg, config.SharedOptions{PollInterval: -1, Logger: log}); err != nil {
+			return setupStage(errSetupSettings, err)
+		}
+	}
+	if o.BeforeSwitch != nil {
+		if err := o.BeforeSwitch(); err != nil {
+			return setupStage(errSetupSave, err)
+		}
+	}
+	if err := cfgStore.Update(func(c *config.Config) error {
+		c.Database = config.Database{Driver: config.DatabasePostgres, URL: o.DatabaseURL, Mode: mode}
 		return nil
-	})
+	}); err != nil {
+		return setupStage(errSetupSave, err)
+	}
+	return nil
 }
 
 // copyDatabase streams a logical export of src into dst.
 func copyDatabase(ctx context.Context, src, dst *sql.DB) error {
-	pr, pw := io.Pipe()
-	done := make(chan error, 1)
-	go func() {
-		err := store.ExportLogical(ctx, src, pw)
-		pw.CloseWithError(err)
-		done <- err
-	}()
-	err := store.ImportLogical(ctx, dst, pr)
-	pr.CloseWithError(errors.New("import stopped"))
-	exportErr := <-done
+	return store.CopyLogical(ctx, src, dst, nil)
+}
+
+// CheckPromotion prevents a standalone machine from adopting an existing
+// cluster's settings when enabling clustering on its current database.
+func CheckPromotion(ctx context.Context, db *sql.DB) error {
+	v, err := NewShared(db).SharedVersion(ctx)
 	if err != nil {
+		return setupPostgresError(err, errSetupConnect)
+	}
+	if v != 0 {
+		return errSetupExistingCluster
+	}
+	return nil
+}
+
+// EnableCluster selects cluster mode on an already migrated database. The
+// next start seeds shared settings before it accepts clients.
+func EnableCluster(ctx context.Context, dir, databaseURL string, beforeSwitch func() error) error {
+	db, err := sql.Open(store.PostgresDriverName, databaseURL)
+	if err != nil {
+		return errSetupConnect
+	}
+	defer db.Close()
+	check, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := CheckPromotion(check, db); err != nil {
 		return err
 	}
-	return exportErr
+	cfg, err := config.Open(dir)
+	if err != nil {
+		return setupStage(ErrSetupLocalRead, err)
+	}
+	defer cfg.Close()
+	if err := beforeSwitch(); err != nil {
+		return setupStage(errSetupSave, err)
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.Database.Mode = config.DatabaseModeCluster
+		return nil
+	}); err != nil {
+		return setupStage(errSetupSave, err)
+	}
+	return nil
 }
 
 // JoinOptions configure Join.
@@ -196,9 +321,9 @@ func Join(ctx context.Context, o JoinOptions) (JoinResult, error) {
 		}
 	}
 
-	db, err := openPostgres(ctx, url, log)
+	db, err := openPostgres(ctx, url, log, nil)
 	if err != nil {
-		return res, err
+		return res, setupPostgresError(err, errSetupMigration)
 	}
 	defer db.Close()
 	doc, found, err := NewShared(db).LoadShared(ctx)
@@ -240,7 +365,7 @@ func Join(ctx context.Context, o JoinOptions) (JoinResult, error) {
 		if err != nil {
 			return err
 		}
-		merged.Database = config.Database{Driver: config.DatabasePostgres, URL: url}
+		merged.Database = config.Database{Driver: config.DatabasePostgres, URL: url, Mode: config.DatabaseModeCluster}
 		*c = merged
 		return nil
 	}); err != nil {

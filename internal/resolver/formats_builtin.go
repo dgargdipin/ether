@@ -14,11 +14,13 @@ import (
 // builtinFormatNames are the formats' names in traces and the explain
 // output; the console shows its own translated names by id.
 var builtinFormatNames = map[string]string{
+	core.Format3D:                      "3D video",
 	core.FormatDolbyVision:             "Dolby Vision",
 	core.FormatHDR:                     "HDR",
 	core.FormatHDR10:                   "HDR10",
 	core.FormatAtmos:                   "Atmos",
 	core.FormatRepackProper:            "Repack/Proper",
+	core.FormatChapters:                "Likely has chapters",
 	core.FormatLowBitrate:              "Low bitrate",
 	core.FormatPreferredLanguage:       "Preferred language",
 	core.FormatPreferredLanguageRegion: "Preferred language (other region)",
@@ -81,7 +83,7 @@ func builtinFormatMatches(rel core.Release, profile core.QualityProfile, caps co
 		}
 		// A 2160p remux is a UHD disc, which carries HDR10 even when the
 		// name does not say so.
-		if profile.AllowHDR && (info.HDR10 || info.DolbyVision || (info.Height >= 2160 && info.Source == core.SourceRemux)) {
+		if profile.AllowHDR && (info.HDR10 || info.DolbyVision || (info.ResolutionTier() == 2160 && info.Source == core.SourceRemux)) {
 			add(core.FormatHDR)
 		}
 	}
@@ -97,6 +99,9 @@ func builtinFormatMatches(rel core.Release, profile core.QualityProfile, caps co
 	}
 	if slices.Contains(core.FormatAudioCodecs, info.AudioCodec) {
 		add(core.AudioFormat(info.AudioCodec))
+	}
+	if releaseparse.IsStereo(info.Stereo3D) {
+		add(core.Format3D)
 	}
 	if info.Atmos {
 		add(core.FormatAtmos)
@@ -117,7 +122,7 @@ func builtinFormatMatches(rel core.Release, profile core.QualityProfile, caps co
 	if f.yearDiffers {
 		add(core.FormatSeriesYearDiffers)
 	}
-	if info.VideoCodec != "" && len(caps.VideoCodecs) > 0 && !caps.SupportsVideo(info.VideoCodec) {
+	if sourceCodecNeedsTranscode(info, caps) {
 		add(core.FormatVideoTranscode)
 	}
 	if info.AudioCodec != "" && len(caps.AudioCodecs) > 0 {

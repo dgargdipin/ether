@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,7 +12,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
-	"github.com/braedonsaunders/ether/internal/frontends/vela"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -91,7 +89,7 @@ func (a *App) pageLibraries(ctx context.Context) []core.PageLibrary {
 		}
 		for _, t := range c.effectiveTabs(ctx, lib) {
 			if t.Kind == core.TabRecommended {
-				pl.RowsTabs = append(pl.RowsTabs, core.PageTab{Key: t.Key, Label: t.Label})
+				pl.RowsTabs = append(pl.RowsTabs, core.PageTab{Key: t.Key, Label: t.Label, Card: t.Card})
 			}
 		}
 		out = append(out, pl)
@@ -198,13 +196,11 @@ var _ admin.Personalization = (*personalize.Engine)(nil)
 // pluginPageCandidates returns a plugin library's candidate shelves (before
 // the page arranges them) for Recommendations previews.
 func (a *App) pluginPageCandidates(ctx context.Context, viewer *core.User, id core.LibraryID, tab string) []core.HomeRow {
-	// Vela presents every plugin library (Silo only those given a Silo
-	// type), so its experience reads the page's shelves.
 	var svc *surfaceExperience
-	if a.frontends != nil && a.frontends.velaExperience != nil {
-		svc = a.frontends.velaExperience
+	if a.frontends != nil {
+		svc = a.frontends.designerExperience
 	} else if a.pluginsRT != nil && a.pluginsRT.kindCatalog != nil {
-		if raw, err := a.newSurfaceExperience("vela"); err == nil {
+		if raw, err := a.newSurfaceExperience(designerProtocol); err == nil {
 			svc, _ = raw.(*surfaceExperience)
 		}
 	}
@@ -227,15 +223,17 @@ func (a *App) pluginPageCandidates(ctx context.Context, viewer *core.User, id co
 	return rows
 }
 
+type designerSurfaceRowsKey struct{}
+
 // recommendationAppRows previews a concrete viewer without issuing row
 // receipts or writing a cached visit. The supplied situation also covers
 // scheduled and device-specific Designer previews.
 func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key core.PageKey, hc core.HubContext, count int) ([]core.HomeRow, bool, error) {
-	if viewer.ID <= 0 || a.frontends == nil || a.frontends.velaExperience == nil {
+	if viewer.ID <= 0 || a.frontends == nil || a.frontends.designerExperience == nil {
 		return nil, false, nil
 	}
-	svc := a.frontends.velaExperience
-	active, err := svc.active(ctx, viewer.ID)
+	svc := a.frontends.designerExperience
+	active, err := a.users.PolicyUser(ctx, viewer.ID)
 	if err != nil || active == nil {
 		// The typical-viewer simulation and synthetic diagnostic callers need
 		// no app session. The owner HTTP API already resolves active viewers.
@@ -243,8 +241,8 @@ func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key 
 	}
 	viewer = active
 	req := frontend.RowRequest{
-		Viewer: viewer, Device: frontend.Device{ID: "ether-page-preview", Product: "Vela", Platform: previewPlatform(hc.Device)},
-		Placement: frontend.PlacementHome, Limit: 50,
+		Viewer: viewer, Device: frontend.Device{ID: "ether-page-preview"},
+		Placement: frontend.PlacementHome, Limit: frontend.MaxPageRows,
 	}
 	var pluginTab string
 	if id, tab, ok := key.Library(); ok {
@@ -262,6 +260,11 @@ func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key 
 		ctx = reqmemo.With(ctx)
 	}
 	ctx = svc.NoProviderWait(ctx)
+	if key == core.PageHome && a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
+		// A preview is a single request. Join the same lineup check that a
+		// client can pick up on its next visit after the live revision changes.
+		_ = a.livetv.WaitForAppAvailability(core.WithLiveApp(ctx, string(designerProtocol)), viewer)
+	}
 	var assembled []frontend.Row
 	if pluginTab != "" {
 		var result frontend.PluginShelfRows
@@ -269,19 +272,18 @@ func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key 
 		assembled = result.Rows
 	} else {
 		sit := situationFor(req)
-		sit.Device, sit.Now, sit.Daypart, sit.Weekend = hc.Device, hc.Now, hc.Daypart, hc.Weekend
-		assembled, err = reqmemo.Do(ctx, fmt.Sprintf("preview:vela:%d:%s:%s:%d", viewer.ID, key, hc.Device, hc.Now.UnixNano()), func() ([]frontend.Row, error) {
-			return svc.Service.SnapshotRows(rowSnapshotContext(ctx, sit), req)
-		})
+		sit.Now, sit.Daypart, sit.Weekend = hc.Now, hc.Daypart, hc.Weekend
+		var surfaces []frontend.Row
+		assembled, err = snapshotRowCandidates(context.WithValue(ctx, designerSurfaceRowsKey{}, &surfaces), svc.rowCandidates, req, sit, designerProtocol)
+		if len(surfaces) > 0 {
+			assembled = append(assembled, surfaces...)
+			slices.SortStableFunc(assembled, func(a, b frontend.Row) int { return a.Rank - b.Rank })
+		}
 	}
 	if err != nil {
 		return nil, true, err
 	}
 	rows := make([]core.HomeRow, 0, len(assembled))
-	settings := a.cfg.Read().Frontends["vela"].Settings
-	assembled = slices.DeleteFunc(slices.Clone(assembled), func(row frontend.Row) bool {
-		return !vela.RowOffered(settings, row.Kind, row.Purpose)
-	})
 	for _, row := range assembled {
 		present := row.Layout.Present
 		present.Trailer = row.PreviewOnFocus
@@ -301,107 +303,29 @@ func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key 
 			case entry.Collection != nil:
 				home.Hub.Collections = append(home.Hub.Collections, *entry.Collection)
 			case entry.Playlist != nil:
-				home.Items = append(home.Items, core.Title{Key: entry.Playlist.Key, Title: entry.Playlist.Title, Type: "playlist"})
-			case entry.LiveChannel != nil && entry.LiveChannel.Current != nil:
-				programme := entry.LiveChannel.Current
-				art := livetv.PreviewProgrammeArtPath(viewer, entry.LiveChannel.ID, programme.ID)
-				home.Items = append(home.Items, core.Title{Key: livetv.PreviewChannelKey(entry.LiveChannel.ID), Title: programme.Title, Type: "live", ContentRating: programme.Rating, PosterPath: art})
+				card := core.Title{Key: entry.Playlist.Key, Title: entry.Playlist.Title, Type: "playlist"}
+				if art, ok := svc.artwork.(interface {
+					ArtPath(context.Context, frontend.ArtworkRequest, string) (string, int, error)
+				}); ok {
+					card.PosterPath, _, _ = art.ArtPath(ctx, frontend.ArtworkRequest{Viewer: viewer, Device: req.Device, Item: card.Key}, "poster")
+				}
+				home.Items = append(home.Items, card)
+			case entry.LiveChannel != nil:
+				channel := entry.LiveChannel
+				card := core.Title{Key: livetv.PreviewChannelKey(channel.ID), Title: channel.Name, Type: "live"}
+				if programme := channel.Current; programme != nil {
+					card.Title, card.ContentRating = programme.Title, programme.Rating
+					card.PosterPath = livetv.PreviewProgrammeArtPath(viewer, channel.ID, programme.ID)
+				}
+				home.Items = append(home.Items, card)
 			}
 		}
 		if surface := present.Surface; surface != nil && a.pluginsRT != nil && a.pluginsRT.screens != nil &&
-			a.pluginsRT.screens.HomeRowEmpty(core.WithLiveApp(ctx, "vela"), viewer, surface.Surface, hc.Now) {
+			a.pluginsRT.screens.HomeRowEmpty(core.WithLiveApp(ctx, string(designerProtocol)), viewer, surface.Surface, hc.Now) {
 			home.Hidden, home.HiddenCode, home.EmptyReason = true, "empty", "no-titles"
 		}
 		home.Hub.Items = home.Items
 		rows = append(rows, home)
 	}
-	if key == core.PageHome && a.personalize != nil {
-		id, _, filter, firstRow := a.personalize.FeaturedBannerAt(ctx, viewer, hc)
-		if id != "" {
-			sit := situationFor(req)
-			sit.Device, sit.Now, sit.Daypart, sit.Weekend = hc.Device, hc.Now, hc.Daypart, hc.Weekend
-			candidates := assembled
-			if firstRow {
-				candidates = nil
-				for i, row := range rows {
-					if !row.Hidden {
-						candidates = assembled[i : i+1]
-						break
-					}
-				}
-			}
-			heroes, err := svc.recommendationBanner(rowSnapshotContext(ctx, sit), req, candidates, filter, firstRow)
-			if err != nil {
-				return nil, true, err
-			}
-			banner := core.HomeRow{RowID: id, Kind: core.RowSourceFeaturedBanner}
-			for i, hero := range heroes {
-				if i == 0 {
-					banner.BannerSource = hero.RowTitle
-				}
-				banner.Items = append(banner.Items, hero.Title)
-			}
-			rows = append([]core.HomeRow{banner}, rows...)
-		}
-	}
 	return rows, true, nil
-}
-
-func (s *surfaceExperience) recommendationBanner(ctx context.Context, req frontend.RowRequest, rows []frontend.Row, filter func([]core.RatingKey) []core.RatingKey, firstRow bool) ([]vela.PreviewHero, error) {
-	if s.artwork == nil {
-		return nil, nil
-	}
-	ctx = frontend.WithArtworkKinds(frontend.WithoutArtworkMetadata(ctx), map[string]bool{frontend.ImageBackdrop: true})
-	pick := func(rows []frontend.Row) ([]vela.PreviewHero, error) {
-		var keys []core.RatingKey
-		seen := map[core.RatingKey]bool{}
-		for _, row := range rows {
-			for _, entry := range row.Entries[:min(len(row.Entries), vela.DefaultRowItemLimit)] {
-				if t := entry.Title; t != nil && !seen[t.Key] {
-					seen[t.Key] = true
-					keys = append(keys, t.Key)
-				}
-			}
-		}
-		if len(keys) == 0 {
-			return nil, nil
-		}
-		images, err := s.ItemArtworkPage(ctx, req.Viewer, req.Device, keys)
-		if err != nil {
-			return nil, err
-		}
-		states, err := s.Service.UserData(ctx, req.Viewer, keys)
-		if err != nil {
-			return nil, err
-		}
-		return vela.PreviewHeroTitles(rows, states, images, filter), nil
-	}
-	heroes, err := pick(rows)
-	if err != nil || firstRow || len(heroes) == 6 {
-		return heroes, err
-	}
-	req.HomeFallbackOnly, req.Limit = true, 6-len(heroes)
-	for _, hero := range heroes {
-		family := hero.Title.ShowKey
-		if family == 0 {
-			family = hero.Title.Key
-		}
-		req.ExcludeItems = append(req.ExcludeItems, family)
-	}
-	extra, err := s.Service.SnapshotRows(ctx, req)
-	if err != nil || len(extra) == 0 {
-		return heroes, err
-	}
-	return pick(append(slices.Clone(rows), extra...))
-}
-
-func previewPlatform(device string) string {
-	switch device {
-	case core.DeviceTV:
-		return "tvOS"
-	case core.DeviceDesktop:
-		return "macOS"
-	default:
-		return device
-	}
 }

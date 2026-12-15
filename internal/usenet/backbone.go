@@ -18,6 +18,9 @@ func (p *pool) backbone() string {
 // setBackbone sets the live backbone name. Safe while the pool serves.
 func (p *pool) setBackbone(name string) {
 	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "unknown" {
+		name = ""
+	}
 	p.backboneName.Store(&name)
 }
 

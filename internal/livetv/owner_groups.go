@@ -108,6 +108,10 @@ type OwnerGroupSource struct {
 	Name     string `json:"name"`
 }
 
+func providerGroupKey(sourceID, group string) OwnerGroupSource {
+	return OwnerGroupSource{SourceID: sourceID, Name: normGroup(group)}
+}
+
 func (g *OwnerGroupSource) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		SourceID   string `json:"sourceId"`
@@ -490,7 +494,7 @@ func compileSingleOwnerGroup(g OwnerGroup, sourceNames map[string]string) (*comp
 		sourceNames: sourceNames,
 	}
 	for _, sg := range g.Groups {
-		cg.sources[sg] = struct{}{}
+		cg.sources[providerGroupKey(sg.SourceID, sg.Name)] = struct{}{}
 	}
 	for _, cid := range g.Channels {
 		cg.channels[cid] = struct{}{}
@@ -549,7 +553,7 @@ func (cg *compiledOwnerGroup) matchesTarget(t channelRuleTarget) bool {
 	}
 	included := cg.all
 	if !included && len(cg.sources) > 0 {
-		_, included = cg.sources[OwnerGroupSource{SourceID: t.SourceID, Name: t.Group}]
+		_, included = cg.sources[providerGroupKey(t.SourceID, t.Group)]
 	}
 	if !included && len(cg.channels) > 0 {
 		_, included = cg.channels[t.ID]
@@ -611,21 +615,21 @@ type ownerGroupEntry struct {
 // generation so channel publication, ratings, and group memberships run in O(1)
 // without per-request channel scans or extra SQL reads.
 type ownerGroupIndex struct {
-	groups        []OwnerGroup
-	hasRules      bool
-	byID          map[string]ownerGroupEntry
-	ratings       *groupRatingIndex
-	appAll        map[string]ownerGroupAppRule
-	appGroups     map[string]map[OwnerGroupSource]ownerGroupAppRule
-	appChans      map[string]map[string]ownerGroupAppRule
-	appHasHide    map[string]bool
-	visibleAll    []frontend.LiveGroup
-	visibleGroups map[OwnerGroupSource][]frontend.LiveGroup
-	visibleChans  map[string][]frontend.LiveGroup
-	visibleOrder  map[string]int
-	hiddenAll     bool
-	hiddenGroups  map[OwnerGroupSource]struct{}
-	hiddenChans   map[string]struct{}
+	groups       []OwnerGroup
+	hasRules     bool
+	byID         map[string]ownerGroupEntry
+	ratings      *groupRatingIndex
+	appAll       map[string]ownerGroupAppRule
+	appGroups    map[string]map[OwnerGroupSource]ownerGroupAppRule
+	appChans     map[string]map[string]ownerGroupAppRule
+	appHasHide   map[string]bool
+	memberAll    []frontend.LiveGroup
+	memberGroups map[OwnerGroupSource][]frontend.LiveGroup
+	memberChans  map[string][]frontend.LiveGroup
+	visibleOrder map[string]int
+	hiddenAll    bool
+	hiddenGroups map[OwnerGroupSource]struct{}
+	hiddenChans  map[string]struct{}
 }
 
 func compileOwnerGroupIndex(gs []OwnerGroup) *ownerGroupIndex {
@@ -638,19 +642,19 @@ func compileOwnerGroupIndexWithTargets(gs []OwnerGroup, targets []channelRuleTar
 	}
 	hasRules := anyGroupHasRules(gs)
 	x := &ownerGroupIndex{
-		groups:        gs,
-		hasRules:      hasRules,
-		byID:          make(map[string]ownerGroupEntry, len(gs)),
-		ratings:       newGroupRatingIndex(),
-		appAll:        make(map[string]ownerGroupAppRule, len(Apps)),
-		appGroups:     make(map[string]map[OwnerGroupSource]ownerGroupAppRule, len(Apps)),
-		appChans:      make(map[string]map[string]ownerGroupAppRule, len(Apps)),
-		appHasHide:    make(map[string]bool, len(Apps)),
-		visibleGroups: map[OwnerGroupSource][]frontend.LiveGroup{},
-		visibleChans:  map[string][]frontend.LiveGroup{},
-		visibleOrder:  make(map[string]int, len(gs)),
-		hiddenGroups:  map[OwnerGroupSource]struct{}{},
-		hiddenChans:   map[string]struct{}{},
+		groups:       gs,
+		hasRules:     hasRules,
+		byID:         make(map[string]ownerGroupEntry, len(gs)),
+		ratings:      newGroupRatingIndex(),
+		appAll:       make(map[string]ownerGroupAppRule, len(Apps)),
+		appGroups:    make(map[string]map[OwnerGroupSource]ownerGroupAppRule, len(Apps)),
+		appChans:     make(map[string]map[string]ownerGroupAppRule, len(Apps)),
+		appHasHide:   make(map[string]bool, len(Apps)),
+		memberGroups: map[OwnerGroupSource][]frontend.LiveGroup{},
+		memberChans:  map[string][]frontend.LiveGroup{},
+		visibleOrder: make(map[string]int, len(gs)),
+		hiddenGroups: map[OwnerGroupSource]struct{}{},
+		hiddenChans:  map[string]struct{}{},
 	}
 	for _, app := range Apps {
 		x.appGroups[app] = map[OwnerGroupSource]ownerGroupAppRule{}
@@ -676,15 +680,15 @@ func compileOwnerGroupIndexWithTargets(gs []OwnerGroup, targets []channelRuleTar
 				}
 			}
 			x.byID[g.ID] = entry
+			lg := frontend.LiveGroup{ID: g.ID, Name: g.Name}
+			for cid := range entry.matchedChans {
+				x.memberChans[cid] = append(x.memberChans[cid], lg)
+			}
 			if g.Hidden {
 				for cid := range entry.matchedChans {
 					x.hiddenChans[cid] = struct{}{}
 				}
 				continue
-			}
-			lg := frontend.LiveGroup{ID: g.ID, Name: g.Name}
-			for cid := range entry.matchedChans {
-				x.visibleChans[cid] = append(x.visibleChans[cid], lg)
 			}
 			for app, show := range g.Apps {
 				if !slices.Contains(Apps, app) {
@@ -713,12 +717,24 @@ func compileOwnerGroupIndexWithTargets(gs []OwnerGroup, targets []channelRuleTar
 		}
 
 		x.byID[g.ID] = entry
+		if !entry.hasRules {
+			lg := frontend.LiveGroup{ID: g.ID, Name: g.Name}
+			if g.All {
+				x.memberAll = append(x.memberAll, lg)
+			}
+			for sg := range entry.sources {
+				x.memberGroups[sg] = append(x.memberGroups[sg], lg)
+			}
+			for _, cid := range g.Channels {
+				x.memberChans[cid] = append(x.memberChans[cid], lg)
+			}
+		}
 		if g.Hidden {
 			if !entry.hasRules {
 				if g.All {
 					x.hiddenAll = true
 				}
-				for _, sg := range g.Groups {
+				for sg := range entry.sources {
 					x.hiddenGroups[sg] = struct{}{}
 				}
 				for _, cid := range g.Channels {
@@ -742,16 +758,6 @@ func compileOwnerGroupIndexWithTargets(gs []OwnerGroup, targets []channelRuleTar
 			}
 			continue
 		}
-		lg := frontend.LiveGroup{ID: g.ID, Name: g.Name}
-		if g.All {
-			x.visibleAll = append(x.visibleAll, lg)
-		}
-		for _, sg := range g.Groups {
-			x.visibleGroups[sg] = append(x.visibleGroups[sg], lg)
-		}
-		for _, cid := range g.Channels {
-			x.visibleChans[cid] = append(x.visibleChans[cid], lg)
-		}
 		for app, show := range g.Apps {
 			if !slices.Contains(Apps, app) {
 				continue
@@ -764,7 +770,7 @@ func compileOwnerGroupIndexWithTargets(gs []OwnerGroup, targets []channelRuleTar
 				x.appAll[app] = rule
 			}
 			gm := x.appGroups[app]
-			for _, sg := range g.Groups {
+			for sg := range entry.sources {
 				if _, exists := gm[sg]; !exists {
 					gm[sg] = rule
 				}
@@ -786,7 +792,7 @@ func compileOwnerGroupIndexWithTargets(gs []OwnerGroup, targets []channelRuleTar
 					x.ratings.channels[cid] = rr
 				}
 			}
-			for _, sg := range g.Groups {
+			for sg := range entry.sources {
 				if _, exists := x.ratings.groups[sg]; !exists {
 					x.ratings.groups[sg] = rr
 				}
@@ -932,7 +938,7 @@ func (x *ownerGroupIndex) groupAppRule(sourceID, group, channelID, app string) (
 	}
 	best := x.appAll[app]
 	if gm := x.appGroups[app]; gm != nil {
-		if cand := gm[OwnerGroupSource{SourceID: sourceID, Name: group}]; cand.set && (!best.set || cand.order < best.order) {
+		if cand := gm[providerGroupKey(sourceID, group)]; cand.set && (!best.set || cand.order < best.order) {
 			best = cand
 		}
 	}
@@ -1022,7 +1028,7 @@ func (x *ownerGroupIndex) inHiddenGroup(sourceID, group, channelID string) bool 
 	if x.hiddenAll {
 		return true
 	}
-	if _, ok := x.hiddenGroups[OwnerGroupSource{SourceID: sourceID, Name: group}]; ok {
+	if _, ok := x.hiddenGroups[providerGroupKey(sourceID, group)]; ok {
 		return true
 	}
 	_, ok := x.hiddenChans[channelID]
@@ -1030,21 +1036,28 @@ func (x *ownerGroupIndex) inHiddenGroup(sourceID, group, channelID string) bool 
 }
 
 func (x *ownerGroupIndex) memberships(sourceID, group, channelID string) []frontend.LiveGroup {
+	return x.groupMemberships(sourceID, group, channelID, false)
+}
+
+func (x *ownerGroupIndex) groupMemberships(sourceID, group, channelID string, includeHidden bool) []frontend.LiveGroup {
 	if x == nil || len(x.groups) == 0 {
 		return []frontend.LiveGroup{}
 	}
-	byGroup := x.visibleGroups[OwnerGroupSource{SourceID: sourceID, Name: group}]
-	byChan := x.visibleChans[channelID]
-	if len(x.visibleAll) == 0 && len(byGroup) == 0 && len(byChan) == 0 {
+	byGroup := x.memberGroups[providerGroupKey(sourceID, group)]
+	byChan := x.memberChans[channelID]
+	if len(x.memberAll) == 0 && len(byGroup) == 0 && len(byChan) == 0 {
 		return []frontend.LiveGroup{}
 	}
-	out := make([]frontend.LiveGroup, 0, len(x.visibleAll)+len(byGroup)+len(byChan))
+	out := make([]frontend.LiveGroup, 0, len(x.memberAll)+len(byGroup)+len(byChan))
 	add := func(lg frontend.LiveGroup) {
+		if !includeHidden && x.byID[lg.ID].group.Hidden {
+			return
+		}
 		if !slices.ContainsFunc(out, func(v frontend.LiveGroup) bool { return v.ID == lg.ID }) {
 			out = append(out, lg)
 		}
 	}
-	for _, lg := range x.visibleAll {
+	for _, lg := range x.memberAll {
 		add(lg)
 	}
 	for _, lg := range byGroup {
@@ -1079,7 +1092,7 @@ func (x *ownerGroupIndex) inGroup(groupID, sourceID, group, channelID string) bo
 	if entry.group.All {
 		return true
 	}
-	if _, ok := entry.sources[OwnerGroupSource{SourceID: sourceID, Name: group}]; ok {
+	if _, ok := entry.sources[providerGroupKey(sourceID, group)]; ok {
 		return true
 	}
 	_, ok = entry.channels[channelID]

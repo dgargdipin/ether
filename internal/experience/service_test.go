@@ -427,6 +427,7 @@ func TestStateMutationsCarrySurfaceOrigin(t *testing.T) {
 	viewer := &core.User{ID: 1}
 	title := &core.Title{Key: core.MovieKey(42), Type: core.TypeMovie}
 	watch := state.New(store.OpenTest(t), state.Options{})
+	defer func() { _ = watch.Close(ctx) }()
 	var origins []core.Protocol
 	unsub := watch.Subscribe(func(event state.Event) { origins = append(origins, event.Origin.Surface) })
 	defer unsub()
@@ -439,6 +440,9 @@ func TestStateMutationsCarrySurfaceOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.SetLikes(ctx, viewer, title.Key, &yes); err != nil {
+		t.Fatal(err)
+	}
+	if err := watch.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if len(origins) < 3 {

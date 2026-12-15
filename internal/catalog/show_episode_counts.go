@@ -19,24 +19,7 @@ func init() {
 CREATE TABLE catalog_show_episodes(show_key INTEGER PRIMARY KEY, known INTEGER NOT NULL);
 INSERT INTO catalog_show_episodes(show_key, known)
  SELECT show_key, COUNT(*) FROM catalog_titles WHERE type='episode' AND adult=0 AND released_ts<>0 AND show_key<>0 GROUP BY show_key;
-CREATE TRIGGER catalog_show_episodes_insert AFTER INSERT ON catalog_titles
-WHEN new.type='episode' AND new.adult=0 AND new.released_ts<>0 AND new.show_key<>0 BEGIN
- INSERT INTO catalog_show_episodes(show_key, known) VALUES (new.show_key, 1)
-  ON CONFLICT(show_key) DO UPDATE SET known=known+1;
-END;
-CREATE TRIGGER catalog_show_episodes_delete AFTER DELETE ON catalog_titles
-WHEN old.type='episode' AND old.adult=0 AND old.released_ts<>0 AND old.show_key<>0 BEGIN
- UPDATE catalog_show_episodes SET known=known-1 WHERE show_key=old.show_key;
-END;
-CREATE TRIGGER catalog_show_episodes_update AFTER UPDATE OF type, adult, released_ts, show_key ON catalog_titles
-WHEN (old.type='episode' AND old.adult=0 AND old.released_ts<>0 AND old.show_key<>0) IS NOT (new.type='episode' AND new.adult=0 AND new.released_ts<>0 AND new.show_key<>0)
- OR old.show_key IS NOT new.show_key BEGIN
- UPDATE catalog_show_episodes SET known=known-1
-  WHERE show_key=old.show_key AND old.type='episode' AND old.adult=0 AND old.released_ts<>0;
- INSERT INTO catalog_show_episodes(show_key, known)
-  SELECT new.show_key, 1 WHERE new.type='episode' AND new.adult=0 AND new.released_ts<>0 AND new.show_key<>0
-  ON CONFLICT(show_key) DO UPDATE SET known=known+1;
-END;`)
+`+sqliteShowEpisodeCountTriggers(""))
 	store.RegisterDialect("catalog", 24, store.Postgres, `
 CREATE TABLE catalog_show_episodes(show_key BIGINT PRIMARY KEY, known BIGINT NOT NULL);
 INSERT INTO catalog_show_episodes(show_key, known)
@@ -56,6 +39,28 @@ CREATE TRIGGER catalog_show_episodes_count AFTER INSERT OR DELETE OR UPDATE OF t
  FOR EACH ROW EXECUTE FUNCTION catalog_show_episodes_count();`)
 }
 
+func sqliteShowEpisodeCountTriggers(guard string) string {
+	oldMember, newMember := episodeRatingsMember("old"), episodeRatingsMember("new")
+	return `CREATE TRIGGER catalog_show_episodes_insert AFTER INSERT ON catalog_titles
+WHEN ` + newMember + guard + ` BEGIN
+ INSERT INTO catalog_show_episodes(show_key, known) VALUES (new.show_key, 1)
+  ON CONFLICT(show_key) DO UPDATE SET known=known+1;
+END;
+CREATE TRIGGER catalog_show_episodes_delete AFTER DELETE ON catalog_titles
+WHEN ` + oldMember + ` BEGIN
+ UPDATE catalog_show_episodes SET known=known-1 WHERE show_key=old.show_key;
+END;
+CREATE TRIGGER catalog_show_episodes_update AFTER UPDATE OF type, adult, released_ts, show_key ON catalog_titles
+WHEN (` + oldMember + `) IS NOT (` + newMember + `)
+ OR old.show_key IS NOT new.show_key BEGIN
+ UPDATE catalog_show_episodes SET known=known-1
+  WHERE show_key=old.show_key AND old.type='episode' AND old.adult=0 AND old.released_ts<>0;
+ INSERT INTO catalog_show_episodes(show_key, known)
+  SELECT new.show_key, 1 WHERE ` + newMember + `
+  ON CONFLICT(show_key) DO UPDATE SET known=known+1;
+END;`
+}
+
 // countStoredEpisodesBySeries counts what StoredEpisodesByKey pages for a
 // filter that constrains the series, and the episodes only by the viewer's
 // rating cap and share filter: the sum of each admitted series' known
@@ -63,6 +68,9 @@ CREATE TRIGGER catalog_show_episodes_count AFTER INSERT OR DELETE OR UPDATE OF t
 // restriction admits), less those not yet aired. ok is false when the filter
 // also constrains the episodes otherwise; the caller counts those directly.
 func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter) (int, bool, error) {
+	if ownedLibrarySource(f) || f.EpisodeShowKey != 0 {
+		return 0, false, nil
+	}
 	show, childExclude := splitStoredFilter(f, core.KindEpisode)
 	if !c.histogramVisible(f.ChildVisibility) {
 		return 0, false, nil
@@ -127,20 +135,17 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	}
 	hidden := 0
 	if len(childExclude) > 0 {
-		vals := make([]any, 0, len(childExclude)+1+len(episodeArgs))
-		for _, k := range childExclude {
-			vals = append(vals, k)
-		}
+		membership, vals := c.keyMembership("e.key", false, childExclude)
 		vals = append(vals, c.now().Unix())
 		vals = append(vals, episodeArgs...)
-		q := `SELECT COUNT(*) FROM catalog_titles e WHERE e.key IN (` + placeholders(len(childExclude)) + `) AND e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts<=? AND e.show_key<>0 AND ` + episodes
+		q := `SELECT COUNT(*) FROM catalog_titles e WHERE ` + membership + ` AND e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts<=? AND e.show_key<>0 AND ` + episodes
 		if err := c.db.QueryRowContext(ctx, q, vals...).Scan(&hidden); err != nil {
 			return 0, false, err
 		}
 	}
 	if f.GatePolicy != "" && f.EpisodeGateCutoff != 0 {
 		gNow := gateNowTS(f, c.now().Unix())
-		evidence, evidenceArgs := gateEvidenceSQL("e.key", false, f, gNow)
+		evidence, evidenceArgs := gateEvidenceSQL("e.key", f)
 		vals := append([]any{f.EpisodeGateCutoff, gNow}, evidenceArgs...)
 		vals = append(vals, c.now().Unix())
 		q := `SELECT COUNT(*) FROM catalog_titles e

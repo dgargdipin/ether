@@ -29,8 +29,8 @@ func TestVelaSourceProblemSeparatesLocalizedMessageAndPluginDetail(t *testing.T)
 	if decodeErr := json.Unmarshal(w.Body.Bytes(), &body); decodeErr != nil {
 		t.Fatal(decodeErr)
 	}
-	if w.Code != http.StatusUnprocessableEntity || body.Error.Code != "releases_rejected" ||
-		body.Error.Message != "No release matched this title" || body.Error.Detail != "No indexed release matched this scene's date." {
+	if w.Code != http.StatusUnprocessableEntity || body.Error.Code != "playback_unavailable" ||
+		body.Error.Message != "This title can't play right now. Try again in a few minutes." || body.Error.Detail != "" {
 		t.Fatalf("Vela rejection = %d %+v", w.Code, body.Error)
 	}
 }

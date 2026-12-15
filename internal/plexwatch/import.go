@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plexguid"
 	"github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The sweep walks verified movie and show identities in key order (movie
@@ -49,8 +50,8 @@ func (s *Service) importPass(ctx context.Context, acct accountRow) (bool, error)
 			if err != nil || !more {
 				return false, err
 			}
+			budget--
 			if requested {
-				budget--
 				if err := s.wait(ctx); err != nil {
 					return true, err
 				}
@@ -78,11 +79,11 @@ func (s *Service) importPass(ctx context.Context, acct accountRow) (bool, error)
 		cursor = core.RatingKey(n)
 	}
 	for budget > 0 {
-		page, err := s.guid.VerifiedRange(ctx, cursor, sweepBelow, maxStateBatch)
+		page, next, err := s.guid.VerifiedRange(ctx, cursor, sweepBelow, maxStateBatch)
 		if err != nil {
 			return false, err
 		}
-		if len(page) == 0 {
+		if next == 0 {
 			if err := s.saveCursor(ctx, acct, "", true); err != nil {
 				return false, err
 			}
@@ -92,12 +93,12 @@ func (s *Service) importPass(ctx context.Context, acct accountRow) (bool, error)
 		if err != nil {
 			return false, err
 		}
-		cursor = page[len(page)-1].Key
+		cursor = next
 		if err := s.saveCursor(ctx, acct, strconv.FormatInt(int64(cursor), 10), false); err != nil {
 			return false, err
 		}
+		budget--
 		if requested {
-			budget--
 			if err := s.wait(ctx); err != nil {
 				return false, err
 			}
@@ -146,26 +147,24 @@ func (s *Service) activePass(ctx context.Context, acct accountRow, after int64, 
 // viewer's recent activity and watchlist.
 func (s *Service) activeShows(ctx context.Context, userID int64, after core.RatingKey) ([]core.RatingKey, error) {
 	set := map[core.RatingKey]bool{}
-	add := func(k core.RatingKey) {
-		switch k.Kind() {
-		case core.KindShow, core.KindSeason, core.KindEpisode:
-			if show := core.ShowKey(k.TMDB()); show > after {
-				set[show] = true
-			}
+	add := func(show core.RatingKey) {
+		if show > after {
+			set[show] = true
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM state_watch WHERE user_id=? AND updated_at>=?`,
-		userID, s.now().Add(-activeWindow).UnixNano())
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT `+store.CatalogShowKeySQL("w.rating_key", "a.show_key")+`
+		FROM state_watch w LEFT JOIN catalog_allocated_child a ON a.key=w.rating_key
+		WHERE w.user_id=? AND w.updated_at>=?`, userID, s.now().Add(-activeWindow).UnixNano())
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
-		var k int64
+		var k sql.NullInt64
 		if err := rows.Scan(&k); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		add(core.RatingKey(k))
+		add(core.RatingKey(k.Int64))
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -178,7 +177,16 @@ func (s *Service) activeShows(ctx context.Context, userID int64, after core.Rati
 			return nil, err
 		}
 		for _, k := range keys {
-			add(k)
+			switch k.Kind() {
+			case core.KindShow:
+				add(k)
+			case core.KindSeason, core.KindEpisode:
+				show, _, _, _, err := store.ChildCoordinates(ctx, s.db, k)
+				if err != nil {
+					return nil, err
+				}
+				add(show)
+			}
 		}
 	}
 	out := make([]core.RatingKey, 0, len(set))
@@ -250,16 +258,11 @@ func (s *Service) expandStep(ctx context.Context, acct accountRow) (requested, m
 	if err != nil {
 		return false, false, err
 	}
-	tmdb := core.RatingKey(show).TMDB()
-	lo, hi := core.EpisodeKey(tmdb, 0, 0)-1, core.EpisodeKey(tmdb+1, 0, 0)
-	if core.RatingKey(after) > lo {
-		lo = core.RatingKey(after)
-	}
-	page, err := s.guid.VerifiedRange(ctx, lo, hi, maxStateBatch)
+	page, next, err := s.guid.VerifiedEpisodes(ctx, core.RatingKey(show), core.RatingKey(after), maxStateBatch)
 	if err != nil {
 		return false, false, err
 	}
-	if len(page) == 0 {
+	if next == 0 {
 		_, err = s.db.ExecContext(ctx, `DELETE FROM plexwatch_expand WHERE user_id=? AND show_key=? AND after_key=?`, acct.userID, show, after)
 		return false, true, err
 	}
@@ -268,19 +271,20 @@ func (s *Service) expandStep(ctx context.Context, acct accountRow) (requested, m
 		return requested, false, err
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE plexwatch_expand SET after_key=? WHERE user_id=? AND show_key=? AND after_key=?`,
-		int64(page[len(page)-1].Key), acct.userID, show, after)
+		int64(next), acct.userID, show, after)
 	return requested, true, err
 }
 
 type remoteRow struct {
-	watched    bool
-	viewedAt   int64
-	offset     int64 // ms
-	viewState  string
-	rating     int
-	leaves     int
-	observedAt time.Time
-	ours       bool
+	watched          bool
+	viewedAt         int64
+	offset           int64 // ms
+	viewState        string
+	rating           int
+	leaves           int
+	observedAt       time.Time
+	ratingObservedAt time.Time
+	ours             bool
 }
 
 // importBatch reads one batch of userState and applies it. requested is
@@ -367,21 +371,22 @@ func (s *Service) loadRemote(ctx context.Context, userID int64, byHex map[string
 		args = append(args, int64(k))
 		marks = append(marks, "?")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key, watched, viewed_at, view_offset, view_state, rating, leaves, observed_at, ours FROM plexwatch_remote
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key, watched, viewed_at, view_offset, view_state, rating, leaves, observed_at, ours, rating_observed_at FROM plexwatch_remote
 		WHERE user_id=? AND rating_key IN (`+strings.Join(marks, ",")+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var key, observed int64
+		var key, observed, ratingObserved int64
 		var watched, ours int
 		var r remoteRow
-		if err := rows.Scan(&key, &watched, &r.viewedAt, &r.offset, &r.viewState, &r.rating, &r.leaves, &observed, &ours); err != nil {
+		if err := rows.Scan(&key, &watched, &r.viewedAt, &r.offset, &r.viewState, &r.rating, &r.leaves, &observed, &ours, &ratingObserved); err != nil {
 			return nil, err
 		}
 		r.watched, r.ours = watched != 0, ours != 0
-		r.observedAt = time.Unix(0, observed)
+		r.observedAt = unixNanoOrZero(observed)
+		r.ratingObservedAt = unixNanoOrZero(ratingObserved)
 		out[core.RatingKey(key)] = r
 	}
 	return out, rows.Err()
@@ -419,8 +424,8 @@ func (s *Service) observeShow(ctx context.Context, userID int64, key core.Rating
 //     that read wins; otherwise Plex's change applies now.
 //   - a resume position set on Plex: its lastViewedAt competes with the
 //     local watch clock in state.ApplyRemoteResume, so a stale position
-//     never resurrects a title finished or marked in Ether since. A watch
-//     change in the same read wins over the position. A position cleared
+//     never resurrects a title finished or marked in Ether since. A watched
+//     flag and an active rewatch position share one update. A position cleared
 //     on Plex follows the untimed rule above.
 //   - a value Ether wrote itself (ours) is adopted, not applied. Timeline
 //     writes move lastViewedAt, so a lastViewedAt within ownSlack of
@@ -444,7 +449,7 @@ func (s *Service) applyRemote(ctx context.Context, userID int64, key core.Rating
 	var watchAt time.Time
 	on, off := true, false
 	switch {
-	case !seen:
+	case prev.observedAt.IsZero():
 		if cur.Watched {
 			watched, watchAt = &on, unixOrZero(cur.ViewedAt)
 		}
@@ -459,21 +464,20 @@ func (s *Service) applyRemote(ctx context.Context, userID int64, key core.Rating
 	var rating *float64
 	var ratingAt time.Time
 	switch {
-	case !seen:
+	case prev.ratingObservedAt.IsZero():
 		if cur.Rating > 0 && local.rating == 0 {
 			v := float64(cur.Rating)
 			rating, ratingAt = &v, now
 		}
-	case prev.ours && cur.Rating == prev.rating:
 	case cur.Rating != prev.rating:
-		if !local.ratingAt.After(prev.observedAt) && plexRating(local.rating) != cur.Rating && (cur.Rating > 0 || local.rating > 0) {
+		if !local.ratingAt.After(prev.ratingObservedAt) && plexRating(local.rating) != cur.Rating && (cur.Rating > 0 || local.rating > 0) {
 			v := float64(cur.Rating)
 			rating, ratingAt = &v, now
 		}
 	}
 	resume := int64(-1)
 	var resumeAt time.Time
-	ownEcho := seen && prev.ours && cur.ViewedAt <= prev.observedAt.Unix()+ownSlack
+	ownEcho := prev.ours && cur.ViewedAt <= prev.observedAt.Unix()+ownSlack
 	switch {
 	case cur.invalidOffset, watched != nil, cur.Offset == prev.offset, ownEcho:
 	case cur.Offset > 0:
@@ -485,13 +489,21 @@ func (s *Service) applyRemote(ctx context.Context, userID int64, key core.Rating
 			resume, resumeAt = 0, now
 		}
 	}
+	applied := false
+	if watched != nil && *watched && !watchAt.IsZero() && cur.Offset > 0 && !cur.invalidOffset && !ownEcho {
+		err := s.state.ApplyRemoteRewatch(ctx, userID, key, watchAt, time.Duration(cur.Offset)*time.Millisecond)
+		if err != nil && !errors.Is(err, state.ErrLocalNewer) {
+			return err
+		}
+		applied = err == nil
+		watched = nil
+	}
 	if watched != nil || rating != nil {
 		err := s.state.ApplyRemote(ctx, userID, key, watched, watchAt, rating, ratingAt)
 		if err != nil && !errors.Is(err, state.ErrLocalNewer) {
 			return err
 		}
 	}
-	applied := false
 	if resume >= 0 {
 		err := s.state.ApplyRemoteResume(ctx, userID, key, time.Duration(resume)*time.Millisecond, resumeAt)
 		if err != nil && !errors.Is(err, state.ErrLocalNewer) {
@@ -499,7 +511,7 @@ func (s *Service) applyRemote(ctx context.Context, userID int64, key core.Rating
 		}
 		applied = err == nil && resume > 0
 	}
-	if err := s.applyContinue(ctx, userID, key, prev, seen, cur, local, ownEcho, applied); err != nil {
+	if err := s.applyContinue(ctx, userID, key, prev, !prev.observedAt.IsZero(), cur, local, ownEcho, applied); err != nil {
 		return err
 	}
 	if !seen && !cur.Watched && cur.ViewedAt == 0 && cur.Rating == 0 && cur.Offset == 0 && cur.ViewState == "" {
@@ -509,10 +521,10 @@ func (s *Service) applyRemote(ctx context.Context, userID int64, key core.Rating
 	if cur.Watched {
 		w = 1
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO plexwatch_remote(user_id, rating_key, watched, viewed_at, view_offset, view_state, rating, observed_at, ours) VALUES(?,?,?,?,?,?,?,?,0)
+	_, err = s.db.ExecContext(ctx, `INSERT INTO plexwatch_remote(user_id, rating_key, watched, viewed_at, view_offset, view_state, rating, observed_at, rating_observed_at, ours) VALUES(?,?,?,?,?,?,?,?,?,0)
 		ON CONFLICT(user_id, rating_key) DO UPDATE SET watched=excluded.watched, viewed_at=excluded.viewed_at, view_offset=excluded.view_offset,
-		  view_state=excluded.view_state, rating=excluded.rating, observed_at=excluded.observed_at, ours=0`,
-		userID, int64(key), w, cur.ViewedAt, cur.Offset, cur.ViewState, cur.Rating, now.UnixNano())
+		  view_state=excluded.view_state, rating=excluded.rating, observed_at=excluded.observed_at, rating_observed_at=excluded.rating_observed_at, ours=0`,
+		userID, int64(key), w, cur.ViewedAt, cur.Offset, cur.ViewState, cur.Rating, now.UnixNano(), now.UnixNano())
 	return err
 }
 

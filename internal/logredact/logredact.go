@@ -31,7 +31,8 @@ var sensitive = map[string]bool{
 	"authtoken": true, "idtoken": true, "sessiontoken": true, "xetheradmintoken": true, "etheradmintoken": true,
 	"xetherrecoverytoken": true, "recoverytoken": true, "recoverycode": true,
 	"xetherstreamtoken": true, "streamtoken": true, "xetherreadtoken": true, "readtoken": true,
-	"plugintoken": true, "sharetoken": true, "downloadtoken": true,
+	"xetherresolvetoken": true, "resolvetoken": true, "xetherviewertoken": true, "viewertoken": true,
+	"xetherdeliverytoken": true, "plugintoken": true, "sharetoken": true, "downloadtoken": true,
 	"credential": true, "xetherplugincredential": true, "xetherbackuppassword": true, "xetherpick": true, "xembytoken": true, "xembyauthorization": true, "xmediabrowsertoken": true, "xroomtoken": true, "jointoken": true, "roomaccesstoken": true, "opentoken": true, "ticket": true, "code": true, "devicecode": true, "pincode": true, "codeverifier": true, "invite": true, "secrets": true, "tag": true, "imagetags": true, "backdropimagetags": true,
 	"username": true, "password": true, "passwd": true, "pwd": true, "pw": true, "newpw": true, "currentpw": true, "currentpassword": true, "pass": true, "passkey": true, "authkey": true, "torrentpass": true,
 	"secret": true, "clientsecret": true, "apikey": true, "xapikey": true, "apitoken": true,
@@ -70,6 +71,12 @@ var (
 	trackerPathAfter  = regexp.MustCompile(`(?i)(/(?:announce|scrape)(?:\.php)?/)[0-9a-z]{32,}\b`)
 	trackerPathBefore = regexp.MustCompile(`(?i)(/)[0-9a-z]{32,}(/(?:announce|scrape)(?:\.php)?(?:$|[/?#&"'\s;,)\]}]))`)
 
+	// Add-on settings and debrid download credentials can sit in the path.
+	addonSetting     = regexp.MustCompile(`(?i)(/(?:realdebrid|alldebrid|premiumize|torbox|torrin)(?:=|%3d)|/resolve/(?:realdebrid|alldebrid|premiumize|torbox|torrin)/)[^/\s?#"'<>\\]+`)
+	addonConfig      = regexp.MustCompile(`(?i)(/)(?:[a-z0-9_+%-]{16,}={0,2})(/(?:manifest\.json|catalog|meta|stream|subtitles|playback)\b)`)
+	debridDownload   = regexp.MustCompile(`(?i)(https?://(?:[a-z0-9-]+\.)*(?:real-debrid\.com|realdebrid\.com|alldebrid\.com|premiumize\.me|torbox\.app|debrid-link\.com)/(?:d|dl|download)/)[^/\s?#"'<>\\]+`)
+	easynewsDownload = regexp.MustCompile(`(?i)(https?://(?:[a-z0-9-]+\.)*easynews\.com/dl/)[^/:\s?#"'<>\\]+:[^/@\s?#"'<>\\]+@`)
+
 	// Magnet tracker/source parameters (tr, xs, as, ws, optionally numbered)
 	// and percent-encoded URLs whose inner query or path may carry passkeys.
 	magnetParam = regexp.MustCompile(`(?i)(^|[?&#;\s,(\[{])((?:tr|xs|as|ws)(?:\.[0-9]+)?)=((?:[^&#\s"'<>;,)\[\]{}]|\[redacted\])+)`)
@@ -85,7 +92,7 @@ var (
 	// the line, token headers and Authorization (in its canonical spelling,
 	// so prose such as "authorization: failed" is left alone) one value.
 	cookie      = regexp.MustCompile(`(?i)\b(cookie|set-cookie)(\s*:\s*\[?|:\[)([^\]\r\n]+)`)
-	tokenHeader = regexp.MustCompile(`(?i)\b(x-plex-token|x-ether-admin-token|x-ether-recovery-token|x-ether-stream-token|x-ether-read-token|x-ether-plugin-credential|x-ether-backup-password|x-ether-pick|x-emby-token|x-mediabrowser-token|x-room-token|x-api-key)(\s*:\s*\[?|:\[)([^\s\],;"]+)`)
+	tokenHeader = regexp.MustCompile(`(?i)\b(x-plex-token|x-ether-admin-token|x-ether-recovery-token|x-ether-stream-token|x-ether-read-token|x-ether-resolve-token|x-ether-viewer-token|x-ether-delivery-token|x-ether-plugin-credential|x-ether-backup-password|x-ether-pick|x-emby-token|x-mediabrowser-token|x-room-token|x-api-key)(\s*:\s*\[?|:\[)([^\s\],;"]+)`)
 	authHeader  = regexp.MustCompile(`\b(Authorization|Proxy-Authorization)(: ?\[?|:\[)((?:[A-Za-z]+ )?[^\s\],;"]+)`)
 	// scheme://user:password@host
 	userinfo = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*):([^@/\s]+)@`)
@@ -94,9 +101,9 @@ var (
 	// Ether's own credentials: console sessions and cast delegations.
 	own = regexp.MustCompile(`\bether-(admin|cast|recovery)-[A-Za-z0-9]+`)
 	// Path capabilities and WebSocket subprotocol credentials have no key=value name.
-	pathCapability   = regexp.MustCompile(`(?i)(/(?:stremio/image|m3u/image|xtream/image|api/v2/images|sessions/lazy|ether/api/addon-relay|auth/keys|vela/v0/launch|vela/v0/pad)/|/(?:sessions/media|src)/[^/\s?#"']+/)([^/\s?#"']+)`)
+	pathCapability   = regexp.MustCompile(`(?i)(/(?:stremio/image|m3u/image|xtream/image|api/v2/images|sessions/lazy|ether/api/addon-relay|ether/v1/kind-media|\.ether-media|auth/keys|vela/v0/launch|vela/v0/pad)/|/(?:sessions/media|src)/[^/\s?#"']+/)([^/\s?#"']+)`)
 	appPath          = regexp.MustCompile(`(?i)(/(?:stremio|m3u)/)([^/\s?#"']+)`)
-	opaqueCredential = regexp.MustCompile(`\b(?:eg1_|er1_|ek1_|ether-credential\.|silo\.ticket\.)[A-Za-z0-9_-]+`)
+	opaqueCredential = regexp.MustCompile(`\b(?:eg1_(?:owner\.)?|er1_|ek1_|flwh_|ether-credential\.|silo\.ticket\.)[A-Za-z0-9_-]+`)
 	// JSON Web Tokens by shape (header.payload.signature, base64url), so a
 	// signed stream URL or a token under any name is masked.
 	jwt = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]+`)
@@ -117,6 +124,10 @@ func stringDepth(s string, depth int) string {
 	s = replaceIf(trackerPathAfter, s, "${1}"+Mask)
 	s = replaceIf(trackerPathBefore, s, "${1}"+Mask+"${2}")
 	s = replaceIf(pathCapability, s, "${1}"+Mask)
+	s = replaceIf(addonSetting, s, "${1}"+Mask)
+	s = replaceIf(addonConfig, s, "${1}"+Mask+"${2}")
+	s = replaceIf(debridDownload, s, "${1}"+Mask)
+	s = replaceIf(easynewsDownload, s, "${1}"+Mask+"@")
 	s = replaceFuncIf(appPath, s, func(m string) string {
 		sub := appPath.FindStringSubmatch(m)
 		switch strings.ToLower(sub[2]) {
@@ -151,7 +162,7 @@ func stringDepth(s string, depth int) string {
 	}
 	s = replaceFuncIf(param, s, func(m string) string {
 		sub := param.FindStringSubmatch(m)
-		if !Sensitive(sub[2]) || sub[3] == "" || masked(sub[3]) {
+		if (!Sensitive(sub[2]) && !sensitiveQuery(sub[1], sub[2])) || sub[3] == "" || masked(sub[3]) {
 			return m
 		}
 		return sub[1] + sub[2] + "=" + Mask
@@ -164,6 +175,19 @@ func stringDepth(s string, depth int) string {
 		return sub[1] + `"` + Mask + `"`
 	})
 	return s
+}
+
+// These short names also label ordinary log fields. Scrub them in queries.
+func sensitiveQuery(boundary, name string) bool {
+	if boundary != "?" && boundary != "&" {
+		return false
+	}
+	decoded, _ := url.QueryUnescape(name)
+	switch strings.ToLower(decoded) {
+	case "key", "auth", "r", "pin":
+		return true
+	}
+	return false
 }
 
 func scrubPercentURL(raw string, depth int) (string, bool) {
@@ -326,9 +350,6 @@ func Attr(a slog.Attr) slog.Attr {
 		}
 		return slog.Attr{Key: a.Key, Value: slog.GroupValue(clean...)}
 	}
-	if Sensitive(a.Key) && credentialValue(v) {
-		return slog.String(a.Key, Mask)
-	}
 	switch v.Kind() {
 	case slog.KindString:
 		if s := String(v.String()); s != v.String() {
@@ -340,6 +361,9 @@ func Attr(a slog.Attr) slog.Attr {
 		case error:
 			text = x.Error()
 		case *url.URL:
+			if x == nil {
+				return slog.Any(a.Key, nil)
+			}
 			text = x.String()
 		case url.URL:
 			text = x.String()

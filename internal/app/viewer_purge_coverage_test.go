@@ -19,6 +19,7 @@ func TestViewerPurgeCoverage(t *testing.T) {
 	viewerColumns := map[string]bool{"user_id": true, "viewer_id": true, "viewer": true, "owner_user_id": true}
 
 	holders := map[string][]string{} // table -> viewer columns
+	tables := map[string]bool{}
 	if store.DialectOf(db) == store.Postgres {
 		rows, err := db.QueryContext(ctx, `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema() ORDER BY table_name, column_name`)
 		if err != nil {
@@ -30,6 +31,7 @@ func TestViewerPurgeCoverage(t *testing.T) {
 			if err := rows.Scan(&table, &column); err != nil {
 				t.Fatal(err)
 			}
+			tables[table] = true
 			if viewerColumns[column] {
 				holders[table] = append(holders[table], column)
 			}
@@ -42,20 +44,21 @@ func TestViewerPurgeCoverage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var tables []string
+		var names []string
 		for rows.Next() {
 			var name string
 			if err := rows.Scan(&name); err != nil {
 				rows.Close()
 				t.Fatal(err)
 			}
-			tables = append(tables, name)
+			names = append(names, name)
+			tables[name] = true
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
 		}
-		for _, table := range tables {
+		for _, table := range names {
 			cols, err := db.QueryContext(ctx, fmt.Sprintf(`SELECT name FROM pragma_table_info(%q)`, table))
 			if err != nil {
 				t.Fatal(err)
@@ -93,13 +96,11 @@ func TestViewerPurgeCoverage(t *testing.T) {
 	if len(missing) > 0 {
 		t.Fatalf("per-viewer tables with no registered purge/merge or exemption:\n%s", strings.Join(missing, "\n"))
 	}
-	// Registrations must name real tables: a renamed table should fail
-	// here, not silently stop being purged.
+	// Custom callbacks can hold viewer references in documents, as
+	// personalize_pages does. Every registration must still name a real table.
 	for table := range covered {
-		if _, ok := holders[table]; !ok {
-			if _, exempted := exempt[table]; !exempted {
-				t.Fatalf("viewer registration for %s, but no such per-viewer table in the schema", table)
-			}
+		if !tables[table] {
+			t.Errorf("viewer registration for %s, but no such table in the schema", table)
 		}
 	}
 }

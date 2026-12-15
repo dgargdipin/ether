@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // ErrAmbiguous reports conflicting local mappings or provider IDs for one
@@ -93,7 +94,7 @@ func (s *Service) Lookup(ctx context.Context, guid string) (core.RatingKey, erro
 		if err = rows.Scan(&k); err != nil {
 			break
 		}
-		if !k.Valid() || k != keyFor(k.TMDB()) || cached != 0 {
+		if !k.Valid() || k.Kind() != keyFor(1).Kind() || cached != 0 {
 			err = ErrAmbiguous
 			break
 		}
@@ -186,22 +187,37 @@ type Verified struct {
 	GUID string
 }
 
-// VerifiedRange pages through stored, verified identities with
-// after < key < below, in key order, at most limit at a time. It reads only
-// the local tables (primary-key range scan) and never calls Plex. Season and
-// episode identities are included only once their parentage is recorded, as
-// Resolve requires.
-func (s *Service) VerifiedRange(ctx context.Context, after, below core.RatingKey, limit int) ([]Verified, error) {
+var verifiedKeyKind = store.RatingKeyKindSQL("m.rating_key")
+
+// VerifiedRange scans one local page, returning its raw cursor even if every
+// mapping in the page needs repair. A zero cursor marks exhaustion.
+func (s *Service) VerifiedRange(ctx context.Context, after, below core.RatingKey, limit int) ([]Verified, core.RatingKey, error) {
+	return s.verifiedPage(ctx, "m.rating_key>? AND m.rating_key<?", []any{after, below}, limit)
+}
+
+// VerifiedEpisodes pages through the verified episode mappings for a show,
+// including provider-allocated children whose keys do not encode their show.
+func (s *Service) VerifiedEpisodes(ctx context.Context, show, after core.RatingKey, limit int) ([]Verified, core.RatingKey, error) {
+	bounds := "m.rating_key IN (SELECT key FROM catalog_allocated_child WHERE show_key=? AND kind=?)"
+	args := []any{after, show, core.KindEpisode}
+	if !show.Allocated() {
+		bounds = "(" + bounds + " OR (m.rating_key>=? AND m.rating_key<?))"
+		args = append(args, core.EpisodeKey(show.TMDB(), 0, 0), core.EpisodeKey(show.TMDB()+1, 0, 0))
+	}
+	return s.verifiedPage(ctx, "m.rating_key>? AND "+bounds, args, limit)
+}
+
+func (s *Service) verifiedPage(ctx context.Context, filter string, args []any, limit int) ([]Verified, core.RatingKey, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 500
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT m.rating_key, m.guid, `+identityExists+`, `+staleCreditsRule+` FROM plexguid_mappings m
-		WHERE m.rating_key>? AND m.rating_key<? AND m.guid<>'' AND `+identityVerified+`
-		  AND (m.rating_key<3000000000000000 OR m.rating_key>=5000000000000000
+		WHERE `+filter+` AND m.guid<>'' AND `+identityVerified+`
+		  AND (`+verifiedKeyKind+` NOT IN (3,4)
 		       OR EXISTS (SELECT 1 FROM plexguid_parentage p WHERE p.rating_key=m.rating_key))
-		ORDER BY m.rating_key LIMIT ?`, int64(after), int64(below), limit)
+		ORDER BY m.rating_key LIMIT ?`, append(args, limit)...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	// Read every row before consulting the namesake lookup: the latter issues
 	// its own queries, and a cursor must not be open across them.
@@ -216,14 +232,14 @@ func (s *Service) VerifiedRange(ctx context.Context, after, below core.RatingKey
 		var c candidate
 		if err := rows.Scan(&c.key, &c.guid, &c.hasIdentity, &c.staleCredits); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, 0, err
 		}
 		cands = append(cands, c)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make([]Verified, 0, len(cands))
 	for _, c := range cands {
@@ -236,17 +252,12 @@ func (s *Service) VerifiedRange(ctx context.Context, after, below core.RatingKey
 			s.enqueuePriority(c.key)
 			continue
 		}
-		// A served row whose identity predates the credit check is re-verified
-		// soon but still imported.
-		if c.staleCredits {
-			s.enqueuePriority(c.key)
-		}
 		if kind, ok := guidKind(c.guid); ok && kind == c.key.Kind() {
 			out = append(out, Verified{Key: c.key, GUID: c.guid})
-		} else {
-			// Keep the page boundary moving past a malformed row.
-			out = append(out, Verified{Key: c.key})
 		}
 	}
-	return out, nil
+	if len(cands) == 0 {
+		return out, 0, nil
+	}
+	return out, cands[len(cands)-1].key, nil
 }

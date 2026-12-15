@@ -19,8 +19,28 @@ func TestRowViewsScopedStablePagedAndReauthorized(t *testing.T) {
 	db := store.OpenTest(t)
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	active := func(_ context.Context, id int64) (*core.User, error) { return &core.User{ID: id}, nil }
+	savedKey := core.MovieKey(3)
+	visibility := Visibility{FilterAvailable: func(_ context.Context, titles []core.Title) []core.Title {
+		for _, title := range titles {
+			if title.Key == savedKey {
+				return nil
+			}
+		}
+		return titles
+	}}
+	policy := RowInteractionPolicy{Visibility: visibility, Get: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+		return &core.Title{Key: key}, nil
+	}, AllowEntry: func(ctx context.Context, viewer *core.User, kind, id string) bool {
+		if kind != string(frontend.RowEntryTitle) {
+			return true
+		}
+		key, err := core.ParseRatingKey(id)
+		return err == nil && visibility.Visible(ctx, viewer, &core.Title{Key: key})
+	}}
 	var recorded *core.NeutralImpression
-	receipts, err := NewReceipts(ReceiptOptions{DB: db, TTL: time.Hour, Now: func() time.Time { return now }, MaxPerDevice: 100, Active: active, Allowed: func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject) bool { return true }, AllowedAction: func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject, frontend.RowInteractionKind) bool {
+	receipts, err := NewReceipts(ReceiptOptions{DB: db, TTL: time.Hour, Now: func() time.Time { return now }, MaxPerDevice: 100, Active: active, Allowed: func(ctx context.Context, viewer *core.User, _ core.Device, _ core.Protocol, subject ReceiptSubject) bool {
+		return policy.Allowed(ctx, viewer, subject)
+	}, AllowedAction: func(context.Context, *core.User, core.Device, core.Protocol, ReceiptSubject, frontend.RowInteractionKind) bool {
 		return true
 	}, Record: func(_ context.Context, _ *core.User, _ core.Device, _ core.Protocol, s ReceiptSubject, _ frontend.RowInteractionKind) error {
 		recorded = s.Impression
@@ -34,7 +54,7 @@ func TestRowViewsScopedStablePagedAndReauthorized(t *testing.T) {
 	valid := true
 	opt := RowViewOptions{DB: db, TTL: time.Minute, Now: func() time.Time { return now }, Active: active, Receipts: receipts,
 		Build: func(_ context.Context, r frontend.RowViewRequest) ([]RowViewSnapshot, error) {
-			return []RowViewSnapshot{{Row: frontend.Row{ID: "taste", Kind: "taste", Title: title, Purpose: frontend.RowRecommendation, Rank: 3}, Situation: core.HomeSituation{ClientID: "tv"}, Placement: r.Placement, ViewID: r.ViewID, Item: r.Item, Entries: []core.NeutralEntryRef{{Kind: "title", ID: core.MovieKey(1).String()}, {Kind: "collection", ID: core.CollectionKey(2).String()}, {Kind: "title", ID: core.MovieKey(3).String()}}, Truncated: true, Revision: "v1"}}, nil
+			return []RowViewSnapshot{{Row: frontend.Row{ID: "taste", Kind: "taste", Title: title, Purpose: frontend.RowRecommendation, Rank: 3}, Situation: core.HomeSituation{ClientID: "tv"}, Placement: r.Placement, ViewID: r.ViewID, Item: r.Item, Entries: []core.NeutralEntryRef{{Kind: "title", ID: core.MovieKey(1).String()}, {Kind: "collection", ID: core.CollectionKey(2).String()}, {Kind: "title", ID: savedKey.String(), Watchlist: true}}, Truncated: true, Revision: "v1"}}, nil
 		},
 		ValidRow: func(context.Context, *core.User, core.Device, core.Protocol, RowViewSnapshot) bool { return valid },
 		ResolveEntry: func(_ context.Context, _ *core.User, _ core.Device, _ core.Protocol, ref core.NeutralEntryRef) (frontend.RowEntry, error) {
@@ -99,6 +119,9 @@ func TestRowViewsScopedStablePagedAndReauthorized(t *testing.T) {
 	}
 	if err = receipts.Report(ctx, frontend.RowInteraction{Viewer: viewer, Device: device, Protocol: "jellyfin", Handle: page.ImpressionHandle, Kind: frontend.RowImpression}); err != nil || recorded == nil || len(recorded.Items) != 1 || recorded.Items[0] != core.MovieKey(3) || len(recorded.Entries) != 1 || recorded.Rank != 3 {
 		t.Fatalf("receipt=%+v err=%v", recorded, err)
+	}
+	if pages, err := service.ResolveRowViews(ctx, []frontend.RowViewPageRequest{query}); err != nil || len(pages) != 1 || len(pages[0].Entries) != 1 || pages[0].Entries[0].Handle == "" {
+		t.Fatalf("batch page with unavailable saved title: %+v err=%v", pages, err)
 	}
 	wrong := query
 	wrong.Viewer = &core.User{ID: 8}

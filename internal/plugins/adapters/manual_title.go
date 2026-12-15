@@ -50,28 +50,53 @@ func (s *StreamSources) SetManualSource(fn func(context.Context, core.RatingKey)
 }
 
 func (s *StreamSources) attachedReleases(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
-	arr := s.ArrFileReleases(ctx, req)
+	local := s.NativeLocalFileReleases(ctx, req)
 	manual, err := s.manualReleases(ctx, req)
-	return append(arr, manual...), err
+	return append(local, manual...), err
 }
 
-func (s *StreamSources) ArrFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
-	if s.arrFiles == nil {
+// NativeLocalFileReleases lists native local-file releases (0.4) without
+// querying remote indexers.
+func (s *StreamSources) NativeLocalFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
+	if s.localFiles == nil {
 		return nil
 	}
-	return s.arrFiles(ctx, req)
+	return s.localFiles(ctx, req)
 }
 
-func (s *StreamSources) SetArrFiles(search func(context.Context, core.SearchRequest) []core.Release,
+// SetLocalFiles wires the native local-files lookup, prepare and open
+// hooks.
+func (s *StreamSources) SetLocalFiles(search func(context.Context, core.SearchRequest) []core.Release,
 	prepare func(context.Context, core.Release) ([]byte, error), open func(context.Context, string) (*os.File, error)) {
-	s.arrFiles, s.arrPrepare, s.arrOpen = search, prepare, open
+	s.localFiles, s.localPrepare, s.localOpen = search, prepare, open
 }
 
-func (s *StreamSources) openArrFile(ctx context.Context, ref string) (*os.File, error) {
-	if s.arrOpen == nil {
+// SetLocalFilePresence wires the indexed native local-file presence check.
+func (s *StreamSources) SetLocalFilePresence(fn func(context.Context, core.SearchRequest) bool) {
+	s.localHasFile = fn
+}
+
+// SetLocalSourceOpen wires the native local-files source opener:
+// stacked parts and disc folders open as one media source, not one
+// file. It takes precedence over the SetLocalFiles file opener for
+// engine opens and health checks.
+func (s *StreamSources) SetLocalSourceOpen(fn func(context.Context, string, string) (core.MediaSource, error)) {
+	s.localSourceOpen = fn
+}
+
+func (s *StreamSources) openLocalSource(ctx context.Context, ref, releaseID string) (core.MediaSource, bool, error) {
+	if s.localSourceOpen == nil {
+		return nil, false, nil
+	}
+	src, err := s.localSourceOpen(ctx, ref, releaseID)
+	return src, true, err
+}
+
+func (s *StreamSources) openLocalFile(ctx context.Context, ref string) (*os.File, error) {
+	if s.localOpen == nil {
 		return nil, core.ErrNotAvailable
 	}
-	return s.arrOpen(ctx, ref)
+	return s.localOpen(ctx, ref)
 }
 
 func (s *StreamSources) manualReleases(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {

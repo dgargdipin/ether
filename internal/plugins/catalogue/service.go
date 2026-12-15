@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/store"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -264,7 +265,9 @@ func (s *Service) ingest(ctx context.Context, indexBytes, sigBytes []byte, check
 		return Index{}, err
 	}
 	now := s.now()
-	if err := s.cache.save(ctx, idx, indexBytes, strings.TrimSpace(string(sigBytes)), now, s.indexURL, s.pubKey); err != nil {
+	if err := store.RetryWrite(ctx, time.Second, func(attempt context.Context) error {
+		return s.cache.save(attempt, idx, indexBytes, strings.TrimSpace(string(sigBytes)), now, s.indexURL, s.pubKey)
+	}); err != nil {
 		s.setErr(err)
 		return Index{}, err
 	}
@@ -402,9 +405,15 @@ func (s *Service) Resolve(ctx context.Context, idOrURL string, version string) (
 		v, ok := e.FindVersion(version)
 		if !ok {
 			if version == "" {
+				if len(e.Versions) != 0 {
+					return plugins.CatalogueArtifact{}, plugins.CheckMinEther(e.Versions[0].MinEther)
+				}
 				return plugins.CatalogueArtifact{}, fmt.Errorf("catalogue: %s has no published versions", e.ID)
 			}
 			return plugins.CatalogueArtifact{}, fmt.Errorf("catalogue: %s version %s not found", e.ID, version)
+		}
+		if err := plugins.CheckMinEther(v.MinEther); err != nil {
+			return plugins.CatalogueArtifact{}, err
 		}
 		permissions := e.Permissions
 		if v.Permissions != nil {
@@ -417,6 +426,7 @@ func (s *Service) Resolve(ctx context.Context, idOrURL string, version string) (
 		return plugins.CatalogueArtifact{
 			ID:           e.ID,
 			Version:      v.Version,
+			MinEther:     v.MinEther,
 			URL:          v.URL,
 			SHA256:       v.SHA256,
 			Icon:         e.Icon,

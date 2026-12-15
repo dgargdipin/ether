@@ -203,6 +203,9 @@ func TestRefillSearchCacheDedupCapacityAndNoQueue(t *testing.T) {
 	defer s.Close()
 	first := s.RefillSearchCache(refillEpisode(5))
 	call := startedRefill(t, idx)
+	if !core.CachedIndexerSearch(call.ctx) || core.IndexerPurpose(call.ctx) != core.IndexerPurposeDetail {
+		t.Fatal("the viewer's detail refill must be cache-only")
+	}
 	if call.req.Episode != 5 || call.req.Season != 3 || call.req.IDs.TMDB != 400063 {
 		t.Fatalf("wrong episode search: %+v", call.req)
 	}
@@ -264,89 +267,29 @@ func TestRefillSearchCacheDeadline(t *testing.T) {
 	})
 }
 
-func TestSpeculativeSearchRetriesUnansweredRefill(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		cacheMiss  bool
-		incomplete bool
-		results    []core.Release
-		searches   int32
-	}{
-		{name: "cache-only refill", cacheMiss: true, results: variantReleases(), searches: 2},
-		{name: "partial empty answer", incomplete: true, searches: 3},
-		{name: "partial releases", incomplete: true, results: variantReleases(), searches: 3},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				idx := &refillIndexer{
-					started: make(chan refillSearch, 3), release: make(chan struct{}),
-					cacheMiss: tc.cacheMiss, incomplete: tc.incomplete, results: tc.results,
-				}
-				s := New(idx, nil, nil, testCfg(), Options{})
-				defer s.Close()
-				title := refillEpisode(5)
-				done := s.RefillWarmupSearchCache(title)
-				if call := <-idx.started; !core.CachedIndexerSearch(call.ctx) {
-					t.Fatal("refill is not cache-only")
-				}
-
-				ctx := core.WithUnattendedSearch(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeWarmup))
-				joinedDone := make(chan struct{}, 1)
-				go func() {
-					results, cached, err := s.searchCached(ctx, searchRequestFor(title), false)
-					if err != nil || cached || len(results) != len(tc.results) {
-						t.Errorf("joined search: %d results, cached = %t, err = %v", len(results), cached, err)
-					}
-					joinedDone <- struct{}{}
-				}()
-				synctest.Wait()
-				select {
-				case <-joinedDone:
-					t.Fatal("search returned before refill finished")
-				default:
-				}
-				close(idx.release)
-				<-done
-				<-joinedDone
-				if results, cached, err := s.searchCached(ctx, searchRequestFor(title), false); err != nil || cached != tc.cacheMiss || len(results) != len(tc.results) {
-					t.Errorf("later search: %d results, cached = %t, err = %v", len(results), cached, err)
-				}
-				if got := idx.searches.Load(); got != tc.searches {
-					t.Errorf("search calls = %d, want %d", got, tc.searches)
-				}
-			})
-		})
-	}
-}
-
-func TestSpeculativeSearchHonorsCompleteEmptyRefillCooloff(t *testing.T) {
+func TestCacheRefillMissDoesNotSuppressPlay(t *testing.T) {
 	clock := &fakeClock{t: time.Now()}
-	idx := &refillIndexer{started: make(chan refillSearch, 4)}
+	idx := &refillIndexer{started: make(chan refillSearch, 4), cacheMiss: true, results: variantReleases()}
 	s := New(idx, nil, nil, testCfg(), Options{Now: clock.now})
 	defer s.Close()
 	title := refillEpisode(5)
-	req := searchRequestFor(title)
-	ctx := core.WithUnattendedSearch(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeWarmup))
-	waitRefill(t, s.RefillSearchCache(title))
-	if results, cached, err := s.searchCached(ctx, req, false); err != nil || !cached || len(results) != 0 {
-		t.Fatalf("complete empty cache answer = %v, cached = %t, err = %v", results, cached, err)
+
+	waitRefill(t, s.RefillWarmupSearchCache(title))
+	if call := startedRefill(t, idx); !core.CachedIndexerSearch(call.ctx) {
+		t.Fatal("unattended refill was allowed to search live")
+	}
+	clock.add(time.Minute)
+	if s.RefillWarmupSearchCache(title) != nil {
+		t.Fatal("a repeated warm-up retried the cache miss")
 	}
 
-	clock.add(freshReleaseCooloff)
-	if _, _, err := s.searchCached(ctx, req, false); !errors.Is(err, errRecentEmptyRefill) {
-		t.Fatalf("recent empty answer = %v, want %v", err, errRecentEmptyRefill)
+	ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+	results, cached, err := s.searchCached(ctx, searchRequestFor(title), false)
+	if err != nil || cached || len(results) != len(idx.results) {
+		t.Fatalf("Play answer: results=%d cached=%v err=%v", len(results), cached, err)
 	}
-	if got := idx.searches.Load(); got != 1 {
-		t.Fatalf("cooloff triggered a duplicate search: %d", got)
-	}
-
-	s.storeSearchCache(req, variantReleases())
-	if results, cached, err := s.searchCached(ctx, req, false); err != nil || !cached || len(results) == 0 {
-		t.Fatalf("new cached releases = %v, cached = %t, err = %v", results, cached, err)
-	}
-	clock.add(s.cooloffFor(title))
-	if _, cached, err := s.searchCached(ctx, req, false); err != nil || cached || idx.searches.Load() != 2 {
-		t.Fatalf("after cooloff: cached = %t, err = %v, searches = %d", cached, err, idx.searches.Load())
+	if call := startedRefill(t, idx); core.CachedIndexerSearch(call.ctx) {
+		t.Fatal("Play inherited background cache admission")
 	}
 }
 
@@ -379,4 +322,39 @@ func TestRefillSearchCacheShutdownCancelsAndJoins(t *testing.T) {
 	if s.RefillSearchCache(matrixTitle()) != nil || idx.searches.Load() != 1 {
 		t.Fatal("work started after shutdown")
 	}
+}
+
+func TestOrdinaryPlaySharesCompatibleLiveSearch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		idx := &refillIndexer{
+			started: make(chan refillSearch, 2), release: make(chan struct{}),
+			results: variantReleases(), incomplete: true,
+		}
+		svc := New(idx, nil, nil, testCfg(), Options{})
+		defer svc.Close()
+		title := refillEpisode(5)
+		req := searchRequestFor(title)
+		play := func(done chan<- bool) {
+			ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+			ctx, coverage := core.WithSearchCoverage(ctx)
+			prep := &searchPreparation{ctx: ctx, svc: svc, shareSearch: true}
+			ctx = context.WithValue(ctx, searchPreparationKey{}, prep)
+			results, _, err := svc.searchCached(ctx, req, true)
+			done <- err == nil && len(results) == len(idx.results) && coverage.Incomplete()
+		}
+		done := make(chan bool, 2)
+		go play(done)
+		<-idx.started
+		go play(done)
+		synctest.Wait()
+		if got := idx.searches.Load(); got != 1 {
+			t.Errorf("parallel play started %d searches, want one", got)
+		}
+		close(idx.release)
+		for range 2 {
+			if !<-done {
+				t.Error("play did not receive the incomplete answer")
+			}
+		}
+	})
 }

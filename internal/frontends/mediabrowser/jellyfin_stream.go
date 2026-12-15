@@ -24,7 +24,11 @@ func (i *instance) jellyfinStreamDTO(dto map[string]any, s frontend.StreamInfo) 
 		dto["LocalizedDefault"] = "Default"
 		dto["LocalizedExternal"] = "External"
 		dto["LocalizedOriginal"] = "Original"
-		dto["LocalizedLanguage"] = jellyfinLanguageName(s.Language)
+		if strings.EqualFold(s.Language, "und") {
+			dto["LocalizedLanguage"] = englishLanguages().Name(language.Und)
+		} else {
+			dto["LocalizedLanguage"] = jellyfinLanguageName(s.Language)
+		}
 	}
 	if s.Type == "subtitle" {
 		// Jellyfin sends these words on every subtitle stream. They name the

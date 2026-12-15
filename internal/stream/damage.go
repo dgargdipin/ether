@@ -3,13 +3,14 @@ package stream
 import (
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/container/ebml"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/container/ebml"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -25,9 +26,11 @@ type damageSpan struct{ begin, end int64 }
 type damageRecovery struct {
 	mu       sync.Mutex
 	handler  func(offset, length int64) bool
-	observed map[int64]bool
+	ahead    func(offset int64) bool
+	observed map[int64]chan struct{}
+	probing  map[int]chan struct{}
 	denied   map[int]bool
-	spans    []damageSpan // sorted, immutable decisions for this source's lifetime
+	spans    []damageSpan // sorted, copy-on-write so readers can use snapshots
 }
 
 // SetDamageHandler opts playback into bounded payload concealment. The handler
@@ -40,6 +43,36 @@ func (s *source) SetDamageHandler(handler func(offset, length int64) bool) {
 	s.damage.mu.Lock()
 	s.damage.handler = handler
 	s.damage.mu.Unlock()
+}
+
+func (s *source) SetReadAheadGapHandler(handler func(offset int64) bool) {
+	s.damage.mu.Lock()
+	s.damage.ahead = handler
+	s.damage.mu.Unlock()
+}
+
+func (s *source) reportReadAheadGap(ctx context.Context, c *cursor, begin, end int64) bool {
+	if c == nil || ctx.Err() != nil {
+		return false
+	}
+	s.damage.mu.Lock()
+	handler := s.damage.ahead
+	s.damage.mu.Unlock()
+	if handler == nil {
+		return false
+	}
+	s.mu.Lock()
+	// Readers left behind by a seek can finish outstanding work.
+	var latest *cursor
+	for _, cur := range s.cursors {
+		if latest == nil || cur.used.After(latest.used) {
+			latest = cur
+		}
+	}
+	floor := c.next
+	valid := !s.closed && latest == c && !c.blocked && time.Since(c.used) < playIdle
+	s.mu.Unlock()
+	return valid && max(floor, begin) < min(end, s.Size()) && ctx.Err() == nil && handler(max(floor, begin))
 }
 
 func (s *source) readRaw(ctx context.Context, p []byte, off int64, prio core.Priority) (int, error) {
@@ -68,7 +101,9 @@ func (s *source) readWithDamageRecovery(ctx context.Context, p []byte, off int64
 			return s.readRawWithOpts(ctx, p, off, prio, fo)
 		}
 		var fill int64
-		for _, span := range s.damage.spans {
+		spans := s.damage.spans
+		s.damage.mu.Unlock()
+		for _, span := range spans {
 			if span.end <= pos {
 				continue
 			}
@@ -79,26 +114,34 @@ func (s *source) readWithDamageRecovery(ctx context.Context, p []byte, off int64
 			}
 			break
 		}
-		s.damage.mu.Unlock()
 		if fill > 0 {
-			clear(p[n : n+int(fill)])
+			if fo.views != nil && !fo.views.spoiled {
+				fo.views.zeros(int(fill))
+			} else {
+				clear(p[n : n+int(fill)])
+			}
 			n += int(fill)
 			continue
 		}
 		m, err := s.readRawWithOpts(ctx, p[n:n+int(end-pos)], pos, prio, fo)
 		// A parallel reader may have proved a gap while this read fetched.
 		s.damage.mu.Lock()
-		for _, span := range s.damage.spans {
+		spans = s.damage.spans
+		s.damage.mu.Unlock()
+		for _, span := range spans {
 			lo, hi := max(pos, span.begin), min(pos+int64(m), span.end)
-			if hi > lo {
+			if hi > lo && fo.views != nil && !fo.views.spoiled {
+				fo.views.zero(n+int(lo-pos), n+int(hi-pos))
+			} else if hi > lo {
 				clear(p[n+int(lo-pos) : n+int(hi-pos)])
 			}
 		}
-		s.damage.mu.Unlock()
 		n += m
 		if err != nil {
 			if enabled && ctx.Err() == nil && (errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrArticleCorrupt) || errors.Is(err, ErrCorrupt)) {
-				s.noticeMissing(off + int64(n))
+				if !s.noticeMissing(ctx, off+int64(n)) {
+					return n, ctx.Err()
+				}
 				if errors.Is(err, core.ErrArticleMissing) && s.concealMissing(ctx, off+int64(n), prio) {
 					continue
 				}
@@ -112,92 +155,126 @@ func (s *source) readWithDamageRecovery(ctx context.Context, p []byte, off int64
 	return n, nil
 }
 
-func (s *source) noticeMissing(pos int64) {
+func (s *source) noticeMissing(ctx context.Context, pos int64) bool {
 	d := &s.damage
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	// Quantize the event to its NZB slot for plain sources. Other layouts only
-	// use this early signal; recovery never grants them padding permission.
+	// Plain sources report once per NZB slot. Other layouts report by offset.
 	key := pos
 	if s.plan.kind == kindPlain && len(s.plan.vols) == 1 {
 		key = int64(s.plan.vols[0].locate(pos))
 	}
+	d.mu.Lock()
+	handler := d.handler
+	if done := d.observed[key]; done != nil {
+		d.mu.Unlock()
+		select {
+		case <-done:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	if handler == nil || len(d.observed) >= maxConcealedSpans {
+		d.mu.Unlock()
+		return true
+	}
 	if d.observed == nil {
-		d.observed = make(map[int64]bool)
+		d.observed = make(map[int64]chan struct{})
 	}
-	if d.handler != nil && !d.observed[key] && len(d.observed) < maxConcealedSpans {
-		d.observed[key] = true
-		d.handler(pos, 0)
-	}
+	done := make(chan struct{})
+	d.observed[key] = done
+	d.mu.Unlock()
+	defer close(done)
+	handler(pos, 0)
+	return true
 }
 
 func (s *source) concealMissing(ctx context.Context, pos int64, prio core.Priority) bool {
-	d := &s.damage
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, span := range d.spans {
-		if pos >= span.begin && pos < span.end {
-			return true
-		}
-	}
-	if d.handler == nil || len(d.spans) >= maxConcealedSpans || s.plan.kind != kindPlain || len(s.plan.vols) != 1 {
+	if s.plan.kind != kindPlain || len(s.plan.vols) != 1 {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(s.plan.name))
 	if ext != ".mkv" && ext != ".webm" {
 		return false
 	}
-	// Metadata discovery is cancellable and strictly bounded. Failure to prove
-	// a safe frame costs at most this budget and never grants permission to pad.
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	pf := s.plan.vols[0]
 	i := pf.locate(pos)
 	if i <= 0 || i >= pf.numSlots()-1 {
 		return false
 	}
-	if d.denied[i] {
-		return false
-	}
-	// Retrying an already declined gap must not consume policy budget or
-	// repeat a potentially expensive structural proof for every range reader.
-	accepted := false
-	defer func() {
-		if !accepted && ctx.Err() == nil {
+	d := &s.damage
+	for {
+		d.mu.Lock()
+		for _, span := range d.spans {
+			if pos >= span.begin && pos < span.end {
+				d.mu.Unlock()
+				return true
+			}
+		}
+		if done := d.probing[i]; done != nil {
+			d.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return false
+			case <-done:
+				continue
+			}
+		}
+		handler := d.handler
+		if handler == nil || d.denied[i] || len(d.spans)+len(d.probing) >= maxConcealedSpans {
+			d.mu.Unlock()
+			return false
+		}
+		if d.probing == nil {
+			d.probing = make(map[int]chan struct{})
+		}
+		done := make(chan struct{})
+		d.probing[i] = done
+		d.mu.Unlock()
+
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		span, safe := s.probeMissing(probeCtx, pf, i, pos, prio)
+		accepted := safe && probeCtx.Err() == nil && handler(span.begin, span.end-span.begin)
+		denied := !accepted && probeCtx.Err() == nil
+		cancel()
+
+		d.mu.Lock()
+		if accepted {
+			d.spans = append(slices.Clone(d.spans), span)
+			sort.Slice(d.spans, func(i, j int) bool { return d.spans[i].begin < d.spans[j].begin })
+		} else if denied && len(d.denied) < maxConcealedSpans {
 			if d.denied == nil {
 				d.denied = make(map[int]bool)
 			}
-			if len(d.denied) < maxConcealedSpans {
-				d.denied[i] = true
-			}
+			d.denied[i] = true
 		}
-	}()
+		delete(d.probing, i)
+		close(done)
+		d.mu.Unlock()
+		return accepted
+	}
+}
+
+func (s *source) probeMissing(ctx context.Context, pf *postedFile, i int, pos int64, prio core.Priority) (damageSpan, bool) {
 	left, err := s.e.segment(ctx, s.rel, pf, i-1, prio, s.fo)
 	if err != nil || !left.rangeExact {
-		return false
+		return damageSpan{}, false
 	}
 	right, err := s.e.segment(ctx, s.rel, pf, i+1, prio, s.fo)
 	if err != nil || !right.rangeExact {
-		return false
+		return damageSpan{}, false
 	}
 	begin, end := left.end(), right.begin
 	if begin > pos || pos >= end || end-begin > maxConcealedArticle || end <= begin {
-		return false
+		return damageSpan{}, false
 	}
 	// Reconfirm the exact slot after adjacent anchors corrected the index.
 	if _, err := s.e.segment(ctx, s.rel, pf, i, prio, s.fo); !errors.Is(err, core.ErrArticleMissing) {
-		return false
+		return damageSpan{}, false
 	}
 	if !s.matroskaPayloadContains(ctx, begin, end, prio) || ctx.Err() != nil {
-		return false
+		return damageSpan{}, false
 	}
-	if !d.handler(begin, end-begin) {
-		return false
-	}
-	accepted = true
-	d.spans = append(d.spans, damageSpan{begin, end})
-	sort.Slice(d.spans, func(i, j int) bool { return d.spans[i].begin < d.spans[j].begin })
-	return true
+	return damageSpan{begin, end}, true
 }
 
 // matroskaPayloadContains walks only structurally proved EBML element headers;

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -59,17 +60,22 @@ func drift(args []string) error {
 func recordingDrift(p conform.Protocol, before, after string) (conform.Report, error) {
 	report := conform.Report{}
 	count := 0
+	requestOnlyProfiles, _ := p.(interface{ RequestOnly(string) bool })
 	for _, profile := range profiles(p, "all") {
+		requestOnly := requestOnlyProfiles != nil && requestOnlyProfiles.RequestOnly(profile)
 		for _, req := range p.Corpus(profile) {
 			for _, jm := range p.Formats() {
 				name := filepath.Join(profile, p.FixtureName(profile, req, jm)+".json")
-				a, err := conform.LoadFixture(filepath.Join(before, name))
-				if err != nil {
-					return report, fmt.Errorf("reviewed fixture %s: %w", name, err)
+				a, beforeErr := conform.LoadFixture(filepath.Join(before, name))
+				b, afterErr := conform.LoadFixture(filepath.Join(after, name))
+				if requestOnly && errors.Is(beforeErr, os.ErrNotExist) && errors.Is(afterErr, os.ErrNotExist) {
+					continue
 				}
-				b, err := conform.LoadFixture(filepath.Join(after, name))
-				if err != nil {
-					return report, fmt.Errorf("candidate fixture %s: %w", name, err)
+				if beforeErr != nil {
+					return report, fmt.Errorf("reviewed fixture %s: %w", name, beforeErr)
+				}
+				if afterErr != nil {
+					return report, fmt.Errorf("candidate fixture %s: %w", name, afterErr)
 				}
 				if a.Status == 0 || b.Status == 0 {
 					return report, fmt.Errorf("invalid fixture status: %s", name)

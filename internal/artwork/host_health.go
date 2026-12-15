@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // hostFailingWindow is the time a failure stays visible without another fetch.
@@ -32,6 +33,21 @@ type originHealth struct {
 	failing sync.Map // host -> *HostHealth, fields guarded by mu
 	mu      sync.Mutex
 	count   int
+}
+
+type remoteSourceKey struct{}
+
+// WithRemoteSource labels a feed-supplied artwork fetch for diagnostics.
+func WithRemoteSource(ctx context.Context, source string) context.Context {
+	if source == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, remoteSourceKey{}, source)
+}
+
+func remoteSource(ctx context.Context) string {
+	source, _ := ctx.Value(remoteSourceKey{}).(string)
+	return source
 }
 
 func (im *Images) noteHost(ctx context.Context, host string, res fetchResult) {
@@ -59,7 +75,7 @@ func (im *Images) noteHost(ctx context.Context, host string, res fetchResult) {
 	if res.err != nil {
 		errText = res.err.Error()
 		if len(errText) > 512 {
-			errText = strings.Clone(errText[:512])
+			errText = strings.Clone(textclip.Bytes(errText, 512))
 		}
 	}
 	loop := loopbackDial(res.err)
@@ -87,6 +103,10 @@ func (im *Images) noteHost(ctx context.Context, host string, res fetchResult) {
 		message := "artwork: image host unreachable"
 		if errors.Is(res.err, safefetch.ErrBlocked) {
 			message = "Remote artwork origin blocked by network safety policy"
+			if source := remoteSource(ctx); source != "" {
+				im.log.Warn(message, "host", host, "err", errText, "loopback", loop, "source", source)
+				return
+			}
 		}
 		im.log.Warn(message, "host", host, "err", errText, "loopback", loop)
 	}

@@ -67,20 +67,11 @@ func (i *instance) multiviewAvailable() bool {
 	return ok && mv.MultiviewAvailable()
 }
 
-func sendProviderConnectionCap(w http.ResponseWriter, capErr *frontend.ProviderConnectionCapError) {
-	send(w, http.StatusConflict, object{
-		"error": object{
-			"class":   "capacity",
-			"code":    "provider_connection_cap",
-			"message": capErr.Error(),
-			"details": object{
-				"provider": capErr.Provider,
-				"max":      capErr.Max,
-				"inUse":    capErr.InUse,
-			},
-			"retry": object{"allowed": false},
-		},
-	})
+func sendProviderConnectionCap(w http.ResponseWriter, languages ...string) {
+	send(w, http.StatusConflict, object{"error": object{
+		"class": "capacity", "code": frontend.PlaybackCapacityCode,
+		"message": frontend.PlaybackUnavailableMessage(languages...), "retry": object{"allowed": false},
+	}})
 }
 
 func parseMultiviewDeviceID(raw json.RawMessage) (string, bool) {

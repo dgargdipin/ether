@@ -2,6 +2,7 @@ import { Button, Input } from "@braedonsaunders/appkit-ui";
 import { Search, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { t } from "../../../i18n";
+import { CatalogToolbarTooltip } from "./CatalogToolbarTooltip";
 
 export function CatalogSearch({
   label,
@@ -23,6 +24,7 @@ export function CatalogSearch({
   return (
     <form
       className="catalog-unified-search"
+      data-has-query={value ? "" : undefined}
       onSubmit={(event) => {
         event.preventDefault();
         onSubmit?.();
@@ -37,15 +39,18 @@ export function CatalogSearch({
         onChange={(event) => onChange(event.target.value)}
       />
       {value ? (
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          aria-label={t("Clear search")}
-          onClick={onClear ?? (() => onChange(""))}
-        >
-          <X size={14} />
-        </Button>
+        <CatalogToolbarTooltip label={t("Clear search")}>
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="catalog-search-action"
+            aria-label={t("Clear search")}
+            onClick={onClear ?? (() => onChange(""))}
+          >
+            <X size={14} aria-hidden />
+          </Button>
+        </CatalogToolbarTooltip>
       ) : null}
       {action}
     </form>

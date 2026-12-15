@@ -2,6 +2,7 @@ package playback
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -77,4 +78,47 @@ func TestStallWriterKeepsSlowReader(t *testing.T) {
 		resp.Body.Close()
 		time.Sleep(400 * time.Millisecond) // past the last deadline
 	}
+}
+
+type blockedRangeWriter struct {
+	*httptest.ResponseRecorder
+	entered chan struct{}
+	stopped chan struct{}
+	session context.Context
+}
+
+func (w *blockedRangeWriter) Write([]byte) (int, error) {
+	close(w.entered)
+	<-w.stopped
+	return 0, io.ErrClosedPipe
+}
+
+func (w *blockedRangeWriter) SetWriteDeadline(time.Time) error {
+	if w.session.Err() != nil {
+		close(w.stopped)
+	}
+	return nil
+}
+
+func TestStopInterruptsAnActiveDirectRangeWrite(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"})
+	ps := h.prepare(owner, movieKey, "plex-client")
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Range", "bytes=0-99")
+	h.m.ServeRange(httptest.NewRecorder(), req, ps.ID)
+
+	w := &blockedRangeWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		entered:          make(chan struct{}),
+		stopped:          make(chan struct{}),
+		session:          h.m.lookup(ps.ID).stopCtx,
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.m.ServeRange(w, httptest.NewRequest(http.MethodGet, "/", nil), ps.ID)
+	}()
+	<-w.entered
+	h.m.Stop(ps.ID)
+	<-done
 }

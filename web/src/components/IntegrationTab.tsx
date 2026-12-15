@@ -28,7 +28,7 @@ export function IntegrationTab({
   enabled: boolean;
   ready?: boolean;
   statusLabel?: string;
-  statusVariant?: "secondary" | "success" | "warning";
+  statusVariant?: "secondary" | "success" | "warning" | "destructive";
   onToggle?: (on: boolean) => void;
   disabled?: boolean;
   toggleHelp?: string;

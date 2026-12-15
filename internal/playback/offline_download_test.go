@@ -15,15 +15,36 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontends/vela"
+	etheridentity "github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-type grantIdentity struct{ frontend.SurfaceIdentity }
+type grantIdentity struct {
+	frontend.SurfaceIdentity
+	grants *etheridentity.Grants
+}
 
-func (grantIdentity) ResolveDevice(context.Context, string, frontend.Device) (*frontend.Viewer, time.Time, error) {
-	return friend, time.Now().Add(time.Hour), nil
+func (g grantIdentity) ResolveDevice(ctx context.Context, token string, device frontend.Device) (*frontend.Viewer, time.Time, error) {
+	return g.grants.ResolveDevice(ctx, "vela", token, device)
+}
+
+func (g grantIdentity) GrantScope(ctx context.Context, token string, device frontend.Device) (string, error) {
+	return g.grants.GrantScope(ctx, "vela", token, device)
+}
+
+func (g grantIdentity) GrantScopeCurrent(ctx context.Context, scope string, device frontend.Device) (*frontend.Viewer, error) {
+	return g.grants.GrantScopeCurrent(ctx, "vela", scope, device)
+}
+
+type downloadViewer struct{}
+
+func (downloadViewer) ActiveUser(_ context.Context, id int64) (*frontend.Viewer, error) {
+	if id != friend.ID {
+		return nil, frontend.ErrUnauthorized
+	}
+	return friend, nil
 }
 
 type noSessions interface{ frontend.Sessions }
@@ -47,12 +68,28 @@ func TestVelaDownloadGrantRebindsOnceThroughTheRealOpener(t *testing.T) {
 	failing := mkv("x", 8<<20, time.Minute)
 	failing.OpenErr = errors.New("articles missing")
 	h := newHarness(t, []*fakeRelease{mkv("a", 8<<20, time.Minute), failing, mkv("b", 8<<20, time.Minute), mkv("c", 8<<20, time.Minute)}, []string{"a", "x", "b", "c"})
-	receipts, err := safety.New(ctx, store.OpenTest(t))
+	db := store.OpenTest(t)
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,created_at,updated_at) VALUES(?,?,0,0)`, friend.ID, friend.ID); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := etheridentity.NewGrants(db, downloadViewer{}, time.Hour, h.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := frontend.Device{ID: "download-device"}
+	token, err := grants.Issue(ctx, friend.ID, nil, "vela", device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grants.IssueRefresh(ctx, "vela", token, device); err != nil {
+		t.Fatal(err)
+	}
+	receipts, err := safety.New(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	inst, err := vela.Frontend{ReplayKey: make([]byte, 32)}.Mount(ctx, frontend.Host{
-		Identity: grantIdentity{}, Sessions: grantSessions{}, ViewerPolicy: grantPolicy{receipts, receipts},
+		Identity: grantIdentity{grants: grants}, Sessions: grantSessions{}, ViewerPolicy: grantPolicy{receipts, receipts},
 		OfflineDownloads: sessions.NewOfflineDownloadSources(h.m, nil), Capabilities: frontendtest.Capabilities{},
 		Now: h.clock.Now,
 		HostConfig: func() frontend.HostConfig {
@@ -71,12 +108,12 @@ func TestVelaDownloadGrantRebindsOnceThroughTheRealOpener(t *testing.T) {
 	grant := func() (int, string) {
 		t.Helper()
 		raw, _ := json.Marshal(map[string]any{"idempotencyKey": "movie-download", "client": map[string]any{
-			"device":           map[string]string{"id": "download-device"},
+			"device":           map[string]string{"id": device.ID},
 			"originalPlayback": frontend.OriginalPlaybackCapabilities{Version: 1, Range: true, DemuxContainers: []string{"mkv"}, VideoDecoders: []string{"h264"}, AudioDecoders: []string{"aac", "eac3"}},
 		}})
 		r := httptest.NewRequest("POST", "/vela/v0/titles/"+ids.RatingKeyGUID(movieKey)+"/download", bytes.NewReader(raw))
-		r.Header.Set("Authorization", "Bearer access")
-		r.Header.Set("X-Vela-Device-Id", "download-device")
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-Vela-Device-Id", device.ID)
 		w := httptest.NewRecorder()
 		inst.Handler().ServeHTTP(w, r)
 		var body struct {

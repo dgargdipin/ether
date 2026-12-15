@@ -2,11 +2,14 @@ package livetv
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type policyCatalog struct {
@@ -80,5 +83,31 @@ func TestCachedChannelPolicyIsScopedAndLocal(t *testing.T) {
 	}
 	if network.calls != 0 {
 		t.Fatalf("remote metadata calls: %d", network.calls)
+	}
+}
+
+func TestCachedChannelPolicyDeniesBeforeColdGuide(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	service, err := New(Options{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = service.Close() })
+	viewer := &core.User{ID: 7}
+	if err := service.SavePolicy(ctx, Policy{UserID: viewer.ID, Restricted: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Insert after setting the policy so no policy update warms the guide.
+	channel := testChannel()
+	data, err := json.Marshal(channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES(?,?)`, channel.ID, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.AllowedChannelCached(ctx, viewer, channel.ID, nil); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("denied cold channel: %v", err)
 	}
 }

@@ -1080,7 +1080,6 @@ func repairValue(v any, dur float64, isColor, isSrc bool, controls map[string]bo
 		return fmt.Sprint(x)
 	case map[string]any:
 		if keysRaw, ok := x["keys"].([]any); ok {
-			maxT := min(30.0, dur)
 			type kf struct {
 				t    float64
 				val  any
@@ -1096,7 +1095,7 @@ func repairValue(v any, dur float64, isColor, isSrc bool, controls map[string]bo
 				if !ok {
 					continue
 				}
-				kt = min(maxT, max(0, kt))
+				kt = min(dur, max(0, kt))
 				if _, nested := arr[1].(map[string]any); nested {
 					continue
 				}
@@ -1754,13 +1753,15 @@ func normalizePaintColor(s string) string {
 	return s + suffix
 }
 
+const minTextContrast = 4.5
+
 func ensureContrastHex(bgHex, fgHex string) string {
 	bgLum, ok1 := hexLuminance(bgHex)
 	fgLum, ok2 := hexLuminance(fgHex)
 	if !ok1 || !ok2 {
 		return fgHex
 	}
-	if contrastRatio(bgLum, fgLum) >= 4.5 {
+	if contrastRatio(bgLum, fgLum) >= minTextContrast {
 		return fgHex
 	}
 	r, g, b := parseHexRGB(fgHex)
@@ -1778,10 +1779,13 @@ func ensureContrastHex(bgHex, fgHex string) string {
 			return cand
 		}
 	}
-	if bgLum > 0.18 {
-		return "#0c0f16"
+	for _, fallback := range []string{"#0c0f16", "#f8fafc", "#ffffff"} {
+		lum, _ := hexLuminance(fallback)
+		if contrastRatio(bgLum, lum) >= minTextContrast {
+			return fallback
+		}
 	}
-	return "#f8fafc"
+	return "#000000"
 }
 
 func hexLuminance(v string) (float64, bool) {

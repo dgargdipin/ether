@@ -92,7 +92,7 @@ func migrateCollectionVisibility(ctx context.Context, tx *sql.Tx, dialect store.
 		return err
 	}
 	for _, u := range updates {
-		if _, err := tx.ExecContext(ctx, `UPDATE collections_specs SET `+specDocumentColumns+` WHERE id=?`, append(specDocumentArgs(u.doc), u.id)...); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE collections_specs SET `+specBrowseColumns+` WHERE id=?`, append(specBrowseArgs(u.doc), u.id)...); err != nil {
 			return err
 		}
 	}

@@ -1,6 +1,7 @@
 package admin_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 func testConsoleUI() fstest.MapFS {
@@ -80,6 +82,26 @@ func TestDashboardFramePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("frame-ancestors 'none'", "DENY")
+}
+
+func TestConsoleMediaAndFrameSources(t *testing.T) {
+	store := newStore(t, func(c *config.Config) { seededConfig(c); c.SetupComplete = true })
+	h := admin.NewHandler(admin.Deps{
+		Config: store, IsOwnerToken: storedOwner(store), UI: testConsoleUI(),
+		Frontends: webPlayerFrontends{},
+		AppAddress: func(_ context.Context, app frontend.Protocol, _ *http.Request, _ bool) (string, error) {
+			if app != "vela" {
+				t.Fatalf("unexpected app address request: %s", app)
+			}
+			return "https://vela.example:8443/player", nil
+		},
+	})
+	rec := serve(h, req(http.MethodGet, "/ether/", ""))
+	csp := rec.Header().Get("Content-Security-Policy")
+	if rec.Code != http.StatusOK || !strings.Contains(csp, "; media-src 'self' blob:;") ||
+		!strings.Contains(csp, "; frame-src 'self' https://vela.example:8443;") {
+		t.Fatalf("status=%d policy=%q", rec.Code, csp)
+	}
 }
 
 // Every inline script the embedded console ships is allowed by hash, and

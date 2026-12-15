@@ -298,7 +298,9 @@ func (r *sourceAccessReader) ReadAtContext(ctx context.Context, b []byte, off in
 	if int64(len(b)) > h.size-off {
 		b = b[:h.size-off]
 	}
-	n, err := h.generation.src.(core.ContextReaderAt).ReadAtContext(core.WithReadRetirement(ctx, p.tracker), b, off)
+	g := h.generation
+	ctx = h.access.manager.withUsenetRead(ctx, g)
+	n, err := g.src.(core.ContextReaderAt).ReadAtContext(core.WithReadRetirement(ctx, p.tracker), b, off)
 	if n < requested && err == nil {
 		err = io.EOF
 	}

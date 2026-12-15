@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -95,44 +96,38 @@ func decodeStremioMetadata(body json.RawMessage, req core.MetadataRequest) (*cor
 	var result struct {
 		Meta *struct {
 			stremio.MetaPreview
-			Cast      []string `json:"cast"`
-			Directors []string `json:"director"`
-			Adult     bool     `json:"adult"`
+			Year     any      `json:"year"`
+			Cast     []string `json:"cast"`
+			Director []string `json:"director"`
+			Adult    bool     `json:"adult"`
 		} `json:"meta"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(&result); err != nil {
 		return nil, err
+	}
+	if !json.Valid(body) {
+		return nil, fmt.Errorf("metadata: the add-on answered with invalid JSON")
 	}
 	m := result.Meta
 	if m == nil {
 		return nil, core.ErrNotFound
 	}
-	typ := core.TypeMovie
-	if m.Type == "series" {
+	id := m.Identity()
+	var typ core.MediaType
+	switch id.Type {
+	case stremio.TypeMovie:
+		typ = core.TypeMovie
+	case stremio.TypeSeries:
 		typ = core.TypeShow
-	} else if m.Type != "movie" {
+	default:
 		return nil, fmt.Errorf("metadata: unsupported content type %q", m.Type)
 	}
-	if m.ID != req.ID || typ != req.Type {
+	if id.ID != req.ID || typ != req.Type {
 		return nil, fmt.Errorf("metadata: add-on returned a different identity")
 	}
-	parsedIMDB, parsedTMDB, parsedTVDB := m.Ref()
-	id := parseAnyInt64(m.MovieDBID)
-	if id == 0 {
-		id = parseAnyInt64(m.TMDBID)
-	}
-	if id == 0 {
-		id = parsedTMDB
-	}
-	imdb := stremio.IMDbID(m.IMDbID)
-	if imdb == "" {
-		imdb = parsedIMDB
-	}
-	tvdb := parseAnyInt64(m.TVDBID)
-	if tvdb == 0 {
-		tvdb = parsedTVDB
-	}
-	title := &core.Title{Type: typ, Title: m.Name, Summary: m.Description, IDs: core.IDs{TMDB: id, IMDB: imdb, TVDB: tvdb}, PosterPath: m.Poster, BackdropPath: m.Background, LogoPath: m.Logo, Genres: m.Genres, Adult: m.Adult}
+	title := &core.Title{Type: typ, Title: m.Name, Summary: m.Description, IDs: core.IDs{TMDB: id.TMDB, IMDB: id.IMDb, TVDB: id.TVDB}, PosterPath: m.Poster, BackdropPath: m.Background, LogoPath: m.Logo, Genres: m.Genres, Adult: m.Adult}
 	if match := yearPrefixRe.FindStringSubmatch(m.ReleaseInfo); len(match) == 2 {
 		title.Year, _ = strconv.Atoi(match[1])
 	}
@@ -140,16 +135,19 @@ func decodeStremioMetadata(body json.RawMessage, req core.MetadataRequest) (*cor
 	if title.Year == 0 && !title.Released.IsZero() {
 		title.Year = title.Released.Year()
 	}
+	if title.Year == 0 {
+		title.Year = stremio.ParseReleaseYear(m.Year)
+	}
 	// A year alone does not invent an exact release date.
 	minutes := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(m.Runtime, "min"), "m"))
 	if n, err := strconv.Atoi(minutes); err == nil && n > 0 {
 		title.Runtime = time.Duration(n) * time.Minute
 	}
-	title.Rating, _ = strconv.ParseFloat(m.IMDBRating, 64)
+	title.Rating = m.Rating()
 	for _, name := range m.Cast {
 		title.Cast = append(title.Cast, core.Person{Name: name})
 	}
-	for _, name := range m.Directors {
+	for _, name := range m.Director {
 		title.Directors = append(title.Directors, core.Person{Name: name})
 	}
 	return title, nil
@@ -179,25 +177,3 @@ func parseStremioReleased(raw string) time.Time {
 }
 
 var yearPrefixRe = regexp.MustCompile(`^(\d{4})`)
-
-func parseAnyInt64(v any) int64 {
-	switch val := v.(type) {
-	case float64:
-		return int64(val)
-	case int64:
-		return val
-	case int:
-		return int64(val)
-	case json.Number:
-		n, _ := val.Int64()
-		return n
-	case string:
-		s := strings.TrimSpace(val)
-		s = strings.TrimPrefix(strings.ToLower(s), "tmdb:")
-		s = strings.TrimPrefix(strings.ToLower(s), "tvdb:")
-		n, _ := strconv.ParseInt(s, 10, 64)
-		return n
-	default:
-		return 0
-	}
-}

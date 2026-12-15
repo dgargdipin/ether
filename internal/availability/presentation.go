@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
@@ -58,6 +60,15 @@ type Status struct {
 	OverAllowance         bool             `json:"overAllowance"`
 }
 
+func hasHTTPPlaybackSource(c config.Config) bool {
+	for _, ix := range c.Indexers {
+		if ix.Enabled && (ix.IsStremio() || ix.IsAddon() || ix.Protocol == core.ProtocolHTTP) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) Status(ctx context.Context) (Status, error) {
 	c := s.cfg().Availability
 	live := s.budgets()
@@ -70,7 +81,7 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		out.Mode = "checking"
 		out.Message = "Checking discovered releases within the background allowance."
 	}
-	if !s.usable("") && !s.usable(core.ProtocolTorrent) {
+	if !s.usable("") && !s.usable(core.ProtocolTorrent) && !hasHTTPPlaybackSource(s.cfg()) {
 		out.Message = "No playback provider is enabled."
 	}
 	if s.d.Active != nil && s.d.Active() && c.Verify {
@@ -98,7 +109,7 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 			x.Progress = float64(covered) / float64(window)
 			if started > 0 && x.Progress > 0.02 {
 				elapsed := s.now().Sub(time.Unix(started, 0))
-				x.ETASeconds = int64(float64(elapsed) * (1 - x.Progress) / x.Progress)
+				x.ETASeconds = int64(max(0, elapsed.Seconds()) * (1 - x.Progress) / x.Progress)
 			}
 		}
 		out.Feeds = append(out.Feeds, x)
@@ -200,6 +211,17 @@ func (s *Service) Handler() http.Handler {
 			http.Error(w, "no such title", http.StatusNotFound)
 			return
 		}
+		if r.URL.Query().Get("view") == "spending" {
+			before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+			v, err := s.titleSpending(r.Context(), key, before, r.URL.Query().Get("beforeId"))
+			if err != nil {
+				http.Error(w, "Spending history could not be loaded", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(v)
+			return
+		}
 		v, err := s.Explain(r.Context(), key)
 		if err != nil {
 			http.Error(w, "Availability for this title could not be loaded", 503)
@@ -214,7 +236,7 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		// Durable request: the cluster leader sees it on its next scheduler tick.
-		if _, err := s.db.ExecContext(r.Context(), `UPDATE availability_feeds SET checked_at=0, message=?`, "Sync queued"); err != nil {
+		if _, err := s.db.ExecContext(r.Context(), `UPDATE availability_feeds SET checked_at=0, polled_at=0, message=?`, "Sync queued"); err != nil {
 			http.Error(w, "Could not schedule feed sync", 503)
 			return
 		}
@@ -302,6 +324,7 @@ type HomeWindow struct {
 	Media  core.MediaType
 	Window string
 	RowID  string
+	Filter func([]core.Title) []core.Title
 }
 
 func (w HomeWindow) cutoff(now time.Time) time.Time {
@@ -380,6 +403,9 @@ func (s *Service) ScopedHubs(ctx context.Context, limit int, windows []HomeWindo
 		items = s.filterDiscoverySnapshot(ctx, items, input)
 		if scope != nil {
 			items = scope(items)
+		}
+		if window.Filter != nil {
+			items = window.Filter(items)
 		}
 		hub := core.Hub{ID: "availability.movies", Title: "Newly available movies", Type: window.Media}
 		if window.Media == core.TypeEpisode {

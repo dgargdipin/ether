@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -11,13 +10,16 @@ import (
 	_ "image/png"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/lru"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -34,11 +36,26 @@ func init() {
 		bottom_left  TEXT    NOT NULL,
 		computed_at  INTEGER NOT NULL
 	)`)
+	store.Register("plex", 3, `CREATE TABLE plex_ultrablur_sources (
+		key          INTEGER NOT NULL,
+		backdrop     TEXT    NOT NULL,
+		top_left     TEXT    NOT NULL,
+		top_right    TEXT    NOT NULL,
+		bottom_right TEXT    NOT NULL,
+		bottom_left  TEXT    NOT NULL,
+		computed_at  INTEGER NOT NULL,
+		PRIMARY KEY (key, backdrop)
+	);
+	INSERT INTO plex_ultrablur_sources
+		SELECT key, backdrop, top_left, top_right, bottom_right, bottom_left, computed_at FROM plex_ultrablur;
+	DROP TABLE plex_ultrablur;
+	ALTER TABLE plex_ultrablur_sources RENAME TO plex_ultrablur;`)
 }
 
 const (
 	ultraBlurImageSize   = "w300"
-	ultraBlurEntries     = 50000
+	ultraBlurEntries     = 50000 // titles in memory
+	ultraBlurSources     = 4     // paths per title in memory and on disk
 	ultraBlurRetry       = time.Hour
 	ultraBlurTimeout     = 30 * time.Second
 	ultraBlurWorkers     = 2
@@ -48,7 +65,6 @@ const (
 )
 
 type ultraBlurEntry struct {
-	key      core.RatingKey
 	path     string
 	colors   *Palette // nil after a failure
 	failedAt time.Time
@@ -62,7 +78,7 @@ type PaletteCache struct {
 	compute func(ctx context.Context, key core.RatingKey, path string) (Palette, error)
 
 	mu    sync.Mutex
-	items *lru.Cache[core.RatingKey, *ultraBlurEntry]
+	items *lru.Cache[core.RatingKey, []ultraBlurEntry]
 	// persist reports whether key's colours may be written; nil writes
 	// all. Titles with no stored row keep theirs in the memory cache only.
 	persist func(context.Context, core.RatingKey) bool
@@ -79,7 +95,7 @@ func (c *PaletteCache) PersistFor(persist func(context.Context, core.RatingKey) 
 }
 
 func NewPaletteCache(db *sql.DB, submit func(string, func(context.Context)) bool, now func() time.Time, log *slog.Logger, compute func(context.Context, core.RatingKey, string) (Palette, error)) *PaletteCache {
-	return &PaletteCache{db: db, submit: submit, now: now, log: log, compute: compute, items: lru.New(lru.Options[core.RatingKey, *ultraBlurEntry]{MaxEntries: ultraBlurEntries})}
+	return &PaletteCache{db: db, submit: submit, now: now, log: log, compute: compute, items: lru.New(lru.Options[core.RatingKey, []ultraBlurEntry]{MaxEntries: ultraBlurEntries})}
 }
 
 // lookup returns the colours of key's backdrop path, or nil when they are
@@ -89,18 +105,21 @@ func (c *PaletteCache) Lookup(key core.RatingKey, path string) *Palette {
 		return nil
 	}
 	c.mu.Lock()
-	if e, ok := c.items.Peek(key); ok {
-		if e.path == path {
-			c.items.Get(key)
-			if e.colors != nil {
-				cp := *e.colors
-				c.mu.Unlock()
-				return &cp
-			}
-			if c.now().Sub(e.failedAt) < ultraBlurRetry {
-				c.mu.Unlock()
-				return nil
-			}
+	entries, _ := c.items.Peek(key)
+	if i := palettePathIndex(entries, path); i >= 0 {
+		entry := entries[i]
+		// Keep the most recently requested sources at the front.
+		copy(entries[1:i+1], entries[:i])
+		entries[0] = entry
+		c.items.Get(key)
+		if entry.colors != nil {
+			colors := *entry.colors
+			c.mu.Unlock()
+			return &colors
+		}
+		if c.now().Sub(entry.failedAt) < ultraBlurRetry {
+			c.mu.Unlock()
+			return nil
 		}
 	}
 	c.mu.Unlock()
@@ -109,7 +128,7 @@ func (c *PaletteCache) Lookup(key core.RatingKey, path string) *Palette {
 }
 
 func (c *PaletteCache) schedule(key core.RatingKey, path string) {
-	c.submit("ultrablur:"+strconv.FormatInt(int64(key), 10), func(ctx context.Context) {
+	c.submit(paletteTitleKey(key)+":"+path, func(ctx context.Context) {
 		if colors, ok := c.loadOne(ctx, key, path); ok {
 			c.set(key, path, &colors)
 			return
@@ -135,72 +154,108 @@ func (c *PaletteCache) schedule(key core.RatingKey, path string) {
 	})
 }
 
+func paletteTitleKey(key core.RatingKey) string {
+	return "ultrablur:" + strconv.FormatInt(int64(key), 10)
+}
+
+func palettePathIndex(entries []ultraBlurEntry, path string) int {
+	return slices.IndexFunc(entries, func(entry ultraBlurEntry) bool { return entry.path == path })
+}
+
 func (c *PaletteCache) set(key core.RatingKey, path string, colors *Palette) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e := &ultraBlurEntry{key: key, path: path, colors: colors}
-	if colors == nil {
-		e.failedAt = c.now()
-	}
-	c.items.Add(key, e)
+	c.setLocked(key, path, colors)
 }
 
-// ultraBlurWant is one item a listing is about to render.
+func (c *PaletteCache) setLocked(key core.RatingKey, path string, colors *Palette) {
+	entry := ultraBlurEntry{path: path, colors: colors}
+	if colors == nil {
+		entry.failedAt = c.now()
+	}
+	entries, _ := c.items.Peek(key)
+	i := palettePathIndex(entries, path)
+	if i < 0 {
+		if len(entries) < ultraBlurSources {
+			entries = append(entries, ultraBlurEntry{})
+		}
+		i = len(entries) - 1
+	}
+	copy(entries[1:i+1], entries[:i])
+	entries[0] = entry
+	c.items.Add(key, entries)
+}
+
+// PaletteWant is one item a listing is about to render.
 type PaletteWant = frontend.ArtworkPaletteWant
 
-// preload fills the memory cache from the database for items it doesn't
-// hold yet, in one query, so a restart doesn't recompute anything and a
-// listing's first render already has colours computed earlier.
+// Preload fills the memory cache from saved palettes using bounded queries
+// under one deadline, so a listing can render them after a restart.
 func (c *PaletteCache) Preload(ctx context.Context, wants []PaletteWant) {
 	if c.db == nil || len(wants) == 0 {
 		return
 	}
+	qctx, cancel := context.WithTimeout(ctx, ultraBlurDBQueryTime)
+	defer cancel()
+	for batch := range slices.Chunk(wants, ultraBlurPreloadMax) {
+		if qctx.Err() != nil {
+			return
+		}
+		if err := c.preloadBatch(qctx, batch); err != nil {
+			if ctx.Err() == nil {
+				c.log.Debug("ultrablur preload", "err", err)
+			}
+			return
+		}
+	}
+}
+
+func (c *PaletteCache) preloadBatch(ctx context.Context, wants []PaletteWant) error {
+	missing := make(map[PaletteWant]struct{}, len(wants))
+	args := make([]any, 0, len(wants))
+	keys := make(map[core.RatingKey]struct{}, len(wants))
 	c.mu.Lock()
-	missing := map[core.RatingKey]string{}
 	for _, w := range wants {
 		if w.Path == "" || w.Key == 0 {
 			continue
 		}
-		if e, ok := c.items.Peek(w.Key); ok && e.path == w.Path {
+		entries, _ := c.items.Peek(w.Key)
+		if palettePathIndex(entries, w.Path) >= 0 {
 			continue
 		}
-		missing[w.Key] = w.Path
-		if len(missing) >= ultraBlurPreloadMax {
-			break
+		missing[w] = struct{}{}
+		if _, ok := keys[w.Key]; !ok {
+			keys[w.Key] = struct{}{}
+			args = append(args, int64(w.Key))
 		}
 	}
 	c.mu.Unlock()
-	if len(missing) == 0 {
-		return
+	if len(args) == 0 {
+		return nil
 	}
-	args := make([]any, 0, len(missing))
-	for k := range missing {
-		args = append(args, int64(k))
-	}
-	qctx, cancel := context.WithTimeout(ctx, ultraBlurDBQueryTime)
-	defer cancel()
-	rows, err := c.db.QueryContext(qctx, `SELECT key, backdrop, top_left, top_right, bottom_right, bottom_left FROM plex_ultrablur WHERE key IN (`+placeholders(len(args))+`)`, args...)
+	rows, err := c.db.QueryContext(ctx, `SELECT key, backdrop, top_left, top_right, bottom_right, bottom_left FROM plex_ultrablur WHERE key IN (`+placeholders(len(args))+`)`, args...)
 	if err != nil {
-		if ctx.Err() == nil {
-			c.log.Debug("ultrablur preload", "err", err)
-		}
-		return
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var k int64
 		var path string
-		var u Palette
-		if err := rows.Scan(&k, &path, &u.TopLeft, &u.TopRight, &u.BottomRight, &u.BottomLeft); err != nil {
-			return
+		var colors Palette
+		if err := rows.Scan(&k, &path, &colors.TopLeft, &colors.TopRight, &colors.BottomRight, &colors.BottomLeft); err != nil {
+			return err
 		}
-		if missing[core.RatingKey(k)] == path {
-			c.set(core.RatingKey(k), path, &u)
+		key := core.RatingKey(k)
+		if _, ok := missing[PaletteWant{Key: key, Path: path}]; ok {
+			c.mu.Lock()
+			entries, _ := c.items.Peek(key)
+			if palettePathIndex(entries, path) < 0 {
+				c.setLocked(key, path, &colors)
+			}
+			c.mu.Unlock()
 		}
 	}
-	if err := rows.Err(); err != nil {
-		c.log.Debug("ultrablur preload", "err", err)
-	}
+	return rows.Err()
 }
 
 func placeholders(n int) string {
@@ -231,14 +286,34 @@ func (c *PaletteCache) save(ctx context.Context, key core.RatingKey, path string
 	}
 	qctx, cancel := context.WithTimeout(ctx, ultraBlurDBQueryTime)
 	defer cancel()
-	_, err := c.db.ExecContext(qctx, `INSERT INTO plex_ultrablur (key, backdrop, top_left, top_right, bottom_right, bottom_left, computed_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(key) DO UPDATE SET backdrop = excluded.backdrop, top_left = excluded.top_left, top_right = excluded.top_right,
-			bottom_right = excluded.bottom_right, bottom_left = excluded.bottom_left, computed_at = excluded.computed_at`,
-		int64(key), path, u.TopLeft, u.TopRight, u.BottomRight, u.BottomLeft, c.now().Unix())
-	if err != nil && ctx.Err() == nil {
+	if err := c.saveSource(qctx, key, path, u); err != nil && ctx.Err() == nil {
 		c.log.Warn("ultrablur save", "key", key, "err", err)
 	}
+}
+
+func (c *PaletteCache) saveSource(ctx context.Context, key core.RatingKey, path string, u Palette) error {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := store.LockKey(ctx, store.DialectOf(c.db), tx, paletteTitleKey(key)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plex_ultrablur (key, backdrop, top_left, top_right, bottom_right, bottom_left, computed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(key, backdrop) DO UPDATE SET top_left = excluded.top_left, top_right = excluded.top_right,
+			bottom_right = excluded.bottom_right, bottom_left = excluded.bottom_left, computed_at = excluded.computed_at`,
+		int64(key), path, u.TopLeft, u.TopRight, u.BottomRight, u.BottomLeft, c.now().UnixNano()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM plex_ultrablur WHERE key = ? AND backdrop NOT IN (
+		SELECT backdrop FROM plex_ultrablur WHERE key = ?
+		ORDER BY (backdrop = ?) DESC, computed_at DESC, backdrop LIMIT ?
+	)`, int64(key), int64(key), path, ultraBlurSources); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // CollectionArt is generated collection artwork. Smart-collection UltraBlur
@@ -248,10 +323,10 @@ type CollectionArt = frontend.ArtworkCollectionArt
 // ComputeItemPalette derives UltraBlur colours for one catalogue item.
 // A smart collection uses its generated art (custom collection art) when the
 // lookup returns bytes; every other item uses the backdrop path.
-func ComputeItemPalette(ctx context.Context, cache *RemoteCache, imageURL core.ImageURLFunc, key core.RatingKey, path string, now time.Time, art CollectionArt) (Palette, error) {
+func ComputeItemPalette(ctx context.Context, cache frontend.ArtworkImageCache, imageURL core.ImageURLFunc, key core.RatingKey, path string, now time.Time, art CollectionArt) (Palette, error) {
 	if key.Kind() == core.KindSmart && art != nil {
 		if data, _, ok, err := art.CollectionArtwork(ctx, &core.User{ID: 1, IsOwner: true}, key, "art", 300); err == nil && ok && len(data) > 0 {
-			decoded, _, decErr := image.Decode(bytes.NewReader(data))
+			decoded, decErr := kitimages.DecodeRaster(data)
 			if decErr != nil {
 				return Palette{}, fmt.Errorf("decode collection art %d: %w", key, decErr)
 			}
@@ -263,7 +338,11 @@ func ComputeItemPalette(ctx context.Context, cache *RemoteCache, imageURL core.I
 
 // ComputePalette fetches a backdrop's small variant through the artwork
 // cache and derives its corner colours.
-func ComputePalette(ctx context.Context, cache *RemoteCache, imageURL core.ImageURLFunc, path string, now time.Time) (Palette, error) {
+func ComputePalette(ctx context.Context, cache frontend.ArtworkImageCache, imageURL core.ImageURLFunc, path string, now time.Time) (Palette, error) {
+	remote, backed := cache.(*RemoteCache)
+	if cache == nil || backed && remote == nil {
+		return Palette{}, core.ErrNotAvailable
+	}
 	// The artwork cache finishes a fetch even if its first caller goes
 	// away (others may be waiting on it), so wait here with ctx: shutdown
 	// must not block on a slow CDN.
@@ -274,15 +353,15 @@ func ComputePalette(ctx context.Context, cache *RemoteCache, imageURL core.Image
 	ch := make(chan result, 1)
 	go func() {
 		if strings.HasPrefix(path, "https://") || strings.HasPrefix(path, "http://") {
-			if cache.store == nil {
+			if remote == nil || remote.store == nil {
 				ch <- result{err: core.ErrNotAvailable}
 				return
 			}
-			data, _, err := cache.store.GetUntrustedURL(ctx, path)
+			data, _, err := remote.store.GetUntrustedURL(ctx, path)
 			ch <- result{img: &RemoteImage{Data: data}, err: err}
 			return
 		}
-		img, err := cache.Get(ctx, imageURL(path, ultraBlurImageSize), now)
+		img, err := cache.Get(artwork.WithArtworkRole(ctx, "backdrop"), imageURL(path, ultraBlurImageSize), now)
 		ch <- result{img, err}
 	}()
 	var img *RemoteImage
@@ -295,11 +374,15 @@ func ComputePalette(ctx context.Context, cache *RemoteCache, imageURL core.Image
 	case <-ctx.Done():
 		return Palette{}, ctx.Err()
 	}
-	decoded, _, err := image.Decode(bytes.NewReader(img.Data))
+	decoded, err := kitimages.DecodeRaster(img.Data)
 	if err != nil {
 		return Palette{}, fmt.Errorf("decode %s: %w", path, err)
 	}
-	return PaletteFromImage(decoded)
+	palette, err := PaletteFromImage(decoded)
+	if err == nil && remote != nil && remote.store != nil {
+		remote.store.RememberPalette(ctx, img.Data, palette)
+	}
+	return palette, err
 }
 
 // PaletteFromImage averages each quadrant of img and tones the averages

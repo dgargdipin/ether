@@ -18,7 +18,9 @@ func TestPublishedTVFilterLibraryProfile(t *testing.T) {
 		c.Quality.Profiles = append(c.Quality.Profiles, core.QualityProfile{Name: "Anime 1080p", MaxHeight: 1080})
 	})
 	ctx := context.Background()
-	show := core.Title{Key: core.ShowKey(464), Type: core.TypeShow, Title: "Anime show", Released: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), Genres: []string{"Animation"}}
+	released := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	show := core.Title{Key: core.ShowKey(464), Type: core.TypeShow, Title: "Anime show", Released: released,
+		LastAirDate: released.AddDate(0, 0, 77), LeafCount: 12, Genres: []string{"Animation"}}
 	if err := a.catalog.UpsertTitle(ctx, show, true); err != nil {
 		t.Fatal(err)
 	}

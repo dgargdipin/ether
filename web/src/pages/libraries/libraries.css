@@ -237,43 +237,243 @@
   font-size: 0.8rem;
   overflow-wrap: anywhere;
 }
-.setup-steps {
+/* Inside the library page, the shared page scroller owns the width and gutters. */
+.library-catalog > .catalog-query {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.library-catalog .catalog-query-unified .catalog-unified-search {
+  flex-basis: 12rem;
+  min-width: min(12rem, 100%);
+}
+
+.library-catalog.is-list-view {
+  container: library-list / inline-size;
+}
+
+.catalog-query-unified .catalog-list-toolbar {
+  --library-toolbar-gap: 6px;
+  --library-toolbar-padding: 6px;
+  --library-toolbar-font-size: 0.875rem;
+  --library-toolbar-icon-width: 1.75rem;
+  --library-toolbar-search-min-rem: 10;
+  flex-wrap: nowrap;
+  gap: var(--library-toolbar-gap);
+}
+
+.catalog-list-toolbar[data-toolbar-scroll] {
+  overflow-x: auto;
+  padding-block: 4px 2rem;
+  margin-block: -4px;
+}
+
+.library-catalog .catalog-list-toolbar .catalog-unified-search {
+  flex: 1 1 12rem;
+  min-width: 12rem;
+  max-width: 18rem;
+  gap: var(--library-toolbar-gap);
+  padding-inline: 8px;
+}
+
+.library-catalog .catalog-list-toolbar[data-compact~="search"] .catalog-unified-search {
+  min-width: calc(var(--library-toolbar-search-min-rem) * 1rem);
+}
+
+.catalog-list-toolbar
+  .catalog-unified-search:not(:focus-within, [data-has-query])
+  > span:has(> .catalog-ai-search-action) {
+  display: none;
+}
+
+.catalog-query-unified .catalog-list-toolbar .catalog-query-controls,
+.catalog-query-unified .catalog-list-toolbar .catalog-view-tools {
   display: flex;
-  flex-direction: column;
-  gap: 0.3rem;
-  list-style: none;
+  align-items: center;
+  flex: none;
+  flex-wrap: nowrap;
+  gap: var(--library-toolbar-gap);
+}
+
+.catalog-list-toolbar .catalog-query-controls {
+  width: max-content;
+}
+
+.catalog-list-toolbar .catalog-sort-tools {
+  display: contents;
+}
+
+.catalog-list-toolbar .catalog-toolbar-selection:empty {
+  display: none;
+}
+
+.catalog-list-toolbar :is(button, .catalog-unified-search > input, .catalog-header-actions > a) {
+  font-size: var(--library-toolbar-font-size);
+}
+
+.catalog-list-toolbar .catalog-query-controls button {
+  height: 2rem;
+}
+
+.catalog-list-toolbar .catalog-list-action {
+  gap: 4px;
+  padding-inline: var(--library-toolbar-padding);
+}
+
+.catalog-list-toolbar .catalog-sort-picker {
+  width: max-content;
+  gap: 4px;
+  padding-inline: 6px;
+  white-space: nowrap;
+}
+
+.catalog-list-toolbar .catalog-sort-picker > span {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.catalog-list-toolbar .catalog-toolbar-icon,
+.catalog-list-toolbar .catalog-view-toggle button {
+  width: var(--library-toolbar-icon-width);
+  padding-inline: 0;
+}
+
+.catalog-list-toolbar .catalog-view-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-inline: 1px;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--color-border);
+}
+
+.catalog-list-toolbar .catalog-view-actions > span {
+  border-inline-end: 1px solid var(--color-border);
+}
+
+.catalog-list-toolbar .catalog-view-toggle {
+  border: 0;
   padding: 0;
 }
-.setup-step {
-  display: inline-flex;
+
+.catalog-query-unified .catalog-list-toolbar .catalog-adaptive-action {
+  display: inline-grid;
+  grid-template-columns: var(--catalog-action-tracks, max-content 0);
+  gap: 0;
+  padding: 0;
+}
+
+.catalog-list-toolbar :is(.catalog-action-label, .catalog-action-icon) {
+  display: block;
+  min-width: 0;
+  overflow: clip;
+}
+
+.catalog-list-toolbar :is(.catalog-action-label, .catalog-action-icon) > span {
+  display: flex;
+  width: max-content;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.45rem 0.7rem;
-  border-radius: 0.5rem;
-  border: 1px solid transparent;
-  text-align: left;
-}
-.setup-step.is-active {
-  border-color: var(--color-border);
-  background: var(--color-surface-hover);
-}
-.setup-step small {
-  color: var(--color-fg-muted);
+  justify-content: center;
+  white-space: nowrap;
 }
 
-/* A route change replaces the tab content immediately. Its indicator must
- * land on the matching tab at the same time. */
-.library-section-tabs [role="tab"][aria-selected="true"]::after {
-  position: absolute;
-  right: 0.5rem;
-  bottom: 0;
-  left: 0.5rem;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--color-primary);
-  content: "";
+.catalog-list-toolbar .catalog-action-label > span {
+  gap: 4px;
+  padding-inline: var(--library-toolbar-padding);
 }
 
-.library-section-tabs [role="tab"] > [aria-hidden="true"] {
+.catalog-list-toolbar .catalog-action-icon > span {
+  min-width: calc(var(--library-toolbar-icon-width) - 2px);
+  height: 1.5rem;
+}
+
+.catalog-list-toolbar [data-catalog-collapse="select"] .catalog-action-icon > span {
+  padding-inline: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.catalog-list-toolbar .catalog-find-title .catalog-action-label svg {
   display: none;
+}
+
+.catalog-list-toolbar[data-compact~="find"] span:has(> [data-catalog-collapse="find"]),
+.catalog-list-toolbar[data-compact~="add"] span:has(> [data-catalog-collapse="add"]),
+.catalog-list-toolbar[data-compact~="viewers"] span:has(> [data-catalog-collapse="viewers"]),
+.catalog-list-toolbar[data-compact~="select"] span:has(> [data-catalog-collapse="select"]) {
+  --catalog-action-tracks: 0 max-content;
+  --catalog-compact-tooltip-display: block;
+}
+
+@container library-list (width < 70rem) {
+  .catalog-list-toolbar {
+    --catalog-toolbar-default: 2;
+  }
+
+  .catalog-list-toolbar
+    span:has(> :is([data-catalog-collapse="find"], [data-catalog-collapse="add"])) {
+    --catalog-action-tracks: 0 max-content;
+    --catalog-compact-tooltip-display: block;
+  }
+}
+
+/* An open sidebar leaves about 802px at a viewport width of 1100px. */
+@container library-list (width < 56rem) {
+  .catalog-query-unified .catalog-list-toolbar {
+    --catalog-toolbar-default: 3;
+    --library-toolbar-padding: 4px;
+    --library-toolbar-font-size: 0.75rem;
+    --library-toolbar-icon-width: 1.5rem;
+  }
+
+  .catalog-list-toolbar span:has(> [data-catalog-collapse="viewers"]) {
+    --catalog-action-tracks: 0 max-content;
+    --catalog-compact-tooltip-display: block;
+  }
+
+  .catalog-list-toolbar .catalog-sort-picker {
+    padding-inline: 5px;
+  }
+
+  .catalog-list-toolbar .catalog-sort-picker > svg {
+    width: 11px;
+  }
+
+  .catalog-list-toolbar .catalog-view-actions {
+    padding-inline: 0;
+  }
+
+  .catalog-list-toolbar .catalog-narrow-action {
+    width: var(--library-toolbar-icon-width);
+  }
+
+  .catalog-list-toolbar .catalog-narrow-action > :not(.catalog-narrow-icon) {
+    display: none;
+  }
+
+  .catalog-list-toolbar :is(.catalog-narrow-icon, .catalog-narrow-tooltip) {
+    display: block;
+  }
+}
+
+.library-catalog .catalog-unified-search > input {
+  height: 30px;
+}
+
+.library-catalog .catalog-toolbar {
+  margin-top: 0.75rem;
+  padding-inline: 0;
+  border: 0;
+  background: transparent;
+}
+
+.library-catalog > .catalog-results,
+.library-catalog > .catalog-content > .catalog-results {
+  padding: 1rem 0 0;
+}
+
+.library-catalog .catalogue-result-options.in-toolbar {
+  flex-wrap: nowrap;
+  gap: var(--library-toolbar-gap, 4px);
+  margin: 0;
 }

@@ -459,10 +459,10 @@ func TestPayloadReleasedWriterCannotReplayIntoSharedAnchor(t *testing.T) {
 	if err := rs.releaseNZB(one); err != nil {
 		t.Fatal(err)
 	}
-	if err := rs.writeBundle(ctx, rec, one, nil, core.MediaInfo{}, nzb); !errors.Is(err, core.ErrNotAvailable) {
+	if _, err := rs.writeBundle(ctx, rec, one, nil, core.MediaInfo{}, nzb); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("released writer replay=%v", err)
 	}
-	if err := rs.writeBundle(ctx, rec, two, nil, core.MediaInfo{}, nzb); err != nil {
+	if _, err := rs.writeBundle(ctx, rec, two, nil, core.MediaInfo{}, nzb); err != nil {
 		t.Fatal(err)
 	}
 	if err := rs.releaseNZB(two); err != nil {

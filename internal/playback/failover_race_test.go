@@ -2,7 +2,10 @@ package playback
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,4 +231,165 @@ func TestDownFailoverRejectedSwapConsumesAttempt(t *testing.T) {
 	if h.resolver.isBad("A") || h.resolver.isBad("B") {
 		t.Fatal("rejected speed swap marked a release bad")
 	}
+}
+
+func TestFailoverRaceSharesCandidateBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{"one attempt", 1},
+		{"initial fan-out", 2},
+		{"refill", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids := []string{"A", "B", "C", "D", "E", "F"}
+			h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute)}, ids, func(_ *harness, o *Options) {
+				o.MaxAttempts = tc.limit
+			})
+			ps := h.prepare(owner, movieKey, "race-budget")
+			h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionRemux})
+			started := make(chan string, len(ids)*2)
+			fetchErr := errors.New("fetch failed")
+			h.m.deps.FetchNZB = func(_ context.Context, r core.Release) ([]byte, error) {
+				started <- r.ID
+				return nil, fetchErr
+			}
+			if _, err := h.m.Failover(t.Context(), ps.ID, 0); !errors.Is(err, fetchErr) {
+				t.Fatalf("failover error = %v, want fetch failure", err)
+			}
+			var got []string
+			for len(started) > 0 {
+				got = append(got, <-started)
+			}
+			slices.Sort(got)
+			if want := ids[1 : tc.limit+1]; !slices.Equal(got, want) {
+				t.Fatalf("candidate starts = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestFailoverBudgetSurvivesHLSSwapRetries(t *testing.T) {
+	ids := []string{"A", "B", "C", "D", "E", "X"}
+	h := newHarness(t, []*fakeRelease{
+		mkv("A", 100_000, time.Minute), mkv("B", 100_000, time.Minute),
+		mkv("D", 100_000, time.Minute), mkv("E", 100_000, time.Minute),
+	}, ids, func(_ *harness, o *Options) {
+		o.MaxAttempts = 4
+	})
+	ps := h.prepare(owner, movieKey, "hls-budget")
+	s := h.m.lookup(ps.ID)
+	s.mu.Lock()
+	for i := range s.alternates {
+		alt := &s.alternates[i]
+		if alt.ID != "B" && alt.ID != "X" {
+			alt.Protocol, alt.StreamURL, alt.StreamOnDemand = core.ProtocolHTTP, "https://example.invalid/stream", true
+		}
+	}
+	s.mu.Unlock()
+	hls := &budgetSwapHLS{fakeHLS: h.tr.addHLS(ps.ID)}
+	h.m.deps.HLSLookup = func(string) (core.HLSSession, bool) { return hls, true }
+	started := make(chan string, len(ids)*2)
+	loserStarted := make(chan struct{})
+	h.m.deps.FetchNZB = func(ctx context.Context, r core.Release) ([]byte, error) {
+		started <- r.ID
+		switch r.ID {
+		case "B":
+			// Keep X in flight until B wins. X has spent an attempt even
+			// though the race cancels it before it opens.
+			select {
+			case <-loserStarted:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		case "X":
+			select {
+			case <-loserStarted:
+				return nil, errors.New("retried the race loser")
+			default:
+				close(loserStarted)
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "C":
+			return nil, errors.New("fetch failed")
+		}
+		return []byte("nzb-" + r.ID), nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := h.m.failoverWith(ctx, s, s.current(), 0, failoverOpts{stopOnFailure: true}); !errors.Is(err, errBudgetSwap) {
+		t.Fatalf("failover error = %v, want swap failure", err)
+	}
+	var starts []string
+	for len(started) > 0 {
+		starts = append(starts, <-started)
+	}
+	slices.Sort(starts)
+	if !slices.Equal(starts, []string{"B", "C", "D", "X"}) || hls.attempts != 2 {
+		t.Fatalf("candidate starts = %v, swaps = %d, want B C D X and two swaps", starts, hls.attempts)
+	}
+}
+
+var errBudgetSwap = errors.New("swap failed")
+
+type budgetSwapHLS struct {
+	*fakeHLS
+	attempts int
+}
+
+func (h *budgetSwapHLS) SwapInput(context.Context, string, core.MediaInfo, time.Duration) error {
+	h.attempts++
+	return errBudgetSwap
+}
+
+func TestFailoverCancelAtRaceHandoffClosesWinner(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute), mkv("B", 100_000, time.Minute)}, []string{"A", "B"})
+	ps := h.prepare(owner, movieKey, "cancel-race-handoff")
+	s := h.m.lookup(ps.ID)
+	old := s.current()
+	ctx, cancel := context.WithCancel(withDeferredGenerationFills(t.Context()))
+	defer cancel()
+	hls := &cancelHandoffHLS{fakeHLS: h.tr.addHLS(ps.ID), cancel: cancel}
+	h.m.deps.HLSLookup = func(string) (core.HLSSession, bool) { return hls, true }
+	h.m.deps.FetchNZB = func(_ context.Context, r core.Release) ([]byte, error) {
+		return []byte("nzb-" + r.ID), nil
+	}
+	var closes atomic.Int32
+	h.m.deps.OpenResolution = func(ctx context.Context, res *core.Resolution) (core.MediaSource, error) {
+		src, err := h.engine.Open(ctx, res.Release.ID, res.NZB)
+		if err != nil {
+			return nil, err
+		}
+		return &countedHandoffSource{MediaSource: src, closes: &closes}, nil
+	}
+	if _, err := h.m.failoverWith(ctx, s, old, 0, failoverOpts{stopOnFailure: true}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("failover error = %v, want canceled", err)
+	}
+	if closes.Load() != 1 || s.current() != old || s.isClosed() || len(hls.swaps) != 0 {
+		t.Fatalf("replacement closes = %d, current preserved = %t, session closed = %t, swaps = %d",
+			closes.Load(), s.current() == old, s.isClosed(), len(hls.swaps))
+	}
+}
+
+type cancelHandoffHLS struct {
+	*fakeHLS
+	cancel context.CancelFunc
+}
+
+func (h *cancelHandoffHLS) SwapWouldCopyVideo(core.MediaInfo) bool {
+	// The race coordinator calls this after receiving a successful open.
+	h.cancel()
+	return true
+}
+
+type countedHandoffSource struct {
+	core.MediaSource
+	closes *atomic.Int32
+}
+
+func (s *countedHandoffSource) Close() error {
+	s.closes.Add(1)
+	return s.MediaSource.Close()
 }

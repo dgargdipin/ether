@@ -59,7 +59,7 @@ func TestReleaseMatchIndexedOnLargeCatalogue(t *testing.T) {
 	}
 	r := core.Release{ID: "hit", Info: releaseparse.Parse("Film.4321.2020.1080p.WEB-DL"), TitleIDs: core.IDs{TMDB: 4321}}
 	got, err := c.ReleaseMatches(context.Background(), []core.Release{r})
-	if err != nil || len(got["hit"]) != 1 {
+	if err != nil || len(got[0]) != 1 {
 		t.Fatalf("match %v %v", got, err)
 	}
 }
@@ -95,7 +95,7 @@ func TestReleaseNameIndexTracksUpdatesAndOverflow(t *testing.T) {
 	}
 	r := core.Release{ID: "ambiguous", Info: releaseparse.Parse("New.Name.2020.1080p")}
 	got, err := c.ReleaseMatches(ctx, []core.Release{r})
-	if err != nil || len(got) != 0 {
+	if err != nil || len(got[0]) != 0 {
 		t.Fatal(fmt.Sprint(got), err)
 	}
 }

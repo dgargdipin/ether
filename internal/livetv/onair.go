@@ -56,8 +56,9 @@ func (c Channel) momentsWithin(at time.Time, budget time.Duration) []Item {
 	}
 	var kinds []string
 	breaks := c.Look.Breaks == "between"
-	if breaks && c.Look.BreakEvery > 0 && c.momentHistory != nil && !c.momentHistory.lastBreak.IsZero() {
-		breaks = at.Sub(c.momentHistory.lastBreak) >= time.Duration(c.Look.BreakEvery)*time.Minute
+	spacing := time.Duration(c.Look.BreakEvery) * time.Minute
+	if breaks && c.momentHistory != nil {
+		breaks = c.momentHistory.limits.allows("", at) && (spacing <= 0 || c.momentHistory.breakAllowed(at, spacing))
 	}
 	reelInsertionIndex := -1
 	if breaks {
@@ -116,7 +117,7 @@ func (c Channel) momentsWithin(at time.Time, budget time.Duration) []Item {
 		}
 	}
 	if breaks && c.momentHistory != nil && (len(base) > 0 || c.Look.BreakContent == "reel") {
-		c.momentHistory.lastBreak = at
+		c.momentHistory.recordBreak(at, spacing)
 	}
 	if budget > 0 && reserved > budget {
 		var fit []Item
@@ -133,7 +134,7 @@ func (c Channel) momentsWithin(at time.Time, budget time.Duration) []Item {
 	cursor := at
 	emitReel := func() {
 		if c.momentHistory != nil {
-			c.momentHistory.lastBreak = at
+			c.momentHistory.recordBreak(at, spacing)
 		}
 		available := time.Duration(0)
 		if budget > 0 {
@@ -402,6 +403,20 @@ func (s *Service) graphicsChannel(c Channel) Channel {
 			s.mu.Unlock()
 		}
 	}
+	// A Channel read can carry the raw guide plan. Keep a matching graphics
+	// plan from the published snapshot for the scheduler's direct callers.
+	if c.clipDuration != nil {
+		s.virtualGuide.mu.RLock()
+		entry := s.virtualGuide.entries[c.ID]
+		s.virtualGuide.mu.RUnlock()
+		if entry != nil && entry.playbackChannel.stripPlan != nil &&
+			entry.playbackChannel.stripPlan.recipe == s.stripRecipe(c) {
+			c.stripPlan = entry.playbackChannel.stripPlan
+		} else {
+			c.stripPlan = nil
+		}
+	}
+
 	return c
 }
 

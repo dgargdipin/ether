@@ -7,6 +7,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
 // versionScope uses the same host-verified network and device policy as playback.
@@ -16,16 +18,21 @@ func (i *instance) versionScope(r *http.Request, viewer *frontend.Viewer) (front
 	if i.host.Capabilities == nil {
 		return scope, errors.New("version handles unavailable")
 	}
-	result, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
+	result, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
 	scope.Caps = result.Client
 	return scope, err
 }
 
-func (i *instance) resolveSource(r *http.Request, scope frontend.VersionScope, handle string) (frontend.RatingKey, string, string, error) {
+// In resolveSourceStored, notStored reports that a stored
+// lookup in this request already found no row for handle: Resolve reads
+// that same row first, so it is skipped and fails as it would have.
+func (i *instance) resolveSourceStored(r *http.Request, scope frontend.VersionScope, handle string, notStored bool) (frontend.RatingKey, string, string, error) {
 	// Item lists hand out version handles. Check those before detail handles so
 	// a play does not pay for a detail-source miss on every start.
 	var versionErr error
-	if i.host.VersionHandles != nil {
+	if notStored {
+		versionErr = frontend.ErrNotFound
+	} else if i.host.VersionHandles != nil {
 		if target, err := i.host.VersionHandles.Resolve(i.identityContext(r), scope, handle); err == nil && target.Item != 0 {
 			return target.Item, "version", target.Release, nil
 		} else {
@@ -60,4 +67,79 @@ func (i *instance) resolveStaleSource(r *http.Request, scope frontend.VersionSco
 // The broker accepts both dashed and undashed UUID handles.
 func sameVersionHandle(a, b string) bool {
 	return strings.EqualFold(strings.ReplaceAll(a, "-", ""), strings.ReplaceAll(b, "-", ""))
+}
+
+// resolvePlaybackSource can recover a previously issued version after it drops
+// out of the menu. The broker checks the stored parent and current policy
+// again before opening a source.
+func (i *instance) resolvePlaybackSource(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, handle string) (frontend.RatingKey, string, string, error) {
+	return i.finishPlaybackSource(r, scope, key, handle, i.lookupStoredSource(r, scope, handle))
+}
+
+// storedSourceLookup is the read-only first step of resolvePlaybackSource.
+type storedSourceLookup struct {
+	looked bool
+	target frontend.VersionTarget
+	err    error
+}
+
+// lookupStoredSource maps handle through its stored row only: one quiet read,
+// no offer listing and no write, so it may run before or alongside the item
+// authorization without changing what the request does.
+func (i *instance) lookupStoredSource(r *http.Request, scope frontend.VersionScope, handle string) storedSourceLookup {
+	stored, ok := i.host.VersionHandles.(frontend.StoredVersionLookup)
+	if !ok {
+		return storedSourceLookup{}
+	}
+	target, err := stored.LookupStoredVersion(i.identityContext(r), scope, handle)
+	return storedSourceLookup{looked: true, target: target, err: err}
+}
+
+func (i *instance) finishPlaybackSource(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, handle string, lookup storedSourceLookup) (frontend.RatingKey, string, string, error) {
+	if lookup.looked {
+		if prior := lookup.target; lookup.err == nil && prior.Item != 0 && !prior.Item.IsPluginKey() && (key == 0 || prior.Item == key) {
+			return prior.Item, "version", prior.Release, nil
+		}
+	}
+	notStored := lookup.looked && errors.Is(lookup.err, frontend.ErrVersionNotStored)
+	return i.resolveSourceForStored(r, scope, key, handle, notStored)
+}
+
+// resolvedPlaybackSource is one resolvePlaybackSource success.
+type resolvedPlaybackSource struct {
+	target    frontend.RatingKey
+	kind, tag string
+}
+
+// startStoredSourceLookup runs lookupStoredSource on its own goroutine, or
+// returns nil when the handles have no stored lookup. The channel is
+// buffered, so an abandoned lookup never blocks.
+func (i *instance) startStoredSourceLookup(r *http.Request, scope frontend.VersionScope, handle string) <-chan storedSourceLookup {
+	if _, ok := i.host.VersionHandles.(frontend.StoredVersionLookup); !ok {
+		return nil
+	}
+	out := make(chan storedSourceLookup, 1)
+	go func() { out <- i.lookupStoredSource(r, scope, handle) }()
+	return out
+}
+
+// requestedPlaybackVersion is the version handle PlaybackInfo resolves for a
+// catalogue item (no live channel, not an extra, item id not itself a
+// handle): MediaSourceId from the query, else the body, unless it names the
+// item itself. "" when there is none or the query is malformed (the handler
+// rejects that later).
+func requestedPlaybackVersion(r *http.Request, bodySource, wireID string, key frontend.RatingKey) string {
+	sourceID := bodySource
+	if values := route.Query(r.URL.Query(), "MediaSourceId"); len(values) > 1 {
+		return ""
+	} else if len(values) == 1 {
+		sourceID = values[0]
+	}
+	if sourceID == "" || strings.EqualFold(sourceID, wireID) {
+		return ""
+	}
+	if parsed, err := ids.ParseRatingKeyGUID(sourceID); err == nil && parsed == key {
+		return ""
+	}
+	return sourceID
 }

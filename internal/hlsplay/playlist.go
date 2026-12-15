@@ -55,6 +55,9 @@ func parsePlaylist(base string, data []byte) (playlist, error) {
 			}
 			index = n
 		case strings.HasPrefix(line, "#EXTINF:"):
+			if duration != 0 {
+				return p, fmt.Errorf("missing segment URI")
+			}
 			d, e := strconv.ParseFloat(strings.Split(strings.TrimPrefix(line, "#EXTINF:"), ",")[0], 64)
 			if e != nil || math.IsNaN(d) || math.IsInf(d, 0) || d <= 0 || d > 60 {
 				return p, fmt.Errorf("invalid duration")
@@ -70,6 +73,9 @@ func parsePlaylist(base string, data []byte) (playlist, error) {
 				return p, e
 			}
 			if variant {
+				if duration != 0 {
+					return p, fmt.Errorf("missing segment URI")
+				}
 				p.variant = u
 				return p, nil
 			}

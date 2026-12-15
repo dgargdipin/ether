@@ -15,7 +15,7 @@ func TestImportEventsCommitAndDeduplicate(t *testing.T) {
 	key := core.MovieKey(42)
 	viewed := time.Date(2024, 2, 1, 12, 0, 0, 0, time.UTC)
 	var events []Event
-	s.Subscribe(func(ev Event) {
+	flush, _ := subscribeTest(t, s, func(ev Event) {
 		// A subscriber must see committed rows, and may call State without deadlock.
 		history, err := s.History(ctx, ev.UserID, time.Time{}, 100)
 		if err != nil || len(history) != 1 {
@@ -30,6 +30,7 @@ func TestImportEventsCommitAndDeduplicate(t *testing.T) {
 	if err := s.ImportTransaction(ctx, prepare); err != nil {
 		t.Fatal(err)
 	}
+	flush()
 	var completions, ratings int
 	for _, ev := range events {
 		if !ev.Imported {
@@ -52,6 +53,7 @@ func TestImportEventsCommitAndDeduplicate(t *testing.T) {
 	if err := s.ImportTransaction(ctx, prepare); err != nil {
 		t.Fatal(err)
 	}
+	flush()
 	if len(events) != 0 {
 		t.Fatalf("repeated history emitted duplicate events: %+v", events)
 	}
@@ -61,10 +63,11 @@ func TestImportRollbackDoesNotNotify(t *testing.T) {
 	s, _ := newTestState(t)
 	ctx := context.Background()
 	count := 0
-	s.Subscribe(func(Event) { count++ })
+	flush, _ := subscribeTest(t, s, func(Event) { count++ })
 	err := s.ImportTransaction(ctx, func(*sql.Tx) (ImportBatch, error) {
 		return ImportBatch{Records: []ImportRecord{{UserID: 1, Key: core.MovieKey(1), Views: 1}}, History: []ImportRecord{{UserID: 0, Key: core.MovieKey(2), ViewedAt: time.Now()}}}, nil
 	})
+	flush()
 	if err == nil || count != 0 {
 		t.Fatalf("rollback events %d err %v", count, err)
 	}
@@ -73,6 +76,7 @@ func TestImportRollbackDoesNotNotify(t *testing.T) {
 		t.Fatal("rolled-back import persisted", history, err)
 	}
 	err = s.ImportTransaction(ctx, func(*sql.Tx) (ImportBatch, error) { return ImportBatch{}, errors.New("list import failed") })
+	flush()
 	if err == nil || count != 0 {
 		t.Fatal("callback rollback notified subscribers")
 	}

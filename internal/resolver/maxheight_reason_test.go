@@ -67,7 +67,7 @@ func TestMaxHeightRejectionNamesLimiter(t *testing.T) {
 				t.Fatalf("reason=%q want %q", got, tc.want)
 			}
 			// An owner pin never passes through the height gates at all.
-			if pin := s.pinRejectReason(r, searchRequestFor(matrixTitle()), capsFor(tc.client), nil); pin != "" {
+			if pin := s.rememberedChoiceRejectReason(r, searchRequestFor(matrixTitle()), nil); pin != "" {
 				t.Fatalf("pin reason=%q want bypass", pin)
 			}
 		})

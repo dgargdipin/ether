@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 )
 
 // RunStatsQuery selects the window summarised by RunStats. Runs are
-// counted by start time in [Since, Since+Bucket*Buckets).
+// counted by start time in [Since, Since+Bucket*Buckets) unless Edges provides
+// the boundaries, including the exclusive end. Bucket is the nominal width.
 type RunStatsQuery struct {
 	Since   time.Time
 	Bucket  time.Duration
 	Buckets int
+	Edges   []time.Time
 	// Failures caps RecentFailures (default 6, max 20).
 	Failures int
 }
@@ -99,7 +102,8 @@ func statusClass(s RunStatus) string {
 // Durations average finished runs that succeeded or failed (a skipped run
 // never did its work). Test runs are excluded.
 func (s *SQLStore) RunStats(ctx context.Context, q RunStatsQuery) (*RunStats, error) {
-	if q.Bucket <= 0 || q.Buckets <= 0 || q.Buckets > maxStatsBuckets {
+	if q.Bucket.Milliseconds() <= 0 || q.Buckets <= 0 || q.Buckets > maxStatsBuckets ||
+		(len(q.Edges) != 0 && len(q.Edges) != q.Buckets+1) {
 		return nil, errors.New("flows: invalid stats window")
 	}
 	failCap := q.Failures
@@ -113,6 +117,16 @@ func (s *SQLStore) RunStats(ctx context.Context, q RunStatsQuery) (*RunStats, er
 	bucketMS := q.Bucket.Milliseconds()
 	untilMS := sinceMS + bucketMS*int64(q.Buckets)
 
+	if len(q.Edges) != 0 {
+		for i := 1; i < len(q.Edges); i++ {
+			if timeToMS(q.Edges[i]) <= timeToMS(q.Edges[i-1]) {
+				return nil, errors.New("flows: invalid stats window edges")
+			}
+		}
+		sinceMS = timeToMS(q.Edges[0])
+		untilMS = timeToMS(q.Edges[q.Buckets])
+	}
+
 	out := &RunStats{
 		Since:          msToTime(sinceMS),
 		BucketMS:       bucketMS,
@@ -122,20 +136,37 @@ func (s *SQLStore) RunStats(ctx context.Context, q RunStatsQuery) (*RunStats, er
 		RecentFailures: []Run{},
 	}
 	for i := range out.Buckets {
-		out.Buckets[i].Start = msToTime(sinceMS + bucketMS*int64(i))
+		if len(q.Edges) != 0 {
+			out.Buckets[i].Start = q.Edges[i].UTC()
+		} else {
+			out.Buckets[i].Start = msToTime(sinceMS + bucketMS*int64(i))
+		}
 	}
 
 	const durExpr = `CASE WHEN status IN ('completed', 'failed') AND finished_at_ms >= started_at_ms THEN finished_at_ms - started_at_ms ELSE 0 END`
 	const timedExpr = `CASE WHEN status IN ('completed', 'failed') AND finished_at_ms >= started_at_ms THEN 1 ELSE 0 END`
 
 	// 1. Runs over time by status.
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT (started_at_ms - ?) / ? AS slot, status, COUNT(*), CAST(SUM(`+durExpr+`) AS BIGINT), CAST(SUM(`+timedExpr+`) AS BIGINT)
+	bucketQuery := `SELECT (started_at_ms - ?) / ? AS slot, status, COUNT(*), CAST(SUM(` + durExpr + `) AS BIGINT), CAST(SUM(` + timedExpr + `) AS BIGINT)
 		 FROM flows_runs
 		 WHERE started_at_ms >= ? AND started_at_ms < ? AND dry_run = 0
-		 GROUP BY slot, status`,
-		sinceMS, bucketMS, sinceMS, untilMS,
-	)
+		 GROUP BY slot, status`
+	bucketArgs := []any{sinceMS, bucketMS, sinceMS, untilMS}
+	if len(q.Edges) != 0 {
+		// Join each bounded bucket to its indexed range of runs.
+		values := make([]string, q.Buckets)
+		bucketArgs = make([]any, 0, 3*q.Buckets)
+		for i := range q.Buckets {
+			values[i] = "(CAST(? AS INTEGER), CAST(? AS BIGINT), CAST(? AS BIGINT))"
+			bucketArgs = append(bucketArgs, i, timeToMS(q.Edges[i]), timeToMS(q.Edges[i+1]))
+		}
+		bucketQuery = `WITH edges(slot, start_ms, end_ms) AS (VALUES ` + strings.Join(values, ",") + `)
+		 SELECT edges.slot, status, COUNT(*), CAST(SUM(` + durExpr + `) AS BIGINT), CAST(SUM(` + timedExpr + `) AS BIGINT)
+		 FROM edges JOIN flows_runs ON started_at_ms >= edges.start_ms AND started_at_ms < edges.end_ms
+		 WHERE dry_run = 0
+		 GROUP BY edges.slot, status`
+	}
+	rows, err := s.db.QueryContext(ctx, bucketQuery, bucketArgs...)
 	if err != nil {
 		return nil, err
 	}

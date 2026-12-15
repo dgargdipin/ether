@@ -3,6 +3,7 @@ package silo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -61,10 +62,13 @@ func (i *instance) episodeNotifications(ctx context.Context, viewer *frontend.Vi
 		return out, nil
 	}
 	rows, err := i.host.EpisodeAlerts(ctx, viewer, item)
-	if err != nil {
+	if err != nil || len(rows) == 0 {
 		return out, err
 	}
 	profile := i.viewerWireID(ctx, viewer.ID)
+	if profile == "" {
+		return nil, errors.New("missing notification profile ID")
+	}
 	for _, row := range rows {
 		ep := row.Episode
 		episode, series := ids.RatingKeyGUID(ep.Key), ids.RatingKeyGUID(ep.ShowKey)
@@ -75,6 +79,59 @@ func (i *instance) episodeNotifications(ctx context.Context, viewer *frontend.Vi
 		})
 	}
 	return out, nil
+}
+
+// notificationDelivery belongs to one subscription. The recent window covers
+// the snapshot and subsequent successful writes, including replayed live events.
+type notificationDelivery struct {
+	initialized bool
+	recent      [128]string
+	next        int
+}
+
+func (d *notificationDelivery) record(id string) {
+	d.recent[d.next] = id
+	d.next = (d.next + 1) % len(d.recent)
+}
+
+func eventLookupUnavailable(err error) bool {
+	return errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrUnauthorized)
+}
+
+// Retry a transient live read once before the next event can overtake it.
+func readLiveEvent[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	value, err := read(ctx)
+	if err != nil && !eventLookupUnavailable(err) && ctx.Err() == nil {
+		return read(ctx)
+	}
+	return value, err
+}
+
+func siloUserStateChange(event frontend.Event, state frontend.WatchStatus, payload map[string]any) string {
+	switch event.Cause {
+	case frontend.EventCauseWatched, frontend.EventCauseUnwatched:
+		// In the pinned Silo client "watched" invalidates watch fields.
+		// The played value is the current state, including an unwatch.
+		payload["played"] = state.ViewCount > 0
+		return "watched"
+	case frontend.EventCauseFavorite:
+		payload["is_favorite"] = state.IsFavorite
+		return "favorite"
+	case frontend.EventCauseWatchlist:
+		payload["in_watchlist"] = state.InWatchlist
+		return "watchlist"
+	case frontend.EventCauseNotInterested:
+		payload["not_interested"] = state.IsNotInterested
+		return "not_interested"
+	default:
+		if event.Type == "WatchStateChanged" {
+			payload["played"] = state.ViewCount > 0
+			return "watched"
+		}
+		return "progress"
+	}
 }
 
 func (i *instance) eventTicket(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +184,7 @@ func (i *instance) eventsSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
-	events, err := i.host.Events.Subscribe(ctx, frontend.EventScope{Viewer: ticket.Viewer, Protocol: "silo"})
+	events, err := i.host.Events.Subscribe(ctx, frontend.EventScope{Viewer: ticket.Viewer, Protocol: "silo", EchoDeviceID: ticket.Device.ID})
 	if err != nil {
 		http.Error(w, "Forbidden", 403)
 		return
@@ -166,7 +223,31 @@ func (i *instance) eventsSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var userState, catalog, notifications bool
-	snapshotIDs := map[string]struct{}{}
+	var alerts notificationDelivery
+	writeSnapshot := func() bool {
+		readCtx, done := context.WithTimeout(ctx, 5*time.Second)
+		defer done()
+		rows, err := i.episodeNotifications(readCtx, ticket.Viewer, 0)
+		if err != nil {
+			if i.host.Log != nil {
+				i.host.Log.Warn("read notification snapshot", "err", err)
+			}
+			return write(map[string]any{"type": "error", "code": "internal_error", "message": "Failed to load snapshot"}) == nil
+		}
+		if write(map[string]any{"type": "snapshot", "channel": notificationChannel, "timestamp": time.Now().UTC(), "data": rows}) != nil {
+			return false
+		}
+		for _, row := range rows {
+			alerts.record(row.ID)
+		}
+		alerts.initialized = true
+		return true
+	}
+	// Reconnecting reloads the notification snapshot and lets clients catch
+	// up on user-state changes that could not be delivered.
+	resync := func() {
+		_ = ws.Close(websocket.StatusTryAgainLater, "Try again")
+	}
 	subscribe := func(req subscription) bool {
 		allowed := []string{}
 		rejected := []any{}
@@ -184,26 +265,18 @@ func (i *instance) eventsSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		userState = slices.Contains(allowed, "user_state")
 		catalog = slices.Contains(allowed, "catalog")
-		initial := !notifications
 		notifications = slices.Contains(allowed, notificationChannel)
-		if !notifications || !initial {
+		if !notifications {
+			alerts = notificationDelivery{}
+			return true
+		}
+		if alerts.initialized {
 			return true
 		}
 		if ok, e := i.host.Tickets.Active(ctx, ticket); e != nil || !ok {
 			return false
 		}
-		rows, err := i.episodeNotifications(ctx, ticket.Viewer, 0)
-		if err != nil && i.host.Log != nil {
-			i.host.Log.Warn("read notification snapshot", "err", err)
-		}
-		if write(map[string]any{"type": "snapshot", "channel": notificationChannel, "timestamp": time.Now().UTC(), "data": rows}) != nil {
-			return false
-		}
-		clear(snapshotIDs)
-		for _, row := range rows {
-			snapshotIDs[row.ID] = struct{}{}
-		}
-		return true
+		return writeSnapshot()
 	}
 	if !subscribe(req) {
 		return
@@ -239,6 +312,9 @@ func (i *instance) eventsSocket(w http.ResponseWriter, r *http.Request) {
 				ws.Close(websocket.StatusCode(4001), "access changed")
 				return
 			}
+			if notifications && !alerts.initialized && !writeSnapshot() {
+				return
+			}
 		case req, ok := <-requests:
 			if !ok || !subscribe(req) {
 				return
@@ -254,17 +330,38 @@ func (i *instance) eventsSocket(w http.ResponseWriter, r *http.Request) {
 				if ok, e := i.host.Tickets.Active(ctx, ticket); e != nil || !ok {
 					return
 				}
-				rows, err := i.episodeNotifications(ctx, ticket.Viewer, event.Item)
-				if err != nil && i.host.Log != nil {
-					i.host.Log.Warn("read episode notification", "err", err)
+				if !alerts.initialized {
+					// The snapshot has to precede live deltas. Reconnect if
+					// recovery still fails so this event is not silently lost.
+					if !writeSnapshot() {
+						return
+					}
+					if !alerts.initialized {
+						resync()
+						return
+					}
+				}
+				rows, err := readLiveEvent(ctx, func(ctx context.Context) ([]episodeNotification, error) {
+					return i.episodeNotifications(ctx, ticket.Viewer, event.Item)
+				})
+				if eventLookupUnavailable(err) {
+					continue
+				}
+				if err != nil {
+					if i.host.Log != nil {
+						i.host.Log.Warn("read episode notification", "err", err)
+					}
+					resync()
+					return
 				}
 				for _, row := range rows {
-					if _, inSnapshot := snapshotIDs[row.ID]; inSnapshot {
+					if slices.Contains(alerts.recent[:], row.ID) {
 						continue
 					}
 					if write(map[string]any{"type": "event", "channel": notificationChannel, "event": "notification.created", "timestamp": time.Now().UTC(), "data": row}) != nil {
 						return
 					}
+					alerts.record(row.ID)
 				}
 				continue
 			}
@@ -273,8 +370,14 @@ func (i *instance) eventsSocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if catalog && event.Type == "LibraryChanged" && event.Item != 0 {
-				payload := map[string]any{"profile_id": profileID, "content_id": ids.RatingKeyGUID(event.Item), "change": "available"}
-				if write(map[string]any{"type": "event", "channel": "catalog", "event": "catalog.changed", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "data": payload}) != nil {
+				payload := map[string]any{"profile_id": profileID, "content_id": ids.RatingKeyGUID(event.Item)}
+				name := "catalog.changed"
+				if event.Cause == frontend.EventCauseUnavailable {
+					name = "catalog.item.changed"
+				} else {
+					payload["change"] = "available"
+				}
+				if write(map[string]any{"type": "event", "channel": "catalog", "event": name, "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "data": payload}) != nil {
 					return
 				}
 				continue
@@ -288,13 +391,29 @@ func (i *instance) eventsSocket(w http.ResponseWriter, r *http.Request) {
 			if i.host.Experience == nil {
 				continue
 			}
-			if _, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: ticket.Viewer, Device: ticket.Device, Key: event.Item}); err != nil {
+			if event.Type == "UserDataChanged" && (event.Cause == frontend.EventCauseWatched || event.Cause == frontend.EventCauseUnwatched) {
+				// The publisher also emits a dedicated WatchStateChanged.
 				continue
 			}
-			payload := map[string]any{"profile_id": profileID, "content_id": ids.RatingKeyGUID(event.Item), "change": "progress"}
-			if event.Type == "WatchStateChanged" {
-				payload["change"] = "watched"
+			status, err := readLiveEvent(ctx, func(ctx context.Context) (map[frontend.RatingKey]frontend.WatchStatus, error) {
+				return i.host.Experience.UserData(ctx, ticket.Viewer, []frontend.RatingKey{event.Item})
+			})
+			if eventLookupUnavailable(err) {
+				continue
 			}
+			if err != nil {
+				if i.host.Log != nil {
+					i.host.Log.Warn("read event user state", "err", err)
+				}
+				resync()
+				return
+			}
+			state, allowed := status[event.Item]
+			if !allowed {
+				continue
+			}
+			payload := map[string]any{"profile_id": profileID, "content_id": ids.RatingKeyGUID(event.Item)}
+			payload["change"] = siloUserStateChange(event, state, payload)
 			if write(map[string]any{"type": "event", "channel": "user_state", "event": "user_state.changed", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "data": payload}) != nil {
 				return
 			}

@@ -3,7 +3,6 @@ package state
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -15,13 +14,7 @@ type ancestryReader interface {
 }
 
 func childAncestry(ctx context.Context, db ancestryReader, key core.RatingKey) (show, parent core.RatingKey, err error) {
-	if !key.Allocated() {
-		return core.ShowKey(key.TMDB()), key.Parent(), nil
-	}
-	err = db.QueryRowContext(ctx, `SELECT show_key,parent_key FROM catalog_allocated_child WHERE key=?`, key).Scan(&show, &parent)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
+	show, parent, _, _, err = store.ChildCoordinates(ctx, db, key)
 	return
 }
 

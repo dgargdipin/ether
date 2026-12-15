@@ -31,11 +31,15 @@ const SpecVersion = 1
 // frame), mirroring MAX_BLOCK_DEPTH in the TypeScript package.
 const MaxBlockDepth = 6
 
+// MaxBodyItems caps the number of top-level blocks in a page body.
+const MaxBodyItems = 40
+
 // Result is the outcome of validation. When OK is false, Errors names every
 // problem found, each prefixed with the document path that caused it.
 type Result struct {
-	OK     bool
-	Errors []string
+	OK                    bool
+	Errors                []string
+	BodyItemLimitExceeded bool
 }
 
 func ok() Result { return Result{OK: true} }
@@ -73,7 +77,7 @@ func validate(raw []byte, plugin bool) Result {
 	}
 	v.page(root, "")
 	if len(v.errors) > 0 {
-		return fail(v.errors...)
+		return Result{Errors: v.errors, BodyItemLimitExceeded: v.bodyItemLimitExceeded}
 	}
 	return ok()
 }
@@ -111,7 +115,7 @@ var forbiddenSegments = map[string]bool{
 
 // validFieldPath reports whether a dot path stays off the prototype chain.
 func validFieldPath(path string) bool {
-	if len(path) < 1 || len(path) > 200 {
+	if path == "" || exceedsStringLimit(path, 200) {
 		return false
 	}
 	for _, segment := range strings.Split(path, ".") {

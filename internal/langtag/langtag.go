@@ -6,7 +6,11 @@
 // folded to a canonical comparable form, and matched by tier.
 package langtag
 
-import "strings"
+import (
+	"strings"
+
+	"golang.org/x/text/language"
+)
 
 // Tag is a parsed BCP 47 tag. Primary is canonical: known ISO 639-2
 // codes fold to their ISO 639-1 form ("eng" -> "en", "por" -> "pt"),
@@ -18,25 +22,14 @@ type Tag struct {
 	Region  string
 }
 
-// iso6392to1 maps ISO 639-2 (B and T variants) primary subtags to
-// ISO 639-1. Unknown 3-letter primaries pass through unchanged.
-var iso6392to1 = map[string]string{
-	"eng": "en", "spa": "es", "fre": "fr", "fra": "fr", "ger": "de", "deu": "de",
-	"ita": "it", "por": "pt", "dut": "nl", "nld": "nl", "jpn": "ja", "kor": "ko",
-	"chi": "zh", "zho": "zh", "rus": "ru", "ara": "ar", "hin": "hi", "swe": "sv",
-	"nor": "no", "nob": "nb", "nno": "nn", "dan": "da", "fin": "fi", "pol": "pl",
-	"tur": "tr", "cze": "cs", "ces": "cs", "hun": "hu", "ukr": "uk", "gre": "el",
-	"ell": "el", "heb": "he", "tha": "th", "vie": "vi", "ind": "id", "rum": "ro",
-	"ron": "ro", "bul": "bg", "hrv": "hr", "srp": "sr", "slo": "sk", "slk": "sk",
-	"slv": "sl", "est": "et", "lav": "lv", "lit": "lt", "per": "fa", "fas": "fa",
-	"may": "ms", "msa": "ms", "tam": "ta", "tel": "te", "ice": "is", "isl": "is",
-	"cat": "ca", "baq": "eu", "eus": "eu", "glg": "gl", "mkd": "mk", "mac": "mk",
-	"sqi": "sq", "alb": "sq", "hye": "hy", "arm": "hy", "kat": "ka", "geo": "ka",
-	"bos": "bs", "ben": "bn", "mar": "mr", "guj": "gu", "kan": "kn", "mal": "ml",
-	"pan": "pa", "urd": "ur", "nep": "ne", "swa": "sw", "kaz": "kk", "uzb": "uz",
-	"mon": "mn", "aze": "az", "mya": "my", "bur": "my", "khm": "km", "lao": "lo",
-	"amh": "am", "zul": "zu", "lat": "la", "epo": "eo", "cym": "cy", "wel": "cy",
-	"gle": "ga", "afr": "af",
+func canonicalPrimary(primary string) string {
+	if len(primary) == 3 {
+		if tag, err := language.Legacy.Parse(primary); err == nil {
+			base, _, _ := strings.Cut(tag.String(), "-")
+			return base
+		}
+	}
+	return primary
 }
 
 func isAlpha(s string) bool {
@@ -94,9 +87,7 @@ func ParseBCP47(tag string) (Tag, bool) {
 	if primary == "pob" {
 		return Tag{Primary: "pt", Region: "br"}, true
 	}
-	if one, ok := iso6392to1[primary]; ok {
-		primary = one
-	}
+	primary = canonicalPrimary(primary)
 	out := Tag{Primary: primary}
 	i := 1
 	if i < len(parts) && len(parts[i]) == 4 && isAlpha(parts[i]) {

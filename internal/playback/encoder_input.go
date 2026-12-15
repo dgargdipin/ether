@@ -112,6 +112,13 @@ func (s *encoderInputScope) EncoderInputFlowingSince(since time.Time) bool {
 	return s.pendingWrites.Load() > 0 || s.lastWrite.Load() > since.UnixNano()
 }
 
+// EncoderInputWroteSince reports a completed source write after since. Unlike
+// EncoderInputFlowingSince it ignores a write held by a reader that stopped
+// reading, so it proves the encoder is still consuming its input.
+func (s *encoderInputScope) EncoderInputWroteSince(since time.Time) bool {
+	return s.lastWrite.Load() > since.UnixNano()
+}
+
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }
 func (s *encoderInputScope) InputErr() error {
 	s.mu.Lock()
@@ -260,6 +267,9 @@ func (s *encoderInputScope) drain() {
 }
 
 func (m *Manager) encoderInputRequest(r *http.Request, g *generation) (*http.Request, error) {
+	if r.URL.Query().Has("textBurn") {
+		return nil, core.ErrNotAvailable
+	}
 	values := r.Header.Values(core.EncoderInputScopeHeader)
 	if len(values) == 0 {
 		return r, nil

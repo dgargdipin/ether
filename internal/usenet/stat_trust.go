@@ -282,7 +282,7 @@ func (p *pool) verifyBodyHeader(ctx context.Context, id string, groups []string,
 	var bodyStarted bool
 	var used int64
 	defer func() { settle(used) }()
-	err = p.withConn(ctx, prio, func(c *Conn) error {
+	err = p.withConn(ctx, prio, func(c *Conn) (err error) {
 		before := c.wireBytes()
 		defer func() { used += c.wireBytes() - before }()
 		if p.o.UseGroup && len(groups) > 0 && !slices.Contains(groups, c.CurrentGroup()) {
@@ -290,6 +290,9 @@ func (p *pool) verifyBodyHeader(ctx context.Context, id string, groups []string,
 				return err
 			}
 		}
+		wire := newBodyWire(c)
+		span := beginBodySpan(ctx, p, prio, false)
+		defer func() { span.end(ctx, &wire, nil, 0, err) }()
 		reader, err := c.Body(ctx, id)
 		bodyStarted = c.bodyStarted
 		if err == nil {
@@ -328,7 +331,7 @@ func (p *pool) verifyFullBody(ctx context.Context, id string, groups []string, p
 		used        int64
 	)
 	defer func() { settle(used) }()
-	err = p.withConn(ctx, prio, func(c *Conn) error {
+	err = p.withConn(ctx, prio, func(c *Conn) (err error) {
 		before := c.wireBytes()
 		defer func() { used += c.wireBytes() - before }()
 		start := time.Now()
@@ -337,7 +340,10 @@ func (p *pool) verifyFullBody(ctx context.Context, id string, groups []string, p
 				return err
 			}
 		}
-		_, err := c.BodyDecode(ctx, id, &yenc.DecodeOptions{MaxSize: p.o.MaxArticleSize})
+		wire := newBodyWire(c)
+		span := beginBodySpan(ctx, p, prio, false)
+		part, err := c.BodyDecode(ctx, id, &yenc.DecodeOptions{MaxSize: p.o.MaxArticleSize})
+		span.end(ctx, &wire, part, 0, err)
 		bodyStarted = c.bodyStarted
 		if err != nil && bodyStarted {
 			// An abandoned body's unread remainder is unknown: keep the reservation.
@@ -442,6 +448,7 @@ type statPending struct {
 	missed       bool
 	uncertain    bool
 	backbones    []string // backbones whose accounts answered 430 (StatStream)
+	asked        []string // pool keys already assigned this article (StatStream)
 }
 
 // verifyUntrustedStatClaims validates STAT-223 claims from a pool whose STAT
@@ -452,7 +459,7 @@ func (f *Fetcher) verifyUntrustedStatClaims(
 	ctx context.Context,
 	p *pool,
 	claimed []string,
-	lastPool bool,
+	finalMiss func(*statPending) bool,
 	firstErr *error,
 	pend map[string]*statPending,
 	fn func(id string, present bool) bool,
@@ -460,7 +467,7 @@ func (f *Fetcher) verifyUntrustedStatClaims(
 	if len(claimed) == 0 {
 		return false
 	}
-	prio := commandPriority(ctx)
+	prio := statSlotPriority(commandPriority(ctx))
 	m := len(claimed)
 	var sampleIDs []string
 	fullID := claimed[m/2]
@@ -536,7 +543,7 @@ func (f *Fetcher) verifyUntrustedStatClaims(
 			} else {
 				f.misses.add(id, p.key)
 			}
-			if lastPool && !st.uncertain {
+			if finalMiss(st) {
 				delete(pend, id)
 				if !fn(st.caller, false) {
 					return true, true
@@ -555,6 +562,9 @@ func (f *Fetcher) verifyUntrustedStatClaims(
 	}
 
 	sampleErrs := runProbes(sampleIDs, fullID)
+	if ctx.Err() != nil {
+		return false
+	}
 	sampled := make(map[string]bool, len(sampleIDs))
 	distrustBatch := false
 	for _, id := range sampleIDs {
@@ -602,6 +612,9 @@ func (f *Fetcher) verifyUntrustedStatClaims(
 	for i := 0; i < len(rest); i += step {
 		chunk := rest[i:min(i+step, len(rest))]
 		errs := runProbes(chunk, "")
+		if ctx.Err() != nil {
+			return false
+		}
 		for _, id := range chunk {
 			if _, stop := applyResult(id, errs[id]); stop {
 				return true

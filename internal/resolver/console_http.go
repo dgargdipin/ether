@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -26,8 +27,9 @@ type ConsoleCatalog interface {
 
 // ConsoleDeps wires the release console's owner API.
 type ConsoleDeps struct {
-	Catalog      ConsoleCatalog
-	TorrentFiles func(context.Context, core.Release) ([]core.ReleaseFile, error)
+	Catalog         ConsoleCatalog
+	TorrentFiles    func(context.Context, core.Release) ([]core.ReleaseFile, error)
+	BlockBadRelease func(context.Context, BlockRequest, string) (BlockEntry, error)
 	// Invalidate drops anything prepared for a title (playback's
 	// pre-resolved warm entries) so the next play honours a change.
 	Invalidate func(core.RatingKey)
@@ -99,8 +101,12 @@ func (s *Service) ConsoleHandler(deps ConsoleDeps) http.Handler {
 	mux.HandleFunc("POST /pins/batch", h.pinBatch)
 	mux.HandleFunc("DELETE /pins/{key}", h.unpin)
 	mux.HandleFunc("GET /blocklist", h.blocklist)
-	mux.HandleFunc("POST /blocklist", h.block)
+	mux.HandleFunc("POST /blocklist", func(w http.ResponseWriter, r *http.Request) { h.block(w, r, false) })
+	if deps.BlockBadRelease != nil {
+		mux.HandleFunc("POST /bad-release", func(w http.ResponseWriter, r *http.Request) { h.block(w, r, true) })
+	}
 	mux.HandleFunc("DELETE /blocklist/{id}", h.unblock)
+	mux.HandleFunc("PUT /title-blocks/{key}", h.titleBlock)
 	mux.HandleFunc("GET /history", h.history)
 	mux.HandleFunc("GET /history/{id}", h.historyEntry)
 	mux.HandleFunc("GET /trash/{app}/profiles", h.trashProfiles)
@@ -113,8 +119,10 @@ func (s *Service) ConsoleHandler(deps ConsoleDeps) http.Handler {
 		consoleError(w, http.StatusNotFound, "not_found", "no such release console endpoint")
 	})
 	// Indexer requests the owner starts here are console searches.
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mux.ServeHTTP(w, r.WithContext(core.WithIndexerPurpose(r.Context(), core.IndexerPurposeConsole)))
+	return route.Wrap(mux, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(core.WithIndexerPurpose(r.Context(), core.IndexerPurposeConsole)))
+		})
 	})
 }
 
@@ -150,8 +158,6 @@ func (h *consoleAPI) fail(w http.ResponseWriter, err error) {
 		consoleError(w, http.StatusNotFound, "unknown_release", err.Error())
 	case errors.Is(err, ErrUnknownProfile), errors.Is(err, ErrNotPinnable):
 		consoleError(w, http.StatusBadRequest, "invalid", err.Error())
-	case errors.Is(err, ErrPinBlocked):
-		consoleError(w, http.StatusConflict, "blocked", err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		consoleError(w, http.StatusGatewayTimeout, "timeout", "the indexers or providers did not answer in time")
 	default:
@@ -221,6 +227,43 @@ func (h *consoleAPI) profiles(w http.ResponseWriter, r *http.Request) {
 		"special": []string{ProfileNone, ProfileDownload}})
 }
 
+// browserRelease is rel as the owner's browser may see it. NZB links carry
+// the indexer's API key, magnet links can carry tracker passkeys, and an
+// addon's stream URL and headers can carry the addon's (or its debrid
+// account's) credentials; the console never needs any of them (pins and
+// health checks look releases up by ID in the server's own results), so
+// all are dropped. GUIDs may themselves be download links.
+func browserRelease(rel core.Release) core.Release {
+	rel.NZBURL, rel.MagnetURL, rel.GUID = "", "", ""
+	rel.StreamURL, rel.StreamHeaders = "", nil
+	if origin, err := url.Parse(rel.StreamOrigin); err == nil && origin.Host != "" {
+		rel.StreamOrigin = (&url.URL{Scheme: origin.Scheme, Host: origin.Host}).String()
+	} else {
+		rel.StreamOrigin = ""
+	}
+	rel.AddonSubtitles = nil
+	if rel.Protocol == core.ProtocolUnstated {
+		rel.Protocol = ""
+	}
+	return rel
+}
+
+// browserPin is p with its release made safe for the browser.
+func browserPin(p Pin) Pin {
+	p.Release = browserRelease(p.Release)
+	return p
+}
+
+// redactSearchResults sanitizes the response rows owned by the handler.
+func redactSearchResults(releases []ConsoleRelease, pin *Pin) {
+	for i := range releases {
+		releases[i].Release = browserRelease(releases[i].Release)
+	}
+	if pin != nil {
+		*pin = browserPin(*pin)
+	}
+}
+
 func (h *consoleAPI) search(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	key, ok := parseKey(w, q.Get("key"), true)
@@ -239,6 +282,7 @@ func (h *consoleAPI) search(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, err)
 		return
 	}
+	redactSearchResults(res.Releases, res.Pin)
 	consoleJSON(w, http.StatusOK, res)
 }
 
@@ -336,6 +380,9 @@ func (h *consoleAPI) season(w http.ResponseWriter, r *http.Request) {
 			if ep.ShowYear == 0 {
 				ep.ShowYear = showTitle.Year
 			}
+			if ep.ShowEpisodeCount == 0 && showTitle.LeafCount > 0 {
+				ep.ShowEpisodeCount = showTitle.LeafCount
+			}
 			if ep.ShowIDs == (core.IDs{}) {
 				ep.ShowIDs = showTitle.IDs
 			}
@@ -352,6 +399,10 @@ func (h *consoleAPI) season(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.fail(w, err)
 		return
+	}
+	for i := range res.Episodes {
+		ep := &res.Episodes[i]
+		redactSearchResults(ep.Releases, ep.Pin)
 	}
 	consoleJSON(w, http.StatusOK, res)
 }
@@ -459,6 +510,9 @@ func (h *consoleAPI) forget(w http.ResponseWriter, r *http.Request) {
 
 func (h *consoleAPI) listPins(w http.ResponseWriter, r *http.Request) {
 	pins, _ := h.s.pinViews(r.Context())
+	for i := range pins {
+		pins[i].Pin = browserPin(pins[i].Pin)
+	}
 	consoleJSON(w, http.StatusOK, map[string]any{"pins": pins})
 }
 
@@ -601,10 +655,6 @@ func (h *consoleAPI) pinBatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if h.s.isBadRelease(rel) {
-			h.fail(w, ErrPinBlocked)
-			return
-		}
 		ready = append(ready, prepared{key: key, name: name, rel: rel})
 	}
 	out := make([]Pin, 0, len(ready))
@@ -661,7 +711,7 @@ func (h *consoleAPI) blocklist(w http.ResponseWriter, r *http.Request) {
 	consoleJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
 }
 
-func (h *consoleAPI) block(w http.ResponseWriter, r *http.Request) {
+func (h *consoleAPI) block(w http.ResponseWriter, r *http.Request, live bool) {
 	var in struct {
 		ReleaseID string `json:"releaseId"`
 		Key       string `json:"key"`
@@ -693,12 +743,18 @@ func (h *consoleAPI) block(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	e, err := h.s.Block(r.Context(), req, in.Reason)
+	block := h.s.Block
+	if live {
+		block = h.deps.BlockBadRelease
+	}
+	e, err := block(r.Context(), req, in.Reason)
 	if err != nil {
 		h.fail(w, err)
 		return
 	}
-	h.invalidate(e.TitleKey)
+	if !live {
+		h.invalidate(e.TitleKey)
+	}
 	consoleJSON(w, http.StatusOK, e)
 }
 

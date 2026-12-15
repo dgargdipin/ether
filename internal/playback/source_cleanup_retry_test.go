@@ -57,6 +57,9 @@ func TestOwnedSourceCleanupLiveRetry(t *testing.T) {
 				repair = blockResumeOwnerCleanup(t, p.db)
 			case "commit":
 				p.afterRetireCommit = hook
+				// Startup recovery can also finish committed deletion markers.
+				// Keep that path under the same outage until repair.
+				p.afterRemove = hook
 			case "remove":
 				p.afterRemove = hook
 			}
@@ -79,6 +82,12 @@ func TestOwnedSourceCleanupLiveRetry(t *testing.T) {
 			}
 			requireOwnedPending(t, life)
 			requireSourceResponsibilities(t, h.m, 0, 1)
+			// The startup recovery worker holds its own charge and takes a
+			// second one inside the gate while it scans deletion markers.
+			// Take the same gate to snapshot between payload operations.
+			if err := p.enter(context.Background()); err != nil {
+				t.Fatal(err)
+			}
 			p.mu.Lock()
 			queued, callbacks, active, witness := len(p.retired), len(p.releasedAfter), p.active, p.file != nil
 			var exact payloadOwner
@@ -86,11 +95,11 @@ func TestOwnedSourceCleanupLiveRetry(t *testing.T) {
 				exact = o
 			}
 			p.mu.Unlock()
-			// active counts every payload actor. Pin recovery can hold one
-			// extra slot beside the admission that failed cleanup still owns.
-			// Queue, callback and witness are the protection; active == 0 is the loss.
-			if queued != 1 || callbacks != 1 || active < 1 || active > 2 || !witness {
-				t.Fatalf("lost protection: queue=%d callbacks=%d active=%d witness=%v", queued, callbacks, active, witness)
+			anchor := p.anchors[hash]
+			ownerHeld := exact.state != nil && !exact.state.released && anchor != nil && anchor == exact.state.anchor && anchor.refs == 1 && anchor.retiring
+			p.leave()
+			if queued != 1 || callbacks != 1 || active < 1 || active > 2 || !witness || !ownerHeld {
+				t.Fatalf("lost protection: queue=%d callbacks=%d active=%d witness=%v ownerHeld=%v", queued, callbacks, active, witness, ownerHeld)
 			}
 			if stage == "delete" && payloadRows(t, p, "playback_payload_owners", p.incarnation) != 1 {
 				t.Fatal("failed DELETE lost durable owner")

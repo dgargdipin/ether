@@ -17,7 +17,11 @@ function modeFor(dailyLimit: number, unlimitedDailyLimit?: boolean): DailyLimitM
 export function formatDailyLimitLabel(dailyLimit: number, unlimitedDailyLimit?: boolean): string {
   if (unlimitedDailyLimit) return t("Unlimited");
   if (dailyLimit > 0) {
-    return tn(dailyLimit, "{count} API request a day", "{count} API requests a day");
+    return tn(
+      dailyLimit,
+      "{count} request a day (searches and downloads)",
+      "{count} requests a day (searches and downloads)",
+    );
   }
   return t("Unknown (Ether assumes {count})", { count: formatNumber(1000) });
 }
@@ -41,6 +45,7 @@ export function DailyLimitField({
   dailyLimit,
   unlimitedDailyLimit,
   prowlarrImport,
+  usedToday,
   error,
   disabled,
   lockNote,
@@ -49,6 +54,7 @@ export function DailyLimitField({
   dailyLimit: number;
   unlimitedDailyLimit?: boolean;
   prowlarrImport?: ProwlarrImportProvenance;
+  usedToday?: number;
   error?: string;
   disabled?: boolean;
   lockNote?: string;
@@ -80,6 +86,7 @@ export function DailyLimitField({
 
   const row = (
     <SettingsRow
+      setting="indexer-daily-limit"
       title={t("Daily limit")}
       description={
         error ? (
@@ -92,6 +99,14 @@ export function DailyLimitField({
               )}
             </span>
             {provenance ? <span className="block text-fg-subtle">{provenance}</span> : null}
+            {mode === "custom" && usedToday !== undefined ? (
+              <span className="block tabular-nums text-fg-subtle">
+                {t("{used} of {limit} requests used today (searches and downloads)", {
+                  used: formatNumber(usedToday),
+                  limit: formatNumber(dailyLimit),
+                })}
+              </span>
+            ) : null}
           </span>
         )
       }
@@ -121,7 +136,7 @@ export function DailyLimitField({
           </Select>
           {mode === "custom" ? (
             <NumberInput
-              aria-label={t("API requests per day")}
+              aria-label={t("Requests per day (searches and downloads)")}
               min={1}
               step={1}
               disabled={isDisabled}

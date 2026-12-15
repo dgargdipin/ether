@@ -11,6 +11,22 @@ import (
 )
 
 func init() {
+	// The backing row's timestamp predates the projected Favorites revision.
+	const backfill = `
+UPDATE state_playlists SET added_at=updated_at
+WHERE added_at=0 AND id IN (SELECT playlist_id FROM state_playlist_markers);
+`
+	store.RegisterAfter("state_marked_playlist_dates", "state")
+	store.Register("state_marked_playlist_dates", 1, backfill)
+	store.RegisterRestore("state_marked_playlist_dates", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		if store.RestoreSourceVersion(ctx, "state_marked_playlist_dates") >= 1 {
+			return nil, nil
+		}
+		return func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, backfill)
+			return err
+		}, nil
+	})
 	store.Register("state", 3, `CREATE TABLE state_playlist_markers (user_id INTEGER NOT NULL, marker TEXT NOT NULL, playlist_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(user_id,marker), FOREIGN KEY(playlist_id) REFERENCES state_playlists(id) ON DELETE CASCADE);`)
 }
 func (v playlistsView) MarkedPlaylist(ctx context.Context, user int64, marker string) (*core.Playlist, error) {
@@ -57,7 +73,8 @@ func (v playlistsView) EnsureMarkedPlaylistTx(ctx context.Context, tx *sql.Tx, u
 		if _, err = tx.ExecContext(ctx, `DELETE FROM state_playlist_markers WHERE user_id=? AND marker=?`, user, marker); err != nil {
 			return 0, err
 		}
-		if err = tx.QueryRowContext(ctx, `INSERT INTO state_playlists(user_id,title,smart,updated_at) VALUES(?,?,0,?) RETURNING id`, user, title, v.s.now().UTC().UnixNano()).Scan(&id); err != nil {
+		now := v.s.now().UTC().UnixNano()
+		if err = tx.QueryRowContext(ctx, `INSERT INTO state_playlists(user_id,title,smart,updated_at,added_at) VALUES(?,?,0,?,?) RETURNING id`, user, title, now, now).Scan(&id); err != nil {
 			return 0, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO state_playlist_markers(user_id,marker,playlist_id) VALUES(?,?,?)`, user, marker, id); err != nil {

@@ -78,7 +78,13 @@ func (i *instance) tokenResult(w http.ResponseWriter, r *http.Request, access, r
 		// caller loses its connection. No token is issued again on a fresh poll
 		// key. If recording fails the result is still delivered; the claim
 		// lapses after replayLease.
-		if err = i.save(pctx, key, savedResponse{Status: out.Code, Header: out.Header(), Body: out.Body.Bytes()}, retainUntil); err != nil {
+		sctx, scancel := persistContext(r)
+		defer scancel()
+		if err != nil {
+			if err = i.release(sctx, key); err != nil {
+				slog.Warn("vela token claim not released", "status", out.Code, "err", err)
+			}
+		} else if err = i.save(sctx, key, savedResponse{Status: out.Code, Header: out.Header(), Body: out.Body.Bytes()}, retainUntil); err != nil {
 			slog.Warn("vela token result not recorded", "status", out.Code, "err", err)
 		}
 	}

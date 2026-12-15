@@ -25,7 +25,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -529,9 +528,8 @@ func p50(ds []time.Duration) string {
 	if len(ds) == 0 {
 		return "–"
 	}
-	s := slices.Clone(ds)
-	slices.Sort(s)
-	return s[len(s)/2].Round(time.Millisecond).String()
+	value, n := perfharness.Percentile(ds, 0.5)
+	return fmt.Sprintf("%s (n=%d)", value.Round(time.Millisecond), n)
 }
 
 func maxDur(ds []time.Duration) string {

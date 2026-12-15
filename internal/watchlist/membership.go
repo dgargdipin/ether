@@ -3,9 +3,11 @@ package watchlist
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // Membership reads one viewer/title pair across current watchlist sources.
@@ -54,4 +56,66 @@ func (s *Service) OrderedKeys(ctx context.Context, userID int64) ([]core.RatingK
 		keys = append(keys, key)
 	}
 	return keys, rows.Err()
+}
+
+// ContainsForAnyViewer reports whether either title is on at least one watchlist.
+func (s *Service) ContainsForAnyViewer(ctx context.Context, key, parent core.RatingKey) bool {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM watchlist_items WHERE item_key IN (?,?))`, key, parent).Scan(&found)
+	return err == nil && found
+}
+
+// MembershipPage reads the newest source record per saved title. A source name
+// breaks ties within a title; it never changes the title's place in the list.
+func (s *Service) MembershipPage(ctx context.Context, viewer *core.User, offset, limit int, language string) (frontend.PersonalListPage, error) {
+	if viewer == nil || viewer.ID <= 0 {
+		return frontend.PersonalListPage{}, core.ErrUnauthorized
+	}
+	if offset < 0 || limit < 1 || limit > 200 || offset > int(^uint(0)>>1)-limit {
+		return frontend.PersonalListPage{}, core.ErrNotAvailable
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT w.item_key,w.title,EXISTS (
+			SELECT 1 FROM watchlist_items ready
+			WHERE ready.user_id=w.user_id AND ready.item_key=w.item_key AND ready.available>0
+		) FROM watchlist_items w
+		WHERE w.user_id=? AND NOT EXISTS (
+			SELECT 1 FROM watchlist_items other
+			WHERE other.user_id=w.user_id AND other.item_key=w.item_key
+			AND (other.added>w.added OR (other.added=w.added AND other.source<w.source))
+		)
+		ORDER BY w.added DESC,w.item_key,w.source LIMIT ? OFFSET ?`, viewer.ID, limit+1, offset)
+	if err != nil {
+		return frontend.PersonalListPage{}, err
+	}
+	defer rows.Close()
+	page := frontend.PersonalListPage{Titles: map[core.RatingKey]core.Title{}, Badges: map[core.RatingKey]string{}}
+	seen := 0
+	labels, now := watchlistLabels(language), s.o.Now()
+	for rows.Next() {
+		if seen == limit {
+			page.NextOffset = offset + seen
+			break
+		}
+		seen++
+		var key core.RatingKey
+		var raw string
+		var available bool
+		if err := rows.Scan(&key, &raw, &available); err != nil {
+			return frontend.PersonalListPage{}, err
+		}
+		var title core.Title
+		if err := json.Unmarshal([]byte(raw), &title); err != nil {
+			return frontend.PersonalListPage{}, err
+		}
+		if title.Key != key || !s.allowedForSet(viewer, &title) {
+			continue
+		}
+		page.Keys = append(page.Keys, key)
+		page.Titles[key] = title
+		if !available || !title.IsReleased(now) {
+			page.Badges[key] = labels.badge
+		}
+	}
+	return page, rows.Err()
 }

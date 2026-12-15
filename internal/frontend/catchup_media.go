@@ -67,5 +67,9 @@ func OpenLibraryCatchUp(ctx context.Context, live LiveTV, archive LiveCatchUp, v
 	if position == info.Origin {
 		return info, nil
 	}
-	return archive.SeekCatchUp(ctx, viewer, info.ID, position)
+	seek, err := archive.SeekCatchUp(ctx, viewer, info.ID, position)
+	if err != nil {
+		RecordCatchUpPlaybackFailure(ctx, live, viewer, caps, info.Title, err)
+	}
+	return seek, err
 }

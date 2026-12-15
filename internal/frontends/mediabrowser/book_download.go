@@ -1,10 +1,8 @@
 package mediabrowser
 
 import (
-	"cmp"
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -14,7 +12,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/rangefile"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reading"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
@@ -22,16 +19,7 @@ import (
 // bookReadable reports whether detail represents a leaf plugin book that this
 // instance can serve through /Items/{id}/Download and /Items/{id}/File.
 func (i *instance) bookReadable(detail frontend.ItemDetail) bool {
-	if i == nil || i.host.KindStreams == nil || !detail.Title.Key.IsPluginKey() {
-		return false
-	}
-	if !mbIsBookItem(detail.Title) || mbIsFolder(detail.Title) || detail.Unavailable != nil {
-		return false
-	}
-	if detail.CanRead != nil && !*detail.CanRead {
-		return false
-	}
-	return true
+	return i != nil && i.host.KindStreams != nil && reading.CanOpen(detail)
 }
 
 type bookFileKey struct {
@@ -40,9 +28,8 @@ type bookFileKey struct {
 }
 
 type bookFileMetadata struct {
-	filename, mimeType, identity string
-	size                         int64
-	modified, expires            time.Time
+	representation reading.Representation
+	expires        time.Time
 }
 
 // bookFileCache only remembers metadata from an actual read request.
@@ -64,15 +51,9 @@ func (i *instance) serveBookFile(w http.ResponseWriter, r *http.Request, viewer 
 	}
 	cacheKey := bookFileKey{viewer: viewer.ID, title: key}
 	if r.Method == http.MethodHead {
-		i.bookFiles.mu.Lock()
-		var file bookFileMetadata
-		if i.bookFiles.files != nil {
-			file, _ = i.bookFiles.files.Get(cacheKey)
-		}
-		i.bookFiles.mu.Unlock()
-		if time.Now().Before(file.expires) {
-			setBookFileHeaders(w, file, attachment)
-			rangefile.Serve(w, r, file.filename, file.identity, file.size, file.modified, io.NewSectionReader(nil, 0, file.size))
+		if rep, ok := i.bookFiles.current(cacheKey, detail.Title); ok {
+			setBookDisposition(w, rep.Filename, attachment)
+			rep.Serve(w, r, nil, nil)
 		} else {
 			mediasafety.SetHeaders(w)
 			w.Header().Set("Cache-Control", "no-store")
@@ -82,7 +63,7 @@ func (i *instance) serveBookFile(w http.ResponseWriter, r *http.Request, viewer 
 	}
 	var (
 		dlPolicy frontend.DownloadLimitPolicy
-		reserved bool
+		booking  frontend.DownloadBooking
 		served   bool
 	)
 	if attachment {
@@ -93,10 +74,10 @@ func (i *instance) serveBookFile(w http.ResponseWriter, r *http.Request, viewer 
 				writeDownloadLimit(w, dec)
 				return
 			}
-			reserved = dec.Reserved
+			booking = dec.Booking
 			defer func() {
-				if reserved && !served {
-					dlPolicy.ReleaseDownloadReservation(context.Background(), viewer, key)
+				if booking.ID != "" && !served {
+					dlPolicy.ReleaseDownloadReservation(context.Background(), viewer, key, booking)
 				}
 			}()
 		}
@@ -117,39 +98,35 @@ func (i *instance) serveBookFile(w http.ResponseWriter, r *http.Request, viewer 
 	if media.Closer != nil {
 		defer media.Closer.Close()
 	}
-	if media.ReaderAt == nil || media.Size < 0 {
+	if !reading.StreamReady(media) {
 		streamError(i.protocol, w, frontend.ErrNotAvailable, r.Header.Get("Accept-Language"))
 		return
 	}
-	format, mimeType, ok := reading.DetectFormat(media, detail.Title)
+	rep, ok := reading.Describe(r.Context(), media, detail.Title)
 	if !ok {
 		http.Error(w, "Unsupported book format", http.StatusUnprocessableEntity)
 		return
 	}
 	if dlPolicy != nil && media.Size > 0 {
-		if rec := dlPolicy.ReconcileDownloadBytes(r.Context(), viewer, key, media.Size); !rec.Allowed {
+		if rec := dlPolicy.ReconcileDownloadBytes(r.Context(), viewer, key, booking, media.Size); !rec.Allowed {
 			writeDownloadLimit(w, rec)
 			return
 		}
 	}
+	if dlPolicy != nil {
+		dlPolicy.RecordDownloadBytes(context.WithoutCancel(r.Context()), viewer, key, booking, media.Size)
+	}
 	served = true
-	filename := reading.Filename(media.Name, detail.Title.Title, format)
-	file := bookFileMetadata{
-		filename: filename, mimeType: mimeType, size: media.Size, expires: time.Now().Add(5 * time.Minute),
-		identity: cmp.Or(media.Release.ID, "book:"+key.String()+":"+filename), modified: media.Release.PubDate,
-	}
-	if file.modified.IsZero() {
-		file.modified = detail.Title.UpdatedAt
-	}
+	file := bookFileMetadata{representation: rep, expires: time.Now().Add(5 * time.Minute)}
 	i.bookFiles.mu.Lock()
 	if i.bookFiles.files == nil {
 		i.bookFiles.files = lru.New(lru.Options[bookFileKey, bookFileMetadata]{MaxEntries: 512})
 	}
 	i.bookFiles.files.Add(cacheKey, file)
 	i.bookFiles.mu.Unlock()
-	setBookFileHeaders(w, file, attachment)
+	setBookDisposition(w, rep.Filename, attachment)
 	r = r.WithContext(frontend.WithDownloadRange(r.Context()))
-	rangefile.ServeChecked(w, r, filename, file.identity, file.size, file.modified, media.ReaderAt, func(offset int64, cause error) {
+	rep.Serve(w, r, media.ReaderAt, func(offset int64, cause error) {
 		slog.Warn("book source read failed", "key", key, "offset", offset, "cause", logredact.String(cause.Error()))
 		i.bookFiles.mu.Lock()
 		if cached, _ := i.bookFiles.files.Peek(cacheKey); cached == file {
@@ -159,15 +136,23 @@ func (i *instance) serveBookFile(w http.ResponseWriter, r *http.Request, viewer 
 	})
 }
 
-func setBookFileHeaders(w http.ResponseWriter, file bookFileMetadata, attachment bool) {
+func (c *bookFileCache) current(key bookFileKey, title frontend.Title) (reading.Representation, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.files == nil {
+		return reading.Representation{}, false
+	}
+	file, ok := c.files.Get(key)
+	return file.representation, ok && time.Now().Before(file.expires) && file.representation.Revision == reading.RevisionOf(title)
+}
+
+func setBookDisposition(w http.ResponseWriter, filename string, attachment bool) {
+	mediasafety.SetHeaders(w)
 	dispType := "inline"
 	if attachment {
 		dispType = "attachment"
 	}
-	w.Header().Set("Content-Type", file.mimeType)
-	if disp := mime.FormatMediaType(dispType, map[string]string{"filename": file.filename}); disp != "" {
+	if disp := mime.FormatMediaType(dispType, map[string]string{"filename": filename}); disp != "" {
 		w.Header().Set("Content-Disposition", disp)
 	}
-	mediasafety.SetHeaders(w)
-	w.Header().Set("Cache-Control", "no-store")
 }

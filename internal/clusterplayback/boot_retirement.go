@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/nodewire"
@@ -50,7 +51,7 @@ func (r *Runtime) sourcesAfterWorkerBoot(ctx context.Context, route Route, op st
 	return nil
 }
 
-func (r *Runtime) sealDeadBoot(ctx context.Context, route Route) error {
+func (r *Runtime) sealDeadBoot(ctx context.Context, route Route, candidate maintenanceCandidate) error {
 	h, err := r.readOperationGate(ctx, operationKey{r.o.Self.Cluster, route.Fence.Session, route.Fence.Generation})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -64,7 +65,9 @@ func (r *Runtime) sealDeadBoot(ctx context.Context, route Route) error {
 	if h.Gate.Seal != nil {
 		return nil
 	}
-	_, err = r.recordOperationSeal(ctx, h.Gate.Binding, operationSeal{Actor: r.o.Self, Reason: sealAuthorityLoss})
+	_, err = r.mutateOperationGate(ctx, h.Gate.Binding, gateMutation{
+		Seal: &operationSeal{Actor: r.o.Self, Reason: sealAuthorityLoss}, Coordinator: &candidate,
+	})
 	return err
 }
 
@@ -72,81 +75,87 @@ func (r *Runtime) reconcileOrdinaryBootRetirements(ctx context.Context) error {
 	if !r.o.Roles.Has(config.RoleServer) || r.o.MemberRole(ctx, r.o.Self, config.RoleServer) != nil {
 		return nil
 	}
-	rows, err := r.o.DB.QueryContext(ctx, `SELECT session FROM placement_sessions WHERE retired=0 ORDER BY session LIMIT ?`, r.o.HistoryCapacity)
+	return r.sweepBootRetirements(ctx, retireBoot, &r.retirementCursor, r.reconcileBootRetirement)
+}
+
+func (r *Runtime) sweepBootRetirements(ctx context.Context, mode maintenanceMode, cursor *maintenanceKey, retire func(context.Context, maintenanceCandidate) error) error {
+	return r.sweepPlacements(ctx, mode, cursor, 1, func(page []maintenanceCandidate, _ time.Time) error {
+		var result error
+		for _, candidate := range page {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(result, err)
+			}
+			if err := retire(ctx, candidate); err != nil {
+				result = errors.Join(result, err)
+			}
+			*cursor = candidate.key()
+		}
+		return result
+	})
+}
+
+func (r *Runtime) reconcileBootRetirement(ctx context.Context, candidate maintenanceCandidate) error {
+	if !candidate.routePresent {
+		return r.retireUnpublished(ctx, candidate.fence)
+	}
+	id := candidate.fence.Session
+	if !r.stillCoordinates(ctx, candidate) {
+		return nil
+	}
+	route, err := r.route(ctx, id)
+	if err != nil || route.Fence != candidate.fence || r.retiredWorkerBoot(ctx, route.Fence) != nil {
+		return nil
+	}
+	record, err := r.o.Placement.Lookup(ctx, id)
+	if err != nil || record.Retired || record.Fence != route.Fence {
+		return nil
+	}
+	// Tick holds control across this decision and encoder supersession. A
+	// dead boot proves the OLD process exited, not that the viewer stopped.
+	// Never seal a recoverable current gate here: Supersede must seal it in
+	// the same ledger transaction that publishes generation+1. Its displaced
+	// claim can then retire independently on the next reconciliation.
+	active, err := r.preserveDeadBootRecovery(ctx, route)
 	if err != nil {
 		return err
 	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			break
-		}
-		ids = append(ids, id)
+	if active {
+		return nil
 	}
-	if err == nil {
-		err = rows.Err()
+	if !r.stillCoordinates(ctx, candidate) {
+		return nil
 	}
-	rows.Close()
-	if err != nil {
+	if err = r.sealDeadBoot(ctx, route, candidate); err != nil {
 		return err
 	}
-	for _, id := range ids {
-		// Tick and sourceFailover share the coordinator's control mutex. Only
-		// that live epoch reconciles sources, preventing a route move between
-		// source proof and the placement retirement transaction.
-		if !r.ownsCoordination(ctx, id) {
-			continue
-		}
-		route, err := r.route(ctx, id)
-		if err != nil || r.retiredWorkerBoot(ctx, route.Fence) != nil {
-			continue
-		}
-		record, err := r.o.Placement.Lookup(ctx, id)
-		if err != nil || record.Retired || record.Fence != route.Fence {
-			continue
-		}
-		// Tick holds control across this decision and encoder supersession. A
-		// dead boot proves the OLD process exited, not that the viewer stopped.
-		// Never seal a recoverable current gate here: Supersede must seal it in
-		// the same ledger transaction that publishes generation+1. Its displaced
-		// claim can then retire independently on the next reconciliation.
-		active, err := r.preserveDeadBootRecovery(ctx, route)
-		if err != nil {
-			return err
-		}
-		if active {
-			continue
-		}
-		if err = r.sealDeadBoot(ctx, route); err != nil {
-			return err
-		}
-		if r.sourcesAfterWorkerBoot(ctx, route, "retire") != nil {
-			continue
-		}
-		// The placement verifier independently repeats these exact boot/source
-		// checks; Retire then compares the full fence under the ledger lock.
-		if err = r.o.Placement.Retire(ctx, route.Fence, "clusterplayback/authenticated-dead-boots"); err != nil {
-			return err
-		}
-		var closeAdapter func()
-		r.mu.Lock()
-		local := r.executions[id]
-		if local != nil && local.route.Fence == route.Fence && !local.retired {
-			local.stopping, local.retired = true, true
-			if local.done != nil {
-				close(local.done)
-			}
-			if local.adapter != nil {
-				closeAdapter = local.adapter.Close
-			}
-		}
-		r.mu.Unlock()
-		if closeAdapter != nil {
-			closeAdapter()
-		}
-		slog.Info("retired playback capacity after authenticated boot replacement", "session", id, "generation", route.Fence.Generation, "worker", route.Fence.Target.NodeID, "worker_boot", route.Fence.Target.Boot, "source", route.Source.NodeID, "source_boot", route.Source.Boot)
+	if r.sourcesAfterWorkerBoot(ctx, route, "retire") != nil {
+		return nil
 	}
+	if !r.stillCoordinates(ctx, candidate) {
+		return nil
+	}
+	// The placement verifier independently repeats these exact boot/source
+	// checks; Retire then compares the full fence under the ledger lock.
+	if err = r.o.Placement.Retire(ctx, route.Fence, "clusterplayback/authenticated-dead-boots"); err != nil {
+		return err
+	}
+	var closeAdapter func()
+	r.mu.Lock()
+	local := r.executions[id]
+	if local != nil && local.route.Fence == route.Fence && !local.retired {
+		local.stopping, local.retired = true, true
+		if local.done != nil {
+			close(local.done)
+		}
+		if local.adapter != nil {
+			closeAdapter = local.adapter.Close
+		}
+	}
+	r.mu.Unlock()
+	if closeAdapter != nil {
+		closeAdapter()
+	}
+	slog.Info("retired playback capacity after authenticated boot replacement", "session", id, "generation", route.Fence.Generation, "worker", route.Fence.Target.NodeID, "worker_boot", route.Fence.Target.Boot, "source", route.Source.NodeID, "source_boot", route.Source.Boot)
 	return nil
 }
 

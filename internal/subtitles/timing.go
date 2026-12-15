@@ -89,8 +89,8 @@ func (o FitOptions) withDefaults() FitOptions {
 // smaller cue count).
 func FitTimingOptions(candidate, reference []Cue, opt FitOptions) (TimingFit, bool) {
 	opt = opt.withDefaults()
-	cStarts := cueStarts(candidate)
-	rStarts := cueStarts(reference)
+	cStarts := cueStarts(candidate, opt.FrameSlack)
+	rStarts := cueStarts(reference, opt.FrameSlack)
 	if len(cStarts) < 3 || len(rStarts) < 3 {
 		return TimingFit{}, false
 	}
@@ -127,7 +127,7 @@ func betterTimingFit(cand, cur TimingFit) bool {
 	return cand.Residual < cur.Residual
 }
 
-func cueStarts(cues []Cue) []time.Duration {
+func cueStarts(cues []Cue, slack time.Duration) []time.Duration {
 	out := make([]time.Duration, 0, len(cues))
 	for _, c := range cues {
 		if c.End > c.Start {
@@ -135,7 +135,14 @@ func cueStarts(cues []Cue) []time.Duration {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+	// Starts within one matching window count as one timing observation.
+	groups := out[:0]
+	for _, start := range out {
+		if len(groups) == 0 || start-groups[len(groups)-1] > slack {
+			groups = append(groups, start)
+		}
+	}
+	return groups
 }
 
 func timingBinIndex(off time.Duration) int64 {
@@ -223,12 +230,6 @@ func fitRate(candidate, reference []time.Duration, rate float64, opt FitOptions)
 		denom = len(reference)
 	}
 	conf := float64(inliers) / float64(denom)
-	if conf > 1 {
-		conf = 1
-	}
-	if !segmentConsistent(scaled, reference, offset, opt.FrameSlack) {
-		return TimingFit{}, false
-	}
 	return TimingFit{Offset: offset, Rate: rate, Confidence: conf, Inliers: inliers, Residual: residual}, true
 }
 
@@ -245,28 +246,9 @@ func refineOffset(scaled, reference []time.Duration, coarse, slack time.Duration
 
 func medianSignedDelta(scaled, reference []time.Duration, center, window time.Duration) (time.Duration, bool) {
 	var deltas []time.Duration
-	j := 0
-	for _, t := range scaled {
-		want := t + center
-		for j+1 < len(reference) && reference[j+1] <= want {
-			j++
-		}
-		best := reference[j] - t
-		bestAbs := absDuration(reference[j] - want)
-		if j+1 < len(reference) {
-			if a := absDuration(reference[j+1] - want); a < bestAbs {
-				best, bestAbs = reference[j+1]-t, a
-			}
-		}
-		if j > 0 {
-			if a := absDuration(reference[j-1] - want); a < bestAbs {
-				best, bestAbs = reference[j-1]-t, a
-			}
-		}
-		if bestAbs <= window {
-			deltas = append(deltas, best)
-		}
-	}
+	matchStarts(scaled, reference, center, window, func(_ int, delta time.Duration) {
+		deltas = append(deltas, delta)
+	})
 	if len(deltas) == 0 {
 		return 0, false
 	}
@@ -274,55 +256,52 @@ func medianSignedDelta(scaled, reference []time.Duration, center, window time.Du
 	return deltas[len(deltas)/2], true
 }
 
-// segmentConsistent rejects a single-offset fit when a mid-file recut
-// matches only part of the timeline. All three thirds must agree.
-func segmentConsistent(scaled, reference []time.Duration, offset, slack time.Duration) bool {
-	if len(scaled) < 12 {
-		return true
-	}
-	for i := 0; i < 3; i++ {
-		lo := i * len(scaled) / 3
-		hi := (i + 1) * len(scaled) / 3
-		if hi-lo < 3 {
-			return false
-		}
-		inl, _ := scoreOffset(scaled[lo:hi], reference, offset, slack)
-		if float64(inl) < float64(hi-lo)/3 {
-			return false
-		}
-	}
-	return true
-}
-
-func scoreOffset(scaled, reference []time.Duration, offset, slack time.Duration) (intliers int, residual time.Duration) {
-	var abs []time.Duration
+// matchStarts pairs sorted starts in order, consuming each reference at most
+// once. Taking the earliest eligible reference leaves later ones available.
+func matchStarts(scaled, reference []time.Duration, offset, slack time.Duration, match func(int, time.Duration)) {
 	j := 0
-	for _, t := range scaled {
+	for i, t := range scaled {
 		want := t + offset
-		for j+1 < len(reference) && reference[j+1] <= want {
+		for j < len(reference) && reference[j] < want-slack {
 			j++
 		}
-		best := absDuration(reference[j] - want)
-		if j+1 < len(reference) {
-			if n := absDuration(reference[j+1] - want); n < best {
-				best = n
-			}
+		if j == len(reference) {
+			break
 		}
-		if j > 0 {
-			if n := absDuration(reference[j-1] - want); n < best {
-				best = n
-			}
-		}
-		if best <= slack {
-			intliers++
-			abs = append(abs, best)
+		if reference[j] <= want+slack {
+			match(i, reference[j]-t)
+			j++
 		}
 	}
-	if len(abs) == 0 {
+}
+
+func scoreOffset(scaled, reference []time.Duration, offset, slack time.Duration) (int, time.Duration) {
+	var residuals []time.Duration
+	var first, last time.Duration
+	var thirds [3]int
+	matchStarts(scaled, reference, offset, slack, func(i int, delta time.Duration) {
+		if len(residuals) == 0 {
+			first = scaled[i]
+		}
+		last = scaled[i]
+		thirds[((i+1)*3-1)/len(scaled)]++
+		residuals = append(residuals, absDuration(delta-offset))
+	})
+	// A cluster of starts can agree by chance even after grouping. Require
+	// matches across time before applying an offset to the entire track.
+	if len(residuals) < 3 || last-first < 20*slack {
 		return 0, slack
 	}
-	sort.Slice(abs, func(i, j int) bool { return abs[i] < abs[j] })
-	return intliers, abs[len(abs)/2]
+	if len(scaled) >= 12 {
+		for i, count := range thirds {
+			size := (i+1)*len(scaled)/3 - i*len(scaled)/3
+			if count*3 < size {
+				return 0, slack
+			}
+		}
+	}
+	sort.Slice(residuals, func(i, j int) bool { return residuals[i] < residuals[j] })
+	return len(residuals), residuals[len(residuals)/2]
 }
 
 // sidecarMeta is the persisted provider metadata for a cached subtitle.

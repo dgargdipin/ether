@@ -1,23 +1,55 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
+	"golang.org/x/sync/semaphore"
 )
 
 // Only buffer finite catalogue responses. Playback, exports and event streams
 // need to keep writing as data arrives and have their own deadlines.
-func catalogueDeadline(surface string, next http.Handler) http.Handler {
+func catalogueDeadline(surface string, next http.Handler, admission *semaphore.Weighted) http.Handler {
 	budget := 15 * time.Second
 	if surface == "console" {
 		// The preview may wait for the viewer's first personalization model.
 		budget = 45 * time.Second
 	}
-	bounded := http.TimeoutHandler(next, budget, http.StatusText(http.StatusGatewayTimeout))
+	queued := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if admission != nil {
+			perftrace.CataloguePhase(r.Context(), "admission")
+			if err := admission.Acquire(r.Context(), 1); err != nil {
+				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+				return
+			}
+			// Release when the handler actually exits, including after a timeout.
+			defer admission.Release(1)
+		}
+		if surface != "console" {
+			r = r.WithContext(store.WithCatalogueRead(r.Context()))
+		}
+		perftrace.CataloguePhase(r.Context(), "handler")
+		next.ServeHTTP(w, r)
+	})
+	bounded := http.TimeoutHandler(queued, budget, http.StatusText(http.StatusGatewayTimeout))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if catalogueDeadlineRoute(surface, r) {
-			bounded.ServeHTTP(w, r)
+			ctx, cancel := context.WithTimeout(r.Context(), budget)
+			defer cancel()
+			bounded.ServeHTTP(w, r.WithContext(ctx))
+			if outcome, ok := ctx.Value(catalogueOutcomeKey{}).(*catalogueOutcome); ok {
+				switch {
+				case errors.Is(ctx.Err(), context.DeadlineExceeded):
+					outcome.reason = "catalogue_deadline"
+				case errors.Is(ctx.Err(), context.Canceled):
+					outcome.reason = "request_canceled"
+				}
+			}
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -41,7 +73,7 @@ func catalogueDeadlineRoute(surface string, r *http.Request) bool {
 		path = strings.TrimPrefix(strings.ToLower(path), "/"+surface+"/")
 		path = strings.TrimPrefix(path, "/")
 		return path == "userviews" || path == "items" || path == "items/latest" ||
-			path == "items/resume" || path == "shows/nextup" ||
+			path == "items/resume" || path == "useritems/resume" || path == "shows/nextup" ||
 			(strings.HasPrefix(path, "shows/") && (strings.HasSuffix(path, "/seasons") || strings.HasSuffix(path, "/episodes"))) ||
 			(strings.HasPrefix(path, "users/") && (strings.HasSuffix(path, "/items") || strings.HasSuffix(path, "/views") ||
 				strings.HasSuffix(path, "/items/latest") || strings.HasSuffix(path, "/items/resume")))

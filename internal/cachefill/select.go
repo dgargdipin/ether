@@ -2,6 +2,7 @@ package cachefill
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -38,9 +39,10 @@ type candidate struct {
 	Selection
 }
 type cursor struct {
-	key    core.RatingKey
-	at     time.Time
-	resume bool
+	key      core.RatingKey
+	at       time.Time
+	resume   bool
+	position episodePosition
 }
 type signals struct {
 	frequency map[core.RatingKey]float64
@@ -55,11 +57,56 @@ func contentAllowed(c config.Cache, k core.RatingKey) bool {
 	return k.Kind() == core.KindMovie && c.PreloadContent != "tv" || k.Kind() == core.KindEpisode && c.PreloadContent != "movies"
 }
 func rootKey(k core.RatingKey) core.RatingKey {
-	if k.Kind() == core.KindEpisode {
+	if k.Kind() == core.KindEpisode && !k.Allocated() {
 		return core.ShowKey(k.TMDB())
 	}
 	return k
 }
+
+type episodePosition struct {
+	show            core.RatingKey
+	season, episode int
+}
+
+// episodePosition uses projected catalogue coordinates for allocated episodes,
+// whose keys carry no parent or ordinal information.
+func (m *Manager) episodePosition(ctx context.Context, key core.RatingKey) episodePosition {
+	if key.Kind() != core.KindEpisode || !key.Allocated() {
+		return episodePosition{rootKey(key), key.Season(), key.Episode()}
+	}
+	title, err := m.deps.Catalog.CachedTitle(ctx, key)
+	if err != nil || title == nil {
+		return episodePosition{}
+	}
+	return episodePosition{title.ShowKey, title.Season, title.Episode}
+}
+
+func (c cursor) preferredTo(prev cursor, since, now time.Time) bool {
+	if c.key == 0 || c.at.IsZero() || c.at.Before(since) || c.at.After(now) {
+		return false
+	}
+	if !c.at.Equal(prev.at) {
+		return c.at.After(prev.at)
+	}
+	if c.resume != prev.resume {
+		return c.resume
+	}
+	if c.position.season != prev.position.season {
+		return c.position.season > prev.position.season
+	}
+	if c.position.episode != prev.position.episode {
+		return c.position.episode > prev.position.episode
+	}
+	return c.key > prev.key
+}
+
+func watchTime(p core.WatchStatus) time.Time {
+	if p.LastViewedAt.IsZero() {
+		return p.UpdatedAt
+	}
+	return p.LastViewedAt
+}
+
 func displayTitle(t core.Title) string {
 	if t.Type == core.TypeEpisode {
 		return fmt.Sprintf("%s · S%02dE%02d · %s", t.ShowTitle, t.Season, t.Episode, t.Title)
@@ -88,6 +135,16 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 	since := now.Add(-time.Duration(days) * 24 * time.Hour)
 	halfLife := min(30.0, max(1.0, float64(days)/3))
 	seenUsers := map[int64]bool{}
+	allocated := map[core.RatingKey]episodePosition{}
+	position := func(k core.RatingKey) episodePosition {
+		if k.Kind() != core.KindEpisode || !k.Allocated() {
+			return m.episodePosition(ctx, k)
+		}
+		if _, ok := allocated[k]; !ok {
+			allocated[k] = m.episodePosition(ctx, k)
+		}
+		return allocated[k]
+	}
 	for _, u := range users {
 		if seenUsers[u.ID] {
 			continue
@@ -110,10 +167,7 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 			}
 		}
 		for _, p := range progress {
-			at := p.LastViewedAt
-			if at.IsZero() {
-				at = p.UpdatedAt
-			}
+			at := watchTime(p)
 			if !at.Before(activeSince) && !at.After(now) {
 				active = true
 				break
@@ -125,17 +179,16 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 		s.count++
 		own := map[core.RatingKey]float64{}
 		daily := map[string]int{}
-		setCursor := func(k core.RatingKey, at time.Time, resume bool) {
-			if k.Kind() != core.KindEpisode || at.Before(activeSince) || at.After(now) {
+		setCursor := func(k core.RatingKey, p episodePosition, at time.Time, resume bool) {
+			if k.Kind() != core.KindEpisode || p.show == 0 {
 				return
 			}
-			root := rootKey(k)
-			if s.cursors[root] == nil {
-				s.cursors[root] = map[int64]cursor{}
-			}
-			prev := s.cursors[root][u.ID]
-			if at.After(prev.at) || at.Equal(prev.at) && (resume || k > prev.key) {
-				s.cursors[root][u.ID] = cursor{k, at, resume}
+			c := cursor{key: k, at: at, resume: resume, position: p}
+			if c.preferredTo(s.cursors[p.show][u.ID], activeSince, now) {
+				if s.cursors[p.show] == nil {
+					s.cursors[p.show] = map[int64]cursor{}
+				}
+				s.cursors[p.show][u.ID] = c
 			}
 		}
 		// History contains both start and completion events. Only completions
@@ -150,8 +203,12 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 			if !h.Completed {
 				continue
 			}
-			setCursor(h.Key, h.ViewedAt, false)
-			k := rootKey(h.Key)
+			p := position(h.Key)
+			k := p.show
+			if k == 0 {
+				continue
+			}
+			setCursor(h.Key, p, h.ViewedAt, false)
 			bucket := fmt.Sprintf("%d/%s", k, h.ViewedAt.UTC().Format("2006-01-02"))
 			daily[bucket]++
 			// A bulk season scrobble or long binge cannot overwhelm everyone else.
@@ -161,19 +218,20 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 			own[k] += math.Exp2(-now.Sub(h.ViewedAt).Hours() / 24 / halfLife)
 		}
 		for _, p := range progress {
-			at := p.LastViewedAt
-			if at.IsZero() {
-				at = p.UpdatedAt
-			}
+			at := watchTime(p)
 			if at.Before(activeSince) || at.After(now) {
 				continue
 			}
 			if p.Key.Kind() != core.KindMovie && p.Key.Kind() != core.KindEpisode {
 				continue
 			}
-			setCursor(p.Key, at, true)
+			ep := position(p.Key)
+			if ep.show == 0 {
+				continue
+			}
+			setCursor(p.Key, ep, at, true)
 			s.resumes[p.Key] = true
-			own[rootKey(p.Key)] += .5 * math.Exp2(-now.Sub(at).Hours()/24/halfLife)
+			own[ep.show] += .5 * math.Exp2(-now.Sub(at).Hours()/24/halfLife)
 		}
 		for k, n := range own {
 			// Saturate each viewer separately; one prolific viewer never gets
@@ -215,9 +273,10 @@ type selectionPlan struct {
 	Candidates       []candidate
 	Shows            map[core.RatingKey]bool
 	UnavailableShows map[core.RatingKey]bool
+	CompletionError  error
 }
 
-func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, maxTitles int) (selectionPlan, error) {
+func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, maxTitles int, intents ...WarmIntent) (selectionPlan, error) {
 	s, err := m.learn(ctx, cfg)
 	if err != nil {
 		return selectionPlan{}, err
@@ -275,11 +334,19 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, maxTit
 			roots[k] = *t
 		}
 	}
+	unavailableShows := map[core.RatingKey]bool{}
 	pinned := map[core.RatingKey]bool{}
 	for _, k := range cfg.KeepWarmTitles {
 		pinned[k] = true
-		if t, err := m.deps.Catalog.CachedTitle(ctx, k); err == nil && t != nil && !t.Adult && t.IsReleased(now) {
+		t, err := m.deps.Catalog.CachedTitle(ctx, k)
+		switch {
+		case err != nil && !errors.Is(err, core.ErrNotFound):
+			delete(roots, k)
+			unavailableShows[k] = true
+		case err == nil && t != nil && !t.Adult && t.IsReleased(now):
 			roots[k] = *t
+		default:
+			delete(roots, k)
 		}
 	}
 	peak := map[core.MediaType]float64{}
@@ -336,7 +403,6 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, maxTit
 	sortCandidates(ranked)
 	var out []candidate
 	plannedShows := map[core.RatingKey]bool{}
-	unavailableShows := map[core.RatingKey]bool{}
 	// Bounded metadata expansion: never enumerate every season of every show.
 	showLimit := min(500, max(20, maxTitles*2))
 	shows := 0
@@ -382,29 +448,36 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, maxTit
 			out = append(out, ec)
 		}
 	}
-	if m.deps.WatchlistIntents != nil {
-		intents, err := m.deps.WatchlistIntents(ctx)
+	var completionErr error
+	if len(intents) > 0 {
+		watchlist, ackErr, err := m.watchlistCandidates(ctx, cfg, intents)
 		if err != nil {
-			return selectionPlan{}, err
+			return selectionPlan{CompletionError: ackErr}, err
 		}
-		watchlist, err := m.watchlistCandidates(ctx, cfg, intents)
-		if err != nil {
-			return selectionPlan{}, err
-		}
+		completionErr = ackErr
 		out = append(out, watchlist...)
 	}
 	sortCandidates(out)
-	// Status is an owner-only explanation of the next selection, not a second
-	// manifest and not individual users' history. No names or account IDs leave.
-	preview := make([]Selection, 0, min(12, len(out)))
-	for _, c := range out[:min(12, len(out))] {
+	// Preview the highest-ranked entry for each title. Keep the full plan
+	// so coverage requests and each viewer's intent still reach the fill pass.
+	const previewLimit = 12
+	preview := make([]Selection, 0, min(previewLimit, len(out)))
+	seen := make(map[core.RatingKey]bool, cap(preview))
+	for _, c := range out {
+		if seen[c.Key] {
+			continue
+		}
+		seen[c.Key] = true
 		preview = append(preview, c.Selection)
+		if len(preview) == previewLimit {
+			break
+		}
 	}
 	m.mu.Lock()
 	m.status.Selection = preview
 	m.status.Viewers = s.count
 	m.mu.Unlock()
-	return selectionPlan{Candidates: out, Shows: plannedShows, UnavailableShows: unavailableShows}, nil
+	return selectionPlan{Candidates: out, Shows: plannedShows, UnavailableShows: unavailableShows, CompletionError: completionErr}, nil
 }
 func sortCandidates(v []candidate) {
 	sort.SliceStable(v, func(i, j int) bool {
@@ -421,6 +494,28 @@ func sortCandidates(v []candidate) {
 	})
 }
 
+func (m *Manager) showSeasons(ctx context.Context, show core.RatingKey) ([]core.Title, error) {
+	seasons, err := m.deps.Catalog.Children(ctx, show)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(seasons, func(i, j int) bool { return seasons[i].Season < seasons[j].Season })
+	return seasons, nil
+}
+
+func (c cursor) includesSeason(season core.Title, now time.Time) bool {
+	return season.Season > 0 && season.Season >= c.position.season && season.IsReleased(now)
+}
+
+func (c cursor) includesEpisode(ep core.Title, show core.RatingKey, now time.Time) bool {
+	if ep.Type != core.TypeEpisode || ep.Adult || !ep.IsReleased(now) || ep.Season <= 0 || ep.Episode <= 0 ||
+		(ep.ShowKey != 0 && ep.ShowKey != show) {
+		return false
+	}
+	return ep.Season > c.position.season ||
+		ep.Season == c.position.season && (ep.Episode > c.position.episode || ep.Episode == c.position.episode && c.resume)
+}
+
 // episodeWindow merges each viewer's continuation fairly, with a shared
 // per-show ceiling. A new show starts at its first regular aired episode.
 // Fetching season metadata is bounded, and never resolves/downloads media.
@@ -429,14 +524,19 @@ func (m *Manager) episodeWindow(ctx context.Context, show core.Title, positions 
 	if limit <= 0 {
 		limit = 3
 	}
-	seasons, err := m.deps.Catalog.Children(ctx, show.Key)
+	seasons, err := m.showSeasons(ctx, show.Key)
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(seasons, func(i, j int) bool { return seasons[i].Season < seasons[j].Season })
 	now := m.deps.Now()
 	var cursors []cursor
 	for _, p := range positions {
+		if p.key != 0 && p.position.show == 0 {
+			p.position = m.episodePosition(ctx, p.key)
+		}
+		if p.key != 0 && p.position.show != show.Key {
+			continue
+		}
 		cursors = append(cursors, p)
 	}
 	sort.Slice(cursors, func(i, j int) bool {
@@ -453,7 +553,7 @@ func (m *Manager) episodeWindow(ctx context.Context, show core.Title, positions 
 	queues := make([][]core.Title, len(cursors))
 	for i, p := range cursors {
 		for _, season := range seasons {
-			if season.Season <= 0 || season.Season < p.key.Season() || !season.IsReleased(now) {
+			if !p.includesSeason(season, now) {
 				continue
 			}
 			eps, ok := cache[season.Key]
@@ -470,13 +570,7 @@ func (m *Manager) episodeWindow(ctx context.Context, show core.Title, positions 
 				cache[season.Key] = eps
 			}
 			for _, ep := range eps {
-				if ep.Type != core.TypeEpisode || ep.Adult || !ep.IsReleased(now) || ep.Season <= 0 || ep.Episode <= 0 {
-					continue
-				}
-				if p.key != 0 && (ep.Season < p.key.Season() || ep.Season == p.key.Season() && (ep.Episode < p.key.Episode() || ep.Episode == p.key.Episode() && !p.resume)) {
-					continue
-				}
-				if ep.ShowKey != 0 && ep.ShowKey != show.Key {
+				if !p.includesEpisode(ep, show.Key, now) {
 					continue
 				}
 				ep.ShowKey = show.Key

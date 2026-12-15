@@ -1,6 +1,8 @@
 package viewspec
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -236,5 +238,26 @@ func TestResolvePath(t *testing.T) {
 	// Plugin validation rejects the same paths before they can be stored.
 	if got := ValidatePlugin(specWith(`{"kind":"text","content":{"$":"a.__proto__"}}`)); got.OK {
 		t.Error("plugin doc with prototype path accepted")
+	}
+}
+
+func TestPluginConformance(t *testing.T) {
+	raw, err := os.ReadFile("testdata/conformance/plugin.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases map[string]struct {
+		OK   bool
+		Spec json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	for name, fixture := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := ValidatePlugin(fixture.Spec); got.OK != fixture.OK {
+				t.Errorf("OK = %t, want %t: %v", got.OK, fixture.OK, got.Errors)
+			}
+		})
 	}
 }

@@ -20,7 +20,7 @@ func (s *Service) readyPeer(cands []candidate) int {
 	lead := cands[0]
 	for i := 1; i < len(cands); i++ {
 		c := cands[i]
-		if !c.rel.OpensOnDemand() && s.knownCached(c.rel) && sameQuality(lead, c) && c.bandwidth >= lead.bandwidth && c.rel.Info.Edition == lead.rel.Info.Edition && c.rel.Score >= lead.rel.Score-margin {
+		if !cachedUsenetPrecedes(lead, c) && !c.rel.OpensOnDemand() && s.knownCached(c.rel) && sameQuality(lead, c) && c.bandwidth >= lead.bandwidth && c.rel.Score >= lead.rel.Score-margin {
 			return i
 		}
 	}
@@ -48,7 +48,7 @@ func (s *Service) validateReady(ctx context.Context, cands []candidate, tr *Trac
 		if v.rel.ID != "" {
 			cands[i].rel = v.rel
 		}
-		if v.healthChecked && !v.healthCached {
+		if v.healthChecked && !v.healthCached && v.stagedHealth == nil {
 			s.markVerifiedKeys(ctx, s.allVerificationKeys(cands[i].rel, v.extraContentKeys...))
 			s.noteStartup(cands[i].rel, max(v.fetchDuration+v.healthDuration, time.Microsecond))
 		}
@@ -109,6 +109,7 @@ func (s *Service) validateReady(ctx context.Context, cands []candidate, tr *Trac
 		}
 		ct := &tr.Candidates[cands[indexes[j]].trace]
 		ct.FetchDuration, ct.HealthDuration = v.fetchDuration, v.healthDuration
+		ct.stagedHealth = v.stagedHealth
 		ct.HealthChecked, ct.Healthy = v.healthChecked, v.healthy && v.err == nil
 		if !ct.Healthy {
 			ct.Rejected, ct.err = true, v.err

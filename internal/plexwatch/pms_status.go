@@ -2,13 +2,15 @@ package plexwatch
 
 import (
 	"context"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// ratingKey kind base, mirroring core: kind = rating_key / 10^15.
-const pmsKeyKindBase = 1_000_000_000_000_000
+var heldKeyKind = store.RatingKeyKindSQL("h.rating_key")
+
+const heldShowKey = "COALESCE(a.show_key,h.show_key)"
+const heldWithAncestry = "plexwatch_pms_held h LEFT JOIN catalog_allocated_child a ON a.key=h.rating_key"
 
 // airedShowCatalog reads a show's aired episode list from the local catalogue
 // mirror with indexed queries only, never the network.
@@ -28,28 +30,27 @@ type airedShowCatalog interface {
 //   - never    — no pass has run yet.
 func (s *Servers) stepAsideStatus(ctx context.Context, serverID int64) (PMSStepAsideStatus, error) {
 	var st PMSStepAsideStatus
-	var syncedAt, nextRun, nextAllowed int64
-	var failures int
+	var syncedAt int64
+	var failures, capped int
 	var problem string
-	if err := s.db.QueryRowContext(ctx, `SELECT held_synced_at,held_next_run,held_next_allowed,held_failures,problem
+	if err := s.db.QueryRowContext(ctx, `SELECT held_synced_at,held_capped,held_failures,problem
 		FROM plexwatch_pms WHERE id=?`, serverID).
-		Scan(&syncedAt, &nextRun, &nextAllowed, &failures, &problem); err != nil {
+		Scan(&syncedAt, &capped, &failures, &problem); err != nil {
 		return st, err
 	}
 	st.LastSynced = syncedAt
 	st.LastScan = syncedAt
 	st.Problem = problem
-	st.State = stepAsideStateFrom(syncedAt, nextRun, nextAllowed, failures, problem, s.now().UnixNano())
+	st.State = stepAsideStateFrom(syncedAt, capped != 0, failures, problem)
 
 	// Indexed counts by rating-key kind: movies, episodes, and the distinct
 	// shows the server holds episodes of.
 	var movies, episodes, shows int64
 	if err := s.db.QueryRowContext(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN rating_key/?=1 THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN rating_key/?=4 THEN 1 ELSE 0 END),0),
-		COUNT(DISTINCT CASE WHEN rating_key/?=4 THEN show_key END)
-		FROM plexwatch_pms_held WHERE server_id=?`,
-		pmsKeyKindBase, pmsKeyKindBase, pmsKeyKindBase, serverID).
+		COALESCE(SUM(CASE WHEN `+heldKeyKind+`=1 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN `+heldKeyKind+`=4 THEN 1 ELSE 0 END),0),
+		COUNT(DISTINCT CASE WHEN `+heldKeyKind+`=4 THEN `+heldShowKey+` END)
+		FROM `+heldWithAncestry+` WHERE h.server_id=?`, serverID).
 		Scan(&movies, &episodes, &shows); err != nil {
 		return st, err
 	}
@@ -73,17 +74,15 @@ func (s *Servers) stepAsideStatus(ctx context.Context, serverID int64) (PMSStepA
 	return st, nil
 }
 
-// stepAsideStateFrom derives the console state from the sync columns. nextRun
-// is in UnixNano. A run due within the catch-up delay and its maximum jitter
-// indicates that the held scan is still converging.
-func stepAsideStateFrom(syncedAt, nextRun, nextAllowed int64, failures int, problem string, nowNS int64) string {
+// stepAsideStateFrom reports the last scan outcome.
+func stepAsideStateFrom(syncedAt int64, capped bool, failures int, problem string) string {
 	switch {
 	case problem != "" || failures > 0:
 		return StepAsideStateFailed
+	case capped:
+		return StepAsideStateMatching
 	case syncedAt == 0:
 		return StepAsideStateNever
-	case nextRun > 0 && nextRun-nowNS <= int64(pmsHeldCatchUp+(pmsHeldJitterSlots-1)*time.Second) && nextAllowed <= nowNS:
-		return StepAsideStateMatching
 	default:
 		return StepAsideStateComplete
 	}
@@ -93,8 +92,8 @@ func stepAsideStateFrom(syncedAt, nextRun, nextAllowed int64, failures int, prob
 // server) versus partial ones, using only the shows the server holds episodes
 // of. The aired list comes from the indexed catalogue mirror, never the network.
 func (s *Servers) classifyHeldShows(ctx context.Context, serverID int64) (full, partial int, err error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT show_key FROM plexwatch_pms_held
-		WHERE server_id=? AND rating_key/?=4 AND show_key<>0`, serverID, pmsKeyKindBase)
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT `+heldShowKey+` FROM `+heldWithAncestry+`
+		WHERE h.server_id=? AND `+heldKeyKind+`=4 AND `+heldShowKey+`<>0`, serverID)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -111,11 +110,7 @@ func (s *Servers) classifyHeldShows(ctx context.Context, serverID int64) (full, 
 	if err := rows.Err(); err != nil {
 		return 0, 0, err
 	}
-	ac, ok := s.catalog.(airedShowCatalog)
-	if !ok || len(shows) == 0 {
-		return 0, len(shows), nil
-	}
-	aired, err := ac.AiredShowEpisodes(ctx, shows)
+	aired, err := s.regularAiredEpisodes(ctx, shows)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -124,12 +119,7 @@ func (s *Servers) classifyHeldShows(ctx context.Context, serverID int64) (full, 
 		return 0, 0, err
 	}
 	for _, sk := range shows {
-		total := 0
-		for _, ep := range aired[sk] {
-			if ep.Episode() > 0 && ep.Season() > 0 {
-				total++
-			}
-		}
+		total := len(aired[sk])
 		if total == 0 {
 			// No local aired episode list yet: cannot judge, count as partial.
 			partial++
@@ -138,10 +128,7 @@ func (s *Servers) classifyHeldShows(ctx context.Context, serverID int64) (full, 
 		held := heldByShow[sk]
 		regHeld := 0
 		for _, ep := range aired[sk] {
-			if ep.Episode() <= 0 || ep.Season() <= 0 {
-				continue
-			}
-			if _, ok := held[ep]; ok {
+			if _, ok := held[ep.key]; ok {
 				regHeld++
 			}
 		}
@@ -156,20 +143,18 @@ func (s *Servers) classifyHeldShows(ctx context.Context, serverID int64) (full, 
 
 // heldEpisodesByShow returns the set of held episode keys per show for a server.
 func (s *Servers) heldEpisodesByShow(ctx context.Context, serverID int64) (map[core.RatingKey]map[core.RatingKey]struct{}, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM plexwatch_pms_held
-		WHERE server_id=? AND rating_key/?=4`, serverID, pmsKeyKindBase)
+	rows, err := s.db.QueryContext(ctx, `SELECT h.rating_key,`+heldShowKey+` FROM `+heldWithAncestry+`
+		WHERE h.server_id=? AND `+heldKeyKind+`=4`, serverID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := map[core.RatingKey]map[core.RatingKey]struct{}{}
 	for rows.Next() {
-		var rk int64
-		if err := rows.Scan(&rk); err != nil {
+		var key, sk core.RatingKey
+		if err := rows.Scan(&key, &sk); err != nil {
 			return nil, err
 		}
-		key := core.RatingKey(rk)
-		sk := core.ShowKey(key.TMDB())
 		set := out[sk]
 		if set == nil {
 			set = map[core.RatingKey]struct{}{}

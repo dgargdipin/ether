@@ -224,12 +224,30 @@ func (m Manifest) Resource(name string) (Resource, bool) {
 		if r.Name != name {
 			continue
 		}
-		if r.Short {
-			return Resource{Name: name, Types: m.Types, IDPrefixes: m.IDPrefixes, Short: true}, true
-		}
-		return r, true
+		return m.resolveResource(r), true
 	}
 	return Resource{}, false
+}
+
+func (m Manifest) resolveResource(r Resource) Resource {
+	if r.Short {
+		r.Types, r.IDPrefixes = m.Types, m.IDPrefixes
+	}
+	return r
+}
+
+func (m Manifest) resourcesForType(name, typ string) func(func(Resource) bool) {
+	return func(yield func(Resource) bool) {
+		for _, r := range m.Resources {
+			if r.Name != name {
+				continue
+			}
+			r = m.resolveResource(r)
+			if (len(r.Types) == 0 || contains(r.Types, typ)) && !yield(r) {
+				return
+			}
+		}
+	}
 }
 
 // HasResource reports whether the add-on declares the named resource.
@@ -240,8 +258,10 @@ func (m Manifest) HasResource(name string) bool {
 
 // Serves reports whether the named resource answers content type typ.
 func (m Manifest) Serves(name, typ string) bool {
-	r, ok := m.Resource(name)
-	return ok && (len(r.Types) == 0 || contains(r.Types, typ))
+	for range m.resourcesForType(name, typ) {
+		return true
+	}
+	return false
 }
 
 // TakesID reports whether the named resource accepts id: catalog routes
@@ -264,36 +284,30 @@ func (m Manifest) TakesID(name, typ, id string) bool {
 		}
 		return false
 	}
-	r, ok := m.Resource(name)
-	if !ok || (len(r.Types) > 0 && !contains(r.Types, typ)) {
-		return false
-	}
-	if len(r.IDPrefixes) == 0 {
-		return true
-	}
-	for _, p := range r.IDPrefixes {
-		if p != "" && strings.HasPrefix(id, p) {
+	for r := range m.resourcesForType(name, typ) {
+		if len(r.IDPrefixes) == 0 {
 			return true
+		}
+		for _, p := range r.IDPrefixes {
+			if p != "" && strings.HasPrefix(id, p) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// takesPrefix reports whether the named resource looks titles up by ids of
-// one database ("tt", "tmdb", "kitsu"). An add-on that declares no prefixes
-// is asked by IMDb id only: that is what such add-ons answer in practice,
-// and asking them by other ids only spends their rate limits.
-func (m Manifest) takesPrefix(name, prefix string) bool {
-	r, ok := m.Resource(name)
-	if !ok {
-		return false
-	}
-	if len(r.IDPrefixes) == 0 {
-		return prefix == "tt"
-	}
-	for _, p := range r.IDPrefixes {
-		if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(p), ":"), prefix) {
+// takesStreamPrefix checks only declarations for the lookup's content type.
+// Without a prefix list we ask by IMDb, the default most add-ons answer.
+func (m Manifest) takesStreamPrefix(typ, prefix string) bool {
+	for r := range m.resourcesForType(ResourceStream, typ) {
+		if len(r.IDPrefixes) == 0 && prefix == "tt" {
 			return true
+		}
+		for _, p := range r.IDPrefixes {
+			if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(p), ":"), prefix) {
+				return true
+			}
 		}
 	}
 	return false
@@ -373,12 +387,14 @@ func (m Manifest) CheckStreams() error {
 	if !m.Serves(ResourceStream, TypeMovie) && !m.Serves(ResourceStream, TypeSeries) {
 		return errors.New("the add-on does not provide movie or series streams")
 	}
-	for _, prefix := range append([]string{"tt", "tmdb"}, animeDatabases...) {
-		if m.takesPrefix(ResourceStream, prefix) {
-			return nil
+	for _, typ := range []string{TypeMovie, TypeSeries} {
+		for _, prefix := range streamDatabases() {
+			if m.takesStreamPrefix(typ, prefix) {
+				return nil
+			}
 		}
 	}
-	return errors.New("the add-on does not look titles up by IMDb, TMDB, Kitsu, MyAnimeList, AniList or AniDB id")
+	return errors.New("the add-on does not look titles up by IMDb, TMDB, TVDB, Kitsu, MyAnimeList, AniList or AniDB id")
 }
 
 // GuideURL returns the add-on's XMLTV guide URL, if it declares one.

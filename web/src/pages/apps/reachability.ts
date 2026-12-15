@@ -1,4 +1,5 @@
 import { t } from "../../i18n";
+import { parseTime } from "../../lib/format";
 
 /** Frontend status fields the owner-console summary actually reads. */
 export type ReachabilityStatus = {
@@ -182,6 +183,14 @@ export function awaySummary(
       title: t("Away from home"),
       address,
       detail: t("Not checked yet. Ether checks {address} shortly.", { address }),
+    };
+  }
+  if (parseTime(status?.wanCheckedAt)) {
+    return {
+      title: t("Away from home"),
+      address,
+      label: t("Not confirmed"),
+      detail: t("Not confirmed"),
     };
   }
   if (options?.remoteAccess === false) {

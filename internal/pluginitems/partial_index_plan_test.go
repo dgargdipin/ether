@@ -602,34 +602,50 @@ func TestPartialNumericFieldIndexesPlanAndParity(t *testing.T) {
 			}
 		}
 
+		checkNumericTally := func(fn func(context.Context)) {
+			t.Helper()
+			qctx, stats := store.WithQueryStats(ctx)
+			fn(qctx)
+			found := false
+			for _, stmt := range stats.Statements() {
+				if strings.Contains(stmt.SQL, "plugin_item_fields") {
+					t.Errorf("numeric facets read item fields: %s", stmt.SQL)
+				}
+				found = found || strings.Contains(stmt.SQL, "plugin_facet_number_count")
+			}
+			if !found {
+				t.Error("numeric facets did not read their aggregate table")
+			}
+		}
+
 		airedSample := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
 
 		// Large-library facet distinct walks & span buckets.
-		check("FacetBuckets/int/large", "episodes", 0, largeLib, "plugin_item_fields_lookup_int", false, func(c context.Context) {
+		checkNumericTally(func(c context.Context) {
 			got, err := s.FacetBuckets(c, largeLib, "", nil, "episodes")
 			if err != nil || len(got) == 0 {
 				t.Fatalf("FacetBuckets episodes: len=%d err=%v", len(got), err)
 			}
 		})
-		check("FacetBuckets/float/large", "score", 0, largeLib, "plugin_item_fields_lookup_real", false, func(c context.Context) {
+		checkNumericTally(func(c context.Context) {
 			got, err := s.FacetBuckets(c, largeLib, "", nil, "score")
 			if err != nil || len(got) == 0 {
 				t.Fatalf("FacetBuckets score: len=%d err=%v", len(got), err)
 			}
 		})
-		check("FacetBuckets/duration/large", "runtime", 0, largeLib, "plugin_item_fields_lookup_int", false, func(c context.Context) {
+		checkNumericTally(func(c context.Context) {
 			got, err := s.FacetBuckets(c, largeLib, "", nil, "runtime")
 			if err != nil || len(got) == 0 {
 				t.Fatalf("FacetBuckets runtime: len=%d err=%v", len(got), err)
 			}
 		})
-		check("FacetBuckets/date/large", "aired", airedSample, largeLib, "plugin_item_fields_lookup_int", false, func(c context.Context) {
+		checkNumericTally(func(c context.Context) {
 			got, err := s.FacetBuckets(c, largeLib, "", nil, "aired")
 			if err != nil || len(got) == 0 {
 				t.Fatalf("FacetBuckets aired: len=%d err=%v", len(got), err)
 			}
 		})
-		check("FacetBuckets/date_decade/large", "aired", airedSample, largeLib, "plugin_item_fields_lookup_int", false, func(c context.Context) {
+		checkNumericTally(func(c context.Context) {
 			got, err := s.FacetBuckets(c, largeLib, "", nil, "aired-decade")
 			if err != nil || len(got) == 0 {
 				t.Fatalf("FacetBuckets aired-decade: len=%d err=%v", len(got), err)
@@ -643,13 +659,13 @@ func TestPartialNumericFieldIndexesPlanAndParity(t *testing.T) {
 		})
 
 		// FacetCollections (includes resolveNewestByIntBuckets / Float / PersonIDs).
-		check("FacetCollections/int/large", "episodes", 0, largeLib, "plugin_item_fields_lookup_int", false, func(c context.Context) {
+		checkNumericTally(func(c context.Context) {
 			pg, err := s.FacetCollections(c, FacetCollectionsQuery{LibraryID: largeLib, FieldKey: "episodes", Limit: 10})
 			if err != nil || len(pg.Items) == 0 {
 				t.Fatalf("FacetCollections episodes: len=%d err=%v", len(pg.Items), err)
 			}
 		})
-		check("FacetCollections/float/large", "score", 0, largeLib, "plugin_item_fields_lookup_real", false, func(c context.Context) {
+		checkNumericTally(func(c context.Context) {
 			pg, err := s.FacetCollections(c, FacetCollectionsQuery{LibraryID: largeLib, FieldKey: "score", Limit: 10})
 			if err != nil || len(pg.Items) == 0 {
 				t.Fatalf("FacetCollections score: len=%d err=%v", len(pg.Items), err)
@@ -787,13 +803,13 @@ func TestPartialNumericFieldIndexesPlanAndParity(t *testing.T) {
 		})
 
 		// Small-library FacetBuckets paths (small library drives from plugin_items PK).
-		check("FacetBuckets/int/small", "episodes", 0, smallLib, "", false, func(c context.Context) {
+		checkNumericTally(func(c context.Context) {
 			got, err := s.FacetBuckets(c, smallLib, "", nil, "episodes")
 			if err != nil || len(got) == 0 {
 				t.Fatalf("FacetBuckets small episodes: len=%d err=%v", len(got), err)
 			}
 		})
-		check("FacetBuckets/float/small", "score", 0, smallLib, "", false, func(c context.Context) {
+		checkNumericTally(func(c context.Context) {
 			got, err := s.FacetBuckets(c, smallLib, "", nil, "score")
 			if err != nil || len(got) == 0 {
 				t.Fatalf("FacetBuckets small score: len=%d err=%v", len(got), err)

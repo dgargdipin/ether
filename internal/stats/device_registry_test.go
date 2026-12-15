@@ -121,3 +121,31 @@ func TestDeviceRegistryConcurrentServicesShareIdentity(t *testing.T) {
 		t.Fatalf("ID reused: %v", next)
 	}
 }
+
+func TestDeviceRegistryCapsLegacyRowsAndNewAllocations(t *testing.T) {
+	db, err := store.OpenMemory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.ExecContext(t.Context(), `WITH RECURSIVE ids(id) AS (
+		SELECT 2 UNION ALL SELECT id+1 FROM ids WHERE id<=?
+	) INSERT INTO stats_device_registry(id,client_identifier,name,platform,created_at)
+	SELECT id, 'legacy-' || id, '', '', 0 FROM ids`, maxDevices)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(db, Options{})
+	defer svc.Close(context.Background())
+	if got := len(svc.Dashboard().Devices()); got != maxDevices {
+		t.Fatalf("reloaded %d devices, want %d", got, maxDevices)
+	}
+	if got := svc.Dashboard().SeeDevice("unknown", "", ""); got.ID != 1 {
+		t.Fatalf("overflow client received ID %d", got.ID)
+	}
+	// A second registry may have stale in-memory capacity. Its allocator
+	// must also refuse to create a durable row.
+	if got, err := svc.dash.registry.allocate(Device{ClientIdentifier: "unknown"}); err != nil || got.ID != 1 {
+		t.Fatalf("registry allocation = %v, %v, want anonymous", got, err)
+	}
+}

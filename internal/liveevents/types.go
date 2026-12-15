@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +56,11 @@ type FeedInfo struct {
 	Title          string
 	MinIntervalSec int
 	EntityKinds    []string
+	generation     uint64
+}
+
+func (f FeedInfo) flightKey(key string) string {
+	return strconv.FormatUint(f.generation, 10) + "\x00" + key
 }
 
 // Ref returns the FeedRef for this feed.
@@ -221,6 +227,8 @@ type FeedHealth struct {
 	NextPollAt        time.Time `json:"nextPollAt,omitempty"`
 	Subscribers       int       `json:"subscribers"`
 	Polling           bool      `json:"polling"`
+	cooldownUntil     time.Time
+	cooldownErr       error
 }
 
 // FeedLeagueSummary summarizes one league present in a feed's cached state.

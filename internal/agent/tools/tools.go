@@ -31,6 +31,10 @@ type Principal struct {
 	IsOwner  bool
 	// Surface is "console" for Ask Ether, "mcp" for paired MCP clients.
 	Surface string
+	// Route is set by the console turn before the catalogue is read.
+	Route string
+	// Locale is the requesting console language used for review text.
+	Locale string
 	// Scopes holds grant scopes ("read", "full") for MCP; empty for console.
 	Scopes []string
 	// Plugin is set when a plugin acts through the catalogue.
@@ -77,6 +81,8 @@ type ProposalDetail struct {
 
 // Result is what a tool returns.
 type Result struct {
+	// Undo holds the private snapshot of an approved, reversible change.
+	Undo json.RawMessage `json:"-"`
 	// Data is sent to the model. Keep it compact and bounded.
 	Data map[string]any `json:"data,omitempty"`
 	// Links are offered in the console next to the answer.
@@ -91,6 +97,13 @@ type Result struct {
 	Secret *SecretRequest `json:"secret,omitempty"`
 }
 
+// ApprovalOutcome is stored with reversible approvals. Only Result is
+// returned to the caller. Undo contains the previous settings.
+type ApprovalOutcome struct {
+	Result map[string]any  `json:"result,omitempty"`
+	Undo   json.RawMessage `json:"undo,omitempty"`
+}
+
 // SecretRequest asks the owner for one credential.
 type SecretRequest struct {
 	ProviderLabel   string `json:"providerLabel"`   // English source, e.g. "Real-Debrid"
@@ -100,6 +113,30 @@ type SecretRequest struct {
 	// Store seals the value into its destination. It runs once, after the
 	// owner submits, and must never log or echo the value.
 	Store func(ctx context.Context, value string) error `json:"-"`
+}
+
+type settingMatchKey struct{}
+
+// WithSettingMatch carries the fingerprint of the setting the owner reviewed.
+func WithSettingMatch(ctx context.Context, match string) context.Context {
+	return context.WithValue(ctx, settingMatchKey{}, match)
+}
+
+func SettingMatch(ctx context.Context) string {
+	match, _ := ctx.Value(settingMatchKey{}).(string)
+	return match
+}
+
+type approvalReplayKey struct{}
+
+// WithApprovalReplay marks execution using input from the stored approval.
+func WithApprovalReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, approvalReplayKey{}, true)
+}
+
+func IsApprovalReplay(ctx context.Context) bool {
+	replay, _ := ctx.Value(approvalReplayKey{}).(bool)
+	return replay
 }
 
 // Tool is one catalogue entry.

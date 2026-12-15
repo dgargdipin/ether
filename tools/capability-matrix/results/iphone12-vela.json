@@ -1,0 +1,23 @@
+{
+  "device": {
+    "id": "iphone12",
+    "model": "iPhone 12",
+    "os": "iOS 18.6.2"
+  },
+  "app": {
+    "name": "Vela",
+    "version": "0.3.3",
+    "build": "3003"
+  },
+  "state": "setup_blocked",
+  "observations": [],
+  "evidence": [
+    "WebDriverAgent timed out while adding the dedicated Ether viewer after the iPhone auto-locked. The phone was released. Vela playback and native capabilities remain unmeasured.",
+    "On retry WebDriverAgent unlocked the screen and launched Vela successfully. It timed out while opening the profile menu before the dedicated viewer was active. No playback request was sent for the test viewer."
+  ],
+  "lab24Retest": {
+    "labBuild": "0.4.0-beta.1-lab.24",
+    "state": "setup_blocked",
+    "detail": "WebDriverAgent unlocked the iPhone and opened the Vela profile and account picker. The lab Add account action did not expose the sign-in code option. The dedicated viewer never became active, so playback and native negotiation remain unmeasured. Vela was stopped and the device claim released."
+  }
+}

@@ -62,6 +62,9 @@ func (b *Broker) Command(ctx context.Context, actor *core.Viewer, id string, cmd
 		if target.ViewerID != v.ID && !owner {
 			return core.ErrUnauthorized
 		}
+		if target.Protocol == "silo" && frontend.SiloControlCommandName(cmd.Kind) == "" {
+			return core.ErrNotAvailable
+		}
 		if cmd.Kind == frontend.CommandSetSubtitle || cmd.Kind == frontend.CommandSetAudio {
 			if err := b.recordTrackCommand(ctx, v, owner, target, cmd); err != nil {
 				return err

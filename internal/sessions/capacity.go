@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -63,8 +64,18 @@ func (b *Broker) recordEncoderFailure(playID string, err error) error {
 
 func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanRequest) context.Context {
 	candidate := copyRequest(req)
+	var decoderProfiles core.ClientCapabilityProfiles
+	if p := candidate.Caps.Profiles; p != nil {
+		decoderProfiles.Codecs = slices.DeleteFunc(slices.Clone(p.Codecs), func(c core.ClientCodecProfile) bool {
+			return !strings.EqualFold(c.MediaType, "video") || len(c.Containers) != 0 || len(c.SubContainers) != 0
+		})
+	}
 	return core.WithSourceDecision(ctx, core.SourceDecision{
 		Options: candidate.Intent.Options,
+		VideoCompatible: func(info core.MediaInfo, caps core.ClientCaps) bool {
+			v := info.Video()
+			return v == nil || profileRestrictions(&decoderProfiles, info, v.Codec, "", -1, caps)
+		},
 		Compatibility: func(info core.MediaInfo, res *core.Resolution, caps core.ClientCaps) core.Decision {
 			request := candidate
 			request.Caps = caps
@@ -94,16 +105,35 @@ func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanReques
 	})
 }
 
-func (b *Broker) recordPlanLimit(viewer *core.Viewer, title *core.Title, caps core.ClientCaps, started time.Time) {
-	b.recordAdmissionAttempt(viewer, title, caps, started, fmt.Errorf("%w: too many playback requests in progress", core.ErrStreamLimit))
+func (b *Broker) withOriginalSource(ctx context.Context, req frontend.PlanRequest) context.Context {
+	selection, ok := core.PlaybackSourceDecision(ctx)
+	if !ok {
+		selection.Options = req.Intent.Options
+	}
+	selection.DirectPlayCheck = func(info core.MediaInfo, caps core.ClientCaps) (string, bool) {
+		request := req
+		request.Caps = caps
+		if err := bindSourceTracks(&request.Intent, info); err != nil {
+			return "", false
+		}
+		// Release estimates are only hints for ranking. Source preflight
+		// and delivery both require the actual probed tracks.
+		info.Estimated = false
+		return "", b.allowsOriginalRuntime(info, request, velaImageSubtitleSeparate(info, request))
+	}
+	return core.WithSourceDecision(ctx, selection)
 }
 
-func (b *Broker) recordAdmissionAttempt(viewer *core.Viewer, title *core.Title, caps core.ClientCaps, started time.Time, err error) {
+func (b *Broker) recordPlanLimit(ctx context.Context, viewer *core.Viewer, title *core.Title, caps core.ClientCaps, started time.Time) {
+	b.recordAdmissionAttempt(ctx, viewer, title, caps, started, fmt.Errorf("%w: too many playback requests in progress", core.ErrStreamLimit))
+}
+
+func (b *Broker) recordAdmissionAttempt(ctx context.Context, viewer *core.Viewer, title *core.Title, caps core.ClientCaps, started time.Time, err error) {
 	if recorder, ok := b.deps.Playback.(interface {
-		NoteRefusedAttempt(*core.User, *core.Title, core.ClientCaps, time.Time, string)
+		NoteRefusedAttempt(context.Context, *core.User, *core.Title, core.ClientCaps, time.Time, error, string)
 	}); ok {
 		if reason := admissionRefusalReason(err); reason != "" {
-			recorder.NoteRefusedAttempt(viewer, title, caps, started, reason)
+			recorder.NoteRefusedAttempt(ctx, viewer, title, caps, started, err, reason)
 		}
 	}
 }

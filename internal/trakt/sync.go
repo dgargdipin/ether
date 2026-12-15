@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,6 +49,8 @@ func isSyncableTraktEvent(ev state.Event) bool {
 	switch ev.Kind {
 	case state.EventCompleted:
 		return ev.Offline && isPlayableTraktKey(ev.Key)
+	case state.EventPlayback:
+		return !ev.Offline && !ev.Imported && isPlayableTraktKey(ev.Key)
 	case state.EventProgress:
 		// A new offline observation can advance recency while keeping the
 		// same resume point or preserving a completed viewing.
@@ -169,20 +172,29 @@ func (c *Client) Scrobble(ctx context.Context, userID int64, key core.RatingKey,
 
 const scrobblePath = "/scrobble/"
 
-func (c *Client) scrobble(ctx context.Context, userID int64, key core.RatingKey, action string, progress float64, link *string) error {
+func (c *Client) scrobble(ctx context.Context, userID int64, key core.RatingKey, action string, progress float64, link *string) (err error) {
+	var status int
+	defer func() {
+		if err != nil {
+			c.log.Warn("trakt scrobble failed", "action", action, "user", userID, "key", key, "progress", progress, "status", status, "err", err)
+		} else {
+			c.log.Debug("trakt scrobble result", "action", action, "user", userID, "key", key, "progress", progress, "status", status)
+		}
+	}()
 	t, err := c.titleFor(ctx, key)
 	if err != nil {
 		return err
 	}
 	kind, payload := payloadFor(t)
 	if kind != "movie" && kind != "episode" {
-		return nil
+		return errors.New("title is not a movie or episode")
 	}
 	payload["progress"] = progress
 	if link != nil && (action == "pause" || action == "stop") {
 		c.recordProgressEcho(ctx, userID, key, *link, action == "pause" || progress < traktWatched, progress)
 	}
-	status, b, err := c.authedForLink(ctx, userID, link, http.MethodPost, scrobblePath+action, payload)
+	var b []byte
+	status, b, err = c.authedForLink(ctx, userID, link, http.MethodPost, scrobblePath+action, payload)
 	if err != nil && status == 0 {
 		return err
 	}
@@ -297,8 +309,14 @@ func (c *Client) AddHistory(ctx context.Context, userID int64, key core.RatingKe
 // SetWatchlist pushes a catalogue movie or show to a linked Trakt account.
 // A disconnected account is intentionally local-only.
 func (c *Client) SetWatchlist(ctx context.Context, userID int64, title core.Title, add bool) (bool, error) {
-	if !c.Connected(ctx, userID) {
+	if !c.Enabled() {
 		return false, nil
+	}
+	if _, err := c.tokensForLink(ctx, userID, nil); err != nil {
+		if errors.Is(err, ErrNotConnected) {
+			return false, nil
+		}
+		return false, err
 	}
 	var group string
 	switch title.Type {
@@ -325,15 +343,26 @@ func (c *Client) SetWatchlist(ctx context.Context, userID int64, title core.Titl
 		return true, fmt.Errorf("trakt watchlist: HTTP %d", status)
 	}
 	var result struct {
+		Added    map[string]int               `json:"added"`
+		Existing map[string]int               `json:"existing"`
+		Deleted  map[string]int               `json:"deleted"`
+		Error    json.RawMessage              `json:"error"`
 		NotFound map[string][]json.RawMessage `json:"not_found"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := json.Unmarshal(body, &result); err != nil || len(result.Error) != 0 {
 		return true, fmt.Errorf("trakt watchlist: invalid response")
 	}
 	for _, entries := range result.NotFound {
 		if len(entries) > 0 {
 			return true, fmt.Errorf("trakt watchlist: title not found")
 		}
+	}
+	if add {
+		if result.Added[group]+result.Existing[group] != 1 {
+			return true, fmt.Errorf("trakt watchlist: unrecognized add result")
+		}
+	} else if count, ok := result.Deleted[group]; !ok || count < 0 || count > 1 {
+		return true, fmt.Errorf("trakt watchlist: unrecognized removal result")
 	}
 	c.invalidateUser(userID)
 	return true, nil
@@ -466,10 +495,9 @@ func (c *Client) stampScrobbleLocked(k scrobbleKey, linkID, action string, watch
 // HandleEvent maps one state event to Trakt calls. Safe to call directly;
 // SubscribeTo + Start give the queued, non-blocking version.
 //
-//   - Timeline progress becomes scrobble start/pause/stop (de-duplicated).
-//     A progress event that crosses the watched threshold sends
-//     scrobble/stop at 100%, which Trakt records as a play, so the
-//     EventCompleted that follows it is not pushed again.
+//   - Live timeline reports become scrobble start/pause/stop (de-duplicated).
+//     A report that crosses the watched threshold sends scrobble/stop at 100%.
+//     EventCompleted sends history only for offline playback.
 //   - Explicit scrobble/unscrobble (mark watched/unwatched) go to
 //     /sync/history and /sync/history/remove.
 //   - Ratings go to /sync/ratings (0 removes the rating).
@@ -495,7 +523,7 @@ func (c *Client) handleEvent(ctx context.Context, ev state.Event) error {
 		return err
 	}
 	switch ev.Kind {
-	case state.EventProgress:
+	case state.EventProgress, state.EventPlayback:
 		k := scrobbleKey{ev.UserID, ev.Key}
 		action := ""
 		switch {
@@ -506,7 +534,7 @@ func (c *Client) handleEvent(ctx context.Context, ev state.Event) error {
 		case ev.State == "paused":
 			action = "pause"
 		case ev.State == "playing" || ev.State == "buffering" || ev.State == "":
-			if ev.Fraction > 0 {
+			if ev.Fraction > 0 || ev.State == "playing" && ev.Duration > 0 {
 				action = "start"
 			}
 		}
@@ -531,7 +559,7 @@ func (c *Client) handleEvent(ctx context.Context, ev state.Event) error {
 			err = c.AddHistory(ctx, ev.UserID, ev.Key, ev.At)
 			c.invalidateUser(ev.UserID)
 		}
-		// Live completions are recorded by the progress event's scrobble/stop.
+		// Live completions are recorded by the timeline report's scrobble/stop.
 	case state.EventScrobble:
 		if !ev.Imported {
 			c.cancelStops(ev.UserID, ev.Key)
@@ -742,7 +770,7 @@ func (c *Client) retryStops(ctx context.Context) {
 		c.evMu.Lock()
 		live := slices.ContainsFunc(c.queue, func(ev state.Event) bool {
 			return ev.UserID == k.user && ev.Key == k.key &&
-				(ev.Kind == state.EventProgress || ev.Kind == state.EventScrobble || ev.Kind == state.EventUnscrobble)
+				(ev.Kind == state.EventProgress || ev.Kind == state.EventPlayback || ev.Kind == state.EventScrobble || ev.Kind == state.EventUnscrobble)
 		})
 		c.evMu.Unlock()
 		if live {
@@ -942,27 +970,34 @@ func (c *Client) resolveTraktTitles(ctx context.Context, items []traktTitle, typ
 		if it.IDs.TMDB == 0 {
 			continue
 		}
-		key := core.MovieKey(it.IDs.TMDB)
-		if typ == core.TypeShow {
-			key = core.ShowKey(it.IDs.TMDB)
-		}
-		if c.catalog != nil {
-			if t, err := c.catalog.Get(ctx, key); err == nil && t != nil {
-				out = append(out, *t)
-				continue
-			}
-		}
-		out = append(out, core.Title{
-			Key: key, Type: typ, Title: it.Title, Year: it.Year,
-			IDs: core.IDs{TMDB: it.IDs.TMDB, IMDB: it.IDs.IMDB, TVDB: it.IDs.TVDB},
-		})
+		title, _ := c.resolveTraktTitle(ctx, it, typ, false)
+		out = append(out, title)
 	}
 	return out
 }
 
-// Recommendations returns Trakt's personalised movie+show recommendations,
-// interleaved, as catalogue titles. Cached like PullHistory. Users who have
-// not connected Trakt get (nil, nil).
+func (c *Client) resolveTraktTitle(ctx context.Context, it traktTitle, typ core.MediaType, strict bool) (core.Title, error) {
+	key := core.MovieKey(it.IDs.TMDB)
+	if typ == core.TypeShow {
+		key = core.ShowKey(it.IDs.TMDB)
+	}
+	if c.catalog != nil {
+		title, err := c.catalog.Get(ctx, key)
+		if err == nil && title != nil {
+			return *title, nil
+		}
+		if strict && err != nil && !errors.Is(err, core.ErrNotFound) {
+			return core.Title{}, errors.New("Trakt watchlist could not load title details")
+		}
+	}
+	return core.Title{
+		Key: key, Type: typ, Title: it.Title, Year: it.Year,
+		IDs: core.IDs{TMDB: it.IDs.TMDB, IMDB: it.IDs.IMDB, TVDB: it.IDs.TVDB},
+	}, nil
+}
+
+// Recommendations returns Trakt's personalised movie and show recommendations,
+// interleaved as catalogue titles and cached like PullHistory.
 func (c *Client) Recommendations(ctx context.Context, userID int64, limit int) ([]core.Title, error) {
 	if limit <= 0 {
 		limit = 20
@@ -1052,33 +1087,139 @@ func (c *Client) Watchlist(ctx context.Context, userID int64, limit int) ([]core
 }
 
 func (c *Client) watchlist(ctx context.Context, userID int64, limit int) ([]core.Title, error) {
-	status, b, err := c.authed(ctx, userID, http.MethodGet, "/sync/watchlist?sort=rank", nil)
+	items, _, err := c.watchlistPage(ctx, userID, "/sync/watchlist?sort=rank")
 	if err != nil {
 		return nil, err
 	}
+	return c.watchlistTitles(ctx, items, limit, false)
+}
+
+// WatchlistSnapshot reads every page advertised by Trakt. A response without
+// pagination headers is the unpaginated watchlist.
+func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.WatchlistSnapshot, error) {
+	var snapshot core.WatchlistSnapshot
+	if !c.Enabled() {
+		return snapshot, ErrNotConnected
+	}
+	const path = "/sync/watchlist?sort=rank"
+	const maxPages = 1000
+	const maxItems = 10000
+	var items []watchlistItem
+	pages, total, pageSize := 0, -1, 0
+	type identity struct {
+		kind core.MediaType
+		ids  traktIDs
+	}
+	seen := map[identity]bool{}
+	for page := 1; ; page++ {
+		pagePath := path
+		if page > 1 {
+			pagePath += "&page=" + strconv.Itoa(page)
+			if pageSize > 0 {
+				pagePath += "&limit=" + strconv.Itoa(pageSize)
+			}
+		}
+		batch, headers, err := c.watchlistPage(ctx, userID, pagePath)
+		if err != nil {
+			return snapshot, err
+		}
+		for _, field := range []struct {
+			name string
+			want *int
+		}{
+			{"X-Pagination-Page-Count", &pages},
+			{"X-Pagination-Item-Count", &total},
+			{"X-Pagination-Limit", &pageSize},
+		} {
+			if raw := headers.Get(field.name); raw != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || (page > 1 && n != *field.want) {
+					return snapshot, errors.New("Trakt watchlist pagination changed")
+				}
+				*field.want = n
+			}
+		}
+		if raw := headers.Get("X-Pagination-Page"); raw != "" && raw != strconv.Itoa(page) {
+			return snapshot, errors.New("Trakt watchlist returned the wrong page")
+		}
+		snapshot.Observed += len(batch)
+		if pages > maxPages || total > maxItems || snapshot.Observed > maxItems {
+			return snapshot, nil
+		}
+		for _, it := range batch {
+			title, kind := it.title()
+			if title == nil || title.IDs == (traktIDs{}) {
+				continue
+			}
+			ids := title.IDs
+			if ids.Trakt != 0 {
+				ids = traktIDs{Trakt: ids.Trakt}
+			}
+			key := identity{kind, ids}
+			if seen[key] {
+				return snapshot, errors.New("Trakt watchlist repeated an item")
+			}
+			seen[key] = true
+		}
+		items = append(items, batch...)
+		if page >= pages {
+			if total >= 0 && total != snapshot.Observed {
+				return snapshot, errors.New("Trakt watchlist did not match its reported total")
+			}
+			break
+		}
+		if len(batch) == 0 {
+			return snapshot, errors.New("Trakt watchlist ended before its last page")
+		}
+	}
+	var err error
+	snapshot.Titles, err = c.watchlistTitles(ctx, items, len(items), true)
+	snapshot.Complete = err == nil
+	return snapshot, err
+}
+
+func (c *Client) watchlistPage(ctx context.Context, userID int64, path string) ([]watchlistItem, http.Header, error) {
+	var headers http.Header
+	status, b, err := c.authedRequest(ctx, userID, nil, http.MethodGet, path, nil, &headers)
+	if err != nil {
+		return nil, nil, err
+	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("trakt watchlist: HTTP %d", status)
+		return nil, nil, fmt.Errorf("Trakt watchlist: HTTP %d", status)
 	}
 	var items []watchlistItem
-	if err := json.Unmarshal(b, &items); err != nil {
-		return nil, fmt.Errorf("trakt watchlist decode: %w", err)
+	if err := json.Unmarshal(b, &items); err != nil || items == nil {
+		return nil, nil, errors.New("Trakt watchlist response is missing a list")
 	}
-	// Keep the user's rank order across movies and shows.
+	return items, headers, nil
+}
+
+func (it watchlistItem) title() (*traktTitle, core.MediaType) {
+	switch strings.ToLower(it.Type) {
+	case "movie":
+		return it.Movie, core.TypeMovie
+	case "show":
+		return it.Show, core.TypeShow
+	default:
+		return nil, ""
+	}
+}
+
+func (c *Client) watchlistTitles(ctx context.Context, items []watchlistItem, limit int, strict bool) ([]core.Title, error) {
 	var out []core.Title
 	for _, it := range items {
 		if len(out) >= limit {
 			break
 		}
-		switch strings.ToLower(it.Type) {
-		case "movie":
-			if it.Movie != nil {
-				out = append(out, c.resolveTraktTitles(ctx, []traktTitle{*it.Movie}, core.TypeMovie)...)
-			}
-		case "show":
-			if it.Show != nil {
-				out = append(out, c.resolveTraktTitles(ctx, []traktTitle{*it.Show}, core.TypeShow)...)
-			}
+		title, typ := it.title()
+		if title == nil || title.IDs.TMDB == 0 {
+			continue
 		}
+		resolved, err := c.resolveTraktTitle(ctx, *title, typ, strict)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, resolved)
 	}
 	return out, nil
 }

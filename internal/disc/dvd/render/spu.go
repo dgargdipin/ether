@@ -42,6 +42,9 @@ func DecodeSPU(data []byte) (*Subpicture, error) {
 	if size == 0 || size > len(data) {
 		size = len(data)
 	}
+	if size < 4 {
+		return nil, fmt.Errorf("render: SPU size %d out of range", size)
+	}
 	data = data[:size]
 	dcsOff := int(binary.BigEndian.Uint16(data[2:]))
 	if dcsOff < 4 || dcsOff >= len(data) {
@@ -104,10 +107,10 @@ func DecodeSPU(data []byte) (*Subpicture, error) {
 					return nil, fmt.Errorf("render: truncated CHG_COLCON")
 				}
 				n := int(binary.BigEndian.Uint16(data[i:]))
-				i += 2 + n
-				if i > len(data) {
+				if n < 2 || n > len(data)-i {
 					return nil, fmt.Errorf("render: truncated CHG_COLCON payload")
 				}
+				i += n
 			default:
 				return nil, fmt.Errorf("render: unknown SPU display command %#x", cmd)
 			}

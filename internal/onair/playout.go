@@ -5,7 +5,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/onair/raster"
 	"github.com/braedonsaunders/ether/internal/onair/scene"
-	"path/filepath"
 )
 
 // Overlay prepares an immutable scene and decoded resources for the playout
@@ -62,35 +61,26 @@ func (s *Service) LiveStatic(ctx context.Context, r core.ClipRequest) bool {
 // ReelSnapshot reads the durable owner clip ordering and conversion states.
 func (s *Service) ReelSnapshot(ctx context.Context, id string) (Reel, error) { return s.Reel(ctx, id) }
 
-// ReelClipPath reads clip metadata and the local master index. A miss is materialized by
-// the background queue, and the caller skips it until a later planning pass.
-func (s *Service) ReelClipPath(ctx context.Context, reelID, clipID string) (string, bool) {
+// PlayablePath is the file paired with this snapshot's duration.
+func (c ReelClip) PlayablePath() string { return c.playablePath }
+
+// HasReelClip identifies clips whose normalized paths are managed by On Air.
+func (s *Service) HasReelClip(reelID, clipID string) bool {
+	_, ok := s.lookupReelClipMeta(reelID, clipID)
+	return ok
+}
+
+// ReelClipPath is the in-memory readiness check for playout planning.
+func (s *Service) ReelClipPath(_ context.Context, reelID, clipID string) (string, bool) {
 	if path, _, ok := s.PeekCachedReelClip(reelID, clipID); ok {
 		return path, true
 	}
-	r, e := s.Reel(ctx, reelID)
-	if e != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	meta, ok := s.reelClipIndex[reelID][clipID]
+	if !ok || meta.Link {
 		return "", false
 	}
-	for _, c := range r.Clips {
-		if c.ID != clipID {
-			continue
-		}
-		if c.Link {
-			path, _, ok := s.PeekCachedReelClip(reelID, clipID)
-			return path, ok
-		}
-		if c.Status != "ready" {
-			continue
-		}
-		s.mu.Lock()
-		ready := s.reelReady[c.ID]
-		s.mu.Unlock()
-		if ready {
-			return filepath.Join(s.o.Dir, "reel-"+c.ID+".mp4"), true
-		}
-		s.enqueue(renderJob{Hash: "reel-" + c.ID, convert: func(ctx context.Context) error { return s.convertClip(ctx, reelID, c) }})
-		break
-	}
-	return "", false
+	path := s.reelReady[clipID]
+	return path, path != ""
 }

@@ -20,6 +20,9 @@ func TestNullablePlexIDMigrationPreservesCredentials(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO auth_delegations VALUES ('cast',41,99999)`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`ALTER TABLE auth_users DROP COLUMN plex_title_derived`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`ALTER TABLE auth_users DROP COLUMN hidden`); err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +35,15 @@ func TestNullablePlexIDMigrationPreservesCredentials(t *testing.T) {
 	if _, err := db.Exec(`ALTER TABLE auth_users RENAME COLUMN allowed_libraries TO allowed_sections`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version=10`); err != nil {
+	if _, err := db.Exec(`ALTER TABLE auth_users DROP COLUMN plex_home_pin`); err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"profile_name", "profile_photo_tag", "profile_photo"} {
+		if _, err := db.Exec(`ALTER TABLE auth_users DROP COLUMN ` + column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version IN (10,11,12,13)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version=6`); err != nil {

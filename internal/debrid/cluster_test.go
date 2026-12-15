@@ -344,7 +344,7 @@ func TestStreamingLeaseBlocksRemoval(t *testing.T) {
 	prov.cached[testHash] = true
 	a := clusterNodeSvc(t, db, hub.Node("a"), prov, time.Now)
 	b := clusterNodeSvc(t, db, hub.Node("b"), prov, time.Now)
-	eng := NewEngine(b, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), BlockSize: testBlock, Logger: b.log})
+	eng := newFixtureEngine(b, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), BlockSize: testBlock, Logger: b.log})
 	ctx := context.Background()
 	raw, err := b.Acquire(ctx, torrentRelease("rel-l"))
 	if err != nil {

@@ -187,7 +187,7 @@ func newTestInstaller(t *testing.T, deb []byte) (*Installer, string) {
 }
 
 func TestInstallerDownloadsAndReuses(t *testing.T) {
-	deb := syntheticDeb(t, []byte("v1"), []byte("GPL-2.0"))
+	deb := syntheticDeb(t, []byte(`<script src="main.jellyfin.bundle.js?build"></script><script src="runtime.bundle.js?build"></script>`), []byte("GPL-2.0"))
 	in, _ := newTestInstaller(t, deb)
 	dir, err := in.Ensure(t.Context())
 	if err != nil {
@@ -251,7 +251,7 @@ func repeat(s string, n int) string {
 }
 
 func TestMarkerRecordsVersionAndSha(t *testing.T) {
-	deb := syntheticDeb(t, []byte("v1"), []byte("GPL-2.0"))
+	deb := syntheticDeb(t, []byte(`<script src="main.jellyfin.bundle.js?build"></script><script src="runtime.bundle.js?build"></script>`), []byte("GPL-2.0"))
 	in, sha := newTestInstaller(t, deb)
 	if _, err := in.Ensure(t.Context()); err != nil {
 		t.Fatal(err)

@@ -10,7 +10,7 @@ import (
 )
 
 type CollectionLayoutDesigner interface {
-	CollectionRows(*core.CollectionPageLayout, time.Time, []core.Title, map[core.RatingKey]time.Time) []core.HomeRow
+	CollectionRows(context.Context, *core.CollectionPageLayout, time.Time, []core.Title, map[core.RatingKey]time.Time) []core.HomeRow
 	CollectionPageFor(context.Context, *core.User, core.HubContext, string, core.RatingKey) (*core.CollectionPageLayout, error)
 }
 
@@ -68,6 +68,6 @@ func (s *Service) OpenCollectionLayout(ctx context.Context, viewer *core.Viewer,
 	if len(titles) == 0 {
 		return result, core.ErrNotFound
 	}
-	rows := s.d.CollectionLayout.CollectionRows(layout, hc.Now, titles, added)
+	rows := s.d.CollectionLayout.CollectionRows(ctx, layout, hc.Now, titles, added)
 	return frontend.CollectionLayout{Collection: col, Rows: rows}, nil
 }

@@ -26,13 +26,15 @@ func (r fallbackHistoryResolver) RecordDeliveredRelease(key core.RatingKey, titl
 
 type keptFixture struct{ vault.Store }
 
-func (keptFixture) Kept(_ context.Context, releases []core.Release) (map[string]bool, error) {
-	kept := make(map[string]bool, len(releases))
-	for _, rel := range releases {
-		kept[rel.ID] = true
+func (keptFixture) Kept(_ context.Context, releases []core.Release) ([]bool, error) {
+	kept := make([]bool, len(releases))
+	for i := range kept {
+		kept[i] = true
 	}
 	return kept, nil
 }
+
+var _ vault.Membership = keptFixture{}
 
 func TestAliensStartupFallbackUsesProfileAndRecordsDeliveredRelease(t *testing.T) {
 	const primary = "Aliens.1986.Special.Edition.Eng.Fre.Ger.Ita.Spa.2160p.BluRay.Hybrid.Remux.DV.HDR.HEVC.Atmos-SGF"

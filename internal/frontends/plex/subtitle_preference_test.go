@@ -93,3 +93,30 @@ func TestPlexSelectionHonoursSubtitleMode(t *testing.T) {
 		t.Fatalf("off %+v", got)
 	}
 }
+
+func TestPlexSignsWithoutLanguageKeepPartialTrack(t *testing.T) {
+	ctx := context.Background()
+	prefs := trackprefs.New(store.OpenTest(t))
+	rules := trackprefs.Default()
+	rules.AudioLanguages, rules.SubtitleLanguages = []string{"en"}, []string{"en"}
+	rules.SubtitleMode = "foreign-only"
+	if err := prefs.PutRules(ctx, 7, rules); err != nil {
+		t.Fatal(err)
+	}
+	srv := testServer(Deps{})
+	srv.setTrackPreferences(prefs)
+	info := core.MediaInfo{Streams: []core.StreamInfo{
+		{Type: "audio", Language: "eng"},
+		{Type: "subtitle", Language: "eng", Codec: "ass", Title: "Femme (Modified)"},
+		{Type: "subtitle", Language: "zxx", Codec: "ass", Title: "Full Dialogue"},
+		{Type: "subtitle", Language: "zxx", Codec: "hdmv_pgs_subtitle", Title: "Official Signs Songs"},
+		{Type: "subtitle", Language: "zxx", Codec: "ass", Title: "Femme (Signs Songs) (Modified)"},
+	}}
+	for _, want := range []int{4, 3} {
+		got := srv.preferredSelection(ctx, &core.User{ID: 7}, core.MovieKey(1), info, "ja", selection{})
+		if !got.subtitleSet || got.subtitle != want {
+			t.Fatalf("selection = %+v, want subtitle %d", got, want)
+		}
+		info.Streams = info.Streams[:want]
+	}
+}

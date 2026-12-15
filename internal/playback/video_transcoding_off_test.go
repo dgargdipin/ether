@@ -21,6 +21,39 @@ func (r realDecideTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, 
 
 func (r realDecideTranscoder) VideoTranscodingOff() bool { return r.videoOff }
 
+func TestVelaOriginalDecodersPassProbedVideoCopyCheck(t *testing.T) {
+	manager := &Manager{}
+	caps := core.ClientCaps{
+		Protocol: "vela", Product: "Vela", Platform: "web", NoVideoTranscode: true,
+		VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, Containers: []string{"mp4"},
+		OriginalPlayback: &core.OriginalPlaybackCapabilities{
+			Version: 1, Range: true, DemuxContainers: []string{"mkv"},
+			VideoDecoders: []string{"hevc", "av1"}, AudioDecoders: []string{"aac"},
+		},
+	}
+	for _, codec := range []string{"hevc", "av1"} {
+		t.Run(codec, func(t *testing.T) {
+			info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+				{Type: "video", Codec: codec, Width: 3840, Height: 2160},
+				{Type: "audio", Codec: "aac", Index: 1},
+			}}
+			if d, needs := manager.probedNeedsVideoTranscode(info, caps); needs || d.Kind != core.DecisionDirectPlay {
+				t.Fatalf("probed 4K %s = %+v, needs encode %t, want direct play", codec, d, needs)
+			}
+			limited := caps
+			limited.MaxHeight = 1080
+			if d, needs := manager.probedNeedsVideoTranscode(info, limited); !needs {
+				t.Fatalf("probed 4K %s with 1080p limit = %+v, want encode", codec, d)
+			}
+			unsupported := caps
+			unsupported.OriginalPlayback = nil
+			if d, needs := manager.probedNeedsVideoTranscode(info, unsupported); !needs {
+				t.Fatalf("probed 4K %s without declared decoder = %+v, want encode", codec, d)
+			}
+		})
+	}
+}
+
 func TestVideoTranscodingOffSkipsProbedEncodeCandidateAndFailsClearly(t *testing.T) {
 	hevcRelease := mkv("HEVC", 100_000, 100*time.Second)
 	hevcRelease.Codec = "hevc"

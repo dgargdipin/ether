@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,9 +19,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
-// host implements Host for one plugin. Grants are re-read on every call,
-// so a revoke takes effect mid-call. Writes are journalled with their
-// inverse; in shadow mode they are recorded without applying.
+// host implements Host for one plugin. Every call checks authorization
+// against the current revision. Writes are journalled with their inverse;
+// in shadow mode they are recorded without applying.
 type host struct {
 	m      *Manager
 	plugin string
@@ -29,9 +30,17 @@ type host struct {
 type readOnlyToolContextKey struct{}
 
 func (h *host) requireWritableToolContext(ctx context.Context) error {
+	return h.rejectReadOnlyTool(ctx, "write")
+}
+
+func (h *host) requireToolNetwork(ctx context.Context) error {
+	return h.rejectReadOnlyTool(ctx, "make outbound requests")
+}
+
+func (h *host) rejectReadOnlyTool(ctx context.Context, action string) error {
 	if readOnly, _ := ctx.Value(readOnlyToolContextKey{}).(bool); readOnly {
 		h.noteDenied("read-only tool")
-		return fmt.Errorf("%w: read-only tool cannot write", ErrPermissionDenied)
+		return fmt.Errorf("%w: read-only tool cannot %s", ErrPermissionDenied, action)
 	}
 	return nil
 }
@@ -88,6 +97,9 @@ func (h *host) KVGet(ctx context.Context, key string) ([]byte, bool, error) {
 }
 
 func (h *host) KVPut(ctx context.Context, key string, value []byte) error {
+	if err := h.requireWritableToolContext(ctx); err != nil {
+		return err
+	}
 	r, _, err := h.record(ctx)
 	if err != nil {
 		return err
@@ -107,6 +119,9 @@ func (h *host) KVPut(ctx context.Context, key string, value []byte) error {
 }
 
 func (h *host) KVDelete(ctx context.Context, key string) error {
+	if err := h.requireWritableToolContext(ctx); err != nil {
+		return err
+	}
 	if _, _, err := h.record(ctx); err != nil {
 		return err
 	}
@@ -179,6 +194,10 @@ func (h *host) SecretGet(ctx context.Context, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return h.secretFromSettings(ctx, name, row)
+}
+
+func (h *host) secretFromSettings(ctx context.Context, name string, row settingsRow) (string, error) {
 	if stored, ok := row.Secrets[name]; ok && stored != "" {
 		return h.m.store.openSecret(h.plugin, name, stored)
 	}
@@ -281,7 +300,9 @@ func (m *Manager) AllowNetworkHost(ctx context.Context, pluginID, hostName strin
 		h.noteDenied("network")
 		return false
 	}
-	if hostAllowed(r.Manifest.Ether.Permissions.Network, hostName) ||
+	network := r.Manifest.Ether.Permissions.Network
+	local := IsLocalNetworkHost(hostName)
+	if (!local && (hostAllowed(network, hostName) || localListCoversHost(network, hostName))) ||
 		g.allowsLocalHostName(hostName) ||
 		(DeclaresOperatorHosts(r.Manifest) && g.allowsOperatorHostName(hostName)) {
 		return true
@@ -290,12 +311,57 @@ func (m *Manager) AllowNetworkHost(ctx context.Context, pluginID, hostName strin
 		m.noteBlockedOperatorHost(ctx, pluginID, hostName)
 		return false
 	}
-	if IsLocalNetworkHost(hostName) {
+	if local {
 		m.noteBlockedLocalHost(ctx, pluginID, hostName)
 		return false
 	}
 	h.noteDenied("network")
 	return false
+}
+
+// ArtworkNetworkPolicy authorizes artwork fetches and their redirects for a
+// plugin. Granted hosts use the plugin's trusted local/operator transport;
+// public artwork origins and public CDN redirects (for example Cover Art
+// Archive -> archive.org -> *.archive.org or Deezer API -> dzcdn.net) use the
+// public-only transport so private/local hosts always require an explicit grant.
+func (m *Manager) ArtworkNetworkPolicy(ctx context.Context, pluginID, artworkURL string) (string, func(context.Context, *url.URL) (context.Context, error), error) {
+	h := &host{m: m, plugin: pluginID}
+	r, g, err := h.record(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	if r.Shadow || g.revoked("network") {
+		return "", nil, ErrPermissionDenied
+	}
+	var network []string
+	var operator bool
+	var trusted []string
+	if r.Manifest.Ether != nil {
+		network = r.Manifest.Ether.Permissions.Network
+		operator = DeclaresOperatorHosts(r.Manifest)
+		trusted = trustedFetchHosts(r.Manifest, g)
+	}
+	scope, err := json.Marshal([][]string{{pluginID}, network, g.LocalHosts, g.OperatorHosts})
+	if err != nil {
+		return "", nil, err
+	}
+	return string(scope), func(ctx context.Context, u *url.URL) (context.Context, error) {
+		if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || m.CheckIndexerNetwork(u.Hostname()) != nil {
+			return ctx, ErrPermissionDenied
+		}
+		ctx = safefetch.WithoutMediaURLPolicy(ctx)
+		ctx = safefetch.WithTrustedOriginFor(ctx, "", u.String())
+		if networkAllowedURL(network, u) || g.allowsLocalURL(u) || (operator && g.allowsOperatorURL(u)) {
+			return safefetch.WithTrustedHosts(ctx, trusted), nil
+		}
+		// Ungranted local/LAN/IP hosts are refused immediately; public artwork
+		// origins and public CDN redirects use the public-only transport, which
+		// still blocks private and non-public IPs at DNS and dial time.
+		if IsLocalNetworkHost(u.Hostname()) {
+			return ctx, ErrPermissionDenied
+		}
+		return safefetch.WithTrustedHosts(ctx, nil), nil
+	}, nil
 }
 
 type liveStreamNetworkError struct {
@@ -328,6 +394,7 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 		h.noteDenied("network")
 		return ctx, false, blocked
 	}
+	ctx = safefetch.WithoutMediaURLPolicy(ctx)
 	ctx = safefetch.WithTrustedOriginFor(ctx, "", u.String())
 	if r.Manifest.IsStremioOnly() {
 		if r.SourceKind != "url" || r.SourceURL == "" {
@@ -482,6 +549,9 @@ func (h *host) openFetch(ctx context.Context, req FetchRequest) (*http.Response,
 }
 
 func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts fetchOptions) (*http.Response, error) {
+	if err := h.requireToolNetwork(ctx); err != nil {
+		return nil, err
+	}
 	r, g, err := h.record(ctx)
 	if err != nil {
 		return nil, err
@@ -549,6 +619,14 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 		base = h.m.client
 	}
 	client := *base
+	row, err := h.m.store.requestSettings(ctx, h.plugin)
+	if err != nil {
+		return nil, err
+	}
+	shareLimits := configuredShareLimits(row, runtimeContentSettings(r, row))
+	if len(shareLimits) > 0 {
+		client.Transport = shareHTTPTransport{base: client.Transport, limiter: &h.m.shareRequests, plugin: h.plugin, limits: shareLimits}
+	}
 	if _, ok := ctx.Deadline(); ok {
 		client.Timeout = 0
 	}
@@ -571,7 +649,8 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	previousRedirect := client.CheckRedirect
 	release := func() {}
 	acquire := func(ctx context.Context, target *url.URL) error {
-		if !opts.applyHostLimit || h.m.fetchHosts == nil {
+		release = func() {}
+		if !opts.applyHostLimit || h.m.fetchHosts == nil || shareLimits[fetchHostKey(target.String())] > 0 {
 			return nil
 		}
 		var err error
@@ -584,6 +663,12 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	}
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		lastURL = next.URL
+		initial := via[0]
+		if shareLimits[fetchHostKey(initial.URL.String())] > 0 &&
+			strings.HasPrefix(strings.ToLower(initial.Header.Get("Authorization")), "basic ") &&
+			!safefetch.SameOrigin(initial.URL.String(), next.URL.String()) {
+			return fmt.Errorf("%w: the file address changed to another share", safefetch.ErrBlocked)
+		}
 		if err := h.m.CheckIndexerNetwork(next.URL.Hostname()); err != nil {
 			return err
 		}
@@ -653,9 +738,7 @@ const (
 )
 
 func (h *host) HTTPFetch(ctx context.Context, req FetchRequest) (FetchResponse, error) {
-	return h.fetchOne(ctx, req, nil, func(r FetchRequest, respBytes int64) {
-		h.noteFetchTraffic(ctx, r, respBytes)
-	})
+	return h.fetchOne(ctx, req, nil)
 }
 
 func (h *host) catalogCheck(ctx context.Context) (Record, error) {
@@ -703,7 +786,7 @@ func (h *host) ViewerGranted(ctx context.Context) (json.RawMessage, error) {
 	if h.m.deps.Backends.ViewerNames == nil {
 		return nil, ErrUnavailable
 	}
-	return h.m.deps.Backends.ViewerNames(ctx, g.Viewers)
+	return h.m.deps.Backends.ViewerNames(ctx, slices.Clone(g.Viewers))
 }
 
 func (h *host) ViewerHistory(ctx context.Context, viewerID int64, limit, offset int) (json.RawMessage, error) {
@@ -1029,18 +1112,4 @@ func (h *host) Log(ctx context.Context, level, msg string, attrs map[string]any)
 	}
 	h.m.store.addLog(ctx, h.plugin, line)
 	return nil
-}
-
-func (h *host) noteFetchTraffic(ctx context.Context, req FetchRequest, size int64) {
-	u, err := url.Parse(req.URL)
-	if err != nil {
-		return
-	}
-	h.m.healthMu.Lock()
-	defer h.m.healthMu.Unlock()
-	if hh, err := h.m.store.health(ctx, h.plugin); err == nil {
-		hh.Observed[u.Hostname()]++
-		hh.EgressBytes += size + int64(len(req.Body))
-		_ = h.m.store.putHealth(ctx, h.plugin, hh)
-	}
 }

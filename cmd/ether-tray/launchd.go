@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // serviceLabel is the launchd label of the server (not the tray login item).
@@ -81,7 +83,7 @@ func explainStartFailure(err error, disabled bool) (string, bool) {
 	}
 	msg = strings.TrimSpace(msg)
 	if len(msg) > 140 {
-		msg = msg[:137] + "..."
+		msg = textclip.Bytes(msg, 137) + "..."
 	}
 	if msg == "" {
 		return "Couldn't start the server.", false

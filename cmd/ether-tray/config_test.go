@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/service"
 )
 
 func TestTrayFollowsChangedServerPort(t *testing.T) {
@@ -50,16 +51,16 @@ func TestLocalBaseURLWithoutPrivateConfig(t *testing.T) {
 		}
 		return "http://127.0.0.1:32450", nil
 	}
-	if got := localBaseURL(dir, "", published); got != "http://127.0.0.1:32450" {
+	if got := discoverLocalEndpoints(context.Background(), dir, nil, published).ConsoleURL; got != "http://127.0.0.1:32450" {
 		t.Fatalf("protected configuration fallback = %s", got)
 	}
-	if got := localBaseURL(dir, "http://localhost:32500/", func(string) (string, error) {
+	if got := (&app{overrideStatus: NewStatusClient("http://localhost:32500/", nil), resolveLocal: func(context.Context) service.LocalEndpoints {
 		t.Fatal("explicit URL must bypass discovery")
-		return "", nil
-	}); got != "http://localhost:32500" {
+		return service.LocalEndpoints{}
+	}}).currentBaseURL(); got != "http://localhost:32500" {
 		t.Fatal(got)
 	}
-	if got := localBaseURL(dir, "", func(string) (string, error) { return "", errors.New("not published") }); got != defaultBaseURL {
+	if got := discoverLocalEndpoints(context.Background(), dir, nil, func(string) (string, error) { return "", errors.New("not published") }).ConsoleURL; got != defaultBaseURL {
 		t.Fatal(got)
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
@@ -81,7 +82,9 @@ func TestTrayStatusFollowsPublishedEndpoint(t *testing.T) {
 	defer oldServer.Close()
 	defer movedServer.Close()
 	base := oldServer.URL
-	a := &app{baseURL: oldServer.URL, status: NewStatusClient(oldServer.URL, oldServer.Client()), resolveBaseURL: func() string { return base }}
+	a := &app{baseURL: oldServer.URL, status: NewStatusClient(oldServer.URL, oldServer.Client()), resolveLocal: func(context.Context) service.LocalEndpoints {
+		return service.LocalEndpoints{MainURL: base, ConsoleURL: base}
+	}}
 	if st, err := a.pollStatus(context.Background()); err != nil || st.MachineID != "old-port" {
 		t.Fatalf("before: %+v %v", st, err)
 	}

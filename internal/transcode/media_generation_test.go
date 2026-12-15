@@ -50,6 +50,16 @@ func TestHLSMediaGeneration(t *testing.T) {
 						t.Fatalf("obsolete URI served: %d", w.Code)
 					}
 				}
+				if len(previous) > 0 {
+					w := httptest.NewRecorder()
+					r := httptest.NewRequest("GET", "/removed-rung/"+previous[0], nil)
+					if s.CheckHLSMediaGeneration(w, r, "../master.m3u8") ||
+						w.Code != http.StatusGone ||
+						w.Header().Get("X-Ether-Playback-Error") != "media_generation_expired" ||
+						!strings.Contains(w.Header().Get("Link"), "<../master.m3u8>") {
+						t.Fatalf("obsolete resource without a replacement hint: %d %v", w.Code, w.Header())
+					}
+				}
 				for _, n := range []int{0, InitSegment} {
 					if n == InitSegment && !hasInitSegment(container) {
 						continue

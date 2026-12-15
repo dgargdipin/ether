@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestFolderHashCacheAndCancellation(t *testing.T) {
@@ -36,14 +38,28 @@ func TestFolderHashCacheAndCancellation(t *testing.T) {
 		t.Fatal(first)
 	}
 	// A cache hit must not try to store another digest, even across host instances.
-	if _, err := env.m.store.db.Exec(`CREATE TRIGGER reject_hash_write BEFORE INSERT ON plugins_hash_cache BEGIN SELECT RAISE(FAIL, 'unexpected rehash'); END`); err != nil {
+	db := env.m.store.db
+	createTrigger := `CREATE TRIGGER reject_hash_write BEFORE INSERT ON plugins_hash_cache
+		BEGIN SELECT RAISE(FAIL, 'unexpected rehash'); END`
+	dropTrigger := `DROP TRIGGER reject_hash_write`
+	if store.DialectOf(db) == store.Postgres {
+		if _, err := db.ExecContext(ctx, `CREATE FUNCTION reject_hash_write_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE EXCEPTION 'unexpected rehash'; END;
+		$$`); err != nil {
+			t.Fatal(err)
+		}
+		createTrigger = `CREATE TRIGGER reject_hash_write BEFORE INSERT ON plugins_hash_cache
+			FOR EACH ROW EXECUTE FUNCTION reject_hash_write_fn()`
+		dropTrigger += ` ON plugins_hash_cache`
+	}
+	if _, err := db.ExecContext(ctx, createTrigger); err != nil {
 		t.Fatal(err)
 	}
 	cached, err := env.m.HostFor(rec.ID).FoldersHash(ctx, root, "small")
 	if err != nil || cached != first {
 		t.Fatalf("cache: %+v %v", cached, err)
 	}
-	if _, err := env.m.store.db.Exec(`DROP TRIGGER reject_hash_write`); err != nil {
+	if _, err := db.ExecContext(ctx, dropTrigger); err != nil {
 		t.Fatal(err)
 	}
 	// Changed metadata invalidates the cached result.

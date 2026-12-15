@@ -138,6 +138,8 @@ func TestLowBufferHonoursGraceBeforeRecovering(t *testing.T) {
 	h.clock.Advance(14 * time.Second)
 	feedFetches(s, 10, 64<<10, 200*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
+	h.clock.Advance(time.Second)
+	feedFetches(s, 1, 64<<10, 200*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
 	select {
 	case <-f.swapC:
@@ -472,6 +474,8 @@ func TestBuiltBufferDrainingDryRecoversInsideGrace(t *testing.T) {
 	h.clock.Advance(8 * time.Second) // t=12s (< 20s SpeedGrace, >= 6s span from t=4s)
 	feedFetches(s, 6, 64<<10, 300*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
+	h.clock.Advance(time.Second)
+	feedFetches(s, 1, 64<<10, 300*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
 	select {
 	case <-f.swapC:
@@ -580,6 +584,9 @@ func TestSourceDeliveryObserverIgnoresConsumerPacingAndReportsBurstAndStall(t *t
 	src.set(core.SourceDelivery{Bytes: 52_500_000, Fetches: 80, Busy: 22 * time.Second, Parallel: 8, InFlight: 8})
 	feedFetches(s, 4, 64<<10, 400*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
+	h.clock.Advance(time.Second)
+	src.set(core.SourceDelivery{Bytes: 52_750_000, Fetches: 81, Busy: 23 * time.Second, Parallel: 8, InFlight: 8})
+	feedFetches(s, 1, 64<<10, 400*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
 
 	obs.mu.Lock()

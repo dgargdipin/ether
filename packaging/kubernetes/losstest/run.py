@@ -5,7 +5,8 @@ Required: url, tokenFile, ratingKey, hlsplay, role, action, phase.
 Pod deletion additionally requires kubeconfig, namespace, pod. Other actions
 require lossArgv and restoreArgv; use immutable IDs from the multihost inventory.
 Optional producerEvidence names a JSON file from a trusted observer containing
-{session, generation, segmentIndex, producedAt} rows (UTC RFC3339). Client receipt
+{session, generation, segmentIndex, producedAt} rows (UTC RFC3339). An optional
+sha256 binds a row to the received bytes. Client receipt
 latency is reported separately and never called server production interruption.
 """
 import argparse
@@ -28,15 +29,18 @@ def parsed(s):
 
 
 def control_summary(controls):
-    terminal_stop = bool(controls) and controls[-1].get('Kind') == 'stop'
+    def completed(attempt):
+        status = attempt.get('Status')
+        return isinstance(status, int) and 200 <= status < 300 and not attempt.get('Error')
+
     stops = [attempt for attempt in controls if attempt.get('Kind') == 'stop']
     status = stops[-1].get('Status') if stops else None
-    failed = sum(not 200 <= attempt.get('Status', 0) < 300 for attempt in controls)
+    failed = sum(not completed(attempt) for attempt in controls)
     clean = bool(controls) and failed == 0
+    stop_passed = bool(stops) and controls[-1] is stops[-1] and completed(stops[-1])
     return {'stopStatus': status, 'failedRequests': failed, 'requests': len(controls),
-            'stopPassed': terminal_stop and status is not None and 200 <= status < 300,
-            'allRequestsPassed': clean,
-            'passed': clean and terminal_stop and status is not None and 200 <= status < 300}
+            'stopPassed': stop_passed, 'allRequestsPassed': clean,
+            'passed': clean and stop_passed}
 
 
 def media_control_passed(media_passed, action_succeeded, control):
@@ -45,14 +49,49 @@ def media_control_passed(media_passed, action_succeeded, control):
 
 def qualify_reference(path):
     report = json.loads(Path(path).read_text())
-    required = ('IDRStart', 'ClosedGOP', 'PTSContinuity', 'CleanDecode', 'AudioContinuity', 'GridDurations')
+    required = ('IndependentValidation', 'Operational')
     checks = report.get('Continuity', {}).get('Report', {})
     failed = [name for name in required if checks.get(name, {}).get('Pass') is not True]
     controls = [a for a in report.get('Attempts', []) if a.get('Kind') in ('timeline', 'stop')]
     if (report.get('PlaybackPassed') is not True or failed
             or not control_summary(controls)['passed']):
-        raise ValueError('reference qualification failed before launch: '+(', '.join(failed) or 'playback/control'))
+        raise ValueError('reference qualification failed before launch: '+('independent media checks' if failed else 'playback/control'))
     return report
+
+
+
+def recovery_seconds(player, kill):
+    snapshot = player.get('ProducerEvidence') or {}
+    if not snapshot.get('sha256') or snapshot.get('error') or snapshot.get('unresolvedIndices'):
+        return None
+    try:
+        start = parsed(player['StartedAt'])
+        end = start + player['ElapsedSeconds']
+        if not start <= kill <= end:
+            return None
+        received = {s['Index']: s for s in player.get('Segments') or []}
+        before, after = [], []
+        for row in snapshot.get('resolved') or []:
+            segment = received.get(row['segmentIndex'])
+            if (row['session'] != player['Session'] or not segment
+                    or not row['generation'] or row['generation'] != segment['Generation']
+                    or (row.get('sha256') and row['sha256'] != segment['SHA256'])
+                    or not row.get('producedAt')):
+                continue
+            production = parsed(row['producedAt'])
+            receipt = parsed(segment['ReceivedAt'])
+            if not start <= production <= receipt <= end:
+                continue
+            if production < kill:
+                before.append(row['generation'])
+            else:
+                after.append((production, row['generation']))
+        if not before:
+            return None
+        previous = max(before)
+        return min((production - kill for production, generation in after if generation > previous), default=None)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 def boundary_ready(path, session, index, segments):
@@ -413,28 +452,15 @@ def run(c, out):
                 receipts = [parsed(s['ReceivedAt']) for s in p.get('Segments') or [] if parsed(s['ReceivedAt']) >= kill]
                 if receipts:
                     report['clientFirstPostLossReceiptSeconds'] = min(receipts)-kill
-                if c.get('producerEvidence') and Path(c['producerEvidence']).exists():
-                    evidence = Path(c['producerEvidence'])
-                    try:
-                        rows = json.loads(evidence.read_text())
-                        if not isinstance(rows, list):
-                            raise ValueError('observer rows must be an array')
-                        for row in rows:
-                            parsed(row['producedAt'])
-                            if not isinstance(row['generation'], int) or not isinstance(row['session'], str):
-                                raise ValueError('invalid observer row')
-                    except (OSError, ValueError, TypeError, KeyError):
-                        rows = []
-                        report['producerEvidenceError'] = 'unreadable observer evidence'
-                    before = [r for r in rows if r['session'] == session and parsed(r['producedAt']) < kill]
-                    after = [r for r in rows if r['session'] == session and parsed(r['producedAt']) >= kill]
-                    # Only a trusted observer can associate a new encoder generation
-                    # with server production. Unchanged generations don't prove recovery.
-                    recovered = [r for r in after if before and r['generation'] > max(x['generation'] for x in before)]
-                    if recovered:
-                        report['serverInterruptionSeconds'] = min(parsed(r['producedAt']) for r in recovered)-kill
-                        report['serverInterruptionVerified'] = True
-                    report['producerEvidenceSHA256'] = hashlib.sha256(evidence.read_bytes()).hexdigest()
+                snapshot = p.get('ProducerEvidence') or {}
+                if snapshot.get('error'):
+                    report['producerEvidenceError'] = snapshot['error']
+                if snapshot.get('sha256'):
+                    report['producerEvidenceSHA256'] = snapshot['sha256']
+                recovery = recovery_seconds(p, kill)
+                if recovery is not None:
+                    report['serverInterruptionSeconds'] = recovery
+                    report['serverInterruptionVerified'] = True
             report['passed'] = (media_control_passed(p.get('Outcome') == 'passed', report['actionSucceeded'], report['control'])
                                 and (action == 'none' or report['killAt'] is not None)
                                 and report.get('restored', True) and 'error' not in report

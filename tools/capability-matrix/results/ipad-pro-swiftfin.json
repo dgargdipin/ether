@@ -1,0 +1,443 @@
+{
+  "device": {
+    "id": "ipad-pro",
+    "model": "iPad13,8",
+    "os": "iPadOS 27.2.1"
+  },
+  "app": {
+    "name": "Swiftfin",
+    "version": "1.7.1",
+    "build": "2"
+  },
+  "protocol": "jellyfin",
+  "observations": [
+    {
+      "clip": "Audio - AAC.mkv",
+      "clipSha256": "24811f789159c1cf961db45e201756357a74fb3d8892510a55291d77110d921e",
+      "observedAt": "2026-12-10T20:22:27.559-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "request": {
+        "deviceProfile": null
+      },
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "On-device screenshots show the frame counter advancing from 65 to 172 with the expected test pattern.",
+        "Thread storage: capability-evidence/ipad-swiftfin-aac-early.png and ipad-swiftfin-aac-later.png."
+      ]
+    },
+    {
+      "clip": "HEVC HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T20:41:38.701-05:00",
+      "state": "plays",
+      "picture": "Advancing HDR10 source pattern; HDR display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The gray steps visibly advanced between captures.",
+        "Thread storage: capability-evidence/ipad-swiftfin-hevc-hdr10-a.png and ipad-swiftfin-hevc-hdr10-b.png."
+      ]
+    },
+    {
+      "clip": "Subtitles - SRT.mkv",
+      "observedAt": "2026-12-10T20:43:47.897-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "English SubRip rendered after turning subtitles on",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The rendered cue reads \u201cSubtitles are visible.\u201d",
+        "Thread storage: capability-evidence/ipad-swiftfin-srt-rendered.png."
+      ]
+    },
+    {
+      "clip": "AV1 HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T20:45:39.746-05:00",
+      "state": "load_failed",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "Swiftfin displayed \u201cUnable to load this item.\u201d Ether ended the matching playback session without delivering bytes. Decoder support remains unverified.",
+        "Thread storage: capability-evidence/ipad-swiftfin-av1-hdr10-load-error.png."
+      ]
+    },
+    {
+      "clip": "Subtitles - ASS.mkv",
+      "observedAt": "2026-12-10T20:44:22.063-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "unverified",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-swiftfin-subtitles-ass-a.png and ipad-swiftfin-subtitles-ass-b.png."
+      ]
+    },
+    {
+      "clip": "Subtitles - PGS.mkv",
+      "observedAt": "2026-12-10T20:44:48.086-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "unverified",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-swiftfin-subtitles-pgs-a.png and ipad-swiftfin-subtitles-pgs-b.png."
+      ]
+    },
+    {
+      "clip": "Subtitles - VobSub.mkv",
+      "observedAt": "2026-12-10T20:45:14.220-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "unverified",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-swiftfin-subtitles-vobsub-a.png and ipad-swiftfin-subtitles-vobsub-b.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 8.4 in MP4.mp4",
+      "observedAt": "2026-12-10T20:47:53.267-05:00",
+      "state": "plays",
+      "picture": "Advancing source frames; Dolby Vision display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-swiftfin-dolby-vision-profile-8-4-in-mp4-a.png and ipad-swiftfin-dolby-vision-profile-8-4-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - TrueHD Atmos.mkv",
+      "observedAt": "2026-12-10T20:48:18.796-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original TrueHD Atmos track delivered; device muted, render mode unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-swiftfin-audio-truehd-atmos-a.png and ipad-swiftfin-audio-truehd-atmos-b.png."
+      ]
+    },
+    {
+      "clip": "AV1 HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T21:00:38.947-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "request": {
+        "method": "POST",
+        "path": "/Items/0000000000000001001ff973cafa800d/PlaybackInfo",
+        "query": {},
+        "mediaSourceId": "45cfde43-ef3e-4f1b-bf07-84e63b2d08d6",
+        "autoOpenLiveStream": true,
+        "deviceProfile": {
+          "CodecProfiles": [
+            {
+              "Codec": "h264",
+              "Conditions": [
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsAnamorphic",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoProfile",
+                  "Value": "high|high 10|main|baseline|constrained baseline"
+                },
+                {
+                  "Condition": "LessThanEqual",
+                  "IsRequired": false,
+                  "Property": "VideoLevel",
+                  "Value": "80"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": true,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR"
+                }
+              ],
+              "Type": "Video"
+            },
+            {
+              "Codec": "hevc",
+              "Conditions": [
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsAnamorphic",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoProfile",
+                  "Value": "main|main 10"
+                },
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsInterlaced",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": true,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR|HLG|HDR10|HDR10Plus|DOVI|DOVIWithHLG|DOVIWithHDR10|DOVIWithHDR10Plus"
+                }
+              ],
+              "Type": "Video"
+            },
+            {
+              "Codec": "av1",
+              "Conditions": [
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsAnamorphic",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsInterlaced",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": true,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR|HLG|HDR10|HDR10Plus"
+                }
+              ],
+              "Type": "Video"
+            },
+            {
+              "Codec": "vp9",
+              "Conditions": [
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsAnamorphic",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsInterlaced",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": true,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR|HLG|HDR10|HDR10Plus"
+                }
+              ],
+              "Type": "Video"
+            }
+          ],
+          "DirectPlayProfiles": [
+            {
+              "AudioCodec": "aac,ac3,alac,amr_nb,amr_wb,dts,dts_hd,eac3,flac,mp1,mp2,mp3,opus,pcm_alaw,pcm_bluray,pcm_dvd,pcm_mulaw,pcm_s16be,pcm_s16le,pcm_s24be,pcm_s24le,pcm_u8,truehd,vorbis,wmalossless,wmapro,wmav1,wmav2",
+              "Container": "aac,ac3,aiff,amr,asf,caf,eac3,flac,m4a,m4b,mka,mkv,mov,mp3,mp4,oga,ogg,opus,wav,webm",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "aac,ac3,alac,amr_nb,amr_wb,dts,dts_hd,eac3,flac,mp1,mp2,mp3,opus,pcm_alaw,pcm_bluray,pcm_dvd,pcm_mulaw,pcm_s16be,pcm_s16le,pcm_s24be,pcm_s24le,pcm_u8,truehd,vorbis,wmalossless,wmapro,wmav1,wmav2",
+              "Container": "avi,flv,m4v,mkv,mov,mp4,mpegts,ts,3g2,3gp,webm",
+              "Type": "Video",
+              "VideoCodec": "ffv1,flv1,h263,h264,hevc,mjpeg,mpeg1video,mpeg2video,mpeg4,prores,vc1,vp8,vp9,wmv1,wmv2,wmv3"
+            }
+          ],
+          "MaxStaticBitrate": 119184125,
+          "MaxStreamingBitrate": 119184125,
+          "SubtitleProfiles": [
+            {
+              "Format": "ass",
+              "Method": "Embed"
+            },
+            {
+              "Format": "cc_dec",
+              "Method": "Embed"
+            },
+            {
+              "Format": "dvbsub",
+              "Method": "Embed"
+            },
+            {
+              "Format": "dvdsub",
+              "Method": "Embed"
+            },
+            {
+              "Format": "mov_text",
+              "Method": "Embed"
+            },
+            {
+              "Format": "mpl2",
+              "Method": "Embed"
+            },
+            {
+              "Format": "pgssub",
+              "Method": "Embed"
+            },
+            {
+              "Format": "ssa",
+              "Method": "Embed"
+            },
+            {
+              "Format": "subrip",
+              "Method": "Embed"
+            },
+            {
+              "Format": "vtt",
+              "Method": "Embed"
+            },
+            {
+              "Format": "xsub",
+              "Method": "Embed"
+            },
+            {
+              "Format": "subrip",
+              "Method": "External"
+            },
+            {
+              "Format": "ass",
+              "Method": "External"
+            },
+            {
+              "Format": "ssa",
+              "Method": "External"
+            },
+            {
+              "Format": "vtt",
+              "Method": "External"
+            },
+            {
+              "Format": "dvbsub",
+              "Method": "Encode"
+            },
+            {
+              "Format": "dvdsub",
+              "Method": "Encode"
+            },
+            {
+              "Format": "pgssub",
+              "Method": "Encode"
+            },
+            {
+              "Format": "vtt",
+              "Method": "Encode"
+            },
+            {
+              "Format": "xsub",
+              "Method": "Encode"
+            }
+          ],
+          "TranscodingProfiles": [
+            {
+              "AudioCodec": "mp3",
+              "BreakOnNonKeyFrames": false,
+              "Container": "mp3",
+              "Context": "Streaming",
+              "CopyTimestamps": false,
+              "EnableAudioVbrEncoding": true,
+              "EnableMpegtsM2TsMode": false,
+              "EnableSubtitlesInManifest": false,
+              "EstimateContentLength": false,
+              "Protocol": "http",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "aac,ac3,alac,dts,eac3,flac,mp3,opus",
+              "BreakOnNonKeyFrames": true,
+              "Container": "mp4",
+              "Context": "Streaming",
+              "CopyTimestamps": false,
+              "EnableAudioVbrEncoding": true,
+              "EnableMpegtsM2TsMode": false,
+              "EnableSubtitlesInManifest": false,
+              "EstimateContentLength": false,
+              "MaxAudioChannels": "8",
+              "MinSegments": 2,
+              "Protocol": "hls",
+              "Type": "Video",
+              "VideoCodec": "h264,hevc,vp9"
+            }
+          ]
+        }
+      },
+      "response": {
+        "httpStatus": 200,
+        "errorCode": "NoCompatibleStream",
+        "mediaSourceCount": 0,
+        "streamRequestObserved": false
+      },
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The captured DirectPlayProfiles video list excludes AV1. The only video conversion profile offers H.264, HEVC and VP9.",
+        "Ether logged a PlaybackInfo plan refusal because video conversion was disabled for the test viewer. Swiftfin sent no stream request for the item.",
+        "A replay on lab.22 with the captured profile returned HTTP 200, NoCompatibleStream and no media sources.",
+        "The refusal takes place before decode. AV1 support on this app and device remains unmeasured."
+      ]
+    }
+  ]
+}

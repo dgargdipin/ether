@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -37,8 +38,8 @@ func recommendationInterval(plays, impressions int) (float64, float64) {
 }
 
 func (e *Engine) recommendationWindow(days int) (int, int) {
-	now := e.now().In(e.loc)
-	return dayOf(now.AddDate(0, 0, 1-days), e.loc), dayOf(now, e.loc)
+	today := dayOf(e.now(), e.loc)
+	return shiftCalendarDay(today, 1-days), today
 }
 
 func (e *Engine) RowInsights(ctx context.Context, days int) ([]core.RowInsight, error) {
@@ -161,8 +162,9 @@ func (e *Engine) RecommendationReport(ctx context.Context, days int, viewer int6
 		result.Rows[i].Trend = make([]*float64, days)
 	}
 	daysByIndex := map[int]int{}
-	for day := dayTime(from, e.loc); dayOf(day, e.loc) <= to; day = day.AddDate(0, 0, 1) {
-		daysByIndex[dayOf(day, e.loc)] = len(daysByIndex)
+	end := dayTime(to, time.UTC)
+	for i := range days {
+		daysByIndex[dayOf(end.AddDate(0, 0, i+1-days), time.UTC)] = i
 	}
 	err = queryRecommendations(ctx, e.store.db, `SELECT kind, day, COUNT(*), COUNT(CASE WHEN play_id <> 0 THEN 1 END)
 		FROM personalize_recommendation_days`+where+` GROUP BY kind, day`, args, func(rows *sql.Rows) error {
@@ -171,9 +173,10 @@ func (e *Engine) RecommendationReport(ctx context.Context, days int, viewer int6
 		if err := rows.Scan(&kind, &day, &impressions, &plays); err != nil {
 			return err
 		}
-		if i, ok := indices[kind]; ok {
+		index, inWindow := daysByIndex[day]
+		if i, ok := indices[kind]; ok && inWindow && index < len(result.Rows[i].Trend) {
 			rate := float64(plays) / float64(impressions)
-			result.Rows[i].Trend[daysByIndex[day]] = &rate
+			result.Rows[i].Trend[index] = &rate
 		}
 		return nil
 	})

@@ -64,3 +64,16 @@ func TestCollectionTitleFilterBeforePaging(t *testing.T) {
 		t.Fatalf("total header: %v", rec.Header())
 	}
 }
+
+func TestAllSectionsCollectionPages(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.cols.cols[core.CollectionKey(8092)] = core.Collection{Key: core.CollectionKey(8092), Title: "Second Collection", Kind: "franchise", Type: core.TypeMovie}
+	rec := f.get(t, "/library/collections?X-Plex-Container-Start=1&X-Plex-Container-Size=1", jsonAccept...)
+	mc := decodeJSON(t, rec)
+	rows, _ := mc["Metadata"].([]any)
+	if mc["offset"] != float64(1) || mc["totalSize"] != float64(2) || len(rows) != 1 ||
+		rows[0].(map[string]any)["title"] != "Second Collection" {
+		t.Fatalf("second page: %s", rec.Body.String())
+	}
+}

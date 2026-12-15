@@ -11,6 +11,7 @@ type AudioSearch struct {
 	remaining  atomic.Int32
 	limited    atomic.Bool
 	knownWrong func(Release) bool
+	preference func(Release, MediaInfo) AudioEvidence
 }
 
 // WithAudioSearch makes candidate selection sequential. The extra-open budget
@@ -19,6 +20,31 @@ func WithAudioSearch(ctx context.Context, knownWrong func(Release) bool) (contex
 	search := &AudioSearch{knownWrong: knownWrong}
 	search.remaining.Store(2)
 	return context.WithValue(ctx, audioSearchKey{}, search), search
+}
+
+// AudioEvidence orders candidates that still need to satisfy preferred audio.
+type AudioEvidence int
+
+const (
+	AudioUnknown AudioEvidence = iota
+	AudioMultilingual
+	AudioNamed
+	AudioConfirmed
+)
+
+func (s *AudioSearch) SetPreference(preference func(Release, MediaInfo) AudioEvidence) {
+	s.preference = preference
+}
+
+func (s *AudioSearch) PrefersVerifiedAudio() bool {
+	return s != nil && s.preference != nil
+}
+
+func (s *AudioSearch) Evidence(rel Release, info MediaInfo) AudioEvidence {
+	if !s.PrefersVerifiedAudio() {
+		return AudioUnknown
+	}
+	return s.preference(rel, info)
 }
 
 func PlaybackAudioSearch(ctx context.Context) *AudioSearch {

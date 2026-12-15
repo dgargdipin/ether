@@ -102,7 +102,6 @@ function Preview({ userId }: { userId: number }) {
   return (
     <Section
       title={t("Preview")}
-      description={t("The last seven days as the report would look today.")}
       actions={
         <>
           {html ? (
@@ -191,13 +190,11 @@ export function WeeklyReport({ notifications }: { notifications: NotificationsDa
       ) : null}
       <SettingsSection
         title={t("Weekly email")}
-        description={t("A summary of what everyone watched over the last seven days.")}
         footer={<p className="text-xs text-fg-muted">{scheduleSummary(settings.data!)}</p>}
       >
         <SettingsRow
           setting="email-the-weekly-report"
           title={t("Email the weekly report")}
-          description={t("Queued reports appear in Delivery history.")}
           control={
             <Switch
               aria-label={t("Email the weekly report")}
@@ -228,7 +225,7 @@ export function WeeklyReport({ notifications }: { notifications: NotificationsDa
         <SettingsRow
           setting="time"
           title={t("Time")}
-          description={t("Your local time.")}
+
           control={
             <div className="w-44">
               <Select
@@ -248,7 +245,7 @@ export function WeeklyReport({ notifications }: { notifications: NotificationsDa
         <SettingsRow
           setting="report-viewer"
           title={t("Report viewer")}
-          description={t("Whose viewing the report covers.")}
+
           control={
             <div className="w-56">
               <Select

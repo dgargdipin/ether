@@ -2,10 +2,17 @@ package playback
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
+	"net/netip"
+	"net/url"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // providerURL is the signed provider link a fake delivery source hands out.
@@ -18,14 +25,21 @@ const providerURL = "https://nexus-001.example/dld/token123"
 // interface the playback layer asserts on is still promoted.
 type deliverySource struct {
 	*fakeSource
+	link *core.DirectSourceLink
 }
 
 func (s *deliverySource) DirectURL() (core.DirectSourceLink, bool) {
+	if s.link != nil {
+		return *s.link, true
+	}
 	return core.DirectSourceLink{URL: providerURL, Provider: "TorBox", Edge: "nexus-001.example"}, true
 }
 
 // deliveryEngine opens every release with a deliverySource.
-type deliveryEngine struct{ *fakeEngine }
+type deliveryEngine struct {
+	*fakeEngine
+	link *core.DirectSourceLink
+}
 
 func (e *deliveryEngine) Open(ctx context.Context, releaseID string, nzb []byte) (core.MediaSource, error) {
 	src, err := e.fakeEngine.Open(ctx, releaseID, nzb)
@@ -36,20 +50,49 @@ func (e *deliveryEngine) Open(ctx context.Context, releaseID string, nzb []byte)
 	if !ok {
 		return src, nil
 	}
-	return &deliverySource{fakeSource: fs}, nil
+	return &deliverySource{fakeSource: fs, link: e.link}, nil
+}
+
+func deliveryTestValidator(allowedHosts ...string) func(context.Context, string) error {
+	allowed := make(map[string]bool, len(allowedHosts))
+	for _, host := range allowedHosts {
+		allowed[host] = true
+	}
+	g := &safefetch.Guard{
+		LookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			if allowed[host] {
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			}
+			return nil, safefetch.ErrBlocked
+		},
+	}
+	return g.ValidatePublicURL
 }
 
 // deliveryHarness wires the playback fakes so that every source they open can
 // be redirected to, which is the precondition the gate is asked about.
-func deliveryHarness(t *testing.T, rels []*fakeRelease, ids []string) *harness {
+func deliveryHarness(t *testing.T, rels []*fakeRelease, ids []string, extra ...harnessOpt) *harness {
 	t.Helper()
-	return newHarness(t, rels, ids, func(h *harness, _ *Options) {
+	setup := func(h *harness, opts *Options) {
 		h.testEngine = &deliveryEngine{fakeEngine: h.engine}
-	})
+		opts.ValidatePublicURL = deliveryTestValidator("nexus-001.example", "media.example")
+		// Pin the fixture's route so neither a policy change elsewhere nor the
+		// machine's HTTPS_PROXY changes a direct-delivery test.
+		opts.DeliveryOutboundPolicy = deliveryTestPolicy(config.OutboundDirect)
+	}
+	return newHarness(t, rels, ids, append([]harnessOpt{setup}, extra...)...)
+}
+
+func deliveryTestPolicy(proxy string) func() egress.Policy {
+	policy := egress.PolicyFrom(config.Outbound{Rules: []config.OutboundRule{
+		{Host: "nexus-001.example", Proxy: proxy},
+		{Host: "media.example", Proxy: proxy},
+	}})
+	return func() egress.Policy { return policy }
 }
 
 // tsRelease is a fake MPEG-TS file: the fake probe reports container "mpegts"
-// for a name ending in .ts, which is what makes a swap onto it spliceable.
+// for a name ending in .ts.
 func tsRelease(id string, size int64, dur time.Duration) *fakeRelease {
 	return &fakeRelease{ID: id, Name: id + ".ts", Size: size, Duration: dur}
 }
@@ -57,8 +100,9 @@ func tsRelease(id string, size int64, dur time.Duration) *fakeRelease {
 // relayKeepsServing reports whether the relay would still answer the client's
 // original byte coordinates for this session (the 206 path in serve.go).
 func relayKeepsServing(sess *session) bool {
-	_, ok := sess.directRangeGeneration()
-	return ok
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.directRangeCompatibleLocked()
 }
 
 // A redirected read never passes a byte through Ether, so the answer must also
@@ -66,6 +110,7 @@ func relayKeepsServing(sess *session) bool {
 // media touch. A session on its adopted generation whose source has a live
 // provider link is exactly the session that may be redirected.
 func TestDirectDeliveryAnswersAdoptedGeneration(t *testing.T) {
+	t.Parallel()
 	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second), mkv("B", 100_000, 100*time.Second)}, []string{"A", "B"})
 	ps := h.prepare(owner, movieKey, "c1")
 
@@ -85,7 +130,7 @@ func TestDirectDeliveryAnswersAdoptedGeneration(t *testing.T) {
 	// The harness clock is frozen, so advancing it makes the touch observable.
 	h.clock.Advance(30 * time.Second)
 
-	link, ok := h.m.DirectDelivery(ps.ID)
+	link, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, "")
 	if !ok {
 		t.Fatal("DirectDelivery refused a session still on its adopted generation")
 	}
@@ -110,11 +155,12 @@ func TestDirectDeliveryAnswersAdoptedGeneration(t *testing.T) {
 
 // B: a read that names no live session has nothing to redirect.
 func TestDirectDeliveryUnknownSession(t *testing.T) {
+	t.Parallel()
 	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"})
 	ps := h.prepare(owner, movieKey, "c1")
 
 	for _, id := range []string{"", "nope", ps.ID + "-x"} {
-		if link, ok := h.m.DirectDelivery(id); ok || link.URL != "" {
+		if link, ok := h.m.MediaRedirect(context.Background(), id, true, false, ""); ok || link.URL != "" {
 			t.Fatalf("DirectDelivery(%q) = %+v, %v; want the zero link and !ok", id, link, ok)
 		}
 	}
@@ -123,13 +169,14 @@ func TestDirectDeliveryUnknownSession(t *testing.T) {
 // C: a source with no provider URL of its own — Usenet, an addon that needs
 // its own request headers — has nothing to redirect to, yet relays fine.
 func TestDirectDeliveryNeedsDirectURLSource(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second), mkv("B", 100_000, 100*time.Second)}, []string{"A", "B"})
 	ps := h.prepare(owner, movieKey, "c1")
 
 	if _, isDirect := ps.Source.(core.DirectURLSource); isDirect {
 		t.Fatal("test premise: the unwrapped fixture source answers DirectURL")
 	}
-	if link, ok := h.m.DirectDelivery(ps.ID); ok || link.URL != "" {
+	if link, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); ok || link.URL != "" {
 		t.Fatalf("DirectDelivery = %+v, %v; want the zero link and !ok", link, ok)
 	}
 	if !relayKeepsServing(h.m.lookup(ps.ID)) {
@@ -137,24 +184,20 @@ func TestDirectDeliveryNeedsDirectURLSource(t *testing.T) {
 	}
 }
 
-// D: THE TS CASE. A spliceable MPEG-TS release swap keeps the relay happy: the
-// client keeps its original byte coordinates and serve.go's toSource maps them
-// into the new file. A 307 cannot — it hands the client's Range to the
-// provider's file as that file stands, so offsets in the replacement's
-// coordinates would be answered in the original's. The redirect must therefore
-// refuse the swap even though the relay accepts it, and even though the new
-// file has a perfectly good provider link.
+// An equal-size MPEG-TS replacement starts a new file representation.
+// Both the relay and redirect must refuse the original byte coordinates.
 func TestDirectDeliveryRefusedAfterTSSwap(t *testing.T) {
+	t.Parallel()
 	const size = 100_000
 	a := tsRelease("A", size, 100*time.Second)
-	b := tsRelease("B", size, 100*time.Second) // a same-size repost: spliceable
+	b := tsRelease("B", size, 100*time.Second)
 	h := deliveryHarness(t, []*fakeRelease{a, b}, []string{"A", "B"})
 	ps := h.prepare(owner, movieKey, "c1")
 	sess := h.m.lookup(ps.ID)
 
 	// The baseline: on the adopted .ts generation the redirect is answered, so
 	// a later refusal cannot be blamed on the container or on a missing link.
-	if _, ok := h.m.DirectDelivery(ps.ID); !ok {
+	if _, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); !ok {
 		t.Fatal("DirectDelivery refused the original .ts generation")
 	}
 
@@ -168,16 +211,14 @@ func TestDirectDeliveryRefusedAfterTSSwap(t *testing.T) {
 	if swapped.Resolution == nil || swapped.Resolution.Release.ID != "B" {
 		t.Fatalf("release after failover = %+v, want B", swapped.Resolution)
 	}
-	if swapped.RequiresRemux {
-		t.Fatal("the spliceable swap owes the client a remux, so the refusal would not prove the generation gate")
+	if !swapped.RequiresRemux {
+		t.Fatal("TS replacement did not require a fresh playback decision")
 	}
 
-	// Both halves of the contract, in one place: the relay is still satisfied
-	// by the client's original coordinates...
-	if !relayKeepsServing(sess) {
-		t.Fatal("the relay stopped serving after a spliceable .ts swap")
+	if relayKeepsServing(sess) {
+		t.Fatal("the relay accepted stale byte coordinates after a TS swap")
 	}
-	// ...while the redirect is not, even though the new source has a live link.
+	// The replacement has a valid provider link.
 	if src, direct := swapped.Source.(core.DirectURLSource); !direct {
 		t.Fatal("test premise: the swapped-in .ts source has no provider URL")
 	} else if _, ok := src.DirectURL(); !ok {
@@ -186,27 +227,23 @@ func TestDirectDeliveryRefusedAfterTSSwap(t *testing.T) {
 	if sess := h.m.lookup(ps.ID); sess.cur == sess.virtualGen {
 		t.Fatal("test premise: the session is still on its adopted generation")
 	}
-	if link, ok := h.m.DirectDelivery(ps.ID); ok {
-		t.Fatalf("DirectDelivery answered with %+v after a spliceable .ts swap: a 307 cannot remap the client's offsets", link)
+	if link, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); ok {
+		t.Fatalf("DirectDelivery answered with %+v after a TS swap", link)
 	}
-	// The relay still answers the same request the redirect had to refuse.
-	if !relayKeepsServing(h.m.lookup(ps.ID)) {
-		t.Fatal("the relay must stay happy where the redirect refuses")
+	h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionRemux})
+	if relayKeepsServing(sess) {
+		t.Fatal("the relay accepted stale byte coordinates after remux started")
 	}
 }
 
-// E: belt and braces. A Matroska failover is not spliceable at all, so the
-// relay's own gate (serve.go directRangeGeneration) fails it too: the client
-// gets a 409 and a new decision rather than somebody else's bytes. The
-// redirect must refuse for the same reason it refuses the TS swap — the file
-// behind the client's byte coordinates has changed — and the original .mkv
-// generation must have answered, so the container is not the cause.
+// The relay also fences the original byte coordinates after a Matroska swap.
 func TestDirectDeliveryRefusedAfterMatroskaFailover(t *testing.T) {
+	t.Parallel()
 	const size = 100_000
 	h := deliveryHarness(t, []*fakeRelease{mkv("A", size, 100*time.Second), mkv("B", size, 100*time.Second)}, []string{"A", "B"})
 	ps := h.prepare(owner, movieKey, "c1")
 
-	if _, ok := h.m.DirectDelivery(ps.ID); !ok {
+	if _, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); !ok {
 		t.Fatal("DirectDelivery refused the adopted .mkv generation")
 	}
 	if _, err := h.m.Failover(context.Background(), ps.ID, 12*time.Second); err != nil {
@@ -219,17 +256,183 @@ func TestDirectDeliveryRefusedAfterMatroskaFailover(t *testing.T) {
 	if swapped.Resolution == nil || swapped.Resolution.Release.ID != "B" {
 		t.Fatalf("release after failover = %+v, want B", swapped.Resolution)
 	}
-	if link, ok := h.m.DirectDelivery(ps.ID); ok {
+	if link, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); ok {
 		t.Fatalf("DirectDelivery answered with %+v after a Matroska failover", link)
 	}
-	// A Matroska direct-play handoff cannot continue the client's byte stream,
-	// so this failover is also a remux switch: the refusal is doubly earned, and
-	// RequiresRemux alone would explain it. That is why the spliceable .ts case
-	// above is the one that isolates the generation gate.
 	if !swapped.RequiresRemux {
 		t.Fatal("premise: a Matroska direct-play failover should owe the client a remux")
 	}
 	if relayKeepsServing(h.m.lookup(ps.ID)) {
 		t.Fatal("premise: Matroska is not spliceable, so the relay must refuse this session too")
+	}
+}
+
+func TestRedirectRetryRelaysSessionAndQuarantinesHost(t *testing.T) {
+	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"})
+	ctx := context.Background()
+	first := h.prepare(owner, movieKey, "first")
+	read := func(id string, preview bool) bool {
+		_, ok := h.m.MediaRedirect(ctx, id, true, preview, "bytes=0-")
+		return ok
+	}
+	if !read(first.ID, true) || !read(first.ID, false) {
+		t.Fatal("initial range should redirect after the authorization hop")
+	}
+	if read(first.ID, false) {
+		t.Fatal("the first retry should relay")
+	}
+	second := h.prepare(owner, movieKey, "second")
+	if read(first.ID, false) || read(second.ID, false) {
+		t.Fatal("subsequent session reads and another viewer of that host should relay")
+	}
+}
+
+func TestAddonDeliveryRefusesConfiguredCredentials(t *testing.T) {
+	nonJSONB64 := base64.RawStdEncoding.EncodeToString([]byte("rd_key=nonjson-secret|sort=size"))
+	stdB64WithSlash := base64.StdEncoding.EncodeToString([]byte(`{"tok":"slash?secret>>1"}`))
+	shiftedBlob := base64.RawURLEncoding.EncodeToString([]byte(`{"key":"provider-secret"}`))
+	escapedStdBlob := url.PathEscape(base64.StdEncoding.EncodeToString([]byte(`{"a":"??provider-secret"}`)))
+
+	cfg := config.Config{
+		Indexers: []config.Indexer{
+			{Kind: config.IndexerKindStremio, URL: "https://addon.example/mode=video%7Ckey=manifest-secret/manifest.json"},
+			{Kind: config.IndexerKindStremio, URL: "https://tenant-secret-42.addon.example/manifest.json"},
+			{Kind: config.IndexerKindStremio, URL: "https://addon.example/" + nonJSONB64 + "/manifest.json"},
+			{Kind: config.IndexerKindStremio, URL: "https://addon.example/" + url.PathEscape(stdB64WithSlash) + "/manifest.json"},
+		},
+		Debrid: config.Debrid{Providers: []config.DebridProvider{{APIKey: "provider-secret"}}},
+	}
+	extraURLs := []string{"https://plugin-addon.example/cfg=plugin-install-secret/manifest.json"}
+	extraSecrets := []string{"plugin-sealed-secret"}
+
+	for _, target := range []string{
+		"https://media.example/manifest-secret/movie.mkv",
+		"https://media.example/provider%252Dsecret/movie.mkv",
+		"https://media.example/PROVIDER-SECRET/movie.mkv",
+		"https://media.example/" + shiftedBlob + "/movie.mkv",
+		"https://media.example/" + escapedStdBlob + "/movie.mkv",
+		"https://tenant-secret-42.addon.example/movie.mkv",
+		"https://media.example/tenant-secret-42/movie.mkv",
+		"https://media.example/nonjson-secret/movie.mkv",
+		"https://media.example/slash%3Fsecret%3E%3E1/movie.mkv",
+		"https://media.example/plugin-install-secret/movie.mkv",
+		"https://media.example/plugin-sealed-secret/movie.mkv",
+		"https://media.example/public/movie.mkv#",
+	} {
+		if !sensitiveAddonURLWith(target, cfg, extraURLs, extraSecrets) {
+			t.Errorf("sensitiveAddonURLWith(%q) = false, want true", target)
+		}
+	}
+	if sensitiveAddonURLWith("https://media.example/public/movie.mkv", cfg, extraURLs, extraSecrets) {
+		t.Fatal("a clean final URL should remain eligible")
+	}
+}
+
+func TestMediaRedirectFailClosedOnAddonSecretsError(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"}, func(h *harness, opts *Options) {
+		h.testEngine = &deliveryEngine{
+			fakeEngine: h.engine,
+			link:       &core.DirectSourceLink{URL: "https://media.example/public/movie.mkv", Provider: "Stremio", Edge: "media.example", Addon: true},
+		}
+		opts.ValidatePublicURL = deliveryTestValidator("media.example")
+		opts.DeliveryOutboundPolicy = deliveryTestPolicy(config.OutboundDirect)
+	})
+	h.m.deps.AddonSecrets = func(context.Context) ([]string, []string, error) {
+		return nil, nil, errors.New("db unavailable")
+	}
+	ps := h.prepare(owner, movieKey, "c1")
+	if link, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); ok || link.URL != "" {
+		t.Fatalf("MediaRedirect = %+v, %v; want relay on AddonSecrets error", link, ok)
+	}
+}
+
+func TestMediaRedirectBlocksPrivateProviderDestination(t *testing.T) {
+	for _, target := range []string{
+		"https://127.0.0.1/dld/token123",
+		"https://169.254.169.254/latest/meta-data/",
+	} {
+		h := newHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"}, func(h *harness, opts *Options) {
+			h.testEngine = &deliveryEngine{
+				fakeEngine: h.engine,
+				link:       &core.DirectSourceLink{URL: target, Provider: "TorBox", Edge: "127.0.0.1"},
+			}
+			opts.ValidatePublicURL = deliveryTestValidator("nexus-001.example")
+			opts.DeliveryOutboundPolicy = deliveryTestPolicy(config.OutboundDirect)
+		})
+		ps := h.prepare(owner, movieKey, "c1")
+		if link, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); ok || link.URL != "" {
+			t.Fatalf("MediaRedirect(%q) = %+v, %v; want private destination refused", target, link, ok)
+		}
+	}
+}
+
+func TestMediaRedirectEnforcesLimitsAndProxyInRedirectMode(t *testing.T) {
+	t.Run("bandwidth limit relays in redirect mode", func(t *testing.T) {
+		h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"})
+		cfg := h.m.config()
+		cfg.Server.MediaDelivery = config.DeliveryRedirect
+		cfg.Transcode.RemoteMaxBitrateKbps = 8000
+		h.m.SetConfig(cfg)
+		ps := h.prepare(owner, movieKey, "c1")
+		if _, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); ok {
+			t.Fatal("MediaRedirect bypassed RemoteMaxBitrateKbps in redirect mode")
+		}
+	})
+
+	t.Run("outbound proxy relays in redirect mode", func(t *testing.T) {
+		h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"}, func(_ *harness, opts *Options) {
+			opts.DeliveryOutboundPolicy = deliveryTestPolicy("http://proxy.internal:8080")
+		})
+		cfg := h.m.config()
+		cfg.Server.MediaDelivery = config.DeliveryRedirect
+		h.m.SetConfig(cfg)
+		ps := h.prepare(owner, movieKey, "c1")
+		if _, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); ok {
+			t.Fatal("MediaRedirect bypassed outbound proxy in redirect mode")
+		}
+	})
+}
+
+func TestRedirectFailedDoesNotEmitDirectPlayOnTranscode(t *testing.T) {
+	h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"})
+	ps := h.prepare(owner, movieKey, "c1")
+	if _, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, "bytes=0-"); !ok {
+		t.Fatal("initial MediaRedirect failed")
+	}
+	sess := h.m.lookup(ps.ID)
+	sess.mu.Lock()
+	sess.decision = core.DecisionTranscode
+	sess.mediaDeliveryReason = "transcoding"
+	sess.mu.Unlock()
+
+	if !h.m.RedirectFailed(ps.ID) {
+		t.Fatal("RedirectFailed returned false")
+	}
+	sess.mu.Lock()
+	reason := sess.mediaDeliveryReason
+	sess.mu.Unlock()
+	if reason != "transcoding" {
+		t.Fatalf("mediaDeliveryReason = %q, want %q (must not emit DecisionDirectPlay on transcode)", reason, "transcoding")
+	}
+}
+
+func TestMediaRedirectRequiresPlainHTTPSDestination(t *testing.T) {
+	for _, target := range []string{
+		"http://nexus-001.example/dld/token123",
+		"https://user:secret@nexus-001.example/dld/token123",
+		"https:///missing-host/file.mkv",
+	} {
+		h := newHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second)}, []string{"A"}, func(h *harness, opts *Options) {
+			h.testEngine = &deliveryEngine{
+				fakeEngine: h.engine,
+				link:       &core.DirectSourceLink{URL: target, Provider: "TorBox", Edge: "nexus-001.example"},
+			}
+			opts.ValidatePublicURL = deliveryTestValidator("nexus-001.example")
+			opts.DeliveryOutboundPolicy = deliveryTestPolicy(config.OutboundDirect)
+		})
+		ps := h.prepare(owner, movieKey, "c1")
+		if link, ok := h.m.MediaRedirect(context.Background(), ps.ID, true, false, ""); ok || link.URL != "" {
+			t.Fatalf("MediaRedirect(%q) = %+v, %v; want relay", target, link, ok)
+		}
 	}
 }

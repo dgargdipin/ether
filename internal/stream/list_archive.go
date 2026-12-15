@@ -15,7 +15,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/nzb"
 )
 
 const (
@@ -43,7 +42,7 @@ const archiveListParallelCeilingFactor = 2
 var errArchiveListBudget = errors.New("stream: archive member listing byte budget exceeded")
 
 type archiveListCacheEntry struct {
-	members   map[int][]core.ReleaseMember
+	sets      map[int]ArchiveSetResult
 	expiresAt time.Time
 	lastUsed  time.Time
 }
@@ -52,9 +51,9 @@ type archiveListCacheEntry struct {
 type archiveListWorkKey struct{}
 
 type archiveListFlight struct {
-	done    chan struct{}
-	members map[int][]core.ReleaseMember
-	err     error
+	done chan struct{}
+	sets map[int]ArchiveSetResult
+	err  error
 }
 
 type budgetReaderAt struct {
@@ -73,24 +72,58 @@ func (b budgetReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if b.ctx != nil && b.ctx.Err() != nil {
 		return 0, b.ctx.Err()
 	}
-	if b.remaining.Add(-int64(len(p))) < 0 {
+	size := int64(len(p))
+	if !reserveArchiveListBytes(b.remaining, size) {
 		return 0, errArchiveListBudget
 	}
-	if b.speculative != nil && b.speculative.Add(-int64(len(p))) < 0 {
-		b.speculative.Add(int64(len(p)))
+	if b.speculative != nil && !reserveArchiveListBytes(b.speculative, size) {
+		b.remaining.Add(size)
 		b.trip()
 		return 0, errArchiveListBudget
 	}
 	return b.r.ReadAt(p, off)
 }
 
-// ListArchiveMembers inspects RAR, 7z, and ZIP archives inside nzbData and
-// returns non-directory inner members keyed by the first volume's NZB document
-// index. Reads are strictly bounded (bytes, volume count, member count,
-// timeout), deduplicated across concurrent callers, and cached by NZB digest.
-// Individual unreadable or encrypted archives are skipped without failing the
-// listing of other files.
+func reserveArchiveListBytes(remaining *atomic.Int64, size int64) bool {
+	for {
+		left := remaining.Load()
+		if size > left {
+			return false
+		}
+		if remaining.CompareAndSwap(left, left-size) {
+			return true
+		}
+	}
+}
+
+// ArchiveSetResult records the scan of one set, including readable members of
+// a partial scan. A nil Err means the complete member list was read.
+type ArchiveSetResult struct {
+	Path    string
+	Members []core.ReleaseMember
+	Err     error
+}
+
+// ListArchiveMembers returns available members, including those from partial
+// scans. Callers that publish a complete file set use ListArchiveSets.
 func (e *Engine) ListArchiveMembers(ctx context.Context, nzbData []byte) (map[int][]core.ReleaseMember, error) {
+	sets, err := e.ListArchiveSets(ctx, nzbData)
+	return archiveMembers(sets), err
+}
+
+func archiveMembers(sets map[int]ArchiveSetResult) map[int][]core.ReleaseMember {
+	out := make(map[int][]core.ReleaseMember)
+	for index, set := range sets {
+		if len(set.Members) != 0 {
+			out[index] = set.Members
+		}
+	}
+	return out
+}
+
+// ListArchiveSets scans RAR, 7z and ZIP sets within the archive listing budget.
+// Results are keyed by the NZB index of the first volume.
+func (e *Engine) ListArchiveSets(ctx context.Context, nzbData []byte) (map[int]ArchiveSetResult, error) {
 	if e == nil || len(nzbData) == 0 {
 		return nil, nil
 	}
@@ -105,7 +138,7 @@ func (e *Engine) ListArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 	e.archiveListMu.Lock()
 	if ent := e.archiveList[key]; ent != nil && ent.expiresAt.After(now) {
 		ent.lastUsed = now
-		out := cloneReleaseMembersMap(ent.members)
+		out := cloneArchiveSets(ent.sets)
 		e.archiveListMu.Unlock()
 		return out, nil
 	}
@@ -113,7 +146,7 @@ func (e *Engine) ListArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 		e.archiveListMu.Unlock()
 		select {
 		case <-fl.done:
-			return cloneReleaseMembersMap(fl.members), fl.err
+			return cloneArchiveSets(fl.sets), fl.err
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -156,8 +189,8 @@ func (e *Engine) ListArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 		defer stop()
 		defer cancel()
 		var (
-			members map[int][]core.ReleaseMember
-			err     error
+			sets map[int]ArchiveSetResult
+			err  error
 		)
 		defer func() {
 			if p := recover(); p != nil {
@@ -167,7 +200,7 @@ func (e *Engine) ListArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 			if e.archiveListFlights[key] == fl {
 				delete(e.archiveListFlights, key)
 			}
-			if err == nil && e.ctx.Err() == nil {
+			if err == nil && e.ctx.Err() == nil && completeArchiveSets(sets) {
 				if e.archiveList == nil {
 					e.archiveList = map[string]*archiveListCacheEntry{}
 				}
@@ -192,52 +225,39 @@ func (e *Engine) ListArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 					delete(e.archiveList, oldestKey)
 				}
 				e.archiveList[key] = &archiveListCacheEntry{
-					members:   cloneReleaseMembersMap(members),
+					sets:      cloneArchiveSets(sets),
 					expiresAt: now.Add(archiveListCacheTTL),
 					lastUsed:  now,
 				}
 			}
-			fl.members = members
+			fl.sets = sets
 			fl.err = err
 			close(fl.done)
 			e.archiveListMu.Unlock()
 		}()
-		members, err = e.scanArchiveMembers(scanCtx, dataCopy)
+		sets, err = e.scanArchiveSets(scanCtx, dataCopy)
 	}()
 
 	select {
 	case <-fl.done:
-		return cloneReleaseMembersMap(fl.members), fl.err
+		return cloneArchiveSets(fl.sets), fl.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-func (e *Engine) scanArchiveMembers(ctx context.Context, nzbData []byte) (map[int][]core.ReleaseMember, error) {
+func (e *Engine) scanArchiveSets(ctx context.Context, nzbData []byte) (map[int]ArchiveSetResult, error) {
 	rel, err := e.acquire(nzbData)
 	if err != nil {
 		return nil, err
 	}
 	defer e.release(rel)
 
-	var archFiles []*nzb.File
-	byFile := make(map[*nzb.File]*postedFile, len(rel.files))
-	fileIdx := make(map[*nzb.File]int, len(rel.files))
 	rel.infoMu.RLock()
-	for i, pf := range rel.files {
-		byFile[pf.file] = pf
-		fileIdx[pf.file] = i
-		if pf.file.Info.Kind.IsArchive() {
-			archFiles = append(archFiles, pf.file)
-		}
-	}
-	sets := nzb.GroupSets(archFiles)
+	sets := rel.archivePlanLocked().sets
 	rel.infoMu.RUnlock()
 	if len(sets) == 0 {
 		return nil, nil
-	}
-	if len(sets) > archiveListMaxSets {
-		sets = sets[:archiveListMaxSets]
 	}
 
 	listCtx, cancel := context.WithTimeout(ctx, archiveListTimeout)
@@ -254,32 +274,32 @@ func (e *Engine) scanArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 	b.budget = &remaining
 	b.rarSpeculativeLeft = archiveListParallelCeilingFactor * archiveListMaxBytes
 
-	out := make(map[int][]core.ReleaseMember)
-	for _, s := range sets {
-		if listCtx.Err() != nil || remaining.Load() <= 0 {
-			break
-		}
-		vols := make([]*postedFile, 0, len(s.Volumes))
-		for _, v := range s.Volumes {
-			if pf := byFile[v]; pf != nil {
-				vols = append(vols, pf)
+	out := make(map[int]ArchiveSetResult, len(sets))
+	for i, set := range sets {
+		first := set.files[0]
+		result := ArchiveSetResult{Path: first.file.OriginalName()}
+		switch {
+		case listCtx.Err() != nil:
+			result.Err = listCtx.Err()
+		case i >= archiveListMaxSets || remaining.Load() <= 0:
+			result.Err = errArchiveListBudget
+		default:
+			result.Members, result.Err = b.listArchiveSetMembers(listCtx, set.files, wrap)
+			if result.Err == nil && !set.Complete() {
+				result.Err = errArchiveListIncomplete
 			}
 		}
-		if len(vols) == 0 {
-			continue
-		}
-		ms := b.listArchiveSetMembers(listCtx, vols, wrap)
-		if len(ms) > 0 {
-			out[fileIdx[vols[0].file]] = ms
-		}
+		out[first.idx] = result
 	}
 	return out, nil
 }
 
-func (b *builder) listArchiveSetMembers(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []core.ReleaseMember {
+var errArchiveListIncomplete = errors.New("stream: incomplete archive member listing")
+
+func (b *builder) listArchiveSetMembers(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) ([]core.ReleaseMember, error) {
 	head, err := b.sniff(ctx, vols[0])
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	switch archive.Detect(head) {
 	case archive.FormatRAR4, archive.FormatRAR5:
@@ -289,13 +309,13 @@ func (b *builder) listArchiveSetMembers(ctx context.Context, vols []*postedFile,
 	case archive.FormatZIP:
 		return b.listZIPSetMembers(ctx, vols, wrap)
 	default:
-		return nil
+		return nil, archive.ErrUnsupported
 	}
 }
 
-func (b *builder) listRARSetMembers(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []core.ReleaseMember {
+func (b *builder) listRARSetMembers(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) ([]core.ReleaseMember, error) {
 	if err := b.heads(ctx, vols[:1]); err != nil {
-		return nil
+		return nil, err
 	}
 	// Check whether multi-volume sets are native RAR volumes or byte-split
 	// single RAR (.rar.001/.rar.002 where only volume 0 carries a RAR signature).
@@ -310,26 +330,40 @@ func (b *builder) listRARSetMembers(ctx context.Context, vols []*postedFile, wra
 
 	limit := min(len(vols), archiveListMaxRARVols)
 	var parsed []*archive.RARVolume
+	var scanErr error
 	if archiveListParallelVolumes {
-		parsed = b.readRARVolumesParallel(ctx, vols[:limit], wrap)
+		parsed, scanErr = b.readRARVolumesParallel(ctx, vols[:limit], wrap)
 	} else {
-		parsed = b.readRARVolumesSerial(ctx, vols[:limit], wrap)
+		parsed, scanErr = b.readRARVolumesSerial(ctx, vols[:limit], wrap)
 	}
-	if len(parsed) == 0 {
-		return nil
+	if scanErr == nil && len(parsed) < len(vols) {
+		scanErr = errArchiveListBudget
 	}
-	b.keepArchiveScan(vols, parsed)
-	if members, err := archive.ComposeRAR(parsed); err == nil {
-		return membersToReleaseMembers(members)
+	if scanErr == nil {
+		for _, v := range parsed {
+			if len(v.Files) >= archiveListMaxMembers {
+				scanErr = errArchiveListBudget
+				break
+			}
+		}
+		if parsed[0].Number > 0 || parsed[len(parsed)-1].MoreVolumes {
+			scanErr = archive.ErrMissingVolume
+		}
 	}
-	// Partial scan of a large multi-volume archive (stopped by volume or byte
-	// budget): return deduplicated non-directory members seen in scanned volumes.
-	return partialRARMembers(parsed)
+	members, err := archive.ComposeRAR(parsed)
+	if err != nil {
+		return partialRARMembers(parsed), errors.Join(scanErr, err)
+	}
+	if scanErr == nil {
+		b.keepArchiveScan(vols, parsed)
+	}
+	out, err := listedMembers(members)
+	return out, errors.Join(scanErr, err)
 }
 
 // readRARVolumesSerial is the original scan: volume heads are prefetched in
 // parallel, but each volume's headers are read one volume after another.
-func (b *builder) readRARVolumesSerial(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []*archive.RARVolume {
+func (b *builder) readRARVolumesSerial(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) ([]*archive.RARVolume, error) {
 	limit := len(vols)
 	// Fetch heads concurrently, but consume them in volume order. A later
 	// fetch failure must leave the already parsed prefix available.
@@ -355,28 +389,27 @@ func (b *builder) readRARVolumesSerial(ctx context.Context, vols []*postedFile, 
 	}
 
 	parsed := make([]*archive.RARVolume, 0, limit)
-scan:
 	for k := 0; k < limit; k++ {
 		if k > 0 {
 			select {
 			case err := <-heads[k-1]:
 				if err != nil {
-					break scan
+					return parsed, err
 				}
 			case <-ctx.Done():
-				break scan
+				return parsed, ctx.Err()
 			}
 		}
-		if ctx.Err() != nil {
-			break
+		if err := ctx.Err(); err != nil {
+			return parsed, err
 		}
 		v, err := archive.ReadRARVolume(wrap(b.reader(ctx, vols[k])), vols[k].Size(), b.rarOptionsFor(ctx, vols[k], archiveListMaxMembers))
 		if err != nil {
-			break
+			return parsed, err
 		}
 		parsed = append(parsed, v)
 	}
-	return parsed
+	return parsed, nil
 }
 
 // readRARVolumesParallel parses every volume's headers concurrently (bounded by
@@ -392,7 +425,7 @@ scan:
 // Failure: when volume k fails, the volumes after it are cancelled, as the
 // serial scan cancelled its head prefetch. A volume's error is recorded in its
 // slot and not returned, so a later failure never discards the prefix before it.
-func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []*archive.RARVolume {
+func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) ([]*archive.RARVolume, error) {
 	if b.budget == nil || len(vols) == 1 {
 		return b.readRARVolumesSerial(ctx, vols, wrap)
 	}
@@ -406,6 +439,7 @@ func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile
 	var tripped atomic.Bool
 	slots := make([]*archive.RARVolume, len(vols))
 	used := make([]int64, len(vols))
+	scanErrors := make([]error, len(vols))
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
 	defer cancelAttempt()
 	ctxs := make([]context.Context, len(vols))
@@ -436,6 +470,7 @@ func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile
 			// Learns the volume's size from its first article, as the serial
 			// scan's head prefetch does.
 			if _, err := b.e.segment(vctx, b.rel, vols[k], 0, b.prio, b.fo); err != nil {
+				scanErrors[k] = err
 				fail(k)
 				return nil
 			}
@@ -449,6 +484,7 @@ func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile
 		v, err := archive.ReadRARVolume(r, vols[k].Size(), b.rarOptionsFor(vctx, vols[k], archiveListMaxMembers))
 		used[k] = start - left.Load()
 		if err != nil {
+			scanErrors[k] = err
 			fail(k)
 			return nil
 		}
@@ -466,21 +502,22 @@ func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile
 	for k, v := range slots {
 		left := b.budget.Load()
 		if used[k] > left && left != start {
-			if ctx.Err() != nil {
-				break
+			if err := ctx.Err(); err != nil {
+				return parsed, err
 			}
 			// The serial parser would hit its budget at an earlier read.
 			// Replay from this volume with the exact remaining budget so
 			// both the result and the charge match the serial scan.
-			return append(parsed, b.readRARVolumesSerial(ctx, vols[k:], wrap)...)
+			rest, err := b.readRARVolumesSerial(ctx, vols[k:], wrap)
+			return append(parsed, rest...), err
 		}
 		b.budget.Add(-used[k])
 		if v == nil {
-			break
+			return parsed, errors.Join(scanErrors[k], ctx.Err(), errArchiveListIncomplete)
 		}
 		parsed = append(parsed, v)
 	}
-	return parsed
+	return parsed, nil
 }
 
 // keepArchiveScan hands the headers a listing has just parsed to the open path
@@ -506,37 +543,43 @@ func (b *builder) keepArchiveScan(vols []*postedFile, parsed []*archive.RARVolum
 	b.e.storeArchiveScan(archiveScanKey(vols, b.rel.doc.Password()), parsed, sizes)
 }
 
-func (b *builder) listConcatRARMembers(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []core.ReleaseMember {
+func (b *builder) listConcatRARMembers(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) ([]core.ReleaseMember, error) {
 	if len(vols) > archiveListMaxRARVols {
-		return nil
+		return nil, errArchiveListBudget
 	}
 	if err := b.heads(ctx, vols); err != nil {
-		return nil
+		return nil, err
 	}
 	av := make([]archive.Volume, len(vols))
 	var total int64
 	for k, pf := range vols {
 		s := pf.Size()
 		if s < 0 || s > math.MaxInt64-total {
-			return nil
+			return nil, errArchiveListIncomplete
 		}
 		av[k] = archive.Volume{R: wrap(b.reader(ctx, pf)), Size: s}
 		total += s
 	}
 	v, err := archive.ReadRARVolume(archive.NewMultiReader(av), total, b.rarOptionsFor(ctx, vols[0], archiveListMaxMembers))
 	if err != nil {
-		return nil
+		return nil, err
+	}
+	if v.MoreVolumes || v.Number > 0 {
+		return partialRARMembers([]*archive.RARVolume{v}), archive.ErrMissingVolume
+	}
+	if len(v.Files) >= archiveListMaxMembers {
+		return partialRARMembers([]*archive.RARVolume{v}), errArchiveListBudget
 	}
 	members, err := archive.ComposeRAR([]*archive.RARVolume{v})
 	if err != nil {
-		return partialRARMembers([]*archive.RARVolume{v})
+		return partialRARMembers([]*archive.RARVolume{v}), err
 	}
-	return membersToReleaseMembers(members)
+	return listedMembers(members)
 }
 
-func (b *builder) list7zSetMembers(ctx context.Context, vols []*postedFile, head []byte, wrap func(io.ReaderAt) io.ReaderAt) []core.ReleaseMember {
+func (b *builder) list7zSetMembers(ctx context.Context, vols []*postedFile, head []byte, wrap func(io.ReaderAt) io.ReaderAt) ([]core.ReleaseMember, error) {
 	if len(head) < 32 {
-		return nil
+		return nil, errArchiveListIncomplete
 	}
 	n := len(vols)
 	probe := []*postedFile{vols[0]}
@@ -544,14 +587,14 @@ func (b *builder) list7zSetMembers(ctx context.Context, vols []*postedFile, head
 		probe = append(probe, vols[n-1])
 	}
 	if err := b.heads(ctx, probe); err != nil {
-		return nil
+		return nil, err
 	}
 	last := vols[n-1]
 	if !last.SizeKnown() {
 		slot := last.numSlots() - 1
 		ls, err := b.e.segment(ctx, b.rel, last, slot, b.prio, b.fo)
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		last.learn(slot, ls.begin, ls.end(), ls.end(), 0)
 	}
@@ -572,13 +615,13 @@ func (b *builder) list7zSetMembers(ctx context.Context, vols []*postedFile, head
 	total := calcTotal(false)
 	if total != want {
 		if len(vols) > archiveListMaxRARVols {
-			return nil
+			return nil, errArchiveListBudget
 		}
 		if err := b.heads(ctx, vols); err != nil {
-			return nil
+			return nil, err
 		}
 		if total = calcTotal(true); total != want {
-			return nil
+			return nil, errArchiveListIncomplete
 		}
 	}
 	av := make([]archive.Volume, n)
@@ -588,24 +631,24 @@ func (b *builder) list7zSetMembers(ctx context.Context, vols []*postedFile, head
 	}
 	members, err := archive.List7zWithPassword(ctx, archive.NewMultiReader(av), total, b.rel.doc.Password())
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return membersToReleaseMembers(members)
+	return listedMembers(members)
 }
 
-func (b *builder) listZIPSetMembers(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []core.ReleaseMember {
+func (b *builder) listZIPSetMembers(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) ([]core.ReleaseMember, error) {
 	if len(vols) > archiveListMaxRARVols {
-		return nil
+		return nil, errArchiveListBudget
 	}
 	if err := b.heads(ctx, vols); err != nil {
-		return nil
+		return nil, err
 	}
 	last := vols[len(vols)-1]
 	if !last.SizeKnown() {
 		slot := last.numSlots() - 1
 		ls, err := b.e.segment(ctx, b.rel, last, slot, b.prio, b.fo)
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		last.learn(slot, ls.begin, ls.end(), ls.end(), 0)
 	}
@@ -613,19 +656,18 @@ func (b *builder) listZIPSetMembers(ctx context.Context, vols []*postedFile, wra
 	for k, pf := range vols {
 		av[k] = archive.Volume{R: wrap(b.reader(ctx, pf)), Size: pf.Size()}
 	}
-	members, err := archive.ListZIP(av)
+	entries, err := archive.ReadZIPDirectory(av)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return membersToReleaseMembers(members)
+	return listedMembers(archive.ZIPDirectoryMembers(entries))
 }
 
-func membersToReleaseMembers(members []archive.Member) []core.ReleaseMember {
+func listedMembers(members []archive.Member) ([]core.ReleaseMember, error) {
 	out := make([]core.ReleaseMember, 0, min(len(members), archiveListMaxMembers))
-	idx := 0
-	for _, m := range members {
-		if m.Dir {
-			continue
+	for idx, m := range archive.FileEntries(members) {
+		if idx == archiveListMaxMembers {
+			return out, errArchiveListBudget
 		}
 		out = append(out, core.ReleaseMember{
 			Index:  idx,
@@ -633,12 +675,8 @@ func membersToReleaseMembers(members []archive.Member) []core.ReleaseMember {
 			Size:   m.Size,
 			Stored: m.Stored,
 		})
-		idx++
-		if len(out) >= archiveListMaxMembers {
-			break
-		}
 	}
-	return out
+	return out, nil
 }
 
 func partialRARMembers(vols []*archive.RARVolume) []core.ReleaseMember {
@@ -666,15 +704,20 @@ func partialRARMembers(vols []*archive.RARVolume) []core.ReleaseMember {
 	return out
 }
 
-func cloneReleaseMembersMap(in map[int][]core.ReleaseMember) map[int][]core.ReleaseMember {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[int][]core.ReleaseMember, len(in))
-	for k, v := range in {
-		cp := make([]core.ReleaseMember, len(v))
-		copy(cp, v)
-		out[k] = cp
+func cloneArchiveSets(in map[int]ArchiveSetResult) map[int]ArchiveSetResult {
+	out := make(map[int]ArchiveSetResult, len(in))
+	for i, set := range in {
+		set.Members = append([]core.ReleaseMember(nil), set.Members...)
+		out[i] = set
 	}
 	return out
+}
+
+func completeArchiveSets(sets map[int]ArchiveSetResult) bool {
+	for _, set := range sets {
+		if set.Err != nil {
+			return false
+		}
+	}
+	return true
 }

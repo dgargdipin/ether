@@ -1,10 +1,12 @@
 package backup
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/atomicfile"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -74,6 +77,8 @@ type Pending struct {
 	// Source names what is restored: a bundle or file name.
 	Source        string    `json:"source"`
 	BackupCreated time.Time `json:"backupCreated,omitzero"`
+	OnAirSkipped  bool      `json:"onairSkipped,omitempty"`
+	OnAirMissing  int       `json:"onairMissing,omitempty"`
 	Requested     time.Time `json:"requested"`
 	// Rollback is set once the swap has started: the folder (under
 	// rollbacks/) the current files move to.
@@ -85,6 +90,9 @@ type Pending struct {
 	Moved     []string `json:"moved,omitempty"`
 	Installed []string `json:"installed,omitempty"`
 	Step      string   `json:"step,omitempty"`
+	// VaultRoot is the destination of any pack replacements saved in the
+	// rollback folder. Keep it even if startup changes the settings.
+	VaultRoot string `json:"vaultRoot,omitempty"`
 	// Applied is set once every file is in place: the restored server is
 	// starting and the restore is confirmed when it is ready.
 	Applied bool `json:"applied,omitempty"`
@@ -107,6 +115,8 @@ type Report struct {
 	Kind          string    `json:"kind"`
 	Source        string    `json:"source"`
 	BackupCreated time.Time `json:"backupCreated,omitzero"`
+	OnAirSkipped  bool      `json:"onairSkipped,omitempty"`
+	OnAirMissing  int       `json:"onairMissing,omitempty"`
 	RestoredAt    time.Time `json:"restoredAt"`
 	// RolledBack is set when the backup was in place but the server could
 	// not start on it, so the original data was put back automatically.
@@ -124,6 +134,19 @@ type Report struct {
 	// Integrity is the restored database's check.
 	Integrity *store.Integrity `json:"integrity,omitempty"`
 	Error     string           `json:"error,omitempty"`
+}
+
+// undoTarget identifies the last confirmed restore independently of the
+// latest attempt's outcome.
+type undoTarget struct {
+	Rollback   string    `json:"rollback"`
+	Source     string    `json:"source"`
+	RestoredAt time.Time `json:"restoredAt"`
+}
+
+type reportRecord struct {
+	Report
+	Undo *undoTarget `json:"undo,omitempty"`
 }
 
 // fsOps are the filesystem calls a swap makes, replaceable in tests to
@@ -168,6 +191,7 @@ func RequestRestore(dataDir string, p Pending) error {
 		return ErrRestoreInProgress
 	}
 	p.Rollback, p.Moved, p.Installed, p.Step, p.Applied, p.Failure = "", nil, nil, "", false, ""
+	p.VaultRoot = ""
 	if p.Requested.IsZero() {
 		p.Requested = time.Now().UTC()
 	}
@@ -201,11 +225,11 @@ func checkStaged(dir string) error {
 	if err != nil || !st.IsDir() {
 		return ErrNoStaged
 	}
-	if _, err := os.Stat(filepath.Join(dir, "config.json")); err != nil {
+	if st, ok := statOK(filepath.Join(dir, "config.json")); !ok || !st.Mode().IsRegular() {
 		return errors.New("the prepared backup has no settings file")
 	}
 	for _, db := range []string{"ether.db", LogicalDumpFile} {
-		if _, err := os.Stat(filepath.Join(dir, db)); err == nil {
+		if st, ok := statOK(filepath.Join(dir, db)); ok && st.Mode().IsRegular() {
 			return nil
 		}
 	}
@@ -234,7 +258,10 @@ func applyPending(dataDir string, now func() time.Time, ops fsOps) (*Report, err
 		return nil, nil
 	}
 	j := journal{dataDir: dataDir, p: p, ops: ops}
-	rep := &Report{Kind: p.Kind, Source: p.Source, BackupCreated: p.BackupCreated, RestoredAt: now().UTC()}
+	rep := &Report{
+		Kind: p.Kind, Source: p.Source, BackupCreated: p.BackupCreated, RestoredAt: now().UTC(),
+		OnAirSkipped: p.OnAirSkipped, OnAirMissing: p.OnAirMissing,
+	}
 	if p.Rollback != "" {
 		// A previous start stopped part way through the swap, or never
 		// got the restored server ready: put the originals back.
@@ -272,11 +299,16 @@ func applyPending(dataDir string, now func() time.Time, ops fsOps) (*Report, err
 		return fail(err.Error())
 	}
 	_, rep.Logical = statOK(filepath.Join(j.staged(), LogicalDumpFile))
-	name := "restore-" + rep.RestoredAt.Format("20060102T150405.000Z")
-	if err := os.MkdirAll(filepath.Join(dataDir, RollbackDir, name), 0o700); err != nil {
+	root := filepath.Join(dataDir, RollbackDir)
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return fail("could not create the rollback folder: " + err.Error())
 	}
-	syncDir(filepath.Join(dataDir, RollbackDir))
+	dir, err := os.MkdirTemp(root, "restore-"+rep.RestoredAt.Format("20060102T150405.000Z")+"-")
+	if err != nil {
+		return fail("could not create the rollback folder: " + err.Error())
+	}
+	syncDir(root)
+	name := filepath.Base(dir)
 	p.Rollback = name
 	if err := j.save(); err != nil {
 		_ = os.Remove(j.rollback())
@@ -289,7 +321,7 @@ func applyPending(dataDir string, now func() time.Time, ops fsOps) (*Report, err
 		rep.Status, rep.Error = "failed", swapErr.Error()
 		return rep, saveReport(dataDir, rep)
 	}
-	if mergeErr := mergeMedia(j.staged(), dataDir); mergeErr != nil {
+	if mergeErr := j.mergeMedia(); mergeErr != nil {
 		if err := j.undo(); err != nil {
 			return rep, fmt.Errorf("restore failed (%v) and the original files could not be put back; they are in %s: %w", mergeErr, j.rollback(), err)
 		}
@@ -304,8 +336,6 @@ func applyPending(dataDir string, now func() time.Time, ops fsOps) (*Report, err
 		rep.Status, rep.Error = "failed", "could not record the restore: "+err.Error()
 		return rep, saveReport(dataDir, rep)
 	}
-	// The previous restore's report no longer describes this server.
-	_ = removeFile(filepath.Join(dataDir, ReportFile))
 	rep.Status, rep.Rollback, rep.RollbackPath, rep.Files = "applied", name, j.rollback(), slices.Clone(p.Moved)
 	return rep, nil
 }
@@ -344,7 +374,13 @@ func confirmRestore(dataDir string, rep *Report, ops fsOps) error {
 	// From here the restore stands; a report that cannot be written only
 	// loses the summary.
 	reportErr := saveReport(dataDir, rep)
-	_ = os.RemoveAll(j.staged())
+	if reportErr != nil {
+		// Once the swap is committed, the old report's undo target is stale.
+		_ = DismissReport(dataDir)
+	}
+	if storage, err := liveRestoreStorage(dataDir); err == nil && !storage.inside(j.staged()) {
+		_ = os.RemoveAll(j.staged())
+	}
 	pruneRollbacks(dataDir, p.Rollback)
 	return reportErr
 }
@@ -372,7 +408,7 @@ func rollbackApplied(dataDir string, now func() time.Time, reason string, ops fs
 		return nil, err
 	}
 	rep := &Report{Kind: p.Kind, Source: p.Source, BackupCreated: p.BackupCreated, RestoredAt: now().UTC(),
-		Status: "failed", RolledBack: true, Error: p.Failure}
+		Status: "failed", RolledBack: true, Error: p.Failure, OnAirSkipped: p.OnAirSkipped, OnAirMissing: p.OnAirMissing}
 	if err := j.undo(); err != nil {
 		return rep, fmt.Errorf("the restored backup could not start and the original files could not be put back; they are in %s: %w", j.rollback(), err)
 	}
@@ -525,6 +561,9 @@ func (j *journal) undo() error {
 	if err := j.save(); err != nil {
 		return err
 	}
+	if err := j.undoVault(); err != nil {
+		return fmt.Errorf("put back vault packs: %w", err)
+	}
 	if len(j.p.Installed) > 0 {
 		if err := os.MkdirAll(j.staged(), 0o700); err != nil {
 			return err
@@ -589,14 +628,40 @@ func pruneRollbacks(dataDir, keep string) {
 
 // ReadReport returns the last restore's report, or nil.
 func ReadReport(dataDir string) (*Report, error) {
-	var r Report
+	record, err := readReportRecord(dataDir)
+	if record == nil {
+		return nil, err
+	}
+	return &record.Report, nil
+}
+
+func readReportRecord(dataDir string) (*reportRecord, error) {
+	var r reportRecord
 	if err := readJSON(filepath.Join(dataDir, ReportFile), &r); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	// Older reports stored the target as part of the successful outcome.
+	if r.Undo == nil && r.Status == "restored" && r.Rollback != "" {
+		r.Undo = &undoTarget{Rollback: r.Rollback, Source: r.Source, RestoredAt: r.RestoredAt}
+	}
 	return &r, nil
+}
+
+func (r *reportRecord) undoRequest(dataDir string) (Pending, error) {
+	if r == nil || r.Undo == nil {
+		return Pending{}, errors.New("there is no restore to undo")
+	}
+	staged := RollbackDir + "/" + r.Undo.Rollback
+	if !validStagedName(staged) {
+		return Pending{}, ErrNoStaged
+	}
+	if err := checkStaged(filepath.Join(dataDir, filepath.FromSlash(staged))); err != nil {
+		return Pending{}, err
+	}
+	return Pending{Staged: staged, Kind: "undo", Source: r.Undo.Source, BackupCreated: r.Undo.RestoredAt}, nil
 }
 
 // DismissReport removes the report; the rollback folder stays.
@@ -608,21 +673,25 @@ func DismissReport(dataDir string) error {
 // replaced (its rollback folder), as a restore of their own: the restored
 // data moves into a new rollback folder, so an undo can itself be undone.
 func RequestUndo(dataDir string) error {
-	r, err := ReadReport(dataDir)
+	r, err := readReportRecord(dataDir)
 	if err != nil {
 		return err
 	}
-	if r == nil || r.Status != "restored" || r.Rollback == "" {
-		return errors.New("there is no restore to undo")
+	p, err := r.undoRequest(dataDir)
+	if err != nil {
+		return err
 	}
-	return RequestRestore(dataDir, Pending{
-		Staged: RollbackDir + "/" + r.Rollback, Kind: "undo",
-		Source: r.Source, BackupCreated: r.RestoredAt,
-	})
+	return RequestRestore(dataDir, p)
 }
 
 func saveReport(dataDir string, r *Report) error {
-	return writeJSON(filepath.Join(dataDir, ReportFile), r)
+	record := reportRecord{Report: *r}
+	if r.Status == "restored" {
+		record.Undo = &undoTarget{Rollback: r.Rollback, Source: r.Source, RestoredAt: r.RestoredAt}
+	} else if previous, _ := readReportRecord(dataDir); previous != nil {
+		record.Undo = previous.Undo
+	}
+	return writeJSON(filepath.Join(dataDir, ReportFile), record)
 }
 
 // writeJSON writes v to path atomically and durably, owner-only: the
@@ -667,16 +736,15 @@ func statOK(path string) (fs.FileInfo, bool) {
 // owner-only (the same write the restore journal uses).
 func WriteJSONDurable(path string, v any) error { return writeJSON(path, v) }
 
-// mergeMedia adds the staged backup's On Air asset files to the data
-// directory's. Asset files are named by their sha256 and never change, so
-// one already present is the same file and is kept, and nothing is removed:
-// files the restored database no longer references are swept by On Air
-// later, which also makes an undo safe without journalling these moves.
-func mergeMedia(staged, dataDir string) error {
-	if err := installVault(staged, dataDir); err != nil {
+// mergeMedia adds the staged backup's assets and repairs damaged copies.
+// On Air names assets by content, so a repair is valid for both the old
+// and new database. Unreferenced assets are left to On Air's sweep.
+func (j *journal) mergeMedia() error {
+	if err := j.installVault(); err != nil {
 		return err
 	}
-	src := filepath.Join(staged, OnAirAssetDir)
+	dataDir := j.dataDir
+	src := filepath.Join(j.staged(), OnAirAssetDir)
 	shards, err := os.ReadDir(src)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -699,13 +767,25 @@ func mergeMedia(staged, dataDir string) error {
 				continue
 			}
 			dst := onairAssetPath(dataDir, d)
-			if _, err := os.Stat(dst); err == nil {
+			path := filepath.Join(src, shard.Name(), d)
+			staged, err := f.Info()
+			if err != nil {
+				return err
+			}
+			if !staged.Mode().IsRegular() {
+				continue
+			}
+			matches, err := mediaMatches(dst, d, staged.Size())
+			if err != nil {
+				return err
+			}
+			if matches {
 				continue
 			}
 			if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 				return err
 			}
-			if err := os.Rename(filepath.Join(src, shard.Name(), d), dst); err != nil {
+			if err := os.Rename(path, dst); err != nil {
 				return err
 			}
 			// A fresh time keeps the orphan sweep's age guard from taking a
@@ -715,4 +795,25 @@ func mergeMedia(staged, dataDir string) error {
 		syncDir(filepath.Join(dataDir, OnAirAssetDir, shard.Name()))
 	}
 	return nil
+}
+
+func mediaMatches(path, digest string, size int64) (bool, error) {
+	st, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !st.Mode().IsRegular() || st.Size() != size {
+		return false, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	return n == size && hex.EncodeToString(h.Sum(nil)) == digest, err
 }

@@ -149,27 +149,46 @@ func FavoriteAllowed(ctx context.Context, viewer *core.User, subject FavoriteSub
 // error is returned and the decision is false, so the caller fails closed. A missing title
 // or a hidden or missing parent is a deny without an error.
 func FavoriteTitlesCached(ctx context.Context, viewer *core.User, keys []core.RatingKey, visibility Visibility, cached func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)) (bool, error) {
+	allowed, err := favoriteAllowedTitleKeys(ctx, viewer, keys, visibility, cached, true)
+	if err != nil || viewer == nil || cached == nil {
+		return false, err
+	}
+	for _, key := range keys {
+		if !allowed[key] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// FavoriteAllowedTitleKeys checks access to each title using batched local
+// title and parent reads.
+func FavoriteAllowedTitleKeys(ctx context.Context, viewer *core.User, keys []core.RatingKey, visibility Visibility, cached func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)) (map[core.RatingKey]bool, error) {
+	return favoriteAllowedTitleKeys(ctx, viewer, keys, visibility, cached, false)
+}
+
+func favoriteAllowedTitleKeys(ctx context.Context, viewer *core.User, keys []core.RatingKey, visibility Visibility, cached func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error), requireAll bool) (map[core.RatingKey]bool, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if viewer == nil || cached == nil {
-		return false, nil
+		return nil, nil
 	}
 	titles, err := cached(ctx, keys)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	var parents []core.RatingKey
 	for _, key := range keys {
 		title, ok := titles[key]
-		if !ok {
-			return false, nil
+		if !ok && requireAll {
+			return nil, nil
 		}
-		if title.ShowKey != 0 {
+		if ok && title.ShowKey != 0 {
 			parents = append(parents, title.ShowKey)
 		}
 	}
 	shows, err := cached(ctx, parents)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	visibility.GetTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 		show, ok := shows[key]
@@ -178,11 +197,25 @@ func FavoriteTitlesCached(ctx context.Context, viewer *core.User, keys []core.Ra
 		}
 		return &show, nil
 	}
+	allowed := make(map[core.RatingKey]bool, len(titles))
+	if visibility.TitleScope != nil {
+		for _, key := range keys {
+			if title, ok := titles[key]; ok && visibility.Visible(ctx, viewer, &title) {
+				allowed[key] = true
+			}
+		}
+		return allowed, nil
+	}
+	// Without a per-title scope every title shares ctx, so discovery evidence
+	// is judged in one batch instead of one gate query per title.
+	candidates := make([]core.Title, 0, len(keys))
 	for _, key := range keys {
-		title := titles[key]
-		if !visibility.Visible(ctx, viewer, &title) {
-			return false, nil
+		if title, ok := titles[key]; ok && visibility.Playable(ctx, viewer, &title) {
+			candidates = append(candidates, title)
 		}
 	}
-	return true, nil
+	for _, title := range visibility.Available(ctx, viewer, candidates) {
+		allowed[title.Key] = true
+	}
+	return allowed, nil
 }

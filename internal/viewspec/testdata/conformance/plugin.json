@@ -1,0 +1,354 @@
+{
+  "deep": {
+    "ok": true,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "widget",
+          "widget": "ether.actionButton",
+          "props": {
+            "label": "Go",
+            "action": "go",
+            "params": {
+              "a": {
+                "b": {
+                  "c": {
+                    "id": {
+                      "$": "id"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "action": {
+      "data": {
+        "id": 42
+      },
+      "name": "go",
+      "payload": {
+        "a": {
+          "b": {
+            "c": {
+              "id": 42
+            }
+          }
+        }
+      }
+    }
+  },
+  "nested": {
+    "ok": true,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "widget",
+          "widget": "ether.actionButton",
+          "props": {
+            "label": "Go",
+            "action": "go",
+            "params": {
+              "kind": "table",
+              "variant": "small"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "unicode": {
+    "ok": true,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "text",
+          "content": {
+            "$": "映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映"
+          }
+        }
+      ]
+    }
+  },
+  "many": {
+    "ok": false,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        },
+        {
+          "kind": "text",
+          "content": "x"
+        }
+      ]
+    }
+  },
+  "ascii-200": {
+    "ok": true,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "text",
+          "content": {
+            "$": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ]
+    }
+  },
+  "ascii-201": {
+    "ok": false,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "text",
+          "content": {
+            "$": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ]
+    }
+  },
+  "cjk-200": {
+    "ok": true,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "text",
+          "content": {
+            "$": "映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映"
+          }
+        }
+      ]
+    }
+  },
+  "cjk-201": {
+    "ok": false,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "text",
+          "content": {
+            "$": "映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映映"
+          }
+        }
+      ]
+    }
+  },
+  "supplementary-200": {
+    "ok": true,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "text",
+          "content": {
+            "$": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+          }
+        }
+      ]
+    }
+  },
+  "supplementary-201": {
+    "ok": false,
+    "spec": {
+      "specVersion": 1,
+      "layout": "list",
+      "header": [],
+      "body": [
+        {
+          "kind": "text",
+          "content": {
+            "$": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+          }
+        }
+      ]
+    }
+  }
+}

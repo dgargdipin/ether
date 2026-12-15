@@ -280,7 +280,7 @@ func TestSeaDexDurableCacheAndStaleWhileRevalidate(t *testing.T) {
 	}
 }
 
-func TestSeaDexOnlyFetchesForPlayedOrOpenedTitles(t *testing.T) {
+func TestSeaDexOnlyFetchesForPlayedTitles(t *testing.T) {
 	ctx := context.Background()
 	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
 
@@ -345,22 +345,31 @@ func TestSeaDexOnlyFetchesForPlayedOrOpenedTitles(t *testing.T) {
 		t.Fatalf("unattended or non-anime paths triggered %d SeaDex requests, want 0", seaDexHits.Load())
 	}
 
-	// Opening the anime title's detail page (RefillSearchCache) warms SeaDex in background.
+	// An automatic detail refill only reads existing release data.
 	if ch := svc.RefillSearchCache(anime); ch != nil {
 		<-ch
 	}
 	if err := svc.flushSeaDex(ctx); err != nil {
 		t.Fatalf("flushSeaDex after detail open: %v", err)
 	}
+	if seaDexHits.Load() != 0 {
+		t.Fatalf("detail open made %d metadata requests", seaDexHits.Load())
+	}
+	if _, err := svc.Resolve(ctx, core.ResolveRequest{Title: anime, Client: caps}); err != nil {
+		t.Fatalf("first Play: %v", err)
+	}
+	if err := svc.flushSeaDex(ctx); err != nil {
+		t.Fatalf("flush metadata after Play: %v", err)
+	}
 	if seaDexHits.Load() != 1 {
-		t.Fatalf("detail open SeaDex hits = %d, want 1", seaDexHits.Load())
+		t.Fatalf("Play made %d metadata requests, want 1", seaDexHits.Load())
 	}
 
 	res, err := svc.Resolve(ctx, core.ResolveRequest{Title: anime, Client: caps})
 	if err != nil {
-		t.Fatalf("Resolve after detail open: %v", err)
+		t.Fatalf("Resolve after first Play: %v", err)
 	}
 	if res.Release.ID != "jysze" {
-		t.Fatalf("winner after detail open = %q, want jysze", res.Release.ID)
+		t.Fatalf("winner after first Play = %q, want jysze", res.Release.ID)
 	}
 }

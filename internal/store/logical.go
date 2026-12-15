@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -81,6 +82,10 @@ type queryer interface {
 }
 
 func listTables(ctx context.Context, q queryer, d Dialect) ([]string, error) {
+	return listLogicalTables(ctx, q, d, false)
+}
+
+func listLogicalTables(ctx context.Context, q queryer, d Dialect, liveCopy bool) ([]string, error) {
 	// Ordinary tables only: a virtual table (a full-text index) and its
 	// shadow tables are derived from the tables they index; a restore
 	// rebuilds them by replaying their triggers (restore.go).
@@ -99,7 +104,7 @@ func listTables(ctx context.Context, q queryer, d Dialect) ([]string, error) {
 		if err := rows.Scan(&name); err != nil {
 			return nil, err
 		}
-		if name != "schema_migrations" && !isLocalTable(name) {
+		if name != "schema_migrations" && !omitLogicalTable(name, liveCopy) {
 			out = append(out, name)
 		}
 	}
@@ -130,16 +135,14 @@ func parentTables(ctx context.Context, q queryer, d Dialect, table string) ([]st
 }
 
 // orderedTables returns tables sorted so referenced tables come first.
-func orderedTables(ctx context.Context, q queryer, d Dialect) ([]string, error) {
-	tables, err := listTables(ctx, q, d)
-	if err != nil {
-		return nil, err
-	}
+func orderedTables(ctx context.Context, q queryer, d Dialect, tables []string) ([]string, error) {
 	deps := map[string][]string{}
 	for _, t := range tables {
-		if deps[t], err = parentTables(ctx, q, d, t); err != nil {
+		parents, err := parentTables(ctx, q, d, t)
+		if err != nil {
 			return nil, fmt.Errorf("foreign keys of %s: %w", t, err)
 		}
+		deps[t] = parents
 	}
 	var out []string
 	state := map[string]int{} // 1 visiting, 2 done
@@ -150,7 +153,7 @@ func orderedTables(ctx context.Context, q queryer, d Dialect) ([]string, error) 
 		}
 		state[t] = 1
 		for _, p := range deps[t] {
-			if p != t {
+			if _, inDump := deps[p]; p != t && inDump {
 				visit(p)
 			}
 		}
@@ -168,15 +171,31 @@ func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`)
 // ExportLogical writes a consistent logical dump of every table in db to w.
 func ExportLogical(ctx context.Context, db *sql.DB, w io.Writer) error {
 	d := DialectOf(db)
-	opts := &sql.TxOptions{ReadOnly: true}
-	if d == Postgres {
-		opts.Isolation = sql.LevelRepeatableRead
-	}
-	tx, err := db.BeginTx(ctx, opts)
+	tx, err := beginLogicalSnapshot(ctx, db, d)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	tables, err := listTables(ctx, tx, d)
+	if err != nil {
+		return err
+	}
+	return writeLogicalSnapshot(ctx, tx, d, tables, w)
+}
+
+func beginLogicalSnapshot(ctx context.Context, db *sql.DB, d Dialect) (*sql.Tx, error) {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if d == Postgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	return db.BeginTx(ctx, opts)
+}
+
+func writeLogicalSnapshot(ctx context.Context, tx *sql.Tx, d Dialect, tables []string, w io.Writer) error {
+	ordered, err := orderedTables(ctx, tx, d, tables)
+	if err != nil {
+		return err
+	}
 	bw := bufio.NewWriterSize(w, 256<<10)
 	enc := json.NewEncoder(bw)
 	enc.SetEscapeHTML(false)
@@ -203,12 +222,8 @@ func ExportLogical(ctx context.Context, db *sql.DB, w io.Writer) error {
 	if err := enc.Encode(h); err != nil {
 		return err
 	}
-	tables, err := orderedTables(ctx, tx, d)
-	if err != nil {
-		return err
-	}
 	var total int64
-	for _, t := range tables {
+	for _, t := range ordered {
 		n, err := exportTable(ctx, tx, enc, d, t)
 		if err != nil {
 			return fmt.Errorf("export %s: %w", t, err)
@@ -331,7 +346,94 @@ var ErrNotEmpty = errors.New("store: restore target database is not empty")
 // hold no rows in any table the dump contains. It runs in one transaction.
 // The target's triggers are suspended while rows are written; see
 // restore.go.
-func ImportLogical(ctx context.Context, db *sql.DB, r io.Reader) (err error) {
+func ImportLogical(ctx context.Context, db *sql.DB, r io.Reader) error {
+	return importLogical(ctx, db, r, "", nil)
+}
+
+// ImportLogicalOnce records a pending dump's SHA-256 in the same transaction
+// as its rows. A retry with that digest succeeds without importing again.
+func ImportLogicalOnce(ctx context.Context, db *sql.DB, r io.Reader, digest string) error {
+	return importLogical(ctx, db, r, digest, nil)
+}
+
+const logicalImportReceipts = "logical_import_receipts"
+
+func init() {
+	RegisterLocalTable(logicalImportReceipts)
+}
+
+// CopyProgress reports rows inserted in the current table and completed tables.
+type CopyProgress struct {
+	Tables, Total int
+	Rows          int64
+	Verifying     bool
+}
+
+type logicalCopy struct {
+	tables []string
+	report func(CopyProgress)
+}
+
+func (c logicalCopy) emit(tables int, rows int64, verifying bool) {
+	if c.report != nil {
+		c.report(CopyProgress{Tables: tables, Total: len(c.tables), Rows: rows, Verifying: verifying})
+	}
+}
+
+// CopyLogical moves a consistent logical snapshot and verifies each copied
+// table inside the destination transaction before rebuilding derived data.
+func CopyLogical(ctx context.Context, src, dst *sql.DB, report func(CopyProgress)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d := DialectOf(src)
+	tx, err := beginLogicalSnapshot(ctx, src, d)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	tables, err := listLogicalTables(ctx, tx, d, true)
+	if err != nil {
+		return err
+	}
+	move := logicalCopy{tables: tables, report: report}
+	move.emit(0, 0, false)
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = pw.CloseWithError(writeLogicalSnapshot(ctx, tx, d, tables, pw))
+	}()
+	defer func() {
+		cancel()
+		_ = pr.Close()
+		<-done
+	}()
+	return importLogical(ctx, dst, pr, "", &move)
+}
+
+// ErrCopyTableMismatch means the source and destination have different sets
+// of transferable tables. Backup restores still allow older schemas.
+var ErrCopyTableMismatch = errors.New("store: live copy table sets differ")
+
+func verifyCopyTables(source, target []string) error {
+	var missing, extra []string
+	for _, table := range source {
+		if !slices.Contains(target, table) {
+			missing = append(missing, table)
+		}
+	}
+	for _, table := range target {
+		if !slices.Contains(source, table) {
+			extra = append(extra, table)
+		}
+	}
+	if len(missing)+len(extra) != 0 {
+		return fmt.Errorf("%w (missing on destination: %v; only on destination: %v)", ErrCopyTableMismatch, missing, extra)
+	}
+	return nil
+}
+
+func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, move *logicalCopy) error {
 	d := DialectOf(db)
 	dec := newLogicalDecoder(r)
 	h, err := dec.header()
@@ -351,14 +453,32 @@ func ImportLogical(ctx context.Context, db *sql.DB, r io.Reader) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			tx.Rollback()
+	defer tx.Rollback()
+	if digest != "" {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+logicalImportReceipts+` (digest TEXT PRIMARY KEY)`); err != nil {
+			return err
 		}
-	}()
-	targetTables, err := listTables(ctx, tx, d)
+		receipt, err := tx.ExecContext(ctx, `INSERT INTO `+logicalImportReceipts+`(digest) VALUES (?) ON CONFLICT(digest) DO NOTHING`, digest)
+		if err != nil {
+			return err
+		}
+		n, err := receipt.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+	}
+	targetTables, err := listLogicalTables(ctx, tx, d, move != nil)
 	if err != nil {
 		return err
+	}
+	if move != nil {
+		if err := verifyCopyTables(move.tables, targetTables); err != nil {
+			move.emit(0, 0, true)
+			return err
+		}
 	}
 	seeded := seededTables()
 	for _, t := range targetTables {
@@ -388,6 +508,7 @@ func ImportLogical(ctx context.Context, db *sql.DB, r io.Reader) (err error) {
 	restored := map[string]bool{}
 	var tables int
 	var total int64
+	counts := map[string]int64{}
 	for {
 		head, end, err := dec.next()
 		if err != nil {
@@ -399,7 +520,7 @@ func ImportLogical(ctx context.Context, db *sql.DB, r io.Reader) (err error) {
 			}
 			break
 		}
-		if !known[head.Table] && history.tables[strings.ToLower(head.Table)] {
+		if move == nil && !known[head.Table] && history.tables[strings.ToLower(head.Table)] {
 			// Dropped by a later migration: a backup from before it
 			// still restores, without the table.
 			n, err := skipRows(dec)
@@ -460,12 +581,56 @@ func ImportLogical(ctx context.Context, db *sql.DB, r io.Reader) (err error) {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+quoteIdent(head.Table)); err != nil {
 			return err
 		}
-		n, err := importRows(ctx, tx, dec, head, keptKinds, width, keep, d)
+		var onRows func(int64)
+		if move != nil && move.report != nil {
+			onRows = func(rows int64) { move.emit(tables, rows, false) }
+		}
+		n, err := importRows(ctx, tx, dec, head, keptKinds, width, keep, d, onRows)
 		if err != nil {
 			return fmt.Errorf("restore %s: %w", head.Table, err)
 		}
 		tables++
 		total += n
+		if move != nil {
+			counts[head.Table] = n
+			move.emit(tables, 0, false)
+		}
+	}
+	if move != nil {
+		if _, err := io.Copy(io.Discard, r); err != nil {
+			return err
+		}
+		move.emit(tables, 0, true)
+		verifiedTables, err := listLogicalTables(ctx, tx, d, true)
+		if err != nil {
+			return err
+		}
+		if err := verifyCopyTables(move.tables, verifiedTables); err != nil {
+			return err
+		}
+		if len(restored) != len(verifiedTables) {
+			return fmt.Errorf("%w (copied %d of %d tables)", ErrCopyTableMismatch, len(restored), len(verifiedTables))
+		}
+		for table, expected := range counts {
+			var actual int64
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+quoteIdent(table)).Scan(&actual); err != nil {
+				return fmt.Errorf("verify %s: %w", table, err)
+			}
+			if actual != expected {
+				return fmt.Errorf("verify %s: got %d rows, expected %d", table, actual, expected)
+			}
+		}
+	}
+	if d == Postgres {
+		// The target was empty when the transaction began. Collect stats
+		// now so trigger replays and restore hooks plan against the load.
+		for _, table := range targetTables {
+			if restored[table] {
+				if _, err := tx.ExecContext(ctx, "ANALYZE "+quoteIdent(table)); err != nil {
+					return fmt.Errorf("analyze restored table %s: %w", table, err)
+				}
+			}
+		}
 	}
 	if err := resumeTriggers(ctx, tx, d, suspended, restored); err != nil {
 		return err
@@ -474,6 +639,7 @@ func ImportLogical(ctx context.Context, db *sql.DB, r io.Reader) (err error) {
 		if err := resetIdentities(ctx, tx); err != nil {
 			return err
 		}
+		rctx = context.WithValue(rctx, restoreTriggersKey{}, suspended)
 	}
 	if err := finish(rctx, tx); err != nil {
 		return err
@@ -564,7 +730,7 @@ const (
 // importRows inserts a table's rows in multi-row batches. One statement per
 // row costs a round trip and an executor start per row, which dominates a
 // restore of a large library.
-func importRows(ctx context.Context, tx *sql.Tx, dec *logicalDecoder, head *logicalTable, kinds []string, width int, keep []int, d Dialect) (int64, error) {
+func importRows(ctx context.Context, tx *sql.Tx, dec *logicalDecoder, head *logicalTable, kinds []string, width int, keep []int, d Dialect, onRows func(int64)) (int64, error) {
 	cols := len(head.Columns)
 	if cols == 0 {
 		return 0, errors.New("no restorable columns")
@@ -636,6 +802,9 @@ func importRows(ctx context.Context, tx *sql.Tx, dec *logicalDecoder, head *logi
 		if len(args) == batch*cols {
 			if err := flush(); err != nil {
 				return n, fmt.Errorf("rows up to %d: %w", n, err)
+			}
+			if onRows != nil {
+				onRows(n)
 			}
 		}
 	}

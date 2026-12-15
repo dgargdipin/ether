@@ -1,11 +1,31 @@
 package silo
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
+
+func (i *instance) countCollectionCards(ctx context.Context, row frontend.Row, views []frontend.View) int {
+	n := 0
+	for _, entry := range row.Entries {
+		c := entry.Collection
+		if entry.Kind != frontend.RowEntryCollection || c == nil {
+			continue
+		}
+		view := collectionViewFor(c.Type, views)
+		if view == "" {
+			continue
+		}
+		if _, err := i.wireID(ctx, "library", view); err != nil {
+			continue
+		}
+		n++
+	}
+	return n
+}
 
 func (i *instance) collectionSection(r *http.Request, v *frontend.Viewer, credential string, row frontend.Row, views []frontend.View) map[string]any {
 	var cards []any

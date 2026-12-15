@@ -1,3 +1,4 @@
+import { ConsoleImage } from "../../../../components/ConsoleImage";
 import "./create-reveal.css";
 import { AgentPanel } from "@braedonsaunders/appkit-ai/react";
 import { Button } from "@braedonsaunders/appkit-ui";
@@ -406,7 +407,7 @@ export function CreateTab({
             }}
           >
             {preview.brand.logo?.length === 64 ? (
-              <img
+              <ConsoleImage
                 className="h-12 w-12 object-contain"
                 src={studio.thumb(preview.brand.logo)}
                 alt={t("Logo")}

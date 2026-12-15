@@ -11,7 +11,7 @@ import (
 
 // holdAbandonedPrepareLocked retains the most recent compatible completed
 // Plex preparation while the retry tries its own selection. Caller holds m.mu.
-func (m *Manager) holdAbandonedPrepareLocked(id identity, current *flight, caps core.ClientCaps, prefer string, exact bool) *flight {
+func (m *Manager) holdAbandonedPrepareLocked(ctx context.Context, id identity, current *flight, caps core.ClientCaps, prefer string, exact bool) *flight {
 	now := time.Now()
 	var prior *flight
 	for f, key := range m.abandonedPrepares {
@@ -26,7 +26,7 @@ func (m *Manager) holdAbandonedPrepareLocked(id identity, current *flight, caps 
 			continue
 		}
 		s := f.sess
-		if f.err != nil || s == nil || s.caps.Protocol != "plex" || s.claimed || m.sessions[s.id] != s || !m.sessionFitsSelection(s, caps, prefer, exact) {
+		if f.err != nil || s == nil || s.caps.Protocol != "plex" || s.claimed || m.sessions[s.id] != s || !m.sessionFitsSelection(ctx, s, caps, prefer, exact) {
 			continue
 		}
 		if prior == nil || f.abandonDeadline.After(prior.abandonDeadline) {
@@ -62,6 +62,7 @@ func (m *Manager) claimAbandonedPrepare(ctx context.Context, f *flight, id ident
 	s := f.sess
 	g := s.current()
 	if ctx.Err() != nil || g == nil || permanentSourceFailure(g.sourceFailure()) || m.titleReleaseRejected(ctx, id.key, g.res.Release) ||
+		!m.sourceAllowedByAlwaysUsenet(g.res.Release) ||
 		!m.ownerPinAllowsRequest(core.ResolveRequest{Title: s.title, Client: caps, User: user, Prefer: prefer}, g.releaseID()) {
 		return false
 	}
@@ -81,7 +82,7 @@ func (m *Manager) claimAbandonedPrepare(ctx context.Context, f *flight, id ident
 	m.mu.Lock()
 	if ctx.Err() != nil || m.closed || m.draining || m.sessions[s.id] != s ||
 		(s.claimed && m.byIdent[id] != s) || (m.byIdent[id] != nil && m.byIdent[id] != s) || s.current() != g || m.openFailures[id.key][g.releaseID()] ||
-		!m.sessionFitsSelection(s, caps, prefer, exact) {
+		!m.sessionFitsSelection(ctx, s, caps, prefer, exact) {
 		m.mu.Unlock()
 		return false
 	}

@@ -27,11 +27,14 @@ func httpInfo() core.MediaInfo {
 func TestHTTPSessionServesMatroska(t *testing.T) {
 	fr := newFakeRunner()
 	m := newTestManager(t, fr, config.Transcode{})
+	info := httpInfo()
+	info.Streams[1].Language, info.Streams[1].Default = "jpn", true
+	info.Streams = append(info.Streams, core.StreamInfo{Index: 2, Type: "audio", Codec: "aac", Language: "eng", Channels: 2})
 	hs, err := m.StartHLS(context.Background(), core.HLSRequest{
 		SessionID:   "http-1",
 		InputURL:    "http://127.0.0.1/src",
-		Info:        httpInfo(),
-		Decision:    core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, Container: "mkv"},
+		Info:        info,
+		Decision:    core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, AudioStream: 2, Container: "mkv"},
 		Protocol:    core.ProtocolHTTP,
 		StartOffset: 15 * time.Second,
 	})
@@ -63,6 +66,10 @@ func TestHTTPSessionServesMatroska(t *testing.T) {
 
 	args := fr.lastStart()
 	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-map 0:2 ") || strings.Contains(joined, "-map 0:1 ") ||
+		!strings.Contains(joined, "-metadata:s:a:0 language=eng") {
+		t.Fatalf("expected only selected audio stream 2 with its English language tag, args %q", joined)
+	}
 	if !strings.Contains(joined, "-f matroska") || !strings.Contains(joined, "pipe:1") {
 		t.Fatalf("args %q missing matroska pipe", joined)
 	}

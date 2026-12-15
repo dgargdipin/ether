@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 )
 
@@ -50,20 +51,57 @@ func (a *App) ownerSessionStatusesWithBudget(sessions []*core.PlaySession) []own
 }
 
 func ownerSessionStatuses(sessions []*core.PlaySession) []ownerSessionStatus {
+	// A frontend may prepare a new source while delivery continues on the
+	// current one. Show the playing or paused session until the handoff.
+	// Keep standalone starts and independent file, disc and live TV sessions.
+	playing := make(map[ownerPlaybackKey]struct{})
+	for _, s := range sessions {
+		if key, ok := ownerStatusPlaybackKey(s); ok && !s.PreparedOnly &&
+			(core.SessionActiveStream(s) || core.SessionPaused(s)) {
+			playing[key] = struct{}{}
+		}
+	}
 	out := make([]ownerSessionStatus, 0, len(sessions))
 	for _, p := range sessions {
-		if p != nil {
-			out = append(out, ownerSessionDetails(p))
+		if p == nil {
+			continue
 		}
+		if key, ok := ownerStatusPlaybackKey(p); ok && p.PreparedOnly {
+			if _, exists := playing[key]; exists {
+				continue
+			}
+		}
+		out = append(out, ownerSessionDetails(p))
 	}
 	return out
 }
+
+type ownerPlaybackKey struct {
+	viewer   int64
+	client   string
+	protocol core.Protocol
+	item     core.RatingKey
+}
+
+func ownerStatusPlaybackKey(s *core.PlaySession) (ownerPlaybackKey, bool) {
+	if s == nil || s.UserID == 0 || s.ClientID == "" || s.Key == 0 ||
+		s.IndependentRead || s.Client.StaticRead || s.Client.Protocol == "webdav" || s.PlaybackGroup != "" || s.LiveChannel != nil {
+		return ownerPlaybackKey{}, false
+	}
+	return ownerPlaybackKey{viewer: s.UserID, client: s.ClientID, protocol: s.Client.Protocol, item: s.Key}, true
+}
+
 func ownerSessionDetails(p *core.PlaySession) ownerSessionStatus {
 	out := ownerSessionStatus{
 		PlaySession:   p,
 		IP:            p.Client.ClientIP,
 		NetworkReason: clientnet.LocalityReason(p.Client.ClientIP, p.Client.Remote),
 		RatingKey:     p.Key,
+	}
+	if display := frontend.PlayingSourceDisplay(p); display != nil {
+		view := *p
+		view.PlaybackSource = display
+		out.PlaySession = &view
 	}
 	// Direct play and copies carry the source's own bitrate. Delivery speed
 	// (SpeedBps) is bursty — zero while the player's buffer is full, hundreds

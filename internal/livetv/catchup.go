@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -23,6 +25,13 @@ type CatchUpError = frontend.CatchUpError
 var ErrInvalidCatchUpRange = frontend.ErrInvalidCatchUpRange
 
 func archiveUnavailable() error { return &CatchUpError{Code: "catchup_unavailable"} }
+
+func archiveIdentity(info CatchUpInfo) *core.PlaybackArchive {
+	return &core.PlaybackArchive{
+		ChannelID: info.ChannelID, ProgrammeID: info.ProgrammeID,
+		Start: info.Start.UTC(), End: info.End.UTC(),
+	}
+}
 
 type catchUpSession struct {
 	provider     *providerChange
@@ -111,13 +120,45 @@ func (s *Service) catchUpSelection(ctx context.Context, u *core.User, c Channel,
 	return info, nil
 }
 
+func (s *Service) RecordCatchUpPlaybackFailure(ctx context.Context, viewer *core.Viewer, caps core.ClientCaps, title string, err error) {
+	if viewer == nil {
+		return
+	}
+	id := liveSessionID()
+	s.recordCatchUpPlaybackFailure(ctx, core.PlaySession{
+		ID: id, PlaybackGroup: id, UserID: viewer.ID, Username: viewer.Username,
+		ClientID: caps.ClientID, Client: caps, TitleName: title, StartedAt: s.clockNow(), Origin: "Catch-up",
+	}, err)
+}
+
+func (s *Service) recordCatchUpPlaybackFailure(ctx context.Context, view core.PlaySession, err error) {
+	if err == nil || view.Client.NoPlaybackTelemetry || core.IsBackgroundAnalysis(ctx) || core.IsPlaybackProbe(ctx) {
+		return
+	}
+	view.TitleName = cmp.Or(view.TitleName, view.Origin)
+	view.Experience = &core.PlayExperience{Requested: true, RequestedAt: view.StartedAt, StartFailure: logredact.String(err.Error())}
+	s.observeSession(&view, true, "")
+}
+
 // StartCatchUp opens a provider archive through the IPTV input relay and
 // returns a session ID for ServePlaylist, ServeRelaySegment, SeekCatchUp and Stop.
-func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpRequest, caps core.ClientCaps, clientSessionID string) (CatchUpInfo, error) {
+func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpRequest, caps core.ClientCaps, clientSessionID string) (_ CatchUpInfo, resultErr error) {
+	now := s.clockNow()
+	var view core.PlaySession
+	attemptViewer := u
+	defer func() {
+		if resultErr == nil {
+			return
+		}
+		if view.ID == "" {
+			s.RecordCatchUpPlaybackFailure(ctx, attemptViewer, caps, "", resultErr)
+		} else {
+			s.recordCatchUpPlaybackFailure(ctx, view, resultErr)
+		}
+	}()
 	if !s.Enabled() {
 		return CatchUpInfo{}, core.ErrNotAvailable
 	}
-	now := s.clockNow()
 	if u == nil || s.o.CanPlay != nil && !s.o.CanPlay(u, caps.Remote, now) {
 		return CatchUpInfo{}, core.ErrUnauthorized
 	}
@@ -128,6 +169,9 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 			return CatchUpInfo{}, err
 		}
 	}
+	attemptID := liveSessionID()
+	ctx, switchTx := s.beginDeviceSwitch(ctx, u.ID, caps, attemptID)
+	defer switchTx.abort()
 	ctx, policy, err := s.withPolicy(ctx, u)
 	if err != nil {
 		return CatchUpInfo{}, err
@@ -152,38 +196,30 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 		}
 	}
 	c.Transcode = c.Transcode || policy.Transcode
-	info.ID = liveSessionID()
+	info.ID = attemptID
+	view = core.PlaySession{
+		ID: info.ID, PlaybackGroup: info.ID, UserID: u.ID, Username: u.Username,
+		ClientID: caps.ClientID, Client: caps, TitleName: info.Title, StartedAt: now, Origin: "Catch-up", Archive: archiveIdentity(info),
+	}
 	if caps.Remote && s.o.RemoteUploadCap != nil {
 		if limit, fromBudget := s.o.RemoteUploadCap(ctx, info.ID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
 			caps.UploadBudgetCapKbps = limit
 		}
 	}
+	view.Client = caps
 	if clientSessionID == "" {
 		clientSessionID = caps.ClientID
 	}
-	handover := core.LiveHandover(ctx)
-	previous := s.supersedeBeforeTune(u.ID, caps, info.ID, handover)
-	var playing []*core.PlaySession
-	if s.o.Playback != nil {
-		playing = s.o.Playback.Sessions()
-	}
-	s.mu.Lock()
-	limit := u.StreamLimit
-	if s.o.StreamLimit != nil {
-		limit = s.o.StreamLimit(u)
-	}
-	if limit > 0 && s.activeStreamCountLocked(u.ID, caps.MultiviewGroup, caps.ClientID, playing, previous) >= limit {
-		s.mu.Unlock()
-		return CatchUpInfo{}, core.ErrStreamLimit
+	if err := switchTx.lockAdmission(ctx, u); err != nil {
+		return CatchUpInfo{}, err
 	}
 	s.nextSubscription++
 	ss := &session{
 		tuneStartedAt: now, archiveInput: true, ephemeral: true, streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: now,
 		info: SessionInfo{ID: info.ID, SubscriptionID: s.nextSubscription, ActivityID: liveSessionID(),
 			ClientSessionID: clientSessionID, UserID: u.ID, Channel: c, StartedAt: now},
-		view: core.PlaySession{ID: info.ID, PlaybackGroup: info.ID, UserID: u.ID, Username: u.Username,
-			ClientID: caps.ClientID, Client: caps, TitleName: info.Title, StartedAt: now, Origin: "Catch-up"},
+		view: view,
 	}
 	ss.allowCheck = func(ctx context.Context, viewer *core.User) error {
 		ch, err := s.Channel(ctx, c.ID)
@@ -218,7 +254,7 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	}()
 	s.notifySessionsChanged()
 	if limiter, ok := s.o.Playback.(channelLimiter); ok {
-		if err := limiter.BeginChannel(u, caps, info.ID); err != nil {
+		if err := switchTx.reserve(ctx, func() error { return limiter.BeginChannel(u, caps, info.ID) }); err != nil {
 			return CatchUpInfo{}, err
 		}
 		ss.mu.Lock()
@@ -234,16 +270,9 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	if err != nil {
 		return CatchUpInfo{}, err
 	}
-	ss.mu.Lock()
-	if ss.closed {
-		ss.mu.Unlock()
+	if err := switchTx.commit(ctx, ss, opened); err != nil {
 		opened.close(s)
-		return CatchUpInfo{}, core.ErrNotFound
-	}
-	ss.catchUp, ss.ready = opened, true
-	ss.mu.Unlock()
-	if !handover {
-		s.finishHandover(previous, info.ID)
+		return CatchUpInfo{}, err
 	}
 	started = true
 	return opened.info, nil
@@ -717,52 +746,112 @@ func (s *Service) ServeCatchUpTS(w http.ResponseWriter, r *http.Request, id stri
 		writeStreamError(w, core.ErrNotAvailable)
 		return
 	}
-	w.Header().Set("Content-Type", "video/mp2t")
 	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "video/mp2t")
 		return
 	}
+
+	ss.activeReads.Add(1)
+	defer ss.activeReads.Add(-1)
+	ss.mu.Lock()
+	ss.consumed = true
+	ss.last = s.clockNow()
+	ss.mu.Unlock()
+
 	playlist := httptest.NewRecorder()
 	archive.hls.ServePlaylist(playlist, r)
-	if playlist.Code != http.StatusOK {
+	body := strings.TrimSpace(playlist.Body.String())
+	if playlist.Code != http.StatusOK || !strings.HasSuffix(body, "\n#EXT-X-ENDLIST") {
 		writeStreamError(w, core.ErrNotAvailable)
 		return
 	}
-	for _, line := range strings.Split(playlist.Body.String(), "\n") {
-		if r.Context().Err() != nil {
-			return
+
+	observed := s.observeContinuousMedia(w, ss)
+	defer observed.done()
+	fail := func() {
+		if observed.status != 0 {
+			// Reset the stream so a partial body cannot look complete.
+			panic(http.ErrAbortHandler)
+		}
+		writeStreamError(w, core.ErrNotAvailable)
+	}
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
 		n, ok := transcode.ParseSegmentName(line)
-		if !ok || n < 0 {
-			continue
+		if !ok || n < 0 || r.Context().Err() != nil {
+			fail()
+			return
 		}
 		part := r.Clone(r.Context())
 		part.URL.Path = "/" + line
 		part.Header.Del("Range")
-		writer := &archiveTSWriter{ResponseWriter: w, header: make(http.Header)}
-		s.serveCatchUp(writer, part, ss, archive, &n)
-		if writer.failed || writer.err != nil {
+		output := http.ResponseWriter(observed)
+		var first *httptest.ResponseRecorder
+		if observed.status == 0 {
+			// Validate the opening segment before committing the response.
+			first = httptest.NewRecorder()
+			output = first
+		}
+		writer := &archiveTSWriter{output: output, header: make(http.Header)}
+		archive.hls.ServeSegment(writer, part, n)
+		if !writer.complete() || r.Context().Err() != nil {
+			fail()
 			return
 		}
-		_ = http.NewResponseController(w).Flush()
+		if first != nil {
+			w.Header().Set("Content-Type", "video/mp2t")
+			if n, err := observed.Write(first.Body.Bytes()); err != nil || n != first.Body.Len() {
+				fail()
+				return
+			}
+		}
+		if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			fail()
+			return
+		}
+	}
+	if observed.bytes == 0 {
+		fail()
 	}
 }
 
 // Each segment supplies its own HTTP headers. Only the bytes belong in the
 // continuous response.
 type archiveTSWriter struct {
-	http.ResponseWriter
+	output http.ResponseWriter
 	header http.Header
+	status int
+	bytes  int64
 	failed bool
-	err    error
 }
 
-func (w *archiveTSWriter) Header() http.Header    { return w.header }
-func (w *archiveTSWriter) WriteHeader(status int) { w.failed = status >= 400 }
+func (w *archiveTSWriter) Header() http.Header { return w.header }
+func (w *archiveTSWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+}
 func (w *archiveTSWriter) Write(p []byte) (int, error) {
-	if w.failed {
+	w.WriteHeader(http.StatusOK)
+	if w.status != http.StatusOK || len(p) == 0 {
 		return len(p), nil
 	}
-	n, err := w.ResponseWriter.Write(p)
-	w.err = err
+	n, err := w.output.Write(p)
+	w.bytes += int64(n)
+	w.failed = w.failed || err != nil || n != len(p)
 	return n, err
+}
+
+func (w *archiveTSWriter) complete() bool {
+	if w.status != http.StatusOK || w.failed || w.bytes == 0 {
+		return false
+	}
+	if size := w.header.Get("Content-Length"); size != "" {
+		expected, err := strconv.ParseInt(size, 10, 64)
+		return err == nil && w.bytes == expected
+	}
+	return true
 }

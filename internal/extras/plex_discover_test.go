@@ -28,7 +28,7 @@ func TestPlexDiscoverExtrasSource(t *testing.T) {
 		failDiscover atomic.Bool
 		sigSeq       atomic.Int64
 		cdnSawToken  atomic.Bool
-		mp4Body      = append([]byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}, make([]byte, 64)...)
+		mp4Body      = sizedTrailerMP4Fixture(76, "")
 	)
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -236,15 +236,9 @@ func TestPlexDiscoverVariantFallbackBySize(t *testing.T) {
 		discoverHex = "5d7769c6f617c900201648c0"
 		plexToken   = "secret-plex-token"
 	)
-	makeMP4 := func(total int, tag string) []byte {
-		b := make([]byte, total)
-		copy(b, []byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'})
-		copy(b[12:], tag)
-		return b
-	}
-	body5000 := makeMP4(200, "5000")
-	body2500 := makeMP4(100, "2500")
-	body750 := makeMP4(40, "750!")
+	body5000 := sizedTrailerMP4Fixture(200, "5000")
+	body2500 := sizedTrailerMP4Fixture(100, "2500")
+	body750 := sizedTrailerMP4Fixture(41, "750!")
 
 	var (
 		cdnSawToken atomic.Bool
@@ -362,7 +356,7 @@ func TestPlexDiscoverVariantFallbackBySize(t *testing.T) {
 		t.Fatalf("cap=128 cached variant = %q, want 2500 (tried %v)", string(got[12:16]), servedPaths)
 	}
 
-	// 2. Cap = 64 B: 5000 kbps (200 B) and 2500 kbps (100 B) rejected, falls back to SD (40 B).
+	// 2. Cap = 64 B: 5000 kbps (200 B) and 2500 kbps (100 B) rejected, falls back to SD (41 B).
 	got, err = runWithCap(64)
 	if err != nil {
 		t.Fatalf("cap=64 should fall back to sd (750 kbps): %v", err)
@@ -373,8 +367,8 @@ func TestPlexDiscoverVariantFallbackBySize(t *testing.T) {
 
 	// 3. Cap = 20 B: all variants exceed limit; error names actual size and limit.
 	_, err = runWithCap(20)
-	if err == nil || !strings.Contains(err.Error(), "40 bytes") || !strings.Contains(err.Error(), "20 bytes") {
-		t.Fatalf("cap=20 error = %v, want actual size (40 bytes) and limit (20 bytes)", err)
+	if err == nil || !strings.Contains(err.Error(), "41 bytes") || !strings.Contains(err.Error(), "20 bytes") {
+		t.Fatalf("cap=20 error = %v, want actual size (41 bytes) and limit (20 bytes)", err)
 	}
 	if cdnSawToken.Load() {
 		t.Fatal("Plex token leaked to media CDN")

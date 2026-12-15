@@ -460,3 +460,44 @@ func TestAudioConversionKeepsSupportedChannels(t *testing.T) {
 		})
 	}
 }
+
+func TestLosslessHLSAudioPreference(t *testing.T) {
+	// FLAC can be copied into fMP4. A conversion here exercises the
+	// preference rather than a decoder or muxer restriction.
+	streams := []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+		{Index: 1, Type: "audio", Codec: "flac", Channels: 6},
+	}
+	for _, tc := range []struct {
+		name, audio     string
+		protocol        core.Protocol
+		video, preserve bool
+	}{
+		{name: "Vela video remux", protocol: "vela", video: true, audio: "eac3"},
+		{name: "Vela audio only", protocol: "vela", audio: "eac3"},
+		{name: "Vela preserving lossless", protocol: "vela", video: true, preserve: true, audio: "flac"},
+		{name: "Plex video remux", protocol: "plex", video: true, audio: "flac"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := core.MediaInfo{Container: "mkv", Streams: streams}
+			if !tc.video {
+				info.Streams = streams[1:]
+			}
+			caps := core.ClientCaps{
+				Protocol: tc.protocol, VideoCodecs: []string{"h264"},
+				AudioCodecs: []string{"flac", "eac3"}, HLSContainers: []string{ContainerFMP4},
+			}
+			opts := core.DecideOptions{
+				Protocol: core.ProtocolHLS, DirectStream: true, AudioStream: 1,
+				SubtitleStream: -1, PreserveLosslessAudio: tc.preserve,
+			}
+			d := Decide(info, caps, opts, Policy{})
+			if d.Container != ContainerFMP4 || d.VideoCopy != tc.video || d.AudioCodec != tc.audio || d.AudioCopy != (tc.audio == "flac") {
+				t.Fatalf("decision = %+v, want fMP4 with video copy=%v and audio %s", d, tc.video, tc.audio)
+			}
+			if !d.AudioCopy && d.AudioChannels != 6 {
+				t.Fatalf("converted audio has %d channels, want 6", d.AudioChannels)
+			}
+		})
+	}
+}

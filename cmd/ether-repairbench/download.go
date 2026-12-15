@@ -79,7 +79,52 @@ func downloadSample(ctx context.Context, dir string, fetch core.ArticleFetcher, 
 	if err != nil {
 		return err
 	}
-	ff := &faultFetcher{ArticleFetcher: fetch, limit: budget}
+	var payload []*nzb.File
+	for _, file := range doc.Files {
+		if file.Info.Kind.IsPayload() {
+			payload = append(payload, file)
+		}
+	}
+	result := map[string]any{"client": "ether", "sample": number, "files": []fileResult{}, "downloadedBytes": int64(0)}
+	if failure := experimentFailure(ctx, nil, false); failure != "" {
+		result["failure"] = failure
+	} else if len(payload) == 0 {
+		result["failure"] = "no-payload"
+	} else if err := measureDownload(ctx, dir, fetch, budget, number, doc, payload, body, result); err != nil {
+		return err
+	}
+	if measured, ok := fetch.(interface{ Stats() []usenet.ProviderStats }); ok {
+		stats := measured.Stats()
+		uniform := len(stats) > 0
+		for i := range stats {
+			uniform = uniform && stats[i].MaxConnections == stats[0].MaxConnections
+			stats[i].ID = fmt.Sprintf("provider-%d", i)
+			stats[i].Name, stats[i].Host, stats[i].LastError = "", "", ""
+		}
+		if uniform {
+			result["connectionsPerProvider"] = stats[0].MaxConnections
+		}
+		result["providers"] = stats
+	}
+	data, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("ether-download-%03d.json", number)), data, 0600); err != nil {
+		return err
+	}
+	fmt.Println(string(data))
+	return nil
+}
+
+type fileResult struct {
+	Name   string `json:"name"`
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
+}
+
+func measureDownload(ctx context.Context, dir string, fetch core.ArticleFetcher, budget int64, number int, doc *nzb.NZB, payload []*nzb.File, body []byte, result map[string]any) error {
+	ff := newBudgetFetcher(fetch, &byteBudget{limit: budget}, budget, doc)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	folder, err := os.MkdirTemp(dir, fmt.Sprintf("ether-files-%03d-", number))
 	if err != nil {
@@ -97,22 +142,20 @@ func downloadSample(ctx context.Context, dir string, fetch core.ArticleFetcher, 
 	defer eng.Close()
 	start := time.Now()
 	_ = eng.InitRepair(ctx, "full-download", body)
-	type fileResult struct {
-		Name   string `json:"name"`
-		Bytes  int64  `json:"bytes"`
-		SHA256 string `json:"sha256"`
-	}
+	metadataBytes := ff.bytes.Load()
 	files := make([]fileResult, 0)
 	var failure string
+	var readErr error
 	var firstByteSeconds, maxReadSeconds float64
 	var slowReads int
-	for _, file := range doc.Files {
-		if file.Info.Kind == nzb.KindPar2 {
-			continue
+	for _, file := range payload {
+		if ctx.Err() != nil {
+			break
 		}
 		h, err := eng.PostedFileInfo(ctx, "full-download", body, file.Index)
 		if err != nil || h.FileSize <= 0 {
 			failure = "file-header-unavailable"
+			readErr = err
 			break
 		}
 		output, err := os.OpenFile(filepath.Join(folder, fmt.Sprintf("file-%03d.bin", file.Index)), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
@@ -144,6 +187,7 @@ func downloadSample(ctx context.Context, dir string, fetch core.ArticleFetcher, 
 			}
 			if e != nil || got == 0 {
 				failure = "download-failed"
+				readErr = e
 				break
 			}
 		}
@@ -159,22 +203,22 @@ func downloadSample(ctx context.Context, dir string, fetch core.ArticleFetcher, 
 			break
 		}
 	}
-	if ctx.Err() != nil {
-		failure = "deadline"
+	if outcome := experimentFailure(ctx, readErr, failure != "" && ff.exhausted.Load()); outcome != "" {
+		failure = outcome
 	}
-	result := map[string]any{"client": "ether", "sample": number, "seconds": time.Since(start).Seconds(), "downloadedBytes": ff.bytes.Load(), "files": files, "failure": failure, "engine": eng.Stats(), "cache": "cold", "segmentCacheBytes": 1 << 30, "hotBufferBytes": 32 << 20, "firstByteSeconds": firstByteSeconds, "maxReadSeconds": maxReadSeconds, "readsOverOneSecond": slowReads, "connectionsPerProvider": 4, "outputDirectory": folder}
-	if measured, ok := fetch.(interface{ Stats() []usenet.ProviderStats }); ok {
-		stats := measured.Stats()
-		for i := range stats {
-			stats[i].ID = fmt.Sprintf("provider-%d", i)
-			stats[i].Name, stats[i].Host, stats[i].LastError = "", "", ""
-		}
-		result["providers"] = stats
-	}
-	data, _ := json.MarshalIndent(result, "", "  ")
-	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("ether-download-%03d.json", number)), data, 0600); err != nil {
-		return err
-	}
-	fmt.Println(string(data))
+	eng.Close()
+	result["seconds"] = time.Since(start).Seconds()
+	result["downloadedBytes"] = ff.bytes.Load()
+	result["metadataBytes"] = metadataBytes
+	result["files"] = files
+	result["failure"] = failure
+	result["engine"] = eng.Stats()
+	result["cache"] = "cold"
+	result["segmentCacheBytes"] = 1 << 30
+	result["hotBufferBytes"] = 32 << 20
+	result["firstByteSeconds"] = firstByteSeconds
+	result["maxReadSeconds"] = maxReadSeconds
+	result["readsOverOneSecond"] = slowReads
+	result["outputDirectory"] = folder
 	return nil
 }

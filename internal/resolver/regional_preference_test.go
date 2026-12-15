@@ -41,10 +41,17 @@ func TestImportedLanguageEnumsRetainEuropeanCompatibility(t *testing.T) {
 		{"30", "PT-BR", "PT-PT"},
 		{"37", "LATINO", "CASTELLANO"},
 	} {
-		spec := compiledSpec{def: core.FormatSpecification{
-			Implementation: "LanguageSpecification",
-			Fields:         map[string]json.RawMessage{"value": json.RawMessage(tc.enum)},
-		}}
+		scorer, err := NewFormatScorer([]core.CustomFormat{{
+			Name: "Language",
+			Specifications: []core.FormatSpecification{{
+				Implementation: "LanguageSpecification",
+				Fields:         map[string]json.RawMessage{"value": json.RawMessage(tc.enum)},
+			}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec := scorer.formats[0].specs[0]
 		for tag, want := range map[string]bool{tc.wanted: true, tc.other: false} {
 			rel := core.Release{Info: releaseparse.Parse("Movie.2019." + tag + ".1080p.WEB-DL-GRP")}
 			if got, err := specMatch(spec, rel, ""); err != nil || got != want {

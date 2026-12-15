@@ -5,6 +5,7 @@ const (
 	EventCacheBudgetFull        = "cache.budget.full"
 	EventCacheBudgetRecovered   = "cache.budget.recovered"
 	EventCacheEvictionSpike     = "cache.eviction.spike"
+	EventCachePrefetchScheduled = "cache.prefetch.scheduled"
 	EventCachePrefetchCompleted = "cache.prefetch.completed"
 	EventCachePrefetchFailed    = "cache.prefetch.failed"
 )
@@ -31,6 +32,13 @@ type CacheEvictionSpikePayload struct {
 	EvictedBytes   int64  `json:"evictedBytes" event:"label=Evicted bytes;unit=bytes;example=2147483648"`
 	EvictedEntries int    `json:"evictedEntries" event:"label=Evicted entries;example=512"`
 	WindowSec      int    `json:"windowSec" event:"label=Window duration;unit=s;example=60"`
+}
+
+// CachePrefetchScheduledPayload reports admission to background preparation.
+type CachePrefetchScheduledPayload struct {
+	TitleKey  string `json:"titleKey,omitempty" event:"label=Title key;example=episode:12345"`
+	TitleName string `json:"titleName,omitempty" event:"label=Title name;example=Severance S01E02"`
+	Kind      string `json:"kind" event:"label=Prefetch kind;example=next_episode"`
 }
 
 // CachePrefetchCompletedPayload is emitted when a prefetch job finishes warming data.
@@ -77,6 +85,14 @@ func RegisterCacheSchemas(r *Registry) {
 		Domain:      "cache",
 		Label:       "Cache eviction spike",
 		Description: "Emitted when cache eviction volume spikes within a short window.",
+		Owner:       OwnerBuiltin,
+	})
+	registerMediaSchema[CachePrefetchScheduledPayload](r, EventSchema{
+		Type:        EventCachePrefetchScheduled,
+		Version:     1,
+		Domain:      "cache",
+		Label:       "Cache prefetch scheduled",
+		Description: "Emitted when a background cache prefetch is scheduled.",
 		Owner:       OwnerBuiltin,
 	})
 	registerMediaSchema[CachePrefetchCompletedPayload](r, EventSchema{

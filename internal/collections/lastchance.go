@@ -75,17 +75,21 @@ func (s *Service) computeLastChanceMap(ctx context.Context, user *core.User, wan
 			missingIDs = append(missingIDs, row.id)
 			continue
 		}
+		if resolved, err := s.resolveMemberSet(ctx, ms); err == nil {
+			ms = resolved
+		}
 		cands = append(cands, candidate{row: row, ms: ms})
 	}
 
 	if len(missingIDs) > 0 {
-		keysByID, unsharedByID, err := s.loadMembersMany(ctx, missingIDs)
+		keysByID, refsByID, unsharedByID, err := s.loadMembersManyWithRefs(ctx, missingIDs)
 		if err != nil {
 			return nil, err
 		}
 		loaded := make([]*memberSet, len(missingRows))
 		for i, row := range missingRows {
 			ms := s.newMemberSet(row.spec, keysByID[row.id], unsharedByID[row.id], row.lastBuilt, row.changedAt, row.buildHash)
+			ms.itemRefs = refsByID[row.id]
 			// Preserve lastBuilt as loadedAt so RefreshLive collections older
 			// than liveTTL still refresh on their next membersFor call.
 			ms.loadedAt = row.lastBuilt

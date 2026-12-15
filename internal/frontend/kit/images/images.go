@@ -54,14 +54,17 @@ func Blur(src image.Image) (*image.NRGBA, error) {
 				for dx := -1; dx <= 1; dx++ {
 					xx := max(0, min(b.Dx()-1, x+dx))
 					yy := max(0, min(b.Dy()-1, y+dy))
-					c := color.NRGBAModel.Convert(src.At(b.Min.X+xx, b.Min.Y+yy)).(color.NRGBA)
-					rr += uint32(c.R)
-					gg += uint32(c.G)
-					bb += uint32(c.B)
-					aa += uint32(c.A)
+					r, g, b, a := src.At(b.Min.X+xx, b.Min.Y+yy).RGBA()
+					rr += r
+					gg += g
+					bb += b
+					aa += a
 				}
 			}
-			out.SetNRGBA(x, y, color.NRGBA{uint8(rr / 9), uint8(gg / 9), uint8(bb / 9), uint8(aa / 9)})
+			alpha := uint8(aa / (9 * 257))
+			if alpha != 0 {
+				out.SetNRGBA(x, y, color.NRGBA{uint8(rr * 255 / aa), uint8(gg * 255 / aa), uint8(bb * 255 / aa), alpha})
+			}
 		}
 	}
 	return out, nil

@@ -60,3 +60,78 @@ func TestDiscoveredDescriptorAvoidsSearchAndCachedHealthDoesNotRenewObservation(
 		}
 	}
 }
+
+type stremioRejectFetchIndexer struct{ *fakeIndexer }
+
+func (stremioRejectFetchIndexer) FetchNZB(context.Context, core.Release) ([]byte, error) {
+	return nil, core.ErrReleaseRejected
+}
+
+func TestVerifyFeedCandidateAndCheckReleaseHandleProtocolHTTP(t *testing.T) {
+	ctx := t.Context()
+	// An indexer that fails FetchNZB with ErrReleaseRejected (just like Stremio).
+	idx := stremioRejectFetchIndexer{&fakeIndexer{}}
+	s := New(idx, nil, nil, testCfg(), Options{})
+	defer s.Close()
+
+	httpRel := core.Release{
+		ID:             "stremio-http-1",
+		Name:           "The.Signal.1999.1080p.WEB-DL.x264-GRP",
+		Indexer:        "Aios",
+		Protocol:       core.ProtocolHTTP,
+		StreamURL:      "http://aiostreams.local/stream/1",
+		StreamOnDemand: true,
+		Size:           4000 << 20,
+		Info:           releaseparse.Parse("The.Signal.1999.1080p.WEB-DL.x264-GRP"),
+	}
+	if err := s.VerifyFeedCandidate(ctx, matrixTitle(), httpRel); !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("VerifyFeedCandidate(on-demand HTTP) = %v, want ErrSourceUnavailable", err)
+	}
+	directRel := httpRel
+	directRel.StreamOnDemand = false
+	if err := s.VerifyFeedCandidate(ctx, matrixTitle(), directRel); err != nil {
+		t.Fatalf("VerifyFeedCandidate(direct HTTP) = %v, want nil", err)
+	}
+
+	uncachedRel := httpRel
+	uncachedRel.ID = "stremio-http-uncached"
+	uncachedRel.DebridUncached = []string{"rd"}
+	if err := s.VerifyFeedCandidate(ctx, matrixTitle(), uncachedRel); !errors.Is(err, core.ErrNotCached) {
+		t.Fatalf("VerifyFeedCandidate(uncached HTTP) = %v, want ErrNotCached", err)
+	}
+
+	noURLRel := httpRel
+	noURLRel.ID = "stremio-http-nourl"
+	noURLRel.StreamURL = ""
+	if err := s.VerifyFeedCandidate(ctx, matrixTitle(), noURLRel); !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("VerifyFeedCandidate(HTTP no URL) = %v, want ErrSourceUnavailable", err)
+	}
+
+	// Owner console CheckRelease must not call FetchNZB or auto-blocklist HTTP streams.
+	s.rememberReleases(matrixTitle(), []core.Release{httpRel, uncachedRel})
+	hr, err := s.CheckRelease(ctx, httpRel.ID, matrixTitle().Key)
+	if err != nil {
+		t.Fatalf("CheckRelease(HTTP) err = %v", err)
+	}
+	if !hr.Healthy || hr.Blocked {
+		t.Fatalf("CheckRelease(HTTP) = %+v, want healthy & not blocked", hr)
+	}
+	hrUncached, err := s.CheckRelease(ctx, uncachedRel.ID, matrixTitle().Key)
+	if err != nil {
+		t.Fatalf("CheckRelease(uncached HTTP) err = %v", err)
+	}
+	if hrUncached.Healthy || hrUncached.Blocked {
+		t.Fatalf("CheckRelease(uncached HTTP) = %+v, want unhealthy & not blocked", hrUncached)
+	}
+	if err := s.MarkBad(ctx, httpRel.ID, "playback failed"); err != nil {
+		t.Fatal(err)
+	}
+	row := ConsoleRelease{Release: httpRel}
+	s.annotateReleaseHealth(ctx, &row)
+	if !row.Blocked || row.Health == nil || row.Health.Source != "check" || !row.Health.Healthy {
+		t.Fatalf("release = %+v, want the playback block and the previous healthy check", row)
+	}
+	if checked, err := s.CheckRelease(ctx, httpRel.ID, matrixTitle().Key); err != nil || checked.Source != "blocked" {
+		t.Fatalf("CheckRelease(blocked HTTP) = %+v, %v", checked, err)
+	}
+}

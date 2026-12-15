@@ -12,6 +12,11 @@ function portalFetch(extra?: (url: string, init?: RequestInit) => Response | und
       return new Response(JSON.stringify({ signInMethods: ["local", "plex"], version: "1" }));
     if (url.endsWith("/login"))
       return new Response(JSON.stringify({ token: "viewer-grant" }), { status: 200 });
+    if (url.endsWith("/me/contact-info"))
+      return new Response(
+        JSON.stringify({ email: "", discord: "", whatsapp: "", telegram: "", note: "" }),
+      );
+    if (url.endsWith("/me/reports")) return new Response(JSON.stringify({ plays: [] }));
     if (url.endsWith("/quickconnect"))
       return new Response(JSON.stringify({ ok: true, device: "Living Room", app: "jellyfin" }));
     return new Response(JSON.stringify({ id: 1, username: "alice", title: "Alice" }));
@@ -140,6 +145,27 @@ it("renders Connect apps and Sign-in methods for a Plex-signed-in viewer and cre
   expect(await screen.findByDisplayValue("https://ether.example/jellyfin")).toBeInTheDocument();
   expect(screen.getByDisplayValue("alice")).toBeInTheDocument();
   expect(screen.getByDisplayValue("ethg_app_password_secret")).toBeInTheDocument();
+});
+
+it("keeps the portal usable when contact info and recent plays are malformed", async () => {
+  sessionStorage.setItem("ether.viewerPortal", "viewer-grant");
+  vi.stubGlobal(
+    "fetch",
+    portalFetch((url) => {
+      if (url.endsWith("/me/apps")) return new Response(JSON.stringify({ apps: ["jellyfin"] }));
+      if (url.endsWith("/me/contact-info")) return new Response(JSON.stringify({ note: null }));
+      if (url.endsWith("/me/reports")) return new Response(JSON.stringify({ plays: [null] }));
+      return undefined;
+    }),
+  );
+  render(<Me />);
+  expect(
+    await screen.findByText("The request could not be completed. Try again."),
+  ).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Report a problem" }));
+  expect(await screen.findByText("Couldn't load your recent plays.")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  expect(screen.getByRole("heading", { name: "Connect apps" })).toBeInTheDocument();
 });
 
 it("explains a code that was already used", async () => {

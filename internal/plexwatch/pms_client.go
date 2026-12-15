@@ -134,6 +134,7 @@ type pmsMetadata struct {
 	ViewCount            flexInt `json:"viewCount"`
 	ViewOffset           flexInt `json:"viewOffset"`
 	LastViewedAt         flexInt `json:"lastViewedAt"`
+	HistoryKey           string  `json:"historyKey"`
 	ViewedAt             flexInt `json:"viewedAt"`
 	AccountID            flexInt `json:"accountID"`
 	// Media carries the item's files: a multi-episode file (S05E22-23) is one
@@ -340,37 +341,72 @@ func (c *pmsClient) metadata(ctx context.Context, token string, key int64) (pmsM
 
 type pmsSection struct{ Key, Type string }
 
+// Inventory reads require a real envelope and evidence of the returned rows.
+type pmsInventoryContainer struct {
+	MediaContainer *struct {
+		Size      *flexInt      `json:"size"`
+		Total     *flexInt      `json:"totalSize"`
+		Offset    *flexInt      `json:"offset"`
+		Metadata  []pmsMetadata `json:"Metadata"`
+		Directory []struct {
+			Key  string `json:"key"`
+			Type string `json:"type"`
+		} `json:"Directory"`
+	} `json:"MediaContainer"`
+}
+
 func (c *pmsClient) sections(ctx context.Context, token string) ([]pmsSection, error) {
-	var out pmsContainer
+	var out pmsInventoryContainer
 	if err := c.get(ctx, "/library/sections", nil, token, &out); err != nil {
 		return nil, err
 	}
+	page := out.MediaContainer
+	if page == nil || (page.Directory == nil && (page.Size == nil || *page.Size != 0)) {
+		return nil, fmt.Errorf("%w: missing Plex library list", ErrPMSUnreachable)
+	}
+	count := flexInt(len(page.Directory))
+	if (page.Size != nil && *page.Size != count) || (page.Total != nil && *page.Total != count) ||
+		(page.Offset != nil && *page.Offset != 0) {
+		return nil, fmt.Errorf("%w: incomplete Plex library list", ErrPMSUnreachable)
+	}
 	var list []pmsSection
-	for _, d := range out.MediaContainer.Directory {
-		if (d.Type == "movie" || d.Type == "show") && d.Key != "" && len(list) < 64 {
+	for _, d := range page.Directory {
+		if d.Key == "" || d.Type == "" {
+			return nil, fmt.Errorf("%w: invalid Plex library", ErrPMSUnreachable)
+		}
+		if d.Type == "movie" || d.Type == "show" {
 			list = append(list, pmsSection{Key: d.Key, Type: d.Type})
 		}
 	}
 	return list, nil
 }
 
+type pmsSectionPage struct {
+	items []pmsMetadata
+	total *flexInt
+}
+
 // sectionPage reads one page of a section's items with external GUIDs. libType
 // is 1 for movies, 2 for shows and 4 for episodes.
-func (c *pmsClient) sectionPage(ctx context.Context, token, section string, libType, start, size int) ([]pmsMetadata, error) {
+func (c *pmsClient) sectionPage(ctx context.Context, token, section string, libType, start, size int) (pmsSectionPage, error) {
 	q := url.Values{}
 	q.Set("type", strconv.Itoa(libType))
 	q.Set("includeGuids", "1")
 	q.Set("X-Plex-Container-Start", strconv.Itoa(start))
 	q.Set("X-Plex-Container-Size", strconv.Itoa(size))
-	var out pmsContainer
+	var out pmsInventoryContainer
 	if err := c.get(ctx, "/library/sections/"+url.PathEscape(section)+"/all", q, token, &out); err != nil {
-		return nil, err
+		return pmsSectionPage{}, err
 	}
-	items := out.MediaContainer.Metadata
-	if len(items) > size {
-		items = items[:size]
+	page := out.MediaContainer
+	if page == nil || (page.Metadata == nil && (page.Size == nil || *page.Size != 0)) {
+		return pmsSectionPage{}, fmt.Errorf("%w: missing Plex inventory page", ErrPMSUnreachable)
 	}
-	return items, nil
+	if (page.Size != nil && *page.Size != flexInt(len(page.Metadata))) ||
+		(page.Offset != nil && *page.Offset != flexInt(start)) {
+		return pmsSectionPage{}, fmt.Errorf("%w: invalid Plex inventory page", ErrPMSUnreachable)
+	}
+	return pmsSectionPage{items: page.Metadata, total: page.Total}, nil
 }
 
 // byGUID asks one section for the item whose primary GUID is guid. libType is

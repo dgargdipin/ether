@@ -120,13 +120,22 @@ func (h liveTVHost) catchUpInProgress(ctx context.Context, u *core.User, offset,
 // player stops there (a resumed play reports 0 before it seeks). Each write is
 // one statement, so concurrent reports cannot lose an update.
 func (h liveTVHost) CatchUpProgress(ctx context.Context, u *frontend.Viewer, id string, offset, duration time.Duration, st string, resumeAfter time.Duration) error {
-	if st == "buffering" {
-		return nil
-	}
+	return h.catchUpProgress(ctx, u, id, offset, duration, st, resumeAfter, false)
+}
+
+func (h liveTVHost) WriteCatchUpSample(ctx context.Context, u *frontend.Viewer, id string, offset time.Duration, st string) error {
+	return h.catchUpProgress(ctx, u, id, offset, 0, st, 0, true)
+}
+
+func (h liveTVHost) catchUpProgress(ctx context.Context, u *frontend.Viewer, id string, offset, duration time.Duration, st string, resumeAfter time.Duration, strict bool) error {
+	reported := h.s.clockNow()
 	ctx, cancel := catchUpWriteContext(ctx)
 	defer cancel()
 	a, err := h.catchUpAiring(ctx, u, id)
 	if err != nil {
+		if st == "buffering" {
+			return nil
+		}
 		return err
 	}
 	// The airing's guide length is the duration; a client's figure can be a
@@ -137,13 +146,19 @@ func (h liveTVHost) CatchUpProgress(ctx context.Context, u *frontend.Viewer, id 
 		dur = duration
 	}
 	offset = max(offset, 0)
-	if dur > 0 && offset-dur > 2*time.Second {
+	if !frontend.CatchUpProgressInRange(offset, dur) {
+		if strict {
+			return frontend.ErrInvalidCatchUpRange
+		}
 		return nil
 	}
 	if dur > 0 {
 		offset = min(offset, dur)
 	}
+	h.s.observeArchiveProgress(frontend.CatchUpProgressSession(ctx), a, reported, offset, st)
 	switch {
+	case st == "buffering":
+		return nil
 	case state.ReachedWatchedThreshold(offset, dur):
 		return a.upsert(ctx, h.s, 0, `offset_ms=0, view_count=CASE WHEN livetv_catchup_watch.counted=0 THEN livetv_catchup_watch.view_count+1 ELSE livetv_catchup_watch.view_count END, counted=1`, 1, 1, true)
 	case state.NotStarted(offset, dur, resumeAfter):

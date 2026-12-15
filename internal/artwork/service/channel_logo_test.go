@@ -16,8 +16,9 @@ import (
 )
 
 type channelLogoTV struct {
-	channel livetv.Channel
-	origin  string
+	channel   livetv.Channel
+	origin    string
+	guideLogo string
 }
 
 func (f channelLogoTV) PermittedChannels(_ context.Context, _ *core.User, ids []string) (map[string]livetv.Channel, error) {
@@ -32,6 +33,10 @@ func (f channelLogoTV) PermittedChannels(_ context.Context, _ *core.User, ids []
 
 func (f channelLogoTV) ChannelLogoContext(ctx context.Context, _ livetv.Channel, rawURL string, _ bool) context.Context {
 	return safefetch.WithTrustedOriginFor(ctx, f.origin, rawURL)
+}
+
+func (f channelLogoTV) GuideChannelLogo(_ context.Context, _ livetv.Channel) string {
+	return f.guideLogo
 }
 
 func TestChannelLogoReadUsesSourceBoundContext(t *testing.T) {
@@ -55,7 +60,14 @@ func TestChannelLogoReadUsesSourceBoundContext(t *testing.T) {
 	if err != nil || len(data) == 0 || contentType != "image/png" {
 		t.Fatalf("Read() = %d bytes, %q, %v", len(data), contentType, err)
 	}
-	if requests != 1 {
-		t.Fatalf("private source requests = %d, want 1", requests)
+	guideOnly := livetv.Channel{ID: channel.ID, Name: channel.Name, GuideID: "xmltv"}
+	source.LiveTV = channelLogoTV{channel: guideOnly, origin: srv.URL, guideLogo: srv.URL + "/guide.png"}
+	data, contentType, err = source.Read(context.Background(), request, source.ChannelImage(viewer, guideOnly), frontend.ArtworkTransform{})
+	if err != nil || len(data) == 0 || contentType != "image/png" {
+		t.Fatalf("guide logo Read() = %d bytes, %q, %v", len(data), contentType, err)
 	}
+	if requests != 2 {
+		t.Fatalf("private source requests = %d, want 2", requests)
+	}
+
 }

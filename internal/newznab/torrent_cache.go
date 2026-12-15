@@ -13,15 +13,18 @@ import (
 )
 
 const (
-	maxTorrentDescriptors    = 2048
-	maxCachedTorrentFileList = 2000
-	torrentDescriptorTTL     = time.Hour
+	maxTorrentDescriptors     = 2048
+	maxCachedTorrentFileList  = 2000
+	maxTorrentDescriptorBytes = 32 << 20
+	torrentDescriptorTTL      = time.Hour
 )
 
 type torrentDescriptor struct {
 	hash, magnet string
 	private      bool
 	files        []core.ReleaseFile
+	source       *core.TorrentSource
+	cost         int64
 	expires      time.Time
 }
 
@@ -41,34 +44,43 @@ func torrentDescriptorKey(cfg config.Indexer, r core.Release) [32]byte {
 	return sha256.Sum256(b)
 }
 
-func (c *torrentDescriptorCache) get(key [32]byte, now time.Time) (string, string, bool, []core.ReleaseFile, bool) {
+func (c *torrentDescriptorCache) get(key [32]byte, now time.Time) (torrentDescriptor, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		return "", "", false, nil, false
+		return torrentDescriptor{}, false
 	}
 	e, ok := c.entries.Get(key)
 	if ok && !now.Before(e.expires) {
 		c.entries.Remove(key)
 		ok = false
 	}
-	return e.hash, e.magnet, e.private, slices.Clone(e.files), ok
+	e.files = slices.Clone(e.files)
+	return e, ok
 }
 
-func (c *torrentDescriptorCache) put(key [32]byte, hash, magnet string, private bool, files []core.ReleaseFile, now time.Time) {
+func (c *torrentDescriptorCache) put(key [32]byte, r core.Release, now time.Time) {
 	// Trackers and display names come from external torrent documents. Do
 	// not let one oversized magnet defeat the cache's memory bound.
-	if len(magnet) > 16<<10 {
+	magnetSize := len(r.TorrentMagnet())
+	if magnetSize > 16<<10 {
 		return
 	}
 	var cachedFiles []core.ReleaseFile
-	if len(files) > 0 && len(files) <= maxCachedTorrentFileList {
-		cachedFiles = slices.Clone(files)
+	if len(r.TorrentFiles) > 0 && len(r.TorrentFiles) <= maxCachedTorrentFileList {
+		cachedFiles = slices.Clone(r.TorrentFiles)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = lru.New(lru.Options[[32]byte, torrentDescriptor]{MaxEntries: maxTorrentDescriptors})
+		c.entries = lru.New(lru.Options[[32]byte, torrentDescriptor]{
+			MaxEntries: maxTorrentDescriptors,
+			MaxCost:    maxTorrentDescriptorBytes,
+			Cost:       func(_ [32]byte, e torrentDescriptor) int64 { return e.cost },
+		})
 	}
-	c.entries.Add(key, torrentDescriptor{hash: hash, magnet: magnet, private: private, files: cachedFiles, expires: now.Add(torrentDescriptorTTL)})
+	c.entries.Add(key, torrentDescriptor{
+		hash: r.InfoHash, magnet: r.MagnetURL, private: r.Private, files: cachedFiles,
+		source: r.TorrentSource(), cost: int64(magnetSize + len(r.TorrentData())), expires: now.Add(torrentDescriptorTTL),
+	})
 }

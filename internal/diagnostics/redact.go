@@ -9,9 +9,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 var supportNetworkText = regexp.MustCompile(`(?i)https?://[^\s]+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|\b(?:[a-z0-9-]+\.)+(?:com|net|org|local|localdomain|internal|lan|home|io|dev|test|example|direct)\b|\[[0-9a-f:]+\]|(?:[0-9a-f]{0,4}:){2,}[0-9a-f]{0,4}`)
@@ -20,9 +20,23 @@ var supportDomainText = regexp.MustCompile(`(?i)\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b`)
 
 func redactNetworkText(s string) string { return supportNetworkText.ReplaceAllString(s, redactMask) }
 
+// TextRedactor returns the free-text redaction a support report applies:
+// credentials and known secret values, source URLs, IP and e-mail
+// addresses and host names are masked. Problems uses it for what "Ask
+// Ether to analyze" sends and for its download.
+func TextRedactor(secrets []string) func(string) string {
+	uses, _ := prepareSecrets(secrets)
+	return func(s string) string {
+		if s == "" {
+			return s
+		}
+		return redactNetworkText(redactString(logredact.Source(networkInput(s)), uses))
+	}
+}
+
 func networkInput(s string) string {
 	if len(s) > maxFieldScan {
-		return s[:maxFieldScan]
+		return textclip.Bytes(s, maxFieldScan)
 	}
 	return s
 }
@@ -435,7 +449,7 @@ func clipFree(s string, max int, uses []secretUse) string {
 	cut := len(s) > max
 	n := len(s)
 	if n > maxFieldScan {
-		n = maxFieldScan
+		n = len(textclip.Bytes(s, maxFieldScan))
 		cut = true
 	}
 	buf := make([]byte, 0, n)
@@ -450,21 +464,10 @@ func clipFree(s string, max int, uses []secretUse) string {
 		redacted = dropCutSecrets(redacted, uses)
 	}
 	if len(redacted) > max {
-		redacted = trimUTF8(redacted, max)
+		redacted = textclip.Bytes(redacted, max)
 		redacted = dropCutSecrets(redacted, uses)
 	}
 	return redacted
-}
-
-func trimUTF8(s string, max int) string {
-	if len(s) <= max {
-		return s
-	}
-	i := max
-	for i > 0 && !utf8.RuneStart(s[i]) {
-		i--
-	}
-	return s[:i]
 }
 
 // dropCutSecrets removes a prefix of a known secret left by a cutoff.

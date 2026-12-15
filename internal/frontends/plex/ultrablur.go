@@ -60,7 +60,7 @@ func (s *Server) handleUltraBlurColors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t, err := s.metadataTitle(ctx, pr, key)
-	if err == nil && !key.IsPluginKey() && !s.visibleTitle(ctx, pr.User, t) {
+	if err == nil && !s.isExpKindKey(key) && !s.visibleTitle(ctx, pr.User, t) && !s.watchlistAllowedTitle(ctx, pr, t) {
 		err = frontend.ErrNotFound
 	}
 	if err != nil {

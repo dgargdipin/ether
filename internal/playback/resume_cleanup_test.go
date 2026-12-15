@@ -99,6 +99,7 @@ func TestResumeCommittedWriteSurvivesCleanupFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			rec.release.ID = "B"
+			rec.updatedAt = time.Now()
 			if err := rs.put(ctx, rec, []byte("newer B"), nil); err != nil {
 				t.Fatal(err)
 			}

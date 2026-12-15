@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // MetricState distinguishes an unknown reading from a measured zero. Unlimited
@@ -264,19 +266,13 @@ func cloneNodeSnapshot(s NodeSnapshot, now time.Time, age time.Duration) NodeSna
 	s.GPU = append([]GPUReading(nil), s.GPU...)
 	for i := range s.GPU {
 		g := &s.GPU[i]
-		if len(g.Device) > 256 {
-			g.Device = g.Device[:256]
-		}
-		g.Device = strings.Clone(g.Device)
+		g.Device = strings.Clone(textclip.Bytes(g.Device, 256))
 		if len(g.Capabilities) > 64 {
 			g.Capabilities = g.Capabilities[:64]
 		}
 		g.Capabilities = append([]string(nil), g.Capabilities...)
 		for j, c := range g.Capabilities {
-			if len(c) > 128 {
-				c = c[:128]
-			}
-			g.Capabilities[j] = strings.Clone(c)
+			g.Capabilities[j] = strings.Clone(textclip.Bytes(c, 128))
 		}
 		g.UtilizationPercent = cloneMetric(g.UtilizationPercent, now, age)
 	}

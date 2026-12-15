@@ -2,7 +2,9 @@ package catalog
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,6 +205,88 @@ func TestLibraryFacetNewestBatchesRepeatedBindings(t *testing.T) {
 	for i, bucket := range []core.CatalogFacetCollection{buckets[0], buckets[len(buckets)-1]} {
 		if bucket.NewestItem == nil || bucket.NewestItem.Key != f.IncludeKeys[i] {
 			t.Fatalf("bucket %s newest item = %+v, want %v", bucket.ID, bucket.NewestItem, f.IncludeKeys[i])
+		}
+	}
+}
+
+func TestStudioSearchUsesScopedTally(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	for id, studio := range []string{"Éclair Studio", "Éclair Studio", "Plain"} {
+		if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(int64(id + 1)), Type: core.TypeMovie,
+			Title: studio, Released: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), Studios: []string{studio}}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := core.Filter{Type: core.TypeMovie, LocalOnly: true}
+	where, args, err := c.browseWhere(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, more, used, err := c.libraryFacetCollectionsFromTally(ctx, f, "studio", false, "écl", "ecl", 0, 1, where, args)
+	if err != nil || !used || more || len(items) != 1 || items[0].Name != "Éclair Studio" || items[0].ItemCount != 2 {
+		t.Fatalf("items=%+v more=%v used tally=%v err=%v", items, more, used, err)
+	}
+}
+
+func TestStudioSearchScopedTallyHonorsOrderByNameAndPaginationBeyond200(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	// Seed 205 matching studios: "Studio 000" (count 1) comes first alphabetically,
+	// while "Studio 005".."Studio 204" have count 2 so a 200-row count cap would drop "Studio 000".
+	for i := 0; i < 205; i++ {
+		name := fmt.Sprintf("Studio %03d", i)
+		copies := 2
+		if i < 5 {
+			copies = 1
+		}
+		for j := 0; j < copies; j++ {
+			id := int64(i*10 + j + 1)
+			if err := c.UpsertTitle(ctx, core.Title{
+				Key:      core.MovieKey(id),
+				Type:     core.TypeMovie,
+				Title:    fmt.Sprintf("Movie %d", id),
+				Released: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
+				Studios:  []string{name},
+			}, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	f := core.Filter{Type: core.TypeMovie, LocalOnly: true}
+	where, args, err := c.browseWhere(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// orderByName=true with rawQuery must NOT be truncated by studio's LIMIT 200.
+	alpha, more, used, err := c.libraryFacetCollectionsFromTally(ctx, f, "studio", true, "studio", "studio", 0, 5, where, args)
+	if err != nil || !used || !more || len(alpha) != 5 || alpha[0].Name != "Studio 000" {
+		t.Fatalf("orderByName search: items=%+v more=%v used=%v err=%v", alpha, more, used, err)
+	}
+	// offset+limit == 200 must report more=true when 205 studios match.
+	page, more, used, err := c.libraryFacetCollectionsFromTally(ctx, f, "studio", false, "studio", "studio", 190, 10, where, args)
+	if err != nil || !used || !more || len(page) != 10 {
+		t.Fatalf("offset+limit==200 search: len=%d more=%v used=%v err=%v", len(page), more, used, err)
+	}
+	// Verify the CTE pushes value IN (SELECT v FROM matched) into the tally arms.
+	namesSQL, namesArgs := c.studioNamesLike("%studio 000%", "studio 000")
+	if store.DialectOf(c.db) == store.SQLite {
+		var plans []string
+		rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN WITH matched(v) AS (`+namesSQL+`) SELECT value, SUM(n) FROM (SELECT value, n FROM catalog_facet_tally WHERE type IN ('movie') AND facet='studio' AND value IN (SELECT v FROM matched) UNION ALL SELECT value, d FROM catalog_facet_tally_delta WHERE type IN ('movie') AND facet='studio' AND value IN (SELECT v FROM matched)) s GROUP BY value`, namesArgs...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var d string
+			if err := rows.Scan(new(int), new(int), new(int), &d); err != nil {
+				t.Fatal(err)
+			}
+			plans = append(plans, d)
+		}
+		joined := strings.Join(plans, " | ")
+		if !strings.Contains(joined, "catalog_facet_tally USING") || !strings.Contains(joined, "(type=? AND facet=? AND value=?)") {
+			t.Fatalf("expected PK seek on catalog_facet_tally, got plan: %s", joined)
 		}
 	}
 }

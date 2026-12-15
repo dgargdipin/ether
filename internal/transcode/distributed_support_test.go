@@ -14,7 +14,7 @@ import (
 
 func distributedFixture() (*Manager, core.HLSRequest) {
 	f := features{encoders: map[string]bool{"libx264": true, "libx265": true, "aac": true, "ass": true}, filters: map[string]bool{"scale": true, "format": true, "setsar": true, "aresample": true}, muxers: map[string]bool{"hls": true, "mpegts": true, "mp4": true, "dash": true, "matroska": true, "ssegment": true, "ass": true}, demuxers: map[string]bool{"matroska": true}, decoders: map[string]bool{"h264": true, "aac": true, "subrip": true}, bsfs: map[string]bool{"noise": true, "dump_extra": true, "h264_mp4toannexb": true}, inputProtocols: map[string]bool{"http": true, "https": true, "tcp": true, "tls": true}}
-	m := &Manager{feat: f, cfg: config.Transcode{}}
+	m := (&Manager{cfg: config.Transcode{}}).setTestState(hardwareState{feat: f})
 	req := core.HLSRequest{Info: core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080}, {Index: 1, Type: "audio", Codec: "aac", Channels: 2}}}, Decision: core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, AudioStream: 1, SubtitleStream: -1}}
 	return m, req
 }
@@ -26,7 +26,7 @@ func TestDistributedRequestUsesExactProbedPlan(t *testing.T) {
 			if !m.SupportsDistributedRequest(req) {
 				t.Fatal("probed copy plan rejected")
 			}
-			delete(m.feat.muxers, map[string]string{core.ProtocolHLS: "mpegts", core.ProtocolDASH: "mp4", core.ProtocolHTTP: "matroska"}[protocol])
+			delete(m.hardware().feat.muxers, map[string]string{core.ProtocolHLS: "mpegts", core.ProtocolDASH: "mp4", core.ProtocolHTTP: "matroska"}[protocol])
 			if m.SupportsDistributedRequest(req) {
 				t.Fatal("missing actual mux dependency admitted")
 			}
@@ -34,31 +34,31 @@ func TestDistributedRequestUsesExactProbedPlan(t *testing.T) {
 	}
 	m, req := distributedFixture()
 	req.Protocol = core.ProtocolHTTP
-	delete(m.feat.filters, "aresample")
+	delete(m.hardware().feat.filters, "aresample")
 	if m.SupportsDistributedRequest(req) {
 		t.Fatal("implicit audio conversion without resampler admitted")
 	}
 	m, req = distributedFixture()
 	req.Protocol = core.ProtocolHTTP
-	delete(m.feat.encoders, "aac")
+	delete(m.hardware().feat.encoders, "aac")
 	if m.SupportsDistributedRequest(req) {
 		t.Fatal("HTTP hidden AAC conversion ignored")
 	}
 	m, req = distributedFixture()
 	req.Decision.VideoCopy = false
 	req.Decision.VideoCodec = "hevc"
-	delete(m.feat.encoders, "libx265")
+	delete(m.hardware().feat.encoders, "libx265")
 	if m.SupportsDistributedRequest(req) {
 		t.Fatal("silent HEVC-to-H264 degradation admitted")
 	}
 	m, req = distributedFixture()
 	req.Decision.VideoCopy = false
-	delete(m.feat.encoders, "libx264")
+	delete(m.hardware().feat.encoders, "libx264")
 	if m.SupportsDistributedRequest(req) {
 		t.Fatal("missing actual CPU encoder admitted")
 	}
 	m, req = distributedFixture()
-	delete(m.feat.bsfs, "noise")
+	delete(m.hardware().feat.bsfs, "noise")
 	if m.SupportsDistributedRequest(req) {
 		t.Fatal("advertised seek lacks bitstream dependency")
 	}
@@ -75,7 +75,7 @@ func TestDistributedRequestUsesExactProbedPlan(t *testing.T) {
 		t.Fatal("missing tone-map graph admitted")
 	}
 	m, req = distributedFixture()
-	m.feat.muxers = nil
+	m.editTestState(func(st *hardwareState) { st.feat.muxers = nil })
 	if m.SupportsDistributedRequest(req) {
 		t.Fatal("unknown inventory assumed available")
 	}
@@ -86,7 +86,7 @@ func TestDistributedRequestUsesExactProbedPlan(t *testing.T) {
 	}
 	m, req = distributedFixture()
 	req.Decision.VideoCopy = false
-	m.feat.decoders = nil
+	m.editTestState(func(st *hardwareState) { st.feat.decoders = nil })
 	if m.SupportsDistributedRequest(req) {
 		t.Fatal("unknown decoder inventory admitted")
 	}
@@ -95,9 +95,11 @@ func TestDistributedRequestUsesExactProbedPlan(t *testing.T) {
 	m, req = distributedFixture()
 	req.Decision.VideoCopy = false
 	req.Decision.VideoCodec = "h264"
-	m.hw = core.HWAccel{Name: AccelNVENC, Encoders: []string{"h264_nvenc"}}
-	m.feat.encoders["h264_nvenc"] = true
-	m.feat.hwaccels = map[string]bool{"cuda": true}
+	m.editTestState(func(st *hardwareState) {
+		st.hw = core.HWAccel{Name: AccelNVENC, Encoders: []string{"h264_nvenc"}}
+		st.feat.encoders["h264_nvenc"] = true
+		st.feat.hwaccels = map[string]bool{"cuda": true}
+	})
 	if got := m.DistributedHardwareEncoder(req); got != "h264_nvenc" {
 		t.Fatalf("verified hardware offer = %q", got)
 	}
@@ -106,7 +108,7 @@ func TestDistributedRequestUsesExactProbedPlan(t *testing.T) {
 		t.Fatalf("software HEVC fallback advertised hardware: %q", got)
 	}
 	req.Decision.VideoCodec = "h264"
-	delete(m.feat.encoders, "h264_nvenc")
+	delete(m.hardware().feat.encoders, "h264_nvenc")
 	if got := m.DistributedHardwareEncoder(req); got != "" {
 		t.Fatalf("unavailable encoder advertised hardware: %q", got)
 	}

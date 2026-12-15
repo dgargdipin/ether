@@ -1,10 +1,11 @@
 package silo
 
 import (
+	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,7 +22,6 @@ func siloCatchUpSort(r *http.Request) frontend.CatchUpSort {
 }
 
 func (i *instance) catchUpPage(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, token string, q frontend.CatchUpQuery) ([]any, frontend.CatchUpPage, bool) {
-	q.Sort = siloCatchUpSort(r)
 	q.Search = strings.TrimSpace(r.URL.Query().Get("q"))
 	lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
 	if !ok {
@@ -141,24 +141,29 @@ func (i *instance) catchUpWatched(w http.ResponseWriter, r *http.Request, v *fro
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// catchUpProgress records a progress sample of a catch-up session as the
-// airing's watch state. Positions are seconds into the airing.
-func (i *instance) catchUpProgress(r *http.Request, v *frontend.Viewer, info frontend.CatchUpInfo, position *float64, paused *bool, stop bool) {
-	watch, ok := i.catchUpWatchState()
-	if !ok || info.ProgrammeID == "" || info.StartOver || position == nil || !(*position >= 0) || *position > float64((1<<63-1)/int64(time.Second)) {
-		return
+// writeCatchUpSample records an airing's watch state. Start-over and custom
+// ranges have no library resume point.
+func (i *instance) writeCatchUpSample(ctx context.Context, v *frontend.Viewer, info frontend.CatchUpInfo, sample frontend.ProgressSample) error {
+	if info.ProgrammeID == "" || info.StartOver {
+		return nil
 	}
 	state := "playing"
 	switch {
-	case stop:
+	case sample.Stop:
 		state = "stopped"
-	case paused != nil && *paused:
+	case sample.Paused:
 		state = "paused"
 	}
-	err := watch.CatchUpProgress(r.Context(), v, frontend.CatchUpEpisodeID(info.ProgrammeID), time.Duration(*position*float64(time.Second)), 0, state)
-	if err != nil && !errors.Is(err, frontend.ErrNotFound) && i.host.Log != nil {
-		i.host.Log.Warn("catch-up progress not saved", "frontend", "silo", "err", err)
+	ctx = frontend.WithCatchUpProgressSession(ctx, info.ID)
+	id := frontend.CatchUpEpisodeID(info.ProgrammeID)
+	position := time.Duration(sample.PositionSeconds * float64(time.Second))
+	if writer, ok := i.host.LiveTV.(frontend.CatchUpSampleWriter); ok {
+		return writer.WriteCatchUpSample(ctx, v, id, position, state)
 	}
+	if watch, ok := i.catchUpWatchState(); ok {
+		return watch.CatchUpProgress(ctx, v, id, position, 0, state)
+	}
+	return frontend.ErrNotAvailable
 }
 
 func (i *instance) catchUpDetail(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, token, id string) {
@@ -280,14 +285,37 @@ func (i *instance) catchUpMedia(w http.ResponseWriter, r *http.Request, viewer *
 	live.ServeResource(w, r, id, name, viewer)
 }
 
-func (i *instance) replanCatchUp(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, info frontend.CatchUpInfo, b replanRequest) {
+func (i *instance) replanCatchUp(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, commands *catchUpCommands, info frontend.CatchUpInfo, b replanRequest, raw []byte) {
+	if commands == nil {
+		http.Error(w, "Unavailable", 503)
+		return
+	}
+	if info.ID == "" || commands.stopID != "" {
+		notFound(w)
+		return
+	}
 	archive, ok := i.host.LiveTV.(frontend.LiveCatchUp)
 	if !ok || b.Operation != "seek_reanchor" {
 		siloAdaptationUnavailable(w, info.ID)
 		return
 	}
-	if b.Position >= info.End.Sub(info.Start).Seconds() {
+	if !frontend.ValidProgressPosition(b.Position) || b.Position >= info.End.Sub(info.Start).Seconds() {
 		http.Error(w, "Bad Request", 400)
+		return
+	}
+	d := device(r)
+	fingerprint := sha256.Sum256(raw)
+	requestID := sha256.Sum256([]byte(b.ReplanID))
+	if prior, ok := commands.seeks[requestID]; ok {
+		if prior.fingerprint != fingerprint {
+			reply(w, 409, map[string]any{"outcome": frontend.ReportConflict})
+			return
+		}
+		reply(w, 200, prior.plan(d))
+		return
+	}
+	if b.PlanKey != info.MediaGeneration || b.FailedPlan != info.MediaGeneration {
+		reply(w, 409, map[string]any{"outcome": frontend.ReportConflict})
 		return
 	}
 	next, err := archive.SeekCatchUp(r.Context(), viewer, info.ID, time.Duration(b.Position*float64(time.Second)))
@@ -295,13 +323,23 @@ func (i *instance) replanCatchUp(w http.ResponseWriter, r *http.Request, viewer 
 		i.playbackError(w, viewer, err, r.Header.Get("Accept-Language"))
 		return
 	}
-	file := frontend.CatchUpGUID(frontend.CatchUpItem{Type: frontend.TypeEpisode, Programme: frontend.LiveTVProgramme{ChannelID: next.ChannelID, Start: next.Start}})
-	reply(w, 200, catchUpPlan(next, device(r), file, b.Position))
+	receipt := catchUpSeekReceipt{fingerprint: fingerprint, info: next, position: b.Position}
+	if commands.seeks == nil {
+		commands.seeks = make(map[[32]byte]catchUpSeekReceipt)
+	}
+	commands.seeks[requestID] = receipt
+	reply(w, 200, receipt.plan(d))
+}
+
+func (receipt catchUpSeekReceipt) plan(d frontend.Device) map[string]any {
+	info := receipt.info
+	file := frontend.CatchUpGUID(frontend.CatchUpItem{Type: frontend.TypeEpisode, Programme: frontend.LiveTVProgramme{ChannelID: info.ChannelID, Start: info.Start}})
+	return catchUpPlan(info, d, file, receipt.position)
 }
 
 func catchUpNext(page frontend.CatchUpPage, offset int, cursor func(int) string) map[string]any {
-	next := offset + len(page.Items)
-	more := len(page.Items) > 0 && next < page.Total
+	window := pageWindow{offset: offset, consumed: len(page.Items), more: offset+len(page.Items) < page.Total}
+	next, more := window.nextOffset()
 	out := map[string]any{"has_more": more}
 	if more {
 		out["next_cursor"] = cursor(next)
@@ -309,7 +347,7 @@ func catchUpNext(page frontend.CatchUpPage, offset int, cursor func(int) string)
 	return out
 }
 
-func (i *instance) catchUpCatalog(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token string, offset, limit int) {
+func (i *instance) catchUpCatalog(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token string, window catalogWindow, limit, queryLimit int, sort frontend.CatchUpSort) {
 	lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
 	if !ok {
 		notFound(w)
@@ -324,12 +362,27 @@ func (i *instance) catchUpCatalog(w http.ResponseWriter, r *http.Request, v *fro
 		notFound(w)
 		return
 	}
-	items, page, ok := i.catchUpPage(w, r, v, token, frontend.CatchUpQuery{Parent: frontend.CatchUpLibraryID, Offset: offset, Limit: limit})
+	start := catalogWindow{Scope: window.Scope}
+	if limit == 0 {
+		page := pageWindow{total: queryLimit}
+		reply(w, 200, page.catalogResponse([]any{}, start, 0))
+		return
+	}
+	items, page, ok := i.catchUpPage(w, r, v, token, frontend.CatchUpQuery{Parent: frontend.CatchUpLibraryID, Offset: window.Offset, Limit: limit, Sort: sort})
 	if !ok {
 		return
 	}
-	next := catchUpNext(page, offset, strconv.Itoa)
-	reply(w, 200, map[string]any{"items": items, "total": page.Total, "total_exact": siloCatchUpSort(r) != frontend.CatchUpSortRecent || !next["has_more"].(bool), "window_cursor": "", "page": next})
+	end := window.Offset + len(items)
+	exact := sort != frontend.CatchUpSortRecent || end >= page.Total
+	if queryLimit > 0 && page.Total >= queryLimit {
+		page.Total, exact = queryLimit, true
+	}
+	more := end < page.Total
+	if more && end > maxCatalogWindowOffset {
+		exact = false
+	}
+	result := pageWindow{offset: window.Offset, consumed: len(items), cap: maxCatalogWindowOffset + 1, total: page.Total, exact: exact, more: more}
+	reply(w, 200, result.catalogResponse(items, start, 0))
 }
 
 func (i *instance) catchUpSections(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token string, layout bool, rowID string, limit int) {
@@ -357,7 +410,7 @@ func (i *instance) catchUpSections(w http.ResponseWriter, r *http.Request, v *fr
 		return
 	}
 	if !layout {
-		items, page, ok := i.catchUpPage(w, r, v, token, frontend.CatchUpQuery{Parent: frontend.CatchUpLibraryID, Limit: limit})
+		items, page, ok := i.catchUpPage(w, r, v, token, frontend.CatchUpQuery{Parent: frontend.CatchUpLibraryID, Limit: limit, Sort: siloCatchUpSort(r)})
 		if !ok {
 			return
 		}

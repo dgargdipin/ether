@@ -190,6 +190,25 @@ func TestAvailabilityIsHealthyReleasedViewerScopedAndOnce(t *testing.T) {
 		t.Fatalf("split watchlist %#v %v", h, e)
 	}
 
+	row.Name = "Saved {library}"
+	row.Scope.PerLibrary = true
+	s.o.HomeScopes = func(context.Context, *core.User, core.Row) []RowScope {
+		return []RowScope{{Library: 7, Name: "Classics", Filter: func(items []core.Title) []core.Title {
+			var out []core.Title
+			for _, item := range items {
+				if item.Key != future.Key {
+					out = append(out, item)
+				}
+			}
+			return out
+		}}}
+	}
+	h, e = s.Hubs(ctx, u, 1, "en")
+	if e != nil || len(h) != 2 || h[0].ID != "watchlist.rwatchlist@7.available" ||
+		h[1].Title != "Saved Classics: Waiting for a stream" || h[1].Items[0].Key == future.Key {
+		t.Fatalf("scoped split watchlist %#v %v", h, e)
+	}
+
 	other, e := s.Items(ctx, &core.User{ID: 2})
 	if e != nil || len(other) != 0 {
 		t.Fatalf("viewer leak %v %v", other, e)
@@ -226,7 +245,7 @@ func TestUnavailableDoesNotNotifyAndUpstreamFailurePreservesSnapshot(t *testing.
 		t.Fatal("failed sync removed items")
 	}
 	src.err = nil
-	src.titles = nil
+	src.titles = []core.Title{}
 	if e := s.Sync(ctx, u); e != nil {
 		t.Fatal(e)
 	}
@@ -432,5 +451,17 @@ func TestContainsViewerAndMutation(t *testing.T) {
 	yes, err = s.Contains(ctx, 1, key)
 	if err != nil || yes {
 		t.Fatalf("removal %v %v", yes, err)
+	}
+}
+
+func TestAvailabilityStatusUsesPersistedSchedule(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	s := New(db, Options{SyncInterval: time.Hour, Now: func() time.Time { return now }})
+	s.recordPass(ctx)
+	j, err := s.availabilityStatus(ctx, 1)
+	if want := now.Add(time.Hour); err != nil || !j.NextCheck.Equal(want) {
+		t.Fatalf("next check=%v, want %v, err=%v", j.NextCheck, want, err)
 	}
 }

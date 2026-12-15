@@ -44,6 +44,22 @@ func TestAbandonedPlayPreparationIsJoinedOrReleased(t *testing.T) {
 				original = f
 			}
 			h.m.mu.Unlock()
+			var acquisition context.Context
+			if rejoin {
+				if original == nil {
+					t.Fatal("missing original Play flight")
+				}
+				var finish func(bool)
+				var err error
+				acquisition, finish, err = core.BeginOnDemandOpen(
+					core.WithOnDemandPlay(t.Context(), original.addonPlay),
+					core.Release{ContentID: "test-source"},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer finish(false)
+			}
 			dropDecision()
 			if err := <-first; !errors.Is(err, context.Canceled) {
 				t.Fatalf("dropped decision: %v", err)
@@ -56,6 +72,9 @@ func TestAbandonedPlayPreparationIsJoinedOrReleased(t *testing.T) {
 					return len(h.m.flights) == 0 && len(h.m.sessions) == 0
 				})
 				return
+			}
+			if err := acquisition.Err(); err != nil {
+				t.Fatalf("the shared acquisition ended before the retry: %v", err)
 			}
 			type result struct {
 				ps  *core.PlaySession
@@ -208,7 +227,7 @@ func TestPlexRetryKeepsCompatibleAbandonedPreparation(t *testing.T) {
 }
 
 func TestCanceledPreparationReportsElapsedAttempt(t *testing.T) {
-	for _, surface := range []string{"kind", "silo", "jellyfin"} {
+	for _, surface := range []string{"kind", "silo", "jellyfin", "plex-resolver-verdict"} {
 		t.Run(surface, func(t *testing.T) {
 			h := newHarness(t, nil, nil, func(_ *harness, opts *Options) {
 				opts.AbandonedPrepareGrace = 10 * time.Millisecond
@@ -220,8 +239,17 @@ func TestCanceledPreparationReportsElapsedAttempt(t *testing.T) {
 				}
 			})()
 			entered := make(chan struct{}, 1)
+			verdict := make(chan struct{})
+			want := "The app stopped waiting"
+			if surface == "plex-resolver-verdict" {
+				want = "No release matched this viewer's quality profile (HD)"
+			}
 			block := func(ctx context.Context) error {
 				entered <- struct{}{}
+				if surface == "plex-resolver-verdict" {
+					<-verdict
+					return &core.NoProfileReleaseError{Profile: "HD"}
+				}
 				<-ctx.Done()
 				return ctx.Err()
 			}
@@ -235,7 +263,7 @@ func TestCanceledPreparationReportsElapsedAttempt(t *testing.T) {
 			request := t.Context()
 			if surface == "silo" {
 				request = core.WithExplicitPlay(request)
-			} else if surface == "jellyfin" {
+			} else if surface == "jellyfin" || surface == "plex-resolver-verdict" {
 				request = core.WithPlaybackDelivery(request)
 			}
 			ctx, cancel := context.WithCancel(request)
@@ -248,6 +276,9 @@ func TestCanceledPreparationReportsElapsedAttempt(t *testing.T) {
 					result <- err
 				} else {
 					caps.Protocol = core.Protocol(surface)
+					if surface == "plex-resolver-verdict" {
+						caps.Protocol = "plex"
+					}
 					_, err := h.m.PrepareSurface(ctx, owner, movieKey, caps, "", false)
 					result <- err
 				}
@@ -255,14 +286,16 @@ func TestCanceledPreparationReportsElapsedAttempt(t *testing.T) {
 			waitRetirementTest(t, entered, "source preparation")
 			h.clock.Advance(2300 * time.Millisecond)
 			cancel()
-			if err := <-result; !errors.Is(err, context.Canceled) {
+			err := <-result
+			close(verdict)
+			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("prepare returned %v", err)
 			}
 			select {
 			case ev := <-attempts:
 				p := ev.Session
 				if p.Key != movieKey || p.TitleName == "" || p.Experience == nil ||
-					p.Experience.AttemptMS == nil || *p.Experience.AttemptMS != 2300 || ev.Error != context.Canceled.Error() {
+					p.Experience.AttemptMS == nil || *p.Experience.AttemptMS != 2300 || ev.Error != want {
 					t.Fatalf("attempt = %+v, experience = %+v", ev, p.Experience)
 				}
 			case <-time.After(3 * time.Second):

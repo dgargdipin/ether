@@ -18,7 +18,7 @@ describe("immutable keyframe operations", () => {
     expect(l.opacity).toEqual({
       keys: [
         [0, 1],
-        [1, 0.5, undefined],
+        [1, 0.5],
       ],
     });
     expect(removeKeyframe(l, "opacity", 1).opacity).toBe(1);

@@ -13,6 +13,10 @@ func (s *Service) stereoRelease(r core.Release) bool {
 	return releaseparse.IsStereo(releaseparse.StereoLayout(r, "", info))
 }
 
+func preferredStereo(c candidate, profile core.QualityProfile, caps core.ClientCaps) bool {
+	return c.preferredStereo || (c.videoPenalty == 0 && releaseparse.AutoStereo(c.rel.Info.Stereo3D, profile.ThreeDMode, caps))
+}
+
 func splitStereoCandidates(candidates []candidate) (stereo, regular []candidate) {
 	regular = slices.DeleteFunc(slices.Clone(candidates), func(c candidate) bool {
 		if releaseparse.IsStereo(c.rel.Info.Stereo3D) {
@@ -27,7 +31,7 @@ func splitStereoCandidates(candidates []candidate) (stereo, regular []candidate)
 func (s *Service) appendStereoVersions(ctx context.Context, req core.ResolveRequest, versions []core.ReleaseVariant, stereo []candidate, wanted []string, searchWarm bool) []core.ReleaseVariant {
 	for _, c := range stereo {
 		r := c.rel
-		if slices.ContainsFunc(versions, func(v core.ReleaseVariant) bool { return v.Release.ID == r.ID }) {
+		if slices.ContainsFunc(versions, func(v core.ReleaseVariant) bool { return v.Release.ID == r.ID && !v.Auto }) {
 			continue
 		}
 		info, ok := s.probedMediaFor(r)

@@ -1,6 +1,6 @@
 {
   "name": "@ether/plugin-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "TypeScript and JavaScript SDK for Ether plugins (hosted WASM/QuickJS and HTTP/tunnel sidecars).",
   "type": "module",
@@ -12,7 +12,7 @@
     "./templates": "./src/templates.ts"
   },
   "scripts": {
-    "test": "node --test src/sdk.test.ts src/kinds.test.ts src/liveevents.test.ts src/codecs.test.ts src/flows.test.ts",
+    "test": "node --test src/sdk.test.ts src/kinds.test.ts src/liveevents.test.ts src/codecs.test.ts src/flows.test.ts src/metadata.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "license": "MIT"

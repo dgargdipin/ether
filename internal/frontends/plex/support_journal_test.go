@@ -22,7 +22,7 @@ func TestSupportJournalPrivacyAndProjection(t *testing.T) {
 	}
 	body := []byte(`{"MediaContainer":{"size":1,"Hub":[{"hubIdentifier":"continueWatching","style":"shelf","size":1,"more":false,"Metadata":[{"title":"Example"}]}]}}`)
 	s := summarizePlexResponse(body, false, "")
-	if s == nil || len(s.Hubs) != 1 || s.Hubs[0].ItemCount != 1 || s.Hubs[0].Identifier != "continueWatching" || s.Hubs[0].Items[0] != "Example" {
+	if s == nil || len(s.Hubs) != 1 || s.Hubs[0].ItemCount == nil || *s.Hubs[0].ItemCount != 1 || s.Hubs[0].Identifier != "continueWatching" || s.Hubs[0].Items[0] != "Example" {
 		t.Fatalf("summary: %+v", s)
 	}
 	if s := summarizePlexResponse(body, true, ""); s == nil || !s.Truncated || len(s.Hubs) != 0 {
@@ -36,7 +36,7 @@ func TestSupportJournalPrivacyAndProjection(t *testing.T) {
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if s := summarizePlexResponse(compressed.Bytes(), false, "gzip"); s == nil || len(s.Hubs) != 1 || s.Hubs[0].ItemCount != 1 {
+	if s := summarizePlexResponse(compressed.Bytes(), false, "gzip"); s == nil || len(s.Hubs) != 1 || s.Hubs[0].ItemCount == nil || *s.Hubs[0].ItemCount != 1 {
 		t.Fatalf("gzip summary: %+v", s)
 	}
 	decision := summarizePlexResponse([]byte(`{"MediaContainer":{"size":1,"generalDecisionCode":2000,"generalDecisionText":"No sources"}}`), false, "")

@@ -197,16 +197,16 @@ type Manager struct {
 	kick chan struct{}
 
 	mu             sync.Mutex
-	announced      string // last version OnAvailable accepted
+	announced      map[string]struct{} // releases OnAvailable accepted in this process
 	client         Checker
 	clientKey      string
+	attemptedKey   string
 	disabledReason string
 	noKey          bool // build has no release key: never check
 	state          string
 	available      *Update
 	failed         *FailedUpdate
 	staged         string // verified download for available
-	stagedVersion  string
 	requested      bool
 	force          bool
 	lastCheck      time.Time
@@ -220,6 +220,7 @@ type Manager struct {
 	applyAfter     time.Time
 	lastErr        string
 	lastActive     int
+	lastSample     time.Time
 	idleSince      time.Time
 	startedAt      time.Time
 	confirmed      bool
@@ -330,11 +331,15 @@ func NewManager(opts ManagerOptions) *Manager {
 		cfg := opts.Config()
 		if !cfg.Enabled {
 			m.disabledReason = disabledBySettingsReason
-		} else if c, err := opts.NewClient(cfg); err != nil {
-			m.disabledReason = err.Error()
-			m.noKey = errors.Is(err, ErrNoPublicKey)
 		} else {
-			m.client, m.clientKey = c, clientKey(cfg)
+			m.attemptedKey = clientKey(cfg)
+			if c, err := opts.NewClient(cfg); err != nil {
+				m.disabledReason = err.Error()
+				m.noKey = errors.Is(err, ErrNoPublicKey)
+				m.nextCheck = now.Round(0).Add(opts.RetryInterval)
+			} else {
+				m.client, m.clientKey = c, m.attemptedKey
+			}
 		}
 	}
 	return m
@@ -347,7 +352,7 @@ func (m *Manager) Enabled() bool {
 	cfg := m.opts.Config()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return cfg.Enabled && m.client != nil
+	return cfg.Enabled && m.client != nil && clientKey(cfg) == m.clientKey
 }
 
 // Wake prompts the manager to re-evaluate settings immediately.
@@ -368,8 +373,8 @@ func (m *Manager) statusSig() string {
 	if m.failed != nil {
 		fail = m.failed.Version + "|" + m.failed.Reason
 	}
-	return fmt.Sprintf("%s|%s|%t|%t|%t|%t|%s|%s|%s|%s|%s",
-		m.state, m.lastErr, m.checking, m.checkPending, m.confirmed, m.requested,
+	return fmt.Sprintf("%s|%s|%t|%t|%t|%t|%t|%s|%s|%s|%s|%s",
+		m.state, m.lastErr, m.checking, m.checkPending, m.confirmed, m.requested, m.force,
 		m.disabledReason, m.staged, avail, inst, fail)
 }
 
@@ -437,7 +442,7 @@ func (m *Manager) begin() {
 			}
 		}
 	}
-	if !m.requested && !m.checkPending { // Requests before Run keep their immediate check
+	if m.nextCheck.IsZero() && !m.requested && !m.checkPending { // Keep initial retry deadlines and requests before Run
 		m.nextCheck = now.Add(m.opts.FirstCheckDelay)
 	}
 }
@@ -465,45 +470,58 @@ func (m *Manager) step(ctx context.Context) {
 	m.coordinate(ctx)
 	cfg := m.opts.Config()
 	feedKey := clientKey(cfg)
-	active := 0
-	if m.opts.ActiveSessions != nil {
-		active = m.opts.ActiveSessions()
-	}
+	now, active := m.samplePlayback()
 	m.mu.Lock()
-	m.lastActive = active
-	if active > 0 {
-		m.idleSince = time.Time{}
-	} else if m.idleSince.IsZero() {
-		m.idleSince = now
-	}
-	if !cfg.Enabled {
-		m.client, m.clientKey = nil, ""
-		m.disabledReason = disabledBySettingsReason
-		m.resetAvailableLocked()
-		m.requested, m.force = false, false
-		m.checkPending = false
-		m.state = StateIdle
-		m.mu.Unlock()
-		m.stopDrain(ctx)
-		return
-	}
-	enabled := m.opts.NewClient != nil && !m.noKey
-	// Correcting a badly advanced system clock must not defer checks for
-	// days. Keep at most one normal polling interval after the correction.
-	if now.Before(m.lastCheck) && m.nextCheck.Sub(now) > m.opts.PollInterval {
-		m.nextCheck = now.Add(m.opts.PollInterval)
-	}
-	// A channel/feed change in settings, or turning checks back on, re-checks right away.
-	due := !now.Before(m.nextCheck) || m.client == nil || feedKey != m.clientKey
+	m.observePlaybackLocked(now, active)
+	validSource := m.reconcileSourceLocked(cfg)
+	enabled := cfg.Enabled && m.opts.NewClient != nil && !m.noKey
+	due := !now.Before(m.nextCheck) || (!validSource && feedKey != m.attemptedKey)
 	stop := m.restarting
 	m.mu.Unlock()
+	if !validSource {
+		m.stopDrain(ctx)
+	}
 	if stop || !enabled {
 		return
 	}
 	if due {
-		m.check(ctx, now)
+		m.check(ctx)
 	}
-	m.advance(ctx, now)
+	m.advance(ctx)
+}
+
+func (m *Manager) samplePlayback() (time.Time, int) {
+	active := 0
+	if m.opts.ActiveSessions != nil {
+		active = m.opts.ActiveSessions()
+	}
+	return m.opts.Now().Round(0), active
+}
+
+func (m *Manager) observePlaybackLocked(now time.Time, active int) {
+	if now.Before(m.lastSample) || now.Before(m.lastCheck) {
+		m.idleSince = time.Time{}
+		if m.draining {
+			m.drainStart = now
+		}
+		m.lastCheck, m.lastOK, m.nextCheck = time.Time{}, time.Time{}, time.Time{}
+		m.wake()
+		m.downloadAfter = minTime(m.downloadAfter, now.Add(m.opts.RetryInterval))
+		m.applyAfter = minTime(m.applyAfter, now.Add(m.opts.RetryInterval))
+	}
+	m.lastSample, m.lastActive = now, active
+	if active > 0 {
+		m.idleSince = time.Time{}
+	} else if m.idleSince.IsZero() || now.Before(m.idleSince) {
+		m.idleSince = now
+	}
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 // confirmIfHealthy finishes a self-update once the new version has run for
@@ -595,20 +613,50 @@ func (m *Manager) DismissInstalled() error {
 	return removeIfExists(InstalledPath(m.opts.Dir))
 }
 
-func (m *Manager) check(ctx context.Context, now time.Time) {
-	cfg := m.opts.Config()
+// reconcileSourceLocked invalidates offers and manual requests from a feed
+// that is no longer selected, even if the new client cannot be built.
+func (m *Manager) reconcileSourceLocked(cfg config.Updates) bool {
+	if cfg.Enabled && m.client != nil && m.clientKey == clientKey(cfg) {
+		return true
+	}
+	m.client, m.clientKey = nil, ""
 	if !cfg.Enabled {
-		m.mu.Lock()
+		m.attemptedKey = ""
+		m.disabledReason = disabledBySettingsReason
 		m.checkPending = false
-		m.mu.Unlock()
+	}
+	m.resetAvailableLocked()
+	m.requested, m.force = false, false
+	m.state = StateIdle
+	return false
+}
+
+func (m *Manager) check(ctx context.Context) {
+	cfg := m.opts.Config()
+	key := clientKey(cfg)
+	m.mu.Lock()
+	validSource := m.reconcileSourceLocked(cfg)
+	m.checkPending = false
+	m.checking = cfg.Enabled
+	client := m.client
+	if cfg.Enabled {
+		m.attemptedKey = key
+	}
+	m.mu.Unlock()
+	if !validSource {
+		m.stopDrain(ctx)
+	}
+	if !cfg.Enabled {
 		return
 	}
-	m.mu.Lock()
-	m.checkPending = false
-	m.checking = true
 	defer func() { m.mu.Lock(); m.checking = false; m.mu.Unlock() }()
-	if key := clientKey(cfg); m.client == nil || key != m.clientKey {
+	if client == nil {
 		c, err := m.opts.NewClient(cfg)
+		now := m.opts.Now().Round(0)
+		if err == nil && c == nil {
+			err = errors.New("update feed is unavailable")
+		}
+		m.mu.Lock()
 		if err != nil {
 			m.noKey = errors.Is(err, ErrNoPublicKey)
 			if m.noKey {
@@ -621,17 +669,15 @@ func (m *Manager) check(ctx context.Context, now time.Time) {
 			return
 		}
 		m.client, m.clientKey, m.disabledReason = c, key, ""
-		m.resetAvailableLocked()
-	}
-	client := m.client
-	m.mu.Unlock()
-	if client == nil {
-		return
+		client = c
+		m.mu.Unlock()
 	}
 
 	upd, err := client.Check(ctx)
+	now := m.opts.Now().Round(0)
+	cfg = m.opts.Config()
 
-	var announce string
+	var announce, announceKey string
 	defer func() {
 		// Runs after the unlock below.
 		if announce == "" || m.opts.OnAvailable == nil {
@@ -642,11 +688,24 @@ func (m *Manager) check(ctx context.Context, now time.Time) {
 			return
 		}
 		m.mu.Lock()
-		m.announced = announce
+		if m.announced == nil {
+			m.announced = make(map[string]struct{})
+		}
+		m.announced[announceKey] = struct{}{}
 		m.mu.Unlock()
 	}()
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	release := false
+	defer func() {
+		m.mu.Unlock()
+		if release {
+			m.stopDrain(ctx)
+		}
+	}()
+	if !m.reconcileSourceLocked(cfg) {
+		release = true
+		return
+	}
 	m.lastCheck = now
 	if err != nil {
 		if ctx.Err() == nil {
@@ -666,18 +725,35 @@ func (m *Manager) check(ctx context.Context, now time.Time) {
 		upd = nil
 	}
 	if upd == nil {
+		release = true
+		m.state = StateIdle
 		m.resetAvailableLocked()
 		m.requested, m.force = false, false
 		return
 	}
-	if m.available == nil || m.available.Version() != upd.Version() {
+	if !sameOffer(m.available, upd) {
+		if m.available != nil {
+			m.requested, m.force = false, false
+			m.state = StateIdle
+			release = true
+		}
 		m.resetAvailableLocked()
 		m.log.Info("updater: update available", "current", m.opts.CurrentVersion, "available", upd.Version(), "kind", upd.Artifact.Kind)
 	}
-	if upd.Version() != m.announced {
+	announceKey = ReleaseVersionKey(upd.Version())
+	if _, delivered := m.announced[announceKey]; !delivered {
 		announce = upd.Version()
 	}
 	m.available = upd
+	if ok, _ := m.selfApplicableLocked(upd); !ok {
+		m.requested, m.force = false, false
+	}
+}
+
+// A staged file belongs to one artifact. Release notes and rollout metadata
+// can change without invalidating the binary.
+func sameOffer(a, b *Update) bool {
+	return a != nil && b != nil && a.Version() == b.Version() && *a.Artifact == *b.Artifact
 }
 
 // pollDelay is the poll interval with random jitter, never shorter than
@@ -698,7 +774,7 @@ func (m *Manager) resetAvailableLocked() {
 		_ = os.Remove(m.staged)
 	}
 	m.available = nil
-	m.staged, m.stagedVersion = "", ""
+	m.staged = ""
 	m.downloadAfter, m.applyAfter = time.Time{}, time.Time{}
 }
 
@@ -713,41 +789,34 @@ func (m *Manager) selfApplicableLocked(upd *Update) (bool, string) {
 	return true, ""
 }
 
-func (m *Manager) advance(ctx context.Context, now time.Time) {
+func (m *Manager) advance(ctx context.Context) {
+	now := m.opts.Now().Round(0)
 	cfg := m.opts.Config()
 	m.mu.Lock()
+	m.reconcileSourceLocked(cfg)
 	upd := m.available
-	if upd == nil {
-		m.state = StateIdle
+	if state := m.offerStateLocked(now, cfg, upd); state != "" {
+		m.state = state
 		m.mu.Unlock()
 		m.stopDrain(ctx)
 		return
 	}
-	if ok, _ := m.selfApplicableLocked(upd); !ok || !(cfg.AutoUpdate || m.requested) {
-		m.state = StateIdle
-		m.mu.Unlock()
-		m.stopDrain(ctx)
-		return
-	}
-	// A staged rollout holds this server's automatic install (and its
-	// download, so a release pulled meanwhile is never fetched).
-	if !m.requested && now.Before(m.installAfter(upd)) {
-		m.state = StateWaitingRollout
-		m.mu.Unlock()
-		m.stopDrain(ctx)
-		return
-	}
-	if m.staged == "" || m.stagedVersion != upd.Version() {
+	staged, client := m.staged, m.client
+	if staged == "" {
 		if now.Before(m.downloadAfter) {
 			m.state = StateIdle
 			m.mu.Unlock()
+			m.stopDrain(ctx)
 			return
 		}
 		m.state = StateDownloading
 		m.mu.Unlock()
-		path, err := m.client.Download(ctx, upd, m.opts.Dir, nil)
+		m.stopDrain(ctx)
+		path, err := client.Download(ctx, upd, m.opts.Dir, nil)
+		now = m.opts.Now().Round(0)
+		cfg = m.opts.Config()
 		m.mu.Lock()
-		if m.available != upd { // feed moved on meanwhile
+		if !m.reconcileSourceLocked(cfg) || m.available != upd {
 			m.mu.Unlock()
 			if err == nil {
 				_ = os.Remove(path)
@@ -764,68 +833,92 @@ func (m *Manager) advance(ctx context.Context, now time.Time) {
 			m.mu.Unlock()
 			return
 		}
-		m.staged, m.stagedVersion = path, upd.Version()
+		m.staged, staged = path, path
 		m.lastErr = ""
 		m.state = StateStaged
 		m.mu.Unlock()
 		m.cleanDownloads(path)
 		m.log.Info("updater: update downloaded and verified; waiting for a safe moment", "version", upd.Version())
-		m.mu.Lock()
+	} else {
+		m.mu.Unlock()
 	}
 
-	if m.opts.Coordinator != nil {
-		staged := m.staged
-		m.mu.Unlock()
-		m.advanceCoordinated(ctx, now, cfg, upd, staged)
+	if state := m.evaluateRestart(ctx, upd, staged); state != StateApplying && state != StateDraining {
 		return
 	}
-	pl := m.planLocked(now, cfg, upd)
-	switch {
-	case !pl.open && !pl.early:
-		m.state = StateWaitingWindow
-	case !m.confirmed:
-		// Never stack a second update on one still being confirmed.
-		m.state = StateWaitingIdle
-	case !(m.requested && m.force) && !m.quietForLocked(now, pl.quiet):
-		m.state = StateWaitingIdle
-	case now.Before(m.applyAfter):
-		m.state = StateStaged
-	case m.needsRecheckLocked(now):
-		m.state = StateStaged
-	default:
-		m.state = StateApplying
-		staged := m.staged
-		m.mu.Unlock()
-		m.apply(now, upd, staged)
+	if m.opts.Coordinator != nil && !m.acquireDrain(ctx, upd) {
 		return
+	}
+	if m.opts.Coordinator == nil || m.evaluateRestart(ctx, upd, staged) == StateApplying {
+		m.apply(ctx, upd, staged)
+	}
+}
+
+// offerStateLocked returns a waiting state if the selected offer cannot
+// proceed. An empty state permits staging and restart planning.
+func (m *Manager) offerStateLocked(now time.Time, cfg config.Updates, upd *Update) string {
+	if upd == nil || m.available != upd || !(cfg.AutoUpdate || m.requested) {
+		return StateIdle
+	}
+	if ok, _ := m.selfApplicableLocked(upd); !ok {
+		return StateIdle
+	}
+	if !m.requested && now.Before(m.installAfter(upd)) {
+		return StateWaitingRollout
+	}
+	return ""
+}
+
+// evaluateRestart refreshes the inputs shared by standalone and rolling
+// installs. The rolling path evaluates again after admission closes.
+func (m *Manager) evaluateRestart(ctx context.Context, upd *Update, staged string) string {
+	now, active := m.samplePlayback()
+	cfg := m.opts.Config()
+	m.mu.Lock()
+	m.observePlaybackLocked(now, active)
+	m.reconcileSourceLocked(cfg)
+	state := m.restartStateLocked(now, cfg, upd, staged)
+	if state != StateApplying {
+		m.state = state
 	}
 	m.mu.Unlock()
-}
-
-// installPlan is when a staged update may install.
-type installPlan struct {
-	// open: inside the maintenance window, or the owner asked.
-	open bool
-	// early: a critical release may install outside the window once quiet.
-	early bool
-	// quiet is how long the server must have been idle.
-	quiet time.Duration
-}
-
-func (m *Manager) planLocked(now time.Time, cfg config.Updates, upd *Update) installPlan {
-	p := installPlan{quiet: m.opts.QuietPeriod}
-	p.open = m.requested || inWindow(now.In(m.opts.Location), cfg)
-	switch {
-	case p.open:
-	case upd.Manifest.Critical:
-		p.early = true
+	if state != StateApplying && state != StateDraining {
+		m.stopDrain(ctx)
 	}
-	return p
+	return state
 }
 
-// quietForLocked reports whether nothing has played for d.
-func (m *Manager) quietForLocked(now time.Time, d time.Duration) bool {
-	return m.lastActive == 0 && !m.idleSince.IsZero() && now.Sub(m.idleSince) >= d
+func (m *Manager) restartStateLocked(now time.Time, cfg config.Updates, upd *Update, staged string) string {
+	if state := m.offerStateLocked(now, cfg, upd); state != "" {
+		return state
+	}
+	if m.staged == "" || m.staged != staged {
+		return StateIdle
+	}
+	beta := cfg.Channel == ChannelBeta
+	open := m.requested || (!beta && inWindow(now.In(m.opts.Location), cfg))
+	early := !open && (beta || upd.Manifest.Critical)
+	force := m.requested && m.force
+	quiet := m.lastActive == 0 && !m.idleSince.IsZero() && now.Sub(m.idleSince) >= m.opts.QuietPeriod
+	switch {
+	case !open && !early:
+		return StateWaitingWindow
+	case !m.confirmed:
+		return StateWaitingIdle
+	case !force && (m.opts.Coordinator == nil || early) && !quiet:
+		return StateWaitingIdle
+	case now.Before(m.applyAfter):
+		return StateStaged
+	case m.draining && m.lastActive > 0 && !force && now.Sub(m.drainStart) < maxDrain(cfg):
+		return StateDraining
+	case m.needsRecheckLocked(now):
+		if m.draining {
+			return StateDraining
+		}
+		return StateStaged
+	default:
+		return StateApplying
+	}
 }
 
 // needsRecheckLocked holds an automatic install until the feed has been
@@ -833,7 +926,7 @@ func (m *Manager) quietForLocked(now time.Time, d time.Duration) bool {
 // never installed. It schedules that check at most once per RecheckBefore,
 // so an unreachable feed is not hammered.
 func (m *Manager) needsRecheckLocked(now time.Time) bool {
-	if m.requested || now.Sub(m.lastOK) <= m.opts.RecheckBefore {
+	if m.requested || (!m.lastOK.IsZero() && now.Sub(m.lastOK) <= m.opts.RecheckBefore) {
 		return false
 	}
 	if now.Sub(m.lastCheck) > m.opts.RecheckBefore && m.nextCheck.After(now) {
@@ -865,36 +958,18 @@ func RolloutBucket(id string) float64 {
 	return float64(binary.BigEndian.Uint64(sum[:8])>>11) / (1 << 53)
 }
 
-// windowEndsBetween counts maintenance-window ends in (from, to].
-func windowEndsBetween(from, to time.Time, cfg config.Updates, loc *time.Location) int {
-	s, e := windowBounds(cfg)
-	start, _ := parseClock(s)
-	end, _ := parseClock(e)
-	if start == end || from.IsZero() || !to.After(from) {
-		return 0 // an always-open window cannot be missed
-	}
-	from, to = from.In(loc), to.In(loc)
-	n := 0
-	for d := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, loc); !d.After(to) && n < 100; d = d.AddDate(0, 0, 1) {
-		t := time.Date(d.Year(), d.Month(), d.Day(), end/60, end%60, 0, 0, loc)
-		if t.After(from) && !t.After(to) {
-			n++
-		}
-	}
-	return n
-}
-
-func (m *Manager) apply(now time.Time, upd *Update, staged string) {
+func (m *Manager) apply(ctx context.Context, upd *Update, staged string) {
 	fail := func(msg string, err error, redownload bool) {
 		m.log.Error("updater: "+msg, "version", upd.Version(), "err", err)
 		m.mu.Lock()
 		m.lastErr = msg + ": " + err.Error()
-		m.applyAfter = now.Add(m.opts.RetryInterval)
+		m.applyAfter = m.opts.Now().Round(0).Add(m.opts.RetryInterval)
 		if redownload {
-			m.staged, m.stagedVersion = "", ""
+			m.staged = ""
 		}
 		m.state = StateStaged
 		m.mu.Unlock()
+		m.stopDrain(ctx)
 	}
 	// The download sat on disk while we waited; verify it again.
 	if err := VerifyFile(staged, upd.Artifact); err != nil {
@@ -902,6 +977,17 @@ func (m *Manager) apply(now time.Time, upd *Update, staged string) {
 		fail("staged update failed verification", err, true)
 		return
 	}
+	if m.evaluateRestart(ctx, upd, staged) != StateApplying {
+		return
+	}
+	m.mu.Lock()
+	m.state = StateApplying
+	active := m.lastActive
+	m.mu.Unlock()
+	if m.opts.Coordinator != nil && active > 0 {
+		m.log.Warn("updater: installing with sessions still active", "activeSessions", active)
+	}
+	now := m.opts.Now().Round(0)
 	target := m.opts.Target
 	p := Pending{From: m.opts.CurrentVersion, To: upd.Version(), Target: target, AppliedAt: now}
 	if err := writeJSONAtomic(PendingPath(m.opts.Dir), &p); err != nil {
@@ -990,40 +1076,11 @@ func maxDrain(cfg config.Updates) time.Duration {
 	return DefaultMaxDrain
 }
 
-// advanceCoordinated installs a staged update on a clustered node: inside
-// the window (or on request), once this node holds the cluster update
-// lease and has drained — its own sessions ended, or MaxDrain passed.
-func (m *Manager) advanceCoordinated(ctx context.Context, now time.Time, cfg config.Updates, upd *Update, staged string) {
+// acquireDrain takes or renews the lease and closes playback admission.
+func (m *Manager) acquireDrain(ctx context.Context, upd *Update) bool {
 	c := m.opts.Coordinator
-	m.mu.Lock()
-	pl := m.planLocked(now, cfg, upd)
-	inWin := pl.open
-	// Outside the window a critical release installs only once the
-	// node has been quiet. It never
-	// drains or interrupts anyone in the daytime.
-	early := !inWin && pl.early
-	quiet := m.quietForLocked(now, pl.quiet)
-	confirmed := m.confirmed
-	force := m.requested && m.force
-	retryWait := now.Before(m.applyAfter)
-	// Re-read the feed before taking the lease, not mid-drain.
-	recheck := !m.draining && (inWin || (early && quiet)) && confirmed && !retryWait && m.needsRecheckLocked(now)
-	m.mu.Unlock()
-	if !(inWin || early) || !confirmed || retryWait || (early && !quiet) || recheck {
-		m.stopDrain(ctx)
-		m.mu.Lock()
-		switch {
-		case !(inWin || early):
-			m.state = StateWaitingWindow
-		case !confirmed, early && !quiet:
-			m.state = StateWaitingIdle
-		default:
-			m.state = StateStaged
-		}
-		m.mu.Unlock()
-		return
-	}
 	ok, holder, err := c.AcquireUpdate(ctx, upd.Version())
+	now := m.opts.Now().Round(0)
 	switch {
 	case errors.Is(err, ErrClusterRolledBack):
 		m.stopDrain(ctx)
@@ -1036,7 +1093,7 @@ func (m *Manager) advanceCoordinated(ctx context.Context, now time.Time, cfg con
 		m.requested, m.force = false, false
 		m.state = StateIdle
 		m.mu.Unlock()
-		return
+		return false
 	case err != nil:
 		// Never install without the lease; keep any drain in place and
 		// try again next tick.
@@ -1046,13 +1103,13 @@ func (m *Manager) advanceCoordinated(ctx context.Context, now time.Time, cfg con
 			m.state = StateWaitingTurn
 		}
 		m.mu.Unlock()
-		return
+		return false
 	case !ok:
 		m.stopDrain(ctx) // lost a lease we had (it expired and was taken)
 		m.mu.Lock()
 		m.holder, m.state = holder, StateWaitingTurn
 		m.mu.Unlock()
-		return
+		return false
 	}
 	m.mu.Lock()
 	m.leaseHeld, m.holder = true, m.opts.NodeName
@@ -1063,37 +1120,12 @@ func (m *Manager) advanceCoordinated(ctx context.Context, now time.Time, cfg con
 	if start {
 		m.draining, m.drainStart = true, now
 	}
-	drainStart, active := m.drainStart, m.lastActive
 	m.mu.Unlock()
 	if start {
-		m.log.Info("updater: holding the cluster update lease; draining this node before installing",
-			"version", upd.Version(), "activeSessions", active, "maxDrain", maxDrain(cfg))
+		m.log.Info("updater: holding the cluster update lease; draining this node before installing", "version", upd.Version())
 		c.SetDraining(true)
 	}
-	if early && active > 0 {
-		// Someone started watching: outside the window wait for quiet again.
-		m.stopDrain(ctx)
-		m.mu.Lock()
-		m.state = StateWaitingIdle
-		m.mu.Unlock()
-		return
-	}
-	if !force && active > 0 && now.Sub(drainStart) < maxDrain(cfg) {
-		m.mu.Lock()
-		m.state = StateDraining
-		m.mu.Unlock()
-		return
-	}
-	if active > 0 {
-		m.log.Warn("updater: drain time is up; installing with sessions still active", "activeSessions", active)
-	}
-	m.mu.Lock()
-	m.state = StateApplying
-	m.mu.Unlock()
-	m.apply(now, upd, staged)
-	if !m.isRestarting() {
-		m.stopDrain(ctx) // install failed: let another node have its turn
-	}
+	return true
 }
 
 // stopDrain ends a drain and gives back a lease taken for an install that
@@ -1109,6 +1141,9 @@ func (m *Manager) stopDrain(ctx context.Context) {
 		return
 	}
 	draining, held := m.draining, m.leaseHeld
+	if held {
+		m.holder = ""
+	}
 	m.draining, m.drainStart, m.leaseHeld = false, time.Time{}, false
 	m.mu.Unlock()
 	if draining {
@@ -1157,7 +1192,7 @@ func (m *Manager) UpdateNow(force bool) error {
 	if !cfg.Enabled {
 		return fmt.Errorf("%w: %s", ErrUpdatesDisabled, disabledBySettingsReason)
 	}
-	if m.client == nil {
+	if m.client == nil || m.clientKey != clientKey(cfg) {
 		if m.disabledReason != "" {
 			return fmt.Errorf("%w: %s", ErrUpdatesDisabled, m.disabledReason)
 		}
@@ -1262,7 +1297,7 @@ func (m *Manager) Status() ManagerStatus {
 	start, end := windowBounds(cfg)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	enabled := cfg.Enabled && m.client != nil
+	enabled := cfg.Enabled && m.client != nil && m.clientKey == clientKey(cfg)
 	disabledReason := m.disabledReason
 	if !cfg.Enabled {
 		disabledReason = disabledBySettingsReason
@@ -1299,7 +1334,7 @@ func (m *Manager) Status() ManagerStatus {
 		return &t
 	}
 	st.LastCheck = tp(m.lastCheck)
-	if st.Enabled {
+	if cfg.Enabled && (st.Enabled || m.attemptedKey == clientKey(cfg)) {
 		st.NextCheck = tp(m.nextCheck)
 	}
 	st.IdleSince = tp(m.idleSince)
@@ -1314,7 +1349,7 @@ func (m *Manager) Status() ManagerStatus {
 			Kind:     m.available.Artifact.Kind,
 			NotesURL: mf.NotesURL,
 			Notes:    mf.Notes,
-			Staged:   m.staged != "" && m.stagedVersion == mf.Version,
+			Staged:   m.staged != "",
 		}
 		if !mf.PublishedAt.IsZero() {
 			pub := mf.PublishedAt
@@ -1413,22 +1448,6 @@ func inWindow(t time.Time, cfg config.Updates) bool {
 	return InMaintenanceWindow(t, cfg)
 }
 
-// InMaintenanceWindow reports whether the shared maintenance window is open.
-func InMaintenanceWindow(t time.Time, cfg config.Updates) bool {
-	s, e := windowBounds(cfg)
-	start, _ := parseClock(s)
-	end, _ := parseClock(e)
-	now := t.Hour()*60 + t.Minute()
-	switch {
-	case start == end:
-		return true
-	case start < end:
-		return now >= start && now < end
-	default:
-		return now >= start || now < end
-	}
-}
-
 // Environment describes the install for SelfApplyCapability.
 type Environment struct {
 	GOOS        string
@@ -1525,9 +1544,4 @@ func DirWritable(dir string) bool {
 	f.Close()
 	_ = os.Remove(name)
 	return true
-}
-
-// MaintenanceWindowEnds counts closed windows since a task became due.
-func MaintenanceWindowEnds(from, now time.Time, cfg config.Updates) int {
-	return windowEndsBetween(from, now, cfg, now.Location())
 }

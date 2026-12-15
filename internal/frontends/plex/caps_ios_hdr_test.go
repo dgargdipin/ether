@@ -1,6 +1,8 @@
 package plex
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -153,5 +155,42 @@ func TestWildcardBitDepth8WithoutHEVC10OverrideStillDeniesHDR(t *testing.T) {
 	}).ClientCaps(0)
 	if caps.HDR10 || caps.DolbyVision || !caps.ExplicitNoHDR {
 		t.Fatalf("wildcard 8-bit cap without HEVC 10-bit override must clear HDR: %+v", caps)
+	}
+}
+
+func TestPlexIOSRemoteDirectPlaysVerifiedUsenetMKV(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.srv.setTranscoder(hevcDecideTranscoder{fakeTranscoder: f.trans})
+	f.playback.info = core.MediaInfo{Container: "mkv", BitrateKbps: 1700, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Profile: "Main", Width: 1920, Height: 1080, BitDepth: 8},
+		{Index: 1, Type: "audio", Codec: "aac", Channels: 2, Default: true},
+	}}
+	f.playback.resolution = &core.Resolution{HealthVerified: true, Release: core.Release{ID: "nzb-ios", Protocol: "usenet"}}
+	q := url.Values{
+		"path":     {"/library/metadata/" + fightClub.Key.String()},
+		"protocol": {"hls"}, "location": {"wan"}, "hasMDE": {"1"},
+		"directPlay": {"1"}, "directStream": {"1"}, "session": {"ios-remote"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/video/:/transcode/universal/decision?"+q.Encode(), nil)
+	req.RemoteAddr = "203.0.113.50:51000"
+	req.Header.Set("X-Plex-Token", ownerToken)
+	req.Header.Set("X-Plex-Client-Identifier", "iphone-remote")
+	req.Header.Set("X-Plex-Product", "Plex for iOS")
+	req.Header.Set("X-Plex-Platform", "iOS")
+	req.Header.Set("X-Plex-Device", "iPhone")
+	req.Header.Set("X-Plex-Version", "2026.20")
+	req.Header.Set("X-Plex-Client-Profile-Name", "Generic")
+	req.Header.Set("X-Plex-Client-Profile-Extra", plexIOS202620HDRProfileExtra)
+	rec := httptest.NewRecorder()
+	f.srv.ServeHTTP(rec, req)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `mdeDecisionCode="1000"`) ||
+		!strings.Contains(body, `decision="directplay"`) || !strings.Contains(body, `container="mkv"`) {
+		t.Fatalf("expected remote MKV Direct Play, got %d: %s", rec.Code, body)
+	}
+	entry, ok := f.srv.transcodes.get("ios-remote")
+	if !ok || !entry.caps.Remote || entry.decision.Kind != core.DecisionDirectPlay {
+		t.Fatalf("expected broker to plan remote Direct Play, got %+v", entry)
 	}
 }

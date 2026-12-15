@@ -129,7 +129,7 @@ func newConformanceFixture(t *testing.T) *fixture {
 			t.Fatal(err)
 		}
 		if row.title.Type == core.TypeEpisode {
-			if _, err := f.srv.runtimeDB().Exec(`INSERT OR REPLACE INTO plexguid_parentage(rating_key,parent_key,parent_guid) VALUES(?,?,?)`, int64(row.title.Key), int64(nineS1.Key), "plex://season/602e5e2194f08e002d001122"); err != nil {
+			if _, err := f.srv.runtimeDB().Exec(`INSERT INTO plexguid_parentage(rating_key,parent_key,parent_guid) VALUES(?,?,?) ON CONFLICT(rating_key) DO UPDATE SET parent_key=excluded.parent_key,parent_guid=excluded.parent_guid`, int64(row.title.Key), int64(nineS1.Key), "plex://season/602e5e2194f08e002d001122"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -252,7 +252,8 @@ var unprobedListMediaRE = regexp.MustCompile(`Media(\[\])?/@?(aspectRatio|audioC
 // TestDetailConformsToPMS renders the detail page PMS recorded for the
 // same title (with a related hub) and requires PMS's structure and types.
 func TestDetailConformsToPMS(t *testing.T) {
-	template := "/library/metadata/{{movieKey}}?includeExtras=1&includeRelated=1&includeOnDeck=1&includeChapters=1&includeGuids=1"
+	template := relatedDetailProbe
+	used := map[string]bool{}
 	for _, profile := range []string{"web", "ios", "appletv"} {
 		for _, jsonMode := range []bool{false, true} {
 			t.Run(profile+"/"+map[bool]string{false: "xml", true: "json"}[jsonMode], func(t *testing.T) {
@@ -264,6 +265,10 @@ func TestDetailConformsToPMS(t *testing.T) {
 				defer f.srv.Close()
 				f.catalog.titles[burbs.Key] = burbs
 				f.playback.info = burbsInfo
+				f.srv.setPlayback(&listProbePlayback{
+					Playback: f.playback,
+					warm:     map[core.RatingKey]core.MediaInfo{burbs.Key: burbsInfo},
+				})
 				// This synthetic related item occupies Hellbender's row in the recording.
 				storePlexOverlay(t, f.srv.runtimeDB(), fightClub.Key, plexMetaGUID, plexmeta.Overlay{Slug: "hellbender"})
 				related := fightClub
@@ -276,12 +281,19 @@ func TestDetailConformsToPMS(t *testing.T) {
 				rec := f.getWarm(t, strings.ReplaceAll(template, "{{movieKey}}", burbs.Key.String()), hdr...)
 				ours := pmsconform.Response{Status: rec.Code, Headers: rec.Header(), Body: rec.Body.Bytes()}
 				for _, d := range conformplex.Compare(ref, ours).Differences {
+					if strings.HasSuffix(d.Path, "/#hubSet") {
+						if skip, reason := matchContractSkip(template, pmsFixtureName(profile, template, jsonMode), d, used); skip {
+							t.Logf("skip %s %s: %s", d.Kind, d.Path, reason)
+							continue
+						}
+					}
 					switch {
 					case d.Kind == pmsconform.KindMissing && (pmsOnlyRE.MatchString(d.Path) || detailPMSOnlyRE.MatchString(d.Path)):
 					case d.Kind == pmsconform.KindMissing && strings.Contains(d.Path, "/Related/Hub") && unprobedListMediaRE.MatchString(d.Path):
 					case d.Kind == pmsconform.KindExtra && etherOnlyRE.MatchString(d.Path):
 					case d.Kind == pmsconform.KindValue && artworkTypeGapRE.MatchString(d.Path):
-					case d.Kind == pmsconform.KindValue && !strings.HasSuffix(d.Path, "#order") && !stableMediaValue.MatchString(d.Path):
+					case d.Kind == pmsconform.KindValue && !strings.HasSuffix(d.Path, "#order") &&
+						!strings.HasSuffix(d.Path, "/#hubDuplicates") && !strings.Contains(d.Path, "/#hubFields/") && !stableMediaValue.MatchString(d.Path):
 					default:
 						t.Errorf("%s %s ref=%v ours=%v", d.Kind, d.Path, d.Reference, d.Target)
 					}
@@ -354,6 +366,12 @@ func TestTVConformsToPMS(t *testing.T) {
 					f.catalog.children[nineShow.Key] = []core.RatingKey{nineS1.Key}
 					f.catalog.children[nineS1.Key] = []core.RatingKey{nineE1.Key}
 					f.playback.info = nineInfo
+					if !strings.HasSuffix(template, "/children") {
+						f.srv.setPlayback(&listProbePlayback{
+							Playback: f.playback,
+							warm:     map[core.RatingKey]core.MediaInfo{nineE1.Key: nineInfo},
+						})
+					}
 					target := strings.NewReplacer("{{showKey}}", nineShow.Key.String(), "{{seasonKey}}", nineS1.Key.String(), "{{episodeKey}}", nineE1.Key.String()).Replace(template)
 					hdr := []string{"Accept", "application/xml"}
 					if jsonMode {

@@ -2,7 +2,7 @@
 <MediaContainer size="2" totalSize="2" offset="0" allowSync="0" identifier="com.plexapp.plugins.library" librarySectionID="1" librarySectionTitle="Movies" librarySectionUUID="1dc336c6-64af-dcfe-d33e-ccd1243d2b6a" mediaTagPrefix="/system/bundle/media/flags/" mediaTagVersion="1720000000" title1="Movies" title2="All Movies" viewGroup="movie" viewMode="65592">
 <Video ratingKey="1000000000000348" key="/library/metadata/1000000000000348" guid="com.plexapp.agents.themoviedb://348?lang=en" type="movie" title="Alien" summary="" viewCount="2" lastViewedAt="1792321200" year="1979" thumb="/library/metadata/1000000000000348/thumb/1788220800" duration="7020000" updatedAt="1788220800">
 <Media id="1000000000000348" duration="7020000" container="mkv" hasVoiceActivity="0">
-<Part id="1000000000000348" key="/library/parts/1000000000000348/1788220800/file.mkv" duration="7020000" file="/ether/Alien (1979).mkv" container="mkv" />
+<Part id="1000000000000348" key="/library/parts/1000000000000348/1788220800/file.mkv" duration="7020000" file="/Movies/Alien (1979)/Alien (1979).mkv" container="mkv" />
 </Media>
 <Image alt="Alien" type="coverPoster" url="/library/metadata/1000000000000348/thumb/1788220800" />
 <Genre tag="Horror" />
@@ -10,7 +10,7 @@
 </Video>
 <Video ratingKey="1000000000000550" key="/library/metadata/1000000000000550" guid="com.plexapp.agents.themoviedb://550?lang=en" studio="Northlight Pictures" type="movie" title="Fjord Harbor" contentRating="R" contentRatingAge="17" summary="An insomniac office worker..." audienceRating="8.4" year="1999" tagline="Quiet waters run deep." thumb="/library/metadata/1000000000000550/thumb/1790812800" art="/library/metadata/1000000000000550/art/1790812800" duration="8340000" originallyAvailableAt="1999-10-15" addedAt="939945600" updatedAt="1790812800" audienceRatingImage="themoviedb://image.rating">
 <Media id="1000000000000550" duration="8340000" container="mkv" hasVoiceActivity="0">
-<Part id="1000000000000550" key="/library/parts/1000000000000550/1790812800/file.mkv" duration="8340000" file="/ether/Fjord Harbor (1999).mkv" container="mkv" />
+<Part id="1000000000000550" key="/library/parts/1000000000000550/1790812800/file.mkv" duration="8340000" file="/Movies/Fjord Harbor (1999)/Fjord Harbor (1999).mkv" container="mkv" />
 </Media>
 <Image alt="Fjord Harbor" type="coverPoster" url="/library/metadata/1000000000000550/thumb/1790812800" />
 <Image alt="Fjord Harbor" type="background" url="/library/metadata/1000000000000550/art/1790812800" />

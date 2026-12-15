@@ -37,9 +37,16 @@ type specialEntry struct {
 	until  time.Time
 	videos []specialVideo
 }
+
+type specialLoad struct {
+	done     chan struct{}
+	videos   []specialVideo
+	canceled bool
+}
+
 type specialVideo struct {
 	Episode int    `json:"episode"`
-	Season  int    `json:"season"`
+	Season  *int   `json:"season"`
 	Name    string `json:"name"`
 	Title   string `json:"title"`
 }
@@ -52,7 +59,7 @@ type SpecialMapper struct {
 	base    string
 	mu      sync.Mutex
 	entries map[string]specialEntry
-	loading map[string]bool
+	loading map[string]*specialLoad
 }
 
 func NewSpecialMapper(client *http.Client, base string) *SpecialMapper {
@@ -60,7 +67,7 @@ func NewSpecialMapper(client *http.Client, base string) *SpecialMapper {
 	if base == "" {
 		base = EffectiveCinemetaURL()
 	}
-	return &SpecialMapper{client: client, base: base, entries: map[string]specialEntry{}, loading: map[string]bool{}}
+	return &SpecialMapper{client: client, base: base, entries: map[string]specialEntry{}, loading: map[string]*specialLoad{}}
 }
 
 func (m *SpecialMapper) LookupSpecial(ctx context.Context, req core.SearchRequest) (int, bool) {
@@ -68,34 +75,55 @@ func (m *SpecialMapper) LookupSpecial(ctx context.Context, req core.SearchReques
 	if m == nil || m.client == nil || id == "" || strings.TrimSpace(req.EpisodeTitle) == "" {
 		return 0, false
 	}
-	m.mu.Lock()
-	entry, cached := m.entries[id]
-	if cached && time.Now().Before(entry.until) {
-		m.mu.Unlock()
-		return matchSpecialTitle(req, entry.videos)
-	}
-	if m.loading[id] {
-		m.mu.Unlock()
-		return 0, false
-	}
-	m.loading[id] = true
-	m.mu.Unlock()
-	videos, ok := m.fetch(ctx, id)
-	ttl := time.Hour
-	if ok {
-		ttl = 24 * time.Hour
-	}
-	m.mu.Lock()
-	delete(m.loading, id)
-	if len(m.entries) >= 256 {
-		for key := range m.entries {
-			delete(m.entries, key)
-			break
+	for ctx.Err() == nil {
+		m.mu.Lock()
+		if entry, cached := m.entries[id]; cached && time.Now().Before(entry.until) {
+			m.mu.Unlock()
+			return matchSpecialTitle(req, entry.videos)
 		}
+		if load := m.loading[id]; load != nil {
+			m.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return 0, false
+			case <-load.done:
+				// If the fetching caller left, a live waiter can take over.
+				if load.canceled {
+					continue
+				}
+				if ctx.Err() != nil {
+					return 0, false
+				}
+				return matchSpecialTitle(req, load.videos)
+			}
+		}
+		load := &specialLoad{done: make(chan struct{})}
+		m.loading[id] = load
+		m.mu.Unlock()
+		return matchSpecialTitle(req, m.load(ctx, id, load))
 	}
-	m.entries[id] = specialEntry{until: time.Now().Add(ttl), videos: videos}
+	return 0, false
+}
+
+func (m *SpecialMapper) load(ctx context.Context, id string, load *specialLoad) []specialVideo {
+	videos, ok := m.fetch(ctx, id)
+	m.mu.Lock()
+	if ctx.Err() != nil {
+		load.canceled = true
+	} else if ok {
+		if _, exists := m.entries[id]; !exists && len(m.entries) >= 256 {
+			for key := range m.entries {
+				delete(m.entries, key)
+				break
+			}
+		}
+		load.videos = videos
+		m.entries[id] = specialEntry{until: time.Now().Add(24 * time.Hour), videos: videos}
+	}
+	delete(m.loading, id)
+	close(load.done)
 	m.mu.Unlock()
-	return matchSpecialTitle(req, videos)
+	return load.videos
 }
 
 func (m *SpecialMapper) fetch(ctx context.Context, id string) ([]specialVideo, bool) {
@@ -115,23 +143,24 @@ func (m *SpecialMapper) fetch(ctx context.Context, id string) ([]specialVideo, b
 		return nil, false
 	}
 	var answer struct {
-		Meta struct {
+		Meta *struct {
 			Videos []specialVideo `json:"videos"`
 		} `json:"meta"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 4<<20)).Decode(&answer) != nil {
+	if json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 4<<20)).Decode(&answer) != nil || answer.Meta == nil {
 		return nil, false
 	}
 	videos := []specialVideo{}
 	for _, v := range answer.Meta.Videos {
-		if v.Season == 0 && v.Episode > 0 {
+		if v.Season != nil && *v.Season == 0 && v.Episode > 0 {
+			v.Name = strings.TrimSpace(v.Name)
 			if v.Name == "" {
-				v.Name = v.Title
+				v.Name = strings.TrimSpace(v.Title)
 			}
 			videos = append(videos, v)
 		}
 	}
-	return videos, true
+	return videos, ctx.Err() == nil
 }
 
 // A unique exact title wins. Otherwise require at least half of both titles

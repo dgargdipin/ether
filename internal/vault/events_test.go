@@ -24,7 +24,7 @@ func TestVaultEmitsAllEvents(t *testing.T) {
 		Dir:      dir,
 		DB:       db,
 		NodeID:   "node-a",
-		CapBytes: 0,
+		CapBytes: 1,
 		Events:   bus,
 	})
 	if err != nil {
@@ -34,8 +34,9 @@ func TestVaultEmitsAllEvents(t *testing.T) {
 
 	// 1. vault.record.stored (+ 5. vault.quota.warning once >= 80% of cap)
 	k1, err := s.Put(ctx, PutRequest{
-		NZB:     []byte(fixture),
-		Release: core.Release{ID: "rel-1", Name: "The.Matrix.1999.2160p.mkv", IndexerID: "idx1", Size: 1022},
+		NZB:        []byte(fixture),
+		Release:    core.Release{ID: "rel-1", Name: "The.Matrix.1999.2160p.mkv", IndexerID: "idx1", Size: 1022},
+		OwnerMatch: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -52,12 +53,21 @@ func TestVaultEmitsAllEvents(t *testing.T) {
 		t.Fatalf("unexpected stored payload: %+v", stored)
 	}
 
-	// A tiny cap must leave the NZB live. A torrent contributes to the quota.
-	lib.SetCapBytes(1)
+	evQuota := rec.WaitFor(t, events.EventVaultQuotaWarning, time.Second)
+	if err := reg.ValidatePayload(evQuota.Type, evQuota.Payload); err != nil {
+		t.Fatalf("quota payload invalid: %v", err)
+	}
+	quota, err := events.DecodePayload[events.VaultQuotaWarningPayload](evQuota)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quota.BudgetBytes != 1 || quota.UsedBytes != stored.CompressedBytes || quota.RecordCount != 1 {
+		t.Fatalf("unexpected quota payload: %+v", quota)
+	}
 	if _, err := s.Get(ctx, k1); err != nil {
 		t.Fatal(err)
 	}
-	lib.SetCapBytes(stored.CompressedBytes / 2)
+	lib.SetCapBytes(0)
 	const fixture2 = `<nzb><file subject="Second.Movie.2021.mkv" poster="A"><groups><group>test</group></groups><segments><segment bytes="600" number="1">cc@a</segment></segments></file></nzb>`
 	k2, err := s.Put(ctx, PutRequest{NZB: []byte(fixture2), Release: core.Release{ID: "rel-2", IndexerID: "idx1"}})
 	if err != nil {
@@ -70,19 +80,6 @@ func TestVaultEmitsAllEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	evQuota := rec.WaitFor(t, events.EventVaultQuotaWarning, time.Second)
-	if err := reg.ValidatePayload(evQuota.Type, evQuota.Payload); err != nil {
-		t.Fatalf("quota payload invalid: %v", err)
-	}
-	quota, err := events.DecodePayload[events.VaultQuotaWarningPayload](evQuota)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if quota.BudgetBytes <= 0 || quota.PercentUsed < 80 {
-		t.Fatalf("unexpected quota payload: %+v", quota)
-	}
-	// Turn off the torrent quota for the remaining event checks.
-	lib.SetCapBytes(0)
 
 	// 2. vault.record.dead
 	if err := s.MarkHealth(ctx, k2, HealthDead); err != nil {

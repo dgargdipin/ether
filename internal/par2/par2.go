@@ -11,6 +11,7 @@ package par2
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/binary"
 	"errors"
@@ -93,6 +94,15 @@ type fileKey struct{ set, file ID }
 // or gaps from missing articles) for packets. It returns ErrNoFiles if no
 // valid File Description packet is found.
 func Parse(data []byte) (*Set, error) {
+	return ParseContext(context.Background(), data)
+}
+
+// ParseContext scans for index packets and stops when ctx is canceled.
+func ParseContext(ctx context.Context, data []byte) (*Set, error) {
+	const maxIndexPacket = 8 << 20
+	// Even when candidate packets overlap, hash at most four passes over
+	// the input. Keep scanning for smaller packets within the remaining budget.
+	hashBudget := uint64(len(data)) * 4
 	s := &Set{Main: map[ID]Main{}}
 	seen := map[[16]byte]bool{}
 	descs := map[fileKey]*File{}
@@ -103,13 +113,16 @@ func Parse(data []byte) (*Set, error) {
 
 	pos := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		i := bytes.Index(data[pos:], []byte(Magic))
 		if i < 0 {
 			break
 		}
 		at := pos + i
-		pkt, ok := packetAt(data, at)
-		if !ok {
+		pkt := packetCandidate(data, at)
+		if len(pkt) > maxIndexPacket || (len(pkt) >= HeaderSize && !chargeHashBudget(&hashBudget, len(pkt)-32)) || !validPacketHash(pkt) {
 			s.Skipped++
 			pos = at + 1
 			continue
@@ -219,6 +232,9 @@ func Parse(data []byte) (*Set, error) {
 		}
 	}
 	for _, k := range order {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		f := descs[k]
 		f.SliceSize = sliceSize[k.set]
 		if sl, ok := slices[k]; ok && f.SliceSize > 0 && int64(len(sl)) == (f.Length+f.SliceSize-1)/f.SliceSize {
@@ -238,19 +254,35 @@ func Parse(data []byte) (*Set, error) {
 // packetAt returns the packet at data[at:] if its header is sane and its
 // MD5 verifies.
 func packetAt(data []byte, at int) ([]byte, bool) {
+	pkt := packetCandidate(data, at)
+	return pkt, validPacketHash(pkt)
+}
+
+func packetCandidate(data []byte, at int) []byte {
 	if len(data)-at < HeaderSize {
-		return nil, false
+		return nil
 	}
 	n := binary.LittleEndian.Uint64(data[at+8 : at+16])
 	if n < HeaderSize || n%4 != 0 || n > uint64(len(data)-at) {
-		return nil, false
+		return nil
 	}
-	pkt := data[at : at+int(n)]
+	return data[at : at+int(n)]
+}
+
+func chargeHashBudget(budget *uint64, bytes int) bool {
+	if uint64(bytes) > *budget {
+		return false
+	}
+	*budget -= uint64(bytes)
+	return true
+}
+
+func validPacketHash(pkt []byte) bool {
+	if pkt == nil {
+		return false
+	}
 	sum := md5.Sum(pkt[32:])
-	if !bytes.Equal(sum[:], pkt[16:32]) {
-		return nil, false
-	}
-	return pkt, true
+	return bytes.Equal(sum[:], pkt[16:32])
 }
 
 // decodeName turns the stored name bytes into a string. PAR2 says ASCII;

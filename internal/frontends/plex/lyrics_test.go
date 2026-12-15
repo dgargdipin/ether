@@ -17,7 +17,7 @@ func TestLyricsTextIsSimpleLRC(t *testing.T) {
 	if want := "[00:01.50]Hello\n[01:01.23]Later\n"; got != want {
 		t.Fatalf("lrc = %q, want %q", got, want)
 	}
-	if got := lyricsText(frontend.Lyrics{Plain: "One\r\nTwo\n"}); got != "One\nTwo\n" {
+	if got := lyricsText(frontend.Lyrics{Plain: "One\nTwo"}); got != "One\nTwo\n" {
 		t.Fatalf("plain = %q", got)
 	}
 	if got := lyricsText(frontend.Lyrics{}); got != "" {

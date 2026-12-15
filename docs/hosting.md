@@ -83,6 +83,9 @@ strip any client-supplied console header.
   `/ether/oauth/token`, `/.well-known/oauth-protected-resource`,
   `/.well-known/oauth-protected-resource/ether/mcp` and
   `/.well-known/oauth-authorization-server`.
+- Plugin adapter streams under `/ether/v1/kind-media/`.
+
+The media ticket in the path is its own credential.
 
 MCP requires its own bearer grant. Discovery is public, client registration
 validates client metadata, and token exchange requires the authorization code
@@ -148,6 +151,7 @@ spec:
         Host(`ether.example.com`) &&
         (Path(`/ether/me`) || Path(`/ether/api/me`) || PathPrefix(`/ether/api/me/`) ||
         Path(`/ether/api/bootstrap`) || Path(`/ether/favicon.svg`) || PathPrefix(`/ether/assets/`) ||
+        PathPrefix(`/ether/v1/kind-media/`) ||
         Path(`/ether/mcp`) || Path(`/ether/oauth/register`) || Path(`/ether/oauth/token`) ||
         Path(`/.well-known/oauth-protected-resource`) ||
         Path(`/.well-known/oauth-protected-resource/ether/mcp`) ||
@@ -632,9 +636,9 @@ environment allowlist by intersection. Omit both forms for unrestricted access,
 or use an empty JSON list or an explicitly empty environment variable to allow
 no entries.
 
-The provider kind IDs for a policy that allows these six kinds are `debridge`,
-`torbox`, `premiumize`, `alldebrid`, `debridlink`, and `offcloud`. An existing
-account whose kind is omitted, such as `realdebrid`, stays in the saved
+The provider kind IDs for a policy that allows these seven kinds are `debridge`,
+`torbox`, `torrin`, `premiumize`, `alldebrid`, `debridlink`, and `offcloud`.
+An existing account whose kind is omitted, such as `realdebrid`, stays in the saved
 configuration and is inert. Ether skips construction and playback, including
 previously saved playback links for that kind.
 

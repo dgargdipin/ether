@@ -21,12 +21,27 @@ func (s *Service) withProviderCapacity(ctx context.Context, c Channel, src Strea
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if ctx.Value(dvrTuneKey{}) != nil {
+		return err
+	}
 	account := providerSourceID(c, src)
 	entry, lookupErr := s.sourceEntry(ctx, account)
-	if lookupErr == nil && entry.slotWait > 0 {
-		err = s.providerWait.wait(ctx, account, entry.slotWait, err, admit)
-	} else if s.preemptIdleProvider(account, c.ID) && ctx.Err() == nil {
+	if account != "" {
+		defer s.inputRelay.taps.preferViewer(account)()
+	}
+	tx, _ := ctx.Value(deviceSwitchKey{}).(*deviceSwitch)
+	if tx != nil && account != "" && tx.dropPrevious(ctx, account) {
 		err = admit(ctx)
+	}
+	if errors.Is(err, ErrProviderBusy) && ctx.Err() == nil && s.preemptIdleProvider(account, c.ID) {
+		err = admit(ctx)
+	}
+	if errors.Is(err, ErrProviderBusy) && account != "" && lookupErr == nil && tx != nil &&
+		tx.yieldRecording(ctx, viewerCapacity{account: account, entry: entry}) {
+		err = admit(ctx)
+	}
+	if errors.Is(err, ErrProviderBusy) && lookupErr == nil && entry.slotWait > 0 {
+		err = s.providerWait.wait(ctx, account, entry.slotWait, err, admit)
 	}
 	if errors.Is(err, ErrProviderBusy) && entry.limit > 0 {
 		used := max(s.inputRelay.taps.inUse(account), entry.limit)

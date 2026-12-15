@@ -36,13 +36,12 @@ type AcceptedStartSnapshot struct {
 	Starting        bool
 }
 
-// Called under mu, before installation or any source/backend work. All records
-// (including tombstones) are retained for this unique boot, so the next ordinal
-// cannot repeat. len is bounded by Capacity (an int), hence +1 cannot overflow
-// uint64. There is no random/counter failure path that could lose owned work.
+// Called under mu after checking for ordinal exhaustion, before installing the
+// record. Forgetting records never resets the ordinal for this worker boot.
 func (w *Worker) newAcceptedStart(e *execution) *AcceptedStartHandle {
+	w.startOrdinal++
 	return &AcceptedStartHandle{worker: w, record: e, id: e.id, hash: e.hash,
-		nonce: w.opts.Boot + "/" + strconv.FormatUint(uint64(len(w.records))+1, 10)}
+		nonce: w.opts.Boot + "/" + strconv.FormatUint(w.startOrdinal, 10)}
 }
 
 // AcceptedStart observes only an actual retained acceptance, including starting

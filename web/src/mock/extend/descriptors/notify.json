@@ -697,7 +697,7 @@
       "source": "Playback failed"
     },
     "hint": {
-      "source": "Playback fails."
+      "source": "A viewer can't start or continue playback. Includes who tried, what they played, and why it failed."
     },
     "order": 90,
     "meta": {
@@ -842,6 +842,51 @@
     "meta": {
       "automatic": true,
       "critical": true
+    }
+  },
+  {
+    "kind": "eventKind",
+    "id": "viewer.reported",
+    "owner": "builtin",
+    "label": {
+      "source": "Viewer reported a problem"
+    },
+    "hint": {
+      "source": "A viewer reports a bad copy of something they played."
+    },
+    "order": 164,
+    "meta": {
+      "automatic": true
+    }
+  },
+  {
+    "kind": "eventKind",
+    "id": "problem.opened",
+    "owner": "builtin",
+    "label": {
+      "source": "Problem found"
+    },
+    "hint": {
+      "source": "Ether noticed something going wrong and opened a problem; one alert per problem."
+    },
+    "order": 165,
+    "meta": {
+      "automatic": true
+    }
+  },
+  {
+    "kind": "eventKind",
+    "id": "problem.resolved",
+    "owner": "builtin",
+    "label": {
+      "source": "Problem fixed"
+    },
+    "hint": {
+      "source": "A problem cleared up by itself or was marked fixed."
+    },
+    "order": 166,
+    "meta": {
+      "automatic": true
     }
   },
   {

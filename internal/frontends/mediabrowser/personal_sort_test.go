@@ -63,14 +63,12 @@ func TestPluginViewSearchHintsStayScoped(t *testing.T) {
 				{ID: "10", LibraryID: 10, Name: "Music", Type: "movie", KindKey: "album", PluginID: "field", Native: "music"},
 			}, nil
 		},
-		LibraryItemsFunc: func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, libID string, q frontend.ItemQuery) (frontend.Page, error) {
-			if libID == "10" {
-				pluginQueried = q.Filter.Query
+		SearchFunc: func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, term string, q frontend.ItemQuery) (frontend.SearchPage, error) {
+			if q.SearchView == "10" && q.Filter.Query == "" {
+				pluginQueried = term
+			} else {
+				globalSearched = true
 			}
-			return frontend.Page{Total: 0}, nil
-		},
-		SearchFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (frontend.SearchPage, error) {
-			globalSearched = true
 			return frontend.SearchPage{}, nil
 		},
 	}
@@ -90,6 +88,6 @@ func TestPluginViewSearchHintsStayScoped(t *testing.T) {
 		t.Fatal("plugin library /Search/Hints fell through to global Search")
 	}
 	if pluginQueried != "bach" {
-		t.Fatalf("plugin LibraryItems query = %q, want bach", pluginQueried)
+		t.Fatalf("plugin search term = %q, want bach", pluginQueried)
 	}
 }

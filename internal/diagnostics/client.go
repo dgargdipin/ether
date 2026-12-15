@@ -52,5 +52,6 @@ func boundClientStrings(in []string, uses []secretUse) []string {
 
 // viewerPlayback is deliberately narrower than arbitrary viewer traffic.
 func viewerPlayback(e Event) bool {
-	return PlaybackRequestPath(e.Route) || e.Kind == KindPlaybackDecision || e.Kind == KindClientCapabilities
+	return PlaybackRequestPath(e.Route) || e.playbackRoute != "" ||
+		e.Kind == KindPlaybackDecision || e.Kind == KindClientCapabilities
 }

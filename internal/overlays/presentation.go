@@ -3,25 +3,27 @@ package overlays
 import (
 	"context"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	ratingkit "github.com/braedonsaunders/ether/internal/frontend/kit/ratings"
 	"github.com/braedonsaunders/ether/internal/ratings"
 )
 
 // LayerReport describes exactly why a layer is or isn't present in the rendered
 // poster. The designer and production compositor share this evaluation.
 type LayerReport struct {
-	Key    string   `json:"key"`
-	State  string   `json:"state"` // ready, unavailable, off
-	Labels []string `json:"labels"`
-	Reason string   `json:"reason"`
+	Key      string   `json:"key"`
+	State    string   `json:"state"` // ready, unavailable, off, overflow
+	Labels   []string `json:"labels"`
+	Reason   string   `json:"reason"`
+	Overflow []string `json:"overflow,omitempty"`
 }
 type Presentation struct {
-	Labels []string      `json:"labels"`
-	Layers []LayerReport `json:"layers"`
+	Labels           []string      `json:"labels"`
+	Layers           []LayerReport `json:"layers"`
+	EpisodeBadgesOff bool          `json:"episodeBadgesOff,omitempty"`
 }
 
 func (s *Service) Inspect(ctx context.Context, u *core.User, t *core.Title) (Presentation, error) {
@@ -32,8 +34,16 @@ func (s *Service) Inspect(ctx context.Context, u *core.User, t *core.Title) (Pre
 	return s.presentation(ctx, u, t, cfg), nil
 }
 
+const maxPosterLabels = 6
+
+func episodeBadgesOff(t *core.Title, cfg Settings) bool {
+	return t.Type == core.TypeEpisode && !cfg.BadgesOnEpisodes()
+}
+
 func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title, cfg Settings) Presentation {
-	out := Presentation{Labels: []string{}, Layers: []LayerReport{}}
+	if episodeBadgesOff(t, cfg) {
+		return posterPlan(t, cfg, time.Time{}, Facts{}, nil, nil, nil)
+	}
 	var f Facts
 	if cfg.Enabled && (cfg.Status || cfg.Quality) {
 		if s.o.FactsFor != nil {
@@ -42,44 +52,74 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 			f = s.o.Facts(ctx, u, t)
 		}
 	}
+	var scores []ratings.Badge
+	if cfg.Enabled && cfg.Ratings {
+		scores = s.posterRatings(ctx, t)
+	}
+	sets := s.PluginBadgeSets(ctx)
+	var pluginLabels map[string][]string
+	if cfg.Enabled && len(sets) > 0 {
+		pluginLabels = s.pluginBadgeLabelsForTitle(ctx, t, cfg, sets)
+	}
+	return posterPlan(t, cfg, s.o.Now(), f, scores, sets, pluginLabels)
+}
+
+func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ratings.Badge, pluginSets []PluginBadgeSet, pluginLabels map[string][]string) Presentation {
+	out := Presentation{Labels: []string{}, Layers: []LayerReport{}, EpisodeBadgesOff: episodeBadgesOff(t, cfg)}
+	enabled := cfg.Enabled && !out.EpisodeBadgesOff
 	add := func(key string, on bool, labels []string, ready, missing string) {
 		l := LayerReport{Key: key, State: "off", Labels: []string{}, Reason: "Layer switched off"}
-		if !cfg.Enabled {
+		switch {
+		case out.EpisodeBadgesOff:
+			l.Reason = "Episode badges are off"
+		case !cfg.Enabled:
 			l.Reason = "Ether posters switched off"
-		} else if on {
-			l.Labels = labels
-			if l.Labels == nil {
-				l.Labels = []string{}
-			}
+		case on:
 			l.State = "unavailable"
 			l.Reason = missing
-			if len(labels) > 0 {
+			for _, label := range labels {
+				label = strings.Map(func(r rune) rune {
+					if r < 32 {
+						return -1
+					}
+					return r
+				}, label)
+				if len(out.Labels) == maxPosterLabels {
+					l.Overflow = append(l.Overflow, label)
+					continue
+				}
+				l.Labels = append(l.Labels, label)
+				out.Labels = append(out.Labels, label)
+			}
+			if len(l.Labels) > 0 {
 				l.State = "ready"
 				l.Reason = ready
-				out.Labels = append(out.Labels, labels...)
+			} else if len(l.Overflow) > 0 {
+				l.State = "overflow"
+				l.Reason = "No room on the poster"
 			}
 		}
 		out.Layers = append(out.Layers, l)
 	}
 	var status []string
-	if cfg.Enabled && cfg.Status {
+	if enabled && cfg.Status {
 		switch {
 		case f.NewSeason:
 			status = append(status, "NEW SEASON")
 		case f.NewEpisode:
 			status = append(status, "NEW EPISODE")
-		case (t.Type == core.TypeMovie || t.Type == core.TypeShow) && !t.Released.IsZero() && !t.Released.After(s.o.Now()) && s.o.Now().Sub(t.Released) < 30*24*time.Hour:
+		case (t.Type == core.TypeMovie || t.Type == core.TypeShow) && !t.Released.IsZero() && !t.Released.After(now) && now.Sub(t.Released) < 30*24*time.Hour:
 			status = append(status, "NEW RELEASE")
 		}
 		// Returning Series is a broad lifecycle status, not evidence of a recent
 		// release. Never turn it into a time-sensitive badge.
-		if !f.LastChance.IsZero() && f.LastChance.After(s.o.Now()) {
+		if !f.LastChance.IsZero() && f.LastChance.After(now) {
 			status = append(status, "LEAVING ROW "+f.LastChance.Format("02 Jan"))
 		}
 	}
 	add("status", cfg.Status, status, "Recent releases, unwatched episodes or a scheduled row expiry", "No recent release or unwatched new episode")
 	var quality []string
-	if cfg.Enabled && cfg.Quality {
+	if enabled && cfg.Quality {
 		var q []string
 		if f.Width > 0 || f.Height > 0 {
 			label := "SD"
@@ -101,14 +141,14 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 		}
 	}
 	add("quality", cfg.Quality, quality, "Verified from this viewer's playback within 30 days; the next release may differ", "No verified playback yet; release-name guesses are excluded")
-	var scores []string
+	var ratingLabels []string
 	ratingsReason := "Source-labelled catalogue or cached provider scores"
-	if cfg.Enabled && cfg.Ratings {
-		scores, ratingsReason = formatRatings(s.posterRatings(ctx, t), cfg)
+	if enabled && cfg.Ratings {
+		ratingLabels, ratingsReason = formatRatings(scores, cfg)
 	}
-	add("ratings", cfg.Ratings, scores, ratingsReason, "No rated votes yet; optional rating providers can add more sources")
+	add("ratings", cfg.Ratings, ratingLabels, ratingsReason, "No rated votes yet; optional rating providers can add more sources")
 	var details []string
-	if cfg.Enabled && cfg.Details {
+	if enabled && cfg.Details {
 		var parts []string
 		if t.Year > 0 {
 			parts = append(parts, fmt.Sprint(t.Year))
@@ -124,30 +164,26 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 		}
 	}
 	add("details", cfg.Details, details, "Year, runtime and content rating from the catalogue", "No catalogue details available")
-	pluginSets := s.PluginBadgeSets(ctx)
-	if len(pluginSets) > 0 {
-		pluginLabels := s.pluginBadgeLabelsForTitle(ctx, t, cfg, pluginSets)
-		for _, ps := range pluginSets {
-			layerKey := ps.LayerKey
-			if layerKey == "" {
-				layerKey = "plugin:" + ps.PluginID + ":" + ps.Key
-			}
-			on := !cfg.IsBadgeSetDisabled(ps.PluginID, ps.Key)
-			setLabel := ps.Label
-			if setLabel == "" {
-				setLabel = ps.Key
-			}
-			pluginName := ps.PluginName
-			if pluginName == "" {
-				pluginName = ps.PluginID
-			}
-			readyReason := fmt.Sprintf("%s badges from %s", setLabel, pluginName)
-			if ps.Description != "" {
-				readyReason = fmt.Sprintf("%s (%s): %s", setLabel, pluginName, ps.Description)
-			}
-			missingReason := fmt.Sprintf("No %s badges pushed for this title by %s", setLabel, pluginName)
-			add(layerKey, on, pluginLabels[layerKey], readyReason, missingReason)
+	for _, ps := range pluginSets {
+		layerKey := ps.LayerKey
+		if layerKey == "" {
+			layerKey = "plugin:" + ps.PluginID + ":" + ps.Key
 		}
+		on := !cfg.IsBadgeSetDisabled(ps.PluginID, ps.Key)
+		setLabel := ps.Label
+		if setLabel == "" {
+			setLabel = ps.Key
+		}
+		pluginName := ps.PluginName
+		if pluginName == "" {
+			pluginName = ps.PluginID
+		}
+		readyReason := fmt.Sprintf("%s badges from %s", setLabel, pluginName)
+		if ps.Description != "" {
+			readyReason = fmt.Sprintf("%s (%s): %s", setLabel, pluginName, ps.Description)
+		}
+		missingReason := fmt.Sprintf("No %s badges pushed for this title by %s", setLabel, pluginName)
+		add(layerKey, on, pluginLabels[layerKey], readyReason, missingReason)
 	}
 	return out
 }
@@ -181,58 +217,35 @@ func formatRatings(selected []ratings.Badge, cfg Settings) ([]string, string) {
 // response order. None disables a slot; a missing selected source only falls
 // back to the honestly labelled catalogue score when the owner permits it.
 func (s *Service) posterRatings(ctx context.Context, t *core.Title) []ratings.Badge {
-	valid := func(b ratings.Badge) bool {
-		return b.Scale > 0 && b.Value > 0 && b.Value <= b.Scale &&
-			!math.IsNaN(b.Value) && !math.IsInf(b.Value, 0) && !math.IsInf(b.Scale, 0)
-	}
-	var out []ratings.Badge
-	add := func(b ratings.Badge) {
-		if !valid(b) {
-			return
+	catalogue := ratingkit.CatalogueBadge(t)
+	var cfg ratings.Settings
+	var badges []ratings.Badge
+	if s.o.Ratings != nil {
+		ctx = s.o.Ratings.WithSettingsSnapshot(ctx)
+		var err error
+		cfg, err = s.o.Ratings.Settings(ctx)
+		if err != nil {
+			return nil
 		}
-		for _, existing := range out {
-			if existing.Source == b.Source {
-				return
+		if cfg.Enabled {
+			badges, err = s.o.Ratings.Cached(ctx, t)
+			if err != nil {
+				return nil
 			}
 		}
-		out = append(out, b)
-	}
-	catalogue := ratings.Badge{Source: "tmdb", Value: t.Rating, Scale: 10}
-	if t.VoteCount <= 0 {
-		catalogue.Value = 0
-	}
-	if s.o.Ratings == nil {
-		add(catalogue)
-		return out
-	}
-	ctx = s.o.Ratings.WithSettingsSnapshot(ctx)
-	cfg, err := s.o.Ratings.Settings(ctx)
-	if err != nil {
-		return nil
 	}
 	if !cfg.Enabled {
-		add(catalogue)
-		return out
-	}
-	badges, err := s.o.Ratings.Cached(ctx, t)
-	if err != nil {
+		if catalogue != nil {
+			return []ratings.Badge{*catalogue}
+		}
 		return nil
 	}
+	badges = ratings.CanonicalBadges(badges)
+	var out []ratings.Badge
 	for _, source := range []string{cfg.Critic, cfg.Audience} {
-		if source == "" || source == "none" {
-			continue
-		}
-		found := false
-		for _, b := range badges {
-			if b.Source == source && valid(b) {
-				add(b)
-				found = true
-				break
-			}
-		}
-		// Empty is the existing UI default: fall back to TMDB.
-		if !found && cfg.Missing != "none" {
-			add(catalogue)
+		badge, _ := ratingkit.ResolveSlot(source, cfg.Missing, badges, catalogue)
+		if badge != nil && (len(out) == 0 || out[0].Source != badge.Source) {
+			out = append(out, *badge)
 		}
 	}
 	return out

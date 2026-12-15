@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -36,7 +37,7 @@ func TestOfflineClientBrowsesWithoutOpening(t *testing.T) {
 			if v.ID != 7 || id != "movies" {
 				t.Fatal("wrong viewer")
 			}
-			return frontend.Page{Items: []frontend.Title{movie}}, nil
+			return frontend.Page{Items: []frontend.Title{movie}, Total: 1}, nil
 		},
 	}
 	sessions := frontendtest.Sessions{PlanFunc: func(_ context.Context, request frontend.PlanRequest) (frontend.PlayPlan, error) {
@@ -94,15 +95,67 @@ func TestOfflineClientBrowsesWithoutOpening(t *testing.T) {
 	}
 }
 
+func TestFileLookupReusesTheAuthorizedDirectory(t *testing.T) {
+	var epoch atomic.Uint64
+	var allowBrowse atomic.Bool
+	allowBrowse.Store(true)
+	movie := frontend.Title{Key: frontend.RatingKey(1000000000000042), Type: "movie", Title: "Film"}
+	host := frontend.Host{
+		PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{Safety: epoch.Load()} },
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+			return &frontend.Viewer{ID: 7}, nil
+		}},
+		Sessions: frontendtest.Sessions{},
+		Experience: frontendtest.Experience{
+			ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+				return []frontend.View{{ID: "movies", Type: "movie"}}, nil
+			},
+			LibraryItemsFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (frontend.Page, error) {
+				if !allowBrowse.Load() {
+					return frontend.Page{}, errors.New("unexpected repeat browse")
+				}
+				if epoch.Load() != 0 {
+					return frontend.Page{}, nil
+				}
+				return frontend.Page{Items: []frontend.Title{movie}, Total: 1}, nil
+			},
+		},
+	}
+	inst, err := (Frontend{}).Mount(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+	head := func() int {
+		req := httptest.NewRequest("HEAD", "/webdav/Movies/Film/Film.mkv", nil)
+		req.SetBasicAuth("7", "grant")
+		rec := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if status := head(); status != http.StatusOK {
+		t.Fatalf("cold HEAD = %d", status)
+	}
+	allowBrowse.Store(false)
+	if status := head(); status != http.StatusOK {
+		t.Fatalf("cached HEAD = %d", status)
+	}
+	epoch.Add(1)
+	allowBrowse.Store(true)
+	if status := head(); status != http.StatusNotFound {
+		t.Fatalf("HEAD after authorization change = %d", status)
+	}
+}
+
 func TestDuplicateNamesRemainDistinct(t *testing.T) {
 	first := frontend.Title{Key: frontend.RatingKey(1000000000000001), Type: "movie", Title: "Film", Year: 2024}
 	second := frontend.Title{Key: frontend.RatingKey(1000000000000002), Type: "movie", Title: "Film", Year: 2024}
-	nodes := unique([]resource{{name: libpath.MovieName(first), dir: true, kind: "movie", title: first}, {name: libpath.MovieName(second), dir: true, kind: "movie", title: second}})
+	nodes := unique([]resource{{name: libpath.MovieName(first), dir: true, kind: "movie", key: first.Key}, {name: libpath.MovieName(second), dir: true, kind: "movie", key: second.Key}})
 	if len(nodes) != 2 || nodes[0].name == nodes[1].name || !strings.Contains(nodes[0].name, first.Key.String()) || !strings.Contains(nodes[1].name, second.Key.String()) {
 		t.Fatalf("duplicates: %+v", nodes)
 	}
 	inst := &instance{}
-	children, err := inst.children(httptest.NewRequest("PROPFIND", "/", nil), &frontend.Viewer{ID: 7}, frontend.Device{}, nodes[0])
+	children, err := inst.listChildren(httptest.NewRequest("PROPFIND", "/", nil), &frontend.Viewer{ID: 7}, frontend.Device{}, nodes[0])
 	if err != nil || len(children) != 1 || children[0].name != nodes[0].name+".mkv" {
 		t.Fatalf("movie: %+v %v", children, err)
 	}
@@ -152,11 +205,11 @@ func TestCollectionsPageFullyAndExposeShows(t *testing.T) {
 	i := instance{host: frontend.Host{Experience: experience}}
 	req := httptest.NewRequest("PROPFIND", "/", nil)
 	device := frontend.Device{ID: "device"}
-	nodes, err := i.children(req, viewer, device, resource{kind: "collections"})
+	nodes, err := i.listChildren(req, viewer, device, resource{kind: "collections"})
 	if err != nil || calls != 2 || len(nodes) != 501 {
 		t.Fatalf("collections=%d calls=%d err=%v", len(nodes), calls, err)
 	}
-	nodes, err = i.children(req, viewer, device, resource{kind: "collection", title: frontend.Title{Key: 1}})
+	nodes, err = i.listChildren(req, viewer, device, resource{kind: "collection", key: 1})
 	if err != nil || len(nodes) != 2 {
 		t.Fatalf("entries=%+v err=%v", nodes, err)
 	}
@@ -185,7 +238,7 @@ func TestCollectionChildrenAreNotTruncated(t *testing.T) {
 		}
 		return frontend.Page{Items: items, Total: 501}, nil
 	}}}}
-	nodes, err := i.children(httptest.NewRequest("PROPFIND", "/", nil), &frontend.Viewer{ID: 7}, frontend.Device{ID: "device"}, resource{kind: "collection", title: frontend.Title{Key: 1}})
+	nodes, err := i.listChildren(httptest.NewRequest("PROPFIND", "/", nil), &frontend.Viewer{ID: 7}, frontend.Device{ID: "device"}, resource{kind: "collection", key: 1})
 	if err != nil || calls != 2 || len(nodes) != 501 {
 		t.Fatalf("nodes=%d calls=%d err=%v", len(nodes), calls, err)
 	}

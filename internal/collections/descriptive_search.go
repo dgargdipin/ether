@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"slices"
@@ -52,15 +53,22 @@ type describeDraft struct {
 	err          error
 	at           time.Time
 }
+type describeSubscriber struct {
+	stop     func() bool
+	complete func()
+}
+
 type describeJob struct {
-	partial    chan struct{}
-	done       chan struct{}
-	cancel     context.CancelFunc
-	waiters    int
-	superseded bool
-	result     core.DescriptiveResult
-	err        error
-	at         time.Time
+	partial     chan struct{}
+	done        chan struct{}
+	cancel      context.CancelFunc
+	waiters     int
+	subscribers map[context.Context]describeSubscriber
+	detached    bool
+	superseded  bool
+	result      core.DescriptiveResult
+	err         error
+	at          time.Time
 }
 
 func (s *Service) DescriptiveSearchAvailable() bool {
@@ -105,23 +113,30 @@ func (s *Service) CancelDescribeSearch(user *core.User, query string) {
 	normalized := strings.Join(strings.Fields(strings.ToLower(query)), " ")
 	key := fmt.Sprintf("%d|%s", vibeOwner(user), normalized)
 	s.describeMu.Lock()
+	defer s.describeMu.Unlock()
 	job := s.describeJobs[key]
-	if job == nil || job.waiters > 0 {
-		s.describeMu.Unlock()
+	if job != nil {
+		s.cancelUnwantedDescribeLocked(key, job)
+	}
+}
+
+func (s *Service) cancelUnwantedDescribeLocked(key string, job *describeJob) {
+	if s.describeJobs[key] != job || job.waiters > 0 || job.detached {
 		return
+	}
+	for lifetime, sub := range job.subscribers {
+		if lifetime.Err() == nil {
+			return
+		}
+		sub.stop()
+		delete(job.subscribers, lifetime)
 	}
 	select {
 	case <-job.done:
-		s.describeMu.Unlock()
-		return
 	default:
-	}
-	job.superseded = true
-	delete(s.describeJobs, key)
-	cancel := job.cancel
-	s.describeMu.Unlock()
-	if cancel != nil {
-		cancel()
+		job.superseded = true
+		delete(s.describeJobs, key)
+		job.cancel()
 	}
 }
 
@@ -140,8 +155,13 @@ func (s *Service) DescribeSearch(ctx context.Context, user *core.User, query str
 		return core.DescriptiveResult{}, err
 	}
 	normalized := strings.Join(strings.Fields(strings.ToLower(query)), " ")
+	lifetime, complete := core.DescribeSubscriptionFrom(ctx)
 	key := fmt.Sprintf("%d|%s", vibeOwner(user), normalized)
 	s.describeMu.Lock()
+	if lifetime != nil && lifetime.Err() != nil {
+		s.describeMu.Unlock()
+		return core.DescriptiveResult{}, lifetime.Err()
+	}
 	job := s.describeJobs[key]
 	if job != nil {
 		select {
@@ -158,6 +178,10 @@ func (s *Service) DescribeSearch(ctx context.Context, user *core.User, query str
 		}
 	}
 	if job == nil {
+		if err := ctx.Err(); err != nil {
+			s.describeMu.Unlock()
+			return core.DescriptiveResult{}, err
+		}
 		if s.describeActive >= 2 {
 			s.describeMu.Unlock()
 			return core.DescriptiveResult{State: "busy", RetryAfterSeconds: 2}, nil
@@ -177,7 +201,12 @@ func (s *Service) DescribeSearch(ctx context.Context, user *core.User, query str
 				}
 			}
 		}
-		jobCtx, jobCancel := context.WithCancel(context.WithoutCancel(ctx))
+		parent, done, admitted := s.background.Enter(context.WithoutCancel(ctx))
+		if !admitted {
+			s.describeMu.Unlock()
+			return core.DescriptiveResult{}, context.Canceled
+		}
+		jobCtx, jobCancel := context.WithCancel(parent)
 		job = &describeJob{done: make(chan struct{}), partial: make(chan struct{}), cancel: jobCancel, at: s.now()}
 		s.describeJobs[key] = job
 		s.describeActive++
@@ -186,7 +215,30 @@ func (s *Service) DescribeSearch(ctx context.Context, user *core.User, query str
 			copy := *user
 			viewer = &copy
 		}
-		go s.runDescribe(jobCtx, viewer, normalized, query, job)
+		go func() {
+			defer done()
+			s.runDescribe(jobCtx, viewer, normalized, query, job)
+		}()
+	}
+	select {
+	case <-job.done:
+	default:
+		if lifetime != nil {
+			if _, exists := job.subscribers[lifetime]; !exists {
+				if job.subscribers == nil {
+					job.subscribers = make(map[context.Context]describeSubscriber)
+				}
+				stop := context.AfterFunc(lifetime, func() {
+					s.describeMu.Lock()
+					defer s.describeMu.Unlock()
+					delete(job.subscribers, lifetime)
+					s.cancelUnwantedDescribeLocked(key, job)
+				})
+				job.subscribers[lifetime] = describeSubscriber{stop: stop, complete: complete}
+			}
+		} else if !wait && job.waiters == 0 && len(job.subscribers) == 0 {
+			job.detached = true
+		}
 	}
 	if wait {
 		job.waiters++
@@ -196,6 +248,7 @@ func (s *Service) DescribeSearch(ctx context.Context, user *core.User, query str
 		defer func() {
 			s.describeMu.Lock()
 			job.waiters--
+			s.cancelUnwantedDescribeLocked(key, job)
 			s.describeMu.Unlock()
 		}()
 		select {
@@ -207,7 +260,7 @@ func (s *Service) DescribeSearch(ctx context.Context, user *core.User, query str
 			provisional := job.result
 			s.describeMu.Unlock()
 			if provisional.State == "partial" {
-				core.PublishDescribeProgress(ctx, provisional.Spec, provisional.Items)
+				core.PublishDescribeProgress(ctx, copyDescribeSpec(provisional.Spec), copyDescribeTitles(provisional.Items))
 			}
 			select {
 			case <-ctx.Done():
@@ -225,15 +278,12 @@ func (s *Service) DescribeSearch(ctx context.Context, user *core.User, query str
 	if result.State == "failed" {
 		result.RetryAfterSeconds = max(1, int(math.Ceil((time.Minute - s.now().Sub(at)).Seconds())))
 	}
-	result.Items = slices.Clone(result.Items)
+	result.Items = copyDescribeTitles(result.Items)
 	result.Items = slices.DeleteFunc(result.Items, func(t core.Title) bool {
 		enf := contentrating.EffectiveEnforcement(t.EnforcementRating, t.ContentRating, t.Adult, t.Keywords)
 		return t.Adult || (user != nil && contentrating.EnforceExceeds(enf, user.MaxContentRating))
 	})
-	if result.Spec != nil {
-		sp := cloneSpec(*result.Spec)
-		result.Spec = &sp
-	}
+	result.Spec = copyDescribeSpec(result.Spec)
 	return result, jobErr
 }
 
@@ -272,13 +322,21 @@ func (s *Service) describeSpec(ctx context.Context, key, query string, publish f
 				}
 			}
 		}
-		draftCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), describeJobTimeout)
+		parent, done, admitted := s.background.Enter(context.WithoutCancel(ctx))
+		if !admitted {
+			s.describeMu.Unlock()
+			return nil, context.Canceled
+		}
+		draftCtx, cancel := context.WithTimeout(parent, describeJobTimeout)
 		draft = &describeDraft{
 			done: make(chan struct{}), cancel: cancel,
 			listeners: make(map[int]func(*core.CollectionSpec, []core.Title)),
 		}
 		s.describeDrafts[key] = draft
-		go s.runDescribeDraft(draftCtx, key, query, draft)
+		go func() {
+			defer done()
+			s.runDescribeDraft(draftCtx, key, query, draft)
+		}()
 	}
 	id := draft.nextListener
 	draft.nextListener++
@@ -323,11 +381,8 @@ func (s *Service) runDescribeDraft(ctx context.Context, key, query string, draft
 				s.describeMu.Unlock()
 				return
 			}
-			draft.partialItems = slices.Clone(items)
-			if spec != nil {
-				sp := cloneSpec(*spec)
-				draft.partialSpec = &sp
-			}
+			draft.partialItems = copyDescribeTitles(items)
+			draft.partialSpec = copyDescribeSpec(spec)
 			listeners := make([]func(*core.CollectionSpec, []core.Title), 0, len(draft.listeners))
 			for _, listener := range draft.listeners {
 				listeners = append(listeners, listener)
@@ -354,7 +409,7 @@ func (s *Service) runDescribeDraft(ctx context.Context, key, query string, draft
 		log.Debug("descriptive search rules", "media_type", spec.MediaType, "match", spec.Match, "rules", spec.Rules, "exclude", spec.Exclude)
 	}
 	s.describeMu.Lock()
-	draft.spec, draft.err, draft.at = spec, err, s.now()
+	draft.spec, draft.err, draft.at = copyDescribeSpec(spec), err, s.now()
 	draft.listeners = nil
 	draft.partialItems, draft.partialSpec = nil, nil
 	if errors.Is(err, context.Canceled) && s.describeDrafts[key] == draft {
@@ -377,7 +432,7 @@ func (s *Service) runDescribe(parent context.Context, user *core.User, key, quer
 		if ctx.Err() != nil || len(items) == 0 || (spec != nil && describesNothing(*spec)) {
 			return
 		}
-		result := core.DescriptiveResult{State: "partial", RetryAfterSeconds: 2, Items: slices.Clone(items)}
+		result := core.DescriptiveResult{State: "partial", RetryAfterSeconds: 2, Items: items}
 		if spec != nil {
 			sp := cloneSpec(*spec)
 			result.Spec, result.Title = &sp, sp.Name
@@ -394,26 +449,32 @@ func (s *Service) runDescribe(parent context.Context, user *core.User, key, quer
 	spec, err := s.describeSpec(ctx, key, query, publish)
 	draftDuration = time.Since(started)
 	result := core.DescriptiveResult{State: "failed"}
+	if err == nil && describesNothing(*spec) {
+		err = core.ErrNothingDescribed
+	}
 	if errors.Is(err, core.ErrNothingDescribed) {
-		// Nothing to match: a finished answer with no titles.
-		result.State, err = "ready", nil
-		spec = &core.CollectionSpec{Name: query, Sources: []core.CollectionSource{{Kind: "catalog"}}}
+		if spec == nil {
+			spec = &core.CollectionSpec{Name: query, Sources: []core.CollectionSource{{Kind: "catalog"}}}
+		}
+		result = core.DescriptiveResult{State: "ready", Title: spec.Name, Spec: spec}
 	}
 	if err == nil {
 		stage = "candidates"
 		candidatesStarted := time.Now()
 		// The console's collection_draft uses Preview too: preserve its source
 		// handling, rule evaluation, exclusions, ordering and spec limit.
-		var preview *core.CollectionPreview
-		if describesNothing(*spec) {
-			// The agent found nothing the words describe ("zxqvjk"): an
-			// unconstrained draft would list the whole catalogue.
-			preview = &core.CollectionPreview{}
-		} else {
-			preview, err = s.Preview(core.WithoutCatalogViewer(ctx), *spec, 200)
+		const candidateLimit = 200
+		sc := s.personalScorer()
+		personal := spec.Sort == "personal" && sc != nil && user != nil
+		poolSpec := *spec
+		if personal {
+			// Use the same bounded pool for every requested list length.
+			poolSpec.Limit = candidateLimit
 		}
+		var preview *core.CollectionPreview
+		preview, err = s.Preview(core.WithoutCatalogViewer(ctx), poolSpec, candidateLimit)
 		if err == nil {
-			result.Items = preview.Items
+			result.Items = copyDescribeTitles(preview.Items)
 		}
 		candidateDuration = time.Since(candidatesStarted)
 		if err == nil {
@@ -422,7 +483,7 @@ func (s *Service) runDescribe(parent context.Context, user *core.User, key, quer
 			// Taste only orders rule-matching candidates; it cannot add titles.
 			stage = "scoring"
 			scoringStarted := time.Now()
-			if sc := s.personalScorer(); spec.Sort == "personal" && sc != nil && user != nil && len(result.Items) > 1 {
+			if personal && len(result.Items) > 1 {
 				if scores, e := sc.ScoreTitles(ctx, user, result.Items); e == nil {
 					slices.SortStableFunc(result.Items, func(a, b core.Title) int {
 						x, y := scores[a.Key], scores[b.Key]
@@ -442,8 +503,14 @@ func (s *Service) runDescribe(parent context.Context, user *core.User, key, quer
 					})
 				}
 			}
+			if spec.Limit > 0 && len(result.Items) > spec.Limit {
+				result.Items = result.Items[:spec.Limit]
+			}
 			scoringDuration = time.Since(scoringStarted)
 		}
+	}
+	if errors.Is(err, core.ErrNothingDescribed) {
+		err = nil
 	}
 	log := s.log
 	if log == nil {
@@ -476,18 +543,29 @@ func (s *Service) runDescribe(parent context.Context, user *core.User, key, quer
 	}
 	s.describeMu.Lock()
 	job.result, job.err, job.at = result, err, s.now()
+	subscribers := job.subscribers
+	job.subscribers = nil
+	for _, sub := range subscribers {
+		sub.stop()
+	}
 	s.describeActive--
 	close(job.done)
 	s.describeMu.Unlock()
+	for _, sub := range subscribers {
+		if sub.complete != nil {
+			sub.complete()
+		}
+	}
 }
 
 var _ core.DescriptiveSearchController = (*Service)(nil)
 
-// describesNothing reports a drafted spec that constrains nothing: no rule
-// and no source beyond the whole catalogue. A description search answers
-// such a draft with no titles rather than the catalogue's most popular.
+// describesNothing detects a bare catalogue draft with the default order.
 func describesNothing(spec core.CollectionSpec) bool {
-	if len(spec.Rules) > 0 {
+	if len(spec.Rules)+len(spec.Exclude)+len(spec.ExcludeKeys) > 0 || spec.HasLibraryScope() || spec.RankedTop10 {
+		return false
+	}
+	if spec.ReleaseMode == "upcoming" || spec.ReleaseMode == "mixed" || (spec.Sort != "" && spec.Sort != "popularity") {
 		return false
 	}
 	for _, src := range spec.Sources {
@@ -496,4 +574,51 @@ func describesNothing(spec core.CollectionSpec) bool {
 		}
 	}
 	return true
+}
+
+func copyDescribeSpec(spec *core.CollectionSpec) *core.CollectionSpec {
+	if spec == nil {
+		return nil
+	}
+	copy := cloneSpec(*spec)
+	return &copy
+}
+
+func copyDescribeTitles(items []core.Title) []core.Title {
+	out := slices.Clone(items)
+	for i := range out {
+		t := &out[i]
+		t.Genres = slices.Clone(t.Genres)
+		t.Keywords = slices.Clone(t.Keywords)
+		t.AlternativeTitles = slices.Clone(t.AlternativeTitles)
+		t.ShowAlternativeTitles = slices.Clone(t.ShowAlternativeTitles)
+		t.Studios = slices.Clone(t.Studios)
+		t.Countries = slices.Clone(t.Countries)
+		t.Cast = slices.Clone(t.Cast)
+		t.Directors = slices.Clone(t.Directors)
+		t.Writers = slices.Clone(t.Writers)
+		t.Crew = slices.Clone(t.Crew)
+		t.ContentRatings = maps.Clone(t.ContentRatings)
+		t.ChildCounts = maps.Clone(t.ChildCounts)
+		t.MediaParents = slices.Clone(t.MediaParents)
+		t.MediaCredits = slices.Clone(t.MediaCredits)
+		t.MediaFacts = slices.Clone(t.MediaFacts)
+		if t.MediaReading != nil {
+			reading := *t.MediaReading
+			t.MediaReading = &reading
+		}
+		if t.KindPresentation != nil {
+			presentation := *t.KindPresentation
+			if presentation.ViewerActions != nil {
+				actions := slices.Clone(*presentation.ViewerActions)
+				presentation.ViewerActions = &actions
+			}
+			if presentation.DetailFacts != nil {
+				facts := slices.Clone(*presentation.DetailFacts)
+				presentation.DetailFacts = &facts
+			}
+			t.KindPresentation = &presentation
+		}
+	}
+	return out
 }

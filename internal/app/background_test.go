@@ -31,7 +31,7 @@ func TestAppCloseJoinsLibraryCollage(t *testing.T) {
 
 	<-started
 	a.Close()
-	if a.background.start(func(context.Context) {}) {
+	if a.background.Start(func(context.Context) {}) {
 		t.Fatal("closed app admitted background work")
 	}
 }

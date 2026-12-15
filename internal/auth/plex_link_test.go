@@ -95,7 +95,9 @@ type linkRaceValidator struct{ sync func() error }
 func (v linkRaceValidator) Account(context.Context, string) (*plextv.Account, error) {
 	return &plextv.Account{ID: 444}, nil
 }
-func (v linkRaceValidator) HasServer(context.Context, string) (bool, error) { return true, v.sync() }
+func (v linkRaceValidator) HasServer(context.Context, string, int64, int64) (bool, error) {
+	return true, v.sync()
+}
 func TestLinkPlexRejectsConcurrentUnshare(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)

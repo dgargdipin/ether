@@ -3,10 +3,10 @@ package onair
 import (
 	"context"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/onair/encode"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/mediaproc"
+	"github.com/braedonsaunders/ether/internal/onair/encode"
 )
 
 func (s *Service) renderMomentVideo(ctx context.Context, j renderJob, out string, sounds []encode.SoundInput) error {
@@ -56,10 +56,12 @@ func (s *Service) renderMomentVideo(ctx context.Context, j renderJob, out string
 	if len(sounds) > 0 {
 		args = append(args, "-filter_complex", encode.MixFilter(audioBase, sounds, first, j.Doc.Duration))
 		audioMap = "[mixed]"
+	} else {
+		args = append(args, "-af", "apad")
 	}
 	args = append(args, "-map", "0:v:0", "-map", audioMap)
 
-	args = append(args, "-t", strconv.FormatFloat(j.Doc.Duration, 'f', 6, 64), "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p,tpad=stop_mode=clone:stop_duration=30", "-af", "apad", "-r", "30", "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out)
+	args = append(args, "-t", strconv.FormatFloat(j.Doc.Duration, 'f', 6, 64), "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p,tpad=stop_mode=clone:stop_duration=30", "-r", "30", "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out)
 	return mediaproc.CommandContext(ctx, mediaproc.EncodeTimeout, s.o.FFmpeg(), args...).Run()
 }
 

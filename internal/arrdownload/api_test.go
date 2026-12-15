@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -81,8 +82,8 @@ func TestArrDownloadGrab(t *testing.T) {
 		firstPin = false
 		c, _ := other.Connection(ctx, row.ID)
 		_, err := other.Add(ctx, c, Grab{Protocol: core.ProtocolTorrent, URL: "magnet:pack"})
-		if !errors.Is(err, errReleaseFolderExists) {
-			t.Errorf("second writer while publishing: %v", err)
+		if err != nil {
+			t.Errorf("second writer after commit: %v", err)
 		}
 	}}
 	server := httptest.NewServer(Handler{Backend: svc})
@@ -182,9 +183,9 @@ func TestArrDownloadGrab(t *testing.T) {
 	if _, err := os.Stat(file); err != nil {
 		t.Fatal(err)
 	}
-	formRequest(qb+"torrents/add", url.Values{"urls": {"magnet:outage"}}, http.StatusUnprocessableEntity)
+	formRequest(qb+"torrents/add", url.Values{"urls": {"magnet:outage"}}, http.StatusOK)
 	if _, err := svc.ResolveSTRM(ctx, row.ID, uri); err != nil {
-		t.Fatalf("failed retry broke the imported link: %v", err)
+		t.Fatalf("retry broke the imported link: %v", err)
 	}
 	formRequest(qb+"torrents/add", url.Values{"urls": {"magnet:pack"}}, http.StatusOK)
 	imported := filepath.Join(t.TempDir(), "imported.strm")
@@ -227,9 +228,48 @@ func TestArrDownloadGrab(t *testing.T) {
 	if !strings.Contains(string(history), `"status":"Failed"`) || !strings.Contains(string(history), `"status":"Completed"`) {
 		t.Fatal(string(history))
 	}
-	send(req(http.MethodGet, sab+"&mode=history&name=delete&value="+added.IDs[0], nil), http.StatusOK)
+	kept := filepath.Join(row.DownloadClient.CompletedPath, row.ID, added.IDs[0], "Example.2024.1080p", "Example.2024.1080p.mkv.strm")
+	send(req(http.MethodGet, sab+"&mode=history&name=delete&del_files=0&value="+added.IDs[0], nil), http.StatusOK)
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("delete with del_files=0 removed the published file: %v", err)
+	}
+	send(req(http.MethodGet, sab+"&mode=history&name=delete&del_files=1&value="+added.IDs[0], nil), http.StatusOK)
 	history = send(req(http.MethodGet, sab+"&mode=history", nil), http.StatusOK)
 	if strings.Contains(string(history), added.IDs[0]) {
 		t.Fatal(string(history))
+	}
+}
+
+func TestVideoFilesKeepLongNamesAndSeasonFolders(t *testing.T) {
+	files, err := videoFiles([]File{
+		{Name: "Season 01/Episode 01.mkv"},
+		{Name: "Season 02/Episode 01.mkv"},
+		{Name: strings.Repeat("é", 125) + ".mkv"},
+	})
+	if err != nil || len(files) != 3 {
+		t.Fatalf("files=%+v, error=%v", files, err)
+	}
+	if files[0].Name == files[1].Name || !strings.HasSuffix(files[2].Name, ".mkv") || len(streamFilename(files[2].Name)) > 255 {
+		t.Fatalf("unusable published names: %+v", files)
+	}
+}
+
+func TestTruncateAndSafeNameBounds(t *testing.T) {
+	// Multi-byte UTF-8 boundary and trailing dots/spaces after cut.
+	stem := strings.Repeat("é", 120) + ".... " + strings.Repeat("a", 40)
+	got := truncateName(stem, ".mkv", 240)
+	if len(got) > 240 || !utf8.ValidString(got) || !strings.HasSuffix(got, ".mkv") {
+		t.Fatalf("invalid truncated name: len=%d valid=%v got=%q", len(got), utf8.ValidString(got), got)
+	}
+	if strings.HasSuffix(strings.TrimSuffix(got, ".mkv"), ".") || strings.HasSuffix(strings.TrimSuffix(got, ".mkv"), " ") {
+		t.Fatalf("truncated stem kept trailing dot/space: %q", got)
+	}
+	// Limit smaller than suffix must never panic.
+	if got := truncateName("movie", ".mkv", 2); got != ".mkv" {
+		t.Fatalf("small limit = %q, want .mkv", got)
+	}
+	// All dots before truncation cut falls back cleanly.
+	if got := safeName("a" + strings.Repeat(".", 250) + "b"); got != "a" {
+		t.Fatalf("safeName with dot run = %q, want a", got)
 	}
 }

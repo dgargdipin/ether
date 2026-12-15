@@ -12,10 +12,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func init() {
-	store.Register("collections", 5, `CREATE TABLE collections_defaults (name TEXT PRIMARY KEY, spec_id INTEGER NOT NULL);`)
-}
-
 // Ether no longer creates genre and network collections on install; they are
 // templates (templates_library.go). Collections earlier versions created stay
 // exactly as the owner left them, and are re-pointed once at their template so
@@ -82,10 +78,12 @@ func (s *Service) adoptLibraryDefaultTemplates(ctx context.Context) error {
 // the whole catalogue once for every network. Owners can edit it freely: more
 // complex rules automatically use the ordinary collection evaluator.
 func localFacetSpec(sp core.CollectionSpec) (string, bool) {
-	if sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed" {
+	// Rotation works on a bounded, materialized candidate set.
+	if includesFuture(sp) || rotatingCollection(sp) {
 		return "", false
 	}
-	if !sp.LocalOnly || sp.Match != MatchAll || len(sp.Sources) != 1 || sp.Sources[0].Kind != "catalog" || len(sp.Rules) != 1 || len(sp.Exclude) != 0 || sp.Sort != "popularity" || !sp.SortDesc || sp.MediaType == MediaMixed {
+	// Titles removed by hand need the build, which leaves them out.
+	if sp.HasLibraryScope() || len(sp.ExcludeKeys) > 0 || !sp.LocalOnly || sp.Match != MatchAll || len(sp.Sources) != 1 || sp.Sources[0].Kind != "catalog" || len(sp.Rules) != 1 || len(sp.Exclude) != 0 || sp.Sort != "popularity" || !sp.SortDesc || sp.MediaType == MediaMixed {
 		return "", false
 	}
 	r := sp.Rules[0]

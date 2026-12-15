@@ -17,8 +17,12 @@ func TestPlayQueueClearThenUnshuffleKeepsSelection(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("shuffle %d", rec.Code)
 	}
+	rec = f.request(t, http.MethodPut, "/playQueues/"+id+"?uri="+urlEsc("/library/metadata/"+fightClub.Key.String()), js)
+	if rec.Code != http.StatusOK || decodeJSON(t, rec)["playQueueLastAddedItemID"] == nil {
+		t.Fatalf("append before clear: %d %s", rec.Code, rec.Body.String())
+	}
 	rec = f.request(t, http.MethodDelete, "/playQueues/"+id+"/items", js)
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusOK || decodeJSON(t, rec)["playQueueLastAddedItemID"] != nil {
 		t.Fatalf("clear %d %s", rec.Code, rec.Body.String())
 	}
 	rec = f.request(t, http.MethodPut, "/playQueues/"+id+"/unshuffle", js)

@@ -62,15 +62,23 @@ describe("CatalogueResults", () => {
   });
   it("offers column choice and keyboard navigation without trapping Tab", async () => {
     const base = props();
-    renderPage(<CatalogueResults {...base} list />);
+    renderPage(<CatalogueResults {...base} list onBulkWatchlist={vi.fn()} />);
     const first = screen.getByRole("button", { name: "Inspect Film 0" });
     fireEvent.focus(first);
     fireEvent.keyDown(first, { key: "ArrowDown" });
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Inspect Film 1" })).toHaveFocus(),
     );
-    fireEvent.click(screen.getByText("Columns"));
-    fireEvent.click(screen.getByLabelText("Runtime"));
+    expect(screen.queryByRole("checkbox", { name: "Select Film 1" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+    expect(screen.getByRole("checkbox", { name: "Select Film 1" })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Select loaded titles" }));
+    expect(screen.getByRole("checkbox", { name: "Select Film 1" })).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    expect(screen.queryByRole("checkbox", { name: "Select Film 1" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Columns" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Runtime" }));
     expect(screen.queryByText("113 min")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Inspect Film 1" }));
     expect(base.onInspect).toHaveBeenCalledWith("1");

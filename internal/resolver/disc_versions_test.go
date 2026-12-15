@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ func TestDiscVariantsReturnsBeforeSlowIndexer(t *testing.T) {
 	defer cancel()
 	req := core.ResolveRequest{Title: title, Client: appleTVCaps()}
 	started := time.Now()
-	got, err := svc.DiscVariants(ctx, req, disc.ID, nil)
+	got, err := svc.DiscVariants(core.WithExplicitPlay(core.WithDiscNavigation(ctx)), req, disc.ID, nil)
 	if err != nil || !slices.ContainsFunc(got, func(v core.ReleaseVariant) bool {
 		return v.DiscFormat == "bluray" && v.Release.ID == disc.ID
 	}) {
@@ -84,8 +85,8 @@ func TestDiscVariantsReturnsBeforeSlowIndexer(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Fatalf("progressive disc discovery took %v", elapsed)
 	}
-	if _, cached := svc.peekSearchCache(searchCacheKey(svc.searchRequest(ctx, title))); cached {
-		t.Fatal("partial discovery was cached as a full response")
+	if entry, cached := svc.searchEntryFor(svc.searchRequest(ctx, title)); !cached || !entry.incomplete {
+		t.Fatal("partial discovery was not cached as incomplete")
 	}
 	req.Prefer, req.PreferredOnly = disc.ID, true
 	resolved, err := svc.Resolve(core.WithDiscNavigation(ctx), req)
@@ -189,7 +190,6 @@ func TestLocalVersionSlotsMergeDiscOfferFromLiveDiscovery(t *testing.T) {
 	})
 	live := svc.beginLiveSearch(search)
 	live.add(svc, []core.Release{disc})
-	defer svc.finishLiveSearch(live, nil)
 	if current := svc.currentDiscVariants(t.Context(), req, core.MaxVariants); !slices.ContainsFunc(current, func(v core.ReleaseVariant) bool {
 		return v.Release.ID == disc.ID && v.DiscFormat == "dvd"
 	}) {
@@ -200,6 +200,18 @@ func TestLocalVersionSlotsMergeDiscOfferFromLiveDiscovery(t *testing.T) {
 		return v.Release.ID == disc.ID && v.DiscFormat == "dvd"
 	}) {
 		t.Fatalf("local detail hid live disc offer: %+v, %v", got, err)
+	}
+	svc.finishLiveSearch(live, nil)
+	svc.storeSearchCache(search, []core.Release{normal})
+	got, err = svc.VersionSlots(core.WithLocalResponse(t.Context()), req, core.MaxVariants, true)
+	if err != nil || !slices.ContainsFunc(got, func(v core.ReleaseVariant) bool {
+		return v.Release.ID == disc.ID && v.DiscFormat == "dvd"
+	}) {
+		t.Fatalf("local detail lost its disc after search refresh: %+v, %v", got, err)
+	}
+	got, err = svc.DiscVariants(core.WithDiscNavigation(t.Context()), req, disc.ID, nil)
+	if first := firstDiscVariant(got); err != nil || first == nil || first.Release.ID != disc.ID {
+		t.Fatalf("exact disc open lost its descriptor: %+v, %v", got, err)
 	}
 }
 
@@ -271,5 +283,13 @@ func TestDiscVariantsReusesCompletedSearchWithoutDisc(t *testing.T) {
 				t.Fatalf("indexer searches = %d, want 1", n)
 			}
 		})
+	}
+}
+
+func TestRankPassRejectsMissingTitle(t *testing.T) {
+	var s Service
+	_, _, _, err := s.rankPass(t.Context(), rankEnv{}, core.ResolveRequest{}, core.SearchRequest{}, core.QualityProfile{}, nil, nil, "")
+	if !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("rankPass error = %v, want not found", err)
 	}
 }

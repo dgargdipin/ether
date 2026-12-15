@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -66,5 +67,22 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 	n, err = store.PruneBatched(ctx, s.db,
 		`DELETE FROM debrid_rd_add_pacing WHERE expires_at<? AND account IN (SELECT account FROM debrid_rd_add_pacing WHERE expires_at<? ORDER BY expires_at LIMIT ?)`,
 		now.Add(-pruneMargin).Unix(), now.Add(-pruneMargin).Unix())
+	total += n
+	if err != nil {
+		return total, err
+	}
+	// Verification reads already ignore expired answers. Reclaim them
+	// and enforce the cache's count limit on maintenance, outside adds.
+	n, err = store.PruneBatched(ctx, s.db,
+		`DELETE FROM debrid_answers WHERE (account,info_hash,file_key) IN
+		(SELECT account,info_hash,file_key FROM debrid_answers WHERE expires_at<=? ORDER BY expires_at LIMIT ?)`, now.Unix())
+	total += n
+	if err != nil {
+		return total, err
+	}
+	n, err = store.PruneBatched(ctx, s.db,
+		`DELETE FROM debrid_answers WHERE (account,info_hash,file_key) IN
+		(SELECT account,info_hash,file_key FROM debrid_answers ORDER BY expires_at DESC,account DESC,info_hash DESC,file_key DESC
+		LIMIT ? OFFSET `+strconv.Itoa(answerLimit)+`)`)
 	return total + n, err
 }

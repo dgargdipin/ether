@@ -288,6 +288,33 @@ func TestPlaybackInfoPerViewerNoVideoTranscode(t *testing.T) {
 		t.Fatalf("jellyfin restricted H264+TrueHD expected MediaSources, got %+v", h264Resp)
 	}
 
+	// The iPad client selects TranscodingUrl for HLS remuxes, including
+	// H.264/AAC streams whose only incompatibility is the original MKV.
+	currentInfo = h264TrueHDInfo
+	currentInfo.Streams = []core.StreamInfo{
+		h264TrueHDInfo.Streams[0],
+		{Index: 1, Type: "audio", Codec: "aac", Channels: 2},
+	}
+	wRemux := jfCall("friend-token", h264ProfileBody)
+	var remuxResp struct {
+		MediaSources []struct {
+			SupportsDirectPlay   bool
+			SupportsDirectStream bool
+			SupportsTranscoding  bool
+			TranscodingURL       string
+		}
+	}
+	if err := json.Unmarshal(wRemux.Body.Bytes(), &remuxResp); err != nil {
+		t.Fatalf("jellyfin restricted H264+AAC json: %v (%s)", err, wRemux.Body.String())
+	}
+	if wRemux.Code != http.StatusOK || len(remuxResp.MediaSources) != 1 {
+		t.Fatalf("jellyfin restricted H264+AAC = %d %s", wRemux.Code, wRemux.Body.String())
+	}
+	source := remuxResp.MediaSources[0]
+	if source.SupportsDirectPlay || source.SupportsDirectStream || !source.SupportsTranscoding || !strings.Contains(source.TranscodingURL, "/master.m3u8") {
+		t.Fatalf("jellyfin restricted H264+AAC remux offer = %+v", source)
+	}
+
 	// Emby PlaybackInfo path: restricted viewer against HEVC source returns NoCompatibleStream with per-account wording.
 	currentInfo = hevcInfo
 	embyInst, err := (Emby{MachineID: "test"}).Mount(context.Background(), frontend.Host{

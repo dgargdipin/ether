@@ -648,8 +648,7 @@ func (r *streamingSlotWatcherResolver) WatchVersionSlots(
 //     misses) is retried once debrid earlyCacheChecks re-emits it as cached.
 //   - Unvaulted Usenet releases do not trigger NZB grabs.
 func TestProbeVersionHeadersStartsAsSlotsFillAndRetriesOnCacheConfirmation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	mkvBytes := loadMKVFixture(t)
 	h := newHarness(t, nil, nil)
 	db := store.OpenTest(t)
@@ -676,11 +675,11 @@ func TestProbeVersionHeadersStartsAsSlotsFillAndRetriesOnCacheConfirmation(t *te
 		Protocol: core.ProtocolUsenet, Size: 5 << 30,
 	}
 
-	var lateCached atomic.Bool
+	var lateAttempts atomic.Int32
 	probed4K := make(chan struct{}, 1)
-	firstLateAttempt := make(chan struct{}, 1)
+	firstLateAttempt := make(chan struct{})
+	cacheConfirmationScheduled := make(chan struct{})
 	probedLate := make(chan struct{}, 1)
-	releaseSearch := make(chan struct{})
 	var autoOpened atomic.Int32
 	var vaultOpens atomic.Int32
 
@@ -707,15 +706,16 @@ func TestProbeVersionHeadersStartsAsSlotsFillAndRetriesOnCacheConfirmation(t *te
 				return wctx.Err()
 			}
 			// Batch 2: debrid earlyCacheChecks confirms 720p is cached.
-			lateCached.Store(true)
 			emit([]core.ReleaseVariant{
 				{ID: core.KindAutoVersionID, Label: "Auto", Auto: true, Release: autoRel, Availability: core.VersionCached, Info: core.MediaInfo{Estimated: true}},
 				{ID: core.VersionSelectorPrefix + "4k", Label: "4K", Release: rel4K, Availability: core.VersionCached, Info: core.MediaInfo{Estimated: true}},
 				{ID: core.VersionSelectorPrefix + "720", Label: "720p", Release: relLateCache, Availability: core.VersionCached, Info: core.MediaInfo{Estimated: true}},
 				{ID: core.VersionSelectorPrefix + "usenet", Label: "1080p", Release: relUnvaulted, Availability: core.VersionFetch, Info: core.MediaInfo{Estimated: true}},
 			})
+			close(cacheConfirmationScheduled)
+			// The search can finish only after the retried probe publishes.
 			select {
-			case <-releaseSearch:
+			case <-probedLate:
 				return nil
 			case <-wctx.Done():
 				return wctx.Err()
@@ -738,12 +738,16 @@ func TestProbeVersionHeadersStartsAsSlotsFillAndRetriesOnCacheConfirmation(t *te
 				autoOpened.Add(1)
 				return nil, core.ErrNotFound
 			case relLateCache.ID:
-				if !lateCached.Load() {
+				if lateAttempts.Add(1) == 1 {
+					close(firstLateAttempt)
+					// Keep the miss in flight until the cached slot has been
+					// scheduled, so this exercises the queued retry path.
 					select {
-					case firstLateAttempt <- struct{}{}:
-					default:
+					case <-cacheConfirmationScheduled:
+						return nil, core.ErrNotFound
+					case <-ctx.Done():
+						return nil, ctx.Err()
 					}
-					return nil, core.ErrNotFound
 				}
 				return &fixtureMediaSource{id: rel.ID, name: rel.Name + ".mkv", data: mkvBytes}, nil
 			case rel4K.ID:
@@ -776,22 +780,11 @@ func TestProbeVersionHeadersStartsAsSlotsFillAndRetriesOnCacheConfirmation(t *te
 	}
 	defer m.Close()
 
-	done := make(chan error, 1)
-	go func() {
-		done <- m.ProbeVersionHeaders(ctx, owner, movieKey, defaultCaps("plezy-live"))
-	}()
-
-	// Both 4K and the late-confirmed 720p must finish probing BEFORE the
-	// search stream closes.
-	select {
-	case <-probedLate:
-	case <-time.After(3 * time.Second):
-		t.Fatal("late cache-confirmed 720p torrent was not probed before search completed")
-	}
-	close(releaseSearch)
-
-	if err := <-done; err != nil {
+	if err := m.ProbeVersionHeaders(ctx, owner, movieKey, defaultCaps("plezy-live")); err != nil {
 		t.Fatalf("ProbeVersionHeaders: %v", err)
+	}
+	if lateAttempts.Load() != 2 {
+		t.Fatalf("720p torrent open attempts = %d, want 2", lateAttempts.Load())
 	}
 	if autoOpened.Load() != 0 {
 		t.Fatalf("ProbeVersionHeaders duplicated Auto open (%d times)", autoOpened.Load())

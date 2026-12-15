@@ -25,37 +25,39 @@ const (
 // sectionScopes classifies every top-level key of Config whose whole value
 // shares one scope.
 var sectionScopes = map[string]Scope{
-	"vela":           Local, // installs and optional file:// release channels belong to this node
-	"frontends":      Shared,
-	"frontendPorts":  Local,
-	"posters":        Shared,
-	"sharedCache":    Shared,
-	"availability":   Shared,
-	"indexers":       Shared,
-	"pluginIndexers": Shared, // one search order for the cluster
-	"clientIdentity": Shared, // one wire identity for every node
-	"prowlarr":       Shared, // one connection, and the indexers it syncs, for the cluster
-	"catalog":        Shared,
-	"resolver":       Shared,
-	"quality":        Shared,
-	"discMenus":      Local, // optional runtime and installed files belong to this node
-	"trakt":          Shared,
-	"simkl":          Shared,
-	"mdblist":        Shared,
-	"plexServers":    Shared,
-	"openSubtitles":  Shared,
-	"subdl":          Shared,
-	"subsource":      Shared,
-	"llm":            Shared,
-	"updates":        Shared, // incl. maxDrain: every node drains the same way
-	"markers":        Shared,
-	"remuxdb":        Shared,
-	"personalize":    Shared,
-	"clients":        Shared,
-	"setupComplete":  Shared,
-	"subtitles":      Shared,
-	"liveTV":         Shared,
-	"plugins":        Shared,
+	"vela":            Local, // installs and optional file:// release channels belong to this node
+	"frontends":       Shared,
+	"frontendPorts":   Local,
+	"posters":         Shared,
+	"sharedCache":     Shared,
+	"availability":    Shared,
+	"indexers":        Shared,
+	"pluginIndexers":  Shared, // one search order for the cluster
+	"clientIdentity":  Shared, // one wire identity for every node
+	"prowlarr":        Shared, // one connection, and the indexers it syncs, for the cluster
+	"catalog":         Shared,
+	"resolver":        Shared,
+	"quality":         Shared,
+	"discMenus":       Local, // optional runtime and installed files belong to this node
+	"trakt":           Shared,
+	"simkl":           Shared,
+	"mdblist":         Shared,
+	"plexServers":     Shared,
+	"openSubtitles":   Shared,
+	"subdl":           Shared,
+	"subsource":       Shared,
+	"llm":             Shared,
+	"updates":         Shared, // incl. maxDrain: every node drains the same way
+	"markers":         Shared,
+	"remuxdb":         Shared,
+	"telemetry":       Shared, // one collector for the cluster
+	"personalize":     Shared,
+	"clients":         Shared,
+	"setupComplete":   Shared,
+	"subtitles":       Shared,
+	"liveTV":          Shared,
+	"plugins":         Shared,
+	"signInProviders": Shared,
 	// Radarr and Sonarr connections provide library membership on all nodes.
 	"arrIntegrations": Shared,
 	// Spike serves files from this node's disk.
@@ -70,6 +72,7 @@ var sectionScopes = map[string]Scope{
 // and node-local settings.
 var mixedSections = map[string]map[string]Scope{
 	"server": {
+		"mediaDelivery":            Shared,
 		"trustedProxyCIDRs":        Local,
 		"homeNetworks":             Local,
 		"port":                     Local,
@@ -82,6 +85,7 @@ var mixedSections = map[string]map[string]Scope{
 		"resumeAfterSeconds":       Shared,
 		"pausedStreamMinutes":      Shared,
 		"webFrameOrigins":          Shared,
+		"contact":                  Shared,
 		"allowRemoteConsole":       Shared,
 		"startupAnimation":         Shared, // console preference, the same on every node
 		"machineIdentifier":        Shared, // one server identity for the cluster
@@ -109,8 +113,8 @@ var mixedSections = map[string]map[string]Scope{
 		"certHash":                   Shared,
 		"secureConnections":          Shared,
 		"usePlexMetadata":            Shared,
+		"showUnwatchedEpisodeCounts": Shared,
 		"disableWebhooks":            Shared,
-		"delivery":                   Shared,
 		// Each node is reached through its own port forward.
 		"useUpnp":    Local,
 		"publicPort": Local,
@@ -124,6 +128,7 @@ var mixedSections = map[string]map[string]Scope{
 		"storage":                  Local,
 		"dir":                      Local,
 		"budgetBytes":              Local,
+		"memoryBytes":              Local, // playback retention is sized to this node's RAM
 		"libraryBudgetBytes":       Local, // release library (NZB vault) cap, sized to this node's disk
 		"mode":                     Local,
 		"preloadEnabled":           Local,
@@ -221,6 +226,9 @@ var mixedSections = map[string]map[string]Scope{
 		// Whether unchecked article bytes may leave early is the owner's
 		// delivery policy, not a property of the node.
 		"serveArticlePrefix": Shared,
+		// Whether Play may start before the whole health sample is checked
+		// is the owner's playback policy.
+		"stagedHealth": Shared,
 		// How many articles a stream fetches at once follows this node's
 		// network.
 		"readAheadParallel":    Local,
@@ -235,6 +243,7 @@ var mixedSections = map[string]map[string]Scope{
 		"cachedOnly":                  Shared,
 		"removeUncached":              Shared,
 		"realDebridAddSpacingSeconds": Shared,
+		"realDebridSkipAddNames":      Shared,
 		// Range-request tuning follows this node's network.
 		"chunkBytes":      Local,
 		"readAheadChunks": Local,
@@ -392,6 +401,7 @@ func mergeShared(local Config, sharedJSON []byte) (Config, []string, error) {
 	upgradeFrontendPublishedAddresses(shared)
 	keepStoredAutoUpdate(shared)
 	migrateExtrasDefaultOn(shared)
+	migrateMediaDelivery(shared)
 	resetPreStandardQuality(shared)
 	settled := normalizeSharedDocument(shared)
 	base, _ := splitDoc(toDoc(Defaults("")))

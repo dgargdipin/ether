@@ -46,6 +46,9 @@ type videoSpec struct {
 	// Audio is true when the clip carries an audio stream (FFmpeg's 0:a:0).
 	// Without it the encoder substitutes silence.
 	Audio bool
+
+	// Canceled with the disc read error if the playlist feeder fails.
+	sourceFailure context.Context
 }
 
 // silentAudioSource is the lavfi source mapped whenever a run has no clip
@@ -266,6 +269,15 @@ func (e *encoderPipeline) superviseRun(ctx context.Context, ffmpegBin string, v 
 		if ctx.Err() != nil {
 			return
 		}
+		if v.sourceFailure != nil {
+			if sourceErr := context.Cause(v.sourceFailure); sourceErr != nil {
+				e.mu.Lock()
+				e.lastErr = sourceErr
+				e.mu.Unlock()
+				v = videoSpec{}
+				continue
+			}
+		}
 		if resized {
 			// Canvas dimensions changed; restart immediately with new geometry.
 			continue
@@ -337,6 +349,9 @@ func (e *encoderPipeline) runOnce(ctx context.Context, ffmpegBin, accel string, 
 
 	procCtx, procCancel := context.WithCancel(ctx)
 	defer procCancel()
+	if v.sourceFailure != nil {
+		defer context.AfterFunc(v.sourceFailure, procCancel)()
+	}
 
 	// Ensure context cancellation immediately stops the FFmpeg process tree.
 	stopWatch := context.AfterFunc(procCtx, func() {

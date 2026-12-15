@@ -25,10 +25,15 @@ type frame struct {
 	PTS string `json:"best_effort_timestamp_time"`
 	Key int    `json:"key_frame"`
 }
+type audioPacket struct {
+	pts, end float64
+}
+
 type observation struct {
 	packets     []packet
 	frames      []frame
 	audio       []string
+	audioClock  []audioPacket
 	first, last float64
 }
 
@@ -112,7 +117,24 @@ func observe(ctx context.Context, path string, o Options) (observation, error) {
 		return x, e
 	}
 	x.audio, e = adtsHashes(b)
-	return x, e
+	if e != nil {
+		return x, e
+	}
+	for _, p := range x.packets {
+		if p.CodecType != "audio" {
+			continue
+		}
+		pts, ptsErr := number(p.PTS)
+		duration, durationErr := number(p.Duration)
+		if ptsErr != nil || durationErr != nil || duration <= 0 || math.IsInf(pts+duration, 0) {
+			return x, fmt.Errorf("missing audio packet clock or duration")
+		}
+		x.audioClock = append(x.audioClock, audioPacket{pts, pts + duration})
+	}
+	if len(x.audioClock) == 0 {
+		return x, fmt.Errorf("no audio packet clock")
+	}
+	return x, nil
 }
 func firstIDR(ctx context.Context, path string, o Options) error {
 	b, e := invoke(ctx, o.FFmpeg, "-v", "error", "-i", path, "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", "pipe:1")
@@ -198,25 +220,19 @@ func timing(obs []observation, segs []Segment, r *Report, o Options) {
 				lastVideo = t
 				haveVideo = true
 			}
-			if p.CodecType == "audio" {
-				pts, e := number(p.PTS)
-				dur, de := number(p.Duration)
-				if e != nil || de != nil || dur <= 0 {
-					r.AudioContinuity = Result{false, "missing audio packet clock/duration"}
-					continue
-				}
-				if haveAudio && math.Abs(pts-lastAudio) > 0.000025 {
-					r.AudioContinuity = Result{false, fmt.Sprintf("audio gap/overlap %.9fs before segment %d", pts-lastAudio, i)}
-				}
-				lastAudio = pts + dur
-				haveAudio = true
+		}
+		for _, au := range x.audioClock {
+			if haveAudio && math.Abs(au.pts-lastAudio) > clockTolerance {
+				r.AudioContinuity = Result{false, fmt.Sprintf("audio gap/overlap %.9fs before segment %d", au.pts-lastAudio, segs[i].Index)}
 			}
+			lastAudio = au.end
+			haveAudio = true
 		}
 		if len(o.Timeline) > 0 {
 			// Check the terminal boundary too: spacing alone cannot detect a
 			// truncated final segment (or a one-segment candidate).
 			expected := (o.Timeline[segs[i].Index+1] - o.Timeline[segs[i].Index]).Seconds()
-			frame := frameTolerance(x) - 0.000025
+			frame := frameTolerance(x) - clockTolerance
 			span := x.last - x.first + frame
 			if math.Abs(span-expected) > frameTolerance(x) {
 				r.GridDurations = Result{false, fmt.Sprintf("segment %d span %.9fs, want %.9fs", segs[i].Index, span, expected)}
@@ -248,15 +264,20 @@ func frameTolerance(x observation) float64 {
 		return 0.04
 	}
 	sort.Float64s(d)
-	return d[len(d)/2] + 0.000025
+	return d[len(d)/2] + clockTolerance
 }
-func compare(a, b []observation, r *Report) {
+
+const clockTolerance = 0.000025
+
+func compare(a, b []observation, copiedAudio bool, r *Report) {
 	var af, bf []frame
 	var aa, ba []string
 	var av, bv []packet
 	for _, x := range a {
 		af = append(af, x.frames...)
-		aa = append(aa, x.audio...)
+		if copiedAudio {
+			aa = append(aa, x.audio...)
+		}
 		for _, p := range x.packets {
 			if p.CodecType == "video" {
 				av = append(av, p)
@@ -265,7 +286,9 @@ func compare(a, b []observation, r *Report) {
 	}
 	for _, x := range b {
 		bf = append(bf, x.frames...)
-		ba = append(ba, x.audio...)
+		if copiedAudio {
+			ba = append(ba, x.audio...)
+		}
 		for _, p := range x.packets {
 			if p.CodecType == "video" {
 				bv = append(bv, p)
@@ -278,18 +301,22 @@ func compare(a, b []observation, r *Report) {
 	for i := 0; i < min(len(af), len(bf)); i++ {
 		x, _ := number(af[i].PTS)
 		y, _ := number(bf[i].PTS)
-		if math.Abs(x-y) > 0.000025 {
+		if math.Abs(x-y) > clockTolerance {
 			r.PTSContinuity = Result{false, fmt.Sprintf("frame %d timestamp %.9f vs reference %.9f", i, x, y)}
 			break
 		}
 	}
+	tolerance := frameTolerance(a[0])
 	for i := 0; i < min(len(av), len(bv)); i++ {
 		x, e := number(av[i].DTS)
 		y, f := number(bv[i].DTS)
-		if e != nil || f != nil || math.Abs(x-y) > frameTolerance(a[0]) {
+		if e != nil || f != nil || math.Abs(x-y) > tolerance {
 			r.PTSContinuity = Result{false, fmt.Sprintf("video packet %d DTS differs from reference", i)}
 			break
 		}
+	}
+	if !copiedAudio {
+		return
 	}
 	if len(aa) != len(ba) {
 		r.AudioAUExact = Result{false, fmt.Sprintf("candidate %d AUs, reference %d", len(aa), len(ba))}
@@ -302,9 +329,49 @@ func compare(a, b []observation, r *Report) {
 		}
 	}
 }
-func check(ctx context.Context, segs []Segment, o Options) (Report, error) {
-	good := Result{true, "verified"}
-	r := Report{IDRStart: good, ClosedGOP: good, PTSContinuity: good, FrameCountVsReference: good, CleanDecode: good, AudioAUExact: good, AudioContinuity: good, GridDurations: good, PCMContinuous: Result{true, "not requested (copied audio)"}, Segments: len(segs)}
+func compareAudioClock(segs []Segment, obs, ref []observation, tolerance float64) Result {
+	for i, x := range obs {
+		a, b := x.audioClock, ref[i].audioClock
+		if len(a) != len(b) {
+			return Result{false, fmt.Sprintf("segment %d audio packet count %d vs reference %d", segs[i].Index, len(a), len(b))}
+		}
+		for j := range a {
+			if math.Abs(a[j].pts-b[j].pts) > tolerance || math.Abs(a[j].end-b[j].end) > tolerance {
+				return Result{false, fmt.Sprintf("segment %d audio packet %d clock %.9f–%.9fs vs reference %.9f–%.9fs", segs[i].Index, j, a[j].pts, a[j].end, b[j].pts, b[j].end)}
+			}
+		}
+	}
+	return Result{true, "audio packet clocks match the reference"}
+}
+
+func matchingIndices(segs, ref []Segment) error {
+	for i := range min(len(segs), len(ref)) {
+		if segs[i].Index < ref[i].Index {
+			return fmt.Errorf("reference missing segment index %d (next index %d)", segs[i].Index, ref[i].Index)
+		}
+		if segs[i].Index > ref[i].Index {
+			return fmt.Errorf("reference has extra segment index %d (expected %d)", ref[i].Index, segs[i].Index)
+		}
+	}
+	if len(ref) < len(segs) {
+		return fmt.Errorf("reference missing segment index %d", segs[len(ref)].Index)
+	}
+	if len(ref) > len(segs) {
+		return fmt.Errorf("reference has extra segment index %d", ref[len(segs)].Index)
+	}
+	return nil
+}
+
+func check(ctx context.Context, segs []Segment, o Options) (out Report, err error) {
+	r := Report{Segments: len(segs)}
+	if len(o.Reference) == 0 {
+		r.ReferenceComparison.Details = "reference required to compare media"
+	}
+	defer func() {
+		if err != nil && out.Operational.Details == "" {
+			out.Operational = Result{false, err.Error()}
+		}
+	}()
 	if len(segs) == 0 {
 		return r, fmt.Errorf("splicecheck: no segments")
 	}
@@ -322,6 +389,13 @@ func check(ctx context.Context, segs []Segment, o Options) (Report, error) {
 	} else if o.SegmentDuration <= 0 {
 		return r, fmt.Errorf("splicecheck: positive segment duration required")
 	}
+	if len(o.Reference) > 0 {
+		if e := matchingIndices(segs, o.Reference); e != nil {
+			r.ReferenceComparison = Result{false, e.Error()}
+			r.Operational = Result{true, "segment index check completed"}
+			return r, e
+		}
+	}
 	if o.FFmpeg == "" {
 		o.FFmpeg = "ffmpeg"
 	}
@@ -333,16 +407,87 @@ func check(ctx context.Context, segs []Segment, o Options) (Report, error) {
 		return r, e
 	}
 	defer os.RemoveAll(dir)
-	obs, paths, e := validate(ctx, segs, o, dir, &r)
+	obs, e := validateMedia(ctx, segs, o, dir, &r)
 	if e != nil {
 		return r, e
 	}
-	timing(obs, segs, &r, o)
+	r.Operational = Result{true, "media checks completed"}
+	if !r.IndependentValidation.Pass {
+		return r, fmt.Errorf("splicecheck: %s", r.IndependentValidation.Details)
+	}
+	if len(o.Reference) == 0 {
+		return r, fmt.Errorf("splicecheck: %s", r.ReferenceComparison.Details)
+	}
+
+	var reference Report
+	ref, e := validateMedia(ctx, o.Reference, o, dir, &reference)
+	if e != nil {
+		r.Operational = Result{}
+		return r, fmt.Errorf("reference: %w", e)
+	}
+	if !reference.IndependentValidation.Pass {
+		r.ReferenceComparison = Result{false, "reference: " + reference.IndependentValidation.Details}
+		return r, fmt.Errorf("%s", r.ReferenceComparison.Details)
+	}
+	good := Result{true, "verified"}
+	r.FrameCountVsReference = good
+	if !o.ReencodedAudio {
+		r.AudioAUExact = good
+	}
+	compare(obs, ref, !o.ReencodedAudio, &r)
+	if o.ReencodedAudio {
+		r.AudioAUExact = Result{false, "independently encoded audio"}
+		if e := checkPCM(ctx, segs, o.Reference, obs, ref, o, dir, &r); e != nil {
+			r.Operational = Result{}
+			return r, e
+		}
+	} else {
+		r.AudioClockVsReference = compareAudioClock(segs, obs, ref, clockTolerance)
+	}
+	audio := r.AudioAUExact
+	if o.ReencodedAudio {
+		audio = r.PCMContinuous
+	}
+	r.ReferenceComparison = summarize(
+		r.PTSContinuity, r.FrameCountVsReference, r.AudioClockVsReference, audio,
+	)
+	if !r.ReferenceComparison.Pass {
+		return r, fmt.Errorf("splicecheck: %s", r.ReferenceComparison.Details)
+	}
+	return r, nil
+}
+
+func summarize(results ...Result) Result {
+	var failed []string
+	for _, result := range results {
+		if !result.Pass && result.Details != "" {
+			failed = append(failed, result.Details)
+		}
+	}
+	if len(failed) > 0 {
+		return Result{false, strings.Join(failed, "; ")}
+	}
+	for _, result := range results {
+		if !result.Pass {
+			return Result{false, "checks incomplete"}
+		}
+	}
+	return Result{true, "verified"}
+}
+
+func validateMedia(ctx context.Context, segs []Segment, o Options, dir string, r *Report) ([]observation, error) {
+	good := Result{true, "verified"}
+	checks := Report{IDRStart: good, ClosedGOP: good, PTSContinuity: good, CleanDecode: good, AudioContinuity: good, GridDurations: good}
+	obs, paths, e := validate(ctx, segs, o, dir, &checks)
+	if e != nil {
+		return nil, e
+	}
+	timing(obs, segs, &checks, o)
 	// Byte concatenation retains packet clocks. The concat demuxer would rebase
 	// each segment and conceal exactly the discontinuity under test.
 	joined, e := os.CreateTemp(dir, "joined-*")
 	if e != nil {
-		return r, e
+		return nil, e
 	}
 	for i, p := range paths {
 		var in *os.File
@@ -353,54 +498,25 @@ func check(ctx context.Context, segs []Segment, o Options) (Report, error) {
 		}
 		if e != nil {
 			joined.Close()
-			return r, e
+			return nil, e
 		}
 		_, e = io.Copy(joined, in)
 		in.Close()
 		if e != nil {
 			joined.Close()
-			return r, e
+			return nil, e
 		}
 	}
-	joined.Close()
+	if e = joined.Close(); e != nil {
+		return nil, e
+	}
 	if _, e = invoke(ctx, o.FFmpeg, "-v", "error", "-xerror", "-i", joined.Name(), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"); e != nil {
-		r.CleanDecode = Result{false, e.Error()}
+		checks.CleanDecode = Result{false, e.Error()}
+		checks.ClosedGOP = checks.CleanDecode
 	}
-	if len(o.Reference) > 0 {
-		dummy := Report{}
-		ref, _, e := validate(ctx, o.Reference, o, dir, &dummy)
-		if e != nil {
-			return r, fmt.Errorf("reference: %w", e)
-		}
-		compare(obs, ref, &r)
-		if o.ReencodedAudio {
-			r.AudioAUExact = Result{false, "not applicable: independently encoded AAC"}
-			if e := checkPCM(ctx, segs, o.Reference, obs, ref, o, dir, &r); e != nil {
-				return r, e
-			}
-		}
-	} else {
-		r.FrameCountVsReference = Result{false, "reference required to prove no missing frames"}
-		r.AudioAUExact = Result{false, "reference required to prove AU identity"}
-		r.PCMContinuous = Result{false, "reference required to prove sample continuity"}
-	}
-	var failed []string
-	if o.ReencodedAudio && !r.PCMContinuous.Pass {
-		failed = append(failed, "PCMContinuous")
-	}
-	for _, c := range []struct {
-		name string
-		r    Result
-	}{{"IDRStart", r.IDRStart}, {"ClosedGOP", r.ClosedGOP}, {"PTSContinuity", r.PTSContinuity}, {"FrameCountVsReference", r.FrameCountVsReference}, {"CleanDecode", r.CleanDecode}, {"AudioAUExact", r.AudioAUExact}, {"AudioContinuity", r.AudioContinuity}, {"GridDurations", r.GridDurations}} {
-		if c.name == "AudioAUExact" && o.ReencodedAudio {
-			continue
-		}
-		if !c.r.Pass {
-			failed = append(failed, c.name)
-		}
-	}
-	if len(failed) > 0 {
-		return r, fmt.Errorf("splicecheck: failed %s", strings.Join(failed, ", "))
-	}
-	return r, nil
+	r.IDRStart, r.ClosedGOP, r.PTSContinuity = checks.IDRStart, checks.ClosedGOP, checks.PTSContinuity
+	r.CleanDecode, r.AudioContinuity, r.GridDurations = checks.CleanDecode, checks.AudioContinuity, checks.GridDurations
+	r.VideoFrames, r.AudioAUs, r.Boundaries = checks.VideoFrames, checks.AudioAUs, checks.Boundaries
+	r.IndependentValidation = summarize(r.IDRStart, r.ClosedGOP, r.PTSContinuity, r.CleanDecode, r.AudioContinuity, r.GridDurations)
+	return obs, nil
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -288,6 +289,37 @@ func TestM3UGuideOver4096Channels(t *testing.T) {
 	if got := strings.Count(rec.Body.String(), "<channel "); got != 4100 {
 		t.Fatalf("channels=%d", got)
 	}
+	// A late channel's current airing is outside the first guide page. Roku
+	// fetches the programme by ID before tuning the channel in ChannelId.
+	const targetChannel = "large-4099"
+	live := surfaceLiveTV{app: a, surface: "jellyfin"}
+	q := frontend.LiveGuideQuery{From: now, Until: now.Add(time.Hour), Limit: 1}
+	programmeGUID, _ := ids.StringGUID(ids.Programme, fmt.Sprintf("%s-%d", targetChannel, now.UnixMilli()))
+	programme, err := live.ResolveProgrammeGUID(ctx, owner, programmeGUID, q)
+	if err != nil || programme.ChannelID != targetChannel {
+		t.Fatalf("programme lookup beyond the first guide page: %+v, %v", programme, err)
+	}
+	channelGUID, _ := ids.StringGUID(ids.Channel, targetChannel)
+	userGUID, _ := ids.GUID(ids.User, owner.ID)
+	jellyfin, err := (mediabrowser.Jellyfin{MachineID: "test"}).Mount(ctx, frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return owner, nil }},
+		LiveTV:   live,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/Items/" + programmeGUID, "/Users/" + userGUID + "/Items/" + programmeGUID} {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("X-Emby-Token", "grant")
+		response := httptest.NewRecorder()
+		jellyfin.Handler().ServeHTTP(response, req)
+		var item struct{ ID, Type, ChannelID string }
+		if err := json.Unmarshal(response.Body.Bytes(), &item); err != nil || response.Code != 200 ||
+			item.ID != programmeGUID || item.Type != "Program" || item.ChannelID != channelGUID {
+			t.Fatalf("%s: %d %s (%v)", path, response.Code, response.Body.String(), err)
+		}
+	}
+
 }
 
 // Each app's lineup, guide, tune check and Home rows honour the owner's

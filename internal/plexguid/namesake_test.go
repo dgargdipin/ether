@@ -71,7 +71,7 @@ func TestLegacyNamesakeRowWithheldAndRepaired(t *testing.T) {
 	}
 	// VerifiedRange (the plexwatch import path) must not hand the wrong guid
 	// to the wrong title either.
-	verified, err := s.VerifiedRange(ctx, 0, core.MovieKey(1_000_000), 500)
+	verified, _, err := s.VerifiedRange(ctx, 0, core.MovieKey(1_000_000), 500)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,5 +118,27 @@ func seedCatalogTitle(t *testing.T, db *sql.DB, key core.RatingKey, typ, title s
 	if _, err := db.Exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?)`,
 		int64(key), typ, key.TMDB(), title, year); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVerifiedRangeAdvancesPastUnprovenPage(t *testing.T) {
+	s := New(store.OpenTest(t), Options{})
+	defer s.Close()
+	for n := int64(1); n <= 3; n++ {
+		id := identityRecord{GUID: fmt.Sprintf("plex://movie/%024x", n)}
+		if n == 3 {
+			id.TMDB = n
+		}
+		if err := s.storeMapping(t.Context(), core.MovieKey(n), id, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, next, err := s.VerifiedRange(t.Context(), core.MovieKey(0), core.ShowKey(0), 2)
+	if err != nil || len(page) != 0 || next != core.MovieKey(2) {
+		t.Fatalf("unproven page = %v, cursor %v, error %v", page, next, err)
+	}
+	page, _, err = s.VerifiedRange(t.Context(), next, core.ShowKey(0), 2)
+	if err != nil || len(page) != 1 || page[0].Key != core.MovieKey(3) {
+		t.Fatalf("next page = %v, error %v", page, err)
 	}
 }

@@ -53,7 +53,7 @@ func TestExperienceHomeFallbackUsesVisibleLibrariesAndReleaseOrder(t *testing.T)
 		{Key: core.MovieKey(302), Type: core.TypeMovie, Title: "Excluded", ContentRating: "G", Released: same},
 		{Key: core.MovieKey(303), Type: core.TypeMovie, Title: "Restricted", ContentRating: "R", Released: same},
 		older,
-		{Key: core.ShowKey(301), Type: core.TypeShow, Title: "Hidden section", ContentRating: "TV-G", Released: same},
+		{Key: core.ShowKey(301), Type: core.TypeShow, Title: "Hidden section", ContentRating: "TV-G", Released: same, LastAirDate: same.AddDate(0, 0, 63), LeafCount: 10},
 	} {
 		if err = a.catalog.UpsertTitle(ctx, title, true); err != nil {
 			t.Fatal(err)

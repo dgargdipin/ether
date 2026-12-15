@@ -12,6 +12,10 @@ func CloneMediaInfo(info MediaInfo) MediaInfo {
 			*field = &value
 		}
 	}
+	if info.FormatStartTime != nil {
+		value := *info.FormatStartTime
+		info.FormatStartTime = &value
+	}
 	info.Streams = slices.Clone(info.Streams)
 	info.Chapters = slices.Clone(info.Chapters)
 	info.Keyframes = slices.Clone(info.Keyframes)
@@ -27,7 +31,7 @@ func CloneMediaInfo(info MediaInfo) MediaInfo {
 				*field = &value
 			}
 		}
-		for _, field := range []**int{&s.NALLengthSize, &s.ReferenceFrames, &s.BitsPerRawSample, &s.ProbedLevel, &s.ProbedDolbyVisionProfile, &s.ProbedDolbyVisionLevel} {
+		for _, field := range []**int{&s.NALLengthSize, &s.ReferenceFrames, &s.VideoDelay, &s.BitsPerRawSample, &s.ProbedLevel, &s.ProbedDolbyVisionProfile, &s.ProbedDolbyVisionLevel} {
 			if *field != nil {
 				value := **field
 				*field = &value

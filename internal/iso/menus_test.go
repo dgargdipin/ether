@@ -3,6 +3,7 @@ package iso
 import (
 	"bytes"
 	"encoding/binary"
+	"runtime"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/disc"
@@ -75,10 +76,9 @@ func TestDetectBluRayMenusClassifiesReachableJava(t *testing.T) {
 			want:  disc.BDJ,
 		},
 		{
-			name:  "pure HDMV",
+			name:  "HDMV with no graphics found in playlists",
 			index: menuIndex(hdmv0, hdmv1, menuHDMV(1)),
 			mobj:  menuMovieObjects(nil, nil),
-			ig:    true,
 			want:  disc.HDMV,
 		},
 		{
@@ -90,10 +90,37 @@ func TestDetectBluRayMenusClassifiesReachableJava(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			menus := DetectBluRayMenusWithNavigation(menuReader(tc.index), menuReader(tc.mobj), tc.ig)
+			menus := DetectBluRayMenusWithNavigation(t.Context(), menuReader(tc.index), menuReader(tc.mobj), tc.ig)
 			if menus.FirstPlay != tc.want || menus.TopMenu != tc.want {
 				t.Fatalf("menus = %+v, want both %s", menus, tc.want)
 			}
 		})
+	}
+}
+
+func TestDetectBluRayMenusBoundsIndirectBranches(t *testing.T) {
+	var indirect [12]byte
+	indirect[0] = 1 // JumpObject with a register operand.
+	commands := make([][12]byte, 16)
+	for i := range commands {
+		commands[i] = indirect
+	}
+	objects := make([][][12]byte, 1200)
+	for i := range objects {
+		objects[i] = commands
+	}
+	objects[len(objects)-1] = [][12]byte{menuJumpTitle(1)}
+	mobj := menuMovieObjects(objects...)
+	index := menuIndex(menuHDMV(0), menuHDMV(0), menuBDJ("00000"))
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	menus := DetectBluRayMenusWithNavigation(t.Context(), menuReader(index), menuReader(mobj), false)
+	runtime.ReadMemStats(&after)
+	if menus.FirstPlay != disc.BDJ || menus.TopMenu != disc.BDJ {
+		t.Fatalf("indirect branch did not reach BD-J title: %+v", menus)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 10<<20 {
+		t.Fatalf("allocated %d bytes analysing a %d-byte MovieObject.bdmv", allocated, len(mobj))
 	}
 }

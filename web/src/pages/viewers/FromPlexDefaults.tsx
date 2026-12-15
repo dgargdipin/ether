@@ -107,16 +107,19 @@ export function FromPlexDefaults({
       {show === "tracks" ? (
         <>
           <SettingsRow
+            setting="viewer-plex-audio-language"
             title={t("Audio language")}
             control={
               <Badge>{d.audioLanguage ? trackLanguageName(d.audioLanguage) : t("None")}</Badge>
             }
           />
           <SettingsRow
+            setting="viewer-plex-auto-select-audio"
             title={t("Auto-select audio")}
             control={<Badge>{yesNo(d.autoSelectAudio)}</Badge>}
           />
           <SettingsRow
+            setting="viewer-plex-subtitle-language"
             title={t("Subtitle language")}
             control={
               <Badge>
@@ -125,6 +128,7 @@ export function FromPlexDefaults({
             }
           />
           <SettingsRow
+            setting="viewer-plex-subtitle-mode"
             title={t("Subtitle mode")}
             control={<Badge>{modeLabel(d.subtitleMode)}</Badge>}
           />
@@ -132,18 +136,22 @@ export function FromPlexDefaults({
       ) : (
         <>
           <SettingsRow
+            setting="viewer-plex-movie-filter"
             title={t("Movie filter")}
             control={<Badge>{formatFilter(d.filterMoviesParts, d.filterMovies)}</Badge>}
           />
           <SettingsRow
+            setting="viewer-plex-tv-filter"
             title={t("TV filter")}
             control={<Badge>{formatFilter(d.filterTelevisionParts, d.filterTelevision)}</Badge>}
           />
-          <SettingsRow title={t("Downloads")} control={<Badge>{yesNo(d.allowSync)}</Badge>} />
+          <SettingsRow
+            setting="viewer-plex-downloads"
+            title={t("Downloads")}
+            control={<Badge>{yesNo(d.allowSync)}</Badge>}
+          />
           <p className="px-5 py-2 text-xs text-fg-muted">
-            {t(
-              "Label filters apply to the TMDB collection name only. Titles without a collection name are not hidden.",
-            )}
+            {t("Label filters match collection names from Ether and TMDB.")}
           </p>
         </>
       )}

@@ -8,7 +8,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Cached search results must not keep the indexer's API key (or a
@@ -46,7 +48,10 @@ type cacheSecret struct{ token, text string }
 // cacheSecrets lists the forms of this indexer's secrets a link may carry,
 // longest first.
 func (c *Client) cacheSecrets() []cacheSecret {
-	cfg := c.Config()
+	return cacheSecretsFor(c.Config())
+}
+
+func cacheSecretsFor(cfg config.Indexer) []cacheSecret {
 	var out []cacheSecret
 	seen := map[string]bool{}
 	add := func(name, v string) {
@@ -171,28 +176,29 @@ func mapHeaders(r *core.Release, fn func(string) (string, bool)) bool {
 
 // encodeCached is the stored form of results; ok is false when they
 // cannot be stored without a secret.
-func (c *Client) encodeCached(results []core.Release, private []string) (string, bool) {
-	results = c.bindReleases(results)
-	secrets := c.cacheSecrets()
-	out := make([]core.Release, len(results))
-	for i, r := range results {
+func encodeCached(cfg config.Indexer, results []core.Release, private []string) ([]byte, bool) {
+	secrets := cacheSecretsFor(cfg)
+	out := make([]core.Release, 0, len(results))
+	for _, r := range results {
+		// Private magnet credentials may come from an indexer we cannot
+		// rehydrate from configured secrets. Keep those results live.
+		if r.Private && r.TorrentSource() != nil {
+			return nil, false
+		}
 		for _, p := range releaseLinks(&r) {
 			v, ok := redactLink(*p, secrets)
 			if !ok {
-				return "", false
+				return nil, false
 			}
 			*p = v
 		}
 		if !mapHeaders(&r, func(v string) (string, bool) { return redactLink(v, secrets) }) {
-			return "", false
+			return nil, false
 		}
-		out[i] = r
+		out = append(out, r)
 	}
-	raw, err := json.Marshal(cachedResults{Format: cacheFormat, Releases: out, Identity: searchIdentity(c.Config()), PrivateHashes: private})
-	if err != nil {
-		return "", false
-	}
-	return string(raw), true
+	raw, err := marshalSearchCache(cachedResults{Format: cacheFormat, Releases: out, Identity: searchIdentity(cfg), PrivateHashes: private})
+	return raw, err == nil
 }
 
 // decodeCached verifies the client/configuration binding of a stored row.
@@ -204,12 +210,14 @@ func (c *Client) decodeCached(raw string) ([]core.Release, bool) {
 // decodeCachedPrivate is decodeCached with the row's private hashes.
 func (c *Client) decodeCachedPrivate(raw string) ([]core.Release, []string, bool) {
 	var doc cachedResults
-	if json.Unmarshal([]byte(raw), &doc) != nil || doc.Format != cacheFormat || doc.Identity != searchIdentity(c.Config()) {
+	cfg := c.Config()
+	data, err := store.UnpackJSONText(raw, maxSearchCacheDecoded)
+	if err != nil || json.Unmarshal(data, &doc) != nil || doc.Format != cacheFormat || doc.Identity != searchIdentity(cfg) {
 		return nil, nil, false
 	}
-	secrets := c.cacheSecrets()
+	secrets := cacheSecretsFor(cfg)
 	for i := range doc.Releases {
-		if id := doc.Releases[i].IndexerID; id != "" && id != c.indexerID() {
+		if id := doc.Releases[i].IndexerID; id != "" && id != indexerIDFor(cfg) {
 			return nil, nil, false
 		}
 		for _, p := range releaseLinks(&doc.Releases[i]) {
@@ -226,8 +234,8 @@ func (c *Client) decodeCachedPrivate(raw string) ([]core.Release, []string, bool
 	// An older row may lack the binding, but only this exact client-owned,
 	// configuration-matching cache row can supply it; never use its URL/name.
 	for i := range doc.Releases {
-		if doc.Releases[i].IndexerID == "" && !c.Config().UsesBackend() {
-			doc.Releases[i].ID = releaseID(c.indexerID(), doc.Releases[i].GUID, doc.Releases[i].NZBURL+doc.Releases[i].Name)
+		if doc.Releases[i].IndexerID == "" && !cfg.UsesBackend() {
+			doc.Releases[i].ID = releaseID(indexerIDFor(cfg), doc.Releases[i].GUID, doc.Releases[i].NZBURL+doc.Releases[i].Name)
 		}
 	}
 	return c.bindReleases(doc.Releases), doc.PrivateHashes, true
@@ -240,7 +248,7 @@ func (m *Manager) PurgeLegacyCache(ctx context.Context) (int64, error) {
 	if m.db == nil {
 		return 0, nil
 	}
-	res, err := m.db.ExecContext(ctx, `DELETE FROM newznab_cache WHERE results NOT LIKE '{%'`)
+	res, err := m.db.ExecContext(ctx, `DELETE FROM newznab_cache WHERE results NOT LIKE '{%' AND results NOT LIKE ? AND results<>?`, store.CompressedJSONPrefix+"%", searchCachePartsMarker)
 	if err != nil {
 		return 0, err
 	}

@@ -4,18 +4,31 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rangefile"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/sessions"
 )
 
-type extraSurface struct{ extras *extras.Service }
+type extraSurface struct {
+	extras *extras.Service
+	broker *sessions.Broker
+}
+
+func (s extraSurface) TrackExtraMedia(w http.ResponseWriter, r *http.Request, row core.PlaySession) (http.ResponseWriter, *http.Request, func()) {
+	if s.broker == nil {
+		return w, r, func() {}
+	}
+	return s.broker.TrackExtraMedia(w, r, row)
+}
 
 func (s extraSurface) Lookup(key core.RatingKey) (frontend.Extra, bool) {
 	if s.extras == nil {
@@ -129,7 +142,7 @@ func (s extraSurface) Resolve(ctx context.Context, e frontend.ExtraClip) (fronte
 		}
 	}
 	cached, err := s.extras.CacheExtra(ctx, clip)
-	if errors.Is(err, extras.ErrCacheUnsupported) || errors.Is(err, extras.ErrCacheDisabled) {
+	if extraCacheBypass(err) {
 		r, resolveErr := s.extras.Resolve(ctx, clip)
 		if resolveErr != nil {
 			return frontend.ResolvedExtra{}, resolveErr
@@ -143,6 +156,55 @@ func (s extraSurface) Resolve(ctx context.Context, e frontend.ExtraClip) (fronte
 		return frontend.ResolvedExtra{}, err
 	}
 	return frontend.ResolvedExtra{LocalPath: cached.Path, Container: "mp4"}, nil
+}
+
+// ServeTrailer is called after the frontend has authorized the parent item.
+func (s extraSurface) ServeTrailer(w http.ResponseWriter, r *http.Request, key core.RatingKey, identityPrefix string, allowURL func(string) bool) bool {
+	if s.extras == nil {
+		return false
+	}
+	clip, ok := s.extras.Lookup(key)
+	if !ok || !clip.IsTrailer() {
+		return false
+	}
+	ctx := r.Context()
+	if s.extras.CanStreamExtra(clip) {
+		if err := rangefile.ServeExtra(w, r, s, key, identityPrefix); err == nil {
+			return true
+		}
+	} else {
+		if file, mime, err := s.OpenCachedExtra(ctx, key); err == nil {
+			defer file.Close()
+			w.Header().Set("Content-Type", mime)
+			if err := rangefile.ServeFile(w, r, "trailer.mp4", identityPrefix+filepath.Base(file.Name()), time.Time{}, file); err == nil {
+				return true
+			}
+			w.Header().Del("Content-Type")
+		}
+	}
+	_, serve := s.extras.DirectTrailer(clip, allowURL)
+	serveTrailerRelay(w, r, serve)
+	return true
+}
+
+func serveTrailerRelay(w http.ResponseWriter, r *http.Request, serve func(http.ResponseWriter, *http.Request) error) {
+	if r.Context().Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
+	if err := serve(w, r); err != nil {
+		if r.Context().Err() != nil {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func (s extraSurface) CinemaReady(ctx context.Context, key core.RatingKey) bool {
+	if s.extras == nil {
+		return false
+	}
+	clip, ok := s.extras.Lookup(key)
+	return ok && s.extras.CinemaReady(ctx, clip)
 }
 
 func (s extraSurface) PrewarmBytes() int64 {
@@ -195,24 +257,20 @@ func (s cinemaSurface) Trailers(ctx context.Context, viewer *core.Viewer, device
 			watched[key] = row.ViewCount > 0
 		}
 	}
-	candidates := make([]experience.CinemaCandidate, 0, len(titles))
-	lookups := 0
-	for _, title := range titles {
-		if lookups >= 12 {
-			break
-		}
-		if title.Key == feature || title.Type != core.TypeMovie || watched[title.Key] {
-			candidates = append(candidates, experience.CinemaCandidate{Title: title, Watched: watched[title.Key] || title.Key == feature})
-			continue
-		}
-		lookups++
-		item, err := s.exp.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: title.Key})
-		if err != nil {
-			continue
-		}
-		candidates = append(candidates, experience.CinemaCandidate{Title: item.Title, Extras: item.Extras})
-	}
-	return experience.SelectCinemaTrailers(feature, candidates, limit), nil
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	streams := extraSurface{extras: s.extras}
+	return frontend.SelectCinemaTrailers(ctx, detail.Title, titles, limit,
+		func(_ int, title core.Title) bool { return watched[title.Key] },
+		func(_ int, title core.Title) []frontend.Extra {
+			item, err := s.exp.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: title.Key})
+			if err != nil {
+				return nil
+			}
+			return item.Extras
+		},
+		func(key core.RatingKey) bool { return streams.CinemaReady(ctx, key) },
+	), nil
 }
 
 func (s cinemaSurface) candidates(ctx context.Context, viewer *core.Viewer, device core.Device, feature core.RatingKey) ([]core.Title, error) {
@@ -339,14 +397,21 @@ func (s subtitleSurface) DownloadForPlayback(ctx context.Context, access fronten
 		}
 	}
 
+	var commit frontend.CommitSubtitleDownload
 	if s.app.db != nil {
-		if err := sessions.NewSubtitleIntents(s.app.db).Record(ctx, viewer.ID, key, true); err != nil {
+		commit, err = sessions.NewSubtitleIntents(s.app.db).BeginDownload(ctx, viewer.ID, key)
+		if err != nil {
 			return 0, err
 		}
 	}
 	info, err := s.app.subtitles.DownloadOnDemand(ctx, &detail.Title, fileID)
 	if err != nil {
 		return 0, err
+	}
+	if commit != nil {
+		if err := commit(ctx); err != nil {
+			return 0, err
+		}
 	}
 	if lease != nil {
 		target.SessionID = playSessionID
@@ -381,6 +446,11 @@ func (s subtitleSurface) DownloadForPlayback(ctx context.Context, access fronten
 	return info.Index, nil
 }
 
+func extraCacheBypass(err error) bool {
+	return errors.Is(err, extras.ErrCacheUnsupported) || errors.Is(err, extras.ErrCacheDisabled) ||
+		errors.Is(err, extras.ErrCacheTooLarge) || errors.Is(err, extras.ErrCachePreparing)
+}
+
 func (s extraSurface) OpenCachedExtra(ctx context.Context, key core.RatingKey) (*os.File, string, error) {
 	if s.extras == nil {
 		return nil, "", core.ErrNotAvailable
@@ -390,7 +460,7 @@ func (s extraSurface) OpenCachedExtra(ctx context.Context, key core.RatingKey) (
 		return nil, "", core.ErrNotAvailable
 	}
 	cached, err := s.extras.CacheExtra(ctx, clip)
-	if errors.Is(err, extras.ErrCacheUnsupported) || errors.Is(err, extras.ErrCacheDisabled) {
+	if extraCacheBypass(err) {
 		return nil, "", core.ErrNotAvailable
 	}
 	if err != nil {
@@ -413,7 +483,7 @@ func (s extraSurface) OpenExtraStream(ctx context.Context, key core.RatingKey, p
 		return nil, nil, frontend.ErrNotAvailable
 	}
 	file, live, err := s.extras.OpenExtraStream(ctx, clip, progressive)
-	if errors.Is(err, extras.ErrCacheUnsupported) || errors.Is(err, extras.ErrCacheDisabled) {
+	if extraCacheBypass(err) {
 		return nil, nil, frontend.ErrNotAvailable
 	}
 	return file, live, err

@@ -144,7 +144,7 @@ it("shows a built-in TheTVDB key and lets the owner save a replacement", async (
       />
     </MemoryRouter>,
   );
-  expect(screen.getByText("Built in")).toBeVisible();
+  expect(screen.getByText("Ether includes a key. You can use your own.")).toBeVisible();
   expect(screen.getByRole("switch", { name: "TheTVDB account enabled" })).toBeDisabled();
   const key = screen.getByLabelText("TheTVDB API key");
   expect(key).toBeEnabled();

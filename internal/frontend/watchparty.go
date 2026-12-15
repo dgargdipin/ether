@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -11,10 +12,11 @@ import (
 // Watch-party failures are safe to show a client. They do not include the title
 // a viewer is not allowed to see.
 var (
-	ErrPartyNotFound  = errors.New("watch party not found")
-	ErrPartyForbidden = errors.New("watch party forbidden")
-	ErrPartyDenied    = errors.New("watch party denied")
-	ErrPartyConflict  = errors.New("watch party conflict")
+	ErrPartyNotFound        = errors.New("watch party not found")
+	ErrPartyForbidden       = errors.New("watch party forbidden")
+	ErrPartyDenied          = errors.New("watch party denied")
+	ErrPartyRateUnsupported = fmt.Errorf("watch party speed unsupported: %w", ErrPartyForbidden)
+	ErrPartyConflict        = errors.New("watch party conflict")
 )
 
 // PartyActor is one device of one viewer on one protocol. The same viewer on
@@ -63,6 +65,7 @@ type PartyReport struct {
 	Kind                           string
 	SessionID, CommandID, Playlist string
 	Position                       time.Duration
+	HasPosition                    bool // Position was supplied, including a sample at zero.
 	Rate                           float64
 	Paused, Ready, Lobby, Ignore   *bool
 	ClientSent, When               time.Time
@@ -75,6 +78,7 @@ type PartyQueue struct {
 	Items           []core.RatingKey
 	Index           int
 	PlaylistItemID  string
+	PlaylistItemIDs []string
 	Position        time.Duration
 	Repeat, Shuffle string
 }
@@ -105,8 +109,7 @@ type PartyView struct {
 	ContentID, FileID, LibraryID                         string
 	Paused                                               bool
 	Position                                             time.Duration
-	AnchorPosition                                       time.Duration
-	AnchorAt                                             time.Time
+	PositionAt                                           time.Time // Server time corresponding to Position.
 	Rate                                                 float64
 	HostConnected                                        bool
 	CanTransport, CanManage, IgnoreWait                  bool

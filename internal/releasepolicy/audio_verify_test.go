@@ -72,3 +72,58 @@ func TestUnverifiedAudioLanguagesAndProbedVerification(t *testing.T) {
 		t.Fatalf("probed ja-only: got ok=%v missing=%q, want false/english", ok, missing)
 	}
 }
+
+func TestRequiredProfileLanguage(t *testing.T) {
+	for _, tc := range []struct {
+		language, mode, want string
+	}{
+		{"de", "", "german"},
+		{" German ", "required", "german"},
+		{"es-419", "", "spanish-latino"},
+		{"de", "preferred", ""},
+		{"", "", ""},
+		{"Original", "", ""},
+		{" ANY ", "", ""},
+		{"klingon", "", ""},
+		{"multi", "", ""},
+	} {
+		profile := core.QualityProfile{Language: tc.language, AudioLanguageMode: tc.mode}
+		if got := RequiredProfileLanguage(profile); got != tc.want {
+			t.Errorf("RequiredProfileLanguage(%q, %q) = %q, want %q", tc.language, tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestDeclaresConcreteLanguage(t *testing.T) {
+	untagged := core.ReleaseInfo{}
+	for _, tc := range []struct {
+		name  string
+		info  core.ReleaseInfo
+		want  string
+		title *core.Title
+		ok    bool
+	}{
+		{"untagged takes the original language", untagged, "german", &core.Title{Language: "de"}, true},
+		{"untagged with another original language", untagged, "german", &core.Title{Language: "en"}, false},
+		{"untagged with a padded original language", untagged, "german", &core.Title{Language: " DE "}, true},
+		{"untagged with no title", untagged, "german", nil, false},
+		{"untagged with no original language", untagged, "german", &core.Title{}, false},
+		{"subtitle-only declaration", core.ReleaseInfo{SubtitleLanguages: []string{"german"}}, "german", &core.Title{Language: "en"}, false},
+		{"declared language", core.ReleaseInfo{Languages: []string{"german"}}, "german", &core.Title{Language: "en"}, true},
+		{"conflicting declared language", core.ReleaseInfo{Languages: []string{"english"}}, "german", &core.Title{Language: "de"}, false},
+		{"dual names no language", core.ReleaseInfo{Languages: []string{releaseparse.LanguageDual}}, "german", &core.Title{Language: "de"}, false},
+		{"multi names no language", core.ReleaseInfo{Languages: []string{releaseparse.LanguageMulti}}, "german", &core.Title{Language: "de"}, false},
+		{"multi with the language", core.ReleaseInfo{Languages: []string{releaseparse.LanguageMulti, "german"}}, "german", nil, true},
+		// The original language is normalised before matching. Matched as
+		// written, a scene tag with a subtag ("vff-FR") reads as the unknown
+		// code "vff"; normalised first, "vff" is the French scene tag.
+		{"normalised esp original language", untagged, "spanish", &core.Title{Language: "esp-ES"}, true},
+		{"normalised jap original language", untagged, "japanese", &core.Title{Language: "jap-JP"}, true},
+		{"normalised vff original language", untagged, "french", &core.Title{Language: "vff-FR"}, true},
+		{"normalised vfq original language", untagged, "french", &core.Title{Language: "vfq-CA"}, true},
+	} {
+		if got := DeclaresConcreteLanguage(tc.info, tc.want, tc.title); got != tc.ok {
+			t.Errorf("%s: DeclaresConcreteLanguage = %v, want %v", tc.name, got, tc.ok)
+		}
+	}
+}

@@ -46,10 +46,13 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	pr := FromContext(ctx)
-	origin := frontend.WatchOrigin{SuppressMetadataRefresh: true, Surface: "plex", SessionID: pr.SessionID, ClientID: pr.ClientID}
-	origin.DeviceID = s.dashboard().SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform).ID
-	ctx = frontend.WithWatchOrigin(ctx, origin)
 	q := r.URL.Query()
+	origin := frontend.WatchOrigin{
+		SuppressMetadataRefresh: true, TimelinePositionOmitted: !q.Has("time"),
+		Surface: "plex", SessionID: pr.SessionID, ClientID: pr.ClientID,
+		DeviceID: s.dashboard().SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform).ID,
+	}
+	ctx = frontend.WithWatchOrigin(ctx, origin)
 	offline := r.Method == http.MethodPost && q.Get("offline") == "1" && q.Has("updated")
 	state := q.Get("state")
 	var ownerLocked bool
@@ -96,8 +99,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var queueItem int64
 	if !offline {
-		key = s.queues.TimelineQueue(pr.User.ID, pr.ClientID, key, q.Get("playQueueItemID"), q.Has("playQueueItemID"))
+		key, queueItem = s.queues.TimelineQueue(pr.User.ID, pr.ClientID, key, q.Get("playQueueItemID"), q.Has("playQueueItemID"))
 	}
 	// Pre-rolls and trailers are synthetic extras, not catalog titles.
 	// Acknowledge their timelines without writing feature watch progress.
@@ -114,7 +118,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			title, err := s.catalog().Get(ctx, e.ParentKey)
-			if err != nil || !s.visibleTitle(ctx, pr.User, title) {
+			if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
@@ -140,9 +144,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ctx = frontend.WithHistoryTitle(ctx, title)
-		visible := s.titleVisible(pr.User, title)
-		if key.IsPluginKey() {
-			visible = s.canSeePluginTitle(pr.User, title)
+		visible := s.titleVisible(ctx, pr.User, title)
+		if s.isExpKindKey(key) {
+			visible = s.canSeePluginTitle(ctx, pr.User, title)
 		}
 		if !visible {
 			writeHTTPError(w, http.StatusNotFound)
@@ -275,14 +279,14 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		// report is the evidence of where this viewer actually got to.
 		offset = min(offset, s.lastKnownOffset(ctx, user.ID, tid, key))
 	}
-	ctx, watchResult, watchErr := s.timelineWatch(ctx, pr, key, offset, duration, state, r)
+	ctx, watchResult, watchErr := s.timelineWatch(ctx, pr, key, offset, duration, state, queueItem, title, r)
 	if watchErr != nil {
 		s.writeErr(w, r, watchErr)
 		return
 	}
 	// Foreign media is not playback of this title: no progress, prefetch or
 	// session-intent signal reaches the broker for it.
-	if !foreign && !s.reportBrokerTimeline(ctx, pr, key, offset, duration, state, sanitizeSessionID(q.Get("session"))) {
+	if !foreign && stalled == "" && !s.reportBrokerTimeline(ctx, pr, key, offset, duration, state, sanitizeSessionID(q.Get("session"))) {
 		s.log.Warn("timeline report", "key", key, "state", state)
 	}
 	if nativeClient != "" {
@@ -299,7 +303,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		if failed, ok := s.playback().(frontend.FailedStartRecorder); ok && ps != nil {
 			failed.NoteFailedStart(ps.ID, reason)
 		}
-		s.reportBrokerTimeline(ctx, pr, key, offset, duration, "stopped", sanitizeSessionID(q.Get("session")))
+		s.reportBrokerTimeline(ctx, pr, key, offset, duration, "stopped", sanitizeSessionID(q.Get("session")), true)
 	}
 	for _, id := range tids {
 		if e, ok := s.transcodes.get(id); ok {
@@ -465,6 +469,7 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 	}
 	// Unknown integer keys are accepted by this legacy writer but create no row.
 	known := false
+	var pluginTitle *frontend.Title
 	switch key.Kind() {
 	case frontend.KindPlaylist:
 		if s.playlists() != nil {
@@ -475,9 +480,10 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 		_, err = s.collectionRaw(ctx, pr.User, key)
 		known = err == nil
 	default:
-		if key.IsPluginKey() {
-			title, e := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, key)
-			known = e == nil && title != nil && s.canSeePluginTitle(pr.User, title)
+		if s.isExpKindKey(key) {
+			var e error
+			pluginTitle, e = s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, key)
+			known = e == nil && pluginTitle != nil && s.canSeePluginTitle(ctx, pr.User, pluginTitle)
 		} else if s.catalog() != nil {
 			var title *frontend.Title
 			var e error
@@ -486,7 +492,7 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 			} else {
 				title, e = s.catalog().Get(ctx, key)
 			}
-			known = e == nil && title != nil && s.titleVisible(pr.User, title)
+			known = e == nil && title != nil && s.titleVisible(ctx, pr.User, title)
 		}
 	}
 	if !known {
@@ -494,6 +500,22 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	offset := time.Duration(n) * time.Millisecond
+	if pluginTitle != nil && spokenAudioClass(pluginTitle.MediaClass) {
+		status := q.Get("state")
+		if status == "" {
+			status = "paused"
+		}
+		_, result, writeErr := s.timelineWatch(frontend.WithHistoryTitle(ctx, pluginTitle), pr, key, offset, pluginTitle.Runtime, status, 0, pluginTitle, r)
+		if writeErr != nil {
+			s.writeErr(w, r, writeErr)
+			return
+		}
+		if result != nil {
+			s.observePlaybackReported(pr)
+			writeStateMutationOK(w)
+			return
+		}
+	}
 	if legacy, ok := s.state().(frontend.LegacyProgressWriter); ok {
 		err = legacy.LegacyProgress(ctx, pr.User.ID, key, offset)
 	} else {
@@ -527,12 +549,41 @@ func (s *Server) scrobble(w http.ResponseWriter, r *http.Request, watched bool) 
 		ctx = frontend.WithHistoryTitle(ctx, title)
 		noExpandCtx = frontend.WithHistoryTitle(noExpandCtx, title)
 	}
+	if book, span, ok := s.spokenPartState(ctx, pr, title); ok {
+		if watched && !span.last {
+			// Clients may scrobble every completed track. Only the final
+			// track can mark the whole book watched.
+			writeStateMutationOK(w)
+			return
+		}
+		if watched {
+			st, err := s.state().Get(ctx, pr.User.ID, book.book.Key)
+			if err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			if st.ViewCount > 0 && st.ViewOffset == 0 {
+				writeStateMutationOK(w)
+				return
+			}
+		}
+		key, title = book.book.Key, book.book
+		ctx = frontend.WithHistoryTitle(ctx, title)
+	}
 	// Containers mark every episode.
 	keys := []frontend.RatingKey{key}
-	if key.Kind() == frontend.KindShow || key.Kind() == frontend.KindSeason || (key.IsPluginKey() && title != nil && (title.Type == frontend.TypeShow || title.Type == frontend.TypeSeason)) {
-		if ks, err := s.expandKey(noExpandCtx, pr, key); err == nil && len(ks) > 0 {
-			keys = ks
+	if key.Kind() == frontend.KindShow || key.Kind() == frontend.KindSeason || (s.isExpKindKey(key) && title != nil && !s.isSpokenAlbum(ctx, title) && (title.Type == frontend.TypeShow || title.Type == frontend.TypeSeason)) {
+		episodes, err := s.expandKey(noExpandCtx, pr, key)
+		if err != nil {
+			s.log.Warn("could not load episodes for watch state change", "key", key, "err", err)
+			writeHTTPError(w, http.StatusInternalServerError)
+			return
 		}
+		if len(episodes) == 0 {
+			writeStateMutationOK(w)
+			return
+		}
+		keys = episodes
 	}
 	if native, ok := s.state().(frontend.TreeScrobbler); ok {
 		if err := native.ScrobbleTree(ctx, pr.User.ID, key, keys, watched); err != nil {
@@ -615,7 +666,7 @@ func (s *Server) handleRemoveFromContinueWatching(w http.ResponseWriter, r *http
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}
-	if title, err := s.metadataTitle(ctx, pr, key); err != nil || !s.visibleTitle(ctx, pr.User, title) {
+	if title, err := s.metadataTitle(ctx, pr, key); err != nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -679,7 +730,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			if te, ok := s.activeTranscodeForSession(e); ok {
 				activeTE = te
 				if sessionTitle != nil {
-					if m, ok := s.sessionTranscodeMedia(sessionTitle, te, viewer); ok {
+					if m, ok := s.sessionTranscodeMedia(sessionTitle, te, viewer, md.LibrarySectionTitle); ok {
 						md.Media = []model.Media{m}
 					}
 				}
@@ -690,7 +741,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		md.SessionKey = strconv.Itoa(e.sessionKey)
 		md.ViewOffset = ms(e.offset)
 		sessionUserID := s.plexAccountIDFor(ctx, &e.user)
-		md.User = &model.SessionUser{ID: strconv.FormatInt(sessionUserID, 10), Thumb: e.user.Thumb, Title: e.user.Title}
+		md.User = &model.SessionUser{ID: strconv.FormatInt(sessionUserID, 10), Thumb: s.accountAvatarURL(r, &e.user), Title: e.user.Title}
 		if md.User.Title == "" {
 			md.User.Title = e.user.Username
 		}

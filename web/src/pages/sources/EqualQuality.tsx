@@ -1,4 +1,3 @@
-import { QualityHelp } from "../releases/QualityHelp";
 import { SearchSelect, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
 import { useMemo, useState } from "react";
 import { ErrorPanel } from "../../components/feedback";
@@ -10,7 +9,6 @@ import { api } from "../../lib/api";
 import { formatNanos } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import { useResolver } from "../releases/resolverDraft";
-import { BoolRow } from "./form";
 
 const SOURCE_PREFERENCE = localized(() => [
   { value: "auto", label: t("Start fastest") },
@@ -64,12 +62,6 @@ function SourceStartupNote() {
   );
 }
 
-/**
- * Which kind of source leads, for every profile (Releases › Profiles). The
- * first three choices only decide between releases that are equal after the
- * profile's ranking ladder; the "Always" choices put that source first
- * whatever the other has (resolver.sourcePreference + sourceAlwaysFirst).
- */
 export function SourceOrderSection() {
   const { config, resolver } = useResolver();
   const saved = useMemo(() => (resolver ? sourceOrderValue(resolver) : null), [resolver]);
@@ -100,12 +92,11 @@ export function SourceOrderSection() {
         title={t("Source order")}
         description={
           <div className="space-y-1">
-            <QualityHelp
-              summary={t("Prefer speed or a source.")}
-              detail={t(
-                "Start fastest picks whichever source has been quicker to start. Usenet first and Debrid first only decide between equal releases. The Always choices prefer that source regardless of quality, with fallback when nothing plays.",
+            <p className="max-w-2xl">
+              {t(
+                "Always Usenet only uses Usenet. Usenet first tries Usenet before other sources. For equally ranked releases, Start fastest favors the source that has started faster, and Debrid first favors debrid. Always cached debrid tries cached debrid across all quality levels, then falls back to other sources.",
               )}
-            />
+            </p>
             <span className="block text-xs text-fg-muted">
               <SourceStartupNote />
             </span>
@@ -124,57 +115,6 @@ export function SourceOrderSection() {
             />
           </div>
         }
-      />
-      <SaveBar
-        dirty={dirty}
-        saving={saving}
-        error={error}
-        onSave={submit}
-        onDiscard={() => {
-          reset();
-          setError(null);
-        }}
-      />
-    </SettingsSection>
-  );
-}
-
-/**
- * Releases › Profiles: play a file a source plugin (such as Local folders)
- * serves from a folder the owner granted before any release Ether would
- * stream or download, whatever their qualities (resolver.preferLocalFiles).
- */
-export function LocalFilesFirstSection() {
-  const { config, resolver } = useResolver();
-  const saved = useMemo(() => (resolver ? Boolean(resolver.preferLocalFiles) : null), [resolver]);
-  const { draft, setDraft, dirty, reset } = useDraft<boolean>(saved);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<unknown>(null);
-  if (config.error) return <ErrorPanel error={config.error} onRetry={() => void config.reload()} />;
-  if (draft === null) return null;
-  async function submit() {
-    if (draft === null) return;
-    setSaving(true);
-    setError(null);
-    try {
-      await api.putSection("resolver", { preferLocalFiles: draft });
-      toast.success(t("Setting saved"));
-      await config.reload();
-    } catch (e) {
-      setError(e);
-    } finally {
-      setSaving(false);
-    }
-  }
-  return (
-    <SettingsSection title={t("Local files")}>
-      <BoolRow
-        label={t("Play local files first")}
-        value={draft}
-        help={t(
-          "Off by default. When on, a file a source plugin serves from a folder you granted plays before any streamed or downloaded release, even at a lower quality. Device limits, Never-play rules and the viewer's audio language still apply.",
-        )}
-        onChange={setDraft}
       />
       <SaveBar
         dirty={dirty}

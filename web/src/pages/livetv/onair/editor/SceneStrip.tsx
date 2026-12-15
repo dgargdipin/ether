@@ -1,3 +1,4 @@
+import { changeSceneTiming, confirmSceneTrim, resizeScene, roleDuration } from "./scene-timing";
 import { uuid } from "../../../../lib/api";
 import { sceneDisplayName } from "./scene-names";
 import { useState, useEffect } from "react";
@@ -76,26 +77,32 @@ export function SceneStrip(p: {
           document: {
             v: 1,
             moment: role,
-            duration: p.style.roles[role]?.duration ?? 8,
+            duration: roleDuration(p.style, role),
             poster: 3,
             layers: [],
           },
         };
-    scene.document.duration = p.style.roles[role]?.duration ?? 8;
-    p.onChange({ ...p.style, scenes: [...p.style.scenes, scene] });
-    p.onSelect(id);
+    const seconds = roleDuration(p.style, role);
+    const result = resizeScene(scene, role, seconds);
+    const insert = () => {
+      p.onChange({
+        ...p.style,
+        roles: { ...p.style.roles, [role]: { duration: seconds } },
+        scenes: [...p.style.scenes, result.scene],
+      });
+      p.onSelect(id);
+    };
+    if (!result.trimsContent) insert();
+    else
+      void confirmSceneTrim().then((confirmed) => {
+        if (confirmed) insert();
+      });
     return id;
   };
   const change = (scene: StyleScene) =>
     p.onChange({ ...p.style, scenes: p.style.scenes.map((s) => (s.id === scene.id ? scene : s)) });
   const duration = (role: Role, seconds: number) =>
-    p.onChange({
-      ...p.style,
-      roles: { ...p.style.roles, [role]: { duration: seconds } },
-      scenes: p.style.scenes.map((s) =>
-        s.role === role ? { ...s, document: { ...s.document, duration: seconds } } : s,
-      ),
-    });
+    changeSceneTiming(p.style, role, seconds, p.onChange);
   const name = (scene: StyleScene) => sceneDisplayName(p.style, scene);
   return (
     <div
@@ -120,24 +127,20 @@ export function SceneStrip(p: {
             <div className="flex items-center gap-0.5">
               <button
                 className="rounded p-0.5 text-fg-muted hover:bg-surface-hover disabled:opacity-25"
-                disabled={(p.style.roles[role]?.duration ?? 8) <= 4}
+                disabled={roleDuration(p.style, role) <= 4}
                 aria-label={t("Shorten {role}", { role: roleNames[role] })}
-                onClick={() =>
-                  duration(role, Math.max(4, (p.style.roles[role]?.duration ?? 8) - 4))
-                }
+                onClick={() => duration(role, Math.max(4, roleDuration(p.style, role) - 4))}
               >
                 <ChevronLeft size={12} />
               </button>
               <span className="w-7 text-center text-[10px] tabular-nums text-fg-muted">
-                {t("{seconds}s", { seconds: p.style.roles[role]?.duration ?? 8 })}
+                {t("{seconds}s", { seconds: roleDuration(p.style, role) })}
               </span>
               <button
                 className="rounded p-0.5 text-fg-muted hover:bg-surface-hover disabled:opacity-25"
-                disabled={(p.style.roles[role]?.duration ?? 8) >= 28}
+                disabled={roleDuration(p.style, role) >= 28}
                 aria-label={t("Lengthen {role}", { role: roleNames[role] })}
-                onClick={() =>
-                  duration(role, Math.min(28, (p.style.roles[role]?.duration ?? 8) + 4))
-                }
+                onClick={() => duration(role, Math.min(28, roleDuration(p.style, role) + 4))}
               >
                 <ChevronRight size={12} />
               </button>

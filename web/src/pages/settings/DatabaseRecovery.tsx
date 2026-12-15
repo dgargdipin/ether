@@ -4,14 +4,13 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ErrorPanel } from "../../components/feedback";
 import { t } from "../../i18n";
-import { apiFetch } from "../../lib/api";
+import { api, apiFetch } from "../../lib/api";
 import { formatDateTime, isPlainObject } from "../../lib/format";
 import { databaseHealth } from "../../lib/health";
 import { useAsync } from "../../lib/hooks";
 
 type Status = { value: unknown };
 
-/** Independent of navigation state: direct Backups links get the same diagnosis. */
 export function DatabaseRecovery() {
   const status = useAsync((signal) => apiFetch<Status>("/status/database", { signal }), []);
   const [checking, setChecking] = useState(false);
@@ -20,6 +19,13 @@ export function DatabaseRecovery() {
   const db = isPlainObject(value) ? value : {};
   const integrity = isPlainObject(db.integrity) ? db.integrity : {};
   const health = databaseHealth(value);
+  const awaitingCheck =
+    db.engine !== "postgres" && db.clustered === false && (!health || health.level === "unknown");
+  const schedule = useAsync(
+    (signal) => (awaitingCheck ? api.maintenanceStatus(signal) : Promise.resolve(null)),
+    [awaitingCheck],
+  );
+  const task = awaitingCheck && schedule.data?.tasks?.find(({ id }) => id === "database");
   const issue = db.clustered !== true && integrity.skipped !== true && integrity.ok === false;
   const findings = Array.isArray(integrity.findings)
     ? integrity.findings.filter((line): line is string => typeof line === "string")
@@ -42,7 +48,7 @@ export function DatabaseRecovery() {
       ? t("Checking…")
       : status.error || checkError || needsAttention
         ? t("Needs attention")
-        : healthy && db.clustered !== true
+        : healthy && db.clustered !== true && db.engine !== "postgres"
           ? t("Healthy")
           : (health?.summary ?? t("Not checked"));
   const checkedTitle = integrity.checked
@@ -73,6 +79,17 @@ export function DatabaseRecovery() {
               {label}
             </Badge>
           </span>
+          {!checking && task ? (
+            task.running ? (
+              <span className="text-sm text-fg-muted">{t("Checking…")}</span>
+            ) : task.nextRun ? (
+              <span className="text-sm text-fg-muted">
+                {t("Next check: {time} (when no one is watching)", {
+                  time: formatDateTime(task.nextRun),
+                })}
+              </span>
+            ) : null
+          ) : null}
           {db.clustered === false ? (
             <Button size="sm" variant="ghost" disabled={checking} onClick={() => void check()}>
               {checking ? t("Checking…") : t("Check again")}

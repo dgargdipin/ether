@@ -5,60 +5,56 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"golang.org/x/text/language"
 )
 
-var playbackPendingText = [...]struct{ finding, queued string }{
-	{"Finding a source…", "Waiting for the download service…"},
-	{"Quelle wird gesucht…", "Warten auf den Download-Dienst…"},
-	{"Buscando una fuente…", "Esperando al servicio de descargas…"},
-	{"Recherche d’une source…", "En attente du service de téléchargement…"},
-	{"Ricerca di una fonte…", "In attesa del servizio di download…"},
-	{"ソースを検索中…", "ダウンロードサービスの応答を待っています…"},
-	{"소스를 찾는 중…", "다운로드 서비스를 기다리는 중…"},
-	{"Een bron zoeken…", "Wachten op de downloadservice…"},
-	{"Leter etter en kilde…", "Venter på nedlastingstjenesten…"},
-	{"Wyszukiwanie źródła…", "Oczekiwanie na usługę pobierania…"},
-	{"Buscando uma fonte…", "Aguardando o serviço de download…"},
-	{"Поиск источника…", "Ожидание службы загрузки…"},
-	{"Letar efter en källa…", "Väntar på nedladdningstjänsten…"},
-	{"Kaynak aranıyor…", "İndirme hizmeti bekleniyor…"},
-	{"Пошук джерела…", "Очікування служби завантаження…"},
-	{"正在查找来源…", "正在等待下载服务…"},
-	{"正在尋找來源…", "正在等待下載服務…"},
-	{"Søger efter en kilde…", "Venter på downloadtjenesten…"},
-	{"Etsitään lähdettä…", "Odotetaan latauspalvelua…"},
-	{"Hledá se zdroj…", "Čeká se na službu stahování…"},
+var playbackPendingText = [...]string{
+	"Getting playback ready…",
+	"Wiedergabe wird vorbereitet…",
+	"Preparando la reproducción…",
+	"Préparation de la lecture…",
+	"Preparazione della riproduzione…",
+	"再生を準備中…",
+	"재생을 준비하는 중…",
+	"Afspelen wordt voorbereid…",
+	"Gjør klart for avspilling…",
+	"Przygotowywanie odtwarzania…",
+	"Preparando a reprodução…",
+	"Подготовка к воспроизведению…",
+	"Förbereder uppspelning…",
+	"Oynatma hazırlanıyor…",
+	"Підготовка до відтворення…",
+	"正在准备播放…",
+	"正在準備播放…",
+	"Gør klar til afspilning…",
+	"Valmistellaan toistoa…",
+	"Připravuje se přehrávání…",
 }
 
 // PlaybackPending describes a retryable media open while a source is being
-// found or a provider is downloading it. An unavailable source has no retry hint here.
+// found, downloaded or prepared for playback.
 func PlaybackPending(err error, languages ...string) (code, message string, seconds int) {
 	queued := errors.Is(err, core.ErrDownloadQueued)
+	gettingReady := errors.Is(err, core.ErrPrepareSlow)
 	switch {
 	case queued, errors.Is(err, core.ErrPreparing):
 		code, seconds = "preparing", core.PreparingRetrySeconds(err, 5)
-	case errors.Is(err, core.ErrPrepareSlow):
-		code, seconds = "preparation_pending", 2
+	case gettingReady:
+		// HTTP Retry-After carries whole seconds.
+		code, seconds = "preparation_pending", 1
 	case errors.Is(err, core.ErrEncoderPending):
 		return "encoder_pending", "Waiting for the previous stream to stop…", 1
 	default:
 		return "", "", 0
 	}
-	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
-	msg := playbackPendingText[locale]
-	if queued || errors.Is(err, core.ErrDownloadWaiting) {
-		// Keep the provider's queue position ("queued at TorBox behind 3
-		// active downloads") so the viewer knows why it is waiting.
-		if detail := core.DownloadQueuedDetail(err); detail != "" {
-			return code, strings.TrimSuffix(msg.queued, "…") + " (" + detail + ")…", seconds
-		}
-		return code, msg.queued, seconds
+	var override interface{ PlaybackPendingCode() string }
+	if errors.As(err, &override) {
+		code = override.PlaybackPendingCode()
 	}
-	return code, msg.finding, seconds
+	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+	return code, playbackPendingText[locale], seconds
 }
 
 // SetPlaybackRetry sets the media retry headers without choosing a response body.

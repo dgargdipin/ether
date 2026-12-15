@@ -2,108 +2,221 @@ package watchlist
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
+
+type plexWatchlistItem struct {
+	// Declare both keys so a lowercase guid never decodes into the external IDs.
+	PlexGUID  string `json:"guid"`
+	RatingKey string `json:"ratingKey"`
+	Key       string `json:"key"`
+	Type      string `json:"type"`
+	Guid      []struct {
+		ID string `json:"id"`
+	} `json:"Guid"`
+}
+
+type plexWatchlistPage struct {
+	Size      *int                `json:"size"`
+	TotalSize *int                `json:"totalSize"`
+	Metadata  []plexWatchlistItem `json:"Metadata"`
+}
+
+func (s *Service) plexWatchlistPage(ctx context.Context, token, path string) (*plexWatchlistPage, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.o.PlexBaseURL, "/")+path, nil)
+	if err != nil {
+		return nil, errors.New("Plex watchlist URL invalid")
+	}
+	req.Header.Set("X-Plex-Token", token)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Plex-Product", "Ether")
+	if s.o.ClientIdentifier != "" {
+		req.Header.Set("X-Plex-Client-Identifier", s.o.ClientIdentifier)
+	}
+	resp, err := s.o.Client.Do(req)
+	if err != nil {
+		return nil, errors.New("Plex watchlist request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound && strings.HasPrefix(path, "/library/metadata/") {
+		return nil, core.ErrNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Plex watchlist: HTTP %d (viewer account authorization may be required)", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if err != nil || len(data) > 4<<20 {
+		return nil, errors.New("Plex watchlist response unreadable or too large")
+	}
+	var envelope struct {
+		MediaContainer *plexWatchlistPage `json:"MediaContainer"`
+	}
+	if json.Unmarshal(data, &envelope) != nil || envelope.MediaContainer == nil {
+		return nil, errors.New("Plex watchlist response invalid")
+	}
+	return envelope.MediaContainer, nil
+}
 
 // plex uses only an account token supplied by the authenticated token source.
 // A server share token is not an account token and a friend has no implicit grant.
-func (s *Service) plex(ctx context.Context, token string) ([]core.Title, error) {
-	out := []core.Title{}
-	for start := 0; start < 2000; {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.o.PlexBaseURL, "/")+"/library/sections/watchlist/all?includeGuids=1&X-Plex-Container-Start="+strconv.Itoa(start)+"&X-Plex-Container-Size=100", nil)
+func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapshot, error) {
+	const pageSize, maxItems = 100, 2000
+	var snapshot core.WatchlistSnapshot
+	expected := -1
+	seen := map[string]bool{}
+	for snapshot.Observed < maxItems {
+		start := snapshot.Observed
+		limit := min(pageSize, maxItems-start)
+		page, err := s.plexWatchlistPage(ctx, token, "/library/sections/watchlist/all?includeGuids=1&X-Plex-Container-Start="+strconv.Itoa(start)+"&X-Plex-Container-Size="+strconv.Itoa(limit))
 		if err != nil {
-			return nil, errors.New("Plex watchlist URL invalid")
+			return snapshot, err
 		}
-		req.Header.Set("X-Plex-Token", token)
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("X-Plex-Product", "Ether")
-		if s.o.ClientIdentifier != "" {
-			req.Header.Set("X-Plex-Client-Identifier", s.o.ClientIdentifier)
+		n := len(page.Metadata)
+		snapshot.Observed += n
+		if n > limit || (page.Size != nil && *page.Size != n) ||
+			(page.Metadata == nil && page.Size == nil && page.TotalSize == nil) {
+			return snapshot, errors.New("Plex watchlist page size is invalid")
 		}
-		resp, err := s.o.Client.Do(req)
-		if err != nil {
-			return nil, errors.New("Plex watchlist request failed")
+		if page.TotalSize != nil {
+			if *page.TotalSize < 0 || (expected >= 0 && expected != *page.TotalSize) {
+				return snapshot, errors.New("Plex watchlist total changed")
+			}
+			expected = *page.TotalSize
 		}
-		data, e := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
-		resp.Body.Close()
-		if e != nil || len(data) > 4<<20 {
-			return nil, errors.New("Plex watchlist response unreadable or too large")
+		if expected >= 0 && (snapshot.Observed > expected || (n == 0 && start < expected)) {
+			return snapshot, errors.New("Plex watchlist did not match its reported total")
 		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("Plex watchlist: HTTP %d (viewer account authorization may be required)", resp.StatusCode)
+		for _, item := range page.Metadata {
+			identity := item.snapshotIdentity()
+			if identity == "" || seen[identity] {
+				return snapshot, errors.New("Plex watchlist item identity is missing or repeated")
+			}
+			seen[identity] = true
+			title, err := s.resolvePlexWatchlistItem(ctx, token, item)
+			if err != nil {
+				return snapshot, fmt.Errorf("Plex watchlist metadata: %w", err)
+			}
+			if title != nil {
+				snapshot.Titles = append(snapshot.Titles, *title)
+			}
 		}
-		var envelope struct {
-			MediaContainer *struct {
-				Size      int `json:"size"`
-				TotalSize int `json:"totalSize"`
-				Metadata  []struct {
-					// Discover returns both guid (the Plex identity) and Guid (external IDs).
-					// Declare both to prevent encoding/json's case-insensitive fallback
-					// from decoding the lowercase string into the external-ID slice.
-					PlexGUID string `json:"guid"`
-					Type     string `json:"type"`
-					Guid     []struct {
-						ID string `json:"id"`
-					} `json:"Guid"`
-				} `json:"Metadata"`
-			} `json:"MediaContainer"`
+		if snapshot.Observed == expected || (expected < 0 && n < limit) {
+			snapshot.Complete = true
+			return snapshot, nil
 		}
-		if json.Unmarshal(data, &envelope) != nil || envelope.MediaContainer == nil {
-			return nil, errors.New("Plex watchlist response invalid")
+	}
+	snapshot.Capped = true
+	return snapshot, nil
+}
+
+func (item plexWatchlistItem) metadataKey() string {
+	if key, ok := strings.CutPrefix(item.PlexGUID, "plex://"+item.Type+"/"); ok {
+		return key
+	}
+	if item.RatingKey != "" {
+		return item.RatingKey
+	}
+	path, _ := strings.CutPrefix(item.Key, "/library/metadata/")
+	return strings.TrimSuffix(path, "/children")
+}
+
+func (item plexWatchlistItem) snapshotIdentity() string {
+	if key := item.metadataKey(); key != "" {
+		return item.Type + "/plex/" + key
+	}
+	if item.PlexGUID != "" {
+		return item.PlexGUID
+	}
+	var identity string
+	for _, guid := range item.Guid {
+		if guid.ID != "" && (identity == "" || guid.ID < identity) {
+			identity = guid.ID
 		}
-		for _, m := range envelope.MediaContainer.Metadata {
-			for _, g := range m.Guid {
-				var t *core.Title
-				var e error
-				switch {
-				case strings.HasPrefix(g.ID, "tmdb://"):
-					id, err := strconv.ParseInt(strings.TrimPrefix(g.ID, "tmdb://"), 10, 64)
-					if err != nil || id <= 0 {
-						continue
-					}
-					key := core.MovieKey(id)
-					if m.Type == "show" {
-						key = core.ShowKey(id)
-					} else if m.Type != "movie" {
-						continue
-					}
-					t, e = s.o.Catalog.Get(ctx, key)
-				case strings.HasPrefix(g.ID, "imdb://"):
-					t, e = s.o.Catalog.ByExternalID(ctx, "imdb", strings.TrimPrefix(g.ID, "imdb://"))
-				default:
+	}
+	if identity != "" {
+		return item.Type + "/" + identity
+	}
+	return ""
+}
+
+// Discover can omit external IDs from the list even with includeGuids set.
+// Request only the missing metadata, with the same viewer's credentials.
+func (s *Service) resolvePlexWatchlistItem(ctx context.Context, token string, item plexWatchlistItem) (*core.Title, error) {
+	kind := core.MediaType(item.Type)
+	if kind != core.TypeMovie && kind != core.TypeShow {
+		return nil, nil
+	}
+	title, err := s.resolvePlexWatchlistGUIDs(ctx, kind, item)
+	if title != nil || err != nil {
+		return title, err
+	}
+	key := item.metadataKey()
+	if len(key) != 24 {
+		return nil, nil
+	}
+	if _, err := hex.DecodeString(key); err != nil {
+		return nil, nil
+	}
+	page, err := s.plexWatchlistPage(ctx, token, "/library/metadata/"+key+"?includeGuids=1")
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(page.Metadata) != 1 || page.Metadata[0].Type != item.Type {
+		return nil, nil
+	}
+	return s.resolvePlexWatchlistGUIDs(ctx, kind, page.Metadata[0])
+}
+
+func (s *Service) resolvePlexWatchlistGUIDs(ctx context.Context, kind core.MediaType, item plexWatchlistItem) (*core.Title, error) {
+	for _, guid := range item.Guid {
+		source, id, ok := strings.Cut(guid.ID, "://")
+		if !ok || id == "" {
+			continue
+		}
+		var title *core.Title
+		var err error
+		switch source {
+		case "tmdb":
+			tmdbID, parseErr := strconv.ParseInt(id, 10, 64)
+			if parseErr != nil || tmdbID <= 0 {
+				continue
+			}
+			key := core.MovieKey(tmdbID)
+			if kind == core.TypeShow {
+				key = core.ShowKey(tmdbID)
+			}
+			title, err = s.o.Catalog.Get(ctx, key)
+		case "imdb", "tvdb":
+			if source == "tvdb" {
+				if tvdbID, parseErr := strconv.ParseInt(id, 10, 64); parseErr != nil || tvdbID <= 0 {
 					continue
 				}
-				if e != nil && !errors.Is(e, core.ErrNotFound) {
-					// A metadata outage cannot turn a real upstream entry into
-					// an authoritative removal from the viewer's watchlist.
-					return nil, fmt.Errorf("Plex watchlist metadata: %w", e)
-				}
-				if e == nil && t != nil {
-					out = append(out, *t)
-					break
-				}
+			}
+			if catalog, ok := s.o.Catalog.(typedExternalCatalog); ok {
+				title, err = catalog.ByExternalIDForType(ctx, source, id, kind)
+			}
+			if title == nil && (err == nil || errors.Is(err, core.ErrNotFound)) {
+				title, err = s.o.Catalog.ByExternalID(ctx, source, id)
 			}
 		}
-		n := len(envelope.MediaContainer.Metadata)
-		total := envelope.MediaContainer.TotalSize
-		if total > 0 {
-			if start+n >= total {
-				return out, nil
-			}
-			if n == 0 {
-				return nil, errors.New("Plex watchlist ended before its reported total")
-			}
-		} else if n < 100 {
-			return out, nil
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return nil, err
 		}
-		start += n
+		if err == nil && title != nil && title.Type == kind {
+			return title, nil
+		}
 	}
-	return nil, errors.New("Plex watchlist exceeds 2000-item safety limit; previous snapshot preserved")
+	return nil, nil
 }

@@ -23,6 +23,7 @@ export function Kpi({
   icon,
   tone = "primary",
   className,
+  wrap = false,
 }: {
   label: string;
   value: ReactNode;
@@ -30,6 +31,7 @@ export function Kpi({
   icon?: ReactNode;
   tone?: KpiTone;
   className?: string;
+  wrap?: boolean;
 }) {
   return (
     <div
@@ -40,10 +42,22 @@ export function Kpi({
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="truncate text-xs font-semibold uppercase tracking-wider text-fg-subtle">
+          <div
+            className={cn(
+              "text-xs font-semibold uppercase tracking-wider text-fg-subtle",
+              wrap ? "hyphens-auto wrap-normal" : "truncate",
+            )}
+          >
             {label}
           </div>
-          <div className="mt-3 truncate text-2xl font-semibold tabular-nums text-fg">{value}</div>
+          <div
+            className={cn(
+              "mt-3 text-2xl font-semibold tabular-nums text-fg",
+              wrap ? "hyphens-auto wrap-normal" : "truncate",
+            )}
+          >
+            {value}
+          </div>
           {/* The detail line is always reserved, so every KPI row is at least the same height. */}
           <div className="mt-1 min-h-4 text-xs leading-snug text-fg-muted">{detail}</div>
         </div>

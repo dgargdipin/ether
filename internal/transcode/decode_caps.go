@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // decodeCapabilities is independent of encoder support. Unknown means software
@@ -80,6 +81,7 @@ type decodeProbeCache struct {
 	pendingLogged        map[decodeKey]bool
 	db                   *sql.DB
 	log                  *slog.Logger
+	onChange             func()
 	build                string
 	buildOnce            sync.Once
 	node, etherVersion   string
@@ -91,7 +93,10 @@ type decodeProbeCache struct {
 	retries              map[decodeKey]capabilityRetry
 	lastConfirmation     map[decodeKey]time.Time
 	toneRevision         uint64
+	freshToneRevision    uint64
 	force                map[decodeKey]bool
+	retestAll            bool
+	skipStored           map[decodeKey]bool
 	queue                []decodeKey
 	running              bool
 	ctx                  context.Context
@@ -200,12 +205,61 @@ func (c *decodeProbeCache) retryExpired() {
 	}
 }
 
-func (c *decodeProbeCache) retest() {
+func (c *decodeProbeCache) knownDecodeKeys(hw core.HWAccel) []decodeKey {
+	if c == nil {
+		return nil
+	}
+	device := hw.Device
+	if hw.Name == AccelVAAPI && device == "" {
+		device = DefaultVAAPIDevice
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var keys []decodeKey
+	seen := make(map[decodeKey]bool)
+	add := func(k decodeKey) {
+		if k.operation == "" && k.accel == hw.Name && k.device == device && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
 	for k := range c.results {
+		add(k)
+	}
+	for k := range c.pending {
+		add(k)
+	}
+	return keys
+}
+
+func (c *decodeProbeCache) enqueueForce(keys ...decodeKey) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, k := range keys {
 		c.enqueueLocked(k, true)
 	}
+}
+
+func (c *decodeProbeCache) useStoredResult(k decodeKey, force bool) bool {
+	if force {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.retestAll {
+		return true
+	}
+	if c.skipStored == nil {
+		c.skipStored = make(map[decodeKey]bool)
+	}
+	if c.skipStored[k] {
+		return true
+	}
+	c.skipStored[k] = true
+	return false
 }
 
 func (c *decodeProbeCache) route(hw core.HWAccel, v *core.StreamInfo) string {
@@ -254,7 +308,7 @@ func (c *decodeProbeCache) work() {
 		var ok, known bool
 		var reason string
 		var retry capabilityRetry
-		if !force {
+		if c.useStoredResult(k, force) {
 			ok, reason, retry, known = c.loadResult(k)
 		}
 		if !known {
@@ -283,9 +337,13 @@ func (c *decodeProbeCache) work() {
 			}
 		}
 		c.mu.Lock()
-		if c.ctx.Err() == nil {
+		published := c.ctx.Err() == nil
+		if published {
 			if k.operation != "" && (c.results[k] != ok || (ok && capabilityMethod(c.reasons[k]) != capabilityMethod(reason))) {
 				c.toneRevision++
+				if _, previouslyKnown := c.results[k]; !known || previouslyKnown {
+					c.freshToneRevision++
+				}
 			}
 			c.results[k], c.reasons[k] = ok, reason
 			if ok {
@@ -298,7 +356,11 @@ func (c *decodeProbeCache) work() {
 		close(c.pending[k])
 		delete(c.pending, k)
 		delete(c.force, k)
+		onChange := c.onChange
 		c.mu.Unlock()
+		if published && onChange != nil {
+			onChange()
+		}
 	}
 }
 
@@ -421,17 +483,19 @@ func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 	detail := ""
 	run := func(args []string) bool {
 		var stderr bytes.Buffer
-		err := c.runner.Run(ctx, Command{Path: c.ffmpeg, Args: append([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output", "-threads", "1", "-filter_threads", "1"}, args...), Stderr: &stderr, Background: true})
+		err := c.runner.Run(ctx, Command{Path: c.ffmpeg, Args: append([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output", "-threads", "1", "-filter_threads", "1"}, args...), Stderr: &stderr, Background: true, hardwareProbe: true})
 		detail = strings.TrimSpace(stderr.String())
 		if len(detail) > 500 {
-			detail = detail[:500]
+			detail = textclip.Bytes(detail, 500)
 		}
 		if err != nil && detail == "" {
 			detail = err.Error()
 		}
 		return err == nil && (contains(args, "libsvtav1") || probeStderrClean(stderr.String()))
 	}
-	args := []string{"-f", "lavfi", "-i", "color=size=128x128:rate=25,format=" + pixel, "-frames:v", "2", "-an", "-c:v", enc, "-threads", "1", "-pix_fmt", pixel, "-profile:v", profile}
+	// 256x256 clears every hardware decoder's minimum frame size; NVDEC
+	// rejects HEVC narrower than 144 pixels.
+	args := []string{"-f", "lavfi", "-i", "color=size=256x256:rate=25,format=" + pixel, "-frames:v", "2", "-an", "-c:v", enc, "-threads", "1", "-pix_fmt", pixel, "-profile:v", profile}
 	switch enc {
 	case "libx264":
 		args = append(args, "-preset", "ultrafast")
@@ -515,10 +579,7 @@ func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 			args = append(args, "-hwaccel_device", k.device)
 		}
 	}
-	download := "nv12"
-	if pixel == "yuv420p10le" {
-		download = "p010le"
-	}
+	download := hwDownloadFormat(k)
 	// hwdownload requires actual hardware frames: a successful software fallback
 	// into the null muxer alone would otherwise falsely report support.
 	args = append(args, "-i", sample, "-frames:v", "2", "-an", "-vf", "hwdownload,format="+download, "-f", "null", "-")
@@ -538,8 +599,20 @@ func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 	return false, decodeFailurePrefix + detail
 }
 
+// hwDownloadFormat is the system-memory format the decode probe downloads
+// a source's hardware frames to.
+func hwDownloadFormat(k decodeKey) string {
+	if _, pixel, _ := decodeSample(k); pixel == "yuv420p10le" {
+		return "p010le"
+	}
+	if k.depth > 8 || k.pixel == "yuv420p10le" || k.pixel == "p010le" {
+		return "p010le"
+	}
+	return "nv12"
+}
+
 func decodeInitFailure(stderr string, spec runSpec) bool {
-	if spec.SoftwareDecode || !spec.usesHW() {
+	if spec.SoftwareDecode || !spec.usesHardwarePipeline() {
 		return false
 	}
 	l := strings.ToLower(stderr)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,6 +60,7 @@ const SpecGuide = `- name (short, like a streaming-service row title), descripti
      When suitability for children or a family audience is requested, always apply a contentRating ceiling based on the youngest age mentioned. Default to PG for families or elementary-school children when no stricter limit is requested. Use G or TV-Y for very young children. Do not treat Family or Animation as a substitute for an age limit. Use match all for a ceiling that applies to every title. If other rules must use match any, put a contentRating notIn rule in exclude, listing all allowed ratings (e.g. G and PG for a PG ceiling). Exclude unrated titles for these requests. Keep the age limit through refinements. Require Animation or Family and exclude Reality, Talk, News and Soap.
   year, decade (e.g. 1980), rating (TMDB 0-10), votes (vote count), popularity, runtime (minutes)
      ops: gte, lte, between ([lo, hi]), is
+     When adding a rating condition, include {"field":"votes","op":"gte","value":100} unless the group already has a votes condition. In match any or exclude, pair the rating and its votes condition in {"field":"group","op":"is","value":[<rating condition>,<votes condition>]} so both must match.
   released, latestEpisode (TV), latestSeasonPremiere (TV): ops within ("90d", "2y") or gte/lte/between with "YYYY-MM-DD" or offsets like "-30d", "+90d"
   watched, inProgress: op is, value true/false (per viewer)
 - sort: popularity | rating | released | title | random | personal; sortDesc: true for highest/newest first
@@ -78,7 +80,7 @@ func (s *Service) Generate(ctx context.Context, prompt, mediaType string) (*core
 		return nil, "", &ValidationError{Fields: map[string]string{"prompt": "describe the collection you want"}}
 	}
 	if len(prompt) > 1000 {
-		prompt = prompt[:1000]
+		prompt = textclip.Bytes(prompt, 1000)
 	}
 	user := "Request: " + prompt + "\nToday is " + s.now().Format("2006-01-02") + "."
 	switch mediaType {
@@ -110,9 +112,20 @@ func (s *Service) Generate(ctx context.Context, prompt, mediaType string) (*core
 // validated spec without calling a model: lists and URLs are dropped, names
 // are resolved to TMDB ids. notes say what was changed or dropped.
 func (s *Service) Draft(ctx context.Context, raw, mediaType string) (*core.CollectionSpec, []string, error) {
+	choice, scoped := ctx.Value(describeScopeKey{}).(core.CollectionSpec)
+	if scoped {
+		mediaType = choice.MediaType
+	}
 	sp, _, notes, err := s.parseDraft(ctx, raw, mediaType)
 	if err != nil {
 		return nil, nil, err
+	}
+	if scoped {
+		sp.ContentScope = slices.Clone(choice.ContentScope)
+		s.normalizeScope(ctx, sp)
+		if err := s.validate(sp); err != nil {
+			return nil, nil, err
+		}
 	}
 	return sp, notes, nil
 }
@@ -240,8 +253,8 @@ func (s *Service) parseDraft(ctx context.Context, content, mediaType string) (*c
 		}
 		return out
 	}
-	sp.Rules = convertRules(d.Rules, "rule")
-	sp.Exclude = convertRules(d.Exclude, "exclusion")
+	sp.Rules = withDraftRatingVotes(convertRules(d.Rules, "rule"), sp.Match)
+	sp.Exclude = withDraftRatingVotes(convertRules(d.Exclude, "exclusion"), MatchAny)
 	applyDescribeAudience(ctx, &sp)
 	Normalize(&sp)
 
@@ -283,6 +296,33 @@ func (s *Service) parseDraft(ctx context.Context, content, mediaType string) (*c
 		return nil, "", nil, err
 	}
 	return &sp, strings.TrimSpace(explanation), notes, nil
+}
+
+// withDraftRatingVotes runs only on generated drafts. Saved rules and manual
+// previews keep exactly the conditions the owner supplied.
+func withDraftRatingVotes(rules []core.CollectionRule, match string) []core.CollectionRule {
+	hasVotes := slices.ContainsFunc(rules, func(r core.CollectionRule) bool { return r.Field == "votes" })
+	votes := core.CollectionRule{Field: "votes", Op: "gte", Value: json.RawMessage("100")}
+	out := make([]core.CollectionRule, 0, len(rules))
+	for _, r := range rules {
+		switch {
+		case r.Field == "group":
+			// The group and its JSON have already passed compileRule.
+			var children []core.CollectionRule
+			_ = json.Unmarshal(r.Value, &children)
+			r.Value, _ = json.Marshal(withDraftRatingVotes(children, MatchAll))
+			out = append(out, r)
+		case r.Field != "rating" || hasVotes:
+			out = append(out, r)
+		case match == MatchAll:
+			out = append(out, r, votes)
+			hasVotes = true
+		default:
+			value, _ := json.Marshal([]core.CollectionRule{r, votes})
+			out = append(out, core.CollectionRule{Field: "group", Op: "is", Value: value})
+		}
+	}
+	return out
 }
 
 // resolveRuleValue rewrites name values of entity rules (person, keyword,

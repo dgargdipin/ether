@@ -20,7 +20,7 @@ func TestProgressHeldWhileDatabaseDown(t *testing.T) {
 	s := New(db, Options{Now: func() time.Time { return clock }, Availability: avail})
 	defer s.Close(context.Background())
 	var events []Event
-	s.Subscribe(func(ev Event) { events = append(events, ev) })
+	flush, _ := subscribeTest(t, s, func(ev Event) { events = append(events, ev) })
 	key, dur := core.MovieKey(7), 100*time.Minute
 
 	avail.Fail(syscall.ECONNREFUSED)
@@ -52,6 +52,7 @@ func TestProgressHeldWhileDatabaseDown(t *testing.T) {
 	if ws.ViewOffset != 30*time.Minute || !ws.LastViewedAt.Equal(reported) {
 		t.Fatalf("after recovery %+v (want 30m at %v)", ws, reported)
 	}
+	flush()
 	if len(events) == 0 || events[0].Kind != EventProgress || !events[0].At.Equal(reported) {
 		t.Fatalf("events %+v", events)
 	}
@@ -61,16 +62,16 @@ func TestMergeProgressKeepsCompletion(t *testing.T) {
 	dur := 100 * time.Minute
 	done := progressWrite{offset: 95 * time.Minute, duration: dur, state: "stopped"}
 	rewind := progressWrite{offset: 5 * time.Minute, duration: dur, state: "playing"}
-	m := mergeProgress(done, rewind)
+	m := mergeProgress(done, rewind, 0)
 	if m.offset != rewind.offset || m.before == nil || m.before.offset != done.offset {
 		t.Fatalf("merge %+v", m)
 	}
-	m2 := mergeProgress(m, progressWrite{offset: 6 * time.Minute, duration: dur})
+	m2 := mergeProgress(m, progressWrite{offset: 6 * time.Minute, duration: dur}, 0)
 	if m2.before == nil || m2.before.offset != done.offset {
 		t.Fatal("completion lost on a further merge")
 	}
-	if m3 := mergeProgress(m2, progressWrite{offset: 99 * time.Minute, duration: dur}); m3.before != nil {
-		t.Fatal("a completing write needs no carried completion")
+	if m3 := mergeProgress(m2, progressWrite{offset: 99 * time.Minute, duration: dur}, 0); m3.before == nil || m3.before.offset != m2.offset {
+		t.Fatal("a completing write needs the preceding resume")
 	}
 
 	// Applying the merged write counts the viewing and keeps the rewind.

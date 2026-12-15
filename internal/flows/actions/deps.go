@@ -6,14 +6,17 @@ package actions
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/flows"
+	"github.com/braedonsaunders/ether/internal/jsonvalue"
 	"github.com/braedonsaunders/ether/internal/notify"
 )
 
@@ -382,6 +385,12 @@ func paramInt(params map[string]any, key string, def int) (int, bool, error) {
 		return int(x), true, nil
 	case float64:
 		return int(x), true, nil
+	case json.Number:
+		n, ok := jsonvalue.TruncInt64(x)
+		if !ok || int64(int(n)) != n {
+			return def, true, fmt.Errorf("parameter %q must be an integer", key)
+		}
+		return int(n), true, nil
 	case string:
 		s := strings.TrimSpace(x)
 		if s == "" {
@@ -409,6 +418,12 @@ func paramInt64(params map[string]any, key string, def int64) (int64, bool, erro
 		return x, true, nil
 	case float64:
 		return int64(x), true, nil
+	case json.Number:
+		n, ok := jsonvalue.TruncInt64(x)
+		if !ok {
+			return def, true, fmt.Errorf("parameter %q must be an integer", key)
+		}
+		return int64(n), true, nil
 	case string:
 		s := strings.TrimSpace(x)
 		if s == "" {
@@ -466,15 +481,15 @@ func parseHumanDuration(raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("empty duration")
 	}
 	if strings.HasSuffix(s, "d") && !strings.ContainsAny(s[:len(s)-1], "hmsw") {
-		n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
-		if err != nil || n <= 0 {
+		n, err := strconv.ParseInt(strings.TrimSuffix(s, "d"), 10, 64)
+		if err != nil || n <= 0 || n > math.MaxInt64/int64(24*time.Hour) {
 			return 0, fmt.Errorf("invalid day duration %q", raw)
 		}
 		return time.Duration(n) * 24 * time.Hour, nil
 	}
 	if strings.HasSuffix(s, "w") && !strings.ContainsAny(s[:len(s)-1], "hmsd") {
-		n, err := strconv.Atoi(strings.TrimSuffix(s, "w"))
-		if err != nil || n <= 0 {
+		n, err := strconv.ParseInt(strings.TrimSuffix(s, "w"), 10, 64)
+		if err != nil || n <= 0 || n > math.MaxInt64/int64(7*24*time.Hour) {
 			return 0, fmt.Errorf("invalid week duration %q", raw)
 		}
 		return time.Duration(n) * 7 * 24 * time.Hour, nil

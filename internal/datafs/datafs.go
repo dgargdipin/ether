@@ -81,6 +81,14 @@ func SQLiteUnsafe(info Info) string {
 	return ""
 }
 
+// SQLiteNeedsRollbackJournal reports whether to avoid mapped database pages
+// and the WAL shared-memory index on a host share or FUSE filesystem. Callers
+// still reject filesystems flagged by SQLiteUnsafe before opening a database.
+func SQLiteNeedsRollbackJournal(info Info) bool {
+	return dockerDesktopShare(info.Type) || strings.HasPrefix(info.Type, "fuse") ||
+		info.Type == "macfuse" || info.Type == "osxfuse"
+}
+
 // HintKind classifies what to change for a filesystem Ether cannot fully
 // trust: "unraid", "docker-desktop", "network", "fuse", or "" when there is
 // nothing specific to say. The console translates by kind.

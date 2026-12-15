@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -13,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,10 +57,8 @@ var velaPWAIconPaths = map[string]string{
 }
 
 type velaShellKey struct {
-	dir         string
 	file        string
-	modTime     int64
-	size        int64
+	source      [sha256.Size]byte
 	name        string
 	iconVersion string
 	iconIsSVG   bool
@@ -78,7 +74,6 @@ type velaShellDoc struct {
 	etag        string
 	body        []byte
 	isSVG       bool
-	modTime     time.Time
 }
 
 var (
@@ -92,8 +87,7 @@ func VelaReady(dir string) bool {
 	if dir == "" {
 		return false
 	}
-	s, e := os.Stat(filepath.Join(dir, "index.html"))
-	return e == nil && !s.IsDir()
+	return launchFileReady(dir)
 }
 
 // ServeVela serves the installed build with SPA deep-link fallback and default branding.
@@ -142,8 +136,8 @@ func ServeVelaWithBrand(w http.ResponseWriter, r *http.Request, dir string, bran
 	}
 	defer f.Close()
 	if rel == "" || rel == "index.html" {
-		if info, err := f.Stat("index.html"); err == nil && info.Mode().IsRegular() {
-			serveBrandedVelaDoc(w, r, f, dir, "index.html", info, brand)
+		if info, err := f.Stat("index.html"); err == nil && usableLaunchFile(info) {
+			serveBrandedVelaDoc(w, r, f, "index.html", brand)
 			return
 		}
 		http.Error(w, "Vela client is unavailable", 503)
@@ -160,7 +154,7 @@ func ServeVelaWithBrand(w http.ResponseWriter, r *http.Request, dir string, bran
 		}
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Service-Worker-Allowed", basePath)
-		serveStaticVelaFile(w, r, f, rel, s)
+		serveStaticVelaFile(w, r, f, rel)
 		return
 	}
 	// Branded or release PWA icons: always served with no-cache and ETag.
@@ -177,7 +171,9 @@ func ServeVelaWithBrand(w http.ResponseWriter, r *http.Request, dir string, bran
 			}
 		}
 		if e == nil && s.Mode().IsRegular() {
-			serveReleaseIcon(w, r, f, dir, rel, s, fallbackCT)
+			w.Header().Set("Content-Type", fallbackCT)
+			setVelaDocumentHeaders(w, fallbackCT == "image/svg+xml")
+			serveStaticVelaFile(w, r, f, rel)
 			return
 		}
 		http.NotFound(w, r)
@@ -195,40 +191,70 @@ func ServeVelaWithBrand(w http.ResponseWriter, r *http.Request, dir string, bran
 	}
 	if indexPath != "" {
 		if info, err := f.Stat(indexPath); err == nil && info.Mode().IsRegular() {
-			serveStaticVelaFile(w, r, f, indexPath, info)
+			if s.IsDir() && !strings.HasSuffix(rel, "/") {
+				target := url.URL{Path: basePath + "/" + rel + "/", RawQuery: r.URL.RawQuery, ForceQuery: r.URL.ForceQuery}
+				w.Header().Set("Cache-Control", veladist.CacheControlRevalidate)
+				http.Redirect(w, r, target.String(), http.StatusPermanentRedirect)
+				return
+			}
+			serveStaticVelaFile(w, r, f, indexPath)
 			return
 		}
 	}
 	if rel == "manifest.webmanifest" || rel == "manifest.json" {
 		if e == nil && s.Mode().IsRegular() {
-			serveBrandedVelaDoc(w, r, f, dir, rel, s, brand)
+			serveBrandedVelaDoc(w, r, f, rel, brand)
 			return
 		}
-		if rel == "manifest.webmanifest" {
-			serveFallbackVelaManifest(w, r, brand)
-			return
-		}
-	}
-	if e == nil && s.Mode().IsRegular() {
-		serveStaticVelaFile(w, r, f, rel, s)
+		serveFallbackVelaManifest(w, r, brand)
 		return
 	}
-	if info, err := f.Stat("index.html"); err == nil && info.Mode().IsRegular() {
-		serveBrandedVelaDoc(w, r, f, dir, "index.html", info, brand)
+	if e == nil && s.Mode().IsRegular() {
+		serveStaticVelaFile(w, r, f, rel)
+		return
+	}
+	if velaSubresource(r, rel) {
+		w.Header().Set("Cache-Control", veladist.CacheControlRevalidate)
+		http.NotFound(w, r)
+		return
+	}
+	if info, err := f.Stat("index.html"); err == nil && usableLaunchFile(info) {
+		serveBrandedVelaDoc(w, r, f, "index.html", brand)
 		return
 	}
 	http.Error(w, "Vela client is unavailable", 503)
 }
 
+func velaSubresource(r *http.Request, rel string) bool {
+	switch r.Header.Get("Sec-Fetch-Dest") {
+	case "", "empty", "document", "frame", "iframe":
+	default:
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(rel)) {
+	case ".js", ".mjs", ".css", ".map", ".json", ".webmanifest", ".wasm",
+		".html", ".htm", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ico",
+		".avif", ".woff", ".woff2", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg",
+		".vtt", ".txt", ".bin", ".zip", ".apk":
+		return true
+	}
+	return false
+}
+
 const maxVelaContentETagBytes = 2 << 20
 
-func serveStaticVelaFile(w http.ResponseWriter, r *http.Request, root *os.Root, rel string, info os.FileInfo) {
+func serveStaticVelaFile(w http.ResponseWriter, r *http.Request, root *os.Root, rel string) {
 	file, err := root.Open(rel)
 	if err != nil {
 		http.Error(w, "Vela client is unavailable", 503)
 		return
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		http.Error(w, "Vela client is unavailable", 503)
+		return
+	}
 
 	cc := veladist.StaticCacheControl(rel)
 	w.Header().Set("Cache-Control", cc)
@@ -239,19 +265,36 @@ func serveStaticVelaFile(w http.ResponseWriter, r *http.Request, root *os.Root, 
 	}
 
 	var content io.ReadSeeker = file
-	if cc == veladist.CacheControlRevalidate && info.Size() <= maxVelaContentETagBytes {
+	var digest []byte
+	if info.Size() <= maxVelaContentETagBytes {
 		raw, err := io.ReadAll(file)
 		if err != nil {
 			http.Error(w, "Vela client is unavailable", 503)
 			return
 		}
 		sum := sha256.Sum256(raw)
-		w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:16])+`"`)
+		digest = sum[:]
 		content = bytes.NewReader(raw)
 	} else {
-		w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, info.Size(), info.ModTime().UnixNano()))
+		hash := sha256.New()
+		if _, err := io.Copy(hash, file); err != nil {
+			http.Error(w, "Vela client is unavailable", 503)
+			return
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			http.Error(w, "Vela client is unavailable", 503)
+			return
+		}
+		digest = hash.Sum(nil)
 	}
-	http.ServeContent(w, r, info.Name(), info.ModTime(), content)
+	w.Header().Set("ETag", velaETag(digest))
+	// Dates cannot validate files that can be replaced while retaining their
+	// original timestamp.
+	http.ServeContent(w, r, info.Name(), time.Time{}, content)
+}
+
+func velaETag(digest []byte) string {
+	return `"` + hex.EncodeToString(digest[:16]) + `"`
 }
 
 func velaStaticContentType(rel string) string {
@@ -277,109 +320,45 @@ func velaStaticContentType(rel string) string {
 	return ""
 }
 
-func serveReleaseIcon(w http.ResponseWriter, r *http.Request, root *os.Root, dir, file string, info os.FileInfo, contentType string) {
-	key := velaShellKey{
-		dir:     dir,
-		file:    file,
-		modTime: info.ModTime().UnixNano(),
-		size:    info.Size(),
-	}
-	velaShellMu.Lock()
-	doc, ok := velaShellCache[key]
-	velaShellMu.Unlock()
-
-	if !ok {
-		fh, err := root.Open(file)
-		if err != nil {
-			http.Error(w, "Vela client is unavailable", 503)
-			return
-		}
-		raw, err := io.ReadAll(fh)
-		_ = fh.Close()
-		if err != nil {
-			http.Error(w, "Vela client is unavailable", 503)
-			return
-		}
-		sum := sha256.Sum256(raw)
-		doc = velaShellDoc{
-			contentType: contentType,
-			etag:        `"` + hex.EncodeToString(sum[:16]) + `"`,
-			body:        raw,
-			isSVG:       contentType == "image/svg+xml",
-			modTime:     info.ModTime(),
-		}
-		velaShellMu.Lock()
-		if len(velaShellCache) >= 64 {
-			clear(velaShellCache)
-		}
-		velaShellCache[key] = doc
-		velaShellMu.Unlock()
-	}
-
-	writeNoCacheDoc(w, r, doc)
-}
-
 func serveFallbackVelaManifest(w http.ResponseWriter, r *http.Request, brand VelaBrand) {
 	basePath := velaBasePath(brand)
 	base := []byte(`{"id":"/vela","name":"Vela","short_name":"Vela","start_url":"/vela","scope":"/vela","display":"standalone","theme_color":"#090B0E","background_color":"#090B0E"}`)
 	patched := patchVelaManifest(base, strings.TrimSpace(brand.AppName), brand.IconVersion != "", basePath)
-	sum := sha256.Sum256(append(append([]byte(nil), patched...), ("\x00" + brand.IconVersion)...))
+
 	writeNoCacheDoc(w, r, velaShellDoc{
 		contentType: "application/manifest+json; charset=utf-8",
-		etag:        `"` + hex.EncodeToString(sum[:16]) + `"`,
+		etag:        velaBrandedETag(patched, brand.IconVersion),
 		body:        patched,
 	})
 }
 
-func serveBrandedVelaDoc(w http.ResponseWriter, r *http.Request, root *os.Root, dir, file string, info os.FileInfo, brand VelaBrand) {
-	appName := strings.TrimSpace(brand.AppName)
-	basePath := velaBasePath(brand)
+func serveBrandedVelaDoc(w http.ResponseWriter, r *http.Request, root *os.Root, file string, brand VelaBrand) {
+	raw, err := root.ReadFile(file)
+	if err != nil {
+		http.Error(w, "Vela client is unavailable", 503)
+		return
+	}
 	key := velaShellKey{
-		dir:         dir,
 		file:        file,
-		modTime:     info.ModTime().UnixNano(),
-		size:        info.Size(),
-		name:        appName,
+		source:      sha256.Sum256(raw),
+		name:        strings.TrimSpace(brand.AppName),
 		iconVersion: brand.IconVersion,
 		iconIsSVG:   brand.IconIsSVG,
-		basePath:    basePath,
+		basePath:    velaBasePath(brand),
 	}
 	velaShellMu.Lock()
 	doc, ok := velaShellCache[key]
 	velaShellMu.Unlock()
 
 	if !ok {
-		fh, err := root.Open(file)
-		if err != nil {
-			http.Error(w, "Vela client is unavailable", 503)
-			return
-		}
-		raw, err := io.ReadAll(fh)
-		_ = fh.Close()
-		if err != nil {
-			http.Error(w, "Vela client is unavailable", 503)
-			return
-		}
-		var patched []byte
-		var ct string
 		if file == "index.html" {
-			ct = "text/html; charset=utf-8"
-			patched = patchVelaHTML(raw, appName, brand.IconVersion != "", brand.IconIsSVG, basePath)
+			doc.contentType = "text/html; charset=utf-8"
+			doc.body = patchVelaHTML(raw, key.name, key.iconVersion != "", key.iconIsSVG, key.basePath)
 		} else {
-			ct = "application/manifest+json; charset=utf-8"
-			patched = patchVelaManifest(raw, appName, brand.IconVersion != "", basePath)
+			doc.contentType = "application/manifest+json; charset=utf-8"
+			doc.body = patchVelaManifest(raw, key.name, key.iconVersion != "", key.basePath)
 		}
-		hashInput := make([]byte, 0, len(patched)+1+len(brand.IconVersion))
-		hashInput = append(hashInput, patched...)
-		hashInput = append(hashInput, 0)
-		hashInput = append(hashInput, brand.IconVersion...)
-		sum := sha256.Sum256(hashInput)
-		doc = velaShellDoc{
-			contentType: ct,
-			etag:        `"` + hex.EncodeToString(sum[:16]) + `"`,
-			body:        patched,
-			modTime:     info.ModTime(),
-		}
+		doc.etag = velaBrandedETag(doc.body, key.iconVersion)
 		velaShellMu.Lock()
 		if len(velaShellCache) >= 64 {
 			clear(velaShellCache)
@@ -387,32 +366,29 @@ func serveBrandedVelaDoc(w http.ResponseWriter, r *http.Request, root *os.Root, 
 		velaShellCache[key] = doc
 		velaShellMu.Unlock()
 	}
-
 	writeNoCacheDoc(w, r, doc)
+}
+
+func velaBrandedETag(body []byte, iconVersion string) string {
+	hash := sha256.New()
+	_, _ = io.WriteString(hash, iconVersion)
+	_, _ = hash.Write([]byte{0})
+	_, _ = hash.Write(body)
+	return velaETag(hash.Sum(nil))
 }
 
 func writeNoCacheDoc(w http.ResponseWriter, r *http.Request, doc velaShellDoc) {
 	w.Header().Set("Content-Type", doc.contentType)
 	w.Header().Set("Cache-Control", veladist.CacheControlRevalidate)
 	w.Header().Set("ETag", doc.etag)
-	if !doc.modTime.IsZero() {
-		w.Header().Set("Last-Modified", doc.modTime.UTC().Format(http.TimeFormat))
-	}
+	setVelaDocumentHeaders(w, doc.isSVG)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(doc.body))
+}
+
+func setVelaDocumentHeaders(w http.ResponseWriter, isSVG bool) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if doc.isSVG {
+	if isSVG {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
-	}
-	for _, candidate := range strings.Split(r.Header.Get("If-None-Match"), ",") {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == doc.etag {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(doc.body)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(doc.body)
 	}
 }
 
@@ -446,13 +422,13 @@ func patchVelaHTML(raw []byte, appName string, hasCustomIcon, iconIsSVG bool, ba
 	if appName != "" {
 		out = patchVelaHTMLTitle(out, appName)
 	}
-	if hasCustomIcon && !iconIsSVG {
-		out = patchVelaHTMLFavicon(out, basePath)
-	}
 	if basePath != "" && basePath != "/vela" {
 		escaped := html.EscapeString(basePath)
 		out = bytes.ReplaceAll(out, []byte(`href="/vela/`), []byte(`href="`+escaped+`/`))
 		out = bytes.ReplaceAll(out, []byte(`src="/vela/`), []byte(`src="`+escaped+`/`))
+	}
+	if hasCustomIcon && !iconIsSVG {
+		out = patchVelaHTMLFavicon(out, basePath)
 	}
 	return out
 }

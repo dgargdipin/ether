@@ -23,6 +23,8 @@ func DetailRows(ctx context.Context, viewer *core.User, key core.RatingKey, limi
 			out = append(out, RankedCandidate{ID: "tv.upnext", Purpose: core.RowPurpose("nextUp"), Title: "Up Next", Type: core.TypeEpisode, Items: row.Items})
 		}
 	}
+	ctx, cancel := core.WithDetailEnrichment(ctx)
+	defer cancel()
 	if postPlay != nil {
 		row := LoadPostPlay(ctx, viewer, visibility, limit, seen, postPlay)
 		if len(row.Items) > 0 {
@@ -50,7 +52,7 @@ func DetailRows(ctx context.Context, viewer *core.User, key core.RatingKey, limi
 		return rows, nil
 	})
 	if err != nil {
-		return nil, err
+		return out, nil
 	}
 	for _, row := range rows {
 		candidate := candidates[row.Index]

@@ -72,6 +72,24 @@ func SyncDue(q config.QualitySync, now time.Time) bool {
 	return q.LastRun.IsZero() || !now.Before(q.LastRun.Add(interval))
 }
 
+type qualitySyncTarget struct {
+	name string
+	key  syncProfileSource
+	plan *QualityImportPlan
+}
+
+type syncProfileSource struct {
+	source, app, profile, database string
+}
+
+func qualitySyncSource(imp *core.ProfileImport) syncProfileSource {
+	return syncProfileSource{imp.Source, imp.App, imp.Profile, imp.Database}
+}
+
+func syncableImport(imp *core.ProfileImport) bool {
+	return imp != nil && !imp.NoSync && strings.TrimSpace(imp.Source) != ""
+}
+
 // Sync fetches every source-backed imported profile and updates it in
 // place. A profile whose fetch fails or whose import cannot work is skipped
 // with a warning; the others still update. All changes (and the run's
@@ -91,18 +109,14 @@ func (s *QualitySyncer) Sync(ctx context.Context) (QualitySyncReport, error) {
 		return report, errors.New("quality profile sync is not configured")
 	}
 	cfg := s.deps.Config()
-	type target struct {
-		name string
-		imp  core.ProfileImport
-		plan QualityImportPlan
-	}
-	var targets []target
+	var targets []qualitySyncTarget
 	failed := false
 	for _, prof := range cfg.Quality.Profiles {
 		imp := prof.Import
-		if imp == nil || strings.TrimSpace(imp.Source) == "" || imp.NoSync {
+		if !syncableImport(imp) {
 			continue
 		}
+		targets = append(targets, qualitySyncTarget{name: prof.Name, key: qualitySyncSource(imp)})
 		plan, err := s.plan(ctx, *imp, cfg)
 		if err != nil {
 			failed = true
@@ -123,48 +137,73 @@ func (s *QualitySyncer) Sync(ctx context.Context) (QualitySyncReport, error) {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: %s", prof.Name, plan.Unusable))
 			continue
 		}
+		if len(plan.Skipped) > 0 {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: %s", prof.Name, skippedQualitiesWarning(plan.Skipped)))
+		}
 		if plan.MinimumWarning != "" {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: %s", prof.Name, plan.MinimumWarning))
 		}
-		targets = append(targets, target{name: prof.Name, imp: *imp, plan: plan})
+		targets[len(targets)-1].plan = &plan
 	}
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
 	now := s.deps.Now().UTC()
+	var ambiguous bool
 	err := s.deps.Save(func(c *config.Config) error {
 		// Update may re-run this mutation against fresher settings.
-		report.ProfilesUpdated, report.FormatsAdded, report.FormatsUpdated, report.FormatsRemoved = 0, 0, 0, 0
+		report.ProfilesUpdated = 0
+		before := make(map[string]core.CustomFormat, len(c.Resolver.CustomFormats))
+		for _, def := range c.Resolver.CustomFormats {
+			before[formatID(def)] = def
+		}
+		matches, reserved, hasAmbiguousMatches := matchSyncProfiles(targets, c.Quality.Profiles)
+		ambiguous = hasAmbiguousMatches
+		incomplete := failed || ambiguous
 		desired := map[string]bool{}
-		for _, prof := range c.Quality.Profiles {
-			if prof.Import != nil && prof.Import.NoSync {
+		for i, prof := range c.Quality.Profiles {
+			if prof.Import != nil && !reserved[i] {
 				for id := range prof.CustomFormatScores {
 					desired[id] = true
 				}
 			}
 		}
-		for _, t := range targets {
-			for _, def := range t.plan.Definitions {
-				desired[formatID(def)] = true
+		for i, t := range targets {
+			if matches[i] < 0 || t.plan == nil {
+				continue
 			}
-			s.apply(c, t.name, t.imp, t.plan, now, &report)
+			for _, f := range t.plan.Formats {
+				if f.Status == FormatPresent || f.Status == FormatAdd {
+					desired[f.ID] = true
+				}
+			}
+			s.apply(c, matches[i], *t.plan, now, &report)
 		}
-		if failed {
-			// A failed or unusable profile still references its old formats;
-			// pruning against this partial desired set could delete them.
-			report.FormatsRemoved = 0
-		} else {
-			report.FormatsRemoved = pruneManagedFormats(c, desired)
+		if !incomplete {
+			pruneManagedFormats(c, desired)
 		}
+		report.FormatsAdded, report.FormatsUpdated = 0, 0
+		for _, def := range c.Resolver.CustomFormats {
+			id := formatID(def)
+			if previous, ok := before[id]; !ok {
+				report.FormatsAdded++
+			} else if !sameFormatDefinition(previous, def) {
+				report.FormatsUpdated++
+			}
+			delete(before, id)
+		}
+		report.FormatsRemoved = len(before)
 		if c.Quality.Sync.Enabled && c.Quality.Sync.Interval.D() <= 0 {
 			// A config that predates the interval keeps working on the
 			// documented once-a-day default.
 			c.Quality.Sync.Interval = config.Duration(24 * time.Hour)
 		}
-		c.Quality.Sync.LastRun = now
+		if !incomplete {
+			c.Quality.Sync.LastRun = now
+		}
 		if len(report.Warnings) > 0 {
 			c.Quality.Sync.LastError = strings.Join(report.Warnings, " ")
-		} else {
+		} else if !incomplete {
 			c.Quality.Sync.LastError = ""
 		}
 		return nil
@@ -176,6 +215,9 @@ func (s *QualitySyncer) Sync(ctx context.Context) (QualitySyncReport, error) {
 			return nil
 		})
 		return report, err
+	}
+	if ambiguous {
+		s.deps.Logger.Warn("quality profile sync skipped ambiguous renames")
 	}
 	return report, nil
 }
@@ -196,50 +238,25 @@ func (s *QualitySyncer) plan(ctx context.Context, imp core.ProfileImport, cfg co
 		if s.deps.Guides == nil {
 			return QualityImportPlan{}, errors.New("TRaSH Guides is not configured")
 		}
-		data, err := s.deps.Guides.Profile(ctx, app, profileID)
+		loaded, err := s.deps.Guides.loadTrashImport(ctx, app, profileID, imp.TrashID, nil)
 		if err != nil {
 			return QualityImportPlan{}, err
 		}
-		qimp, err := ImportQualityProfile(data)
-		if err != nil {
-			return QualityImportPlan{}, err
+		if loaded.parseErr != nil {
+			return QualityImportPlan{}, loaded.parseErr
 		}
-		qimp.Source, qimp.ProfileID = ImportSourceTrash, profileID
-		if qimp.TrashID == "" {
-			qimp.TrashID = imp.TrashID
+		if loaded.groupErr != nil {
+			return QualityImportPlan{}, fmt.Errorf("default format groups: %w", loaded.groupErr)
 		}
-		// Any group read failure would make the scores a partial snapshot;
-		// skip this profile rather than overwrite it with less.
-		extra, err := s.deps.Guides.ProfileGroupFormats(ctx, app, qimp.TrashID)
-		if errors.Is(err, ErrTrashPartial) || (err != nil && !errors.Is(err, ErrTrashNotFound)) {
-			return QualityImportPlan{}, fmt.Errorf("default format groups: %w", err)
+		if loaded.formatErr != nil {
+			return QualityImportPlan{}, fmt.Errorf("custom formats: %w", loaded.formatErr)
 		}
-		if err != nil {
-			extra = nil // the guide publishes no groups for this app
-		}
-		if len(extra) > 0 {
-			if qimp.FormatIDs == nil {
-				qimp.FormatIDs = map[string]string{}
-			}
-			for name, id := range extra {
-				if _, ok := qimp.FormatIDs[name]; !ok {
-					qimp.FormatIDs[name] = id
-				}
-			}
-		}
-		found, err := s.deps.Guides.CustomFormats(ctx, app, qimp.FormatIDs)
-		if err != nil {
-			return QualityImportPlan{}, fmt.Errorf("custom formats: %w", err)
-		}
-		for _, id := range qimp.FormatIDs {
-			if _, ok := found[id]; !ok {
+		for _, id := range loaded.profile.FormatIDs {
+			if _, ok := loaded.formats[id]; !ok {
 				return QualityImportPlan{}, fmt.Errorf("custom format %q is missing from the guide", id)
 			}
 		}
-		if qimp.App != "" {
-			app = qimp.App
-		}
-		plan := PlanQualityImport(qimp, app, found, cfg)
+		plan := PlanQualityImport(loaded.profile, loaded.app, loaded.formats, cfg)
 		plan.Database = strings.TrimSpace(imp.Database)
 		return plan, nil
 	case ImportSourceDictionarry, ImportSourceProfilarr:
@@ -265,11 +282,10 @@ func (s *QualitySyncer) plan(ctx context.Context, imp core.ProfileImport, cfg co
 				return QualityImportPlan{}, fmt.Errorf("custom database %q is no longer configured", dbID)
 			}
 		}
-		qimp, found, err := client.Import(ctx, app, profileID)
+		qimp, found, err := client.importSaved(ctx, app, profileID)
 		if err != nil {
 			return QualityImportPlan{}, err
 		}
-		qimp.Source, qimp.ProfileID = ImportSourceDictionarry, profileID
 		if qimp.App != "" {
 			app = qimp.App
 		}
@@ -281,73 +297,49 @@ func (s *QualitySyncer) plan(ctx context.Context, imp core.ProfileImport, cfg co
 	}
 }
 
-// apply updates one saved profile in place and upserts the definitions its
-// plan scores.
-func (s *QualitySyncer) apply(c *config.Config, name string, saved core.ProfileImport, plan QualityImportPlan, now time.Time, report *QualitySyncReport) {
-	idx := -1
-	for i := range c.Quality.Profiles {
-		if c.Quality.Profiles[i].Name == name {
-			idx = i
-			break
+// matchSyncProfiles reserves unchanged names before looking for renames.
+func matchSyncProfiles(targets []qualitySyncTarget, profiles []core.QualityProfile) (matches []int, reserved []bool, ambiguous bool) {
+	matches = make([]int, len(targets))
+	reserved = make([]bool, len(profiles))
+	byName := make(map[string]int, len(profiles))
+	for i, p := range profiles {
+		if syncableImport(p.Import) {
+			byName[p.Name] = i
 		}
 	}
-	if idx < 0 {
-		// Renamed since the snapshot: identity still finds it.
-		for i := range c.Quality.Profiles {
-			p := c.Quality.Profiles[i]
-			if p.Import != nil && p.Import.Source == saved.Source && p.Import.App == saved.App && p.Import.Profile == saved.Profile && p.Import.Database == saved.Database {
-				idx = i
-				break
-			}
+	unmatchedTargets := make(map[syncProfileSource][]int)
+	for i, t := range targets {
+		matches[i] = -1
+		if j, ok := byName[t.name]; ok && !reserved[j] && qualitySyncSource(profiles[j].Import) == t.key {
+			matches[i], reserved[j] = j, true
+		} else {
+			unmatchedTargets[t.key] = append(unmatchedTargets[t.key], i)
 		}
 	}
-	if idx < 0 {
-		return // deleted while fetching; nothing to overwrite
-	}
-	cur := c.Quality.Profiles[idx]
-	// A same-name replacement during the fetch must not become guide-owned.
-	if cur.Import == nil || cur.Import.NoSync || cur.Import.Source != saved.Source || cur.Import.App != saved.App || cur.Import.Profile != saved.Profile || cur.Import.Database != saved.Database {
-		return
-	}
-	app := plan.App
-	if !validApp(app) {
-		app = saved.App
-	}
-	if !validApp(app) {
-		return
-	}
-	next := plan.Profile
-	next.Name = cur.Name
-	// Keep owner tuning for rules, plugin steps, format scores, size and audio policy.
-	next.ReleaseRules = cur.ReleaseRules
-	next.PluginScores = cur.PluginScores
-	next.FallbackBelowMin = cur.FallbackBelowMin
-	next.MinSizeMBPerMin = cur.MinSizeMBPerMin
-	next.MaxSizeMBPerMin = cur.MaxSizeMBPerMin
-	next.EpisodeMinSizeMBPerMin = cur.EpisodeMinSizeMBPerMin
-	next.EpisodeMaxSizeMBPerMin = cur.EpisodeMaxSizeMBPerMin
-	next.Language = cur.Language
-	next.AudioLanguageMode = cur.AudioLanguageMode
-	next.AllowCam = cur.AllowCam
-	next.CustomFormatScores = maps.Clone(plan.Profile.CustomFormatScores)
-	for id, v := range cur.CustomFormatScores {
-		if strings.HasPrefix(id, core.BuiltinFormatPrefix) || strings.HasPrefix(id, core.RuleFormatPrefix) {
-			if next.CustomFormatScores == nil {
-				next.CustomFormatScores = map[string]int{}
-			}
-			next.CustomFormatScores[id] = v
+	unmatchedProfiles := make(map[syncProfileSource][]int)
+	for j, p := range profiles {
+		if !reserved[j] && syncableImport(p.Import) {
+			key := qualitySyncSource(p.Import)
+			unmatchedProfiles[key] = append(unmatchedProfiles[key], j)
 		}
 	}
-	if len(next.CustomFormatScores) == 0 {
-		next.CustomFormatScores = nil
+	for key, from := range unmatchedTargets {
+		to := unmatchedProfiles[key]
+		if len(from) == 1 && len(to) == 1 {
+			matches[from[0]], reserved[to[0]] = to[0], true
+		} else if len(to) > 0 {
+			ambiguous = true
+		}
 	}
-	next.ConfiguredMaxHeight = 0
-	next.SelectionKey = ""
+	return matches, reserved, ambiguous
+}
 
-	imported := core.ProfileImport{}
-	if cur.Import != nil {
-		imported = *cur.Import
-	}
+// apply updates a matched saved profile and upserts the definitions its plan scores.
+func (s *QualitySyncer) apply(c *config.Config, idx int, plan QualityImportPlan, now time.Time, report *QualitySyncReport) {
+	cur := c.Quality.Profiles[idx]
+	app := plan.App
+	next := mergeRefreshedProfile(cur, plan.Profile)
+	imported := next.Import
 	imported.App = app
 	imported.ScoreSet = plan.ScoreSet
 	imported.SyncedAt = now
@@ -357,10 +349,9 @@ func (s *QualitySyncer) apply(c *config.Config, name string, saved core.ProfileI
 	if imported.Source == "" {
 		imported.Source = plan.Source
 	}
-	if imported.Profile == "" {
+	if imported.Profile == "" || plan.Source == ImportSourceDictionarry {
 		imported.Profile = plan.ProfileID
 	}
-	next.Import = &imported
 
 	for _, def := range plan.Definitions {
 		id := formatID(def)
@@ -383,12 +374,10 @@ func (s *QualitySyncer) apply(c *config.Config, name string, saved core.ProfileI
 		if at < 0 {
 			// No other profile lists the new format, so it scores 0 there.
 			c.Resolver.CustomFormats = append(c.Resolver.CustomFormats, def)
-			report.FormatsAdded++
 			continue
 		}
 		if c.Resolver.CustomFormats[at].ManagedBy != "" && !sameFormatDefinition(c.Resolver.CustomFormats[at], def) {
 			c.Resolver.CustomFormats[at] = def
-			report.FormatsUpdated++
 		}
 	}
 	if !sameProfileDefinition(cur, next) {
@@ -417,7 +406,7 @@ func sameProfileDefinition(a, b core.QualityProfile) bool {
 // other format, so only nonzero references count; desired holds the formats
 // the synced plans still reference at any score. Manual definitions are
 // never removed.
-func pruneManagedFormats(c *config.Config, desired map[string]bool) int {
+func pruneManagedFormats(c *config.Config, desired map[string]bool) {
 	used := map[string]bool{}
 	for id := range desired {
 		used[id] = true
@@ -430,11 +419,9 @@ func pruneManagedFormats(c *config.Config, desired map[string]bool) int {
 		}
 	}
 	kept := make([]core.CustomFormat, 0, len(c.Resolver.CustomFormats))
-	removed := 0
 	for _, f := range c.Resolver.CustomFormats {
 		id := formatID(f)
 		if f.ManagedBy != "" && !used[id] {
-			removed++
 			// Every reference is a backfilled 0; drop the dangling key so
 			// the saved score maps only name formats that still exist.
 			for i := range c.Quality.Profiles {
@@ -445,7 +432,6 @@ func pruneManagedFormats(c *config.Config, desired map[string]bool) int {
 		kept = append(kept, f)
 	}
 	c.Resolver.CustomFormats = kept
-	return removed
 }
 
 func sameFormatDefinition(a, b core.CustomFormat) bool {

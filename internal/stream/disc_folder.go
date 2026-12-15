@@ -8,9 +8,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	discapi "github.com/braedonsaunders/ether/internal/disc"
@@ -165,28 +163,12 @@ func (b *builder) expandBluRayFolder(ctx context.Context, d *disc) (*plan, error
 	if d.folder == nil {
 		return nil, fmt.Errorf("%w: Blu-ray folder is unavailable", ErrNoPlayableFile)
 	}
-	type candidate struct {
-		playlist int
-		name     string
-		ticks    int64
-		bytes    int64
-		clips    int
-	}
-	var best candidate
+	var best iso.BluRayPlaylist
 	var copied int64
 	names := slices.Clone(d.folder.names)
 	slices.Sort(names)
-	planCache := make(map[string]*plan)
-	open := func(name string) (*plan, error) {
-		if p := planCache[name]; p != nil {
-			return p, nil
-		}
-		p, err := d.folder.open(ctx, name)
-		if err == nil {
-			planCache[name] = p
-		}
-		return p, err
-	}
+	members := make(map[string]discSelectionFile)
+	media := &discImage{ctx: ctx, e: b.e, rel: b.rel, d: d}
 	playlists := 0
 	for _, name := range names {
 		if ctx.Err() != nil {
@@ -196,7 +178,7 @@ func (b *builder) expandBluRayFolder(ctx context.Context, d *disc) (*plan, error
 			continue
 		}
 		playlists++
-		p, err := open(name)
+		p, err := d.folder.open(ctx, name)
 		if err != nil || p.size <= 0 || p.size > 1<<20 || copied+p.size > 64<<20 {
 			continue
 		}
@@ -210,51 +192,25 @@ func (b *builder) expandBluRayFolder(ctx context.Context, d *disc) (*plan, error
 		if err != nil || len(playlist.PlayItems) == 0 {
 			continue
 		}
-		seen := make(map[string]bool)
-		var uniqueBytes int64
-		resolved := true
-		for _, item := range playlist.PlayItems {
-			clip := "BDMV/STREAM/" + strings.ToUpper(item.ClipName) + ".M2TS"
-			if d.folder.display[clip] == "" {
-				resolved = false
-				break
-			}
-			if !seen[clip] {
-				cp, err := open(clip)
-				if err != nil || cp.size <= 0 {
-					resolved = false
-					break
-				}
-				seen[clip] = true
-				uniqueBytes += cp.size
-			}
-		}
-		base := strings.TrimSuffix(path.Base(name), path.Ext(name))
-		number, numberErr := strconv.Atoi(base)
-		cand := candidate{playlist: number, name: name, ticks: playlist.DurationTicks(), bytes: uniqueBytes, clips: len(seen)}
-		if !resolved || numberErr != nil || cand.ticks <= 0 {
+		cand, _, err := media.resolveBluRay(ctx, name, playlist.PlayItems, members)
+		if err != nil {
 			continue
 		}
-		if best.name == "" || cand.bytes > best.bytes || cand.bytes == best.bytes && cand.clips > best.clips {
+		if best.Path == "" || cand.UniqueBytes > best.UniqueBytes || cand.UniqueBytes == best.UniqueBytes && cand.UniqueClips > best.UniqueClips {
 			best = cand
 		}
 	}
-	if best.name == "" {
+	if best.Path == "" {
 		return nil, fmt.Errorf("%w: Blu-ray folder has no resolvable main feature playlist", ErrNoPlayableFile)
 	}
-	b.e.log.Info("Blu-ray main feature playlist resolved", "playlist", best.name, "source_kind", "m2ts", "unique_clips", best.clips, "unique_clip_bytes", best.bytes, "duration_seconds", best.ticks/45000)
-	media := &discImage{ctx: ctx, e: b.e, rel: b.rel, d: d}
-	name, files, err := media.playlistFiles(ctx, best.playlist)
-	if err != nil {
-		return nil, err
-	}
-	group, mapped := mapDiscSelection(files)
-	p, err := b.isoPlan(group, name, mapped)
+	b.e.log.Info("Blu-ray main feature playlist resolved", "playlist", best.Path, "source_kind", best.Family, "unique_clips", best.UniqueClips, "unique_clip_bytes", best.UniqueBytes, "duration_seconds", best.Ticks/45000)
+	group, mapped := mapDiscSelection(media.bluRaySelection(ctx, best, members))
+	p, err := b.isoPlan(group, bluRayFeatureName(best.Path), mapped)
 	if err != nil {
 		return nil, err
 	}
 	p.disc = d
-	p.authoredDuration = time.Duration(best.ticks) * time.Second / 45000
+	p.authoredDuration = iso.BluRayDuration(best.Ticks)
 	return p, nil
 }
 
@@ -273,9 +229,9 @@ func (b *builder) inspectPostedBluRay(ctx context.Context, folder *discFolder) i
 		movieRead = movieReader.ReadAt
 	}
 	detect := func(ig bool) iso.Menus {
-		return iso.DetectBluRayMenusWithNavigation(indexReader.ReadAt, movieRead, ig)
+		return iso.DetectBluRayMenusWithNavigation(ctx, indexReader.ReadAt, movieRead, ig)
 	}
-	menus := detect(false)
+	menus := detect(slices.ContainsFunc(folder.names, iso.IsBluRayJavaFile))
 	if menus.TopMenu == discapi.BDJ && menus.FirstPlay == discapi.BDJ {
 		return menus
 	}

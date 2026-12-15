@@ -1,9 +1,9 @@
 import { Button, Input, Popover, Textarea } from "@braedonsaunders/appkit-ui";
 import { Braces, Search } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
+import { flowsApi } from "../../lib/flowsApi";
 import type { PickerFieldGroup } from "./types";
-import { previewTemplate, validateTemplateSyntax } from "./types";
 
 /** The `{{ expr }}` path a picker inserts for one field. */
 function insertPath(path: string): string {
@@ -45,11 +45,37 @@ export function TemplateField({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
-  const error = validateTemplateSyntax(value);
-  const preview = useMemo(
-    () => (sample && value.includes("{{") && !error ? previewTemplate(value, sample) : null),
-    [value, sample, error],
-  );
+  const [response, setResponse] = useState<{
+    value: string;
+    sample?: Record<string, unknown>;
+    result: Awaited<ReturnType<typeof flowsApi.previewTemplate>>;
+  }>();
+  const result =
+    response?.value === value && response.sample === sample ? response.result : undefined;
+  const error = result?.syntaxError;
+  const preview = result?.text;
+  useEffect(() => {
+    if (!value.includes("{{") && !value.includes("}}")) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const input = sample ? { ...sample } : undefined;
+      const eventType = typeof input?.__eventType === "string" ? input.__eventType : undefined;
+      if (input) delete input.__eventType;
+      void flowsApi
+        .previewTemplate({ template: value, sample: input, eventType }, controller.signal)
+        .then((result) => {
+          if (!controller.signal.aborted) setResponse({ value, sample, result });
+        })
+        .catch(() => {
+          if (!controller.signal.aborted)
+            setResponse({ value, sample, result: { unavailable: true } });
+        });
+    }, 450);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [value, sample]);
 
   const visibleGroups = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -171,11 +197,13 @@ export function TemplateField({
         <p className="text-xs text-danger" role="alert">
           {error}
         </p>
-      ) : preview !== null ? (
+      ) : preview !== undefined ? (
         <p className="rounded-md bg-bg-subtle px-2 py-1.5 text-xs text-fg-muted">
           <span className="font-medium text-fg-subtle">{t("Preview:")} </span>
           {preview || t("(empty for the sample event)")}
         </p>
+      ) : result?.unavailable ? (
+        <p className="text-xs text-fg-muted">{t("Preview data unavailable.")}</p>
       ) : null}
     </div>
   );

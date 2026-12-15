@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"sync"
+	"maps"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -32,32 +34,38 @@ CREATE TABLE plugin_screen_publish (
 type PublishStore struct {
 	db *sql.DB
 
-	mu     sync.Mutex
-	loaded bool
-	values map[publishKey]bool
-
-	orderMu     sync.Mutex
-	orderLoaded bool
-	order       map[string][]string
+	writes chan struct{}
+	values atomic.Pointer[map[publishKey]bool]
+	order  atomic.Pointer[map[string][]string]
 }
 
 type publishKey struct {
 	plugin, kind, id, frontend string
 }
 
-// NewPublishStore returns a store over db (nil keeps it in memory).
-func NewPublishStore(db *sql.DB) *PublishStore {
-	return &PublishStore{db: db, values: map[publishKey]bool{}}
+// NewPublishStore loads persisted settings before the store is exposed to readers.
+func NewPublishStore(ctx context.Context, db *sql.DB) (*PublishStore, error) {
+	p := &PublishStore{db: db, writes: make(chan struct{}, 1)}
+	values := make(map[publishKey]bool)
+	order := make(map[string][]string)
+	if db != nil {
+		var err error
+		if values, err = loadPublished(ctx, db); err != nil {
+			return nil, err
+		}
+		if order, err = loadOverlayOrder(ctx, db); err != nil {
+			return nil, err
+		}
+	}
+	p.values.Store(&values)
+	p.order.Store(&order)
+	return p, nil
 }
 
-// load runs with mu held. Keep locally persisted writes available if a read fails.
-func (p *PublishStore) load(ctx context.Context) {
-	if p.loaded || p.db == nil {
-		return
-	}
-	rows, err := p.db.QueryContext(ctx, `SELECT plugin_id, kind, item_id, frontend, enabled FROM plugin_screen_publish`)
+func loadPublished(ctx context.Context, db *sql.DB) (map[publishKey]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT plugin_id, kind, item_id, frontend, enabled FROM plugin_screen_publish`)
 	if err != nil {
-		return
+		return nil, err
 	}
 	defer rows.Close()
 	values := make(map[publishKey]bool)
@@ -65,25 +73,29 @@ func (p *PublishStore) load(ctx context.Context) {
 		var k publishKey
 		var on int
 		if err := rows.Scan(&k.plugin, &k.kind, &k.id, &k.frontend, &on); err != nil {
-			return
+			return nil, err
 		}
 		values[k] = on == 1
 	}
-	if rows.Err() == nil {
-		p.values = values
-		p.loaded = true
+	return values, rows.Err()
+}
+
+// Only writers wait for the previous commit and snapshot publication.
+func (p *PublishStore) beginWrite(ctx context.Context) error {
+	select {
+	case p.writes <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 // Published reports the switch, or def when the owner never set it.
-func (p *PublishStore) Published(ctx context.Context, pluginID, kind, id, frontendID string, def bool) bool {
+func (p *PublishStore) Published(_ context.Context, pluginID, kind, id, frontendID string, def bool) bool {
 	if p == nil {
 		return def
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.load(ctx)
-	v, ok := p.values[publishKey{pluginID, kind, id, frontendID}]
+	v, ok := (*p.values.Load())[publishKey{pluginID, kind, id, frontendID}]
 	if !ok {
 		return def
 	}
@@ -92,8 +104,10 @@ func (p *PublishStore) Published(ctx context.Context, pluginID, kind, id, fronte
 
 // Set records the owner's switch.
 func (p *PublishStore) Set(ctx context.Context, pluginID, kind, id, frontendID string, enabled bool) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if err := p.beginWrite(ctx); err != nil {
+		return err
+	}
+	defer func() { <-p.writes }()
 	if p.db != nil {
 		on := 0
 		if enabled {
@@ -105,7 +119,9 @@ func (p *PublishStore) Set(ctx context.Context, pluginID, kind, id, frontendID s
 			return err
 		}
 	}
-	p.values[publishKey{pluginID, kind, id, frontendID}] = enabled
+	values := maps.Clone(*p.values.Load())
+	values[publishKey{pluginID, kind, id, frontendID}] = enabled
+	p.values.Store(&values)
 	return nil
 }
 
@@ -122,40 +138,31 @@ CREATE TABLE plugin_screen_overlay_order (
 // OverlayOrder is the owner's order of player overlays per app, by surface
 // wire id: when more than two overlays share an anchor, the first two in this
 // order show. Unlisted overlays follow in install order.
-func (p *PublishStore) OverlayOrder(ctx context.Context, frontendID string) []string {
-	if p == nil || p.db == nil {
+func (p *PublishStore) OverlayOrder(_ context.Context, frontendID string) []string {
+	if p == nil {
 		return nil
 	}
-	p.orderMu.Lock()
-	defer p.orderMu.Unlock()
-	p.loadOrder(ctx)
-	return append([]string(nil), p.order[frontendID]...)
+	return slices.Clone((*p.order.Load())[frontendID])
 }
 
-func (p *PublishStore) loadOrder(ctx context.Context) {
-	if p.orderLoaded {
-		return
-	}
-	rows, err := p.db.QueryContext(ctx, `SELECT frontend, ids FROM plugin_screen_overlay_order`)
+func loadOverlayOrder(ctx context.Context, db *sql.DB) (map[string][]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT frontend, ids FROM plugin_screen_overlay_order`)
 	if err != nil {
-		return
+		return nil, err
 	}
 	defer rows.Close()
 	order := make(map[string][]string)
 	for rows.Next() {
 		var fe, raw string
 		if err := rows.Scan(&fe, &raw); err != nil {
-			return
+			return nil, err
 		}
 		var ids []string
 		if json.Unmarshal([]byte(raw), &ids) == nil {
 			order[fe] = ids
 		}
 	}
-	if rows.Err() == nil {
-		p.order = order
-		p.orderLoaded = true
-	}
+	return order, rows.Err()
 }
 
 // SetOverlayOrder records the owner's order (at most 64 ids).
@@ -163,8 +170,10 @@ func (p *PublishStore) SetOverlayOrder(ctx context.Context, frontendID string, i
 	if len(ids) > 64 {
 		ids = ids[:64]
 	}
-	p.orderMu.Lock()
-	defer p.orderMu.Unlock()
+	if err := p.beginWrite(ctx); err != nil {
+		return err
+	}
+	defer func() { <-p.writes }()
 	raw, _ := json.Marshal(ids)
 	if p.db != nil {
 		if _, err := p.db.ExecContext(ctx, `INSERT INTO plugin_screen_overlay_order(frontend, ids, updated_at) VALUES(?,?,?)
@@ -172,9 +181,8 @@ func (p *PublishStore) SetOverlayOrder(ctx context.Context, frontendID string, i
 			return err
 		}
 	}
-	if p.order == nil {
-		p.order = map[string][]string{}
-	}
-	p.order[frontendID] = append([]string(nil), ids...)
+	order := maps.Clone(*p.order.Load())
+	order[frontendID] = slices.Clone(ids)
+	p.order.Store(&order)
 	return nil
 }

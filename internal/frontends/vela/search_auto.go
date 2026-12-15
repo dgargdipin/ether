@@ -10,6 +10,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
+const searchOffsetMax = 1000
+
 // searchCursor is an auto search's continuation: the offset of the next
 // page, bound to the query and its filters so a cursor never pages another
 // search.
@@ -36,10 +38,10 @@ func decodeSearchCursor(cursor string, b searchRequest) (int, bool) {
 		return 0, false
 	}
 	var c searchCursor
-	if json.Unmarshal(raw, &c) != nil || c.Mode != "auto" || c.Scope != searchCursorScope(b) || c.Offset <= 0 || c.Offset >= 1000 {
+	if json.Unmarshal(raw, &c) != nil || c.Mode != "auto" || c.Scope != searchCursorScope(b) {
 		return 0, false
 	}
-	return c.Offset, true
+	return boundedNextOffset(0, c.Offset, searchOffsetMax)
 }
 
 // autoSearch answers mode "auto" (features.unifiedSearch): one ranked list.
@@ -48,65 +50,43 @@ func decodeSearchCursor(cursor string, b searchRequest) (int, bool) {
 // a model, a provider or a plugin's remote catalogue: state "pending" with
 // retry asks the client to repeat the same search, whose answer replaces
 // the list.
-func (i *instance) autoSearch(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token string, unified frontend.UnifiedSearcher, b searchRequest, iq frontend.ItemQuery, targetView *frontend.View, kindLibrary frontend.LibraryID) {
+func (i *instance) autoSearch(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token string, unified frontend.UnifiedSearcher, b searchRequest, req frontend.SearchRequest, targetView *frontend.View, incompatible bool) {
 	ctx := i.host.Experience.NoProviderWait(r.Context())
+	req.Options.Limit = min(req.Options.Limit, searchOffsetMax-req.Options.Offset)
+	iq := req.Options
+	_, canLookAhead := boundedNextOffset(iq.Offset, iq.Limit, searchOffsetMax)
 	var page frontend.UnifiedSearchPage
+	var err error
 	switch {
-	case targetView != nil || kindLibrary != 0:
-		viewID := ""
-		if targetView != nil {
-			viewID = targetView.ID
-		} else if viewID = i.viewForLibrary(r, v, kindLibrary); viewID == "" {
-			problem(w, 400, "request", "invalid_kind")
-			return
-		}
-		compatible := true
-		if targetView != nil {
-			if kindLibrary != 0 && ((targetView.PluginID == "" && targetView.KindKey == "") || (targetView.LibraryID != 0 && targetView.LibraryID != kindLibrary)) {
-				compatible = false
-			}
-			if len(iq.Types) > 0 && targetView.Type != "" && !containsType(iq.Types, targetView.Type) {
-				compatible = false
-			}
-		}
-		page.Page.Items = []frontend.Title{}
+	case incompatible:
 		page.Continuation = frontend.ContinuationExhausted
-		if compatible {
-			// A search scoped to one library: its own matches, a plugin's
-			// remote catalogue included when it has answered.
-			pctx, pending := frontend.WithSearchPending(ctx)
-			lq := iq
-			lq.Filter.Query = b.Query
-			lq.Limit = iq.Limit + 1
-			lib, err := i.host.Experience.LibraryItems(pctx, v, requestDevice(r), viewID, lq)
-			if err != nil {
-				fail(w, err, r)
-				return
-			}
-			page.Page = lib
-			page.Continuation = frontend.ContinuationExhausted
-			if len(lib.Items) > iq.Limit {
-				page.Page.Items = lib.Items[:iq.Limit]
-				page.Continuation = frontend.ContinuationMore
-			}
-			if targetView != nil {
-				markLandscapeTitles(page.Page.Items, *targetView)
-			}
-			if pending.Pending() {
-				page.Pending, page.RetryAfterSeconds = true, 1
-			}
+		page.Match = frontend.SearchMatchNone
+	case iq.SearchView != "":
+		page.SearchPage, err = req.Read(ctx, i.host.Experience, v, requestDevice(r))
+		page.Match = frontend.SearchMatchNone
+		if len(page.Page.Items) > 0 {
+			page.Match = frontend.SearchMatchTitle
 		}
-		page.Match = frontend.SearchMatchTitle
-		if len(page.Page.Items) == 0 {
-			page.Match = frontend.SearchMatchNone
+		if targetView != nil {
+			markLandscapeTitles(page.Page.Items, *targetView)
 		}
 	default:
-		var err error
-		page, err = unified.UnifiedSearch(ctx, v, requestDevice(r), b.Query, iq)
-		if err != nil {
-			fail(w, err, r)
-			return
+		page, err = req.ReadUnified(ctx, unified, v, requestDevice(r))
+	}
+	if err != nil {
+		fail(w, err, r)
+		return
+	}
+	page.Page.Items = page.Page.Items[:min(len(page.Page.Items), iq.Limit)]
+	next, canContinue := boundedNextOffset(iq.Offset, len(page.Page.Items), searchOffsetMax)
+	if page.Continuation == frontend.ContinuationUnknown && !page.Pending {
+		page.Continuation = frontend.ContinuationExhausted
+		if len(page.Page.Items) == iq.Limit {
+			page.Continuation = frontend.ContinuationMore
 		}
+	}
+	if !canContinue && (!canLookAhead || page.Continuation == frontend.ContinuationMore) {
+		page.Continuation = frontend.ContinuationExhausted
 	}
 	ts, err := i.titles(r, v, token, page.Page.Items)
 	if err != nil {
@@ -128,12 +108,7 @@ func (i *instance) autoSearch(w http.ResponseWriter, r *http.Request, v *fronten
 	}
 	out := object{"query": b.Query, "generation": b.Generation, "items": ts, "continuation": page.Continuation, "match": string(page.Match), "state": state, "retry": retry}
 	if page.Continuation == frontend.ContinuationMore {
-		out["nextCursor"] = encodeSearchCursor(b, iq.Offset+len(page.Page.Items))
-	} else if page.Continuation == frontend.ContinuationUnknown && !page.Pending && len(page.Page.Items) >= iq.Limit && iq.Offset+len(page.Page.Items) < 1000 {
-		out["continuation"] = frontend.ContinuationMore
-		out["nextCursor"] = encodeSearchCursor(b, iq.Offset+len(page.Page.Items))
-	} else if page.Continuation == frontend.ContinuationUnknown && !page.Pending {
-		out["continuation"] = frontend.ContinuationExhausted
+		out["nextCursor"] = encodeSearchCursor(b, next)
 	}
 	if page.Descriptive != nil {
 		out["descriptive"] = descriptiveWire(page.Descriptive)

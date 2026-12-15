@@ -75,6 +75,11 @@ func (g *Grants) IssueRefresh(ctx context.Context, surface, access string, devic
 		return "", e
 	}
 	defer tx.Rollback()
+	if surface == profileSurface {
+		if e = lockProfiles(ctx, tx); e != nil {
+			return "", e
+		}
+	}
 	if e = lockRefreshViewer(ctx, tx, viewer.ID); e != nil {
 		return "", e
 	}
@@ -98,6 +103,22 @@ func (g *Grants) IssueRefresh(ctx context.Context, surface, access string, devic
 	return token, nil
 }
 
+// VerifyRefreshDevice identifies tokens from an active device family. A
+// consumed token can still identify the device for a retry of its rotation.
+func (g *Grants) VerifyRefreshDevice(ctx context.Context, surface, token string, device core.Device) (bool, error) {
+	hash, ok := refreshHash(token)
+	if !ok || surface == "" || surface == SurfaceOwnerAPI {
+		return false, nil
+	}
+	now := g.now().UnixMilli()
+	var found int
+	err := g.db.QueryRowContext(ctx, `SELECT 1 FROM identity_refresh_tokens t JOIN identity_refresh_families f ON f.id=t.family_id JOIN auth_users u ON u.id=f.viewer_id JOIN identity_grants g ON g.hash=f.access_hash WHERE t.hash=? AND f.surface=? AND f.device_id=? AND f.revoked=0 AND (g.revoked=0 OR EXISTS(SELECT 1 FROM vela_profile_sessions s WHERE s.family_id=f.id AND s.return_pending=1 AND t.hash=f.current_hash)) AND f.absolute_expiry>? AND f.idle_expiry>? AND u.active=1 AND (u.origin<>'dlna_guest' OR f.surface='dlna')`, hash, surface, device.ID, now, now).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // Refresh rotates a family atomically. Replaying a consumed token revokes the
 // family and its current access grant. Clients must serialize refreshes and
 // must not retry an already successful rotation with the previous token.
@@ -114,6 +135,21 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 		return "", "", core.ErrUnauthorized
 	}
 	if e != nil {
+		return "", "", e
+	}
+	if surface == profileSurface {
+		var anchor int64
+		e = g.db.QueryRowContext(ctx, `SELECT s.anchor_id FROM vela_profile_sessions s JOIN identity_refresh_tokens t ON t.family_id=s.family_id WHERE t.hash=?`, old).Scan(&anchor)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return "", "", e
+		}
+		if anchor != 0 && anchor != memberID {
+			if e = g.RecheckSignIn(ctx, anchor); e != nil {
+				return "", "", e
+			}
+		}
+	}
+	if e = g.RecheckSignIn(ctx, memberID); e != nil {
 		return "", "", e
 	}
 	if _, e = g.viewers.ActiveUser(ctx, memberID); e != nil {
@@ -135,12 +171,23 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 		return "", "", e
 	}
 	defer tx.Rollback()
+	if surface == profileSurface {
+		if e = lockProfiles(ctx, tx); e != nil {
+			return "", "", e
+		}
+	}
 	if e = lockRefreshViewer(ctx, tx, memberID); e != nil {
 		return "", "", e
 	}
+	if surface == profileSurface {
+		if returned, found, err := g.returnProfileOnRefresh(ctx, tx, old, device); found || err != nil {
+			return returned.access, returned.refresh, err
+		}
+	}
 	var family string
 	var oldAccess string
-	e = tx.QueryRowContext(ctx, `UPDATE identity_refresh_families SET current_hash=?,access_hash=?,idle_expiry=? WHERE current_hash=? AND viewer_id=? AND surface=? AND device_id=? AND revoked=0 AND absolute_expiry>? AND idle_expiry>? AND EXISTS(SELECT 1 FROM auth_users WHERE id=identity_refresh_families.viewer_id AND active=1 AND (origin<>'dlna_guest' OR identity_refresh_families.surface='dlna')) AND EXISTS(SELECT 1 FROM identity_grants WHERE hash=identity_refresh_families.access_hash AND surface<>'owner-api' AND revoked=0) RETURNING id`, rh, ah, now+refreshIdle.Milliseconds(), old, memberID, surface, device.ID, now, now).Scan(&family)
+	var deadline int64
+	e = tx.QueryRowContext(ctx, `UPDATE identity_refresh_families SET current_hash=?,access_hash=?,idle_expiry=? WHERE current_hash=? AND viewer_id=? AND surface=? AND device_id=? AND revoked=0 AND absolute_expiry>? AND idle_expiry>? AND EXISTS(SELECT 1 FROM auth_users WHERE id=identity_refresh_families.viewer_id AND active=1 AND (origin<>'dlna_guest' OR identity_refresh_families.surface='dlna')) AND EXISTS(SELECT 1 FROM identity_grants WHERE hash=identity_refresh_families.access_hash AND surface<>'owner-api' AND revoked=0) RETURNING id,absolute_expiry`, rh, ah, now+refreshIdle.Milliseconds(), old, memberID, surface, device.ID, now, now).Scan(&family, &deadline)
 	if errors.Is(e, sql.ErrNoRows) {
 		var currentAccess string
 		err := tx.QueryRowContext(ctx, `UPDATE identity_refresh_families SET revoked=1 WHERE id=(SELECT family_id FROM identity_refresh_tokens WHERE hash=?) AND viewer_id=? AND surface=? AND device_id=? AND current_hash<>? AND revoked=0 AND absolute_expiry>? AND idle_expiry>? AND EXISTS(SELECT 1 FROM auth_users WHERE id=identity_refresh_families.viewer_id AND active=1 AND (origin<>'dlna_guest' OR identity_refresh_families.surface='dlna')) RETURNING access_hash`, old, memberID, surface, device.ID, old, now, now).Scan(&currentAccess)
@@ -168,7 +215,17 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 	if _, e = tx.ExecContext(ctx, `UPDATE identity_grants SET revoked=1 WHERE hash=? AND surface<>'owner-api'`, oldAccess); e != nil {
 		return "", "", e
 	}
-	res, e := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,identity_id,surface,device_id,client,product,version,created,last_used,expires) SELECT ?,g.viewer_id,g.identity_id,g.surface,g.device_id,COALESCE(NULLIF(?,''),g.client),COALESCE(NULLIF(?,''),g.product),COALESCE(NULLIF(?,''),g.version),?,?,? FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.viewer_id=? AND g.surface<>'owner-api' AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, ah, device.Client, device.Product, device.Version, now, now, now+g.ttl.Milliseconds(), oldAccess, memberID)
+	expires := now + g.ttl.Milliseconds()
+	if surface == profileSurface {
+		var switched bool
+		if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM vela_profile_sessions WHERE family_id=?)`, family).Scan(&switched); e != nil {
+			return "", "", e
+		}
+		if switched {
+			expires = min(expires, deadline)
+		}
+	}
+	res, e := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,identity_id,surface,device_id,client,product,version,created,last_used,expires) SELECT ?,g.viewer_id,g.identity_id,g.surface,g.device_id,COALESCE(NULLIF(?,''),g.client),COALESCE(NULLIF(?,''),g.product),COALESCE(NULLIF(?,''),g.version),?,?,? FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.viewer_id=? AND g.surface<>'owner-api' AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, ah, device.Client, device.Product, device.Version, now, now, expires, oldAccess, memberID)
 	if e != nil {
 		return "", "", e
 	}

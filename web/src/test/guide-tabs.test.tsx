@@ -23,10 +23,12 @@ function stubLiveTV({
   channels = [],
   sources = [],
   coverage = [],
+  groups = [],
 }: {
   channels?: unknown[];
   sources?: unknown[];
   coverage?: unknown[];
+  groups?: unknown[];
 }) {
   vi.stubGlobal(
     "fetch",
@@ -43,6 +45,7 @@ function stubLiveTV({
       if (url.endsWith("/api/collections")) return jsonResponse({ collections: [] });
       if (url.endsWith("/api/livetv/channels/summary")) return jsonResponse(channels);
       if (url.endsWith("/api/livetv/sources")) return jsonResponse(sources);
+      if (url.endsWith("/api/livetv/groups")) return jsonResponse(groups);
       if (url.endsWith("/api/livetv/guide/coverage")) return jsonResponse(coverage);
       return jsonResponse([]);
     }),
@@ -63,6 +66,7 @@ function renderGuide(entry: string) {
 }
 
 afterEach(() => {
+  localStorage.removeItem("ether:guide-group");
   invalidateRegistry();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -142,7 +146,64 @@ describe("Live TV › Guide tabs and Channel mapping layout", () => {
     expect(screen.getByTestId("loc")).toHaveTextContent("/livetv/guide-data?new=playlist");
   });
 
-  it("bounds Channel mapping columns with minmax(0, …), keeps controls inside the card, and adds title tooltips", async () => {
+  it("shares a group across the three views and keeps All IPTV when the group changes", async () => {
+    localStorage.removeItem("ether:guide-group");
+    stubLiveTV({
+      channels: ["News", "Sports"].map((name, index) => ({
+        id: `channel-${index}`,
+        number: String(index + 101),
+        name: `${name} channel`,
+        kind: "iptv",
+        enabled: true,
+        favorite: false,
+        group: name,
+        sourceId: "src1",
+        ownerGroupIds: [name.toLowerCase()],
+      })),
+      groups: ["News", "Sports"].map((name) => ({
+        id: name.toLowerCase(),
+        name: `${name} desk`,
+        groups: [{ sourceId: "src1", name }],
+        channels: [],
+      })),
+      coverage: [0, 1].map((index) => ({ channelId: `channel-${index}`, programmes: 2 })),
+    });
+
+    renderGuide("/livetv");
+    const lineup = await screen.findByRole("region", { name: "Channels" });
+    fireEvent.click(await screen.findByRole("button", { name: "News desk" }));
+    expect(within(lineup).getByRole("button", { name: "101 News channel" })).toBeInTheDocument();
+    expect(within(lineup).queryByRole("button", { name: "102 Sports channel" })).toBeNull();
+
+    const tabs = screen.getByRole("tablist", { name: "Live TV" });
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Guide" }));
+    expect(screen.getByRole("button", { name: "Group" })).toHaveTextContent("News desk");
+    const guideViews = screen.getByRole("radiogroup", { name: "Guide" });
+    fireEvent.click(within(guideViews).getByRole("radio", { name: /^Channel mapping/ }));
+    const toolbar = await screen.findByRole("toolbar", { name: "Channel mapping" });
+    fireEvent.click(await within(toolbar).findByRole("radio", { name: "All IPTV (1)" }));
+    expect(
+      await screen.findByRole("button", { name: "Map guide for News channel" }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(toolbar).getByRole("button", { name: "Group" }));
+    const groups = await screen.findByRole("menu", { name: "Group" });
+    fireEvent.click(within(groups).getByRole("menuitemradio", { name: "Sports desk" }));
+    expect(within(toolbar).getByRole("radio", { name: "All IPTV (1)" })).toBeChecked();
+    expect(
+      screen.getByRole("button", { name: "Map guide for Sports channel" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Map guide for News channel" })).toBeNull();
+
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Channels" }));
+    const filtered = await screen.findByRole("region", { name: "Channels" });
+    expect(
+      within(filtered).getByRole("button", { name: "102 Sports channel" }),
+    ).toBeInTheDocument();
+    expect(within(filtered).queryByRole("button", { name: "101 News channel" })).toBeNull();
+  });
+
+  it("bounds Channel mapping columns with minmax(0, …), keeps controls in one toolbar, and adds title tooltips", async () => {
     const longChannelName =
       "Ultra Long Regional Sports Network High Definition Feed East Coast Primary Broadcast";
     const longGuideId = "ultra.long.xmltv.identifier.sports.east.primary.hd.broadcast.tv";
@@ -182,11 +243,9 @@ describe("Live TV › Guide tabs and Channel mapping layout", () => {
     expect(container.querySelectorAll("select")).toHaveLength(0);
     expect(container.querySelector(".max-w-5xl")).toBeNull();
 
-    // Controls live inside the Channel guide mapping card.
-    expect(within(mappingCard).getByRole("button", { name: "Auto-match" })).toBeInTheDocument();
-    expect(
-      within(mappingCard).getByRole("radiogroup", { name: "Show channels" }),
-    ).toBeInTheDocument();
+    const toolbar = screen.getByRole("toolbar", { name: "Channel mapping" });
+    expect(within(toolbar).getByRole("button", { name: "Auto-match" })).toBeInTheDocument();
+    expect(within(toolbar).getByRole("radiogroup", { name: "Show channels" })).toBeInTheDocument();
 
     // Truncated channel title and mapped guide identifier expose full text via title attributes.
     expect(mappingCard.querySelector(`[title="402 ${longChannelName}"]`)).toBeInTheDocument();

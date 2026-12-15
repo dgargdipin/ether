@@ -26,19 +26,29 @@ func warmPreparationContextWithPromote(parent context.Context, budget time.Durat
 		timer := time.NewTimer(budget)
 		defer timer.Stop()
 		defer cancel()
+		adopt := func(live context.Context) {
+			promote()
+			select {
+			case <-live.Done():
+			case <-ctx.Done():
+			}
+		}
 		for {
 			select {
 			case live := <-foreground:
-				promote()
-				select {
-				case <-live.Done():
-				case <-ctx.Done():
-				}
+				adopt(live)
 				return
 			case <-promoted:
 				promote()
 				promoted = nil
 			case <-timer.C:
+				// A Play already claiming the work owns its lifetime,
+				// including when admission races the warm deadline.
+				select {
+				case live := <-foreground:
+					adopt(live)
+				default:
+				}
 				return
 			case <-ctx.Done():
 				return

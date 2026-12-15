@@ -15,9 +15,15 @@ import (
 func (s *Service) IndexedOwnedCollections(ctx context.Context, user *core.User, typ core.MediaType, filter *core.Filter, offset, limit int,
 	evaluate func([]core.Collection) ([]core.Collection, error),
 ) ([]core.Collection, int, bool, error) {
-	if !s.plainMemberViewer(user) {
+	if !s.plainMemberViewer(user) || (typ != "" && typ != core.TypeMovie && typ != core.TypeShow) {
 		return nil, 0, false, nil
 	}
+	order, err := s.tabOrder(ctx)
+	if err != nil {
+		return nil, 0, true, err
+	}
+	ctx = core.WithCollectionOrder(ctx, order)
+
 	var viewerID int64
 	if user != nil {
 		viewerID = user.ID
@@ -145,7 +151,7 @@ func retainEligibleOwnedSpecs(rows []*specRow, viewer *core.User, typ core.Media
 }
 
 func (s *Service) orderedSpecRows(ctx context.Context, ids []int64) ([]*specRow, error) {
-	rows, err := s.rowsByIDs(ctx, ids)
+	rows, err := s.readRowsByIDs(ctx, ids, true)
 	if err != nil {
 		return nil, err
 	}

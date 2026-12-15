@@ -14,9 +14,9 @@ type RatingScore struct {
 }
 
 // CachedRatings returns only already-cached scores. Implementations may queue a
-// bounded background lookup for a single-title detail miss, but never wait for
+// bounded background lookup for an explicit detail miss, but never wait for
 // a provider on the client request path. Callers pass only titles already
 // authorized for the viewer.
 type CachedRatings interface {
-	PageCachedRatings(context.Context, *Viewer, []Title) map[RatingKey][]RatingScore
+	PageCachedRatings(ctx context.Context, viewer *Viewer, titles []Title, detail bool) map[RatingKey][]RatingScore
 }

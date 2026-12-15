@@ -62,7 +62,7 @@ func cloneRangePolicyTransport(p policyTransport, connections int) policyTranspo
 	// separately from the transport's own ALPN settings.
 	p.tlsConfig = cloneTLSConfig(p.tlsConfig)
 	p.tlsConfig.NextProtos = []string{"http/1.1"}
-	p.direct.DialTLSContext = p.guard.dialTLSContext(p.direct.DialContext, p.tlsConfig)
+	p.direct.DialTLSContext = p.guard.dialTLSContext(p.direct.DialContext, p.tlsConfig, p.direct.TLSHandshakeTimeout)
 	return p
 }
 

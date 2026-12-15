@@ -23,7 +23,7 @@ func TestOwnerReadRoutesAreClassified(t *testing.T) {
 	packages := []string{
 		".", "../admin", "../agent", "../auth", "../availability",
 		"../backup", "../calendar", "../cardigann", "../clusterconfig",
-		"../episodeorder", "../extend", "../livetv", "../markers", "../mcp", "../migrate",
+		"../episodeorder", "../extend", "../livetv", "../localmedia", "../markers", "../mcp", "../migrate",
 		"../mdblist", "../notify", "../onair", "../overlays", "../plugins",
 		"../plugins/catalogue", "../plugins/remote", "../plugins/studio", "../ratings",
 		"../resolver", "../safety", "../simkl", "../stats", "../trackprefs", "../watchlist",
@@ -182,7 +182,7 @@ func trackedOwnerRequest(function, path string) bool {
 		return true
 	}
 	switch path {
-	case "/api/pages/{key}/rows/preview", "/api/collections/bulk", "/api/catalog/retier", "/api/catalog/sync":
+	case "/api/pages/{key}/rows/preview", "/api/collections/bulk", "/api/collections/{id}/favorite", "/api/catalog/retier", "/api/catalog/sync":
 		return true
 	}
 	for _, prefix := range []string{"/api/provider-import", "/api/viewers/{id}/trakt", "/api/me/trakt"} {

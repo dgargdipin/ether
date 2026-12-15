@@ -36,9 +36,13 @@ func nativePlatform(userAgent string) string {
 		return "webOS"
 	case strings.Contains(ua, "android"):
 		return "Android"
-	case strings.Contains(ua, "apple tv"), strings.Contains(ua, "tvos"):
+	case strings.Contains(ua, "apple tv"), strings.Contains(ua, "appletv"), strings.Contains(ua, "tvos"):
 		return "tvOS"
-	case strings.Contains(ua, "iphone"), strings.Contains(ua, "ipad"), strings.Contains(ua, "apple"):
+	case strings.Contains(ua, "ipados"), strings.Contains(ua, "ipad"):
+		return "iPadOS"
+	case strings.Contains(ua, "macos"), strings.Contains(ua, "mac os"), strings.Contains(ua, "macintosh"):
+		return "macOS"
+	case strings.Contains(ua, "iphone"), strings.Contains(ua, "ios"), strings.Contains(ua, "apple"):
 		return "iOS"
 	case strings.Contains(ua, "roku"):
 		return "Roku"

@@ -1032,7 +1032,7 @@ func (s *Service) searchWatchChannelsByPhrase(ctx, fallbackCtx context.Context, 
 		}
 		prefix := words[0]
 		nids, err := s.watchChannelIDs(fallbackCtx,
-			`SELECT id FROM livetv_channels WHERE lower(coalesce(json_extract(data,'$.name'),''))>=?1 AND lower(coalesce(json_extract(data,'$.name'),''))<(?1 || char(65535)) LIMIT ?2`,
+			`SELECT id FROM livetv_channels WHERE `+store.FoldPrefixRangeSQL(store.SQLite, `coalesce(json_extract(data,'$.name'),'')`, prefix, "?1", "(?1 || char(65535))")+` LIMIT ?2`,
 			prefix, limit,
 		)
 		if err != nil {
@@ -1081,7 +1081,7 @@ func (s *Service) searchWatchChannelsHeadToHead(ctx context.Context, pg, searchR
 	// Cold-start fallback: bounded prefix lookup on first token of sideA.
 	prefix := a[0]
 	return s.collectWatchChannelIDs(ctx,
-		`SELECT id FROM livetv_channels WHERE lower(coalesce(json_extract(data,'$.name'),''))>=? AND lower(coalesce(json_extract(data,'$.name'),''))<? LIMIT ?`,
+		`SELECT id FROM livetv_channels WHERE `+store.FoldPrefixRangeSQL(store.SQLite, `coalesce(json_extract(data,'$.name'),'')`, prefix, "?", "?")+` LIMIT ?`,
 		prefix, prefix+"\uffff", limit,
 	)
 }
@@ -1101,7 +1101,7 @@ func (s *Service) searchWatchProgrammesHeadToHead(ctx context.Context, pg bool, 
 	var expr, query string
 	if pg {
 		expr = "(" + strings.Join(a, " | ") + ") & (" + strings.Join(b, " | ") + ")"
-		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple',coalesce(p.data::jsonb->'item'->>'title','') || ' ' || coalesce(p.data::jsonb->'item'->>'episodeTitle','') || ' ' || coalesce(p.data::jsonb->'item'->>'summary','')) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		qa := make([]string, len(a))
 		for i, w := range a {
@@ -1138,7 +1138,7 @@ func (s *Service) searchWatchProgrammesByPhrase(ctx context.Context, pg bool, ph
 	var expr, query string
 	if pg {
 		expr = strings.Join(words, " & ")
-		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple',coalesce(p.data::jsonb->'item'->>'title','') || ' ' || coalesce(p.data::jsonb->'item'->>'episodeTitle','') || ' ' || coalesce(p.data::jsonb->'item'->>'summary','')) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		q := make([]string, len(words))
 		for i, w := range words {

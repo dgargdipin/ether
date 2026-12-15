@@ -1,0 +1,1006 @@
+{
+  "device": {
+    "id": "tab-a11",
+    "model": "Samsung SM-X230",
+    "os": "Android 16"
+  },
+  "app": {
+    "name": "Vela",
+    "version": "0.3.3",
+    "build": "3003"
+  },
+  "protocol": "vela",
+  "negotiation": {
+    "client": {
+      "audioCodecs": [
+        "aac",
+        "ac3",
+        "eac3",
+        "mp3",
+        "alac",
+        "flac",
+        "opus",
+        "vorbis",
+        "pcm"
+      ],
+      "audioOutput": {
+        "immersive": [],
+        "lossless": false,
+        "maxChannels": 2,
+        "maxSampleRate": 48000,
+        "passthrough": []
+      },
+      "containers": [
+        "mp4",
+        "mp3",
+        "aac",
+        "m4a",
+        "m4b",
+        "flac",
+        "ogg",
+        "webm",
+        "wav"
+      ],
+      "dolbyVisionProfiles": [],
+      "hdr": [],
+      "hls": true,
+      "maxHeight": 2160,
+      "maxWidth": 4096,
+      "mse": false,
+      "originalPlayback": {
+        "audioDecoders": [
+          "aac",
+          "ac3",
+          "eac3",
+          "dts",
+          "truehd",
+          "mlp",
+          "flac",
+          "alac",
+          "opus",
+          "vorbis",
+          "mp3",
+          "mp2",
+          "pcm_s16le",
+          "pcm_s24le",
+          "pcm_s32le",
+          "pcm_bluray",
+          "pcm_dvd"
+        ],
+        "demuxContainers": [
+          "mkv",
+          "webm",
+          "mp4",
+          "mov",
+          "mpegts",
+          "avi",
+          "ogg",
+          "flv",
+          "mpegps"
+        ],
+        "range": true,
+        "version": 1,
+        "videoDecoders": [
+          "h264",
+          "hevc",
+          "vp9"
+        ],
+        "webgpu": false
+      },
+      "subtitleFormats": [
+        "webvtt",
+        "srt",
+        "ass",
+        "ssa",
+        "pgs",
+        "tx3g"
+      ],
+      "videoCodecs": [
+        "h264",
+        "hevc",
+        "vp9"
+      ]
+    },
+    "device": {
+      "appVersion": "0.3.3",
+      "platform": "android"
+    },
+    "path": "/vela/v0/negotiate",
+    "titleId": null
+  },
+  "observations": [
+    {
+      "clip": "Audio - AAC.mkv",
+      "observedAt": "2026-12-10T21:29:42.306-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "request": {
+        "path": "/vela/v0/playback",
+        "titleId": "0000000000000001001ff973cafa800e",
+        "client": "Identical to the captured negotiation above"
+      },
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The frame counter advanced from 262 to 349 on device. Thread storage: capability-evidence/tab-a11-vela-aac-a.png and tab-a11-vela-aac-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 4K in MP4.mp4",
+      "observedAt": "2026-12-10T21:30:43.645-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The source picture changed between captures. Thread storage: capability-evidence/tab-a11-vela-h-264-high-4k-in-mp4-a.png and tab-a11-vela-h-264-high-4k-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main10 4K in MP4.mp4",
+      "observedAt": "2026-12-10T21:30:52.372-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The source picture changed between captures. Thread storage: capability-evidence/tab-a11-vela-hevc-main10-4k-in-mp4-a.png and tab-a11-vela-hevc-main10-4k-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T21:31:01.010-05:00",
+      "state": "plays",
+      "picture": "Advancing HDR10 source picture; playback info reported hardware tone mapping to SDR",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The source picture changed between captures. Thread storage: capability-evidence/tab-a11-vela-hevc-hdr10-in-mp4-a.png and tab-a11-vela-hevc-hdr10-in-mp4-b.png.",
+        "Playback info showed Original direct and SDR tone mapping. Thread storage: capability-evidence/tab-a11-vela-hevc-hdr10-info.png."
+      ]
+    },
+    {
+      "clip": "HEVC HLG in MP4.mp4",
+      "observedAt": "2026-12-10T21:31:09.838-05:00",
+      "state": "plays",
+      "picture": "Advancing HLG source picture; playback info reported hardware tone mapping to SDR",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The source picture changed between captures. Thread storage: capability-evidence/tab-a11-vela-hevc-hlg-in-mp4-a.png and tab-a11-vela-hevc-hlg-in-mp4-b.png.",
+        "Playback info showed Original direct and SDR tone mapping. Thread storage: capability-evidence/tab-a11-vela-hevc-hlg-info.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 5 in MP4.mp4",
+      "observedAt": "2026-12-10T21:31:18.503-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "Vela said playback requires video conversion, which is disabled for the test viewer. No bytes were delivered. Thread storage: capability-evidence/tab-a11-vela-dolby-vision-profile-5-in-mp4-a.png."
+      ]
+    },
+    {
+      "clip": "AV1 HDR10 in MP4.mp4",
+      "observedAt": "2026-12-10T21:31:27.246-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "Vela said playback requires video conversion, which is disabled for the test viewer. No bytes were delivered. Thread storage: capability-evidence/tab-a11-vela-av1-hdr10-in-mp4-a.png."
+      ]
+    },
+    {
+      "clip": "VP9 Profile 2 HDR in MKV.mkv",
+      "observedAt": "2026-12-10T21:31:36.053-05:00",
+      "state": "plays",
+      "picture": "Advancing VP9 Profile 2 HDR source picture; playback info reported hardware tone mapping to SDR",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The source picture changed between captures. Thread storage: capability-evidence/tab-a11-vela-vp9-profile-2-hdr-in-mkv-a.png and tab-a11-vela-vp9-profile-2-hdr-in-mkv-b.png.",
+        "Playback info showed Original direct and SDR tone mapping. Thread storage: capability-evidence/tab-a11-vela-vp9-hdr-info.png.",
+        "FFprobe identified Profile 2 and yuv420p10le. Vela\u2019s Video line reports 8-bit for this file. The report disagrees with the source probe."
+      ]
+    },
+    {
+      "clip": "Subtitles - SRT.mkv",
+      "observedAt": "2026-12-10T21:31:44.876-05:00",
+      "state": "plays",
+      "picture": "Advancing SDR test pattern",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "SRT rendered after selecting its track",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The source picture changed between captures. Thread storage: capability-evidence/tab-a11-vela-subtitles-srt-a.png and tab-a11-vela-subtitles-srt-b.png.",
+        "Thread storage: capability-evidence/tab-a11-vela-srt-rendered.png."
+      ]
+    },
+    {
+      "clip": "AV1 10-bit in MKV.mkv",
+      "observedAt": "2026-12-10T21:33:29.228-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/tab-a11-vela-av1-10-bit-in-mkv-a.png."
+      ]
+    },
+    {
+      "clip": "AV1 10-bit in MP4.mp4",
+      "observedAt": "2026-12-10T21:33:37.865-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/tab-a11-vela-av1-10-bit-in-mp4-a.png."
+      ]
+    },
+    {
+      "clip": "AV1 8-bit in MKV.mkv",
+      "observedAt": "2026-12-10T21:33:46.759-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/tab-a11-vela-av1-8-bit-in-mkv-a.png."
+      ]
+    },
+    {
+      "clip": "AV1 8-bit in MP4.mp4",
+      "observedAt": "2026-12-10T21:33:55.832-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/tab-a11-vela-av1-8-bit-in-mp4-a.png."
+      ]
+    },
+    {
+      "clip": "AV1 HDR10 in MKV.mkv",
+      "observedAt": "2026-12-10T21:34:05.538-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/tab-a11-vela-av1-hdr10-in-mkv-a.png."
+      ]
+    },
+    {
+      "clip": "Audio - AC3.mkv",
+      "observedAt": "2026-12-10T21:34:13.980-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AC3 track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-audio-ac3-a.png, capability-evidence/tab-a11-vela-audio-ac3-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - DTS.mkv",
+      "observedAt": "2026-12-10T21:34:22.711-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original DTS track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-audio-dts-a.png, capability-evidence/tab-a11-vela-audio-dts-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - DTS-HD MA.mkv",
+      "observedAt": "2026-12-10T21:34:32.108-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original DTS-HD MA track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-audio-dts-hd-ma-a.png, capability-evidence/tab-a11-vela-audio-dts-hd-ma-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - EAC3.mkv",
+      "observedAt": "2026-12-10T21:34:40.827-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original EAC3 track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-audio-eac3-a.png, capability-evidence/tab-a11-vela-audio-eac3-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - EAC3 Atmos.mkv",
+      "observedAt": "2026-12-10T21:34:50.269-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original EAC3 Atmos track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-audio-eac3-atmos-a.png, capability-evidence/tab-a11-vela-audio-eac3-atmos-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - FLAC.mkv",
+      "observedAt": "2026-12-10T21:34:59.345-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original FLAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-audio-flac-a.png, capability-evidence/tab-a11-vela-audio-flac-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - Opus.mkv",
+      "observedAt": "2026-12-10T21:35:08.180-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original Opus track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-audio-opus-a.png, capability-evidence/tab-a11-vela-audio-opus-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - TrueHD.mkv",
+      "observedAt": "2026-12-10T21:35:17.038-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original TrueHD track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-audio-truehd-a.png, capability-evidence/tab-a11-vela-audio-truehd-b.png."
+      ]
+    },
+    {
+      "clip": "Audio - TrueHD Atmos.mkv",
+      "observedAt": "2026-12-10T21:35:25.657-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original TrueHD Atmos track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-audio-truehd-atmos-a.png, capability-evidence/tab-a11-vela-audio-truehd-atmos-b.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 7 FEL in MKV.mkv",
+      "observedAt": "2026-12-10T21:35:34.375-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/tab-a11-vela-dolby-vision-profile-7-fel-in-mkv-a.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 7 MEL in MKV.mkv",
+      "observedAt": "2026-12-10T21:35:43.127-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/tab-a11-vela-dolby-vision-profile-7-mel-in-mkv-a.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 8.1 in MP4.mp4",
+      "observedAt": "2026-12-10T21:35:51.719-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/tab-a11-vela-dolby-vision-profile-8-1-in-mp4-a.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 8.4 in MP4.mp4",
+      "observedAt": "2026-12-10T21:36:00.609-05:00",
+      "state": "server_refused",
+      "picture": "unverified",
+      "audio": "unverified",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "bytes": 0
+      },
+      "evidence": [
+        "The app displayed the disabled video-conversion message before rendering. No original delivery was admitted.",
+        "Thread storage: capability-evidence/tab-a11-vela-dolby-vision-profile-8-4-in-mp4-a.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 1080p in MKV.mkv",
+      "observedAt": "2026-12-10T21:36:09.443-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-h-264-high-1080p-in-mkv-a.png, capability-evidence/tab-a11-vela-h-264-high-1080p-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 1080p in MP4.mp4",
+      "observedAt": "2026-12-10T21:36:18.271-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-h-264-high-1080p-in-mp4-a.png, capability-evidence/tab-a11-vela-h-264-high-1080p-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 1080p in TS.ts",
+      "observedAt": "2026-12-10T21:36:27.250-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-h-264-high-1080p-in-ts-a.png, capability-evidence/tab-a11-vela-h-264-high-1080p-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 4K in MKV.mkv",
+      "observedAt": "2026-12-10T21:36:36.032-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-h-264-high-4k-in-mkv-a.png, capability-evidence/tab-a11-vela-h-264-high-4k-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "H.264 High 4K in TS.ts",
+      "observedAt": "2026-12-10T21:36:47.193-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-h-264-high-4k-in-ts-a.png, capability-evidence/tab-a11-vela-h-264-high-4k-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HDR10 in MKV.mkv",
+      "observedAt": "2026-12-10T21:36:56.872-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR or Dolby Vision display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-hdr10-in-mkv-a.png, capability-evidence/tab-a11-vela-hevc-hdr10-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HDR10 in TS.ts",
+      "observedAt": "2026-12-10T21:37:05.244-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR or Dolby Vision display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-hdr10-in-ts-a.png, capability-evidence/tab-a11-vela-hevc-hdr10-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HLG in MKV.mkv",
+      "observedAt": "2026-12-10T21:37:14.902-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR or Dolby Vision display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-hlg-in-mkv-a.png, capability-evidence/tab-a11-vela-hevc-hlg-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC HLG in TS.ts",
+      "observedAt": "2026-12-10T21:37:22.763-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR or Dolby Vision display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-hlg-in-ts-a.png, capability-evidence/tab-a11-vela-hevc-hlg-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 1080p in MKV.mkv",
+      "observedAt": "2026-12-10T21:37:31.643-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main-1080p-in-mkv-a.png, capability-evidence/tab-a11-vela-hevc-main-1080p-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 1080p in MP4.mp4",
+      "observedAt": "2026-12-10T21:37:40.455-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main-1080p-in-mp4-a.png, capability-evidence/tab-a11-vela-hevc-main-1080p-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 1080p in TS.ts",
+      "observedAt": "2026-12-10T21:37:49.233-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main-1080p-in-ts-a.png, capability-evidence/tab-a11-vela-hevc-main-1080p-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 4K in MKV.mkv",
+      "observedAt": "2026-12-10T21:37:58.755-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main-4k-in-mkv-a.png, capability-evidence/tab-a11-vela-hevc-main-4k-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 4K in MP4.mp4",
+      "observedAt": "2026-12-10T21:38:08.061-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main-4k-in-mp4-a.png, capability-evidence/tab-a11-vela-hevc-main-4k-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main 4K in TS.ts",
+      "observedAt": "2026-12-10T21:38:17.064-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main-4k-in-ts-a.png, capability-evidence/tab-a11-vela-hevc-main-4k-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main10 1080p in MKV.mkv",
+      "observedAt": "2026-12-10T21:38:25.997-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main10-1080p-in-mkv-a.png, capability-evidence/tab-a11-vela-hevc-main10-1080p-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main10 1080p in MP4.mp4",
+      "observedAt": "2026-12-10T21:38:35.059-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main10-1080p-in-mp4-a.png, capability-evidence/tab-a11-vela-hevc-main10-1080p-in-mp4-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main10 1080p in TS.ts",
+      "observedAt": "2026-12-10T21:38:44.072-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main10-1080p-in-ts-a.png, capability-evidence/tab-a11-vela-hevc-main10-1080p-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main10 4K in MKV.mkv",
+      "observedAt": "2026-12-10T21:38:52.977-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main10-4k-in-mkv-a.png, capability-evidence/tab-a11-vela-hevc-main10-4k-in-mkv-b.png."
+      ]
+    },
+    {
+      "clip": "HEVC Main10 4K in TS.ts",
+      "observedAt": "2026-12-10T21:39:01.880-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "ts"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-hevc-main10-4k-in-ts-a.png, capability-evidence/tab-a11-vela-hevc-main10-4k-in-ts-b.png."
+      ]
+    },
+    {
+      "clip": "Subtitles - ASS.mkv",
+      "observedAt": "2026-12-10T21:39:11.098-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "ASS rendered after selecting its track",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-subtitles-ass-a.png, capability-evidence/tab-a11-vela-subtitles-ass-b.png.",
+        "Thread storage: capability-evidence/tab-a11-vela-ass-rendered.png."
+      ]
+    },
+    {
+      "clip": "Subtitles - PGS.mkv",
+      "observedAt": "2026-12-10T21:39:20.205-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "PGS rendered after selecting its track",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-subtitles-pgs-a.png, capability-evidence/tab-a11-vela-subtitles-pgs-b.png.",
+        "Thread storage: capability-evidence/tab-a11-vela-pgs-rendered.png."
+      ]
+    },
+    {
+      "clip": "Subtitles - VobSub.mkv",
+      "observedAt": "2026-12-10T21:49:44.575-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "VobSub rendered after selecting the English track with a valid palette",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mkv"
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/tab-a11-vela-vobsub-rendered.png. The capture shows the embedded bitmap cue over the original picture.",
+        "The native subtitleFormats list omits dvdsub even though this device rendered the VobSub cue."
+      ],
+      "clipSha256": "0b9f37e200983345bb3337a5f98e568f7632c1bbf0838d72e8969cd68a5854f6",
+      "priorFixture": {
+        "clipSha256": "dc5b9564a13b73857f3444eff99a12566cd0baeace792162705afe94b99add75",
+        "result": "Original picture played. The VobSub parser skipped the cue because the archived index lacked its palette."
+      }
+    },
+    {
+      "clip": "VP9 Profile 2 HDR in MP4.mp4",
+      "observedAt": "2026-12-10T21:39:39.702-05:00",
+      "state": "plays",
+      "picture": "Advancing source picture; HDR or Dolby Vision display mode unverified",
+      "audio": "Original AAC track delivered; device muted",
+      "subtitles": "not_applicable",
+      "delivery": {
+        "decision": "directplay",
+        "videoCopy": true,
+        "audioCopy": true,
+        "container": "mp4"
+      },
+      "evidence": [
+        "The original video frame changed between the two on-device captures.",
+        "Thread storage: capability-evidence/tab-a11-vela-vp9-profile-2-hdr-in-mp4-a.png, capability-evidence/tab-a11-vela-vp9-profile-2-hdr-in-mp4-b.png."
+      ]
+    }
+  ]
+}

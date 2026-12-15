@@ -84,8 +84,32 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		}
 		return w.Code
 	}
+	if rows := b.ShortMediaSessions(); len(rows) != 0 {
+		t.Fatalf("unused preview grant counted as activity: %+v", rows)
+	}
 	if code := serve(grant, &access); code != 200 {
 		t.Fatal("preview not playable", code)
+	}
+	if rows := b.ShortMediaSessions(); len(rows) != 1 || rows[0].ID != grant.SessionID {
+		t.Fatalf("recent preview delivery missing: %+v", rows)
+	}
+	// A resume before the idle deadline renews the grant beyond the original
+	// two-minute cutoff, even if the broker prunes between requests.
+	for range 2 {
+		now = now.Add(90 * time.Second)
+		if rows := b.ShortMediaSessions(); len(rows) != 0 {
+			t.Fatalf("idle preview still counts as activity: %+v", rows)
+		}
+		b.mu.Lock()
+		b.prunePreviewsLocked()
+		b.mu.Unlock()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, grant.URL, nil)
+		r.Header.Set("Range", "bytes=8-")
+		b.ServeMediaAccess(w, r, access)
+		if w.Code != http.StatusPartialContent || w.Body.String() != "bytes" {
+			t.Fatal("preview range resume failed", w.Code, w.Body.String())
+		}
 	}
 	wrong := access
 	wrong.Viewer = &core.Viewer{ID: 2}
@@ -101,7 +125,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code := serve(grant, nil); code != 404 {
+	if code := serve(grant, nil); code != http.StatusResetContent {
 		t.Fatal("replaced grant survived", code)
 	}
 	list, err := b.Sessions(ctx, access)
@@ -111,7 +135,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 	if err = b.Command(ctx, req.Viewer, replacement.Grant.SessionID, frontend.Command{Kind: frontend.CommandStop}); err != nil {
 		t.Fatal(err)
 	}
-	if code := serve(replacement.Grant, nil); code != 404 {
+	if code := serve(replacement.Grant, nil); code != http.StatusResetContent {
 		t.Fatal("stopped grant survived", code)
 	}
 	req.IdempotencyKey = "focus-3"
@@ -120,7 +144,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(3 * time.Minute)
-	if code := serve(expired.Grant, nil); code != 404 {
+	if code := serve(expired.Grant, nil); code != http.StatusResetContent {
 		t.Fatal("expired grant survived", code)
 	}
 	// Cold focus must return promptly without promising a grant. A fresh poll
@@ -134,7 +158,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		t.Fatal("pending status changed", polled, err)
 	}
 	b.mu.Lock()
-	done := b.previewPreparations[req.Viewer.ID].done
+	done := b.previewPreparations[trailerIdentity(req.Viewer.ID, req, "preview").slot].done
 	b.mu.Unlock()
 	close(cold)
 	<-done
@@ -158,7 +182,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		fullReq := req
 		fullReq.Item, fullReq.IdempotencyKey = extra, "explicit-play"
 		full, err := extras.ExtraPlayback(ctx, fullReq)
-		if err != nil || full.State != "ready" || full.Grant.Purpose != "playback" || full.Grant.ActivePicture != nil {
+		if err != nil || full.State != "ready" || full.Grant.Purpose != "playback" || full.Grant.ActivePicture != picture {
 			t.Fatal(full, err)
 		}
 		again, err := extras.ExtraPlayback(ctx, fullReq)
@@ -226,7 +250,7 @@ func TestPreviewRefocusReusesWorkerSlot(t *testing.T) {
 		b.previewWG.Wait()
 	}()
 	preview := func(viewer int64, item core.RatingKey, poll bool) (*previewPreparation, error) {
-		return b.previewSource(ctx, PreviewRequest{Item: item}, &core.Viewer{ID: viewer}, &core.Title{Key: item}, poll)
+		return b.previewSource(ctx, &core.Viewer{ID: viewer}, &core.Title{Key: item}, trailerIdentity(viewer, PreviewRequest{Item: item}, "preview"), poll)
 	}
 	if _, err := preview(1, 1, false); !errors.Is(err, ErrPreviewPreparing) {
 		t.Fatal("initial focus:", err)
@@ -254,7 +278,7 @@ func TestPreviewRefocusReusesWorkerSlot(t *testing.T) {
 		t.Fatal("latest focus:", err)
 	}
 	b.mu.Lock()
-	done := b.previewPreparations[1].done
+	done := b.previewPreparations[previewSlot{viewer: 1, purpose: "preview"}].done
 	b.mu.Unlock()
 	// Cancellation of the harness releases the old source callback. The
 	// replacement workers use detached request contexts.
@@ -263,7 +287,7 @@ func TestPreviewRefocusReusesWorkerSlot(t *testing.T) {
 	if key := <-starts; key != 3 {
 		t.Fatal("viewer slot ran a superseded focus:", key)
 	}
-	job, err := b.previewSource(context.Background(), PreviewRequest{Item: 3}, &core.Viewer{ID: 1}, &core.Title{Key: 3}, true)
+	job, err := b.previewSource(context.Background(), &core.Viewer{ID: 1}, &core.Title{Key: 3}, trailerIdentity(1, PreviewRequest{Item: 3}, "preview"), true)
 	if err != nil || job.source.SourceGeneration != "replacement" {
 		t.Fatal("replacement unavailable:", err)
 	}

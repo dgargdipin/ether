@@ -11,6 +11,11 @@ export interface TitleCard {
   manualType?: "movie" | "other" | "show" | "episode" | "season";
   key: string;
   type: MediaKind;
+  contentKind?: PluginCollectionKind;
+  mediaClass?: string;
+  kindLabel?: string;
+  itemRef?: string;
+  tmdbId?: number;
   title: string;
   year?: number;
   summary?: string;
@@ -34,8 +39,8 @@ export interface ShowOrderCard extends TitleCard {
 }
 
 export interface TitleDetail extends TitleCard {
+  isReleased: boolean;
   episodeOrder?: EpisodeOrderDetails;
-  tmdbId?: number;
   imdbId?: string;
   cast?: { id: number; name: string; role?: string; image?: string }[];
   directors?: { id: number; name: string; image?: string }[];
@@ -79,6 +84,7 @@ export interface TitleLibraryStatus {
 
 const RULE_FIELDS = [
   "title",
+  "titleText",
   "genre",
   "keyword",
   "person",
@@ -101,8 +107,11 @@ const RULE_FIELDS = [
   "watched",
   "inProgress",
   "addedAt",
+  "etherAdded",
+  "displayAddedAt",
 ] as const;
-export type RuleField = (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer";
+export type RuleField =
+  (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer" | "library" | "tag";
 
 const RULE_OPS = [
   "is",
@@ -182,7 +191,15 @@ export type Refresh = "live" | "hourly" | "daily" | "weekly";
 export type ArtworkMode = "auto" | "collage" | "backdrop" | "tmdb" | "custom";
 export type DeviceClass = "tv" | "mobile" | "web" | "desktop";
 
+export type PluginCollectionKind = `plugin:${string}:${string}`;
+
+export type CollectionOrder =
+  "existing" | "alphabetical" | "newest" | "updated" | "size" | "custom";
+
 export interface CollectionSpec {
+  watchOrder?: boolean;
+  sortTitle?: string;
+  favorite?: boolean;
   updates?: "viewer" | "live";
   rowPluginId?: string;
   rowPluginName?: string;
@@ -194,11 +211,13 @@ export interface CollectionSpec {
   id?: string;
   name: string;
   description?: string;
-  mediaType: "movie" | "show" | "mixed";
+  mediaType: "movie" | "show" | "mixed" | PluginCollectionKind;
+  contentScope?: string[];
   sources: Source[];
   match: "all" | "any";
   rules: Rule[];
   exclude: Rule[];
+  excludeKeys?: string[];
   sort: CollectionSort;
   sortDesc: boolean;
   limit: number;
@@ -383,6 +402,7 @@ export interface CollectionUse {
 
 export interface CollectionUsage {
   uses: CollectionUse[];
+  pickedOn?: string[];
 }
 
 export interface CollectionPreview {
@@ -391,6 +411,7 @@ export interface CollectionPreview {
   items: TitleCard[];
   warnings: string[];
   tookMs: number;
+  buildItems?: TitleCard[];
   popularityRange?: { low: number; high: number };
 }
 
@@ -462,7 +483,8 @@ export interface LookupResult {
 
 export type ViewerAccessStatus = "owner" | "active" | "imported" | "inactive";
 
-export type ViewerSource = "owner" | "local" | "invite" | "plex" | "plexHome" | "dlnaGuest";
+export type ViewerSource =
+  "owner" | "local" | "invite" | "plex" | "plexHome" | "dlnaGuest" | "signInProvider";
 
 /** What the owner may do with this viewer, and who manages the account. */
 export interface ViewerLifecycle {
@@ -479,6 +501,7 @@ export interface ViewerLifecycle {
 }
 
 export interface Viewer {
+  kidProfile?: boolean;
   id: number;
   plexId: number;
   username: string;
@@ -502,6 +525,7 @@ interface ViewerActivity {
 }
 
 export interface ViewerDetail extends Viewer {
+  profilePinRequired?: boolean;
   recent: ViewerActivity[];
 }
 
@@ -532,7 +556,6 @@ export interface TasteProfile {
   overrides: TasteOverride[];
 }
 
-export type Device = "tv" | "mobile" | "web" | "desktop";
 export type Daypart = "morning" | "afternoon" | "evening" | "late";
 
 interface RankerFeature {

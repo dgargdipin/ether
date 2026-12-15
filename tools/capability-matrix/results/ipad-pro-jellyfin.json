@@ -1,0 +1,581 @@
+{
+  "device": {
+    "id": "ipad-pro",
+    "model": "iPad13,8",
+    "os": "iPadOS 27.2.1"
+  },
+  "app": {
+    "name": "Jellyfin",
+    "version": "1.8.0",
+    "build": "1.8.0.5",
+    "product": "Jellyfin iPadOS"
+  },
+  "protocol": "jellyfin",
+  "labBuild": "0.4.0-beta.1-lab.23",
+  "observations": [
+    {
+      "clip": "Audio - AAC.mkv",
+      "observedAt": "2026-12-10T23:38:46.223-05:00",
+      "state": "remux_failed",
+      "picture": "Jellyfin displayed “Playback failed because the media is not supported by this client.” No advancing picture was observed.",
+      "audio": "The selected plan copied AAC to HLS. Audio rendering remains unverified.",
+      "subtitles": "No subtitles in the source.",
+      "request": {
+        "AutoOpenLiveStream": true,
+        "IsPlayback": true,
+        "declaredClient": "Jellyfin%20iPadOS",
+        "deviceFamily": "ipad",
+        "deviceProfile": {
+          "CodecProfiles": [
+            {
+              "Codec": "h264",
+              "Conditions": [
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoProfile",
+                  "Value": "high|main|baseline|constrained baseline"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR"
+                },
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsInterlaced",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "LessThanEqual",
+                  "IsRequired": false,
+                  "Property": "VideoLevel",
+                  "Value": "42"
+                }
+              ],
+              "Container": "ts",
+              "Type": "Video"
+            },
+            {
+              "Codec": "h264",
+              "Conditions": [
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoProfile",
+                  "Value": "high|main|baseline|constrained baseline"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR"
+                },
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsInterlaced",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "LessThanEqual",
+                  "IsRequired": false,
+                  "Property": "VideoLevel",
+                  "Value": "42"
+                }
+              ],
+              "Container": "mp4",
+              "Type": "Video"
+            },
+            {
+              "Codec": "h264",
+              "Conditions": [
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoProfile",
+                  "Value": "high|main|baseline|constrained baseline"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR"
+                },
+                {
+                  "Condition": "LessThanEqual",
+                  "IsRequired": false,
+                  "Property": "VideoLevel",
+                  "Value": "52"
+                },
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsInterlaced",
+                  "Value": "true"
+                }
+              ],
+              "Type": "Video"
+            },
+            {
+              "Codec": "hevc",
+              "Conditions": [
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoProfile",
+                  "Value": "main|main 10"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR|HDR10|HDR10Plus|HLG|DOVI|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR|DOVIWithHDR10Plus"
+                },
+                {
+                  "Condition": "LessThanEqual",
+                  "IsRequired": false,
+                  "Property": "VideoLevel",
+                  "Value": "153"
+                },
+                {
+                  "Condition": "NotEquals",
+                  "IsRequired": false,
+                  "Property": "IsInterlaced",
+                  "Value": "true"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": true,
+                  "Property": "VideoCodecTag",
+                  "Value": "hvc1|dvh1"
+                },
+                {
+                  "Condition": "LessThanEqual",
+                  "IsRequired": true,
+                  "Property": "VideoFramerate",
+                  "Value": "60"
+                }
+              ],
+              "Type": "Video"
+            },
+            {
+              "Codec": "vp9",
+              "Conditions": [
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR|HDR10|HDR10Plus|HLG"
+                }
+              ],
+              "Type": "Video"
+            },
+            {
+              "Codec": "av1",
+              "Conditions": [
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoProfile",
+                  "Value": "main"
+                },
+                {
+                  "Condition": "EqualsAny",
+                  "IsRequired": false,
+                  "Property": "VideoRangeType",
+                  "Value": "SDR|HDR10|HDR10Plus|HLG"
+                },
+                {
+                  "Condition": "LessThanEqual",
+                  "IsRequired": false,
+                  "Property": "VideoLevel",
+                  "Value": "15"
+                }
+              ],
+              "Type": "Video"
+            }
+          ],
+          "ContainerProfiles": [],
+          "DirectPlayProfiles": [
+            {
+              "AudioCodec": "vorbis,opus",
+              "Container": "webm",
+              "Type": "Video",
+              "VideoCodec": "vp8"
+            },
+            {
+              "AudioCodec": "aac,opus,flac,alac",
+              "Container": "mp4,m4v",
+              "Type": "Video",
+              "VideoCodec": "h264,hevc"
+            },
+            {
+              "AudioCodec": "aac,opus,flac,alac",
+              "Container": "mov",
+              "Type": "Video",
+              "VideoCodec": "h264"
+            },
+            {
+              "Container": "opus",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "opus",
+              "Container": "webm",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "mp3",
+              "Container": "ts",
+              "Type": "Audio"
+            },
+            {
+              "Container": "mp3",
+              "Type": "Audio"
+            },
+            {
+              "Container": "aac",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "aac",
+              "Container": "m4a",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "aac",
+              "Container": "m4b",
+              "Type": "Audio"
+            },
+            {
+              "Container": "flac",
+              "Type": "Audio"
+            },
+            {
+              "Container": "alac",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "alac",
+              "Container": "m4a",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "alac",
+              "Container": "m4b",
+              "Type": "Audio"
+            },
+            {
+              "Container": "webma",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "webma",
+              "Container": "webm",
+              "Type": "Audio"
+            },
+            {
+              "Container": "wav",
+              "Type": "Audio"
+            },
+            {
+              "Container": "ogg",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "aac,flac,alac",
+              "Container": "hls",
+              "Type": "Video",
+              "VideoCodec": "hevc,h264,vp9"
+            },
+            {
+              "AudioCodec": "aac,mp3",
+              "Container": "hls",
+              "Type": "Video",
+              "VideoCodec": "h264"
+            }
+          ],
+          "MaxStaticBitrate": 100000000,
+          "MaxStreamingBitrate": 120000000,
+          "SubtitleProfiles": [
+            {
+              "Format": "ether-progressive-vtt",
+              "Method": "External"
+            },
+            {
+              "Format": "vtt",
+              "Method": "External"
+            },
+            {
+              "Format": "ass",
+              "Method": "External"
+            },
+            {
+              "Format": "ssa",
+              "Method": "External"
+            }
+          ],
+          "TranscodingProfiles": [
+            {
+              "AudioCodec": "aac",
+              "BreakOnNonKeyFrames": true,
+              "Container": "mp4",
+              "Context": "Streaming",
+              "EnableAudioVbrEncoding": true,
+              "MaxAudioChannels": "6",
+              "MinSegments": "2",
+              "Protocol": "hls",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "aac",
+              "Container": "aac",
+              "Context": "Streaming",
+              "MaxAudioChannels": "6",
+              "Protocol": "http",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "mp3",
+              "Container": "mp3",
+              "Context": "Streaming",
+              "MaxAudioChannels": "6",
+              "Protocol": "http",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "opus",
+              "Container": "opus",
+              "Context": "Streaming",
+              "MaxAudioChannels": "6",
+              "Protocol": "http",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "wav",
+              "Container": "wav",
+              "Context": "Streaming",
+              "MaxAudioChannels": "6",
+              "Protocol": "http",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "opus",
+              "Container": "opus",
+              "Context": "Static",
+              "MaxAudioChannels": "6",
+              "Protocol": "http",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "mp3",
+              "Container": "mp3",
+              "Context": "Static",
+              "MaxAudioChannels": "6",
+              "Protocol": "http",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "aac",
+              "Container": "aac",
+              "Context": "Static",
+              "MaxAudioChannels": "6",
+              "Protocol": "http",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "wav",
+              "Container": "wav",
+              "Context": "Static",
+              "MaxAudioChannels": "6",
+              "Protocol": "http",
+              "Type": "Audio"
+            },
+            {
+              "AudioCodec": "aac,flac,alac",
+              "BreakOnNonKeyFrames": true,
+              "Container": "mp4",
+              "Context": "Streaming",
+              "MaxAudioChannels": "6",
+              "MinSegments": "2",
+              "Protocol": "hls",
+              "Type": "Video",
+              "VideoCodec": "hevc,h264,vp9"
+            },
+            {
+              "AudioCodec": "aac,mp3",
+              "BreakOnNonKeyFrames": true,
+              "Container": "ts",
+              "Context": "Streaming",
+              "MaxAudioChannels": "6",
+              "MinSegments": "2",
+              "Protocol": "hls",
+              "Type": "Video",
+              "VideoCodec": "h264"
+            }
+          ]
+        },
+        "method": "POST",
+        "path": "/jellyfin/Items/0000000000000001001ff973cafa800e/PlaybackInfo",
+        "query": {},
+        "status": 200
+      },
+      "delivery": {
+        "decision": "copy",
+        "transport": "HLS",
+        "container": "mpegts",
+        "videoCopy": true,
+        "audioCopy": true
+      },
+      "evidence": [
+        "The recorded DeviceProfile omits MKV. The playback log selected an MPEG-TS HLS remux. The original was not offered.",
+        "Thread storage: capability-evidence/ipad-jellyfin-h264-aac-mkv-player-error.png."
+      ],
+      "lab24Retest": {
+        "labBuild": "0.4.0-beta.1-lab.24",
+        "serverReplay": {
+          "item": "0000000000000001001ff973cafa800e",
+          "status": 200,
+          "error": null,
+          "mediaSources": [
+            {
+              "Container": "mkv",
+              "SupportsDirectPlay": false,
+              "SupportsDirectStream": false,
+              "SupportsTranscoding": false,
+              "TranscodingContainer": "ts",
+              "TranscodingSubProtocol": "hls",
+              "transcodingPath": "/Videos/0000000000000001001ff973cafa800e/master.m3u8"
+            }
+          ]
+        },
+        "finding": "Ether sent a remux URL with SupportsDirectPlay, SupportsDirectStream and SupportsTranscoding all false. The app showed the playback error before requesting a stream. The branch advertises the authorized HLS remux when it preserves original video.",
+        "fixCommit": "82410fc02"
+      }
+    },
+    {
+      "clip": "H.264 High 1080p in MP4.mp4",
+      "labBuild": "0.4.0-beta.1-lab.24",
+      "observedAt": "2026-12-10T23:46:50.135-05:00",
+      "state": "plays",
+      "picture": "Advancing original H.264 test pattern. The source frame counter advanced from 341 to 444.",
+      "audio": "Ether delivered original AAC. Audio rendering remains unverified.",
+      "subtitles": "No subtitles in the source.",
+      "request": {
+        "AutoOpenLiveStream": true,
+        "IsPlayback": true,
+        "declaredClient": "Jellyfin%20iPadOS",
+        "deviceFamily": "ipad",
+        "method": "POST",
+        "path": "/jellyfin/Items/0000000000000001001ff973cafa8019/PlaybackInfo",
+        "query": {},
+        "status": 200,
+        "capabilities": "Identical to the iPad Jellyfin AAC MKV request above."
+      },
+      "serverReplay": {
+        "item": "0000000000000001001ff973cafa8019",
+        "status": 200,
+        "error": null,
+        "mediaSources": [
+          {
+            "Container": "mp4",
+            "SupportsDirectPlay": true,
+            "SupportsDirectStream": true,
+            "SupportsTranscoding": false,
+            "TranscodingContainer": null,
+            "TranscodingSubProtocol": "http",
+            "transcodingPath": ""
+          }
+        ]
+      },
+      "delivery": {
+        "decision": "directplay",
+        "container": "mp4",
+        "videoCopy": true,
+        "audioCopy": true
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-jellyfin-h264-mp4-original-b.png and capability-evidence/ipad-jellyfin-h264-mp4-original-c.png."
+      ]
+    },
+    {
+      "clip": "HEVC HDR10 in MP4.mp4",
+      "labBuild": "0.4.0-beta.1-lab.24",
+      "observedAt": "2026-12-10T23:49:32.002-05:00",
+      "state": "plays",
+      "picture": "Advancing original HEVC picture. HDR10 display mode remains unverified.",
+      "audio": "Original AAC delivered. Audio rendering remains unverified.",
+      "subtitles": "No subtitles in the source.",
+      "request": {
+        "AutoOpenLiveStream": true,
+        "IsPlayback": true,
+        "declaredClient": "Jellyfin%20iPadOS",
+        "deviceFamily": "ipad",
+        "method": "POST",
+        "path": "/jellyfin/Items/0000000000000001001ff973cafa801f/PlaybackInfo",
+        "query": {},
+        "status": 200,
+        "capabilities": "Identical to the iPad Jellyfin AAC MKV request above."
+      },
+      "sourceVideoTag": "hvc1",
+      "delivery": {
+        "decision": "directplay",
+        "container": "mp4",
+        "videoCopy": true,
+        "audioCopy": true
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-jellyfin-hevc-hdr10-mp4-original-b.png and capability-evidence/ipad-jellyfin-hevc-hdr10-mp4-original-c.png."
+      ]
+    },
+    {
+      "clip": "Dolby Vision Profile 5 in MP4.mp4",
+      "labBuild": "0.4.0-beta.1-lab.24",
+      "observedAt": "2026-12-10T23:47:51.561-05:00",
+      "state": "remux_failed",
+      "picture": "Playback error before streaming. The request required hvc1 or dvh1 and the source is tagged hev1.",
+      "audio": "The remux plan copied AAC. Playback remained unmeasured.",
+      "subtitles": "No subtitles in the source.",
+      "request": {
+        "AutoOpenLiveStream": true,
+        "IsPlayback": true,
+        "declaredClient": "Jellyfin%20iPadOS",
+        "deviceFamily": "ipad",
+        "method": "POST",
+        "path": "/jellyfin/Items/0000000000000001001ff973cafa8015/PlaybackInfo",
+        "query": {},
+        "status": 200,
+        "capabilities": "Identical to the iPad Jellyfin AAC MKV request above."
+      },
+      "sourceVideoTag": "hev1",
+      "delivery": {
+        "decision": "copy",
+        "container": "fmp4",
+        "videoCopy": true,
+        "audioCopy": true
+      },
+      "evidence": [
+        "Thread storage: capability-evidence/ipad-jellyfin-dolby-vision-5-player-error.png."
+      ],
+      "serverReplay": {
+        "item": "0000000000000001001ff973cafa8015",
+        "status": 200,
+        "error": null,
+        "mediaSources": [
+          {
+            "Container": "mp4",
+            "SupportsDirectPlay": false,
+            "SupportsDirectStream": false,
+            "SupportsTranscoding": false,
+            "TranscodingContainer": "mp4",
+            "TranscodingSubProtocol": "hls",
+            "transcodingPath": "/Videos/0000000000000001001ff973cafa8015/master.m3u8"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -2,11 +2,9 @@ import { Eye, EyeOff } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button, SettingsSection } from "@braedonsaunders/appkit-ui";
 import { CopyButton } from "../../components/CopyButton";
-import { loadViewers, viewerName } from "../../components/pickers";
 import { apiFetch, errorMessage } from "../../lib/api";
 import { t } from "../../i18n";
 
-type Viewer = { id: number; title: string; username: string };
 type Connection = { url: string; username: string; password: string };
 type Grant = {
   hash: string;
@@ -27,7 +25,7 @@ function XtreamLoginRow({
   revealed,
 }: {
   grant: Grant;
-  viewer: string;
+  viewer: number;
   surface: string;
   index: number;
   busy: boolean;
@@ -153,16 +151,14 @@ function XtreamLoginRow({
  * in with per-viewer app logins (query credentials, e.g. Subsonic apps).
  */
 export function XtreamLogins({
+  viewer,
   surface = "xtream",
   title,
-  description,
 }: {
+  viewer: number;
   surface?: string;
   title?: string;
-  description?: string;
-} = {}) {
-  const [viewers, setViewers] = useState<Viewer[]>([]);
-  const [viewer, setViewer] = useState("");
+}) {
   const [grants, setGrants] = useState<Grant[]>([]);
   const [connection, setConnection] = useState<Connection>();
   const [serverUrl, setServerUrl] = useState("");
@@ -171,34 +167,20 @@ export function XtreamLogins({
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     let live = true;
-    void loadViewers()
-      .then((v) => {
-        if (live) setViewers(v);
-      })
-      .catch((e) => {
-        if (live) setError(errorMessage(e));
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
-  useEffect(() => {
-    let live = true;
     setConnection(undefined);
     setShowCreated(false);
     setGrants([]);
     setServerUrl("");
     setError("");
-    if (viewer)
-      void apiFetch<{ devices: Grant[]; xtreamUrl?: string }>(`/users/${viewer}/devices`)
-        .then((v) => {
-          if (!live) return;
-          setGrants(v.devices.filter((g) => g.surface === surface));
-          if (surface === "xtream") setServerUrl(v.xtreamUrl ?? "");
-        })
-        .catch((e) => {
-          if (live) setError(errorMessage(e));
-        });
+    void apiFetch<{ devices: Grant[]; xtreamUrl?: string }>(`/users/${viewer}/devices`)
+      .then((v) => {
+        if (!live) return;
+        setGrants(v.devices.filter((g) => g.surface === surface));
+        if (surface === "xtream") setServerUrl(v.xtreamUrl ?? "");
+      })
+      .catch((e) => {
+        if (live) setError(errorMessage(e));
+      });
     return () => {
       live = false;
     };
@@ -245,35 +227,9 @@ export function XtreamLogins({
     }
   }
   return (
-    <SettingsSection
-      title={title ?? t("IPTV apps (Xtream)")}
-      description={description ?? t("Live TV, movies and series in IPTV player apps.")}
-    >
+    <SettingsSection title={title ?? t("IPTV apps (Xtream)")}>
       <div className="space-y-4 px-5 py-4">
-        <p className="text-sm text-fg-muted">
-          {surface === "xtream"
-            ? t(
-                "Create a separate login for each device. All logins share the viewer’s stream limit.",
-              )
-            : t("Create a separate login for each device or app. Revoke one to sign that app out.")}
-        </p>
-        <label className="block space-y-2 text-sm">
-          <span>{t("Viewer")}</span>
-          <select
-            className="block w-full rounded-lg border border-border bg-surface p-2"
-            value={viewer}
-            disabled={busy}
-            onChange={(e) => setViewer(e.target.value)}
-          >
-            <option value="">{t("Choose a viewer")}</option>
-            {viewers.map((v) => (
-              <option key={v.id} value={v.id}>
-                {viewerName(v)}
-              </option>
-            ))}
-          </select>
-        </label>
-        <Button disabled={!viewer || busy} onClick={() => void create()}>
+        <Button disabled={busy} onClick={() => void create()}>
           {t("Create connection")}
         </Button>
         {connection && (

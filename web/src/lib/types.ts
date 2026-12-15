@@ -1,6 +1,9 @@
+import type { ScreenSize } from "./screen";
 /** Mirrors of the Go config/API types (internal/config, internal/admin). */
 
 import type { ViewerLifecycle } from "./contract";
+import type { AdminsSession } from "./admins";
+import type { ContactFields } from "./contact";
 
 export interface UsenetProvider {
   id: string;
@@ -104,6 +107,7 @@ export interface IndexerOrder {
   /** Owner indexer ids and plugin source ids, searched first to last. */
   order: string[];
   plugins: PluginIndexerRow[];
+  animeOnly?: string[];
 }
 
 /** What an identity rule applies to. */
@@ -175,6 +179,7 @@ export interface IndexerTestResult extends TestResult {
   ruleId?: string;
   requestType?: string;
   route?: string;
+  note?: { dailyCapResetAt: number };
 }
 
 /** Result from POST /test/indexer-identity. */
@@ -293,7 +298,7 @@ export interface DebridConfig {
   providers: DebridProvider[] | null;
   cachedOnly: boolean;
   removeUncached: boolean;
-  /** Largest HTTP range request; requests start at 512 KiB and grow. 0 = 8 MiB; max 64 MiB. */
+  /** Largest HTTP range request; requests start at 512 KiB and grow; max 64 MiB. 0 = 8 MiB, or up to 64 MiB for read-ahead and seeks on a slow-start host. */
   chunkBytes?: number;
   /** Fixed read-ahead window in chunks; 0 = adaptive to throughput, negative disables; max 32. */
   readAheadChunks?: number;
@@ -301,6 +306,8 @@ export interface DebridConfig {
   maxConnections?: number;
   /** Seconds between Real-Debrid adds per account. 0 = 20; max 300. */
   realDebridAddSpacingSeconds?: number;
+  /** Real-Debrid adds are skipped for release names containing any entry (entries with an uppercase letter match exact case; lowercase entries match any case). Empty = off; at most 32 entries of 64 characters. */
+  realDebridSkipAddNames?: string[];
 }
 
 /** GET /status/debrid. */
@@ -452,6 +459,7 @@ export interface ConfigResponse {
 }
 
 export interface EtherConfig {
+  prowlarr?: { disabled?: boolean };
   frontends?: Record<
     string,
     {
@@ -465,12 +473,14 @@ export interface EtherConfig {
   posters?: PosterProviderConfig;
   availability?: AvailabilityConfig;
   server: {
+    mediaDelivery?: "relay" | "auto" | "redirect";
     startupAnimation?: boolean;
     port: number;
     consolePort?: number;
     disableConsoleOnMainPort?: boolean;
     bindAddress: string;
     friendlyName: string;
+    contact?: ContactFields;
     resumeAfterSeconds?: number;
     pausedStreamMinutes?: number;
     machineIdentifier: string;
@@ -490,6 +500,7 @@ export interface EtherConfig {
     ownerUsername: string;
     claimed: boolean;
     claimedFromEnvironment?: boolean;
+    showUnwatchedEpisodeCounts?: boolean | null;
     usePlexMetadata?: boolean | null;
     disableWebhooks?: boolean;
     remoteAccess: boolean;
@@ -524,6 +535,8 @@ export interface EtherConfig {
     prefetchSharePercent?: number;
     /** First read of a direct-play range may send an article's start before its CRC is checked (default off). */
     serveArticlePrefix?: boolean;
+    /** Play may start after the first stage of a Usenet health check; the rest runs in the background (default off). */
+    stagedHealth?: boolean;
     repair?: {
       enabled: boolean;
       wholeSlices?: boolean;
@@ -588,6 +601,7 @@ export interface EtherConfig {
     inProgressPinMaxAge?: string;
     dir: string;
     budgetBytes: number;
+    memoryBytes?: number;
     libraryBudgetBytes?: number;
     prefetchNextEpisode: boolean;
     prefetchBytes: number;
@@ -612,6 +626,7 @@ export interface EtherConfig {
     searchCacheTtl: string;
     unavailableCooloff: string;
     maxCandidates: number;
+    oneVersionPerResolution?: boolean;
     sameQualityAlternatives: number;
     alternativesPerResolution?: boolean;
     alternativesPerSource?: boolean;
@@ -625,8 +640,6 @@ export interface EtherConfig {
     healthRace?: number;
     sourcePreference?: string;
     sourceAlwaysFirst?: boolean;
-    /** Play a file a source plugin serves from a granted folder before any fetched release. */
-    preferLocalFiles?: boolean;
     customFormats?: CustomFormatDefinition[] | null;
     /** Let a detail page's file-availability check open on-demand add-on streams. */
     openOnDemandAddonStreams?: boolean;
@@ -691,6 +704,10 @@ export interface EtherConfig {
     enabled: boolean;
     baseUrl?: string;
   };
+  telemetry?: {
+    enabled: boolean;
+    endpoint?: string;
+  };
   markers?: {
     theIntroDb: boolean;
     apiKey: string;
@@ -701,6 +718,13 @@ export interface EtherConfig {
     sourceOrder?: string[];
   };
   liveTV?: {
+    dvr?: {
+      path?: string;
+      prePadSeconds?: number;
+      postPadSeconds?: number;
+      maxGb?: number;
+      minFreeGb?: number;
+    };
     timeshiftMinutes?: number;
     offerToApps?: boolean;
     latencyProfile?: "auto" | "low" | "stable";
@@ -851,6 +875,7 @@ export interface QualityProfile {
    * "required" (or unset on existing profiles) strictly rejects other audio.
    */
   audioLanguageMode?: "required" | "preferred" | null;
+  threeDMode?: "off" | "prefer" | "require";
   allowCam: boolean;
   /** Imported profiles: the only source-resolution pairs allowed, e.g. "webdl-1080". */
   allowedQualities?: string[] | null;
@@ -952,6 +977,9 @@ export interface SetupStatus {
   cacheVolume?: string;
 }
 export interface Bootstrap {
+  /** Set when a administrator (not the owner) is signed in. */
+  admins?: AdminsSession | null;
+  ownerApiTokens?: boolean;
   capabilities?: Record<string, boolean>;
   locked?: string[];
   environmentLocks?: Record<string, string>;
@@ -980,6 +1008,8 @@ export interface Bootstrap {
   startupAnimation?: boolean;
   /** False when the Plex app is off. Omitted means Plex is on. */
   plexEnabled?: boolean;
+  /** True when at least one enabled plugin contributes seasonal themes. */
+  hasSeasons?: boolean;
 }
 export interface ProviderSpeedResult {
   status: string;
@@ -1000,14 +1030,51 @@ export interface ProviderSpeedResult {
 export interface TestResult {
   ok: boolean;
   error?: string;
+  message?: string;
   durationMs: number;
 }
+export interface LogFacets {
+  categoryCounts?: Record<string, number>;
+  componentCounts?: Record<string, number>;
+}
+
+export interface LogSummary extends LogFacets {
+  total: number;
+  components?: string[];
+  oldestId?: number;
+  newestId?: number;
+}
+
+export interface LogSnapshot extends LogSummary {
+  entries: LogEntry[] | null;
+}
+
 export interface LogEntry {
+  category?: string;
   id: number;
   time: string;
   level: string;
+  severity?: number;
   message: string;
   attrs?: Record<string, string>;
+}
+export interface AuditLogEntry {
+  id: number;
+  at: string;
+  category: string;
+  action: string;
+  label: string;
+  actor?: string;
+  actorId?: number;
+  target?: string;
+  status?: number;
+  details?: unknown;
+}
+export interface AuditLogPage {
+  entries: AuditLogEntry[];
+  next?: number;
+  nextCursor?: string;
+  categories: { category: string; count: number }[];
 }
 export interface DiskInfo {
   path: string;
@@ -1121,6 +1188,13 @@ export interface FieldError {
 
 export const REDACTED = "••••";
 
+export interface LLMHealth {
+  configured: boolean;
+  lastSuccessAt?: string;
+  lastError?: string;
+  consecutiveFailures: number;
+}
+
 /** A language-model service from GET /llm/providers (internal/config/llm.go). */
 export interface LLMProvider {
   id: string;
@@ -1141,8 +1215,29 @@ export interface LLMModel {
   label?: string;
 }
 
+/** Indexer budget status from the local or remote source node. */
+export interface IndexerStatus {
+  id: string;
+  indexer: string;
+  day: string;
+  hitsUsed: number;
+  hitsLimit: number;
+  hitsRemaining: number;
+  unlimitedDailyLimit?: boolean;
+  grabsUsed: number;
+  grabsLimit: number;
+  grabsRemaining: number;
+  retryAt?: number;
+  pausedUntil?: number;
+  missingDefinition?: boolean;
+  enabled: boolean;
+  torrent: boolean;
+}
+
 /** GET /dashboard: one JSON blob per wired status provider. */
 export interface DashboardData {
+  dashboardGeneration?: string;
+  dashboardRevision?: number;
   configWarnings?: FieldError[] | null;
   sections: Record<string, unknown>;
   names: string[];
@@ -1175,6 +1270,8 @@ export interface CandidateTrace {
   route?: string;
 }
 export interface ResolverTrace {
+  screen?: ScreenSize;
+  playbackReason?: string;
   pluginKind?: boolean;
   downgrade?: string;
   discovery?: { path: string; count: number; rescue?: boolean }[];
@@ -1285,6 +1382,7 @@ export interface ClusterStatus {
     transition: { node: string; role: string; phase: "drain" | "restart" };
   };
   mode: "solo" | "postgres";
+  engine?: "sqlite" | "postgres";
   self: ClusterNode;
   selfRuntime?: ClusterSelfRuntime;
   leader?: string;
@@ -1323,6 +1421,12 @@ export interface CreatedJoinToken {
 /** One machine-load reading (internal/sysload). Percentages cover all cores. */
 export interface LoadSample {
   at: string;
+  cpuAt?: string;
+  gpuAt?: string;
+  procCpuValid?: boolean;
+  networkValid?: boolean;
+  /** Total memory when this sample was taken. */
+  memTotal?: number;
   cpu: number;
   memUsed: number;
   netRxBps: number;
@@ -1364,7 +1468,8 @@ export interface ClusterSetupRequest {
 }
 export interface ClusterSetupStatus {
   available: boolean;
-  state: "idle" | "checking" | "restarting" | "applying" | "complete" | "failed";
+  canPromote?: boolean;
+  state: "idle" | "restarting" | "applying" | "starting" | "complete" | "failed";
   message?: string;
 }
 

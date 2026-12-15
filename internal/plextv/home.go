@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -152,13 +153,6 @@ var ErrAvatarUnavailable = errors.New("plextv: home user avatar unavailable")
 
 const maxHomeUserAvatarBytes = 2 << 20
 
-// HomeUserAvatar fetches a Home member's avatar image bytes from its
-// plex.tv thumb URL. The URL comes from plex.tv response data, so it is
-// confined to plex.tv (and Gravatar, where Plex hosts some account
-// avatars) over HTTPS — plus this client's own base host, which is how
-// tests fake plex.tv — and the body must be a bounded image. The token,
-// when given, is sent only to plex.tv hosts as the X-Plex-Token header;
-// neither it nor the thumb URL is ever logged.
 // avatarHostAllowed reports whether u is an acceptable avatar source and
 // whether it may receive the Plex token header.
 func (c *Client) avatarHostAllowed(u *url.URL) (tokenHost, ok bool) {
@@ -181,6 +175,31 @@ func (c *Client) avatarHostAllowed(u *url.URL) (tokenHost, ok bool) {
 	}
 }
 
+// plexAvatarFallback recognizes Gravatar's WordPress image proxy redirect
+// for a Plex-hosted default. Fetch the original Plex image directly so
+// the avatar client never has to trust a general-purpose image proxy.
+func plexAvatarFallback(from, to *url.URL) *url.URL {
+	if from.Scheme != "https" || !strings.EqualFold(from.Host, "secure.gravatar.com") ||
+		to.Scheme != "https" || to.User != nil {
+		return nil
+	}
+	switch strings.ToLower(to.Host) {
+	case "i0.wp.com", "i1.wp.com", "i2.wp.com":
+	default:
+		return nil
+	}
+	fallback, err := url.Parse(from.Query().Get("d"))
+	if err != nil || fallback.Scheme != "https" || !strings.EqualFold(fallback.Host, "plex.tv") ||
+		fallback.User != nil || fallback.RawQuery != "" || fallback.ForceQuery || fallback.Fragment != "" ||
+		!strings.HasPrefix(fallback.Path, "/avatars/") || path.Clean(fallback.Path) != fallback.Path ||
+		to.EscapedPath() != "/plex.tv"+fallback.EscapedPath() {
+		return nil
+	}
+	return fallback
+}
+
+// HomeUserAvatar fetches a bounded image from the Plex or Gravatar thumb URL.
+// The Plex token is sent only to Plex hosts and never logged.
 func (c *Client) HomeUserAvatar(ctx context.Context, token, thumb string) ([]byte, string, error) {
 	u, err := url.Parse(strings.TrimSpace(thumb))
 	tokenHost, ok := c.avatarHostAllowed(u)
@@ -201,6 +220,12 @@ func (c *Client) HomeUserAvatar(ctx context.Context, token, thumb string) ([]byt
 	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return ErrAvatarUnavailable
+		}
+		if fallback := plexAvatarFallback(via[len(via)-1].URL, req.URL); fallback != nil {
+			req.URL = fallback
+			req.Host = ""
+			req.Header.Del("Referer")
+			req.Header.Del("X-Plex-Token")
 		}
 		hopToken, hopOK := c.avatarHostAllowed(req.URL)
 		if !hopOK {

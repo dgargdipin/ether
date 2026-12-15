@@ -1,6 +1,7 @@
 package iso
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"strings"
@@ -23,19 +24,22 @@ func (m Menus) Engine(start string) disc.DiscFormat {
 	return m.FirstPlay
 }
 
-func detectMenus(r io.ReaderAt, files []File, ig bool) Menus {
-	var dvd bool
+func detectMenus(ctx context.Context, r io.ReaderAt, files []File, ig bool) Menus {
+	var dvd, javaFiles bool
 	var index *File
 	var movieObjects *File
 	for i := range files {
 		f := &files[i]
-		switch strings.ToUpper(f.Path) {
+		name := strings.ToUpper(f.Path)
+		switch name {
 		case "VIDEO_TS/VIDEO_TS.IFO":
 			dvd = true
 		case "BDMV/INDEX.BDMV":
 			index = f
 		case "BDMV/MOVIEOBJECT.BDMV":
 			movieObjects = f
+		default:
+			javaFiles = javaFiles || IsBluRayJavaFile(name)
 		}
 	}
 	if index != nil {
@@ -48,7 +52,7 @@ func detectMenus(r io.ReaderAt, files []File, ig bool) Menus {
 				return movieObjects.ReadAt(r, buf, off)
 			}
 		}
-		return DetectBluRayMenusWithNavigation(indexRead, movieRead, ig)
+		return DetectBluRayMenusWithNavigation(ctx, indexRead, movieRead, ig || javaFiles)
 	}
 	if dvd {
 		return Menus{Format: "dvd", FirstPlay: disc.DVD, TopMenu: disc.DVD}
@@ -56,18 +60,27 @@ func detectMenus(r io.ReaderAt, files []File, ig bool) Menus {
 	return Menus{}
 }
 
+// IsBluRayJavaFile checks a normalized member path from a disc file table.
+func IsBluRayJavaFile(name string) bool {
+	return (strings.HasPrefix(name, "BDMV/BDJO/") && strings.HasSuffix(name, ".BDJO")) ||
+		(strings.HasPrefix(name, "BDMV/JAR/") && strings.HasSuffix(name, ".JAR"))
+}
+
 // DetectBluRayMenus reads only the index header and its two entry points.
 // ig is the presence of interactive graphics in the analysed playlist tables.
 func DetectBluRayMenus(read func([]byte, int64) (int, error), ig bool) Menus {
-	return DetectBluRayMenusWithNavigation(read, nil, ig)
+	return DetectBluRayMenusWithNavigation(context.Background(), read, nil, ig)
 }
 
 // DetectBluRayMenusWithNavigation classifies every title reachable from the
 // insertion and top-menu HDMV movie objects. A reachable BD-J object makes the
 // whole menu offer BD-J: an HDMV session cannot safely stop at that boundary.
-func DetectBluRayMenusWithNavigation(indexRead, movieRead func([]byte, int64) (int, error), ig bool) Menus {
+func DetectBluRayMenusWithNavigation(ctx context.Context, indexRead, movieRead func([]byte, int64) (int, error), mayReachJavaTitle bool) Menus {
 	m := Menus{Format: "bluray"}
 	var header [12]byte
+	if ctx.Err() != nil {
+		return m
+	}
 	if n, err := indexRead(header[:], 0); err != nil || n != len(header) || string(header[:4]) != "INDX" {
 		return m
 	}
@@ -83,8 +96,8 @@ func DetectBluRayMenusWithNavigation(indexRead, movieRead func([]byte, int64) (i
 	if size < 26 || size > 1<<20 {
 		return m
 	}
-	objects := make([]byte, size)
-	if n, err := indexRead(objects, offset+4); err != nil || n != len(objects) {
+	objects := readMenuSection(ctx, indexRead, offset+4, size)
+	if objects == nil {
 		return m
 	}
 	count := int(binary.BigEndian.Uint16(objects[24:26]))
@@ -100,14 +113,16 @@ func DetectBluRayMenusWithNavigation(indexRead, movieRead func([]byte, int64) (i
 		raw := objects[at : at+12]
 		entries[n] = bluRayIndexEntry{kind: raw[0] >> 6, object: binary.BigEndian.Uint16(raw[6:8])}
 	}
-	if bluRayNeedsJava(entries, movieRead, ig) {
+	if bluRayNeedsJava(ctx, entries, movieRead, mayReachJavaTitle) {
 		m.FirstPlay, m.TopMenu = disc.BDJ, disc.BDJ
 		return m
 	}
 	engine := func(entry []byte) disc.DiscFormat {
 		switch entry[0] >> 6 {
 		case 1:
-			if ig && binary.BigEndian.Uint16(entry[6:8]) != 0xffff {
+			// The index declares the engine even when a playlist scan misses
+			// interactive graphics, which can also be declared in CLPI.
+			if binary.BigEndian.Uint16(entry[6:8]) != 0xffff {
 				return disc.HDMV
 			}
 		case 2:
@@ -127,7 +142,7 @@ type bluRayIndexEntry struct {
 	object uint16
 }
 
-func bluRayNeedsJava(entries []bluRayIndexEntry, read func([]byte, int64) (int, error), interactiveGraphics bool) bool {
+func bluRayNeedsJava(ctx context.Context, entries []bluRayIndexEntry, read func([]byte, int64) (int, error), mayReachJavaTitle bool) bool {
 	if len(entries) < 2 {
 		return false
 	}
@@ -137,17 +152,16 @@ func bluRayNeedsJava(entries []bluRayIndexEntry, read func([]byte, int64) (int, 
 		}
 	}
 	// Button commands live in the interactive-graphics streams rather than
-	// MovieObject.bdmv. At analysis time the playlist scan deliberately keeps
-	// only their presence, so conservatively include numbered BD-J titles when
-	// an HDMV menu can expose authored buttons.
-	if interactiveGraphics {
+	// MovieObject.bdmv. Graphics or Java files are evidence to conservatively
+	// include numbered BD-J titles reachable outside the MovieObject commands.
+	if mayReachJavaTitle {
 		for _, entry := range entries[2:] {
 			if entry.kind == 2 {
 				return true
 			}
 		}
 	}
-	if read == nil {
+	if read == nil || ctx.Err() != nil {
 		return false
 	}
 	var head [44]byte
@@ -158,35 +172,40 @@ func bluRayNeedsJava(entries []bluRayIndexEntry, read func([]byte, int64) (int, 
 	if size < 6 || size > 4<<20 {
 		return false
 	}
-	section := make([]byte, size)
-	if n, err := read(section, 44); err != nil || n != len(section) {
+	section := readMenuSection(ctx, read, 44, size)
+	if section == nil {
 		return false
 	}
 	count := int(binary.BigEndian.Uint16(section[4:6]))
 	rest := section[6:]
-	objects := make([][][12]byte, count)
+	if count > len(rest)/4 {
+		return false
+	}
+	objects := make([][]byte, count)
 	for i := range objects {
-		if len(rest) < 4 {
+		if ctx.Err() != nil || len(rest) < 4 {
 			return false
 		}
-		commands := int(binary.BigEndian.Uint16(rest[2:4]))
+		commandBytes := 12 * int(binary.BigEndian.Uint16(rest[2:4]))
 		rest = rest[4:]
-		if commands > len(rest)/12 {
+		if commandBytes > len(rest) {
 			return false
 		}
-		objects[i] = make([][12]byte, commands)
-		for j := range objects[i] {
-			copy(objects[i][j][:], rest[:12])
-			rest = rest[12:]
+		objects[i], rest = rest[:commandBytes], rest[commandBytes:]
+	}
+	queue := make([]uint16, 0, count)
+	seen := make([]bool, count)
+	push := func(id uint16) {
+		if int(id) < count && !seen[id] {
+			seen[id] = true
+			queue = append(queue, id)
 		}
 	}
-	queue := make([]uint16, 0, 2)
 	for _, entry := range entries[:2] {
 		if entry.kind == 1 && entry.object != 0xffff {
-			queue = append(queue, entry.object)
+			push(entry.object)
 		}
 	}
-	seen := make(map[uint16]bool)
 	visitTitle := func(title uint32) bool {
 		var entry bluRayIndexEntry
 		switch {
@@ -203,18 +222,19 @@ func bluRayNeedsJava(entries []bluRayIndexEntry, read func([]byte, int64) (int, 
 			return true
 		}
 		if entry.kind == 1 && entry.object != 0xffff {
-			queue = append(queue, entry.object)
+			push(entry.object)
 		}
 		return false
 	}
-	for len(queue) > 0 {
-		object := queue[0]
-		queue = queue[1:]
-		if seen[object] || int(object) >= len(objects) {
-			continue
-		}
-		seen[object] = true
-		for _, command := range objects[object] {
+	// A register-indirect branch can go anywhere. Expand each set of
+	// possible targets once, so work stays linear in the parsed input.
+	var allObjects, allTitles bool
+	for next := 0; next < len(queue); next++ {
+		for commands := objects[queue[next]]; len(commands) > 0; commands = commands[12:] {
+			if ctx.Err() != nil {
+				return false
+			}
+			command := commands[:12]
 			if command[0]>>3&3 != 0 || command[0]&7 != 1 {
 				continue
 			}
@@ -224,10 +244,14 @@ func bluRayNeedsJava(entries []bluRayIndexEntry, read func([]byte, int64) (int, 
 			switch option {
 			case 0, 2: // JumpObject / CallObject
 				if immediate && dst <= 0xffff {
-					queue = append(queue, uint16(dst))
-				} else if !immediate {
+					push(uint16(dst))
+				} else if !immediate && !allObjects {
+					allObjects = true
 					for id := range objects {
-						queue = append(queue, uint16(id))
+						if ctx.Err() != nil {
+							return false
+						}
+						push(uint16(id))
 					}
 				}
 			case 1, 3: // JumpTitle / CallTitle
@@ -235,8 +259,12 @@ func bluRayNeedsJava(entries []bluRayIndexEntry, read func([]byte, int64) (int, 
 					if visitTitle(dst) {
 						return true
 					}
-				} else {
+				} else if !allTitles {
+					allTitles = true
 					for title := uint32(0); title <= uint32(len(entries)-2); title++ {
+						if ctx.Err() != nil {
+							return false
+						}
 						if visitTitle(title) {
 							return true
 						}
@@ -246,6 +274,24 @@ func bluRayNeedsJava(entries []bluRayIndexEntry, read func([]byte, int64) (int, 
 		}
 	}
 	return false
+}
+
+// Read a declared section in chunks so a truncated file cannot reserve
+// memory for bytes it does not contain.
+func readMenuSection(ctx context.Context, read func([]byte, int64) (int, error), off int64, size int) []byte {
+	var chunk [16 << 10]byte
+	var data []byte
+	for len(data) < size {
+		if ctx.Err() != nil {
+			return nil
+		}
+		part := chunk[:min(size-len(data), len(chunk))]
+		if n, err := read(part, off+int64(len(data))); n != len(part) || (err != nil && err != io.EOF) {
+			return nil
+		}
+		data = append(data, part...)
+	}
+	return data
 }
 
 // ReadAt addresses a member by its file-relative offset.
@@ -268,7 +314,7 @@ func (f File) ReadAt(image io.ReaderAt, data []byte, off int64) (int, error) {
 		if n == len(data) {
 			return n, nil
 		}
-		if err != nil {
+		if err != nil && (err != io.EOF || int64(read) != length) {
 			return n, err
 		}
 		if int64(read) != length {

@@ -3,6 +3,7 @@ package debrid
 import (
 	"context"
 	"errors"
+
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -31,17 +32,17 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if f.diskHas(idx) {
-			continue
+		if !f.diskHas(ctx, idx) {
+			data, err := f.block(ctx, idx, fetchPrefetch, 1, ctx, nil)
+			if err != nil {
+				return err
+			}
+			f.diskPut(idx, data)
+			if !f.diskHas(ctx, idx) {
+				return errors.New("debrid: preload block was not retained on disk")
+			}
 		}
-		data, err := f.block(ctx, idx, fetchPrefetch, 1, ctx, nil)
-		if err != nil {
-			return err
-		}
-		f.diskPut(idx, data)
-		if !f.diskHas(idx) {
-			return errors.New("debrid: preload block was not retained on disk")
-		}
+		core.ReportDurableSlot(ctx, core.DurableSlot{Index: int(idx), Size: 8 + f.blockLen(idx), Tag: f.tag[:]})
 	}
 	return nil
 }

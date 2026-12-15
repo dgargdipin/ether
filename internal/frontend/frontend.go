@@ -30,11 +30,13 @@ type CertifiedApp struct {
 
 type Descriptor struct {
 	// Auth declares the authentication mode; none_lan requires an owner-selected viewer.
-	Auth       string   `json:"auth,omitempty"`
-	PathPrefix string   `json:"pathPrefix,omitempty"`
-	ID         Protocol `json:"id"`
-	Name       string   `json:"name"`
-	Logo       string   `json:"logo,omitempty"`
+	Auth              string   `json:"auth,omitempty"`
+	PathPrefix        string   `json:"pathPrefix,omitempty"`
+	Pairing           bool     `json:"pairing,omitempty"`
+	PairingCodeLength int      `json:"-"`
+	ID                Protocol `json:"id"`
+	Name              string   `json:"name"`
+	Logo              string   `json:"logo,omitempty"`
 	// ProtocolHint is a plugin adapter's declared protocol (opds|subsonic|custom),
 	// so the console can show the protocol's mark when the adapter has none.
 	ProtocolHint   string         `json:"protocolHint,omitempty"`
@@ -484,11 +486,24 @@ type Subscriber interface {
 type Images interface {
 	ServeHTTP(http.ResponseWriter, *http.Request)
 }
+
+// ViewerReports gives client frontends access to recent plays and release reports.
+type ViewerReports interface {
+	ReportablePlays(context.Context, int64) ([]core.ReportablePlay, error)
+	ReportPlay(context.Context, *Viewer, string, string, string) error
+}
+
 type Host struct {
-	ClientLaunch ClientLaunch
+	ViewerReports ViewerReports
+	// AwaitingDigitalRelease reads local evidence for release-date messaging.
+	AwaitingDigitalRelease  func(context.Context, Title) bool
+	AwaitingDigitalReleases func(context.Context, []Title) (map[RatingKey]bool, error)
+	ClientLaunch            ClientLaunch
 	// Support is an owner-initiated, bounded capture; nil disables recording.
-	Support            *diagnostics.Recorder
-	Experience         Experience
+	Support    *diagnostics.Recorder
+	Experience Experience
+	// TitleDetails supplies optional plugin-owned detail sections on item pages.
+	TitleDetails       TitleDetailSource
 	ReleaseCalendar    ReleaseCalendar
 	EpisodeAlerts      EpisodeAlerts
 	ViewerCapabilities ViewerCapabilitiesFunc
@@ -514,6 +529,7 @@ type Host struct {
 	// Nil answers the request without refreshing.
 	TitleRefresh TitleRefresher
 	TitleMatch   TitleMatcher
+	TitleEditor  OwnerTitleEditor
 	LazyStreams  LazyStreams
 	LANStreams   LANLazyStreams
 	// KindStreams opens byte-addressable media and lists playable leaves for
@@ -521,6 +537,8 @@ type Host struct {
 	KindStreams KindStreams
 	// OfflineDownloads opens originals without using playback capacity.
 	OfflineDownloads OfflineDownloadSources
+	// NewPreparedDownloads starts the optional conversion service for a mount.
+	NewPreparedDownloads func(context.Context) (PreparedDownloads, error)
 	// Loudness answers measured loudness for audio titles; nil sends none.
 	Loudness LoudnessReader
 	// SkipMarkers reads cached intro/credits ranges for playback plans; nil
@@ -599,6 +617,9 @@ type Host struct {
 	LogEnabled func(context.Context, slog.Level) bool
 	// ViewerPortalURL returns a reachable owner-selected viewer portal URL for this client.
 	ViewerPortalURL func(context.Context, *http.Request) (string, error)
+	// Season returns the seasonal occasion a surface shows for a viewer (0
+	// for server-wide output such as Jellyfin Web branding), or nil.
+	Season func(ctx context.Context, viewerID int64, surface string) *Season
 	// SecureOrigins returns trusted published HTTPS base origins, preferred first.
 	// It never probes the network or derives hosts from request headers.
 	SecureOrigins func(context.Context, *http.Request) []string
@@ -629,6 +650,8 @@ type Host struct {
 	LineupBoundary     func(context.Context, time.Time) (time.Time, error)
 	ObserveLineupBuild func(context.Context, func(context.Context) error) error
 	PageFreshness      func() PageFreshness
+	// CollectionRevision changes independently of the catalogue generation.
+	CollectionRevision func(context.Context) (string, error)
 	ProfileRowPages    ProfileRowPages
 	// CacheDir is a node-local directory this frontend alone may fill with
 	// files it can regenerate. It may be emptied between mounts. Empty
@@ -671,6 +694,14 @@ type PersonalHomeStore interface {
 type PageFreshness struct {
 	Catalog, Config, Layout, Watch, Favorite, Hidden, Listed, Images, Grants, Accounts, Safety, Libraries, KindSync, Screens uint64
 	Availability, EpisodeOrder                                                                                               uint64
+}
+
+// VirtualPathGeneration selects the inputs shared by both virtual path indexes.
+func (f PageFreshness) VirtualPathGeneration() PageFreshness {
+	return PageFreshness{
+		Catalog: f.Catalog, Config: f.Config, Hidden: f.Hidden, Grants: f.Grants, Accounts: f.Accounts,
+		Safety: f.Safety, Libraries: f.Libraries, KindSync: f.KindSync, Availability: f.Availability, EpisodeOrder: f.EpisodeOrder,
+	}
 }
 
 var ErrNotRegistered = errors.New("frontend not registered")

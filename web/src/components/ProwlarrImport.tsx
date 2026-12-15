@@ -9,11 +9,11 @@ import {
   SettingsSection,
   toast,
 } from "@braedonsaunders/appkit-ui";
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useAppOptional } from "../app-context";
 import { t, tn } from "../i18n";
-import { apiFetch, errorMessage } from "../lib/api";
-import { DailyLimitField } from "./DailyLimitField";
+import { ApiError, apiFetch, errorMessage } from "../lib/api";
+import { DailyLimitField, formatDailyLimitLabel } from "./DailyLimitField";
 import { Drawer } from "./Drawer";
 import { environmentLockNote, SchemaField } from "../pages/settings/SchemaForm";
 import { SettingsRow } from "./SettingsRow";
@@ -57,144 +57,185 @@ type Saved = {
   kept?: boolean;
 };
 
+function createDraft(config: Saved["config"] = {}) {
+  return {
+    disabled: config.disabled ?? false,
+    connection: { url: config.url ?? "", apiKey: config.apiKey ?? "" },
+    dailyLimit: config.dailyLimit ?? 0,
+    unlimitedDailyLimit: config.unlimitedDailyLimit ?? false,
+    dailyGrabs: config.dailyGrabs ?? 0,
+    priority: config.priority ?? 0,
+    tags: (config.tags ?? []).map(String),
+  };
+}
+
+type Draft = ReturnType<typeof createDraft>;
+
+function configBody({ connection, tags, unlimitedDailyLimit, ...settings }: Draft) {
+  return {
+    ...connection,
+    ...settings,
+    ...(unlimitedDailyLimit ? { unlimitedDailyLimit: true } : {}),
+    ...(tags.length ? { tags: tags.map(Number) } : {}),
+  };
+}
+
+type DrawerState = {
+  draft: Draft;
+  tagOptions: Tag[] | null;
+  outcome: { draft: Draft; result: Result; preview: boolean } | null;
+  status: string;
+  kept: boolean;
+  pending: "preview" | "import" | null;
+};
+
+function emptyState(): DrawerState {
+  return {
+    draft: createDraft(),
+    tagOptions: null,
+    outcome: null,
+    status: "",
+    kept: false,
+    pending: null,
+  };
+}
+
 function useProwlarrImport({
   active = true,
   onImported,
+  onImporting,
 }: {
   active?: boolean;
-  onImported?: () => void;
+  onImported?: () => void | Promise<void>;
+  onImporting?: (busy: boolean) => void;
 }) {
-  const [disabled, setDisabled] = useState(false);
-  const [url, setURL] = useState("");
-  const [key, setKey] = useState("");
-  const [dailyLimit, setDailyLimit] = useState(0);
-  const [unlimitedDailyLimit, setUnlimitedDailyLimit] = useState(false);
-  const [dailyGrabs, setDailyGrabs] = useState(0);
-  const [priority, setPriority] = useState(0);
-  const [tags, setTags] = useState<string[]>([]);
-  const [tagOptions, setTagOptions] = useState<Tag[]>([]);
-  const [tagsLoaded, setTagsLoaded] = useState(false);
-  const [result, setResult] = useState<Result | null>(null);
-  const [status, setStatus] = useState("");
-  const [kept, setKept] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [state, setState] = useState(emptyState);
+  // Update the current snapshot synchronously so event handlers and async replies
+  // check the same draft even before React renders an edit.
+  const current = useRef(state);
+  const session = useRef<AbortSignal | null>(null);
+  const tagRequest = useRef(0);
 
-  const options = tagOptions.map((tag) => ({ value: String(tag.id), label: tag.label }));
-  for (const id of tags) {
+  function update(patch: Partial<DrawerState>) {
+    current.current = { ...current.current, ...patch };
+    setState(current.current);
+  }
+
+  function edit(patch: Partial<Draft>) {
+    const { draft, pending } = current.current;
+    if (!active || pending === "import") return;
+    const connectionChanged = patch.connection !== undefined;
+    update({
+      draft: { ...draft, ...patch, ...(connectionChanged ? { tags: [] } : {}) },
+      outcome: null,
+      pending: null,
+      ...(connectionChanged ? { tagOptions: null, status: "", kept: false } : {}),
+    });
+  }
+
+  async function loadTags(reportError = true) {
+    const signal = session.current;
+    const { connection } = current.current.draft;
+    if (!signal || !connection.url || !connection.apiKey) return;
+    const request = ++tagRequest.current;
+    const isCurrent = () =>
+      !signal.aborted &&
+      request === tagRequest.current &&
+      connection === current.current.draft.connection;
+    try {
+      const r = await apiFetch<{ tags: Tag[] }>("/playback/prowlarr/tags", {
+        method: "POST",
+        body: JSON.stringify({ config: connection }),
+        signal,
+      });
+      if (isCurrent()) update({ tagOptions: r.tags ?? [] });
+    } catch (e) {
+      if (isCurrent() && reportError) toast.error(errorMessage(e));
+    }
+  }
+
+  useLayoutEffect(() => {
+    update(emptyState());
+    if (!active) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    session.current = signal;
+    const initialDraft = current.current.draft;
+    apiFetch<Saved>("/playback/prowlarr", { signal })
+      .then((saved) => {
+        if (signal.aborted || current.current.draft !== initialDraft) return;
+        const draft = createDraft(saved.config);
+        update({ draft, status: saved.status ?? "", kept: Boolean(saved.kept) });
+        if (!draft.disabled) void loadTags(false);
+      })
+      .catch(() => {});
+    return () => {
+      session.current = null;
+      controller.abort();
+    };
+  }, [active]);
+
+  function canImport({ draft, outcome }: DrawerState) {
+    return outcome?.draft === draft && outcome.preview && outcome.result.status !== "unreachable";
+  }
+
+  async function run(commit: boolean) {
+    const signal = session.current;
+    const snapshot = current.current;
+    const { draft } = snapshot;
+    if (!signal || snapshot.pending || !draft.connection.url || !draft.connection.apiKey) return;
+    if (commit && !canImport(snapshot)) return;
+    update({ pending: commit ? "import" : "preview", ...(commit ? {} : { outcome: null }) });
+    const isCurrent = () => !signal.aborted && current.current.draft === draft;
+    if (commit) onImporting?.(true);
+    try {
+      const r = await apiFetch<Result>("/playback/prowlarr", {
+        method: "POST",
+        body: JSON.stringify({ config: configBody(draft), import: commit }),
+        // Closing the UI can discard a preview. An import already sent may still save.
+        signal: commit ? undefined : signal,
+      });
+      if (!isCurrent()) return;
+      update({
+        outcome: { draft, result: r, preview: !commit && !r.imported },
+        status: r.status ?? "",
+        kept: Boolean(r.kept),
+      });
+      if (commit && r.status !== "unreachable") {
+        toast.success(t("Prowlarr indexers imported"));
+        await onImported?.();
+      }
+    } catch (e) {
+      if (!isCurrent()) return;
+      if (e instanceof ApiError && e.status === 409) {
+        toast.error(t("Prowlarr settings changed. Please try again."));
+        return;
+      }
+      update({ status: "unreachable", kept: false });
+      toast.error(errorMessage(e));
+    } finally {
+      if (isCurrent()) update({ pending: null });
+      if (commit) onImporting?.(false);
+    }
+  }
+
+  const { draft, tagOptions, outcome, status, kept, pending } = state;
+  const options = (tagOptions ?? []).map((tag) => ({ value: String(tag.id), label: tag.label }));
+  for (const id of draft.tags) {
     if (!options.some((o) => o.value === id))
       options.push({ value: id, label: t("Tag {id}", { id }) });
   }
 
-  async function loadTags(nextURL = url, nextKey = key) {
-    const r = await apiFetch<{ tags: Tag[] }>("/playback/prowlarr/tags", {
-      method: "POST",
-      body: JSON.stringify({ config: { url: nextURL, apiKey: nextKey } }),
-    });
-    setTagOptions(r.tags ?? []);
-    setTagsLoaded(true);
-  }
-
-  useEffect(() => {
-    if (!active) return;
-    let live = true;
-    apiFetch<Saved>("/playback/prowlarr")
-      .then(async (saved) => {
-        if (!live) return;
-        setDisabled(Boolean(saved.config?.disabled));
-        const nextURL = saved.config?.url ?? "";
-        const nextKey = saved.config?.apiKey ?? "";
-        setURL((prev) => prev || nextURL);
-        setKey((prev) => prev || nextKey);
-        if (saved.config?.dailyLimit !== undefined) setDailyLimit(saved.config.dailyLimit);
-        if (saved.config?.unlimitedDailyLimit !== undefined) {
-          setUnlimitedDailyLimit(Boolean(saved.config.unlimitedDailyLimit));
-        }
-        if (saved.config?.dailyGrabs !== undefined) setDailyGrabs(saved.config.dailyGrabs);
-        if (saved.config?.priority !== undefined) setPriority(saved.config.priority);
-        setTags((prev) => (prev.length ? prev : (saved.config?.tags ?? []).map(String)));
-        setStatus((prev) => prev || saved.status || "");
-        setKept((prev) => prev || Boolean(saved.kept));
-        if (!saved.config?.disabled && nextURL && nextKey) {
-          try {
-            const r = await apiFetch<{ tags: Tag[] }>("/playback/prowlarr/tags", {
-              method: "POST",
-              body: JSON.stringify({ config: { url: nextURL, apiKey: nextKey } }),
-            });
-            if (!live) return;
-            setTagOptions(r.tags ?? []);
-            setTagsLoaded(true);
-          } catch {
-            // The picker still shows the saved tag ids.
-          }
-        }
-      })
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, [active]);
-
-  function configBody() {
-    const config: {
-      disabled: boolean;
-      url: string;
-      apiKey: string;
-      dailyLimit: number;
-      unlimitedDailyLimit?: boolean;
-      dailyGrabs: number;
-      priority: number;
-      tags?: number[];
-    } = { disabled, url, apiKey: key, dailyLimit, dailyGrabs, priority };
-    if (unlimitedDailyLimit) config.unlimitedDailyLimit = true;
-    if (tags.length) config.tags = tags.map(Number);
-    return config;
-  }
-
-  async function run(commit: boolean) {
-    setBusy(true);
-    try {
-      const r = await apiFetch<Result>("/playback/prowlarr", {
-        method: "POST",
-        body: JSON.stringify({ config: configBody(), import: commit }),
-      });
-      setResult(r);
-      setStatus(r.status ?? "");
-      setKept(Boolean(r.kept));
-      if (r.status === "unreachable") return;
-      if (commit) {
-        toast.success(t("Prowlarr indexers imported"));
-        onImported?.();
-      }
-    } catch (e) {
-      setStatus("unreachable");
-      setKept(false);
-      toast.error(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return {
-    disabled,
-    setDisabled,
-    url,
-    setURL,
-    key,
-    setKey,
-    dailyLimit,
-    setDailyLimit,
-    unlimitedDailyLimit,
-    setUnlimitedDailyLimit,
-    tags,
-    setTags,
+    draft,
+    edit,
     tagOptions,
-    tagsLoaded,
     options,
-    result,
-    setResult,
+    result: outcome?.result,
     status,
     kept,
-    busy,
+    pending,
+    canImport: canImport(state),
     loadTags,
     run,
   };
@@ -221,8 +262,11 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
       ? t("Fixed by operator policy")
       : undefined;
 
+  const { draft } = s;
+  const importing = s.pending === "import";
+
   return (
-    <>
+    <fieldset disabled={importing} className="space-y-4">
       {s.status === "unreachable" ? (
         <Alert variant="warning">
           <AlertTitle>{t("Prowlarr is unreachable")}</AlertTitle>
@@ -235,9 +279,9 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
         <span className="font-medium">{t("Enabled")}</span>
         <Switch
           aria-label={t("Enabled")}
-          checked={!s.disabled}
+          checked={!draft.disabled}
           disabled={disabledLocked}
-          onChange={(e) => s.setDisabled(!e.currentTarget.checked)}
+          onChange={(e) => s.edit({ disabled: !e.currentTarget.checked })}
         />
       </label>
       <SettingsSection title="Prowlarr">
@@ -248,34 +292,28 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
             kind: "url",
             placeholder: "http://localhost:9696",
           }}
-          value={s.url}
+          value={draft.connection.url}
           path="prowlarr.url"
-          onChange={(value) => {
-            s.setURL(String(value));
-            s.setResult(null);
-          }}
+          onChange={(value) => s.edit({ connection: { ...draft.connection, url: String(value) } })}
         />
         <SchemaField
           def={{ key: "apiKey", label: t("Prowlarr API key"), kind: "secret" }}
-          value={s.key}
+          value={draft.connection.apiKey}
           path="prowlarr.apiKey"
-          onChange={(value) => {
-            s.setKey(String(value));
-            s.setResult(null);
-          }}
+          onChange={(value) =>
+            s.edit({ connection: { ...draft.connection, apiKey: String(value) } })
+          }
         />
         <SettingsRow
+          setting="prowlarr-tags"
           title={t("Tags")}
           description={t("Leave empty to use every indexer.")}
           control={
             <div className="space-y-2 sm:w-72">
               <MultiSelect
-                value={s.tags}
-                disabled={tagsLocked}
-                onChange={(next) => {
-                  s.setTags(next);
-                  s.setResult(null);
-                }}
+                value={draft.tags}
+                disabled={tagsLocked || importing}
+                onChange={(tags) => s.edit({ tags })}
                 options={s.options}
                 ariaLabel={t("Indexer tags")}
                 placeholder={t("All tags")}
@@ -289,33 +327,30 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={s.busy || !s.url || !s.key || tagsLocked}
-                onClick={() =>
-                  void s.loadTags().catch((e) => {
-                    toast.error(errorMessage(e));
-                  })
+                disabled={
+                  Boolean(s.pending) ||
+                  !draft.connection.url ||
+                  !draft.connection.apiKey ||
+                  tagsLocked
                 }
+                onClick={() => void s.loadTags()}
               >
                 {t("Load tags")}
               </Button>
-              {s.tagsLoaded && s.tagOptions.length === 0 ? (
+              {s.tagOptions?.length === 0 ? (
                 <p className="text-xs text-fg-muted">{t("No tags on this Prowlarr.")}</p>
               ) : null}
             </div>
           }
         />
         <DailyLimitField
-          dailyLimit={s.dailyLimit}
-          unlimitedDailyLimit={s.unlimitedDailyLimit}
+          dailyLimit={draft.dailyLimit}
+          unlimitedDailyLimit={draft.unlimitedDailyLimit}
           lockNote={dailyLimitLockNote}
-          onChange={(next) => {
-            s.setDailyLimit(next.dailyLimit);
-            s.setUnlimitedDailyLimit(next.unlimitedDailyLimit);
-            s.setResult(null);
-          }}
+          onChange={(next) => s.edit(next)}
         />
       </SettingsSection>
-    </>
+    </fieldset>
   );
 }
 
@@ -324,15 +359,12 @@ function ProwlarrActionButtons({ s }: { s: ProwlarrState }) {
     <>
       <Button
         variant="outline"
-        disabled={s.busy || !s.url || !s.key}
+        disabled={Boolean(s.pending) || !s.draft.connection.url || !s.draft.connection.apiKey}
         onClick={() => void s.run(false)}
       >
         {t("Preview indexers")}
       </Button>
-      <Button
-        disabled={s.busy || !s.result || s.result.imported || !s.key}
-        onClick={() => void s.run(true)}
-      >
+      <Button disabled={Boolean(s.pending) || !s.canImport} onClick={() => void s.run(true)}>
         {t("Import indexers")}
       </Button>
     </>
@@ -361,12 +393,7 @@ function ProwlarrResults({ s }: { s: ProwlarrState }) {
                 {i.unlimitedDailyLimit
                   ? t("{name} · Unlimited", { name: i.name })
                   : i.dailyLimit > 0
-                    ? tn(
-                        i.dailyLimit,
-                        "{name} · {count} API request a day",
-                        "{name} · {count} API requests a day",
-                        { name: i.name },
-                      )
+                    ? `${i.name} · ${formatDailyLimitLabel(i.dailyLimit)}`
                     : t("{name} · Automatic limits", { name: i.name })}
               </span>
             </li>
@@ -399,8 +426,14 @@ function ProwlarrResults({ s }: { s: ProwlarrState }) {
 }
 
 /** Preview and import the Usenet and torrent indexers a Prowlarr instance already manages. */
-export function ProwlarrImport({ onImported }: { onImported?: () => void }) {
-  const s = useProwlarrImport({ onImported });
+export function ProwlarrImport({
+  onImported,
+  onImporting,
+}: {
+  onImported?: () => void | Promise<void>;
+  onImporting?: (busy: boolean) => void;
+}) {
+  const s = useProwlarrImport({ onImported, onImporting });
   return (
     <div className="space-y-4">
       <ProwlarrFields s={s} />
@@ -427,14 +460,14 @@ export function ProwlarrImportDrawer({
     <Drawer
       open={open}
       onClose={() => {
-        if (!s.busy) onClose();
+        if (s.pending !== "import") onClose();
       }}
       title={t("Import from Prowlarr")}
-      description={t("Sync indexers from Prowlarr.")}
+
       size="lg"
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button variant="ghost" onClick={onClose} disabled={s.busy}>
+          <Button variant="ghost" onClick={onClose} disabled={s.pending === "import"}>
             {t("Cancel")}
           </Button>
           <ProwlarrActionButtons s={s} />

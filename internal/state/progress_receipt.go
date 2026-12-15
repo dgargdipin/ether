@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -35,11 +36,11 @@ func (s *State) AcceptProgress(ctx context.Context, user int64, key core.RatingK
 	if err != nil {
 		return nil, err
 	}
-	return func() {
+	return sync.OnceFunc(func() {
 		for _, event := range events {
 			s.emit(event)
 		}
-	}, nil
+	}), nil
 }
 
 type acceptedEventsKey struct{}

@@ -17,7 +17,7 @@ import { Spinner, buttonVariants, toast } from "@braedonsaunders/appkit-ui";
 import { History, Plug, Plus, Sparkles, Trash2 } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { t } from "../../i18n";
+import { getLocale, t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { formatDate } from "../../lib/format";
 import { apiStream, errorMessage } from "../../lib/api";
@@ -38,6 +38,8 @@ import {
   type AgentStatus,
   type AgentThreadSummary,
 } from "./agentApi";
+import { useConversationPages } from "./conversationPages";
+import { ASK_ETHER_EVENT, type AskEtherDetail } from "./ask";
 import { McpPairingDrawer } from "./McpPairing";
 
 // The panel pulls in the AI SDK stream parser and the markdown renderer, so
@@ -52,14 +54,16 @@ export function AskEther() {
   const [status, setStatus] = useState<AgentStatus | null>(null);
   const [statusError, setStatusError] = useState<unknown>(null);
   const [threadId, setThreadId] = useState<string | undefined>(undefined);
-  const [messages, setMessages] = useState<AgentMessage[]>([]);
-  const [hasOlder, setHasOlder] = useState(false);
-  const [panelEpoch, setPanelEpoch] = useState(0);
+  const { pages, current, apply, loadOlder, refresh } = useConversationPages();
+  const { messages, hasOlder, running, panelEpoch } = pages;
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pairingOpen, setPairingOpen] = useState(false);
   const [threads, setThreads] = useState<AgentThreadSummary[] | null>(null);
   const [threadsError, setThreadsError] = useState<unknown>(null);
+  // A question another page asked through askEther(), sent once the panel is up.
+  const [prefill, setPrefill] = useState<string | undefined>(undefined);
 
+  const selectionRequest = useRef(0);
   const threadIdRef = useRef<string | undefined>(undefined);
   const navigateArmedRef = useRef(false);
   const seenNavigateRef = useRef<Set<string>>(new Set());
@@ -70,6 +74,24 @@ export function AskEther() {
     threadIdRef.current = id;
     setThreadId(id);
   }, []);
+
+  const closeHistory = useCallback(() => {
+    selectionRequest.current += 1;
+    setHistoryOpen(false);
+  }, []);
+
+  const closeConversation = useCallback(() => {
+    closeHistory();
+    apply({ type: "invalidate" });
+    navigateArmedRef.current = false;
+    setOpen(false);
+    setPrefill(undefined);
+  }, [apply, closeHistory]);
+
+  const toggleConversation = useCallback(() => {
+    if (open) closeConversation();
+    else setOpen(true);
+  }, [open, closeConversation]);
 
   // locale re-renders the copy in the active language.
 
@@ -101,21 +123,20 @@ export function AskEther() {
       if (!found) return;
       seenNavigateRef.current.add(found.key);
       navigateArmedRef.current = false;
-      setOpen(false);
+      closeConversation();
       navigate(found.route);
     },
-    [navigate],
+    [closeConversation, navigate],
   );
 
   const refetchMessages = useCallback(
-    async (id: string) => {
-      const page = await fetchAgentMessages(id);
-      setMessages(page.messages);
-      setHasOlder(page.hasOlder);
-      maybeNavigate(page.messages);
+    async (id: string, generation = current.current.generation) => {
+      if (generation !== current.current.generation || threadIdRef.current !== id) return;
+      const page = await refresh(id, generation);
+      if (page && generation === current.current.generation) maybeNavigate(page.messages);
       return page;
     },
-    [maybeNavigate],
+    [current, maybeNavigate, refresh],
   );
 
   const loadStatus = useCallback(async () => {
@@ -136,6 +157,23 @@ export function AskEther() {
     const id = threadIdRef.current;
     if (id) void refetchMessages(id).catch(() => undefined);
   }, [open, loadStatus, refetchMessages]);
+
+  useEffect(() => {
+    if (!open || !running || !threadId) return;
+    const generation = current.current.generation;
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      const page = await refetchMessages(threadId, generation).catch(() => undefined);
+      if (active && generation === current.current.generation && page?.running !== false)
+        timer = window.setTimeout(poll, 1500);
+    };
+    timer = window.setTimeout(poll, 1500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [open, running, threadId, refetchMessages, current, pages.generation]);
 
   // Move focus to the composer once the drawer and panel have settled.
   useEffect(() => {
@@ -158,28 +196,38 @@ export function AskEther() {
       if (event.altKey || !(event.metaKey || event.ctrlKey)) return;
       if (event.key.toLowerCase() !== "j") return;
       event.preventDefault();
-      setOpen((value) => !value);
+      toggleConversation();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [toggleConversation]);
 
   const send = useCallback(
     async (prompt: string, signal: AbortSignal): Promise<Response> => {
+      const generation = current.current.generation;
+      const originatingThread = threadIdRef.current;
       navigateArmedRef.current = true;
       const response = await apiStream("/agent/turn", {
         method: "POST",
+        headers: { "Accept-Language": getLocale() },
         signal,
         body: JSON.stringify({
-          threadId: threadIdRef.current,
+          threadId: originatingThread,
           prompt,
           context: { route, record: inferRecord(route) },
         }),
       });
       const headerId = response.headers.get("X-Ether-Thread-Id");
-      if (headerId) setCurrentThread(headerId);
+      if (
+        headerId &&
+        !originatingThread &&
+        !threadIdRef.current &&
+        generation === current.current.generation &&
+        !signal.aborted
+      )
+        setCurrentThread(headerId);
       if (!response.ok || !response.body) return response;
-      const targetThread = headerId ?? threadIdRef.current;
+      const targetThread = originatingThread ?? headerId;
       let finished = false;
       const reader = response.body.getReader();
       const wrapped = new ReadableStream<Uint8Array>({
@@ -191,7 +239,7 @@ export function AskEther() {
               if (!finished) {
                 finished = true;
                 if (targetThread && !signal.aborted)
-                  void refetchMessages(targetThread).catch(() => undefined);
+                  void refetchMessages(targetThread, generation).catch(() => undefined);
               }
               return;
             }
@@ -210,49 +258,57 @@ export function AskEther() {
         headers: response.headers,
       });
     },
-    [route, refetchMessages, setCurrentThread],
+    [current, route, refetchMessages, setCurrentThread],
   );
 
   const onLoadOlderMessages = useCallback(async () => {
     const id = threadIdRef.current;
-    if (!id) return;
-    const first = messages[0]?.id;
-    const page = await fetchAgentMessages(id, first);
-    setMessages((current) => {
-      const known = new Set(current.map((m) => m.id));
-      return [...page.messages.filter((m) => !known.has(m.id)), ...current];
-    });
-    setHasOlder(page.hasOlder);
-  }, [messages]);
+    if (id) await loadOlder(id);
+  }, [loadOlder]);
 
   const decideApproval = useCallback(
     async (approvalId: string, decision: "approved" | "rejected", note?: string) => {
+      const generation = current.current.generation;
+      const id = threadIdRef.current;
       await decideAgentApproval(approvalId, decision, note, {
         route,
         record: inferRecord(route),
       });
-      const id = threadIdRef.current;
-      if (id) await refetchMessages(id);
+      if (id) await refetchMessages(id, generation);
     },
-    [refetchMessages, route],
+    [current, refetchMessages, route],
   );
 
   const submitSecret = useCallback(
     async (requestId: string, value: string) => {
-      await submitAgentSecret(requestId, value);
+      const generation = current.current.generation;
       const id = threadIdRef.current;
-      if (id) await refetchMessages(id);
+      await submitAgentSecret(requestId, value);
+      if (id) await refetchMessages(id, generation);
     },
-    [refetchMessages],
+    [current, refetchMessages],
   );
+
+  const clearPrefill = useCallback(() => setPrefill(undefined), []);
 
   const resetConversation = useCallback(() => {
     navigateArmedRef.current = false;
     setCurrentThread(undefined);
-    setMessages([]);
-    setHasOlder(false);
-    setPanelEpoch((epoch) => epoch + 1);
-  }, [setCurrentThread]);
+    closeHistory();
+    apply({ type: "select" });
+  }, [apply, closeHistory, setCurrentThread]);
+
+  useEffect(() => {
+    const onAsk = (event: Event) => {
+      const prompt = (event as CustomEvent<AskEtherDetail>).detail?.prompt?.trim();
+      if (!prompt) return;
+      resetConversation();
+      setPrefill(prompt);
+      setOpen(true);
+    };
+    window.addEventListener(ASK_ETHER_EVENT, onAsk);
+    return () => window.removeEventListener(ASK_ETHER_EVENT, onAsk);
+  }, [resetConversation]);
 
   const clearConversation = useCallback(async () => {
     const id = threadIdRef.current;
@@ -268,29 +324,35 @@ export function AskEther() {
   }, [resetConversation]);
 
   const openHistory = useCallback(() => {
+    const request = ++selectionRequest.current;
     setHistoryOpen(true);
     setThreads(null);
     setThreadsError(null);
     void fetchAgentThreads()
-      .then(setThreads)
-      .catch((e: unknown) => setThreadsError(e));
+      .then((next) => {
+        if (request === selectionRequest.current) setThreads(next);
+      })
+      .catch((e: unknown) => {
+        if (request === selectionRequest.current) setThreadsError(e);
+      });
   }, []);
 
   const openThread = useCallback(
     async (id: string) => {
+      const request = ++selectionRequest.current;
+      setThreadsError(null);
       try {
         const page = await fetchAgentMessages(id);
+        if (request !== selectionRequest.current) return;
         navigateArmedRef.current = false;
         setCurrentThread(id);
-        setMessages(page.messages);
-        setHasOlder(page.hasOlder);
-        setPanelEpoch((epoch) => epoch + 1);
-        setHistoryOpen(false);
+        apply({ type: "select", page });
+        closeHistory();
       } catch (e) {
-        setThreadsError(e);
+        if (request === selectionRequest.current) setThreadsError(e);
       }
     },
-    [setCurrentThread],
+    [apply, closeHistory, setCurrentThread],
   );
 
   const menuItems = useMemo(
@@ -332,7 +394,7 @@ export function AskEther() {
     <>
       <button
         type="button"
-        onClick={() => setOpen((value) => !value)}
+        onClick={toggleConversation}
         aria-label={title}
         aria-keyshortcuts="Meta+J"
         aria-expanded={open}
@@ -344,7 +406,7 @@ export function AskEther() {
 
       <Drawer
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={closeConversation}
         size="sm"
         title={
           <span className="inline-flex items-center gap-2">
@@ -384,7 +446,7 @@ export function AskEther() {
               </p>
               <Link
                 to="/services/llm"
-                onClick={() => setOpen(false)}
+                onClick={closeConversation}
                 className={buttonVariants({ size: "sm", className: "mt-4" })}
               >
                 {t("Open Language model settings")}
@@ -412,6 +474,8 @@ export function AskEther() {
                 onSubmitSecretRequest={submitSecret}
                 hasOlderMessages={hasOlder}
                 onLoadOlderMessages={onLoadOlderMessages}
+                prefill={prefill}
+                onPrefilled={clearPrefill}
               />
             </Suspense>
           </div>
@@ -419,7 +483,7 @@ export function AskEther() {
 
         <Drawer
           open={historyOpen}
-          onClose={() => setHistoryOpen(false)}
+          onClose={closeHistory}
           title={t("Earlier conversations")}
           size="sm"
         >

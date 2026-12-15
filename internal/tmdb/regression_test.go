@@ -108,7 +108,7 @@ func TestDebugRequestsFollowConfiguredLevelAndUseSafeEndpoint(t *testing.T) {
 	for _, debug := range []bool{false, true} {
 		logs.Reset()
 		debuggate.Set(func(context.Context) bool { return debug })
-		if _, err := c.get(context.Background(), "/find/path-canary", nil); err == nil {
+		if _, err := c.get(context.Background(), "/find/path-canary", nil, nil); err == nil {
 			t.Fatal("expected upstream HTTP error")
 		}
 		out := logs.String()

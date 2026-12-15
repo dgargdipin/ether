@@ -18,7 +18,7 @@ func (s *Server) playlistPluginTitles(ctx context.Context, keys []frontend.Ratin
 	var pluginKeys []frontend.RatingKey
 	seen := make(map[frontend.RatingKey]bool)
 	for _, key := range keys {
-		if key.IsPluginKey() && !seen[key] {
+		if s.isExpKindKey(key) && !seen[key] {
 			pluginKeys = append(pluginKeys, key)
 			seen[key] = true
 		}
@@ -27,13 +27,13 @@ func (s *Server) playlistPluginTitles(ctx context.Context, keys []frontend.Ratin
 }
 
 func (s *Server) playlistTrackKeys(ctx context.Context, keys []frontend.RatingKey) map[frontend.RatingKey]bool {
-	return s.playlistTrackTypes(s.playlistPluginTitles(ctx, keys))
+	return s.playlistTrackTypes(ctx, s.playlistPluginTitles(ctx, keys))
 }
 
-func (s *Server) playlistTrackTypes(titles map[frontend.RatingKey]frontend.Title) map[frontend.RatingKey]bool {
+func (s *Server) playlistTrackTypes(ctx context.Context, titles map[frontend.RatingKey]frontend.Title) map[frontend.RatingKey]bool {
 	tracks := make(map[frontend.RatingKey]bool, len(titles))
 	for key, title := range titles {
-		tracks[key] = s.plexTypeFor(&title) == plexBaseTrack
+		tracks[key] = s.plexTypeFor(ctx, &title) == plexBaseTrack
 	}
 	return tracks
 }
@@ -135,7 +135,7 @@ func (s *Server) pluginPlaylistTitle(ctx context.Context, pr *Request, key front
 	if err != nil {
 		return nil, err
 	}
-	if t == nil || s.plexTypeFor(t) != "playlist" || !s.canSeePluginTitle(pr.User, t) {
+	if t == nil || s.plexTypeFor(ctx, t) != "playlist" || !s.canSeePluginTitle(ctx, pr.User, t) {
 		return nil, frontend.ErrNotFound
 	}
 	return t, nil
@@ -161,7 +161,8 @@ func (s *Server) writePluginPlaylistItems(w http.ResponseWriter, r *http.Request
 	ctx := r.Context()
 	pr := FromContext(ctx)
 	q := r.URL.Query()
-	if status := playlistQueryStatus(q, true); status != 0 {
+	query, status := parsePlaylistQuery(q, true)
+	if status != 0 {
 		writeHTTPError(w, status)
 		return
 	}
@@ -173,7 +174,9 @@ func (s *Server) writePluginPlaylistItems(w http.ResponseWriter, r *http.Request
 	if q.Has("type") && q.Get("type") != "-1" && q.Get("type") != strconv.Itoa(typeNumTrack) {
 		tracks = nil
 	}
-	total := len(tracks)
+	s.sortPlaylistTitles(ctx, pr, tracks, query)
+	total := query.total(len(tracks))
+	tracks = tracks[:total]
 	lo, hi := pr.window(total)
 	rows := s.renderTitles(ctx, pr, tracks[lo:hi], renderOpts{media: true, storedOnly: true})
 	for i := range rows {

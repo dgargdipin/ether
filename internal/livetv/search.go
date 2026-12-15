@@ -149,15 +149,15 @@ func init() {
 }
 
 func searchWords(s string) []string {
-	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	return core.FoldSearchWords(s)
 }
 
 func compactSearchText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(unicode.ToLower(r))
+	for _, r := range core.FoldSearchText(s) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(r)
 		}
 	}
 	return b.String()
@@ -166,7 +166,7 @@ func compactSearchText(s string) string {
 // channelBoundaryWords splits a channel name into lowercase alphanumeric runs
 // at punctuation, whitespace, CamelCase, and letter/digit boundaries.
 func channelBoundaryWords(s string) []string {
-	runes := []rune(s)
+	runes := []rune(stripSearchMarks(s))
 	var out []string
 	var cur strings.Builder
 	flush := func() {
@@ -176,15 +176,15 @@ func channelBoundaryWords(s string) []string {
 		}
 	}
 	for i, r := range runes {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) {
 			flush()
 			continue
 		}
 		if cur.Len() > 0 {
 			prev := runes[i-1]
 			split := (unicode.IsLower(prev) && unicode.IsUpper(r)) ||
-				(unicode.IsLetter(prev) && unicode.IsDigit(r)) ||
-				(unicode.IsDigit(prev) && unicode.IsLetter(r)) ||
+				(unicode.IsLetter(prev) && unicode.IsNumber(r)) ||
+				(unicode.IsNumber(prev) && unicode.IsLetter(r)) ||
 				(unicode.IsUpper(prev) && unicode.IsUpper(r) && i+1 < len(runes) && unicode.IsLower(runes[i+1]))
 			if split {
 				flush()
@@ -207,7 +207,7 @@ func channelSearchBody(name, number, guideID string) string {
 	b.WriteString(number)
 	b.WriteByte(' ')
 	b.WriteString(guideID)
-	if compactNum := compactSearchText(number); compactNum != "" && compactNum != strings.ToLower(number) {
+	if compactNum := compactSearchText(number); compactNum != "" && compactNum != core.FoldSearchText(number) {
 		b.WriteByte(' ')
 		b.WriteString(compactNum)
 	}
@@ -225,7 +225,7 @@ func channelSearchBody(name, number, guideID string) string {
 			}
 		}
 	}
-	return b.String()
+	return core.FoldSearchText(b.String())
 }
 
 // channelSearchRank evaluates how well a channel matches the parsed query.
@@ -407,8 +407,15 @@ func (s *Service) allowedProgrammeWithLookup(ctx context.Context, u *core.User, 
 func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query string, limit int) (frontend.LiveSearchResults, error) {
 	out := frontend.LiveSearchResults{Channels: []frontend.LiveTVChannel{}, Programmes: []frontend.LiveTVProgramme{}}
 	plainWords := searchWords(query)
-	if len(plainWords) == 0 || len(query) > 1024 || !h.s.Enabled() {
+	if len(plainWords) == 0 || len(query) > 1024 {
 		return out, nil
+	}
+	if !h.s.enabled(ctx) {
+		return out, ctx.Err()
+	}
+	ctx, policy, err := h.s.withPolicy(ctx, viewer)
+	if err != nil || policy.Disabled {
+		return out, err
 	}
 	if len(plainWords) > 6 {
 		plainWords = plainWords[:6]
@@ -450,10 +457,10 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	// programme scans the whole channel table (25 s for "office" on a large
 	// lineup).
 	cq := `SELECT id FROM livetv_search_channels WHERE livetv_search_channels MATCH ? ORDER BY rank LIMIT 400`
-	pq := `SELECT c.id,p.data FROM livetv_search_programmes f JOIN livetv_programmes p ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id LIMIT 400`
+	pq := `SELECT c.id,p.data FROM livetv_search_programmes f JOIN livetv_programmes p ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
 	if pg {
 		cq = `SELECT id FROM livetv_channels WHERE to_tsvector('simple', livetv_channel_search_text(data::jsonb->>'name', data::jsonb->>'number', data::jsonb->>'guideId')) @@ to_tsquery('simple',?) ORDER BY id LIMIT 400`
-		pq = `SELECT c.id,p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND c.data::jsonb->>'guideId'=p.channel_id WHERE to_tsvector('simple',coalesce(p.data::jsonb->'item'->>'title','') || ' ' || coalesce(p.data::jsonb->'item'->>'episodeTitle','') || ' ' || coalesce(p.data::jsonb->'item'->>'summary','')) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id LIMIT 400`
+		pq = `SELECT c.id,p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND c.data::jsonb->>'guideId'=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
 	}
 	channelCandIDs := []string{}
 	seenCand := map[string]bool{}
@@ -497,7 +504,8 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		}
 		if out.Partial {
 			prefix := plainWords[0]
-			fallback := `SELECT id FROM livetv_channels WHERE lower(coalesce(json_extract(data,'$.name'),''))>=? AND lower(coalesce(json_extract(data,'$.name'),''))<? UNION SELECT id FROM livetv_channels WHERE lower(coalesce(json_extract(data,'$.number'),''))>=? AND lower(coalesce(json_extract(data,'$.number'),''))<? LIMIT 400`
+			fallback := `SELECT id FROM livetv_channels WHERE ` + store.FoldPrefixRangeSQL(store.SQLite, `coalesce(json_extract(data,'$.name'),'')`, prefix, "?", "?") +
+				` UNION SELECT id FROM livetv_channels WHERE ` + store.FoldPrefixRangeSQL(store.SQLite, `coalesce(json_extract(data,'$.number'),'')`, prefix, "?", "?") + ` LIMIT 400`
 			if err := collectChannelIDs(fallback, prefix, prefix+"\uffff", prefix, prefix+"\uffff"); err != nil {
 				return out, err
 			}
@@ -537,9 +545,9 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	if viewer != nil {
 		viewID = viewer.ID
 	}
-	vq := `SELECT v.channel_id,v.data FROM livetv_search_virtual_fts f JOIN livetv_search_virtual v ON v.rowid=f.rowid WHERE livetv_search_virtual_fts MATCH ? AND v.end_ms>? AND v.start_ms<? AND (v.viewer_id=0 OR v.viewer_id=?) ORDER BY v.start_ms LIMIT 400`
+	vq := `SELECT v.channel_id,v.data FROM livetv_search_virtual_fts f JOIN livetv_search_virtual v ON v.rowid=f.rowid WHERE livetv_search_virtual_fts MATCH ? AND v.end_ms>? AND v.start_ms<? AND (v.viewer_id=0 OR v.viewer_id=?) ORDER BY v.start_ms,v.channel_id,v.id,v.viewer_id LIMIT 400`
 	if pg {
-		vq = `SELECT channel_id,data FROM livetv_search_virtual WHERE to_tsvector('simple',body) @@ to_tsquery('simple',?) AND end_ms>? AND start_ms<? AND (viewer_id=0 OR viewer_id=?) ORDER BY start_ms LIMIT 400`
+		vq = `SELECT channel_id,data FROM livetv_search_virtual WHERE to_tsvector('simple', ` + pgVirtualSearchText + `) @@ to_tsquery('simple',?) AND end_ms>? AND start_ms<? AND (viewer_id=0 OR viewer_id=?) ORDER BY start_ms,channel_id,id,viewer_id LIMIT 400`
 	}
 	vr, e := h.s.o.DB.QueryContext(ctx, vq, match, now.UnixMilli(), now.Add(7*24*time.Hour).UnixMilli(), viewID)
 	if e != nil {
@@ -566,10 +574,6 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	}
 	if re != nil {
 		return out, re
-	}
-	ctx, _, err = h.s.withPolicy(ctx, viewer)
-	if err != nil {
-		return out, err
 	}
 	allIDs := make([]string, 0, len(channelCandIDs)+len(progChannelIDs))
 	allIDs = append(allIDs, channelCandIDs...)
@@ -610,6 +614,18 @@ func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	for i := 0; i < len(matched) && i < limit; i++ {
 		out.Channels = append(out.Channels, ToFrontendChannel(matched[i].c))
 	}
+	// Both sources have already filtered out ended programmes. Sorting the
+	// bounded union by start puts current airings before upcoming ones.
+	sort.SliceStable(ps, func(i, j int) bool {
+		a, b := ps[i], ps[j]
+		if !a.Start.Equal(b.Start) {
+			return a.Start.Before(b.Start)
+		}
+		if a.ChannelID != b.ChannelID {
+			return a.ChannelID < b.ChannelID
+		}
+		return a.ID < b.ID
+	})
 	channelIDs := map[string]bool{}
 	seen := map[string]bool{}
 	for i := 0; i < len(ps) && len(out.Programmes) < limit; {
@@ -832,7 +848,7 @@ func (s *Service) buildSearchIndex(ctx context.Context, backfill bool) error {
 					return err
 				}
 			} else {
-				query := `INSERT OR REPLACE INTO livetv_search_programmes(rowid,source,channel,start,body) SELECT (SELECT docid FROM livetv_search_programme_keys k WHERE k.source=livetv_programmes.source_id AND k.channel=livetv_programmes.channel_id AND k.start=livetv_programmes.start_ms),source_id,channel_id,start_ms,coalesce(json_extract(data,'$.item.title'),'') || ' ' || coalesce(json_extract(data,'$.item.episodeTitle'),'') || ' ' || coalesce(json_extract(data,'$.item.summary'),'') FROM livetv_programmes WHERE rowid>? AND rowid<=?`
+				query := `INSERT OR REPLACE INTO livetv_search_programmes(rowid,source,channel,start,body) SELECT (SELECT docid FROM livetv_search_programme_keys k WHERE k.source=livetv_programmes.source_id AND k.channel=livetv_programmes.channel_id AND k.start=livetv_programmes.start_ms),source_id,channel_id,start_ms,livetv_search_fold(coalesce(json_extract(data,'$.item.title'),'') || ' ' || coalesce(json_extract(data,'$.item.episodeTitle'),'') || ' ' || coalesce(json_extract(data,'$.item.summary'),'')) FROM livetv_programmes WHERE rowid>? AND rowid<=?`
 				res, qerr := batch.ExecContext(ctx, query, last, end)
 				if qerr != nil {
 					batch.Rollback()

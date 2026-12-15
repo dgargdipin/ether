@@ -222,6 +222,10 @@ describe("Viewer Trakt linking", () => {
       if (url.endsWith("/bootstrap")) {
         return new Response(JSON.stringify({ signInMethods: ["local", "plex"], version: "1" }));
       }
+      if (url.endsWith("/me/contact-info"))
+        return new Response(
+          JSON.stringify({ email: "", discord: "", whatsapp: "", telegram: "", note: "" }),
+        );
       if (url.endsWith("/me/apps")) return new Response(JSON.stringify({ apps: [] }));
       if (url.endsWith("/me/identities")) return new Response(JSON.stringify({ identities: [] }));
       if (url.endsWith("/me/devices")) return new Response(JSON.stringify({ devices: [] }));

@@ -194,9 +194,10 @@ func (r *Runtime) readOperationGate(ctx context.Context, key operationKey) (oper
 }
 
 type gateMutation struct {
-	Accepted *acceptedAttempt
-	Seal     *operationSeal
-	Arm      *armAssociation
+	Coordinator *maintenanceCandidate
+	Accepted    *acceptedAttempt
+	Seal        *operationSeal
+	Arm         *armAssociation
 }
 
 // These private methods return only historical state, including on exact retries
@@ -258,6 +259,11 @@ func (r *Runtime) writeOperationGate(ctx context.Context, b operationBinding, m 
 	defer tx.Rollback()
 	if err = r.lockAdmissionHistory(ctx, tx); err != nil {
 		return err
+	}
+	if m.Coordinator != nil {
+		if err = r.lockRetirementCoordinator(ctx, tx, *m.Coordinator); err != nil {
+			return err
+		}
 	}
 	g, err := readGate(ctx, tx, b.key())
 	if err != nil {

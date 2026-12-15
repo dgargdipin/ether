@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -154,64 +155,39 @@ func TestMatchingAirDateShowsAndIndexPlan(t *testing.T) {
 		}
 	}
 
-	// Verify SQLite query plans use range seeks on existing indexes and never scan catalog_titles.
-	cutoff := AirDateQuery{Now: now}.Cutoff()
-	lo := now.Add(-30 * 24 * time.Hour).Unix()
-	plans := []struct {
-		name  string
-		query string
-		args  []any
-		want  []string
-	}{
-		{
-			name: "season premiere range",
-			query: `EXPLAIN QUERY PLAN SELECT DISTINCT cand.show_key FROM (
-				SELECT show_key, season FROM catalog_titles WHERE type = 'season' AND release_known = 1 AND adult = 0 AND season > 0 AND child_count > 0 AND released_ts >= ? AND released_ts <= ?
-				UNION ALL
-				SELECT e.show_key, e.season FROM catalog_titles e WHERE e.type = 'episode' AND e.release_known = 1 AND e.season > 0 AND e.episode = 1 AND e.released_ts >= ? AND e.released_ts <= ?
-					AND NOT EXISTS (SELECT 1 FROM catalog_titles sn WHERE sn.type = 'season' AND sn.show_key = e.show_key AND sn.season = e.season AND sn.child_count > 0 AND sn.release_known = 1 AND sn.released_ts < ?)
-			) cand
-			WHERE NOT EXISTS (SELECT 1 FROM catalog_titles s2 WHERE s2.type = 'season' AND s2.show_key = cand.show_key AND s2.season > cand.season AND s2.child_count > 0 AND s2.release_known = 1 AND s2.released_ts < ?)
-			AND NOT EXISTS (SELECT 1 FROM catalog_titles e2 WHERE e2.type = 'episode' AND e2.show_key = cand.show_key AND e2.season > cand.season AND e2.episode > 0 AND e2.release_known = 1 AND e2.released_ts < ?)`,
-			args: []any{lo, cutoff - 1, lo, cutoff - 1, cutoff, cutoff, cutoff},
-			want: []string{"released_ts>? AND released_ts<?", "catalog_titles_show_seasons", "catalog_titles_season_episode_aired"},
-		},
-		{
-			name: "latest episode range",
-			query: `EXPLAIN QUERY PLAN SELECT show_key FROM (
-				SELECT key AS show_key, last_air_ts AS ts FROM catalog_titles WHERE type = 'show' AND adult = 0 AND last_air_ts <> 0 AND last_air_ts >= ? AND last_air_ts < ?
-				UNION ALL
-				SELECT show_key, released_ts AS ts FROM catalog_titles WHERE type = 'episode' AND release_known = 1 AND season > 0 AND episode > 0 AND released_ts >= ? AND released_ts < ?
-				UNION ALL
-				SELECT show_key, released_ts AS ts FROM catalog_titles WHERE type = 'season' AND release_known = 1 AND adult = 0 AND season > 0 AND child_count > 0 AND released_ts >= ? AND released_ts < ?
-			) u GROUP BY show_key`,
-			args: []any{lo, cutoff, lo, cutoff, lo, cutoff},
-			want: []string{"SEARCH catalog_titles USING INDEX", "released_ts>? AND released_ts<?"},
-		},
-	}
-	for _, p := range plans {
-		rows, err := c.db.QueryContext(ctx, p.query, p.args...)
-		if err != nil {
-			t.Fatalf("%s explain: %v", p.name, err)
+	// Check the production query for bounded date ranges on both engines.
+	for _, premiere := range []bool{true, false} {
+		query, args := matchingAirDateShowsQuery(AirDateQuery{
+			Now: now, Premiere: premiere,
+			HasLo: true, Lo: now.AddDate(0, 0, -30).Unix(),
+			HasHi: true, Hi: now.AddDate(0, 0, -1).Unix(),
+		}, store.DialectOf(c.db))
+		plan := explainPlanLines(t, ctx, c, query, args...)
+		scan := "SCAN catalog_titles"
+		want := []string{"released_ts>? AND released_ts<?"}
+		if premiere {
+			want = append(want, "catalog_titles_show_seasons", "catalog_titles_season_episode_aired")
+		} else {
+			want = append(want, "catalog_titles_show_last_air")
 		}
-		var details []string
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				rows.Close()
-				t.Fatal(err)
+		if store.DialectOf(c.db) == store.Postgres {
+			scan = "Seq Scan on catalog_titles"
+			want = []string{"released_ts >=", "Index Cond:"}
+			if premiere {
+				want = append(want, "show_key =")
+			} else {
+				want = append(want, "catalog_titles_show_last_air")
 			}
-			details = append(details, detail)
-			if strings.HasPrefix(detail, "SCAN catalog_titles") {
-				t.Errorf("%s performed catalog_titles scan instead of SEARCH: %s", p.name, detail)
+			if strings.Contains(plan, "Hash Anti Join") || strings.Contains(plan, "hashed SubPlan") {
+				t.Errorf("premiere=%t: catalogue-wide exclusion:\n%s", premiere, plan)
 			}
 		}
-		rows.Close()
-		joined := strings.Join(details, "\n")
-		for _, sub := range p.want {
-			if !strings.Contains(joined, sub) {
-				t.Errorf("%s plan missing %q:\n%s", p.name, sub, joined)
+		if strings.Contains(plan, scan) {
+			t.Errorf("premiere=%t: full catalogue scan:\n%s", premiere, plan)
+		}
+		for _, sub := range want {
+			if !strings.Contains(plan, sub) {
+				t.Errorf("premiere=%t: plan missing %q:\n%s", premiere, sub, plan)
 			}
 		}
 	}

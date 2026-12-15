@@ -3,6 +3,7 @@ package transcode
 import (
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,23 +43,23 @@ func TestTranscodePausedRetention(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			now := t0
+			var elapsed atomic.Int64
 			fr := newFakeRunner()
 			m := newTestManager(t, fr, config.Transcode{},
 				WithPauseRetention(tc.retention),
-				withNow(func() time.Time { return now }),
+				withNow(func() time.Time { return t0.Add(time.Duration(elapsed.Load())) }),
 			)
 			s := startSession(t, m, remuxRequest(t, "pause-"+tc.name, time.Hour))
 			s.PlaybackState("paused")
 
-			now = t0.Add(tc.stillAlive)
-			m.reapIdle(now)
+			elapsed.Store(int64(tc.stillAlive))
+			m.reapIdle(t0.Add(tc.stillAlive))
 			if _, ok := m.Session(s.ID()); !ok {
 				t.Fatalf("paused session closed too early at %v", tc.stillAlive)
 			}
 
-			now = t0.Add(tc.mustClose)
-			m.reapIdle(now)
+			elapsed.Store(int64(tc.mustClose))
+			m.reapIdle(t0.Add(tc.mustClose))
 			if _, ok := m.Session(s.ID()); ok {
 				t.Fatalf("paused session survived past %v", tc.mustClose)
 			}
@@ -66,8 +67,8 @@ func TestTranscodePausedRetention(t *testing.T) {
 	}
 
 	t.Run("instance-scoped-and-live-update", func(t *testing.T) {
-		now := t0
-		clock := func() time.Time { return now }
+		var elapsed atomic.Int64
+		clock := func() time.Time { return t0.Add(time.Duration(elapsed.Load())) }
 		mShort := newTestManager(t, newFakeRunner(), config.Transcode{},
 			WithPauseRetention(5*time.Minute), withNow(clock))
 		mLong := newTestManager(t, newFakeRunner(), config.Transcode{},
@@ -79,9 +80,9 @@ func TestTranscodePausedRetention(t *testing.T) {
 		sLong.PlaybackState("paused")
 
 		// At 6m: mShort closes while mLong stays alive (no shared global state).
-		now = t0.Add(6 * time.Minute)
-		mShort.reapIdle(now)
-		mLong.reapIdle(now)
+		elapsed.Store(int64(6 * time.Minute))
+		mShort.reapIdle(clock())
+		mLong.reapIdle(clock())
 		if _, ok := mShort.Session(sShort.ID()); ok {
 			t.Fatal("mShort session survived past 5m")
 		}
@@ -90,13 +91,13 @@ func TestTranscodePausedRetention(t *testing.T) {
 		}
 
 		// At 35m: mLong still survives past default 30m, then resetting to 0 restores 30m and reaps it.
-		now = t0.Add(35 * time.Minute)
-		mLong.reapIdle(now)
+		elapsed.Store(int64(35 * time.Minute))
+		mLong.reapIdle(clock())
 		if _, ok := mLong.Session(sLong.ID()); !ok {
 			t.Fatal("mLong session closed before 60m")
 		}
 		mLong.SetPauseRetention(0)
-		mLong.reapIdle(now)
+		mLong.reapIdle(clock())
 		if _, ok := mLong.Session(sLong.ID()); ok {
 			t.Fatal("mLong session survived after resetting pause retention to 0 (30m)")
 		}

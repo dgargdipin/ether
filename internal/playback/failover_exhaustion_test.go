@@ -225,3 +225,35 @@ func TestNextResolutionPropagatesFailedAlternateFetchesToResolveExclude(t *testi
 		t.Fatalf("second Resolve excluded %v, want both p0 and a1", secondExclude)
 	}
 }
+
+type verifiedBackupResolver struct{ *fakeResolver }
+
+func (r verifiedBackupResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	res, err := r.fakeResolver.Resolve(ctx, req)
+	if err == nil && res.Release.ID == "broken" {
+		res.ValidationFallback = true
+		res.VerifiedAlternates = map[string][]byte{"ready": []byte("nzb-ready")}
+	}
+	return res, err
+}
+
+func TestPlexPreparationReturnsVerifiedFailover(t *testing.T) {
+	broken := mkv("broken", 100_000, 90*time.Minute)
+	broken.OpenErr = core.ErrReleaseRejected
+	h := newHarness(t, []*fakeRelease{broken, mkv("cold", 100_000, 90*time.Minute), mkv("ready", 100_000, 90*time.Minute)}, []string{"broken", "cold", "ready"})
+	h.m.deps.Resolver = verifiedBackupResolver{h.resolver}
+	var fetched atomic.Int32
+	h.m.deps.FetchNZB = func(context.Context, core.Release) ([]byte, error) {
+		fetched.Add(1)
+		return nil, core.ErrDebridThrottled
+	}
+	caps := defaultCaps("fire-tv")
+	caps.Protocol = "plex"
+	source, err := h.m.PrepareWithin(t.Context(), 0, owner, movieKey, caps, "", false)
+	if err != nil || source == nil || source.Resolution.Release.ID != "ready" || !source.Resolution.HealthVerified {
+		t.Fatalf("Plex preparation = %+v, %v; want ready alternate", source, err)
+	}
+	if got := fetched.Load(); got != 0 {
+		t.Fatalf("refetched or grabbed %d alternates before serving the verified backup", got)
+	}
+}

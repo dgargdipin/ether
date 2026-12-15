@@ -1,12 +1,15 @@
 package stats
 
 import (
+	"context"
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"html/template"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/usenet"
 )
 
 func reply(w http.ResponseWriter, status int, v any) {
@@ -54,14 +57,53 @@ func (s *Service) Handler() http.Handler {
 		}
 		reply(w, 200, map[string]bool{"ok": true})
 	})
+	m.HandleFunc("POST /sessions/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		if s.opts.MessageSession == nil {
+			fail(w, 503, "Messages unavailable")
+			return
+		}
+		var body struct {
+			Message string `json:"message"`
+			Stop    bool   `json:"stop"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body) != nil {
+			fail(w, 400, "Invalid message")
+			return
+		}
+		result, ok, err := s.opts.MessageSession(r.Context(), r.PathValue("id"), body.Message, body.Stop)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if !ok {
+			fail(w, 404, "Session not found")
+			return
+		}
+		reply(w, 200, result)
+	})
 	m.HandleFunc("GET /history", func(w http.ResponseWriter, r *http.Request) {
+		params := r.URL.Query()
+		if params.Get("include") == "year-range" {
+			span, err := s.historyRange(r.Context())
+			if err != nil {
+				fail(w, 500, "History unavailable")
+				return
+			}
+			reply(w, 200, span)
+			return
+		}
 		since, until, user := s.period(r)
-		p, err := s.History(r.Context(), since, until, user, 500)
+		withTotals := params.Get("include") == "totals"
+		page, err := s.readHistory(r.Context(), since, until, user, params.Get("q"), withTotals)
 		if err != nil {
 			fail(w, 500, "History unavailable")
 			return
 		}
-		reply(w, 200, p)
+		if withTotals {
+			reply(w, 200, page)
+			return
+		}
+		reply(w, 200, page.Rows)
 	})
 	m.HandleFunc("GET /plays/{id}", func(w http.ResponseWriter, r *http.Request) {
 		p, err := s.PlayByID(r.Context(), r.PathValue("id"))
@@ -129,7 +171,7 @@ func (s *Service) Handler() http.Handler {
 func (s *Service) period(r *http.Request) (time.Time, time.Time, int64) {
 	now := s.opts.Now().UTC()
 	since, until := s.daysWindow(30)
-	if year, err := strconv.Atoi(r.URL.Query().Get("year")); err == nil && year >= 2000 && year <= now.Year() {
+	if year, err := strconv.Atoi(r.URL.Query().Get("year")); err == nil && year >= firstHistoryYear && year <= now.Year() {
 		since = time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
 		until = since.AddDate(1, 0, 0)
 	} else if days, err := strconv.Atoi(r.URL.Query().Get("days")); err == nil && days > 0 && days <= 3660 {
@@ -138,17 +180,39 @@ func (s *Service) period(r *http.Request) (time.Time, time.Time, int64) {
 	user, _ := strconv.ParseInt(r.URL.Query().Get("user"), 10, 64)
 	return since, until, user
 }
-func (s *Service) infrastructure(w http.ResponseWriter, r *http.Request) {
-	type Snapshot struct {
-		Data json.RawMessage `json:"data"`
-		At   int64           `json:"at"`
+
+type infrastructureSnapshot struct {
+	Data json.RawMessage `json:"data"`
+	At   int64           `json:"at"`
+}
+
+func (s *Service) infrastructureSnapshot(ctx context.Context, kind string) (infrastructureSnapshot, bool) {
+	var raw string
+	var at int64
+	if s.db.QueryRowContext(ctx, `SELECT payload,at FROM stats_snapshots WHERE kind=?`, kind).Scan(&raw, &at) != nil || !json.Valid([]byte(raw)) {
+		return infrastructureSnapshot{}, false
 	}
-	snapshots := map[string]Snapshot{}
+	return infrastructureSnapshot{Data: json.RawMessage(raw), At: at}, true
+}
+
+// ProviderSnapshot returns the Usenet sample shown in Sources usage.
+func (s *Service) ProviderSnapshot(ctx context.Context) []usenet.ProviderStats {
+	snapshot, ok := s.infrastructureSnapshot(ctx, "providers")
+	if !ok {
+		return nil
+	}
+	var providers []usenet.ProviderStats
+	if err := json.Unmarshal(snapshot.Data, &providers); err != nil {
+		return nil
+	}
+	return providers
+}
+
+func (s *Service) infrastructure(w http.ResponseWriter, r *http.Request) {
+	snapshots := map[string]infrastructureSnapshot{}
 	for _, kind := range []string{"providers", "indexers"} {
-		var raw string
-		var at int64
-		if s.db.QueryRowContext(r.Context(), `SELECT payload,at FROM stats_snapshots WHERE kind=?`, kind).Scan(&raw, &at) == nil && json.Valid([]byte(raw)) {
-			snapshots[kind] = Snapshot{json.RawMessage(raw), at}
+		if snapshot, ok := s.infrastructureSnapshot(r.Context(), kind); ok {
+			snapshots[kind] = snapshot
 		}
 	}
 	type Usage struct {

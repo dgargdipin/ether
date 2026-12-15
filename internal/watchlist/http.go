@@ -3,6 +3,7 @@ package watchlist
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/go-chi/chi/v5"
 	"net/http"
@@ -119,43 +120,38 @@ func (s *Service) Router() http.Handler {
 			}
 			reply(w, out)
 		})
-		writeCatalog := func(w http.ResponseWriter, r *http.Request, add bool) {
-			k, err := core.ParseRatingKey(chi.URLParam(r, "key"))
-			if err != nil {
-				http.Error(w, "Invalid title", 400)
-				return
+		writeMembership := func(source MutationSource, add bool) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				key, err := core.ParseRatingKey(chi.URLParam(r, "key"))
+				if err != nil {
+					http.Error(w, "Invalid title", http.StatusBadRequest)
+					return
+				}
+				result, err := s.Mutate(r.Context(), viewer(r), key, add, source)
+				switch {
+				case errors.Is(err, core.ErrNotFound):
+					http.Error(w, "Title unavailable", http.StatusNotFound)
+				case errors.Is(err, errInvalidWatchlistTitle):
+					http.Error(w, "Invalid title", http.StatusBadRequest)
+				case errors.Is(err, errWatchlistLookup):
+					http.Error(w, "Could not look up the title", http.StatusServiceUnavailable)
+				case err != nil:
+					http.Error(w, "Could not change the watchlist", http.StatusInternalServerError)
+				default:
+					out := map[string]bool{"traktLinked": result.TraktLinked, "traktFailed": result.TraktPending, "traktPending": result.TraktPending}
+					if source == MembershipWrite && !add {
+						out["removed"] = true
+					} else {
+						out["saved"] = result.Saved
+					}
+					reply(w, out)
+				}
 			}
-			title, err := s.o.Catalog.Get(r.Context(), k)
-			if err != nil || title == nil || !s.allowed(viewer(r), title) {
-				http.Error(w, "Title unavailable", 404)
-				return
-			}
-			if title.Type != core.TypeMovie && title.Type != core.TypeShow {
-				http.Error(w, "Invalid title", 400)
-				return
-			}
-			var linked bool
-			var pushErr error
-			if writer, ok := s.o.Trakt.(interface {
-				SetWatchlist(context.Context, int64, core.Title, bool) (bool, error)
-			}); ok {
-				ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-				linked, pushErr = writer.SetWatchlist(ctx, viewer(r).ID, *title, add)
-				cancel()
-			}
-			if add {
-				err = s.upsert(r.Context(), viewer(r).ID, "manual", *title)
-			} else {
-				err = s.Remove(r.Context(), viewer(r).ID, k)
-			}
-			if err != nil {
-				http.Error(w, "Watchlist unavailable", 500)
-				return
-			}
-			reply(w, map[string]bool{"saved": add, "traktLinked": linked, "traktFailed": pushErr != nil})
 		}
-		r.Put("/catalog/{key}", func(w http.ResponseWriter, r *http.Request) { writeCatalog(w, r, true) })
-		r.Delete("/catalog/{key}", func(w http.ResponseWriter, r *http.Request) { writeCatalog(w, r, false) })
+		r.Put("/catalog/{key}", writeMembership(CatalogWrite, true))
+		r.Delete("/catalog/{key}", writeMembership(CatalogWrite, false))
+		r.Put("/items/{key}", writeMembership(MembershipWrite, true))
+		r.Delete("/items/{key}", writeMembership(MembershipWrite, false))
 		r.Post("/sync", func(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 			defer cancel()
@@ -174,30 +170,7 @@ func (s *Service) Router() http.Handler {
 				Failed bool `json:"failed"`
 			}{v, result, syncErr != nil})
 		})
-		r.Put("/items/{key}", func(w http.ResponseWriter, r *http.Request) {
-			k, e := core.ParseRatingKey(chi.URLParam(r, "key"))
-			if e != nil {
-				http.Error(w, "Invalid title", 400)
-				return
-			}
-			if e = s.Remind(r.Context(), viewer(r), k); e != nil {
-				http.Error(w, "Title unavailable", 404)
-				return
-			}
-			reply(w, map[string]bool{"saved": true})
-		})
-		r.Delete("/items/{key}", func(w http.ResponseWriter, r *http.Request) {
-			k, e := core.ParseRatingKey(chi.URLParam(r, "key"))
-			if e != nil {
-				http.Error(w, "Invalid title", 400)
-				return
-			}
-			if s.Remove(r.Context(), viewer(r).ID, k) != nil {
-				http.Error(w, "Could not remove", 500)
-				return
-			}
-			reply(w, map[string]bool{"removed": true})
-		})
+
 	})
 	return r
 }

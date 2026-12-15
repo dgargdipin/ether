@@ -530,8 +530,18 @@ func TestHTTPEndToEnd(t *testing.T) {
 	}
 	// The card promises the agent continues: a follow-up turn ran with the
 	// decision visible in the tool result rather than a stale "pending".
-	if dec["continued"] != true {
+	if resp.StatusCode != http.StatusAccepted || dec["continued"] != true {
 		t.Errorf("approval did not continue the turn: %v", dec)
+	}
+	// Wait for the durable transcript, just as the console does.
+	wait, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for fx.svc.Running(threadID) {
+		select {
+		case <-wait.Done():
+			t.Fatal("follow-up did not finish")
+		case <-time.After(time.Millisecond):
+		}
 	}
 	model.mu.Lock()
 	last := model.requests[len(model.requests)-1]

@@ -1,6 +1,30 @@
 package core
 
-import "context"
+import (
+	"context"
+	"slices"
+)
+
+// LiveRecoveryCodecs chooses targets supported by the live HLS encoder and player.
+func (c ClientCaps) LiveRecoveryCodecs() (video, audio string) {
+	videos := c.DeliveryVideoCodecs()
+	for _, codec := range []string{"h264", "hevc"} {
+		if len(videos) == 0 || slices.Contains(videos, codec) {
+			video = codec
+			break
+		}
+	}
+	if len(c.TranscodeAudioCodecs) > 0 {
+		c.AudioCodecs = c.TranscodeAudioCodecs
+	}
+	for _, codec := range []string{"aac", "ac3", "eac3"} {
+		if len(c.AudioCodecs) == 0 || c.SupportsAudio(codec) {
+			audio = codec
+			break
+		}
+	}
+	return video, audio
+}
 
 type liveAppKey struct{}
 

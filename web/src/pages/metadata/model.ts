@@ -110,9 +110,11 @@ export function previewURL(
 
 export type ArtworkExplanation = {
   labels: string[];
+  episodeBadgesOff?: boolean;
   layers: {
     key: "status" | "quality" | "ratings" | "details" | (string & {});
-    state: "ready" | "unavailable" | "off";
+    state: "ready" | "unavailable" | "off" | "overflow";
+    overflow?: string[];
     labels: string[];
     reason: string;
   }[];

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -31,9 +32,101 @@ type MetadataSource interface {
 	Lists(context.Context, ListKind, MediaType, int) ([]MetadataHit, error)
 }
 
+// NamedMetadataSource supplies a human-readable display name for UI pickers.
+type NamedMetadataSource interface {
+	MetadataSource
+	Name() string
+}
+
+// TypedMetadataSource enumerates the exact media types a metadata source serves.
+type TypedMetadataSource interface {
+	MetadataSource
+	MediaTypes() []MediaType
+}
+
+// ToggleableMetadataSource reports whether a source is enabled, distinct from
+// whether it is currently configured and ready to serve requests.
+type ToggleableMetadataSource interface {
+	MetadataSource
+	Enabled() bool
+}
+
+// MetadataEpisodeOrder describes one show-specific episode order option (such
+// as a named episode group) offered by a metadata source.
+type MetadataEpisodeOrder struct {
+	Kind  string `json:"kind"`
+	Label string `json:"label,omitempty"`
+}
+
+// ShowEpisodeOrdersSource lists per-show episode order options when a source
+// advertises dynamic episode orders ("group:*").
+type ShowEpisodeOrdersSource interface {
+	MetadataSource
+	EpisodeOrders(context.Context, ProviderRef) ([]MetadataEpisodeOrder, error)
+}
+
+// MetadataSourceName returns source's human-readable name, falling back to its ID.
+func MetadataSourceName(source MetadataSource) string {
+	if source == nil {
+		return ""
+	}
+	if named, ok := source.(NamedMetadataSource); ok {
+		if name := strings.TrimSpace(named.Name()); name != "" {
+			return name
+		}
+	}
+	return string(source.ID())
+}
+
+// MetadataSourceEnabled reports whether source is enabled.
+func MetadataSourceEnabled(source MetadataSource) bool {
+	if source == nil {
+		return false
+	}
+	if toggleable, ok := source.(ToggleableMetadataSource); ok {
+		return toggleable.Enabled()
+	}
+	return source.Configured()
+}
+
+// MetadataSourceMediaTypes returns source's declared media types, falling back
+// to movie and show capability flags.
+func MetadataSourceMediaTypes(source MetadataSource) []MediaType {
+	if source == nil {
+		return nil
+	}
+	if typed, ok := source.(TypedMetadataSource); ok {
+		if types := typed.MediaTypes(); len(types) > 0 {
+			out := make([]MediaType, 0, len(types))
+			seen := make(map[MediaType]bool, len(types))
+			for _, typ := range types {
+				if typ != "" && !seen[typ] {
+					seen[typ] = true
+					out = append(out, typ)
+				}
+			}
+			return out
+		}
+	}
+	caps := source.Capabilities()
+	out := make([]MediaType, 0, 2)
+	if caps.Movies {
+		out = append(out, TypeMovie)
+	}
+	if caps.Shows {
+		out = append(out, TypeShow)
+	}
+	return out
+}
+
 type MetadataCaps struct {
-	Movies, Shows, People, Images, Search, Lists bool
-	EpisodeOrders                                []string
+	Movies        bool     `json:"movies,omitempty"`
+	Shows         bool     `json:"shows,omitempty"`
+	People        bool     `json:"people,omitempty"`
+	Images        bool     `json:"images,omitempty"`
+	Search        bool     `json:"search,omitempty"`
+	Lists         bool     `json:"lists,omitempty"`
+	EpisodeOrders []string `json:"episodeOrders,omitempty"`
 }
 
 // ProviderRef identifies an item in one provider's namespace.
@@ -48,6 +141,17 @@ type EpisodeOrder struct {
 	Kind   string           `json:"kind"`
 }
 
+// Normalized returns o with unset source or kind filled in as TMDB aired order.
+func (o EpisodeOrder) Normalized() EpisodeOrder {
+	if o.Source == "" {
+		o.Source = MetadataTMDB
+	}
+	if o.Kind == "" {
+		o.Kind = OrderAired
+	}
+	return o
+}
+
 const (
 	OrderAired    = "aired"
 	OrderDVD      = "dvd"
@@ -55,43 +159,45 @@ const (
 )
 
 type SeasonSummary struct {
-	Ref          ProviderRef
-	Season       int
-	Title        string
-	Summary      string
-	PosterPath   string
-	AirDate      string
-	EpisodeCount int
+	Ref          ProviderRef `json:"ref"`
+	Season       int         `json:"season"`
+	Title        string      `json:"title,omitempty"`
+	Summary      string      `json:"summary,omitempty"`
+	PosterPath   string      `json:"posterPath,omitempty"`
+	AirDate      string      `json:"airDate,omitempty"`
+	EpisodeCount int         `json:"episodeCount"`
 }
 
 type EpisodeDetail struct {
-	Aired           *EpisodeNumber
-	Ref             ProviderRef
-	IDs             IDs
-	Season, Episode int
-	Absolute        int
-	AirDate         string // YYYY-MM-DD
-	Title, Summary  string
-	StillPath       string
-	RuntimeMinutes  int
+	Aired          *EpisodeNumber `json:"aired,omitempty"`
+	Ref            ProviderRef    `json:"ref"`
+	IDs            IDs            `json:"ids,omitempty"`
+	Season         int            `json:"season"`
+	Episode        int            `json:"episode"`
+	Absolute       int            `json:"absolute,omitempty"`
+	AirDate        string         `json:"airDate,omitempty"` // YYYY-MM-DD
+	Title          string         `json:"title,omitempty"`
+	Summary        string         `json:"summary,omitempty"`
+	StillPath      string         `json:"stillPath,omitempty"`
+	RuntimeMinutes int            `json:"runtimeMinutes,omitempty"`
 }
 
 type MetadataSearch struct {
-	Title    string
-	Year     int
-	Type     MediaType
-	Language string
+	Title    string    `json:"title"`
+	Year     int       `json:"year,omitempty"`
+	Type     MediaType `json:"type"`
+	Language string    `json:"language,omitempty"`
 }
 
 type MetadataHit struct {
-	Released   time.Time
-	Adult      bool
-	Ref        ProviderRef
-	IDs        IDs
-	Title      string
-	Year       int
-	Summary    string
-	PosterPath string
+	Released   time.Time   `json:"released,omitzero"`
+	Adult      bool        `json:"adult,omitempty"`
+	Ref        ProviderRef `json:"ref"`
+	IDs        IDs         `json:"ids,omitempty"`
+	Title      string      `json:"title"`
+	Year       int         `json:"year,omitempty"`
+	Summary    string      `json:"summary,omitempty"`
+	PosterPath string      `json:"posterPath,omitempty"`
 }
 
 type Artwork = ArtworkImages
@@ -120,6 +226,9 @@ func NewMetadataSources(sources ...MetadataSource) *MetadataSources {
 }
 
 func (r *MetadataSources) Register(source MetadataSource) {
+	if source == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i, current := range r.sources {
@@ -131,6 +240,17 @@ func (r *MetadataSources) Register(source MetadataSource) {
 	r.sources = append(r.sources, source)
 }
 
+func (r *MetadataSources) Unregister(id MetadataSourceID) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, current := range r.sources {
+		if current.ID() == id {
+			r.sources = append(r.sources[:i], r.sources[i+1:]...)
+			return
+		}
+	}
+}
+
 func (r *MetadataSources) Get(id MetadataSourceID) MetadataSource {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -140,6 +260,12 @@ func (r *MetadataSources) Get(id MetadataSourceID) MetadataSource {
 		}
 	}
 	return nil
+}
+
+func (r *MetadataSources) All() []MetadataSource {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]MetadataSource(nil), r.sources...)
 }
 
 func (r *MetadataSources) Configured() []MetadataSource {

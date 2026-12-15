@@ -30,6 +30,12 @@ type CatalogSchedule interface {
 	ScheduledEpisodes(context.Context, RatingKey) ([]Title, error)
 }
 
+// GatedEpisodeCatalog identifies aired episodes that can be shown as metadata
+// while they wait for release evidence. Callers still authorize the viewer.
+type GatedEpisodeCatalog interface {
+	GatedEpisodes(context.Context, []Title) []Title
+}
+
 // CachedTitleSource is the optional capability reading titles already in
 // the local cache, without discovery.
 type CachedTitleSource interface {
@@ -71,9 +77,34 @@ type SearchVisibilityCatalog interface {
 	SearchVisible(*Title) bool
 }
 
+// ScopedSearchVisibilityCatalog reports whether a search hit passes catalogue
+// search visibility rules within ctx's viewer and library scope.
+type ScopedSearchVisibilityCatalog interface {
+	SearchVisibleInScope(context.Context, *Title) bool
+}
+
+// LibraryDiscoveryVisibilityCatalog reports whether a title passes catalogue
+// discovery visibility rules within a library's browse filter.
+type LibraryDiscoveryVisibilityCatalog interface {
+	DiscoveryVisibleForLibrary(Filter, *User, *Title) bool
+}
+
 // SearchListDetailsCatalog enriches search results with list-level details in batch.
 type SearchListDetailsCatalog interface {
 	SearchListDetails(context.Context, []Title) ([]Title, error)
+}
+
+// LocalSearchMembershipCatalog finds indexed title matches in the requested
+// local catalogue sources. Callers must apply viewer and library policy
+// before exposing the titles.
+type LocalSearchMembershipCatalog interface {
+	LocalSearchMemberships(context.Context, string, []string, int) (map[string]map[RatingKey]float64, error)
+}
+
+// LocalFileAddedTimesCatalog reads file-added timestamps for title keys
+// within the requested local library.
+type LocalFileAddedTimesCatalog interface {
+	LocalFileAddedTimes(context.Context, LibraryID, []RatingKey) (map[RatingKey]int64, error)
 }
 
 // PeopleTitlesCatalog resolves titles credited to people matching query for a viewer.
@@ -111,6 +142,11 @@ type TitleOpenabilityCatalog interface {
 	TitleOpenable(*Title) bool
 }
 
+// PlaybackPinsCatalog reports whether a title has an owner-selected release.
+type PlaybackPinsCatalog interface {
+	HasPlaybackPin(RatingKey) bool
+}
+
 // VisibilityRowsCatalog reads mirrored visibility rows with requested facts in one batch.
 type VisibilityRowsCatalog interface {
 	CachedVisibilityRows(context.Context, []RatingKey, TitleFacts) (map[RatingKey]Title, error)
@@ -131,14 +167,19 @@ type HomeRowLayoutGate interface {
 	HomeRowEnabled(context.Context, *User, HubContext, string) bool
 }
 
-// HomeRowBudgetSource reports the effective Home row budget for a viewer and context.
-type HomeRowBudgetSource interface {
-	HomeRowBudget(context.Context, *User, HubContext) int
+// HomeRowPositionReader reports the saved position of an active pinned Home row.
+type HomeRowPositionReader interface {
+	HomeRowPinnedPosition(context.Context, *User, HubContext, string) int
 }
 
 // PlaylistHeaderLister lists playlist headers without loading item membership.
 type PlaylistHeaderLister interface {
 	ListHeaders(context.Context, int64) ([]Playlist, error)
+}
+
+// PlaylistMemberLoader fills already-selected playlist headers in one batch.
+type PlaylistMemberLoader interface {
+	LoadPlaylistMembers(context.Context, int64, []Playlist) ([]Playlist, error)
 }
 
 // ProviderIDKeyReader resolves stored provider identifiers to title keys.

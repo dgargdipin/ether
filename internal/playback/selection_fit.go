@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"context"
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -8,8 +9,13 @@ import (
 
 // sessionFitsSelection also checks whether a tighter delivery request merits
 // a fresh source selection.
-func (m *Manager) sessionFitsSelection(s *session, caps core.ClientCaps, prefer string, exact bool) bool {
+func (m *Manager) sessionFitsSelection(ctx context.Context, s *session, caps core.ClientCaps, prefer string, exact bool) bool {
 	if s == nil || s.closed || s.exact != exact {
+		return false
+	}
+	// A later request that allows conversion needs its own source selection
+	// and must not inherit the previous session's copy-only recovery rules.
+	if (s.caps.NoVideoTranscode || s.noVideoTranscodeActive()) && !m.videoOff(caps) {
 		return false
 	}
 	if caps.Protocol == "vela" && !exact && isAutoVersionSelector(prefer) {
@@ -40,7 +46,8 @@ func (m *Manager) sessionFitsSelection(s *session, caps core.ClientCaps, prefer 
 	}
 	if !exact && isAutoVersionSelector(prefer) {
 		req := core.ResolveRequest{Title: s.title, Client: caps, User: &s.user, Prefer: prefer}
-		if !m.ownerPinAllowsRequest(req, g.releaseID()) || !m.preferenceAllows(s, g.releaseID(), nil) {
+		if (!s.isKind() && g.res != nil && !m.sourceAllowedByAlwaysUsenet(g.res.Release)) ||
+			!m.ownerPinAllowsRequest(req, g.releaseID()) || !m.preferenceAllows(s, g.releaseID(), nil) {
 			return false
 		}
 	}
@@ -52,18 +59,19 @@ func (m *Manager) sessionFitsSelection(s *session, caps core.ClientCaps, prefer 
 			return false
 		}
 	}
-	if m.sessionNeedsVideoTranscode(s, g, caps) {
+	if m.sessionNeedsVideoTranscode(ctx, s, g, caps) {
 		return false
 	}
 	if (exact || !isAutoVersionSelector(prefer)) && g.releaseID() != prefer {
 		// Reuse a session opened for the same configured slot, including a
 		// lower tier when that slot's preferred height was unavailable.
-		if exact || (!g.res.MatchesVersion(prefer) && !(core.IsExplicitVersionSlotSelector(prefer) && s.prefer == prefer)) {
+		if !g.res.AcceptsVersion(prefer) && (exact || !core.IsExplicitVersionSlotSelector(prefer) || s.prefer != prefer) {
 			return false
 		}
 	}
 	if !exact && isAutoVersionSelector(prefer) && !caps.DefaultRemoteBitrate && caps.MaxBitrateKbps > 0 &&
-		(s.caps.DefaultRemoteBitrate || s.caps.MaxBitrateKbps <= 0 || caps.MaxBitrateKbps < s.caps.MaxBitrateKbps) &&
+		(s.caps.DefaultRemoteBitrate || caps.ExplicitMaxBitrate && !s.caps.ExplicitMaxBitrate ||
+			s.caps.MaxBitrateKbps <= 0 || caps.MaxBitrateKbps < s.caps.MaxBitrateKbps) &&
 		g.res != nil && !fitsRequestedBitrate(g.res.Release, g.infoSnapshot(), s.title, caps.MaxBitrateKbps) {
 		return false
 	}
@@ -149,6 +157,7 @@ func (m *Manager) promotePreparedLocked(id, variantID identity, prep *session, r
 	prep.alias, prep.hasAlias = id, true
 	prep.mu.Lock()
 	prep.preparedOnly = false
+	prep.switchFrom = ""
 	prep.mu.Unlock()
 	if !replaceOtherTitles {
 		return replaced

@@ -4,14 +4,22 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/reqmemo"
-	"github.com/braedonsaunders/ether/internal/store"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func init() {
+	// Adult is non-null. The extra predicate reserves this index for the
+	// tally instead of changing the planner's other episode queries.
+	store.Register("catalog_aired_counts", 1, `CREATE INDEX IF NOT EXISTS catalog_titles_episode_counts
+		ON catalog_titles(show_key, season, release_known, released_ts, adult) WHERE type='episode' AND adult IS NOT NULL;`)
+}
 
 type deferAiredCountsKey struct{}
 
@@ -27,34 +35,40 @@ type airedResult struct {
 	shows   map[core.RatingKey]showAired
 }
 
+type airedCacheKey struct {
+	show       core.RatingKey
+	generation uint64
+	second     int64
+}
+
+type airedShowSnapshot struct {
+	total    showAired
+	found    bool
+	bySeason map[int]seasonAired
+}
+
+func newAiredCache() *lru.Cache[airedCacheKey, airedShowSnapshot] {
+	return lru.New(lru.Options[airedCacheKey, airedShowSnapshot]{
+		MaxEntries: 4096,
+		MaxCost:    8 << 20,
+		Cost: func(_ airedCacheKey, snapshot airedShowSnapshot) int64 {
+			return 128 + int64(len(snapshot.bySeason))*80
+		},
+	})
+}
+
 type airedMemo struct {
+	now     time.Time
 	mu      sync.Mutex
 	loaded  map[core.RatingKey]bool
 	seasons map[airedSeasonID]seasonAired
 	shows   map[core.RatingKey]showAired
 }
 
-// seasonAired is what the mirror knows about one season's aired episodes.
 type seasonAired struct {
-	date       int64 // zero means unknown; negative values are historical dates
-	released   bool  // the season's own air date is known and not in the future
-	stored     int   // TMDB episode_count from the season summary
-	mirrored   bool  // the season's episodes are in the mirror
-	airedCount int   // mirrored episodes with a known, past air date
-}
-
-// count is the season's aired episodes: exact once its episodes are
-// mirrored, else TMDB's episode count for a season that has premiered.
-// A season without its own past air date counts nothing, as it is not
-// listed (Children filters it the same way).
-func (s seasonAired) count() int {
-	if !s.released {
-		return 0
-	}
-	if s.mirrored {
-		return s.airedCount
-	}
-	return s.stored
+	date     sql.NullInt64
+	added    sql.NullInt64
+	eligible int
 }
 
 // applyAiredCounts replaces the child and leaf counts of shows and seasons,
@@ -63,7 +77,7 @@ func (s seasonAired) count() int {
 // read rather than stored, so an episode moves into the counts the moment
 // its air date passes, without waiting for a refresh. A show the mirror
 // holds no seasons for keeps its stored counts.
-func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*core.Title, generation ...uint64) error {
+func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*core.Title, c *Catalog, generation uint64) error {
 	if deferred, _ := ctx.Value(deferAiredCountsKey{}).(bool); deferred {
 		return nil
 	}
@@ -91,13 +105,20 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		return nil
 	}
 	sort.Slice(showKeys, func(i, j int) bool { return showKeys[i] < showKeys[j] })
+	load := func(now time.Time, keys []core.RatingKey) (airedResult, error) {
+		if c == nil {
+			return queryAiredCounts(ctx, db, store.CatalogueReader(ctx, db), now, keys, nil)
+		}
+		return c.loadAiredCounts(ctx, now, keys, generation)
+	}
 
 	// The same show is hydrated through several rows on home, queue and postplay
 	// requests with overlapping subsets of shows. Share tallies per show for
 	// this short-lived request read so subsets never repeat the season/episode scans.
 	if reqmemo.Active(ctx) {
-		memo, err := reqmemo.Do(ctx, fmt.Sprintf("catalog:aired-memo:%p:%v:%d", db, generation, now.Unix()), func() (*airedMemo, error) {
+		memo, err := reqmemo.Do(ctx, fmt.Sprintf("catalog:aired-memo:%p:%v", db, generation), func() (*airedMemo, error) {
 			return &airedMemo{
+				now:     now,
 				loaded:  map[core.RatingKey]bool{},
 				seasons: map[airedSeasonID]seasonAired{},
 				shows:   map[core.RatingKey]showAired{},
@@ -114,30 +135,29 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 			}
 		}
 		memo.mu.Unlock()
+		var res airedResult
 		if len(missing) > 0 {
-			res, err := queryAiredCounts(ctx, db, now, missing)
+			res, err = load(memo.now, missing)
 			if err != nil {
 				return err
 			}
-			memo.mu.Lock()
-			for _, k := range missing {
-				memo.loaded[k] = true
-			}
-			for id, s := range res.seasons {
-				memo.seasons[id] = s
-			}
-			for k, sh := range res.shows {
-				memo.shows[k] = sh
-			}
-			memo.mu.Unlock()
 		}
 		memo.mu.Lock()
+		for _, k := range missing {
+			memo.loaded[k] = true
+		}
+		for id, s := range res.seasons {
+			memo.seasons[id] = s
+		}
+		for k, sh := range res.shows {
+			memo.shows[k] = sh
+		}
 		applyAiredResult(items, memo.seasons, memo.shows)
 		memo.mu.Unlock()
 		return nil
 	}
 
-	res, err := queryAiredCounts(ctx, db, now, showKeys)
+	res, err := load(now, showKeys)
 	if err != nil {
 		return err
 	}
@@ -145,102 +165,163 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 	return nil
 }
 
-func queryAiredCounts(ctx context.Context, db *sql.DB, now time.Time, showKeys []core.RatingKey) (airedResult, error) {
-	showArgs := make([]any, len(showKeys))
-	for i, k := range showKeys {
-		showArgs[i] = int64(k)
+// Share committed counts by show across sections, recommendations and Next
+// Up. Air dates stay exact to the second and a write invalidates the facts.
+// A cache miss gets its own indexed read and never waits for another build.
+func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []core.RatingKey, generation uint64) (airedResult, error) {
+	reader := c.metadataReader(ctx)
+	if c.airedCache == nil {
+		return queryAiredCounts(ctx, c.db, reader, now, keys, c.indexedBy)
 	}
-	seasons := map[airedSeasonID]*seasonAired{}
-	hasSeasonRows := map[core.RatingKey]bool{}
-	var order []airedSeasonID
-	nowTS := now.Unix()
-	// Chunk the deduplicated showArgs (same 200 as hydrateSlice): a single
-	// IN (...) over a large slice overflows SQLite's bound-variable limit.
-	// Each show lands in exactly one chunk, so seasons/order and the
-	// per-season GROUP BY aggregates accumulate exactly as unchunked.
-	const batch = 200
-	for chunk := range store.Chunks(showArgs, batch) {
-		part := chunk
-		rows, err := db.QueryContext(ctx, `SELECT show_key,season,released_ts,child_count FROM catalog_titles WHERE `+airedTypeColumn(db)+`='season' AND show_key IN (`+placeholders(len(part))+`)`, part...)
+	second := now.Unix()
+	var missing []core.RatingKey
+	cached := make(map[core.RatingKey]airedShowSnapshot, len(keys))
+	c.cacheMu.Lock()
+	for _, show := range keys {
+		if snapshot, ok := c.airedCache.Get(airedCacheKey{show, generation, second}); ok {
+			cached[show] = snapshot
+		} else {
+			missing = append(missing, show)
+		}
+	}
+	c.cacheMu.Unlock()
+	res := airedResult{seasons: make(map[airedSeasonID]seasonAired), shows: make(map[core.RatingKey]showAired)}
+	if len(missing) != 0 {
+		var err error
+		res, err = queryAiredCounts(ctx, c.db, reader, now, missing, c.indexedBy)
 		if err != nil {
 			return airedResult{}, err
 		}
-		for rows.Next() {
-			var show, released int64
-			var season, child int
-			if err := rows.Scan(&show, &season, &released, &child); err != nil {
-				rows.Close()
-				return airedResult{}, err
-			}
-			hasSeasonRows[core.RatingKey(show)] = true
-			if !episodeKeyFits(season, 0) {
-				continue
-			}
-			id := airedSeasonID{core.RatingKey(show), season}
-			// Negative Unix timestamps are valid pre-1970 air dates; only zero is unknown.
-			seasons[id] = &seasonAired{date: released, released: released != 0 && released <= nowTS, stored: child}
-			order = append(order, id)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return airedResult{}, err
-		}
-	}
-	for chunk := range store.Chunks(showArgs, batch) {
-		part := chunk
-		// COUNT(CASE ...) rather than SUM so both SQLite and PostgreSQL return
-		// an integer.
-		rows, err := db.QueryContext(ctx, `SELECT show_key,season,COUNT(*),COUNT(CASE WHEN release_known=1 AND released_ts<=? AND adult=0 THEN 1 END),
-			COALESCE(MIN(CASE WHEN release_known=1 AND released_ts<=? AND adult=0 THEN released_ts END),0)
-			FROM catalog_titles WHERE `+airedTypeColumn(db)+`='episode' AND show_key IN (`+placeholders(len(part))+`) GROUP BY show_key,season`, append([]any{nowTS, nowTS}, part...)...)
-		if err != nil {
-			return airedResult{}, err
-		}
-		for rows.Next() {
-			var show int64
-			var earliest int64
-			var season, total, aired int
-			if err := rows.Scan(&show, &season, &total, &aired, &earliest); err != nil {
-				rows.Close()
-				return airedResult{}, err
-			}
-			id := airedSeasonID{core.RatingKey(show), season}
-			s := seasons[id]
-			if s == nil && !hasSeasonRows[core.RatingKey(show)] && aired > 0 && episodeKeyFits(season, 0) {
-				s = &seasonAired{date: earliest, released: earliest != 0 && earliest <= nowTS}
-				seasons[id] = s
-				order = append(order, id)
-			}
-			if s != nil && total > 0 {
-				s.mirrored, s.airedCount = true, aired
-				// Seasons can lack a premiere. A dated aired child is
-				// sufficient to open this container, but never overrides a future date.
-				if s.date == 0 && earliest != 0 {
-					s.date, s.released = earliest, true
+		if c.WriteGeneration() == generation {
+			seasons := make(map[core.RatingKey]map[int]seasonAired, len(missing))
+			for id, facts := range res.seasons {
+				if seasons[id.show] == nil {
+					seasons[id.show] = make(map[int]seasonAired)
 				}
+				seasons[id.show][id.season] = facts
 			}
+			c.cacheMu.Lock()
+			for _, show := range missing {
+				total, found := res.shows[show]
+				c.airedCache.Add(airedCacheKey{show, generation, second}, airedShowSnapshot{total, found, seasons[show]})
+			}
+			c.cacheMu.Unlock()
 		}
-		rows.Close()
+	}
+	for show, snapshot := range cached {
+		if snapshot.found {
+			res.shows[show] = snapshot.total
+		}
+		for season, facts := range snapshot.bySeason {
+			res.seasons[airedSeasonID{show, season}] = facts
+		}
+	}
+	return res, nil
+}
+
+func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, showKeys []core.RatingKey, indexedBy func(string) string) (airedResult, error) {
+	showFilter, showArgs := ratingKeyMembership(db, "s.show_key", false, showKeys)
+	var seasonHint, episodeHint, airedHint string
+	if indexedBy != nil {
+		// A date-leading SQLite index can walk almost the entire catalogue
+		// for each season with few or no matching episodes. Seek each show
+		// and season first, just as the PostgreSQL branch does below.
+		seasonHint = indexedBy("catalog_titles_show_seasons")
+		episodeHint = indexedBy("catalog_titles_show")
+		airedHint = indexedBy("catalog_titles_episode_counts")
+	}
+	dates := seasonDates("s", now.Unix(), episodeHint, airedHint)
+	seasonSQL := "SELECT s.show_key,s.season," + dates.premiere + "," + dates.added + "," + dates.eligible +
+		" FROM catalog_titles s" + seasonHint + " WHERE s.type='season' AND " + showFilter
+	if store.DialectOf(db) == store.Postgres {
+		// Aggregate counts avoid walking each aired episode. The date
+		// projections still use the indexed first and last episode ranges.
+		eligible := `CASE WHEN s.release_known=1 AND s.released_ts>? THEN 0
+			WHEN counts.total IS NULL OR counts.total=0 THEN CASE WHEN s.release_known=1 THEN s.child_count ELSE 0 END
+			WHEN counts.known=0 THEN 0
+			ELSE counts.known-(SELECT COUNT(*) FROM catalog_titles upcoming
+				WHERE upcoming.show_key=s.show_key AND upcoming.season=s.season
+				AND upcoming.type='episode' AND upcoming.adult=0 AND upcoming.release_known=1 AND upcoming.released_ts>?) END`
+		seasonSQL = "SELECT s.show_key,s.season," + dates.premiere + "," + dates.added + "," + eligible +
+			" FROM " + pgKeySource + ` CROSS JOIN LATERAL (
+				SELECT show_key,season,release_known,released_ts,child_count FROM catalog_titles
+				WHERE type='season' AND show_key=keys.key OFFSET 0
+			) s LEFT JOIN LATERAL (
+				SELECT total,known FROM catalog_season_episode_counts
+				WHERE show_key=s.show_key AND season=s.season OFFSET 0
+			) counts ON TRUE`
+		showArgs = []any{now.Unix(), now.Unix(), ratingKeyJSON(showKeys)}
+	}
+	seasons := map[airedSeasonID]seasonAired{}
+	hasSeasonRows := map[core.RatingKey]bool{}
+	shows := map[core.RatingKey]showAired{}
+	add := func(show core.RatingKey, season int, value seasonAired) {
+		if !episodeKeyFits(season, 0) {
+			return
+		}
+		seasons[airedSeasonID{show, season}] = value
+		sh := shows[show]
+		// TMDB show totals count regular seasons only.
+		if value.eligible > 0 && season > 0 {
+			sh.seasons++
+			sh.episodes += value.eligible
+		}
+		shows[show] = sh
+	}
+	rows, err := store.QueryRead(ctx, reader, seasonSQL, showArgs...)
+	if err != nil {
+		return airedResult{}, err
+	}
+	for rows.Next() {
+		var show core.RatingKey
+		var season int
+		var value seasonAired
+		if err := rows.Scan(&show, &season, &value.date, &value.added, &value.eligible); err != nil {
+			rows.Close()
+			return airedResult{}, err
+		}
+		hasSeasonRows[show] = true
+		add(show, season, value)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return airedResult{}, err
+	}
+
+	// Titles mirrored before their season summaries still expose virtual seasons.
+	var missing []core.RatingKey
+	for _, show := range showKeys {
+		if !hasSeasonRows[show] {
+			missing = append(missing, show)
+		}
+	}
+	if len(missing) != 0 {
+		filter, args := ratingKeyMembership(db, "show_key", false, missing)
+		typeCol := "type"
+		if airedHint == "" {
+			typeCol = airedTypeColumn(db)
+		}
+		rows, err := store.QueryRead(ctx, reader, `SELECT show_key, season, MIN(released_ts), MAX(released_ts), COUNT(*)
+			FROM catalog_titles`+airedHint+` WHERE `+typeCol+`='episode' AND adult IS NOT NULL AND adult=0 AND release_known=1 AND released_ts<=? AND `+filter+
+			` GROUP BY show_key,season`, append([]any{now.Unix()}, args...)...)
+		if err != nil {
+			return airedResult{}, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var show core.RatingKey
+			var season int
+			var value seasonAired
+			if err := rows.Scan(&show, &season, &value.date, &value.added, &value.eligible); err != nil {
+				return airedResult{}, err
+			}
+			add(show, season, value)
+		}
 		if err := rows.Err(); err != nil {
 			return airedResult{}, err
 		}
 	}
-	shows := map[core.RatingKey]showAired{}
-	seasonVals := make(map[airedSeasonID]seasonAired, len(seasons))
-	for _, id := range order {
-		s := *seasons[id]
-		seasonVals[id] = s
-		sh := shows[id.show]
-		// Show totals keep TMDB's meaning (number_of_seasons/episodes):
-		// regular seasons only. Specials are listed, but "3 seasons" and
-		// a limited series' single season must not count them.
-		if n := s.count(); n > 0 && id.season > 0 {
-			sh.seasons++
-			sh.episodes += n
-		}
-		shows[id.show] = sh
-	}
-	return airedResult{seasons: seasonVals, shows: shows}, nil
+	return airedResult{seasons: seasons, shows: shows}, nil
 }
 
 func applyAiredResult(items []*core.Title, seasons map[airedSeasonID]seasonAired, shows map[core.RatingKey]showAired) {
@@ -256,9 +337,12 @@ func applyAiredResult(items []*core.Title, seasons map[airedSeasonID]seasonAired
 				show, season = core.ShowKey(t.Key.TMDB()), t.Key.Season()
 			}
 			if s, ok := seasons[airedSeasonID{show, season}]; ok {
-				t.ChildCount = s.count()
-				if t.Released.IsZero() && s.date != 0 {
-					t.Released = time.Unix(s.date, 0).UTC()
+				t.ChildCount = s.eligible
+				if s.added.Valid {
+					t.AddedAt = time.Unix(s.added.Int64, 0).UTC()
+				}
+				if t.Released.IsZero() && s.date.Valid {
+					t.Released = time.Unix(s.date.Int64, 0).UTC()
 				}
 			}
 		}
@@ -276,7 +360,8 @@ func (c *Catalog) airedCounts(ctx context.Context, items []core.Title) error {
 	if len(ptrs) == 0 {
 		return nil
 	}
-	return applyAiredCounts(ctx, c.db, c.now(), ptrs, c.WriteGeneration())
+	now, generation := c.snapshotTimeAndGeneration(ctx)
+	return applyAiredCounts(ctx, c.db, now, ptrs, c, generation)
 }
 
 // listableSeason reports whether a season belongs in listings and navigation:

@@ -1,4 +1,4 @@
-import { Button, Input } from "@braedonsaunders/appkit-ui";
+import { Button, Input, Select } from "@braedonsaunders/appkit-ui";
 import { useId, useState, type FormEvent } from "react";
 import { Drawer } from "../../components/Drawer";
 import { t } from "../../i18n";
@@ -402,9 +402,11 @@ export function ProviderImportDrawer({
                 <label htmlFor={`${formId}-source`} className="block text-sm font-medium text-fg">
                   {t("Source")}
                 </label>
-                <select
+                <Select
+                  sheetTitle={t("Source")}
+                  aria-label={t("Source")}
                   id={`${formId}-source`}
-                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg"
+                  disabled={busy}
                   value={source.id}
                   onChange={(event) => {
                     const choice = sources.find(({ id }) => id === event.currentTarget.value);
@@ -420,7 +422,7 @@ export function ProviderImportDrawer({
                       {name}
                     </option>
                   ))}
-                </select>
+                </Select>
               </div>
               {source.id === "nzbget" ? (
                 <div className="flex flex-wrap gap-2">

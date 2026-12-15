@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -71,6 +72,44 @@ func RequestMemoFrom(ctx context.Context) *RequestMemo {
 	}
 	memo, _ := ctx.Value(requestMemoKey{}).(*RequestMemo)
 	return memo
+}
+
+type libraryCardPageKey struct{}
+
+type libraryCardPage struct {
+	mu       sync.Mutex
+	viewerID int64
+	keys     []core.RatingKey
+}
+
+// WithLibraryCardPage lets a library listing share its admitted page with
+// card rendering, where absent watch data renders as the zero value.
+func WithLibraryCardPage(ctx context.Context) context.Context {
+	return context.WithValue(ctx, libraryCardPageKey{}, &libraryCardPage{})
+}
+
+// RememberRankedLibraryCards records a catalogue page after its library and
+// title policy checks have succeeded.
+func RememberRankedLibraryCards(ctx context.Context, viewerID int64, titles []core.Title) {
+	if page, ok := ctx.Value(libraryCardPageKey{}).(*libraryCardPage); ok {
+		keys := make([]core.RatingKey, len(titles))
+		for i := range titles {
+			keys[i] = titles[i].Key
+		}
+		page.mu.Lock()
+		page.viewerID, page.keys = viewerID, keys
+		page.mu.Unlock()
+	}
+}
+
+func RankedLibraryCards(ctx context.Context, viewerID int64, keys []core.RatingKey) bool {
+	page, ok := ctx.Value(libraryCardPageKey{}).(*libraryCardPage)
+	if !ok || len(keys) == 0 {
+		return false
+	}
+	page.mu.Lock()
+	defer page.mu.Unlock()
+	return page.viewerID == viewerID && slices.Equal(page.keys, keys)
 }
 
 // WithSearchPeopleLimit shares the larger person-name window between search branches.

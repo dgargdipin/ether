@@ -50,11 +50,10 @@ func (c *Catalog) localDetail(ctx context.Context, key core.RatingKey) (*core.Ti
 	if key.Kind() != core.KindShow {
 		refresh = seasonRefreshKey(key.TMDB(), key.Season())
 	}
+	var fillErr error
 	if !c.refreshMissed(refresh) {
 		waitctx, cancel := context.WithTimeout(WithReadWaitBudget(ctx, coldDetailWait), coldDetailWait)
-		_, _ = c.hydrateValue(waitctx, refresh, coldDetailWait, func(bg context.Context) (any, error) {
-			bg, done := context.WithTimeout(bg, coldDetailWait)
-			defer done()
+		_, fillErr = c.hydrateValue(waitctx, refresh, coldDetailWait, func(bg context.Context) (any, error) {
 			// A queued viewer may win admission just after another flight
 			// committed. Recheck the row itself before spending an API call.
 			var detailed int
@@ -80,21 +79,36 @@ func (c *Catalog) localDetail(ctx context.Context, key core.RatingKey) (*core.Ti
 				}
 				items = append(items, upsertItem{t: seasonToTitle(title, summary), o: upsertOpts{airDates: true}})
 			}
-			return nil, c.writeLocalPage(bg, items)
+			return nil, c.writeLocalPage(bg, items, true)
 		})
 		cancel()
 	}
 	if !core.CompleteEpisodeList(ctx, key) {
 		c.loadSeasonsLater(ctx, key.TMDB(), nil)
 	}
-	title, readErr := c.StoredTitle(ctx, key)
+	title, readErr := c.StoredTitle(lookup, key)
 	if readErr == nil {
 		return title, nil
 	}
 	if !errors.Is(readErr, core.ErrNotFound) {
 		return nil, readErr
 	}
+	if key.Kind() == core.KindShow && ctx.Err() == nil &&
+		(errors.Is(fillErr, errHydrating) || errors.Is(fillErr, context.DeadlineExceeded)) {
+		return nil, fmt.Errorf("%w: %w", core.ErrNotFound, core.ErrDetailPending)
+	}
 	return nil, errHydrating
+}
+
+func (c *Catalog) showAfterColdWait(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	stored, err := c.loadByKey(ctx, key)
+	if err == nil {
+		return &stored.t, nil
+	}
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, fmt.Errorf("%w: %w", core.ErrNotFound, core.ErrDetailPending)
+	}
+	return nil, err
 }
 
 // The discovery job owns show seasons and episodes. A completed season must
@@ -217,5 +231,5 @@ func (c *Catalog) writeSeasonPage(ctx context.Context, key core.RatingKey) error
 	for _, row := range episodes {
 		items = append(items, upsertItem{t: row, o: upsertOpts{airDates: true}})
 	}
-	return c.writeLocalPage(ctx, items)
+	return c.writeLocalPage(ctx, items, false)
 }

@@ -110,7 +110,8 @@ func TestConcurrentReadsShareOneRefresh(t *testing.T) {
 	}
 }
 
-// The trigram index answers title searches with exactly the rows LIKE does.
+// The trigram index agrees with a literal substring scan using each dialect's
+// title case folding.
 func TestTitleSearchIndexMatchesLike(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
@@ -118,6 +119,14 @@ func TestTitleSearchIndexMatchesLike(t *testing.T) {
 	c, err := New(db, nil, config.Catalog{}, nil, WithNow(func() time.Time { return now }))
 	if err != nil {
 		t.Fatal(err)
+	}
+	pg := store.DialectOf(db) == store.Postgres
+	if pg && !c.pgSearchReady.Load() {
+		ready, err := c.ensurePostgresSearchIndexes(ctx)
+		if err != nil || !ready {
+			t.Fatalf("prepare Unicode title search: ready=%v err=%v", ready, err)
+		}
+		c.pgSearchReady.Store(true)
 	}
 	titles := []string{"Star Wars", "Lone Star", "STARGATE", "Amélie", "AMÉLIE", "The Starling", "Mustard", "Ça", "100% Wolf", "Under_score"}
 	for i, name := range titles {
@@ -137,20 +146,34 @@ func TestTitleSearchIndexMatchesLike(t *testing.T) {
 	if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(4), Type: core.TypeMovie, IDs: core.IDs{TMDB: 4}, Title: "Amélie", AlternativeTitles: []string{"Sousou no Frieren"}, Released: now.AddDate(-1, 0, 0)}, true); err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []string{"star", "STAR", "amé", "AMÉ", "élie", "tar", "ard", "% W", "r_s", "zzz", "mus", "frieren", "Fabuleux"} {
+	indexedKeys := func(q string) []string {
 		cond, args := c.titleMatch("", q)
-		indexed := keysWhere(t, db, cond, args)
-		like := "%" + escapeLike(q) + "%"
-		op := store.Like(store.DialectOf(db))
-		plain := keysWhere(t, db, `(title `+op+` ? ESCAPE '\' OR original_title `+op+` ? ESCAPE '\' OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=catalog_titles.key AND a.title `+op+` ? ESCAPE '\'))`, []any{like, like, like})
+		return keysWhere(t, db, cond, args)
+	}
+	matchColumn := func(col string) string {
+		if pg {
+			col = `ether_search_lower(` + col + `)`
+		}
+		return col + ` LIKE ? ESCAPE '\'`
+	}
+	reference := `(` + matchColumn("title") + ` OR ` + matchColumn("original_title") +
+		` OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=catalog_titles.key AND ` + matchColumn("a.title") + `))`
+	for _, q := range []string{"star", "STAR", "amé", "AMÉ", "élie", "tar", "ard", "% W", "r_s", "zzz", "mus", "frieren", "Fabuleux"} {
+		indexed := indexedKeys(q)
+		needle := q
+		if pg {
+			needle = strings.ToLower(needle)
+		}
+		like := "%" + escapeLike(needle) + "%"
+		plain := keysWhere(t, db, reference, []any{like, like, like})
 		if strings.Join(indexed, ",") != strings.Join(plain, ",") {
 			t.Errorf("%q: index %v, LIKE %v", q, indexed, plain)
 		}
 	}
-	if got := keysWhere(t, db, func() string { c, _ := c.titleMatch("", "frieren"); return c }(), []any{"%frieren%", "%frieren%", "%frieren%"}); len(got) != 1 {
+	if got := indexedKeys("frieren"); len(got) != 1 {
 		t.Fatalf("alternative title search = %v", got)
 	}
-	if got := keysWhere(t, db, func() string { c, _ := c.titleMatch("", "fabuleux"); return c }(), []any{"%fabuleux%", "%fabuleux%", "%fabuleux%"}); len(got) != 0 {
+	if got := indexedKeys("fabuleux"); len(got) != 0 {
 		t.Fatalf("a removed alternative title still matches: %v", got)
 	}
 }
@@ -169,6 +192,9 @@ func keysWhere(t *testing.T, db *sql.DB, cond string, args []any) []string {
 			t.Fatal(err)
 		}
 		out = append(out, k)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	return out
 }

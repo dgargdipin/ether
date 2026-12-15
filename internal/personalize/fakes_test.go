@@ -70,13 +70,14 @@ var genreThemes = map[string][4]string{
 // workers read it while tests add titles, so its data is guarded by dataMu
 // (mu only guards call counts).
 type fakeCatalog struct {
-	mu     sync.Mutex
-	dataMu sync.RWMutex
-	titles map[core.RatingKey]core.Title
-	order  []core.RatingKey
-	colls  map[int64][]core.RatingKey
-	lists  map[string][]core.RatingKey
-	calls  map[string]int
+	mu      sync.Mutex
+	dataMu  sync.RWMutex
+	titles  map[core.RatingKey]core.Title
+	order   []core.RatingKey
+	colls   map[int64][]core.RatingKey
+	lists   map[string][]core.RatingKey
+	listErr error
+	calls   map[string]int
 	// recs are planted crowd co-engagement lists (CrowdRecommendations);
 	// titles without one get their genre's most popular titles.
 	recs map[core.RatingKey][]core.RatingKey
@@ -448,8 +449,12 @@ func (c *fakeCatalog) List(_ context.Context, name string, t core.MediaType, lim
 	c.awaitSources()
 	c.count("list")
 	c.dataMu.RLock()
+	err := c.listErr
 	items := c.resolve(c.lists[name+":"+string(t)])
 	c.dataMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	if limit > 0 && len(items) > limit {
 		items = items[:limit]
 	}
@@ -643,6 +648,7 @@ func newHarness(t testing.TB, mutate func(*Options)) *harness {
 	clk := newClock(testNow)
 	h := &harness{t: t, db: db, clock: clk, cat: newFakeCatalog(testNow), users: &fakeUsers{}}
 	h.st = state.New(db, state.Options{Now: clk.Now, Logger: quietLogger()})
+	t.Cleanup(func() { _ = h.st.Close(context.Background()) })
 	opts := Options{
 		DB: db, Catalog: h.cat, State: h.st, Events: h.st, Users: h.users,
 		Logger: quietLogger(), Now: clk.Now, Location: time.UTC,

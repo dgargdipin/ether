@@ -1,11 +1,15 @@
-import { Button, Input } from "@braedonsaunders/appkit-ui";
-import { Plus, Sparkles, Undo2, X } from "lucide-react";
+import { Button, Input, Select } from "@braedonsaunders/appkit-ui";
+import { ListFilter, Plus, Sparkles, Undo2, X } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../../i18n";
 import { CatalogSearch } from "./CatalogSearch";
+import { CatalogToolbarTooltip } from "./CatalogToolbarTooltip";
+import { useCatalogToolbarFit } from "./useCatalogToolbarFit";
 import { catalogValueLabel } from "./catalogValueLabel";
 import { api, apiFetch } from "../../../lib/api";
 import { useAsync, useDebouncedValue } from "../../../lib/hooks";
+import { useUrlSearchDraft } from "../../../lib/useUrlSearchDraft";
+import type { NavigateOptions } from "react-router-dom";
 import { compileQuery, emptyQuery, readQuery, type Chip, type QueryState } from "./catalogQuery";
 
 type Field = {
@@ -120,6 +124,8 @@ const fields = (): Field[] => [
   { key: "episodes", label: t("Episodes"), category: t("Ratings & runtime"), kind: "number" },
 ];
 export function CatalogFilterBar({
+  unified = false,
+  adaptiveToolbar = false,
   params,
   onChange,
   viewers,
@@ -131,23 +137,34 @@ export function CatalogFilterBar({
   onAISearch,
 }: {
   params: URLSearchParams;
-  onChange: (params: URLSearchParams) => void;
+  onChange: (params: URLSearchParams, options?: NavigateOptions) => void;
   viewers: { id: number; title?: string; username?: string }[];
   collection?: boolean;
   leading?: ReactNode;
   actions?: ReactNode;
+  unified?: boolean;
+  adaptiveToolbar?: boolean;
   aiEnabled?: boolean;
   aiBusy?: boolean;
   onAISearch?: (query: string) => void;
 }) {
+  const toolbar = useCatalogToolbarFit(adaptiveToolbar);
   const latestParams = useRef(params);
   useLayoutEffect(() => {
     latestParams.current = params;
   }, [params]);
-  const publish = (next: URLSearchParams) => {
+  const publish = (next: URLSearchParams, options?: NavigateOptions) => {
     latestParams.current = next;
-    onChange(next);
+    onChange(next, options);
   };
+  const urlQuery = params.get("q") ?? "";
+  const [query, setQuery] = useUrlSearchDraft(urlQuery, (text, options) => {
+    const next = new URLSearchParams(latestParams.current);
+    next.delete("page");
+    if (text) next.set("q", text);
+    else next.delete("q");
+    publish(next, options);
+  });
   const raw = params.get("filters");
   const state = readQuery(raw);
   const [undo, setUndo] = useState<string | null>(null);
@@ -251,7 +268,7 @@ export function CatalogFilterBar({
   );
   return (
     <section
-      className="catalog-query"
+      className={unified ? "catalog-query catalog-query-unified" : "catalog-query"}
       aria-label={t("Catalog filters")}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
@@ -260,70 +277,82 @@ export function CatalogFilterBar({
         }
       }}
     >
-      <div className="catalog-query-search">
+      <div
+        ref={toolbar}
+        className={`catalog-query-search${adaptiveToolbar ? " catalog-list-toolbar" : ""}`}
+      >
         {leading}
         <CatalogSearch
           label={t("Find a title")}
           placeholder={
-            aiEnabled ? t("Search titles or describe what you want…") : t("Search catalog…")
+            aiEnabled
+              ? unified
+                ? t("Search")
+                : t("Search titles or describe what you want…")
+              : t("Search catalog…")
           }
-          value={params.get("q") || ""}
-          onChange={(text) => {
-            const p = new URLSearchParams(latestParams.current);
-            p.delete("page");
-            text ? p.set("q", text) : p.delete("q");
-            publish(p);
-          }}
+          value={query}
+          onChange={setQuery}
           onClear={() => {
-            setUndo(latestParams.current.toString());
-            const next = new URLSearchParams(latestParams.current);
-            next.delete("q");
-            next.delete("page");
-            publish(next);
+            const previous = new URLSearchParams(latestParams.current);
+            previous.set("q", query);
+            setUndo(previous.toString());
+            setQuery("");
           }}
           onSubmit={
             aiEnabled
               ? () => {
-                  const text = latestParams.current.get("q") || "";
-                  if (text.trim()) onAISearch?.(text);
+                  if (query.trim()) onAISearch?.(query);
                 }
               : undefined
           }
           action={
             aiEnabled ? (
-              <Button
-                size="icon"
-                type="button"
-                variant="ghost"
-                aria-label={t("Search with AI")}
-                disabled={aiBusy || !(params.get("q") || "").trim()}
-                onClick={() => onAISearch?.(latestParams.current.get("q") || "")}
-              >
-                <Sparkles size={15} className={aiBusy ? "animate-pulse" : ""} />
-              </Button>
+              <CatalogToolbarTooltip label={t("Search with AI")}>
+                <Button
+                  size="icon"
+                  type="button"
+                  variant="ghost"
+                  className="catalog-search-action catalog-ai-search-action"
+                  aria-label={t("Search with AI")}
+                  disabled={aiBusy || !query.trim()}
+                  onClick={() => onAISearch?.(query)}
+                >
+                  <Sparkles size={15} className={aiBusy ? "animate-pulse" : ""} aria-hidden />
+                </Button>
+              </CatalogToolbarTooltip>
             ) : null
           }
         />
-        {!collection ? (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              setPicker(!picker);
-              setEditing(null);
-            }}
-            aria-expanded={picker}
-          >
-            <Plus size={14} />
-            {t("Filter")}
-          </Button>
-        ) : null}
-        {actions ? <div className="catalog-header-actions">{actions}</div> : null}
+        <div className="catalog-query-controls">
+          {!collection ? (
+            <CatalogToolbarTooltip label={t("Filter")} className="catalog-narrow-tooltip">
+              <Button
+                size="sm"
+                variant="outline"
+                className="catalog-list-action catalog-narrow-action"
+                onClick={() => {
+                  setPicker(!picker);
+                  setEditing(null);
+                }}
+                aria-label={t("Filter")}
+                aria-expanded={picker}
+              >
+                <Plus size={14} aria-hidden />
+                <ListFilter size={14} className="catalog-narrow-icon" aria-hidden />
+                <span>{t("Filter")}</span>
+              </Button>
+            </CatalogToolbarTooltip>
+          ) : null}
+          {actions ? <div className="catalog-header-actions">{actions}</div> : null}
+        </div>
       </div>
       {state.chips.length || legacy.length || undo !== null ? (
         <div className="catalog-query-chips">
           {state.chips.length > 1 ? (
-            <select
+            <Select
+              sheetTitle={t("Match filters")}
+              className="w-auto max-w-full"
               aria-label={t("Match filters")}
               value={state.mode}
               onChange={(e) =>
@@ -332,10 +361,12 @@ export function CatalogFilterBar({
             >
               <option value="and">{t("Match all")}</option>
               <option value="or">{t("Match any")}</option>
-            </select>
+            </Select>
           ) : null}
           {state.chips.some((c) => c.group) ? (
-            <select
+            <Select
+              sheetTitle={t("Match within groups")}
+              className="w-auto max-w-full"
               aria-label={t("Match within groups")}
               value={state.groupMode || "and"}
               onChange={(e) =>
@@ -344,7 +375,7 @@ export function CatalogFilterBar({
             >
               <option value="and">{t("All in each group")}</option>
               <option value="or">{t("Any in each group")}</option>
-            </select>
+            </Select>
           ) : null}
           {state.chips.map((chip, index) => (
             <div className="catalog-query-chip" key={index}>
@@ -477,7 +508,9 @@ export function CatalogFilterBar({
         >
           <label>
             {t("Field")}
-            <select
+            <Select
+              sheetTitle={t("Field")}
+              aria-label={t("Field")}
               value={draft.field}
               onChange={(e) =>
                 setDraft({ ...draft, field: e.target.value, value: "", label: undefined })
@@ -488,11 +521,16 @@ export function CatalogFilterBar({
                   {f.label}
                 </option>
               ))}
-            </select>
+            </Select>
           </label>
           <label>
             {t("Operator")}
-            <select value={draft.op} onChange={(e) => setDraft({ ...draft, op: e.target.value })}>
+            <Select
+              sheetTitle={t("Operator")}
+              aria-label={t("Operator")}
+              value={draft.op}
+              onChange={(e) => setDraft({ ...draft, op: e.target.value })}
+            >
               <option value="is">{t("is")}</option>
               {field.kind === "number" || field.kind === "date" ? (
                 <>
@@ -500,12 +538,14 @@ export function CatalogFilterBar({
                   <option value="max">{t("at most / before")}</option>
                 </>
               ) : null}
-            </select>
+            </Select>
           </label>
           <label className="catalog-chip-value">
             {t("Value")}
             {field.values ? (
-              <select
+              <Select
+                sheetTitle={t("Value")}
+                aria-label={t("Value")}
                 value={draft.value}
                 onChange={(e) => setDraft({ ...draft, value: e.target.value })}
               >
@@ -514,7 +554,7 @@ export function CatalogFilterBar({
                     {catalogValueLabel(field.key, v)}
                   </option>
                 ))}
-              </select>
+              </Select>
             ) : (
               <Input
                 autoFocus
@@ -534,7 +574,9 @@ export function CatalogFilterBar({
           </label>
           <label>
             {t("Group")}
-            <select
+            <Select
+              sheetTitle={t("Group")}
+              aria-label={t("Group")}
               value={draft.group || 0}
               onChange={(e) => setDraft({ ...draft, group: Number(e.target.value) })}
             >
@@ -543,7 +585,7 @@ export function CatalogFilterBar({
                   {n || t("Default")}
                 </option>
               ))}
-            </select>
+            </Select>
           </label>
           <Button size="sm" disabled={!valid}>
             {t("Apply")}
@@ -585,7 +627,9 @@ export function CatalogFilterBar({
       {hasActivity ? (
         <label className="catalog-viewer-filter">
           {t("Viewer")}
-          <select
+          <Select
+            sheetTitle={t("Viewer")}
+            className="w-auto max-w-full"
             aria-label={t("Viewer")}
             value={params.get("viewer") || ""}
             onChange={(e) => {
@@ -601,7 +645,7 @@ export function CatalogFilterBar({
                 {v.title || v.username}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
       ) : null}
     </section>

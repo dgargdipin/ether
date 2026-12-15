@@ -126,7 +126,7 @@ func TestPermissionDenialDoesNotRevealTheTitle(t *testing.T) {
 	if _, err := engine.Select(ctx, host, created.RoomID, created.RoomToken, frontend.PartyPick{Item: 5}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = engine.Join(ctx, guest, frontend.PartyJoin{GroupID: created.RoomID})
+	_, err = engine.Join(ctx, guest, frontend.PartyJoin{Code: created.Code})
 	if !errors.Is(err, frontend.ErrPartyDenied) {
 		t.Fatal(err)
 	}

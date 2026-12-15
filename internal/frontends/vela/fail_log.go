@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // Error strings can quote remote requests. Remove entire URLs, as well as
@@ -43,7 +44,7 @@ func logFailure(err error, requests ...*http.Request) {
 			return r
 		}, message)
 		if len(message) > 1024 {
-			message = message[:1024]
+			message = textclip.Bytes(message, 1024)
 		}
 		chain = append(chain, fmt.Sprintf("%T: %s", e, message))
 		if many, ok := e.(interface{ Unwrap() []error }); ok {

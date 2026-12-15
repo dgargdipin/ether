@@ -86,7 +86,7 @@ export function VelaPortDrawer({
         if (!saving) onClose();
       }}
       title={t("Vela port")}
-      description={t("Dedicated listener")}
+
       size="md"
       footer={
         <div className="flex w-full justify-end gap-2">

@@ -253,6 +253,12 @@ describe("IPTV source onboarding", () => {
       target: { value: "https://iptv.example/playlist.m3u" },
     });
     expect(dialog.querySelectorAll("select")).toHaveLength(0);
+    const playbackMode = within(dialog).getByRole("button", { name: "Playback mode" });
+    expect(playbackMode).toHaveTextContent("Automatic");
+    fireEvent.click(playbackMode);
+    fireEvent.click(await screen.findByRole("option", { name: "Copy-first" }));
+    expect(playbackMode).toHaveTextContent("Copy-first");
+
     const idleSelect = within(dialog).getByRole("button", { name: "Refresh after inactivity" });
     expect(idleSelect).toHaveTextContent("Off");
     fireEvent.click(idleSelect);
@@ -269,6 +275,7 @@ describe("IPTV source onboarding", () => {
     expect(within(dialog).queryByRole("button", { name: "Pluto TV" })).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Player identity")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Rating for channels without one")).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Playback mode" })).not.toBeInTheDocument();
 
     // Switching back to M3U playlist and then Xtream Codes login hides the M3U/Guide toggle and plugin presets.
     fireEvent.click(within(dialog).getByRole("radio", { name: "M3U playlist" }));
@@ -277,6 +284,7 @@ describe("IPTV source onboarding", () => {
     expect(within(dialog).queryByText("From plugins")).not.toBeInTheDocument();
     expect(within(dialog).getByText("Player identity")).toBeInTheDocument();
     expect(within(dialog).getByText("Rating for channels without one")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Playback mode" })).toBeInTheDocument();
   });
 
   it("surfaces per-source Refresh, last-refresh status, guide horizon and specific refresh errors on Streaming › Sources cards", async () => {

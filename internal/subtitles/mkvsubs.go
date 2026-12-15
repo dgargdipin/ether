@@ -188,9 +188,8 @@ func (r *rangeReader) mkvTextCueTracks(size int64, scanClusters bool) ([][]Cue, 
 	var (
 		trackOrder      []uint64
 		trackSet        = map[uint64]bool{}
+		trackUIDs       = map[uint64]uint64{}
 		cuesRaw         []byte
-		seenInfo        bool
-		seenTrk         bool
 		firstClusterOff int64
 	)
 	targets := map[uint64]int64{}
@@ -213,7 +212,6 @@ func (r *rangeReader) mkvTextCueTracks(size int64, scanClusters bool) ([][]Cue, 
 		case mkvCuesID:
 			cuesRaw = b
 		case mkvInfoID:
-			seenInfo = true
 			for _, c := range children {
 				if c.id == mkvTimecodeScaleID {
 					if v := mkvUint(c.b); v > 0 {
@@ -222,18 +220,19 @@ func (r *rangeReader) mkvTextCueTracks(size int64, scanClusters bool) ([][]Cue, 
 				}
 			}
 		case mkvTracksID:
-			seenTrk = true
 			for _, c := range children {
 				if c.id != mkvTrackEntryID {
 					continue
 				}
 				fields, _ := mkvChildren(c.b)
-				var num, typ uint64
+				var num, typ, uid uint64
 				codec := ""
 				for _, f := range fields {
 					switch f.id {
 					case mkvTrackNumberID:
 						num = mkvUint(f.b)
+					case ebml.MatroskaTrackUID:
+						uid = mkvUint(f.b)
 					case mkvTrackTypeID:
 						typ = mkvUint(f.b)
 					case mkvCodecIDID:
@@ -242,6 +241,7 @@ func (r *rangeReader) mkvTextCueTracks(size int64, scanClusters bool) ([][]Cue, 
 				}
 				if typ == 0x11 && num != 0 && isTextCodec(codec) && !trackSet[num] {
 					trackSet[num] = true
+					trackUIDs[num] = uid
 					trackOrder = append(trackOrder, num)
 				}
 			}
@@ -276,12 +276,12 @@ func (r *rangeReader) mkvTextCueTracks(size int64, scanClusters bool) ([][]Cue, 
 			firstClusterOff = off
 			break
 		}
+		if e.id == ebml.MatroskaTags {
+			targets[ebml.MatroskaTags] = off
+		}
 		visited[off] = true
 		if err = inspect(e); err != nil {
 			return nil, err
-		}
-		if cuesRaw != nil && seenInfo && seenTrk && !scanClusters {
-			break
 		}
 		if e.end <= off {
 			return nil, errMKV
@@ -306,6 +306,9 @@ func (r *rangeReader) mkvTextCueTracks(size int64, scanClusters bool) ([][]Cue, 
 	}
 	byTrack := map[uint64][]Cue{}
 	if cuesRaw != nil {
+		// Multiple cue points can name the same block. Count its position once
+		// when the index provides a relative position within the cluster.
+		seenBlocks := map[[3]uint64]bool{}
 		points, err := mkvChildren(cuesRaw)
 		if err != nil {
 			return nil, err
@@ -337,19 +340,21 @@ func (r *rangeReader) mkvTextCueTracks(size int64, scanClusters bool) ([][]Cue, 
 				if err != nil {
 					continue
 				}
-				var track, dur uint64
-				hasPos := false
+				var track, cluster, relative, dur uint64
+				var hasPos, hasRelative bool
 				for _, q := range ps {
 					switch q.id {
 					case mkvCueTrackID:
 						track = mkvUint(q.b)
 					case mkvCueClusterPosID:
-						hasPos = true
+						cluster, hasPos = mkvUint(q.b), true
+					case mkvCueRelPosID:
+						relative, hasRelative = mkvUint(q.b), true
 					case mkvCueDurationID:
 						dur = mkvUint(q.b)
 					}
 				}
-				if !trackSet[track] || !hasPos {
+				if !trackSet[track] || !hasPos || cluster >= uint64(seg.end-seg.start) {
 					continue
 				}
 				start := time.Duration(stamp * scale)
@@ -360,25 +365,60 @@ func (r *rangeReader) mkvTextCueTracks(size int64, scanClusters bool) ([][]Cue, 
 				if end <= start {
 					continue
 				}
+				if hasRelative {
+					block := [3]uint64{track, cluster, relative}
+					if seenBlocks[block] {
+						continue
+					}
+					seenBlocks[block] = true
+				}
 				byTrack[track] = append(byTrack[track], Cue{Start: start, End: end})
 			}
 		}
 	}
-	tracks := orderCueTracks(trackOrder, byTrack)
-	if (len(tracks) == 0 || len(tracks[0]) < 3) && scanClusters && firstClusterOff > 0 && seg.end-firstClusterOff <= sourceReadBudget {
-		if scanned := r.scanMKVClusters(firstClusterOff, seg.end, scale, trackOrder, trackSet); len(scanned) > 0 {
-			if len(tracks) == 0 || len(scanned[0]) > len(tracks[0]) {
-				tracks = scanned
+	var counts map[uint64]uint64
+	statisticsUnreadable := false
+	if off, ok := targets[ebml.MatroskaTags]; ok {
+		e, err := r.mkvElement(off, seg.end)
+		if err != nil || e.id != ebml.MatroskaTags || e.end-e.start > ebml.MatroskaTagsMaxSize {
+			statisticsUnreadable = true
+		} else {
+			tags, err := r.read(e.start, int(e.end-e.start))
+			statisticsUnreadable = err != nil || int64(len(tags)) != e.end-e.start
+			if !statisticsUnreadable {
+				counts = ebml.TrackFrameCounts(tags)
 			}
 		}
 	}
+	recovery := map[uint64]bool{}
+	verdicts := map[uint64]ebml.SubtitleIndexVerdict{}
+	for _, track := range trackOrder {
+		v := ebml.CheckSubtitleIndex(counts, trackUIDs[track], len(byTrack[track]))
+		verdicts[track] = v
+		if statisticsUnreadable || v.Fallback == ebml.SubtitleIndexCountMismatch {
+			delete(byTrack, track)
+			recovery[track] = true
+		} else if v.DeclaredCount == nil && v.IndexedCount < 3 {
+			// Keep the existing bounded recovery for sparse, undeclared tracks.
+			recovery[track] = true
+		}
+	}
+	if len(recovery) > 0 && scanClusters && firstClusterOff > 0 {
+		for track, cues := range r.scanMKVClusters(firstClusterOff, seg.end, scale, recovery) {
+			declared := verdicts[track].DeclaredCount
+			if len(cues) > len(byTrack[track]) && (declared == nil || uint64(len(cues)) == *declared) {
+				byTrack[track] = cues
+			}
+		}
+	}
+	tracks := orderCueTracks(trackOrder, byTrack)
 	if len(tracks) == 0 {
 		return nil, errMKV
 	}
 	return tracks, nil
 }
 
-func (r *rangeReader) scanMKVClusters(startOff, endOff int64, scale uint64, trackOrder []uint64, trackSet map[uint64]bool) [][]Cue {
+func (r *rangeReader) scanMKVClusters(startOff, endOff int64, scale uint64, trackSet map[uint64]bool) map[uint64][]Cue {
 	total := endOff - startOff
 	if total <= 0 || total > sourceReadBudget {
 		return nil
@@ -390,28 +430,28 @@ func (r *rangeReader) scanMKVClusters(startOff, endOff int64, scale uint64, trac
 	for off := startOff; off < endOff; {
 		n := int(min(int64(chunkSize), endOff-off))
 		b, err := r.read(off, n)
-		if err != nil || len(b) == 0 {
-			break
+		if err != nil || len(b) != n {
+			return nil
 		}
 		raw = append(raw, b...)
 		off += int64(len(b))
 	}
 	byTrack := map[uint64][]Cue{}
-	for len(raw) >= 2 {
+	for len(raw) > 0 {
 		id, ni, err := mkvVint(raw, true)
 		if err != nil {
-			break
+			return nil
 		}
 		sz, ns, err := mkvVint(raw[ni:], false)
 		if err != nil {
-			break
+			return nil
 		}
 		hdr := ni + ns
 		if sz == (uint64(1)<<uint(7*ns))-1 {
 			sz = uint64(len(raw) - hdr)
 		}
 		if sz > uint64(len(raw)-hdr) {
-			break
+			return nil
 		}
 		body := raw[hdr : hdr+int(sz)]
 		raw = raw[hdr+int(sz):]
@@ -420,7 +460,7 @@ func (r *rangeReader) scanMKVClusters(startOff, endOff int64, scale uint64, trac
 		}
 		children, err := mkvChildren(body)
 		if err != nil {
-			continue
+			return nil
 		}
 		var clusterTS uint64
 		for _, c := range children {
@@ -436,7 +476,7 @@ func (r *rangeReader) scanMKVClusters(startOff, endOff int64, scale uint64, trac
 			case mkvBlockGroupID:
 				fields, err := mkvChildren(c.b)
 				if err != nil {
-					continue
+					return nil
 				}
 				var block []byte
 				var dur uint64
@@ -454,7 +494,7 @@ func (r *rangeReader) scanMKVClusters(startOff, endOff int64, scale uint64, trac
 			}
 		}
 	}
-	return orderCueTracks(trackOrder, byTrack)
+	return byTrack
 }
 
 func appendMKVBlockCue(byTrack map[uint64][]Cue, trackSet map[uint64]bool, clusterTS, scale uint64, block []byte, dur uint64) {

@@ -162,8 +162,12 @@ type restartStatus struct {
 }
 
 func (a *App) restartStatus() restartStatus {
-	st := restartStatus{Restart: service.DetectRestart(), Active: a.restartActive(), Clustered: a.clustered()}
-	st.Sessions = (ownerPlayback{Playback: a.playback, app: a}).activeSessions()
+	sessions := (ownerPlayback{Playback: a.playback, app: a}).activeLocalSessions()
+	active := len(sessions)
+	if a.restart.active != nil {
+		active = a.restart.active()
+	}
+	st := restartStatus{Restart: service.DetectRestart(), Active: active, Clustered: a.clustered(), Sessions: sessions}
 	a.restart.mu.Lock()
 	if w := a.restart.waiting; w != nil {
 		cp := *w

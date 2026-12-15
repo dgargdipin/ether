@@ -1,36 +1,110 @@
 package onair
 
 import (
-	"github.com/braedonsaunders/ether/internal/onair/scene"
 	"reflect"
+	"strings"
+
+	"github.com/braedonsaunders/ether/internal/onair/scene"
 )
 
-// Only source and font properties reference assets. Feed versions and ordinary
-// text can also be 64-character strings; their length never makes them assets.
-func collectSceneAssets(layers []scene.Layer, bindings scene.Bindings, refs map[string]string) {
-	var collect func(any, bool)
-	collect = func(v any, font bool) {
-		switch x := v.(type) {
-		case string:
-			d, _ := scene.Eval(x, bindings, 0).(string)
-			if d != "" && (!font || len(d) == 64) {
-				refs[d] = d
-			}
-		case map[string]any:
-			if keys, ok := x["keys"].([]any); ok {
-				for _, key := range keys {
-					if entry, ok := key.([]any); ok && len(entry) >= 2 {
-						collect(entry[1], font)
-					}
-				}
+func assetDigest(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
+}
+
+// Scene properties can hold literals, binding expressions or keyframes.
+// Only the value in a keyframe can contain an asset reference.
+func mapAssetValue(value *scene.Value, kind string, visit func(string, string) string) {
+	switch v := (*value).(type) {
+	case string:
+		if next := visit(v, kind); next != v {
+			*value = next
+		}
+	case map[string]any:
+		keys, _ := v["keys"].([]any)
+		for _, key := range keys {
+			if entry, ok := key.([]any); ok && len(entry) >= 2 {
+				mapAssetValue(&entry[1], kind, visit)
 			}
 		}
 	}
-	for _, layer := range layers {
-		collect(layer.Src, false)
-		collect(layer.Font, true)
-		collectSceneAssets(layer.Layers, bindings, refs)
+}
+
+func mapLayerAssets(layer *scene.Layer, visit func(string, string) string) {
+	mapAssetValue(&layer.Src, "image", visit)
+	mapAssetValue(&layer.Font, "font", visit)
+}
+
+func mapSceneAssets(layers []scene.Layer, visit func(string, string) string) {
+	for i := range layers {
+		layer := &layers[i]
+		mapLayerAssets(layer, visit)
+		mapSceneAssets(layer.Layers, visit)
 	}
+}
+
+// mapLookAssets visits only asset properties. Returning a different value
+// rewrites that property while leaving binding expressions and display text alone.
+func mapLookAssets(l *Look, visit func(value, kind string, sc *StyleScene) string) {
+	update := func(value *string, kind string, sc *StyleScene) {
+		if next := visit(*value, kind, sc); next != *value {
+			*value = next
+		}
+	}
+	update(&l.Brand.Logo, "image", nil)
+	update(&l.Brand.Type.Display, "font", nil)
+	update(&l.Brand.Type.Body, "font", nil)
+	for i := range l.Controls {
+		c := &l.Controls[i]
+		if value, ok := c.Value.(string); ok && (c.Kind == "image" || c.Kind == "font") {
+			if next := visit(value, c.Kind, nil); next != value {
+				c.Value = next
+			}
+		}
+	}
+	for i := range l.Scenes {
+		sc := &l.Scenes[i]
+		for i := range sc.Sounds {
+			snd := &sc.Sounds[i]
+			update(&snd.AssetDigest, "audio", sc)
+		}
+		if sc.Video != nil {
+			update(&sc.Video.AssetDigest, "video", sc)
+		}
+		mapSceneAssets(sc.Document.Layers, func(value, kind string) string {
+			return visit(value, kind, sc)
+		})
+	}
+}
+
+func lookAssetDigests(l Look) map[string]string {
+	refs := map[string]string{}
+	mapLookAssets(&l, func(value, kind string, _ *StyleScene) string {
+		if assetDigest(value) {
+			refs[value] = kind
+		}
+		return value
+	})
+	return refs
+}
+
+func collectSceneAssets(layers []scene.Layer, bindings scene.Bindings, refs map[string]string) map[string]string {
+	kinds := map[string]string{}
+	mapSceneAssets(layers, func(value, kind string) string {
+		d := bindings.Resolve(value)
+		if d != "" && (kind == "image" || assetDigest(d)) {
+			refs[d], kinds[d] = d, kind
+		}
+		return value
+	})
+	return kinds
 }
 
 // Be conservative: any keyframes, procedural layer, behaviour or post effect

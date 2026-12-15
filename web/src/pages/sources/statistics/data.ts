@@ -450,19 +450,25 @@ export function sourceRows(data: StatsData, plugins: PluginSourceSummary[]): Sou
     const mine = (h.indexerDays ?? []).filter((d) => d.indexer === name);
     const requests = sum(mine, indexerRequests);
     const searches = sum(mine, (d) => d.searches);
-    const enabled = u ? u.enabled : b?.enabled !== false;
-    const missingDef = Boolean(u?.missingDefinition || b?.missingDefinition);
-    const paused = Math.max(u?.pausedUntil ?? 0, b?.pausedUntil ?? 0) > nowSec;
-    const limited = Math.max(u?.retryAt ?? 0, b?.retryAt ?? 0) > nowSec;
-    const [health, healthLabel]: [Health, string] = !enabled
-      ? ["off", t("Turned off")]
-      : missingDef
-        ? ["danger", t("Definition missing")]
-        : paused
-          ? ["warning", t("Needs attention")]
-          : limited
-            ? ["warning", t("Daily limit reached")]
-            : ["ok", t("Healthy")];
+    // Older snapshots and earlier server responses only carry the raw timestamps.
+    const status =
+      u?.health ??
+      ((u ? !u.enabled : b?.enabled === false)
+        ? "disabled"
+        : u?.missingDefinition || b?.missingDefinition
+          ? "missing_definition"
+          : Math.max(u?.pausedUntil ?? 0, b?.pausedUntil ?? 0) > nowSec
+            ? "paused"
+            : Math.max(u?.retryAt ?? 0, b?.retryAt ?? 0) > nowSec
+              ? "rate_limited"
+              : "ok");
+    const [health, healthLabel]: [Health, string] = {
+      disabled: ["off", t("Turned off")],
+      missing_definition: ["danger", t("Definition missing")],
+      paused: ["warning", t("Needs attention")],
+      rate_limited: ["warning", t("Daily limit reached")],
+      ok: ["ok", t("Healthy")],
+    }[status] as [Health, string];
     rows.push({
       key: `indexer:${name}`,
       kind: "indexer",

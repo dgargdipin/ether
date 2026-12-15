@@ -39,6 +39,10 @@ func serveWeb(w http.ResponseWriter, r *http.Request, emby bool, originFn origin
 		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}
+	if rel == "ether-extras.js" {
+		serveWebExtrasJS(w, r)
+		return
+	}
 	if client == nil {
 		webPage(w, r, originFn)
 		return
@@ -75,18 +79,29 @@ func serveWeb(w http.ResponseWriter, r *http.Request, emby bool, originFn origin
 	}
 	w.Header().Set("Content-Type", webContentType(rel))
 	w.Header().Set("Cache-Control", webCacheControl(rel))
-	if webclient.SubtitleAdapterAsset(rel) {
+	if webclient.AdaptedAsset(rel) {
 		raw, err := os.ReadFile(info)
 		if err == nil {
-			raw, err = webclient.AdaptSubtitles(rel, raw)
+			raw, err = webclient.Adapt(rel, raw)
 		}
 		if err != nil {
 			http.Error(w, "web player unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		raw, reconnect := compatibleWebAsset(rel, raw)
+		if rel == "index.html" {
+			raw = withWebExtras(raw)
+		}
+		if reconnect {
+			serveReconnectedWebAsset(w, r, rel, raw)
+			return
+		}
 		// Revalidate across Ether upgrades even though upstream filenames are hashed.
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeContent(w, r, rel, time.Time{}, bytes.NewReader(raw))
+		return
+	}
+	if serveCompatibleWebAsset(w, r, info, rel) {
 		return
 	}
 	http.ServeFile(w, r, info)

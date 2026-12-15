@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // StreamSource is one independently replaceable input to a channel. EPG,
@@ -29,6 +31,8 @@ type StreamSource struct {
 	// MergedFrom names the imported channel ID whose stream was attached by
 	// channel input merge rules; empty on the channel's own or manual inputs.
 	MergedFrom string `json:"mergedFrom,omitempty"`
+	// MergedName is the owner's name for an attached input, when set.
+	MergedName string `json:"mergedName,omitempty"`
 	// AutoFrom names the duplicate channel ID whose primary stream was
 	// attached automatically as a backup; AutoNumber records its channel number.
 	AutoFrom   string `json:"autoFrom,omitempty"`
@@ -36,10 +40,27 @@ type StreamSource struct {
 	// Headers are request headers this input needs (a Stremio stream's
 	// proxy headers), sent after the source's own.
 	Headers map[string]string `json:"headers,omitempty"`
+	// PlaylistHeaderOverrides records which playlist headers the owner set or removed.
+	PlaylistHeaderOverrides []string `json:"playlistHeaderOverrides,omitempty"`
 
 	// The policy carries the resolved input's owner into playback. Its
 	// authorizer still checks current grants for each URL.
 	resolvedPolicy *streamURLPolicy
+	streamOpenURL  string    // original plugin reference, even after URL is replaced
+	streamRenewAt  time.Time // re-open while the current session is still valid
+}
+
+// OpenedStream is a plugin's playable URL and its optional expiry.
+type OpenedStream struct {
+	URL       string
+	Headers   http.Header
+	ExpiresAt time.Time
+}
+
+const streamRenewRetry = 5 * time.Second
+
+func (src StreamSource) streamRenewalDue(now time.Time) bool {
+	return !src.streamRenewAt.IsZero() && !now.Before(src.streamRenewAt)
 }
 
 // MaxChannelInputs bounds one channel's stream inputs.
@@ -158,20 +179,29 @@ func mergeImportedStreams(imported, previous Channel) []StreamSource {
 	out := append([]StreamSource(nil), previous.StreamSources...)
 	// Only the import-owned entry follows refreshed playlist URLs. Removing that
 	// entry is an explicit owner override; refresh must not recreate it.
+	previousPlaylistID := stableID(previous.ID, "playlist")
+	importedPlaylistID := stableID(imported.ID, "playlist")
 	for i := range out {
-		playlist := out[i].ID == stableID(imported.ID, "playlist")
+		playlist := out[i].ID == previousPlaylistID
+		importedID := out[i].ID
 		if playlist {
 			out[i].URL = imported.StreamURL
+			// The parsed input's provisional ID can change with its headers.
+			importedID = importedPlaylistID
 		}
 		for _, src := range imported.StreamSources {
-			if src.ID != out[i].ID {
+			if src.ID != importedID {
 				continue
 			}
 			if out[i].AuthSourceID == "" && src.AuthSourceID != "" {
 				out[i].AuthSourceID = src.AuthSourceID
 			}
 			if playlist {
-				out[i].Headers = CleanInputHeaders(src.Headers)
+				if imported.PlaylistIdentity != nil {
+					out[i].Headers = refreshPlaylistHeaders(out[i], src.Headers)
+				} else {
+					out[i].Headers = CleanInputHeaders(src.Headers)
+				}
 			}
 			break
 		}
@@ -304,7 +334,8 @@ func (s *Service) StreamSourceStatuses(ctx context.Context, channelID string) ([
 
 func (s *Service) recordSourceHealth(channelID string, src StreamSource, err error, played bool) {
 	if src.ID == "" || strings.HasPrefix(channelID, directChannelPrefix) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, core.ErrStreamLimit) || errors.Is(err, ErrProviderPaced) || errors.Is(err, ErrProviderAccountInactive) || errors.Is(err, errStreamDestination) {
+		errors.Is(err, core.ErrStreamLimit) || errors.Is(err, transcode.ErrTooManyTranscodes) ||
+		errors.Is(err, ErrProviderPaced) || errors.Is(err, ErrProviderAccountInactive) || errors.Is(err, errStreamDestination) {
 		return
 	}
 	s.sourceMu.Lock()
@@ -477,8 +508,12 @@ func (s *Service) ResolveStreamSource(ctx context.Context, c Channel, src Stream
 }
 
 func (s *Service) resolveStreamSource(ctx context.Context, c Channel, src *StreamSource) (string, http.Header, error) {
+	request := *src
+	if src.streamOpenURL != "" {
+		request.URL = src.streamOpenURL
+	}
 	// Check availability and identify the owner from the same source row.
-	policy, err := s.loadStreamPolicy(ctx, c, *src, true)
+	policy, err := s.loadStreamPolicy(ctx, c, request, true)
 	if err != nil {
 		return "", nil, err
 	}
@@ -486,7 +521,7 @@ func (s *Service) resolveStreamSource(ctx context.Context, c Channel, src *Strea
 	if err != nil {
 		return "", nil, err
 	}
-	if !strings.HasPrefix(src.URL, "plugin://") {
+	if !isPluginStreamURL(request.URL) {
 		if err := policy.checkRaw(ctx, src.URL); err != nil {
 			return "", nil, err
 		}
@@ -500,23 +535,40 @@ func (s *Service) resolveStreamSource(ctx context.Context, c Channel, src *Strea
 	if opener == nil {
 		return "", nil, core.ErrNotAvailable
 	}
-	resolved, extra, err := opener(ctx, c, *src)
+	// The same provider session can feed several output paths. A concurrent
+	// open for the same channel input can invalidate the first replacement.
+	key := c.ID + "\x00" + providerSourceID(c, request) + "\x00" + request.ID + "\x00" + request.URL
+	value, err, _ := s.pluginStreamOpen.Do(key, func() (any, error) {
+		return opener(ctx, c, request)
+	})
 	if err != nil {
 		return "", nil, err
 	}
-	if !validHTTP(resolved) {
+	opened := value.(OpenedStream)
+	if !validHTTP(opened.URL) {
 		return "", nil, core.ErrNotAvailable
 	}
-	if err := policy.checkRaw(ctx, resolved); err != nil {
+	if err := policy.checkRaw(ctx, opened.URL); err != nil {
 		return "", nil, err
 	}
-	for k, vals := range extra {
+	var renewAt time.Time
+	if !opened.ExpiresAt.IsZero() {
+		remaining := opened.ExpiresAt.Sub(s.clockNow())
+		if remaining <= 0 {
+			return "", nil, core.ErrNotAvailable
+		}
+		// Allow ordinary long sessions time to open the replacement while
+		// leaving most of a short-lived URL's useful time for playback.
+		renewAt = opened.ExpiresAt.Add(-min(30*time.Second, remaining/5))
+	}
+	for k, vals := range opened.Headers {
 		for _, v := range vals {
 			headers.Add(k, v)
 		}
 	}
 	src.resolvedPolicy = &policy
-	return resolved, headers, nil
+	src.streamOpenURL, src.streamRenewAt = request.URL, renewAt
+	return opened.URL, headers, nil
 }
 
 var errStreamDestination = fmt.Errorf("%w: stream destination is outside the plugin's network grants", core.ErrNotAvailable)
@@ -673,7 +725,7 @@ func liveInputHasAudio(info *core.MediaInfo) bool {
 // answers its probe, post-probe stream startup receives its own bounded
 // budget. It never substitutes another provider's bytes, keys or media
 // sequence into the active HLS resource map.
-func (s *Service) startIPTV(ctx context.Context, ss *session) error {
+func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyLink) error {
 	c := ss.info.Channel
 	if !ss.ephemeral {
 		if err := normalizeStreamSources(&c); err != nil {
@@ -708,6 +760,7 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		})
 	}
 	var last error = core.ErrNotAvailable
+	var firstOpeningError error
 	var failures []TuneInputFailure
 	if len(candidates) == 0 && !earliestRetry.IsZero() {
 		return &TuneError{Code: "source_cooldown", Stage: "source_selection", RetryAfter: earliestRetry.Sub(s.o.Now()), cause: core.ErrNotAvailable}
@@ -719,6 +772,11 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 	primaryCount := len(candidates)
 	for index := 0; index < len(candidates); index++ {
 		src := candidates[index]
+		if relaySeed != nil && (index > 0 || src.ID != relaySeed.src.ID) {
+			// Give different candidates the full provider capacity.
+			relaySeed.close(s)
+			relaySeed = nil
+		}
 		started := time.Now()
 		log := s.sessionLog(ss).With("input", src.ID, "attempt", index+1, "candidates", len(candidates))
 		log.Debug("live source attempt started")
@@ -754,6 +812,10 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		grantSrc := src
 		grantSrc.URL = resolvedURL
 		grantSrc.Headers = resolvedRawHdrs
+		if relaySeed != nil && (relaySeed.ss.inputURL != resolvedURL || !reflect.DeepEqual(relaySeed.ss.inputHeaders, headers)) {
+			relaySeed.close(s)
+			relaySeed = nil
+		}
 		ss.inputURL, ss.inputSource = resolvedURL, grantSrc
 		ss.inputHeaders = headers.Clone()
 		ss.setSniffedManifest(nil)
@@ -781,6 +843,8 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 				openingWait = time.Since(openingStarted)
 			}
 		}
+		relaySeed.close(s)
+		relaySeed = nil
 		remaining = max(remaining-min(resolveElapsed+spent, connectBudget), 0)
 		if err == nil {
 			if ss.owned != nil && ss.owned.relay == nil {
@@ -814,7 +878,11 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 			log.Info("live silent source deferred", "reason", "trying other candidates before silent fallback")
 			continue
 		}
-		last = Diagnose("source_start", err)
+		attempt := Diagnose("source_start", err)
+		if firstOpeningError == nil {
+			firstOpeningError = attempt.ownerCause
+		}
+		last = attempt
 		failures = append(failures, inputFailure(src.ID, last))
 		if !errors.Is(ctx.Err(), context.Canceled) {
 			s.recordSourceHealth(c.ID, src, err, false)
@@ -828,6 +896,9 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		}
 	}
 	detail := *Diagnose("source_start", last)
+	if firstOpeningError != nil {
+		detail.ownerCause = firstOpeningError
+	}
 	detail.Inputs = failures
 	return &detail
 }

@@ -27,7 +27,11 @@ type localIdentity struct{ core.EpisodeIdentity }
 // Resolve only names actually used by this result set. The catalogue callback
 // must be local and indexed; missing data preserves the existing identity gates.
 func (s *Service) localEpisodeIdentity(ctx context.Context, t *core.Title, req core.SearchRequest, results []core.Release) localIdentity {
-	if s.episodeIdentity == nil || t == nil || t.ShowKey == 0 || req.Type != core.TypeEpisode {
+	if s.episodeIdentity == nil || t == nil || req.Type != core.TypeEpisode {
+		return localIdentity{}
+	}
+	show := cmp.Or(t.ShowKey, req.ArrTitleKey)
+	if show == 0 {
 		return localIdentity{}
 	}
 	names := []string{req.Title}
@@ -55,10 +59,10 @@ func (s *Service) localEpisodeIdentity(ctx context.Context, t *core.Title, req c
 			names = append(names, rel.Info.Title)
 		}
 	}
-	facts, err := s.episodeIdentity(ctx, t.ShowKey, req.Season, req.Episode, names)
+	facts, err := s.episodeIdentity(ctx, show, t.EpisodeOrder, req.Season, req.Episode, names)
 	if err != nil {
 		if debuggate.Enabled(ctx, s.log) {
-			s.log.Debug("local episode identity unavailable", "show", t.ShowKey, "outcome", logredact.ErrorKind(err))
+			s.log.Debug("local episode identity unavailable", "show", show, "outcome", logredact.ErrorKind(err))
 		}
 		return localIdentity{}
 	}
@@ -167,13 +171,19 @@ func (f localIdentity) titleShared(rel core.Release) bool {
 // evidence returns a non-empty reason when rel positively identifies the
 // requested episode's series without contradicting its IDs, year, or episode.
 func (f localIdentity) evidence(rel core.Release, t *core.Title, req core.SearchRequest) string {
+	return f.evidenceAfterCheck(rel, t, req, f.reject(rel, t, req))
+}
+
+// evidenceAfterCheck reuses the rejection already computed for this
+// release and request. Checking sibling titles can scan an entire season.
+func (f localIdentity) evidenceAfterCheck(rel core.Release, t *core.Title, req core.SearchRequest, rejection string) string {
 	if req.Type != core.TypeEpisode {
 		return ""
 	}
 	if rel.OwnerMatch && vault.KeyOf(rel) != "" {
 		return "owner-matched vault release"
 	}
-	if f.reject(rel, t, req) != "" {
+	if rejection != "" {
 		return ""
 	}
 	matched, conflict := releaseparse.CompareTitleIDs(rel.ReportedTitleIDs(), req.IDs)
@@ -228,9 +238,20 @@ func identityAmbiguousReason(detail string, req core.SearchRequest, allowAnimeSt
 
 // Phrase matching keeps word boundaries and ignores release punctuation. Short
 // or generic episode names cannot establish a competing show's identity.
+// A standalone "x" between words is the separator release names write for
+// a title's "×" ("A.x.Brutal.x.Battlefield" for "A × Brutal × Battlefield"),
+// which the split already drops, so it is dropped as well.
 func identityWords(s string) string {
 	s = strings.NewReplacer("'", "", "’", "").Replace(strings.ToLower(s))
-	return strings.Join(strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }), " ")
+	words := strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	out := words[:0]
+	for i, w := range words {
+		if w == "x" && i > 0 && i < len(words)-1 {
+			continue
+		}
+		out = append(out, w)
+	}
+	return strings.Join(out, " ")
 }
 func identityPhrase(name, title string) bool {
 	phrase := identityWords(title)
@@ -245,7 +266,63 @@ func distinctiveEpisode(name, title string) bool {
 }
 
 var identityYear = regexp.MustCompile(`\b(?:19|20)[0-9]{2}\b`)
-var genericSeasonName = regexp.MustCompile(`(?i)^(season|series|part|book|volume|vol|specials?|extras?)(\s+[0-9ivxlcdm]+)?$`)
+var (
+	genericSeasonOrdinal = regexp.MustCompile(`^[0-9]+(?:st|nd|rd|th)?$`)
+	genericSeasonRoman   = regexp.MustCompile(`^(?:x{1,3}(?:ix|iv|v?i{0,3})|ix|iv|v?i{1,3}|v)$`)
+	genericSeasonCJK     = regexp.MustCompile(`^(?:第[0-9一二三四五六七八九十百]+[季期部章巻]|シーズン[0-9一二三四五六七八九十]*|시즌[0-9]*|スペシャル|特別編|番外編|스페셜|特别篇|特別篇)$`)
+)
+
+var genericSeasonNouns = map[string]bool{
+	"season": true, "seasons": true, "series": true, "part": true, "parts": true,
+	"book": true, "books": true, "volume": true, "volumes": true, "vol": true,
+	"special": true, "specials": true, "extra": true, "extras": true,
+	"miniseries": true, "year": true, "years": true, "cycle": true, "cycles": true,
+	"cour": true, "cours": true, "chapter": true, "chapters": true,
+	"act": true, "acts": true, "arc": true, "arcs": true,
+	"staffel": true, "saison": true, "temporada": true, "stagione": true,
+	"seizoen": true, "sezon": true, "сезон": true, "säsong": true,
+	"sesong": true, "sæson": true, "kausi": true, "évad": true,
+	"sezóna": true, "sezonas": true, "sezona": true, "sezonul": true,
+	"σεζόν": true, "موسم": true, "עונה": true, "ซีซั่น": true, "mùa": true,
+}
+
+var genericSeasonNumberWords = map[string]bool{
+	"one": true, "two": true, "three": true, "four": true, "five": true,
+	"six": true, "seven": true, "eight": true, "nine": true, "ten": true,
+	"first": true, "second": true, "third": true, "fourth": true, "fifth": true,
+	"sixth": true, "seventh": true, "eighth": true, "ninth": true, "tenth": true,
+}
+
+var genericSeasonModifiers = map[string]bool{
+	"the": true, "of": true, "and": true, "a": true, "final": true, "last": true,
+	"limited": true, "mini": true, "complete": true, "full": true, "bonus": true,
+	"feature": true, "ova": true, "oad": true, "ona": true, "tv": true,
+	"pt": true, "no": true, "nr": true,
+	"de": true, "la": true, "le": true, "les": true, "el": true, "los": true,
+	"las": true, "der": true, "die": true, "das": true, "il": true, "lo": true, "gli": true,
+}
+
+func isGenericSeasonLabel(label string) bool {
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return true
+	}
+	hasNoun, hasMod := false, false
+	for _, tok := range fields {
+		switch {
+		case genericSeasonNouns[tok]:
+			hasNoun = true
+		case genericSeasonCJK.MatchString(tok):
+			hasNoun = true
+		case genericSeasonOrdinal.MatchString(tok), genericSeasonRoman.MatchString(tok), genericSeasonNumberWords[tok]:
+		case genericSeasonModifiers[tok]:
+			hasMod = true
+		default:
+			return false
+		}
+	}
+	return !hasMod || hasNoun
+}
 
 func (f localIdentity) reject(rel core.Release, t *core.Title, req core.SearchRequest) string {
 	if req.Type != core.TypeEpisode {
@@ -304,6 +381,12 @@ func (f localIdentity) reject(rel core.Release, t *core.Title, req core.SearchRe
 // another by release groups (segments vs broadcast episodes) carry the same
 // SxxEyy on different content; the episode title tells them apart.
 func (f localIdentity) otherEpisode(rel core.Release, t *core.Title, req core.SearchRequest) string {
+	if releaseparse.ExactNumberedEpisode(rel.Name, rel.Info, req.Season, req.Episode) {
+		if releaseparse.EpisodeSubtitleConflict(rel.Name, t, func() map[core.RatingKey][]string { return f.StoredTitles }) {
+			return "episode title mismatch"
+		}
+		return ""
+	}
 	if req.Season <= 0 || rel.Info.FullSeason || len(f.Episodes) == 0 || distinctiveEpisode(rel.Name, req.EpisodeTitle) {
 		return ""
 	}
@@ -334,43 +417,183 @@ func (f localIdentity) otherEpisode(rel core.Release, t *core.Title, req core.Se
 	return ""
 }
 
-func (f localIdentity) otherSeason(rel core.Release, t *core.Title, req core.SearchRequest) string {
-	if req.Season <= 0 {
-		return ""
+// seasonTitleMatch checks the series portion of the release name. A short
+// season label needs the series stem as context ("Italy" alone is ambiguous).
+func seasonTitleMatch(title, label string, series []string, own, sibling string, allowPhrase bool) bool {
+	if label == "" {
+		return false
 	}
-	var showOrig, showEng string
-	var showAlts []string
-	if t != nil {
-		showOrig = t.ShowOriginalTitle
-		showEng = t.ShowEnglishTitle
-		showAlts = t.ShowAlternativeTitles
-	}
-	meaningful := func(name string) bool {
-		norm := identityWords(name)
-		if len(strings.Fields(norm)) < 2 || genericSeasonName.MatchString(norm) {
-			return false
-		}
-		for _, show := range append([]string{req.Title, showOrig, cmp.Or(req.EnglishTitle, showEng)}, showAlts...) {
-			if show != "" && releaseparse.NormalizeTitle(name) == releaseparse.NormalizeTitle(show) {
-				return false
-			}
-		}
+	if strings.Contains(label, " ") && (title == label || allowPhrase && strings.Contains(" "+title+" ", " "+label+" ")) {
 		return true
 	}
-	own := f.Seasons[req.Season]
-	for season, name := range f.Seasons {
-		if season <= 0 || season == req.Season || !meaningful(name) {
-			continue
+	for _, name := range series {
+		stem := identityWords(name)
+		for _, suffix := range []string{own, sibling} {
+			if suffix != "" {
+				if prefix, ok := strings.CutSuffix(stem, " "+suffix); ok {
+					stem = prefix
+					break
+				}
+			}
 		}
-		// A longer own-season name can contain a shorter sibling name.
-		if meaningful(own) && identityPhrase(own, name) && identityPhrase(rel.Info.Title, own) {
-			continue
-		}
-		if identityPhrase(rel.Info.Title, name) {
-			return "release names another season"
+		if stem != "" && (title == stem+" "+label ||
+			strings.Contains(label, " ") && strings.HasPrefix(title, stem+" ") && strings.HasSuffix(title, " "+label)) {
+			return true
 		}
 	}
+	return false
+}
+
+func baseSeriesTitles(t *core.Title, req core.SearchRequest) []string {
+	out := make([]string, 0, 6)
+	add := func(s string) {
+		if s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	add(req.Title)
+	add(req.OriginalTitle)
+	add(req.EnglishTitle)
+	if t != nil {
+		add(t.ShowTitle)
+		add(t.ShowOriginalTitle)
+		add(t.ShowEnglishTitle)
+	}
+	return out
+}
+
+func isBaseSeriesTitle(title string, t *core.Title, req core.SearchRequest) bool {
+	if title == "" {
+		return false
+	}
+	for _, base := range baseSeriesTitles(t, req) {
+		if title == identityWords(base) {
+			return true
+		}
+	}
+	return false
+}
+
+func seasonLabel(name string, t *core.Title, req core.SearchRequest) string {
+	label := identityWords(name)
+	if isGenericSeasonLabel(label) {
+		return ""
+	}
+	// A season label already embedded in the show's canonical title (e.g.
+	// "The Walking Dead: Daryl Dixon" with S1 "Daryl Dixon") cannot distinguish
+	// a sibling season from a canonical-title release carrying no subtitle.
+	for _, base := range baseSeriesTitles(t, req) {
+		if identityPhrase(base, label) {
+			return ""
+		}
+	}
+	return label
+}
+
+func (f localIdentity) seasonName(t *core.Title, req core.SearchRequest) string {
+	if req.Season <= 0 || req.ManualQuery != "" {
+		return ""
+	}
+	if name := seasonLabel(f.Seasons[req.Season], t, req); name != "" {
+		return name
+	}
+	if t != nil && t.Season == req.Season {
+		return seasonLabel(t.SeasonTitle, t, req)
+	}
 	return ""
+}
+
+func seasonAllowedByRelease(rel core.Release, req core.SearchRequest, season int) bool {
+	if seasonSplitTarget(rel, req) && slices.Contains(rel.Info.Seasons, season) {
+		return true
+	}
+	if rel.Info.FullSeason {
+		selectedSeason, _, ok := packNumbers(rel.Info, req)
+		return ok && selectedSeason == season && slices.Contains(rel.Info.Seasons, season)
+	}
+	for _, alias := range core.EpisodeAliases(req) {
+		if alias.Season == season && releaseparse.EpisodeMatches(rel.Info, alias.Season, alias.Episode) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f localIdentity) otherSeason(rel core.Release, t *core.Title, req core.SearchRequest) string {
+	if req.Season <= 0 || req.ManualQuery != "" {
+		return ""
+	}
+	// Season-less continuous absolute-numbered releases (e.g. anime episode 27
+	// for S02E01) uniquely identify the episode even if the series title keeps
+	// an earlier arc's subtitle.
+	abs := req.AbsoluteEpisode
+	if abs <= 0 && t != nil {
+		abs = t.AbsoluteEpisode
+	}
+	if len(rel.Info.Seasons) == 0 && req.Season > 1 && abs > req.Episode && releaseparse.EpisodeMatchesAbsolute(rel.Info, abs) {
+		return ""
+	}
+	own := f.seasonName(t, req)
+	title := identityWords(rel.Info.Title)
+	if isBaseSeriesTitle(title, t, req) {
+		return ""
+	}
+	series := expectedTitlesFor(t, req)
+	for season, name := range f.Seasons {
+		if season <= 0 || season == req.Season || seasonAllowedByRelease(rel, req, season) {
+			continue
+		}
+		label := seasonLabel(name, t, req)
+		if label == own || !seasonTitleMatch(title, label, series, own, label, true) {
+			continue
+		}
+		// A release explicitly naming the requested season stays eligible unless
+		// the sibling label is a more specific extension of own (e.g. "Japan Redux" vs "Japan").
+		if own != "" && !strings.Contains(" "+label+" ", " "+own+" ") && seasonTitleMatch(title, own, series, own, label, true) {
+			continue
+		}
+		return "release names another season"
+	}
+	return ""
+}
+
+// seasonRequest admits a title from the selected season as a series alias.
+// Matching a season name does not change the episode numbering or policy.
+// When it admits a title not already in req's series names, it returns that
+// title so open-time playback verification can accept it via Target.ShowTitles.
+func (f localIdentity) seasonRequest(rel core.Release, t *core.Title, req core.SearchRequest) (core.SearchRequest, bool, string) {
+	own := f.seasonName(t, req)
+	if own == "" {
+		return req, false, ""
+	}
+	title := identityWords(rel.Info.Title)
+	series := expectedTitlesFor(t, req)
+	for _, sibling := range f.Seasons {
+		series = appendSeasonStem(series, seasonLabel(sibling, t, req))
+	}
+	if seasonTitleMatch(title, own, series, own, "", false) {
+		var admitted string
+		if rel.Info.Title != "" && !matchesAlternativeTitle(rel.Info, req.AlternativeTitles) {
+			req.AlternativeTitles = append(slices.Clone(req.AlternativeTitles), rel.Info.Title)
+			if !releaseparse.TitleMatches(rel.Info, req.Title) {
+				admitted = rel.Info.Title
+			}
+		}
+		return req, true, admitted
+	}
+	return req, releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle), ""
+}
+
+func appendSeasonStem(series []string, label string) []string {
+	if label == "" {
+		return series
+	}
+	for _, name := range series {
+		if stem, ok := strings.CutSuffix(identityWords(name), " "+label); ok && !slices.Contains(series, stem) {
+			series = append(series, stem)
+		}
+	}
+	return series
 }
 
 func (f localIdentity) ambiguous(rel core.Release, t *core.Title, req core.SearchRequest) bool {

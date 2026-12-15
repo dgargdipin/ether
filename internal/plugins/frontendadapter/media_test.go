@@ -46,10 +46,10 @@ func TestMediaHandlerSurfacesArchiveUnstreamablePlainly(t *testing.T) {
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422", rec.Code)
 	}
-	if got := rec.Header().Get("X-Ether-Media-Error"); got != "archive_unstreamable" {
-		t.Fatalf("X-Ether-Media-Error = %q, want archive_unstreamable", got)
+	if got := rec.Header().Get("X-Ether-Media-Error"); got != "playback_unavailable" {
+		t.Fatalf("X-Ether-Media-Error = %q, want playback_unavailable", got)
 	}
-	if !strings.Contains(rec.Body.String(), "This archive format or compression method cannot be streamed.") {
+	if !strings.Contains(rec.Body.String(), frontend.PlaybackUnavailableMessage()) {
 		t.Fatalf("unexpected body %q", rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "temporarily unavailable") {
@@ -60,7 +60,7 @@ func TestMediaHandlerSurfacesArchiveUnstreamablePlainly(t *testing.T) {
 	}
 }
 
-func TestMediaHandlerSurfacesPermanentRejectionNotTemporarilyUnavailable(t *testing.T) {
+func TestMediaHandlerKeepsPermanentRejectionStatusWithPlainMessage(t *testing.T) {
 	issuer := NewTicketIssuer()
 	handler := NewMediaHandler(MediaDeps{
 		Tickets: issuer,
@@ -82,8 +82,8 @@ func TestMediaHandlerSurfacesPermanentRejectionNotTemporarilyUnavailable(t *test
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422; body = %s", rec.Code, rec.Body.String())
 	}
-	if got := rec.Header().Get("X-Ether-Media-Error"); got != "source_unplayable" {
-		t.Fatalf("X-Ether-Media-Error = %q, want source_unplayable", got)
+	if got := rec.Header().Get("X-Ether-Media-Error"); got != "playback_unavailable" {
+		t.Fatalf("X-Ether-Media-Error = %q, want playback_unavailable", got)
 	}
 	if strings.Contains(rec.Body.String(), "temporarily unavailable") {
 		t.Fatalf("body still says temporarily unavailable: %q", rec.Body.String())

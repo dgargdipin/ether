@@ -1,7 +1,8 @@
+import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { SubtabNav } from "../../components/layout";
 import { Drawer } from "../../components/Drawer";
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
-import { Avatar, Badge, Button, EmptyState, Slider, toast, cn } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, EmptyState, Slider, toast, cn } from "@braedonsaunders/appkit-ui";
 import {
   Brain,
   CalendarRange,
@@ -25,13 +26,7 @@ import { FacetSelect, LookupPicker } from "../../components/pickers";
 import { getLocale, localized, t } from "../../i18n";
 import { PAGE_HOME, type PagePreview, type PreviewRow } from "../../lib/pages";
 import { api, errorMessage } from "../../lib/api";
-import type {
-  Device,
-  OverrideKind,
-  TasteOverride,
-  TasteProfile,
-  TitleCard,
-} from "../../lib/contract";
+import type { OverrideKind, TasteOverride, TasteProfile, TitleCard } from "../../lib/contract";
 import { fixed, formatMinutes, formatPercent, relativeTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 
@@ -176,25 +171,23 @@ export function isDisplayThemeKeyword(raw: string): boolean {
   return true;
 }
 
-type ContextPresetKey = "weeknight" | "weekend" | "mobile" | "late";
+type ContextPresetKey = "weeknight" | "weekend" | "afternoon" | "late";
 
 const CONTEXT_PRESETS: {
   key: ContextPresetKey;
   label: string;
-  device: Device;
   day: number;
   hour: number;
 }[] = localized(() => [
-  { key: "weeknight" as const, label: t("Weeknight TV"), device: "tv" as const, day: 2, hour: 20 },
-  { key: "weekend" as const, label: t("Weekend Night"), device: "tv" as const, day: 6, hour: 21 },
+  { key: "weeknight" as const, label: t("Weeknights"), day: 2, hour: 20 },
+  { key: "weekend" as const, label: t("Weekend Night"), day: 6, hour: 21 },
   {
-    key: "mobile" as const,
-    label: t("Phone / Tablet"),
-    device: "mobile" as const,
+    key: "afternoon" as const,
+    label: t("Afternoons"),
     day: 3,
     hour: 13,
   },
-  { key: "late" as const, label: t("Late Night"), device: "tv" as const, day: 4, hour: 23 },
+  { key: "late" as const, label: t("Late Night"), day: 4, hour: 23 },
 ]);
 
 function presetIso(day: number, hour: number): string {
@@ -336,7 +329,6 @@ export function TasteView({
         PAGE_HOME,
         {
           viewer: userId,
-          device: activePreset.device,
           at: presetIso(activePreset.day, activePreset.hour),
         },
         signal,
@@ -720,7 +712,7 @@ export function TasteView({
                     .slice(0, 8)
                     .map((p) => (
                       <li key={p.id} className="flex items-center gap-3">
-                        <Avatar src={p.image} name={p.name} size={30} />
+                        <ConsoleAvatar src={p.image} name={p.name} size={30} />
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm text-fg">{p.name}</span>
                           <span className="block text-xs text-fg-muted">{p.role}</span>
@@ -807,11 +799,7 @@ export function TasteView({
             {t("“Not into it” hides it from recommendations. “Loves it” pushes it higher.")}
           </p>
           {overrides.length === 0 ? (
-            <EmptyState
-              title={t("No corrections")}
-              description={t("Add one below, or use a genre tag.")}
-              className="mb-4 py-6"
-            />
+            <EmptyState title={t("No corrections")} className="mb-4 py-6" />
           ) : (
             <ul className="mb-4 space-y-2">
               {overrides.map((o) => (

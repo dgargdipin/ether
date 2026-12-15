@@ -165,7 +165,7 @@ func setupLogging(dataDir string, level slog.Leveler) *slog.Logger {
 		logger.Warn("crash log unavailable", "err", err)
 	}
 	if cl.Changed {
-		logger.Warn("ether crashed during a previous run; see the crash log", "path", cl.Path)
+		logger.Warn("ether crashed during a previous run; see the crash log", "path", cl.PreviousTracePath)
 	}
 	return logger
 }

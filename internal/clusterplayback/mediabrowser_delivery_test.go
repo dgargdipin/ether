@@ -54,6 +54,11 @@ func (s deliveryPlaylistSession) ServePlaylist(w http.ResponseWriter, r *http.Re
 	}
 }
 
+func (s deliveryPlaylistSession) ServeSegment(w http.ResponseWriter, r *http.Request, _ int) {
+	w.Header().Set("ETag", `"fixture"`)
+	http.ServeContent(w, r, "segment.ts", time.Date(2020, time.January, 2, 0, 0, 0, 0, time.UTC), strings.NewReader("segment"))
+}
+
 // The actual mounted frontends and broker own grants/policy; only the encoder
 // and source bytes are offline doubles. Both senders start without session data.
 func TestMediaBrowserDeliveryReplaysOriginalFrontendAndFencesLoss(t *testing.T) {
@@ -215,7 +220,7 @@ func TestMediaBrowserDeliveryReplaysOriginalFrontendAndFencesLoss(t *testing.T) 
 			standalone := httptest.NewServer(mux)
 			defer standalone.Close()
 			var requests int
-			check := func(resource, method, byteRange string, variant int, server *httptest.Server) int {
+			check := func(resource, method, byteRange string, variant int, server *httptest.Server, conditions ...http.Header) int {
 				t.Helper()
 				v := variants[variant]
 				credential := "offline-key"
@@ -235,6 +240,11 @@ func TestMediaBrowserDeliveryReplaysOriginalFrontendAndFencesLoss(t *testing.T) 
 				}
 				if byteRange != "" {
 					directRequest.Header.Set("Range", byteRange)
+				}
+				for _, headers := range conditions {
+					for name, values := range headers {
+						directRequest.Header[name] = values
+					}
 				}
 				original, _ := http.NewRequestWithContext(ctx, method, standalone.URL+path, nil)
 				original.Host = "public.test"
@@ -289,6 +299,21 @@ func TestMediaBrowserDeliveryReplaysOriginalFrontendAndFencesLoss(t *testing.T) 
 				}
 				for _, byteRange := range []string{"bytes=0-2", "bytes=999999-"} {
 					check("base/0.ts", "GET", byteRange, v, servers[requests%2])
+				}
+			}
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				for _, condition := range []struct {
+					name, value string
+					status      int
+				}{
+					{"If-Match", `"different"`, http.StatusPreconditionFailed},
+					{"If-Unmodified-Since", "Wed, 01 Jan 2020 00:00:00 GMT", http.StatusPreconditionFailed},
+					{"If-None-Match", `"fixture"`, http.StatusNotModified},
+				} {
+					headers := http.Header{condition.name: {condition.value}}
+					if code := check("base/0.ts", method, "", 0, servers[requests%2], headers); code != condition.status {
+						t.Fatalf("%s %s status %d, expected %d", method, condition.name, code, condition.status)
+					}
 				}
 			}
 			servers[0].Close()

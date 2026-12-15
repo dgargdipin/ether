@@ -51,7 +51,7 @@ func (a *App) notInterestedChanged(ctx context.Context, id int64, key core.Ratin
 		a.personalize.NotInterestedChanged(id)
 	}
 	if a.sessionEvents != nil {
-		event := frontend.Event{Type: "UserDataChanged", ViewerID: id, Item: key}
+		event := frontend.Event{Type: "UserDataChanged", Cause: frontend.EventCauseNotInterested, ViewerID: id, Item: key}
 		if err := a.sessionEvents.Publish(ctx, event); err != nil {
 			a.log.Warn("not interested: publish failed", "err", err)
 		}
@@ -65,20 +65,26 @@ func (p notInterestedPortal) ListNotInterested(ctx context.Context, u *core.User
 	if err != nil {
 		return nil, err
 	}
+	keys := make([]core.RatingKey, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Key != 0 {
+			keys = append(keys, entry.Key)
+		}
+	}
+	titles, err := p.app.catalog.CachedGetMany(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
 	result := make([]admin.NotInterestedEntry, 0, len(entries))
 	for _, entry := range entries {
 		out := admin.NotInterestedEntry{Handle: entry.Handle}
-		if entry.Key != 0 {
-			title, err := p.app.catalog.Get(ctx, entry.Key)
-			allowed, e := p.app.notInterested.Has(ctx, u, entry.Key)
-			if err == nil && title != nil && title.Key == entry.Key && e == nil && allowed {
-				out.Title = title.Title
-				out.PosterPath = title.PosterPath
-				if !title.Released.IsZero() {
-					out.Year = title.Released.Year()
-				}
-				out.Key = entry.Key.String()
+		if title, ok := titles[entry.Key]; ok {
+			out.Title = title.Title
+			out.PosterPath = title.PosterPath
+			if !title.Released.IsZero() {
+				out.Year = title.Released.Year()
 			}
+			out.Key = entry.Key.String()
 		}
 		result = append(result, out)
 	}

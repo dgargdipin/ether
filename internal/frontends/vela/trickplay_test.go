@@ -87,6 +87,16 @@ func (p *tpBrokerPlaybackFake) Session(id string) (*core.PlaySession, bool) {
 	return s, ok
 }
 
+func (p *tpBrokerPlaybackFake) Sessions() []*core.PlaySession {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*core.PlaySession, 0, len(p.sessions))
+	for _, s := range p.sessions {
+		out = append(out, s)
+	}
+	return out
+}
+
 func (p *tpBrokerPlaybackFake) InputURL(id string) string { return "http://127.0.0.1/input/" + id }
 func (p *tpBrokerPlaybackFake) Stop(id string) {
 	p.mu.Lock()

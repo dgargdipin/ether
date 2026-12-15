@@ -665,7 +665,7 @@ func TestArchiveReExport(t *testing.T) {
 			return []frontend.LiveChannel{{ID: "archived", Name: "Archive", Kind: "iptv", ArchiveDays: 2}}, nil
 		},
 		GuideFunc: func(_ context.Context, _ *frontend.Viewer, q frontend.LiveGuideQuery) ([]frontend.LiveProgramme, error) {
-			if len(q.Channels) != 1 || q.Channels[0] != "archived" || !q.From.Equal(now.Add(-48*time.Hour)) {
+			if len(q.Channels) != 1 || q.Channels[0] != "archived" || !q.From.Equal(now) && !q.From.Equal(now.Add(-48*time.Hour)) {
 				t.Fatal("unexpected archive guide query")
 			}
 			return []frontend.LiveProgramme{

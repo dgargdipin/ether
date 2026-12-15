@@ -105,6 +105,82 @@ func shortCopyOpening(points []core.KeyframePoint, opening []time.Duration, stea
 	return cuts
 }
 
+// fastStartChangesEncoder reports whether an encoder takes different
+// arguments for a fast-start run: libx264/libx265 (ultrafast), NVENC (p1),
+// VideoToolbox (realtime) and AMF (speed) do. VA-API and QSV have no
+// FastStart branch in encoderArgs, so their ramp and steady runs are the
+// same command. For them a separate ramp run only adds an ffmpeg restart
+// at the ramp's end: a new device, a reopened input and another seek.
+func fastStartChangesEncoder(encoder string) bool {
+	switch encoder {
+	case "h264_vaapi", "hevc_vaapi", "av1_vaapi", "h264_qsv", "hevc_qsv", "av1_qsv":
+		return false
+	}
+	return true
+}
+
+// encodedRampOpening plans an encoded fast-start ramp as opening cuts on one
+// clock when no encoder of the session changes for the ramp. The segment
+// boundaries, durations and numbers are the ramp's own (normalized exactly
+// as buildTimeline does), so the playlist is unchanged. Only the production
+// differs: one run cuts the opening and the steady segments at forced
+// keyframes, through the chunk collector, instead of a ramp run that is
+// stopped and chained into a steady run. Nil keeps the ramp.
+func encodedRampOpening(span, steady time.Duration, a adaptiveSettings, encoders []string) []time.Duration {
+	if len(encoders) == 0 {
+		return nil
+	}
+	for _, encoder := range encoders {
+		if fastStartChangesEncoder(encoder) {
+			return nil
+		}
+	}
+	return steadyEncodeOpeningCuts(span, steady, a)
+}
+
+// steadyEncodeOpeningCuts preserves short opening segments on one encoder run.
+func steadyEncodeOpeningCuts(span, steady time.Duration, a adaptiveSettings) []time.Duration {
+	if steady <= 0 {
+		steady = DefaultSegmentDuration
+	}
+	segs, dur := a.RampSegs, a.RampDur
+	if segs <= 0 {
+		segs = 2
+	}
+	if dur <= 0 || dur >= steady {
+		dur = steady / 2
+	}
+	// A ramp segment within a quarter segment of the end folds the tail
+	// into it, and opening cuts never fold. Keep the ramp on such short
+	// titles so their boundaries stay identical.
+	if span <= time.Duration(segs)*dur+steady {
+		return nil
+	}
+	opening := make([]time.Duration, segs)
+	for i := range opening {
+		opening[i] = dur
+	}
+	return opening
+}
+
+// rungEncoders lists the video encoder every encoding rendition of a new
+// session starts with. A copy rendition encodes nothing and is not listed.
+func rungEncoders(st *hardwareState, info core.MediaInfo, primary core.Decision, rungs []rung) []string {
+	decisions := []core.Decision{primary}
+	for _, r := range rungs {
+		decisions = append(decisions, r.decision)
+	}
+	var encoders []string
+	for _, d := range decisions {
+		if !d.EncodesVideo(info) {
+			continue
+		}
+		encoder, _ := (runSpec{Info: info, Decision: d, Accel: st.hw, Features: st.feat}).videoEncoder()
+		encoders = append(encoders, encoder)
+	}
+	return encoders
+}
+
 func adaptiveFromConfig(c config.Transcode) adaptiveSettings {
 	a := adaptiveSettings{
 		FastStart:          c.FastStart,
@@ -499,13 +575,14 @@ func fastStartDecision(d core.Decision, info core.MediaInfo, a adaptiveSettings)
 	audioKbps := decisionAudioKbps(info, d)
 	out.BitrateKbps = bitrateCeiling(h, codec) + audioKbps
 	// Never spend more bits on the ramp than the steady stream.
-	if info.BitrateKbps > 0 && info.BitrateKbps < out.BitrateKbps {
-		out.BitrateKbps = info.BitrateKbps
+	if steady := decisionTotalKbps(info, d); steady > 0 && steady < out.BitrateKbps {
+		out.BitrateKbps = steady
 	}
 	if v != nil && encodedRange(v) != rangeSDR && codec == "h264" {
 		out.ToneMap = true
 	}
 	out.Reason = d.Reason + "; fast-start ramp encode"
+	out.BitrateKbps = decisionTotalKbps(info, out)
 	return out
 }
 
@@ -531,6 +608,11 @@ func clampDecision(d core.Decision, info core.MediaInfo, kbps int) core.Decision
 	if v != nil && encodedRange(v) != rangeSDR && out.VideoCodec == "h264" {
 		out.ToneMap = true
 	}
-	out.Reason = d.Reason + "; VBR spike clamp"
+	out.BitrateKbps = decisionTotalKbps(info, out)
+	if out.BitrateKbps > kbps {
+		out.Reason = d.Reason + "; " + minimumBitrateReason(out.BitrateKbps)
+	} else {
+		out.Reason = d.Reason + "; VBR spike clamp"
+	}
 	return out
 }

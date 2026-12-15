@@ -100,6 +100,7 @@ func TestScopeOf(t *testing.T) {
 		"debrid.cachedOnly":                  Shared,
 		"debrid.removeUncached":              Shared,
 		"debrid.realDebridAddSpacingSeconds": Shared,
+		"debrid.realDebridSkipAddNames":      Shared,
 		"debrid.chunkBytes":                  Local,
 		"debrid.readAheadChunks":             Local,
 		"debrid.maxConnections":              Local,

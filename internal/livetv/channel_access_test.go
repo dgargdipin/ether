@@ -41,9 +41,17 @@ func visibleChannels(t *testing.T, s *Service, u *core.User) []string {
 }
 
 func TestChannelViewersEditViewerPolicies(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s := testService(t, Options{})
-	saveAccessChannels(t, s, "a", "b", "c")
+	saveLineup := func(ids ...string) {
+		t.Helper()
+		saveAccessChannels(t, s, ids...)
+		// Policy assertions need a published guide for the new lineup.
+		if err := s.refreshVirtualGuide(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saveLineup("a", "b", "c")
 	viewer := &core.User{ID: 7}
 	if got := visibleChannels(t, s, viewer); !slices.Equal(got, []string{"a", "b", "c"}) {
 		t.Fatalf("default access = %v", got)
@@ -58,7 +66,7 @@ func TestChannelViewersEditViewerPolicies(t *testing.T) {
 		t.Fatalf("deny from all: %+v", p)
 	}
 	// Restricted viewers no longer receive new channels; others do.
-	saveAccessChannels(t, s, "a", "b", "c", "d")
+	saveLineup("a", "b", "c", "d")
 	if got := visibleChannels(t, s, viewer); !slices.Equal(got, []string{"a", "c"}) {
 		t.Fatalf("restricted viewer saw a new channel: %v", got)
 	}

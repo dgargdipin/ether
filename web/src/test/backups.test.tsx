@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { DatabaseRecovery } from "../pages/settings/DatabaseRecovery";
 import { setToken } from "../lib/api";
-import { BackupsAndImport } from "../pages/settings/Backups";
+import { Backups } from "../pages/settings/Backups";
+import { ViewerImports } from "../pages/viewers/ViewerImports";
 
 function backend() {
   const calls: { url: string; init?: RequestInit }[] = [];
@@ -65,18 +66,11 @@ async function choose(label: string, option: string) {
 describe("Backups & import", () => {
   it("previews a Plex import inline and waits for the explicit import", async () => {
     const calls = backend();
-    render(<BackupsAndImport tab="import" />);
-    await waitFor(() => expect(calls.some((c) => c.url.endsWith("/users"))).toBe(true));
-    await choose("Ether viewer", "Alex");
+    render(<ViewerImports viewer={12} username="Alex" />);
     await waitFor(() => expect(screen.getByRole("button", { name: "Server" })).toBeEnabled());
     expect(screen.getByRole("button", { name: "Server" })).toHaveTextContent("Select a server…");
-    expect(screen.getAllByText(/Choose a server from Plex Media Server Sync\./)).toHaveLength(1);
     await choose("Server", "Source Plex");
     expect(screen.queryByLabelText("Plex server URL")).toBeNull();
-    expect(screen.getByRole("link", { name: "Manage Plex Media Server Sync" })).toHaveAttribute(
-      "href",
-      "/ether/services/plexservers",
-    );
     fireEvent.change(screen.getByLabelText("Source viewer’s Plex token"), {
       target: { value: "fixture-token" },
     });
@@ -95,22 +89,9 @@ describe("Backups & import", () => {
     expect(screen.getByLabelText("Source viewer’s Plex token")).toHaveValue("");
   });
 
-  it("chooses a CSV viewer independently of the Plex import", async () => {
-    backend();
-    render(<BackupsAndImport tab="import" />);
-    await choose("CSV viewer", "Alex");
-    expect(screen.getByRole("button", { name: "CSV viewer" })).toHaveTextContent("Alex");
-    expect(screen.getByRole("button", { name: "Ether viewer" })).toHaveTextContent("Sam");
-    const csvCard = screen
-      .getByRole("heading", { name: "Trakt and Letterboxd files" })
-      .closest("section")!;
-    expect(within(csvCard).getByRole("button", { name: /Export CSV/ })).toBeEnabled();
-    expect(within(csvCard).getByText("Preview a CSV import")).toBeInTheDocument();
-  });
-
   it("edits the backup schedule in place and saves it from the save bar", async () => {
     const calls = backend();
-    render(<BackupsAndImport />);
+    render(<Backups />);
     expect(screen.queryByRole("button", { name: /Edit backup schedule/ })).toBeNull();
     const every = await screen.findByLabelText("Back up every");
     expect(every).toHaveValue(24);
@@ -129,20 +110,6 @@ describe("Backups & import", () => {
     });
   });
 
-  it("keeps snapshots and imports on separate tabs", async () => {
-    backend();
-    const { rerender } = render(<BackupsAndImport tab="import" />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Server" })).toBeEnabled());
-    await choose("Server", "Source Plex");
-    rerender(<BackupsAndImport />);
-    expect(await screen.findByLabelText("Back up every")).toBeVisible();
-    expect(screen.queryByRole("heading", { name: "One-time Plex import" })).toBeNull();
-    rerender(<BackupsAndImport tab="import" />);
-    expect(screen.getByRole("heading", { name: "One-time Plex import" })).toBeVisible();
-    expect(screen.getByLabelText("Back up every")).not.toBeVisible();
-    expect(screen.getByRole("button", { name: "Server" })).toHaveTextContent("Source Plex");
-  });
-
   it("downloads snapshots only encrypted with a password it never stores", async () => {
     const calls = backend();
     const { createObjectURL, revokeObjectURL } = URL;
@@ -151,7 +118,7 @@ describe("Backups & import", () => {
     setToken("ether-admin-export");
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     const setItem = vi.spyOn(Storage.prototype, "setItem");
-    render(<BackupsAndImport />);
+    render(<Backups />);
     const download = await screen.findByRole("button", {
       name: "Download ether-2026-10-18.tar.gz",
     });
@@ -187,7 +154,7 @@ describe("Backups & import", () => {
   it("restores an encrypted download with its password", async () => {
     setToken("ether-admin-backup");
     const calls = backend();
-    render(<BackupsAndImport />);
+    render(<Backups />);
     fireEvent.change(await screen.findByLabelText("Backup password"), {
       target: { value: "pässword horse battery" },
     });
@@ -220,7 +187,7 @@ describe("Backups & import", () => {
     const calls = backend();
     render(
       <>
-        <BackupsAndImport />
+        <Backups />
         <ConfirmRoot />
       </>,
     );
@@ -238,7 +205,7 @@ describe("Backups & import", () => {
 
   it("has no local library tools", async () => {
     const calls = backend();
-    render(<BackupsAndImport />);
+    render(<Backups />);
     await screen.findByLabelText("Back up every");
     expect(screen.queryByText(/Local libraries/i)).toBeNull();
     expect(screen.queryByRole("button", { name: /Add folder|Scan now|Match file/ })).toBeNull();
@@ -246,7 +213,7 @@ describe("Backups & import", () => {
   });
 });
 
-// Exercise the existing Backups destination independently of Health navigation.
+// Exercise the database check independently of navigation.
 describe("Database recovery context", () => {
   const previous = {
     clustered: false,
@@ -288,15 +255,13 @@ describe("Database recovery context", () => {
         return original(input, init);
       }),
     );
-    render(<BackupsAndImport />);
+    render(
+      <MemoryRouter>
+        <DatabaseRecovery />
+      </MemoryRouter>,
+    );
     expect(await screen.findByText("The last database check found an issue")).toBeInTheDocument();
     expect(screen.getByText("FTS finding <raw>")).toBeInTheDocument();
-    expect(
-      await screen.findByText(
-        "No snapshots available here. If you saved a backup elsewhere, choose it below.",
-      ),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Choose backup file")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     expect(await screen.findByText("Check timed out")).toBeInTheDocument();
     expect(screen.getByText("FTS finding <raw>")).toBeInTheDocument();
@@ -324,7 +289,13 @@ it.each([
 ])("distinguishes database status %j without suggesting corruption", async (value, summary) => {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => new Response(JSON.stringify({ value }))),
+    vi.fn(async (input: RequestInfo | URL) =>
+      Response.json(
+        String(input).endsWith("/maintenance")
+          ? { tasks: [{ id: "database", nextRun: "2026-11-07T03:00:00Z" }] }
+          : { value },
+      ),
+    ),
   );
   render(
     <MemoryRouter>
@@ -332,6 +303,11 @@ it.each([
     </MemoryRouter>,
   );
   expect(await screen.findByText(summary)).toBeInTheDocument();
+  if (summary === "Not checked") {
+    expect(await screen.findByText(/Next check: .+ \(when no one is watching\)/)).toBeVisible();
+  } else {
+    expect(screen.queryByText(/Next check:/)).not.toBeInTheDocument();
+  }
   expect(screen.queryByText("The last database check found an issue")).not.toBeInTheDocument();
   expect(screen.queryByText(/Check again before choosing recovery/)).not.toBeInTheDocument();
 });

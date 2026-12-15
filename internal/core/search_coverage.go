@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"sync/atomic"
+	"time"
 )
 
 // SearchCoverage records whether a fleet search heard from every indexer it
@@ -10,9 +11,17 @@ import (
 // timeout or an outage, is incomplete: its answer must not be cached as the
 // fleet's answer or turned into "unavailable", because the missing indexer
 // may hold the release.
+//
+// An indexer Ether refused without sending a request, because its quota is
+// spent or it is paused until a known time, is a gap (NoteSearchGap): the
+// search is still incomplete, but its answer stands until that indexer can
+// be asked again (GapOnly).
 type SearchCoverage struct {
 	incomplete atomic.Bool
-	parent     *SearchCoverage
+	// gapUntil is the earliest time, in Unix nanoseconds, a gap's indexer
+	// can be asked again; 0 for no gap.
+	gapUntil atomic.Int64
+	parent   *SearchCoverage
 }
 
 type searchCoverageKey struct{}
@@ -48,6 +57,64 @@ func NoteSearchIncomplete(ctx context.Context) {
 	}
 }
 
-// Incomplete reports whether an indexer's answer was missing. A nil record
+// NoteSearchGap marks ctx's search as missing the answer of an indexer
+// Ether refused without a request (its quota spent, a pause) and that every
+// caller can ask again at until. A zero until is an ordinary gap
+// (NoteSearchIncomplete).
+func NoteSearchGap(ctx context.Context, until time.Time) {
+	if until.IsZero() {
+		NoteSearchIncomplete(ctx)
+		return
+	}
+	at := until.UnixNano()
+	for c := SearchCoverageFrom(ctx); c != nil; c = c.parent {
+		for {
+			old := c.gapUntil.Load()
+			if (old != 0 && old <= at) || c.gapUntil.CompareAndSwap(old, at) {
+				break
+			}
+		}
+	}
+}
+
+// Incomplete reports whether an indexer's answer was missing, a gap
+// included. A nil record reports false.
+func (c *SearchCoverage) Incomplete() bool {
+	return c != nil && (c.incomplete.Load() || c.gapUntil.Load() != 0)
+}
+
+// GapOnly reports whether the only answers the search missed were gaps
+// (NoteSearchGap), and the earliest time one of their indexers can be
+// asked again. A complete search, or one that missed another answer,
 // reports false.
-func (c *SearchCoverage) Incomplete() bool { return c != nil && c.incomplete.Load() }
+func (c *SearchCoverage) GapOnly() (time.Time, bool) {
+	if c == nil || c.incomplete.Load() {
+		return time.Time{}, false
+	}
+	at := c.gapUntil.Load()
+	if at == 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, at), true
+}
+
+// A source partial record notes that a source answered a search but said its
+// answer holds only part of what it has (an add-on's "incomplete": true). It
+// is kept apart from SearchCoverage, which also counts Ether's own skipped,
+// failed or unfinished lookups.
+type sourcePartialKey struct{}
+
+// WithSourcePartial returns ctx carrying a fresh source partial record for
+// one indexer's answer.
+func WithSourcePartial(ctx context.Context) (context.Context, *atomic.Bool) {
+	p := new(atomic.Bool)
+	return context.WithValue(ctx, sourcePartialKey{}, p), p
+}
+
+// NoteSourcePartial marks the answer on ctx as partial by its source's own
+// report. Without a record it does nothing.
+func NoteSourcePartial(ctx context.Context) {
+	if p, _ := ctx.Value(sourcePartialKey{}).(*atomic.Bool); p != nil {
+		p.Store(true)
+	}
+}

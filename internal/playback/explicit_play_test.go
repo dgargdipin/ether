@@ -125,18 +125,19 @@ func TestDownloadPreparationIsNotExplicitPlay(t *testing.T) {
 	}
 }
 
-// The pre-resolve play probe (the Plex frontend's guess that a play is
-// coming: a queue window read, a detail page revisited) never reads as
-// explicit Play, for a guessed play or the next episode prepared ahead.
-func TestPlayProbeIsNotExplicitPlay(t *testing.T) {
+// Detached metadata probes carry the selected item's Play mark. Guessed
+// plays and preparations for a future episode stay unmarked.
+func TestPlayProbeCarriesExplicitPlay(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		ctx  func(context.Context) context.Context
+		want bool
 	}{
-		{"guessed play", func(ctx context.Context) context.Context { return ctx }},
+		{"guessed play", func(ctx context.Context) context.Context { return ctx }, false},
+		{"selected item", core.WithExplicitPlay, true},
 		{"next episode", func(ctx context.Context) context.Context {
-			return core.WithNextEpisodePreparation(ctx, movie2, nil)
-		}},
+			return core.WithNextEpisodePreparation(core.WithExplicitPlay(ctx), movie2, nil)
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t, []*fakeRelease{mkv("r1", 2<<30, 90*time.Minute)}, []string{"r1"})
@@ -147,8 +148,8 @@ func TestPlayProbeIsNotExplicitPlay(t *testing.T) {
 			_ = h.m.ProbePlayMetadata(tc.ctx(ctx), owner, movieKey, defaultCaps("probe"))
 			waitFor(t, func() bool { marks, _ := r.seen(); return len(marks) > 0 })
 			marks, purposes := r.seen()
-			if marks[0] || purposes[0] != core.IndexerPurposePlayback {
-				t.Fatalf("play probe: explicit Play %v, purpose %v; want unmarked under playback", marks, purposes)
+			if marks[0] != tc.want || purposes[0] != core.IndexerPurposePlayback {
+				t.Fatalf("play probe: explicit Play %v, purpose %v; want %t under playback", marks, purposes, tc.want)
 			}
 		})
 	}

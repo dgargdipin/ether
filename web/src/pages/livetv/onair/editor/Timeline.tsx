@@ -1,6 +1,6 @@
 import { uuid } from "../../../../lib/api";
 import { useEffect, useRef, useState } from "react";
-import { Button, Input, Select, Popover } from "@braedonsaunders/appkit-ui";
+import { Button, Input, Select, Popover, confirmDialog } from "@braedonsaunders/appkit-ui";
 import {
   Play,
   Pause,
@@ -15,7 +15,7 @@ import {
 import { ToolButton } from "./InsertBar";
 import { t } from "../../../../i18n";
 import { studio, type StyleScene, type LibraryAsset } from "../studio-model";
-import { renderScene, type Layer } from "../scene-renderer";
+import { renderScene, type Layer, type SceneBindings } from "../scene-renderer";
 import {
   setKeyframe,
   valueAt,
@@ -25,14 +25,21 @@ import {
   setEase,
   type Ease,
 } from "./keyframes";
-import { applyAnimation, presets, type AnimationPreset } from "./animation-presets";
+import {
+  applyAnimation,
+  bindsAnimationProperty,
+  presets,
+  type AnimationPreset,
+} from "./animation-presets";
 import { SoundLane } from "./SoundLane";
+import { keyframeEasings, soundOffset } from "./studio-validation";
 
 import { onair } from "../model";
 import { LibraryPicker } from "../../library/LibraryPicker";
 type Timed = Layer & { name?: string; start?: number; end?: number };
 export function Timeline(p: {
   scene: StyleScene;
+  bindings?: SceneBindings;
   duration: number;
   time: number;
   playing: boolean;
@@ -41,7 +48,8 @@ export function Timeline(p: {
   onLoopChange?(v: boolean): void;
   rate?: number;
   onRateChange?(v: number): void;
-  onPreviewMixChange?(muted: string[], solo: string): void;
+  previewMix: { muted: string[]; solo: string };
+  onPreviewMixChange(muted: string[], solo: string): void;
   onTime(t: number): void;
   selected: string[];
   onSelect(ids: string[]): void;
@@ -53,9 +61,9 @@ export function Timeline(p: {
     [expanded, setExpanded] = useState<string[]>([]),
     [animateOpen, setAnimateOpen] = useState(false),
     [picker, setPicker] = useState(false),
-    [muted, setMuted] = useState<string[]>([]),
-    [solo, setSolo] = useState(""),
     [error, setError] = useState("");
+  const { muted, solo } = p.previewMix;
+  const keyFocus = useRef<{ layer: string; property: string; time: number } | undefined>(undefined);
   const loop = p.loop ?? localLoop,
     half = p.rate !== undefined ? p.rate === 0.5 : localHalf;
   const edit = (id: string, fn: (l: Timed) => Layer) => {
@@ -68,7 +76,7 @@ export function Timeline(p: {
       document: { ...p.scene.document, layers: visit(p.scene.document.layers) },
     });
   };
-  const snap = (v: number) => {
+  const snap = (v: number, exclude?: number) => {
     const points = [p.time, ...Array.from({ length: Math.ceil(p.duration) + 1 }, (_, i) => i)];
     const visit = (layers: Layer[]) =>
       layers.forEach((l) => {
@@ -78,24 +86,96 @@ export function Timeline(p: {
         if (l.layers) visit(l.layers);
       });
     visit(p.scene.document.layers);
-    const nearest = points.sort((a, b) => Math.abs(a - v) - Math.abs(b - v))[0] ?? v;
+    const nearest =
+      points
+        .filter((point) => point !== exclude)
+        .sort((a, b) => Math.abs(a - v) - Math.abs(b - v))[0] ?? v;
     return Math.max(0, Math.min(p.duration, Math.abs(nearest - v) < 0.12 / zoom ? nearest : v));
   };
-  const drag = (e: React.PointerEvent, initial: number, change: (v: number) => void) => {
+  const drag = (
+    e: React.PointerEvent<HTMLElement>,
+    initial: number,
+    change: (v: number) => void,
+    clickKey?: () => void,
+  ) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
-    const x = e.clientX,
-      width = (e.currentTarget.closest("[data-track]") ??
-        e.currentTarget.parentElement)!.getBoundingClientRect().width;
-    const node = e.currentTarget;
-    node.setPointerCapture(e.pointerId);
-    const move = (event: PointerEvent) =>
-      change(snap(initial + ((event.clientX - x) / width) * p.duration));
-    const end = () => {
-      node.removeEventListener("pointermove", move as EventListener);
-      node.removeEventListener("pointerup", end);
+    const track =
+      e.currentTarget.closest<HTMLElement>("[data-track]") ?? e.currentTarget.parentElement!;
+    const width = track.getBoundingClientRect().width;
+    if (!width) return;
+    const x = e.clientX;
+    const pointerId = e.pointerId;
+    // Key nodes are keyed by time and are replaced while moving. Their track
+    // stays mounted and keeps receiving the captured pointer.
+    const node = clickKey ? track : e.currentTarget;
+    node.setPointerCapture(pointerId);
+    let last = initial;
+    let moved = false;
+    const move = (event: PointerEvent) => {
+      if (event.pointerId !== pointerId) return;
+      moved ||= event.clientX !== x;
+      const next = snap(
+        initial + ((event.clientX - x) / width) * p.duration,
+        clickKey ? initial : undefined,
+      );
+      if (moved && next !== last) {
+        last = next;
+        change(next);
+      }
     };
-    node.addEventListener("pointermove", move as EventListener);
-    node.addEventListener("pointerup", end, { once: true });
+    const clean = () => {
+      node.removeEventListener("pointermove", move);
+      node.removeEventListener("pointerup", finish);
+      node.removeEventListener("pointercancel", clean);
+      node.removeEventListener("lostpointercapture", clean);
+    };
+    const finish = (event: PointerEvent) => {
+      if (event.pointerId !== pointerId) return;
+      if (!moved) clickKey?.();
+      clean();
+    };
+    node.addEventListener("pointermove", move);
+    node.addEventListener("pointerup", finish);
+    node.addEventListener("pointercancel", clean);
+    node.addEventListener("lostpointercapture", clean);
+  };
+  const animate = async (id: AnimationPreset) => {
+    const hasBinding = (layers: Layer[]): boolean =>
+      layers.some(
+        (layer) =>
+          (p.selected.includes(layer.id) && bindsAnimationProperty(layer, id)) ||
+          (layer.layers && hasBinding(layer.layers)),
+      );
+    if (hasBinding(p.scene.document.layers)) {
+      if (
+        !(await confirmDialog({
+          title: t("Use the current value for this animation?"),
+          message: t(
+            "This animation will use the value you see now. The linked control will stop changing it.",
+          ),
+          confirmLabel: t("Continue"),
+        }))
+      )
+        return;
+    }
+    let failed = false;
+    const visit = (layers: Layer[]): Layer[] =>
+      layers.map((layer) => {
+        const next = p.selected.includes(layer.id)
+          ? applyAnimation(layer, id, p.duration, p.bindings)
+          : layer;
+        if (next === layer && p.selected.includes(layer.id)) failed = true;
+        return layer.layers ? { ...next, layers: visit(layer.layers) } : next;
+      });
+    const layers = visit(p.scene.document.layers);
+    if (failed) {
+      setError(t("This animation does not fit the selected layer."));
+      return;
+    }
+    setError("");
+    p.onChange({ ...p.scene, document: { ...p.scene.document, layers } });
+    setAnimateOpen(false);
   };
   const rows = (layers: Layer[], depth = 0): React.ReactNode =>
     layers.map((layer) => {
@@ -229,7 +309,12 @@ export function Timeline(p: {
                   variant="ghost"
                   onClick={() =>
                     edit(l.id, (old) =>
-                      setKeyframe(old, "opacity", p.time, valueAt(old.opacity ?? 1, p.time)),
+                      setKeyframe(
+                        old,
+                        "opacity",
+                        p.time,
+                        valueAt(old.opacity ?? 1, p.time, p.bindings),
+                      ),
                     )
                   }
                 >
@@ -276,6 +361,18 @@ export function Timeline(p: {
                         v.keys.map((k) => (
                           <button
                             key={k[0]}
+                            ref={(node) => {
+                              const focus = keyFocus.current;
+                              if (
+                                node &&
+                                focus?.layer === l.id &&
+                                focus.property === key &&
+                                focus.time === k[0]
+                              ) {
+                                keyFocus.current = undefined;
+                                node.focus();
+                              }
+                            }}
                             className="absolute text-blue-500 touch-none"
                             style={{ left: `${(k[0] / p.duration) * 100}%` }}
                             aria-label={t("Keyframe")}
@@ -284,24 +381,37 @@ export function Timeline(p: {
                               p.onSelect([l.id]);
                             }}
                             onPointerDown={(e) =>
-                              drag(e, k[0], (time) =>
-                                edit(l.id, (old) =>
-                                  moveKeyframe(old, key as keyof Layer, k[0], time),
-                                ),
+                              drag(
+                                e,
+                                k[0],
+                                (time) =>
+                                  edit(l.id, (old) =>
+                                    moveKeyframe(old, key as keyof Layer, k[0], time),
+                                  ),
+                                () => {
+                                  p.onTime(k[0]);
+                                  p.onSelect([l.id]);
+                                },
                               )
                             }
                             onKeyDown={(e) => {
-                              if (e.key === "Delete")
+                              if (e.key === "Delete") {
+                                e.preventDefault();
                                 edit(l.id, (old) => removeKeyframe(old, key as keyof Layer, k[0]));
-                              if (e.key === "ArrowLeft" || e.key === "ArrowRight")
-                                edit(l.id, (old) =>
-                                  moveKeyframe(
-                                    old,
-                                    key as keyof Layer,
-                                    k[0],
-                                    snap(k[0] + (e.key === "ArrowLeft" ? -0.1 : 0.1)),
-                                  ),
+                              }
+                              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                                e.preventDefault();
+                                const step = e.key === "ArrowLeft" ? -0.1 : 0.1;
+                                const time = Math.max(
+                                  0,
+                                  Math.min(p.duration, Math.round((k[0] + step) * 1e9) / 1e9),
                                 );
+                                if (time === k[0]) return;
+                                keyFocus.current = { layer: l.id, property: key, time };
+                                edit(l.id, (old) =>
+                                  moveKeyframe(old, key as keyof Layer, k[0], time),
+                                );
+                              }
                             }}
                             onContextMenu={(e) => {
                               e.preventDefault();
@@ -328,7 +438,7 @@ export function Timeline(p: {
                         )
                       }
                     >
-                      {["linear", "in", "out", "inOut", "back", "elastic", "spring"].map((e) => (
+                      {keyframeEasings.map((e) => (
                         <option key={e} value={e}>
                           {propertyName(e)}
                         </option>
@@ -393,7 +503,7 @@ export function Timeline(p: {
         {
           id: uuid(),
           assetDigest: a.digest,
-          at: p.time,
+          at: soundOffset(p.time, p.duration),
           start: 0,
           end: a.durationMs ? a.durationMs / 1000 : undefined,
           volume: 1,
@@ -465,18 +575,7 @@ export function Timeline(p: {
                 key={id}
                 disabled={!p.selected.length}
                 className="space-y-1 overflow-hidden rounded-lg border border-border p-1 text-[10px] hover:border-primary disabled:opacity-40"
-                onClick={() => {
-                  const visit = (layers: Layer[]): Layer[] =>
-                    layers.map((l) => ({
-                      ...(p.selected.includes(l.id) ? applyAnimation(l, id, p.duration) : l),
-                      layers: l.layers ? visit(l.layers) : undefined,
-                    }));
-                  p.onChange({
-                    ...p.scene,
-                    document: { ...p.scene.document, layers: visit(p.scene.document.layers) },
-                  });
-                  setAnimateOpen(false);
-                }}
+                onClick={() => void animate(id)}
               >
                 <PresetPreview preset={id} />
                 <span className="block pb-1">{presetName(id)}</span>
@@ -542,14 +641,9 @@ export function Timeline(p: {
             const next = muted.includes(sound.id)
               ? muted.filter((id) => id !== sound.id)
               : [...muted, sound.id];
-            setMuted(next);
-            p.onPreviewMixChange?.(next, solo);
+            p.onPreviewMixChange(next, solo);
           }}
-          onSolo={() => {
-            const next = solo === sound.id ? "" : sound.id;
-            setSolo(next);
-            p.onPreviewMixChange?.(muted, next);
-          }}
+          onSolo={() => p.onPreviewMixChange(muted, solo === sound.id ? "" : sound.id)}
           onChange={(s) =>
             p.onChange({
               ...p.scene,

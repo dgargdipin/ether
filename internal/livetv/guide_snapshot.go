@@ -344,6 +344,7 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 			if prior != nil {
 				updated := *prior
 				updated.channel = c
+				updated.channel.stripPlan = prior.channel.stripPlan
 				updated.playbackChannel = refreshSnapshotMetadata(prior.playbackChannel, c)
 				s.publishVirtualGuideEntry(ctx, c.ID, epoch, &updated)
 				if shareableGuide(c) {
@@ -396,6 +397,7 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 		if prior != nil {
 			updated := *prior
 			updated.channel = c
+			updated.channel.stripPlan = prior.channel.stripPlan
 			updated.playbackChannel = refreshSnapshotMetadata(prior.playbackChannel, c)
 			s.publishVirtualGuideEntry(ctx, c.ID, epoch, &updated)
 			if shareableGuide(c) {
@@ -804,6 +806,9 @@ func (s *Service) RefreshGuide(ctx context.Context) error {
 		return ctx.Err()
 	}
 	warm := s.invalidateGuide()
+	if s.recorder != nil {
+		s.recorder.Replan()
+	}
 	if (s.serviceContext() == nil && !warm) || (s.serviceContext() != nil && !s.virtualGuideActive(s.o.Now())) {
 		return nil
 	}
@@ -894,7 +899,7 @@ func (s *Service) ProgrammesSnapshot(ctx context.Context, u *core.User, id strin
 			return nil, errVirtualGuidePreparing
 		}
 		if view == SnapshotTimeline {
-			ps = entry.playback.slice(c.ID, from, until)
+			ps = entry.playback.timelineSlice(c, from, until)
 		} else {
 			ps = s.virtualProgrammes(c, from, until, string(view))
 		}
@@ -955,10 +960,64 @@ func refreshSnapshotMetadata(playback, current Channel) Channel {
 	playback.Favorite = current.Favorite
 	playback.Enabled = current.Enabled
 	playback.Private = current.Private
+	playback.PINLocked = current.PINLocked
+	playback.PINLockedTitles = current.PINLockedTitles
 	playback.Group = current.Group
 	playback.CustomGroup = current.CustomGroup
 	playback.Health = current.Health
 	return playback
+}
+
+// virtualGuideTitleFacts reads the facts used by the guide's content policy.
+func (s *Service) virtualGuideTitleFacts(ctx context.Context, schedules ...[]Programme) (map[core.RatingKey]*core.Title, error) {
+	if s.o.Catalog == nil {
+		return nil, nil
+	}
+	var keys []core.RatingKey
+	seen := make(map[core.RatingKey]bool)
+	for _, schedule := range schedules {
+		for _, p := range schedule {
+			key := p.Item.Key
+			if key != 0 && !seen[key] {
+				keys = append(keys, key)
+				seen[key] = true
+			}
+		}
+	}
+	facts := make(map[core.RatingKey]*core.Title, len(keys))
+	lookup := s.o.Catalog.Get
+	if cached, ok := s.o.Catalog.(interface {
+		CachedGet(context.Context, core.RatingKey) (*core.Title, error)
+		CachedGetMany(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+	}); ok {
+		// A cold guide must not wait for a network refresh for each stored
+		// programme. Batch the normal case, then check misses individually
+		// because CachedGet also handles aliases and individually pinned titles.
+		lookup = cached.CachedGet
+		const batchSize = 400
+		for start := 0; start < len(keys); start += batchSize {
+			batch, err := cached.CachedGetMany(ctx, keys[start:min(start+batchSize, len(keys))])
+			if err != nil {
+				return nil, err
+			}
+			for key, title := range batch {
+				facts[key] = &title
+			}
+		}
+	}
+	for _, key := range keys {
+		if facts[key] != nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if title, err := lookup(ctx, key); err == nil && title != nil {
+			copy := *title
+			facts[key] = &copy
+		}
+	}
+	return facts, ctx.Err()
 }
 
 // buildVirtualGuideSnapshot compiles one channel without publishing it. A pass
@@ -982,6 +1041,26 @@ func (s *Service) buildVirtualSnapshot(ctx context.Context, c Channel, now time.
 			until = now.Add(28*24*time.Hour + time.Hour)
 		}
 		gated := s.guideChannel(ctx, c)
+		// Attaching immutable plans should not affect the decision to share
+		// the raw and graphics render.
+		hasGraphics := !reflect.DeepEqual(c, gated)
+		start, end, insert := guideScheduleBounds(gated, from, until)
+		var err error
+		if timeline || hasGraphics {
+			gated, err = s.channelStripPlan(ctx, gated, start, end, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !timeline {
+			c, err = s.channelStripPlan(ctx, c, from, until, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !timeline && !hasGraphics {
+			gated = c
+		}
 		entry := &virtualGuideSnapshot{channel: c, playbackChannel: gated, recipe: recipe, built: now, from: from, until: until, revision: revision}
 		rawChannel := c
 		if timeline {
@@ -989,8 +1068,7 @@ func (s *Service) buildVirtualSnapshot(ctx context.Context, c Channel, now time.
 		}
 		raw := Schedule(rawChannel, from, until)
 		playback, guide := raw, raw
-		if !timeline && !reflect.DeepEqual(c, gated) {
-			start, end, insert := guideScheduleBounds(gated, from, until)
+		if !timeline && hasGraphics {
 			rundown := Schedule(gated, start, end)
 			playback = rundown
 			if !start.Equal(from) || !end.Equal(until) {
@@ -1003,22 +1081,13 @@ func (s *Service) buildVirtualSnapshot(ctx context.Context, c Channel, now time.
 			rating, enforcement, slate string
 		}
 		tags := map[tagIdentity]*broadcastPolicyTag{}
-		facts := map[core.RatingKey]*core.Title{}
-		loaded := map[core.RatingKey]bool{}
+		facts, err := s.virtualGuideTitleFacts(ctx, raw, playback, guide)
+		if err != nil {
+			return nil, err
+		}
 		for _, ps := range [][]Programme{raw, playback, guide} {
 			for i := range ps {
 				p := ps[i]
-				if p.Item.Key != 0 && !loaded[p.Item.Key] && s.o.Catalog != nil {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					title, err := s.o.Catalog.Get(ctx, p.Item.Key)
-					if err == nil && title != nil {
-						copy := *title
-						facts[p.Item.Key] = &copy
-					}
-					loaded[p.Item.Key] = true
-				}
 				if p.Item.EnforcementRating == "" && facts[p.Item.Key] != nil {
 					t := facts[p.Item.Key]
 					p.Item.EnforcementRating = contentrating.EffectiveEnforcement(t.EnforcementRating, t.ContentRating, t.Adult, t.Keywords)
@@ -1059,6 +1128,7 @@ func (s *Service) buildVirtualSnapshot(ctx context.Context, c Channel, now time.
 	}
 	entry := *shared
 	entry.channel = c
+	entry.channel.stripPlan = shared.channel.stripPlan
 	entry.playbackChannel = refreshSnapshotMetadata(shared.playbackChannel, c)
 	return &entry, nil
 }

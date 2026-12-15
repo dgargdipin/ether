@@ -75,7 +75,7 @@ func TestPlaylistImportMatchesAndReportsHonestly(t *testing.T) {
 	if len(imp.Matched) != 2 || imp.Matched[0].By != "isrc" || imp.Matched[1].By != "title" {
 		t.Fatalf("matched: %+v", imp.Matched)
 	}
-	if len(imp.Unmatched) != 2 || imp.Unmatched[0].Reason != "ambiguous" || len(imp.Unmatched[0].Candidates) != 2 || imp.Unmatched[1].Reason != "not_found" {
+	if len(imp.Unmatched) != 1 || imp.Unmatched[0].Reason != "ambiguous" || len(imp.Unmatched[0].Candidates) != 2 || len(imp.Unresolved) != 1 || imp.Unresolved[0].Reason != "unresolved" {
 		t.Fatalf("unmatched: %+v", imp.Unmatched)
 	}
 	if libs.asked != importMaxAsks {

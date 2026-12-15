@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hlstest"
 )
 
 type spliceLabRunner struct {
@@ -95,22 +98,52 @@ func SpliceFastLab(ctx context.Context, ff, input, dir string, info core.MediaIn
 	b, _ := json.Marshal(timeline)
 	os.WriteFile(filepath.Join(dir, "timeline.json"), b, 0600)
 	playlist := httptest.NewRecorder()
-	hs.ServePlaylist(playlist, httptest.NewRequestWithContext(ctx, "GET", "/index.m3u8", nil))
-	os.WriteFile(filepath.Join(dir, "index.m3u8"), playlist.Body.Bytes(), 0600)
-	if container == ContainerFMP4 {
-		w := httptest.NewRecorder()
-		hs.ServeSegment(w, httptest.NewRequestWithContext(ctx, "GET", "/init.mp4", nil), InitSegment)
-		if w.Code != 200 {
-			return fmt.Errorf("init HTTP%d", w.Code)
-		}
-		os.WriteFile(filepath.Join(dir, "init.mp4"), w.Body.Bytes(), 0600)
+	playlistReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://example.com/index.m3u8", nil)
+	hs.ServePlaylist(playlist, playlistReq)
+	if playlist.Code != http.StatusOK {
+		return fmt.Errorf("playlist HTTP %d", playlist.Code)
 	}
-	for n := first; n < s.total && (limit <= 0 || n < limit); n++ {
+	media, e := hlstest.ParsePlaylist(playlistReq.URL, playlist.Body.Bytes())
+	if e != nil {
+		return e
+	}
+	if e := os.WriteFile(filepath.Join(dir, "index.m3u8"), playlist.Body.Bytes(), 0600); e != nil {
+		return e
+	}
+	next := first
+	mapURI := ""
+	for _, seg := range media.Segments {
+		if seg.Sequence < first || (limit > 0 && seg.Sequence >= limit) {
+			continue
+		}
+		if seg.Gap || seg.Sequence != next {
+			return fmt.Errorf("playlist gap at segment %d", next)
+		}
+		if seg.Map != "" && seg.Map != mapURI {
+			w := httptest.NewRecorder()
+			hs.ServeSegment(w, httptest.NewRequestWithContext(ctx, http.MethodGet, seg.Map, nil), InitSegment)
+			if w.Code != http.StatusOK || w.Body.Len() == 0 {
+				return fmt.Errorf("init HTTP %d bytes %d", w.Code, w.Body.Len())
+			}
+			name := "init.mp4"
+			if mapURI != "" {
+				name = fmt.Sprintf("init-%05d.mp4", seg.Sequence)
+			}
+			if e := os.WriteFile(filepath.Join(dir, name), w.Body.Bytes(), 0600); e != nil {
+				return e
+			}
+			mapURI = seg.Map
+		}
+		u, _ := url.Parse(seg.URI) // validated by the playlist reader
+		n, ok := ParseSegmentName(u.Path)
+		if !ok || n != seg.Sequence {
+			return fmt.Errorf("invalid media URI for segment %d", seg.Sequence)
+		}
 		if e := ctx.Err(); e != nil {
 			return e
 		}
 		w := httptest.NewRecorder()
-		hs.ServeSegment(w, httptest.NewRequestWithContext(ctx, "GET", "/segment", nil), n)
+		hs.ServeSegment(w, httptest.NewRequestWithContext(ctx, http.MethodGet, seg.URI, nil), n)
 		if e := ctx.Err(); e != nil {
 			return e
 		}
@@ -124,6 +157,14 @@ func SpliceFastLab(ctx context.Context, ff, input, dir string, info core.MediaIn
 		if e := os.WriteFile(filepath.Join(dir, segmentFile(n, segmentExt(container))), w.Body.Bytes(), 0600); e != nil {
 			return e
 		}
+		next++
+	}
+	end := s.total
+	if limit > 0 {
+		end = min(end, limit)
+	}
+	if next < end {
+		return fmt.Errorf("playlist is missing segment %d", next)
 	}
 	return nil
 }

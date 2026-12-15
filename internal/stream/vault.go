@@ -53,7 +53,7 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 	}
 	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", key, doc.MetaValue(nzb.MetaEpisode), doc.MetaValue(nzb.MetaMovie), doc.MetaValue(nzb.MetaNonVideo), doc.Password())))
 	id := fmt.Sprintf("vault-%x/%s/%x", digest, feedbackID, sha256.Sum256(target))
-	if rel := e.cachedRelease(id); rel != nil {
+	if rel := e.cachedRelease(id, releaseID, feedbackID); rel != nil {
 		return e.openRelease(ctx, releaseID, feedbackID, rel)
 	}
 	doc.Files = make([]*nzb.File, len(rec.NZB.Files))
@@ -64,6 +64,9 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 		copyFile := *f
 		doc.Files[i] = &copyFile
 	}
+	// Older vault records may have been parsed before every layout had a
+	// representative. Rebuild their fallbacks while holding private File values.
+	nzb.MergeReposts(doc.Files, nzb.RepostRepresentatives(doc.Files))
 	rel := newRelease(e, id, &doc)
 	rel.saved = rec.Layout
 	rel.feedbackID = feedbackID
@@ -88,7 +91,7 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 			return nil, err
 		}
 	}
-	rel = e.retainRelease(rel)
+	rel = e.retainRelease(rel, releaseID, feedbackID)
 	return e.openRelease(ctx, releaseID, feedbackID, rel)
 }
 
@@ -128,6 +131,7 @@ func (r *release) useTargetSlots(view *release) error {
 		selected[pf] = true
 		if pf.file.Obfuscated && !f.Obfuscated && f.Info.Kind != nzb.KindUnknown {
 			pf.file.Name, pf.file.Info, pf.file.Obfuscated = f.Name, f.Info, false
+			r.archives.Store(nil)
 			pf.setName(f.Name)
 		}
 		pf.segBase = v.segBase
@@ -136,6 +140,7 @@ func (r *release) useTargetSlots(view *release) error {
 	if _, ok := r.doc.EpisodeHint(); ok {
 		r.targetFiles = selected
 	}
+	base = max(base, initialSegmentBase(r.doc))
 	for _, pf := range r.files {
 		if !selected[pf] {
 			pf.segBase = base
@@ -200,9 +205,9 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		if n, err := readPlan(ctx, b.e, b.rel, q, prefix[:want], 0, b.prio, b.fo); err == nil && n == want {
 			m.PrefixHash = fmt.Sprintf("%x", sha256.Sum256(prefix[:n]))
 		}
-		info := releaseparse.Parse(path.Base(name))
-		if len(info.Seasons) > 0 && len(info.Episodes) > 0 {
-			m.Season, m.Episode = info.Seasons[0], info.Episodes[0]
+		_, episodes := releaseparse.ParseEpisodeMember(name)
+		if len(episodes) > 0 {
+			m.Season, m.Episode = episodes[0].Season, episodes[0].Episode
 		}
 		for _, x := range snapshot.ext {
 			m.Extents = append(m.Extents, vault.Extent{File: q.vols[x.vol].idx, Offset: x.off, Size: x.size})
@@ -363,7 +368,7 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 		pf.setAssumed(v.Size)
 		head := l.FirstArticles[v.File]
 		if v.Verified && v.File != first.File && len(head) > 0 && len(head) == v.HeadSize && int64(len(head)) <= v.Size {
-			b.e.hot.put(segKey{b.rel.digest, pf.segBase}, &segData{data: head, fileSize: v.Size})
+			b.e.putHot(b.rel, segKey{b.rel.digest, pf.segBase}, &segData{data: head, fileSize: v.Size})
 		}
 	}
 	if err := b.rel.verifyPar2(ctx, p, b.prio, b.fo, false); err != nil {

@@ -1,16 +1,19 @@
 package frontend
 
 import (
+	"cmp"
 	"context"
 	crand "crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"hash/fnv"
 	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +25,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/langtag"
 	plexmeta "github.com/braedonsaunders/ether/internal/plexmeta"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/trackmatch"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
@@ -37,6 +41,13 @@ type AccessPolicy interface {
 
 // TitleAllowed applies the mandatory content guards and the owner's policy.
 func TitleAllowed(policy AccessPolicy, viewer *core.User, title *core.Title) bool {
+	return TitleAllowedContext(context.Background(), policy, viewer, title)
+}
+
+// TitleAllowedContext applies the mandatory content guards and the owner's
+// policy using ctx when the policy supports context-aware checks (such as
+// request cancellation or an Arr library visibility scope).
+func TitleAllowedContext(ctx context.Context, policy AccessPolicy, viewer *core.User, title *core.Title) bool {
 	if title == nil || title.Adult {
 		return false
 	}
@@ -46,7 +57,30 @@ func TitleAllowed(policy AccessPolicy, viewer *core.User, title *core.Title) boo
 			return false
 		}
 	}
-	return policy == nil || policy.Allowed(viewer, title)
+	if policy == nil {
+		return true
+	}
+	if scoped, ok := policy.(interface {
+		AllowedInContext(context.Context, *core.User, *core.Title) bool
+	}); ok {
+		return scoped.AllowedInContext(ctx, viewer, title)
+	}
+	return policy.Allowed(viewer, title)
+}
+
+// PlaybackRatingBlocked checks the viewer's rating ceiling, including an inherited show rating.
+func PlaybackRatingBlocked(ctx context.Context, viewer *core.User, title *core.Title, get func(context.Context, core.RatingKey) (*core.Title, error)) bool {
+	if viewer == nil || viewer.MaxContentRating == "" || title == nil {
+		return false
+	}
+	if !TitleAllowed(nil, viewer, title) && !title.Adult {
+		return true
+	}
+	if title.ShowKey != 0 && get != nil {
+		show, err := get(ctx, title.ShowKey)
+		return err == nil && show != nil && !show.Adult && !TitleAllowed(nil, viewer, show)
+	}
+	return false
 }
 
 // SectionAllowed applies a viewer's library restrictions to an existing section.
@@ -66,8 +100,11 @@ func SectionAllowed(viewer *core.User, id int) bool {
 // Visibility applies content, library and inherited show restrictions. The
 // section lookup returns false for media types with no configured library.
 type Visibility struct {
-	Policy          AccessPolicy
-	SectionFor      func(core.MediaType) (int, bool)
+	Policy     AccessPolicy
+	SectionFor func(core.MediaType) (int, bool)
+	// TitleScope, when set, replaces the type-based section check and can
+	// supply the library scope used when evaluating title policy.
+	TitleScope      func(context.Context, *core.User, *core.Title) (context.Context, bool)
 	GetTitle        func(context.Context, core.RatingKey) (*core.Title, error)
 	FilterAvailable func(context.Context, []core.Title) []core.Title
 	// JudgedOnFacts returns, for one request, whether FilterAvailable judges
@@ -104,48 +141,82 @@ func (v Visibility) FactJudge(ctx context.Context) (func(core.Title) bool, bool)
 }
 
 func (v Visibility) TitleAllowed(viewer *core.User, title *core.Title) bool {
-	if !TitleAllowed(v.Policy, viewer, title) {
-		return false
+	return v.TitleAllowedContext(context.Background(), viewer, title)
+}
+
+func (v Visibility) TitleAllowedContext(ctx context.Context, viewer *core.User, title *core.Title) bool {
+	ctx, ok := v.titleScope(ctx, viewer, title)
+	return ok && TitleAllowedContext(ctx, v.Policy, viewer, title)
+}
+
+func (v Visibility) titleScope(ctx context.Context, viewer *core.User, title *core.Title) (context.Context, bool) {
+	if title == nil {
+		return ctx, false
+	}
+	if v.TitleScope != nil {
+		return v.TitleScope(ctx, viewer, title)
 	}
 	if v.SectionFor == nil {
-		return true
+		return ctx, true
+	}
+	if title.Key.IsLocalPersonalKey() && title.LibraryID > 0 {
+		return ctx, SectionAllowed(viewer, int(title.LibraryID))
 	}
 	id, ok := v.SectionFor(title.Type)
 	if !ok {
 		switch title.Type {
 		case core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode:
-			return false
+			return ctx, false
 		}
 	}
-	return !ok || SectionAllowed(viewer, id)
+	return ctx, !ok || SectionAllowed(viewer, id)
 }
 
 // Playable checks inherited show policy without requiring discovery evidence.
 func (v Visibility) Playable(ctx context.Context, viewer *core.User, title *core.Title) bool {
-	ctx = core.WithCatalogViewer(ctx, viewer)
-	if !v.TitleAllowed(viewer, title) {
-		return false
-	}
-	if title.ShowKey == 0 {
-		return true
-	}
-	if v.GetTitle == nil {
-		return false
-	}
-	show, err := v.GetTitle(ctx, title.ShowKey)
-	return err == nil && v.TitleAllowed(viewer, show)
+	ok, _ := v.PlayableResult(ctx, viewer, title)
+	return ok
+}
+
+// PlayableResult also reports an unavailable parent lookup.
+func (v Visibility) PlayableResult(ctx context.Context, viewer *core.User, title *core.Title) (bool, error) {
+	return v.titleVisible(ctx, viewer, title, false)
 }
 
 // Visible includes availability in addition to the playback policy.
 func (v Visibility) Visible(ctx context.Context, viewer *core.User, title *core.Title) bool {
+	ok, _ := v.VisibleResult(ctx, viewer, title)
+	return ok
+}
+
+// VisibleResult also reports an unavailable parent lookup.
+func (v Visibility) VisibleResult(ctx context.Context, viewer *core.User, title *core.Title) (bool, error) {
+	return v.titleVisible(ctx, viewer, title, true)
+}
+
+func (v Visibility) titleVisible(ctx context.Context, viewer *core.User, title *core.Title, checkAvailability bool) (bool, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	if !v.TitleAllowed(viewer, title) {
-		return false
+	ctx, ok := v.titleScope(ctx, viewer, title)
+	if !ok || !TitleAllowedContext(ctx, v.Policy, viewer, title) {
+		return false, nil
 	}
-	if len(v.Available(ctx, viewer, []core.Title{*title})) == 0 {
-		return false
+	if checkAvailability && len(v.Available(ctx, viewer, []core.Title{*title})) == 0 {
+		return false, nil
 	}
-	return v.Playable(ctx, viewer, title)
+	if title.ShowKey == 0 {
+		return true, nil
+	}
+	if v.GetTitle == nil {
+		return false, nil
+	}
+	show, err := v.GetTitle(ctx, title.ShowKey)
+	if errors.Is(err, core.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v.TitleAllowedContext(ctx, viewer, show), nil
 }
 
 // RowTitle checks policy for entries already selected from a trusted row.
@@ -160,18 +231,32 @@ func (v Visibility) RowTitle(ctx context.Context, viewer *core.User, title *core
 // Available filters discovery evidence, retaining a viewer's open sources.
 // Callers must separately enforce title policy.
 func (v Visibility) Available(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
-	if policy, ok := v.Policy.(interface {
-		DiscoveryAllowed(*core.User, *core.Title) bool
-	}); ok && !core.DiscoveryRulesWaived(ctx) {
-		out := make([]core.Title, 0, len(titles))
-		for _, title := range titles {
-			if policy.DiscoveryAllowed(viewer, &title) {
-				out = append(out, title)
+	if !core.DiscoveryRulesWaived(ctx) {
+		var allowed func(*core.User, *core.Title) bool
+		if policy, ok := v.Policy.(interface {
+			DiscoveryAllowed(*core.User, *core.Title) bool
+		}); ok {
+			allowed = policy.DiscoveryAllowed
+		}
+		if scope, scoped := core.LibraryVisibilityScope(ctx); scoped {
+			if policy, ok := v.Policy.(interface {
+				DiscoveryAllowedInLibrary(core.Filter, *core.User, *core.Title) bool
+			}); ok {
+				allowed = func(viewer *core.User, title *core.Title) bool {
+					return policy.DiscoveryAllowedInLibrary(scope, viewer, title)
+				}
 			}
 		}
-		titles = out
+		if allowed != nil {
+			out := make([]core.Title, 0, len(titles))
+			for _, title := range titles {
+				if allowed(viewer, &title) {
+					out = append(out, title)
+				}
+			}
+			titles = out
+		}
 	}
-
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if v.FilterAvailable == nil {
 		return titles
@@ -255,9 +340,14 @@ func (v Visibility) UpcomingItems(ctx context.Context, viewer *core.User, items 
 
 // TitlesAllowed filters the title/section guard without discovery filtering.
 func (v Visibility) TitlesAllowed(viewer *core.User, titles []core.Title) []core.Title {
+	return v.TitlesAllowedContext(context.Background(), viewer, titles)
+}
+
+// TitlesAllowedContext filters the title/section guard using ctx.
+func (v Visibility) TitlesAllowedContext(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
 	out := make([]core.Title, 0, len(titles))
 	for i := range titles {
-		if v.TitleAllowed(viewer, &titles[i]) {
+		if v.TitleAllowedContext(ctx, viewer, &titles[i]) {
 			out = append(out, titles[i])
 		}
 	}
@@ -417,6 +507,7 @@ type PlayQueue struct {
 	BaseOffset       int         // items preceding Items[0] when windowed to PlaylistExpandLimit
 	TailCount        int         // items following Items[len-1] when windowed to PlaylistExpandLimit
 	Shuffled         bool
+	ShuffleSeed      uint64 // seed for a stored playlist shuffle
 	SourceURI        string
 	PlaylistID       core.RatingKey
 	PlaylistTitle    string
@@ -447,6 +538,7 @@ type storedQueue struct {
 	BaseOffset    int            `json:"baseOffset,omitempty"`
 	TailCount     int            `json:"tailCount,omitempty"`
 	Shuffled      bool           `json:"shuffled,omitempty"`
+	ShuffleSeed   uint64         `json:"shuffleSeed,omitempty"`
 	SourceURI     string         `json:"sourceURI,omitempty"`
 	PlaylistID    core.RatingKey `json:"playlistID,omitempty"`
 	PlaylistTitle string         `json:"playlistTitle,omitempty"`
@@ -476,7 +568,7 @@ func fromStored(items []storedItem) []QueueItem {
 
 func EncodeQueue(q *PlayQueue) (string, error) {
 	b, err := json.Marshal(storedQueue{ClientID: q.ClientID, Items: toStored(q.Items), Original: toStored(q.Original),
-		Selected: q.Selected, BaseOffset: q.BaseOffset, TailCount: q.TailCount, Shuffled: q.Shuffled, SourceURI: q.SourceURI, PlaylistID: q.PlaylistID,
+		Selected: q.Selected, BaseOffset: q.BaseOffset, TailCount: q.TailCount, Shuffled: q.Shuffled, ShuffleSeed: q.ShuffleSeed, SourceURI: q.SourceURI, PlaylistID: q.PlaylistID,
 		PlaylistTitle: q.PlaylistTitle, Version: q.Version, LastAdded: q.LastAdded, LiveSession: q.LiveSession})
 	return string(b), err
 }
@@ -486,10 +578,83 @@ func DecodeQueue(id, userID, rev, updated int64, data string) (*PlayQueue, error
 	if err := json.Unmarshal([]byte(data), &sq); err != nil {
 		return nil, err
 	}
-	return &PlayQueue{ID: id, UserID: userID, ClientID: sq.ClientID, Items: fromStored(sq.Items),
-		Original: fromStored(sq.Original), Selected: sq.Selected, BaseOffset: sq.BaseOffset, TailCount: sq.TailCount, Shuffled: sq.Shuffled, SourceURI: sq.SourceURI,
+	q := &PlayQueue{ID: id, UserID: userID, ClientID: sq.ClientID, Items: fromStored(sq.Items),
+		Original: fromStored(sq.Original), Selected: sq.Selected, BaseOffset: sq.BaseOffset, TailCount: sq.TailCount, Shuffled: sq.Shuffled, ShuffleSeed: sq.ShuffleSeed, SourceURI: sq.SourceURI,
 		PlaylistID: sq.PlaylistID, PlaylistTitle: sq.PlaylistTitle, Version: sq.Version, LastAdded: sq.LastAdded, LiveSession: sq.LiveSession,
-		UpdatedAt: time.UnixMilli(updated), Rev: rev}, nil
+		UpdatedAt: time.UnixMilli(updated), Rev: rev}
+	q.repairAddedAnchor()
+	return q, nil
+}
+
+// InsertQueueItems uses occurrence IDs so repeated keys can appear in
+// independent positions in both the active queue and the unshuffled order.
+func (p *PlayQueue) InsertQueueItems(items []QueueItem, next bool) {
+	if len(items) == 0 {
+		return
+	}
+	items = slices.Clone(items)
+	for i := range items {
+		items[i].Added = true
+	}
+	selected := p.selectedItemID()
+	p.Items = insertQueueItems(p.Items, selected, items, next)
+	if p.Shuffled {
+		p.Original = insertQueueItems(p.Original, selected, items, next)
+	}
+	if !next {
+		p.LastAdded = items[len(items)-1].ID
+	}
+	p.Version++
+}
+
+func (p *PlayQueue) selectedItemID() int64 {
+	if p.Selected >= 0 && p.Selected < len(p.Items) {
+		return p.Items[p.Selected].ID
+	}
+	return 0
+}
+
+func insertQueueItems(order []QueueItem, selected int64, items []QueueItem, next bool) []QueueItem {
+	at := QueueItemIndex(order, selected) + 1
+	if !next {
+		for at < len(order) && order[at].Added {
+			at++
+		}
+	}
+	return slices.Insert(order, at, items...)
+}
+
+func queuedAfterSelection(p *PlayQueue) []QueueItem {
+	start := min(len(p.Items), max(0, p.Selected+1))
+	end := start
+	for end < len(p.Items) && p.Items[end].Added {
+		end++
+	}
+	return p.Items[start:end]
+}
+
+// ShufflePlaylistWindow handles playlist sources that already provide all
+// their members in memory.
+func ShufflePlaylistWindow(pl *Playlist, start RatingKey, seed uint64, limit int) (*Playlist, []int, int, error) {
+	return core.ShufflePlaylistWindow(pl, start, seed, limit)
+}
+
+// StartPlaylistShuffle records the original order of the materialized
+// occurrences. The visible items are already in seeded playlist order.
+func (p *PlayQueue) StartPlaylistShuffle(seed uint64, ordinals []int) {
+	indices := make([]int, len(ordinals))
+	for i := range indices {
+		indices[i] = i
+	}
+	slices.SortFunc(indices, func(a, b int) int { return cmp.Compare(ordinals[a], ordinals[b]) })
+	p.Original = make([]QueueItem, len(indices))
+	for i, index := range indices {
+		p.Original[i] = p.Items[index]
+	}
+	p.Selected = 0
+	p.ShuffleSeed = seed
+	p.Shuffled = true
+	p.Version++
 }
 
 func ShuffleQueue(p *PlayQueue) {
@@ -498,11 +663,13 @@ func ShuffleQueue(p *PlayQueue) {
 	}
 	p.Original = append([]QueueItem(nil), p.Items...)
 	sel := p.Items[p.Selected]
-	rest := append(append([]QueueItem(nil), p.Items[:p.Selected]...), p.Items[p.Selected+1:]...)
+	queued := queuedAfterSelection(p)
+	rest := append(slices.Clone(p.Items[:p.Selected]), p.Items[p.Selected+1+len(queued):]...)
 	rand.Shuffle(len(rest), func(i, j int) { rest[i], rest[j] = rest[j], rest[i] })
-	p.Items = append([]QueueItem{sel}, rest...)
+	p.Items = append(append([]QueueItem{sel}, queued...), rest...)
 	p.Selected = 0
 	p.Shuffled = true
+	p.ShuffleSeed = 0
 	p.Version++
 }
 
@@ -510,39 +677,32 @@ func UnshuffleQueue(p *PlayQueue) {
 	if !p.Shuffled {
 		return
 	}
-	var sel int64
-	if p.Selected >= 0 && p.Selected < len(p.Items) {
-		// Removing every item leaves no selection to restore.
-		sel = p.Items[p.Selected].ID
-	}
-	present := map[int64]bool{}
+	sel := p.selectedItemID()
+	queued := queuedAfterSelection(p)
+	present := make(map[int64]QueueItem, len(p.Items))
 	for _, it := range p.Items {
-		present[it.ID] = true
+		present[it.ID] = it
 	}
-	var restored []QueueItem
+	for _, it := range queued {
+		delete(present, it.ID)
+	}
+	var original, missing []QueueItem
 	for _, it := range p.Original {
-		if present[it.ID] {
-			restored = append(restored, it)
+		if current, ok := present[it.ID]; ok {
+			original = append(original, current)
 			delete(present, it.ID)
 		}
 	}
 	// Older cleared queues may be missing the playing item from Original.
-	// Keep it before the items subsequently added Up Next.
-	var missing []QueueItem
 	for _, it := range p.Items {
-		if present[it.ID] {
+		if _, ok := present[it.ID]; ok {
 			missing = append(missing, it)
 		}
 	}
-	if len(missing) > 0 {
-		restored = append(missing, restored...)
-	}
-	p.Items, p.Original, p.Shuffled = restored, nil, false
-	for i, it := range p.Items {
-		if it.ID == sel {
-			p.Selected = i
-		}
-	}
+	restored := append(missing, original...)
+	p.Items = insertQueueItems(restored, sel, queued, true)
+	p.Original, p.Shuffled, p.ShuffleSeed = nil, false, 0
+	p.Selected = QueueItemIndex(p.Items, sel)
 	p.Version++
 }
 
@@ -584,22 +744,24 @@ type DownloadItem struct {
 	// previous Run's.
 	Run int64
 
-	Path          string
-	Size          int64
-	ReadyAt       time.Time
-	VideoCodec    string
-	AudioCodec    string
-	Duration      time.Duration
-	Bandwidth     int // requested maxVideoBitrate, kbps
-	Burn          bool
-	LimitReserved bool // AdmitDownload inserted a fresh usage row for this item
+	Path       string
+	Size       int64
+	ReadyAt    time.Time
+	VideoCodec string
+	AudioCodec string
+	Duration   time.Duration
+	Bandwidth  int // requested maxVideoBitrate, kbps
+	Burn       bool
+	Booking    core.DownloadBooking
 }
 
 type DownloadQueue struct {
-	ID       int64
-	UserID   int64
-	ClientID string
-	Items    []*DownloadItem
+	// Admission serializes queue edits while quota is checked outside the store lock.
+	Admission sync.Mutex
+	ID        int64
+	UserID    int64
+	ClientID  string
+	Items     []*DownloadItem
 }
 
 type DownloadStart struct {
@@ -627,7 +789,7 @@ type VariantRef struct {
 
 // StartHintKey names one remembered fallback. A title Key is the Dolby
 // Vision HDR10-base hint for that title; a zero Key is client-wide: this
-// viewer's client stalled on surround audio copied into segmented output.
+// viewer's client stalled on surround audio in segmented output.
 type StartHintKey struct {
 	UserID   int64
 	ClientID string
@@ -745,13 +907,20 @@ func (q *PlayQueue) Snapshot() PlayQueue {
 	return cp
 }
 
-// writePlayQueue renders a queue window around the selected item.
+// ReanchorAdded refreshes the explicit append anchor after reordering.
 func (q *PlayQueue) ReanchorAdded() {
 	if q.LastAdded == 0 {
 		return
 	}
 	for i := max(0, q.Selected+1); i < len(q.Items) && q.Items[i].Added; i++ {
 		q.LastAdded = q.Items[i].ID
+	}
+	q.repairAddedAnchor()
+}
+
+func (q *PlayQueue) repairAddedAnchor() {
+	if q.LastAdded != 0 && QueueItemIndex(q.Items, q.LastAdded) < 0 {
+		q.LastAdded = 0
 	}
 }
 
@@ -813,7 +982,13 @@ func (t *BindingTable[R]) Put(e *Binding[R]) {
 		if old.UserID != e.UserID || old.ClientID != e.ClientID {
 			return
 		}
-		e.StreamToken = old.StreamToken
+		// A client may reuse a public ID for another item. Capabilities from
+		// the earlier playlist must not authorize the new item's stream.
+		if old.Key == 0 || e.Key == 0 || old.Key == e.Key {
+			e.StreamToken = old.StreamToken
+		} else {
+			e.StreamToken = ""
+		}
 		e.LocalOnly = e.LocalOnly || old.LocalOnly
 	}
 	if e.LocalOnly {
@@ -987,6 +1162,7 @@ type StartGuard interface {
 
 // PlayQueues is the play-queue store.
 type PlayQueues interface {
+	Close(context.Context) error
 	Preallocate(keys []core.RatingKey) ([]QueueItem, error)
 	CreateWith(userID int64, clientID string, keys []core.RatingKey, now time.Time, fn func(q *PlayQueue)) (PlayQueue, error)
 	With(id, userID int64, now time.Time, fn func(q *PlayQueue)) (PlayQueue, bool)
@@ -1002,7 +1178,7 @@ type PlayQueues interface {
 	Persistent() bool
 	Len() int
 	FollowingPlayable(userID int64, key core.RatingKey, playable func(core.RatingKey) bool) core.RatingKey
-	TimelineQueue(user int64, client string, key core.RatingKey, raw string, present bool) core.RatingKey
+	TimelineQueue(user int64, client string, key core.RatingKey, raw string, present bool) (core.RatingKey, int64)
 	ActiveQueueRole(userID int64, clientID string, key core.RatingKey, maxAge time.Duration) (role int, previous core.RatingKey, itemID int64)
 }
 
@@ -1016,13 +1192,14 @@ type VersionFlows interface {
 type DownloadQueueStore interface {
 	QueueFor(UserID int64, ClientID string, create bool) *DownloadQueue
 	QueueByID(ID, UserID int64, ClientID string) *DownloadQueue
-	Add(q *DownloadQueue, u *core.User, t core.Title, caps core.ClientCaps, burn bool, admit func() (reserved bool, refusal string)) *DownloadItem
+	Add(q *DownloadQueue, u *core.User, t core.Title, caps core.ClientCaps, burn bool, admit func() (booking core.DownloadBooking, refusal string)) *DownloadItem
 	StartReady(ctx context.Context, perUser int, allowed func(*core.User) bool) []DownloadStart
 	FinishRun(*DownloadItem)
 	Expire(now time.Time, expiry time.Duration) []string
 	StopForRestart()
 	Remove(q *DownloadQueue, ids []int64) []*DownloadItem
-	Restart(q *DownloadQueue, ids []int64, release func(string))
+	BeginRestart(q *DownloadQueue, ids []int64) (items []*DownloadItem, paths []string, conflict bool)
+	FinishRestart(it *DownloadItem, booking core.DownloadBooking, refusal string)
 	CancelItem(it *DownloadItem) string
 	Fail(ctx context.Context, it *DownloadItem, message string)
 	Lock()
@@ -1102,6 +1279,11 @@ type SegmentedEncoder interface {
 	StartSegmentedHLS(ctx context.Context, viewer *core.User, playID, id string, req core.HLSRequest) (core.HLSSession, error)
 	SegmentedHLSSession(id string) (core.HLSSession, bool)
 	StopSegmentedHLS(id string) bool
+}
+
+// MediaOwnerLiveness reports whether the playback binding still owns an output.
+type MediaOwnerLiveness interface {
+	MediaOwnerAlive() bool
 }
 
 // EncoderRetirer begins retirement of a specific output instance. A successful
@@ -1277,25 +1459,16 @@ func StreamServeFrom(ctx context.Context) (remote bool, format string) {
 	return v.remote, v.format
 }
 
-// HLSDecision applies the v39 start-time decision rules. A client may reject
-// direct play after its initial decision; in that case reconsider is called
-// before selecting the segmented output. forcedStream, when supplied, applies
-// adapter output constraints only when a still-direct decision is forced to HLS.
-func HLSDecision(dec core.Decision, allowDirect bool, reconsider func() core.Decision, forcedStream func(core.Decision) core.Decision) core.Decision {
-	if dec.Kind == core.DecisionDirectPlay && !allowDirect {
-		dec = reconsider()
-	}
+// OutputDecision reuses a decision for the same delivery target. An original
+// file decision must be negotiated against the output player before conversion.
+func OutputDecision(dec core.Decision, reconsider func() core.Decision) core.Decision {
 	if dec.Kind == core.DecisionDirectPlay {
-		dec.Kind, dec.VideoCopy, dec.AudioCopy, dec.Container = core.DecisionRemux, true, true, "mpegts"
-		if forcedStream != nil {
-			dec = forcedStream(dec)
-		}
-	}
-	if dec.Container == "" {
-		dec.Container = "mpegts"
+		return reconsider()
 	}
 	return dec
 }
+
+var OutputStopped = core.OutputStopped
 
 // NotifyTranscodeActivity forwards timeline state to an active output. It is
 // deliberately a no-op for transcoders and outputs without this capability.
@@ -1426,6 +1599,12 @@ type ExtrasSource interface {
 	List(context.Context, *core.Title, string) ([]ExtraClip, error)
 }
 
+// CinemaReadiness is an optional ExtrasSource capability: it reports whether
+// a trailer can be served now, so cinema intros only queue playable clips.
+type CinemaReadiness interface {
+	CinemaReady(context.Context, core.RatingKey) bool
+}
+
 // FamiliarSource is a watch-state store that can report a viewer's
 // history with titles (state.State).
 type FamiliarSource interface {
@@ -1529,24 +1708,34 @@ func (a HomeAssembly[P]) Rows(hubs []core.Hub, includeContinue, promotedOnly, in
 // AssemblePostPlay retains next-up, personal picks and related row ordering.
 // Rendering runs at each original boundary, before fetching the next source.
 func AssemblePostPlay[P any](ctx context.Context, selection PostPlaySelection, viewer *core.User, key core.RatingKey, count int,
-	next func() (core.RatingKey, P, bool), picks func(PostPlayRow) (P, bool), render func(core.Hub) P) ([]P, error) {
+	next func() (core.RatingKey, P, bool), picks func(context.Context, PostPlayRow) (P, bool), render func(context.Context, core.Hub) (P, bool)) ([]P, error) {
 	var out []P
 	seen := map[core.RatingKey]bool{key: true}
 	if key, row, ok := next(); ok {
 		out = append(out, row)
 		seen[key] = true
 	}
+	ctx, cancel := core.WithDetailEnrichment(ctx)
+	defer cancel()
 	if row := selection.Row(ctx, viewer, count, seen); len(row.Items) > 0 {
-		if projected, ok := picks(row); ok {
+		if projected, ok := picks(ctx, row); ok && ctx.Err() == nil {
 			out = append(out, projected)
 		}
+	}
+	if ctx.Err() != nil {
+		return out, nil
 	}
 	related, err := selection.RelatedRows(ctx, viewer, count, seen)
 	if err != nil {
 		return out, err
 	}
 	for _, row := range related {
-		out = append(out, render(row))
+		if ctx.Err() != nil {
+			break
+		}
+		if projected, ok := render(ctx, row); ok && ctx.Err() == nil {
+			out = append(out, projected)
+		}
 	}
 	return out, nil
 }
@@ -1648,6 +1837,7 @@ type Continue interface {
 
 // ContinueOptions configures a Continue selector.
 type ContinueOptions struct {
+	PreloadRatings     func(context.Context, *core.User, []core.Title) context.Context
 	ShowOnDeck         func(context.Context, core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
 	PrepareShowOnDeck  func(context.Context, []core.RatingKey)
 	PrefetchTitles     func(context.Context, []core.RatingKey)
@@ -1703,12 +1893,13 @@ type ScopedCollection interface {
 
 // ScopedCollectionOptions configures a ScopedCollection.
 type ScopedCollectionOptions struct {
-	Collections  core.Collections
-	Visibility   Visibility
-	Now          func() time.Time
-	Unrestricted func(*core.User) bool
-	TitleAllowed func(*core.User, *core.Title) bool
-	Openable     func(context.Context, *core.User, []core.Title) []core.Title
+	Collections    core.Collections
+	Visibility     Visibility
+	Now            func() time.Time
+	Unrestricted   func(*core.User) bool
+	TitleAllowed   func(context.Context, *core.User, *core.Title) bool
+	PreloadRatings func(context.Context, *core.User, []core.Title) context.Context
+	Openable       func(context.Context, *core.User, []core.Title) []core.Title
 }
 
 // PlaylistSelection reads and expands playlists.
@@ -1754,11 +1945,13 @@ type DiscoverySelectionOptions struct {
 	Unrestricted func(*core.User) bool
 }
 
+type AudioProcessing = trackprefs.AudioProcessing
+
 // TrackPreferenceSelector applies persisted track choices beneath explicit
 // client choices. (TrackPreferences in this package is the values struct.)
 type TrackPreferenceSelector interface {
 	Select(ctx context.Context, viewer *core.User, key core.RatingKey, info core.MediaInfo, original string, selected TrackSelection) (TrackSelection, error)
-	AudioFilters(ctx context.Context, viewer *core.User, info core.MediaInfo, selected TrackSelection) ([]string, error)
+	AudioFilters(ctx context.Context, viewer *core.User, info core.MediaInfo, selected TrackSelection, processing ...AudioProcessing) ([]string, error)
 	SelectScoped(ctx context.Context, viewer *core.User, key core.RatingKey, info core.MediaInfo, original string, scope TrackScope, selected TrackSelection, scopedError func(error)) (TrackSelection, error)
 	ScopedLimits(ctx context.Context, viewer *core.User, scope TrackScope, opts core.DecideOptions) (core.DecideOptions, error)
 }
@@ -1896,6 +2089,9 @@ func AudioPositionForLanguage(info core.MediaInfo, lang string) int {
 
 // PickAudio selects an audio stream position, or -1 when none exists.
 func PickAudio(info core.MediaInfo, langs []string) int {
+	if info.PreferredAudioLanguage != "" {
+		langs = append([]string{info.PreferredAudioLanguage}, langs...)
+	}
 	// A wanted language heard only as commentary/AD is kept as a last
 	// resort: any main track (default-flagged first) plays before it.
 	wantedNonMain := -1
@@ -1910,10 +2106,15 @@ func PickAudio(info core.MediaInfo, langs []string) int {
 				continue
 			}
 			tier := langtag.MatchTier(lang, st.Language)
+			if lang == info.PreferredAudioLanguage {
+				for _, tag := range trackmatch.Describe(st).Languages {
+					tier = max(tier, langtag.MatchTier(lang, tag))
+				}
+			}
 			if tier == 0 {
 				continue
 			}
-			penalized := langtag.TrackRole(st.Title, st.Commentary, st.VisualImpaired) != langtag.RoleMain
+			penalized := trackmatch.AudioRole(st) != langtag.RoleMain
 			if best < 0 || (!penalized && bestPenalized) || (penalized == bestPenalized && tier > bestTier) {
 				best, bestTier, bestPenalized = i, tier, penalized
 			}
@@ -1930,7 +2131,7 @@ func PickAudio(info core.MediaInfo, langs []string) int {
 		if st.Type != "audio" {
 			continue
 		}
-		penalized := langtag.TrackRole(st.Title, st.Commentary, st.VisualImpaired) != langtag.RoleMain
+		penalized := trackmatch.AudioRole(st) != langtag.RoleMain
 		if st.Default && !penalized {
 			return i
 		}
@@ -1951,11 +2152,6 @@ func PickAudio(info core.MediaInfo, langs []string) int {
 }
 
 // ResolveSubtitle maps a stored choice onto a stream position, or -1.
-// The choice is language, codec, and source (sidecar URL, or embedded
-// versus external). A matching track at a new index beats whatever now
-// sits in the old slot: variant lists reorder, and that slot is not the
-// track the viewer picked. Among equally scored tracks, the issued position
-// wins if it still matches, otherwise the first match wins.
 func ResolveSubtitle(want *core.StreamInfo, pos int, info core.MediaInfo) int {
 	if want == nil {
 		if pos >= 0 && pos < len(info.Streams) && info.Streams[pos].Type == "subtitle" {
@@ -1963,109 +2159,26 @@ func ResolveSubtitle(want *core.StreamInfo, pos int, info core.MediaInfo) int {
 		}
 		return -1
 	}
-	if want.Language == "" && want.ExternalURL == "" {
-		if pos >= 0 && pos < len(info.Streams) && info.Streams[pos].Type == "subtitle" && info.Streams[pos].Index == want.Index {
-			return pos
-		}
-		return -1
-	}
-	best, bestScore := -1, 0
-	for i, st := range info.Streams {
-		if st.Type != "subtitle" {
-			continue
-		}
-		score := subtitleIdentityScore(*want, st)
-		if score == 0 {
-			continue
-		}
-		if i == pos {
-			score++
-		}
-		if score > bestScore {
-			best, bestScore = i, score
-		}
-	}
-	return best
+	identity := *want
+	identity.Type = "subtitle"
+	return trackmatch.Best(info.Streams, identity, trackmatch.Options{Position: pos, RequireUnknownSlot: true}).Position
 }
 
-// subtitleIdentityScore ranks how well st is the chosen subtitle. A sidecar
-// URL is the source. Otherwise language is required, and the same codec and
-// the same source kind (embedded or external) outrank a forced-flag or
-// position tie.
-func subtitleIdentityScore(want, st core.StreamInfo) int {
-	if want.ExternalURL != "" && st.External && st.ExternalURL == want.ExternalURL {
-		return 1000
-	}
-	if !sameTrackLanguage(st.Language, want.Language) {
-		return 0
-	}
-	n := 10
-	if subtitleCodec(want.Codec) != "" && subtitleCodec(st.Codec) == subtitleCodec(want.Codec) {
-		n += 40
-	}
-	if st.External == want.External {
-		n += 20
-	}
-	if st.Forced == want.Forced {
-		n += 4
-	}
-	return n
+// DescribeTrack exposes the host's effective track metadata to frontends.
+func DescribeTrack(stream core.StreamInfo) trackmatch.EffectiveTrack {
+	return trackmatch.Describe(stream)
 }
 
-func subtitleCodec(c string) string {
-	c = strings.ToLower(c)
-	if c == "subrip" {
-		return "srt"
-	}
-	return c
+// IsPartialSubtitle reports forced or signs-only subtitles.
+func IsPartialSubtitle(title string, forced bool) bool {
+	return trackmatch.Partial(core.StreamInfo{Type: "subtitle", Title: title, Forced: forced})
 }
 
-func sameTrackLanguage(a, b string) bool { return a != "" && b != "" && langtag.MatchTier(a, b) > 0 }
-
-// ResolveAudio maps an issued audio identity onto a position in the current
-// MediaInfo.Streams. Callers needing an encoder index must translate that
-// position through the selected StreamInfo.Index. The caller must supply a
-// non-nil issued stream identity.
+// ResolveAudio maps an issued audio identity onto a position in MediaInfo.Streams.
 func ResolveAudio(want *core.StreamInfo, pos int, info core.MediaInfo) int {
-	best, bestScore := -1, -1
-	for i, st := range info.Streams {
-		if st.Type != "audio" {
-			continue
-		}
-		if want.Language == "" {
-			if i == pos && sameAudioIdentity(*want, st) {
-				return i
-			}
-			continue
-		}
-		tier := langtag.MatchTier(want.Language, st.Language)
-		if tier == 0 {
-			continue
-		}
-		score := tier * 32
-		if st.Codec == want.Codec {
-			score += 8
-		}
-		if st.Channels == want.Channels {
-			score += 4
-		}
-		if st.Title == want.Title {
-			score += 2
-		}
-		if i == pos {
-			score++
-		}
-		if score > bestScore {
-			best, bestScore = i, score
-		}
-	}
-	return best
-}
-
-func sameAudioIdentity(a, b core.StreamInfo) bool {
-	return a.Type == b.Type && a.Codec == b.Codec && a.Language == b.Language &&
-		a.Channels == b.Channels && a.Title == b.Title && a.Forced == b.Forced &&
-		a.External == b.External && a.ExternalURL == b.ExternalURL
+	identity := *want
+	identity.Type = "audio"
+	return trackmatch.Best(info.Streams, identity, trackmatch.Options{Position: pos, RequireUnknownSlot: true}).Position
 }
 
 // UnsupportedPlexTrackIdentityError means the issued selection is not a shape

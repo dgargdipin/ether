@@ -25,7 +25,7 @@ func TestLibraryGUIDLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`INSERT OR IGNORE INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?),(?,?,?,?,?)`, int64(fightClub.Key), "movie", 550, "Fjord Harbor", 1999, int64(breakingBad.Key), "show", 1396, "Boundary Bay", 2008); err != nil {
+	if _, err := db.Exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?),(?,?,?,?,?) ON CONFLICT(key) DO NOTHING`, int64(fightClub.Key), "movie", 550, "Fjord Harbor", 1999, int64(breakingBad.Key), "show", 1396, "Boundary Bay", 2008); err != nil {
 		t.Fatal(err)
 	}
 	const guid = "plex://movie/5d7768265af944001f1f6976"
@@ -200,7 +200,7 @@ func TestLibraryGUIDColdLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`INSERT OR IGNORE INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?),(?,?,?,?,?)`, int64(fightClub.Key), "movie", 550, "Fjord Harbor", 1999, int64(breakingBad.Key), "show", 1396, "Boundary Bay", 2008); err != nil {
+	if _, err := db.Exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?),(?,?,?,?,?) ON CONFLICT(key) DO NOTHING`, int64(fightClub.Key), "movie", 550, "Fjord Harbor", 1999, int64(breakingBad.Key), "show", 1396, "Boundary Bay", 2008); err != nil {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
@@ -240,7 +240,7 @@ func TestLibraryGUIDIndexedLookupExplain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`INSERT OR IGNORE INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?),(?,?,?,?,?)`, int64(fightClub.Key), "movie", 550, "Fjord Harbor", 1999, int64(breakingBad.Key), "show", 1396, "Boundary Bay", 2008); err != nil {
+	if _, err := db.Exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,year) VALUES(?,?,?,?,?),(?,?,?,?,?) ON CONFLICT(key) DO NOTHING`, int64(fightClub.Key), "movie", 550, "Fjord Harbor", 1999, int64(breakingBad.Key), "show", 1396, "Boundary Bay", 2008); err != nil {
 		t.Fatal(err)
 	}
 	pg := plexguid.New(db, plexguid.Options{})
@@ -272,45 +272,8 @@ func TestLibraryGUIDIndexedLookupExplain(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if store.DialectOf(db) == store.Postgres {
-				if _, err := db.ExecContext(ctx, `SET enable_seqscan = off`); err != nil {
-					t.Fatal(err)
-				}
-				rows, err := db.QueryContext(ctx, "EXPLAIN "+tc.query, tc.args...)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer rows.Close()
-				var lines []string
-				for rows.Next() {
-					var line string
-					if err := rows.Scan(&line); err != nil {
-						t.Fatal(err)
-					}
-					lines = append(lines, line)
-				}
-				plan := strings.Join(lines, "\n")
-				if !strings.Contains(plan, tc.wantIndex) {
-					t.Fatalf("expected PostgreSQL EXPLAIN to use %s, got:\n%s", tc.wantIndex, plan)
-				}
-				return
-			}
-			rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rows.Close()
-			var details []string
-			for rows.Next() {
-				var id, parent, notused int
-				var detail string
-				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-					t.Fatal(err)
-				}
-				details = append(details, detail)
-			}
-			plan := strings.Join(details, " | ")
-			if strings.Contains(plan, "SCAN ") || !strings.Contains(plan, tc.wantIndex) {
+			plan := explainPlexPlan(t, ctx, db, tc.query, tc.args...)
+			if strings.Contains(plan, "Seq Scan on ") || strings.Contains(plan, "SCAN ") || !strings.Contains(plan, tc.wantIndex) {
 				t.Fatalf("expected indexed lookup using %s, got plan: %s", tc.wantIndex, plan)
 			}
 		})

@@ -11,7 +11,7 @@ import (
 
 func TestBrowseLastViewedAndHistoryFilterParentRollup(t *testing.T) {
 	ctx := context.Background()
-	s, db := openTestService(t, Options{})
+	s, db := openTestService(t, Options{DisableWriteChunkBudget: true})
 	setupViewerStateTables(t, db)
 
 	decl := plugins.MediaKindMeta{

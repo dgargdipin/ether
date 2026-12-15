@@ -123,6 +123,38 @@ func sampleTestNZB(tag string) []byte {
 </nzb>`, tag, tag))
 }
 
+func TestUsenetCheckTimeoutLeavesVerdictAvailable(t *testing.T) {
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	idx := &stubUsenetIndexer{fetchFn: func(ctx context.Context, _ core.Release) ([]byte, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-unblock:
+			return sampleTestNZB("slow"), nil
+		}
+	}}
+	eng := &stubUsenetEngine{checkRes: core.UsenetCheckResult{Available: true}}
+	kr := NewKindResolver(KindResolverDeps{Indexer: idx, Engine: eng})
+	t.Cleanup(kr.closeSourceFlights)
+	t.Cleanup(release)
+
+	q := core.SourceQuery{Kind: "usenet_check", NZBURL: "https://idx.example/slow.nzb", TimeoutMS: 1}
+	res, err := kr.ResolveSourcesWithResult(t.Context(), "p", q)
+	if err != nil || !res.Started || len(res.Candidates) != 0 {
+		t.Fatalf("timed check = %+v, %v", res, err)
+	}
+	release()
+	q.TimeoutMS = 0
+	res, err = kr.ResolveSourcesWithResult(t.Context(), "p", q)
+	if err != nil || res.Started || len(res.Candidates) != 1 || res.Candidates[0].UsenetCheck == nil || !res.Candidates[0].UsenetCheck.Available {
+		t.Fatalf("collected check = %+v, %v", res, err)
+	}
+	if idx.fetches() != 1 || eng.checks() != 1 {
+		t.Fatalf("fetches = %d, checks = %d; want one of each", idx.fetches(), eng.checks())
+	}
+}
+
 func TestKindResolverUsenetCheckCacheHashAndTTL(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 20, 15, 0, 0, 0, time.UTC)
@@ -621,8 +653,8 @@ func (noopAvailFeeds) Recent(context.Context, string, int, int) ([]core.Release,
 
 type noopAvailCatalog struct{}
 
-func (noopAvailCatalog) ReleaseMatches(context.Context, []core.Release) (map[string][]core.Title, error) {
-	return nil, nil
+func (noopAvailCatalog) ReleaseMatches(_ context.Context, releases []core.Release) ([][]core.Title, error) {
+	return make([][]core.Title, len(releases)), nil
 }
 func (noopAvailCatalog) CachedTitle(context.Context, core.RatingKey) (*core.Title, error) {
 	return nil, nil
@@ -660,6 +692,9 @@ func (h *sharedVerdictHealth) count() int {
 func TestBackgroundUsenetCheckSharedVerdictsAndAllowance(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 22, 18, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now }
+	advance := func(d time.Duration) { clockMu.Lock(); now = now.Add(d); clockMu.Unlock() }
 	wantReset := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
 
 	db, err := store.OpenMemory(ctx)
@@ -678,7 +713,7 @@ func TestBackgroundUsenetCheckSharedVerdictsAndAllowance(t *testing.T) {
 		Feeds:     noopAvailFeeds{},
 		Catalog:   noopAvailCatalog{},
 		Validator: noopAvailValidator{},
-		Now:       func() time.Time { return now },
+		Now:       clock,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -744,7 +779,7 @@ func TestBackgroundUsenetCheckSharedVerdictsAndAllowance(t *testing.T) {
 		},
 	}
 	resSvc := resolver.New(idx, health, db, cfg, resolver.Options{
-		Now: func() time.Time { return now },
+		Now: clock,
 	})
 	defer resSvc.Close()
 
@@ -755,7 +790,7 @@ func TestBackgroundUsenetCheckSharedVerdictsAndAllowance(t *testing.T) {
 		Indexer:  idx,
 		Resolver: resSvc,
 		Engine:   eng,
-		Now:      func() time.Time { return now },
+		Now:      clock,
 	})
 
 	// Install a plugin declaring permissions.sources: "search+check".
@@ -784,7 +819,7 @@ func TestBackgroundUsenetCheckSharedVerdictsAndAllowance(t *testing.T) {
 
 	mgr, err := plugins.New(plugins.Deps{
 		DB:  db,
-		Now: func() time.Time { return now },
+		Now: clock,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -914,14 +949,14 @@ func TestBackgroundUsenetCheckSharedVerdictsAndAllowance(t *testing.T) {
 
 	// 9. Verify TTLs: after 16 min positive verdict expires while negative (30m)
 	// stays cached; after 31 min negative expires too.
-	now = now.Add(16 * time.Minute)
+	advance(16 * time.Minute)
 	if _, ok := kr.PeekUsenetCheck("p.music", core.SourceQuery{Kind: "usenet_check", NZBURL: goodURL}); ok {
 		t.Fatal("positive verdict should expire after 15 min")
 	}
 	if cand, ok := kr.PeekUsenetCheck("p.music", core.SourceQuery{Kind: "usenet_check", NZBURL: badURL}); !ok || cand.UsenetCheck.Available {
 		t.Fatalf("negative verdict should remain cached at 16 min: ok=%v cand=%+v", ok, cand)
 	}
-	now = now.Add(15 * time.Minute)
+	advance(15 * time.Minute)
 	if _, ok := kr.PeekUsenetCheck("p.music", core.SourceQuery{Kind: "usenet_check", NZBURL: badURL}); ok {
 		t.Fatal("negative verdict should expire after 30 min")
 	}

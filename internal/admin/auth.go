@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
@@ -159,6 +160,17 @@ func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			h.serveOwnerAPI(w, withAccess(r, Access{Owner: true, OwnerID: id, SetupComplete: setupComplete}), next)
 			return
 		}
+		if member, ok := h.adminsAccess(r, tokenFromRequest(r)); ok {
+			if !h.admitAdministrator(r, member.role) {
+				writeError(w, http.StatusForbidden, "admins_forbidden", "Your administrator role doesn't allow this.")
+				return
+			}
+			h.serveOwnerAPI(w, withAccess(r, Access{
+				AdministratorID: member.id, SetupComplete: true,
+				Admins: true, AdminsName: member.name, AdminsRole: member.role,
+			}), next)
+			return
+		}
 		if !h.setupClosed(r) {
 			trusted := h.proxyPrefixes()
 			if h.setupAccess(r, false) {
@@ -180,9 +192,17 @@ func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 // Access is how requireAuth admitted a request: with a validated owner
 // token, or (Owner false) through tokenless local-network setup access.
 type Access struct {
-	Owner         bool
-	OwnerID       int64
-	SetupComplete bool
+	// Owner marks the server owner.
+	Owner   bool
+	OwnerID int64
+	// OwnerAPIScope is set only for scoped API credentials.
+	OwnerAPIScope string
+	// Admins marks an administrator; AdminsRole is what they may do.
+	AdministratorID int64
+	Admins          bool
+	AdminsName      string
+	AdminsRole      admins.Role
+	SetupComplete   bool
 	// SetupPlayback is narrower than setup-page access; it excludes DNS suffixes.
 	SetupPlayback bool
 }
@@ -206,6 +226,23 @@ func (h *Handler) portalSignInMethods(plexClaimed bool) (local, plex bool) {
 		h.deps.SignIn != nil && plexClaimed
 }
 
+// handleHealth must only inspect in-memory status. Bootstrap can require
+// SQLite reads to answer questions about setup and viewer identity.
+func (h *Handler) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	status := http.StatusOK
+	body := map[string]any{"ok": true, "version": h.version}
+	if h.deps.SQLiteHealth != nil {
+		if storage := h.deps.SQLiteHealth(); storage != nil {
+			body["storage"] = storage
+			if storage.State == "degraded" {
+				status, body["ok"] = http.StatusServiceUnavailable, false
+			}
+		}
+	}
+	writeJSON(w, status, body)
+}
+
 // handleBootstrap is intentionally public and minimal: version, whether
 // setup is complete, and whether the caller will need a token. It carries
 // no secrets and no configuration.
@@ -214,7 +251,14 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	token := tokenFromRequest(r)
 	authRequired := h.setupClosed(r)
 	setupAccess := h.setupAccess(r, authRequired)
-	authed := h.isOwner(r, token) || setupAccess
+	member, isAdmins := h.adminsAccess(r, token)
+	owner, ownerID := h.ownerAccess(r, token)
+	ownerOrSetup := owner || setupAccess
+	authed := ownerOrSetup || isAdmins
+	var adminsInfo any
+	if isAdmins {
+		adminsInfo = map[string]any{"id": member.id, "name": member.name, "role": member.role}
+	}
 	local, plex := h.portalSignInMethods(cfg.Plex.Claimed)
 	signInMethods := []string{}
 	if local {
@@ -225,7 +269,7 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	var debridDefaultURLs map[string]config.DebridDefaultURL
 	var sourcesFile config.SourceFileLocks
-	if authed {
+	if ownerOrSetup {
 		debridDefaultURLs = config.EnvDebridDefaultURLs()
 		sourcesFile = cfg.SourceFileLocks()
 	}
@@ -237,7 +281,7 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if !plex && h.deps.SignIn != nil && h.deps.PlexOwnerConfigured != nil && h.deps.PlexOwnerConfigured() {
 		signInMethods = append(signInMethods, "plex")
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"ok":                  true,
 		"version":             h.version,
 		"setupComplete":       cfg.SetupComplete,
@@ -259,7 +303,15 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"setupPresets":        h.deps.Config.OperatorPolicy().SetupPresets(),
 		"debridKinds":         h.deps.Config.OperatorPolicy().DebridKinds(),
 		"debridDefaultUrls":   debridDefaultURLs,
-	})
+		"admins":              adminsInfo,
+	}
+	if owner && ownerID > 0 && cfg.SetupComplete && h.deps.IdentityGrants != nil {
+		payload["ownerApiTokens"] = true
+	}
+	if (authed || !authRequired) && h.deps.HasSeasons != nil && h.deps.HasSeasons(r.Context()) {
+		payload["hasSeasons"] = true
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (h *Handler) proxyPrefixes() []netip.Prefix {

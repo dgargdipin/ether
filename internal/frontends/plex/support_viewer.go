@@ -40,7 +40,9 @@ func (s *Server) SupportViewer(ctx context.Context, user *frontend.Viewer) (fron
 		byKey[ti.Key] = ti
 	}
 	selected, _, _ := s.continueExperience(pr).Shelf(ctx, user, "", 200)
-	visible := s.takeVisible(user, selected, 200)
+	visible := s.takeVisible(ctx, user, selected, 200)
+	ctx = s.withRatingBatch(ctx, user, titles)
+	vis := s.visibilityCtx(ctx)
 	selectedSet := map[frontend.RatingKey]bool{}
 	for _, ti := range visible {
 		selectedSet[ti.Key] = true
@@ -65,10 +67,10 @@ func (s *Server) SupportViewer(ctx context.Context, user *frontend.Viewer) (fron
 			c.Title = ti.Title
 			c.Included = true
 			c.Reason = "in progress and selected"
-		case !s.visibility().Playable(ctx, user, &ti) || !s.titleAllowed(user, &ti):
+		case !vis.Playable(ctx, user, &ti) || !s.titleAllowed(ctx, user, &ti):
 			c.Title = ti.Title
 			c.Reason = "excluded by library or content policy"
-		case !s.visibleTitle(ctx, user, &ti):
+		case !s.visibleTitleWith(ctx, vis, user, &ti):
 			c.Title = ti.Title
 			c.Reason = "not available to this viewer"
 		case s.discovery() != nil && s.discovery().Personal != nil && !s.discovery().Personal.ContinueAllowed(ctx, user.ID, &ti):

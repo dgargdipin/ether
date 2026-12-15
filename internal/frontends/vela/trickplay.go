@@ -140,18 +140,30 @@ func (i *instance) queryTrickplay(ctx context.Context, access frontend.SessionAc
 	return trickplayKeyFromOffer(offer), offer.Generating, true
 }
 
-func (i *instance) refreshInitialTrickplay(ctx context.Context, access frontend.SessionAccess, sessionID string, s *playSession) {
-	if !s.isTrickplayEligibleLocked() {
-		return
+type trickplayRefresh struct {
+	source, seq uint64
+}
+
+func (s *playSession) beginTrickplayRefreshLocked() trickplayRefresh {
+	s.trickplayRefreshSeq++
+	return trickplayRefresh{source: s.source, seq: s.trickplayRefreshSeq}
+}
+
+// Definitive absence participates in the same ordering as a present offer.
+func (s *playSession) commitTrickplayRefreshLocked(refresh trickplayRefresh, key trickplayOfferKey, generating bool) bool {
+	if refresh.source != s.source || refresh.seq <= s.trickplayAppliedSeq || !s.isTrickplayEligibleLocked() {
+		return false
 	}
-	key, generating, ok := i.queryTrickplay(ctx, access, sessionID)
-	if !ok {
-		return
-	}
+	s.trickplayAppliedSeq = refresh.seq
 	s.trickplayGenerating = generating
 	s.applyTrickplayLocked(key)
-	if key.present {
-		s.trickplayPublished = key
+	return true
+}
+
+func (i *instance) refreshInitialTrickplay(ctx context.Context, access frontend.SessionAccess, sessionID string, s *playSession) {
+	i.refreshSessionTrickplay(ctx, access, sessionID, s)
+	if s.trickplayCurrent.present {
+		s.trickplayPublished = s.trickplayCurrent
 		s.trickplayLastPublish = time.Now()
 	}
 }
@@ -162,7 +174,7 @@ func (i *instance) refreshSessionTrickplay(ctx context.Context, access frontend.
 		s.mu.Unlock()
 		return
 	}
-	source := s.source
+	refresh := s.beginTrickplayRefreshLocked()
 	s.mu.Unlock()
 
 	key, generating, ok := i.queryTrickplay(ctx, access, sessionID)
@@ -171,10 +183,7 @@ func (i *instance) refreshSessionTrickplay(ctx context.Context, access frontend.
 	}
 
 	s.mu.Lock()
-	if s.source == source && s.isTrickplayEligibleLocked() {
-		s.trickplayGenerating = generating
-		s.applyTrickplayLocked(key)
-	}
+	s.commitTrickplayRefreshLocked(refresh, key, generating)
 	s.mu.Unlock()
 }
 
@@ -184,7 +193,8 @@ func (i *instance) pollSessionTrickplay(ctx context.Context, viewer *frontend.Vi
 		s.mu.Unlock()
 		return
 	}
-	source, seek, cursor := s.source, s.seek, s.cursor
+	refresh := s.beginTrickplayRefreshLocked()
+	seek, cursor := s.seek, s.cursor
 	accessViewer, accessDevice := s.accessViewer, s.accessDevice
 	if accessViewer == nil {
 		accessViewer = viewer
@@ -200,14 +210,10 @@ func (i *instance) pollSessionTrickplay(ctx context.Context, viewer *frontend.Vi
 	}
 
 	s.mu.Lock()
-	if !s.ended.IsZero() || s.commandActive || s.source != source || s.seek != seek || s.cursor != cursor || !s.isTrickplayEligibleLocked() {
-		s.mu.Unlock()
-		return
-	}
 	wasGenerating := s.trickplayGenerating
-	s.trickplayGenerating = generating
-	s.applyTrickplayLocked(key)
-	if s.shouldPublishTrickplayLocked(wasGenerating, generating, time.Now(), i.trickplayPublishThrottle()) {
+	if !s.commandActive && s.seek == seek && s.cursor == cursor &&
+		s.commitTrickplayRefreshLocked(refresh, key, generating) &&
+		s.shouldPublishTrickplayLocked(wasGenerating, generating, time.Now(), i.trickplayPublishThrottle()) {
 		s.publish("plan")
 	}
 	s.mu.Unlock()

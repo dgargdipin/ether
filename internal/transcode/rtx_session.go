@@ -70,7 +70,8 @@ func (m *Manager) startRTXRun(spec runSpec, cfg config.RTXVideo, dir string, std
 	if owner, ok := m.runner.(RTXRunner); ok {
 		start = owner.StartRTX
 	}
-	p, err := start(Command{Path: path, Args: args, Dir: dir, Stdout: stdout, Stderr: stderr})
+	p, err := start(Command{Path: path, Args: args, Dir: dir, Stdout: stdout, Stderr: stderr,
+		hardwareBackend: AccelNVENC, hardwareLoad: hardwareLoad{width: spec.Decision.Enhancement.Width, height: spec.Decision.Enhancement.Height}})
 	if p == nil {
 		release()
 		return nil, nil, fmt.Errorf("RTX Video executable failed to start")
@@ -89,6 +90,8 @@ type rtxPermitProcess struct {
 	once    sync.Once
 	release func()
 }
+
+func (p *rtxPermitProcess) hardwareTimedOut() { coolDownHardwareProcess(p.Process) }
 
 func (p *rtxPermitProcess) Done() <-chan struct{} { return p.done }
 func (p *rtxPermitProcess) Stop()                 { p.Process.Stop(); <-p.done }

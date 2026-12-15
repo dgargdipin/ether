@@ -239,8 +239,15 @@ func (v *VM) titleNo(vts, local int) int {
 }
 
 func (v *VM) part(local, chapter int) Part {
-	if set := v.disc.TitleSets[v.vts]; set != nil {
-		return index(index(set.Parts, local), chapter)
+	return v.titlePart(v.vts, local, chapter)
+}
+
+func (v *VM) titlePart(vts, local, chapter int) Part {
+	if set := v.disc.TitleSets[vts]; set != nil {
+		part := index(index(set.Parts, local), chapter)
+		if pgc, _ := set.partEntry(part); pgc != nil {
+			return part
+		}
 	}
 	return Part{}
 }
@@ -325,17 +332,18 @@ func (v *VM) enterSystem(tr transition) (transition, error) {
 	return transition{}, fmt.Errorf("dvd: invalid system space %d", tr.a)
 }
 
-func (v *VM) enterTitle(local, chapter int) (transition, error) {
-	if v.titleNo(v.vts, local) == 0 {
-		return transition{}, fmt.Errorf("dvd: invalid VTS title %d/%d", v.vts, local)
+func (v *VM) enterTitle(vts, local, chapter int) (transition, error) {
+	if v.titleNo(vts, local) == 0 {
+		return transition{}, fmt.Errorf("dvd: invalid VTS title %d/%d", vts, local)
 	}
-	part := v.part(local, chapter)
+	part := v.titlePart(vts, local, chapter)
 	if part.PGC == 0 || part.Program == 0 {
-		return transition{}, fmt.Errorf("dvd: missing title part %d/%d/%d", v.vts, local, chapter)
+		return transition{}, fmt.Errorf("dvd: missing title part %d/%d/%d", vts, local, chapter)
 	}
-	if err := v.prepare(TitleDomain, v.vts, part.PGC); err != nil {
+	if err := v.prepare(TitleDomain, vts, part.PGC); err != nil {
 		return transition{}, err
 	}
+	v.timer = time.Time{}
 	v.setTitle(local)
 	v.sprm[7] = uint16(chapter)
 	return transition{op: enterPGC, a: part.Program}, nil
@@ -369,12 +377,9 @@ func (v *VM) step(tr transition, budget *int) (transition, error) {
 		return v.enterSystem(tr)
 	case jumpTitle:
 		t := index(v.disc.Titles, tr.a)
-		v.vts = t.VTS
-		v.timer = time.Time{}
-		return v.enterTitle(t.Number, 1)
+		return v.enterTitle(t.VTS, t.Number, 1)
 	case jumpLocalTitle, jumpPart:
-		v.timer = time.Time{}
-		return v.enterTitle(tr.a, max(tr.b, 1))
+		return v.enterTitle(v.vts, tr.a, max(tr.b, 1))
 	case resume:
 		if v.resume == nil {
 			return transition{op: exit}, nil
@@ -776,18 +781,36 @@ func (v *VM) State() Presentation {
 		s.Title, s.Chapter = int(v.sprm[4]), int(v.sprm[7])
 		t := index(v.disc.Titles, s.Title)
 		s.Chapters = int(t.Chapters)
-		s.TitlePosition = s.PGCPosition
-		parts := index(v.disc.TitleSets[v.vts].Parts, t.Number)
-		seen := make(map[int]bool)
-		for _, part := range parts {
-			if part.PGC == v.pgc {
-				break
-			}
-			if chain := index(v.disc.TitleSets[v.vts].Chains, part.PGC); chain != nil && !seen[part.PGC] {
-				s.TitlePosition += chain.Duration
-				seen[part.PGC] = true
-			}
-		}
+		s.TitlePosition = v.titlePosition(t.Number, s.PGCPosition)
 	}
 	return s
+}
+
+func (v *VM) titlePosition(local int, pgcPosition time.Duration) time.Duration {
+	number := v.cell
+	// Alternate angles share the title position of the block's first cell.
+	for number > 1 {
+		cell := v.current.Cells[number-1]
+		if !cell.angleBlock() || cell.blockMode() == 1 || !v.current.Cells[number-2].angleBlock() {
+			break
+		}
+		number--
+	}
+	var end time.Duration
+	inChain := false
+	for cell := range titleCells(v.disc.TitleSets[v.vts], local) {
+		if cell.pgc == v.pgc {
+			inChain = true
+			if cell.number >= number {
+				return cell.start
+			}
+		} else if inChain {
+			return end
+		}
+		end = cell.start + cell.Duration
+	}
+	if inChain {
+		return end
+	}
+	return end + pgcPosition
 }

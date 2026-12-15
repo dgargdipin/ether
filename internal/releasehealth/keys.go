@@ -41,6 +41,15 @@ func canonicalName(name string) string {
 	return strings.Trim(strings.TrimSuffix(name, ".nzb"), ".")
 }
 
+// selectedUsenetData reports whether the checked descriptor serves a
+// selection within a release. Search fingerprints describe the original post.
+func selectedUsenetData(r core.Release) bool {
+	t := r.Target
+	return r.HasExplicitFileTarget() || t != nil &&
+		((r.Info.FullSeason || len(r.Info.Episodes) > 1 || len(r.Info.AbsoluteEpisodes) > 1) && t.Episode > 0 ||
+			t.AllowNonVideo || len(t.MovieTitles)+len(t.WantedLanguages) > 0)
+}
+
 func searchKeys(r core.Release, adjacent bool) []string {
 	var keys []string
 	date := postDate(r)

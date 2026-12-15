@@ -62,6 +62,7 @@ func (r *DocRegistry) UpdatePreview(token string, man plugins.Manifest, files ma
 		return "", time.Time{}, err
 	}
 	e := &docPlugin{pluginID: man.ID, version: "draft-" + randomHex(4), enabled: true, contrib: man.Ether.Contributes, docs: docs, text: text, draft: true}
+	e.identifyDocuments(man, files)
 	for _, f := range e.contrib.LiveFeeds {
 		e.feeds = append(e.feeds, f.ID)
 	}

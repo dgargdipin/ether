@@ -36,7 +36,7 @@ func TestPageCacheDropsBodyWhenRestrictionOrTokenChanges(t *testing.T) {
 	titles := []core.Title{
 		{Key: core.MovieKey(11), Type: core.TypeMovie, IDs: core.IDs{TMDB: 11}, Title: "Kids Film", ContentRating: "G", Released: released},
 		{Key: core.MovieKey(12), Type: core.TypeMovie, IDs: core.IDs{TMDB: 12}, Title: "Adult Film", ContentRating: "R", Released: released},
-		{Key: core.ShowKey(13), Type: core.TypeShow, IDs: core.IDs{TMDB: 13}, Title: "Kids Show", ContentRating: "TV-G", Released: released},
+		{Key: core.ShowKey(13), Type: core.TypeShow, IDs: core.IDs{TMDB: 13}, Title: "Kids Show", ContentRating: "TV-G", Released: released, LastAirDate: released.AddDate(0, 0, 63), LeafCount: 10},
 	}
 	for _, title := range titles {
 		if err = a.catalog.UpsertTitle(ctx, title, true); err != nil {

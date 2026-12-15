@@ -42,7 +42,7 @@ func WithStereoLabel(label, layout string) string {
 		description, remaining, _ := strings.Cut(rest, " · ")
 		switch description {
 		case "Half Side by Side", "Full Side by Side", "Side by Side",
-			"Half Top/Bottom", "Full Top/Bottom", "Top/Bottom", "Multiview":
+			"Half Top/Bottom", "Full Top/Bottom", "Top/Bottom", "Multiview", "MV-HEVC":
 			rest = remaining
 		}
 		label = rest
@@ -62,6 +62,8 @@ func WithStereoLabel(label, layout string) string {
 		stereo = "3D · Side by Side"
 	case "OU", "TAB":
 		stereo = "3D · Top/Bottom"
+	case "MV-HEVC":
+		stereo = "3D · MV-HEVC"
 	case "MVC":
 		stereo = "3D · Multiview"
 	default:
@@ -73,6 +75,9 @@ func WithStereoLabel(label, layout string) string {
 		} else {
 			label = stereo
 		}
+	}
+	if auto && label == "" {
+		return "Auto"
 	}
 	if auto {
 		return "Auto · " + label

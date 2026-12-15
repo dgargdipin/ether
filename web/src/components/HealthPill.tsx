@@ -158,7 +158,7 @@ export function HealthDrawer({
         ) : null}
         <ul className="divide-y divide-border-subtle rounded-lg border border-border">
           {rows.map((h) => (
-            <HealthDetail key={h.id} h={h} fix={fix} onFollow={follow} />
+            <HealthDetail key={h.key ?? h.id} h={h} fix={fix} onFollow={follow} />
           ))}
         </ul>
       </section>

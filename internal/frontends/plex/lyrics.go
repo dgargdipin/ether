@@ -106,9 +106,8 @@ func lyricsText(l frontend.Lyrics) string {
 		}
 		return b.String()
 	}
-	plain := strings.TrimSpace(strings.ReplaceAll(l.Plain, "\r\n", "\n"))
-	if plain != "" {
-		return plain + "\n"
+	if l.Plain != "" {
+		return l.Plain + "\n"
 	}
 	if l.Instrumental {
 		return "♪\n"

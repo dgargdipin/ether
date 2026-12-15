@@ -277,7 +277,7 @@ func (c *Catalog) CachedReviewTitles(ctx context.Context, keys []core.RatingKey,
 func (c *Catalog) titlesByKeysProjected(ctx context.Context, keys []core.RatingKey, includeUnairedChildren bool, projection *core.ListRows) ([]core.Title, error) {
 	allow := func(t *core.Title) bool {
 		return !t.Adult && (includeUnairedChildren && (t.Type == core.TypeEpisode || t.Type == core.TypeSeason) ||
-			c.upcomingMovie(t) || (selectedEpisodeReleased(t, c.now()) && (c.config().ReleaseMode != config.ModeDigital || c.homeVisible(t))))
+			c.HasPlaybackPin(t.Key) || c.upcomingMovie(t) || (selectedEpisodeReleased(t, c.now()) && (c.config().ReleaseMode != config.ModeDigital || c.homeVisible(t))))
 	}
 	out := make([]core.Title, 0, len(keys))
 	if len(keys) == 0 {

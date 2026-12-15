@@ -1,6 +1,7 @@
 package simkl
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,10 +9,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/lru"
 )
 
 var ErrIdentityNotFound = errors.New("simkl: history identity not found")
@@ -52,6 +55,8 @@ func (c AuthClient) PushHistory(ctx context.Context, token string, key core.Rati
 		return err
 	}
 	var result struct {
+		Error    json.RawMessage `json:"error"`
+		Success  *bool           `json:"success"`
 		NotFound *struct {
 			Movies   []json.RawMessage `json:"movies"`
 			Shows    []json.RawMessage `json:"shows"`
@@ -61,6 +66,9 @@ func (c AuthClient) PushHistory(ctx context.Context, token string, key core.Rati
 	if err = c.request(ctx, http.MethodPost, "/sync/history", token, url.Values{"skip_auto_watching": {"yes"}}, payload, &result); err != nil {
 		return err
 	}
+	if len(result.Error) != 0 && !bytes.Equal(result.Error, []byte("null")) || result.Success != nil && !*result.Success {
+		return errors.New("simkl: history write failed")
+	}
 	if result.NotFound == nil {
 		return errors.New("simkl: invalid history response")
 	}
@@ -68,6 +76,38 @@ func (c AuthClient) PushHistory(ctx context.Context, token string, key core.Rati
 		return ErrIdentityNotFound
 	}
 	return nil
+}
+
+type seriesLookup struct {
+	base, clientID string
+	tmdb           int64
+}
+
+type seriesClassification struct {
+	ordinary bool
+	expires  time.Time
+}
+
+var seriesCache = struct {
+	sync.Mutex
+	*lru.Cache[seriesLookup, seriesClassification]
+}{Cache: lru.New(lru.Options[seriesLookup, seriesClassification]{MaxEntries: 1024})}
+
+func (c AuthClient) cachedOrdinaryTV(ctx context.Context, tmdb int64) (bool, error) {
+	key := seriesLookup{base: c.BaseURL, clientID: c.ClientID, tmdb: tmdb}
+	seriesCache.Lock()
+	classification, cached := seriesCache.Get(key)
+	seriesCache.Unlock()
+	if cached && time.Now().Before(classification.expires) {
+		return classification.ordinary, nil
+	}
+	ordinary, err := c.IsOrdinaryTV(ctx, tmdb)
+	if err == nil {
+		seriesCache.Lock()
+		seriesCache.Add(key, seriesClassification{ordinary: ordinary, expires: time.Now().Add(time.Hour)})
+		seriesCache.Unlock()
+	}
+	return ordinary, err
 }
 
 // IsOrdinaryTV uses Simkl's documented redirect classification without

@@ -37,7 +37,12 @@ func TestInterlacedPictureContract(t *testing.T) {
 			}
 			args := buildArgs(s)
 			mustContain(t, args, "yadif=mode=send_frame:parity=auto:deint=all")
-			mustNotContain(t, args, "-hwaccel_output_format", "scale_vaapi=", "scale_cuda=", "scale_vt=", "vpp_qsv=")
+			mustNotContain(t, args, "scale_vaapi=", "scale_cuda=", "scale_vt=", "vpp_qsv=")
+			if accel == AccelQSV {
+				mustContain(t, args, "-hwaccel_output_format qsv", "hwdownload,format=nv12,yadif=")
+			} else {
+				mustNotContain(t, args, "-hwaccel_output_format")
+			}
 		}
 	}
 }
@@ -77,7 +82,12 @@ func TestGPUFramePipeline(t *testing.T) {
 			// A custom/older FFmpeg missing the device scaler must keep a
 			// usable software frame graph instead of failing at startup.
 			delete(s.Features.filters, tc.filter)
-			mustNotContain(t, buildArgs(s), "-hwaccel_output_format", tc.filter+"=")
+			mustNotContain(t, buildArgs(s), tc.filter+"=")
+			if tc.accel == AccelQSV {
+				mustContain(t, buildArgs(s), "-hwaccel_output_format qsv", "hwdownload,format=nv12,scale=1280:720")
+			} else {
+				mustNotContain(t, buildArgs(s), "-hwaccel_output_format")
+			}
 		})
 	}
 }
