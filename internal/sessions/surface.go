@@ -114,6 +114,34 @@ func (s surface) ResolveStaleDetailParent(ctx context.Context, scope frontend.Ve
 	}
 	return 0, core.ErrNotAvailable
 }
+func (s surface) IssueDirectPlayGrant(ctx context.Context, r frontend.DirectPlayGrantRequest) (frontend.DirectPlayGrant, error) {
+	if r.Protocol != s.protocol {
+		return frontend.DirectPlayGrant{}, frontend.NewDirectPlayError(frontend.DirectPlayReasonScopeMismatch)
+	}
+	if svc, ok := s.broker.(frontend.DirectPlayGrantService); ok {
+		return svc.IssueDirectPlayGrant(ctx, r)
+	}
+	return frontend.DirectPlayGrant{}, frontend.NewDirectPlayError(frontend.DirectPlayReasonDirectPlayUnavailable)
+}
+
+func (s surface) RenewDirectPlayGrant(ctx context.Context, r frontend.DirectPlayRenewRequest) (frontend.DirectPlayGrant, error) {
+	if r.Protocol != s.protocol {
+		return frontend.DirectPlayGrant{}, frontend.NewDirectPlayError(frontend.DirectPlayReasonScopeMismatch)
+	}
+	if svc, ok := s.broker.(frontend.DirectPlayGrantService); ok {
+		return svc.RenewDirectPlayGrant(ctx, r)
+	}
+	return frontend.DirectPlayGrant{}, frontend.NewDirectPlayError(frontend.DirectPlayReasonDirectPlayUnavailable)
+}
+
+func (s surface) DirectPlayGrantsAvailable() bool {
+	if a, ok := s.broker.(frontend.DirectPlayGrantAvailability); ok {
+		return a.DirectPlayGrantsAvailable()
+	}
+	_, ok := s.broker.(frontend.DirectPlayGrantService)
+	return ok
+}
+
 func (s surface) Open(ctx context.Context, r frontend.OpenRequest) (frontend.Session, error) {
 	if r.Protocol != s.protocol {
 		return frontend.Session{}, core.ErrUnauthorized

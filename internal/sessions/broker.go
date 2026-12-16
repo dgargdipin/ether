@@ -37,11 +37,24 @@ import (
 type BrokerDeps struct {
 	// SiloOwnerDirectDelivery opts the owner into receiving TorBox account-bearing links.
 	SiloOwnerDirectDelivery func() bool
-	PreviewAvailable        func() bool
-	ExtraLookup             func(core.RatingKey) (frontend.Extra, bool)
-	ExtraSource             func(context.Context, *core.Viewer, *core.Title, core.RatingKey, string) (PreviewSource, error)
-	PreviewSource           func(context.Context, *core.Viewer, *core.Title, string) (PreviewSource, error)
-	SurfacePolicy           func(frontend.Protocol) core.SessionPolicy
+	// DirectPlayKey keys opaque direct-play binding identifiers. Nil uses a
+	// per-broker random key (tests / standalone hosts).
+	DirectPlayKey []byte
+	// DirectPlayHTTPClient probes the final media origin for direct-play
+	// qualification. Nil uses a safefetch-guarded client.
+	DirectPlayHTTPClient *http.Client
+	// DirectPlayOriginValidator verifies every origin and redirect. Nil uses
+	// safefetch.ValidatePublicURL.
+	DirectPlayOriginValidator func(context.Context, string) error
+	// DirectPlayGrantTTL bounds one grant's media URL lifetime (default 15m).
+	DirectPlayGrantTTL time.Duration
+	// DirectPlayRenewalTTL bounds the renewal credential lifetime (default 24h).
+	DirectPlayRenewalTTL time.Duration
+	PreviewAvailable     func() bool
+	ExtraLookup          func(core.RatingKey) (frontend.Extra, bool)
+	ExtraSource          func(context.Context, *core.Viewer, *core.Title, core.RatingKey, string) (PreviewSource, error)
+	PreviewSource        func(context.Context, *core.Viewer, *core.Title, string) (PreviewSource, error)
+	SurfacePolicy        func(frontend.Protocol) core.SessionPolicy
 	// OnActualPlaying runs the shared automatic subtitle worker for playback.
 	OnActualPlaying func(context.Context, *Broker, PlayingSubtitleSession)
 	// StartupSubtitleWait bounds the foreground wait. Zero uses 300 ms.
@@ -399,6 +412,14 @@ type Broker struct {
 	discPrewarms         map[int64]*discPrewarm
 	discPrewarmFailures  *lru.Cache[versionOfferScope, time.Time]
 	deliveryHops         directDeliveryHopStore
+
+	// Direct-play grants are independent of playback sessions. These maps are
+	// protected by directPlayMu and never touched by Plan/Open/StartStream.
+	directPlayMu       sync.Mutex
+	directPlayKey      []byte
+	directPlayBindings map[string]*directPlayBindingRecord
+	directPlayGrants   map[string]*directPlayGrantRecord
+	directPlayHandles  map[string]*directPlayGrantRecord
 }
 
 func NewBroker(d BrokerDeps) (*Broker, error) {

@@ -43,6 +43,20 @@ func (s *sharedSource) PlaybackFilename() string {
 	return s.inner.Name()
 }
 
+func (s *sharedSource) DirectURL() (core.DirectSourceLink, bool) {
+	if source, ok := s.inner.(core.DirectURLSource); ok {
+		return source.DirectURL()
+	}
+	return core.DirectSourceLink{}, false
+}
+
+func (s *sharedSource) DirectPlayBinding() (core.DirectPlaySourceBinding, bool) {
+	if source, ok := s.inner.(core.DirectPlayBindingProvider); ok {
+		return source.DirectPlayBinding()
+	}
+	return core.DirectPlaySourceBinding{}, false
+}
+
 func (s *sharedSource) Origin() string {
 	if source, ok := s.inner.(core.OriginSource); ok {
 		return source.Origin()

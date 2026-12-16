@@ -79,6 +79,32 @@ func (s scorecardSessionWrapper) MatchDetailSession(ctx context.Context, scope f
 	}
 	return core.ErrNotAvailable
 }
+func (s scorecardSessionWrapper) IssueDirectPlayGrant(ctx context.Context, r frontend.DirectPlayGrantRequest) (frontend.DirectPlayGrant, error) {
+	if svc, ok := s.embeddedScorecardSessions.(frontend.DirectPlayGrantService); ok {
+		v, e := svc.IssueDirectPlayGrant(ctx, r)
+		s.failure("direct_play_grant", e)
+		return v, e
+	}
+	return frontend.DirectPlayGrant{}, frontend.NewDirectPlayError(frontend.DirectPlayReasonDirectPlayUnavailable)
+}
+
+func (s scorecardSessionWrapper) RenewDirectPlayGrant(ctx context.Context, r frontend.DirectPlayRenewRequest) (frontend.DirectPlayGrant, error) {
+	if svc, ok := s.embeddedScorecardSessions.(frontend.DirectPlayGrantService); ok {
+		v, e := svc.RenewDirectPlayGrant(ctx, r)
+		s.failure("direct_play_renew", e)
+		return v, e
+	}
+	return frontend.DirectPlayGrant{}, frontend.NewDirectPlayError(frontend.DirectPlayReasonDirectPlayUnavailable)
+}
+
+func (s scorecardSessionWrapper) DirectPlayGrantsAvailable() bool {
+	if a, ok := s.embeddedScorecardSessions.(frontend.DirectPlayGrantAvailability); ok {
+		return a.DirectPlayGrantsAvailable()
+	}
+	_, ok := s.embeddedScorecardSessions.(frontend.DirectPlayGrantService)
+	return ok
+}
+
 func (s scorecardSessionWrapper) WarmDetail(ctx context.Context, r frontend.PlanRequest) bool {
 	if warmer, ok := s.embeddedScorecardSessions.(frontend.DetailWarmer); ok {
 		return warmer.WarmDetail(ctx, r)

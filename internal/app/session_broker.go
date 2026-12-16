@@ -215,6 +215,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		},
 		Playback: playback, Transcoder: tc, Progress: a.state, SourceHistory: a.state,
 		SiloOwnerDirectDelivery: func() bool { return a.cfg.Read().Debrid.DirectToClient },
+		DirectPlayKey:           a.cfg.DerivedKey("ether-direct-play-grants-v1"),
 		HasPlaybackPin:          a.catalog.HasPlaybackPin,
 		ArrLibraryDownloaded:    a.catalog.ArrLibraryDownloaded,
 		ActiveViewer: func(ctx context.Context, id int64) (*core.Viewer, error) {

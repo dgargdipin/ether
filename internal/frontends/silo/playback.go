@@ -1185,10 +1185,16 @@ func (i *instance) playbackCapabilities(w http.ResponseWriter, r *http.Request) 
 	if allowed && i.directDeliveryConfigured() {
 		features = append(features, etherDirectDeliveryOnlyFeature)
 	}
+	if allowed && i.directPlayGrantsConfigured(v) {
+		features = append(features, etherDirectPlayGrantsFeature)
+	}
 	if i.host.WatchParty != nil {
 		features = append(features, "watch_party_coordinator_v1", "fixed_media_file_v1")
 	}
 	body := map[string]any{"revision": "ether-playback-v3", "state": state, "allowed": allowed, "installation_id": i.installationID(), "protocol_versions": []int{3}, "features": features, "deliveries": []string{"original_http", "server_transcode_hls", "server_remux_hls"}}
+	if allowed && i.directPlayGrantsConfigured(v) {
+		body["direct_play_grants"] = map[string]any{"revision": frontend.DirectPlayGrantRevision}
+	}
 	_, connectionKey := i.probePath(r)
 	if allowed && i.host.Preferences != nil && connectionKey != "" {
 		if origin, ok := i.host.Origin(r); ok {

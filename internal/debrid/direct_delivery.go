@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -45,6 +46,43 @@ func (s *httpSource) DirectURL() (core.DirectSourceLink, bool) {
 	f.bmu.Unlock()
 	return core.DirectSourceLink{URL: p.URL, Provider: payloadOrigin(p), Edge: dest.Hostname(),
 		Expires: p.Expires, Addon: p.IsDirect(), CachedHead: cached}, true
+}
+
+// DirectPlayBinding implements core.DirectPlayBindingProvider. It reports a
+// canonical immutable object/member binding only when the payload is bound to
+// a torrent infohash and an exact provider-issued file mapping. The opaque
+// grant representation_id is an HMAC of this record, never of the URL.
+func (s *httpSource) DirectPlayBinding() (core.DirectPlaySourceBinding, bool) {
+	if s == nil || s.f == nil {
+		return core.DirectPlaySourceBinding{}, false
+	}
+	p, _ := s.f.payload()
+	if p.IsDirect() || p.IsPluginProvider() || p.Zip != nil {
+		return core.DirectPlaySourceBinding{}, false
+	}
+	hash := strings.ToLower(strings.TrimSpace(p.InfoHash))
+	if len(hash) != 40 {
+		return core.DirectPlaySourceBinding{}, false
+	}
+	for _, c := range hash {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return core.DirectPlaySourceBinding{}, false
+		}
+	}
+	path := strings.TrimPrefix(strings.ReplaceAll(p.Path, "\\", "/"), "/")
+	if p.Provider == "" || p.Kind == "" || p.FileID == "" || path == "" || p.Size <= 0 {
+		return core.DirectPlaySourceBinding{}, false
+	}
+	if !config.DebridKindAllowed(p.Kind) {
+		return core.DirectPlaySourceBinding{}, false
+	}
+	record := "torrent-member-v1\x00provider=" + p.Provider + "\x00kind=" + p.Kind +
+		"\x00infohash=" + hash + "\x00fileid=" + p.FileID + "\x00path=" + path + "\x00size=" + strconv.FormatInt(p.Size, 10)
+	return core.DirectPlaySourceBinding{
+		RepresentationRecord: record,
+		ByteLength:           p.Size,
+		ContentEncoding:      "identity",
+	}, true
 }
 
 // directKind reports whether the provider vouches that a player can fetch the

@@ -63,6 +63,9 @@ func (f Frontend) Mount(_ context.Context, host frontend.Host) (frontend.Instanc
 	if err := i.playbackRoutes(); err != nil {
 		return nil, err
 	}
+	if err := i.directPlayRoutes(); err != nil {
+		return nil, err
+	}
 	if err := i.connectionRoutes(); err != nil {
 		return nil, err
 	}

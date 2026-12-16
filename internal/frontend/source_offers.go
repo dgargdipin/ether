@@ -12,8 +12,12 @@ type SourceOfferTarget struct {
 	VersionHandle string
 	// ListedRelease binds a version slot to the release shown when issued.
 	ListedRelease string
-	DetailSource  string
-	ETag          string
+	// LogicalAuto marks a Silo offer issued for the logical Auto slot. An
+	// explicit direct-play pick must reject it rather than treat it as an
+	// explicit edition.
+	LogicalAuto  bool
+	DetailSource string
+	ETag         string
 }
 
 type SourceOffer struct {

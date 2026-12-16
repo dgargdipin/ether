@@ -167,7 +167,7 @@ func (i *instance) issueListedSourceOffers(r *http.Request, scope frontend.Versi
 			}
 			kept = append(kept, version)
 			keptIDs = append(keptIDs, issueIDs[idx])
-			target := frontend.SourceOfferTarget{Item: key, VersionHandle: handles[issueIDs[idx]]}
+			target := frontend.SourceOfferTarget{Item: key, VersionHandle: handles[issueIDs[idx]], LogicalAuto: frontend.IsAutoVersionSelector(version.ID) || frontend.IsAutoVersionSelector(issueIDs[idx])}
 			if version.ReleaseID != version.ID && !strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix) {
 				target.ListedRelease = version.ReleaseID
 			}

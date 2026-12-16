@@ -9,7 +9,6 @@ import (
 	"errors"
 	"math/big"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,7 +32,7 @@ func (w sourceOfferWrite) offer() frontend.SourceOffer {
 	if w.selector.kind == "detail" {
 		target.DetailSource, target.ETag = w.selector.reference, w.selector.revision
 	} else {
-		target.VersionHandle, target.ListedRelease, _ = strings.Cut(w.selector.reference, "|")
+		target.VersionHandle, target.ListedRelease, target.LogicalAuto = parseSourceOfferVersionReference(w.selector.reference)
 	}
 	return frontend.SourceOffer{ID: w.wire, Target: target, ExpiresAt: time.UnixMilli(w.header.ExpiresMillis).UTC()}
 }

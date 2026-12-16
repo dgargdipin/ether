@@ -32,6 +32,18 @@ type sourceOffers struct {
 }
 type offerSelector struct{ kind, reference, revision string }
 
+func parseSourceOfferVersionReference(reference string) (handle, listed string, logicalAuto bool) {
+	parts := strings.Split(reference, "|")
+	handle = parts[0]
+	if len(parts) > 1 {
+		listed = parts[1]
+	}
+	if len(parts) > 2 && parts[2] == "auto" {
+		logicalAuto = true
+	}
+	return handle, listed, logicalAuto
+}
+
 // siloOfferID allocates a bounded random wire identifier, distinct from the
 // durable offer ID. The admission lock serializes allocation across nodes.
 func siloOfferID(ctx context.Context, tx *sql.Tx, offerID int64) (int64, error) {
@@ -169,6 +181,15 @@ func (s *sourceOffers) selector(ctx context.Context, tx *sql.Tx, scope frontend.
 			// and leaves the previous offer usable until it expires.
 			reference += "|" + target.ListedRelease
 		}
+		if target.LogicalAuto {
+			if s.protocol != "silo" {
+				return offerSelector{}, 0, core.ErrNotFound
+			}
+			if target.ListedRelease == "" {
+				reference += "|"
+			}
+			reference += "|auto"
+		}
 	}
 	if core.RatingKey(item) != target.Item {
 		return offerSelector{}, 0, core.ErrNotFound
@@ -292,7 +313,7 @@ func (s *sourceOffers) IssueBatch(ctx context.Context, scope frontend.VersionSco
 		if selector.kind == "detail" {
 			resolved.DetailSource, resolved.ETag = selector.reference, selector.revision
 		} else {
-			resolved.VersionHandle, resolved.ListedRelease, _ = strings.Cut(selector.reference, "|")
+			resolved.VersionHandle, resolved.ListedRelease, resolved.LogicalAuto = parseSourceOfferVersionReference(selector.reference)
 		}
 		result = append(result, frontend.SourceOffer{ID: strconv.FormatInt(id, 10), ExpiresAt: time.UnixMilli(expires).UTC(), Target: resolved})
 	}
@@ -339,7 +360,7 @@ func (s *sourceOffers) read(ctx context.Context, scope frontend.VersionScope, id
 	if kind == "detail" {
 		out.Target.DetailSource, out.Target.ETag = reference, revision
 	} else if kind == "version" {
-		out.Target.VersionHandle, out.Target.ListedRelease, _ = strings.Cut(reference, "|")
+		out.Target.VersionHandle, out.Target.ListedRelease, out.Target.LogicalAuto = parseSourceOfferVersionReference(reference)
 	} else {
 		return frontend.SourceOffer{}, h, frontend.ErrSourceGone
 	}
