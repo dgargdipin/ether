@@ -252,6 +252,41 @@ func TestEstimatedVersionsShowKnownReleaseFacts(t *testing.T) {
 	}
 }
 
+func TestSourceOffersMarkOnlyUnresolvedAutoSlotAsLogicalAuto(t *testing.T) {
+	key := frontend.MovieKey(1)
+	slot := frontend.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUiLCJvIjoxfQ"
+	versions := []frontend.Version{
+		// Populated Auto slot: the displayed row is bound to its concrete
+		// representative, so an explicit direct-play pick must stay valid.
+		{ID: frontend.KindAutoVersionID, ReleaseID: "rel-a", Representative: "rel-a", Media: frontend.MediaInfo{Estimated: true}},
+		// Unresolved logical Auto slot has no concrete release to bind.
+		{ID: frontend.KindAutoVersionID, Media: frontend.MediaInfo{Estimated: true}},
+		// Explicit slot selectors are never logical Auto offers.
+		{ID: slot, ReleaseID: "rel-b", Representative: "rel-b", Media: frontend.MediaInfo{Estimated: true}},
+	}
+	i := &instance{host: frontend.Host{
+		VersionHandles: testVersionHandles{},
+		SourceOffers:   testSourceOffers{},
+	}}
+	_, offers, err := i.issueListedSourceOffers(
+		httptest.NewRequest("GET", "/api/v2/catalog/items/"+ids.RatingKeyGUID(key), nil),
+		frontend.VersionScope{Viewer: &frontend.Viewer{ID: 7}, Device: frontend.Device{ID: "tv"}},
+		frontend.ItemDetail{Title: frontend.Title{Key: key, Type: "movie"}},
+		versions)
+	if err != nil || len(offers) != 3 {
+		t.Fatalf("offers: %d %+v err=%v", len(offers), offers, err)
+	}
+	if offers[0].Target.LogicalAuto || offers[0].Target.ListedRelease != "rel-a" {
+		t.Fatalf("populated Auto target: %+v", offers[0].Target)
+	}
+	if !offers[1].Target.LogicalAuto || offers[1].Target.ListedRelease != "" {
+		t.Fatalf("unresolved Auto target: %+v", offers[1].Target)
+	}
+	if offers[2].Target.LogicalAuto || offers[2].Target.ListedRelease != "rel-b" {
+		t.Fatalf("concrete explicit target: %+v", offers[2].Target)
+	}
+}
+
 func TestVersionsRouteProbesOneSource(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 7}
 	key := frontend.RatingKey(1000000000000001)

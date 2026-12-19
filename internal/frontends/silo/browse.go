@@ -1277,6 +1277,17 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				// Silo’s Apple DTO decodes file_size as a required Int64.
 				// Zero remains the compatibility value for an unknown size.
 				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": d.Title.DateAdded(time.Now()).UTC().Format("2006-01-02T15:04:05.000Z")}
+				// A slot row without a concrete representative is an unresolved
+				// logical choice: sessionless direct-play grants cannot bind it.
+				// Mark it so clients never present the offer id as an explicit file;
+				// an Auto slot can still be chosen through selection "auto".
+				if version.Representative == "" &&
+					(frontend.IsAutoVersionSelector(version.ID) || frontend.IsExplicitVersionSlotSelector(version.ID)) {
+					item["placeholder"] = true
+					if frontend.IsAutoVersionSelector(version.ID) {
+						item["auto_slot"] = true
+					}
+				}
 				if !estimated {
 					// Subtitle/audio-description availability from the probed
 					// inventory, for the Detail badge row (display only).
