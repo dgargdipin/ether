@@ -207,8 +207,9 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 	}
 
 	var loaded []staleEntry
+	var missedKeys []string
 	if len(dbMisses) > 0 {
-		loadCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		loadCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 		keys := make([]string, len(dbMisses))
 		for i, m := range dbMisses {
 			keys[i] = m.key
@@ -237,8 +238,20 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 						preloaded[m.key] = md
 					} else {
 						preloaded[m.key] = artworkMetadata{}
+						missedKeys = append(missedKeys, m.key)
 					}
 				}
+			} else {
+				// Avoid falling through to per-key SELECTs on a partial batch failure.
+				for _, m := range dbMisses {
+					preloaded[m.key] = artworkMetadata{}
+				}
+			}
+		} else {
+			// Batch query timed out or failed: suppress per-key N+1 fallback for
+			// this request only (without caching negative misses across requests).
+			for _, m := range dbMisses {
+				preloaded[m.key] = artworkMetadata{}
 			}
 		}
 		cancel()
@@ -268,6 +281,15 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 	}
 
 	q.mu.Lock()
+	if q.misses != nil {
+		missUntil := now + 30
+		for _, k := range missedKeys {
+			q.misses.Add(k, missUntil)
+		}
+		for _, ld := range loaded {
+			q.misses.Remove(ld.key)
+		}
+	}
 	for _, sc := range staleCached {
 		if sc.req.Item != 0 {
 			p, known := persistMap[sc.req.Item]

@@ -100,7 +100,7 @@ func (i *instance) creditPortraitGrants(r *http.Request, credential string, item
 // authorized. The page signer resolves the artwork identity the image server
 // accepts; a stored PosterPath is a different identity and Issue rejects it.
 func (i *instance) sectionArtwork(r *http.Request, v *frontend.Viewer, credential string, titles []frontend.Title) map[frontend.RatingKey][]frontend.GrantedImage {
-	return i.batchCardArtwork(r, v, credential, titles, 50)
+	return i.batchCardArtwork(r, v, credential, titles, 250)
 }
 
 func (i *instance) batchCardArtwork(r *http.Request, v *frontend.Viewer, credential string, titles []frontend.Title, batch int) map[frontend.RatingKey][]frontend.GrantedImage {
