@@ -1015,22 +1015,40 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	if (d.Title.Type == "movie" || d.Title.Type == "episode") && i.host.Sessions != nil && i.host.Capabilities != nil {
 		dev := device(r)
 		liveVersions := versionsOnly && r.URL.Query().Get("live") == "1"
+		capability, e := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "silo", ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, Version: dev.Version, DeviceName: dev.DeviceName}, UserAgent: r.UserAgent()})
 		if liveVersions && i.host.Editions != nil && !d.Title.Key.IsPluginKey() {
 			t := d.Title
-			if ch := i.host.Editions.RefillSearchCache(&t); ch != nil {
-				waitCtx, waitCancel := context.WithTimeout(r.Context(), 8*time.Second)
-				select {
-				case <-ch:
-				case <-waitCtx.Done():
+			if chooser, ok := i.host.Editions.(frontend.ReleaseChoiceSource); ok && e == nil {
+				// Run an explicit interactive indexer search (same path Plex's
+				// live release picker uses) so cold titles populate concrete
+				// version slots instead of staying on unattended cache-only reads.
+				liveCtx, liveCancel := context.WithTimeout(r.Context(), 10*time.Second)
+				_, _ = chooser.ReleaseChoices(liveCtx, frontend.ResolveRequest{
+					Title:  &t,
+					User:   v,
+					Client: capability.Client,
+				}, true)
+				liveCancel()
+				if fresh, derr := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), req); derr == nil {
+					d.Versions = fresh.Versions
+				} else {
+					d.Versions = nil
 				}
-				waitCancel()
+			} else {
+				if ch := i.host.Editions.RefillSearchCache(&t); ch != nil {
+					waitCtx, waitCancel := context.WithTimeout(r.Context(), 8*time.Second)
+					select {
+					case <-ch:
+					case <-waitCtx.Done():
+					}
+					waitCancel()
+				}
+				// Force fresh lookup from Editions rather than reusing cached cold placeholders.
+				d.Versions = nil
 			}
-			// Force fresh lookup from Editions rather than reusing cached cold placeholders.
-			d.Versions = nil
 		} else {
 			frontend.RefillDetailSearch(i.host.Editions, v.ID, dev.ID, d.Title)
 		}
-		capability, e := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "silo", ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, Version: dev.Version, DeviceName: dev.DeviceName}, UserAgent: r.UserAgent()})
 		if warmer, ok := i.host.Sessions.(frontend.DetailWarmer); ok && e == nil {
 			// The broker warms with this device's last declared play caps,
 			// never these generic ones (which supply network locality only).
