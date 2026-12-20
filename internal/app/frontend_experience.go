@@ -1727,6 +1727,16 @@ func (s *surfaceExperience) SetUnplayed(ctx context.Context, viewer *core.Viewer
 	return nil
 }
 
+func (s *surfaceExperience) SetOfflineProgress(ctx context.Context, viewer *core.Viewer, key core.RatingKey, sample frontend.OfflineProgress) error {
+	if err := s.Service.SetOfflineProgress(ctx, viewer, key, sample); err != nil {
+		return err
+	}
+	if viewer != nil && (sample.Played || sample.Position > 0) {
+		s.reviseRowsAfterWatchMark(viewer.ID)
+	}
+	return nil
+}
+
 func (s *surfaceExperience) reviseRowsAfterWatchMark(viewerID int64) {
 	// An explicit mark must refresh this viewer's rows even if its timestamp
 	// equals an existing watch timestamp and the pending write has drained.
