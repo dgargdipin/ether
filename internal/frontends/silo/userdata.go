@@ -3,6 +3,7 @@ package silo
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -58,7 +59,56 @@ func (i *instance) mutation(w http.ResponseWriter, r *http.Request) {
 	i.dropViewerSections(v.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
+func (i *instance) progressUpdate(w http.ResponseWriter, r *http.Request) {
+	v, _, err := i.viewer(r)
+	if err != nil || v == nil {
+		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	writer, ok := i.host.Experience.(frontend.OfflineProgressWriter)
+	if !ok {
+		http.Error(w, "Unavailable", 503)
+		return
+	}
+	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	if err != nil {
+		notFound(w)
+		return
+	}
+	var body struct {
+		PositionSeconds float64 `json:"position_seconds"`
+		DurationSeconds float64 `json:"duration_seconds"`
+		Played          bool    `json:"played"`
+		Refresh         bool    `json:"refresh"`
+	}
+	if decode(r, &body) != nil || body.PositionSeconds < 0 || body.DurationSeconds < 0 {
+		http.Error(w, "Bad Request", 400)
+		return
+	}
+	now := time.Now().UTC()
+	sample := frontend.OfflineProgress{
+		Position:   time.Duration(body.PositionSeconds * float64(time.Second)),
+		Duration:   time.Duration(body.DurationSeconds * float64(time.Second)),
+		ObservedAt: now,
+		ReceivedAt: now,
+		Played:     body.Played,
+	}
+	dev := device(r)
+	ctx := frontend.WithWatchOrigin(r.Context(), frontend.WatchOrigin{Surface: "silo", ClientID: dev.ID})
+	if err := writer.SetOfflineProgress(ctx, v, key, sample); err != nil {
+		personalItemError(w, err)
+		return
+	}
+	if body.Played || body.Refresh {
+		i.dropViewerSections(v.ID)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (i *instance) mutationRoutes() error {
+	if err := i.router.Handle("PUT", "/api/v2/progress/{id}", http.HandlerFunc(i.progressUpdate)); err != nil {
+		return err
+	}
 	for _, e := range []struct{ method, path, kind string }{{"PUT", "/api/v2/not-interested/{id}", "not_interested"}, {"DELETE", "/api/v2/not-interested/{id}", "not_interested"}, {"PUT", "/api/v2/watchlist/{id}", "watchlist"}, {"DELETE", "/api/v2/watchlist/{id}", "watchlist"}, {"PUT", "/api/v2/favorites/{id}", "favorite"}, {"DELETE", "/api/v2/favorites/{id}", "favorite"}, {"POST", "/api/v2/watched/{id}", "watched"}, {"DELETE", "/api/v2/watched/{id}", "watched"}} {
 		kind := e.kind
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.SetPathValue("kind", kind); i.mutation(w, r) })

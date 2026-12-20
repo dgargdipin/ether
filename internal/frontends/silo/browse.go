@@ -1014,7 +1014,22 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	out["versions"] = []any{}
 	if (d.Title.Type == "movie" || d.Title.Type == "episode") && i.host.Sessions != nil && i.host.Capabilities != nil {
 		dev := device(r)
-		frontend.RefillDetailSearch(i.host.Editions, v.ID, dev.ID, d.Title)
+		liveVersions := versionsOnly && r.URL.Query().Get("live") == "1"
+		if liveVersions && i.host.Editions != nil && !d.Title.Key.IsPluginKey() {
+			t := d.Title
+			if ch := i.host.Editions.RefillSearchCache(&t); ch != nil {
+				waitCtx, waitCancel := context.WithTimeout(r.Context(), 8*time.Second)
+				select {
+				case <-ch:
+				case <-waitCtx.Done():
+				}
+				waitCancel()
+			}
+			// Force fresh lookup from Editions rather than reusing cached cold placeholders.
+			d.Versions = nil
+		} else {
+			frontend.RefillDetailSearch(i.host.Editions, v.ID, dev.ID, d.Title)
+		}
 		capability, e := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "silo", ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, Version: dev.Version, DeviceName: dev.DeviceName}, UserAgent: r.UserAgent()})
 		if warmer, ok := i.host.Sessions.(frontend.DetailWarmer); ok && e == nil {
 			// The broker warms with this device's last declared play caps,

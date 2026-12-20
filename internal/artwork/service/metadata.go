@@ -58,6 +58,7 @@ type MetadataQueue struct {
 	persist      func(context.Context, core.RatingKey) bool
 	persistBatch func(context.Context, []core.RatingKey) map[core.RatingKey]bool
 	memory       *lru.Cache[string, artworkMetadata] // unpersisted hashes, guarded by mu
+	misses       *lru.Cache[string, int64]           // unix deadline for recent DB misses, guarded by mu
 }
 
 // memoryMetadataEntries bounds the hashes kept for titles with no row
@@ -378,7 +379,8 @@ type artworkMetadataCompletion struct {
 
 func NewMetadataQueue(ctx context.Context, db *sql.DB, active func(context.Context, int64) (*core.User, error), read func(context.Context, frontend.ArtworkRequest, frontend.Image, frontend.ArtworkTransform) ([]byte, string, error)) *MetadataQueue {
 	q := &MetadataQueue{ctx: ctx, db: db, active: active, read: read, jobs: make(chan artworkMetadataJob, 128), cache: map[string]artworkMetadata{}, pending: map[string]*artworkMetadataCompletion{}, retry: map[string]time.Time{}, touches: make(chan string, 2048),
-		memory: lru.New(lru.Options[string, artworkMetadata]{MaxEntries: memoryMetadataEntries})}
+		memory: lru.New(lru.Options[string, artworkMetadata]{MaxEntries: memoryMetadataEntries}),
+		misses: lru.New(lru.Options[string, int64]{MaxEntries: 4096})}
 	for i := 0; i < 2; i++ {
 		q.workers.Add(1)
 		go q.run()
@@ -465,6 +467,12 @@ func (q *MetadataQueue) stored(ctx context.Context, req frontend.ArtworkRequest,
 		q.mu.Unlock()
 		return held, true
 	}
+	if q.misses != nil {
+		if until, ok := q.misses.Get(key); ok && time.Now().Unix() < until {
+			q.mu.Unlock()
+			return artworkMetadata{}, false
+		}
+	}
 	q.mu.Unlock()
 	if preloaded, ok := ctx.Value(preloadedMetadataKey{}).(map[string]artworkMetadata); ok {
 		if m, found := preloaded[key]; found {
@@ -479,7 +487,17 @@ func (q *MetadataQueue) stored(ctx context.Context, req frontend.ArtworkRequest,
 	metadata, err := q.load(loadCtx, key)
 	cancel()
 	if err != nil || !metadata.usable() {
+		if err == sql.ErrNoRows && q.misses != nil {
+			q.mu.Lock()
+			q.misses.Add(key, time.Now().Unix()+30)
+			q.mu.Unlock()
+		}
 		return artworkMetadata{}, false
+	}
+	if q.misses != nil {
+		q.mu.Lock()
+		q.misses.Remove(key)
+		q.mu.Unlock()
 	}
 	return q.remember(ctx, req, key, metadata), true
 }

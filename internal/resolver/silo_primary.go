@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	siloPrimaryBudget       = 1500 * time.Millisecond
-	siloPrimarySearchBudget = 450 * time.Millisecond
+	siloPrimaryBudget       = 3500 * time.Millisecond
+	siloPrimarySearchBudget = 1500 * time.Millisecond
 )
 
 // resolveSiloPrimary is a bounded first attempt ahead of full Auto discovery.
